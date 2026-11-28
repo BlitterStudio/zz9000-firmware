@@ -765,6 +765,89 @@ static void test_requester_pointers(void)
     teardown_dispatch();
 }
 
+static unsigned menu_calls;
+
+static int mock_display_set_menu(uint32_t id, const aar_menu_entry *entries,
+                                 uint32_t count)
+{
+    menu_calls++;
+    CHECK(id == 7U);
+    if (!count) {
+        CHECK(entries == NULL);
+        return AAR_OK;
+    }
+    CHECK(count == 2U);
+    CHECK(entries != (const aar_menu_entry *)(const void *)(user_page + 0x100U));
+    CHECK(entries[0].kind == AAR_MENU_TITLE);
+    CHECK(entries[0].label != (const char *)user_page + 0x200U);
+    CHECK(strcmp(entries[0].label, "Project") == 0);
+    CHECK(entries[1].id == 0x1234U);
+    CHECK(entries[1].label != (const char *)user_page + 0xffeU);
+    CHECK(strcmp(entries[1].label, "X") == 0);
+    return AAR_E_NOSYS;
+}
+
+static void test_display_menu_pointers(void)
+{
+    zzapp_svc_frame_t frame;
+    uint32_t slot = api_slot(offsetof(aar_api, display_set_menu));
+    uint32_t args[3];
+    aar_menu_entry *entries;
+
+    setup_dispatch();
+    if (!user_page) {
+        teardown_dispatch();
+        return;
+    }
+    args[0] = 7U;
+    args[1] = user_va + 0x1000U;
+    args[2] = 2U;
+    menu_calls = 0U;
+    dispatch_words(slot, &frame, args, 3U); /* unavailable slot takes precedence */
+    CHECK((int32_t)frame.r[0] == AAR_E_NOSYS && menu_calls == 0U);
+    api.display_set_menu = mock_display_set_menu;
+    args[1] = user_va + 0x1000U - sizeof(*entries);
+    dispatch_words(slot, &frame, args, 3U); /* second entry lies on an unmapped page */
+    CHECK((int32_t)frame.r[0] == AAR_E_FAULT && menu_calls == 0U);
+    args[1] = 0xfffffff8U;
+    dispatch_words(slot, &frame, args, 3U);
+    CHECK((int32_t)frame.r[0] == AAR_E_FAULT && menu_calls == 0U);
+    args[1] = 0U;
+    dispatch_words(slot, &frame, args, 3U);
+    CHECK((int32_t)frame.r[0] == AAR_E_INVAL && menu_calls == 0U);
+    args[1] = user_va + 0x1000U;
+    args[2] = AAR_MENU_MAX_ENTRIES + 1U;
+    dispatch_words(slot, &frame, args, 3U);
+    CHECK((int32_t)frame.r[0] == AAR_E_INVAL && menu_calls == 0U);
+
+    args[1] = user_va + 0x100U;
+    args[2] = 2U;
+    entries = (aar_menu_entry *)(void *)(user_page + 0x100U);
+    entries[0] = (aar_menu_entry){ .kind = AAR_MENU_TITLE,
+        .label = (const char *)user_page + 0x200U };
+    entries[1] = (aar_menu_entry){ .id = 0x1234U, .kind = AAR_MENU_ITEM,
+        .label = (const char *)user_page + 0xfffU };
+    memcpy(user_page + 0x200U, "Project", sizeof("Project"));
+    user_page[0xfffU] = 'X';
+    dispatch_words(slot, &frame, args, 3U); /* second label runs off the page */
+    CHECK((int32_t)frame.r[0] == AAR_E_FAULT && menu_calls == 0U);
+    entries[1].label = (const char *)user_page + 0x300U;
+    memset(user_page + 0x300U, 'x', AAR_MENU_LABEL_MAX + 1U);
+    user_page[0x300U + AAR_MENU_LABEL_MAX + 1U] = '\0';
+    dispatch_words(slot, &frame, args, 3U);
+    CHECK((int32_t)frame.r[0] == AAR_E_INVAL && menu_calls == 0U);
+    entries[1].label = (const char *)user_page + 0xffeU;
+    memcpy(user_page + 0xffeU, "X", sizeof("X"));
+    dispatch_words(slot, &frame, args, 3U); /* the NUL is the last readable byte */
+    CHECK((int32_t)frame.r[0] == AAR_E_NOSYS && menu_calls == 1U);
+
+    args[1] = user_va + 0x1000U;
+    args[2] = 0U;
+    dispatch_words(slot, &frame, args, 3U);
+    CHECK((int32_t)frame.r[0] == AAR_OK && menu_calls == 2U);
+    teardown_dispatch();
+}
+
 static void test_table_copy_uses_only_veneers(void)
 {
     aar_api direct;
@@ -945,6 +1028,11 @@ static void test_descriptor_shapes(void)
     api = api_descriptor(offsetof(aar_api, ext));
     CHECK(api->arguments == 2U);
     CHECK(api->result == ZZAPP_SVC_RETURN_POINTER);
+    api = api_descriptor(offsetof(aar_api, display_set_menu));
+    CHECK(api->arguments == 3U);
+    CHECK(api->pointers[0].argument == 1U);
+    CHECK(api->pointers[0].length_argument == 2U);
+    CHECK(api->pointers[0].element_bytes == sizeof(aar_menu_entry));
     api = zzapp_svc_api_descriptor(ZZAPP_SVC_EXT_GL_BIND_FLAGS);
     CHECK(api->arguments == 2U);
     CHECK(api->result == ZZAPP_SVC_RETURN_POINTER);
@@ -2750,6 +2838,7 @@ int main(void)
     test_pointer_checks();
     test_file_request_pointers();
     run_on_low_stack(test_requester_pointers);
+    test_display_menu_pointers();
     test_large_and_section_pointer_checks();
     test_gl_span_validation();
     test_gl_bad_array_pointer_fails_at_draw();

@@ -21,6 +21,7 @@ struct aar_locale_info;
 struct aar_display_info;
 struct aar_display_mode;
 struct aar_pointer;
+struct aar_menu_entry;
 struct aar_present_result;
 struct zzapp_rec;
 
@@ -218,6 +219,9 @@ int zzapp_svc_display_modes(struct aar_display_mode *out, uint32_t max,
 int zzapp_svc_display_resize(uint32_t surface_id, uint32_t w, uint32_t h,
 			     struct aar_surface *out);
 int zzapp_svc_display_set_title(uint32_t surface_id, const char *title);
+int zzapp_svc_display_set_menu(uint32_t surface_id,
+			       const struct aar_menu_entry *entries,
+			       uint32_t count);
 int zzapp_svc_display_pointer(uint32_t surface_id, uint32_t mode,
 			      const struct aar_pointer *image);
 int zzapp_svc_display_wait_vblank(uint32_t timeout_us);

@@ -591,6 +591,8 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     GCHECK((t->display_set_palette != NULL) == display);
     GCHECK((t->display_close != NULL) == display);
     GCHECK((t->display_latest_dropped != NULL) == display);
+    GCHECK((t->display_set_menu != NULL) ==
+           (display && (groups & AAR_GROUP_INPUT) != 0u));
     GCHECK((t->audio_open != NULL) == audio);
     GCHECK((t->audio_close != NULL) == audio);
     GCHECK(t->audio_stats == NULL);

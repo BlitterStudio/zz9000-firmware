@@ -5270,6 +5270,153 @@ int zzapp_svc_display_set_title(uint32_t surface_id, const char *title)
 				0U, &arg, 1U, &buf, (uint32_t)(n + 1U), NULL);
 }
 
+/* Read at most one bounded C string and reject overlong encodings, surrogates
+ * and anything outside Unicode, as the serve-side UTF-8 converter does. */
+static int menu_label_bytes(const char *label)
+{
+	const uint8_t *str = (const uint8_t *)label;
+	uint32_t i = 0U;
+
+	if (!str)
+		return AAR_E_INVAL;
+	while (i <= AAR_MENU_LABEL_MAX) {
+		uint32_t lead = str[i++];
+		uint32_t min = 0x80U, max = 0xBFU;
+		uint32_t n;
+
+		if (lead == 0U)
+			return (int)(i - 1U);
+		if (lead < 0x80U)
+			continue;
+		if (lead >= 0xC2U && lead <= 0xDFU) {
+			n = 1U;
+		} else if (lead >= 0xE0U && lead <= 0xEFU) {
+			n = 2U;
+			if (lead == 0xE0U)
+				min = 0xA0U;
+			else if (lead == 0xEDU)
+				max = 0x9FU;
+		} else if (lead >= 0xF0U && lead <= 0xF4U) {
+			n = 3U;
+			if (lead == 0xF0U)
+				min = 0x90U;
+			else if (lead == 0xF4U)
+				max = 0x8FU;
+		} else {
+			return AAR_E_INVAL;
+		}
+		for (; n != 0U; n--) {
+			uint32_t c;
+
+			if (i >= AAR_MENU_LABEL_MAX)
+				return AAR_E_INVAL;
+			c = str[i++];
+			if (c < min || c > max)
+				return AAR_E_INVAL;
+			min = 0x80U;
+			max = 0xBFU;
+		}
+	}
+	return AAR_E_INVAL;
+}
+
+static uint8_t menu_fold_shortcut(uint8_t key)
+{
+	return key >= 'a' && key <= 'z' ? key - ('a' - 'A') : key;
+}
+
+int zzapp_svc_display_set_menu(uint32_t surface_id,
+			       const aar_menu_entry *entries, uint32_t count)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_xport_buf_t buf;
+	uint8_t lengths[AAR_MENU_MAX_ENTRIES];
+	uint32_t args[1];
+	uint32_t bytes, i;
+	int group = 0, has_item = 0;
+	uint8_t *p;
+	int rc;
+
+	_Static_assert(AAR_MENU_MAX_BYTES <= ZZAPP_XPORT_SCRATCH_BYTES,
+		       "menu fits the transport scratch area");
+	if (!display_named(state, surface_id) || count > AAR_MENU_MAX_ENTRIES ||
+	    (count && !entries))
+		return AAR_E_INVAL;
+	args[AAR_A_DISPLAY_MENU_ID] = state->display_client_id;
+	/* Intuition may wait for a native menu to finish tracking. A timeout
+	 * could report failure before a client commits the replacement. */
+	if (!count)
+		return blocking_request(AAR_OP_DISPLAY_MENU, ZZAPP_WAIT_DISPLAY_OPEN,
+					0U, args, 1U, NULL, 0U, NULL);
+
+	bytes = count * AAR_MENU_REC_BYTES;
+	for (i = 0U; i < count; i++) {
+		const aar_menu_entry *entry = &entries[i];
+		int n = 0;
+
+		if (entry->reserved[0] || entry->reserved[1] || entry->reserved[2])
+			return AAR_E_INVAL;
+		if (entry->kind == AAR_MENU_ITEM) {
+			uint8_t key = menu_fold_shortcut(entry->shortcut);
+			uint32_t j;
+
+			if (!group || !entry->id ||
+			    (entry->flags & ~(AAR_MENU_DISABLED | AAR_MENU_CHECKABLE |
+					      AAR_MENU_CHECKED)) ||
+			    ((entry->flags & AAR_MENU_CHECKED) &&
+			     !(entry->flags & AAR_MENU_CHECKABLE)) ||
+			    (key && !(key >= 'A' && key <= 'Z') &&
+			     !(key >= '0' && key <= '9')))
+				return AAR_E_INVAL;
+			for (j = 0U; j < i; j++)
+				if (entries[j].id == entry->id ||
+				    (key && menu_fold_shortcut(entries[j].shortcut) == key))
+					return AAR_E_INVAL;
+			has_item = 1;
+		} else {
+			if (entry->id || entry->flags || entry->shortcut)
+				return AAR_E_INVAL;
+			if (entry->kind == AAR_MENU_TITLE) {
+				if (group && !has_item)
+					return AAR_E_INVAL;
+				group = 1;
+				has_item = 0;
+			} else if (entry->kind != AAR_MENU_SEPARATOR || !group ||
+				   entry->label) {
+				return AAR_E_INVAL;
+			}
+		}
+		if (entry->kind != AAR_MENU_SEPARATOR) {
+			n = menu_label_bytes(entry->label);
+			if (n <= 0 || (uint32_t)n > AAR_MENU_MAX_BYTES - bytes)
+				return AAR_E_INVAL;
+			bytes += (uint32_t)n;
+		}
+		lengths[i] = (uint8_t)n;
+	}
+	if (!has_item)
+		return AAR_E_INVAL;
+	rc = zzapp_xport_service_area(service_rec(), ZZAPP_XPORT_AREA_SCRATCH, &buf);
+	if (rc != AAR_OK)
+		return rc;
+	p = buf.ptr;
+	for (i = 0U; i < count; i++) {
+		const aar_menu_entry *entry = &entries[i];
+		uint8_t n = lengths[i];
+
+		p[0] = entry->kind;
+		p[1] = entry->flags;
+		zzapp_put_be16(p + 2, entry->id);
+		p[4] = entry->shortcut;
+		p[5] = n;
+		if (n)
+			memcpy(p + AAR_MENU_REC_BYTES, entry->label, n);
+		p += AAR_MENU_REC_BYTES + n;
+	}
+	return blocking_request(AAR_OP_DISPLAY_MENU, ZZAPP_WAIT_DISPLAY_OPEN,
+				0U, args, 1U, &buf, bytes, NULL);
+}
+
 int zzapp_svc_display_pointer(uint32_t surface_id, uint32_t mode,
 			      const aar_pointer *image)
 {

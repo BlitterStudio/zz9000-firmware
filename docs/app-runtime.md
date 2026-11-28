@@ -283,13 +283,14 @@ points to the current API segment plus one scheduler handoff; a body that does
 not yield remains subject to the API watchdog rather than a scheduler preemption.
 
 File and directory operations, `aar_file_request`, `aar_requester`, console
-read and backpressure, display open and flip, non-host audio open and close,
-`aar_msg_wait`, and sleep park the caller at the SVC handoff. `aar_gl_swap`
-parks through its flip.
+read and backpressure, display open, flip and menu updates, non-host audio
+open and close, `aar_msg_wait`, and sleep park the caller at the SVC handoff.
+`aar_gl_swap` parks through its flip.
 Completion wakes the record READY. File and directory I/O waits with a
-deadline wake TIMEOUT after 30 seconds and return `AAR_E_TIMEDOUT`. The
-requesters have no deadline and park only the app that called them. On a
-latched stop (the client's `STOP` or its stop word), the core-1 service pass
+deadline wake TIMEOUT after 30 seconds and return `AAR_E_TIMEDOUT`. Native
+requesters and menu updates have no deadline and park only the calling app.
+
+On a latched stop (the client's `STOP` or its stop word), the core-1 service pass
 wakes every parked wait except core 0's bounded audio handoff. A waiter
 takes a completion that landed with the stop first. Otherwise, waiting
 service calls return `AAR_E_IO`. A sleeping thread is not a registered wait, so the system
@@ -688,6 +689,27 @@ scanout. A timeout releases the buffer without recording a successful
 present. If the client never replies or a LATEST frame never latches within
 30 s, firmware records a timeout result without releasing the buffer.
 An acknowledgement timestamp is not a physical scanout measurement.
+
+`aar_display_set_menu` is optional and requires both DISPLAY and INPUT.
+Firmware checks that the surface ID names the app's active display. The SVC
+copies the app's entry array and bounded labels before the service uses them.
+Unreadable app memory returns `AAR_E_FAULT`. A bad surface ID or malformed
+strip returns `AAR_E_INVAL` without posting a request.
+
+Firmware sends `AAR_OP_DISPLAY_MENU` with the client's display ID in arg 0
+and no other arguments or flags. The payload is a sequence of records:
+kind (one byte), flags (one byte), command ID (big-endian 16-bit), shortcut
+(one byte), label size (one byte), then the UTF-8 label bytes without a
+terminator. The limit is 32 entries, 63 bytes per label and 1024 bytes for
+all records including their headers. Removal has zero payload bytes and no
+buffer token. The client owns the native window and returns `AAR_E_NOSYS`
+when it cannot provide menus for that display. Firmware does not time out a
+menu update: Intuition may wait for a menu in use to close before replacing
+it. The wait still ends on a stop or loss of the claim.
+
+The client sends menu picks as `AAR_EV_MENU` on the regular input event
+queue. An event already queued keeps its app command ID across menu
+replacement or removal and is subject to the usual event drop rules.
 
 **GL.** The optional [MiniGL module](minigl-module.md#contexts-and-aar-apps)
 exposes its supported GL 1.1 additions through the AAR table. Unavailable
