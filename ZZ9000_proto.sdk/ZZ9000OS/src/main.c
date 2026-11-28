@@ -53,6 +53,7 @@ void Xil_AssertNonVoid() {}
 #include "sd_storage.h"
 #include "sd_boot.h"
 #include "fw_update.h"
+#include "host_reboot.h"
 #include "zzm_loader.h"
 #ifdef ZZM_LOAD_BENCH
 #include "zzm_load_bench.h"
@@ -509,6 +510,47 @@ static volatile int fwup_pending = 0;
  * buffer, which may hold another client's data by the next pass. */
 static int fwup_staged = 0;
 
+static struct host_reboot host_reboot_request;
+
+/* Reset the Zynq PS so the BootROM and FSBL reload the SD card image. */
+static void __attribute__((noreturn)) host_reboot_reset_ps(void)
+{
+	/* No interrupt may run once the reset is armed. */
+	__asm__ volatile("cpsid if" ::: "memory");
+	*(volatile uint32_t *)0xF8000008U = 0x0000DF0DU; /* SLCR unlock */
+	*(volatile uint32_t *)0xF8000200U = 1U; /* PSS_RST_CTRL: soft reset */
+	__asm__ volatile("dsb" ::: "memory");
+	for (;;)
+		__asm__ volatile("wfi");
+}
+
+static void host_reboot_step(int audio_scene_busy)
+{
+	XTime now;
+
+	if (host_reboot_request.phase == HOST_REBOOT_IDLE)
+		return;
+	XTime_GetTime(&now);
+	switch (host_reboot_poll(&host_reboot_request,
+			(uint32_t)(now / (COUNTS_PER_SECOND / 1000U)),
+			sd_read_pending || sd_write_pending || fwup_pending ||
+			fw_update_busy() || audio_scene_busy)) {
+	case HOST_REBOOT_START_DRAIN:
+		printf("[boot] reboot requested by host\r\n");
+		break;
+	case HOST_REBOOT_STORAGE_IDLE:
+		fw_update_reset(); /* drops an unfinished push transfer */
+		break;
+	case HOST_REBOOT_STORAGE_TIMEOUT:
+		printf("[boot] reboot: SD work still pending after 3 s\r\n");
+		break;
+	case HOST_REBOOT_RESET_PS:
+		host_reboot_reset_ps();
+	case HOST_REBOOT_NONE:
+		break;
+	}
+}
+
 static void fwup_publish(uint16_t result) {
 	fwup_status = result;
 	fw_update_publish_status((volatile uint8_t *)
@@ -601,6 +643,7 @@ static void reset_storage_request_state() {
 
 	fw_update_reset();
 	zz_config_save_reset();
+	host_reboot_disarm(&host_reboot_request);
 	fwup_status = 0;
 	fwup_pending = 0;
 	fwup_staged = 0;
@@ -723,6 +766,19 @@ static int fastram_can_advertise(void)
 	return zz_config_fastram_advertise() &&
 	       (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
+}
+
+static void fastram_set_advertisement(int enabled)
+{
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, enabled);
+	/* REG6 reads the aperture ACK, not the gate. A Zorro III bitstream
+	 * without the current Fast RAM capability cannot prove that it
+	 * withheld the Fast RAM PIC. Do not enable software reboot on it. */
+	host_reboot_set_fastram_gate(&host_reboot_request,
+		enabled ||
+		((mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3) & (1UL << 25)) &&
+		 !(mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+		   MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000)));
 }
 
 /* MiniGL's module reset has its own deadline. Pool safety polls the published
@@ -960,7 +1016,7 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	 * path, so the file (not stale parsed state) is the authority; a
 	 * warm reboot therefore applies a saved fast_ram change, and a
 	 * failed or too-slow re-read boots without Fast RAM. */
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, 0);
+	fastram_set_advertisement(0);
 	/* Stop new module submissions before sampling its last committed fence.
 	 * The direct poll below then covers a RasterIX fetch that outlives the
 	 * worker, including the cold-restart safety path in the quiesce. */
@@ -993,8 +1049,7 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	if (mode != AMIGA_RESET_INIT_MEDIA && !amiga_boot_reset_pass)
 		zz_config_fastram_reload_warm(ZZ_CONFIG_FASTRAM_DEADLINE_MS);
 	amiga_boot_reset_pass = 0;
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6,
-		fastram_can_lend_to_amiga() ? 1 : 0);
+	fastram_set_advertisement(fastram_can_lend_to_amiga());
 
 	/* The boot pass initialises card services; it is not an Amiga reset.
 	 * A real reset finds the audio DSP exactly as the previous pass left
@@ -1168,8 +1223,7 @@ int main() {
 	XTime_GetTime(&fastram_t0);
 	zz_config_load_fastram(ZZ_CONFIG_FASTRAM_DEADLINE_MS, 1);
 	XTime_GetTime(&fastram_t1);
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6,
-		fastram_can_advertise() ? 1 : 0);
+	fastram_set_advertisement(fastram_can_advertise());
 	{
 		uint64_t load_counts = (uint64_t)(fastram_t1 - fastram_t0);
 		uint32_t load_ms = (uint32_t)((load_counts * 1000U) /
@@ -1473,6 +1527,7 @@ int main() {
 		/* Timer read of this pass, taken once at the top; the module
 		 * loader and the mailbox poll deadline use it. */
 		XTime module_now;
+		int audio_scene_busy = 0;
 
 		watchdog_kick();
 		core1_console_drain();
@@ -1568,9 +1623,10 @@ int main() {
 		/* Its scene saves write ZZ9000.CFG, so it waits out a FWUP
 		 * job that owns the SD card. */
 		if (!fw_update_busy()) {
-			audio_scene_poll();
+			audio_scene_busy = audio_scene_poll();
 			audio_dsp_watch();
 		}
+		host_reboot_step(audio_scene_busy);
 		/* MiniGL packet polling is core-1-only. */
 		u32 zstate = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 		u32 aperture_flags = sdk_aperture_runtime_flags();
@@ -2068,6 +2124,11 @@ int main() {
 					// select which ZZ9000.CFG value a read of this
 					// register group returns (see zz_config.h)
 					config_query_key = zdata;
+					break;
+
+				case REG_ZZ_HOST_REBOOT:
+					/* The main loop reboots after the write is acknowledged. */
+					host_reboot_write(&host_reboot_request, (uint16_t)zdata);
 					break;
 
 				case REG_ZZ_CONFIG_FILE:
@@ -2747,6 +2808,10 @@ int main() {
 						/* the dedicated geometry registers exist */
 						value = VCAP_GEOMETRY_REGS_ABI;
 						present = 1;
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_HOST_REBOOT) {
+						value = host_reboot_query(
+							&host_reboot_request, &present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);

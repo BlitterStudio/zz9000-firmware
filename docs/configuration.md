@@ -173,6 +173,9 @@ new firmware therefore withholds Fast RAM from an older bitstream even when
 the configuration requests it. On an unstable 68040/68060 system, remove
 `fast_ram` or set it to `off`, then reboot.
 
+Software reboot is unavailable once the card has advertised Fast RAM;
+see [Restarting the card after an update](modules.md#restarting-the-card-after-an-update).
+
 For firmware 2.9.0, install the matching 2.9.0 bitstream and RTG drivers
 before enabling `fast_ram`. The Fast-RAM location and its RTL guard changed
 together in this release.

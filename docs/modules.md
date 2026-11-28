@@ -154,6 +154,45 @@ dependency, cycle, quota and fault failures.
 V3 release and reset ordering differ from the v2 idle path; see
 [the MiniGL host contract](minigl-module.md#worker-unload-and-reset).
 
+## Restarting the card after an update
+
+`ZZFwUpdate` can replace `BOOT.bin` while the card runs. The new image takes
+effect when the card restarts. If `ZZCardReboot` is available, run
+`ZZCardReboot CHECK` to check the firmware currently running. If it reports
+support, finish the update and wait for disk activity to stop before running
+`ZZCardReboot`. It restarts the card, then cold-reboots the Amiga. If the
+running firmware does not support the request, power-cycle the Amiga once
+to activate the new image.
+
+To check support, write key 37 (`ZZ_CONFIG_KEY_HOST_REBOOT`) as a 16-bit
+word to `REG_ZZ_CONFIG_KEY` (0xE8). Read the value at 0xE8 and the presence
+flag at 0xEA. Both must be 1. The key reports whether reboot is available
+on the running card. Older firmware reports it as absent.
+
+Software reboot is unavailable if the FPGA has advertised the card's
+Zorro III Fast RAM since power-on, or the firmware cannot confirm that
+the bitstream withheld it. Resetting the card would take that memory away
+from the Amiga. In these cases the query returns 0 for both words, and
+the card ignores reboot writes. Turning `fast_ram` off and doing an Amiga
+warm reset does not clear this restriction. Power-cycle the Amiga after
+the update instead.
+
+Send two 16-bit writes to `REG_ZZ_HOST_REBOOT` (0xAC): `0xC0DE` to arm,
+then `0xB007` to request the reset. A GO word alone has no effect. An
+intervening value other than ARM or an Amiga reset clears a partial
+sequence. The write handler only queues the reset; the main loop prints
+`[boot] reboot requested by host`, gives pending SD work up to three
+seconds to finish, and aborts any unfinished file push if storage is idle.
+If the wait expires with work pending, the firmware logs the timeout and
+continues with the reset. It allows 100 ms for the UART to drain, then
+resets the Zynq PS. The BootROM and FSBL reload `BOOT.bin` and the bitstream.
+
+Disable Amiga interrupts before sending the request and keep the waiting
+code and stack in Amiga memory. Do not access the card after the request:
+the FPGA does not answer Zorro until the Amiga resets and autoconfigures
+the card again. `ZZCardReboot` waits using the native video beam counter,
+then cold-reboots the Amiga.
+
 ## Fixed arena and codec slots
 
 The [memory map](memory-map.md) reserves the module image arena separately
