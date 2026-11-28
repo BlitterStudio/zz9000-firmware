@@ -100,6 +100,8 @@ The boot ROM data partition is included by default. Use
 Copy `bootimage_work/BOOT.bin` to the ZZ9000 SD card, then power-cycle the
 Amiga. Put `ZZ9000.CFG` beside `BOOT.bin` on the card to select supported
 runtime settings.
+See [Restarting the card after an update](docs/modules.md#restarting-the-card-after-an-update)
+for the guarded reboot protocol used by Amiga tools.
 
 ## Build with Docker
 
@@ -283,6 +285,11 @@ updates `bootimage_work/BOOT.bin`. `--require-all` verifies every
 release-matrix bitstream against its passing SHA-256 entry in
 `bootimage_work/variants/timing-qualification.json`.
 
+Every release variant uses the same guarded host-reboot code. Both the
+standard and RasterIX builds link it into their current and legacy-bitstream
+ELFs. The shared linker script requires the reboot handler, poll, and
+Fast RAM interlock.
+
 ## Rebuild the FSBL
 
 The committed `bootimage_work/FSBL_exec.elf` is the default FSBL input for
@@ -392,7 +399,7 @@ you changed.
 | Dual-core scheduler | `make -C test/scheduler test` |
 | Surface allocator | `make -C test/allocator test` |
 | Zorro II aperture layout | `make -C test/aperture test` |
-| Firmware-file restore | `make -C test/fwupdate test` |
+| Firmware-file restore and guarded reboot | `make -C test/fwupdate test` |
 | SD activity LED | `make -C test/sd_activity_led test` |
 | Ethernet IRQ re-raise throttle | `make -C test/eth_irq_throttle test` |
 | SD boot metadata | `make -C test/sd_boot test` |

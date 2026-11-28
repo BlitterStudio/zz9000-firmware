@@ -585,6 +585,9 @@ _SDA2_BASE_ = __sdata2_start + ((__sbss2_end - __sdata2_start) / 2 );
 _end = .;
 ASSERT(_vector_table == ORIGIN(ps7_ddr_hi),
        "_vector_table must remain at the start of ps7_ddr_hi")
+ASSERT(DEFINED(host_reboot_write) && DEFINED(host_reboot_poll) &&
+       DEFINED(host_reboot_query) && DEFINED(host_reboot_set_fastram_gate),
+       "firmware must retain guarded host reboot and the Fast RAM interlock")
 ASSERT(__bss_end <= 0x08600000,
        "firmware image/BSS reaches the task-queue region")
 ASSERT(__bss_end - ORIGIN(ps7_ddr_hi) <= LENGTH(ps7_ddr_hi),

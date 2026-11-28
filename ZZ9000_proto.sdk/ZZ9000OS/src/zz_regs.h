@@ -134,7 +134,9 @@ enum zz_reg_offsets {
      clients. Clients detect them with ZZ_CONFIG_KEY_VCAP_GEOMETRY_REGS. */
   REG_ZZ_VCAP_GEOMETRY_WIDTH  = 0xA8,
   REG_ZZ_VCAP_GEOMETRY_COMMIT = 0xAA,
-  REG_ZZ_UNUSED_REGAC   = 0xAC,
+  /* Write-only reboot sequence (host_reboot.h). Clients must first
+     check ZZ_CONFIG_KEY_HOST_REBOOT. */
+  REG_ZZ_HOST_REBOOT    = 0xAC,
   REG_ZZ_UNUSED_REGAE   = 0xAE,
 
   REG_ZZ_ARM_EV_SERIAL  = 0xB0,

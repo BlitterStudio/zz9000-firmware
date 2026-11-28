@@ -102,6 +102,8 @@ enum zz_config_key {
 	 * REG_ZZ_VCAP_GEOMETRY_WIDTH/COMMIT; older firmware reports it as
 	 * absent and only has CARD_FEATURE_VIDEOCAP_GEOMETRY. */
 	ZZ_CONFIG_KEY_VCAP_GEOMETRY_REGS = 36,
+	/* Runtime availability of guarded host reboot, independent of CFG. */
+	ZZ_CONFIG_KEY_HOST_REBOOT = 37,
 	ZZ_CONFIG_KEY_NUM
 };
 

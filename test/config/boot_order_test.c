@@ -39,7 +39,7 @@ int main(void) {
 
     const char *load = strstr(buf,
         "zz_config_load_fastram(ZZ_CONFIG_FASTRAM_DEADLINE_MS, 1);");
-    const char *gate = strstr(buf, "fastram_can_advertise() ? 1 : 0");
+    const char *gate = strstr(buf, "fastram_set_advertisement(fastram_can_advertise());");
     const char *rtl_guard = strstr(buf,
         "MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000");
 
@@ -48,8 +48,7 @@ int main(void) {
     CHECK(rtl_guard != NULL);
     /* The cold-boot gate follows the bounded configuration read and is
      * additionally guarded against a bitstream with the old DDR base. */
-    CHECK(load != NULL && strstr(load,
-        "fastram_can_advertise() ? 1 : 0") != NULL);
+    CHECK(load != NULL && gate != NULL && load < gate);
     /* every patched vendor SD object must be registered in the build:
      * a defined-but-unreferenced override silently links the unpatched
      * libxil.a object instead (caught review three times) */
