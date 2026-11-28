@@ -1,5 +1,5 @@
 /*
- * Trusted app API table (aar_api, API 0.5). File/display/event/audio bodies
+ * Trusted app API table (aar_api, API 0.6). File/display/event/audio bodies
  * are the zzapp_svc_* services; this file adapts them to the table.
  * Copyright (C) 2026, Dimitris Panokostas <midwan@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -150,6 +150,9 @@ WEAK int zzapp_svc_display_resize(uint32_t id, uint32_t w, uint32_t h, aar_surfa
 { (void)id; (void)w; (void)h; (void)out; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_set_title(uint32_t id, const char *title)
 { (void)id; (void)title; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_display_set_menu(uint32_t id, const aar_menu_entry *entries,
+                                   uint32_t count)
+{ (void)id; (void)entries; (void)count; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_pointer(uint32_t id, uint32_t mode, const aar_pointer *image)
 { (void)id; (void)mode; (void)image; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_wait_vblank(uint32_t timeout)
@@ -1383,6 +1386,16 @@ static int api_display_set_title(uint32_t id, const char *title)
     return rc;
 }
 
+static int api_display_set_menu(uint32_t id, const aar_menu_entry *entries,
+                                uint32_t count)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_display_set_menu(id, entries, count);
+    zzapp_api_leave();
+    return rc;
+}
+
 static int api_display_pointer(uint32_t id, uint32_t mode, const aar_pointer *image)
 {
     int rc;
@@ -1531,6 +1544,7 @@ static const aar_api g_api_full = {
     .file_collect = api_file_collect,
     .file_request = api_file_request,
     .requester = api_requester,
+    .display_set_menu = api_display_set_menu,
 };
 
 /* The table the apps see: `groups` follows the runtime's group mask, and
@@ -1551,6 +1565,9 @@ static void api_build_table(uint32_t groups)
     g_api_out.groups = groups;
     if ((groups & AAR_GROUP_DISPLAY) == 0u)
         CLEAR_SLOTS(display_open, display_present_poll);
+    if ((groups & (AAR_GROUP_DISPLAY | AAR_GROUP_INPUT)) !=
+        (AAR_GROUP_DISPLAY | AAR_GROUP_INPUT))
+        g_api_out.display_set_menu = NULL;
     if ((groups & AAR_GROUP_AUDIO) == 0u)
         CLEAR_SLOTS(audio_open, audio_stats);
     if ((groups & AAR_GROUP_GL) == 0u)

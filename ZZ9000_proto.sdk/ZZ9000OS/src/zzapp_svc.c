@@ -11,6 +11,7 @@
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
 #include "zzapp_services.h"
+#include "aar/transport.h"
 #include "zzapp_svc.h"
 #define L1_TYPE_MASK 3U
 #define L1_SECTION 2U
@@ -43,6 +44,7 @@ typedef union {
 #define API_VENEERS (API_COUNT + 1U)
 _Static_assert(API_COUNT == AAR_API_SLOT_COUNT, "aar_api slot count");
 _Static_assert(API_SLOT(requester) == 83U, "message requester ABI slot");
+_Static_assert(API_SLOT(display_set_menu) == 84U, "menu ABI slot");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -943,6 +945,9 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
         { IN_STRING_LIMIT_OPT(0, AAR_REQUESTER_TITLE_MAX + 1U),
           IN_STRING_LIMIT_OPT(1, AAR_REQUESTER_TEXT_MAX + 1U),
           IN_STRING_LIMIT_OPT(2, AAR_REQUESTER_BUTTONS_MAX + 1U), OUT_U32(3) } },
+    /* The bounded array and nested labels are copied by dispatch_display_menu. */
+    [API_SLOT(display_set_menu)] = D(3, ZZAPP_SVC_RETURN_INT,
+        IN_COUNT_OPT(1, 2, sizeof(aar_menu_entry)), N, N),
     /* aar_ext_zz9000.gl_bind_flags: not a table slot, the next veneer */
     [ZZAPP_SVC_EXT_GL_BIND_FLAGS] = D(2, ZZAPP_SVC_RETURN_POINTER, N, N, N)
 };
@@ -1683,14 +1688,23 @@ static int pointer_bytes(const svc_state_t *st, const zzapp_svc_pointer_t *point
     return AAR_OK;
 }
 static int copy_string(const zzapp_as_t *as, uint32_t address, uint32_t bytes,
-                       char destination[STRING_BYTES])
+                       char *destination, uint32_t *length)
 {
     uint32_t i;
     if (!address) return AAR_E_FAULT;
     for (i = 0U; i < bytes; ++i) {
-        if (zzapp_svc_check_user(as, address + i, 1U, 0) != AAR_OK) return AAR_E_FAULT;
-        destination[i] = *(const char *)(uintptr_t)(address + i);
-        if (!destination[i]) return AAR_OK;
+        uint32_t at = address + i;
+
+        /* Check each page before the first byte on it, including wrap to 0. */
+        if ((i == 0U || (at & (PAGE_BYTES - 1U)) == 0U) &&
+            (at < address || zzapp_svc_check_user(as, at, 1U, 0) != AAR_OK))
+            return AAR_E_FAULT;
+        destination[i] = *(const char *)(uintptr_t)at;
+        if (!destination[i]) {
+            if (length)
+                *length = i;
+            return AAR_OK;
+        }
     }
     return AAR_E_INVAL;
 }
@@ -1744,7 +1758,7 @@ static int prepare_pointers(const svc_state_t *st, const zzapp_as_t *as,
         write = pointer->direction != ZZAPP_SVC_POINTER_IN;
         if (pointer->length == ZZAPP_SVC_LENGTH_STRING ||
             pointer->length == ZZAPP_SVC_LENGTH_BOUNDED_STRING) {
-            rc = copy_string(as, address, pointer->element_bytes, copies[i].string);
+            rc = copy_string(as, address, pointer->element_bytes, copies[i].string, NULL);
             if (rc != AAR_OK)
                 return pointer->length == ZZAPP_SVC_LENGTH_STRING ? AAR_E_FAULT : rc;
             args[pointer->argument] = (uint32_t)(uintptr_t)copies[i].string;
@@ -1798,6 +1812,56 @@ static void finish_pointers(const zzapp_svc_descriptor_t *descriptor,
         if (tails[i])
             memset((uint8_t *)(uintptr_t)originals[i] + lengths[i], 0, tails[i]);
     }
+}
+
+/* Snapshot both levels before the service reads them. Only this call needs
+ * the menu workspace; its labels use less room than the wire records because
+ * each NUL terminator takes the place of a six-byte record header. */
+static __attribute__((noinline)) int dispatch_display_menu(
+    const aar_api *api, const zzapp_as_t *as, svc_state_t *st,
+    const uint32_t args[SVC_MAX_WORDS])
+{
+    aar_menu_entry entries[AAR_MENU_MAX_ENTRIES];
+    char labels[AAR_MENU_MAX_BYTES];
+    uint32_t count = args[2];
+    uint32_t array = args[1];
+    uint32_t used = 0U;
+    uint32_t room;
+    uint32_t i;
+    int rc;
+
+    if (!AAR_API_COVERS(api, display_set_menu) || !api->display_set_menu)
+        return AAR_E_NOSYS;
+    if (count > AAR_MENU_MAX_ENTRIES || (count && !array))
+        return AAR_E_INVAL;
+    if (count) {
+        uint32_t bytes = count * sizeof(entries[0]);
+
+        if (zzapp_svc_check_user(as, array, bytes, 0) != AAR_OK)
+            return AAR_E_FAULT;
+        memcpy(entries, (const void *)(uintptr_t)array, bytes);
+    }
+    room = AAR_MENU_MAX_BYTES - count * AAR_MENU_REC_BYTES;
+    for (i = 0U; i < count; i++) {
+        aar_menu_entry *entry = &entries[i];
+        uint32_t limit = room < AAR_MENU_LABEL_MAX ? room : AAR_MENU_LABEL_MAX;
+        uint32_t length;
+
+        if ((entry->kind != AAR_MENU_TITLE && entry->kind != AAR_MENU_ITEM) ||
+            !entry->label)
+            continue; /* The service checks the label requirement and kind. */
+        rc = copy_string(as, (uint32_t)(uintptr_t)entry->label, limit + 1U,
+                         labels + used, &length);
+        if (rc != AAR_OK)
+            return rc;
+        entry->label = labels + used;
+        used += length + 1U;
+        room -= length;
+    }
+    counters_handler_start(st);
+    rc = api->display_set_menu(args[0], count ? entries : NULL, count);
+    counters_handler_end(st);
+    return rc;
 }
 
 /* The descriptor copies the image header; only the pixels named by a valid
@@ -2294,6 +2358,10 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
     if (gl)
         counters_handler_start(st);
     status = frame_arguments(&proc->as, frame, descriptor->arguments, args);
+    if (status == AAR_OK && !gl && number == API_SLOT(display_set_menu)) {
+        frame->r[0] = (uint32_t)dispatch_display_menu(api, &proc->as, st, args);
+        return;
+    }
     if (!gl && number == API_SLOT(display_pointer) &&
         args[1] != AAR_POINTER_CUSTOM)
         args[2] = 0U;

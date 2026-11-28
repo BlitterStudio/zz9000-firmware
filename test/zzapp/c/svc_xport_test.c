@@ -272,6 +272,7 @@ static struct {
 	uint32_t info[6];		/* the out words of DISPLAY_INFO */
 	uint32_t mode_total, mode_max_len;
 	char title[300];
+	uint8_t menu_wire[AAR_MENU_MAX_BYTES];
 	uint32_t ptr_len, ptr_words[2], ptr_last;
 	int vblank_silent;
 	int32_t vblank_result;
@@ -552,6 +553,13 @@ static void client_handle(client_t *c, const aar_request *r)
 	case AAR_OP_DISPLAY_TITLE:
 		if (buf)
 			strncpy(cl.title, (const char *)buf, sizeof(cl.title) - 1U);
+		break;
+	case AAR_OP_DISPLAY_MENU:
+		if (r->buf_len != 0U) {
+			CHECK(buf && r->buf_len <= sizeof(cl.menu_wire));
+			if (buf && r->buf_len <= sizeof(cl.menu_wire))
+				memcpy(cl.menu_wire, buf, r->buf_len);
+		}
 		break;
 	case AAR_OP_DISPLAY_POINTER:
 		cl.ptr_len = r->buf_len;
@@ -3954,6 +3962,139 @@ static void test_display_info_modes(void)
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
 }
 
+static void test_display_menu(void)
+{
+	static const aar_menu_entry menu[] = {
+		{ .kind = AAR_MENU_TITLE, .label = "File" },
+		{ .kind = AAR_MENU_ITEM, .id = 0x1234U, .label = "Caf\xc3\xa9",
+		  .flags = AAR_MENU_CHECKABLE | AAR_MENU_CHECKED, .shortcut = 'c' },
+		{ .kind = AAR_MENU_SEPARATOR },
+		{ .kind = AAR_MENU_ITEM, .id = 0xffffU, .label = "Quit",
+		  .flags = AAR_MENU_DISABLED, .shortcut = '9' },
+		{ .kind = AAR_MENU_TITLE, .label = "Edit" },
+		{ .kind = AAR_MENU_ITEM, .id = 5U, .label = "\xf0\x9f\x98\x80" },
+	};
+	static const uint8_t wire[] = {
+		1, 0, 0, 0, 0, 4, 'F', 'i', 'l', 'e',
+		2, 6, 0x12, 0x34, 'c', 5, 'C', 'a', 'f', 0xc3, 0xa9,
+		3, 0, 0, 0, 0, 0,
+		2, 1, 0xff, 0xff, '9', 4, 'Q', 'u', 'i', 't',
+		1, 0, 0, 0, 0, 4, 'E', 'd', 'i', 't',
+		2, 0, 0, 5, 0, 4, 0xf0, 0x9f, 0x98, 0x80,
+	};
+	static const struct {
+		uint32_t index;
+		aar_menu_entry entry;
+	} bad[] = {
+		{ 0U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x" } },
+		{ 1U, { .kind = AAR_MENU_TITLE, .label = "x" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .label = "x" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "\xc0\x80" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "\xed\xa0\x80" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "\xc3" } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x", .flags = 8U } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x",
+			.flags = AAR_MENU_CHECKED } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x", .shortcut = '*' } },
+		{ 1U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x", .reserved = {1U} } },
+		{ 2U, { .kind = AAR_MENU_SEPARATOR, .label = "x" } },
+		{ 3U, { .kind = AAR_MENU_ITEM, .id = 0x1234U, .label = "x" } },
+		{ 3U, { .kind = AAR_MENU_ITEM, .id = 1U, .label = "x", .shortcut = 'C' } },
+		{ 5U, { .kind = AAR_MENU_SEPARATOR } },
+	};
+	client_t c;
+	zzapp_rec_t *rec;
+	aar_surface s;
+	aar_menu_entry entries[AAR_MENU_MAX_ENTRIES];
+	aar_request *r = &cl.last[AAR_OP_DISPLAY_MENU];
+	aar_event event = { .type = AAR_EV_MENU, .code = 0x1234U, .time_ms = 17U };
+	aar_event out;
+	char label[AAR_MENU_LABEL_MAX + 2U];
+	uint32_t handle, before, i, n;
+	const uint32_t count = sizeof(menu) / sizeof(menu[0]);
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	CHECK(zzapp_svc_display_set_menu(1U, NULL, 0U) == AAR_E_INVAL);
+	cl.open_caps = AAR_DISPCAP_WINDOW;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565,
+				     AAR_DISPLAY_WINDOW, &s) == AAR_OK);
+	CHECK(zzapp_svc_display_set_menu(s.id + 1U, menu, count) == AAR_E_INVAL);
+	CHECK(zzapp_svc_display_set_menu(s.id, NULL, count) == AAR_E_INVAL);
+	CHECK(zzapp_svc_display_set_menu(s.id, menu, AAR_MENU_MAX_ENTRIES + 1U) == AAR_E_INVAL);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_MENU] == 0U);
+
+	cl.yields = 0U;
+	zzapp_services_test_set_yield(requester_delayed_yield);
+	CHECK(zzapp_svc_display_set_menu(s.id, menu, count) == AAR_OK);
+	CHECK(cl.yields == 2U && fake_now > 31000000U);
+	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
+	zzapp_services_test_set_yield(client_yield);
+	CHECK(r->arg[AAR_A_DISPLAY_MENU_ID] == 7U);
+	for (i = 1U; i < AAR_ENTRY_ARGS; i++)
+		CHECK(r->arg[i] == 0U);
+	CHECK(r->flags == 0U && r->buf != 0U && r->buf_off == 0U);
+	CHECK(r->buf_len == sizeof(wire) && memcmp(cl.menu_wire, wire, sizeof(wire)) == 0);
+
+	before = cl.nreq[AAR_OP_DISPLAY_MENU];
+	for (i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		memcpy(entries, menu, sizeof(menu));
+		entries[bad[i].index] = bad[i].entry;
+		CHECK(zzapp_svc_display_set_menu(s.id, entries, count) == AAR_E_INVAL);
+	}
+	CHECK(cl.nreq[AAR_OP_DISPLAY_MENU] == before);
+
+	memset(label, 'x', sizeof(label) - 1U);
+	label[sizeof(label) - 1U] = '\0';
+	memcpy(entries, menu, sizeof(menu));
+	entries[0].label = label;
+	CHECK(zzapp_svc_display_set_menu(s.id, entries, count) == AAR_E_INVAL);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_MENU] == before);
+	label[AAR_MENU_LABEL_MAX] = '\0';
+	CHECK(zzapp_svc_display_set_menu(s.id, entries, count) == AAR_OK);
+	CHECK(cl.menu_wire[5] == AAR_MENU_LABEL_MAX);
+
+	for (i = 0U; i < AAR_MENU_MAX_ENTRIES; i++)
+		entries[i] = (aar_menu_entry){ .id = i, .kind = AAR_MENU_ITEM,
+					     .label = "abcdefghijklmnopqrstuvwxyz" };
+	entries[0].kind = AAR_MENU_TITLE;
+	CHECK(zzapp_svc_display_set_menu(s.id, entries, AAR_MENU_MAX_ENTRIES) == AAR_OK);
+	CHECK(r->buf_len == AAR_MENU_MAX_BYTES && cl.menu_wire[AAR_MENU_MAX_BYTES - 1U] == 'z');
+	entries[0].label = "abcdefghijklmnopqrstuvwxyz!";
+	before = cl.nreq[AAR_OP_DISPLAY_MENU];
+	CHECK(zzapp_svc_display_set_menu(s.id, entries, AAR_MENU_MAX_ENTRIES) == AAR_E_INVAL);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_MENU] == before);
+
+	cl.result = AAR_E_NOSYS;
+	CHECK(zzapp_svc_display_set_menu(s.id, menu, count) == AAR_E_NOSYS);
+	cl.result = AAR_E_NOMEM;
+	CHECK(zzapp_svc_display_set_menu(s.id, menu, count) == AAR_E_NOMEM);
+	cl.result = AAR_OK;
+	CHECK(aar_queue_post_event(&c.cq, &event, NULL, NULL) == AAR_OK);
+	CHECK(zzapp_svc_display_set_menu(s.id, NULL, 0U) == AAR_OK);
+	CHECK(r->arg[AAR_A_DISPLAY_MENU_ID] == 7U);
+	CHECK(r->buf == 0U && r->buf_off == 0U && r->buf_len == 0U);
+	CHECK(zzapp_svc_event_poll(&out, 1U, &n) == AAR_OK);
+	CHECK(n == 1U && out.type == AAR_EV_MENU && out.code == event.code &&
+	      out.time_ms == event.time_ms && out.dx == 0 && out.dy == 0 &&
+	      out.buttons == 0U && out.reserved == 0U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	CHECK(zzapp_svc_display_set_menu(s.id, NULL, 0U) == AAR_E_INVAL);
+
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565,
+				     AAR_DISPLAY_WINDOW, &s) == AAR_OK);
+	cl.ignore = 1;
+	cl.stop_at_yield = cl.yields + 1U;
+	CHECK(zzapp_svc_display_set_menu(s.id, menu, count) == AAR_E_IO);
+	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
 static void test_display_title_pointer(void)
 {
 	client_t c;
@@ -5250,6 +5391,7 @@ int main(void)
 	test_tracked_copy_precommit();
 	test_display_info_modes();
 	test_display_title_pointer();
+	test_display_menu();
 	test_display_wait_vblank();
 	test_display_native_vblank();
 	test_display_window_source_vblank();
