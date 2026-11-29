@@ -4,6 +4,7 @@
 #include "video_scale.h"
 #include "video_vdma.h"
 #include "zz_config.h"
+#include "zz_regs.h"
 #include "mntzorro.h"
 #include "gamma.h"
 #include "interrupt.h"
@@ -265,6 +266,8 @@ struct ZZ_VIDEO_STATE* video_init() {
 	return video_get_state();
 }
 
+static void scanout_format_clear(void);
+
 void video_reset() {
 	/* The VDMA keeps its last scanout through an Amiga reset. Blank it
 	 * before discarding the backing address and reallocating it: the whole
@@ -300,6 +303,71 @@ void video_reset() {
 	vs.sprite_height = 16;
 
 	sprite_request_hide = 1;
+	scanout_format_clear();
+}
+
+/* Scan-out format override (REG_ZZ_SCANOUT_FORMAT). Only the formatter is
+ * told about it: vs.colormode keeps the RTG mode's own colour format, so the
+ * blitter and everything else that reads it still treat the frame buffer as
+ * RGB565. scanout_format_active records that the formatter currently holds
+ * MNTVF_CMODE_4444 instead of vs.colormode. video_mode_init_internal clears
+ * it by writing the new mode's colour mode, and video_reset clears it on an
+ * Amiga reset, so AmigaOS never sees the override. Native video capture
+ * enters through video_mode_init_internal as well and so drops it; it is not
+ * restored when RTG gets the output back, because the formatter then keeps
+ * the capture's colour mode until the next mode set. */
+static uint8_t scanout_format_active;
+
+static int scanout_format_hw_present(void)
+{
+	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+	        MNTZORRO_CAP_SCANOUT_FORMAT) != 0U;
+}
+
+/* Put the formatter back on the current mode's own colour format. */
+static void scanout_format_clear(void)
+{
+	if (!scanout_format_active)
+		return;
+	scanout_format_active = 0;
+	video_formatter_write(vs.colormode, MNTVF_OP_COLORMODE);
+}
+
+int video_set_scanout_format(uint16_t format)
+{
+	uint32_t video_irq_enabled;
+	int applied = 0;
+
+	/* A bitstream without the 4444 decode must not see colour mode 4. */
+	if (!scanout_format_hw_present())
+		return 0;
+
+	/* The ISR switches to native capture through video_mode_init_internal,
+	 * which rewrites the colour mode: the checks and the write must not
+	 * straddle it. */
+	video_irq_enabled = video_interrupt_pause();
+	if (format == ZZ_SCANOUT_FORMAT_NATIVE) {
+		scanout_format_clear();
+		applied = 1;
+	} else if (format == ZZ_SCANOUT_FORMAT_RGB4444_BE &&
+	           vs.colormode == MNTVA_COLOR_16BIT565 &&
+	           !(mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3) &
+	             MNTZORRO_STATUS_VCAP_ENABLED)) {
+		video_formatter_write(MNTVF_CMODE_4444, MNTVF_OP_COLORMODE);
+		scanout_format_active = 1;
+		applied = 1;
+	}
+	video_interrupt_restore(video_irq_enabled);
+	return applied;
+}
+
+uint16_t video_scanout_format_query(uint16_t *present)
+{
+	int available = scanout_format_hw_present();
+
+	if (present != NULL)
+		*present = (uint16_t)available;
+	return available ? ZZ_SCANOUT_FORMATS_RGB4444_BE : 0;
 }
 
 uint8_t stride_div = 1;
@@ -1389,6 +1457,8 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	video_formatter_write(vmode->polarity, MNTVF_OP_POLARITY);
 	video_formatter_write(video_formatter_scale_control((uint32_t)scalemode),
 	                      MNTVF_OP_SCALE);
+	/* The colour mode written below replaces any scan-out format override. */
+	scanout_format_active = 0;
 	video_formatter_write(colormode, MNTVF_OP_COLORMODE);
 	/* Layout/color changes must not interrupt an unchanged output signal:
 	 * a TMDS power-down forces receiver reacquisition even at the same

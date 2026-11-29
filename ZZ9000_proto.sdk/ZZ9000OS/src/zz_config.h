@@ -107,6 +107,12 @@ enum zz_config_key {
 	/* Present (value FWUP_CRC_ABI) when FWUP checks a CRC-32 armed through
 	 * REG_ZZ_FWUP_CRC_HI/LO (fw_update.h). */
 	ZZ_CONFIG_KEY_FWUP_CRC = 38,
+	/* Runtime capability, query only: present when the loaded bitstream
+	 * can scan out an alternative pixel format (REG_ZZ_SCANOUT_FORMAT).
+	 * The value is a bitmask of the supported formats, bit 0 =
+	 * big-endian RGB 4-4-4-4 (ZZ_SCANOUT_FORMATS_RGB4444_BE). Absent on
+	 * older firmware and on bitstreams without the formatter mode. */
+	ZZ_CONFIG_KEY_SCANOUT_FORMAT = 39,
 	ZZ_CONFIG_KEY_NUM
 };
 

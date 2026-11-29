@@ -30,6 +30,8 @@ static unsigned dma_configs, dma_starts;
 static uint32_t video_irq_enabled = 1;
 static unsigned inject_native_irq, deferred_native_irqs;
 static uint32_t videocap_zstate;
+static uint32_t reg7_value;
+static unsigned colormode_writes;
 static uint32_t videocap_live_geometry_reg;
 static uint32_t zorro_ram_write_data;
 static int mailbox_begin_result, mailbox_end_calls, mailbox_end_latched;
@@ -119,6 +121,8 @@ void test_xil_out32(uintptr_t address, uint32_t value)
 		uint16_t op = (uint16_t)value;
 
 		formatter_ops[op & 31U] = formatter_data;
+		if (op == MNTVF_OP_COLORMODE)
+			++colormode_writes;
 		if (op == MNTVF_OP_VIDEOCAP_ADDRESS) {
 			++videocap_address_writes;
 			videocap_address_write = formatter_data;
@@ -134,6 +138,8 @@ uint32_t test_xil_in32(uintptr_t address)
 		return clock_load;
 	if (address == MNTZ_BASE_ADDR + MNTZORRO_REG3)
 		return videocap_zstate;
+	if (address == MNTZ_BASE_ADDR + MNTZORRO_REG7)
+		return reg7_value;
 	if (address == MNTZ_BASE_ADDR + MNTZORRO_REG2)
 		return videocap_live_geometry_reg;
 	if (address == MNTZ_BASE_ADDR + MNTZORRO_REG1)
@@ -301,6 +307,146 @@ static void assert_geometry_pending(uint16_t request_serial)
 	assert(video_videocap_geometry_value(
 		ZZ_CONFIG_KEY_VCAP_GEOMETRY_APPLIED_SERIAL, NULL) !=
 		request_serial);
+}
+
+/* REG_ZZ_SCANOUT_FORMAT: the override reaches the formatter only with the
+ * bitstream capability, an RTG screen and a 565 mode; every mode set and
+ * an Amiga reset take it away again. */
+static void test_scanout_format(void)
+{
+	static const int other_colors[] = {
+		MNTVA_COLOR_8BIT, MNTVA_COLOR_15BIT, MNTVA_COLOR_32BIT,
+	};
+	unsigned writes;
+	uint16_t present;
+
+	/* ABI pins: drivers hard-code these values. */
+	assert(REG_ZZ_SCANOUT_FORMAT == 0x66);
+	assert(ZZ_CONFIG_KEY_SCANOUT_FORMAT == 39);
+	assert(MNTZORRO_CAP_SCANOUT_FORMAT == 0x20000000UL);
+	assert(MNTVF_CMODE_4444 == 4);
+	assert(ZZ_SCANOUT_FORMAT_NATIVE == 0 && ZZ_SCANOUT_FORMAT_RGB4444_BE == 1);
+	assert(ZZ_SCANOUT_FORMATS_RGB4444_BE == 1);
+
+	vs.framebuffer = capture_framebuffer;
+	assert(video_videocap_backing_reserve());
+	assert(video_videocap_backing_arm());
+	videocap_zstate = 1U << 21;
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+
+	/* Bitstream without the capability bit (every older image, and the
+	 * legacy-bitstream fallback build): the key reads absent and the
+	 * write changes nothing, not even a redundant formatter write. */
+	reg7_value = MNTZORRO_CAP_GAMMA_LUT;
+	present = 0xffffU;
+	assert(video_scanout_format_query(&present) == 0 && present == 0);
+	writes = colormode_writes;
+	assert(!video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(!video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+
+	/* With the capability the key reports the supported-format mask. */
+	reg7_value = MNTZORRO_CAP_GAMMA_LUT | MNTZORRO_CAP_SCANOUT_FORMAT;
+	present = 0;
+	assert(video_scanout_format_query(&present) ==
+	       ZZ_SCANOUT_FORMATS_RGB4444_BE && present == 1);
+
+	/* A 565 RTG screen takes the override; the firmware's own record of the
+	 * colour format stays 565 for the blitter and everything else. */
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVF_CMODE_4444);
+	assert(vs.colormode == MNTVA_COLOR_16BIT565);
+	assert(video_geom_diag.colormode == MNTVA_COLOR_16BIT565);
+
+	/* Unknown values are ignored and leave the override as it was. */
+	writes = colormode_writes;
+	assert(!video_set_scanout_format(2));
+	assert(!video_set_scanout_format(0x8000U));
+	assert(!video_set_scanout_format(0xffffU));
+	assert(colormode_writes == writes);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVF_CMODE_4444);
+
+	/* Value 0 goes back to the mode's own format, once. */
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+	writes = colormode_writes;
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+
+	/* A mode set clears it: the formatter gets the new mode's own colour
+	 * mode, and a later value 0 has nothing left to undo. */
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+	writes = colormode_writes;
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+	/* A custom-modeline commit is a mode set too. */
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	stage_custom_960(1024, UINT16_MAX);
+	assert(commit_custom(MNTVA_COLOR_16BIT565) == ZZ_CUSTOM_STATUS_OK);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+	writes = colormode_writes;
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+
+	/* A mode that is not 16-bit 565 refuses it. */
+	for (unsigned i = 0; i < sizeof(other_colors) / sizeof(other_colors[0]);
+	     i++) {
+		video_mode_init(ZZVMODE_1280x720, 0, other_colors[i]);
+		writes = colormode_writes;
+		assert(!video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+		assert(colormode_writes == writes);
+		assert(formatter_ops[MNTVF_OP_COLORMODE] == (uint32_t)other_colors[i]);
+	}
+
+	/* So does a screen that native capture owns. */
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	videocap_zstate = (1U << 21) | MNTZORRO_STATUS_VCAP_ENABLED;
+	writes = colormode_writes;
+	assert(!video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(colormode_writes == writes);
+	videocap_zstate = 1U << 21;
+
+	/* An Amiga reset clears it. */
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVF_CMODE_4444);
+	video_reset();
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_16BIT565);
+	writes = colormode_writes;
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+
+	/* Native capture takes the output with its own mode set and so drops
+	 * the override. RTG getting the output back does not reprogram the
+	 * colour mode and the override is not restored, so the formatter and
+	 * the firmware's record agree; a new RTG mode set allows it again. */
+	vs.framebuffer = capture_framebuffer;
+	assert(video_videocap_backing_reserve());
+	assert(video_videocap_backing_arm());
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVF_CMODE_4444);
+	videocap_zstate = (1U << 21) | MNTZORRO_STATUS_VCAP_ENABLED;
+	geometry_native_vblank();
+	assert(vs.colormode == MNTVA_COLOR_32BIT);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_32BIT);
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVA_COLOR_32BIT);
+	writes = colormode_writes;
+	assert(!video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_NATIVE));
+	assert(colormode_writes == writes);
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	assert(video_set_scanout_format(ZZ_SCANOUT_FORMAT_RGB4444_BE));
+	assert(formatter_ops[MNTVF_OP_COLORMODE] == MNTVF_CMODE_4444);
+
+	/* Leave the bitstream without the capability for the next tests. */
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	reg7_value = 0;
 }
 
 int main(void)
@@ -1080,6 +1226,8 @@ int main(void)
 	assert(mailbox_end_calls == 2 && mailbox_end_latched == 0);
 	dma_start_status = XST_SUCCESS;
 	mailbox_begin_result = 0;
+
+	test_scanout_format();
 
 	puts("video mode switch: PASS");
 	return 0;

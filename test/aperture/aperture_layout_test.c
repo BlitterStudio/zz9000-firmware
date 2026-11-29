@@ -189,15 +189,17 @@ static void test_runtime_ack_gate(void)
 	CHECK(!sdk_aperture_runtime_ack());
 }
 
-/* REG7 carries capability bits above the Z2 aperture size: bit 30 (gamma
- * LUT) on every current image, bit 31 (Fast RAM base) on Z3 Fast-RAM
- * images. Firmware strips them before sizing the aperture, so a Z2 image
- * still gets its canonical layout and an image with no size stays legacy. */
+/* REG7 carries capability bits above the Z2 aperture size: bits 30 (gamma
+ * LUT) and 29 (scan-out format) on every current image, bit 31 (Fast RAM
+ * base) on Z3 Fast-RAM images. Firmware strips them before sizing the
+ * aperture, so a Z2 image still gets its canonical layout and an image
+ * with no size stays legacy. */
 static void check_reg7_z2_layout(uint32_t aperture)
 {
 	struct sdk_aperture_layout expected;
 	const struct sdk_aperture_layout *layout;
-	uint32_t reg7 = aperture | MNTZORRO_CAP_GAMMA_LUT;
+	uint32_t reg7 = aperture | MNTZORRO_CAP_GAMMA_LUT |
+	                MNTZORRO_CAP_SCANOUT_FORMAT;
 
 	CHECK(sdk_aperture_layout_compute(aperture, &expected));
 	sdk_aperture_runtime_init(MNTZORRO_REG7_APERTURE_SIZE(reg7), 0);
@@ -223,7 +225,7 @@ static void check_reg7_z2_layout(uint32_t aperture)
 
 static void test_reg7_capability_bits(void)
 {
-	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xc0000000UL);
+	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xe0000000UL);
 	CHECK((SDK_APERTURE_BYTES_8M & MNTZORRO_REG7_CAPABILITY_MASK) == 0U);
 
 	check_reg7_z2_layout(SDK_APERTURE_BYTES_2M);
@@ -233,7 +235,8 @@ static void test_reg7_capability_bits(void)
 
 	/* A Z2 image reporting no aperture size stays on the legacy path. */
 	sdk_aperture_runtime_init(
-		MNTZORRO_REG7_APERTURE_SIZE(MNTZORRO_CAP_GAMMA_LUT), 0);
+		MNTZORRO_REG7_APERTURE_SIZE(MNTZORRO_CAP_GAMMA_LUT |
+		                            MNTZORRO_CAP_SCANOUT_FORMAT), 0);
 	CHECK(sdk_aperture_runtime_reported_size() == 0U);
 	CHECK(sdk_aperture_runtime_is_legacy());
 	CHECK(sdk_aperture_runtime_diag_state() ==
@@ -242,7 +245,8 @@ static void test_reg7_capability_bits(void)
 
 	/* zorro3-aga: both capability bits, no Z2 aperture. */
 	sdk_aperture_runtime_init(MNTZORRO_REG7_APERTURE_SIZE(
-		MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT), 1);
+		MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT |
+		MNTZORRO_CAP_SCANOUT_FORMAT), 1);
 	CHECK(sdk_aperture_runtime_reported_size() == 0U);
 	CHECK(sdk_aperture_runtime_is_zorro3());
 	CHECK(!sdk_aperture_runtime_is_legacy());

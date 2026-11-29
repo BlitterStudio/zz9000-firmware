@@ -98,6 +98,7 @@ localparam CMODE_8BIT=0;
 localparam CMODE_16BIT=1;
 localparam CMODE_32BIT=2;
 localparam CMODE_15BIT=3;
+localparam CMODE_4444=4; // scan-out only: big-endian 68k UWORD RRRRGGGGBBBBxxxx
 
 reg [11:0] screen_width;
 reg [11:0] screen_height;
@@ -562,7 +563,7 @@ begin
         scale_source_rows <= control_data_in[27:16];
         sprite_dbl <= control_data_in[3];
       end
-    OP_COLORMODE: colormode  <= control_data_in[1:0]; // FIXME
+    OP_COLORMODE: colormode  <= control_data_in[2:0];
     OP_VSYNC: vsync_request <= 1; //control_data[0];
     OP_MAX: begin
         screen_v_max <= control_data_in[27:16];
@@ -782,6 +783,12 @@ wire [7:0] blue16  = {pixout16[15:11], pixout16[15:13]};
 wire [7:0] red15   = {pixout16[4:0],   pixout16[4:2]};
 wire [7:0] green15 = {pixout16[9:5],   pixout16[9:7]};
 wire [7:0] blue15  = {pixout16[14:10], pixout16[14:12]};
+/* CMODE_4444: pixout16 is the 68k UWORD as the Amiga wrote it (the 565 path
+ * reads red from its bits 15-11 as well). Channels replicate their nibble;
+ * bits 3-0 are ignored. Named by output lane: [23:16] is VGA_R. */
+wire [7:0] r4444 = {pixout16[15:12], pixout16[15:12]};
+wire [7:0] g4444 = {pixout16[11:8],  pixout16[11:8]};
+wire [7:0] b4444 = {pixout16[7:4],   pixout16[7:4]};
 
 reg [3:0] counter_scanout_step;
 reg [3:0] counter_subpixel = 0;
@@ -1617,6 +1624,8 @@ always @(posedge dvi_clk) begin
     4'b1010: counter_scanout_step <= 1;
     4'b0011: counter_scanout_step <= 1; // 15 bit
     4'b1011: counter_scanout_step <= 3;
+    4'b0100: counter_scanout_step <= 1; // 4444, same fetch as 16 bit
+    4'b1100: counter_scanout_step <= 3;
   endcase
 
   /* A viewport with a left border primes scanout at viewport_x - 1. Full-
@@ -1642,6 +1651,9 @@ always @(posedge dvi_clk) begin
   else if (vga_colormode==CMODE_15BIT)
     // 15 bit 5r5g5b for shapeshifter
     pixout32_dly <= {8'b0,blue15,green15,red15};
+  else if (vga_colormode==CMODE_4444)
+    // 4-bit channels, replicated
+    pixout32_dly <= {8'b0,r4444,g4444,b4444};
   else
     pixout32_dly <= pixout32;
   pixout32_dly2 <= pixout32_dly;
@@ -1652,6 +1664,7 @@ always @(posedge dvi_clk) begin
     CMODE_8BIT:  pixout <= palout;
     CMODE_16BIT: pixout <= pixout32_dly;
     CMODE_15BIT: pixout <= pixout32_dly;
+    CMODE_4444:  pixout <= pixout32_dly;
     CMODE_32BIT: pixout <= pixout32_dly2;
   endcase
 

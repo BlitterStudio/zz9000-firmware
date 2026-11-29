@@ -2070,6 +2070,15 @@ int main() {
 					(void)video_set_gamma((uint16_t)zdata);
 					break;
 
+				case REG_ZZ_SCANOUT_FORMAT:
+					/* Scan-out format override (docs/scanout-format.md).
+					 * Ignored, with the output unchanged, unless the
+					 * bitstream supports it, RTG owns the scan-out and the
+					 * mode is 16-bit 565. Clients detect support through
+					 * ZZ_CONFIG_KEY_SCANOUT_FORMAT. */
+					(void)video_set_scanout_format((uint16_t)zdata);
+					break;
+
 				case REG_ZZ_SET_FEATURE:
 					switch (blitter_user1) {
 						case CARD_FEATURE_SECONDARY_PALETTE:
@@ -2830,6 +2839,10 @@ int main() {
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_FWUP_CRC) {
 						value = fw_update_crc_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_SCANOUT_FORMAT) {
+						/* runtime bitstream capability, not file content */
+						value = video_scanout_format_query(&present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);

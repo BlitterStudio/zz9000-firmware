@@ -126,6 +126,12 @@ static inline uint32_t videocap_control_width_only(uint32_t full_width)
  * ignore the op. 256 writes load a complete curve. */
 #define MNTVF_OP_GAMMA 34
 
+/* OP_COLORMODE value 4 (REG7 bit MNTZORRO_CAP_SCANOUT_FORMAT): scan out a
+ * 16-bit frame buffer as big-endian RGB 4-4-4-4. Values 0-3 are the
+ * MNTVA_COLOR_* modes. Only video_set_scanout_format sends it; a bitstream
+ * without the capability bit must never see it. */
+#define MNTVF_CMODE_4444 4
+
 enum zz_dpms_level {
 	ZZ_DPMS_ON,
 	ZZ_DPMS_STANDBY,
@@ -225,6 +231,16 @@ int video_videocap_backing_arm(void);
  * video_gamma_query reports the applied value, 0 when unsupported. */
 int video_set_gamma(uint16_t gamma_hundredths);
 uint16_t video_gamma_query(uint16_t *present);
+
+/* Scan-out format override (REG_ZZ_SCANOUT_FORMAT, config key
+ * ZZ_CONFIG_KEY_SCANOUT_FORMAT, docs/scanout-format.md). Takes a
+ * ZZ_SCANOUT_FORMAT_* value and returns 1 when it was applied, 0 when it
+ * was ignored. The override lives in the formatter only: vs.colormode keeps
+ * the mode's own colour format. Every mode set and every Amiga reset
+ * clears it. video_scanout_format_query reports the supported-format
+ * bitmask and sets *present when the loaded bitstream supports any. */
+int video_set_scanout_format(uint16_t format);
+uint16_t video_scanout_format_query(uint16_t *present);
 
 /* Runtime RTG scanout-geometry diagnostics (config keys 21-25):
  * value of a diagnostic key from the last video_mode_init snapshot. */
