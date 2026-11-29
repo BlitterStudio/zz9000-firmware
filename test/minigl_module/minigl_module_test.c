@@ -23,6 +23,7 @@
 #include "aar/app.h"
 #include "aar/ext_zz9000.h"
 #include "zzapp_services.h"
+#include "zzapp_gl_contract.h"
 #include "mw_ctx.h"
 #include "minigl_platform.h"
 #include "rix_drv.h"
@@ -245,7 +246,11 @@ static struct {
     uint32_t clear_color;
     uint32_t watch_address;
     int watch_hit;
-} g_fsc = { 0U, -1, 0U, 0U, 0U, 0 };
+    uint32_t features, stencil_address, stencil_config;
+    uint32_t scissor_start, scissor_end;
+    uint32_t clear_scissor_start, clear_scissor_end, clear_stencil_config;
+    unsigned stencil_addresses, stencil_triangles, stencil_clears;
+} g_fsc = { .reg = -1 };
 
 static uint32_t g_test_rix_status = RIX_DRV_STATUS_IDLE;
 /* While held lists exist, STATUS first reports idle this many times (the
@@ -253,6 +258,7 @@ static uint32_t g_test_rix_status = RIX_DRV_STATUS_IDLE;
 static unsigned g_test_rix_idle_first;
 static unsigned g_test_rix_soft_resets;
 static int g_test_rix_has_byte_swap;
+static uint32_t g_test_rix_stencil_cap;
 static uint32_t g_test_rix_control;
 static int test_rix_csr_read(uint32_t offset, uint32_t *value)
 {
@@ -264,6 +270,8 @@ static int test_rix_csr_read(uint32_t offset, uint32_t *value)
         *value = RIX_DRV_IDENTITY_VALUE;
     else if (offset == RIX_DRV_CSR_VERSION)
         *value = RIX_DRV_VERSION_VALUE;
+    else if (offset == RIX_DRV_CSR_STENCIL_CAP)
+        *value = g_test_rix_stencil_cap;
     else if (offset == RIX_DRV_CSR_STATUS && g_fetch_count != 0U) {
         if (g_test_rix_idle_first != 0U) {
             --g_test_rix_idle_first;
@@ -344,6 +352,17 @@ static void test_rix_fsc_word(uint32_t word)
             g_fsc.color_address = word;
         else if ((uint32_t)g_fsc.reg == RIX_REG_CLEAR_COLOR)
             g_fsc.clear_color = word;
+        else if ((uint32_t)g_fsc.reg == RIX_REG_FEATURE_ENABLE)
+            g_fsc.features = word;
+        else if ((uint32_t)g_fsc.reg == RIX_REG_STENCIL_BUFFER_ADDR) {
+            g_fsc.stencil_address = word;
+            ++g_fsc.stencil_addresses;
+        } else if ((uint32_t)g_fsc.reg == RIX_REG_STENCIL)
+            g_fsc.stencil_config = word;
+        else if ((uint32_t)g_fsc.reg == RIX_REG_SCISSOR_START)
+            g_fsc.scissor_start = word;
+        else if ((uint32_t)g_fsc.reg == RIX_REG_SCISSOR_END)
+            g_fsc.scissor_end = word;
         g_fsc.reg = -1;
         return;
     }
@@ -352,6 +371,17 @@ static void test_rix_fsc_word(uint32_t word)
         g_fsc.reg = (int)(word & 0xffU);
         break;
     case 2U:
+        if ((word & (RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_STENCIL)) ==
+            (RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_STENCIL)) {
+            assert((word & (RIX_FRAMEBUFFER_COLOR | RIX_FRAMEBUFFER_DEPTH)) == 0U);
+            assert(g_fsc.stencil_address != 0U);
+            ++g_fsc.stencil_clears;
+            g_fsc.clear_scissor_start = g_fsc.features & RIX_FEATURE_SCISSOR ?
+                                        g_fsc.scissor_start : 0U;
+            g_fsc.clear_scissor_end = g_fsc.features & RIX_FEATURE_SCISSOR ?
+                                      g_fsc.scissor_end : 0U;
+            g_fsc.clear_stencil_config = g_fsc.stencil_config;
+        }
         if ((word & (RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_COLOR)) ==
             (RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_COLOR) &&
             g_fsc.color_address != 0U) {
@@ -371,6 +401,10 @@ static void test_rix_fsc_word(uint32_t word)
         break;
     case 3U:
         ++g_test_rix_triangles;
+        if (g_fsc.features & RIX_FEATURE_STENCIL) {
+            assert(g_fsc.stencil_address != 0U);
+            ++g_fsc.stencil_triangles;
+        }
         g_fsc.skip = (word & 0x3ffU) / sizeof(uint32_t);
         break;
     case 4U:
@@ -1748,9 +1782,173 @@ static void test_direct_mailbox(const zzm_minigl_ops_v1_t *ops, void *context)
     ops->app_unbind(context);
     assert(!mailbox_leased && !g_fetch_count && !mailbox_pending);
     assert(card_pool.block_count == 0U);
+    g_fetch_hold = 0;
+    /* The lease rotates only colour. A native clear/draw still addresses
+     * the same private stencil attachment after a successful swap. */
+    g_test_rix_stencil_cap = RIX_DRV_STENCIL_CAP_VALUE;
+    assert(ops->app_bind_flags(context, 1U, direct | ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_OK);
+    mw = amiberry_transport_inproc_ctx();
+    draw = gl;
+    assert(mw && mw->present_select && mailbox_leased && mw->stencil);
+    index = mw->state.target.back;
+    active = (uint32_t)(uintptr_t)mw->stencil + MINIGL_RIX_TEXTURE_PAGE_BYTES;
+    draw->ClearStencil(1);
+    draw->Clear(0x4400U);
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(mw->state.target.back != index && g_fsc.stencil_address == active);
+    assert(!mw_host_bind_direct_rgb565(mw, front, back, spare, 32U));
+    draw->ClearStencil(3);
+    draw->Clear(0x0400U);
+    draw->Finish();
+    assert(draw->GetError() == 0U && g_fsc.stencil_address == active);
+    ops->app_unbind(context);
+    assert(!mailbox_leased && !g_fetch_count && !test_card_pool_holds(active));
+    g_test_rix_stencil_cap = 0U;
+    assert(card_pool.block_count == 0U);
 
     mailbox_model = display_latest = 0;
     g_test_rix_has_byte_swap = 0;
+}
+
+static void test_app_stencil(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    const void *gl = NULL;
+    const aar_gl *draw;
+    const uint32_t cls = CARD_POOL_CLASS_MINIGL_CONTEXT;
+    const uint32_t saved_limit = card_pool.class_limit[cls];
+    const uint32_t base_blocks = card_pool.block_count;
+    const uint32_t saved_width = display_width;
+    struct AmiberryContext *guest;
+    mw_ctx *mw;
+    mw_stencil_state *attachment;
+    uint8_t *payload;
+    unsigned addresses = g_fsc.stencil_addresses;
+    unsigned clears = g_fsc.stencil_clears;
+    unsigned draws = g_fsc.stencil_triangles;
+    int32_t value;
+
+    display_width = 1025U;
+    assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_E_INVAL);
+    assert(gl == NULL && card_pool.block_count == base_blocks);
+    display_width = saved_width;
+
+    assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
+                                        ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
+    g_test_rix_stencil_cap = RIX_DRV_STENCIL_CAP_VALUE ^ 1U;
+    assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_E_NOSYS);
+    assert(gl == NULL && amiberry_transport_inproc_ctx() == NULL);
+    assert(card_pool.block_count == base_blocks);
+
+    g_test_rix_stencil_cap = RIX_DRV_STENCIL_CAP_VALUE;
+    assert(ops->app_bind(context, 1U, &gl) == AAR_OK && gl != NULL);
+    draw = gl;
+    assert(draw->StencilFunc == NULL && draw->StencilOp == NULL &&
+           draw->StencilMask == NULL && draw->ClearStencil == NULL);
+    draw->GetIntegerv(0x0d57U, &value);
+    assert(value == 0 && draw->GetError() == 0U);
+    draw->Clear(0x4000U);
+    draw->Finish();
+    assert(g_fsc.stencil_addresses == addresses && g_fsc.stencil_clears == clears);
+    /* The quota permits the complete stock binding, but no stencil page. */
+    card_pool.class_limit[cls] = card_pool.class_used[cls];
+    ops->app_unbind(context);
+    assert(card_pool.block_count == base_blocks);
+    assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_E_NOMEM);
+    assert(gl == NULL && amiberry_transport_inproc_ctx() == NULL);
+    assert(card_pool.block_count == base_blocks);
+    card_pool.class_limit[cls] = saved_limit;
+
+    assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_OK);
+    draw = gl;
+    mw = amiberry_transport_inproc_ctx();
+    assert(mw != NULL && mw->rix_enabled && mw->stencil != NULL);
+    attachment = mw->stencil;
+    assert(draw->StencilFunc && draw->StencilOp && draw->StencilMask && draw->ClearStencil);
+    draw->GetIntegerv(0x0d57U, &value);
+    assert(value == 4 && draw->IsEnabled(0x0b90U) == 0U);
+    draw->GetIntegerv(0x0b92U, &value);
+    assert(value == 0x0207); /* GL_ALWAYS */
+    draw->GetIntegerv(0x0b98U, &value);
+    assert((uint32_t)value == UINT32_MAX);
+    draw->StencilFunc(0x0201U, 42, 0x15U);
+    draw->GetIntegerv(0x0b97U, &value);
+    assert(value == 15); /* GL_STENCIL_REF clamps to the attachment precision. */
+    draw->StencilFunc(0xdeadU, 0, 0U);
+    assert(draw->GetError() == 0x0500U);
+    draw->GetIntegerv(0x0b93U, &value);
+    assert(value == 0x15);
+    draw->StencilOp(0x1e01U, 0x1e03U, 0x150aU);
+    draw->StencilOp(0x1e00U, 0x8507U, 0x1e00U);
+    assert(draw->GetError() == 0x0500U); /* Wrap is outside GL 1.1. */
+    draw->GetIntegerv(0x0b95U, &value);
+    assert(value == 0x1e03);
+    draw->StencilMask(0x2aU);
+    draw->ClearStencil(-10);
+    draw->GetIntegerv(0x0b91U, &value);
+    assert(value == 6);
+    draw->Enable(0x0b90U);
+    assert(draw->IsEnabled(0x0b90U) != 0U);
+    draw->Enable(0x0c11U); /* GL_SCISSOR_TEST */
+    draw->Scissor(2, 3, 9, 11);
+    draw->ColorMask(1U, 0U, 0U, 1U);
+    draw->Clear(0x4400U);
+    assert(draw->GetError() == 0x0502U && g_fsc.stencil_clears == clears);
+    draw->Clear(0x0400U);
+    draw->Finish();
+    assert(draw->GetError() == 0U && g_fsc.stencil_clears == clears + 1U);
+    assert(g_fsc.clear_scissor_start == (3U << 16 | 2U));
+    assert(g_fsc.clear_scissor_end == (14U << 16 | 11U));
+    assert(g_fsc.clear_stencil_config == 0x0a657faaU);
+    assert(g_fsc.stencil_address == (uint32_t)(uintptr_t)attachment + MINIGL_RIX_TEXTURE_PAGE_BYTES);
+
+    draw->StencilMask(0U);
+    draw->Clear(0x0400U);
+    draw->StencilMask(0x2aU);
+    draw->Scissor(2, 3, 0, 11);
+    draw->Clear(0x0400U);
+    draw->Finish();
+    assert(draw->GetError() == 0U && g_fsc.stencil_clears == clears + 1U);
+
+    draw->ColorMask(1U, 1U, 1U, 1U);
+    draw->Disable(0x0c11U);
+    /* The shared raster counters span context binds; isolate these draws. */
+    minigl_raster_reset_frame_counters();
+    draw->Begin(4U);
+    draw->Vertex2f(-0.5f, -0.5f);
+    draw->Vertex2f(0.5f, -0.5f);
+    draw->Vertex2f(0.0f, 0.5f);
+    draw->StencilMask(0U); /* State cannot mutate between Begin and End. */
+    draw->End();
+    assert(draw->GetError() == 0x0502U);
+    draw->Finish();
+    assert(g_fsc.stencil_triangles == draws + 1U);
+    assert(g_fsc.stencil_config == 0x0a657faaU);
+    assert(minigl_raster_draws_hardware() == 1U);
+    draw->Disable(0x0b90U);
+    assert(!draw->IsEnabled(0x0b90U));
+    draw->Begin(1U); /* Lines would otherwise use the CPU. */
+    draw->Vertex2f(-0.5f, -0.5f);
+    draw->Vertex2f(0.5f, -0.5f);
+    draw->End();
+    assert(draw->GetError() == 0x0502U);
+    assert(minigl_raster_draws_hardware() == 1U);
+    assert(minigl_raster_draws_software() == 0U);
+
+    guest = amiberry_context(mini_CurrentContext);
+    payload = amiberry_command(guest, MW_TARGET, 24U);
+    assert(payload != NULL);
+    mw_put_be32(payload, display_width - 1U);
+    mw_put_be32(payload + 4U, display_height);
+    mw_put_be32(payload + 8U, 3U);
+    mw_put_be32(payload + 12U, 24U);
+    mw_put_be32(payload + 16U, display_width - 1U);
+    mw_put_be32(payload + 20U, display_height);
+    assert(amiberry_flush(guest));
+    assert(draw->GetError() == 0x0502U);
+    assert(mw->width == display_width && mw->stencil == attachment);
+    ops->app_unbind(context);
+    assert(card_pool.block_count == base_blocks);
+    g_test_rix_stencil_cap = 0U;
 }
 
 /* A colour clear: one command, 48 bytes. */
@@ -1797,7 +1995,7 @@ int main(void)
     uint32_t handle;
     const void *gl = NULL;
     void *module_allocation;
-    uint32_t quarantined_kept[MINIGL_RIX_COMMAND_BUFFERS + 4U];
+    uint32_t quarantined_kept[MINIGL_RIX_COMMAND_BUFFERS + 5U];
     unsigned quarantined_kept_count = 0U;
     uint32_t quarantined_owner = 0U;
     setup_host_memory();
@@ -2808,7 +3006,7 @@ int main(void)
     assert(amiberry_transport_inproc_ctx()->rix_submit_mode ==
            RIX_DRV_SUBMIT_MEMFETCH);
     ops->app_unbind(context);
-    assert(ops->app_bind_flags(context, 1U, 16U, &gl) == AAR_E_INVAL);
+    assert(ops->app_bind_flags(context, 1U, 32U, &gl) == AAR_E_INVAL);
 
     /*
      * copy_bound must honour the bound layout byte for byte (it used to
@@ -2927,6 +3125,7 @@ int main(void)
     display_pitch = 1280U;
     display_format = 1U;
     display_layout = 2U;
+    test_app_stencil(ops, context);
 
     display_latest = 0;
     hold_flip = 1;
@@ -3112,11 +3311,14 @@ int main(void)
 
         assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
                                             ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
-        assert(ops->app_bind_flags(context, 1U, 0U, &gl) == 0 && gl != NULL);
+        g_test_rix_stencil_cap = RIX_DRV_STENCIL_CAP_VALUE;
+        assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == 0 && gl != NULL);
         draw = (const aar_gl *)gl;
         assert(minigl_raster_hardware_available());
         g_fetch_hold = 1;
         g_fetch_wedged = 1;
+        draw->Enable(0x0b90U);
+        draw->StencilOp(0x1e00U, 0x1e00U, 0x1e01U);
         draw->VertexPointer(2, 0x1406U, 8, quad);
         draw->EnableClientState(0x8074U);
         draw->DrawArrays(0x0005U, 0, 4);
@@ -3126,13 +3328,14 @@ int main(void)
             (void)minigl_raster_try_feed(RIX_DRV_FEED_SOURCE_SCHEDULER);
         assert(g_fetch_count != 0U);
         mw = amiberry_transport_inproc_ctx();
-        assert(mw != NULL);
+        assert(mw != NULL && mw->stencil != NULL);
         for (step = 0U; step < MINIGL_RIX_COMMAND_BUFFERS; ++step)
             if (mw->rix_command_buffer_addresses[step] != 0U)
                 kept[(*kept_count)++] = mw->rix_command_buffer_addresses[step];
         for (step = 0U; step < 3U; ++step)
             kept[(*kept_count)++] = mw->color_buffer_addresses[step];
         kept[(*kept_count)++] = mw->depth_buffer_address;
+        kept[(*kept_count)++] = (uint32_t)(uintptr_t)mw->stencil + MINIGL_RIX_TEXTURE_PAGE_BYTES;
         quarantines = mw_rix_quarantine_count();
         g_test_rix_soft_resets = 0U;
 
@@ -3145,6 +3348,7 @@ int main(void)
         g_fetch_hold = 0;
         g_fetch_wedged = 0;
         g_fetch_count = 0U;
+        g_test_rix_stencil_cap = 0U;
     }
     {
         /* An ARM app's outstanding ring still defers wire packets: dispatch

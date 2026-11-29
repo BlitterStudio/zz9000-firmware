@@ -101,6 +101,7 @@ struct mw_ctx {
     uint8_t  present_submit_rgb565[3];
     uint32_t present_submit_frame[3];
     uint8_t  *depth_buffer;
+    mw_stencil_state *stencil;
     uint8_t  *texture_pool;
     uint32_t texture_pool_bytes;
 
@@ -165,6 +166,11 @@ static inline void mw_ctx_retire_wire_draws(mw_ctx *c)
     c->draw_resident_retired = c->draw_resident_serial;
     c->draw_index_retired = c->draw_index_serial;
 }
+/* Native GL additions; they do not extend MW_TARGET or MW_CLEAR. */
+int mw_ctx_attach_stencil(mw_ctx *c);
+void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
+                          float depth);
+
 
 /* zzapp_gl adds presentation timing and reads the physical RGB565 samples. */
 void mw_ctx_diag_add_wait(mw_ctx *c, uint32_t copy_us, uint32_t flip_us,

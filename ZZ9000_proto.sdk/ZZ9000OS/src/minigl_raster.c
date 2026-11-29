@@ -6,6 +6,7 @@
 #include "mw_state.h"
 #include "mw_draw.h"
 #include "minigl_profile.h"
+#include "rix_cmd.h"
 
 #include <limits.h>
 #include <math.h>
@@ -91,12 +92,14 @@
 #define ZZ9K_MGL_TEX_STORAGE_MASK 0x7fffU
 #endif
 #define GL_DEPTH_BUFFER_BIT 0x00000100U
+#define GL_STENCIL_BUFFER_BIT 0x00000400U
 
 #define RASTER_ERR_MEMORY 1U
 #define RASTER_ERR_STATE 2U
 #define RASTER_ERR_TEXTURE 4U
 #define RASTER_ERR_VERTEX 8U
 #define RASTER_ERR_MATRIX 16U
+#define RASTER_ERR_REQUIRED_HARDWARE 32U
 
 typedef struct TextureLevel {
     uint32_t offset;
@@ -520,7 +523,8 @@ static void rix_cpu_dirty_note_current(void)
 {
     if (!minigl_rix_backend_available(&g_rix))
         return;
-    rix_cpu_dirty_note(g_buffers.color, pixels() * 2U);
+    if (g_buffers.stencil_address == 0U || !target_is_rgb565_only(&g_buffers))
+        rix_cpu_dirty_note(g_buffers.color, pixels() * 2U);
     rix_cpu_dirty_note(g_buffers.depth, pixels() * 2U);
 }
 
@@ -659,6 +663,8 @@ static int rix_make_cpu_visible_now(void)
 {
     MiniGLRasterBuffers replacement;
 
+    if (g_buffers.stencil_address != 0U && !minigl_raster_stencil_supported())
+        return 0;
     if (!rix_target_is_rgb565())
         return 1;
     if (!minigl_rix_backend_surface_is_rgb565(&g_rix)) {
@@ -674,6 +680,10 @@ static int rix_make_cpu_visible_now(void)
         return 1;
     }
     if (target_is_rgb565_only(&g_buffers)) {
+        /* Readbacks use the colour shadow; keep the leased RGB565 target
+         * installed and convert only depth for the CPU. */
+        if (g_buffers.stencil_address != 0U)
+            return minigl_rix_backend_drain(&g_rix) && rix_make_cpu_depth_visible();
         if (g_rix_cpu_fallback_target_handler == NULL ||
             !minigl_rix_backend_drain(&g_rix))
             return 0;
@@ -716,8 +726,12 @@ int minigl_raster_submit_present(void)
 {
     if (!ready())
         return 0;
+    if (g_buffers.stencil_address != 0U && !minigl_raster_stencil_supported())
+        return 0;
     if (!rix_target_is_rgb565())
         return 1;
+    if (g_buffers.stencil_address != 0U && !rix_prepare_depth())
+        return 0;
     return minigl_rix_backend_submit(&g_rix);
 }
 
@@ -787,7 +801,8 @@ int minigl_raster_present_is_bottom_up(void)
  * GPU pass. */
 int minigl_raster_drain(void)
 {
-    if (!ready())
+    if (!ready() ||
+        (g_buffers.stencil_address != 0U && !minigl_raster_stencil_supported()))
         return 0;
     return minigl_rix_backend_drain(&g_rix);
 }
@@ -873,6 +888,8 @@ void minigl_raster_target_retire(void)
     g_rix_depth_z16 = 0;
     g_buffers.color = NULL;
     g_buffers.depth = NULL;
+    g_buffers.stencil_address = 0U;
+    g_rix.stencil_target_address = 0U;
 }
 
 /* Convert one colour buffer that is not the active raster target: the same
@@ -917,7 +934,8 @@ int minigl_raster_quiesce(void)
         g_rix_abandoned = 0;
         return 1;
     }
-    result = minigl_raster_finish();
+    result = g_buffers.stencil_address != 0U ? minigl_raster_drain() :
+                                             minigl_raster_finish();
     if (result)
         result = minigl_rix_backend_drain(&g_rix);
     if (result) {
@@ -944,6 +962,14 @@ void minigl_raster_set_cpu_fallback_target_handler(
 static int rix_cpu_visible(void)
 {
     return minigl_raster_finish();
+}
+
+static int rix_cpu_draw_permitted(void)
+{
+    if (g_buffers.stencil_address == 0U)
+        return 1;
+    g_error |= RASTER_ERR_REQUIRED_HARDWARE;
+    return 0;
 }
 
 
@@ -1002,6 +1028,13 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
         return 0;
     }
     count = (uint32_t)buffers->width * buffers->height;
+    if (buffers->stencil_address != 0U &&
+        (!minigl_raster_stencil_supported() ||
+         !minigl_raster_stencil_geometry_valid(buffers->width, buffers->height) ||
+         (buffers->stencil_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U ||
+         count > buffers->stencil_bytes ||
+         count - 1U > UINT32_MAX - buffers->stencil_address))
+        return 0;
     if (buffers->mailbox_color &&
         (!target_is_rgb565_only(buffers) ||
          ((uintptr_t)buffers->color & (MINIGL_RIX_MAILBOX_COLOR_ALIGNMENT - 1U)) != 0U ||
@@ -1022,6 +1055,7 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
         !minigl_raster_finish())
         return 0;
     g_buffers = *buffers;
+    g_rix.stencil_target_address = buffers->stencil_address;
     g_rix.mailbox_color_address = buffers->mailbox_color ?
         (uintptr_t)buffers->color : 0U;
     if (g_rix_surface != g_buffers.color) {
@@ -1036,6 +1070,7 @@ void minigl_raster_release_buffers(void)
 {
     memset(&g_buffers, 0, sizeof(g_buffers));
     g_rix.mailbox_color_address = 0U;
+    g_rix.stencil_target_address = 0U;
     g_rix_surface = NULL;
     g_rix_surface_rgb565 = 0;
     g_rix_depth_z16 = 0;
@@ -1060,6 +1095,26 @@ uint32_t minigl_raster_get_error(void)
     return error;
 }
 
+int minigl_raster_take_required_hardware_error(void)
+{
+    int rejected = (g_error & RASTER_ERR_REQUIRED_HARDWARE) != 0U;
+
+    g_error &= ~RASTER_ERR_REQUIRED_HARDWARE;
+    return rejected;
+}
+
+int minigl_raster_stencil_geometry_valid(uint32_t width, uint32_t height)
+{
+    return width != 0U && height != 0U &&
+           width <= RASTER_MAX_WIDTH && height <= RASTER_MAX_HEIGHT &&
+           width <= 0x7ffU && height <= 0x7ffU && width * height <= 0xfffffU;
+}
+
+int minigl_raster_stencil_supported(void)
+{
+    return g_rix.available && !g_rix.error && g_rix.driver.stencil_bits == RIX_STENCIL_BITS;
+}
+
 int minigl_raster_configure(uint32_t width, uint32_t height)
 {
     MiniGLRasterBuffers buffers;
@@ -1070,6 +1125,9 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
+    if (g_buffers.stencil_address != 0U &&
+        (width != g_buffers.width || height != g_buffers.height))
+        return 0;
     g_frame_draws_hardware = 0U;
     g_frame_draws_software = 0U;
     g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
@@ -1089,6 +1147,8 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
 
 void minigl_raster_reset(void)
 {
+    if (g_buffers.stencil_address != 0U && !minigl_raster_drain())
+        return;
     (void)minigl_raster_finish();
     minigl_rix_backend_reset(&g_rix);
     g_error = 0U;
@@ -3638,6 +3698,7 @@ void minigl_raster_init(void)
     }
     minigl_rix_backend_reinit(&g_rix,
                               g_rix_platform_set ? &g_rix_platform : NULL);
+    g_rix.stencil_target_address = g_buffers.stencil_address;
     memset(&g_rix_diagnostics, 0, sizeof(g_rix_diagnostics));
     g_rix_depth_z16 = 0;
     g_rix_cpu_fallbacks = 0U;
@@ -3699,6 +3760,36 @@ void minigl_raster_reset_textures(void)
         g_bound_texture_info[index] = &g_default_texture;
 }
 
+static void rix_clear_stencil_target(uint32_t mask, uint32_t color, uint32_t depth)
+{
+    uint32_t rgb_mask = g_state.color_mask & 7U;
+
+    if (rgb_mask == 0U)
+        mask &= ~GL_COLOR_BUFFER_BIT;
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) == 0U)
+        mask &= ~GL_DEPTH_BUFFER_BIT;
+    if (g_state.stencil.write_mask == 0U)
+        mask &= ~GL_STENCIL_BUFFER_BIT;
+    if (mask == 0U ||
+        ((g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U &&
+         (g_state.scissor_w == 0U || g_state.scissor_h == 0U)))
+        return;
+    /* Reject unsupported colour writes before preparing, or the rejected
+     * clear could still quantize the CPU-format target in place. */
+    if (!minigl_raster_stencil_supported() ||
+        !minigl_rix_backend_available(&g_rix) ||
+        ((mask & GL_COLOR_BUFFER_BIT) != 0U && rgb_mask != 7U) ||
+        !rix_prepare_target() ||
+        !minigl_rix_backend_clear(&g_rix, g_buffers.width, g_buffers.height,
+                                  (uintptr_t)g_buffers.color, (uintptr_t)g_buffers.depth,
+                                  mask, color, depth)) {
+        g_error |= RASTER_ERR_REQUIRED_HARDWARE;
+        return;
+    }
+    if ((mask & GL_COLOR_BUFFER_BIT) != 0U)
+        mark_dirty(0, 0, (int)g_buffers.width - 1, (int)g_buffers.height - 1);
+}
+
 void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
 {
     int x0 = 0;
@@ -3712,10 +3803,14 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
 
     if (!ready())
         return;
+    if (g_buffers.stencil_address != 0U) {
+        rix_clear_stencil_target(mask, color, depth);
+        return;
+    }
     /*
      * Apply the write masks before either clear path: glDepthMask(GL_FALSE)
-     * must keep the depth buffer intact (there is no stencil buffer, so a
-     * stencil-only clear is a no-op). The colour path already derives from
+     * must keep the depth buffer intact. A legacy stencil-only clear is
+     * a no-op. The colour path derives from
      * the per-channel colour mask below.
      */
     clear_mask = mask;
@@ -4325,7 +4420,7 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
     if (rix_draw(mode, vertex_stride, vertex_base_offset, NULL, first, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
-    } else {
+    } else if (rix_cpu_draw_permitted()) {
         uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
@@ -4374,7 +4469,7 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
     if (rix_draw(mode, vertex_stride, vertex_base_offset, indices, 0U, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
-    } else {
+    } else if (rix_cpu_draw_permitted()) {
         uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
@@ -5146,6 +5241,8 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
 static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
                           uint32_t flags, const uint32_t *edge_mask, uint32_t reason)
 {
+    if (!rix_cpu_draw_permitted())
+        return;
     ++g_frame_draws_software;
     minigl_profile_count(MGLP_N_DRAW_SW, 1U);
     minigl_profile_fallback(reason, rix_draw_triangles(mode, count));

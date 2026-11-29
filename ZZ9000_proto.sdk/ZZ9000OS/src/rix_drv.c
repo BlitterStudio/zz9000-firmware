@@ -324,7 +324,7 @@ static int rix_drv_send_packet(struct rix_drv *driver, const uint32_t *commands,
 
 int rix_drv_init(struct rix_drv *driver, const struct rix_drv_config *config)
 {
-    uint32_t identity, version;
+    uint32_t version;
 
     if (driver == NULL || config == NULL)
         return RIX_DRV_BAD_ARGUMENT;
@@ -359,6 +359,7 @@ int rix_drv_init(struct rix_drv *driver, const struct rix_drv_config *config)
     driver->fifo_capacity = RIX_DRV_FIFO_LEGACY_VACANCY;
     driver->available = 0;
     driver->enabled = 0;
+    driver->stencil_bits = 0U;
     driver->fifo_vacancy_estimate = 0U;
     driver->device_reads = 0U;
 
@@ -367,11 +368,13 @@ int rix_drv_init(struct rix_drv *driver, const struct rix_drv_config *config)
         config->fifo_write == NULL ||
         config->submit_mode > RIX_DRV_SUBMIT_MEMFETCH)
         return RIX_DRV_UNAVAILABLE;
-    identity = rix_drv_read(driver, RIX_DRV_CSR_IDENTITY);
-    version = rix_drv_read(driver, RIX_DRV_CSR_VERSION);
-    if (identity != RIX_DRV_IDENTITY_VALUE ||
-        (version & 0xffff0000U) != (RIX_DRV_VERSION_VALUE & 0xffff0000U))
+    if (rix_drv_read(driver, RIX_DRV_CSR_IDENTITY) != RIX_DRV_IDENTITY_VALUE)
         return RIX_DRV_UNAVAILABLE;
+    version = rix_drv_read(driver, RIX_DRV_CSR_VERSION);
+    if ((version & 0xffff0000U) != (RIX_DRV_VERSION_VALUE & 0xffff0000U))
+        return RIX_DRV_UNAVAILABLE;
+    if (rix_drv_read(driver, RIX_DRV_CSR_STENCIL_CAP) == RIX_DRV_STENCIL_CAP_VALUE)
+        driver->stencil_bits = 4U;
     driver->available = 1;
     return RIX_DRV_OK;
 }

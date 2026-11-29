@@ -274,6 +274,8 @@ static int minigl_app_bind_flags(void *context, uint32_t surface_id,
     minigl_module_context_t *module = context;
     int status;
 
+    if (out_gl)
+        *out_gl = 0;
     if (!module || !module->reclaim || !module->reclaim->create_owner ||
         module->app_owner != 0U ||
         !module->reclaim->create_owner(

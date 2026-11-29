@@ -23,6 +23,7 @@
 #include "minigl_renderer.h"
 #include "mw_ctx.h"
 #include "mw_types.h"
+#include "rix_cmd.h"
 #include "amiberry_private.h"
 #include "zzm_minigl_host.h"
 
@@ -474,6 +475,21 @@ static int zzapp_gl_direct_layout(unsigned mailbox)
 #define ENTER() zzapp_api_enter()
 #define LEAVE() zzapp_api_leave()
 #define ZZAPP_GL_MAX_CLIP_PLANES 0x0d32U
+#define ZZAPP_GL_STENCIL_BUFFER_BIT  0x00000400U
+#define ZZAPP_GL_STENCIL_CLEAR_VALUE 0x0b91U
+#define ZZAPP_GL_STENCIL_FUNC        0x0b92U
+#define ZZAPP_GL_STENCIL_VALUE_MASK  0x0b93U
+#define ZZAPP_GL_STENCIL_FAIL        0x0b94U
+#define ZZAPP_GL_STENCIL_DEPTH_FAIL  0x0b95U
+#define ZZAPP_GL_STENCIL_DEPTH_PASS  0x0b96U
+#define ZZAPP_GL_STENCIL_REF         0x0b97U
+#define ZZAPP_GL_STENCIL_WRITEMASK   0x0b98U
+#define ZZAPP_GL_STENCIL_BITS        0x0d57U
+
+#ifdef AAR_ZZ9000_GL_BIND_STENCIL4
+_Static_assert(ZZAPP_GL_BIND_STENCIL4 == AAR_ZZ9000_GL_BIND_STENCIL4,
+               "AAR stencil bind flag");
+#endif
 
 /* Solve modelview^T * eye_plane = equation in the front end's precision. */
 static int clip_plane_to_eye(float out[4], const double *matrix,
@@ -527,7 +543,7 @@ static int clip_plane_to_eye(float out[4], const double *matrix,
     return 1;
 }
 
-static struct AmiberryContext *clip_context(void)
+static struct AmiberryContext *app_state_context(void)
 {
     struct AmiberryContext *c = amiberry_context(CTX);
 
@@ -545,7 +561,7 @@ static void w_ClipPlane(uint32_t plane, const double *equation)
     float eye[4];
 
     ENTER();
-    c = clip_context();
+    c = app_state_context();
     if (c) {
         if (index >= MW_USER_CLIP_PLANES)
             amiberry_error(c, GL_INVALID_ENUM);
@@ -562,7 +578,7 @@ static void w_ClipPlane(uint32_t plane, const double *equation)
 
 static void set_clip_enabled(uint32_t index, int enable)
 {
-    struct AmiberryContext *c = clip_context();
+    struct AmiberryContext *c = app_state_context();
     mw_state *s;
     uint8_t bit;
 
@@ -574,20 +590,154 @@ static void set_clip_enabled(uint32_t index, int enable)
         s->user_clip_mask ^= bit;
 }
 
-enum { CLIP_QUERY_OTHER = -1, CLIP_QUERY_INVALID = -2 };
+/* Compare and operation values in RasterIX register order. The wrap
+ * operations are not part of GL 1.1 and are not advertised by the AAR table. */
+static const uint16_t stencil_compare_names[] = {
+    GL_ALWAYS, GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL
+};
+static const uint16_t stencil_op_names[] = {
+    [RIX_STENCIL_KEEP] = 0x1e00U, [RIX_STENCIL_ZERO] = GL_ZERO,
+    [RIX_STENCIL_REPLACE] = GL_REPLACE, [RIX_STENCIL_INCR] = 0x1e02U,
+    [RIX_STENCIL_DECR] = 0x1e03U, [RIX_STENCIL_INVERT] = 0x150aU,
+    [RIX_STENCIL_INCR_WRAP] = UINT16_MAX, [RIX_STENCIL_DECR_WRAP] = UINT16_MAX
+};
 
-static int32_t clip_query(uint32_t pname)
+static int stencil_code(uint32_t token, const uint16_t *names, unsigned count)
+{
+    unsigned i;
+
+    for (i = 0U; i < count; ++i)
+        if (names[i] != UINT16_MAX && token == names[i])
+            return (int)i;
+    return -1;
+}
+
+static mw_stencil_state *app_stencil_state(void)
+{
+    mw_ctx *mw = amiberry_transport_inproc_ctx();
+
+    return mw != NULL ? mw->stencil : NULL;
+}
+
+static void set_stencil_enabled(mw_stencil_state *s, uint8_t enabled)
+{
+    struct AmiberryContext *c = app_state_context();
+
+    if (c != NULL && s->enabled != enabled && amiberry_flush(c))
+        s->enabled = enabled;
+}
+
+static void w_StencilFunc(uint32_t func, int32_t ref, uint32_t mask)
+{
+    struct AmiberryContext *c;
+    mw_stencil_state *s;
+    int code;
+
+    ENTER();
+    c = app_state_context();
+    s = app_stencil_state();
+    if (c != NULL && s != NULL) {
+        code = stencil_code(func, stencil_compare_names,
+                            sizeof(stencil_compare_names) / sizeof(stencil_compare_names[0]));
+        if (code < 0)
+            amiberry_error(c, GL_INVALID_ENUM);
+        else if (amiberry_flush(c)) {
+            s->value.func = (uint8_t)code;
+            s->value.ref = (uint8_t)(ref < 0 ? 0 : ref > (int32_t)RIX_STENCIL_VALUE_MASK ?
+                                                        (int32_t)RIX_STENCIL_VALUE_MASK : ref);
+            s->value.read_mask = (uint8_t)(mask & RIX_STENCIL_VALUE_MASK);
+            s->read_mask = mask;
+        }
+    }
+    LEAVE();
+}
+
+static void w_StencilOp(uint32_t fail, uint32_t zfail, uint32_t zpass)
+{
+    struct AmiberryContext *c;
+    mw_stencil_state *s;
+    unsigned count = sizeof(stencil_op_names) / sizeof(stencil_op_names[0]);
+    int f, zf, zp;
+
+    ENTER();
+    c = app_state_context();
+    s = app_stencil_state();
+    if (c != NULL && s != NULL) {
+        f = stencil_code(fail, stencil_op_names, count);
+        zf = stencil_code(zfail, stencil_op_names, count);
+        zp = stencil_code(zpass, stencil_op_names, count);
+        if (f < 0 || zf < 0 || zp < 0)
+            amiberry_error(c, GL_INVALID_ENUM);
+        else if (amiberry_flush(c)) {
+            s->value.fail = (uint8_t)f;
+            s->value.zfail = (uint8_t)zf;
+            s->value.zpass = (uint8_t)zp;
+        }
+    }
+    LEAVE();
+}
+
+static void w_StencilMask(uint32_t mask)
+{
+    struct AmiberryContext *c;
+    mw_stencil_state *s;
+
+    ENTER();
+    c = app_state_context();
+    s = app_stencil_state();
+    if (c != NULL && s != NULL && amiberry_flush(c)) {
+        s->value.write_mask = (uint8_t)(mask & RIX_STENCIL_VALUE_MASK);
+        s->write_mask = mask;
+    }
+    LEAVE();
+}
+
+static void w_ClearStencil(int32_t value)
+{
+    mw_stencil_state *s;
+
+    ENTER();
+    s = app_stencil_state();
+    if (s != NULL && app_state_context() != NULL)
+        s->value.clear = (uint8_t)((uint32_t)value & RIX_STENCIL_VALUE_MASK);
+    LEAVE();
+}
+
+/* 1: value written, 0: handled by MiniGL, -1: invalid inside Begin/End. */
+static int app_state_query(uint32_t pname, int32_t *value)
 {
     uint32_t index = pname - GL_CLIP_PLANE0;
+    const mw_stencil_state *s;
 
-    if (pname != ZZAPP_GL_MAX_CLIP_PLANES && index >= MW_USER_CLIP_PLANES)
-        return CLIP_QUERY_OTHER;
-    if (!clip_context())
-        return CLIP_QUERY_INVALID;
-    if (pname == ZZAPP_GL_MAX_CLIP_PLANES)
-        return (int32_t)MW_USER_CLIP_PLANES;
-    return (amiberry_transport_inproc_ctx()->state.user_clip_mask &
-            (1U << index)) != 0U;
+    if (pname == ZZAPP_GL_MAX_CLIP_PLANES || index < MW_USER_CLIP_PLANES) {
+        if (!app_state_context())
+            return -1;
+        *value = pname == ZZAPP_GL_MAX_CLIP_PLANES ? (int32_t)MW_USER_CLIP_PLANES :
+            (amiberry_transport_inproc_ctx()->state.user_clip_mask & (1U << index)) != 0U;
+        return 1;
+    }
+    if (pname != ZZAPP_GL_STENCIL_BITS &&
+        (pname < GL_STENCIL_TEST || pname > ZZAPP_GL_STENCIL_WRITEMASK))
+        return 0;
+    s = app_stencil_state();
+    if (s == NULL)
+        return 0;
+    if (!app_state_context())
+        return -1;
+    switch (pname) {
+    case ZZAPP_GL_STENCIL_BITS:        *value = RIX_STENCIL_BITS; break;
+    case GL_STENCIL_TEST:             *value = s->enabled; break;
+    case ZZAPP_GL_STENCIL_CLEAR_VALUE: *value = s->value.clear; break;
+    case ZZAPP_GL_STENCIL_FUNC:       *value = stencil_compare_names[s->value.func]; break;
+    case ZZAPP_GL_STENCIL_VALUE_MASK: *value = (int32_t)s->read_mask; break;
+    case ZZAPP_GL_STENCIL_FAIL:       *value = stencil_op_names[s->value.fail]; break;
+    case ZZAPP_GL_STENCIL_DEPTH_FAIL: *value = stencil_op_names[s->value.zfail]; break;
+    case ZZAPP_GL_STENCIL_DEPTH_PASS: *value = stencil_op_names[s->value.zpass]; break;
+    case ZZAPP_GL_STENCIL_REF:        *value = s->value.ref; break;
+    case ZZAPP_GL_STENCIL_WRITEMASK:  *value = (int32_t)s->write_mask; break;
+    default: return 0;
+    }
+    return 1;
 }
 
 static void w_Begin(uint32_t mode) { ENTER(); GLBegin(CTX, mode); LEAVE(); }
@@ -607,10 +757,13 @@ static void w_Color4ubv(const uint8_t *v) { ENTER(); GLColor4ubv(CTX, (GLubyte *
 static void w_Enable(uint32_t cap)
 {
     uint32_t index = cap - GL_CLIP_PLANE0;
+    mw_stencil_state *s;
 
     ENTER();
     if (index < MW_USER_CLIP_PLANES)
         set_clip_enabled(index, 1);
+    else if (cap == GL_STENCIL_TEST && (s = app_stencil_state()) != NULL)
+        set_stencil_enabled(s, 1);
     else
         MGLSetState(CTX, cap, 1);
     LEAVE();
@@ -618,10 +771,13 @@ static void w_Enable(uint32_t cap)
 static void w_Disable(uint32_t cap)
 {
     uint32_t index = cap - GL_CLIP_PLANE0;
+    mw_stencil_state *s;
 
     ENTER();
     if (index < MW_USER_CLIP_PLANES)
         set_clip_enabled(index, 0);
+    else if (cap == GL_STENCIL_TEST && (s = app_stencil_state()) != NULL)
+        set_stencil_enabled(s, 0);
     else
         MGLSetState(CTX, cap, 0);
     LEAVE();
@@ -629,10 +785,19 @@ static void w_Disable(uint32_t cap)
 static uint8_t w_IsEnabled(uint32_t cap)
 {
     uint8_t result;
+    int32_t value;
 
     ENTER();
-    result = cap - GL_CLIP_PLANE0 < MW_USER_CLIP_PLANES ?
-             clip_query(cap) > 0 : GLIsEnabled(CTX, cap);
+    if (cap != GL_STENCIL_TEST && cap - GL_CLIP_PLANE0 >= MW_USER_CLIP_PLANES) {
+        result = GLIsEnabled(CTX, cap);
+        LEAVE();
+        return result;
+    }
+    switch (app_state_query(cap, &value)) {
+    case 1: result = value != 0; break;
+    case -1: result = 0U; break;
+    default: result = GLIsEnabled(CTX, cap); break;
+    }
     LEAVE();
     return result;
 }
@@ -645,7 +810,24 @@ static void w_CullFace(uint32_t mode) { ENTER(); GLCullFace(CTX, mode); LEAVE();
 static void w_FrontFace(uint32_t mode) { ENTER(); GLFrontFace(CTX, mode); LEAVE(); }
 static void w_ShadeModel(uint32_t mode) { ENTER(); GLShadeModel(CTX, mode); LEAVE(); }
 static void w_PolygonMode(uint32_t face, uint32_t mode) { ENTER(); GLPolygonMode(CTX, face, mode); LEAVE(); }
-static void w_Clear(uint32_t mask) { ENTER(); GLClear(CTX, mask); LEAVE(); }
+static void w_Clear(uint32_t mask)
+{
+    mw_ctx *mw;
+    struct AmiberryContext *c;
+
+    ENTER();
+    mw = amiberry_transport_inproc_ctx();
+    if (!mw || !mw->stencil) {
+        GLClear(CTX, mask);
+    } else if ((c = app_state_context()) != NULL) {
+        if ((mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
+                      ZZAPP_GL_STENCIL_BUFFER_BIT)) != 0U)
+            amiberry_error(c, GL_INVALID_VALUE);
+        else if (mask != 0U && amiberry_flush(c))
+            mw_ctx_clear_native(mw, mask, c->clear, (float)c->clear_depth);
+    }
+    LEAVE();
+}
 static void w_ClearColor(float r, float g, float b, float a) { ENTER(); GLClearColor(CTX, r, g, b, a); LEAVE(); }
 static void w_Viewport(int32_t x, int32_t y, int32_t w, int32_t h) { ENTER(); GLViewport(CTX, x, y, w, h); LEAVE(); }
 static void w_Scissor(int32_t x, int32_t y, int32_t w, int32_t h) { ENTER(); GLScissor(CTX, x, y, w, h); LEAVE(); }
@@ -683,7 +865,6 @@ static void w_Flush(void) { ENTER(); GLFlush(CTX); LEAVE(); }
 #define ZZAPP_GL_FRONT 0x0404U
 #define ZZAPP_GL_BACK 0x0405U
 #define ZZAPP_GL_FOG_COLOR 0x0b66U
-#define ZZAPP_GL_STENCIL_BITS 0x0d57U
 static uint32_t swap_target_name(uint32_t mode)
 {
     return mode == ZZAPP_GL_FRONT || mode == ZZAPP_GL_FRONT_LEFT ?
@@ -718,38 +899,60 @@ static const uint8_t *w_GetString(uint32_t name)
     LEAVE();
     return r;
 }
-/* There is no stencil attachment. Handle this query without creating a
- * front-end GL_INVALID_ENUM; other names still go through the front end. */
+/* A stock context keeps the existing GL_STENCIL_BITS query. */
 static void w_GetIntegerv(uint32_t pname, int32_t *params)
 {
     int32_t value;
+    int query;
 
     ENTER();
-    if (pname == ZZAPP_GL_STENCIL_BITS) {
-        if (params)
-            *params = 0;
-    } else {
-        value = clip_query(pname);
-        if (value == CLIP_QUERY_OTHER)
+    query = app_state_query(pname, &value);
+    if (query > 0 && params)
+        *params = value;
+    else if (query == 0) {
+        if (pname == ZZAPP_GL_STENCIL_BITS) {
+            if (params)
+                *params = 0;
+        } else
             GLGetIntegerv(CTX, pname, params);
-        else if (value >= 0 && params)
-            *params = value;
     }
     LEAVE();
 }
 static void w_GetFloatv(uint32_t pname, float *params)
 {
     int32_t value;
+    int query;
 
     ENTER();
-    value = clip_query(pname);
-    if (value == CLIP_QUERY_OTHER)
+    query = app_state_query(pname, &value);
+    if (query == 0)
         GLGetFloatv(CTX, pname, params);
-    else if (value >= 0 && params)
+    else if (query > 0 && params)
         *params = (float)value;
     LEAVE();
 }
-static uint32_t w_GetError(void) { uint32_t r; ENTER(); r = GLGetError(CTX); LEAVE(); return r; }
+static uint32_t w_GetError(void)
+{
+    uint32_t result;
+    mw_ctx *mw;
+
+    ENTER();
+    mw = amiberry_transport_inproc_ctx();
+    if (mw && mw->stencil) {
+        struct AmiberryContext *c = app_state_context();
+
+        if (c != NULL)
+            (void)amiberry_flush(c);
+    }
+    result = GLGetError(CTX);
+    if (mw && mw->stencil) {
+        if (result == GL_NO_ERROR)
+            result = mw->error;
+        mw->error = 0U;
+    }
+    LEAVE();
+    return result;
+}
 static void w_Hint(uint32_t target, uint32_t mode) { ENTER(); GLHint(CTX, target, mode); LEAVE(); }
 static void w_PixelStorei(uint32_t pname, int32_t param) { ENTER(); GLPixelStorei(CTX, pname, param); LEAVE(); }
 static void w_Perspective(double fovy, double aspect, double zNear, double zFar) {
@@ -781,24 +984,26 @@ static void w_MultMatrixd(const double *m) { ENTER(); GLMultMatrixd(CTX, m); LEA
 static void w_GetDoublev(uint32_t pname, double *out)
 {
     int32_t value;
+    int query;
 
     ENTER();
-    value = clip_query(pname);
-    if (value == CLIP_QUERY_OTHER)
+    query = app_state_query(pname, &value);
+    if (query == 0)
         GLGetDoublev(CTX, pname, out);
-    else if (value >= 0 && out)
+    else if (query > 0 && out)
         *out = (double)value;
     LEAVE();
 }
 static void w_GetBooleanv(uint32_t pname, uint8_t *out)
 {
     int32_t value;
+    int query;
 
     ENTER();
-    value = clip_query(pname);
-    if (value == CLIP_QUERY_OTHER)
+    query = app_state_query(pname, &value);
+    if (query == 0)
         GLGetBooleanv(CTX, pname, out);
-    else if (value >= 0 && out)
+    else if (query > 0 && out)
         *out = value != 0;
     LEAVE();
 }
@@ -859,7 +1064,7 @@ static void w_CopyTexSubImage2D(uint32_t target, int32_t level, int32_t dx,
 static void w_TexEnvfv(uint32_t target, uint32_t pname, const float *v) { ENTER(); GLTexEnvfv(CTX, target, pname, v); LEAVE(); }
 
 
-static void fill_table(void)
+static void fill_table(int stencil)
 {
     memset(&g_table, 0, sizeof(g_table));
     g_table.size = (uint32_t)sizeof(g_table);
@@ -937,8 +1142,12 @@ static void fill_table(void)
     g_table.LockArrays = w_LockArrays;
     g_table.UnlockArrays = w_UnlockArrays;
 
-    /* Leave unsupported operations NULL, including stencil, display
-     * lists and attribute stacks. */
+    if (stencil) {
+        g_table.StencilFunc = w_StencilFunc;
+        g_table.StencilOp = w_StencilOp;
+        g_table.StencilMask = w_StencilMask;
+        g_table.ClearStencil = w_ClearStencil;
+    }
     g_table.ClearDepth = w_ClearDepth;
     g_table.ColorMask = w_ColorMask;
     g_table.PolygonOffset = w_PolygonOffset;
@@ -1011,6 +1220,8 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
     uint32_t buffers[3];
     uint32_t bytes;
     int mailbox;
+    int stencil = (flags & ZZAPP_GL_BIND_STENCIL4) != 0U;
+    int result = AAR_E_NOMEM;
     mw_ctx *mw;
     const char *present_mode;
 
@@ -1019,13 +1230,16 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
     if (!surface_id ||
         (flags & ~(AAR_ZZ9000_GL_BIND_DIRECT_PRESENT | AAR_ZZ9000_GL_BIND_SYNC_PRESENT |
                    AAR_ZZ9000_GL_BIND_SYNC_RIX_FEED |
-                   AAR_ZZ9000_GL_BIND_INLINE_RIX_FEED)) != 0U)
+                   AAR_ZZ9000_GL_BIND_INLINE_RIX_FEED |
+                   ZZAPP_GL_BIND_STENCIL4)) != 0U)
         return AAR_E_INVAL;
     if (g_bound)
         return AAR_E_BUSY;
     if (zzapp_display_bound(&w, &h, &pitch, &format, &front, &back) != AAR_OK)
         return AAR_E_INVAL;
     if (!w || !h || w > MW_MAX_DIMENSION || h > MW_MAX_DIMENSION || !pitch)
+        return AAR_E_INVAL;
+    if (stencil && !minigl_raster_stencil_geometry_valid(w, h))
         return AAR_E_INVAL;
     if (format != AAR_FMT_RGB565 && format != AAR_FMT_BGRA8888)
         return AAR_E_INVAL;
@@ -1070,19 +1284,18 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
         return AAR_E_NOMEM;
     }
     mw = amiberry_transport_inproc_ctx();
+    if (stencil && (!mw || !mw->rix_enabled || !minigl_raster_stencil_supported())) {
+        result = AAR_E_NOSYS;
+        goto close_failed;
+    }
     if (g_zero_copy && (!mw || !mw_host_bind_direct_rgb565(mw, front, back, 0U,
                                                             bytes))) {
         g_zero_copy = 0U;
         present_mode = "copy (direct buffer bind)";
     }
-    if (!zzapp_gl_configure_targets(w, h, g_zero_copy ? 2U : 3U)) {
-        amiberry_inproc_close();
-        g_zero_copy = 0U;
-        g_mailbox_direct = 0U;
-        minigl_raster_set_async_feed(0);
-        minigl_platform_set_memfetch_enabled(1);
-        return AAR_E_NOMEM;
-    }
+    if (!zzapp_gl_configure_targets(w, h, g_zero_copy ? 2U : 3U) ||
+        (stencil && !mw_ctx_attach_stencil(mw)))
+        goto close_failed;
     if (g_mailbox_direct) {
         int leased = mw && mw->rix_enabled && zzapp_gl_mailbox_lease(1) == AAR_OK;
 
@@ -1112,7 +1325,7 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
         minigl_platform_logf("[app] gl feed: async %s",
                              (flags & AAR_ZZ9000_GL_BIND_INLINE_RIX_FEED) != 0U ?
                              "inline" : "memfetch");
-    fill_table();
+    fill_table(stencil);
     g_bound = 1;
     g_surface_id = surface_id;
 #if defined(MINIGL_MODULE)
@@ -1130,6 +1343,14 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
     if (out)
         *out = &g_table;
     return AAR_OK;
+
+close_failed:
+    amiberry_inproc_close();
+    g_zero_copy = 0U;
+    g_mailbox_direct = 0U;
+    minigl_raster_set_async_feed(0);
+    minigl_platform_set_memfetch_enabled(1);
+    return result;
 }
 
 static void zzapp_gl_clear_present_id(uint32_t source)
@@ -1706,7 +1927,7 @@ static int zzapp_gl_swap_frame(uint64_t frame_id)
     }
     if (outgoing >= 3U || g_present_count == 2U)
         goto done;
-    if (frame_id != 0U && mw->state.target.back == outgoing)
+    if ((frame_id != 0U || mw->stencil != NULL) && mw->state.target.back == outgoing)
         goto done;
     zzapp_gl_enqueue(mw, outgoing, frame_id);
     status = AAR_OK;

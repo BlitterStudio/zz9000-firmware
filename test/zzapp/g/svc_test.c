@@ -906,13 +906,15 @@ static void test_gl_table_copy_preserves_missing_calls(void)
     direct.version = AAR_GL_VERSION_11;
     direct.Begin = (void *)(uintptr_t)0x12345678U;
     direct.ClearDepth = (void *)(uintptr_t)0x12345678U;
+    direct.StencilFunc = (void *)(uintptr_t)0x12345678U;
     CHECK(zzapp_svc_copy_gl(&app, &direct) == AAR_OK);
     CHECK(app.size == direct.size);
     CHECK(app.version == AAR_GL_VERSION_11);
     entries = (uintptr_t *)(void *)((uint8_t *)&app + offsetof(aar_gl, Begin));
     for (i = 0; i < zzapp_svc_gl_count(); ++i) {
         if (i == gl_slot(offsetof(aar_gl, Begin)) ||
-            i == gl_slot(offsetof(aar_gl, ClearDepth)))
+            i == gl_slot(offsetof(aar_gl, ClearDepth)) ||
+            i == gl_slot(offsetof(aar_gl, StencilFunc)))
             CHECK(entries[i] == zzapp_svc_gl_veneer(i));
         else
             CHECK(entries[i] == 0U);
@@ -973,6 +975,12 @@ static void test_descriptor_shapes(void)
                                             sizeof(void *)));
     CHECK(gl->arguments == 0U);
     CHECK(gl->vfp_words == 2U);
+    gl = zzapp_svc_gl_descriptor(gl_slot(offsetof(aar_gl, StencilFunc)));
+    CHECK(gl->arguments == 3U);
+    CHECK(gl->result == ZZAPP_SVC_RETURN_VOID);
+    CHECK(zzapp_svc_gl_descriptor(gl_slot(offsetof(aar_gl, StencilOp)))->arguments == 3U);
+    CHECK(zzapp_svc_gl_descriptor(gl_slot(offsetof(aar_gl, StencilMask)))->arguments == 1U);
+    CHECK(zzapp_svc_gl_descriptor(gl_slot(offsetof(aar_gl, ClearStencil)))->arguments == 1U);
     api = zzapp_svc_api_descriptor((uint32_t)((offsetof(aar_api, should_stop) -
                                                offsetof(aar_api, exit)) /
                                               sizeof(void *)));

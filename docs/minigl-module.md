@@ -147,9 +147,6 @@ In smooth polygon point mode a new boundary vertex uses its interpolated
 color. Flat shading still uses the original provoking vertex.
 This does not add clip planes to the 68k wire protocol.
 
-App GL reports `GL_STENCIL_BITS` as 0. There is no stencil buffer, and the
-app's `glStencil*` calls have no effect.
-
 The binding draws into and reads the swap target. In copy mode it rotates
 three colour targets and presents the back one; the front target is the frame
 the last swap queued. The front end opens an in-process context drawing and
@@ -157,6 +154,39 @@ reading the front target, so the module selects `GL_BACK` for both at bind and
 maps `glDrawBuffer` and `glReadBuffer` of `GL_FRONT` and `GL_FRONT_LEFT` to it.
 Without that, each frame's draws land in the previous frame's buffer and the
 buffer a swap seals keeps its initial `0x000000ff` fill or an older frame.
+
+### App stencil
+
+Bindings that request `AAR_ZZ9000_GL_BIND_STENCIL4` need RasterIX EF with
+the STN1 capability. The module returns `AAR_E_NOSYS` if the renderer
+cannot provide stencil, `AAR_E_NOMEM` if it cannot allocate the attachment,
+and `AAR_E_INVAL` for dimensions outside 1 to 1024 pixels wide by 1 to 768
+pixels high. The AAR bind wrapper returns NULL on failure. Bindings without
+the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
+function slots NULL. The 68k wire-v9 renderer does not use stencil.
+
+The attachment starts at zero and has four stencil bits in one byte per
+pixel. It stays with the context when its colour targets rotate, including
+direct mailbox presentation. Changing render dimensions while bound fails
+with `GL_INVALID_OPERATION` and leaves the current targets intact. Unbind
+and bind again to use a different size. If the renderer cannot retire work
+at teardown, the module quarantines the affected allocation owners.
+
+`GL_STENCIL_TEST` starts disabled. `glStencilFunc` clamps the reference
+to 0 through 15, and the test uses the low four bits of its comparison
+mask. `glStencilOp` accepts the GL 1.1 operations `KEEP`, `ZERO`, `REPLACE`,
+`INCR`, `DECR` and `INVERT`. `glStencilMask` applies its low four bits to
+both fragment updates and `glClear(GL_STENCIL_BUFFER_BIT)`. Clear uses the
+bottom four bits of `glClearStencil`, obeys the scissor box, and works with
+the stencil test disabled. The binding exposes stencil state queries;
+stencil pixel readback is not supported.
+
+All draws in this binding use RasterIX, even with the stencil test
+disabled. A draw that would require the software renderer, or a submission
+after the renderer fails, reports `GL_INVALID_OPERATION`. RasterIX RGB565
+cannot write arbitrary individual RGB channels. A draw or a clear that
+requests a partial RGB write fails with `GL_INVALID_OPERATION`.
+A stencil-only clear works regardless of the RGB write mask.
 
 The [app runtime's extension table](app-runtime.md#app-interface) describes
 firmware and module build-id reporting.

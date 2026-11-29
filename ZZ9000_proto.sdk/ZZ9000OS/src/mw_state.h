@@ -11,6 +11,7 @@
 #include <string.h>
 #include <math.h>
 #include "mw_types.h"
+#include "minigl_renderer.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -69,6 +70,14 @@ typedef struct mw_texgen_state {
 } mw_texgen_state;
 
 #define MW_USER_CLIP_PLANES 6U
+
+/* Allocated only for a native app with a stencil attachment. Keep the GL
+ * masks for queries; the renderer snapshot uses only four bits. */
+typedef struct mw_stencil_state {
+    ZZ9KMiniGLStencilState value;
+    uint32_t read_mask, write_mask;
+    uint8_t enabled;
+} mw_stencil_state;
 
 typedef struct mw_state {
     mw_target_state target;
