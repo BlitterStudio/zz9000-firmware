@@ -49,15 +49,6 @@ static int check_all_mode_clock_metadata(void)
 	return ok;
 }
 
-/* Rows whose tuple is outside the PLL's range. Each needs a different pixel
- * clock to get inside it, and rtg/mode_timing.h in the drivers repeats the
- * clocks of the RTG rows. */
-static int legacy_out_of_range(int index)
-{
-	return index == ZZVMODE_720x576 || index == ZZVMODE_1600x1200 ||
-	       index == ZZVMODE_720x576_NS_NTSC;
-}
-
 static int check_all_mode_pll_ranges(void)
 {
 	int i;
@@ -71,13 +62,11 @@ static int check_all_mode_pll_ranges(void)
 			pfd_mhz <= PLL_PFD_MAX_MHZ &&
 			vco_mhz >= PLL_VCO_MIN_MHZ && vco_mhz <= PLL_VCO_MAX_MHZ;
 
-		if (in_range == legacy_out_of_range(i)) {
+		if (!in_range) {
 			fprintf(stderr,
-				"mode %d %dx%d PLL tuple %d/%d/%d (PFD %.2f MHz, VCO %.1f MHz) is %s\n",
+				"mode %d %dx%d PLL tuple %d/%d/%d (PFD %.2f MHz, VCO %.1f MHz) is outside the PLL range\n",
 				i, mode->hres, mode->vres, mode->mul, mode->div,
-				mode->div2, pfd_mhz, vco_mhz,
-				in_range ? "in range: drop it from legacy_out_of_range()"
-					 : "outside the PLL range");
+				mode->div2, pfd_mhz, vco_mhz);
 			ok = 0;
 		}
 	}
