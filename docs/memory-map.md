@@ -132,6 +132,13 @@ allocations, including `aar_shared_alloc` blocks, need no ARM cache
 maintenance for the 68k. The 68k's own caches are not covered; see
 [app-runtime.md](app-runtime.md).
 
+Cache coherence does not order posted DDR writes against a separate command
+register. Before forwarding an ARM-serviced register access or publishing an
+SDK doorbell, the Zorro II/III bridge waits for the AXI write responses for
+earlier host DDR stores. This orders command publication; it does not wait
+for ARM command execution or rendering to finish, and it does not replace
+the host's cache flushes.
+
 The PL310 is shared by both Cortex-A9 cores. Its r3p3 TRM “Background
 operations” rule forbids a maintenance-register write while a way operation is
 active. Firmware cache maintenance must therefore use `l2_maint_*`; the wrapper

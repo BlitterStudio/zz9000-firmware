@@ -37,14 +37,14 @@ for module admission, memory ownership and reset.
 | Amiberry Trap Transport   |             | ZZ9000 Hardware Transport     |
 | (uae.resource, host GPU)  |             | - Card-side double-buffer ring|
 |                           |             | - 68k CacheClearE maintenance |
-|                           |             | - MNTZorro early-DTACK doorbell|
+|                           |             | - MNTZorro doorbell (no ARM)  |
 +---------------------------+             +-------------------------------+
                                                            |
 ====================== Zorro II / Zorro III Bus ===========|===============
                                                            v
                                           +-------------------------------+
                                           | FPGA / MNTZorro Logic         |
-                                          | - Early DTACK on doorbell     |
+                                          | - Doorbell DTACK after DDR B  |
                                           | - Direct register aperture    |
                                           +-------------------------------+
                                                            |
@@ -377,9 +377,11 @@ To minimize bus turnaround latency, the transport uses **double-buffered packet 
 - The 68k signals the card by writing to the 16-bit doorbell register:
   - Zorro III Direct Register: `cd_BoardAddr + 0x1108` (`ZZ9K_REG_SDK_DOORBELL`).
   - Zorro II Register: `cd_BoardAddr + 0x0108`.
-- In `mntzorro.v`, writes to `SDK_REG_DOORBELL` trigger **early DTACK**:
-  - The FPGA asserts DTACK immediately upon latching the register write, without waiting for the ARM to poll or acknowledge.
-- The FPGA sets `MNTZORRO_STATUS_SDK_DOORBELL` after acknowledging the write.
+- The FPGA waits for AXI write responses for earlier host DDR stores before
+  publishing the doorbell and acknowledging the register write.
+- With no outstanding writes, acknowledgement is immediate. It never waits
+  for ARM polling, service, or acknowledgement.
+- The FPGA sets `MNTZORRO_STATUS_SDK_DOORBELL` when it acknowledges the write.
 - Core 0 calls the module host doorbell and publishes work to core 1.
 - Core 1 runs the registered worker; packet parsing remains on core 1.
 
@@ -393,7 +395,7 @@ it does not wait for that packet's rendering fence.
     [ Assemble Packet ]
     [ Write Slot ]
     [ Cache Flush ]
-    [ Ring Doorbell ] -----> (MNTZorro Early DTACK)
+    [ Ring Doorbell ] -----> (MNTZorro DTACK after DDR writes complete)
     [ Check Accept ] <----- Fast handshake: Framing valid? Slot queued?
     RETURN SUCCESS (0)
            |
@@ -702,9 +704,9 @@ The ZZ9000 transport returns the exact status values specified by the Wire v9 Br
 ### 8.1 Submission traffic
 
 The client rings one doorbell after publishing a packet, rather than
-handshaking each GL command. The FPGA acknowledges the doorbell without
-waiting for ARM service. Ring-space and rendering-fence waits are separate
-from that acknowledgement.
+handshaking each GL command. The FPGA acknowledges the doorbell after earlier
+host DDR writes complete, without waiting for ARM service. Ring-space and
+rendering-fence waits are separate from that acknowledgement.
 
 ### 8.2 Bus Traffic Comparison: Wire v9 vs Legacy MGL5 (GLQuake)
 GLQuake frame profile (640x480, timedemo demo1, ~2,000 visible vertices per frame):
