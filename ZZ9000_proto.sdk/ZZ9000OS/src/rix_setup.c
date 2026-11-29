@@ -38,13 +38,6 @@ static uint32_t rix_float_bits(float value)
     return bits;
 }
 
-static float rix_bits_float(uint32_t bits)
-{
-    float value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
 #define RIX_C(x) ((float)(x) / 255.0f)
 #define RIX_C8(x) RIX_C(x), RIX_C(x+1), RIX_C(x+2), RIX_C(x+3), RIX_C(x+4), RIX_C(x+5), RIX_C(x+6), RIX_C(x+7)
 #define RIX_C64(x) RIX_C8(x), RIX_C8(x+8), RIX_C8(x+16), RIX_C8(x+24), RIX_C8(x+32), RIX_C8(x+40), RIX_C8(x+48), RIX_C8(x+56)
@@ -217,11 +210,11 @@ int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
     normals.nx2 = (float)wx[2] * area_inv;
     normals.ny1 = (float)wy[1] * area_inv;
     normals.ny2 = (float)wy[2] * area_inv;
+    /* The top-left rule is applied by Rasterizer.v itself: an edge counts a
+     * pixel with W == 0 only when its X/Y increments mark it inclusive
+     * (edge*Inclusive).  The descriptor therefore carries the unbiased
+     * edge-function values, as upstream's Rasterizer::rasterize does. */
     for (i = 0U; i < 3U; ++i) {
-        int top_left = (wx[i] > 0) || (wx[i] == 0 && wy[i] > 0);
-        if (!top_left) {
-            wi[i] -= 1;
-        }
         triangle->words[RIX_WORD_W_INIT + i] = (uint32_t)wi[i];
         triangle->words[RIX_WORD_W_X + i] = (uint32_t)wx[i];
         triangle->words[RIX_WORD_W_Y + i] = (uint32_t)wy[i];
@@ -298,56 +291,5 @@ int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
     normals.ny1 = (float)wy1 * area_inv;
     normals.ny2 = (float)wy2 * area_inv;
     rix_setup_texture_planes(triangle, v0, v1, v2, &normals);
-    return 1;
-}
-
-int rix_triangle_in_band(const RixTriangle *triangle, uint16_t line_start, uint16_t line_end)
-{
-    uint16_t start_y, end_y;
-    if (triangle == NULL) {
-        return 0;
-    }
-    start_y = (uint16_t)(triangle->words[RIX_WORD_BB_START] >> 16);
-    end_y = (uint16_t)(triangle->words[RIX_WORD_BB_END] >> 16);
-    return end_y >= line_start && start_y < line_end;
-}
-
-int rix_triangle_increment(RixTriangle *triangle, uint16_t line_start, uint16_t line_end)
-{
-    uint16_t start_y;
-    int32_t diff;
-    unsigned int i;
-    if (!rix_triangle_in_band(triangle, line_start, line_end)) {
-        return 0;
-    }
-    start_y = (uint16_t)(triangle->words[RIX_WORD_BB_START] >> 16);
-    if (start_y >= line_start) {
-        return 1;
-    }
-    /* Rasterizer.v runs in LINE_MODE on ZZ9000: bounding boxes stay in
-     * absolute bottom-up coordinates and the hardware starts scanning at
-     * max(bbStart_y, RENDER_CONFIG Y offset) while evaluating the descriptor
-     * from its initial values.  Advance the edge functions and interpolants
-     * to the band start so they match the first scanned row; tbby, the
-     * interpolator position, stays relative to the absolute bounding box. */
-    diff = (int32_t)line_start - (int32_t)start_y;
-    for (i = 0U; i < 3U; ++i) {
-        triangle->words[RIX_WORD_W_INIT + i] += (uint32_t)((int32_t)triangle->words[RIX_WORD_W_Y + i] * diff);
-    }
-    for (i = 0U; i < 2U; ++i) {
-        float value = rix_bits_float(triangle->words[RIX_WORD_DEPTH + i]);
-        value += rix_bits_float(triangle->words[RIX_WORD_DEPTH_Y + i]) * (float)diff;
-        triangle->words[RIX_WORD_DEPTH + i] = rix_float_bits(value);
-    }
-    for (i = 0U; i < 4U; ++i) {
-        float value = rix_bits_float(triangle->words[RIX_WORD_COLOR + i]);
-        value += rix_bits_float(triangle->words[RIX_WORD_COLOR_Y + i]) * (float)diff;
-        triangle->words[RIX_WORD_COLOR + i] = rix_float_bits(value);
-    }
-    for (i = 0U; i < 3U; ++i) {
-        float value = rix_bits_float(triangle->words[RIX_WORD_TEXTURE + i]);
-        value += rix_bits_float(triangle->words[RIX_WORD_TEXTURE_Y + i]) * (float)diff;
-        triangle->words[RIX_WORD_TEXTURE + i] = rix_float_bits(value);
-    }
     return 1;
 }

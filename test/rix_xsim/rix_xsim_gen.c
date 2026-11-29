@@ -1,10 +1,10 @@
 /*
  * Host-side RasterIX scene generator for the XSim ZZ9000 wrapper harness.
  *
- * Emits the verified per-band RasterIX_IF protocol (see rix_bin.h in the
- * MiniGL worktree) plus an analytic reference frame per scene, rendered with
- * the exact Rasterizer.v edge rules so compare_frames.py can gate full-frame
- * output instead of point samples.
+ * Emits RasterIX EF command streams built by the firmware's rix_cmd.c,
+ * rix_setup.c and rix_drv.c, plus an analytic reference frame per scene,
+ * rendered with the exact Rasterizer.v edge rules so compare_frames.py can
+ * gate full-frame output instead of point samples.
  *
  * Build and run inside gcc:13 (see run_scenes.sh):
  *   gcc -std=c99 -Wall -Wextra -Werror \

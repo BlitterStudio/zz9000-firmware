@@ -14,15 +14,12 @@ OUTPUT_DOCKER=$(cygpath -aw "$OUTPUT")
 export MSYS_NO_PATHCONV=1
 PROFILE=${RASTERIX_PROFILE:-zz9000}
 REVISION=${RASTERIX_REVISION:-9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0}
-MINIGL_ROOT=${MINIGL_ROOT:-D:/Github/zz9000-minigl-worktree/ZZ9000_proto.sdk/ZZ9000OS/src}
-MINIGL_DOCKER=$(cygpath -aw "$MINIGL_ROOT")
 docker run --rm \
     -e RASTERIX_PROFILE="$PROFILE" \
     -e RASTERIX_REVISION="$REVISION" \
     -e RASTERIX_EXPERIMENT="${RASTERIX_EXPERIMENT:-}" \
     -v "$ROOT_DOCKER:/src:ro" \
     -v "$OUTPUT_DOCKER:/out" \
-    -v "$MINIGL_DOCKER:/minigl:ro" \
     -v zz9000-rasterix-harness-cache:/cache \
     ubuntu:24.04 \
     bash -lc '
@@ -94,11 +91,11 @@ build_one() {
     obj="/cache/vobj-${RASTERIX_PROFILE}-${revision}-tmu$tmu"
     build="/cache/build-${RASTERIX_PROFILE}-${revision}-tmu$tmu"
     top="/cache/top-tmu$tmu.v"
-    c_backend_args="-DC_UNTEXTURED=false -DC_TRACE=false"
+    trace_define=-DC_TRACE=false
     trace_args=
     verilator_args=
     if test "${RASTERIX_EXPERIMENT:-}" = e3; then
-        c_backend_args="-DC_UNTEXTURED=true -DC_TRACE=true"
+        trace_define=-DC_TRACE=true
         trace_args=--trace
         verilator_args="--x-assign unique --x-initial unique"
     fi
@@ -119,19 +116,19 @@ build_one() {
         -DRIX_CORE_THREADED_RASTERIZATION="$threaded" -DRIX_CORE_THREADED_RASTERIZATION_DISPLAY_LIST_SIZE="$display_list_size" \
         -DRIX_CORE_COLOR_BUFFER_LOC_0=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_1=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_2=0x01C00000 \
         -DRIX_CORE_DEPTH_BUFFER_LOC=0x01A00000 -DRIX_CORE_STENCIL_BUFFER_LOC=0x01900000 \
-        -DRIX_C_ROOT=/minigl $c_backend_args -DCMAKE_BUILD_TYPE=Release
+        $trace_define -DCMAKE_BUILD_TYPE=Release
     cmake --build "$build" --parallel "$(nproc)"
     if test "${RASTERIX_EXPERIMENT:-}" = e3; then
         result=0
         for seed in 1 2; do
-            if ! timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-c}" \
+            if ! timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-gl}" \
                     +verilator+rand+reset+2 "+verilator+seed+$seed"; then
                 result=1
             fi
         done
         return "$result"
     fi
-    timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-c}"
+    timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-gl}"
 }
 
 for tmu in $tmu_list; do
