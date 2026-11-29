@@ -287,6 +287,20 @@ writes and masked stencil clears apply the write mask per bit; a clear is
 clipped to the framebuffer and scissor. The register and target rules are in
 `rtl/zz9k_rix/README.md`, the RTL changes in `rtl/rasterix/PATCHES.md`.
 
+The stencil build also defines `VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE`
+(`zz9000_project.tcl` adds it with `--rasterix-stencil`). It makes
+`video_formatter.v` register the overlay source-position floors in the staging
+cycle that already holds the position, 24 flip-flops with the same latency and
+the same pixels. That image fills about 97.5% of the slices, and without the
+stage the overlay sample-weight path (position register, floor compare, edge
+decode, then the sync-reset pin of the weight registers) missed the +0.100 ns
+pixel-clock setup floor at +0.054 ns under Explore placement. The other
+builds do not define it. With the stage in the stencil-off image the gate
+failed at +0.077 ns under Default placement on a different path (the line-wrap
+compare in `video_source_sync.v` into the reset pins of `bound_max_raw`), while
+the unmodified formatter passes at +0.176 ns. Those builds, and the committed
+bitstreams made from them, therefore keep the original formatter.
+
 The directed XSim proof of the masked writes and clears, the scissor bounds,
 the neighbouring DDR bytes and the write ordering runs with
 `py -3 test/rix_xsim/run_stencil_mask.py --root . --out <scratch>`; see
@@ -388,6 +402,18 @@ test/video/run_overlay_scale_sim.sh
 test/rxpf/run.sh
 python3 test/video/run_videocap_phase_sim.py
 python3 test/video/run_variant_elaboration.py
+```
+
+The formatter, overlay scaling and source-sync simulations also instantiate
+`test/video/overlay_floor_check.v`. It compares the registered overlay floors
+of the optional stage described under the stencil option with the
+combinational expression on every cycle and fails the run on any difference;
+without the stage it checks the combinational wires. To run the three
+simulations with the stage, copy the tree and put this line first in the
+copy's `video_formatter.v`:
+
+```verilog
+`define VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
 ```
 
 The Zorro III bus bench runs in Verilator and the workflow runs it. It checks

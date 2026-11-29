@@ -242,6 +242,11 @@ if { $rasterix } {
   if {$rasterix_variant eq "ef"} {
     lappend verilog_defines RASTERIX_VARIANT_EF
   }
+  if {$rasterix_stencil} {
+    # The crowded stencil build also registers the overlay floors in
+    # video_formatter.v (see BUILD.md).
+    lappend verilog_defines VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
+  }
   set_property verilog_define $verilog_defines $obj
   puts "INFO: RasterIX enabled: variant=$rasterix_variant TMUs=$rasterix_tmu_count framebuffer_band_log2=$rasterix_framebuffer_size_in_pixel_lg stencil=$rasterix_stencil"
 }

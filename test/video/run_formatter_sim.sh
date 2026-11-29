@@ -42,13 +42,13 @@ fi
 
 if [ "$ON_WINDOWS" = 1 ]; then
 # Keep MSYS from rewriting cmd.exe's /c switch as a path.
-    TB="$(cygpath -w "$HERE/video_formatter_tb.v")"
+    TB="$(cygpath -w "$HERE/overlay_floor_check.v") $(cygpath -w "$HERE/video_formatter_tb.v")"
     MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$VIVADO_BIN/xvlog.bat") $DEFINE dut.v $EXTRA $TB $(cygpath -w "$GLBL")" \
         || { cat xvlog.log; exit 1; }
     MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$VIVADO_BIN/xelab.bat") -L xpm work.video_formatter_tb work.glbl -s tb" \
         || { cat xelab.log; exit 1; }
 else
-    "$VIVADO_BIN/xvlog" $DEFINE dut.v $EXTRA "$HERE/video_formatter_tb.v" "$GLBL" > xvlog.log 2>&1 \
+    "$VIVADO_BIN/xvlog" $DEFINE dut.v $EXTRA "$HERE/overlay_floor_check.v" "$HERE/video_formatter_tb.v" "$GLBL" > xvlog.log 2>&1 \
         || { cat xvlog.log; exit 1; }
     "$VIVADO_BIN/xelab" -L xpm work.video_formatter_tb work.glbl -s tb > xelab.log 2>&1 \
         || { cat xelab.log; exit 1; }
@@ -135,5 +135,18 @@ fi
 if grep -h "RESULT" run_*.log | grep -qv "MISMATCHES=0"; then
     echo "SIM: FAILURES PRESENT"
     exit 1
+fi
+if [ "$VARIANT" != "master" ] && [ "$VARIANT" != "reference" ]; then
+    # Every run must report the per-cycle overlay floor check passing.
+    if grep -h -q "FAIL overlay_floor_check" run_*.log; then
+        grep -h "FAIL overlay_floor_check" run_*.log | head -4
+        echo "SIM: OVERLAY FLOOR CHECK FAILED"
+        exit 1
+    fi
+    CHECKS=$(grep -l "PASS overlay_floor_check" run_*.log | wc -l)
+    if [ "$CHECKS" -ne "$EXPECTED" ]; then
+        echo "SIM: OVERLAY FLOOR CHECK MISSING ($CHECKS of $EXPECTED runs reported)"
+        exit 1
+    fi
 fi
 echo "SIM: ALL PASS ($RESULTS/$EXPECTED configs)"
