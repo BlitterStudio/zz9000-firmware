@@ -7,6 +7,8 @@
  */
 #include <array>
 #include <cassert>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -63,10 +65,272 @@ upstream_texture(const RixVertex& input)
 
 static unsigned int comparison_case;
 
-static void compare_triangle(const RixVertex& a, const RixVertex& b, const RixVertex& c)
+/*
+ * Triangle descriptor comparison.
+ *
+ * Words 1..11 (bounding box, edge-function origin W_INIT and increments
+ * W_X/W_Y) are integers.  They are the contract with Rasterizer.v and must
+ * match upstream exactly.
+ *
+ * Words 12..38 are float planes (colour, depth, texture: value at the
+ * bounding box origin and its x/y gradients).  rix_setup.c evaluates them as
+ * A + (B-A)*n1 + (C-A)*n2 (7577bfb3, one multiply fewer per word than
+ * upstream's A*n0 + B*n1 + C*n2).  The two forms are algebraically equal but
+ * round differently, so most random triangles differ in the last bits and, where the
+ * terms cancel, by more than a relative epsilon of the result.  They are
+ * therefore compared against the true plane instead of against each other:
+ * the plane A*n0 + B*n1 + C*n2 is evaluated in long double from the exact
+ * vertex attributes and from the exact barycentric weights n = W / area taken
+ * from the integer descriptor words (W_INIT sums to the triangle area at any
+ * origin; W_X and W_Y sum to zero).  Both our word and upstream's word must be
+ * within a forward-error bound stated in terms of the operand magnitudes:
+ *
+ *   plane    : K * u * ( sum|V_i||n_i| + |A| + (|A|+|B|)|n_1| + (|A|+|C|)|n_2| )
+ *   gradient : K * u * ( sum|V_i||g_i| +       (|A|+|B|)|g_1| + (|A|+|C|)|g_2| )
+ *
+ * with u = 2^-24 (float unit roundoff), n_i the weights at the origin and g_i
+ * the x or y weight gradients.  The first sum bounds upstream's own rounding
+ * (one rounded product per term and two rounded additions, with every weight
+ * carrying up to three roundings from float(W) * float(1/area)); the rest
+ * bounds ours (the rounded differences B-A and C-A, the same weight errors,
+ * and the implicit n_0 = 1 - n_1 - n_2 in A's coefficient).  Texture
+ * attributes also carry the rounded perspective scale and offset, which stay
+ * inside the same operand magnitudes.  Cancellation is covered because the
+ * bound grows with the magnitude of the terms, not of the result.  K = 16
+ * leaves a margin over the roughly 6u..10u these operation counts allow;
+ * main() prints the worst observed error/bound ratio.
+ *
+ * Wrapped descriptors: when the 32-bit edge functions overflow (an origin
+ * that wrapped through the unsigned bounding-box fields, as for an unscissored
+ * triangle starting at a negative coordinate, or a triangle beyond about
+ * 1400 pixels) the integer weights no longer sum to the area in real
+ * arithmetic, so A*n0 + B*n1 + C*n2 and A + (B-A)*n1 + (C-A)*n2 are different
+ * numbers: the planes of such a descriptor are undefined, and ours and
+ * upstream's legitimately differ.  Two things follow.
+ *  - Random triangles: each side is checked against the plane its own formula
+ *    defines.  Unscissored triangles that start at a negative coordinate wrap
+ *    the origin and are counted as wrapped.  The shipped renderer scissors to
+ *    the render target (minigl_rix_backend.c, op->scissor), clips to the
+ *    frustum, and caps the target at 1024x768 (minigl_raster.c:1025), so its
+ *    descriptors never wrap; the scissored random set therefore must contain
+ *    no wrapped descriptor, which main() asserts.  For ordinary descriptors
+ *    the two planes must agree within the bound, which is asserted.
+ *  - The explicit oversized triangle is a separate case
+ *    (compare_oversized_triangle): its integer words are compared exactly,
+ *    its planes are not compared at all, and it is asserted to be wrapped.
+ *
+ * test_comparison_sensitivity() shows that this comparison still rejects a
+ * one-unit change in any integer word and a float error 10% outside the bound.
+ */
+typedef long double Real;
+
+static constexpr Real kUnitRoundoff = 5.9604644775390625e-8L; /* 2^-24 */
+static constexpr Real kErrorFactor = 16.0L;
+static constexpr size_t kIntegerWordsEnd = 12U;
+
+struct Channel { size_t word, word_x, word_y; };
+
+static constexpr size_t kChannelCount = 9U;
+static const Channel kChannels[kChannelCount] = {
+    { 12U, 16U, 20U }, { 13U, 17U, 21U }, { 14U, 18U, 22U }, { 15U, 19U, 23U }, /* r, g, b, a */
+    { 24U, 26U, 28U }, { 25U, 27U, 29U },                                       /* z, w */
+    { 30U, 33U, 36U }, { 31U, 34U, 37U }, { 32U, 35U, 38U }                     /* s, t, q (TMU 0) */
+};
+
+struct TriangleReference {
+    Real expected_ours[RIX_TRIANGLE_WORDS];     /* A + (B-A)*n1 + (C-A)*n2 */
+    Real expected_upstream[RIX_TRIANGLE_WORDS]; /* A*n0 + B*n1 + C*n2 */
+    Real bound[RIX_TRIANGLE_WORDS];
+    bool wrapped;
+};
+
+struct Mismatch {
+    int word; /* -1: none */
+    bool upstream_side; /* the failing float word was upstream's, not ours */
+};
+
+static float word_float(uint32_t bits)
+{
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static uint32_t float_word(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* The per-vertex attribute behind each float channel, exactly as the
+ * descriptor's plane equations see it (perspective scale and the texture
+ * wrapping offsets of Rasterizer::rasterize included, in long double). */
+static void channel_values(const RixVertex& a, const RixVertex& b, const RixVertex& c,
+                           Real values[kChannelCount][3])
+{
+    const RixVertex *v[3] = { &a, &b, &c };
+    float s[3], t[3];
+    Real w_length = 0.0L;
+
+    for (size_t i = 0U; i < 3U; ++i) {
+        for (size_t k = 0U; k < 4U; ++k) {
+            values[k][i] = component(v[i]->rgba, static_cast<unsigned>(k));
+        }
+        values[4][i] = v[i]->z;
+        values[5][i] = v[i]->w;
+        s[i] = v[i]->s;
+        t[i] = v[i]->t;
+        w_length += static_cast<Real>(v[i]->w) * v[i]->w;
+    }
+    /* Wrapping offsets: the extrema are taken once, on the unshifted values. */
+    const float min_s = std::fmin(s[0], std::fmin(s[1], s[2])), max_s = std::fmax(s[0], std::fmax(s[1], s[2]));
+    const float min_t = std::fmin(t[0], std::fmin(t[1], t[2])), max_t = std::fmax(t[0], std::fmax(t[1], t[2]));
+    Real shifted_s[3] = { s[0], s[1], s[2] }, shifted_t[3] = { t[0], t[1], t[2] };
+    const float offsets_s[2] = { min_s < -4.0f ? std::trunc(min_s) : 0.0f, max_s > 4.0f ? std::trunc(max_s) : 0.0f };
+    const float offsets_t[2] = { min_t < -4.0f ? std::trunc(min_t) : 0.0f, max_t > 4.0f ? std::trunc(max_t) : 0.0f };
+    for (size_t i = 0U; i < 3U; ++i) {
+        shifted_s[i] -= offsets_s[0] + offsets_s[1];
+        shifted_t[i] -= offsets_t[0] + offsets_t[1];
+    }
+    w_length = std::sqrt(w_length);
+    if (w_length < 1e-30L) {
+        w_length = 1e-30L;
+    }
+    for (size_t i = 0U; i < 3U; ++i) {
+        const Real scale = static_cast<Real>(v[i]->w) / w_length;
+        values[6][i] = shifted_s[i] * scale;
+        values[7][i] = shifted_t[i] * scale;
+        values[8][i] = static_cast<Real>(v[i]->q) * scale;
+    }
+}
+
+static Real plane_bound(const Real v[3], const Real g[3], bool includes_origin_value)
+{
+    const Real direct = std::fabs(v[0] * g[0]) + std::fabs(v[1] * g[1]) + std::fabs(v[2] * g[2]);
+    const Real delta = (std::fabs(v[0]) + std::fabs(v[1])) * std::fabs(g[1]) +
+                       (std::fabs(v[0]) + std::fabs(v[2])) * std::fabs(g[2]) +
+                       (includes_origin_value ? std::fabs(v[0]) : 0.0L);
+
+    return kErrorFactor * kUnitRoundoff * (direct + delta);
+}
+
+static Real weighted_sum(const Real v[3], const Real g[3])
+{
+    return v[0] * g[0] + v[1] * g[1] + v[2] * g[2];
+}
+
+static Real delta_sum(const Real v[3], const Real g[3], bool includes_origin_value)
+{
+    return (includes_origin_value ? v[0] : 0.0L) + (v[1] - v[0]) * g[1] + (v[2] - v[0]) * g[2];
+}
+
+/* The weights come from the integer words only (see the block comment). */
+static TriangleReference make_reference(const RixVertex& a, const RixVertex& b, const RixVertex& c,
+                                        const uint32_t *words)
+{
+    TriangleReference reference {};
+    Real values[kChannelCount][3];
+    Real n[3], nx[3], ny[3];
+    const int32_t area = static_cast<int32_t>(words[3] + words[4] + words[5]);
+
+    assert(area > 0);
+    reference.wrapped = static_cast<int64_t>(static_cast<int32_t>(words[3])) + static_cast<int32_t>(words[4]) +
+                        static_cast<int32_t>(words[5]) != area;
+    for (size_t i = 0U; i < 3U; ++i) {
+        n[i] = static_cast<Real>(static_cast<int32_t>(words[3U + i])) / area;
+        nx[i] = static_cast<Real>(static_cast<int32_t>(words[6U + i])) / area;
+        ny[i] = static_cast<Real>(static_cast<int32_t>(words[9U + i])) / area;
+    }
+    channel_values(a, b, c, values);
+    for (const Channel& channel : kChannels) {
+        const Real *v = values[&channel - kChannels];
+
+        reference.expected_upstream[channel.word] = weighted_sum(v, n);
+        reference.expected_ours[channel.word] = delta_sum(v, n, true);
+        reference.bound[channel.word] = plane_bound(v, n, true);
+        reference.expected_upstream[channel.word_x] = weighted_sum(v, nx);
+        reference.expected_ours[channel.word_x] = delta_sum(v, nx, false);
+        reference.bound[channel.word_x] = plane_bound(v, nx, false);
+        reference.expected_upstream[channel.word_y] = weighted_sum(v, ny);
+        reference.expected_ours[channel.word_y] = delta_sum(v, ny, false);
+        reference.bound[channel.word_y] = plane_bound(v, ny, false);
+        if (!reference.wrapped) {
+            for (const size_t word : { channel.word, channel.word_x, channel.word_y }) {
+                assert(std::fabs(reference.expected_ours[word] - reference.expected_upstream[word]) <=
+                       reference.bound[word]);
+            }
+        }
+    }
+    return reference;
+}
+
+static Real word_error_ratio(const TriangleReference& reference, const Real *expected, size_t word,
+                             uint32_t bits)
+{
+    const Real error = std::fabs(static_cast<Real>(word_float(bits)) - expected[word]);
+
+    if (!(error <= reference.bound[word])) { /* also true for NaN */
+        return 2.0L;
+    }
+    return reference.bound[word] > 0.0L ? error / reference.bound[word] : 0.0L;
+}
+
+/* expected: words 1..11 are the exact integer oracle; the float words are
+ * upstream's own and are only compared when check_upstream_planes is set. */
+static Mismatch first_mismatch(const TriangleReference& reference, const uint32_t *ours,
+                               const uint32_t *upstream, bool check_upstream_planes, Real *worst_ratio)
+{
+    for (size_t i = 1U; i < kIntegerWordsEnd; ++i) {
+        if (ours[i] != upstream[i]) {
+            return Mismatch { static_cast<int>(i), false };
+        }
+    }
+    for (size_t i = kIntegerWordsEnd; i < RIX_TRIANGLE_WORDS; ++i) {
+        const Real ours_ratio = word_error_ratio(reference, reference.expected_ours, i, ours[i]);
+        const Real upstream_ratio = word_error_ratio(reference, reference.expected_upstream, i, upstream[i]);
+
+        if (ours_ratio > 1.0L) {
+            return Mismatch { static_cast<int>(i), false };
+        }
+        if (check_upstream_planes && upstream_ratio > 1.0L) {
+            return Mismatch { static_cast<int>(i), true };
+        }
+        if (worst_ratio != nullptr) {
+            *worst_ratio = std::fmax(*worst_ratio, check_upstream_planes ? std::fmax(ours_ratio, upstream_ratio) : ours_ratio);
+        }
+    }
+    return Mismatch { -1, false };
+}
+
+static Real worst_error_ratio;
+static unsigned int wrapped_cases[2], visible_cases[2];
+
+static int16_t signed_field(uint32_t word, unsigned int shift)
+{
+    return static_cast<int16_t>((word >> shift) & 0xffffU);
+}
+
+static uint32_t bounding_box_word(int32_t x, int32_t y)
+{
+    return (static_cast<uint32_t>(static_cast<uint16_t>(y)) << 16) | static_cast<uint16_t>(x);
+}
+
+/* Upstream's descriptor is not clipped to the scissor box (its RTL scissor
+ * registers do that); rix_setup_triangle clips the bounding box instead
+ * (minigl_rix_backend.c leaves the RTL scissor to band-local rows) and, as
+ * upstream's constructor does for an unclipped box, evaluates the descriptor
+ * at the origin of the box it emits.  The oracle for a scissored triangle is
+ * therefore upstream's descriptor with the box intersected with the scissor
+ * and W_INIT advanced to the new origin.  The edge function is linear in the
+ * origin modulo 2^32, so that advance is exact integer arithmetic. */
+/* Returns whether a visible descriptor's edge functions wrapped. */
+static bool compare_triangle(const RixVertex& a, const RixVertex& b, const RixVertex& c,
+                             const RixScissor *scissor = nullptr, bool planes_defined = true)
 {
     RixTriangle ours {};
     rr::Rasterizer rasterizer { true };
+    rr::Rasterizer scissored { true };
     const rr::Vec4 av = upstream_vertex(a), bv = upstream_vertex(b), cv = upstream_vertex(c);
     const rr::Vec4 ac = upstream_color(a), bc = upstream_color(b), cc = upstream_color(c);
     const auto at = upstream_texture(a), bt = upstream_texture(b), ct = upstream_texture(c);
@@ -75,24 +339,128 @@ static void compare_triangle(const RixVertex& a, const RixVertex& b, const RixVe
     ++comparison_case;
     rasterizer.enableTmu(0U, true);
     rr::TriangleStreamCmd upstream { rasterizer, triangle };
-    assert(rix_setup_triangle(&ours, &a, &b, &c, nullptr) == (upstream.isVisible() ? 1 : 0));
-    if (upstream.isVisible()) {
+    bool visible = upstream.isVisible();
+    if (scissor != nullptr) {
+        /* Visibility only: upstream's scissor test rejects what is clipped away. */
+        scissored.enableTmu(0U, true);
+        scissored.enableScissor(true);
+        scissored.setScissorStart(scissor->start_x, scissor->start_y);
+        scissored.setScissorEnd(scissor->end_x - scissor->start_x, scissor->end_y - scissor->start_y);
+        visible = rr::TriangleStreamCmd { scissored, triangle }.isVisible();
+    }
+    assert(rix_setup_triangle(&ours, &a, &b, &c, scissor) == (visible ? 1 : 0));
+    if (visible) {
         const auto payload = upstream.payload();
         static_assert(sizeof(RixTriangle) == sizeof(rr::TriangleStreamCmd::TrDesc));
         assert(payload.size() == 1U);
         /* TriangleDesc::param.reserved is intentionally unspecified by the
          * upstream constructor and ignored by RTL; compare defined words. */
-        for (size_t i = 1U; i < RIX_TRIANGLE_WORDS; ++i) {
-            if (ours.words[i] != reinterpret_cast<const uint32_t *>(payload.data())[i]) {
-                std::fprintf(stderr, "triangle case %u word %zu ours=%08x upstream=%08x\n",
-                             comparison_case, i, ours.words[i],
-                             reinterpret_cast<const uint32_t *>(payload.data())[i]);
-                std::fprintf(stderr, "vertices %.9g,%.9g %.9g,%.9g %.9g,%.9g\n",
-                             a.x, a.y, b.x, b.y, c.x, c.y);
-                assert(false);
+        const uint32_t *upstream_words = reinterpret_cast<const uint32_t *>(payload.data());
+        uint32_t expected[RIX_TRIANGLE_WORDS];
+        bool shifted = false;
+
+        std::memcpy(expected, upstream_words, sizeof(expected));
+        if (scissor != nullptr) {
+            const int32_t start_x = signed_field(upstream_words[1], 0), start_y = signed_field(upstream_words[1], 16);
+            const int32_t end_x = signed_field(upstream_words[2], 0), end_y = signed_field(upstream_words[2], 16);
+            const int32_t new_start_x = std::max<int32_t>(start_x, scissor->start_x);
+            const int32_t new_start_y = std::max<int32_t>(start_y, scissor->start_y);
+            const uint32_t dx = static_cast<uint16_t>(new_start_x) - static_cast<uint32_t>(static_cast<uint16_t>(start_x));
+            const uint32_t dy = static_cast<uint16_t>(new_start_y) - static_cast<uint32_t>(static_cast<uint16_t>(start_y));
+
+            expected[1] = bounding_box_word(new_start_x, new_start_y);
+            expected[2] = bounding_box_word(std::min<int32_t>(end_x, scissor->end_x),
+                                            std::min<int32_t>(end_y, scissor->end_y));
+            for (size_t i = 0U; i < 3U; ++i) {
+                expected[3U + i] = upstream_words[3U + i] + dx * upstream_words[6U + i] + dy * upstream_words[9U + i];
+            }
+            shifted = dx != 0U || dy != 0U;
+        }
+        if (!planes_defined) {
+            /* Wrapped edge functions: only the integer words are defined. */
+            for (size_t i = 1U; i < kIntegerWordsEnd; ++i) {
+                if (ours.words[i] != expected[i]) {
+                    std::fprintf(stderr, "oversized triangle case %u word %zu ours=%08x oracle=%08x\n",
+                                 comparison_case, i, ours.words[i], expected[i]);
+                    assert(false);
+                }
+            }
+            return make_reference(a, b, c, expected).wrapped;
+        }
+        const TriangleReference reference = make_reference(a, b, c, expected);
+        const Mismatch mismatch = first_mismatch(reference, ours.words, expected, !shifted, &worst_error_ratio);
+
+        ++visible_cases[scissor != nullptr ? 1U : 0U];
+        wrapped_cases[scissor != nullptr ? 1U : 0U] += reference.wrapped ? 1U : 0U;
+        if (mismatch.word >= 0) {
+            const size_t i = static_cast<size_t>(mismatch.word);
+
+            std::fprintf(stderr, "triangle case %u word %zu ours=%08x oracle=%08x (%s word outside %s)\n",
+                         comparison_case, i, ours.words[i], expected[i],
+                         mismatch.upstream_side ? "upstream's" : "our",
+                         i < kIntegerWordsEnd ? "exact match" : "the analytic plane bound");
+            std::fprintf(stderr, "vertices %.9g,%.9g %.9g,%.9g %.9g,%.9g%s\n",
+                         a.x, a.y, b.x, b.y, c.x, c.y, scissor != nullptr ? " (scissored)" : "");
+            assert(false);
+        }
+        return reference.wrapped;
+    }
+    return false;
+}
+
+/* The comparison must not be able to hide drift: any one-unit change of an
+ * integer word and any float word 10% beyond its bound is rejected, while a
+ * word 10% inside the bound is accepted. */
+static void test_comparison_sensitivity(void)
+{
+    const RixVertex a = make_vertex(10.25f, 4.5f, 0.1f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f);
+    const RixVertex b = make_vertex(100.75f, 40.125f, 0.6f, 0.5f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f);
+    const RixVertex c = make_vertex(20.0f, 88.875f, 0.9f, 0.25f, 0x0000ffffU, 0.0f, 1.0f, 1.0f);
+    RixTriangle ours {};
+    rr::Rasterizer rasterizer { true };
+    const rr::TransformedTriangle triangle { upstream_vertex(a), upstream_vertex(b), upstream_vertex(c),
+                                             upstream_texture(a), upstream_texture(b), upstream_texture(c),
+                                             upstream_color(a), upstream_color(b), upstream_color(c) };
+
+    rasterizer.enableTmu(0U, true);
+    rr::TriangleStreamCmd upstream { rasterizer, triangle };
+    assert(upstream.isVisible());
+    assert(rix_setup_triangle(&ours, &a, &b, &c, nullptr));
+    const uint32_t *upstream_words = reinterpret_cast<const uint32_t *>(upstream.payload().data());
+    const TriangleReference reference = make_reference(a, b, c, upstream_words);
+    assert(first_mismatch(reference, ours.words, upstream_words, true, nullptr).word == -1);
+
+    for (size_t i = 1U; i < kIntegerWordsEnd; ++i) {
+        for (const int32_t delta : { -1, 1 }) {
+            RixTriangle changed = ours;
+            changed.words[i] += static_cast<uint32_t>(delta);
+            assert(first_mismatch(reference, changed.words, upstream_words, true, nullptr).word == static_cast<int>(i));
+        }
+    }
+    for (const Channel& channel : kChannels) {
+        for (const size_t word : { channel.word, channel.word_x, channel.word_y }) {
+            assert(reference.bound[word] > 0.0L);
+            for (const Real direction : { -1.0L, 1.0L }) {
+                RixTriangle changed = ours;
+
+                changed.words[word] = float_word(static_cast<float>(reference.expected_ours[word] + direction * 0.9L * reference.bound[word]));
+                assert(first_mismatch(reference, changed.words, upstream_words, true, nullptr).word == -1);
+                changed.words[word] = float_word(static_cast<float>(reference.expected_ours[word] + direction * 1.1L * reference.bound[word]));
+                const Mismatch outside = first_mismatch(reference, changed.words, upstream_words, true, nullptr);
+                assert(outside.word == static_cast<int>(word) && !outside.upstream_side);
+                /* The same drift on upstream's side is reported as upstream's. */
+                RixTriangle drifted_upstream = ours;
+                std::memcpy(drifted_upstream.words, upstream_words, sizeof(drifted_upstream.words));
+                drifted_upstream.words[word] = float_word(static_cast<float>(reference.expected_upstream[word] + direction * 1.1L * reference.bound[word]));
+                const Mismatch upstream_outside = first_mismatch(reference, ours.words, drifted_upstream.words, true, nullptr);
+                assert(upstream_outside.word == static_cast<int>(word) && upstream_outside.upstream_side);
             }
         }
     }
+    /* NaN must not pass as "not greater than the bound". */
+    RixTriangle nan_word = ours;
+    nan_word.words[RIX_WORD_COLOR] = 0x7fc00000U;
+    assert(first_mismatch(reference, nan_word.words, upstream_words, true, nullptr).word == static_cast<int>(RIX_WORD_COLOR));
 }
 
 static uint32_t next_random(uint32_t& state)
@@ -106,12 +474,40 @@ static float random_coordinate(uint32_t& state, float extent)
     return (static_cast<float>(next_random(state) >> 8) / 16777215.0f) * extent - extent / 8.0f;
 }
 
+/* The renderer's scissor is the render target (minigl_rix_backend.c), narrowed
+ * by glScissor; every triangle is compared unscissored, with that target
+ * rectangle, and with a narrow one. */
+static void compare_triangle_all_scissors(const RixVertex& a, const RixVertex& b, const RixVertex& c)
+{
+    const RixScissor target { 0U, 0U, 640U, 480U, 1U };
+    const RixScissor narrow { 100U, 50U, 300U, 200U, 1U };
+
+    compare_triangle(a, b, c);
+    compare_triangle(a, b, c, &target);
+    compare_triangle(a, b, c, &narrow);
+}
+
+/* A triangle far larger than the target (5000 px) makes the 32-bit edge
+ * functions wrap.  Its integer words must still match upstream exactly; its
+ * planes are undefined (see the block comment above), so they are not
+ * compared. */
+static void compare_oversized_triangle(const RixVertex& a, const RixVertex& b, const RixVertex& c)
+{
+    const RixScissor target { 0U, 0U, 640U, 480U, 1U };
+    const RixScissor narrow { 100U, 50U, 300U, 200U, 1U };
+
+    compare_triangle(a, b, c, nullptr, false);
+    assert(compare_triangle(a, b, c, &target, false)); /* still wrapped, so still undefined */
+    compare_triangle(a, b, c, &narrow, false);
+}
+
 static void test_triangles(void)
 {
+    test_comparison_sensitivity();
     uint32_t random = 0x5eed1234U;
-    compare_triangle(make_vertex(10.25f, 4.5f, 0.1f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
-                     make_vertex(100.75f, 40.125f, 0.6f, 0.5f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
-                     make_vertex(20.0f, 88.875f, 0.9f, 0.25f, 0x0000ffffU, 0.0f, 1.0f, 1.0f));
+    compare_triangle_all_scissors(make_vertex(10.25f, 4.5f, 0.1f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                  make_vertex(100.75f, 40.125f, 0.6f, 0.5f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
+                                  make_vertex(20.0f, 88.875f, 0.9f, 0.25f, 0x0000ffffU, 0.0f, 1.0f, 1.0f));
     for (unsigned i = 0; i < 2000U; ++i) {
         const RixVertex a = make_vertex(random_coordinate(random, 720.0f), random_coordinate(random, 560.0f),
                                          random_coordinate(random, 1.0f), 0.25f + random_coordinate(random, 1.0f),
@@ -122,18 +518,18 @@ static void test_triangles(void)
         const RixVertex c = make_vertex(random_coordinate(random, 720.0f), random_coordinate(random, 560.0f),
                                          random_coordinate(random, 1.0f), 0.25f + random_coordinate(random, 1.0f),
                                          next_random(random), random_coordinate(random, 8.0f), random_coordinate(random, 8.0f), 1.0f);
-        compare_triangle(a, b, c);
+        compare_triangle_all_scissors(a, b, c);
     }
     /* Explicit sub-pixel sliver, band straddle, huge off-screen, and degenerate. */
-    compare_triangle(make_vertex(0.01f, 0.01f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
-                     make_vertex(0.02f, 400.0f, 1.0f, 1.0f, 0xffffffffU, 1.0f, 0.0f, 1.0f),
-                     make_vertex(0.03f, 479.9f, 0.5f, 1.0f, 0xffffffffU, 0.0f, 1.0f, 1.0f));
-    compare_triangle(make_vertex(-2000.0f, -2000.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
-                     make_vertex(3000.0f, 0.0f, 1.0f, 1.0f, 0xffffffffU, 1.0f, 0.0f, 1.0f),
-                     make_vertex(0.0f, 3000.0f, 0.5f, 1.0f, 0xffffffffU, 0.0f, 1.0f, 1.0f));
-    compare_triangle(make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
-                     make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
-                     make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f));
+    compare_triangle_all_scissors(make_vertex(0.01f, 0.01f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
+                                  make_vertex(0.02f, 400.0f, 1.0f, 1.0f, 0xffffffffU, 1.0f, 0.0f, 1.0f),
+                                  make_vertex(0.03f, 479.9f, 0.5f, 1.0f, 0xffffffffU, 0.0f, 1.0f, 1.0f));
+    compare_oversized_triangle(make_vertex(-2000.0f, -2000.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
+                               make_vertex(3000.0f, 0.0f, 1.0f, 1.0f, 0xffffffffU, 1.0f, 0.0f, 1.0f),
+                               make_vertex(0.0f, 3000.0f, 0.5f, 1.0f, 0xffffffffU, 0.0f, 1.0f, 1.0f));
+    compare_triangle_all_scissors(make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
+                                  make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
+                                  make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f));
 }
 
 static uint32_t le_word(const uint8_t *bytes, size_t index)
@@ -488,10 +884,17 @@ static void test_texture_uploads(void)
 int main()
 {
     test_triangles();
+    std::printf("rix triangle planes: %u unscissored (%u wrapped) and %u scissored (%u wrapped) visible descriptors, worst error/bound %.3Lg\n",
+                visible_cases[0], wrapped_cases[0], visible_cases[1], wrapped_cases[1], worst_error_ratio);
+    /* The shipped path scissors to the render target, so the random set must
+     * not wrap there.  Most unscissored descriptors must be ordinary so the
+     * planes are really compared. */
+    assert(wrapped_cases[1] == 0U);
+    assert(visible_cases[0] - wrapped_cases[0] >= 1500U);
     test_commands();
     test_stencil_register();
     test_render_registers();
     test_texture_uploads();
-    std::puts("rix upstream differential: 2004 triangle cases; 16 stencil cases; 256 each of feature, fragment, texenv, texture, clear color/depth, fog, texenv color, resolution, y offset, scissor, and 3 buffer addresses; RGB565/RGBA4444/RGBA5551 256x256 plus 8 mip levels; fog, texture pages, framebuffer");
+    std::puts("rix upstream differential: 2003 triangles each unscissored, target-scissored and narrow-scissored, plus one oversized triangle (integer words only); 16 stencil cases; 256 each of feature, fragment, texenv, texture, clear color/depth, fog, texenv color, resolution, y offset, scissor, and 3 buffer addresses; RGB565/RGBA4444/RGBA5551 256x256 plus 8 mip levels; fog, texture pages, framebuffer");
     return 0;
 }

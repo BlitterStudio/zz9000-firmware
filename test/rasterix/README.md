@@ -30,11 +30,15 @@ same commit also makes `RasterIX_IF` route colour, depth and stencil through
 three framebuffer streams, implements depth/stencil `cmdRead` in
 `RasterIXCoreIF`, and changes the library renderer's intermediate upload/load
 framebuffer behaviour. It is therefore not a crossbar-only attribution.
-`RASTERIX_BACKEND=c` drives the pinned model with the real MiniGL
-`rix_cmd.c`, `rix_setup.c`, and `rix_bin.c` sources mounted read-only from
-`ZZ9000_proto.sdk/ZZ9000OS/src`. Its initial fill stream emits texture upload,
-clear, per-band MEMSET/COMMIT and triangles, and deliberately emits no
-`RIX_FRAMEBUFFER_READ`.
+`RASTERIX_BACKEND` selects the command source: `gl` (default) runs the scenes
+through upstream's C++ OpenGL frontend, `clear` only clears the frame. The
+firmware's own command encoder (`rix_cmd.c`, `rix_setup.c`) is not driven here:
+this model is the `RasterIX_IF` band renderer, which the card no longer uses
+(`rtl/zz9k_rix/zz9k_rasterix.v` instantiates `RasterIX_EF`, and the band
+binning sources `rix_bin.c`/`rix_bin.h` were removed in 998433dc). The encoder
+is checked against the pinned upstream sources by `make -C test/minigl
+differential`, and its EF command streams are replayed on the wrapper by
+`test/rix_xsim`.
 
 
 

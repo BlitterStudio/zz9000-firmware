@@ -152,6 +152,12 @@ jobs:
         run: make -C test/rtg test
       - name: MiniGL raster behavioral suite
         run: make -C test/minigl test
+      # Compares rix_cmd.c/rix_setup.c/rix_texture.c with RasterIX sources
+      # cloned at the pinned commit (run_rix_differential.sh) inside a gcc:13
+      # container, so it needs Docker Hub and github.com like the codec suites
+      # need their archive hosts.
+      - name: MiniGL RasterIX upstream differential
+        run: make -C test/minigl differential
       - name: MiniGL wire-v9 transport suite
         run: make -C test/minigl_v9 test
       - name: MiniGL wire fuzz replay
