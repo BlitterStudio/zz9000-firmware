@@ -44,12 +44,14 @@ uint32_t sprite_buf[32 * 48];
 uint8_t sprite_clipped = 0;
 int16_t sprite_clip_x = 0, sprite_clip_y = 0;
 
-int sprite_request_update_pos = 0;
-int sprite_request_update_data = 0;
-int sprite_request_show = 0;
-int sprite_request_hide = 0;
-int sprite_request_pos_x = 0;
-int sprite_request_pos_y = 0;
+static volatile int sprite_request_update_pos;
+static int sprite_request_update_data;
+static volatile enum {
+	SPRITE_KEEP,
+	SPRITE_SHOW,
+	SPRITE_HIDE,
+} sprite_request_visibility;
+static volatile uint32_t sprite_request_pos;
 
 static uint32_t output_source_sync;
 static uint32_t output_scale_control;
@@ -302,7 +304,7 @@ void video_reset() {
 	vs.sprite_width = 16;
 	vs.sprite_height = 16;
 
-	sprite_request_hide = 1;
+	hw_sprite_show(0);
 	scanout_format_clear();
 }
 
@@ -835,6 +837,15 @@ uint16_t video_gamma_query(uint16_t *present)
 	return available ? gamma_applied : 0;
 }
 
+static void restore_rtg_pan(void)
+{
+	/* Capture owns its own origin and stride, not the driver's RTG pan. */
+	if (vs.videocap_enabled_old) {
+		vs.framebuffer_pan_offset = vs.host_pan_offset;
+		vs.framebuffer_pan_width = vs.host_pan_width;
+	}
+}
+
 // interrupt service routine for IRQ_F2P[0:0]
 // vblank + raster position interrupt
 void isr_video(void *dummy) {
@@ -889,12 +900,7 @@ void isr_video(void *dummy) {
 	 * if capture owned it): the RTG path would point it at the
 	 * framebuffer base with the capture geometry and show raw VRAM. */
 	if (!videocap_enabled) {
-		/* Capture overwrote framebuffer_pan_* with its own origin and
-		 * stride; give the RTG screen back the pan its driver set. */
-		if (vs.videocap_enabled_old) {
-			vs.framebuffer_pan_offset = vs.host_pan_offset;
-			vs.framebuffer_pan_width = vs.host_pan_width;
-		}
+		restore_rtg_pan();
 		if (!vblank) {
 			// if this is not the vblank interrupt, set up the split buffer
 			// TODO: VDMA doesn't seem to like switching buffers in the middle of a frame.
@@ -992,8 +998,7 @@ void isr_video(void *dummy) {
 					// change between ntsc+pal
 					videocap_area_clear();
 
-					// hide sprite
-					sprite_request_hide = 1;
+					hw_sprite_show(0);
 
 					if (videocap_full_width != vs.videocap_full_width_applied) {
 						/* The output profile owns the capture geometry: the
@@ -1208,29 +1213,27 @@ void isr_video(void *dummy) {
 		overlay_vblank_cache_flushed();
 		isr_flush_count = 0;
 
-		if (sprite_request_show) {
-			vs.sprite_showing = 1;
-			sprite_request_show = 0;
-		}
+		int visibility = sprite_request_visibility;
+		sprite_request_visibility = SPRITE_KEEP;
 
 		if (sprite_request_update_data) {
 			_clip_hw_sprite(0, 0);
 			sprite_request_update_data = 0;
 		}
 
-		if (sprite_request_update_pos) {
-			_update_hw_sprite_pos(sprite_request_pos_x, sprite_request_pos_y);
-			video_formatter_write((vs.sprite_y_adj << 16) | vs.sprite_x_adj, MNTVF_OP_SPRITE_XY);
-			sprite_request_update_pos = 0;
-		}
-
-		if (sprite_request_hide) {
-			vs.sprite_x = 2000;
-			vs.sprite_y = 2000;
-			video_formatter_write((vs.sprite_y << 16) | vs.sprite_x, MNTVF_OP_SPRITE_XY);
-			sprite_request_hide = 0;
+		if (visibility == SPRITE_HIDE) {
+			video_formatter_write((2000U << 16) | 2000U, MNTVF_OP_SPRITE_XY);
 			vs.sprite_showing = 0;
+		} else if (visibility == SPRITE_SHOW ||
+			   (vs.sprite_showing && sprite_request_update_pos)) {
+			uint32_t pos = sprite_request_pos;
+
+			_update_hw_sprite_pos((int16_t)pos, (int16_t)(pos >> 16));
+			video_formatter_write(((uint32_t)(uint16_t)vs.sprite_y_adj << 16) |
+				(uint16_t)vs.sprite_x_adj, MNTVF_OP_SPRITE_XY);
+			vs.sprite_showing = 1;
 		}
+		sprite_request_update_pos = 0;
 
 		// handle screen dragging
 		if (vs.split_request_pos != vs.split_pos) {
@@ -1529,6 +1532,8 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	}
 
 	if (!skip_vdma) {
+		/* SetSwitch can request RTG before the ISR has retired capture. */
+		restore_rtg_pan();
 		init_vdma(content_hres, content_vres / (uint32_t)vdiv, hdiv,
 				(u32)vs.framebuffer + vs.framebuffer_pan_offset);
 	}
@@ -1580,9 +1585,12 @@ void video_mode_init(int mode, int scalemode, int colormode) {
 		printf("video_mode_init: invalid mode %d\n", mode);
 		return;
 	}
+	/* Keep the video IRQ out of the preset handoff just as for custom modes. */
+	uint32_t video_irq_enabled = video_interrupt_pause();
 	videocap_detection_reset();
 	video_mode_init_internal(mode, scalemode, colormode, 0,
 		ZZ_VIDEOCAP_OUTPUT_FULL_60, 0);
+	video_interrupt_restore(video_irq_enabled);
 }
 
 /* Staged custom-modeline transaction over the CVMODE registers
@@ -1951,17 +1959,14 @@ void _update_hw_sprite_pos(int16_t x, int16_t y) {
 }
 
 void update_hw_sprite_pos() {
-	sprite_request_pos_x = vs.sprite_x_base;
-	sprite_request_pos_y = vs.sprite_y_base;
+	/* Publish both coordinates together to the video interrupt. */
+	sprite_request_pos = ((uint32_t)(uint16_t)vs.sprite_y_base << 16) |
+		(uint16_t)vs.sprite_x_base;
 	sprite_request_update_pos = 1;
 }
 
 void hw_sprite_show(int show) {
-	if (show) {
-		sprite_request_show = 1;
-	} else {
-		sprite_request_hide = 1;
-	}
+	sprite_request_visibility = show ? SPRITE_SHOW : SPRITE_HIDE;
 }
 
 struct zz_video_mode* get_custom_video_mode_ptr(int custom_video_mode) {

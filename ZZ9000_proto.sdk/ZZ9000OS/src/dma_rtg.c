@@ -217,9 +217,6 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
             break;
 
         case OP_SPRITE_XY:
-            if (!vs->sprite_showing)
-                break;
-
             SWAP16(data->x[0]);     SWAP16(data->y[0]);
 
             vs->sprite_x_base = (int16_t)data->x[0];

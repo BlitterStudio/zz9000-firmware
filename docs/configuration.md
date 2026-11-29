@@ -104,6 +104,11 @@ is unchanged. A centered native 60 Hz mode and a 1920x1080 RTG mode using the
 same timing preset do not require transmitter or pixel-clock retraining.
 Different refresh rates or sync timings still require an output-mode change.
 
+When returning from native video, the card restores the last Picasso96 pan
+before starting RTG scanout. The hardware pointer follows the latest
+show/hide request and uses its latest position when shown; moving the mouse
+again is not required to restore it.
+
 The runtime geometry request is distinct from the persistent file keys.
 Firmware capability bit 8 accepts a runtime capture-window request, and bit 10
 adds its acknowledgement contract. `REG_ZZ_CONFIG_KEY` queries 28–34 report
