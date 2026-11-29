@@ -276,8 +276,10 @@ At most two producers may require conversion across the pump and the two
 lease slots. A codec lease counts toward this limit, even while paused.
 A 48 kHz bypass lease may acquire a free slot. An acquire that would
 exceed the conversion limit returns `BUSY`. The SDK playback pump also
-counts when its bound source rate differs from 48 kHz. The voice slot renders
-at 48 kHz and never needs conversion.
+counts when its bound source rate differs from 48 kHz. An
+[AAR card-route stream](app-runtime.md#app-interface) in a lease slot also
+counts if it needs conversion. The voice slot renders at 48 kHz and
+never needs conversion.
 
 | Capability or flag | Value | Meaning |
 | --- | --- | --- |

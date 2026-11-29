@@ -649,7 +649,8 @@ static void client_handle(client_t *c, const aar_request *r)
 		d.out[AAR_R_AUDIO_OPEN_CHANNELS] = r->arg[AAR_A_AUDIO_OPEN_CHANNELS];
 		d.out[AAR_R_AUDIO_OPEN_RING] = r->buf + cl.ring_delta;
 		d.out[AAR_R_AUDIO_OPEN_RING_BYTES] = r->buf_len;
-		d.out[AAR_R_AUDIO_OPEN_FRAMES] = 8192U;
+		d.out[AAR_R_AUDIO_OPEN_FRAMES] =
+			(r->buf_len - AAR_AUDIO_RING_HDR_BYTES) / 4U;
 		break;
 	default:
 		break;
@@ -4765,6 +4766,42 @@ static void test_display_event_gating(void)
 
 /* ---- Audio ----------------------------------------------------------------------------------------- */
 
+static const struct {
+	uint32_t rate;
+	uint32_t frames;
+} audio_grants[] = {
+	{ AAR_AUDIO_RATE_22050, 8192U },
+	{ AAR_AUDIO_RATE_44100, 16384U },
+	{ AAR_AUDIO_RATE_48000, 16384U },
+};
+
+static zzapp_xport_buf_t check_audio_grant(zzapp_rec_t *rec, const aar_audio *a,
+					  uint32_t rate, uint32_t frames)
+{
+	zzapp_xport_buf_t ring = { 0 };
+	const uint32_t *hdr;
+
+	CHECK(a->frames == frames && a->rate == rate && a->channels == 2U &&
+	      a->flags == 0U);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 1);
+	CHECK(ring.bytes == ZZAPP_XPORT_AUDIO_BYTES(frames));
+	hdr = (const uint32_t *)ring.ptr;
+	/* The ring is little-endian and the runtime fills its header. */
+	if (hdr) {
+		CHECK(hdr[AAR_AUDIO_RING_RATE / 4U] == rate);
+		CHECK(hdr[AAR_AUDIO_RING_CHANNELS / 4U] == 2U);
+		CHECK(hdr[AAR_AUDIO_RING_FORMAT / 4U] == AAR_AUDIO_FORMAT_S16LE);
+		CHECK(hdr[AAR_AUDIO_RING_WRITE_FRAME / 4U] == 0U &&
+		      hdr[AAR_AUDIO_RING_READ_FRAME / 4U] == 0U &&
+		      hdr[AAR_AUDIO_RING_UNDERRUNS / 4U] == 0U);
+	}
+	CHECK((uintptr_t)a->write_frame - (uintptr_t)a->read_frame ==
+	      (uintptr_t)(AAR_AUDIO_RING_WRITE_FRAME) - AAR_AUDIO_RING_READ_FRAME);
+	CHECK((uintptr_t)a->samples - (uintptr_t)a->read_frame ==
+	      (uintptr_t)(AAR_AUDIO_RING_HDR_BYTES) - AAR_AUDIO_RING_READ_FRAME);
+	return ring;
+}
+
 static void test_audio_card(void)
 {
 	client_t c;
@@ -4773,25 +4810,16 @@ static void test_audio_card(void)
 	aar_audio a;
 	zzapp_xport_buf_t ring;
 	const uint32_t *hdr;
+	unsigned i;
 
 	reset_all();
 	rec = claim(&c, &handle);
 	give_space(rec);
-	CHECK(zzapp_svc_audio_open(44100U, 2U, &a) == AAR_E_INVAL);
+	CHECK(zzapp_svc_audio_open(11025U, 2U, &a) == AAR_E_INVAL);
 	CHECK(zzapp_svc_audio_open(22050U, 1U, &a) == AAR_E_INVAL);
 	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_OK);
-	CHECK(a.frames == 8192U && a.rate == 22050U && a.channels == 2U);
-	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 1);
-	CHECK(ring.bytes == ZZAPP_XPORT_AUDIO_BYTES(8192U));
+	ring = check_audio_grant(rec, &a, AAR_AUDIO_RATE_22050, 8192U);
 	hdr = (const uint32_t *)ring.ptr;
-	/* The ring is little-endian and the runtime fills its header. */
-	CHECK(hdr[AAR_AUDIO_RING_RATE / 4U] == 22050U);
-	CHECK(hdr[AAR_AUDIO_RING_CHANNELS / 4U] == 2U);
-	CHECK(hdr[AAR_AUDIO_RING_FORMAT / 4U] == AAR_AUDIO_FORMAT_S16LE);
-	CHECK(hdr[AAR_AUDIO_RING_WRITE_FRAME / 4U] == 0U &&
-	      hdr[AAR_AUDIO_RING_READ_FRAME / 4U] == 0U);
-	CHECK((uintptr_t)a.write_frame - (uintptr_t)a.read_frame ==
-	      (uintptr_t)(AAR_AUDIO_RING_WRITE_FRAME) - AAR_AUDIO_RING_READ_FRAME);
 	CHECK(runtime_of(rec)->audio_open == 1 && runtime_of(rec)->audio_ahi_route == 0);
 	CHECK(word(&c, AAR_CB_FLAGS) & AAR_CBF_AUDIO);
 	CHECK(cl.nreq[AAR_OP_AUDIO_OPEN] == 0U);	/* the card route needs no client */
@@ -4812,6 +4840,15 @@ static void test_audio_card(void)
 	CHECK(zzapp_services_test_audio_detach_count() == 1U);
 	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, NULL) == 0);
 	CHECK(zzapp_svc_audio_close() == AAR_E_INVAL);
+	/* Both higher rates reopen the same app with a larger, fresh ring. */
+	for (i = 1U; i < sizeof(audio_grants) / sizeof(audio_grants[0]); i++) {
+		CHECK(zzapp_svc_audio_open(audio_grants[i].rate, 2U, &a) == AAR_OK);
+		(void)check_audio_grant(rec, &a, audio_grants[i].rate,
+				       audio_grants[i].frames);
+		CHECK(zzapp_svc_audio_close() == AAR_OK);
+		CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, NULL) == 0);
+	}
+	CHECK(cl.nreq[AAR_OP_AUDIO_OPEN] == 0U);
 	/* The platform lanes busy: no ring is taken. */
 	zzapp_services_test_set_slot_busy(AUDIO_FABRIC_SLOT_MAILBOX, 1);
 	zzapp_services_test_set_slot_busy(AUDIO_FABRIC_SLOT_RESERVED, 1);
@@ -4820,10 +4857,11 @@ static void test_audio_card(void)
 	zzapp_services_test_set_slot_busy(AUDIO_FABRIC_SLOT_MAILBOX, 0);
 	zzapp_services_test_set_slot_busy(AUDIO_FABRIC_SLOT_RESERVED, 0);
 	/* The ring is limited by the shared limit like any block. */
-	zzapp_xport_set_shared_limit(rec, 0x4000U + 0x1000U);
-	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_E_NOMEM);
-	zzapp_xport_set_shared_limit(rec, 0U);
+	zzapp_xport_set_shared_limit(rec, 0x4000U + ZZAPP_XPORT_AUDIO_BYTES(8192U));
+	CHECK(zzapp_svc_audio_open(AAR_AUDIO_RATE_44100, 2U, &a) == AAR_E_NOMEM);
 	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_OK);
+	CHECK(a.rate == AAR_AUDIO_RATE_22050 && a.frames == 8192U);
+	zzapp_xport_set_shared_limit(rec, 0U);
 	/* The app ends with the stream open: the handoff is posted, core 0
 	 * finishes it, and only then does the shell read IDLE. */
 	zzapp_services_set_terminal(ZZAPP_END_EXIT);
@@ -4850,25 +4888,33 @@ static void test_audio_ahi(void)
 	uint32_t handle;
 	aar_audio a;
 	zzapp_xport_buf_t ring;
+	unsigned i;
 
 	reset_all();
 	rec = claim(&c, &handle);
 	give_space(rec);
 	rec->claim.client_caps = ZZAPP_CLIENT_AUDIO_AHI;
-	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_OK);
-	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 1);
-	CHECK(runtime_of(rec)->audio_ahi_route == 1);
-	/* The request names the ring the runtime allocated. */
-	CHECK(cl.nreq[AAR_OP_AUDIO_OPEN] == 1U);
-	CHECK(cl.last[AAR_OP_AUDIO_OPEN].buf == ring.token);
-	CHECK(cl.last[AAR_OP_AUDIO_OPEN].buf_len == AAR_AUDIO_RING_HDR_BYTES + 8192U * 4U);
-	CHECK(cl.last[AAR_OP_AUDIO_OPEN].arg[AAR_A_AUDIO_OPEN_RATE] == 22050U);
-	CHECK(cl.last[AAR_OP_AUDIO_OPEN].arg[AAR_A_AUDIO_OPEN_CHANNELS] == 2U);
-	CHECK(cl.last[AAR_OP_AUDIO_OPEN].arg[AAR_A_AUDIO_OPEN_ROUTE] == AAR_AUDIO_ROUTE_AHI);
-	/* Close tells the client first, then returns the ring. */
-	CHECK(zzapp_svc_audio_close() == AAR_OK);
-	CHECK(cl.nreq[AAR_OP_AUDIO_CLOSE] == 1U);
-	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, NULL) == 0);
+	CHECK(zzapp_svc_audio_open(11025U, 2U, &a) == AAR_E_INVAL);
+	for (i = 0U; i < sizeof(audio_grants) / sizeof(audio_grants[0]); i++) {
+		const aar_request *req = &cl.last[AAR_OP_AUDIO_OPEN];
+		uint32_t rate = audio_grants[i].rate;
+		uint32_t frames = audio_grants[i].frames;
+
+		CHECK(zzapp_svc_audio_open(rate, 2U, &a) == AAR_OK);
+		ring = check_audio_grant(rec, &a, rate, frames);
+		CHECK(runtime_of(rec)->audio_ahi_route == 1);
+		/* The request names the ring the runtime allocated. */
+		CHECK(cl.nreq[AAR_OP_AUDIO_OPEN] == i + 1U);
+		CHECK(req->buf == ring.token);
+		CHECK(req->buf_len == AAR_AUDIO_RING_HDR_BYTES + frames * 4U);
+		CHECK(req->arg[AAR_A_AUDIO_OPEN_RATE] == rate);
+		CHECK(req->arg[AAR_A_AUDIO_OPEN_CHANNELS] == 2U);
+		CHECK(req->arg[AAR_A_AUDIO_OPEN_ROUTE] == AAR_AUDIO_ROUTE_AHI);
+		/* Close tells the client first, then returns the ring. */
+		CHECK(zzapp_svc_audio_close() == AAR_OK);
+		CHECK(cl.nreq[AAR_OP_AUDIO_CLOSE] == i + 1U);
+		CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, NULL) == 0);
+	}
 	/* A client that echoes a different ring is refused and nothing stays. */
 	cl.ring_delta = 0x2000U;
 	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_E_IO);
@@ -4902,7 +4948,7 @@ static void test_audio_ring_kept_by_quarantine(void)
 	give_space(rec);
 	rec->claim.client_caps = ZZAPP_CLIENT_AUDIO_AHI;
 	rec->claim.state = ZZAPP_ST_RUNNING;
-	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_OK);
+	CHECK(zzapp_svc_audio_open(AAR_AUDIO_RATE_48000, 2U, &a) == AAR_OK);
 	CHECK(runtime_of(rec)->audio_ahi_route == 1);
 	zzapp_services_set_terminal(ZZAPP_END_LEASE);
 	zzapp_services_on_app_end();

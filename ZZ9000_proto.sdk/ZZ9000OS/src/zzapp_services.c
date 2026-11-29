@@ -113,8 +113,6 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
 #define ZZAPP_CLAIM_LEASE_US ZZAPP_LOAD_LEASE_US
 #define ZZAPP_LOG_RING_HZ     32u
 #define ZZAPP_LOG_UART_HZ     8u
-#define ZZAPP_AUDIO_FRAMES    8192u
-#define ZZAPP_AUDIO_RATE      22050u
 
 /* Requests carry paths and names as bytes in the scratch area. */
 #define ZZAPP_SVC_PATH_MAX    255u
@@ -351,6 +349,8 @@ struct zzapp_service_runtime {
 #endif
 	volatile int audio_open;
 	uint32_t audio_slot;
+	uint16_t audio_rate;   /* supported rates fit in 16 bits */
+	uint16_t audio_frames;
 	volatile uint32_t *audio_read_frame;
 	volatile uint32_t *audio_write_frame;
 	int16_t *audio_samples;
@@ -5634,8 +5634,8 @@ static int slot_is_busy(uint32_t slot)
 }
 
 /*
- * The app's public write cursor is a 32-bit frame index: it wraps after
- * ~54 h at 22050 Hz, while audio_staged is a monotonic 64-bit byte count.
+ * The app's public write cursor is a 32-bit frame index that wraps, while
+ * audio_staged is a monotonic 64-bit byte count.
  * Widening the raw counter makes produced < staged at the wrap and the
  * producer stalls. The app is never more than one ring ahead of what was
  * staged, so extend the cursor from the staged frame count by the modular
@@ -5710,10 +5710,10 @@ static int app_audio_snapshot_for(uint32_t producer_slot,
 	staged = state->audio_staged;
 	memset(source, 0, sizeof(*source));
 	source->ring = (uint8_t *)state->audio_samples;
-	source->capacity = ZZAPP_AUDIO_FRAMES * 4U;
+	source->capacity = state->audio_frames * 4U;
 	source->produced_bytes = audio_produced_frames(wr, staged) * 4U;
 	source->staged_bytes = staged;
-	source->sample_rate = ZZAPP_AUDIO_RATE;
+	source->sample_rate = state->audio_rate;
 	source->channels = 2U;
 	source->sample_format = 1U; /* SDK_AUDIO_SAMPLE_FORMAT_S16LE */
 	/* The app stores PCM through its cacheable, shareable alias of the
@@ -5924,6 +5924,8 @@ static void audio_detach(void)
 	       (was_ahi_route && state->audio_teardown);
 	if (!keep)
 		(void)zzapp_xport_block_free(rec, ZZAPP_XPORT_BLOCK_AUDIO);
+	state->audio_rate = 0U;
+	state->audio_frames = 0U;
 	state->audio_staged = 0U;
 	state->audio_first_write_seen = 0U;
 	state->audio_ahi_route = 0;
@@ -5932,6 +5934,19 @@ static void audio_detach(void)
 #endif
 	zzapp_kernel_audio_close(zzapp_runtime_kernel(), service_pid());
 	service_proc()->audio_direct = 0U;
+}
+
+static uint32_t audio_frames_for_rate(uint32_t rate)
+{
+	switch (rate) {
+	case AAR_AUDIO_RATE_22050:
+		return 8192U;
+	case AAR_AUDIO_RATE_44100:
+	case AAR_AUDIO_RATE_48000:
+		return 16384U;
+	default:
+		return 0U;
+	}
 }
 
 /* Core 0 (or the host test inline): the ring block, its grant into the app,
@@ -5943,7 +5958,9 @@ static int audio_attach(void)
 	zzapp_rec_t *rec = service_rec();
 	zzapp_xport_buf_t ring;
 	uint32_t slot = 0U;
-	uint32_t bytes = AAR_AUDIO_RING_HDR_BYTES + ZZAPP_AUDIO_FRAMES * 4U;
+	uint32_t rate = state->audio_rate;
+	uint32_t frames = state->audio_frames;
+	uint32_t bytes = AAR_AUDIO_RING_HDR_BYTES + frames * 4U;
 	uint8_t *base;
 	int rc;
 
@@ -5960,12 +5977,13 @@ static int audio_attach(void)
 			return AAR_E_BUSY;
 	}
 #ifndef ZZAPP_HOST_TEST
+	/* Check and publish the rate on core 0, which serializes admissions. */
 	if (!state->audio_ahi_route &&
-	    !audio_fabric_conversion_admissible(ZZAPP_AUDIO_RATE))
+	    !audio_fabric_conversion_admissible(rate))
 		return AAR_E_BUSY;
 #endif
 	rc = zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_AUDIO,
-				     ZZAPP_XPORT_AUDIO_BYTES(ZZAPP_AUDIO_FRAMES),
+				     ZZAPP_XPORT_AUDIO_BYTES(frames),
 				     &ring);
 	if (rc != AAR_OK)
 		return AAR_E_NOMEM;
@@ -5980,7 +5998,7 @@ static int audio_attach(void)
 	memset(base, 0, AAR_AUDIO_RING_HDR_BYTES);
 	/* The ring is little-endian (transport.h): plain stores on both ARM and
 	 * the host. */
-	*(volatile uint32_t *)(base + AAR_AUDIO_RING_RATE) = ZZAPP_AUDIO_RATE;
+	*(volatile uint32_t *)(base + AAR_AUDIO_RING_RATE) = rate;
 	*(volatile uint32_t *)(base + AAR_AUDIO_RING_CHANNELS) = 2U;
 	*(volatile uint32_t *)(base + AAR_AUDIO_RING_FORMAT) =
 		AAR_AUDIO_FORMAT_S16LE;
@@ -6009,7 +6027,7 @@ static int audio_attach(void)
 			(void)zzapp_xport_block_free(rec, ZZAPP_XPORT_BLOCK_AUDIO);
 			return AAR_E_BUSY;
 		}
-		audio_fabric_producer_rate_set(slot, ZZAPP_AUDIO_RATE);
+		audio_fabric_producer_rate_set(slot, rate);
 	}
 #endif
 	return AAR_OK;
@@ -6017,14 +6035,15 @@ static int audio_attach(void)
 
 static void audio_fill(aar_audio *out)
 {
-	uintptr_t alias = current_runtime()->audio_alias;
+	const struct zzapp_service_runtime *state = current_runtime();
+	uintptr_t alias = state->audio_alias;
 
 	out->samples = (int16_t *)(alias + AAR_AUDIO_RING_HDR_BYTES);
-	out->frames = ZZAPP_AUDIO_FRAMES;
+	out->frames = state->audio_frames;
 	out->read_frame = (volatile uint32_t *)(alias + AAR_AUDIO_RING_READ_FRAME);
 	out->write_frame = (volatile uint32_t *)(alias +
 						 AAR_AUDIO_RING_WRITE_FRAME);
-	out->rate = ZZAPP_AUDIO_RATE;
+	out->rate = state->audio_rate;
 	out->channels = 2U;
 	out->flags = 0U;
 }
@@ -6080,19 +6099,19 @@ static int audio_release_ring(struct zzapp_service_runtime *state)
 /* The AHI route: the client opens AHI against the ring the runtime
  * allocated and named. The grant must match the request. */
 static int audio_open_client(struct zzapp_service_runtime *state,
-			     uint32_t rate, uint32_t channels)
+			     uint32_t channels)
 {
 	zzapp_rec_t *rec = service_rec();
 	zzapp_xport_buf_t ring;
 	aar_completion c;
+	uint32_t rate = state->audio_rate;
 	uint32_t args[3] = { rate, channels, AAR_AUDIO_ROUTE_AHI };
 	int rc;
 
 	if (!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring))
 		return AAR_E_IO;
-	(void)state;
 	rc = blocking_request(AAR_OP_AUDIO_OPEN, ZZAPP_WAIT_AUDIO_REQ, 0U, args, 3U,
-			      &ring, AAR_AUDIO_RING_HDR_BYTES + ZZAPP_AUDIO_FRAMES * 4U,
+			      &ring, AAR_AUDIO_RING_HDR_BYTES + state->audio_frames * 4U,
 			      &c);
 	if (rc != AAR_OK)
 		return rc;
@@ -6107,12 +6126,13 @@ int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, aar_audio *out)
 {
 	struct zzapp_service_runtime *state = current_runtime();
 	zzapp_rec_t *rec = service_rec();
+	uint32_t frames = audio_frames_for_rate(rate);
 	int direct_card_route;
 	int rc;
 
 	if (!out)
 		return AAR_E_INVAL;
-	if (channels != 2U || rate != ZZAPP_AUDIO_RATE)
+	if (channels != 2U || frames == 0U)
 		return AAR_E_INVAL;
 	if (state->audio_open || state->audio_request != AUDIO_REQUEST_NONE)
 		return AAR_E_BUSY;
@@ -6120,6 +6140,8 @@ int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, aar_audio *out)
 	if (zzapp_kernel_audio_open(zzapp_runtime_kernel(), service_pid(),
 				    direct_card_route) != 0)
 		return AAR_E_BUSY;
+	state->audio_rate = rate;
+	state->audio_frames = frames;
 #ifdef ZZAPP_HOST_TEST
 	rc = audio_attach();
 #else
@@ -6133,11 +6155,13 @@ int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, aar_audio *out)
 		return rc;
 #endif
 	if (rc != AAR_OK) {
+		state->audio_rate = 0U;
+		state->audio_frames = 0U;
 		zzapp_kernel_audio_close(zzapp_runtime_kernel(), service_pid());
 		return rc;
 	}
 	if (!direct_card_route) {
-		rc = audio_open_client(state, rate, channels);
+		rc = audio_open_client(state, channels);
 		if (rc != AAR_OK) {
 			(void)audio_release_ring(state);
 			zzapp_kernel_audio_close(zzapp_runtime_kernel(),
@@ -6225,6 +6249,8 @@ static void reclaim_halted_audio_slot(void)
 	if (state->audio_request == AUDIO_REQUEST_OPEN) {
 		state->audio_result = AAR_E_IO;
 		state->audio_teardown = 0;
+		state->audio_rate = 0U;
+		state->audio_frames = 0U;
 		barrier();
 		state->audio_request = AUDIO_REQUEST_NONE;
 		finish_audio_slot_release();
@@ -6430,9 +6456,11 @@ static void audio_core0_poll_slot(uint32_t request, uint32_t go_live_slot)
 	struct zzapp_service_runtime *state = current_runtime();
 
 	if (request == AUDIO_REQUEST_OPEN) {
-		if (state->audio_teardown)
+		if (state->audio_teardown) {
 			state->audio_result = AAR_E_IO;
-		else
+			state->audio_rate = 0U;
+			state->audio_frames = 0U;
+		} else
 			state->audio_result = audio_attach();
 		barrier();
 		state->audio_request = AUDIO_REQUEST_NONE;
