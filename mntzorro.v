@@ -1111,9 +1111,11 @@ module MNTZorro_v0_1_S00_AXI
   // zero on every older Z3 image, allowing new firmware to withhold Fast
   // RAM. Bit 30 marks the video formatter's output gamma LUT (OP_GAMMA);
   // older bitstreams read zero there and firmware must keep gamma off.
+  // Bit 29 marks the formatter's scan-out format override (OP_COLORMODE
+  // value 4, big-endian RGB 4-4-4-4); firmware must not send it without.
   localparam [31:0] MNTZORRO_CAPABILITY_VALUE =
       (VCAP_DIAG_VARIANT_FASTRAM_2FE_BASE ? 32'h80000000 : 32'h00000000) |
-      32'h40000000;
+      32'h40000000 | 32'h20000000;
   // Raw sampler words immediately before the configured horizontal crop.
   // Host-visible direct-register offsets are 0x12e0 and 0x1300..0x13ff.
   localparam [15:0] VCAP_PRE_CROP_PROBE_META = 16'h02e0;

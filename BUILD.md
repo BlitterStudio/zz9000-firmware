@@ -424,6 +424,15 @@ read data:
 bash test/zorro_order/run_verilator.sh
 ```
 
+The video formatter's colour modes, including the RGB 4-4-4-4 scan-out mode,
+also run in Verilator and the workflow runs it. It uses the xsim testbench
+with test-only models of the XPM macros and skips the overlay phases, which
+only the xsim run covers:
+
+```bash
+bash test/video/run_formatter_verilator_sim.sh
+```
+
 ## Tool lookup and CI
 
 `build_bootimage.sh` locates bootgen in this order: `BOOTGEN`, `bootgen` on

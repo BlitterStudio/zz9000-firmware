@@ -8,7 +8,13 @@
  * pixel of a settled frame against the expected framebuffer contents.
  *
  * Plusargs:
- *   +CMODE=<0|1|2|3>   colormode (8/16/32/15 bit), default 2
+ *   +CMODE=<0|1|2|3|4> colormode (8/16/32/15 bit, 4 = RGB 4-4-4-4), default 2
+ *   +FBPATTERN=<0|1>   16-bit modes: fixed 68k UWORD test colours instead of
+ *                      the ascending byte pattern; with CMODE=4 the expected
+ *                      pixels come from a literal table, not from the
+ *                      unpack expression, default 0
+ *   +OVERLAY=<0|1>     0 skips the full-frame overlay phases (the Verilator
+ *                      flow has no model of the overlay line buffer), default 1
  *   +SCALEX=<0|1>      horizontal doubling, default 0
  *   +SCALEY=<0|1|2>    vertical scale shift (x1/x2/x4), default 0
  *   +INTERLACE=<0|1>   mark woven interlaced input; scaling still applies
@@ -51,6 +57,8 @@ localparam OP_GAMMA = 34;
 
 // config (from plusargs)
 integer cfg_cmode;
+integer cfg_pattern;
+integer cfg_overlay;
 integer cfg_scalex;
 integer cfg_scaley;
 integer cfg_interlace;
@@ -277,13 +285,50 @@ initial begin : overlay_commit
 end
 `endif
 
+// 68k UWORD test colours, in the order they are stored (big endian). The
+// expected CMODE=4 pixels are written out literally so the byte order and
+// the replication are checked independently of the unpack expression:
+// RRRRGGGGBBBBxxxx, every nibble n becomes the byte {n, n}, bits 3-0 unused.
+function [15:0] pat_uword(input integer i);
+  case (i & 7)
+    0: pat_uword = 16'hF000; // red
+    1: pat_uword = 16'h0F00; // green
+    2: pat_uword = 16'h00F0; // blue
+    3: pat_uword = 16'h000F; // only the unused nibble: black
+    4: pat_uword = 16'h8000; // half red: 0x88, not 0x80
+    5: pat_uword = 16'hFFFF; // white
+    6: pat_uword = 16'h1234;
+    default: pat_uword = 16'hABCD;
+  endcase
+endfunction
+
+function [23:0] pat_rgb4444(input integer i);
+  case (i & 7)
+    0: pat_rgb4444 = 24'hFF0000;
+    1: pat_rgb4444 = 24'h00FF00;
+    2: pat_rgb4444 = 24'h0000FF;
+    3: pat_rgb4444 = 24'h000000;
+    4: pat_rgb4444 = 24'h880000;
+    5: pat_rgb4444 = 24'hFFFFFF;
+    6: pat_rgb4444 = 24'h112233;
+    default: pat_rgb4444 = 24'hAABBCC;
+  endcase
+endfunction
+
 // framebuffer content generator: word w of line l, byte lanes ascend so
 // every neighbouring byte and word differs
 function [31:0] fb_word(input integer l, input integer w);
   reg [7:0] base;
+  reg [15:0] u0, u1;
   begin
     base = (l * 137 + w * 4) & 8'hFF;
-    fb_word = {base + 8'd3, base + 8'd2, base + 8'd1, base};
+    u0 = pat_uword(l * 3 + 2 * w);
+    u1 = pat_uword(l * 3 + 2 * w + 1);
+    if (cfg_pattern != 0 && cfg_cmode != 0 && cfg_cmode != 2)
+      // two big-endian UWORDs in memory byte order: first pixel in byte 0
+      fb_word = {u1[7:0], u1[15:8], u0[7:0], u0[15:8]};
+    else
+      fb_word = {base + 8'd3, base + 8'd2, base + 8'd1, base};
   end
 endfunction
 
@@ -325,6 +370,17 @@ function [31:0] expected_pix(input integer l, input integer x);
                         {p16[14:10], p16[14:12]},
                         {p16[9:5],   p16[9:7]},
                         {p16[4:0],   p16[4:2]}};
+      end
+      4: begin // 16 bit 4444, big endian UWORD, bits 3-0 ignored
+        w = fb_word(l, xs >> 1);
+        p16 = (xs & 1) ? {w[23:16], w[31:24]} : {w[7:0], w[15:8]};
+        if (cfg_pattern != 0)
+          expected_pix = {8'h00, pat_rgb4444(l * 3 + xs)};
+        else
+          expected_pix = {8'h00,
+                          {p16[15:12], p16[15:12]},  // red
+                          {p16[11:8],  p16[11:8]},   // green
+                          {p16[7:4],   p16[7:4]}};   // blue
       end
       default: // 32 bit
         expected_pix = fb_word(l, xs);
@@ -614,9 +670,13 @@ initial begin
   cfg_scanline = 0;
   cfg_source_rows = 0;
   cfg_letterbox_h = 0;
+  cfg_pattern = 0;
   stream_beats_sent = 0;
+  cfg_overlay = 1;
   if ($value$plusargs("CMODE=%d", cfg_cmode)) ;
   if ($value$plusargs("SCALEX=%d", cfg_scalex)) ;
+  if ($value$plusargs("FBPATTERN=%d", cfg_pattern)) ;
+  if ($value$plusargs("OVERLAY=%d", cfg_overlay)) ;
   if ($value$plusargs("SCALEY=%d", cfg_scaley)) ;
   if ($value$plusargs("INTERLACE=%d", cfg_interlace)) ;
   if ($value$plusargs("WIDTH=%d", cfg_width)) ;
@@ -859,8 +919,8 @@ initial begin
     wait (frames >= overlay_start_frame + 2);
   end
 
-  if (cfg_viewport == 0 && cfg_scalex == 0 && cfg_scaley == 0 && cfg_cmode != 0 &&
-      cfg_width >= 32) begin
+  if (cfg_overlay != 0 && cfg_viewport == 0 && cfg_scalex == 0 &&
+      cfg_scaley == 0 && cfg_cmode != 0 && cfg_width >= 32) begin
     op(OP_OVERLAY_POS, (2 << 16) | 8);
     op(OP_OVERLAY_SIZE, (3 << 16) | 9);
     op(OP_OVERLAY_SOURCE_SIZE, (3 << 16) | 9);
@@ -1084,8 +1144,8 @@ initial begin
   end
 `endif
 
-  $display("RESULT cmode=%0d scalex=%0d scaley=%0d width=%0d MISMATCHES=%0d",
-           cfg_cmode, cfg_scalex, cfg_scaley, cfg_width, mism);
+  $display("RESULT cmode=%0d scalex=%0d scaley=%0d width=%0d pattern=%0d MISMATCHES=%0d",
+           cfg_cmode, cfg_scalex, cfg_scaley, cfg_width, cfg_pattern, mism);
   $finish;
 end
 

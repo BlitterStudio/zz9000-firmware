@@ -47,10 +47,17 @@
  * instead of streaming LUT entries. */
 #define MNTZORRO_CAP_GAMMA_LUT 0x40000000UL
 
+/* REG7 bit 29: the video formatter decodes colour mode MNTVF_CMODE_4444
+ * (scan-out only big-endian RGB 4-4-4-4, see video.h). Every variant sets
+ * it. Older bitstreams read zero here; firmware must not send that mode and
+ * keeps ZZ_CONFIG_KEY_SCANOUT_FORMAT absent. */
+#define MNTZORRO_CAP_SCANOUT_FORMAT 0x20000000UL
+
 /* Every REG7 capability bit. Add new REG7 capabilities here so they never
  * leak into the aperture size. */
 #define MNTZORRO_REG7_CAPABILITY_MASK \
-	(MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT)
+	(MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT | \
+	 MNTZORRO_CAP_SCANOUT_FORMAT)
 
 /* The Z2 aperture byte count carried in a REG7 read (zero on Z3 and on
  * pre-generation-2 Z2 bitstreams). */
@@ -66,6 +73,9 @@
  * anchor). Old bitstreams keep bits [14:8] zero. */
 #define MNTZORRO_STATUS_VCAP_SOURCE_SYNC (1UL << 14)
 #define MNTZORRO_STATUS_VCAP_FULLRATE   (1UL << 16)
+/* REG3 bit 23: native video capture owns the scan-out (isr_video's
+ * `videocap_enabled`). */
+#define MNTZORRO_STATUS_VCAP_ENABLED    (1UL << 23)
 
 /* REG3 bit 13: the bitstream exposes the source-sync diagnostic bus on
  * the REG4/REG5 read direction (see MNTZORRO_REG4_RD_SOURCE_SYNC_DIAG_LO

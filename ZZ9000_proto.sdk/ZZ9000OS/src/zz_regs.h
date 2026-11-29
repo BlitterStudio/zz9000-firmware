@@ -81,7 +81,12 @@ enum zz_reg_offsets {
   /* write: output gamma in hundredths (20..500, 0 or 100 = off); read the
      applied value through ZZ_CONFIG_KEY_GAMMA. Needs MNTZORRO_CAP_GAMMA_LUT. */
   REG_ZZ_GAMMA          = 0x64,
-  REG_ZZ_UNUSED_REG66   = 0x66,
+  /* write-only scan-out format override, 16 bits: ZZ_SCANOUT_FORMAT_NATIVE
+     (0) shows the frame buffer in the current mode's own format,
+     ZZ_SCANOUT_FORMAT_RGB4444_BE (1) shows a 16-bit 565 RTG screen as
+     big-endian RGB 4-4-4-4. Other values are ignored. Detect it with
+     ZZ_CONFIG_KEY_SCANOUT_FORMAT; docs/scanout-format.md has the rules. */
+  REG_ZZ_SCANOUT_FORMAT = 0x66,
   /* read: asynchronous-send status, bit 15 = present, 14..0 frames done
      (ethernet.h ETH_TX_ASYNC).  Its own aligned register: the value is the
      high half of the longword the read switch answers with. */
@@ -219,6 +224,12 @@ enum zz_reg_offsets {
 /* Token written by the RTG driver to REG_ZZ_ALLOC_CLEAR_PROTOCOL at
  * init to activate the conditional ACC surface clear. */
 #define ZZ_REG_ZZ_ALLOC_CLEAR_TOKEN 0x5AC1U
+
+/* Values of REG_ZZ_SCANOUT_FORMAT, and the bit of the value of
+ * ZZ_CONFIG_KEY_SCANOUT_FORMAT that reports each format as supported. */
+#define ZZ_SCANOUT_FORMAT_NATIVE      0U
+#define ZZ_SCANOUT_FORMAT_RGB4444_BE  1U
+#define ZZ_SCANOUT_FORMATS_RGB4444_BE (1U << 0)
 
 #define ZZ_FW_CAP_VIDEOCAP_PROFILE (1U << 0)
 #define ZZ_FW_CAP_VIDEOCAP_LIVE    (1U << 1)
