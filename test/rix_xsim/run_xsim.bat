@@ -24,6 +24,8 @@ if not "%RASTERIX_TMU_COUNT%"=="1" if not "%RASTERIX_TMU_COUNT%"=="2" (
 )
 set XVLOG_TMU=
 if "%RASTERIX_TMU_COUNT%"=="2" set XVLOG_TMU=-d RASTERIX_TMU_COUNT_2
+set XVLOG_STENCIL=
+if defined RASTERIX_STENCIL set XVLOG_STENCIL=-d RIX_XSIM_ENABLE_STENCIL
 if "%POLL_LIMIT%"=="" set POLL_LIMIT=2000000
 if "%TRACE_PIPE%"=="" set TRACE_PIPE=0
 set OUT_FWD=%OUT:\=/%
@@ -79,7 +81,7 @@ for %%F in ("%SIMROOT%\Float\rtl\float\*.v") do call xvlog --relax -sv -d UNITTE
 if errorlevel 1 exit /b %errorlevel%
 for %%F in ("%SIMROOT%\RasterIX\*.v") do call xvlog --relax -sv -d UNITTEST -i "%SIMROOT%\RasterIX" -i "%SIMROOT%\Float\rtl\float" -i "%SIMROOT%\3rdParty" -i "%SIMROOT%\3rdParty\verilog-axi" -i "%SIMROOT%\3rdParty\verilog-axis" "%%F"
 if errorlevel 1 exit /b %errorlevel%
-call xvlog --relax -sv -d UNITTEST %XVLOG_VARIANT% %XVLOG_TMU% -i "%SIMROOT%\RasterIX" -i "%SIMROOT%\Float\rtl\float" -i "%SIMROOT%\3rdParty" -i "%SIMROOT%\3rdParty\verilog-axi" -i "%SIMROOT%\3rdParty\verilog-axis" "%ROOT%\rtl\zz9k_rix\zz9k_rasterix.v" "%ROOT%\test\rix_xsim\tb_zz9k_rasterix.sv"
+call xvlog --relax -sv -d UNITTEST %XVLOG_VARIANT% %XVLOG_TMU% %XVLOG_STENCIL% -i "%SIMROOT%\RasterIX" -i "%SIMROOT%\Float\rtl\float" -i "%SIMROOT%\3rdParty" -i "%SIMROOT%\3rdParty\verilog-axi" -i "%SIMROOT%\3rdParty\verilog-axis" "%ROOT%\rtl\zz9k_rix\zz9k_rasterix.v" "%ROOT%\test\rix_xsim\tb_zz9k_rasterix.sv"
 if errorlevel 1 exit /b %errorlevel%
 call xvlog --relax "%XILINX_VIVADO%\data\verilog\src\glbl.v"
 if errorlevel 1 exit /b %errorlevel%

@@ -70,6 +70,8 @@ module CommandParser #(
     output reg                                  stencilBufferCmdRead,
     output reg  [FB_SIZE_IN_PIXEL_LG - 1 : 0]   stencilBufferSize,
 
+    input  wire                                 serializeTriangles,
+
     // Performance signals
     output wire                                 perfBusy,
     output wire                                 perfTriangleRendering
@@ -187,7 +189,8 @@ module CommandParser #(
                 rasterizationFinished = !rasterizerRunning && rasterizerIsStarted;
                 framebufferFinished = !framebufferCommandApply && framebufferCommandApplied;
                 tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
-                triangleFastPath = !dataInTriangleInterpolator
+                // An EF stencil read must see the previous triangle's writes.
+                triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
                     && s_cmd_axis_tvalid 
                     && (s_cmd_axis_tdata[OP_POS +: OP_SIZE] == OP_TRIANGLE_STREAM);
 

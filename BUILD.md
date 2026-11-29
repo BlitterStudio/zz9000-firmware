@@ -262,6 +262,36 @@ RASTERIX_C28_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -F
   ./build_variant_bitstreams.sh
 ```
 
+### Optional RasterIX stencil
+
+A RasterIX EF build can add a four-bit stencil buffer with per-bit write
+masking. It is off by default and the release and variant builders do not pass
+it. Pass `-RasterIXStencil` with `-RasterIX` to `build_bitstream.ps1` on
+Windows, or `--rasterix-stencil` with `--rasterix` to `build_bitstream.sh`
+(`zz9000_project.tcl` takes the same `--rasterix-stencil`). Use an explicit
+output path outside `bootimage_work/` for experimental builds, for example:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 `
+  -CaptureC28 -RasterIX -RasterIXStencil -OutputBitstream D:\scratch\zorro3-aga-stencil.bit
+```
+
+The option sets the `ENABLE_STENCIL` parameter of the `zz9k_rasterix` wrapper.
+Without it the bitstream has no stencil buffer and the wrapper's read-only
+CSR `0x54` reads 0. With it, CSR `0x54` reads `0x53544e31` (`STN1`), which
+firmware must check before it enables the stencil test.
+
+The stencil target is one byte per pixel and only the low four bits hold the
+stencil value; the renderer writes the upper four bits as zero. Fragment
+writes and masked stencil clears apply the write mask per bit; a clear is
+clipped to the framebuffer and scissor. The register and target rules are in
+`rtl/zz9k_rix/README.md`, the RTL changes in `rtl/rasterix/PATCHES.md`.
+
+The directed XSim proof of the masked writes and clears, the scissor bounds,
+the neighbouring DDR bytes and the write ordering runs with
+`py -3 test/rix_xsim/run_stencil_mask.py --root . --out <scratch>`; see
+`test/rix_xsim/README.md`.
+
 ## Package release assets
 
 Build the firmware and the required variant bitstreams before packaging a

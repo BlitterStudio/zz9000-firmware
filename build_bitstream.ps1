@@ -26,6 +26,9 @@ bootimage_work/capture-c28/zz9000_ps_wrapper.bit, separate from packaged builds.
 Build the RasterIX renderer for a release variant. Use -OutputBitstream to
 select the matrix row's release path explicitly.
 
+.PARAMETER RasterIXStencil
+Enable four-bit stencil tests, masked writes and masked clears in a RasterIX build.
+
 .PARAMETER RasterIXTMUCount
 RasterIX texture-mapping units (1 or 2; default 1).
 
@@ -53,6 +56,7 @@ param(
     [switch]$NoAutoboot,
     [switch]$CaptureC28,
     [switch]$RasterIX,
+    [switch]$RasterIXStencil,
     [ValidateSet(1, 2)]
     [int]$RasterIXTMUCount = 1,
     [ValidateSet('ef')]
@@ -209,6 +213,9 @@ if ($OutputBitstream) {
 if ($RasterIX -and -not $OutputBitstream) {
     throw 'A RasterIX build requires -OutputBitstream selected from the release matrix.'
 }
+if ($RasterIXStencil -and -not $RasterIX) {
+    throw '-RasterIXStencil requires -RasterIX.'
+}
 if ($CaptureC28 -and [string]::Equals($output, $packagedOutput,
         [System.StringComparison]::OrdinalIgnoreCase)) {
     throw 'A C28 build must use a separate output path from the zorro3 image.'
@@ -237,7 +244,7 @@ if ($CaptureC28) {
     Write-Host '[bitstream] native capture clock: opt-in C28 candidate'
 }
 if ($RasterIX) {
-    Write-Host "[bitstream] RasterIX: variant=$RasterIXVariant TMUs=$RasterIXTMUCount framebuffer_band_log2=$RasterIXFramebufferSizeLog2"
+    Write-Host "[bitstream] RasterIX: variant=$RasterIXVariant TMUs=$RasterIXTMUCount framebuffer_band_log2=$RasterIXFramebufferSizeLog2 stencil=$RasterIXStencil"
 }
 
 
@@ -256,6 +263,9 @@ if ($RasterIX) {
     $projectArgs += $RasterIXVariant
     $projectArgs += '--rasterix-framebuffer-size-lg'
     $projectArgs += $RasterIXFramebufferSizeLog2
+    if ($RasterIXStencil) {
+        $projectArgs += '--rasterix-stencil'
+    }
 }
 
 $projectDir = Join-Path $repoRoot 'ZZ9000_proto'

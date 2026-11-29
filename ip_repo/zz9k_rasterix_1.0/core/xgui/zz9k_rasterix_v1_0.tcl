@@ -6,6 +6,7 @@ proc init_gui { IPINST } {
   ipgui::add_param $IPINST -name "C_S_AXI_ADDR_WIDTH" -parent ${Page_0}
   ipgui::add_param $IPINST -name "C_S_AXI_DATA_WIDTH" -parent ${Page_0}
   ipgui::add_param $IPINST -name "TMU_COUNT" -parent ${Page_0}
+  ipgui::add_param $IPINST -name "ENABLE_STENCIL" -parent ${Page_0}
 
 }
 
@@ -33,8 +34,10 @@ proc validate_PARAM_VALUE.TMU_COUNT { PARAM_VALUE.TMU_COUNT } {
     set value [get_property value ${PARAM_VALUE.TMU_COUNT}]
     return [expr {$value == 1 || $value == 2}]
 }
-
-
+proc validate_PARAM_VALUE.ENABLE_STENCIL { PARAM_VALUE.ENABLE_STENCIL } {
+    set value [get_property value ${PARAM_VALUE.ENABLE_STENCIL}]
+    return [expr {$value == 0 || $value == 1}]
+}
 
 proc update_MODELPARAM_VALUE.C_S_AXI_ADDR_WIDTH { MODELPARAM_VALUE.C_S_AXI_ADDR_WIDTH PARAM_VALUE.C_S_AXI_ADDR_WIDTH } {
 	# Procedure called to set VHDL generic/Verilog parameter value(s) based on TCL parameter value
@@ -48,5 +51,9 @@ proc update_MODELPARAM_VALUE.C_S_AXI_DATA_WIDTH { MODELPARAM_VALUE.C_S_AXI_DATA_
 
 proc update_MODELPARAM_VALUE.TMU_COUNT { MODELPARAM_VALUE.TMU_COUNT PARAM_VALUE.TMU_COUNT } {
     set_property value [get_property value ${PARAM_VALUE.TMU_COUNT}] ${MODELPARAM_VALUE.TMU_COUNT}
+}
+
+proc update_MODELPARAM_VALUE.ENABLE_STENCIL { MODELPARAM_VALUE.ENABLE_STENCIL PARAM_VALUE.ENABLE_STENCIL } {
+    set_property value [get_property value ${PARAM_VALUE.ENABLE_STENCIL}] ${MODELPARAM_VALUE.ENABLE_STENCIL}
 }
 

@@ -93,6 +93,6 @@ module StencilOp
                 sValOut <= ~sValIn;
         endcase
 
-        write <= enable;
+        write <= enable && (op != STENCIL_OP_KEEP);
     end
 endmodule

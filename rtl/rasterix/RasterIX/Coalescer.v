@@ -29,6 +29,7 @@ module Coalescer #(
 (
     input  wire                                 aclk,
     input  wire                                 resetn,
+    output wire                                 write_pending,
 
     // Slave Memory Interface
     input  wire [ID_WIDTH - 1 : 0]              s_mem_axi_awid,
@@ -133,6 +134,8 @@ module Coalescer #(
             wire [ 2 : 0]               mem_axi_awprot; 
             wire                        mem_axi_awvalid;
             wire                        mem_axi_awready;
+            wire                        address_pending;
+            assign write_pending = address_pending || m_mem_axi_awvalid;
 
             // Read Channel
             CoalesceAddrGen #(
@@ -176,6 +179,7 @@ module Coalescer #(
             ) coalesce_addr_write_gen_inst (
                 .aclk(aclk),
                 .resetn(resetn),
+                .request_pending(address_pending),
 
                 .s_mem_axi_axid(s_mem_axi_awid),
                 .s_mem_axi_axaddr(s_mem_axi_awaddr),
@@ -258,6 +262,7 @@ module Coalescer #(
         else
         begin : gen_bypass
             // Bypass coalescing entirely: connect slave AW/W/B/AR channels directly to master
+            assign write_pending = m_mem_axi_awvalid;
             assign m_mem_axi_awid = s_mem_axi_awid;
             assign m_mem_axi_awaddr = s_mem_axi_awaddr;
             assign m_mem_axi_awlen = s_mem_axi_awlen;

@@ -271,6 +271,12 @@ module PerFragmentPipeline
     // Clocks: 1
     wire                            step1_writeStencilBufferTmp;
     wire [STENCIL_WIDTH - 1 : 0 ]   step1_stencilTmp;
+    wire [STENCIL_WIDTH - 1 : 0] step1_stencilWriteMask =
+        confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_POS +: STENCIL_WIDTH];
+    reg [STENCIL_WIDTH - 1 : 0] step1_stencilBeforeOp;
+    always @(posedge aclk)
+        if (ce)
+            step1_stencilBeforeOp <= step1_destinationStencil;
     StencilOp #(
         .STENCIL_WIDTH(STENCIL_WIDTH)
     ) stencilOp (
@@ -281,7 +287,8 @@ module PerFragmentPipeline
         .opZPass(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_SIZE]),
         .opFail(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_SIZE]),
         .refVal(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_REF_POS +: RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE - (STENCIL_WIDTH - RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE)]),
-        .enable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS]),
+        .enable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS] &&
+                step1_alphaTestTmp && (|step1_stencilWriteMask)),
         .zTest(step1_depthTestTmp),
         .sTest(step1_stencilTestTmp),
         .sValIn(step1_destinationStencil),
@@ -295,7 +302,8 @@ module PerFragmentPipeline
     ) step1_stencilDelay (
         .clk(aclk), 
         .ce(ce), 
-        .in(step1_stencilTmp), 
+        .in((step1_stencilTmp & step1_stencilWriteMask) |
+            (step1_stencilBeforeOp & ~step1_stencilWriteMask)),
         .out(step1_stencil)
     );
 
