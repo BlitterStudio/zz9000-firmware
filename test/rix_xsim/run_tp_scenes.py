@@ -3,7 +3,7 @@
 """Compile the EF testbench once and replay scenes in parallel.
 
 usage: run_tp_scenes.py --root ROOT --scenes SCENES_DIR --out OUT [--latency N]
-                        [--jobs N] [--env VAR=value ...] [--tag TAG]
+                        [--jobs N] [--env VAR=value ...] [--tag TAG] [--stencil]
                         [--expect refs/frames.sha256] [scene ...]
 
 ROOT is a repository tree (rtl/, test/rix_xsim/); SCENES_DIR holds the files
@@ -16,6 +16,8 @@ OUT/summary-TAG.json.  With --expect, every frame must match the SHA-256 in
 the file; refs/frames.sha256 holds the frames of the RTL before the texture
 reader lane forwarding, so a change of the texture path has to render
 exactly the same frames.  compare_tp_frames.py compares two summaries.
+--stencil builds the wrapper with ENABLE_STENCIL=1: scenes that do not use
+stencil must then render the same frames as the default build.
 
 --env takes the run_xsim.bat variables SHARED=1, DMA_BURST=1, RAND_SEED=n,
 RAND_LATENCY=n and MEMFETCH=1.
@@ -49,7 +51,7 @@ def run_bat(text, directory, name):
                               stderr=subprocess.STDOUT).returncode
 
 
-def compile_build(root, build, tmu):
+def compile_build(root, build, tmu, stencil=False):
     sim = build / "sim_rtl"
     if build.exists():
         shutil.rmtree(build)
@@ -62,6 +64,8 @@ def compile_build(root, build, tmu):
         lines.append(f'for %%F in ("{sim}\\{sub}\\*.v") do call xvlog --relax -sv -d UNITTEST {inc} "%%F"')
         lines.append("if errorlevel 1 exit /b 1")
     variant = "-d RASTERIX_VARIANT_EF" + (" -d RASTERIX_TMU_COUNT_2" if tmu == 2 else "")
+    if stencil:
+        variant += " -d RIX_XSIM_ENABLE_STENCIL"
     lines += [f'call xvlog --relax -sv -d UNITTEST {variant} {inc} "{root}\\rtl\\zz9k_rix\\zz9k_rasterix.v" '
               f'"{root}\\test\\rix_xsim\\tb_zz9k_rasterix.sv"',
               "if errorlevel 1 exit /b 1",
@@ -124,6 +128,8 @@ def main():
     parser.add_argument("--latency", type=int, default=2)
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--tmu", type=int, default=1)
+    parser.add_argument("--stencil", action="store_true",
+                        help="elaborate the wrapper with ENABLE_STENCIL=1 (RIX_XSIM_ENABLE_STENCIL)")
     parser.add_argument("--tag", default="base")
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--no-compile", action="store_true")
@@ -136,7 +142,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     build = out / "build"
     if not opts.no_compile:
-        compile_build(root, build, opts.tmu)
+        compile_build(root, build, opts.tmu, opts.stencil)
     scenes = Path(opts.scenes).resolve()
     names = opts.scene or sorted(p.stem for p in scenes.glob("*.hex")
                                  if "_memfetch" not in p.stem and p.stem != "textures"

@@ -26,6 +26,22 @@ module tb_zz9k_rasterix;
     // one little-endian byte per line.
     localparam integer TEXTURE_BYTES = 342 * 2048;
 
+    // ef-stencil-mask uses private, 64x32 DDR surfaces.
+    localparam integer STENCIL_TEST_WIDTH = 64;
+    localparam integer STENCIL_TEST_HEIGHT = 32;
+    localparam integer STENCIL_TEST_PIXELS = STENCIL_TEST_WIDTH * STENCIL_TEST_HEIGHT;
+    localparam [31:0] STENCIL_TEST_DEPTH = 32'h0022_0000;
+    localparam [31:0] STENCIL_TEST_ADDR = 32'h0030_0000;
+    localparam [31:0] STENCIL_FULL_ADDR = 32'h0031_0000;
+    localparam [15:0] STENCIL_TEST_COLOR = 16'h39e7;
+`ifdef RIX_XSIM_ENABLE_STENCIL
+    localparam [31:0] STENCIL_CAPABILITY = 32'h5354_4e31;
+`else
+    localparam [31:0] STENCIL_CAPABILITY = 32'h0000_0000;
+`endif
+    reg stencil_mask_probe;
+    integer stencil_ar_count = 0, stencil_aw_count = 0;
+
     reg clk;
     reg resetn;
     always #5 clk = ~clk;
@@ -151,7 +167,11 @@ module tb_zz9k_rasterix;
     assign m_cmd_axi_rready = 1;
 `endif
 
-    zz9k_rasterix dut (
+    zz9k_rasterix
+`ifdef RIX_XSIM_ENABLE_STENCIL
+        #(.ENABLE_STENCIL(1))
+`endif
+    dut (
         .s_axi_aclk(clk), .s_axi_aresetn(resetn),
         .s_axi_awaddr(s_axi_awaddr), .s_axi_awprot(s_axi_awprot),
         .s_axi_awvalid(s_axi_awvalid), .s_axi_awready(s_axi_awready),
@@ -792,10 +812,117 @@ module tb_zz9k_rasterix;
         end
     endfunction
 
+    function [7:0] stencil_test_seed(input integer pixel);
+        stencil_test_seed = pixel[0] ? 8'ha6 : 8'ha5;
+    endfunction
+
+    function [7:0] stencil_depth_seed(input integer offset);
+        stencil_depth_seed = 8'h69 + offset[7:0] * 8'd29;
+    endfunction
+
+    task seed_stencil_mask_scene;
+        integer pixel, offset;
+        begin
+            for (pixel = 0; pixel < STENCIL_TEST_PIXELS; pixel = pixel + 1) begin
+                write_byte(STENCIL_TEST_ADDR + pixel, stencil_test_seed(pixel));
+                write_byte(STENCIL_FULL_ADDR + pixel, 8'hbc);
+                write_byte(COLOR_ADDR + 2 * pixel, STENCIL_TEST_COLOR[7:0]);
+                write_byte(COLOR_ADDR + 2 * pixel + 1, STENCIL_TEST_COLOR[15:8]);
+            end
+            for (offset = 0; offset < 4 * STENCIL_TEST_PIXELS; offset = offset + 1)
+                write_byte(STENCIL_TEST_DEPTH + offset, stencil_depth_seed(offset));
+            write_byte(STENCIL_TEST_ADDR - 1, 8'h7d);
+            write_byte(STENCIL_TEST_ADDR + STENCIL_TEST_PIXELS, 8'he3);
+            write_byte(STENCIL_FULL_ADDR - 1, 8'hb4);
+            write_byte(STENCIL_FULL_ADDR + STENCIL_TEST_PIXELS, 8'h5c);
+        end
+    endtask
+
+    function stencil_burst_in_bounds(input [31:0] first, input [7:0] len);
+        reg [31:0] end_addr;
+        begin
+            end_addr = first + 8 * (len + 1);
+            stencil_burst_in_bounds = first[2:0] == 0 &&
+                ((first >= STENCIL_TEST_ADDR && end_addr <= STENCIL_TEST_ADDR + STENCIL_TEST_PIXELS && end_addr > first) ||
+                 (first >= STENCIL_FULL_ADDR && end_addr <= STENCIL_FULL_ADDR + STENCIL_TEST_PIXELS && end_addr > first));
+        end
+    endfunction
+
+    // A passive monitor only: the normal DDR scheduler can serve reads
+    // independently of writes, including writes buffered inside the DUT.
+    always @(posedge clk) begin
+        if (resetn && stencil_mask_probe && m_axi_arvalid && m_axi_arready && m_axi_arid[5:3] == 3'd3) begin
+            if (m_axi_arsize != 3 || m_axi_arburst != 1 || !stencil_burst_in_bounds(m_axi_araddr, m_axi_arlen))
+                $fatal(1, "stencil AR outside target or malformed: %08x len=%0d size=%0d burst=%0d",
+                       m_axi_araddr, m_axi_arlen, m_axi_arsize, m_axi_arburst);
+            stencil_ar_count = stencil_ar_count + 1;
+        end
+        if (resetn && stencil_mask_probe && m_axi_awvalid && m_axi_awready && m_axi_awid[5:3] == 3'd3) begin
+            if (m_axi_awsize != 3 || m_axi_awburst != 1 || !stencil_burst_in_bounds(m_axi_awaddr, m_axi_awlen))
+                $fatal(1, "stencil AW outside target or malformed: %08x len=%0d size=%0d burst=%0d",
+                       m_axi_awaddr, m_axi_awlen, m_axi_awsize, m_axi_awburst);
+            stencil_aw_count = stencil_aw_count + 1;
+        end
+    end
+
+    task check_stencil_mask_scene;
+        integer x, y, pixel, offset;
+        reg [7:0] expected;
+        reg [15:0] rgb565;
+        begin
+            $display("STENCIL_AXI writes=%0d reads=%0d", stencil_aw_count, stencil_ar_count);
+            if (stencil_aw_count == 0 || stencil_ar_count == 0)
+                $fatal(1, "stencil produced no DDR writes or reads");
+            for (y = 0; y < STENCIL_TEST_HEIGHT; y = y + 1) begin
+                for (x = 0; x < STENCIL_TEST_WIDTH; x = x + 1) begin
+                    pixel = (STENCIL_TEST_HEIGHT - 1 - y) * STENCIL_TEST_WIDTH + x;
+                    if (byte_at(STENCIL_FULL_ADDR + pixel) !== 8'h09)
+                        $fatal(1, "full-scissor clear (%0d,%0d): got %02x expected 09",
+                               x, y, byte_at(STENCIL_FULL_ADDR + pixel));
+
+                    // Literal final bytes, including lane padding. No mask
+                    // formula shared with the command generator or DUT.
+                    expected = stencil_test_seed(pixel);
+                    rgb565 = STENCIL_TEST_COLOR;
+                    if (x >= 21 && x < 29 && y >= 11 && y < 14)
+                        expected = 8'h03; // Full mask, unaligned scissor.
+                    if (x >= 5 && x < 15 && y >= 4 && y < 10)
+                        expected = x[0] ? 8'h0c : 8'h0d; // Partial mask on the seeded lanes.
+                    if (y == 9) begin
+                        case (x)
+                            9:  expected = 8'h0d; // Overlapping second clear, no fragment.
+                            10: expected = 8'h08; // Stencil fail; color unchanged.
+                            11: expected = 8'h0a; // Depth fail; color unchanged.
+                            12: begin expected = 8'h0b; rgb565 = 16'h07e0; end // Depth pass.
+                            13: begin expected = 8'h0f; rgb565 = 16'h001f; end // Read after draw/clear.
+                            default: ;
+                        endcase
+                    end
+                    if (byte_at(STENCIL_TEST_ADDR + pixel) !== expected ||
+                        color_pixel_at(COLOR_ADDR + 2 * pixel) !== rgb565)
+                        $fatal(1, "mask scene (%0d,%0d): stencil=%02x expected=%02x color=%04x expected=%04x",
+                               x, y, byte_at(STENCIL_TEST_ADDR + pixel), expected,
+                               color_pixel_at(COLOR_ADDR + 2 * pixel), rgb565);
+                end
+            end
+            for (offset = 0; offset < 4 * STENCIL_TEST_PIXELS; offset = offset + 1)
+                if (byte_at(STENCIL_TEST_DEPTH + offset) !== stencil_depth_seed(offset))
+                    $fatal(1, "stencil corrupted depth at byte %0d: got %02x expected %02x",
+                           offset, byte_at(STENCIL_TEST_DEPTH + offset), stencil_depth_seed(offset));
+            if (byte_at(STENCIL_TEST_ADDR - 1) !== 8'h7d ||
+                byte_at(STENCIL_TEST_ADDR + STENCIL_TEST_PIXELS) !== 8'he3 ||
+                byte_at(STENCIL_FULL_ADDR - 1) !== 8'hb4 ||
+                byte_at(STENCIL_FULL_ADDR + STENCIL_TEST_PIXELS) !== 8'h5c)
+                $fatal(1, "stencil overwrote neighboring DDR");
+            $display("PASS scene=ef-stencil-mask (literal stencil/color/depth DDR and guard bytes)");
+        end
+    endtask
+
     // The model accepts one transaction on each read path and one renderer
     // write burst.  READY is periodically withdrawn to exercise all wrappers.
     // In shared mode one bounded queue serves both read masters so address
     // requests stay realistic while the data stream stays strictly ordered.
+    integer write_stall_cycles;
     always @* begin
         if (shared_channel) begin
             m_cmd_axi_arready = 0;
@@ -805,7 +932,8 @@ module tb_zz9k_rasterix;
             m_axi_arready = !render_read_active && !m_axi_rvalid && ((cycle_count % 5) != 0);
         end
         m_axi_awready = !write_active && !m_axi_bvalid && ((cycle_count % 6) != 0);
-        m_axi_wready = write_active && ((cycle_count % 4) != 0);
+        m_axi_wready = write_active && ((cycle_count % 4) != 0) &&
+            (write_stall_cycles == 0 || (cycle_count % (write_stall_cycles + 16)) >= write_stall_cycles);
     end
 
     always @(posedge clk) begin
@@ -1570,6 +1698,12 @@ module tb_zz9k_rasterix;
         if (!$value$plusargs("TEXTURE=%s", texture_file)) texture_file = "";
         if (!$value$plusargs("PPM=%s", ppm_file)) ppm_file = "frame.ppm";
         if (!$value$plusargs("SCENE=%s", scene)) scene = "s1";
+        stencil_mask_probe = (scene == "ef-stencil-mask");
+        write_stall_cycles = 0;
+        if ($value$plusargs("WRITE_STALL_CYCLES=%d", write_stall_cycles)) ;
+        if (stencil_mask_probe &&
+            (STENCIL_CAPABILITY == 0 || multi_command || capture_mode || memfetch))
+            $fatal(1, "ef-stencil-mask requires the enabled DUT and one inline CMD submission");
         if ($value$plusargs("LATENCY=%d", latency)) ;
         trace_pipeline = 0;
         color_byte_swap = $test$plusargs("COLOR_BYTE_SWAP");
@@ -1591,6 +1725,7 @@ module tb_zz9k_rasterix;
         for (i = 0; i < MINIGL_COLOR_MEMORY_BYTES; i = i + 1) color_memory[i] = 0;
         for (i = 0; i < MINIGL_DEPTH_MEMORY_BYTES; i = i + 1) depth_memory[i] = 0;
         for (i = 0; i < TEXTURE_POOL_BYTES; i = i + 1) texture_memory[i] = 0;
+        if (stencil_mask_probe) seed_stencil_mask_scene;
         if (capture_mode != 0) load_ddr(ddr_file);
         if (memfetch != 0) load_ddr(cmd_ddr_file);
         if (texture_file != "") begin
@@ -1643,6 +1778,17 @@ module tb_zz9k_rasterix;
         if (status != 32'h52495831) $fatal(1, "bad RIX identity %08x", status);
         axi_read(16'h0004, status);
         if (status != 32'h00020002) $fatal(1, "missing RGB565 byte-swap capability %08x", status);
+        if (stencil_mask_probe || scene == "ef-stencil-csr") begin
+            axi_read(16'h0054, status);
+            if (status !== STENCIL_CAPABILITY)
+                $fatal(1, "stencil capability CSR=%08x expected=%08x", status, STENCIL_CAPABILITY);
+            axi_write(16'h0054, ~STENCIL_CAPABILITY);
+            axi_read(16'h0054, status);
+            if (status !== STENCIL_CAPABILITY)
+                $fatal(1, "stencil capability CSR changed on write: %08x expected=%08x", status, STENCIL_CAPABILITY);
+            $display("PASS scene=ef-stencil-csr capability=%08x read-only", status);
+            if (!stencil_mask_probe) $finish;
+        end
 `ifdef FIFO_PATH
         fifo_enable;
         if (fifo_irq_mode) fifo_irq_check;
@@ -1776,6 +1922,10 @@ module tb_zz9k_rasterix;
         repeat (16) @(posedge clk);
         axi_read(16'h0018, status);
         if (status != 0) $fatal(1, "busy-cycle CSR did not reset on soft reset: %08x", status);
+        if (stencil_mask_probe) begin
+            check_stencil_mask_scene;
+            $finish;
+        end
         dump_ppm(ppm_file);
         begin : fb_digest
             // FNV-1a over the stored bytes: the colour buffer as stored, as 16-bit pairs

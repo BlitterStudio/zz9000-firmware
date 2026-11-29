@@ -8,6 +8,9 @@
 
 #include <stdint.h>
 
+/* Accept the native opt-in even when building against an older AAR header. */
+#define ZZAPP_GL_BIND_STENCIL4 16U
+
 static inline uint32_t zzapp_gl_get_values(uint32_t pname)
 {
     switch (pname) {

@@ -57,6 +57,8 @@ uint64_t minigl_platform_time_us(void)
 #define GL_LINEAR_MIPMAP_NEAREST 0x2701U
 #define GL_COLOR_BUFFER_BIT 0x00004000U
 #define GL_DEPTH_BUFFER_BIT 0x00000100U
+#define GL_STENCIL_BUFFER_BIT 0x00000400U
+#define TEST_STENCIL_ADDRESS 0x03900000U
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703U
 #define GL_DECAL 0x2101U
 #define GL_REPLACE 0x1e01U
@@ -374,6 +376,8 @@ static uint32_t owner_for_address(void *context, uintptr_t address)
         return 1U;
     if (address == 0x03000000U)
         return 2U;
+    if (address == TEST_STENCIL_ADDRESS)
+        return 4U;
     return address == 0x03100000U ? 3U : 0U;
 }
 
@@ -3358,9 +3362,124 @@ static void test_retirement_order_survives_sequence_wrap(void)
     assert(backend.ring_state[entry[0]] == MINIGL_RIX_RING_RENDERING);
 }
 
+static void test_stencil_attachment_stream_and_fences(void)
+{
+    static struct model model;
+    static MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(1.0f, 1.0f, 0xff0000ffU);
+    MiniGLRixVertex b = vertex(60.0f, 1.0f, 0x00ff00ffU);
+    MiniGLRixVertex c = vertex(1.0f, 60.0f, 0x0000ffffU);
+    uint32_t legacy[128];
+    const uint32_t *words;
+    uint32_t written, index, word;
+    unsigned passes = 0U;
+
+    init_backend(&backend, &model, MINIGL_RIX_TEXTURE_PAGES);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                   GL_COLOR_BUFFER_BIT, 0U, 0U));
+    assert(minigl_rix_backend_submit(&backend));
+    written = backend.submitted_command_words[0];
+    assert(written != 0U && written <= sizeof(legacy) / sizeof(legacy[0]));
+    memcpy(legacy, model.command[0], written * sizeof(legacy[0]));
+    assert(minigl_rix_backend_drain(&backend));
+    backend.stencil_target_address = TEST_STENCIL_ADDRESS;
+    assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH));
+    assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                    GL_STENCIL_BUFFER_BIT, 0U, 0U));
+
+    model.csr[RIX_DRV_CSR_STENCIL_CAP / 4U] = RIX_DRV_STENCIL_CAP_VALUE;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                   GL_COLOR_BUFFER_BIT, 0U, 0U));
+    assert(minigl_rix_backend_submit(&backend));
+    assert(backend.submitted_command_words[0] == written);
+    assert(memcmp(legacy, model.command[0], written * sizeof(legacy[0])) == 0);
+    assert(minigl_rix_backend_drain(&backend));
+
+    io.async_feed = 1U;
+    io.submit_mode = RIX_DRV_SUBMIT_MEMFETCH;
+    minigl_rix_backend_init(&backend, &io);
+    model.complete_packets = 0U;
+    set_engine_idle(&model, 0);
+    state.enabled_flags = ZZ9K_MGL_STATE_STENCIL_TEST | ZZ9K_MGL_STATE_SCISSOR_TEST;
+    state.scissor_x = 2;
+    state.scissor_y = 3;
+    state.scissor_w = 9U;
+    state.scissor_h = 11U;
+    state.stencil = (ZZ9KMiniGLStencilState){
+        .func = RIX_FUNC_LESS, .fail = RIX_STENCIL_REPLACE,
+        .zfail = RIX_STENCIL_DECR, .zpass = RIX_STENCIL_INVERT,
+        .read_mask = 5U, .ref = 9U, .clear = 6U, .write_mask = 10U
+    };
+    state.color_mask = 1U;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH));
+    backend.stencil_target_address = TEST_STENCIL_ADDRESS + 256U;
+    assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                    GL_STENCIL_BUFFER_BIT, 0U, 0U));
+    backend.stencil_target_address = 0xfffff800U;
+    assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                    GL_STENCIL_BUFFER_BIT, 0U, 0U));
+    backend.stencil_target_address = TEST_STENCIL_ADDRESS;
+    assert(!minigl_rix_backend_clear(&backend, 1024U, 1024U, TARGET_A, EAGER_DEPTH,
+                                    GL_STENCIL_BUFFER_BIT, 0U, 0U));
+    assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                    GL_STENCIL_BUFFER_BIT | GL_COLOR_BUFFER_BIT, 0U, 0U));
+    assert(backend.op_count == 0U);
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
+                                   GL_STENCIL_BUFFER_BIT, 0U, 0U));
+    state.color_mask = 0xfU;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, TARGET_A, EAGER_DEPTH));
+    assert(minigl_rix_backend_submit(&backend));
+    index = backend.current_buffer;
+    words = (const uint32_t *)(const void *)model.command[index];
+    assert(words[6] == (RIX_OP_RENDER_CONFIG | RIX_REG_STENCIL_BUFFER_ADDR));
+    assert(words[7] == TEST_STENCIL_ADDRESS);
+    assert(words[8] == (RIX_OP_RENDER_CONFIG | RIX_REG_FEATURE_ENABLE));
+    assert(words[9] == RIX_FEATURE_SCISSOR);
+    assert(words[10] == (RIX_OP_RENDER_CONFIG | RIX_REG_SCISSOR_START));
+    assert(words[11] == (3U << 16 | 2U));
+    assert(words[12] == (RIX_OP_RENDER_CONFIG | RIX_REG_SCISSOR_END));
+    assert(words[13] == (14U << 16 | 11U));
+    assert(words[14] == (RIX_OP_RENDER_CONFIG | RIX_REG_STENCIL));
+    assert(words[15] == 0x0a657caaU);
+    assert(words[16] == (RIX_OP_FRAMEBUFFER | RIX_FRAMEBUFFER_MEMSET |
+                         RIX_FRAMEBUFFER_STENCIL | (64U * 64U << 8U)));
+    assert(words[17] == (RIX_OP_RENDER_CONFIG | RIX_REG_FEATURE_ENABLE));
+    assert(words[18] == (RIX_FEATURE_TMU0 | RIX_FEATURE_STENCIL));
+    assert(words[21] == (RIX_OP_RENDER_CONFIG | RIX_REG_STENCIL));
+    assert(words[22] == 0x0a657caaU);
+    for (word = 23U; word < backend.submitted_command_words[index]; ++word)
+        if ((words[word] & 0xf0000000U) == RIX_OP_TRIANGLE_STREAM &&
+            (words[word] & 0x3ffU) == RIX_TRIANGLE_WORDS * sizeof(uint32_t)) {
+            ++passes;
+            word += RIX_TRIANGLE_WORDS;
+        }
+    assert(passes == 1U);
+
+    assert(!minigl_rix_backend_target_ready(&backend, TEST_STENCIL_ADDRESS));
+    minigl_rix_backend_quarantine_outstanding(&backend);
+    assert(model.quarantined_mask == 0xfU);
+    model.quarantined_mask = 0U;
+    land_fence(&model, &backend, index);
+    set_engine_idle(&model, 1);
+    assert(minigl_rix_backend_wait_target(&backend, TEST_STENCIL_ADDRESS));
+    minigl_rix_backend_quarantine_outstanding(&backend);
+    assert(model.quarantined_mask == 0U);
+}
+
 int main(void)
 {
     test_probe_version_compatibility();
+    test_stencil_attachment_stream_and_fences();
     test_async_submit_queues_before_feed();
     test_async_memfetch_error_publishes_accepted_envelope();
     test_async_memfetch_abort_publishes_accepted_envelope();

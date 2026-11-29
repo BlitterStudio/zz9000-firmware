@@ -14,3 +14,14 @@ The transformations do not change widths, expressions, parameters, or
 sequential behavior. The XSim runner compiles the copied files exclusively to
 make the integration simulation possible on Vivado 2018.3. Synthesis uses
 `rtl/rasterix/` as documented in `rtl/rasterix/PATCHES.md`.
+
+## Optional stencil capability
+
+`zz9k_rasterix.v` has the integer parameter `ENABLE_STENCIL` (default 0). When
+it is 1 the wrapper passes `ENABLE_STENCIL_BUFFER(1)` to `RasterIX_EF` and the
+read-only CSR `0x54` returns `0x53544e31` (`STN1`). With the default it passes
+0, as before, and `0x54` reads zero like every unmapped offset. The
+`zz9k_rasterix_v1_0` IP (`ip_repo/zz9k_rasterix_1.0/core/component.xml` and
+`xgui/zz9k_rasterix_v1_0.tcl`) exposes the parameter and `zz9000_project.tcl`
+sets it from `--rasterix-stencil`. The renderer changes behind it are
+`patches/0012-ef-stencil-write-mask.patch` in `rtl/rasterix/PATCHES.md`.

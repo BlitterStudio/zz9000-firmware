@@ -26,8 +26,8 @@ cp "$ROOT/video_formatter.v" "$ROOT/video_source_sync.v" \
    "$ROOT/video_overlay_pixel.v" "$ROOT/video_overlay_linebuffer.v" \
    "$ROOT/video_overlay_filter.v" .
 cp "$HERE/video_overlay_scale_tb.v" "$HERE/video_overlay_linebuffer_tb.v" \
-   "$HERE/overlay_bilinear_ref.vh" .
-SOURCES="video_formatter.v video_source_sync.v video_overlay_pixel.v video_overlay_linebuffer.v video_overlay_filter.v video_overlay_scale_tb.v video_overlay_linebuffer_tb.v"
+   "$HERE/overlay_bilinear_ref.vh" "$HERE/overlay_floor_check.v" .
+SOURCES="video_formatter.v video_source_sync.v video_overlay_pixel.v video_overlay_linebuffer.v video_overlay_filter.v overlay_floor_check.v video_overlay_scale_tb.v video_overlay_linebuffer_tb.v"
 
 tool() {
     local name="$1"; shift
@@ -110,6 +110,14 @@ if [ "$RESULTS" -ne "$EXPECTED" ]; then
 fi
 if cat run_scale_*.log | grep "RESULT" | grep -qv "MISMATCHES=0"; then
     echo "SIM: FAILURES PRESENT"
+    exit 1
+fi
+if cat run_scale_*.log | grep -q "FAIL overlay_floor_check"; then
+    echo "SIM: OVERLAY FLOOR CHECK FAILED"
+    exit 1
+fi
+if [ "$(grep -l "PASS overlay_floor_check" run_scale_*.log | wc -l)" -ne "$EXPECTED" ]; then
+    echo "SIM: OVERLAY FLOOR CHECK MISSING"
     exit 1
 fi
 echo "SIM: ALL PASS (linebuffer + $RESULTS scenarios)"

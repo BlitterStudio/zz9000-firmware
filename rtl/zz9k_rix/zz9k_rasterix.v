@@ -10,7 +10,8 @@
 module zz9k_rasterix #(
     parameter integer C_S_AXI_ADDR_WIDTH = 16,
     parameter integer C_S_AXI_DATA_WIDTH = 32,
-    parameter integer TMU_COUNT = `RASTERIX_TMU_COUNT
+    parameter integer TMU_COUNT = `RASTERIX_TMU_COUNT,
+    parameter integer ENABLE_STENCIL = 0
 ) (
     input wire s_axi_aclk,
     input wire s_axi_aresetn,
@@ -79,6 +80,7 @@ module zz9k_rasterix #(
 );
     localparam [31:0] IDENTITY = 32'h5249_5831; // RIX1
     localparam [31:0] VERSION = 32'h0002_0002;
+    localparam STENCIL_ENABLED = (ENABLE_STENCIL == 1);
     reg [C_S_AXI_ADDR_WIDTH-1:0] write_addr;
     reg [31:0] write_data;
     reg [3:0] write_strb;
@@ -153,6 +155,7 @@ module zz9k_rasterix #(
             6'h12: read_value = dbg_r_count;
             6'h13: read_value = dbg_last_araddr;
             6'h14: read_value = {26'd0, dbg_last_arid};
+            6'h15: read_value = STENCIL_ENABLED ? 32'h5354_4e31 : 32'd0; // STN1
             default: read_value = 32'd0;
         endcase
     end
@@ -253,7 +256,7 @@ module zz9k_rasterix #(
     wire renderer_ready;
     RasterIX_EF #(
         .SUB_PIXEL_CALC_PRECISION(8),
-        .ENABLE_STENCIL_BUFFER(0),
+        .ENABLE_STENCIL_BUFFER(STENCIL_ENABLED),
         .ENABLE_DEPTH_BUFFER(1),
         .TMU_COUNT(TMU_COUNT),
         .ENABLE_MIPMAPPING(1),

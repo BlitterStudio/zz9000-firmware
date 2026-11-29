@@ -358,3 +358,35 @@ tests `TextureReader` alone against a scoreboard: traversal patterns, random
 gaps, back pressure, AXI latency, page-table rewrites with new page
 permutations, cache sizes from 256 bytes to 8 KiB. `--perf` prints cycles per
 fragment for ideal memory.
+
+## Stencil proof
+
+`run_stencil_mask.py --root ROOT --out OUT [--cc GCC]` is the directed proof of
+the optional four-bit stencil (`rtl/rasterix/PATCHES.md`, patch 0012). It builds
+`stencil_mask_scene.c` against the firmware `rix_cmd.c` and `rix_setup.c`,
+writes one inline command stream (266 words, no host wait between commands) and
+elaborates `tb_zz9k_rasterix.sv` twice, with and without `RIX_XSIM_ENABLE_STENCIL`
+(wrapper parameter `ENABLE_STENCIL=1`).
+
+- Default build, scene `ef-stencil-csr`: CSR `0x54` reads 0 and ignores a write.
+- Stencil build, scene `ef-stencil-mask`: CSR `0x54` reads `0x53544e31` and
+  ignores a write. The scene uses a 64x32 target with 8-bit stencil bytes seeded
+  with an alternating pattern, and checks the literal final bytes: a full-mask
+  full-screen clear, unaligned scissored clears with full, partial and zero
+  masks, empty X and Y scissors, stencil-only and depth-failing triangles with
+  per-bit masks, and a draw that reads the byte a clear has just written.
+  It also checks the colour pixels, the depth buffer (seeded, must not change),
+  guard bytes on both sides of both stencil buffers, and that every stencil
+  AXI burst is 64-bit INCR and inside its buffer.
+
+The stencil build runs three memory models: ideal (`LATENCY=0`); randomized
+reordered shared reads (`LATENCY=2 RAND_SEED=137 RAND_LATENCY=16`); and a write
+channel that accepts writes in only 16 of every 112 cycles
+(`WRITE_STALL_CYCLES=96`), so a command that reads before the previous
+command's writes have landed returns stale data. Plusargs `CMD`, `SCENE`, `SHARED`, `LATENCY` and the others are those of
+`run_xsim.bat`.
+
+The existing regressions also run against the stencil build: pass `--stencil`
+to `run_tp_scenes.py` (or set `RASTERIX_STENCIL=1` for `run_xsim.bat`) and use
+`--expect refs/frames.sha256`; scenes that do not use stencil must render the
+same frames as the default build.

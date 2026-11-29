@@ -901,8 +901,21 @@ endfunction
  * even and one odd word per row cover every sample. Both clamp at the
  * source edge with weight zero. */
 wire signed [31:0] overlay_pos_c = overlay_pos_x_staged >>> 1;
+`ifdef VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
+/* Optional stage: the floors of the staged position are registered together
+ * with it, from the same overlay_pos_x, so the compare against the source
+ * edge starts from a register. Each equals overlay_floor12 of the staged
+ * position (or of half of it) in every cycle. Without it the compare, the
+ * edge decode and the zeroing of the sample weights (a sync-reset pin) are
+ * one 150 MHz path from the position register, which fails the pixel-clock
+ * setup floor in the most crowded build. Builds that do not define the macro
+ * keep the combinational form below. */
+reg [11:0] overlay_luma_floor = 0;
+reg [11:0] overlay_word_floor = 0;
+`else
 wire [11:0] overlay_luma_floor = overlay_floor12(overlay_pos_x_staged);
 wire [11:0] overlay_word_floor = overlay_floor12(overlay_pos_c);
+`endif
 wire overlay_luma_edge = overlay_luma_floor >= vga_overlay_luma_max;
 wire overlay_word_edge = overlay_word_floor >= vga_overlay_word_max;
 wire [11:0] overlay_luma_i =
@@ -930,6 +943,10 @@ reg overlay_sample_word_edge = 0;
 reg [7:0] overlay_sample_chroma_weight = 0;
 always @(posedge dvi_clk) begin
   overlay_pos_x_staged <= overlay_pos_x;
+`ifdef VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
+  overlay_luma_floor <= overlay_floor12(overlay_pos_x);
+  overlay_word_floor <= overlay_floor12(overlay_pos_x >>> 1);
+`endif
 
   overlay_read_addr_odd <= overlay_read_addr_odd_next;
   overlay_read_addr_even <= overlay_read_addr_even_next;

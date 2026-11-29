@@ -208,6 +208,7 @@ typedef struct MiniGLRixBackend {
     MiniGLRixRecordedOp ops[MINIGL_RIX_MAX_OPS];
     ZZ9KMiniGLPacketSetState state;
     uint32_t color_address, depth_address;
+    uint32_t stencil_address, stencil_target_address;
     uint32_t mailbox_color_address;
     uint16_t width, height;
     uint8_t current_buffer;
@@ -229,6 +230,7 @@ typedef struct MiniGLRixBackend {
     uint32_t pending_command_owner[MINIGL_RIX_COMMAND_BUFFERS];
     uint32_t pending_color_owner[MINIGL_RIX_COMMAND_BUFFERS];
     uint32_t pending_depth_owner[MINIGL_RIX_COMMAND_BUFFERS];
+    uint32_t pending_stencil_owner[MINIGL_RIX_COMMAND_BUFFERS];
     uint32_t next_submission_sequence;
     uint32_t next_feed_sequence;
     uint8_t pending[MINIGL_RIX_COMMAND_BUFFERS];
@@ -243,6 +245,7 @@ typedef struct MiniGLRixBackend {
     uint32_t error_buffer_index;
     const char *error_operation;
     uint32_t pending_color_address[MINIGL_RIX_COMMAND_BUFFERS];
+    uint32_t pending_stencil_address[MINIGL_RIX_COMMAND_BUFFERS];
     struct rix_drv_feed feed;
     MiniGLRixTexture textures[MINIGL_RIX_MAX_TEXTURES];
     uint32_t bound_texture;

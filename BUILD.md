@@ -262,6 +262,50 @@ RASTERIX_C28_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -F
   ./build_variant_bitstreams.sh
 ```
 
+### Optional RasterIX stencil
+
+A RasterIX EF build can add a four-bit stencil buffer with per-bit write
+masking. It is off by default and the release and variant builders do not pass
+it. Pass `-RasterIXStencil` with `-RasterIX` to `build_bitstream.ps1` on
+Windows, or `--rasterix-stencil` with `--rasterix` to `build_bitstream.sh`
+(`zz9000_project.tcl` takes the same `--rasterix-stencil`). Use an explicit
+output path outside `bootimage_work/` for experimental builds, for example:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 `
+  -CaptureC28 -RasterIX -RasterIXStencil -OutputBitstream D:\scratch\zorro3-aga-stencil.bit
+```
+
+The option sets the `ENABLE_STENCIL` parameter of the `zz9k_rasterix` wrapper.
+Without it the bitstream has no stencil buffer and the wrapper's read-only
+CSR `0x54` reads 0. With it, CSR `0x54` reads `0x53544e31` (`STN1`), which
+firmware must check before it enables the stencil test.
+
+The stencil target is one byte per pixel and only the low four bits hold the
+stencil value; the renderer writes the upper four bits as zero. Fragment
+writes and masked stencil clears apply the write mask per bit; a clear is
+clipped to the framebuffer and scissor. The register and target rules are in
+`rtl/zz9k_rix/README.md`, the RTL changes in `rtl/rasterix/PATCHES.md`.
+
+The stencil build also defines `VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE`
+(`zz9000_project.tcl` adds it with `--rasterix-stencil`). It makes
+`video_formatter.v` register the overlay source-position floors in the staging
+cycle that already holds the position, 24 flip-flops with the same latency and
+the same pixels. That image fills about 97.5% of the slices, and without the
+stage the overlay sample-weight path (position register, floor compare, edge
+decode, then the sync-reset pin of the weight registers) missed the +0.100 ns
+pixel-clock setup floor at +0.054 ns under Explore placement. The other
+builds do not define it. With the stage in the stencil-off image the gate
+failed at +0.077 ns under Default placement on a different path (the line-wrap
+compare in `video_source_sync.v` into the reset pins of `bound_max_raw`), while
+the unmodified formatter passes at +0.176 ns. Those builds, and the committed
+bitstreams made from them, therefore keep the original formatter.
+
+The directed XSim proof of the masked writes and clears, the scissor bounds,
+the neighbouring DDR bytes and the write ordering runs with
+`py -3 test/rix_xsim/run_stencil_mask.py --root . --out <scratch>`; see
+`test/rix_xsim/README.md`.
+
 ## Package release assets
 
 Build the firmware and the required variant bitstreams before packaging a
@@ -358,6 +402,18 @@ test/video/run_overlay_scale_sim.sh
 test/rxpf/run.sh
 python3 test/video/run_videocap_phase_sim.py
 python3 test/video/run_variant_elaboration.py
+```
+
+The formatter, overlay scaling and source-sync simulations also instantiate
+`test/video/overlay_floor_check.v`. It compares the registered overlay floors
+of the optional stage described under the stencil option with the
+combinational expression on every cycle and fails the run on any difference;
+without the stage it checks the combinational wires. To run the three
+simulations with the stage, copy the tree and put this line first in the
+copy's `video_formatter.v`:
+
+```verilog
+`define VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
 ```
 
 The Zorro III bus bench runs in Verilator and the workflow runs it. It checks

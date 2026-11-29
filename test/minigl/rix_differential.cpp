@@ -200,6 +200,63 @@ static void test_commands(void)
     assert((upstream_framebuffer.command() >> 8U & 0xfffffU) == 16384U);
 }
 
+static void test_stencil_register(void)
+{
+    struct Compare {
+        RixCompareFunc ours;
+        rr::TestFunc upstream;
+    };
+    struct Operation {
+        RixStencilOp ours;
+        rr::StencilOp upstream;
+    };
+    constexpr std::array<Compare, 8> funcs {{
+        { RIX_FUNC_NEVER, rr::TestFunc::NEVER },
+        { RIX_FUNC_LESS, rr::TestFunc::LESS },
+        { RIX_FUNC_EQUAL, rr::TestFunc::EQUAL },
+        { RIX_FUNC_LEQUAL, rr::TestFunc::LEQUAL },
+        { RIX_FUNC_GREATER, rr::TestFunc::GREATER },
+        { RIX_FUNC_NOTEQUAL, rr::TestFunc::NOTEQUAL },
+        { RIX_FUNC_GEQUAL, rr::TestFunc::GEQUAL },
+        { RIX_FUNC_ALWAYS, rr::TestFunc::ALWAYS }
+    }};
+    constexpr std::array<Operation, 8> ops {{
+        { RIX_STENCIL_KEEP, rr::StencilOp::KEEP },
+        { RIX_STENCIL_ZERO, rr::StencilOp::ZERO },
+        { RIX_STENCIL_REPLACE, rr::StencilOp::REPLACE },
+        { RIX_STENCIL_INCR, rr::StencilOp::INCR },
+        { RIX_STENCIL_DECR, rr::StencilOp::DECR },
+        { RIX_STENCIL_INVERT, rr::StencilOp::INVERT },
+        { RIX_STENCIL_INCR_WRAP, rr::StencilOp::INCR_WRAP },
+        { RIX_STENCIL_DECR_WRAP, rr::StencilOp::DECR_WRAP }
+    }};
+    uint8_t bytes[8];
+    RixCmdWriter ours;
+    for (unsigned i = 0U; i < 16U; ++i) {
+        const Compare func = funcs[i % funcs.size()];
+        const Operation fail = ops[i % ops.size()];
+        const Operation zfail = ops[(i + 1U) % ops.size()];
+        const Operation zpass = ops[(i + 2U) % ops.size()];
+        const RixStencilState stencil {
+            func.ours, fail.ours, zfail.ours, zpass.ours,
+            static_cast<uint8_t>(i), static_cast<uint8_t>(i ^ 5U),
+            static_cast<uint8_t>(i ^ 10U), static_cast<uint8_t>(i ^ 15U)
+        };
+        rr::StencilReg upstream;
+        upstream.setTestFunc(func.upstream);
+        upstream.setOpFail(fail.upstream);
+        upstream.setOpZFail(zfail.upstream);
+        upstream.setOpZPass(zpass.upstream);
+        upstream.setMask(stencil.read_mask);
+        upstream.setRef(stencil.ref);
+        upstream.setClearStencil(stencil.clear);
+        upstream.setStencilMask(stencil.write_mask);
+        rix_cmd_init(&ours, bytes, sizeof(bytes));
+        assert(rix_cmd_stencil_state(&ours, &stencil));
+        compare_masked_register(ours, upstream, 0x0fffffffU);
+    }
+}
+
 static void test_render_registers(void)
 {
     uint8_t bytes[16] {};
@@ -432,8 +489,9 @@ int main()
 {
     test_triangles();
     test_commands();
+    test_stencil_register();
     test_render_registers();
     test_texture_uploads();
-    std::puts("rix upstream differential: 2004 triangle cases; 256 each of feature, fragment, texenv, texture, clear color/depth, fog, texenv color, resolution, y offset, scissor, and 3 buffer addresses; RGB565/RGBA4444/RGBA5551 256x256 plus 8 mip levels; fog, texture pages, framebuffer");
+    std::puts("rix upstream differential: 2004 triangle cases; 16 stencil cases; 256 each of feature, fragment, texenv, texture, clear color/depth, fog, texenv color, resolution, y offset, scissor, and 3 buffer addresses; RGB565/RGBA4444/RGBA5551 256x256 plus 8 mip levels; fog, texture pages, framebuffer");
     return 0;
 }

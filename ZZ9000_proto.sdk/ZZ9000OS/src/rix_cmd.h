@@ -49,9 +49,17 @@
 #define RIX_FRAMEBUFFER_STENCIL (1U << 6)
 #define RIX_FRAMEBUFFER_VSYNC   (1U << 7)
 
+#define RIX_STENCIL_BITS         4U
+#define RIX_STENCIL_VALUE_MASK   ((1U << RIX_STENCIL_BITS) - 1U)
+
 enum RixCompareFunc {
     RIX_FUNC_ALWAYS, RIX_FUNC_NEVER, RIX_FUNC_LESS, RIX_FUNC_EQUAL,
     RIX_FUNC_LEQUAL, RIX_FUNC_GREATER, RIX_FUNC_NOTEQUAL, RIX_FUNC_GEQUAL
+};
+enum RixStencilOp {
+    RIX_STENCIL_KEEP = 0, RIX_STENCIL_ZERO = 1, RIX_STENCIL_REPLACE = 2,
+    RIX_STENCIL_INCR = 3, RIX_STENCIL_INCR_WRAP = 4, RIX_STENCIL_DECR = 5,
+    RIX_STENCIL_DECR_WRAP = 6, RIX_STENCIL_INVERT = 7
 };
 enum RixBlendFactor {
     RIX_BLEND_ZERO, RIX_BLEND_ONE, RIX_BLEND_DST_COLOR, RIX_BLEND_SRC_COLOR,
@@ -80,6 +88,13 @@ typedef struct RixFragmentState {
     uint8_t src_factor, dst_factor, logic_op;
 } RixFragmentState;
 
+/* Hardware values: the encoder uses the low RIX_STENCIL_BITS of each byte. */
+typedef struct RixStencilState {
+    enum RixCompareFunc func;
+    enum RixStencilOp fail, zfail, zpass;
+    uint8_t read_mask, ref, clear, write_mask;
+} RixStencilState;
+
 typedef struct RixTexEnvState {
     uint8_t combine_rgb, combine_alpha;
     uint8_t src_rgb[3], src_alpha[3];
@@ -100,6 +115,7 @@ int rix_cmd_feature_enable(RixCmdWriter *writer, uint32_t flags);
 int rix_cmd_clear_color(RixCmdWriter *writer, uint32_t rgba);
 int rix_cmd_clear_depth(RixCmdWriter *writer, uint16_t depth);
 int rix_cmd_fragment_state(RixCmdWriter *writer, const RixFragmentState *state);
+int rix_cmd_stencil_state(RixCmdWriter *writer, const RixStencilState *state);
 int rix_cmd_fog_color(RixCmdWriter *writer, uint32_t rgba);
 int rix_cmd_scissor(RixCmdWriter *writer, uint16_t start_x, uint16_t start_y,
                     uint16_t end_x, uint16_t end_y);

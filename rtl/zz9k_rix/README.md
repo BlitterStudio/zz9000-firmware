@@ -27,6 +27,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x48` | `DBG_R` | accepted memory read beats since reset |
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
+| `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -118,6 +119,17 @@ surface pitch/extent MUST keep every accessed byte inside the allocated target.
 The command stream sets resolution and target addresses, clears with full
 color/depth `MEMSET`, and then submits triangles.  A one-TMU lightmapped draw
 is two passes: base texture, then lightmap with `ZERO,SRC_COLOR` blending.
+
+A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
+accepts a stencil target: one byte per pixel, `width` bytes per row, in the
+same row order as the colour target.  Its base address
+(`RIX_REG_STENCIL_BUFFER_ADDR`) follows the 2048-byte alignment rule.  Only the
+low four bits of a byte are a stencil value; the renderer reads them and writes
+the upper four bits as zero.  The stencil write mask applies per bit, both to
+fragment writes and to the `MEMSET` stencil clear, which is clipped to the
+framebuffer and the scissor.  A zero mask suppresses the write.  Firmware MUST
+read CSR `0x54` and require `0x53544e31` before it enables the stencil test: a
+build without the option has no stencil buffer.
 
 `XACPCommandReadCredit.v` is GPL-3.0-or-later and is installed in front of
 every RasterIX crossbar read port: port 0 command-list reads, ports 1-3

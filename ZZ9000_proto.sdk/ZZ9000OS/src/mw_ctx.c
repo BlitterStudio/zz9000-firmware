@@ -13,6 +13,7 @@
 #include "minigl_lighting.h"
 #include "minigl_platform.h"
 #include "minigl_pool.h"
+#include "rix_cmd.h"
 
 #include "card_pool.h"
 #include "sdk_palette.h"
@@ -414,6 +415,13 @@ static void mw_context_select_allocation_owner(const mw_ctx *c)
 }
 #endif
 
+/* The state header and the GPU bytes share an allocation, never a cache line.
+ * A zero address marks the stock context, including wire-v9 contexts. */
+static uintptr_t mw_stencil_address(const mw_ctx *c)
+{
+    return c->stencil != NULL ? (uintptr_t)c->stencil + MW_RIX_TARGET_ALIGNMENT : 0U;
+}
+
 #if MW_CONTEXT_CARD_POOL || defined(MINIGL_MODULE)
 static uint32_t mw_rix_owner_for_address(void *context, uintptr_t address)
 {
@@ -428,7 +436,8 @@ static uint32_t mw_rix_owner_for_address(void *context, uintptr_t address)
         for (index = 0U; index < 3U; ++index)
             if (c->color_buffer_addresses[index] == (uint32_t)address)
                 return c->card_pool_owner;
-        if (c->depth_buffer_address == (uint32_t)address)
+        if (c->depth_buffer_address == (uint32_t)address ||
+            (c->stencil != NULL && (uint32_t)mw_stencil_address(c) == (uint32_t)address))
             return c->card_pool_owner;
     }
     return 0U;
@@ -535,6 +544,40 @@ static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address)
         free(((void **)memory)[-1]);
 #endif
 }
+int mw_ctx_attach_stencil(mw_ctx *c)
+{
+    uint32_t address = 0U;
+    uint32_t bytes;
+    uintptr_t stencil;
+
+    if (!c || c->stencil != NULL || !c->rix_enabled || !minigl_raster_stencil_supported() ||
+        !minigl_raster_stencil_geometry_valid(c->width, c->height))
+        return 0;
+    bytes = (c->width * c->height + MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U) &
+            ~(MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U);
+    c->stencil = mw_context_alloc_uninitialized(c, MW_RIX_TARGET_ALIGNMENT + bytes, &address);
+    if (c->stencil == NULL)
+        return 0;
+    stencil = mw_stencil_address(c);
+    if ((uint32_t)stencil == 0U || bytes - 1U > UINT32_MAX - (uint32_t)stencil) {
+        mw_context_free(c, c->stencil, &address);
+        c->stencil = NULL;
+        return 0;
+    }
+    *c->stencil = (mw_stencil_state){
+        .value = {
+            .func = RIX_FUNC_ALWAYS, .fail = RIX_STENCIL_KEEP,
+            .zfail = RIX_STENCIL_KEEP, .zpass = RIX_STENCIL_KEEP,
+            .read_mask = RIX_STENCIL_VALUE_MASK, .write_mask = RIX_STENCIL_VALUE_MASK
+        },
+        .read_mask = UINT32_MAX, .write_mask = UINT32_MAX
+    };
+    memset((void *)stencil, 0, bytes);
+    minigl_platform_cache_clean(NULL, stencil, bytes);
+    minigl_platform_barrier(NULL);
+    return 1;
+}
+
 
 static uint32_t mw_color_from_floats(float r, float g, float b, float a)
 {
@@ -833,7 +876,7 @@ static void mw_ctx_release_rix(mw_ctx *c)
         g_rix_platform_ctx = NULL;
 }
 
-static void mw_ctx_configure_rix(mw_ctx *c)
+static int mw_ctx_configure_rix(mw_ctx *c)
 {
     MiniGLRixPlatform platform;
     unsigned index;
@@ -863,7 +906,7 @@ static void mw_ctx_configure_rix(mw_ctx *c)
      * touched by standard firmware because this whole path is build-time opt-in. */
     if (!minigl_rix_backend_probe_platform(&platform)) {
         minigl_raster_set_rix_platform(NULL);
-        return;
+        return 1;
     }
     for (index = 0U; index < MINIGL_RIX_SYNC_COMMAND_BUFFERS; ++index) {
         c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc(
@@ -888,11 +931,12 @@ static void mw_ctx_configure_rix(mw_ctx *c)
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
     g_rix_platform_ctx = c;
-    return;
+    return 1;
 
 unavailable:
     mw_ctx_release_rix(c);
     minigl_raster_set_rix_platform(NULL);
+    return 1;
 }
 #elif defined(MINIGL_RASTERIX) && defined(MINIGL_MODULE)
 static uint32_t mw_rix_csr_read(void *context, uint32_t offset)
@@ -1060,19 +1104,20 @@ static void mw_ctx_release_rix(mw_ctx *c)
         g_rix_platform_ctx = NULL;
 }
 
-static void mw_ctx_configure_rix(mw_ctx *c)
+static int mw_ctx_configure_rix(mw_ctx *c)
 {
     MiniGLRixPlatform platform;
     unsigned index;
 
     if (!minigl_platform_has_rasterix())
-        return;
+        return 1;
     /* Rebinding resets RasterIX. Finish the previous context's recorded
      * frame first so its target returns to CPU-readable RGBA, then retire
      * every submission before backend owner/fence bookkeeping is replaced. */
     if (g_rix_platform_ctx != NULL && g_rix_platform_ctx != c) {
-        if (!minigl_raster_finish() || !minigl_raster_retire_submitted())
-            (void)mw_rix_abort_engines();
+        if ((!minigl_raster_finish() || !minigl_raster_retire_submitted()) &&
+            !mw_rix_abort_engines() && g_rix_platform_ctx->stencil != NULL)
+            return 0;
     }
     memset(&platform, 0, sizeof(platform));
     platform.context = c;
@@ -1112,7 +1157,7 @@ static void mw_ctx_configure_rix(mw_ctx *c)
 #endif
     if (!minigl_rix_backend_probe_platform(&platform)) {
         minigl_raster_set_rix_platform(NULL);
-        return;
+        return 1;
     }
     for (index = 0U; index < platform.command_buffer_count; ++index) {
         c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc(
@@ -1134,11 +1179,12 @@ static void mw_ctx_configure_rix(mw_ctx *c)
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
     g_rix_platform_ctx = c;
-    return;
+    return 1;
 
 unavailable:
     mw_ctx_release_rix(c);
     minigl_raster_set_rix_platform(NULL);
+    return 1;
 }
 #else
 static void mw_ctx_release_rix(mw_ctx *c)
@@ -1146,9 +1192,10 @@ static void mw_ctx_release_rix(mw_ctx *c)
     (void)c;
 }
 
-static void mw_ctx_configure_rix(mw_ctx *c)
+static int mw_ctx_configure_rix(mw_ctx *c)
 {
     (void)c;
+    return 1;
 }
 #endif
 
@@ -1263,7 +1310,7 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
     uint32_t index;
     int draw_front;
 
-    if (c->present_lost)
+    if (c->present_lost || (c->stencil != NULL && c->rix_memory_quarantined))
         return 0;
     memset(&buffers, 0, sizeof(buffers));
     minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
@@ -1278,6 +1325,10 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
     buffers.mailbox_color = c->color_direct[index] && c->direct_color_buffers[2] != NULL;
     buffers.depth = c->depth_buffer;
     buffers.depth_bytes = c->width * c->height * 4U;
+    if (c->stencil != NULL) {
+        buffers.stencil_address = (uint32_t)mw_stencil_address(c);
+        buffers.stencil_bytes = c->width * c->height;
+    }
     buffers.vertices = g_dummy_vertices;
     buffers.vertices_bytes = sizeof(g_dummy_vertices);
     buffers.texture_staging = g_dummy_staging;
@@ -1307,7 +1358,7 @@ static int mw_ctx_cpu_fallback_target(void *context,
     uint32_t pixel;
     const uint16_t *rgb565;
 
-    if (!c || !source || !replacement)
+    if (!c || !source || !replacement || c->stencil != NULL)
         return 0;
     index = mw_active_color_index(c);
     if (index >= 3U || !c->color_direct[index] ||
@@ -1349,7 +1400,7 @@ static int mw_ctx_replace_rix_target(void *context,
     size_t depth_bytes;
     int index;
 
-    if (!c || !replacement || c->rix_target_quarantined)
+    if (!c || !replacement || c->rix_target_quarantined || c->stencil != NULL)
         return 0;
     /* A failed engine may still write external mailbox memory. Do not
      * replace it with a shadow that the presenter could mistake for a
@@ -1461,6 +1512,11 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     if (s->stages[0].enabled) flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0;
     if (s->stages[1].enabled) flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
     if (s->fog_enabled) flags |= ZZ9K_MGL_STATE_FOG;
+    if (c->stencil != NULL) {
+        rstate.stencil = c->stencil->value;
+        if (c->stencil->enabled)
+            flags |= ZZ9K_MGL_STATE_STENCIL_TEST;
+    }
     rstate.enabled_flags = flags;
     mw_clip_raster_rect(c, s->viewport_x, s->viewport_y,
                         s->viewport_w, s->viewport_h,
@@ -1525,6 +1581,27 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     if (s->stages[1].enabled)
         minigl_raster_bind_texture(1, GL_TEXTURE_2D, s->stages[1].name);
 }
+void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
+                          float depth)
+{
+    uint32_t rgba, depth_value;
+
+    mw_context_select_allocation_owner(c);
+    if (!mw_ctx_bind_buffers(c)) {
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+        return;
+    }
+    rgba = mw_color_from_floats(color[0], color[1], color[2], color[3]);
+    depth_value = (uint32_t)(depth < 0.0f ? 0.0f : depth > 1.0f ?
+                              16777215.0f : depth * 16777215.0f);
+    mw_ctx_sync_to_raster(c);
+    minigl_raster_clear(mask, rgba, depth_value);
+    if (minigl_raster_take_required_hardware_error())
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+    else
+        mw_ctx_update_latest(c);
+}
+
 
 const mw_ctx *mw_host_rix_platform_context(void)
 {
@@ -1605,7 +1682,10 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     c->handle = g_next_handle++;
     c->next_active = g_active_contexts;
     g_active_contexts = c;
-    mw_ctx_configure_rix(c);
+    if (!mw_ctx_configure_rix(c)) {
+        mw_host_destroy(c);
+        return NULL;
+    }
     minigl_raster_set_fail_stop_target_handler(mw_ctx_replace_rix_target, c);
     minigl_raster_set_cpu_fallback_target_handler(mw_ctx_cpu_fallback_target, c);
     minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
@@ -1631,6 +1711,11 @@ int mw_host_bind_direct_rgb565(mw_ctx *c, uint32_t front, uint32_t back,
 
     if (!c || bytes != c->width * c->height * 2U ||
         (spare != 0U && (bytes & (MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U)) != 0U))
+        return 0;
+    /* Once attached, a live native context cannot replace leased pages.
+     * The initial direct bind starts with three empty slots. */
+    if (c->stencil != NULL &&
+        (c->direct_color_buffers[0] || c->direct_color_buffers[1] || c->direct_color_buffers[2]))
         return 0;
     for (i = 0U; i < count; ++i) {
         if (addresses[i] == 0U ||
@@ -1791,6 +1876,11 @@ void mw_host_destroy(mw_ctx *c)
         mw_context_free(c, c->depth_buffer, &c->depth_buffer_address);
         c->depth_buffer = NULL;
     }
+    if (c->stencil != NULL) {
+        uint32_t address = (uint32_t)(uintptr_t)c->stencil;
+
+        mw_context_free(c, c->stencil, &address);
+    }
     if (c->texture_pool && c->texture_pool != g_dummy_texture) {
         mw_context_free(c, c->texture_pool, &c->texture_pool_address);
         c->texture_pool = NULL;
@@ -1933,7 +2023,8 @@ static int mw_finish_color_read(mw_ctx *c)
 {
     /* Colour reads need completed writes, not a CPU drawable target.
      * Keep the direct target installed and read into the private shadow. */
-    return c->present_select && c->color_direct[mw_active_color_index(c)] ?
+    return (c->present_select || c->stencil != NULL) &&
+           c->color_direct[mw_active_color_index(c)] ?
         minigl_raster_drain() : minigl_raster_finish();
 }
 
@@ -1966,7 +2057,7 @@ static int mw_buffer_cpu_visible(mw_ctx *c, uint32_t index)
                 (((green << 2U) | (green >> 4U)) << 16U) |
                 (((blue << 3U) | (blue >> 2U)) << 8U) | 0xffU;
         }
-        if (!c->present_select) {
+        if (!c->present_select && c->stencil == NULL) {
             c->color_rgb565[index] = 0U;
             if (before != 0U)
                 mw_present_layout_note(c, index, before, "direct_to_rgba");
@@ -2023,6 +2114,12 @@ static int mw_execute_command_body(void *user, const mw_command *cmd)
         int rebind = resize || buf_count != c->state.target.buffer_count;
         int i;
 
+        /* App colour pages can rotate, but one stencil attachment owns this
+         * geometry until close. Leave all targets intact on resize. */
+        if (resize && c->stencil != NULL) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         if (rebind && !minigl_raster_finish()) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
@@ -2128,9 +2225,16 @@ target_allocation_failed:
         c->state.clear_color[3] = a;
         c->state.clear_depth = depth_f;
 
-        mw_ctx_bind_buffers(c);
+        if (!mw_ctx_bind_buffers(c) && c->stencil != NULL) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         mw_ctx_sync_to_raster(c);
         minigl_raster_clear(raster_mask, color_rgba, depth_val);
+        if (c->stencil != NULL && minigl_raster_take_required_hardware_error()) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         mw_ctx_update_latest(c);
         break;
     }
@@ -2596,6 +2700,11 @@ target_allocation_failed:
                 break;
             }
             if (fast < 0) {
+                if (c->stencil != NULL) {
+                    minigl_profile_pop();
+                    mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+                    goto command_complete;
+                }
                 if (cmd->opcode == MW_DRAW_PACKED)
                     ok = mw_decode_draw_packed(p, cmd->bytes, c->vertex_scratch, &mode, &count);
                 else
@@ -2677,6 +2786,10 @@ target_allocation_failed:
         minigl_profile_push(MGLP_GEOM);
         minigl_raster_draw_wire_v9((uint16_t)mode, c->vertex_scratch, count, flags, (const uint32_t *)edge_mask);
         minigl_profile_pop();
+        if (c->stencil != NULL && minigl_raster_take_required_hardware_error()) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         mw_ctx_update_latest(c);
         break;
     }

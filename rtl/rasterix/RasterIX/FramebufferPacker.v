@@ -43,6 +43,7 @@ module FramebufferPacker #(
 ) (
     input   wire                            aclk,
     input   wire                            resetn,
+    output wire                             write_pending,
 
     /////////////////////////
     // Fragment interface
@@ -112,6 +113,7 @@ module FramebufferPacker #(
             
     assign tag = s_frag_taddr[INDEX_TAG_POS +: INDEX_TAG_WIDTH];
     assign bytePos = s_frag_taddr[INDEX_BYTE_POS +: INDEX_BYTE_WIDTH];
+    assign write_pending = (|lineStrobe) || !s_frag_tready || memRequest || m_mem_axi_awvalid;
 
     always @(posedge aclk)
     begin

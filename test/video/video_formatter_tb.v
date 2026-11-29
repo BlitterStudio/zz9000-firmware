@@ -1096,4 +1096,12 @@ initial begin
   $finish;
 end
 
+`ifndef MASTER_DUT
+overlay_floor_check floor_check (
+  .clk(dvi_clk),
+  .staged(uut.overlay_pos_x_staged),
+  .luma_floor(uut.overlay_luma_floor),
+  .word_floor(uut.overlay_word_floor)
+);
+`endif
 endmodule

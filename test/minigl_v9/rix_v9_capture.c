@@ -38,7 +38,7 @@
 #define CAPTURE_DEPTH_ADDRESS   0x07b20000U
 
 struct capture_model {
-    uint32_t csr[16];
+    uint32_t csr[32];
     uint32_t fifo[6];
     uint32_t packet[RIX_DRV_FIFO_PACKET_WORDS + 2U];
     unsigned packet_words;

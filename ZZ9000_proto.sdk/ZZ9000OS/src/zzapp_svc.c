@@ -1014,6 +1014,8 @@ static const zzapp_svc_descriptor_t gl_descriptors[GL_COUNT] = {
     [GL_SLOT(ClearDepth)] = DF(0, 2, ZZAPP_SVC_RETURN_VOID, N, N, N),
     G4(ColorMask, ZZAPP_SVC_RETURN_VOID),
     [GL_SLOT(PolygonOffset)] = DF(0, 2, ZZAPP_SVC_RETURN_VOID, N, N, N),
+    G3(StencilFunc, ZZAPP_SVC_RETURN_VOID), G3(StencilOp, ZZAPP_SVC_RETURN_VOID),
+    G1(StencilMask, ZZAPP_SVC_RETURN_VOID), G1(ClearStencil, ZZAPP_SVC_RETURN_VOID),
     [GL_SLOT(MultMatrixf)] = D(1, ZZAPP_SVC_RETURN_VOID, IN_FIXED(0, 64U, 1U), N, N),
     [GL_SLOT(LoadMatrixd)] = D(1, ZZAPP_SVC_RETURN_VOID, IN_FIXED(0, 128U, 1U), N, N),
     [GL_SLOT(MultMatrixd)] = D(1, ZZAPP_SVC_RETURN_VOID, IN_FIXED(0, 128U, 1U), N, N),

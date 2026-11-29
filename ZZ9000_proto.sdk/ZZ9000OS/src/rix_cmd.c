@@ -125,6 +125,23 @@ int rix_cmd_fragment_state(RixCmdWriter *writer, const RixFragmentState *state)
     return rix_cmd_register(writer, RIX_REG_FRAGMENT_PIPELINE, value);
 }
 
+int rix_cmd_stencil_state(RixCmdWriter *writer, const RixStencilState *state)
+{
+    uint32_t value;
+    if (state == NULL) {
+        return 0;
+    }
+    value = ((uint32_t)state->func & 7U) |
+            ((state->read_mask & RIX_STENCIL_VALUE_MASK) << 3) |
+            ((state->ref & RIX_STENCIL_VALUE_MASK) << 7) |
+            (((uint32_t)state->zpass & 7U) << 11) |
+            (((uint32_t)state->zfail & 7U) << 14) |
+            (((uint32_t)state->fail & 7U) << 17) |
+            ((state->clear & RIX_STENCIL_VALUE_MASK) << 20) |
+            ((state->write_mask & RIX_STENCIL_VALUE_MASK) << 24);
+    return rix_cmd_register(writer, RIX_REG_STENCIL, value);
+}
+
 int rix_cmd_fog_color(RixCmdWriter *writer, uint32_t rgba)
 {
     return rix_cmd_register(writer, RIX_REG_FOG_COLOR, rgba);

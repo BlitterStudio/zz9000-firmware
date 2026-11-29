@@ -21,8 +21,6 @@
 // - Alpha channel on framebuffer is not supported
 // - Write masks on the color components are not supported (its hard to map a RGB565 color onto 16 bits with 2 bit strobe)
 //  - Write mask on the color channel itself is supported
-// - Write masks on the single bits of the stencil buffer is not supported
-//  - Write mask on the whole stencil channel is supported
 // - Only RGB565 colors are supported
 module RasterIXCoreEF #(
     // The pixel with in the framebuffer
@@ -653,6 +651,7 @@ module RasterIXCoreEF #(
                 .X_BIT_WIDTH(RENDER_CONFIG_X_SIZE),
                 .Y_BIT_WIDTH(RENDER_CONFIG_Y_SIZE),
                 .PIXEL_WIDTH(8),
+                .STENCIL_BITS(STENCIL_WIDTH),
                 .STRB_WIDTH(STRB_WIDTH)
             ) stencilBuffer (
                 .aclk(aclk),
@@ -666,8 +665,9 @@ module RasterIXCoreEF #(
                 .confScissorEndY(framebufferParamScissorEndY),
                 .confXResolution(framebufferParamXResolution),
                 .confYResolution(framebufferParamYResolution),
-                .confMask(|stencilBufferMask),
-                .confClearColor(stencilBufferClearStencil),
+                .confMask(1'b1),
+                .confStencilMask({{(8 - STENCIL_WIDTH){1'b0}}, stencilBufferMask}),
+                .confClearColor({{(8 - STENCIL_WIDTH){1'b0}}, stencilBufferClearStencil}),
 
                 .apply(stencilBufferApply & stencilBufferCmdMemset),
                 .applied(stencilBufferApplied),
@@ -685,7 +685,7 @@ module RasterIXCoreEF #(
                 .s_frag_wvalid(m_stencil_wvalid),
                 .s_frag_wlast(m_stencil_wlast),
                 .s_frag_wready(m_stencil_wready),
-                .s_frag_wdata(m_stencil_wdata),
+                .s_frag_wdata({{(8 - STENCIL_WIDTH){1'b0}}, m_stencil_wdata}),
                 .s_frag_wstrb(m_stencil_wstrb),
                 .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_stencil_waddr }),
                 .s_frag_wxpos(m_stencil_wscreenPosX),
@@ -779,6 +779,7 @@ module RasterIXCoreEF #(
         .ENABLE_MIPMAPPING(ENABLE_MIPMAPPING),
         .ENABLE_TEXTURE_FILTERING(ENABLE_TEXTURE_FILTERING),
         .ENABLE_FOG(ENABLE_FOG),
+        .ENABLE_STENCIL_ORDERING(ENABLE_STENCIL_BUFFER),
         .TMU_MEMORY_WIDTH(DATA_WIDTH),
         .TEXTURE_PAGE_SIZE(TEXTURE_PAGE_SIZE),
         .ENABLE_READ_FIFO(1),

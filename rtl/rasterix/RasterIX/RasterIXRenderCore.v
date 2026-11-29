@@ -40,6 +40,7 @@ module RasterIXRenderCore #(
 
     // Enables the fogging unit
     parameter ENABLE_FOG = 1,
+    parameter ENABLE_STENCIL_ORDERING = 0,
 
     // Enables the line mode in the rasterizer. This allows splitting a triangle into multiple lines. 
     // This is useful to render partial framebuffers (for instance in the IF config).
@@ -321,6 +322,7 @@ module RasterIXRenderCore #(
     wire             dataInTriangleInterpolator;
     wire             startRendering;
     wire             rasterizerRunning;
+    wire             stencilBufferEnable;
     CommandParser commandParser (
         .aclk(aclk),
         .resetn(resetn),
@@ -350,6 +352,7 @@ module RasterIXRenderCore #(
         .rasterizerRunning(rasterizerRunning),
         .pixelInPipeline(pixelInPipeline),
         .dataInTriangleInterpolator(dataInTriangleInterpolator),
+        .serializeTriangles(ENABLE_STENCIL_ORDERING && stencilBufferEnable),
 
         // applied
         .colorBufferApply(colorBufferApply),
@@ -520,7 +523,7 @@ module RasterIXRenderCore #(
                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_G_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_G_SIZE], 
                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_B_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_B_SIZE], 
                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_A_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_A_SIZE] };
-    wire   stencilBufferEnable = confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS];
+    assign stencilBufferEnable = confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS];
     assign stencilBufferMask = confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_POS +: RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_SIZE - (RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_SIZE - STENCIL_WIDTH)];
 
     ////////////////////////////////////////////////////////////////////////////

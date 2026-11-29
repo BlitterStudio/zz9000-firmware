@@ -19,7 +19,7 @@ cd "$SCRIPT_DIR"
 
 usage() {
     cat >&2 <<'EOF'
-Usage: ./build_bitstream.sh [--no-autoboot] [--capture-c28] [--rasterix] [--output PATH]
+Usage: ./build_bitstream.sh [--no-autoboot] [--capture-c28] [--rasterix [--rasterix-stencil]] [--output PATH]
 
 Options:
   --no-autoboot  Synthesize a diagnostic bitstream that does not advertise
@@ -27,6 +27,8 @@ Options:
   --capture-c28  Use the A4000 video-slot C28 clock, not the E7M clock.
   --rasterix     Include the RasterIX renderer; requires --output so the
                  selected matrix release path is explicit.
+  --rasterix-stencil
+                 Enable four-bit stencil tests, masked writes and masked clears.
   --output PATH  Write the generated bitstream to PATH.
 EOF
 }
@@ -35,6 +37,7 @@ PROJECT_ARGS=(--origin_dir .)
 NO_AUTOBOOT=0
 CAPTURE_C28=0
 RASTERIX=0
+RASTERIX_STENCIL=0
 OUTPUT=
 
 while [ "$#" -gt 0 ]; do
@@ -52,6 +55,11 @@ while [ "$#" -gt 0 ]; do
         --rasterix)
             RASTERIX=1
             PROJECT_ARGS+=(--rasterix)
+            shift
+            ;;
+        --rasterix-stencil)
+            RASTERIX_STENCIL=1
+            PROJECT_ARGS+=(--rasterix-stencil)
             shift
             ;;
         --output)
@@ -74,6 +82,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+if [ "$RASTERIX_STENCIL" -eq 1 ] && [ "$RASTERIX" -ne 1 ]; then
+    echo "ERROR: --rasterix-stencil requires --rasterix." >&2
+    exit 1
+fi
 if [ "$RASTERIX" -eq 1 ] && [ -z "$OUTPUT" ]; then
     echo "ERROR: a RasterIX build requires --output from the release matrix." >&2
     exit 1

@@ -16,6 +16,7 @@ struct model {
     uint32_t words[LOG_WORDS];
     uint32_t lengths[64];
     unsigned word_count, packet_count, dma_count, clean_count;
+    unsigned stencil_cap_reads;
     uintptr_t clean_address;
     size_t clean_bytes;
     uint32_t dma_words[64];
@@ -36,7 +37,11 @@ static void log_abort(struct model *model, char event);
 
 static uint32_t csr_read(void *context, uint32_t offset)
 {
-    return ((struct model *)context)->csr[offset / 4U];
+    struct model *model = context;
+
+    if (offset == 0x54U)
+        ++model->stencil_cap_reads;
+    return model->csr[offset / 4U];
 }
 
 /* Abort log: C = command admission stopped, S = renderer soft reset. */
@@ -254,6 +259,57 @@ static void test_discovery_and_enable(void)
     assert(rix_drv_enable(&driver) == RIX_DRV_OK);
     assert(model.fifo[RIX_DRV_FIFO_TDFR / 4U] == RIX_DRV_FIFO_RESET_KEY);
     assert(model.csr[RIX_DRV_CSR_CONTROL / 4U] == RIX_DRV_CONTROL_ENABLE);
+}
+
+static void test_stencil_discovery(void)
+{
+    struct model model;
+    struct rix_drv driver;
+    struct rix_drv_config io;
+    uint32_t *cap;
+
+    memset(&model, 0, sizeof(model));
+    identify(&model);
+    io = config(&model, 1);
+    cap = &model.csr[0x54U / 4U];
+
+    /* Unmapped on older bitstreams; the CSR ABI version is unchanged. */
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.stencil_bits == 0U);
+    assert(model.stencil_cap_reads == 1U);
+
+    *cap = 0x53544e30U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.stencil_bits == 0U);
+    assert(model.stencil_cap_reads == 2U);
+
+    *cap = 0x53544e31U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.stencil_bits == 4U);
+    assert(model.stencil_cap_reads == 3U);
+    *cap = 0U;
+    assert(rix_drv_enable(&driver) == RIX_DRV_OK);
+    assert(driver.stencil_bits == 4U);
+    assert(model.stencil_cap_reads == 3U);
+
+    /* An apparent STN1 cannot override any of the discovery gates. */
+    *cap = 0x53544e31U;
+    io.hardware_present = 0;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_UNAVAILABLE);
+    assert(driver.stencil_bits == 0U);
+    assert(driver.device_reads == 0U);
+
+    io.hardware_present = 1;
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = 0U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_UNAVAILABLE);
+    assert(driver.stencil_bits == 0U);
+    assert(model.stencil_cap_reads == 3U);
+
+    identify(&model);
+    model.csr[RIX_DRV_CSR_VERSION / 4U] = 0x00010000U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_UNAVAILABLE);
+    assert(driver.stencil_bits == 0U);
+    assert(model.stencil_cap_reads == 3U);
 }
 
 static void test_cpu_packet_and_backpressure(void)
@@ -1015,6 +1071,7 @@ static void test_busy_counter_wrap(void)
 int main(void)
 {
     test_discovery_and_enable();
+    test_stencil_discovery();
     test_cpu_packet_and_backpressure();
     test_dma_chunking();
     test_async_defers_boundary_until_retire();

@@ -35,6 +35,7 @@
 #define ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL (1U << 9)
 #define ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE (1U << 10)
 #define ZZ9K_MGL_STATE_POLYGON_OFFSET_POINT (1U << 11)
+#define ZZ9K_MGL_STATE_STENCIL_TEST (1U << 12)
 #define ZZ9K_MGL_STATE_FLAG_FORCE_CPU (1U << 0)
 #define ZZ9K_MGL_STATE_FLAGS_MASK ZZ9K_MGL_STATE_FLAG_FORCE_CPU
 
@@ -106,6 +107,12 @@ enum {
 #define ZZ9K_MGL_WIRE_FUNC_SUBTRACT 0x800AU
 #define ZZ9K_MGL_WIRE_FUNC_REVERSE_SUBTRACT 0x800BU
 
+/* Native bindings only. These are RasterIX compare and operation codes. */
+typedef struct ZZ9KMiniGLStencilState {
+    uint8_t func, fail, zfail, zpass;
+    uint8_t read_mask, ref, clear, write_mask;
+} ZZ9KMiniGLStencilState;
+
 typedef struct ZZ9KMiniGLPacketSetState {
     uint32_t enabled_flags;
     uint16_t blend_src, blend_dst, alpha_func, alpha_ref, depth_func, depth_bits;
@@ -123,6 +130,7 @@ typedef struct ZZ9KMiniGLPacketSetState {
     float min_triangle_area, depth_offset;
     uint16_t blend_src_alpha, blend_dst_alpha, blend_equation, reserved;
     float polygon_offset_factor, polygon_offset_units;
+    ZZ9KMiniGLStencilState stencil;
 } ZZ9KMiniGLPacketSetState;
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U

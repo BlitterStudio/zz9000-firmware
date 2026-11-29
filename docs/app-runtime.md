@@ -712,9 +712,14 @@ queue. An event already queued keeps its app command ID across menu
 replacement or removal and is subject to the usual event drop rules.
 
 **GL.** The optional [MiniGL module](minigl-module.md#contexts-and-aar-apps)
-exposes its supported GL 1.1 additions through the AAR table. Unavailable
-operations, including stencil, display lists and the attribute stack, are
-NULL. Test the table slot before calling an optional operation.
+exposes its supported GL 1.1 additions through the AAR table. Test the
+table slot before calling an optional operation. Display lists and the
+attribute stack are unavailable.
+
+To require a four-bit stencil attachment, pass `AAR_ZZ9000_GL_BIND_STENCIL4`
+to `aar_zz9000_gl_bind_flags`. If the module cannot supply stencil,
+the bind fails and returns no table. The ordinary `aar_gl_bind` uses no
+stencil attachment. See the [MiniGL module's stencil limits](minigl-module.md#app-stencil).
 
 ### Direct presentation on the mailbox display
 
@@ -735,9 +740,10 @@ in order and picks an owned page that holds no unfinished frame. If no page
 is free, either a finished frame replacing the pending flip or a vertical
 blank can free one. Scanout never takes a page RasterIX still writes. The
 direct handoff does no pixel copy or cache maintenance. CPU reads invalidate
-first because RasterIX writes through an HP port; software fallback draws to
-a private target that is copied into its matching page and cleaned on
-present. The engine drains before changes between BE and private LE output.
+first because RasterIX writes through an HP port. In a binding without
+stencil, software fallback draws to a private target that is copied into
+its matching page and cleaned on present. The engine drains before
+changes between BE and private LE output.
 
 Do not write the surface through its CPU aliases while direct GL is bound.
 Ordinary display flips and display close return `AAR_E_BUSY` until GL is

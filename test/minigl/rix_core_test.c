@@ -72,6 +72,43 @@ static void test_external_frame_stream(void)
     assert(word_at(bytes, 1U) == 0x01e00280U);
 }
 
+static void test_stencil_stream(void)
+{
+    uint8_t bytes[28];
+    RixCmdWriter writer;
+    const RixStencilState stencil = {
+        .func = RIX_FUNC_LEQUAL,
+        .fail = RIX_STENCIL_INVERT,
+        .zfail = RIX_STENCIL_DECR,
+        .zpass = RIX_STENCIL_INCR_WRAP,
+        .read_mask = 0xa5U,
+        .ref = 0xfdU,
+        .clear = 0x9aU,
+        .write_mask = 0x36U
+    };
+
+    rix_cmd_init(&writer, bytes, sizeof(bytes));
+    assert(rix_cmd_buffer_address(&writer, RIX_REG_STENCIL_BUFFER_ADDR, 0x07d60000U));
+    assert(rix_cmd_feature_enable(&writer, RIX_FEATURE_STENCIL));
+    assert(rix_cmd_stencil_state(&writer, &stencil));
+    assert(rix_cmd_framebuffer(&writer, RIX_FRAMEBUFFER_MEMSET |
+                               RIX_FRAMEBUFFER_STENCIL, 63U));
+    assert(rix_cmd_words(&writer) == 7U);
+    assert(word_at(bytes, 0U) == 0x10000012U);
+    assert(word_at(bytes, 1U) == 0x07d60000U);
+    assert(word_at(bytes, 2U) == 0x10000000U);
+    assert(word_at(bytes, 3U) == 0x00000010U);
+    assert(word_at(bytes, 4U) == 0x10000004U);
+    assert(word_at(bytes, 5U) == 0x06af66acU);
+    assert(word_at(bytes, 6U) == 0x20003f42U);
+
+    rix_cmd_init(&writer, bytes, 4U);
+    assert(!rix_cmd_stencil_state(&writer, &stencil));
+    assert(rix_cmd_words(&writer) == 0U);
+    assert(writer.failed);
+    assert(word_at(bytes, 0U) == 0x10000012U);
+}
+
 static void test_scissor_and_capacity(void)
 {
     RixVertex a = vertex(-10.0f, 5.0f, 0.1f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f);
@@ -91,6 +128,7 @@ static void test_scissor_and_capacity(void)
 int main(void)
 {
     test_external_frame_stream();
+    test_stencil_stream();
     test_scissor_and_capacity();
     return 0;
 }

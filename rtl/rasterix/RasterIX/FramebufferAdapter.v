@@ -35,6 +35,7 @@ module FramebufferAdapter
     input  wire                             aclk,
     input  wire                             resetn,
 
+    output wire                             write_pending,
     /////////////////////////
     // Read Side - Fragment Interface
     /////////////////////////
@@ -199,6 +200,7 @@ module FramebufferAdapter
             assign m_mem_axi_wvalid = bcast_m_axis_tvalid[1];
 
             assign m_mem_axi_bready = 1'b1;
+            assign write_pending = bcast_m_axis_tvalid[0];
 
         end else begin
             // Upsize mode: DATA_WIDTH > PIXEL_WIDTH
@@ -253,6 +255,7 @@ module FramebufferAdapter
             ) writer (
                 .aclk(aclk),
                 .resetn(resetn),
+                .write_pending(write_pending),
 
                 .s_frag_tvalid(s_frag_wvalid),
                 .s_frag_tlast(s_frag_wlast),

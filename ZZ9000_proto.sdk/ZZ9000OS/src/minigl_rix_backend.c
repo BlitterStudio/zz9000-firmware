@@ -90,6 +90,8 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #define RIX_AFI_WR_DEBUG 0x24U
 #define GL_COLOR_BUFFER_BIT 0x00004000U
 #define GL_DEPTH_BUFFER_BIT 0x00000100U
+#define GL_STENCIL_BUFFER_BIT 0x00000400U
+#define RIX_NATIVE_CLEAR_WORDS 16U
 #define GL_FILL 0x1b02U
 #define GL_FUNC_ADD 0x8006U
 #define GL_REPEAT 0x2901U
@@ -193,6 +195,7 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     if (enabled & ZZ9K_MGL_STATE_DEPTH_TEST) *features |= RIX_FEATURE_DEPTH;
     if (enabled & ZZ9K_MGL_STATE_ALPHA_TEST) *features |= RIX_FEATURE_ALPHA;
     if (enabled & ZZ9K_MGL_STATE_BLEND) *features |= RIX_FEATURE_BLEND;
+    if (enabled & ZZ9K_MGL_STATE_STENCIL_TEST) *features |= RIX_FEATURE_STENCIL;
     /* Scissoring is applied in software by rix_setup_triangle's bounding box
      * clip; the RTL scissor compares band-local descriptor rows and stays
      * disabled. */
@@ -1044,6 +1047,8 @@ static void backend_release_buffer(MiniGLRixBackend *backend, uint8_t index)
         backend->pending_pins[index][texture_index] = 0U;
     }
     backend->pending_color_address[index] = 0U;
+    backend->pending_stencil_address[index] = 0U;
+    backend->pending_stencil_owner[index] = 0U;
 }
 
 #if RIX_PS_DIAGNOSTICS
@@ -1230,6 +1235,7 @@ static void backend_retire_fence_if_complete(MiniGLRixBackend *backend)
 
 static void backend_record_owners(MiniGLRixBackend *backend, uint8_t index)
 {
+    backend->pending_stencil_address[index] = backend->stencil_address;
     if (backend->platform.owner_for_address == NULL)
         return;
     backend->pending_command_owner[index] = backend->platform.owner_for_address(
@@ -1238,6 +1244,9 @@ static void backend_record_owners(MiniGLRixBackend *backend, uint8_t index)
         backend->platform.context, backend->color_address);
     backend->pending_depth_owner[index] = backend->platform.owner_for_address(
         backend->platform.context, backend->depth_address);
+    if (backend->stencil_address != 0U)
+        backend->pending_stencil_owner[index] = backend->platform.owner_for_address(
+            backend->platform.context, backend->stencil_address);
 }
 
 static void backend_record_sync_submission(MiniGLRixBackend *backend,
@@ -1310,6 +1319,18 @@ static int backend_wait_buffer(MiniGLRixBackend *backend, uint8_t index)
     return ok;
 }
 
+static int backend_emit_stencil(RixCmdWriter *writer,
+                                const ZZ9KMiniGLStencilState *state)
+{
+    const RixStencilState stencil = {
+        .func = state->func, .fail = state->fail, .zfail = state->zfail,
+        .zpass = state->zpass, .read_mask = state->read_mask, .ref = state->ref,
+        .clear = state->clear, .write_mask = state->write_mask
+    };
+
+    return rix_cmd_stencil_state(writer, &stencil);
+}
+
 static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
                               const MiniGLRixRecordedOp *op, unsigned int pass,
                               int emit_texenv)
@@ -1347,6 +1368,13 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_0;
     if (!backend_maps_state(&state, &fragment, &environment, &features))
         return 0;
+    if (backend->stencil_address != 0U) {
+        /* The target has no alpha channel; an alpha-only mask must not
+         * turn either RGB565 byte strobe on. */
+        fragment.color_mask_a = (state.color_mask & 7U) != 0U;
+        if ((state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) == 0U)
+            fragment.depth_mask = 0U;
+    }
     memset(&texture, 0, sizeof(texture));
     if ((state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         image = backend_recorded_texture(backend, op, pass);
@@ -1391,6 +1419,8 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
     minigl_profile_count(MGLP_N_RIX_PAGE_WORDS, (uint32_t)page_count);
     return pages[0] != 0U && rix_cmd_feature_enable(writer, features) &&
            rix_cmd_fragment_state(writer, &fragment) &&
+           ((features & RIX_FEATURE_STENCIL) == 0U ||
+            backend_emit_stencil(writer, &state.stencil)) &&
            rix_cmd_texture_state(writer, 0U, &texture) &&
            (!emit_texenv ||
             (rix_cmd_tex_env(writer, 0U, &environment) &&
@@ -1522,7 +1552,9 @@ static int backend_target_pending(const MiniGLRixBackend *backend, uintptr_t add
 
     for (index = 0U; index < backend_buffer_count(backend); ++index)
         if (backend->ring_state[index] != MINIGL_RIX_RING_FREE &&
-            backend->pending_color_address[index] == (uint32_t)address)
+            (backend->pending_color_address[index] == (uint32_t)address ||
+             (address != 0U &&
+              backend->pending_stencil_address[index] == (uint32_t)address)))
             return 1;
     return 0;
 }
@@ -1858,8 +1890,10 @@ static int backend_submit(MiniGLRixBackend *backend, RixCmdWriter *writer,
                             backend->platform.command_address[index],
                             command_words, RIX_TIMEOUT);
     if (result != RIX_DRV_OK) {
-        if (backend->driver.submit_mode == RIX_DRV_SUBMIT_MEMFETCH &&
-            backend->driver.memfetch_committed)
+        /* A partial inline submission may already have touched stencil. */
+        if (backend->stencil_address != 0U ||
+            (backend->driver.submit_mode == RIX_DRV_SUBMIT_MEMFETCH &&
+             backend->driver.memfetch_committed))
             backend_record_sync_submission(backend, index, fence);
         backend_disable(backend, "submit", result, index);
         return 0;
@@ -2130,6 +2164,32 @@ void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
     backend->force_cpu = (state->reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U;
 }
 
+static int backend_stencil_target_valid(const MiniGLRixBackend *backend,
+                                         uint16_t width, uint16_t height)
+{
+    uint32_t address = backend->stencil_target_address;
+    uint32_t pixels = (uint32_t)width * height;
+
+    return backend->driver.stencil_bits == RIX_STENCIL_BITS &&
+           address != 0U && (address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) == 0U &&
+           width <= 0x7ffU && height <= 0x7ffU &&
+           pixels != 0U && pixels <= 0xfffffU && pixels - 1U <= UINT32_MAX - address;
+}
+
+static int backend_target_changed(const MiniGLRixBackend *backend,
+                                   uint16_t width, uint16_t height,
+                                   uint32_t color_address, uint32_t depth_address)
+{
+    return backend->width != width || backend->height != height ||
+           backend->color_address != color_address || backend->depth_address != depth_address ||
+           backend->stencil_address != backend->stencil_target_address;
+}
+
+static size_t backend_frame_words(const MiniGLRixBackend *backend)
+{
+    return 12U + (backend->stencil_address != 0U ? 2U : 0U);
+}
+
 static int backend_start_frame(MiniGLRixBackend *backend, uint16_t width,
                                uint16_t height, uint32_t color_address,
                                uint32_t depth_address)
@@ -2143,10 +2203,11 @@ static int backend_start_frame(MiniGLRixBackend *backend, uint16_t width,
     backend->height = height;
     backend->color_address = color_address;
     backend->depth_address = depth_address;
+    backend->stencil_address = backend->stencil_target_address;
     backend->triangle_count = 0U;
     backend->op_count = 0U;
     backend->frame_active = 1U;
-    backend->command_words_estimate = 12U;
+    backend->command_words_estimate = backend_frame_words(backend);
     return 1;
 }
 
@@ -2175,6 +2236,8 @@ static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
 {
     uint16_t slot = pass == 0U ? op->texture_slot : op->texture1_slot;
     size_t words = 33U;
+    if ((op->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U)
+        words += 2U;
 
     if (slot < MINIGL_RIX_MAX_TEXTURES)
         words += backend->textures[slot].page_count;
@@ -2222,6 +2285,61 @@ static size_t backend_batched_state_words(const ZZ9KMiniGLPacketSetState *state,
            33U + texture1->page_count - (texenv_same ? 4U : 0U);
 }
 
+/* The MEMSET walker takes GL's bottom-up rectangle, unlike the descriptor
+ * bounding boxes used for drawn primitives. Avoid issuing empty rectangles. */
+static int backend_clear_scissor(const ZZ9KMiniGLPacketSetState *state,
+                                  uint16_t width, uint16_t height, RixScissor *rect)
+{
+    int32_t x0 = state->scissor_x;
+    int32_t y0 = state->scissor_y;
+    int32_t x1 = x0 + state->scissor_w;
+    int32_t y1 = y0 + state->scissor_h;
+
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > width) x1 = width;
+    if (y1 > height) y1 = height;
+    if (x0 >= x1 || y0 >= y1)
+        return 0;
+    *rect = (RixScissor){
+        .start_x = (uint16_t)x0, .start_y = (uint16_t)y0,
+        .end_x = (uint16_t)x1, .end_y = (uint16_t)y1, .enabled = 1U
+    };
+    return 1;
+}
+
+static int backend_emit_native_clear(RixCmdWriter *writer,
+                                     const MiniGLRixRecordedOp *op, uint32_t pixels)
+{
+    uint32_t flags = 0U;
+
+    if (!rix_cmd_feature_enable(writer, op->scissor.enabled ? RIX_FEATURE_SCISSOR : 0U) ||
+        (op->scissor.enabled &&
+         !rix_cmd_scissor(writer, op->scissor.start_x, op->scissor.start_y,
+                          op->scissor.end_x, op->scissor.end_y)))
+        return 0;
+    if (op->mask & GL_COLOR_BUFFER_BIT)
+        flags |= RIX_FRAMEBUFFER_COLOR;
+    if (op->mask & GL_DEPTH_BUFFER_BIT)
+        flags |= RIX_FRAMEBUFFER_DEPTH;
+    if (flags != 0U) {
+        const RixFragmentState fragment = {
+            .depth_mask = (flags & RIX_FRAMEBUFFER_DEPTH) != 0U,
+            .color_mask_r = 1U, .color_mask_g = 1U,
+            .color_mask_b = 1U, .color_mask_a = 1U
+        };
+
+        if (!rix_cmd_fragment_state(writer, &fragment) ||
+            ((flags & RIX_FRAMEBUFFER_COLOR) && !rix_cmd_clear_color(writer, op->color)) ||
+            ((flags & RIX_FRAMEBUFFER_DEPTH) && !rix_cmd_clear_depth(writer, (uint16_t)(op->depth >> 8U))) ||
+            !rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | flags, pixels))
+            return 0;
+    }
+    return (op->mask & GL_STENCIL_BUFFER_BIT) == 0U ||
+           (backend_emit_stencil(writer, &op->state.stencil) &&
+            rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_STENCIL, pixels));
+}
+
 static int backend_emit_frame(MiniGLRixBackend *backend, RixCmdWriter *writer)
 {
     size_t op_index;
@@ -2230,12 +2348,20 @@ static int backend_emit_frame(MiniGLRixBackend *backend, RixCmdWriter *writer)
     if (pixels == 0U || pixels > 0x000fffffU ||
         !rix_cmd_resolution(writer, backend->width, backend->height) ||
         !rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR, backend->color_address) ||
-        !rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address))
+        !rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address) ||
+        (backend->stencil_address != 0U &&
+         !rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR, backend->stencil_address)))
         return 0;
     for (op_index = 0U; op_index < backend->op_count; ++op_index) {
         const MiniGLRixRecordedOp *op = &backend->ops[op_index];
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
+            if (backend->stencil_address != 0U) {
+                if (!backend_emit_native_clear(writer, op, pixels))
+                    return 0;
+                continue;
+            }
+
             uint32_t clear_flags = 0U;
 
             if (!backend_emit_state(backend, writer, op, 0U, 1))
@@ -2365,7 +2491,7 @@ static int backend_flush_now(MiniGLRixBackend *backend, int continue_frame)
         return 0;
     backend->triangle_count = 0U;
     backend->op_count = 0U;
-    backend->command_words_estimate = continue_frame ? 12U : 0U;
+    backend->command_words_estimate = continue_frame ? backend_frame_words(backend) : 0U;
     if (!continue_frame)
         backend->frame_active = 0U;
     return 1;
@@ -2473,6 +2599,11 @@ static void backend_record_triangle_constants(const MiniGLRixBackend *backend,
     }
 }
 
+static int backend_full_rgb_mask(uint32_t color_mask)
+{
+    return (color_mask & 7U) == 7U;
+}
+
 static int backend_record_draw(MiniGLRixBackend *backend)
 {
     MiniGLRixRecordedOp *op;
@@ -2482,6 +2613,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     int two_pass = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
     int batched = two_pass && backend_two_pass_batchable(&backend->state);
     int inherits;
+    size_t stencil_words =
+        (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) ? 2U : 0U;
 
     if (backend->op_count == MINIGL_RIX_MAX_OPS)
         return 0;
@@ -2500,7 +2633,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     inherits = backend_op_inherits_state(backend, two_pass, texture0);
     state_words = inherits ? 0U :
         batched ? backend_batched_state_words(&backend->state, texture0, texture1) :
-        two_pass ? 0U : 33U + (texture0 != NULL ? texture0->page_count : 0U);
+        two_pass ? 0U : 33U + stencil_words + (texture0 != NULL ? texture0->page_count : 0U);
     /* Every op carries its full state and texture page list, so many small
      * draws (GLQuake's console and HUD: one glBegin per character) fill the
      * command budget through state alone.  Submit what is recorded and start
@@ -2513,7 +2646,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         inherits = 0;
         state_words =
             batched ? backend_batched_state_words(&backend->state, texture0, texture1) :
-            two_pass ? 0U : 33U + (texture0 != NULL ? texture0->page_count : 0U);
+            two_pass ? 0U : 33U + stencil_words + (texture0 != NULL ? texture0->page_count : 0U);
         if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET)
             return 0;
     }
@@ -2573,10 +2706,22 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
     backend->reject_stage = MINIGL_RIX_REJECT_UNAVAILABLE;
     if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
         return 0;
+    if ((backend->stencil_target_address != 0U ||
+         (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U) &&
+        !backend_stencil_target_valid(backend, width, height))
+        return 0;
     mapped_state = backend->state;
+    if (backend->stencil_target_address != 0U &&
+        (mapped_state.color_mask & 7U) != 0U &&
+        !backend_full_rgb_mask(mapped_state.color_mask)) {
+        backend->reject_stage = MINIGL_RIX_REJECT_STATE;
+        return 0;
+    }
     if ((mapped_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
         backend->reject_stage = MINIGL_RIX_REJECT_MULTITEXTURE;
-        if (!backend_multitexture_supported(backend))
+        /* A second pass would observe stencil modified by the first. */
+        if ((mapped_state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ||
+            !backend_multitexture_supported(backend))
             return 0;
         mapped_state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
     }
@@ -2585,8 +2730,7 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         return 0;
     backend->reject_stage = MINIGL_RIX_REJECT_TARGET_FLUSH;
     if (backend->frame_active &&
-        (backend->width != width || backend->height != height ||
-         backend->color_address != color_address || backend->depth_address != depth_address) &&
+        backend_target_changed(backend, width, height, color_address, depth_address) &&
         !backend_flush(backend, 0))
         return 0;
     backend->reject_stage = MINIGL_RIX_REJECT_START_FRAME;
@@ -2771,7 +2915,8 @@ int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_addres
 {
     if (backend == NULL || !backend->collecting)
         return 0;
-    if (color_address != backend->color_address || depth_address != backend->depth_address) {
+    if (color_address != backend->color_address || depth_address != backend->depth_address ||
+        backend->stencil_address != backend->stencil_target_address) {
         backend->reject_stage = MINIGL_RIX_REJECT_END_TARGET;
         return 0;
     }
@@ -2792,12 +2937,13 @@ static void backend_recalculate_command_words(MiniGLRixBackend *backend)
 {
     size_t op_index;
 
-    backend->command_words_estimate = 12U;
+    backend->command_words_estimate = backend_frame_words(backend);
     for (op_index = 0U; op_index < backend->op_count; ++op_index) {
         const MiniGLRixRecordedOp *op = &backend->ops[op_index];
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
-            backend->command_words_estimate += 37U;
+            backend->command_words_estimate += backend->stencil_address != 0U ?
+                RIX_NATIVE_CLEAR_WORDS : 37U;
         } else {
             if (!op->two_pass) {
                 if (!op->inherits_state)
@@ -2880,23 +3026,44 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
     RixFragmentState fragment;
     RixTexEnvState environment;
     uint32_t features;
+    RixScissor scissor;
+    int scissored = 0;
+    size_t words = 37U;
 
-    if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U ||
-        !backend_maps_state(&backend->state, &fragment, &environment, &features) ||
-        (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) != 0U ||
-        mask == 0U || (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U ||
-        ((mask & GL_COLOR_BUFFER_BIT) != 0U && (backend->state.color_mask & 0xfU) != 0xfU))
+    if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
+        return 0;
+    if (backend->stencil_target_address != 0U) {
+        if (!backend_stencil_target_valid(backend, width, height) ||
+            (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) != 0U)
+            return 0;
+        if ((backend->state.color_mask & 7U) == 0U)
+            mask &= ~GL_COLOR_BUFFER_BIT;
+        if ((mask & GL_COLOR_BUFFER_BIT) != 0U && !backend_full_rgb_mask(backend->state.color_mask))
+            return 0;
+        if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) == 0U)
+            mask &= ~GL_DEPTH_BUFFER_BIT;
+        if ((backend->state.stencil.write_mask & RIX_STENCIL_VALUE_MASK) == 0U)
+            mask &= ~GL_STENCIL_BUFFER_BIT;
+        scissored = (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U;
+        if (mask == 0U || (scissored &&
+            !backend_clear_scissor(&backend->state, width, height, &scissor)))
+            return 1;
+        words = RIX_NATIVE_CLEAR_WORDS;
+    } else if (!backend_maps_state(&backend->state, &fragment, &environment, &features) ||
+               (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ||
+               (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) != 0U ||
+               mask == 0U || (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U ||
+               ((mask & GL_COLOR_BUFFER_BIT) != 0U && (backend->state.color_mask & 0xfU) != 0xfU))
         return 0;
     if (backend->frame_active &&
-        (backend->width != width || backend->height != height ||
-         backend->color_address != color_address || backend->depth_address != depth_address) &&
+        backend_target_changed(backend, width, height, color_address, depth_address) &&
         !backend_flush(backend, 0))
         return 0;
     if (!backend->frame_active &&
         !backend_start_frame(backend, width, height, color_address, depth_address))
         return 0;
     if (backend->op_count == MINIGL_RIX_MAX_OPS ||
-        backend->command_words_estimate + 37U >
+        backend->command_words_estimate + words >
             MINIGL_RIX_COMMAND_WORD_BUDGET) {
         if (!backend_flush(backend, 1))
             return 0;
@@ -2905,11 +3072,13 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
     memset(op, 0, sizeof(*op));
     op->type = MINIGL_RIX_OP_CLEAR;
     op->state = backend->state;
+    if (scissored)
+        op->scissor = scissor;
     op->texture_slot = UINT16_MAX;
     op->mask = mask;
     op->color = rgba;
     op->depth = depth;
-    backend->command_words_estimate += 37U;
+    backend->command_words_estimate += words;
     return 1;
 }
 static int backend_wait_async(MiniGLRixBackend *backend, uintptr_t address);
@@ -3023,7 +3192,7 @@ static void backend_quarantine_owner(MiniGLRixBackend *backend, uint32_t owner,
 
 void minigl_rix_backend_quarantine_outstanding(MiniGLRixBackend *backend)
 {
-    uint32_t owners[MINIGL_RIX_COMMAND_BUFFERS * 3U];
+    uint32_t owners[MINIGL_RIX_COMMAND_BUFFERS * 4U];
     size_t count = 0U;
     uint8_t index;
 
@@ -3040,6 +3209,8 @@ void minigl_rix_backend_quarantine_outstanding(MiniGLRixBackend *backend)
         backend_quarantine_owner(backend, backend->pending_color_owner[index],
                                  owners, &count);
         backend_quarantine_owner(backend, backend->pending_depth_owner[index],
+                                 owners, &count);
+        backend_quarantine_owner(backend, backend->pending_stencil_owner[index],
                                  owners, &count);
     }
 }
@@ -3137,7 +3308,8 @@ int minigl_rix_backend_target_ready(MiniGLRixBackend *backend, uintptr_t address
     if (backend->error)
         return 0;
     if (backend->frame_active && backend->op_count != 0U &&
-        backend->color_address == (uint32_t)address)
+        (backend->color_address == (uint32_t)address ||
+         (address != 0U && backend->stencil_address == (uint32_t)address)))
         return 0;
     return !backend_target_pending(backend, address);
 }
@@ -3153,7 +3325,8 @@ int minigl_rix_backend_wait_target(MiniGLRixBackend *backend, uintptr_t address)
         return 0;
     }
     if (backend->frame_active && backend->op_count != 0U &&
-        backend->color_address == (uint32_t)address &&
+        (backend->color_address == (uint32_t)address ||
+         (address != 0U && backend->stencil_address == (uint32_t)address)) &&
         (backend->collecting || !backend_flush(backend, 0)))
         return 0;
     return backend_wait_async(backend, address);

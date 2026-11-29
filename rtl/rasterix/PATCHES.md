@@ -351,3 +351,43 @@ reordering, seeds 1-4).
 - Not changed: the 256-cycle cache invalidation sweep. In `tp-alt` (eight page
   table writes) the sweep is about 2k of the 29k extra cycles; the rest is the
   refill of the invalidated cache, which an epoch scheme would not avoid.
+
+## EF four-bit stencil writes and clears (optional)
+
+- Files: `RasterIX/CoalesceAddrGen.v`, `Coalescer.v`, `CommandParser.v`,
+  `FramebufferAdapter.v`, `FramebufferPacker.v`, `FramebufferWriterClear.v`,
+  `PerFragmentPipeline.v`, `RasterIXCoreEF.v`, `RasterIXRenderCore.v`,
+  `StencilOp.v`, `StreamFramebuffer.v`
+- Blobs before the patch (this tree with patches 0001-0011) and after:
+  `6bf42072`/`4d18323c`, `658d2440`/`731133a9`, `0af3b9ea`/`7052c829`,
+  `b3dbebe1`/`42cade5f`, `d47e0802`/`23af98b0`, `f719e052`/`00bbd009`,
+  `44597853`/`043fa7a5`, `b5f216db`/`c5d1ab8c`, `90f98b4f`/`a12e6739`,
+  `8ca44eb2`/`765f50b0`, `5eac15ca`/`965d68d5`, in the order of the files.
+- Patch: `patches/0012-ef-stencil-write-mask.patch`
+- Hazard: the EF core treated a stencil byte as one unit: its write mask was
+  a single on/off bit per byte, so GL `glStencilMask` and a masked
+  `glClear(GL_STENCIL_BUFFER_BIT)` could not be honoured per bit. The fragment stage
+  read the old stencil value before the previous triangle's write reached DDR,
+  and `applied` for a clear could rise before the clear's writes were visible.
+- Change: the fragment stage merges the selected stencil operation's result
+  with the old nibble fetched for that fragment. Only the configured
+  write-mask bits change; a zero mask, KEEP, or a failed alpha test performs
+  no write. The stencil clear clips to the framebuffer and scissor. A partial
+  clear reads the affected bytes through the stencil reader and merges before
+  packing; a full mask writes directly and a zero mask is a no-op. One byte
+  still represents each stencil pixel and only the low four bits are used.
+  The stencil `StreamFramebuffer` acknowledges a command only after the
+  packer, the coalescer and the AXI write-response channel have drained
+  (`write_pending` outputs on `FramebufferPacker`, `FramebufferAdapter`,
+  `Coalescer` and `CoalesceAddrGen`), and `CommandParser` does not take the
+  triangle fast path while stencil tests are active
+  (`serializeTriangles`).
+- Default build: `RasterIXRenderCore` gets `ENABLE_STENCIL_ORDERING` (0 unless
+  the wrapper builds with `ENABLE_STENCIL=1`) and `StreamFramebuffer` gets
+  `STENCIL_BITS` (0 except on the stencil buffer instance).
+  `FramebufferWriterClear` keeps the previous scan and
+  completion logic in a `legacy` generate branch for every buffer that is not
+  the stencil buffer (`STENCIL_CLEAR=0`), so the colour and depth clears, the
+  stencil-disabled elaboration and the `serializeTriangles` input (tied low)
+  keep the behaviour of the tree before this patch. The new `write_pending`
+  outputs are unused then.

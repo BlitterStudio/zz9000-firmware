@@ -33,7 +33,7 @@ cp "$ROOT/video_overlay_linebuffer.v" .
 cp "$ROOT/video_overlay_filter.v" .
 
 if [ "$ON_WINDOWS" = 1 ]; then
-    TBS="$(cygpath -w "$HERE/video_source_sync_tb.v") $(cygpath -w "$HERE/video_source_sync_formatter_tb.v")"
+    TBS="$(cygpath -w "$HERE/overlay_floor_check.v") $(cygpath -w "$HERE/video_source_sync_tb.v") $(cygpath -w "$HERE/video_source_sync_formatter_tb.v")"
     cmd //c "$(cygpath -w "$VIVADO_BIN/xvlog.bat") dut.v video_source_sync.v video_overlay_pixel.v video_overlay_linebuffer.v video_overlay_filter.v $TBS $(cygpath -w "$GLBL")" > xvlog.log 2>&1 \
         || { cat xvlog.log; exit 1; }
     cmd //c "$(cygpath -w "$VIVADO_BIN/xelab.bat") -L xpm work.video_source_sync_tb work.glbl -s tb_sync" > xelab_sync.log 2>&1 \
@@ -41,7 +41,7 @@ if [ "$ON_WINDOWS" = 1 ]; then
     cmd //c "$(cygpath -w "$VIVADO_BIN/xelab.bat") -L xpm work.video_source_sync_formatter_tb work.glbl -s tb_fmt" > xelab_fmt.log 2>&1 \
         || { cat xelab_fmt.log; exit 1; }
 else
-    "$VIVADO_BIN/xvlog" dut.v video_source_sync.v video_overlay_pixel.v video_overlay_linebuffer.v video_overlay_filter.v "$HERE/video_source_sync_tb.v" "$HERE/video_source_sync_formatter_tb.v" "$GLBL" > xvlog.log 2>&1 \
+    "$VIVADO_BIN/xvlog" dut.v video_source_sync.v video_overlay_pixel.v video_overlay_linebuffer.v video_overlay_filter.v "$HERE/overlay_floor_check.v" "$HERE/video_source_sync_tb.v" "$HERE/video_source_sync_formatter_tb.v" "$GLBL" > xvlog.log 2>&1 \
         || { cat xvlog.log; exit 1; }
     "$VIVADO_BIN/xelab" -L xpm work.video_source_sync_tb work.glbl -s tb_sync > xelab_sync.log 2>&1 \
         || { cat xelab_sync.log; exit 1; }
@@ -98,6 +98,14 @@ if [ "$RESULTS" -ne 3 ]; then
 fi
 if grep -h "RESULT" run_sync.log run_fmt.log run_fmt_i.log | grep -qv "ERRORS=0"; then
     echo "SIM: FAILURES PRESENT"
+    exit 1
+fi
+if grep -h -q "FAIL overlay_floor_check" run_fmt.log run_fmt_i.log; then
+    echo "SIM: OVERLAY FLOOR CHECK FAILED"
+    exit 1
+fi
+if [ "$(grep -l "PASS overlay_floor_check" run_fmt.log run_fmt_i.log | wc -l)" -ne 2 ]; then
+    echo "SIM: OVERLAY FLOOR CHECK MISSING"
     exit 1
 fi
 echo "SIM: ALL PASS"

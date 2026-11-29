@@ -69,6 +69,7 @@ proc print_help {} {
   puts "$script_file -tclargs \[--no-autoboot\]"
   puts "$script_file -tclargs \[--capture-c28\]"
   puts "$script_file -tclargs \[--rasterix\]"
+  puts "$script_file -tclargs \[--rasterix --rasterix-stencil\]"
   puts "$script_file -tclargs \[--rasterix-tmu-count <1|2>\]"
   puts "$script_file -tclargs \[--rasterix-variant <ef>\]"
   puts "$script_file -tclargs \[--help\]\n"
@@ -85,6 +86,7 @@ proc print_help {} {
   puts "\[--no-autoboot\]        Build without advertising the Zorro autoboot ROM.\n"
   puts "\[--capture-c28\]        Opt-in A4000 C28 native capture clock candidate.\n"
   puts "\[--rasterix\]           Include the opt-in external-framebuffer RasterIX EF renderer.\n"
+  puts "\[--rasterix-stencil\]   Enable four-bit stencil masking in RasterIX EF (default off).\n"
   puts "\[--rasterix-tmu-count\] Select the RasterIX TMU count (1 or 2).\n"
   puts "\[--rasterix-variant\] Select RasterIX EF (only ef is supported).\n"
   puts "\[--rasterix-framebuffer-size-lg\] Deprecated compatibility option; ignored by EF.\n"
@@ -96,6 +98,7 @@ proc print_help {} {
 set no_autoboot 0
 set capture_c28 0
 set rasterix 0
+set rasterix_stencil 0
 set rasterix_tmu_count 1
 set rasterix_framebuffer_size_in_pixel_lg 14
 set rasterix_variant ef
@@ -109,6 +112,7 @@ if { $::argc > 0 } {
       {^--no-autoboot$}  { set no_autoboot 1 }
       {^--capture-c28$}  { set capture_c28 1 }
       {^--rasterix$}     { set rasterix 1 }
+      {^--rasterix-stencil$} { set rasterix_stencil 1 }
       {^--rasterix-tmu-count$} { incr i; set rasterix_tmu_count [lindex $::argv $i] }
       {^--rasterix-variant$} { incr i; set rasterix_variant [string tolower [lindex $::argv $i]] }
       {^--rasterix-framebuffer-size-lg$} { incr i; set rasterix_framebuffer_size_in_pixel_lg [lindex $::argv $i] }
@@ -123,6 +127,9 @@ if { $::argc > 0 } {
   }
 }
 
+if {$rasterix_stencil && !$rasterix} {
+  error "--rasterix-stencil requires --rasterix"
+}
 if {$rasterix_tmu_count ni {1 2}} {
   error "RasterIX TMU count must be 1 or 2"
 }
@@ -235,8 +242,13 @@ if { $rasterix } {
   if {$rasterix_variant eq "ef"} {
     lappend verilog_defines RASTERIX_VARIANT_EF
   }
+  if {$rasterix_stencil} {
+    # The crowded stencil build also registers the overlay floors in
+    # video_formatter.v (see BUILD.md).
+    lappend verilog_defines VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE
+  }
   set_property verilog_define $verilog_defines $obj
-  puts "INFO: RasterIX enabled: variant=$rasterix_variant TMUs=$rasterix_tmu_count framebuffer_band_log2=$rasterix_framebuffer_size_in_pixel_lg"
+  puts "INFO: RasterIX enabled: variant=$rasterix_variant TMUs=$rasterix_tmu_count framebuffer_band_log2=$rasterix_framebuffer_size_in_pixel_lg stencil=$rasterix_stencil"
 }
 # Import local files from the original project
 set files [list \
@@ -384,7 +396,7 @@ if { [get_files audio_clock.v] == "" } {
 
 # Proc to create BD zz9000_ps
 proc cr_bd_zz9000_ps { parentCell } {
-  global rasterix rasterix_tmu_count
+  global rasterix rasterix_tmu_count rasterix_stencil
 # The design that will be created by this Tcl proc contains the following
 # module references:
 # MNTZorro_v0_1_S00_AXI, audio_clock, video_formatter, zz9k_rasterix (opt-in)
@@ -747,6 +759,7 @@ proc create_hier_cell_video { parentCell nameHier } {
       return 1
     }
     set_property CONFIG.TMU_COUNT $rasterix_tmu_count $zz9k_rasterix_0
+    set_property CONFIG.ENABLE_STENCIL $rasterix_stencil $zz9k_rasterix_0
     # Xilinx AXI FIFO MM-S is the PS/PL330 command ingress.  It packetizes
     # TDFD writes only after TLF and drives RasterIX FrameStreamingCore ST0.
     # TDFD is on the AXI4 data interface (S_AXI_FULL, 0x83c80000) so the
