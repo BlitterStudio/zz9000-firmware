@@ -399,7 +399,7 @@ you changed.
 | Dual-core scheduler | `make -C test/scheduler test` |
 | Surface allocator | `make -C test/allocator test` |
 | Zorro II aperture layout | `make -C test/aperture test` |
-| Firmware-file restore and guarded reboot | `make -C test/fwupdate test` |
+| Firmware-file push (including the CRC check), restore and guarded reboot | `make -C test/fwupdate test` (needs the zlib development headers) |
 | SD activity LED | `make -C test/sd_activity_led test` |
 | Ethernet IRQ re-raise throttle | `make -C test/eth_irq_throttle test` |
 | SD boot metadata | `make -C test/sd_boot test` |

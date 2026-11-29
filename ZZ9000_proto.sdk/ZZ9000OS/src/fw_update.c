@@ -9,6 +9,7 @@
 #include <ff.h>
 #include "xil_cache.h"
 #include "fw_update.h"
+#include "zlib.h"
 
 /* Matches the visible Zorro window at cardbase+0xA000..0x10000 used by
  * the SD/USB block paths. WRITE chunks must fit inside it. */
@@ -25,7 +26,15 @@ static FIL  fwup_file;
 static int  fwup_open_flag = 0;
 static char fwup_path[FWUP_PATH_MAX];
 static uint32_t fwup_bytes_written = 0;
+/* CRC-32 of every byte appended since OPEN; zlib's crc32() starts at 0. */
+static uint32_t fwup_running_crc = 0;
 static uint8_t fwup_mirror_seq = 0;
+
+/* The CRC registers (fw_update_crc_*): core 0 only. A command takes the
+ * armed value when it is accepted, so the staged job carries its own. */
+static uint16_t fwup_crc_hi;
+static uint32_t fwup_crc_value;
+static int      fwup_crc_armed;
 
 /* The staged job (fw_update_stage). A name is copied with room for a
  * leading '/', FWUP_NAME_MAX characters and one more, so a longer name is
@@ -34,6 +43,8 @@ static uint8_t fwup_mirror_seq = 0;
 static uint8_t  fwup_job_buf[FWUP_MAX_CHUNK] __attribute__((aligned(32)));
 static uint16_t fwup_job_cmd;
 static uint32_t fwup_job_len;
+static int      fwup_job_has_crc;
+static uint32_t fwup_job_crc;
 /* Core 0 only: set when queued, cleared when the job retires or is
  * dropped; the result waits for fw_update_take_result. */
 static int      fwup_job_queued;
@@ -167,6 +178,7 @@ static void close_silent(void) {
         fwup_open_flag = 0;
     }
     fwup_bytes_written = 0;
+    fwup_running_crc = 0;
 }
 
 static int make_backup_path(const char *target_path,
@@ -414,15 +426,28 @@ uint16_t fw_update_open(const char *name_buf) {
 
     fwup_open_flag = 1;
     fwup_bytes_written = 0;
+    fwup_running_crc = (uint32_t)crc32(0L, Z_NULL, 0);
     strncpy(fwup_path, path, sizeof(fwup_path) - 1);
     fwup_path[sizeof(fwup_path) - 1] = '\0';
     printf("[FWUP] OPEN %s via %s\n", fwup_path, FWUP_TEMP_PATH);
     return FWUP_OK;
 }
 
-uint16_t fw_update_write(const void *buf, uint32_t len) {
+static uint16_t write_chunk(const void *buf, uint32_t len, int has_crc,
+                            uint32_t crc) {
     if (!fwup_open_flag) return FWUP_ERR_STATE;
     if (len == 0 || len > FWUP_MAX_CHUNK) return FWUP_ERR_LEN;
+
+    if (has_crc) {
+        uint32_t chunk_crc = (uint32_t)crc32(crc32(0L, Z_NULL, 0),
+                                             (const Bytef *)buf, (uInt)len);
+        if (chunk_crc != crc) {
+            printf("[FWUP] WRITE(%lu) CRC mismatch: client %08lx, received %08lx\n",
+                   (unsigned long)len, (unsigned long)crc,
+                   (unsigned long)chunk_crc);
+            return FWUP_ERR_CRC;
+        }
+    }
 
     /* Zorro writes are staged by the ARM request loop as CPU stores into
      * cacheable DDR. Clean the range before f_write so any direct SD DMA
@@ -431,6 +456,12 @@ uint16_t fw_update_write(const void *buf, uint32_t len) {
 
     UINT n_written = 0;
     FRESULT fr = f_write(&fwup_file, buf, len, &n_written);
+    /* A failed write can still have appended part of the chunk (a full
+     * card). Count what reached the file, so a CLOSE that carries the
+     * client's whole-file CRC cannot pass over that partial chunk. */
+    fwup_bytes_written += n_written;
+    fwup_running_crc = (uint32_t)crc32(fwup_running_crc, (const Bytef *)buf,
+                                       (uInt)n_written);
     if (fr != FR_OK || n_written != len) {
         printf("[FWUP] WRITE(%lu) failed: fr=%d n=%u\n",
                (unsigned long)len, (int)fr, n_written);
@@ -439,8 +470,15 @@ uint16_t fw_update_write(const void *buf, uint32_t len) {
         return FWUP_ERR_WRITE;
     }
 
-    fwup_bytes_written += len;
     return FWUP_OK;
+}
+
+uint16_t fw_update_write(const void *buf, uint32_t len) {
+    return write_chunk(buf, len, 0, 0);
+}
+
+uint16_t fw_update_write_crc(const void *buf, uint32_t len, uint32_t crc) {
+    return write_chunk(buf, len, 1, crc);
 }
 
 uint16_t fw_update_close(void) {
@@ -466,8 +504,21 @@ uint16_t fw_update_close(void) {
     printf("[FWUP] CLOSE %s (%lu bytes)\n", fwup_path,
            (unsigned long)fwup_bytes_written);
     fwup_bytes_written = 0;
+    fwup_running_crc = 0;
     fwup_path[0] = '\0';
     return FWUP_OK;
+}
+
+uint16_t fw_update_close_crc(uint32_t crc) {
+    if (!fwup_open_flag) return FWUP_ERR_STATE;
+
+    if (crc != fwup_running_crc) {
+        printf("[FWUP] CLOSE(%s) CRC mismatch: client %08lx, appended %08lx; discarding\n",
+               fwup_path, (unsigned long)crc, (unsigned long)fwup_running_crc);
+        fw_update_abort();
+        return FWUP_ERR_CRC;
+    }
+    return fw_update_close();
 }
 
 uint16_t fw_update_restore(const char *name_buf) {
@@ -569,12 +620,37 @@ uint16_t fw_update_abort(void) {
 }
 
 void fw_update_reset(void) {
+    fwup_crc_armed = 0;
+    fwup_crc_hi = 0;
     /* On Amiga reset the partial file is junk — drop it. f_unlink
      * failure here is non-fatal; the file remains until the user
      * cleans up manually. */
     if (fwup_open_flag || fwup_path[0] != '\0') {
         fw_update_abort();
     }
+}
+
+void fw_update_crc_write_hi(uint16_t word) {
+    fwup_crc_hi = word;
+}
+
+void fw_update_crc_write_lo(uint16_t word) {
+    fwup_crc_value = ((uint32_t)fwup_crc_hi << 16) | word;
+    fwup_crc_armed = 1;
+}
+
+int fw_update_crc_take(uint32_t *crc) {
+    if (!fwup_crc_armed) {
+        return 0;
+    }
+    fwup_crc_armed = 0;
+    *crc = fwup_crc_value;
+    return 1;
+}
+
+uint16_t fw_update_crc_query(uint16_t *present) {
+    *present = 1;
+    return FWUP_CRC_ABI;
 }
 
 void fw_update_publish_status(volatile uint8_t *mirror, uint16_t status) {
@@ -592,14 +668,16 @@ void fw_update_publish_status(volatile uint8_t *mirror, uint16_t status) {
     Xil_DCacheFlushRange((UINTPTR)mirror, 4);
 }
 
-uint16_t fw_update_run(uint16_t cmd, const void *buf, uint32_t len) {
+uint16_t fw_update_run(uint16_t cmd, const void *buf, uint32_t len,
+                       int has_crc, uint32_t crc) {
     switch (cmd) {
     case FWUP_CMD_OPEN:
         return fw_update_open((const char *)buf);
     case FWUP_CMD_WRITE:
-        return fw_update_write(buf, len);
+        return has_crc ? fw_update_write_crc(buf, len, crc)
+                       : fw_update_write(buf, len);
     case FWUP_CMD_CLOSE:
-        return fw_update_close();
+        return has_crc ? fw_update_close_crc(crc) : fw_update_close();
     case FWUP_CMD_ABORT:
         return fw_update_abort();
     case FWUP_CMD_RESTORE:
@@ -610,11 +688,14 @@ uint16_t fw_update_run(uint16_t cmd, const void *buf, uint32_t len) {
     }
 }
 
-void fw_update_stage(uint16_t cmd, const void *shared, uint32_t len) {
+void fw_update_stage(uint16_t cmd, const void *shared, uint32_t len,
+                     int has_crc, uint32_t crc) {
     uint32_t n = 0;
 
     fwup_job_cmd = cmd;
     fwup_job_len = len;
+    fwup_job_has_crc = has_crc != 0;
+    fwup_job_crc = crc;
     if (cmd == FWUP_CMD_OPEN || cmd == FWUP_CMD_RESTORE) {
         n = FWUP_STAGED_NAME;
     } else if (cmd == FWUP_CMD_WRITE && len <= FWUP_MAX_CHUNK) {
@@ -632,7 +713,8 @@ void fw_update_stage(uint16_t cmd, const void *shared, uint32_t len) {
 }
 
 uint16_t fw_update_run_staged(void) {
-    return fw_update_run(fwup_job_cmd, fwup_job_buf, fwup_job_len);
+    return fw_update_run(fwup_job_cmd, fwup_job_buf, fwup_job_len,
+                         fwup_job_has_crc, fwup_job_crc);
 }
 
 void fw_update_mark_queued(void) {

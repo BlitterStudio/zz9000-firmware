@@ -25,9 +25,13 @@ const char *mock_tag(const char *path);
  * 0 disables fault injection. Reset by mock_reset(). */
 void mock_fail_rename_at(int nth);
 
+/* Make the next f_write append only its first `bytes` bytes and report
+ * that count, as FatFs does when the volume fills up. One write only. */
+void mock_short_write_next(unsigned bytes);
+
 /* Bytes written to `path` through f_write since it was opened: *len is
  * the total, and up to MOCK_DATA_MAX of them are kept. NULL if absent. */
-#define MOCK_DATA_MAX 64
+#define MOCK_DATA_MAX 512
 const unsigned char *mock_data(const char *path, unsigned *len);
 
 #endif /* FATFS_MOCK_H */

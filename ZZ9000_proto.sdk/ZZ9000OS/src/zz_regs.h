@@ -137,7 +137,10 @@ enum zz_reg_offsets {
   /* Write-only reboot sequence (host_reboot.h). Clients must first
      check ZZ_CONFIG_KEY_HOST_REBOOT. */
   REG_ZZ_HOST_REBOOT    = 0xAC,
-  REG_ZZ_UNUSED_REGAE   = 0xAE,
+  /* Write-only 32-bit CRC-32 of the next FWUP command's data, high then
+     low word; the low word arms it (fw_update.h). Clients first check
+     ZZ_CONFIG_KEY_FWUP_CRC. */
+  REG_ZZ_FWUP_CRC_HI    = 0xAE,
 
   REG_ZZ_ARM_EV_SERIAL  = 0xB0,
   REG_ZZ_ARM_EV_CODE    = 0xB2,
@@ -147,7 +150,7 @@ enum zz_reg_offsets {
   REG_ZZ_SDBLK_RX_HI    = 0xB8,
   REG_ZZ_SDBLK_RX_LO    = 0xBA,
   REG_ZZ_SD_STATUS       = 0xBC,
-  REG_ZZ_UNUSED_BBE      = 0xBE,
+  REG_ZZ_FWUP_CRC_LO     = 0xBE,
 
   REG_ZZ_FW_VERSION     = 0xC0,
   REG_ZZ_SD_BOOT_CMD    = 0xC2,

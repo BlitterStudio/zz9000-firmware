@@ -29,6 +29,7 @@ static char g_dirs[MOCK_MAX_FILES][MOCK_PATH_MAX];
 static int g_dir_count;
 static int g_rename_calls = 0;
 static int g_rename_fail_at = 0;
+static int g_short_write = -1;
 
 static int find_file(const char *path) {
     for (int i = 0; i < MOCK_MAX_FILES; i++) {
@@ -60,6 +61,7 @@ void mock_reset(void) {
     g_dir_count = 0;
     g_rename_calls = 0;
     g_rename_fail_at = 0;
+    g_short_write = -1;
 }
 
 int mock_add_file(const char *path, const char *tag) {
@@ -78,6 +80,10 @@ const char *mock_tag(const char *path) {
 
 void mock_fail_rename_at(int nth) {
     g_rename_fail_at = nth;
+}
+
+void mock_short_write_next(unsigned bytes) {
+    g_short_write = (int)bytes;
 }
 
 /* ---- FatFs API surface used by fw_update.c ---- */
@@ -109,6 +115,10 @@ FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw) {
         return FR_INVALID_OBJECT;
     }
     struct mock_file *f = &g_files[fp->idx];
+    if (g_short_write >= 0 && (UINT)g_short_write < btw) {
+        btw = (UINT)g_short_write;
+    }
+    g_short_write = -1;
     for (UINT k = 0; k < btw && f->data_len + k < MOCK_DATA_MAX; k++) {
         f->data[f->data_len + k] = ((const unsigned char *)buff)[k];
     }

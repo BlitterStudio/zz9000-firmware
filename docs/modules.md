@@ -154,6 +154,37 @@ dependency, cycle, quota and fault failures.
 V3 release and reset ordering differ from the v2 idle path; see
 [the MiniGL host contract](minigl-module.md#worker-unload-and-reset).
 
+## Checking an update's data
+
+`ZZFwUpdate` stages each chunk in the shared I/O buffer at board offset
+0xA000, which the USB proxy and `zzsd` use for their own payloads, so a chunk
+can be damaged before the firmware copies it. The firmware can check each
+chunk and the whole file against a CRC-32 that the client sends. The
+protocol is described at the top of
+[`fw_update.h`](../ZZ9000_proto.sdk/ZZ9000OS/src/fw_update.h).
+
+To check support, write key 38 (`ZZ_CONFIG_KEY_FWUP_CRC`) as a 16-bit word to
+`REG_ZZ_CONFIG_KEY` (0xE8). Read the value at 0xE8 and the presence flag at
+0xEA. Both must be 1. Older firmware reports the key as absent and does not
+check data, so a client sends no CRC to it.
+
+The CRC is CRC-32/ISO-HDLC, the same as zlib's `crc32()` (the CRC of
+`123456789` is `0xCBF43926`). Write it as two 16-bit writes before the
+command it belongs to: the high word to `REG_ZZ_FWUP_CRC_HI` (0xAE), then the
+low word to `REG_ZZ_FWUP_CRC_LO` (0xBE). The low write arms the value. Both
+registers are write-only. The next `REG_ZZ_FWUP_CMD` write takes the armed
+value; a later command never uses it, and an Amiga reset disarms it.
+
+| Command | The armed CRC covers | On a mismatch |
+| --- | --- | --- |
+| `WRITE` | the `REG_ZZ_FWUP_LEN` bytes of the chunk, as the firmware copied them | Nothing is appended and the status is `FWUP_ERR_CRC` (0x0C). The transfer stays open: stage the chunk again and repeat the command. |
+| `CLOSE` | every byte appended since `OPEN` | The temporary file is discarded as `ABORT` does, the target file is untouched, the status is `FWUP_ERR_CRC` and the transfer is closed. |
+| `OPEN`, `ABORT`, `RESTORE` | nothing; the value is dropped | Not applicable. |
+
+A command with no armed CRC runs as it did on firmware without the key.
+The check covers the bytes the firmware appended, not a read-back from the
+SD card.
+
 ## Restarting the card after an update
 
 `ZZFwUpdate` can replace `BOOT.bin` while the card runs. The new image takes
