@@ -22,6 +22,8 @@
  * commits resize the visible area without changing the framebuffer stride. */
 #define MNTVF_DIMENSIONS_VIEWPORT_CONTAINER_FLAG (1U << 15)
 #define MNTVF_OP_COLORMODE 1
+/* Palette writes carry the entry in bits 31:24 and its colour below. */
+#define MNTVF_OP_PALETTE 3
 #define MNTVF_OP_REPORT_LINE 17
 #define MNTVF_OP_PALETTE_SEL 18
 #define MNTVF_OP_PALETTE_HI 19

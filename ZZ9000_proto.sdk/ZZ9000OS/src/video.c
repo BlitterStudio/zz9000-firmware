@@ -272,8 +272,14 @@ void video_reset() {
 	 * frame it was scanning. Host-visible memory is dropped on reset. */
 	if (vs.videocap_enabled_old)
 		videocap_area_clear();
-	else
+	else {
 		vdma_scanout_clear();
+		/* An 8-bit screen shows the cleared frame in the colour of
+		 * palette entry 0, which is the Workbench background. The host
+		 * loads its palette again when it opens a screen. */
+		video_formatter_write(0, MNTVF_OP_PALETTE);
+		video_formatter_write(0, MNTVF_OP_PALETTE_HI);
+	}
 
 	vs.videocap_enabled_old = 0;
 	vs.videocap_backing_address = 0;

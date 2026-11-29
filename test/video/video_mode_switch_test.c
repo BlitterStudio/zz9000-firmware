@@ -408,11 +408,16 @@ int main(void)
 		capture_framebuffer[rtg_first] = 0xa5a5a5a5U;
 		capture_framebuffer[rtg_end - 1U] = 0xa5a5a5a5U;
 		capture_framebuffer[rtg_end] = 0xa5a5a5a5U;
+		formatter_ops[MNTVF_OP_PALETTE] = 0x00aaaaaaU;
+		formatter_ops[MNTVF_OP_PALETTE_HI] = 0x00aaaaaaU;
 		vs.videocap_enabled_old = 0;
 		video_reset();
 		assert(capture_framebuffer[rtg_first] == 0U);
 		assert(capture_framebuffer[rtg_end - 1U] == 0U);
 		assert(capture_framebuffer[rtg_end] == 0xa5a5a5a5U);
+		/* An 8-bit screen shows that frame as palette entry 0. */
+		assert(formatter_ops[MNTVF_OP_PALETTE] == 0U);
+		assert(formatter_ops[MNTVF_OP_PALETTE_HI] == 0U);
 	}
 	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
 
