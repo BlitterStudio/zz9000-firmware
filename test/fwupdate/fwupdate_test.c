@@ -547,6 +547,37 @@ static void test_running_crc_counts_appended_bytes_only(void) {
           "an empty file has CRC 0");
 }
 
+/* A full card can append part of a chunk before the write fails. If the
+ * client then sends the chunk again, the file holds the partial copy too,
+ * and the CRC of the file the client meant to send must not pass. */
+static void test_short_write_fails_the_file_crc(void) {
+    unsigned char a[64], b[64], ab[128];
+
+    printf("test_short_write_fails_the_file_crc\n");
+    mock_reset();
+    fw_update_abort();
+    mock_add_file("0:/BOOT.bin", "OLD");
+    fill(a, sizeof(a), 7);
+    fill(b, sizeof(b), 8);
+    memcpy(ab, a, sizeof(a));
+    memcpy(ab + sizeof(a), b, sizeof(b));
+
+    CHECK(submit(FWUP_CMD_OPEN, "BOOT.bin", 0) == FWUP_OK, "OPEN");
+    arm_crc(ref_crc32(a, sizeof(a)));
+    CHECK(submit(FWUP_CMD_WRITE, a, sizeof(a)) == FWUP_OK, "a");
+    mock_short_write_next(10);
+    arm_crc(ref_crc32(b, sizeof(b)));
+    CHECK(submit(FWUP_CMD_WRITE, b, sizeof(b)) == FWUP_ERR_WRITE,
+          "a short write fails the chunk");
+    arm_crc(ref_crc32(b, sizeof(b)));
+    CHECK(submit(FWUP_CMD_WRITE, b, sizeof(b)) == FWUP_OK, "b again");
+    arm_crc(ref_crc32(ab, sizeof(ab)));
+    CHECK(submit(FWUP_CMD_CLOSE, "", 0) == FWUP_ERR_CRC,
+          "CLOSE refuses the file that holds the partial chunk");
+    CHECK(strcmp(mock_tag("0:/BOOT.bin"), "OLD") == 0,
+          "the previous BOOT.bin is untouched");
+}
+
 /* A client without the CRC registers (old ZZFwUpdate) is served as before:
  * nothing is checked and every command runs. */
 static void test_no_crc_behaves_as_before(void) {
@@ -700,6 +731,7 @@ int main(void) {
     test_chunk_crc_mismatch_then_resend();
     test_close_crc_mismatch_discards();
     test_running_crc_counts_appended_bytes_only();
+    test_short_write_fails_the_file_crc();
     test_no_crc_behaves_as_before();
     test_armed_crc_is_consumed_by_one_command();
     test_staged_job_keeps_its_own_crc();

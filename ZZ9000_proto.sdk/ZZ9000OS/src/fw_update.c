@@ -456,6 +456,12 @@ static uint16_t write_chunk(const void *buf, uint32_t len, int has_crc,
 
     UINT n_written = 0;
     FRESULT fr = f_write(&fwup_file, buf, len, &n_written);
+    /* A failed write can still have appended part of the chunk (a full
+     * card). Count what reached the file, so a CLOSE that carries the
+     * client's whole-file CRC cannot pass over that partial chunk. */
+    fwup_bytes_written += n_written;
+    fwup_running_crc = (uint32_t)crc32(fwup_running_crc, (const Bytef *)buf,
+                                       (uInt)n_written);
     if (fr != FR_OK || n_written != len) {
         printf("[FWUP] WRITE(%lu) failed: fr=%d n=%u\n",
                (unsigned long)len, (int)fr, n_written);
@@ -464,9 +470,6 @@ static uint16_t write_chunk(const void *buf, uint32_t len, int has_crc,
         return FWUP_ERR_WRITE;
     }
 
-    fwup_bytes_written += len;
-    fwup_running_crc = (uint32_t)crc32(fwup_running_crc, (const Bytef *)buf,
-                                       (uInt)len);
     return FWUP_OK;
 }
 
