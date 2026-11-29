@@ -470,9 +470,9 @@ int video_set_videocap_vsync(uint32_t setting)
 
 	vs.scandoubler_mode_adjust = setting == 2U ? 2 : 0;
 	vs.card_feature_enabled[CARD_FEATURE_NONSTANDARD_VSYNC] = setting;
-	/* The ISR's mode predicate does not otherwise see this flag, so a
-	 * stable 15 kHz picture would keep the previous cadence. */
-	vs.videocap_ns_vsync_applied = -1;
+	/* isr_video() compares this flag with the value it last applied, so a
+	 * new value restarts a stable 15 kHz picture and a repeated one, which
+	 * the RTG driver writes twice when it loads, leaves it alone. */
 	vs.videocap_output_profile_requested = ZZ_VIDEOCAP_OUTPUT_FULL_60;
 	return 1;
 }

@@ -448,6 +448,21 @@ int main(void)
 	assert(dma_starts == 0);
 	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
 
+	/* The RTG driver writes the vsync setting when it loads. The value
+	 * already in effect leaves a stable picture alone; a new one restarts
+	 * it. */
+	assert(vs.card_feature_enabled[CARD_FEATURE_NONSTANDARD_VSYNC] == 0);
+	assert(video_set_videocap_vsync(0));
+	clear_measurements();
+	geometry_native_vblank();
+	assert(dma_starts == 0);
+	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
+	assert(video_set_videocap_vsync(1));
+	geometry_native_vblank();
+	assert(capture_framebuffer[capture_scanout_word] == 0U);
+	assert(video_set_videocap_vsync(0));
+	geometry_native_vblank();
+
 	clear_measurements();
 	videocap_zstate = 0;
 
