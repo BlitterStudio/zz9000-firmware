@@ -49,6 +49,31 @@ static int check_all_mode_clock_metadata(void)
 	return ok;
 }
 
+static int check_all_mode_pll_ranges(void)
+{
+	int i;
+	int ok = 1;
+
+	for (i = 0; i < ZZVMODE_NUM; i++) {
+		const struct zz_video_mode *mode = &preset_video_modes[i];
+		double pfd_mhz = PLL_INPUT_MHZ / mode->div;
+		double vco_mhz = pfd_mhz * mode->mul;
+		int in_range = pfd_mhz >= PLL_PFD_MIN_MHZ &&
+			pfd_mhz <= PLL_PFD_MAX_MHZ &&
+			vco_mhz >= PLL_VCO_MIN_MHZ && vco_mhz <= PLL_VCO_MAX_MHZ;
+
+		if (!in_range) {
+			fprintf(stderr,
+				"mode %d %dx%d PLL tuple %d/%d/%d (PFD %.2f MHz, VCO %.1f MHz) is outside the PLL range\n",
+				i, mode->hres, mode->vres, mode->mul, mode->div,
+				mode->div2, pfd_mhz, vco_mhz);
+			ok = 0;
+		}
+	}
+
+	return ok;
+}
+
 static int check_mode(const char *name, enum zz_video_modes index,
 			      double expected_refresh_hz)
 {
@@ -192,6 +217,7 @@ int main(void)
 	int ok = 1;
 
 	ok &= check_all_mode_clock_metadata();
+	ok &= check_all_mode_pll_ranges();
 	ok &= check_custom_clock(ZZ_CUSTOM_MIN_CLOCK_HZ);
 	ok &= check_custom_clock(64123456U);
 	ok &= check_custom_clock(ZZ_CUSTOM_MAX_CLOCK_HZ);
