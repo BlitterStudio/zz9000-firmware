@@ -449,6 +449,64 @@ static void test_scanout_format(void)
 	reg7_value = 0;
 }
 
+static void test_rtg_handoff_and_sprite_requests(void)
+{
+	const uint32_t vblank = 1U << 21;
+	const uint32_t offscreen_xy = (2000U << 16) | 2000U;
+	const uint32_t host_pan = 0x00800000U;
+	const uint32_t host_width = 832U;
+	const uint32_t page_size = host_width * 600U;
+	uint8_t *page = (uint8_t *)capture_framebuffer + host_pan;
+
+	/* Model SetSwitch(TRUE) immediately followed by SetGC, before an
+	 * IRQ has seen the capture-off bit. Do not send another pan. */
+	vs.host_pan_offset = host_pan;
+	vs.host_pan_width = host_width;
+	memset(page, 0x6c, page_size);
+	videocap_zstate = vblank | (1U << 23);
+	geometry_native_vblank();
+	assert(vs.videocap_enabled_old && vs.framebuffer_pan_offset != host_pan);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == offscreen_xy);
+	videocap_zstate = vblank;
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	assert(dma_buffer_address ==
+	       (UINTPTR)((uint32_t)(uintptr_t)vs.framebuffer + host_pan));
+	assert(dma_setup.HoriSizeInput == 800U && dma_setup.Stride == host_width &&
+	       dma_setup.VertSizeInput == 600U);
+
+	/* Enable and position can arrive before the same sprite service IRQ. */
+	vs.sprite_x_offset = 0;
+	vs.sprite_y_offset = 0;
+	hw_sprite_show(1);
+	vs.sprite_x_base = 42;
+	vs.sprite_y_base = 24;
+	update_hw_sprite_pos();
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((25U << 16) | 45U));
+
+	/* The latest visibility request wins in either order. Hiding must
+	 * not discard a position, or later showing again needs a new move. */
+	hw_sprite_show(1);
+	hw_sprite_show(0);
+	vs.sprite_x_base = 50;
+	vs.sprite_y_base = 30;
+	update_hw_sprite_pos();
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == offscreen_xy);
+	vs.sprite_x_base = 60;
+	vs.sprite_y_base = 35;
+	update_hw_sprite_pos();
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == offscreen_xy);
+
+	hw_sprite_show(0);
+	hw_sprite_show(1);
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((36U << 16) | 63U));
+	for (uint32_t i = 0; i < page_size; ++i)
+		assert(page[i] == 0x6cU);
+}
+
 int main(void)
 {
 	/* The persisted boot override follows the viewport bit: a legacy
@@ -1228,6 +1286,7 @@ int main(void)
 	mailbox_begin_result = 0;
 
 	test_scanout_format();
+	test_rtg_handoff_and_sprite_requests();
 
 	puts("video mode switch: PASS");
 	return 0;

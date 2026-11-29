@@ -1828,9 +1828,6 @@ int main() {
 					break;
 				//case REG_ZZ_SPRITE_X:
 				case REG_ZZ_SPRITE_Y:
-					if (!video_state->sprite_showing)
-						break;
-
 					video_state->sprite_x_base = (int16_t)rect_x1;
 					video_state->sprite_y_base = (int16_t)rect_y1;
 					update_hw_sprite_pos();
