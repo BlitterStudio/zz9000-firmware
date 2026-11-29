@@ -307,9 +307,6 @@ uint16_t usb_proxy_iso_handle_queue(volatile struct ZZUSBCommand *cmd,
                    be16(&cmd->speed) == ZZUSB_SPEED_FULL ? 2U : 1U;
     config.split = (be16(&cmd->flags) & ZZUSB_FLAG_SPLIT) != 0;
     config.multi_tt = (be16(&cmd->flags) & ZZUSB_FLAG_MULTI_TT) != 0;
-    config.tt_think_time = (uint8_t)(
-        (be16(&cmd->flags) & ZZUSB_FLAG_TT_THINK_MASK) >>
-        ZZUSB_FLAG_TT_THINK_SHIFT);
     config.interval = be16(&cmd->interval);
     config.hub_address = (uint8_t)be16(&cmd->split_hub_addr);
     config.hub_port = (uint8_t)be16(&cmd->split_hub_port);

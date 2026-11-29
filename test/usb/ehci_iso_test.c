@@ -39,20 +39,23 @@ static void test_split_masks(void)
     uint8_t smask;
     uint8_t cmask;
 
-    assert(ehci_iso_split_masks(188, 1, 0, 0, 0, &smask, &cmask));
+    assert(ehci_iso_split_masks(188, 1, 0, 0, &smask, &cmask));
     assert(smask == 0x01);
     assert(cmask == 0x1c);
 
-    assert(ehci_iso_split_masks(376, 0, 0, 1, 1, &smask, &cmask));
+    assert(ehci_iso_split_masks(376, 0, 1, 1, &smask, &cmask));
     assert(smask == 0x06);
     assert(cmask == 0);
 
-    assert(ehci_iso_split_masks(1023, 1, 0, 0, 0, &smask, &cmask));
+    assert(ehci_iso_split_masks(1023, 1, 0, 0, &smask, &cmask));
     assert(smask == 0x01);
     assert(cmask == 0xfc);
 
-    assert(!ehci_iso_split_masks(1024, 0, 0, 0, 0, &smask, &cmask));
-    assert(!ehci_iso_split_masks(1, 1, 4, 0, 0, &smask, &cmask));
+    assert(ehci_iso_split_masks(188, 1, 1, 1, &smask, &cmask));
+    assert(smask == 0x02);
+    assert(cmask == 0x38);
+
+    assert(!ehci_iso_split_masks(1024, 0, 0, 0, &smask, &cmask));
 }
 
 static void test_itd_builder(void)

@@ -77,7 +77,6 @@ struct ehci_iso_config {
     uint8_t speed;
     uint8_t split;
     uint8_t multi_tt;
-    uint8_t tt_think_time;
     uint16_t interval;
     uint8_t hub_address;
     uint8_t hub_port;
@@ -142,14 +141,13 @@ static inline uint16_t ehci_iso_itd_actual(uint32_t transaction,
 }
 
 static inline int ehci_iso_split_masks(uint16_t length, int direction_in,
-                                       unsigned think_time, int multi_tt,
-                                       unsigned seed, uint8_t *smask,
-                                       uint8_t *cmask)
+                                       int multi_tt, unsigned seed,
+                                       uint8_t *smask, uint8_t *cmask)
 {
     unsigned transactions;
-    unsigned start = (multi_tt && think_time < 3U) ? (seed & 1U) : 0U;
+    unsigned start = multi_tt ? (seed & 1U) : 0U;
 
-    if (!smask || !cmask || length > 1023U || think_time > 3U)
+    if (!smask || !cmask || length > 1023U)
         return 0;
     transactions = (length + 187U) / 188U;
     if (transactions == 0)
@@ -165,15 +163,18 @@ static inline int ehci_iso_split_masks(uint16_t length, int direction_in,
         return 1;
     }
 
+    /*
+     * The complete-splits start two microframes after the start-split
+     * (EHCI 1.0 section 4.12.3). The hub's TT think time does not move
+     * them.
+     */
     *smask = (uint8_t)(1U << start);
-    start += 2U + think_time;
-    if (start > 5U)
-        return 0;
+    start += 2U;
     transactions += 2U;
     if (transactions > 8U - start)
         transactions = 8U - start;
     *cmask = (uint8_t)(((1U << transactions) - 1U) << start);
-    return transactions >= 3U;
+    return 1;
 }
 
 static inline int ehci_iso_build_itd(struct ehci_iso_itd *itd,

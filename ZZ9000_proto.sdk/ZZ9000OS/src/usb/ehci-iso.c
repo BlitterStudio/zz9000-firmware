@@ -254,7 +254,7 @@ int ehci_iso_schedule(struct ehci_iso_transfer *transfer,
         if (config->split) {
             if (!ehci_iso_split_masks(
                     packet->requested, config->direction_in,
-                    config->tt_think_time, config->multi_tt,
+                    config->multi_tt,
                     config->endpoint + config->hub_port,
                     &smask, &cmask))
                 goto fail;
@@ -288,7 +288,7 @@ int ehci_iso_schedule(struct ehci_iso_transfer *transfer,
             uint8_t smask = 0;
             uint8_t cmask = 0;
             ehci_iso_split_masks(packet->requested, config->direction_in,
-                                 config->tt_think_time, config->multi_tt,
+                                 config->multi_tt,
                                  config->endpoint + config->hub_port,
                                  &smask, &cmask);
             built = ehci_iso_build_sitd(&descriptor->sitd, config,

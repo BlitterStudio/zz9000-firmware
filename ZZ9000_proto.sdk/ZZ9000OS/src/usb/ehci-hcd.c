@@ -1764,7 +1764,7 @@ static struct int_queue *_ehci_create_int_queue(struct usb_device *dev,
 
 	if (!ehci_periodic_build_plan(
 		    dev->speed, (unsigned)interval, split,
-		    dev->tt_think_time, dev->tt_multi, slot_seed, &plan))
+		    dev->tt_multi, slot_seed, &plan))
 		return NULL;
 	if (ehci_recovery_required)
 		return NULL;
