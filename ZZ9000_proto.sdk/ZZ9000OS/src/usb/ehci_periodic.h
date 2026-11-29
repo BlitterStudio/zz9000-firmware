@@ -108,7 +108,7 @@ static inline void ehci_periodic_prepare_bandwidth_plan(
 
 static inline int ehci_periodic_build_plan(
     unsigned speed, unsigned interval, int split,
-    unsigned think_time, int multi_tt, unsigned slot_seed,
+    int multi_tt, unsigned slot_seed,
     struct ehci_periodic_plan *plan)
 {
     uint32_t microframes;
@@ -154,16 +154,15 @@ static inline int ehci_periodic_build_plan(
         plan->start_mask = 0x01U;
         return 1;
     }
-    if (think_time > 3U)
-        return 0;
-
-    if (multi_tt && think_time < 3U)
+    /*
+     * The complete-splits follow the start-split by two microframes
+     * (EHCI 1.0 section 4.12.2). The hub's TT think time does not move
+     * them.
+     */
+    if (multi_tt)
         start = (uint8_t)(slot_seed & 1U);
     plan->start_mask = (uint8_t)(1U << start);
-    start = (uint8_t)(start + 2U + think_time);
-    if (start > 5U)
-        return 0;
-    plan->complete_mask = (uint8_t)(0x07U << start);
+    plan->complete_mask = (uint8_t)(0x07U << (start + 2U));
     return 1;
 }
 

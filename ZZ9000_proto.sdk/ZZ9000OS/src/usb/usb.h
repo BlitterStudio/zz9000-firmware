@@ -150,7 +150,6 @@ struct usb_device {
 	int portnr;			/* Port number, 1=first */
 	/* parent hub, or NULL if this is the root hub */
 	struct usb_device *parent;
-	unsigned char tt_think_time;
 	unsigned char tt_multi;
 	struct usb_device *children[USB_MAXCHILDREN];
 	void *controller;		/* hardware controller private data */

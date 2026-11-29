@@ -11,21 +11,21 @@ static void test_high_speed_cadence(void)
     struct ehci_periodic_plan plan;
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 1, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     assert(plan.interval_microframes == 1);
     assert(plan.frame_interval == 1);
     assert(plan.start_mask == 0xff);
     assert(plan.complete_mask == 0);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 4, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     assert(plan.interval_microframes == 4);
     assert(!ehci_periodic_use_software_poll(
         EHCI_PERIODIC_SPEED_HIGH, &plan));
     assert(plan.start_mask == 0x11);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 32768, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     assert(plan.interval_microframes == 32768);
     assert(plan.frame_interval == 4096);
     assert(ehci_periodic_hardware_frame_interval(&plan) == 1024);
@@ -38,7 +38,7 @@ static void test_high_speed_cadence(void)
     assert(!ehci_periodic_use_software_poll(
         EHCI_PERIODIC_SPEED_FULL, &plan));
     assert(!ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 3, 0,
-                                     0, 0, 0, &plan));
+                                     0, 0, &plan));
 
     plan.frame_interval = 1024;
     plan.frame_phase = 1023;
@@ -51,7 +51,7 @@ static void test_software_poll_reserves_every_frame(void)
     struct ehci_periodic_plan plan;
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 16, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     assert(plan.frame_interval == 2);
     ehci_periodic_prepare_bandwidth_plan(
         EHCI_PERIODIC_SPEED_HIGH, &plan);
@@ -61,13 +61,13 @@ static void test_software_poll_reserves_every_frame(void)
     assert(ehci_periodic_frame_due(&plan, 1));
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 8192, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     ehci_periodic_prepare_bandwidth_plan(
         EHCI_PERIODIC_SPEED_HIGH, &plan);
     assert(plan.frame_interval == 1);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 8, 0,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     ehci_periodic_prepare_bandwidth_plan(
         EHCI_PERIODIC_SPEED_HIGH, &plan);
     assert(plan.frame_interval == 1);
@@ -89,27 +89,26 @@ static void test_split_masks(void)
     struct ehci_periodic_plan plan;
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_FULL, 8, 1,
-                                    0, 0, 0, &plan));
+                                    0, 0, &plan));
     assert(plan.interval_microframes == 64);
     assert(plan.frame_interval == 8);
     assert(plan.start_mask == 0x01);
     assert(plan.complete_mask == 0x1c);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_LOW, 10, 1,
-                                    2, 1, 3, &plan));
+                                    1, 3, &plan));
     assert(plan.interval_microframes == 64);
     assert(plan.frame_interval == 8);
     assert(ehci_periodic_frame_due(&plan, 8));
     assert(!ehci_periodic_frame_due(&plan, 10));
     assert(plan.start_mask == 0x02);
-    assert(plan.complete_mask == 0xe0);
+    assert(plan.complete_mask == 0x38);
 
+    /* A single-TT hub starts every endpoint in microframe 0. */
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_FULL, 1, 1,
-                                    3, 1, 1, &plan));
+                                    0, 1, &plan));
     assert(plan.start_mask == 0x01);
-    assert(plan.complete_mask == 0xe0);
-    assert(!ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_FULL, 1, 1,
-                                     4, 0, 0, &plan));
+    assert(plan.complete_mask == 0x1c);
 }
 
 static void test_transient_buffer_retirement(void)

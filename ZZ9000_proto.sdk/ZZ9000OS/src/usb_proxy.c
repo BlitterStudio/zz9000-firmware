@@ -778,14 +778,10 @@ static uint16_t handle_periodic_arm(volatile struct ZZUSBCommand *cmd,
 
     prep_dev(&dev, key.address, speed_usb, key.max_packet, key.endpoint,
              split_hub_ptr, split_hub_addr, split_hub_port);
-    dev.tt_think_time =
-        (uint8_t)((flags & ZZUSB_FLAG_TT_THINK_MASK) >>
-                  ZZUSB_FLAG_TT_THINK_SHIFT);
     dev.tt_multi = (flags & ZZUSB_FLAG_MULTI_TT) != 0;
     if (!ehci_periodic_build_plan(
             dev.speed, key.interval, split_hub_ptr != NULL,
-            dev.tt_think_time, dev.tt_multi,
-            key.endpoint + key.hub_port, &plan))
+            dev.tt_multi, key.endpoint + key.hub_port, &plan))
         return ZZUSB_STATUS_BADPARAM;
 
     endpoint = &periodic_endpoints[free_index];

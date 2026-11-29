@@ -132,6 +132,11 @@ through `127`; high-speed split requests are invalid. For v2 requests without
 the split flag, the split fields, multi-TT flag, and TT think-time bits must be
 zero. `ZZUSB_FLAG_BULK_IN_POLL` (`0x0008`) is valid only for bulk IN.
 
+A split request with the multi-TT flag places its start-split in microframe 0
+or 1, chosen from the endpoint number and hub port; without the flag it uses
+microframe 0. The complete-splits begin two microframes after the start-split.
+The TT think-time bits are accepted and do not change this schedule.
+
 Control transfers require endpoint zero, a packet size through `64`, matching
 setup `wLength`, and matching setup direction. Periodic requests use interrupt
 transfer type, a nonzero interval, and a payload through `1024` bytes. The v2
