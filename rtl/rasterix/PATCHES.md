@@ -287,6 +287,20 @@ reordering, seeds 1-4).
   the remaining hits (`sfifo.v`, `skidbuffer.v`) are `initial`-block
   initializers of registers whose clocked writes are nonblocking.
 
+## Mip level selection rounds near OpenGL
+
+- File: `RasterIX/LodCalculator.v`
+- Hazard: upstream measures the screen-space texel step in whole texels and
+  maps a step of one texel to level 1, so every mipmapped texture is sampled
+  one level too coarse. Text drawn 1:1 came from its half-size level.
+- Change: the step keeps half a texel, the larger of the two axes is used
+  instead of their OR, and log2 rounds at 1.5 * 2^k (OpenGL: sqrt(2) * 2^k).
+  A step of one texel selects level 0, 1.5 texels level 1, 3 texels level 2.
+  The wider compare left the 100 MHz domain at 0.080 ns setup slack, so the
+  step is registered before the level is chosen. Valid, user data and the
+  enable pass through the same register: the module is two cycles deep
+  instead of one, and the handshake-driven TMU pipeline sees nothing else.
+
 ## Coalescer simulation assertions
 
 - Files: `RasterIX/CoalesceAddrGen.v`, `RasterIX/CoalesceFiFo.v`

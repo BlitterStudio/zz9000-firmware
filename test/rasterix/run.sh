@@ -17,6 +17,7 @@ REVISION=${RASTERIX_REVISION:-9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0}
 docker run --rm \
     -e RASTERIX_PROFILE="$PROFILE" \
     -e RASTERIX_REVISION="$REVISION" \
+    -e RASTERIX_BACKEND="${RASTERIX_BACKEND:-gl}" \
     -e RASTERIX_EXPERIMENT="${RASTERIX_EXPERIMENT:-}" \
     -v "$ROOT_DOCKER:/src:ro" \
     -v "$OUTPUT_DOCKER:/out" \
@@ -41,6 +42,7 @@ git -C "$work" reset --hard --quiet "$RASTERIX_REVISION"
 git -C "$work" submodule foreach --recursive "git reset --hard --quiet"
 git -C "$work" submodule update --init --recursive --quiet
 revision=$(git -C "$work" rev-parse --short HEAD)
+band_dispatch=OFF
 
 if test "$RASTERIX_REVISION" = 9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0; then
     # The production RTL source is the vendored dependency closure. Refuse to
@@ -50,13 +52,19 @@ if test "$RASTERIX_REVISION" = 9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0; then
         while IFS= read -r -d "" source; do
             relative=${source#"/src/rtl/rasterix/$part/"}
             target="$work/rtl/$part/$relative"
-            test -f "$target"
             case "$part/$relative" in
-                Float/rtl/float/FloatToInt.v|RasterIX/TexEnv.v|RasterIX/TextureReader.v|RasterIX/TextureReaderController.v|RasterIX/TextureReaderContext.v|RasterIX/TextureCacheDirectMapped.v|RasterIX/TextureCacheDirectMappedController.v|RasterIX/TextureCacheDirectMappedContext.v|RasterIX/RasterIXCoreIF.v|RasterIX/InternalFramebufferCommandHandler.v|RasterIX/CommandParser.v|RasterIX/RasterIXCoreEF.v|RasterIX/StreamConcatFifo.v|RasterIX/ColorBlender.v|RasterIX/CoalesceAddrGen.v|RasterIX/CoalesceFiFo.v|RasterIX/Coalescer.v|RasterIX/FramebufferAdapter.v|RasterIX/FramebufferPacker.v|RasterIX/FramebufferWriterClear.v|RasterIX/PerFragmentPipeline.v|RasterIX/RasterIXRenderCore.v|RasterIX/StencilOp.v|RasterIX/StreamFramebuffer.v)
+                RasterIX/XACPCommandReadCredit.v)
+                    # ZZ9000 file with no upstream counterpart (PATCHES.md).
+                    continue
+                    ;;
+                Float/rtl/float/FloatToInt.v|RasterIX/TexEnv.v|RasterIX/TextureReader.v|RasterIX/TextureReaderController.v|RasterIX/TextureReaderContext.v|RasterIX/TextureCacheDirectMapped.v|RasterIX/TextureCacheDirectMappedController.v|RasterIX/TextureCacheDirectMappedContext.v|RasterIX/RasterIXCoreIF.v|RasterIX/InternalFramebufferCommandHandler.v|RasterIX/CommandParser.v|RasterIX/RasterIXCoreEF.v|RasterIX/RasterIX_EF.v|RasterIX/LodCalculator.v|RasterIX/StreamConcatFifo.v|RasterIX/ColorBlender.v|RasterIX/CoalesceAddrGen.v|RasterIX/CoalesceFiFo.v|RasterIX/Coalescer.v|RasterIX/FramebufferAdapter.v|RasterIX/FramebufferPacker.v|RasterIX/FramebufferWriterClear.v|RasterIX/PerFragmentPipeline.v|RasterIX/RasterIXRenderCore.v|RasterIX/StencilOp.v|RasterIX/StreamFramebuffer.v)
                     continue
                     ;;
             esac
-            cmp -s "$source" "$target"
+            if ! cmp -s "$source" "$target"; then
+                echo "vendored rtl/rasterix/$part/$relative differs from upstream $RASTERIX_REVISION and is not a documented patch" >&2
+                exit 1
+            fi
         done < <(find "/src/rtl/rasterix/$part" -type f -print0)
         cp -a "/src/rtl/rasterix/$part/." "$work/rtl/$part/"
     done
@@ -64,6 +72,11 @@ if test "${RASTERIX_EXPERIMENT:-}" = e1; then
     python3 /src/test/rasterix/patch_crossbar.py "$work/rtl/RasterIX/AxisToAxiCrossbar.v"
 fi
 
+    python3 /src/test/rasterix/patch_dispatch.py "$work"
+    band_dispatch=ON
+elif test "$RASTERIX_PROFILE" = zz9000 || test "$RASTERIX_BACKEND" = verify; then
+    echo "ZZ9000 IF band dispatch and full-frame verification require the pinned RasterIX revision" >&2
+    exit 2
 fi
 
 
@@ -85,6 +98,9 @@ upstream-verilator)
     exit 2
     ;;
 esac
+if test "$band_dispatch" = ON; then
+    threaded=true
+fi
 
 build_one() {
     tmu=$1
@@ -116,34 +132,41 @@ build_one() {
         -DRIX_CORE_THREADED_RASTERIZATION="$threaded" -DRIX_CORE_THREADED_RASTERIZATION_DISPLAY_LIST_SIZE="$display_list_size" \
         -DRIX_CORE_COLOR_BUFFER_LOC_0=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_1=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_2=0x01C00000 \
         -DRIX_CORE_DEPTH_BUFFER_LOC=0x01A00000 -DRIX_CORE_STENCIL_BUFFER_LOC=0x01900000 \
-        $trace_define -DCMAKE_BUILD_TYPE=Release
+        -DHARNESS_PINNED_BAND_DISPATCH="$band_dispatch" $trace_define -DCMAKE_BUILD_TYPE=Release
     cmake --build "$build" --parallel "$(nproc)"
     if test "${RASTERIX_EXPERIMENT:-}" = e3; then
         result=0
         for seed in 1 2; do
-            if ! timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-gl}" \
+            if ! timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "$RASTERIX_BACKEND" \
                     +verilator+rand+reset+2 "+verilator+seed+$seed"; then
                 result=1
             fi
         done
         return "$result"
     fi
-    timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "${RASTERIX_BACKEND:-gl}"
+    timeout --foreground 45m "$build/rasterix_harness" --tmu "$tmu" --output /out --backend "$RASTERIX_BACKEND"
 }
 
 for tmu in $tmu_list; do
     build_one "$tmu"
 done
-for ppm in /out/frames/*.ppm; do
-    python3 /src/test/rasterix/ppm_to_png.py "$ppm" "${ppm%.ppm}.png"
-    rm "$ppm"
-done
-python3 - <<"PY"
+if test "$RASTERIX_BACKEND" = gl; then
+    for tmu in $tmu_list; do
+        for ppm in /out/frames/tmu"$tmu"_*.ppm; do
+            python3 /src/test/rasterix/ppm_to_png.py "$ppm" "${ppm%.ppm}.png"
+            rm "$ppm"
+        done
+    done
+fi
+python3 - "$RASTERIX_BACKEND" $tmu_list <<"PY"
 import json
+import sys
 from pathlib import Path
 print("\nRasterIX simulation results (100 MHz):")
 print("TMU  scene             fps       command bytes  front-end x86 ms  bands  average cycles/band")
-for path in sorted(Path("/out").glob("results-tmu*.json")):
+prefix = "results" if sys.argv[1] == "gl" else f"results-{sys.argv[1]}"
+for tmu_count in sys.argv[2:]:
+    path = Path("/out") / f"{prefix}-tmu{tmu_count}.json"
     doc = json.loads(path.read_text())
     for scene in doc["scenes"]:
         tmu, name = doc["tmu_count"], scene["name"]
