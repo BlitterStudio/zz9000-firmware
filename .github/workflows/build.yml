@@ -133,7 +133,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            build-essential gcc-multilib libjpeg-dev libpng-dev
+            build-essential gcc-multilib libjpeg-dev libpng-dev zlib1g-dev
       # Pinned third-party source archives (checked by SHA-256 in the
       # build_*.sh scripts). gitlab.xiph.org and downloads.xiph.org go down
       # for hours at a time; restoring the archives keeps CI off them.

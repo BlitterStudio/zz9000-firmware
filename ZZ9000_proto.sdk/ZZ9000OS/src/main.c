@@ -505,6 +505,9 @@ uint16_t sd_boot_status = 0;
 static uint16_t fwup_status = 0;
 static uint16_t fwup_pending_cmd = 0;
 static uint32_t fwup_pending_len = 0;
+/* The CRC taken from REG_ZZ_FWUP_CRC_* when the command was written. */
+static int fwup_pending_has_crc = 0;
+static uint32_t fwup_pending_crc = 0;
 static volatile int fwup_pending = 0;
 /* The pending command's bytes are already copied out of the shared
  * buffer, which may hold another client's data by the next pass. */
@@ -649,6 +652,8 @@ static void reset_storage_request_state() {
 	fwup_staged = 0;
 	fwup_pending_cmd = 0;
 	fwup_pending_len = 0;
+	fwup_pending_has_crc = 0;
+	fwup_pending_crc = 0;
 }
 
 static void init_storage_services() {
@@ -1595,7 +1600,8 @@ int main() {
 			if (!fwup_staged) {
 				fw_update_stage(fwup_pending_cmd,
 				                (const void *)USB_BLOCK_STORAGE_ADDRESS,
-				                fwup_pending_len);
+				                fwup_pending_len,
+				                fwup_pending_has_crc, fwup_pending_crc);
 				fwup_staged = 1;
 			}
 			if (sdk_mailbox_enqueue_internal(TASKQ_OP_FWUP, 0, 0)) {
@@ -2392,12 +2398,21 @@ int main() {
 					fwup_pending_len = zdata & 0xFFFF;
 					break;
 				}
+				case REG_ZZ_FWUP_CRC_HI:
+					fw_update_crc_write_hi((uint16_t)zdata);
+					break;
+				case REG_ZZ_FWUP_CRC_LO:
+					fw_update_crc_write_lo((uint16_t)zdata);
+					break;
 				case REG_ZZ_FWUP_CMD: {
 					/* CMD register write triggers the operation. We
 					 * defer the actual FatFs call to the main loop so
 					 * the Zorro request can be ack'd promptly; the
 					 * driver polls REG_ZZ_FWUP_STATUS for completion. */
 					fwup_pending_cmd = zdata & 0xFFFF;
+					/* The CRC armed for this command goes with it and is
+					 * disarmed, so a later command never inherits it. */
+					fwup_pending_has_crc = fw_update_crc_take(&fwup_pending_crc);
 					fwup_status = FWUP_STATUS_BUSY;
 					/* A new command replaces one not yet queued. */
 					fwup_staged = 0;
@@ -2812,6 +2827,9 @@ int main() {
 					           ZZ_CONFIG_KEY_HOST_REBOOT) {
 						value = host_reboot_query(
 							&host_reboot_request, &present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_FWUP_CRC) {
+						value = fw_update_crc_query(&present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);

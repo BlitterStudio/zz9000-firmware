@@ -8,6 +8,8 @@ TARGET := $(BUILD_DIR)/fwupdate_test
 REBOOT_TARGET := $(BUILD_DIR)/host_reboot_test
 
 CPPFLAGS += -I$(MOCK_DIR) -I$(SRC_DIR)
+# fw_update.c uses zlib's crc32(), as the firmware does.
+LDLIBS := -lz
 
 SOURCES := fwupdate_test.c fatfs_mock.c $(SRC_DIR)/fw_update.c
 DEPS := fatfs_mock.h $(MOCK_DIR)/ff.h $(MOCK_DIR)/xil_cache.h $(SRC_DIR)/fw_update.h
@@ -22,7 +24,7 @@ test: $(TARGET) $(REBOOT_TARGET)
 
 $(TARGET): $(SOURCES) $(DEPS)
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SOURCES)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SOURCES) $(LDLIBS)
 
 $(REBOOT_TARGET): $(REBOOT_SOURCES) $(REBOOT_DEPS)
 	@mkdir -p $(BUILD_DIR)

@@ -104,6 +104,9 @@ enum zz_config_key {
 	ZZ_CONFIG_KEY_VCAP_GEOMETRY_REGS = 36,
 	/* Runtime availability of guarded host reboot, independent of CFG. */
 	ZZ_CONFIG_KEY_HOST_REBOOT = 37,
+	/* Present (value FWUP_CRC_ABI) when FWUP checks a CRC-32 armed through
+	 * REG_ZZ_FWUP_CRC_HI/LO (fw_update.h). */
+	ZZ_CONFIG_KEY_FWUP_CRC = 38,
 	ZZ_CONFIG_KEY_NUM
 };
 
