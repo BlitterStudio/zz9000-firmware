@@ -305,7 +305,7 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
             uint16_t start = data->user[0];
             uint16_t count = data->user[1];
             uint8_t secondary = data->u8_user[0];
-            uint16_t op = secondary ? 19 : 3;
+            uint16_t op = secondary ? MNTVF_OP_PALETTE_HI : MNTVF_OP_PALETTE;
 
             if (count > 256) count = 256;
 

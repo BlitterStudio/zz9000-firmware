@@ -408,11 +408,16 @@ int main(void)
 		capture_framebuffer[rtg_first] = 0xa5a5a5a5U;
 		capture_framebuffer[rtg_end - 1U] = 0xa5a5a5a5U;
 		capture_framebuffer[rtg_end] = 0xa5a5a5a5U;
+		formatter_ops[MNTVF_OP_PALETTE] = 0x00aaaaaaU;
+		formatter_ops[MNTVF_OP_PALETTE_HI] = 0x00aaaaaaU;
 		vs.videocap_enabled_old = 0;
 		video_reset();
 		assert(capture_framebuffer[rtg_first] == 0U);
 		assert(capture_framebuffer[rtg_end - 1U] == 0U);
 		assert(capture_framebuffer[rtg_end] == 0xa5a5a5a5U);
+		/* An 8-bit screen shows that frame as palette entry 0. */
+		assert(formatter_ops[MNTVF_OP_PALETTE] == 0U);
+		assert(formatter_ops[MNTVF_OP_PALETTE_HI] == 0U);
 	}
 	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
 
@@ -442,6 +447,21 @@ int main(void)
 	isr_video(NULL);
 	assert(dma_starts == 0);
 	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
+
+	/* The RTG driver writes the vsync setting when it loads. The value
+	 * already in effect leaves a stable picture alone; a new one restarts
+	 * it. */
+	assert(vs.card_feature_enabled[CARD_FEATURE_NONSTANDARD_VSYNC] == 0);
+	assert(video_set_videocap_vsync(0));
+	clear_measurements();
+	geometry_native_vblank();
+	assert(dma_starts == 0);
+	assert(capture_framebuffer[capture_scanout_word] == 0xa5a5a5a5U);
+	assert(video_set_videocap_vsync(1));
+	geometry_native_vblank();
+	assert(capture_framebuffer[capture_scanout_word] == 0U);
+	assert(video_set_videocap_vsync(0));
+	geometry_native_vblank();
 
 	clear_measurements();
 	videocap_zstate = 0;

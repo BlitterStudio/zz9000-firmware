@@ -272,8 +272,14 @@ void video_reset() {
 	 * frame it was scanning. Host-visible memory is dropped on reset. */
 	if (vs.videocap_enabled_old)
 		videocap_area_clear();
-	else
+	else {
 		vdma_scanout_clear();
+		/* An 8-bit screen shows the cleared frame in the colour of
+		 * palette entry 0, which is the Workbench background. The host
+		 * loads its palette again when it opens a screen. */
+		video_formatter_write(0, MNTVF_OP_PALETTE);
+		video_formatter_write(0, MNTVF_OP_PALETTE_HI);
+	}
 
 	vs.videocap_enabled_old = 0;
 	vs.videocap_backing_address = 0;
@@ -464,9 +470,9 @@ int video_set_videocap_vsync(uint32_t setting)
 
 	vs.scandoubler_mode_adjust = setting == 2U ? 2 : 0;
 	vs.card_feature_enabled[CARD_FEATURE_NONSTANDARD_VSYNC] = setting;
-	/* The ISR's mode predicate does not otherwise see this flag, so a
-	 * stable 15 kHz picture would keep the previous cadence. */
-	vs.videocap_ns_vsync_applied = -1;
+	/* isr_video() compares this flag with the value it last applied, so a
+	 * new value restarts a stable 15 kHz picture and a repeated one, which
+	 * the RTG driver writes twice when it loads, leaves it alone. */
 	vs.videocap_output_profile_requested = ZZ_VIDEOCAP_OUTPUT_FULL_60;
 	return 1;
 }
