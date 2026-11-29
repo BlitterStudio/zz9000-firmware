@@ -644,6 +644,20 @@ played underruns in the ring header (`AAR_AUDIO_RING_UNDERRUNS`, a
 little-endian word beside `read_frame`), where the app and the client read
 them; on the AHI route the client consumes the ring and the word stays 0.
 
+**Audio routes.** `aar_audio_open` grants the requested stereo S16LE rate
+at 22,050, 44,100 or 48,000 Hz on either route. Other rates or channel
+counts return `AAR_E_INVAL`. Each app can have one stream open. The card
+route allows up to two AAR streams across all apps. The ZZ9000AX fabric
+plays at 48,000 Hz. A 22,050 or 44,100 Hz stream needs one of the fabric's
+two converter slots, shared with other fabric producers, and gets
+`AAR_E_BUSY` when both are in use. A 48,000 Hz stream bypasses conversion
+and can open if a card stream slot is free.
+
+On the `AUDIO=AHI` route, the runtime names the ring and its rate in
+`AUDIO_OPEN`. The launcher echoes that rate and sends it to `ahi.device`
+as the source frequency. AHI resamples to the selected unit's output rate
+as needed.
+
 **Amiga services.** File mutations, volume queries, file comments, wall
 time, locale, environment and clipboard calls use the same parked request
 path as file reads. The launcher applies its configured root and access
@@ -958,11 +972,12 @@ blocks of a claim are:
 | pair | 16 KiB | `CLAIM` | `RELEASE` |
 | service | 48 KiB: 1 KiB scratch, 2 KiB palette (shadow and stage), 4 KiB console input, 8 KiB log, 32 KiB console output ring | first scratch, palette, console or log use | `RELEASE` |
 | data | 8 KiB steps up to 256 KiB | first file read or write | `RELEASE` (a growth replaces it, but not while a request still names it, below) |
-| audio ring | `0x80 + frames * 4` bytes, rounded to 8 KiB | `AAR_OP_AUDIO_OPEN` | the audio close, once it is answered, and exit on the card route. On the AHI route the client maps the ring, so a close that was not posted, not answered or answered with an error, an exit without a close and a quarantined claim keep it until `RELEASE` |
+| audio ring | 40 KiB at 22,050 Hz (8,192 frames); 72 KiB at 44,100 or 48,000 Hz (16,384 frames). Each is `0x80 + frames * 4` bytes rounded to 8 KiB. | `aar_audio_open` | the audio close, once it is answered, and exit on the card route. On the AHI route the client maps the ring, so a close that was not posted, not answered or answered with an error, an exit without a close and a quarantined claim keep it until `RELEASE` |
 | load buffer | 72 KiB: 64 KiB staging, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, or at the end of the claim |
 
 A spin app with no services costs 16 KiB. A console app costs 64 KiB. A game
-that reads files costs up to 320 KiB plus its audio ring. A claim holds at
+that reads files costs up to 320 KiB before audio, or up to 360 KiB with a
+22,050 Hz ring and 392 KiB with a 44,100 or 48,000 Hz ring. A claim holds at
 most five blocks of the surface allocator on top of the app's own 64
 (`SURFACE_ALLOCATOR_MAX_BLOCKS` is 4096, 32 KiB of BSS, shared with every P96
 bitmap and SDK buffer).

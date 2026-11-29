@@ -431,6 +431,12 @@ static void test_service_and_blocks(void)
                                   AAR_AUDIO_RING_HDR_BYTES + 8192U * 4U, &a) == AAR_OK);
     CHECK(a.bytes == ZZAPP_XPORT_AUDIO_BYTES(8192U) && a.bytes == 0xA000U);
     CHECK(zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_AUDIO, 1U, &a) == AAR_E_BUSY);
+    CHECK(zzapp_xport_block_free(rec, ZZAPP_XPORT_BLOCK_AUDIO) == AAR_OK);
+    CHECK(zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_AUDIO,
+                                  AAR_AUDIO_RING_HDR_BYTES + 16384U * 4U, &a) == AAR_OK);
+    CHECK(a.bytes == ZZAPP_XPORT_AUDIO_BYTES(16384U) && a.bytes == 0x12000U);
+    CHECK(zzapp_xport_shared_used(rec) == 0x10000U + ZZAPP_XPORT_DATA_MAX + a.bytes);
+    CHECK(word(&c, AAR_CB_SHARED_USED_LO) == 0x10000U + ZZAPP_XPORT_DATA_MAX + a.bytes);
     CHECK(zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_LOAD,
                                   ZZAPP_LOAD_BUFFER_BYTES, &b) == AAR_OK);
     CHECK(b.bytes == ZZAPP_LOAD_BUFFER_BYTES);

@@ -1661,13 +1661,10 @@ void fabric_lease_catchup(uint32_t periods)
  * producer ops and the tick above.
  */
 
-/* Conversion-bearing admission (AHI migration): the qualified budget
- * is at most two converting producers across all live slots -- the
- * pump (a bound stream below 48 kHz) plus any conversion-bearing
- * leases. A bypass acquire (48000) is always admissible on a free
- * slot; a rate-bearing acquire that would push the converting count
- * past the budget is refused like an occupied slot (EBUSY) rather
- * than granted with unqualified cycle cost. Fail closed, visibly. */
+/* At most two attached producers may require conversion. The pump and
+ * AAR producers publish their rate before going live. A direct lease
+ * declares its source rate or provides decoded PCM. A 48 kHz bypass
+ * source can attach to a free slot regardless of the converter count. */
 static uint32_t fabric_converting_count(void)
 {
 	uint32_t count = 0U;
@@ -1678,16 +1675,12 @@ static uint32_t fabric_converting_count(void)
 
 		if (s == NULL || !s->attached)
 			continue;
-		if (i == AUDIO_FABRIC_SLOT_PUMP) {
-			if (s->admission_rate != 0U &&
-			    s->admission_rate != 48000U)
-				count++;
-		} else if (s->lease.ring != NULL &&
-			   (s->lease.codec.enabled ||
-			    (s->lease.source_rate != 0U &&
-			     s->lease.source_rate != 48000U))) {
+		if ((s->admission_rate != 0U && s->admission_rate != 48000U) ||
+		    (s->lease.ring != NULL &&
+		     (s->lease.codec.enabled ||
+		      (s->lease.source_rate != 0U &&
+		       s->lease.source_rate != 48000U))))
 			count++;
-		}
 	}
 	return count;
 }

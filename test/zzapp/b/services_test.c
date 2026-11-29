@@ -548,7 +548,9 @@ static void test_audio_teardown_handoff(void)
 	EXPECT(zzapp_services_test_audio_detach_count() == 1U, "core 0 did not reclaim audio");
 	EXPECT(zzapp_services_test_audio_request() == AUDIO_REQUEST_NONE,
 	       "audio handoff still pending");
-	EXPECT(zzapp_svc_audio_open(22050U, 2U, &audio) == AAR_OK, "open after audio reclaim");
+	EXPECT(zzapp_svc_audio_open(AAR_AUDIO_RATE_48000, 2U, &audio) == AAR_OK &&
+	       audio.rate == AAR_AUDIO_RATE_48000 && audio.frames == 16384U,
+	       "open at a different rate after audio reclaim");
 	EXPECT(zzapp_svc_audio_close() == AAR_OK, "close after reclaim");
 }
 
@@ -572,7 +574,7 @@ static void test_reset_preserves_audio_teardown(void)
 
 static void test_audio_write_cursor_wrap(void)
 {
-	/* The app's write cursor is 32-bit and wraps after ~54 h at 22050 Hz.
+	/* The app's 32-bit write cursor wraps independent of the ring geometry.
 	 * Produced must stay >= staged across the wrap, or the fabric producer
 	 * stalls. */
 	uint64_t staged = 0xFFFFFFFCull * 4u; /* staged up to frame 2^32 - 4 */
@@ -597,23 +599,32 @@ static void test_audio_ahi_route_names_the_ring(void)
 	zzapp_xport_buf_t ring;
 
 	world_loaded(ZZAPP_CLIENT_AUDIO_AHI);
-	EXPECT(zzapp_svc_audio_open(22050U, 2U, &audio) == AAR_OK, "ahi audio open");
+	EXPECT(zzapp_svc_audio_open(AAR_AUDIO_RATE_44100, 2U, &audio) == AAR_OK,
+	       "ahi audio open");
 	h = mock_client_last(&CL(0), AAR_OP_AUDIO_OPEN);
-	if (!h) {
-		/* The platform route was taken: no AHI request is posted. */
+	EXPECT(h != NULL, "ahi open request posted");
+	if (!h)
 		return;
-	}
 	EXPECT(h->req.arg[AAR_A_AUDIO_OPEN_ROUTE] == AAR_AUDIO_ROUTE_AHI, "ahi route");
+	EXPECT(h->req.arg[AAR_A_AUDIO_OPEN_RATE] == AAR_AUDIO_RATE_44100,
+	       "ahi request rate");
+	EXPECT(audio.rate == AAR_AUDIO_RATE_44100 && audio.frames == 16384U,
+	       "ahi audio grant");
 	/* The request names the ring the runtime allocated: its token, and the
 	 * ring's own length (header and samples), which the block rounds up. */
 	EXPECT(zzapp_xport_block_get(APP(0).rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 1 &&
 	       h->req.buf == ring.token &&
-	       h->req.buf_len == AAR_AUDIO_RING_HDR_BYTES + ZZAPP_AUDIO_FRAMES * 4U &&
-	       h->req.buf_len <= ring.bytes,
+	       h->req.buf_len == AAR_AUDIO_RING_HDR_BYTES + 16384U * 4U &&
+	       ring.bytes == ZZAPP_XPORT_AUDIO_BYTES(16384U),
 	       "request names the runtime's ring");
 	EXPECT(zzapp_svc_audio_close() == AAR_OK, "ahi audio close");
 	EXPECT(zzapp_xport_block_get(APP(0).rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 0,
 	       "ring returned at close");
+	CL(0).audio_granted_rate = AAR_AUDIO_RATE_48000;
+	EXPECT(zzapp_svc_audio_open(AAR_AUDIO_RATE_22050, 2U, &audio) == AAR_E_IO,
+	       "ahi mismatched rate echo refused");
+	EXPECT(zzapp_xport_block_get(APP(0).rec, ZZAPP_XPORT_BLOCK_AUDIO, &ring) == 0,
+	       "ring returned after mismatched echo");
 }
 
 /* The audio ring of a record: the transport's AUDIO block (the app's own
@@ -664,12 +675,16 @@ static void test_per_app_file_console_and_audio_state(void)
 	svc_select(0U);
 	EXPECT(zzapp_svc_audio_open(22050U, 2U, &first) == AAR_OK, "first app audio open");
 	svc_select(1U);
-	EXPECT(zzapp_svc_audio_open(22050U, 2U, &second) == AAR_OK &&
+	EXPECT(zzapp_svc_audio_open(AAR_AUDIO_RATE_44100, 2U, &second) == AAR_OK &&
+	       first.rate == AAR_AUDIO_RATE_22050 && first.frames == 8192U &&
+	       second.rate == AAR_AUDIO_RATE_44100 && second.frames == 16384U &&
 	       audio_ring_ptr(APP(0).rec) != NULL && audio_ring_ptr(APP(1).rec) != NULL &&
 	       audio_ring_ptr(APP(0).rec) != audio_ring_ptr(APP(1).rec), "per-app audio state");
 	svc_select(0U);
 	EXPECT(zzapp_svc_audio_close() == AAR_OK, "first app audio close");
 	svc_select(1U);
+	EXPECT(audio_ring_ptr(APP(0).rec) == NULL && audio_ring_ptr(APP(1).rec) != NULL,
+	       "first close leaves the second app's audio ring");
 	EXPECT(zzapp_svc_audio_close() == AAR_OK, "second app audio close");
 }
 

@@ -373,6 +373,31 @@ static void scenario_rate_admission(void)
 		grant.generation);
 	(void)audio_fabric_ring_release(AUDIO_FABRIC_SLOT_MAILBOX,
 		conv.generation);
+
+	/* A generic, frozen producer in a lease slot declares its rate
+	 * before go-live, just like the AAR card route. Its converter
+	 * counts even though it has no SDK lease or source snapshot yet. */
+	fabric_reset_state();
+	model_init(&g_model_b, 44100U, 2U, SDK_AUDIO_SAMPLE_FORMAT_S16LE);
+	fabric_pump_start();
+	check(audio_fabric_conversion_admissible(22050U),
+	      "rate admission: first app converter admissible", "");
+	check(audio_fabric_producer_attach(AUDIO_FABRIC_SLOT_RESERVED, &g_ops_c),
+	      "rate admission: first app producer attached", "");
+	audio_fabric_producer_rate_set(AUDIO_FABRIC_SLOT_RESERVED, 22050U);
+	check(!audio_fabric_conversion_admissible(22050U) &&
+	      !audio_fabric_conversion_admissible(44100U),
+	      "rate admission: another app converter refused", "");
+	check(audio_fabric_conversion_admissible(48000U),
+	      "rate admission: app bypass admissible with both converters busy", "");
+	check(audio_fabric_producer_attach(AUDIO_FABRIC_SLOT_MAILBOX, &g_ops_c),
+	      "rate admission: bypass producer attached", "");
+	audio_fabric_producer_rate_set(AUDIO_FABRIC_SLOT_MAILBOX, 48000U);
+	audio_fabric_producer_detach(AUDIO_FABRIC_SLOT_RESERVED);
+	check(audio_fabric_conversion_admissible(44100U),
+	      "rate admission: detaching app converter reopens budget", "");
+	audio_fabric_producer_detach(AUDIO_FABRIC_SLOT_MAILBOX);
+	audio_fabric_producer_detach(AUDIO_FABRIC_SLOT_PUMP);
 }
 
 /* ---- B2. rate-lease conversion parity (AHI migration) ---- */
