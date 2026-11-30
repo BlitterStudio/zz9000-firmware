@@ -173,6 +173,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends verilator
           bash test/video/run_videocap_clock_verilator.sh
           bash test/video/run_videocap_verilator_sim.sh
+          bash test/video/run_videocap_recovery_verilator.sh
           bash test/video/run_formatter_verilator_sim.sh
           bash test/zorro_order/run_verilator.sh
           bash test/rasterix/run_texenv_modulate_sim.sh

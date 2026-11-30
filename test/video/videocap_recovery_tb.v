@@ -1,6 +1,7 @@
 `timescale 1ns/1ps
 /* Integration coverage for the real sampler, input RGB registers, control
- * handshake, recovery gate and frozen raw calibration memory.
+ * handshake, recovery gate, two-field line-class hysteresis and frozen
+ * raw calibration memory.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 module videocap_recovery_tb;
@@ -19,6 +20,7 @@ module videocap_recovery_tb;
     wire capture_ready, line_toggle, anchor_toggle;
     wire [10:0] cap_x, cap_y;
     wire cap_ntsc, cap_interlace;
+    wire cap_doubled, cap_short;
     reg request_event = 0;
     reg [31:0] request_raw = 0;
     wire control_send, control_received, control_busy, applied_valid;
@@ -54,7 +56,9 @@ module videocap_recovery_tb;
         .ctl_received(control_received), .ctl_read_full_width(applied_raw[2]),
         .live_effective_crop(live_effective_crop),
         .cap_x(cap_x), .cap_y(cap_y), .cap_ntsc(cap_ntsc),
-        .cap_interlace(cap_interlace), .cap_line_toggle(line_toggle),
+        .cap_interlace(cap_interlace),
+        .cap_doubled(cap_doubled), .cap_short(cap_short),
+        .cap_line_toggle(line_toggle),
         .cap_frame_anchor_toggle(anchor_toggle),
         .probe_arm_toggle(1'b0), .probe_precrop_raddr(6'd0),
         .axi_clk(axi_clk), .axi_resetn(axi_resetn), .cal_arm(cal_arm),
@@ -96,11 +100,13 @@ module videocap_recovery_tb;
      * gives raw sample 0 the pin value at high-sync pixel 4. This explicit
      * four-pixel offset is independent of crop/filter/full-width selection. */
     localparam integer INPUT_OFFSET = 4;
-    task drive_line;
-        input integer line_number, seed;
+    /* drive_line is the 15 kHz line, 1816 clocks with the sync pulse
+     * ending at clock 67; drive_line_n is the same line at any length. */
+    task drive_line_n;
+        input integer line_number, seed, clks;
         integer x;
         begin
-            for (x = 0; x < 1816; x = x + 1) begin
+            for (x = 0; x < clks; x = x + 1) begin
                 @(negedge cap_clk);
                 hsync = x >= 67;
                 pins = pixel(x - 67, line_number, seed);
@@ -110,20 +116,47 @@ module videocap_recovery_tb;
             #0.001;
         end
     endtask
+    task drive_line;
+        input integer line_number, seed;
+        begin
+            drive_line_n(line_number, seed, 1816);
+        end
+    endtask
 
-    task drive_field;
-        input integer lines, seed;
-        integer y;
+    /* A field begins with VSYNC falling and stays low for its first two
+     * lines; begin_field_n drives that start so the class the field runs
+     * with can be read before the field is complete. */
+    task begin_field_n;
+        input integer seed, clks;
         begin
             /* Allow the old high VSYNC state to settle, even after reset. */
             vsync = 1;
             repeat (12) @(negedge cap_clk);
             vsync = 0;
-            drive_line(0, seed);
-            drive_line(1, seed);
+            drive_line_n(0, seed, clks);
+            drive_line_n(1, seed, clks);
             vsync = 1;
+        end
+    endtask
+    task rest_of_field_n;
+        input integer lines, seed, clks;
+        integer y;
+        begin
             for (y = 2; y < lines; y = y + 1)
-                drive_line(y, seed);
+                drive_line_n(y, seed, clks);
+        end
+    endtask
+    task drive_field_n;
+        input integer lines, seed, clks;
+        begin
+            begin_field_n(seed, clks);
+            rest_of_field_n(lines, seed, clks);
+        end
+    endtask
+    task drive_field;
+        input integer lines, seed;
+        begin
+            drive_field_n(lines, seed, 1816);
         end
     endtask
 
@@ -387,6 +420,203 @@ module videocap_recovery_tb;
         require(live_effective_crop == ((12'd40 << 16) | 12'd278),
             "live crop readback follows the PAL automatic crop");
         check_snapshot(278, 40, 120, 1'b0, 1'b1, 2'd0);
+
+        $display("CASE class hysteresis: a partial post-recovery field cannot move the class");
+        /* The stock configuration: both crops automatic on the filtered
+         * path, so crop_v_eff follows the class - 26 for 15 kHz, 2 for
+         * doubled / short - and a wrong class starts the field's tokens
+         * 24 lines early. */
+        @(negedge axi_clk);
+        request_raw = (1 << 29) | (1 << 28) | 2'd0;
+        request_event = 1;
+        @(negedge axi_clk); request_event = 0;
+        repeat (20) @(posedge axi_clk); #0.001;
+        require(control_busy, "automatic filtered configuration waits for a field boundary");
+        drive_field(312, 200);
+        require(applied_valid && !control_busy,
+            "automatic filtered configuration acknowledged at the field boundary");
+        require(dut.ctl_crop_v_auto_cap && dut.ctl_crop_h_auto_cap &&
+                !dut.ctl_full_width_cap,
+            "the configuration applies both automatic crops on the filtered path");
+        drive_field(312, 201);
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26 &&
+                dut.crop_h_eff == 188,
+            "the steady 15 kHz source keeps the 15 kHz class and crop");
+
+        /* Clock loss as in the stopped-clock case above. */
+        old_lines = line_events;
+        old_anchors = anchor_events;
+        @(negedge cap_clk); cap_clock_enabled = 0;
+        #1; cap_reset = 1;
+        repeat (100) @(posedge axi_clk); #0.001;
+        require(!capture_ready, "clock loss drops readiness without a capture-clock edge");
+        cap_clock_enabled = 1;
+        repeat (12) @(posedge cap_clk);
+        /* The clock comes back mid-line, 913 clocks before the line's
+         * sync edge, so the first line the restarted sampler measures
+         * runs 908 clocks from the sync decoder's own start-up edge: a
+         * burst half-line, the line in progress cut by the reset.  That
+         * field ends on its VSYNC, and a second VSYNC follows before any
+         * line completes, a double pulse whose field between the pulses
+         * is shorter than a line: that field measured no line, and only
+         * the half-line remains as class input. */
+        @(negedge cap_clk); cap_reset = 0;
+        repeat (840) @(negedge cap_clk);
+        drive_line_n(0, 210, 908);
+        require(dut.phase_line_period == 12'd907 && dut.field_max_period == 12'd907,
+            "the line in progress at the clock restart measured a burst half-line");
+        repeat (12) @(negedge cap_clk); vsync = 0;
+        repeat (8) @(negedge cap_clk); #0.001;
+        require(!capture_ready, "the boundary after the restart remains suppressed");
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "the field that began before the reset does not set the class");
+        vsync = 1;
+        repeat (300) @(negedge cap_clk);
+        require(dut.field_max_period == 0 && dut.phase_line_period == 12'd907,
+            "the partial field measured no line; only the half-line remains");
+        vsync = 0;
+        repeat (8) @(negedge cap_clk); #0.001;
+        require(capture_ready, "the second restarted boundary restores capture readiness");
+        require(line_events == old_lines && anchor_events == old_anchors,
+            "the partial fields emit no line or anchor tokens");
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26 &&
+                dut.crop_h_eff == 188,
+            "a partial post-recovery field does not change the class or the automatic crop");
+        vsync = 1;
+        /* The first captured field after the restart is a full 15 kHz
+         * field and must run on the unchanged class and crop. */
+        begin : first_restarted_field
+            integer y;
+            for (y = 0; y < 312; y = y + 1) begin
+                drive_line_n(y, 220, 1816);
+                if (y == 2)
+                    require(capture_ready && !cap_doubled && !cap_short &&
+                            dut.crop_v_eff == 26,
+                        "the first captured field keeps the 15 kHz class");
+            end
+        end
+        require(line_events > old_lines && anchor_events == old_anchors,
+            "line tokens resume on the first full field, on the filtered path");
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "the class and crop hold through the first captured field");
+        /* Two more full fields agree on 15 kHz: nothing changes. */
+        drive_field(312, 221);
+        drive_field(312, 222);
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "full 15 kHz fields keep the class and crop");
+
+        $display("CASE class hysteresis: a real class change takes two agreeing fields");
+        /* The source switches to a doubled-scan mode (Euro72-like: 976
+         * clocks a line, 427 lines, progressive).  The field the mode
+         * changes in still measures the last 15 kHz line as its longest,
+         * so the clean doubled fields are the second and third of the
+         * new mode.  The class changes on the boundary that ends the
+         * second clean one: not on the first, and not later. */
+        drive_field_n(427, 300, 976);
+        begin_field_n(301, 976);
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26 &&
+                dut.crop_h_eff == 188,
+            "the first doubled field does not yet change the class");
+        rest_of_field_n(427, 301, 976);
+        begin_field_n(302, 976);
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "one clean doubled field does not yet change the class");
+        rest_of_field_n(427, 302, 976);
+        begin_field_n(303, 976);
+        require(cap_doubled && cap_short,
+            "the second clean doubled field changes the class");
+        require(dut.crop_v_eff == 2 && dut.crop_h_eff == 168,
+            "the automatic crop follows the doubled class");
+        rest_of_field_n(427, 303, 976);
+        begin_field_n(304, 976);
+        require(cap_doubled && cap_short && dut.crop_v_eff == 2 && dut.crop_h_eff == 168,
+            "the class stays on the doubled source");
+        rest_of_field_n(427, 304, 976);
+        begin : wait_doubled_crop
+            integer crop_wait;
+            for (crop_wait = 0; crop_wait < 64; crop_wait = crop_wait + 1) begin
+                if (live_effective_crop == ((12'd2 << 16) | 12'd168))
+                    crop_wait = 64;
+                else
+                    @(posedge axi_clk);
+            end
+        end
+        require(live_effective_crop == ((12'd2 << 16) | 12'd168),
+            "live crop readback follows the class change");
+
+        $display("CASE class hysteresis: the first captured field after a reset is classified");
+        /* Clock loss on the doubled source: the restarted first field is
+         * the suppressed one, and the first captured field must already
+         * run doubled - the second boundary after a reset has no
+         * complete field to agree with and commits on its own. */
+        old_lines = line_events;
+        @(negedge cap_clk); cap_clock_enabled = 0;
+        #1; cap_reset = 1;
+        repeat (100) @(posedge axi_clk); #0.001;
+        require(!capture_ready, "clock loss on the doubled source drops readiness");
+        cap_clock_enabled = 1;
+        repeat (12) @(posedge cap_clk);
+        @(negedge cap_clk); cap_reset = 0;
+        drive_field_n(427, 400, 976);
+        require(!capture_ready, "the first restarted doubled field remains suppressed");
+        begin_field_n(401, 976);
+        require(capture_ready && cap_doubled && cap_short &&
+                dut.crop_v_eff == 2 && dut.crop_h_eff == 168,
+            "the first captured field after the restart runs doubled");
+        rest_of_field_n(427, 401, 976);
+        require(line_events > old_lines, "line tokens resume on the doubled source");
+        begin_field_n(402, 976);
+        require(cap_doubled && cap_short && dut.crop_v_eff == 2,
+            "the class holds on the doubled source after the restart");
+        rest_of_field_n(427, 402, 976);
+
+        $display("CASE class hysteresis: doubled recovery with an unmeasured field");
+        @(negedge cap_clk); cap_reset = 1;
+        repeat (12) @(negedge cap_clk);
+        cap_reset = 0;
+        /* Two VSYNC boundaries with no accepted line between them. */
+        repeat (12) @(negedge cap_clk); vsync = 0;
+        repeat (8) @(negedge cap_clk); vsync = 1;
+        require(!capture_ready, "the first doubled recovery boundary stays suppressed");
+        repeat (12) @(negedge cap_clk);
+        require(dut.field_max_period == 0, "the doubled recovery field has no measurement");
+        vsync = 0;
+        repeat (8) @(negedge cap_clk); vsync = 1;
+        require(capture_ready && !cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "an unmeasured recovery boundary leaves the reset class and crop");
+        drive_line_n(0, 410, 976);
+        drive_line_n(1, 410, 976);
+        rest_of_field_n(427, 410, 976);
+        require(dut.field_max_period == 12'd975, "the first full field measures doubled");
+        begin_field_n(411, 976);
+        require(capture_ready && cap_doubled && cap_short && dut.crop_v_eff == 2,
+            "the first measured field after the empty recovery field sets doubled and crop 2");
+        rest_of_field_n(427, 411, 976);
+        begin_field_n(412, 976);
+        require(cap_doubled && cap_short && dut.crop_v_eff == 2,
+            "the next agreeing doubled field holds the class and crop");
+        rest_of_field_n(427, 412, 976);
+
+        $display("CASE class hysteresis: an unmeasured field interrupts agreement");
+        drive_field(312, 420);
+        repeat (12) @(negedge cap_clk); vsync = 0;
+        repeat (8) @(negedge cap_clk); vsync = 1;
+        require(cap_doubled && cap_short && dut.crop_v_eff == 2,
+            "one 15 kHz field does not set the class");
+        repeat (12) @(negedge cap_clk);
+        require(dut.field_max_period == 0, "the intervening field has no measurement");
+        vsync = 0;
+        repeat (8) @(negedge cap_clk); vsync = 1;
+        drive_line(0, 421);
+        drive_line(1, 421);
+        rest_of_field_n(312, 421, 1816);
+        begin_field_n(422, 1816);
+        require(cap_doubled && cap_short && dut.crop_v_eff == 2,
+            "an unmeasured field breaks the streak of 15 kHz measurements");
+        rest_of_field_n(312, 422, 1816);
+        begin_field_n(423, 1816);
+        require(!cap_doubled && !cap_short && dut.crop_v_eff == 26,
+            "two consecutive 15 kHz fields set the class and crop");
 
         if (failures)
             $display("RESULT FAIL recovery: %0d failures / %0d checks", failures, checks);
