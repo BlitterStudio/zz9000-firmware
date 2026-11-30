@@ -1230,7 +1230,6 @@ module MNTZorro_v0_1_S00_AXI
   localparam WAIT_READ2C = 42;
 
   localparam WAIT_WRITE_DMA_Z3 = 43;
-  localparam WAIT_WRITE_DMA_Z3_FINALIZE = 44;
 
   localparam Z3_AUTOCONF_READ = 45;
   localparam Z3_AUTOCONF_WRITE = 46;
@@ -1240,8 +1239,7 @@ module MNTZorro_v0_1_S00_AXI
   localparam Z3_REGWRITE_PRE = 49;
   localparam Z3_REGREAD_PRE = 50;
   localparam Z3_WRITE_PRE2 = 51;
-  localparam WAIT_WRITE_DMA_Z3B = 52;
-  localparam WAIT_WRITE_DMA_Z3C = 53;
+  localparam WAIT_WRITE_DMA_Z3_FINALIZE = 52;
   localparam WAIT_READ_DMA_Z3 = 54;
   localparam WAIT_READ_DMA_Z3B = 55;
   localparam WAIT_READ_DMA_Z3C = 56;
@@ -1328,15 +1326,20 @@ module MNTZorro_v0_1_S00_AXI
   reg        rd_fill = 0;      // ... and it is a read-ahead fill
   reg        rd_discard = 0;   // ... and nobody wants its beats
   reg        rd_req_fill = 0;  // what the pending request will be once accepted
-  // Writes can finish their Zorro cycle before the ACP returns BRESP.  Do
-  // not issue a later m00 read until every accepted write has reached DDR.
+  // Zorro writes are posted: the bus may finish before the ACP responds.
+  // Do not publish a subsequent request to ARM or issue m00 AR until all
+  // previous writes have completed. AW/W can still be pending across reset.
   reg [3:0]  m00_write_outstanding = 0;
-  // ARVALID powers up low (synthesis takes this as the flop's INIT value);
-  // rd_idle depends on it before the first request.
+  wire m00_write_slot_idle = m00_axi_aresetn &&
+                             !m00_axi_awvalid_z3 && !m00_axi_wvalid_z3;
+  wire m00_writes_drained = m00_write_slot_idle && !m00_write_outstanding;
+  // Reserve count capacity before posting so the counter cannot wrap.
+  wire m00_write_can_post = m00_write_slot_idle && !(&m00_write_outstanding);
+  wire m00_write_transfer_done = (!m00_axi_awvalid_z3 || m00_axi_awready) &&
+                                 (!m00_axi_wvalid_z3 || m00_axi_wready);
+  // ARVALID powers up low (synthesis takes this as the flop's INIT value).
   initial m00_axi_arvalid = 1'b0;
-  // A new request may go out only after prior m00 writes have responded.
-  wire       rd_idle = m00_axi_aresetn && !m00_axi_arvalid && !rd_out &&
-                       !m00_write_outstanding;
+  wire rd_idle = m00_writes_drained && !m00_axi_arvalid && !rd_out;
   reg sdk_doorbell_pending;
   reg sdk_irq_ack_pending;
   reg sdk_aperture_layout_ack;
@@ -1948,9 +1951,8 @@ module MNTZorro_v0_1_S00_AXI
     m01_axi_bready <= 'h1;
   end
 
-  // AXI can accept a new AW before returning a prior B.  Keep the count
-  // balanced when those handshakes coincide so read-after-write ordering
-  // remains enforced without delaying Zorro DTACK.
+  // A later AW can coincide with a prior B. Always drain the response,
+  // counting one per accepted AW (m00 writes are single-beat).
   always @(posedge S_AXI_ACLK) begin
     if (!m00_axi_aresetn)
       m00_write_outstanding <= 0;
@@ -2289,6 +2291,13 @@ module MNTZorro_v0_1_S00_AXI
         end
       end
     end
+    // Once posted, AW and W each stay valid until their own handshake,
+    // independent of the Zorro bus state (including an Amiga reset).
+    if (m00_axi_awvalid_z3 && m00_axi_awready)
+      m00_axi_awvalid_z3 <= 0;
+    if (m00_axi_wvalid_z3 && m00_axi_wready)
+      m00_axi_wvalid_z3 <= 0;
+
     if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_REGWRITE_PRE ||
         rxpf_select != eth_rx_frame_select)
       rxpf_valid <= 0;
@@ -2703,7 +2712,11 @@ module MNTZorro_v0_1_S00_AXI
           end
         end
         Z2_REGWRITE: begin
-          if (z2_datastrobe_synced) begin
+          // A direct doorbell publishes DDR data, even without an ARM ack.
+          if (z2_datastrobe_synced &&
+              ((zaddr_regpart & SDK_REG_OFFSET_MASK) != SDK_REG_DOORBELL &&
+               (zaddr_regpart & SDK_REG_OFFSET_MASK) != SDK_REG_DOORBELL_Z3_LO ||
+               (m00_writes_drained && !z_reset))) begin
             regdata_in <= zdata_in_sync;
             regwrite_addr <= zaddr_regpart;
             zorro_state <= REGWRITE;
@@ -2764,9 +2777,10 @@ module MNTZorro_v0_1_S00_AXI
         end
         
         WAIT_READ3: begin
-          // read via ARM
-          zorro_ram_read_request <= 1;
-          zorro_state <= WAIT_READ3B;
+          if (m00_writes_drained && !z_reset) begin
+            zorro_ram_read_request <= 1;
+            zorro_state <= WAIT_READ3B;
+          end
         end
         
         WAIT_READ3B: begin
@@ -2799,33 +2813,31 @@ module MNTZorro_v0_1_S00_AXI
           end
         end
         WAIT_WRITE2: begin
-          // trace writes to arm test register
-          //if (last_addr == 'h008c) begin
-          //  debug_counter <= debug_counter + 1;
-          //end
-        
-          zorro_ram_write_bytes <= {2'b0,zorro_write_capture_bytes};
-          zorro_ram_write_data  <= {16'b0,zorro_write_capture_data};
-          zorro_ram_write_request <= 1;
-          zorro_state <= Z2_WRITE_FINALIZE;
+          if (m00_writes_drained && !z_reset) begin
+            zorro_ram_write_bytes <= {2'b0,zorro_write_capture_bytes};
+            zorro_ram_write_data  <= {16'b0,zorro_write_capture_data};
+            zorro_ram_write_request <= 1;
+            zorro_state <= Z2_WRITE_FINALIZE;
+          end
         end
         WAIT_WRITE_DMA_Z2: begin
-          if (last_addr[1])
-            m00_axi_wstrb_z3 <= {zorro_write_capture_bytes[0],zorro_write_capture_bytes[1],2'b0};
-          else
-            m00_axi_wstrb_z3 <= {2'b0,zorro_write_capture_bytes[0],zorro_write_capture_bytes[1]};
+          if (m00_write_can_post && !z_reset) begin
+            if (last_addr[1])
+              m00_axi_wstrb_z3 <= {zorro_write_capture_bytes[0],zorro_write_capture_bytes[1],2'b0};
+            else
+              m00_axi_wstrb_z3 <= {2'b0,zorro_write_capture_bytes[0],zorro_write_capture_bytes[1]};
 
-          m00_axi_awaddr_z3  <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
-          m00_axi_wdata_z3   <= {zorro_write_capture_data[7:0],zorro_write_capture_data[15:8],zorro_write_capture_data[7:0],zorro_write_capture_data[15:8]};
-          m00_axi_awvalid_z3 <= 1;
-          if (m00_axi_awready) begin // TODO wready?
+            m00_axi_awaddr_z3  <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
+            m00_axi_wdata_z3   <= {zorro_write_capture_data[7:0],zorro_write_capture_data[15:8],zorro_write_capture_data[7:0],zorro_write_capture_data[15:8]};
+            m00_axi_awvalid_z3 <= 1;
+            m00_axi_wvalid_z3 <= 1;
             zorro_state <= WAIT_WRITE_DMA_Z2_FINALIZE;
           end
         end
         WAIT_WRITE_DMA_Z2_FINALIZE: begin
-          m00_axi_awvalid_z3 <= 0;
-          m00_axi_wvalid_z3 <= 1;
-          if (m00_axi_wready) begin
+          if (!m00_axi_aresetn)
+            zorro_state <= WAIT_WRITE_DMA_Z2;
+          else if (m00_write_transfer_done) begin
             dtack <= 1;
             zorro_state <= Z2_ENDCYCLE;
           end
@@ -2846,7 +2858,6 @@ module MNTZorro_v0_1_S00_AXI
         end
         
         Z2_ENDCYCLE: begin
-          m00_axi_wvalid_z3 <= 0;
           z_ovr <= 0;
 
           dtack_counter <= dtack_counter + 1'b1;
@@ -2921,10 +2932,12 @@ module MNTZorro_v0_1_S00_AXI
               sdk_last_z3addr <= z3addr;
               case (z3addr[15:0] & SDK_REG_OFFSET_MASK)
                 SDK_REG_DOORBELL: begin
-                  sdk_doorbell_pending <= 1;
-                  sdk_doorbell_early_count <= sdk_doorbell_early_count + 1;
-                  dtack <= 1;
-                  zorro_state <= Z3_ENDCYCLE;
+                  if (m00_writes_drained && !z_reset) begin
+                    sdk_doorbell_pending <= 1;
+                    sdk_doorbell_early_count <= sdk_doorbell_early_count + 1;
+                    dtack <= 1;
+                    zorro_state <= Z3_ENDCYCLE;
+                  end
                 end
                 SDK_REG_IRQ_ACK: begin
                   sdk_irq_ack_pending <= 1;
@@ -2994,16 +3007,12 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_READ_UPPER: begin
-          zorro_state <= Z3_READ_DELAY1;
-          last_z3addr <= z3_mapped_addr;
-          zorro_ram_read_request <= 1;
-          dataout_z3 <= 1; // enable data output
-
-          // dummy read for debug
-          /*dtack <= 1;
-           data_z3_hi16 <= 'hffff;
-           data_z3_low16 <= 'hffff;
-           zorro_state <= Z3_ENDCYCLE;*/
+          if (m00_writes_drained && !z_reset) begin
+            zorro_state <= Z3_READ_DELAY1;
+            last_z3addr <= z3_mapped_addr;
+            zorro_ram_read_request <= 1;
+            dataout_z3 <= 1;
+          end
         end
 
         Z3_READ_DELAY1: begin
@@ -3045,17 +3054,13 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_WRITE_UPPER: begin
-          // trace writes to arm test register
-          //if (z3_mapped_addr == 'h008c) begin
-          //  debug_counter <= debug_counter + 1;
-          //end
-        
-          last_z3addr <= z3_mapped_addr;
-          zorro_ram_write_bytes <= {z3_ds3,z3_ds2,z3_ds1,z3_ds0};
-          zorro_ram_write_data  <= {z3_din_high_s2,z3_din_low_s2};
-          zorro_ram_write_request <= 1;
-
-          zorro_state <= Z3_WRITE_FINALIZE;
+          if (m00_writes_drained && !z_reset) begin
+            last_z3addr <= z3_mapped_addr;
+            zorro_ram_write_bytes <= {z3_ds3,z3_ds2,z3_ds1,z3_ds0};
+            zorro_ram_write_data  <= {z3_din_high_s2,z3_din_low_s2};
+            zorro_ram_write_request <= 1;
+            zorro_state <= Z3_WRITE_FINALIZE;
+          end
         end
 
         Z3_WRITE_FINALIZE: begin
@@ -3143,38 +3148,30 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         WAIT_WRITE_DMA_Z3: begin
-          m00_axi_wstrb_z3   <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
-          if ( (z3_mapped_addr>='hA000)&&(z3_mapped_addr<'h10000) )
-            m00_axi_awaddr_z3 <= (`USB_BLOCK_STORAGE_ADDRESS - 32'hA000) + z3_mapped_addr;
-          else
-          if ( (z3_mapped_addr>='h8000)&&(z3_mapped_addr<'hA000) )
-            m00_axi_awaddr_z3 <= (`TX_FRAME_ADDRESS - 32'h8000) + z3_mapped_addr;
-          else
-          if ( (z3_mapped_addr>='h2000)&&(z3_mapped_addr<'h8000) ) // this is marked in main.c as "FIXME remove"
-            m00_axi_awaddr_z3 <= (`RX_FRAME_ADDRESS - 32'h2000) + z3_mapped_addr;
-          else
-            m00_axi_awaddr_z3  <= `ARM_MEMORY_START + (z3_mapped_addr/*&32'hfffffffc*/); // max 256MB
-          m00_axi_wdata_z3   <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
-
-          m00_axi_awvalid_z3  <= 1;
-          if (m00_axi_awready) begin
-            zorro_state <= WAIT_WRITE_DMA_Z3B;
+          if (m00_write_can_post && !z_reset) begin
+            m00_axi_wstrb_z3 <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+            if (z3_mapped_addr >= 'hA000 && z3_mapped_addr < 'h10000)
+              m00_axi_awaddr_z3 <= (`USB_BLOCK_STORAGE_ADDRESS - 32'hA000) + z3_mapped_addr;
+            else if (z3_mapped_addr >= 'h8000 && z3_mapped_addr < 'hA000)
+              m00_axi_awaddr_z3 <= (`TX_FRAME_ADDRESS - 32'h8000) + z3_mapped_addr;
+            else if (z3_mapped_addr >= 'h2000 && z3_mapped_addr < 'h8000)
+              m00_axi_awaddr_z3 <= (`RX_FRAME_ADDRESS - 32'h2000) + z3_mapped_addr;
+            else
+              m00_axi_awaddr_z3 <= `ARM_MEMORY_START + z3_mapped_addr;
+            m00_axi_wdata_z3 <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
+            m00_axi_awvalid_z3 <= 1;
+            m00_axi_wvalid_z3 <= 1;
+            zorro_state <= WAIT_WRITE_DMA_Z3_FINALIZE;
           end
         end
 
-        WAIT_WRITE_DMA_Z3B: begin
-          dtack <= 1;
-          m00_axi_awvalid_z3 <= 0;
-          m00_axi_wvalid_z3 <= 1;
-          if (m00_axi_wready) begin
-            zorro_state <= WAIT_WRITE_DMA_Z3C;
+        WAIT_WRITE_DMA_Z3_FINALIZE: begin
+          if (!m00_axi_aresetn)
+            zorro_state <= WAIT_WRITE_DMA_Z3;
+          else if (m00_write_transfer_done) begin
+            dtack <= 1;
+            zorro_state <= Z3_ENDCYCLE;
           end
-        end
-
-        // not sure if this extra state is needed actually
-        WAIT_WRITE_DMA_Z3C: begin
-          m00_axi_wvalid_z3 <= 0;
-          zorro_state <= Z3_ENDCYCLE;
         end
 
         // Zorro III read answer, shared by the AXI, receive-window and
@@ -3566,6 +3563,8 @@ module MNTZorro_v0_1_S00_AXI
     if (z_reset)
       zorro_state <= RESET;
     if (!m00_axi_aresetn) begin
+      m00_axi_awvalid_z3 <= 0;
+      m00_axi_wvalid_z3  <= 0;
       m00_axi_arvalid <= 0;
       rd_out     <= 0;
       rd_fill    <= 0;
