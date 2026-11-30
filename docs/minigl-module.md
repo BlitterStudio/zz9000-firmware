@@ -182,10 +182,50 @@ List storage uses the app GL context's allocation budget and is released
 at unbind or reclaim. If compilation runs out of memory, `EndList` reports
 `GL_OUT_OF_MEMORY` and keeps the previous definition.
 
-Lists record operations already provided by the AAR binding. They do not add
-bitmap, raster-position, `DrawPixels` or `IsList` slots, or change wire-v9.
-Material changes keep the immediate renderer's behavior: it samples material
-state at `End` and uses that state for the entire `Begin`/`End` block.
+`glIsList` is true from a successful `EndList`, including for an empty list.
+A name reserved by `GenLists` is not yet a list. Deletion clears the
+definition. Material changes keep the immediate renderer's behavior: it
+samples material state at `End` for the `Begin`/`End` block.
+
+### App raster pixels
+
+BOOT and `MINIGL.ZZM` built with the appended AAR GL slots expose
+`RasterPos2i`, `Bitmap`, `DrawPixels` and `IsList`. The module checks the
+resident's app-host 4.3 pixel flag before publishing the extended table.
+With an older resident it returns the original table size. The 68k wire-v9
+protocol is unchanged.
+
+`glRasterPos2i` transforms `(x, y, 0, 1)` through the current modelview and
+projection matrices and applies the viewport and depth range. The
+homogeneous clip volume and enabled user clip planes can invalidate the
+position. It captures the current RGBA colour for bitmap fragments.
+`glBitmap` subtracts its origin from that position and advances it by the
+given x and y moves, including for zero width or height. With an invalid
+raster position neither pixel call draws, and `glBitmap` does not advance.
+
+`glDrawPixels` accepts `GL_RGBA/GL_UNSIGNED_BYTE`,
+`GL_LUMINANCE/GL_UNSIGNED_BYTE` (grey expanded to RGB with alpha one), and
+`GL_DEPTH_COMPONENT/GL_UNSIGNED_SHORT`. Both pixel calls use the current
+unpack alignment, row length and skips. `glBitmap` also uses
+`GL_UNPACK_LSB_FIRST`; depth pixels use `GL_UNPACK_SWAP_BYTES`.
+Display lists capture pixel rows using the unpack state at compilation.
+Raster position and colour are taken from server state at replay.
+
+Colour and bitmap fragments use the raster depth, alpha and depth tests,
+blending, scissor and write masks. Textures do not affect them. They draw
+to the selected colour target and use its existing encoding, including
+RGB565 on RasterIX. A partial RGB write on an RGB565 target, enabled fog
+or active stencil testing reports `GL_INVALID_OPERATION` for a nonempty
+transfer. An empty, valid bitmap can still move the position.
+
+Depth uploads require depth testing with `GL_ALWAYS`, depth writes on,
+all colour writes masked off (or `GL_NONE`), and stencil, alpha, blend and
+fog disabled. They obey drawable clipping and scissor. The renderer retires
+queued draws before writing the active depth attachment, preserving each
+input sample at Z16 precision. The attachment keeps its own format when
+the colour target rotates. An upload changes neither colour nor stencil
+and does not use a primitive draw. Unsupported state reports
+`GL_INVALID_OPERATION` before the transfer writes anything.
 
 ### App stencil
 
@@ -213,12 +253,14 @@ bottom four bits of `glClearStencil`, obeys the scissor box, and works with
 the stencil test disabled. The binding exposes stencil state queries;
 stencil pixel readback is not supported.
 
-All draws in this binding use RasterIX, even with the stencil test
-disabled. A draw that would require the software renderer, or a submission
-after the renderer fails, reports `GL_INVALID_OPERATION`. RasterIX RGB565
-cannot write arbitrary individual RGB channels. A draw or a clear that
-requests a partial RGB write fails with `GL_INVALID_OPERATION`.
-A stencil-only clear works regardless of the RGB write mask.
+Primitive draws in this binding use RasterIX, even with the stencil test
+disabled. A primitive draw that would require the software renderer, or a
+submission after the renderer fails, reports `GL_INVALID_OPERATION`.
+RasterIX RGB565 cannot write individual RGB channels. A primitive draw or
+clear that requests a partial RGB write reports `GL_INVALID_OPERATION`.
+A stencil-only clear works regardless of the RGB write mask. Native pixel
+transfers can access the colour and depth targets only with the stencil
+test disabled and leave the stencil attachment unchanged.
 
 The [app runtime's extension table](app-runtime.md#app-interface) describes
 firmware and module build-id reporting.

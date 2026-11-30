@@ -13,6 +13,7 @@
 #include "surface_allocator.h"
 #include "zzapp_runtime.h"
 #include "zzapp_services.h"
+#include "aar/gl.h"
 #include "sdk_aperture_layout.h"
 #include "zzm_registry.h"
 #include "zzm_loader.h"
@@ -1126,6 +1127,9 @@ static const zzm_app_gl_host_service_t app_gl_host_service = {
     module_app_mailbox_present_v4_1, module_app_mailbox_lease,
     module_app_mailbox_present, module_app_flip_bound_tracked,
     module_app_finish_tracked, module_app_poll_present, ZZM_APP_GL_SVC_DISPLAY_LISTS
+#if AAR_GL_SLOT_COUNT >= 127
+        | ZZM_APP_GL_SVC_PIXELS
+#endif
 };
 static const zzm_profile_service_t profile_service = {
     ZZM_SERVICE_PROFILE_V3, sizeof(profile_service), module_profile_register,

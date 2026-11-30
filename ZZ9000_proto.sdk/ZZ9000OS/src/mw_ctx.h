@@ -170,6 +170,8 @@ static inline void mw_ctx_retire_wire_draws(mw_ctx *c)
 int mw_ctx_attach_stencil(mw_ctx *c);
 void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
                           float depth);
+struct MiniGLRasterPixels;
+int mw_ctx_draw_pixels_native(mw_ctx *c, const struct MiniGLRasterPixels *pixels);
 
 
 /* zzapp_gl adds presentation timing and reads the physical RGB565 samples. */

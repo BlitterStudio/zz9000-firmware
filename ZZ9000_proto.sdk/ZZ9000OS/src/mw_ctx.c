@@ -1602,6 +1602,19 @@ void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
         mw_ctx_update_latest(c);
 }
 
+int mw_ctx_draw_pixels_native(mw_ctx *c, const MiniGLRasterPixels *pixels)
+{
+    mw_context_select_allocation_owner(c);
+    if (!mw_ctx_bind_buffers(c))
+        return 0;
+    mw_ctx_sync_to_raster(c);
+    if (!minigl_raster_draw_pixels(pixels))
+        return 0;
+    if (pixels->kind != MINIGL_PIXELS_DEPTH16)
+        mw_ctx_update_latest(c);
+    return 1;
+}
+
 
 const mw_ctx *mw_host_rix_platform_context(void)
 {
@@ -2832,7 +2845,7 @@ target_allocation_failed:
         c->state.target.latest = c->state.target.front;
         c->state.target.back = next;
         if (retire)
-            minigl_raster_target_retire();
+            minigl_raster_target_rotate();
         if (!mw_ctx_bind_buffers(c)) {
             if (c->present_select) {
                 c->present_lost = 1U;

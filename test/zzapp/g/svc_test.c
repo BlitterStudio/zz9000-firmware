@@ -1231,6 +1231,124 @@ static void test_gl_display_list_svc(void)
     teardown_dispatch();
 }
 
+#if AAR_GL_SLOT_COUNT >= 127
+static unsigned bitmap_calls, draw_pixels_calls;
+static int32_t bitmap_width, bitmap_height;
+static float bitmap_args[4];
+static uintptr_t bitmap_source, draw_pixels_source;
+
+static void mock_bitmap(int32_t width, int32_t height, float xorg, float yorig,
+                        float xmove, float ymove, const uint8_t *source)
+{
+    ++bitmap_calls;
+    bitmap_width = width;
+    bitmap_height = height;
+    bitmap_args[0] = xorg;
+    bitmap_args[1] = yorig;
+    bitmap_args[2] = xmove;
+    bitmap_args[3] = ymove;
+    bitmap_source = (uintptr_t)source;
+}
+
+static void mock_draw_pixels(int32_t width, int32_t height, uint32_t format,
+                             uint32_t type, const void *source)
+{
+    (void)width; (void)height; (void)format; (void)type;
+    ++draw_pixels_calls;
+    draw_pixels_source = (uintptr_t)source;
+}
+
+static uint8_t mock_is_list(uint32_t name) { return name == 7U; }
+
+static void dispatch_bitmap(zzapp_svc_frame_t *frame, int32_t width, int32_t height,
+                            uint32_t source)
+{
+    const float values[] = { 1.25f, -2.5f, 3.75f, -4.125f };
+
+    memset(frame, 0, sizeof(*frame));
+    frame->exception_lr = user_va + 4U;
+    frame->r[12] = ZZAPP_SVC_GL_FIRST + gl_slot(offsetof(aar_gl, Bitmap));
+    frame->r[0] = (uint32_t)width;
+    frame->r[1] = (uint32_t)height;
+    frame->r[2] = source;
+    frame->r[3] = WINDOW + 8192U; /* The pointer is in r2, not r3 or the stack. */
+    frame->user_sp = WINDOW + 8192U;
+    memcpy(frame->vfp, values, sizeof(values));
+    zzapp_svc_dispatch(frame);
+}
+
+static void test_gl_pixel_svc(void)
+{
+    zzapp_svc_frame_t frame;
+    const aar_gl *table;
+    aar_gl legacy;
+
+    setup_dispatch();
+    if (!user_page || !heap_page) {
+        teardown_dispatch();
+        return;
+    }
+    bitmap_calls = draw_pixels_calls = 0U;
+    gl.Bitmap = mock_bitmap;
+    gl.DrawPixels = mock_draw_pixels;
+    gl.IsList = mock_is_list;
+    gl.size = offsetof(aar_gl, RasterPos2i);
+    memset(&legacy, 0xa5, sizeof(legacy));
+    CHECK(zzapp_svc_copy_gl(&legacy, &gl) == AAR_OK);
+    CHECK(legacy.size == gl.size && !legacy.RasterPos2i && !legacy.Bitmap &&
+          !legacy.DrawPixels && !legacy.IsList);
+    gl.size = sizeof(gl);
+    dispatch(api_slot(offsetof(aar_api, gl_bind)), &frame, (uint32_t[9]){ 1U });
+    table = zzapp_svc_gl_for_slot(0U);
+    CHECK(table->Bitmap && table->DrawPixels && table->IsList);
+
+#define PIXEL_SVC(field, ...) \
+    dispatch(ZZAPP_SVC_GL_FIRST + gl_slot(offsetof(aar_gl, field)), &frame, \
+             (const uint32_t[9]){ __VA_ARGS__ })
+    PIXEL_SVC(IsList, 7U);
+    CHECK(frame.r[0] == 1U);
+    PIXEL_SVC(IsList, 8U);
+    CHECK(frame.r[0] == 0U);
+    PIXEL_SVC(PixelStorei, 0x0cf2U, 17U); /* Row length in bits */
+    PIXEL_SVC(PixelStorei, 0x0cf3U, 1U);
+    PIXEL_SVC(PixelStorei, 0x0cf4U, 9U);
+    /* Two bitmap rows: 4-byte stride, first byte at 5, final byte at 10. */
+    dispatch_bitmap(&frame, 8, 2, WINDOW + 8192U - 11U);
+    CHECK(bitmap_calls == 1U && bitmap_width == 8 && bitmap_height == 2 &&
+          bitmap_source == WINDOW + 8192U - 11U);
+    CHECK(bitmap_args[0] == 1.25f && bitmap_args[1] == -2.5f &&
+          bitmap_args[2] == 3.75f && bitmap_args[3] == -4.125f);
+    dispatch_bitmap(&frame, 8, 2, WINDOW + 8192U - 10U);
+    CHECK(bitmap_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    dispatch_bitmap(&frame, INT32_MAX, INT32_MAX, WINDOW);
+    CHECK(bitmap_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    dispatch_bitmap(&frame, 0, 3, 0U);
+    CHECK(bitmap_calls == 2U && bitmap_width == 0 && bitmap_source == 0U);
+    dispatch_bitmap(&frame, -1, 3, WINDOW + 8192U);
+    CHECK(bitmap_calls == 3U && bitmap_width == -1);
+
+    PIXEL_SVC(PixelStorei, 0x0cf2U, 3U);
+    PIXEL_SVC(PixelStorei, 0x0cf4U, 1U);
+    /* With the same skip row, a 2x2 RGBA image ends 36 bytes from base. */
+    PIXEL_SVC(DrawPixels, 2U, 2U, 0x1908U, 0x1401U, WINDOW + 8192U - 36U);
+    CHECK(draw_pixels_calls == 1U && draw_pixels_source == WINDOW + 8192U - 36U);
+    PIXEL_SVC(DrawPixels, 2U, 2U, 0x1908U, 0x1401U, WINDOW + 8192U - 35U);
+    CHECK(draw_pixels_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    PIXEL_SVC(DrawPixels, 2U, 2U, 0x1902U, 0x1403U, WINDOW + 8192U - 22U);
+    CHECK(draw_pixels_calls == 2U); /* U16 rows use 8-byte stride. */
+    PIXEL_SVC(DrawPixels, 2U, 2U, 0x1902U, 0x1403U, WINDOW + 8192U - 21U);
+    CHECK(draw_pixels_calls == 2U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    PIXEL_SVC(DrawPixels, INT32_MAX, INT32_MAX, 0x1908U, 0x1401U, WINDOW);
+    CHECK(draw_pixels_calls == 2U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    PIXEL_SVC(DrawPixels, 2U, 2U, 0x1907U, 0x1401U, WINDOW + 8192U);
+    CHECK(draw_pixels_calls == 3U); /* Unsupported format must not read the pointer. */
+    PIXEL_SVC(DrawPixels, 0U, 1U, 0x1909U, 0x1401U, 0U);
+    CHECK(draw_pixels_calls == 4U && draw_pixels_source == 0U);
+#undef PIXEL_SVC
+    teardown_dispatch();
+}
+#endif
+
 static void test_gl_deferred_pointer_checks(void)
 {
     zzapp_svc_frame_t frame;
@@ -2944,6 +3062,9 @@ int main(void)
     test_gl_span_fallback_reference();
     test_gl_lock_calls_stay_kernel_side();
     test_gl_display_list_svc();
+#if AAR_GL_SLOT_COUNT >= 127
+    test_gl_pixel_svc();
+#endif
     test_descriptors_cover_callable_slots();
     test_gl_deferred_pointer_checks();
     test_copy_out_and_pixel_argument_positions();

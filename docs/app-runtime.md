@@ -557,6 +557,13 @@ extent, an empty table slot, a stale GL binding or no running app thread, and
 the checked path then returns what it always did, `AAR_E_FAULT` for a bad
 pointer. Telemetry counts the call as any other GL call.
 
+`glBitmap` uses three core arguments (signed width and height, then the
+bitmap pointer) and four floats in s0-s3. `glDrawPixels` takes its pointer
+in the fifth core word on the checked user stack. The resident validates
+both input spans against the mirrored unpack state before calling the
+module. See [App raster pixels](minigl-module.md#app-raster-pixels) for
+supported formats and renderer state.
+
 `aar_gl_bind` and `gl_bind_flags` take the id of the app's open display
 (`aar_surface.id`). Any other id, including 0, returns `NULL` (`AAR_E_INVAL`
 inside the runtime) before the module is loaded or a GL binding is taken, so the

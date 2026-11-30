@@ -234,6 +234,7 @@ typedef struct zzm_app_gl_host_service {
     uint32_t svc_gl_flags;
 } zzm_app_gl_host_service_t;
 #define ZZM_APP_GL_SVC_DISPLAY_LISTS 1U
+#define ZZM_APP_GL_SVC_PIXELS 2U
 #define ZZM_DISPLAY_PRESENT_NO_DIRTY 1U
 
 typedef struct zzm_profile_service {
