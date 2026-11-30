@@ -139,38 +139,40 @@ Use Vivado 2018.3. On Linux, the default installation is
 installation. On Windows, pass `-VivadoBat` or set `VIVADO_BAT` or
 `VIVADO_DIR` if Vivado is not at one of the script's default locations.
 
-On Linux:
+For a local E7M build with RasterIX and stencil, pass both switches. On Linux:
 
 ```bash
-./build_bitstream.sh
-./build_firmware.sh
-./build_bootimage.sh
+./build_bitstream.sh --rasterix --rasterix-stencil --output /tmp/zz9000-e7m-stencil.bit
+./build_firmware.sh --rasterix
+./build_bootimage.sh --bitstream /tmp/zz9000-e7m-stencil.bit --output /tmp/BOOT-e7m-stencil.bin
 ```
 
 On Windows:
 
 ```powershell
-.\build_bitstream.ps1
+.\build_bitstream.ps1 -RasterIX -RasterIXStencil `
+  -OutputBitstream D:\scratch\zz9000-e7m-stencil.bit
 ```
 
-The default output is `bootimage_work/zz9000_ps_wrapper.bit`. The generated
-project targets `xc7z020clg400-1`. Commit the updated default bitstream with
-an RTL change because CI packages committed bitstreams and does not run
-Vivado.
+The generated project targets `xc7z020clg400-1`. A standalone E7M build
+without RasterIX defaults to `bootimage_work/zz9000_ps_wrapper.bit`, so pass a
+separate output path for diagnostics. CI packages committed bitstreams and
+does not run Vivado. Use the [timing sweep](#sweep-placement-directives-for-a-timing-qualified-variant)
+to qualify a release bitstream before committing it.
 
 Build a diagnostic bitstream without the Zorro autoboot ROM advertisement:
 
 ```bash
-./build_bitstream.sh --no-autoboot
+./build_bitstream.sh --no-autoboot --output /tmp/zz9000-no-autoboot.bit
 ```
 
 ```powershell
-.\build_bitstream.ps1 -NoAutoboot
+.\build_bitstream.ps1 -NoAutoboot -OutputBitstream D:\scratch\zz9000-no-autoboot.bit
 ```
 
-Build the A4000 C28 capture candidate separately. Its default output is
-`bootimage_work/capture-c28/zz9000_ps_wrapper.bit`; it must not replace the
-default E7M bitstream.
+Build a standalone A4000 C28 capture diagnostic without RasterIX or stencil.
+Its default output is `bootimage_work/capture-c28/zz9000_ps_wrapper.bit`;
+it must not replace the default E7M bitstream.
 
 ```bash
 ./build_bitstream.sh --capture-c28
@@ -208,8 +210,8 @@ passes every gate, including the pixel, overall, and I2S timing floors.
 .\build_timing_sweep.ps1 -Variant zorro3-aga
 ```
 
-The matrix marks both Zorro III variants as RasterIX, so this command builds
-the RasterIX design without an extra switch.
+The sweep builds both Zorro III variants with RasterIX and stencil from their
+matrix entries. The Zorro II and A500 variants build without either feature.
 
 The driver writes the selected bitstream, final timing reports, per-attempt
 logs and reports, `SHA256SUMS`, and `sweep-summary.json` below
@@ -249,27 +251,30 @@ The supported variant names are `zorro3`, `zorro3-aga`, `zorro2`,
 writes `bootimage_work/zz9000_ps_wrapper.bit`; the other outputs are under
 `bootimage_work/variants/`.
 The canonical matrix is `bootimage_work/variants/variant-matrix.sh`; both build
-drivers and release packaging consume it. Its two Zorro III rows build the
-RasterIX design at their normal release paths.
+drivers and release packaging consume it. The two Zorro III rows select the
+RasterIX firmware ELF set and build RasterIX with stencil: `zorro3` uses E7M
+capture and `zorro3-aga` uses C28 capture. The Zorro II and A500 rows have
+neither RasterIX nor stencil.
 
-From Git Bash on Windows, use the PowerShell builder. RasterIX builders must
-end with their output-path option; use the C28 form for the AGA matrix row:
+From Git Bash on Windows, use the PowerShell builder. Both RasterIX commands
+must include `-RasterIXStencil` and end with `-OutputBitstream`, so the
+variant builder can append the output path. Use `-CaptureC28` for `zorro3-aga`:
 
 ```bash
 BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1" \
-RASTERIX_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 -RasterIX -OutputBitstream" \
-RASTERIX_C28_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 -RasterIX -CaptureC28 -OutputBitstream" \
+RASTERIX_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 -RasterIX -RasterIXStencil -OutputBitstream" \
+RASTERIX_C28_BITSTREAM_BUILDER="powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 -RasterIX -RasterIXStencil -CaptureC28 -OutputBitstream" \
   ./build_variant_bitstreams.sh
 ```
 
-### Optional RasterIX stencil
+### RasterIX stencil
 
-A RasterIX EF build can add a four-bit stencil buffer with per-bit write
-masking. It is off by default and the release and variant builders do not pass
-it. Pass `-RasterIXStencil` with `-RasterIX` to `build_bitstream.ps1` on
-Windows, or `--rasterix-stencil` with `--rasterix` to `build_bitstream.sh`
-(`zz9000_project.tcl` takes the same `--rasterix-stencil`). Use an explicit
-output path outside `bootimage_work/` for experimental builds, for example:
+The four-bit stencil buffer supports per-bit write masking. Release builders
+enable it on both RasterIX variants. In standalone builds, stencil defaults
+to off. For a stencil diagnostic, pass `-RasterIXStencil` with `-RasterIX`
+to `build_bitstream.ps1`, or `--rasterix-stencil` with `--rasterix` to
+`build_bitstream.sh`. `zz9000_project.tcl` accepts the same long options.
+Write the diagnostic bitstream outside `bootimage_work/`, for example:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File ./build_bitstream.ps1 `
@@ -287,19 +292,20 @@ writes and masked stencil clears apply the write mask per bit; a clear is
 clipped to the framebuffer and scissor. The register and target rules are in
 `rtl/zz9k_rix/README.md`, the RTL changes in `rtl/rasterix/PATCHES.md`.
 
-The stencil build also defines `VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE`
-(`zz9000_project.tcl` adds it with `--rasterix-stencil`). It makes
-`video_formatter.v` register the overlay source-position floors in the staging
-cycle that already holds the position, 24 flip-flops with the same latency and
-the same pixels. That image fills about 97.5% of the slices, and without the
-stage the overlay sample-weight path (position register, floor compare, edge
-decode, then the sync-reset pin of the weight registers) missed the +0.100 ns
-pixel-clock setup floor at +0.054 ns under Explore placement. The other
-builds do not define it. With the stage in the stencil-off image the gate
-failed at +0.077 ns under Default placement on a different path (the line-wrap
-compare in `video_source_sync.v` into the reset pins of `bound_max_raw`), while
-the unmodified formatter passes at +0.176 ns. Those builds, and the committed
-bitstreams made from them, therefore keep the original formatter.
+Only stencil-enabled builds define `VIDEO_FORMATTER_OVERLAY_FLOOR_STAGE`.
+It makes `video_formatter.v` register the overlay source-position floors in
+the cycle that already stages the position. This adds 24 flip-flops without
+changing latency or pixel output. Builds without stencil keep the original
+formatter.
+
+In the earlier timing qualification, the stencil image used about 97.5% of
+the slices. Without the stage, Explore placement gave the overlay sample-weight
+path +0.054 ns of setup slack, below the +0.100 ns pixel-clock floor. The path
+ran from the position register through the floor compare and edge decode to
+the weight registers' synchronous reset pins. In a stencil-off comparison
+with Default placement, adding the stage yielded +0.077 ns on a different
+path, from the line-wrap compare in `video_source_sync.v` to the reset pins of
+`bound_max_raw`. The original formatter passed that comparison at +0.176 ns.
 
 The directed XSim proof of the masked writes and clears, the scissor bounds,
 the neighbouring DDR bytes and the write ordering runs with
@@ -411,8 +417,8 @@ python3 test/video/run_variant_elaboration.py
 
 The formatter, overlay scaling and source-sync simulations also instantiate
 `test/video/overlay_floor_check.v`. It compares the registered overlay floors
-of the optional stage described under the stencil option with the
-combinational expression on every cycle and fails the run on any difference;
+of the [stencil-only stage](#rasterix-stencil) with the combinational
+expression on every cycle and fails the run on any difference;
 without the stage it checks the combinational wires. To run the three
 simulations with the stage, copy the tree and put this line first in the
 copy's `video_formatter.v`:

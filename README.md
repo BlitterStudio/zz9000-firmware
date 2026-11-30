@@ -47,7 +47,10 @@ commented [`ZZ9000.CFG`](ZZ9000.CFG) sample.
 3. Power-cycle the Amiga.
 
 The release matrix selects the matching `ZZ9000OS` ARM image and bitstream for
-each board variant. Both Zorro III variants use the RasterIX-enabled image.
+each board variant. Both Zorro III variants pair the RasterIX-enabled ARM
+image with a bitstream that has four-bit stencil for
+[AAR apps using the matching MiniGL module](docs/minigl-module.md#app-stencil).
+The Zorro II and A500 variants have neither RasterIX nor stencil.
 
 ## Configure the card
 

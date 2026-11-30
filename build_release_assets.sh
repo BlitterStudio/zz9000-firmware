@@ -133,9 +133,10 @@ case "$ELF_SET" in
 esac
 
 validate_qualifications() {
-    local args=("$QUALIFICATION_RECORD") variant bitstream label
-    while IFS='|' read -r variant bitstream label _; do
-        args+=("$variant" "$bitstream")
+    local args=("$QUALIFICATION_RECORD") row variant bitstream
+    while IFS= read -r row; do
+        IFS='|' read -r variant bitstream _ <<< "$row"
+        args+=("$variant" "$bitstream" "${row##*|}")
     done < <(variant_matrix_rows)
 
     "$PYTHON" - "${args[@]}" <<'PY'
@@ -154,8 +155,8 @@ if record.get("schema_version") != 1 or not isinstance(record.get("variants"), d
     raise SystemExit(f"[release] invalid qualification record schema: {record_path}")
 
 errors = []
-for index in range(2, len(sys.argv), 2):
-    variant, bitstream_path = sys.argv[index:index + 2]
+for index in range(2, len(sys.argv), 3):
+    variant, bitstream_path, elf_set = sys.argv[index:index + 3]
     bitstream = Path(bitstream_path)
     entry = record["variants"].get(variant)
     if not bitstream.is_file():
@@ -178,6 +179,9 @@ for index in range(2, len(sys.argv), 2):
         continue
     if entry["gate_passed"] is not True:
         errors.append(f"{variant}: qualification gate did not pass")
+        continue
+    if entry.get("rasterix_stencil", False) is not (elf_set == "rasterix"):
+        errors.append(f"{variant}: stencil qualification does not match release matrix")
         continue
     actual = hashlib.sha256(bitstream.read_bytes()).hexdigest()
     if entry["sha256"] != actual:

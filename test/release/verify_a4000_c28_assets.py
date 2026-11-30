@@ -89,32 +89,30 @@ def verify_qualification_gate():
             "ZZ9000_QUALIFICATION_RECORD": record_path.as_posix(),
         }
 
-        record["variants"]["zorro3"]["sha256"] = "0" * 64
-        record_path.write_text(json.dumps(record), encoding="utf-8")
-        mismatch = subprocess.run(
-            [BASH, "./build_release_assets.sh", "--check-qualification"],
-            cwd=ROOT,
-            env=environment,
-            capture_output=True,
-            text=True,
-        )
-        if mismatch.returncode == 0:
-            raise ValueError("qualification gate accepted a mismatched bitstream SHA256")
+        def check():
+            record_path.write_text(json.dumps(record), encoding="utf-8")
+            return subprocess.run(
+                [BASH, "./build_release_assets.sh", "--check-qualification"],
+                cwd=ROOT, env=environment, capture_output=True, text=True,
+            )
 
-        record["variants"]["zorro3"]["sha256"] = hashlib.sha256(
-            (ROOT / record["variants"]["zorro3"]["bitstream"]).read_bytes()
-        ).hexdigest()
-        record_path.write_text(json.dumps(record), encoding="utf-8")
-        match = subprocess.run(
-            [BASH, "./build_release_assets.sh", "--check-qualification"],
-            cwd=ROOT,
-            env=environment,
-            capture_output=True,
-            text=True,
-        )
+        match = check()
         if match.returncode != 0:
             raise ValueError(f"qualification gate rejected matching records: {match.stderr}")
-    print("PASS release qualification gate rejects SHA mismatch and accepts matching records")
+
+        entry = record["variants"]["zorro3"]
+        sha = entry["sha256"]
+        entry["sha256"] = "0" * 64
+        mismatch = check()
+        if mismatch.returncode == 0 or "bitstream SHA256 does not match" not in mismatch.stderr:
+            raise ValueError("qualification gate did not reject a mismatched bitstream SHA256")
+
+        entry["sha256"] = sha
+        entry.pop("rasterix_stencil")
+        mismatch = check()
+        if mismatch.returncode == 0 or "stencil qualification does not match" not in mismatch.stderr:
+            raise ValueError("qualification gate did not reject a stencil-off RasterIX record")
+    print("PASS release qualification gate accepts matching records and rejects wrong SHA or stencil mode")
 
 
 def main():

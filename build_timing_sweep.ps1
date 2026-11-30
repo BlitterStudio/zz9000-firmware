@@ -151,6 +151,7 @@ function Update-QualificationRecord {
         source_revision = $sourceRevision
         build_id = $BuildId
         placement_directive = $SelectedAttempt.Directive
+        rasterix_stencil = ($Definition.ElfSet -eq 'rasterix')
         pixel_slack_ns = [ordered]@{ setup = $SelectedAttempt.PixelSetupNs; hold = $SelectedAttempt.PixelHoldNs }
         overall_slack_ns = [ordered]@{ setup = $SelectedAttempt.OverallSetupNs; hold = $SelectedAttempt.OverallHoldNs }
         i2s_slack_ns = [ordered]@{ setup = $SelectedAttempt.I2sSetupNs }
@@ -253,7 +254,7 @@ try {
         $builderArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $snapshotRoot 'build_bitstream.ps1'), '-OutputBitstream', $bitstream)
         if ($VivadoBat) { $builderArgs += @('-VivadoBat', $VivadoBat) }
         if ($variantDefinition.CaptureC28 -eq 1) { $builderArgs += '-CaptureC28' }
-        if ($RasterIX) { $builderArgs += '-RasterIX' }
+        if ($RasterIX) { $builderArgs += @('-RasterIX', '-RasterIXStencil') }
         Write-Host "[timing-sweep] ${Variant}: $directive"
         $savedErrorActionPreference = $ErrorActionPreference
         try {

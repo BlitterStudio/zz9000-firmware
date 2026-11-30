@@ -229,9 +229,14 @@ and does not use a primitive draw. Unsupported state reports
 
 ### App stencil
 
-Bindings that request `AAR_ZZ9000_GL_BIND_STENCIL4` need RasterIX EF with
-the STN1 capability. The module returns `AAR_E_NOSYS` if the renderer
-cannot provide stencil, `AAR_E_NOMEM` if it cannot allocate the attachment,
+The `zorro3` (E7M) and `zorro3-aga` (C28) release builds include RasterIX EF
+with the STN1 stencil capability. Zorro II and A500 release builds include
+neither RasterIX nor stencil. To use stencil, install the matching
+`ZZ9K/MINIGL.ZZM` with the stencil-capable BOOT image and request
+`AAR_ZZ9000_GL_BIND_STENCIL4` at bind.
+
+The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
+`AAR_E_NOMEM` if it cannot allocate the attachment,
 and `AAR_E_INVAL` for dimensions outside 1 to 1024 pixels wide by 1 to 768
 pixels high. The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil

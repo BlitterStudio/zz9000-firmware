@@ -36,7 +36,7 @@ if [ -n "${RASTERIX_BITSTREAM_BUILDER:-}" ]; then
 elif [ -n "${BITSTREAM_BUILDER:-}" ]; then
     RASTERIX_BUILDER_CMD=()
 else
-    RASTERIX_BUILDER_CMD=(./build_bitstream.sh --rasterix --output)
+    RASTERIX_BUILDER_CMD=(./build_bitstream.sh --rasterix --rasterix-stencil --output)
 fi
 
 if [ -n "${RASTERIX_C28_BITSTREAM_BUILDER:-}" ]; then
@@ -45,7 +45,7 @@ if [ -n "${RASTERIX_C28_BITSTREAM_BUILDER:-}" ]; then
 elif [ -n "${BITSTREAM_BUILDER:-}" ]; then
     RASTERIX_C28_BUILDER_CMD=()
 else
-    RASTERIX_C28_BUILDER_CMD=(./build_bitstream.sh --rasterix --capture-c28 --output)
+    RASTERIX_C28_BUILDER_CMD=(./build_bitstream.sh --rasterix --capture-c28 --rasterix-stencil --output)
 fi
 
 MNTZORRO=mntzorro.v
@@ -206,12 +206,12 @@ for variant in "${selected[@]}"; do
     if variant_rasterix "$variant"; then
         if [ "$(variant_capture_c28 "$variant")" = 1 ] &&
            [ "${#RASTERIX_C28_BUILDER_CMD[@]}" -eq 0 ]; then
-            echo "ERROR: set RASTERIX_C28_BITSTREAM_BUILDER to a RasterIX C28 builder ending in its output-path option." >&2
+            echo "ERROR: set RASTERIX_C28_BITSTREAM_BUILDER to a RasterIX C28 builder that enables stencil and ends with its output-path option." >&2
             exit 1
         fi
         if [ "$(variant_capture_c28 "$variant")" != 1 ] &&
            [ "${#RASTERIX_BUILDER_CMD[@]}" -eq 0 ]; then
-            echo "ERROR: set RASTERIX_BITSTREAM_BUILDER to a RasterIX builder ending in its output-path option." >&2
+            echo "ERROR: set RASTERIX_BITSTREAM_BUILDER to a RasterIX builder that enables stencil and ends with its output-path option." >&2
             exit 1
         fi
     fi
