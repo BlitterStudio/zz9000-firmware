@@ -377,9 +377,10 @@ module videocap_sampler #(
     output reg         cap_ntsc,
     /* Doubled-scan source (DblPAL, DblNTSC, Euro72, Multiscan: a line of
      * 900..1100 capture clocks at 28 MHz, one pixel per clock) and a
-     * 24 kHz one (Super72, ~1230 clocks, two clocks a pixel), decided
-     * per frame from the measured line period like the standard is from
-     * the line count.  cap_tall: the woven frame holds more than 512 rows
+     * 24 kHz one (Super72, ~1230 clocks, two clocks a pixel). The measured
+     * line period sets the initial class; changing it requires agreement
+     * across two consecutive fields.
+     * cap_tall: the woven frame holds more than 512 rows
      * (the ARM picks x1 instead of x2 for full-width output). */
     output reg         cap_doubled = 0,
     output reg         cap_short = 0,
@@ -659,15 +660,28 @@ wire frame_sync = (CSYNC_VSYNC != 0) ?
     (hs[6:1] == 6'b000111 && hs_pulse_width >= 8'd128) :
     (vs[6:1] == 6'b111000);
 wire line_sync = (hs[6:1] == 6'b000111);
-/* The class is set from the field's longest line period, not the last
- * sync-edge interval: a composite 15 kHz source's equalisation burst
- * ends on a half-line, which would misread as doubled / short.  The
- * max over the field is the video-line period for 15 kHz (the burst's
- * half-lines are shorter) and the only period for doubled / 24 kHz
- * sources (no burst half-lines).  Falls back to phase_line_period when
- * no line has been seen (first field after reset). */
-wire [11:0] class_period = (field_max_period != 0) ?
-    field_max_period : phase_line_period;
+/* THE CLASS REQUEST, from the field's longest line period
+ * (field_max_period, in capture clocks), not the last sync-edge
+ * interval: a composite 15 kHz source's equalisation burst ends on a
+ * half-line, which would misread as doubled / short.  The max over the
+ * field is the video-line period for 15 kHz (the burst's half-lines
+ * are shorter) and the only period for doubled / 24 kHz sources (no
+ * burst half-lines).  A field that measured no line below
+ * LINE_PERIOD_CAP makes no request: the last single interval it could
+ * fall back to is such a half-line or a value from before the
+ * boundary, and after a reset both it and the field maximum are zero,
+ * the reset class anyway. */
+wire class_measured = (field_max_period != 0);
+wire class_doubled_req = (field_max_period >= LINE_CLASS_FLOOR) &&
+                         (field_max_period < LINE_DOUBLED_MAX);
+wire class_short_req   = (field_max_period >= LINE_CLASS_FLOOR) &&
+                         (field_max_period < LINE_SHORT_MAX);
+/* Candidate from the preceding boundary. An unmeasured field breaks
+ * agreement without changing the committed class. */
+reg class_doubled_cand = 0;
+reg class_short_cand = 0;
+reg class_candidate_valid = 0;
+reg class_measured_since_reset = 0;
 // After a clock reset, discard two field boundaries while timing and the
 // pixel-pair grid settle. Clock loss invalidates readiness even if cap_clk stops.
 reg [1:0] recovery_fields = 0;
@@ -951,6 +965,9 @@ always @(posedge cap_clk) begin
         cap_prev_ymax_valid <= 0;
         cap_interlace <= 0; cap_ntsc <= 0; cap_shres <= 0;
         cap_doubled <= 0; cap_short <= 0; cap_tall <= 0;
+        class_doubled_cand <= 0; class_short_cand <= 0;
+        class_candidate_valid <= 0;
+        class_measured_since_reset <= 0;
         cap_x_done <= 0;
         lace_field <= 0; next_lace_field <= 0;
         shortlines <= 0; hs_pulse_width <= 0;
@@ -1227,15 +1244,24 @@ always @(posedge cap_clk) begin
     end
 
     if (frame_sync) begin
-        /* The line class for the frame now starting.  class_period is
-         * the field's longest line (the video line for 15 kHz, the only
-         * line for doubled / 24 kHz), not the last sync-edge interval,
-         * which a composite equalisation burst would leave at a half
-         * line and misread as doubled / short. */
-        cap_doubled <= (class_period >= LINE_CLASS_FLOOR) &&
-                       (class_period < LINE_DOUBLED_MAX);
-        cap_short   <= (class_period >= LINE_CLASS_FLOOR) &&
-                       (class_period < LINE_SHORT_MAX);
+        /* Skip the reset-straddling field. Classify on the first usable
+         * measurement, even if recovery ended without one. Subsequent
+         * changes need agreement at two consecutive boundaries. */
+        if (class_measured && recovery_fields != 2'd2) begin
+            if (!class_measured_since_reset ||
+                (class_candidate_valid &&
+                 class_doubled_req == class_doubled_cand &&
+                 class_short_req == class_short_cand)) begin
+                cap_doubled <= class_doubled_req;
+                cap_short   <= class_short_req;
+            end
+            class_doubled_cand <= class_doubled_req;
+            class_short_cand   <= class_short_req;
+            class_candidate_valid <= 1;
+            class_measured_since_reset <= 1;
+        end else begin
+            class_candidate_valid <= 0;
+        end
         field_max_period <= 0;
         /* Interlace detection.  15 kHz keeps its hardware-proven rules
          * (400+ lines a field is progressive; otherwise the VSYNC

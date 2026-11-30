@@ -129,9 +129,10 @@ sequence overwrites `REG_ZZ_USER1` and `REG_ZZ_USER2`, which the RTG driver
 caches as blitter operands, so later blits can use the wrong values.
 
 `VCAP_LIVE_EFFECTIVE_CROP` at host offset `0x140c` reports the resolved
-capture-domain automatic crop. `REG_ZZ_VIDEOCAP_STATS` (`0x4e`) reports the
-ten-bit frame line count in both word halves, including the upper half used by
-Zorro II reads.
+capture-domain automatic crop. After initial classification, the line class
+used for automatic crop changes only after two consecutive fields agree.
+`REG_ZZ_VIDEOCAP_STATS` (`0x4e`) reports the ten-bit frame line count in both
+word halves, including the upper half used by Zorro II reads.
 
 ## Scanlines and card options
 

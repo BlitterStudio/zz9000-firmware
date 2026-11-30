@@ -433,6 +433,13 @@ only the xsim run covers:
 bash test/video/run_formatter_verilator_sim.sh
 ```
 
+The native capture sampler's recovery gate and two-field line-class hysteresis
+run in Verilator on the xsim recovery testbench, and the workflow runs them:
+
+```bash
+bash test/video/run_videocap_recovery_verilator.sh
+```
+
 ## Tool lookup and CI
 
 `build_bootimage.sh` locates bootgen in this order: `BOOTGEN`, `bootgen` on
