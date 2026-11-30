@@ -4,6 +4,7 @@
 # An empty ELF set uses the standard firmware. A non-empty ELF set is packaged
 # only with its matching firmware build, so an FPGA-only variant can never ship
 # with firmware that probes an unmapped peripheral.
+# The rasterix release rows build the stencil attachment into the FPGA.
 VARIANT_MATRIX=(
     'zorro3|bootimage_work/zz9000_ps_wrapper.bit|Zorro III, A3000/A4000, E7M capture, RasterIX|0|1|0|0|0|1|0|rasterix'
     'zorro3-aga|bootimage_work/variants/zz9000_ps_wrapper-zorro3-aga.bit|A4000/A4000T AGA video-slot capture, Zorro III Fast RAM, RasterIX|0|1|0|0|0|1|1|rasterix'

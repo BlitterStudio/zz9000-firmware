@@ -3,17 +3,18 @@
   "variants": {
     "zorro3-aga": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-zorro3-aga.bit",
-      "sha256": "4ee970b7e180715f625ce3d3b185742364caec76fbba6c1bdb76f1a9b6db48a3",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
-      "placement_directive": "ExtraTimingOpt",
+      "sha256": "b9399dc107923fc526f452394e48cf2f57f84ef1e42c60ddb711c88ba52ede48",
+      "source_revision": "392fc6e7d0606864a883c5f70e2aa69e01d85e25",
+      "build_id": "392fc6e7",
+      "placement_directive": "Default",
+      "rasterix_stencil": true,
       "pixel_slack_ns": {
-        "setup": 0.142,
-        "hold": 0.034
+        "setup": 0.285,
+        "hold": 0.025
       },
       "overall_slack_ns": {
-        "setup": 0.142,
-        "hold": 0.034
+        "setup": 0.149,
+        "hold": 0.013
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -26,16 +27,17 @@
     },
     "zorro3": {
       "bitstream": "bootimage_work/zz9000_ps_wrapper.bit",
-      "sha256": "96c992f2f424fb07612badbe539b1899bf7265fbba2ef25421f4231a32295d2a",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
-      "placement_directive": "Explore",
+      "sha256": "67d9bc724c3875c6f9886e29570a15b7936079117ea3473fe209d1030b8c4d23",
+      "source_revision": "392fc6e7d0606864a883c5f70e2aa69e01d85e25",
+      "build_id": "392fc6e7",
+      "placement_directive": "Default",
+      "rasterix_stencil": true,
       "pixel_slack_ns": {
-        "setup": 0.308,
-        "hold": 0.013
+        "setup": 0.169,
+        "hold": 0.021
       },
       "overall_slack_ns": {
-        "setup": 0.237,
+        "setup": 0.105,
         "hold": 0.013
       },
       "i2s_slack_ns": {
