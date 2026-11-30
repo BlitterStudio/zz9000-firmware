@@ -29,9 +29,11 @@ differential:
 
 
 
-minigl_raster_test: minigl_raster_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c $(RIX_BACKEND)
+minigl_raster_test: minigl_raster_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c \
+	$(MINIGL_MODULE_BACKEND)/minigl_platform.c $(RIX_BACKEND)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
-minigl_polygon_test: minigl_polygon_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c $(RIX_BACKEND)
+minigl_polygon_test: minigl_polygon_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c \
+	$(MINIGL_MODULE_BACKEND)/minigl_platform.c $(RIX_BACKEND)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 rix_core_test: rix_core_test.c $(MINIGL_MODULE_BACKEND)/rix_cmd.c $(MINIGL_MODULE_BACKEND)/rix_setup.c
