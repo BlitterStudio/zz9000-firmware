@@ -727,8 +727,9 @@ replacement or removal and is subject to the usual event drop rules.
 
 **GL.** The optional [MiniGL module](minigl-module.md#contexts-and-aar-apps)
 exposes its supported GL 1.1 additions through the AAR table. Test the
-table slot before calling an optional operation. Display lists and the
-attribute stack are unavailable.
+table slot before calling an optional operation. Display lists need both
+BOOT and MINIGL.ZZM with [app-host 4.3 support](minigl-module.md#app-display-lists).
+The attribute stack is unavailable.
 
 To require a four-bit stencil attachment, pass `AAR_ZZ9000_GL_BIND_STENCIL4`
 to `aar_zz9000_gl_bind_flags`. If the module cannot supply stencil,

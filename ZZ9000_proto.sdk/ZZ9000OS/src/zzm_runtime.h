@@ -44,11 +44,13 @@ enum zzm_service_id {
 #define ZZM_SERVICE_HOST_WINDOW_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_PALETTE_V3 ZZM_SERVICE_VERSION(3U, 0U)
 /* V4: display_flags became display_latest (1 while the display is card-owned).
- * V4.1 appends mailbox presentation. V4.2 adds per-frame feedback.
+ * V4.1 appends mailbox presentation, V4.2 adds per-frame feedback and
+ * V4.3 declares which added GL slots the resident can marshal.
  * A module asks for V4 and checks the minor and size before using extensions. */
 #define ZZM_SERVICE_APP_GL_HOST_V4 ZZM_SERVICE_VERSION(4U, 0U)
 #define ZZM_SERVICE_APP_GL_HOST_V4_1 ZZM_SERVICE_VERSION(4U, 1U)
 #define ZZM_SERVICE_APP_GL_HOST_V4_2 ZZM_SERVICE_VERSION(4U, 2U)
+#define ZZM_SERVICE_APP_GL_HOST_V4_3 ZZM_SERVICE_VERSION(4U, 3U)
 #define ZZM_SERVICE_PROFILE_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_TRANSPORT_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_GRAPHICS_HW_V3 ZZM_SERVICE_VERSION(3U, 0U)
@@ -228,7 +230,10 @@ typedef struct zzm_app_gl_host_service {
     /* Run one nonblocking module presentation step with its app selected.
      * Only the core-1 system thread may enter the callback. */
     int (*poll_present)(uint32_t generation, int (*poll)(void));
+    /* V4.3: SVC operations the resident can safely marshal. */
+    uint32_t svc_gl_flags;
 } zzm_app_gl_host_service_t;
+#define ZZM_APP_GL_SVC_DISPLAY_LISTS 1U
 #define ZZM_DISPLAY_PRESENT_NO_DIRTY 1U
 
 typedef struct zzm_profile_service {

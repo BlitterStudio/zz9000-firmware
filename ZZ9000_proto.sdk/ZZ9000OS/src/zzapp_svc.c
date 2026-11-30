@@ -224,6 +224,9 @@ typedef struct {
     uint32_t generation;
     uint32_t active_texture;
     uint32_t error;
+    uint16_t list_mode;
+    uint8_t list_in_begin;
+    uint8_t exact_array_state;
     uint8_t in_begin;
     uint8_t lock_held;
     uint8_t strings_cached;
@@ -810,6 +813,7 @@ static inline void gl_telemetry_frontend_end(svc_state_t *st)
 #define OUT_COUNT(a, n, e) P(a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_COUNT, n, e, 0U)
 #define IN_STRING(a) P(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_STRING, 0U, STRING_BYTES, 1U)
 #define IN_PIXELS(a, n, f, t) { a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_PIXELS, n, 1U, 0U, 0U, f, t }
+#define IN_PIXELS_NULL(a, n, f, t) { a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_PIXELS, n, 1U, 0U, 1U, f, t }
 #define OUT_PIXELS(a, n, f, t) { a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_GL_PIXELS, n, 1U, 0U, 0U, f, t }
 #define OUT_GL_GET(a, e) P(a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_GL_GET, 0U, e, 1U)
 #define IN_GL_VECTOR(a, p) P(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_VECTOR, p, sizeof(float), 1U)
@@ -987,7 +991,7 @@ static const zzapp_svc_descriptor_t gl_descriptors[GL_COUNT] = {
     DF(0, 4, ZZAPP_SVC_RETURN_VOID, N, N, N), DF(0, 3, ZZAPP_SVC_RETURN_VOID, N, N, N),
     DF(0, 3, ZZAPP_SVC_RETURN_VOID, N, N, N), DF(0, 12, ZZAPP_SVC_RETURN_VOID, N, N, N),
     DF(0, 12, ZZAPP_SVC_RETURN_VOID, N, N, N),
-    [GL_SLOT(TexImage2D)] = D(9, ZZAPP_SVC_RETURN_VOID, IN_PIXELS(8, 3, 6, 7), N, N),
+    [GL_SLOT(TexImage2D)] = D(9, ZZAPP_SVC_RETURN_VOID, IN_PIXELS_NULL(8, 3, 6, 7), N, N),
     [GL_SLOT(TexSubImage2D)] = D(9, ZZAPP_SVC_RETURN_VOID, IN_PIXELS(8, 4, 6, 7), N, N),
     G3(TexParameteri, ZZAPP_SVC_RETURN_VOID), DF(2, 1, ZZAPP_SVC_RETURN_VOID, N, N, N),
     G3(TexEnvi, ZZAPP_SVC_RETURN_VOID), DF(2, 1, ZZAPP_SVC_RETURN_VOID, N, N, N),
@@ -1045,6 +1049,12 @@ static const zzapp_svc_descriptor_t gl_descriptors[GL_COUNT] = {
     G2(TexCoord2i, ZZAPP_SVC_RETURN_VOID), G1(IsTexture, ZZAPP_SVC_RETURN_INT),
     G8(CopyTexImage2D, ZZAPP_SVC_RETURN_VOID), G8(CopyTexSubImage2D, ZZAPP_SVC_RETURN_VOID),
     [GL_SLOT(ClipPlane)] = D(2, ZZAPP_SVC_RETURN_VOID, IN_FIXED(1, 32U, 1U), N, N),
+    G1(GenLists, ZZAPP_SVC_RETURN_INT), G2(NewList, ZZAPP_SVC_RETURN_VOID),
+    G0(EndList, ZZAPP_SVC_RETURN_VOID), G1(CallList, ZZAPP_SVC_RETURN_VOID),
+    [GL_SLOT(CallLists)] = D(3, ZZAPP_SVC_RETURN_VOID,
+                           OPT(2, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_LIST_NAMES, 0U, 1U, 0U),
+                           N, N),
+    G2(DeleteLists, ZZAPP_SVC_RETURN_VOID), G1(ListBase, ZZAPP_SVC_RETURN_VOID),
     [GL_SLOT(TexEnvfv)] = D(3, ZZAPP_SVC_RETURN_VOID, IN_GL_VECTOR(2, 1), N, N)
 };
 
@@ -1281,7 +1291,8 @@ int zzapp_svc_check_user(const zzapp_as_t *as, uint32_t address, uint32_t bytes,
 static uint32_t gl_type_bytes(uint32_t type)
 {
     switch (type) {
-    case GL_BYTE: case GL_UNSIGNED_BYTE: return 1U;
+    case GL_BYTE: case GL_UNSIGNED_BYTE:
+    case 0x7018U: case 0x7019U: return 1U; /* MGL_UBYTE_BGRA, MGL_UBYTE_ARGB */
     case GL_SHORT: case GL_UNSIGNED_SHORT: return 2U;
     case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: return 4U;
     case GL_DOUBLE: return 8U;
@@ -1317,52 +1328,88 @@ static gl_client_array_t *gl_client_array(gl_client_state_t *state,
         return &state->texcoord[state->active_texture];
     return NULL;
 }
+static int gl_client_in_begin(const gl_client_state_t *state)
+{
+    return state->in_begin || state->list_in_begin;
+}
+
 static void gl_record_client_call(svc_state_t *st, uint32_t number,
                                   const uint32_t *args)
 {
     gl_client_state_t *state = &st->gl_client;
     gl_client_array_t *array;
 
-    if (number == GL_SLOT(Begin)) {
-        if (!state->in_begin)
-            state->in_begin = 1U;
+    /* Replay cannot change the enclosing Begin/End state or client bindings.
+     * Mirror only app-issued Begin/End and the compile-time syntax. */
+    if (number == GL_SLOT(NewList)) {
+        if (!state->in_begin && !state->list_mode && args[0] &&
+            (args[1] == ZZAPP_GL_COMPILE || args[1] == ZZAPP_GL_COMPILE_AND_EXECUTE))
+            state->list_mode = (uint16_t)args[1];
         return;
     }
-    if (number == GL_SLOT(End)) {
-        if (state->in_begin)
-            state->in_begin = 0U;
+    if (number == GL_SLOT(EndList)) {
+        if (!gl_client_in_begin(state))
+            state->list_mode = 0U;
         return;
     }
-    if (number == GL_SLOT(NormalPointer)) {
-        if (!state->in_begin) {
-            array = &state->normal;
-            array->size = args[0] == GL_FLOAT && (int32_t)args[1] >= 0 &&
-                          args[2] ? 3 : 0;
-            array->type = GL_FLOAT;
-            array->stride = (int32_t)args[1];
-            array->pointer = args[2];
+    if (number == GL_SLOT(Begin) || number == GL_SLOT(End)) {
+        uint8_t begin = number == GL_SLOT(Begin);
+
+        if (state->list_mode) {
+            if (begin && args[0] > ZZAPP_GL_LAST_PRIMITIVE)
+                return;
+            state->list_in_begin = begin;
+            if (state->list_mode == ZZAPP_GL_COMPILE)
+                return;
         }
+        state->in_begin = begin;
+        return;
+    }
+    if (gl_client_in_begin(state))
+        return;
+    if (number == GL_SLOT(NormalPointer)) {
+        array = &state->normal;
+        array->size = args[0] == GL_FLOAT && (int32_t)args[1] >= 0 && args[2] ? 3 : 0;
+        array->type = GL_FLOAT;
+        array->stride = (int32_t)args[1];
+        array->pointer = args[0] == GL_FLOAT && array->stride >= 0 ? args[2] : 0U;
         return;
     }
     array = gl_client_array(state, number);
     if (array) {
-        int32_t size = (int32_t)args[0];
-        int32_t stride = (int32_t)args[2];
+        int32_t size = (int32_t)args[0], stride = (int32_t)args[2];
+        uint32_t type = args[1];
+        int valid;
 
-        if (state->in_begin)
+        if (!state->exact_array_state) {
+            /* Older modules supplied their own array argument rules. */
+            if (size > 0 && size <= 4 && stride >= 0 && gl_type_bytes(type)) {
+                array->size = size;
+                array->type = type;
+                array->stride = stride;
+                array->pointer = args[3];
+            }
             return;
-        if (size > 0 && size <= 4 && stride >= 0 && gl_type_bytes(args[1])) {
-            array->size = size;
-            array->type = args[1];
-            array->stride = stride;
-            array->pointer = args[3];
         }
+
+        if (number == GL_SLOT(VertexPointer))
+            valid = size >= 2 && (type == GL_FLOAT || type == GL_INT);
+        else if (number == GL_SLOT(ColorPointer))
+            valid = size >= 3 && gl_type_bytes(type) &&
+                (type != 0x7019U /* MGL_UBYTE_ARGB */ || size == 4);
+        else
+            valid = size >= 1 && type == GL_FLOAT;
+        /* A rejected binding clears the frontend's pointer. */
+        array->pointer = valid && size <= 4 && stride >= 0 ? args[3] : 0U;
+        array->size = array->pointer ? size : 0;
+        array->type = type;
+        array->stride = stride;
         return;
     }
     if (number == GL_SLOT(ClientActiveTextureARB)) {
-        if (state->in_begin)
-            return;
-        if (args[0] >= GL_TEXTURE0 && args[0] < GL_TEXTURE0 + GL_TEXTURE_UNITS)
+        uint32_t units = state->exact_array_state ? 2U : GL_TEXTURE_UNITS;
+
+        if (args[0] >= GL_TEXTURE0 && args[0] < GL_TEXTURE0 + units)
             state->active_texture = args[0] - GL_TEXTURE0;
         return;
     }
@@ -1370,7 +1417,7 @@ static void gl_record_client_call(svc_state_t *st, uint32_t number,
         gl_pixel_store_t *store;
         int32_t value = (int32_t)args[1];
 
-        if (state->in_begin || value < 0)
+        if (value < 0)
             return;
         if (args[0] >= 0x0d00U && args[0] <= 0x0d05U)
             store = &state->pack;
@@ -1393,8 +1440,6 @@ static void gl_record_client_call(svc_state_t *st, uint32_t number,
         number == GL_SLOT(DisableClientState)) {
         uint8_t enabled = number == GL_SLOT(EnableClientState);
 
-        if (state->in_begin)
-            return;
         if (args[0] == GL_VERTEX_ARRAY) state->vertex.enabled = enabled;
         else if (args[0] == GL_COLOR_ARRAY) state->color.enabled = enabled;
         else if (args[0] == GL_NORMAL_ARRAY) state->normal.enabled = enabled;
@@ -1575,54 +1620,26 @@ static int frame_arguments(const zzapp_as_t *as, const zzapp_svc_frame_t *frame,
     return AAR_OK;
 }
 static int gl_pixel_bytes(const svc_state_t *st, const uint32_t args[SVC_MAX_WORDS],
-                          const zzapp_svc_pointer_t *pointer,
-                          uint32_t *bytes)
+                          const zzapp_svc_pointer_t *pointer, uint32_t *bytes)
 {
-    const gl_pixel_store_t *store;
-    uint32_t components;
-    uint32_t element;
+    const gl_pixel_store_t *store = pointer->direction == ZZAPP_SVC_POINTER_IN ?
+        &st->gl_client.unpack : &st->gl_client.pack;
     uint32_t first = pointer->length_argument;
-    uint32_t format = args[pointer->format_argument];
-    uint32_t type = args[pointer->type_argument];
-    uint64_t pixel_bytes;
-    uint64_t source_width;
-    uint64_t row_bytes;
-    uint64_t length;
-    int32_t width = (int32_t)args[first];
-    int32_t height = (int32_t)args[first + 1U];
+    int32_t width = (int32_t)args[first], height = (int32_t)args[first + 1U];
+    zzapp_gl_pixel_layout_t layout;
 
     if (width <= 0 || height <= 0) {
         *bytes = 0U;
         return AAR_OK;
     }
-    switch (format) {
-    case 0x1903U: case 0x1906U: case 0x1909U: components = 1U; break;
-    case 0x190aU: components = 2U; break;
-    case 0x1907U: case 0x80e0U: components = 3U; break;
-    case 0x1908U: case 0x80e1U: components = 4U; break;
-    default: return AAR_E_FAULT;
-    }
-    switch (type) {
-    case 0x1400U: case 0x1401U: element = 1U; break;
-    case 0x1402U: case 0x1403U: element = 2U; break;
-    case 0x1404U: case 0x1405U: case 0x1406U: element = 4U; break;
-    case 0x8033U: case 0x8363U: components = 1U; element = 2U; break;
-    case 0x8034U: case 0x8035U: case 0x8367U: components = 1U; element = 4U; break;
-    default: return AAR_E_FAULT;
-    }
-    store = pointer->direction == ZZAPP_SVC_POINTER_IN ?
-        &st->gl_client.unpack : &st->gl_client.pack;
-    pixel_bytes = (uint64_t)components * element;
-    source_width = store->row_length ? store->row_length : (uint32_t)width;
-    row_bytes = source_width * pixel_bytes;
-    row_bytes = (row_bytes + store->alignment - 1U) &
-                ~(uint64_t)(store->alignment - 1U);
-    length = (uint64_t)store->skip_rows * row_bytes +
-             (uint64_t)store->skip_pixels * pixel_bytes +
-             ((uint64_t)(uint32_t)height - 1U) * row_bytes +
-             (uint64_t)(uint32_t)width * pixel_bytes;
-    if (length > UINT32_MAX) return AAR_E_FAULT;
-    *bytes = (uint32_t)length;
+    if (!zzapp_gl_pixel_layout((uint32_t)width, (uint32_t)height,
+                                zzapp_gl_pixel_size(args[pointer->format_argument],
+                                                   args[pointer->type_argument]),
+                                store->alignment ? store->alignment : 4U,
+                                store->row_length, store->skip_rows,
+                                store->skip_pixels, &layout))
+        return AAR_E_FAULT;
+    *bytes = layout.extent;
     return AAR_OK;
 }
 static int gl_indices_bytes(const uint32_t args[SVC_MAX_WORDS], uint32_t first,
@@ -1647,19 +1664,6 @@ static int gl_indices_bytes(const uint32_t args[SVC_MAX_WORDS], uint32_t first,
     *bytes = (uint32_t)length;
     return AAR_OK;
 }
-static uint32_t gl_vector_values(uint32_t pname)
-{
-    switch (pname) {
-    case 0x1204U: /* spot direction */
-        return 3U;
-    case 0x1200U: case 0x1201U: case 0x1202U: case 0x1203U:
-    case 0x1600U: case 0x1602U: /* AMBIENT..POSITION, EMISSION, AMBIENT_AND_DIFFUSE */
-    case 0x0B53U: case 0x0B66U: case 0x2201U: /* model ambient, fog/texenv color */
-        return 4U;
-    default:
-        return 1U;
-    }
-}
 /* Extent in bytes of one pointer argument. AAR_E_FAULT for a length no
  * address space holds, AAR_E_INVAL for a 64-bit service length the
  * firmware does not handle. */
@@ -1680,10 +1684,17 @@ static int pointer_bytes(const svc_state_t *st, const zzapp_svc_pointer_t *point
         return gl_pixel_bytes(st, args, pointer, bytes);
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_INDICES)
         return gl_indices_bytes(args, pointer->length_argument, bytes);
+    else if (pointer->length == ZZAPP_SVC_LENGTH_GL_LIST_NAMES) {
+        int32_t count = (int32_t)args[pointer->length_argument];
+
+        /* A bad count or type is a GL error and never reads the pointer. */
+        length = count > 0 ? (uint64_t)(uint32_t)count *
+            zzapp_gl_list_element_bytes(args[pointer->length_argument + 1U]) : 0U;
+    }
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_GET)
         length = zzapp_gl_get_values(args[0]) * pointer->element_bytes;
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_VECTOR)
-        length = gl_vector_values(args[pointer->length_argument]) * sizeof(float);
+        length = zzapp_gl_vector_values(args[pointer->length_argument]) * sizeof(float);
     else return AAR_OK;
     if (length > UINT32_MAX) return AAR_E_FAULT;
     *bytes = (uint32_t)length;
@@ -1962,6 +1973,7 @@ static int dispatch_bind(svc_state_t *st, uint32_t pid, const aar_gl *gl,
     }
     gl_client_reset(st);
     st->gl_client.generation = proc->generation;
+    st->gl_client.exact_array_state = AAR_GL_COVERS(gl, NewList) && gl->NewList;
     st->direct_gl = gl;
     *result = (uint32_t)(st->gl_alias ? (uintptr_t)st->gl_alias :
                          (uintptr_t)&table->table);
@@ -2028,7 +2040,8 @@ static int dispatch_gl(svc_state_t *st, uint32_t pid, const zzapp_svc_frame_t *f
         status = AAR_E_NOSYS;
         goto done;
     }
-    if (number == GL_SLOT(GetError) && st->gl_client.error) {
+    if (number == GL_SLOT(GetError) && st->gl_client.error &&
+        (!st->gl_client.exact_array_state || !gl_client_in_begin(&st->gl_client))) {
         *result = st->gl_client.error;
         st->gl_client.error = 0U;
         goto done;
@@ -2039,7 +2052,7 @@ static int dispatch_gl(svc_state_t *st, uint32_t pid, const zzapp_svc_frame_t *f
             offsetof(aar_gl, IsEnabled) + sizeof(gl->IsEnabled) &&
             gl->IsEnabled;
 
-        if (state->in_begin) {
+        if (gl_client_in_begin(state)) {
             if (!state->error)
                 state->error = GL_INVALID_OPERATION;
         } else if (number == GL_SLOT(LockArrays)) {
@@ -2069,6 +2082,13 @@ static int dispatch_gl(svc_state_t *st, uint32_t pid, const zzapp_svc_frame_t *f
     }
     if (number == GL_SLOT(GetString)) {
         uint32_t index = args[0] - GL_STRING_FIRST;
+
+        if (gl_client_in_begin(&st->gl_client)) {
+            if (!st->gl_client.error)
+                st->gl_client.error = GL_INVALID_OPERATION;
+            *result = 0U;
+            goto done;
+        }
 
         if (index >= GL_STRING_COUNT) {
             *result = 0U;
@@ -2139,6 +2159,7 @@ static uint8_t gl_fast_classify(uint32_t number)
     if (descriptor->result != ZZAPP_SVC_RETURN_VOID)
         flags |= GLF_RESULT;
     if (number == GL_SLOT(Begin) || number == GL_SLOT(End) ||
+        number == GL_SLOT(NewList) || number == GL_SLOT(EndList) ||
         number == GL_SLOT(NormalPointer) || number == GL_SLOT(VertexPointer) ||
         number == GL_SLOT(ColorPointer) || number == GL_SLOT(TexCoordPointer) ||
         number == GL_SLOT(ClientActiveTextureARB) ||
@@ -2388,8 +2409,8 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
         frame->r[0] = (uint32_t)AAR_E_FAULT;
         return;
     }
-    if (gl && (number == GL_SLOT(DrawArrays) ||
-               number == GL_SLOT(DrawElements)) &&
+    if (gl &&
+        (number == GL_SLOT(DrawArrays) || number == GL_SLOT(DrawElements)) &&
         !gl_validate_draw(&proc->as, st, number, args)) {
         if (!st->gl_client.error)
             st->gl_client.error = GL_INVALID_VALUE;
