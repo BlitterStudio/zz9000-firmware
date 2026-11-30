@@ -96,6 +96,42 @@ static inline int zzapp_gl_pixel_layout(uint32_t width, uint32_t height,
     return 1;
 }
 
+/* The DrawPixels subset is narrower than the texture upload formats. */
+static inline uint32_t zzapp_gl_draw_pixel_size(uint32_t format, uint32_t type)
+{
+    if (type == 0x1401U) {
+        if (format == 0x1908U) return 4U; /* RGBA */
+        if (format == 0x1909U) return 1U; /* LUMINANCE */
+    }
+    return format == 0x1902U && type == 0x1403U ? 2U : 0U;
+}
+
+/* Bitmap row length/skip pixels are in bits, alignment is in bytes.
+ * offset points at the first containing byte; bit is the index in it. */
+static inline int zzapp_gl_bitmap_layout(uint32_t width, uint32_t height,
+                                       uint32_t alignment, uint32_t row_length,
+                                       uint32_t skip_rows, uint32_t skip_pixels,
+                                       zzapp_gl_pixel_layout_t *out)
+{
+    uint64_t stride = ((uint64_t)(row_length ? row_length : width) + 7U) / 8U;
+    uint64_t rows = (uint64_t)skip_rows + height - 1U;
+    uint64_t row_end = ((uint64_t)skip_pixels + width + 7U) / 8U;
+    uint64_t extent;
+
+    if (!alignment)
+        return 0;
+    stride = (stride + alignment - 1U) & ~(uint64_t)(alignment - 1U);
+    if (stride > UINT32_MAX || rows > UINT32_MAX ||
+        (extent = rows * stride) > UINT32_MAX ||
+        extent + row_end > UINT32_MAX)
+        return 0;
+    out->offset = (uint32_t)(skip_rows * stride + skip_pixels / 8U);
+    out->stride = (uint32_t)stride;
+    out->row_bytes = (uint32_t)row_end - skip_pixels / 8U;
+    out->extent = (uint32_t)(extent + row_end);
+    return 1;
+}
+
 static inline uint32_t zzapp_gl_get_values(uint32_t pname)
 {
     switch (pname) {

@@ -1784,6 +1784,240 @@ static void test_app_display_lists(const zzm_minigl_ops_v1_t *ops, void *context
     display_pitch = old_pitch;
 }
 
+#if AAR_GL_SLOT_COUNT >= 127
+static void expect_native_rgb(const aar_gl *gl, int x, int y,
+                              uint8_t r, uint8_t g, uint8_t b)
+{
+    uint8_t pixel[4] = { 1U, 2U, 3U, 4U };
+
+    gl->ReadPixels(x, y, 1, 1, 0x1908U, 0x1401U, pixel);
+    assert(pixel[0] == r && pixel[1] == g && pixel[2] == b);
+}
+
+static void pixel_projection(const aar_gl *gl, int x, int y, int w, int h)
+{
+    gl->Viewport(x, y, w, h);
+    gl->MatrixMode(0x1701U);
+    gl->LoadIdentity();
+    gl->Ortho(0, w, 0, h, -1, 1);
+    gl->MatrixMode(0x1700U);
+    gl->LoadIdentity();
+}
+
+static void pixel_depth_quad(const aar_gl *gl)
+{
+    gl->Begin(7U); /* QUADS */
+    gl->Vertex2i(29, 19);
+    gl->Vertex2i(35, 19);
+    gl->Vertex2i(35, 23);
+    gl->Vertex2i(29, 23);
+    gl->End();
+}
+
+static void test_app_pixels(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    const uint32_t old_w = display_width, old_h = display_height, old_pitch = display_pitch;
+    const zzm_app_gl_host_service_t *host = zzm_runtime_services()->get_service(
+        ZZM_SERVICE_APP_GL_HOST, ZZM_SERVICE_APP_GL_HOST_V4_3);
+    zzm_app_gl_host_service_t old_host;
+    const void *table = NULL;
+    const aar_gl *gl;
+    uint32_t list;
+    uint8_t glyph[9] = { [4] = 0x28U, [8] = 0x10U };
+    const uint8_t luma[5] = { 68, 0, 0, 0, 170 };
+    const uint8_t colors[20] = { [1] = 255, [3] = 255, [16] = 255, [19] = 128 };
+    const uint16_t depths[] = { 0x0010U, 0xfcc0U, 0x0011U };
+    const double clip_plane[] = { -1.0, 0.0, 0.0, 0.0 };
+
+    display_width = 64U;
+    display_height = 48U;
+    display_pitch = 128U;
+    assert(host != NULL);
+    old_host = *host;
+    old_host.svc_gl_flags &= ~ZZM_APP_GL_SVC_PIXELS;
+    assert(zzapp_gl_set_module_host(&old_host) == AAR_OK);
+    assert(ops->app_bind(context, 1U, &table) == AAR_OK);
+    gl = table;
+    assert(gl->size == offsetof(aar_gl, RasterPos2i) && gl->GenLists &&
+           !gl->RasterPos2i && !gl->Bitmap && !gl->DrawPixels && !gl->IsList);
+    ops->app_unbind(context);
+    assert(zzapp_gl_set_module_host(host) == AAR_OK);
+
+    assert(ops->app_bind(context, 1U, &table) == AAR_OK);
+    gl = table;
+    assert(!amiberry_transport_inproc_ctx()->rix_enabled);
+    assert(gl->RasterPos2i && gl->Bitmap && gl->DrawPixels && gl->IsList);
+    gl->ClearColor(0, 0, 0, 1);
+    gl->Clear(0x4100U);
+    pixel_projection(gl, 4, 3, 32, 24);
+    gl->Translatef(2, 1, 0);
+    gl->PixelStorei(0x0cf2U, 16);
+    gl->PixelStorei(0x0cf3U, 1);
+    gl->PixelStorei(0x0cf4U, 3);
+    gl->PixelStorei(0x0cf1U, 1); /* UNPACK_LSB_FIRST */
+    list = gl->GenLists(2);
+    assert(list && !gl->IsList(list) && !gl->IsList(list + 1U));
+    gl->NewList(list, 0x1300U);
+    assert(!gl->IsList(list));
+    gl->RasterPos2i(3, 3);
+    gl->Color4ub(0, 255, 0, 255); /* Bitmap uses the earlier raster colour. */
+    gl->Bitmap(0, 0, 0, 0, 0, -1, NULL);
+    gl->Bitmap(3, 2, 1, 0, 4, 0, glyph);
+    gl->EndList();
+    assert(gl->IsList(list) && !gl->IsList(list + 1U));
+    gl->NewList(list + 1U, 0x1300U);
+    gl->EndList();
+    assert(gl->IsList(list + 1U)); /* Empty definition is still a list. */
+    memset(glyph, 0, sizeof(glyph));
+    gl->PixelStorei(0x0cf2U, 0);
+    gl->PixelStorei(0x0cf3U, 0);
+    gl->PixelStorei(0x0cf4U, 0);
+    gl->PixelStorei(0x0cf1U, 0);
+    expect_clip_pixel(gl, 8, 6, 0);
+    gl->Color4ub(255, 0, 0, 255);
+    gl->CallList(list);
+    expect_clip_pixel(gl, 8, 6, 1);
+    expect_clip_pixel(gl, 9, 6, 0);
+    expect_clip_pixel(gl, 10, 6, 1);
+    expect_clip_pixel(gl, 9, 7, 1);
+    gl->DrawPixels(1, 2, 0x1909U, 0x1401U, luma);
+    expect_native_rgb(gl, 13, 6, 68, 68, 68);
+    expect_native_rgb(gl, 13, 7, 170, 170, 170);
+    gl->DeleteLists(list, 2);
+    assert(!gl->IsList(list) && !gl->IsList(list + 1U));
+
+    gl->RasterPos2i(-9, 3); /* Outside the homogeneous clip volume. */
+    gl->Bitmap(0, 0, 0, 0, 20, 0, NULL);
+    gl->DrawPixels(1, 1, 0x1909U, 0x1401U, luma);
+    expect_clip_pixel(gl, 17, 7, 0);
+    gl->ClipPlane(0x3000U, clip_plane);
+    gl->Enable(0x3000U);
+    gl->RasterPos2i(3, 3);
+    gl->DrawPixels(1, 1, 0x1909U, 0x1401U, luma);
+    expect_clip_pixel(gl, 9, 7, 1);
+    gl->Disable(0x3000U);
+
+    pixel_projection(gl, 0, 0, 64, 48);
+    gl->Enable(0x0c11U); /* Scissor */
+    gl->Scissor(22, 11, 1, 2);
+    gl->Enable(0x0bc0U); /* Alpha test */
+    gl->AlphaFunc(0x0204U, 0.25f);
+    gl->Enable(0x0be2U);
+    gl->BlendFunc(0x0302U, 0x0303U);
+    gl->PixelStorei(0x0cf2U, 3);
+    gl->RasterPos2i(21, 11);
+    gl->DrawPixels(2, 2, 0x1908U, 0x1401U, colors);
+    expect_clip_pixel(gl, 21, 11, 0); /* Scissored. */
+    expect_clip_pixel(gl, 22, 11, 0); /* Alpha rejected. */
+    expect_native_rgb(gl, 22, 12, 128, 0, 0);
+    gl->Disable(0x0c11U);
+    gl->Disable(0x0bc0U);
+    gl->Disable(0x0be2U);
+    gl->PixelStorei(0x0cf2U, 0);
+
+    gl->Color4ub(255, 0, 0, 255);
+    mw_ctx *mw = amiberry_transport_inproc_ctx();
+    const uint32_t old_back = mw->state.target.back;
+    assert(ops->app_swap(context) == AAR_OK && mw->state.target.back != old_back);
+    pixel_depth_quad(gl); /* Queued colour draw must precede the upload. */
+    gl->Enable(0x0b71U);
+    gl->DepthMask(1U);
+    gl->DepthFunc(0x0207U); /* ALWAYS */
+    gl->ColorMask(0U, 0U, 0U, 0U);
+    gl->PixelStorei(0x0cf5U, 2);
+    gl->RasterPos2i(30, 20);
+    gl->DrawPixels(3, 1, 0x1902U, 0x1403U, depths);
+    gl->ColorMask(1U, 1U, 1U, 1U);
+    gl->DepthFunc(0x0201U); /* LESS */
+    gl->Color4ub(0, 0, 255, 255);
+    pixel_depth_quad(gl);
+    expect_clip_pixel(gl, 30, 20, 1);
+    expect_native_rgb(gl, 31, 20, 0, 0, 255);
+    expect_clip_pixel(gl, 32, 20, 1);
+    expect_native_rgb(gl, 33, 20, 0, 0, 255);
+    assert(gl->GetError() == 0U);
+    ops->app_unbind(context);
+    display_width = old_w;
+    display_height = old_h;
+    display_pitch = old_pitch;
+}
+
+static void test_app_pixels_rix(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    const void *table = NULL;
+    const aar_gl *gl;
+    mw_ctx *mw;
+    uint8_t *depth, *stencil;
+    uint16_t *color;
+    const uint32_t x = 5U, y = 7U;
+    const uint8_t depths[] = { 0x12U, 0x34U, 0xc6U, 0x78U };
+    const uint8_t glyph = 0x80U;
+    unsigned triangles = g_test_rix_triangles;
+
+    assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
+                                        ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
+    g_test_rix_stencil_cap = RIX_DRV_STENCIL_CAP_VALUE;
+    assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &table) == AAR_OK);
+    gl = table;
+    mw = amiberry_transport_inproc_ctx();
+    assert(mw->rix_enabled && mw->stencil && gl->DrawPixels);
+    const uint32_t at = (display_height - y - 1U) * display_width + x;
+    depth = mw->depth_buffer + at * 2U;
+    stencil = (uint8_t *)mw->stencil + MINIGL_RIX_TEXTURE_PAGE_BYTES + at;
+    color = (uint16_t *)(void *)mw->color_buffers[mw->state.target.back] + at;
+    gl->Clear(0x4100U);
+    pixel_projection(gl, 0, 0, (int)display_width, (int)display_height);
+    pixel_depth_quad(gl);
+    gl->Enable(0x0b71U);
+    gl->DepthFunc(0x0207U);
+    gl->ColorMask(0U, 0U, 0U, 0U);
+    gl->RasterPos2i((int)x, (int)y);
+    gl->PixelStorei(0x0cf0U, 1); /* UNPACK_SWAP_BYTES */
+    *stencil = 13U;
+    *color = 0x07e0U;
+    gl->DrawPixels(2, 1, 0x1902U, 0x1403U, depths);
+    assert(gl->GetError() == 0U && g_test_rix_triangles > triangles);
+    /* The mock consumes commands but cannot rasterize. Inspect the
+     * actual RIX Z16 owner and its distinct, byte-exact samples. */
+    assert(depth[0] == 0x34U && depth[1] == 0x12U &&
+           depth[2] == 0x78U && depth[3] == 0xc6U);
+    assert(*stencil == 13U && *color == 0x07e0U);
+
+    gl->Enable(0x0b90U);
+    gl->DrawPixels(1, 1, 0x1902U, 0x1403U, depths + 2U);
+    assert(gl->GetError() == 0x0502U && depth[0] == 0x34U && depth[1] == 0x12U);
+    gl->ColorMask(1U, 1U, 1U, 1U);
+    gl->Bitmap(1, 1, 0, 0, 4, 0, &glyph);
+    assert(gl->GetError() == 0x0502U && *color == 0x07e0U && *stencil == 13U);
+    gl->Disable(0x0b90U);
+    gl->Disable(0x0b71U);
+    gl->ColorMask(1U, 0U, 1U, 1U);
+    gl->Bitmap(1, 1, 0, 0, 4, 0, &glyph);
+    assert(gl->GetError() == 0x0502U && *color == 0x07e0U);
+    gl->ColorMask(1U, 1U, 1U, 1U);
+    gl->Bitmap(1, 1, 0, 0, 0, 0, &glyph);
+    assert(gl->GetError() == 0U && *color == 0xffffU && *stencil == 13U);
+
+    /* The new colour target starts in CPU format; depth is still Z16.
+     * One sample must occlude the colour transfer and its neighbor pass. */
+    const uint32_t old_back = mw->state.target.back;
+    const uint8_t red[] = { 255U, 0U, 0U, 255U, 255U, 0U, 0U, 255U };
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(mw->state.target.back != old_back && !minigl_raster_present_is_rgb565());
+    uint32_t *rotated = mw->color_buffers[mw->state.target.back] + at;
+    rotated[0] = rotated[1] = 0x000000ffU;
+    gl->Enable(0x0b71U);
+    gl->DepthFunc(0x0201U); /* LESS */
+    gl->DepthMask(0U);
+    gl->DrawPixels(2, 1, 0x1908U, 0x1401U, red);
+    assert(gl->GetError() == 0U && rotated[0] == 0x000000ffU && rotated[1] == 0xff0000ffU);
+    assert(depth[0] == 0x34U && depth[1] == 0x12U &&
+           depth[2] == 0x78U && depth[3] == 0xc6U && *stencil == 13U);
+    ops->app_unbind(context);
+    g_test_rix_stencil_cap = 0U;
+}
+#endif
+
 static void test_app_user_clipping(const aar_gl *draw)
 {
     const float vertices[8] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f };
@@ -2363,6 +2597,21 @@ int main(int argc, char **argv)
     assert(card_pool.block_count == 0U);
     assert(ops->open_68k(context, &request, &handle));
     ops->close_68k(context, handle);
+#if AAR_GL_SLOT_COUNT >= 127
+    test_app_pixels(ops, context);
+#endif
+    if (argc == 2 && strcmp(argv[1], "--pixels") == 0) {
+#if AAR_GL_SLOT_COUNT >= 127
+        test_app_pixels_rix(ops, context);
+        assert(zzm_minigl_transport_release());
+        zzm_loader_release(ZZM_MODULE_MINIGL);
+        puts("MiniGL app pixels passed");
+        return 0;
+#else
+        fputs("MiniGL app pixels require the appended AAR GL slots\n", stderr);
+        return 1;
+#endif
+    }
     test_app_display_lists(ops, context);
     if (argc == 2 && strcmp(argv[1], "--display-lists") == 0) {
         assert(zzm_minigl_transport_release());

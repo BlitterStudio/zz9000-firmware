@@ -1196,18 +1196,246 @@ LIST_VECTOR(LIST_OUTSIDE, TexEnvfv, (uint32_t target, uint32_t pname, const floa
             (uint32_t target, pname; float v[4];), (.target = target, .pname = pname),
             (target, pname, v), (p->target, p->pname, p->v), zzapp_gl_vector_values(pname))
 
+#if AAR_GL_SLOT_COUNT >= 127
+struct app_raster_position {
+    double x, y, depth;
+    uint32_t color;
+    uint8_t valid;
+};
 
-static int zzapp_gl_lists_supported(void)
+static struct app_raster_position g_raster_pos;
+
+static uint8_t raster_color_byte(float value)
+{
+    if (!(value > 0.0f))
+        return 0U;
+    return value >= 1.0f ? 255U : (uint8_t)(value * 255.0f + 0.5f);
+}
+
+static void d_RasterPos2i_body(int32_t x, int32_t y)
+{
+    struct AmiberryContext *c = app_state_context();
+    const mw_state *s;
+    const double *model, *projection;
+    double eye[4], clip[4], scale;
+
+    if (!c)
+        return;
+    s = &amiberry_transport_inproc_ctx()->state;
+    model = c->modelview[c->model_top];
+    projection = c->projection[c->projection_top];
+    g_raster_pos.valid = 0U;
+    for (unsigned i = 0; i < 4U; ++i)
+        eye[i] = model[i] * x + model[i + 4U] * y + model[i + 12U];
+    for (unsigned i = 0; i < MW_USER_CLIP_PLANES; ++i) {
+        const float *plane = s->user_clip_plane[i];
+
+        if ((s->user_clip_mask & (1U << i)) &&
+            !(plane[0] * eye[0] + plane[1] * eye[1] +
+              plane[2] * eye[2] + plane[3] * eye[3] >= 0.0))
+            return;
+    }
+    for (unsigned i = 0; i < 4U; ++i)
+        clip[i] = projection[i] * eye[0] + projection[i + 4U] * eye[1] +
+            projection[i + 8U] * eye[2] + projection[i + 12U] * eye[3];
+    if (!(clip[3] > 0.0) || !isfinite(clip[3]))
+        return;
+    for (unsigned i = 0; i < 3U; ++i)
+        if (!(clip[i] >= -clip[3] && clip[i] <= clip[3]))
+            return;
+    scale = 0.5 / clip[3];
+    /* Match the geometry stage's window precision. An integer position
+     * restored by Ortho must not land one pixel short from double roundoff. */
+    g_raster_pos.x = (float)(c->viewport[0] + (0.5 + clip[0] * scale) * c->viewport[2]);
+    g_raster_pos.y = (float)(c->viewport[1] + (0.5 + clip[1] * scale) * c->viewport[3]);
+    g_raster_pos.depth = c->depth_range[0] + (0.5 + clip[2] * scale) *
+        (c->depth_range[1] - c->depth_range[0]);
+    g_raster_pos.color = ((uint32_t)raster_color_byte(c->color[0]) << 24U) |
+                        ((uint32_t)raster_color_byte(c->color[1]) << 16U) |
+                        ((uint32_t)raster_color_byte(c->color[2]) << 8U) |
+                        raster_color_byte(c->color[3]);
+    g_raster_pos.valid = isfinite(g_raster_pos.x) && isfinite(g_raster_pos.y) &&
+        g_raster_pos.depth >= 0.0 && g_raster_pos.depth <= 1.0;
+}
+LIST_2(LIST_OUTSIDE, RasterPos2i, int32_t, int32_t, d_RasterPos2i_body(a, b))
+
+struct app_pixel_call {
+    uint32_t width, height, stride;
+    float xorig, yorig, xmove, ymove;
+    MiniGLPixelKind kind;
+    uint8_t bit_offset, reverse;
+};
+
+static void app_execute_pixels(struct AmiberryContext *c, const struct app_pixel_call *p,
+                               const uint8_t *source)
+{
+    if (!g_raster_pos.valid)
+        return;
+    if (p->width && p->height) {
+        MiniGLRasterPixels pixels = {
+            .source = source,
+            .x = g_raster_pos.x - p->xorig,
+            .y = g_raster_pos.y - p->yorig,
+            .z = g_raster_pos.depth,
+            .width = p->width, .height = p->height, .stride = p->stride,
+            .color = g_raster_pos.color, .kind = p->kind,
+            .bit_offset = p->bit_offset, .reverse = p->reverse
+        };
+
+        /* Host submissions are ordered, but RasterIX may still hold draws.
+         * The native transfer drains those before it accesses attachments. */
+        if (!amiberry_flush(c))
+            return;
+        if (!mw_ctx_draw_pixels_native(amiberry_transport_inproc_ctx(), &pixels)) {
+            amiberry_error(c, GL_INVALID_OPERATION);
+            return;
+        }
+    }
+    if (p->kind == MINIGL_PIXELS_BITMAP) {
+        g_raster_pos.x += p->xmove;
+        g_raster_pos.y += p->ymove;
+    }
+}
+
+static void app_replay_pixels(const void *data)
+{
+    const struct app_pixel_call *p = data;
+
+    app_execute_pixels(amiberry_context(CTX), p, (const uint8_t *)(p + 1));
+}
+
+static void app_capture_or_draw_pixels(struct AmiberryContext *c, struct app_pixel_call *p,
+                                        uint32_t element_bytes, const uint8_t *source)
+{
+    zzapp_gl_pixel_layout_t layout = { 0 };
+
+    if (p->width && p->height) {
+        uint32_t alignment = (uint32_t)c->unpack[0], length = (uint32_t)c->unpack[1];
+        uint32_t rows = (uint32_t)c->unpack[2], skip = (uint32_t)c->unpack[3];
+        int ok;
+
+        if (p->kind == MINIGL_PIXELS_BITMAP) {
+            ok = zzapp_gl_bitmap_layout(p->width, p->height, alignment, length,
+                                        rows, skip, &layout);
+            p->bit_offset = (uint8_t)(skip & 7U);
+            p->reverse = c->unpack[5] != 0;
+        } else {
+            ok = zzapp_gl_pixel_layout(p->width, p->height, element_bytes, alignment,
+                                       length, rows, skip, &layout);
+            p->reverse = c->unpack[4] != 0;
+        }
+        if (!ok || !source) {
+            amiberry_error(c, GL_INVALID_VALUE);
+            return;
+        }
+        source += layout.offset;
+        p->stride = layout.stride;
+    }
+    if (list_compiling()) {
+        uint64_t bytes = (uint64_t)layout.row_bytes * p->height;
+        struct app_pixel_call *saved = list_append(LIST_OUTSIDE, app_replay_pixels,
+                                                    sizeof(*saved) + bytes);
+
+        if (saved) {
+            uint8_t *dest = (uint8_t *)(saved + 1);
+
+            *saved = *p;
+            saved->stride = layout.row_bytes;
+            if (bytes && layout.row_bytes == layout.stride)
+                memcpy(dest, source, (size_t)bytes);
+            else if (bytes)
+                for (uint32_t row = 0; row < p->height; ++row)
+                    memcpy(dest + (size_t)row * layout.row_bytes,
+                           source + (size_t)row * layout.stride, layout.row_bytes);
+        }
+        if (app_lists.mode == ZZAPP_GL_COMPILE)
+            return;
+        if (saved) {
+            app_replay_pixels(saved);
+            return;
+        }
+    }
+    app_execute_pixels(c, p, source);
+}
+
+static void w_Bitmap(int32_t width, int32_t height, float xorig, float yorig,
+                     float xmove, float ymove, const uint8_t *source)
+{
+    struct AmiberryContext *c;
+
+    ENTER();
+    c = amiberry_context(CTX);
+    if (list_outside(c)) {
+        if (width < 0 || height < 0 || !isfinite(xorig) || !isfinite(yorig) ||
+            !isfinite(xmove) || !isfinite(ymove)) {
+            amiberry_error(c, GL_INVALID_VALUE);
+        } else {
+            struct app_pixel_call p = {
+                .width = (uint32_t)width, .height = (uint32_t)height,
+                .xorig = xorig, .yorig = yorig, .xmove = xmove, .ymove = ymove,
+                .kind = MINIGL_PIXELS_BITMAP
+            };
+
+            app_capture_or_draw_pixels(c, &p, 0U, source);
+        }
+    }
+    LEAVE();
+}
+
+static void w_DrawPixels(int32_t width, int32_t height, uint32_t format, uint32_t type,
+                         const void *source)
+{
+    struct AmiberryContext *c;
+    uint32_t pixel = zzapp_gl_draw_pixel_size(format, type);
+
+    ENTER();
+    c = amiberry_context(CTX);
+    if (list_outside(c)) {
+        if (width < 0 || height < 0) {
+            amiberry_error(c, GL_INVALID_VALUE);
+        } else if (!pixel) {
+            amiberry_error(c, GL_INVALID_ENUM);
+        } else {
+            struct app_pixel_call p = {
+                .width = (uint32_t)width, .height = (uint32_t)height,
+                .kind = format == GL_DEPTH_COMPONENT ? MINIGL_PIXELS_DEPTH16 :
+                        format == GL_LUMINANCE ? MINIGL_PIXELS_LUMINANCE8 : MINIGL_PIXELS_RGBA8
+            };
+
+            app_capture_or_draw_pixels(c, &p, pixel, source);
+        }
+    }
+    LEAVE();
+}
+
+static uint8_t w_IsList(uint32_t name)
+{
+    uint8_t result = 0U;
+
+    ENTER();
+    if (list_outside(amiberry_context(CTX))) {
+        uint32_t at = list_lower_bound(name);
+
+        result = at < app_lists.count && app_lists.entries[at].name == name &&
+            app_lists.entries[at].defined;
+    }
+    LEAVE();
+    return result;
+}
+#endif
+
+
+static int zzapp_gl_svc_supports(uint32_t flags)
 {
 #if defined(MINIGL_MODULE)
     const zzm_app_gl_host_service_t *host = g_module_app_host;
 
-    /* Older BOOTs cannot validate the CallLists input span. */
     return ZZM_SERVICE_VERSION_COMPATIBLE(host->version, ZZM_SERVICE_APP_GL_HOST_V4_3) &&
         host->size >= offsetof(zzm_app_gl_host_service_t, svc_gl_flags) +
                       sizeof(host->svc_gl_flags) &&
-        (host->svc_gl_flags & ZZM_APP_GL_SVC_DISPLAY_LISTS) != 0U;
+        (host->svc_gl_flags & flags) == flags;
 #else
+    (void)flags;
     return 1;
 #endif
 }
@@ -1331,7 +1559,7 @@ static void fill_table(int stencil)
     g_table.CopyTexImage2D = w_CopyTexImage2D;
     g_table.CopyTexSubImage2D = w_CopyTexSubImage2D;
     g_table.ClipPlane = w_ClipPlane;
-    app_lists.enabled = zzapp_gl_lists_supported();
+    app_lists.enabled = zzapp_gl_svc_supports(ZZM_APP_GL_SVC_DISPLAY_LISTS);
     if (app_lists.enabled) {
         g_table.GenLists = w_GenLists;
         g_table.NewList = w_NewList;
@@ -1342,6 +1570,19 @@ static void fill_table(int stencil)
         g_table.ListBase = w_ListBase;
     }
     g_table.TexEnvfv = w_TexEnvfv;
+#if AAR_GL_SLOT_COUNT >= 127
+    if (zzapp_gl_svc_supports(ZZM_APP_GL_SVC_PIXELS)) {
+        g_raster_pos = (struct app_raster_position){ .color = UINT32_MAX, .valid = 1U };
+        g_table.RasterPos2i = w_RasterPos2i;
+        g_table.Bitmap = w_Bitmap;
+        g_table.DrawPixels = w_DrawPixels;
+        if (app_lists.enabled)
+            g_table.IsList = w_IsList;
+    } else {
+        /* An old resident also rejects a table larger than its own. */
+        g_table.size = offsetof(aar_gl, RasterPos2i);
+    }
+#endif
 }
 
 static int zzapp_gl_configure_targets(uint32_t width, uint32_t height,

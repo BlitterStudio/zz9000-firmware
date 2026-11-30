@@ -31,6 +31,7 @@ struct list_block {
 
 struct list_entry {
     uint32_t name;
+    uint8_t defined;
     struct list_block *first;
 };
 
@@ -306,7 +307,9 @@ static void w_EndList(void)
             } else {
                 if (exists)
                     list_free_blocks(app_lists.entries[at].first);
-                app_lists.entries[at] = (struct list_entry){ name, app_lists.first };
+                app_lists.entries[at] = (struct list_entry){
+                    .name = name, .defined = 1U, .first = app_lists.first
+                };
             }
             app_lists.first = app_lists.last = NULL;
             app_lists.compiling = app_lists.mode = app_lists.failed = 0U;

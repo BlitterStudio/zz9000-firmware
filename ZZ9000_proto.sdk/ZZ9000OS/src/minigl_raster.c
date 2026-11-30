@@ -2,6 +2,7 @@
 #include "minigl_raster.h"
 #include "minigl_present.h"
 #include "minigl_lighting.h"
+#include "minigl_platform.h"
 #include "mw_types.h"
 #include "mw_state.h"
 #include "mw_draw.h"
@@ -666,7 +667,8 @@ static int rix_make_cpu_visible_now(void)
     if (g_buffers.stencil_address != 0U && !minigl_raster_stencil_supported())
         return 0;
     if (!rix_target_is_rgb565())
-        return 1;
+        return !g_rix_depth_z16 ||
+            (minigl_rix_backend_drain(&g_rix) && rix_make_cpu_depth_visible());
     if (!minigl_rix_backend_surface_is_rgb565(&g_rix)) {
         if (g_rix_fail_stop_target_handler == NULL ||
             !g_rix_fail_stop_target_handler(g_rix_fail_stop_target_context,
@@ -872,21 +874,21 @@ void minigl_raster_target_discard(int rgb565)
     minigl_rix_backend_discard_target(&g_rix, rgb565);
     g_rix_surface = g_buffers.color;
     g_rix_surface_rgb565 = rgb565 != 0;
-    g_rix_depth_z16 = 1;
 }
 
-/* A swap leaves the drained frame in RasterIX's format; the caller tracks
- * that per buffer (mw_ctx color_rgb565[]).  Forgetting the surface here
- * keeps the rebind from converting a frame the presenter reads as 565.
- * Every other rebind (context switch, draw buffer, resize) still converts
- * through minigl_raster_finish, so no buffer leaves the rasterizer in a
- * format nobody records. */
-void minigl_raster_target_retire(void)
+/* Preserve the outgoing RasterIX colour layout for presentation. Depth
+ * and stencil are context attachments and do not rotate with colour. */
+void minigl_raster_target_rotate(void)
 {
     g_rix_surface = NULL;
     g_rix_surface_rgb565 = 0;
-    g_rix_depth_z16 = 0;
     g_buffers.color = NULL;
+}
+
+void minigl_raster_target_retire(void)
+{
+    minigl_raster_target_rotate();
+    g_rix_depth_z16 = 0;
     g_buffers.depth = NULL;
     g_buffers.stencil_address = 0U;
     g_rix.stencil_target_address = 0U;
@@ -1051,9 +1053,12 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
-    if (g_buffers.color != NULL && g_buffers.color != buffers->color &&
+    if (g_buffers.color != NULL &&
+        (g_buffers.color != buffers->color || g_buffers.depth != buffers->depth) &&
         !minigl_raster_finish())
         return 0;
+    if (g_buffers.depth != buffers->depth)
+        g_rix_depth_z16 = 0;
     g_buffers = *buffers;
     g_rix.stencil_target_address = buffers->stencil_address;
     g_rix.mailbox_color_address = buffers->mailbox_color ?
@@ -1061,7 +1066,6 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
     if (g_rix_surface != g_buffers.color) {
         g_rix_surface = NULL;
         g_rix_surface_rgb565 = 0;
-        g_rix_depth_z16 = 0;
     }
     return 1;
 }
@@ -1736,6 +1740,224 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
         g_buffers.color[index] = color;
     else
         g_buffers.color[index] = mask_color(g_buffers.color[index], color);
+}
+
+static uint32_t pixel_depth_get(uint32_t index)
+{
+    const uint8_t *p = g_buffers.depth + index * 2U;
+
+    return g_rix_depth_z16 ? (uint32_t)p[0] | (uint32_t)p[1] << 8U :
+        depth_get(index);
+}
+
+static void pixel_depth_put(uint32_t index, uint32_t value)
+{
+    if (g_rix_depth_z16) {
+        uint8_t *p = g_buffers.depth + index * 2U;
+
+        p[0] = (uint8_t)value;
+        p[1] = (uint8_t)(value >> 8U);
+    } else {
+        depth_put(index, value);
+    }
+}
+
+static uint32_t pixel_color565_get(const uint16_t *target)
+{
+    uint16_t value = *target;
+
+    if (g_rix.driver.color_byte_swap)
+        value = __builtin_bswap16(value);
+    return rgba(expand5((uint8_t)(value >> 11U)),
+                expand6((uint8_t)((value >> 5U) & 63U)),
+                expand5((uint8_t)(value & 31U)), 255U);
+}
+
+static void pixel_color565_put(uint16_t *target, uint32_t color)
+{
+    uint16_t value = (uint16_t)(((color >> 16U) & 0xf800U) |
+                                ((color >> 13U) & 0x07e0U) |
+                                ((color >> 11U) & 0x001fU));
+
+    *target = g_rix.driver.color_byte_swap ? __builtin_bswap16(value) : value;
+}
+
+/* The caller owns the aligned attachment base. Clip at its allocation
+ * boundary so a direct display lease can validate the cache operation. */
+static size_t pixel_cache_span(uintptr_t *address, size_t bytes, uintptr_t limit)
+{
+    const uintptr_t mask = MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U;
+    uintptr_t end = (*address + bytes + mask) & ~mask;
+
+    *address &= ~mask;
+    return (end < limit ? end : limit) - *address;
+}
+
+/* Intersect in window coordinates before computing source offsets. Keep
+ * framebuffer storage top-down and unpack rows bottom-up. */
+int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
+{
+    const uint32_t flags = g_state.enabled_flags;
+    const uint32_t mask = g_state.color_mask & 0xfU;
+    const int upload_depth = p->kind == MINIGL_PIXELS_DEPTH16;
+    const int test_depth = (flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U;
+    const int write_depth = test_depth && (flags & ZZ9K_MGL_STATE_DEPTH_WRITE);
+    const int color565 = rix_target_is_rgb565() || target_is_rgb565_only(&g_buffers);
+    const int write_color = !upload_depth && (color565 ? (mask & 7U) : mask);
+    const int write_color_dma = write_color && color565;
+    const int write_depth_dma = write_depth && g_rix_depth_z16;
+    uint32_t z = 0U, row_bytes;
+    int x0 = 0, y0 = 0, x1 = g_buffers.width, y1 = g_buffers.height;
+    int source_x, source_y;
+    double x, y;
+
+    if (!ready() || (flags & (ZZ9K_MGL_STATE_STENCIL_TEST | ZZ9K_MGL_STATE_FOG)) ||
+        (color565 && (mask & 7U) != 0U && (mask & 7U) != 7U))
+        return 0;
+    if (upload_depth && (!write_depth || g_state.depth_func != GL_ALWAYS || mask ||
+                         (flags & (ZZ9K_MGL_STATE_ALPHA_TEST | ZZ9K_MGL_STATE_BLEND))))
+        return 0;
+    if (((color565 || g_rix_depth_z16) && !minigl_rix_backend_available(&g_rix)) ||
+        !isfinite(p->x) || !isfinite(p->y))
+        return 0;
+    if (!write_color && !write_depth)
+        return 1;
+
+    if (flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
+        x0 = g_state.scissor_x;
+        y0 = g_state.scissor_y;
+        x1 = x0 + g_state.scissor_w;
+        y1 = y0 + g_state.scissor_h;
+    }
+    x = floor(p->x);
+    y = floor(p->y);
+    if (x >= x1 || y >= y1 || x + p->width <= x0 || y + p->height <= y0)
+        return 1;
+    if (x > x0) x0 = (int)x;
+    if (y > y0) y0 = (int)y;
+    if (x + p->width < x1) x1 = (int)(x + p->width);
+    if (y + p->height < y1) y1 = (int)(y + p->height);
+    if (x0 >= x1 || y0 >= y1)
+        return 1;
+    source_x = x0 - (int)x;
+    source_y = y0 - (int)y;
+    row_bytes = (uint32_t)(x1 - x0) * 2U;
+
+    /* Retire work on the shared depth owner as well as the colour target.
+     * An RGB565/Z16 span can share its first or last cache line with an
+     * untouched pixel: invalidate before touching either attachment, then
+     * clean modified lines before the renderer can use them again. */
+    if (!minigl_raster_drain())
+        return 0;
+    if (test_depth && !upload_depth) {
+        uint32_t max = g_rix_depth_z16 ? 65535U : depth_max();
+
+        z = (uint32_t)(p->z * max + 0.5);
+    }
+    for (int window_y = y0; window_y < y1; ++window_y, ++source_y) {
+        uint32_t screen_y = (uint32_t)g_buffers.height - 1U - (uint32_t)window_y;
+        uint32_t index = screen_y * g_buffers.width + (uint32_t)x0;
+        const uint8_t *src = p->source + (size_t)source_y * p->stride;
+        uint16_t *target565 = (uint16_t *)(void *)g_buffers.color + index;
+        uint8_t *target_depth = g_buffers.depth + index * 2U;
+
+        uintptr_t color_cache = (uintptr_t)target565, depth_cache = (uintptr_t)target_depth;
+        size_t color_cache_bytes = row_bytes, depth_cache_bytes = row_bytes;
+
+        if (write_color_dma)
+            color_cache_bytes = pixel_cache_span(&color_cache, row_bytes,
+                (uintptr_t)g_buffers.color + g_buffers.color_bytes);
+        if (test_depth && g_rix_depth_z16)
+            depth_cache_bytes = pixel_cache_span(&depth_cache, row_bytes,
+                (uintptr_t)g_buffers.depth + g_buffers.depth_bytes);
+        if (g_rix.platform.cache_invalidate) {
+            if (write_color_dma)
+                g_rix.platform.cache_invalidate(g_rix.platform.context, color_cache, color_cache_bytes);
+            if (test_depth && g_rix_depth_z16)
+                g_rix.platform.cache_invalidate(g_rix.platform.context, depth_cache, depth_cache_bytes);
+        }
+        if (upload_depth) {
+            src += (size_t)source_x * 2U;
+            if (g_rix_depth_z16 && p->reverse == (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)) {
+                memcpy(target_depth, src, row_bytes);
+            } else {
+                for (int i = x0; i < x1; ++i, src += 2U, ++index) {
+                    uint16_t value;
+                    uint32_t mapped;
+
+                    memcpy(&value, src, sizeof(value));
+                    if (p->reverse)
+                        value = __builtin_bswap16(value);
+                    mapped = value;
+                    if (!g_rix_depth_z16 && g_depth_bits == 24U)
+                        mapped = (mapped << 8U) + (mapped * 255U + 32767U) / 65535U;
+                    pixel_depth_put(index, mapped);
+                }
+            }
+        } else {
+            uint32_t source_col = (uint32_t)source_x;
+
+            for (int i = x0; i < x1; ++i, ++index, ++source_col) {
+                uint32_t color;
+
+                if (p->kind == MINIGL_PIXELS_BITMAP) {
+                    uint32_t bit = source_col + p->bit_offset;
+                    uint32_t shift = p->reverse ? bit & 7U : 7U - (bit & 7U);
+
+                    if (!(src[bit / 8U] & (1U << shift)))
+                        continue;
+                    color = p->color;
+                } else if (p->kind == MINIGL_PIXELS_RGBA8) {
+                    const uint8_t *s = src + (size_t)source_col * 4U;
+
+                    color = rgba(s[0], s[1], s[2], s[3]);
+                } else {
+                    uint8_t l = src[source_col];
+
+                    color = rgba(l, l, l, 255U);
+                }
+                if ((flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+                    !compare(g_state.alpha_func, channel(color, 0U), g_state.alpha_ref))
+                    continue;
+                if (test_depth && !compare(g_state.depth_func, z, pixel_depth_get(index)))
+                    continue;
+                if (write_depth)
+                    pixel_depth_put(index, z);
+                if (write_color) {
+                    if (color565) {
+                        uint16_t *out = target565 + (i - x0);
+
+                        if (flags & ZZ9K_MGL_STATE_BLEND)
+                            color = blend(color, pixel_color565_get(out));
+                        pixel_color565_put(out, color);
+                    } else {
+                        if (flags & ZZ9K_MGL_STATE_BLEND)
+                            color = blend(color, g_buffers.color[index]);
+                        g_buffers.color[index] = mask == 0xfU ? color :
+                            mask_color(g_buffers.color[index], color);
+                    }
+                }
+            }
+        }
+        if (g_rix.platform.cache_clean) {
+            if (write_color_dma)
+                g_rix.platform.cache_clean(g_rix.platform.context, color_cache, color_cache_bytes);
+            if (write_depth_dma)
+                g_rix.platform.cache_clean(g_rix.platform.context, depth_cache, depth_cache_bytes);
+        }
+    }
+    if (write_color_dma || write_depth_dma)
+        minigl_platform_barrier(NULL);
+    if (minigl_rix_backend_available(&g_rix)) {
+        if (write_color && !write_color_dma)
+            rix_cpu_dirty_note(g_buffers.color, pixels() * 2U);
+        if (write_depth && !write_depth_dma)
+            rix_cpu_dirty_note(g_buffers.depth, pixels() * 2U);
+    }
+    if (write_color)
+        mark_dirty(x0, (int)g_buffers.height - y1, x1 - 1,
+                   (int)g_buffers.height - y0 - 1);
+    return 1;
 }
 
 static uint32_t color_lerp(uint32_t a, uint32_t b, float amount)

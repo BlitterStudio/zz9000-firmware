@@ -120,6 +120,7 @@ int minigl_raster_drain(void);
 int minigl_raster_retire_submitted(void);
 int minigl_raster_set_color_byte_swap(int enabled);
 void minigl_raster_target_discard(int rgb565);
+void minigl_raster_target_rotate(void);
 void minigl_raster_target_retire(void);
 int minigl_raster_buffer_to_rgba(uint32_t *rgba, size_t pixels);
 /* Retires all queued engine work before its card-pool buffers are released. */
@@ -135,6 +136,27 @@ void minigl_raster_set_fail_stop_target_handler(MiniGLRasterFailStopTargetFn han
                                                 void *context);
 void minigl_raster_set_cpu_fallback_target_handler(
     MiniGLRasterCpuFallbackTargetFn handler, void *context);
+typedef enum {
+    MINIGL_PIXELS_BITMAP,
+    MINIGL_PIXELS_RGBA8,
+    MINIGL_PIXELS_LUMINANCE8,
+    MINIGL_PIXELS_DEPTH16
+} MiniGLPixelKind;
+
+typedef struct MiniGLRasterPixels {
+    const uint8_t *source;
+    double x, y, z;
+    uint32_t width, height, stride;
+    uint32_t color; /* Raster color for bitmap fragments, packed RGBA. */
+    MiniGLPixelKind kind;
+    uint8_t bit_offset; /* First bitmap bit within the source byte. */
+    uint8_t reverse;    /* Bitmap LSB-first or depth source byte swap. */
+} MiniGLRasterPixels;
+
+/* Draw an unpacked source into the active attachments, retaining their
+ * format and ownership. Returns zero for unsupported state or engine failure. */
+int minigl_raster_draw_pixels(const MiniGLRasterPixels *pixels);
+
 void minigl_raster_clear(uint32_t mask, uint32_t color_rgba, uint32_t depth_value);
 void minigl_raster_set_state(const ZZ9KMiniGLPacketSetState *state);
 void minigl_raster_load_matrix(uint16_t mode, const float *m);

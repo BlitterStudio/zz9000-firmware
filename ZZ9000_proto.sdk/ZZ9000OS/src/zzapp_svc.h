@@ -59,7 +59,9 @@ typedef enum {
     ZZAPP_SVC_LENGTH_SIZE_FIELD,
     /* An API-specific byte limit; no NUL within it is AAR_E_INVAL. */
     ZZAPP_SVC_LENGTH_BOUNDED_STRING,
-    ZZAPP_SVC_LENGTH_GL_LIST_NAMES
+    ZZAPP_SVC_LENGTH_GL_LIST_NAMES,
+    ZZAPP_SVC_LENGTH_GL_BITMAP,
+    ZZAPP_SVC_LENGTH_GL_DRAW_PIXELS
 } zzapp_svc_length_t;
 
 typedef struct {

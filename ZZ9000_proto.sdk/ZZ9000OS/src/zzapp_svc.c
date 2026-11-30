@@ -1055,7 +1055,15 @@ static const zzapp_svc_descriptor_t gl_descriptors[GL_COUNT] = {
                            OPT(2, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_LIST_NAMES, 0U, 1U, 0U),
                            N, N),
     G2(DeleteLists, ZZAPP_SVC_RETURN_VOID), G1(ListBase, ZZAPP_SVC_RETURN_VOID),
-    [GL_SLOT(TexEnvfv)] = D(3, ZZAPP_SVC_RETURN_VOID, IN_GL_VECTOR(2, 1), N, N)
+    [GL_SLOT(TexEnvfv)] = D(3, ZZAPP_SVC_RETURN_VOID, IN_GL_VECTOR(2, 1), N, N),
+#if AAR_GL_SLOT_COUNT >= 127
+    G2(RasterPos2i, ZZAPP_SVC_RETURN_VOID),
+    [GL_SLOT(Bitmap)] = DF(3, 4, ZZAPP_SVC_RETURN_VOID,
+                          P(2U, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_BITMAP, 0U, 1U, 0U), N, N),
+    [GL_SLOT(DrawPixels)] = D(5, ZZAPP_SVC_RETURN_VOID,
+                              P(4U, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_GL_DRAW_PIXELS, 0U, 1U, 0U), N, N),
+    G1(IsList, ZZAPP_SVC_RETURN_INT),
+#endif
 };
 
 uint32_t zzapp_svc_api_count(void) { return API_COUNT; }
@@ -1642,6 +1650,38 @@ static int gl_pixel_bytes(const svc_state_t *st, const uint32_t args[SVC_MAX_WOR
     *bytes = layout.extent;
     return AAR_OK;
 }
+static int gl_native_pixel_bytes(const svc_state_t *st, const uint32_t args[SVC_MAX_WORDS],
+                                 uint8_t length, uint32_t *bytes)
+{
+    const gl_pixel_store_t *s = &st->gl_client.unpack;
+    uint32_t alignment = s->alignment ? s->alignment : 4U;
+    int32_t width = (int32_t)args[0], height = (int32_t)args[1];
+    zzapp_gl_pixel_layout_t layout;
+    int ok;
+
+    *bytes = 0U;
+    if (width <= 0 || height <= 0)
+        return AAR_OK;
+    if (length == ZZAPP_SVC_LENGTH_GL_BITMAP) {
+        ok = zzapp_gl_bitmap_layout((uint32_t)width, (uint32_t)height,
+                                    alignment, s->row_length, s->skip_rows,
+                                    s->skip_pixels, &layout);
+    } else {
+        uint32_t pixel = zzapp_gl_draw_pixel_size(args[2], args[3]);
+
+        /* The renderer reports INVALID_ENUM without reading the pointer. */
+        if (!pixel)
+            return AAR_OK;
+        ok = zzapp_gl_pixel_layout((uint32_t)width, (uint32_t)height, pixel,
+                                   alignment, s->row_length, s->skip_rows,
+                                   s->skip_pixels, &layout);
+    }
+    if (!ok)
+        return AAR_E_FAULT;
+    *bytes = layout.extent;
+    return AAR_OK;
+}
+
 static int gl_indices_bytes(const uint32_t args[SVC_MAX_WORDS], uint32_t first,
                             uint32_t *bytes)
 {
@@ -1682,6 +1722,9 @@ static int pointer_bytes(const svc_state_t *st, const zzapp_svc_pointer_t *point
         length = (uint64_t)args[pointer->length_argument] * pointer->element_bytes;
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_PIXELS)
         return gl_pixel_bytes(st, args, pointer, bytes);
+    else if (pointer->length == ZZAPP_SVC_LENGTH_GL_BITMAP ||
+             pointer->length == ZZAPP_SVC_LENGTH_GL_DRAW_PIXELS)
+        return gl_native_pixel_bytes(st, args, pointer->length, bytes);
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_INDICES)
         return gl_indices_bytes(args, pointer->length_argument, bytes);
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_LIST_NAMES) {
@@ -1951,6 +1994,17 @@ static int call_gl_float(const aar_gl *gl, uint32_t slot, const zzapp_svc_frame_
     else if (slot == GL_SLOT(Fogf)) gl->Fogf(args[0], a);
     else if (slot == GL_SLOT(LineWidth)) gl->LineWidth(a);
     else if (slot == GL_SLOT(PointSize)) gl->PointSize(a);
+#if AAR_GL_SLOT_COUNT >= 127
+    /* Hard-float AAPCS allocates the four floats to s0-s3, independently
+     * of width, height and the checked bitmap pointer in r0-r2. */
+    else if (slot == GL_SLOT(Bitmap))
+        gl->Bitmap((int32_t)args[0], (int32_t)args[1], a, b, c, d,
+                   (const uint8_t *)(uintptr_t)args[2]);
+    else if (slot == GL_SLOT(IsList)) {
+        *result = gl->IsList(args[0]);
+        return 1;
+    }
+#endif
     else return 0;
     *result = 0U;
     return 1;
