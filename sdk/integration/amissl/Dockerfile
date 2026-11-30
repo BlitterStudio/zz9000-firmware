@@ -5,7 +5,8 @@
 # AmiSSL + OpenSSL 3 for m68k; a bare runner trips over sfdc/stub generation.
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
-RUN dpkg --add-architecture i386 \
+RUN sed -i -E 's@://(archive|security)[.]ubuntu[.]com/@://azure.archive.ubuntu.com/@' /etc/apt/sources.list.d/ubuntu.sources \
+    && dpkg --add-architecture i386 \
     && apt-get update -qq \
     && apt-get install -y -qq \
         libc6:i386 ca-certificates curl git make perl bzip2 libmpfr6 \

@@ -374,6 +374,9 @@ Run the host checks for the area you changed before building the BOOT image.
 | MiniGL module and app GL glue | `make -C test/minigl_module test MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (also needs the AAR checkout) |
 | AAR display-list fixture | `make -C test/minigl_module test-display-lists MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (also needs the AAR checkout) |
 
+The WebP CI job and the AmiSSL toolchain image use Ubuntu's Azure mirror
+for 24.04 packages. They keep the standard Ubuntu suites and signing key.
+
 The image, FLAC, and Vorbis suites also provide a `sanitize` target:
 
 ```bash
