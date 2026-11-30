@@ -41,15 +41,19 @@ HOST := minigl_module_test.c module_arrays.c ../card_pool/host_card_pool.c \
 	$(FIRMWARE)/modules/minigl/minigl_module.c \
 	$(FIRMWARE)/modules/libzzm_rt/zzm_rt.c
 
-.PHONY: test clean
+.PHONY: test test-display-lists clean
 
 test: $(TARGET) $(PACKED_MODULE)
 	$(TARGET)
 
+test-display-lists: $(TARGET) $(PACKED_MODULE)
+	$(TARGET) --display-lists
+
 $(BUILD):
 	mkdir -p $@
 
-$(TARGET): $(HOST) $(BACKEND) $(FRONTEND) | $(BUILD)
+$(TARGET): $(HOST) $(BACKEND) $(FRONTEND) $(SRC)/zzapp_gl_lists.h \
+	$(SRC)/zzapp_gl_contract.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(HOST) $(BACKEND) $(FRONTEND) -lm
 
 $(PACKER): ../../util/zzm_pack.c $(SRC)/zzm_manifest.c | $(BUILD)

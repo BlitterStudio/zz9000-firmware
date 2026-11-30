@@ -1461,6 +1461,329 @@ static void expect_clip_pixel(const aar_gl *draw, int x, int y, int red)
     assert(pixel[1] == 0U && pixel[2] == 0U && pixel[3] == 255U);
 }
 
+static void test_app_list_arrays(const aar_gl *draw, uint32_t list)
+{
+    float left[8] = { -0.9f, -0.7f, -0.1f, -0.7f, -0.1f, 0.7f, -0.9f, 0.7f };
+    const float right[8] = { 0.1f, -0.7f, 0.9f, -0.7f, 0.9f, 0.7f, 0.1f, 0.7f };
+    uint16_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    const int x_left = (int)display_width / 4, x_right = x_left * 3;
+    const int y = (int)display_height / 2;
+
+    draw->NewList(list, 0x1300U); /* GL_COMPILE */
+    draw->VertexPointer(2, 0x1406U, 0, left);
+    draw->EnableClientState(0x8074U);
+    assert(draw->IsEnabled(0x8074U)); /* Client state is immediate. */
+    draw->DrawArrays(0x0006U, 0, 4); /* GL_TRIANGLE_FAN */
+    draw->EndList();
+    draw->NewList(list + 1U, 0x1300U);
+    draw->DrawElements(4U, 6, 0x1403U, indices);
+    draw->EndList();
+    expect_clip_pixel(draw, x_left, y, 0); /* Neither compile drew. */
+    memset(left, 0, sizeof(left));
+    memset(indices, 0, sizeof(indices));
+
+    draw->ClearColor(0, 0, 0, 1);
+    draw->Clear(0x4000U);
+    draw->Color3f(1, 0, 0);
+    draw->VertexPointer(2, 0x1406U, 0, right);
+    draw->CallList(list);
+    expect_clip_pixel(draw, x_left, y, 1);
+    expect_clip_pixel(draw, x_right, y, 0);
+
+    draw->Clear(0x4000U);
+    draw->CallList(list + 1U);
+    expect_clip_pixel(draw, x_left, y, 1);
+    expect_clip_pixel(draw, x_right, y, 0);
+    draw->DeleteLists(list, 2);
+    draw->DrawArrays(0x0006U, 0, 4);
+    expect_clip_pixel(draw, x_left, y, 1);
+    expect_clip_pixel(draw, x_right, y, 1);
+    draw->DisableClientState(0x8074U);
+    draw->VertexPointer(2, 0x1406U, 0, NULL);
+    assert(draw->GetError() == 0U);
+}
+
+static void test_app_list_texture(const aar_gl *draw, uint32_t list)
+{
+    const uint32_t texture_2d = 0x0de1U, rgba = 0x1908U;
+    uint32_t textures[2];
+    /* Each nonzero RGB component is 0xff00 with the compiled byte swap and
+     * 0x00ff if replay omits the swap or applies it twice. */
+    uint8_t original[64] = { [40] = 255U, [46] = 255U, [47] = 255U,
+                             [48] = 255U, [54] = 255U, [55] = 255U };
+    uint8_t update[64] = { [42] = 255U, [46] = 255U, [47] = 255U };
+    uint8_t pixel[4];
+    int32_t store;
+
+    draw->GenTextures(2, textures);
+    draw->BindTexture(texture_2d, textures[0]);
+    draw->NewList(list, 0x1300U);
+    draw->PixelStorei(0x0cf5U, 8); /* UNPACK_ALIGNMENT */
+    draw->PixelStorei(0x0cf2U, 4); /* UNPACK_ROW_LENGTH */
+    draw->PixelStorei(0x0cf3U, 1); /* UNPACK_SKIP_ROWS */
+    draw->PixelStorei(0x0cf4U, 1); /* UNPACK_SKIP_PIXELS */
+    draw->PixelStorei(0x0cf0U, 1); /* UNPACK_SWAP_BYTES */
+    draw->TexImage2D(texture_2d, 0, (int32_t)rgba, 2, 1, 0, rgba, 0x1403U, original);
+    draw->TexSubImage2D(texture_2d, 0, 1, 0, 1, 1, rgba, 0x1403U, update);
+    draw->EndList();
+    draw->GetIntegerv(0x0cf3U, &store);
+    assert(store == 1);
+    memset(original, 0, sizeof(original));
+    memset(update, 0, sizeof(update));
+    draw->PixelStorei(0x0cf2U, 0);
+    draw->PixelStorei(0x0cf3U, 0);
+    draw->PixelStorei(0x0cf4U, 0);
+    draw->PixelStorei(0x0cf5U, 4);
+    draw->PixelStorei(0x0cf0U, 0);
+    draw->BindTexture(texture_2d, textures[1]);
+    draw->CallList(list);
+    draw->GetIntegerv(0x0cf3U, &store);
+    assert(store == 0);
+    draw->GetIntegerv(0x0cf5U, &store);
+    assert(store == 4);
+    draw->GetIntegerv(0x0cf0U, &store);
+    assert(store == 0);
+
+    draw->TexParameteri(texture_2d, 0x2801U, 0x2600); /* MIN_FILTER, NEAREST */
+    draw->TexParameteri(texture_2d, 0x2800U, 0x2600); /* MAG_FILTER, NEAREST */
+    draw->TexEnvi(0x2300U, 0x2200U, 0x1e01); /* TEXTURE_ENV_MODE, REPLACE */
+    draw->Enable(texture_2d);
+    draw->Clear(0x4000U);
+    draw->Begin(7U); /* GL_QUADS */
+    draw->TexCoord2f(0, 0); draw->Vertex2f(-1, -1);
+    draw->TexCoord2f(1, 0); draw->Vertex2f(1, -1);
+    draw->TexCoord2f(1, 1); draw->Vertex2f(1, 1);
+    draw->TexCoord2f(0, 1); draw->Vertex2f(-1, 1);
+    draw->End();
+    draw->ReadPixels((int)display_width / 4, (int)display_height / 2,
+                     1, 1, rgba, 0x1401U, pixel);
+    assert(pixel[0] > 240U && pixel[1] == 0U && pixel[2] == 0U && pixel[3] == 255U);
+    draw->ReadPixels((int)display_width * 3 / 4, (int)display_height / 2,
+                     1, 1, rgba, 0x1401U, pixel);
+    assert(pixel[0] == 0U && pixel[1] > 240U && pixel[2] == 0U && pixel[3] == 255U);
+    draw->Disable(texture_2d);
+    draw->DeleteTextures(2, textures);
+    assert(draw->GetError() == 0U);
+}
+
+static void test_app_display_lists(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    /* The renderer selects its own context owner for GL allocations. */
+    const unsigned cls = CARD_POOL_CLASS_MINIGL_CONTEXT;
+    const uint32_t used = card_pool.class_used[cls], limit = card_pool.class_limit[cls];
+    const uint32_t old_w = display_width, old_h = display_height, old_pitch = display_pitch;
+    const void *gl = NULL;
+    const aar_gl *draw;
+    uint32_t base;
+    uint8_t offset = 1U, green[4];
+    float vertex[3] = { -0.25f, -0.5f, 0 };
+    float red[4] = { 1, 0, 0, 1 };
+    double matrix[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.25, 0, 0, 1 };
+    int32_t view[4], value, nesting;
+    const int x = 48, y = 24;
+
+    display_width = 64U;
+    display_height = 48U;
+    display_pitch = 128U;
+    assert(ops->app_bind(context, 1U, &gl) == AAR_OK);
+    draw = gl;
+    assert(draw->GenLists && draw->NewList && draw->EndList && draw->CallList &&
+           draw->CallLists && draw->DeleteLists && draw->ListBase);
+    assert(draw->GenLists(-1) == 0U && draw->GetError() == 0x0501U);
+    assert(draw->GenLists(0) == 0U && draw->GetError() == 0U);
+    base = draw->GenLists(6);
+    assert(base != 0U && draw->GenLists(1) == base + 6U);
+    draw->NewList(0U, 0x1300U);
+    assert(draw->GetError() == 0x0501U);
+    draw->NewList(base, 0U);
+    assert(draw->GetError() == 0x0500U);
+    draw->EndList();
+    assert(draw->GetError() == 0x0502U);
+    draw->CallList(0U);
+    draw->CallList(UINT32_MAX);
+    assert(draw->GetError() == 0U); /* Undefined names, including zero, do nothing. */
+    draw->CallLists(-1, 0x1401U, NULL);
+    assert(draw->GetError() == 0x0501U);
+    draw->CallLists(1, 0x140aU, NULL);
+    assert(draw->GetError() == 0x0500U);
+
+    /* The parent holds a name offset, not the pointer or the child's body. */
+    draw->NewList(base, 0x1300U);
+    draw->CallList(0U); /* Zero remains ignored during compilation and replay. */
+    assert(draw->GetError() == 0U);
+    draw->GetIntegerv(0x0b33U, &value); /* GL_LIST_INDEX */
+    assert((uint32_t)value == base);
+    draw->CallLists(1, 0x1401U, &offset);
+    draw->EndList();
+    offset = 6U;
+    draw->ListBase(base);
+    draw->Viewport(0, 0, 32, 48);
+    draw->ClearColor(0, 0, 0, 1);
+    draw->Clear(0x4000U);
+    draw->NewList(base + 1U, 0x1300U);
+    draw->NewList(base + 5U, 0x1300U);
+    assert(draw->GetError() == 0x0502U);
+    draw->Viewport(0, 0, 64, 48);
+    draw->PushMatrix();
+    draw->MultMatrixd(matrix);
+    draw->Color4fv(red);
+    draw->Begin(4U);
+    draw->EndList(); /* Fails without losing the definition. */
+    draw->DisableClientState(0x8074U);
+    draw->Vertex3fv(vertex);
+    draw->Vertex2f(0.25f, -0.5f);
+    draw->Vertex2f(0.0f, 0.75f);
+    draw->End();
+    assert(draw->GetError() == 0x0502U);
+    draw->PopMatrix();
+    draw->GetIntegerv(0x0ba2U, view); /* GL_VIEWPORT */
+    assert(view[2] == 32 && view[3] == 48);
+    expect_clip_pixel(draw, x, y, 0);
+    draw->EndList();
+    matrix[12] = 8.0;
+    vertex[0] = 10.0f;
+    red[0] = 0;
+    draw->Translatef(0.25f, 0, 0);
+    draw->CallList(base);
+    draw->GetDoublev(0x0ba6U, matrix); /* GL_MODELVIEW_MATRIX */
+    assert(matrix[12] == 0.25);
+    draw->GetIntegerv(0x0ba2U, view);
+    assert(view[2] == 64);
+    expect_clip_pixel(draw, x, y, 1);
+    expect_clip_pixel(draw, 32, y, 0);
+    draw->LoadIdentity();
+
+    /* COMPILE_AND_EXECUTE changes pixels now. The parent sees replacement
+     * on its next call, and neither failed compilation nor deletion
+     * invalidates a saved reference to the name. */
+    draw->NewList(base + 1U, 0x1301U);
+    draw->ClearColor(0, 1, 0, 1);
+    draw->Clear(0x4000U);
+    draw->EndList();
+    draw->ReadPixels(x, y, 1, 1, 0x1908U, 0x1401U, green);
+    assert(green[0] == 0U && green[1] == 255U);
+    {
+        static const uint8_t offsets[32U * 1024U] = { 0U };
+
+        /* Small blocks can still fit in the owner's existing heap chunk.
+         * Widening these offsets to uint32_t takes a new card-pool block. */
+        card_pool.class_limit[cls] = card_pool.class_used[cls];
+        draw->NewList(base + 1U, 0x1300U);
+        draw->ClearColor(1, 0, 0, 1);
+        draw->Clear(0x4000U);
+        draw->CallLists((int32_t)sizeof(offsets), 0x1401U, offsets);
+        draw->EndList();
+        card_pool.class_limit[cls] = limit;
+        assert(draw->GetError() == 0x0505U);
+    }
+    draw->ClearColor(0, 0, 0, 1);
+    draw->Clear(0x4000U);
+    display_stop_requested = 1;
+    draw->CallList(base);
+    display_stop_requested = 0;
+    expect_clip_pixel(draw, x, y, 0);
+    draw->CallList(base);
+    draw->ReadPixels(x, y, 1, 1, 0x1908U, 0x1401U, green);
+    assert(green[0] == 0U && green[1] == 255U);
+    draw->DeleteLists(base + 1U, 1);
+    draw->ClearColor(0, 0, 0, 1);
+    draw->Clear(0x4000U);
+    draw->CallList(base);
+    expect_clip_pixel(draw, x, y, 0);
+    assert(draw->GenLists(1) == base + 1U);
+
+    /* GL_2/3/4_BYTES are big endian; integer and float scalars are native. */
+    draw->NewList(base + 1U, 0x1300U);
+    draw->ListBase(1234U);
+    draw->EndList();
+    {
+        const struct { uint32_t type; const void *value; } names[] = {
+            { 0x1400U, &(const int8_t){ 1 } }, { 0x1401U, &(const uint8_t){ 1 } },
+            { 0x1402U, &(const int16_t){ 1 } }, { 0x1403U, &(const uint16_t){ 1 } },
+            { 0x1404U, &(const int32_t){ 1 } }, { 0x1405U, &(const uint32_t){ 1 } },
+            { 0x1406U, &(const float){ 1.75f } }, { 0x1407U, (const uint8_t[]){ 0, 1 } },
+            { 0x1408U, (const uint8_t[]){ 0, 0, 1 } }, { 0x1409U, (const uint8_t[]){ 0, 0, 0, 1 } }
+        };
+
+        for (unsigned i = 0U; i < sizeof(names) / sizeof(names[0]); ++i) {
+            draw->ListBase(base);
+            draw->CallLists(1, names[i].type, names[i].value);
+            draw->GetIntegerv(0x0b32U, &value); /* GL_LIST_BASE */
+            assert(value == 1234);
+        }
+    }
+    draw->NewList(UINT32_MAX, 0x1300U);
+    draw->ListBase(4321U);
+    draw->EndList();
+    draw->ListBase(0U);
+    draw->CallLists(1, 0x1400U, &(const int8_t){ -1 });
+    draw->GetIntegerv(0x0b32U, &value);
+    assert(value == 4321);
+    draw->DeleteLists(UINT32_MAX, 2);
+
+    draw->GetIntegerv(0x0b31U, &nesting); /* GL_MAX_LIST_NESTING */
+    assert(nesting >= 64);
+    draw->NewList(base + 5U, 0x1300U);
+    draw->CallList(base + 5U);
+    draw->Translatef(1, 0, 0);
+    draw->EndList();
+    draw->CallList(base + 5U);
+    draw->GetDoublev(0x0ba6U, matrix);
+    assert(matrix[12] == nesting);
+    draw->LoadIdentity();
+
+    draw->NewList(base, 0x1300U);
+    draw->Vertex2f(-0.4f, -0.5f);
+    draw->Vertex2f(0.4f, -0.5f);
+    draw->Vertex2f(0.0f, 0.75f);
+    draw->EndList();
+    draw->Color3f(1, 0, 0);
+    draw->Begin(4U);
+    draw->CallList(base); /* A list may supply vertices to an open primitive. */
+    draw->End();
+    expect_clip_pixel(draw, 32, y, 1);
+    test_app_list_arrays(draw, base + 2U);
+    test_app_list_texture(draw, base + 4U);
+
+    draw->NewList(base, 0x1300U);
+    draw->Begin(4U);
+    draw->Vertex2f(0, 0);
+    ops->app_reclaim(context, 1U); /* Drops the pending definition too. */
+    assert(card_pool.class_used[cls] == used);
+    assert(ops->app_bind(context, 1U, &gl) == AAR_OK);
+    draw = gl;
+    draw->GetIntegerv(0x0b32U, &value);
+    assert(value == 0 && draw->GenLists(1) == base);
+    draw->CallList(base + 5U);
+    draw->GetDoublev(0x0ba6U, matrix);
+    assert(matrix[12] == 0.0 && draw->GetError() == 0U);
+    ops->app_unbind(context);
+    assert(card_pool.class_used[cls] == used);
+    {
+        const zzm_app_gl_host_service_t *host = zzm_runtime_services()->get_service(
+            ZZM_SERVICE_APP_GL_HOST, ZZM_SERVICE_APP_GL_HOST_V4_3);
+        zzm_app_gl_host_service_t old_host;
+
+        assert(host != NULL);
+        old_host = *host;
+        old_host.version = ZZM_SERVICE_APP_GL_HOST_V4_2;
+        old_host.size = offsetof(zzm_app_gl_host_service_t, svc_gl_flags);
+        assert(zzapp_gl_set_module_host(&old_host) == AAR_OK);
+        assert(ops->app_bind(context, 1U, &gl) == AAR_OK);
+        draw = gl;
+        assert(!draw->GenLists && !draw->NewList && !draw->EndList &&
+               !draw->CallList && !draw->CallLists && !draw->DeleteLists && !draw->ListBase);
+        draw->Viewport(0, 0, 32, 48);
+        draw->GetIntegerv(0x0ba2U, view);
+        assert(view[2] == 32 && view[3] == 48 && draw->GetError() == 0U);
+        ops->app_unbind(context);
+        assert(zzapp_gl_set_module_host(host) == AAR_OK);
+    }
+    display_width = old_w;
+    display_height = old_h;
+    display_pitch = old_pitch;
+}
+
 static void test_app_user_clipping(const aar_gl *draw)
 {
     const float vertices[8] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f };
@@ -1983,7 +2306,7 @@ static void write_clear_present_packet(uint8_t packet[56])
     mw_put_be32(packet + 52, 0U);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     zzm_v3_capabilities_t caps;
     zzm_status_t status;
@@ -2040,6 +2363,13 @@ int main(void)
     assert(card_pool.block_count == 0U);
     assert(ops->open_68k(context, &request, &handle));
     ops->close_68k(context, handle);
+    test_app_display_lists(ops, context);
+    if (argc == 2 && strcmp(argv[1], "--display-lists") == 0) {
+        assert(zzm_minigl_transport_release());
+        zzm_loader_release(ZZM_MODULE_MINIGL);
+        puts("MiniGL app display lists passed");
+        return 0;
+    }
     /* The bind reports its present and feed modes through the module log
      * service (rate-limited per second, hence a fresh window). */
     now_us += 2000000U;

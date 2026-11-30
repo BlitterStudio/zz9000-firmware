@@ -5,9 +5,11 @@
  * The front end is compiled in from MINIGL_LIB_DIR with -DMGL_PLATFORM_ZZARM.
  * This file does not include amiberry_backend.c, amiberry_glu_quad.c, or vendor/.
  */
+#include <malloc.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "zzapp_gl_contract.h"
 
@@ -19,6 +21,7 @@
 #include "minigl_present.h"
 #include "minigl_profile.h"
 #include "minigl_platform.h"
+#include "minigl_pool.h"
 #include "minigl_raster.h"
 #include "minigl_renderer.h"
 #include "mw_ctx.h"
@@ -376,7 +379,7 @@ static int zzapp_gl_mailbox_supported(void)
 #if defined(MINIGL_MODULE)
     return ZZM_SERVICE_VERSION_COMPATIBLE(g_module_app_host->version,
                                           ZZM_SERVICE_APP_GL_HOST_V4_2) &&
-           g_module_app_host->size >= sizeof(*g_module_app_host) &&
+           g_module_app_host->size >= offsetof(zzm_app_gl_host_service_t, svc_gl_flags) &&
            g_module_app_host->mailbox_buffers && g_module_app_host->mailbox_owned &&
            g_module_app_host->mailbox_present && g_module_app_host->mailbox_lease;
 #else
@@ -486,6 +489,19 @@ static int zzapp_gl_direct_layout(unsigned mailbox)
 #define ZZAPP_GL_STENCIL_WRITEMASK   0x0b98U
 #define ZZAPP_GL_STENCIL_BITS        0x0d57U
 
+#include "zzapp_gl_lists.h"
+
+static inline int list_immediate_allowed(void)
+{
+    return !app_lists.in_begin || list_outside(amiberry_context(CTX));
+}
+
+#define APP_IMMEDIATE(expr) do { \
+    ENTER();                     \
+    if (list_immediate_allowed()) expr; \
+    LEAVE();                     \
+} while (0)
+
 #ifdef AAR_ZZ9000_GL_BIND_STENCIL4
 _Static_assert(ZZAPP_GL_BIND_STENCIL4 == AAR_ZZ9000_GL_BIND_STENCIL4,
                "AAR stencil bind flag");
@@ -554,13 +570,12 @@ static struct AmiberryContext *app_state_context(void)
     return c;
 }
 
-static void w_ClipPlane(uint32_t plane, const double *equation)
+static void d_ClipPlane(uint32_t plane, const double *equation)
 {
     struct AmiberryContext *c;
     uint32_t index = plane - GL_CLIP_PLANE0;
     float eye[4];
 
-    ENTER();
     c = app_state_context();
     if (c) {
         if (index >= MW_USER_CLIP_PLANES)
@@ -573,8 +588,10 @@ static void w_ClipPlane(uint32_t plane, const double *equation)
                 memcpy(s->user_clip_plane[index], eye, sizeof(eye));
         }
     }
-    LEAVE();
 }
+LIST_VECTOR(LIST_OUTSIDE, ClipPlane, (uint32_t plane, const double *v),
+            (uint32_t plane; double v[4];), (.plane = plane),
+            (plane, v), (p->plane, p->v), 4U)
 
 static void set_clip_enabled(uint32_t index, int enable)
 {
@@ -627,13 +644,12 @@ static void set_stencil_enabled(mw_stencil_state *s, uint8_t enabled)
         s->enabled = enabled;
 }
 
-static void w_StencilFunc(uint32_t func, int32_t ref, uint32_t mask)
+static void d_StencilFunc_body(uint32_t func, int32_t ref, uint32_t mask)
 {
     struct AmiberryContext *c;
     mw_stencil_state *s;
     int code;
 
-    ENTER();
     c = app_state_context();
     s = app_stencil_state();
     if (c != NULL && s != NULL) {
@@ -649,17 +665,16 @@ static void w_StencilFunc(uint32_t func, int32_t ref, uint32_t mask)
             s->read_mask = mask;
         }
     }
-    LEAVE();
 }
+LIST_3(LIST_OUTSIDE, StencilFunc, uint32_t, int32_t, uint32_t, d_StencilFunc_body(a, b, c))
 
-static void w_StencilOp(uint32_t fail, uint32_t zfail, uint32_t zpass)
+static void d_StencilOp_body(uint32_t fail, uint32_t zfail, uint32_t zpass)
 {
     struct AmiberryContext *c;
     mw_stencil_state *s;
     unsigned count = sizeof(stencil_op_names) / sizeof(stencil_op_names[0]);
     int f, zf, zp;
 
-    ENTER();
     c = app_state_context();
     s = app_stencil_state();
     if (c != NULL && s != NULL) {
@@ -674,40 +689,52 @@ static void w_StencilOp(uint32_t fail, uint32_t zfail, uint32_t zpass)
             s->value.zpass = (uint8_t)zp;
         }
     }
-    LEAVE();
 }
+LIST_3(LIST_OUTSIDE, StencilOp, uint32_t, uint32_t, uint32_t, d_StencilOp_body(a, b, c))
 
-static void w_StencilMask(uint32_t mask)
+static void d_StencilMask_body(uint32_t mask)
 {
     struct AmiberryContext *c;
     mw_stencil_state *s;
 
-    ENTER();
     c = app_state_context();
     s = app_stencil_state();
     if (c != NULL && s != NULL && amiberry_flush(c)) {
         s->value.write_mask = (uint8_t)(mask & RIX_STENCIL_VALUE_MASK);
         s->write_mask = mask;
     }
-    LEAVE();
 }
+LIST_1(LIST_OUTSIDE, StencilMask, uint32_t, d_StencilMask_body(a))
 
-static void w_ClearStencil(int32_t value)
+static void d_ClearStencil_body(int32_t value)
 {
     mw_stencil_state *s;
 
-    ENTER();
     s = app_stencil_state();
     if (s != NULL && app_state_context() != NULL)
         s->value.clear = (uint8_t)((uint32_t)value & RIX_STENCIL_VALUE_MASK);
-    LEAVE();
 }
+LIST_1(LIST_OUTSIDE, ClearStencil, int32_t, d_ClearStencil_body(a))
 
 /* 1: value written, 0: handled by MiniGL, -1: invalid inside Begin/End. */
-static int app_state_query(uint32_t pname, int32_t *value)
+static int app_state_query(uint32_t pname, int64_t *value)
 {
     uint32_t index = pname - GL_CLIP_PLANE0;
     const mw_stencil_state *s;
+
+    if (!list_immediate_allowed())
+        return -1;
+    if (app_lists.enabled && pname - APP_GL_LIST_MODE <= 3U) {
+        if (!app_state_context())
+            return -1;
+        switch (pname) {
+        case APP_GL_LIST_MODE:        *value = app_lists.mode; break;
+        case APP_GL_MAX_LIST_NESTING: *value = APP_LIST_MAX_NESTING; break;
+        case APP_GL_LIST_BASE:        *value = app_lists.base; break;
+        default:                     *value = app_lists.compiling; break;
+        }
+        return 1;
+    }
 
     if (pname == ZZAPP_GL_MAX_CLIP_PLANES || index < MW_USER_CLIP_PLANES) {
         if (!app_state_context())
@@ -740,54 +767,57 @@ static int app_state_query(uint32_t pname, int32_t *value)
     return 1;
 }
 
-static void w_Begin(uint32_t mode) { ENTER(); GLBegin(CTX, mode); LEAVE(); }
-static void w_End(void) { ENTER(); GLEnd(CTX); LEAVE(); }
-static void w_Vertex2f(float x, float y) { ENTER(); GLVertex4f(CTX, x, y, 0.0f, 1.0f); LEAVE(); }
-static void w_Vertex3f(float x, float y, float z) { ENTER(); GLVertex4f(CTX, x, y, z, 1.0f); LEAVE(); }
-static void w_Vertex3fv(const float *v) { ENTER(); GLVertex3fv(CTX, (GLfloat *)v); LEAVE(); }
-static void w_TexCoord2f(float s, float t) { ENTER(); GLTexCoord2f(CTX, s, t); LEAVE(); }
-static void w_TexCoord2fv(const float *v) { ENTER(); GLTexCoord2fv(CTX, (GLfloat *)v); LEAVE(); }
-static void w_Color3f(float r, float g, float b) { ENTER(); GLColor4f(CTX, r, g, b, 1.0f); LEAVE(); }
-static void w_Color3fv(const float *v) { ENTER(); GLColor3fv(CTX, (GLfloat *)v); LEAVE(); }
-static void w_Color3ubv(const uint8_t *v) { ENTER(); GLColor3ubv(CTX, (GLubyte *)v); LEAVE(); }
-static void w_Color4f(float r, float g, float b, float a) { ENTER(); GLColor4f(CTX, r, g, b, a); LEAVE(); }
-static void w_Color4fv(const float *v) { ENTER(); if (v) GLColor4f(CTX, v[0], v[1], v[2], v[3]); LEAVE(); }
-static void w_Color4ub(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { ENTER(); GLColor4ub(CTX, r, g, b, a); LEAVE(); }
-static void w_Color4ubv(const uint8_t *v) { ENTER(); GLColor4ubv(CTX, (GLubyte *)v); LEAVE(); }
-static void w_Enable(uint32_t cap)
+LIST_1(LIST_BEGIN, Begin, uint32_t, GLBegin(CTX, a))
+LIST_VOID(LIST_END, End, GLEnd(CTX))
+LIST_2(LIST_ANYWHERE, Vertex2f, float, float, GLVertex4f(CTX, a, b, 0.0f, 1.0f))
+LIST_3(LIST_ANYWHERE, Vertex3f, float, float, float, GLVertex4f(CTX, a, b, c, 1.0f))
+LIST_VECTOR_1(LIST_ANYWHERE, Vertex3fv, float, 3, GLVertex3fv(CTX, (GLfloat *)v))
+LIST_2(LIST_ANYWHERE, TexCoord2f, float, float, GLTexCoord2f(CTX, a, b))
+LIST_VECTOR_1(LIST_ANYWHERE, TexCoord2fv, float, 2, GLTexCoord2fv(CTX, (GLfloat *)v))
+LIST_3(LIST_ANYWHERE, Color3f, float, float, float, GLColor4f(CTX, a, b, c, 1.0f))
+LIST_VECTOR_1(LIST_ANYWHERE, Color3fv, float, 3, GLColor3fv(CTX, (GLfloat *)v))
+LIST_4(LIST_ANYWHERE, Color4f, float, float, float, float, GLColor4f(CTX, a, b, c, d))
+LIST_VECTOR_1(LIST_ANYWHERE, Color4fv, float, 4, GLColor4f(CTX, v[0], v[1], v[2], v[3]))
+LIST_4(LIST_ANYWHERE, Color4ub, uint8_t, uint8_t, uint8_t, uint8_t,
+       GLColor4ub(CTX, a, b, c, d))
+LIST_VECTOR_1(LIST_ANYWHERE, Color3ubv, uint8_t, 3, GLColor3ubv(CTX, (GLubyte *)v))
+LIST_VECTOR_1(LIST_ANYWHERE, Color4ubv, uint8_t, 4, GLColor4ubv(CTX, (GLubyte *)v))
+static void d_Enable_body(uint32_t cap)
 {
     uint32_t index = cap - GL_CLIP_PLANE0;
     mw_stencil_state *s;
 
-    ENTER();
     if (index < MW_USER_CLIP_PLANES)
         set_clip_enabled(index, 1);
     else if (cap == GL_STENCIL_TEST && (s = app_stencil_state()) != NULL)
         set_stencil_enabled(s, 1);
     else
         MGLSetState(CTX, cap, 1);
-    LEAVE();
 }
-static void w_Disable(uint32_t cap)
+LIST_1(LIST_OUTSIDE, Enable, uint32_t, d_Enable_body(a))
+static void d_Disable_body(uint32_t cap)
 {
     uint32_t index = cap - GL_CLIP_PLANE0;
     mw_stencil_state *s;
 
-    ENTER();
     if (index < MW_USER_CLIP_PLANES)
         set_clip_enabled(index, 0);
     else if (cap == GL_STENCIL_TEST && (s = app_stencil_state()) != NULL)
         set_stencil_enabled(s, 0);
     else
         MGLSetState(CTX, cap, 0);
-    LEAVE();
 }
+LIST_1(LIST_OUTSIDE, Disable, uint32_t, d_Disable_body(a))
 static uint8_t w_IsEnabled(uint32_t cap)
 {
     uint8_t result;
-    int32_t value;
+    int64_t value;
 
     ENTER();
+    if (!list_immediate_allowed()) {
+        LEAVE();
+        return 0U;
+    }
     if (cap != GL_STENCIL_TEST && cap - GL_CLIP_PLANE0 >= MW_USER_CLIP_PLANES) {
         result = GLIsEnabled(CTX, cap);
         LEAVE();
@@ -801,21 +831,20 @@ static uint8_t w_IsEnabled(uint32_t cap)
     LEAVE();
     return result;
 }
-static void w_AlphaFunc(uint32_t func, float ref) { ENTER(); GLAlphaFunc(CTX, func, ref); LEAVE(); }
-static void w_BlendFunc(uint32_t s, uint32_t d) { ENTER(); GLBlendFunc(CTX, s, d); LEAVE(); }
-static void w_DepthFunc(uint32_t func) { ENTER(); GLDepthFunc(CTX, func); LEAVE(); }
-static void w_DepthMask(uint8_t flag) { ENTER(); GLDepthMask(CTX, flag); LEAVE(); }
-static void w_DepthRange(double n, double f) { ENTER(); GLDepthRange(CTX, n, f); LEAVE(); }
-static void w_CullFace(uint32_t mode) { ENTER(); GLCullFace(CTX, mode); LEAVE(); }
-static void w_FrontFace(uint32_t mode) { ENTER(); GLFrontFace(CTX, mode); LEAVE(); }
-static void w_ShadeModel(uint32_t mode) { ENTER(); GLShadeModel(CTX, mode); LEAVE(); }
-static void w_PolygonMode(uint32_t face, uint32_t mode) { ENTER(); GLPolygonMode(CTX, face, mode); LEAVE(); }
-static void w_Clear(uint32_t mask)
+LIST_2(LIST_OUTSIDE, AlphaFunc, uint32_t, float, GLAlphaFunc(CTX, a, b))
+LIST_2(LIST_OUTSIDE, BlendFunc, uint32_t, uint32_t, GLBlendFunc(CTX, a, b))
+LIST_1(LIST_OUTSIDE, DepthFunc, uint32_t, GLDepthFunc(CTX, a))
+LIST_1(LIST_OUTSIDE, DepthMask, uint8_t, GLDepthMask(CTX, a))
+LIST_2(LIST_OUTSIDE, DepthRange, double, double, GLDepthRange(CTX, a, b))
+LIST_1(LIST_OUTSIDE, CullFace, uint32_t, GLCullFace(CTX, a))
+LIST_1(LIST_OUTSIDE, FrontFace, uint32_t, GLFrontFace(CTX, a))
+LIST_1(LIST_OUTSIDE, ShadeModel, uint32_t, GLShadeModel(CTX, a))
+LIST_2(LIST_OUTSIDE, PolygonMode, uint32_t, uint32_t, GLPolygonMode(CTX, a, b))
+static void d_Clear_body(uint32_t mask)
 {
     mw_ctx *mw;
     struct AmiberryContext *c;
 
-    ENTER();
     mw = amiberry_transport_inproc_ctx();
     if (!mw || !mw->stencil) {
         GLClear(CTX, mask);
@@ -826,37 +855,63 @@ static void w_Clear(uint32_t mask)
         else if (mask != 0U && amiberry_flush(c))
             mw_ctx_clear_native(mw, mask, c->clear, (float)c->clear_depth);
     }
+}
+LIST_1(LIST_OUTSIDE, Clear, uint32_t, d_Clear_body(a))
+LIST_4(LIST_OUTSIDE, ClearColor, float, float, float, float, GLClearColor(CTX, a, b, c, d))
+LIST_4(LIST_OUTSIDE, Viewport, int32_t, int32_t, int32_t, int32_t, GLViewport(CTX, a, b, c, d))
+LIST_4(LIST_OUTSIDE, Scissor, int32_t, int32_t, int32_t, int32_t, GLScissor(CTX, a, b, c, d))
+LIST_1(LIST_OUTSIDE, MatrixMode, uint32_t, GLMatrixMode(CTX, a))
+LIST_VOID(LIST_OUTSIDE, LoadIdentity, GLLoadIdentity(CTX))
+static void d_LoadMatrixf(const float *v) { GLLoadMatrixf(CTX, v); }
+LIST_VECTOR(LIST_OUTSIDE, LoadMatrixf, (const float *v), (float v[16];), (0),
+            (v), (p->v), 16U)
+LIST_VOID(LIST_OUTSIDE, PushMatrix, GLPushMatrix(CTX))
+LIST_VOID(LIST_OUTSIDE, PopMatrix, GLPopMatrix(CTX))
+LIST_4(LIST_OUTSIDE, Rotatef, float, float, float, float, GLRotatef(CTX, a, b, c, d))
+LIST_3(LIST_OUTSIDE, Translatef, float, float, float, GLTranslatef(CTX, a, b, c))
+LIST_3(LIST_OUTSIDE, Scalef, float, float, float, GLScalef(CTX, a, b, c))
+LIST_6D(Ortho, GLOrtho(CTX, a, b, c, d, e, f))
+LIST_6D(Frustum, GLFrustum(CTX, a, b, c, d, e, f))
+static void w_TexImage2D(uint32_t target, int32_t level, int32_t internal, int32_t width,
+                         int32_t height, int32_t border, uint32_t format, uint32_t type,
+                         const void *pixels)
+{
+    ENTER();
+    if (list_compiling() && target != 0x8064U /* GL_PROXY_TEXTURE_2D */)
+        (void)list_capture_image((struct list_image){ .kind = LIST_DEFINE_IMAGE,
+            .target = target, .level = level, .internal = internal, .width = width,
+            .height = height, .border = border, .format = format, .type = type }, pixels);
+    else if (list_immediate_allowed())
+        GLTexImage2D(CTX, target, level, internal, width, height, border, format, type, pixels);
     LEAVE();
 }
-static void w_ClearColor(float r, float g, float b, float a) { ENTER(); GLClearColor(CTX, r, g, b, a); LEAVE(); }
-static void w_Viewport(int32_t x, int32_t y, int32_t w, int32_t h) { ENTER(); GLViewport(CTX, x, y, w, h); LEAVE(); }
-static void w_Scissor(int32_t x, int32_t y, int32_t w, int32_t h) { ENTER(); GLScissor(CTX, x, y, w, h); LEAVE(); }
-static void w_MatrixMode(uint32_t mode) { ENTER(); GLMatrixMode(CTX, mode); LEAVE(); }
-static void w_LoadIdentity(void) { ENTER(); GLLoadIdentity(CTX); LEAVE(); }
-static void w_LoadMatrixf(const float *m) { ENTER(); GLLoadMatrixf(CTX, m); LEAVE(); }
-static void w_PushMatrix(void) { ENTER(); GLPushMatrix(CTX); LEAVE(); }
-static void w_PopMatrix(void) { ENTER(); GLPopMatrix(CTX); LEAVE(); }
-static void w_Rotatef(float a, float x, float y, float z) { ENTER(); GLRotatef(CTX, a, x, y, z); LEAVE(); }
-static void w_Translatef(float x, float y, float z) { ENTER(); GLTranslatef(CTX, x, y, z); LEAVE(); }
-static void w_Scalef(float x, float y, float z) { ENTER(); GLScalef(CTX, x, y, z); LEAVE(); }
-static void w_Ortho(double l, double r, double b, double t, double n, double f) { ENTER(); GLOrtho(CTX, l, r, b, t, n, f); LEAVE(); }
-static void w_Frustum(double l, double r, double b, double t, double n, double f) { ENTER(); GLFrustum(CTX, l, r, b, t, n, f); LEAVE(); }
-static void w_TexImage2D(uint32_t target, int32_t level, int32_t internalformat, int32_t width, int32_t height, int32_t border, uint32_t format, uint32_t type, const void *pixels) {
-    ENTER(); GLTexImage2D(CTX, target, level, internalformat, width, height, border, format, type, pixels); LEAVE();
+static void w_TexSubImage2D(uint32_t target, int32_t level, int32_t x, int32_t y,
+                            int32_t width, int32_t height, uint32_t format, uint32_t type,
+                            const void *pixels)
+{
+    ENTER();
+    if (list_compiling())
+        (void)list_capture_image((struct list_image){ .kind = LIST_UPDATE_IMAGE,
+            .target = target, .level = level, .x = x, .y = y, .width = width,
+            .height = height, .format = format, .type = type }, pixels);
+    else
+        GLTexSubImage2D(CTX, target, level, x, y, width, height, format, type, pixels);
+    LEAVE();
 }
-static void w_TexSubImage2D(uint32_t target, int32_t level, int32_t xoffset, int32_t yoffset, int32_t width, int32_t height, uint32_t format, uint32_t type, const void *pixels) {
-    ENTER(); GLTexSubImage2D(CTX, target, level, xoffset, yoffset, width, height, format, type, pixels); LEAVE();
-}
-static void w_TexParameteri(uint32_t target, uint32_t pname, int32_t param) { ENTER(); GLTexParameteri(CTX, target, pname, param); LEAVE(); }
+LIST_3(LIST_OUTSIDE, TexParameteri, uint32_t, uint32_t, int32_t, GLTexParameteri(CTX, a, b, c))
 /* The front end has no GLTexParameterf / GLTexEnvf. Quake passes enum constants. */
-static void w_TexParameterf(uint32_t target, uint32_t pname, float param) { ENTER(); GLTexParameteri(CTX, target, pname, (GLint)param); LEAVE(); }
-static void w_TexEnvi(uint32_t target, uint32_t pname, int32_t param) { ENTER(); GLTexEnvi(CTX, target, pname, param); LEAVE(); }
-static void w_TexEnvf(uint32_t target, uint32_t pname, float param) { ENTER(); GLTexEnvi(CTX, target, pname, (GLint)param); LEAVE(); }
-static void w_GenTextures(int32_t n, uint32_t *textures) { ENTER(); GLGenTextures(CTX, n, textures); LEAVE(); }
-static void w_DeleteTextures(int32_t n, const uint32_t *textures) { ENTER(); GLDeleteTextures(CTX, n, textures); LEAVE(); }
-static void w_BindTexture(uint32_t target, uint32_t texture) { ENTER(); GLBindTexture(CTX, target, texture); LEAVE(); }
-static void w_Finish(void) { ENTER(); GLFinish(CTX); LEAVE(); }
-static void w_Flush(void) { ENTER(); GLFlush(CTX); LEAVE(); }
+static void w_TexParameterf(uint32_t target, uint32_t pname, float param)
+{ w_TexParameteri(target, pname, (GLint)param); }
+LIST_3(LIST_OUTSIDE, TexEnvi, uint32_t, uint32_t, int32_t, GLTexEnvi(CTX, a, b, c))
+static void w_TexEnvf(uint32_t target, uint32_t pname, float param)
+{ w_TexEnvi(target, pname, (GLint)param); }
+static void w_GenTextures(int32_t n, uint32_t *textures)
+{ APP_IMMEDIATE(GLGenTextures(CTX, n, textures)); }
+static void w_DeleteTextures(int32_t n, const uint32_t *textures)
+{ APP_IMMEDIATE(GLDeleteTextures(CTX, n, textures)); }
+LIST_2(LIST_OUTSIDE, BindTexture, uint32_t, uint32_t, GLBindTexture(CTX, a, b))
+static void w_Finish(void) { APP_IMMEDIATE(GLFinish(CTX)); }
+static void w_Flush(void) { APP_IMMEDIATE(GLFlush(CTX)); }
 /* The binding rotates three colour targets and presents the back one, while
  * the front target is the frame the last swap queued.  The front names
  * therefore select the swap target too: the front end's own in-process rule
@@ -870,10 +925,12 @@ static uint32_t swap_target_name(uint32_t mode)
     return mode == ZZAPP_GL_FRONT || mode == ZZAPP_GL_FRONT_LEFT ?
            ZZAPP_GL_BACK : mode;
 }
-static void w_DrawBuffer(uint32_t mode) { ENTER(); GLDrawBuffer(CTX, swap_target_name(mode)); LEAVE(); }
-static void w_ReadBuffer(uint32_t mode) { ENTER(); GLReadBuffer(CTX, swap_target_name(mode)); LEAVE(); }
-static void w_ReadPixels(int32_t x, int32_t y, int32_t width, int32_t height, uint32_t format, uint32_t type, void *pixels) {
-    ENTER(); GLReadPixels(CTX, x, y, width, height, format, type, pixels); LEAVE();
+LIST_1(LIST_OUTSIDE, DrawBuffer, uint32_t, GLDrawBuffer(CTX, swap_target_name(a)))
+LIST_1(LIST_OUTSIDE, ReadBuffer, uint32_t, GLReadBuffer(CTX, swap_target_name(a)))
+static void w_ReadPixels(int32_t x, int32_t y, int32_t width, int32_t height,
+                         uint32_t format, uint32_t type, void *pixels)
+{
+    APP_IMMEDIATE(GLReadPixels(CTX, x, y, width, height, format, type, pixels));
 }
 static const uint8_t *w_GetString(uint32_t name)
 {
@@ -886,6 +943,10 @@ static const uint8_t *w_GetString(uint32_t name)
     mw_ctx *mw;
     const uint8_t *r = 0;
     ENTER();
+    if (!list_outside(amiberry_context(CTX))) {
+        LEAVE();
+        return NULL;
+    }
     switch (name) {
     case 0x1F00u: r = vendor; break;
     case 0x1F02u: r = version; break;
@@ -902,13 +963,13 @@ static const uint8_t *w_GetString(uint32_t name)
 /* A stock context keeps the existing GL_STENCIL_BITS query. */
 static void w_GetIntegerv(uint32_t pname, int32_t *params)
 {
-    int32_t value;
+    int64_t value;
     int query;
 
     ENTER();
     query = app_state_query(pname, &value);
     if (query > 0 && params)
-        *params = value;
+        *params = (int32_t)value;
     else if (query == 0) {
         if (pname == ZZAPP_GL_STENCIL_BITS) {
             if (params)
@@ -920,7 +981,7 @@ static void w_GetIntegerv(uint32_t pname, int32_t *params)
 }
 static void w_GetFloatv(uint32_t pname, float *params)
 {
-    int32_t value;
+    int64_t value;
     int query;
 
     ENTER();
@@ -937,6 +998,10 @@ static uint32_t w_GetError(void)
     mw_ctx *mw;
 
     ENTER();
+    if (app_lists.enabled && !list_outside(amiberry_context(CTX))) {
+        LEAVE();
+        return GL_NO_ERROR;
+    }
     mw = amiberry_transport_inproc_ctx();
     if (mw && mw->stencil) {
         struct AmiberryContext *c = app_state_context();
@@ -953,37 +1018,74 @@ static uint32_t w_GetError(void)
     LEAVE();
     return result;
 }
-static void w_Hint(uint32_t target, uint32_t mode) { ENTER(); GLHint(CTX, target, mode); LEAVE(); }
-static void w_PixelStorei(uint32_t pname, int32_t param) { ENTER(); GLPixelStorei(CTX, pname, param); LEAVE(); }
-static void w_Perspective(double fovy, double aspect, double zNear, double zFar) {
-    ENTER(); GLUPerspective((GLfloat)fovy, (GLfloat)aspect, (GLfloat)zNear, (GLfloat)zFar); LEAVE();
-}
-static int32_t w_Build2DMipmaps(uint32_t target, int32_t internalFormat, int32_t width, int32_t height, uint32_t format, uint32_t type, const void *data) {
-    int32_t r;
+LIST_2(LIST_OUTSIDE, Hint, uint32_t, uint32_t, GLHint(CTX, a, b))
+static void w_PixelStorei(uint32_t pname, int32_t param)
+{ APP_IMMEDIATE(GLPixelStorei(CTX, pname, param)); }
+LIST_4(LIST_OUTSIDE, Perspective, double, double, double, double,
+       GLUPerspective((GLfloat)a, (GLfloat)b, (GLfloat)c, (GLfloat)d))
+static int32_t w_Build2DMipmaps(uint32_t target, int32_t internal, int32_t width,
+                               int32_t height, uint32_t format, uint32_t type,
+                               const void *pixels)
+{
+    int32_t result;
+
     ENTER();
-    r = GLUBuild2DMipmaps(CTX, target, internalFormat, width, height, format, type, data);
+    if (list_compiling())
+        result = list_capture_image((struct list_image){ .kind = LIST_BUILD_MIPS,
+            .target = target, .internal = internal, .width = width, .height = height,
+            .format = format, .type = type }, pixels);
+    else
+        result = GLUBuild2DMipmaps(CTX, target, internal, width, height, format, type, pixels);
     LEAVE();
-    return r;
+    return result;
 }
-static void w_VertexPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer) { ENTER(); GLVertexPointer(CTX, size, type, stride, pointer); LEAVE(); }
-static void w_TexCoordPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer) { ENTER(); GLTexCoordPointer(CTX, size, type, stride, pointer); LEAVE(); }
-static void w_ColorPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer) { ENTER(); GLColorPointer(CTX, size, type, stride, pointer); LEAVE(); }
-static void w_EnableClientState(uint32_t cap) { ENTER(); GLEnableClientState(CTX, cap); LEAVE(); }
-static void w_DisableClientState(uint32_t cap) { ENTER(); GLDisableClientState(CTX, cap); LEAVE(); }
-static void w_ClientActiveTextureARB(uint32_t texture) { ENTER(); GLClientActiveTextureARB(CTX, texture); LEAVE(); }
-static void w_DrawArrays(uint32_t mode, int32_t first, int32_t count) { ENTER(); GLDrawArrays(CTX, mode, first, count); LEAVE(); }
-static void w_DrawElements(uint32_t mode, int32_t count, uint32_t type, const void *indices) { ENTER(); GLDrawElements(CTX, mode, count, type, indices); LEAVE(); }
-static void w_LockArrays(uint32_t first, int32_t count) { ENTER(); GLLockArrays(CTX, first, count); LEAVE(); }
-static void w_UnlockArrays(void) { ENTER(); GLUnlockArrays(CTX); LEAVE(); }
-static void w_ClearDepth(double d) { ENTER(); GLClearDepth(CTX, d); LEAVE(); }
-static void w_ColorMask(uint8_t r, uint8_t g, uint8_t b, uint8_t a) { ENTER(); GLColorMask(CTX, r, g, b, a); LEAVE(); }
-static void w_PolygonOffset(float factor, float units) { ENTER(); GLPolygonOffset(CTX, factor, units); LEAVE(); }
-static void w_MultMatrixf(const float *m) { ENTER(); GLMultMatrixf(CTX, m); LEAVE(); }
-static void w_LoadMatrixd(const double *m) { ENTER(); GLLoadMatrixd(CTX, m); LEAVE(); }
-static void w_MultMatrixd(const double *m) { ENTER(); GLMultMatrixd(CTX, m); LEAVE(); }
+static void w_VertexPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer)
+{ APP_IMMEDIATE(GLVertexPointer(CTX, size, type, stride, pointer)); }
+static void w_TexCoordPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer)
+{ APP_IMMEDIATE(GLTexCoordPointer(CTX, size, type, stride, pointer)); }
+static void w_ColorPointer(int32_t size, uint32_t type, int32_t stride, const void *pointer)
+{ APP_IMMEDIATE(GLColorPointer(CTX, size, type, stride, pointer)); }
+static void w_EnableClientState(uint32_t cap) { APP_IMMEDIATE(GLEnableClientState(CTX, cap)); }
+static void w_DisableClientState(uint32_t cap) { APP_IMMEDIATE(GLDisableClientState(CTX, cap)); }
+static void w_ClientActiveTextureARB(uint32_t unit)
+{ APP_IMMEDIATE(GLClientActiveTextureARB(CTX, unit)); }
+static void w_DrawArrays(uint32_t mode, int32_t first, int32_t count)
+{
+    ENTER();
+    if (list_compiling())
+        list_capture_arrays(mode, first, count, 0, 0U, NULL);
+    else
+        GLDrawArrays(CTX, mode, first, count);
+    LEAVE();
+}
+static void w_DrawElements(uint32_t mode, int32_t count, uint32_t type, const void *indices)
+{
+    ENTER();
+    if (list_compiling())
+        list_capture_arrays(mode, 0, count, 1, type, indices);
+    else
+        GLDrawElements(CTX, mode, count, type, indices);
+    LEAVE();
+}
+static void w_LockArrays(uint32_t first, int32_t count)
+{ APP_IMMEDIATE(GLLockArrays(CTX, first, count)); }
+static void w_UnlockArrays(void) { APP_IMMEDIATE(GLUnlockArrays(CTX)); }
+LIST_1(LIST_OUTSIDE, ClearDepth, double, GLClearDepth(CTX, a))
+LIST_4(LIST_OUTSIDE, ColorMask, uint8_t, uint8_t, uint8_t, uint8_t,
+       GLColorMask(CTX, a, b, c, d))
+LIST_2(LIST_OUTSIDE, PolygonOffset, float, float, GLPolygonOffset(CTX, a, b))
+static void d_MultMatrixf(const float *v) { GLMultMatrixf(CTX, v); }
+LIST_VECTOR(LIST_OUTSIDE, MultMatrixf, (const float *v), (float v[16];), (0),
+            (v), (p->v), 16U)
+static void d_LoadMatrixd(const double *v) { GLLoadMatrixd(CTX, v); }
+LIST_VECTOR(LIST_OUTSIDE, LoadMatrixd, (const double *v), (double v[16];), (0),
+            (v), (p->v), 16U)
+static void d_MultMatrixd(const double *v) { GLMultMatrixd(CTX, v); }
+LIST_VECTOR(LIST_OUTSIDE, MultMatrixd, (const double *v), (double v[16];), (0),
+            (v), (p->v), 16U)
 static void w_GetDoublev(uint32_t pname, double *out)
 {
-    int32_t value;
+    int64_t value;
     int query;
 
     ENTER();
@@ -996,7 +1098,7 @@ static void w_GetDoublev(uint32_t pname, double *out)
 }
 static void w_GetBooleanv(uint32_t pname, uint8_t *out)
 {
-    int32_t value;
+    int64_t value;
     int query;
 
     ENTER();
@@ -1007,33 +1109,51 @@ static void w_GetBooleanv(uint32_t pname, uint8_t *out)
         *out = value != 0;
     LEAVE();
 }
-static void w_ActiveTextureARB(uint32_t texture) { ENTER(); GLActiveTextureARB(CTX, texture); LEAVE(); }
-static void w_MultiTexCoord2fARB(uint32_t target, float s, float t) { ENTER(); GLMultiTexCoord2fARB(CTX, target, s, t); LEAVE(); }
-static void w_MultiTexCoord2fvARB(uint32_t target, const float *v) { ENTER(); GLMultiTexCoord2fvARB(CTX, target, (GLfloat *)v); LEAVE(); }
-static void w_Normal3f(float x, float y, float z) { ENTER(); GLNormal3f(CTX, x, y, z); LEAVE(); }
-static void w_Normal3fv(const float *v) { w_Normal3f(v[0], v[1], v[2]); }
-static void w_NormalPointer(uint32_t type, int32_t stride, const void *p) { ENTER(); GLNormalPointer(CTX, type, stride, p); LEAVE(); }
-static void w_Lightf(uint32_t light, uint32_t pname, float v) { ENTER(); GLLightf(CTX, light, pname, v); LEAVE(); }
-static void w_Lightfv(uint32_t light, uint32_t pname, const float *v) { ENTER(); GLLightfv(CTX, light, pname, v); LEAVE(); }
-static void w_LightModelf(uint32_t pname, float v) { ENTER(); GLLightModelf(CTX, pname, v); LEAVE(); }
-static void w_LightModelfv(uint32_t pname, const float *v) { ENTER(); GLLightModelfv(CTX, pname, v); LEAVE(); }
+LIST_1(LIST_OUTSIDE, ActiveTextureARB, uint32_t, GLActiveTextureARB(CTX, a))
+LIST_3(LIST_ANYWHERE, MultiTexCoord2fARB, uint32_t, float, float,
+       GLMultiTexCoord2fARB(CTX, a, b, c))
+static void d_MultiTexCoord2fvARB(uint32_t target, const float *v)
+{ GLMultiTexCoord2fvARB(CTX, target, (GLfloat *)v); }
+LIST_VECTOR(LIST_ANYWHERE, MultiTexCoord2fvARB, (uint32_t target, const float *v),
+            (uint32_t target; float v[2];), (.target = target),
+            (target, v), (p->target, p->v), 2U)
+LIST_3(LIST_ANYWHERE, Normal3f, float, float, float, GLNormal3f(CTX, a, b, c))
+static void w_Normal3fv(const float *v) { if (v) w_Normal3f(v[0], v[1], v[2]); }
+static void w_NormalPointer(uint32_t type, int32_t stride, const void *p)
+{ APP_IMMEDIATE(GLNormalPointer(CTX, type, stride, p)); }
+LIST_3(LIST_OUTSIDE, Lightf, uint32_t, uint32_t, float, GLLightf(CTX, a, b, c))
+static void d_Lightfv(uint32_t light, uint32_t pname, const float *v)
+{ GLLightfv(CTX, light, pname, v); }
+LIST_VECTOR(LIST_OUTSIDE, Lightfv, (uint32_t light, uint32_t pname, const float *v),
+            (uint32_t light, pname; float v[4];), (.light = light, .pname = pname),
+            (light, pname, v), (p->light, p->pname, p->v), zzapp_gl_vector_values(pname))
+LIST_2(LIST_OUTSIDE, LightModelf, uint32_t, float, GLLightModelf(CTX, a, b))
+static void d_LightModelfv(uint32_t pname, const float *v) { GLLightModelfv(CTX, pname, v); }
+LIST_VECTOR(LIST_OUTSIDE, LightModelfv, (uint32_t pname, const float *v),
+            (uint32_t pname; float v[4];), (.pname = pname),
+            (pname, v), (p->pname, p->v), zzapp_gl_vector_values(pname))
 static void w_LightModeli(uint32_t pname, int32_t v) { w_LightModelf(pname, (float)v); }
-static void w_Materialf(uint32_t face, uint32_t pname, float v) { ENTER(); GLMaterialf(CTX, face, pname, v); LEAVE(); }
-static void w_Materialfv(uint32_t face, uint32_t pname, const float *v) { ENTER(); GLMaterialfv(CTX, face, pname, v); LEAVE(); }
-static void w_ColorMaterial(uint32_t face, uint32_t mode) { ENTER(); GLColorMaterial(CTX, face, mode); LEAVE(); }
-static void w_Fogf(uint32_t pname, float v) { ENTER(); GLFogf(CTX, pname, v); LEAVE(); }
-static void w_Fogfv(uint32_t pname, const float *v)
+LIST_3(LIST_ANYWHERE, Materialf, uint32_t, uint32_t, float, GLMaterialf(CTX, a, b, c))
+static void d_Materialfv(uint32_t face, uint32_t pname, const float *v)
+{ GLMaterialfv(CTX, face, pname, v); }
+LIST_VECTOR(LIST_ANYWHERE, Materialfv, (uint32_t face, uint32_t pname, const float *v),
+            (uint32_t face, pname; float v[4];), (.face = face, .pname = pname),
+            (face, pname, v), (p->face, p->pname, p->v), zzapp_gl_vector_values(pname))
+LIST_2(LIST_OUTSIDE, ColorMaterial, uint32_t, uint32_t, GLColorMaterial(CTX, a, b))
+LIST_2(LIST_OUTSIDE, Fogf, uint32_t, float, GLFogf(CTX, a, b))
+static void d_Fogfv(uint32_t pname, const float *v)
 {
-    ENTER();
     if (pname == ZZAPP_GL_FOG_COLOR)
         GLFogfv(CTX, pname, (GLfloat *)v);
     else
         GLFogf(CTX, pname, v[0]);
-    LEAVE();
 }
+LIST_VECTOR(LIST_OUTSIDE, Fogfv, (uint32_t pname, const float *v),
+            (uint32_t pname; float v[4];), (.pname = pname),
+            (pname, v), (p->pname, p->v), zzapp_gl_vector_values(pname))
 static void w_Fogi(uint32_t pname, int32_t v) { w_Fogf(pname, (float)v); }
-static void w_LineWidth(float width) { ENTER(); GLLineWidth(CTX, width); LEAVE(); }
-static void w_PointSize(float size) { ENTER(); GLPointSize(CTX, size); LEAVE(); }
+LIST_1(LIST_OUTSIDE, LineWidth, float, GLLineWidth(CTX, a))
+LIST_1(LIST_OUTSIDE, PointSize, float, GLPointSize(CTX, a))
 static void w_Color3ub(uint8_t r, uint8_t g, uint8_t b) { w_Color4ub(r, g, b, 255U); }
 static void w_Vertex2i(int32_t x, int32_t y) { w_Vertex2f((float)x, (float)y); }
 static void w_Vertex2fv(const float *v) { w_Vertex2f(v[0], v[1]); }
@@ -1042,27 +1162,55 @@ static uint8_t w_IsTexture(uint32_t texture)
 {
     uint8_t result;
     ENTER();
-    result = GLIsTexture(CTX, texture);
+    result = list_immediate_allowed() ? GLIsTexture(CTX, texture) : 0U;
     LEAVE();
     return result;
 }
-static void w_CopyTexImage2D(uint32_t target, int32_t level, uint32_t internal,
+static void d_CopyTexImage2D(uint32_t target, int32_t level, uint32_t internal,
                              int32_t x, int32_t y, int32_t w, int32_t h, int32_t border)
 {
-    ENTER();
     GLCopyTexImage2D(CTX, target, level, internal, x, y, w, h, border);
-    LEAVE();
 }
-static void w_CopyTexSubImage2D(uint32_t target, int32_t level, int32_t dx,
-                                int32_t dy, int32_t x, int32_t y, int32_t w,
-                                int32_t h)
+LIST_TYPED(LIST_OUTSIDE, CopyTexImage2D,
+           (uint32_t target, int32_t level, uint32_t internal, int32_t x,
+            int32_t y, int32_t w, int32_t h, int32_t border),
+           (uint32_t target, internal; int32_t level, x, y, w, h, border;),
+           (target, internal, level, x, y, w, h, border),
+           (target, level, internal, x, y, w, h, border),
+           (p->target, p->level, p->internal, p->x, p->y, p->w, p->h, p->border))
+static void d_CopyTexSubImage2D(uint32_t target, int32_t level, int32_t dx,
+                                int32_t dy, int32_t x, int32_t y, int32_t w, int32_t h)
 {
-    ENTER();
     GLCopyTexSubImage2D(CTX, target, level, dx, dy, x, y, w, h);
-    LEAVE();
 }
-static void w_TexEnvfv(uint32_t target, uint32_t pname, const float *v) { ENTER(); GLTexEnvfv(CTX, target, pname, v); LEAVE(); }
+LIST_TYPED(LIST_OUTSIDE, CopyTexSubImage2D,
+           (uint32_t target, int32_t level, int32_t dx, int32_t dy, int32_t x,
+            int32_t y, int32_t w, int32_t h),
+           (uint32_t target; int32_t level, dx, dy, x, y, w, h;),
+           (target, level, dx, dy, x, y, w, h),
+           (target, level, dx, dy, x, y, w, h),
+           (p->target, p->level, p->dx, p->dy, p->x, p->y, p->w, p->h))
+static void d_TexEnvfv(uint32_t target, uint32_t pname, const float *v)
+{ GLTexEnvfv(CTX, target, pname, v); }
+LIST_VECTOR(LIST_OUTSIDE, TexEnvfv, (uint32_t target, uint32_t pname, const float *v),
+            (uint32_t target, pname; float v[4];), (.target = target, .pname = pname),
+            (target, pname, v), (p->target, p->pname, p->v), zzapp_gl_vector_values(pname))
 
+
+static int zzapp_gl_lists_supported(void)
+{
+#if defined(MINIGL_MODULE)
+    const zzm_app_gl_host_service_t *host = g_module_app_host;
+
+    /* Older BOOTs cannot validate the CallLists input span. */
+    return ZZM_SERVICE_VERSION_COMPATIBLE(host->version, ZZM_SERVICE_APP_GL_HOST_V4_3) &&
+        host->size >= offsetof(zzm_app_gl_host_service_t, svc_gl_flags) +
+                      sizeof(host->svc_gl_flags) &&
+        (host->svc_gl_flags & ZZM_APP_GL_SVC_DISPLAY_LISTS) != 0U;
+#else
+    return 1;
+#endif
+}
 
 static void fill_table(int stencil)
 {
@@ -1183,6 +1331,16 @@ static void fill_table(int stencil)
     g_table.CopyTexImage2D = w_CopyTexImage2D;
     g_table.CopyTexSubImage2D = w_CopyTexSubImage2D;
     g_table.ClipPlane = w_ClipPlane;
+    app_lists.enabled = zzapp_gl_lists_supported();
+    if (app_lists.enabled) {
+        g_table.GenLists = w_GenLists;
+        g_table.NewList = w_NewList;
+        g_table.EndList = w_EndList;
+        g_table.CallList = w_CallList;
+        g_table.CallLists = w_CallLists;
+        g_table.DeleteLists = w_DeleteLists;
+        g_table.ListBase = w_ListBase;
+    }
     g_table.TexEnvfv = w_TexEnvfv;
 }
 
@@ -1408,6 +1566,7 @@ void zzapp_gl_unbind(void)
         return;
     for (i = 0U; i < g_present_count; ++i)
         zzapp_gl_finish_target(g_present_queue[i], AAR_PRESENT_REASON_CANCELLED);
+    list_reset();
     amiberry_inproc_close();
     if (g_mailbox_direct)
         (void)zzapp_gl_mailbox_lease(0);

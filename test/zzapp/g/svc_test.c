@@ -1140,6 +1140,97 @@ static void test_gl_strings_survive_other_queries(void)
     teardown_dispatch();
 }
 
+static unsigned list_calls;
+static uint32_t list_byte;
+
+static uint32_t mock_gen_lists(int32_t count) { return count == 2 ? 0x12345678U : 0U; }
+static void mock_list_word(uint32_t value) { (void)value; }
+static void mock_list_pair(uint32_t value, uint32_t arg) { (void)value; (void)arg; }
+static void mock_delete_lists(uint32_t value, int32_t range) { (void)value; (void)range; }
+static void mock_end_list(void) {}
+static void mock_call_lists(int32_t count, uint32_t type, const void *data)
+{
+    ++list_calls;
+    if (count == 1 && type == 0x1401U && data)
+        list_byte = *(const uint8_t *)data;
+}
+
+static void test_gl_display_list_svc(void)
+{
+    zzapp_svc_frame_t frame;
+    const aar_gl *table;
+
+    setup_dispatch();
+    if (!user_page || !heap_page) {
+        teardown_dispatch();
+        return;
+    }
+    gl.GenLists = mock_gen_lists;
+    gl.NewList = mock_list_pair;
+    gl.EndList = mock_end_list;
+    gl.CallList = mock_list_word;
+    gl.CallLists = mock_call_lists;
+    gl.DeleteLists = mock_delete_lists;
+    gl.ListBase = mock_list_word;
+    list_calls = list_byte = 0U;
+
+#define LIST_SVC(field, ...) \
+    dispatch(ZZAPP_SVC_GL_FIRST + gl_slot(offsetof(aar_gl, field)), &frame, \
+             (const uint32_t[9]){ __VA_ARGS__ })
+    dispatch(api_slot(offsetof(aar_api, gl_bind)), &frame, (uint32_t[9]){ 1U });
+    CHECK(frame.r[0] != 0U);
+    table = zzapp_svc_gl_for_slot(0U);
+    CHECK(table->GenLists && table->NewList && table->EndList && table->CallList &&
+          table->CallLists && table->DeleteLists && table->ListBase);
+    CHECK(zzapp_svc_is_veneer((uintptr_t)table->CallLists));
+    LIST_SVC(GenLists, 2U);
+    CHECK(frame.r[0] == 0x12345678U);
+
+    /* The fixture maps one RW page and then one RO page. A one-byte
+     * input in the RW page is readable; spans past the RO page are not. */
+    heap_page[4095] = 0xa5U;
+    LIST_SVC(CallLists, 1U, 0x1401U, WINDOW + 4095U);
+    CHECK(list_calls == 1U && list_byte == 0xa5U);
+    LIST_SVC(CallLists, 2U, 0x1401U, WINDOW + 8191U);
+    CHECK(list_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    LIST_SVC(CallLists, 1U, 0x1408U, WINDOW + 8190U); /* GL_3_BYTES */
+    CHECK(list_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    LIST_SVC(CallLists, INT32_MAX, 0x1409U, WINDOW); /* Span overflow. */
+    CHECK(list_calls == 1U && frame.r[0] == (uint32_t)AAR_E_FAULT);
+    LIST_SVC(CallLists, 1U, 0x140aU, WINDOW + 8192U); /* Invalid enum: no read. */
+    LIST_SVC(CallLists, UINT32_MAX, 0x1401U, WINDOW + 8192U); /* Negative count. */
+    CHECK(list_calls == 3U);
+    LIST_SVC(CallLists, 1U, 0x1401U, 0U); /* The module reports the NULL argument. */
+    CHECK(list_calls == 4U);
+
+    /* A rejected client setter inside compile Begin/End must not poison
+     * the SVC shadow used to validate the next draw. */
+    LIST_SVC(VertexPointer, 2U, 0x1406U, 0U, user_va + 0x100U);
+    LIST_SVC(EnableClientState, 0x8074U);
+    LIST_SVC(NewList, 7U, 0x1300U);
+    LIST_SVC(Begin, 4U);
+    LIST_SVC(EndList, 0U); /* Invalid here: keep the compile primitive open. */
+    LIST_SVC(VertexPointer, 2U, 0x1406U, 0U, WINDOW + 4096U);
+    LIST_SVC(PixelStorei, 0x0cf4U, 1024U);
+    LIST_SVC(End, 0U);
+    LIST_SVC(DrawArrays, 4U, 0U, 3U);
+    CHECK(draw_arrays_calls == 1U);
+    LIST_SVC(TexImage2D, 0x0de1U, 0U, 4U, 1U, 1U, 0U, 0x1908U, 0x1401U, WINDOW + 4092U);
+    CHECK(texture_upload_calls == 1U);
+    LIST_SVC(EndList, 0U);
+    LIST_SVC(NewList, 8U, 0x1301U);
+    LIST_SVC(Begin, 4U);
+    LIST_SVC(End, 0U);
+    LIST_SVC(EndList, 0U);
+    LIST_SVC(DrawArrays, 4U, 0U, 3U);
+    CHECK(draw_arrays_calls == 2U);
+    dispatch(api_slot(offsetof(aar_api, gl_unbind)), &frame, (uint32_t[9]){ 0U });
+    LIST_SVC(CallList, 7U);
+    CHECK(frame.r[0] == (uint32_t)AAR_E_NOSYS);
+#undef LIST_SVC
+    teardown_dispatch();
+}
+
 static void test_gl_deferred_pointer_checks(void)
 {
     zzapp_svc_frame_t frame;
@@ -2852,6 +2943,7 @@ int main(void)
     test_gl_bad_array_pointer_fails_at_draw();
     test_gl_span_fallback_reference();
     test_gl_lock_calls_stay_kernel_side();
+    test_gl_display_list_svc();
     test_descriptors_cover_callable_slots();
     test_gl_deferred_pointer_checks();
     test_copy_out_and_pixel_argument_positions();

@@ -44,7 +44,7 @@ The MiniGL resource tables are declared in
 | 4 | reclaim | 3.0 | typed owner creation, close, reclaim and quarantine |
 | 6 | host window | 3.0 | allocate/free a Z3 host-visible non-cacheable block |
 | 7 | palette | 3.0 | generation, CLUT snapshot and indexed lookup |
-| 8 | app GL host | 4.0, optional 4.1 and 4.2 | API guard, bound display, generation-qualified flip and flip wait; 4.1 adds [direct mailbox presentation](app-runtime.md#direct-presentation-on-the-mailbox-display), and 4.2 adds per-frame feedback |
+| 8 | app GL host | 4.0, optional 4.1 through 4.3 | API guard, bound display, generation-qualified flip and flip wait; 4.1 adds [direct mailbox presentation](app-runtime.md#direct-presentation-on-the-mailbox-display), 4.2 adds per-frame feedback, and 4.3 adds the [display-list SVC flag](#app-display-lists) |
 | 9 | profile | 3.0 | counter registration, time samples and snapshots |
 | 10 | transport | 3.0 | descriptor, doorbell and capability publication |
 | 11 | graphics hardware | 3.0 | capability record, CSR/FIFO access, PL330 and fence publication |
@@ -154,6 +154,38 @@ reading the front target, so the module selects `GL_BACK` for both at bind and
 maps `glDrawBuffer` and `glReadBuffer` of `GL_FRONT` and `GL_FRONT_LEFT` to it.
 Without that, each frame's draws land in the previous frame's buffer and the
 buffer a swap seals keeps its initial `0x000000ff` fill or an older frame.
+
+### App display lists
+
+The module fills `GenLists`, `NewList`, `EndList`, `CallList`, `CallLists`,
+`DeleteLists` and `ListBase` together. Update both BOOT and `MINIGL.ZZM` to
+use them. The module needs the app-host 4.3 flag from BOOT because older
+residents do not validate the pointer and length passed to `CallLists`.
+Ordinary GL calls still work with older BOOTs and modules.
+
+`GL_COMPILE` records commands without applying their server state.
+`GL_COMPILE_AND_EXECUTE` applies the commands as it records them. Queries,
+client array and pixel-store settings, texture and list name management,
+`Finish`, and `Flush` execute immediately. A list keeps copies of array
+data, matrices, input vectors and texture pixels. It uses the array and
+unpack settings that were in effect when the app issued each command.
+Settings such as matrices, the bound texture, current color, and list base
+come from the server state at replay, unless a recorded command changes
+them first.
+
+`CallLists` adds the current list base to each offset. It accepts byte,
+short, and int offsets (signed or unsigned), floats truncated to integers,
+and the big-endian `GL_2_BYTES`, `GL_3_BYTES`, and `GL_4_BYTES` encodings.
+`CallList` and `CallLists` ignore undefined names. Nested calls look up
+the current definition of a name, up to 64 levels.
+List storage uses the app GL context's allocation budget and is released
+at unbind or reclaim. If compilation runs out of memory, `EndList` reports
+`GL_OUT_OF_MEMORY` and keeps the previous definition.
+
+Lists record operations already provided by the AAR binding. They do not add
+bitmap, raster-position, `DrawPixels` or `IsList` slots, or change wire-v9.
+Material changes keep the immediate renderer's behavior: it samples material
+state at `End` and uses that state for the entire `Begin`/`End` block.
 
 ### App stencil
 

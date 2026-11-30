@@ -1118,14 +1118,14 @@ static const zzm_palette_service_t palette_service = {
     module_palette_snapshot, module_palette_lookup
 };
 static const zzm_app_gl_host_service_t app_gl_host_service = {
-    ZZM_SERVICE_APP_GL_HOST_V4_2, sizeof(app_gl_host_service), zzapp_api_enter,
+    ZZM_SERVICE_APP_GL_HOST_V4_3, sizeof(app_gl_host_service), zzapp_api_enter,
     zzapp_api_leave, zzapp_display_bound, module_app_flip_bound,
     module_app_flip_idle, zzapp_current_generation, zzapp_display_layout,
     zzapp_display_latest, zzapp_services_stop_requested, zzapp_host_yield_wait,
     module_app_wait_flip, module_app_mailbox_buffers, module_app_mailbox_owned,
     module_app_mailbox_present_v4_1, module_app_mailbox_lease,
     module_app_mailbox_present, module_app_flip_bound_tracked,
-    module_app_finish_tracked, module_app_poll_present
+    module_app_finish_tracked, module_app_poll_present, ZZM_APP_GL_SVC_DISPLAY_LISTS
 };
 static const zzm_profile_service_t profile_service = {
     ZZM_SERVICE_PROFILE_V3, sizeof(profile_service), module_profile_register,
