@@ -900,6 +900,9 @@ module RasterIXRenderCore #(
     defparam rasterizer.Y_BIT_WIDTH = SCREEN_POS_WIDTH;
     defparam rasterizer.INDEX_WIDTH = INDEX_WIDTH;
     defparam rasterizer.LINE_MODE = LINE_MODE;
+    // Fixed-point attribute interpolation is modular, so the walk can skip provably outside sweeps
+    // without changing any attribute. The float interpolator is not associative: unchanged there.
+    defparam rasterizer.ENABLE_OUTSIDE_WALK_SHORTCUT = ((RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0) && (LINE_MODE == 0)) ? 1 : 0;
 
     ////////////////////////////////////////////////////////////////////////////
     // STEP 1

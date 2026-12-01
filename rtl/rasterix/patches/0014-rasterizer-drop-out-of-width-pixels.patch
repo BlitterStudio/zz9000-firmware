@@ -1,0 +1,37 @@
+diff --git a/rtl/rasterix/RasterIX/Rasterizer.v b/rtl/rasterix/RasterIX/Rasterizer.v
+--- a/rtl/rasterix/RasterIX/Rasterizer.v
++++ b/rtl/rasterix/RasterIX/Rasterizer.v
+@@ -180,6 +180,15 @@
+     wire         shortcutOn = (ENABLE_OUTSIDE_WALK_SHORTCUT != 0) && walkShortcutOk && wNoWrap;
+     wire         rightClear = shortcutOn && (|(rcSign & edgeOut));
+     wire         leftClear  = shortcutOn && (|(lcSign & edgeOut));
++
++    // With the shortcut enabled a pixel beat at x >= xResolution is not emitted as a pixel (m_rr_tpixel stays low):
++    // stepping, commands and the tlast flush beat are untouched, so the interpolators see the same stream. Such a
++    // beat can only come from a descriptor whose bbEnd.x exceeds the framebuffer width. Upstream would emit it with
++    // the previous in-range m_rr_tindex (the index is only updated while x < xResolution) and write it there unless
++    // the scissor stops it; which in-range pixel that is depends on the walk and on the preceding triangle. Beats
++    // that are not pixels never reach the texture, depth/colour read or write stages (RasterIXRenderCore only
++    // forwards alrp_tvalid & alrp_tpixel).
++    wire         pixelWidthOk = (ENABLE_OUTSIDE_WALK_SHORTCUT == 0) || (x < xResolution);
+     
+     // Edge walker variables
+     reg  [ 5 : 0] edgeWalkingState;
+@@ -299,7 +308,7 @@
+                             if (isInTriangleAndInBounds)
+                             begin
+                                 rrCmd = RR_CMD_PUSH | RR_CMD_X_INC;
+-                                m_rr_tpixel <= 1; // To prevent, that the first pixel of the triangle is skipped
++                                m_rr_tpixel <= pixelWidthOk; // To prevent, that the first pixel of the triangle is skipped
+                                 edgeWalkingState <= RASTERIZER_EDGEWALKER_WALK;
+                             end
+                             else if (x == bbEnd[BB_X_POS +: X_BIT_WIDTH])
+@@ -412,7 +421,7 @@
+                                 // Pixel Increment
+                                 rrCmd = RR_CMD_X_INC;
+                             end
+-                            m_rr_tpixel <= isInTriangleAndInBounds;
++                            m_rr_tpixel <= isInTriangleAndInBounds && pixelWidthOk;
+                         end
+                         endcase
+ 

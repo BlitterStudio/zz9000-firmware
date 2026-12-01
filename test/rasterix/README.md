@@ -22,6 +22,11 @@ copy of `rtl/top/Verilator/top.v` applies the historical ZZ9000 IF baseline:
 scanout, stencil disabled, bilinear filtering, 256-pixel maximum textures,
 25-bit fixed-point interpolation, and either one or two TMUs. No vendored
 RTL is modified.
+For the fixed-point walker itself, `sh test/rasterix_walk/run.sh --quick`
+compares accepted pixels and attributes against the original walker under
+back-pressure. Set `XRES_MODE=1` to exercise raw descriptors that reach
+outside the framebuffer width.
+
 For regression triage only, `RASTERIX_PROFILE=upstream-verilator` selects
 upstream's unpatched Verilator top and matching historical library settings.
 `RASTERIX_REVISION=<commit>` with an upstream profile checks out an older
