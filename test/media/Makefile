@@ -7,8 +7,10 @@ WEBM_MODULE_SRC := $(FIRMWARE_SRC)/../modules/webm
 
 test: build/media_session_test build/video_stream_test \
 	build/media_overlay_source_test build/overlay_present_test \
-	build/media_output_test build/media_shared_output_test
+	build/media_output_test build/media_shared_output_test \
+	build/media_subpicture_test
 	build/media_output_test
+	build/media_subpicture_test
 	build/media_shared_output_test
 	build/media_session_test
 	build/video_stream_test
@@ -35,6 +37,15 @@ build/media_session_test: media_session_test.c \
 		$(FIRMWARE_SRC)/sdk_media_output.c \
 		$(FIRMWARE_SRC)/sdk_media_profile.c \
 		$(FIRMWARE_SRC)/sdk_video_yuy2.c
+
+# The subpicture engine is pure computation; the test builds it on its own
+# and, with --bench, prints the decode and blend cost on the host.
+build/media_subpicture_test: media_subpicture_test.c \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -I$(FIRMWARE_SRC) -o $@ media_subpicture_test.c \
+		$(FIRMWARE_SRC)/sdk_media_subpicture.c
 
 # The converter is pure computation; the test builds it on its own and, with
 # --bench, prints the cost per picture on the host.
