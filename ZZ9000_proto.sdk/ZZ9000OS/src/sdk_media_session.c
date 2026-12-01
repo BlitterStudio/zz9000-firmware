@@ -1497,17 +1497,149 @@ void sdk_media_session_output_retired(uint32_t session, int ok,
 	media.output.last_us = elapsed_us;
 }
 
+/* Core 1's decoded view of the display state the snapshot selects, kept
+ * across pictures. Unit serials never repeat, so the serial and state index
+ * name the contents; the block addresses guard against a block that was
+ * reallocated under the same unit. */
+static struct {
+	uint8_t valid;
+	uint32_t serial;
+	uint32_t state;
+	uint32_t unit_addr;
+	uint32_t map_addr;
+	struct SDKSubpicSurface surface;
+	struct SDKSubpicColor palette[256];
+} output_cache;
+
+/* The surface of the selected unit, decoding it into the map cache when it
+ * is not the one cached. Returns NULL when the snapshot names no usable
+ * unit or map block; a unit whose data does not decode gives a surface that
+ * draws nothing and is cached like any other. */
+static const struct SDKSubpicSurface *output_surface(
+	const struct SDKMediaLayerSnapshot *snap)
+{
+	const struct SDKSubpicState *st = &snap->state;
+	uint8_t *unit = (uint8_t *)(uintptr_t)snap->unit_addr;
+	uint8_t *map = (uint8_t *)(uintptr_t)snap->map_addr;
+	struct SDKSubpicExtent *rows;
+	uint32_t rows_bytes = (uint32_t)st->h * sizeof(struct SDKSubpicExtent);
+
+	if (unit == 0 || map == 0 || snap->unit_length == 0U ||
+	    snap->map_bytes < SDK_MEDIA_LAYER_ROWS_OFFSET + rows_bytes)
+		return 0;
+	if (output_cache.valid && output_cache.serial == snap->unit_serial &&
+	    output_cache.state == snap->state_index &&
+	    output_cache.unit_addr == snap->unit_addr &&
+	    output_cache.map_addr == snap->map_addr)
+		return &output_cache.surface;
+	rows = (struct SDKSubpicExtent *)(map + SDK_MEDIA_LAYER_ROWS_OFFSET);
+#ifndef SDK_MEDIA_HOST_TEST
+	/* Core 0 wrote the unit through its cache; this is the first read of it
+	 * for this serial, and nothing of it can be dirty here. */
+	Xil_DCacheInvalidateRange((INTPTR)snap->unit_addr, snap->unit_length);
+#endif
+	if (snap->format == SDK_SUBPIC_FORMAT_INDEX8) {
+		sdk_subpic_index8_palette(
+			unit + (uint32_t)st->w * st->h, output_cache.palette);
+		sdk_subpic_index8_surface(st, unit, output_cache.palette, rows,
+		                          &output_cache.surface);
+	} else {
+		if (sdk_subpic_map_bytes(st->w, st->h) >
+		    SDK_MEDIA_LAYER_ROWS_OFFSET)
+			return 0;
+		(void)sdk_subpic_decode(unit, snap->unit_length, st, map, rows,
+		                        &output_cache.surface);
+	}
+#ifndef SDK_MEDIA_HOST_TEST
+	/* The cache is core 1's, but core 0 reallocates the block after the job
+	 * retires: no dirty line may land on it then. */
+	Xil_DCacheFlushRange((INTPTR)map, SDK_MEDIA_LAYER_ROWS_OFFSET + rows_bytes);
+#endif
+	output_cache.serial = snap->unit_serial;
+	output_cache.state = snap->state_index;
+	output_cache.unit_addr = snap->unit_addr;
+	output_cache.map_addr = snap->map_addr;
+	output_cache.valid = 1U;
+	return &output_cache.surface;
+}
+
+/* Copies the unblended decoder picture into the held block, tightly packed
+ * 4:2:0, and flushes it. */
+static uint16_t output_capture(const struct SDKMediaLayerSnapshot *snap,
+	                           const struct SDKVideoDecodedFrame *frame)
+{
+	uint32_t w = frame->width;
+	uint32_t h = frame->height;
+	uint32_t cw = (w + 1U) / 2U;
+	uint32_t ch = (h + 1U) / 2U;
+	uint8_t *dst = (uint8_t *)(uintptr_t)snap->held_addr;
+	uint32_t y;
+
+	if (dst == 0 || w != snap->held_w || h != snap->held_h ||
+	    sdk_media_layer_held_bytes(w, h) > snap->held_bytes ||
+	    frame->y_pitch < w || frame->chroma_pitch < cw)
+		return SDK_STATUS_BAD_REQUEST;
+	for (y = 0U; y < h; y++)
+		memcpy(dst + (size_t)y * w, frame->y + (size_t)y * frame->y_pitch, w);
+	dst += (size_t)w * h;
+	for (y = 0U; y < ch; y++)
+		memcpy(dst + (size_t)y * cw,
+		       frame->cb + (size_t)y * frame->chroma_pitch, cw);
+	dst += (size_t)cw * ch;
+	for (y = 0U; y < ch; y++)
+		memcpy(dst + (size_t)y * cw,
+		       frame->cr + (size_t)y * frame->chroma_pitch, cw);
+#ifndef SDK_MEDIA_HOST_TEST
+	Xil_DCacheFlushRange((INTPTR)snap->held_addr, snap->held_bytes);
+#endif
+	return SDK_STATUS_OK;
+}
+
+/* The frame a REFRESH converts: the held block, tightly packed. */
+static int output_held_frame(const struct SDKMediaLayerSnapshot *snap,
+	                         struct SDKVideoDecodedFrame *frame)
+{
+	uint32_t w = snap->held_w;
+	uint32_t h = snap->held_h;
+	uint32_t cw = (w + 1U) / 2U;
+	uint32_t ch = (h + 1U) / 2U;
+	const uint8_t *src = (const uint8_t *)(uintptr_t)snap->held_addr;
+
+	if (src == 0 || w == 0U || h == 0U ||
+	    sdk_media_layer_held_bytes(w, h) > snap->held_bytes)
+		return 0;
+	memset(frame, 0, sizeof(*frame));
+	frame->width = w;
+	frame->height = h;
+	frame->y_pitch = w;
+	frame->chroma_pitch = cw;
+	frame->y = src;
+	frame->cb = src + (size_t)w * h;
+	frame->cr = frame->cb + (size_t)cw * ch;
+	return 1;
+}
+
 uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	                                  uint32_t *elapsed_us)
 {
+	const struct SDKMediaLayerSnapshot *snap = &media.layer_snap;
+	struct SDKMediaOutputLayer out_layer;
+	struct SDKSubpicBlend blend;
 	struct SDKVideoDecodedFrame frame;
 	const uint8_t *palette = 0;
 	uint32_t start = sdk_media_profile_now_us();
+	uint32_t layer_us = 0U;
 	uint16_t status;
+	int has_layer = (snap->flags & SDK_MEDIA_LAYER_SNAP_VALID) != 0U;
+	int drawn = 0;
 
 	*elapsed_us = 0U;
-	if (!sdk_video_stream_get_direct_frame(job->session, &frame))
+	if ((job->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U) {
+		if (!output_held_frame(snap, &frame))
+			return SDK_STATUS_BAD_REQUEST;
+	} else if (!sdk_video_stream_get_direct_frame(job->session, &frame)) {
 		return SDK_STATUS_BAD_HANDLE;
+	}
 	if (job->palette_addr != 0U) {
 		palette = (const uint8_t *)(uintptr_t)job->palette_addr;
 #ifndef SDK_MEDIA_HOST_TEST
@@ -1516,7 +1648,31 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 		                          SDK_MEDIA_OUTPUT_PALETTE_BYTES);
 #endif
 	}
-	status = sdk_media_output_convert(job, &frame, palette);
+	if ((job->layer & SDK_MEDIA_LAYER_SNAP_CAPTURE) != 0U) {
+		uint32_t t0 = sdk_media_profile_now_us();
+
+		status = output_capture(snap, &frame);
+		if (status != SDK_STATUS_OK)
+			return status;
+		layer_us = sdk_media_profile_now_us() - t0;
+	}
+	out_layer.blend = 0;
+	out_layer.now_us = sdk_media_profile_now_us;
+	out_layer.blend_us = 0U;
+	if (has_layer && (snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U) {
+		const struct SDKSubpicSurface *surface = output_surface(snap);
+
+		if (surface) {
+			sdk_subpic_blend_init(
+				&blend, surface, &snap->state, snap->clut,
+				(snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) != 0U
+					? &snap->highlight : 0,
+				snap->raster_w, snap->raster_h, job->width, job->height);
+			out_layer.blend = &blend;
+		}
+	}
+	status = sdk_media_output_convert(job, &frame, palette,
+	                                  has_layer ? &out_layer : 0);
 	if (status != SDK_STATUS_OK)
 		return status;
 #ifndef SDK_MEDIA_HOST_TEST
@@ -1524,6 +1680,23 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	Xil_DCacheFlushRange((INTPTR)job->dst_addr,
 	                     sdk_media_output_job_bytes(job));
 #endif
+	if (has_layer) {
+		uint32_t first, end;
+		uint32_t shown = 0U;
+
+		drawn = out_layer.blend &&
+		        sdk_subpic_blend_rows(out_layer.blend, &first, &end);
+		if (drawn) {
+			shown = SDK_MEDIA_LAYER_SHOWN_UNIT;
+			if ((snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) != 0U)
+				shown |= SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT;
+		}
+		sdk_media_session_layer_shown(
+			shown,
+			drawn && (snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT_START) != 0U
+				? snap->unit_start : SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES,
+			layer_us + out_layer.blend_us);
+	}
 	sdk_media_profile_record(SDK_MEDIA_PROFILE_YUY2_PACK, start);
 	*elapsed_us = sdk_media_profile_now_us() - start;
 	return SDK_STATUS_OK;

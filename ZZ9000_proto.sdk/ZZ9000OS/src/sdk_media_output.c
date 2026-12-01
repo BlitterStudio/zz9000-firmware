@@ -663,9 +663,11 @@ static void pack_planes(const uint8_t *index, uint32_t w, uint32_t depth,
 
 uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 	                              const struct SDKVideoDecodedFrame *frame,
-	                              const uint8_t *palette)
+	                              const uint8_t *palette,
+	                              struct SDKMediaOutputLayer *layer)
 {
 	uint32_t sw, sh, dw, dh, cw, depth, y;
+	uint32_t blend_first = 0U, blend_end = 0U;
 	uint8_t *dst;
 	int nearest, dither, host, planar, interleaved;
 	enum row_kind kind;
@@ -702,6 +704,16 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 	} else {
 		return SDK_STATUS_BAD_REQUEST;
 	}
+	if (layer) {
+		layer->blend_us = 0U;
+		if (layer->blend) {
+			if (layer->blend->target_w != dw || layer->blend->target_h != dh)
+				return SDK_STATUS_BAD_REQUEST;
+			if (!sdk_subpic_blend_rows(layer->blend, &blend_first,
+			                           &blend_end))
+				blend_first = blend_end = 0U;
+		}
+	}
 	dst = (uint8_t *)(uintptr_t)job->dst_addr;
 
 	ensure_plan(sw, sh, dw, dh, nearest);
@@ -726,6 +738,20 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 		}
 		horizontal_row(&plan.chroma, vcb, row.hcb, dw);
 		horizontal_row(&plan.chroma, vcr, row.hcr, dw);
+		if (y >= blend_first && y < blend_end) {
+			uint32_t t0 = layer->now_us ? layer->now_us() : 0U;
+
+			/* An identity luma plan hands back the decoder's own row (or
+			 * the vertical pass scratch); the blend writes a copy. */
+			if (yl != row.hy) {
+				memcpy(row.hy, yl, dw);
+				yl = row.hy;
+			}
+			sdk_subpic_blend_ycc_row(layer->blend, y, row.hy, row.hcb,
+			                         row.hcr);
+			if (layer->now_us)
+				layer->blend_us += layer->now_us() - t0;
+		}
 		if (planar) {
 			uint8_t *plane[8];
 			uint32_t p;

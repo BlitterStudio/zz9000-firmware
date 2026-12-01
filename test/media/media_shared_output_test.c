@@ -681,7 +681,7 @@ static void make_spu(uint8_t *d)
 	d[p++] = 0x06;
 	put16(d + p, 4);
 	p += 2;
-	put16(d + p, 6);
+	put16(d + p, 8);
 	p += 2;
 	d[p++] = 0xFF;
 	put16(d + s + 2, s);
@@ -894,6 +894,143 @@ static void test_refresh(void)
 	CHECK(layer_blocks() == 0U);
 }
 
+static uint16_t pixel_at(const uint8_t *picture, unsigned x, unsigned y)
+{
+	return (uint16_t)((picture[y * 128U + 2U * x] << 8) |
+	                  picture[y * 128U + 2U * x + 1U]);
+}
+
+/* Core 1 with a layer: PRESENT of a HOLD_LAST session captures the decoder
+ * planes and blends the unit into the picture; a REFRESH after a new
+ * highlight rebuilds the picture from the held copy alone (the decoder frame
+ * is gone, and a newer decoded one stays untouched) and blends the new
+ * highlight; the page reports what was drawn. */
+static void test_run_output_layer(void)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaSessionStatusResult s;
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	static uint8_t y[16 * 16], cb[8 * 8], cr[8 * 8];
+	static uint8_t fy[16 * 16], fcb[8 * 8], fcr[8 * 8];
+	static uint8_t newer_y[16 * 16];
+	struct SDKVideoDecodedFrame flat;
+	struct SDKMediaOutputJob job;
+	uint8_t clut[64];
+	uint32_t clut_cmd[10] = { 0U, 0U, ALL_ONES, ALL_ONES,
+		                      0U, 0U, 0U, 0U, 0U, 0U };
+	uint8_t *plain, *first, *second;
+	uint32_t elapsed = 0U;
+	const uint8_t *held;
+	unsigned i;
+
+	plain = mmap(0, 3 * 8192, PROT_READ | PROT_WRITE,
+	             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+	CHECK(plain != MAP_FAILED);
+	if (plain == MAP_FAILED)
+		return;
+	first = plain + 8192;
+	second = plain + 2 * 8192;
+	for (i = 0; i < sizeof(y); i++)
+		y[i] = (uint8_t)(16U + i % 200U);
+	memset(cb, 90, sizeof(cb));
+	memset(cr, 160, sizeof(cr));
+	memset(fy, 0xAA, sizeof(fy));
+	memset(fcb, 0xCC, sizeof(fcb));
+	memset(fcr, 0xBB, sizeof(fcr));
+	memset(&flat, 0, sizeof(flat));
+	flat.width = 16;
+	flat.height = 16;
+	flat.y_pitch = 16;
+	flat.chroma_pitch = 8;
+	flat.y = fy;
+	flat.cb = fcb;
+	flat.cr = fcr;
+
+	open_shared(SDK_MEDIA_SUBPICTURE_HOLD_LAST, 1);
+	/* palette entry 1 is the colour of the unit's background pixels */
+	memset(clut, 0, sizeof(clut));
+	clut[4] = 0x00; clut[5] = 0xAA; clut[6] = 0xBB; clut[7] = 0xCC;
+	CHECK(sdk_media_layer_clut(SESSION, clut_cmd, clut) == SDK_STATUS_OK);
+	CHECK(layer_unit(0U) == SDK_STATUS_OK);
+	memset(&direct_frame, 0, sizeof(direct_frame));
+	direct_frame.width = 16;
+	direct_frame.height = 16;
+	direct_frame.y_pitch = 16;
+	direct_frame.chroma_pitch = 8;
+	direct_frame.y = y;
+	direct_frame.cb = cb;
+	direct_frame.cr = cr;
+	direct_frame_valid = 1;
+	stream_raw_pts = 3600U;
+	(void)decode_held();
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)first;
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+
+	/* the held block is the unblended picture, tightly packed */
+	held = (const uint8_t *)(uintptr_t)l->held_addr;
+	CHECK(held != 0 && memcmp(held, y, 256) == 0 &&
+	      memcmp(held + 256, cb, 64) == 0 &&
+	      memcmp(held + 320, cr, 64) == 0);
+	/* the picture: the unit's 16 x 4 area becomes the flat colour (8 output
+	 * rows of 64), everything else is the plain conversion */
+	job.dst_addr = (uint32_t)(uintptr_t)plain;
+	job.layer = 0U;
+	{
+		struct SDKVideoDecodedFrame src = direct_frame;
+		uint8_t *flat_out = second;
+		struct SDKMediaOutputJob fj = job;
+
+		fj.dst_addr = (uint32_t)(uintptr_t)flat_out;
+		CHECK(sdk_media_output_convert(&job, &src, 0, 0) == SDK_STATUS_OK);
+		CHECK(sdk_media_output_convert(&fj, &flat, 0, 0) == SDK_STATUS_OK);
+	}
+	CHECK(pixel_at(first, 0, 0) == pixel_at(second, 0, 0));
+	CHECK(pixel_at(first, 63, 7) == pixel_at(second, 63, 7));
+	CHECK(pixel_at(first, 63, 7) != pixel_at(plain, 63, 7));
+	CHECK(memcmp(first + 8 * 128, plain + 8 * 128, 24 * 128) == 0);
+	CHECK(memcmp(plain, first, 8 * 128) != 0);
+	CHECK(sdk_media_session_status(SESSION, SDK_MEDIA_STATUS_SUBPICTURE, 0U,
+	                               &s) == SDK_STATUS_OK);
+	CHECK((s.flags & SDK_MEDIA_SUBPICTURE_STATUS_SHOWING) != 0U &&
+	      (s.flags & SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT) == 0U);
+	CHECK(s.value[1] == 3600U);
+	sdk_media_session_output_retired(SESSION, 1, 10U);
+
+	/* a newer decoded picture, then a highlight and a REFRESH */
+	memset(newer_y, 0x10, sizeof(newer_y));
+	direct_frame.y = newer_y;
+	stream_raw_pts = 7200U;
+	(void)decode_held();
+	layer_highlight_next();
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)second;
+	memset(second, 0, 8192);
+	direct_frame_valid = 0; /* the held copy is all it needs */
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	/* below the unit's area the held picture is the one presented before */
+	CHECK(memcmp(second + 8 * 128, first + 8 * 128, 24 * 128) == 0);
+	/* the highlight recolours its rectangle and nothing else of the area */
+	CHECK(pixel_at(second, 16, 4) != pixel_at(first, 16, 4));
+	CHECK(pixel_at(second, 63, 4) == pixel_at(first, 63, 4));
+	CHECK(pixel_at(second, 0, 7) == pixel_at(first, 0, 7));
+	CHECK(sdk_media_session_status(SESSION, SDK_MEDIA_STATUS_SUBPICTURE, 0U,
+	                               &s) == SDK_STATUS_OK);
+	CHECK((s.flags & SDK_MEDIA_SUBPICTURE_STATUS_SHOWING) != 0U &&
+	      (s.flags & SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT) != 0U);
+	/* the held block was not rewritten by the REFRESH */
+	CHECK(memcmp(held, y, 256) == 0);
+	sdk_media_session_output_retired(SESSION, 1, 20U);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	direct_frame_valid = 0;
+	munmap(plain, 3 * 8192);
+}
+
 int main(void)
 {
 	if (mmap((void *)(uintptr_t)POOL_BASE, POOL_SIZE, PROT_READ | PROT_WRITE,
@@ -917,6 +1054,7 @@ int main(void)
 	test_refused_enqueue_consumes_nothing();
 	test_no_layer_job_is_unchanged();
 	test_refresh();
+	test_run_output_layer();
 	if (failures != 0) {
 		printf("media_shared_output_test: %d failure(s) of %d checks\n",
 		       failures, checks);
