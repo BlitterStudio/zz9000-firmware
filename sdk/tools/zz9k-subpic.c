@@ -57,8 +57,9 @@ static uint8_t unit_bytes[ZZ9K_SUBPIC_UNIT_MAX];
 static uint8_t pixel_bytes[ZZ9K_SUBPIC_PIXELS_MAX];
 
 #if ZZ9K_SUBPIC_AMIGA
-struct IntuitionBase *IntuitionBase;
-struct Library *P96Base;
+/* Keep libnix from auto-opening libraries needed only by -O. */
+struct IntuitionBase *IntuitionBase = 0;
+struct Library *P96Base = 0;
 #endif
 
 typedef struct SubpicOptions {
