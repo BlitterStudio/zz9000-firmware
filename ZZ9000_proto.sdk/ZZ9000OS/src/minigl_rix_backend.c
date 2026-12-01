@@ -268,26 +268,25 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     return 1;
 }
 
-static MiniGLRixTexture *s_tex_cache;
-static MiniGLRixBackend *s_tex_cache_backend;
-
 static MiniGLRixTexture *backend_texture(MiniGLRixBackend *backend, uint32_t id)
 {
+    uint16_t *hint = &backend->texture_hint[id % MINIGL_RIX_TEXTURE_HINTS];
+    MiniGLRixTexture *cached = &backend->textures[*hint];
     size_t index;
-    MiniGLRixTexture *cached = s_tex_cache;
 
-    /* The table is 1024 slots and this runs on every draw and every bind.
-     * A hit still checks the slot, so a delete or reuse cannot return a
-     * stale texture. */
-    if (cached != NULL && s_tex_cache_backend == backend && cached->valid &&
-        !cached->deleted && cached->id == id)
+    /* The table is 1024 slots and this runs on every draw and every bind,
+     * so a miss walks the live slots to the texture.  The hint is where this
+     * id was last found.  A hit still checks the slot, so a delete, reupload
+     * or eviction that moved or reused it cannot return a stale texture, and
+     * a hint another id shares or one never set (slot 0) just misses.  The
+     * hints belong to the backend and start zeroed with it. */
+    if (cached->valid && !cached->deleted && cached->id == id)
         return cached;
     for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index)
         if (backend->textures[index].valid && !backend->textures[index].deleted &&
             backend->textures[index].id == id) {
-            s_tex_cache = &backend->textures[index];
-            s_tex_cache_backend = backend;
-            return s_tex_cache;
+            *hint = (uint16_t)index;
+            return &backend->textures[index];
         }
     return NULL;
 }
@@ -483,24 +482,37 @@ static MiniGLRixTexture *backend_evict_texture(MiniGLRixBackend *backend,
     return candidate;
 }
 
-static int backend_range_available(const MiniGLRixBackend *backend,
-                                   const MiniGLRixTexture *excluded,
-                                   uint16_t first_page, uint16_t page_count)
+static int backend_find_pages(const MiniGLRixBackend *backend,
+                              MiniGLRixTexture *target, uint32_t total_pages,
+                              uint16_t page_count)
 {
-    uint32_t end_page = (uint32_t)first_page + page_count;
-    size_t index;
+    uint32_t first = 0U;
+    uint32_t limit = total_pages - page_count;
 
-    for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index) {
-        const MiniGLRixTexture *texture = &backend->textures[index];
-        uint32_t texture_end;
+    while (first <= limit) {
+        uint32_t end = first + page_count;
+        size_t index;
 
-        if (texture == excluded || !texture->valid)
-            continue;
-        texture_end = (uint32_t)texture->first_page + texture->page_count;
-        if (first_page < texture_end && texture->first_page < end_page)
-            return 0;
+        for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index) {
+            const MiniGLRixTexture *texture = &backend->textures[index];
+            uint32_t texture_end;
+
+            if (texture == target || !texture->valid)
+                continue;
+            texture_end = (uint32_t)texture->first_page + texture->page_count;
+            if (first < texture_end && texture->first_page < end) {
+                /* Every intervening start still overlaps this allocation. */
+                first = texture_end;
+                break;
+            }
+        }
+        if (index == MINIGL_RIX_MAX_TEXTURES) {
+            target->first_page = (uint16_t)first;
+            target->page_count = page_count;
+            return 1;
+        }
     }
-    return 1;
+    return 0;
 }
 
 static int backend_grow_texture_pool(MiniGLRixBackend *backend,
@@ -530,7 +542,6 @@ static int backend_allocate_pages(MiniGLRixBackend *backend, MiniGLRixTexture *t
                                   uint16_t page_count)
 {
     uint32_t total_pages;
-    uint32_t first_page;
     int grew = 0;
 
     total_pages = (uint32_t)(backend->platform.texture_bytes /
@@ -548,13 +559,8 @@ static int backend_allocate_pages(MiniGLRixBackend *backend, MiniGLRixTexture *t
         grew = 1;
     }
     for (;;) {
-        for (first_page = 0U; first_page <= total_pages - page_count; ++first_page)
-            if (backend_range_available(backend, texture, (uint16_t)first_page,
-                                        page_count)) {
-                texture->first_page = (uint16_t)first_page;
-                texture->page_count = page_count;
-                return 1;
-            }
+        if (backend_find_pages(backend, texture, total_pages, page_count))
+            return 1;
         if (!grew && backend_grow_texture_pool(backend,
                 backend->platform.texture_bytes +
                 (size_t)page_count * MINIGL_RIX_TEXTURE_PAGE_BYTES)) {
@@ -863,19 +869,12 @@ static int backend_allocate_pages_without_drain(MiniGLRixBackend *backend,
     MiniGLRixTexture *victim;
     uint32_t total_pages = (uint32_t)(backend->platform.texture_bytes /
                                       MINIGL_RIX_TEXTURE_PAGE_BYTES);
-    uint32_t first_page;
 
     if (page_count == 0U || page_count > total_pages)
         return 0;
     for (;;) {
-        for (first_page = 0U; first_page <= total_pages - page_count; ++first_page) {
-            if (backend_range_available(backend, texture, (uint16_t)first_page,
-                                        page_count)) {
-                texture->first_page = (uint16_t)first_page;
-                texture->page_count = page_count;
-                return 1;
-            }
-        }
+        if (backend_find_pages(backend, texture, total_pages, page_count))
+            return 1;
         victim = backend_evict_texture(backend, texture);
         if (victim == NULL)
             return 0;
@@ -890,7 +889,6 @@ static MiniGLRixTexture *backend_alloc_texture_without_drain(
     MiniGLRixTexture *texture = NULL;
     uint32_t total_pages = (uint32_t)(backend->platform.texture_bytes /
                                       MINIGL_RIX_TEXTURE_PAGE_BYTES);
-    uint32_t first_page;
     size_t index;
 
     if (page_count == 0U || page_count > total_pages)
@@ -913,14 +911,7 @@ static MiniGLRixTexture *backend_alloc_texture_without_drain(
     texture->mag_filter = GL_LINEAR;
     texture->wrap_s = GL_REPEAT;
     texture->wrap_t = GL_REPEAT;
-    for (first_page = 0U; first_page <= total_pages - page_count; ++first_page)
-        if (backend_range_available(backend, texture, (uint16_t)first_page,
-                                    page_count)) {
-            texture->first_page = (uint16_t)first_page;
-            texture->page_count = page_count;
-            break;
-        }
-    if (first_page > total_pages - page_count) {
+    if (!backend_find_pages(backend, texture, total_pages, page_count)) {
         memset(texture, 0, sizeof(*texture));
         return NULL;
     }
@@ -1156,6 +1147,18 @@ static void backend_report_error(MiniGLRixBackend *backend)
     backend_log_diagnostics(backend, (uint8_t)backend->error_buffer_index);
 }
 
+/* Drops the held direct packet without submitting it.  The slot is only
+ * freed while it is still ours: a submission that already moved it on
+ * (queued, feeding) keeps its state. */
+static void backend_release_packet(MiniGLRixBackend *backend)
+{
+    if (backend->packet_held &&
+        backend->ring_state[backend->packet_buffer] == MINIGL_RIX_RING_BUILDING)
+        backend->ring_state[backend->packet_buffer] = MINIGL_RIX_RING_FREE;
+    backend->packet_held = 0U;
+    backend->packet_ops = 0U;
+}
+
 static void backend_disable_now(MiniGLRixBackend *backend, const char *operation,
                                 int result, uint8_t buffer_index, int defer_report)
 {
@@ -1170,6 +1173,7 @@ static void backend_disable_now(MiniGLRixBackend *backend, const char *operation
     backend->frame_active = 0U;
     backend->triangle_count = 0U;
     backend->op_count = 0U;
+    backend_release_packet(backend);
     backend->surface_rgb565 = 0U;
     if (!defer_report)
         backend_report_error(backend);
@@ -2148,6 +2152,7 @@ void minigl_rix_backend_reset(MiniGLRixBackend *backend)
     backend->surface_rgb565 = 0U;
     backend->triangle_count = 0U;
     backend->op_count = 0U;
+    backend_release_packet(backend);
 }
 
 int minigl_rix_backend_available(const MiniGLRixBackend *backend)
@@ -2340,39 +2345,49 @@ static int backend_emit_native_clear(RixCmdWriter *writer,
             rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_STENCIL, pixels));
 }
 
-static int backend_emit_frame(MiniGLRixBackend *backend, RixCmdWriter *writer)
+static int backend_emit_frame_head(const MiniGLRixBackend *backend, RixCmdWriter *writer)
 {
-    size_t op_index;
     uint32_t pixels = (uint32_t)backend->width * (uint32_t)backend->height;
 
-    if (pixels == 0U || pixels > 0x000fffffU ||
-        !rix_cmd_resolution(writer, backend->width, backend->height) ||
-        !rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR, backend->color_address) ||
-        !rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address) ||
-        (backend->stencil_address != 0U &&
-         !rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR, backend->stencil_address)))
+    return pixels != 0U && pixels <= 0x000fffffU &&
+           rix_cmd_resolution(writer, backend->width, backend->height) &&
+           rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR, backend->color_address) &&
+           rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address) &&
+           (backend->stencil_address == 0U ||
+            rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR, backend->stencil_address));
+}
+
+static int backend_emit_clear(MiniGLRixBackend *backend, RixCmdWriter *writer,
+                              const MiniGLRixRecordedOp *op)
+{
+    uint32_t pixels = (uint32_t)backend->width * (uint32_t)backend->height;
+    uint32_t clear_flags = 0U;
+
+    if (backend->stencil_address != 0U)
+        return backend_emit_native_clear(writer, op, pixels);
+    if (!backend_emit_state(backend, writer, op, 0U, 1))
         return 0;
-    for (op_index = 0U; op_index < backend->op_count; ++op_index) {
+    if (op->mask & GL_COLOR_BUFFER_BIT)
+        clear_flags |= RIX_FRAMEBUFFER_COLOR;
+    if (op->mask & GL_DEPTH_BUFFER_BIT)
+        clear_flags |= RIX_FRAMEBUFFER_DEPTH;
+    return rix_cmd_clear_color(writer, op->color) &&
+           rix_cmd_clear_depth(writer, (uint16_t)(op->depth >> 8U)) &&
+           rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | clear_flags, pixels);
+}
+
+/* Ops [first_op, op_count): the ops before first_op are already in the
+ * writer (direct packet). */
+static int backend_emit_ops(MiniGLRixBackend *backend, RixCmdWriter *writer,
+                            size_t first_op)
+{
+    size_t op_index;
+
+    for (op_index = first_op; op_index < backend->op_count; ++op_index) {
         const MiniGLRixRecordedOp *op = &backend->ops[op_index];
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
-            if (backend->stencil_address != 0U) {
-                if (!backend_emit_native_clear(writer, op, pixels))
-                    return 0;
-                continue;
-            }
-
-            uint32_t clear_flags = 0U;
-
-            if (!backend_emit_state(backend, writer, op, 0U, 1))
-                return 0;
-            if (op->mask & GL_COLOR_BUFFER_BIT)
-                clear_flags |= RIX_FRAMEBUFFER_COLOR;
-            if (op->mask & GL_DEPTH_BUFFER_BIT)
-                clear_flags |= RIX_FRAMEBUFFER_DEPTH;
-            if (!rix_cmd_clear_color(writer, op->color) ||
-                !rix_cmd_clear_depth(writer, (uint16_t)(op->depth >> 8U)) ||
-                !rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | clear_flags, pixels))
+            if (!backend_emit_clear(backend, writer, op))
                 return 0;
         } else if (!op->two_pass) {
             if ((!op->inherits_state && !backend_emit_state(backend, writer, op, 0U, 1)) ||
@@ -2409,10 +2424,17 @@ static int backend_flush_now(MiniGLRixBackend *backend, int continue_frame)
     uint8_t *buffer;
     volatile uint16_t *pixel;
     uint16_t fence;
+    size_t first_op = 0U;
+    int held;
+    int submitted;
 
     if (!backend->frame_active || backend->op_count == 0U)
         return 1;
-    if (backend->platform.async_feed) {
+    if (backend->packet_held) {
+        /* The same retirement poll a slot search starts with. */
+        (void)backend_retire_async(backend);
+        backend->current_buffer = backend->packet_buffer;
+    } else if (backend->platform.async_feed) {
         uint8_t index;
 
         for (;;) {
@@ -2482,12 +2504,28 @@ static int backend_flush_now(MiniGLRixBackend *backend, int continue_frame)
     if (backend->platform.cache_clean != NULL)
         backend->platform.cache_clean(backend->platform.context, (uintptr_t)pixel,
                                       sizeof(*pixel));
-    rix_cmd_init(&writer, buffer, backend->platform.command_capacity -
-                                 MINIGL_RIX_TEXTURE_PAGE_BYTES);
-    if (!backend_emit_frame(backend, &writer) ||
+    if (backend->packet_held) {
+        writer = backend->packet;
+        first_op = backend->packet_ops;
+    } else {
+        rix_cmd_init(&writer, buffer, backend->platform.command_capacity -
+                                     MINIGL_RIX_TEXTURE_PAGE_BYTES);
+        if (!backend_emit_frame_head(backend, &writer))
+            return 0;
+    }
+    held = backend->packet_held;
+    if (!backend_emit_ops(backend, &writer, first_op) ||
         !backend_emit_fence(backend, &writer, backend->current_buffer, fence) ||
-        writer.length / sizeof(uint32_t) > MINIGL_RIX_COMMAND_WORD_BUDGET ||
-        !backend_submit(backend, &writer, fence))
+        writer.length / sizeof(uint32_t) > MINIGL_RIX_COMMAND_WORD_BUDGET)
+        return 0;
+    /* The held list is only copied back on success, so a failed flush leaves
+     * the packet exactly as the direct ops wrote it. */
+    submitted = backend_submit(backend, &writer, fence);
+    if (held && backend->ring_state[backend->packet_buffer] != MINIGL_RIX_RING_BUILDING) {
+        backend->packet_held = 0U;
+        backend->packet_ops = 0U;
+    }
+    if (!submitted)
         return 0;
     backend->triangle_count = 0U;
     backend->op_count = 0U;
@@ -2604,6 +2642,97 @@ static int backend_full_rgb_mask(uint32_t color_mask)
     return (color_mask & 7U) == 7U;
 }
 
+/* Direct packet: the stream bytes of an op that is recorded while a ring slot is
+ * free are written into that slot at record time, in the exact order and
+ * words flush would have used.  Only a prefix of the packet's ops can be
+ * direct; the first op that is not (two-pass, no slot, emission refused)
+ * and everything after it stay in the arrays and are appended by flush. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define MINIGL_RIX_DIRECT_PACKET 1
+#else
+#define MINIGL_RIX_DIRECT_PACKET 0
+#endif
+#define BACKEND_TRIANGLE_HEADER (RIX_OP_TRIANGLE_STREAM | (uint32_t)(RIX_TRIANGLE_WORDS * 4U))
+#define BACKEND_TRIANGLE_STRIDE ((RIX_TRIANGLE_WORDS + 1U) * sizeof(uint32_t))
+
+
+/* The last recorded op is in the held packet (so are all before it). */
+static int backend_last_direct(const MiniGLRixBackend *backend)
+{
+    return backend->packet_held && backend->packet_ops == backend->op_count;
+}
+
+/* Room for `count` more descriptors in the held packet (always true while
+ * the last op is not direct). */
+static int backend_direct_room(const MiniGLRixBackend *backend, size_t count)
+{
+    return !backend_last_direct(backend) ||
+           backend->packet.length + count * BACKEND_TRIANGLE_STRIDE <=
+               backend->packet.capacity;
+}
+
+/* Holds the first FREE ring slot as BUILDING and writes the frame header into
+ * it, only if one is free right now: no retirement poll, feed step or wait. */
+static int backend_reserve_packet(MiniGLRixBackend *backend)
+{
+    RixCmdWriter writer;
+    uint8_t *buffer;
+    uint8_t index;
+
+    if (!MINIGL_RIX_DIRECT_PACKET || !backend->platform.async_feed || backend->error ||
+        backend->platform.command_capacity <= MINIGL_RIX_TEXTURE_PAGE_BYTES)
+        return 0;
+    for (index = 0U; index < backend_buffer_count(backend); ++index)
+        if (backend->ring_state[index] == MINIGL_RIX_RING_FREE)
+            break;
+    if (index == backend_buffer_count(backend))
+        return 0;
+    buffer = backend->platform.command_buffer[index];
+    if (buffer == NULL || ((uintptr_t)buffer & (sizeof(uint32_t) - 1U)) != 0U ||
+        backend->platform.command_address[index] == 0U)
+        return 0;
+    rix_cmd_init(&writer, buffer, backend->platform.command_capacity -
+                                  MINIGL_RIX_TEXTURE_PAGE_BYTES);
+    if (!backend_emit_frame_head(backend, &writer))
+        return 0;
+    backend->packet = writer;
+    backend->packet_buffer = index;
+    backend->packet_ops = 0U;
+    backend->packet_held = 1U;
+    backend->ring_state[index] = MINIGL_RIX_RING_BUILDING;
+    return 1;
+}
+
+/* The op just recorded (the last one) goes into the held packet, reserving it
+ * if this op starts the packet.  It stays staged when the prefix is already
+ * broken, when it is two-pass, or when the packet cannot take it. */
+static void backend_direct_op(MiniGLRixBackend *backend)
+{
+    size_t index = backend->op_count - 1U;
+    MiniGLRixRecordedOp *op = &backend->ops[index];
+    size_t mark;
+    int ok;
+
+    if (op->two_pass || backend->packet_ops != index)
+        return;
+    if (!backend->packet_held && (index != 0U || !backend_reserve_packet(backend)))
+        return;
+    mark = backend->packet.length;
+    if (op->type == MINIGL_RIX_OP_CLEAR)
+        ok = backend_emit_clear(backend, &backend->packet, op);
+    else
+        ok = op->inherits_state ||
+             backend_emit_state(backend, &backend->packet, op, 0U, 1);
+    if (!ok) {
+        backend->packet.length = mark;
+        backend->packet.failed = 0;
+        return;
+    }
+    backend->packet_mark = mark;
+    backend->packet_ops = index + 1U;
+}
+
 static int backend_record_draw(MiniGLRixBackend *backend)
 {
     MiniGLRixRecordedOp *op;
@@ -2689,6 +2818,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     }
     backend->command_words_estimate += state_words;
     ++backend->op_count;
+    backend_direct_op(backend);
     return 1;
 }
 
@@ -2764,6 +2894,21 @@ static void backend_copy_triangle(RixTriangle *dst, const RixTriangle *src)
     }
 }
 
+/* Appends one prepared descriptor (header and 39 words) to the held packet;
+ * the direct op's room was checked by the caller's flush rule. */
+static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *source)
+{
+    uint8_t *slot;
+
+    if (!backend_direct_room(backend, 1U))
+        return 0;
+    slot = backend->packet.bytes + backend->packet.length;
+    memcpy(slot, &(const uint32_t){BACKEND_TRIANGLE_HEADER}, sizeof(uint32_t));
+    backend_copy_triangle((RixTriangle *)(void *)(slot + sizeof(uint32_t)), source);
+    backend->packet.length += BACKEND_TRIANGLE_STRIDE;
+    return 1;
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -2779,6 +2924,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
     size_t triangle_words;
     unsigned int passes;
     int in_place;
+    uint8_t *slot;
     if (backend == NULL || !backend->collecting || a == NULL || b == NULL || c == NULL)
         return 0;
     op = &backend->ops[backend->op_count - 1U];
@@ -2831,15 +2977,24 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
      * buffer certainly has room (the complement of the flush condition
      * below), rix_setup_triangle writes the descriptor straight into the
      * backend array instead of a stack copy that is then duplicated. */
+    slot = NULL;
     triangle_words = passes * (RIX_TRIANGLE_WORDS + 1U);
     if (op->two_pass && !op->batched)
         triangle_words += backend_two_pass_state_words(backend, op, 0U,
                                                        op->triangle_count != 0U) +
                           backend_two_pass_state_words(backend, op, 1U, 1);
     if (backend->triangle_count < MINIGL_RIX_MAX_TRIANGLES &&
+        backend_direct_room(backend, 1U) &&
         backend->command_words_estimate + triangle_words <=
             MINIGL_RIX_COMMAND_WORD_BUDGET) {
-        triangle = &backend->triangles[backend->triangle_count];
+        if (backend_last_direct(backend)) {
+            /* The descriptor goes straight behind its stream header in the
+             * held packet; the header and length are committed below. */
+            slot = backend->packet.bytes + backend->packet.length;
+            triangle = (RixTriangle *)(void *)(slot + sizeof(uint32_t));
+        } else {
+            triangle = &backend->triangles[backend->triangle_count];
+        }
         in_place = 1;
     } else {
         triangle = &prepared;
@@ -2873,6 +3028,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
     uint32_t c_rec = minigl_profile_geom_split(MGLP_GEOM_SETUP, c_setup);
     if (!in_place) {
         if (backend->triangle_count == MINIGL_RIX_MAX_TRIANGLES ||
+            !backend_direct_room(backend, 1U) ||
             backend->command_words_estimate + triangle_words >
                 MINIGL_RIX_COMMAND_WORD_BUDGET) {
             backend->reject_stage = MINIGL_RIX_REJECT_BUDGET;
@@ -2896,16 +3052,146 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
             }
             backend->reject_stage = MINIGL_RIX_REJECT_NONE;
         }
-        triangle = &backend->triangles[backend->triangle_count];
-        backend_copy_triangle(triangle, &prepared);
-        if (passes == 2U)
-            backend_copy_triangle(&backend->texture1_triangles[backend->triangle_count],
-                                  &prepared_texture1);
+        if (backend_last_direct(backend)) {
+            if (!backend_direct_put(backend, &prepared)) {
+                minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
+                return 0;
+            }
+        } else {
+            triangle = &backend->triangles[backend->triangle_count];
+            backend_copy_triangle(triangle, &prepared);
+            if (passes == 2U)
+                backend_copy_triangle(&backend->texture1_triangles[backend->triangle_count],
+                                      &prepared_texture1);
+        }
+    } else if (slot != NULL) {
+        memcpy(slot, &(const uint32_t){BACKEND_TRIANGLE_HEADER}, sizeof(uint32_t));
+        backend->packet.length += BACKEND_TRIANGLE_STRIDE;
     }
     ++backend->triangle_count;
     ++op->triangle_count;
     backend->command_words_estimate += triangle_words;
     minigl_profile_count(MGLP_N_TRIANGLES, 1U);
+    minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
+    return 1;
+}
+
+/* The general route for a point's pixel square: two triangles through the
+ * generic setup, vertices carrying the point's attributes. */
+static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
+                                       int y_first, int x_last, int y_last,
+                                       const MiniGLRixVertex *vertex)
+{
+    MiniGLRixVertex corner[4];
+    unsigned index;
+
+    for (index = 0U; index < 4U; ++index)
+        corner[index] = *vertex;
+    corner[0].x = corner[3].x = (float)x_first;
+    corner[1].x = corner[2].x = (float)x_last + 1.0f;
+    corner[0].y = corner[1].y = (float)y_first;
+    corner[2].y = corner[3].y = (float)y_last + 1.0f;
+    return minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
+           minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
+}
+
+/* A point's pixel square needs no float plane setup: every vertex carries the
+ * same attributes, so rix_setup_constants derives the attribute words once
+ * and only the integer edge words depend on the square.  It is queued as one
+ * descriptor whose bounding box is the square (rix_setup_square: every sample
+ * covered exactly once).  Squares that route cannot take (too large) use
+ * rix_setup_square_pair, which writes word for word what the general setup
+ * writes for the two triangles, as does the whole path when compiled with
+ * MINIGL_RIX_POINT_PAIR_ONLY.  A second texture pass, attributes whose
+ * constants are not finite, a nearly full command buffer and far-off
+ * coordinates queue the two general triangles. */
+#define MINIGL_RIX_POINT_COORD_LIMIT 32768
+
+int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
+                                        int y_first, int x_last, int y_last,
+                                        const MiniGLRixVertex *vertex)
+{
+    MiniGLRixRecordedOp *op;
+    RixConstAttrs attrs;
+    RixVertex constant;
+    uint32_t c_setup;
+    uint32_t c_rec;
+    unsigned written;
+    int single;
+    RixTriangle *out0;
+    RixTriangle *out1;
+    uint8_t *slot = NULL;
+
+    if (backend == NULL || !backend->collecting || vertex == NULL)
+        return 0;
+    op = &backend->ops[backend->op_count - 1U];
+    if (op->scissor_empty) {
+        minigl_profile_count(MGLP_N_CULLED, 2U);
+        return 1;
+    }
+    if (op->two_pass || x_first < -MINIGL_RIX_POINT_COORD_LIMIT ||
+        y_first < -MINIGL_RIX_POINT_COORD_LIMIT || x_last > MINIGL_RIX_POINT_COORD_LIMIT ||
+        y_last > MINIGL_RIX_POINT_COORD_LIMIT || x_last < x_first || y_last < y_first ||
+        backend->height > MINIGL_RIX_POINT_COORD_LIMIT ||
+        backend->triangle_count + 2U > MINIGL_RIX_MAX_TRIANGLES ||
+        !backend_direct_room(backend, 2U) ||
+        backend->command_words_estimate + 2U * (RIX_TRIANGLE_WORDS + 1U) >
+            MINIGL_RIX_COMMAND_WORD_BUDGET)
+        return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
+    if (backend_last_direct(backend)) {
+        /* Descriptors land behind their stream headers; both slots are
+         * written before the length is committed, so a rejected first
+         * triangle still lets the second take the first slot. */
+        slot = backend->packet.bytes + backend->packet.length;
+        out0 = (RixTriangle *)(void *)(slot + sizeof(uint32_t));
+        out1 = (RixTriangle *)(void *)(slot + sizeof(uint32_t) + BACKEND_TRIANGLE_STRIDE);
+    } else {
+        out0 = &backend->triangles[backend->triangle_count];
+        out1 = &backend->triangles[backend->triangle_count + 1U];
+    }
+    c_setup = minigl_profile_cycles();
+    constant.z = op->depth_remap ? op->depth_base + vertex->z * op->depth_scale : vertex->z;
+    constant.w = vertex->reciprocal_w;
+    constant.rgba = vertex->rgba;
+    constant.s = vertex->s;
+    constant.t = vertex->t;
+    constant.q = vertex->q;
+    if (!rix_setup_constants(&attrs, &constant))
+        return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
+#ifndef MINIGL_RIX_POINT_PAIR_ONLY
+    single = rix_setup_square(out0, &attrs,
+                              x_first, x_last + 1, (int)backend->height - 1 - y_last,
+                              (int)backend->height - y_first, &op->scissor);
+#else
+    single = -1;
+#endif
+    if (single >= 0) {
+        written = (unsigned)single;
+    } else {
+        float top = (float)backend->height - 0.5f;
+
+        written = rix_setup_square_pair(out0, out1, &attrs,
+                                        (float)x_first - 0.5f, (float)(x_last + 1) - 0.5f,
+                                        top - (float)y_first, top - ((float)y_last + 1.0f),
+                                        &op->scissor);
+    }
+    c_rec = minigl_profile_geom_split(MGLP_GEOM_SETUP, c_setup);
+    if (written == 0U) {
+        minigl_profile_count(MGLP_N_CULLED, 2U);
+        return 1;
+    }
+    if (slot != NULL) {
+        unsigned index;
+
+        for (index = 0U; index < written; ++index)
+            memcpy(slot + index * BACKEND_TRIANGLE_STRIDE,
+                   &(const uint32_t){BACKEND_TRIANGLE_HEADER}, sizeof(uint32_t));
+        backend->packet.length += written * BACKEND_TRIANGLE_STRIDE;
+    }
+    backend->triangle_count += written;
+    op->triangle_count += written;
+    backend->command_words_estimate += written * (RIX_TRIANGLE_WORDS + 1U);
+    minigl_profile_count(MGLP_N_TRIANGLES, written);
     minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
     return 1;
 }
@@ -2993,6 +3279,14 @@ void minigl_rix_backend_abort_draw(MiniGLRixBackend *backend)
     slots[0] = op->texture_slot;
     slots[1] = op->texture1_slot;
     --backend->op_count;
+    if (backend->packet_held && backend->packet_ops > backend->op_count) {
+        /* Its words are the tail of the held packet. */
+        backend->packet.length = backend->packet_mark;
+        backend->packet.failed = 0;
+        backend->packet_ops = backend->op_count;
+    }
+    if (backend->op_count == 0U)
+        backend_release_packet(backend);
     for (unit = 0U; unit < 2U; ++unit) {
         int still_pinned = 0;
 
@@ -3079,6 +3373,7 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
     op->color = rgba;
     op->depth = depth;
     backend->command_words_estimate += words;
+    backend_direct_op(backend);
     return 1;
 }
 static int backend_wait_async(MiniGLRixBackend *backend, uintptr_t address);
@@ -3418,6 +3713,7 @@ void minigl_rix_backend_abandon(MiniGLRixBackend *backend)
     backend->collecting = 0U;
     backend->frame_active = 0U;
     backend->surface_rgb565 = 0U;
+    backend_release_packet(backend);
     backend_drop_dma(backend);
 }
 const char *minigl_rix_backend_fallback_name(uint32_t reason)

@@ -183,6 +183,10 @@ void zzm_module_api_enter(void)
     g_module_app_host->api_enter();
 }
 
+#if MW_LAZY_TARGET
+static void zzapp_gl_lazy_poll_present(void);
+#endif
+
 void zzm_module_api_leave(void)
 {
     if (g_module_in_api > 0)
@@ -194,6 +198,10 @@ void zzm_module_api_leave(void)
         (void)minigl_raster_try_feed(RIX_DRV_FEED_SOURCE_SVC);
     if (g_module_in_api == 0 && zzm_minigl_take_deferred_dispatch())
         g_module_app_host->yield_wait();
+#if MW_LAZY_TARGET
+    if (g_module_in_api == 0)
+        zzapp_gl_lazy_poll_present();
+#endif
     if (g_module_in_api == 0) {
         minigl_profile_pop();
         minigl_profile_report();
@@ -369,10 +377,19 @@ static uint32_t g_present_frame;
 static uint64_t g_mailbox_submit_id;
 
 #ifndef ZZAPP_GL_PROFILE_DEFAULT
-#define ZZAPP_GL_PROFILE_DEFAULT 1
+#define ZZAPP_GL_PROFILE_DEFAULT 0
 #endif
 
 static uint32_t zzapp_gl_select_mailbox_target(mw_ctx *mw, uint32_t outgoing);
+#if MW_LAZY_TARGET
+/* When the eager selector would first have missed: the origin of its 3 s
+ * watchdog, kept across the deferral. */
+static uint64_t g_lazy_miss_us;
+static int zzapp_gl_owned_free_target(const mw_ctx *mw, uint32_t *index);
+static void zzapp_gl_lazy_flush_present(mw_ctx *mw);
+static uint32_t zzapp_gl_select_mailbox_target_nowait(mw_ctx *mw, uint32_t outgoing);
+static uint32_t zzapp_gl_select_mailbox_target_resume(mw_ctx *mw, uint32_t outgoing);
+#endif
 
 static int zzapp_gl_mailbox_supported(void)
 {
@@ -1705,6 +1722,11 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
             mw_host_bind_direct_rgb565(mw, buffers[0], buffers[1], buffers[2],
                                        bytes)) {
             mw->present_select = zzapp_gl_select_mailbox_target;
+#if MW_LAZY_TARGET
+            mw->present_select_nowait = zzapp_gl_select_mailbox_target_nowait;
+            mw->present_select_resume = zzapp_gl_select_mailbox_target_resume;
+            mw->present_flush = zzapp_gl_lazy_flush_present;
+#endif
         } else {
             g_mailbox_direct = 0U;
             if (mw && mw->direct_color_be) {
@@ -1733,11 +1755,8 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
     g_present_count = 0U;
     g_sync_present = (flags & AAR_ZZ9000_GL_BIND_SYNC_PRESENT) != 0U;
     g_present_frame = 0U;
-    /* One [MGLP] UART line per 5 s of GL work: where an ARM app's frame
-     * time goes (app vs MiniGL stages, hardware vs CPU draws, fallback
-     * reasons).  68k clients switch it on through trace_enabled.  A module
-     * built with ZZAPP_GL_PROFILE_DEFAULT=0 leaves it off for ARM apps, for
-     * timing runs that must not pay for the stage clocks or the UART. */
+    /* Profiling ARM app GL is opt-in. The 68k transport controls its own
+     * profiling with trace_enabled. */
     minigl_profile_set_enabled(ZZAPP_GL_PROFILE_DEFAULT);
     if (out)
         *out = &g_table;
@@ -2137,8 +2156,25 @@ failed:
 }
 
 #if defined(MINIGL_MODULE)
+#if MW_LAZY_TARGET
+/* A deferred untracked frame is queued with no GL call left to present it. */
+static int zzapp_gl_lazy_present_queued(void)
+{
+    const mw_ctx *mw;
+
+    if (!g_bound || !g_mailbox_direct || g_present_count == 0U)
+        return 0;
+    mw = amiberry_transport_inproc_ctx();
+    return mw && mw->target_deferred && !mw->present_lost;
+}
+#endif
+
 int zzapp_gl_has_present_work(void)
 {
+#if MW_LAZY_TARGET
+    if (zzapp_gl_lazy_present_queued())
+        return 1;
+#endif
     /* Queued P96 direct needs the submitting app thread for its ownership wait. */
     return g_tracked_present_count != 0U && (!g_zero_copy || g_mailbox_direct);
 }
@@ -2150,6 +2186,36 @@ static int zzapp_gl_poll_present_owner(void)
     if (zzapp_gl_expire_tracked())
         return 1;
     mw = amiberry_transport_inproc_ctx();
+#if MW_LAZY_TARGET
+    if (mw && mw->target_deferred) {
+        int worked = 0;
+        int presented;
+        uint32_t index;
+
+        if (!mw_ctx_rebind_deferred(mw)) {
+            mw_ctx_target_lost(mw);
+            return 1;
+        }
+        /* The deferred frame needs no further GL call: present it as soon as
+         * its fence allows, in queue order, once.  A mailbox failure, or the
+         * eager 3 s limit (no target and the frame still not presented),
+         * ends in the same lost surface the eager swap reports. */
+        while ((presented = zzapp_gl_present_pending(mw, 1)) > 0)
+            worked = 1;
+        if (presented < 0) {
+            mw_ctx_target_lost(mw);
+            return 1;
+        }
+        if (g_present_count != 0U &&
+            minigl_platform_time_us() - g_lazy_miss_us >= 3000000U &&
+            zzapp_gl_owned_free_target(mw, &index) <= 0) {
+            minigl_platform_log("[app] direct present target wait timed out");
+            mw_ctx_target_lost(mw);
+            return 1;
+        }
+        return worked;
+    }
+#endif
 
     /* Always process the head, even if it is an untracked predecessor. */
     return mw && zzapp_gl_present_pending(mw, 1) != 0;
@@ -2229,6 +2295,177 @@ static uint32_t zzapp_gl_select_mailbox_target(mw_ctx *mw, uint32_t outgoing)
     }
 }
 
+#if MW_LAZY_TARGET
+/* 1: *index is an owned colour target no queued frame still uses; 0: none;
+ * -1: the mailbox is gone.  The scan of zzapp_gl_select_mailbox_target. */
+static int zzapp_gl_owned_free_target(const mw_ctx *mw, uint32_t *index)
+{
+    uint32_t owned[2];
+    uint32_t i, j;
+
+    if (zzapp_gl_mailbox_owned(&owned[0], &owned[1]) != AAR_OK)
+        return -1;
+    for (i = 0U; i < 2U; ++i) {
+        if (!owned[i])
+            continue;
+        for (j = 0U; j < 3U; ++j) {
+            if ((uintptr_t)mw->direct_color_buffers[j] == owned[i] &&
+                !mw->present_queued[j]) {
+                *index = j;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The eager selector up to the point where it would wait.  When an owned,
+ * unqueued target exists it returns the same index after the same calls in the
+ * same order; when the eager selector would yield, it returns
+ * MW_PRESENT_SELECT_DEFER with the frame already enqueued and presented as far
+ * as the GPU allows.  Tracked frames and synchronous present stay eager. */
+static uint32_t zzapp_gl_select_mailbox_target_nowait(mw_ctx *mw, uint32_t outgoing)
+{
+    uint32_t index = 0U;
+    int presented;
+    int found;
+
+    if (g_mailbox_submit_id != 0U || g_sync_present)
+        return zzapp_gl_select_mailbox_target(mw, outgoing);
+    if (g_present_count == 2U)
+        return UINT32_MAX;
+    zzapp_gl_enqueue(mw, outgoing, g_mailbox_submit_id);
+    do {
+        presented = zzapp_gl_present_pending(mw, 0);
+    } while (presented > 0);
+    if (presented < 0)
+        return UINT32_MAX;
+    found = zzapp_gl_owned_free_target(mw, &index);
+    if (found < 0)
+        return UINT32_MAX;
+    if (found)
+        return index;
+    if (zzapp_services_stop_requested())
+        return UINT32_MAX;
+    g_lazy_miss_us = minigl_platform_time_us();
+    return MW_PRESENT_SELECT_DEFER;
+}
+
+/* The wait the eager selector does, taken when the target is first needed:
+ * same drain/present loop, same ownership scan, same stop check, same
+ * yield_wait and the same 3 s watchdog, measured from the first miss here. */
+static uint32_t zzapp_gl_select_mailbox_target_resume(mw_ctx *mw, uint32_t outgoing)
+{
+    /* The watchdog keeps its origin at the first miss, at the swap. */
+    const uint64_t waiting_since = g_lazy_miss_us;
+
+    (void)outgoing;
+    for (;;) {
+        uint32_t index = 0U;
+        int presented;
+        int found;
+
+        do {
+            presented = zzapp_gl_present_pending(mw, 0);
+        } while (presented > 0);
+        if (presented < 0)
+            return UINT32_MAX;
+        found = zzapp_gl_owned_free_target(mw, &index);
+        if (found < 0)
+            return UINT32_MAX;
+        if (found) {
+            mw_ctx_diag_add_wait(mw, 0U, 0U, 0U,
+                (uint32_t)(minigl_platform_time_us() - waiting_since));
+            return index;
+        }
+        if (zzapp_services_stop_requested())
+            return UINT32_MAX;
+        if (minigl_platform_time_us() - waiting_since >= 3000000U) {
+            minigl_platform_log("[app] direct present target wait timed out");
+            return UINT32_MAX;
+        }
+        zzapp_host_yield_wait();
+    }
+}
+
+/* Another context is about to take the rasterizer (system thread: a 68k
+ * client opening or submitting).  The eager swap had presented its frame by
+ * now, so wait for the fence the same way and present it, selecting the GL
+ * owner through the host's worker interface; the eager 3 s limit counts from
+ * the swap's first miss.  On expiry or a mailbox failure the surface is lost,
+ * as it would have been at the swap. */
+static int zzapp_gl_lazy_present_head_owner(void)
+{
+    mw_ctx *mw = amiberry_transport_inproc_ctx();
+    uint32_t index;
+    int presented;
+
+    if (!mw)
+        return 0;
+    presented = zzapp_gl_present_pending(mw, 1);
+    /* The eager wait ends on a stop request when no target is free; the
+     * request is read here, with the GL owner selected. */
+    if (presented == 0 && g_present_count != 0U &&
+        zzapp_services_stop_requested() &&
+        zzapp_gl_owned_free_target(mw, &index) <= 0)
+        presented = -1;
+    if (presented < 0)
+        mw_ctx_target_lost(mw);
+    return presented;
+}
+
+static void zzapp_gl_lazy_flush_present(mw_ctx *mw)
+{
+    if (!g_bound || !g_mailbox_direct || mw != amiberry_transport_inproc_ctx())
+        return;
+    while (g_present_count != 0U && mw->target_deferred && !mw->present_lost) {
+        int polled = g_module_app_host->poll_present(
+            g_bound_generation, zzapp_gl_lazy_present_head_owner);
+
+        if (polled > 0)
+            continue;
+        if (polled < 0)
+            return; /* lost, marked under the selected owner */
+        if (minigl_platform_time_us() - g_lazy_miss_us >= 3000000U) {
+            minigl_platform_log("[app] direct present target wait timed out");
+            mw_ctx_target_lost(mw);
+            return;
+        }
+    }
+}
+
+/* A deferred swap's frame is also presented by the worker (zzapp_gl_poll_
+ * present) and, here, by the app between its own GL calls, no more often
+ * than every 100 us: the frame reaches the mailbox within one GL call of the
+ * GPU finishing it, in queue order, once.  A mailbox failure loses the
+ * surface now, as the eager swap would have; the emptied queue is not
+ * retried. */
+static void zzapp_gl_lazy_poll_present(void)
+{
+    static uint64_t last_us;
+    mw_ctx *mw = amiberry_transport_inproc_ctx();
+    uint64_t now;
+
+    if (!g_bound || !mw || !mw->target_deferred || mw->present_lost)
+        return;
+    now = minigl_platform_time_us();
+    if (now - last_us < 100U)
+        return;
+    last_us = now;
+    if (!mw_ctx_rebind_deferred(mw))
+        return;
+    for (;;) {
+        int presented = zzapp_gl_present_pending(mw, 0);
+
+        if (presented > 0)
+            continue;
+        if (presented < 0)
+            mw_ctx_target_lost(mw);
+        return;
+    }
+}
+#endif
+
 /* The host flip wait registers with the core-1 service pass, which wakes
  * this thread as soon as the scanout acknowledgement lands, and reports a
  * flip that takes unusually long. */
@@ -2295,6 +2532,12 @@ static int zzapp_gl_swap_frame(uint64_t frame_id)
     mw = amiberry_transport_inproc_ctx();
     if (!mw || mw->present_lost)
         goto done;
+#if MW_LAZY_TARGET
+    /* A previous swap's target must be bound before this frame's outgoing
+     * buffer is read from state.target.back, as a no-draw swap would. */
+    if (mw->target_deferred && !mw_ctx_ensure_target(mw))
+        goto done;
+#endif
     if (!g_mailbox_direct) {
         /* Copy has fixed rotation; make room before rebinding its target. */
         (void)zzapp_gl_present_pending(mw, 0);
@@ -2320,7 +2563,12 @@ static int zzapp_gl_swap_frame(uint64_t frame_id)
     }
     if (g_mailbox_direct) {
         /* MW_PRESENT queued and selected a target through the hook. */
-        if (!mw->present_lost && mw->state.target.back != outgoing)
+        if (!mw->present_lost &&
+#if MW_LAZY_TARGET
+            (mw->target_deferred || mw->state.target.back != outgoing))
+#else
+            mw->state.target.back != outgoing)
+#endif
             status = AAR_OK;
         minigl_profile_report();
         goto done;

@@ -293,3 +293,229 @@ int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
     rix_setup_texture_planes(triangle, v0, v1, v2, &normals);
     return 1;
 }
+
+/* Three identical vertices make every attribute difference +0, so each plane
+ * is  A + (+0)*n1 + (+0)*n2  and each gradient  (+0)*nx1 + (+0)*nx2  with the
+ * barycentric normals n = w * (1 / area) and area > 0.  A product is -0
+ * exactly when its normal is negative, and a sum of two zeros is -0 exactly
+ * when both are, so the planes depend only on the signs of the integer edge
+ * values; none of the float divisions, products or planes is needed. */
+static inline uint32_t rix_const_plane(uint32_t bits, int both_negative)
+{
+    return (bits == 0x80000000U && !both_negative) ? 0U : bits;
+}
+
+static inline int rix_bits_finite(uint32_t bits)
+{
+    return (bits & 0x7f800000U) != 0x7f800000U;
+}
+
+int rix_setup_constants(RixConstAttrs *attrs, const RixVertex *vertex)
+{
+    float s = vertex->s;
+    float t = vertex->t;
+    float w = vertex->w;
+    float ww, w_length, w_scale, w0;
+    float texture[3];
+    uint32_t extent;
+    unsigned int i;
+
+    attrs->depth = rix_float_bits(vertex->z);
+    attrs->w = rix_float_bits(w);
+    if (!rix_bits_finite(attrs->depth) || !rix_bits_finite(attrs->w))
+        return 0;
+    /* The wrap in rix_setup_texture_planes, for one distinct value. */
+    extent = (rix_float_bits(s) | rix_float_bits(t)) & 0x7fffffffU;
+    if (extent > 0x40800000U) {
+        float original_s = s;
+        float original_t = t;
+
+        if (isfinite(original_s) && original_s < -4.0f)
+            s -= truncf(original_s);
+        if (isfinite(original_t) && original_t < -4.0f)
+            t -= truncf(original_t);
+        if (isfinite(original_s) && original_s > 4.0f)
+            s -= truncf(original_s);
+        if (isfinite(original_t) && original_t > 4.0f)
+            t -= truncf(original_t);
+    }
+    ww = w * w;
+    w_length = sqrtf(ww + ww + ww);
+    w_scale = 1.0f / (w_length > 1e-30f ? w_length : 1e-30f);
+    w0 = w * w_scale;
+    texture[0] = s * w0;
+    texture[1] = t * w0;
+    texture[2] = vertex->q * w0;
+    for (i = 0U; i < 3U; ++i) {
+        attrs->texture[i] = rix_float_bits(texture[i]);
+        if (!rix_bits_finite(attrs->texture[i]))
+            return 0;
+    }
+    for (i = 0U; i < 4U; ++i)
+        attrs->color[i] = rix_float_bits(rix_color_component(vertex->rgba, i));
+    return 1;
+}
+
+/* Everything after the bounding box of rix_setup_triangle for a triangle with
+ * positive-area sign `sign`, constant attributes and the box words given. */
+static inline void rix_write_constant(RixTriangle *triangle, const RixConstAttrs *attrs,
+                                      const RixPoint *p0, const RixPoint *p1,
+                                      const RixPoint *p2, int32_t sign,
+                                      uint32_t bb_start, uint32_t bb_end)
+{
+    RixPoint origin;
+    int32_t wi[3], wx[3], wy[3];
+    uint32_t gradient_x, gradient_y, depth, w;
+    unsigned int i;
+
+    triangle->words[RIX_WORD_RESERVED] = 0U;
+    triangle->words[RIX_WORD_BB_START] = bb_start;
+    triangle->words[RIX_WORD_BB_END] = bb_end;
+    origin.x = (int32_t)(uint16_t)bb_start << RIX_EDGE_SHIFT;
+    origin.y = (int32_t)(uint16_t)(bb_start >> 16U) << RIX_EDGE_SHIFT;
+    wi[0] = rix_edge(p1, p2, &origin) * sign;
+    wi[1] = rix_edge(p2, p0, &origin) * sign;
+    wi[2] = rix_edge(p0, p1, &origin) * sign;
+    wx[0] = (p2->y - p1->y) * RIX_EDGE_ONE * sign;
+    wx[1] = (p0->y - p2->y) * RIX_EDGE_ONE * sign;
+    wx[2] = (p1->y - p0->y) * RIX_EDGE_ONE * sign;
+    wy[0] = (p1->x - p2->x) * RIX_EDGE_ONE * sign;
+    wy[1] = (p2->x - p0->x) * RIX_EDGE_ONE * sign;
+    wy[2] = (p0->x - p1->x) * RIX_EDGE_ONE * sign;
+    for (i = 0U; i < 3U; ++i) {
+        triangle->words[RIX_WORD_W_INIT + i] = (uint32_t)wi[i];
+        triangle->words[RIX_WORD_W_X + i] = (uint32_t)wx[i];
+        triangle->words[RIX_WORD_W_Y + i] = (uint32_t)wy[i];
+    }
+    gradient_x = (wx[1] < 0 && wx[2] < 0) ? 0x80000000U : 0U;
+    gradient_y = (wy[1] < 0 && wy[2] < 0) ? 0x80000000U : 0U;
+    for (i = 0U; i < 4U; ++i) {
+        triangle->words[RIX_WORD_COLOR + i] = attrs->color[i];
+        triangle->words[RIX_WORD_COLOR_X + i] = gradient_x;
+        triangle->words[RIX_WORD_COLOR_Y + i] = gradient_y;
+    }
+    {
+        int both = wi[1] < 0 && wi[2] < 0;
+
+        depth = rix_const_plane(attrs->depth, both);
+        w = rix_const_plane(attrs->w, both);
+        triangle->words[RIX_WORD_DEPTH] = depth;
+        triangle->words[RIX_WORD_DEPTH + 1U] = w;
+        for (i = 0U; i < 3U; ++i)
+            triangle->words[RIX_WORD_TEXTURE + i] = rix_const_plane(attrs->texture[i], both);
+    }
+    triangle->words[RIX_WORD_DEPTH_X] = gradient_x;
+    triangle->words[RIX_WORD_DEPTH_X + 1U] = gradient_x;
+    triangle->words[RIX_WORD_DEPTH_Y] = gradient_y;
+    triangle->words[RIX_WORD_DEPTH_Y + 1U] = gradient_y;
+    for (i = 0U; i < 3U; ++i) {
+        triangle->words[RIX_WORD_TEXTURE_X + i] = gradient_x;
+        triangle->words[RIX_WORD_TEXTURE_Y + i] = gradient_y;
+    }
+}
+
+/* rix_setup_triangle for constant attributes: the same fixed-point
+ * coordinates, area test, bounding box, scissor clip and edge words. */
+static int rix_setup_constant_triangle(RixTriangle *triangle, const RixConstAttrs *attrs,
+                                       const RixPoint *p0, const RixPoint *p1,
+                                       const RixPoint *p2, const RixScissor *scissor)
+{
+    int32_t area, sign, start_x, start_y, end_x, end_y;
+
+    area = rix_edge(p0, p1, p2);
+    sign = area <= 0 ? -1 : 1;
+    area *= sign;
+    if (area <= 0)
+        return 0;
+    start_x = p0->x < p1->x ? p0->x : p1->x;
+    start_x = start_x < p2->x ? start_x : p2->x;
+    start_y = p0->y < p1->y ? p0->y : p1->y;
+    start_y = start_y < p2->y ? start_y : p2->y;
+    end_x = p0->x > p1->x ? p0->x : p1->x;
+    end_x = end_x > p2->x ? end_x : p2->x;
+    end_y = p0->y > p1->y ? p0->y : p1->y;
+    end_y = end_y > p2->y ? end_y : p2->y;
+    start_x += RIX_EDGE_HALF; start_y += RIX_EDGE_HALF;
+    end_x += RIX_EDGE_ONE + RIX_EDGE_HALF; end_y += RIX_EDGE_ONE + RIX_EDGE_HALF;
+    if (scissor != NULL && scissor->enabled) {
+        int32_t sx0 = (int32_t)scissor->start_x << RIX_EDGE_SHIFT;
+        int32_t sy0 = (int32_t)scissor->start_y << RIX_EDGE_SHIFT;
+        int32_t sx1 = (int32_t)scissor->end_x << RIX_EDGE_SHIFT;
+        int32_t sy1 = (int32_t)scissor->end_y << RIX_EDGE_SHIFT;
+        int32_t clipped_start_x = start_x > sx0 ? start_x : sx0;
+        int32_t clipped_start_y = start_y > sy0 ? start_y : sy0;
+        int32_t clipped_end_x = end_x < sx1 ? end_x : sx1;
+        int32_t clipped_end_y = end_y < sy1 ? end_y : sy1;
+        if (clipped_start_x >= clipped_end_x || clipped_start_y >= clipped_end_y)
+            return 0;
+        start_x = clipped_start_x;
+        start_y = clipped_start_y;
+        end_x = clipped_end_x;
+        end_y = clipped_end_y;
+    }
+    rix_write_constant(triangle, attrs, p0, p1, p2, sign,
+                       ((uint32_t)(uint16_t)(start_y >> RIX_EDGE_SHIFT) << 16) |
+                           (uint16_t)(start_x >> RIX_EDGE_SHIFT),
+                       ((uint32_t)(uint16_t)(end_y >> RIX_EDGE_SHIFT) << 16) |
+                           (uint16_t)(end_x >> RIX_EDGE_SHIFT));
+    return 1;
+}
+
+unsigned rix_setup_square_pair(RixTriangle *first, RixTriangle *second,
+                               const RixConstAttrs *attrs,
+                               float x0, float x1, float y0, float y1,
+                               const RixScissor *scissor)
+{
+    RixPoint a, b, c, d;
+    unsigned count = 0U;
+
+    a.x = rix_fixed_coordinate(x0); a.y = rix_fixed_coordinate(y0);
+    b.x = rix_fixed_coordinate(x1); b.y = a.y;
+    c.x = b.x;                      c.y = rix_fixed_coordinate(y1);
+    d.x = a.x;                      d.y = c.y;
+    if (rix_setup_constant_triangle(first, attrs, &a, &b, &c, scissor))
+        ++count;
+    if (rix_setup_constant_triangle(count == 0U ? first : second, attrs, &a, &c, &d,
+                                    scissor))
+        ++count;
+    return count;
+}
+
+/* Larger squares, and any beyond the renderer's 11-bit coordinates, keep
+ * the general setup's behaviour. */
+#define RIX_SQUARE_MAX 128
+#define RIX_SQUARE_LIMIT 4096
+
+int rix_setup_square(RixTriangle *out, const RixConstAttrs *attrs, int left,
+                     int right, int bottom, int top, const RixScissor *scissor)
+{
+    RixPoint p0, p1, p2;
+    int start_x, start_y, end_x, end_y;
+
+    if (scissor == NULL || !scissor->enabled || right <= left || top <= bottom)
+        return -1;
+    start_x = left > scissor->start_x ? left : scissor->start_x;
+    start_y = bottom > scissor->start_y ? bottom : scissor->start_y;
+    end_x = right < scissor->end_x ? right : scissor->end_x;
+    end_y = top < scissor->end_y ? top : scissor->end_y;
+    if (start_x >= end_x || start_y >= end_y)
+        return 0;
+    if (right - left > RIX_SQUARE_MAX || top - bottom > RIX_SQUARE_MAX ||
+        right > RIX_SQUARE_LIMIT || top > RIX_SQUARE_LIMIT)
+        return -1;
+    /* Pixel i is sampled at fixed 32 * i, the square's edges are half a
+     * pixel before its first and last samples, and a right triangle with
+     * legs twice the square's puts its hypotenuse past the far sample by at
+     * least 1/4 pixel for every size, so no sample lies on an edge.  The
+     * area is positive: sign +1. */
+    p0.x = RIX_EDGE_ONE * left - RIX_EDGE_HALF;
+    p0.y = RIX_EDGE_ONE * bottom - RIX_EDGE_HALF;
+    p1.x = p0.x;
+    p1.y = p0.y + 2 * RIX_EDGE_ONE * (top - bottom);
+    p2.x = p0.x + 2 * RIX_EDGE_ONE * (right - left);
+    p2.y = p0.y;
+    rix_write_constant(out, attrs, &p0, &p1, &p2, 1,
+                       ((uint32_t)start_y << 16) | (uint32_t)start_x,
+                       ((uint32_t)end_y << 16) | (uint32_t)end_x);
+    return 1;
+}

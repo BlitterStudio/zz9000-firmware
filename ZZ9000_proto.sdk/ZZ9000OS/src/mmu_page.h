@@ -26,6 +26,31 @@
  * address, a section with any other mapping, or no available page table.
  */
 int mmu_page_set_noncacheable(uintptr_t page_addr);
+/*
+ * Give one whole 1 MB DDR section the memory type "Normal, inner write-back
+ * write-allocate, outer non-cacheable" (section TEX=100 C=0 B=1: the BSP's DDR
+ * type with only the outer policy changed, so the shareable bit, AP, domain and
+ * execute permissions stay exactly the BSP's). The PL310 then neither allocates
+ * nor holds lines for the section; the L1 data cache works as before.
+ *
+ * The section must still be the BSP's unmodified DDR mapping (not split, not
+ * non-cacheable, not firmware text) and its owner must be the caller alone:
+ * boot, core 0, before core 1 starts, nothing else touching it. It is cleaned
+ * and invalidated while still cacheable, switched break-before-make with an
+ * inner-shareable TLB invalidate, and the change hook is told. Returns 1 when
+ * the section has the type on return (also when it already had), 0 and no
+ * change for an unaligned address or any other mapping.
+ */
+int mmu_section_set_ddr_outer_noncacheable(uintptr_t section_addr);
+/*
+ * Same contract for the memory type "Normal, inner and outer non-cacheable" (the BSP's NORM_NONCACHE:
+ * section TEX=001 C=0 B=0; S, AP, domain and XN stay the BSP's DDR values). The section must be the
+ * BSP's unmodified DDR mapping (an outer-NC or any other mapping is refused; a section that already
+ * has this type returns 1). It is cleaned and invalidated while still cacheable, switched break-before-make
+ * and cleaned/invalidated again, exactly like the outer variant, and the change hook is told. Only
+ * compiled when ZZ9000_MINIGL_RING_WINDOW_INNER_NC is set (and always in the host test).
+ */
+int mmu_section_set_ddr_normal_noncacheable(uintptr_t section_addr);
 /* Change whole 4 KiB pages of firmware code to privileged read-only,
  * executable mappings. start/end must be page aligned. */
 int mmu_page_set_readonly_executable(uintptr_t start, uintptr_t end);

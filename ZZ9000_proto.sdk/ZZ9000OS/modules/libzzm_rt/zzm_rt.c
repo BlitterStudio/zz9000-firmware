@@ -235,7 +235,7 @@ uint64_t zzm_rt_time_us(void)
         return core->time_us();
     return 0U;
 }
-void *memalign(size_t alignment, size_t bytes)
+void *zzm_rt_memalign_attr(size_t alignment, size_t bytes, uint32_t attributes)
 {
     struct zzm_rt_allocation *header;
     uintptr_t aligned;
@@ -256,8 +256,18 @@ void *memalign(size_t alignment, size_t bytes)
             return 0;
         }
     }
-    address = memory->alloc(context.owner, context.memory_class, context.quota,
-                            (uint32_t)total, (uint32_t)alignment);
+    if (attributes == ZZM_MEMORY_ATTR_NONE) {
+        address = memory->alloc(context.owner, context.memory_class,
+                                context.quota, (uint32_t)total,
+                                (uint32_t)alignment);
+    } else if (memory->size >= offsetof(zzm_memory_service_t, alloc_attr) +
+                               sizeof(memory->alloc_attr) && memory->alloc_attr) {
+        address = memory->alloc_attr(context.owner, context.memory_class,
+                                     context.quota, (uint32_t)total,
+                                     (uint32_t)alignment, attributes);
+    } else {
+        return 0;
+    }
     if (!address)
         return 0;
     aligned = ((uintptr_t)address + sizeof(*header) + alignment - 1U) &
@@ -276,6 +286,11 @@ void *memalign(size_t alignment, size_t bytes)
             usage->used += (uint32_t)bytes;
     }
     return (void *)aligned;
+}
+
+void *memalign(size_t alignment, size_t bytes)
+{
+    return zzm_rt_memalign_attr(alignment, bytes, ZZM_MEMORY_ATTR_NONE);
 }
 
 void *malloc(size_t bytes) { return memalign(sizeof(void *), bytes); }

@@ -39,7 +39,7 @@ The MiniGL resource tables are declared in
 | Service ID | Table | Version | Use |
 | ---: | --- | --- | --- |
 | 1 | core | 3.0 | logging, monotonic time and fault reporting |
-| 2 | memory | 3.0 | owner-tagged allocation, reallocation and quota use |
+| 2 | memory | 3.0 | owner-tagged allocation, reallocation and quota use; optional allocation attributes when the table includes `alloc_attr` |
 | 3 | cache | 3.0 | owned-range data-cache and instruction synchronization |
 | 4 | reclaim | 3.0 | typed owner creation, close, reclaim and quarantine |
 | 6 | host window | 3.0 | allocate/free a Z3 host-visible non-cacheable block |
@@ -92,6 +92,9 @@ The firmware also provides `MINIGL_MODULE` and `MINIGL_RIX` memory classes.
 Per-context quotas and the shared MiniGL card-pool budget bound allocations;
 see [memory-map.md](memory-map.md#adding-a-fixed-range) for the class caps.
 Texture arenas grow on demand; their limits are defined in `minigl_pool.h`.
+On RasterIX firmware, command buffers request the
+[dedicated command window](memory-map.md#minigl-command-ring-window).
+Older firmware or an unavailable window uses the ordinary heap.
 
 The runtime admits one app GL binding at a time. The
 [app runtime contract](app-runtime.md#address-spaces-and-svc) describes its
@@ -111,6 +114,17 @@ calling `app_swap_tracked`. The module checks the app-host table's size and
 the 4.2 feedback and worker callbacks before accepting a tracked swap.
 The original swap and wire operations still work with a 4.0 app-host table.
 This module also requires 4.2 for direct mailbox presentation.
+
+For an untracked direct-mailbox swap without stencil or synchronous
+presentation, the module can queue the completed frame and return before it
+finds a writable back buffer. The worker hands off the frame when its fence
+signals, even if the app makes no more GL calls. The next operation that
+needs the target waits for ownership within the original swap deadline.
+Tracked, stencil and synchronous swaps keep their existing waits.
+
+ARM app GL profiling is off by default. Use
+`MODULE_EXTRA_CFLAGS=-DZZAPP_GL_PROFILE_DEFAULT=1` when building a diagnostic
+module. This does not change the 68k trace controls.
 
 The module accepts a frame when it seals and queues the colour target, then
 carries the frame ID with that target until `flip_bound_tracked` or

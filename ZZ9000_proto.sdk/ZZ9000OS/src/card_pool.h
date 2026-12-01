@@ -20,7 +20,19 @@
 #include "minigl_pool.h"
 
 #define CARD_POOL_PAGE_BYTES 0x00010000u
-#define CARD_POOL_MAX_RANGES 2u
+#define CARD_POOL_MAX_RANGES 3u
+/* A dedicated range is a 1 MiB-aligned run carved off the top of the permanent
+ * range at boot. Normal allocations never enter it; only
+ * card_pool_alloc_dedicated() does, for MiniGL classes. Its pages are ordinary
+ * pool blocks (owner, class limit, free, release, quarantine all unchanged);
+ * the range exists so that whole sections can get a different memory type at
+ * boot without touching memory any other owner can hold. */
+#define CARD_POOL_DEDICATED_ALIGN 0x00100000u
+/* RasterIX firmware reserves 2 MiB for MiniGL command buffers at boot.
+ * Set the size to 0 to use the ordinary heap for all command buffers. */
+#ifndef ZZ9000_MINIGL_RING_WINDOW_BYTES
+#define ZZ9000_MINIGL_RING_WINDOW_BYTES 0x00200000u
+#endif
 /* A full table fails the allocation like an out-of-memory. */
 #define CARD_POOL_MAX_BLOCKS 512u
 
@@ -101,6 +113,8 @@ typedef struct {
     uint8_t open;
     /* Lent memory the firmware takes back (the Z3 fast-RAM window). */
     uint8_t revocable;
+    /* Only card_pool_alloc_dedicated() allocates here. */
+    uint8_t dedicated;
 } card_pool_range_t;
 
 typedef struct {
@@ -146,6 +160,29 @@ void card_pool_open_range(card_pool_t *pool, uint32_t range);
 /* Drop every non-quarantined block in the range and close it. Their owners'
  * later frees are ignored. Returns the bytes dropped. */
 uint32_t card_pool_revoke_range(card_pool_t *pool, uint32_t range);
+
+/* Boot only, before any block is placed near the top of range 0: shrink the
+ * permanent range by `bytes` (a non-zero multiple of CARD_POOL_DEDICATED_ALIGN,
+ * the range end must be so aligned) and add the freed top as a closed dedicated
+ * range. Returns the new range index (open it with card_pool_open_range once the
+ * memory type is set) and stores its base, or returns -1 and changes nothing. */
+int card_pool_carve_dedicated(card_pool_t *pool, uint32_t bytes,
+                              uint32_t *base_out);
+/* Like card_pool_alloc(), but only inside an open dedicated range and only for
+ * the MiniGL classes. 0 when there is none, no gap, or the class is refused. */
+uint32_t card_pool_alloc_dedicated(card_pool_t *pool, uint32_t size,
+                                   uint32_t owner);
+/* Whether [addr, addr + length) lies inside one OPEN dedicated range. A range opens only
+ * after every section of it was converted to the ring memory type, so a closed range (no
+ * window, or a boot conversion that failed) is never "in" and gets no outer-NC publish.
+ * Ranges never move after boot and `open` is set once, so this reads no lock. */
+int card_pool_in_dedicated(const card_pool_t *pool, uint32_t addr,
+                           uint32_t length);
+/* Whether a dedicated range exists (carved); with `open_only`, one that is open. */
+int card_pool_has_dedicated(const card_pool_t *pool, int open_only);
+/* Live blocks `owner` holds in dedicated ranges; *bytes receives their total size. */
+uint32_t card_pool_dedicated_blocks(card_pool_t *pool, uint32_t owner,
+                                    uint32_t *bytes);
 
 /* `size` bytes rounded up to whole pages, page aligned. Returns the card
  * address, or 0 for a zero size, an invalid owner class, a class over its

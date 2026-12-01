@@ -146,6 +146,30 @@ keeps L1 work core-local and serializes L2 work in 4 KiB chunks, while vblank's
 way flush takes priority after the current chunk. Modules request cache work
 through the cache service rather than calling the BSP.
 
+### MiniGL command-ring window
+
+RasterIX firmware reserves a 2 MiB command window at the top of the
+permanent card pool. The range is aligned to 1 MiB and carved before core 1
+starts. Ordinary allocations cannot use it. Command blocks keep the same
+owner, quota, release and quarantine rules as other MiniGL allocations.
+
+The window uses Normal inner and outer non-cacheable memory. The firmware
+cleans and invalidates each section before changing its type, and updates
+the app mappings, including private aliases. It opens the window only after
+the type change succeeds for every section.
+
+The module requests command buffers with `ZZM_MEMORY_ATTR_DEVICE_READ_RING`
+through the optional `alloc_attr` callback. When the firmware lacks that
+callback or the window cannot supply a block, allocation falls back to the
+ordinary heap. At boot the firmware logs the window type and address.
+Bounded allocation messages record which blocks the window supplied.
+
+Ranges of at least 128 bytes inside the open window are published with a
+DSB and one PL310 Cache Sync. Shorter ranges, including the two-byte fence
+clear, use the regular cache path. The module still invalidates the fence
+before reading a value written by RasterIX. Memory outside the window
+keeps its existing cache policy.
+
 ## Adding a fixed range
 
 Use the card pool or the host-visible interval allocator unless hardware or

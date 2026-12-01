@@ -25,11 +25,11 @@ them, or build anyway with `WERROR= ./build_firmware.sh`.
 ./build_bootimage.sh
 ```
 
-App SVC and GL performance instrumentation is enabled by default. To build
-the same firmware without it, keep the other options and add the switch:
+App SVC and GL performance counters are off in the normal firmware build.
+For a diagnostic build, enable the firmware counters explicitly:
 
 ```bash
-ZZAPP_PERF_COUNTERS=0 ./build_firmware.sh --rasterix
+ZZAPP_PERF_COUNTERS=1 ./build_firmware.sh --rasterix
 ```
 
 The commands create these files:
@@ -159,6 +159,18 @@ without RasterIX defaults to `bootimage_work/zz9000_ps_wrapper.bit`, so pass a
 separate output path for diagnostics. CI packages committed bitstreams and
 does not run Vivado. Use the [timing sweep](#sweep-placement-directives-for-a-timing-qualified-variant)
 to qualify a release bitstream before committing it.
+
+The fixed-point RasterIX walker changes routing. If the default route misses
+the release floor, set `ZZ9000_ROUTE_DIRECTIVE` to a Vivado routing directive.
+An incremental route can also use `ZZ9000_INCREMENTAL_CHECKPOINT`, the absolute
+path to a routed `.dcp` from the same hardware variant. The qualified C28
+walker build used default placement, `Explore` routing and an incremental
+reference. Neither override bypasses placement, CDC or timing checks. This
+does not replace the committed release bitstreams.
+
+Run the walker stream check with `sh test/rasterix_walk/run.sh --quick`.
+Set `XRES_MODE=1` for the focused framebuffer-width test. Both compare
+emitted pixels and interpolated attributes with the unmodified walker.
 
 Build a diagnostic bitstream without the Zorro autoboot ROM advertisement:
 

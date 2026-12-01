@@ -135,8 +135,8 @@ ifneq ($(filter 0 1,$(ZZAPP_SVC_PROBES)),$(ZZAPP_SVC_PROBES))
 $(error ZZAPP_SVC_PROBES must be 0 or 1)
 endif
 
-# Set to 0 to remove app SVC and GL performance instrumentation.
-ZZAPP_PERF_COUNTERS ?= 1
+# Set to 1 to collect app SVC and GL performance counters.
+ZZAPP_PERF_COUNTERS ?= 0
 ifneq ($(filter 0 1,$(ZZAPP_PERF_COUNTERS)),$(ZZAPP_PERF_COUNTERS))
 $(error ZZAPP_PERF_COUNTERS must be 0 or 1)
 endif

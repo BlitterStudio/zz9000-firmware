@@ -52,4 +52,38 @@ int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
 int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
                       const RixVertex *v1, const RixVertex *v2);
 
+/* Attribute planes of a triangle whose three vertices carry identical
+ * attributes: only plane values, as float bits.  Every gradient is a signed
+ * zero fixed by the descriptor's edge increments, so these constants are all
+ * the attribute state a descriptor needs. */
+typedef struct RixConstAttrs {
+    uint32_t color[4];
+    uint32_t depth;
+    uint32_t w;
+    uint32_t texture[3];
+} RixConstAttrs;
+
+/* Derives the constants rix_setup_triangle would write for three copies of
+ * `vertex`.  Returns 0 when that general computation would meet an infinity
+ * or NaN (its zero differences become NaN); the caller then uses it. */
+int rix_setup_constants(RixConstAttrs *attrs, const RixVertex *vertex);
+/* Writes the descriptors rix_setup_triangle writes for the two triangles
+ * (x0,y0) (x1,y0) (x1,y1) and (x0,y0) (x1,y1) (x0,y1), whose vertices all
+ * carry the attributes of `attrs`, word for word.  Triangles it rejects are
+ * skipped; returns the number written: the first accepted triangle goes to
+ * `first`, the second accepted one to `second` (to `first` when the earlier
+ * one was rejected). */
+unsigned rix_setup_square_pair(RixTriangle *first, RixTriangle *second,
+                               const RixConstAttrs *attrs,
+                               float x0, float x1, float y0, float y1,
+                               const RixScissor *scissor);
+/* One descriptor for the sample square left..right-1 by bottom..top-1 (RasterIX
+ * samples at integers, y up): a right triangle whose legs are twice the
+ * square's, with its bounding box clipped to the square and the scissor so
+ * that every sample of it is covered exactly once.  Returns 1 when written,
+ * 0 when the clipped box is empty and -1 when the square is outside the
+ * supported size, in which case nothing is written. */
+int rix_setup_square(RixTriangle *out, const RixConstAttrs *attrs, int left,
+                     int right, int bottom, int top, const RixScissor *scissor);
+
 #endif

@@ -61,6 +61,9 @@ module Rasterizer
 
     parameter LINE_MODE = 0,
 
+    // Enables the outside walk shortcut (see below). Only for fixed-point attribute interpolation.
+    parameter ENABLE_OUTSIDE_WALK_SHORTCUT = 0,
+
     localparam ATTRIBUTE_SIZE = 32,
 
     localparam KEEP_WIDTH = 1
@@ -147,6 +150,45 @@ module Rasterizer
     wire edge2Inside = !regW2[31] && ((regW2 != 0) || edge2Inclusive);
     wire isInTriangle = edge0Inside && edge1Inside && edge2Inside;
     wire isInTriangleAndInBounds = isInTriangle && (x < bbEnd[BB_X_POS +: X_BIT_WIDTH]) && (x >= bbStart[BB_X_POS +: X_BIT_WIDTH]);
+
+    // Outside walk shortcut (ENABLE_OUTSIDE_WALK_SHORTCUT).
+    // The sweeps SEARCH_LEFT_EDGE -> bbEnd -> SEARCH_RIGHT_EDGE -> bbStart visit pixels that are provably
+    // outside. Every edge function steps by wIncX per x. If every |wIncX| < 2^(30 - X_BIT_WIDTH)
+    // (static) and every W register is in [-2^30, 2^30) (bits 31 and 30 equal, checked every cycle), no
+    // edge can wrap within the 2^X_BIT_WIDTH - 1 steps x can reach, so the row is one interval and each W
+    // is linear in x. An edge that is outside now therefore stays outside on the side towards which its
+    // W only falls:
+    //   rightClear: an edge with wIncX <= 0 is outside -> no pixel at x' >= x
+    //   leftClear : an edge with wIncX >= 0 is outside -> no pixel at x' <= x
+    // The shortcut then continues as the old SEARCH_RIGHT_EDGE would from the current x (rightClear), or
+    // ends the row with the existing Y_INC (leftClear). Emitted pixels, their order and the interpolator
+    // value at each of them are unchanged: the skipped X_INC/X_DEC beats only moved the interpolators out
+    // and back (modular fixed-point adds), and a row that ends where it stands needs no return to bbStart.
+    // Valid only for fixed-point attribute interpolation (modular arithmetic); the float interpolator is not
+    // associative, so RasterIXRenderCore enables this only when RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0.
+    // Falls back to the original walk for a malformed bounding box (bbEnd.x <= bbStart.x), any wIncX with
+    // |wIncX| >= 2^(30 - X_BIT_WIDTH) and any W that is not within +-2^30.
+    localparam WX_SMALL_LOG2 = 30 - X_BIT_WIDTH;
+    function wxIsSmall(input [ATTRIBUTE_SIZE - 1 : 0] wInc);
+        wxIsSmall = (&wInc[ATTRIBUTE_SIZE - 1 : WX_SMALL_LOG2]) || !(|wInc[ATTRIBUTE_SIZE - 1 : WX_SMALL_LOG2]);
+    endfunction
+    reg          walkShortcutOk;
+    reg  [2 : 0] rcSign;
+    reg  [2 : 0] lcSign;
+    wire [2 : 0] edgeOut = {!edge2Inside, !edge1Inside, !edge0Inside};
+    wire         wNoWrap = (regW0[31] == regW0[30]) && (regW1[31] == regW1[30]) && (regW2[31] == regW2[30]);
+    wire         shortcutOn = (ENABLE_OUTSIDE_WALK_SHORTCUT != 0) && walkShortcutOk && wNoWrap;
+    wire         rightClear = shortcutOn && (|(rcSign & edgeOut));
+    wire         leftClear  = shortcutOn && (|(lcSign & edgeOut));
+
+    // With the shortcut enabled a pixel beat at x >= xResolution is not emitted as a pixel (m_rr_tpixel stays low):
+    // stepping, commands and the tlast flush beat are untouched, so the interpolators see the same stream. Such a
+    // beat can only come from a descriptor whose bbEnd.x exceeds the framebuffer width. Upstream would emit it with
+    // the previous in-range m_rr_tindex (the index is only updated while x < xResolution) and write it there unless
+    // the scissor stops it; which in-range pixel that is depends on the walk and on the preceding triangle. Beats
+    // that are not pixels never reach the texture, depth/colour read or write stages (RasterIXRenderCore only
+    // forwards alrp_tvalid & alrp_tpixel).
+    wire         pixelWidthOk = (ENABLE_OUTSIDE_WALK_SHORTCUT == 0) || (x < xResolution);
     
     // Edge walker variables
     reg  [ 5 : 0] edgeWalkingState;
@@ -193,6 +235,11 @@ module Rasterizer
                 edge0Inclusive <= ($signed(w0IncX) > 0) || (($signed(w0IncX) == 0) && ($signed(w0IncY) > 0));
                 edge1Inclusive <= ($signed(w1IncX) > 0) || (($signed(w1IncX) == 0) && ($signed(w1IncY) > 0));
                 edge2Inclusive <= ($signed(w2IncX) > 0) || (($signed(w2IncX) == 0) && ($signed(w2IncY) > 0));
+
+                walkShortcutOk <= wxIsSmall(w0IncX) && wxIsSmall(w1IncX) && wxIsSmall(w2IncX)
+                               && (bbEnd[BB_X_POS +: X_BIT_WIDTH] > bbStart[BB_X_POS +: X_BIT_WIDTH]);
+                rcSign <= {$signed(w2IncX) <= 0, $signed(w1IncX) <= 0, $signed(w0IncX) <= 0};
+                lcSign <= {$signed(w2IncX) >= 0, $signed(w1IncX) >= 0, $signed(w0IncX) >= 0};
 
                 if (LINE_MODE)
                 begin
@@ -261,7 +308,7 @@ module Rasterizer
                             if (isInTriangleAndInBounds)
                             begin
                                 rrCmd = RR_CMD_PUSH | RR_CMD_X_INC;
-                                m_rr_tpixel <= 1; // To prevent, that the first pixel of the triangle is skipped
+                                m_rr_tpixel <= pixelWidthOk; // To prevent, that the first pixel of the triangle is skipped
                                 edgeWalkingState <= RASTERIZER_EDGEWALKER_WALK;
                             end
                             else if (x == bbEnd[BB_X_POS +: X_BIT_WIDTH])
@@ -270,6 +317,25 @@ module Rasterizer
                                 rrCmd = RR_CMD_X_DEC;
                                 // Reuse the walking state. This will to a y increment and the other stuff required.
                                 edgeWalkingState <= RASTERIZER_EDGEWALKER_SEARCH_RIGHT_EDGE;
+                            end
+                            else if (rightClear)
+                            begin
+                                // Nothing at x' >= x: continue as SEARCH_RIGHT_EDGE from here
+                                if (leftClear)
+                                begin
+                                    rrCmd = RR_CMD_Y_INC;
+                                    edgeWalkingState <= RASTERIZER_EDGEWALKER_WALK_OUT;
+                                end
+                                else if (x == bbStart[BB_X_POS +: X_BIT_WIDTH])
+                                begin
+                                    rrCmd = RR_CMD_PUSH;
+                                    edgeWalkingState <= RASTERIZER_EDGEWALKER_YINC;
+                                end
+                                else
+                                begin
+                                    rrCmd = RR_CMD_X_DEC;
+                                    edgeWalkingState <= RASTERIZER_EDGEWALKER_SEARCH_RIGHT_EDGE;
+                                end
                             end
                             else
                             begin
@@ -282,6 +348,12 @@ module Rasterizer
                             if (isInTriangleAndInBounds)
                             begin
                                 rrCmd = RR_CMD_X_DEC;
+                                edgeWalkingState <= RASTERIZER_EDGEWALKER_WALK_OUT;
+                            end
+                            else if (leftClear)
+                            begin
+                                // Nothing at x' <= x either: the row is done
+                                rrCmd = RR_CMD_Y_INC;
                                 edgeWalkingState <= RASTERIZER_EDGEWALKER_WALK_OUT;
                             end
                             else if (x == bbStart[BB_X_POS +: X_BIT_WIDTH])
@@ -302,6 +374,24 @@ module Rasterizer
                             begin
                                 // Pixel Decrement
                                 rrCmd = RR_CMD_X_DEC;
+                            end
+                            else if (rightClear)
+                            begin
+                                // Nothing at x' >= x: continue as SEARCH_RIGHT_EDGE from here
+                                if (leftClear)
+                                begin
+                                    rrCmd = RR_CMD_Y_INC;
+                                end
+                                else if (x == bbStart[BB_X_POS +: X_BIT_WIDTH])
+                                begin
+                                    rrCmd = RR_CMD_PUSH;
+                                    edgeWalkingState <= RASTERIZER_EDGEWALKER_YINC;
+                                end
+                                else
+                                begin
+                                    rrCmd = RR_CMD_X_DEC;
+                                    edgeWalkingState <= RASTERIZER_EDGEWALKER_SEARCH_RIGHT_EDGE;
+                                end
                             end
                             else
                             begin
@@ -331,7 +421,7 @@ module Rasterizer
                                 // Pixel Increment
                                 rrCmd = RR_CMD_X_INC;
                             end
-                            m_rr_tpixel <= isInTriangleAndInBounds;
+                            m_rr_tpixel <= isInTriangleAndInBounds && pixelWidthOk;
                         end
                         endcase
 

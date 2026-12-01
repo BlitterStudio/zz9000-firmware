@@ -3141,6 +3141,10 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
     }
 }
 
+/* Point squares beyond this many pixels from the origin stay on the
+ * general triangle path. */
+#define POINT_SQUARE_LIMIT 32768
+
 static void point_screen(const Vertex *vertex, uint32_t color, float polygon_offset)
 {
     int size = g_state.point_size ? g_state.point_size : 1;
@@ -3161,6 +3165,34 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
          * aligns RasterIX samples with pixel centres, so the square's
          * pixel edges cover x_first..x_last and y_first..y_last with no
          * centre on an edge: the CPU coverage above, with no fill-rule tie. */
+        /* A square of whole pixels well inside float's exact integers: both
+         * triangles have the same positive area and the same box, so
+         * triangle_fill's only decision is the clamped-box rejection below
+         * and the backend gets the square itself, with no vertex copies. */
+        if (x_first >= -POINT_SQUARE_LIMIT && x_last < POINT_SQUARE_LIMIT &&
+            y_first >= -POINT_SQUARE_LIMIT && y_last < POINT_SQUARE_LIMIT &&
+            x_first <= x_last && y_first <= y_last) {
+            int x0 = x_first < 0 ? 0 : x_first;
+            int y0 = y_first < 0 ? 0 : y_first;
+            int x1 = x_last + 1 >= (int)g_buffers.width ? (int)g_buffers.width - 1 : x_last + 1;
+            int y1 = y_last + 1 >= (int)g_buffers.height ? (int)g_buffers.height - 1 : y_last + 1;
+
+            clip_charge();
+            if (x0 > x1 || y0 > y1 || g_rix_collecting < 0)
+                return;
+            {
+                MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
+                                        vertex->u0, vertex->v0, vertex->q0,
+                                        vertex->u1, vertex->v1, vertex->q1 };
+
+                if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
+                                                         y_last, &rix))
+                    g_rix_collecting = -1;
+            }
+            return;
+        }
+
+        /* Larger coordinates: the generic triangles. */
         Vertex corner[4];
         unsigned index;
 
@@ -3546,14 +3578,12 @@ static void primitive_line(const Vertex *first, const Vertex *second)
     line_screen(&clipped[0], &clipped[count - 1U], 0.0f);
 }
 
-static void primitive_point(const Vertex *vertex)
+static void primitive_point(Vertex *vertex)
 {
-    Vertex projected = *vertex;
-
     if (vertex_outcode(vertex))
         return;
-    if (project(&projected))
-        point_screen(&projected, projected.flat_color, 0.0f);
+    if (project(vertex))
+        point_screen(vertex, vertex->flat_color, 0.0f);
 }
 
 /* Segments are clipped parametrically, not as a 2-gon: polygon clipping of
@@ -4256,6 +4286,16 @@ int minigl_raster_pop_matrix(uint16_t mode)
     return 1;
 }
 
+/* The Texture shadow keeps the sampler state a client set, with or without a
+ * RasterIX image. A new or recreated image starts from defaults, so a
+ * successful level-0 upload copies the shadow onto it. */
+static void texture_sync_gpu_params(uint32_t id, const Texture *texture_info)
+{
+    minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
+                                  texture_info->mag_filter, texture_info->wrap_s,
+                                  texture_info->wrap_t);
+}
+
 void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
 {
     Texture *texture_info;
@@ -4283,9 +4323,7 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
             }
         }
         if (level != 0U)
-            minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
-                                          texture_info->mag_filter, texture_info->wrap_s,
-                                          texture_info->wrap_t);
+            texture_sync_gpu_params(id, texture_info);
     }
     minigl_rix_backend_bind_texture(&g_rix, unit, id);
 }
@@ -4355,9 +4393,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
         minigl_rix_backend_bind_texture(&g_rix, 0U, 0U);
         minigl_rix_backend_bind_texture(&g_rix, 1U, 0U);
     } else {
-        minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
-                                      texture_info->mag_filter, texture_info->wrap_s,
-                                      texture_info->wrap_t);
+        texture_sync_gpu_params(id, texture_info);
     }
 }
 
@@ -4525,6 +4561,11 @@ void minigl_raster_test_retire_fences(void)
 uint8_t minigl_raster_test_command_buffer_count(void)
 {
     return minigl_rix_backend_test_command_buffer_count(&g_rix);
+}
+/* The RasterIX image alone, as after an eviction; the CPU texture stays. */
+void minigl_raster_test_drop_gpu_texture(uint32_t id)
+{
+    minigl_rix_backend_delete_texture(&g_rix, id);
 }
 #endif
 
@@ -4842,9 +4883,10 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
                 g_bound_texture_info[unit] = texture_info;
         }
     }
-    (void)minigl_rix_backend_upload_texture(&g_rix, id, level,
-                                            (const uint32_t *)(g_buffers.texture_pool + pool_offset),
-                                            width, height, image->format);
+    if (minigl_rix_backend_upload_texture(&g_rix, id, level,
+                                          (const uint32_t *)(g_buffers.texture_pool + pool_offset),
+                                          width, height, image->format) && level == 0U)
+        texture_sync_gpu_params(id, texture_info);
     return 1;
 }
 
@@ -4882,10 +4924,11 @@ int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, 
     }
     if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
                                              width, height, rgba_pixels,
-                                             image->width, image->height))
-        (void)minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
-                                                image->width, image->height,
-                                                image->format);
+                                             image->width, image->height) &&
+        minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
+                                          image->width, image->height,
+                                          image->format) && level == 0U)
+        texture_sync_gpu_params(id, texture_info);
     return 1;
 }
 
@@ -5640,6 +5683,19 @@ static void fast_as_vertex(const FastVert *f, Vertex *v)
     };
 }
 
+/* The three Vertex records live only here, out of the frame of the common
+ * accept and reject path in fast_triangle. */
+static __attribute__((noinline)) void fast_triangle_clip(const FastVert *v0, const FastVert *v1,
+                                                         const FastVert *v2)
+{
+    Vertex va, vb, vc;
+
+    fast_as_vertex(v0, &va);
+    fast_as_vertex(v1, &vb);
+    fast_as_vertex(v2, &vc);
+    primitive_triangle(&va, &vb, &vc);
+}
+
 static void fast_triangle(const FastVert *v0, const FastVert *v1, const FastVert *v2)
 {
     const MiniGLRixVertex *a = &v0->rix, *b = &v1->rix, *c = &v2->rix;
@@ -5650,12 +5706,7 @@ static void fast_triangle(const FastVert *v0, const FastVert *v1, const FastVert
     if ((v0->outcode & v1->outcode & v2->outcode) != 0U)
         return;
     if ((v0->screen | v1->screen | v2->screen) < 0) {
-        Vertex va, vb, vc;
-
-        fast_as_vertex(v0, &va);
-        fast_as_vertex(v1, &vb);
-        fast_as_vertex(v2, &vc);
-        primitive_triangle(&va, &vb, &vc);
+        fast_triangle_clip(v0, v1, v2);
         return;
     }
     if ((v0->screen & v1->screen & v2->screen) != 0)

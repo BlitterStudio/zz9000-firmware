@@ -1,4 +1,5 @@
 #include "l2_maint.h"
+#include "minigl_ring_window.h"
 #include "sdk_smp_lock.h"
 
 #ifdef L2_MAINT_HOST_TEST
@@ -222,6 +223,42 @@ void l2_maint_dcache_clean_range(INTPTR address, u32 length)
     l2_maint_platform_l1_clean_range(address, length);
     l2_maint_clean_lines(address, length);
 }
+
+void l2_maint_dcache_clean_outer_nc_range(INTPTR address, u32 length)
+{
+    if (length == 0U)
+        return;
+    /* L1 is private to the executing core; it must not extend the PL310 lock.
+     * The clean ends in a DSB. */
+    l2_maint_platform_l1_clean_range(address, length);
+    l2_maint_acquire();
+    l2_maint_platform_l2_sync();
+    l2_maint_release();
+}
+
+#if defined(L2_MAINT_HOST_TEST)
+extern void l2_maint_platform_dsb(void);
+#elif ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+static void l2_maint_platform_dsb(void)
+{
+    dsb();
+}
+#endif
+
+#if defined(L2_MAINT_HOST_TEST) || ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+void l2_maint_dcache_publish_nc_range(INTPTR address, u32 length)
+{
+    (void)address;
+    if (length == 0U)
+        return;
+    /* The stores are in the core's store buffer: they must have completed (left the core, accepted
+     * by the PL310) before the Cache Sync that drains the PL310's own write buffer. */
+    l2_maint_platform_dsb();
+    l2_maint_acquire();
+    l2_maint_platform_l2_sync();
+    l2_maint_release();
+}
+#endif
 
 void l2_maint_dcache_flush_range(INTPTR address, u32 length)
 {
