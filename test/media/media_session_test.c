@@ -393,7 +393,7 @@ static int test_video_lifecycle(void)
 	return 0;
 }
 
-/* U2: repeat-first-field (3:2 pulldown) frames occupy display_fields/2
+/* Repeat-first-field (3:2 pulldown) frames occupy display_fields/2
  * frame durations, so the derived video PTS must advance by the PREVIOUS
  * frame's field count, not by one frame flat. The mock stream runs at
  * 25000 milli: one frame is 90000/25 = 3600 ticks, so a 3-field frame
@@ -533,7 +533,7 @@ static int test_errors_and_reclaim(void)
 	return 0;
 }
 
-/* R10 presentation-path honesty: the overlay chooses native scanout versus
+/* Presentation-path honesty: the overlay chooses native scanout versus
  * the shadow compositor internally, so page 4 is the player's only truthful
  * source. Geometry travels as raw 16-bit halves; classification is host-side. */
 static int test_presentation_status_page(void)
@@ -630,7 +630,7 @@ static int test_presentation_status_page(void)
 
 void sdk_media_profile_host_set_now(uint32_t now_us);
 
-/* U7: per-stage timing must accumulate per stage, survive a 32-bit timer
+/* Per-stage timing must accumulate per stage, survive a 32-bit timer
  * wrap, and reach the host packed as (microseconds << 32) | calls. */
 static int test_profile_status_page(void)
 {
@@ -1565,7 +1565,7 @@ static int test_deferred_frees(void)
 	sdk_media_session_layer_retired(1);
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_BAD_REQUEST);
-	/* The frame the dropped PRESENT was for is released, as before. */
+	/* The frame the dropped PRESENT was for is released: none is held. */
 	LCHECK(sdk_media_session_present(mock_session, 0U, &result) ==
 	       SDK_STATUS_BAD_REQUEST);
 	pic_close();

@@ -686,19 +686,6 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 
 /* ---- subpicture layer (core 1) ------------------------------------------ */
 
-/* The decoded map cache on core 1: which unit and display state the map
- * block holds, and whether that state can be drawn. The layer manager never
- * repeats a unit serial, so the serial and state index name the content. The
- * INDEX8 palette is converted once with the extents. */
-static struct {
-	uint8_t valid;
-	uint8_t drawable;
-	uint32_t serial;
-	uint32_t state;
-	uint32_t map_addr;
-} ov_layer_cache;
-static struct SDKSubpicColor ov_layer_palette[256];
-
 /* The snapshot of the job being run, or NULL when the session has no layer. */
 static const struct SDKMediaLayerSnapshot *overlay_layer_snapshot(void)
 {
@@ -708,12 +695,6 @@ static const struct SDKMediaLayerSnapshot *overlay_layer_snapshot(void)
 	return (snap && (snap->flags & SDK_MEDIA_LAYER_SNAP_VALID)) ? snap : NULL;
 }
 
-/* Bytes of a tightly packed planar 4:2:0 picture of w x h. */
-static uint32_t overlay_held_bytes(uint32_t w, uint32_t h)
-{
-	return w * h + 2U * ((w + 1U) / 2U) * ((h + 1U) / 2U);
-}
-
 /* The picture this compose packs: the held copy when the job says so, else
  * the decoder's frame. Fails when the picture does not have the source size
  * the window was set with. */
@@ -721,23 +702,9 @@ static int overlay_compose_frame(const struct overlay_compose_params *p,
 	                             const struct SDKMediaLayerSnapshot *snap,
 	                             struct SDKVideoDecodedFrame *frame)
 {
-	if (snap && (p->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U) {
-		uint32_t w = p->src_w, h = p->src_h;
-		uint32_t cw = (w + 1U) / 2U, ch = (h + 1U) / 2U;
-
-		if (snap->held_addr == 0U || snap->held_w != w ||
-		    snap->held_h != h || snap->held_bytes < overlay_held_bytes(w, h))
-			return 0;
-		memset(frame, 0, sizeof(*frame));
-		frame->width = w;
-		frame->height = h;
-		frame->y_pitch = w;
-		frame->chroma_pitch = cw;
-		frame->y = (const uint8_t *)(uintptr_t)snap->held_addr;
-		frame->cb = frame->y + w * h;
-		frame->cr = frame->cb + cw * ch;
-		return 1;
-	}
+	if (snap && (p->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U)
+		return sdk_media_layer_held_frame(snap, frame) &&
+		       frame->width == p->src_w && frame->height == p->src_h;
 	return sdk_video_stream_get_direct_frame(p->src_addr, frame) &&
 	       frame->width == p->src_w && frame->height == p->src_h;
 }
@@ -747,65 +714,12 @@ static int overlay_compose_frame(const struct overlay_compose_params *p,
 static int overlay_layer_capture(const struct SDKMediaLayerSnapshot *snap,
 	                             const struct SDKVideoDecodedFrame *frame)
 {
-	uint32_t w = frame->width, h = frame->height;
-	uint32_t cw = (w + 1U) / 2U, ch = (h + 1U) / 2U;
-	uint8_t *dst = (uint8_t *)(uintptr_t)snap->held_addr;
-	uint32_t row;
-
-	if (snap->held_addr == 0U || snap->held_w != w || snap->held_h != h ||
-	    snap->held_bytes < overlay_held_bytes(w, h))
+	if (!sdk_media_layer_capture(snap, frame))
 		return 0;
-	for (row = 0U; row < h; row++)
-		memcpy(dst + row * w, frame->y + row * frame->y_pitch, w);
-	dst += w * h;
-	for (row = 0U; row < ch; row++)
-		memcpy(dst + row * cw, frame->cb + row * frame->chroma_pitch, cw);
-	dst += cw * ch;
-	for (row = 0U; row < ch; row++)
-		memcpy(dst + row * cw, frame->cr + row * frame->chroma_pitch, cw);
-	Xil_DCacheFlushRange((INTPTR)snap->held_addr,
-	                     overlay_held_bytes(w, h));
+	Xil_DCacheFlushRange(
+		(INTPTR)snap->held_addr,
+		sdk_media_layer_held_bytes(frame->width, frame->height));
 	return 1;
-}
-
-/* Decodes the selected state into the map cache unless it is already there.
- * Core 0 flushed the unit block; it is invalidated here before the first
- * read, and the map and extents are flushed after they are written. Returns
- * whether the state can be drawn. */
-static int overlay_layer_decode(const struct SDKMediaLayerSnapshot *snap)
-{
-	uint8_t *map = (uint8_t *)(uintptr_t)snap->map_addr;
-	const uint8_t *unit = (const uint8_t *)(uintptr_t)snap->unit_addr;
-	struct SDKSubpicExtent *rows =
-		(struct SDKSubpicExtent *)(map + SDK_MEDIA_LAYER_ROWS_OFFSET);
-	struct SDKSubpicSurface surface;
-
-	if (ov_layer_cache.valid && ov_layer_cache.serial == snap->unit_serial &&
-	    ov_layer_cache.state == snap->state_index &&
-	    ov_layer_cache.map_addr == snap->map_addr)
-		return ov_layer_cache.drawable;
-
-	Xil_DCacheInvalidateRange((INTPTR)snap->unit_addr, snap->unit_length);
-	if (snap->format == SDK_SUBPIC_FORMAT_INDEX8) {
-		sdk_subpic_index8_palette(
-			unit + snap->unit_length - SDK_SUBPIC_INDEX8_PALETTE_BYTES,
-			ov_layer_palette);
-		sdk_subpic_index8_surface(&snap->state, unit, ov_layer_palette,
-		                          rows, &surface);
-	} else {
-		(void)sdk_subpic_decode(unit, snap->unit_length, &snap->state, map,
-		                        rows, &surface);
-		Xil_DCacheFlushRange(
-			(INTPTR)map,
-			sdk_subpic_map_bytes(snap->state.w, snap->state.h));
-	}
-	Xil_DCacheFlushRange((INTPTR)rows, snap->state.h * sizeof(rows[0]));
-	ov_layer_cache.valid = 1U;
-	ov_layer_cache.drawable = surface.drawable;
-	ov_layer_cache.serial = snap->unit_serial;
-	ov_layer_cache.state = snap->state_index;
-	ov_layer_cache.map_addr = snap->map_addr;
-	return surface.drawable;
 }
 
 /* Blends the selected unit and highlight into the packed rows at `dst`, a
@@ -815,30 +729,16 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 	                                uint8_t *dst, uint32_t dst_pitch,
 	                                uint32_t target_w, uint32_t target_h)
 {
-	struct SDKSubpicSurface surface;
+	const struct SDKSubpicSurface *surface;
 	struct SDKSubpicBlend blend;
-	uint32_t first, end, ty, shown = 0U;
-	uint8_t *map = (uint8_t *)(uintptr_t)snap->map_addr;
+	uint32_t first, end, ty;
 
-	if ((snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT) == 0U ||
-	    !overlay_layer_decode(snap))
+	if ((snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT) == 0U)
 		return 0U;
-	memset(&surface, 0, sizeof(surface));
-	surface.x = snap->state.x;
-	surface.y = snap->state.y;
-	surface.w = snap->state.w;
-	surface.h = snap->state.h;
-	surface.format = snap->format;
-	surface.drawable = 1U;
-	surface.rows = (const struct SDKSubpicExtent *)(map +
-		SDK_MEDIA_LAYER_ROWS_OFFSET);
-	if (snap->format == SDK_SUBPIC_FORMAT_INDEX8) {
-		surface.pixels = (const uint8_t *)(uintptr_t)snap->unit_addr;
-		surface.palette = ov_layer_palette;
-	} else {
-		surface.pixels = map;
-	}
-	sdk_subpic_blend_init(&blend, &surface, &snap->state, snap->clut,
+	surface = sdk_media_layer_surface(snap);
+	if (!surface)
+		return 0U;
+	sdk_subpic_blend_init(&blend, surface, &snap->state, snap->clut,
 	                      (snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) ?
 	                      &snap->highlight : NULL,
 	                      snap->raster_w, snap->raster_h,
@@ -847,10 +747,7 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 		return 0U;
 	for (ty = first; ty < end; ty++)
 		sdk_subpic_blend_yuy2_row(&blend, ty, dst + ty * dst_pitch);
-	shown = SDK_MEDIA_LAYER_SHOWN_UNIT;
-	if (snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT)
-		shown |= SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT;
-	return shown;
+	return sdk_media_layer_drawn_flags(snap);
 }
 
 uint16_t overlay_run_compose(const struct overlay_compose_params *p)
@@ -882,7 +779,7 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 			layer_us += sdk_media_profile_now_us() - layer_start;
 		}
 		/* Timed on its own: whether this pack is material against decode
-		 * is what gates the planar FPGA subproject (R13, U7). */
+		 * is what gates the planar FPGA subproject. */
 		profile_start = sdk_media_profile_now_us();
 		if (p->variant == 0xfdU)
 			packed = sdk_video_yuv420_to_yuy2_half(
@@ -966,11 +863,7 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 
 	if (snap)
 		sdk_media_session_layer_shown(
-			shown,
-			(shown & SDK_MEDIA_LAYER_SHOWN_UNIT) != 0U &&
-			(snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT_START) != 0U ?
-			snap->unit_start : UINT64_C(0xffffffffffffffff),
-			layer_us);
+			shown, sdk_media_layer_shown_pts(snap, shown), layer_us);
 
 	/* No ov state is touched here: the completed frame is published by
 	 * overlay_compose_retired() on CORE 0 (via the coherent task-queue

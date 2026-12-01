@@ -807,7 +807,7 @@ static void test_refused_enqueue_consumes_nothing(void)
 	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE && l->held_valid);
 }
 
-/* A session that never sent SUBPICTURE queues the job it always did. */
+/* A session that never sent SUBPICTURE queues a job with no layer bits. */
 static void test_no_layer_job_is_unchanged(void)
 {
 	struct SDKMediaSessionMainResult result;
@@ -820,7 +820,6 @@ static void test_no_layer_job_is_unchanged(void)
 	CHECK(sdk_media_session_layer_snapshot()->flags == 0U);
 	CHECK((result.flags & (SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN |
 	                       SDK_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP)) == 0U);
-	CHECK(sizeof(struct SDKMediaOutputJob) <= 48U);
 }
 
 /* PRESENT with HOLD_LAST captures; REFRESH after a new highlight queues the

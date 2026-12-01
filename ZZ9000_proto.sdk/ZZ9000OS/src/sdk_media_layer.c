@@ -14,6 +14,21 @@
 
 #include <string.h>
 
+/* The wire values (sdk_mailbox.h) and the engine's (sdk_media_subpicture.h)
+ * are separate definitions of the same numbers; the layer passes one to the
+ * other unconverted. */
+typedef char layer_format_dvd_check[
+	(SDK_MEDIA_SUBPICTURE_FORMAT_DVD_SPU == SDK_SUBPIC_FORMAT_DVD_SPU)
+		? 1 : -1];
+typedef char layer_format_index8_check[
+	(SDK_MEDIA_SUBPICTURE_FORMAT_INDEX8 == SDK_SUBPIC_FORMAT_INDEX8)
+		? 1 : -1];
+typedef char layer_pts_mask_check[
+	(SDK_MEDIA_SUBPICTURE_PTS_MASK == SDK_SUBPIC_PTS_MASK) ? 1 : -1];
+typedef char layer_palette_bytes_check[
+	(SDK_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES ==
+	 SDK_SUBPIC_INDEX8_PALETTE_BYTES) ? 1 : -1];
+
 static struct SDKMediaLayer layer;
 
 /* Arrival number of the last unit queued. It lives outside `layer` so that
@@ -97,10 +112,27 @@ static void block_flush(uint32_t addr, uint32_t length)
 #endif
 }
 
+/* Core 1 is about to read a block core 0 wrote through its cache. */
+static void block_invalidate(uint32_t addr, uint32_t length)
+{
+#ifndef SDK_MEDIA_HOST_TEST
+	Xil_DCacheInvalidateRange((INTPTR)addr, length);
+#else
+	(void)addr;
+	(void)length;
+#endif
+}
+
 void sdk_media_layer_reset(void)
 {
 	(void)card_pool_release_owner(&card_pool, SDK_MEDIA_LAYER_OWNER);
 	memset(&layer, 0, sizeof(layer));
+}
+
+/* Whether `session` is the one the layer holds. */
+static int layer_owned(uint32_t session)
+{
+	return layer.session != 0U && layer.session == session;
 }
 
 /* A command for another session than the one the layer holds: that session
@@ -252,7 +284,7 @@ static uint16_t unit_first(const uint32_t arg[10], const uint8_t *data)
 	uint16_t status;
 
 	if ((arg[9] & ~SDK_MEDIA_SUBPICTURE_UNIT_REPLACE) != 0U ||
-	    length == 0U || length > SDK_MEDIA_LAYER_FRAGMENT_MAX ||
+	    length == 0U || length > SDK_MEDIA_SUBPICTURE_FRAGMENT_MAX ||
 	    sdk_subpic_pts_from_words(arg[4], arg[5], &kind, &pts) !=
 	        SDK_SUBPIC_OK)
 		return SDK_STATUS_BAD_REQUEST;
@@ -312,7 +344,7 @@ static uint16_t unit_next(const uint32_t arg[10], const uint8_t *data)
 	uint32_t length = arg[2];
 
 	if (!p->active || arg[8] != p->received || length == 0U ||
-	    length > SDK_MEDIA_LAYER_FRAGMENT_MAX ||
+	    length > SDK_MEDIA_SUBPICTURE_FRAGMENT_MAX ||
 	    length > p->total - p->received) {
 		partial_drop();
 		return SDK_STATUS_BAD_REQUEST;
@@ -510,7 +542,7 @@ void sdk_media_layer_status(uint32_t session, uint32_t *flags,
 	*flags = 0U;
 	for (i = 0U; i < 4U; i++)
 		value[i] = 0U;
-	if (layer.session == 0U || layer.session != session)
+	if (!layer_owned(session))
 		return;
 	*flags = SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED |
 	         ((layer.map_nomem || layer.held_nomem)
@@ -539,6 +571,146 @@ uint32_t sdk_media_layer_held_bytes(uint32_t w, uint32_t h)
 	uint32_t ch = (h + 1U) / 2U;
 
 	return w * h + 2U * cw * ch;
+}
+
+/* ---- per picture on core 1 --------------------------------------------- */
+
+/* The decoded view of the display state a snapshot selects, kept across
+ * pictures. The overlay compose and the shared-buffer conversion both run on
+ * core 1 and read one snapshot at a time, so they share this cache. Unit
+ * serials never repeat, so the serial and state index name the contents; the
+ * block addresses guard against a block that was reallocated under the same
+ * unit. */
+static struct {
+	uint8_t valid;
+	uint32_t serial;
+	uint32_t state;
+	uint32_t unit_addr;
+	uint32_t map_addr;
+	struct SDKSubpicSurface surface;
+	struct SDKSubpicColor palette[256];
+} surface_cache;
+
+const struct SDKSubpicSurface *sdk_media_layer_surface(
+	const struct SDKMediaLayerSnapshot *snap)
+{
+	const struct SDKSubpicState *st = &snap->state;
+	const uint8_t *unit = block_bytes(snap->unit_addr);
+	uint8_t *map = block_bytes(snap->map_addr);
+	struct SDKSubpicExtent *rows;
+	uint32_t rows_bytes = (uint32_t)st->h * sizeof(struct SDKSubpicExtent);
+	int index8 = snap->format == SDK_SUBPIC_FORMAT_INDEX8;
+
+	if (snap->unit_addr == 0U || snap->map_addr == 0U ||
+	    snap->unit_length == 0U ||
+	    snap->map_bytes < SDK_MEDIA_LAYER_ROWS_OFFSET + rows_bytes ||
+	    (index8 && snap->unit_length < SDK_SUBPIC_INDEX8_PALETTE_BYTES))
+		return 0;
+	if (surface_cache.valid && surface_cache.serial == snap->unit_serial &&
+	    surface_cache.state == snap->state_index &&
+	    surface_cache.unit_addr == snap->unit_addr &&
+	    surface_cache.map_addr == snap->map_addr)
+		return &surface_cache.surface;
+	if (!index8 && sdk_subpic_map_bytes(st->w, st->h) >
+	               SDK_MEDIA_LAYER_ROWS_OFFSET)
+		return 0;
+	rows = (struct SDKSubpicExtent *)(map + SDK_MEDIA_LAYER_ROWS_OFFSET);
+	/* Core 0 flushed the unit; this is the first read of it for this
+	 * serial, so nothing of it can be dirty here. */
+	block_invalidate(snap->unit_addr, snap->unit_length);
+	if (index8) {
+		sdk_subpic_index8_palette(
+			unit + snap->unit_length - SDK_SUBPIC_INDEX8_PALETTE_BYTES,
+			surface_cache.palette);
+		sdk_subpic_index8_surface(st, unit, surface_cache.palette, rows,
+		                          &surface_cache.surface);
+	} else {
+		(void)sdk_subpic_decode(unit, snap->unit_length, st, map, rows,
+		                        &surface_cache.surface);
+		block_flush(snap->map_addr, sdk_subpic_map_bytes(st->w, st->h));
+	}
+	/* The cache is core 1's, but core 0 reallocates the blocks after the
+	 * job retires: no dirty line may land on them then. */
+	block_flush(snap->map_addr + SDK_MEDIA_LAYER_ROWS_OFFSET, rows_bytes);
+	surface_cache.serial = snap->unit_serial;
+	surface_cache.state = snap->state_index;
+	surface_cache.unit_addr = snap->unit_addr;
+	surface_cache.map_addr = snap->map_addr;
+	surface_cache.valid = 1U;
+	return &surface_cache.surface;
+}
+
+int sdk_media_layer_held_frame(const struct SDKMediaLayerSnapshot *snap,
+	                           struct SDKVideoDecodedFrame *frame)
+{
+	uint32_t w = snap->held_w;
+	uint32_t h = snap->held_h;
+	uint32_t cw = (w + 1U) / 2U;
+	uint32_t ch = (h + 1U) / 2U;
+	const uint8_t *src = block_bytes(snap->held_addr);
+
+	if (snap->held_addr == 0U || w == 0U || h == 0U ||
+	    sdk_media_layer_held_bytes(w, h) > snap->held_bytes)
+		return 0;
+	memset(frame, 0, sizeof(*frame));
+	frame->width = w;
+	frame->height = h;
+	frame->y_pitch = w;
+	frame->chroma_pitch = cw;
+	frame->y = src;
+	frame->cb = src + (size_t)w * h;
+	frame->cr = frame->cb + (size_t)cw * ch;
+	return 1;
+}
+
+/* Copies `rows` rows of `width` bytes into a tightly packed plane. */
+static uint8_t *plane_copy(uint8_t *dst, const uint8_t *src, uint32_t pitch,
+	                       uint32_t width, uint32_t rows)
+{
+	uint32_t y;
+
+	if (pitch == width) {
+		memcpy(dst, src, (size_t)width * rows);
+	} else {
+		for (y = 0U; y < rows; y++)
+			memcpy(dst + (size_t)y * width, src + (size_t)y * pitch,
+			       width);
+	}
+	return dst + (size_t)width * rows;
+}
+
+int sdk_media_layer_capture(const struct SDKMediaLayerSnapshot *snap,
+	                        const struct SDKVideoDecodedFrame *frame)
+{
+	uint32_t w = frame->width;
+	uint32_t h = frame->height;
+	uint32_t cw = (w + 1U) / 2U;
+	uint32_t ch = (h + 1U) / 2U;
+	uint8_t *dst = block_bytes(snap->held_addr);
+
+	if (snap->held_addr == 0U || w != snap->held_w || h != snap->held_h ||
+	    sdk_media_layer_held_bytes(w, h) > snap->held_bytes ||
+	    frame->y_pitch < w || frame->chroma_pitch < cw)
+		return 0;
+	dst = plane_copy(dst, frame->y, frame->y_pitch, w, h);
+	dst = plane_copy(dst, frame->cb, frame->chroma_pitch, cw, ch);
+	(void)plane_copy(dst, frame->cr, frame->chroma_pitch, cw, ch);
+	return 1;
+}
+
+uint32_t sdk_media_layer_drawn_flags(const struct SDKMediaLayerSnapshot *snap)
+{
+	return SDK_MEDIA_LAYER_SHOWN_UNIT |
+	       ((snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) != 0U
+	            ? SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT : 0U);
+}
+
+uint64_t sdk_media_layer_shown_pts(const struct SDKMediaLayerSnapshot *snap,
+	                               uint32_t shown)
+{
+	return (shown & SDK_MEDIA_LAYER_SHOWN_UNIT) != 0U &&
+	               (snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT_START) != 0U
+		? snap->unit_start : SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES;
 }
 
 static void pending_clear(void)
@@ -648,7 +820,7 @@ static int resolve(unsigned kind, int known, uint64_t pts, uint32_t w,
 int sdk_media_layer_resolve_present(uint32_t session, int known, uint64_t pts,
 	                                uint32_t w, uint32_t h, int can_draw)
 {
-	if (layer.session == 0U || layer.session != session)
+	if (!layer_owned(session))
 		return 0;
 	return resolve(SDK_MEDIA_LAYER_KIND_PRESENT, known, pts, w, h, can_draw,
 	               0);
@@ -656,7 +828,7 @@ int sdk_media_layer_resolve_present(uint32_t session, int known, uint64_t pts,
 
 int sdk_media_layer_resolve_refresh(uint32_t session, int can_draw)
 {
-	if (layer.session == 0U || layer.session != session)
+	if (!layer_owned(session))
 		return 0;
 	return resolve(SDK_MEDIA_LAYER_KIND_REFRESH, layer.held_known,
 	               layer.held_pts, 0U, 0U, can_draw, 1);
@@ -664,8 +836,8 @@ int sdk_media_layer_resolve_refresh(uint32_t session, int can_draw)
 
 int sdk_media_layer_refresh_ready(uint32_t session)
 {
-	return layer.session != 0U && layer.session == session &&
-	       layer.hold_last && layer.held_valid && layer.held_addr != 0U;
+	return layer_owned(session) && layer.hold_last && layer.held_valid &&
+	       layer.held_addr != 0U;
 }
 
 uint32_t sdk_media_layer_commit(uint32_t session, unsigned want_kind,
@@ -673,9 +845,8 @@ uint32_t sdk_media_layer_commit(uint32_t session, unsigned want_kind,
 {
 	struct SDKMediaLayerPending *p = &layer.pending;
 
-	if (layer.session == 0U || layer.session != session) {
-		if (snap->flags != 0U)
-			snap->flags = 0U;
+	if (!layer_owned(session)) {
+		snap->flags = 0U;
 		return 0U;
 	}
 	if (!p->valid) {

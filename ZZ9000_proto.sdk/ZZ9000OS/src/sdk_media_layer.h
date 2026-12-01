@@ -36,6 +36,7 @@
 
 #include "card_pool.h"
 #include "sdk_media_subpicture.h"
+#include "sdk_video_backend.h"
 
 /* Card-pool owner instance of the layer: the MEDIA class instances 0xfffffe
  * (shared core-1 decode heap), 0xfffffd (core-0 audio ring decoders) and
@@ -46,7 +47,6 @@
 	CARD_POOL_OWNER(CARD_POOL_CLASS_MEDIA, SDK_MEDIA_LAYER_INSTANCE)
 
 #define SDK_MEDIA_LAYER_MAX_UNITS SDK_SUBPIC_MAX_UNITS
-#define SDK_MEDIA_LAYER_FRAGMENT_MAX 65536U
 
 /* Map-cache block layout. The 2-bit map of a 720x576 display area comes
  * first; the per-row extents follow at SDK_MEDIA_LAYER_ROWS_OFFSET and hold
@@ -108,6 +108,38 @@ uint32_t sdk_media_layer_held_bytes(uint32_t w, uint32_t h);
 #define SDK_MEDIA_LAYER_SHOWN_UNIT 0x01U
 #define SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT 0x02U
 #define SDK_MEDIA_LAYER_SHOWN_NOT_DRAWN 0x04U /* software compositor */
+
+/* ---- reading a snapshot (core 1) --------------------------------------- */
+
+/* The decoded surface of the display state the snapshot selects. Decodes it
+ * into the snapshot's map block unless that unit and state are the ones last
+ * decoded, flushing what it wrote so no dirty line lands on a block core 0
+ * reallocates. Returns NULL when the snapshot names no usable unit or map
+ * block; a unit whose data does not decode gives a surface that draws
+ * nothing. The surface stays valid until the next call with another state. */
+const struct SDKSubpicSurface *sdk_media_layer_surface(
+	const struct SDKMediaLayerSnapshot *snap);
+
+/* The held block as a decoder frame (tightly packed, so the pitches equal the
+ * widths). Returns 0 when the snapshot has no held block of its size. */
+int sdk_media_layer_held_frame(const struct SDKMediaLayerSnapshot *snap,
+	                           struct SDKVideoDecodedFrame *frame);
+
+/* Copies the unblended planes of `frame` into the held block, tightly
+ * packed. Returns 0 when the frame does not have the size the block was
+ * made for or its pitches are shorter than its widths. It does not flush:
+ * the caller flushes the block. */
+int sdk_media_layer_capture(const struct SDKMediaLayerSnapshot *snap,
+	                        const struct SDKVideoDecodedFrame *frame);
+
+/* The SHOWN_* flags for a picture on which the snapshot's unit (and its
+ * highlight, when the snapshot has one) was drawn. */
+uint32_t sdk_media_layer_drawn_flags(const struct SDKMediaLayerSnapshot *snap);
+
+/* The unit start to report with `shown` flags: the snapshot's when a unit
+ * was drawn and its start is known, else SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES. */
+uint64_t sdk_media_layer_shown_pts(const struct SDKMediaLayerSnapshot *snap,
+	                               uint32_t shown);
 
 /* ---- core-0 state ------------------------------------------------------ */
 

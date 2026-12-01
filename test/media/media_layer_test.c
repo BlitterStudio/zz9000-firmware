@@ -470,8 +470,12 @@ static void test_replace(void)
 	}
 	/* The same unit without the replace flag leaves the queue as well. */
 	CHECK(clear(SESSION) == SDK_STATUS_OK);
+	CHECK(send_whole(8000U, 0U, 0U) == SDK_STATUS_OK);
+	make_spu(100U, 0U, 0U, 0);
+	spu[2] = 0xFF;
 	CHECK(send_spu(0U, 100U, 9000U, 0U) == SDK_STATUS_BAD_REQUEST);
-	CHECK(l->n_units == 0U && layer_blocks() == 1U);
+	CHECK(l->n_units == 1U && l->units[0].start == 8000U &&
+	      !l->partial.active && layer_blocks() == 2U);
 }
 
 static void test_fragments(void)

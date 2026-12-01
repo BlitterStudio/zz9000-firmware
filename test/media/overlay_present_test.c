@@ -22,6 +22,31 @@
 #include "sdk_media_layer.h"
 #include "sdk_media_subpicture.h"
 
+/* The compose reads the held block, the map cache and the capture through
+ * the layer's core-1 helpers. Those live in the layer manager, which is
+ * built into this test directly; its card pool is not used here. */
+#include "sdk_media_layer.c"
+
+card_pool_t card_pool;
+
+uint32_t card_pool_alloc(card_pool_t *pool, uint32_t size, uint32_t owner)
+{
+	(void)pool; (void)size; (void)owner;
+	return 0U;
+}
+
+int card_pool_free(card_pool_t *pool, uint32_t addr, uint32_t owner)
+{
+	(void)pool; (void)addr; (void)owner;
+	return 0;
+}
+
+uint32_t card_pool_release_owner(card_pool_t *pool, uint32_t owner)
+{
+	(void)pool; (void)owner;
+	return 0U;
+}
+
 uint8_t stride_div = 1U;
 
 static uint32_t released[8];

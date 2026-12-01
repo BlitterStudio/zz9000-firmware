@@ -1406,7 +1406,7 @@ static void test_layer_leaves_decoder_planes(void)
 }
 
 /* A job with no layer, a layer that has nothing to draw, and a blend whose
- * rows miss the picture all produce the bytes the converter always did. */
+ * rows miss the picture all produce the bytes of a conversion without one. */
 static void test_no_layer_is_unchanged(void)
 {
 	static const uint32_t formats[] = {
@@ -1431,7 +1431,7 @@ static void test_no_layer_is_unchanged(void)
 		size_t total;
 
 		make_layer_fixture(&lf);
-		/* a unit whose area is outside a 20 x 15 output's rows */
+		/* a blend of the unit scaled to the 20 x 15 output */
 		init_blend(&blend, &lf, 20, 15);
 		memset(&none, 0, sizeof(none));
 		sdk_subpic_blend_init(&empty, &none, &lf.state, lf.grey, 0,
@@ -1449,17 +1449,20 @@ static void test_no_layer_is_unchanged(void)
 		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
 		      SDK_STATUS_OK);
 		CHECK(memcmp(a, b, total) == 0);
+		CHECK(!layer.drawn);
 		layer.blend = &empty;
 		memset(b, 0xa5, 32768);
 		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
 		      SDK_STATUS_OK);
 		CHECK(memcmp(a, b, total) == 0);
+		CHECK(!layer.drawn);
 		/* the unit covers part of the picture, so it differs */
 		layer.blend = &blend;
 		memset(b, 0xa5, 32768);
 		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
 		      SDK_STATUS_OK);
 		CHECK(memcmp(a, b, total) != 0);
+		CHECK(layer.drawn);
 		free_frame(&fb);
 	}
 }

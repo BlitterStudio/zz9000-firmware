@@ -107,14 +107,16 @@ struct SDKMediaOutputLayer {
 	 * spends blending rows to `blend_us`; the host tests leave it NULL. */
 	uint32_t (*now_us)(void);
 	uint32_t blend_us; /* out: microseconds spent blending */
+	uint8_t drawn;     /* out: the blend covered at least one row */
 };
 
 /* Scales `frame` to the job's size and converts it into job->dst_addr.
  * `palette` is the host palette (SDK_MEDIA_OUTPUT_PALETTE_BYTES big-endian
  * bytes) when job->flags has PALETTE_HOST, else NULL. `layer` is NULL for no
- * subpicture, which leaves the output exactly as it is without one; with a
- * layer, every row it covers is blended in YCbCr on the scaled rows just
- * before the colour conversion, and the decoder's planes are never written.
+ * subpicture; with a layer, every row it covers is blended in YCbCr on the
+ * scaled rows just before the colour conversion, and the decoder's planes
+ * are never written. `layer->drawn` and `layer->blend_us` report what the
+ * blend did.
  * Returns SDK_STATUS_OK or SDK_STATUS_BAD_REQUEST for a frame it cannot read
  * or a layer prepared for another output size. */
 uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,

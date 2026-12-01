@@ -706,11 +706,13 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 	}
 	if (layer) {
 		layer->blend_us = 0U;
+		layer->drawn = 0U;
 		if (layer->blend) {
 			if (layer->blend->target_w != dw || layer->blend->target_h != dh)
 				return SDK_STATUS_BAD_REQUEST;
-			if (!sdk_subpic_blend_rows(layer->blend, &blend_first,
-			                           &blend_end))
+			layer->drawn = (uint8_t)sdk_subpic_blend_rows(
+				layer->blend, &blend_first, &blend_end);
+			if (!layer->drawn)
 				blend_first = blend_end = 0U;
 		}
 	}
