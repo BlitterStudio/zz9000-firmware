@@ -37,6 +37,8 @@ struct overlay_compose_params {
 	uint8_t variant;        /* enum yuv422_variant */
 	uint8_t key_enabled;
 	uint8_t target_idx;     /* which shadow this composes into */
+	uint8_t layer;          /* SDK_MEDIA_LAYER_SNAP_CAPTURE / _HELD_SOURCE */
+	uint8_t reserved;
 };
 
 /* OP_VIDEO_OVERLAY handler (core 0, Zorro op dispatch). GFXData fields
