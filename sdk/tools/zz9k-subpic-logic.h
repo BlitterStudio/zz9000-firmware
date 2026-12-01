@@ -596,6 +596,17 @@ static inline int zz9k_subpic_fragment(uint32_t total, uint32_t window,
   return 1;
 }
 
+/* The next smaller size to try for the staging buffer when `window` did not
+ * fit: half of it, but never under `minimum`. 0 once `minimum` itself failed. */
+static inline uint32_t zz9k_subpic_smaller_window(uint32_t window,
+                                                  uint32_t minimum)
+{
+  if (window <= minimum) {
+    return 0U;
+  }
+  return window / 2U > minimum ? window / 2U : minimum;
+}
+
 /* ---- scenario units ---------------------------------------------------- */
 
 enum ZZ9KSubpicUnitId {
@@ -891,7 +902,7 @@ static inline const ZZ9KSubpicScenario *zz9k_subpic_scenario(uint32_t id)
       4U, 0, fragments, ZZ9K_SUBPIC_ARRAY(fragments), 0, 0U },
     { "abort",
       "a fragment at the wrong offset drops the partial unit, then the "
-      "unit is sent whole",
+      "unit is sent again from offset 0 in fragments",
       4U, 0, abort_events, ZZ9K_SUBPIC_ARRAY(abort_events), 0, 0U }
   };
 

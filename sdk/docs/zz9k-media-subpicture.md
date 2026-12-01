@@ -302,6 +302,14 @@ free window is sent as several UNIT commands with the same fields and rising
 buffer serves every fragment. A 40 KiB unit through a 16 KiB window goes out at
 offsets 0, 16384 and 32768.
 
+The same buffer can carry palettes and the compressed input of a WRITE, one
+at a time: the host copies each into it from offset 0 just before the command
+that reads it. A WRITE may take only part of what it is offered, and a UNIT or
+CLUT sent in between reuses the buffer, so the host keeps the input the card
+has not taken in its own memory and copies the remaining span again for the
+next WRITE. `zz9k-subpic` works this way, which lets it run on a 16 KiB host
+window that has no room for a separate input buffer.
+
 A fragment that does not continue the unit answers `ZZ9K_STATUS_BAD_REQUEST`.
 The card also drops the unit being received for a fragment longer than 64 KiB,
 one that runs past the unit's size, a fragment whose buffer it cannot read
@@ -524,7 +532,9 @@ overlay paths with a layer, and units built by `zz9k-subpic`'s encoder decoded
 back. `make -C test/sdk_service test` runs the mailbox handler: fragments, the
 queue, BUSY and the cleanup at close. `sdk/tests/media_subpicture_abi_test.c`
 and `sdk/tests/subpic_logic_test.c` cover the request builders, the reply
-decoders and the tool's scenarios.
+decoders and the tool's scenarios. `sdk/tests/subpic_tool_test.c` runs the
+tool's main loop against a mock card with a 16 KiB host window, a WRITE that
+takes part of its input and BUSY answers.
 
 ### Card test with zz9k-subpic
 
@@ -541,10 +551,10 @@ with 0 when every answer was the one the scenario expects. Options:
 | `-S NAME` | Scenario, default `timed`. `-L` lists them. |
 | `-O` | Present on the overlay (a P96 PIP window) instead of a shared buffer. |
 | `-f FORMAT` | Shared-buffer format: `rgb565` (default) or `index8`. |
-| `-s WxH` | Output size, default the size of the stream; the window size with `-O`. |
+| `-s WxH` | Output size, default the size of the stream. With `-O` it is the window size; the PIP source stays the decoded size. |
 | `-R WxH` | Raster of units and highlights, default 720x480, at least 400x300. |
 | `-c N` | Pictures to present, default the scenario's. |
-| `-W BYTES` | Host window for unit fragments, 64 to 65536, default 16384, the Zorro II window. |
+| `-W BYTES` | Cap of the host-window buffer that carries unit fragments, palettes and input, 64 to 65536, default 16384, the Zorro II window. The tool uses less when the pictures leave less room. |
 | `-p PTS` | Raw PTS of the first picture, default read from the stream's first video packet. |
 | `-x` | Skip the checksum. |
 
@@ -559,7 +569,7 @@ The scenarios:
 | `jump` | The input starts over; on each jump the tool sends CLEAR and a menu with all-ones starts. |
 | `loop` | The input starts over under a menu unit that shows again on each pass. |
 | `fragments` | A 40 KiB INDEX8 unit in fragments of the window size. |
-| `abort` | A fragment at the wrong offset drops the partial unit, then the unit is sent in one piece. |
+| `abort` | A fragment at the wrong offset drops the partial unit, then the unit is sent again from offset 0 in fragments. |
 
 1. Check the service: `zz9k-services` lists the video service with 17 opcodes.
 2. `zz9k-subpic test.mpg`: expect pictures marked with the layer, a run checksum
@@ -567,10 +577,18 @@ The scenarios:
 3. Run each scenario. `-S menu` must end with `HELD_COPY` set. `-S jump` must
    print a `timeline jump` line each time the input starts over.
 4. Repeat on the overlay with `-O`, and with `-f index8` on the shared buffer.
-   With `-O` and a `-s` size the plane cannot show, page 7 shows `NOT_DRAWN`.
+   With `-O`, `-s` sets only the window; the PIP source stays the decoded
+   picture. When the plane cannot show the window's size, page 7 shows
+   `NOT_DRAWN`.
 5. Run a scenario twice with the same options and compare the checksums: they
    must match.
-6. Zorro II: `-S fragments -W 16384`.
+6. Zorro II: the pictures and the staging buffer share the 16 KiB host window.
+   The tool allocates the pictures first, then a staging buffer of up to `-W`
+   bytes, halving it until it fits, down to 64 bytes, and prints the size it
+   got. On the shared buffer choose an output size whose slots leave room, for
+   example `-S fragments -s 64x48` (12,288 bytes of pictures, at most 4 KiB
+   left for the buffer). The overlay takes no picture space:
+   `-O -S fragments -W 16384`.
 
 ## Not in this version
 

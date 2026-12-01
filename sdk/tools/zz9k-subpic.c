@@ -81,8 +81,8 @@ typedef struct SubpicOptions {
 static struct {
   ZZ9KContext *ctx;
   uint32_t session;
-  ZZ9KSharedBuffer stage;   /* fragments and palettes go through this */
-  uint32_t window;
+  ZZ9KSharedBuffer stage;   /* fragments, palettes and input go through this */
+  uint32_t window;          /* size of the staging buffer in bytes */
   uint32_t raster_width;
   uint32_t raster_height;
   uint64_t base_pts;
@@ -144,7 +144,7 @@ static void usage(void)
   printf("             a shared buffer\n");
   printf("  -f FORMAT  shared-buffer format: rgb565 (default) or index8\n");
   printf("  -s WxH     output size (default: the size of the stream); the\n");
-  printf("             window size with -O\n");
+  printf("             window size with -O, the stream is scaled to it\n");
   printf("  -R WxH     raster of units and highlights (default %lux%lu,\n",
          (unsigned long)SUBPIC_DEFAULT_RASTER_WIDTH,
          (unsigned long)SUBPIC_DEFAULT_RASTER_HEIGHT);
@@ -152,11 +152,13 @@ static void usage(void)
          (unsigned long)ZZ9K_SUBPIC_RASTER_MIN_WIDTH,
          (unsigned long)ZZ9K_SUBPIC_RASTER_MIN_HEIGHT);
   printf("  -c N       pictures to present (default: the scenario's)\n");
-  printf("  -W BYTES   host window for unit fragments, %lu..%lu "
-         "(default %lu;\n", (unsigned long)SUBPIC_MIN_WINDOW,
+  printf("  -W BYTES   cap of the host-window buffer for unit fragments,\n");
+  printf("             palettes and input, %lu..%lu (default %lu, the Zorro II\n",
+         (unsigned long)SUBPIC_MIN_WINDOW,
          (unsigned long)ZZ9K_SUBPIC_FRAGMENT_MAX,
          (unsigned long)SUBPIC_DEFAULT_WINDOW);
-  printf("             16384 is the Zorro II window)\n");
+  printf("             window); the tool uses less when the pictures leave\n");
+  printf("             less room\n");
   printf("  -p PTS     raw PTS of the first picture (default: read from the\n");
   printf("             stream's first video packet)\n");
   printf("  -x         skip the checksum\n");
@@ -304,13 +306,15 @@ static int parse(int argc, char **argv, SubpicOptions *o)
 /* ---- overlay window ---------------------------------------------------- */
 
 #if ZZ9K_SUBPIC_AMIGA
-/* The overlay shows where a P96 PIP window sits, so the window is opened the
- * way zzplay opens one: a memory-window PIP of YUV 4:2:2 at the picture size,
- * left to the P96 driver to place the overlay. Returns 0 on failure. */
-static int window_open(uint32_t width, uint32_t height)
+/* The decoded picture and the PIP window have independent dimensions.
+ * The card uses the picture size for composition and the window's inner
+ * rectangle for display. Returns 0 on failure. */
+static int window_open(uint32_t source_width, uint32_t source_height,
+                       uint32_t width, uint32_t height)
 {
-  struct TagItem tags[16];
+  struct TagItem tags[20];
   LONG error = 0;
+  LONG outer_width, outer_height;
   unsigned n = 0U;
 
   IntuitionBase = (struct IntuitionBase *)OpenLibrary(
@@ -323,9 +327,9 @@ static int window_open(uint32_t width, uint32_t height)
   tags[n].ti_Tag = P96PIP_SourceFormat;
   tags[n++].ti_Data = RGBFB_YUV422CGX;
   tags[n].ti_Tag = P96PIP_SourceWidth;
-  tags[n++].ti_Data = width;
+  tags[n++].ti_Data = source_width;
   tags[n].ti_Tag = P96PIP_SourceHeight;
-  tags[n++].ti_Data = height;
+  tags[n++].ti_Data = source_height;
   tags[n].ti_Tag = P96PIP_Type;
   tags[n++].ti_Data = P96PIPT_MemoryWindow;
   tags[n].ti_Tag = P96PIP_ErrorCode;
@@ -346,6 +350,14 @@ static int window_open(uint32_t width, uint32_t height)
   tags[n++].ti_Data = TRUE;
   tags[n].ti_Tag = WA_Activate;
   tags[n++].ti_Data = TRUE;
+  tags[n].ti_Tag = WA_MinWidth;
+  tags[n++].ti_Data = 32U;
+  tags[n].ti_Tag = WA_MinHeight;
+  tags[n++].ti_Data = 24U;
+  tags[n].ti_Tag = WA_MaxWidth;
+  tags[n++].ti_Data = (ULONG)~0UL;
+  tags[n].ti_Tag = WA_MaxHeight;
+  tags[n++].ti_Data = (ULONG)~0UL;
   tags[n].ti_Tag = WA_IDCMP;
   tags[n++].ti_Data = IDCMP_CLOSEWINDOW;
   tags[n].ti_Tag = TAG_DONE;
@@ -356,8 +368,20 @@ static int window_open(uint32_t width, uint32_t height)
            (long)error);
     return 0;
   }
-  /* Intuition applies the window's geometry to the overlay a moment later. */
+  /* P96 can open at the source size despite WA_InnerWidth/Height.
+   * ChangeWindowBox takes outer dimensions and applies them asynchronously. */
+  outer_width = (LONG)width + run.pip->BorderLeft + run.pip->BorderRight;
+  outer_height = (LONG)height + run.pip->BorderTop + run.pip->BorderBottom;
+  if (run.pip->Width != outer_width || run.pip->Height != outer_height) {
+    ChangeWindowBox(run.pip, run.pip->LeftEdge, run.pip->TopEdge,
+                    outer_width, outer_height);
+  }
   Delay(25);
+  if (run.pip->Width != outer_width || run.pip->Height != outer_height) {
+    printf("zz9k-subpic: Intuition did not set the requested %lux%lu PIP size\n",
+           (unsigned long)width, (unsigned long)height);
+    return 0;
+  }
   return 1;
 }
 
@@ -394,32 +418,36 @@ static void window_close(void)
 
 typedef struct SubpicFeed {
   FILE *file;
-  ZZ9KSharedBuffer buffer;
-  uint32_t chunk;    /* size of the input buffer */
-  uint32_t offset;   /* bytes of the chunk the card has taken */
-  uint32_t length;   /* bytes in the chunk */
+  uint32_t offset;   /* bytes of the pending input the card has taken */
+  uint32_t length;   /* bytes of pending input */
   uint32_t passes;   /* times the input was started over */
   int loop;          /* start over at the end instead of sending EOF */
   int eof_sent;
   int at_eof;
 } SubpicFeed;
 
-/* Sends the rest of the current chunk, reading the next one when it is
+/* Input the card has not taken yet. It lives in ordinary host RAM, because
+ * the staging buffer is also used by palettes and unit fragments and the
+ * card may take only part of what a WRITE offers. */
+static uint8_t input_bytes[SUBPIC_CHUNK_BYTES];
+
+/* Sends the rest of the pending input, reading the next block when it is
  * used up; at the end of the file sends EOF once, or starts over when the
- * scenario loops the input. Returns a ZZ9K_STATUS_*. */
+ * scenario loops the input. Each call copies the span it offers into the
+ * staging buffer first, so a command sent since the last call, or a WRITE
+ * answered BUSY, cannot leave other bytes there. Returns a ZZ9K_STATUS_*. */
 static int feed_once(SubpicFeed *feed, ZZ9KMediaSessionMainResult *result)
 {
   ZZ9KMediaSessionWriteDesc desc;
   int status;
 
   if (feed->offset >= feed->length && !feed->at_eof) {
-    size_t got = fread((void *)feed->buffer.data, 1U, feed->chunk,
-                       feed->file);
+    size_t got = fread(input_bytes, 1U, sizeof(input_bytes), feed->file);
 
     if (got == 0U && feed->loop) {
       rewind(feed->file);
       feed->passes++;
-      got = fread((void *)feed->buffer.data, 1U, feed->chunk, feed->file);
+      got = fread(input_bytes, 1U, sizeof(input_bytes), feed->file);
     }
     feed->length = (uint32_t)got;
     feed->offset = 0U;
@@ -432,11 +460,17 @@ static int feed_once(SubpicFeed *feed, ZZ9KMediaSessionMainResult *result)
   }
   memset(&desc, 0, sizeof(desc));
   desc.session = run.session;
-  desc.src_handle = feed->buffer.handle;
-  desc.src_offset = feed->offset;
+  desc.src_handle = run.stage.handle;
+  desc.src_offset = 0U;
   desc.src_length = feed->length - feed->offset;
+  if (desc.src_length > run.window) {
+    desc.src_length = run.window;
+  }
   if (desc.src_length == 0U) {
     desc.flags = ZZ9K_MEDIA_SESSION_WRITE_EOF;
+  } else {
+    memcpy((void *)run.stage.data, input_bytes + feed->offset,
+           desc.src_length);
   }
   status = zz9k_media_session_write(run.ctx, &desc, result);
   if (status != ZZ9K_STATUS_OK) {
@@ -625,7 +659,8 @@ static void send_unit(const ZZ9KSubpicEvent *ev)
      * in line, so the card answers BAD_REQUEST and drops the partial. */
     if (count < 3U) {
       printf("zz9k-subpic: the abort scenario needs a unit in at least 3 "
-             "fragments: use -W %lu or less\n",
+             "fragments, the staging buffer holds %lu bytes: use -W %lu "
+             "or less\n", (unsigned long)run.window,
              (unsigned long)(total / 3U));
       run.errors++;
       return;
@@ -973,46 +1008,47 @@ int main(int argc, char **argv)
     goto done;
   }
 
-  /* The staging buffer carries one fragment or palette at a time; the
-   * pictures must be CPU-visible: a plain allocation on Zorro III, a
-   * host-window one on Zorro II. */
-  status = zz9k_alloc_shared(run.ctx, run.window, 16U, ZZ9K_ALLOC_HOST_WINDOW,
-                             &run.stage);
-  if (status != ZZ9K_STATUS_OK || !run.stage.data) {
-    printf("zz9k-subpic: cannot allocate %lu bytes of host window for "
-           "fragments (%s): try a smaller -W\n", (unsigned long)run.window,
-           status != ZZ9K_STATUS_OK ? zz9k_status_name(status)
-                                    : "not host-visible");
-    goto done;
-  }
+  /* The pictures must be CPU-visible: a plain allocation on Zorro III, a
+   * host-window one on Zorro II. They go first so that their space is
+   * reserved before the staging buffer takes what is left. */
   if (!opts.overlay) {
     status = zz9k_alloc_shared(run.ctx, run.plan.buffer_bytes, 16U,
                                ZZ9K_ALLOC_HOST_WINDOW, &run.pictures);
     if (status != ZZ9K_STATUS_OK || !run.pictures.data) {
       printf("zz9k-subpic: cannot allocate %lu bytes of picture buffer "
-             "(%s)\n", (unsigned long)run.plan.buffer_bytes,
+             "(%s): try a smaller -s or -f index8\n",
+             (unsigned long)run.plan.buffer_bytes,
              status != ZZ9K_STATUS_OK ? zz9k_status_name(status)
                                       : "not host-visible");
       goto done;
     }
   }
 
-  /* The input buffer takes what the host window has left: try smaller
-   * chunks until one fits. */
-  feed.chunk = SUBPIC_CHUNK_BYTES;
+  /* One host-window buffer carries every fragment, palette and slice of
+   * compressed input. Each is copied into it just before the command that
+   * reads it, and the card copies it during that call, so the buffer is
+   * reused from offset 0. Start at the -W cap and halve the request if
+   * there is not enough room, down to the 64 bytes of a palette. */
   for (;;) {
-    status = zz9k_alloc_shared(run.ctx, feed.chunk, 16U,
-                               ZZ9K_ALLOC_HOST_WINDOW, &feed.buffer);
-    if (status == ZZ9K_STATUS_OK && feed.buffer.data) {
+    memset(&run.stage, 0, sizeof(run.stage));
+    status = zz9k_alloc_shared(run.ctx, run.window, 16U,
+                               ZZ9K_ALLOC_HOST_WINDOW, &run.stage);
+    if (status == ZZ9K_STATUS_OK && run.stage.data) {
       break;
     }
     if (status == ZZ9K_STATUS_OK) {
-      zz9k_free_shared(run.ctx, feed.buffer.handle);
-      feed.buffer.handle = 0U;
+      printf("zz9k-subpic: the staging buffer is not host-visible\n");
+      goto done;
     }
-    feed.chunk = zz9k_mediaout_smaller_chunk(feed.chunk);
-    if (feed.chunk == 0U) {
-      print_error("input buffer", status);
+    if (status != ZZ9K_STATUS_NO_MEMORY) {
+      print_error("staging buffer", status);
+      goto done;
+    }
+    run.window = zz9k_subpic_smaller_window(run.window, SUBPIC_MIN_WINDOW);
+    if (run.window == 0U) {
+      printf("zz9k-subpic: no room in the host window for the staging "
+             "buffer (%s): try a smaller -s or -f index8\n",
+             zz9k_status_name(status));
       goto done;
     }
   }
@@ -1061,7 +1097,8 @@ int main(int argc, char **argv)
     uint32_t window_height = opts.out.height != 0U ? opts.out.height
                                                    : stream_height;
 
-    if (!window_open(window_width, window_height)) {
+    if (!window_open(stream_width, stream_height, window_width,
+                     window_height)) {
       goto done;
     }
     printf("stream %lux%lu %s -> overlay window %lux%lu\n",
@@ -1076,6 +1113,11 @@ int main(int argc, char **argv)
          (unsigned long)(run.base_pts & 0xffffffffULL),
          (unsigned long)run.frame_ticks, (unsigned long)run.raster_width,
          (unsigned long)run.raster_height, (unsigned long)run.window);
+  if (run.window < opts.window) {
+    printf("-W %lu did not fit the host window: fragments and input go "
+           "through %lu bytes\n", (unsigned long)opts.window,
+           (unsigned long)run.window);
+  }
 
   if (run_steps(scenario->events, scenario->event_count, &next_step, 0U)) {
     goto done;
@@ -1159,9 +1201,6 @@ done:
     }
     if (run.stage.handle != 0U) {
       zz9k_free_shared(run.ctx, run.stage.handle);
-    }
-    if (feed.buffer.handle != 0U) {
-      zz9k_free_shared(run.ctx, feed.buffer.handle);
     }
     zz9k_close(run.ctx);
   }

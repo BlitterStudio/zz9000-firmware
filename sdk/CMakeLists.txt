@@ -523,6 +523,19 @@ target_include_directories(subpic_logic_test
 
 add_test(NAME subpic_logic_test COMMAND subpic_logic_test)
 
+add_executable(subpic_tool_test
+  tests/subpic_tool_test.c
+)
+
+target_include_directories(subpic_tool_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+add_test(NAME subpic_tool_test COMMAND subpic_tool_test)
+
 add_library(zzplay_core STATIC
   tools/zzplay/zzplay-ahiprefs.c
   tools/zzplay/zzplay-audio.c
