@@ -482,6 +482,13 @@ struct SDKModuleStatusPayload {
 #define SDK_OP_MEDIA_SESSION_OUTPUT_CONFIG 0x0b0eU
 #define SDK_VIDEO_OPCODE_COUNT_SHARED_OUTPUT 15U
 
+/* Subpicture layer of a media session, and the command that presents the
+ * held copy of the last picture again. The video service advertises both
+ * with opcode_count >= SDK_VIDEO_OPCODE_COUNT_SUBPICTURE. */
+#define SDK_OP_MEDIA_SESSION_SUBPICTURE 0x0b0fU
+#define SDK_OP_MEDIA_SESSION_REFRESH   0x0b10U
+#define SDK_VIDEO_OPCODE_COUNT_SUBPICTURE 17U
+
 #define SDK_OP_APP_QUERY               0x0c00U
 #define SDK_OP_APP_CLAIM               0x0c01U
 #define SDK_OP_APP_LOAD_BEGIN          0x0c02U
@@ -579,6 +586,14 @@ struct SDKMediaSessionOutputPayload {
 	uint8_t reserved[4];
 };
 
+/* command selects the meaning of the ten argument words; see
+ * SDK_MEDIA_SUBPICTURE_CMD_*. A 64-bit PTS takes two words, hi then lo. */
+struct SDKMediaSessionSubpicturePayload {
+	uint8_t session[4];
+	uint8_t command[4];
+	uint8_t arg[10][4];
+};
+
 struct SDKMediaSessionStatusResultPayload {
 	uint8_t session[4];
 	uint8_t state[4];
@@ -608,6 +623,8 @@ typedef char SDKMediaSessionAudioResultPayload_must_be_48_bytes[
 	(sizeof(struct SDKMediaSessionAudioResultPayload) == 48U) ? 1 : -1];
 typedef char SDKMediaSessionOutputPayload_must_be_48_bytes[
 	(sizeof(struct SDKMediaSessionOutputPayload) == 48U) ? 1 : -1];
+typedef char SDKMediaSessionSubpicturePayload_must_be_48_bytes[
+	(sizeof(struct SDKMediaSessionSubpicturePayload) == 48U) ? 1 : -1];
 typedef char SDKMediaSessionStatusResultPayload_must_be_48_bytes[
 	(sizeof(struct SDKMediaSessionStatusResultPayload) == 48U) ? 1 : -1];
 
@@ -1428,6 +1445,12 @@ static inline void sdk_audio_meter_result_pack(
 /* PRESENT replies of a shared-buffer session. */
 #define SDK_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 (1U << 15)
 #define SDK_MEDIA_SESSION_RESULT_OUTPUT_PENDING (1U << 16)
+/* PRESENT and REFRESH replies of a session that sent a subpicture CONFIG:
+ * a unit or highlight is selected and the output can draw it. */
+#define SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN (1U << 17)
+/* DECODE replies of a session that sent a subpicture CONFIG: the raw PTS of
+ * the decoded picture does not follow on from the previous picture's. */
+#define SDK_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP (1U << 18)
 #define SDK_MEDIA_STATUS_TIMING 0U
 #define SDK_MEDIA_STATUS_AUDIO 1U
 #define SDK_MEDIA_STATUS_COUNTERS 2U
@@ -1463,6 +1486,59 @@ static inline void sdk_audio_meter_result_pack(
 #define SDK_MEDIA_OUTPUT_DITHER_DIFFUSION (1U << 6)
 #define SDK_MEDIA_OUTPUT_PALETTE_HOST (1U << 7)
 #define SDK_MEDIA_OUTPUT_SCALE_NEAREST (1U << 8)
+
+/* Subpicture layer state. value[0] = (units received << 32) | units shown,
+ * value[1] is the raw PTS of the unit on the last picture or all ones,
+ * value[2] = (layer microseconds << 32) | units dropped, value[3] is the
+ * mask of SDK_MEDIA_SUBPICTURE_SUPPORT_* bits the firmware accepts. */
+#define SDK_MEDIA_STATUS_SUBPICTURE 7U
+#define SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED (1U << 0)
+#define SDK_MEDIA_SUBPICTURE_STATUS_SHOWING (1U << 1)
+#define SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT (1U << 2)
+#define SDK_MEDIA_SUBPICTURE_STATUS_HELD_COPY (1U << 3)
+#define SDK_MEDIA_SUBPICTURE_STATUS_NOT_DRAWN (1U << 4)
+#define SDK_MEDIA_SUBPICTURE_STATUS_NOMEM (1U << 5)
+#define SDK_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN (1U << 6)
+
+/* SDKMediaSessionSubpicturePayload.command. */
+#define SDK_MEDIA_SUBPICTURE_CMD_CONFIG 1U
+#define SDK_MEDIA_SUBPICTURE_CMD_CLUT 2U
+#define SDK_MEDIA_SUBPICTURE_CMD_HIGHLIGHT 3U
+#define SDK_MEDIA_SUBPICTURE_CMD_UNIT 4U
+#define SDK_MEDIA_SUBPICTURE_CMD_CLEAR 5U
+
+/* CONFIG source, UNIT format and flags. */
+#define SDK_MEDIA_SUBPICTURE_SOURCE_OFF 0U
+#define SDK_MEDIA_SUBPICTURE_SOURCE_STREAM 1U
+#define SDK_MEDIA_SUBPICTURE_SOURCE_HOST 2U
+#define SDK_MEDIA_SUBPICTURE_FORMAT_DVD_SPU 1U
+#define SDK_MEDIA_SUBPICTURE_FORMAT_INDEX8 2U
+#define SDK_MEDIA_SUBPICTURE_FORCED_ONLY (1U << 0)
+#define SDK_MEDIA_SUBPICTURE_HOLD_LAST (1U << 1)
+#define SDK_MEDIA_SUBPICTURE_FILTER (1U << 2)
+#define SDK_MEDIA_SUBPICTURE_HIGHLIGHT_OFF (1U << 0)
+#define SDK_MEDIA_SUBPICTURE_UNIT_REPLACE (1U << 0)
+
+/* Limits: one UNIT fragment, a whole DVD_SPU unit, an INDEX8 palette. */
+#define SDK_MEDIA_SUBPICTURE_FRAGMENT_MAX 65536U
+#define SDK_MEDIA_SUBPICTURE_SPU_MAX 65536U
+#define SDK_MEDIA_SUBPICTURE_CLUT_ENTRIES 16U
+#define SDK_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES 1024U
+
+/* The "from the next picture" / "until replaced" PTS sentinel and the 33
+ * bits of a stream PTS. */
+#define SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES 0xffffffffffffffffULL
+#define SDK_MEDIA_SUBPICTURE_PTS_MASK 0x1ffffffffULL
+
+/* Bits of the status page's supported mask: sources in bits 0-1, formats in
+ * bits 8-9, CONFIG flags in bits 16-18. */
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_SOURCE_STREAM (1U << 0)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_SOURCE_HOST (1U << 1)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU (1U << 8)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 (1U << 9)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY (1U << 16)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST (1U << 17)
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_FILTER (1U << 18)
 
 /* SDK_MEDIA_STATUS_PRESENTATION flag bits (status result `flags`). */
 #define SDK_MEDIA_PRESENT_CONFIGURED (1U << 0)

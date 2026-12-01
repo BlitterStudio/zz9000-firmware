@@ -443,7 +443,7 @@ static int test_errors_and_reclaim(void)
 	if (sdk_media_session_begin(&begin, &result) != SDK_STATUS_OK)
 		return 2;
 	if (sdk_media_session_status(mock_session,
-	                             SDK_MEDIA_STATUS_OUTPUT + 1U,
+	                             SDK_MEDIA_STATUS_SUBPICTURE + 1U,
 	                             0U, &status) != SDK_STATUS_BAD_REQUEST ||
 	    sdk_media_session_status(mock_session, SDK_MEDIA_STATUS_TIMING,
 	                             1U, &status) != SDK_STATUS_BAD_REQUEST)

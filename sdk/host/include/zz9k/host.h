@@ -240,6 +240,15 @@ static inline int zz9k_video_shared_output_available(
   return video != 0 && video->service_id == ZZ9K_SERVICE_VIDEO &&
          video->opcode_count >= ZZ9K_VIDEO_OPCODE_COUNT_SHARED_OUTPUT;
 }
+/* True when `video` lists the subpicture opcodes: opcode_count of 17 or more
+ * means ZZ9K_OP_MEDIA_SESSION_SUBPICTURE and ZZ9K_OP_MEDIA_SESSION_REFRESH
+ * exist. */
+static inline int zz9k_video_subpicture_available(
+    const ZZ9KServiceInfo *video)
+{
+  return video != 0 && video->service_id == ZZ9K_SERVICE_VIDEO &&
+         video->opcode_count >= ZZ9K_VIDEO_OPCODE_COUNT_SUBPICTURE;
+}
 int zz9k_module_status(ZZ9KContext *ctx, uint32_t index,
                        ZZ9KModuleStatus *status);
 int zz9k_ping(ZZ9KContext *ctx, const uint8_t *payload,
@@ -405,6 +414,32 @@ int zz9k_media_session_audio_unbind(ZZ9KContext *ctx, uint32_t session,
 int zz9k_media_session_close(ZZ9KContext *ctx, uint32_t session,
                              uint32_t flags,
                              ZZ9KMediaSessionMainResult *result);
+/* Subpicture layer commands of a media session (ZZ9K_OP_MEDIA_SESSION_
+ * SUBPICTURE). The first four check the descriptor with
+ * zz9k_media_subpicture_check_* and return ZZ9K_STATUS_BAD_REQUEST without
+ * calling the card when it is malformed. The video service advertises the
+ * opcode with opcode_count >= ZZ9K_VIDEO_OPCODE_COUNT_SUBPICTURE; firmware
+ * without it answers ZZ9K_STATUS_UNSUPPORTED. A unit that arrives with the
+ * queue full answers ZZ9K_STATUS_BUSY. */
+int zz9k_media_session_subpicture_config(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureConfigDesc *desc,
+    ZZ9KMediaSessionMainResult *result);
+int zz9k_media_session_subpicture_clut(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureClutDesc *desc,
+    ZZ9KMediaSessionMainResult *result);
+int zz9k_media_session_subpicture_highlight(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureHighlightDesc *desc,
+    ZZ9KMediaSessionMainResult *result);
+int zz9k_media_session_subpicture_unit(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureUnitDesc *desc,
+    ZZ9KMediaSessionMainResult *result);
+int zz9k_media_session_subpicture_clear(
+    ZZ9KContext *ctx, uint32_t session,
+    ZZ9KMediaSessionMainResult *result);
+/* Presents the held copy of the last picture again with the current layer
+ * (ZZ9K_OP_MEDIA_SESSION_REFRESH). Needs ZZ9K_MEDIA_SUBPICTURE_HOLD_LAST. */
+int zz9k_media_session_refresh(ZZ9KContext *ctx, uint32_t session,
+                               ZZ9KMediaSessionMainResult *result);
 int zz9k_image_session_begin(ZZ9KContext *ctx,
                              const ZZ9KImageSessionBeginDesc *desc,
                              ZZ9KImageSessionResult *result);

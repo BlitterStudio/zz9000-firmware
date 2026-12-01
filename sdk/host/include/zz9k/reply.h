@@ -756,7 +756,9 @@ static inline int zz9k_media_main_opcode_known(uint16_t opcode)
          opcode == ZZ9K_OP_MEDIA_SESSION_PRESENT ||
          opcode == ZZ9K_OP_MEDIA_SESSION_DISCARD ||
          opcode == ZZ9K_OP_MEDIA_SESSION_CLOSE ||
-         opcode == ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG;
+         opcode == ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG ||
+         opcode == ZZ9K_OP_MEDIA_SESSION_SUBPICTURE ||
+         opcode == ZZ9K_OP_MEDIA_SESSION_REFRESH;
 }
 
 static inline uint32_t zz9k_media_session_known_result_flags(void)
@@ -777,7 +779,9 @@ static inline uint32_t zz9k_media_session_known_result_flags(void)
          ZZ9K_MEDIA_SESSION_RESULT_AUDIO_DRAINED |
          ZZ9K_MEDIA_SESSION_RESULT_AUDIO_UNDERRUN |
          ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 |
-         ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_PENDING;
+         ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_PENDING |
+         ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN |
+         ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP;
 }
 
 /* The presentation page reuses the `flags` word for a different namespace
@@ -805,6 +809,15 @@ static inline uint32_t zz9k_media_status_known_flags(uint32_t page)
            ZZ9K_MEDIA_OUTPUT_STATUS_COMPLETE |
            ZZ9K_MEDIA_OUTPUT_STATUS_SLOT1 |
            ZZ9K_MEDIA_OUTPUT_STATUS_PENDING;
+  }
+  if (page == ZZ9K_MEDIA_STATUS_SUBPICTURE) {
+    return ZZ9K_MEDIA_SUBPICTURE_STATUS_CONFIGURED |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_SHOWING |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_HELD_COPY |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_NOT_DRAWN |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_NOMEM |
+           ZZ9K_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN;
   }
   return zz9k_media_session_known_result_flags();
 }
@@ -922,7 +935,7 @@ static inline int zz9k_reply_media_session_status(
   if (result->session == 0U ||
       result->state < ZZ9K_MEDIA_SESSION_STATE_NEED_INPUT ||
       result->state > ZZ9K_MEDIA_SESSION_STATE_ERROR ||
-      result->page > ZZ9K_MEDIA_STATUS_OUTPUT ||
+      result->page > ZZ9K_MEDIA_STATUS_SUBPICTURE ||
       (result->flags & ~zz9k_media_status_known_flags(result->page)) !=
           0U) {
     memset(result, 0, sizeof(*result));

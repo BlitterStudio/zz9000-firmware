@@ -485,6 +485,18 @@ target_include_directories(media_output_abi_test
 
 add_test(NAME media_output_abi_test COMMAND media_output_abi_test)
 
+add_executable(media_subpicture_abi_test
+  tests/media_subpicture_abi_test.c
+)
+
+target_include_directories(media_subpicture_abi_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+)
+
+add_test(NAME media_subpicture_abi_test COMMAND media_subpicture_abi_test)
+
 add_executable(mediaout_logic_test
   tests/mediaout_logic_test.c
 )

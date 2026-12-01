@@ -39,6 +39,29 @@ typedef char media_output_opcode_count_covers_the_opcode[
    ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG - ZZ9K_SERVICE_VIDEO + 1U) ? 1 : -1
 ];
 
+/* Subpicture layer: opcodes, payload and discovery count are one contract
+ * with the firmware (check-abi-mirror.sh compares the names). */
+typedef char subpicture_payload_is_48_bytes[
+  (sizeof(ZZ9KMediaSessionSubpicturePayload) == 48U) ? 1 : -1
+];
+typedef char subpicture_payload_args_start_at_word_2[
+  (offsetof(ZZ9KMediaSessionSubpicturePayload, arg) == 8U) ? 1 : -1
+];
+typedef char subpicture_opcodes_follow_output_config[
+  (ZZ9K_OP_MEDIA_SESSION_SUBPICTURE ==
+       ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG + 1U &&
+   ZZ9K_OP_MEDIA_SESSION_REFRESH ==
+       ZZ9K_OP_MEDIA_SESSION_SUBPICTURE + 1U) ? 1 : -1
+];
+typedef char subpicture_opcode_count_covers_both_opcodes[
+  (ZZ9K_VIDEO_OPCODE_COUNT_SUBPICTURE ==
+   ZZ9K_OP_MEDIA_SESSION_REFRESH - ZZ9K_SERVICE_VIDEO + 1U) ? 1 : -1
+];
+typedef char subpicture_result_flags_are_bits_17_and_18[
+  (ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN == (1U << 17) &&
+   ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP == (1U << 18)) ? 1 : -1
+];
+
 typedef char image_animation_request_payload_is_48_bytes[
   (sizeof(ZZ9KImageAnimationFrameRequestPayload) == 48U) ? 1 : -1
 ];
