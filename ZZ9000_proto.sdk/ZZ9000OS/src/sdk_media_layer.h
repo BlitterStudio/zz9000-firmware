@@ -160,7 +160,6 @@ struct SDKMediaLayer {
 	uint8_t clock_known;      /* the raw PTS of the last presented picture */
 	uint16_t raster_w;        /* the raster coordinates live in */
 	uint16_t raster_h;
-	uint32_t serial;          /* last unit arrival number */
 	uint32_t received;        /* units queued, ever */
 	uint32_t dropped;         /* units replaced or reclaimed before showing, or with CHG_COLCON */
 	uint32_t shown;           /* units that showed on a picture */

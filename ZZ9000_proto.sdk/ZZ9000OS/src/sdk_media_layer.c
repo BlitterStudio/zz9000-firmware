@@ -16,6 +16,12 @@
 
 static struct SDKMediaLayer layer;
 
+/* Arrival number of the last unit queued. It lives outside `layer` so that
+ * no reset ever repeats one: core 1 keys its decoded-map cache on the
+ * serial, and a repeated serial at a reused block address would skip the
+ * decode and draw the old unit's map. */
+static uint32_t unit_serials;
+
 static uint8_t *block_bytes(uint32_t addr)
 {
 	return (uint8_t *)(uintptr_t)addr;
@@ -216,7 +222,9 @@ static uint16_t unit_complete(void)
 		partial_drop();
 		return SDK_STATUS_BAD_REQUEST;
 	}
-	unit.serial = ++layer.serial;
+	unit.serial = ++unit_serials;
+	if (unit.serial == 0U)
+		unit.serial = ++unit_serials;
 	unit.start_kind = p->start_kind;
 	unit.start = p->start;
 	if (p->replace)

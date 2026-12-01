@@ -406,7 +406,8 @@ static void test_reclaim(void)
 	sdk_media_layer_set_clock(1, 1000U + 2048U);
 	CHECK(send_whole(5000U, 0U, 0U) == SDK_STATUS_OK);
 	CHECK(l->n_units == 4U && l->units[0].start == 2000U &&
-	      l->units[3].start == 5000U && l->units[3].serial == 5U);
+	      l->units[3].start == 5000U &&
+	      l->units[3].serial == l->units[2].serial + 1U);
 	CHECK(layer_blocks() == 5U);
 	CHECK(l->received == 5U && l->dropped == 1U);
 	status(SESSION, &flags, v);
@@ -749,6 +750,7 @@ static void test_clear(void)
 {
 	const struct SDKMediaLayer *l = sdk_media_layer_state();
 	uint32_t a[10] = { 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+	uint32_t cleared_serial;
 
 	fresh();
 	CHECK(config_host(SDK_MEDIA_SUBPICTURE_FORCED_ONLY) == SDK_STATUS_OK);
@@ -765,6 +767,7 @@ static void test_clear(void)
 	/* Unused words are zero. */
 	CHECK(sdk_media_layer_clear(SESSION, a) == SDK_STATUS_BAD_REQUEST);
 	CHECK(l->n_units == 2U);
+	cleared_serial = l->units[1].serial;
 
 	CHECK(clear(SESSION) == SDK_STATUS_OK);
 	CHECK(l->n_units == 0U && !l->partial.active && layer_blocks() == 1U);
@@ -775,7 +778,7 @@ static void test_clear(void)
 	CHECK(l->map_addr != 0U);
 	/* The next unit does not reuse a serial. */
 	CHECK(send_whole(1000U, 0U, 0U) == SDK_STATUS_OK);
-	CHECK(l->units[0].serial == 3U);
+	CHECK(l->units[0].serial > cleared_serial);
 }
 
 static void test_clear_reaches_active_highlight(void)
@@ -794,22 +797,27 @@ static void test_lazy_reset(void)
 	const struct SDKMediaLayer *l = sdk_media_layer_state();
 	uint32_t flags;
 	uint64_t v[4];
+	uint32_t first_serial;
 
 	fresh();
 	CHECK(config_host(0U) == SDK_STATUS_OK);
 	CHECK(send_whole(1000U, 0U, 0U) == SDK_STATUS_OK);
 	CHECK(layer_blocks() == 2U);
+	first_serial = l->units[0].serial;
 
 	/* A command for another session: the old one is gone with its memory. */
 	CHECK(clear(SESSION + 1U) == SDK_STATUS_BAD_REQUEST);
 	CHECK(l->session == 0U && l->n_units == 0U && layer_blocks() == 0U);
 
-	/* CONFIG of the new session starts from nothing. */
+	/* CONFIG of the new session starts from nothing, but unit serials keep
+	 * rising: core 1 keys its decoded-map cache on them, and a block address
+	 * can come back for a different unit. */
 	CHECK(config_host(0U) == SDK_STATUS_OK);
 	CHECK(send_whole(1000U, 0U, 0U) == SDK_STATUS_OK);
+	CHECK(l->n_units == 1U && l->units[0].serial > first_serial);
 	CHECK(config(SESSION + 1U, SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U,
 	             (720U << 16) | 576U, 352U, 288U) == SDK_STATUS_OK);
-	CHECK(l->session == SESSION + 1U && l->n_units == 0U && l->serial == 0U &&
+	CHECK(l->session == SESSION + 1U && l->n_units == 0U &&
 	      l->received == 0U && layer_blocks() == 1U);
 	status(SESSION, &flags, v);
 	CHECK(flags == 0U && v[3] == 0U);

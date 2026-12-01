@@ -1144,7 +1144,7 @@ static int test_subpicture_layer(void)
 	       status.value[2] == 0U && status.value[3] == 0U);
 	LCHECK(sdk_media_layer_config(mock_session, config, 320U, 240U) ==
 	       SDK_STATUS_OK);
-	LCHECK(layer_blocks() == 1U && sdk_media_layer_state()->serial == 0U);
+	LCHECK(layer_blocks() == 1U && sdk_media_layer_state()->n_units == 0U);
 	LCHECK(sdk_media_session_close(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	sdk_media_session_close_retired(mock_session);

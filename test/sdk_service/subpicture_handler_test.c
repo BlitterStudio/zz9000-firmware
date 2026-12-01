@@ -593,7 +593,7 @@ static void test_client_release(void)
 	CHECK(flags == 0U && v[0] == 0U && v[1] == 0U && v[2] == 0U && v[3] == 0U);
 	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CLEAR, NULL) == SDK_STATUS_BAD_REQUEST);
 	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) == SDK_STATUS_OK);
-	CHECK(l->n_units == 0U && l->serial == 0U && layer_blocks() == 1U);
+	CHECK(l->n_units == 0U && layer_blocks() == 1U);
 	CHECK(release_client() == SDK_STATUS_OK);
 	CHECK(layer_blocks() == 0U);
 }
