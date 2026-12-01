@@ -71,7 +71,12 @@ Each call returns `ZZ9K_STATUS_OK` or a status:
 | `ZZ9K_STATUS_UNSUPPORTED` | CONFIG with source `STREAM` or the `FILTER` flag |
 | `ZZ9K_STATUS_BAD_HANDLE` | Unknown session, or a buffer handle the card does not know |
 | `ZZ9K_STATUS_NO_MEMORY` | No room for a unit block, on its first fragment |
-| `ZZ9K_STATUS_BUSY` | A timeline or the unit queue is full. Nothing was changed. The reply carries `ZZ9K_MEDIA_SESSION_RESULT_BACKPRESSURE` |
+| `ZZ9K_STATUS_BUSY` | The CLUT or highlight timeline is full, or the unit queue has no slot for a new unit |
+
+When the card returns `ZZ9K_STATUS_BUSY` for SUBPICTURE, the raw mailbox reply
+carries `ZZ9K_MEDIA_SESSION_RESULT_BACKPRESSURE`. The SDK wrappers return that
+status and leave `result` zeroed, as they do for DECODE and WRITE. SDK callers
+should check the return status for BUSY.
 
 The request builders refuse the malformed descriptors they can recognise
 without the card (an inverted rectangle, a PTS with bits above bit 32 set, a
@@ -284,7 +289,7 @@ time as well, so a looping menu keeps its next pass.
 
 A unit may be sent in pieces. The first fragment has `unit_offset` 0. Each
 next fragment has `unit_offset` equal to the bytes already received, and the
-card queues the unit when the last byte arrives. A DVD_SPU unit's size comes
+card tries to queue the unit when the last byte arrives. A DVD_SPU unit's size comes
 from its first word, so the first fragment must hold at least two bytes. An
 INDEX8 unit is complete at `width * height + 1024` bytes.
 
@@ -307,15 +312,23 @@ drop it too. The queue is unchanged in each case.
 
 ## Queue and limits
 
-The layer holds 4 complete units and one being received. The first fragment of
-a unit takes a queue slot. With 4 complete units queued, the card first frees
-the oldest unit that is stopped or superseded. When there is none, the command
-answers `ZZ9K_STATUS_BUSY` with `ZZ9K_MEDIA_SESSION_RESULT_BACKPRESSURE` and the
-unit is not started; the player waits, or sends the unit with the replace flag,
-or sends CLEAR. A replace-flagged unit needs no free slot. A unit whose last
-display state is on and that nothing superseded is never reclaimed, which is
-why an INDEX8 unit has to be replaced or cleared. Units are never reclaimed
-because their stop time passed. They go when space is needed, on replace, on
+The layer holds 4 complete units and one being received. For a new unit without
+the replace flag, the first fragment needs a free queue slot or an existing
+unit the card can reclaim. If neither is available, the card returns
+`ZZ9K_STATUS_BUSY` without starting the new unit. It leaves the queue unchanged
+while receiving the fragments.
+
+After the last fragment parses successfully, the card checks again. If the
+queue is full, it reclaims the oldest stopped or superseded unit to make room.
+If there is no such unit by then, the card returns `ZZ9K_STATUS_BUSY`, drops
+the partial unit, and leaves the queue unchanged. To retry, start again at
+`unit_offset` 0. See [Calls](#calls) for the raw BUSY reply and SDK result.
+
+The player can wait and retry, send the unit with the replace flag, or send
+CLEAR. A replace-flagged unit needs no free slot. A unit whose last display
+state is on and that nothing superseded is never reclaimed, which is why an
+INDEX8 unit has to be replaced or cleared. Passing a unit's stop time does not
+remove it from the queue. The card removes units to make room, on replace, on
 CLEAR and when the layer is switched off.
 
 A unit that cannot get a memory block answers `ZZ9K_STATUS_NO_MEMORY` on its
@@ -421,9 +434,15 @@ CLUT with an all-ones start, then REFRESH. A DECODE of a new picture meanwhile
 stays held for its own PRESENT; REFRESH never touches it.
 
 REFRESH answers `ZZ9K_STATUS_BAD_REQUEST` when `HOLD_LAST` is not set or when no
-copy exists yet. A copy exists once a PRESENT with `HOLD_LAST` set has been
-queued. A failed capture and clearing `HOLD_LAST` remove it, and a PRESENT of a
-different picture size replaces it. Page 7 `HELD_COPY` says a copy exists.
+copy exists yet. The copy becomes available to REFRESH once the card queues a
+PRESENT capture with `HOLD_LAST` set. On the overlay, the card can accept a
+REFRESH while that capture is still pending. It queues the REFRESH compose only
+after the capture succeeds. If the capture fails, the card drops the accepted
+REFRESH without queuing a compose or drawing it. Further REFRESH calls return
+`ZZ9K_STATUS_BAD_REQUEST` until the card queues a new capture.
+
+Clearing `HOLD_LAST` removes the copy, and a PRESENT of a different picture
+size replaces it. Page 7 `HELD_COPY` says a copy exists.
 
 ## Blending
 
