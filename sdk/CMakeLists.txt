@@ -510,6 +510,19 @@ target_include_directories(mediaout_logic_test
 
 add_test(NAME mediaout_logic_test COMMAND mediaout_logic_test)
 
+add_executable(subpic_logic_test
+  tests/subpic_logic_test.c
+)
+
+target_include_directories(subpic_logic_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+add_test(NAME subpic_logic_test COMMAND subpic_logic_test)
+
 add_library(zzplay_core STATIC
   tools/zzplay/zzplay-ahiprefs.c
   tools/zzplay/zzplay-audio.c
@@ -1960,6 +1973,17 @@ target_include_directories(zz9k_mediaout
 )
 
 target_link_libraries(zz9k_mediaout PRIVATE zz9k_host)
+
+add_executable(zz9k_subpic
+  tools/zz9k-subpic.c
+)
+
+target_include_directories(zz9k_subpic
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+target_link_libraries(zz9k_subpic PRIVATE zz9k_host)
 
 add_executable(zz9k_scaletest
   tools/zz9k-scaletest.c
