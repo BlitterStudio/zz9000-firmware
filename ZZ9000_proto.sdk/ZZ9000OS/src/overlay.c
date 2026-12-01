@@ -843,10 +843,10 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 	                      &snap->highlight : NULL,
 	                      snap->raster_w, snap->raster_h,
 	                      target_w, target_h);
-	if (sdk_subpic_blend_rows(&blend, &first, &end)) {
-		for (ty = first; ty < end; ty++)
-			sdk_subpic_blend_yuy2_row(&blend, ty, dst + ty * dst_pitch);
-	}
+	if (!sdk_subpic_blend_rows(&blend, &first, &end))
+		return 0U;
+	for (ty = first; ty < end; ty++)
+		sdk_subpic_blend_yuy2_row(&blend, ty, dst + ty * dst_pitch);
 	shown = SDK_MEDIA_LAYER_SHOWN_UNIT;
 	if (snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT)
 		shown |= SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT;

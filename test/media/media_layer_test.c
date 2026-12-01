@@ -744,6 +744,18 @@ static void test_highlight(void)
 	      SDK_STATUS_OK);
 	CHECK(l->highlight.pending[0].start_kind == SDK_SUBPIC_START_NEXT &&
 	      !l->highlight.pending[1].used);
+	/* With no unit the highlight has nothing to recolour: the picture is
+	 * not predicted to show the layer and core 1 gets no highlight. */
+	{
+		struct SDKMediaLayerSnapshot snap;
+
+		memset(&snap, 0, sizeof(snap));
+		CHECK(sdk_media_layer_resolve_present(SESSION, 1, 5000U, 352U,
+		                                      288U, 1) == 0);
+		(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+		CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_VALID) != 0U &&
+		      (snap.flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) == 0U);
+	}
 }
 
 static void test_clear(void)

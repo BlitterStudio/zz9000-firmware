@@ -1660,8 +1660,12 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	out_layer.now_us = sdk_media_profile_now_us;
 	out_layer.blend_us = 0U;
 	if (has_layer && (snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U) {
+		/* Decoding a new display state counts as layer time, as it does
+		 * on the overlay. */
+		uint32_t t0 = sdk_media_profile_now_us();
 		const struct SDKSubpicSurface *surface = output_surface(snap);
 
+		layer_us += sdk_media_profile_now_us() - t0;
 		if (surface) {
 			sdk_subpic_blend_init(
 				&blend, surface, &snap->state, snap->clut,

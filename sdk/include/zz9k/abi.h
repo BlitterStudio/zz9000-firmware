@@ -3374,9 +3374,10 @@ enum ZZ9KMediaSubpictureLimits {
 /* ZZ9K_MEDIA_STATUS_SUBPICTURE `flags` bits. CONFIGURED: a CONFIG with a
  * source is active. SHOWING: the last picture carried the layer (written by
  * the core that blends, so it is authoritative where the reply flag is a
- * prediction). HIGHLIGHT: a highlight is active. HELD_COPY: a HOLD_LAST copy
- * exists. NOT_DRAWN: the output cannot draw the layer (the overlay's software
- * compositor). NOMEM: a held copy or decode cache could not be allocated.
+ * prediction). HIGHLIGHT: the last picture carried a highlight. HELD_COPY:
+ * a HOLD_LAST copy exists. NOT_DRAWN: the output cannot draw the layer (the
+ * overlay's software compositor). NOMEM: a held copy or decode cache could
+ * not be allocated.
  * PTS_UNKNOWN: the card has no raw PTS for the last picture. */
 enum ZZ9KMediaSubpictureStatusFlags {
   ZZ9K_MEDIA_SUBPICTURE_STATUS_CONFIGURED = 1U << 0,

@@ -621,9 +621,10 @@ static int resolve(unsigned kind, int known, uint64_t pts, uint32_t w,
 			s->map_addr = layer.map_addr;
 			s->map_bytes = layer.map_bytes;
 		}
-		/* A highlight recolours DVD pixels; INDEX8 units ignore it. */
-		if (sel->has_highlight &&
-		    (!u || u->format == SDK_SUBPIC_FORMAT_DVD_SPU)) {
+		/* A highlight recolours the pixels of a DVD unit: without one it
+		 * has nothing to draw, and INDEX8 units ignore it. */
+		if (sel->has_highlight && u &&
+		    u->format == SDK_SUBPIC_FORMAT_DVD_SPU) {
 			s->flags |= SDK_MEDIA_LAYER_SNAP_HIGHLIGHT;
 			s->highlight = sel->highlight;
 		}
@@ -640,8 +641,7 @@ static int resolve(unsigned kind, int known, uint64_t pts, uint32_t w,
 		s->flags |= SDK_MEDIA_LAYER_SNAP_HELD_SOURCE;
 		snapshot_held(s);
 	}
-	p->shown = can_draw && (s->flags & (SDK_MEDIA_LAYER_SNAP_UNIT |
-	                                    SDK_MEDIA_LAYER_SNAP_HIGHLIGHT)) != 0U;
+	p->shown = can_draw && (s->flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U;
 	return p->shown;
 }
 
