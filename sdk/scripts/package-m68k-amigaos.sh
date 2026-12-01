@@ -95,6 +95,7 @@ docs/zz9k-library.md:zz9k-library \
 docs/zz9k-zorro2-services.md:zz9k-zorro2-services \
 docs/zz9k-voice.md:zz9k-voice \
 docs/zz9k-media-output.md:zz9k-media-output \
+docs/zz9k-media-subpicture.md:zz9k-media-subpicture \
 docs/zz9k-picture-datatype.md:zz9k-picture-datatype \
 docs/zz9k-sound-datatype.md:zz9k-sound-datatype \
 docs/zzplay.md:ZZPlay \

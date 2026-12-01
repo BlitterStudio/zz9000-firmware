@@ -44,6 +44,11 @@ flushes the caches and points the VDMA at the new buffer. Frames larger than
 1280x720 are packed at half size, and the plane scales them back up. This lets
 a 1080p stream play natively in a 1280x720 window.
 
+A session that sent subpicture commands has its layer blended into the staging
+buffer after the pack, so the plane scans the subtitles and highlights with the
+picture. The ARM compositor does not draw the layer
+(see [zz9k-media-subpicture.md](../sdk/docs/zz9k-media-subpicture.md)).
+
 ## When the native plane is used
 
 The native plane is used when all of these are true:

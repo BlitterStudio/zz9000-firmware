@@ -8,14 +8,20 @@ screen, or hand it to another graphics card. Timing, audio and the decode
 loop are the ones of the media session described in
 [zz9k-library.md](zz9k-library.md#streaming-video-sessions).
 
+Both outputs can also draw DVD subtitles and menu highlights over each
+picture. The commands, the REFRESH call that redraws a still into the next
+slot, and status page 7 are in
+[zz9k-media-subpicture.md](zz9k-media-subpicture.md).
+
 The request came from luvwagn in issue 238. The constants and layouts follow
 the proposal in that issue. Where this document differs, it says so.
 
 ## Discovery
 
 The video service flags word has no free bit. Firmware that has the output
-lists 15 opcodes: `opcode_count >= ZZ9K_VIDEO_OPCODE_COUNT_SHARED_OUTPUT`
-means `ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG` (`0x0b0e`) exists.
+lists at least 15 opcodes (17 with the subpicture layer):
+`opcode_count >= ZZ9K_VIDEO_OPCODE_COUNT_SHARED_OUTPUT` means
+`ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG` (`0x0b0e`) exists.
 `zz9k_video_shared_output_available()` in `zz9k/host.h` tests it.
 
 Firmware without the output answers BEGIN with `output_format = 2` with
@@ -163,17 +169,21 @@ firmware code with a plain scalar reference. In order:
    Nearest: sample `floor((i + 1/2) * src / dst)`. On an axis where
    `src >= 2 * dst` bilinear becomes an exact box average with a 24-bit
    reciprocal.
-3. BT.601 limited range, the constants of the overlay compositor:
+3. With a subpicture layer, the rows the layer covers are blended into the
+   scaled Y, Cb and Cr rows in YCbCr, before the colour conversion. Without a
+   layer this step does nothing and the output is the one the other steps
+   give. See [zz9k-media-subpicture.md](zz9k-media-subpicture.md).
+4. BT.601 limited range, the constants of the overlay compositor:
    `r = (298 (y - 16) + 409 (cr - 128) + 128) >> 8`, `g = (298 (y - 16) -
    100 (cb - 128) - 208 (cr - 128) + 128) >> 8`, `b = (298 (y - 16) + 516
    (cb - 128) + 128) >> 8`, clamped to 0..255.
-4. Each channel is quantised to L levels as
+5. Each channel is quantised to L levels as
    `min(L - 1, floor(v * (L - 1) / 255 + t))`, with `t = (2 * bayer + 1) / 32`
    when `DITHER_ORDERED` is set and `t = 1/2` (plain rounding) when it is not.
    RGB565 uses 32, 64 and 32 levels, RGB555 32 each. The Bayer matrix is
    `0 8 2 10 / 12 4 14 6 / 3 11 1 9 / 15 7 13 5`, indexed by output x and y
    modulo 4. Gray palettes quantise `(77 r + 150 g + 29 b + 128) >> 8`.
-5. With a host palette the dither adds `(2 * bayer - 15) * step / 32` to each
+6. With a host palette the dither adds `(2 * bayer - 15) * step / 32` to each
    channel before the lookup, `step` being 255, 255, 255, 170, 128, 85, 64, 48
    for depths 1 to 8.
 
@@ -199,6 +209,10 @@ give the real figure. The first picture with a 256-colour host palette also pays
 for building its colour table. The conversion tables are static data on core 1:
 about 107 KB of BSS (`sdk_media_output.o`).
 
+A subpicture layer adds the time to blend it, and the time to copy the picture
+when `HOLD_LAST` is set, to `value[2]` of page 6
+([zz9k-media-subpicture.md](zz9k-media-subpicture.md)).
+
 ## Testing
 
 `make -C test/media test` runs the converter against the reference (geometries
@@ -218,7 +232,8 @@ The input buffer is the largest of 16, 8, 4 and 2 KiB the host window still has 
 host palette), `-1` (one slot), `-c N`, `-x` (no checksum), `-w` (window,
 needs cybergraphics).
 
-1. Check the service: `zz9k-services` lists the video service with 15 opcodes.
+1. Check the service: `zz9k-services` lists the video service with at least 15
+   opcodes.
 2. `zz9k-mediaout test.mpg -c 25`: expect `slot 0` and `slot 1` alternating, no
    `note:` line, `average card conversion` of a few ms and `run checksum`.
 3. Repeat for `-f planar -d 8 -o`, `-f planar -d 5 -i`, `-f index8 -d 6 -H`, `-s
