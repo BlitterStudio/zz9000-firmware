@@ -142,6 +142,8 @@ build/media_overlay_source_test: media_overlay_source_test.c \
 # exercises its state machine, so the truncating casts are expected.
 build/overlay_present_test: overlay_present_test.c mock/xil_cache.h \
 	$(FIRMWARE_SRC)/overlay.c $(FIRMWARE_SRC)/overlay.h \
+	$(FIRMWARE_SRC)/sdk_internal_completion.h \
+	$(FIRMWARE_SRC)/sdk_media_layer.c $(FIRMWARE_SRC)/sdk_media_layer.h \
 	$(FIRMWARE_SRC)/sdk_media_subpicture.c \
 	$(FIRMWARE_SRC)/sdk_media_subpicture.h
 	mkdir -p build

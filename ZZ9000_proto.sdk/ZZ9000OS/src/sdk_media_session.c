@@ -536,20 +536,25 @@ void sdk_media_session_present_dropped(uint32_t session)
 	present_released();
 }
 
-uint32_t sdk_media_session_compose_commit(uint32_t session)
+int sdk_media_session_compose_commit(uint32_t session)
 {
 	if (!active_session(session))
-		return 0U;
-	return sdk_media_layer_commit(
+		return -1;
+	/* REFRESH can resolve against a capture that has been queued but has
+	 * not retired. The copy may have been lost before this compose can run. */
+	if (media.refresh_pending && !sdk_media_layer_refresh_ready(session))
+		return -1;
+	return (int)sdk_media_layer_commit(
 		session,
 		media.refresh_pending ? SDK_MEDIA_LAYER_KIND_REFRESH
 		: media.present_pending ? SDK_MEDIA_LAYER_KIND_PRESENT : 0U,
 		&media.layer_snap);
 }
 
-void sdk_media_session_layer_retired(int ok)
+void sdk_media_session_layer_retired(uint32_t session, int ok)
 {
-	sdk_media_layer_retire(ok);
+	if (sdk_media_layer_state()->pins.session == session)
+		sdk_media_layer_retire(ok);
 }
 
 const struct SDKMediaLayerSnapshot *sdk_media_session_layer_snapshot(void)

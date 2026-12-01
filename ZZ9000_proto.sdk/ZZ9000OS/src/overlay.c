@@ -76,6 +76,7 @@ static struct {
 	                                     * reallocates bitmaps across
 	                                     * mode switches) */
 	uint8_t compose_target;
+	uint32_t compose_session;  /* direct session of the queued job, or zero */
 	uint32_t direct_session;
 	uint32_t image_session;     /* last SDK animation presented to the PIP */
 	uint32_t hw_generation;
@@ -177,11 +178,11 @@ void overlay_amiga_reset(struct ZZ_VIDEO_STATE *vs)
 	ov.shadow_div[0] = 0U;
 	ov.shadow_div[1] = 0U;
 	ov.shadow_size = 0;
-	/* The mailbox reinit drops internal completions, so a compose that was
-	 * queued/running never retires. Clear both markers or the first frame after
-	 * reboot would be discarded for a completion that can no longer publish. */
+	/* Mailbox reinit quiesces these jobs and drops their completions. A
+	 * discarded marker or owner from that lifetime cannot be reused. */
 	ov.discard_stale = 0;
 	ov.compose_in_flight = 0;
+	ov.compose_session = 0U;
 	ov.presenting = 0; /* the reset path reprograms the scanout */
 	ov.mode_stale = 0;
 	ov.hw_flip_pending = 0;
@@ -597,6 +598,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	struct overlay_compose_params p;
 	uint8_t target = (ov.front == 0) ? 1 : 0;
 	uint8_t packed_div = 1U;
+	uint32_t session = ov.direct_session;
 
 	p.dst_addr = ov.shadow[target];
 	p.dst_pitch = ov.snap_stride;
@@ -622,8 +624,8 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	p.target_idx = target;
 	p.layer = 0U;
 	p.reserved = 0U;
-	if (ov.direct_session != 0U) {
-		p.src_addr = ov.direct_session;
+	if (session != 0U) {
+		p.src_addr = session;
 		if (ov.hw_active) {
 			struct SDKVideoDecodedFrame frame;
 			int interlaced = 0;
@@ -646,8 +648,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 			p.dst_pitch = overlay_staging_pitch(ov.src_w, ov.src_pitch);
 			p.scr_h = (uint16_t)(ov.src_h / packed_div);
 			if (packed_div != 2U &&
-			    sdk_video_stream_get_direct_frame(ov.direct_session,
-			                                      &frame) &&
+			    sdk_video_stream_get_direct_frame(session, &frame) &&
 			    (frame.picture_flags &
 			     SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE) == 0U &&
 			    ((frame.picture_flags &
@@ -662,13 +663,19 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 		}
 	}
 
-	if (ov.direct_session != 0U) {
+	if (session != 0U) {
+		int layer;
+
 		/* Writes the layer snapshot core 1 reads and says whether this
-		 * compose captures the picture or packs the held copy. A held
-		 * copy keeps no field flags, so it never takes the deinterlace
-		 * pack. */
-		p.layer = (uint8_t)sdk_media_session_compose_commit(
-			ov.direct_session);
+		 * compose captures the picture or packs the held copy. */
+		layer = sdk_media_session_compose_commit(session);
+		if (layer < 0) {
+			ov.compose_request = 0;
+			sdk_media_session_present_dropped(session);
+			return;
+		}
+		p.layer = (uint8_t)layer;
+		/* The held copy has no field flags. */
 		if ((p.layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U &&
 		    p.variant == 0xfcU)
 			p.variant = 0xfeU;
@@ -677,22 +684,27 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	if (sdk_mailbox_enqueue_internal(TASKQ_OP_VIDEO_COMPOSE, &p, sizeof(p))) {
 		ov.compose_request = 0;
 		ov.compose_in_flight = 1;
+		ov.compose_session = session;
 		ov.compose_target = target;
 		ov.shadow_div[target] = packed_div;
-		if (ov.direct_session != 0U)
-			sdk_media_session_present_queued(ov.direct_session);
+		if (session != 0U)
+			sdk_media_session_present_queued(session);
 	}
 }
 
 /* ---- subpicture layer (core 1) ------------------------------------------ */
 
-/* The snapshot of the job being run, or NULL when the session has no layer. */
-static const struct SDKMediaLayerSnapshot *overlay_layer_snapshot(void)
+/* A CLOSE can run ahead of a window recompose. The job must not read the
+ * layer of a session that already closed, or of its successor. */
+static const struct SDKMediaLayerSnapshot *overlay_layer_snapshot(uint32_t session)
 {
 	const struct SDKMediaLayerSnapshot *snap =
 		sdk_media_session_layer_snapshot();
 
-	return (snap && (snap->flags & SDK_MEDIA_LAYER_SNAP_VALID)) ? snap : NULL;
+	if ((snap->flags & SDK_MEDIA_LAYER_SNAP_VALID) == 0U ||
+	    sdk_media_session_core1(session) < 0)
+		return NULL;
+	return snap;
 }
 
 /* The picture this compose packs: the held copy when the job says so, else
@@ -702,7 +714,9 @@ static int overlay_compose_frame(const struct overlay_compose_params *p,
 	                             const struct SDKMediaLayerSnapshot *snap,
 	                             struct SDKVideoDecodedFrame *frame)
 {
-	if (snap && (p->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U)
+	if (p->layer != 0U && !snap)
+		return 0;
+	if ((p->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U)
 		return sdk_media_layer_held_frame(snap, frame) &&
 		       frame->width == p->src_w && frame->height == p->src_h;
 	return sdk_video_stream_get_direct_frame(p->src_addr, frame) &&
@@ -769,7 +783,7 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 		uint32_t layer_start;
 		int packed;
 
-		snap = overlay_layer_snapshot();
+		snap = overlay_layer_snapshot(p->src_addr);
 		if (!overlay_compose_frame(p, snap, &frame))
 			return SDK_STATUS_BAD_REQUEST;
 		if (snap && (p->layer & SDK_MEDIA_LAYER_SNAP_CAPTURE) != 0U) {
@@ -817,7 +831,7 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 		struct SDKVideoDecodedFrame frame;
 		uint32_t layer_start;
 
-		snap = overlay_layer_snapshot();
+		snap = overlay_layer_snapshot(p->src_addr);
 		if (overlay_compose_frame(p, snap, &frame)) {
 			if (snap && (p->layer & SDK_MEDIA_LAYER_SNAP_CAPTURE) != 0U) {
 				layer_start = sdk_media_profile_now_us();
@@ -834,6 +848,8 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 				p->dst_x, p->dst_y, p->dst_w, p->dst_h,
 				p->key_native, p->key_enabled);
 		} else {
+			if (p->layer != 0U)
+				return SDK_STATUS_BAD_REQUEST;
 			overlay_composite_frame((uint8_t *)p->dst_addr, p->dst_pitch,
 				(const uint8_t *)p->screen_addr, p->screen_pitch,
 				p->scr_w, p->scr_h, p->color_format, 0, 0, 0, 0, 0,
@@ -871,14 +887,13 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 	return 0; /* SDK_STATUS_OK */
 }
 
-/* Called when the task queue is quiesced and reinitialized outside an
- * Amiga reset (firmware-update path): any queued/running compose was
- * drained or dropped without a deferred completion, so the in-flight
- * marker must be cleared here or no frame would ever compose again.
- * A dropped compose never publishes, so this is the only cleanup. */
+/* Called after the task queue is quiesced and reinitialized outside an
+ * Amiga reset (firmware update). Those jobs no longer retire. Mailbox init
+ * separately resets the layer after the same quiesce. */
 void overlay_scheduler_reset(void)
 {
 	ov.compose_in_flight = 0;
+	ov.compose_session = 0U;
 	ov.discard_stale = 0;
 	overlay_schedule_reset(&ov.schedule);
 	ov.direct_session = 0U;
@@ -1062,6 +1077,9 @@ void overlay_compose_retired(int ok)
 	 * compose_target, which only core 0 writes. Failed/stranded tasks
 	 * retire without publishing (the shadow was never composed). */
 	if (ov.compose_in_flight) {
+		if (ov.compose_session != 0U)
+			sdk_media_session_layer_retired(ov.compose_session, ok);
+		ov.compose_session = 0U;
 		if (ov.discard_stale)
 			ov.discard_stale = 0;
 		else if (ok)

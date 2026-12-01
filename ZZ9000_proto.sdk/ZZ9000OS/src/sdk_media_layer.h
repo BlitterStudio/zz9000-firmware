@@ -176,7 +176,7 @@ struct SDKMediaLayerPending {
 /* Blocks a queued job may still read, and frees waiting for it. These
  * survive CONFIG off, which drops the layer but not a job already queued. */
 struct SDKMediaLayerPins {
-	uint8_t inflight;     /* a job holding `flight` is queued */
+	uint32_t session;     /* owns `flight` while queued, or zero */
 	uint8_t capture;      /* that job writes the held block */
 	uint8_t n_deferred;
 	uint32_t flight[3];   /* unit, map and held block of the snapshot */

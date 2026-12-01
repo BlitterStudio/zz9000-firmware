@@ -404,6 +404,28 @@ static void test_reclaim(void)
 	CHECK(send_whole(5000U, 0U, 0U) == SDK_STATUS_BUSY);
 	/* At the stop time the oldest stopped unit is reclaimed. */
 	sdk_media_layer_set_clock(1, 1000U + 2048U);
+	{
+		uint32_t serial = l->units[0].serial;
+
+		/* Even a reclaimable unit stays until the new one parses. */
+		make_spu(100U, 0U, 0U, 0);
+		spu[2] = 0xFF;
+		CHECK(send_spu(0U, 50U, 5000U, 0U) == SDK_STATUS_OK);
+		CHECK(l->n_units == 4U && l->partial.active && l->dropped == 0U &&
+		      l->units[0].serial == serial && layer_blocks() == 6U);
+		CHECK(send_spu(50U, 50U, 5000U, 0U) == SDK_STATUS_BAD_REQUEST);
+		CHECK(l->n_units == 4U && !l->partial.active && l->dropped == 0U &&
+		      l->units[0].serial == serial && layer_blocks() == 5U);
+
+		/* If the clock jumps back during receipt, no unit can be evicted. */
+		make_spu(100U, 0U, 0U, 0);
+		CHECK(send_spu(0U, 50U, 5000U, 0U) == SDK_STATUS_OK);
+		sdk_media_layer_set_clock(1, 2000U);
+		CHECK(send_spu(50U, 50U, 5000U, 0U) == SDK_STATUS_BUSY);
+		CHECK(l->n_units == 4U && !l->partial.active && l->dropped == 0U &&
+		      l->units[0].serial == serial && layer_blocks() == 5U);
+		sdk_media_layer_set_clock(1, 1000U + 2048U);
+	}
 	CHECK(send_whole(5000U, 0U, 0U) == SDK_STATUS_OK);
 	CHECK(l->n_units == 4U && l->units[0].start == 2000U &&
 	      l->units[3].start == 5000U &&
@@ -954,15 +976,15 @@ static void test_held_block(void)
 	      snap.map_addr == 0U && snap.pts == 500U);
 	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) ==
 	      SDK_MEDIA_LAYER_SNAP_CAPTURE);
-	CHECK(!l->held_valid && !l->pins.inflight);
+	CHECK(!l->held_valid && l->pins.session == 0U);
 	sdk_media_layer_enqueued();
 	CHECK(l->held_valid && l->held_pts == 500U && l->held_known &&
-	      l->pins.inflight && !l->pending.valid);
+	      l->pins.session == SESSION && !l->pending.valid);
 	status(SESSION, &flags, v);
 	CHECK((flags & SDK_MEDIA_SUBPICTURE_STATUS_HELD_COPY) != 0U);
 	CHECK(sdk_media_layer_refresh_ready(SESSION));
 	sdk_media_layer_retire(1);
-	CHECK(!l->pins.inflight);
+	CHECK(l->pins.session == 0U);
 
 	/* The picture size changes: the old block goes at once when no job
 	 * reads it, and the new one is not yet a copy. */
@@ -1035,7 +1057,7 @@ static void test_pending_and_pins(void)
 	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 9000U, 16U, 16U, 1) == 1);
 	CHECK(l->pending.valid && !l->pending.committed);
 	sdk_media_layer_enqueued();
-	CHECK(!l->pending.valid && !l->pins.inflight &&
+	CHECK(!l->pending.valid && l->pins.session == 0U &&
 	      l->units[0].start_kind == SDK_SUBPIC_START_NEXT &&
 	      l->clut.pending[0].used);
 
@@ -1071,7 +1093,7 @@ static void test_pending_and_pins(void)
 	      snap.unit_addr == l->unit_addr[0] && snap.pts == 9000U);
 	CHECK(l->pending.kind == SDK_MEDIA_LAYER_KIND_RECOMPOSE);
 	sdk_media_layer_enqueued();
-	CHECK(l->shown == 1U && l->pins.inflight);
+	CHECK(l->shown == 1U && l->pins.session == SESSION);
 	sdk_media_layer_retire(1);
 }
 

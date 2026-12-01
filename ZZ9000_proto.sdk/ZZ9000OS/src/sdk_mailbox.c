@@ -9727,21 +9727,13 @@ static void internal_fw_update_retire_failed(void)
 	fw_update_retire_failed();
 }
 
-static void internal_compose_retired(int ok)
-{
-	overlay_compose_retired(ok);
-	/* Whatever the compose did, ok or not, it no longer reads the layer's
-	 * blocks. */
-	sdk_media_session_layer_retired(ok);
-}
-
 static void internal_ax_refill_done(void)
 {
 	g_audio_playback.refill_pending = 0U;
 }
 
 static const struct sdk_internal_completion_hooks g_internal_completion = {
-	.overlay_compose_retired = internal_compose_retired,
+	.overlay_compose_retired = overlay_compose_retired,
 	.media_output_retired = internal_media_output_retired,
 	.fw_update_retire = internal_fw_update_retire,
 	.fw_update_retire_failed = internal_fw_update_retire_failed,

@@ -1372,7 +1372,7 @@ static int test_raw_pts_and_jump(void)
 	(void)pic_compose();
 	LCHECK(pic_snap()->pts == 7200U &&
 	       (pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_CLOCK) != 0U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	pic_close();
 
 	/* A session that never sent CONFIG never sees the flag. */
@@ -1396,7 +1396,7 @@ static int test_raw_pts_and_jump(void)
 	LCHECK((result.flags & SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN) == 0U);
 	(void)pic_compose();
 	LCHECK((pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_UNIT) == 0U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(pic_unit(ALL_ONES, SDK_MEDIA_SUBPICTURE_UNIT_REPLACE) ==
 	       SDK_STATUS_OK);
 	(void)pic_decode(SDK_VIDEO_MEDIA_NO_PTS);
@@ -1406,7 +1406,7 @@ static int test_raw_pts_and_jump(void)
 	(void)pic_compose();
 	LCHECK((pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U &&
 	       (pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_CLOCK) == 0U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK((page7_flags(NULL) & SDK_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN) != 0U);
 
 	/* A picture with a PTS ends that. A WRITE that raises DISCONTINUITY and
@@ -1426,7 +1426,7 @@ static int test_raw_pts_and_jump(void)
 	LCHECK((result.flags & jump) == 0U);
 	(void)pic_compose();
 	LCHECK(pic_snap()->pts == 5000U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK((pic_decode(8600U) & jump) == 0U);
 	pic_discard();
 	pic_close();
@@ -1471,11 +1471,11 @@ static int test_resolve_and_commit(void)
 	LCHECK(pic_snap()->clut[15].y == 235U);
 	sdk_media_session_present_queued(mock_session);
 	LCHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&
-	       l->units[0].start == 3600U && l->pins.inflight == 1U);
+	       l->units[0].start == 3600U && l->pins.session == mock_session);
 	LCHECK((page7_flags(v) & SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED) != 0U &&
 	       (v[0] & 0xFFFFFFFFU) == 1U);
-	sdk_media_session_layer_retired(1);
-	LCHECK(l->pins.inflight == 0U);
+	sdk_media_session_layer_retired(mock_session, 1);
+	LCHECK(l->pins.session == 0U);
 
 	/* The same unit on the software compositor: selected, but the reply
 	 * does not promise it and it does not count as shown. */
@@ -1486,7 +1486,7 @@ static int test_resolve_and_commit(void)
 	LCHECK((result.flags & SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN) == 0U);
 	LCHECK(pic_compose() == 0U);
 	LCHECK((pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 
 	/* Core 1's report reaches page 7: showing, highlight, the unit's start
 	 * and the layer time. */
@@ -1534,10 +1534,12 @@ static int test_deferred_frees(void)
 		LCHECK(layer_blocks() == 3U);
 		(void)pic_compose();
 		LCHECK(layer_blocks() == 3U);
-		sdk_media_session_layer_retired((int)ok);
+		sdk_media_session_layer_retired(mock_session + 1U, (int)ok);
+		LCHECK(layer_blocks() == 3U);
+		sdk_media_session_layer_retired(mock_session, (int)ok);
 		LCHECK(layer_blocks() == 2U);
 		/* A second retire finds nothing to do. */
-		sdk_media_session_layer_retired((int)ok);
+		sdk_media_session_layer_retired(mock_session, (int)ok);
 		LCHECK(layer_blocks() == 2U);
 		pic_close();
 	}
@@ -1562,7 +1564,7 @@ static int test_deferred_frees(void)
 	LCHECK(!sdk_media_layer_state()->held_valid);
 	LCHECK(sdk_media_session_compose_commit(mock_session) == 0U);
 	sdk_media_session_present_queued(mock_session);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_BAD_REQUEST);
 	/* The frame the dropped PRESENT was for is released: none is held. */
@@ -1581,7 +1583,7 @@ static int test_deferred_frees(void)
 	(void)pic_compose();
 	sdk_media_session_poison_core1();
 	LCHECK(layer_blocks() == 0U);
-	sdk_media_session_layer_retired(0);
+	sdk_media_session_layer_retired(mock_session, 0);
 	LCHECK(layer_blocks() == 0U && sdk_media_layer_state()->session == 0U);
 
 	pic_open();
@@ -1593,7 +1595,7 @@ static int test_deferred_frees(void)
 	(void)pic_compose();
 	sdk_media_session_init();
 	LCHECK(layer_blocks() == 0U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(layer_blocks() == 0U && sdk_media_layer_state()->session == 0U);
 
 	/* CONFIG source off while a compose is in flight: the blocks it reads
@@ -1608,7 +1610,7 @@ static int test_deferred_frees(void)
 	LCHECK(sdk_media_layer_config(mock_session, off, 320U, 240U) ==
 	       SDK_STATUS_OK);
 	LCHECK(layer_blocks() == 2U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(layer_blocks() == 0U);
 	pic_close();
 	return layer_failures;
@@ -1652,17 +1654,16 @@ static int test_refresh(void)
 	       pic_snap()->held_w == 320U && pic_snap()->held_h == 240U);
 	LCHECK(l->held_valid && l->held_pts == 2000U);
 	LCHECK((page7_flags(NULL) & SDK_MEDIA_SUBPICTURE_STATUS_HELD_COPY) != 0U);
-	sdk_media_session_layer_retired(1);
 
-	/* A highlight for the next picture, then REFRESH. The reply says
-	 * shown, the compose reads the held copy with the highlight, and no
-	 * DECODE happened. */
+	/* A highlight for the next picture, then REFRESH before the capture
+	 * retires. The compose reads the held copy after the capture succeeds. */
 	pic_highlight(ALL_ONES);
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	LCHECK((result.flags & SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN) != 0U &&
 	       (result.flags & SDK_MEDIA_SESSION_RESULT_PRESENTED) != 0U);
 	LCHECK(present_calls == 2U && decode_calls == 1U);
+	sdk_media_session_layer_retired(mock_session, 1);
 	/* PRESENT, DISCARD and CLOSE wait for it; so does another REFRESH. */
 	(void)pic_decode(5600U);
 	LCHECK(sdk_media_session_present(mock_session, 0U, &result) ==
@@ -1681,13 +1682,13 @@ static int test_refresh(void)
 	/* The latch was consumed at the held picture's PTS. */
 	LCHECK(l->highlight.active.used && !l->highlight.pending[0].used &&
 	       l->highlight.active.start == 2000U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	/* It never clears a held decoded frame: that one presents next. */
 	LCHECK(sdk_media_session_present(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	LCHECK(pic_compose() == SDK_MEDIA_LAYER_SNAP_CAPTURE &&
 	       pic_snap()->pts == 5600U);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 
 	/* Counters: the refresh has its own, and PRESENT's stay in step. */
 	LCHECK(sdk_media_session_refresh_count() == 1U);
@@ -1701,27 +1702,27 @@ static int test_refresh(void)
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	(void)pic_compose();
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	(void)pic_decode(9200U);
 	LCHECK(sdk_media_session_compose_commit(mock_session) ==
 	       SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
 	LCHECK(pic_snap()->pts == 5600U);
 	sdk_media_session_present_queued(mock_session);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(sdk_media_session_present(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	(void)pic_compose();
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(sdk_media_session_compose_commit(mock_session) == 0U);
 	LCHECK((pic_snap()->flags & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) == 0U &&
 	       pic_snap()->pts == 9200U);
 	sdk_media_session_present_queued(mock_session);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	/* A recompose never consumes a latch. */
 	pic_highlight(ALL_ONES);
 	LCHECK(sdk_media_session_compose_commit(mock_session) == 0U);
 	sdk_media_session_present_queued(mock_session);
-	sdk_media_session_layer_retired(1);
+	sdk_media_session_layer_retired(mock_session, 1);
 	LCHECK(l->highlight.pending[0].used &&
 	       l->highlight.pending[0].start_kind == SDK_SUBPIC_START_NEXT);
 
@@ -1733,16 +1734,22 @@ static int test_refresh(void)
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	(void)pic_compose();
-	sdk_media_session_layer_retired(0);
+	sdk_media_session_layer_retired(mock_session, 0);
 	LCHECK(l->held_valid);
 	(void)pic_decode(12800U);
 	LCHECK(sdk_media_session_present(mock_session, 0U, &result) ==
 	       SDK_STATUS_OK);
 	LCHECK(pic_compose() == SDK_MEDIA_LAYER_SNAP_CAPTURE);
-	sdk_media_session_layer_retired(0);
+	pic_highlight(ALL_ONES);
+	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
+	       SDK_STATUS_OK);
+	sdk_media_session_layer_retired(mock_session, 0);
 	LCHECK(!l->held_valid);
+	LCHECK(sdk_media_session_compose_commit(mock_session) < 0);
+	sdk_media_session_present_dropped(mock_session);
 	LCHECK(sdk_media_session_refresh(mock_session, 0U, &result) ==
 	       SDK_STATUS_BAD_REQUEST);
+	LCHECK(l->highlight.pending[0].start_kind == SDK_SUBPIC_START_NEXT);
 	pic_close();
 	return layer_failures;
 }

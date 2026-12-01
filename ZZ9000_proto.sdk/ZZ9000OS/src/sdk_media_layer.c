@@ -53,7 +53,7 @@ static int block_pinned(uint32_t addr)
 	     addr == layer.pending.snap.map_addr ||
 	     addr == layer.pending.snap.held_addr))
 		return 1;
-	if (layer.pins.inflight) {
+	if (layer.pins.session != 0U) {
 		for (i = 0; i < 3U; i++) {
 			if (addr == layer.pins.flight[i])
 				return 1;
@@ -218,20 +218,11 @@ static void map_ensure(void)
 	layer.map_nomem = layer.map_addr == 0U;
 }
 
-/* A queued unit takes its slot at the first fragment. A full queue gives up
- * its oldest stopped or superseded unit; with none, the host has to wait. */
-static uint16_t unit_reserve_slot(void)
+/* The oldest stopped or superseded unit eligible to leave a full queue. */
+static int unit_victim(void)
 {
-	int victim;
-
-	if (layer.n_units < SDK_MEDIA_LAYER_MAX_UNITS)
-		return SDK_STATUS_OK;
-	victim = sdk_subpic_unit_victim(layer.units, layer.n_units,
-	                                layer.clock_known, layer.clock_pts);
-	if (victim < 0)
-		return SDK_STATUS_BUSY;
-	unit_drop((unsigned)victim);
-	return SDK_STATUS_OK;
+	return sdk_subpic_unit_victim(layer.units, layer.n_units,
+	                              layer.clock_known, layer.clock_pts);
 }
 
 /* The last byte of the partial unit has arrived: parse it and queue it. On
@@ -254,13 +245,24 @@ static uint16_t unit_complete(void)
 		partial_drop();
 		return SDK_STATUS_BAD_REQUEST;
 	}
+	if (p->replace) {
+		units_drop_all();
+	} else if (layer.n_units == SDK_MEDIA_LAYER_MAX_UNITS) {
+		/* Playback can change which unit is reclaimable while a
+		 * fragmented unit is being received. */
+		int victim = unit_victim();
+
+		if (victim < 0) {
+			partial_drop();
+			return SDK_STATUS_BUSY;
+		}
+		unit_drop((unsigned)victim);
+	}
 	unit.serial = ++unit_serials;
 	if (unit.serial == 0U)
 		unit.serial = ++unit_serials;
 	unit.start_kind = p->start_kind;
 	unit.start = p->start;
-	if (p->replace)
-		units_drop_all();
 	layer.units[layer.n_units] = unit;
 	layer.unit_addr[layer.n_units] = p->addr;
 	layer.n_units++;
@@ -271,8 +273,8 @@ static uint16_t unit_complete(void)
 	return SDK_STATUS_OK;
 }
 
-/* Offset 0: validates the unit's description, finds it a slot and a block,
- * and starts receiving. */
+/* Offset 0: validates the description and checks queue space before
+ * allocating the block. The partial unit never evicts a complete unit. */
 static uint16_t unit_first(const uint32_t arg[10], const uint8_t *data)
 {
 	struct SDKMediaLayerPartial p;
@@ -281,7 +283,6 @@ static uint16_t unit_first(const uint32_t arg[10], const uint8_t *data)
 	uint32_t format = arg[3];
 	uint8_t kind;
 	uint64_t pts;
-	uint16_t status;
 
 	if ((arg[9] & ~SDK_MEDIA_SUBPICTURE_UNIT_REPLACE) != 0U ||
 	    length == 0U || length > SDK_MEDIA_SUBPICTURE_FRAGMENT_MAX ||
@@ -318,11 +319,9 @@ static uint16_t unit_first(const uint32_t arg[10], const uint8_t *data)
 	if (length > p.total)
 		return SDK_STATUS_BAD_REQUEST;
 
-	if (!p.replace) {
-		status = unit_reserve_slot();
-		if (status != SDK_STATUS_OK)
-			return status;
-	}
+	if (!p.replace && layer.n_units == SDK_MEDIA_LAYER_MAX_UNITS &&
+	    unit_victim() < 0)
+		return SDK_STATUS_BUSY;
 	map_ensure();
 	p.addr = card_pool_alloc(&card_pool, p.total, SDK_MEDIA_LAYER_OWNER);
 	if (p.addr == 0U)
@@ -889,7 +888,7 @@ void sdk_media_layer_enqueued(void)
 	layer.pins.flight[0] = p->snap.unit_addr;
 	layer.pins.flight[1] = p->snap.map_addr;
 	layer.pins.flight[2] = p->snap.held_addr;
-	layer.pins.inflight = 1U;
+	layer.pins.session = layer.session;
 	layer.pins.capture = (p->snap.flags & SDK_MEDIA_LAYER_SNAP_CAPTURE) != 0U;
 	if (p->kind != SDK_MEDIA_LAYER_KIND_RECOMPOSE) {
 		sdk_subpic_update(layer.units, layer.n_units, &layer.clut,
@@ -917,11 +916,11 @@ void sdk_media_layer_dropped(void)
 
 void sdk_media_layer_retire(int ok)
 {
-	if (layer.pins.inflight) {
+	if (layer.pins.session != 0U) {
 		/* A capture that failed may have left the block half written. */
 		if (!ok && layer.pins.capture)
 			layer.held_valid = 0U;
-		layer.pins.inflight = 0U;
+		layer.pins.session = 0U;
 		layer.pins.capture = 0U;
 		memset(layer.pins.flight, 0, sizeof(layer.pins.flight));
 	}

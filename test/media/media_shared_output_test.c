@@ -771,14 +771,14 @@ static void test_commit_and_deferred_free(void)
 		CHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&
 		      l->units[0].start == 3600U);
 		CHECK(l->clut.active.used && !l->clut.pending[0].used);
-		CHECK(l->pins.inflight == 1U && l->shown == 1U);
+		CHECK(l->pins.session == SESSION && l->shown == 1U);
 
 		CHECK(layer_unit(SDK_MEDIA_SUBPICTURE_UNIT_REPLACE) ==
 		      SDK_STATUS_OK);
 		CHECK(layer_blocks() == 3U);
 		sdk_media_session_output_retired(SESSION, (int)ok, 100U);
 		CHECK(layer_blocks() == 2U);
-		CHECK(l->pins.inflight == 0U);
+		CHECK(l->pins.session == 0U);
 		CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
 		sdk_media_session_close_retired(SESSION);
 		CHECK(layer_blocks() == 0U);
@@ -799,7 +799,7 @@ static void test_refused_enqueue_consumes_nothing(void)
 	enqueue_accept = 0;
 	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_BUSY);
 	CHECK(l->units[0].start_kind == SDK_SUBPIC_START_NEXT);
-	CHECK(l->pins.inflight == 0U && !l->pending.valid && !l->held_valid);
+	CHECK(l->pins.session == 0U && !l->pending.valid && !l->held_valid);
 	enqueue_accept = 1;
 	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
 	CHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&

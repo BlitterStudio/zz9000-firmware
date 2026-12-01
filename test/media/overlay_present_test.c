@@ -21,6 +21,7 @@
 #include "sdk_video_stream.h"
 #include "sdk_media_layer.h"
 #include "sdk_media_subpicture.h"
+#include "sdk_internal_completion.h"
 
 /* The compose reads the held block, the map cache and the capture through
  * the layer's core-1 helpers. Those live in the layer manager, which is
@@ -51,6 +52,7 @@ uint8_t stride_div = 1U;
 
 static uint32_t released[8];
 static unsigned released_count;
+static uint32_t mock_closed_session;
 static unsigned enqueued;
 static uint32_t next_surface = 0x10000000U;
 
@@ -59,7 +61,7 @@ static uint32_t next_surface = 0x10000000U;
 static unsigned dropped_count;
 static unsigned commit_calls;
 static uint32_t commit_session;
-static uint32_t commit_bits;
+static int commit_bits;
 static unsigned seq, commit_seq, enqueue_seq, queued_seq;
 static int enqueue_ok = 1;
 static struct SDKMediaLayerSnapshot mock_snap;
@@ -81,12 +83,28 @@ void sdk_media_session_present_dropped(uint32_t session)
 	dropped_count++;
 }
 
-uint32_t sdk_media_session_compose_commit(uint32_t session)
+int sdk_media_session_compose_commit(uint32_t session)
 {
 	commit_calls++;
 	commit_session = session;
 	commit_seq = ++seq;
 	return commit_bits;
+}
+
+static unsigned retired_count;
+static uint32_t retired_session;
+static int retired_ok;
+
+void sdk_media_session_layer_retired(uint32_t session, int ok)
+{
+	retired_count++;
+	retired_session = session;
+	retired_ok = ok;
+}
+
+int sdk_media_session_core1(uint32_t session)
+{
+	return session != mock_closed_session ? 1 : -1;
 }
 
 const struct SDKMediaLayerSnapshot *sdk_media_session_layer_snapshot(void)
@@ -373,13 +391,23 @@ static void set_overlay_rect(uint16_t src_w, uint16_t src_h,
 }
 
 
+static void complete_compose(uint16_t status)
+{
+	static const struct sdk_internal_completion_hooks hooks = {
+		.overlay_compose_retired = overlay_compose_retired,
+	};
+
+	sdk_internal_completion_dispatch(&hooks, TASKQ_OP_VIDEO_COMPOSE,
+	                                 status, NULL, 0U);
+}
+
 /* One decoded frame through compose, publication and the vblank hand-off
  * to the native overlay. */
 static void present_frame(uint32_t session)
 {
 	check(overlay_video_frame_ready(session) == 1, "frame accepted");
 	overlay_main_poll(&vs);
-	overlay_compose_retired(1);
+	complete_compose(SDK_STATUS_OK);
 	(void)overlay_present_bufpos(&vs);
 	overlay_vblank_cache_flushed();
 	overlay_vblank_rearm();
@@ -818,6 +846,65 @@ static void test_commit_order(void)
 	      "a compose without a media session neither commits nor releases");
 }
 
+static void test_compose_retirement(void)
+{
+	uint32_t normal;
+
+	reset();
+	hw_present = 0;
+	set_overlay(1);
+	overlay_main_poll(&vs);
+	/* A direct frame arriving mid-compose does not make the legacy job
+	 * a media compose. The completion cannot retire a layer snapshot. */
+	check(overlay_video_frame_ready(7U) == 1, "direct frame accepted");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 0U, "legacy completion leaves the layer alone");
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == 2U && released_count == 1U,
+	      "the direct compose queues after legacy retirement");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 1U && retired_session == 7U && retired_ok,
+	      "direct completion retires the layer successfully");
+
+	reset();
+	set_overlay(1);
+	check(overlay_video_frame_ready(9U) == 1, "direct frame accepted");
+	overlay_main_poll(&vs);
+	check(enqueued == 1U && released_count == 1U, "direct compose queued");
+	stop_overlay();
+	check(retired_count == 0U, "closing cannot retire a running compose");
+	complete_compose(SDK_STATUS_BAD_REQUEST);
+	check(retired_count == 1U && retired_session == 9U && !retired_ok,
+	      "the discarded direct compose retires its layer on failure");
+	normal = (uint32_t)(uintptr_t)vs.framebuffer + vs.framebuffer_pan_offset;
+	check(overlay_present_bufpos(&vs) == normal,
+	      "the closed overlay leaves normal scanout selected");
+
+	set_overlay(1);
+	overlay_main_poll(&vs);
+	check(enqueued == 2U, "reopening starts a new legacy compose");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 1U,
+	      "the new legacy compose cannot inherit the old direct owner");
+}
+
+static void test_drop_refresh_without_source(void)
+{
+	reset();
+	hw_present = 0;
+	set_overlay(1);
+	check(overlay_video_frame_ready(7U) == 1, "refresh accepted");
+	/* The session revalidates the held source at commit, after waiting
+	 * for the capture to retire. Here the source was lost. */
+	commit_bits = -1;
+	overlay_main_poll(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == 0U && commit_calls == 1U && released_count == 0U &&
+	      dropped_count == 1U,
+	      "a refresh that lost its source is dropped without enqueue");
+}
+
 /* 0xfe: the unit lands at its raster position in the plain pack. */
 static void test_layer_plain_pack(void)
 {
@@ -919,6 +1006,26 @@ static void test_layer_software_compositor(void)
 	check(run_last_compose() == 0U &&
 	      memcmp(held_blk, plane_mem, mock_snap.held_bytes) == 0,
 	      "the software compositor path captures the decoder picture");
+
+	/* A capture without a source must fail rather than retire as captured. */
+	mock_direct_frame_valid = 0;
+	shown_calls = 0U;
+	check(run_last_compose() == SDK_STATUS_BAD_REQUEST && shown_calls == 0U,
+	      "the software compositor rejects a capture without a frame");
+
+	mock_snap.flags = 0U;
+	last_compose.layer = 0U;
+	check(run_last_compose() == SDK_STATUS_OK,
+	      "without a layer a missing decoder frame still copies the screen");
+
+	/* A recompose running after CLOSE cannot read a different session's
+	 * held copy, even when the singleton snapshot has a held source. */
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	mock_closed_session = last_compose.src_addr;
+	last_compose.layer = SDK_MEDIA_LAYER_SNAP_HELD_SOURCE;
+	check(run_last_compose() == SDK_STATUS_BAD_REQUEST && shown_calls == 0U,
+	      "a closed session cannot run a held-source recompose");
 }
 
 /* Capture copies the unblended picture; a window move recomposes the layer
@@ -1044,6 +1151,9 @@ static void reset(void)
 	vs.card_feature_enabled[CARD_FEATURE_VIDEO_OVERLAY] = 1U;
 	released_count = 0U;
 	dropped_count = 0U;
+	retired_count = 0U;
+	mock_closed_session = 0U;
+	retired_ok = 0;
 	commit_calls = 0U;
 	commit_bits = 0U;
 	shown_calls = 0U;
@@ -1101,6 +1211,8 @@ int main(void)
 	test_interlace_blend_variant();
 	test_downscaled_window_stays_composited();
 	test_commit_order();
+	test_compose_retirement();
+	test_drop_refresh_without_source();
 	test_layer_plain_pack();
 	test_layer_half_pack();
 	test_layer_deinterlace_pack();
