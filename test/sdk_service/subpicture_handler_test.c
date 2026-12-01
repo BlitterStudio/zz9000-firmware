@@ -532,11 +532,31 @@ static void test_handler(void)
 	      SDK_STATUS_BAD_HANDLE);
 	b.handle -= 100U;
 	CHECK(!l->partial.active && layer_blocks() == 2U);
-	/* A fragment over 64 KiB. */
-	CHECK(send_unit(&b, 0U, 16384U, 2000U, 0U, 0U) == SDK_STATUS_OK);
-	CHECK(send_unit(&b, 0U, 65537U, 2000U, 16384U, 0U) ==
-	      SDK_STATUS_BAD_REQUEST);
-	CHECK(!l->partial.active && l->n_units == 1U);
+	/* A fragment over 64 KiB is refused by the layer's own limit: the
+	 * buffer is larger than that, so the mailbox range check passes, and
+	 * the INDEX8 unit is larger than the fragment, so the fragment-over-unit
+	 * check cannot refuse it either. */
+	{
+		struct buffer big = alloc_buffer(131072U);
+		uint32_t i8[10] = { big.handle, 0U, 65537U,
+			                SDK_MEDIA_SUBPICTURE_FORMAT_INDEX8, 0U, 2000U,
+			                0U, (300U << 16) | 300U, 0U, 0U };
+
+		CHECK(big.handle != 0U && big.ptr != NULL);
+		/* the first fragment */
+		CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_UNIT, i8) ==
+		      SDK_STATUS_BAD_REQUEST);
+		CHECK(!l->partial.active && l->n_units == 1U);
+		/* a later fragment ends the unit being received */
+		i8[2] = 16384U;
+		CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_UNIT, i8) == SDK_STATUS_OK);
+		CHECK(l->partial.active);
+		i8[2] = 65537U;
+		i8[8] = 16384U;
+		CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_UNIT, i8) ==
+		      SDK_STATUS_BAD_REQUEST);
+		CHECK(!l->partial.active && l->n_units == 1U);
+	}
 
 	/* Page 7 through the dispatcher. */
 	CHECK(status_page(SDK_MEDIA_STATUS_SUBPICTURE, &flags, v) ==

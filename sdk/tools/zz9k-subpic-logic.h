@@ -23,24 +23,6 @@
   (ZZ9K_SUBPIC_PIXELS_MAX + (uint32_t)ZZ9K_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES)
 #define ZZ9K_SUBPIC_FRAGMENT_MAX ((uint32_t)ZZ9K_MEDIA_SUBPICTURE_FRAGMENT_MAX)
 
-/* ---- checksum --------------------------------------------------------- */
-
-#define ZZ9K_SUBPIC_FNV_SEED 2166136261UL
-
-/* FNV-1a over bytes. */
-static inline uint32_t zz9k_subpic_fnv1a(uint32_t seed, const uint8_t *data,
-                                         uint32_t length)
-{
-  uint32_t hash = seed;
-  uint32_t i;
-
-  for (i = 0U; i < length; i++) {
-    hash ^= data[i];
-    hash *= 16777619UL;
-  }
-  return hash;
-}
-
 /* ---- stream time ------------------------------------------------------ */
 
 /* A raw PTS plus ticks of the 90 kHz clock, modulo 2^33. */
@@ -170,10 +152,7 @@ static inline void zz9k_subpic_clut_bytes(const uint32_t words[16],
   uint32_t i;
 
   for (i = 0U; i < 16U; i++) {
-    out[i * 4U] = (uint8_t)(words[i] >> 24);
-    out[i * 4U + 1U] = (uint8_t)(words[i] >> 16);
-    out[i * 4U + 2U] = (uint8_t)(words[i] >> 8);
-    out[i * 4U + 3U] = (uint8_t)words[i];
+    zz9k_put_be32(out + i * 4U, words[i]);
   }
 }
 
@@ -363,6 +342,36 @@ typedef struct ZZ9KSubpicUnitSpec {
 #define ZZ9K_SUBPIC_MENU_BUTTONS 3U
 #define ZZ9K_SUBPIC_BUTTON_WIDTH 100U
 #define ZZ9K_SUBPIC_BUTTON_HEIGHT 60U
+#define ZZ9K_SUBPIC_BUTTON_X0 20U
+#define ZZ9K_SUBPIC_BUTTON_Y0 30U
+#define ZZ9K_SUBPIC_BUTTON_PITCH (ZZ9K_SUBPIC_BUTTON_WIDTH + 20U)
+
+/* Pixel value 0..3 at (x, y) of the menu pattern: a one-value frame around
+ * each button, a bar of value 2 across its middle, the inside empty. */
+static inline uint32_t zz9k_subpic_menu_pixel(uint32_t x, uint32_t y)
+{
+  uint32_t b;
+
+  for (b = 0U; b < ZZ9K_SUBPIC_MENU_BUTTONS; b++) {
+    uint32_t bx = ZZ9K_SUBPIC_BUTTON_X0 + b * ZZ9K_SUBPIC_BUTTON_PITCH;
+    uint32_t by = ZZ9K_SUBPIC_BUTTON_Y0;
+
+    if (x < bx || x >= bx + ZZ9K_SUBPIC_BUTTON_WIDTH || y < by ||
+        y >= by + ZZ9K_SUBPIC_BUTTON_HEIGHT) {
+      continue;
+    }
+    if (x < bx + 2U || x >= bx + ZZ9K_SUBPIC_BUTTON_WIDTH - 2U ||
+        y < by + 2U || y >= by + ZZ9K_SUBPIC_BUTTON_HEIGHT - 2U) {
+      return 1U;
+    }
+    if (y >= by + 28U && y < by + 32U && x >= bx + 10U &&
+        x < bx + ZZ9K_SUBPIC_BUTTON_WIDTH - 10U) {
+      return 2U;
+    }
+    return 0U;
+  }
+  return 0U;
+}
 
 /* Fills width x height pixel values 0..3 for a pattern. */
 static inline void zz9k_subpic_pattern_2bit(uint32_t pattern, uint32_t width,
@@ -378,31 +387,12 @@ static inline void zz9k_subpic_pattern_2bit(uint32_t pattern, uint32_t width,
       if (pattern == ZZ9K_SUBPIC_PATTERN_MARK) {
         v = ((x + y) / 4U) % 2U != 0U ? 3U : 1U;
       } else if (pattern == ZZ9K_SUBPIC_PATTERN_MENU) {
-        uint32_t b;
-
-        for (b = 0U; b < ZZ9K_SUBPIC_MENU_BUTTONS; b++) {
-          uint32_t bx = 20U + b * 120U;
-          uint32_t by = 30U;
-
-          if (x < bx || x >= bx + ZZ9K_SUBPIC_BUTTON_WIDTH || y < by ||
-              y >= by + ZZ9K_SUBPIC_BUTTON_HEIGHT) {
-            continue;
-          }
-          if (x < bx + 2U || x >= bx + ZZ9K_SUBPIC_BUTTON_WIDTH - 2U ||
-              y < by + 2U || y >= by + ZZ9K_SUBPIC_BUTTON_HEIGHT - 2U) {
-            v = 1U;
-          } else if (y >= by + 28U && y < by + 32U && x >= bx + 10U &&
-                     x < bx + ZZ9K_SUBPIC_BUTTON_WIDTH - 10U) {
-            v = 2U;
-          }
-        }
-      } else {
-        if (x < 2U || y < 2U || x + 2U >= width || y + 2U >= height) {
-          v = 1U;
-        } else if (y >= height / 3U && y < height - height / 3U && x >= 8U &&
-                   x + 8U < width && ((x - 8U) % 16U) < 10U) {
-          v = pattern == ZZ9K_SUBPIC_PATTERN_ALT ? 3U : 2U;
-        }
+        v = zz9k_subpic_menu_pixel(x, y);
+      } else if (x < 2U || y < 2U || x + 2U >= width || y + 2U >= height) {
+        v = 1U;
+      } else if (y >= height / 3U && y < height - height / 3U && x >= 8U &&
+                 x + 8U < width && ((x - 8U) % 16U) < 10U) {
+        v = pattern == ZZ9K_SUBPIC_PATTERN_ALT ? 3U : 2U;
       }
       pixels[(size_t)y * width + x] = (uint8_t)v;
     }
@@ -455,12 +445,6 @@ static inline void zz9k_subpic_index8_palette(uint8_t *bytes)
   }
 }
 
-static inline void zz9k_subpic_put16(uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v >> 8);
-  p[1] = (uint8_t)v;
-}
-
 /* Builds a DVD SPU unit: the size word, the offset of the control sequences,
  * the top and bottom field data, a first control sequence (start display,
  * colours, contrast, display area, field offsets, end) with the delay
@@ -505,12 +489,13 @@ static inline uint32_t zz9k_subpic_spu_build(const ZZ9KSubpicUnitSpec *spec,
   x2 = spec->x + spec->w - 1U;
   y2 = spec->y + spec->h - 1U;
 
-  zz9k_subpic_put16(out, total);
-  zz9k_subpic_put16(out + 2U, seq);
+  zz9k_put_be16(out, (uint16_t)total);
+  zz9k_put_be16(out + 2U, (uint16_t)seq);
   p = out + seq;
-  zz9k_subpic_put16(p, spec->start_delay);
-  zz9k_subpic_put16(p + 2U, spec->stop_delay != 0U
-                                ? seq + ZZ9K_SPU_START_SEQUENCE_BYTES : seq);
+  zz9k_put_be16(p, (uint16_t)spec->start_delay);
+  zz9k_put_be16(p + 2U, (uint16_t)(spec->stop_delay != 0U
+                                       ? seq + ZZ9K_SPU_START_SEQUENCE_BYTES
+                                       : seq));
   p += 4U;
   *p++ = (uint8_t)(spec->forced ? ZZ9K_SPU_FSTA_DSP : ZZ9K_SPU_STA_DSP);
   *p++ = ZZ9K_SPU_SET_COLOR;
@@ -529,13 +514,13 @@ static inline uint32_t zz9k_subpic_spu_build(const ZZ9KSubpicUnitSpec *spec,
   *p++ = (uint8_t)(((spec->y & 15U) << 4) | (y2 >> 8));
   *p++ = (uint8_t)y2;
   *p++ = ZZ9K_SPU_SET_DSPXA;
-  zz9k_subpic_put16(p, 4U);
-  zz9k_subpic_put16(p + 2U, 4U + top);
+  zz9k_put_be16(p, 4U);
+  zz9k_put_be16(p + 2U, (uint16_t)(4U + top));
   p += 4U;
   *p++ = ZZ9K_SPU_CMD_END;
   if (spec->stop_delay != 0U) {
-    zz9k_subpic_put16(p, spec->stop_delay);
-    zz9k_subpic_put16(p + 2U, seq + ZZ9K_SPU_START_SEQUENCE_BYTES);
+    zz9k_put_be16(p, (uint16_t)spec->stop_delay);
+    zz9k_put_be16(p + 2U, (uint16_t)(seq + ZZ9K_SPU_START_SEQUENCE_BYTES));
     p += 4U;
     *p++ = ZZ9K_SPU_STP_DSP;
     *p++ = ZZ9K_SPU_CMD_END;
@@ -579,17 +564,20 @@ static inline uint32_t zz9k_subpic_unit_build(const ZZ9KSubpicUnitSpec *spec,
 
 /* ---- fragments -------------------------------------------------------- */
 
+/* The host window capped at the 64 KiB a UNIT command carries. */
+static inline uint32_t zz9k_subpic_window(uint32_t window)
+{
+  return window > ZZ9K_SUBPIC_FRAGMENT_MAX ? ZZ9K_SUBPIC_FRAGMENT_MAX : window;
+}
+
 /* Fragments of a unit of `total` bytes when the host window holds `window`
- * bytes: none when either is 0, otherwise ceil(total / window) with the
- * window capped at the 64 KiB a UNIT command carries. */
+ * bytes: none when either is 0, otherwise ceil(total / window). */
 static inline uint32_t zz9k_subpic_fragment_count(uint32_t total,
                                                   uint32_t window)
 {
+  window = zz9k_subpic_window(window);
   if (total == 0U || window == 0U) {
     return 0U;
-  }
-  if (window > ZZ9K_SUBPIC_FRAGMENT_MAX) {
-    window = ZZ9K_SUBPIC_FRAGMENT_MAX;
   }
   return (total + window - 1U) / window;
 }
@@ -599,11 +587,9 @@ static inline int zz9k_subpic_fragment(uint32_t total, uint32_t window,
                                        uint32_t index, uint32_t *offset,
                                        uint32_t *length)
 {
+  window = zz9k_subpic_window(window);
   if (index >= zz9k_subpic_fragment_count(total, window)) {
     return 0;
-  }
-  if (window > ZZ9K_SUBPIC_FRAGMENT_MAX) {
-    window = ZZ9K_SUBPIC_FRAGMENT_MAX;
   }
   *offset = index * window;
   *length = total - *offset < window ? total - *offset : window;
@@ -720,9 +706,10 @@ static inline void zz9k_subpic_button_rect(uint32_t raster_w,
   uint32_t menu_x = (raster_w - ZZ9K_SUBPIC_MENU_WIDTH) / 2U;
   uint32_t menu_y = (raster_h - ZZ9K_SUBPIC_MENU_HEIGHT) / 2U;
 
-  *x_start = menu_x + 20U + button * 120U;
+  *x_start = menu_x + ZZ9K_SUBPIC_BUTTON_X0 +
+             button * ZZ9K_SUBPIC_BUTTON_PITCH;
   *x_end = *x_start + ZZ9K_SUBPIC_BUTTON_WIDTH - 1U;
-  *y_start = menu_y + 30U;
+  *y_start = menu_y + ZZ9K_SUBPIC_BUTTON_Y0;
   *y_end = *y_start + ZZ9K_SUBPIC_BUTTON_HEIGHT - 1U;
 }
 

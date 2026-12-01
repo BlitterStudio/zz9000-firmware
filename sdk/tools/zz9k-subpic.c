@@ -651,8 +651,8 @@ static void send_unit(const ZZ9KSubpicEvent *ev)
           spec.format == ZZ9K_MEDIA_SUBPICTURE_FORMAT_INDEX8 ? "INDEX8"
                                                               : "DVD_SPU",
           (unsigned long)total, (unsigned long)count,
-          (unsigned long)zz9k_subpic_fnv1a(ZZ9K_SUBPIC_FNV_SEED, unit_bytes,
-                                           total),
+          (unsigned long)zz9k_mediaout_checksum(ZZ9K_MEDIAOUT_CHECKSUM_SEED,
+                                                unit_bytes, total),
           start, flags != 0U ? " replace" : "");
   if (status != ZZ9K_STATUS_OK) {
     sprintf(what + strlen(what), " (fragment %lu)", (unsigned long)i);
@@ -1147,19 +1147,9 @@ done:
   window_close();
 #endif
   if (run.ctx && run.session != 0U) {
-    int close_status;
-    uint32_t tries = 0U;
-
-    do {
-      close_status = zz9k_media_session_close(run.ctx, run.session, 0U,
-                                              &result);
-      if (close_status != ZZ9K_STATUS_BUSY) {
-        break;
-      }
-      pause_a_little();
-    } while (++tries < SUBPIC_RETRIES);
-    if (close_status != ZZ9K_STATUS_OK) {
-      print_error("close", close_status);
+    RETRY_BUSY(zz9k_media_session_close(run.ctx, run.session, 0U, &result));
+    if (status != ZZ9K_STATUS_OK) {
+      print_error("close", status);
     }
   }
   if (run.ctx) {

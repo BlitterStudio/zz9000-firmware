@@ -131,7 +131,8 @@ static void test_control_sequences(void)
   CHECK(length != 0U && be16(unit + be16(unit + 2)) == 5U);
 }
 
-/* A unit that does not fit its parts is refused instead of truncated. */
+/* A unit that does not fit its parts is refused instead of truncated, and so
+ * is a bitmap of odd height, which has no whole top and bottom field. */
 static void test_build_limits(void)
 {
   ZZ9KSubpicUnitSpec spec = make_spec(0U, 0);
@@ -279,17 +280,6 @@ static void test_rle(void)
   }
 }
 
-static void test_checksum(void)
-{
-  /* published FNV-1a 32-bit test vectors */
-  CHECK(zz9k_subpic_fnv1a(ZZ9K_SUBPIC_FNV_SEED, (const uint8_t *)"", 0U) ==
-        0x811c9dc5UL);
-  CHECK(zz9k_subpic_fnv1a(ZZ9K_SUBPIC_FNV_SEED, (const uint8_t *)"a", 1U) ==
-        0xe40c292cUL);
-  CHECK(zz9k_subpic_fnv1a(ZZ9K_SUBPIC_FNV_SEED, (const uint8_t *)"foobar",
-                          6U) == 0xbf9cf968UL);
-}
-
 static void test_colours(void)
 {
   uint32_t words[16];
@@ -402,11 +392,15 @@ static void test_scenarios(void)
       }
     }
   }
-  /* only the scenarios that loop the input have a jump protocol */
-  CHECK(zz9k_subpic_scenario(ZZ9K_SUBPIC_SCN_JUMP)->jump_event_count == 4U);
-  CHECK(zz9k_subpic_scenario(ZZ9K_SUBPIC_SCN_JUMP)->jump_events[0].action ==
-        ZZ9K_SUBPIC_ACT_CLEAR);
-  CHECK(zz9k_subpic_scenario(ZZ9K_SUBPIC_SCN_TIMED)->jump_event_count == 0U);
+  /* the jump protocol belongs to the one scenario that loops the input and
+   * restarts its menu on a timeline jump; the plain loop scenario has none */
+  for (id = 0U; id < ZZ9K_SUBPIC_SCN_COUNT; id++) {
+    const ZZ9KSubpicScenario *scn = zz9k_subpic_scenario(id);
+
+    CHECK((scn->jump_event_count != 0U) == (id == ZZ9K_SUBPIC_SCN_JUMP));
+    CHECK(scn->jump_event_count == 0U || scn->loop_input);
+    CHECK((scn->jump_events != 0) == (scn->jump_event_count != 0U));
+  }
   CHECK(zz9k_subpic_scenario_timed(zz9k_subpic_scenario(ZZ9K_SUBPIC_SCN_TIMED)));
   CHECK(!zz9k_subpic_scenario_timed(zz9k_subpic_scenario(ZZ9K_SUBPIC_SCN_MENU)));
   /* a raster below the minimum is refused */
@@ -439,7 +433,6 @@ int main(void)
   test_build_limits();
   test_fragments();
   test_rle();
-  test_checksum();
   test_colours();
   test_stream_time();
   test_scenarios();
