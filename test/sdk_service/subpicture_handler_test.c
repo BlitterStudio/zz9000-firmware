@@ -541,7 +541,8 @@ static void test_handler(void)
 	/* Page 7 through the dispatcher. */
 	CHECK(status_page(SDK_MEDIA_STATUS_SUBPICTURE, &flags, v) ==
 	      SDK_STATUS_OK);
-	CHECK(flags == SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED);
+	CHECK(flags == (SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED |
+	                SDK_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN));
 	CHECK((v[0] >> 32) == l->received && l->received == 6U);
 	CHECK(v[1] == SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES);
 	CHECK(v[3] == (SDK_MEDIA_SUBPICTURE_SUPPORT_SOURCE_HOST |
@@ -597,6 +598,46 @@ static void test_client_release(void)
 	CHECK(layer_blocks() == 0U);
 }
 
+static uint16_t refresh_op(uint32_t session, uint32_t value_lo, uint32_t flags,
+	                       uint16_t payload_len)
+{
+	uint8_t payload[48];
+
+	memset(payload, 0, sizeof(payload));
+	put32(payload, session);
+	put32(payload + 8, value_lo);
+	put32(payload + 12, flags);
+	return call(SDK_OP_MEDIA_SESSION_REFRESH, CLIENT, payload, payload_len);
+}
+
+/* REFRESH (0x0b10) reaches the session through the dispatcher and answers
+ * for the layer's state: no layer, no HOLD_LAST and no capture are all
+ * BAD_REQUEST, and the command payload is checked like PRESENT's. */
+static void test_refresh_dispatch(void)
+{
+	uint32_t config[10] = { SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U, 0U, 0U,
+		                    0U, 0U, 0U, 0U, 0U, 0U };
+
+	open_session();
+	CHECK(refresh_op(MEDIA_SESSION, 0U, 0U, 47U) == SDK_STATUS_BAD_REQUEST);
+	CHECK(refresh_op(MEDIA_SESSION, 1U, 0U, 48U) == SDK_STATUS_BAD_REQUEST);
+	CHECK(refresh_op(MEDIA_SESSION, 0U, 1U, 48U) == SDK_STATUS_BAD_REQUEST);
+	CHECK(refresh_op(0U, 0U, 0U, 48U) == SDK_STATUS_BAD_REQUEST);
+	CHECK(refresh_op(MEDIA_SESSION + 1U, 0U, 0U, 48U) ==
+	      SDK_STATUS_BAD_HANDLE);
+	/* Never configured. */
+	CHECK(refresh_op(MEDIA_SESSION, 0U, 0U, 48U) == SDK_STATUS_BAD_REQUEST);
+	/* Configured without HOLD_LAST. */
+	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) == SDK_STATUS_OK);
+	CHECK(refresh_op(MEDIA_SESSION, 0U, 0U, 48U) == SDK_STATUS_BAD_REQUEST);
+	/* With HOLD_LAST, but nothing was ever presented. */
+	config[2] = SDK_MEDIA_SUBPICTURE_HOLD_LAST;
+	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) == SDK_STATUS_OK);
+	CHECK(refresh_op(MEDIA_SESSION, 0U, 0U, 48U) == SDK_STATUS_BAD_REQUEST);
+	CHECK(release_client() == SDK_STATUS_OK);
+	CHECK(layer_blocks() == 0U);
+}
+
 int main(void)
 {
 	/* The audio-stream table lives at a fixed firmware address; the
@@ -618,6 +659,7 @@ int main(void)
 	sdk_media_session_init();
 	test_handler();
 	test_client_release();
+	test_refresh_dispatch();
 	if (failures != 0) {
 		printf("subpicture_handler_test: %d of %d checks FAILED\n",
 		       failures, checks);

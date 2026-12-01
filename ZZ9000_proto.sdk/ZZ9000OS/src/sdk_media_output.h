@@ -72,8 +72,16 @@ struct SDKMediaOutputJob {
 	uint8_t format;
 	uint8_t depth;
 	uint8_t slot;
-	uint8_t reserved[3];
+	/* What the subpicture layer asks of this job: the
+	 * SDK_MEDIA_LAYER_SNAP_CAPTURE and SDK_MEDIA_LAYER_SNAP_HELD_SOURCE bits
+	 * of the snapshot, copied here so the job is self-contained. */
+	uint8_t layer;
+	uint8_t reserved[2];
 };
+
+/* taskq_enqueue truncates a longer parameter block without a sound. */
+typedef char sdk_media_output_job_size_check[
+	(sizeof(struct SDKMediaOutputJob) <= 48U) ? 1 : -1];
 
 /* Validates a configuration. Returns SDK_STATUS_OK, BAD_REQUEST for a
  * malformed one, or UNSUPPORTED for a format or flag this firmware does not

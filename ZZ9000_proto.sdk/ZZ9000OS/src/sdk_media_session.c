@@ -84,13 +84,41 @@ struct SDKMediaSessionState {
 		uint8_t newest_slot;
 		uint8_t next_slot;
 		uint8_t pending_slot;
+		/* The job in flight shows the held copy again (REFRESH), so it
+		 * does not count as a written PRESENT. */
+		uint8_t pending_refresh;
 	} output;
 	struct SDKMediaSessionMainResult last_close;
+	/* Raw 33-bit PTS of the latest decoded picture, tracked on core 1 at
+	 * DECODE. A picture without a PTS gets the previous one plus its display
+	 * duration. Unknown until a picture brings a PTS. */
+	uint64_t raw_pts;
+	uint32_t raw_remainder;
+	uint8_t raw_known;
+	/* Subpicture layer. `subpic_configured` mirrors the core-0 layer for
+	 * DECODE on core 1; `refresh_pending` is like present_pending for a
+	 * REFRESH, which never touches `held`. */
+	uint8_t subpic_configured;
+	uint8_t refresh_pending;
+	uint32_t refreshed_frames;
+	/* What core 1 drew last (single writer): the SDK_MEDIA_LAYER_SHOWN_*
+	 * flags, the shown unit's raw start (all ones when unknown) and the
+	 * layer's microseconds. */
+	uint64_t shown_pts;
+	uint32_t shown_us;
+	uint8_t shown_flags;
+	/* The snapshot core 1 reads; core 0 writes it only while no job that
+	 * reads it is in flight. */
+	struct SDKMediaLayerSnapshot layer_snap;
 };
 
 #ifdef SDK_MEDIA_HOST_TEST
 static struct SDKMediaSessionState host_media;
 static struct SDKMediaSessionState *const media_state = &host_media;
+/* The card's coherent area is 768 bytes. The host layout equals the card's:
+ * the struct's only pointer sits in what would be padding on the ARM. */
+typedef char media_session_state_host_fit_check[
+	(sizeof(struct SDKMediaSessionState) <= 768U) ? 1 : -1];
 #else
 static struct SDKMediaSessionState *const media_state =
 	(struct SDKMediaSessionState *)SDK_MEDIA_SESSION_ADDRESS;
@@ -263,6 +291,24 @@ static void audio_cursor_snapshot(uint64_t *retired_bytes,
 	*staged_bytes = staged_after;
 }
 
+/* What core 1 reported after it last drew a picture. Core 1 writes the
+ * 64-bit unit time on a 32-bit core, so read it twice until it is stable,
+ * as audio_cursor_snapshot does. */
+static void shown_snapshot(uint64_t *pts, uint32_t *us, uint32_t *flags)
+{
+	volatile const struct SDKMediaSessionState *state = media_state;
+	uint64_t before;
+	uint64_t after;
+
+	do {
+		before = state->shown_pts;
+		after = state->shown_pts;
+	} while (before != after);
+	*pts = after;
+	*us = state->shown_us;
+	*flags = state->shown_flags;
+}
+
 static uint64_t audio_acknowledged(void)
 {
 	return media.audio_retired_bytes > media.audio.pcm_acknowledged
@@ -410,6 +456,7 @@ void sdk_media_session_init(void)
 	memset(&media, 0, sizeof(media));
 	media.video_pts = SDK_MEDIA_NO_PTS;
 	media.pts_origin = SDK_MEDIA_NO_PTS;
+	media.shown_pts = SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES;
 
 #ifndef SDK_MEDIA_HOST_TEST
 	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&media, sizeof(media));
@@ -440,19 +487,76 @@ void sdk_media_session_poison_core1(void)
 	media.state = SDK_MEDIA_SESSION_STATE_ERROR;
 	media.held = 0U;
 	media.present_pending = 0U;
+	media.refresh_pending = 0U;
 	/* A faulted core 1 never retires a queued conversion. */
 	media.output.in_flight = 0U;
 }
 
 void sdk_media_session_present_queued(uint32_t session)
 {
-	if (!active_session(session) || !media.present_pending)
+	if (!active_session(session))
+		return;
+	/* The job is queued: latches are consumed and its blocks are in flight.
+	 * An overlay compose that was released without a job calls
+	 * sdk_media_session_present_dropped instead. */
+	sdk_media_layer_enqueued();
+	media.refresh_pending = 0U;
+	if (!media.present_pending)
 		return;
 	/* The compose now precedes any later decode in the single-producer
 	 * core-1 queue, so the decoder-owned planes may be reused safely. */
 	media.present_pending = 0U;
 	media.held = 0U;
 	media.state = SDK_MEDIA_SESSION_STATE_READY;
+}
+
+void sdk_media_session_present_dropped(uint32_t session)
+{
+	if (!active_session(session))
+		return;
+	/* No job: nothing is consumed and nothing is captured. A decoded frame
+	 * that was being presented is released, as before. */
+	sdk_media_layer_dropped();
+	media.refresh_pending = 0U;
+	if (!media.present_pending)
+		return;
+	media.present_pending = 0U;
+	media.held = 0U;
+	media.state = SDK_MEDIA_SESSION_STATE_READY;
+}
+
+uint32_t sdk_media_session_compose_commit(uint32_t session)
+{
+	if (!active_session(session))
+		return 0U;
+	return sdk_media_layer_commit(
+		session,
+		media.refresh_pending ? SDK_MEDIA_LAYER_KIND_REFRESH
+		: media.present_pending ? SDK_MEDIA_LAYER_KIND_PRESENT : 0U,
+		&media.layer_snap);
+}
+
+void sdk_media_session_layer_retired(int ok)
+{
+	sdk_media_layer_retire(ok);
+}
+
+const struct SDKMediaLayerSnapshot *sdk_media_session_layer_snapshot(void)
+{
+	return &media.layer_snap;
+}
+
+void sdk_media_session_layer_shown(uint32_t flags, uint64_t unit_pts,
+	                               uint32_t layer_us)
+{
+	media.shown_pts = unit_pts;
+	media.shown_us = layer_us;
+	media.shown_flags = (uint8_t)flags;
+}
+
+uint32_t sdk_media_session_refresh_count(void)
+{
+	return media.refreshed_frames;
 }
 
 void sdk_media_session_close_retired(uint32_t session)
@@ -547,6 +651,7 @@ uint16_t sdk_media_session_begin_owned(
 	media.pcm_ring_capacity = begin->pcm_ring_capacity;
 	media.video_pts = SDK_MEDIA_NO_PTS;
 	media.pts_origin = SDK_MEDIA_NO_PTS;
+	media.shown_pts = SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES;
 	media.audio.audio_pts = SDK_MEDIA_NO_PTS;
 	media.audio.current_audio_pts = SDK_MEDIA_NO_PTS;
 	media.audio.first_audio_pts = SDK_MEDIA_NO_PTS;
@@ -608,12 +713,65 @@ uint16_t sdk_media_session_write(
 	return SDK_STATUS_OK;
 }
 
+/* Follows the raw PTS of each decoded picture on a second state beside the
+ * rebased video time: a picture with a PTS takes it, one without gets the
+ * previous raw PTS plus the previous picture's display duration, with the
+ * same arithmetic advance_video_pts uses. The raw time stays unknown until a
+ * picture brings a PTS. Returns SUBPICTURE_PTS_JUMP when a PTS lies more than
+ * one picture duration from that prediction, in a session that sent a
+ * subpicture CONFIG. The flag is judged here, from this picture's own
+ * result: media.oneshot_flags also carries WRITE and audio updates and
+ * rebases only past one second. */
+static uint32_t track_raw_pts(const struct SDKVideoStreamResult *video)
+{
+	uint64_t predicted = 0U;
+	uint64_t duration = 0U;
+	uint32_t remainder = 0U;
+	int have_prediction = 0;
+	uint32_t jump = 0U;
+
+	if (media.raw_known && media.frame_rate_num != 0U &&
+	    media.frame_rate_den != 0U) {
+		uint32_t fields = media.last_display_fields;
+		uint64_t scaled;
+
+		if (fields < 2U)
+			fields = 2U;
+		scaled = UINT64_C(45000) * media.frame_rate_den * fields +
+		         media.raw_remainder;
+		duration = scaled / media.frame_rate_num;
+		remainder = (uint32_t)(scaled % media.frame_rate_num);
+		predicted = (media.raw_pts + duration) & SDK_SUBPIC_PTS_MASK;
+		have_prediction = 1;
+	}
+	if (video->raw_pts != SDK_VIDEO_MEDIA_NO_PTS) {
+		uint64_t pts = video->raw_pts & SDK_SUBPIC_PTS_MASK;
+
+		if (have_prediction && media.subpic_configured) {
+			uint64_t apart = (pts - predicted) & SDK_SUBPIC_PTS_MASK;
+
+			if (apart > SDK_SUBPIC_PTS_MASK / 2U)
+				apart = SDK_SUBPIC_PTS_MASK + 1U - apart;
+			if (apart > duration)
+				jump = SDK_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP;
+		}
+		media.raw_pts = pts;
+		media.raw_remainder = 0U;
+		media.raw_known = 1U;
+	} else if (have_prediction) {
+		media.raw_pts = predicted;
+		media.raw_remainder = remainder;
+	}
+	return jump;
+}
+
 uint16_t sdk_media_session_decode(
 	uint32_t session, uint32_t flags,
 	struct SDKMediaSessionMainResult *result)
 {
 	struct SDKVideoStreamDecode decode;
 	struct SDKVideoStreamResult video_result;
+	uint32_t jump = 0U;
 	uint16_t status;
 
 	if (!result || session == 0U ||
@@ -648,13 +806,93 @@ uint16_t sdk_media_session_decode(
 	if ((video_result.flags & SDK_VIDEO_SESSION_RESULT_FRAME_READY) != 0U) {
 		if (video_result.media_pts == SDK_VIDEO_MEDIA_NO_PTS)
 			advance_video_pts(&video_result);
+		jump = track_raw_pts(&video_result);
 		media.last_display_fields = video_result.display_fields;
 		media.decoded_frames++;
 		media.held = 1U;
 		media.state = SDK_MEDIA_SESSION_STATE_FRAME_HELD;
 	}
 	fill_main(video_result.bytes_written,
-	          mapped_flags(video_result.flags), result);
+	          mapped_flags(video_result.flags) | jump, result);
+	return SDK_STATUS_OK;
+}
+
+static int layer_active(uint32_t session)
+{
+	return sdk_media_layer_state()->session == session;
+}
+
+/* The output's prediction that it can draw the layer. The shared-buffer
+ * converter always can; the overlay only on the native PL plane (the software
+ * compositor, variant 0xff, does not). A SET between the PRESENT and the
+ * compose can still change that, which is why status page 7 reports what
+ * core 1 did. */
+static int output_can_draw(uint32_t session)
+{
+	struct overlay_path_info path;
+
+	if (media.shared)
+		return 1;
+	overlay_path_snapshot(session, &path);
+	return path.active && path.hw_active;
+}
+
+/* Resolves the layer for the picture being presented into the layer's
+ * pending copy and returns the reply flag. Nothing is consumed. */
+static uint32_t resolve_present(uint32_t session)
+{
+	if (!layer_active(session))
+		return 0U;
+	return sdk_media_layer_resolve_present(
+		       session, media.raw_known, media.raw_pts, media.width,
+		       media.height, output_can_draw(session))
+		? SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN : 0U;
+}
+
+/* The same for a REFRESH of the held picture. */
+static uint32_t resolve_refresh(uint32_t session)
+{
+	if (!layer_active(session))
+		return 0U;
+	return sdk_media_layer_resolve_refresh(session,
+	                                       output_can_draw(session))
+		? SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN : 0U;
+}
+
+static void shared_job(struct SDKMediaOutputJob *job, uint32_t slot)
+{
+	memset(job, 0, sizeof(*job));
+	job->session = media.session;
+	job->dst_addr = media.output.slot0_addr +
+		(slot != 0U ? media.output.slot_stride : 0U);
+	job->palette_addr = media.output.palette_addr;
+	job->pitch = media.output.pitch;
+	job->width = media.output.width;
+	job->height = media.output.height;
+	job->flags = media.output.flags;
+	job->format = media.output.format;
+	job->depth = media.output.depth;
+	job->slot = (uint8_t)slot;
+}
+
+/* Queues the conversion job of a shared-buffer picture: commits the layer's
+ * snapshot just before the enqueue, and applies the layer's side effects
+ * only once the job is queued. A refused enqueue leaves the layer as it
+ * was. */
+static uint16_t shared_queue(struct SDKMediaOutputJob *job, uint32_t kind)
+{
+	job->layer = (uint8_t)sdk_media_layer_commit(media.session, kind,
+	                                             &media.layer_snap);
+	if (!sdk_mailbox_enqueue_internal(TASKQ_OP_MEDIA_OUTPUT, job,
+	                                  sizeof(*job))) {
+		sdk_media_layer_dropped();
+		return SDK_STATUS_BUSY;
+	}
+	sdk_media_layer_enqueued();
+	media.output.in_flight = 1U;
+	media.output.pending_slot = job->slot;
+	media.output.next_slot =
+		media.output.slots == 2U ? (uint8_t)(job->slot ^ 1U) : 0U;
 	return SDK_STATUS_OK;
 }
 
@@ -666,31 +904,20 @@ static uint16_t present_shared(struct SDKMediaSessionMainResult *result)
 {
 	struct SDKMediaOutputJob job;
 	uint32_t slot;
+	uint32_t shown;
+	uint16_t status;
 
 	if (!media.output.configured)
 		return SDK_STATUS_BAD_REQUEST;
 	if (media.output.in_flight)
 		return SDK_STATUS_BUSY;
 	slot = media.output.next_slot;
-	memset(&job, 0, sizeof(job));
-	job.session = media.session;
-	job.dst_addr = media.output.slot0_addr +
-		(slot != 0U ? media.output.slot_stride : 0U);
-	job.palette_addr = media.output.palette_addr;
-	job.pitch = media.output.pitch;
-	job.width = media.output.width;
-	job.height = media.output.height;
-	job.flags = media.output.flags;
-	job.format = media.output.format;
-	job.depth = media.output.depth;
-	job.slot = (uint8_t)slot;
-	if (!sdk_mailbox_enqueue_internal(TASKQ_OP_MEDIA_OUTPUT, &job,
-	                                  sizeof(job)))
-		return SDK_STATUS_BUSY;
-	media.output.in_flight = 1U;
-	media.output.pending_slot = (uint8_t)slot;
-	media.output.next_slot =
-		media.output.slots == 2U ? (uint8_t)(slot ^ 1U) : 0U;
+	shared_job(&job, slot);
+	shown = resolve_present(media.session);
+	status = shared_queue(&job, SDK_MEDIA_LAYER_KIND_PRESENT);
+	if (status != SDK_STATUS_OK)
+		return status;
+	media.output.pending_refresh = 0U;
 	media.output.presented++;
 	media.presented_frames++;
 	media.held = 0U;
@@ -698,7 +925,39 @@ static uint16_t present_shared(struct SDKMediaSessionMainResult *result)
 	fill_main(media.output.picture_bytes,
 	          SDK_MEDIA_SESSION_RESULT_PRESENTED |
 	          SDK_MEDIA_SESSION_RESULT_OUTPUT_PENDING |
-	          (slot != 0U ? SDK_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 : 0U),
+	          (slot != 0U ? SDK_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 : 0U) |
+	          shown,
+	          result);
+	return SDK_STATUS_OK;
+}
+
+/* REFRESH of a shared-buffer session: the same job from the held copy. A
+ * decoded but unpresented frame stays held, and the counts a PRESENT keeps
+ * (presented frames, written pictures) do not move. */
+static uint16_t refresh_shared(struct SDKMediaSessionMainResult *result)
+{
+	struct SDKMediaOutputJob job;
+	uint32_t slot;
+	uint32_t shown;
+	uint16_t status;
+
+	if (!media.output.configured)
+		return SDK_STATUS_BAD_REQUEST;
+	if (media.output.in_flight)
+		return SDK_STATUS_BUSY;
+	slot = media.output.next_slot;
+	shared_job(&job, slot);
+	shown = resolve_refresh(media.session);
+	status = shared_queue(&job, SDK_MEDIA_LAYER_KIND_REFRESH);
+	if (status != SDK_STATUS_OK)
+		return status;
+	media.output.pending_refresh = 1U;
+	media.refreshed_frames++;
+	fill_main(media.output.picture_bytes,
+	          SDK_MEDIA_SESSION_RESULT_PRESENTED |
+	          SDK_MEDIA_SESSION_RESULT_OUTPUT_PENDING |
+	          (slot != 0U ? SDK_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 : 0U) |
+	          shown,
 	          result);
 	return SDK_STATUS_OK;
 }
@@ -707,6 +966,8 @@ uint16_t sdk_media_session_present(
 	uint32_t session, uint32_t flags,
 	struct SDKMediaSessionMainResult *result)
 {
+	uint32_t shown;
+
 	if (!result || session == 0U || flags != 0U)
 		return SDK_STATUS_BAD_REQUEST;
 	if (!active_session(session))
@@ -715,7 +976,7 @@ uint16_t sdk_media_session_present(
 		return SDK_STATUS_IO_ERROR;
 	if (!media.held)
 		return SDK_STATUS_BAD_REQUEST;
-	if (media.present_pending)
+	if (media.present_pending || media.refresh_pending)
 		return SDK_STATUS_BUSY;
 	if (media.shared)
 		return present_shared(result);
@@ -731,12 +992,53 @@ uint16_t sdk_media_session_present(
 		if (!ready)
 			return SDK_STATUS_BUSY;
 	}
+	shown = resolve_present(session);
 	/* Keep the frame held until overlay_main_poll has actually enqueued its
 	 * compose. sdk_mailbox_task may drain PRESENT and DECODE/CLOSE from one
 	 * host batch before that poll runs. */
 	media.present_pending = 1U;
 	media.presented_frames++;
-	fill_main(0U, SDK_MEDIA_SESSION_RESULT_PRESENTED, result);
+	fill_main(0U, SDK_MEDIA_SESSION_RESULT_PRESENTED | shown, result);
+	return SDK_STATUS_OK;
+}
+
+uint16_t sdk_media_session_refresh(
+	uint32_t session, uint32_t flags,
+	struct SDKMediaSessionMainResult *result)
+{
+	const struct SDKMediaLayer *layer = sdk_media_layer_state();
+	uint32_t shown;
+
+	if (!result || session == 0U || flags != 0U)
+		return SDK_STATUS_BAD_REQUEST;
+	if (!active_session(session))
+		return SDK_STATUS_BAD_HANDLE;
+	if (media.state == SDK_MEDIA_SESSION_STATE_ERROR)
+		return SDK_STATUS_IO_ERROR;
+	if (layer->session != session || !layer->hold_last)
+		return SDK_STATUS_BAD_REQUEST;
+	if (media.present_pending || media.refresh_pending)
+		return SDK_STATUS_BUSY;
+	if (!sdk_media_layer_refresh_ready(session))
+		return SDK_STATUS_BAD_REQUEST;
+	if (media.shared)
+		return refresh_shared(result);
+	{
+		uint32_t profile_start = sdk_media_profile_now_us();
+		int ready = overlay_video_frame_ready(session);
+
+		sdk_media_profile_record(
+			SDK_MEDIA_PROFILE_PRESENT, profile_start);
+		if (!ready)
+			return SDK_STATUS_BUSY;
+	}
+	shown = resolve_refresh(session);
+	/* overlay_main_poll commits the snapshot, queues the compose from the
+	 * held copy and then calls sdk_media_session_present_queued. A frame
+	 * decoded meanwhile stays held for its own PRESENT. */
+	media.refresh_pending = 1U;
+	media.refreshed_frames++;
+	fill_main(0U, SDK_MEDIA_SESSION_RESULT_PRESENTED | shown, result);
 	return SDK_STATUS_OK;
 }
 
@@ -753,6 +1055,8 @@ uint16_t sdk_media_session_discard(
 	if (!media.held)
 		return SDK_STATUS_BAD_REQUEST;
 	if (media.present_pending)
+		return SDK_STATUS_BUSY;
+	if (media.refresh_pending)
 		return SDK_STATUS_BUSY;
 	media.held = 0U;
 	media.discarded_frames++;
@@ -851,6 +1155,26 @@ uint16_t sdk_media_session_status(
 		uint32_t layer_flags;
 
 		sdk_media_layer_status(session, &layer_flags, result->value);
+		if ((layer_flags & SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED) != 0U) {
+			uint64_t shown_pts;
+			uint32_t shown_us;
+			uint32_t shown_flags;
+
+			shown_snapshot(&shown_pts, &shown_us, &shown_flags);
+			/* What core 1 drew last, not the reply's prediction. */
+			if ((shown_flags & (SDK_MEDIA_LAYER_SHOWN_UNIT |
+			                    SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT)) != 0U)
+				layer_flags |= SDK_MEDIA_SUBPICTURE_STATUS_SHOWING;
+			if ((shown_flags & SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT) != 0U)
+				layer_flags |= SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT;
+			if ((shown_flags & SDK_MEDIA_LAYER_SHOWN_NOT_DRAWN) != 0U)
+				layer_flags |= SDK_MEDIA_SUBPICTURE_STATUS_NOT_DRAWN;
+			if (!media.raw_known)
+				layer_flags |= SDK_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN;
+			result->value[1] = shown_pts;
+			result->value[2] = ((uint64_t)shown_us << 32) |
+			                   (uint32_t)result->value[2];
+		}
 		result->flags = layer_flags;
 	} else {
 		uint32_t frame_bytes = audio_frame_bytes();
@@ -1028,7 +1352,8 @@ uint16_t sdk_media_session_close(
 		return SDK_STATUS_BAD_HANDLE;
 	if (media.audio_bound)
 		return SDK_STATUS_BUSY;
-	if (media.present_pending || media.output.in_flight)
+	if (media.present_pending || media.refresh_pending ||
+	    media.output.in_flight)
 		return SDK_STATUS_BUSY;
 	status = sdk_video_stream_close(session, &video_result);
 	if (status != SDK_STATUS_OK)
@@ -1037,6 +1362,7 @@ uint16_t sdk_media_session_close(
 	media.state = SDK_MEDIA_SESSION_STATE_DONE;
 	media.held = 0U;
 	media.present_pending = 0U;
+	media.refresh_pending = 0U;
 	fill_main(video_result.bytes_written,
 	          SDK_MEDIA_SESSION_RESULT_DONE, result);
 	media.last_close = *result;
@@ -1095,6 +1421,9 @@ int sdk_media_session_coded_size(uint32_t session, uint32_t *width,
 void sdk_media_session_subpicture_reply(
 	uint32_t extra_flags, struct SDKMediaSessionMainResult *result)
 {
+	/* Core 1 reads whether the session has a layer at DECODE, so the mirror
+	 * follows every command that changed it. */
+	media.subpic_configured = sdk_media_layer_state()->session == media.session;
 	/* The one-shot timeline flags stay for the next DECODE or PRESENT. */
 	fill_main_state(0U, extra_flags, result);
 }
@@ -1155,13 +1484,16 @@ void sdk_media_session_output_retired(uint32_t session, int ok,
 	    (session != 0U && session != media.session))
 		return;
 	media.output.in_flight = 0U;
+	sdk_media_layer_retire(ok);
 	if (!ok) {
 		media.state = SDK_MEDIA_SESSION_STATE_ERROR;
 		return;
 	}
 	media.output.complete = 1U;
 	media.output.newest_slot = media.output.pending_slot;
-	media.output.written++;
+	/* A REFRESH redraws a picture already counted. */
+	if (!media.output.pending_refresh)
+		media.output.written++;
 	media.output.last_us = elapsed_us;
 }
 

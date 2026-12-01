@@ -88,6 +88,9 @@ build/media_shared_output_test: media_shared_output_test.c \
 	$(FIRMWARE_SRC)/overlay_path.h \
 	$(FIRMWARE_SRC)/sdk_media_profile.c \
 	$(FIRMWARE_SRC)/sdk_video_yuy2.c \
+	$(FIRMWARE_SRC)/sdk_media_layer.c $(FIRMWARE_SRC)/sdk_media_layer.h \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+	$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/sdk_smp_lock.c \
 	$(FIRMWARE_SRC)/sdk_video_stream.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
@@ -95,7 +98,10 @@ build/media_shared_output_test: media_shared_output_test.c \
 		media_shared_output_test.c $(FIRMWARE_SRC)/sdk_media_session.c \
 		$(FIRMWARE_SRC)/sdk_media_output.c \
 		$(FIRMWARE_SRC)/sdk_media_profile.c \
-		$(FIRMWARE_SRC)/sdk_video_yuy2.c
+		$(FIRMWARE_SRC)/sdk_video_yuy2.c \
+		$(FIRMWARE_SRC)/sdk_media_layer.c \
+		$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+		$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/sdk_smp_lock.c
 
 build/video_stream_test: video_stream_test.c mock/xil_cache.h \
 	$(FIRMWARE_SRC)/sdk_video_stream.c \

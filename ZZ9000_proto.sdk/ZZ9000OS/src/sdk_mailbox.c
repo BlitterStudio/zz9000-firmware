@@ -5864,6 +5864,8 @@ static uint16_t handle_media_session_present_or_discard(
 		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
 	if (opcode == SDK_OP_MEDIA_SESSION_PRESENT)
 		status = sdk_media_session_present(session, flags, &result);
+	else if (opcode == SDK_OP_MEDIA_SESSION_REFRESH)
+		status = sdk_media_session_refresh(session, flags, &result);
 	else
 		status = sdk_media_session_discard(session, flags, &result);
 	return complete_media_session_main_result(req, comp, status, &result);
@@ -9211,6 +9213,7 @@ static uint16_t handle_request(volatile struct SDKMailboxEntry *req,
 			req, comp, payload_len, opcode);
 	case SDK_OP_MEDIA_SESSION_PRESENT:
 	case SDK_OP_MEDIA_SESSION_DISCARD:
+	case SDK_OP_MEDIA_SESSION_REFRESH:
 		return handle_media_session_present_or_discard(
 			req, comp, payload_len, opcode);
 	case SDK_OP_MEDIA_SESSION_SUBPICTURE:
@@ -9727,6 +9730,9 @@ static void internal_fw_update_retire_failed(void)
 static void internal_compose_retired(int ok)
 {
 	overlay_compose_retired(ok);
+	/* Whatever the compose did, ok or not, it no longer reads the layer's
+	 * blocks. */
+	sdk_media_session_layer_retired(ok);
 }
 
 static void internal_ax_refill_done(void)

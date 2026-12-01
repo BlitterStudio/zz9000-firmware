@@ -21,10 +21,63 @@ static uint8_t *block_bytes(uint32_t addr)
 	return (uint8_t *)(uintptr_t)addr;
 }
 
+/* Whether a job could still read the block: the pending copy names it, or a
+ * queued job's snapshot does. */
+static int block_pinned(uint32_t addr)
+{
+	unsigned i;
+
+	if (layer.pending.valid &&
+	    (addr == layer.pending.snap.unit_addr ||
+	     addr == layer.pending.snap.map_addr ||
+	     addr == layer.pending.snap.held_addr))
+		return 1;
+	if (layer.pins.inflight) {
+		for (i = 0; i < 3U; i++) {
+			if (addr == layer.pins.flight[i])
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* Frees a block, or keeps it on the deferred list while a job may read it.
+ * The list cannot overflow: at most six distinct blocks are pinned. */
 static void block_free(uint32_t addr)
 {
-	if (addr != 0U)
+	unsigned i;
+
+	if (addr == 0U)
+		return;
+	if (!block_pinned(addr)) {
 		(void)card_pool_free(&card_pool, addr, SDK_MEDIA_LAYER_OWNER);
+		return;
+	}
+	for (i = 0; i < layer.pins.n_deferred; i++) {
+		if (layer.pins.deferred[i] == addr)
+			return;
+	}
+	if (layer.pins.n_deferred < SDK_MEDIA_LAYER_DEFERRED_MAX)
+		layer.pins.deferred[layer.pins.n_deferred++] = addr;
+}
+
+/* Frees the deferred blocks nothing names any more. */
+static void deferred_flush(void)
+{
+	unsigned i = 0;
+
+	while (i < layer.pins.n_deferred) {
+		uint32_t addr = layer.pins.deferred[i];
+
+		if (block_pinned(addr)) {
+			i++;
+			continue;
+		}
+		(void)card_pool_free(&card_pool, addr, SDK_MEDIA_LAYER_OWNER);
+		layer.pins.n_deferred--;
+		layer.pins.deferred[i] = layer.pins.deferred[layer.pins.n_deferred];
+		layer.pins.deferred[layer.pins.n_deferred] = 0U;
+	}
 }
 
 /* Core 0 wrote the block through its cache; core 1 reads DDR. */
@@ -80,15 +133,18 @@ static void unit_drop(unsigned i)
 	unsigned j;
 
 	block_free(layer.unit_addr[i]);
-	if ((layer.units[i].flags & SDK_SUBPIC_UNIT_COLCON) == 0U)
+	if ((layer.units[i].flags & SDK_SUBPIC_UNIT_COLCON) == 0U &&
+	    !layer.unit_shown[i])
 		layer.dropped++;
 	for (j = i; j + 1U < layer.n_units; j++) {
 		layer.units[j] = layer.units[j + 1U];
 		layer.unit_addr[j] = layer.unit_addr[j + 1U];
+		layer.unit_shown[j] = layer.unit_shown[j + 1U];
 	}
 	layer.n_units--;
 	memset(&layer.units[layer.n_units], 0, sizeof(layer.units[0]));
 	layer.unit_addr[layer.n_units] = 0U;
+	layer.unit_shown[layer.n_units] = 0U;
 }
 
 static void units_drop_all(void)
@@ -281,6 +337,34 @@ void sdk_media_layer_drop_partial(uint32_t session)
 
 /* ---- the other commands ----------------------------------------------- */
 
+static void held_release(void)
+{
+	block_free(layer.held_addr);
+	layer.held_addr = 0U;
+	layer.held_bytes = 0U;
+	layer.held_w = 0U;
+	layer.held_h = 0U;
+	layer.held_valid = 0U;
+	layer.held_known = 0U;
+	layer.held_pts = 0U;
+}
+
+/* CONFIG off: the content and the memory of the layer go, except what a job
+ * already queued still reads, which is freed when that job retires. */
+static void layer_off(void)
+{
+	struct SDKMediaLayerPins pins;
+
+	partial_drop();
+	units_drop_all();
+	block_free(layer.map_addr);
+	held_release();
+	pins = layer.pins;
+	memset(&layer, 0, sizeof(layer));
+	layer.pins = pins;
+	deferred_flush();
+}
+
 uint16_t sdk_media_layer_config(uint32_t session, const uint32_t arg[10],
 	                            uint32_t coded_w, uint32_t coded_h)
 {
@@ -299,7 +383,7 @@ uint16_t sdk_media_layer_config(uint32_t session, const uint32_t arg[10],
 	    (flags & SDK_MEDIA_SUBPICTURE_FILTER) != 0U)
 		return SDK_STATUS_UNSUPPORTED;
 	if (source == SDK_MEDIA_SUBPICTURE_SOURCE_OFF) {
-		sdk_media_layer_reset();
+		layer_off();
 		return SDK_STATUS_OK;
 	}
 	if (raster_w == 0U) {
@@ -321,6 +405,8 @@ uint16_t sdk_media_layer_config(uint32_t session, const uint32_t arg[10],
 	layer.session = session;
 	layer.forced_only = (flags & SDK_MEDIA_SUBPICTURE_FORCED_ONLY) != 0U;
 	layer.hold_last = (flags & SDK_MEDIA_SUBPICTURE_HOLD_LAST) != 0U;
+	if (!layer.hold_last && layer.held_addr != 0U)
+		held_release();
 	layer.raster_w = (uint16_t)raster_w;
 	layer.raster_h = (uint16_t)raster_h;
 	map_ensure();
@@ -419,8 +505,10 @@ void sdk_media_layer_status(uint32_t session, uint32_t *flags,
 	if (layer.session == 0U || layer.session != session)
 		return;
 	*flags = SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED |
-	         (layer.map_nomem ? SDK_MEDIA_SUBPICTURE_STATUS_NOMEM : 0U);
-	value[0] = (uint64_t)layer.received << 32;
+	         ((layer.map_nomem || layer.held_nomem)
+	              ? SDK_MEDIA_SUBPICTURE_STATUS_NOMEM : 0U) |
+	         (layer.held_valid ? SDK_MEDIA_SUBPICTURE_STATUS_HELD_COPY : 0U);
+	value[0] = ((uint64_t)layer.received << 32) | layer.shown;
 	value[1] = SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES;
 	value[2] = layer.dropped;
 	value[3] = SDK_MEDIA_SUBPICTURE_SUPPORT_SOURCE_HOST |
@@ -433,4 +521,230 @@ void sdk_media_layer_status(uint32_t session, uint32_t *flags,
 const struct SDKMediaLayer *sdk_media_layer_state(void)
 {
 	return &layer;
+}
+
+/* ---- per picture ------------------------------------------------------- */
+
+uint32_t sdk_media_layer_held_bytes(uint32_t w, uint32_t h)
+{
+	uint32_t cw = (w + 1U) / 2U;
+	uint32_t ch = (h + 1U) / 2U;
+
+	return w * h + 2U * cw * ch;
+}
+
+static void pending_clear(void)
+{
+	memset(&layer.pending, 0, sizeof(layer.pending));
+}
+
+/* The held block for a picture of w x h: kept while the size stays the same,
+ * replaced when it changes. A failed allocation leaves none and says NOMEM
+ * (only the capture is skipped). */
+static void held_ensure(uint32_t w, uint32_t h)
+{
+	uint32_t need = sdk_media_layer_held_bytes(w, h);
+
+	if (layer.held_addr != 0U && layer.held_w == w && layer.held_h == h) {
+		layer.held_nomem = 0U;
+		return;
+	}
+	held_release();
+	if (need == 0U)
+		return;
+	layer.held_addr = card_pool_alloc(&card_pool, need,
+	                                  SDK_MEDIA_LAYER_OWNER);
+	layer.held_nomem = layer.held_addr == 0U;
+	if (layer.held_addr != 0U) {
+		layer.held_bytes = need;
+		layer.held_w = (uint16_t)w;
+		layer.held_h = (uint16_t)h;
+	}
+}
+
+static void snapshot_held(struct SDKMediaLayerSnapshot *s)
+{
+	s->held_addr = layer.held_addr;
+	s->held_bytes = layer.held_bytes;
+	s->held_w = layer.held_w;
+	s->held_h = layer.held_h;
+}
+
+/* Resolves the selection for one picture into the pending copy: no latch is
+ * consumed and nothing is freed. A missing map cache (NOMEM) leaves the
+ * unit and highlight out of the snapshot, so the picture goes out without
+ * the layer. */
+static int resolve(unsigned kind, int known, uint64_t pts, uint32_t w,
+	               uint32_t h, int can_draw, int held_source)
+{
+	struct SDKMediaLayerPending *p = &layer.pending;
+	struct SDKSubpicSelection *sel = &p->sel;
+	struct SDKMediaLayerSnapshot *s = &p->snap;
+
+	pending_clear();
+	deferred_flush();
+	p->valid = 1U;
+	p->kind = (uint8_t)kind;
+	sdk_subpic_select(layer.units, layer.n_units, &layer.clut,
+	                  &layer.highlight, known, pts, layer.forced_only, sel);
+	s->flags = SDK_MEDIA_LAYER_SNAP_VALID |
+	           (sel->clock_known ? SDK_MEDIA_LAYER_SNAP_CLOCK : 0U);
+	s->raster_w = layer.raster_w;
+	s->raster_h = layer.raster_h;
+	s->pts = sel->pts;
+	memcpy(s->clut, sel->clut, sizeof(s->clut));
+	if (layer.map_addr == 0U)
+		map_ensure();
+	if (layer.map_addr != 0U) {
+		const struct SDKSubpicUnit *u = sel->has_unit
+			? &layer.units[sel->unit] : 0;
+
+		if (u) {
+			s->flags |= SDK_MEDIA_LAYER_SNAP_UNIT |
+			            (sel->unit_start_known
+			                 ? SDK_MEDIA_LAYER_SNAP_UNIT_START : 0U);
+			s->unit_serial = u->serial;
+			s->unit_addr = layer.unit_addr[sel->unit];
+			s->unit_length = u->length;
+			s->state_index = sel->state;
+			s->state = u->states[sel->state];
+			s->format = u->format;
+			s->unit_start = sel->unit_start;
+			s->map_addr = layer.map_addr;
+			s->map_bytes = layer.map_bytes;
+		}
+		/* A highlight recolours DVD pixels; INDEX8 units ignore it. */
+		if (sel->has_highlight &&
+		    (!u || u->format == SDK_SUBPIC_FORMAT_DVD_SPU)) {
+			s->flags |= SDK_MEDIA_LAYER_SNAP_HIGHLIGHT;
+			s->highlight = sel->highlight;
+		}
+	}
+	if (kind == SDK_MEDIA_LAYER_KIND_PRESENT) {
+		if (layer.hold_last) {
+			held_ensure(w, h);
+			if (layer.held_addr != 0U) {
+				s->flags |= SDK_MEDIA_LAYER_SNAP_CAPTURE;
+				snapshot_held(s);
+			}
+		}
+	} else if (held_source && layer.held_addr != 0U && layer.held_valid) {
+		s->flags |= SDK_MEDIA_LAYER_SNAP_HELD_SOURCE;
+		snapshot_held(s);
+	}
+	p->shown = can_draw && (s->flags & (SDK_MEDIA_LAYER_SNAP_UNIT |
+	                                    SDK_MEDIA_LAYER_SNAP_HIGHLIGHT)) != 0U;
+	return p->shown;
+}
+
+int sdk_media_layer_resolve_present(uint32_t session, int known, uint64_t pts,
+	                                uint32_t w, uint32_t h, int can_draw)
+{
+	if (layer.session == 0U || layer.session != session)
+		return 0;
+	return resolve(SDK_MEDIA_LAYER_KIND_PRESENT, known, pts, w, h, can_draw,
+	               0);
+}
+
+int sdk_media_layer_resolve_refresh(uint32_t session, int can_draw)
+{
+	if (layer.session == 0U || layer.session != session)
+		return 0;
+	return resolve(SDK_MEDIA_LAYER_KIND_REFRESH, layer.held_known,
+	               layer.held_pts, 0U, 0U, can_draw, 1);
+}
+
+int sdk_media_layer_refresh_ready(uint32_t session)
+{
+	return layer.session != 0U && layer.session == session &&
+	       layer.hold_last && layer.held_valid && layer.held_addr != 0U;
+}
+
+uint32_t sdk_media_layer_commit(uint32_t session, unsigned want_kind,
+	                            struct SDKMediaLayerSnapshot *snap)
+{
+	struct SDKMediaLayerPending *p = &layer.pending;
+
+	if (layer.session == 0U || layer.session != session) {
+		if (snap->flags != 0U)
+			snap->flags = 0U;
+		return 0U;
+	}
+	if (!p->valid) {
+		int held_source = want_kind == SDK_MEDIA_LAYER_KIND_REFRESH ? 1
+			: want_kind == SDK_MEDIA_LAYER_KIND_PRESENT ? 0
+			: layer.last_held_source;
+
+		(void)resolve(SDK_MEDIA_LAYER_KIND_RECOMPOSE, layer.last_known,
+		              layer.last_pts, 0U, 0U, 0, held_source);
+	}
+	p->committed = 1U;
+	*snap = p->snap;
+	return snap->flags & (SDK_MEDIA_LAYER_SNAP_CAPTURE |
+	                      SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+}
+
+static void unit_mark_shown(uint32_t serial)
+{
+	unsigned i;
+
+	for (i = 0; i < layer.n_units; i++) {
+		if (layer.units[i].serial == serial && !layer.unit_shown[i]) {
+			layer.unit_shown[i] = 1U;
+			layer.shown++;
+		}
+	}
+}
+
+void sdk_media_layer_enqueued(void)
+{
+	struct SDKMediaLayerPending *p = &layer.pending;
+
+	if (!p->valid)
+		return;
+	if (!p->committed) {
+		pending_clear();
+		deferred_flush();
+		return;
+	}
+	layer.pins.flight[0] = p->snap.unit_addr;
+	layer.pins.flight[1] = p->snap.map_addr;
+	layer.pins.flight[2] = p->snap.held_addr;
+	layer.pins.inflight = 1U;
+	layer.pins.capture = (p->snap.flags & SDK_MEDIA_LAYER_SNAP_CAPTURE) != 0U;
+	if (p->kind != SDK_MEDIA_LAYER_KIND_RECOMPOSE) {
+		sdk_subpic_update(layer.units, layer.n_units, &layer.clut,
+		                  &layer.highlight, &p->sel);
+		layer.last_known = p->sel.clock_known;
+		layer.last_pts = p->sel.pts;
+		layer.last_held_source = p->kind == SDK_MEDIA_LAYER_KIND_REFRESH;
+		sdk_media_layer_set_clock(p->sel.clock_known, p->sel.pts);
+		if (layer.pins.capture) {
+			layer.held_valid = 1U;
+			layer.held_known = p->sel.clock_known;
+			layer.held_pts = p->sel.pts;
+		}
+		if (p->shown && (p->snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U)
+			unit_mark_shown(p->sel.unit_serial);
+	}
+	pending_clear();
+}
+
+void sdk_media_layer_dropped(void)
+{
+	pending_clear();
+	deferred_flush();
+}
+
+void sdk_media_layer_retire(int ok)
+{
+	if (layer.pins.inflight) {
+		/* A capture that failed may have left the block half written. */
+		if (!ok && layer.pins.capture)
+			layer.held_valid = 0U;
+		layer.pins.inflight = 0U;
+		layer.pins.capture = 0U;
+		memset(layer.pins.flight, 0, sizeof(layer.pins.flight));
+	}
+	deferred_flush();
 }

@@ -877,6 +877,208 @@ static void test_memory(void)
 	(void)card_pool_release_owner(&card_pool, FILLER_OWNER);
 }
 
+/* ---- per picture: held block, pending copy, snapshot, pins ------------- */
+
+static uint32_t held_bytes_352x288(void)
+{
+	return 352U * 288U + 2U * 176U * 144U;
+}
+
+/* A whole 100-byte unit that starts at the next picture. */
+static uint16_t send_next(uint32_t flags)
+{
+	uint32_t a[10];
+
+	make_spu(100U, 0U, 0U, 0);
+	unit_args(a, 100U, 0xFFFFFFFFU, 0xFFFFFFFFU, 0U, flags);
+	return sdk_media_layer_unit(SESSION, a, spu);
+}
+
+static void test_held_block(void)
+{
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	struct SDKMediaLayerSnapshot snap;
+	uint32_t flags;
+	uint64_t v[4];
+	uint32_t addr;
+
+	CHECK(sdk_media_layer_held_bytes(352U, 288U) == held_bytes_352x288());
+	CHECK(sdk_media_layer_held_bytes(15U, 7U) == 15U * 7U + 2U * 8U * 4U);
+	CHECK(sdk_media_layer_held_bytes(0U, 0U) == 0U);
+
+	fresh();
+	memset(&snap, 0, sizeof(snap));
+	CHECK(config_host(SDK_MEDIA_SUBPICTURE_HOLD_LAST) == SDK_STATUS_OK);
+	/* Nothing is allocated for a held copy until a PRESENT needs it. */
+	CHECK(l->held_addr == 0U && layer_blocks() == 1U);
+	CHECK(!sdk_media_layer_refresh_ready(SESSION));
+	CHECK(send_whole(1000U, 0U, 0U) == SDK_STATUS_OK);
+
+	/* The first PRESENT allocates it, sized from the picture, and flags the
+	 * capture; the unit has not started yet. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 500U, 352U, 288U, 1) == 0);
+	CHECK(l->held_addr != 0U && l->held_bytes == held_bytes_352x288() &&
+	      layer_blocks() == 3U);
+	CHECK(card_pool_block_owned(&card_pool, l->held_addr, held_bytes_352x288(),
+	                            SDK_MEDIA_LAYER_OWNER));
+	/* Committing twice (a retried enqueue) writes the same snapshot. */
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) ==
+	      SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	CHECK(snap.flags == (SDK_MEDIA_LAYER_SNAP_VALID | SDK_MEDIA_LAYER_SNAP_CLOCK |
+	                     SDK_MEDIA_LAYER_SNAP_CAPTURE));
+	CHECK(snap.held_addr == l->held_addr && snap.unit_addr == 0U &&
+	      snap.map_addr == 0U && snap.pts == 500U);
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) ==
+	      SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	CHECK(!l->held_valid && !l->pins.inflight);
+	sdk_media_layer_enqueued();
+	CHECK(l->held_valid && l->held_pts == 500U && l->held_known &&
+	      l->pins.inflight && !l->pending.valid);
+	status(SESSION, &flags, v);
+	CHECK((flags & SDK_MEDIA_SUBPICTURE_STATUS_HELD_COPY) != 0U);
+	CHECK(sdk_media_layer_refresh_ready(SESSION));
+	sdk_media_layer_retire(1);
+	CHECK(!l->pins.inflight);
+
+	/* The picture size changes: the old block goes at once when no job
+	 * reads it, and the new one is not yet a copy. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 1000U, 176U, 144U, 1) == 1);
+	CHECK(l->held_bytes == sdk_media_layer_held_bytes(176U, 144U) &&
+	      !l->held_valid && layer_blocks() == 3U);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U &&
+	      snap.held_w == 176U && snap.held_h == 144U);
+	sdk_media_layer_enqueued();
+	CHECK(l->held_valid && l->shown == 1U);
+
+	/* A change while that job is in flight keeps the old block until it
+	 * retires. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 1100U, 352U, 288U, 1) == 1);
+	CHECK(layer_blocks() == 4U);
+	sdk_media_layer_dropped();
+	CHECK(layer_blocks() == 4U);
+	sdk_media_layer_retire(1);
+	CHECK(layer_blocks() == 3U);
+
+	/* HOLD_LAST off frees the held block. */
+	CHECK(config_host(0U) == SDK_STATUS_OK);
+	CHECK(l->held_addr == 0U && !l->held_valid && layer_blocks() == 2U);
+	CHECK(!sdk_media_layer_refresh_ready(SESSION));
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 1200U, 352U, 288U, 1) == 1);
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) == 0U);
+	sdk_media_layer_dropped();
+
+	/* A held block that cannot be allocated skips only the capture. */
+	CHECK(config_host(SDK_MEDIA_SUBPICTURE_HOLD_LAST) == SDK_STATUS_OK);
+	while ((addr = card_pool_alloc(&card_pool, CARD_POOL_PAGE_BYTES,
+	                               FILLER_OWNER)) != 0U)
+		;
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 1300U, 352U, 288U, 1) == 1);
+	CHECK(l->held_addr == 0U && l->held_nomem);
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) == 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U);
+	sdk_media_layer_enqueued();
+	CHECK(!l->held_valid);
+	status(SESSION, &flags, v);
+	CHECK((flags & SDK_MEDIA_SUBPICTURE_STATUS_NOMEM) != 0U);
+	sdk_media_layer_retire(1);
+	(void)card_pool_release_owner(&card_pool, FILLER_OWNER);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 1400U, 352U, 288U, 1) == 1);
+	CHECK(l->held_addr != 0U && !l->held_nomem);
+	sdk_media_layer_dropped();
+}
+
+static void test_pending_and_pins(void)
+{
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	struct SDKMediaLayerSnapshot snap;
+	uint32_t old_unit;
+
+	fresh();
+	memset(&snap, 0, sizeof(snap));
+	CHECK(config_host(0U) == SDK_STATUS_OK);
+	CHECK(clut(0xFFFFFFFFU, 0xFFFFFFFFU) == SDK_STATUS_OK);
+	CHECK(send_next(0U) == SDK_STATUS_OK);
+
+	/* A session without a layer: no snapshot content, and the flags it had
+	 * are cleared. */
+	CHECK(sdk_media_layer_resolve_present(SESSION + 1U, 1, 0U, 16U, 16U, 1) == 0);
+	snap.flags = 0x55U;
+	CHECK(sdk_media_layer_commit(SESSION + 1U, 0U, &snap) == 0U &&
+	      snap.flags == 0U);
+
+	/* A resolve that is never committed consumes nothing; enqueued drops it. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 9000U, 16U, 16U, 1) == 1);
+	CHECK(l->pending.valid && !l->pending.committed);
+	sdk_media_layer_enqueued();
+	CHECK(!l->pending.valid && !l->pins.inflight &&
+	      l->units[0].start_kind == SDK_SUBPIC_START_NEXT &&
+	      l->clut.pending[0].used);
+
+	/* Committed and queued: the latches apply at the picture's PTS. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 9000U, 16U, 16U, 1) == 1);
+	old_unit = l->unit_addr[0];
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK(snap.unit_addr == old_unit && snap.map_addr == l->map_addr);
+	sdk_media_layer_enqueued();
+	CHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&
+	      l->units[0].start == 9000U && l->clut.active.used &&
+	      !l->clut.pending[0].used);
+
+	/* A shown unit that is replaced does not count as dropped; its block
+	 * stays while the job is in flight, failed or not. */
+	CHECK(send_whole(0U, SDK_MEDIA_SUBPICTURE_UNIT_REPLACE, 0U) ==
+	      SDK_STATUS_OK);
+	CHECK(l->dropped == 0U && l->shown == 1U && layer_blocks() == 3U);
+	sdk_media_layer_retire(0);
+	CHECK(layer_blocks() == 2U);
+	sdk_media_layer_retire(0);
+	CHECK(layer_blocks() == 2U);
+
+	/* The replacement was never shown: replacing it counts. */
+	CHECK(send_whole(0U, SDK_MEDIA_SUBPICTURE_UNIT_REPLACE, 0U) ==
+	      SDK_STATUS_OK);
+	CHECK(l->dropped == 1U);
+
+	/* A recompose with nothing pending resolves afresh for the last
+	 * presented picture and shows no unit twice. */
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) == 0U);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U &&
+	      snap.unit_addr == l->unit_addr[0] && snap.pts == 9000U);
+	CHECK(l->pending.kind == SDK_MEDIA_LAYER_KIND_RECOMPOSE);
+	sdk_media_layer_enqueued();
+	CHECK(l->shown == 1U && l->pins.inflight);
+	sdk_media_layer_retire(1);
+}
+
+/* A missing map cache leaves the unit and highlight out of the picture. */
+static void test_no_map_no_layer(void)
+{
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	struct SDKMediaLayerSnapshot snap;
+	uint32_t hl[10] = { (2U << 16) | 9U, (1U << 16) | 3U, 0x12345678U,
+		                0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU,
+		                0U, 0U, 0U };
+	uint32_t addr;
+
+	fresh();
+	memset(&snap, 0, sizeof(snap));
+	while ((addr = card_pool_alloc(&card_pool, CARD_POOL_PAGE_BYTES,
+	                               FILLER_OWNER)) != 0U)
+		;
+	CHECK(config_host(0U) == SDK_STATUS_OK && l->map_nomem);
+	CHECK(sdk_media_layer_highlight(SESSION, hl) == SDK_STATUS_OK);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 100U, 352U, 288U, 1) == 0);
+	CHECK(sdk_media_layer_commit(SESSION, 0U, &snap) == 0U);
+	CHECK((snap.flags & (SDK_MEDIA_LAYER_SNAP_UNIT |
+	                     SDK_MEDIA_LAYER_SNAP_HIGHLIGHT)) == 0U);
+	sdk_media_layer_enqueued();
+	/* The latch still applied: the layer's state is the host's. */
+	CHECK(l->highlight.active.used);
+	sdk_media_layer_retire(1);
+	(void)card_pool_release_owner(&card_pool, FILLER_OWNER);
+}
+
 static void test_reset(void)
 {
 	const struct SDKMediaLayer *l = sdk_media_layer_state();
@@ -924,6 +1126,9 @@ int main(void)
 	test_lazy_reset();
 	test_raster_change();
 	test_memory();
+	test_held_block();
+	test_pending_and_pins();
+	test_no_map_no_layer();
 	test_reset();
 	if (failures != 0) {
 		printf("media_layer_test: %d of %d checks FAILED\n", failures,
