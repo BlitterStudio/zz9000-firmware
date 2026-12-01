@@ -39,8 +39,8 @@ typedef char media_output_opcode_count_covers_the_opcode[
    ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG - ZZ9K_SERVICE_VIDEO + 1U) ? 1 : -1
 ];
 
-/* Subpicture layer: opcodes, payload and discovery count are one contract
- * with the firmware (check-abi-mirror.sh compares the names). */
+/* Subpicture layer: the mirror script compares the opcodes, discovery count
+ * and wire constants. These checks pin the SDK layout and relationships. */
 typedef char subpicture_payload_is_48_bytes[
   (sizeof(ZZ9KMediaSessionSubpicturePayload) == 48U) ? 1 : -1
 ];

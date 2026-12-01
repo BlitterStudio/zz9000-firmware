@@ -11,6 +11,7 @@
  */
 
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1053,6 +1054,14 @@ static void test_sdk_mirror(void)
 	      SDK_STATUS_UNSUPPORTED == ZZ9K_STATUS_UNSUPPORTED);
 	CHECK(sizeof(struct SDKMediaSessionOutputPayload) ==
 	      sizeof(ZZ9KMediaSessionOutputPayload));
+	CHECK(sizeof(struct SDKMediaSessionSubpicturePayload) ==
+	      sizeof(ZZ9KMediaSessionSubpicturePayload));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, session) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, session));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, command) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, command));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, arg) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, arg));
 
 	for (depth = 0; depth <= 9; depth++) {
 		uint32_t fw[256], sdk[256];

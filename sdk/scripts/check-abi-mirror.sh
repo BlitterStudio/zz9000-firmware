@@ -1,16 +1,13 @@
 #!/bin/sh
 # Cross-repo drift guard for the hand-mirrored mailbox ABI constants.
 #
-# The SDK (include/zz9k/abi.h) defines ZZ9K_OP_* / ZZ9K_SERVICE_* /
-# ZZ9K_SERVICE_FLAG_* / ZZ9K_CAP_* and the firmware (ZZ9000OS/src/sdk_mailbox.h)
-# mirrors them as SDK_OP_* / SDK_SERVICE_* / SDK_SERVICE_FLAG_* / SDK_CAP_* BY
-# HAND across two repos. A silent divergence (same name, different opcode, flag
-# bit, or capability bit) misdispatches or mis-advertises capabilities on
-# hardware and is invisible to the host suite. This script compares every
-# op/service/flag/cap NAME present in BOTH headers and fails on any numeric
-# mismatch. Names present in only one side are reported but allowed: the firmware
-# legitimately implements a subset (no CANCEL/GFX/MODULE/VENDOR ops, and fewer
-# capability flags and cap bits than the SDK enumerates).
+# The SDK (include/zz9k/abi.h) defines ZZ9K_* constants and the firmware
+# (ZZ9000OS/src/sdk_mailbox.h) mirrors them as SDK_*. A silent divergence
+# can misdispatch calls or mis-advertise capabilities on hardware.
+# This script compares common opcode, service, service flag, capability,
+# status page and presentation flag names. The firmware legitimately
+# implements a subset of the SDK in those namespaces. The subpicture
+# parameters, discovery count and two result bits must match on both sides.
 #
 # Usage:
 #   scripts/check-abi-mirror.sh [SDK_ABI_H] [FIRMWARE_SDK_MAILBOX_H]
@@ -38,9 +35,9 @@ done
 echo "check-abi-mirror: SDK  = $SDK_ABI"
 echo "check-abi-mirror: FW   = $FW_HDR"
 
-# The SDK file is read first (FNR==NR) so all ZZ9K_SERVICE_* bases are known
-# before the firmware file is parsed and the ops are resolved in END. Pure
-# POSIX awk (no strtonum / 3-arg match) so it runs under mawk and gawk alike.
+# The SDK file is read first so all ZZ9K_SERVICE_* bases are known before
+# the firmware file is parsed and the ops are resolved in END. Pure POSIX
+# awk (no strtonum / 3-arg match) so it runs under mawk and gawk alike.
 awk '
 function hex2dec(s,   n,i,c,d) {
   sub(/^0[xX]/, "", s); sub(/[uUlL]+$/, "", s); n = 0
@@ -52,8 +49,42 @@ function hex2dec(s,   n,i,c,d) {
   }
   return n
 }
+# Subpicture enums and defines use decimal/hex literals and single-bit
+# shifts. Compare canonical hex strings: awk cannot represent the 64-bit
+# all-ones PTS sentinel exactly as a number.
+function subpicture_value(s,   bit) {
+  if (s ~ /^1[uU]?<<(0|[1-9][0-9]*)$/) {
+    sub(/^.*<</, "", s); bit = s + 0
+    if (bit < 32) return sprintf("0x%x", 2 ^ bit)
+    return ""
+  }
+  sub(/[uUlL]+$/, "", s)
+  if (s ~ /^0[xX][[:xdigit:]]+$/) {
+    s = tolower(substr(s, 3)); sub(/^0+/, "", s)
+    return "0x" (s == "" ? "0" : s)
+  }
+  if (s ~ /^(0|[1-9][0-9]*)$/ && s + 0 <= 4294967295)
+    return sprintf("0x%x", s + 0)
+  return ""
+}
+function read_subpicture(line, prefix, values,   name) {
+  sub(/^[ \t]*/, "", line)
+  if (line ~ /^#[ \t]*define[ \t]+/) sub(/^#[ \t]*define[ \t]+/, "", line)
+  else if (prefix == "SDK_" || line !~ /^[A-Z0-9_]+[ \t]*=/) return
+  if (index(line, prefix) != 1) return
+  line = substr(line, length(prefix) + 1)
+  name = line; sub(/[^A-Z0-9_].*$/, "", name)
+  if (name !~ /^(MEDIA_SUBPICTURE_[A-Z0-9_]+|MEDIA_SESSION_RESULT_SUBPICTURE_[A-Z0-9_]+|VIDEO_OPCODE_COUNT_SUBPICTURE)$/)
+    return
+  sub(/^[A-Z0-9_]+[ \t]*=?/, "", line)
+  sub(/[,;].*|\/[/*].*$/, "", line)
+  gsub(/[ \t\r()]/, "", line)
+  values[name] = subpicture_value(line)
+}
+
 # ---- SDK header (first file) ----
-FNR == NR {
+FILENAME == ARGV[1] {
+  read_subpicture($0, "ZZ9K_", sdksp)
   s = $0; gsub(/[,;].*$/, "", s); gsub(/[ \t]+/, " ", s)
   n = split(s, a, " ")
   # ZZ9K_SERVICE_<NAME> = 0x<hex>   (flags use "1U << N" -> no 0x token, skipped)
@@ -119,6 +150,7 @@ FNR == NR {
   next
 }
 # ---- firmware header (second file) ----
+{ read_subpicture($0, "SDK_", fwsp) }
 /^[ \t]*#[ \t]*define[ \t]+SDK_OP_[A-Z0-9_]+[ \t]+0x/ {
   s = $0; gsub(/[ \t]+/, " ", s); n = split(s, a, " ")
   for (i = 1; i <= n; i++) if (a[i] ~ /^SDK_OP_/) { name = substr(a[i], 8); break }
@@ -246,8 +278,25 @@ END {
       }
     }
   }
-  printf("check-abi-mirror: %d common name(s) compared (incl. %d service flag[s], %d cap bit[s], %d status page[s], %d present flag[s]), %d SDK-only, %d firmware-only op(s)\n",
-         common, flagcommon, capcommon, pagecommon, presentcommon, sdkonly, fwonly)
+  # Subpicture has no SDK-only entries: the headers define the same wire
+  # vocabulary even when firmware does not advertise an option as supported.
+  subpiccommon = 0
+  for (sp in sdksp) {
+    if (sp in fwsp) {
+      common++; subpiccommon++
+      if (sdksp[sp] != "" && sdksp[sp] == fwsp[sp]) continue
+      printf("  MISMATCH  subpicture SDK ZZ9K_%s=%s  FW SDK_%s=%s\n",
+             sp, sdksp[sp] == "" ? "(unparsed)" : sdksp[sp],
+             sp, fwsp[sp] == "" ? "(unparsed)" : fwsp[sp])
+    } else printf("  MISMATCH  subpicture missing firmware SDK_%s\n", sp)
+    mism++
+  }
+  for (sp in fwsp) if (!(sp in sdksp)) {
+    printf("  MISMATCH  subpicture missing SDK ZZ9K_%s\n", sp)
+    mism++
+  }
+  printf("check-abi-mirror: %d common name(s) compared (incl. %d service flag[s], %d cap bit[s], %d status page[s], %d present flag[s], %d subpicture constant[s]), %d SDK-only, %d firmware-only op(s)\n",
+         common, flagcommon, capcommon, pagecommon, presentcommon, subpiccommon, sdkonly, fwonly)
   if (sdkonly > 0) printf("  SDK-only ops (firmware does not implement):%s\n", sdkonly_names)
   if (fwonly  > 0) printf("  firmware-only ops (not in SDK abi.h):%s\n", fwonly_names)
   if (mism > 0) { printf("check-abi-mirror: FAIL — %d mismatch(es)\n", mism); exit 1 }
