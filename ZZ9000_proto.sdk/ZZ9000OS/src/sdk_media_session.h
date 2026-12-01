@@ -94,6 +94,15 @@ void sdk_media_session_poison_core1(void);
 void sdk_media_session_present_queued(uint32_t session);
 void sdk_media_session_close_retired(uint32_t session);
 
+/* The coded size of the active session's video. Returns 0 when `session` is
+ * not the active session. */
+int sdk_media_session_coded_size(uint32_t session, uint32_t *width,
+	                             uint32_t *height);
+/* The reply of a SUBPICTURE command: the session's current state with
+ * `extra_flags` added. It leaves the one-shot timeline flags alone. */
+void sdk_media_session_subpicture_reply(
+	uint32_t extra_flags, struct SDKMediaSessionMainResult *result);
+
 /* Nonzero for the audio codecs a media session decodes into a client PCM
  * ring; their begin request must name one. */
 int sdk_media_session_audio_uses_ring(uint32_t codec);

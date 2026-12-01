@@ -28,6 +28,7 @@
 #include "sdk_offload_params.h"
 #include "sdk_image_stream.h"
 #include "sdk_video_stream.h"
+#include "sdk_media_layer.h"
 #include "sdk_media_session.h"
 #include "audio_scene.h"
 #include "sdk_audio_control.h"
@@ -5964,6 +5965,97 @@ static uint16_t handle_media_session_output_config(
 	return complete_media_session_main_result(req, comp, status, &result);
 }
 
+/* Resolves the host bytes a SUBPICTURE command points at, as WRITE does,
+ * and drops the cache lines the host may have written through the bus. */
+static uint16_t subpicture_host_bytes(uint32_t handle, uint32_t offset,
+                                      uint32_t length,
+                                      const uint8_t **bytes)
+{
+	struct SDKSharedBuffer *buffer = find_shared_buffer(handle);
+
+	if (!buffer)
+		return SDK_STATUS_BAD_HANDLE;
+	if (!buffer_range_valid(buffer, offset, length))
+		return SDK_STATUS_BAD_REQUEST;
+	Xil_DCacheInvalidateRange((INTPTR)(buffer->address + offset), length);
+	*bytes = (const uint8_t *)(uintptr_t)(buffer->address + offset);
+	return SDK_STATUS_OK;
+}
+
+/* The subpicture layer commands. Core 0 inline, like OUTPUT_CONFIG: the
+ * layer manager validates, copies the host bytes into card-pool blocks and
+ * parses them, so core 1 only ever reads units core 0 has already checked.
+ * BUSY means a timeline or the unit queue is full; its reply carries the
+ * BACKPRESSURE flag. */
+static uint16_t handle_media_session_subpicture(
+	volatile struct SDKMailboxEntry *req,
+	volatile struct SDKMailboxEntry *comp,
+	uint16_t payload_len)
+{
+	volatile struct SDKMediaSessionSubpicturePayload *payload;
+	volatile struct SDKMediaSessionMainResultPayload *reply;
+	struct SDKMediaSessionMainResult result;
+	const uint8_t *bytes = 0;
+	uint32_t arg[10];
+	uint32_t session;
+	uint32_t command;
+	uint32_t coded_w;
+	uint32_t coded_h;
+	uint32_t i;
+	uint16_t status;
+
+	if (payload_len != sizeof(*payload))
+		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
+	payload = (volatile struct SDKMediaSessionSubpicturePayload *)req->payload;
+	session = get_be32(payload->session);
+	command = get_be32(payload->command);
+	for (i = 0U; i < 10U; i++)
+		arg[i] = get_be32(payload->arg[i]);
+	if (!sdk_media_session_coded_size(session, &coded_w, &coded_h))
+		return complete_status(req, comp, SDK_STATUS_BAD_HANDLE);
+
+	switch (command) {
+	case SDK_MEDIA_SUBPICTURE_CMD_CONFIG:
+		status = sdk_media_layer_config(session, arg, coded_w, coded_h);
+		break;
+	case SDK_MEDIA_SUBPICTURE_CMD_CLUT:
+		status = subpicture_host_bytes(arg[0], arg[1],
+		                               SDK_SUBPIC_CLUT_BYTES, &bytes);
+		if (status == SDK_STATUS_OK)
+			status = sdk_media_layer_clut(session, arg, bytes);
+		break;
+	case SDK_MEDIA_SUBPICTURE_CMD_HIGHLIGHT:
+		status = sdk_media_layer_highlight(session, arg);
+		break;
+	case SDK_MEDIA_SUBPICTURE_CMD_UNIT:
+		status = subpicture_host_bytes(arg[0], arg[1], arg[2], &bytes);
+		if (status == SDK_STATUS_OK)
+			status = sdk_media_layer_unit(session, arg, bytes);
+		else
+			/* A fragment the card cannot read ends the unit. */
+			sdk_media_layer_drop_partial(session);
+		break;
+	case SDK_MEDIA_SUBPICTURE_CMD_CLEAR:
+		status = sdk_media_layer_clear(session, arg);
+		break;
+	default:
+		status = SDK_STATUS_BAD_REQUEST;
+		break;
+	}
+	if (status != SDK_STATUS_OK && status != SDK_STATUS_BUSY)
+		return complete_status(req, comp, status);
+
+	sdk_media_session_subpicture_reply(
+		status == SDK_STATUS_BUSY ? SDK_MEDIA_SESSION_RESULT_BACKPRESSURE
+		                          : 0U,
+		&result);
+	write_completion(comp, req, status, sizeof(*reply));
+	memset((void *)comp->payload, 0, sizeof(comp->payload));
+	reply = (volatile struct SDKMediaSessionMainResultPayload *)comp->payload;
+	encode_media_session_main_result(reply, &result);
+	return status;
+}
+
 static uint16_t handle_media_session_status(
 	volatile struct SDKMailboxEntry *req,
 	volatile struct SDKMailboxEntry *comp,
@@ -9121,6 +9213,8 @@ static uint16_t handle_request(volatile struct SDKMailboxEntry *req,
 	case SDK_OP_MEDIA_SESSION_DISCARD:
 		return handle_media_session_present_or_discard(
 			req, comp, payload_len, opcode);
+	case SDK_OP_MEDIA_SESSION_SUBPICTURE:
+		return handle_media_session_subpicture(req, comp, payload_len);
 	case SDK_OP_MEDIA_SESSION_OUTPUT_CONFIG:
 		return handle_media_session_output_config(req, comp, payload_len);
 	case SDK_OP_MEDIA_SESSION_STATUS:

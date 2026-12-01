@@ -12,6 +12,7 @@
 #endif
 #include "overlay.h"
 #include "overlay_path.h"
+#include "sdk_media_layer.h"
 #include "sdk_media_profile.h"
 #include "sdk_video_yuy2.h"
 #include "sdk_video_stream.h"
@@ -339,8 +340,9 @@ static uint32_t state_flags(void)
 	return flags;
 }
 
-static void fill_main(uint32_t bytes_written, uint32_t extra_flags,
-	                  struct SDKMediaSessionMainResult *result)
+/* Everything a reply carries except the one-shot timeline flags. */
+static void fill_main_state(uint32_t bytes_written, uint32_t extra_flags,
+	                        struct SDKMediaSessionMainResult *result)
 {
 	memset(result, 0, sizeof(*result));
 	result->session = media.session;
@@ -353,8 +355,14 @@ static void fill_main(uint32_t bytes_written, uint32_t extra_flags,
 	result->video_pts = media.video_pts;
 	result->bytes_accepted = media.bytes_accepted;
 	result->bytes_written = bytes_written;
-	result->flags = state_flags() | extra_flags |
-		mapped_media_flags(media.oneshot_flags);
+	result->flags = state_flags() | extra_flags;
+}
+
+static void fill_main(uint32_t bytes_written, uint32_t extra_flags,
+	                  struct SDKMediaSessionMainResult *result)
+{
+	fill_main_state(bytes_written, extra_flags, result);
+	result->flags |= mapped_media_flags(media.oneshot_flags);
 	media.oneshot_flags = 0U;
 }
 
@@ -398,6 +406,7 @@ static void advance_video_pts(const struct SDKVideoStreamResult *video)
 
 void sdk_media_session_init(void)
 {
+	sdk_media_layer_reset();
 	memset(&media, 0, sizeof(media));
 	media.video_pts = SDK_MEDIA_NO_PTS;
 	media.pts_origin = SDK_MEDIA_NO_PTS;
@@ -420,6 +429,9 @@ int sdk_media_session_close_known(uint32_t session)
 
 void sdk_media_session_poison_core1(void)
 {
+	/* A session closed on core 1 but not yet retired has no active flag, and
+	 * its layer memory must not wait for a retire that may never come. */
+	sdk_media_layer_reset();
 	if (!media.active)
 		return;
 	/* sdk_video_stream_poison_core1_sessions() keeps the faulted slot alive
@@ -450,6 +462,7 @@ void sdk_media_session_close_retired(uint32_t session)
 		if (!media.shared)
 			overlay_video_session_closed(session);
 		media.close_retired = 1U;
+		sdk_media_layer_reset();
 	}
 }
 
@@ -753,7 +766,7 @@ uint16_t sdk_media_session_status(
 	struct SDKMediaSessionStatusResult *result)
 {
 	if (!result || session == 0U || flags != 0U ||
-	    page > SDK_MEDIA_STATUS_OUTPUT)
+	    page > SDK_MEDIA_STATUS_SUBPICTURE)
 		return SDK_STATUS_BAD_REQUEST;
 	if (!active_session(session))
 		return SDK_STATUS_BAD_HANDLE;
@@ -834,6 +847,11 @@ uint16_t sdk_media_session_status(
 			result->value[2] = media.output.last_us;
 			result->value[3] = SDK_MEDIA_OUTPUT_FLAGS_SUPPORTED;
 		}
+	} else if (page == SDK_MEDIA_STATUS_SUBPICTURE) {
+		uint32_t layer_flags;
+
+		sdk_media_layer_status(session, &layer_flags, result->value);
+		result->flags = layer_flags;
 	} else {
 		uint32_t frame_bytes = audio_frame_bytes();
 		uint64_t retired_bytes;
@@ -1062,6 +1080,23 @@ int sdk_media_session_output_shared(uint32_t session)
 	if (!active_session(session))
 		return -1;
 	return media.shared ? 1 : 0;
+}
+
+int sdk_media_session_coded_size(uint32_t session, uint32_t *width,
+	                             uint32_t *height)
+{
+	if (!active_session(session))
+		return 0;
+	*width = media.width;
+	*height = media.height;
+	return 1;
+}
+
+void sdk_media_session_subpicture_reply(
+	uint32_t extra_flags, struct SDKMediaSessionMainResult *result)
+{
+	/* The one-shot timeline flags stay for the next DECODE or PRESENT. */
+	fill_main_state(0U, extra_flags, result);
 }
 
 uint16_t sdk_media_session_output_config(

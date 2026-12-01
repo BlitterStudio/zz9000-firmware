@@ -153,6 +153,18 @@ void overlay_path_snapshot(uint32_t session, struct overlay_path_info *out)
 	(void)session;
 }
 
+/* The subpicture layer has its own tests (media_layer_test.c); a session
+ * without one reports page 7 as zero and has nothing to release. */
+void sdk_media_layer_reset(void) {}
+
+void sdk_media_layer_status(uint32_t session, uint32_t *flags,
+	                        uint64_t value[4])
+{
+	(void)session;
+	*flags = 0U;
+	memset(value, 0, 4U * sizeof(value[0]));
+}
+
 int sdk_mailbox_enqueue_internal(uint32_t opcode, const void *params,
 	                             uint32_t params_len)
 {

@@ -8,9 +8,10 @@ WEBM_MODULE_SRC := $(FIRMWARE_SRC)/../modules/webm
 test: build/media_session_test build/video_stream_test \
 	build/media_overlay_source_test build/overlay_present_test \
 	build/media_output_test build/media_shared_output_test \
-	build/media_subpicture_test
+	build/media_subpicture_test build/media_layer_test
 	build/media_output_test
 	build/media_subpicture_test
+	build/media_layer_test
 	build/media_shared_output_test
 	build/media_session_test
 	build/video_stream_test
@@ -22,6 +23,11 @@ test: build/media_session_test build/video_stream_test \
 build/media_session_test: media_session_test.c \
 	$(FIRMWARE_SRC)/sdk_media_session.c \
 	$(FIRMWARE_SRC)/sdk_media_session.h \
+	$(FIRMWARE_SRC)/sdk_media_layer.c \
+	$(FIRMWARE_SRC)/sdk_media_layer.h \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+	$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/card_pool.h \
+	$(FIRMWARE_SRC)/sdk_smp_lock.c \
 	$(FIRMWARE_SRC)/sdk_media_output.c \
 	$(FIRMWARE_SRC)/sdk_media_output.h \
 	$(FIRMWARE_SRC)/sdk_mailbox.h \
@@ -34,9 +40,25 @@ build/media_session_test: media_session_test.c \
 	mkdir -p build
 	$(CC) $(CFLAGS) -DSDK_MEDIA_HOST_TEST=1 -I$(FIRMWARE_SRC) -o $@ \
 		media_session_test.c $(FIRMWARE_SRC)/sdk_media_session.c \
+		$(FIRMWARE_SRC)/sdk_media_layer.c \
+		$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+		$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/sdk_smp_lock.c \
 		$(FIRMWARE_SRC)/sdk_media_output.c \
 		$(FIRMWARE_SRC)/sdk_media_profile.c \
 		$(FIRMWARE_SRC)/sdk_video_yuy2.c
+
+# The layer manager runs against the real card pool and the real engine.
+build/media_layer_test: media_layer_test.c \
+	$(FIRMWARE_SRC)/sdk_media_layer.c $(FIRMWARE_SRC)/sdk_media_layer.h \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+	$(FIRMWARE_SRC)/sdk_media_subpicture.h \
+	$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/card_pool.h \
+	$(FIRMWARE_SRC)/sdk_smp_lock.c $(FIRMWARE_SRC)/sdk_mailbox.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DSDK_MEDIA_HOST_TEST=1 -I$(FIRMWARE_SRC) -o $@ \
+		media_layer_test.c $(FIRMWARE_SRC)/sdk_media_layer.c \
+		$(FIRMWARE_SRC)/sdk_media_subpicture.c \
+		$(FIRMWARE_SRC)/card_pool.c $(FIRMWARE_SRC)/sdk_smp_lock.c
 
 # The subpicture engine is pure computation; the test builds it on its own
 # and, with --bench, prints the decode and blend cost on the host.

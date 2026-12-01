@@ -4,14 +4,36 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#define _GNU_SOURCE
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 
+#include "card_pool.h"
 #include "overlay_path.h"
+#include "sdk_media_layer.h"
 #include "sdk_media_profile.h"
 #include "sdk_mailbox.h"
 #include "sdk_media_session.h"
 #include "sdk_video_stream.h"
+
+/* Platform seams of the card pool, which holds the layer's memory. */
+int smp_cpu_id(void) { return 0; }
+uint32_t smp_local_irq_save(void) { return 0U; }
+void smp_local_irq_restore(uint32_t saved) { (void)saved; }
+void smp_raw_spin_lock(volatile uint32_t *w) { *w = 1U; }
+void smp_raw_spin_unlock(volatile uint32_t *w) { *w = 0U; }
+int smp_raw_spin_try_lock(volatile uint32_t *w)
+{
+	if (*w != 0U)
+		return 0;
+	*w = 1U;
+	return 1;
+}
+
+#define LAYER_POOL_BASE 0x30000000U
+#define LAYER_POOL_SIZE 0x00400000U
 
 static uint32_t mock_session = 7U;
 static uint32_t mock_frame_number;
@@ -584,10 +606,10 @@ static int test_presentation_status_page(void)
 	    (status.flags & SDK_MEDIA_PRESENT_ACTIVE) == 0U)
 		return 11;
 
-	/* The page bound is the output page: 7 is rejected, and a non-zero
+	/* The page bound is the subpicture page: 8 is rejected, and a non-zero
 	 * flags word remains rejected on the presentation page. */
-	if (sdk_media_session_status(mock_session, 7U, 0U, &status) !=
-	        SDK_STATUS_BAD_REQUEST)
+	if (sdk_media_session_status(mock_session, SDK_MEDIA_STATUS_SUBPICTURE + 1U,
+	                             0U, &status) != SDK_STATUS_BAD_REQUEST)
 		return 12;
 	if (sdk_media_session_status(mock_session,
 	                             SDK_MEDIA_STATUS_PRESENTATION, 1U,
@@ -1016,10 +1038,150 @@ static int test_release_client_unbinds_audio(void)
 	return 0;
 }
 
+/* The subpicture layer's memory follows the session: status page 7 is zero
+ * until a CONFIG, and the layer owner holds no pool blocks after every way a
+ * session can end. */
+static unsigned layer_blocks(void)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < card_pool.block_count; i++) {
+		if (card_pool.blocks[i].owner == SDK_MEDIA_LAYER_OWNER)
+			n++;
+	}
+	return n;
+}
+
+static int layer_failures;
+
+#define LCHECK(expr) do { \
+	if (!(expr)) { \
+		layer_failures++; \
+		printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+	} \
+} while (0)
+
+/* A session with a CONFIG and one INDEX8 unit: a map cache and a unit block. */
+static void layer_open_session(void)
+{
+	static uint8_t bitmap[8 + 1024];
+	struct SDKMediaSessionBegin begin;
+	struct SDKMediaSessionMainResult result;
+	uint32_t config[10] = { SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U, 0U, 0U,
+		                    0U, 0U, 0U, 0U, 0U, 0U };
+	uint32_t unit[10] = { 0U, 0U, sizeof(bitmap),
+		                  SDK_MEDIA_SUBPICTURE_FORMAT_INDEX8, 0U, 1000U,
+		                  (8U << 16) | 4U, (4U << 16) | 2U, 0U, 0U };
+
+	reset_mocks();
+	sdk_media_session_init();
+	fill_begin(&begin);
+	LCHECK(sdk_media_session_begin(&begin, &result) == SDK_STATUS_OK);
+	LCHECK(sdk_media_layer_config(mock_session, config, 320U, 240U) ==
+	       SDK_STATUS_OK);
+	LCHECK(sdk_media_layer_unit(mock_session, unit, bitmap) == SDK_STATUS_OK);
+	LCHECK(layer_blocks() == 2U);
+}
+
+static int test_subpicture_layer(void)
+{
+	struct SDKMediaSessionBegin begin;
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaSessionStatusResult status;
+	uint32_t config[10] = { SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U, 0U, 0U,
+		                    0U, 0U, 0U, 0U, 0U, 0U };
+	unsigned i;
+
+	layer_failures = 0;
+	sdk_media_session_init();
+
+	/* Page 7 of a session that never sent CONFIG is all zero. */
+	reset_mocks();
+	fill_begin(&begin);
+	LCHECK(sdk_media_session_begin(&begin, &result) == SDK_STATUS_OK);
+	LCHECK(sdk_media_session_status(mock_session, SDK_MEDIA_STATUS_SUBPICTURE,
+	                                0U, &status) == SDK_STATUS_OK);
+	LCHECK(status.page == SDK_MEDIA_STATUS_SUBPICTURE && status.flags == 0U);
+	for (i = 0; i < 4U; i++)
+		LCHECK(status.value[i] == 0U);
+	LCHECK(sdk_media_session_close(mock_session, 0U, &result) ==
+	       SDK_STATUS_OK);
+	sdk_media_session_close_retired(mock_session);
+
+	/* After a CONFIG and a unit: configured, one unit received. The layer
+	 * keeps its memory until the close is retired, then lets go of it. */
+	layer_open_session();
+	LCHECK(sdk_media_session_status(mock_session, SDK_MEDIA_STATUS_SUBPICTURE,
+	                                0U, &status) == SDK_STATUS_OK);
+	LCHECK(status.flags == SDK_MEDIA_SUBPICTURE_STATUS_CONFIGURED &&
+	       (status.value[0] >> 32) == 1U &&
+	       status.value[1] == SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES &&
+	       status.value[3] != 0U);
+	LCHECK(sdk_media_session_close(mock_session, 0U, &result) ==
+	       SDK_STATUS_OK);
+	LCHECK(layer_blocks() == 2U);
+	sdk_media_session_close_retired(mock_session);
+	LCHECK(layer_blocks() == 0U);
+	/* A late or repeated retire finds nothing to do. */
+	sdk_media_session_close_retired(mock_session);
+	LCHECK(layer_blocks() == 0U);
+
+	/* A new session after the CLOSE starts from a clean layer. */
+	reset_mocks();
+	fill_begin(&begin);
+	LCHECK(sdk_media_session_begin(&begin, &result) == SDK_STATUS_OK);
+	LCHECK(sdk_media_session_status(mock_session, SDK_MEDIA_STATUS_SUBPICTURE,
+	                                0U, &status) == SDK_STATUS_OK);
+	LCHECK(status.flags == 0U && status.value[0] == 0U &&
+	       status.value[2] == 0U && status.value[3] == 0U);
+	LCHECK(sdk_media_layer_config(mock_session, config, 320U, 240U) ==
+	       SDK_STATUS_OK);
+	LCHECK(layer_blocks() == 1U && sdk_media_layer_state()->serial == 0U);
+	LCHECK(sdk_media_session_close(mock_session, 0U, &result) ==
+	       SDK_STATUS_OK);
+	sdk_media_session_close_retired(mock_session);
+	LCHECK(layer_blocks() == 0U);
+
+	/* A core-1 fault after a close that was never retired: the session is
+	 * no longer active, and the layer still lets go. */
+	layer_open_session();
+	LCHECK(sdk_media_session_close(mock_session, 0U, &result) ==
+	       SDK_STATUS_OK);
+	LCHECK(layer_blocks() == 2U);
+	sdk_media_session_poison_core1();
+	LCHECK(layer_blocks() == 0U);
+	sdk_media_session_poison_core1();
+	sdk_media_session_close_retired(mock_session);
+	LCHECK(layer_blocks() == 0U);
+
+	/* A core-1 fault with the session active. */
+	layer_open_session();
+	sdk_media_session_poison_core1();
+	LCHECK(layer_blocks() == 0U);
+
+	/* Mailbox re-initialisation forgets the session without a retire. */
+	layer_open_session();
+	sdk_media_session_init();
+	LCHECK(layer_blocks() == 0U);
+	sdk_media_session_init();
+	LCHECK(layer_blocks() == 0U);
+	return layer_failures;
+}
+
 
 int main(void)
 {
 	int rc;
+
+	if (mmap((void *)(uintptr_t)LAYER_POOL_BASE, LAYER_POOL_SIZE,
+	         PROT_READ | PROT_WRITE,
+	         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+	         0) == MAP_FAILED)
+		return 1;
+	card_pool_init(&card_pool);
+	card_pool_add_range(&card_pool, LAYER_POOL_BASE,
+	                    LAYER_POOL_BASE + LAYER_POOL_SIZE, 0);
+	card_pool_open_range(&card_pool, 0);
 
 	rc = test_exact_abi_mirror();
 	if (rc != 0) return 10 + rc;
@@ -1043,5 +1205,7 @@ int main(void)
 	if (rc != 0) return 210 + rc;
 	rc = test_release_client_unbinds_audio();
 	if (rc != 0) return 250 + rc;
+	rc = test_subpicture_layer();
+	if (rc != 0) return 20;
 	return 0;
 }
