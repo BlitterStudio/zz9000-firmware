@@ -53,7 +53,7 @@ int sdk_subpic_pts_from_words(uint32_t hi, uint32_t lo, uint8_t *kind,
 /* ---- colours ---------------------------------------------------------- */
 
 /* Y = 16 + i * 219 / 15 for i = 0..15, Cb = Cr = 128. */
-static const struct SDKSubpicColor grey_ramp_table[16] = {
+static const struct SDKSubpicColor grey_ramp[16] = {
 	{ 16U, 128U, 128U, 255U }, { 30U, 128U, 128U, 255U },
 	{ 45U, 128U, 128U, 255U }, { 59U, 128U, 128U, 255U },
 	{ 74U, 128U, 128U, 255U }, { 89U, 128U, 128U, 255U },
@@ -64,14 +64,9 @@ static const struct SDKSubpicColor grey_ramp_table[16] = {
 	{ 220U, 128U, 128U, 255U }, { 235U, 128U, 128U, 255U },
 };
 
-static const struct SDKSubpicColor *grey_ramp(void)
-{
-	return grey_ramp_table;
-}
-
 void sdk_subpic_grey_ramp(struct SDKSubpicColor clut[16])
 {
-	memcpy(clut, grey_ramp(), 16U * sizeof(clut[0]));
+	memcpy(clut, grey_ramp, 16U * sizeof(clut[0]));
 }
 
 void sdk_subpic_clut_from_bytes(const uint8_t *be, struct SDKSubpicColor clut[16])
@@ -92,8 +87,13 @@ uint8_t sdk_subpic_contrast_alpha(unsigned contrast)
 	return contrast ? (uint8_t)(contrast * 16U + 15U) : 0U;
 }
 
-/* The bias keeps the sums positive so the shift is a plain floor division:
- * 128 + floor(v / 256) = floor((v + 32768) / 256). */
+/* Rounding, then the 128 offset of Cb and Cr folded into one shift so the sum
+ * stays positive: 128 + ((v + 128) >> 8) = (v + 128 + 32768) >> 8. */
+static uint8_t chroma(int32_t v)
+{
+	return (uint8_t)((v + 128 + 32768) >> 8);
+}
+
 struct SDKSubpicColor sdk_subpic_argb_to_ycc(uint32_t argb)
 {
 	int32_t r = (int32_t)((argb >> 16) & 255U);
@@ -102,8 +102,8 @@ struct SDKSubpicColor sdk_subpic_argb_to_ycc(uint32_t argb)
 	struct SDKSubpicColor c;
 
 	c.y = (uint8_t)(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8));
-	c.cb = (uint8_t)((-38 * r - 74 * g + 112 * b + 128 + 32768) >> 8);
-	c.cr = (uint8_t)((112 * r - 94 * g - 18 * b + 128 + 32768) >> 8);
+	c.cb = chroma(-38 * r - 74 * g + 112 * b);
+	c.cr = chroma(112 * r - 94 * g - 18 * b);
 	c.a = (uint8_t)(argb >> 24);
 	return c;
 }
@@ -333,6 +333,14 @@ void sdk_subpic_clut_drop_pending(struct SDKSubpicClutTimeline *t)
 		t->pending[i].used = 0;
 }
 
+static void highlight_drop_pending(struct SDKSubpicHighlightTimeline *t)
+{
+	unsigned i;
+
+	for (i = 0; i < SDK_SUBPIC_HIGHLIGHT_PENDING; i++)
+		t->pending[i].used = 0;
+}
+
 int sdk_subpic_highlight_add(struct SDKSubpicHighlightTimeline *t,
 	                         const struct SDKSubpicHighlight *h,
 	                         uint8_t start_kind, uint64_t start,
@@ -344,8 +352,7 @@ int sdk_subpic_highlight_add(struct SDKSubpicHighlightTimeline *t,
 	if (h->x0 > h->x1 || h->y0 > h->y1)
 		return SDK_SUBPIC_BAD;
 	if (start_kind == SDK_SUBPIC_START_NEXT) {
-		for (i = 0; i < SDK_SUBPIC_HIGHLIGHT_PENDING; i++)
-			t->pending[i].used = 0;
+		highlight_drop_pending(t);
 		e = &t->pending[0];
 	} else {
 		for (i = 0; i < SDK_SUBPIC_HIGHLIGHT_PENDING; i++) {
@@ -369,11 +376,8 @@ int sdk_subpic_highlight_add(struct SDKSubpicHighlightTimeline *t,
 
 void sdk_subpic_highlight_clear(struct SDKSubpicHighlightTimeline *t)
 {
-	unsigned i;
-
 	t->active.used = 0;
-	for (i = 0; i < SDK_SUBPIC_HIGHLIGHT_PENDING; i++)
-		t->pending[i].used = 0;
+	highlight_drop_pending(t);
 }
 
 /* ---- selection -------------------------------------------------------- */
@@ -484,7 +488,7 @@ static void select_clut(const struct SDKSubpicClutTimeline *t, int clock_known,
 	struct order_key best = { 0, 0, 0 };
 	unsigned i;
 
-	sel->clut = grey_ramp();
+	sel->clut = grey_ramp;
 	sel->clut_src = SDK_SUBPIC_SRC_NONE;
 	sel->clut_limit = t->next_serial;
 	if (t->active.used) {
@@ -720,9 +724,14 @@ int sdk_subpic_unit_victim(const struct SDKSubpicUnit *units, unsigned n_units,
 
 /* ---- decode ----------------------------------------------------------- */
 
+static uint32_t map_stride(uint32_t w)
+{
+	return (w + 3U) / 4U;
+}
+
 uint32_t sdk_subpic_map_bytes(uint32_t w, uint32_t h)
 {
-	return ((w + 3U) / 4U) * h;
+	return map_stride(w) * h;
 }
 
 /* Nibble reader over [pos, end), both counted in nibbles. */
@@ -856,7 +865,7 @@ int sdk_subpic_decode(const uint8_t *unit, uint32_t len,
 	                  struct SDKSubpicExtent *rows,
 	                  struct SDKSubpicSurface *out)
 {
-	uint32_t w = st->w, h = st->h, stride = (w + 3U) / 4U;
+	uint32_t w = st->w, h = st->h, stride = map_stride(w);
 	int zero_present = (st->contrast & 15U) != 0U;
 	int ok = w != 0U && h != 0U && st->top < len && st->bottom < len;
 
@@ -1067,7 +1076,7 @@ static int row_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
 	rc->t1 = first_target((uint32_t)s->x + hi, b->raster_w, b->target_w);
 	if (rc->t0 >= rc->t1)
 		return 0;
-	stride = s->format == SDK_SUBPIC_FORMAT_INDEX8 ? s->w : (s->w + 3U) / 4U;
+	stride = s->format == SDK_SUBPIC_FORMAT_INDEX8 ? s->w : map_stride(s->w);
 	rc->prow = s->pixels + (size_t)ar * stride;
 	rc->ry = ry;
 	return 1;
