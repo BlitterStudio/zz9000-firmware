@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include "mmu_page.h"
+#include "minigl_ring_window.h"
 #include "xil_cache.h"
 #ifndef MMU_PAGE_HOST_TEST
 #include "xil_types.h"
@@ -33,6 +34,8 @@
 #define MMU_L1_SUPERSECTION    0x00040000U
 #define MMU_L1_ATTR_MASK       0x000FFFFFU
 #define MMU_SECTION_DDR_WB     0x00015DE6U
+#define MMU_SECTION_DDR_OUTER_NC 0x00014DE6U /* DDR_WB with TEX 101 -> 100 */
+#define MMU_SECTION_BYTES      (1U << MMU_SECTION_SHIFT)
 #define MMU_SECTION_NONCACHE   0x00011DE2U
 #define MMU_SECTION_STRONG     0x00000C02U
 
@@ -236,6 +239,80 @@ int mmu_page_set_noncacheable(uintptr_t page_addr)
 	Xil_DCacheFlushRange((INTPTR)page_addr, MMU_PAGE_SIZE);
 	return 1;
 }
+
+int mmu_section_set_ddr_outer_noncacheable(uintptr_t section_addr)
+{
+	uint32_t *l1 = l1_table();
+	uint32_t section;
+	uint32_t wanted;
+
+	if ((section_addr & (MMU_SECTION_BYTES - 1U)) != 0U ||
+	    (section_addr >> MMU_SECTION_SHIFT) >= MMU_SECTION_COUNT)
+		return 0;
+	section = (uint32_t)(section_addr >> MMU_SECTION_SHIFT);
+	wanted = (uint32_t)section_addr | MMU_SECTION_DDR_OUTER_NC;
+	if (l1[section] == wanted)
+		return 1;
+	/* Exactly the BSP's DDR section: not a page table, supersection,
+	 * non-cacheable, strongly ordered or read-only text mapping. */
+	if (l1[section] != ((uint32_t)section_addr | MMU_SECTION_DDR_WB))
+		return 0;
+
+	/* Write back and drop every line while the section is cacheable: a
+	 * dirty line evicted later would bypass the PL310 and could overwrite. */
+	Xil_DCacheFlushRange((INTPTR)section_addr, MMU_SECTION_BYTES);
+	/* Break before make: the memory type changes. */
+	l1[section] = 0U;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[section], sizeof(l1[section]));
+	sync_translation();
+	l1[section] = wanted;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[section], sizeof(l1[section]));
+	sync_translation();
+	if (page_change_hook)
+		page_change_hook(section, l1[section], 0);
+	/* Drop a clean line a speculative fill brought in before the TLB
+	 * invalidate took effect. */
+	Xil_DCacheFlushRange((INTPTR)section_addr, MMU_SECTION_BYTES);
+	return 1;
+}
+
+#if defined(MMU_PAGE_HOST_TEST) || ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+int mmu_section_set_ddr_normal_noncacheable(uintptr_t section_addr)
+{
+	uint32_t *l1 = l1_table();
+	uint32_t section;
+	uint32_t wanted;
+
+	if ((section_addr & (MMU_SECTION_BYTES - 1U)) != 0U ||
+	    (section_addr >> MMU_SECTION_SHIFT) >= MMU_SECTION_COUNT)
+		return 0;
+	section = (uint32_t)(section_addr >> MMU_SECTION_SHIFT);
+	wanted = (uint32_t)section_addr | MMU_SECTION_NONCACHE;
+	if (l1[section] == wanted)
+		return 1;
+	/* Exactly the BSP's DDR section: not a page table, supersection, outer-NC,
+	 * strongly ordered or read-only text mapping. */
+	if (l1[section] != ((uint32_t)section_addr | MMU_SECTION_DDR_WB))
+		return 0;
+
+	/* Write back and drop every line while the section is cacheable: a dirty
+	 * line evicted later would bypass the PL310 and could overwrite. */
+	Xil_DCacheFlushRange((INTPTR)section_addr, MMU_SECTION_BYTES);
+	/* Break before make: the memory type changes. */
+	l1[section] = 0U;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[section], sizeof(l1[section]));
+	sync_translation();
+	l1[section] = wanted;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[section], sizeof(l1[section]));
+	sync_translation();
+	if (page_change_hook)
+		page_change_hook(section, l1[section], 0);
+	/* Drop a clean line a speculative fill brought in before the TLB
+	 * invalidate took effect. */
+	Xil_DCacheFlushRange((INTPTR)section_addr, MMU_SECTION_BYTES);
+	return 1;
+}
+#endif
 
 int mmu_page_set_readonly_executable(uintptr_t start, uintptr_t end)
 {

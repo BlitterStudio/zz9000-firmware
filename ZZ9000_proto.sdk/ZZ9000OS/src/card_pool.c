@@ -81,6 +81,7 @@ int card_pool_add_range(card_pool_t *pool, uint32_t base, uint32_t end,
     r->end = end;
     r->open = 0;
     r->revocable = revocable ? 1 : 0;
+    r->dedicated = 0;
     return (int)pool->range_count++;
 }
 
@@ -185,14 +186,14 @@ static int permanent_class(uint32_t cls)
 
 static int range_allows(const card_pool_range_t *range, uint32_t cls)
 {
-    return range->open &&
+    return range->open && !range->dedicated &&
            !(range->revocable &&
              (permanent_class(cls) || cls == CARD_POOL_CLASS_APP ||
               cls == CARD_POOL_CLASS_APP_FRAMES));
 }
 
-uint32_t card_pool_alloc_aligned(card_pool_t *pool, uint32_t size,
-                                 uint32_t alignment, uint32_t owner)
+static uint32_t alloc_from(card_pool_t *pool, uint32_t size,
+                           uint32_t alignment, uint32_t owner, int dedicated)
 {
     uint32_t cls = CARD_POOL_OWNER_CLASS(owner);
     uint32_t rounded;
@@ -214,7 +215,8 @@ uint32_t card_pool_alloc_aligned(card_pool_t *pool, uint32_t size,
             const card_pool_range_t *range = &pool->ranges[r];
             uint32_t insert_at;
 
-            if (!range_allows(range, cls))
+            if (dedicated ? !(range->dedicated && range->open)
+                          : !range_allows(range, cls))
                 continue;
             addr = find_gap(pool, range, rounded, alignment, &insert_at);
             if (addr) {
@@ -232,6 +234,107 @@ uint32_t card_pool_alloc_aligned(card_pool_t *pool, uint32_t size,
     }
     sdk_smp_lock_release(&pool->lock);
     return addr;
+}
+
+uint32_t card_pool_alloc_aligned(card_pool_t *pool, uint32_t size,
+                                 uint32_t alignment, uint32_t owner)
+{
+    return alloc_from(pool, size, alignment, owner, 0);
+}
+
+uint32_t card_pool_alloc_dedicated(card_pool_t *pool, uint32_t size,
+                                   uint32_t owner)
+{
+    uint32_t cls = CARD_POOL_OWNER_CLASS(owner);
+
+    /* Only MiniGL command memory belongs here. */
+    if (cls != CARD_POOL_CLASS_MINIGL &&
+        !(cls >= CARD_POOL_CLASS_MINIGL_MODULE && cls <= CARD_POOL_CLASS_MINIGL_RIX))
+        return 0;
+    return alloc_from(pool, size, CARD_POOL_PAGE_BYTES, owner, 1);
+}
+
+int card_pool_carve_dedicated(card_pool_t *pool, uint32_t bytes,
+                              uint32_t *base_out)
+{
+    card_pool_range_t *top;
+    uint32_t base;
+    uint32_t i;
+    int index = -1;
+
+    if (!pool || !base_out || !bytes || (bytes & (CARD_POOL_DEDICATED_ALIGN - 1u)) ||
+        pool->range_count == 0u || pool->range_count >= CARD_POOL_MAX_RANGES)
+        return -1;
+    sdk_smp_lock_acquire(&pool->lock);
+    top = &pool->ranges[CARD_POOL_RANGE_PERMANENT];
+    if (!top->revocable && !top->dedicated &&
+        !(top->end & (CARD_POOL_DEDICATED_ALIGN - 1u)) &&
+        top->end - top->base > bytes) {
+        base = top->end - bytes;
+        /* No block may touch the carved top: the memory type is changed under
+         * it, which only an unused section tolerates. */
+        i = lower_bound(pool, base);
+        if ((i == pool->block_count || pool->blocks[i].addr >= top->end) &&
+            (i == 0u || pool->blocks[i - 1u].addr + pool->blocks[i - 1u].size <= base)) {
+            top->end = base;
+            index = card_pool_add_range(pool, base, base + bytes, 0);
+            if (index >= 0) {
+                pool->ranges[index].dedicated = 1;
+                *base_out = base;
+            } else {
+                top->end = base + bytes;
+            }
+        }
+    }
+    sdk_smp_lock_release(&pool->lock);
+    return index;
+}
+
+int card_pool_in_dedicated(const card_pool_t *pool, uint32_t addr,
+                           uint32_t length)
+{
+    for (uint32_t r = 0; r < pool->range_count; r++) {
+        const card_pool_range_t *range = &pool->ranges[r];
+
+        if (range->dedicated && range->open && addr >= range->base &&
+            addr < range->end && length <= range->end - addr)
+            return 1;
+    }
+    return 0;
+}
+
+int card_pool_has_dedicated(const card_pool_t *pool, int open_only)
+{
+    for (uint32_t r = 0; r < pool->range_count; r++)
+        if (pool->ranges[r].dedicated && (!open_only || pool->ranges[r].open))
+            return 1;
+    return 0;
+}
+
+uint32_t card_pool_dedicated_blocks(card_pool_t *pool, uint32_t owner,
+                                    uint32_t *bytes)
+{
+    uint32_t count = 0;
+    uint32_t total = 0;
+
+    sdk_smp_lock_acquire(&pool->lock);
+    for (uint32_t i = 0; i < pool->block_count; i++) {
+        const card_pool_block_t *b = &pool->blocks[i];
+
+        if (b->owner != owner)
+            continue;
+        for (uint32_t r = 0; r < pool->range_count; r++)
+            if (pool->ranges[r].dedicated && b->addr >= pool->ranges[r].base &&
+                b->addr < pool->ranges[r].end) {
+                count++;
+                total += b->size;
+                break;
+            }
+    }
+    sdk_smp_lock_release(&pool->lock);
+    if (bytes)
+        *bytes = total;
+    return count;
 }
 
 uint32_t card_pool_alloc(card_pool_t *pool, uint32_t size, uint32_t owner)

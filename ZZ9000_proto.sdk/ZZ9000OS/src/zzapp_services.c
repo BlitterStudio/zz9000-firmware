@@ -5668,11 +5668,13 @@ static void audio_note_underrun(struct zzapp_service_runtime *state)
 }
 
 #ifndef ZZAPP_HOST_TEST
+#if ZZAPP_PERF_COUNTERS
 static uint32_t runtime_pid(const struct zzapp_service_runtime *state)
 {
 	return ((const zzapp_rec_t *)(const void *)((const char *)state -
 		offsetof(zzapp_rec_t, services)))->hdr.pid;
 }
+#endif
 
 /* The app whose ring feeds a producer slot. The caller holds
  * g_slot_state_lock and uses the result inside the same section. */

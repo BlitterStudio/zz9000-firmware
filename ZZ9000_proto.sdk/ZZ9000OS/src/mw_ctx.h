@@ -14,6 +14,19 @@
 #include "mw_state.h"
 #include "mw_texture.h"
 
+/* An untracked direct-mailbox swap can submit the completed frame before a
+ * new back buffer is available. The next command that needs the back buffer
+ * acquires it; the original watchdog starts at the swap's first miss. */
+#ifndef ZZAPP_GL_LAZY_TARGET
+#define ZZAPP_GL_LAZY_TARGET 1
+#endif
+#if ZZAPP_GL_LAZY_TARGET
+#define MW_LAZY_TARGET 1
+#define MW_PRESENT_SELECT_DEFER (UINT32_MAX - 1U)
+#else
+#define MW_LAZY_TARGET 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -158,6 +171,22 @@ struct mw_ctx {
     uint32_t diag_framebuffer_readbacks;
     uint8_t diag_frame_ready[3];
     struct mw_ctx *next_active;
+#if MW_LAZY_TARGET
+    /* Untracked, direct, stencil-less swaps only.  nowait does the whole
+     * eager select but, where the eager one would wait, returns
+     * MW_PRESENT_SELECT_DEFER instead; resume is that wait, without the
+     * enqueue.  Both NULL leaves every swap eager. */
+    uint32_t (*present_select_nowait)(mw_ctx *c, uint32_t outgoing);
+    uint32_t (*present_select_resume)(mw_ctx *c, uint32_t outgoing);
+    /* Before another context takes the rasterizer: wait for the queued
+     * outgoing frame's fence (the eager deadline) and present it, once. */
+    void (*present_flush)(mw_ctx *c);
+    /* A swap returned with its outgoing frame submitted and queued but no next
+     * target yet: state.target.back is still `outgoing` and must not be used
+     * until mw_ctx_ensure_target() succeeds.  Cleared by it, by destroy. */
+    uint8_t target_deferred;
+    uint8_t deferred_outgoing;
+#endif
 };
 
 static inline void mw_ctx_retire_wire_draws(mw_ctx *c)
@@ -172,6 +201,19 @@ void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
                           float depth);
 struct MiniGLRasterPixels;
 int mw_ctx_draw_pixels_native(mw_ctx *c, const struct MiniGLRasterPixels *pixels);
+#if MW_LAZY_TARGET
+/* Complete a deferred swap: wait for and bind the next target.  1 when there
+ * is nothing deferred or the target is bound; 0 (present_lost set, GL error
+ * raised) when the surface was lost, exactly as the eager swap would have. */
+int mw_ctx_ensure_target(mw_ctx *c);
+/* The deferred swap can no longer get a target (watchdog, mailbox failure):
+ * the surface is lost exactly as when the eager swap fails. */
+void mw_ctx_target_lost(mw_ctx *c);
+/* A deferred swap's fence and present checks need the rasterizer on this
+ * context; put it back after another context used it (a rebind, as any
+ * command of this context would do).  1 when nothing was needed or it worked. */
+int mw_ctx_rebind_deferred(mw_ctx *c);
+#endif
 
 
 /* zzapp_gl adds presentation timing and reads the physical RGB565 samples. */

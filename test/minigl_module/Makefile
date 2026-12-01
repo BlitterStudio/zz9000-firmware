@@ -41,7 +41,7 @@ HOST := minigl_module_test.c module_arrays.c ../card_pool/host_card_pool.c \
 	$(FIRMWARE)/modules/minigl/minigl_module.c \
 	$(FIRMWARE)/modules/libzzm_rt/zzm_rt.c
 
-.PHONY: test test-display-lists test-pixels clean
+.PHONY: test test-display-lists test-pixels test-raw-sampler clean
 
 test: $(TARGET) $(PACKED_MODULE)
 	$(TARGET)
@@ -51,6 +51,9 @@ test-display-lists: $(TARGET) $(PACKED_MODULE)
 
 test-pixels: $(TARGET) $(PACKED_MODULE)
 	$(TARGET) --pixels
+
+test-raw-sampler: $(TARGET) $(PACKED_MODULE)
+	$(TARGET) --raw-sampler
 
 $(BUILD):
 	mkdir -p $@

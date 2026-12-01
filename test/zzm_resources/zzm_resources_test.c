@@ -494,9 +494,124 @@ static void test_orphaned_heap_lock_does_not_deadlock(void)
     CHECK(!held_lock_taken);
 }
 
+
+/* The ring window through the real module memory/cache services: the attribute is granted only for the
+ * MiniGL context classes and only from the dedicated window; ranges of 128 bytes or more inside it take the
+ * outer-NC clean, everything else (the 2-byte fence, other memory) the legacy path. */
+extern unsigned zzm_runtime_test_ring_cleans;
+extern unsigned zzm_runtime_test_ring_receipts;
+extern uint32_t zzm_runtime_test_receipt_owner;
+extern uint32_t zzm_runtime_test_receipt_address;
+extern uint32_t zzm_runtime_test_receipt_bytes;
+extern uint32_t zzm_runtime_test_receipt_count;
+extern unsigned zzm_runtime_test_ring_refusals;
+extern uint32_t zzm_runtime_test_ring_address;
+extern uint32_t zzm_runtime_test_ring_length;
+
+static void test_ring_window_service(void)
+{
+    const zzm_services_t *services = zzm_runtime_services_v3();
+    const zzm_memory_service_t *memory;
+    const zzm_cache_service_t *cache;
+    const uint32_t owner = ZZM_MODULE_OWNER(4U);
+    const uint32_t card_owner = CARD_POOL_OWNER(CARD_POOL_CLASS_MINIGL_CONTEXT, owner);
+    const uint32_t quota = 8U * CARD_POOL_PAGE_BYTES;
+    uint32_t base = 0U;
+    uint32_t ring;
+    uint32_t plain;
+    int range;
+
+    reset_resources();
+    memory = services->get_service(ZZM_SERVICE_MEMORY, ZZM_SERVICE_MEMORY_V3);
+    cache = services->get_service(ZZM_SERVICE_CACHE, ZZM_SERVICE_CACHE_V3);
+    CHECK(memory != 0 && cache != 0);
+    CHECK(memory->size >= offsetof(zzm_memory_service_t, alloc_attr) + sizeof(memory->alloc_attr));
+    CHECK(memory->alloc_attr != 0);
+    /* no window: the attribute is refused silently (no receipt, no refusal line), plain allocations as before */
+    zzm_runtime_test_ring_receipts = 0U;
+    zzm_runtime_test_ring_refusals = 0U;
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, 2U * CARD_POOL_PAGE_BYTES, 2048U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);
+    CHECK(zzm_runtime_test_ring_receipts == 0U && zzm_runtime_test_ring_refusals == 0U);
+    /* >= 128 KiB: a direct pool block (smaller ones come from the runtime's shared heap chunks) */
+    plain = memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, 2U * CARD_POOL_PAGE_BYTES, 64U,
+                               ZZM_MEMORY_ATTR_NONE);
+    CHECK(plain != 0U && !card_pool_in_dedicated(&card_pool, plain, 1U));
+    CHECK(card_pool.block_count == 1U);
+
+    /* a carved, closed window still refuses; opened, it grants */
+    range = card_pool_carve_dedicated(&card_pool, 0x00200000U, &base);
+    CHECK(range == 1 && base == 0x14000000U - 0x00200000U);
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, 2U * CARD_POOL_PAGE_BYTES, 2048U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);
+    CHECK(zzm_runtime_test_ring_refusals == 1U && zzm_runtime_test_ring_receipts == 0U);   /* "window not open" */
+    /* a closed (unconverted or failed) window gets no outer-NC publish either */
+    zzm_runtime_test_ring_cleans = 0U;
+    cache_clean_calls = 0U;
+    cache->dcache_clean(base + 4096U, 24000U);
+    CHECK(zzm_runtime_test_ring_cleans == 0U && cache_clean_calls == 1U);
+    card_pool_open_range(&card_pool, (uint32_t)range);
+    /* other attributes and other classes are refused */
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, CARD_POOL_PAGE_BYTES, 64U,
+                             ZZM_MEMORY_ATTR_NONCACHEABLE) == 0U);
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, CARD_POOL_PAGE_BYTES, 64U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING | ZZM_MEMORY_ATTR_NONCACHEABLE) == 0U);
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MEDIA, quota, CARD_POOL_PAGE_BYTES, 64U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_MODULE, quota, CARD_POOL_PAGE_BYTES, 64U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);
+    CHECK(card_pool.block_count == 1U);
+    CHECK(zzm_runtime_test_ring_receipts == 0U);                                  /* refusals leave no receipt */
+    /* quota is the plain allocation's quota */
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, quota, 64U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);        /* 8 pages + 2 in use */
+    CHECK(zzm_runtime_test_ring_refusals == 2U);                                  /* a quota refusal is receipted too */
+    CHECK(memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 0U, CARD_POOL_PAGE_BYTES, 64U,
+                             ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0U);
+    ring = memory->alloc_attr(owner, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, quota, 2U * CARD_POOL_PAGE_BYTES, 2048U,
+                              ZZM_MEMORY_ATTR_DEVICE_READ_RING);
+    CHECK(ring == base);
+    /* the receipt: exact owner, block address and size, and the owner's running count in the window */
+    CHECK(zzm_runtime_test_ring_receipts == 1U && zzm_runtime_test_receipt_owner == card_owner);
+    CHECK(zzm_runtime_test_receipt_address == ring && zzm_runtime_test_receipt_bytes == 2U * CARD_POOL_PAGE_BYTES);
+    CHECK(zzm_runtime_test_receipt_count == 1U);
+    CHECK(card_pool_block_owned(&card_pool, ring, 2U * CARD_POOL_PAGE_BYTES, card_owner));
+    CHECK(card_pool_in_dedicated(&card_pool, ring, 2U * CARD_POOL_PAGE_BYTES));
+
+    /* publication dispatch (owned and unowned entry points) */
+    zzm_runtime_test_ring_cleans = 0U;
+    cache_clean_calls = 0U;
+    cache->dcache_clean(ring + 2048U, 24000U);
+    CHECK(zzm_runtime_test_ring_cleans == 1U && cache_clean_calls == 0U);
+    CHECK(zzm_runtime_test_ring_address == ring + 2048U && zzm_runtime_test_ring_length == 24000U);
+    cache->dcache_clean(ring + 2048U, 127U);             /* shorter than the threshold: legacy */
+    cache->dcache_clean(ring + 2048U, 2U);               /* the fence clear: legacy flush */
+    CHECK(zzm_runtime_test_ring_cleans == 1U && cache_clean_calls == 2U);
+    cache->dcache_clean(plain, 24000U);                  /* ordinary memory: legacy */
+    cache->dcache_clean(base - 64U, 256U);               /* just below the window */
+    cache->dcache_clean(base + 0x00200000U - 64U, 256U); /* straddles its end */
+    CHECK(zzm_runtime_test_ring_cleans == 1U && cache_clean_calls == 5U);
+    CHECK(cache->dcache_clean_owned(card_owner, ring, 128U));
+    CHECK(zzm_runtime_test_ring_cleans == 2U && cache_clean_calls == 5U);
+    CHECK(!cache->dcache_clean_owned(CARD_POOL_OWNER(CARD_POOL_CLASS_MINIGL_CONTEXT, ZZM_MODULE_OWNER(5U)),
+                                     ring, 4096U));         /* another module: refused, nothing published */
+    CHECK(zzm_runtime_test_ring_cleans == 2U && cache_clean_calls == 5U);
+    CHECK(!cache->dcache_clean_owned(card_owner, ring, 3U * CARD_POOL_PAGE_BYTES));   /* past its block */
+    /* the fence invalidate path is the unchanged one */
+    cache_invalidate_calls = 0U;
+    CHECK(cache->dcache_invalidate_owned(card_owner, ring + 63488U, 2U));
+    CHECK(cache_invalidate_calls == 1U);
+    /* release returns the window pages; the pool is empty again */
+    CHECK(memory->free(ring, owner) == 1);
+    CHECK(memory->free(plain, owner) == 1);
+    CHECK(card_pool.block_count == 0U);
+    CHECK(card_pool_range_free_bytes(&card_pool, (uint32_t)range) == 0x00200000U);
+}
+
 int main(void)
 {
     test_typed_owner_quota_and_reclaim();
+    test_ring_window_service();
     test_small_allocations_share_chunks();
     test_owned_ops_cover_the_whole_module();
     test_host_window_palette_and_app_guard();

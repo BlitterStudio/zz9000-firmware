@@ -48,6 +48,7 @@ void smp_raw_spin_unlock(volatile uint32_t *w) { *w = 0u; }
 #define MINIGL(i)   CARD_POOL_OWNER(CARD_POOL_CLASS_MINIGL, (i))
 #define MINIGL_CONTEXT(i) CARD_POOL_OWNER(CARD_POOL_CLASS_MINIGL_CONTEXT, (i))
 #define APP(i)      CARD_POOL_OWNER(CARD_POOL_CLASS_APP, (i))
+#define MINIGL_RIX_OWNER(i) CARD_POOL_OWNER(CARD_POOL_CLASS_MINIGL_RIX, (i))
 
 static int failures = 0;
 static int checks = 0;
@@ -469,6 +470,172 @@ static void test_full_table(void)
     CHECK(card_pool_alloc(&pool, PAGE, MEDIA(1)) == A_BASE);
 }
 
+
+/* The dedicated command-ring window: carved off the top of the permanent range at boot,
+ * entered only by card_pool_alloc_dedicated() for MiniGL classes, otherwise ordinary pool
+ * blocks (owner, class accounting, release, quarantine, reset all unchanged). */
+static void ring_pool(void)
+{
+    card_pool_init(&pool);
+    card_pool_add_range(&pool, 0x10000000u, 0x10800000u, 0);   /* 8 MiB permanent */
+    card_pool_add_range(&pool, 0x10800000u, 0x11000000u, 1);   /* 8 MiB revocable tail */
+    card_pool_open_range(&pool, CARD_POOL_RANGE_PERMANENT);
+}
+
+static void test_dedicated_carve_refusals(void)
+{
+    uint32_t base = 0xdeadbeefu;
+    uint32_t filler;
+
+    ring_pool();
+    CHECK(card_pool_carve_dedicated(&pool, 0u, &base) == -1);
+    CHECK(card_pool_carve_dedicated(&pool, PAGE, &base) == -1);          /* not a section multiple */
+    CHECK(card_pool_carve_dedicated(&pool, MB(1) + PAGE, &base) == -1);
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), NULL) == -1);
+    CHECK(card_pool_carve_dedicated(&pool, MB(8), &base) == -1);         /* would take the whole range */
+    CHECK(card_pool_carve_dedicated(&pool, MB(16), &base) == -1);
+    CHECK(pool.range_count == 2u && pool.ranges[0].end == 0x10800000u && base == 0xdeadbeefu);
+    /* a block starting inside the carved top refuses it (none straddles the base) */
+    ring_pool();
+    filler = card_pool_alloc(&pool, MB(7), MEDIA(1));
+    CHECK(filler == 0x10000000u);
+    CHECK(card_pool_alloc(&pool, PAGE, MEDIA(2)) == 0x10000000u + MB(7));
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == -1);
+    CHECK(pool.range_count == 2u && pool.ranges[0].end == 0x10800000u);
+    /* a block that straddles the carved base refuses it (none starts inside the top) */
+    ring_pool();
+    filler = card_pool_alloc(&pool, MB(7) + MB(1) / 2, MEDIA(1));
+    CHECK(filler == 0x10000000u);
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == -1);
+    CHECK(pool.range_count == 2u && pool.ranges[0].end == 0x10800000u);
+    /* a block that ends exactly at the carved base is fine */
+    ring_pool();
+    filler = card_pool_alloc(&pool, MB(6), MEDIA(1));
+    CHECK(filler == 0x10000000u);
+    CHECK(card_pool_carve_dedicated(&pool, MB(2), &base) == 2 && base == 0x10600000u);
+    /* range table full: a second carve is refused */
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == -1);
+    /* the permanent range is the only source: a pool whose range 0 is revocable refuses */
+    card_pool_init(&pool);
+    card_pool_add_range(&pool, 0x10000000u, 0x10800000u, 1);
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == -1);
+    /* an end that is not section aligned refuses */
+    card_pool_init(&pool);
+    card_pool_add_range(&pool, 0x10000000u, 0x10800000u + PAGE, 0);
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == -1);
+}
+
+static void test_dedicated_window_ownership(void)
+{
+    uint32_t base = 0;
+    uint32_t a;
+    uint32_t b;
+    uint32_t i;
+    uint32_t perm_free;
+    int range;
+
+    ring_pool();
+    range = card_pool_carve_dedicated(&pool, MB(2), &base);
+    CHECK(range == 2 && base == 0x10600000u && (base & (CARD_POOL_DEDICATED_ALIGN - 1u)) == 0u);
+    CHECK(pool.ranges[CARD_POOL_RANGE_PERMANENT].end == base);
+    CHECK(pool.ranges[2].dedicated == 1 && pool.ranges[2].open == 0 && pool.ranges[2].revocable == 0);
+    CHECK(card_pool_has_dedicated(&pool, 0) == 1 && card_pool_has_dedicated(&pool, 1) == 0);
+    /* a closed range (conversion not done, or failed) is never "in": no outer-NC publish for it */
+    CHECK(card_pool_in_dedicated(&pool, base, MB(2)) == 0);
+    CHECK(card_pool_in_dedicated(&pool, base, 1u) == 0);
+    /* closed until the memory type is set */
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, MINIGL_CONTEXT(1)) == 0);
+    card_pool_open_range(&pool, 2u);
+    CHECK(card_pool_has_dedicated(&pool, 1) == 1 && card_pool_in_dedicated(&pool, base, MB(2)) == 1);
+    /* only MiniGL classes */
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, MEDIA(1)) == 0);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, FIRMWARE(1)) == 0);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, APP(1)) == 0);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, SDK_SURFACE(1)) == 0);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, 0u) == 0);
+    CHECK(pool.block_count == 0u);
+    /* normal allocations never enter it, even when the rest is full */
+    perm_free = card_pool_range_free_bytes(&pool, CARD_POOL_RANGE_PERMANENT);
+    CHECK(perm_free == MB(6));
+    for (i = 0; i < perm_free / PAGE; i++) {
+        a = card_pool_alloc(&pool, PAGE, MEDIA(1));
+        CHECK(a >= 0x10000000u && a + PAGE <= base);
+    }
+    CHECK(card_pool_alloc(&pool, PAGE, MEDIA(1)) == 0);
+    CHECK(card_pool_alloc(&pool, PAGE, MINIGL_CONTEXT(9)) == 0);
+    CHECK(card_pool_alloc_aligned(&pool, PAGE, MB(1), MINIGL_CONTEXT(9)) == 0);
+    CHECK(card_pool_available_bytes(&pool, MINIGL_CONTEXT(9)) == 0u);   /* the window is not "available" to normal users */
+    CHECK(card_pool_range_free_bytes(&pool, 2u) == MB(2));
+    /* the window: ordinary blocks with owner, class accounting and release */
+    a = card_pool_alloc_dedicated(&pool, 2u * PAGE, MINIGL_CONTEXT(1));
+    CHECK(a == base && card_pool_in_dedicated(&pool, a, 2u * PAGE));
+    CHECK(pool.class_used[CARD_POOL_CLASS_MINIGL_CONTEXT] == 2u * PAGE);
+    CHECK(card_pool_block_owned(&pool, a, 2u * PAGE, MINIGL_CONTEXT(1)) == 1);
+    CHECK(card_pool_range_owned(&pool, a + PAGE, PAGE, MINIGL_CONTEXT(1)) == 1);
+    CHECK(card_pool_range_owned(&pool, a + PAGE, PAGE, MINIGL_CONTEXT(2)) == 0);
+    CHECK(card_pool_free(&pool, a, MINIGL_CONTEXT(2)) == 0);             /* another owner cannot free it */
+    for (i = 1; i < 8u; i++)
+        CHECK(card_pool_alloc_dedicated(&pool, 2u * PAGE, MINIGL_CONTEXT(1)) == base + i * 2u * PAGE);
+    b = card_pool_alloc_dedicated(&pool, 2u * PAGE, MINIGL_RIX_OWNER(2));    /* a second context */
+    CHECK(b == base + 8u * 2u * PAGE);
+    for (i = 9; i < 16u; i++)
+        CHECK(card_pool_alloc_dedicated(&pool, 2u * PAGE, MINIGL_RIX_OWNER(2)) != 0u);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, MINIGL_CONTEXT(3)) == 0);   /* full: the caller falls back */
+    CHECK(card_pool_range_free_bytes(&pool, 2u) == 0u);
+    {
+        uint32_t held = 0u;
+
+        CHECK(card_pool_dedicated_blocks(&pool, MINIGL_CONTEXT(1), &held) == 8u && held == 8u * 2u * PAGE);
+        CHECK(card_pool_dedicated_blocks(&pool, MINIGL_RIX_OWNER(2), &held) == 8u && held == 8u * 2u * PAGE);
+        CHECK(card_pool_dedicated_blocks(&pool, MINIGL_CONTEXT(3), NULL) == 0u);
+    }
+    /* release_owner returns the window pages of that owner only */
+    CHECK(card_pool_release_owner(&pool, MINIGL_CONTEXT(1)) == 8u * 2u * PAGE);
+    CHECK(card_pool_range_free_bytes(&pool, 2u) == 8u * 2u * PAGE);
+    CHECK(card_pool_alloc_dedicated(&pool, 2u * PAGE, MINIGL_CONTEXT(3)) == base);
+    /* a fault quarantines the owner's blocks: they stay reserved, never recycled to anyone */
+    card_pool_quarantine_owner(&pool, MINIGL_RIX_OWNER(2));
+    CHECK(card_pool_release_owner(&pool, MINIGL_RIX_OWNER(2)) == 0u);
+    CHECK(card_pool_free(&pool, b, MINIGL_RIX_OWNER(2)) == 0);
+    CHECK(card_pool_range_free_bytes(&pool, 2u) == 7u * 2u * PAGE);
+    /* boundaries of the window test */
+    CHECK(card_pool_in_dedicated(&pool, base - 1u, 1u) == 0);
+    CHECK(card_pool_in_dedicated(&pool, base, MB(2)) == 1);
+    CHECK(card_pool_in_dedicated(&pool, base, MB(2) + 1u) == 0);
+    CHECK(card_pool_in_dedicated(&pool, base + MB(2) - 1u, 1u) == 1);
+    CHECK(card_pool_in_dedicated(&pool, base + MB(2) - 1u, 2u) == 0);
+    CHECK(card_pool_in_dedicated(&pool, base + MB(2), 1u) == 0);
+    CHECK(card_pool_in_dedicated(&pool, 0xfffffff0u, 0x100u) == 0);       /* no wrap */
+    CHECK(card_pool_in_dedicated(&pool, base, 0u) == 1);
+}
+
+static void test_dedicated_window_survives_resets(void)
+{
+    uint32_t base = 0;
+    uint32_t a;
+
+    ring_pool();
+    CHECK(card_pool_carve_dedicated(&pool, MB(1), &base) == 2);
+    card_pool_open_range(&pool, 2u);
+    a = card_pool_alloc_dedicated(&pool, PAGE, MINIGL_CONTEXT(1));
+    CHECK(a == base);
+    /* Amiga reset: the context is released like any MiniGL block; the revocable tail is not the window */
+    card_pool_open_range(&pool, CARD_POOL_RANGE_REVOCABLE);
+    CHECK(card_pool_has_lent(&pool) == 1);
+    card_pool_take_back_lent(&pool);
+    CHECK(pool.ranges[2].open == 1 && pool.ranges[CARD_POOL_RANGE_REVOCABLE].open == 0);
+    CHECK(card_pool_block_owned(&pool, a, PAGE, MINIGL_CONTEXT(1)) == 1);   /* take-back drops lent memory only */
+    card_pool_finish_amiga_reset(&pool, 1, 1);
+    CHECK(pool.block_count == 0u && pool.ranges[2].open == 1);
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, MINIGL_CONTEXT(2)) == base);
+    /* firmware-permanent classes keep their blocks but cannot be placed in the window at all */
+    CHECK(card_pool_alloc_dedicated(&pool, PAGE, FIRMWARE(1)) == 0);
+    /* a quarantined window block never reaches the Amiga and never frees */
+    card_pool_quarantine_minigl(&pool);
+    CHECK(card_pool_free(&pool, base, MINIGL_CONTEXT(2)) == 0);
+    CHECK(card_pool_can_lend_to_amiga(&pool) == 1);                       /* it is not in a revocable range */
+}
+
 static void test_card_setup(void)
 {
     uint32_t permanent;
@@ -736,6 +903,9 @@ int main(void)
     test_fence_guard_disabled_core_and_no_platform();
     test_fence_guard_healthy_reset_keeps_fastram_gate_ready();
     test_full_table();
+    test_dedicated_carve_refusals();
+    test_dedicated_window_ownership();
+    test_dedicated_window_survives_resets();
     test_card_setup();
     test_random();
     printf("card_pool: %d checks, %d failures\n", checks, failures);

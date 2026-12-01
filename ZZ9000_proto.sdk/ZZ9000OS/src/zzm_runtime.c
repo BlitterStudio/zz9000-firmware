@@ -8,6 +8,7 @@
 #include "l2_maint.h"
 #include "xtime_l.h"
 #include "card_pool.h"
+#include "minigl_ring_window.h"
 #include "memorymap.h"
 #include "sdk_palette.h"
 #include "surface_allocator.h"
@@ -516,6 +517,95 @@ static int module_create_owner(uint32_t module_id, uint32_t owner_class,
     return 1;
 }
 
+/* Native receipts, no per-submit work: one line per granted ring block (the owner, the exact block
+ * address and size, how many blocks that owner now holds in the window and their total), and one
+ * line per refusal of a well-formed ring request while a window exists. Both are capped per boot. */
+#define ZZM_RING_RECEIPT_LIMIT 64U
+#if defined(MINIGL_HOST_TEST)
+unsigned zzm_runtime_test_ring_receipts;
+uint32_t zzm_runtime_test_receipt_owner;
+uint32_t zzm_runtime_test_receipt_address;
+uint32_t zzm_runtime_test_receipt_bytes;
+uint32_t zzm_runtime_test_receipt_count;
+unsigned zzm_runtime_test_ring_refusals;
+#else
+static uint32_t ring_receipts_logged;
+static uint32_t ring_refusals_logged;
+#endif
+
+static void module_ring_receipt(uint32_t card_owner, uint32_t address, uint32_t bytes)
+{
+    uint32_t held = 0U;
+    uint32_t count = card_pool_dedicated_blocks(&card_pool, card_owner, &held);
+
+#if defined(MINIGL_HOST_TEST)
+    ++zzm_runtime_test_ring_receipts;
+    zzm_runtime_test_receipt_owner = card_owner;
+    zzm_runtime_test_receipt_address = address;
+    zzm_runtime_test_receipt_bytes = bytes;
+    zzm_runtime_test_receipt_count = count;
+    (void)held;
+#else
+    if (ring_receipts_logged < ZZM_RING_RECEIPT_LIMIT) {
+        ++ring_receipts_logged;
+        printf("[ring] alloc owner=%08lx addr=%08lx bytes=%lu n=%lu held=%luK\r\n",
+               (unsigned long)card_owner, (unsigned long)address,
+               (unsigned long)bytes, (unsigned long)count, (unsigned long)(held >> 10));
+    } else if (ring_receipts_logged == ZZM_RING_RECEIPT_LIMIT) {
+        ++ring_receipts_logged;
+        printf("[ring] further alloc receipts suppressed\r\n");
+    }
+#endif
+}
+
+static void module_ring_refusal(uint32_t card_owner, uint32_t bytes, const char *why)
+{
+#if defined(MINIGL_HOST_TEST)
+    ++zzm_runtime_test_ring_refusals;
+    (void)card_owner;
+    (void)bytes;
+    (void)why;
+#else
+    if (ring_refusals_logged < 8U) {
+        ++ring_refusals_logged;
+        printf("[ring] refused owner=%08lx bytes=%lu: %s\r\n",
+               (unsigned long)card_owner, (unsigned long)bytes, why);
+    }
+#endif
+}
+
+static uint32_t module_card_alloc_attr(uint32_t owner, uint32_t memory_class,
+                                       uint32_t quota, uint32_t bytes,
+                                       uint32_t alignment, uint32_t attributes)
+{
+    uint32_t card_owner;
+    uint32_t address;
+
+    if (attributes == ZZM_MEMORY_ATTR_NONE)
+        return module_card_alloc(owner, memory_class, quota, bytes, alignment);
+    if (attributes != ZZM_MEMORY_ATTR_DEVICE_READ_RING ||
+        (memory_class != ZZM_MEMORY_CLASS_MINIGL_CONTEXT &&
+         memory_class != ZZM_MEMORY_CLASS_MINIGL_APP_CONTEXT &&
+         memory_class != ZZM_MEMORY_CLASS_MINIGL_RIX))
+        return 0U;
+    card_owner = module_card_owner(owner, memory_class);
+    /* Same checks as module_card_alloc() for a direct block. */
+    if (!bytes || !quota || bytes > quota ||
+        module_owner_used(card_owner) > quota - bytes) {
+        if (card_pool_has_dedicated(&card_pool, 0))
+            module_ring_refusal(card_owner, bytes, "quota");
+        return 0U;
+    }
+    address = card_pool_alloc_dedicated(&card_pool, bytes, card_owner);
+    if (address != 0U)
+        module_ring_receipt(card_owner, address, bytes);
+    else if (card_pool_has_dedicated(&card_pool, 0))
+        module_ring_refusal(card_owner, bytes,
+                            card_pool_has_dedicated(&card_pool, 1) ? "window full"
+                                                                   : "window not open");
+    return address;
+}
+
 static uint32_t module_alloc_ex(uint32_t owner, uint32_t owner_class,
                                 uint32_t quota, uint32_t bytes,
                                 uint32_t alignment, uint32_t attributes)
@@ -604,8 +694,39 @@ static int module_p96_span(uint32_t address, uint32_t length)
 }
 #endif
 
+/* Ranges at least this long inside the dedicated ring window are published with
+ * the outer-NC path. Anything shorter (the 2-byte fence clear) keeps the
+ * clean-and-invalidate path, whose L2 operations are harmless on lines the
+ * PL310 never held. */
+#define ZZM_RING_FAST_MIN_BYTES 128U
+
+#if defined(MINIGL_HOST_TEST)
+unsigned zzm_runtime_test_ring_cleans;
+uint32_t zzm_runtime_test_ring_address;
+uint32_t zzm_runtime_test_ring_length;
+#endif
+
+static int module_ring_fast_clean(uint32_t address, uint32_t length)
+{
+    if (length < ZZM_RING_FAST_MIN_BYTES ||
+        !card_pool_in_dedicated(&card_pool, address, length))
+        return 0;
+#if defined(MINIGL_HOST_TEST)
+    ++zzm_runtime_test_ring_cleans;
+    zzm_runtime_test_ring_address = address;
+    zzm_runtime_test_ring_length = length;
+#elif ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+    l2_maint_dcache_publish_nc_range((intptr_t)address, length);
+#else
+    l2_maint_dcache_clean_outer_nc_range((intptr_t)address, length);
+#endif
+    return 1;
+}
+
 static void module_dcache_clean(uint32_t address, uint32_t length)
 {
+    if (module_ring_fast_clean(address, length))
+        return;
 #if !defined(MINIGL_HOST_TEST)
     if (module_p96_span(address, length)) {
         Xil_L1DCacheFlushRange(address, length);
@@ -702,6 +823,8 @@ static int module_dcache_clean_owned(uint32_t owner, uint32_t address,
 {
     if (!module_range_owned(owner, address, length))
         return 0;
+    if (module_ring_fast_clean(address, length))
+        return 1;
 #if !defined(MINIGL_HOST_TEST)
     if (module_p96_span(address, length))
         Xil_L1DCacheFlushRange(address, length);
@@ -1095,10 +1218,16 @@ static const zzm_core_service_t core_service = {
     ZZM_SERVICE_CORE_V3, sizeof(core_service), module_log, module_fault,
     module_time_us, module_fault_by_id, module_log_limited
 };
+#if defined(MINIGL_HOST_TEST) && defined(ZZM_TEST_OLD_MEMORY_SERVICE)
+/* Host test only: a firmware whose memory service ends before alloc_attr. */
+#define ZZM_MEMORY_SERVICE_SIZE offsetof(zzm_memory_service_t, alloc_attr)
+#else
+#define ZZM_MEMORY_SERVICE_SIZE sizeof(memory_service)
+#endif
 static const zzm_memory_service_t memory_service = {
-    ZZM_SERVICE_MEMORY_V3, sizeof(memory_service), module_card_alloc,
+    ZZM_SERVICE_MEMORY_V3, ZZM_MEMORY_SERVICE_SIZE, module_card_alloc,
     module_card_free, module_card_realloc, module_alloc_ex, module_realloc_ex,
-    module_quota_used
+    module_quota_used, module_card_alloc_attr
 };
 static const zzm_cache_service_t cache_service = {
     ZZM_SERVICE_CACHE_V3, sizeof(cache_service), module_dcache_clean,

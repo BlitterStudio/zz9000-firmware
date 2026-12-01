@@ -549,6 +549,113 @@ static void test_executable_mapping_invalidates_predictors(void)
 	zzapp_as_destroy(&as);
 }
 
+
+/* The MiniGL ring window's memory type (inner WBWA, outer NC) reaches the kernel template, every
+ * app's own table and every private mapping form of that physical section, exactly like the
+ * BSP's non-cacheable change: an alias with a different memory type would be mismatched. */
+static void test_outer_nc_section_reaches_private_mapping_forms(void)
+{
+	zzapp_as_t as;
+	const uint32_t table_va = ZZAPP_AS_WINDOW_BASE + 0x00400000U;
+	const uint32_t large_va = ZZAPP_AS_WINDOW_BASE + 0x00500000U;
+	const uint32_t section_va = ZZAPP_AS_WINDOW_BASE + 0x00600000U;
+	const uint32_t table_pa = 0x03401000U;
+	const uint32_t large_pa = 0x03410000U;
+	const uint32_t outer_nc = 0x03400000U | 0x14de6U;
+	const uint32_t frames[] = { 0x03400000U };
+	/* page descriptors: TEX [8:6], C [3], B [2], S [10] */
+	const uint32_t page_memory = (7U << 6) | (1U << 10) | (1U << 3) | (1U << 2);
+	const uint32_t page_expected = (4U << 6) | (1U << 10) | (1U << 2);
+	const uint32_t section_memory = (7U << 12) | (1U << 16) | (1U << 3) | (1U << 2);
+	const uint32_t section_expected = (4U << 12) | (1U << 16) | (1U << 2);
+	const uint32_t *l1;
+	const uint32_t *l2;
+	uint32_t i;
+
+	setup();
+	CHECK(zzapp_as_create(&as, 2U) == 0);
+	CHECK(zzapp_as_map_image(&as, table_va, table_pa, 4096U, ZZAPP_AS_IMAGE_RW) == 0);
+	CHECK(zzapp_as_map_image(&as, large_va, large_pa, 0x10000U, ZZAPP_AS_IMAGE_RX) == 0);
+	CHECK(zzapp_as_map_frames(&as, section_va, frames, 1U) == 0);
+	zzapp_as_mmu_page_changed(0x034U, outer_nc, NULL);
+
+	CHECK((zzapp_as_template()[0x034U] & section_memory) == section_expected);
+	CHECK((zzapp_as_l1(&as)[0x034U] & section_memory) == section_expected);
+	l2 = zzapp_as_l2_for(&as, table_va);
+	CHECK((l2[(table_va >> 12) & 0xffU] & 0xfffff000U) == table_pa);
+	CHECK((l2[(table_va >> 12) & 0xffU] & page_memory) == page_expected);
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_AP_MASK) == PAGE_USER_RW);   /* permissions unchanged */
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_XN) != 0U);
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_NG) != 0U);
+	l2 = zzapp_as_l2_for(&as, large_va);
+	for (i = 0U; i < 16U; i++) {
+		uint32_t mapped = l2[((large_va >> 12) & 0xffU) + i];
+
+		CHECK((mapped & 3U) == PAGE_SMALL);
+		CHECK((mapped & page_memory) == page_expected);
+		CHECK((mapped & PAGE_AP_MASK) == PAGE_USER_RO);
+		CHECK((mapped & PAGE_XN) == 0U);                               /* still executable */
+	}
+	l1 = zzapp_as_l1(&as);
+	CHECK((l1[section_va >> 20] & 0xfff00000U) == frames[0]);
+	CHECK((l1[section_va >> 20] & section_memory) == section_expected);
+	CHECK((l1[section_va >> 20] & SECTION_AP_MASK) == PAGE_USER_RW << 6);
+	CHECK((l1[section_va >> 20] & SECTION_NG) != 0U);
+	zzapp_as_destroy(&as);
+}
+
+/* The opt-in inner+outer non-cacheable window type (TEX=001 C=0 B=0) reaches the kernel template, every app's own
+ * table and every private mapping form of that physical section, like the BSP's own non-cacheable change. */
+static void test_normal_nc_section_reaches_private_mapping_forms(void)
+{
+	zzapp_as_t as;
+	const uint32_t table_va = ZZAPP_AS_WINDOW_BASE + 0x00400000U;
+	const uint32_t large_va = ZZAPP_AS_WINDOW_BASE + 0x00500000U;
+	const uint32_t section_va = ZZAPP_AS_WINDOW_BASE + 0x00600000U;
+	const uint32_t table_pa = 0x03401000U;
+	const uint32_t large_pa = 0x03410000U;
+	const uint32_t normal_nc = 0x03400000U | 0x11de2U;
+	const uint32_t frames[] = { 0x03400000U };
+	const uint32_t page_memory = (7U << 6) | (1U << 10) | (1U << 3) | (1U << 2);
+	const uint32_t page_expected = (1U << 6) | (1U << 10);
+	const uint32_t section_memory = (7U << 12) | (1U << 16) | (1U << 3) | (1U << 2);
+	const uint32_t section_expected = (1U << 12) | (1U << 16);
+	const uint32_t *l1;
+	const uint32_t *l2;
+	uint32_t i;
+
+	setup();
+	CHECK(zzapp_as_create(&as, 2U) == 0);
+	CHECK(zzapp_as_map_image(&as, table_va, table_pa, 4096U, ZZAPP_AS_IMAGE_RW) == 0);
+	CHECK(zzapp_as_map_image(&as, large_va, large_pa, 0x10000U, ZZAPP_AS_IMAGE_RX) == 0);
+	CHECK(zzapp_as_map_frames(&as, section_va, frames, 1U) == 0);
+	zzapp_as_mmu_page_changed(0x034U, normal_nc, NULL);
+
+	CHECK((zzapp_as_template()[0x034U] & section_memory) == section_expected);
+	CHECK((zzapp_as_l1(&as)[0x034U] & section_memory) == section_expected);
+	l2 = zzapp_as_l2_for(&as, table_va);
+	CHECK((l2[(table_va >> 12) & 0xffU] & 0xfffff000U) == table_pa);
+	CHECK((l2[(table_va >> 12) & 0xffU] & page_memory) == page_expected);
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_AP_MASK) == PAGE_USER_RW);   /* permissions unchanged */
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_XN) != 0U);
+	CHECK((l2[(table_va >> 12) & 0xffU] & PAGE_NG) != 0U);
+	l2 = zzapp_as_l2_for(&as, large_va);
+	for (i = 0U; i < 16U; i++) {
+		uint32_t mapped = l2[((large_va >> 12) & 0xffU) + i];
+
+		CHECK((mapped & 3U) == PAGE_SMALL);
+		CHECK((mapped & page_memory) == page_expected);
+		CHECK((mapped & PAGE_AP_MASK) == PAGE_USER_RO);
+		CHECK((mapped & PAGE_XN) == 0U);                               /* still executable */
+	}
+	l1 = zzapp_as_l1(&as);
+	CHECK((l1[section_va >> 20] & 0xfff00000U) == frames[0]);
+	CHECK((l1[section_va >> 20] & section_memory) == section_expected);
+	CHECK((l1[section_va >> 20] & SECTION_AP_MASK) == PAGE_USER_RW << 6);
+	CHECK((l1[section_va >> 20] & SECTION_NG) != 0U);
+	zzapp_as_destroy(&as);
+}
+
 static void test_attribute_change_reaches_private_mapping_forms(void)
 {
 	zzapp_as_t as;
@@ -1326,6 +1433,8 @@ int main(void)
 	test_frame_mapping_change_retires_by_section();
 	test_executable_mapping_invalidates_predictors();
 	test_attribute_change_reaches_private_mapping_forms();
+	test_outer_nc_section_reaches_private_mapping_forms();
+	test_normal_nc_section_reaches_private_mapping_forms();
 	test_typical_image_uses_large_descriptors();
 	test_large_alias_splits_on_attribute_change();
 	test_orphaned_as_lock_does_not_deadlock_destroy();

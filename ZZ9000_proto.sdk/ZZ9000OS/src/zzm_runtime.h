@@ -1,6 +1,7 @@
 #ifndef ZZM_RUNTIME_H
 #define ZZM_RUNTIME_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "zzm_format.h"
 
@@ -80,6 +81,11 @@ enum zzm_memory_attributes {
     ZZM_MEMORY_ATTR_NONE = 0U,
     ZZM_MEMORY_ATTR_HOST_VISIBLE = 1U << 0,
     ZZM_MEMORY_ATTR_NONCACHEABLE = 1U << 1,
+    /* Device-read command memory from the firmware's dedicated MiniGL ring
+     * window: outer non-cacheable, CPU-written and read only by the device
+     * (a device-written word in it needs the usual invalidate before the CPU
+     * reads it). Refused when there is no window or it is full. */
+    ZZM_MEMORY_ATTR_DEVICE_READ_RING = 1U << 2,
 };
 
 /* Resident module allocations use a namespace disjoint from session owners.
@@ -124,6 +130,11 @@ typedef struct zzm_memory_service {
                            uint32_t bytes, uint32_t alignment,
                            uint32_t attributes);
     uint32_t (*quota_used)(uint32_t owner, uint32_t owner_class);
+    /* Appended (size-gated): the plain alloc with explicit attributes. Only
+     * ZZM_MEMORY_ATTR_NONE and ZZM_MEMORY_ATTR_DEVICE_READ_RING are accepted. */
+    uint32_t (*alloc_attr)(uint32_t owner, uint32_t memory_class, uint32_t quota,
+                           uint32_t bytes, uint32_t alignment,
+                           uint32_t attributes);
 } zzm_memory_service_t;
 
 typedef struct zzm_cache_service {
@@ -338,6 +349,9 @@ void zzm_rt_set_context(uint32_t owner, uint32_t memory_class, uint32_t quota);
 void zzm_rt_get_context(zzm_allocation_context_t *out);
 void zzm_rt_log(const char *message);
 void zzm_rt_fault(const char *reason);
+/* memalign() with memory attributes; 0 when the firmware has no such service,
+ * refuses the attribute, or has no memory. Release with free(). */
+void *zzm_rt_memalign_attr(size_t alignment, size_t bytes, uint32_t attributes);
 void zzm_rt_dcache_clean(uint32_t address, uint32_t length);
 void zzm_rt_dcache_invalidate(uint32_t address, uint32_t length);
 int zzm_rt_dcache_clean_owned(uint32_t owner, uint32_t address,

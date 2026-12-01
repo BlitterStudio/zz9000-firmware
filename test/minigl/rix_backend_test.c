@@ -949,6 +949,99 @@ static void test_reupload_copy_on_writes(void)
     assert(!backend.textures[0].valid);
 }
 
+static void upload_16(MiniGLRixBackend *backend, uint32_t id)
+{
+    static uint32_t source[16U * 16U];
+
+    assert(minigl_rix_backend_upload_texture(backend, id, 0U, source, 16U, 16U,
+                                              ZZ9K_MGL_TEX_INTERNAL_RGB));
+}
+
+/* backend_texture starts from a per-id slot hint.  A hint is only a guess:
+ * ids sharing one, a slot another id now holds, a slot a pinned reupload
+ * moved, an evicted texture, a second backend and a reinitialized one must
+ * all resolve by what the slot holds. */
+static void test_texture_lookup_hints_stay_exact(void)
+{
+    MiniGLRixBackend backend;
+    MiniGLRixBackend other;
+    static struct model model;
+    static struct model other_model;
+    const uint32_t alias = 1U + MINIGL_RIX_TEXTURE_HINTS;
+    const MiniGLRixRecordedOp *op;
+    unsigned round;
+
+    init_backend(&backend, &model, 64U);
+    /* A zeroed hint reads slot 0, whose empty entry also holds id 0. */
+    assert(!minigl_rix_backend_texture_resident(&backend, 0U));
+    upload_16(&backend, 1U);
+    upload_16(&backend, alias);
+    for (round = 0U; round < 3U; ++round) {
+        assert(minigl_rix_backend_texture_resident(&backend, 1U));
+        assert(minigl_rix_backend_texture_resident(&backend, alias));
+    }
+    assert(!minigl_rix_backend_texture_resident(&backend, alias + MINIGL_RIX_TEXTURE_HINTS));
+    assert(minigl_rix_backend_texture_resident(&backend, alias));
+    assert(minigl_rix_backend_texture_resident(&backend, 1U));
+    assert(backend.texture_hint[1U] == 0U);
+    minigl_rix_backend_delete_texture(&backend, 1U);
+    upload_16(&backend, 5U);
+    assert(backend.textures[0].valid && backend.textures[0].id == 5U &&
+           backend.texture_hint[1U] == 0U);
+    assert(!minigl_rix_backend_texture_resident(&backend, 1U));
+    assert(minigl_rix_backend_texture_resident(&backend, 5U));
+    assert(minigl_rix_backend_texture_resident(&backend, alias));
+
+    init_backend(&backend, &model, 4U);
+    upload_16(&backend, 11U);
+    minigl_rix_backend_tex_params(&backend, 11U, GL_NEAREST, GL_NEAREST,
+                                  GL_REPEAT, GL_REPEAT);
+    assert(submit_texture(&backend, 11U));
+    assert(backend.texture_hint[11U] == 0U);
+    upload_16(&backend, 11U);
+    assert(backend.textures[0].deleted && backend.textures[1].valid &&
+           !backend.textures[1].deleted && backend.texture_hint[11U] == 0U);
+    assert(minigl_rix_backend_texture_resident(&backend, 11U));
+    assert(submit_texture(&backend, 11U));
+    op = &backend.ops[backend.op_count - 1U];
+    assert(op->texture_slot == 1U &&
+           op->texture_incarnation == backend.textures[1].incarnation);
+    assert(minigl_rix_backend_drain(&backend));
+    assert(!backend.textures[0].valid &&
+           minigl_rix_backend_texture_resident(&backend, 11U));
+
+    init_backend(&backend, &model, 2U);
+    upload_16(&backend, 1U);
+    minigl_rix_backend_tex_params(&backend, 1U, GL_NEAREST, GL_NEAREST,
+                                  GL_REPEAT, GL_REPEAT);
+    assert(submit_texture(&backend, 1U));
+    assert(minigl_rix_backend_drain(&backend));
+    upload_16(&backend, 2U);
+    assert(backend.texture_hint[1U] == 0U);
+    upload_16(&backend, 3U);
+    assert(!backend.textures[0].valid || backend.textures[0].id != 1U);
+    assert(!minigl_rix_backend_texture_resident(&backend, 1U));
+    assert(minigl_rix_backend_texture_resident(&backend, 2U));
+    assert(minigl_rix_backend_texture_resident(&backend, 3U));
+
+    init_backend(&backend, &model, 64U);
+    init_backend(&other, &other_model, 64U);
+    upload_16(&backend, 7U);
+    upload_16(&other, 8U);
+    upload_16(&other, 7U);
+    for (round = 0U; round < 2U; ++round) {
+        assert(minigl_rix_backend_texture_resident(&backend, 7U));
+        assert(minigl_rix_backend_texture_resident(&other, 7U));
+    }
+    assert(!minigl_rix_backend_texture_resident(&backend, 8U));
+    assert(minigl_rix_backend_texture_resident(&other, 8U));
+    assert(backend.texture_hint[7U] == 0U && other.texture_hint[7U] == 1U);
+    init_backend(&other, &other_model, 64U);
+    assert(!minigl_rix_backend_texture_resident(&other, 7U) &&
+           !minigl_rix_backend_texture_resident(&other, 8U));
+    assert(minigl_rix_backend_texture_resident(&backend, 7U));
+}
+
 static void test_abandon_retires_copy_only_after_engine_stop(void)
 {
     MiniGLRixBackend backend;
@@ -2879,7 +2972,8 @@ static unsigned ring_busy_count(const MiniGLRixBackend *backend)
     unsigned index, count = 0U;
 
     for (index = 0U; index < backend->command_buffer_count; ++index)
-        if (backend->ring_state[index] != MINIGL_RIX_RING_FREE)
+        if (backend->ring_state[index] != MINIGL_RIX_RING_FREE &&
+            backend->ring_state[index] != MINIGL_RIX_RING_BUILDING)
             ++count;
     return count;
 }
@@ -3603,6 +3697,7 @@ int main(void)
     test_lru_eviction_and_subimage_reupload();
     test_subimage_writes_only_rectangle_and_copy_on_writes();
     test_reupload_copy_on_writes();
+    test_texture_lookup_hints_stay_exact();
     test_abandon_retires_copy_only_after_engine_stop();
     test_texture_pool_growth();
     test_recorded_frame_replay();

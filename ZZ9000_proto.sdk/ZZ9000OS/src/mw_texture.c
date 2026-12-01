@@ -158,6 +158,24 @@ static uint32_t mw_tex_raw_pixel(const uint8_t *p, uint32_t format, uint32_t typ
     }
 }
 
+/* Decode one row of `width` texels.  GL_LUMINANCE of GL_UNSIGNED_BYTE (Quake's
+ * dynamic lightmaps) is one byte per texel, (L, L, L, 255); a byte has no byte
+ * order, so `swap` does not matter.  Every other layout takes the generic
+ * per-texel path, `pixel` bytes apart. */
+static void mw_tex_raw_row(uint32_t *dst, const uint8_t *src, uint32_t width,
+                           uint32_t pixel, uint32_t format, uint32_t type, int swap)
+{
+    uint32_t x;
+
+    if (format == 0x1909 && type == 0x1401) {
+        for (x = 0; x < width; ++x)
+            dst[x] = (uint32_t)src[x] * 0x01010100U | 0xffU;
+        return;
+    }
+    for (x = 0; x < width; ++x)
+        dst[x] = mw_tex_raw_pixel(src + (size_t)x * pixel, format, type, swap);
+}
+
 #if MW_TEXMGR_CARD_POOL
 #define MW_TEXMGR_ARENA_ALIGN 8U
 #define MW_TEXMGR_ARENA_NONE UINT32_MAX
@@ -469,6 +487,7 @@ mw_texture *mw_texmgr_get_or_create(mw_texture_manager *tm, uint32_t id)
     t->mag_filter = 0x2601U;
     t->wrap_s = 0x2901U;
     t->wrap_t = 0x2901U;
+    t->stale = 1U;
     tm->count++;
     return t;
 }
@@ -556,21 +575,52 @@ static int mw_texmgr_allocate_indices(mw_texture_manager *tm, mw_texture *t,
     return 1;
 }
 
+/* One level of the box filter: rebuild texels [x0,x1) x [y0,y1) of a w-wide
+ * level from the pw x ph level above it.  A source row or column past the
+ * edge repeats the last one, as the full generator always has. */
+static void mw_mip_fill(uint32_t *dst, uint32_t w, uint32_t x0, uint32_t y0,
+                        uint32_t x1, uint32_t y1, const uint32_t *src,
+                        uint32_t pw, uint32_t ph)
+{
+    uint32_t y, x;
+
+    for (y = y0; y < y1; ++y) {
+        uint32_t sy0 = y * 2U;
+        uint32_t sy1 = sy0 + 1U < ph ? sy0 + 1U : sy0;
+        for (x = x0; x < x1; ++x) {
+            uint32_t sx0 = x * 2U;
+            uint32_t sx1 = sx0 + 1U < pw ? sx0 + 1U : sx0;
+            uint32_t p00 = src[sy0 * pw + sx0];
+            uint32_t p10 = src[sy0 * pw + sx1];
+            uint32_t p01 = src[sy1 * pw + sx0];
+            uint32_t p11 = src[sy1 * pw + sx1];
+            uint32_t r = (((p00 >> 24) & 0xffU) + ((p10 >> 24) & 0xffU) +
+                          ((p01 >> 24) & 0xffU) + ((p11 >> 24) & 0xffU) + 2U) / 4U;
+            uint32_t g = (((p00 >> 16) & 0xffU) + ((p10 >> 16) & 0xffU) +
+                          ((p01 >> 16) & 0xffU) + ((p11 >> 16) & 0xffU) + 2U) / 4U;
+            uint32_t b = (((p00 >> 8) & 0xffU) + ((p10 >> 8) & 0xffU) +
+                          ((p01 >> 8) & 0xffU) + ((p11 >> 8) & 0xffU) + 2U) / 4U;
+            uint32_t a = ((p00 & 0xffU) + (p10 & 0xffU) +
+                          (p01 & 0xffU) + (p11 & 0xffU) + 2U) / 4U;
+            dst[y * w + x] = (r << 24) | (g << 16) | (b << 8) | a;
+        }
+    }
+}
+
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
 {
     uint32_t lvl;
 
     if (!t || !t->pixels[0] || !t->widths[0] || !t->heights[0])
         return 0;
+    t->stale = 1U;
     for (lvl = 1; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
         uint32_t pw = t->widths[lvl - 1U];
         uint32_t ph = t->heights[lvl - 1U];
         uint32_t w, h;
-        uint32_t *src = t->pixels[lvl - 1U];
-        uint32_t *dst;
-        uint32_t y, x, rem;
+        uint32_t rem;
 
-        if (!src || (pw <= 1U && ph <= 1U)) {
+        if (!t->pixels[lvl - 1U] || (pw <= 1U && ph <= 1U)) {
             for (rem = lvl; rem < MW_MAX_MIP_LEVELS; ++rem)
                 mw_texmgr_free_level(tm, t, rem);
             break;
@@ -583,33 +633,76 @@ int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
             mw_texmgr_free(tm, t->indices[lvl], &t->index_addresses[lvl]);
             t->indices[lvl] = NULL;
         }
-        dst = t->pixels[lvl];
         t->internal_rgb[lvl] = t->internal_rgb[0];
-        for (y = 0; y < h; ++y) {
-            uint32_t sy0 = y * 2U;
-            uint32_t sy1 = sy0 + 1U < ph ? sy0 + 1U : sy0;
-            for (x = 0; x < w; ++x) {
-                uint32_t sx0 = x * 2U;
-                uint32_t sx1 = sx0 + 1U < pw ? sx0 + 1U : sx0;
-                uint32_t p00 = src[sy0 * pw + sx0];
-                uint32_t p10 = src[sy0 * pw + sx1];
-                uint32_t p01 = src[sy1 * pw + sx0];
-                uint32_t p11 = src[sy1 * pw + sx1];
-                uint32_t r = (((p00 >> 24) & 0xffU) + ((p10 >> 24) & 0xffU) +
-                              ((p01 >> 24) & 0xffU) + ((p11 >> 24) & 0xffU) + 2U) / 4U;
-                uint32_t g = (((p00 >> 16) & 0xffU) + ((p10 >> 16) & 0xffU) +
-                              ((p01 >> 16) & 0xffU) + ((p11 >> 16) & 0xffU) + 2U) / 4U;
-                uint32_t b = (((p00 >> 8) & 0xffU) + ((p10 >> 8) & 0xffU) +
-                              ((p01 >> 8) & 0xffU) + ((p11 >> 8) & 0xffU) + 2U) / 4U;
-                uint32_t a = ((p00 & 0xffU) + (p10 & 0xffU) +
-                              (p01 & 0xffU) + (p11 & 0xffU) + 2U) / 4U;
-                dst[y * w + x] = (r << 24) | (g << 16) | (b << 8) | a;
-            }
-        }
+        mw_mip_fill(t->pixels[lvl], w, 0U, 0U, w, h, t->pixels[lvl - 1U], pw, ph);
         t->max_level = (uint8_t)lvl;
     }
     t->stale = 0U;
     return 1;
+}
+
+/* True when levels 1 up are exactly what mw_texmgr_generate_mips leaves: each
+ * level half the size of the one above (never below 1), the format flag of
+ * level 0, no index copy, and nothing past the 1x1 end of the chain. */
+static int mw_texmgr_chain_regular(const mw_texture *t)
+{
+    uint32_t lvl;
+
+    for (lvl = 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
+        uint32_t pw = t->widths[lvl - 1U];
+        uint32_t ph = t->heights[lvl - 1U];
+
+        if (pw <= 1U && ph <= 1U) {
+            for (; lvl < MW_MAX_MIP_LEVELS; ++lvl)
+                if (t->pixels[lvl])
+                    return 0;
+            return 1;
+        }
+        if (!t->pixels[lvl] || t->indices[lvl] ||
+            t->widths[lvl] != (pw > 1U ? pw / 2U : 1U) ||
+            t->heights[lvl] != (ph > 1U ? ph / 2U : 1U) ||
+            t->internal_rgb[lvl] != t->internal_rgb[0])
+            return 0;
+    }
+    return 1;
+}
+
+/* Refresh the texels of every level that depend on the rectangle just
+ * written to level 0, with the arithmetic of the full generator.  A texel
+ * (x, y) of a level comes from source columns 2x and 2x + 1 and rows 2y and
+ * 2y + 1, so the changed span of the next level is x / 2 through the last
+ * changed column / 2.  An odd last source column or row feeds no texel.
+ * The caller has checked the chain is regular. */
+static void mw_texmgr_regenerate_rect(mw_texture *t, uint32_t x, uint32_t y,
+                                      uint32_t width, uint32_t height,
+                                      mw_mip_update *update)
+{
+    uint32_t x0 = x, y0 = y, x1 = x + width, y1 = y + height;
+    uint32_t lvl;
+
+    for (lvl = 1U; lvl < MW_MAX_MIP_LEVELS && t->pixels[lvl]; ++lvl) {
+        uint32_t w = t->widths[lvl];
+        uint32_t h = t->heights[lvl];
+
+        x0 /= 2U;
+        y0 /= 2U;
+        x1 = (x1 - 1U) / 2U + 1U;
+        y1 = (y1 - 1U) / 2U + 1U;
+        if (x1 > w)
+            x1 = w;
+        if (y1 > h)
+            y1 = h;
+        if (x0 >= x1 || y0 >= y1)
+            return; /* nothing deeper changes; the rasterizer still needs the whole chain */
+        mw_mip_fill(t->pixels[lvl], w, x0, y0, x1, y1, t->pixels[lvl - 1U],
+                    t->widths[lvl - 1U], t->heights[lvl - 1U]);
+        update->rect[lvl].x = (uint16_t)x0;
+        update->rect[lvl].y = (uint16_t)y0;
+        update->rect[lvl].width = (uint16_t)(x1 - x0);
+        update->rect[lvl].height = (uint16_t)(y1 - y0);
+        update->levels = (uint8_t)lvl;
+    }
+    update->mode = MW_MIP_UPLOAD_RECT;
 }
 
 int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
@@ -646,6 +739,7 @@ int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t b
     t = mw_texmgr_get_or_create(tm, name);
     if (!t)
         return 0;
+    t->stale = 1U;
     if (!mw_texmgr_allocate_level(tm, t, level, width, height))
         return 0;
     t->base_format[level] = format;
@@ -700,12 +794,9 @@ int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t b
         row = ((source_width * pixel + alignment - 1) / alignment) * alignment;
         src = payload + 56 + (size_t)skip_rows * row + (size_t)skip_pixels * pixel;
 
-        for (y = 0; y < height; ++y) {
-            const uint8_t *src_row = src + (size_t)y * row;
-            uint32_t *dst_row = dst + (size_t)y * width;
-            for (x = 0; x < width; ++x)
-                dst_row[x] = mw_tex_raw_pixel(src_row + (size_t)x * pixel, format, type, swap);
-        }
+        for (y = 0; y < height; ++y)
+            mw_tex_raw_row(dst + (size_t)y * width, src + (size_t)y * row, width,
+                           pixel, format, type, swap);
     }
 
     if (level == 0 && t->generate_mipmap)
@@ -715,7 +806,8 @@ int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t b
 }
 
 int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
-                      const uint8_t palette[256][4], uint32_t palette_width)
+                      const uint8_t palette[256][4], uint32_t palette_width,
+                      mw_mip_update *update)
 {
     uint32_t name, level, xoffset, yoffset, width, height, format, type;
     uint32_t alignment, row_length, skip_rows, skip_pixels, swap, source;
@@ -724,6 +816,7 @@ int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t byt
     mw_texture *t;
     uint32_t *dst;
     uint32_t y, x;
+    int incremental;
 
     if (bytes < 60)
         return 0;
@@ -754,6 +847,16 @@ int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t byt
         yoffset > t->heights[level] || height > t->heights[level] - yoffset)
         return 0;
 
+    update->mode = MW_MIP_UPLOAD_ALL;
+    update->levels = 0U;
+    /* A rectangle of level 0 can refresh just the texels that depend on it
+     * when the chain is still the regeneration of level 0 and the rasterizer
+     * holds it. Any other write leaves the chain unproven until it is
+     * regenerated whole. */
+    incremental = level == 0U && width != 0U && height != 0U &&
+                  t->generate_mipmap && !t->stale && mw_texmgr_chain_regular(t);
+    if (!incremental)
+        t->stale = 1U;
     dst = t->pixels[level];
     if (t->indexed && format == 0x1900) {
         if (!mw_texmgr_allocate_indices(tm, t, level))
@@ -788,16 +891,15 @@ int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t byt
         row = ((source_width * pixel + alignment - 1) / alignment) * alignment;
         src = payload + 60 + (size_t)skip_rows * row + (size_t)skip_pixels * pixel;
 
-        for (y = 0; y < height; ++y) {
-            const uint8_t *src_row = src + (size_t)y * row;
-            uint32_t *dst_row = dst + (size_t)(yoffset + y) * t->widths[level] + xoffset;
-            for (x = 0; x < width; ++x)
-                dst_row[x] = mw_tex_raw_pixel(src_row + (size_t)x * pixel, format, type, swap);
-        }
+        for (y = 0; y < height; ++y)
+            mw_tex_raw_row(dst + (size_t)(yoffset + y) * t->widths[level] + xoffset,
+                           src + (size_t)y * row, width, pixel, format, type, swap);
     }
-    if (level == 0 && t->generate_mipmap)
+    if (level != 0U || !t->generate_mipmap)
+        return 1;
+    if (!incremental)
         return mw_texmgr_generate_mips(tm, t);
-
+    mw_texmgr_regenerate_rect(t, xoffset, yoffset, width, height, update);
     return 1;
 }
 

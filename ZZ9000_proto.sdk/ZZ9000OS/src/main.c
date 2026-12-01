@@ -83,6 +83,7 @@ void Xil_AssertNonVoid() {}
 #include "sdk_palette.h"
 #include "surface_allocator.h"
 #include "mmu_page.h"
+#include "minigl_ring_window.h"
 #include "zzapp_as.h"
 #include "zzapp_proto.h"
 #include "zzapp_rec.h"
@@ -1401,6 +1402,44 @@ int main() {
 	audio_scene_load_config();
 
 	card_pool_setup_card(&card_pool);
+#if defined(MINIGL_RASTERIX) && MINIGL_RASTERIX && ZZ9000_MINIGL_RING_WINDOW_BYTES
+	/* MiniGL command rings are written by the CPU and read by RasterIX.
+	 * Reserve whole sections so their cache policy cannot affect other
+	 * tenants in the card pool. Core 0 runs this before
+	 * any pool block exists and before core 1 starts (the translation table
+	 * template is copied after this). The range opens only once every section
+	 * has the type; a failure leaves it closed and the module on the ordinary
+	 * heap. */
+	_Static_assert((ZZ9000_MINIGL_RING_WINDOW_BYTES % CARD_POOL_DEDICATED_ALIGN) == 0u,
+		       "the ring window is whole 1 MiB sections");
+	{
+		uint32_t ring_base = 0U;
+		int ring_range = card_pool_carve_dedicated(
+			&card_pool, ZZ9000_MINIGL_RING_WINDOW_BYTES, &ring_base);
+		uint32_t offset;
+		int ring_ok = ring_range >= 0;
+
+		for (offset = 0U; ring_ok && offset < ZZ9000_MINIGL_RING_WINDOW_BYTES;
+		     offset += CARD_POOL_DEDICATED_ALIGN)
+#if ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+			ring_ok = mmu_section_set_ddr_normal_noncacheable(
+				(uintptr_t)(ring_base + offset));
+#else
+			ring_ok = mmu_section_set_ddr_outer_noncacheable(
+				(uintptr_t)(ring_base + offset));
+#endif
+		if (ring_ok)
+			card_pool_open_range(&card_pool, (uint32_t)ring_range);
+		printf("[ring] MiniGL command window %s: %u KiB at 0x%08x\r\n",
+#if ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+		       ring_ok ? "inner+outer non-cacheable" : "unavailable",
+#else
+		       ring_ok ? "outer non-cacheable" : "unavailable",
+#endif
+		       (unsigned)(ZZ9000_MINIGL_RING_WINDOW_BYTES >> 10),
+		       (unsigned)ring_base);
+	}
+#endif
 #if ZZ9000_SKIP_INITIAL_MEDIA_INIT
 	handle_amiga_reset(AMIGA_RESET_FAST);
 #else

@@ -397,6 +397,11 @@ static uint32_t mw_palette_get(uint32_t index)
 int mw_rix_abort_engines(void);
 static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address);
 static mw_ctx *g_raster_texture_context;
+#if MW_LAZY_TARGET
+static mw_ctx *g_target_deferred_ctx;
+static int mw_ctx_owns_current_target(const mw_ctx *c);
+static void mw_ctx_release_deferred_raster(const mw_ctx *other);
+#endif
 /* The context whose command buffers and targets the RasterIX backend uses. */
 static mw_ctx *g_rix_platform_ctx;
 static mw_ctx *g_active_contexts;
@@ -521,6 +526,34 @@ static void *mw_context_alloc_uninitialized(mw_ctx *c, uint32_t bytes,
     return (void *)aligned;
 #endif
 }
+
+#if defined(MINIGL_MODULE)
+/* RasterIX command buffers: CPU-written, read only by the device. Take them
+ * from the firmware's outer non-cacheable ring window when it has room, and
+ * from the ordinary heap otherwise (no window, a full one, older firmware).
+ * Layout and release are mw_context_alloc()'s. */
+static void *mw_context_alloc_command_ring(mw_ctx *c, uint32_t bytes,
+                                           uint32_t *address)
+{
+    uintptr_t aligned;
+    void *raw;
+
+    mw_context_select_allocation_owner(c);
+    raw = zzm_rt_memalign_attr(sizeof(void *),
+                               (size_t)bytes + MW_RIX_TARGET_ALIGNMENT - 1U + sizeof(raw),
+                               ZZM_MEMORY_ATTR_DEVICE_READ_RING);
+    if (raw == NULL)
+        return mw_context_alloc(c, bytes, address);
+    memset(raw, 0, (size_t)bytes + MW_RIX_TARGET_ALIGNMENT - 1U + sizeof(raw));
+    aligned = ((uintptr_t)raw + sizeof(raw) + MW_RIX_TARGET_ALIGNMENT - 1U) &
+              ~(uintptr_t)(MW_RIX_TARGET_ALIGNMENT - 1U);
+    ((void **)aligned)[-1] = raw;
+    *address = (uint32_t)aligned;
+    return (void *)aligned;
+}
+#else
+#define mw_context_alloc_command_ring mw_context_alloc
+#endif
 
 static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address)
 {
@@ -909,7 +942,7 @@ static int mw_ctx_configure_rix(mw_ctx *c)
         return 1;
     }
     for (index = 0U; index < MINIGL_RIX_SYNC_COMMAND_BUFFERS; ++index) {
-        c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc(
+        c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc_command_ring(
             c, MINIGL_RIX_COMMAND_BYTES, &c->rix_command_buffer_addresses[index]);
         if (!c->rix_command_buffers[index])
             goto unavailable;
@@ -1114,6 +1147,9 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     /* Rebinding resets RasterIX. Finish the previous context's recorded
      * frame first so its target returns to CPU-readable RGBA, then retire
      * every submission before backend owner/fence bookkeeping is replaced. */
+#if MW_LAZY_TARGET
+    mw_ctx_release_deferred_raster(c);
+#endif
     if (g_rix_platform_ctx != NULL && g_rix_platform_ctx != c) {
         if ((!minigl_raster_finish() || !minigl_raster_retire_submitted()) &&
             !mw_rix_abort_engines() && g_rix_platform_ctx->stencil != NULL)
@@ -1160,7 +1196,7 @@ static int mw_ctx_configure_rix(mw_ctx *c)
         return 1;
     }
     for (index = 0U; index < platform.command_buffer_count; ++index) {
-        c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc(
+        c->rix_command_buffers[index] = (uint8_t *)mw_context_alloc_command_ring(
             c, MINIGL_RIX_COMMAND_BYTES, &c->rix_command_buffer_addresses[index]);
         if (!c->rix_command_buffers[index])
             goto unavailable;
@@ -1304,12 +1340,37 @@ static int mw_ctx_owns_current_target(const mw_ctx *c)
     return 0;
 }
 
+#if MW_LAZY_TARGET
+/* g_target_deferred_ctx: the one context whose swap returned without a next
+ * target (the direct mailbox has a single ARM owner).  A second context that
+ * takes the global rasterizer must find the outgoing target already released,
+ * as after an eager swap: the rebind would otherwise "finish" (convert in
+ * place) a frame that is queued for or already handed to the display. */
+static void mw_ctx_release_deferred_raster(const mw_ctx *other)
+{
+    mw_ctx *deferred = g_target_deferred_ctx;
+
+    if (deferred == NULL || deferred == other)
+        return;
+    /* The eager swap presented its frame before this point.  Do that now,
+     * while the deferred owner still holds the rasterizer (its fence and
+     * present need it), then release the target. */
+    if (deferred->present_flush != NULL)
+        deferred->present_flush(deferred);
+    if (mw_ctx_owns_current_target(deferred))
+        minigl_raster_target_rotate();
+}
+#endif
+
 static int mw_ctx_bind_buffers(mw_ctx *c)
 {
     MiniGLRasterBuffers buffers;
     uint32_t index;
     int draw_front;
 
+#if MW_LAZY_TARGET
+    mw_ctx_release_deferred_raster(c);
+#endif
     if (c->present_lost || (c->stencil != NULL && c->rix_memory_quarantined))
         return 0;
     memset(&buffers, 0, sizeof(buffers));
@@ -1348,6 +1409,94 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
     g_raster_texture_context = c;
     return 1;
 }
+
+#if MW_LAZY_TARGET
+/* Finish a swap that returned without its next target.  Same selector wait
+ * (present_select_resume: drain/present loop, stop request, 3 s watchdog) and
+ * the same rotate/rebind tail as the eager swap, in the same order. */
+int mw_ctx_ensure_target(mw_ctx *c)
+{
+    uint32_t outgoing;
+    uint32_t next;
+
+    if (c == NULL || !c->target_deferred)
+        return 1;
+    outgoing = c->deferred_outgoing;
+    if (c->present_lost || c->present_select_resume == NULL) {
+        c->target_deferred = 0U;
+        if (g_target_deferred_ctx == c)
+            g_target_deferred_ctx = NULL;
+        goto lost;
+    }
+    if (!mw_ctx_rebind_deferred(c)) {
+        c->target_deferred = 0U;
+        if (g_target_deferred_ctx == c)
+            g_target_deferred_ctx = NULL;
+        goto lost;
+    }
+    next = c->present_select_resume(c, outgoing);
+    c->target_deferred = 0U;
+    if (g_target_deferred_ctx == c)
+        g_target_deferred_ctx = NULL;
+    if (next >= c->state.target.buffer_count)
+        goto lost;
+    c->state.target.back = next;
+    /* A second context may hold the rasterizer already (it released this
+     * one's target on taking it); only release what is still ours. */
+    if (mw_ctx_owns_current_target(c))
+        minigl_raster_target_rotate();
+    if (!mw_ctx_bind_buffers(c))
+        goto lost;
+    c->color_rgb565[outgoing] = 1U;
+    minigl_raster_target_discard(c->color_rgb565[c->state.target.back] != 0U);
+    minigl_raster_frame_boundary();
+    return 1;
+
+lost:
+    mw_ctx_target_lost(c);
+    return 0;
+}
+
+int mw_ctx_rebind_deferred(mw_ctx *c)
+{
+    if (c == NULL || !c->target_deferred ||
+        (mw_ctx_owns_current_target(c) && g_raster_texture_context == c))
+        return 1;
+    return mw_ctx_bind_buffers(c);
+}
+
+void mw_ctx_target_lost(mw_ctx *c)
+{
+    if (c == NULL)
+        return;
+    c->target_deferred = 0U;
+    if (g_target_deferred_ctx == c)
+        g_target_deferred_ctx = NULL;
+    c->present_lost = 1U;
+    mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+}
+
+/* Commands that never read or write the colour/depth target nor rebind the
+ * rasterizer: host-side state, texture residency, and the finish/flush drain.
+ * They may run while a swap is deferred.  Everything else, including every
+ * opcode not listed, acquires the target first. */
+static int mw_cmd_keeps_target_deferred(const mw_command *cmd)
+{
+    switch (cmd->opcode) {
+    case MW_STATE:
+        return cmd->bytes >= 4U && mw_be32(cmd->payload) != MW_DRAW_BUFFER;
+    case MW_TEXTURE_IMAGE_RAW:
+    case MW_TEXTURE_SUB_RAW:
+    case MW_TEXTURE_PARAM:
+    case MW_TEXTURE_DELETE:
+    case MW_COLOR_TABLE:
+    case MW_SYNC:
+        return 1;
+    default:
+        return 0;
+    }
+}
+#endif
 
 static int mw_ctx_cpu_fallback_target(void *context,
                                       const MiniGLRasterBuffers *source,
@@ -1586,6 +1735,10 @@ void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
 {
     uint32_t rgba, depth_value;
 
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return;
+#endif
     mw_context_select_allocation_owner(c);
     if (!mw_ctx_bind_buffers(c)) {
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
@@ -1604,6 +1757,10 @@ void mw_ctx_clear_native(mw_ctx *c, uint32_t mask, const float color[4],
 
 int mw_ctx_draw_pixels_native(mw_ctx *c, const MiniGLRasterPixels *pixels)
 {
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return 0;
+#endif
     mw_context_select_allocation_owner(c);
     if (!mw_ctx_bind_buffers(c))
         return 0;
@@ -1799,6 +1956,11 @@ void mw_host_destroy(mw_ctx *c)
 
     if (!c)
         return;
+#if MW_LAZY_TARGET
+    if (g_target_deferred_ctx == c)
+        g_target_deferred_ctx = NULL;
+    c->target_deferred = 0U;
+#endif
     if (g_raster_texture_context == c)
         g_raster_texture_context = NULL;
     mw_context_select_allocation_owner(c);
@@ -1934,8 +2096,10 @@ static int mw_ensure_scratch(mw_ctx *c, uint32_t needed_words)
 /* GL_GENERATE_MIPMAP fills the texture manager's own level buffers; the
  * rasterizer keeps an independent texture copy, so every generated level
  * must also be uploaded there -- the reference host regenerates the chain
- * on the GPU the same way. Level 0 is uploaded by the image commands. */
-static int mw_upload_generated_mips(mw_ctx *c, const mw_texture *t)
+ * on the GPU the same way. Level 0 is uploaded by the image commands.
+ * A failed upload leaves the rasterizer's copy unknown, so the chain is
+ * marked stale and the next sub-image refreshes it whole. */
+static int mw_upload_generated_mips(mw_ctx *c, mw_texture *t)
 {
     uint32_t lvl;
 
@@ -1947,8 +2111,30 @@ static int mw_upload_generated_mips(mw_ctx *c, const mw_texture *t)
             !minigl_raster_upload_rgba8(t->id, (uint16_t)lvl,
                                         (uint16_t)t->widths[lvl],
                                         (uint16_t)t->heights[lvl],
-                                        t->pixels[lvl], t->internal_rgb[lvl]))
+                                        t->pixels[lvl], t->internal_rgb[lvl])) {
+            t->stale = 1U;
             return 0;
+        }
+    }
+    return 1;
+}
+
+/* The same refresh for a chain that stayed the regeneration of level 0: only
+ * the rectangle of each level that depends on the sub-image is written, in
+ * place, by the rasterizer's sub-image path. */
+static int mw_upload_mip_rects(mw_texture *t, const mw_mip_update *update)
+{
+    uint32_t lvl;
+
+    for (lvl = 1U; lvl <= update->levels; ++lvl) {
+        const mw_mip_rect *rect = &update->rect[lvl];
+
+        if (!minigl_raster_subimage_rgba8(t->id, (uint16_t)lvl, rect->x, rect->y,
+                                          rect->width, rect->height,
+                                          t->pixels[lvl], t->internal_rgb[lvl])) {
+            t->stale = 1U;
+            return 0;
+        }
     }
     return 1;
 }
@@ -1958,6 +2144,9 @@ static int mw_ctx_restore_textures(mw_ctx *c)
     uint32_t index;
 
     minigl_raster_reset_textures();
+    /* The rasterizer's store no longer mirrors any context until every
+     * texture below is back. */
+    g_raster_texture_context = NULL;
     for (index = 0U; index < c->texmgr.capacity; ++index) {
         const mw_texture *t = &c->texmgr.textures[index];
         uint32_t level;
@@ -2459,6 +2648,8 @@ target_allocation_failed:
             !minigl_raster_upload_rgba8(name, (uint16_t)level,
                                         (uint16_t)width, (uint16_t)height,
                                         t->pixels[level], t->internal_rgb[level])) {
+            if (t)
+                t->stale = 1U;
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
@@ -2474,10 +2665,11 @@ target_allocation_failed:
         uint32_t name = mw_be32(p);
         uint32_t level = mw_be32(p + 4);
         mw_texture *t;
+        mw_mip_update update;
 
         if (!mw_texmgr_sub_raw(&c->texmgr, p, cmd->bytes,
                                (const uint8_t (*)[4])c->palette,
-                               c->palette_width)) {
+                               c->palette_width, &update)) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
@@ -2495,7 +2687,11 @@ target_allocation_failed:
                                                (uint16_t)width, (uint16_t)height,
                                                t->pixels[level],
                                                t->internal_rgb[level]) ||
-                !mw_upload_generated_mips(c, t)) {
+                !(update.mode == MW_MIP_UPLOAD_RECT ?
+                      mw_upload_mip_rects(t, &update) :
+                      mw_upload_generated_mips(c, t))) {
+                if (t)
+                    t->stale = 1U;
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 goto command_complete;
             }
@@ -2561,6 +2757,7 @@ target_allocation_failed:
             mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
             goto command_complete;
         }
+        t->stale = 1U;
 
         uint32_t read_idx = (c->state.read_buffer == 0x404 || c->state.read_buffer == 0x400) ?
                             c->state.target.front : c->state.target.back;
@@ -2655,6 +2852,7 @@ target_allocation_failed:
             mw_texture *t = &c->texmgr.textures[i];
             if (!t->valid || !t->indexed) continue;
             uint32_t lvl;
+            t->stale = 1U;
             for (lvl = 0; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
                 if (t->indices[lvl] && t->pixels[lvl]) {
                     uint32_t total = t->widths[lvl] * t->heights[lvl];
@@ -2832,7 +3030,25 @@ target_allocation_failed:
         if (c->present_select) {
             c->color_rgb565[outgoing] = gpu_format ? 1U : 0U;
             mw_ctx_diag_snapshot(c, outgoing);
+#if MW_LAZY_TARGET
+            if (retire && c->present_select_nowait != NULL && c->stencil == NULL &&
+                c->present_select_resume != NULL) {
+                next = c->present_select_nowait(c, outgoing);
+                if (next == MW_PRESENT_SELECT_DEFER) {
+                    /* Submitted and queued; no next target yet.  Only what the
+                     * eager swap does before choosing it is done here. */
+                    c->state.target.front = c->state.target.back;
+                    c->state.target.latest = c->state.target.front;
+                    c->deferred_outgoing = (uint8_t)outgoing;
+                    c->target_deferred = 1U;
+                    g_target_deferred_ctx = c;
+                    break;
+                }
+            } else
+                next = c->present_select(c, outgoing);
+#else
             next = c->present_select(c, outgoing);
+#endif
             if (next >= c->state.target.buffer_count) {
                 c->present_lost = 1U;
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
@@ -2964,6 +3180,16 @@ static int mw_execute_command(void *user, const mw_command *cmd)
 
     if (((mw_ctx *)user)->present_lost)
         return 0;
+#if MW_LAZY_TARGET
+    if (((mw_ctx *)user)->target_deferred) {
+        /* While deferred, active_format would read the stale back index. */
+        if (!mw_cmd_keeps_target_deferred(cmd)) {
+            if (!mw_ctx_ensure_target((mw_ctx *)user))
+                return 0;
+            mw_sync_active_format((mw_ctx *)user);
+        }
+    } else
+#endif
     mw_sync_active_format((mw_ctx *)user);
 
     if (minigl_profile_enabled()) {
@@ -3315,6 +3541,20 @@ static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
     }
 
     mw_context_select_allocation_owner(c);
+#if MW_LAZY_TARGET
+    /* A deferred swap leaves the rasterizer on the outgoing target, which a
+     * rebind to the stale back index would only repeat.  Leave it unless
+     * another context took the rasterizer or its textures; then complete the
+     * swap now, as the eager one would have. */
+    if (c->target_deferred) {
+        if ((!mw_ctx_owns_current_target(c) || g_raster_texture_context != c) &&
+            !mw_ctx_ensure_target(c)) {
+            if (!trusted)
+                mw_ctx_retire_wire_draws(c);
+            return MW_STATUS_FAILED;
+        }
+    } else
+#endif
     if (!mw_ctx_bind_buffers(c)) {
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         if (!trusted)
@@ -4288,6 +4528,10 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
 
     if (!c || !payload || bytes < 32U)
         return MW_STATUS_INVALID;
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return MW_STATUS_FAILED;
+#endif
     request_bytes = bytes - 8U;
     card_offset = mw_be32(payload + request_bytes);
     span_bytes = mw_be32(payload + request_bytes + 4U);
@@ -4414,6 +4658,10 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
      * global rasterizer. With several live contexts that may currently hold
      * another context's buffers and format, so activate this one first, as
      * mw_host_submit does. */
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return MW_STATUS_FAILED;
+#endif
     mw_context_select_allocation_owner(c);
     if (!mw_ctx_bind_buffers(c))
         return MW_STATUS_FAILED;
@@ -4554,6 +4802,10 @@ uint32_t mw_host_readback_latest_rows(mw_ctx *c, uint8_t *out,
     if (capacity < req_bytes)
         return MW_STATUS_CAPACITY;
 
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return MW_STATUS_FAILED;
+#endif
     mw_sync_active_format(c);
     if (!mw_finish_color_read(c))
         return MW_STATUS_FAILED;

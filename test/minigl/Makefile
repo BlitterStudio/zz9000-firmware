@@ -8,7 +8,7 @@ FIRMWARE := $(ROOT)/ZZ9000_proto.sdk/ZZ9000OS/src
 MINIGL_MODULE_BACKEND ?= $(FIRMWARE)
 CPPFLAGS := -I$(FIRMWARE) -DMINIGL_HOST_TEST
 RIX_BACKEND := $(MINIGL_MODULE_BACKEND)/minigl_rix_backend.c $(MINIGL_MODULE_BACKEND)/rix_cmd.c $(MINIGL_MODULE_BACKEND)/rix_texture.c $(MINIGL_MODULE_BACKEND)/rix_setup.c $(MINIGL_MODULE_BACKEND)/rix_drv.c
-TARGETS := minigl_raster_test minigl_polygon_test minigl_present_test minigl_lighting_test minigl_oracle_test rix_core_test rix_coverage_test rix_drv_test rix_backend_test minigl_profile_test pl330_abort_test
+TARGETS := rix_point_setup_test minigl_raster_test minigl_polygon_test minigl_present_test minigl_lighting_test minigl_oracle_test rix_core_test rix_coverage_test rix_drv_test rix_backend_test minigl_profile_test pl330_abort_test
 
 .PHONY: test differential clean
 
@@ -20,6 +20,7 @@ test: $(TARGETS)
 	./minigl_oracle_test
 	./rix_core_test
 	./rix_coverage_test
+	./rix_point_setup_test
 	./rix_drv_test
 	./rix_backend_test
 	./minigl_profile_test
@@ -40,6 +41,9 @@ rix_core_test: rix_core_test.c $(MINIGL_MODULE_BACKEND)/rix_cmd.c $(MINIGL_MODUL
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 rix_coverage_test: rix_coverage_test.c $(MINIGL_MODULE_BACKEND)/rix_setup.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
+
+rix_point_setup_test: rix_point_setup_test.c $(MINIGL_MODULE_BACKEND)/rix_setup.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 rix_drv_test: rix_drv_test.c $(MINIGL_MODULE_BACKEND)/rix_drv.c

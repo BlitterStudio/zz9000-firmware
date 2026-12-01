@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "rix_cmd.h"
 #include "rix_setup.h"
 #include "rix_drv.h"
 #include "minigl_renderer.h"
@@ -49,6 +50,8 @@
 /* The CPU rasterizer can retain this many texture identities.  RasterIX
  * residency is page-based and evicts unpinned LRU images on demand. */
 #define MINIGL_RIX_MAX_TEXTURES ZZ9K_MINIGL_MAX_TEXTURES
+/* Slots a texture id was last found in, indexed by id (see backend_texture). */
+#define MINIGL_RIX_TEXTURE_HINTS 256U
 #define MINIGL_RIX_COMMAND_BUFFERS 8U
 #define MINIGL_RIX_SYNC_COMMAND_BUFFERS 2U
 #define MINIGL_RIX_COMMAND_BYTES 0x00010000U
@@ -248,6 +251,7 @@ typedef struct MiniGLRixBackend {
     uint32_t pending_stencil_address[MINIGL_RIX_COMMAND_BUFFERS];
     struct rix_drv_feed feed;
     MiniGLRixTexture textures[MINIGL_RIX_MAX_TEXTURES];
+    uint16_t texture_hint[MINIGL_RIX_TEXTURE_HINTS];
     uint32_t bound_texture;
     uint32_t bound_texture1;
     uint32_t lru_clock;
@@ -255,6 +259,13 @@ typedef struct MiniGLRixBackend {
     size_t triangle_count;
     size_t op_count;
     size_t command_words_estimate;
+    /* Direct packet: ring slot packet_buffer is BUILDING and `packet` is its command list
+     * so far (frame header and ops [0, packet_ops)); flush appends the staged ops. */
+    RixCmdWriter packet;
+    size_t packet_ops;
+    size_t packet_mark;          /* byte offset in `packet` where the last direct op starts */
+    uint8_t packet_held;
+    uint8_t packet_buffer;
     /* Fence-pixel cache invalidates issued by retirement polls. */
     uint32_t cache_invalidates;
     uint8_t wait_active;
@@ -326,6 +337,13 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
                                     const MiniGLRixVertex *c);
+/* Queues what the two triangles of add_triangle would for a point's pixel
+ * square x_first..x_last by y_first..y_last (top-down screen rows), all
+ * vertices carrying `vertex`' attributes (its x and y are not read).  Same
+ * result and return convention as the two calls. */
+int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
+                                        int y_first, int x_last, int y_last,
+                                        const MiniGLRixVertex *vertex);
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,
                                 uint32_t depth_address);
 void minigl_rix_backend_abort_draw(MiniGLRixBackend *backend);
