@@ -233,6 +233,187 @@ static void test_pool_holds_one_split_only(void)
 	check_split_section(0x005U, nc, 2U);
 }
 
+
+/* ---- whole-section "inner write-back write-allocate, outer non-cacheable" (MiniGL ring window) ---- */
+static unsigned hook_calls;
+static uint32_t hook_section, hook_descriptor;
+static const uint32_t *hook_pages;
+
+static void record_hook(uint32_t section, uint32_t descriptor, const uint32_t *pages)
+{
+	hook_calls++;
+	hook_section = section;
+	hook_descriptor = descriptor;
+	hook_pages = pages;
+}
+
+static void test_outer_nc_section(void)
+{
+	struct mem_attr ddr = section_attr(BSP_DDR_WB);
+	struct mem_attr nc;
+	uint32_t before = 0x0c000000U | BSP_DDR_WB;
+	uint32_t after = 0x0c000000U | 0x14de6U;
+
+	mmu_page_set_change_hook(record_hook);
+	set_section(0x0bfU, BSP_DDR_WB);
+	set_section(0x0c0U, BSP_DDR_WB);
+	set_section(0x0c1U, BSP_DDR_WB);
+	g_xil_cache_mock.count = 0U;
+	g_xil_cache_mock.watch_section = 0x0c0U;
+	CHECK(mmu_section_set_ddr_outer_noncacheable(0x0c000000U));
+	CHECK(mmu_page_test_l1[0x0c0U] == after);
+	/* decoded independently: the BSP DDR type with only the outer policy changed */
+	nc = section_attr(mmu_page_test_l1[0x0c0U]);
+	CHECK(nc.tex == 4U && nc.c == 0U && nc.b == 1U);       /* TEX=100, C=0, B=1: inner WBWA, outer NC */
+	CHECK(ddr.tex == 5U && ddr.c == 0U && ddr.b == 1U);
+	ddr.tex = nc.tex;
+	CHECK(same_attr(nc, ddr));                              /* S, AP, XN, nG, AP2 unchanged */
+	CHECK(((mmu_page_test_l1[0x0c0U] >> 5) & 0xfU) == ((BSP_DDR_WB >> 5) & 0xfU)); /* domain */
+	CHECK((mmu_page_test_l1[0x0c0U] & 3U) == 2U);           /* still a section */
+	CHECK((mmu_page_test_l1[0x0c0U] & 0x40000U) == 0U);     /* not a supersection */
+	/* neighbours untouched */
+	CHECK(mmu_page_test_l1[0x0bfU] == (0x0bf00000U | BSP_DDR_WB));
+	CHECK(mmu_page_test_l1[0x0c1U] == (0x0c100000U | BSP_DDR_WB));
+	/* cleaned and invalidated while cacheable, break before make, cleaned again once new */
+	check_break_before_make(0, before, after);
+	CHECK(g_xil_cache_mock.count >= 2U);
+	CHECK(g_xil_cache_mock.ops[0].adr == 0x0c000000U && g_xil_cache_mock.ops[0].len == 0x100000U);
+	CHECK(g_xil_cache_mock.ops[0].l1_entry == before);
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].adr == 0x0c000000U);
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].len == 0x100000U);
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].l1_entry == after);
+	/* the translation change hook sees the live descriptor, as a section (no page table) */
+	CHECK(hook_calls == 1U && hook_section == 0x0c0U && hook_descriptor == after && hook_pages == NULL);
+
+	/* repeat: nothing to do */
+	g_xil_cache_mock.count = 0U;
+	hook_calls = 0U;
+	CHECK(mmu_section_set_ddr_outer_noncacheable(0x0c000000U));
+	CHECK(g_xil_cache_mock.count == 0U && hook_calls == 0U && mmu_page_test_l1[0x0c0U] == after);
+	/* the next section works the same */
+	CHECK(mmu_section_set_ddr_outer_noncacheable(0x0c100000U));
+	CHECK(mmu_page_test_l1[0x0c1U] == (0x0c100000U | 0x14de6U));
+	hook_calls = 0U;
+	mmu_page_set_change_hook(NULL);
+}
+
+static void test_outer_nc_section_refusals(void)
+{
+	static const struct { uint32_t section; uint32_t entry; const char *what; } cases[] = {
+		{ 0x0d0U, 0x00d00000U | BSP_NONCACHE, "non-cacheable" },
+		{ 0x0d1U, 0x00d10000U | BSP_STRONG, "strongly ordered" },
+		{ 0x0d2U, 0x00d20000U | BSP_DDR_WB | 0x40000U, "supersection" },
+		{ 0x0d3U, 0x00500000U | BSP_DDR_WB, "not identity" },
+		{ 0x0d4U, 0U, "fault" },
+		{ 0x0d5U, 0x00d50000U | 0x15de6U | 0x10U, "execute-never" },
+		{ 0x0d6U, 0x00d60000U | 0x15de6U | 0x400U, "other access permission" },
+		{ 0x0d7U, 0x00d70001U, "page table" },
+		{ 0x0d8U, 0x00d80000U | 0x15dc6U, "other bufferable/cacheable bits" },
+	};
+	unsigned i;
+
+	mmu_page_set_change_hook(record_hook);
+	hook_calls = 0U;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		mmu_page_test_l1[cases[i].section] = cases[i].entry;
+		g_xil_cache_mock.count = 0U;
+		CHECK(!mmu_section_set_ddr_outer_noncacheable((uintptr_t)cases[i].section << 20));
+		CHECK(mmu_page_test_l1[cases[i].section] == cases[i].entry);
+		CHECK(g_xil_cache_mock.count == 0U);
+	}
+	/* a section that mmu_page_set_noncacheable() already split is a page table: refused */
+	g_xil_cache_mock.count = 0U;
+	CHECK(!mmu_section_set_ddr_outer_noncacheable(0x00500000U));
+	CHECK((mmu_page_test_l1[0x005U] & 3U) == 1U && g_xil_cache_mock.count == 0U);
+	/* unaligned and out of range */
+	set_section(0x0e0U, BSP_DDR_WB);
+	CHECK(!mmu_section_set_ddr_outer_noncacheable(0x0e000000U + 0x1000U));
+	CHECK(!mmu_section_set_ddr_outer_noncacheable(0x0e000000U + 0x80000U));
+	CHECK(!mmu_section_set_ddr_outer_noncacheable((uintptr_t)4096U << 20));
+	CHECK(mmu_page_test_l1[0x0e0U] == (0x0e000000U | BSP_DDR_WB));
+	CHECK(g_xil_cache_mock.count == 0U && hook_calls == 0U);
+	mmu_page_set_change_hook(NULL);
+}
+
+/* The opt-in inner+outer non-cacheable window type: the BSP's NORM_NONCACHE (TEX=001 C=0 B=0), everything else
+ * (S, AP, domain, XN) the DDR section's. */
+static void test_normal_nc_section(void)
+{
+	struct mem_attr ddr = section_attr(BSP_DDR_WB);
+	struct mem_attr nc;
+	uint32_t before = 0x0c000000U | BSP_DDR_WB;
+	uint32_t after = 0x0c000000U | BSP_NONCACHE;
+
+	mmu_page_set_change_hook(record_hook);
+	set_section(0x0bfU, BSP_DDR_WB);
+	set_section(0x0c0U, BSP_DDR_WB);
+	set_section(0x0c1U, BSP_DDR_WB);
+	g_xil_cache_mock.count = 0U;
+	g_xil_cache_mock.watch_section = 0x0c0U;
+	hook_calls = 0U;
+	CHECK(mmu_section_set_ddr_normal_noncacheable(0x0c000000U));
+	CHECK(mmu_page_test_l1[0x0c0U] == after);
+	nc = section_attr(mmu_page_test_l1[0x0c0U]);
+	CHECK(nc.tex == 1U && nc.c == 0U && nc.b == 0U);       /* TEX=001 C=0 B=0: Normal, inner and outer non-cacheable */
+	CHECK(nc.s == 1U);                                      /* shareable, as the BSP's NC and DDR types */
+	ddr.tex = nc.tex; ddr.c = nc.c; ddr.b = nc.b;
+	CHECK(same_attr(nc, ddr));                              /* S, AP, XN, nG, AP2 unchanged */
+	CHECK(((mmu_page_test_l1[0x0c0U] >> 5) & 0xfU) == ((BSP_DDR_WB >> 5) & 0xfU)); /* domain */
+	CHECK((mmu_page_test_l1[0x0c0U] & 3U) == 2U && (mmu_page_test_l1[0x0c0U] & 0x40000U) == 0U);
+	CHECK(mmu_page_test_l1[0x0bfU] == (0x0bf00000U | BSP_DDR_WB));        /* neighbours untouched */
+	CHECK(mmu_page_test_l1[0x0c1U] == (0x0c100000U | BSP_DDR_WB));
+	/* the initial clean+invalidate while cacheable, break before make, cleaned again once new */
+	check_break_before_make(0, before, after);
+	CHECK(g_xil_cache_mock.count >= 2U);
+	CHECK(g_xil_cache_mock.ops[0].adr == 0x0c000000U && g_xil_cache_mock.ops[0].len == 0x100000U);
+	CHECK(g_xil_cache_mock.ops[0].l1_entry == before);      /* the whole section is flushed BEFORE the type changes */
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].adr == 0x0c000000U);
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].len == 0x100000U);
+	CHECK(g_xil_cache_mock.ops[g_xil_cache_mock.count - 1U].l1_entry == after);
+	CHECK(hook_calls == 1U && hook_section == 0x0c0U && hook_descriptor == after && hook_pages == NULL);
+	/* repeat: nothing to do */
+	g_xil_cache_mock.count = 0U;
+	hook_calls = 0U;
+	CHECK(mmu_section_set_ddr_normal_noncacheable(0x0c000000U));
+	CHECK(g_xil_cache_mock.count == 0U && hook_calls == 0U && mmu_page_test_l1[0x0c0U] == after);
+	CHECK(mmu_section_set_ddr_normal_noncacheable(0x0c100000U));
+	CHECK(mmu_page_test_l1[0x0c1U] == (0x0c100000U | BSP_NONCACHE));
+	mmu_page_set_change_hook(NULL);
+}
+
+static void test_normal_nc_section_refusals(void)
+{
+	static const struct { uint32_t section; uint32_t entry; const char *what; } cases[] = {
+		{ 0x0d1U, 0x00d10000U | BSP_STRONG, "strongly ordered" },
+		{ 0x0d2U, 0x00d20000U | BSP_DDR_WB | 0x40000U, "supersection" },
+		{ 0x0d3U, 0x00500000U | BSP_DDR_WB, "not identity" },
+		{ 0x0d4U, 0U, "fault" },
+		{ 0x0d5U, 0x00d50000U | 0x15de6U | 0x10U, "execute-never" },
+		{ 0x0d6U, 0x00d60000U | 0x15de6U | 0x400U, "other access permission" },
+		{ 0x0d7U, 0x00d70001U, "page table" },
+		{ 0x0d8U, 0x00d80000U | 0x15dc6U, "other bufferable/cacheable bits" },
+		{ 0x0d9U, 0x00d90000U | 0x14de6U, "the outer-NC window type (not mixed)" },
+	};
+	unsigned i;
+
+	mmu_page_set_change_hook(record_hook);
+	hook_calls = 0U;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		mmu_page_test_l1[cases[i].section] = cases[i].entry;
+		g_xil_cache_mock.count = 0U;
+		CHECK(!mmu_section_set_ddr_normal_noncacheable((uintptr_t)cases[i].section << 20));
+		CHECK(mmu_page_test_l1[cases[i].section] == cases[i].entry);
+		CHECK(g_xil_cache_mock.count == 0U);
+	}
+	set_section(0x0e0U, BSP_DDR_WB);
+	CHECK(!mmu_section_set_ddr_normal_noncacheable(0x0e000000U + 0x1000U));
+	CHECK(!mmu_section_set_ddr_normal_noncacheable(0x0e000000U + 0x80000U));
+	CHECK(!mmu_section_set_ddr_normal_noncacheable((uintptr_t)4096U << 20));
+	CHECK(mmu_page_test_l1[0x0e0U] == (0x0e000000U | BSP_DDR_WB));
+	CHECK(g_xil_cache_mock.count == 0U && hook_calls == 0U);
+	mmu_page_set_change_hook(NULL);
+}
+
 int main(void)
 {
 	test_refusals_change_nothing();
@@ -240,6 +421,10 @@ int main(void)
 	test_split_one_page();
 	test_repeat_and_second_page();
 	test_pool_holds_one_split_only();
+	test_outer_nc_section();
+	test_outer_nc_section_refusals();
+	test_normal_nc_section();
+	test_normal_nc_section_refusals();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

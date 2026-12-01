@@ -64,6 +64,19 @@ if {[info exists ::env(ZZ9000_PLACE_DIRECTIVE)] && $::env(ZZ9000_PLACE_DIRECTIVE
 puts "Implementation placement directive: $placement_directive"
 set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE $placement_directive [get_runs impl_1]
 
+if {[info exists ::env(ZZ9000_ROUTE_DIRECTIVE)] && $::env(ZZ9000_ROUTE_DIRECTIVE) ne {}} {
+    puts "Implementation routing directive: $::env(ZZ9000_ROUTE_DIRECTIVE)"
+    set_property STEPS.ROUTE_DESIGN.ARGS.DIRECTIVE $::env(ZZ9000_ROUTE_DIRECTIVE) [get_runs impl_1]
+}
+if {[info exists ::env(ZZ9000_INCREMENTAL_CHECKPOINT)] && $::env(ZZ9000_INCREMENTAL_CHECKPOINT) ne {}} {
+    set checkpoint [file normalize $::env(ZZ9000_INCREMENTAL_CHECKPOINT)]
+    if {![file isfile $checkpoint]} {
+        error "Incremental checkpoint not found: $checkpoint"
+    }
+    puts "Implementation incremental checkpoint: $checkpoint"
+    set_property INCREMENTAL_CHECKPOINT $checkpoint [get_runs impl_1]
+}
+
 set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST \
     [file join $script_dir post_route_phys_opt_retry.tcl] [get_runs impl_1]
 launch_runs impl_1 -to_step {phys_opt_design (Post-Route)} -jobs $njobs

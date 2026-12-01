@@ -405,3 +405,54 @@ reordering, seeds 1-4).
   stencil-disabled elaboration and the `serializeTriangles` input (tied low)
   keep the behaviour of the tree before this patch. The new `write_pending`
   outputs are unused then.
+
+## Rasterizer: outside walk shortcut and out-of-width pixel drop (fixed-point interpolation only)
+
+- Files: `RasterIX/Rasterizer.v` (upstream blob `e4b674ec`; local blob `6a87d891` after patch 0013, `d5b77cd3` after
+  patch 0014) and `RasterIX/RasterIXRenderCore.v` (local blob before `a12e6739`, after `6c7aeb4a`).
+- Patches: `patches/0013-rasterizer-outside-walk-shortcut.patch` (both files), then
+  `patches/0014-rasterizer-drop-out-of-width-pixels.patch` (`Rasterizer.v`, applies on top of 0013).
+- Hazard: after a row the edge walker steps one pixel per clock in both directions even when every pixel it
+  visits is provably outside the triangle. A row that has no pixel, or whose pixels lie on the other side of the
+  start position, makes `SEARCH_LEFT_EDGE` sweep to `bbEnd`, turn, and `SEARCH_RIGHT_EDGE` sweep back. Every one
+  of those steps is a stream beat, a pipeline slot and a clock.
+- Change: new parameter `ENABLE_OUTSIDE_WALK_SHORTCUT` (module default 0: with it unset the walk is clock-for-clock
+  identical to upstream). When set, an
+  edge function with `wIncX <= 0` that is outside at the current x (`rightClear`) proves that nothing at
+  `x' >= x` is inside, because W only falls towards the right; `wIncX >= 0` gives `leftClear` towards the left.
+  `SEARCH_LEFT_EDGE` and `WALK_OUT` that see `rightClear` continue as `SEARCH_RIGHT_EDGE` from the current x
+  instead of sweeping to `bbEnd` and back; `SEARCH_RIGHT_EDGE` that sees `leftClear` ends the row with the
+  existing `Y_INC` instead of walking to `bbStart`. No new command reaches the interpolators.
+- Exactness: the proof is used only when every `|wIncX| < 2^(30 - X_BIT_WIDTH)` (static, checked at
+  `RASTERIZER_INIT`) and all three W registers are inside +-2^30 (checked every clock), so no W can wrap within
+  the `2^X_BIT_WIDTH - 1` steps x can take; a malformed bounding box (`bbEnd.x <= bbStart.x`) falls back to the
+  original walk. Emitted pixels, their order, `tkeep`/`tlast` and every interpolated attribute at each pixel are
+  unchanged (fixed-point interpolation adds modulo 2^32, so a skipped excursion that returns to its start, or a
+  row that ends where it stands, leaves the same values). The float interpolator is not associative, so
+  `RasterIXRenderCore` sets the parameter itself (`defparam rasterizer.ENABLE_OUTSIDE_WALK_SHORTCUT`) only for
+  `RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0` and `LINE_MODE == 0`; every other configuration keeps the upstream
+  walk. `RasterIXRenderCore` and `RasterIXCoreEF` default the float parameter to 1, which leaves the shortcut off.
+  The ZZ9000 renderer turns it on: `rtl/zz9k_rix/zz9k_rasterix.v` instantiates `RasterIX_EF` with
+  `RASTERIZER_ENABLE_FLOAT_INTERPOLATION(0)` (`RasterIX_EF` and `RasterIX_IF` also default it to 0), so every
+  `zz9k_rasterix` build, with or without stencil, runs the shortcut and the pixel drop below.
+- Out-of-width pixels (patch 0014): with the parameter set, a pixel beat at `x >= xResolution` (only possible for a
+  descriptor whose `bbEnd.x` exceeds the framebuffer width, e.g. built by `rix_setup_triangle` with a NULL scissor)
+  is emitted as a non-pixel beat (`m_rr_tpixel` low). Stepping, commands and the tlast flush beat are unchanged, so
+  the interpolators see the same stream. Upstream emits such a beat with the previous in-range `m_rr_tindex` (the
+  index only updates while `x < xResolution`) and, unless the scissor feature is on and stops it, writes there;
+  which pixel that is depends on the walk and on the preceding triangle, so it cannot be kept exact. Non-pixel
+  beats never reach the texture, depth/colour read or write stages. Descriptors with `bbEnd.x <= xResolution`
+  are unaffected. With the parameter at 0 `pixelWidthOk` is constant 1 and nothing changes.
+- Timing: the walk logic sits in the clock-sensitive rasterizer path and the result depends on placement and
+  routing. The constraints are unchanged and the release floors stay at 0.100 ns for runtime pixel and overall
+  setup (0.000 ns hold), checked by the `TIMING_GATE` lines of the Vivado 2018.3 run. Patch 0013 alone failed the
+  default implementation (overall setup 0.063 ns) and passed with `ExtraTimingOpt` placement and `Explore`
+  routing (overall 0.112/0.051 ns, runtime pixel 0.143/0.051 ns setup/hold). With patch 0014 the same two
+  directives gave overall +0.079 ns and failed; rerouting the identical synthesized checkpoint with the earlier
+  qualified routed checkpoint as the incremental reference (default placement, `Explore` routing) passed at
+  overall and runtime pixel 0.212 ns setup, 0.016 ns hold, i2s 1.099 ns. A build of this RTL needs one of these
+  implementation recipes; the plain flow is not known to meet the floor.
+- Verification: `test/rasterix_walk/run.sh` (Verilator, real `AttributeInterpolatorX`, random back-pressure,
+  seeded synthetic descriptors only; the upstream `Rasterizer.v` it compares against is rebuilt from the vendored one
+  by reverting patches 0014 and 0013). `XRES_MODE=1 test/rasterix_walk/run.sh` runs the focused set of raw
+  out-of-width descriptors.

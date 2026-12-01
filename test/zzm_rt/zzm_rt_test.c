@@ -137,7 +137,7 @@ static const zzm_core_service_t core_service = {
 };
 static const zzm_memory_service_t memory_service = {
     ZZM_SERVICE_MEMORY_V1, sizeof(memory_service), mock_alloc, mock_free, mock_realloc,
-    0, 0, 0
+    0, 0, 0, 0
 };
 static const zzm_cache_service_t cache_service = {
     ZZM_SERVICE_CACHE_V1, sizeof(cache_service), 0, 0, 0, 0, 0
@@ -345,9 +345,101 @@ static void test_faults_cpp_and_guards(void)
     CHECK(__cxa_guard_acquire(&guard) == 0);
 }
 
+
+static uint32_t attr_seen;
+static uint32_t attr_bytes;
+static uint32_t attr_alignment;
+static uint32_t attr_class;
+static uint32_t attr_result_offset;
+
+static uint32_t mock_alloc_attr(uint32_t owner, uint32_t memory_class, uint32_t quota,
+                                uint32_t bytes, uint32_t alignment, uint32_t attributes)
+{
+    attr_seen = attributes;
+    attr_bytes = bytes;
+    attr_alignment = alignment;
+    attr_class = memory_class;
+    if (attr_result_offset == 0U)
+        return 0U;                                   /* the firmware refuses */
+    return mock_alloc(owner, memory_class, quota, bytes, alignment);
+}
+
+static const zzm_memory_service_t memory_service_attr = {
+    ZZM_SERVICE_MEMORY_V3, sizeof(memory_service_attr), mock_alloc, mock_free, mock_realloc,
+    0, 0, 0, mock_alloc_attr
+};
+static const zzm_memory_service_t memory_service_v1_size = {
+    ZZM_SERVICE_MEMORY_V1, offsetof(zzm_memory_service_t, alloc_ex), mock_alloc, mock_free, mock_realloc,
+    0, 0, 0, mock_alloc_attr
+};
+static const zzm_memory_service_t *current_memory = &memory_service;
+static const void *mock_get_service_attr(uint32_t id, uint32_t min_version)
+{
+    if (id == ZZM_SERVICE_MEMORY && min_version == 1U)
+        return current_memory;
+    return mock_get_service(id, min_version);
+}
+static const zzm_services_t services_attr = {
+    ZZM_MODULE_ABI_VERSION, sizeof(services_attr), mock_get_service_attr, 0, 0
+};
+
+/* An allocation with attributes goes through alloc_attr only when the firmware's service has that
+ * (size-gated) field; plain allocations keep using alloc; a refusal or an older firmware returns 0
+ * so the caller falls back to the plain heap; the block is released like any other. */
+static void test_alloc_with_attributes(void)
+{
+    void *pointer;
+
+    pool_used = 0U;
+    current_memory = &memory_service_attr;
+    CHECK(zzm_rt_bind(&services_attr, 0x66U, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 0U) == 1);
+    /* plain: alloc, never alloc_attr */
+    attr_seen = 0xffU;
+    alloc_calls = 0U;
+    pointer = memalign(64U, 100U);
+    CHECK(pointer != 0 && alloc_calls == 1U && attr_seen == 0xffU);
+    free(pointer);
+    /* refused */
+    attr_result_offset = 0U;
+    alloc_calls = 0U;
+    CHECK(zzm_rt_memalign_attr(64U, 100U, ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0);
+    CHECK(attr_seen == ZZM_MEMORY_ATTR_DEVICE_READ_RING && alloc_calls == 0U);
+    /* granted */
+    attr_result_offset = 1U;
+    pointer = zzm_rt_memalign_attr(2048U, 4096U, ZZM_MEMORY_ATTR_DEVICE_READ_RING);
+    CHECK(pointer != 0 && ((uintptr_t)pointer & 2047U) == 0U);
+    CHECK(attr_seen == ZZM_MEMORY_ATTR_DEVICE_READ_RING && attr_class == ZZM_MEMORY_CLASS_MINIGL_CONTEXT);
+    CHECK(attr_alignment == 2048U && attr_bytes >= 4096U);
+    free_calls = 0U;
+    {
+        /* through a volatile pointer: at -O1 the compiler otherwise orders this libc-named call
+         * against the mock's static counter as if free() could not call back into the test */
+        void (*volatile release)(void *) = free;
+
+        release(pointer);
+    }
+    CHECK(free_calls == 1U);
+    CHECK(free_owner == ZZM_MODULE_OWNER(0x66U));
+    /* an older firmware: a service too small to hold the field is never called through it */
+    current_memory = &memory_service_v1_size;
+    CHECK(zzm_rt_bind(&services_attr, 0x66U, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 0U) == 1);
+    attr_seen = 0xffU;
+    CHECK(zzm_rt_memalign_attr(64U, 100U, ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0 && attr_seen == 0xffU);
+    CHECK(memalign(64U, 100U) != 0);
+    /* a service with the size but no function */
+    current_memory = &memory_service;
+    CHECK(zzm_rt_bind(&services_attr, 0x66U, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 0U) == 1);
+    CHECK(zzm_rt_memalign_attr(64U, 100U, ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0);
+    /* the quota still applies */
+    current_memory = &memory_service_attr;
+    CHECK(zzm_rt_bind(&services_attr, 0x66U, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 4096U) == 1);
+    CHECK(zzm_rt_memalign_attr(64U, 8192U, ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0);
+}
+
 int main(void)
 {
     test_v3_binding();
+    test_alloc_with_attributes();
     test_allocator_entry_points();
     test_calloc_and_realloc_failures();
     test_alignment_and_quota();

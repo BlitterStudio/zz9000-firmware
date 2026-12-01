@@ -94,6 +94,9 @@ static int display_latest;
 static const uint32_t mailbox_pages[3] = { 0x08002100U, 0x08004100U, 0x08006100U };
 static uint32_t mailbox_spare, mailbox_pending;
 static uint32_t mailbox_presented[16];
+static uint16_t mailbox_presented_pixel[16];
+static unsigned long g_fetch_trace; /* GPU submissions */
+static uint64_t g_yield_advance_us;
 static uint64_t mailbox_presented_ids[16];
 static unsigned mailbox_presents, mailbox_cleans, mailbox_invalidates;
 static int mailbox_model, mailbox_leased, mailbox_vblank_on_yield;
@@ -250,6 +253,8 @@ static struct {
     uint32_t scissor_start, scissor_end;
     uint32_t clear_scissor_start, clear_scissor_end, clear_stencil_config;
     unsigned stencil_addresses, stencil_triangles, stencil_clears;
+    uint32_t tmu0_texture;
+    unsigned tmu0_writes;
 } g_fsc = { .reg = -1 };
 
 static uint32_t g_test_rix_status = RIX_DRV_STATUS_IDLE;
@@ -354,7 +359,10 @@ static void test_rix_fsc_word(uint32_t word)
             g_fsc.clear_color = word;
         else if ((uint32_t)g_fsc.reg == RIX_REG_FEATURE_ENABLE)
             g_fsc.features = word;
-        else if ((uint32_t)g_fsc.reg == RIX_REG_STENCIL_BUFFER_ADDR) {
+        else if ((uint32_t)g_fsc.reg == RIX_REG_TMU0_TEXTURE) {
+            g_fsc.tmu0_texture = word;
+            ++g_fsc.tmu0_writes;
+        } else if ((uint32_t)g_fsc.reg == RIX_REG_STENCIL_BUFFER_ADDR) {
             g_fsc.stencil_address = word;
             ++g_fsc.stencil_addresses;
         } else if ((uint32_t)g_fsc.reg == RIX_REG_STENCIL)
@@ -437,6 +445,7 @@ static void test_rix_run_memfetch(uint32_t address, uint32_t bytes)
     assert(g_fetch_count < TEST_FETCH_QUEUE);
     g_fetch_address[g_fetch_count] = address;
     g_fetch_bytes[g_fetch_count] = bytes;
+    ++g_fetch_trace;
     ++g_fetch_count;
     if (!g_fetch_hold)
         test_rix_run_fetches();
@@ -588,6 +597,7 @@ static struct {
 static unsigned tracked_flip_count;
 static unsigned tracked_finish_count;
 static int reject_tracked_flip;
+static int mailbox_present_error;
 static unsigned g_flips;
 int zzapp_svc_display_flip(uint32_t surface_id)
 {
@@ -684,6 +694,12 @@ int zzapp_display_mailbox_present(uint32_t address, uint32_t flags, uint64_t fra
 {
     uint32_t next = mailbox_pending;
 
+    if (mailbox_present_error) {
+        int error = mailbox_present_error;
+
+        mailbox_present_error = 0;
+        return error;
+    }
     assert(mailbox_leased && address && address != display_front &&
            address != mailbox_pending);
     assert(address == display_back || address == mailbox_spare);
@@ -697,6 +713,7 @@ int zzapp_display_mailbox_present(uint32_t address, uint32_t flags, uint64_t fra
     mailbox_pending = address;
     assert(mailbox_presents < sizeof(mailbox_presented) / sizeof(mailbox_presented[0]));
     mailbox_presented_ids[mailbox_presents] = frame_id;
+    mailbox_presented_pixel[mailbox_presents] = *(const uint16_t *)(uintptr_t)address;
     mailbox_presented[mailbox_presents++] = address;
     if (!(flags & ZZAPP_DISPLAY_PRESENT_NO_DIRTY))
         ++mailbox_cleans;
@@ -728,6 +745,8 @@ void zzapp_host_yield_wait(void)
 {
     ++wait_yields;
     flip_idle = 1;
+    now_us += g_yield_advance_us;
+    g_yield_advance_us = 0U;
     if (mailbox_vblank_on_yield) {
         mailbox_vblank_on_yield = 0;
         test_mailbox_vblank();
@@ -2367,6 +2386,659 @@ static void test_direct_mailbox(const zzm_minigl_ops_v1_t *ops, void *context)
     g_test_rix_has_byte_swap = 0;
 }
 
+
+#if MW_LAZY_TARGET
+/*
+ * Lazy direct-present target acquisition (ZZAPP_GL_LAZY_TARGET=1).  Each case
+ * binds the 4x4 big-endian direct mailbox with the GPU model of the cases
+ * above: g_fetch_hold keeps the outgoing frame in flight.  Page states are
+ * the mock display's: shown, pending (latched at vblank) and the owned pair.
+ */
+static void write_clear_packet(uint8_t packet[48]);
+
+static const aar_gl *lazy_bind(const zzm_minigl_ops_v1_t *ops, void *context,
+                               mw_ctx **mw, int eager)
+{
+    const void *gl = NULL;
+
+    display_width = 4U;
+    display_height = 4U;
+    display_pitch = 8U;
+    display_format = AAR_FMT_RGB565;
+    display_layout = AAR_LAYOUT_RGB565_BE;
+    display_front = mailbox_pages[0];
+    display_back = mailbox_pages[1];
+    mailbox_spare = mailbox_pages[2];
+    mailbox_pending = 0U;
+    mailbox_presents = 0U;
+    mailbox_vblank_on_yield = 0;
+    display_stop_requested = 0;
+    display_latest = mailbox_model = 1;
+    g_test_rix_has_byte_swap = 1;
+    assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
+                                        ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
+    assert(ops->app_bind_flags(context, 1U, AAR_ZZ9000_GL_BIND_DIRECT_PRESENT,
+                               &gl) == AAR_OK);
+    *mw = amiberry_transport_inproc_ctx();
+    assert((*mw)->present_select && (*mw)->present_select_nowait &&
+           (*mw)->present_select_resume && mailbox_leased && !(*mw)->target_deferred);
+    if (eager)
+        (*mw)->present_select_nowait = NULL;
+    return gl;
+}
+
+static void lazy_unbind(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    if (g_fetch_hold)
+        g_fetch_release_us = now_us + 4U;
+    display_stop_requested = 0;
+    ops->app_unbind(context);
+    g_fetch_hold = 0;
+    assert(!mailbox_leased && !g_fetch_count && card_pool.block_count == 0U);
+    mailbox_model = display_latest = 0;
+    g_test_rix_has_byte_swap = 0;
+    display_stop_requested = 0;
+    g_yield_advance_us = 0U;
+}
+
+static int lazy_try_flush(void)
+{
+    return amiberry_flush(amiberry_context(mini_CurrentContext));
+}
+
+static void lazy_flush(void)
+{
+    assert(lazy_try_flush());
+}
+
+static void lazy_clear(const aar_gl *draw, unsigned colour)
+{
+    draw->ClearColor(swap_colours[colour].rgb[0], swap_colours[colour].rgb[1],
+                     swap_colours[colour].rgb[2], 1.0f);
+    draw->Clear(0x4000U);
+}
+
+static uint16_t lazy_pixel(uint32_t page)
+{
+    return *(const uint16_t *)(uintptr_t)page;
+}
+
+static uint16_t lazy_colour_pixel(unsigned colour)
+{
+    return (uint16_t)(swap_colours[colour].pixel[0] | (swap_colours[colour].pixel[1] << 8));
+}
+
+/* Frame k of a fixed script; returns nothing, only drives the module. */
+static void lazy_script(const zzm_minigl_ops_v1_t *ops, void *context,
+                        const aar_gl *draw, mw_ctx *mw)
+{
+    unsigned k;
+
+    for (k = 0U; k < 12U; ++k) {
+        if (k % 2U) {
+            g_fetch_hold = 1;
+            g_fetch_release_us = now_us + 25U + 3U * k;
+        }
+        lazy_clear(draw, k % 7U);
+        assert(ops->app_swap(context) == AAR_OK);
+        if (k % 3U == 2U && mailbox_pending && !mailbox_spare)
+            test_mailbox_vblank();
+        if (k % 4U == 3U)
+            draw->Finish();
+    }
+    draw->Finish();
+    (void)mw;
+}
+
+/* Defer a swap: frame 0 presented, frame 1 queued with the GPU held until
+ * release_us.  Returns the queued frame's page. */
+static uint32_t lazy_defer(const zzm_minigl_ops_v1_t *ops, void *context,
+                           const aar_gl *draw, mw_ctx *mw, uint64_t release_us)
+{
+    uint32_t page;
+
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = release_us;
+    lazy_clear(draw, 1U);
+    page = (uint32_t)(uintptr_t)mw->direct_color_buffers[mw->state.target.back];
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    return page;
+}
+
+static void test_direct_mailbox_lazy(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    const aar_gl *draw;
+    mw_ctx *mw;
+    unsigned yields, presents, fetches, index, k;
+    uint32_t old_page, old_back, spare_before;
+    uint16_t snapshot;
+    uint8_t page_before[32];
+    unsigned long eager_trace, lazy_trace;
+    uint32_t eager_presented[16], lazy_presented[16];
+    uint16_t eager_pixels[16], lazy_pixels[16];
+    unsigned eager_presents, lazy_presents;
+    unsigned lazy_yields, eager_yields;
+
+    /* 1. No wait needed: identical to the eager swap, nothing deferred. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(!mw->target_deferred && mailbox_presents == 1U);
+    assert(mailbox_pending == mailbox_pages[1] && mailbox_presented_pixel[0] == lazy_colour_pixel(0U));
+    assert((uintptr_t)minigl_raster_color_buffer() == mailbox_pages[2]);
+    assert(mw->state.target.back != mw->state.target.front);
+
+    /* 2. Previous frame still pending and the new one in flight on the GPU:
+     * the swap returns without waiting, frame queued, raster still on it. */
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    index = mw->state.target.back;
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[index];
+    yields = wait_yields;
+    presents = mailbox_presents;
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(g_fetch_count != 0U);
+    assert(mw->target_deferred && wait_yields == yields && mailbox_presents == presents);
+    assert(mw->state.target.back == index && mw->state.target.front == index &&
+           mw->state.target.latest == index && mw->present_queued[index]);
+    assert((uintptr_t)minigl_raster_color_buffer() == old_page);
+    snapshot = lazy_pixel(old_page);
+    fetches = g_fetch_count;
+
+    /* 3. State, viewport and texture commands execute while deferred without
+     * the wait loop, a present, a rebind or any access to the old target. */
+    draw->Enable(0x0b71U); /* GL_DEPTH_TEST */
+    draw->Viewport(0, 0, 2, 2);
+    {
+        uint32_t texture = 0U;
+        uint8_t texels[16] = { 1U, 2U, 3U, 255U, 4U, 5U, 6U, 255U,
+                               7U, 8U, 9U, 255U, 10U, 11U, 12U, 255U };
+
+        draw->GenTextures(1, &texture);
+        draw->BindTexture(0x0de1U, texture);
+        draw->TexImage2D(0x0de1U, 0, 0x1908, 2, 2, 0, 0x1908U, 0x1401U, texels);
+        draw->TexSubImage2D(0x0de1U, 0, 0, 0, 1, 1, 0x1908U, 0x1401U, texels + 4);
+    }
+    lazy_flush();
+    assert(draw->GetError() == 0U);
+    assert(mw->target_deferred && wait_yields == yields && mailbox_presents == presents);
+    assert(g_fetch_count == fetches && lazy_pixel(old_page) == snapshot);
+    assert(mw->state.depth_test && mw->state.viewport_w == 2U && mw->state.viewport_h == 2U);
+    assert((uintptr_t)minigl_raster_color_buffer() == old_page &&
+           mw->state.target.back == index && mw->present_queued[index]);
+
+    /* 4. First consumer: the wait happens here, in the same loop; the frame
+     * is presented once, in order, and the clear lands in the new target. */
+    old_back = mailbox_pages[2];
+    spare_before = mailbox_spare;
+    g_fetch_release_us = now_us + 30U;
+    lazy_clear(draw, 2U);
+    lazy_flush();
+    assert(!mw->target_deferred && wait_yields > yields);
+    assert(mailbox_presents == presents + 1U && mailbox_presented[presents] == old_page);
+    assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U));
+    assert(!mw->present_queued[index] && mw->state.target.back != index);
+    assert((uintptr_t)minigl_raster_color_buffer() ==
+           (uintptr_t)mw->direct_color_buffers[mw->state.target.back]);
+    assert((uintptr_t)minigl_raster_color_buffer() != old_page);
+    draw->Finish();
+    assert(lazy_pixel(old_page) == lazy_colour_pixel(1U));
+    assert(lazy_pixel((uint32_t)(uintptr_t)minigl_raster_color_buffer()) == lazy_colour_pixel(2U));
+    (void)old_back;
+    (void)spare_before;
+    assert(draw->GetError() == 0U);
+
+    lazy_unbind(ops, context);
+
+    /* 6. Two swaps with no draw between them, and Finish/ReadPixels. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);         /* A: immediate */
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    index = mw->state.target.back;
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[index];
+    presents = mailbox_presents;
+    assert(ops->app_swap(context) == AAR_OK);         /* B: deferred */
+    assert(mw->target_deferred && mailbox_presents == presents);
+    now_us += 1000U;
+    g_fetch_release_us = now_us + 10U;
+    draw->Finish();                                   /* drains, no acquisition */
+    assert(mw->target_deferred);
+    assert(mailbox_presents == presents + 1U && mailbox_presented[presents] == old_page);
+    assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U));
+    {
+        uint8_t rgba[4] = { 0U, 0U, 0U, 0U };
+
+        draw->ReadBuffer(0x0404U); /* GL_FRONT: the frame just swapped */
+        assert(mw->target_deferred);
+        draw->ReadPixels(0, display_height - 1U, 1, 1, 0x1908U, 0x1401U, rgba);
+        assert(!mw->target_deferred && mailbox_presents == presents + 1U);
+        /* What the eager swap answers for the same read (the front shadow). */
+        assert(rgba[0] == 255U && rgba[1] == 0U && rgba[2] == 0U && rgba[3] == 255U);
+    }
+    lazy_unbind(ops, context);
+
+    /* 7. A swap with no draw after a deferred one acquires first, so the new
+     * outgoing buffer is a real owned target; order and count are exact. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[mw->state.target.back];
+    presents = mailbox_presents;
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(mw->target_deferred);
+    g_fetch_release_us = now_us + 20U;
+    yields = wait_yields;
+    assert(ops->app_swap(context) == AAR_OK);        /* no draw in between */
+    assert(wait_yields > yields);
+    assert(mailbox_presents >= presents + 1U && mailbox_presented[presents] == old_page);
+    /* The deferred frame is presented exactly once, first; the pages the
+     * mock accepted in sequence are never the same page twice in a row. */
+    for (k = presents, index = 0U; k < mailbox_presents; ++k)
+        index += mailbox_presented[k] == old_page;
+    assert(index == 1U);
+    for (k = 1U; k < mailbox_presents; ++k)
+        assert(mailbox_presented[k] != mailbox_presented[k - 1U]);
+    draw->Finish();
+    assert(draw->GetError() == 0U && !mw->present_lost);
+    lazy_unbind(ops, context);
+
+    /* 8. Tracked swaps and the stop/timeout paths. Tracked: eager, never
+     * deferred. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = now_us + 30U;
+    lazy_clear(draw, 1U);
+    yields = wait_yields;
+    assert(ops->app_swap_tracked(context, UINT64_C(0x100000001)) == AAR_OK);
+    assert(!mw->target_deferred && wait_yields > yields);
+    lazy_unbind(ops, context);
+
+    /* A tracked swap after a deferred one acquires first, then runs the
+     * eager tracked path: B is presented once, then C with its frame id. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[mw->state.target.back];
+    presents = mailbox_presents;
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    g_fetch_release_us = now_us + 20U;
+    lazy_clear(draw, 2U);
+    assert(ops->app_swap_tracked(context, UINT64_C(0x100000002)) == AAR_OK);
+    draw->Finish();
+    assert(mailbox_presents == presents + 2U && mailbox_presented[presents] == old_page);
+    assert(mailbox_presented_ids[presents] == 0U &&
+           mailbox_presented_ids[presents + 1U] == UINT64_C(0x100000002));
+    assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U) &&
+           mailbox_presented_pixel[presents + 1U] == lazy_colour_pixel(2U));
+    lazy_unbind(ops, context);
+
+    /* Stop requested while deferred: the first consumer fails exactly as the
+     * eager swap does, without waiting. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    display_stop_requested = 1;
+    yields = wait_yields;
+    lazy_clear(draw, 2U);
+    assert(!lazy_try_flush());
+    assert(mw->present_lost && !mw->target_deferred && wait_yields == yields);
+    assert(draw->GetError() != 0U);
+    lazy_clear(draw, 3U);
+    assert(!lazy_try_flush());
+    lazy_unbind(ops, context);
+
+    /* Watchdog: the 3 s limit counts from the first miss, as in the eager
+     * loop, and expires the same way (logged, surface lost). */
+    for (k = 0U; k < 2U; ++k) {
+        draw = lazy_bind(ops, context, &mw, (int)k);
+        lazy_clear(draw, 0U);
+        assert(ops->app_swap(context) == AAR_OK);
+        g_fetch_hold = 1;
+        g_fetch_release_us = UINT64_MAX;
+        lazy_clear(draw, 1U);
+        g_log_used = 0U;
+        g_log[0] = '\0';
+        g_yield_advance_us = 4000000U;
+        assert(ops->app_swap(context) == AAR_OK);
+        if (!k) {
+            assert(mw->target_deferred && !mw->present_lost);
+            lazy_clear(draw, 2U);
+            assert(!lazy_try_flush());
+        }
+        assert(mw->present_lost && !mw->target_deferred);
+        assert(strstr(g_log, "direct present target wait timed out") != NULL);
+        lazy_unbind(ops, context);
+    }
+
+    /* 9. Unbind while deferred drains the GPU before releasing the lease, and
+     * a fresh bind starts with nothing deferred. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[mw->state.target.back];
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    memcpy(page_before, (const void *)(uintptr_t)old_page, sizeof(page_before));
+    g_fetch_release_us = now_us + 4U;
+    lazy_unbind(ops, context);
+    /* Destroy finished the GPU frame but never converted its page in place:
+     * the mock GPU's clear writes the first pixel; the rest of the page is
+     * byte-for-byte what it was before the unbind. */
+    assert(lazy_pixel(old_page) == lazy_colour_pixel(1U));
+    assert(memcmp((const uint8_t *)(uintptr_t)old_page + 2U, page_before + 2U, 30U) == 0);
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 4U);
+    assert(ops->app_swap(context) == AAR_OK && !mw->target_deferred);
+    lazy_unbind(ops, context);
+
+    /* Idle app: a swap deferred, the GPU finishes, and no GL call follows.
+     * The worker (system thread, GL owner selected only for the poll) presents
+     * the frame once, with its pixels, in the right order. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[mw->state.target.back];
+    presents = mailbox_presents;
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    assert(zzm_minigl_has_work());
+    selected_pid = TEST_OTHER_PID;
+    (void)zzm_minigl_service_tick(0);
+    assert(mailbox_presents == presents && mw->target_deferred); /* GPU still busy */
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    yields = wait_yields;
+    assert(zzm_minigl_service_tick(0));
+    assert(mailbox_presents == presents + 1U && mailbox_presented[presents] == old_page);
+    assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U));
+    assert(mw->target_deferred && selected_pid == TEST_OTHER_PID && wait_yields == yields);
+    (void)zzm_minigl_service_tick(0);
+    (void)zzm_minigl_service_tick(0);
+    assert(mailbox_presents == presents + 1U && !zzm_minigl_has_work());
+    selected_pid = TEST_GL_PID;
+    /* The first consumer finds the target without waiting and presents
+     * nothing again. */
+    lazy_clear(draw, 2U);
+    lazy_flush();
+    assert(!mw->target_deferred && wait_yields == yields && mailbox_presents == presents + 1U);
+    assert(lazy_pixel(old_page) == lazy_colour_pixel(1U));
+    lazy_unbind(ops, context);
+
+    /* Idle app and a GPU that never finishes: the worker ends it at the eager
+     * limit, with the eager message and a lost surface. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    g_log_used = 0U;
+    g_log[0] = '\0';
+    selected_pid = TEST_OTHER_PID;
+    (void)zzm_minigl_service_tick(0);
+    assert(mw->target_deferred && !mw->present_lost);
+    now_us += 2999000U;
+    (void)zzm_minigl_service_tick(0);
+    assert(mw->target_deferred && !mw->present_lost);
+    now_us += 2000U;
+    (void)zzm_minigl_service_tick(0);
+    assert(mw->present_lost && !mw->target_deferred);
+    assert(strstr(g_log, "direct present target wait timed out") != NULL);
+    selected_pid = TEST_GL_PID;
+    lazy_unbind(ops, context);
+
+    /* The worker presents a deferred frame once; the app's own API return
+     * does too, between its GL calls. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    old_page = lazy_defer(ops, context, draw, mw, UINT64_MAX);
+    presents = mailbox_presents;
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(mailbox_presents == presents + 1U && mailbox_presented[presents] == old_page);
+    assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U));
+    assert(mw->target_deferred && !mw->present_lost);
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(mailbox_presents == presents + 1U);
+    lazy_unbind(ops, context);
+
+    /* A mailbox failure on that present loses the surface at once, in the
+     * worker, in the app's API return and in the foreign-context drain, as
+     * the eager swap would have, and the emptied queue is not retried. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    old_page = lazy_defer(ops, context, draw, mw, UINT64_MAX);
+    presents = mailbox_presents;
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    mailbox_present_error = AAR_E_IO;
+    selected_pid = TEST_OTHER_PID;
+    assert(zzm_minigl_service_tick(0));
+    assert(mw->present_lost && !mw->target_deferred && !mailbox_present_error);
+    assert(mailbox_presents == presents && selected_pid == TEST_OTHER_PID);
+    (void)zzm_minigl_service_tick(0);
+    assert(mailbox_presents == presents && !zzm_minigl_has_work());
+    selected_pid = TEST_GL_PID;
+    lazy_clear(draw, 2U);
+    assert(!lazy_try_flush() && mailbox_presents == presents);
+    lazy_unbind(ops, context);
+
+    draw = lazy_bind(ops, context, &mw, 0);
+    old_page = lazy_defer(ops, context, draw, mw, UINT64_MAX);
+    presents = mailbox_presents;
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    now_us += 1000U;
+    mailbox_present_error = AAR_E_IO;
+    draw->Enable(0x0b71U);
+    assert(mw->present_lost && !mw->target_deferred && !mailbox_present_error);
+    assert(mailbox_presents == presents);
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(mailbox_presents == presents && !zzm_minigl_has_work());
+    lazy_clear(draw, 2U);
+    assert(!lazy_try_flush() && mailbox_presents == presents);
+    lazy_unbind(ops, context);
+
+    {
+        const zzm_minigl_wire_open_t small = { 2U, 2U, 0U };
+        uint32_t handle = 0U;
+
+        draw = lazy_bind(ops, context, &mw, 0);
+        old_page = lazy_defer(ops, context, draw, mw, now_us + 20U);
+        presents = mailbox_presents;
+        mailbox_present_error = AAR_E_IO;
+        assert(ops->open_68k(context, &small, &handle));
+        assert(mw->present_lost && !mw->target_deferred && !mailbox_present_error);
+        assert(mailbox_presents == presents);
+        ops->close_68k(context, handle);
+        lazy_clear(draw, 2U);
+        assert(!lazy_try_flush() && mailbox_presents == presents);
+        lazy_unbind(ops, context);
+    }
+
+    /* A stop request ends the foreign drain like the eager wait: the GPU has
+     * not finished the frame and no target is free, so the surface is lost.
+     * The request is read with the GL owner selected, never a foreign pid. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    old_page = lazy_defer(ops, context, draw, mw, UINT64_MAX);
+    presents = mailbox_presents;
+    selected_pid = TEST_OTHER_PID;
+    display_stop_requested = 1;
+    yields = (unsigned)(now_us / 1000U);
+    mw->present_flush(mw);
+    assert(mw->present_lost && !mw->target_deferred && mailbox_presents == presents);
+    assert(now_us / 1000U < yields + 1000U); /* not the 3 s deadline */
+    assert(selected_pid == TEST_OTHER_PID);
+    selected_pid = TEST_GL_PID;
+    lazy_unbind(ops, context);
+
+    /* The watchdog origin is the swap's first miss, not the first consumer:
+     * a consumer arriving after the limit fails at once, without waiting. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    now_us += 4000000U;
+    g_log_used = 0U;
+    g_log[0] = '\0';
+    yields = wait_yields;
+    lazy_clear(draw, 2U);
+    assert(!lazy_try_flush());
+    assert(mw->present_lost && wait_yields == yields);
+    assert(strstr(g_log, "direct present target wait timed out") != NULL);
+    lazy_unbind(ops, context);
+
+    /* A second (68k wire) context takes the rasterizer while the app's outgoing
+     * frame is queued and unpresented: the rasterizer's finish must not see
+     * the app's page.  The page keeps its guard bytes and its direct-RGB565
+     * state, and the deferral is still pending. */
+    {
+        const zzm_minigl_wire_open_t small = { 2U, 2U, 0U };
+        uint32_t handle = 0U;
+        mw_ctx *wire;
+        uint8_t target[48], clear[48], guard[32];
+
+        draw = lazy_bind(ops, context, &mw, 0);
+        lazy_clear(draw, 0U);
+        assert(ops->app_swap(context) == AAR_OK);
+        g_fetch_hold = 1;
+        g_fetch_release_us = UINT64_MAX;
+        lazy_clear(draw, 1U);
+        index = mw->state.target.back;
+        old_page = (uint32_t)(uintptr_t)mw->direct_color_buffers[index];
+        presents = mailbox_presents;
+        assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+        memset((void *)(uintptr_t)old_page, 0xa5, sizeof(guard));
+        memcpy(guard, (const void *)(uintptr_t)old_page, sizeof(guard));
+        assert((uintptr_t)minigl_raster_color_buffer() == old_page);
+
+        /* Opening a context retires RasterIX first, as the eager swap's would
+         * have: the GPU finishes the frame, which stays queued unpresented. */
+        g_fetch_release_us = now_us + 20U;
+        assert(ops->open_68k(context, &small, &handle));
+        wire = mw_service_test_context(handle);
+        assert(wire != NULL && wire != mw);
+        memset(target, 0, sizeof(target));
+        mw_put_be32(target, MW_MAGIC);
+        mw_put_be32(target + 4, MW_VERSION);
+        mw_put_be32(target + 8, sizeof(target));
+        mw_put_be32(target + 12, 1U);
+        mw_put_be32(target + 16, MW_TARGET);
+        mw_put_be32(target + 20, 24U);
+        mw_put_be32(target + 24, 2U);
+        mw_put_be32(target + 28, 2U);
+        mw_put_be32(target + 32, 1U);
+        mw_put_be32(target + 36, 16U);
+        mw_put_be32(target + 40, 2U);
+        mw_put_be32(target + 44, 2U);
+        assert(mw_host_submit(wire, target, sizeof(target)) == MW_STATUS_OK);
+        write_clear_packet(clear);
+        assert(mw_host_submit(wire, clear, sizeof(clear)) == MW_STATUS_OK);
+        assert((uintptr_t)minigl_raster_color_buffer() != old_page);
+        assert(lazy_pixel(old_page) == lazy_colour_pixel(1U)); /* the GPU's clear */
+        assert(memcmp((const uint8_t *)(uintptr_t)old_page + 2U, guard + 2U, 30U) == 0);
+        assert(mw->color_direct[index] && mw->target_deferred);
+        assert(!mw->present_lost && !mw->rix_target_quarantined && !mw->rix_memory_quarantined);
+        /* The eager swap would already have shown the frame: it is presented,
+         * exactly once, before the 68k context took the rasterizer. */
+        assert(mailbox_presents == presents + 1U && mailbox_presented[presents] == old_page);
+        assert(mailbox_presented_pixel[presents] == lazy_colour_pixel(1U));
+        ops->close_68k(context, handle);
+        assert(memcmp((const uint8_t *)(uintptr_t)old_page + 2U, guard + 2U, 30U) == 0);
+        assert(mw->color_direct[index] && mw->target_deferred);
+
+        /* The 68k context took the shared RasterIX platform and its close
+         * retired the platform handlers, as for an eager app: the app's own
+         * rebind is outside this case.  The frame was neither converted nor
+         * demoted, and nothing more is presented. */
+        assert(mailbox_presents == presents + 1U);
+        lazy_unbind(ops, context);
+    }
+
+    /* A draw-buffer selection rebinds the rasterizer to the draw target, so
+     * it acquires the target first even when it changes nothing. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    lazy_clear(draw, 0U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK && mw->target_deferred);
+    g_fetch_release_us = now_us + 20U;
+    draw->DrawBuffer(0x0405U);
+    lazy_flush();
+    assert(!mw->target_deferred && !mw->present_lost);
+    lazy_unbind(ops, context);
+
+    /* 10. The same script with and without deferral: the same frames reach
+     * the mailbox, in the same order, with the same pixels, and the GPU sees
+     * the same submissions. */
+    g_fetch_trace = 0UL;
+    draw = lazy_bind(ops, context, &mw, 1);
+    yields = wait_yields;
+    lazy_script(ops, context, draw, mw);
+    eager_yields = wait_yields - yields;
+    eager_trace = g_fetch_trace;
+    eager_presents = mailbox_presents;
+    memcpy(eager_presented, mailbox_presented, sizeof(eager_presented));
+    memcpy(eager_pixels, mailbox_presented_pixel, sizeof(eager_pixels));
+    lazy_unbind(ops, context);
+    g_fetch_trace = 0UL;
+    draw = lazy_bind(ops, context, &mw, 0);
+    yields = wait_yields;
+    lazy_script(ops, context, draw, mw);
+    lazy_yields = wait_yields - yields;
+    lazy_trace = g_fetch_trace;
+    lazy_presents = mailbox_presents;
+    memcpy(lazy_presented, mailbox_presented, sizeof(lazy_presented));
+    memcpy(lazy_pixels, mailbox_presented_pixel, sizeof(lazy_pixels));
+    assert(!mw->present_lost && draw->GetError() == 0U);
+    lazy_unbind(ops, context);
+    printf("lazy-target script: presents %u/%u waits(yields) eager %u lazy %u\n",
+           eager_presents, lazy_presents, eager_yields, lazy_yields);
+    /* Which page a frame lands in depends on when the display's vblank falls
+     * against the wait, so addresses may differ; what must not is the set of
+     * frames shown: all twelve, once each, in draw order, with their own
+     * pixels, and the same number of GPU submissions. */
+    assert(eager_presents == 12U && lazy_presents == 12U);
+    for (k = 0U; k < 12U; ++k) {
+        assert(eager_pixels[k] == lazy_colour_pixel(k % 7U));
+        assert(lazy_pixels[k] == lazy_colour_pixel(k % 7U));
+    }
+    assert(eager_trace == lazy_trace);
+    (void)eager_presented;
+    (void)lazy_presented;
+}
+#endif
+
 static void test_app_stencil(const zzm_minigl_ops_v1_t *ops, void *context)
 {
     const void *gl = NULL;
@@ -2508,6 +3180,179 @@ static void test_app_stencil(const zzm_minigl_ops_v1_t *ops, void *context)
     g_test_rix_stencil_cap = 0U;
 }
 
+typedef struct {
+    unsigned hardware, software, writes;
+    uint32_t word, reason;
+} sampler_draw_t;
+
+/* One textured quad with the bound texture: which renderer took it and the
+ * TMU0 texture register the RasterIX stream carried for it. */
+static sampler_draw_t sampler_draw(const aar_gl *draw)
+{
+    static const float quad[16] = {
+        -1.0f, -1.0f, 0.0f, 0.0f,
+        1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    unsigned writes = g_fsc.tmu0_writes;
+    sampler_draw_t seen;
+
+    minigl_raster_reset_frame_counters();
+    draw->Enable(0x0de1U);
+    draw->VertexPointer(2, 0x1406U, 16, quad);
+    draw->TexCoordPointer(2, 0x1406U, 16, quad + 2);
+    draw->EnableClientState(0x8074U);
+    draw->EnableClientState(0x8078U);
+    draw->DrawArrays(0x0005U, 0, 4);
+    draw->DisableClientState(0x8078U);
+    draw->DisableClientState(0x8074U);
+    draw->Disable(0x0de1U);
+    draw->Finish();
+    assert(draw->GetError() == 0U);
+    seen.hardware = minigl_raster_draws_hardware();
+    seen.software = minigl_raster_draws_software();
+    seen.writes = g_fsc.tmu0_writes - writes;
+    seen.word = g_fsc.tmu0_texture;
+    seen.reason = minigl_raster_first_fallback_reason();
+    return seen;
+}
+
+/* The quad went to RasterIX, with exactly this texture size and sampler. */
+static void sampler_expect_gpu(const sampler_draw_t *seen, uint32_t width_log2,
+                               uint32_t height_log2, unsigned clamp_s,
+                               unsigned clamp_t, unsigned mag_linear,
+                               unsigned min_linear)
+{
+    uint32_t expect = width_log2 | height_log2 << 4U | (uint32_t)clamp_s << 8U |
+                      (uint32_t)clamp_t << 9U | (uint32_t)mag_linear << 10U |
+                      (uint32_t)min_linear << 11U;
+
+    if (seen->hardware != 1U || seen->software != 0U || seen->writes == 0U ||
+        (seen->word & 0xfffU) != expect)
+        fprintf(stderr, "sampler: hw=%u sw=%u reason=%u writes=%u word=%04x want %04x\n",
+                seen->hardware, seen->software, (unsigned)seen->reason,
+                seen->writes, (unsigned)(seen->word & 0xfffU), (unsigned)expect);
+    assert(seen->hardware == 1U && seen->software == 0U);
+    assert(seen->reason == ZZ9K_MGL_FALLBACK_NONE && seen->writes != 0U);
+    assert((seen->word & 0xfffU) == expect);
+}
+
+static void sampler_params(const aar_gl *draw, int32_t min, int32_t mag,
+                           int32_t wrap_s, int32_t wrap_t)
+{
+    draw->TexParameteri(0x0de1U, 0x2801U, min);
+    draw->TexParameteri(0x0de1U, 0x2800U, mag);
+    draw->TexParameteri(0x0de1U, 0x2802U, wrap_s);
+    draw->TexParameteri(0x0de1U, 0x2803U, wrap_t);
+}
+
+static void sampler_image(const aar_gl *draw, int32_t width, int32_t height,
+                          const uint8_t *rgba)
+{
+    draw->TexImage2D(0x0de1U, 0, 0x1908, width, height, 0, 0x1908U, 0x1401U, rgba);
+    assert(draw->GetError() == 0U);
+}
+
+/* Sampler state a client sets before the first image (and never again) must
+ * reach the RasterIX image: the raw upload and the sub-image's full-upload
+ * fallback create it from defaults. GL_GENERATE_MIPMAP is off, so neither a
+ * generated chain nor the parameter command that follows an image can mask a
+ * missing copy. Returns 0 when the library has no such opt-out. */
+static int test_app_raw_sampler(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    enum {
+        GEN_MIP = 0x8191, NEAREST = 0x2600, LINEAR = 0x2601,
+        LINEAR_MIP_NEAREST = 0x2701, CLAMP = 0x2900, REPEAT = 0x2901, EDGE = 0x812f
+    };
+    uint8_t rgba[8U * 4U * 4U];
+    uint32_t tex[5];
+    sampler_draw_t seen;
+    const void *table = NULL;
+    const aar_gl *draw;
+    uint16_t lw, lh;
+    unsigned i;
+
+    for (i = 0U; i < sizeof(rgba); ++i)
+        rgba[i] = (uint8_t)(i * 7U + 3U);
+    for (i = 3U; i < sizeof(rgba); i += 4U)
+        rgba[i] = 255U;
+    assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
+                                        ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
+    assert(ops->app_bind(context, 1U, &table) == AAR_OK && table != NULL);
+    draw = table;
+    assert(amiberry_transport_inproc_ctx()->rix_enabled);
+    draw->GenTextures(5, tex);
+
+    draw->BindTexture(0x0de1U, tex[0]);
+    draw->TexParameteri(0x0de1U, GEN_MIP, 0);
+    if (draw->GetError() == 0x0500U) {
+        ops->app_unbind(context);
+        return 0;
+    }
+
+    /* Linear, edge clamp in S and repeat in T: set before the image only. */
+    sampler_params(draw, LINEAR, LINEAR, EDGE, REPEAT);
+    sampler_image(draw, 4, 4, rgba);
+    seen = sampler_draw(draw);
+    assert(minigl_raster_test_level_size(tex[0], 0U, &lw, &lh) == 1 && lw == 4U);
+    assert(minigl_raster_test_level_size(tex[0], 1U, &lw, &lh) == 0);
+    sampler_expect_gpu(&seen, 2U, 2U, 1U, 0U, 1U, 0U);
+
+    /* Nearest, repeat in S and legacy clamp in T. */
+    draw->BindTexture(0x0de1U, tex[1]);
+    draw->TexParameteri(0x0de1U, GEN_MIP, 0);
+    sampler_params(draw, NEAREST, NEAREST, REPEAT, CLAMP);
+    sampler_image(draw, 4, 4, rgba);
+    seen = sampler_draw(draw);
+    sampler_expect_gpu(&seen, 2U, 2U, 0U, 1U, 0U, 0U);
+
+    /* Parameters after the image reach the existing RasterIX image, and a
+     * larger level 0 redefinition keeps them. */
+    draw->BindTexture(0x0de1U, tex[2]);
+    draw->TexParameteri(0x0de1U, GEN_MIP, 0);
+    sampler_image(draw, 4, 4, rgba);
+    sampler_params(draw, LINEAR, LINEAR, EDGE, EDGE);
+    seen = sampler_draw(draw);
+    sampler_expect_gpu(&seen, 2U, 2U, 1U, 1U, 1U, 0U);
+    sampler_image(draw, 8, 4, rgba);
+    seen = sampler_draw(draw);
+    sampler_expect_gpu(&seen, 3U, 2U, 1U, 1U, 1U, 0U);
+
+    /* The RasterIX image alone is gone, as after an eviction. A sub-image
+     * recreates it through the full-upload fallback, and a full image
+     * through the raw upload: both keep the CPU texture's sampler. */
+    draw->BindTexture(0x0de1U, tex[0]);
+    draw->Finish();
+    minigl_raster_test_drop_gpu_texture(tex[0]);
+    draw->TexSubImage2D(0x0de1U, 0, 0, 0, 4, 4, 0x1908U, 0x1401U, rgba);
+    draw->Finish();
+    assert(draw->GetError() == 0U);
+    draw->BindTexture(0x0de1U, tex[4]);
+    draw->BindTexture(0x0de1U, tex[0]);
+    seen = sampler_draw(draw);
+    sampler_expect_gpu(&seen, 2U, 2U, 1U, 0U, 1U, 0U);
+    minigl_raster_test_drop_gpu_texture(tex[0]);
+    sampler_image(draw, 4, 4, rgba);
+    draw->Finish();
+    draw->BindTexture(0x0de1U, tex[4]);
+    draw->BindTexture(0x0de1U, tex[0]);
+    seen = sampler_draw(draw);
+    sampler_expect_gpu(&seen, 2U, 2U, 1U, 0U, 1U, 0U);
+
+    /* A generated chain, still complete, keeps the mip flag. */
+    draw->BindTexture(0x0de1U, tex[3]);
+    sampler_params(draw, LINEAR_MIP_NEAREST, LINEAR, REPEAT, REPEAT);
+    draw->TexParameteri(0x0de1U, GEN_MIP, 1);
+    sampler_image(draw, 4, 4, rgba);
+    seen = sampler_draw(draw);
+    assert(minigl_raster_test_level_size(tex[3], 2U, &lw, &lh) == 1 &&
+           lw == 1U && lh == 1U);
+    sampler_expect_gpu(&seen, 2U, 2U, 0U, 0U, 1U, 1U);
+    ops->app_unbind(context);
+    return 1;
+}
+
 /* A colour clear: one command, 48 bytes. */
 static void write_clear_packet(uint8_t packet[48])
 {
@@ -2597,6 +3442,15 @@ int main(int argc, char **argv)
     assert(card_pool.block_count == 0U);
     assert(ops->open_68k(context, &request, &handle));
     ops->close_68k(context, handle);
+    if (argc == 2 && strcmp(argv[1], "--raw-sampler") == 0) {
+        int ran = test_app_raw_sampler(ops, context);
+
+        assert(zzm_minigl_transport_release());
+        zzm_loader_release(ZZM_MODULE_MINIGL);
+        puts(ran ? "MiniGL raw sampler passed" :
+                   "MiniGL raw sampler skipped: the library has no GL_GENERATE_MIPMAP opt-out");
+        return 0;
+    }
 #if AAR_GL_SLOT_COUNT >= 127
     test_app_pixels(ops, context);
 #endif
@@ -3699,12 +4553,16 @@ int main(int argc, char **argv)
     test_gl_worker_present(ops, context);
     test_gl_present_deadline(ops, context);
     test_direct_mailbox(ops, context);
+#if MW_LAZY_TARGET
+    test_direct_mailbox_lazy(ops, context);
+#endif
     display_width = 640U;
     display_height = 480U;
     display_pitch = 1280U;
     display_format = 1U;
     display_layout = 2U;
     test_app_stencil(ops, context);
+    (void)test_app_raw_sampler(ops, context);
 
     display_latest = 0;
     hold_flip = 1;

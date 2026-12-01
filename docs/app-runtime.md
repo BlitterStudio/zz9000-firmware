@@ -373,9 +373,9 @@ and return through that frame.
 
 ### Performance counters and probes
 
-`ZZAPP_PERF_COUNTERS=1` enables the kernel measurements. They are sampled on
-the SVC cadence and on exception-driven switches; `ZZAPP_PERF_COUNTERS=0`
-removes their code and storage. The PMU runs only in privileged core-1 code:
+Kernel measurements are off by default. `ZZAPP_PERF_COUNTERS=1` enables them.
+They are sampled on the SVC cadence and on exception-driven switches.
+The PMU runs only in privileged core-1 code:
 it supplies context-switch cycles and per-slot instruction/data TLB-refill
 counts, and is also initialized when `ZZAPP_SVC_PROBES=1` with counters off.
 The other scheduler latencies and every `*_span` are XTime global-timer ticks:

@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "l2_maint.h"
@@ -111,11 +112,69 @@ static void l2_op_locked(void)
         max_bytes_per_hold = bytes_this_hold;
 }
 
+/* An outer non-cacheable range (the ring window): the PL310 neither fills nor allocates for it,
+ * so an L1 refill reads DDR and an L1 clean/evict writes DDR directly. */
+static u32 nc_lo;
+static u32 nc_hi;
+
+/* An inner+outer non-cacheable range (the opt-in ring window type): no cache ever holds a line of it; CPU stores
+ * are posted (byte-granular) in the store buffer and reach DDR only when a DSB completes them; loads see the
+ * store buffer, then DDR. */
+static u32 inl_lo;
+static u32 inl_hi;
+static uint8_t sb_data[BYTES];
+static uint8_t sb_valid[BYTES];
+static unsigned dsb_calls;
+static unsigned pending_at_last_sync;
+
+static int is_inl(u32 a)
+{
+    return a >= inl_lo && a < inl_hi;
+}
+
+static unsigned pending_stores(void)
+{
+    unsigned i, n = 0U;
+
+    for (i = 0U; i < BYTES; i++)
+        n += sb_valid[i];
+    return n;
+}
+
+static void drain_stores(void)
+{
+    unsigned i;
+
+    for (i = 0U; i < BYTES; i++)
+        if (sb_valid[i]) {
+            ddr[i] = sb_data[i];
+            sb_valid[i] = 0U;
+        }
+}
+
+void l2_maint_platform_dsb(void)
+{
+    dsb_calls++;
+    drain_stores();
+}
+
+static int is_nc(unsigned i)
+{
+    u32 a = BASE + i * LINE;
+
+    return a >= nc_lo && a < nc_hi;
+}
+
 /* CPU view: L1, then L2, then DDR, with line fills on a miss. */
 static struct line *cpu_line(u32 address)
 {
     unsigned i = index_of((INTPTR)(address & ~(LINE - 1U)));
 
+    if (!l1[i].valid && is_nc(i)) {
+        memcpy(l1[i].data, &ddr[i * LINE], LINE);
+        l1[i].valid = 1;
+        l1[i].dirty = 0;
+    }
     if (!l1[i].valid) {
         if (!l2[i].valid) {
             memcpy(l2[i].data, &ddr[i * LINE], LINE);
@@ -131,7 +190,14 @@ static struct line *cpu_line(u32 address)
 
 static void cpu_store(u32 address, uint8_t value)
 {
-    struct line *line = cpu_line(address);
+    struct line *line;
+
+    if (is_inl(address)) {
+        sb_data[address - BASE] = value;
+        sb_valid[address - BASE] = 1U;
+        return;
+    }
+    line = cpu_line(address);
 
     line->data[address & (LINE - 1U)] = value;
     line->dirty = 1;
@@ -139,12 +205,16 @@ static void cpu_store(u32 address, uint8_t value)
 
 static uint8_t cpu_load(u32 address)
 {
+    if (is_inl(address))
+        return sb_valid[address - BASE] ? sb_data[address - BASE] : ddr[address - BASE];
     return cpu_line(address)->data[address & (LINE - 1U)];
 }
 
 static void l1_clean_inv(unsigned i)
 {
-    if (l1[i].valid && l1[i].dirty) {
+    if (is_nc(i) && l1[i].valid && l1[i].dirty)
+        memcpy(&ddr[i * LINE], l1[i].data, LINE);
+    else if (l1[i].valid && l1[i].dirty) {
         memcpy(l2[i].data, l1[i].data, LINE);
         l2[i].valid = 1;
         l2[i].dirty = 1;
@@ -163,7 +233,9 @@ static void l2_clean_inv(unsigned i)
 
 static void l1_clean(unsigned i)
 {
-    if (l1[i].valid && l1[i].dirty) {
+    if (is_nc(i) && l1[i].valid && l1[i].dirty)
+        memcpy(&ddr[i * LINE], l1[i].data, LINE);
+    else if (l1[i].valid && l1[i].dirty) {
         memcpy(l2[i].data, l1[i].data, LINE);
         l2[i].valid = 1;
         l2[i].dirty = 1;
@@ -178,6 +250,7 @@ void l2_maint_platform_l1_flush_range(INTPTR address, u32 length)
 
     for (; a < end; a += LINE)
         l1_clean_inv(index_of((INTPTR)a));
+    drain_stores();                         /* the BSP's flush by address ends in a DSB */
 }
 void l2_maint_platform_l1_clean_range(INTPTR address, u32 length)
 {
@@ -186,6 +259,7 @@ void l2_maint_platform_l1_clean_range(INTPTR address, u32 length)
 
     for (; a < end; a += LINE)
         l1_clean(index_of((INTPTR)a));
+    drain_stores();
 }
 
 void l2_maint_platform_l1_flush(void)
@@ -240,6 +314,7 @@ void l2_maint_platform_l2_write(u32 offset, u32 value)
         l2[i].dirty = 0;
         break;
     case L2_REG_CACHE_SYNC:
+        pending_at_last_sync = pending_stores();   /* a publish whose Cache Sync ran with stores still in the core is the bug */
         if (irq_masked == 0U)
             l2_ops_unlocked++;
         l2_syncs++;
@@ -299,6 +374,13 @@ static void reset_model(void)
     bytes_this_hold = 0U;
     syncs_at_lock_acquire = 0U;
     l2_write_count = 0U;
+    nc_lo = 0U;
+    nc_hi = 0U;
+    inl_lo = 0U;
+    inl_hi = 0U;
+    memset(sb_valid, 0, sizeof(sb_valid));
+    dsb_calls = 0U;
+    pending_at_last_sync = 0U;
 }
 
 /* Each 4 KiB serialized PL310 batch covers every line, then syncs once. */
@@ -490,6 +572,304 @@ static void test_loader_code_visible(void)
     assert(l2_ops_unlocked == 0U);
 }
 
+
+/* ---- outer non-cacheable ring window: CPU stores, device (HP/PL330) reads DDR only ---- */
+static void nc_range(u32 lo, u32 hi)
+{
+    nc_lo = lo;
+    nc_hi = hi;
+}
+
+static unsigned l2_valid_lines(void)
+{
+    unsigned i, n = 0U;
+
+    for (i = 0U; i < LINES; i++)
+        n += l2[i].valid != 0;
+    return n;
+}
+
+static unsigned pa_ops(void)
+{
+    return l2_clean_calls + l2_clean_inv_calls + l2_inv_calls;
+}
+
+/* The published bytes reach DDR (partial first/last lines, dirty unrelated neighbours included),
+ * with no per-line PL310 operation, exactly one Cache Sync and one lock hold, L1 lines retained. */
+static void test_outer_nc_publish_partial_lines(void)
+{
+    const u32 base = BASE + 0x10000U;
+    const u32 buf = base + 7U;
+    const u32 len = 60000U - 11U;             /* a full command buffer's worth, ends mid-line */
+    const u32 head = buf & ~(LINE - 1U);
+    const u32 tail = (buf + len) & ~(LINE - 1U);
+    u32 a;
+
+    reset_model();
+    nc_range(base, base + 0x20000U);
+    for (a = head; a < buf; a++) cpu_store(a, (uint8_t)(0x40U + a));
+    for (a = buf; a < buf + len; a++) cpu_store(a, (uint8_t)(a * 7U));
+    for (a = buf + len; a < tail + LINE; a++) cpu_store(a, (uint8_t)(0x90U + a));
+    l2_maint_dcache_clean_outer_nc_range((INTPTR)buf, len);
+    for (a = head; a < buf; a++) assert(ddr[a - BASE] == (uint8_t)(0x40U + a));
+    for (a = buf; a < buf + len; a++) assert(ddr[a - BASE] == (uint8_t)(a * 7U));
+    for (a = buf + len; a < tail + LINE; a++) assert(ddr[a - BASE] == (uint8_t)(0x90U + a));
+    assert(pa_ops() == 0U && l2_debug_writes == 0U);
+    assert(l2_syncs == 1U && lock_holds == 1U);
+    assert(l2_ops_unlocked == 0U && irq_masked == 0U);
+    assert(l2_valid_lines() == 0U);                              /* the PL310 never held a line */
+    for (a = head; a < tail + LINE; a += LINE) {
+        unsigned i = index_of((INTPTR)a);
+
+        assert(l1[i].valid && !l1[i].dirty);                     /* retained, clean */
+    }
+    /* the next write of the ring needs no fill: it hits the retained L1 line */
+    for (a = buf; a < buf + 64U; a++) assert(cpu_load(a) == (uint8_t)(a * 7U));
+    assert(l2_valid_lines() == 0U);
+    /* nothing published outside what the CPU wrote: DDR beyond the range is untouched */
+    assert(ddr[tail + LINE - BASE] == 0U);
+    l2_maint_dcache_clean_outer_nc_range((INTPTR)buf, 0U);       /* empty: no hold at all */
+    assert(l2_syncs == 1U && lock_holds == 1U);
+}
+
+/* The legacy clean-and-invalidate path stays correct on the window (the 2-byte fence clear uses it),
+ * and the fence protocol is unchanged: clear = flush, poll = invalidate then read. A clean-only clear
+ * followed by the device write reads stale, which is why polls invalidate. */
+static void test_outer_nc_fence_protocol(void)
+{
+    const u32 cmd = BASE + 0x10000U;
+    const u32 fence = (cmd + 63488U) & ~(LINE - 1U);
+    u32 a;
+
+    reset_model();
+    nc_range(cmd, cmd + 0x20000U);
+    for (a = cmd; a < cmd + 4096U; a++) cpu_store(a, (uint8_t)a);
+    cpu_store(fence, 0U);
+    l2_maint_dcache_clean_outer_nc_range((INTPTR)cmd, 4096U);
+    l2_maint_dcache_flush_range((INTPTR)fence, 2U);          /* the fence clear, legacy path */
+    assert(ddr[fence - BASE] == 0U);
+    assert(cpu_load(fence) == 0U);                           /* a poll before the device wrote */
+    ddr[fence - BASE] = 0xA5U;                               /* HP writes the fence */
+    assert(cpu_load(fence) == 0U);                           /* stale until invalidated */
+    l2_maint_dcache_invalidate_range((INTPTR)fence, 2U);     /* unchanged invalidate path */
+    assert(cpu_load(fence) == 0xA5U);
+    assert(l2_valid_lines() == 0U);
+    for (a = cmd; a < cmd + 4096U; a += LINE) {
+        unsigned i = index_of((INTPTR)a);
+
+        assert(l1[i].valid && !l1[i].dirty);                 /* the command lines stay retained */
+    }
+    /* negative control: a clean-only clear leaves the stale line */
+    reset_model();
+    nc_range(cmd, cmd + 0x20000U);
+    cpu_store(fence, 0U);
+    l2_maint_dcache_clean_outer_nc_range((INTPTR)fence, 2U);
+    ddr[fence - BASE] = 0xA5U;
+    assert(cpu_load(fence) == 0U);
+}
+
+/* Random ring traffic: the DDR image the device reads is byte-identical to the legacy flush path. */
+static uint64_t nc_ring_run(int nc, unsigned seed, unsigned *pa)
+{
+    const u32 buffers = 8U, stride = 16U * 1024U, base = BASE + 0x8000U;
+    uint64_t sum = 1469598103934665603ULL;
+    unsigned s, ops = 0U;
+
+    reset_model();
+    nc_range(base, base + buffers * stride);
+    srand(seed);
+    for (s = 0U; s < 160U; s++) {
+        u32 b = s % buffers, start = base + b * stride;
+        u32 off = (u32)(rand() % 64U), len = 512U + (u32)(rand() % 9000U), a, i;
+
+        for (a = start + off; a < start + off + len; a++)
+            cpu_store(a, (uint8_t)rand());
+        if (nc) l2_maint_dcache_clean_outer_nc_range((INTPTR)(start + off), len);
+        else l2_maint_dcache_flush_range((INTPTR)(start + off), len);
+        ops += pa_ops();
+        l2_write_count = 0U; l2_clean_calls = 0U; l2_clean_inv_calls = 0U; l2_inv_calls = 0U;
+        for (i = 0U; i < stride; i++) sum = (sum ^ ddr[start - BASE + i]) * 1099511628211ULL;
+    }
+    *pa = ops;
+    return sum;
+}
+
+static void test_outer_nc_matches_legacy_ddr_image(void)
+{
+    unsigned seed;
+
+    for (seed = 1U; seed <= 20U; seed++) {
+        unsigned legacy_ops, nc_ops;
+        uint64_t a = nc_ring_run(0, seed, &legacy_ops);
+        uint64_t b = nc_ring_run(1, seed, &nc_ops);
+
+        assert(a == b);
+        assert(nc_ops == 0U && legacy_ops > 0U);
+    }
+}
+
+static void test_outer_nc_multicore(void)
+{
+    int cpu;
+
+    for (cpu = 0; cpu < 2; cpu++) {
+        const u32 base = BASE + 0x4000U;
+        u32 a;
+
+        test_cpu = cpu;
+        reset_model();
+        nc_range(base, base + 0x20000U);
+        for (a = base + 13U; a < base + 13U + 40000U; a++) cpu_store(a, (uint8_t)(a + cpu));
+        l2_maint_dcache_clean_outer_nc_range((INTPTR)(base + 13U), 40000U);
+        for (a = base + 13U; a < base + 13U + 40000U; a++) assert(ddr[a - BASE] == (uint8_t)(a + cpu));
+        assert(lock_holds == 1U && l2_syncs == 1U && l2_ops_unlocked == 0U && irq_masked == 0U);
+        assert(max_bytes_per_hold == 0U);                          /* no PL310 line op under the lock */
+    }
+    test_cpu = 1;
+}
+
+static void inner_range(u32 lo, u32 hi)
+{
+    inl_lo = lo;
+    inl_hi = hi;
+}
+
+static unsigned inner_lines_in_l1(u32 lo, u32 hi)
+{
+    u32 a;
+    unsigned n = 0U;
+
+    for (a = lo & ~(LINE - 1U); a < hi; a += LINE)
+        n += l1[index_of((INTPTR)a)].valid != 0;
+    return n;
+}
+
+/* The published bytes reach DDR only through the DSB: partial first/last lines, no per-line PL310 operation, one
+ * Cache Sync, one lock hold, no L1 or L2 line ever, and a dirty write-back line elsewhere is not touched. */
+static void test_inner_nc_publish_partial_lines(void)
+{
+    const u32 base = BASE + 0x10000U;
+    const u32 buf = base + 7U;
+    const u32 len = 60000U - 11U;
+    const u32 head = buf & ~(LINE - 1U);
+    const u32 tail = (buf + len) & ~(LINE - 1U);
+    const u32 other = BASE + 0x100U;
+    u32 a;
+
+    reset_model();
+    inner_range(base, base + 0x20000U);
+    cpu_store(other, 0x77U);                                      /* ordinary write-back memory, dirty in L1 */
+    for (a = head; a < buf; a++) cpu_store(a, (uint8_t)(0x40U + a));
+    for (a = buf; a < buf + len; a++) cpu_store(a, (uint8_t)(a * 7U));
+    for (a = buf + len; a < tail + LINE; a++) cpu_store(a, (uint8_t)(0x90U + a));
+    /* negative control: without the DSB nothing is in DDR (a publish that forgot it would leave this) */
+    assert(ddr[buf - BASE] == 0U && ddr[buf + len - 1U - BASE] == 0U && pending_stores() > 0U);
+    l2_maint_dcache_publish_nc_range((INTPTR)buf, len);
+    for (a = head; a < buf; a++) assert(ddr[a - BASE] == (uint8_t)(0x40U + a));
+    for (a = buf; a < buf + len; a++) assert(ddr[a - BASE] == (uint8_t)(a * 7U));
+    for (a = buf + len; a < tail + LINE; a++) assert(ddr[a - BASE] == (uint8_t)(0x90U + a));
+    assert(pending_stores() == 0U && dsb_calls == 1U && pending_at_last_sync == 0U);
+    assert(pa_ops() == 0U && l2_debug_writes == 0U);
+    assert(l2_syncs == 1U && lock_holds == 1U);
+    assert(l2_ops_unlocked == 0U && irq_masked == 0U);
+    assert(l2_valid_lines() == 1U);                               /* only the write-back line elsewhere, none of the window */
+    assert(inner_lines_in_l1(head, tail + LINE) == 0U);
+    assert(l1[index_of((INTPTR)other)].valid && l1[index_of((INTPTR)other)].dirty);   /* no handling of other memory */
+    assert(ddr[other - BASE] == 0U);
+    assert(ddr[tail + LINE - BASE] == 0U);
+    l2_maint_dcache_publish_nc_range((INTPTR)buf, 0U);            /* empty: no DSB, no hold */
+    assert(l2_syncs == 1U && lock_holds == 1U && dsb_calls == 1U);
+}
+
+/* The fence protocol is unchanged: the 2-byte clear takes the legacy flush path (which ends in a DSB, so the posted
+ * clear is in DDR before the device can write the fence), the poll's invalidate stays harmless, and the device's
+ * word is simply read from DDR (no stale line can exist). */
+static void test_inner_nc_fence_protocol(void)
+{
+    const u32 cmd = BASE + 0x10000U;
+    const u32 fence = (cmd + 63488U) & ~(LINE - 1U);
+    u32 a;
+
+    reset_model();
+    inner_range(cmd, cmd + 0x20000U);
+    for (a = cmd; a < cmd + 4096U; a++) cpu_store(a, (uint8_t)a);
+    ddr[fence - BASE] = 0x11U;
+    cpu_store(fence, 0U);
+    assert(ddr[fence - BASE] == 0x11U && pending_stores() > 0U);   /* posted, not yet visible */
+    l2_maint_dcache_flush_range((INTPTR)fence, 2U);                /* the fence clear, legacy path */
+    assert(ddr[fence - BASE] == 0U);                               /* the DSB inside it completed the clear */
+    assert(pending_stores() == 0U);                                /* a DSB completes every earlier store, ring included */
+    ddr[fence - BASE] = 0xA5U;                                     /* HP writes the fence */
+    assert(cpu_load(fence) == 0xA5U);                              /* no cache: no stale value */
+    l2_maint_dcache_invalidate_range((INTPTR)fence, 2U);           /* unchanged invalidate path */
+    assert(cpu_load(fence) == 0xA5U);
+    l2_maint_dcache_publish_nc_range((INTPTR)cmd, 4096U);
+    for (a = cmd; a < cmd + 4096U; a++) assert(ddr[a - BASE] == (uint8_t)a);
+    assert(ddr[fence - BASE] == 0xA5U);                            /* the device's word is not overwritten */
+    assert(pending_at_last_sync == 0U);
+    assert(l2_valid_lines() == 0U && inner_lines_in_l1(cmd, cmd + 0x20000U) == 0U);
+}
+
+/* Random ring traffic: the DDR image the device reads is byte-identical to the legacy write-back flush path. */
+static uint64_t inner_ring_run(int inner, unsigned seed, unsigned *pa)
+{
+    const u32 buffers = 8U, stride = 16U * 1024U, base = BASE + 0x8000U;
+    uint64_t sum = 1469598103934665603ULL;
+    unsigned s, ops = 0U;
+
+    reset_model();
+    if (inner) inner_range(base, base + buffers * stride);
+    srand(seed);
+    for (s = 0U; s < 160U; s++) {
+        u32 b = s % buffers, start = base + b * stride;
+        u32 off = (u32)(rand() % 64U), len = 512U + (u32)(rand() % 9000U), a, i;
+
+        for (a = start + off; a < start + off + len; a++)
+            cpu_store(a, (uint8_t)rand());
+        if (inner) l2_maint_dcache_publish_nc_range((INTPTR)(start + off), len);
+        else l2_maint_dcache_flush_range((INTPTR)(start + off), len);
+        ops += pa_ops();
+        l2_write_count = 0U; l2_clean_calls = 0U; l2_clean_inv_calls = 0U; l2_inv_calls = 0U;
+        for (i = 0U; i < stride; i++) sum = (sum ^ ddr[start - BASE + i]) * 1099511628211ULL;
+    }
+    *pa = ops;
+    return sum;
+}
+
+static void test_inner_nc_matches_legacy_ddr_image(void)
+{
+    unsigned seed;
+
+    for (seed = 1U; seed <= 20U; seed++) {
+        unsigned legacy_ops, inner_ops;
+        uint64_t a = inner_ring_run(0, seed, &legacy_ops);
+        uint64_t b = inner_ring_run(1, seed, &inner_ops);
+
+        assert(a == b);
+        assert(inner_ops == 0U && legacy_ops > 0U);
+    }
+}
+
+static void test_inner_nc_multicore(void)
+{
+    int cpu;
+
+    for (cpu = 0; cpu < 2; cpu++) {
+        const u32 base = BASE + 0x4000U;
+        u32 a;
+
+        test_cpu = cpu;
+        reset_model();
+        inner_range(base, base + 0x20000U);
+        for (a = base + 13U; a < base + 13U + 40000U; a++) cpu_store(a, (uint8_t)(a + cpu));
+        l2_maint_dcache_publish_nc_range((INTPTR)(base + 13U), 40000U);
+        for (a = base + 13U; a < base + 13U + 40000U; a++) assert(ddr[a - BASE] == (uint8_t)(a + cpu));
+        assert(lock_holds == 1U && l2_syncs == 1U && l2_ops_unlocked == 0U && irq_masked == 0U);
+        assert(max_bytes_per_hold == 0U && dsb_calls == 1U && pending_at_last_sync == 0U);
+    }
+    test_cpu = 1;
+}
+
 int main(void)
 {
     test_cpu = 1;
@@ -501,6 +881,14 @@ int main(void)
     test_flush_reaches_ddr();
     test_whole_cache_flush();
     test_loader_code_visible();
+    test_outer_nc_publish_partial_lines();
+    test_outer_nc_fence_protocol();
+    test_outer_nc_matches_legacy_ddr_image();
+    test_outer_nc_multicore();
+    test_inner_nc_publish_partial_lines();
+    test_inner_nc_fence_protocol();
+    test_inner_nc_matches_legacy_ddr_image();
+    test_inner_nc_multicore();
     puts("l2 maintenance tests passed");
     return 0;
 }

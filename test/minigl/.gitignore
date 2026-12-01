@@ -10,3 +10,4 @@ rix_drv_test
 rix_backend_test
 minigl_profile_test
 pl330_abort_test
+rix_point_setup_test

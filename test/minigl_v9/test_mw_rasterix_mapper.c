@@ -44,6 +44,7 @@ struct mock_platform {
     unsigned csr_reads;
     unsigned submissions;
     unsigned cache_cleans;
+    unsigned clean_bytes;
     int complete_submissions;
 };
 static struct mock_platform s_mock;
@@ -184,7 +185,7 @@ static void mock_cache_noop(void *ctx, uintptr_t addr, size_t bytes)
     struct mock_platform *p = (struct mock_platform *)ctx;
 
     (void)addr;
-    (void)bytes;
+    p->clean_bytes += (unsigned)bytes;
     ++p->cache_cleans;
 }
 
@@ -1545,6 +1546,282 @@ static void test_rasterix_large_texture_coords(void)
     minigl_raster_set_rix_platform(NULL);
     printf("PASS: test_rasterix_large_texture_coords\n");
 }
+
+/* ---- level 0 sub-images with GL_GENERATE_MIPMAP: full pass vs incremental ----
+ *
+ * The same wire script runs twice from a fresh rasterizer and RasterIX pool.
+ * The first run declares every chain stale before each sub-image, which is
+ * the baseline: regenerate the whole chain and upload every level.  The
+ * second takes the incremental path.  After every command the rasterizer's
+ * texture store, the texture manager's levels and the RasterIX texture
+ * pages (RGB565 / RGBA4444 as written by the real backend) must be
+ * identical.  The script mixes odd and non-power-of-two sizes, a 1xN
+ * texture, an indexed texture with a palette change, an explicit mip
+ * written under a generated chain, a resize, a filter change, a copy into
+ * a generated level and a switch to another context and back. */
+
+extern int minigl_raster_test_level_pixel(uint32_t id, uint16_t level,
+                                          uint16_t x, uint16_t y, uint32_t *pixel);
+
+static uint8_t s_wire[16384];
+static uint32_t s_wire_rng;
+
+static uint32_t wire_rnd(void)
+{
+    s_wire_rng = s_wire_rng * 1664525U + 1013904223U;
+    return s_wire_rng >> 8;
+}
+
+static void wire_random(uint8_t *out, uint32_t bytes)
+{
+    uint32_t i;
+
+    for (i = 0U; i < bytes; ++i)
+        out[i] = (uint8_t)wire_rnd();
+}
+
+static uint32_t wire_begin(uint32_t opcode, uint32_t payload_bytes)
+{
+    memset(s_wire, 0, 24U + payload_bytes);
+    mw_put_be32(s_wire, MW_MAGIC);
+    mw_put_be32(s_wire + 4, MW_VERSION);
+    mw_put_be32(s_wire + 8, 24U + payload_bytes);
+    mw_put_be32(s_wire + 12, 1U);
+    mw_put_be32(s_wire + 16, opcode);
+    mw_put_be32(s_wire + 20, payload_bytes);
+    return 24U + payload_bytes;
+}
+
+static void wire_param(mw_ctx *c, uint32_t name, uint32_t pname, uint32_t value)
+{
+    uint32_t bytes = wire_begin(MW_TEXTURE_PARAM, 12U);
+
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, pname);
+    mw_put_be32(s_wire + 32, value);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+static void wire_image(mw_ctx *c, uint32_t name, uint32_t level, uint32_t internal,
+                       uint32_t w, uint32_t h, uint32_t format,
+                       const uint8_t *data, uint32_t data_bytes)
+{
+    uint32_t bytes = wire_begin(MW_TEXTURE_IMAGE_RAW, 56U + ((data_bytes + 3U) & ~3U));
+
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, level);
+    mw_put_be32(s_wire + 32, internal);
+    mw_put_be32(s_wire + 36, w);
+    mw_put_be32(s_wire + 40, h);
+    mw_put_be32(s_wire + 44, format);
+    mw_put_be32(s_wire + 48, 0x1401U);
+    mw_put_be32(s_wire + 52, 1U);
+    mw_put_be32(s_wire + 76, data_bytes);
+    memcpy(s_wire + 80, data, data_bytes);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+static void wire_sub(mw_ctx *c, uint32_t name, uint32_t level, uint32_t x, uint32_t y,
+                     uint32_t w, uint32_t h, uint32_t format,
+                     const uint8_t *data, uint32_t data_bytes)
+{
+    uint32_t bytes = wire_begin(MW_TEXTURE_SUB_RAW, 60U + ((data_bytes + 3U) & ~3U));
+
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, level);
+    mw_put_be32(s_wire + 32, x);
+    mw_put_be32(s_wire + 36, y);
+    mw_put_be32(s_wire + 40, w);
+    mw_put_be32(s_wire + 44, h);
+    mw_put_be32(s_wire + 48, format);
+    mw_put_be32(s_wire + 52, 0x1401U);
+    mw_put_be32(s_wire + 56, 1U);
+    mw_put_be32(s_wire + 80, data_bytes);
+    memcpy(s_wire + 84, data, data_bytes);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+static void wire_color_table(mw_ctx *c, const uint8_t *rgba, uint32_t width)
+{
+    uint32_t bytes = wire_begin(MW_COLOR_TABLE, 28U + width * 4U);
+
+    mw_put_be32(s_wire + 24, 0x80d0U);
+    mw_put_be32(s_wire + 36, width);
+    mw_put_be32(s_wire + 40, 0x1908U);
+    mw_put_be32(s_wire + 44, 0x1401U);
+    mw_put_be32(s_wire + 48, width * 4U);
+    memcpy(s_wire + 52, rgba, width * 4U);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+static void wire_copy(mw_ctx *c, uint32_t name, uint32_t level, uint32_t w, uint32_t h)
+{
+    uint32_t bytes = wire_begin(MW_TEXTURE_COPY, 40U);
+
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, level);
+    mw_put_be32(s_wire + 32, 4U);
+    mw_put_be32(s_wire + 52, w);
+    mw_put_be32(s_wire + 56, h);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+static uint64_t fnv(uint64_t h, const void *data, size_t bytes)
+{
+    const uint8_t *p = data;
+
+    while (bytes--)
+        h = (h ^ *p++) * 0x100000001b3ULL;
+    return h;
+}
+
+/* Everything a draw could read: the rasterizer's levels, the texture
+ * manager's levels and the first RasterIX texture pages. */
+static uint64_t mip_checkpoint(mw_ctx *c)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    uint32_t id, lvl;
+
+    for (id = 1U; id <= 4U; ++id) {
+        const mw_texture *t = mw_texmgr_find(&c->texmgr, id);
+
+        for (lvl = 0U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
+            uint16_t w = 0U, hgt = 0U, x, y;
+
+            if (t && t->pixels[lvl])
+                h = fnv(h, t->pixels[lvl], (size_t)t->widths[lvl] * t->heights[lvl] * 4U);
+            if (!minigl_raster_test_level_size(id, (uint16_t)lvl, &w, &hgt)) {
+                h = fnv(h, &lvl, sizeof(lvl));
+                continue;
+            }
+            h = fnv(h, &w, sizeof(w));
+            h = fnv(h, &hgt, sizeof(hgt));
+            for (y = 0U; y < hgt; ++y)
+                for (x = 0U; x < w; ++x) {
+                    uint32_t pixel;
+
+                    assert(minigl_raster_test_level_pixel(id, (uint16_t)lvl, x, y, &pixel));
+                    h = fnv(h, &pixel, sizeof(pixel));
+                }
+        }
+    }
+    return fnv(h, s_mock.tex_pool, 128U * 1024U);
+}
+
+#define MIP_STEPS 140U
+
+static void run_mip_script(int force_full, uint64_t *trace, unsigned *cleans)
+{
+    static const uint32_t sizes[4][2] = { {32, 16}, {17, 9}, {8, 1}, {16, 16} };
+    uint8_t palette[200U * 4U];
+    MiniGLRixPlatform platform;
+    mw_ctx *c, *other;
+    uint32_t id, step;
+    uint8_t data[40U * 40U * 4U];
+
+    s_wire_rng = 777U;
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(64U, 48U);
+    other = mw_host_create(8U, 8U);
+    assert(c != NULL && other != NULL);
+
+    wire_random(palette, sizeof(palette));
+    wire_color_table(c, palette, 200U);
+    for (id = 1U; id <= 4U; ++id) {
+        uint32_t w = sizes[id - 1U][0], h = sizes[id - 1U][1];
+
+        wire_param(c, id, 0x2801U, 0x2702U);
+        wire_param(c, id, 0x8191U, 1U);
+        wire_random(data, w * h * 4U);
+        if (id == 4U)
+            wire_image(c, id, 0U, 4U, w, h, 0x1900U, data, w * h);
+        else
+            wire_image(c, id, 0U, id == 2U ? 3U : 4U, w, h, 0x1908U, data, w * h * 4U);
+    }
+    assert(c->error == 0U);
+
+    for (step = 0U; step < MIP_STEPS; ++step) {
+        int sub = 0;
+
+        if (step % 25U == 7U) {
+            /* an explicit mip under the generated chain of texture 1 */
+            const mw_texture *t = mw_texmgr_find(&c->texmgr, 1U);
+            uint32_t lw = t->widths[1], lh = t->heights[1];
+
+            assert(t->pixels[1] != NULL);
+            wire_random(data, lw * lh * 4U);
+            wire_image(c, 1U, 1U, 4U, lw, lh, 0x1908U, data, lw * lh * 4U);
+            if (!force_full)
+                assert(mw_texmgr_find(&c->texmgr, 1U)->stale);
+        } else if (step == 30U) {
+            wire_random(palette, sizeof(palette));
+            wire_color_table(c, palette, 200U);
+        } else if (step == 45U || step == 90U) {
+            /* the rasterizer's store now belongs to another context; the
+             * next command reloads this context's textures from the manager */
+            wire_param(other, 9U, 0x2801U, 0x2601U);
+        } else if (step == 60U) {
+            wire_random(data, 16U * 16U * 4U);
+            wire_image(c, 1U, 0U, 4U, 16U, 16U, 0x1908U, data, 16U * 16U * 4U);
+        } else if (step == 75U) {
+            wire_param(c, 1U, 0x2801U, 0x2701U);
+        } else if (step == 100U) {
+            wire_copy(c, 1U, 1U, 4U, 4U);
+        } else {
+            uint32_t w, h, x, y, sw, sh;
+            const mw_texture *t;
+
+            id = 1U + wire_rnd() % 4U;
+            t = mw_texmgr_find(&c->texmgr, id);
+            w = t->widths[0];
+            h = t->heights[0];
+            switch (wire_rnd() % 5U) {
+            case 0: x = 0U; y = 0U; sw = w; sh = h; break;
+            case 1: x = w - 1U; y = 0U; sw = 1U; sh = h; break;
+            case 2: x = 0U; y = h - 1U; sw = w; sh = 1U; break;
+            default:
+                x = wire_rnd() % w; y = wire_rnd() % h;
+                sw = 1U + wire_rnd() % (w - x); sh = 1U + wire_rnd() % (h - y);
+                break;
+            }
+            if (force_full)
+                mw_texmgr_find(&c->texmgr, id)->stale = 1U;
+            if (id == 4U) {
+                wire_random(data, sw * sh);
+                wire_sub(c, id, 0U, x, y, sw, sh, 0x1900U, data, sw * sh);
+            } else {
+                wire_random(data, sw * sh * 4U);
+                wire_sub(c, id, 0U, x, y, sw, sh, 0x1908U, data, sw * sh * 4U);
+            }
+            if (!force_full)
+                assert(!mw_texmgr_find(&c->texmgr, id)->stale);
+            sub = 1;
+        }
+        if (sub || step != 100U)
+            assert(c->error == 0U);
+        trace[step] = mip_checkpoint(c);
+        c->error = 0U;
+    }
+    *cleans = s_mock.clean_bytes;
+    mw_host_destroy(other);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+}
+
+static void test_sub_image_mips_incremental_vs_full(void)
+{
+    static uint64_t full[MIP_STEPS], incremental[MIP_STEPS];
+    unsigned full_cleans = 0U, incremental_cleans = 0U, step;
+
+    run_mip_script(1, full, &full_cleans);
+    run_mip_script(0, incremental, &incremental_cleans);
+    for (step = 0U; step < MIP_STEPS; ++step)
+        assert(full[step] == incremental[step]);
+    /* the incremental run wrote fewer bytes of RasterIX texture memory */
+    assert(incremental_cleans < full_cleans);
+    printf("PASS: test_sub_image_mips_incremental_vs_full\n");
+}
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -1573,6 +1850,7 @@ int main(void)
     test_rasterix_z16_depth_readback();
     test_context_texture_restore();
     test_rasterix_large_texture_coords();
+    test_sub_image_mips_incremental_vs_full();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }
