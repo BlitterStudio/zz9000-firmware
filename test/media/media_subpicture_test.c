@@ -2981,6 +2981,39 @@ static void test_filter_extreme(void)
 	}
 }
 
+/* A unit whose raster rows all quantise to weight zero at the output is in
+ * the row range but draws nothing: the row kernels report that they wrote
+ * no pixel, so the outputs do not report the unit as shown. */
+static void test_filter_quantised_away(void)
+{
+	static uint8_t idx[720];
+	static struct dvdcase d;
+	static struct picture pic;
+	struct SDKSubpicHighlight hl = hl_rect(0, 0, 0, 0, 0);
+	uint32_t first, end;
+	int wrote = 0;
+
+	/* a 1 x 240 unit at the top left of a 720x480 raster onto a 2x1 output:
+	 * output row 0 is in range (rows 240 and up carry weight), but its only
+	 * raster column has weight 0, since columns 0 to 359 share the 256 units
+	 * of output column 0 */
+	memset(idx, 1, sizeof(idx));
+	dvd_prepare(&d, idx, 1, 240, 0, 0, 0x3210, 0xFFF0, 0, hl, 720, 480,
+	            2, 1, 0, 0, 1);
+	fill_picture(&pic, 2, 1, 0);
+	CHECK(sdk_subpic_blend_rows(&d.b, &first, &end) == 1 && end > first);
+	for (; first < end; first++)
+		wrote |= sdk_subpic_blend_yuy2_row(&d.b, first,
+		                                   pic.yuy2 + (size_t)first * 4U);
+	CHECK(wrote == 0);
+	wrote = 0;
+	CHECK(sdk_subpic_blend_rows(&d.b, &first, &end) == 1);
+	for (; first < end; first++)
+		wrote |= sdk_subpic_blend_ycc_row(&d.b, first, pic.py, pic.pcb,
+		                                  pic.pcr);
+	CHECK(wrote == 0);
+}
+
 /* Best of 20 runs of one kernel over the rows the blend names. */
 static double bench_rows(const struct SDKSubpicBlend *b, int planar,
 	                     uint8_t *yuy2, uint8_t *py, uint8_t *pcb, uint8_t *pcr)
@@ -3157,6 +3190,7 @@ int main(int argc, char **argv)
 	test_filter_identity();
 	test_filter_odd_width();
 	test_filter_extreme();
+	test_filter_quantised_away();
 	CHECK(ref_axis_bad == 0);
 	CHECK(ref_over32 == 0);
 	if (argc > 1 && strcmp(argv[1], "--bench") == 0)

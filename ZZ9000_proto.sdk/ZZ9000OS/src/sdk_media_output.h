@@ -107,7 +107,7 @@ struct SDKMediaOutputLayer {
 	 * spends blending rows to `blend_us`; the host tests leave it NULL. */
 	uint32_t (*now_us)(void);
 	uint32_t blend_us; /* out: microseconds spent blending */
-	uint8_t drawn;     /* out: the blend covered at least one row */
+	uint8_t drawn;     /* out: the blend wrote at least one pixel */
 };
 
 /* Scales `frame` to the job's size and converts it into job->dst_addr.

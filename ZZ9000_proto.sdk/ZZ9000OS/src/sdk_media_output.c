@@ -710,9 +710,8 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 		if (layer->blend) {
 			if (layer->blend->target_w != dw || layer->blend->target_h != dh)
 				return SDK_STATUS_BAD_REQUEST;
-			layer->drawn = (uint8_t)sdk_subpic_blend_rows(
-				layer->blend, &blend_first, &blend_end);
-			if (!layer->drawn)
+			if (!sdk_subpic_blend_rows(layer->blend, &blend_first,
+			                           &blend_end))
 				blend_first = blend_end = 0U;
 		}
 	}
@@ -749,8 +748,9 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 				memcpy(row.hy, yl, dw);
 				yl = row.hy;
 			}
-			sdk_subpic_blend_ycc_row(layer->blend, y, row.hy, row.hcb,
-			                         row.hcr);
+			if (sdk_subpic_blend_ycc_row(layer->blend, y, row.hy,
+			                             row.hcb, row.hcr))
+				layer->drawn = 1U;
 			if (layer->now_us)
 				layer->blend_us += layer->now_us() - t0;
 		}

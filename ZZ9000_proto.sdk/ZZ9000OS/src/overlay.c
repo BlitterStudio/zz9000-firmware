@@ -745,7 +745,7 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 {
 	const struct SDKSubpicSurface *surface;
 	struct SDKSubpicBlend blend;
-	uint32_t first, end, ty;
+	uint32_t first, end, ty, wrote = 0U;
 
 	if ((snap->flags & SDK_MEDIA_LAYER_SNAP_UNIT) == 0U)
 		return 0U;
@@ -761,8 +761,8 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 	if (!sdk_subpic_blend_rows(&blend, &first, &end))
 		return 0U;
 	for (ty = first; ty < end; ty++)
-		sdk_subpic_blend_yuy2_row(&blend, ty, dst + ty * dst_pitch);
-	return sdk_media_layer_drawn_flags(snap);
+		wrote |= sdk_subpic_blend_yuy2_row(&blend, ty, dst + ty * dst_pitch);
+	return wrote ? sdk_media_layer_drawn_flags(snap) : 0U;
 }
 
 uint16_t overlay_run_compose(const struct overlay_compose_params *p)

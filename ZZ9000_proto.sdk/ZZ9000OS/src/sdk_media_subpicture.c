@@ -1353,15 +1353,15 @@ static uint8_t fmix(uint32_t p, uint32_t a, uint32_t c)
 	return (uint8_t)((p * (0x1000000U - a) + c + 0x800000U) >> 24);
 }
 
-static void filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
+static int filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                          uint8_t *row)
 {
 	struct frow fr;
 	struct facc acc;
-	uint32_t c0;
+	uint32_t c0, wrote = 0U;
 
 	if (!frow_prepare(b, ty, &fr))
-		return;
+		return 0;
 	for (c0 = fr.t0 & ~1U; c0 < fr.t1; c0 += FILTER_CHUNK) {
 		uint32_t c1 = c0 + FILTER_CHUNK, t;
 
@@ -1377,22 +1377,26 @@ static void filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 				px[0] = fmix(px[0], acc.a[k], acc.y[k]);
 				px[1] = fmix(px[1], acc.a[k], acc.cb[k]);
 				px[3] = fmix(px[3], acc.a[k], acc.cr[k]);
+				wrote = 1U;
 			}
-			if (t + 1U < c1 && acc.a[k + 1U])
+			if (t + 1U < c1 && acc.a[k + 1U]) {
 				px[2] = fmix(px[2], acc.a[k + 1U], acc.y[k + 1U]);
+				wrote = 1U;
+			}
 		}
 	}
+	return wrote != 0U;
 }
 
-static void filtered_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
+static int filtered_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                         uint8_t *y, uint8_t *cb, uint8_t *cr)
 {
 	struct frow fr;
 	struct facc acc;
-	uint32_t c0;
+	uint32_t c0, wrote = 0U;
 
 	if (!frow_prepare(b, ty, &fr))
-		return;
+		return 0;
 	for (c0 = fr.t0; c0 < fr.t1; c0 += FILTER_CHUNK) {
 		uint32_t c1 = c0 + FILTER_CHUNK, t;
 
@@ -1406,25 +1410,25 @@ static void filtered_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
 				y[t] = fmix(y[t], acc.a[k], acc.y[k]);
 				cb[t] = fmix(cb[t], acc.a[k], acc.cb[k]);
 				cr[t] = fmix(cr[t], acc.a[k], acc.cr[k]);
+				wrote = 1U;
 			}
 		}
 	}
+	return wrote != 0U;
 }
 
-void sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
+int sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                           uint8_t *row)
 {
 	struct rowctx rc;
 	struct xmap m;
 	uint32_t t;
 
-	if (use_filter(b)) {
-		filtered_yuy2_row(b, ty, row);
-		return;
-	}
+	if (use_filter(b))
+		return filtered_yuy2_row(b, ty, row);
 
 	if (!row_prepare(b, ty, &rc))
-		return;
+		return 0;
 	t = rc.t0 & ~1U;
 	xmap_init(&m, t, b->raster_w, b->target_w);
 	for (; t < rc.t1; t += 2U) {
@@ -1445,22 +1449,21 @@ void sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 		if (vo)
 			px[2] = mix(px[2], co.y, co.a);
 	}
+	return 1;
 }
 
-void sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
+int sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                          uint8_t *y, uint8_t *cb, uint8_t *cr)
 {
 	struct rowctx rc;
 	struct xmap m;
 	uint32_t t;
 
-	if (use_filter(b)) {
-		filtered_ycc_row(b, ty, y, cb, cr);
-		return;
-	}
+	if (use_filter(b))
+		return filtered_ycc_row(b, ty, y, cb, cr);
 
 	if (!row_prepare(b, ty, &rc))
-		return;
+		return 0;
 	xmap_init(&m, rc.t0, b->raster_w, b->target_w);
 	for (t = rc.t0; t < rc.t1; t++) {
 		struct SDKSubpicColor c;
@@ -1472,4 +1475,5 @@ void sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
 		}
 		xmap_next(&m);
 	}
+	return 1;
 }

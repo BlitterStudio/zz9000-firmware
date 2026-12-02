@@ -402,19 +402,22 @@ void sdk_subpic_blend_init(struct SDKSubpicBlend *b,
 int sdk_subpic_blend_rows(const struct SDKSubpicBlend *b, uint32_t *first,
 	                      uint32_t *end);
 
-/* Blends target row `ty` into a YUY2 row (Y0 Cb Y1 Cr, 2 * target_w bytes)
- * over the union of the unit's extent in the row and the highlight rectangle,
- * and writes only pixels whose alpha is above 0. Each pair takes its chroma
- * weight from the even pixel; with `filter` that is the even pixel's filtered
- * value, and the odd pixel contributes luma only. Works at the coded size and
- * at the half-size pack: only target_w and target_h differ. target_w should be
- * even. */
-void sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
-	                           uint8_t *row);
+/* Blends target row `ty` into a YUY2 row (Y0 Cb Y1 Cr, one pair is 4 bytes
+ * and an odd last pixel completes its pair) over the union of the unit's
+ * extent in the row and the highlight rectangle, and writes only pixels whose
+ * alpha is above 0. Each pair takes its chroma weight from the even pixel;
+ * with `filter` that is the even pixel's filtered value, and the odd pixel
+ * contributes luma only. Works at the coded size and at the half-size pack:
+ * only target_w and target_h differ. Returns 1 when it wrote a pixel; with
+ * `filter` set, a row in the range from sdk_subpic_blend_rows can still have
+ * no pixel with a nonzero weight, and then nothing is written. */
+int sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
+	                      uint8_t *row);
 
 /* The same for per-pixel planar rows of target_w samples, for the converter:
- * every pixel blends all three channels with its own alpha. */
-void sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
-	                          uint8_t *y, uint8_t *cb, uint8_t *cr);
+ * every pixel blends all three channels with its own alpha. Returns 1 when it
+ * wrote a pixel. */
+int sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
+	                         uint8_t *y, uint8_t *cb, uint8_t *cr);
 
 #endif /* SDK_MEDIA_SUBPICTURE_H */
