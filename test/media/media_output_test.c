@@ -201,12 +201,22 @@ static unsigned ref_nearest_entry(const uint8_t *pal, unsigned entries,
  * the scaled planes pixel by pixel. Target (tx, ty) reads raster
  * ((2 tx + 1) rw / (2 dw), (2 ty + 1) rh / (2 dh)); a pixel with palette
  * alpha a above 0 mixes with weight (a + 1) / 256 in YCbCr (BT.601 limited
- * range from the 0xAARRGGBB entry). */
+ * range from the 0xAARRGGBB entry).
+ *
+ * With `filter` set the layer is area averaged instead. On an axis of r
+ * raster pixels shown at n target pixels, raster boundary b lies at
+ * G(b) = floor(256 b n / r) in 1/256 target pixels, and raster pixel i
+ * weighs max(0, min(G(i + 1), 256 (t + 1)) - max(G(i), 256 t)) for target
+ * pixel t. A raster pixel's W is a + 1 for palette alpha a above 0, else 0.
+ * Over all raster pixels, A = sum(wx * wy * W) and C = sum(wx * wy * W * c)
+ * per channel; the target pixel becomes (p * (2^24 - A) + C + 2^23) >> 24
+ * where A is above 0 and is left alone otherwise. */
 struct ref_unit {
 	unsigned raster_w, raster_h;
 	unsigned ax, ay, aw, ah;
 	const uint8_t *bitmap; /* aw * ah palette indices */
 	const uint8_t *pal;    /* 256 big-endian 0xAARRGGBB words */
+	unsigned filter;
 };
 
 static const struct ref_unit *cmp_ref;
@@ -219,43 +229,115 @@ static uint8_t ref_mix(unsigned p, unsigned s, unsigned a)
 	return (uint8_t)((p * (256 - w) + s * w + 128) >> 8);
 }
 
+/* The palette alpha of raster pixel (rx, ry), 0 outside the unit's area, and
+ * its colour as Y, Cb, Cr. */
+static unsigned ref_raster_pixel(const struct ref_unit *u, unsigned rx,
+	                             unsigned ry, unsigned c[3])
+{
+	const uint8_t *e;
+	int r, g, b;
+
+	if (rx < u->ax || rx >= u->ax + u->aw || ry < u->ay ||
+	    ry >= u->ay + u->ah)
+		return 0;
+	e = u->pal + 4 * u->bitmap[(ry - u->ay) * u->aw + (rx - u->ax)];
+	r = e[1];
+	g = e[2];
+	b = e[3];
+	c[0] = (unsigned)(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8));
+	c[1] = (unsigned)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8));
+	c[2] = (unsigned)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8));
+	return e[0];
+}
+
+/* weight[t * r + i]: the weight of raster pixel i for target pixel t. */
+static unsigned *ref_axis_weights(unsigned r, unsigned n)
+{
+	unsigned *w = malloc(sizeof(unsigned) * r * n);
+	unsigned t, i;
+
+	for (t = 0; t < n; t++) {
+		for (i = 0; i < r; i++) {
+			uint64_t lo = 256ULL * i * n / r;
+			uint64_t hi = 256ULL * (i + 1) * n / r;
+
+			if (lo < 256ULL * t)
+				lo = 256ULL * t;
+			if (hi > 256ULL * (t + 1))
+				hi = 256ULL * (t + 1);
+			w[t * r + i] = hi > lo ? (unsigned)(hi - lo) : 0;
+		}
+	}
+	return w;
+}
+
+static void ref_apply_layer_filtered(const struct ref_unit *u, unsigned dw,
+	                                 unsigned dh, uint8_t *py, uint8_t *pcb,
+	                                 uint8_t *pcr)
+{
+	unsigned *wx = ref_axis_weights(u->raster_w, dw);
+	unsigned *wy = ref_axis_weights(u->raster_h, dh);
+	unsigned tx, ty, rx, ry, k;
+
+	for (ty = 0; ty < dh; ty++) {
+		for (tx = 0; tx < dw; tx++) {
+			uint64_t a = 0, c[3] = { 0, 0, 0 };
+			uint8_t *out[3] = { py + ty * dw + tx, pcb + ty * dw + tx,
+			                    pcr + ty * dw + tx };
+
+			for (ry = 0; ry < u->raster_h; ry++) {
+				if (wy[ty * u->raster_h + ry] == 0)
+					continue;
+				for (rx = 0; rx < u->raster_w; rx++) {
+					unsigned col[3], alpha;
+					uint64_t w;
+
+					if (wx[tx * u->raster_w + rx] == 0)
+						continue;
+					alpha = ref_raster_pixel(u, rx, ry, col);
+					if (alpha == 0)
+						continue;
+					w = (uint64_t)wx[tx * u->raster_w + rx] *
+					    wy[ty * u->raster_h + ry] * (alpha + 1);
+					a += w;
+					for (k = 0; k < 3; k++)
+						c[k] += w * col[k];
+				}
+			}
+			if (a == 0)
+				continue;
+			for (k = 0; k < 3; k++)
+				*out[k] = (uint8_t)((*out[k] * ((1ULL << 24) - a) + c[k] +
+				                     (1ULL << 23)) >> 24);
+		}
+	}
+	free(wx);
+	free(wy);
+}
+
 static void ref_apply_layer(const struct ref_unit *u, unsigned dw,
 	                        unsigned dh, uint8_t *py, uint8_t *pcb,
 	                        uint8_t *pcr)
 {
 	unsigned tx, ty;
 
+	if (u->filter) {
+		ref_apply_layer_filtered(u, dw, dh, py, pcb, pcr);
+		return;
+	}
 	for (ty = 0; ty < dh; ty++) {
 		unsigned ry = (2 * ty + 1) * u->raster_h / (2 * dh);
 
 		for (tx = 0; tx < dw; tx++) {
 			unsigned rx = (2 * tx + 1) * u->raster_w / (2 * dw);
-			const uint8_t *e;
-			int r, g, b;
-			unsigned a, idx;
+			unsigned col[3], a;
 
-			if (rx < u->ax || rx >= u->ax + u->aw || ry < u->ay ||
-			    ry >= u->ay + u->ah)
-				continue;
-			idx = u->bitmap[(ry - u->ay) * u->aw + (rx - u->ax)];
-			e = u->pal + 4 * idx;
-			a = e[0];
+			a = ref_raster_pixel(u, rx, ry, col);
 			if (a == 0)
 				continue;
-			r = e[1];
-			g = e[2];
-			b = e[3];
-			py[ty * dw + tx] = ref_mix(
-				py[ty * dw + tx],
-				(unsigned)(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)), a);
-			pcb[ty * dw + tx] = ref_mix(
-				pcb[ty * dw + tx],
-				(unsigned)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)),
-				a);
-			pcr[ty * dw + tx] = ref_mix(
-				pcr[ty * dw + tx],
-				(unsigned)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)),
-				a);
+			py[ty * dw + tx] = ref_mix(py[ty * dw + tx], col[0], a);
+			pcb[ty * dw + tx] = ref_mix(pcb[ty * dw + tx], col[1], a);
+			pcr[ty * dw + tx] = ref_mix(pcr[ty * dw + tx], col[2], a);
 		}
 	}
 }
@@ -1312,7 +1394,8 @@ static void init_blend(struct SDKSubpicBlend *b,
 }
 
 /* A converted INDEX8 subtitle matches the scalar reference, in every output
- * type, up, down and at the raster's own size. */
+ * type, up, down and at the raster's own size, with the nearest scaling and
+ * with the filtered one. */
 static void test_layer_matches_reference(void)
 {
 	static const struct geom lgeoms[] = {
@@ -1333,44 +1416,51 @@ static void test_layer_matches_reference(void)
 		{ SDK_SURFACE_FORMAT_RGB555, 0 },
 		{ SDK_SURFACE_FORMAT_PLANAR, 4 | SDK_MEDIA_OUTPUT_DITHER_ORDERED },
 	};
-	unsigned g, v;
+	unsigned g, v, filt;
 
-	for (g = 0; g < sizeof(lgeoms) / sizeof(lgeoms[0]); g++) {
-		for (v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
-			struct layer_fixture lf;
-			struct SDKSubpicBlend blend;
-			struct SDKMediaOutputLayer layer;
-			struct frame_buf fb;
-			struct SDKMediaOutputJob job;
-			unsigned bytes;
-			uint8_t *dst;
-			char what[96];
-			unsigned ow = lgeoms[g].dw, oh = lgeoms[g].dh;
+	for (filt = 0; filt < 2; filt++) {
+		for (g = 0; g < sizeof(lgeoms) / sizeof(lgeoms[0]); g++) {
+			for (v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+				struct layer_fixture lf;
+				struct SDKSubpicBlend blend;
+				struct SDKMediaOutputLayer layer;
+				struct frame_buf fb;
+				struct SDKMediaOutputJob job;
+				unsigned bytes;
+				uint8_t *dst;
+				char what[96];
+				unsigned ow = lgeoms[g].dw, oh = lgeoms[g].dh;
 
-			make_layer_fixture(&lf);
-			init_blend(&blend, &lf, ow, oh);
-			memset(&layer, 0, sizeof(layer));
-			layer.blend = &blend;
-			make_frame(&fb, lgeoms[g].sw, lgeoms[g].sh, 0);
-			dst = low_alloc((size_t)(ow + 8) * (oh + 1) * 8 * 2 + 256);
-			make_job(&job, ow, oh, variants[v].format, variants[v].flags,
-			         dst, &bytes);
-			snprintf(what, sizeof(what), "layer %ux%u -> %ux%u variant %u",
-			         lgeoms[g].sw, lgeoms[g].sh, ow, oh, v);
-			cmp_ref = &lf.unit;
-			cmp_layer = &layer;
-			CHECK(compare_picture(&job, &fb.f, 0, what));
-			cmp_ref = 0;
-			cmp_layer = 0;
-			free(dst);
-			free_frame(&fb);
+				make_layer_fixture(&lf);
+				lf.unit.filter = filt;
+				init_blend(&blend, &lf, ow, oh);
+				blend.filter = (uint8_t)filt;
+				memset(&layer, 0, sizeof(layer));
+				layer.blend = &blend;
+				make_frame(&fb, lgeoms[g].sw, lgeoms[g].sh, 0);
+				dst = low_alloc((size_t)(ow + 8) * (oh + 1) * 8 * 2 + 256);
+				make_job(&job, ow, oh, variants[v].format, variants[v].flags,
+				         dst, &bytes);
+				snprintf(what, sizeof(what),
+				         "layer %ux%u -> %ux%u variant %u filter %u",
+				         lgeoms[g].sw, lgeoms[g].sh, ow, oh, v, filt);
+				cmp_ref = &lf.unit;
+				cmp_layer = &layer;
+				CHECK(compare_picture(&job, &fb.f, 0, what));
+				cmp_ref = 0;
+				cmp_layer = 0;
+				free(dst);
+				free_frame(&fb);
+			}
 		}
 	}
 }
 
 /* With an identity luma plan the converter reads the decoder's own luma
- * rows; the blend must work on a copy. */
-static void test_layer_leaves_decoder_planes(void)
+ * rows; the blend must work on a copy. The raster is larger than the picture
+ * in the filtered cases, so the filtered kernel runs. */
+static void layer_leaves_decoder_planes(unsigned ow, unsigned oh,
+	                                    unsigned filt)
 {
 	struct layer_fixture lf;
 	struct SDKSubpicBlend blend;
@@ -1378,16 +1468,17 @@ static void test_layer_leaves_decoder_planes(void)
 	struct frame_buf fb;
 	struct SDKMediaOutputJob job;
 	unsigned bytes;
-	uint8_t *plain, *blended, *y0, *cb0, *cr0;
+	uint8_t *plain, *blended, *sampled, *y0, *cb0, *cr0;
 	size_t ysize, csize;
-	unsigned cw = (LAYER_RASTER_W + 1) / 2, ch = (LAYER_RASTER_H + 1) / 2;
+	unsigned ch = (oh + 1) / 2;
 
 	make_layer_fixture(&lf);
-	init_blend(&blend, &lf, LAYER_RASTER_W, LAYER_RASTER_H);
+	init_blend(&blend, &lf, ow, oh);
+	blend.filter = (uint8_t)filt;
 	memset(&layer, 0, sizeof(layer));
 	layer.blend = &blend;
-	make_frame(&fb, LAYER_RASTER_W, LAYER_RASTER_H, 0);
-	ysize = (size_t)fb.f.y_pitch * LAYER_RASTER_H;
+	make_frame(&fb, ow, oh, 0);
+	ysize = (size_t)fb.f.y_pitch * oh;
 	csize = (size_t)fb.f.chroma_pitch * ch;
 	y0 = malloc(ysize);
 	cb0 = malloc(csize);
@@ -1395,11 +1486,10 @@ static void test_layer_leaves_decoder_planes(void)
 	memcpy(y0, fb.y, ysize);
 	memcpy(cb0, fb.cb, csize);
 	memcpy(cr0, fb.cr, csize);
-	(void)cw;
-	plain = low_alloc(4096);
-	blended = low_alloc(4096);
-	make_job(&job, LAYER_RASTER_W, LAYER_RASTER_H, SDK_SURFACE_FORMAT_RGB565,
-	         0, plain, &bytes);
+	plain = low_alloc(8192);
+	blended = low_alloc(8192);
+	sampled = low_alloc(8192);
+	make_job(&job, ow, oh, SDK_SURFACE_FORMAT_RGB565, 0, plain, &bytes);
 	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	job.dst_addr = (uint32_t)(uintptr_t)blended;
 	CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) == SDK_STATUS_OK);
@@ -1408,10 +1498,26 @@ static void test_layer_leaves_decoder_planes(void)
 	CHECK(memcmp(fb.cr, cr0, csize) == 0);
 	/* the layer did change the picture */
 	CHECK(memcmp(plain, blended, bytes) != 0);
+	if (filt != 0 && (ow != LAYER_RASTER_W || oh != LAYER_RASTER_H)) {
+		/* and the filter changed the layer's edges */
+		blend.filter = 0;
+		job.dst_addr = (uint32_t)(uintptr_t)sampled;
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
+		      SDK_STATUS_OK);
+		CHECK(memcmp(sampled, blended, bytes) != 0);
+		CHECK(memcmp(fb.y, y0, ysize) == 0);
+	}
 	free(y0);
 	free(cb0);
 	free(cr0);
 	free_frame(&fb);
+}
+
+static void test_layer_leaves_decoder_planes(void)
+{
+	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 0);
+	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 1);
+	layer_leaves_decoder_planes(32, 24, 1);
 }
 
 /* A job with no layer, a layer that has nothing to draw, and a blend whose

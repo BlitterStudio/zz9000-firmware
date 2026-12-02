@@ -757,6 +757,7 @@ static uint32_t overlay_layer_blend(const struct SDKMediaLayerSnapshot *snap,
 	                      &snap->highlight : NULL,
 	                      snap->raster_w, snap->raster_h,
 	                      target_w, target_h);
+	blend.filter = (snap->flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U;
 	if (!sdk_subpic_blend_rows(&blend, &first, &end))
 		return 0U;
 	for (ty = first; ty < end; ty++)

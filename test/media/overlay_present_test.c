@@ -976,6 +976,146 @@ static void test_layer_deinterlace_pack(void)
 	hw_present = 0;
 }
 
+/* A filtered layer twice the picture's size. The unit's raster area starts at
+ * raster column 65 and row 33, so at 2:1 its first and last output columns
+ * (32 and 40) and rows (16 and 20) are half covered, and columns 33 to 39 and
+ * rows 17 to 19 are covered fully. The unit's pixels are CLUT entry 1 at full
+ * opacity, so a pixel's weight is wx * wy * 256 in units of 2^-24 with wx and
+ * wy the 1/256 coverages of its column and row. */
+static unsigned filt_wx(unsigned x)
+{
+	return (x == 32U || x == 40U) ? 128U : (x > 32U && x < 40U) ? 256U : 0U;
+}
+
+static unsigned filt_wy(unsigned y)
+{
+	return (y == 16U || y == 20U) ? 128U : (y > 16U && y < 20U) ? 256U : 0U;
+}
+
+/* (p * (2^24 - A) + c * A + 2^23) >> 24 */
+static unsigned filt_mix(unsigned p, unsigned c, unsigned wx, unsigned wy)
+{
+	uint64_t a = (uint64_t)wx * wy * 256U;
+
+	return (unsigned)(((uint64_t)p * ((UINT64_C(1) << 24) - a) + c * a +
+	                   (UINT64_C(1) << 23)) >> 24);
+}
+
+/* Every pixel of the staged rows around the unit: luma from its own weights,
+ * each pair's chroma from the even pixel's, and pixels the footprints do not
+ * reach still hold the picture. */
+static void check_filtered_rect(unsigned base, unsigned base_cb,
+	                            unsigned base_cr, const char *what)
+{
+	unsigned x, y;
+	int luma = 1, chroma = 1;
+
+	for (y = 12U; y < 24U; y++) {
+		for (x = 28U; x < 46U; x++) {
+			unsigned wx = filt_wx(x), wy = filt_wy(y);
+			int hit = wx != 0U && wy != 0U;
+
+			if (st_y(x, y) != (hit ? filt_mix(base, 200U, wx, wy) : base))
+				luma = 0;
+			if ((x & 1U) != 0U)
+				continue;
+			if (st_cb(x, y) != (hit ? filt_mix(base_cb, 90U, wx, wy)
+			                        : base_cb) ||
+			    st_cr(x, y) != (hit ? filt_mix(base_cr, 160U, wx, wy)
+			                        : base_cr))
+				chroma = 0;
+		}
+	}
+	if (!luma || !chroma)
+		fprintf(stderr, "  %s: luma %d chroma %d\n", what, luma, chroma);
+	check(luma, what);
+	check(chroma, what);
+}
+
+/* 0xfe with FILTER: the half covered edge pixels are averages where the
+ * nearest pack draws whole pixels or none. */
+static void test_layer_filtered_plain_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+
+	/* Without FILTER the same layer is sampled: column 32 and row 16 read
+	 * raster column 65 and row 33 and are drawn whole, column 40 and row 20
+	 * read raster 81 and 41 and are not drawn. */
+	make_layer(1440U, 1152U, 65U, 33U, 720U, 576U, 0U);
+	present_frame(41U);
+	check(last_compose.variant == 0xfeU, "plain pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check(st_y(32U, 16U) == 200U && st_y(39U, 19U) == 200U &&
+	      st_y(40U, 18U) == 90U && st_y(36U, 20U) == 90U,
+	      "without FILTER a half sized layer is sampled");
+
+	make_layer(1440U, 1152U, 65U, 33U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_FILTER);
+	check(run_last_compose() == 0U, "the filtered compose runs");
+	/* 90 * 1/2 + 200 * 1/2 = 145 (rounded down from 145.5), the corner has
+	 * a quarter of the unit's weight: 118. Chroma 110 / 90 -> 100 and
+	 * 140 / 160 -> 150 at a half. */
+	check(st_y(32U, 18U) == 145U && st_y(40U, 18U) == 145U &&
+	      st_y(36U, 16U) == 145U && st_y(36U, 20U) == 145U &&
+	      st_y(32U, 16U) == 118U && st_y(40U, 20U) == 118U,
+	      "FILTER averages the half covered edges");
+	check(st_y(36U, 18U) == 200U && st_cb(36U, 18U) == 90U &&
+	      st_cr(36U, 18U) == 160U,
+	      "FILTER leaves fully covered pixels whole");
+	check(st_cb(32U, 18U) == 100U && st_cr(32U, 18U) == 150U &&
+	      st_cb(40U, 18U) == 100U && st_cr(40U, 18U) == 150U,
+	      "an edge pair takes its chroma from the even pixel's average");
+	check_filtered_rect(90U, PLANE_CB, PLANE_CR,
+	                    "the filtered rows match the weights in 0xfe");
+	check(shown_flags == SDK_MEDIA_LAYER_SHOWN_UNIT,
+	      "the filtered unit is reported");
+	hw_present = 0;
+}
+
+/* 0xfd with FILTER: the same weights at the half-size pack. */
+static void test_layer_filtered_half_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(1920U, 1080U, 3840U, 0, 0, 1920U, 1080U);
+	make_frame(1920U, 1080U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(1920U, 1080U, 65U, 33U, 1920U, 1080U,
+	           SDK_MEDIA_LAYER_SNAP_FILTER);
+	present_frame(42U);
+	check(last_compose.variant == 0xfdU && last_compose.scr_h == 540U,
+	      "half-size pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check(st_y(32U, 18U) == 145U && st_y(32U, 16U) == 118U &&
+	      st_y(36U, 18U) == 200U,
+	      "FILTER averages the edges in the half-size pack");
+	check_filtered_rect(90U, PLANE_CB, PLANE_CR,
+	                    "the filtered rows match the weights in 0xfd");
+	hw_present = 0;
+}
+
+/* 0xfc with FILTER: the weights go onto the deinterlaced rows. */
+static void test_layer_filtered_deinterlace_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 1024U, 576U);
+	make_frame(720U, 576U, 1, SDK_VIDEO_PICTURE_FLAG_TFF);
+	make_layer(1440U, 1152U, 65U, 33U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_FILTER);
+	present_frame(43U);
+	check(last_compose.variant == 0xfcU, "deinterlace pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	/* (50 + 200 + 1) / 2 rounded down */
+	check(st_y(32U, 18U) == 125U && st_y(36U, 18U) == 200U,
+	      "FILTER averages the edges over the deinterlaced rows");
+	check_filtered_rect(50U, PLANE_CB, PLANE_CR,
+	                    "the filtered rows match the weights in 0xfc");
+	hw_present = 0;
+}
+
 /* 0xff: the software compositor cannot draw the layer. */
 static void test_layer_software_compositor(void)
 {
@@ -991,6 +1131,15 @@ static void test_layer_software_compositor(void)
 	      "the software compositor leaves its staging rows to itself");
 	check(shown_calls == 1U && shown_flags == SDK_MEDIA_LAYER_SHOWN_NOT_DRAWN,
 	      "a selected unit is reported as not drawn");
+
+	/* FILTER does not make it draw. */
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_FILTER);
+	shown_calls = 0U;
+	check(run_last_compose() == 0U && shown_calls == 1U &&
+	      shown_flags == SDK_MEDIA_LAYER_SHOWN_NOT_DRAWN &&
+	      st_y(32U, 16U) == 0x5aU && st_y(40U, 20U) == 0x5aU,
+	      "a filtered layer is still not drawn by the software compositor");
 
 	/* Nothing selected: nothing to report as missing. */
 	mock_snap.flags = SDK_MEDIA_LAYER_SNAP_VALID;
@@ -1216,6 +1365,9 @@ int main(void)
 	test_layer_plain_pack();
 	test_layer_half_pack();
 	test_layer_deinterlace_pack();
+	test_layer_filtered_plain_pack();
+	test_layer_filtered_half_pack();
+	test_layer_filtered_deinterlace_pack();
 	test_layer_software_compositor();
 	test_layer_capture_and_recompose();
 	test_layer_held_source();
