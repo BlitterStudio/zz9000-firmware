@@ -11,6 +11,7 @@
  */
 
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,6 +197,69 @@ static unsigned ref_nearest_entry(const uint8_t *pal, unsigned entries,
 	return best;
 }
 
+/* The subpicture layer of the scalar reference: an INDEX8 unit blended onto
+ * the scaled planes pixel by pixel. Target (tx, ty) reads raster
+ * ((2 tx + 1) rw / (2 dw), (2 ty + 1) rh / (2 dh)); a pixel with palette
+ * alpha a above 0 mixes with weight (a + 1) / 256 in YCbCr (BT.601 limited
+ * range from the 0xAARRGGBB entry). */
+struct ref_unit {
+	unsigned raster_w, raster_h;
+	unsigned ax, ay, aw, ah;
+	const uint8_t *bitmap; /* aw * ah palette indices */
+	const uint8_t *pal;    /* 256 big-endian 0xAARRGGBB words */
+};
+
+static const struct ref_unit *cmp_ref;
+static struct SDKMediaOutputLayer *cmp_layer;
+
+static uint8_t ref_mix(unsigned p, unsigned s, unsigned a)
+{
+	unsigned w = a + 1;
+
+	return (uint8_t)((p * (256 - w) + s * w + 128) >> 8);
+}
+
+static void ref_apply_layer(const struct ref_unit *u, unsigned dw,
+	                        unsigned dh, uint8_t *py, uint8_t *pcb,
+	                        uint8_t *pcr)
+{
+	unsigned tx, ty;
+
+	for (ty = 0; ty < dh; ty++) {
+		unsigned ry = (2 * ty + 1) * u->raster_h / (2 * dh);
+
+		for (tx = 0; tx < dw; tx++) {
+			unsigned rx = (2 * tx + 1) * u->raster_w / (2 * dw);
+			const uint8_t *e;
+			int r, g, b;
+			unsigned a, idx;
+
+			if (rx < u->ax || rx >= u->ax + u->aw || ry < u->ay ||
+			    ry >= u->ay + u->ah)
+				continue;
+			idx = u->bitmap[(ry - u->ay) * u->aw + (rx - u->ax)];
+			e = u->pal + 4 * idx;
+			a = e[0];
+			if (a == 0)
+				continue;
+			r = e[1];
+			g = e[2];
+			b = e[3];
+			py[ty * dw + tx] = ref_mix(
+				py[ty * dw + tx],
+				(unsigned)(16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)), a);
+			pcb[ty * dw + tx] = ref_mix(
+				pcb[ty * dw + tx],
+				(unsigned)(128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)),
+				a);
+			pcr[ty * dw + tx] = ref_mix(
+				pcr[ty * dw + tx],
+				(unsigned)(128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)),
+				a);
+		}
+	}
+}
+
 /* The expected picture in a buffer laid out like the real one. */
 static void ref_convert(const struct SDKMediaOutputJob *job,
 	                    const struct SDKVideoDecodedFrame *f,
@@ -218,6 +282,8 @@ static void ref_convert(const struct SDKMediaOutputJob *job,
 	          nearest, pcb);
 	ref_scale(f->cr, f->chroma_pitch, cw, ch, f->width, f->height, dw, dh, 1,
 	          nearest, pcr);
+	if (cmp_ref)
+		ref_apply_layer(cmp_ref, dw, dh, py, pcb, pcr);
 	for (y = 0; y < dh; y++) {
 		for (x = 0; x < dw; x++) {
 			int rgb[3];
@@ -597,7 +663,8 @@ static int compare_picture(const struct SDKMediaOutputJob *job,
 	memset(want, 0xa5, total);
 	memset(got, 0xa5, total);
 	ref_convert(job, f, palette, want);
-	if (sdk_media_output_convert(job, f, palette) != SDK_STATUS_OK) {
+	if (sdk_media_output_convert(job, f, palette, cmp_layer) !=
+	    SDK_STATUS_OK) {
 		printf("convert failed: %s\n", what);
 		free(want);
 		return 0;
@@ -716,8 +783,8 @@ static void test_depth_zero_means_eight(void)
 	make_job(&job0, 16, 16, SDK_SURFACE_FORMAT_INDEX8, 0, b, &bytes);
 	memset(a, 0, 4096);
 	memset(b, 0, 4096);
-	CHECK(sdk_media_output_convert(&job8, &fb.f, 0) == SDK_STATUS_OK);
-	CHECK(sdk_media_output_convert(&job0, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job8, &fb.f, 0, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job0, &fb.f, 0, 0) == SDK_STATUS_OK);
 	CHECK(memcmp(a, b, 4096) == 0);
 	free(a);
 	free(b);
@@ -734,7 +801,7 @@ static void test_padding_untouched(void)
 	make_frame(&fb, 20, 10, 0);
 	make_job(&job, 20, 10, SDK_SURFACE_FORMAT_RGB565, 0, dst, &bytes);
 	memset(dst, 0x5a, 8192);
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	for (y = 0; y < 10; y++)
 		for (x = 40; x < job.pitch; x++)
 			CHECK(dst[y * job.pitch + x] == 0x5a);
@@ -766,7 +833,7 @@ static void test_flat_colour_stays_flat(void)
 		memset(fb.cr, 128, (size_t)fb.f.chroma_pitch * ((fb.f.height + 1) / 2));
 		make_job(&job, g[i].dw, g[i].dh, SDK_SURFACE_FORMAT_RGB565, 0, dst,
 		         &bytes);
-		CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 		first[0] = dst[0];
 		first[1] = dst[1];
 		CHECK(first[0] == 0xff && first[1] == 0xff); /* white */
@@ -795,17 +862,17 @@ static void test_known_pixels(void)
 	memset(fb.cb, 128, (size_t)fb.f.chroma_pitch);
 	memset(fb.cr, 128, (size_t)fb.f.chroma_pitch);
 	make_job(&job, 2, 2, SDK_SURFACE_FORMAT_RGB555, 0, dst, &bytes);
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	CHECK(dst[0] == 0 && dst[1] == 0);
 	memset(fb.y, 235, (size_t)fb.f.y_pitch * 2);
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	CHECK(dst[0] == 0x7f && dst[1] == 0xff); /* 0x7fff, big-endian */
 	/* red: Y=81 Cb=90 Cr=240 (BT.601 limited) */
 	memset(fb.y, 81, (size_t)fb.f.y_pitch * 2);
 	memset(fb.cb, 90, (size_t)fb.f.chroma_pitch);
 	memset(fb.cr, 240, (size_t)fb.f.chroma_pitch);
 	make_job(&job, 2, 2, SDK_SURFACE_FORMAT_RGB565, 0, dst, &bytes);
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	CHECK(dst[0] == 0xf8 && dst[1] == 0x00); /* 0xf800 */
 	free(dst);
 	free_frame(&fb);
@@ -826,9 +893,9 @@ static void test_dither_is_stable_and_alternates(void)
 	memset(fb.cr, 128, (size_t)fb.f.chroma_pitch * 2);
 	make_job(&job, 64, 4, SDK_SURFACE_FORMAT_INDEX8,
 	         1 | SDK_MEDIA_OUTPUT_DITHER_ORDERED, a, &bytes);
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	job.dst_addr = (uint32_t)(uintptr_t)b;
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
 	CHECK(memcmp(a, b, (size_t)job.pitch * 4) == 0); /* frame to frame */
 	for (x = 0; x < 64; x++)
 		ones += a[x];
@@ -896,8 +963,8 @@ static void test_host_palette(void)
 		make_job(&job, 24, 16, SDK_SURFACE_FORMAT_INDEX8,
 		         8 | SDK_MEDIA_OUTPUT_PALETTE_HOST, dst, &bytes);
 		make_job(&fjob, 24, 16, SDK_SURFACE_FORMAT_INDEX8, 8, other, &bytes);
-		CHECK(sdk_media_output_convert(&job, &fb.f, pal) == SDK_STATUS_OK);
-		CHECK(sdk_media_output_convert(&fjob, &fb.f, 0) == SDK_STATUS_OK);
+		CHECK(sdk_media_output_convert(&job, &fb.f, pal, 0) == SDK_STATUS_OK);
+		CHECK(sdk_media_output_convert(&fjob, &fb.f, 0, 0) == SDK_STATUS_OK);
 		{
 			uint32_t host_rgb = fixed[dst[0]];
 			uint32_t fixed_rgb = fixed[other[0]];
@@ -927,17 +994,17 @@ static void test_rejects(void)
 	make_job(&job, 16, 16, SDK_SURFACE_FORMAT_INDEX8, 8, dst, &bytes);
 	bad = fb.f;
 	bad.y = 0;
-	CHECK(sdk_media_output_convert(&job, &bad, 0) == SDK_STATUS_BAD_REQUEST);
+	CHECK(sdk_media_output_convert(&job, &bad, 0, 0) == SDK_STATUS_BAD_REQUEST);
 	bad = fb.f;
 	bad.chroma_pitch = 7;
-	CHECK(sdk_media_output_convert(&job, &bad, 0) == SDK_STATUS_BAD_REQUEST);
+	CHECK(sdk_media_output_convert(&job, &bad, 0, 0) == SDK_STATUS_BAD_REQUEST);
 	bad = fb.f;
 	bad.width = 4000;
-	CHECK(sdk_media_output_convert(&job, &bad, 0) == SDK_STATUS_BAD_REQUEST);
-	CHECK(sdk_media_output_convert(0, &fb.f, 0) == SDK_STATUS_BAD_REQUEST);
+	CHECK(sdk_media_output_convert(&job, &bad, 0, 0) == SDK_STATUS_BAD_REQUEST);
+	CHECK(sdk_media_output_convert(0, &fb.f, 0, 0) == SDK_STATUS_BAD_REQUEST);
 	job.flags |= SDK_MEDIA_OUTPUT_PALETTE_HOST;
-	CHECK(sdk_media_output_convert(&job, &fb.f, 0) == SDK_STATUS_BAD_REQUEST);
-	CHECK(sdk_media_output_convert(&job, &fb.f, pal) == SDK_STATUS_OK);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_BAD_REQUEST);
+	CHECK(sdk_media_output_convert(&job, &fb.f, pal, 0) == SDK_STATUS_OK);
 	free(dst);
 	free_frame(&fb);
 }
@@ -987,6 +1054,14 @@ static void test_sdk_mirror(void)
 	      SDK_STATUS_UNSUPPORTED == ZZ9K_STATUS_UNSUPPORTED);
 	CHECK(sizeof(struct SDKMediaSessionOutputPayload) ==
 	      sizeof(ZZ9KMediaSessionOutputPayload));
+	CHECK(sizeof(struct SDKMediaSessionSubpicturePayload) ==
+	      sizeof(ZZ9KMediaSessionSubpicturePayload));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, session) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, session));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, command) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, command));
+	CHECK(offsetof(struct SDKMediaSessionSubpicturePayload, arg) ==
+	      offsetof(ZZ9KMediaSessionSubpicturePayload, arg));
 
 	for (depth = 0; depth <= 9; depth++) {
 		uint32_t fw[256], sdk[256];
@@ -1112,11 +1187,11 @@ static void bench(void)
 		make_frame(&fb, cases[c].sw, cases[c].sh, 1);
 		make_job(&job, cases[c].dw, cases[c].dh, cases[c].format,
 		         cases[c].flags, dst, &bytes);
-		(void)sdk_media_output_convert(&job, &fb.f, 0);
+		(void)sdk_media_output_convert(&job, &fb.f, 0, 0);
 		for (i = 0; i < 20; i++) {
 			double t0 = now_ms(), t;
 
-			(void)sdk_media_output_convert(&job, &fb.f, 0);
+			(void)sdk_media_output_convert(&job, &fb.f, 0, 0);
 			t = now_ms() - t0;
 			if (t < best)
 				best = t;
@@ -1144,7 +1219,7 @@ static void bench(void)
 		make_job(&job, 64, 48, SDK_SURFACE_FORMAT_INDEX8,
 		         8 | SDK_MEDIA_OUTPUT_PALETTE_HOST, dst, &bytes);
 		t0 = now_ms();
-		(void)sdk_media_output_convert(&job, &fb.f, pal);
+		(void)sdk_media_output_convert(&job, &fb.f, pal, 0);
 		printf("  one-off inverse colour map for a 256-colour host palette: "
 		       "%.2f ms\n", now_ms() - t0);
 		free(dst);
@@ -1152,9 +1227,264 @@ static void bench(void)
 	}
 }
 
+/* ---- the subpicture layer in the converter ----------------------------- */
+
+#define LAYER_RASTER_W 64U
+#define LAYER_RASTER_H 48U
+#define UNIT_X 5U
+#define UNIT_Y 7U
+#define UNIT_W 41U
+#define UNIT_H 21U
+
+struct layer_fixture {
+	uint8_t bitmap[UNIT_W * UNIT_H];
+	uint8_t pal[SDK_SUBPIC_INDEX8_PALETTE_BYTES];
+	struct ref_unit unit;
+	struct SDKSubpicState state;
+	struct SDKSubpicSurface surface;
+	struct SDKSubpicExtent rows[UNIT_H];
+	struct SDKSubpicColor colors[256];
+	struct SDKSubpicColor grey[16];
+};
+
+static void set_argb(uint8_t *pal, unsigned i, uint32_t argb)
+{
+	pal[4 * i] = (uint8_t)(argb >> 24);
+	pal[4 * i + 1] = (uint8_t)(argb >> 16);
+	pal[4 * i + 2] = (uint8_t)(argb >> 8);
+	pal[4 * i + 3] = (uint8_t)argb;
+}
+
+/* An INDEX8 subtitle: a half-transparent frame round a solid body with some
+ * holes, and a corner of two more colours, so every alpha class meets its
+ * neighbours at the edges. */
+static void make_layer_fixture(struct layer_fixture *lf)
+{
+	struct SDKSubpicUnit unit;
+	unsigned x, y;
+
+	memset(lf, 0, sizeof(*lf));
+	for (y = 0; y < UNIT_H; y++) {
+		for (x = 0; x < UNIT_W; x++) {
+			unsigned idx;
+
+			if (x < 6 || y < 3)
+				idx = 2;
+			else if (x > 34)
+				idx = (y & 1) ? 3 : 4;
+			else
+				idx = ((x + y) % 7 == 0) ? 0 : 1;
+			lf->bitmap[y * UNIT_W + x] = (uint8_t)idx;
+		}
+	}
+	set_argb(lf->pal, 0, 0x00123456U);
+	set_argb(lf->pal, 1, 0xFFE02040U);
+	set_argb(lf->pal, 2, 0x8030C060U);
+	set_argb(lf->pal, 3, 0xFFFFFFFFU);
+	set_argb(lf->pal, 4, 0x280000FFU);
+	CHECK(sdk_subpic_describe_index8((UNIT_X << 16) | UNIT_Y,
+	                                 (UNIT_W << 16) | UNIT_H,
+	                                 UNIT_W * UNIT_H +
+	                                 SDK_SUBPIC_INDEX8_PALETTE_BYTES,
+	                                 LAYER_RASTER_W, LAYER_RASTER_H,
+	                                 &unit) == SDK_SUBPIC_OK);
+	lf->state = unit.states[0];
+	sdk_subpic_index8_palette(lf->pal, lf->colors);
+	sdk_subpic_index8_surface(&lf->state, lf->bitmap, lf->colors, lf->rows,
+	                          &lf->surface);
+	sdk_subpic_grey_ramp(lf->grey);
+	lf->unit.raster_w = LAYER_RASTER_W;
+	lf->unit.raster_h = LAYER_RASTER_H;
+	lf->unit.ax = UNIT_X;
+	lf->unit.ay = UNIT_Y;
+	lf->unit.aw = UNIT_W;
+	lf->unit.ah = UNIT_H;
+	lf->unit.bitmap = lf->bitmap;
+	lf->unit.pal = lf->pal;
+}
+
+static void init_blend(struct SDKSubpicBlend *b,
+	                   const struct layer_fixture *lf, unsigned ow,
+	                   unsigned oh)
+{
+	sdk_subpic_blend_init(b, &lf->surface, &lf->state, lf->grey, 0,
+	                      LAYER_RASTER_W, LAYER_RASTER_H, ow, oh);
+}
+
+/* A converted INDEX8 subtitle matches the scalar reference, in every output
+ * type, up, down and at the raster's own size. */
+static void test_layer_matches_reference(void)
+{
+	static const struct geom lgeoms[] = {
+		{ 64, 48, 64, 48 },    /* identity luma plan */
+		{ 64, 48, 100, 75 },   /* up, odd result */
+		{ 40, 30, 33, 25 },    /* the raster is larger than the picture */
+		{ 160, 120, 20, 15 },  /* far below the raster */
+		{ 33, 25, 64, 47 },    /* odd source */
+	};
+	static const struct {
+		uint32_t format;
+		uint32_t flags;
+	} variants[] = {
+		{ SDK_SURFACE_FORMAT_INDEX8, 5 | SDK_MEDIA_OUTPUT_DITHER_ORDERED },
+		{ SDK_SURFACE_FORMAT_INDEX8, 8 | SDK_MEDIA_OUTPUT_DITHER_ORDERED |
+		                             SDK_MEDIA_OUTPUT_SCALE_NEAREST },
+		{ SDK_SURFACE_FORMAT_RGB565, SDK_MEDIA_OUTPUT_DITHER_ORDERED },
+		{ SDK_SURFACE_FORMAT_RGB555, 0 },
+		{ SDK_SURFACE_FORMAT_PLANAR, 4 | SDK_MEDIA_OUTPUT_DITHER_ORDERED },
+	};
+	unsigned g, v;
+
+	for (g = 0; g < sizeof(lgeoms) / sizeof(lgeoms[0]); g++) {
+		for (v = 0; v < sizeof(variants) / sizeof(variants[0]); v++) {
+			struct layer_fixture lf;
+			struct SDKSubpicBlend blend;
+			struct SDKMediaOutputLayer layer;
+			struct frame_buf fb;
+			struct SDKMediaOutputJob job;
+			unsigned bytes;
+			uint8_t *dst;
+			char what[96];
+			unsigned ow = lgeoms[g].dw, oh = lgeoms[g].dh;
+
+			make_layer_fixture(&lf);
+			init_blend(&blend, &lf, ow, oh);
+			memset(&layer, 0, sizeof(layer));
+			layer.blend = &blend;
+			make_frame(&fb, lgeoms[g].sw, lgeoms[g].sh, 0);
+			dst = low_alloc((size_t)(ow + 8) * (oh + 1) * 8 * 2 + 256);
+			make_job(&job, ow, oh, variants[v].format, variants[v].flags,
+			         dst, &bytes);
+			snprintf(what, sizeof(what), "layer %ux%u -> %ux%u variant %u",
+			         lgeoms[g].sw, lgeoms[g].sh, ow, oh, v);
+			cmp_ref = &lf.unit;
+			cmp_layer = &layer;
+			CHECK(compare_picture(&job, &fb.f, 0, what));
+			cmp_ref = 0;
+			cmp_layer = 0;
+			free(dst);
+			free_frame(&fb);
+		}
+	}
+}
+
+/* With an identity luma plan the converter reads the decoder's own luma
+ * rows; the blend must work on a copy. */
+static void test_layer_leaves_decoder_planes(void)
+{
+	struct layer_fixture lf;
+	struct SDKSubpicBlend blend;
+	struct SDKMediaOutputLayer layer;
+	struct frame_buf fb;
+	struct SDKMediaOutputJob job;
+	unsigned bytes;
+	uint8_t *plain, *blended, *y0, *cb0, *cr0;
+	size_t ysize, csize;
+	unsigned cw = (LAYER_RASTER_W + 1) / 2, ch = (LAYER_RASTER_H + 1) / 2;
+
+	make_layer_fixture(&lf);
+	init_blend(&blend, &lf, LAYER_RASTER_W, LAYER_RASTER_H);
+	memset(&layer, 0, sizeof(layer));
+	layer.blend = &blend;
+	make_frame(&fb, LAYER_RASTER_W, LAYER_RASTER_H, 0);
+	ysize = (size_t)fb.f.y_pitch * LAYER_RASTER_H;
+	csize = (size_t)fb.f.chroma_pitch * ch;
+	y0 = malloc(ysize);
+	cb0 = malloc(csize);
+	cr0 = malloc(csize);
+	memcpy(y0, fb.y, ysize);
+	memcpy(cb0, fb.cb, csize);
+	memcpy(cr0, fb.cr, csize);
+	(void)cw;
+	plain = low_alloc(4096);
+	blended = low_alloc(4096);
+	make_job(&job, LAYER_RASTER_W, LAYER_RASTER_H, SDK_SURFACE_FORMAT_RGB565,
+	         0, plain, &bytes);
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
+	job.dst_addr = (uint32_t)(uintptr_t)blended;
+	CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) == SDK_STATUS_OK);
+	CHECK(memcmp(fb.y, y0, ysize) == 0);
+	CHECK(memcmp(fb.cb, cb0, csize) == 0);
+	CHECK(memcmp(fb.cr, cr0, csize) == 0);
+	/* the layer did change the picture */
+	CHECK(memcmp(plain, blended, bytes) != 0);
+	free(y0);
+	free(cb0);
+	free(cr0);
+	free_frame(&fb);
+}
+
+/* A job with no layer, a layer that has nothing to draw, and a blend whose
+ * rows miss the picture all produce the bytes of a conversion without one. */
+static void test_no_layer_is_unchanged(void)
+{
+	static const uint32_t formats[] = {
+		SDK_SURFACE_FORMAT_INDEX8, SDK_SURFACE_FORMAT_PLANAR,
+		SDK_SURFACE_FORMAT_RGB565, SDK_SURFACE_FORMAT_RGB555,
+	};
+	unsigned f;
+
+	for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		struct layer_fixture lf;
+		struct SDKSubpicBlend blend;
+		struct SDKSubpicBlend empty;
+		struct SDKSubpicSurface none;
+		struct SDKMediaOutputLayer layer;
+		struct frame_buf fb;
+		struct SDKMediaOutputJob job;
+		unsigned bytes;
+		uint32_t flags = (formats[f] == SDK_SURFACE_FORMAT_INDEX8 ||
+		                  formats[f] == SDK_SURFACE_FORMAT_PLANAR ? 6 : 0) |
+		                 SDK_MEDIA_OUTPUT_DITHER_ORDERED;
+		uint8_t *a = low_alloc(32768), *b = low_alloc(32768);
+		size_t total;
+
+		make_layer_fixture(&lf);
+		/* a blend of the unit scaled to the 20 x 15 output */
+		init_blend(&blend, &lf, 20, 15);
+		memset(&none, 0, sizeof(none));
+		sdk_subpic_blend_init(&empty, &none, &lf.state, lf.grey, 0,
+		                      LAYER_RASTER_W, LAYER_RASTER_H, 20, 15);
+		make_frame(&fb, 33, 25, 0);
+		make_job(&job, 20, 15, formats[f], flags, a, &bytes);
+		total = (size_t)job.pitch * job.height *
+		        (formats[f] == SDK_SURFACE_FORMAT_PLANAR ? job.depth : 1);
+		memset(a, 0xa5, 32768);
+		memset(b, 0xa5, 32768);
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, 0) == SDK_STATUS_OK);
+		job.dst_addr = (uint32_t)(uintptr_t)b;
+
+		memset(&layer, 0, sizeof(layer));
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
+		      SDK_STATUS_OK);
+		CHECK(memcmp(a, b, total) == 0);
+		CHECK(!layer.drawn);
+		layer.blend = &empty;
+		memset(b, 0xa5, 32768);
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
+		      SDK_STATUS_OK);
+		CHECK(memcmp(a, b, total) == 0);
+		CHECK(!layer.drawn);
+		/* the unit covers part of the picture, so it differs */
+		layer.blend = &blend;
+		memset(b, 0xa5, 32768);
+		CHECK(sdk_media_output_convert(&job, &fb.f, 0, &layer) ==
+		      SDK_STATUS_OK);
+		CHECK(memcmp(a, b, total) != 0);
+		CHECK(layer.drawn);
+		free_frame(&fb);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	test_check();
+	test_layer_matches_reference();
+	arena_used = 0;
+	test_layer_leaves_decoder_planes();
+	arena_used = 0;
+	test_no_layer_is_unchanged();
+	arena_used = 0;
 	test_fixed_palettes();
 	arena_used = 0;
 	test_geometries();

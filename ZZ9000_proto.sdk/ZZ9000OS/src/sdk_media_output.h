@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "sdk_mailbox.h"
+#include "sdk_media_subpicture.h"
 #include "sdk_video_backend.h"
 
 /* Largest output and largest source width. The scratch tables are sized for
@@ -72,8 +73,16 @@ struct SDKMediaOutputJob {
 	uint8_t format;
 	uint8_t depth;
 	uint8_t slot;
-	uint8_t reserved[3];
+	/* What the subpicture layer asks of this job: the
+	 * SDK_MEDIA_LAYER_SNAP_CAPTURE and SDK_MEDIA_LAYER_SNAP_HELD_SOURCE bits
+	 * of the snapshot, copied here so the job is self-contained. */
+	uint8_t layer;
+	uint8_t reserved[2];
 };
+
+/* taskq_enqueue truncates a longer parameter block without a sound. */
+typedef char sdk_media_output_job_size_check[
+	(sizeof(struct SDKMediaOutputJob) <= 48U) ? 1 : -1];
 
 /* Validates a configuration. Returns SDK_STATUS_OK, BAD_REQUEST for a
  * malformed one, or UNSUPPORTED for a format or flag this firmware does not
@@ -89,12 +98,30 @@ uint32_t sdk_media_output_job_bytes(const struct SDKMediaOutputJob *job);
  * Returns the number of colours in use. */
 uint32_t sdk_media_output_fixed_palette(uint32_t depth, uint32_t out[256]);
 
+/* The subpicture layer for one conversion: a blend prepared for the job's
+ * output size (sdk_subpic_blend_init with target_w x target_h equal to the
+ * job's width and height). */
+struct SDKMediaOutputLayer {
+	const struct SDKSubpicBlend *blend;
+	/* Optional microsecond clock. When set, the converter adds the time it
+	 * spends blending rows to `blend_us`; the host tests leave it NULL. */
+	uint32_t (*now_us)(void);
+	uint32_t blend_us; /* out: microseconds spent blending */
+	uint8_t drawn;     /* out: the blend covered at least one row */
+};
+
 /* Scales `frame` to the job's size and converts it into job->dst_addr.
  * `palette` is the host palette (SDK_MEDIA_OUTPUT_PALETTE_BYTES big-endian
- * bytes) when job->flags has PALETTE_HOST, else NULL. Returns
- * SDK_STATUS_OK or SDK_STATUS_BAD_REQUEST for a frame it cannot read. */
+ * bytes) when job->flags has PALETTE_HOST, else NULL. `layer` is NULL for no
+ * subpicture; with a layer, every row it covers is blended in YCbCr on the
+ * scaled rows just before the colour conversion, and the decoder's planes
+ * are never written. `layer->drawn` and `layer->blend_us` report what the
+ * blend did.
+ * Returns SDK_STATUS_OK or SDK_STATUS_BAD_REQUEST for a frame it cannot read
+ * or a layer prepared for another output size. */
 uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 	                              const struct SDKVideoDecodedFrame *frame,
-	                              const uint8_t *palette);
+	                              const uint8_t *palette,
+	                              struct SDKMediaOutputLayer *layer);
 
 #endif /* SDK_MEDIA_OUTPUT_H */

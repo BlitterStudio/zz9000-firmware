@@ -91,8 +91,67 @@ void sdk_media_session_init(void);
 int sdk_media_session_core1(uint32_t session);
 int sdk_media_session_close_known(uint32_t session);
 void sdk_media_session_poison_core1(void);
+/* Overlay hand-off of a PRESENT or REFRESH, all on core 0, in this order
+ * from overlay_main_poll for a compose of the session that feeds the overlay:
+ *   1. sdk_media_session_compose_commit(session), just before the enqueue
+ *      and after the in-flight, ready and flip gates. It writes the
+ *      subpicture snapshot core 1 will read and returns the
+ *      SDK_MEDIA_LAYER_SNAP_CAPTURE and SDK_MEDIA_LAYER_SNAP_HELD_SOURCE bits
+ *      for the compose parameters. A negative result means drop the request
+ *      without enqueuing it (the session closed or the REFRESH lost its
+ *      source). With neither a PRESENT nor a REFRESH
+ *      pending (a window move or resize) it resolves afresh for the last
+ *      presented picture with capture off, from the same source as the last
+ *      compose. Call it again if the enqueue fails and is retried.
+ *   2. sdk_media_session_present_queued(session) after a successful
+ *      enqueue: consumes the all-ones latches, marks the layer's blocks in
+ *      flight, and releases the decoder frame of a PRESENT (a REFRESH never
+ *      touches the held decoder frame).
+ *   3. sdk_media_session_layer_retired(session, ok) when that compose
+ *      retires, including discarded or failed jobs. Use the session from
+ *      the enqueue, since the current overlay source may have changed.
+ * A PRESENT or REFRESH released without a compose (the overlay closed or
+ * hidden first) calls sdk_media_session_present_dropped(session) instead:
+ * nothing is consumed or captured. */
+int sdk_media_session_compose_commit(uint32_t session);
 void sdk_media_session_present_queued(uint32_t session);
+void sdk_media_session_present_dropped(uint32_t session);
+void sdk_media_session_layer_retired(uint32_t session, int ok);
 void sdk_media_session_close_retired(uint32_t session);
+
+/* Core 1: the snapshot of the job it runs. Valid until the job retires;
+ * without SDK_MEDIA_LAYER_SNAP_VALID the session has no layer and nothing
+ * else in it is meaningful. Include sdk_media_layer.h for the type. */
+struct SDKMediaLayerSnapshot;
+const struct SDKMediaLayerSnapshot *sdk_media_session_layer_snapshot(void);
+/* Core 1, after it drew a picture of a session whose snapshot is VALID:
+ * `flags` are SDK_MEDIA_LAYER_SHOWN_* (zero when nothing was drawn),
+ * `unit_pts` the raw start of the shown unit (all ones when unknown or no
+ * unit) and `layer_us` the capture plus blend microseconds. Status page 7
+ * reports them. */
+void sdk_media_session_layer_shown(uint32_t flags, uint64_t unit_pts,
+	                               uint32_t layer_us);
+/* REFRESH (core 0, inline): presents the held copy of the last presented
+ * picture again with the current layer. BAD_REQUEST without HOLD_LAST or
+ * before a capture was queued, BUSY while a PRESENT or REFRESH is pending
+ * (or, on the shared-buffer output, while a conversion is in flight). The
+ * decoder frame a DECODE left held is not touched. The reply carries
+ * PRESENTED and SUBPICTURE_SHOWN, and for the shared-buffer output
+ * OUTPUT_PENDING and the slot. REFRESH counts apart from PRESENT. */
+uint16_t sdk_media_session_refresh(
+	uint32_t session, uint32_t flags,
+	struct SDKMediaSessionMainResult *result);
+/* Number of REFRESH commands accepted in this session. */
+uint32_t sdk_media_session_refresh_count(void);
+
+/* The coded size of the active session's video. Returns 0 when `session` is
+ * not the active session. */
+int sdk_media_session_coded_size(uint32_t session, uint32_t *width,
+	                             uint32_t *height);
+/* The reply of a SUBPICTURE command: the session's current state with
+ * `extra_flags` added. It leaves the one-shot timeline flags alone. */
+void sdk_media_session_subpicture_reply(
+	uint32_t extra_flags, struct SDKMediaSessionMainResult *result);
 
 /* Nonzero for the audio codecs a media session decodes into a client PCM
  * ring; their begin request must name one. */

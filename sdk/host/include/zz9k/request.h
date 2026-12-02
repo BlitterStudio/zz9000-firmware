@@ -12,6 +12,7 @@
 #include "zz9k/image.h"
 #include "zz9k/audio.h"
 #include "zz9k/media_output.h"
+#include "zz9k/media_subpicture.h"
 #include "zz9k/voice.h"
 #include "zz9k/compression.h"
 #include "zz9k/crypto.h"
@@ -1151,6 +1152,135 @@ static inline int zz9k_request_media_session_output(
   return ZZ9K_STATUS_OK;
 }
 
+/* ZZ9K_OP_MEDIA_SESSION_SUBPICTURE builders. Each checks the command the
+ * way the firmware does short of the buffers and the session state
+ * (zz9k_media_subpicture_check_*), so a command the card would refuse as
+ * malformed never leaves the host. A CONFIG for a source or flag the
+ * firmware does not implement (STREAM, FILTER) is sent as given and comes
+ * back as ZZ9K_STATUS_UNSUPPORTED from the card. */
+static inline ZZ9KMediaSessionSubpicturePayload *
+zz9k_request_media_subpicture_init(ZZ9KRequest *request, uint32_t session,
+                                   uint32_t command)
+{
+  ZZ9KMediaSessionSubpicturePayload *payload;
+
+  zz9k_request_init(request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE);
+  request->entry.payload_len = sizeof(*payload);
+  payload = (ZZ9KMediaSessionSubpicturePayload *)
+      request->entry.payload.inline_data;
+  zz9k_put_be32(payload->session, session);
+  zz9k_put_be32(payload->command, command);
+  return payload;
+}
+
+static inline int zz9k_request_media_session_subpicture_config(
+    ZZ9KRequest *request, const ZZ9KMediaSubpictureConfigDesc *desc)
+{
+  ZZ9KMediaSessionSubpicturePayload *payload;
+  int status;
+
+  if (!request) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_media_subpicture_check_config(desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  payload = zz9k_request_media_subpicture_init(
+      request, desc->session, ZZ9K_MEDIA_SUBPICTURE_CMD_CONFIG);
+  zz9k_put_be32(payload->arg[0], desc->source);
+  zz9k_put_be32(payload->arg[1], desc->stream_id);
+  zz9k_put_be32(payload->arg[2], desc->flags);
+  zz9k_put_be32(payload->arg[3],
+                (desc->raster_width << 16) | desc->raster_height);
+  return ZZ9K_STATUS_OK;
+}
+
+static inline int zz9k_request_media_session_subpicture_clut(
+    ZZ9KRequest *request, const ZZ9KMediaSubpictureClutDesc *desc)
+{
+  ZZ9KMediaSessionSubpicturePayload *payload;
+  int status;
+
+  if (!request) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_media_subpicture_check_clut(desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  payload = zz9k_request_media_subpicture_init(
+      request, desc->session, ZZ9K_MEDIA_SUBPICTURE_CMD_CLUT);
+  zz9k_put_be32(payload->arg[0], desc->buffer_handle);
+  zz9k_put_be32(payload->arg[1], desc->buffer_offset);
+  zz9k_media_u64_to_be(payload->arg[2], payload->arg[3], desc->start_pts);
+  return ZZ9K_STATUS_OK;
+}
+
+static inline int zz9k_request_media_session_subpicture_highlight(
+    ZZ9KRequest *request, const ZZ9KMediaSubpictureHighlightDesc *desc)
+{
+  ZZ9KMediaSessionSubpicturePayload *payload;
+  int status;
+
+  if (!request) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_media_subpicture_check_highlight(desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  payload = zz9k_request_media_subpicture_init(
+      request, desc->session, ZZ9K_MEDIA_SUBPICTURE_CMD_HIGHLIGHT);
+  zz9k_put_be32(payload->arg[0], (desc->x_start << 16) | desc->x_end);
+  zz9k_put_be32(payload->arg[1], (desc->y_start << 16) | desc->y_end);
+  zz9k_put_be32(payload->arg[2], desc->colcon);
+  zz9k_media_u64_to_be(payload->arg[3], payload->arg[4], desc->start_pts);
+  zz9k_media_u64_to_be(payload->arg[5], payload->arg[6], desc->end_pts);
+  zz9k_put_be32(payload->arg[7], desc->flags);
+  return ZZ9K_STATUS_OK;
+}
+
+static inline int zz9k_request_media_session_subpicture_unit(
+    ZZ9KRequest *request, const ZZ9KMediaSubpictureUnitDesc *desc)
+{
+  ZZ9KMediaSessionSubpicturePayload *payload;
+  int status;
+
+  if (!request) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_media_subpicture_check_unit(desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  payload = zz9k_request_media_subpicture_init(
+      request, desc->session, ZZ9K_MEDIA_SUBPICTURE_CMD_UNIT);
+  zz9k_put_be32(payload->arg[0], desc->buffer_handle);
+  zz9k_put_be32(payload->arg[1], desc->buffer_offset);
+  zz9k_put_be32(payload->arg[2], desc->length);
+  zz9k_put_be32(payload->arg[3], desc->format);
+  zz9k_media_u64_to_be(payload->arg[4], payload->arg[5], desc->pts);
+  if (desc->format == ZZ9K_MEDIA_SUBPICTURE_FORMAT_INDEX8) {
+    zz9k_put_be32(payload->arg[6], (desc->x << 16) | desc->y);
+    zz9k_put_be32(payload->arg[7], (desc->width << 16) | desc->height);
+  }
+  zz9k_put_be32(payload->arg[8], desc->unit_offset);
+  zz9k_put_be32(payload->arg[9], desc->flags);
+  return ZZ9K_STATUS_OK;
+}
+
+static inline int zz9k_request_media_session_subpicture_clear(
+    ZZ9KRequest *request, uint32_t session)
+{
+  if (!request || session == 0U) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  zz9k_request_media_subpicture_init(request, session,
+                                     ZZ9K_MEDIA_SUBPICTURE_CMD_CLEAR);
+  return ZZ9K_STATUS_OK;
+}
+
 static inline int zz9k_media_command_opcode_known(uint16_t opcode)
 {
   return opcode == ZZ9K_OP_MEDIA_SESSION_DECODE ||
@@ -1159,7 +1289,8 @@ static inline int zz9k_media_command_opcode_known(uint16_t opcode)
          opcode == ZZ9K_OP_MEDIA_SESSION_DISCARD ||
          opcode == ZZ9K_OP_MEDIA_SESSION_AUDIO_BIND ||
          opcode == ZZ9K_OP_MEDIA_SESSION_AUDIO_UNBIND ||
-         opcode == ZZ9K_OP_MEDIA_SESSION_CLOSE;
+         opcode == ZZ9K_OP_MEDIA_SESSION_CLOSE ||
+         opcode == ZZ9K_OP_MEDIA_SESSION_REFRESH;
 }
 
 static inline int zz9k_request_media_session_command_value(
@@ -1197,13 +1328,22 @@ static inline int zz9k_request_media_session_command(
       request, opcode, session, 0U, flags);
 }
 
+/* ZZ9K_OP_MEDIA_SESSION_REFRESH: the existing command payload with the
+ * value and flags zero. */
+static inline int zz9k_request_media_session_refresh(ZZ9KRequest *request,
+                                                     uint32_t session)
+{
+  return zz9k_request_media_session_command_value(
+      request, ZZ9K_OP_MEDIA_SESSION_REFRESH, session, 0U, 0U);
+}
+
 static inline int zz9k_request_media_session_status(
     ZZ9KRequest *request, uint32_t session, uint32_t page, uint32_t flags)
 {
   ZZ9KMediaSessionStatusPayload *payload;
 
   if (!request || session == 0U ||
-      page > ZZ9K_MEDIA_STATUS_OUTPUT ||
+      page > ZZ9K_MEDIA_STATUS_SUBPICTURE ||
       flags != 0U) {
     return ZZ9K_STATUS_BAD_REQUEST;
   }

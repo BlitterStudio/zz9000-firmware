@@ -185,7 +185,7 @@ static void test_request_builder(void)
                                           ZZ9K_MEDIA_STATUS_OUTPUT, 0U) ==
         ZZ9K_STATUS_OK);
   CHECK(zz9k_request_media_session_status(&request, 9U,
-                                          ZZ9K_MEDIA_STATUS_OUTPUT + 1U,
+                                          ZZ9K_MEDIA_STATUS_SUBPICTURE + 1U,
                                           0U) == ZZ9K_STATUS_BAD_REQUEST);
 }
 
@@ -306,7 +306,7 @@ static void test_reply_decoders(void)
             &reply, ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG, &main_result) ==
         ZZ9K_STATUS_OK);
   /* an unknown bit above them is still rejected */
-  zz9k_put_be32(&reply.payload.inline_data[44], 1U << 17);
+  zz9k_put_be32(&reply.payload.inline_data[44], 1U << 19);
   CHECK(zz9k_reply_media_session_main(
             &reply, ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG, &main_result) ==
         ZZ9K_STATUS_INTERNAL_ERROR);
@@ -342,7 +342,8 @@ static void test_reply_decoders(void)
   CHECK(zz9k_reply_media_session_status(&reply, &status_result) ==
         ZZ9K_STATUS_INTERNAL_ERROR);
   zz9k_put_be32(&reply.payload.inline_data[12], 0U);
-  zz9k_put_be32(&reply.payload.inline_data[8], ZZ9K_MEDIA_STATUS_OUTPUT + 1U);
+  zz9k_put_be32(&reply.payload.inline_data[8],
+                ZZ9K_MEDIA_STATUS_SUBPICTURE + 1U);
   CHECK(zz9k_reply_media_session_status(&reply, &status_result) ==
         ZZ9K_STATUS_INTERNAL_ERROR);
 }

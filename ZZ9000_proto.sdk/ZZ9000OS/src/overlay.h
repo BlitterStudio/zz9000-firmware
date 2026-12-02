@@ -37,6 +37,8 @@ struct overlay_compose_params {
 	uint8_t variant;        /* enum yuv422_variant */
 	uint8_t key_enabled;
 	uint8_t target_idx;     /* which shadow this composes into */
+	uint8_t layer;          /* SDK_MEDIA_LAYER_SNAP_CAPTURE / _HELD_SOURCE */
+	uint8_t reserved;
 };
 
 /* OP_VIDEO_OVERLAY handler (core 0, Zorro op dispatch). GFXData fields
@@ -62,9 +64,8 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs);
  * publish it for the next vblank. */
 uint16_t overlay_run_compose(const struct overlay_compose_params *p);
 
-/* Retire hook for the internal compose task (request_id == 0), called
- * on core 0 from the task-queue harvest; publishes the completed
- * shadow when `ok` (task status was SDK_STATUS_OK). */
+/* Core 0 task-queue harvest: retires a direct session's layer and publishes
+ * the completed shadow only if the task succeeded and was not discarded. */
 void overlay_compose_retired(int ok);
 
 /* Amiga reset: the surface heap was reinitialized underneath the

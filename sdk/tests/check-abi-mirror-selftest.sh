@@ -1,8 +1,7 @@
 #!/bin/sh
-# Self-test for scripts/check-abi-mirror.sh: prove it passes on a clean mirror,
-# fails (exit 1) on a planted opcode / service-flag / capability-bit drift, and
-# errors (exit 2) on a missing header. Uses tiny fixture headers so it needs
-# neither repo checked out.
+# Self-test for scripts/check-abi-mirror.sh: a clean mirror passes, a planted
+# opcode, flag, or other wire value mismatch exits 1, and a missing header
+# exits 2. Uses tiny fixture headers so it needs neither repo checked out.
 #
 # Usage: check-abi-mirror-selftest.sh [path/to/check-abi-mirror.sh]
 set -eu
@@ -146,6 +145,51 @@ else
     echo "selftest: case 5 (cap drift) FAIL — exit $rc, expected 1 + DOORBELL cap mismatch"; cat "$WORK/out5"; fail=1
   fi
 fi
+
+# Each copy differs from the clean subpicture mirror by one value.
+cat > "$WORK/subpicture_abi.h" <<'EOF'
+#define ZZ9K_VIDEO_OPCODE_COUNT_SUBPICTURE 17U
+enum {
+  ZZ9K_MEDIA_SUBPICTURE_CMD_CONFIG = 1U,
+  ZZ9K_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES = 1024,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 = 1U << 9,
+  ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP = 1U << 18
+};
+#define ZZ9K_MEDIA_SUBPICTURE_PTS_ALL_ONES 0xFFFFFFFFFFFFFFFFULL
+EOF
+cat > "$WORK/subpicture_ok.h" <<'EOF'
+#define SDK_VIDEO_OPCODE_COUNT_SUBPICTURE 17U
+#define SDK_MEDIA_SUBPICTURE_CMD_CONFIG 1U
+#define SDK_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES 1024U
+#define SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 (1U << 9)
+#define SDK_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP (1U << 18)
+#define SDK_MEDIA_SUBPICTURE_PTS_ALL_ONES 0xffffffffffffffffULL
+EOF
+if sh "$CHECK" "$WORK/subpicture_abi.h" "$WORK/subpicture_ok.h" >"$WORK/subpicture_out" 2>&1; then
+  echo "selftest: subpicture clean mirror PASS"
+else
+  echo "selftest: subpicture clean mirror FAIL (exit $?)"; cat "$WORK/subpicture_out"; fail=1
+fi
+
+while IFS='|' read -r name value; do
+  awk -v name="SDK_$name" -v value="$value" \
+    '$2 == name { $0 = "#define " name " " value } { print }' \
+    "$WORK/subpicture_ok.h" >"$WORK/subpicture_drift.h"
+  rc=0
+  sh "$CHECK" "$WORK/subpicture_abi.h" "$WORK/subpicture_drift.h" >"$WORK/subpicture_out" 2>&1 || rc=$?
+  if [ "$rc" -eq 1 ] && grep -q "MISMATCH.*SDK_$name=" "$WORK/subpicture_out"; then
+    echo "selftest: $name drift PASS"
+  else
+    echo "selftest: $name drift FAIL (exit $rc, expected 1 and a mismatch)"; cat "$WORK/subpicture_out"; fail=1
+  fi
+done <<'EOF'
+VIDEO_OPCODE_COUNT_SUBPICTURE|16U
+MEDIA_SUBPICTURE_CMD_CONFIG|2U
+MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES|1025U
+MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8|(1U << 10)
+MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP|(1U << 19)
+MEDIA_SUBPICTURE_PTS_ALL_ONES|0xfffffffffffffffeULL
+EOF
 
 if [ "$fail" -eq 0 ]; then
   echo "check-abi-mirror-selftest: passed"

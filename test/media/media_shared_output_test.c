@@ -13,8 +13,10 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "card_pool.h"
 #include "overlay_path.h"
 #include "sdk_mailbox.h"
+#include "sdk_media_layer.h"
 #include "sdk_media_profile.h"
 #include "sdk_media_session.h"
 #include "sdk_video_stream.h"
@@ -45,6 +47,7 @@ static uint32_t enqueue_opcode;
 static struct SDKMediaOutputJob enqueue_job;
 static struct SDKVideoDecodedFrame direct_frame;
 static int direct_frame_valid;
+static uint64_t stream_raw_pts = SDK_VIDEO_MEDIA_NO_PTS;
 
 static void fill_video_result(struct SDKVideoStreamResult *result,
 	                          uint32_t state, uint32_t flags)
@@ -92,6 +95,7 @@ uint16_t sdk_video_stream_decode(const struct SDKVideoStreamDecode *decode,
 	fill_video_result(result, SDK_VIDEO_SESSION_STATE_FRAME_READY,
 	                  SDK_VIDEO_SESSION_RESULT_HEADER_READY |
 	                  SDK_VIDEO_SESSION_RESULT_FRAME_READY);
+	result->raw_pts = stream_raw_pts;
 	return SDK_STATUS_OK;
 }
 
@@ -153,6 +157,20 @@ void overlay_path_snapshot(uint32_t session, struct overlay_path_info *out)
 	(void)session;
 }
 
+/* Platform seams of the card pool, which holds the layer's memory. */
+int smp_cpu_id(void) { return 0; }
+uint32_t smp_local_irq_save(void) { return 0U; }
+void smp_local_irq_restore(uint32_t saved) { (void)saved; }
+void smp_raw_spin_lock(volatile uint32_t *w) { *w = 1U; }
+void smp_raw_spin_unlock(volatile uint32_t *w) { *w = 0U; }
+int smp_raw_spin_try_lock(volatile uint32_t *w)
+{
+	if (*w != 0U)
+		return 0;
+	*w = 1U;
+	return 1;
+}
+
 int sdk_mailbox_enqueue_internal(uint32_t opcode, const void *params,
 	                             uint32_t params_len)
 {
@@ -178,6 +196,7 @@ static void reset(void)
 	enqueue_accept = 1;
 	direct_frame_valid = 0;
 	memset(&enqueue_job, 0, sizeof(enqueue_job));
+	stream_raw_pts = SDK_VIDEO_MEDIA_NO_PTS;
 	sdk_media_session_init();
 }
 
@@ -612,8 +631,414 @@ static void test_run_output(void)
 	munmap(picture, 8192);
 }
 
+/* ---- the subpicture layer on the shared-buffer output ---------------- */
+
+#define POOL_BASE 0x30000000U
+#define POOL_SIZE 0x00400000U
+#define ALL_ONES 0xFFFFFFFFU
+
+static unsigned layer_blocks(void)
+{
+	unsigned i, n = 0;
+
+	for (i = 0; i < card_pool.block_count; i++) {
+		if (card_pool.blocks[i].owner == SDK_MEDIA_LAYER_OWNER)
+			n++;
+	}
+	return n;
+}
+
+static void put16(uint8_t *p, unsigned v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
+}
+
+/* A DVD SPU of 100 bytes: a 16x4 area shown from its first sequence. */
+static void make_spu(uint8_t *d)
+{
+	uint32_t size = 100U;
+	uint32_t s = size - 48U;
+	uint32_t p = s + 4U;
+
+	memset(d, 0, size);
+	put16(d, size);
+	put16(d + 2, s);
+	d[p++] = 0x01;
+	d[p++] = 0x03;
+	put16(d + p, 0x4321);
+	p += 2;
+	d[p++] = 0x04;
+	put16(d + p, 0xFFFF);
+	p += 2;
+	d[p++] = 0x05;
+	d[p++] = 0x00;
+	d[p++] = 0x00;
+	d[p++] = 0x0F;
+	d[p++] = 0x00;
+	d[p++] = 0x00;
+	d[p++] = 0x03;
+	d[p++] = 0x06;
+	put16(d + p, 4);
+	p += 2;
+	put16(d + p, 8);
+	p += 2;
+	d[p++] = 0xFF;
+	put16(d + s + 2, s);
+}
+
+static void layer_config(uint32_t flags)
+{
+	struct SDKMediaSessionMainResult result;
+	uint32_t config[10] = { SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U, 0U, 0U,
+		                    0U, 0U, 0U, 0U, 0U, 0U };
+
+	config[2] = flags;
+	CHECK(sdk_media_layer_config(SESSION, config, 16U, 16U) ==
+	      SDK_STATUS_OK);
+	/* what the mailbox handler does after every command */
+	sdk_media_session_subpicture_reply(0U, &result);
+}
+
+static uint16_t layer_unit(uint32_t flags)
+{
+	static uint8_t spu[100];
+	uint32_t unit[10] = { 0U, 0U, 100U, SDK_MEDIA_SUBPICTURE_FORMAT_DVD_SPU,
+		                  ALL_ONES, ALL_ONES, 0U, 0U, 0U, 0U };
+
+	unit[9] = flags;
+	make_spu(spu);
+	return sdk_media_layer_unit(SESSION, unit, spu);
+}
+
+static void layer_highlight_next(void)
+{
+	uint32_t hl[10] = { (2U << 16) | 9U, (1U << 16) | 3U, 0x12345678U,
+		                ALL_ONES, ALL_ONES, ALL_ONES, ALL_ONES, 0U, 0U, 0U };
+
+	CHECK(sdk_media_layer_highlight(SESSION, hl) == SDK_STATUS_OK);
+}
+
+static void open_shared(uint32_t layer_flags, int with_layer)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaOutputBinding b = binding(0U, 4096U);
+
+	reset();
+	begin_session(SDK_VIDEO_OUTPUT_SHARED_BUFFER);
+	CHECK(sdk_media_session_output_config(SESSION, &b, &result) ==
+	      SDK_STATUS_OK);
+	if (with_layer)
+		layer_config(layer_flags);
+}
+
+/* CONFIG, CLUT, UNIT and PRESENT commit a snapshot that selects the unit; the
+ * latches are consumed after the job is queued; a unit replaced meanwhile is
+ * freed only when the job retires, failed or not. */
+static void test_commit_and_deferred_free(void)
+{
+	struct SDKMediaSessionMainResult result;
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	const struct SDKMediaLayerSnapshot *s = sdk_media_session_layer_snapshot();
+	uint8_t clut[64];
+	uint32_t clut_cmd[10] = { 0U, 0U, ALL_ONES, ALL_ONES,
+		                      0U, 0U, 0U, 0U, 0U, 0U };
+	unsigned ok;
+
+	memset(clut, 0, sizeof(clut));
+	clut[4] = 0x00; clut[5] = 0xAA; clut[6] = 0xBB; clut[7] = 0xCC;
+	for (ok = 0; ok < 2U; ok++) {
+		open_shared(0U, 1);
+		CHECK(sdk_media_layer_clut(SESSION, clut_cmd, clut) ==
+		      SDK_STATUS_OK);
+		CHECK(layer_unit(0U) == SDK_STATUS_OK);
+		stream_raw_pts = 3600U;
+		(void)decode_held();
+		CHECK(sdk_media_session_present(SESSION, 0U, &result) ==
+		      SDK_STATUS_OK);
+		CHECK((result.flags & SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN) != 0U);
+		CHECK((result.flags & SDK_MEDIA_SESSION_RESULT_OUTPUT_PENDING) != 0U);
+		CHECK(enqueue_job.layer == 0U);
+		CHECK(s->flags == (SDK_MEDIA_LAYER_SNAP_VALID |
+		                   SDK_MEDIA_LAYER_SNAP_UNIT |
+		                   SDK_MEDIA_LAYER_SNAP_CLOCK |
+		                   SDK_MEDIA_LAYER_SNAP_UNIT_START));
+		CHECK(s->unit_addr == l->unit_addr[0] && s->map_addr == l->map_addr &&
+		      s->unit_serial == l->units[0].serial && s->pts == 3600U);
+		CHECK(s->clut[1].y == 0xAA && s->clut[1].cr == 0xBB &&
+		      s->clut[1].cb == 0xCC);
+		/* The latches went with the queued job. */
+		CHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&
+		      l->units[0].start == 3600U);
+		CHECK(l->clut.active.used && !l->clut.pending[0].used);
+		CHECK(l->pins.session == SESSION && l->shown == 1U);
+
+		CHECK(layer_unit(SDK_MEDIA_SUBPICTURE_UNIT_REPLACE) ==
+		      SDK_STATUS_OK);
+		CHECK(layer_blocks() == 3U);
+		sdk_media_session_output_retired(SESSION, (int)ok, 100U);
+		CHECK(layer_blocks() == 2U);
+		CHECK(l->pins.session == 0U);
+		CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+		sdk_media_session_close_retired(SESSION);
+		CHECK(layer_blocks() == 0U);
+	}
+}
+
+/* A refused enqueue leaves the layer as it was: the latch stays for the
+ * retry, and nothing waits on a job that does not exist. */
+static void test_refused_enqueue_consumes_nothing(void)
+{
+	struct SDKMediaSessionMainResult result;
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+
+	open_shared(SDK_MEDIA_SUBPICTURE_HOLD_LAST, 1);
+	CHECK(layer_unit(0U) == SDK_STATUS_OK);
+	stream_raw_pts = 3600U;
+	(void)decode_held();
+	enqueue_accept = 0;
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_BUSY);
+	CHECK(l->units[0].start_kind == SDK_SUBPIC_START_NEXT);
+	CHECK(l->pins.session == 0U && !l->pending.valid && !l->held_valid);
+	enqueue_accept = 1;
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(l->units[0].start_kind == SDK_SUBPIC_START_TIMED &&
+	      l->units[0].start == 3600U);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE && l->held_valid);
+}
+
+/* A session that never sent SUBPICTURE queues a job with no layer bits. */
+static void test_no_layer_job_is_unchanged(void)
+{
+	struct SDKMediaSessionMainResult result;
+
+	open_shared(0U, 0);
+	(void)decode_held();
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == 0U && enqueue_job.reserved[0] == 0U &&
+	      enqueue_job.reserved[1] == 0U);
+	CHECK(sdk_media_session_layer_snapshot()->flags == 0U);
+	CHECK((result.flags & (SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN |
+	                       SDK_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP)) == 0U);
+}
+
+/* PRESENT with HOLD_LAST captures; REFRESH after a new highlight queues the
+ * next slot from the held copy and leaves the counts of PRESENT alone. */
+static void test_refresh(void)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaSessionStatusResult s;
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	const struct SDKMediaLayerSnapshot *snap = sdk_media_session_layer_snapshot();
+	const uint32_t slot0 = 0x08400000U + 16U;
+
+	open_shared(SDK_MEDIA_SUBPICTURE_HOLD_LAST, 1);
+	CHECK(layer_unit(0U) == SDK_STATUS_OK);
+	/* nothing captured yet */
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) ==
+	      SDK_STATUS_BAD_REQUEST);
+
+	stream_raw_pts = 2000U;
+	(void)decode_held();
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	CHECK(snap->held_addr == l->held_addr && l->held_addr != 0U &&
+	      snap->held_bytes == sdk_media_layer_held_bytes(16U, 16U));
+	/* a conversion is in flight */
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_BUSY);
+	CHECK(enqueue_calls == 1U);
+	sdk_media_session_output_retired(SESSION, 1, 10U);
+
+	/* a decoded picture waits for its own PRESENT */
+	stream_raw_pts = 5600U;
+	(void)decode_held();
+	layer_highlight_next();
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_calls == 2U && enqueue_opcode == TASKQ_OP_MEDIA_OUTPUT);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	CHECK(enqueue_job.slot == 1U && enqueue_job.dst_addr == slot0 + 4096U);
+	CHECK((result.flags & SDK_MEDIA_SESSION_RESULT_OUTPUT_PENDING) != 0U &&
+	      (result.flags & SDK_MEDIA_SESSION_RESULT_OUTPUT_SLOT1) != 0U &&
+	      (result.flags & SDK_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN) != 0U &&
+	      (result.flags & SDK_MEDIA_SESSION_RESULT_FRAME_HELD) != 0U);
+	CHECK((snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) != 0U &&
+	      (snap->flags & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U &&
+	      snap->pts == 2000U);
+	CHECK(l->highlight.active.used && l->highlight.active.start == 2000U);
+	/* busy while it is written, and the counters of PRESENT stand still */
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_BUSY);
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_BUSY);
+	CHECK(sdk_media_session_refresh_count() == 1U);
+	s = output_page();
+	CHECK((s.flags & SDK_MEDIA_OUTPUT_STATUS_PENDING) != 0U &&
+	      s.value[0] == 1U && s.value[1] == 1U);
+	sdk_media_session_output_retired(SESSION, 1, 20U);
+	s = output_page();
+	CHECK((s.flags & SDK_MEDIA_OUTPUT_STATUS_COMPLETE) != 0U &&
+	      (s.flags & SDK_MEDIA_OUTPUT_STATUS_SLOT1) != 0U &&
+	      s.value[0] == 1U && s.value[1] == 1U && s.value[2] == 20U);
+	CHECK(sdk_media_session_status(SESSION, SDK_MEDIA_STATUS_COUNTERS, 0U,
+	                               &s) == SDK_STATUS_OK);
+	CHECK(s.value[2] == 1U);
+
+	/* the decoded picture was untouched and presents next, into slot 0 */
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.slot == 0U &&
+	      enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE && snap->pts == 5600U);
+	sdk_media_session_output_retired(SESSION, 1, 30U);
+	s = output_page();
+	CHECK(s.value[0] == 2U && s.value[1] == 2U);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	CHECK(layer_blocks() == 0U);
+}
+
+static uint16_t pixel_at(const uint8_t *picture, unsigned x, unsigned y)
+{
+	return (uint16_t)((picture[y * 128U + 2U * x] << 8) |
+	                  picture[y * 128U + 2U * x + 1U]);
+}
+
+/* Core 1 with a layer: PRESENT of a HOLD_LAST session captures the decoder
+ * planes and blends the unit into the picture; a REFRESH after a new
+ * highlight rebuilds the picture from the held copy alone (the decoder frame
+ * is gone, and a newer decoded one stays untouched) and blends the new
+ * highlight; the page reports what was drawn. */
+static void test_run_output_layer(void)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaSessionStatusResult s;
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	static uint8_t y[16 * 16], cb[8 * 8], cr[8 * 8];
+	static uint8_t fy[16 * 16], fcb[8 * 8], fcr[8 * 8];
+	static uint8_t newer_y[16 * 16];
+	struct SDKVideoDecodedFrame flat;
+	struct SDKMediaOutputJob job;
+	uint8_t clut[64];
+	uint32_t clut_cmd[10] = { 0U, 0U, ALL_ONES, ALL_ONES,
+		                      0U, 0U, 0U, 0U, 0U, 0U };
+	uint8_t *plain, *first, *second;
+	uint32_t elapsed = 0U;
+	const uint8_t *held;
+	unsigned i;
+
+	plain = mmap(0, 3 * 8192, PROT_READ | PROT_WRITE,
+	             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+	CHECK(plain != MAP_FAILED);
+	if (plain == MAP_FAILED)
+		return;
+	first = plain + 8192;
+	second = plain + 2 * 8192;
+	for (i = 0; i < sizeof(y); i++)
+		y[i] = (uint8_t)(16U + i % 200U);
+	memset(cb, 90, sizeof(cb));
+	memset(cr, 160, sizeof(cr));
+	memset(fy, 0xAA, sizeof(fy));
+	memset(fcb, 0xCC, sizeof(fcb));
+	memset(fcr, 0xBB, sizeof(fcr));
+	memset(&flat, 0, sizeof(flat));
+	flat.width = 16;
+	flat.height = 16;
+	flat.y_pitch = 16;
+	flat.chroma_pitch = 8;
+	flat.y = fy;
+	flat.cb = fcb;
+	flat.cr = fcr;
+
+	open_shared(SDK_MEDIA_SUBPICTURE_HOLD_LAST, 1);
+	/* palette entry 1 is the colour of the unit's background pixels */
+	memset(clut, 0, sizeof(clut));
+	clut[4] = 0x00; clut[5] = 0xAA; clut[6] = 0xBB; clut[7] = 0xCC;
+	CHECK(sdk_media_layer_clut(SESSION, clut_cmd, clut) == SDK_STATUS_OK);
+	CHECK(layer_unit(0U) == SDK_STATUS_OK);
+	memset(&direct_frame, 0, sizeof(direct_frame));
+	direct_frame.width = 16;
+	direct_frame.height = 16;
+	direct_frame.y_pitch = 16;
+	direct_frame.chroma_pitch = 8;
+	direct_frame.y = y;
+	direct_frame.cb = cb;
+	direct_frame.cr = cr;
+	direct_frame_valid = 1;
+	stream_raw_pts = 3600U;
+	(void)decode_held();
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)first;
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+
+	/* the held block is the unblended picture, tightly packed */
+	held = (const uint8_t *)(uintptr_t)l->held_addr;
+	CHECK(held != 0 && memcmp(held, y, 256) == 0 &&
+	      memcmp(held + 256, cb, 64) == 0 &&
+	      memcmp(held + 320, cr, 64) == 0);
+	/* the picture: the unit's 16 x 4 area becomes the flat colour (8 output
+	 * rows of 64), everything else is the plain conversion */
+	job.dst_addr = (uint32_t)(uintptr_t)plain;
+	job.layer = 0U;
+	{
+		struct SDKVideoDecodedFrame src = direct_frame;
+		uint8_t *flat_out = second;
+		struct SDKMediaOutputJob fj = job;
+
+		fj.dst_addr = (uint32_t)(uintptr_t)flat_out;
+		CHECK(sdk_media_output_convert(&job, &src, 0, 0) == SDK_STATUS_OK);
+		CHECK(sdk_media_output_convert(&fj, &flat, 0, 0) == SDK_STATUS_OK);
+	}
+	CHECK(pixel_at(first, 0, 0) == pixel_at(second, 0, 0));
+	CHECK(pixel_at(first, 63, 7) == pixel_at(second, 63, 7));
+	CHECK(pixel_at(first, 63, 7) != pixel_at(plain, 63, 7));
+	CHECK(memcmp(first + 8 * 128, plain + 8 * 128, 24 * 128) == 0);
+	CHECK(memcmp(plain, first, 8 * 128) != 0);
+	CHECK(sdk_media_session_status(SESSION, SDK_MEDIA_STATUS_SUBPICTURE, 0U,
+	                               &s) == SDK_STATUS_OK);
+	CHECK((s.flags & SDK_MEDIA_SUBPICTURE_STATUS_SHOWING) != 0U &&
+	      (s.flags & SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT) == 0U);
+	CHECK(s.value[1] == 3600U);
+	sdk_media_session_output_retired(SESSION, 1, 10U);
+
+	/* a newer decoded picture, then a highlight and a REFRESH */
+	memset(newer_y, 0x10, sizeof(newer_y));
+	direct_frame.y = newer_y;
+	stream_raw_pts = 7200U;
+	(void)decode_held();
+	layer_highlight_next();
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)second;
+	memset(second, 0, 8192);
+	direct_frame_valid = 0; /* the held copy is all it needs */
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	/* below the unit's area the held picture is the one presented before */
+	CHECK(memcmp(second + 8 * 128, first + 8 * 128, 24 * 128) == 0);
+	/* the highlight recolours its rectangle and nothing else of the area */
+	CHECK(pixel_at(second, 16, 4) != pixel_at(first, 16, 4));
+	CHECK(pixel_at(second, 63, 4) == pixel_at(first, 63, 4));
+	CHECK(pixel_at(second, 0, 7) == pixel_at(first, 0, 7));
+	CHECK(sdk_media_session_status(SESSION, SDK_MEDIA_STATUS_SUBPICTURE, 0U,
+	                               &s) == SDK_STATUS_OK);
+	CHECK((s.flags & SDK_MEDIA_SUBPICTURE_STATUS_SHOWING) != 0U &&
+	      (s.flags & SDK_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT) != 0U);
+	/* the held block was not rewritten by the REFRESH */
+	CHECK(memcmp(held, y, 256) == 0);
+	sdk_media_session_output_retired(SESSION, 1, 20U);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	direct_frame_valid = 0;
+	munmap(plain, 3 * 8192);
+}
+
 int main(void)
 {
+	if (mmap((void *)(uintptr_t)POOL_BASE, POOL_SIZE, PROT_READ | PROT_WRITE,
+	         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+	         0) == MAP_FAILED)
+		return 1;
+	card_pool_init(&card_pool);
+	card_pool_add_range(&card_pool, POOL_BASE, POOL_BASE + POOL_SIZE, 0);
+	card_pool_open_range(&card_pool, 0);
 	test_abi();
 	test_overlay_session_is_unchanged();
 	test_configure();
@@ -624,6 +1049,11 @@ int main(void)
 	test_queue_full_and_failures();
 	test_core1_fault_clears_pending();
 	test_run_output();
+	test_commit_and_deferred_free();
+	test_refused_enqueue_consumes_nothing();
+	test_no_layer_job_is_unchanged();
+	test_refresh();
+	test_run_output_layer();
 	if (failures != 0) {
 		printf("media_shared_output_test: %d failure(s) of %d checks\n",
 		       failures, checks);

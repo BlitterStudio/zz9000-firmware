@@ -9,25 +9,116 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#define _GNU_SOURCE
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "overlay.h"
 #include "memorymap.h"
 #include "sdk_video_stream.h"
+#include "sdk_media_layer.h"
+#include "sdk_media_subpicture.h"
+#include "sdk_internal_completion.h"
+
+/* The compose reads the held block, the map cache and the capture through
+ * the layer's core-1 helpers. Those live in the layer manager, which is
+ * built into this test directly; its card pool is not used here. */
+#include "sdk_media_layer.c"
+
+card_pool_t card_pool;
+
+uint32_t card_pool_alloc(card_pool_t *pool, uint32_t size, uint32_t owner)
+{
+	(void)pool; (void)size; (void)owner;
+	return 0U;
+}
+
+int card_pool_free(card_pool_t *pool, uint32_t addr, uint32_t owner)
+{
+	(void)pool; (void)addr; (void)owner;
+	return 0;
+}
+
+uint32_t card_pool_release_owner(card_pool_t *pool, uint32_t owner)
+{
+	(void)pool; (void)owner;
+	return 0U;
+}
 
 uint8_t stride_div = 1U;
 
 static uint32_t released[8];
 static unsigned released_count;
+static uint32_t mock_closed_session;
 static unsigned enqueued;
 static uint32_t next_surface = 0x10000000U;
+
+/* What the session stubs saw: how often the overlay dropped a frame or
+ * committed a layer snapshot, and in which order the hand-off calls came. */
+static unsigned dropped_count;
+static unsigned commit_calls;
+static uint32_t commit_session;
+static int commit_bits;
+static unsigned seq, commit_seq, enqueue_seq, queued_seq;
+static int enqueue_ok = 1;
+static struct SDKMediaLayerSnapshot mock_snap;
+static unsigned shown_calls;
+static uint32_t shown_flags;
+static uint64_t shown_pts;
 
 void sdk_media_session_present_queued(uint32_t session)
 {
 	if (released_count < sizeof(released) / sizeof(released[0]))
 		released[released_count] = session;
 	released_count++;
+	queued_seq = ++seq;
+}
+
+void sdk_media_session_present_dropped(uint32_t session)
+{
+	(void)session;
+	dropped_count++;
+}
+
+int sdk_media_session_compose_commit(uint32_t session)
+{
+	commit_calls++;
+	commit_session = session;
+	commit_seq = ++seq;
+	return commit_bits;
+}
+
+static unsigned retired_count;
+static uint32_t retired_session;
+static int retired_ok;
+
+void sdk_media_session_layer_retired(uint32_t session, int ok)
+{
+	retired_count++;
+	retired_session = session;
+	retired_ok = ok;
+}
+
+int sdk_media_session_core1(uint32_t session)
+{
+	return session != mock_closed_session ? 1 : -1;
+}
+
+const struct SDKMediaLayerSnapshot *sdk_media_session_layer_snapshot(void)
+{
+	return &mock_snap;
+}
+
+void sdk_media_session_layer_shown(uint32_t flags, uint64_t unit_pts,
+                                   uint32_t layer_us)
+{
+	(void)layer_us;
+	shown_calls++;
+	shown_flags = flags;
+	shown_pts = unit_pts;
 }
 
 static struct overlay_compose_params last_compose;
@@ -39,7 +130,8 @@ int sdk_mailbox_enqueue_internal(uint32_t op, const void *payload,
 	if (payload && length == sizeof(last_compose))
 		memcpy(&last_compose, payload, sizeof(last_compose));
 	enqueued++;
-	return 1;
+	enqueue_seq = ++seq;
+	return enqueue_ok;
 }
 
 uint32_t surface_allocator_alloc(uint32_t size)
@@ -130,16 +222,55 @@ uint32_t sdk_video_stream_active_count(void)
 	return open_video_sessions;
 }
 
+/* A stand-in for the pack kernels with the real kernels' sampling: the plain
+ * pack reads chroma row y / 2, the half pack reads source pixel (2x, 2y) and
+ * chroma row y, and the blend pack averages a luma row with the next. */
+static int mock_pack(uint8_t *dst, uint32_t dst_pitch, uint32_t width,
+                     uint32_t height, int half, int average,
+                     const uint8_t *y, uint32_t y_pitch, const uint8_t *cb,
+                     const uint8_t *cr, uint32_t chroma_pitch,
+                     uint32_t *bytes_written)
+{
+	uint32_t out_w = half ? width / 2U : width;
+	uint32_t out_h = half ? height / 2U : height;
+	uint32_t row, x;
+
+	if (bytes_written)
+		*bytes_written = 0U;
+	if (!dst || !y || !cb || !cr || dst_pitch < out_w * 2U)
+		return 0;
+	for (row = 0U; row < out_h; row++) {
+		uint32_t sy = half ? 2U * row : row;
+		uint32_t crow = half ? row : row / 2U;
+		uint8_t *d = dst + (size_t)row * dst_pitch;
+
+		for (x = 0U; x < out_w; x++) {
+			uint32_t sx = half ? 2U * x : x;
+			uint32_t luma = y[(size_t)sy * y_pitch + sx];
+			uint32_t ccol = half ? 2U * (x / 2U) : x / 2U;
+
+			if (average && sy + 1U < height)
+				luma = (luma + y[(size_t)(sy + 1U) * y_pitch + sx]) / 2U;
+			d[2U * x] = (uint8_t)luma;
+			if ((x & 1U) == 0U) {
+				d[2U * x + 1U] = cb[(size_t)crow * chroma_pitch + ccol];
+				d[2U * x + 3U] = cr[(size_t)crow * chroma_pitch + ccol];
+			}
+		}
+	}
+	if (bytes_written)
+		*bytes_written = out_h * dst_pitch;
+	return 1;
+}
+
 int sdk_video_yuv420_to_yuy2(uint8_t *dst, uint32_t dst_pitch, uint32_t width,
                              uint32_t height, const uint8_t *y,
                              uint32_t y_pitch, const uint8_t *cb,
                              const uint8_t *cr, uint32_t chroma_pitch,
                              uint32_t *bytes_written)
 {
-	(void)dst; (void)dst_pitch; (void)width; (void)height; (void)y;
-	(void)y_pitch; (void)cb; (void)cr; (void)chroma_pitch;
-	(void)bytes_written;
-	return 0;
+	return mock_pack(dst, dst_pitch, width, height, 0, 0, y, y_pitch, cb, cr,
+	                 chroma_pitch, bytes_written);
 }
 
 int sdk_video_yuv420_to_yuy2_half(uint8_t *dst, uint32_t dst_pitch,
@@ -149,9 +280,8 @@ int sdk_video_yuv420_to_yuy2_half(uint8_t *dst, uint32_t dst_pitch,
                                   uint32_t chroma_pitch,
                                   uint32_t *bytes_written)
 {
-	return sdk_video_yuv420_to_yuy2(dst, dst_pitch, width, height, y,
-	                                y_pitch, cb, cr, chroma_pitch,
-	                                bytes_written);
+	return mock_pack(dst, dst_pitch, width, height, 1, 0, y, y_pitch, cb, cr,
+	                 chroma_pitch, bytes_written);
 }
 
 int sdk_video_yuv420_to_yuy2_blend(uint8_t *dst, uint32_t dst_pitch,
@@ -161,9 +291,8 @@ int sdk_video_yuv420_to_yuy2_blend(uint8_t *dst, uint32_t dst_pitch,
                                    uint32_t chroma_pitch,
                                    uint32_t *bytes_written)
 {
-	return sdk_video_yuv420_to_yuy2(dst, dst_pitch, width, height, y,
-	                                y_pitch, cb, cr, chroma_pitch,
-	                                bytes_written);
+	return mock_pack(dst, dst_pitch, width, height, 0, 1, y, y_pitch, cb, cr,
+	                 chroma_pitch, bytes_written);
 }
 
 /* Compose runs on core 1; the tests only check what gets queued. */
@@ -262,13 +391,23 @@ static void set_overlay_rect(uint16_t src_w, uint16_t src_h,
 }
 
 
+static void complete_compose(uint16_t status)
+{
+	static const struct sdk_internal_completion_hooks hooks = {
+		.overlay_compose_retired = overlay_compose_retired,
+	};
+
+	sdk_internal_completion_dispatch(&hooks, TASKQ_OP_VIDEO_COMPOSE,
+	                                 status, NULL, 0U);
+}
+
 /* One decoded frame through compose, publication and the vblank hand-off
  * to the native overlay. */
 static void present_frame(uint32_t session)
 {
 	check(overlay_video_frame_ready(session) == 1, "frame accepted");
 	overlay_main_poll(&vs);
-	overlay_compose_retired(1);
+	complete_compose(SDK_STATUS_OK);
 	(void)overlay_present_bufpos(&vs);
 	overlay_vblank_cache_flushed();
 	overlay_vblank_rearm();
@@ -491,6 +630,514 @@ static void test_downscaled_window_stays_composited(void)
 	hw_present = 0;
 }
 
+/* ---- subpicture layer --------------------------------------------------- */
+
+/* Card addresses are 32 bits, so every block the compose reads or writes
+ * through one lives below 4 GiB. */
+static void *map32(size_t bytes)
+{
+	void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+	               MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+
+	if (p == MAP_FAILED) {
+		fprintf(stderr, "FAIL: no memory below 4 GiB\n");
+		exit(1);
+	}
+	return p;
+}
+
+static uint8_t plane_mem[1920U * 1080U * 3U / 2U + 16U];
+static uint8_t *staging, *unit_blk, *map_blk, *held_blk;
+static uint32_t unit_serial_counter;
+
+#define UNIT_BYTES 36U
+#define UNIT_W 16U
+#define UNIT_H 8U
+#define PLANE_CB 110U
+#define PLANE_CR 140U
+
+static void layer_blocks_init(void)
+{
+	if (staging)
+		return;
+	staging = map32(4U * 1024U * 1024U);
+	unit_blk = map32(4096U);
+	map_blk = map32(SDK_MEDIA_LAYER_ROWS_OFFSET + 1200U * 4U);
+	held_blk = map32(1920U * 1080U * 3U / 2U + 4096U);
+}
+
+/* The decoder frame: planar 4:2:0, tightly packed. `alternate` gives rows
+ * of luma 20 and 80 (a deinterlace pack averages them), else a flat 90. */
+static void make_frame(uint32_t w, uint32_t h, int alternate, uint32_t flags)
+{
+	uint32_t cw = (w + 1U) / 2U, ch = (h + 1U) / 2U, row;
+
+	for (row = 0U; row < h; row++)
+		memset(plane_mem + row * w, alternate ? ((row & 1U) ? 80 : 20) : 90,
+		       w);
+	memset(plane_mem + w * h, PLANE_CB, cw * ch);
+	memset(plane_mem + w * h + cw * ch, PLANE_CR, cw * ch);
+	memset(&mock_direct_frame, 0, sizeof(mock_direct_frame));
+	mock_direct_frame.width = w;
+	mock_direct_frame.height = h;
+	mock_direct_frame.y_pitch = w;
+	mock_direct_frame.chroma_pitch = cw;
+	mock_direct_frame.y = plane_mem;
+	mock_direct_frame.cb = plane_mem + w * h;
+	mock_direct_frame.cr = plane_mem + w * h + cw * ch;
+	mock_direct_frame.picture_flags = flags;
+	mock_direct_frame_valid = 1;
+}
+
+static void put16be(uint8_t *p, unsigned v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
+}
+
+/* A whole SPU unit: a 16 x 8 area at (ax, ay) whose pixels are all value 1
+ * (CLUT entry 1, full contrast) and whose background is transparent. The
+ * snapshot selects it with `flags` on top of VALID and UNIT. */
+static void make_layer(uint32_t raster_w, uint32_t raster_h, unsigned ax,
+	                   unsigned ay, uint32_t held_w, uint32_t held_h,
+	                   uint32_t flags)
+{
+	static const uint8_t rle[8] = { 0, 1, 0, 1, 0, 1, 0, 1 };
+	struct SDKSubpicUnit unit;
+	struct SDKSubpicColor *clut;
+	uint8_t *d;
+	unsigned x2 = ax + UNIT_W - 1U, y2 = ay + UNIT_H - 1U, n = 12U, i;
+
+	layer_blocks_init();
+	d = unit_blk;
+	memset(d, 0, 64U);
+	put16be(d, UNIT_BYTES);
+	put16be(d + 2, 12U);
+	memcpy(d + 4, rle, sizeof(rle));
+	put16be(d + n + 2, 12U);          /* the one sequence points to itself */
+	n += 4U;
+	d[n++] = 0x01;                    /* STA_DSP */
+	d[n++] = 0x03; put16be(d + n, 0x3210U); n += 2U;
+	d[n++] = 0x04; put16be(d + n, 0xFFF0U); n += 2U;
+	d[n++] = 0x05;                    /* SET_DAREA */
+	d[n++] = (uint8_t)(ax >> 4);
+	d[n++] = (uint8_t)(((ax & 15U) << 4) | (x2 >> 8));
+	d[n++] = (uint8_t)x2;
+	d[n++] = (uint8_t)(ay >> 4);
+	d[n++] = (uint8_t)(((ay & 15U) << 4) | (y2 >> 8));
+	d[n++] = (uint8_t)y2;
+	d[n++] = 0x06;                    /* SET_DSPXA: both fields at offset 4 */
+	put16be(d + n, 4U); n += 2U;
+	put16be(d + n, 4U); n += 2U;
+	d[n++] = 0xFF;
+	check(n == UNIT_BYTES, "the test unit has the size its header names");
+	check(sdk_subpic_parse_dvd(d, UNIT_BYTES, raster_w, raster_h, &unit) ==
+	      SDK_SUBPIC_OK, "the test unit parses");
+
+	memset(&mock_snap, 0, sizeof(mock_snap));
+	mock_snap.flags = SDK_MEDIA_LAYER_SNAP_VALID | SDK_MEDIA_LAYER_SNAP_UNIT |
+		flags;
+	mock_snap.unit_serial = ++unit_serial_counter;
+	mock_snap.unit_addr = (uint32_t)(uintptr_t)unit_blk;
+	mock_snap.unit_length = UNIT_BYTES;
+	mock_snap.map_addr = (uint32_t)(uintptr_t)map_blk;
+	mock_snap.map_bytes = SDK_MEDIA_LAYER_ROWS_OFFSET + 1200U * 4U;
+	mock_snap.held_addr = (uint32_t)(uintptr_t)held_blk;
+	mock_snap.held_bytes = held_w * held_h + 2U * ((held_w + 1U) / 2U) *
+		((held_h + 1U) / 2U);
+	mock_snap.held_w = (uint16_t)held_w;
+	mock_snap.held_h = (uint16_t)held_h;
+	mock_snap.raster_w = (uint16_t)raster_w;
+	mock_snap.raster_h = (uint16_t)raster_h;
+	mock_snap.format = SDK_SUBPIC_FORMAT_DVD_SPU;
+	mock_snap.state = unit.states[0];
+	clut = mock_snap.clut;
+	for (i = 0U; i < 16U; i++) {
+		clut[i].y = (uint8_t)(16U + i * 14U);
+		clut[i].cb = 128U;
+		clut[i].cr = 128U;
+		clut[i].a = 255U;
+	}
+	clut[1].y = 200U; clut[1].cb = 90U; clut[1].cr = 160U;
+	clut[2].y = 50U; clut[2].cb = 200U; clut[2].cr = 60U;
+}
+
+/* Runs the last queued compose on core 1 into a clean staging buffer. */
+static uint16_t run_last_compose(void)
+{
+	struct overlay_compose_params p = last_compose;
+
+	memset(staging, 0x5a, (size_t)p.dst_pitch * p.scr_h);
+	p.dst_addr = (uint32_t)(uintptr_t)staging;
+	return overlay_run_compose(&p);
+}
+
+static unsigned st_y(unsigned x, unsigned y)
+{
+	return staging[(size_t)y * last_compose.dst_pitch + 2U * x];
+}
+
+static unsigned st_cb(unsigned x, unsigned y)
+{
+	return staging[(size_t)y * last_compose.dst_pitch + 4U * (x / 2U) + 1U];
+}
+
+static unsigned st_cr(unsigned x, unsigned y)
+{
+	return staging[(size_t)y * last_compose.dst_pitch + 4U * (x / 2U) + 3U];
+}
+
+/* Every pixel of the w x h rectangle at (x0, y0) carries the colour of CLUT
+ * entry 1, and the pixels around it still hold `base` luma. */
+static void check_unit_rect(unsigned x0, unsigned y0, unsigned w, unsigned h,
+	                        unsigned base, const char *what)
+{
+	unsigned x, y;
+	int inside = 1, outside = 1;
+
+	for (y = y0; y < y0 + h; y++)
+		for (x = x0; x < x0 + w; x++) {
+			if (st_y(x, y) != 200U)
+				inside = 0;
+			if ((x & 1U) == 0U && (st_cb(x, y) != 90U || st_cr(x, y) != 160U))
+				inside = 0;
+		}
+	for (x = x0; x < x0 + w; x++)
+		if (st_y(x, y0 - 1U) != base || st_y(x, y0 + h) != base)
+			outside = 0;
+	for (y = y0; y < y0 + h; y++)
+		if (st_y(x0 - 1U, y) != base || st_y(x0 + w, y) != base)
+			outside = 0;
+	if (!inside || !outside)
+		fprintf(stderr, "  %s: inside %d outside %d\n", what, inside, outside);
+	check(inside, what);
+	check(outside, what);
+}
+
+/* The commit comes after the in-flight, ready and flip gates and right before
+ * the enqueue, the post-enqueue step follows a successful enqueue only, and a
+ * retried enqueue commits again. */
+static void test_commit_order(void)
+{
+	reset();
+	set_overlay(1);
+	commit_bits = SDK_MEDIA_LAYER_SNAP_CAPTURE;
+	check(overlay_video_frame_ready(7U) == 1, "frame accepted");
+	enqueue_ok = 0;
+	overlay_main_poll(&vs);
+	check(commit_calls == 1U && commit_session == 7U && released_count == 0U,
+	      "a failed enqueue committed but did not release the frame");
+	enqueue_ok = 1;
+	overlay_main_poll(&vs);
+	check(commit_calls == 2U && enqueued == 2U && released_count == 1U &&
+	      released[0] == 7U,
+	      "the retry commits again and releases once it is queued");
+	check(commit_seq < enqueue_seq && enqueue_seq < queued_seq,
+	      "commit, then enqueue, then the post-enqueue step");
+	check(last_compose.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE,
+	      "the commit bits travel in the compose parameters");
+
+	/* A source that is not a media session carries no layer. */
+	reset();
+	set_overlay(1);
+	overlay_main_poll(&vs);
+	check(enqueued == 1U && commit_calls == 0U && last_compose.layer == 0U &&
+	      released_count == 0U,
+	      "a compose without a media session neither commits nor releases");
+}
+
+static void test_compose_retirement(void)
+{
+	uint32_t normal;
+
+	reset();
+	hw_present = 0;
+	set_overlay(1);
+	overlay_main_poll(&vs);
+	/* A direct frame arriving mid-compose does not make the legacy job
+	 * a media compose. The completion cannot retire a layer snapshot. */
+	check(overlay_video_frame_ready(7U) == 1, "direct frame accepted");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 0U, "legacy completion leaves the layer alone");
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == 2U && released_count == 1U,
+	      "the direct compose queues after legacy retirement");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 1U && retired_session == 7U && retired_ok,
+	      "direct completion retires the layer successfully");
+
+	reset();
+	set_overlay(1);
+	check(overlay_video_frame_ready(9U) == 1, "direct frame accepted");
+	overlay_main_poll(&vs);
+	check(enqueued == 1U && released_count == 1U, "direct compose queued");
+	stop_overlay();
+	check(retired_count == 0U, "closing cannot retire a running compose");
+	complete_compose(SDK_STATUS_BAD_REQUEST);
+	check(retired_count == 1U && retired_session == 9U && !retired_ok,
+	      "the discarded direct compose retires its layer on failure");
+	normal = (uint32_t)(uintptr_t)vs.framebuffer + vs.framebuffer_pan_offset;
+	check(overlay_present_bufpos(&vs) == normal,
+	      "the closed overlay leaves normal scanout selected");
+
+	set_overlay(1);
+	overlay_main_poll(&vs);
+	check(enqueued == 2U, "reopening starts a new legacy compose");
+	complete_compose(SDK_STATUS_OK);
+	check(retired_count == 1U,
+	      "the new legacy compose cannot inherit the old direct owner");
+}
+
+static void test_drop_refresh_without_source(void)
+{
+	reset();
+	hw_present = 0;
+	set_overlay(1);
+	check(overlay_video_frame_ready(7U) == 1, "refresh accepted");
+	/* The session revalidates the held source at commit, after waiting
+	 * for the capture to retire. Here the source was lost. */
+	commit_bits = -1;
+	overlay_main_poll(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == 0U && commit_calls == 1U && released_count == 0U &&
+	      dropped_count == 1U,
+	      "a refresh that lost its source is dropped without enqueue");
+}
+
+/* 0xfe: the unit lands at its raster position in the plain pack. */
+static void test_layer_plain_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U, 0U);
+	present_frame(31U);
+	check(last_compose.variant == 0xfeU, "plain pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check_unit_rect(32U, 16U, UNIT_W, UNIT_H, 90U,
+	                "the unit is drawn at its rows and columns in 0xfe");
+	check(st_cb(10U, 40U) == PLANE_CB && st_cr(10U, 40U) == PLANE_CR,
+	      "pixels the unit does not cover keep the picture");
+	check(shown_calls == 1U &&
+	      shown_flags == SDK_MEDIA_LAYER_SHOWN_UNIT &&
+	      shown_pts == UINT64_C(0xffffffffffffffff),
+	      "the compose reports the unit, with no known start");
+
+	/* The unit's raw start is reported when the snapshot has it. */
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_UNIT_START);
+	mock_snap.unit_start = 123456U;
+	check(run_last_compose() == 0U && shown_pts == 123456U,
+	      "the compose reports the unit's start");
+
+	/* A session whose snapshot is not valid gets no layer work. */
+	shown_calls = 0U;
+	mock_snap.flags = 0U;
+	check(run_last_compose() == 0U && shown_calls == 0U &&
+	      st_y(32U, 16U) == 90U && st_y(40U, 20U) == 90U,
+	      "without a layer the compose only packs");
+	hw_present = 0;
+}
+
+/* 0xfd: the half-size pack takes the unit at half position and size. */
+static void test_layer_half_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(1920U, 1080U, 3840U, 0, 0, 1920U, 1080U);
+	make_frame(1920U, 1080U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(1920U, 1080U, 64U, 32U, 1920U, 1080U, 0U);
+	present_frame(32U);
+	check(last_compose.variant == 0xfdU && last_compose.scr_h == 540U,
+	      "half-size pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check_unit_rect(32U, 16U, UNIT_W / 2U, UNIT_H / 2U, 90U,
+	                "the unit is drawn at half position and size in 0xfd");
+	check(shown_flags == SDK_MEDIA_LAYER_SHOWN_UNIT, "the unit is reported");
+	hw_present = 0;
+}
+
+/* 0xfc: the blend runs on the packed rows, so the unit's rows keep their
+ * colour while the picture around them is the deinterlaced average. */
+static void test_layer_deinterlace_pack(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 1024U, 576U);
+	make_frame(720U, 576U, 1, SDK_VIDEO_PICTURE_FLAG_TFF);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U, 0U);
+	present_frame(33U);
+	check(last_compose.variant == 0xfcU, "deinterlace pack variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check_unit_rect(32U, 16U, UNIT_W, UNIT_H, 50U,
+	                "the unit rows are not averaged by the deinterlace pack");
+	hw_present = 0;
+}
+
+/* 0xff: the software compositor cannot draw the layer. */
+static void test_layer_software_compositor(void)
+{
+	reset();
+	hw_present = 0;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U, 0U);
+	present_frame(34U);
+	check(last_compose.variant == 0xffU, "software compositor variant");
+	check(run_last_compose() == 0U, "the compose runs");
+	check(st_y(32U, 16U) == 0x5aU && st_y(40U, 20U) == 0x5aU,
+	      "the software compositor leaves its staging rows to itself");
+	check(shown_calls == 1U && shown_flags == SDK_MEDIA_LAYER_SHOWN_NOT_DRAWN,
+	      "a selected unit is reported as not drawn");
+
+	/* Nothing selected: nothing to report as missing. */
+	mock_snap.flags = SDK_MEDIA_LAYER_SNAP_VALID;
+	shown_calls = 0U;
+	check(run_last_compose() == 0U && shown_calls == 1U && shown_flags == 0U,
+	      "with nothing selected the software compositor reports no drawing");
+
+	/* It still captures the picture for a later REFRESH. */
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	memset(held_blk, 0xee, mock_snap.held_bytes);
+	last_compose.layer = SDK_MEDIA_LAYER_SNAP_CAPTURE;
+	check(run_last_compose() == 0U &&
+	      memcmp(held_blk, plane_mem, mock_snap.held_bytes) == 0,
+	      "the software compositor path captures the decoder picture");
+
+	/* A capture without a source must fail rather than retire as captured. */
+	mock_direct_frame_valid = 0;
+	shown_calls = 0U;
+	check(run_last_compose() == SDK_STATUS_BAD_REQUEST && shown_calls == 0U,
+	      "the software compositor rejects a capture without a frame");
+
+	mock_snap.flags = 0U;
+	last_compose.layer = 0U;
+	check(run_last_compose() == SDK_STATUS_OK,
+	      "without a layer a missing decoder frame still copies the screen");
+
+	/* A recompose running after CLOSE cannot read a different session's
+	 * held copy, even when the singleton snapshot has a held source. */
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	mock_closed_session = last_compose.src_addr;
+	last_compose.layer = SDK_MEDIA_LAYER_SNAP_HELD_SOURCE;
+	check(run_last_compose() == SDK_STATUS_BAD_REQUEST && shown_calls == 0U,
+	      "a closed session cannot run a held-source recompose");
+}
+
+/* Capture copies the unblended picture; a window move recomposes the layer
+ * without capturing again. */
+static void test_layer_capture_and_recompose(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_CAPTURE);
+	commit_bits = SDK_MEDIA_LAYER_SNAP_CAPTURE;
+	memset(held_blk, 0xee, mock_snap.held_bytes);
+	present_frame(35U);
+	check(last_compose.layer == SDK_MEDIA_LAYER_SNAP_CAPTURE,
+	      "the capture flag reaches core 1");
+	check(run_last_compose() == 0U, "the compose runs");
+	check(memcmp(held_blk, plane_mem, mock_snap.held_bytes) == 0,
+	      "the held block holds the decoder planes, tightly packed");
+	check(st_y(32U, 16U) == 200U && held_blk[16U * 720U + 32U] == 90U,
+	      "the capture is taken before the layer is blended");
+
+	/* A window move: the session commits a fresh snapshot without capture. */
+	commit_bits = 0U;
+	mock_snap.flags &= ~SDK_MEDIA_LAYER_SNAP_CAPTURE;
+	memset(held_blk, 0xee, mock_snap.held_bytes);
+	set_overlay_rect(720U, 576U, 1440U, 8, 8, 720U, 576U);
+	commit_calls = 0U;
+	overlay_main_poll(&vs);
+	check(commit_calls == 1U && last_compose.layer == 0U,
+	      "a window move commits again, with no capture");
+	check(run_last_compose() == 0U, "the recompose runs");
+	check_unit_rect(32U, 16U, UNIT_W, UNIT_H, 90U,
+	                "the recompose still draws the unit");
+	check(held_blk[0] == 0xeeU && held_blk[5000] == 0xeeU,
+	      "the recompose does not capture again");
+	hw_present = 0;
+}
+
+/* REFRESH of a held still with a highlight: the compose packs the held copy,
+ * not the decoder's frame, and recolours the highlight rectangle. */
+static void test_layer_held_source(void)
+{
+	unsigned x;
+	uint32_t bytes;
+
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 1024U, 576U);
+	/* The decoder has moved on to an interlaced film picture. */
+	make_frame(720U, 576U, 1, SDK_VIDEO_PICTURE_FLAG_TFF);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U,
+	           SDK_MEDIA_LAYER_SNAP_HELD_SOURCE |
+	           SDK_MEDIA_LAYER_SNAP_HIGHLIGHT);
+	mock_snap.highlight.x0 = 32U;
+	mock_snap.highlight.x1 = 39U;
+	mock_snap.highlight.y0 = 16U;
+	mock_snap.highlight.y1 = 23U;
+	mock_snap.highlight.colcon = (0x0020UL << 16) | 0xFFF0UL;
+	bytes = mock_snap.held_bytes;
+	memset(held_blk, 60U, 720U * 576U);
+	memset(held_blk + 720U * 576U, 100U, bytes - 720U * 576U);
+	memset(held_blk + 720U * 576U + 360U * 288U, 150U, 360U * 288U);
+	commit_bits = SDK_MEDIA_LAYER_SNAP_HELD_SOURCE;
+	present_frame(36U);
+	check(last_compose.layer == SDK_MEDIA_LAYER_SNAP_HELD_SOURCE &&
+	      last_compose.variant == 0xfeU,
+	      "a held source packs plain, whatever the decoder frame says");
+	check(run_last_compose() == 0U, "the compose runs");
+	check(st_y(5U, 5U) == 60U && st_cb(4U, 5U) == 100U &&
+	      st_cr(4U, 5U) == 150U,
+	      "the picture is built from the held block");
+	for (x = 32U; x < 40U; x++)
+		check(st_y(x, 18U) == 50U &&
+		      ((x & 1U) != 0U || (st_cb(x, 18U) == 200U &&
+		                          st_cr(x, 18U) == 60U)),
+		      "the highlight recolours its rectangle");
+	for (x = 40U; x < 48U; x++)
+		check(st_y(x, 18U) == 200U, "the unit keeps its colours elsewhere");
+	check(shown_flags == (SDK_MEDIA_LAYER_SHOWN_UNIT |
+	                      SDK_MEDIA_LAYER_SHOWN_HIGHLIGHT),
+	      "the unit and the highlight are reported");
+	hw_present = 0;
+}
+
+/* A unit state is decoded once per serial; a new serial decodes again. */
+static void test_layer_decode_cache(void)
+{
+	reset();
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	make_layer(720U, 576U, 32U, 16U, 720U, 576U, 0U);
+	present_frame(37U);
+	check(run_last_compose() == 0U && st_y(33U, 17U) == 200U,
+	      "the first compose decodes and draws");
+
+	/* Damage the unit behind the cache: the same serial still draws. */
+	memset(unit_blk + 4, 0x11, 8U);
+	check(run_last_compose() == 0U && st_y(33U, 17U) == 200U &&
+	      shown_flags == SDK_MEDIA_LAYER_SHOWN_UNIT,
+	      "the same unit and state are not decoded again");
+
+	/* The same bytes under a new serial are decoded: now bad data. */
+	mock_snap.unit_serial++;
+	check(run_last_compose() == 0U && st_y(33U, 17U) == 90U &&
+	      shown_flags == 0U,
+	      "a new serial decodes again, and bad data draws nothing");
+	hw_present = 0;
+}
+
 static void reset(void)
 {
 	memset(&vs, 0, sizeof(vs));
@@ -503,8 +1150,18 @@ static void reset(void)
 	/* The reset hides the overlay until the driver enables it again. */
 	vs.card_feature_enabled[CARD_FEATURE_VIDEO_OVERLAY] = 1U;
 	released_count = 0U;
+	dropped_count = 0U;
+	retired_count = 0U;
+	mock_closed_session = 0U;
+	retired_ok = 0;
+	commit_calls = 0U;
+	commit_bits = 0U;
+	shown_calls = 0U;
+	enqueue_ok = 1;
 	enqueued = 0U;
 	memset(&last_compose, 0, sizeof(last_compose));
+	memset(&mock_snap, 0, sizeof(mock_snap));
+	mock_direct_frame_valid = 0;
 }
 
 int main(void)
@@ -523,16 +1180,18 @@ int main(void)
 	set_overlay(1);
 	check(overlay_video_frame_ready(7U) == 1, "frame accepted");
 	stop_overlay();
-	check(enqueued == 0U && released_count == 1U && released[0] == 7U,
-	      "closing the overlay releases the pending frame");
+	check(enqueued == 0U && dropped_count == 1U && released_count == 0U &&
+	      commit_calls == 0U,
+	      "closing the overlay drops the pending frame without a compose");
 
 	/* The window is hidden (fullscreen toggle) before the poll. */
 	reset();
 	set_overlay(1);
 	check(overlay_video_frame_ready(9U) == 1, "frame accepted");
 	set_overlay(0);
-	check(enqueued == 0U && released_count == 1U && released[0] == 9U,
-	      "hiding the overlay releases the pending frame");
+	check(enqueued == 0U && dropped_count == 1U && released_count == 0U &&
+	      commit_calls == 0U,
+	      "hiding the overlay drops the pending frame without a compose");
 	overlay_main_poll(&vs);
 	check(enqueued == 0U, "a hidden overlay composes nothing");
 	check(overlay_video_frame_ready(9U) == 0,
@@ -551,6 +1210,16 @@ int main(void)
 	test_large_frames_scan_half_size();
 	test_interlace_blend_variant();
 	test_downscaled_window_stays_composited();
+	test_commit_order();
+	test_compose_retirement();
+	test_drop_refresh_without_source();
+	test_layer_plain_pack();
+	test_layer_half_pack();
+	test_layer_deinterlace_pack();
+	test_layer_software_compositor();
+	test_layer_capture_and_recompose();
+	test_layer_held_source();
+	test_layer_decode_cache();
 
 	if (failures) {
 		fprintf(stderr, "overlay_present_test: %d failure(s)\n", failures);

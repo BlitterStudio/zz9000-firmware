@@ -16,6 +16,7 @@
 #include "zz9k/surface.h"
 #include "zz9k/image_geometry.h"
 #include "zz9k/media_output.h"
+#include "zz9k/media_subpicture.h"
 #include "zz9k/image.h"
 #include "zz9k/audio.h"
 #include "zz9k/voice.h"

@@ -275,6 +275,8 @@ enum ZZ9KOpcode {
   ZZ9K_OP_MEDIA_SESSION_AUDIO_UNBIND = ZZ9K_SERVICE_VIDEO + 0x0c,
   ZZ9K_OP_MEDIA_SESSION_CLOSE = ZZ9K_SERVICE_VIDEO + 0x0d,
   ZZ9K_OP_MEDIA_SESSION_OUTPUT_CONFIG = ZZ9K_SERVICE_VIDEO + 0x0e,
+  ZZ9K_OP_MEDIA_SESSION_SUBPICTURE = ZZ9K_SERVICE_VIDEO + 0x0f,
+  ZZ9K_OP_MEDIA_SESSION_REFRESH = ZZ9K_SERVICE_VIDEO + 0x10,
 
   ZZ9K_OP_APP_QUERY = ZZ9K_SERVICE_APP + 0x00,
   ZZ9K_OP_APP_CLAIM = ZZ9K_SERVICE_APP + 0x01,
@@ -1687,6 +1689,16 @@ typedef struct ZZ9KMediaSessionOutputPayload {
   uint8_t reserved[4];
 } ZZ9KMediaSessionOutputPayload;
 
+/* ZZ9K_OP_MEDIA_SESSION_SUBPICTURE. command selects what the ten argument
+ * words mean (ZZ9KMediaSubpictureCommand); the layout of each command is
+ * documented at ZZ9KMediaSubpictureConfigDesc and the descriptors after it.
+ * Unused words are zero. A 64-bit PTS takes two words, hi then lo. */
+typedef struct ZZ9KMediaSessionSubpicturePayload {
+  uint8_t session[4];
+  uint8_t command[4];
+  uint8_t arg[10][4];
+} ZZ9KMediaSessionSubpicturePayload;
+
 typedef struct ZZ9KMediaSessionMainResultPayload {
   uint8_t session[4];
   uint8_t state[4];
@@ -2023,6 +2035,9 @@ typedef char ZZ9KMediaSessionStatusResultPayload_must_be_48_bytes[
 ];
 typedef char ZZ9KMediaSessionOutputPayload_must_be_48_bytes[
   (sizeof(ZZ9KMediaSessionOutputPayload) == 48U) ? 1 : -1
+];
+typedef char ZZ9KMediaSessionSubpicturePayload_must_be_48_bytes[
+  (sizeof(ZZ9KMediaSessionSubpicturePayload) == 48U) ? 1 : -1
 ];
 typedef char ZZ9KCryptoHashPayload_must_be_48_bytes[
   (sizeof(ZZ9KCryptoHashPayload) == 48U) ? 1 : -1
@@ -2660,6 +2675,76 @@ typedef struct ZZ9KMediaSessionOutputDesc {
   uint32_t palette_offset;
 } ZZ9KMediaSessionOutputDesc;
 
+/* Subpicture layer commands. A PTS is raw 33-bit stream time in a uint64_t:
+ * a value up to ZZ9K_MEDIA_SUBPICTURE_PTS_MASK, or
+ * ZZ9K_MEDIA_SUBPICTURE_PTS_ALL_ONES. On the wire a PTS is a hi word (bit 0
+ * is PTS bit 32, the rest zero) followed by a lo word. The all-ones value
+ * means "from the next picture presented" for a start and "until replaced"
+ * for an end.
+ *
+ * CONFIG (arg0..3): source, stream_id, flags, raster as (width << 16) |
+ * height. raster_width and raster_height are both 0 for "the coded size of
+ * the video". stream_id is carried for the STREAM source and ignored for
+ * HOST. */
+typedef struct ZZ9KMediaSubpictureConfigDesc {
+  uint32_t session;
+  uint32_t source;
+  uint32_t stream_id;
+  uint32_t flags;
+  uint32_t raster_width;
+  uint32_t raster_height;
+} ZZ9KMediaSubpictureConfigDesc;
+
+/* CLUT (arg0..3): buffer_handle, buffer_offset (a multiple of 4), start PTS.
+ * The buffer holds 16 big-endian 0x00YYCrCb words; the card copies them
+ * during the call. */
+typedef struct ZZ9KMediaSubpictureClutDesc {
+  uint32_t session;
+  uint32_t buffer_handle;
+  uint32_t buffer_offset;
+  uint64_t start_pts;
+} ZZ9KMediaSubpictureClutDesc;
+
+/* HIGHLIGHT (arg0..7): (x_start << 16) | x_end, (y_start << 16) | y_end,
+ * colcon, start PTS, end PTS, flags. The rectangle is in the raster named
+ * by CONFIG and the edges are inclusive. */
+typedef struct ZZ9KMediaSubpictureHighlightDesc {
+  uint32_t session;
+  uint32_t x_start;
+  uint32_t x_end;
+  uint32_t y_start;
+  uint32_t y_end;
+  uint32_t colcon;
+  uint64_t start_pts;
+  uint64_t end_pts;
+  uint32_t flags;
+} ZZ9KMediaSubpictureHighlightDesc;
+
+/* UNIT (arg0..9): buffer_handle, buffer_offset, length of this fragment,
+ * format, PTS, INDEX8 (x << 16) | y, INDEX8 (width << 16) | height,
+ * unit_offset, flags. buffer_handle and buffer_offset name this fragment's
+ * bytes; unit_offset is where they sit inside the whole unit, and the unit is
+ * queued when its last byte arrives. A fragment carries at most
+ * ZZ9K_MEDIA_SUBPICTURE_FRAGMENT_MAX bytes. A DVD_SPU unit is a whole SPU
+ * unit of at most ZZ9K_MEDIA_SUBPICTURE_SPU_MAX bytes. An INDEX8 unit is
+ * width x height bytes of packed rows followed by 1024 bytes of palette
+ * (256 words of 0xAARRGGBB). x, y, width and height are used and sent only
+ * for INDEX8. */
+typedef struct ZZ9KMediaSubpictureUnitDesc {
+  uint32_t session;
+  uint32_t buffer_handle;
+  uint32_t buffer_offset;
+  uint32_t length;
+  uint32_t format;
+  uint64_t pts;
+  uint32_t x;
+  uint32_t y;
+  uint32_t width;
+  uint32_t height;
+  uint32_t unit_offset;
+  uint32_t flags;
+} ZZ9KMediaSubpictureUnitDesc;
+
 typedef struct ZZ9KMediaSessionMainResult {
   uint32_t session;
   uint32_t state;
@@ -3032,6 +3117,12 @@ enum ZZ9KVideoOutputFormat {
  * service flags word has no free bit left. */
 #define ZZ9K_VIDEO_OPCODE_COUNT_SHARED_OUTPUT 15U
 
+/* The video service advertises SUBPICTURE and REFRESH through opcode_count
+ * too: 17 or more means ZZ9K_OP_MEDIA_SESSION_SUBPICTURE (0x0b0f) and
+ * ZZ9K_OP_MEDIA_SESSION_REFRESH (0x0b10) exist. Firmware without them
+ * answers both with ZZ9K_STATUS_UNSUPPORTED. */
+#define ZZ9K_VIDEO_OPCODE_COUNT_SUBPICTURE 17U
+
 /* The VIDEO_SESSION_* flag, state and result names below date from the
  * retired video-session ops. ZZPlay still uses them. */
 enum ZZ9KVideoSessionWriteFlags {
@@ -3107,7 +3198,15 @@ enum ZZ9KMediaSessionResultFlags {
    * slot 1 (clear: slot 0). PENDING: it was still being written when the
    * reply was sent; poll ZZ9K_MEDIA_STATUS_OUTPUT for the end. */
   ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_SLOT1 = 1U << 15,
-  ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_PENDING = 1U << 16
+  ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_PENDING = 1U << 16,
+  /* PRESENT and REFRESH replies of a session that sent a subpicture CONFIG:
+   * a unit or highlight is selected for that picture and the output can draw
+   * it. */
+  ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_SHOWN = 1U << 17,
+  /* DECODE replies of a session that sent a subpicture CONFIG: the raw PTS
+   * of the decoded picture does not follow on from the previous picture's.
+   * Send CLEAR and the new segment's commands before presenting it. */
+  ZZ9K_MEDIA_SESSION_RESULT_SUBPICTURE_PTS_JUMP = 1U << 18
 };
 
 /* Palette (CLUT) limits for ZZ9K_OP_QUERY_PALETTE. The INDEX8 table has 256
@@ -3165,7 +3264,15 @@ enum ZZ9KMediaStatusPage {
    * newest written picture in microseconds and value[3] is the mask of
    * ZZ9KMediaOutputFlags the firmware accepts. An overlay session answers
    * with everything zero. Firmware without the page answers BAD_REQUEST. */
-  ZZ9K_MEDIA_STATUS_OUTPUT = 6U
+  ZZ9K_MEDIA_STATUS_OUTPUT = 6U,
+  /* Subpicture layer state. flags are ZZ9KMediaSubpictureStatusFlags.
+   * value[0] = (units received << 32) | units shown. value[1] is the raw PTS
+   * of the unit on the last picture, or ZZ9K_MEDIA_SUBPICTURE_PTS_ALL_ONES.
+   * value[2] = (layer microseconds << 32) | units dropped, where layer
+   * microseconds is the capture plus blend time of the last picture.
+   * value[3] is the mask of ZZ9KMediaSubpictureSupport bits this firmware
+   * accepts. Firmware without the page answers BAD_REQUEST. */
+  ZZ9K_MEDIA_STATUS_SUBPICTURE = 7U
 };
 
 /* ZZ9K_MEDIA_STATUS_OUTPUT `flags` bits. PENDING is set between a PRESENT
@@ -3206,6 +3313,93 @@ enum ZZ9KMediaOutputLimits {
   ZZ9K_MEDIA_OUTPUT_MAX_WIDTH = 1920,
   ZZ9K_MEDIA_OUTPUT_MAX_HEIGHT = 1088,
   ZZ9K_MEDIA_OUTPUT_PALETTE_BYTES = 1024
+};
+
+/* ZZ9K_OP_MEDIA_SESSION_SUBPICTURE commands. */
+enum ZZ9KMediaSubpictureCommand {
+  ZZ9K_MEDIA_SUBPICTURE_CMD_CONFIG = 1U,
+  ZZ9K_MEDIA_SUBPICTURE_CMD_CLUT = 2U,
+  ZZ9K_MEDIA_SUBPICTURE_CMD_HIGHLIGHT = 3U,
+  ZZ9K_MEDIA_SUBPICTURE_CMD_UNIT = 4U,
+  ZZ9K_MEDIA_SUBPICTURE_CMD_CLEAR = 5U
+};
+
+/* CONFIG source. OFF drops all layer state. STREAM is not implemented and
+ * answers ZZ9K_STATUS_UNSUPPORTED. */
+enum ZZ9KMediaSubpictureSource {
+  ZZ9K_MEDIA_SUBPICTURE_SOURCE_OFF = 0U,
+  ZZ9K_MEDIA_SUBPICTURE_SOURCE_STREAM = 1U,
+  ZZ9K_MEDIA_SUBPICTURE_SOURCE_HOST = 2U
+};
+
+/* UNIT format. */
+enum ZZ9KMediaSubpictureFormat {
+  ZZ9K_MEDIA_SUBPICTURE_FORMAT_DVD_SPU = 1U,
+  ZZ9K_MEDIA_SUBPICTURE_FORMAT_INDEX8 = 2U
+};
+
+/* CONFIG flags. FORCED_ONLY shows only DVD_SPU units whose display starts
+ * with a forced start. HOLD_LAST keeps an unblended copy of the last
+ * presented picture for REFRESH. FILTER asks for filtered scaling and is not
+ * implemented: firmware answers ZZ9K_STATUS_UNSUPPORTED. */
+enum ZZ9KMediaSubpictureConfigFlags {
+  ZZ9K_MEDIA_SUBPICTURE_FORCED_ONLY = 1U << 0,
+  ZZ9K_MEDIA_SUBPICTURE_HOLD_LAST = 1U << 1,
+  ZZ9K_MEDIA_SUBPICTURE_FILTER = 1U << 2
+};
+
+/* HIGHLIGHT flags: OFF removes the highlight. */
+enum ZZ9KMediaSubpictureHighlightFlags {
+  ZZ9K_MEDIA_SUBPICTURE_HIGHLIGHT_OFF = 1U << 0
+};
+
+/* UNIT flags: REPLACE drops the queued units before this one is queued. */
+enum ZZ9KMediaSubpictureUnitFlags {
+  ZZ9K_MEDIA_SUBPICTURE_UNIT_REPLACE = 1U << 0
+};
+
+/* Subpicture limits. */
+enum ZZ9KMediaSubpictureLimits {
+  ZZ9K_MEDIA_SUBPICTURE_FRAGMENT_MAX = 65536,
+  ZZ9K_MEDIA_SUBPICTURE_SPU_MAX = 65536,
+  ZZ9K_MEDIA_SUBPICTURE_CLUT_ENTRIES = 16,
+  ZZ9K_MEDIA_SUBPICTURE_INDEX8_PALETTE_BYTES = 1024
+};
+
+/* Subpicture PTS values: ALL_ONES is the "next picture" / "until replaced"
+ * sentinel, MASK keeps the 33 bits of a stream PTS. */
+#define ZZ9K_MEDIA_SUBPICTURE_PTS_ALL_ONES 0xffffffffffffffffULL
+#define ZZ9K_MEDIA_SUBPICTURE_PTS_MASK 0x1ffffffffULL
+
+/* ZZ9K_MEDIA_STATUS_SUBPICTURE `flags` bits. CONFIGURED: a CONFIG with a
+ * source is active. SHOWING: the last picture carried the layer (written by
+ * the core that blends, so it is authoritative where the reply flag is a
+ * prediction). HIGHLIGHT: the last picture carried a highlight. HELD_COPY:
+ * a HOLD_LAST copy exists. NOT_DRAWN: the output cannot draw the layer (the
+ * overlay's software compositor). NOMEM: a held copy or decode cache could
+ * not be allocated.
+ * PTS_UNKNOWN: the card has no raw PTS for the last picture. */
+enum ZZ9KMediaSubpictureStatusFlags {
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_CONFIGURED = 1U << 0,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_SHOWING = 1U << 1,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_HIGHLIGHT = 1U << 2,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_HELD_COPY = 1U << 3,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_NOT_DRAWN = 1U << 4,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_NOMEM = 1U << 5,
+  ZZ9K_MEDIA_SUBPICTURE_STATUS_PTS_UNKNOWN = 1U << 6
+};
+
+/* Bits of ZZ9K_MEDIA_STATUS_SUBPICTURE value[3]: sources in bits 0-1 (STREAM,
+ * HOST), formats in bits 8-9 (DVD_SPU, INDEX8), CONFIG flags in bits 16-18
+ * (FORCED_ONLY, HOLD_LAST, FILTER). */
+enum ZZ9KMediaSubpictureSupport {
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_SOURCE_STREAM = 1U << 0,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_SOURCE_HOST = 1U << 1,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU = 1U << 8,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 = 1U << 9,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY = 1U << 16,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST = 1U << 17,
+  ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FILTER = 1U << 18
 };
 
 enum ZZ9KMediaProfileStage {

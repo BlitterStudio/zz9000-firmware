@@ -485,6 +485,18 @@ target_include_directories(media_output_abi_test
 
 add_test(NAME media_output_abi_test COMMAND media_output_abi_test)
 
+add_executable(media_subpicture_abi_test
+  tests/media_subpicture_abi_test.c
+)
+
+target_include_directories(media_subpicture_abi_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+)
+
+add_test(NAME media_subpicture_abi_test COMMAND media_subpicture_abi_test)
+
 add_executable(mediaout_logic_test
   tests/mediaout_logic_test.c
 )
@@ -497,6 +509,32 @@ target_include_directories(mediaout_logic_test
 )
 
 add_test(NAME mediaout_logic_test COMMAND mediaout_logic_test)
+
+add_executable(subpic_logic_test
+  tests/subpic_logic_test.c
+)
+
+target_include_directories(subpic_logic_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+add_test(NAME subpic_logic_test COMMAND subpic_logic_test)
+
+add_executable(subpic_tool_test
+  tests/subpic_tool_test.c
+)
+
+target_include_directories(subpic_tool_test
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/host/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+add_test(NAME subpic_tool_test COMMAND subpic_tool_test)
 
 add_library(zzplay_core STATIC
   tools/zzplay/zzplay-ahiprefs.c
@@ -1948,6 +1986,17 @@ target_include_directories(zz9k_mediaout
 )
 
 target_link_libraries(zz9k_mediaout PRIVATE zz9k_host)
+
+add_executable(zz9k_subpic
+  tools/zz9k-subpic.c
+)
+
+target_include_directories(zz9k_subpic
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools
+)
+
+target_link_libraries(zz9k_subpic PRIVATE zz9k_host)
 
 add_executable(zz9k_scaletest
   tools/zz9k-scaletest.c

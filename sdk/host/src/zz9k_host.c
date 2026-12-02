@@ -3252,6 +3252,102 @@ int zz9k_media_session_close(ZZ9KContext *ctx, uint32_t session,
       ctx, ZZ9K_OP_MEDIA_SESSION_CLOSE, session, flags, result);
 }
 
+int zz9k_media_session_subpicture_config(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureConfigDesc *desc,
+    ZZ9KMediaSessionMainResult *result)
+{
+  ZZ9KRequest request;
+  int status;
+
+  if (!ctx || !desc || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_request_media_session_subpicture_config(&request, desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  return zz9k_media_session_main_call(
+      ctx, &request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE, result);
+}
+
+int zz9k_media_session_subpicture_clut(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureClutDesc *desc,
+    ZZ9KMediaSessionMainResult *result)
+{
+  ZZ9KRequest request;
+  int status;
+
+  if (!ctx || !desc || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_request_media_session_subpicture_clut(&request, desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  return zz9k_media_session_main_call(
+      ctx, &request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE, result);
+}
+
+int zz9k_media_session_subpicture_highlight(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureHighlightDesc *desc,
+    ZZ9KMediaSessionMainResult *result)
+{
+  ZZ9KRequest request;
+  int status;
+
+  if (!ctx || !desc || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_request_media_session_subpicture_highlight(&request, desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  return zz9k_media_session_main_call(
+      ctx, &request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE, result);
+}
+
+int zz9k_media_session_subpicture_unit(
+    ZZ9KContext *ctx, const ZZ9KMediaSubpictureUnitDesc *desc,
+    ZZ9KMediaSessionMainResult *result)
+{
+  ZZ9KRequest request;
+  int status;
+
+  if (!ctx || !desc || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_request_media_session_subpicture_unit(&request, desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  return zz9k_media_session_main_call(
+      ctx, &request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE, result);
+}
+
+int zz9k_media_session_subpicture_clear(
+    ZZ9KContext *ctx, uint32_t session, ZZ9KMediaSessionMainResult *result)
+{
+  ZZ9KRequest request;
+  int status;
+
+  if (!ctx || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+  status = zz9k_request_media_session_subpicture_clear(&request, session);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  return zz9k_media_session_main_call(
+      ctx, &request, ZZ9K_OP_MEDIA_SESSION_SUBPICTURE, result);
+}
+
+int zz9k_media_session_refresh(ZZ9KContext *ctx, uint32_t session,
+                               ZZ9KMediaSessionMainResult *result)
+{
+  return zz9k_media_session_simple_main(
+      ctx, ZZ9K_OP_MEDIA_SESSION_REFRESH, session, 0U, result);
+}
+
 int zz9k_media_session_status(ZZ9KContext *ctx, uint32_t session,
                               uint32_t page, uint32_t flags,
                               ZZ9KMediaSessionStatusResult *result)
