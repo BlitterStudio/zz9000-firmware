@@ -6483,6 +6483,86 @@ out:
   return rc;
 }
 
+/*
+ * A member's local header is read only when that member is tested or
+ * extracted. A listing reads the central directory alone, and a bad local
+ * header fails its own member after the members before it are written.
+ */
+static int test_zip_file_reads_local_headers_per_member(void)
+{
+  const char *path = "archive_tool_zip_lazy.tmp";
+  const char *out_dir = "archive_tool_zip_lazy_out";
+  const char *first_path = "archive_tool_zip_lazy_out/a.txt";
+  const char *second_path = "archive_tool_zip_lazy_out/b.txt";
+  uint8_t zip[512];
+  uint8_t actual[8];
+  ZZ9KServiceInfo service;
+  ZZ9KContext *ctx = 0;
+  uint32_t first_offset;
+  uint32_t second_offset;
+  uint32_t cd_offset;
+  uint32_t pos = 0U;
+  FILE *file = 0;
+  int attempted = 0;
+  int codec_ready = 0;
+  int rc = 0;
+
+  pos = append_zip_store_local(zip, pos, "a.txt", "hello", 0x3610a686UL,
+                               &first_offset);
+  pos = append_zip_store_local(zip, pos, "b.txt", "hello", 0x3610a686UL,
+                               &second_offset);
+  cd_offset = pos;
+  pos = append_zip_store_central(zip, pos, "a.txt", "hello", 0x3610a686UL,
+                                 0U, first_offset);
+  pos = append_zip_store_central(zip, pos, "b.txt", "hello", 0x3610a686UL,
+                                 0U, second_offset);
+  pos = append_zip_eocd(zip, pos, 2U, cd_offset, pos - cd_offset);
+  zip[second_offset + 30U] = 'j'; /* local name "j.txt", central "b.txt" */
+
+  memset(&service, 0, sizeof(service));
+  remove(first_path);
+  remove(second_path);
+  remove(out_dir);
+  remove(path);
+  if (!write_test_file(path, zip, pos)) return 1;
+
+  if (!zz9k_archive_handle_zip_file(&ctx, &service, &codec_ready, path, pos,
+                                    "l", out_dir, &attempted) ||
+      !attempted) {
+    rc = 2;
+    goto out;
+  }
+  attempted = 0;
+  if (zz9k_archive_handle_zip_file(&ctx, &service, &codec_ready, path, pos,
+                                   "x", out_dir, &attempted) ||
+      !attempted) {
+    rc = 3; /* the bad member must fail the run */
+    goto out;
+  }
+  file = fopen(first_path, "rb");
+  if (!file) {
+    rc = 4; /* the member before it is extracted */
+    goto out;
+  }
+  if (fread(actual, 1U, 5U, file) != 5U || memcmp(actual, "hello", 5U) != 0) {
+    rc = 5;
+    goto out;
+  }
+  fclose(file);
+  file = fopen(second_path, "rb");
+  if (file) {
+    rc = 6; /* nothing is written for the bad member */
+  }
+
+out:
+  if (file) fclose(file);
+  remove(first_path);
+  remove(second_path);
+  remove(out_dir);
+  remove(path);
+  return rc;
+}
+
 static int test_zip_list_file_allows_trailing_central_data(void)
 {
   const char *path = "archive_tool_zip_file_trailing.tmp";
@@ -8535,6 +8615,11 @@ int main(void)
   if (rc) {
     printf("test_zip_file_store_extract_verifies_inline failed: %d\n", rc);
     return 550 + rc;
+  }
+  rc = test_zip_file_reads_local_headers_per_member();
+  if (rc) {
+    printf("test_zip_file_reads_local_headers_per_member failed: %d\n", rc);
+    return 660 + rc;
   }
   rc = test_zip_list_file_allows_trailing_central_data();
   if (rc) {

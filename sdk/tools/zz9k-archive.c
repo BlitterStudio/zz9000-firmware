@@ -254,6 +254,10 @@ typedef struct ZZ9KArchiveEntry {
   uint32_t flags;
   uint32_t crc32;
   uint32_t data_offset;
+  /* ZIP only: where the member's local header and its central-directory
+     record start. data_offset is set once the local header has been read. */
+  uint32_t zip_local_offset;
+  uint32_t zip_central_offset;
   uint32_t decoded_offset;
   uint32_t compressed_size;
   uint32_t uncompressed_size;
@@ -3892,7 +3896,7 @@ static int zz9k_archive_zip_list(const uint8_t *data, uint32_t length,
 }
 
 static int zz9k_archive_zip_data_offset_from_file_checked(
-    const char *path,
+    FILE *file,
     uint32_t archive_length,
     uint32_t local_offset,
     const uint8_t *expected_name,
@@ -3906,7 +3910,6 @@ static int zz9k_archive_zip_data_offset_from_file_checked(
 {
   uint8_t local[30];
   uint8_t *name_extra = 0;
-  FILE *file;
   uint32_t name_len;
   uint32_t extra_len;
   uint32_t name_extra_len;
@@ -3917,23 +3920,16 @@ static int zz9k_archive_zip_data_offset_from_file_checked(
   uint32_t local_uncompressed_size;
   int ok = 0;
 
-  if (!path || !data_offset ||
+  if (!file || !data_offset ||
       local_offset > archive_length ||
       archive_length - local_offset < sizeof(local) ||
       local_offset > 0x7fffffffUL) {
     return 0;
   }
-  file = fopen(path, "rb");
-  if (!file) {
-    printf("open failed: %s\n", path);
-    return 0;
-  }
   if (fseek(file, (long)local_offset, SEEK_SET) != 0 ||
       fread(local, 1U, sizeof(local), file) != sizeof(local)) {
-    fclose(file);
     return 0;
   }
-  fclose(file);
 
   if (zz9k_archive_get_le32(local) != 0x04034b50UL) {
     return 0;
@@ -3959,8 +3955,13 @@ static int zz9k_archive_zip_data_offset_from_file_checked(
     return 0;
   }
   name_extra_len = name_len + extra_len;
-  if (!zz9k_archive_read_file_range(
-          path, local_offset + 30U, name_extra_len, &name_extra)) {
+  name_extra = (uint8_t *)malloc((size_t)name_extra_len);
+  if (!name_extra) {
+    return 0;
+  }
+  /* The name and extra field follow the fixed header just read. */
+  if (fread(name_extra, 1U, name_extra_len, file) != name_extra_len) {
+    free(name_extra);
     return 0;
   }
   ok = memcmp(name_extra, expected_name, name_len) == 0;
@@ -4082,8 +4083,12 @@ out:
   return ok;
 }
 
+/* Parses the central directory only. Each entry records where its local
+   header starts; zz9k_archive_zip_resolve_entry reads that header (and sets
+   data_offset) when the member is tested or extracted, so a listing reads
+   nothing past the central directory and extraction starts on the first
+   member without a pass over every local header first. */
 static int zz9k_archive_zip_list_from_directory(
-    const char *path,
     const uint8_t *directory,
     uint32_t directory_length,
     uint32_t archive_length,
@@ -4096,7 +4101,7 @@ static int zz9k_archive_zip_list_from_directory(
   uint32_t count = 0U;
   uint32_t i;
 
-  if (!path || !entries || !entry_count ||
+  if (!entries || !entry_count ||
       (expected_entries != 0U && !directory)) {
     return 0;
   }
@@ -4115,7 +4120,6 @@ static int zz9k_archive_zip_list_from_directory(
     uint32_t comment_len;
     uint32_t local_offset;
     uint32_t external_attrs;
-    uint32_t data_offset;
     uint32_t record_length;
     ZZ9KArchiveEntry candidate;
     ZZ9KArchiveEntry *entry;
@@ -4143,16 +4147,9 @@ static int zz9k_archive_zip_list_from_directory(
             &compressed_size, &uncompressed_size, &local_offset)) {
       return 0;
     }
-    if (!zz9k_archive_zip_data_offset_from_file_checked(
-            path, archive_length, local_offset, directory + pos + 46U,
-            name_len, flags, method,
-            zz9k_archive_get_le32(directory + pos + 16U),
-            compressed_size, uncompressed_size, &data_offset)) {
-      return 0;
-    }
-    if (compressed_size > archive_length ||
-        data_offset > archive_length ||
-        compressed_size > archive_length - data_offset) {
+    if (local_offset > archive_length ||
+        archive_length - local_offset < 30U ||
+        compressed_size > archive_length) {
       return 0;
     }
 
@@ -4165,7 +4162,8 @@ static int zz9k_archive_zip_list_from_directory(
     candidate.method = method;
     candidate.flags = flags | ZZ9K_ARCHIVE_ENTRY_FLAG_CRC32;
     candidate.crc32 = zz9k_archive_get_le32(directory + pos + 16U);
-    candidate.data_offset = data_offset;
+    candidate.zip_local_offset = local_offset;
+    candidate.zip_central_offset = pos;
     candidate.compressed_size = compressed_size;
     candidate.uncompressed_size = uncompressed_size;
     candidate.is_dir =
@@ -4199,6 +4197,44 @@ static int zz9k_archive_zip_list_from_directory(
   return 1;
 }
 
+/* Reads one member's local header through the already open archive and
+   sets entry->data_offset. The local header must agree with the
+   central-directory record on name, flags and method, and on CRC and sizes
+   unless a data descriptor follows the data. */
+static int zz9k_archive_zip_resolve_entry(FILE *file,
+                                          const uint8_t *directory,
+                                          uint32_t directory_length,
+                                          uint32_t archive_length,
+                                          ZZ9KArchiveEntry *entry)
+{
+  const uint8_t *record;
+  uint32_t name_len;
+  uint32_t data_offset;
+
+  if (!file || !directory || !entry ||
+      entry->zip_central_offset > directory_length ||
+      directory_length - entry->zip_central_offset < 46U) {
+    return 0;
+  }
+  record = directory + entry->zip_central_offset;
+  name_len = zz9k_archive_get_le16(record + 28U);
+  if (name_len > directory_length - entry->zip_central_offset - 46U) {
+    return 0;
+  }
+  if (!zz9k_archive_zip_data_offset_from_file_checked(
+          file, archive_length, entry->zip_local_offset, record + 46U,
+          name_len, entry->flags & 0xffffU, entry->method, entry->crc32,
+          entry->compressed_size, entry->uncompressed_size, &data_offset) ||
+      data_offset > archive_length ||
+      entry->compressed_size > archive_length - data_offset) {
+    return 0;
+  }
+  entry->data_offset = data_offset;
+  return 1;
+}
+
+/* Lists a ZIP with every data offset resolved: reads each local header
+   through one open handle. */
 static int zz9k_archive_zip_list_file(const char *path,
                                       uint32_t archive_length,
                                       ZZ9KArchiveEntry *entries,
@@ -4208,6 +4244,8 @@ static int zz9k_archive_zip_list_file(const char *path,
   uint8_t *directory = 0;
   uint32_t directory_length = 0U;
   uint32_t count = 0U;
+  uint32_t i;
+  FILE *file;
   int ok;
 
   if (!entry_count) {
@@ -4218,8 +4256,22 @@ static int zz9k_archive_zip_list_file(const char *path,
     return 0;
   }
   ok = zz9k_archive_zip_list_from_directory(
-      path, directory, directory_length, archive_length,
+      directory, directory_length, archive_length,
       entries, entry_capacity, count, entry_count);
+  if (ok && *entry_count > 0U) {
+    file = fopen(path, "rb");
+    if (!file) {
+      printf("open failed: %s\n", path);
+      ok = 0;
+    }
+    for (i = 0U; ok && i < *entry_count; i++) {
+      ok = zz9k_archive_zip_resolve_entry(file, directory, directory_length,
+                                          archive_length, &entries[i]);
+    }
+    if (file) {
+      fclose(file);
+    }
+  }
   free(directory);
   return ok;
 }
@@ -7968,6 +8020,7 @@ static int zz9k_archive_handle_zip_file(ZZ9KContext **ctx,
                                         int *attempted)
 {
   uint8_t *directory = 0;
+  FILE *archive = 0;
   ZZ9KArchiveEntry *entries = 0;
   uint32_t directory_length = 0U;
   uint32_t count = 0U;
@@ -7995,7 +8048,7 @@ static int zz9k_archive_handle_zip_file(ZZ9KContext **ctx,
     goto out;
   }
   if (!zz9k_archive_zip_list_from_directory(
-          archive_path, directory, directory_length, archive_length,
+          directory, directory_length, archive_length,
           entries, count, count, &count)) {
     goto out;
   }
@@ -8041,6 +8094,12 @@ static int zz9k_archive_handle_zip_file(ZZ9KContext **ctx,
   }
 
   *attempted = 1;
+  archive = fopen(archive_path, "rb");
+  if (!archive) {
+    printf("open failed: %s\n", archive_path);
+    ok = 0;
+    goto out;
+  }
   for (i = 0U; i < count; i++) {
     ZZ9KArchiveEntry *entry = &entries[i];
 
@@ -8054,6 +8113,13 @@ static int zz9k_archive_handle_zip_file(ZZ9KContext **ctx,
     }
     if ((entry->flags & 1U) != 0U) {
       printf("encrypted zip entry unsupported: %s\n", entry->name);
+      ok = 0;
+      continue;
+    }
+    /* The member's local header is read only now, right before its data. */
+    if (!zz9k_archive_zip_resolve_entry(archive, directory, directory_length,
+                                        archive_length, entry)) {
+      printf("zip local header mismatch: %s\n", entry->name);
       ok = 0;
       continue;
     }
@@ -8101,6 +8167,9 @@ static int zz9k_archive_handle_zip_file(ZZ9KContext **ctx,
   }
 
 out:
+  if (archive) {
+    fclose(archive);
+  }
   free(entries);
   free(directory);
   return ok;
