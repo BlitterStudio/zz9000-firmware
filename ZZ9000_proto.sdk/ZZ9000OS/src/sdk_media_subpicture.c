@@ -1046,15 +1046,14 @@ static void xmap_next(struct xmap *m)
 /* One target row: where it reads and which target columns it can write. */
 struct rowctx {
 	const uint8_t *prow;
-	uint32_t ry;
 	int hl_row;
 	uint32_t t0, t1;
 };
 
-/* The columns of raster row ry that can draw, [*lo, *hi) relative to the area:
- * the union of the row's extent and the highlight rectangle. Sets the row
- * context's pixel row and highlight state. Returns 0 for a row outside the
- * area or with nothing to draw. */
+/* The raster columns of raster row ry that can draw, [*lo, *hi) on the
+ * raster: the union of the row's extent and the highlight rectangle. Sets
+ * the row context's pixel row and highlight state. Returns 0 for a row
+ * outside the area or with nothing to draw. */
 static int row_span(const struct SDKSubpicBlend *b, uint32_t ry,
 	                struct rowctx *rc, uint32_t *lo_out, uint32_t *hi_out)
 {
@@ -1093,9 +1092,8 @@ static int row_span(const struct SDKSubpicBlend *b, uint32_t ry,
 		return 0;
 	stride = s->format == SDK_SUBPIC_FORMAT_INDEX8 ? s->w : map_stride(s->w);
 	rc->prow = s->pixels + (size_t)ar * stride;
-	rc->ry = ry;
-	*lo_out = lo;
-	*hi_out = hi;
+	*lo_out = lo + s->x;
+	*hi_out = hi + s->x;
 	return 1;
 }
 
@@ -1110,8 +1108,8 @@ static int row_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
 	ry = ((2U * ty + 1U) * b->raster_h) / (2U * b->target_h);
 	if (!row_span(b, ry, rc, &lo, &hi))
 		return 0;
-	rc->t0 = first_target((uint32_t)s->x + lo, b->raster_w, b->target_w);
-	rc->t1 = first_target((uint32_t)s->x + hi, b->raster_w, b->target_w);
+	rc->t0 = first_target(lo, b->raster_w, b->target_w);
+	rc->t1 = first_target(hi, b->raster_w, b->target_w);
 	return rc->t0 < rc->t1;
 }
 
@@ -1156,20 +1154,36 @@ struct gwalk {
 
 /* Starts the walk at boundary b. R and T are 16-bit, so b * T stays below 2^32
  * (b is at most R) and 256 * (b * T mod R) below 2^24: the start value
- * (b * T) / R * 256 + ((b * T) % R * 256) / R needs no 64-bit arithmetic. */
+ * (b * T) / R * 256 + ((b * T) % R * 256) / R needs no 64-bit arithmetic.
+ * With 256 * T = q * R + r it is b * q + floor(b * r / R). */
 static void gwalk_init(struct gwalk *w, uint32_t b, uint32_t t, uint32_t den)
 {
-	uint32_t u = b * t;
-	uint32_t low = (u % den) * 256U;
+	uint32_t q = (256U * t) / den, r = (256U * t) % den;
 
-	w->g = (u / den) * 256U + low / den;
-	w->rem = low % den;
-	w->q = (256U * t) / den;
-	w->r = (256U * t) % den;
+	w->g = b * q + (b * r) / den;
+	w->rem = (b * r) % den;
+	w->q = q;
+	w->r = r;
 	w->den = den;
 }
 
-static void gwalk_next(struct gwalk *w)
+/* The first target pixel whose footprint reaches raster pixel r, and the
+ * first after those whose footprint starts before r: the target span that
+ * can draw. */
+static uint32_t target_start(uint32_t r, uint32_t rs, uint32_t ts)
+{
+	return (r * ts) / rs;
+}
+
+static uint32_t target_end(uint32_t r, uint32_t rs, uint32_t ts)
+{
+	uint32_t t = (r * ts + rs - 1U) / rs;
+
+	return t > ts ? ts : t;
+}
+
+/* Steps a quotient/remainder walk to its next value. */
+static void step(struct gwalk *w)
 {
 	w->g += w->q;
 	w->rem += w->r;
@@ -1191,9 +1205,11 @@ static void rowiter_init(struct rowiter *it, const struct SDKSubpicBlend *b,
 	                     uint32_t ty)
 {
 	const struct SDKSubpicSurface *s = &b->surface;
-	uint32_t ry = (ty * b->raster_h) / b->target_h;
+	uint32_t ry;
 
 	/* G(floor(ty * R / T)) is at or below 256 ty: no earlier row overlaps */
+	ry = target_start(ty, b->target_h, b->raster_h);
+
 	if (ry < s->y)
 		ry = s->y;
 	gwalk_init(&it->g, ry, b->target_h, b->raster_h);
@@ -1203,20 +1219,20 @@ static void rowiter_init(struct rowiter *it, const struct SDKSubpicBlend *b,
 	it->hi_g = it->lo_g + 256U;
 }
 
-static int rowiter_next(struct rowiter *it, uint32_t *ry, uint32_t *wy)
+/* The next raster row under the target row and its weight, or 0 when the
+ * footprint is used up. */
+static uint32_t rowiter_next(struct rowiter *it, uint32_t *ry)
 {
 	while (it->ry < it->end && it->g.g < it->hi_g) {
 		uint32_t g0 = it->g.g, g1, from, to;
 
-		gwalk_next(&it->g);
+		step(&it->g);
 		g1 = it->g.g;
 		*ry = it->ry++;
 		from = g0 > it->lo_g ? g0 : it->lo_g;
 		to = g1 < it->hi_g ? g1 : it->hi_g;
-		if (to > from) {
-			*wy = to - from;
-			return 1;
-		}
+		if (to > from)
+			return to - from;
 	}
 	return 0;
 }
@@ -1231,22 +1247,19 @@ struct frow {
 static int frow_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
 	                    struct frow *fr)
 {
-	const struct SDKSubpicSurface *s = &b->surface;
 	struct rowiter it;
 	struct rowctx rc;
-	uint32_t ry, wy, lo = 0xFFFFFFFFU, hi = 0;
+	uint32_t ry, lo = 0xFFFFFFFFU, hi = 0;
 
-	if (!s->drawable || ty >= b->target_h)
+	if (!b->surface.drawable || ty >= b->target_h)
 		return 0;
 	rowiter_init(&fr->rows, b, ty);
 	it = fr->rows;
-	while (rowiter_next(&it, &ry, &wy)) {
+	while (rowiter_next(&it, &ry) != 0U) {
 		uint32_t l, h;
 
 		if (!row_span(b, ry, &rc, &l, &h))
 			continue;
-		l += s->x;
-		h += s->x;
 		if (l < lo)
 			lo = l;
 		if (h > hi)
@@ -1254,12 +1267,9 @@ static int frow_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
 	}
 	if (hi <= lo)
 		return 0;
-	/* the columns whose footprint touches [lo, hi) */
 	fr->lo = lo;
-	fr->t0 = (lo * b->target_w) / b->raster_w;
-	fr->t1 = (hi * b->target_w + b->raster_w - 1U) / b->raster_w;
-	if (fr->t1 > b->target_w)
-		fr->t1 = b->target_w;
+	fr->t0 = target_start(lo, b->raster_w, b->target_w);
+	fr->t1 = target_end(hi, b->raster_w, b->target_w);
 	return fr->t0 < fr->t1;
 }
 
@@ -1283,7 +1293,6 @@ struct facc {
 static void filter_chunk(const struct SDKSubpicBlend *b, const struct frow *fr,
 	                     uint32_t c0, uint32_t c1, struct facc *acc)
 {
-	const struct SDKSubpicSurface *s = &b->surface;
 	struct rowiter it = fr->rows;
 	struct gwalk gx0;
 	uint32_t lo_g = 256U * c0, hi_g = 256U * c1;
@@ -1295,24 +1304,25 @@ static void filter_chunk(const struct SDKSubpicBlend *b, const struct frow *fr,
 	if (ix < fr->lo)
 		ix = fr->lo;
 	gwalk_init(&gx0, ix, b->target_w, b->raster_w);
-	while (rowiter_next(&it, &ry, &wy)) {
+	while ((wy = rowiter_next(&it, &ry)) != 0U) {
 		struct rowctx rc;
 		struct gwalk gx = gx0;
 		uint32_t l, h, i;
 
 		if (!row_span(b, ry, &rc, &l, &h))
 			continue;
-		l += s->x;
-		h += s->x;
+		/* a row that starts to the right of the chunk adds nothing */
+		if (l * b->target_w >= c1 * b->raster_w)
+			continue;
 		for (i = ix; i < h; i++) {
 			struct SDKSubpicColor c;
 			uint32_t g0 = gx.g, g1, pos, stop, wyw;
 
 			if (g0 >= hi_g)
 				break;
-			gwalk_next(&gx);
+			step(&gx);
 			g1 = gx.g;
-			if (i < l || g1 <= lo_g || !fetch(b, &rc, i, &c))
+			if (i < l || g1 <= g0 || !fetch(b, &rc, i, &c))
 				continue;
 			pos = g0 > lo_g ? g0 : lo_g;
 			stop = g1 < hi_g ? g1 : hi_g;
@@ -1356,7 +1366,7 @@ static void filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 		uint32_t c1 = c0 + FILTER_CHUNK, t;
 
 		if (c1 > fr.t1)
-			c1 = (fr.t1 + 1U) & ~1U;
+			c1 = fr.t1;
 		filter_chunk(b, &fr, c0, c1, &acc);
 		for (t = c0; t < c1; t += 2U) {
 			uint8_t *px = row + 2U * t;
@@ -1368,7 +1378,7 @@ static void filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 				px[1] = fmix(px[1], acc.a[k], acc.cb[k]);
 				px[3] = fmix(px[3], acc.a[k], acc.cr[k]);
 			}
-			if (t + 1U < b->target_w && acc.a[k + 1U])
+			if (t + 1U < c1 && acc.a[k + 1U])
 				px[2] = fmix(px[2], acc.a[k + 1U], acc.y[k + 1U]);
 		}
 	}
