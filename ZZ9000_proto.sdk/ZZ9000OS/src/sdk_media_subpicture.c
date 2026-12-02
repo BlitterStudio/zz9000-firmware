@@ -981,6 +981,15 @@ static uint32_t first_target(uint32_t r, uint32_t rs, uint32_t ts)
 	return t > ts ? ts : t;
 }
 
+/* Filtered scaling only changes the result when the sizes differ. When the
+ * raster equals the target on both axes, every target pixel covers exactly one
+ * raster pixel and the nearest kernels give the same bytes. */
+static int use_filter(const struct SDKSubpicBlend *b)
+{
+	return b->filter && (b->raster_w != b->target_w ||
+	                     b->raster_h != b->target_h);
+}
+
 int sdk_subpic_blend_rows(const struct SDKSubpicBlend *b, uint32_t *first,
 	                      uint32_t *end)
 {
@@ -989,8 +998,17 @@ int sdk_subpic_blend_rows(const struct SDKSubpicBlend *b, uint32_t *first,
 
 	if (!s->drawable)
 		return 0;
-	f = first_target(s->y, b->raster_h, b->target_h);
-	e = first_target((uint32_t)s->y + s->h, b->raster_h, b->target_h);
+	if (use_filter(b)) {
+		/* the target rows whose footprint touches a row of the area */
+		f = ((uint32_t)s->y * b->target_h) / b->raster_h;
+		e = (((uint32_t)s->y + s->h) * b->target_h + b->raster_h - 1U) /
+		    b->raster_h;
+		if (e > b->target_h)
+			e = b->target_h;
+	} else {
+		f = first_target(s->y, b->raster_h, b->target_h);
+		e = first_target((uint32_t)s->y + s->h, b->raster_h, b->target_h);
+	}
 	if (f >= e)
 		return 0;
 	*first = f;
@@ -1033,15 +1051,16 @@ struct rowctx {
 	uint32_t t0, t1;
 };
 
-static int row_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
-	                   struct rowctx *rc)
+/* The columns of raster row ry that can draw, [*lo, *hi) relative to the area:
+ * the union of the row's extent and the highlight rectangle. Sets the row
+ * context's pixel row and highlight state. Returns 0 for a row outside the
+ * area or with nothing to draw. */
+static int row_span(const struct SDKSubpicBlend *b, uint32_t ry,
+	                struct rowctx *rc, uint32_t *lo_out, uint32_t *hi_out)
 {
 	const struct SDKSubpicSurface *s = &b->surface;
-	uint32_t ry, ar, lo, hi, stride;
+	uint32_t ar, lo, hi, stride;
 
-	if (!s->drawable || ty >= b->target_h)
-		return 0;
-	ry = ((2U * ty + 1U) * b->raster_h) / (2U * b->target_h);
 	if (ry < s->y || ry >= (uint32_t)s->y + s->h)
 		return 0;
 	ar = ry - s->y;
@@ -1072,14 +1091,28 @@ static int row_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
 	}
 	if (hi <= lo)
 		return 0;
-	rc->t0 = first_target((uint32_t)s->x + lo, b->raster_w, b->target_w);
-	rc->t1 = first_target((uint32_t)s->x + hi, b->raster_w, b->target_w);
-	if (rc->t0 >= rc->t1)
-		return 0;
 	stride = s->format == SDK_SUBPIC_FORMAT_INDEX8 ? s->w : map_stride(s->w);
 	rc->prow = s->pixels + (size_t)ar * stride;
 	rc->ry = ry;
+	*lo_out = lo;
+	*hi_out = hi;
 	return 1;
+}
+
+static int row_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
+	                   struct rowctx *rc)
+{
+	const struct SDKSubpicSurface *s = &b->surface;
+	uint32_t ry, lo, hi;
+
+	if (!s->drawable || ty >= b->target_h)
+		return 0;
+	ry = ((2U * ty + 1U) * b->raster_h) / (2U * b->target_h);
+	if (!row_span(b, ry, rc, &lo, &hi))
+		return 0;
+	rc->t0 = first_target((uint32_t)s->x + lo, b->raster_w, b->target_w);
+	rc->t1 = first_target((uint32_t)s->x + hi, b->raster_w, b->target_w);
+	return rc->t0 < rc->t1;
 }
 
 /* The colour at raster column rx of the prepared row. Returns 0 when the
@@ -1111,12 +1144,274 @@ static uint8_t mix(unsigned p, unsigned s, unsigned a)
 	return (uint8_t)((p * (256U - w) + s * w + 128U) >> 8);
 }
 
+/* ---- filtered scaling ---- */
+
+/* Walks G(b) = floor(256 * b * T / R) over consecutive raster boundaries b
+ * without a division per step: the position of boundary b in 1/256 target
+ * pixels, for R raster pixels shown at T target pixels. 256 * T = q * R + r,
+ * so each step adds q and carries when the remainder reaches R. */
+struct gwalk {
+	uint32_t g, rem, q, r, den;
+};
+
+/* Starts the walk at boundary b. R and T are 16-bit, so b * T stays below 2^32
+ * (b is at most R) and 256 * (b * T mod R) below 2^24: the start value
+ * (b * T) / R * 256 + ((b * T) % R * 256) / R needs no 64-bit arithmetic. */
+static void gwalk_init(struct gwalk *w, uint32_t b, uint32_t t, uint32_t den)
+{
+	uint32_t u = b * t;
+	uint32_t low = (u % den) * 256U;
+
+	w->g = (u / den) * 256U + low / den;
+	w->rem = low % den;
+	w->q = (256U * t) / den;
+	w->r = (256U * t) % den;
+	w->den = den;
+}
+
+static void gwalk_next(struct gwalk *w)
+{
+	w->g += w->q;
+	w->rem += w->r;
+	if (w->rem >= w->den) {
+		w->rem -= w->den;
+		w->g++;
+	}
+}
+
+/* The raster rows of the area under one target row, with their weights: the
+ * overlap of raster row [G(j), G(j + 1)) with the target row
+ * [256 ty, 256 (ty + 1)). Rows with no overlap are skipped. */
+struct rowiter {
+	struct gwalk g; /* at raster row ry */
+	uint32_t ry, end, lo_g, hi_g;
+};
+
+static void rowiter_init(struct rowiter *it, const struct SDKSubpicBlend *b,
+	                     uint32_t ty)
+{
+	const struct SDKSubpicSurface *s = &b->surface;
+	uint32_t ry = (ty * b->raster_h) / b->target_h;
+
+	/* G(floor(ty * R / T)) is at or below 256 ty: no earlier row overlaps */
+	if (ry < s->y)
+		ry = s->y;
+	gwalk_init(&it->g, ry, b->target_h, b->raster_h);
+	it->ry = ry;
+	it->end = (uint32_t)s->y + s->h;
+	it->lo_g = 256U * ty;
+	it->hi_g = it->lo_g + 256U;
+}
+
+static int rowiter_next(struct rowiter *it, uint32_t *ry, uint32_t *wy)
+{
+	while (it->ry < it->end && it->g.g < it->hi_g) {
+		uint32_t g0 = it->g.g, g1, from, to;
+
+		gwalk_next(&it->g);
+		g1 = it->g.g;
+		*ry = it->ry++;
+		from = g0 > it->lo_g ? g0 : it->lo_g;
+		to = g1 < it->hi_g ? g1 : it->hi_g;
+		if (to > from) {
+			*wy = to - from;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* One filtered target row: its raster rows, the target columns [t0, t1) it can
+ * write and the first raster column any of its rows reads. */
+struct frow {
+	struct rowiter rows; /* at the first row */
+	uint32_t t0, t1, lo;
+};
+
+static int frow_prepare(const struct SDKSubpicBlend *b, uint32_t ty,
+	                    struct frow *fr)
+{
+	const struct SDKSubpicSurface *s = &b->surface;
+	struct rowiter it;
+	struct rowctx rc;
+	uint32_t ry, wy, lo = 0xFFFFFFFFU, hi = 0;
+
+	if (!s->drawable || ty >= b->target_h)
+		return 0;
+	rowiter_init(&fr->rows, b, ty);
+	it = fr->rows;
+	while (rowiter_next(&it, &ry, &wy)) {
+		uint32_t l, h;
+
+		if (!row_span(b, ry, &rc, &l, &h))
+			continue;
+		l += s->x;
+		h += s->x;
+		if (l < lo)
+			lo = l;
+		if (h > hi)
+			hi = h;
+	}
+	if (hi <= lo)
+		return 0;
+	/* the columns whose footprint touches [lo, hi) */
+	fr->lo = lo;
+	fr->t0 = (lo * b->target_w) / b->raster_w;
+	fr->t1 = (hi * b->target_w + b->raster_w - 1U) / b->raster_w;
+	if (fr->t1 > b->target_w)
+		fr->t1 = b->target_w;
+	return fr->t0 < fr->t1;
+}
+
+/* Target columns summed at a time; even, so a YUY2 pair never straddles two
+ * chunks. */
+#define FILTER_CHUNK 64U
+
+/* Per target column of a chunk: A = sum(wx * wy * W) and the three channel sums
+ * C = sum(wx * wy * W * c). The weights wx and wy each add to at most 256 over
+ * a footprint and W is at most 256, so A is at most 2^24 and C at most
+ * 255 * 2^24, which fit uint32. */
+struct facc {
+	uint32_t a[FILTER_CHUNK], y[FILTER_CHUNK], cb[FILTER_CHUNK],
+	         cr[FILTER_CHUNK];
+};
+
+/* Sums the footprints of target columns [c0, c1) of the prepared row. Every
+ * raster row of the footprint is walked across the chunk's raster columns,
+ * split into per-target-column segments by the boundary function; the walk
+ * only reads inside each row's own extent. */
+static void filter_chunk(const struct SDKSubpicBlend *b, const struct frow *fr,
+	                     uint32_t c0, uint32_t c1, struct facc *acc)
+{
+	const struct SDKSubpicSurface *s = &b->surface;
+	struct rowiter it = fr->rows;
+	struct gwalk gx0;
+	uint32_t lo_g = 256U * c0, hi_g = 256U * c1;
+	uint32_t ix, ry, wy;
+
+	memset(acc, 0, sizeof(*acc));
+	/* the first raster column that reaches the chunk */
+	ix = (c0 * b->raster_w) / b->target_w;
+	if (ix < fr->lo)
+		ix = fr->lo;
+	gwalk_init(&gx0, ix, b->target_w, b->raster_w);
+	while (rowiter_next(&it, &ry, &wy)) {
+		struct rowctx rc;
+		struct gwalk gx = gx0;
+		uint32_t l, h, i;
+
+		if (!row_span(b, ry, &rc, &l, &h))
+			continue;
+		l += s->x;
+		h += s->x;
+		for (i = ix; i < h; i++) {
+			struct SDKSubpicColor c;
+			uint32_t g0 = gx.g, g1, pos, stop, wyw;
+
+			if (g0 >= hi_g)
+				break;
+			gwalk_next(&gx);
+			g1 = gx.g;
+			if (i < l || g1 <= lo_g || !fetch(b, &rc, i, &c))
+				continue;
+			pos = g0 > lo_g ? g0 : lo_g;
+			stop = g1 < hi_g ? g1 : hi_g;
+			wyw = wy * (c.a + 1U);
+			while (pos < stop) {
+				uint32_t col = pos >> 8, e = (col + 1U) << 8;
+				uint32_t m, k = col - c0;
+
+				if (e > stop)
+					e = stop;
+				m = wyw * (e - pos);
+				acc->a[k] += m;
+				acc->y[k] += m * c.y;
+				acc->cb[k] += m * c.cb;
+				acc->cr[k] += m * c.cr;
+				pos = e;
+			}
+		}
+	}
+}
+
+/* The picture value p blended with the averaged colour: (p * (2^24 - A) + C +
+ * 2^23) >> 24. With p at most 255 and C at most 255 * A, the sum is at most
+ * 255 * 2^24 + 2^23 = 4,286,578,688, below 2^32, so uint32 arithmetic is
+ * exact. */
+static uint8_t fmix(uint32_t p, uint32_t a, uint32_t c)
+{
+	return (uint8_t)((p * (0x1000000U - a) + c + 0x800000U) >> 24);
+}
+
+static void filtered_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
+	                          uint8_t *row)
+{
+	struct frow fr;
+	struct facc acc;
+	uint32_t c0;
+
+	if (!frow_prepare(b, ty, &fr))
+		return;
+	for (c0 = fr.t0 & ~1U; c0 < fr.t1; c0 += FILTER_CHUNK) {
+		uint32_t c1 = c0 + FILTER_CHUNK, t;
+
+		if (c1 > fr.t1)
+			c1 = (fr.t1 + 1U) & ~1U;
+		filter_chunk(b, &fr, c0, c1, &acc);
+		for (t = c0; t < c1; t += 2U) {
+			uint8_t *px = row + 2U * t;
+			uint32_t k = t - c0;
+
+			/* chroma and its weight come from the even pixel */
+			if (acc.a[k]) {
+				px[0] = fmix(px[0], acc.a[k], acc.y[k]);
+				px[1] = fmix(px[1], acc.a[k], acc.cb[k]);
+				px[3] = fmix(px[3], acc.a[k], acc.cr[k]);
+			}
+			if (t + 1U < b->target_w && acc.a[k + 1U])
+				px[2] = fmix(px[2], acc.a[k + 1U], acc.y[k + 1U]);
+		}
+	}
+}
+
+static void filtered_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
+	                         uint8_t *y, uint8_t *cb, uint8_t *cr)
+{
+	struct frow fr;
+	struct facc acc;
+	uint32_t c0;
+
+	if (!frow_prepare(b, ty, &fr))
+		return;
+	for (c0 = fr.t0; c0 < fr.t1; c0 += FILTER_CHUNK) {
+		uint32_t c1 = c0 + FILTER_CHUNK, t;
+
+		if (c1 > fr.t1)
+			c1 = fr.t1;
+		filter_chunk(b, &fr, c0, c1, &acc);
+		for (t = c0; t < c1; t++) {
+			uint32_t k = t - c0;
+
+			if (acc.a[k]) {
+				y[t] = fmix(y[t], acc.a[k], acc.y[k]);
+				cb[t] = fmix(cb[t], acc.a[k], acc.cb[k]);
+				cr[t] = fmix(cr[t], acc.a[k], acc.cr[k]);
+			}
+		}
+	}
+}
+
 void sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                           uint8_t *row)
 {
 	struct rowctx rc;
 	struct xmap m;
 	uint32_t t;
+
+	if (use_filter(b)) {
+		filtered_yuy2_row(b, ty, row);
+		return;
+	}
 
 	if (!row_prepare(b, ty, &rc))
 		return;
@@ -1148,6 +1443,11 @@ void sdk_subpic_blend_ycc_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	struct rowctx rc;
 	struct xmap m;
 	uint32_t t;
+
+	if (use_filter(b)) {
+		filtered_ycc_row(b, ty, y, cb, cr);
+		return;
+	}
 
 	if (!row_prepare(b, ty, &rc))
 		return;

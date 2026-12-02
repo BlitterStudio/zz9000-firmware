@@ -358,6 +358,8 @@ struct SDKSubpicBlend {
 	uint16_t target_w, target_h;
 	uint16_t hl_x0, hl_x1, hl_y0, hl_y1; /* inclusive, raster */
 	uint8_t hl_on;
+	uint8_t filter;                     /* non-zero: area-averaged scaling; zero
+	                                     * after init, callers set it */
 	struct SDKSubpicColor colors[4];    /* DVD_SPU pixel values */
 	struct SDKSubpicColor hl_colors[4]; /* the same inside the highlight */
 };
@@ -370,7 +372,21 @@ struct SDKSubpicBlend {
  * colours and `highlight` (NULL for none) recolours the pixels inside its
  * rectangle with its own colours and contrasts, background pixels included.
  * INDEX8 surfaces use their own palette and ignore the other three.
- * A zero raster or target size makes the blend draw nothing. */
+ * A zero raster or target size makes the blend draw nothing.
+ *
+ * With `filter` set after the call the blend averages instead. On an axis of
+ * R raster pixels shown at T target pixels, raster boundary b lies at
+ * G(b) = floor(256 * b * T / R), in 1/256 target pixels. The weight of raster
+ * pixel i for target pixel t is
+ *   max(0, min(G(i + 1), 256 (t + 1)) - max(G(i), 256 t)),
+ * so the weights of one target pixel add to 256. A raster pixel's W is alpha
+ * plus 1, or 0 when alpha is 0. Over the raster pixels under a target pixel,
+ * A = sum(wx * wy * W) and C = sum(wx * wy * W * c) for each channel c, and the
+ * result is (p * (2^24 - A) + C + 2^23) >> 24 for picture value p, written
+ * only where A > 0. The highlight recolours raster pixels before they are
+ * averaged. When the raster and target sizes are equal on both axes the result
+ * is the nearest one. Above a 256:1 reduction weights below 1/256 round to 0,
+ * so the blend samples there instead of averaging. */
 void sdk_subpic_blend_init(struct SDKSubpicBlend *b,
 	                       const struct SDKSubpicSurface *surface,
 	                       const struct SDKSubpicState *st,
@@ -380,15 +396,19 @@ void sdk_subpic_blend_init(struct SDKSubpicBlend *b,
 	                       uint32_t target_w, uint32_t target_h);
 
 /* The target rows [*first, *end) a blend can write. Returns 0 when it draws
- * nothing. */
+ * nothing. With `filter` set (and the sizes unequal) these are the rows from
+ * floor(y * target_h / raster_h) to ceil((y + h) * target_h / raster_h) for
+ * the surface's area, clipped to target_h. */
 int sdk_subpic_blend_rows(const struct SDKSubpicBlend *b, uint32_t *first,
 	                      uint32_t *end);
 
 /* Blends target row `ty` into a YUY2 row (Y0 Cb Y1 Cr, 2 * target_w bytes)
  * over the union of the unit's extent in the row and the highlight rectangle,
  * and writes only pixels whose alpha is above 0. Each pair takes its chroma
- * weight from the even pixel. Works at the coded size and at the half-size
- * pack: only target_w and target_h differ. target_w should be even. */
+ * weight from the even pixel; with `filter` that is the even pixel's filtered
+ * value, and the odd pixel contributes luma only. Works at the coded size and
+ * at the half-size pack: only target_w and target_h differ. target_w should be
+ * even. */
 void sdk_subpic_blend_yuy2_row(const struct SDKSubpicBlend *b, uint32_t ty,
 	                           uint8_t *row);
 
