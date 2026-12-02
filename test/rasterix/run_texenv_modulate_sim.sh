@@ -1,5 +1,5 @@
 #!/bin/bash
-# Ensure white-primary GL_MODULATE preserves RGBA texels in the RTL TexEnv.
+# Verify legacy modulate and wire-v9 combine register words in TexEnv.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,9 +22,9 @@ if ! "$BUILD/Vtexenv_modulate_tb" > "$BUILD/run.log" 2>&1; then
     cat "$BUILD/run.log"
     exit 1
 fi
-if ! grep -q '^RESULT PASS checks=3$' "$BUILD/run.log" ||
+if ! grep -q '^RESULT PASS checks=5$' "$BUILD/run.log" ||
    grep -q '^MISMATCH\|^RESULT FAIL' "$BUILD/run.log"; then
     cat "$BUILD/run.log"
     exit 1
 fi
-grep '^RESULT PASS checks=3$' "$BUILD/run.log"
+grep '^RESULT PASS checks=5$' "$BUILD/run.log"

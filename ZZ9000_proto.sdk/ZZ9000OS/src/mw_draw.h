@@ -40,6 +40,28 @@ int mw_decode_draw_lowered(const uint8_t *payload, size_t bytes,
                            float *out_verts, uint32_t *out_mode, uint32_t *out_count,
                            uint32_t *out_flags, const uint8_t **out_edge_mask);
 
+/*
+ * Forms that also return texture units 2..5: 16 floats (S,T,R,Q of units 2,
+ * 3, 4, 5) per output vertex in `out_extra`.  A unit a packed format leaves
+ * absent takes the matching row of `current` (4 rows of S,T,R,Q), or
+ * (0, 0, 0, 1) when `current` is NULL.  The indexed form needs
+ * (index count + vertex count) * 16 floats in `scratch_extra`; its output
+ * vertex i is at scratch_extra + i * 16, like the vertex records.
+ */
+int mw_decode_draw_packed_ex(const uint8_t *payload, size_t bytes,
+                             float *out_verts, float *out_extra, const float (*current)[4],
+                             uint32_t *out_mode, uint32_t *out_count);
+
+int mw_decode_draw_packed_indexed_ex(const uint8_t *payload, size_t bytes,
+                                     float *scratch, float *scratch_extra,
+                                     const float (*current)[4], uint32_t *out_mode,
+                                     uint32_t *out_count);
+
+int mw_decode_draw_lowered_ex(const uint8_t *payload, size_t bytes,
+                              float *out_verts, float *out_extra, uint32_t *out_mode,
+                              uint32_t *out_count, uint32_t *out_flags,
+                              const uint8_t **out_edge_mask);
+
 int mw_decode_draw_array_raw(const uint8_t *payload, size_t bytes,
                              float *out_verts, uint32_t *out_mode, uint32_t *out_count);
 

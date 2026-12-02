@@ -52,7 +52,9 @@ enum {
     ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT = 9,
     ZZ9K_MGL_FALLBACK_FORCED_CPU = 10,
     ZZ9K_MGL_FALLBACK_DRAW_REJECTED = 11,
-    ZZ9K_MGL_FALLBACK_MAX = 12
+    /* GL 1.3 texturing state or sampler parameters RasterIX cannot render. */
+    ZZ9K_MGL_FALLBACK_GL13_TEXTURE = 12,
+    ZZ9K_MGL_FALLBACK_MAX = 13
 };
 
 #define ZZ9K_MGL_WIRE_TEXTURE_2D 0x0DE1U
@@ -131,6 +133,10 @@ typedef struct ZZ9KMiniGLPacketSetState {
     uint16_t blend_src_alpha, blend_dst_alpha, blend_equation, reserved;
     float polygon_offset_factor, polygon_offset_units;
     ZZ9KMiniGLStencilState stencil;
+    /* ZZ9K_MGL_GL13_* bits: wire state outside the original two-unit path. */
+    uint32_t gl13_flags;
+    uint32_t rix_combine_word;   /* TMU0 register, high bit marks a valid mapping */
+    uint32_t rix_combine_inputs; /* sampled components and their precision needs */
 } ZZ9KMiniGLPacketSetState;
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U
@@ -147,6 +153,26 @@ typedef struct ZZ9KMiniGLPacketSetState {
 #define ZZ9K_MGL_LIGHTING_TWO_SIDE (1U << 3)
 #define ZZ9K_MGL_LIGHTING_LOCAL_VIEWER (1U << 4)
 #define ZZ9K_MGL_LIGHTING_RESCALE_NORMAL (1U << 5)
+#define ZZ9K_MGL_LIGHTING_SEPARATE_SPECULAR (1U << 6)
+
+/* ZZ9KMiniGLPacketSetState.gl13_flags.  Each bit is set from the state of
+ * an enabled texture unit (or of lighting for SECONDARY), so a draw that
+ * leaves a unit disabled never carries its bit. */
+#define ZZ9K_MGL_GL13_UNITS (1U << 0)     /* a unit 2..5 is enabled */
+#define ZZ9K_MGL_GL13_COMBINE (1U << 1)   /* unit 0 or 1 uses GL_COMBINE */
+#define ZZ9K_MGL_GL13_CUBE (1U << 2)      /* unit 0 or 1 samples a cube map */
+#define ZZ9K_MGL_GL13_SECONDARY (1U << 3) /* separate specular colour with lighting */
+#define ZZ9K_MGL_GL13_TEXGEN (1U << 4)    /* R/Q generation or normal/reflection map */
+#define ZZ9K_MGL_GL13_LOD_BIAS (1U << 5)  /* unit 0 or 1 has a nonzero LOD bias */
+
+/* Base format of a texture level: how its stored RGBA8 texels read as
+ * (Cs, As) in GL 1.3 texture environments. */
+#define ZZ9K_MGL_TEXCLASS_RGBA 0U       /* texels as stored */
+#define ZZ9K_MGL_TEXCLASS_RGB 1U        /* alpha reads 1 */
+#define ZZ9K_MGL_TEXCLASS_ALPHA 2U      /* colour reads 0, alpha as stored */
+#define ZZ9K_MGL_TEXCLASS_LUMINANCE 3U  /* alpha reads 1 */
+#define ZZ9K_MGL_TEXCLASS_LUM_ALPHA 4U  /* texels as stored */
+#define ZZ9K_MGL_TEXCLASS_INTENSITY 5U  /* (I, I, I, I) as stored */
 typedef struct ZZ9KMiniGLMaterial {
     float ambient[4], diffuse[4], specular[4], emission[4], shininess;
 } ZZ9KMiniGLMaterial;

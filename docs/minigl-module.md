@@ -201,6 +201,31 @@ A name reserved by `GenLists` is not yet a list. Deletion clears the
 definition. Material changes keep the immediate renderer's behavior: it
 samples material state at `End` for the `Begin`/`End` block.
 
+### GL 1.3 texturing
+
+The CPU rasterizer implements the wire-v9 GL 1.3 texturing capability
+reported by `MW_FEATURES`. RasterIX can run `GL_COMBINE` in one pass when
+the only enabled texture is 2D unit 0. `REPLACE`, `MODULATE`, `ADD`,
+`ADD_SIGNED`, `INTERPOLATE` and `SUBTRACT` support their RGB and alpha
+operands and scales of 1, 2 and 4. `TEXTURE0` aliases `TEXTURE`, and
+`PREVIOUS` reads the primary colour at unit 0. Unused arguments are ignored.
+`ZERO` and `ONE` can share the constant register if no live argument
+needs `CONSTANT`.
+
+Sampled textures must fit without resizing and use the same nearest or
+linear filter for minification and magnification. Mip selection on textures
+larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
+Draws fall back when the sampled format cannot preserve a required component
+or when repeated operands or scaling would amplify source quantization
+beyond RasterIX's RGB565 precision. DOT3 stays on the CPU because the RTL
+rounds each product before summing and scaling it. Crossbar reads from
+another unit, ATI combine3, and `GL_COMBINE` with multiple enabled units
+also stay on the CPU. The classic two-pass lightmap path is unchanged.
+
+The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
+in the log and `[MGLP]` counters. As with other fallback reasons, the first
+CPU draw holds the frame on the CPU.
+
 ### App raster pixels
 
 BOOT and `MINIGL.ZZM` built with the appended AAR GL slots expose

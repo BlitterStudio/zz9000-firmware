@@ -164,7 +164,7 @@ static void test_state_key_validation(void)
     mw_put_be32(packet + 24, 43);
     assert(mw_validate_packet(packet, 36) == MW_STATUS_INVALID);
 
-    /* Key 50: MW_TEXTURE_ENV_COLOR (5 words: unit < 2, RGBA 4 floats) */
+    /* Key 50: MW_TEXTURE_ENV_COLOR (5 words: unit < 6, RGBA 4 floats) */
     mw_put_be32(packet + 20, 8 + 20);
     mw_put_be32(packet + 8, 16 + 8 + 8 + 20);
     mw_put_be32(packet + 24, MW_TEXTURE_ENV_COLOR);
@@ -176,8 +176,10 @@ static void test_state_key_validation(void)
     mw_put_bef(packet + 48, 1.0f);
     assert(mw_validate_packet(packet, 52) == MW_STATUS_OK);
 
-    /* Unit >= 2 rejected */
-    mw_put_be32(packet + 32, 2);
+    /* Units 2..5 are valid, 6 is not */
+    mw_put_be32(packet + 32, 5);
+    assert(mw_validate_packet(packet, 52) == MW_STATUS_OK);
+    mw_put_be32(packet + 32, 6);
     assert(mw_validate_packet(packet, 52) == MW_STATUS_INVALID);
 
     printf("PASS: test_state_key_validation\n");

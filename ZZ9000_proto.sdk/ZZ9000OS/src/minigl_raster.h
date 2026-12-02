@@ -197,6 +197,28 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
 int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,
                                  uint16_t width, uint16_t height, const uint32_t *rgba_pixels,
                                  int internal_rgb);
+
+/* GL 1.3 texturing.  `face` is MINIGL_RASTER_FACE_2D for a 2D texture or 0..5
+ * for a cube-map face (+X -X +Y -Y +Z -Z); `klass` is ZZ9K_MGL_TEXCLASS_*. */
+#define MINIGL_RASTER_FACE_2D 0xffU
+typedef struct MiniGLRasterSampler {
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r;
+    uint32_t base_level, max_level;
+    float min_lod, max_lod, max_anisotropy;
+} MiniGLRasterSampler;
+int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                               uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
+                               uint8_t klass, uint16_t internal_format);
+int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
+                                 uint16_t yoffset, uint16_t width, uint16_t height,
+                                 const uint32_t *rgba_pixels, int internal_rgb);
+/* Sampler state of a name, applied to every face. */
+void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler);
+void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t keep);
+/* Texture units 2..5 of the next wire draw: 16 floats per vertex (S,T,R,Q of
+ * each unit), parallel to the object vertices; NULL uses the current texture
+ * coordinates of the state. Set before and cleared after the draw. */
+void minigl_raster_set_wire_extra_units(const float *extra);
 void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
                                 uint32_t count, uint32_t flags,
                                 const uint32_t *edge_mask);

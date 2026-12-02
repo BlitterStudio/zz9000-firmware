@@ -587,6 +587,75 @@ The descriptor names the staging buffer as `window + reply_offset`
 (`0x81000` within a full Z3 window). The client must obtain the result from
 that buffer after completion; there is no fixed reply address.
 
+#### GL 1.3 texturing words
+
+`MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
+the feature bits, the maximum texture units, the maximum cube-map size, the
+maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
+sets `MW_FEATURE_GL13` (bit 0) and reports 6 units, 256, 4.0 and 8.0. A reply
+shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
+never asks, or a peer that does not know id 5, stays on the two-unit protocol:
+every word below is emitted only after the peer has granted the bit, and the
+bytes of every older command are unchanged.
+
+New state keys, all validated like the older ones:
+
+| Key | Name | Words |
+| --- | --- | --- |
+| 51 | `MW_TEXTURE_COMBINE` | unit, RGB mode, alpha mode, three RGB sources, three alpha sources, three RGB operands, three alpha operands, RGB scale (f32), alpha scale (f32) |
+| 52 | `MW_TEXTURE_LOD_BIAS` | unit, bias (f32, within 16.0) |
+| 53 | `MW_TEXTURE_MATRIX_UNIT` | unit 0..5, 16 f32 column-major |
+| 54 | `MW_TEXGEN_UNIT` | unit, S/T/R/Q enables, S/T/R/Q modes, 8 planes of 4 f32 (object S,T,R,Q then eye S,T,R,Q) |
+| 55 | `MW_LIGHT_MODEL_COLOR_CONTROL` | `GL_SINGLE_COLOR` or `GL_SEPARATE_SPECULAR_COLOR` |
+| 56 | `MW_TEXCOORD_CURRENT` | unit, S,T,R,Q (f32) |
+
+Existing words change as follows. `MW_TEXTURE_STAGE` and
+`MW_TEXTURE_ENV_COLOR` accept units 0..5; the stage `enabled` word is the
+target: 0 off, 1 `GL_TEXTURE_2D`, 2 `GL_TEXTURE_CUBE_MAP`, and the environment
+may be `GL_COMBINE`. Texgen modes per coordinate are: S and T eye, object,
+sphere, normal map, reflection map; R eye, object, normal map, reflection
+map; Q eye or object. `MW_TEXTURE_PARAM` adds wrap modes `GL_CLAMP_TO_EDGE`,
+`GL_CLAMP_TO_BORDER` and `GL_MIRRORED_REPEAT`, `GL_TEXTURE_WRAP_R`, base and
+max level (up to 1000), and f32 bit patterns for min LOD, max LOD and max
+anisotropy. Min and max LOD accept any finite value. Max anisotropy is 1.0 to
+16.0; the firmware samples with at most its reported 4.0. Border colour is
+always (0, 0, 0, 0).
+
+Opcodes 56, 57 and 58 (`MW_TEXTURE_CUBE_IMAGE_RAW`, `_SUB_RAW`, `_COPY`) are
+the 2D records with a face word (0..5: +X, -X, +Y, -Y, +Z, -Z) after the
+name. Faces are square and at most the reported size. At every sampled mip
+level, all six faces must agree on size and internal format, including sized
+formats such as `GL_RGB5_A1`. Image formats gain `GL_BGR`, `GL_BGRA` and the
+packed types of GL 1.2 (3_3_2, 5_6_5, 4_4_4_4, 5_5_5_1, 8_8_8_8, 10_10_10_2
+and their `_REV` forms). The three-component packed types accept RGB or
+BGR. Sized internal formats 0x803b to 0x805b are accepted except 0x804e.
+
+Packed draws carry units 2..5 in format bits 11 to 18, two bits per unit with
+the values absent (the unit takes `MW_TEXCOORD_CURRENT`), S,T, S,T,R,Q and
+constant. Vertex words and constants keep the order position, colour, unit 0,
+unit 1, normal; units 2, 3, 4 and 5 follow in unit order. Bits 19 and up stay
+reserved. `MW_DRAW_LOWERED` flag 4 (`MW_LOWERED_UNITS`) appends S,T,R,Q of
+units 2..5 to each vertex (35 words). `MW_DRAW_OBJECT`, `MW_DRAW_ARRAY_RAW`,
+the cached draw (52) and the resident draws (54, 55) carry units 0 and 1
+only; the cached draw rejects units 2..5 in its format. The firmware uses
+perspective-correct interpolation for the additional units.
+
+Classic environments keep the two-unit behaviour on the stored texel, so an
+`ALPHA` texture reads (1, 1, 1, A) there. `GL_COMBINE` reads it as
+(0, 0, 0, A). Luminance and luminance-alpha sources replicate red into RGB,
+and intensity sources replicate red into RGBA. ARB dot3 applies the RGB
+scale to the dot product; `DOT3_RGBA` also writes that value to alpha. EXT
+dot3 ignores both the RGB and alpha scales. Cube lookups use
+the face table of GL 1.3 with clamp-to-edge inside a face (`WRAP_R` is
+stored and has no effect). Anisotropic filtering takes up to
+`ceil(rho_max / rho_min)` samples along the major axis, capped by the texture
+limit, and picks the level from `rho_max` divided by the sample count.
+Mirrored repeat mirrors the coordinate and then clamps the texel index to the
+edge. Lines and points use a one texel footprint.
+
+The [MiniGL module documentation](minigl-module.md#gl-13-texturing) lists
+which `GL_COMBINE` draws RasterIX can run in one pass.
+
 ### 5.4 Latest-Frame Readback (`BRIDGE_READBACK` / Op 3)
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`
 from `target.latest`, produces top-row-first RGBA8 in the Reply Buffer, and

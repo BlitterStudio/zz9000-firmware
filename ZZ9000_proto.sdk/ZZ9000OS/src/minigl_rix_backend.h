@@ -157,6 +157,13 @@ typedef struct MiniGLRixTexture {
     uint8_t valid;
     uint8_t deleted;
     uint8_t pin_count;
+    /* Sampler state RasterIX cannot express exactly (LOD range or bias,
+     * anisotropy, base or max level, cube or sampler modes); set by the
+     * rasterizer from the CPU texture's parameters. */
+    uint8_t gl13_sampler;
+    uint8_t gl13_class;
+    uint8_t base_resampled;
+    uint8_t base_input_loss;
 } MiniGLRixTexture;
 
 typedef enum MiniGLRixRecordedOpType {
@@ -302,12 +309,19 @@ void minigl_rix_backend_reset(MiniGLRixBackend *backend);
 int minigl_rix_backend_available(const MiniGLRixBackend *backend);
 void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
                                   const ZZ9KMiniGLPacketSetState *state);
+struct mw_stage_state;
+/* Compile unit 0 into the state snapshot copied by the hardware recorder. */
+void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state,
+                                    const struct mw_stage_state *stage);
 void minigl_rix_backend_bind_texture(MiniGLRixBackend *backend, uint16_t unit, uint32_t id);
 
 /* begin_draw/add_triangle/end_draw record a draw in the active frame.  The
  * frame is band-replayed and submitted at drain or the next required hand-off. */
 /* RasterIX addresses a 256 KiB virtual texture: level 0 begins at zero and
  * later mip levels occupy the sparse page layout used by TextureSampler. */
+/* The format word may also carry a ZZ9K_MGL_TEXCLASS_* in bits 12..14. */
+#define MINIGL_RIX_TEXTURE_CLASS_SHIFT 12U
+
 int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                                       uint16_t level, const uint32_t *rgba,
                                       uint16_t width, uint16_t height,
@@ -324,6 +338,9 @@ int minigl_rix_backend_subimage_texture(MiniGLRixBackend *backend, uint32_t id,
 void minigl_rix_backend_tex_params(MiniGLRixBackend *backend, uint32_t id,
                                    uint16_t min_filter, uint16_t mag_filter,
                                    uint16_t wrap_s, uint16_t wrap_t);
+/* Marks a texture whose GL 1.3 sampler parameters the hardware cannot render. */
+void minigl_rix_backend_tex_gl13(MiniGLRixBackend *backend, uint32_t id,
+                                 int unsupported, uint8_t klass);
 void minigl_rix_backend_delete_texture(MiniGLRixBackend *backend, uint32_t id);
 /* True only while all RasterIX page mappings for this texture are resident. */
 int minigl_rix_backend_texture_resident(const MiniGLRixBackend *backend, uint32_t id);
