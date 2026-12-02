@@ -3340,8 +3340,8 @@ enum ZZ9KMediaSubpictureFormat {
 
 /* CONFIG flags. FORCED_ONLY shows only DVD_SPU units whose display starts
  * with a forced start. HOLD_LAST keeps an unblended copy of the last
- * presented picture for REFRESH. FILTER asks for filtered scaling and is not
- * implemented: firmware answers ZZ9K_STATUS_UNSUPPORTED. */
+ * presented picture for REFRESH. FILTER scales the layer with area averaging
+ * instead of nearest pixel; a layer drawn at its own size is unaffected. */
 enum ZZ9KMediaSubpictureConfigFlags {
   ZZ9K_MEDIA_SUBPICTURE_FORCED_ONLY = 1U << 0,
   ZZ9K_MEDIA_SUBPICTURE_HOLD_LAST = 1U << 1,

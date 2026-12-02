@@ -92,6 +92,9 @@ static struct {
   uint32_t frames;
   int eof_seen;
   unsigned violations;       /* a command that read the stage the wrong way */
+  /* CONFIG commands in the order sent */
+  unsigned config_count;
+  uint32_t config_flags[8];
   /* commands between input */
   unsigned commands_mid_input;
   unsigned unit_fragments;
@@ -377,7 +380,11 @@ int zz9k_media_session_subpicture_config(
     ZZ9KMediaSessionMainResult *result)
 {
   (void)ctx;
-  (void)desc;
+  if (mock.config_count < sizeof(mock.config_flags) /
+                              sizeof(mock.config_flags[0])) {
+    mock.config_flags[mock.config_count] = desc->flags;
+  }
+  mock.config_count++;
   memset(result, 0, sizeof(*result));
   return ZZ9K_STATUS_OK;
 }
@@ -635,8 +642,39 @@ static void test_no_room_for_stage(void)
   check_clean_heap();
 }
 
+/* The forced scenario sends CONFIG twice, first with FORCED_ONLY and then
+ * with no flags. -F adds filtered scaling to both and leaves the rest of the
+ * flags alone; without it neither carries it. */
+static void test_filter_option(void)
+{
+  static const char *const plain[] = { "-S", "forced", "-c", "40", "-s",
+                                       "40x24", "-x", "-p", "0" };
+  static const char *const filtered[] = { "-S", "forced", "-c", "40", "-s",
+                                          "40x24", "-x", "-p", "0", "-F" };
+
+  CHECK(make_stream(200000U));
+  mock_reset(16384U);
+  CHECK(run_tool(plain, sizeof(plain) / sizeof(plain[0])) == 0);
+  CHECK(mock.config_count == 2U);
+  CHECK(mock.config_flags[0] == ZZ9K_MEDIA_SUBPICTURE_FORCED_ONLY);
+  CHECK(mock.config_flags[1] == 0U);
+  CHECK(strstr(log_text, "flags 0x1 raster") != 0);
+  check_clean_heap();
+
+  mock_reset(16384U);
+  CHECK(run_tool(filtered, sizeof(filtered) / sizeof(filtered[0])) == 0);
+  CHECK(mock.config_count == 2U);
+  CHECK(mock.config_flags[0] ==
+        (ZZ9K_MEDIA_SUBPICTURE_FORCED_ONLY | ZZ9K_MEDIA_SUBPICTURE_FILTER));
+  CHECK(mock.config_flags[1] == ZZ9K_MEDIA_SUBPICTURE_FILTER);
+  CHECK(strstr(log_text, "flags 0x5 raster") != 0);
+  CHECK(strstr(log_text, "flags 0x4 raster") != 0);
+  check_clean_heap();
+}
+
 int main(void)
 {
+  test_filter_option();
   test_constrained_window();
   test_loop_and_jump();
   test_window_cap_and_abort();

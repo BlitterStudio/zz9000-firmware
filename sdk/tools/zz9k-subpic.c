@@ -72,6 +72,7 @@ typedef struct SubpicOptions {
   uint64_t base_pts;        /* PTS of the first picture, when given */
   int have_base;
   int overlay;
+  int filter;               /* FILTER on every CONFIG: filtered scaling */
   int checksum;
   int list;
   ZZ9KMediaOutOptions out;  /* format and size of the shared-buffer output */
@@ -161,6 +162,8 @@ static void usage(void)
   printf("             less room\n");
   printf("  -p PTS     raw PTS of the first picture (default: read from the\n");
   printf("             stream's first video packet)\n");
+  printf("  -F         ask for filtered scaling of the layer (FILTER on every\n");
+  printf("             CONFIG); the default is nearest-pixel scaling\n");
   printf("  -x         skip the checksum\n");
   printf("scenarios:\n");
   for (i = 0U; i < ZZ9K_SUBPIC_SCN_COUNT; i++) {
@@ -289,6 +292,9 @@ static int parse(int argc, char **argv, SubpicOptions *o)
       break;
     case 'O':
       o->overlay = 1;
+      break;
+    case 'F':
+      o->filter = 1;
       break;
     case 'x':
       o->checksum = 0;
@@ -529,6 +535,9 @@ static void send_config(const ZZ9KSubpicEvent *ev)
   desc.session = run.session;
   desc.source = ZZ9K_MEDIA_SUBPICTURE_SOURCE_HOST;
   desc.flags = ev->what;
+  if (run.options->filter) {
+    desc.flags |= ZZ9K_MEDIA_SUBPICTURE_FILTER;
+  }
   desc.raster_width = run.raster_width;
   desc.raster_height = run.raster_height;
   status = zz9k_media_session_subpicture_config(run.ctx, &desc, &result);
