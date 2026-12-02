@@ -280,7 +280,9 @@ static void test_config_clut_unit(void)
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU |
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 |
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY |
-	               SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST));
+	               SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST |
+	               SDK_MEDIA_SUBPICTURE_SUPPORT_FILTER));
+	CHECK(v[3] == 0x70302U);
 	/* Another session sees nothing. */
 	status(SESSION + 1U, &flags, v);
 	CHECK(flags == 0U && v[0] == 0U && v[3] == 0U);
@@ -296,7 +298,7 @@ static void test_config_rules(void)
 	CHECK(config(SESSION, SDK_MEDIA_SUBPICTURE_SOURCE_STREAM, 0U, 0U, 352U,
 	             288U) == SDK_STATUS_UNSUPPORTED);
 	CHECK(l->session == 0U && layer_blocks() == 0U);
-	CHECK(config(SESSION, SDK_MEDIA_SUBPICTURE_SOURCE_HOST,
+	CHECK(config(SESSION, SDK_MEDIA_SUBPICTURE_SOURCE_STREAM,
 	             SDK_MEDIA_SUBPICTURE_FILTER, 0U, 352U, 288U) ==
 	      SDK_STATUS_UNSUPPORTED);
 	CHECK(l->session == 0U && layer_blocks() == 0U);
@@ -1034,6 +1036,90 @@ static void test_held_block(void)
 	sdk_media_layer_dropped();
 }
 
+/* The snapshot's filter flag follows the last CONFIG and is set when a
+ * picture resolves. */
+static void test_filter_flag(void)
+{
+	const struct SDKMediaLayer *l = sdk_media_layer_state();
+	struct SDKMediaLayerSnapshot snap;
+	uint32_t flags;
+	uint64_t v[4];
+
+	fresh();
+	memset(&snap, 0, sizeof(snap));
+	/* HOST accepts FILTER. */
+	CHECK(config_host(SDK_MEDIA_SUBPICTURE_FILTER) == SDK_STATUS_OK);
+	CHECK(l->session == SESSION && layer_blocks() >= 1U);
+	status(SESSION, &flags, v);
+	CHECK(v[3] == 0x70302U);
+	CHECK(clut(0xFFFFFFFFU, 0xFFFFFFFFU) == SDK_STATUS_OK);
+	CHECK(send_next(0U) == SDK_STATUS_OK);
+
+	/* A picture resolved after the CONFIG carries the flag, with a unit and
+	 * without one. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 100U, 16U, 16U, 1) == 1);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_VALID) != 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) != 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+	CHECK(clear(SESSION) == SDK_STATUS_OK);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 200U, 16U, 16U, 1) == 0);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_UNIT) == 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+
+	/* A raster change keeps it. */
+	CHECK(config(SESSION, SDK_MEDIA_SUBPICTURE_SOURCE_HOST,
+	             SDK_MEDIA_SUBPICTURE_FILTER, (720U << 16) | 480U, 352U,
+	             288U) == SDK_STATUS_OK);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 300U, 16U, 16U, 1) == 0);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK(snap.raster_h == 480U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+
+	/* A CONFIG without FILTER clears it. */
+	CHECK(config_host(0U) == SDK_STATUS_OK);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 400U, 16U, 16U, 1) == 0);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) == 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+
+	/* CONFIG off clears the layer, and the next CONFIG without FILTER
+	 * starts clear. */
+	CHECK(config_host(SDK_MEDIA_SUBPICTURE_FILTER) == SDK_STATUS_OK);
+	CHECK(config(SESSION, SDK_MEDIA_SUBPICTURE_SOURCE_OFF, 0U, 0U, 352U,
+	             288U) == SDK_STATUS_OK);
+	CHECK(l->session == 0U && l->filter == 0U);
+	CHECK(config_host(0U) == SDK_STATUS_OK);
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 500U, 16U, 16U, 1) == 0);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_VALID) != 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) == 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+
+	/* A snapshot resolved before the CONFIG keeps the flag clear in the
+	 * committed copy; the next resolve sets it. */
+	CHECK(sdk_media_layer_resolve_present(SESSION, 1, 600U, 16U, 16U, 1) == 0);
+	CHECK(config_host(SDK_MEDIA_SUBPICTURE_FILTER) == SDK_STATUS_OK);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_VALID) != 0U &&
+	      (snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) == 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+	(void)sdk_media_layer_commit(SESSION, 0U, &snap);
+	CHECK((snap.flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U);
+	sdk_media_layer_enqueued();
+	sdk_media_layer_retire(1);
+}
+
 static void test_pending_and_pins(void)
 {
 	const struct SDKMediaLayer *l = sdk_media_layer_state();
@@ -1173,6 +1259,7 @@ int main(void)
 	test_raster_change();
 	test_memory();
 	test_held_block();
+	test_filter_flag();
 	test_pending_and_pins();
 	test_no_map_no_layer();
 	test_reset();

@@ -68,6 +68,7 @@
 #define SDK_MEDIA_LAYER_SNAP_HELD_SOURCE 0x10U /* build the picture from the held block */
 #define SDK_MEDIA_LAYER_SNAP_CLOCK 0x20U      /* `pts` is the picture's raw PTS */
 #define SDK_MEDIA_LAYER_SNAP_UNIT_START 0x40U /* `unit_start` is known */
+#define SDK_MEDIA_LAYER_SNAP_FILTER 0x80U     /* scale the layer by area averaging */
 
 /* What core 1 needs to draw one picture. Core 0 writes it into the coherent
  * media session struct before it queues the job and does not touch it again
@@ -187,6 +188,7 @@ struct SDKMediaLayer {
 	uint32_t session;         /* 0: no layer; all other fields are zero */
 	uint8_t forced_only;
 	uint8_t hold_last;
+	uint8_t filter;           /* CONFIG asked for filtered scaling */
 	uint8_t map_nomem;        /* the map cache could not be allocated */
 	uint8_t held_nomem;       /* the held block could not be allocated */
 	uint8_t clock_known;      /* the raw PTS of the last presented picture */

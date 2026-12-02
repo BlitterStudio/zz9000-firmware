@@ -418,8 +418,7 @@ uint16_t sdk_media_layer_config(uint32_t session, const uint32_t arg[10],
 	               SDK_MEDIA_SUBPICTURE_FILTER)) != 0U ||
 	    (raster_w == 0U) != (raster_h == 0U))
 		return SDK_STATUS_BAD_REQUEST;
-	if (source == SDK_MEDIA_SUBPICTURE_SOURCE_STREAM ||
-	    (flags & SDK_MEDIA_SUBPICTURE_FILTER) != 0U)
+	if (source == SDK_MEDIA_SUBPICTURE_SOURCE_STREAM)
 		return SDK_STATUS_UNSUPPORTED;
 	if (source == SDK_MEDIA_SUBPICTURE_SOURCE_OFF) {
 		layer_off();
@@ -444,6 +443,7 @@ uint16_t sdk_media_layer_config(uint32_t session, const uint32_t arg[10],
 	layer.session = session;
 	layer.forced_only = (flags & SDK_MEDIA_SUBPICTURE_FORCED_ONLY) != 0U;
 	layer.hold_last = (flags & SDK_MEDIA_SUBPICTURE_HOLD_LAST) != 0U;
+	layer.filter = (flags & SDK_MEDIA_SUBPICTURE_FILTER) != 0U;
 	if (!layer.hold_last && layer.held_addr != 0U)
 		held_release();
 	layer.raster_w = (uint16_t)raster_w;
@@ -554,7 +554,8 @@ void sdk_media_layer_status(uint32_t session, uint32_t *flags,
 	           SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU |
 	           SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 |
 	           SDK_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY |
-	           SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST;
+	           SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST |
+	           SDK_MEDIA_SUBPICTURE_SUPPORT_FILTER;
 }
 
 const struct SDKMediaLayer *sdk_media_layer_state(void)
@@ -767,7 +768,8 @@ static int resolve(unsigned kind, int known, uint64_t pts, uint32_t w,
 	sdk_subpic_select(layer.units, layer.n_units, &layer.clut,
 	                  &layer.highlight, known, pts, layer.forced_only, sel);
 	s->flags = SDK_MEDIA_LAYER_SNAP_VALID |
-	           (sel->clock_known ? SDK_MEDIA_LAYER_SNAP_CLOCK : 0U);
+	           (sel->clock_known ? SDK_MEDIA_LAYER_SNAP_CLOCK : 0U) |
+	           (layer.filter ? SDK_MEDIA_LAYER_SNAP_FILTER : 0U);
 	s->raster_w = layer.raster_w;
 	s->raster_h = layer.raster_h;
 	s->pts = sel->pts;
