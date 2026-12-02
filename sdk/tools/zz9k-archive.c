@@ -5193,6 +5193,41 @@ static uint32_t zz9k_archive_probe_seed(void)
   return zz9k_archive_probe_entropy() ^ (counter * 2654435761U);
 }
 
+/* Longest final-component stem kept in staging and backup names. */
+#define ZZ9K_ARCHIVE_STAGING_STEM_MAX 21U
+/* Characters FFS without long names keeps of a name. */
+#define ZZ9K_ARCHIVE_SHORT_NAME_MAX 30U
+
+/* Would `candidate` open the same file as `name` (both final components)?
+   AmigaDOS compares names without case, and FFS without long names keeps
+   only the first 30 characters of each, so a candidate that agrees with
+   the name that far is the same file there. Candidates are at most 30
+   characters long. */
+static int zz9k_archive_staging_aliases_name(const char *candidate,
+                                             const char *name)
+{
+  uint32_t i;
+
+  for (i = 0U; i < ZZ9K_ARCHIVE_SHORT_NAME_MAX; i++) {
+    char a = candidate[i];
+    char b = name[i];
+
+    if (a >= 'A' && a <= 'Z') {
+      a = (char)(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (char)(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return 0;
+    }
+    if (a == '\0') {
+      return 1;
+    }
+  }
+  return 1;
+}
+
 static int zz9k_archive_probe_sibling(char *dst,
                                       const char *path,
                                       const char *base,
@@ -5205,18 +5240,20 @@ static int zz9k_archive_probe_sibling(char *dst,
 
   /* Staging names are transient (renamed onto the destination or
      removed), so only legality and uniqueness matter -- not identity.
-     Trim the final component so the longest suffix still fits common
-     filesystem component limits (Amiga FFS: 107 bytes; POSIX: 255):
-     an untrimmed near-limit basename would make every probe an
-     ENAMETOOLONG "free" name that fopen then rejects. 96 + ".zz9k-t31"
-     (9) + NUL fits the tightest of them. */
+     Trim the final component so the longest suffix still fits the
+     tightest common component limit: 30 characters on FFS volumes
+     without long names. FFS truncates a longer name instead of failing,
+     so an untrimmed "<name>.zz9k-tN" and "<name>.zz9k-oN" both collapse
+     onto the same 30 characters: once the staged file exists every
+     backup probe finds it and --overwrite reports the backup name
+     unavailable. 21 + ".zz9k-t31" (9) = 30. */
   while (comp_start > 0U && path[comp_start - 1U] != '/' &&
          path[comp_start - 1U] != ':' &&
          path[comp_start - 1U] != '\\') {
     comp_start--;
   }
-  if (path_len - comp_start > 96U) {
-    path_len = comp_start + 96U;
+  if (path_len - comp_start > ZZ9K_ARCHIVE_STAGING_STEM_MAX) {
+    path_len = comp_start + ZZ9K_ARCHIVE_STAGING_STEM_MAX;
   }
   for (attempt = 0U; attempt < 32U; attempt++) {
     uint32_t slot = (seed + attempt) % 32U;
@@ -5227,7 +5264,12 @@ static int zz9k_archive_probe_sibling(char *dst,
       sprintf(dst, "%.*s%s%u", (int)path_len, path, tag,
               (unsigned int)slot);
     }
-    if (!zz9k_archive_path_exists(dst)) {
+    /* A trimmed stem plus suffix can spell the destination itself, e.g.
+       for a member named "<21 characters>.zz9k-tmp": staging there would
+       write the destination directly. */
+    if (!zz9k_archive_staging_aliases_name(dst + comp_start,
+                                           path + comp_start) &&
+        !zz9k_archive_path_exists(dst)) {
       return 1;
     }
   }

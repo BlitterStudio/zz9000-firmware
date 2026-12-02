@@ -10,6 +10,7 @@
 #define ZZ9K_ARCHIVE_NO_MAIN 1
 #include "../tools/zz9k-archive.c"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -5639,7 +5640,7 @@ static int test_staged_extract_handles_long_basename(void)
   int rc = 0;
   uint32_t i;
 
-  memset(name, 'L', 100U); /* > the 96-byte staging trim */
+  memset(name, 'L', 100U); /* > the staging stem trim */
   name[100] = '\0';
   if (!make_lha_lh0_named(name, "data", lha, &lha_len)) return 1;
   if (!write_test_file(path, lha, lha_len)) return 2;
@@ -5673,9 +5674,9 @@ static int test_staged_extract_handles_long_basename(void)
     char leftover[320];
 
     if (i == 0U) {
-      sprintf(leftover, "%s/%.96s.zz9k-tmp", out_dir, name);
+      sprintf(leftover, "%s/%.21s.zz9k-tmp", out_dir, name);
     } else {
-      sprintf(leftover, "%s/%.96s.zz9k-t%u", out_dir, name,
+      sprintf(leftover, "%s/%.21s.zz9k-t%u", out_dir, name,
               (unsigned int)i);
     }
     file = fopen(leftover, "rb");
@@ -5693,6 +5694,68 @@ out:
   remove(out_dir);
   remove(path);
   return rc;
+}
+
+/* FFS without long names keeps 30 characters of a component and drops the
+ * rest. Staging and backup names must fit 30 characters, or a staged
+ * "<name>.zz9k-tN" and every "<name>.zz9k-oN" backup probe collapse onto the
+ * same name for a 24+ character member and --overwrite skips the member. */
+static int staging_component_length(const char *path)
+{
+  const char *slash = strrchr(path, '/');
+
+  return (int)strlen(slash ? slash + 1 : path);
+}
+
+static int test_staging_names_fit_short_ffs_names(void)
+{
+  const char *path = "archive_tool_ffs_out/vlinkmirror.device.020-030";
+  char staged[128];
+  char backup[128];
+  int attempt;
+
+  for (attempt = 0; attempt < 64; attempt++) {
+    if (!zz9k_archive_probe_sibling(staged, path, ".zz9k-tmp", ".zz9k-t") ||
+        !zz9k_archive_probe_sibling(backup, path, ".zz9k-old", ".zz9k-o")) {
+      return 1;
+    }
+    if (staging_component_length(staged) > 30 ||
+        staging_component_length(backup) > 30) {
+      return 2;
+    }
+  }
+  return 0;
+}
+
+/* A member whose own name is a trimmed stem plus a staging suffix, in any
+ * case, must never be staged under its own name: the probe has 32 slots, and
+ * 64 calls with a fresh seed each cover all of them. */
+static int test_staging_names_skip_the_destination(void)
+{
+  const char *path = "archive_tool_ffs_out/ABCDEFGHIJKLMNOPQRSTU.ZZ9K-TMP";
+  const char *name = strrchr(path, '/') + 1;
+  char staged[128];
+  int attempt;
+
+  for (attempt = 0; attempt < 64; attempt++) {
+    const char *component;
+    size_t i;
+
+    if (!zz9k_archive_probe_sibling(staged, path, ".zz9k-tmp", ".zz9k-t")) {
+      return 1;
+    }
+    component = strrchr(staged, '/') + 1;
+    for (i = 0U; component[i] != '\0' && name[i] != '\0'; i++) {
+      if (tolower((unsigned char)component[i]) !=
+          tolower((unsigned char)name[i])) {
+        break;
+      }
+    }
+    if (component[i] == '\0' && name[i] == '\0') {
+      return 2; /* staged under the destination's own name */
+    }
+  }
+  return 0;
 }
 
 static int test_lha_list_file_grows_and_streams(void)
@@ -8486,6 +8549,16 @@ int main(void)
   if (rc) {
     printf("test_staged_extract_handles_long_basename failed: %d\n", rc);
     return 580 + rc;
+  }
+  rc = test_staging_names_fit_short_ffs_names();
+  if (rc) {
+    printf("test_staging_names_fit_short_ffs_names failed: %d\n", rc);
+    return 640 + rc;
+  }
+  rc = test_staging_names_skip_the_destination();
+  if (rc) {
+    printf("test_staging_names_skip_the_destination failed: %d\n", rc);
+    return 650 + rc;
   }
   rc = test_zip_backslash_names_are_normalized();
   if (rc) {
