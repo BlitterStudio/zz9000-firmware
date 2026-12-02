@@ -188,12 +188,13 @@ static void test_config(void)
         ZZ9K_STATUS_OK);
   CHECK(arg(&request, 0) == 0U && arg(&request, 3) == 0U);
 
-  /* STREAM is the card's to refuse, not the builder's; FILTER is a flag the
-   * builder passes through like any other */
+  /* The builder passes STREAM and FILTER through; the card decides. */
   desc.source = ZZ9K_MEDIA_SUBPICTURE_SOURCE_STREAM;
   desc.flags = ZZ9K_MEDIA_SUBPICTURE_FILTER;
   CHECK(zz9k_request_media_session_subpicture_config(&request, &desc) ==
         ZZ9K_STATUS_OK);
+  CHECK(arg(&request, 0) == ZZ9K_MEDIA_SUBPICTURE_SOURCE_STREAM &&
+        arg(&request, 2) == ZZ9K_MEDIA_SUBPICTURE_FILTER);
 
   desc.flags = 0U;
   desc.source = ZZ9K_MEDIA_SUBPICTURE_SOURCE_HOST;
