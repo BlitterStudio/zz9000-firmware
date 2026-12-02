@@ -10,6 +10,7 @@
 #define ZZ9K_ARCHIVE_NO_MAIN 1
 #include "../tools/zz9k-archive.c"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -5726,6 +5727,37 @@ static int test_staging_names_fit_short_ffs_names(void)
   return 0;
 }
 
+/* A member whose own name is a trimmed stem plus a staging suffix, in any
+ * case, must never be staged under its own name: the probe has 32 slots, and
+ * 64 calls with a fresh seed each cover all of them. */
+static int test_staging_names_skip_the_destination(void)
+{
+  const char *path = "archive_tool_ffs_out/ABCDEFGHIJKLMNOPQRSTU.ZZ9K-TMP";
+  const char *name = strrchr(path, '/') + 1;
+  char staged[128];
+  int attempt;
+
+  for (attempt = 0; attempt < 64; attempt++) {
+    const char *component;
+    size_t i;
+
+    if (!zz9k_archive_probe_sibling(staged, path, ".zz9k-tmp", ".zz9k-t")) {
+      return 1;
+    }
+    component = strrchr(staged, '/') + 1;
+    for (i = 0U; component[i] != '\0' && name[i] != '\0'; i++) {
+      if (tolower((unsigned char)component[i]) !=
+          tolower((unsigned char)name[i])) {
+        break;
+      }
+    }
+    if (component[i] == '\0' && name[i] == '\0') {
+      return 2; /* staged under the destination's own name */
+    }
+  }
+  return 0;
+}
+
 static int test_lha_list_file_grows_and_streams(void)
 {
   const char *path = "archive_tool_grow.tmp";
@@ -8522,6 +8554,11 @@ int main(void)
   if (rc) {
     printf("test_staging_names_fit_short_ffs_names failed: %d\n", rc);
     return 640 + rc;
+  }
+  rc = test_staging_names_skip_the_destination();
+  if (rc) {
+    printf("test_staging_names_skip_the_destination failed: %d\n", rc);
+    return 650 + rc;
   }
   rc = test_zip_backslash_names_are_normalized();
   if (rc) {

@@ -5195,6 +5195,38 @@ static uint32_t zz9k_archive_probe_seed(void)
 
 /* Longest final-component stem kept in staging and backup names. */
 #define ZZ9K_ARCHIVE_STAGING_STEM_MAX 21U
+/* Characters FFS without long names keeps of a name. */
+#define ZZ9K_ARCHIVE_SHORT_NAME_MAX 30U
+
+/* Would `candidate` open the same file as `name` (both final components)?
+   AmigaDOS compares names without case, and FFS without long names keeps
+   only the first 30 characters of each, so a candidate that agrees with
+   the name that far is the same file there. Candidates are at most 30
+   characters long. */
+static int zz9k_archive_staging_aliases_name(const char *candidate,
+                                             const char *name)
+{
+  uint32_t i;
+
+  for (i = 0U; i < ZZ9K_ARCHIVE_SHORT_NAME_MAX; i++) {
+    char a = candidate[i];
+    char b = name[i];
+
+    if (a >= 'A' && a <= 'Z') {
+      a = (char)(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (char)(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return 0;
+    }
+    if (a == '\0') {
+      return 1;
+    }
+  }
+  return 1;
+}
 
 static int zz9k_archive_probe_sibling(char *dst,
                                       const char *path,
@@ -5232,7 +5264,12 @@ static int zz9k_archive_probe_sibling(char *dst,
       sprintf(dst, "%.*s%s%u", (int)path_len, path, tag,
               (unsigned int)slot);
     }
-    if (!zz9k_archive_path_exists(dst)) {
+    /* A trimmed stem plus suffix can spell the destination itself, e.g.
+       for a member named "<21 characters>.zz9k-tmp": staging there would
+       write the destination directly. */
+    if (!zz9k_archive_staging_aliases_name(dst + comp_start,
+                                           path + comp_start) &&
+        !zz9k_archive_path_exists(dst)) {
       return 1;
     }
   }
