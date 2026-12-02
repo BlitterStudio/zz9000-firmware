@@ -77,6 +77,10 @@ static uint16_t mock_fence_color(uint32_t rgba)
  * RasterIX rows count up from the bottom (the backend sends height - y), so
  * row r lands in memory row height - 1 - r. */
 static int s_capture_coverage;
+static int s_capture_tex_env;
+static unsigned s_tex_env_count;
+static unsigned s_tex_clamped_draws;
+static uint32_t s_tex_env_words[2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -122,6 +126,21 @@ static void mock_render_packet(struct mock_platform *p)
                 assert(words >= RIX_TRIANGLE_WORDS);
                 mock_cover_triangle(&p->packet[index + 1U]);
             }
+            if (s_capture_tex_env) {
+                uint32_t offset;
+
+                for (offset = 0U; offset < words; offset += RIX_TRIANGLE_WORDS) {
+                    const uint32_t *descriptor = &p->packet[index + 1U + offset];
+                    float s, q;
+
+                    memcpy(&s, &descriptor[RIX_WORD_TEXTURE], sizeof(s));
+                    memcpy(&q, &descriptor[RIX_WORD_TEXTURE + 2U], sizeof(q));
+                    /* The descriptor keeps S/Q at five, so clamp selects the
+                     * right texel. Legacy tile subtraction would select left. */
+                    if (s > 4.99f * q && s < 5.01f * q)
+                        ++s_tex_clamped_draws;
+                }
+            }
             index += words;
             continue;
         }
@@ -131,6 +150,10 @@ static void mock_render_packet(struct mock_platform *p)
                 p->color_address = p->packet[index + 1U];
             else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_CLEAR_COLOR))
                 p->clear_color = mock_fence_color(p->packet[index + 1U]);
+            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
+                assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
+                s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
+            }
             ++index;
         } else if ((command & 0xf0000000U) == RIX_OP_FRAMEBUFFER &&
                    (command & 0xffU) == (RIX_FRAMEBUFFER_MEMSET |
@@ -394,6 +417,25 @@ static void test_state_mapper_fallback_rules(void)
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT), "backend disabled/absent") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_FORCED_CPU), "forced CPU") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_REJECTED), "draw rejected") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_GL13_TEXTURE), "gl13 texturing") == 0);
+
+    /* 1i. GL 1.3 texturing state is CPU only, for every flag. */
+    {
+        const uint32_t flags[] = {
+            ZZ9K_MGL_GL13_UNITS, ZZ9K_MGL_GL13_COMBINE, ZZ9K_MGL_GL13_CUBE,
+            ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_GL13_TEXGEN, ZZ9K_MGL_GL13_LOD_BIAS
+        };
+        size_t k;
+
+        for (k = 0U; k < sizeof(flags) / sizeof(flags[0]); ++k) {
+            state.gl13_flags = flags[k];
+            minigl_rix_backend_set_state(&backend, &state);
+            assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        }
+        state.gl13_flags = 0U;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    }
 
     printf("PASS: test_state_mapper_fallback_rules\n");
 }
@@ -601,6 +643,92 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     minigl_raster_set_rix_platform(NULL);
 
     printf("PASS: test_wire_v9_draw_routing_and_fallback\n");
+}
+
+/* Wire state that needs the GL 1.3 sampler or combiner keeps the draw on the
+ * CPU rasterizer and records why; removing it restores hardware routing at
+ * the next frame boundary. */
+static void test_gl13_state_routes_to_cpu(void)
+{
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    uint8_t packet[512];
+    uint8_t state_packet[64];
+    uint8_t present_packet[24];
+    uint8_t *q;
+    uint32_t obj_payload = 8 + 3 * 76;
+    uint32_t packet_bytes = 16 + 8 + obj_payload;
+    uint32_t sw_before, hw_before;
+    int v;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    minigl_raster_reset_frame_counters();
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, packet_bytes);
+    mw_put_be32(packet + 12, 1);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, obj_payload);
+    mw_put_be32(packet + 24, 4);
+    mw_put_be32(packet + 28, 3);
+    q = packet + 32;
+    for (v = 0; v < 3; ++v) {
+        static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+
+        mw_put_bef(q, xy[v][0]);
+        mw_put_bef(q + 4, xy[v][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+        q += 76;
+    }
+    assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+    assert(minigl_raster_draws_hardware() >= 1U);
+
+    /* An enabled third texture unit is a GL 1.3 state. */
+    memset(state_packet, 0, sizeof(state_packet));
+    mw_put_be32(state_packet, MW_MAGIC);
+    mw_put_be32(state_packet + 4, MW_VERSION);
+    mw_put_be32(state_packet + 8, 16 + 8 + 24);
+    mw_put_be32(state_packet + 12, 1);
+    mw_put_be32(state_packet + 16, MW_STATE);
+    mw_put_be32(state_packet + 20, 24);
+    mw_put_be32(state_packet + 24, MW_TEXTURE_STAGE);
+    mw_put_be32(state_packet + 28, 4);
+    mw_put_be32(state_packet + 32, 2);
+    mw_put_be32(state_packet + 36, 1);
+    mw_put_be32(state_packet + 40, 1);
+    mw_put_be32(state_packet + 44, MW_GL_MODULATE);
+    assert(mw_host_submit(c, state_packet, 16 + 8 + 24) == MW_STATUS_OK);
+    minigl_raster_reset_frame_counters();
+    sw_before = minigl_raster_draws_software();
+    assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+    assert(minigl_raster_draws_software() > sw_before);
+    assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+
+    mw_put_be32(state_packet + 40, 0);
+    assert(mw_host_submit(c, state_packet, 16 + 8 + 24) == MW_STATUS_OK);
+    memset(present_packet, 0, sizeof(present_packet));
+    mw_put_be32(present_packet, MW_MAGIC);
+    mw_put_be32(present_packet + 4, MW_VERSION);
+    mw_put_be32(present_packet + 8, sizeof(present_packet));
+    mw_put_be32(present_packet + 12, 1);
+    mw_put_be32(present_packet + 16, MW_PRESENT);
+    assert(mw_host_submit(c, present_packet, sizeof(present_packet)) == MW_STATUS_OK);
+    hw_before = minigl_raster_draws_hardware();
+    assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+    assert(minigl_raster_draws_hardware() > hw_before);
+
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_gl13_state_routes_to_cpu\n");
 }
 
 static void put_blit_request(uint8_t *request)
@@ -1120,11 +1248,10 @@ static void test_backend_disable_cpu_rerender_present(void)
 static uint32_t submit_single_command(mw_ctx *c, uint32_t opcode,
                                       const uint8_t *payload, uint32_t payload_bytes)
 {
-    uint8_t packet[64];
+    uint8_t packet[512];
     uint32_t packet_bytes = 24U + payload_bytes;
 
     assert(packet_bytes <= sizeof(packet));
-    memset(packet, 0, sizeof(packet));
     mw_put_be32(packet, MW_MAGIC);
     mw_put_be32(packet + 4, MW_VERSION);
     mw_put_be32(packet + 8, packet_bytes);
@@ -1621,6 +1748,210 @@ static void wire_image(mw_ctx *c, uint32_t name, uint32_t level, uint32_t intern
     assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
 }
 
+static void wire_combine(mw_ctx *c, const uint32_t values[17])
+{
+    uint8_t payload[8 + 17 * 4];
+    unsigned i;
+
+    mw_put_be32(payload, MW_TEXTURE_COMBINE);
+    mw_put_be32(payload + 4, 17U);
+    for (i = 0U; i < 17U; ++i)
+        mw_put_be32(payload + 8U + i * 4U, values[i]);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+static void test_gl13_combine_routing(void)
+{
+    static const uint8_t texel[8] = { 0, 0, 0, 0, 170, 136, 68, 221 };
+    static const float pos[3][2] = { { -0.75f, -0.75f }, { 0.75f, -0.75f }, { 0.0f, 0.75f } };
+    uint32_t combine[17] = {
+        0, MW_GL_SUBTRACT, MW_GL_REPLACE,
+        MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_TEXTURE0 + 1U,
+        MW_GL_TEXTURE0, MW_GL_TEXTURE0 + 2U, MW_GL_TEXTURE0 + 3U,
+        MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+        MW_GL_ONE_MINUS_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA,
+        0x40000000U, 0x40800000U
+    };
+    uint8_t stage[24] = { 0 }, color[28] = { 0 }, tri[8 + 3 * MW_OBJECT_BYTES] = { 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    unsigned i;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    wire_image(c, 1, 0, 0x1908, 2, 1, 0x1908, texel, sizeof(texel));
+    wire_param(c, 1, 0x2801, 0x2600); /* NEAREST */
+    wire_param(c, 1, 0x2800, 0x2600);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP_TO_EDGE);
+    mw_put_be32(stage, MW_TEXTURE_STAGE);
+    mw_put_be32(stage + 4, 4);
+    mw_put_be32(stage + 12, 1);
+    mw_put_be32(stage + 16, 1);
+    mw_put_be32(stage + 20, MW_GL_COMBINE);
+    assert(submit_single_command(c, MW_STATE, stage, sizeof(stage)) == MW_STATUS_OK);
+    mw_put_be32(color, MW_TEXTURE_ENV_COLOR);
+    mw_put_be32(color + 4, 5);
+    mw_put_bef(color + 12, 238.0f / 255.0f);
+    mw_put_bef(color + 16, 34.0f / 255.0f);
+    mw_put_bef(color + 20, 170.0f / 255.0f);
+    mw_put_bef(color + 24, 1.0f);
+    assert(submit_single_command(c, MW_STATE, color, sizeof(color)) == MW_STATUS_OK);
+    mw_put_be32(tri, 4);
+    mw_put_be32(tri + 4, 3);
+    for (i = 0U; i < 3U; ++i) {
+        uint8_t *v = tri + 8U + i * MW_OBJECT_BYTES;
+
+        mw_put_bef(v, pos[i][0]);
+        mw_put_bef(v + 4, pos[i][1]);
+        mw_put_bef(v + 12, 1.0f);
+        mw_put_bef(v + 16, 60.0f / 255.0f);
+        mw_put_bef(v + 20, 40.0f / 255.0f);
+        mw_put_bef(v + 24, 20.0f / 255.0f);
+        mw_put_bef(v + 28, 1.0f);
+        mw_put_bef(v + 32, 5.0f); /* S beyond the legacy tile adjustment */
+        mw_put_bef(v + 44, 1.0f); /* texture 0 Q */
+    }
+
+    minigl_raster_reset_frame_counters();
+    s_tex_env_count = 0U;
+    s_tex_clamped_draws = 0U;
+    s_capture_tex_env = 1;
+    /* A local crossbar alias is GL_TEXTURE. Unused remote sources are ignored. */
+    wire_combine(c, combine);
+    assert(submit_single_command(c, MW_DRAW_OBJECT, tri, sizeof(tri)) == MW_STATUS_OK);
+    combine[1] = MW_GL_INTERPOLATE;
+    combine[3] = MW_GL_CONSTANT;
+    combine[5] = 0x1702U; /* GL_TEXTURE */
+    combine[11] = MW_GL_SRC_ALPHA;
+    combine[12] = MW_GL_SRC_ALPHA;
+    combine[15] = combine[16] = 0x3f800000U;
+    wire_combine(c, combine);
+    assert(submit_single_command(c, MW_DRAW_OBJECT, tri, sizeof(tri)) == MW_STATUS_OK);
+    assert(minigl_raster_draws_hardware() == 2U && minigl_raster_draws_software() == 0U);
+    /* The later sampler and combiner must not alter either recorded draw. */
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_MIRRORED_REPEAT);
+    combine[3] = MW_GL_TEXTURE0 + 1U;
+    wire_combine(c, combine);
+    assert(minigl_raster_finish());
+    s_capture_tex_env = 0;
+    assert(s_tex_env_count == 2U);
+    assert(s_tex_clamped_draws == 2U);
+    /* These two emitted words are also exercised by texenv_modulate_tb.v. */
+    assert(s_tex_env_words[0] == 0x49280205U);
+    assert(s_tex_env_words[1] == 0x00280244U);
+
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    minigl_raster_reset_frame_counters();
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_REPEAT);
+    assert(submit_single_command(c, MW_DRAW_OBJECT, tri, sizeof(tri)) == MW_STATUS_OK);
+    assert(minigl_raster_draws_hardware() == 0U && minigl_raster_draws_software() == 1U);
+    assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    puts("PASS: test_gl13_combine_routing");
+}
+
+static void test_gl13_combine_precision(void)
+{
+    static const uint32_t modes[] = {
+        MW_GL_REPLACE, MW_GL_MODULATE, MW_GL_ADD, MW_GL_ADD_SIGNED,
+        MW_GL_INTERPOLATE, MW_GL_SUBTRACT,
+        MW_GL_DOT3_RGB, MW_GL_DOT3_RGBA, MW_GL_DOT3_RGB_EXT, MW_GL_DOT3_RGBA_EXT,
+        MW_GL_MODULATE_ADD_ATI, MW_GL_MODULATE_SIGNED_ADD_ATI, MW_GL_MODULATE_SUBTRACT_ATI
+    };
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    mw_stage_state stage = { 0 };
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    uint32_t pixels[3] = { 0x170307ffU, 0x00ff00ffU, 0x0000ffffU };
+    unsigned i;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_rix_backend_init(&backend, &platform);
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, pixels + 1, 1, 1, 0));
+    minigl_rix_backend_tex_params(&backend, 1, 0x2600, 0x2600, MW_GL_REPEAT, MW_GL_REPEAT);
+    minigl_rix_backend_bind_texture(&backend, 0, 1);
+    state.depth_bits = 24;
+    state.blend_equation = 0x8006;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.gl13_flags = ZZ9K_MGL_GL13_COMBINE;
+    stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
+    stage.combine_alpha = MW_GL_REPLACE;
+    stage.rgb_scale = stage.alpha_scale = 1.0f;
+    stage.src_alpha[0] = MW_GL_TEXTURE0;
+    stage.operand_alpha[0] = MW_GL_SRC_ALPHA;
+    stage.src_rgb[0] = MW_GL_TEXTURE0;
+    stage.src_rgb[1] = MW_GL_PREVIOUS;
+    stage.src_rgb[2] = MW_GL_CONSTANT;
+    for (i = 0U; i < 3U; ++i)
+        stage.operand_rgb[i] = MW_GL_SRC_COLOR;
+
+    for (i = 0U; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        stage.combine_rgb = modes[i];
+        minigl_rix_backend_map_combine(&state, &stage);
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) ==
+               (i < 6U ? ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_GL13_TEXTURE));
+    }
+    stage.combine_rgb = MW_GL_REPLACE;
+    stage.src_rgb[0] = MW_GL_ONE;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    stage.combine_rgb = MW_GL_ADD;
+    stage.src_rgb[1] = MW_GL_CONSTANT;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+
+    stage.combine_rgb = MW_GL_REPLACE;
+    stage.src_rgb[0] = MW_GL_TEXTURE0;
+    stage.rgb_scale = 4.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, pixels, 1, 1));
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    stage.rgb_scale = 1.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    pixels[0] &= ~0xffU; /* a subimage can invalidate an opaque RGBA image's alpha */
+    assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, pixels, 1, 1));
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_RGB);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_ALPHA);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, pixels, 3, 1, 0));
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    minigl_rix_backend_bind_texture(&backend, 0, 2);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED);
+
+    /* A swizzle is safe only when the stored components already agree. */
+    {
+        const uint32_t colored = 0x446688aaU, luminance_alpha = 0x444444aaU;
+        const uint32_t intensity = 0x44444444U;
+        const uint16_t luma_class = ZZ9K_MGL_TEXCLASS_LUM_ALPHA << MINIGL_RIX_TEXTURE_CLASS_SHIFT;
+        const uint16_t int_class = ZZ9K_MGL_TEXCLASS_INTENSITY << MINIGL_RIX_TEXTURE_CLASS_SHIFT;
+
+        minigl_rix_backend_bind_texture(&backend, 0, 1);
+        assert(minigl_rix_backend_upload_texture(&backend, 1, 0, &colored, 1, 1, luma_class));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1,
+                                                   &luminance_alpha, 1, 1));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(minigl_rix_backend_upload_texture(&backend, 1, 0, &luminance_alpha, 1, 1, int_class));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, &intensity, 1, 1));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    }
+    puts("PASS: test_gl13_combine_precision");
+}
+
 static void wire_sub(mw_ctx *c, uint32_t name, uint32_t level, uint32_t x, uint32_t y,
                      uint32_t w, uint32_t h, uint32_t format,
                      const uint8_t *data, uint32_t data_bytes)
@@ -1833,6 +2164,9 @@ int main(void)
     test_texture_env_modes();
     test_second_pass_descriptor_derivation();
     test_wire_v9_draw_routing_and_fallback();
+    test_gl13_state_routes_to_cpu();
+    test_gl13_combine_routing();
+    test_gl13_combine_precision();
     test_cpu_present_orientation();
     test_rasterix_rgb565_present_orientation();
     test_rasterix_rgb565_span_presentation();

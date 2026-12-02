@@ -167,13 +167,9 @@ int rix_cmd_resolution(RixCmdWriter *writer, uint16_t width, uint16_t height)
                             ((uint32_t)(width & 0x7ffU)) | ((uint32_t)(height & 0x7ffU) << 16));
 }
 
-int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *state)
+uint32_t rix_tex_env_word(const RixTexEnvState *state)
 {
-    uint32_t value;
-    if (tmu != 0U || state == NULL) {
-        return 0;
-    }
-    value = ((uint32_t)(state->combine_rgb & 7U)) |
+    return ((uint32_t)(state->combine_rgb & 7U)) |
             ((uint32_t)(state->combine_alpha & 7U) << 3) |
             ((uint32_t)(state->src_rgb[0] & 3U) << 6) |
             ((uint32_t)(state->src_rgb[1] & 3U) << 8) |
@@ -189,7 +185,12 @@ int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *sta
             ((uint32_t)(state->operand_alpha[2] & 1U) << 26) |
             ((uint32_t)(state->shift_rgb & 3U) << 27) |
             ((uint32_t)(state->shift_alpha & 3U) << 29);
-    return rix_cmd_register(writer, RIX_REG_TMU0_TEX_ENV, value);
+}
+
+int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *state)
+{
+    return tmu == 0U && state != NULL &&
+           rix_cmd_register(writer, RIX_REG_TMU0_TEX_ENV, rix_tex_env_word(state));
 }
 
 int rix_cmd_tex_env_color(RixCmdWriter *writer, uint8_t tmu, uint32_t rgba)

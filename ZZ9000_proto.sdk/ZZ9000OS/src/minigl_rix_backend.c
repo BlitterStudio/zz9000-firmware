@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "minigl_rix_backend.h"
+#include "mw_state.h"
 #include "rix_texture.h"
 #include "minigl_platform.h"
 #include "minigl_profile.h"
@@ -70,6 +71,7 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #endif
 
 #include <string.h>
+#include <math.h>
 
 #define RIX_TIMEOUT 1000000U
 #define RIX_ASYNC_WAIT_LOG_US 1000000ULL
@@ -150,6 +152,109 @@ static int map_blend(uint16_t value, uint8_t *out)
     return 1;
 }
 
+#define RIX_COMBINE_VALID (UINT32_C(1) << 31)
+#define RIX_COMBINE_RGB 1U
+#define RIX_COMBINE_ALPHA 2U
+#define RIX_COMBINE_AMPLIFY 4U
+#define RIX_COMBINE_SWIZZLE_RGB 8U
+#define RIX_COMBINE_SWIZZLE_ALPHA 16U
+
+static unsigned combine_mode(uint32_t mode, uint8_t *out)
+{
+    switch (mode) {
+    case MW_GL_REPLACE: *out = RIX_TEX_REPLACE; return 1U;
+    case MW_GL_MODULATE: *out = RIX_TEX_MODULATE; return 2U;
+    case MW_GL_ADD: *out = RIX_TEX_ADD; return 2U;
+    case MW_GL_ADD_SIGNED: *out = RIX_TEX_ADD_SIGNED; return 2U;
+    case MW_GL_INTERPOLATE: *out = RIX_TEX_INTERPOLATE; return 3U;
+    case MW_GL_SUBTRACT: *out = RIX_TEX_SUBTRACT; return 2U;
+    /* TexEnv rounds the three DOT3 products before summing and multiplying
+     * by four; even the unscaled modes can exceed one RGB565 step. */
+    default: return 0U;
+    }
+}
+
+static int combine_arg(uint32_t source, uint32_t operand, int rgb, uint8_t *mapped_source,
+                        uint8_t *mapped_operand, unsigned *constants)
+{
+    switch (operand) {
+    case MW_GL_SRC_COLOR: *mapped_operand = RIX_TEXOP_SRC_COLOR; break;
+    case MW_GL_ONE_MINUS_SRC_COLOR: *mapped_operand = RIX_TEXOP_ONE_MINUS_SRC_COLOR; break;
+    case MW_GL_SRC_ALPHA: *mapped_operand = RIX_TEXOP_SRC_ALPHA; break;
+    case MW_GL_ONE_MINUS_SRC_ALPHA: *mapped_operand = RIX_TEXOP_ONE_MINUS_SRC_ALPHA; break;
+    default: return 0;
+    }
+    if (!rgb && *mapped_operand > RIX_TEXAOP_ONE_MINUS_SRC_ALPHA)
+        return 0;
+    switch (source) {
+    case 0x1702U: /* GL_TEXTURE */
+    case MW_GL_TEXTURE0: *mapped_source = RIX_TEXSRC_TEXTURE; break;
+    case MW_GL_PREVIOUS: /* At stage zero these both read the primary colour. */
+    case MW_GL_PRIMARY_COLOR: *mapped_source = RIX_TEXSRC_PRIMARY_COLOR; break;
+    case MW_GL_CONSTANT:
+        *constants |= 1U;
+        *mapped_source = RIX_TEXSRC_CONSTANT;
+        break;
+    case MW_GL_ZERO:
+    case MW_GL_ONE:
+        *constants |= 2U;
+        *mapped_source = RIX_TEXSRC_CONSTANT;
+        if (source == MW_GL_ONE)
+            *mapped_operand ^= 1U;
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state, const mw_stage_state *stage)
+{
+    RixTexEnvState env = { 0 };
+    unsigned nr, na, i, rgb_reads = 0U, alpha_reads = 0U, constants = 0U;
+    uint32_t inputs = 0U;
+
+    state->rix_combine_word = 0U;
+    state->rix_combine_inputs = 0U;
+    if ((state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) !=
+         ZZ9K_MGL_STATE_TEXTURE_2D_0 || stage->environment != MW_GL_COMBINE)
+        return;
+    nr = combine_mode(stage->combine_rgb, &env.combine_rgb);
+    na = combine_mode(stage->combine_alpha, &env.combine_alpha);
+    if (!nr || !na)
+        return;
+    env.shift_rgb = stage->rgb_scale == 4.0f ? 2U : stage->rgb_scale == 2.0f ? 1U : 0U;
+    env.shift_alpha = stage->alpha_scale == 4.0f ? 2U : stage->alpha_scale == 2.0f ? 1U : 0U;
+    for (i = 0U; i < nr; ++i) {
+        if (!combine_arg(stage->src_rgb[i], stage->operand_rgb[i], 1, &env.src_rgb[i],
+                         &env.operand_rgb[i], &constants))
+            return;
+        if (env.src_rgb[i] == RIX_TEXSRC_TEXTURE) {
+            inputs |= env.operand_rgb[i] <= RIX_TEXOP_ONE_MINUS_SRC_ALPHA ?
+                      RIX_COMBINE_ALPHA : RIX_COMBINE_RGB;
+            ++rgb_reads;
+        }
+    }
+    for (i = 0U; i < na; ++i) {
+        if (!combine_arg(stage->src_alpha[i], stage->operand_alpha[i], 0, &env.src_alpha[i],
+                         &env.operand_alpha[i], &constants))
+            return;
+        if (env.src_alpha[i] == RIX_TEXSRC_TEXTURE) {
+            inputs |= RIX_COMBINE_ALPHA;
+            ++alpha_reads;
+        }
+    }
+    if (constants == 3U)
+        return; /* No second constant register for live ZERO/ONE and GL_CONSTANT. */
+    if (constants == 2U)
+        state->tex_env_color[0] = 0U;
+    if ((rgb_reads && (rgb_reads > 1U || env.shift_rgb)) ||
+        (alpha_reads && (alpha_reads > 1U || env.shift_alpha)))
+        inputs |= RIX_COMBINE_AMPLIFY;
+    state->rix_combine_inputs = inputs;
+    state->rix_combine_word = RIX_COMBINE_VALID | rix_tex_env_word(&env);
+}
+
 static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
                               RixFragmentState *fragment,
                               RixTexEnvState *environment,
@@ -161,6 +266,9 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     /* RasterIX always stores depth as Z16.  MiniGL's 24/32-bit requests
      * are accepted with that documented precision on this backend. */
     if (state == NULL || fragment == NULL || environment == NULL || features == NULL ||
+        (state->gl13_flags != 0U &&
+         (state->gl13_flags != ZZ9K_MGL_GL13_COMBINE ||
+          (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)) ||
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
         (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_1 |
@@ -262,6 +370,10 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
         environment->operand_alpha[0] = RIX_TEXAOP_SRC_ALPHA;
         environment->src_alpha[1] = RIX_TEXSRC_PRIMARY_COLOR;
         environment->operand_alpha[1] = RIX_TEXAOP_SRC_ALPHA;
+    } else if (environment_mode == MW_GL_COMBINE &&
+               (state->rix_combine_word & RIX_COMBINE_VALID) != 0U) {
+        /* Replay writes the compiled word in place of the classic state. */
+        return 1;
     } else {
         return 0;
     }
@@ -312,14 +424,120 @@ static int mip_filter(uint16_t filter)
            filter <= GL_LINEAR_MIPMAP_LINEAR;
 }
 
+/* Wrap modes the TMU has: repeat, and clamp (GL_CLAMP and GL_CLAMP_TO_EDGE
+ * both sample the edge texel).  Mirrored repeat and clamp to border are not
+ * available, and neither are the GL 1.3 LOD and anisotropy parameters. */
+static int texture_sampler_supported(const MiniGLRixTexture *texture)
+{
+    return !texture->gl13_sampler &&
+           (texture->wrap_s == GL_REPEAT || texture->wrap_s == GL_CLAMP ||
+            texture->wrap_s == GL_CLAMP_TO_EDGE) &&
+           (texture->wrap_t == GL_REPEAT || texture->wrap_t == GL_CLAMP ||
+            texture->wrap_t == GL_CLAMP_TO_EDGE);
+}
+
 static int texture_filter_supported(const MiniGLRixTexture *texture)
 {
+    if (!texture_sampler_supported(texture))
+        return 0;
     if (!mip_filter(texture->min_filter))
         return texture->min_filter == texture->mag_filter;
     return (texture->min_filter == GL_NEAREST_MIPMAP_NEAREST &&
             texture->mag_filter == GL_NEAREST) ||
            (texture->min_filter == GL_LINEAR_MIPMAP_NEAREST &&
             texture->mag_filter == GL_LINEAR);
+}
+
+/* The hardware chooses mips from the largest coordinate delta in half
+ * texels, not the floating-point footprint used by GL_COMBINE. The two
+ * filters also share an enable bit, so retain the legacy filter gate. */
+static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
+{
+    const ZZ9KMiniGLPacketSetState *state = &backend->state;
+    const MiniGLRixTexture *tex;
+    uint32_t inputs = state->rix_combine_inputs;
+    int one_texel;
+
+    if (state->gl13_flags != ZZ9K_MGL_GL13_COMBINE ||
+        (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+    if (!tex || (tex->levels & 1U) == 0U)
+        return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
+    if (!texture_sampler_supported(tex))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (!texture_filter_supported(tex))
+        return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    if (inputs == 0U)
+        return ZZ9K_MGL_FALLBACK_NONE;
+
+    one_texel = tex->width == 1U && tex->height == 1U;
+    if (tex->base_resampled || (!one_texel && mip_filter(tex->min_filter)) ||
+        (!one_texel && tex->mag_filter == GL_LINEAR && (inputs & RIX_COMBINE_AMPLIFY) != 0U))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if ((inputs & RIX_COMBINE_RGB) != 0U &&
+        (tex->gl13_class == ZZ9K_MGL_TEXCLASS_ALPHA ||
+         (tex->base_input_loss & RIX_COMBINE_SWIZZLE_RGB) != 0U ||
+         ((tex->base_input_loss & RIX_COMBINE_RGB) != 0U &&
+          (tex->format != RIX_TEXTURE_RGB565 || (inputs & RIX_COMBINE_AMPLIFY) != 0U ||
+           (!one_texel && tex->mag_filter == GL_LINEAR)))))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if ((inputs & RIX_COMBINE_ALPHA) != 0U && tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
+        (tex->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE ?
+         tex->format != RIX_TEXTURE_RGB565 :
+         (tex->base_input_loss & (RIX_COMBINE_ALPHA | RIX_COMBINE_SWIZZLE_ALPHA)) != 0U))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    return ZZ9K_MGL_FALLBACK_NONE;
+}
+
+/* A native texel needs no swizzle if its stored components already agree. */
+static uint8_t texture_swizzle_check(const MiniGLRixTexture *tex)
+{
+    switch (tex->gl13_class) {
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        return RIX_COMBINE_SWIZZLE_RGB;
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        return RIX_COMBINE_SWIZZLE_RGB | RIX_COMBINE_SWIZZLE_ALPHA;
+    default:
+        return 0U;
+    }
+}
+
+/* Quantization metadata is computed at upload, not at every draw. Repeated
+ * or scaled RGB operands can amplify lost source bits beyond one RGB565
+ * step. Alpha may affect the alpha test or blend even on an RGB565 target. */
+static uint8_t texture_input_loss(const MiniGLRixTexture *tex, const uint32_t *rgba,
+                                  size_t count, uint8_t check, uint8_t loss)
+{
+    size_t i;
+
+    for (i = 0U; i < count && (loss & check) != check; ++i) {
+        uint32_t pixel = rgba[i];
+
+        if (tex->format == RIX_TEXTURE_RGB565) {
+            uint32_t low = ((pixel >> 5U) & 0x07000700U) | ((pixel >> 6U) & 0x00030000U);
+
+            if ((pixel & 0x07030700U) != low)
+                loss |= RIX_COMBINE_RGB;
+            if ((pixel & 0xffU) != 0xffU)
+                loss |= RIX_COMBINE_ALPHA;
+        } else {
+            uint32_t low = (pixel ^ (pixel >> 4U)) & 0x0f0f0f0fU;
+
+            if ((low & 0xffffff00U) != 0U)
+                loss |= RIX_COMBINE_RGB;
+            if ((low & 0xffU) != 0U)
+                loss |= RIX_COMBINE_ALPHA;
+        }
+        if ((check & RIX_COMBINE_SWIZZLE_RGB) != 0U &&
+            ((pixel ^ (pixel << 8U)) & 0xffff0000U) != 0U)
+            loss |= RIX_COMBINE_SWIZZLE_RGB;
+        if ((check & RIX_COMBINE_SWIZZLE_ALPHA) != 0U &&
+            (uint8_t)(pixel >> 24U) != (uint8_t)pixel)
+            loss |= RIX_COMBINE_SWIZZLE_ALPHA;
+    }
+    return loss & check;
 }
 
 static int backend_multitexture_supported(const MiniGLRixBackend *backend)
@@ -704,6 +922,17 @@ void minigl_rix_backend_tex_params(MiniGLRixBackend *backend, uint32_t id,
     }
 }
 
+void minigl_rix_backend_tex_gl13(MiniGLRixBackend *backend, uint32_t id,
+                                 int unsupported, uint8_t klass)
+{
+    MiniGLRixTexture *texture = backend ? backend_texture(backend, id) : NULL;
+
+    if (texture != NULL) {
+        texture->gl13_sampler = unsupported ? 1U : 0U;
+        texture->gl13_class = klass;
+    }
+}
+
 void minigl_rix_backend_delete_texture(MiniGLRixBackend *backend, uint32_t id)
 {
     MiniGLRixTexture *texture = backend ? backend_texture(backend, id) : NULL;
@@ -799,9 +1028,11 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         texture->wrap_t = wrap_t;
         texture->width = out_width;
         texture->height = out_height;
+        texture->base_resampled = (uint8_t)(width != out_width || height != out_height);
         texture->width_log2 = width_log2;
         texture->height_log2 = height_log2;
         texture->required_levels = texture_required_levels(width_log2, height_log2);
+        texture->gl13_class = (uint8_t)((format >> MINIGL_RIX_TEXTURE_CLASS_SHIFT) & 7U);
         texture->format = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U ?
                           RIX_TEXTURE_RGB565 : RIX_TEXTURE_RGBA4444;
         if (texture->format == RIX_TEXTURE_RGBA4444) {
@@ -829,6 +1060,14 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     if (offset == UINT32_MAX || bytes / 2U > UINT32_MAX - offset ||
         !backend_write_texture(backend, texture, offset, scaled, bytes / 2U))
         return 0;
+    if (level == 0U && !texture->base_resampled) {
+        /* RGB565 was selected only for an RGB or fully opaque definition. */
+        uint8_t check = texture->format == RIX_TEXTURE_RGB565 ?
+                        RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
+        check |= texture_swizzle_check(texture);
+
+        texture->base_input_loss = texture_input_loss(texture, rgba, (size_t)width * height, check, 0U);
+    }
     texture->levels |= (uint16_t)(1U << level);
     /* Rounding a dimension up can make the stored chain longer than the
      * app's: a chain the app ends at 1x1 repeats that texel down to the
@@ -1013,6 +1252,18 @@ int minigl_rix_backend_subimage_texture(MiniGLRixBackend *backend, uint32_t id,
             offset + (uint32_t)(yoffset + row) * level_width + xoffset,
             rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
             return 0;
+    if (level == 0U && !texture->base_resampled) {
+        uint8_t loss = (width == level_width && height == level_height) ?
+                       0U : texture->base_input_loss;
+
+        uint8_t check = texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ?
+                        RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
+        check |= texture_swizzle_check(texture);
+        for (row = 0U; row < height && (loss & check) != check; ++row)
+            loss = texture_input_loss(texture, rgba + (size_t)(yoffset + row) * source_width +
+                                      xoffset, width, check, loss);
+        texture->base_input_loss = loss;
+    }
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
     minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
     backend_touch_texture(backend, texture);
@@ -1385,6 +1636,9 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         if (image == NULL)
             return 0;
         sampled = *image;
+        /* This op already passed the sampler gate at record time. A later
+         * parameter command cannot invalidate its recorded sampler. */
+        sampled.gl13_sampler = 0U;
         if (pass == 0U) {
             sampled.min_filter = op->min_filter;
             sampled.mag_filter = op->mag_filter;
@@ -1427,7 +1681,11 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
             backend_emit_stencil(writer, &state.stencil)) &&
            rix_cmd_texture_state(writer, 0U, &texture) &&
            (!emit_texenv ||
-            (rix_cmd_tex_env(writer, 0U, &environment) &&
+            ((state.tex_env_mode[0] == MW_GL_COMBINE &&
+              (state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U ?
+              rix_cmd_register(writer, RIX_REG_TMU0_TEX_ENV,
+                               state.rix_combine_word & ~RIX_COMBINE_VALID) :
+              rix_cmd_tex_env(writer, 0U, &environment)) &&
              rix_cmd_tex_env_color(writer, 0U, state.tex_env_color[0]))) &&
            rix_cmd_texture_pages(writer, 0U, pages, page_count);
 }
@@ -2836,6 +3094,11 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
     backend->reject_stage = MINIGL_RIX_REJECT_UNAVAILABLE;
     if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
         return 0;
+    if (backend->state.gl13_flags != 0U &&
+        backend_gl13_fallback(backend) != ZZ9K_MGL_FALLBACK_NONE) {
+        backend->reject_stage = MINIGL_RIX_REJECT_STATE;
+        return 0;
+    }
     if ((backend->stencil_target_address != 0U ||
          (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U) &&
         !backend_stencil_target_valid(backend, width, height))
@@ -2909,6 +3172,34 @@ static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *sour
     return 1;
 }
 
+/* Legacy setup subtracts whole tiles for large coordinates. That only
+ * preserves sampling on a repeating axis with unit Q. Scale homogeneous
+ * S,T,Q together to keep the ratios while avoiding that adjustment. */
+static void backend_combine_texcoords(const MiniGLRixRecordedOp *op, RixVertex *v, unsigned count)
+{
+    float extent = 4.0f, scale;
+    int exp, projective = 0;
+    unsigned i;
+
+    for (i = 0U; i < count; ++i) {
+        float s = fabsf(v[i].s), t = fabsf(v[i].t);
+
+        if (s > extent) extent = s;
+        if (t > extent) extent = t;
+        projective |= v[i].q != 1.0f;
+    }
+    if (extent == 4.0f || !isfinite(extent) ||
+        (!projective && op->wrap_s == GL_REPEAT && op->wrap_t == GL_REPEAT))
+        return;
+    (void)frexpf(extent, &exp);
+    scale = ldexpf(1.0f, 2 - exp);
+    for (i = 0U; i < count; ++i) {
+        v[i].s *= scale;
+        v[i].t *= scale;
+        v[i].q *= scale;
+    }
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -2958,6 +3249,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
+        if (op->state.rix_combine_inputs != 0U)
+            backend_combine_texcoords(op, vertices, 3U);
     }
     if (passes == 2U) {
         texture1_vertices[0] = vertices[0];
@@ -3156,6 +3449,8 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     constant.s = vertex->s;
     constant.t = vertex->t;
     constant.q = vertex->q;
+    if (op->state.rix_combine_inputs != 0U)
+        backend_combine_texcoords(op, &constant, 1U);
     if (!rix_setup_constants(&attrs, &constant))
         return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
 #ifndef MINIGL_RIX_POINT_PAIR_ONLY
@@ -3731,6 +4026,7 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
     case ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT: return "backend disabled/absent";
     case ZZ9K_MGL_FALLBACK_FORCED_CPU: return "forced CPU";
     case ZZ9K_MGL_FALLBACK_DRAW_REJECTED: return "draw rejected";
+    case ZZ9K_MGL_FALLBACK_GL13_TEXTURE: return "gl13 texturing";
     default: return "unknown";
     }
 }
@@ -3741,6 +4037,24 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
         return ZZ9K_MGL_FALLBACK_FORCED_CPU;
     if (backend == NULL || !backend->available || backend->error)
         return ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT;
+    if (backend->state.gl13_flags != 0U) {
+        uint32_t reason = backend_gl13_fallback(backend);
+
+        if (reason != ZZ9K_MGL_FALLBACK_NONE)
+            return reason;
+    }
+    if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
+        const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+
+        if (tex != NULL && !texture_sampler_supported(tex))
+            return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    }
+    if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
+        const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
+
+        if (tex != NULL && !texture_sampler_supported(tex))
+            return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    }
     if (backend->state.depth_bits != 16U && backend->state.depth_bits != 24U &&
         backend->state.depth_bits != 32U)
         return ZZ9K_MGL_FALLBACK_DEPTH_BITS;

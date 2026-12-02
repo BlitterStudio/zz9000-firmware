@@ -296,6 +296,79 @@ int main(void)
     size = pb_finish(&b);
     write_to_both("seed_draw_lowered.bin", b.buf, size);
 
+    /* 12b. GL 1.3 texturing: combine, texgen, cube image, packed unit 2 */
+    pb_init(&b, 16, 16);
+    memset(payload, 0, 200);
+    mw_put_be32(payload, MW_TEXTURE_COMBINE);
+    mw_put_be32(payload + 4, 17);
+    mw_put_be32(payload + 8, 1);                    /* unit */
+    mw_put_be32(payload + 12, MW_GL_ADD_SIGNED);
+    mw_put_be32(payload + 16, MW_GL_MODULATE);
+    for (int i = 0; i < 3; ++i) {
+        mw_put_be32(payload + 20 + 4 * i, i == 0 ? 0x1702U : i == 1 ? MW_GL_PREVIOUS : MW_GL_CONSTANT);
+        mw_put_be32(payload + 32 + 4 * i, MW_GL_PREVIOUS);
+        mw_put_be32(payload + 44 + 4 * i, MW_GL_SRC_COLOR);
+        mw_put_be32(payload + 56 + 4 * i, MW_GL_SRC_ALPHA);
+    }
+    mw_put_bef(payload + 68, 2.0f);
+    mw_put_bef(payload + 72, 1.0f);
+    pb_add_cmd(&b, MW_STATE, payload, 8 + 17 * 4);
+    memset(payload, 0, 8 + 41 * 4);
+    mw_put_be32(payload, MW_TEXGEN_UNIT);
+    mw_put_be32(payload + 4, 41);
+    mw_put_be32(payload + 8, 3);                    /* unit */
+    mw_put_be32(payload + 12, 1);
+    mw_put_be32(payload + 16, 1);
+    mw_put_be32(payload + 20, 1);
+    mw_put_be32(payload + 28, MW_GL_NORMAL_MAP);
+    mw_put_be32(payload + 32, MW_GL_NORMAL_MAP);
+    mw_put_be32(payload + 36, MW_GL_REFLECTION_MAP);
+    mw_put_be32(payload + 40, MW_GL_EYE_LINEAR);
+    pb_add_cmd(&b, MW_STATE, payload, 8 + 41 * 4);
+    memset(payload, 0, 64);
+    mw_put_be32(payload, 1);                        /* name */
+    mw_put_be32(payload + 4, 2);                    /* face +Y */
+    mw_put_be32(payload + 12, 0x1908);              /* internal */
+    mw_put_be32(payload + 16, 1);
+    mw_put_be32(payload + 20, 1);
+    mw_put_be32(payload + 24, 0x1908);
+    mw_put_be32(payload + 28, 0x1401);
+    mw_put_be32(payload + 32, 1);
+    mw_put_be32(payload + 56, 4);
+    memset(payload + 60, 0x80, 4);
+    pb_add_cmd(&b, MW_TEXTURE_CUBE_IMAGE_RAW, payload, 64);
+    memset(payload, 0, 12 + 4 * (15 + 3 * 5));
+    mw_put_be32(payload, 4);
+    mw_put_be32(payload + 4, 3);
+    mw_put_be32(payload + 8, (1U << MW_PACK_POSITION) | (1U << MW_PACK_TEX2));
+    for (int i = 0; i < 3; ++i) {
+        v = payload + 12 + 4 * 15 + i * 20;
+        mw_put_bef(v, i == 0 ? -1.0f : i == 1 ? 1.0f : 0.0f);
+        mw_put_bef(v + 4, i == 2 ? 1.0f : -1.0f);
+        mw_put_bef(v + 12, 0.5f * (float)i);
+        mw_put_bef(v + 16, 0.5f);
+    }
+    pb_add_cmd(&b, MW_DRAW_PACKED, payload, 12 + 4 * (15 + 3 * 5));
+    memset(payload, 0, 16 + 3 * (MW_OBJECT_WORDS + 16) * 4);
+    mw_put_be32(payload, 4);
+    mw_put_be32(payload + 4, 3);
+    mw_put_be32(payload + 12, MW_LOWERED_UNITS);
+    for (int i = 0; i < 3; ++i) {
+        v = payload + 16 + i * (MW_OBJECT_WORDS + 16) * 4;
+        mw_put_bef(v, i == 0 ? -1.0f : i == 1 ? 1.0f : 0.0f);
+        mw_put_bef(v + 4, i == 2 ? 1.0f : -1.0f);
+        mw_put_bef(v + 12, 1.0f);
+        mw_put_bef(v + 16, 1.0f);
+        mw_put_bef(v + 20, 1.0f);
+        mw_put_bef(v + 24, 1.0f);
+        mw_put_bef(v + 28, 1.0f);
+        mw_put_bef(v + MW_OBJECT_BYTES + 12, 1.0f);
+    }
+    pb_add_cmd(&b, MW_DRAW_LOWERED, payload, 16 + 3 * (MW_OBJECT_WORDS + 16) * 4);
+    pb_add_cmd(&b, MW_PRESENT, NULL, 0);
+    size = pb_finish(&b);
+    write_to_both("seed_gl13_texturing.bin", b.buf, size);
+
     /* 13. MW_TEXTURE_IMAGE_RAW */
     pb_init(&b, 16, 16);
     memset(payload, 0, 56 + 16);
@@ -461,6 +534,13 @@ int main(void)
     req_buf[2] = 0; /* no submit prefix */
     mw_put_be32(req_buf + 3, MW_PLUGIN_VERSION);
     write_req_both("seed_req_version.bin", req_buf, 7);
+
+    /* req 1b: MW_FEATURES */
+    req_buf[0] = 16;
+    req_buf[1] = 16;
+    req_buf[2] = 0;
+    mw_put_be32(req_buf + 3, MW_FEATURES);
+    write_req_both("seed_req_features.bin", req_buf, 7);
 
     /* req 2: MW_READ_PIXELS with clear+present prefix */
     pb_init(&b, 16, 16);

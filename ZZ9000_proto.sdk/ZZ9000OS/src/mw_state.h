@@ -29,11 +29,25 @@ typedef struct mw_target_state {
     uint32_t latest;
 } mw_target_state;
 
+#define MW_TEXTURE_UNITS 6U
+
+/* One texture unit's environment.  `enabled` is the bound target: 0 off,
+ * 1 GL_TEXTURE_2D, 2 GL_TEXTURE_CUBE_MAP.  The combine fields apply when
+ * `environment` is GL_COMBINE. */
 typedef struct mw_stage_state {
     uint32_t name;
     uint32_t environment;
     float    env_color[4];
     uint8_t  enabled;
+    float    lod_bias;
+    uint32_t combine_rgb;
+    uint32_t combine_alpha;
+    uint32_t src_rgb[3];
+    uint32_t src_alpha[3];
+    uint32_t operand_rgb[3];
+    uint32_t operand_alpha[3];
+    float    rgb_scale;
+    float    alpha_scale;
 } mw_stage_state;
 
 typedef struct mw_light_param {
@@ -61,12 +75,20 @@ typedef struct mw_material_param {
 typedef struct mw_texgen_state {
     uint8_t  s_enabled;
     uint8_t  t_enabled;
+    uint8_t  r_enabled;
+    uint8_t  q_enabled;
     uint32_t s_mode;
     uint32_t t_mode;
+    uint32_t r_mode;
+    uint32_t q_mode;
     float    obj_plane_s[4];
     float    obj_plane_t[4];
+    float    obj_plane_r[4];
+    float    obj_plane_q[4];
     float    eye_plane_s[4];
     float    eye_plane_t[4];
+    float    eye_plane_r[4];
+    float    eye_plane_q[4];
 } mw_texgen_state;
 
 #define MW_USER_CLIP_PLANES 6U
@@ -164,12 +186,18 @@ typedef struct mw_state {
     uint32_t          color_material_face;
     uint32_t          color_material_mode;
     uint8_t           normalize_enabled;
+    /* GL_SEPARATE_SPECULAR_COLOR: the specular term goes to the secondary colour. */
+    uint8_t           separate_specular;
 
     /* Texture stages */
-    mw_stage_state stages[2];
+    mw_stage_state stages[MW_TEXTURE_UNITS];
 
     /* Texgen */
-    mw_texgen_state texgen[2];
+    mw_texgen_state texgen[MW_TEXTURE_UNITS];
+
+    /* Current texture coordinates (S,T,R,Q) used by draws that do not carry
+     * a coordinate for a unit. */
+    float texcoord_current[MW_TEXTURE_UNITS][4];
 
     /* Normal matrix (3x3 column-major) */
     float normal_matrix[9];
@@ -178,7 +206,7 @@ typedef struct mw_state {
     float modelview[16];
     float projection[16];
     float mvp[16];
-    float texture_matrix[2][16];
+    float texture_matrix[MW_TEXTURE_UNITS][16];
     uint8_t force_cpu;
 } mw_state;
 
@@ -322,13 +350,32 @@ static inline void mw_state_init(mw_state *s, uint32_t width, uint32_t height)
     s->fog_density = 1.0f;
     s->fog_end = 1.0f;
 
-    for (i = 0; i < 2; ++i) {
-        s->stages[i].environment = 0x2100; /* GL_MODULATE */
+    for (i = 0; i < (int)MW_TEXTURE_UNITS; ++i) {
+        mw_stage_state *stage = &s->stages[i];
+
+        stage->environment = 0x2100; /* GL_MODULATE */
+        stage->combine_rgb = MW_GL_MODULATE;
+        stage->combine_alpha = MW_GL_MODULATE;
+        stage->src_rgb[0] = 0x1702UL;   /* GL_TEXTURE */
+        stage->src_rgb[1] = MW_GL_PREVIOUS;
+        stage->src_rgb[2] = MW_GL_CONSTANT;
+        stage->src_alpha[0] = 0x1702UL;
+        stage->src_alpha[1] = MW_GL_PREVIOUS;
+        stage->src_alpha[2] = MW_GL_CONSTANT;
+        stage->operand_rgb[0] = MW_GL_SRC_COLOR;
+        stage->operand_rgb[1] = MW_GL_SRC_COLOR;
+        stage->operand_rgb[2] = MW_GL_SRC_ALPHA;
+        stage->operand_alpha[0] = MW_GL_SRC_ALPHA;
+        stage->operand_alpha[1] = MW_GL_SRC_ALPHA;
+        stage->operand_alpha[2] = MW_GL_SRC_ALPHA;
+        stage->rgb_scale = 1.0f;
+        stage->alpha_scale = 1.0f;
         mw_matrix_identity(s->texture_matrix[i]);
-    }
-    for (i = 0; i < 2; ++i) {
+        s->texcoord_current[i][3] = 1.0f;
         s->texgen[i].s_mode = 0x2400; /* GL_EYE_LINEAR */
         s->texgen[i].t_mode = 0x2400;
+        s->texgen[i].r_mode = 0x2400;
+        s->texgen[i].q_mode = 0x2400;
     }
     s->normal_matrix[0] = s->normal_matrix[4] = s->normal_matrix[8] = 1.0f;
 

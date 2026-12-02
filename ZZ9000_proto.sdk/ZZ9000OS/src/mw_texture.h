@@ -11,12 +11,17 @@
 #include <stddef.h>
 #include "mw_types.h"
 #include "minigl_pool.h"
+#include "minigl_renderer.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define MW_MAX_MIP_LEVELS 16U
+#define MW_CUBE_FACES 6U
+#define MW_TEXTURE_TARGET_NONE 0U
+#define MW_TEXTURE_TARGET_2D 1U
+#define MW_TEXTURE_TARGET_CUBE 2U
 
 typedef struct mw_texture {
     uint32_t id;
@@ -25,15 +30,28 @@ typedef struct mw_texture {
     uint16_t wrap_s;
     uint16_t wrap_t;
     uint8_t  generate_mipmap;
-    uint8_t  stale; /* 1: levels from 1 up are not known to be the regeneration of level 0 held by the rasterizer */
+    uint8_t  stale; /* 1: levels above the base are not known to be the regeneration of the base level held by the rasterizer */
     uint8_t  valid;
     uint8_t  max_level;
+    /* GL 1.3 targets and sampler state.  A cube map is six entries with the
+     * same id: the face 0 entry carries the name's sampler state and every
+     * face entry keeps a copy of it. */
+    uint8_t  target;
+    uint8_t  face;
+    uint16_t wrap_r;
+    uint32_t base_level;
+    uint32_t max_level_param; /* GL_TEXTURE_MAX_LEVEL */
+    float    min_lod;
+    float    max_lod;
+    float    max_anisotropy;
+    uint8_t  klass[MW_MAX_MIP_LEVELS]; /* ZZ9K_MGL_TEXCLASS_* of the internal format */
 
     uint32_t widths[MW_MAX_MIP_LEVELS];
     uint32_t heights[MW_MAX_MIP_LEVELS];
     uint32_t *pixels[MW_MAX_MIP_LEVELS];
     uint8_t  internal_rgb[MW_MAX_MIP_LEVELS];
     uint32_t base_format[MW_MAX_MIP_LEVELS];
+    uint16_t internal_format[MW_MAX_MIP_LEVELS];
     uint8_t  indexed;
     uint8_t  *indices[MW_MAX_MIP_LEVELS];
     uint32_t pixel_addresses[MW_MAX_MIP_LEVELS];
@@ -59,13 +77,13 @@ typedef struct mw_texture_manager {
     uint32_t arena_bytes;
 } mw_texture_manager;
 
-/* What a level 0 sub-image left for the rasterizer to refresh.
- * MW_MIP_UPLOAD_ALL: every level from 1 up may differ from the rasterizer's
- * copy (full regeneration, explicit mips, or no generated chain); the caller
- * uploads each of them whole.
- * MW_MIP_UPLOAD_RECT: the chain was already the regeneration of level 0 and
- * only the rectangles in rect[1 .. levels] changed; no other level or texel
- * differs. The rectangles are never empty and reach the last level. */
+/* What a base level sub-image left for the rasterizer to refresh.
+ * MW_MIP_UPLOAD_ALL: every level above the base may differ from the
+ * rasterizer's copy (full regeneration, explicit mips, or no generated
+ * chain); the caller uploads each of them whole.
+ * MW_MIP_UPLOAD_RECT: the chain was already the regeneration of the base level
+ * and only the rectangles in rect[first .. levels] changed; no other level or
+ * texel differs. The rectangles are never empty and reach the last level. */
 #define MW_MIP_UPLOAD_ALL  0U
 #define MW_MIP_UPLOAD_RECT 1U
 
@@ -75,7 +93,8 @@ typedef struct mw_mip_rect {
 
 typedef struct mw_mip_update {
     uint8_t mode;
-    uint8_t levels;
+    uint8_t levels; /* last level of rect[] */
+    uint8_t first;  /* first level of rect[]: the base level plus one */
     mw_mip_rect rect[MW_MAX_MIP_LEVELS];
 } mw_mip_update;
 
@@ -85,8 +104,18 @@ void mw_texmgr_destroy(mw_texture_manager *tm);
 
 mw_texture *mw_texmgr_get_or_create(mw_texture_manager *tm, uint32_t id);
 mw_texture *mw_texmgr_find(mw_texture_manager *tm, uint32_t id);
+/* Entry of a cube face (face 0 for a 2D texture or the cube's master). */
+mw_texture *mw_texmgr_find_face(mw_texture_manager *tm, uint32_t id, uint32_t face);
+/* Creates or finds the face entry for an image operation and fixes the name's
+ * target on first use.  NULL when the name already has the other target or
+ * the table is full. */
+mw_texture *mw_texmgr_get_or_create_target(mw_texture_manager *tm, uint32_t id,
+                                           uint32_t face, uint32_t target);
 void mw_texmgr_delete(mw_texture_manager *tm, uint32_t id);
 void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
+/* Internal format properties: GL_RGB-like formats have no alpha channel. */
+uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
+uint8_t mw_texmgr_internal_class(uint32_t internal_format);
 
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
@@ -96,8 +125,20 @@ int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t b
 int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
                       const uint8_t palette[256][4], uint32_t palette_width,
                       mw_mip_update *update);
+/* Cube-map forms: the payload starts with the name and the face, followed by the
+ * words of the 2D record after its name. */
+int mw_texmgr_cube_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                             const uint8_t palette[256][4], uint32_t palette_width);
+int mw_texmgr_cube_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                           const uint8_t palette[256][4], uint32_t palette_width,
+                           mw_mip_update *update);
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue);
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t);
+/* The level GL_GENERATE_MIPMAP builds from (GL_TEXTURE_BASE_LEVEL clamped to
+ * the levels held) and whether an image written to `level` regenerates the
+ * chain. */
+uint32_t mw_texmgr_base_level(const mw_texture *t);
+int mw_texmgr_generates(const mw_texture *t, uint32_t level);
 
 #ifdef __cplusplus
 }

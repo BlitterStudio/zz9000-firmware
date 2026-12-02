@@ -47,9 +47,15 @@ int mw_decode_draw_object(const uint8_t *payload, size_t bytes,
  * as 32-bit integers, so no float passes through a register (a core-to-VFP
  * move per word on the ARM target) and every bit, NaNs included, arrives as
  * sent. */
+/* Texture units 2..5 are an optional tail of every packed vertex and of the
+ * constants: 16 floats per vertex in `extra` (S,T,R,Q of each unit).  A unit
+ * whose field is 0 takes `extra_template`'s coordinate, a unit with field 3
+ * its constant, and fields 1 and 2 override S,T (and R,Q) per vertex.  The
+ * words are always consumed; they are written only when `extra` is not NULL. */
 static void mw_unpack_packed_vertices(const uint8_t *q, uint32_t count, uint32_t format,
                                       const float *constant_color, const float *constant_tex0,
                                       const float *constant_tex1, const float *constant_normal,
+                                      const float *extra_template, float *extra_out,
                                       float *out_verts)
 {
     uint32_t position = ((format >> MW_PACK_POSITION) & 3U) + 2U;
@@ -57,6 +63,7 @@ static void mw_unpack_packed_vertices(const uint8_t *q, uint32_t count, uint32_t
     uint32_t tex0 = (format >> MW_PACK_TEX0) & 3U;
     uint32_t tex1 = (format >> MW_PACK_TEX1) & 3U;
     uint32_t vertex_normal = (format >> MW_PACK_NORMAL) & 1U;
+    uint32_t has_extra = format >> MW_PACK_TEX2;
     uint32_t tmpl[MW_OBJECT_WORDS] = { 0U };
     const float one = 1.0f;
     const float zero = 0.0f;
@@ -159,21 +166,87 @@ static void mw_unpack_packed_vertices(const uint8_t *q, uint32_t count, uint32_t
             dst[18] = mw_be32(q + 8);
             q += 12;
         }
+
+        /* Texture units 2..5 */
+        if (has_extra) {
+            mw_word_alias_t *extra = extra_out ?
+                (mw_word_alias_t *)(extra_out + (size_t)i * MW_OBJECT_VERTEX_UNITS_WORDS) : NULL;
+            uint32_t unit;
+
+            if (extra)
+                memcpy(extra, extra_template, MW_OBJECT_VERTEX_UNITS_WORDS * sizeof(float));
+            for (unit = 0; unit < MW_EXTRA_UNITS; ++unit) {
+                uint32_t field = mw_packed_extra_field(format, unit + 2U);
+                uint32_t words = field == 1U ? 2U : field == 2U ? 4U : 0U;
+
+                for (w = 0; w < words; ++w, q += 4)
+                    if (extra)
+                        extra[unit * 4U + w] = mw_be32(q);
+            }
+        } else if (extra_out) {
+            memcpy(extra_out + (size_t)i * MW_OBJECT_VERTEX_UNITS_WORDS, extra_template,
+                   MW_OBJECT_VERTEX_UNITS_WORDS * sizeof(float));
+        }
     }
 }
 
-int mw_decode_draw_packed(const uint8_t *payload, size_t bytes,
-                          float *out_verts, uint32_t *out_mode, uint32_t *out_count)
+/* Per-draw constants shared by the packed decoders. */
+typedef struct mw_packed_constants {
+    float color[4];
+    float tex0[4];
+    float tex1[4];
+    float normal[3];
+    float extra[MW_OBJECT_VERTEX_UNITS_WORDS];
+} mw_packed_constants;
+
+/* `q` starts at the first constant. Returns the pointer after the constants.
+ * `current` is the coordinate a unit 2..5 takes when its field is 0. */
+static const uint8_t *mw_read_packed_constants(const uint8_t *q, uint32_t format,
+                                               const float (*current)[4],
+                                               mw_packed_constants *k)
 {
-    uint32_t mode, count, format, color, tex0, tex1, vertex_normal;
+    uint32_t c, unit;
+
+    k->color[0] = k->color[1] = k->color[2] = k->color[3] = 1.0f;
+    k->tex0[0] = k->tex0[1] = k->tex0[2] = 0.0f; k->tex0[3] = 1.0f;
+    k->tex1[0] = k->tex1[1] = k->tex1[2] = 0.0f; k->tex1[3] = 1.0f;
+    k->normal[0] = 0.0f; k->normal[1] = 0.0f; k->normal[2] = 1.0f;
+
+    if (!((format >> MW_PACK_COLOR) & 3U)) {
+        for (c = 0; c < 4; ++c) { k->color[c] = mw_bef(q); q += 4; }
+    }
+    if (!((format >> MW_PACK_TEX0) & 3U)) {
+        for (c = 0; c < 4; ++c) { k->tex0[c] = mw_bef(q); q += 4; }
+    }
+    if (!((format >> MW_PACK_TEX1) & 3U)) {
+        for (c = 0; c < 4; ++c) { k->tex1[c] = mw_bef(q); q += 4; }
+    }
+    if (!((format >> MW_PACK_NORMAL) & 1U)) {
+        for (c = 0; c < 3; ++c) { k->normal[c] = mw_bef(q); q += 4; }
+    }
+    for (unit = 0; unit < MW_EXTRA_UNITS; ++unit) {
+        float *e = &k->extra[unit * 4U];
+        uint32_t field = mw_packed_extra_field(format, unit + 2U);
+
+        if (field == 3U) {
+            for (c = 0; c < 4; ++c) { e[c] = mw_bef(q); q += 4; }
+        } else if (field == 0U && current) {
+            memcpy(e, current[unit], 4U * sizeof(float));
+        } else {
+            e[0] = 0.0f; e[1] = 0.0f; e[2] = 0.0f; e[3] = 1.0f;
+        }
+    }
+    return q;
+}
+
+int mw_decode_draw_packed_ex(const uint8_t *payload, size_t bytes,
+                             float *out_verts, float *out_extra, const float (*current)[4],
+                             uint32_t *out_mode, uint32_t *out_count)
+{
+    uint32_t mode, count, format;
     uint32_t constants, words;
     uint64_t expected;
-    const uint8_t *q;
-    float constant_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float constant_tex0[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
-    float constant_tex1[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
-    float constant_normal[3]= {0.0f, 0.0f, 1.0f};
-    uint32_t c;
+    mw_packed_constants k;
 
     if (bytes < 12)
         return 0;
@@ -194,36 +267,25 @@ int mw_decode_draw_packed(const uint8_t *payload, size_t bytes,
     if (bytes != expected)
         return 0;
 
-    color = (format >> MW_PACK_COLOR) & 3U;
-    tex0 = (format >> MW_PACK_TEX0) & 3U;
-    tex1 = (format >> MW_PACK_TEX1) & 3U;
-    vertex_normal = (format >> MW_PACK_NORMAL) & 1U;
-
-    q = payload + 12;
-
-    if (!color) {
-        for (c = 0; c < 4; ++c) { constant_color[c] = mw_bef(q); q += 4; }
-    }
-    if (!tex0) {
-        for (c = 0; c < 4; ++c) { constant_tex0[c] = mw_bef(q); q += 4; }
-    }
-    if (!tex1) {
-        for (c = 0; c < 4; ++c) { constant_tex1[c] = mw_bef(q); q += 4; }
-    }
-    if (!vertex_normal) {
-        for (c = 0; c < 3; ++c) { constant_normal[c] = mw_bef(q); q += 4; }
-    }
-
-    mw_unpack_packed_vertices(q, count, format, constant_color, constant_tex0,
-                              constant_tex1, constant_normal, out_verts);
+    mw_unpack_packed_vertices(mw_read_packed_constants(payload + 12, format, current, &k),
+                              count, format, k.color, k.tex0, k.tex1, k.normal,
+                              k.extra, out_extra, out_verts);
 
     *out_mode = mode;
     *out_count = count;
     return 1;
 }
 
+int mw_decode_draw_packed(const uint8_t *payload, size_t bytes,
+                          float *out_verts, uint32_t *out_mode, uint32_t *out_count)
+{
+    return mw_decode_draw_packed_ex(payload, bytes, out_verts, NULL, NULL, out_mode, out_count);
+}
+
 static int mw_decode_draw_packed_indexed_impl(const uint8_t *payload,
                                               size_t bytes, float *scratch,
+                                              float *scratch_extra,
+                                              const float (*current)[4],
                                               uint32_t *out_mode,
                                               uint32_t *out_count,
                                               int prevalidate)
@@ -232,12 +294,10 @@ static int mw_decode_draw_packed_indexed_impl(const uint8_t *payload,
     uint32_t constants, words;
     uint64_t expected;
     const uint8_t *q, *idx_ptr;
-    float constant_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float constant_tex0[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
-    float constant_tex1[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
-    float constant_normal[3]= {0.0f, 0.0f, 1.0f};
-    uint32_t color, tex0, tex1, vertex_normal, c, i;
+    mw_packed_constants k;
+    uint32_t i;
     float *unique_verts;
+    float *unique_extra = NULL;
 
     if (bytes < 16)
         return 0;
@@ -274,28 +334,13 @@ static int mw_decode_draw_packed_indexed_impl(const uint8_t *payload,
         }
     }
 
-    color = (format >> MW_PACK_COLOR) & 3U;
-    tex0 = (format >> MW_PACK_TEX0) & 3U;
-    tex1 = (format >> MW_PACK_TEX1) & 3U;
-    vertex_normal = (format >> MW_PACK_NORMAL) & 1U;
-
-    q = payload + 16;
-    if (!color) {
-        for (c = 0; c < 4; ++c) { constant_color[c] = mw_bef(q); q += 4; }
-    }
-    if (!tex0) {
-        for (c = 0; c < 4; ++c) { constant_tex0[c] = mw_bef(q); q += 4; }
-    }
-    if (!tex1) {
-        for (c = 0; c < 4; ++c) { constant_tex1[c] = mw_bef(q); q += 4; }
-    }
-    if (!vertex_normal) {
-        for (c = 0; c < 3; ++c) { constant_normal[c] = mw_bef(q); q += 4; }
-    }
+    q = mw_read_packed_constants(payload + 16, format, current, &k);
 
     unique_verts = scratch + idx_count * MW_OBJECT_WORDS;
-    mw_unpack_packed_vertices(q, v_count, format, constant_color, constant_tex0,
-                              constant_tex1, constant_normal, unique_verts);
+    if (scratch_extra)
+        unique_extra = scratch_extra + (size_t)idx_count * MW_OBJECT_VERTEX_UNITS_WORDS;
+    mw_unpack_packed_vertices(q, v_count, format, k.color, k.tex0, k.tex1, k.normal,
+                              k.extra, unique_extra, unique_verts);
 
     idx_ptr = payload + 16 + 4 * (constants + v_count * words);
     for (i = 0; i < idx_count; ++i) {
@@ -306,6 +351,10 @@ static int mw_decode_draw_packed_indexed_impl(const uint8_t *payload,
         memcpy(scratch + i * MW_OBJECT_WORDS,
                unique_verts + (uint32_t)idx * MW_OBJECT_WORDS,
                MW_OBJECT_BYTES);
+        if (scratch_extra)
+            memcpy(scratch_extra + (size_t)i * MW_OBJECT_VERTEX_UNITS_WORDS,
+                   unique_extra + (size_t)idx * MW_OBJECT_VERTEX_UNITS_WORDS,
+                   MW_OBJECT_VERTEX_UNITS_WORDS * sizeof(float));
     }
 
     *out_mode = mode;
@@ -316,7 +365,7 @@ static int mw_decode_draw_packed_indexed_impl(const uint8_t *payload,
 int mw_decode_draw_packed_indexed(const uint8_t *payload, size_t bytes,
                                   float *scratch, uint32_t *out_mode, uint32_t *out_count)
 {
-    return mw_decode_draw_packed_indexed_impl(payload, bytes, scratch,
+    return mw_decode_draw_packed_indexed_impl(payload, bytes, scratch, NULL, NULL,
                                               out_mode, out_count, 1);
 }
 
@@ -324,15 +373,25 @@ int mw_decode_draw_packed_indexed_validated(const uint8_t *payload, size_t bytes
                                             float *scratch, uint32_t *out_mode,
                                             uint32_t *out_count)
 {
-    return mw_decode_draw_packed_indexed_impl(payload, bytes, scratch,
+    return mw_decode_draw_packed_indexed_impl(payload, bytes, scratch, NULL, NULL,
                                               out_mode, out_count, 0);
 }
 
-int mw_decode_draw_lowered(const uint8_t *payload, size_t bytes,
-                           float *out_verts, uint32_t *out_mode, uint32_t *out_count,
-                           uint32_t *out_flags, const uint8_t **out_edge_mask)
+int mw_decode_draw_packed_indexed_ex(const uint8_t *payload, size_t bytes,
+                                     float *scratch, float *scratch_extra,
+                                     const float (*current)[4], uint32_t *out_mode,
+                                     uint32_t *out_count)
 {
-    uint32_t mode, count, flags, total_words, i;
+    return mw_decode_draw_packed_indexed_impl(payload, bytes, scratch, scratch_extra, current,
+                                              out_mode, out_count, 0);
+}
+
+int mw_decode_draw_lowered_ex(const uint8_t *payload, size_t bytes,
+                              float *out_verts, float *out_extra, uint32_t *out_mode,
+                              uint32_t *out_count, uint32_t *out_flags,
+                              const uint8_t **out_edge_mask)
+{
+    uint32_t mode, count, flags, vertex_words, total_words, i;
 
     if (bytes < 16)
         return 0;
@@ -340,20 +399,40 @@ int mw_decode_draw_lowered(const uint8_t *payload, size_t bytes,
     mode = mw_be32(payload);
     count = mw_be32(payload + 4);
     flags = mw_be32(payload + 12);
-    total_words = count * MW_OBJECT_WORDS;
+    vertex_words = MW_OBJECT_WORDS +
+                   ((flags & MW_LOWERED_UNITS) ? MW_OBJECT_VERTEX_UNITS_WORDS : 0U);
+    total_words = count * vertex_words;
 
-    if (bytes < 16 + total_words * 4)
+    if (bytes < 16 + (uint64_t)total_words * 4)
         return 0;
 
-    for (i = 0; i < total_words; ++i)
-        out_verts[i] = mw_bef(payload + 16 + i * 4);
+    for (i = 0; i < count; ++i) {
+        const uint8_t *src = payload + 16 + (size_t)i * vertex_words * 4U;
+        uint32_t w;
+
+        for (w = 0; w < MW_OBJECT_WORDS; ++w)
+            out_verts[(size_t)i * MW_OBJECT_WORDS + w] = mw_bef(src + w * 4U);
+        if (out_extra) {
+            for (w = 0; w < MW_OBJECT_VERTEX_UNITS_WORDS; ++w)
+                out_extra[(size_t)i * MW_OBJECT_VERTEX_UNITS_WORDS + w] =
+                    (flags & MW_LOWERED_UNITS) ? mw_bef(src + (MW_OBJECT_WORDS + w) * 4U) : 0.0f;
+        }
+    }
 
     *out_mode = mode;
     *out_count = count;
     *out_flags = flags;
     *out_edge_mask = (flags & MW_LOWERED_EDGE_MASK) ?
-                     (payload + 16 + total_words * 4) : NULL;
+                     (payload + 16 + (size_t)total_words * 4) : NULL;
     return 1;
+}
+
+int mw_decode_draw_lowered(const uint8_t *payload, size_t bytes,
+                           float *out_verts, uint32_t *out_mode, uint32_t *out_count,
+                           uint32_t *out_flags, const uint8_t **out_edge_mask)
+{
+    return mw_decode_draw_lowered_ex(payload, bytes, out_verts, NULL, out_mode, out_count,
+                                     out_flags, out_edge_mask);
 }
 
 typedef struct mw_raw_stream {

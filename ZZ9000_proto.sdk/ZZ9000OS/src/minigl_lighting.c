@@ -455,8 +455,12 @@ void minigl_lighting_shade(const float eye_position[4], const float object_norma
         *back = rgba(back_result[0], back_result[1], back_result[2], back_result[3]);
 }
 
+/* `spec_result`, when not NULL, receives the specular term separately (clamped)
+ * and `result` then holds the rest; with NULL the specular term is part of
+ * the primary colour. */
 static void lit_color_eval(const LightingState *s, const float eye[4], const float normal[3],
-                           const float vtx_color[4], int back, float result[4])
+                           const float vtx_color[4], int back, float result[4],
+                           float spec_result[3])
 {
     float m_ambient[4], m_diffuse[4], m_specular[4], m_emission[4];
     float shininess;
@@ -490,6 +494,8 @@ static void lit_color_eval(const LightingState *s, const float eye[4], const flo
     }
 
     float color[3];
+    float separate[3] = { 0.0f, 0.0f, 0.0f };
+    float *spec_sum = spec_result ? separate : color;
     color[0] = m_emission[0] + s->global_ambient[0] * m_ambient[0];
     color[1] = m_emission[1] + s->global_ambient[1] * m_ambient[1];
     color[2] = m_emission[2] + s->global_ambient[2] * m_ambient[2];
@@ -571,9 +577,9 @@ static void lit_color_eval(const LightingState *s, const float eye[4], const flo
             float shine = normal[0]*h[0] + normal[1]*h[1] + normal[2]*h[2];
             if (shine < 0.0f) shine = 0.0f;
             float spec_factor = (shininess <= 0.0f) ? 1.0f : powf(shine, shininess);
-            color[0] += scale * spec_factor * light->specular[0] * m_specular[0];
-            color[1] += scale * spec_factor * light->specular[1] * m_specular[1];
-            color[2] += scale * spec_factor * light->specular[2] * m_specular[2];
+            spec_sum[0] += scale * spec_factor * light->specular[0] * m_specular[0];
+            spec_sum[1] += scale * spec_factor * light->specular[1] * m_specular[1];
+            spec_sum[2] += scale * spec_factor * light->specular[2] * m_specular[2];
         }
     }
 
@@ -581,6 +587,11 @@ static void lit_color_eval(const LightingState *s, const float eye[4], const flo
     result[1] = clamp01(color[1]);
     result[2] = clamp01(color[2]);
     result[3] = clamp01(m_diffuse[3]);
+    if (spec_result) {
+        spec_result[0] = clamp01(separate[0]);
+        spec_result[1] = clamp01(separate[1]);
+        spec_result[2] = clamp01(separate[2]);
+    }
 }
 
 void minigl_lighting_configure_wire_v9(const struct mw_state *s)
@@ -598,6 +609,7 @@ void minigl_lighting_configure_wire_v9(const struct mw_state *s)
     if (s->color_material_enabled) flags |= ZZ9K_MGL_LIGHTING_COLOR_MATERIAL;
     if (s->light_model_two_side) flags |= ZZ9K_MGL_LIGHTING_TWO_SIDE;
     if (s->light_model_local_viewer) flags |= ZZ9K_MGL_LIGHTING_LOCAL_VIEWER;
+    if (s->separate_specular) flags |= ZZ9K_MGL_LIGHTING_SEPARATE_SPECULAR;
 
     g_lighting.flags = flags;
     g_lighting.color_material_face = (uint16_t)s->color_material_face;
@@ -634,21 +646,39 @@ void minigl_lighting_configure_wire_v9(const struct mw_state *s)
     minigl_lighting_modelview(s->modelview);
 }
 
-void minigl_lighting_shade_wire_v9(const float eye_position[4], const float normal_eye[3],
-                                   const float color[4], uint32_t *front, uint32_t *back)
+void minigl_lighting_shade_wire_v9_separate(const float eye_position[4], const float normal_eye[3],
+                                            const float color[4], uint32_t *front, uint32_t *back,
+                                            uint32_t *front_specular, uint32_t *back_specular)
 {
     float normal[3] = { normal_eye[0], normal_eye[1], normal_eye[2] };
+    int separate = (g_lighting.flags & ZZ9K_MGL_LIGHTING_SEPARATE_SPECULAR) != 0U &&
+                   front_specular != NULL;
+    float front_spec[3] = { 0.0f, 0.0f, 0.0f }, back_spec[3] = { 0.0f, 0.0f, 0.0f };
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_NORMALIZE) {
         normalize3(normal);
     }
     float front_res[4], back_res[4];
-    lit_color_eval(&g_lighting, eye_position, normal, color, 0, front_res);
+    lit_color_eval(&g_lighting, eye_position, normal, color, 0, front_res,
+                   separate ? front_spec : NULL);
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_TWO_SIDE) {
         float back_normal[3] = { -normal[0], -normal[1], -normal[2] };
-        lit_color_eval(&g_lighting, eye_position, back_normal, color, 1, back_res);
+        lit_color_eval(&g_lighting, eye_position, back_normal, color, 1, back_res,
+                       separate ? back_spec : NULL);
     } else {
         memcpy(back_res, front_res, sizeof(back_res));
+        memcpy(back_spec, front_spec, sizeof(back_spec));
     }
     if (front) *front = rgba(front_res[0], front_res[1], front_res[2], front_res[3]);
     if (back)  *back  = rgba(back_res[0], back_res[1], back_res[2], back_res[3]);
+    if (front_specular)
+        *front_specular = rgba(front_spec[0], front_spec[1], front_spec[2], 0.0f);
+    if (back_specular)
+        *back_specular = rgba(back_spec[0], back_spec[1], back_spec[2], 0.0f);
+}
+
+void minigl_lighting_shade_wire_v9(const float eye_position[4], const float normal_eye[3],
+                                   const float color[4], uint32_t *front, uint32_t *back)
+{
+    minigl_lighting_shade_wire_v9_separate(eye_position, normal_eye, color, front, back,
+                                           NULL, NULL);
 }

@@ -14,7 +14,7 @@ POOL_OBJS := $(addprefix pool_,$(MW_OBJS)) pool_card_pool.o \
              pool_sdk_smp_lock.o pool_host_card_pool.o
 
 TESTS := test_mw_validate test_mw_state test_mw_draw test_mw_texture test_mw_host_api \
-         test_mw_card_pool test_mw_rasterix_mapper test_mw_transport_guard
+         test_mw_card_pool test_mw_rasterix_mapper test_mw_transport_guard test_mw_gl13
 
 .PHONY: all test asan clean
 
@@ -28,7 +28,11 @@ test: all
 	./test_mw_host_api
 	./test_mw_card_pool
 	./test_mw_transport_guard
+	./test_mw_gl13
 	./test_mw_rasterix_mapper
+
+test_mw_gl13: test_mw_gl13.c libmw_host.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 asan: CFLAGS += -fsanitize=address,undefined -g
 asan: clean test

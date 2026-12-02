@@ -39,15 +39,55 @@ static int mw_buffer(uint32_t v)
 
 static int mw_environment(uint32_t v)
 {
-    return v == 0x1e01 || v == 0x2100 || v == 0x2101 || v == 0xbe2 || v == 0x104;
+    return v == 0x1e01 || v == 0x2100 || v == 0x2101 || v == 0xbe2 || v == 0x104 ||
+           v == MW_GL_COMBINE;
 }
 
+static int mw_unit(uint32_t v)
+{
+    return v < MW_MAX_TEXTURE_UNITS;
+}
+
+static int mw_float_bits(const uint8_t *p, float lo, float hi)
+{
+    float f = mw_bef(p);
+
+    return isfinite(f) && f >= lo && f <= hi;
+}
+
+/* GL 1.1 internal formats (base and sized) accepted for texture images. */
 static int mw_internal_format(uint32_t v)
 {
-    return v == 1 || v == 2 || v == 3 || v == 4 ||
+    return (v >= 1 && v <= 4) ||
            v == 0x1906 || v == 0x1907 || v == 0x1908 || v == 0x1909 || v == 0x190a ||
-           v == 0x8049 || v == 0x803c || v == 0x8040 || v == 0x8045 || v == 0x804b ||
-           v == 0x8050 || v == 0x8051 || v == 0x8057 || v == 0x8058;
+           (v >= 0x803b && v <= 0x805b && v != 0x804e) ||
+           v == 0x2a10;
+}
+
+/* Bytes per pixel of a packed type and the formats GL 1.2 allows it with;
+ * zero when the pair is not valid. */
+static uint32_t mw_packed_pixel_bytes(uint32_t format, uint32_t type)
+{
+    switch (type) {
+    case 0x8032: /* UNSIGNED_BYTE_3_3_2 */
+    case 0x8362: /* UNSIGNED_BYTE_2_3_3_REV */
+        return (format == 0x1907 || format == 0x80e0) ? 1U : 0U;
+    case 0x8363: /* UNSIGNED_SHORT_5_6_5 */
+    case 0x8364: /* UNSIGNED_SHORT_5_6_5_REV */
+        return (format == 0x1907 || format == 0x80e0) ? 2U : 0U;
+    case 0x8033: /* UNSIGNED_SHORT_4_4_4_4 */
+    case 0x8365: /* UNSIGNED_SHORT_4_4_4_4_REV */
+    case 0x8034: /* UNSIGNED_SHORT_5_5_5_1 */
+    case 0x8366: /* UNSIGNED_SHORT_1_5_5_5_REV */
+        return (format == 0x1908 || format == 0x80e1) ? 2U : 0U;
+    case 0x8035: /* UNSIGNED_INT_8_8_8_8 */
+    case 0x8367: /* UNSIGNED_INT_8_8_8_8_REV */
+    case 0x8036: /* UNSIGNED_INT_10_10_10_2 */
+    case 0x8368: /* UNSIGNED_INT_2_10_10_10_REV */
+        return (format == 0x1908 || format == 0x80e1) ? 4U : 0U;
+    default:
+        return 0U;
+    }
 }
 
 static int mw_raw_layout(uint32_t format, uint32_t type, uint32_t *pixel_bytes)
@@ -75,6 +115,7 @@ static int mw_raw_layout(uint32_t format, uint32_t type, uint32_t *pixel_bytes)
         components = 2;
         break;
     case 0x1907:
+    case 0x80e0:
         components = 3;
         break;
     case 0x1908:
@@ -85,19 +126,13 @@ static int mw_raw_layout(uint32_t format, uint32_t type, uint32_t *pixel_bytes)
         return 0;
     }
 
-    if (type == 0x8363) {
-        if (format == 0x1907) {
-            *pixel_bytes = 2;
-            return 1;
-        }
-        return 0;
+    if (type >= 0x8032 && type <= 0x8036) {
+        *pixel_bytes = mw_packed_pixel_bytes(format, type);
+        return *pixel_bytes != 0U;
     }
-    if (type == 0x8033) {
-        if (format == 0x1908) {
-            *pixel_bytes = 2;
-            return 1;
-        }
-        return 0;
+    if (type >= 0x8362 && type <= 0x8368) {
+        *pixel_bytes = mw_packed_pixel_bytes(format, type);
+        return *pixel_bytes != 0U;
     }
 
     switch (type) {
@@ -304,6 +339,86 @@ static int mw_rgba(const uint8_t *p, size_t bytes, size_t header, size_t dim_off
            header + (uint64_t)w * h * 4 == bytes;
 }
 
+static int mw_combine_mode(uint32_t v, int rgb)
+{
+    switch (v) {
+    case 0x1e01: /* GL_REPLACE */
+    case 0x2100: /* GL_MODULATE */
+    case 0x0104: /* GL_ADD */
+    case MW_GL_ADD_SIGNED:
+    case MW_GL_INTERPOLATE:
+    case MW_GL_SUBTRACT:
+    case MW_GL_MODULATE_ADD_ATI:
+    case MW_GL_MODULATE_SIGNED_ADD_ATI:
+    case MW_GL_MODULATE_SUBTRACT_ATI:
+        return 1;
+    case MW_GL_DOT3_RGB:
+    case MW_GL_DOT3_RGBA:
+    case MW_GL_DOT3_RGB_EXT:
+    case MW_GL_DOT3_RGBA_EXT:
+        return rgb;
+    default:
+        return 0;
+    }
+}
+
+static int mw_combine_source(uint32_t v)
+{
+    return v == 0x1702 || /* GL_TEXTURE */
+           v == MW_GL_CONSTANT || v == MW_GL_PRIMARY_COLOR || v == MW_GL_PREVIOUS ||
+           v == MW_GL_ZERO || v == MW_GL_ONE ||
+           (v >= MW_GL_TEXTURE0 && v < MW_GL_TEXTURE0 + MW_MAX_TEXTURE_UNITS);
+}
+
+static int mw_combine_operand(uint32_t v, int rgb)
+{
+    return v == MW_GL_SRC_ALPHA || v == MW_GL_ONE_MINUS_SRC_ALPHA ||
+           (rgb && (v == MW_GL_SRC_COLOR || v == MW_GL_ONE_MINUS_SRC_COLOR));
+}
+
+static int mw_combine_scale(const uint8_t *p)
+{
+    float f = mw_bef(p);
+
+    return f == 1.0f || f == 2.0f || f == 4.0f;
+}
+
+static int mw_valid_combine(const uint8_t *v)
+{
+    uint32_t i;
+
+    if (!mw_unit(mw_be32(v)) || !mw_combine_mode(mw_be32(v + 4), 1) ||
+        !mw_combine_mode(mw_be32(v + 8), 0))
+        return 0;
+    for (i = 0; i < 3; ++i) {
+        if (!mw_combine_source(mw_be32(v + 12 + i * 4)) ||
+            !mw_combine_source(mw_be32(v + 24 + i * 4)) ||
+            !mw_combine_operand(mw_be32(v + 36 + i * 4), 1) ||
+            !mw_combine_operand(mw_be32(v + 48 + i * 4), 0))
+            return 0;
+    }
+    return mw_combine_scale(v + 60) && mw_combine_scale(v + 64);
+}
+
+static int mw_valid_texgen_unit(const uint8_t *v)
+{
+    uint32_t i;
+
+    if (!mw_unit(mw_be32(v)))
+        return 0;
+    for (i = 0; i < 4; ++i) {
+        uint32_t mode = mw_be32(v + 20 + i * 4);
+
+        if (mw_be32(v + 4 + i * 4) > 1)
+            return 0;
+        if (!(mode == MW_GL_EYE_LINEAR || mode == MW_GL_OBJECT_LINEAR ||
+              (i < 2 && mode == MW_GL_SPHERE_MAP) ||
+              (i < 3 && (mode == MW_GL_NORMAL_MAP || mode == MW_GL_REFLECTION_MAP))))
+            return 0;
+    }
+    return mw_finite(v + 36, 32);
+}
+
 static int mw_valid_state(const uint8_t *p, size_t bytes)
 {
     static const unsigned char counts[] = {
@@ -311,7 +426,8 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
         1, 4, 4, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1,
         3, 4, 4, 1, 1, 1, 1, 4, 1, 1,
         16, 16, 0, 16, 16, 20, 20, 0, /* key 38 and key 43 retired */
-        1, 26, 6, 18, 3, 1, 5
+        1, 26, 6, 18, 3, 1, 5,
+        17, 2, 17, 41, 1, 5 /* keys 51..56 */
     };
     uint32_t key, n;
     const uint8_t *v;
@@ -380,7 +496,7 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
     case MW_FOG_COLOR:
         return mw_finite(v, 4);
     case MW_TEXTURE_STAGE:
-        return mw_be32(v) < 2 && mw_be32(v + 8) <= 1 && mw_environment(mw_be32(v + 12));
+        return mw_unit(mw_be32(v)) && mw_be32(v + 8) <= 2 && mw_environment(mw_be32(v + 12));
     case MW_DRAW_BUFFER:
     case MW_READ_BUFFER:
         return mw_buffer(mw_be32(v));
@@ -423,7 +539,20 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
     case MW_NORMALIZE:
         return mw_be32(v) <= 1;
     case MW_TEXTURE_ENV_COLOR:
-        return mw_be32(v) < 2 && mw_finite(v + 4, 4);
+        return mw_unit(mw_be32(v)) && mw_finite(v + 4, 4);
+    case MW_TEXTURE_COMBINE:
+        return mw_valid_combine(v);
+    case MW_TEXTURE_LOD_BIAS:
+        return mw_unit(mw_be32(v)) &&
+               mw_float_bits(v + 4, -MW_GL13_VALID_LOD_BIAS, MW_GL13_VALID_LOD_BIAS);
+    case MW_TEXTURE_MATRIX_UNIT:
+        return mw_unit(mw_be32(v)) && mw_finite(v + 4, 16);
+    case MW_TEXGEN_UNIT:
+        return mw_valid_texgen_unit(v);
+    case MW_LIGHT_MODEL_COLOR_CONTROL:
+        return mw_be32(v) == MW_GL_SINGLE_COLOR || mw_be32(v) == MW_GL_SEPARATE_SPECULAR_COLOR;
+    case MW_TEXCOORD_CURRENT:
+        return mw_unit(mw_be32(v)) && mw_finite(v + 4, 4);
     default:
         return 0;
     }
@@ -448,6 +577,7 @@ static int mw_valid_packed_indexed(const uint8_t *p, size_t bytes, int cached)
     idx_count = mw_be32(p + 8U);
     if (!v_count || v_count > MW_MAX_VERTICES || !idx_count || idx_count > MW_MAX_VERTICES ||
         mode > 6U || (mode == 1U && idx_count % 2U) || (mode == 4U && idx_count % 3U) ||
+        (cached && (mw_be32(p + 12U) >> MW_PACK_TEX2) != 0U) ||
         !mw_packed_layout(mw_be32(p + 12U), &constants, &words))
         return 0;
     prefix = 16U + 4U * constants;
@@ -567,10 +697,11 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
         mask_words = ((uint64_t)count + 31U) / 32U;
 
         return mode <= 9 && count && count <= MW_MAX_VERTICES &&
-               mw_be32(p + 8) <= 2 && !(flags & ~0xf9U) &&
+               mw_be32(p + 8) <= 2 && !(flags & ~0xfdU) &&
                ((flags >> MW_LOWERED_FRONT_SHIFT) & 3U) <= 2 &&
                ((flags >> MW_LOWERED_BACK_SHIFT) & 3U) <= 2 &&
-               bytes == 16 + (uint64_t)count * MW_OBJECT_BYTES +
+               bytes == 16 + (uint64_t)count * (MW_OBJECT_BYTES +
+                        ((flags & MW_LOWERED_UNITS) ? 4U * MW_OBJECT_VERTEX_UNITS_WORDS : 0U)) +
                         ((flags & MW_LOWERED_EDGE_MASK) ? 4 * mask_words : 0);
     }
 
@@ -590,6 +721,21 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
     case MW_TEXTURE_SUB_RAW:
         return bytes >= 60 && mw_be32(p + 4) <= 12 && mw_raw(p, bytes, 1);
 
+    case MW_TEXTURE_CUBE_IMAGE_RAW:
+        /* The words after the face are an MW_TEXTURE_IMAGE_RAW record whose
+         * first word is the face. Faces are square and at most the cube limit. */
+        return bytes >= 60 && mw_be32(p + 4) <= 5 && mw_be32(p + 8) <= 12 &&
+               mw_internal_format(mw_be32(p + 12)) &&
+               mw_be32(p + 16) == mw_be32(p + 20) &&
+               mw_be32(p + 16) <= MW_GL13_MAX_CUBE_SIZE &&
+               mw_raw(p + 4, bytes - 4, 0);
+
+    case MW_TEXTURE_CUBE_SUB_RAW:
+        return bytes >= 64 && mw_be32(p + 4) <= 5 && mw_be32(p + 8) <= 12 &&
+               mw_be32(p + 20) <= MW_GL13_MAX_CUBE_SIZE &&
+               mw_be32(p + 24) <= MW_GL13_MAX_CUBE_SIZE &&
+               mw_raw(p + 4, bytes - 4, 1);
+
     case MW_COLOR_TABLE:
         return mw_color_table(p, bytes);
 
@@ -607,8 +753,15 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
         if (pname == 0x2801)
             return value == 0x2600 || value == 0x2601 || value == 0x2700 ||
                    value == 0x2701 || value == 0x2702 || value == 0x2703;
-        if (pname == 0x2802 || pname == 0x2803)
-            return value == 0x2900 || value == 0x2901 || value == 0x812d || value == 0x812f;
+        if (pname == 0x2802 || pname == 0x2803 || pname == MW_GL_TEXTURE_WRAP_R)
+            return value == 0x2900 || value == 0x2901 || value == MW_GL_CLAMP_TO_BORDER ||
+                   value == MW_GL_CLAMP_TO_EDGE || value == MW_GL_MIRRORED_REPEAT;
+        if (pname == MW_GL_TEXTURE_BASE_LEVEL || pname == MW_GL_TEXTURE_MAX_LEVEL)
+            return value <= MW_GL13_VALID_LEVEL;
+        if (pname == MW_GL_TEXTURE_MIN_LOD || pname == MW_GL_TEXTURE_MAX_LOD)
+            return mw_finite(p + 8, 1);
+        if (pname == MW_GL_TEXTURE_MAX_ANISOTROPY)
+            return mw_float_bits(p + 8, 1.0f, MW_GL13_VALID_ANISOTROPY);
         if (pname == 0x8191)
             return value <= 1;
         return pname == 0x8066 && mw_finite(p + 8, 1);
@@ -620,6 +773,14 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
                mw_be32(p + 28) <= MW_MAX_DIMENSION &&
                mw_be32(p + 32) <= MW_MAX_DIMENSION &&
                mw_be32(p + 36) <= 1;
+
+    case MW_TEXTURE_CUBE_COPY:
+        return bytes == 44 && mw_be32(p + 4) <= 5 && mw_be32(p + 8) <= 12 &&
+               mw_internal_format(mw_be32(p + 12)) &&
+               mw_be32(p + 32) <= MW_GL13_MAX_CUBE_SIZE &&
+               mw_be32(p + 36) <= MW_GL13_MAX_CUBE_SIZE &&
+               (mw_be32(p + 40) == 0 || mw_be32(p + 32) == mw_be32(p + 36)) &&
+               mw_be32(p + 40) <= 1;
 
     case MW_SYNC:
         return bytes == 4 && mw_be32(p) <= 1;

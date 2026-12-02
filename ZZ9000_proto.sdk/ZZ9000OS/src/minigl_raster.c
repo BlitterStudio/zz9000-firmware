@@ -16,7 +16,10 @@
 #include <arm_neon.h>
 #endif
 
-#define MAX_TMU 2U
+/* Texture units the CPU rasterizer can sample (GL 1.3 phase 1).  The legacy
+ * fast paths know units 0 and 1 only: LEGACY_TMU. */
+#define MAX_TMU 6U
+#define LEGACY_TMU 2U
 #define MAX_TEXTURES ZZ9K_MINIGL_MAX_TEXTURES
 #define VERTEX_CACHE_SIZE 128U
 #define MATRIX_STACK_DEPTH 32U
@@ -108,10 +111,15 @@ typedef struct TextureLevel {
     uint16_t width;
     uint16_t height;
     uint16_t format;
+    uint16_t internal_format;
     uint8_t internal_rgb;
+    uint8_t klass; /* ZZ9K_MGL_TEXCLASS_* */
     struct TextureLevel *next;
 } TextureLevel;
 
+/* One texture name, or one face of a cube-map name: a cube map is six
+ * entries with the same id and faces 0..5 (+X -X +Y -Y +Z -Z).  Sampler state
+ * is kept on every entry. */
 typedef struct Texture {
     uint32_t id;
     TextureLevel levels[ZZ9K_MINIGL_MAX_MIP_LEVELS];
@@ -119,9 +127,17 @@ typedef struct Texture {
     uint16_t mag_filter;
     uint16_t wrap_s;
     uint16_t wrap_t;
+    uint16_t wrap_r;
     uint8_t valid;
     uint8_t complete;
     uint8_t last_level;
+    uint8_t face;
+    uint8_t cube;
+    uint32_t base_level;
+    uint32_t max_level;
+    float min_lod;
+    float max_lod;
+    float max_aniso;
 } Texture;
 
 typedef struct Vertex {
@@ -154,6 +170,15 @@ typedef struct Vertex {
     uint32_t front_color;
     uint32_t back_color;
     uint32_t flat_color;
+    /* Extended texturing (g_ext.active only): R of units 0 and 1, S,T,R,Q of
+     * units 2..5 and the secondary colour.  Never read or written otherwise. */
+    float r0;
+    float r1;
+    float tcx[4][4];
+    uint32_t spec;
+    uint32_t front_spec;
+    uint32_t back_spec;
+    uint32_t flat_spec;
 } Vertex;
 
 static MiniGLRasterBuffers g_buffers;
@@ -195,6 +220,36 @@ static const mw_state *g_mw_state = NULL;
 static uint32_t g_clip_start_cycle;
 /* Nonzero only during a wire-v9 assembly. Legacy draws use the frustum. */
 static unsigned g_user_clip_mask;
+typedef struct ExtUnit {
+    uint8_t active;       /* enabled with a texture that can be sampled */
+    uint8_t cube;
+    uint8_t mip;          /* the chain is complete and the min filter uses it */
+    uint8_t lod_needed;   /* the footprint changes the result */
+    uint8_t sampler_ext;  /* sampler state the legacy path does not implement */
+    uint8_t klass;        /* ZZ9K_MGL_TEXCLASS_* of the base level */
+    uint8_t tm_identity;  /* the texture matrix is the identity */
+    uint8_t texgen;       /* some coordinate is generated */
+    uint8_t blend_ok;     /* the stage may blend; a crossbar argument names an unusable unit otherwise */
+    uint8_t args_rgb;     /* RGB and alpha combine arguments that are read */
+    uint8_t args_alpha;
+    unsigned first, last; /* level range: base level .. max level */
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    float lod_bias, min_lod, max_lod, max_aniso;
+    const Texture *face[6];
+} ExtUnit;
+
+static struct {
+    int active;           /* the draw being assembled takes the extended path */
+    int secondary;        /* a secondary colour is carried */
+    unsigned units;       /* highest enabled unit + 1 */
+    ExtUnit unit[MAX_TMU];
+} g_ext;
+/* Units 2..5 of the wire draw being assembled: 16 floats per vertex, parallel
+ * to the object vertices that start at g_wire_base; NULL takes the current
+ * texture coordinates. */
+static const float *g_wire_extra;
+static const float *g_wire_base;
+static uint32_t g_flat_spec_front, g_flat_spec_back;
 
 /* Charges the clip stage once per primitive_triangle start.  Points and
  * lines reach triangle_fill without one; 0 means nothing is pending. */
@@ -1170,25 +1225,40 @@ void minigl_raster_reset(void)
     minigl_raster_init();
 }
 
-static Texture *texture(uint32_t id)
+static inline unsigned texture_slot(uint32_t id, uint32_t face)
 {
-    unsigned slot;
+    return (unsigned)(id * 2654435761U + face * 2246822519U) & (MAX_TEXTURES * 2U - 1U);
+}
+
+static Texture *texture_face(uint32_t id, uint32_t face)
+{
+    unsigned slot = texture_slot(id, face);
     unsigned probes;
-    if (!id) return &g_default_texture;
-    slot = (unsigned)(id * 2654435761U) & (MAX_TEXTURES * 2U - 1U);
+
+    /* Name 0 is the default texture: face 0 is the static one, the other cube
+     * faces of name 0 are table entries like those of any cube map. */
+    if (!id && !face)
+        return &g_default_texture;
     for (probes = 0U; probes < MAX_TEXTURES * 2U; ++probes) {
         uint16_t entry = g_texture_lookup[slot];
         if (!entry) return NULL;
-        if (entry != UINT16_MAX && g_textures[entry - 1U].id == id)
+        if (entry != UINT16_MAX && g_textures[entry - 1U].id == id &&
+            g_textures[entry - 1U].face == face)
             return &g_textures[entry - 1U];
         slot = (slot + 1U) & (MAX_TEXTURES * 2U - 1U);
     }
     return NULL;
 }
 
-static void texture_index(uint32_t id, uint16_t entry)
+static Texture *texture(uint32_t id)
 {
-    unsigned slot = (unsigned)(id * 2654435761U) & (MAX_TEXTURES * 2U - 1U);
+    if (!id) return &g_default_texture;
+    return texture_face(id, 0U);
+}
+
+static void texture_index(uint32_t id, uint32_t face, uint16_t entry)
+{
+    unsigned slot = texture_slot(id, face);
     unsigned probes;
     unsigned vacant = MAX_TEXTURES * 2U;
     for (probes = 0U; probes < MAX_TEXTURES * 2U; ++probes) {
@@ -1198,7 +1268,7 @@ static void texture_index(uint32_t id, uint16_t entry)
             return;
         }
         if (current == UINT16_MAX) { if (vacant == MAX_TEXTURES * 2U) vacant = slot; }
-        else if (g_textures[current - 1U].id == id) {
+        else if (g_textures[current - 1U].id == id && g_textures[current - 1U].face == face) {
             g_texture_lookup[slot] = entry ? entry : UINT16_MAX;
             return;
         }
@@ -1215,24 +1285,49 @@ static void texture_initialize(Texture *texture_info, uint32_t id)
     texture_info->mag_filter = GL_LINEAR;
     texture_info->wrap_s = GL_REPEAT;
     texture_info->wrap_t = GL_REPEAT;
+    texture_info->wrap_r = GL_REPEAT;
+    texture_info->max_level = 1000U;
+    texture_info->min_lod = -1000.0f;
+    texture_info->max_lod = 1000.0f;
+    texture_info->max_aniso = 1.0f;
     texture_info->valid = 1U;
 }
 
-static Texture *texture_create(uint32_t id)
+static Texture *texture_create_face(uint32_t id, uint32_t face)
 {
-    Texture *existing = texture(id);
+    Texture *existing = texture_face(id, face);
     unsigned index;
 
     if (existing)
         return existing;
     for (index = 0; index < MAX_TEXTURES; ++index) {
         if (!g_textures[index].valid) {
+            const Texture *first = face ? texture_face(id, 0U) : NULL;
+
             texture_initialize(&g_textures[index], id);
-            texture_index(id, (uint16_t)(index + 1U));
+            g_textures[index].face = (uint8_t)face;
+            if (first) { /* a new face starts with the name's sampler state */
+                g_textures[index].min_filter = first->min_filter;
+                g_textures[index].mag_filter = first->mag_filter;
+                g_textures[index].wrap_s = first->wrap_s;
+                g_textures[index].wrap_t = first->wrap_t;
+                g_textures[index].wrap_r = first->wrap_r;
+                g_textures[index].base_level = first->base_level;
+                g_textures[index].max_level = first->max_level;
+                g_textures[index].min_lod = first->min_lod;
+                g_textures[index].max_lod = first->max_lod;
+                g_textures[index].max_aniso = first->max_aniso;
+            }
+            texture_index(id, face, (uint16_t)(index + 1U));
             return &g_textures[index];
         }
     }
     return NULL;
+}
+
+static Texture *texture_create(uint32_t id)
+{
+    return texture_create_face(id, 0U);
 }
 
 static void texture_unlink(TextureLevel *level)
@@ -1686,9 +1781,10 @@ static uint32_t mask_color(uint32_t old, uint32_t value)
     return value;
 }
 
-static void fragment(int x, int y, float z, float u0, float v0, float u1, float v1,
-                     float fog_coord, uint32_t color, const TextureGradient *gradients,
-                     float polygon_offset)
+/* Scissor, depth range and depth test of one fragment.  Returns 0 when it is
+ * rejected; otherwise `index` is its pixel and `depth_value` its depth. */
+static int fragment_depth(int x, int y, float z, float polygon_offset,
+                          uint32_t *out_index, uint32_t *out_depth)
 {
     uint32_t index;
     uint32_t depth_value;
@@ -1696,13 +1792,13 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
 
     if (x < 0 || y < 0 || x >= g_buffers.width || y >= g_buffers.height ||
         z < 0.0f || z > 1.0f)
-        return;
+        return 0;
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
         int32_t left = g_state.scissor_x;
         int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
         if (x < left || x >= left + g_state.scissor_w ||
             y < top || y >= top + g_state.scissor_h)
-            return;
+            return 0;
     }
     index = (uint32_t)y * g_buffers.width + (uint32_t)x;
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) {
@@ -1718,11 +1814,18 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
             if (depth_value > depth_max()) depth_value = depth_max();
         }
         if (!compare(g_state.depth_func, depth_value, depth_get(index)))
-            return;
+            return 0;
     } else {
         depth_value = 0;
     }
-    color = apply_textures(u0, v0, u1, v1, color, gradients);
+    *out_index = index;
+    *out_depth = depth_value;
+    return 1;
+}
+
+/* Alpha test, fog, depth write, blend and colour write of a textured fragment. */
+static void fragment_output(uint32_t index, uint32_t depth_value, uint32_t color, float fog_coord)
+{
     if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
         !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
                  g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
@@ -1740,6 +1843,19 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
         g_buffers.color[index] = color;
     else
         g_buffers.color[index] = mask_color(g_buffers.color[index], color);
+}
+
+static void fragment(int x, int y, float z, float u0, float v0, float u1, float v1,
+                     float fog_coord, uint32_t color, const TextureGradient *gradients,
+                     float polygon_offset)
+{
+    uint32_t index;
+    uint32_t depth_value;
+
+    if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
+        return;
+    color = apply_textures(u0, v0, u1, v1, color, gradients);
+    fragment_output(index, depth_value, color, fog_coord);
 }
 
 static uint32_t pixel_depth_get(uint32_t index)
@@ -2000,6 +2116,21 @@ static void lerp_vertex_into(Vertex *out, const Vertex *a, const Vertex *b, floa
     out->back_color = (a->front_color == a->back_color && b->front_color == b->back_color) ?
                       out->front_color : color_lerp(a->back_color, b->back_color, amount);
     out->flat_color = a->flat_color;
+    if (g_ext.active) {
+        unsigned unit, component;
+
+        out->r0 = a->r0 + (b->r0 - a->r0) * amount;
+        out->r1 = a->r1 + (b->r1 - a->r1) * amount;
+        for (unit = 0U; unit < 4U; ++unit)
+            for (component = 0U; component < 4U; ++component)
+                out->tcx[unit][component] = a->tcx[unit][component] +
+                    (b->tcx[unit][component] - a->tcx[unit][component]) * amount;
+        out->spec = with_color ? color_lerp(a->spec, b->spec, amount) : a->spec;
+        out->front_spec = color_lerp(a->front_spec, b->front_spec, amount);
+        out->back_spec = (a->front_spec == a->back_spec && b->front_spec == b->back_spec) ?
+                         out->front_spec : color_lerp(a->back_spec, b->back_spec, amount);
+        out->flat_spec = a->flat_spec;
+    }
 }
 
 static Vertex lerp_vertex(const Vertex *a, const Vertex *b, float amount)
@@ -2473,7 +2604,7 @@ static unsigned gradient_units(void)
 {
     unsigned unit;
     unsigned mask = 0U;
-    for (unit = 0U; unit < MAX_TMU; ++unit) {
+    for (unit = 0U; unit < LEGACY_TMU; ++unit) {
         Texture *image = g_bound_texture_info[unit];
         if ((g_state.enabled_flags & (unit ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0)) &&
             image && image->levels[0].size && image->complete &&
@@ -2639,6 +2770,992 @@ static inline uint32_t blend_alpha_fast(uint32_t src, uint32_t dst, uint8_t a)
 #endif
 }
 
+/* ---- GL 1.3 texturing: the extended CPU path --------------------------------
+ *
+ * A draw takes this path when it needs more than the v9 fast paths and
+ * RasterIX can express: a unit above 1, GL_COMBINE, a cube map, mirrored
+ * repeat or border clamp, non-default LOD or anisotropy parameters, a LOD
+ * bias, R or Q texgen, normal or reflection map texgen, or a secondary
+ * colour (ext_build decides).  Every other draw keeps the code above and
+ * below byte for byte.
+ *
+ * Texturing runs in floating point per fragment.  Anisotropic filtering takes
+ * up to ceil(rho_max / rho_min) trilinear samples spread along the major axis
+ * of the pixel footprint, at most the sampler's maximum anisotropy (capped by
+ * MW_GL13_MAX_ANISOTROPY), with the level chosen from rho_max over the
+ * sample count.  Lines and points have no footprint and sample the level the
+ * LOD bias and clamps give for a footprint of one texel. */
+#define GL_MIRRORED_REPEAT 0x8370U
+#define GL_CLAMP_TO_BORDER 0x812dU
+#define MW_EXT_COMBINE 0x8570U
+
+
+void minigl_raster_set_wire_extra_units(const float *extra)
+{
+    g_wire_extra = extra;
+}
+
+static int texture_sampler_extended(const Texture *t)
+{
+    return t->wrap_s == GL_MIRRORED_REPEAT || t->wrap_s == GL_CLAMP_TO_BORDER ||
+           t->wrap_t == GL_MIRRORED_REPEAT || t->wrap_t == GL_CLAMP_TO_BORDER ||
+           t->base_level != 0U || t->max_level < 1000U ||
+           t->min_lod != -1000.0f || t->max_lod != 1000.0f || t->max_aniso > 1.0f;
+}
+
+/* Level range base..q of GL 1.2 (q = min(p, max level)) and whether every
+ * level in it exists at the size halving gives. */
+static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int *complete)
+{
+    unsigned base = t->base_level > ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U ?
+                    ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U : (unsigned)t->base_level;
+    unsigned p = base, limit, level;
+    uint16_t w, h;
+
+    *first = base;
+    *last = base;
+    *complete = 0;
+    if (!t->levels[base].size)
+        return;
+    w = t->levels[base].width;
+    h = t->levels[base].height;
+    while ((w > 1U || h > 1U) && p + 1U < ZZ9K_MINIGL_MAX_MIP_LEVELS) {
+        w = w > 1U ? (uint16_t)(w / 2U) : 1U;
+        h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        ++p;
+    }
+    limit = t->max_level < p ? (unsigned)t->max_level : p;
+    if (limit < base)
+        limit = base;
+    w = t->levels[base].width;
+    h = t->levels[base].height;
+    *complete = 1;
+    for (level = base + 1U; level <= limit; ++level) {
+        const TextureLevel *image = &t->levels[level];
+
+        w = w > 1U ? (uint16_t)(w / 2U) : 1U;
+        h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        if (!image->size || image->width != w || image->height != h ||
+            image->internal_format != t->levels[base].internal_format) {
+            *complete = 0;
+            return;
+        }
+    }
+    *last = limit;
+}
+
+static int ext_unit_setup(unsigned u)
+{
+    ExtUnit *eu = &g_ext.unit[u];
+    const mw_stage_state *stage = &g_mw_state->stages[u];
+    const mw_texgen_state *gen = &g_mw_state->texgen[u];
+    const Texture *tex;
+    unsigned first, last, face, level;
+    int complete;
+
+    memset(eu, 0, sizeof(*eu));
+    if (!stage->enabled)
+        return 0;
+    tex = g_bound_texture_info[u];
+    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U))
+        return 0;
+    if (tex->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || tex->base_level > tex->max_level)
+        return 0;
+    ext_mip_range(tex, &first, &last, &complete);
+    if (!tex->levels[first].size)
+        return 0;
+    eu->face[0] = tex;
+    if (tex->cube) {
+        const TextureLevel *base = &tex->levels[first];
+
+        if (base->width != base->height || (mip_filter(tex->min_filter) && !complete))
+            return 0;
+        for (face = 1U; face < 6U; ++face) {
+            eu->face[face] = texture_face(tex->id, face);
+            if (!eu->face[face])
+                return 0;
+        }
+        for (face = 0U; face < 6U; ++face) {
+            for (level = first; level <= (mip_filter(tex->min_filter) ? last : first); ++level) {
+                const TextureLevel *a = &tex->levels[level];
+                const TextureLevel *b = &eu->face[face]->levels[level];
+
+                if (!b->size || b->width != a->width || b->height != a->height ||
+                    b->internal_format != a->internal_format)
+                    return 0;
+            }
+        }
+        eu->cube = 1U;
+    }
+    eu->first = first;
+    eu->last = complete ? last : first;
+    eu->mag_filter = tex->mag_filter;
+    eu->mip = (uint8_t)(complete && mip_filter(tex->min_filter));
+    eu->min_filter = (mip_filter(tex->min_filter) && !complete) ?
+                     base_min_filter(tex->min_filter) : tex->min_filter;
+    eu->wrap_s = tex->wrap_s;
+    eu->wrap_t = tex->wrap_t;
+    /* The effective bias is limited to the reported range once per draw; the
+     * requested value stays in the wire state. */
+    eu->lod_bias = stage->lod_bias > MW_GL13_MAX_LOD_BIAS ? MW_GL13_MAX_LOD_BIAS :
+                   stage->lod_bias < -MW_GL13_MAX_LOD_BIAS ? -MW_GL13_MAX_LOD_BIAS :
+                   stage->lod_bias;
+    eu->min_lod = tex->min_lod;
+    eu->max_lod = tex->max_lod;
+    eu->max_aniso = tex->max_aniso < MW_GL13_MAX_ANISOTROPY ? tex->max_aniso :
+                    MW_GL13_MAX_ANISOTROPY;
+    eu->klass = tex->levels[first].klass;
+    eu->sampler_ext = (uint8_t)texture_sampler_extended(tex);
+    eu->lod_needed = (uint8_t)(mip_filter(eu->min_filter) || eu->min_filter != eu->mag_filter ||
+                               eu->max_aniso > 1.0f);
+    eu->tm_identity = (uint8_t)matrix_is_identity(g_mw_state->texture_matrix[u]);
+    eu->texgen = (uint8_t)(gen->s_enabled || gen->t_enabled || gen->r_enabled || gen->q_enabled);
+    eu->active = 1U;
+    return 1;
+}
+
+/* The enabled unit asks for a cube target or a sampler state the classic path
+ * does not implement, whether or not ext_unit_setup can honour the request. */
+static int ext_unit_requested(unsigned u)
+{
+    const Texture *tex = g_bound_texture_info[u];
+
+    if (!g_mw_state->stages[u].enabled)
+        return 0;
+    return g_mw_state->stages[u].enabled == 2U ||
+           (tex != NULL && (tex->cube != 0U || texture_sampler_extended(tex)));
+}
+
+static int ext_sampler_requested(void)
+{
+    unsigned u;
+
+    if (g_mw_state == NULL)
+        return 0;
+    for (u = 0U; u < MAX_TMU; ++u)
+        if (ext_unit_requested(u))
+            return 1;
+    return 0;
+}
+
+/* Arguments the combine function reads: argument 0 for REPLACE, 0 and 1 for
+ * the two-operand functions and DOT3, all three for INTERPOLATE and the ATI
+ * forms. */
+static unsigned ext_mode_args(uint32_t mode)
+{
+    switch (mode) {
+    case GL_REPLACE:
+        return 1U;
+    case MW_GL_INTERPOLATE:
+    case MW_GL_MODULATE_ADD_ATI:
+    case MW_GL_MODULATE_SIGNED_ADD_ATI:
+    case MW_GL_MODULATE_SUBTRACT_ATI:
+        return 3U;
+    default:
+        return 2U;
+    }
+}
+
+static int ext_source_usable(uint32_t source)
+{
+    if (source >= (uint32_t)MW_GL_TEXTURE0 && source < (uint32_t)MW_GL_TEXTURE0 + MAX_TMU)
+        return g_ext.unit[source - (uint32_t)MW_GL_TEXTURE0].active != 0U;
+    return 1;
+}
+
+/* ARB_texture_env_crossbar: a GL_COMBINE stage that reads a GL_TEXTUREn whose
+ * unit has no usable texture is skipped (it passes the previous colour on);
+ * only the arguments the functions read count, and the alpha arguments do not
+ * when DOT3_RGBA replaces the alpha result.  The other units keep sampling a
+ * texture whose own stage is skipped.  Runs once per draw, after every unit
+ * is set up. */
+static void ext_stage_setup(unsigned u)
+{
+    ExtUnit *eu = &g_ext.unit[u];
+    const mw_stage_state *stage = &g_mw_state->stages[u];
+    unsigned i;
+
+    eu->blend_ok = 1U;
+    eu->args_rgb = 0U;
+    eu->args_alpha = 0U;
+    if (stage->environment != MW_EXT_COMBINE)
+        return;
+    eu->args_rgb = (uint8_t)ext_mode_args(stage->combine_rgb);
+    eu->args_alpha = (stage->combine_rgb == MW_GL_DOT3_RGBA ||
+                      stage->combine_rgb == MW_GL_DOT3_RGBA_EXT) ?
+                     0U : (uint8_t)ext_mode_args(stage->combine_alpha);
+    for (i = 0U; i < eu->args_rgb; ++i)
+        if (!ext_source_usable(stage->src_rgb[i]))
+            eu->blend_ok = 0U;
+    for (i = 0U; i < eu->args_alpha; ++i)
+        if (!ext_source_usable(stage->src_alpha[i]))
+            eu->blend_ok = 0U;
+}
+
+/* Describes the enabled units for the draw about to be assembled and says
+ * whether the extended path is needed.  Free of side effects on the draw. */
+static int ext_build(void)
+{
+    unsigned u;
+    int need;
+
+    g_ext.units = 0U;
+    g_ext.secondary = 0;
+    for (u = 0U; u < MAX_TMU; ++u)
+        g_ext.unit[u].active = 0U;
+    if (g_mw_state == NULL)
+        return 0;
+    need = g_state.gl13_flags != 0U;
+    g_ext.secondary = (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
+    for (u = 0U; u < MAX_TMU; ++u) {
+        if (!ext_unit_setup(u)) {
+            /* A unit whose requested sampler cannot be honoured is still
+             * not sampled by the classic level zero path. */
+            if (ext_unit_requested(u))
+                need = 1;
+            continue;
+        }
+        g_ext.units = u + 1U;
+        if (g_ext.unit[u].cube || g_ext.unit[u].sampler_ext)
+            need = 1;
+    }
+    for (u = 0U; u < g_ext.units; ++u)
+        if (g_ext.unit[u].active)
+            ext_stage_setup(u);
+    return need;
+}
+
+static inline void vertex_unit_tc(const Vertex *v, unsigned unit, float out[4])
+{
+    if (unit == 0U) {
+        out[0] = v->u0; out[1] = v->v0; out[2] = v->r0; out[3] = v->q0;
+    } else if (unit == 1U) {
+        out[0] = v->u1; out[1] = v->v1; out[2] = v->r1; out[3] = v->q1;
+    } else {
+        memcpy(out, v->tcx[unit - 2U], 4U * sizeof(float));
+    }
+}
+
+/* Per-fragment texture coordinates, homogeneous (each component already
+ * weighted by 1/w) at the pixel centre and one pixel right and down. */
+typedef struct ExtPixel {
+    float a0[MAX_TMU][4];
+    float ax[MAX_TMU][4];
+    float ay[MAX_TMU][4];
+    int grad;
+    int fail;
+    unsigned done;        /* bit per unit: tex[] holds its sample */
+    float tex[MAX_TMU][4];
+} ExtPixel;
+
+static inline int ext_floor_to_int(float x)
+{
+    return (int)fast_floorf(x);
+}
+
+static inline float ext_wrap_coord(float u, uint16_t wrap)
+{
+    switch (wrap) {
+    case GL_REPEAT:
+        return u - fast_floorf(u);
+    case GL_MIRRORED_REPEAT: {
+        float whole = fast_floorf(u);
+        float frac = u - whole;
+
+        return (((int)whole) & 1) ? 1.0f - frac : frac;
+    }
+    case GL_CLAMP_TO_BORDER:
+        return u < -1.0f ? -1.0f : u > 2.0f ? 2.0f : u;
+    default: /* GL_CLAMP and GL_CLAMP_TO_EDGE sample the edge texel */
+        return clamp01(u);
+    }
+}
+
+static inline int ext_texel_index(int i, int n, uint16_t wrap, int *border)
+{
+    if (wrap == GL_REPEAT) {
+        if ((n & (n - 1)) == 0)
+            return (int)((unsigned)i & (unsigned)(n - 1));
+        i %= n;
+        return i < 0 ? i + n : i;
+    }
+    if (wrap == GL_CLAMP_TO_BORDER && (i < 0 || i >= n)) {
+        *border = 1;
+        return 0;
+    }
+    return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
+/* One level at one filter.  The border colour is (0, 0, 0, 0). */
+static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t filter,
+                                 uint16_t wrap_s, uint16_t wrap_t, float s, float t)
+{
+    const TextureLevel *image = &tex->levels[level];
+    const uint32_t *texels = (const uint32_t *)(g_buffers.texture_pool + image->offset);
+    int w = image->width, h = image->height;
+    float us = ext_wrap_coord(s, wrap_s);
+    float vt = ext_wrap_coord(t, wrap_t);
+    int bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
+    int ix, iy, x0, x1, y0, y1;
+    float sx, sy;
+    uint32_t t00, t10, t01, t11;
+
+    if (filter != GL_LINEAR) {
+        ix = ext_floor_to_int(us * (float)w);
+        iy = ext_floor_to_int(vt * (float)h);
+        x0 = ext_texel_index(ix, w, wrap_s, &bx0);
+        y0 = ext_texel_index(iy, h, wrap_t, &by0);
+        return (bx0 || by0) ? 0U : texels[x0 + y0 * w];
+    }
+    sx = us * (float)w - 0.5f;
+    sy = vt * (float)h - 0.5f;
+    ix = ext_floor_to_int(sx);
+    iy = ext_floor_to_int(sy);
+    x0 = ext_texel_index(ix, w, wrap_s, &bx0);
+    x1 = ext_texel_index(ix + 1, w, wrap_s, &bx1);
+    y0 = ext_texel_index(iy, h, wrap_t, &by0);
+    y1 = ext_texel_index(iy + 1, h, wrap_t, &by1);
+    t00 = (bx0 || by0) ? 0U : texels[x0 + y0 * w];
+    t10 = (bx1 || by0) ? 0U : texels[x1 + y0 * w];
+    t01 = (bx0 || by1) ? 0U : texels[x0 + y1 * w];
+    t11 = (bx1 || by1) ? 0U : texels[x1 + y1 * w];
+    return mix_texel(t00, t10, t01, t11, sx - (float)ix, sy - (float)iy);
+}
+
+/* Filtered colour (0..1 per channel) of a texture at (s, t).  `grad` holds the
+ * change of (s, t) over one pixel to the right and down as {ds/dx, dt/dx,
+ * ds/dy, dt/dy}, or is NULL for a footprint of one texel. */
+static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, uint16_t wrap_t,
+                       float s, float t, const float *grad, float out[4])
+{
+    const TextureLevel *base = &tex->levels[eu->first];
+    uint16_t min_f = eu->min_filter;
+    uint16_t mag_f = eu->mag_filter;
+    float lambda = 0.0f;
+    float major_s = 0.0f, major_t = 0.0f;
+    float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    unsigned samples = 1U, l0 = eu->first, l1 = eu->first, i, k;
+    uint16_t filter;
+    float frac = 0.0f, threshold;
+
+    if (grad && eu->lod_needed) {
+        float ux = grad[0] * (float)base->width, vx = grad[1] * (float)base->height;
+        float uy = grad[2] * (float)base->width, vy = grad[3] * (float)base->height;
+        float rx2 = ux * ux + vx * vx, ry2 = uy * uy + vy * vy;
+        float rmax2 = rx2 > ry2 ? rx2 : ry2, rmin2 = rx2 > ry2 ? ry2 : rx2;
+        float rho2 = rmax2;
+
+        if (eu->max_aniso > 1.0f && rmax2 > 1.0f) {
+            float ratio = rmin2 > 0.0f ? sqrtf(rmax2 / rmin2) : 1.0e6f;
+            unsigned limit = (unsigned)eu->max_aniso;
+            unsigned n = ratio > (float)limit ? limit : (unsigned)ceilf(ratio);
+
+            if (n > 1U) {
+                samples = n;
+                rho2 = rmax2 / (float)(n * n);
+                major_s = rx2 > ry2 ? grad[0] : grad[2];
+                major_t = rx2 > ry2 ? grad[1] : grad[3];
+            }
+        }
+        lambda = rho2 > 0.0f ? 0.5f * log2f(rho2) : -1000.0f;
+    }
+    lambda += eu->lod_bias;
+    if (eu->min_lod <= eu->max_lod)
+        lambda = lambda < eu->min_lod ? eu->min_lod : lambda > eu->max_lod ? eu->max_lod : lambda;
+    threshold = (mag_f == GL_LINEAR &&
+                 (min_f == GL_NEAREST_MIPMAP_NEAREST || min_f == GL_NEAREST_MIPMAP_LINEAR)) ?
+                0.5f : 0.0f;
+    if (lambda <= threshold) {
+        filter = mag_f;
+    } else if (!mip_filter(min_f)) {
+        filter = min_f;
+    } else {
+        float d = lambda;
+        float deepest = (float)(eu->last - eu->first);
+
+        if (d > deepest)
+            d = deepest;
+        filter = (min_f == GL_LINEAR_MIPMAP_NEAREST || min_f == GL_LINEAR_MIPMAP_LINEAR) ?
+                 GL_LINEAR : GL_NEAREST;
+        if (min_f == GL_NEAREST_MIPMAP_NEAREST || min_f == GL_LINEAR_MIPMAP_NEAREST) {
+            l0 = l1 = eu->first + (unsigned)(d + 0.5f);
+            if (l0 > eu->last)
+                l0 = l1 = eu->last;
+        } else {
+            unsigned whole = (unsigned)d;
+
+            l0 = eu->first + whole;
+            l1 = l0 < eu->last ? l0 + 1U : l0;
+            frac = d - (float)whole;
+        }
+    }
+    for (i = 0U; i < samples; ++i) {
+        float offset = samples > 1U ? ((float)i + 0.5f) / (float)samples - 0.5f : 0.0f;
+        float ss = s + offset * major_s, tt = t + offset * major_t;
+        uint32_t texel = ext_level_sample(tex, l0, filter, wrap_s, wrap_t, ss, tt);
+
+        if (l1 != l0 && frac > 0.0f) {
+            uint32_t deeper = ext_level_sample(tex, l1, filter, wrap_s, wrap_t, ss, tt);
+
+            texel = mix_texel(texel, deeper, texel, deeper, frac, 0.0f);
+        }
+        for (k = 0U; k < 4U; ++k)
+            sum[k] += (float)((texel >> (24U - 8U * k)) & 0xffU);
+    }
+    for (k = 0U; k < 4U; ++k)
+        out[k] = sum[k] / (255.0f * (float)samples);
+}
+
+/* GL 1.3 table 3.21: the face a direction selects and its (s, t). */
+static int ext_cube_face(const float r[3])
+{
+    float ax = fabsf(r[0]), ay = fabsf(r[1]), az = fabsf(r[2]);
+
+    if (ax >= ay && ax >= az)
+        return r[0] >= 0.0f ? 0 : 1;
+    if (ay >= az)
+        return r[1] >= 0.0f ? 2 : 3;
+    return r[2] >= 0.0f ? 4 : 5;
+}
+
+/* (s, t) of direction r on `face`; 0 when r points away from the face. */
+static int ext_cube_project(int face, const float r[3], float *s, float *t)
+{
+    float sc, tc, ma;
+
+    switch (face) {
+    case 0: ma = r[0]; sc = -r[2]; tc = -r[1]; break;
+    case 1: ma = -r[0]; sc = r[2]; tc = -r[1]; break;
+    case 2: ma = r[1]; sc = r[0]; tc = r[2]; break;
+    case 3: ma = -r[1]; sc = r[0]; tc = -r[2]; break;
+    case 4: ma = r[2]; sc = r[0]; tc = -r[1]; break;
+    default: ma = -r[2]; sc = -r[0]; tc = -r[1]; break;
+    }
+    if (!(ma > 0.0f))
+        return 0;
+    *s = 0.5f * (sc / ma + 1.0f);
+    *t = 0.5f * (tc / ma + 1.0f);
+    return 1;
+}
+
+/* Class of the base level turns the stored texel into (Cs, As). */
+static void ext_apply_class(unsigned klass, float c[4])
+{
+    switch (klass) {
+    case ZZ9K_MGL_TEXCLASS_RGB:
+        c[3] = 1.0f;
+        break;
+    case ZZ9K_MGL_TEXCLASS_ALPHA:
+        c[0] = c[1] = c[2] = 0.0f;
+        break;
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+        c[3] = 1.0f;
+        /* fall through */
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        c[1] = c[2] = c[0];
+        break;
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        c[1] = c[2] = c[3] = c[0];
+        break;
+    }
+}
+
+/* Sample of unit u at this fragment, cached.  A coordinate with q == 0 has no
+ * sample and fails the fragment. */
+static const float *ext_tex(unsigned u, ExtPixel *px)
+{
+    static const float none[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const ExtUnit *eu;
+    float *out;
+
+    if (u >= MAX_TMU || !g_ext.unit[u].active)
+        return none;
+    out = px->tex[u];
+    if (px->done & (1U << u))
+        return out;
+    px->done |= 1U << u;
+    eu = &g_ext.unit[u];
+    if (eu->cube) {
+        const float *c0 = px->a0[u];
+        float dir[3] = { c0[0], c0[1], c0[2] };
+        int face = ext_cube_face(dir);
+        float s = 0.5f, t = 0.5f, grad[4];
+        int have = 0;
+
+        if (!isfinite(dir[0]) || !isfinite(dir[1]) || !isfinite(dir[2])) {
+            out[0] = out[1] = out[2] = out[3] = 0.0f;
+            return out;
+        }
+        (void)ext_cube_project(face, dir, &s, &t);
+        if (px->grad && eu->lod_needed) {
+            float sx, tx, sy, ty;
+            float rx[3] = { px->ax[u][0], px->ax[u][1], px->ax[u][2] };
+            float ry[3] = { px->ay[u][0], px->ay[u][1], px->ay[u][2] };
+
+            if (ext_cube_project(face, rx, &sx, &tx) && ext_cube_project(face, ry, &sy, &ty)) {
+                grad[0] = sx - s; grad[1] = tx - t; grad[2] = sy - s; grad[3] = ty - t;
+                have = 1;
+            }
+        }
+        ext_filter(eu, eu->face[face], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, s, t,
+                   have ? grad : NULL, out);
+    } else {
+        const float *c0 = px->a0[u];
+        float s, t, grad[4];
+        int have = 0;
+
+        if (c0[3] == 0.0f || !isfinite(c0[3])) {
+            px->fail = 1;
+            out[0] = out[1] = out[2] = out[3] = 0.0f;
+            return out;
+        }
+        s = c0[0] / c0[3];
+        t = c0[1] / c0[3];
+        if (!(s > -1.0e6f && s < 1.0e6f))
+            s = 0.0f;
+        if (!(t > -1.0e6f && t < 1.0e6f))
+            t = 0.0f;
+        if (px->grad && eu->lod_needed && px->ax[u][3] != 0.0f && px->ay[u][3] != 0.0f) {
+            grad[0] = px->ax[u][0] / px->ax[u][3] - s;
+            grad[1] = px->ax[u][1] / px->ax[u][3] - t;
+            grad[2] = px->ay[u][0] / px->ay[u][3] - s;
+            grad[3] = px->ay[u][1] / px->ay[u][3] - t;
+            have = 1;
+        }
+        ext_filter(eu, eu->face[0], eu->wrap_s, eu->wrap_t, s, t, have ? grad : NULL, out);
+    }
+    /* The stored texel; the class applies where a combiner reads it. */
+    return out;
+}
+
+static inline float ext_unit_float(uint32_t packed, unsigned shift)
+{
+    return (float)((packed >> shift) & 0xffU) * (1.0f / 255.0f);
+}
+
+static void ext_color_floats(uint32_t packed, float out[4])
+{
+    out[0] = ext_unit_float(packed, 24U);
+    out[1] = ext_unit_float(packed, 16U);
+    out[2] = ext_unit_float(packed, 8U);
+    out[3] = ext_unit_float(packed, 0U);
+}
+
+static inline uint8_t ext_byte(float v)
+{
+    return (uint8_t)(clamp01(v) * 255.0f + 0.5f);
+}
+
+/* The v9 environments on the stored texel, as the two unit path computes
+ * them: an ALPHA texture is (1, 1, 1, A) here and an RGB texture keeps the
+ * incoming alpha under REPLACE. */
+static void ext_classic(uint32_t mode, unsigned klass, const float prev[4], const float cs[4],
+                        const float cc[4], float out[4])
+{
+    unsigned k;
+
+    for (k = 0U; k < 4U; ++k)
+        out[k] = prev[k];
+    switch (mode) {
+    case GL_REPLACE:
+        for (k = 0U; k < 4U; ++k)
+            out[k] = cs[k];
+        if (klass == ZZ9K_MGL_TEXCLASS_RGB)
+            out[3] = prev[3];
+        break;
+    case GL_MODULATE:
+        for (k = 0U; k < 4U; ++k)
+            out[k] = prev[k] * cs[k];
+        break;
+    case GL_DECAL:
+        for (k = 0U; k < 3U; ++k)
+            out[k] = cs[k] * cs[3] + prev[k] * (1.0f - cs[3]);
+        break;
+    case GL_TEXTURE_ENV_BLEND:
+        for (k = 0U; k < 3U; ++k)
+            out[k] = prev[k] * (1.0f - cs[k]) + cc[k] * cs[k];
+        out[3] = prev[3] * cs[3];
+        break;
+    case GL_ADD:
+        for (k = 0U; k < 3U; ++k)
+            out[k] = prev[k] + cs[k];
+        out[3] = prev[3] * cs[3];
+        break;
+    default:
+        return;
+    }
+    for (k = 0U; k < 4U; ++k)
+        out[k] = clamp01(out[k]);
+}
+
+/* The texel of unit u as a GL_COMBINE source: an ALPHA texture is (0, 0, 0, A)
+ * and a texture without alpha has A = 1. */
+static void ext_texture_source(unsigned u, ExtPixel *px, float out[4])
+{
+    memcpy(out, ext_tex(u, px), 4U * sizeof(float));
+    ext_apply_class(g_ext.unit[u < MAX_TMU ? u : 0U].klass, out);
+}
+
+static void ext_source(unsigned u, uint32_t source, ExtPixel *px, const float primary[4],
+                       const float prev[4], const float constant[4], float out[4])
+{
+    unsigned k;
+
+    switch (source) {
+    case 0x1702U: /* GL_TEXTURE */
+        ext_texture_source(u, px, out);
+        return;
+    case MW_GL_CONSTANT:
+        memcpy(out, constant, 4U * sizeof(float));
+        return;
+    case MW_GL_PRIMARY_COLOR:
+        memcpy(out, primary, 4U * sizeof(float));
+        return;
+    case MW_GL_PREVIOUS:
+        memcpy(out, prev, 4U * sizeof(float));
+        return;
+    case 0U: /* GL_ZERO */
+    case 1U: /* GL_ONE */
+        for (k = 0U; k < 4U; ++k)
+            out[k] = source == 0U ? 0.0f : 1.0f;
+        return;
+    default:
+        if (source >= MW_GL_TEXTURE0 && source < MW_GL_TEXTURE0 + MAX_TMU) {
+            ext_texture_source(source - (uint32_t)MW_GL_TEXTURE0, px, out);
+            return;
+        }
+    }
+    for (k = 0U; k < 4U; ++k)
+        out[k] = 0.0f;
+}
+
+static float ext_operand_alpha(uint32_t operand, const float c[4])
+{
+    return operand == MW_GL_ONE_MINUS_SRC_ALPHA ? 1.0f - c[3] : c[3];
+}
+
+static void ext_operand_rgb(uint32_t operand, const float c[4], float out[3])
+{
+    unsigned k;
+
+    for (k = 0U; k < 3U; ++k) {
+        switch (operand) {
+        case MW_GL_ONE_MINUS_SRC_COLOR: out[k] = 1.0f - c[k]; break;
+        case MW_GL_SRC_ALPHA: out[k] = c[3]; break;
+        case MW_GL_ONE_MINUS_SRC_ALPHA: out[k] = 1.0f - c[3]; break;
+        default: out[k] = c[k]; break;
+        }
+    }
+}
+
+static float ext_combine_mode(uint32_t mode, float a0, float a1, float a2)
+{
+    switch (mode) {
+    case GL_REPLACE: return a0;
+    case GL_ADD: return a0 + a1;
+    case MW_GL_ADD_SIGNED: return a0 + a1 - 0.5f;
+    case MW_GL_INTERPOLATE: return a0 * a2 + a1 * (1.0f - a2);
+    case MW_GL_SUBTRACT: return a0 - a1;
+    case MW_GL_MODULATE_ADD_ATI: return a0 * a2 + a1;
+    case MW_GL_MODULATE_SIGNED_ADD_ATI: return a0 * a2 + a1 - 0.5f;
+    case MW_GL_MODULATE_SUBTRACT_ATI: return a0 * a2 - a1;
+    default: return a0 * a1; /* GL_MODULATE */
+    }
+}
+
+/* ARB_texture_env_combine with ARB and EXT dot3, ARB_texture_env_crossbar and
+ * ATI_texture_env_combine3.  ARB dot3 applies RGB_SCALE to its result, EXT dot3
+ * applies neither scale; DOT3_RGBA replaces the alpha result with the dot product. */
+static void ext_combine(unsigned u, const mw_stage_state *stage, ExtPixel *px,
+                        const float primary[4], const float prev[4], const float constant[4],
+                        float out[4])
+{
+    float arg_rgb[3][3];
+    float arg_a[3];
+    float source[4];
+    const ExtUnit *eu = &g_ext.unit[u];
+    unsigned i, k;
+    uint32_t rgb_mode = stage->combine_rgb;
+    int dot3 = rgb_mode == MW_GL_DOT3_RGB || rgb_mode == MW_GL_DOT3_RGBA ||
+               rgb_mode == MW_GL_DOT3_RGB_EXT || rgb_mode == MW_GL_DOT3_RGBA_EXT;
+    int dot3_alpha = rgb_mode == MW_GL_DOT3_RGBA || rgb_mode == MW_GL_DOT3_RGBA_EXT;
+    int dot3_ext = rgb_mode == MW_GL_DOT3_RGB_EXT || rgb_mode == MW_GL_DOT3_RGBA_EXT;
+
+    memset(arg_rgb, 0, sizeof(arg_rgb));
+    memset(arg_a, 0, sizeof(arg_a));
+    for (i = 0U; i < 3U; ++i) {
+        if (i < eu->args_rgb) {
+            ext_source(u, stage->src_rgb[i], px, primary, prev, constant, source);
+            ext_operand_rgb(stage->operand_rgb[i], source, arg_rgb[i]);
+        }
+        if (i < eu->args_alpha) {
+            ext_source(u, stage->src_alpha[i], px, primary, prev, constant, source);
+            arg_a[i] = ext_operand_alpha(stage->operand_alpha[i], source);
+        }
+    }
+    if (dot3) {
+        float d = 4.0f * ((arg_rgb[0][0] - 0.5f) * (arg_rgb[1][0] - 0.5f) +
+                          (arg_rgb[0][1] - 0.5f) * (arg_rgb[1][1] - 0.5f) +
+                          (arg_rgb[0][2] - 0.5f) * (arg_rgb[1][2] - 0.5f));
+
+        if (!dot3_ext)
+            d *= stage->rgb_scale;
+        d = clamp01(d);
+        out[0] = out[1] = out[2] = d;
+        out[3] = dot3_alpha ? d : clamp01(ext_combine_mode(stage->combine_alpha, arg_a[0], arg_a[1],
+                                                           arg_a[2]) * (dot3_ext ? 1.0f : stage->alpha_scale));
+        return;
+    }
+    for (k = 0U; k < 3U; ++k)
+        out[k] = clamp01(ext_combine_mode(rgb_mode, arg_rgb[0][k], arg_rgb[1][k], arg_rgb[2][k]) *
+                         stage->rgb_scale);
+    out[3] = clamp01(ext_combine_mode(stage->combine_alpha, arg_a[0], arg_a[1], arg_a[2]) *
+                     stage->alpha_scale);
+}
+
+/* Runs the texture environments of every enabled unit over the fragment colour
+ * and adds the secondary colour.  Returns 0 when a coordinate has no sample. */
+static int ext_shade(ExtPixel *px, uint32_t primary_color, uint32_t spec, uint32_t *out_color)
+{
+    float primary[4], prev[4], result[4];
+    unsigned u, k;
+
+    px->done = 0U;
+    px->fail = 0;
+    ext_color_floats(primary_color, primary);
+    memcpy(prev, primary, sizeof(prev));
+    for (u = 0U; u < g_ext.units; ++u) {
+        const mw_stage_state *stage = &g_mw_state->stages[u];
+        const float *cs;
+        float constant[4];
+
+        if (!g_ext.unit[u].active || !g_ext.unit[u].blend_ok)
+            continue;
+        for (k = 0U; k < 4U; ++k)
+            constant[k] = clamp01(stage->env_color[k]);
+        cs = ext_tex(u, px);
+        if (px->fail)
+            return 0;
+        if (stage->environment == MW_EXT_COMBINE) {
+            ext_combine(u, stage, px, primary, prev, constant, result);
+        } else {
+            ext_classic(stage->environment, g_ext.unit[u].klass, prev, cs, constant, result);
+        }
+        if (px->fail)
+            return 0;
+        memcpy(prev, result, sizeof(prev));
+    }
+    if (spec != 0U) {
+        prev[0] += ext_unit_float(spec, 24U);
+        prev[1] += ext_unit_float(spec, 16U);
+        prev[2] += ext_unit_float(spec, 8U);
+    }
+    *out_color = ((uint32_t)ext_byte(prev[0]) << 24) | ((uint32_t)ext_byte(prev[1]) << 16) |
+                 ((uint32_t)ext_byte(prev[2]) << 8) | (uint32_t)ext_byte(prev[3]);
+    return 1;
+}
+
+static void ext_emit(int x, int y, float z, ExtPixel *px, uint32_t color, uint32_t spec,
+                     float fog_coord, float polygon_offset)
+{
+    uint32_t index, depth_value;
+
+    if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
+        return;
+    if (!ext_shade(px, color, spec, &color))
+        return;
+    fragment_output(index, depth_value, color, fog_coord);
+}
+
+static uint32_t interp_spec(const Vertex *a, const Vertex *b, const Vertex *c,
+                            float wa, float wb, float wc, float denominator)
+{
+    const unsigned shifts[3] = {24U, 16U, 8U};
+    uint32_t out = 0U;
+    unsigned index;
+
+    if (!g_ext.secondary)
+        return 0U;
+    if (g_state.shade_model == GL_FLAT)
+        return a->flat_spec;
+    for (index = 0U; index < 3U; ++index) {
+        float value = (channel(a->spec, shifts[index]) * wa * a->inv_w +
+                       channel(b->spec, shifts[index]) * wb * b->inv_w +
+                       channel(c->spec, shifts[index]) * wc * c->inv_w) / denominator;
+
+        out |= (uint32_t)(uint8_t)(clamp01(value / 255.0f) * 255.0f + 0.5f) << shifts[index];
+    }
+    return out;
+}
+
+static void triangle_fill_ext(const Vertex *a, const Vertex *b, const Vertex *c, float area,
+                              int x0, int y0, int x1, int y1, float polygon_offset)
+{
+    float pa[MAX_TMU][4], pb[MAX_TMU][4], pc[MAX_TMU][4];
+    float sx[MAX_TMU][4], sy[MAX_TMU][4];
+    float wax = -(c->sy - b->sy) / area, wbx = -(a->sy - c->sy) / area, wcx = -(b->sy - a->sy) / area;
+    float way = (c->sx - b->sx) / area, wby = (a->sx - c->sx) / area, wcy = (b->sx - a->sx) / area;
+    int endpoint_depth = (a->sz == 0.0f || a->sz == 1.0f) && a->sz == b->sz && a->sz == c->sz;
+    RastPoint pta = rast_to_fixed(a->sx, a->sy);
+    RastPoint ptb = rast_to_fixed(b->sx, b->sy);
+    RastPoint ptc = rast_to_fixed(c->sx, c->sy);
+    ExtPixel px;
+    unsigned u, k;
+    int x, y;
+
+    for (u = 0U; u < g_ext.units; ++u) {
+        float ta[4], tb[4], tc[4];
+
+        if (!g_ext.unit[u].active)
+            continue;
+        vertex_unit_tc(a, u, ta);
+        vertex_unit_tc(b, u, tb);
+        vertex_unit_tc(c, u, tc);
+        for (k = 0U; k < 4U; ++k) {
+            pa[u][k] = ta[k] * a->inv_w;
+            pb[u][k] = tb[k] * b->inv_w;
+            pc[u][k] = tc[k] * c->inv_w;
+            sx[u][k] = wax * pa[u][k] + wbx * pb[u][k] + wcx * pc[u][k];
+            sy[u][k] = way * pa[u][k] + wby * pb[u][k] + wcy * pc[u][k];
+        }
+    }
+    px.grad = 1;
+    for (y = y0; y <= y1; ++y) {
+        float py = y + 0.5f;
+        int left = x0, right = x1;
+
+        edge_span(ptb, ptc, y, &left, &right);
+        edge_span(ptc, pta, y, &left, &right);
+        edge_span(pta, ptb, y, &left, &right);
+        for (x = left; x <= right; ++x) {
+            float wa = edge(b, c, x + 0.5f, py) / area;
+            float wb = edge(c, a, x + 0.5f, py) / area;
+            float wc = edge(a, b, x + 0.5f, py) / area;
+            float denominator, z, fog_coord = 0.0f;
+            uint32_t color, spec;
+
+            if (wa < 0.0f) wa = 0.0f;
+            if (wb < 0.0f) wb = 0.0f;
+            if (wc < 0.0f) wc = 0.0f;
+            denominator = wa * a->inv_w + wb * b->inv_w + wc * c->inv_w;
+            if (denominator == 0.0f)
+                continue;
+            z = endpoint_depth ? a->sz : wa * a->sz + wb * b->sz + wc * c->sz;
+            for (u = 0U; u < g_ext.units; ++u) {
+                if (!g_ext.unit[u].active)
+                    continue;
+                for (k = 0U; k < 4U; ++k) {
+                    px.a0[u][k] = wa * pa[u][k] + wb * pb[u][k] + wc * pc[u][k];
+                    px.ax[u][k] = px.a0[u][k] + sx[u][k];
+                    px.ay[u][k] = px.a0[u][k] + sy[u][k];
+                }
+            }
+            if (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG)
+                fog_coord = (wa * a->fog_coord * a->inv_w + wb * b->fog_coord * b->inv_w +
+                             wc * c->fog_coord * c->inv_w) / denominator;
+            color = interp_color(a, b, c, wa, wb, wc, denominator);
+            spec = interp_spec(a, b, c, wa, wb, wc, denominator);
+            ext_emit(x, y, z, &px, color, spec, fog_coord, polygon_offset);
+        }
+    }
+}
+
+/* Attributes of a point on the segment a-b at `amount`, or of a single vertex
+ * (b == NULL); no pixel footprint. */
+static void ext_segment_pixel(const Vertex *a, const Vertex *b, float amount, ExtPixel *px)
+{
+    unsigned u, k;
+
+    px->grad = 0;
+    for (u = 0U; u < g_ext.units; ++u) {
+        float ta[4], tb[4];
+
+        if (!g_ext.unit[u].active)
+            continue;
+        vertex_unit_tc(a, u, ta);
+        if (b) {
+            vertex_unit_tc(b, u, tb);
+            for (k = 0U; k < 4U; ++k)
+                px->a0[u][k] = (1.0f - amount) * ta[k] * a->inv_w + amount * tb[k] * b->inv_w;
+        } else {
+            for (k = 0U; k < 4U; ++k)
+                px->a0[u][k] = ta[k];
+        }
+    }
+}
+
+static void line_screen_ext(const Vertex *a, const Vertex *b, float polygon_offset)
+{
+    float dx = b->sx - a->sx;
+    float dy = b->sy - a->sy;
+    int width = g_state.line_width ? g_state.line_width : 1;
+    int flat = g_state.shade_model == GL_FLAT;
+    int major_x = fabsf(dx) >= fabsf(dy);
+    float lo = major_x ? fminf(a->sx, b->sx) : fminf(a->sy, b->sy);
+    float hi = major_x ? fmaxf(a->sx, b->sx) : fmaxf(a->sy, b->sy);
+    int first = (int)ceilf(lo - 0.5f);
+    int last = (int)floorf(hi - 0.5f);
+    int step;
+    ExtPixel px;
+
+    if (dx == 0.0f && dy == 0.0f) {
+        int cx = (int)floorf(a->sx + 0.5f);
+        int cy = (int)floorf(a->sy + 0.5f);
+        int x_start = cx - width / 2;
+        int y_start = cy - width / 2;
+        int x, y;
+
+        ext_segment_pixel(a, NULL, 0.0f, &px);
+        for (y = 0; y < width; ++y)
+            for (x = 0; x < width; ++x)
+                ext_emit(x_start + x, y_start + y, a->sz, &px,
+                         flat ? a->flat_color : a->color,
+                         flat ? a->flat_spec : a->spec, 0.0f, polygon_offset);
+        return;
+    }
+    mark_dirty((int)floorf(fminf(a->sx, b->sx)) - width / 2, (int)floorf(fminf(a->sy, b->sy)) - width / 2,
+               (int)ceilf(fmaxf(a->sx, b->sx)) + width / 2, (int)ceilf(fmaxf(a->sy, b->sy)) + width / 2);
+    for (step = first; step <= last; ++step) {
+        float centre = (float)step + 0.5f;
+        float amount = major_x ? (centre - a->sx) / dx : (centre - a->sy) / dy;
+        float minor = major_x ? a->sy + dy * amount : a->sx + dx * amount;
+        float denominator = (1.0f - amount) * a->inv_w + amount * b->inv_w;
+        float z, fog_coord;
+        uint32_t color, spec;
+        int span_first, span_last, w;
+
+        if (denominator == 0.0f)
+            continue;
+        z = a->sz + (b->sz - a->sz) * amount;
+        ext_segment_pixel(a, b, amount, &px);
+        fog_coord = ((1.0f - amount) * a->fog_coord * a->inv_w + amount * b->fog_coord * b->inv_w) /
+                    denominator;
+        color = flat ? a->flat_color : color_lerp(a->color, b->color, amount);
+        spec = !g_ext.secondary ? 0U :
+               flat ? a->flat_spec : color_lerp(a->spec, b->spec, amount);
+        span_first = (int)ceilf(minor - (float)width * 0.5f - 0.5f);
+        span_last = (int)ceilf(minor + (float)width * 0.5f - 0.5f) - 1;
+        for (w = span_first; w <= span_last; ++w) {
+            if (major_x)
+                ext_emit(step, w, z, &px, color, spec, fog_coord, polygon_offset);
+            else
+                ext_emit(w, step, z, &px, color, spec, fog_coord, polygon_offset);
+        }
+    }
+}
+
+static void point_pixels_ext(const Vertex *vertex, uint32_t color, int x_first, int x_last,
+                             int y_first, int y_last, float polygon_offset)
+{
+    ExtPixel px;
+    int x, y;
+
+    ext_segment_pixel(vertex, NULL, 0.0f, &px);
+    for (y = y_first; y <= y_last; ++y)
+        for (x = x_first; x <= x_last; ++x)
+            ext_emit(x, y, vertex->sz, &px, color, vertex->spec, vertex->fog_coord, polygon_offset);
+}
+
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)
 {
     const Vertex *v0 = first;
@@ -2688,6 +3805,11 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         return;
     }
     clip_charge();
+    if (g_ext.active) {
+        mark_dirty(x0, y0, x1, y1);
+        triangle_fill_ext(v0, v1, v2, area, x0, y0, x1, y1, polygon_offset);
+        return;
+    }
 
     Vertex a = *v0;
     Vertex b = *v1;
@@ -3030,6 +4152,10 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
     unsigned unit;
     TextureSlope slopes[MAX_TMU];
 
+    if (g_ext.active) {
+        line_screen_ext(a, b, polygon_offset);
+        return;
+    }
     if (dx == 0.0f && dy == 0.0f) {
         int cx = (int)floorf(a->sx + 0.5f);
         int cy = (int)floorf(a->sy + 0.5f);
@@ -3209,6 +4335,10 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
+    if (g_ext.active) {
+        point_pixels_ext(vertex, color, x_first, x_last, y_first, y_last, polygon_offset);
+        return;
+    }
     for (y = y_first; y <= y_last; ++y)
         for (x = x_first; x <= x_last; ++x)
             fragment(x, y, vertex->sz,
@@ -3251,6 +4381,10 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
     for (i = 0U; i < count; ++i) {
         verts[i].color = front ? verts[i].front_color : verts[i].back_color;
         verts[i].flat_color = flat_color;
+        if (g_ext.active) {
+            verts[i].spec = front ? verts[i].front_spec : verts[i].back_spec;
+            verts[i].flat_spec = front ? g_flat_spec_front : g_flat_spec_back;
+        }
     }
     polygon_offset = polygon_offset_polygon(verts, count);
     switch (g_state.polygon_mode ? g_state.polygon_mode : GL_FILL) {
@@ -3275,6 +4409,10 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
 static void primitive_triangle(const Vertex *first, const Vertex *second, const Vertex *third)
 {
     g_clip_start_cycle = minigl_profile_cycles();
+    if (g_ext.active) {
+        g_flat_spec_front = third->front_spec;
+        g_flat_spec_back = third->back_spec;
+    }
 
     unsigned c0 = vertex_outcode(first);
     unsigned c1 = vertex_outcode(second);
@@ -3572,6 +4710,8 @@ static void primitive_line(const Vertex *first, const Vertex *second)
     input[0] = *first;
     input[1] = *second;
     input[0].flat_color = input[1].flat_color = second->color;
+    if (g_ext.active && g_ext.secondary)
+        input[0].flat_spec = input[1].flat_spec = second->spec;
     count = clip_polygon(input, 2U, clipped);
     if (count < 2U || !project(&clipped[0]) || !project(&clipped[count - 1U]))
         return;
@@ -3631,6 +4771,8 @@ static void primitive_line_user(const Vertex *first, const Vertex *second)
     clipped[0] = t0 > 0.0f ? lerp_vertex(first, second, t0) : *first;
     clipped[1] = t1 < 1.0f ? lerp_vertex(first, second, t1) : *second;
     clipped[0].flat_color = clipped[1].flat_color = second->color;
+    if (g_ext.active && g_ext.secondary)
+        clipped[0].flat_spec = clipped[1].flat_spec = second->spec;
     if (!project(&clipped[0]) || !project(&clipped[1]))
         return;
     line_screen(&clipped[0], &clipped[1], 0.0f);
@@ -3674,6 +4816,7 @@ typedef struct PolygonStream {
     Vertex previous;
     unsigned count;
     uint32_t flat_color;
+    uint32_t flat_spec;
     float area;
     float depth_bias;
     int depth_bias_ready;
@@ -3730,6 +4873,7 @@ static void polygon_stream_emit(PolygonStream *stream, unsigned planes,
     Vertex vertex = *input;
     if (!project(&vertex)) { stream->rejected = 1; return; }
     vertex.flat_color = stream->flat_color;
+    vertex.flat_spec = stream->flat_spec;
     if (stream->count == 0U) {
         stream->anchor = vertex;
         stream->anchor_edge = boundary;
@@ -3747,10 +4891,16 @@ static void polygon_stream_emit(PolygonStream *stream, unsigned planes,
         if (stream->count == 2U) {
             stream->anchor.color = stream->front ? stream->anchor.front_color : stream->anchor.back_color;
             stream->previous.color = stream->front ? stream->previous.front_color : stream->previous.back_color;
+            if (g_ext.active) {
+                stream->anchor.spec = stream->front ? stream->anchor.front_spec : stream->anchor.back_spec;
+                stream->previous.spec = stream->front ? stream->previous.front_spec : stream->previous.back_spec;
+            }
             if (!stream->measure && !stream->rejected && stream->anchor_edge)
                 polygon_stream_boundary(stream, &stream->anchor, &stream->previous);
         }
         vertex.color = stream->front ? vertex.front_color : vertex.back_color;
+        if (g_ext.active)
+            vertex.spec = stream->front ? vertex.front_spec : vertex.back_spec;
         if (!stream->measure && !stream->rejected) {
             if (stream->mode == GL_FILL)
                 triangle_fill(&stream->anchor, &stream->previous, &vertex, stream->depth_bias);
@@ -4286,6 +5436,11 @@ int minigl_raster_pop_matrix(uint16_t mode)
     return 1;
 }
 
+static uint16_t texture_gpu_format(const TextureLevel *image)
+{
+    return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+}
+
 /* The Texture shadow keeps the sampler state a client set, with or without a
  * RasterIX image. A new or recreated image starts from defaults, so a
  * successful level-0 upload copies the shadow onto it. */
@@ -4294,20 +5449,29 @@ static void texture_sync_gpu_params(uint32_t id, const Texture *texture_info)
     minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
                                   texture_info->mag_filter, texture_info->wrap_s,
                                   texture_info->wrap_t);
+    minigl_rix_backend_tex_gl13(&g_rix, id,
+                                texture_info->cube || texture_sampler_extended(texture_info),
+                                texture_info->levels[0].klass);
 }
 
 void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
 {
     Texture *texture_info;
     unsigned level;
+    int cube = target == (uint16_t)MW_GL_TEXTURE_CUBE_MAP;
 
-    if (unit >= MAX_TMU || target != GL_TEXTURE_2D) {
+    if (unit >= MAX_TMU || (target != GL_TEXTURE_2D && !cube)) {
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
     g_bound_texture[unit] = id;
     texture_info = texture_create(id);
+    if (cube && texture_info != NULL)
+        texture_info->cube = 1U;
     g_bound_texture_info[unit] = texture_info;
+    /* Units above 1 and cube maps are sampled by the CPU rasterizer only. */
+    if (unit >= LEGACY_TMU || cube)
+        return;
     if (texture_info != NULL && texture_info->levels[0].size != 0U &&
         !minigl_rix_backend_texture_resident(&g_rix, id)) {
         for (level = 0U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS; ++level) {
@@ -4317,7 +5481,7 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
                 break;
             if (!minigl_rix_backend_upload_texture(&g_rix, id, (uint16_t)level,
                 (const uint32_t *)(g_buffers.texture_pool + image->offset),
-                image->width, image->height, image->format)) {
+                image->width, image->height, texture_gpu_format(image))) {
                 level = 0U;
                 break;
             }
@@ -4473,22 +5637,67 @@ void minigl_raster_tex_params(uint32_t id, uint16_t min_filter, uint16_t mag_fil
     minigl_rix_backend_tex_params(&g_rix, id, min_filter, mag_filter, wrap_s, wrap_t);
 }
 
+static int sampler_wrap_ok(uint16_t wrap)
+{
+    return wrap == GL_REPEAT || wrap == GL_CLAMP || wrap == GL_CLAMP_TO_EDGE ||
+           wrap == GL_MIRRORED_REPEAT || wrap == GL_CLAMP_TO_BORDER;
+}
+
+void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler)
+{
+    Texture *first = texture_create(id);
+    unsigned face;
+
+    if (!first || !sampler ||
+        (sampler->min_filter != GL_NEAREST && sampler->min_filter != GL_LINEAR &&
+         !mip_filter(sampler->min_filter)) ||
+        (sampler->mag_filter != GL_NEAREST && sampler->mag_filter != GL_LINEAR) ||
+        !sampler_wrap_ok(sampler->wrap_s) || !sampler_wrap_ok(sampler->wrap_t) ||
+        !sampler_wrap_ok(sampler->wrap_r) || !(sampler->max_anisotropy >= 1.0f)) {
+        g_error |= RASTER_ERR_TEXTURE;
+        return;
+    }
+    for (face = 0U; face < 6U; ++face) {
+        Texture *texture_info = face ? texture_face(id, face) : first;
+
+        if (!texture_info)
+            continue;
+        texture_info->min_filter = sampler->min_filter;
+        texture_info->mag_filter = sampler->mag_filter;
+        texture_info->wrap_s = sampler->wrap_s;
+        texture_info->wrap_t = sampler->wrap_t;
+        texture_info->wrap_r = sampler->wrap_r;
+        texture_info->base_level = sampler->base_level;
+        texture_info->max_level = sampler->max_level;
+        texture_info->min_lod = sampler->min_lod;
+        texture_info->max_lod = sampler->max_lod;
+        texture_info->max_aniso = sampler->max_anisotropy;
+    }
+    texture_sync_gpu_params(id, first);
+}
+
 void minigl_raster_delete_texture(uint32_t id)
 {
-    Texture *texture_info;
     unsigned index;
+    unsigned face;
+    int any = 0;
 
     if (!id) return;
-    texture_info = texture(id);
-    if (texture_info) {
+    for (face = 0U; face < 6U; ++face) {
+        Texture *texture_info = texture_face(id, face);
+
+        if (!texture_info)
+            continue;
+        any = 1;
         for (index = 0U; index < ZZ9K_MINIGL_MAX_MIP_LEVELS; ++index) {
             TextureLevel *image = &texture_info->levels[index];
             if (image->size) { texture_unlink(image); g_texture_used -= image->size; }
         }
-        texture_index(id, 0U);
+        texture_index(id, face, 0U);
         memset(texture_info, 0, sizeof(*texture_info));
-        minigl_rix_backend_delete_texture(&g_rix, id);
     }
+    if (any)
+        minigl_rix_backend_delete_texture(&g_rix, id);
     for (index = 0U; index < MAX_TMU; ++index)
         if (g_bound_texture[index] == id) {
             g_bound_texture[index] = 0U;
@@ -4498,7 +5707,13 @@ void minigl_raster_delete_texture(uint32_t id)
 
 void minigl_raster_drop_mip_levels(uint32_t id, uint16_t keep)
 {
-    Texture *texture_info = id ? texture(id) : NULL;
+    minigl_raster_drop_mip_levels_face(id, MINIGL_RASTER_FACE_2D, keep);
+}
+
+void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t keep)
+{
+    int cube = face != MINIGL_RASTER_FACE_2D;
+    Texture *texture_info = texture_face(id, cube ? face : 0U);
     unsigned index;
     int dropped = 0;
 
@@ -4519,7 +5734,8 @@ void minigl_raster_drop_mip_levels(uint32_t id, uint16_t keep)
     texture_complete(texture_info);
     /* The RasterIX copy still holds the dropped levels. Forget it; the next
      * bind uploads the remaining levels from this store. */
-    minigl_rix_backend_delete_texture(&g_rix, id);
+    if (!cube)
+        minigl_rix_backend_delete_texture(&g_rix, id);
 }
 
 #ifdef MINIGL_HOST_TEST
@@ -4835,8 +6051,9 @@ void minigl_raster_reset_frame_counters(void)
     g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
 }
 
-int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
-                               const uint32_t *rgba_pixels, int internal_rgb)
+int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                               uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
+                               uint8_t klass, uint16_t internal_format)
 {
     Texture *texture_info;
     TextureLevel *image;
@@ -4844,8 +6061,10 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
     uint64_t texels;
     uint64_t output_size;
     uint32_t index;
+    int cube = face != MINIGL_RASTER_FACE_2D;
 
-    if (!ready() || !width || !height || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS) {
+    if (!ready() || !width || !height || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+        (cube && face > 5U)) {
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
@@ -4855,7 +6074,18 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
-    texture_info = texture_create(id);
+    if (cube && face != 0U) {
+        Texture *master = texture_create_face(id, 0U);
+
+        if (!master) {
+            g_error |= RASTER_ERR_TEXTURE;
+            return 0;
+        }
+        master->cube = 1U;
+    }
+    texture_info = texture_create_face(id, cube ? face : 0U);
+    if (cube && texture_info)
+        texture_info->cube = 1U;
     image = texture_info ? &texture_info->levels[level] : NULL;
     if (!image || !texture_alloc(image, (uint32_t)output_size, &pool_offset)) {
         g_error |= RASTER_ERR_TEXTURE;
@@ -4875,26 +6105,38 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
     image->height = height;
     image->format = internal_rgb ? ZZ9K_MGL_TEX_INTERNAL_RGB : 0U;
     image->internal_rgb = (uint8_t)(internal_rgb ? 1U : 0U);
+    image->klass = klass;
+    image->internal_format = internal_format;
     texture_complete(texture_info);
-    {
+    if (!cube || face == 0U) {
         unsigned unit;
         for (unit = 0U; unit < MAX_TMU; ++unit) {
             if (g_bound_texture[unit] == id)
                 g_bound_texture_info[unit] = texture_info;
         }
     }
-    if (minigl_rix_backend_upload_texture(&g_rix, id, level,
+    if (!cube && minigl_rix_backend_upload_texture(&g_rix, id, level,
                                           (const uint32_t *)(g_buffers.texture_pool + pool_offset),
-                                          width, height, image->format) && level == 0U)
+                                          width, height, texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu_params(id, texture_info);
     return 1;
 }
 
-int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,
-                                 uint16_t width, uint16_t height, const uint32_t *rgba_pixels,
-                                 int internal_rgb)
+int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
+                               const uint32_t *rgba_pixels, int internal_rgb)
 {
-    Texture *texture_info = texture(id);
+    return minigl_raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height,
+                                      rgba_pixels, internal_rgb,
+                                      internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
+                                      internal_rgb ? 0x1907U : 0x1908U);
+}
+
+int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
+                                 uint16_t yoffset, uint16_t width, uint16_t height,
+                                 const uint32_t *rgba_pixels, int internal_rgb)
+{
+    int cube = face != MINIGL_RASTER_FACE_2D;
+    Texture *texture_info = (cube && face > 5U) ? NULL : texture_face(id, cube ? face : 0U);
     TextureLevel *image = (texture_info && level < ZZ9K_MINIGL_MAX_MIP_LEVELS) ?
                           &texture_info->levels[level] : NULL;
     uint32_t *dest;
@@ -4922,14 +6164,23 @@ int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, 
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }
     }
-    if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
+    if (!cube &&
+        !minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
                                              width, height, rgba_pixels,
                                              image->width, image->height) &&
         minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
                                           image->width, image->height,
-                                          image->format) && level == 0U)
+                                          texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu_params(id, texture_info);
     return 1;
+}
+
+int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,
+                                 uint16_t width, uint16_t height, const uint32_t *rgba_pixels,
+                                 int internal_rgb)
+{
+    return minigl_raster_subimage_level(id, MINIGL_RASTER_FACE_2D, level, xoffset, yoffset, width,
+                                        height, rgba_pixels, internal_rgb);
 }
 
 static void sphere_map_coords(const float eye[4], const float normal_eye[3], float out_st[2])
@@ -4996,10 +6247,188 @@ static inline void v9_vert_convert_plain(const float *v, Vertex *out)
         texture_matrix(1U, &out->u1, &out->v1, v[14], &out->q1);
 }
 
+static int ext_gen_enabled(const mw_texgen_state *gen, unsigned component)
+{
+    return component == 0U ? gen->s_enabled : component == 1U ? gen->t_enabled :
+           component == 2U ? gen->r_enabled : gen->q_enabled;
+}
+
+static uint32_t ext_gen_mode(const mw_texgen_state *gen, unsigned component)
+{
+    return component == 0U ? gen->s_mode : component == 1U ? gen->t_mode :
+           component == 2U ? gen->r_mode : gen->q_mode;
+}
+
+static const float *ext_gen_plane(const mw_texgen_state *gen, unsigned component, int eye)
+{
+    switch (component) {
+    case 0U: return eye ? gen->eye_plane_s : gen->obj_plane_s;
+    case 1U: return eye ? gen->eye_plane_t : gen->obj_plane_t;
+    case 2U: return eye ? gen->eye_plane_r : gen->obj_plane_r;
+    default: return eye ? gen->eye_plane_q : gen->obj_plane_q;
+    }
+}
+
+/* Vertex conversion of the extended path: every enabled unit gets its
+ * (S, T, R, Q) from the vertex or the current coordinate, texgen (including
+ * R, Q, normal map and reflection map) and its texture matrix, and lighting
+ * may split off the specular term. */
+static void v9_vert_convert_ext(const float *v, Vertex *out)
+{
+    const mw_state *s = g_mw_state;
+    const float *mv = g_matrix[0];
+    float clip[4], eye[4], normal_eye[3] = { 0.0f, 0.0f, 0.0f };
+    float unit_normal[3] = { 0.0f, 0.0f, 0.0f }, reflect[3] = { 0.0f, 0.0f, 0.0f };
+    float sphere[2] = { 0.5f, 0.5f };
+    uint32_t front_spec = 0U, back_spec = 0U;
+    int need_direction = 0, need_sphere = 0;
+    unsigned unit, component;
+
+    transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
+    out->x = clip[0];
+    out->y = clip[1];
+    out->z = clip[2];
+    out->w = clip[3];
+    eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
+    eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
+    eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
+    eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
+    out->fog_coord = eye[3] != 0.0f ? fabsf(eye[2] / eye[3]) : 0.0f;
+    if (g_user_clip_mask)
+        memcpy(out->eye, eye, sizeof(out->eye));
+    {
+        const float *nm = s->normal_matrix;
+
+        normal_eye[0] = nm[0] * v[16] + nm[3] * v[17] + nm[6] * v[18];
+        normal_eye[1] = nm[1] * v[16] + nm[4] * v[17] + nm[7] * v[18];
+        normal_eye[2] = nm[2] * v[16] + nm[5] * v[17] + nm[8] * v[18];
+    }
+    if (s->lighting_enabled) {
+        minigl_lighting_shade_wire_v9_separate(eye, normal_eye, &v[4], &out->front_color,
+                                               &out->back_color, &front_spec, &back_spec);
+    } else {
+        out->front_color = rgba((uint8_t)(clamp01(v[4]) * 255.0f + 0.5f),
+                                (uint8_t)(clamp01(v[5]) * 255.0f + 0.5f),
+                                (uint8_t)(clamp01(v[6]) * 255.0f + 0.5f),
+                                (uint8_t)(clamp01(v[7]) * 255.0f + 0.5f));
+        out->back_color = out->front_color;
+    }
+    out->color = out->front_color;
+    out->flat_color = out->front_color;
+    out->spec = out->front_spec = front_spec;
+    out->back_spec = back_spec;
+    out->flat_spec = front_spec;
+
+    for (unit = 0U; unit < g_ext.units; ++unit) {
+        const mw_texgen_state *gen = &s->texgen[unit];
+
+        if (!g_ext.unit[unit].active || !g_ext.unit[unit].texgen)
+            continue;
+        for (component = 0U; component < 4U; ++component) {
+            uint32_t mode = ext_gen_mode(gen, component);
+
+            if (!ext_gen_enabled(gen, component))
+                continue;
+            if (mode == MW_GL_NORMAL_MAP || mode == MW_GL_REFLECTION_MAP)
+                need_direction = 1;
+            else if (mode == MW_GL_SPHERE_MAP)
+                need_sphere = 1;
+        }
+    }
+    if (need_direction) {
+        float normal_length = sqrtf(normal_eye[0] * normal_eye[0] + normal_eye[1] * normal_eye[1] +
+                                    normal_eye[2] * normal_eye[2]);
+        float eye_length = sqrtf(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]);
+
+        if (normal_length > 1e-20f) {
+            unit_normal[0] = normal_eye[0] / normal_length;
+            unit_normal[1] = normal_eye[1] / normal_length;
+            unit_normal[2] = normal_eye[2] / normal_length;
+        }
+        if (eye_length > 1e-20f) {
+            float u[3] = { eye[0] / eye_length, eye[1] / eye_length, eye[2] / eye_length };
+            float d = u[0] * unit_normal[0] + u[1] * unit_normal[1] + u[2] * unit_normal[2];
+
+            reflect[0] = u[0] - 2.0f * d * unit_normal[0];
+            reflect[1] = u[1] - 2.0f * d * unit_normal[1];
+            reflect[2] = u[2] - 2.0f * d * unit_normal[2];
+        }
+    }
+    if (need_sphere)
+        sphere_map_coords(eye, normal_eye, sphere);
+
+    for (unit = 0U; unit < g_ext.units; ++unit) {
+        const mw_texgen_state *gen = &s->texgen[unit];
+        float tc[4];
+
+        if (!g_ext.unit[unit].active)
+            continue;
+        if (unit < 2U) {
+            memcpy(tc, &v[8U + unit * 4U], sizeof(tc));
+        } else if (g_wire_extra != NULL) {
+            size_t index = (size_t)(v - g_wire_base) / MW_OBJECT_WORDS;
+
+            memcpy(tc, g_wire_extra + index * MW_OBJECT_VERTEX_UNITS_WORDS + (unit - 2U) * 4U,
+                   sizeof(tc));
+        } else {
+            memcpy(tc, s->texcoord_current[unit], sizeof(tc));
+        }
+        if (g_ext.unit[unit].texgen) {
+            for (component = 0U; component < 4U; ++component) {
+                uint32_t mode = ext_gen_mode(gen, component);
+                const float *plane;
+
+                if (!ext_gen_enabled(gen, component))
+                    continue;
+                if (mode == MW_GL_EYE_LINEAR) {
+                    plane = ext_gen_plane(gen, component, 1);
+                    tc[component] = plane[0] * eye[0] + plane[1] * eye[1] + plane[2] * eye[2] +
+                                    plane[3] * eye[3];
+                } else if (mode == MW_GL_OBJECT_LINEAR) {
+                    plane = ext_gen_plane(gen, component, 0);
+                    tc[component] = plane[0] * v[0] + plane[1] * v[1] + plane[2] * v[2] +
+                                    plane[3] * v[3];
+                } else if (mode == MW_GL_SPHERE_MAP && component < 2U) {
+                    tc[component] = sphere[component];
+                } else if (mode == MW_GL_NORMAL_MAP && component < 3U) {
+                    /* NORMAL_MAP is the transformed normal, unit length only
+                     * when GL_NORMALIZE is enabled; REFLECTION_MAP always
+                     * uses the unit normal. */
+                    tc[component] = s->normalize_enabled ? unit_normal[component] :
+                                                           normal_eye[component];
+                } else if (mode == MW_GL_REFLECTION_MAP && component < 3U) {
+                    tc[component] = reflect[component];
+                }
+            }
+        }
+        if (!g_ext.unit[unit].tm_identity) {
+            const float *m = s->texture_matrix[unit];
+            float in[4] = { tc[0], tc[1], tc[2], tc[3] };
+
+            tc[0] = in[0] * m[0] + in[1] * m[4] + in[2] * m[8] + in[3] * m[12];
+            tc[1] = in[0] * m[1] + in[1] * m[5] + in[2] * m[9] + in[3] * m[13];
+            tc[2] = in[0] * m[2] + in[1] * m[6] + in[2] * m[10] + in[3] * m[14];
+            tc[3] = in[0] * m[3] + in[1] * m[7] + in[2] * m[11] + in[3] * m[15];
+        }
+        if (unit == 0U) {
+            out->u0 = tc[0]; out->v0 = tc[1]; out->r0 = tc[2]; out->q0 = tc[3];
+        } else if (unit == 1U) {
+            out->u1 = tc[0]; out->v1 = tc[1]; out->r1 = tc[2]; out->q1 = tc[3];
+        } else {
+            memcpy(out->tcx[unit - 2U], tc, sizeof(tc));
+        }
+    }
+}
+
 static void v9_vert_convert(const float *v, Vertex *out)
 {
     uint32_t c_conv = minigl_profile_cycles();
     float clip[4];
+    if (g_ext.active) {
+        v9_vert_convert_ext(v, out);
+        minigl_profile_geom_add_cycles(MGLP_GEOM_CONV, c_conv);
+        return;
+    }
 
     if (g_conv.plain) {
         v9_vert_convert_plain(v, out);
@@ -5157,6 +6586,7 @@ static void v9_clipped_polygon(const float *vertices, const uint32_t *indices,
 {
     Vertex first[6U + MW_USER_CLIP_PLANES], last[6U + MW_USER_CLIP_PLANES];
     uint32_t flat_color = 0;
+    uint32_t flat_spec = 0;
     uint16_t mode = 0;
     float depth_bias = 0.0f;
     int front = 0;
@@ -5165,7 +6595,7 @@ static void v9_clipped_polygon(const float *vertices, const uint32_t *indices,
         PolygonStream stream = {
             .first = first, .last = last, .planes = 63U | (g_user_clip_mask << 6U),
             .mode = mode, .front = front, .measure = pass == 0U,
-            .flat_color = flat_color, .depth_bias = depth_bias,
+            .flat_color = flat_color, .flat_spec = flat_spec, .depth_bias = depth_bias,
             .depth_bias_ready = pass != 0U
         };
 
@@ -5175,7 +6605,11 @@ static void v9_clipped_polygon(const float *vertices, const uint32_t *indices,
 
             v9_vert_convert(vertices + index * MW_OBJECT_WORDS, &vertex);
             if (stream.measure && index == provoking)
+            {
                 flat_color = vertex.color;
+                if (g_ext.active)
+                    flat_spec = vertex.front_spec;
+            }
             polygon_stream_emit(&stream, stream.planes, &vertex, v9_mask_edge(edge_mask, index));
         }
         polygon_stream_finish(&stream);
@@ -5499,7 +6933,10 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
 {
     g_user_clip_mask = g_mw_state ?
         g_mw_state->user_clip_mask & ((1U << MW_USER_CLIP_PLANES) - 1U) : 0U;
+    g_ext.active = !g_rix_collecting && ext_build();
+    g_wire_base = object_vertices;
     assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
+    g_ext.active = 0;
     g_user_clip_mask = 0U;
 }
 
@@ -5557,8 +6994,10 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
         style = (flags >> (front ? MW_LOWERED_FRONT_SHIFT : MW_LOWERED_BACK_SHIFT)) & 3U;
     }
 
-    if (!g_rix_cpu_frame && style == 0U &&
-        minigl_rix_backend_available(&g_rix)) {
+    if (!g_rix_cpu_frame && style == 0U && minigl_rix_backend_available(&g_rix) &&
+        !ext_sampler_requested() &&
+        (g_state.gl13_flags == 0U ||
+         minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
         /* Same refusal reporting as rix_draw: GLQuake's immediate-mode
          * draws arrive here, and "draw rejected" alone named no cause. */
         if (!rix_mode_supported(mode)) {
@@ -5586,8 +7025,11 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     }
 
     /* Fallback to software rasterizer */
-    uint32_t reason = rix_fallback_reason((style != 0U) ? ZZ9K_MGL_FALLBACK_POLYGON_MODE
-                                                         : minigl_rix_backend_eval_fallback(&g_rix));
+    uint32_t base_reason = (style != 0U) ? ZZ9K_MGL_FALLBACK_POLYGON_MODE
+                                         : minigl_rix_backend_eval_fallback(&g_rix);
+    if (style == 0U && base_reason == ZZ9K_MGL_FALLBACK_NONE && ext_sampler_requested())
+        base_reason = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    uint32_t reason = rix_fallback_reason(base_reason);
     draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, reason);
     minigl_profile_geom_add_total_cycles(c_geom_start);
 }
@@ -5611,7 +7053,7 @@ static int packed_fast_eligible(void)
 {
     uint16_t polygon_mode = g_state.polygon_mode ? g_state.polygon_mode : GL_FILL;
 
-    if (!ready() || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix))
+    if (!ready() || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) || ext_build())
         return 0;
     if (polygon_mode == GL_POINT || polygon_mode == GL_LINE)
         return 0;
@@ -6038,7 +7480,8 @@ int minigl_raster_draw_packed_fast(const uint8_t *payload, uint32_t bytes,
         return 0;
     if (!count || count > FAST_MAX || !v_count || v_count > FAST_MAX)
         return 0;
-    if (!mw_packed_layout(format, &constants, &words))
+    /* Formats with texture units 2..5 carry words this path does not read. */
+    if ((format >> MW_PACK_TEX2) != 0U || !mw_packed_layout(format, &constants, &words))
         return 0;
     position = ((format >> 0) & 3U) + 2U;
     color_mode = (format >> 2) & 3U;

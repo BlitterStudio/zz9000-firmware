@@ -102,6 +102,9 @@ typedef struct RixTexEnvState {
     uint8_t shift_rgb, shift_alpha;
 } RixTexEnvState;
 
+/* The hardware register word, shared by classic and recorded GL_COMBINE state. */
+uint32_t rix_tex_env_word(const RixTexEnvState *state);
+
 typedef struct RixTextureState {
     uint8_t width_log2, height_log2, clamp_s, clamp_t;
     uint8_t mag_linear, min_linear, pixel_format;
