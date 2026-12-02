@@ -1125,6 +1125,27 @@ static void test_highlight_timeline(void)
 	CHECK(t.active.start_kind == SDK_SUBPIC_START_UNKNOWN);
 	sel = select_at(u, 0, &clut, &t, 1, 5, 0);
 	CHECK(sel.has_highlight);
+
+	/* a looping menu: a highlight that started partway through a pass is
+	 * not on the earlier pictures of the next pass; one sent again with an
+	 * all-ones start on the jump replaces it for the whole pass */
+	sdk_subpic_highlight_clear(&t);
+	CHECK(sdk_subpic_highlight_add(&t, &h1, SDK_SUBPIC_START_NEXT, 0,
+	                               SDK_SUBPIC_END_NEVER, 0) == SDK_SUBPIC_OK);
+	sel = select_at(u, 0, &clut, &t, 1, 5000, 0);
+	CHECK(sel.has_highlight && sel.highlight.colcon == 0x11);
+	sdk_subpic_update(u, 0, &clut, &t, &sel);
+	CHECK(t.active.start == 5000);
+	sel = select_at(u, 0, &clut, &t, 1, 1000, 0);
+	CHECK(!sel.has_highlight);
+	CHECK(sdk_subpic_highlight_add(&t, &h3, SDK_SUBPIC_START_NEXT, 0,
+	                               SDK_SUBPIC_END_NEVER, 0) == SDK_SUBPIC_OK);
+	sel = select_at(u, 0, &clut, &t, 1, 1000, 0);
+	CHECK(sel.has_highlight && sel.highlight.colcon == 0x33);
+	sdk_subpic_update(u, 0, &clut, &t, &sel);
+	CHECK(t.active.h.colcon == 0x33 && t.active.start == 1000);
+	sel = select_at(u, 0, &clut, &t, 1, 6000, 0);
+	CHECK(sel.has_highlight && sel.highlight.colcon == 0x33);
 }
 
 /* ---- tests: decode ----------------------------------------------------- */

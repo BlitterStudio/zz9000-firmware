@@ -431,6 +431,21 @@ menu's CLUT does not recolour a film picture, because it is sent after the last
 film picture was presented, and it takes effect on the first menu picture. The
 cost is holding one PRESENT while the commands go out.
 
+### Looping menus
+
+A motion menu that loops back raises `SUBPICTURE_PTS_JUMP` on the first picture
+of each pass, and needs no CLEAR. An entry sent with an all-ones start took the
+PTS of the picture it started on, and it is started again on each pass from
+that picture on. A unit or highlight sent before the menu's first picture
+therefore shows on every pass. The active CLUT is in force on every picture and
+needs nothing.
+
+A unit or highlight that started partway through a pass, such as the highlight
+of a button move, is not on the pictures before that point in the next pass. To
+keep it on the whole pass, send it again with an all-ones start on each jump,
+before the held PRESENT: a highlight replaces the active one, and a unit needs
+the replace flag.
+
 ## Stills
 
 A menu is a still: the clock does not move. The player presents the picture
