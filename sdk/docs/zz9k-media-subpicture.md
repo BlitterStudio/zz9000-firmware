@@ -39,9 +39,11 @@ available after CONFIG. `ZZ9KMediaSubpictureSupport` names the bits:
 | 9 | `FORMAT_INDEX8` | Set |
 | 16 | `FORCED_ONLY` | Set |
 | 17 | `HOLD_LAST` | Set |
-| 18 | `FILTER` | Clear |
+| 18 | `FILTER` | Set |
 
-A CONFIG that asks for a clear bit answers `ZZ9K_STATUS_UNSUPPORTED`.
+With the bits set above, `value[3]` reads `0x70302`. A CONFIG that asks for a
+clear bit answers `ZZ9K_STATUS_UNSUPPORTED`; on this firmware that is source
+`STREAM` only.
 
 ## Calls
 
@@ -68,7 +70,7 @@ Each call returns `ZZ9K_STATUS_OK` or a status:
 | Status | When |
 | --- | --- |
 | `ZZ9K_STATUS_BAD_REQUEST` | A malformed command or unit, a command before CONFIG, a reserved word that is not zero, a fragment at the wrong offset |
-| `ZZ9K_STATUS_UNSUPPORTED` | CONFIG with source `STREAM` or the `FILTER` flag |
+| `ZZ9K_STATUS_UNSUPPORTED` | CONFIG with source `STREAM` |
 | `ZZ9K_STATUS_BAD_HANDLE` | Unknown session, or a buffer handle the card does not know |
 | `ZZ9K_STATUS_NO_MEMORY` | No room for a unit block, on its first fragment |
 | `ZZ9K_STATUS_BUSY` | The CLUT or highlight timeline is full, or the unit queue has no slot for a new unit |
@@ -127,7 +129,7 @@ carried for the stream source and ignored for `HOST`.
 | --- | --- |
 | `ZZ9K_MEDIA_SUBPICTURE_FORCED_ONLY` | Show only DVD_SPU units whose display starts with a forced start (FSTA_DSP). INDEX8 units are not filtered. Switching it takes effect for units already queued. |
 | `ZZ9K_MEDIA_SUBPICTURE_HOLD_LAST` | Keep an unblended copy of each presented picture, for REFRESH. |
-| `ZZ9K_MEDIA_SUBPICTURE_FILTER` | Filtered scaling. Not implemented: `ZZ9K_STATUS_UNSUPPORTED`. |
+| `ZZ9K_MEDIA_SUBPICTURE_FILTER` | Scale the layer from the raster to the output by area averaging instead of nearest pixel. See [Filtered scaling](#filtered-scaling). A layer shown at the raster's own size on both axes looks the same either way. |
 
 `arg3` is the raster `(width << 16) | height`, the plane that unit and
 highlight coordinates live in. The card scales the layer from the raster to
@@ -137,12 +139,15 @@ the size of the picture at each output. Both halves are 0 or both are not.
 or 720x576 whatever the width of the video, and a player drawing its own INDEX8
 controls over any video can leave it 0.
 
-CONFIG may be sent again at any time. It changes the flags at once. A
-different raster drops the queued units and the unit being received, because
-units are checked against the raster when they arrive; the CLUT and highlight
-timelines stay. Clearing `HOLD_LAST` frees the held copy. A CONFIG with source
-0 drops the units, the CLUT and highlight timelines, the counters and the held
-copy.
+CONFIG may be sent again at any time. It changes the flags at once, and it
+replaces them as a set: a CONFIG without `FILTER` turns filtering off, as one
+without `HOLD_LAST` stops holding. A different raster drops the queued units
+and the unit being received, because units are checked against the raster when
+they arrive; the CLUT and highlight timelines stay. Clearing `HOLD_LAST` frees
+the held copy. A CONFIG with source 0 drops the units, the CLUT and highlight
+timelines, the counters, the held copy and the `FILTER` flag. A `FILTER`
+change shows on the pictures the card resolves after the CONFIG; see
+[Presenting](#presenting).
 
 ### CLUT
 
@@ -370,6 +375,12 @@ CONFIG.
 REFRESH draws the held copy of the last presented picture again with the
 layer as it is now, without a new DECODE. See [Stills](#stills).
 
+A change of the `FILTER` flag applies to every picture the card resolves after
+the CONFIG returns: a PRESENT, a REFRESH, and the compose that a window move
+starts on the overlay. A picture already queued or written keeps the scaling
+it was resolved with. The held copy is unblended, so a REFRESH after the
+CONFIG draws the picture on screen with the new setting.
+
 ### On the overlay
 
 The layer is blended into the card's staging copy of the picture, after the YUY2
@@ -454,7 +465,8 @@ all-ones start and then REFRESH. Each REFRESH uses the raw PTS of the held
 picture, which stays the same, so a unit sent with an all-ones start keeps the
 state it had on that picture, its first. A CLUT change is the same: send the
 CLUT with an all-ones start, then REFRESH. A DECODE of a new picture meanwhile
-stays held for its own PRESENT; REFRESH never touches it.
+stays held for its own PRESENT; REFRESH never touches it. A CONFIG that changes
+`FILTER` shows the same way: send it, then REFRESH.
 
 REFRESH answers `ZZ9K_STATUS_BAD_REQUEST` when `HOLD_LAST` is not set or when no
 copy exists yet. The copy becomes available to REFRESH once the card queues a
@@ -481,10 +493,13 @@ Alpha 255 replaces the picture and alpha 0 leaves it. INDEX8 palette entries
 are converted from ARGB to Y, Cb and Cr with BT.601 limited range. Alpha is not
 premultiplied.
 
-Scaling from the raster to the target is nearest pixel: target pixel `(tx, ty)`
-reads raster pixel `((2 * tx + 1) * raster_w / (2 * target_w), (2 * ty + 1) *
-raster_h / (2 * target_h))`, rounded down. A 720x480 subpicture on a 352x288
-picture drops pixels; there is no filtered scaling.
+Scaling from the raster to the target is nearest pixel unless `FILTER` is set:
+target pixel `(tx, ty)` reads raster pixel `((2 * tx + 1) * raster_w / (2 *
+target_w), (2 * ty + 1) * raster_h / (2 * target_h))`, rounded down. A 720x480
+subpicture on a 352x288 picture drops pixels. With `FILTER` the card averages
+instead; see [Filtered scaling](#filtered-scaling). The target is the picture at
+that output: its coded size on the overlay, or half that size when the picture
+is packed at half size, and the output size on the shared buffer.
 
 On the overlay a YUY2 pair shares its chroma, and the pair takes the alpha of
 its even pixel: an odd pixel alone changes only its luma. The shared-buffer
@@ -494,6 +509,58 @@ Because the conversion that follows the blend is affine, the result matches a
 blend in RGB up to clamping and rounding. On palette outputs the blend happens
 before the quantising, so the dither sees the blended colour. INDEX8 units use
 their own palette and ignore the CLUT, `FORCED_ONLY` and the highlight.
+
+### Filtered scaling
+
+With `FILTER` set, each target pixel takes the average of the raster pixels
+under it, each weighted by how much of the target pixel it covers. The
+arithmetic is all integer, and an emulator that follows it reproduces the
+card's bytes. Take one axis with R raster pixels shown at T target pixels
+(the raster width and the target width, or the two heights).
+
+1. Boundary `b` of the raster lies at `G(b) = floor(256 * b * T / R)`, in 1/256
+   target pixels. Raster pixel `i` covers `[G(i), G(i + 1))`. Its weight for
+   target pixel `t` on that axis is
+   `max(0, min(G(i + 1), 256 * (t + 1)) - max(G(i), 256 * t))`.
+   The weights of one target pixel add up to 256. A 2:1 reduction gives 128
+   and 128; a target pixel inside one raster pixel gives a single 256. Call
+   the weight on the column axis `wx` and on the row axis `wy`.
+2. A raster pixel's `W` is its alpha plus 1, as in the rule above, or 0 when
+   its alpha is 0. A pixel outside the unit's area has `W` = 0. Over all the
+   raster pixels with a weight for the target pixel, `A` is the sum of `wx *
+   wy * W` and `C` is the sum of `wx * wy * W * c`, where `c` is the Y, Cb or
+   Cr of the pixel's colour, one sum for each channel. `A` is at most 2^24.
+3. A target pixel with `A` above 0 becomes, for each channel with picture
+   value `p`:
+
+   ```text
+   out = (p * (2^24 - A) + C + 2^23) >> 24
+   ```
+
+   The largest value, 255 * 2^24 + 2^23, fits 32 bits. A target pixel with `A`
+   of 0 is not written.
+
+A highlight is decided per raster pixel before the averaging: a raster pixel
+inside the rectangle takes the highlight's colours and contrasts, so a
+rectangle edge that falls inside a target pixel blends both sets in proportion
+to coverage. INDEX8 units use their own palette, as without `FILTER`.
+
+On the overlay's YUY2 pair, the even pixel gets `A` and `C` as above and takes
+its chroma and its chroma weight from them: it writes luma, Cb and Cr from its
+own filtered value. The odd pixel writes luma only, from its own `A` and `C`,
+and only when its `A` is above 0. This is the pair rule of the nearest blend,
+applied to the filtered values. The shared-buffer output filters every pixel
+and every channel on its own.
+
+When the raster and the target have the same size on both axes the result is
+the nearest result, byte for byte. A target pixel whose footprint lies inside
+one raster pixel equals the nearest result too.
+
+Above a 256:1 reduction on an axis, a raster pixel is narrower than one unit of
+`G`, which rises by 0 or 1 across it. Raster pixels whose weight is 0 drop out,
+so the filter samples about 256 raster pixels per target pixel there instead of
+averaging them all, and it can miss a thin line. A 720-wide raster passes 256:1
+only at an output 2 pixels wide.
 
 ## Status page 7
 
@@ -529,12 +596,18 @@ Five DVD_SPU units, the decode cache and the held copy of a 720x480 picture take
 A UNIT command copies its fragment inline on core 0 during the call. A DVD_SPU
 unit is decoded once per display state, on core 1, when a picture first needs
 it, and the map is reused until the unit or its state changes. An INDEX8 unit
-scans its bitmap once for the extents of visible pixels. After that a picture
-pays only for the rows the layer covers. `HOLD_LAST` adds a copy of the
-picture to every PRESENT. This guide gives no card timing for the copy or the
-blend: page 7 `value[2]` gives the figure for the last picture, and on the
-shared buffer status page 6 `value[2]` includes the capture and the blend. A
-session that never sends CONFIG does none of this work.
+scans its bitmap once for the extents of visible pixels. After that a nearest
+blend pays for the target pixels of the rows the layer covers, and a filtered
+blend for the raster pixels under those rows: the work follows the raster
+pixels, and nothing caps it, so a full 720x480 menu unit costs more than a
+one-line subtitle. On a host PC, in scalar C, a 720x80 subtitle onto a
+352x288 picture took 0.013 ms nearest and 0.056 ms filtered, and a full
+720x480 menu onto a 352x288 YUY2 picture took 0.171 ms nearest and 0.949 ms
+filtered. Those are host figures, not card timings: page 7 `value[2]` gives the
+card's time for the last picture, and on the shared buffer status page 6
+`value[2]` includes the capture and the blend. `HOLD_LAST` adds a copy of the
+picture to every PRESENT. A session that never sends CONFIG does none of this
+work.
 
 The blend is scalar C. There is no NEON kernel in this version.
 
@@ -544,12 +617,15 @@ The blend is scalar C. There is no NEON kernel in this version.
 sequence parsing, malformed units, timing and the all-ones rules, the 33-bit
 wrap, the decode and blend kernels, the layer manager, the converter and
 overlay paths with a layer, and units built by `zz9k-subpic`'s encoder decoded
-back. `make -C test/sdk_service test` runs the mailbox handler: fragments, the
-queue, BUSY and the cleanup at close. `sdk/tests/media_subpicture_abi_test.c`
-and `sdk/tests/subpic_logic_test.c` cover the request builders, the reply
-decoders and the tool's scenarios. `sdk/tests/subpic_tool_test.c` runs the
-tool's main loop against a mock card with a 16 KiB host window, a WRITE that
-takes part of its input and BUSY answers.
+back. The filtered blend is checked byte for byte against a second reference
+that follows [Filtered scaling](#filtered-scaling) with direct division and no
+knowledge of extents. `make -C test/sdk_service test` runs the mailbox handler:
+fragments, the queue, BUSY and the cleanup at close.
+`sdk/tests/media_subpicture_abi_test.c` and `sdk/tests/subpic_logic_test.c`
+cover the request builders, the reply decoders and the tool's scenarios.
+`sdk/tests/subpic_tool_test.c` runs the tool's main loop against a mock card
+with a 16 KiB host window, a WRITE that takes part of its input and BUSY
+answers.
 
 ### Card test with zz9k-subpic
 
@@ -571,6 +647,7 @@ with 0 when every answer was the one the scenario expects. Options:
 | `-c N` | Pictures to present, default the scenario's. |
 | `-W BYTES` | Cap of the host-window buffer that carries unit fragments, palettes and input, 64 to 65536, default 16384, the Zorro II window. The tool uses less when the pictures leave less room. |
 | `-p PTS` | Raw PTS of the first picture, default read from the stream's first video packet. |
+| `-F` | Set `FILTER` on every CONFIG the scenario sends. The default is nearest-pixel scaling. |
 | `-x` | Skip the checksum. |
 
 The scenarios:
@@ -610,6 +687,5 @@ The scenarios:
 A stream source, where the card reads subpictures out of the Program Stream
 (CONFIG source `STREAM` answers `ZZ9K_STATUS_UNSUPPORTED`), DVB subtitles from
 Transport Streams, VobSub from Matroska taken by the card, the CHG_COLCON
-command of a unit, per-highlight fades and button-select timing, filtered
-scaling of the layer, a blend in the overlay's software compositor, and a NEON
-blend kernel.
+command of a unit, per-highlight fades and button-select timing, a blend in the
+overlay's software compositor, and a NEON blend kernel.

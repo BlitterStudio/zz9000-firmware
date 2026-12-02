@@ -188,11 +188,13 @@ static void test_config(void)
         ZZ9K_STATUS_OK);
   CHECK(arg(&request, 0) == 0U && arg(&request, 3) == 0U);
 
-  /* STREAM and FILTER are the card's to refuse, not the builder's */
+  /* The builder passes STREAM and FILTER through; the card decides. */
   desc.source = ZZ9K_MEDIA_SUBPICTURE_SOURCE_STREAM;
   desc.flags = ZZ9K_MEDIA_SUBPICTURE_FILTER;
   CHECK(zz9k_request_media_session_subpicture_config(&request, &desc) ==
         ZZ9K_STATUS_OK);
+  CHECK(arg(&request, 0) == ZZ9K_MEDIA_SUBPICTURE_SOURCE_STREAM &&
+        arg(&request, 2) == ZZ9K_MEDIA_SUBPICTURE_FILTER);
 
   desc.flags = 0U;
   desc.source = ZZ9K_MEDIA_SUBPICTURE_SOURCE_HOST;
@@ -655,7 +657,8 @@ static void test_reply_decoders(void)
                     ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU |
                     ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 |
                     ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY |
-                    ZZ9K_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST);
+                    ZZ9K_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST |
+                    ZZ9K_MEDIA_SUBPICTURE_SUPPORT_FILTER);
   CHECK(zz9k_reply_media_session_status(&reply, &status_result) ==
         ZZ9K_STATUS_OK);
   CHECK(status_result.page == ZZ9K_MEDIA_STATUS_SUBPICTURE);
@@ -663,7 +666,7 @@ static void test_reply_decoders(void)
   CHECK(status_result.value[0] == ((5ULL << 32) | 3ULL));
   CHECK(status_result.value[1] == ZZ9K_MEDIA_SUBPICTURE_PTS_ALL_ONES);
   CHECK(status_result.value[2] == ((1234ULL << 32) | 2ULL));
-  CHECK(status_result.value[3] == 0x30302U);
+  CHECK(status_result.value[3] == 0x70302U);
 
   zz9k_put_be32(&reply.payload.inline_data[12], 1U << 7);
   CHECK(zz9k_reply_media_session_status(&reply, &status_result) ==

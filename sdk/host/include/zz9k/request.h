@@ -1155,9 +1155,9 @@ static inline int zz9k_request_media_session_output(
 /* ZZ9K_OP_MEDIA_SESSION_SUBPICTURE builders. Each checks the command the
  * way the firmware does short of the buffers and the session state
  * (zz9k_media_subpicture_check_*), so a command the card would refuse as
- * malformed never leaves the host. A CONFIG for a source or flag the
- * firmware does not implement (STREAM, FILTER) is sent as given and comes
- * back as ZZ9K_STATUS_UNSUPPORTED from the card. */
+ * malformed never leaves the host. A CONFIG for a source the firmware does
+ * not implement (STREAM) is sent as given and comes back as
+ * ZZ9K_STATUS_UNSUPPORTED from the card. */
 static inline ZZ9KMediaSessionSubpicturePayload *
 zz9k_request_media_subpicture_init(ZZ9KRequest *request, uint32_t session,
                                    uint32_t command)

@@ -424,15 +424,24 @@ static void test_handler(void)
 	CHECK(get32(g_comp.payload + 4) == SDK_MEDIA_SESSION_STATE_NEED_INPUT);
 	CHECK(get32(g_comp.payload + 44) == SDK_MEDIA_SESSION_RESULT_NEED_INPUT);
 	CHECK(l->session == MEDIA_SESSION && l->raster_w == 720U);
-	/* STREAM and FILTER are refused and leave the layer as it was. */
+	/* STREAM is refused, with or without FILTER, and leaves the layer as it
+	 * was. */
 	config[0] = SDK_MEDIA_SUBPICTURE_SOURCE_STREAM;
 	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) ==
 	      SDK_STATUS_UNSUPPORTED);
-	config[0] = SDK_MEDIA_SUBPICTURE_SOURCE_HOST;
 	config[2] = SDK_MEDIA_SUBPICTURE_FILTER;
 	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) ==
 	      SDK_STATUS_UNSUPPORTED);
-	CHECK(l->session == MEDIA_SESSION && layer_blocks() == 1U);
+	CHECK(l->session == MEDIA_SESSION && layer_blocks() == 1U &&
+	      l->filter == 0U);
+	/* HOST with FILTER is accepted and stored; the next CONFIG replaces it. */
+	config[0] = SDK_MEDIA_SUBPICTURE_SOURCE_HOST;
+	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) == SDK_STATUS_OK);
+	CHECK(l->session == MEDIA_SESSION && layer_blocks() == 1U &&
+	      l->filter == 1U);
+	config[2] = 0U;
+	CHECK(sub(SDK_MEDIA_SUBPICTURE_CMD_CONFIG, config) == SDK_STATUS_OK);
+	CHECK(l->filter == 0U);
 
 	/* CLUT: the 64 bytes at the buffer offset, copied at once. */
 	memset(b.ptr, 0, 64U + 64U);
@@ -569,7 +578,9 @@ static void test_handler(void)
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_DVD_SPU |
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORMAT_INDEX8 |
 	               SDK_MEDIA_SUBPICTURE_SUPPORT_FORCED_ONLY |
-	               SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST));
+	               SDK_MEDIA_SUBPICTURE_SUPPORT_HOLD_LAST |
+	               SDK_MEDIA_SUBPICTURE_SUPPORT_FILTER));
+	CHECK(v[3] == 0x70302U);
 	CHECK(status_page(SDK_MEDIA_STATUS_SUBPICTURE + 1U, &flags, v) ==
 	      SDK_STATUS_BAD_REQUEST);
 }

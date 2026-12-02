@@ -687,17 +687,25 @@ static void make_spu(uint8_t *d)
 	put16(d + s + 2, s);
 }
 
-static void layer_config(uint32_t flags)
+/* CONFIG with a raster of the given size, as (width << 16) | height; 0 takes
+ * the coded size. */
+static void layer_config_raster(uint32_t flags, uint32_t raster)
 {
 	struct SDKMediaSessionMainResult result;
 	uint32_t config[10] = { SDK_MEDIA_SUBPICTURE_SOURCE_HOST, 0U, 0U, 0U,
 		                    0U, 0U, 0U, 0U, 0U, 0U };
 
 	config[2] = flags;
+	config[3] = raster;
 	CHECK(sdk_media_layer_config(SESSION, config, 16U, 16U) ==
 	      SDK_STATUS_OK);
 	/* what the mailbox handler does after every command */
 	sdk_media_session_subpicture_reply(0U, &result);
+}
+
+static void layer_config(uint32_t flags)
+{
+	layer_config_raster(flags, 0U);
 }
 
 static uint16_t layer_unit(uint32_t flags)
@@ -1030,6 +1038,138 @@ static void test_run_output_layer(void)
 	munmap(plain, 3 * 8192);
 }
 
+/* The 16 x 4 unit of make_spu on a 24 x 24 raster, shown on the 64 x 32
+ * output. The unit's last raster row ends at 1365/256 output rows, so a
+ * filtered picture blends part of output row 5 and part of column 42 where a
+ * sampled one draws rows 0 to 4 and columns 0 to 42 whole. */
+#define FILTER_RASTER ((24U << 16) | 24U)
+
+static uint8_t filter_y[16 * 16], filter_cb[8 * 8], filter_cr[8 * 8];
+
+static void filter_frame(void)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof(filter_y); i++)
+		filter_y[i] = (uint8_t)(16U + i % 200U);
+	memset(filter_cb, 90, sizeof(filter_cb));
+	memset(filter_cr, 160, sizeof(filter_cr));
+	memset(&direct_frame, 0, sizeof(direct_frame));
+	direct_frame.width = 16;
+	direct_frame.height = 16;
+	direct_frame.y_pitch = 16;
+	direct_frame.chroma_pitch = 8;
+	direct_frame.y = filter_y;
+	direct_frame.cb = filter_cb;
+	direct_frame.cr = filter_cr;
+	direct_frame_valid = 1;
+}
+
+/* A session of the 24 x 24 raster with `flags` in its CONFIG, PRESENT of the
+ * frame, and the picture converted into `out`. The session stays open with
+ * the picture held when HOLD_LAST is set. */
+static void filter_present(uint32_t flags, uint8_t *out)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaOutputJob job;
+	uint32_t clut_cmd[10] = { 0U, 0U, ALL_ONES, ALL_ONES,
+		                      0U, 0U, 0U, 0U, 0U, 0U };
+	uint8_t clut[64];
+	uint32_t elapsed = 0U;
+
+	open_shared(0U, 0);
+	layer_config_raster(flags, FILTER_RASTER);
+	memset(clut, 0, sizeof(clut));
+	clut[4] = 0x00; clut[5] = 0xAA; clut[6] = 0xBB; clut[7] = 0xCC;
+	CHECK(sdk_media_layer_clut(SESSION, clut_cmd, clut) == SDK_STATUS_OK);
+	CHECK(layer_unit(0U) == SDK_STATUS_OK);
+	filter_frame();
+	stream_raw_pts = 3600U;
+	(void)decode_held();
+	CHECK(sdk_media_session_present(SESSION, 0U, &result) == SDK_STATUS_OK);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)out;
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	sdk_media_session_output_retired(SESSION, 1, 10U);
+}
+
+/* PRESENT with HOLD_LAST, then CONFIG adds FILTER, then REFRESH: the
+ * refreshed slot is the filtered picture of the held frame, and the slot of
+ * the PRESENT is not touched. */
+static void test_refresh_after_filter_change(void)
+{
+	struct SDKMediaSessionMainResult result;
+	struct SDKMediaOutputJob job;
+	static uint8_t newer_y[16 * 16];
+	uint8_t *mem, *sampled, *filtered, *first, *second, *first_copy;
+	uint32_t elapsed = 0U;
+
+	mem = mmap(0, 5 * 8192, PROT_READ | PROT_WRITE,
+	           MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+	CHECK(mem != MAP_FAILED);
+	if (mem == MAP_FAILED)
+		return;
+	sampled = mem;
+	filtered = mem + 8192;
+	first = mem + 2 * 8192;
+	second = mem + 3 * 8192;
+	first_copy = mem + 4 * 8192;
+
+	/* the two pictures a fresh session gives for the same frame */
+	filter_present(SDK_MEDIA_SUBPICTURE_HOLD_LAST, sampled);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	filter_present(SDK_MEDIA_SUBPICTURE_HOLD_LAST |
+	               SDK_MEDIA_SUBPICTURE_FILTER, filtered);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	CHECK(memcmp(sampled, filtered, 4096) != 0);
+
+	/* the sampled picture, then the CONFIG change and a REFRESH */
+	filter_present(SDK_MEDIA_SUBPICTURE_HOLD_LAST, first);
+	CHECK(memcmp(first, sampled, 4096) == 0);
+	memcpy(first_copy, first, 4096);
+	layer_config_raster(SDK_MEDIA_SUBPICTURE_HOLD_LAST |
+	                    SDK_MEDIA_SUBPICTURE_FILTER, FILTER_RASTER);
+	memset(newer_y, 0x10, sizeof(newer_y));
+	direct_frame.y = newer_y;
+	stream_raw_pts = 7200U;
+	(void)decode_held();
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_OK);
+	CHECK(enqueue_job.layer == SDK_MEDIA_LAYER_SNAP_HELD_SOURCE);
+	CHECK(enqueue_job.slot == 1U);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)second;
+	direct_frame_valid = 0; /* the held copy is all it needs */
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	CHECK(memcmp(second, filtered, 4096) == 0);
+	CHECK(memcmp(second, first, 4096) != 0);
+	/* the change is at the unit's last column and row, not inside it */
+	CHECK(pixel_at(second, 0, 0) == pixel_at(first, 0, 0));
+	CHECK(pixel_at(second, 20, 2) == pixel_at(first, 20, 2));
+	CHECK(pixel_at(second, 42, 0) != pixel_at(first, 42, 0));
+	CHECK(pixel_at(second, 0, 5) != pixel_at(first, 0, 5));
+	CHECK(pixel_at(second, 43, 0) == pixel_at(first, 43, 0));
+	CHECK(memcmp(second + 6 * 128, first + 6 * 128, 26 * 128) == 0);
+	/* the PRESENT's slot was not written again */
+	CHECK(memcmp(first, first_copy, 4096) == 0);
+	sdk_media_session_output_retired(SESSION, 1, 20U);
+
+	/* a CONFIG without FILTER turns it off again for the next REFRESH */
+	layer_config_raster(SDK_MEDIA_SUBPICTURE_HOLD_LAST, FILTER_RASTER);
+	CHECK(sdk_media_session_refresh(SESSION, 0U, &result) == SDK_STATUS_OK);
+	job = enqueue_job;
+	job.dst_addr = (uint32_t)(uintptr_t)second;
+	memset(second, 0, 4096);
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	CHECK(memcmp(second, sampled, 4096) == 0);
+	sdk_media_session_output_retired(SESSION, 1, 30U);
+	CHECK(sdk_media_session_close(SESSION, 0U, &result) == SDK_STATUS_OK);
+	sdk_media_session_close_retired(SESSION);
+	direct_frame_valid = 0;
+	munmap(mem, 5 * 8192);
+}
+
 int main(void)
 {
 	if (mmap((void *)(uintptr_t)POOL_BASE, POOL_SIZE, PROT_READ | PROT_WRITE,
@@ -1054,6 +1194,7 @@ int main(void)
 	test_no_layer_job_is_unchanged();
 	test_refresh();
 	test_run_output_layer();
+	test_refresh_after_filter_change();
 	if (failures != 0) {
 		printf("media_shared_output_test: %d failure(s) of %d checks\n",
 		       failures, checks);

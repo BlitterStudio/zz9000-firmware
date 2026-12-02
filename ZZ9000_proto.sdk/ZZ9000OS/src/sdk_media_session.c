@@ -1550,6 +1550,8 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 				(snap->flags & SDK_MEDIA_LAYER_SNAP_HIGHLIGHT) != 0U
 					? &snap->highlight : 0,
 				snap->raster_w, snap->raster_h, job->width, job->height);
+			blend.filter =
+				(snap->flags & SDK_MEDIA_LAYER_SNAP_FILTER) != 0U;
 			out_layer.blend = &blend;
 		}
 	}
