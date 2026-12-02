@@ -2891,8 +2891,12 @@ target_allocation_failed:
 
     case MW_TEXTURE_DELETE: {
         uint32_t name = mw_be32(p);
-        mw_texmgr_delete(&c->texmgr, name);
-        minigl_raster_delete_texture(name);
+        /* The default texture, with its cube faces, is never deleted; the
+         * rasterizer keeps it, so the manager must too. */
+        if (name != 0U) {
+            mw_texmgr_delete(&c->texmgr, name);
+            minigl_raster_delete_texture(name);
+        }
         break;
     }
     case MW_TEXTURE_COPY:

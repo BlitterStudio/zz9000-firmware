@@ -1854,6 +1854,148 @@ static void test_generated_mips_from_base(void)
     printf("PASS: test_generated_mips_from_base\n");
 }
 
+/* A level the generator made stays a valid base: with no draw in between,
+ * generation is switched off or the base level moves to it, and a non-mip
+ * filter samples it. */
+static void test_generated_level_as_new_base(void)
+{
+    static const uint8_t two[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    int keep_generating;
+
+    assert(c != NULL);
+    for (keep_generating = 0; keep_generating < 2; ++keep_generating) {
+        uint32_t name = 130U + (uint32_t)keep_generating;
+
+        scene_begin(&p);
+        pk_param(&p, name, 0x8191, 1); /* GL_GENERATE_MIPMAP */
+        pk_image(&p, name, 0, 2, 1, two); /* level 1 is generated: 1x1, the average */
+        pk_nearest(&p, name);
+        if (!keep_generating)
+            pk_param(&p, name, 0x8191, 0);
+        pk_param(&p, name, MW_GL_TEXTURE_BASE_LEVEL, 1);
+        pk_stage(&p, 0, name, 1, MW_GL_REPLACE);
+        draw_const(&p);
+        run(c, &p, out);
+        expect_px(out, 3, 3, 128, 0, 128, 2,
+                  keep_generating ? "generated level as base, still generating" :
+                                    "generated level as base, generation off");
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_generated_level_as_new_base\n");
+}
+
+/* The default texture (name 0) as a cube map: six distinct faces that
+ * coexist with a named cube map and survive switching between the two. */
+static void test_default_cube_faces(void)
+{
+    static const float dir[6][3] = {
+        { 1.0f, 0.2f, 0.1f }, { -1.0f, 0.1f, 0.3f }, { 0.1f, 1.0f, 0.2f },
+        { 0.2f, -1.0f, 0.1f }, { 0.1f, 0.2f, 1.0f }, { -0.1f, 0.2f, -1.0f }
+    };
+    static const uint8_t named[6][3] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 },
+        { 255, 255, 0 }, { 255, 0, 255 }, { 0, 255, 255 }
+    };
+    static const uint8_t standard[6][3] = {
+        { 0, 255, 255 }, { 255, 0, 255 }, { 255, 255, 0 },
+        { 0, 0, 255 }, { 0, 255, 0 }, { 255, 0, 0 }
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    utc u[6];
+    uint8_t out[SIZE * SIZE * 4];
+    int round, f;
+
+    assert(c != NULL);
+    scene_begin(&p);
+    pk_nearest(&p, 0);
+    for (f = 0; f < 6; ++f)
+        pk_cube_level(&p, 0, (uint32_t)f, 0, 1, standard[f]);
+    upload_cube(&p, 120);
+    run(c, &p, out);
+    for (round = 0; round < 3; ++round) {
+        uint32_t name = round == 1 ? 120U : 0U;
+        const uint8_t (*expect)[3] = round == 1 ? named : standard;
+
+        scene_begin(&p);
+        pk_stage(&p, 0, name, 2, MW_GL_REPLACE);
+        run(c, &p, out);
+        for (f = 0; f < 6; ++f) {
+            scene_begin(&p);
+            tc_all(u, 0.0f, 0.0f);
+            utc_const(&u[0], 2, dir[f][0], dir[f][1], dir[f][2], 1.0f);
+            pk_quad(&p, u, 0.0f, normal_z);
+            run(c, &p, out);
+            expect_px(out, 3, 3, expect[f][0], expect[f][1], expect[f][2], 2,
+                      round == 1 ? "named cube beside the default cube" : "default cube face");
+        }
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_default_cube_faces\n");
+}
+
+/* The effective LOD bias is limited to the reported range: 8 up and down.
+ * Five levels of a 16 by 16 texture, nearest mip selection.  A texture
+ * coordinate that spans s1 over eight pixels is a footprint of 2 * s1 texels,
+ * so lambda is log2(2 * s1) before the bias. */
+static void bias_scene(mw_ctx *c, pk *p, uint8_t *out, float s1, float bias)
+{
+    utc u[6];
+    uint32_t w[2];
+
+    scene_begin(p);
+    w[0] = 0;
+    w[1] = F(bias);
+    pk_state(p, MW_TEXTURE_LOD_BIAS, 2, w);
+    tc_all(u, 0.0f, 0.0f);
+    utc_ramp(&u[0], 0.0f, s1, 0.5f, 0.5f);
+    pk_quad(p, u, 0.0f, normal_z);
+    run(c, p, out);
+}
+
+static void test_lod_bias_clamp(void)
+{
+    static const uint8_t col[5][3] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 },
+        { 255, 0, 255 }
+    };
+    static const struct { float s1, bias; int level; const char *what; } cases[] = {
+        { 0x1p-7f, 7.0f, 1, "bias +7 is not clamped" },
+        { 0x1p-7f, 8.0f, 2, "bias +8" },
+        { 0x1p-7f, 9.0f, 2, "bias +9 is limited to +8" },
+        { 0x1p-7f, 16.0f, 2, "bias +16 is limited to +8" },
+        { 0x1p-9f, 9.0f, 0, "bias +9 on a small footprint" },
+        { 1024.0f, -7.0f, 4, "bias -7 is not clamped" },
+        { 1024.0f, -8.0f, 3, "bias -8" },
+        { 1024.0f, -9.0f, 3, "bias -9 is limited to -8" },
+        { 1024.0f, -16.0f, 3, "bias -16 is limited to -8" },
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    uint32_t l;
+    size_t i;
+
+    assert(c != NULL);
+    scene_begin(&p);
+    for (l = 0; l < 5; ++l)
+        pk_fill(&p, 110, l, 16U >> l, 16U >> l, col[l][0], col[l][1], col[l][2], 255);
+    pk_param(&p, 110, 0x2801, 0x2700); /* NEAREST_MIPMAP_NEAREST */
+    pk_param(&p, 110, 0x2800, 0x2600);
+    pk_stage(&p, 0, 110, 1, MW_GL_REPLACE);
+    run(c, &p, out);
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        bias_scene(c, &p, out, cases[i].s1, cases[i].bias);
+        expect_px(out, 3, 3, col[cases[i].level][0], col[cases[i].level][1],
+                  col[cases[i].level][2], 2, cases[i].what);
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_lod_bias_clamp\n");
+}
+
 /* The default texture takes part in the extended path, and a unit whose
  * requested sampler cannot be honoured is not sampled at level 0 instead. */
 static void test_default_texture_and_rejected_sampler(void)
@@ -2024,6 +2166,9 @@ int main(void)
     test_generated_mips_from_base();
     test_default_texture_and_rejected_sampler();
     test_flat_specular_facing();
+    test_default_cube_faces();
+    test_lod_bias_clamp();
+    test_generated_level_as_new_base();
     printf("ALL GL 1.3 texturing tests PASSED!\n");
     return 0;
 }

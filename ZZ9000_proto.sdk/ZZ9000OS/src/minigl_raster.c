@@ -1234,6 +1234,11 @@ static Texture *texture_face(uint32_t id, uint32_t face)
 {
     unsigned slot = texture_slot(id, face);
     unsigned probes;
+
+    /* Name 0 is the default texture: face 0 is the static one, the other cube
+     * faces of name 0 are table entries like those of any cube map. */
+    if (!id && !face)
+        return &g_default_texture;
     for (probes = 0U; probes < MAX_TEXTURES * 2U; ++probes) {
         uint16_t entry = g_texture_lookup[slot];
         if (!entry) return NULL;
@@ -1290,7 +1295,7 @@ static void texture_initialize(Texture *texture_info, uint32_t id)
 
 static Texture *texture_create_face(uint32_t id, uint32_t face)
 {
-    Texture *existing = id ? texture_face(id, face) : &g_default_texture;
+    Texture *existing = texture_face(id, face);
     unsigned index;
 
     if (existing)
@@ -2890,7 +2895,11 @@ static int ext_unit_setup(unsigned u)
                      base_min_filter(tex->min_filter) : tex->min_filter;
     eu->wrap_s = tex->wrap_s;
     eu->wrap_t = tex->wrap_t;
-    eu->lod_bias = stage->lod_bias;
+    /* The effective bias is limited to the reported range once per draw; the
+     * requested value stays in the wire state. */
+    eu->lod_bias = stage->lod_bias > MW_GL13_MAX_LOD_BIAS ? MW_GL13_MAX_LOD_BIAS :
+                   stage->lod_bias < -MW_GL13_MAX_LOD_BIAS ? -MW_GL13_MAX_LOD_BIAS :
+                   stage->lod_bias;
     eu->min_lod = tex->min_lod;
     eu->max_lod = tex->max_lod;
     eu->max_aniso = tex->max_aniso < MW_GL13_MAX_ANISOTROPY ? tex->max_aniso :
@@ -5704,7 +5713,7 @@ void minigl_raster_drop_mip_levels(uint32_t id, uint16_t keep)
 void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t keep)
 {
     int cube = face != MINIGL_RASTER_FACE_2D;
-    Texture *texture_info = id ? texture_face(id, cube ? face : 0U) : NULL;
+    Texture *texture_info = texture_face(id, cube ? face : 0U);
     unsigned index;
     int dropped = 0;
 
@@ -6127,8 +6136,7 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                  const uint32_t *rgba_pixels, int internal_rgb)
 {
     int cube = face != MINIGL_RASTER_FACE_2D;
-    Texture *texture_info = (cube && face > 5U) ? NULL :
-                            id ? texture_face(id, cube ? face : 0U) : &g_default_texture;
+    Texture *texture_info = (cube && face > 5U) ? NULL : texture_face(id, cube ? face : 0U);
     TextureLevel *image = (texture_info && level < ZZ9K_MINIGL_MAX_MIP_LEVELS) ?
                           &texture_info->levels[level] : NULL;
     uint32_t *dest;
