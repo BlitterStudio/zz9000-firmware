@@ -5193,6 +5193,9 @@ static uint32_t zz9k_archive_probe_seed(void)
   return zz9k_archive_probe_entropy() ^ (counter * 2654435761U);
 }
 
+/* Longest final-component stem kept in staging and backup names. */
+#define ZZ9K_ARCHIVE_STAGING_STEM_MAX 21U
+
 static int zz9k_archive_probe_sibling(char *dst,
                                       const char *path,
                                       const char *base,
@@ -5205,18 +5208,20 @@ static int zz9k_archive_probe_sibling(char *dst,
 
   /* Staging names are transient (renamed onto the destination or
      removed), so only legality and uniqueness matter -- not identity.
-     Trim the final component so the longest suffix still fits common
-     filesystem component limits (Amiga FFS: 107 bytes; POSIX: 255):
-     an untrimmed near-limit basename would make every probe an
-     ENAMETOOLONG "free" name that fopen then rejects. 96 + ".zz9k-t31"
-     (9) + NUL fits the tightest of them. */
+     Trim the final component so the longest suffix still fits the
+     tightest common component limit: 30 characters on FFS volumes
+     without long names. FFS truncates a longer name instead of failing,
+     so an untrimmed "<name>.zz9k-tN" and "<name>.zz9k-oN" both collapse
+     onto the same 30 characters: once the staged file exists every
+     backup probe finds it and --overwrite reports the backup name
+     unavailable. 21 + ".zz9k-t31" (9) = 30. */
   while (comp_start > 0U && path[comp_start - 1U] != '/' &&
          path[comp_start - 1U] != ':' &&
          path[comp_start - 1U] != '\\') {
     comp_start--;
   }
-  if (path_len - comp_start > 96U) {
-    path_len = comp_start + 96U;
+  if (path_len - comp_start > ZZ9K_ARCHIVE_STAGING_STEM_MAX) {
+    path_len = comp_start + ZZ9K_ARCHIVE_STAGING_STEM_MAX;
   }
   for (attempt = 0U; attempt < 32U; attempt++) {
     uint32_t slot = (seed + attempt) % 32U;
