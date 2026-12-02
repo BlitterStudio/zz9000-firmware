@@ -1813,10 +1813,12 @@ embedded LHa for UNIX decoder subset from `jca02266/lha` 1.14i-ac20220213.
 Other compressed LHA methods remain unsupported until their decoder paths are
 wired in. TAR, LHA, and ZIP container metadata stay on the Amiga side so
 path handling, overwrite policy, and future file-system rules remain normal CLI
-responsibilities. ZIP listing and stored-file test/extract use a
-file-backed central-directory path: the tool reads only the EOCD tail and
-central directory, then copies stored entry byte ranges directly from the
-archive file. ZIP deflate test also uses the file-backed metadata path and
+responsibilities. ZIP listing uses a file-backed central-directory path: the
+tool reads only the EOCD tail and central directory. ZIP test and extraction
+read each member's local header just before that member's data, so the first
+member starts without a pass over the whole archive, and copy stored entry
+byte ranges directly from the archive file. ZIP deflate test also uses the
+file-backed metadata path and
 sends only the compressed entry range through the codec. With firmware that
 supports raw-deflate `deflate-feed`, the tool streams the ZIP member from disk
 through reusable shared input/output buffers for both `t` and `x`: tests
@@ -1838,10 +1840,13 @@ EOCD records whose entry counts and central-directory ranges fit the current
 32-bit model. This covers small archives emitted by tools that enable Zip64
 metadata conservatively. Truly >2 GiB members remain outside the current
 Amiga-side archive model.
-Empty ZIP archives are accepted with zero entries. For non-empty ZIPs, the
-central-directory entry is cross-checked against the local header name, flags,
-method, CRC, and sizes before the payload offset is trusted; data descriptor
-entries are allowed to omit CRC and sizes in the local header. ZIP member names
+Empty ZIP archives are accepted with zero entries. For non-empty ZIPs, `t` and
+`x` cross-check each member's central-directory entry against its local header
+name, flags, method, CRC, and sizes before the payload offset is trusted; data
+descriptor entries are allowed to omit CRC and sizes in the local header. A
+member whose local header does not match fails with
+`zip local header mismatch:`, and the remaining members are still processed.
+`l` does not read local headers. ZIP member names
 that use backslash path separators are normalized to `/`, and current-directory
 path components such as leading `./` current-directory prefixes and embedded
 `/./` are stripped, while duplicate slash separators are collapsed before the
