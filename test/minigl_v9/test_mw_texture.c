@@ -946,6 +946,122 @@ static void test_luminance_ubyte_incremental(void)
     printf("PASS: test_luminance_ubyte_incremental\n");
 }
 
+/* The chain GL_GENERATE_MIPMAP builds from a base image held as level 0 of a
+ * fresh name. */
+static const mw_texture *reference_chain(mw_texture_manager *tm, uint32_t name, uint32_t w,
+                                         uint32_t h, const uint8_t *data)
+{
+    assert(mw_texmgr_param(tm, name, 0x8191U, 1U, 0.0f));
+    put_image(tm, name, 0U, 4U, w, h, 0x1908U, data, w * h * 4U, NULL, 0U);
+    return mw_texmgr_find(tm, name);
+}
+
+/* Levels first.. of t are the levels 0.. of the reference chain. */
+static void same_levels(const mw_texture *t, uint32_t first, const mw_texture *ref)
+{
+    uint32_t l;
+
+    for (l = 0U; first + l < MW_MAX_MIP_LEVELS; ++l) {
+        uint32_t at = first + l;
+
+        assert((t->pixels[at] != NULL) == (ref->pixels[l] != NULL));
+        if (!ref->pixels[l])
+            continue;
+        assert(t->widths[at] == ref->widths[l] && t->heights[at] == ref->heights[l]);
+        assert(memcmp(t->pixels[at], ref->pixels[l],
+                      (size_t)ref->widths[l] * ref->heights[l] * 4U) == 0);
+        assert(t->internal_rgb[at] == ref->internal_rgb[l] &&
+               t->klass[at] == ref->klass[l] &&
+               t->internal_format[at] == ref->internal_format[l]);
+    }
+}
+
+/* GL_GENERATE_MIPMAP builds levels base + 1 up to the smaller of the maximum
+ * level and the 1x1 level from the configured base level. */
+static void test_generate_mipmap_base_level(void)
+{
+    mw_texture_manager tm;
+    uint8_t l0[16U * 16U * 4U], l1[8U * 8U * 4U], l2[4U * 4U * 4U], sub[16U], small[4U * 4U];
+    mw_mip_update up;
+    mw_texture *t;
+    const mw_texture *ref;
+    uint32_t x, y;
+
+    mw_texmgr_init(&tm);
+    random_bytes(l0, sizeof(l0));
+    random_bytes(l1, sizeof(l1));
+    random_bytes(l2, sizeof(l2));
+    put_image(&tm, 1U, 0U, 4U, 16U, 16U, 0x1908U, l0, sizeof(l0), NULL, 0U);
+    put_image(&tm, 1U, 1U, 4U, 8U, 8U, 0x1908U, l1, sizeof(l1), NULL, 0U);
+    put_image(&tm, 1U, 2U, 4U, 4U, 4U, 0x1908U, l2, sizeof(l2), NULL, 0U);
+    t = mw_texmgr_find(&tm, 1U);
+    assert(t != NULL);
+
+    /* Base level 2: the chain is levels 3 and 4, from level 2. */
+    assert(mw_texmgr_param(&tm, 1U, 0x813cU, 2U, 0.0f));
+    assert(t->pixels[3] == NULL);
+    assert(mw_texmgr_param(&tm, 1U, 0x8191U, 1U, 0.0f));
+    assert(mw_texmgr_base_level(t) == 2U && mw_texmgr_generates(t, 2U) &&
+           !mw_texmgr_generates(t, 0U));
+    ref = reference_chain(&tm, 2U, 4U, 4U, l2);
+    t = mw_texmgr_find(&tm, 1U);
+    same_levels(t, 2U, ref);
+    assert(t->pixels[3] != NULL && t->pixels[4] != NULL && t->pixels[5] == NULL);
+    assert(pixels_are_rgba(t->pixels[0], l0, 256U) && pixels_are_rgba(t->pixels[1], l1, 64U));
+
+    /* The maximum level cuts the chain; raising it brings the levels back. */
+    assert(mw_texmgr_param(&tm, 1U, 0x813dU, 3U, 0.0f));
+    assert(t->pixels[3] != NULL && t->pixels[4] == NULL);
+    assert(mw_texmgr_param(&tm, 1U, 0x813dU, 1U, 0.0f)); /* below the base: just the base */
+    assert(t->pixels[2] != NULL && t->pixels[3] == NULL);
+    assert(mw_texmgr_param(&tm, 1U, 0x813dU, 1000U, 0.0f));
+    same_levels(t, 2U, ref);
+
+    /* A new base level restarts the chain from that level. */
+    assert(mw_texmgr_param(&tm, 1U, 0x813cU, 1U, 0.0f));
+    ref = reference_chain(&tm, 3U, 8U, 8U, l1);
+    t = mw_texmgr_find(&tm, 1U);
+    same_levels(t, 1U, ref);
+    assert(pixels_are_rgba(t->pixels[0], l0, 256U));
+    assert(!pixels_are_rgba(t->pixels[2], l2, 16U));
+    /* A base level that is not defined leaves the levels alone. */
+    assert(mw_texmgr_param(&tm, 1U, 0x813cU, 9U, 0.0f));
+    assert(t->pixels[2] != NULL && t->pixels[4] != NULL);
+    assert(mw_texmgr_param(&tm, 1U, 0x813cU, 1U, 0.0f));
+    assert(!t->stale);
+
+    /* A rectangle of the base level refreshes only what depends on it. */
+    random_bytes(sub, sizeof(sub));
+    assert(put_sub(&tm, 1U, 1U, 0U, 0U, 2U, 2U, 0x1908U, sub, sizeof(sub), NULL, 0U, &up));
+    assert(up.mode == MW_MIP_UPLOAD_RECT && up.first == 2U && up.levels == 4U);
+    assert(up.rect[2].x == 0U && up.rect[2].y == 0U && up.rect[2].width == 1U &&
+           up.rect[2].height == 1U);
+    for (y = 0U; y < 2U; ++y)
+        for (x = 0U; x < 2U; ++x)
+            memcpy(l1 + ((size_t)y * 8U + x) * 4U, sub + ((size_t)y * 2U + x) * 4U, 4U);
+    ref = reference_chain(&tm, 4U, 8U, 8U, l1);
+    t = mw_texmgr_find(&tm, 1U);
+    same_levels(t, 1U, ref);
+
+    /* A write to another level is explicit data: no regeneration. */
+    t = mw_texmgr_find(&tm, 1U);
+    random_bytes(sub, sizeof(sub));
+    memcpy(g_before[2], t->pixels[2], 16U * 4U);
+    assert(put_sub(&tm, 1U, 0U, 0U, 0U, 2U, 2U, 0x1908U, sub, sizeof(sub), NULL, 0U, &up));
+    assert(up.mode == MW_MIP_UPLOAD_ALL && t->stale);
+    assert(memcmp(g_before[2], t->pixels[2], 16U * 4U) == 0);
+
+    /* A smaller base image replaces the chain above it. */
+    random_bytes(small, sizeof(small));
+    put_image(&tm, 1U, 1U, 4U, 2U, 2U, 0x1908U, small, sizeof(small), NULL, 0U);
+    ref = reference_chain(&tm, 5U, 2U, 2U, small);
+    t = mw_texmgr_find(&tm, 1U);
+    same_levels(t, 1U, ref);
+    assert(t->pixels[3] == NULL && !t->stale);
+    mw_texmgr_destroy(&tm);
+    printf("PASS: test_generate_mipmap_base_level\n");
+}
+
 int main(void)
 {
     test_texture_image_raw_rgba8();
@@ -959,6 +1075,7 @@ int main(void)
     test_incremental_sub_raw_matches_full();
     test_incremental_sub_raw_fallbacks();
     test_incremental_sub_raw_indexed();
+    test_generate_mipmap_base_level();
     printf("All texture tests PASSED!\n");
     return 0;
 }

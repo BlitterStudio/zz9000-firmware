@@ -229,6 +229,9 @@ typedef struct ExtUnit {
     uint8_t klass;        /* ZZ9K_MGL_TEXCLASS_* of the base level */
     uint8_t tm_identity;  /* the texture matrix is the identity */
     uint8_t texgen;       /* some coordinate is generated */
+    uint8_t blend_ok;     /* the stage may blend; a crossbar argument names an unusable unit otherwise */
+    uint8_t args_rgb;     /* RGB and alpha combine arguments that are read */
+    uint8_t args_alpha;
     unsigned first, last; /* level range: base level .. max level */
     uint16_t min_filter, mag_filter, wrap_s, wrap_t;
     float lod_bias, min_lod, max_lod, max_aniso;
@@ -246,7 +249,7 @@ static struct {
  * texture coordinates. */
 static const float *g_wire_extra;
 static const float *g_wire_base;
-static uint32_t g_flat_spec;
+static uint32_t g_flat_spec_front, g_flat_spec_back;
 
 /* Charges the clip stage once per primitive_triangle start.  Points and
  * lines reach triangle_fill without one; 0 means nothing is pending. */
@@ -2849,8 +2852,7 @@ static int ext_unit_setup(unsigned u)
     if (!stage->enabled)
         return 0;
     tex = g_bound_texture_info[u];
-    if (tex == NULL || tex == &g_default_texture ||
-        (stage->enabled == 2U) != (tex->cube != 0U))
+    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U))
         return 0;
     if (tex->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || tex->base_level > tex->max_level)
         return 0;
@@ -2903,6 +2905,84 @@ static int ext_unit_setup(unsigned u)
     return 1;
 }
 
+/* The enabled unit asks for a cube target or a sampler state the classic path
+ * does not implement, whether or not ext_unit_setup can honour the request. */
+static int ext_unit_requested(unsigned u)
+{
+    const Texture *tex = g_bound_texture_info[u];
+
+    if (!g_mw_state->stages[u].enabled)
+        return 0;
+    return g_mw_state->stages[u].enabled == 2U ||
+           (tex != NULL && (tex->cube != 0U || texture_sampler_extended(tex)));
+}
+
+static int ext_sampler_requested(void)
+{
+    unsigned u;
+
+    if (g_mw_state == NULL)
+        return 0;
+    for (u = 0U; u < MAX_TMU; ++u)
+        if (ext_unit_requested(u))
+            return 1;
+    return 0;
+}
+
+/* Arguments the combine function reads: argument 0 for REPLACE, 0 and 1 for
+ * the two-operand functions and DOT3, all three for INTERPOLATE and the ATI
+ * forms. */
+static unsigned ext_mode_args(uint32_t mode)
+{
+    switch (mode) {
+    case GL_REPLACE:
+        return 1U;
+    case MW_GL_INTERPOLATE:
+    case MW_GL_MODULATE_ADD_ATI:
+    case MW_GL_MODULATE_SIGNED_ADD_ATI:
+    case MW_GL_MODULATE_SUBTRACT_ATI:
+        return 3U;
+    default:
+        return 2U;
+    }
+}
+
+static int ext_source_usable(uint32_t source)
+{
+    if (source >= (uint32_t)MW_GL_TEXTURE0 && source < (uint32_t)MW_GL_TEXTURE0 + MAX_TMU)
+        return g_ext.unit[source - (uint32_t)MW_GL_TEXTURE0].active != 0U;
+    return 1;
+}
+
+/* ARB_texture_env_crossbar: a GL_COMBINE stage that reads a GL_TEXTUREn whose
+ * unit has no usable texture is skipped (it passes the previous colour on);
+ * only the arguments the functions read count, and the alpha arguments do not
+ * when DOT3_RGBA replaces the alpha result.  The other units keep sampling a
+ * texture whose own stage is skipped.  Runs once per draw, after every unit
+ * is set up. */
+static void ext_stage_setup(unsigned u)
+{
+    ExtUnit *eu = &g_ext.unit[u];
+    const mw_stage_state *stage = &g_mw_state->stages[u];
+    unsigned i;
+
+    eu->blend_ok = 1U;
+    eu->args_rgb = 0U;
+    eu->args_alpha = 0U;
+    if (stage->environment != MW_EXT_COMBINE)
+        return;
+    eu->args_rgb = (uint8_t)ext_mode_args(stage->combine_rgb);
+    eu->args_alpha = (stage->combine_rgb == MW_GL_DOT3_RGBA ||
+                      stage->combine_rgb == MW_GL_DOT3_RGBA_EXT) ?
+                     0U : (uint8_t)ext_mode_args(stage->combine_alpha);
+    for (i = 0U; i < eu->args_rgb; ++i)
+        if (!ext_source_usable(stage->src_rgb[i]))
+            eu->blend_ok = 0U;
+    for (i = 0U; i < eu->args_alpha; ++i)
+        if (!ext_source_usable(stage->src_alpha[i]))
+            eu->blend_ok = 0U;
+}
+
 /* Describes the enabled units for the draw about to be assembled and says
  * whether the extended path is needed.  Free of side effects on the draw. */
 static int ext_build(void)
@@ -2919,12 +2999,20 @@ static int ext_build(void)
     need = g_state.gl13_flags != 0U;
     g_ext.secondary = (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     for (u = 0U; u < MAX_TMU; ++u) {
-        if (!ext_unit_setup(u))
+        if (!ext_unit_setup(u)) {
+            /* A unit whose requested sampler cannot be honoured is still
+             * not sampled by the classic level zero path. */
+            if (ext_unit_requested(u))
+                need = 1;
             continue;
+        }
         g_ext.units = u + 1U;
         if (g_ext.unit[u].cube || g_ext.unit[u].sampler_ext)
             need = 1;
     }
+    for (u = 0U; u < g_ext.units; ++u)
+        if (g_ext.unit[u].active)
+            ext_stage_setup(u);
     return need;
 }
 
@@ -3376,6 +3464,7 @@ static void ext_combine(unsigned u, const mw_stage_state *stage, ExtPixel *px,
     float arg_rgb[3][3];
     float arg_a[3];
     float source[4];
+    const ExtUnit *eu = &g_ext.unit[u];
     unsigned i, k;
     uint32_t rgb_mode = stage->combine_rgb;
     int dot3 = rgb_mode == MW_GL_DOT3_RGB || rgb_mode == MW_GL_DOT3_RGBA ||
@@ -3383,11 +3472,17 @@ static void ext_combine(unsigned u, const mw_stage_state *stage, ExtPixel *px,
     int dot3_alpha = rgb_mode == MW_GL_DOT3_RGBA || rgb_mode == MW_GL_DOT3_RGBA_EXT;
     int dot3_ext = rgb_mode == MW_GL_DOT3_RGB_EXT || rgb_mode == MW_GL_DOT3_RGBA_EXT;
 
+    memset(arg_rgb, 0, sizeof(arg_rgb));
+    memset(arg_a, 0, sizeof(arg_a));
     for (i = 0U; i < 3U; ++i) {
-        ext_source(u, stage->src_rgb[i], px, primary, prev, constant, source);
-        ext_operand_rgb(stage->operand_rgb[i], source, arg_rgb[i]);
-        ext_source(u, stage->src_alpha[i], px, primary, prev, constant, source);
-        arg_a[i] = ext_operand_alpha(stage->operand_alpha[i], source);
+        if (i < eu->args_rgb) {
+            ext_source(u, stage->src_rgb[i], px, primary, prev, constant, source);
+            ext_operand_rgb(stage->operand_rgb[i], source, arg_rgb[i]);
+        }
+        if (i < eu->args_alpha) {
+            ext_source(u, stage->src_alpha[i], px, primary, prev, constant, source);
+            arg_a[i] = ext_operand_alpha(stage->operand_alpha[i], source);
+        }
     }
     if (dot3) {
         float d = 4.0f * ((arg_rgb[0][0] - 0.5f) * (arg_rgb[1][0] - 0.5f) +
@@ -3425,7 +3520,7 @@ static int ext_shade(ExtPixel *px, uint32_t primary_color, uint32_t spec, uint32
         const float *cs;
         float constant[4];
 
-        if (!g_ext.unit[u].active)
+        if (!g_ext.unit[u].active || !g_ext.unit[u].blend_ok)
             continue;
         for (k = 0U; k < 4U; ++k)
             constant[k] = clamp01(stage->env_color[k]);
@@ -4279,7 +4374,7 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
         verts[i].flat_color = flat_color;
         if (g_ext.active) {
             verts[i].spec = front ? verts[i].front_spec : verts[i].back_spec;
-            verts[i].flat_spec = g_flat_spec;
+            verts[i].flat_spec = front ? g_flat_spec_front : g_flat_spec_back;
         }
     }
     polygon_offset = polygon_offset_polygon(verts, count);
@@ -4305,8 +4400,10 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
 static void primitive_triangle(const Vertex *first, const Vertex *second, const Vertex *third)
 {
     g_clip_start_cycle = minigl_profile_cycles();
-    if (g_ext.active)
-        g_flat_spec = third->front_spec;
+    if (g_ext.active) {
+        g_flat_spec_front = third->front_spec;
+        g_flat_spec_back = third->back_spec;
+    }
 
     unsigned c0 = vertex_outcode(first);
     unsigned c1 = vertex_outcode(second);
@@ -6286,7 +6383,11 @@ static void v9_vert_convert_ext(const float *v, Vertex *out)
                 } else if (mode == MW_GL_SPHERE_MAP && component < 2U) {
                     tc[component] = sphere[component];
                 } else if (mode == MW_GL_NORMAL_MAP && component < 3U) {
-                    tc[component] = unit_normal[component];
+                    /* NORMAL_MAP is the transformed normal, unit length only
+                     * when GL_NORMALIZE is enabled; REFLECTION_MAP always
+                     * uses the unit normal. */
+                    tc[component] = s->normalize_enabled ? unit_normal[component] :
+                                                           normal_eye[component];
                 } else if (mode == MW_GL_REFLECTION_MAP && component < 3U) {
                     tc[component] = reflect[component];
                 }
@@ -6886,6 +6987,7 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     }
 
     if (!g_rix_cpu_frame && style == 0U && minigl_rix_backend_available(&g_rix) &&
+        !ext_sampler_requested() &&
         (g_state.gl13_flags == 0U ||
          minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
         /* Same refusal reporting as rix_draw: GLQuake's immediate-mode
@@ -6917,6 +7019,8 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     /* Fallback to software rasterizer */
     uint32_t base_reason = (style != 0U) ? ZZ9K_MGL_FALLBACK_POLYGON_MODE
                                          : minigl_rix_backend_eval_fallback(&g_rix);
+    if (style == 0U && base_reason == ZZ9K_MGL_FALLBACK_NONE && ext_sampler_requested())
+        base_reason = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     uint32_t reason = rix_fallback_reason(base_reason);
     draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, reason);
     minigl_profile_geom_add_total_cycles(c_geom_start);

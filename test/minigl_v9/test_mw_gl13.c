@@ -1612,6 +1612,352 @@ static void test_separate_specular(void)
     printf("PASS: test_separate_specular\n");
 }
 
+/* ARB_texture_env_crossbar: a GL_COMBINE stage that reads the GL_TEXTUREn of a
+ * unit with no usable texture is skipped and passes the previous colour on.
+ * Only the arguments the function reads count, the alpha arguments do not
+ * when DOT3_RGBA writes the alpha, and a texture whose own stage is skipped
+ * stays available to the other stages. */
+static void test_crossbar_unusable_unit(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    combine cb, first;
+    int alpha;
+
+    assert(c != NULL);
+    scene_begin(&p);
+    pk_solid(&p, 1, 255, 0, 0, 255);
+    pk_solid(&p, 2, 0, 0, 255, 255);
+    combine_init(&cb);
+    cb.rgb = cb.alpha = MW_GL_REPLACE;
+    cb.src_rgb[0] = MW_GL_TEXTURE0 + 2U; /* unit 2 is disabled */
+    cb.src_alpha[0] = MW_GL_PREVIOUS;
+    stage_two(&p, 1, 2, &cb);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 255, 0, 0, 2, "stage reading a disabled unit is skipped");
+
+    /* REPLACE reads argument 0 only; the others may name any unit. */
+    scene_begin(&p);
+    pk_solid(&p, 1, 255, 0, 0, 255);
+    pk_solid(&p, 2, 0, 0, 255, 255);
+    combine_init(&cb);
+    cb.rgb = cb.alpha = MW_GL_REPLACE;
+    cb.src_rgb[0] = MW_GL_CONSTANT;
+    cb.src_rgb[1] = cb.src_rgb[2] = MW_GL_TEXTURE0 + 2U;
+    cb.src_alpha[0] = MW_GL_PREVIOUS;
+    cb.src_alpha[1] = cb.src_alpha[2] = MW_GL_TEXTURE0 + 3U;
+    stage_two(&p, 1, 2, &cb);
+    pk_env_color(&p, 1, 0.0f, 1.0f, 0.0f, 1.0f);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 0, 255, 0, 2, "unread arguments do not skip");
+
+    /* DOT3_RGBA ignores the alpha arguments; DOT3_RGB reads them. */
+    for (alpha = 0; alpha < 2; ++alpha) {
+        scene_begin(&p);
+        pk_solid(&p, 1, 255, 128, 128, 255);
+        pk_solid(&p, 2, 255, 255, 255, 255);
+        combine_init(&cb);
+        cb.rgb = alpha ? MW_GL_DOT3_RGBA : MW_GL_DOT3_RGB;
+        cb.alpha = MW_GL_REPLACE;
+        cb.src_rgb[0] = MW_GL_PREVIOUS;
+        cb.src_rgb[1] = MW_GL_CONSTANT;
+        cb.src_alpha[0] = MW_GL_TEXTURE0 + 2U;
+        stage_two(&p, 1, 2, &cb);
+        pk_env_color(&p, 1, 0.75f, 0.5f, 0.5f, 1.0f);
+        draw_const(&p);
+        run(c, &p, out);
+        if (alpha) {
+            expect_px(out, 3, 3, 128, 128, 128, 2, "DOT3_RGBA ignores alpha arguments");
+            assert(abs(out[(3U * SIZE + 3U) * 4U + 3U] - 128) <= 2);
+        } else {
+            expect_px(out, 3, 3, 255, 128, 128, 2, "DOT3_RGB reads alpha arguments");
+        }
+    }
+
+    /* Unit 0 is skipped, its texture still reaches unit 1 by enumerant. */
+    scene_begin(&p);
+    pk_solid(&p, 1, 0, 0, 255, 255);
+    pk_solid(&p, 2, 255, 0, 0, 255);
+    combine_init(&first);
+    first.rgb = first.alpha = MW_GL_REPLACE;
+    first.src_rgb[0] = MW_GL_TEXTURE0 + 3U;
+    first.src_alpha[0] = MW_GL_PREVIOUS;
+    pk_stage(&p, 0, 1, 1, MW_GL_COMBINE);
+    pk_combine(&p, 0, &first);
+    combine_init(&cb);
+    cb.rgb = cb.alpha = MW_GL_REPLACE;
+    cb.src_rgb[0] = MW_GL_TEXTURE0;
+    cb.src_alpha[0] = MW_GL_TEXTURE0;
+    pk_stage(&p, 1, 2, 1, MW_GL_COMBINE);
+    pk_combine(&p, 1, &cb);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 0, 0, 255, 2, "skipped stage keeps its texture available");
+    mw_host_destroy(c);
+    printf("PASS: test_crossbar_unusable_unit\n");
+}
+
+/* NORMAL_MAP generates the transformed normal, unit length only with
+ * GL_NORMALIZE; REFLECTION_MAP always starts from the unit normal. */
+static void test_normal_map_scaling(void)
+{
+    static const uint8_t two[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+    static const float normal[3] = { 0.3f, 0.0f, 0.4f };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    utc u[6];
+    uint8_t out[SIZE * SIZE * 4], reflect_off[SIZE * SIZE * 4];
+    uint32_t w[41];
+    int normalize, reflection;
+
+    assert(c != NULL);
+    for (reflection = 0; reflection < 2; ++reflection) {
+        for (normalize = 0; normalize < 2; ++normalize) {
+            scene_begin(&p);
+            pk_image(&p, 70, 0, 2, 1, two);
+            pk_nearest(&p, 70);
+            pk_stage(&p, 0, 70, 1, MW_GL_REPLACE);
+            w[0] = (uint32_t)normalize;
+            pk_state(&p, MW_NORMALIZE, 1, w);
+            memset(w, 0, sizeof(w));
+            w[1] = w[2] = 1;
+            w[5] = w[6] = reflection ? MW_GL_REFLECTION_MAP : MW_GL_NORMAL_MAP;
+            w[7] = w[8] = MW_GL_EYE_LINEAR;
+            pk_state(&p, MW_TEXGEN_UNIT, 41, w);
+            tc_all(u, 0.0f, 0.0f);
+            u[0].fmt = 0;
+            pk_quad(&p, u, -0.5f, normal);
+            run(c, &p, out);
+            if (!reflection) {
+                if (normalize)
+                    expect_px(out, 3, 3, 0, 0, 255, 2, "NORMAL_MAP with GL_NORMALIZE");
+                else
+                    expect_px(out, 3, 3, 255, 0, 0, 2, "NORMAL_MAP without GL_NORMALIZE");
+            } else if (!normalize) {
+                memcpy(reflect_off, out, sizeof(out));
+            } else {
+                assert(memcmp(reflect_off, out, sizeof(out)) == 0);
+            }
+        }
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_normal_map_scaling\n");
+}
+
+/* A level of one colour for a cube face. */
+static void pk_cube_level(pk *p, uint32_t name, uint32_t face, uint32_t level, uint32_t size,
+                          const uint8_t rgb[3])
+{
+    static uint8_t texels[4 * 4 * 4];
+    uint32_t i, bytes = size * size * 4U;
+    uint8_t *q;
+
+    assert(bytes <= sizeof(texels));
+    for (i = 0; i < size * size; ++i) {
+        texels[i * 4U] = rgb[0];
+        texels[i * 4U + 1U] = rgb[1];
+        texels[i * 4U + 2U] = rgb[2];
+        texels[i * 4U + 3U] = 255;
+    }
+    q = pk_begin(p, MW_TEXTURE_CUBE_IMAGE_RAW, 60 + bytes);
+    mw_put_be32(q, name);
+    mw_put_be32(q + 4, face);
+    image_words(q + 8, level, size, size, 0x1908, 0x1401, bytes);
+    mw_put_be32(q + 12, 0x1908);
+    memcpy(q + 60, texels, bytes);
+}
+
+static void generate_params(pk *p, uint32_t name)
+{
+    pk_param(p, name, MW_GL_TEXTURE_BASE_LEVEL, 1);
+    pk_param(p, name, 0x8191, 1); /* GL_GENERATE_MIPMAP */
+}
+
+/* GL_GENERATE_MIPMAP builds the chain from the configured base level: level 1
+ * here, so level 2 comes from the level 1 image and not from level 0.  The
+ * minimum LOD of one selects the level above the base.  The parameters come
+ * before or after the images. */
+static void test_generated_mips_from_base(void)
+{
+    static const float dir[6][3] = {
+        { 1.0f, 0.2f, 0.1f }, { -1.0f, 0.1f, 0.3f }, { 0.1f, 1.0f, 0.2f },
+        { 0.2f, -1.0f, 0.1f }, { 0.1f, 0.2f, 1.0f }, { -0.1f, 0.2f, -1.0f }
+    };
+    static const uint8_t rgb[6][3] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 },
+        { 255, 255, 0 }, { 255, 0, 255 }, { 0, 255, 255 }
+    };
+    static const uint8_t gray[3] = { 100, 100, 100 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    utc u[6];
+    uint8_t out[SIZE * SIZE * 4];
+    int order, f;
+
+    assert(c != NULL);
+    for (order = 0; order < 2; ++order) {
+        uint32_t name = 80U + (uint32_t)order;
+
+        scene_begin(&p);
+        if (order == 0)
+            generate_params(&p, name);
+        pk_fill(&p, name, 0, 8, 8, 255, 0, 0, 255);
+        pk_fill(&p, name, 1, 4, 4, 0, 255, 0, 255);
+        pk_param(&p, name, 0x2801, 0x2700); /* NEAREST_MIPMAP_NEAREST */
+        pk_param(&p, name, 0x2800, 0x2600);
+        if (order == 1)
+            generate_params(&p, name);
+        pk_param(&p, name, MW_GL_TEXTURE_MIN_LOD, F(1.0f));
+        pk_stage(&p, 0, name, 1, MW_GL_REPLACE);
+        draw_const(&p);
+        run(c, &p, out);
+        expect_px(out, 3, 3, 0, 255, 0, 2, order ? "2D chain, parameters last" :
+                                                    "2D chain, parameters first");
+    }
+
+    for (order = 0; order < 2; ++order) {
+        uint32_t name = 90U + (uint32_t)order;
+
+        scene_begin(&p);
+        if (order == 0) {
+            generate_params(&p, name);
+            pk_param(&p, name, 0x2801, 0x2700);
+            pk_param(&p, name, 0x2800, 0x2600);
+            pk_param(&p, name, MW_GL_TEXTURE_MIN_LOD, F(1.0f));
+        }
+        for (f = 0; f < 6; ++f) {
+            pk_cube_level(&p, name, (uint32_t)f, 0, 4, gray);
+            pk_cube_level(&p, name, (uint32_t)f, 1, 2, rgb[f]);
+        }
+        if (order == 1) {
+            pk_param(&p, name, 0x2801, 0x2700);
+            pk_param(&p, name, 0x2800, 0x2600);
+            pk_param(&p, name, MW_GL_TEXTURE_MIN_LOD, F(1.0f));
+            generate_params(&p, name);
+        }
+        pk_stage(&p, 0, name, 2, MW_GL_REPLACE);
+        run(c, &p, out);
+        for (f = 0; f < 6; ++f) {
+            scene_begin(&p);
+            tc_all(u, 0.0f, 0.0f);
+            utc_const(&u[0], 2, dir[f][0], dir[f][1], dir[f][2], 1.0f);
+            pk_quad(&p, u, 0.0f, normal_z);
+            run(c, &p, out);
+            expect_px(out, 3, 3, rgb[f][0], rgb[f][1], rgb[f][2], 2,
+                      order ? "cube chain, parameters last" : "cube chain, parameters first");
+        }
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_generated_mips_from_base\n");
+}
+
+/* The default texture takes part in the extended path, and a unit whose
+ * requested sampler cannot be honoured is not sampled at level 0 instead. */
+static void test_default_texture_and_rejected_sampler(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    combine cb;
+
+    assert(c != NULL);
+    scene_begin(&p);
+    pk_solid(&p, 0, 50, 100, 200, 255);
+    combine_init(&cb);
+    cb.rgb = cb.alpha = MW_GL_REPLACE;
+    cb.src_rgb[0] = cb.src_alpha[0] = 0x1702; /* GL_TEXTURE */
+    pk_stage(&p, 0, 0, 1, MW_GL_COMBINE);
+    pk_combine(&p, 0, &cb);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 50, 100, 200, 2, "default texture in the extended path");
+
+    /* The base level is not defined. */
+    scene_begin(&p);
+    pk_fill(&p, 95, 0, 4, 4, 255, 0, 0, 255);
+    pk_nearest(&p, 95);
+    pk_param(&p, 95, MW_GL_TEXTURE_BASE_LEVEL, 1);
+    pk_stage(&p, 0, 95, 1, MW_GL_REPLACE);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 255, 255, 255, 2, "undefined base level is not level 0");
+
+    /* The base level lies past the maximum level. */
+    scene_begin(&p);
+    pk_fill(&p, 96, 0, 4, 4, 255, 0, 0, 255);
+    pk_fill(&p, 96, 2, 1, 1, 255, 0, 0, 255);
+    pk_nearest(&p, 96);
+    pk_param(&p, 96, MW_GL_TEXTURE_BASE_LEVEL, 2);
+    pk_param(&p, 96, MW_GL_TEXTURE_MAX_LEVEL, 1);
+    pk_stage(&p, 0, 96, 1, MW_GL_REPLACE);
+    draw_const(&p);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 255, 255, 255, 2, "base level above the maximum level");
+    mw_host_destroy(c);
+    printf("PASS: test_default_texture_and_rejected_sampler\n");
+}
+
+/* Flat shading takes the provoking vertex's specular colour of the face that
+ * is drawn: the back face of a two-sided lit polygon has none here. */
+static void test_flat_specular_facing(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    uint32_t w[26];
+    utc u[6];
+    int back;
+
+    assert(c != NULL);
+    for (back = 0; back < 2; ++back) {
+        scene_begin(&p);
+        pk_solid(&p, 50, 0, 0, 0, 255);
+        pk_stage(&p, 0, 50, 1, MW_GL_MODULATE);
+        w[0] = 0x1d00U; /* GL_FLAT */
+        pk_state(&p, MW_SHADE_MODEL, 1, w);
+        w[0] = back ? 0x0900U : 0x0901U; /* GL_CW, GL_CCW */
+        pk_state(&p, MW_FRONT_FACE, 1, w);
+        w[0] = 1;
+        pk_state(&p, MW_LIGHTING, 1, w);
+        memset(w, 0, sizeof(w));
+        w[0] = 0; w[1] = 1;
+        w[5] = F(1.0f);
+        w[9] = F(1.0f);
+        w[10] = w[11] = w[12] = w[13] = F(1.0f);
+        w[16] = F(1.0f);
+        w[20] = F(-1.0f);
+        w[22] = F(180.0f);
+        w[23] = F(1.0f);
+        pk_state(&p, MW_LIGHT, 26, w);
+        memset(w, 0, sizeof(w));
+        w[0] = 0;
+        w[4] = F(1.0f);
+        w[8] = F(1.0f);
+        w[9] = w[10] = w[11] = w[12] = F(1.0f);
+        w[16] = F(1.0f);
+        w[17] = F(8.0f);
+        pk_state(&p, MW_MATERIAL, 18, w);
+        memset(w, 0, sizeof(w));
+        w[3] = F(1.0f);
+        w[5] = 1; /* two-sided */
+        pk_state(&p, MW_LIGHT_MODEL, 6, w);
+        w[0] = MW_GL_SEPARATE_SPECULAR_COLOR;
+        pk_state(&p, MW_LIGHT_MODEL_COLOR_CONTROL, 1, w);
+        tc_all(u, 0.5f, 0.5f);
+        pk_quad(&p, u, 0.0f, normal_z);
+        run(c, &p, out);
+        if (back)
+            expect_px(out, 3, 3, 0, 0, 0, 2, "flat back face has no specular");
+        else
+            expect_px(out, 3, 3, 255, 255, 255, 4, "flat front face has specular");
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_flat_specular_facing\n");
+}
+
 /* Without the new words a draw is identical to the same draw made with them
  * left at their defaults. */
 static void test_defaults_unchanged(void)
@@ -1673,6 +2019,11 @@ int main(void)
     test_anisotropy();
     test_separate_specular();
     test_defaults_unchanged();
+    test_crossbar_unusable_unit();
+    test_normal_map_scaling();
+    test_generated_mips_from_base();
+    test_default_texture_and_rejected_sampler();
+    test_flat_specular_facing();
     printf("ALL GL 1.3 texturing tests PASSED!\n");
     return 0;
 }

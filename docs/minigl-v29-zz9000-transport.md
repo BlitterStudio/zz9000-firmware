@@ -653,6 +653,29 @@ limit, and picks the level from `rho_max` divided by the sample count.
 Mirrored repeat mirrors the coordinate and then clamps the texel index to the
 edge. Lines and points use a one texel footprint.
 
+A `GL_COMBINE` stage that reads `GL_TEXTUREn` of a unit with no usable texture
+(disabled, or its texture is not complete) is skipped and passes the previous
+colour on. Only the arguments the combine functions read count, and the alpha
+arguments do not when `DOT3_RGBA` writes the alpha. The texture of a skipped
+stage stays readable by the other stages. `GL_NORMAL_MAP` generates the
+transformed normal, normalised only while `GL_NORMALIZE` is enabled;
+`GL_REFLECTION_MAP` always starts from the unit normal. Flat shading takes the
+specular colour of the provoking vertex for the face that is drawn.
+
+With `GL_GENERATE_MIPMAP`, a write to the base level (an image, sub-image or
+copy) regenerates the levels above it, and so does a change of the flag, the
+base level or the max level. The chain runs from the base level to the smaller
+of the max level and the 1x1 level; levels below the base keep their data and
+levels past the chain are freed. Each face of a cube map is regenerated from the
+name's base level. With the default base level and max level the chain is the
+same as before.
+
+A unit that asks for a cube target or a sampler state the classic path lacks
+(mirrored repeat, clamp to border, a base or max level, LOD limits,
+anisotropy) and cannot be honoured, for example because the base level is not
+defined, renders untextured. It never samples level 0 instead, and the draw
+stays on the CPU. The default texture (name 0) is sampled like any other.
+
 The [MiniGL module documentation](minigl-module.md#gl-13-texturing) lists
 which `GL_COMBINE` draws RasterIX can run in one pass.
 

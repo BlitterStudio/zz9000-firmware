@@ -2179,7 +2179,7 @@ static int mw_upload_generated_mips(mw_ctx *c, mw_texture *t)
     (void)c;
     if (!t)
         return 0;
-    for (lvl = 1; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
+    for (lvl = t->generate_mipmap ? mw_texmgr_base_level(t) + 1U : 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
         if (t->pixels[lvl] && t->widths[lvl] && t->heights[lvl] &&
             !mw_raster_upload_level(t, lvl)) {
             t->stale = 1U;
@@ -2196,7 +2196,7 @@ static int mw_upload_mip_rects(mw_texture *t, const mw_mip_update *update)
 {
     uint32_t lvl;
 
-    for (lvl = 1U; lvl <= update->levels; ++lvl) {
+    for (lvl = update->first; lvl <= update->levels; ++lvl) {
         const mw_mip_rect *rect = &update->rect[lvl];
 
         if (!minigl_raster_subimage_level(t->id, mw_raster_face(t), (uint16_t)lvl, rect->x, rect->y,
@@ -2783,12 +2783,13 @@ target_allocation_failed:
         }
 
         t = mw_texmgr_find_face(&c->texmgr, name, face);
-        /* With GL_GENERATE_MIPMAP a level 0 image replaces the whole chain:
+        /* With GL_GENERATE_MIPMAP a base level image replaces the whole chain:
          * drop the rasterizer's deeper levels, then push the regenerated
          * ones, as the subimage handler does. Other uploads leave the
          * remaining levels alone, as GL specifies. */
-        if (t && level == 0 && t->generate_mipmap)
-            minigl_raster_drop_mip_levels_face(name, cube ? face : MINIGL_RASTER_FACE_2D, 0U);
+        if (t && mw_texmgr_generates(t, level))
+            minigl_raster_drop_mip_levels_face(name, cube ? face : MINIGL_RASTER_FACE_2D,
+                                               (uint16_t)level);
         if (!t || !t->pixels[level] || !mw_raster_upload_level(t, level)) {
             if (t)
                 t->stale = 1U;
@@ -2797,7 +2798,7 @@ target_allocation_failed:
         }
         if (t->target == MW_TEXTURE_TARGET_CUBE)
             mw_raster_sampler(t);
-        if (level == 0 && t->generate_mipmap && !mw_upload_generated_mips(c, t)) {
+        if (mw_texmgr_generates(t, level) && !mw_upload_generated_mips(c, t)) {
             mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
             goto command_complete;
         }
@@ -2870,6 +2871,15 @@ target_allocation_failed:
             for (face = 0U; face < MW_CUBE_FACES; ++face) {
                 mw_texture *ft = face ? mw_texmgr_find_face(&c->texmgr, name, face) : t;
 
+                /* Generation switched on, or a new base or maximum level,
+                 * rebuilds the chain from the base level: the rasterizer's
+                 * levels above it are replaced. */
+                if (ft && ft->generate_mipmap &&
+                    (pname == 0x8191U || pname == 0x813cU || pname == 0x813dU) &&
+                    ft->pixels[mw_texmgr_base_level(ft)])
+                    minigl_raster_drop_mip_levels_face(
+                        name, ft->target == MW_TEXTURE_TARGET_CUBE ? face : MINIGL_RASTER_FACE_2D,
+                        (uint16_t)mw_texmgr_base_level(ft));
                 if (ft && !mw_upload_generated_mips(c, ft)) {
                     mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                     goto command_complete;
@@ -2983,7 +2993,7 @@ target_allocation_failed:
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
-        if (level == 0 && t->generate_mipmap &&
+        if (mw_texmgr_generates(t, level) &&
             (!mw_texmgr_generate_mips(&c->texmgr, t) ||
              !mw_upload_generated_mips(c, t))) {
             mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);

@@ -30,7 +30,7 @@ typedef struct mw_texture {
     uint16_t wrap_s;
     uint16_t wrap_t;
     uint8_t  generate_mipmap;
-    uint8_t  stale; /* 1: levels from 1 up are not known to be the regeneration of level 0 held by the rasterizer */
+    uint8_t  stale; /* 1: levels above the base are not known to be the regeneration of the base level held by the rasterizer */
     uint8_t  valid;
     uint8_t  max_level;
     /* GL 1.3 targets and sampler state.  A cube map is six entries with the
@@ -77,13 +77,13 @@ typedef struct mw_texture_manager {
     uint32_t arena_bytes;
 } mw_texture_manager;
 
-/* What a level 0 sub-image left for the rasterizer to refresh.
- * MW_MIP_UPLOAD_ALL: every level from 1 up may differ from the rasterizer's
- * copy (full regeneration, explicit mips, or no generated chain); the caller
- * uploads each of them whole.
- * MW_MIP_UPLOAD_RECT: the chain was already the regeneration of level 0 and
- * only the rectangles in rect[1 .. levels] changed; no other level or texel
- * differs. The rectangles are never empty and reach the last level. */
+/* What a base level sub-image left for the rasterizer to refresh.
+ * MW_MIP_UPLOAD_ALL: every level above the base may differ from the
+ * rasterizer's copy (full regeneration, explicit mips, or no generated
+ * chain); the caller uploads each of them whole.
+ * MW_MIP_UPLOAD_RECT: the chain was already the regeneration of the base level
+ * and only the rectangles in rect[first .. levels] changed; no other level or
+ * texel differs. The rectangles are never empty and reach the last level. */
 #define MW_MIP_UPLOAD_ALL  0U
 #define MW_MIP_UPLOAD_RECT 1U
 
@@ -93,7 +93,8 @@ typedef struct mw_mip_rect {
 
 typedef struct mw_mip_update {
     uint8_t mode;
-    uint8_t levels;
+    uint8_t levels; /* last level of rect[] */
+    uint8_t first;  /* first level of rect[]: the base level plus one */
     mw_mip_rect rect[MW_MAX_MIP_LEVELS];
 } mw_mip_update;
 
@@ -133,6 +134,11 @@ int mw_texmgr_cube_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_
                            mw_mip_update *update);
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue);
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t);
+/* The level GL_GENERATE_MIPMAP builds from (GL_TEXTURE_BASE_LEVEL clamped to
+ * the levels held) and whether an image written to `level` regenerates the
+ * chain. */
+uint32_t mw_texmgr_base_level(const mw_texture *t);
+int mw_texmgr_generates(const mw_texture *t, uint32_t level);
 
 #ifdef __cplusplus
 }
