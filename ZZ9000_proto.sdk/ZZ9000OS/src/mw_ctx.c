@@ -1737,7 +1737,17 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     rstate.tex_env_color[1] = mw_color_from_floats(s->stages[1].env_color[0], s->stages[1].env_color[1],
                                                   s->stages[1].env_color[2], s->stages[1].env_color[3]);
     rstate.gl13_flags = mw_gl13_flags(s);
-    if (rstate.gl13_flags == ZZ9K_MGL_GL13_COMBINE)
+    /* Unit 0 and 1 bias, limited as the CPU renderer limits it (ext_unit_setup).
+     * A bias alone leaves the mapping of the combiner valid. */
+    for (unit = 0U; unit < 2U; ++unit) {
+        float bias = s->stages[unit].lod_bias;
+
+        if (!s->stages[unit].enabled)
+            continue;
+        rstate.lod_bias[unit] = bias > MW_GL13_MAX_LOD_BIAS ? MW_GL13_MAX_LOD_BIAS :
+                                bias < -MW_GL13_MAX_LOD_BIAS ? -MW_GL13_MAX_LOD_BIAS : bias;
+    }
+    if ((rstate.gl13_flags & ~ZZ9K_MGL_GL13_LOD_BIAS) == ZZ9K_MGL_GL13_COMBINE)
         minigl_rix_backend_map_combine(&rstate, &s->stages[0]);
     rstate.fog_mode = (uint16_t)s->fog_mode;
     rstate.fog_density = s->fog_density;

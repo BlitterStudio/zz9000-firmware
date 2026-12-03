@@ -84,6 +84,8 @@ static uint32_t s_tex_env_words[2];
 static int s_capture_texture_words;
 static unsigned s_texture_word_count;
 static uint32_t s_texture_words[8];
+static unsigned s_lod_word_count;
+static uint32_t s_lod_words[8];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -158,6 +160,10 @@ static void mock_render_packet(struct mock_platform *p)
                 assert(s_texture_word_count <
                        sizeof(s_texture_words) / sizeof(s_texture_words[0]));
                 s_texture_words[s_texture_word_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE_LOD) &&
+                       s_capture_texture_words) {
+                assert(s_lod_word_count < sizeof(s_lod_words) / sizeof(s_lod_words[0]));
+                s_lod_words[s_lod_word_count++] = p->packet[index + 1U];
             } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
                 assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
                 s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
@@ -2351,6 +2357,8 @@ struct wrap_result {
     uint32_t reason;
     unsigned words;
     uint32_t word[2];
+    unsigned lods;
+    uint32_t lod[2];
 };
 
 /* The same triangle as one packed draw (xyz and S/T per vertex, constant
@@ -2402,6 +2410,7 @@ static struct wrap_result wrap_run(mw_ctx *c)
 
     minigl_raster_reset_frame_counters();
     s_texture_word_count = 0U;
+    s_lod_word_count = 0U;
     s_mock.submissions = 0U;
     s_capture_texture_words = 1;
     if (s_wrap_packed)
@@ -2416,6 +2425,9 @@ static struct wrap_result wrap_run(mw_ctx *c)
     result.words = s_texture_word_count;
     result.word[0] = s_texture_words[0];
     result.word[1] = s_texture_words[1];
+    result.lods = s_lod_word_count;
+    result.lod[0] = s_lod_words[0];
+    result.lod[1] = s_lod_words[1];
     assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
     return result;
 }
@@ -2798,6 +2810,502 @@ static void test_rasterix_wrap_packed_draw(void)
     printf("PASS: test_rasterix_wrap_packed_draw\n");
 }
 
+/* ---- Level clamps and LOD bias on RasterIX (CSR TEXTURE bit 1) ----
+ *
+ * The wire path again: GL texture parameters and the unit bias arrive as
+ * wire commands, and render-config register 19 is read back from the packet
+ * the driver commits.  The texture is 16x16 with levels 0 to 4, each a solid
+ * colour of its own.  A draw RasterIX refuses lands on the CPU renderer. */
+
+#define LOD_NEAREST 0x2600U
+#define LOD_NEAREST_MIPMAP_NEAREST 0x2700U
+#define LOD_ALL 0x1fU /* levels 0 to 4 */
+
+static void lod_wire_level(mw_ctx *c, uint32_t name, unsigned level)
+{
+    uint8_t texels[16 * 16 * 4];
+    unsigned size = 16U >> level, i;
+
+    for (i = 0U; i < size * size; ++i) {
+        texels[i * 4U] = (level & 1U) ? 255U : 0U;
+        texels[i * 4U + 1U] = (level & 2U) ? 255U : 0U;
+        texels[i * 4U + 2U] = (level & 4U) ? 255U : 0U;
+        texels[i * 4U + 3U] = 136U;
+    }
+    wire_image(c, name, level, 0x1908, size, size, 0x1908, texels, size * size * 4U);
+}
+
+/* The levels in `mask` (bit k is level k), in ascending order. */
+static void lod_wire_levels(mw_ctx *c, uint32_t name, unsigned mask)
+{
+    unsigned level;
+
+    for (level = 0U; level < 5U; ++level)
+        if ((mask & (1U << level)) != 0U)
+            lod_wire_level(c, name, level);
+}
+
+static void lod_wire_filters(mw_ctx *c, uint32_t name, uint32_t min_filter, uint32_t mag_filter)
+{
+    wire_param(c, name, 0x2801, min_filter);
+    wire_param(c, name, 0x2800, mag_filter);
+}
+
+static void lod_wire_bias(mw_ctx *c, uint32_t unit, float bias)
+{
+    uint8_t payload[16];
+
+    mw_put_be32(payload, MW_TEXTURE_LOD_BIAS);
+    mw_put_be32(payload + 4, 2U);
+    mw_put_be32(payload + 8, unit);
+    mw_put_bef(payload + 12, bias);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+struct lod_wire_case {
+    const char *name;
+    uint32_t min_filter, mag_filter;
+    unsigned levels;
+    uint32_t base_level, max_level;
+    float min_lod, max_lod, bias;
+    uint32_t word;    /* register 19 */
+};
+
+static void lod_expect(const struct wrap_result *r, const char *what, uint32_t texture_word,
+                       uint32_t lod_word)
+{
+    wrap_expect_hardware(r, what);
+    if (r->lods != 1U || r->lod[0] != lod_word || r->word[0] != texture_word) {
+        fprintf(stderr, "FAIL %s: texture word %08x (expected %08x), %u register 19 writes, "
+                "word %08x (expected %08x)\n", what, (unsigned)r->word[0],
+                (unsigned)texture_word, r->lods, (unsigned)r->lod[0], (unsigned)lod_word);
+        assert(0);
+    }
+}
+
+static void lod_expect_cpu(const struct wrap_result *r, const char *what, uint32_t reason)
+{
+    if (r->hardware != 0U || r->software != 1U || r->words != 0U || r->lods != 0U ||
+        r->reason != reason) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u (expected %u) texture words=%u "
+                "register 19 writes=%u\n", what, r->hardware, r->software, (unsigned)r->reason,
+                (unsigned)reason, r->words, r->lods);
+        assert(0);
+    }
+}
+
+static void test_rasterix_lod_register_words(void)
+{
+    const uint32_t nearest = LOD_NEAREST, mip = LOD_NEAREST_MIPMAP_NEAREST;
+    const struct lod_wire_case cases[] = {
+        { "default flat", nearest, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x0U },
+        { "default mip", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x0U },
+        { "base 2 flat", nearest, nearest, LOD_ALL, 2U, 1000U, -1000.0f, 1000.0f, 0.0f,
+          0x80008022U },
+        { "base 3 flat, levels 1 and 2 never defined", nearest, nearest, 0x19U, 3U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 0x80008033U },
+        { "base 1 mip", mip, nearest, LOD_ALL, 1U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x80008041U },
+        { "base 2 mip, level 1 never defined", mip, nearest, 0x1dU, 2U, 1000U, -1000.0f,
+          1000.0f, 0.0f, 0x80008042U },
+        { "max level 2 mip", mip, nearest, LOD_ALL, 0U, 2U, -1000.0f, 1000.0f, 0.0f,
+          0x80008020U },
+        { "max level 2 mip, levels 3 and 4 never defined", mip, nearest, 0x07U, 0U, 2U,
+          -1000.0f, 1000.0f, 0.0f, 0x80008020U },
+        { "min lod 0.6 max lod 2.4", mip, nearest, LOD_ALL, 0U, 1000U, 0.6f, 2.4f, 0.0f,
+          0x80008021U },
+        { "min lod 1.5", mip, nearest, LOD_ALL, 0U, 1000U, 1.5f, 1000.0f, 0.0f, 0x80008042U },
+        { "max lod 1.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1.5f, 0.0f, 0x80008020U },
+        { "max lod 0.2", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 0.2f, 0.0f, 0x80008000U },
+        { "min lod above max lod", mip, nearest, LOD_ALL, 0U, 1000U, 3.0f, 1.0f, 0.0f,
+          0x80008040U },
+        { "negative lods", mip, nearest, LOD_ALL, 0U, 1000U, -2.0f, -0.7f, 0.0f, 0x80008000U },
+        { "flat ignores lod range", nearest, nearest, LOD_ALL, 0U, 1000U, 2.0f, 3.0f, 0.0f,
+          0x0U },
+        { "flat ignores bias", nearest, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 3.0f,
+          0x0U },
+        { "bias +0.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.5f, 0x8000b540U },
+        { "bias -0.25", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -0.25f,
+          0x803fd740U },
+        { "bias -1.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -1.5f, 0x803eb540U },
+        { "bias +0.999 carries", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.999f,
+          0x80018040U },
+        /* The CPU renderer limits the bias to the range it reports (8). */
+        { "bias +8", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 8.0f, 0x80088040U },
+        { "bias +12 limited", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 12.0f,
+          0x80088040U },
+        { "bias -12 limited", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -12.0f,
+          0x80388040U },
+        { "base 1, lod range and bias", mip, nearest, LOD_ALL, 1U, 1000U, 0.0f, 2.0f, 1.0f,
+          0x80018031U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        const struct lod_wire_case *test = &cases[index];
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+        int mipmapped = test->min_filter == mip;
+
+        lod_wire_levels(c, 1, test->levels);
+        lod_wire_filters(c, 1, test->min_filter, test->mag_filter);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, test->base_level);
+        wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, test->max_level);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, test->min_lod);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, test->max_lod);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        lod_wire_bias(c, 0U, test->bias);
+        r = wrap_run(c);
+        lod_expect(&r, test->name, 0x44U | (mipmapped ? 0x800U : 0U), test->word);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_register_words\n");
+}
+
+/* Parameter changes between draws reach the next draw, and a later change
+ * does not alter a draw that was already recorded. */
+static void test_rasterix_lod_follows_parameter_changes(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    lod_expect(&r, "default", 0x44U, 0x0U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 2", 0x44U, 0x80008022U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 3", 0x44U, 0x80008033U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 0U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 0 again", 0x44U, 0x0U);
+    wrap_close(c);
+
+    /* Record a draw with base 2, then change what the next draw would use
+     * before the card is fed. */
+    c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+    minigl_raster_reset_frame_counters();
+    s_lod_word_count = 0U;
+    s_texture_word_count = 0U;
+    s_capture_texture_words = 1;
+    wrap_draw(c);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    lod_wire_bias(c, 0U, 2.0f);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+    assert(s_lod_word_count == 1U && s_lod_words[0] == 0x80008022U);
+    assert(s_texture_word_count == 1U && s_texture_words[0] == 0x44U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_lod_follows_parameter_changes\n");
+}
+
+/* Without the capability nothing about the routing changes: register 19 is
+ * never written, a texture with LOD controls or a unit with a bias is a CPU
+ * draw for the reason it always was, and a default texture is a card draw. */
+static void test_rasterix_lod_without_capability(void)
+{
+    static const uint32_t caps[] = { 0U, RIX_DRV_TEXTURE_CAP_WRAP };
+    unsigned cap_index, variant;
+
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (variant = 0U; variant < 7U; ++variant) {
+            mw_ctx *c = wrap_open(caps[cap_index]);
+            struct wrap_result r;
+
+            lod_wire_levels(c, 1, LOD_ALL);
+            lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "default");
+            assert(r.lods == 0U && r.word[0] == 0x844U);
+            switch (variant) {
+            case 0: wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U); break;
+            case 1: wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 2U); break;
+            case 2: wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 1.0f); break;
+            case 3: wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, 3.0f); break;
+            case 4: lod_wire_bias(c, 0U, 1.0f); break;
+            case 5: lod_wire_bias(c, 0U, -0.5f); break;
+            default:
+                lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+                wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+                break;
+            }
+            r = wrap_run(c);
+            lod_expect_cpu(&r, "lod without capability", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_lod_without_capability\n");
+}
+
+/* Anisotropy and cube maps stay on the CPU with the capability, alone or
+ * beside LOD controls; so does a base level that selects no image. */
+static void test_rasterix_lod_cpu_cases(void)
+{
+    static const uint8_t face[4] = { 255, 0, 0, 255 };
+    unsigned variant, face_index;
+
+    for (variant = 0U; variant < 7U; ++variant) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, variant == 6U ? 0x1cU : variant == 5U ? 0x03U : LOD_ALL);
+        lod_wire_filters(c, 1, variant == 4U || variant == 5U ? LOD_NEAREST :
+                         LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        if (variant != 6U) {
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "baseline");
+        }
+        switch (variant) {
+        case 0:
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+            break;
+        case 1:
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 4.0f);
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+            break;
+        case 2:
+            /* Base level above the max level: the CPU samples nothing. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+            wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 1U);
+            break;
+        case 3:
+            /* A base level the texture has no image for. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 7U);
+            break;
+        case 4:
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+            break;
+        case 5:
+            /* Level 2 was never defined. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            break;
+        default:
+            /* Level 0 was never defined: the texture has no stored size. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            break;
+        }
+        r = wrap_run(c);
+        if (variant == 6U)
+            assert(r.hardware == 0U && r.software == 1U && r.lods == 0U);
+        else
+            lod_expect_cpu(&r, "cpu case", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        for (face_index = 0U; face_index < 6U; ++face_index) {
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + sizeof(face));
+
+            mw_put_be32(s_wire + 24, 1U);
+            mw_put_be32(s_wire + 28, face_index);
+            mw_put_be32(s_wire + 32, 0U);
+            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 40, 1U);
+            mw_put_be32(s_wire + 44, 1U);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, sizeof(face));
+            memcpy(s_wire + 84, face, sizeof(face));
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        r = wrap_run(c);
+        lod_expect_cpu(&r, "cube", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_cpu_cases\n");
+}
+
+/* A mipmapped texture whose chain is not resident for the levels a draw
+ * samples is a CPU draw with the texture filter reason; levels outside the
+ * base to last range may be missing. */
+static void test_rasterix_lod_incomplete_chain(void)
+{
+    static const struct {
+        const char *name;
+        unsigned levels;
+        uint32_t base_level, max_level;
+        float bias;
+        int hardware;
+    } cases[] = {
+        { "default chain, level 3 missing", 0x17U, 0U, 1000U, 0.0f, 0 },
+        { "default chain, level 3 missing, bias", 0x17U, 0U, 1000U, 1.0f, 0 },
+        { "max level 2, level 3 missing", 0x17U, 0U, 2U, 0.0f, 1 },
+        { "base 2, level 3 missing", 0x17U, 2U, 1000U, 0.0f, 0 },
+        { "base 2 max level 2, levels 3 and 4 missing", 0x07U, 2U, 2U, 0.0f, 1 },
+        { "base 3, levels 1 and 2 missing", 0x19U, 3U, 1000U, 0.0f, 1 },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, cases[index].levels);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base_level);
+        wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, cases[index].max_level);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        lod_wire_bias(c, 0U, cases[index].bias);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            wrap_expect_hardware(&r, cases[index].name);
+            assert(r.lods == 1U);
+        } else {
+            lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_incomplete_chain\n");
+}
+
+/* GL_COMBINE on unit 0 takes a base level without mipmapping, as it takes
+ * every non-mipmapped texture; with mipmapping it stays on the CPU, for a
+ * default texture and for LOD controls alike. */
+static void test_rasterix_lod_combine(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t min_filter;
+        uint32_t base_level;
+        float min_lod;
+        float bias;
+        int hardware;
+        uint32_t word;
+    } cases[] = {
+        { "default flat", LOD_NEAREST, 0U, -1000.0f, 0.0f, 1, 0x0U },
+        { "base 2 flat", LOD_NEAREST, 2U, -1000.0f, 0.0f, 1, 0x80008022U },
+        { "base 2 flat with bias", LOD_NEAREST, 2U, -1000.0f, 1.0f, 1, 0x80008022U },
+        { "bias alone, flat", LOD_NEAREST, 0U, -1000.0f, 1.0f, 1, 0x0U },
+        { "min lod alone, flat", LOD_NEAREST, 0U, 1.0f, 0.0f, 1, 0x0U },
+        { "default mip", LOD_NEAREST_MIPMAP_NEAREST, 0U, -1000.0f, 0.0f, 0, 0x0U },
+        { "base 1 mip", LOD_NEAREST_MIPMAP_NEAREST, 1U, -1000.0f, 0.0f, 0, 0x0U },
+        { "bias mip", LOD_NEAREST_MIPMAP_NEAREST, 0U, -1000.0f, 1.0f, 0, 0x0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_filters(c, 1, cases[index].min_filter, LOD_NEAREST);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base_level);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, cases[index].min_lod);
+        wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+        wrap_combine_texture(c);
+        lod_wire_bias(c, 0U, cases[index].bias);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            lod_expect(&r, cases[index].name, 0x44U, cases[index].word);
+        } else {
+            lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_combine\n");
+}
+
+/* The second pass of the lightmap path samples unit 1's texture with unit 1's
+ * bias and that texture's LOD controls; the first pass keeps unit 0's. */
+static void test_rasterix_lod_lightmap_second_pass(void)
+{
+    static const struct {
+        const char *name;
+        float bias0, bias1;
+        uint32_t base1;
+        unsigned levels1;
+        int hardware;
+        uint32_t word0, word1;
+    } cases[] = {
+        { "biases on both units", -1.0f, 0.5f, 0U, LOD_ALL, 1, 0x803f8040U, 0x8000b540U },
+        { "bias on unit 1 only", 0.0f, 0.5f, 0U, LOD_ALL, 1, 0x0U, 0x8000b540U },
+        { "bias on unit 0 only", -0.25f, 0.0f, 0U, LOD_ALL, 1, 0x803fd740U, 0x0U },
+        { "base level on unit 1", 0.0f, 0.5f, 1U, LOD_ALL, 1, 0x0U, 0x8000b541U },
+        { "base level on unit 1, chain incomplete", 0.0f, 0.5f, 1U, 0x17U, 0, 0x0U, 0x0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_levels(c, 2, cases[index].levels1);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        lod_wire_filters(c, 2, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wire_param(c, 2, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base1);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        lod_wire_bias(c, 0U, cases[index].bias0);
+        lod_wire_bias(c, 1U, cases[index].bias1);
+        wrap_state(c, MW_DEPTH_TEST, 1);
+        wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+        wrap_state(c, MW_DEPTH_MASK, 1);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            if (r.hardware != 1U || r.software != 0U || r.words != 2U || r.lods != 2U ||
+                r.lod[0] != cases[index].word0 || r.lod[1] != cases[index].word1) {
+                fprintf(stderr, "FAIL %s: hw=%u sw=%u words=%u lods=%u %08x %08x\n",
+                        cases[index].name, r.hardware, r.software, r.words, r.lods,
+                        (unsigned)r.lod[0], (unsigned)r.lod[1]);
+                assert(0);
+            }
+        } else {
+            assert(r.hardware == 0U && r.software == 1U && r.lods == 0U);
+            assert(r.reason == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_lightmap_second_pass\n");
+}
+
+/* A packed draw takes the card with a bias or LOD controls, and the CPU
+ * without the capability, like the object draw does. */
+static void test_rasterix_lod_packed_draw(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_LOD, 0U };
+    unsigned cap_index;
+
+    s_wrap_packed = 1;
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        mw_ctx *c = wrap_open(caps[cap_index]);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, "packed default");
+        lod_wire_bias(c, 0U, 1.0f);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+        r = wrap_run(c);
+        if (caps[cap_index] != 0U)
+            lod_expect(&r, "packed bias and base", 0x844U, 0x80018041U);
+        else
+            lod_expect_cpu(&r, "packed without capability", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_lod_packed_draw\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -2837,6 +3345,14 @@ int main(void)
     test_rasterix_wrap_resampled_base_stays_on_cpu();
     test_rasterix_wrap_lightmap_second_pass();
     test_rasterix_wrap_packed_draw();
+    test_rasterix_lod_register_words();
+    test_rasterix_lod_follows_parameter_changes();
+    test_rasterix_lod_without_capability();
+    test_rasterix_lod_cpu_cases();
+    test_rasterix_lod_incomplete_chain();
+    test_rasterix_lod_combine();
+    test_rasterix_lod_lightmap_second_pass();
+    test_rasterix_lod_packed_draw();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

@@ -77,7 +77,7 @@ int rix_cmd_register(RixCmdWriter *writer, uint8_t reg, uint32_t value)
 {
     uint8_t *p;
 
-    if (reg >= 19U || !rix_cmd_has(writer, 8U)) {
+    if (reg > RIX_REG_TMU0_TEXTURE_LOD || !rix_cmd_has(writer, 8U)) {
         if (writer != NULL) {
             writer->failed = 1;
         }
@@ -216,6 +216,23 @@ int rix_cmd_texture_state(RixCmdWriter *writer, uint8_t tmu, const RixTextureSta
             ((uint32_t)(state->border_s & 1U) << 18) |
             ((uint32_t)(state->border_t & 1U) << 19);
     return rix_cmd_register(writer, RIX_REG_TMU0_TEXTURE, value);
+}
+
+uint32_t rix_texture_lod_word(const RixTextureLodState *state)
+{
+    return ((uint32_t)(state->enable & 1U) << 31) |
+           ((uint32_t)((uint8_t)state->exponent & 63U) << 16) |
+           ((uint32_t)state->mantissa << 8) |
+           ((uint32_t)(state->max_level & 15U) << 4) |
+           (uint32_t)(state->min_level & 15U);
+}
+
+int rix_cmd_texture_lod(RixCmdWriter *writer, uint8_t tmu, const RixTextureLodState *state)
+{
+    if (tmu != 0U || state == NULL) {
+        return 0;
+    }
+    return rix_cmd_register(writer, RIX_REG_TMU0_TEXTURE_LOD, rix_texture_lod_word(state));
 }
 
 int rix_cmd_buffer_address(RixCmdWriter *writer, uint8_t reg, uint32_t address)

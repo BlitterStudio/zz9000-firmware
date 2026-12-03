@@ -137,6 +137,9 @@ typedef struct ZZ9KMiniGLPacketSetState {
     uint32_t gl13_flags;
     uint32_t rix_combine_word;   /* TMU0 register, high bit marks a valid mapping */
     uint32_t rix_combine_inputs; /* sampled components and their precision needs */
+    /* Unit 0 and 1 LOD bias as the CPU renderer applies it (limited to the
+     * reported range), zero for a disabled unit. */
+    float lod_bias[2];
 } ZZ9KMiniGLPacketSetState;
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U
@@ -164,6 +167,8 @@ typedef struct ZZ9KMiniGLPacketSetState {
 #define ZZ9K_MGL_GL13_SECONDARY (1U << 3) /* separate specular colour with lighting */
 #define ZZ9K_MGL_GL13_TEXGEN (1U << 4)    /* R/Q generation or normal/reflection map */
 #define ZZ9K_MGL_GL13_LOD_BIAS (1U << 5)  /* unit 0 or 1 has a nonzero LOD bias */
+/* RasterIX whose TEXTURE capability reports LOD draws a nonzero bias itself
+ * (lod_bias above); the backend then drops this bit from the state it keeps. */
 
 /* Base format of a texture level: how its stored RGBA8 texels read as
  * (Cs, As) in GL 1.3 texture environments. */

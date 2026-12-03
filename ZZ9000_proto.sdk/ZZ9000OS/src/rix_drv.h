@@ -34,9 +34,12 @@
 #define RIX_DRV_STENCIL_CAP_VALUE 0x53544e31U
 /* Read-only TEXTURE capability word; unmapped reads zero.  Bit 0 (WRAP) says
  * the TMU0 texture register honours the mirror and border bits.  An image
- * without it ignores them and would sample repeat or edge instead. */
+ * without it ignores them and would sample repeat or edge instead.  Bit 1
+ * (LOD) says render-config register 19 sets the TMU0 level clamps and LOD
+ * bias; an image without it has only 19 registers (0 to 18). */
 #define RIX_DRV_CSR_TEXTURE_CAP  0x58U
 #define RIX_DRV_TEXTURE_CAP_WRAP 0x00000001U
+#define RIX_DRV_TEXTURE_CAP_LOD  0x00000002U
 
 /* FIFO offsets are relative to the AXI4-Lite register window (0x83c70000).
  * TDFD is on the core's AXI4 data interface (PG080 C_DATA_INTERFACE_TYPE=1:

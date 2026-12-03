@@ -2778,9 +2778,10 @@ static inline uint32_t blend_alpha_fast(uint32_t src, uint32_t dst, uint8_t a)
  * bias, R or Q texgen, normal or reflection map texgen, or a secondary
  * colour (ext_build decides).  RasterIX that reports the WRAP texture
  * capability draws a texture whose only such state is a mirrored repeat or
- * border clamp itself (ext_sampler_blocks_rix); this path stays its
- * reference and fallback.  Every other draw keeps the code above and
- * below byte for byte.
+ * border clamp itself, and one that reports the LOD capability also draws a
+ * base or max level, min or max LOD and a LOD bias (ext_sampler_blocks_rix);
+ * this path stays their reference and fallback.  Every other draw keeps the
+ * code above and below byte for byte.
  *
  * Texturing runs in floating point per fragment.  Anisotropic filtering takes
  * up to ceil(rho_max / rho_min) trilinear samples spread along the major axis
@@ -2804,10 +2805,16 @@ static int texture_wrap_extended(const Texture *t)
            t->wrap_t == GL_MIRRORED_REPEAT || t->wrap_t == GL_CLAMP_TO_BORDER;
 }
 
-static int texture_lod_extended(const Texture *t)
+/* Base level, max level, min LOD or max LOD is not the default. */
+static int texture_lod_controlled(const Texture *t)
 {
     return t->base_level != 0U || t->max_level < 1000U ||
-           t->min_lod != -1000.0f || t->max_lod != 1000.0f || t->max_aniso > 1.0f;
+           t->min_lod != -1000.0f || t->max_lod != 1000.0f;
+}
+
+static int texture_lod_extended(const Texture *t)
+{
+    return texture_lod_controlled(t) || t->max_aniso > 1.0f;
 }
 
 static int texture_sampler_extended(const Texture *t)
@@ -2930,26 +2937,29 @@ static int ext_unit_setup(unsigned u)
  * does not implement, whether or not ext_unit_setup can honour the request.
  * With rix_wrap, a mirrored or border wrap alone does not count: RasterIX
  * with the WRAP capability samples those, and the backend refuses the cases
- * it cannot reproduce. */
-static int ext_unit_requested(unsigned u, int rix_wrap)
+ * it cannot reproduce.  With rix_lod only anisotropy counts of the LOD
+ * state: RasterIX with the LOD capability samples the rest, and the backend
+ * refuses the cases it cannot reproduce. */
+static int ext_unit_requested(unsigned u, int rix_wrap, int rix_lod)
 {
     const Texture *tex = g_bound_texture_info[u];
 
     if (!g_mw_state->stages[u].enabled)
         return 0;
     return g_mw_state->stages[u].enabled == 2U ||
-           (tex != NULL && (tex->cube != 0U || texture_lod_extended(tex) ||
+           (tex != NULL && (tex->cube != 0U ||
+                            (rix_lod ? tex->max_aniso > 1.0f : texture_lod_extended(tex)) ||
                             (!rix_wrap && texture_wrap_extended(tex))));
 }
 
-static int ext_sampler_requested(int rix_wrap)
+static int ext_sampler_requested(int rix_wrap, int rix_lod)
 {
     unsigned u;
 
     if (g_mw_state == NULL)
         return 0;
     for (u = 0U; u < MAX_TMU; ++u)
-        if (ext_unit_requested(u, rix_wrap))
+        if (ext_unit_requested(u, rix_wrap, rix_lod))
             return 1;
     return 0;
 }
@@ -2957,7 +2967,8 @@ static int ext_sampler_requested(int rix_wrap)
 /* The extended sampler state RasterIX cannot draw for this draw. */
 static int ext_sampler_blocks_rix(void)
 {
-    return ext_sampler_requested(minigl_rix_backend_wrap_capable(&g_rix));
+    return ext_sampler_requested(minigl_rix_backend_wrap_capable(&g_rix),
+                                 minigl_rix_backend_lod_capable(&g_rix));
 }
 
 /* Arguments the combine function reads: argument 0 for REPLACE, 0 and 1 for
@@ -3033,7 +3044,7 @@ static int ext_build(void)
         if (!ext_unit_setup(u)) {
             /* A unit whose requested sampler cannot be honoured is still
              * not sampled by the classic level zero path. */
-            if (ext_unit_requested(u, 0))
+            if (ext_unit_requested(u, 0, 0))
                 need = 1;
             continue;
         }
@@ -5463,17 +5474,48 @@ static uint16_t texture_gpu_format(const TextureLevel *image)
     return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
 }
 
+/* The LOD controls of a texture as the backend takes them.  Zero when the
+ * CPU renderer would not sample the texture by level at all (no base image, a
+ * base level above the max level), or when the base image is not of the
+ * class and format of level 0, which the RasterIX image keeps for every
+ * level. */
+static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
+{
+    unsigned first, last;
+    int complete;
+
+    memset(lod, 0, sizeof(*lod));
+    lod->min_lod = t->min_lod;
+    lod->max_lod = t->max_lod;
+    lod->controlled = (uint8_t)texture_lod_controlled(t);
+    if (t->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || t->base_level > t->max_level)
+        return 0;
+    ext_mip_range(t, &first, &last, &complete);
+    if (!t->levels[first].size)
+        return 0;
+    lod->base_level = (uint8_t)first;
+    lod->last_level = (uint8_t)(complete ? last : first);
+    lod->complete = (uint8_t)complete;
+    return first == 0U ||
+           (t->levels[first].klass == t->levels[0].klass &&
+            t->levels[first].internal_rgb == t->levels[0].internal_rgb);
+}
+
 /* The Texture shadow keeps the sampler state a client set, with or without a
  * RasterIX image. A new or recreated image starts from defaults, so a
  * successful level-0 upload copies the shadow onto it. */
 static void texture_sync_gpu_params(uint32_t id, const Texture *texture_info)
 {
+    MiniGLRixTextureLod lod;
+    int lod_ok = texture_rix_lod(texture_info, &lod);
+
     minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
                                   texture_info->mag_filter, texture_info->wrap_s,
                                   texture_info->wrap_t);
     minigl_rix_backend_tex_gl13(&g_rix, id,
-                                texture_info->cube || texture_lod_extended(texture_info),
+                                texture_info->cube || texture_info->max_aniso > 1.0f || !lod_ok,
                                 texture_info->levels[0].klass);
+    minigl_rix_backend_tex_lod(&g_rix, id, &lod);
 }
 
 void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
@@ -7072,10 +7114,14 @@ typedef struct FastVert {
 static FastVert g_fast[FAST_MAX];
 
 /* The fast path only collects for RasterIX, so it needs no extended state
- * (ext_build) except the wraps the backend draws itself. */
+ * (ext_build) except the wraps and LOD controls the backend draws itself. */
 static int packed_fast_needs_ext(void)
 {
-    return g_mw_state != NULL && (g_state.gl13_flags != 0U || ext_sampler_blocks_rix());
+    uint32_t flags = g_state.gl13_flags;
+
+    if (minigl_rix_backend_lod_capable(&g_rix))
+        flags &= ~ZZ9K_MGL_GL13_LOD_BIAS;
+    return g_mw_state != NULL && (flags != 0U || ext_sampler_blocks_rix());
 }
 
 static int packed_fast_eligible(void)

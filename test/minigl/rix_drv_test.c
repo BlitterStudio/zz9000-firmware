@@ -346,6 +346,19 @@ static void test_texture_cap_discovery(void)
     model.csr[RIX_DRV_CSR_IDENTITY / 4U] = 0U;
     assert(rix_drv_init(&driver, &io) == RIX_DRV_UNAVAILABLE);
     assert(driver.texture_cap == 0U);
+
+    /* Bit 1 is the LOD capability, independent of WRAP, cached like it. */
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = RIX_DRV_IDENTITY_VALUE;
+    *cap = RIX_DRV_TEXTURE_CAP_LOD;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == RIX_DRV_TEXTURE_CAP_LOD);
+    assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_WRAP) == 0U);
+    *cap = RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == (RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD));
+    *cap = 0U;
+    assert(rix_drv_enable(&driver) == RIX_DRV_OK);
+    assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_LOD) != 0U);
 }
 
 static void test_cpu_packet_and_backpressure(void)

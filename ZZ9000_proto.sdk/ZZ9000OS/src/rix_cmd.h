@@ -27,6 +27,9 @@
 #define RIX_REG_TMU0_TEX_ENV        10U
 #define RIX_REG_TMU0_TEX_ENV_COLOR  11U
 #define RIX_REG_TMU0_TEXTURE        12U
+/* Present only when CSR TEXTURE bit 1 (LOD) is set: an older image has the
+ * registers 0 to 18 and the encoder never checks for that. */
+#define RIX_REG_TMU0_TEXTURE_LOD    19U
 #define RIX_REG_COLOR_BUFFER_ADDR   16U
 #define RIX_REG_DEPTH_BUFFER_ADDR   17U
 #define RIX_REG_STENCIL_BUFFER_ADDR 18U
@@ -114,6 +117,17 @@ typedef struct RixTextureState {
     uint8_t mirror_s, mirror_t, border_s, border_t;
 } RixTextureState;
 
+/* TMU0 texture LOD register: enable, level clamps (absolute levels) and the
+ * bias 2^(exponent) * mantissa / 128 as a mantissa of 128..255 and a signed
+ * 6-bit exponent.  All zero is the state after configuration: the TMU picks
+ * levels as it always did. */
+typedef struct RixTextureLodState {
+    uint8_t enable, min_level, max_level, mantissa;
+    int8_t exponent;
+} RixTextureLodState;
+
+uint32_t rix_texture_lod_word(const RixTextureLodState *state);
+
 void rix_cmd_init(RixCmdWriter *writer, void *bytes, size_t capacity);
 size_t rix_cmd_words(const RixCmdWriter *writer);
 int rix_cmd_word(RixCmdWriter *writer, uint32_t word);
@@ -131,6 +145,7 @@ int rix_cmd_resolution(RixCmdWriter *writer, uint16_t width, uint16_t height);
 int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *state);
 int rix_cmd_tex_env_color(RixCmdWriter *writer, uint8_t tmu, uint32_t rgba);
 int rix_cmd_texture_state(RixCmdWriter *writer, uint8_t tmu, const RixTextureState *state);
+int rix_cmd_texture_lod(RixCmdWriter *writer, uint8_t tmu, const RixTextureLodState *state);
 int rix_cmd_buffer_address(RixCmdWriter *writer, uint8_t reg, uint32_t address);
 int rix_cmd_framebuffer(RixCmdWriter *writer, uint32_t flags, uint32_t pixels);
 int rix_cmd_triangle(RixCmdWriter *writer, const uint32_t *words, size_t count);

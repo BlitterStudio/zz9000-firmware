@@ -37,10 +37,15 @@
 #define CAPTURE_COLOR_ADDRESS   0x07820000U
 #define CAPTURE_DEPTH_ADDRESS   0x07b20000U
 
+/* The most words a captured FIFO packet can hold.  Only lod_levels is
+ * captured with more than RIX_DRV_FIFO_PACKET_WORDS. */
+#define CAPTURE_PACKET_WORDS_MAX 1024U
+
 struct capture_model {
     uint32_t csr[32];
     uint32_t fifo[6];
-    uint32_t packet[RIX_DRV_FIFO_PACKET_WORDS + 2U];
+    uint32_t packet[CAPTURE_PACKET_WORDS_MAX + 2U];
+    unsigned packet_limit;   /* words of the FIFO vacancy the driver is told: header and payload */
     unsigned packet_words;
     uint32_t color_address;
     uint16_t clear_color;
@@ -197,7 +202,7 @@ static void fifo_write(void *context, uint32_t offset, uint32_t value)
     if (offset == RIX_DRV_FIFO_TDFR) {
         model->packet_words = 0U;
     } else if (offset == RIX_DRV_FIFO_TDFD) {
-        assert(model->packet_words < RIX_DRV_FIFO_PACKET_WORDS + 2U);
+        assert(model->packet_words < model->packet_limit);
         model->packet[model->packet_words++] = value;
     } else if (offset == RIX_DRV_FIFO_TLF) {
         assert(value == model->packet_words * sizeof(model->packet[0]));
@@ -216,7 +221,8 @@ static void capture_model_init(struct capture_model *model)
     model->csr[RIX_DRV_CSR_IDENTITY / 4U] = RIX_DRV_IDENTITY_VALUE;
     model->csr[RIX_DRV_CSR_VERSION / 4U] = RIX_DRV_VERSION_VALUE;
     model->csr[RIX_DRV_CSR_STATUS / 4U] = RIX_DRV_STATUS_IDLE;
-    model->fifo[RIX_DRV_FIFO_TDFV / 4U] = RIX_DRV_FIFO_PACKET_WORDS + 2U;
+    model->packet_limit = RIX_DRV_FIFO_PACKET_WORDS + 2U;
+    model->fifo[RIX_DRV_FIFO_TDFV / 4U] = model->packet_limit;
     for (index = 0U; index < MINIGL_RIX_COMMAND_BUFFERS; ++index) {
         model->command[index] = (uint8_t *)calloc(1U, COMMAND_BYTES);
         assert(model->command[index] != NULL);
@@ -1259,6 +1265,287 @@ static unsigned count_wrap_texture_words(const struct capture_model *model)
     return count;
 }
 
+/*
+ * SCENE 7: lod_levels.  A 64x64 texture with all seven levels, each one solid
+ * colour of its own, drawn as five axis-aligned quads side by side with a
+ * constant number of level 0 texels per pixel, so each quad shows one level
+ * and the colour names it.  The texture's parameters and the unit's LOD bias
+ * change between the quads; the backend records each draw's sampler.  The
+ * CPU renderer rounds log2 of the footprint to the nearest level (the point
+ * between two levels is at .5), RasterIX picks the largest level k with
+ * step * 2^bias >= 1.5 * 2^(k - 1) (the point is at .585).  Every mipmapped
+ * quad keeps log2(scale) + bias at least 0.2 away from both points, so the
+ * two renderers show the same level.  The scene needs the LOD capability,
+ * which capture_scene reports for it only.
+ *
+ *   A  base level 2, GL_NEAREST: level 2, blue
+ *   B  min LOD 4 raises level 1 to level 4, cyan
+ *   C  max LOD 1 lowers level 3 to level 1, green
+ *   D  bias -1.2 lowers level 4 (log2 scale 4.1) to level 3, yellow
+ *   E  bias +1.8 raises level 3 (log2 scale 3.1) to level 5, magenta
+ */
+#define LOD_TEXTURE 1U
+#define LOD_LEVELS 7U
+#define LOD_QUADS 5U
+#define LOD_QUAD_PIXELS 112U
+#define LOD_QUAD_STEP 124U
+#define LOD_QUAD_LEFT 16U
+#define LOD_QUAD_TOP 184U
+#define LOD_SIZE_BYTES (64U * 64U * 4U)
+#define LOD_NEAREST_FILTER 0x2600U
+#define LOD_MIPMAP_FILTER 0x2700U
+
+static const uint8_t lod_level_colors[LOD_LEVELS][3] = {
+    { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 0 },
+    { 0, 255, 255 }, { 255, 0, 255 }, { 255, 255, 255 }
+};
+
+struct lod_quad {
+    uint32_t min_filter;       /* the magnification filter is GL_NEAREST throughout */
+    uint32_t base_level;
+    float min_lod, max_lod, bias;
+    float log2_scale;          /* level 0 texels per pixel, as a power of two */
+    unsigned register_min, register_max;
+    unsigned level;            /* what both renderers sample */
+    uint32_t word;             /* render-config register 19 */
+};
+
+static const struct lod_quad lod_quads[LOD_QUADS] = {
+    { LOD_NEAREST_FILTER, 2U, -1000.0f, 1000.0f, 0.0f, 1.1f, 2U, 2U, 2U, 0x80008022U },
+    { LOD_MIPMAP_FILTER, 0U, 4.0f, 1000.0f, 0.0f, 1.1f, 4U, 6U, 4U, 0x80008064U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1.0f, 0.0f, 3.1f, 0U, 1U, 1U, 0x80008010U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, -1.2f, 4.1f, 0U, 6U, 3U, 0x803edf60U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 1.8f, 3.1f, 0U, 6U, 5U, 0x8001df60U }
+};
+
+static int scene_reports_lod(const char *name)
+{
+    return strcmp(name, "lod_levels") == 0;
+}
+
+/* The CSR TEXTURE word a scene runs under: only the scenes that need a
+ * capability see it, so the other streams keep their texture words. */
+static uint32_t scene_texture_cap(const char *name)
+{
+    if (scene_reports_lod(name))
+        return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
+    return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
+}
+
+/* The level the CPU renderer samples (ext_filter): the footprint's log2 plus
+ * the bias, clamped to min and max LOD where min <= max, limited to the
+ * chain from the base level and rounded half up. */
+static unsigned lod_cpu_level(const struct lod_quad *quad)
+{
+    float lambda = quad->log2_scale + quad->bias;
+    float span = (float)(LOD_LEVELS - 1U - quad->base_level);
+
+    if (quad->min_filter != LOD_MIPMAP_FILTER)
+        return quad->base_level;
+    if (quad->min_lod <= quad->max_lod) {
+        if (lambda < quad->min_lod) lambda = quad->min_lod;
+        if (lambda > quad->max_lod) lambda = quad->max_lod;
+    }
+    if (lambda < 0.0f) lambda = 0.0f;
+    if (lambda > span) lambda = span;
+    return quad->base_level + (unsigned)(lambda + 0.5f);
+}
+
+/* The level RasterIX samples: the largest k with step * 2^bias >= 1.5 * 2^(k-1)
+ * (0 when there is none), limited to the register's levels. */
+static unsigned lod_rasterix_level(const struct lod_quad *quad)
+{
+    float step = exp2f(quad->log2_scale + quad->bias);
+    unsigned level = 0U;
+
+    if (quad->min_filter != LOD_MIPMAP_FILTER)
+        return quad->register_min;
+    while (level + 1U < LOD_LEVELS && step >= 1.5f * exp2f((float)level))
+        ++level;
+    if (level < quad->register_min) level = quad->register_min;
+    if (level > quad->register_max) level = quad->register_max;
+    return level;
+}
+
+static void put_lod_level(uint8_t **cursor, unsigned level)
+{
+    static uint8_t texels[LOD_SIZE_BYTES];
+    uint8_t *q = *cursor;
+    unsigned size = 64U >> level;
+    uint32_t bytes = size * size * 4U;
+    unsigned i;
+
+    for (i = 0U; i < size * size; ++i) {
+        texels[i * 4U] = lod_level_colors[level][0];
+        texels[i * 4U + 1U] = lod_level_colors[level][1];
+        texels[i * 4U + 2U] = lod_level_colors[level][2];
+        texels[i * 4U + 3U] = 255U;
+    }
+    mw_put_be32(q, MW_TEXTURE_IMAGE_RAW);
+    mw_put_be32(q + 4, 56U + bytes);
+    mw_put_be32(q + 8, LOD_TEXTURE);
+    mw_put_be32(q + 12, level);
+    mw_put_be32(q + 16, 4U);
+    mw_put_be32(q + 20, size);
+    mw_put_be32(q + 24, size);
+    mw_put_be32(q + 28, 0x1908U);
+    mw_put_be32(q + 32, 0x1401U);
+    mw_put_be32(q + 36, 4U);
+    mw_put_be32(q + 40, 0U);
+    mw_put_be32(q + 44, 0U);
+    mw_put_be32(q + 48, 0U);
+    mw_put_be32(q + 52, 0U);
+    mw_put_be32(q + 56, 0U);
+    mw_put_be32(q + 60, bytes);
+    memcpy(q + 64, texels, bytes);
+    *cursor = q + 8U + 56U + bytes;
+}
+
+static void put_float_param(uint8_t **cursor, uint32_t name, uint32_t pname, float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    put_texture_filter(cursor, name, pname, bits);
+}
+
+static void put_lod_quad(uint8_t **cursor, const struct lod_quad *quad, unsigned index)
+{
+    float extent = exp2f(quad->log2_scale) * (float)LOD_QUAD_PIXELS / 64.0f;
+    float x0 = (float)(LOD_QUAD_LEFT + index * LOD_QUAD_STEP) / 320.0f - 1.0f;
+    float x1 = x0 + (float)LOD_QUAD_PIXELS / 320.0f;
+    float y0 = 1.0f - (float)(LOD_QUAD_TOP + LOD_QUAD_PIXELS) / 240.0f;
+    float y1 = 1.0f - (float)LOD_QUAD_TOP / 240.0f;
+    uint8_t *q = *cursor;
+
+    put_texture_filter(&q, LOD_TEXTURE, 0x2801U, quad->min_filter);
+    put_texture_filter(&q, LOD_TEXTURE, MW_GL_TEXTURE_BASE_LEVEL, quad->base_level);
+    put_float_param(&q, LOD_TEXTURE, MW_GL_TEXTURE_MIN_LOD, quad->min_lod);
+    put_float_param(&q, LOD_TEXTURE, MW_GL_TEXTURE_MAX_LOD, quad->max_lod);
+    put_state_u32_float(&q, MW_TEXTURE_LOD_BIAS, 0U, quad->bias);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, extent, 0.0f, 0.0f);
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, extent, 0.0f, 0.0f);
+    put_vertex(&q, x0, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, extent, 0.0f, 0.0f);
+    *cursor = q;
+}
+
+static void submit_lod_levels(mw_ctx *c)
+{
+    static uint8_t upload[32 * 1024];
+    static uint8_t draw[16 * 1024];
+    uint8_t *q = packet_init(upload, LOD_LEVELS);
+    unsigned i;
+
+    for (i = 0U; i < LOD_QUADS; ++i) {
+        /* Both renderers must pick the same level, and the scene must not sit
+         * on either rounding point. */
+        const struct lod_quad *quad = &lod_quads[i];
+        float lambda = quad->log2_scale + quad->bias;
+        float fraction = lambda - floorf(lambda);
+
+        assert(lod_cpu_level(quad) == quad->level);
+        assert(lod_rasterix_level(quad) == quad->level);
+        if (quad->min_filter == LOD_MIPMAP_FILTER)
+            assert(fabsf(fraction - 0.5f) >= 0.2f && fabsf(fraction - 0.585f) >= 0.2f);
+    }
+    for (i = 0U; i < LOD_LEVELS; ++i)
+        put_lod_level(&q, i);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 7U + 6U * LOD_QUADS);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.4f); mw_put_bef(q + 16, 0.4f); mw_put_bef(q + 20, 0.45f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+    put_texture_stage(&q, 0U, LOD_TEXTURE, 1U, 0x1e01U);
+    put_texture_filter(&q, LOD_TEXTURE, 0x2800U, LOD_NEAREST_FILTER);
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    for (i = 0U; i < LOD_QUADS; ++i)
+        put_lod_quad(&q, &lod_quads[i], i);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/* The values of every register `reg` write in the captured stream, walked
+ * like count_wrap_texture_words does. */
+static unsigned captured_register_words(const struct capture_model *model, uint32_t reg,
+                                        uint32_t *words, unsigned limit)
+{
+    size_t stream = 0U;
+    unsigned count = 0U;
+
+    while (stream < model->submitted_bytes) {
+        uint32_t dse_header = read_le32(model->submitted + stream);
+        size_t parser = stream + 8U;
+        size_t parser_end = parser + (dse_header & 0x0fffffffU);
+
+        assert((dse_header & 0xf0000000U) == 0x90000000U &&
+               parser_end <= model->submitted_bytes);
+        while (parser < parser_end) {
+            uint32_t command = read_le32(model->submitted + parser);
+            uint32_t kind = command & 0xf0000000U;
+
+            if (kind == RIX_OP_RENDER_CONFIG) {
+                if (command == (RIX_OP_RENDER_CONFIG | reg) && count < limit)
+                    words[count++] = read_le32(model->submitted + parser + 4U);
+                parser += 8U;
+            } else if (kind == RIX_OP_FRAMEBUFFER) {
+                parser += 4U;
+            } else if (kind == RIX_OP_TRIANGLE_STREAM) {
+                parser += 4U + (command & 0x3ffU);
+            } else if (kind == RIX_OP_TEXTURE_STREAM) {
+                parser += 4U + (size_t)(command & 0x7ffffU) * 4U;
+            } else if (kind == RIX_OP_FOG_LUT_STREAM) {
+                parser += 4U + (command & 0xffffU);
+            } else {
+                assert(!"unknown RasterIX parser command");
+            }
+        }
+        assert(parser == parser_end);
+        stream = parser_end;
+    }
+    return count;
+}
+
+/* The CPU frame shows every quad in its level's colour. */
+static void check_lod_reference(void)
+{
+    const uint32_t *color = minigl_raster_color_buffer();
+    unsigned i, point;
+
+    assert(color != NULL);
+    for (i = 0U; i < LOD_QUADS; ++i) {
+        const uint8_t *expected = lod_level_colors[lod_quads[i].level];
+        unsigned left = LOD_QUAD_LEFT + i * LOD_QUAD_STEP;
+
+        for (point = 0U; point < 5U; ++point) {
+            unsigned x = point == 0U ? left + 8U : point == 1U ? left + LOD_QUAD_PIXELS - 8U :
+                         left + LOD_QUAD_PIXELS / 2U;
+            unsigned y = point == 2U ? LOD_QUAD_TOP + 8U : point == 3U ?
+                         LOD_QUAD_TOP + LOD_QUAD_PIXELS - 8U : LOD_QUAD_TOP + LOD_QUAD_PIXELS / 2U;
+            uint32_t pixel = color[(HEIGHT - 1U - y) * WIDTH + x];
+
+            assert((pixel >> 24U) == expected[0] && ((pixel >> 16U) & 0xffU) == expected[1] &&
+                   ((pixel >> 8U) & 0xffU) == expected[2]);
+        }
+    }
+}
+
 
 #define GLQUAKE_WORLD_TEXTURE 11U
 #define GLQUAKE_LIGHTMAP_TEXTURE 12U
@@ -1487,6 +1774,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "plain_textured") == 0) submit_plain_textured(c);
     else if (strcmp(name, "wrap_mirror") == 0) submit_wrap_mirror(c);
     else if (strcmp(name, "wrap_border") == 0) submit_wrap_border(c);
+    else if (strcmp(name, "lod_levels") == 0) submit_lod_levels(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else assert(!"unknown scene");
 }
@@ -1596,8 +1884,13 @@ static void capture_scene(const char *directory, const char *name)
     unsigned depth_relocations;
 
     capture_model_init(&model);
-    if (scene_reports_wrap(name))
-        model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = RIX_DRV_TEXTURE_CAP_WRAP;
+    if (scene_reports_lod(name)) {
+        /* Five quads of a 64x64 mipmapped texture do not fit the 248-word
+         * packet of the other scenes; a deeper FIFO takes them in one. */
+        model.packet_limit = CAPTURE_PACKET_WORDS_MAX + 2U;
+        model.fifo[RIX_DRV_FIFO_TDFV / 4U] = model.packet_limit;
+    }
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = scene_texture_cap(name);
     configure_capture_platform(&model);
 
     c = mw_host_create(WIDTH, HEIGHT);
@@ -1631,6 +1924,32 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_hardware() == quads);
         assert(minigl_raster_draws_software() == 0U);
         assert(count_wrap_texture_words(&model) == quads);
+    }
+    if (scene_reports_lod(name)) {
+        /* Every quad is a RasterIX draw in one submission and none is a CPU
+         * draw.  Every texture state is followed by a register 19 write: the
+         * clear's (the white texture, enable clear) and each quad's. */
+        uint32_t words[LOD_QUADS + 1U];
+        unsigned i;
+
+        printf("  submissions=%u hardware=%u software=%u first_fallback=%s\n",
+               model.submitted_count, minigl_raster_draws_hardware(),
+               minigl_raster_draws_software(),
+               minigl_rix_backend_fallback_name(minigl_raster_first_fallback_reason()));
+        assert(model.submitted_count == 1U);
+        assert(minigl_raster_draws_hardware() == LOD_QUADS);
+        assert(minigl_raster_draws_software() == 0U);
+        assert(count_wrap_texture_words(&model) == 0U);
+        assert(captured_register_words(&model, RIX_REG_TMU0_TEXTURE, words,
+                                       LOD_QUADS + 1U) == LOD_QUADS + 1U);
+        assert(captured_register_words(&model, RIX_REG_TMU0_TEXTURE_LOD, words,
+                                       LOD_QUADS + 1U) == LOD_QUADS + 1U);
+        assert(words[0] == 0U);
+        for (i = 0U; i < LOD_QUADS; ++i) {
+            printf("  quad %u register 19 = %08x, level %u\n", i, (unsigned)words[i + 1U],
+                   lod_quads[i].level);
+            assert(words[i + 1U] == lod_quads[i].word);
+        }
     }
 
     printf("captured scene=%s submissions=%u command_bytes=%zu targets=%u/%u\n",
@@ -1666,6 +1985,8 @@ static void reference_scene(const char *directory, const char *name)
 
     assert(snprintf(path, sizeof(path), "%s/cpu.ppm", directory) > 0);
     write_ppm(path);
+    if (scene_reports_lod(name))
+        check_lod_reference();
 
     mw_host_destroy(c);
 }
@@ -1674,7 +1995,7 @@ int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured",
-        "wrap_mirror", "wrap_border", "glquake_like"
+        "wrap_mirror", "wrap_border", "glquake_like", "lod_levels"
     };
     size_t index;
 

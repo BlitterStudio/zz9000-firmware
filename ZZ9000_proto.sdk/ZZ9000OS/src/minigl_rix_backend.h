@@ -136,6 +136,21 @@ typedef struct MiniGLRixVertex {
     float s1, t1, q1;
 } MiniGLRixVertex;
 
+/* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
+ * level 8. */
+#define MINIGL_RIX_MAX_LEVELS 9U
+
+/* The LOD controls of a texture as the CPU renderer reads them, copied by the
+ * rasterizer whenever its texture state changes (minigl_rix_backend_tex_lod).
+ * base_level is the clamped base level and last_level the last level of the
+ * mip chain it starts, min(chain end, max level); complete says the levels
+ * base_level..last_level exist at the sizes halving gives.  controlled is set
+ * when the base level, max level, min LOD or max LOD is not the default. */
+typedef struct MiniGLRixTextureLod {
+    float min_lod, max_lod;
+    uint8_t base_level, last_level, complete, controlled;
+} MiniGLRixTextureLod;
+
 typedef struct MiniGLRixTexture {
     uint32_t id;
     uint32_t last_used_fence;
@@ -157,15 +172,21 @@ typedef struct MiniGLRixTexture {
     uint8_t valid;
     uint8_t deleted;
     uint8_t pin_count;
-    /* Sampler state RasterIX cannot express exactly (LOD range or bias,
-     * anisotropy, base or max level, cube or sampler modes); set by the
-     * rasterizer from the CPU texture's parameters.  Mirrored repeat and
-     * clamp to border are not part of it: the backend decides those from
-     * wrap_s and wrap_t and the WRAP capability. */
+    /* Sampler state RasterIX cannot express exactly (anisotropy, a cube map, a
+     * base level or LOD range that selects nothing); set by the rasterizer
+     * from the CPU texture's parameters.  Mirrored repeat and clamp to border
+     * are not part of it: the backend decides those from wrap_s and wrap_t and
+     * the WRAP capability.  The LOD controls are not either: lod says what
+     * they are and the backend draws them when the LOD capability is there. */
     uint8_t gl13_sampler;
     uint8_t gl13_class;
-    uint8_t base_resampled;
-    uint8_t base_input_loss;
+    MiniGLRixTextureLod lod;
+    /* Per level, set by the upload that defines it: the stored image has
+     * another size than the one the application defined, and the precision
+     * the stored format lost (RIX_COMBINE_*; the alpha bit also marks an
+     * RGB565 level that dropped alpha). */
+    uint16_t levels_resampled;
+    uint8_t level_input_loss[MINIGL_RIX_MAX_LEVELS];
 } MiniGLRixTexture;
 
 typedef enum MiniGLRixRecordedOpType {
@@ -192,6 +213,10 @@ typedef struct MiniGLRixRecordedOp {
     uint16_t texture1_mag_filter;
     uint16_t texture1_wrap_s;
     uint16_t texture1_wrap_t;
+    /* TMU0 LOD register of each pass and the levels it needs resident,
+     * computed when the op was recorded. */
+    RixTextureLodState lod[2];
+    uint16_t levels_needed[2];
     RixScissor scissor;          /* translated once for every triangle in this draw */
     float depth_base;
     float depth_scale;
@@ -312,6 +337,9 @@ int minigl_rix_backend_available(const MiniGLRixBackend *backend);
 /* True when the cached CSR TEXTURE capability reports WRAP: the TMU honours
  * mirrored repeat and clamp to border. */
 int minigl_rix_backend_wrap_capable(const MiniGLRixBackend *backend);
+/* True when the cached CSR TEXTURE capability reports LOD: render-config
+ * register 19 sets level clamps and a LOD bias. */
+int minigl_rix_backend_lod_capable(const MiniGLRixBackend *backend);
 void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
                                   const ZZ9KMiniGLPacketSetState *state);
 struct mw_stage_state;
@@ -346,6 +374,10 @@ void minigl_rix_backend_tex_params(MiniGLRixBackend *backend, uint32_t id,
 /* Marks a texture whose GL 1.3 sampler parameters the hardware cannot render. */
 void minigl_rix_backend_tex_gl13(MiniGLRixBackend *backend, uint32_t id,
                                  int unsupported, uint8_t klass);
+/* Records the texture's LOD controls.  Without the LOD capability a
+ * controlled texture stays on the CPU. */
+void minigl_rix_backend_tex_lod(MiniGLRixBackend *backend, uint32_t id,
+                                const MiniGLRixTextureLod *lod);
 void minigl_rix_backend_delete_texture(MiniGLRixBackend *backend, uint32_t id);
 /* True only while all RasterIX page mappings for this texture are resident. */
 int minigl_rix_backend_texture_resident(const MiniGLRixBackend *backend, uint32_t id);
