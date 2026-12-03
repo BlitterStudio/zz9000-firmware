@@ -590,6 +590,13 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
         if (first == 0U)
             return 1;
     } else if (!control->controlled && bias == 0.0f) {
+        /* The CPU renderer samples only the base image of an incomplete
+         * chain.  A mirrored or border wrap is new to this path, so it
+         * stays on the CPU then; the repeat and clamp draws keep their
+         * routing. */
+        if ((wrap_extended(texture->wrap_s) || wrap_extended(texture->wrap_t)) &&
+            !control->complete)
+            return 0;
         *needed = texture->required_levels;
         return (texture->levels & *needed) == *needed;
     }

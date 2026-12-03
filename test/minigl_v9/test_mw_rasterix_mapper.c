@@ -3561,6 +3561,30 @@ static void test_rasterix_lod_level_redefinition(void)
     printf("PASS: test_rasterix_lod_level_redefinition\n");
 }
 
+/* The same redefinition with default LOD controls and a mirrored wrap: the
+ * CPU renderer samples only the base image of the incomplete chain, so the
+ * mipmapped mirrored draw stays on the CPU until level 2 has its size again. */
+static void test_rasterix_wrap_incomplete_chain(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_MIRRORED_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "complete mirrored chain");
+    lod_wire_alpha_level(c, 1, 2, 1U, 136U);
+    r = wrap_run(c);
+    lod_expect_cpu(&r, "mirrored, level 2 redefined as 1x1", ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    lod_wire_level(c, 1, 2);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirrored, level 2 back at 4x4");
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_incomplete_chain\n");
+}
+
 /* An opaque level 0 stores the chain as RGB565.  The LOD clamps can select a
  * deeper level with alpha, which RGB565 would drop, so only a draw whose
  * selected levels are all opaque runs on RasterIX. */
@@ -3654,6 +3678,7 @@ int main(void)
     test_rasterix_wrap_large_coordinates();
     test_rasterix_wrap_large_coordinates_second_pass();
     test_rasterix_lod_level_redefinition();
+    test_rasterix_wrap_incomplete_chain();
     test_rasterix_lod_alpha_loss_in_selected_level();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;

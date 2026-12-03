@@ -296,7 +296,9 @@ Anisotropy above 1 and cube maps stay on the CPU.
 A draw that sets the register needs level 0, which gives the stored texture
 its size, and every level from the base level to the last level of the
 chain. Levels outside that range may be undefined. A mipmapped texture with
-default controls and no bias still needs every level of its chain. A base level above
+default controls and no bias still needs every level of its chain, and with
+a mirrored or border wrap that chain must also be complete: the CPU renderer
+samples only the base image of an incomplete chain. A base level above
 0 also needs the base image stored at the size the application defined, not
 resampled to a power of two, so that the step the TMU measures in level 0
 texels matches the CPU renderer's. An opaque RGB565 image must not have
