@@ -162,6 +162,7 @@ module TextureMappingUnit
     wire [ADDR_WIDTH - 1 : 0]   step1_addr01;
     wire [ADDR_WIDTH - 1 : 0]   step1_addr10;
     wire [ADDR_WIDTH - 1 : 0]   step1_addr11;
+    wire [ 3 : 0]               step1_border;
 
     TextureSampler #(
         .USER_WIDTH((2 * PIXEL_WIDTH) + USER_WIDTH)
@@ -177,6 +178,7 @@ module TextureMappingUnit
         .texelAddr01(step1_addr01),
         .texelAddr10(step1_addr10),
         .texelAddr11(step1_addr11),
+        .texelBorder(step1_border),
 
         .s_valid(step0_valid),
         .s_ready(step0_ready),
@@ -189,6 +191,10 @@ module TextureMappingUnit
         .s_texelT(step0_textureT),
         .s_clampS(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_CLAMP_S_POS +: RENDER_CONFIG_TMU_TEXTURE_CLAMP_S_SIZE]),
         .s_clampT(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_CLAMP_T_POS +: RENDER_CONFIG_TMU_TEXTURE_CLAMP_T_SIZE]),
+        .s_mirrorS(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_POS +: RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_SIZE]),
+        .s_mirrorT(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_POS +: RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_SIZE]),
+        .s_borderS(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_BORDER_S_POS +: RENDER_CONFIG_TMU_TEXTURE_BORDER_S_SIZE]),
+        .s_borderT(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_BORDER_T_POS +: RENDER_CONFIG_TMU_TEXTURE_BORDER_T_SIZE]),
         .s_textureLod(step0_lod),
         
         .m_valid(step1_valid),
@@ -208,7 +214,7 @@ module TextureMappingUnit
     // Clocks: 2
     ////////////////////////////////////////////////////////////////////////////
     localparam ADDRESS_STREAM_WIDTH = 4 * ADDR_WIDTH;
-    localparam CONTEXT_STREAM_WIDTH = (2 * PIXEL_WIDTH) + USER_WIDTH + 16 + 16;
+    localparam CONTEXT_STREAM_WIDTH = (2 * PIXEL_WIDTH) + USER_WIDTH + 16 + 16 + 4;
     localparam TEXEL_STREAM_WIDTH = 4 * TEXEL_WIDTH;
 
     wire                                    step2_ready;
@@ -259,7 +265,8 @@ module TextureMappingUnit
             step1_previousColor,
             step1_user,
             step1_subCoordS,
-            step1_subCoordT
+            step1_subCoordT,
+            step1_border
         }),
 
         .m_axis_tdata(step2_broadcastData),
@@ -282,6 +289,8 @@ module TextureMappingUnit
     assign s_tr_ready = step2_texelReady;
 
     assign step2_broadcastReady[1] = step2_contextReady;
+
+    wire [ 3 : 0]                           step2_border;
 
     StreamConcatFifo #(
         .STREAM0_WIDTH(TEXEL_STREAM_WIDTH),
@@ -330,6 +339,7 @@ module TextureMappingUnit
             step2_user,
             step2_subCoordS,
             step2_subCoordT,
+            step2_border,
             step2_texel11,
             step2_texel10,
             step2_texel01,
@@ -340,7 +350,7 @@ module TextureMappingUnit
 
     ////////////////////////////////////////////////////////////////////////////
     // STEP 3
-    // Unpack texel colors
+    // Unpack texel colors.  ZZ9000: a border tap unpacks the stored value zero.
     // Clocks: 0
     ////////////////////////////////////////////////////////////////////////////
     wire [PIXEL_WIDTH - 1 : 0]  step3_texel00;
@@ -352,7 +362,7 @@ module TextureMappingUnit
         .TEXEL_WIDTH(TEXEL_WIDTH)
     ) texelColorUnpack00 (
         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
-        .texelInput(step2_texel00),
+        .texelInput(step2_border[0] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel00),
         .texelOutput(step3_texel00)
     );
 
@@ -360,7 +370,7 @@ module TextureMappingUnit
         .TEXEL_WIDTH(TEXEL_WIDTH)
     ) texelColorUnpack01 (
         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
-        .texelInput(step2_texel01),
+        .texelInput(step2_border[1] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel01),
         .texelOutput(step3_texel01)
     );
 
@@ -368,7 +378,7 @@ module TextureMappingUnit
         .TEXEL_WIDTH(TEXEL_WIDTH)
     ) texelColorUnpack10 (
         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
-        .texelInput(step2_texel10),
+        .texelInput(step2_border[2] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel10),
         .texelOutput(step3_texel10)
     );
 
@@ -376,7 +386,7 @@ module TextureMappingUnit
         .TEXEL_WIDTH(TEXEL_WIDTH)
     ) texelColorUnpack11 (
         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
-        .texelInput(step2_texel11),
+        .texelInput(step2_border[3] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel11),
         .texelOutput(step3_texel11)
     );
 

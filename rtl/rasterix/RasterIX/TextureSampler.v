@@ -37,6 +37,9 @@ module TextureSampler #(
     output reg  [ADDR_WIDTH - 1 : 0]    texelAddr01,
     output reg  [ADDR_WIDTH - 1 : 0]    texelAddr10,
     output reg  [ADDR_WIDTH - 1 : 0]    texelAddr11,
+    // ZZ9000: one bit per texel of the quad (bit 0 = 00, 1 = 01, 2 = 10, 3 = 11).
+    // A set bit marks a tap outside the texture on an axis in border mode.
+    output reg  [ 3 : 0]                texelBorder,
 
     // Texture Read
     input  wire                         s_valid,
@@ -46,6 +49,10 @@ module TextureSampler #(
     input  wire [31 : 0]                s_texelT, // S16.15
     input  wire                         s_clampS,
     input  wire                         s_clampT,
+    input  wire                         s_mirrorS,
+    input  wire                         s_mirrorT,
+    input  wire                         s_borderS,
+    input  wire                         s_borderT,
     input  wire [ 3 : 0]                s_textureLod,
 
     output wire                         m_valid,
@@ -77,6 +84,29 @@ module TextureSampler #(
                 end  
             end
         end
+    endfunction
+
+    // ZZ9000: GL_MIRRORED_REPEAT.  An odd integer part mirrors the fraction.
+    // Inverting the fraction gives 1 - f - 2^-15, so a coordinate inside texel i
+    // of n lands in texel n - 1 - i; this is applied to each tap separately, so
+    // the filter weights stay those of the unwrapped coordinate.
+    function [31 : 0] mirrorTexture;
+        input [31 : 0] texCoord;
+        input [ 0 : 0] mirror;
+        begin
+            mirrorTexture = texCoord;
+            if (mirror && texCoord[15])
+            begin
+                mirrorTexture[0 +: 15] = ~texCoord[0 +: 15];
+            end
+        end
+    endfunction
+
+    // ZZ9000: a tap coordinate outside [0.0, 1.0) addresses a texel outside the
+    // texture, which GL_CLAMP_TO_BORDER replaces with the border colour.
+    function [ 0 : 0] outsideTexture;
+        input [31 : 0] texCoord;
+        outsideTexture = texCoord[15 +: 17] != 0;
     endfunction
 
     // Convert the configured texture size into a 0.5.
@@ -149,6 +179,10 @@ module TextureSampler #(
     reg [31 : 0]                    step0_texelT; // S16.15
     reg                             step0_clampS;
     reg                             step0_clampT;
+    reg                             step0_mirrorS;
+    reg                             step0_mirrorT;
+    reg                             step0_borderS;
+    reg                             step0_borderT;
     reg                             step0_valid;
     reg [USER_WIDTH - 1 : 0]        step0_user;
 
@@ -188,6 +222,10 @@ module TextureSampler #(
         step0_texelT <= s_texelT;
         step0_clampS <= s_clampS;
         step0_clampT <= s_clampT;
+        step0_mirrorS <= s_mirrorS;
+        step0_mirrorT <= s_mirrorT;
+        step0_borderS <= s_borderS;
+        step0_borderT <= s_borderT;
         step0_valid <= s_valid;
         step0_user <= s_user;
     end
@@ -212,6 +250,10 @@ module TextureSampler #(
         reg [31 : 0] texelS1; // S16.15
         reg [31 : 0] texelT0; // S16.15
         reg [31 : 0] texelT1; // S16.15
+        reg          borderU0;
+        reg          borderU1;
+        reg          borderV0;
+        reg          borderV1;
 
         if (enableHalfPixelOffset)
         begin
@@ -228,10 +270,16 @@ module TextureSampler #(
             texelT1 = step0_texelT + convertToOnePointZero(step0_heightPow2minus1);
         end
 
-        step1_texelU0 = clampTexture(texelS0, step0_clampS);
-        step1_texelU1 = clampTexture(texelS1, step0_clampS);
-        step1_texelV0 = clampTexture(texelT0, step0_clampT);
-        step1_texelV1 = clampTexture(texelT1, step0_clampT);
+        step1_texelU0 = clampTexture(mirrorTexture(texelS0, step0_mirrorS), step0_clampS);
+        step1_texelU1 = clampTexture(mirrorTexture(texelS1, step0_mirrorS), step0_clampS);
+        step1_texelV0 = clampTexture(mirrorTexture(texelT0, step0_mirrorT), step0_clampT);
+        step1_texelV1 = clampTexture(mirrorTexture(texelT1, step0_mirrorT), step0_clampT);
+
+        borderU0 = step0_borderS && outsideTexture(texelS0);
+        borderU1 = step0_borderS && outsideTexture(texelS1);
+        borderV0 = step0_borderT && outsideTexture(texelT0);
+        borderV1 = step0_borderT && outsideTexture(texelT1);
+        texelBorder <= { borderV1 | borderU1, borderV1 | borderU0, borderV0 | borderU1, borderV0 | borderU0 };
 
         texelAddr00 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV0[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU0[7 +: 8] >> step0_widthShift });
         texelAddr01 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV0[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU1[7 +: 8] >> step0_widthShift });

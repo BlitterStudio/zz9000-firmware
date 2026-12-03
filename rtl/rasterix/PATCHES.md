@@ -456,3 +456,31 @@ reordering, seeds 1-4).
   seeded synthetic descriptors only; the upstream `Rasterizer.v` it compares against is rebuilt from the vendored one
   by reverting patches 0014 and 0013). `XRES_MODE=1 test/rasterix_walk/run.sh` runs the focused set of raw
   out-of-width descriptors.
+
+## Texture wrap: mirrored repeat and clamp to border
+
+- Files: `RasterIX/RegisterAndDescriptorDefines.vh`, `TextureSampler.v`,
+  `TextureMappingUnit.v`. Upstream blobs `ca565326`, `58dc15c9`, `604b3ccc`;
+  local blobs `66aea9fd`, `feaa79ad`, `3da1a3ab`, in the order of the files.
+- Patch: `patches/0015-texture-wrap-mirror-border.patch`
+- Hazard: the TMU had one clamp bit per axis, so a texture using
+  `GL_MIRRORED_REPEAT` or `GL_CLAMP_TO_BORDER` had to be drawn by the CPU.
+- Change: texture-config bits 16 and 17 select mirrored repeat on S and T,
+  bits 18 and 19 clamp to border. Mirror applies when the axis clamp bit is
+  clear: a tap coordinate with an odd integer part has its 15 fraction bits
+  inverted, which maps texel `i` of `n` to `n - 1 - i` at every mip level.
+  Border applies when the clamp bit is set: `TextureSampler` flags each of the
+  four taps whose coordinate lies outside [0, 1) and `TextureMappingUnit`
+  carries the flags with the filter weights and replaces a flagged tap's
+  stored texel with zero before format unpack. A border tap therefore reads as
+  (0, 0, 0, 1) from RGB565 storage and (0, 0, 0, 0) from RGBA4444 and
+  RGBA5551. Wrapping is decided per tap in the unwrapped texel grid and the
+  bilinear weights are those of the unwrapped coordinate, as GL defines.
+- Default behaviour: with bits 16-19 clear, every address, weight and texel is
+  that of the tree before this patch. Firmware sets the bits only when the
+  wrapper's CSR `0x58` reports `WRAP` (see `rtl/zz9k_rix/README.md`).
+- Verification: `test/rasterix/run_texture_sampler_wrap_sim.sh` (Verilator)
+  compares the four tap addresses and border flags of `TextureSampler` with
+  GL's texel-index rules for repeat, clamp to edge, mirrored repeat and clamp
+  to border on each axis, nearest and linear, sizes 2 to 256 and mip levels 0
+  to 2, including the coordinates on either side of every period edge.

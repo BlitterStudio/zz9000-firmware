@@ -79,7 +79,9 @@ module zz9k_rasterix #(
     output wire m_axi_rready
 );
     localparam [31:0] IDENTITY = 32'h5249_5831; // RIX1
-    localparam [31:0] VERSION = 32'h0002_0002;
+    localparam [31:0] VERSION = 32'h0002_0003;
+    // CSR 0x58 TEXTURE: bit 0 WRAP, the TMU texture-config mirror and border bits.
+    localparam [31:0] TEXTURE_CAPS = 32'h0000_0001;
     localparam STENCIL_ENABLED = (ENABLE_STENCIL == 1);
     reg [C_S_AXI_ADDR_WIDTH-1:0] write_addr;
     reg [31:0] write_data;
@@ -156,6 +158,7 @@ module zz9k_rasterix #(
             6'h13: read_value = dbg_last_araddr;
             6'h14: read_value = {26'd0, dbg_last_arid};
             6'h15: read_value = STENCIL_ENABLED ? 32'h5354_4e31 : 32'd0; // STN1
+            6'h16: read_value = TEXTURE_CAPS;
             default: read_value = 32'd0;
         endcase
     end
