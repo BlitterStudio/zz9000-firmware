@@ -528,22 +528,39 @@ reordering, seeds 1-4).
   random clamps against an integer reference that compares
   `step * m * 2^e` with `3 * 2^(k + 20)` for each level `k`, the step taken
   exactly from the coordinate difference.
-- Cost of patches 0015 and 0016 together, 2026-12-03 stencil builds of
+
+## TMU: registered border texels
+
+- Files: `RasterIX/TextureMappingUnit.v` (blob `34bd7cba` after patch 0016,
+  `a85c92b0` after this patch).
+- Patch: `patches/0017-tmu-register-border-texels.patch`
+- Hazard: patch 0015 put the border select between the block RAM of
+  `textureReadConcat` and the multipliers of `texFilter`. Once patch 0016
+  carried the full texel step, a C28 build placed that path at 0.009 ns
+  setup slack, under the 0.100 ns floor of the timing gate.
+- Change: the border-zeroed raw texels, the sub-texel coordinates and the
+  colours and user data that travel with them are registered before format
+  unpack. The stage runs on the filter's clock enable like the rest of the
+  pipeline, and its valid bit resets. The TMU becomes fifteen cycles deep.
+- Default behaviour: every texel, weight and colour is the one before this
+  patch, one cycle later.
+- Verification: the capture replays in `test/rix_xsim/README.md` and
+  `run_tp_scenes.py --expect refs/frames.sha256`.
+- Cost of patches 0015 to 0017 together, 2026-12-03 stencil builds of
   master `a2997c41` against this branch, same strategies (Vivado 2018.3):
 
-  | Build | LUTs | Slices | DSPs | `clk_fpga_0` setup | Overall setup |
-  | --- | --- | --- | --- | --- | --- |
-  | C28 master | 34,069 | 12,940 (97.29%) | 84 | 0.316 ns | 0.161 ns |
-  | C28 patched | 34,039 | 12,915 (97.11%) | 85 | 0.164 ns | 0.164 ns |
-  | E7M master | 34,128 | 12,952 (97.38%) | 84 | 0.206 ns | 0.206 ns |
-  | E7M patched | 34,020 | 12,843 (96.56%) | 85 | 0.199 ns | 0.199 ns |
+  | Build | LUTs | Registers | Slices | DSPs | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | C28 master | 34,069 | 46,175 | 12,940 (97.29%) | 84 | 0.316 ns | 0.161 ns |
+  | C28 patched | 33,969 | 46,265 | 12,887 (96.89%) | 85 | 0.208 ns | 0.208 ns |
+  | E7M master | 34,128 | 46,179 | 12,952 (97.38%) | 84 | 0.206 ns | 0.206 ns |
+  | E7M patched | 34,081 | 46,265 | 12,940 (97.29%) | 85 | 0.180 ns | 0.180 ns |
 
-  TMU0 grows from 1,655 to 1,762 LUTs, 1,623 to 1,658 registers and 32 to 33
-  DSPs (C28). `lodCalculator` grows from 80 to 114 LUTs and takes the DSP for
-  the mantissa product; `textureSampler` goes from 445 to 434 LUTs and
-  `textureReadConcat` from 338 to 355. Block RAM stays at 77.5 tiles. The
-  device totals move by placement noise. Both
-  patched images pass the timing gate; the worst `clk_fpga_0` path of the
-  patched C28 build runs from `rasterizer/regW2` to `m_rr_tindex` in the
-  unchanged rasterizer, and the master build's from register 12 of the
-  render-config bank into the texture-environment multiplier.
+  In the C28 build TMU0 grows from 1,655 to 1,727 LUTs, 1,623 to 1,757
+  registers and 32 to 33 DSPs. `lodCalculator` grows from 80 to 143 LUTs and
+  from 23 to 52 registers and takes the DSP for the mantissa product;
+  `textureSampler` goes from 445 to 433 LUTs. Block RAM stays at 77.5 tiles,
+  and the device LUT and slice totals move by placement noise. Both patched
+  images pass the timing gate. In both, as in the C28 master build, the worst
+  `clk_fpga_0` path runs from register 12 of the render-config bank into the
+  texture-environment multiplier, which these patches do not change.
