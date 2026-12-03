@@ -231,9 +231,10 @@ full matrix, the stream-level MMIO frame) byte for byte.
 
 Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT`. It emits `blended_quad`, `gears`,
-`textured_lightmap`, `plain_textured`, and `glquake_like` directories
-containing `commands.hex`, `ddr.hex`, and `cpu.ppm`; replay each directory
-with `run_xsim.bat ROOT OUT SCENE LATENCY`.
+`textured_lightmap`, `plain_textured`, `glquake_like`, `wrap_mirror`,
+`wrap_border` and `lod_levels` directories containing `commands.hex`,
+`ddr.hex`, and `cpu.ppm`; replay each directory with
+`run_xsim.bat ROOT OUT SCENE LATENCY`.
 
 `plain_textured` is one unit-0 texture draw. `textured_lightmap` is the
 two-pass lightmap mapping (unit 0, then `GL_EQUAL` with `DST_COLOR,ZERO`).
@@ -254,6 +255,34 @@ The EF replay ends at the CPU hand-off, so compare `frame.ppm` with
 loads the replayed `frame.ppm` into the live RGB565 target and finishes the
 frame through the production drain/convert and CPU fallback path into
 `composite.ppm`, which is compared with `cpu.ppm`.
+
+`wrap_mirror`, `wrap_border` and `lod_levels` run with the texture capability
+word (CSR `0x58`) the image reports: `WRAP` for the first two, `WRAP|LOD` for
+the third, and 0 for every other scene, so the older scenes' streams do not
+change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
+coordinates from -1.25 to 2.25, one quad nearest and one linear: mirrored
+repeat on both axes, and clamp to border with an RGB (RGB565-stored) and an
+RGBA (RGBA4444-stored, blended) texture.  Every colour component is a
+multiple of 17, so RGBA4444 holds it exactly.  On the 2026-12-03 replay
+(`LATENCY=2`) every pixel was within 2 LSB of the CPU reference with no
+coverage mismatch: a tap that read the wrong texel or missed the border
+would differ by 8 LSB or more.  The remaining differences are uniform per
+texel colour (RasterIX's conversion to RGB565, as in `textured_lightmap`) and
+the bilinear weights of the linear quad.
+
+`lod_levels` uploads a 64x64 texture whose seven levels are solid,
+different colours and draws five axis-aligned quads: a base level without
+mipmapping, a minimum LOD, a maximum LOD, and a negative and a positive
+fractional bias, each scaled so the level is at least 0.2 away from both the
+CPU's and RasterIX's rounding points.  The capture checks the register-19
+word of each quad and the CPU level colours.  On the replay every quad
+sampled its expected level except one full row and one full column in each of
+the two biased quads (446 pixels), which RasterIX drew one level coarser.
+The same capture without LOD controls (five plain mipmapped quads, no
+register 19) also has a row and a column of wrong levels in one quad, and a
+few single pixels in another, on the RTL before these patches, and its frame
+is byte-identical on the patched RTL.  The difference therefore predates the
+LOD register; its cause is not identified yet.
 
 `run_xsim.bat ROOT OUT SCENE LATENCY` automatically selects capture mode when
 `OUT\SCENE\commands.hex` (or the singular `command.hex`) and `ddr.hex` exist.

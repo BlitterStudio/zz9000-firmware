@@ -3008,6 +3008,27 @@ static void test_rasterix_lod_follows_parameter_changes(void)
     printf("PASS: test_rasterix_lod_follows_parameter_changes\n");
 }
 
+/* A wrap that returns to GL_REPEAT in a later frame clears the mirror bit
+ * of the next texture word. */
+static void test_rasterix_wrap_returns_to_repeat(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirrored S");
+    assert(r.word[0] == 0x00010022U);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "repeat again");
+    assert(r.word[0] == 0x00000022U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_returns_to_repeat\n");
+}
+
 /* Without the capability nothing about the routing changes: register 19 is
  * never written, a texture with LOD controls or a unit with a bias is a CPU
  * draw for the reason it always was, and a default texture is a card draw. */
@@ -3347,6 +3368,7 @@ int main(void)
     test_rasterix_wrap_packed_draw();
     test_rasterix_lod_register_words();
     test_rasterix_lod_follows_parameter_changes();
+    test_rasterix_wrap_returns_to_repeat();
     test_rasterix_lod_without_capability();
     test_rasterix_lod_cpu_cases();
     test_rasterix_lod_incomplete_chain();
