@@ -70,7 +70,10 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
 localparam OP_RENDER_CONFIG_COLOR_BUFFER_ADDR = 16 * OP_RENDER_CONFIG_REG_WIDTH;
 localparam OP_RENDER_CONFIG_DEPTH_BUFFER_ADDR = 17 * OP_RENDER_CONFIG_REG_WIDTH;
 localparam OP_RENDER_CONFIG_STENCIL_BUFFER_ADDR = 18 * OP_RENDER_CONFIG_REG_WIDTH;
-localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 19;
+// ZZ9000: TMU level clamps and LOD bias (see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD below).
+localparam OP_RENDER_CONFIG_TMU0_TEXTURE_LOD = 19 * OP_RENDER_CONFIG_REG_WIDTH;
+localparam OP_RENDER_CONFIG_TMU1_TEXTURE_LOD = 20 * OP_RENDER_CONFIG_REG_WIDTH;
+localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 21;
 
 
 
@@ -304,6 +307,25 @@ localparam RENDER_CONFIG_TMU_TEXTURE_BORDER_T_SIZE = 1;
 localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA4444 = 0;
 localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA5551 = 1;
 localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGB565 = 2;
+
+// OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
+// OP_RENDER_CONFIG_TMU1_TEXTURE_LOD
+//  +---------------------------------------------------------------------------------------------------------+
+//  | 1'hx enable | 9'hx reserved | 6'hx bias exponent | 8'hx bias mantissa | 4'hx max level | 4'hx min level |
+//  +---------------------------------------------------------------------------------------------------------+
+// ZZ9000: with enable set the LOD bias b, 2^b = 2^exponent * mantissa / 128 (exponent is
+// signed), scales the texel step before the mip level is chosen, and the level is clamped
+// to [min level, max level]; without mipmapping the level is the min level.  With enable
+// clear the TMU selects levels as before (min 0, max 15, no bias).
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS = 0;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE = 4;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_SIZE = 4;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_SIZE;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE = 8;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE = 6;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS = 31;
 
 // OP_RENDER_CONFIG_Y_OFFSET
 //  +-----------------------------------------+

@@ -29,7 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
-| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border (below). Images built before this register read 0. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Both are described below. Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -130,6 +130,20 @@ value zero, which unpacks to (0, 0, 0, 1) for RGB565 and (0, 0, 0, 0) for
 RGBA4444 and RGBA5551.  An image without the `WRAP` capability ignores bits
 16-19 and samples with repeat or clamp to edge, so firmware MUST NOT set them
 unless CSR `0x58` bit 0 is set.
+
+Render-config register 19 (`TMU0_TEXTURE_LOD`, register 20 for TMU1 in a
+two-TMU build) sets level clamps and an LOD bias.  Bit 31 enables it; while it
+is clear, which is the state after configuration, the TMU selects levels as
+before.  Bits 3:0 are the minimum level, bits 7:4 the maximum level, bits 15:8
+a bias mantissa `m` and bits 21:16 a signed bias exponent `e`, so the bias `b`
+is given by 2^b = 2^e * m / 128 (`m` from 128 to 255 covers a whole step).
+The TMU's texel step `s` is the larger change of the S and T coordinates, in
+level-0 texels, between a pixel and its diagonal neighbour.  The selected
+level is the largest `k` with `s * 2^b >= 1.5 * 2^(k - 1)`, or 0 when there
+is none, clamped to the minimum and maximum level.  Without mipmapping
+(min-filter bit clear) the level is the minimum level.  A base level is
+expressed as the minimum level.  Firmware MUST NOT write registers 19 and 20
+unless CSR `0x58` bit 1 is set: an older image has 19 render-config registers.
 
 A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
 accepts a stencil target: one byte per pixel, `width` bytes per row, in the

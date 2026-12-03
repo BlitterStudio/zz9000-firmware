@@ -178,6 +178,7 @@ jobs:
           bash test/zorro_order/run_verilator.sh
           bash test/rasterix/run_texenv_modulate_sim.sh
           bash test/rasterix/run_texture_sampler_wrap_sim.sh
+          bash test/rasterix/run_lod_calculator_sim.sh
           bash test/rasterix_walk/run.sh --quick
       - name: Video codec regression suite
         run: make -C test/video_codec test

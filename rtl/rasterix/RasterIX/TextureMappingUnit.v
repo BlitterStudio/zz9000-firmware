@@ -19,7 +19,7 @@
 // It samples a texel from the texture memory, filters it and 
 // executes the texture environment.
 // Pipelined: yes
-// Depth: 13 cycles
+// Depth: 14 cycles
 module TextureMappingUnit
 #(
     parameter USER_WIDTH  = 1,
@@ -43,6 +43,8 @@ module TextureMappingUnit
     input  wire [31 : 0]                confFunc, // See TexEnv for more documentation
     input  wire [PIXEL_WIDTH - 1 : 0]   confTextureEnvColor, // CONSTANT
     input  wire [31 : 0]                confTextureConfig,
+    // ZZ9000: level clamps and LOD bias, see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
+    input  wire [31 : 0]                confTextureLod,
     input  wire                         confEnable,
 
     // Texture memory read address channel
@@ -94,6 +96,14 @@ module TextureMappingUnit
     wire                        step0_valid;
     wire [USER_WIDTH - 1 : 0]   step0_user;
 
+    // ZZ9000: with the LOD register disabled the calculator selects levels as
+    // before: no bias (2^0 * 128 / 128) and levels 0 to 15.
+    wire       lodEnable = confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS];
+    wire [3:0] lodMinLevel = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE] : 4'd0;
+    wire [3:0] lodMaxLevel = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_SIZE] : 4'd15;
+    wire [7:0] lodBiasMantissa = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE] : 8'd128;
+    wire [5:0] lodBiasExponent = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE] : 6'd0;
+
     generate 
         if (ENABLE_LOD_CALC)
         begin
@@ -104,6 +114,10 @@ module TextureMappingUnit
                 .resetn(resetn),
 
                 .confEnable(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS +: RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE]),
+                .confMinLevel(lodMinLevel),
+                .confMaxLevel(lodMaxLevel),
+                .confBiasMantissa(lodBiasMantissa),
+                .confBiasExponent(lodBiasExponent),
 
                 .s_valid(s_valid),
                 .s_ready(s_ready),

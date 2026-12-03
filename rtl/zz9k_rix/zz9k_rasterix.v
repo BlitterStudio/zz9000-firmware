@@ -80,8 +80,9 @@ module zz9k_rasterix #(
 );
     localparam [31:0] IDENTITY = 32'h5249_5831; // RIX1
     localparam [31:0] VERSION = 32'h0002_0003;
-    // CSR 0x58 TEXTURE: bit 0 WRAP, the TMU texture-config mirror and border bits.
-    localparam [31:0] TEXTURE_CAPS = 32'h0000_0001;
+    // CSR 0x58 TEXTURE: bit 0 WRAP, the TMU texture-config mirror and border
+    // bits; bit 1 LOD, the TMU level clamp and LOD bias registers.
+    localparam [31:0] TEXTURE_CAPS = 32'h0000_0003;
     localparam STENCIL_ENABLED = (ENABLE_STENCIL == 1);
     reg [C_S_AXI_ADDR_WIDTH-1:0] write_addr;
     reg [31:0] write_data;

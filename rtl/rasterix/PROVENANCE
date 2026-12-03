@@ -15,6 +15,6 @@ HyperRAM, simulations, and unrelated third-party IP. ZZ9000-specific
 integration is exclusively in rtl/zz9k_rix/.
 
 Local changes are documented in `PATCHES.md`; those kept as patch files are
-`patches/0001` through `0015`. `test/rasterix/run.sh` byte-compares every
+`patches/0001` through `0016`. `test/rasterix/run.sh` byte-compares every
 vendored file against the pinned upstream revision except exactly the
 documented paths.
