@@ -240,13 +240,23 @@ RGBA4444 texture, while the CPU samples (0, 0, 0, 0) from every texture.
 Draws with a border wrap run on RasterIX only where the result is the same.
 An RGBA4444 texture is fine in every classic environment. An RGB565 texture
 is fine when the draw enables neither blending nor the alpha test and the
-environment is not `DECAL`, or when it is an RGB texture under `REPLACE`,
-whose alpha comes from the fragment on the CPU. Under `GL_COMBINE` the CPU
+environment is not `DECAL`. An RGB texture under `REPLACE` has no exception:
+the CPU keeps the fragment alpha there, while RasterIX takes the alpha from
+the texture, which reads 1 outside the image. Under `GL_COMBINE` the CPU
 reads alpha 1 from RGB and luminance textures and alpha 0 from the other
 classes, so a draw runs on RasterIX when the storage gives the same alpha:
 RGB565 for those two classes and RGBA4444 for the rest. The second pass of
 the lightmap path always qualifies, because it modulates without blending or
 the alpha test. Mirrored repeat has no such condition.
+
+Texture coordinates above 4 in magnitude on a draw with a mirrored or border wrap are
+not wrapped back by whole tiles, as repeat draws still are: an odd number of
+tiles would swap the mirror direction, and a border or clamped axis has no
+tile to remove. The firmware scales the texture coordinates of each vertex
+together with their Q instead, which keeps the ratio the TMU samples. A
+vertex whose ratio on a mirrored or border axis reaches 32768, half of what
+the TMU's S16.15 coordinate holds, sends the draw to the CPU. This applies to
+unit 0 and to the second pass of the lightmap path alike.
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
@@ -289,8 +299,10 @@ chain. Levels outside that range may be undefined. A mipmapped texture with
 default controls and no bias still needs every level of its chain. A base level above
 0 also needs the base image stored at the size the application defined, not
 resampled to a power of two, so that the step the TMU measures in level 0
-texels matches the CPU renderer's, and an opaque RGB565 image must not have
-dropped alpha from that level. Every other case stays on the CPU. That
+texels matches the CPU renderer's. An opaque RGB565 image must not have
+dropped alpha from any level the clamps can select, which is every level from
+the lowest to the highest the register allows, not only the base level.
+Every other case stays on the CPU. That
 includes a base level above the max level, a base level with no image, and
 a base image of another class than level 0. The fallback reason is `gl13
 texturing` when the CPU renderer samples no image, and `texture filter` when

@@ -489,10 +489,12 @@ static int texture_sampler_supported(const MiniGLRixBackend *backend,
  * (ext_classic), so the two agree when the storage has alpha.  Opaque
  * storage differs in alpha only, which changes the colour just where alpha
  * is observed (blend or alpha test) and in GL_DECAL, whose colour mixes by
- * texture alpha.  GL_REPLACE of an RGB texture takes its alpha from the
- * fragment on the CPU, so the border adds no divergence there.  GL_COMBINE
- * applies the class (ext_apply_class): RGB and LUMINANCE read alpha 1, the
- * other classes 0, and that must equal what the storage gives. */
+ * texture alpha.  GL_REPLACE needs no exception for an RGB texture: the CPU
+ * keeps the fragment alpha for it, but the mapping takes the alpha from the
+ * texture, so a border fragment would write alpha 1 where the CPU has the
+ * fragment's own.  GL_COMBINE applies the class (ext_apply_class): RGB and
+ * LUMINANCE read alpha 1, the other classes 0, and that must equal what the
+ * storage gives. */
 static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t environment,
                                 uint32_t enabled_flags)
 {
@@ -508,8 +510,6 @@ static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t enviro
         return 1;
     if (environment == GL_DECAL)
         return 0;
-    if (environment == GL_REPLACE && texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB)
-        return 1;
     return (enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) == 0U;
 }
 
@@ -606,16 +606,22 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     if ((*needed & ~texture->required_levels) != 0U ||
         (texture->levels & *needed) != *needed)
         return 0;
-    if (first != 0U &&
-        (texture_level_resampled(texture, (uint8_t)first) ||
-         (texture->format == RIX_TEXTURE_RGB565 &&
-          (texture_level_loss(texture, (uint8_t)first) & RIX_COMBINE_ALPHA) != 0U)))
+    if (first != 0U && texture_level_resampled(texture, (uint8_t)first))
         return 0;
     low = first;
     high = last;
     if (mip && control->min_lod <= control->max_lod) {
         low = first + lod_clamp_offset(control->min_lod, (uint8_t)(last - first));
         high = first + lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
+    }
+    /* The clamps can select any level from low to high, not just the base
+     * level, and an RGB565 chain drops alpha a deeper level holds. */
+    if (texture->format == RIX_TEXTURE_RGB565) {
+        unsigned level;
+
+        for (level = low > 1U ? low : 1U; level <= high; ++level)
+            if ((texture_level_loss(texture, (uint8_t)level) & RIX_COMBINE_ALPHA) != 0U)
+                return 0;
     }
     lod->enable = 1U;
     lod->min_level = (uint8_t)low;
@@ -3430,25 +3436,43 @@ static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *sour
     return 1;
 }
 
+/* The S16.15 coordinate the TMU computes holds magnitudes below 2^16.  A
+ * mirrored or border axis cannot take a coordinate much beyond that: a
+ * border tap would wrap back into the image.  Half the range is allowed. */
+#define BACKEND_TEXCOORD_LIMIT 32768.0f
+
 /* Legacy setup subtracts whole tiles for large coordinates. That only
- * preserves sampling on a repeating axis with unit Q. Scale homogeneous
- * S,T,Q together to keep the ratios while avoiding that adjustment. */
-static void backend_combine_texcoords(const MiniGLRixRecordedOp *op, RixVertex *v, unsigned count)
+ * preserves sampling on a repeating axis with unit Q: on a mirrored axis an
+ * odd number of tiles flips the parity, and a border or clamped axis has no
+ * tile to subtract.  Scale homogeneous S,T,Q together to keep the ratios
+ * while avoiding that adjustment.  GL_COMBINE draws and draws with a
+ * mirrored or border wrap need it; the classic repeat and clamp draws of an
+ * image without those wraps keep the legacy adjustment.  Returns 0 when a
+ * mirrored or border axis has a vertex ratio beyond BACKEND_TEXCOORD_LIMIT
+ * (or not a finite one), which the TMU would not sample as the CPU does. */
+static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combine,
+                                     RixVertex *v, unsigned count)
 {
+    int extended_s = wrap_extended(wrap_s), extended_t = wrap_extended(wrap_t);
     float extent = 4.0f, scale;
     int exp, projective = 0;
     unsigned i;
 
+    if (!combine && !extended_s && !extended_t)
+        return 1;
     for (i = 0U; i < count; ++i) {
-        float s = fabsf(v[i].s), t = fabsf(v[i].t);
+        float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
 
+        if ((extended_s && !(s < BACKEND_TEXCOORD_LIMIT * q)) ||
+            (extended_t && !(t < BACKEND_TEXCOORD_LIMIT * q)))
+            return 0;
         if (s > extent) extent = s;
         if (t > extent) extent = t;
         projective |= v[i].q != 1.0f;
     }
     if (extent == 4.0f || !isfinite(extent) ||
-        (!projective && op->wrap_s == GL_REPEAT && op->wrap_t == GL_REPEAT))
-        return;
+        (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT))
+        return 1;
     (void)frexpf(extent, &exp);
     scale = ldexpf(1.0f, 2 - exp);
     for (i = 0U; i < count; ++i) {
@@ -3456,6 +3480,7 @@ static void backend_combine_texcoords(const MiniGLRixRecordedOp *op, RixVertex *
         v[i].t *= scale;
         v[i].q *= scale;
     }
+    return 1;
 }
 
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
@@ -3507,8 +3532,11 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
-        if (op->state.rix_combine_inputs != 0U)
-            backend_combine_texcoords(op, vertices, 3U);
+        if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
+                                       op->state.rix_combine_inputs != 0U, vertices, 3U)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+            return 0;
+        }
     }
     if (passes == 2U) {
         texture1_vertices[0] = vertices[0];
@@ -3523,6 +3551,11 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         texture1_vertices[2].s = c->s1;
         texture1_vertices[2].t = c->t1;
         texture1_vertices[2].q = c->q1;
+        if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
+                                       texture1_vertices, 3U)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
+            return 0;
+        }
     }
     /* The triangle words are known before setup runs; when the current
      * buffer certainly has room (the complement of the flush condition
@@ -3707,9 +3740,9 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     constant.s = vertex->s;
     constant.t = vertex->t;
     constant.q = vertex->q;
-    if (op->state.rix_combine_inputs != 0U)
-        backend_combine_texcoords(op, &constant, 1U);
-    if (!rix_setup_constants(&attrs, &constant))
+    if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t, op->state.rix_combine_inputs != 0U,
+                                   &constant, 1U) ||
+        !rix_setup_constants(&attrs, &constant))
         return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
 #ifndef MINIGL_RIX_POINT_PAIR_ONLY
     single = rix_setup_square(out0, &attrs,

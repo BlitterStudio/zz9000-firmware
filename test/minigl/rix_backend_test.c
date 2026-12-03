@@ -3723,9 +3723,15 @@ static void test_texture_wrap_capability_and_border_exactness(void)
         { "alpha class 4444 modulate blend", wrap, alpha, translucent, 4, 4, WRAP_BORDER,
           WRAP_BORDER, GL_MODULATE, blend, 0, 1,
           size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
-        /* RGB565 storage reads (0,0,0,1): fine until alpha is observed. */
+        /* RGB565 storage reads (0,0,0,1): fine until alpha is observed, and
+         * GL_REPLACE of an RGB texture is no exception: the CPU keeps the
+         * fragment alpha, the mapping takes the texture's. */
         { "rgb replace blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE,
-          blend, 0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+          blend, 0, 0, 0U },
+        { "rgb replace alpha test", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, ZZ9K_MGL_STATE_ALPHA_TEST, 0, 0, 0U },
+        { "rgb replace", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
         { "rgb modulate", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE, 0U, 0,
           1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
         { "rgb modulate blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE,
@@ -4077,9 +4083,17 @@ static void test_lod_register_words(void)
         { .name = "base 2 of an opaque 565 image with translucent levels", .cap = LOD_CAP,
           LOD_FLAT, .levels = LOD_ALL_LEVELS, .opaque_base = 1,
           .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = filter },
-        { .name = "opaque 565 image, base level 0", .cap = LOD_CAP, LOD_MIP,
+        /* The clamps can select a translucent level of an opaque 565 image:
+         * every level from the lowest to the highest selected is checked. */
+        { .name = "opaque 565 image, translucent levels selected", .cap = LOD_CAP, LOD_MIP,
           .levels = LOD_ALL_LEVELS, .opaque_base = 1,
-          .lod = { -1000.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008030U },
+          .lod = { -1000.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "opaque 565 image, min LOD 1", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { 1.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "opaque 565 image, level 0 only", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { -1000.0f, 0.2f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008000U },
     };
     size_t index;
 

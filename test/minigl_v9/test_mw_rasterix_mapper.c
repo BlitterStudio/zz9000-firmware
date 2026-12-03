@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,6 +87,11 @@ static unsigned s_texture_word_count;
 static uint32_t s_texture_words[8];
 static unsigned s_lod_word_count;
 static uint32_t s_lod_words[8];
+/* S/Q and T/Q of each triangle descriptor sent while texture words are
+ * captured: the texture coordinate at the descriptor's origin of a triangle
+ * whose vertices all carry one coordinate. */
+static unsigned s_descriptor_count;
+static float s_descriptor_ratio[8][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -144,6 +150,23 @@ static void mock_render_packet(struct mock_platform *p)
                      * right texel. Legacy tile subtraction would select left. */
                     if (s > 4.99f * q && s < 5.01f * q)
                         ++s_tex_clamped_draws;
+                }
+            }
+            if (s_capture_texture_words) {
+                uint32_t offset;
+
+                for (offset = 0U; offset < words; offset += RIX_TRIANGLE_WORDS) {
+                    const uint32_t *descriptor = &p->packet[index + 1U + offset];
+                    float s, t, q;
+
+                    memcpy(&s, &descriptor[RIX_WORD_TEXTURE], sizeof(s));
+                    memcpy(&t, &descriptor[RIX_WORD_TEXTURE + 1U], sizeof(t));
+                    memcpy(&q, &descriptor[RIX_WORD_TEXTURE + 2U], sizeof(q));
+                    assert(s_descriptor_count <
+                           sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
+                    s_descriptor_ratio[s_descriptor_count][0] = s / q;
+                    s_descriptor_ratio[s_descriptor_count][1] = t / q;
+                    ++s_descriptor_count;
                 }
             }
             index += words;
@@ -2314,11 +2337,16 @@ static void wrap_params(mw_ctx *c, uint32_t name, uint32_t filter, uint32_t wrap
     wire_param(c, name, MW_GL_TEXTURE_WRAP_T, wrap_t);
 }
 
+/* The texture coordinates of the next wrap draw, three S/T pairs, when a
+ * test sets them; otherwise the draws span -1.25 to 2.25 on both axes. */
+static const float (*s_wrap_st)[2];
+
 /* A triangle whose texture coordinates span -1.25 to 2.25 on both axes. */
 static void wrap_draw(mw_ctx *c)
 {
     static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
-    static const float st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    static const float default_st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    const float (*st)[2] = s_wrap_st != NULL ? s_wrap_st : default_st;
     static uint8_t packet[24 + 8 + 3 * 76];
     uint32_t payload = 8U + 3U * 76U;
     uint8_t *q = packet + 32;
@@ -2368,7 +2396,8 @@ static int s_wrap_packed;
 static void wrap_draw_packed(mw_ctx *c)
 {
     static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
-    static const float st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    static const float default_st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    const float (*st)[2] = s_wrap_st != NULL ? s_wrap_st : default_st;
     static uint8_t packet[24 + 12 + 4 * (11 + 3 * 5)];
     uint32_t payload = 12U + 4U * (11U + 3U * 5U);
     uint8_t *q = packet + 24;
@@ -2410,6 +2439,7 @@ static struct wrap_result wrap_run(mw_ctx *c)
 
     minigl_raster_reset_frame_counters();
     s_texture_word_count = 0U;
+    s_descriptor_count = 0U;
     s_lod_word_count = 0U;
     s_mock.submissions = 0U;
     s_capture_texture_words = 1;
@@ -2558,13 +2588,14 @@ struct wrap_kind {
 
 /* The border tap reads texel zero: (0,0,0,0) from RGBA4444 storage, (0,0,0,1)
  * from RGB565.  Opaque storage only matches the CPU's (0,0,0,0) where alpha
- * is not observed (blend, alpha test) and GL_DECAL does not weigh by it;
- * REPLACE of an RGB texture takes the fragment alpha on the CPU already.
+ * is not observed (blend, alpha test) and GL_DECAL does not weigh by it.
+ * That holds for REPLACE of an RGB texture too: the CPU keeps the fragment
+ * alpha there, RasterIX takes the texture's, 1 outside the image.
  * GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
 static const struct wrap_kind s_wrap_kinds[] = {
     { "RGBA 4444",         0x1908, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "RGBA opaque 565",   0x1908, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
-    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 1, 0, 1 } },
+    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
     { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
     { "LUM_ALPHA 4444",    0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "LUM_ALPHA opaque",  0x190a, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
@@ -2619,6 +2650,13 @@ static void test_rasterix_border_class_and_format(void)
         wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
         r = wrap_run(c);
         if (k->hardware[4])
+            wrap_expect_hardware(&r, k->name);
+        else
+            wrap_expect_cpu(&r, k->name);
+        /* REPLACE observes the alpha the same way, RGB textures included. */
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        r = wrap_run(c);
+        if (k->hardware[3])
             wrap_expect_hardware(&r, k->name);
         else
             wrap_expect_cpu(&r, k->name);
@@ -3327,6 +3365,244 @@ static void test_rasterix_lod_packed_draw(void)
     printf("PASS: test_rasterix_lod_packed_draw\n");
 }
 
+/* ---- Texture coordinates beyond +-4 ----
+ *
+ * RasterIX setup subtracts whole tiles from coordinates beyond +-4, which
+ * only a repeating axis survives.  Every vertex of the triangle carries one
+ * coordinate, so the S/Q and T/Q of a descriptor are that coordinate itself
+ * wherever the triangle is sampled; a subtracted tile shows as a shift of the
+ * ratio.  5.25 on a mirrored axis would become 0.25 and sample the mirror
+ * image, and a border axis would sample the image instead of the border. */
+
+static int wrap_ratio_matches(unsigned index, float s, float t)
+{
+    float bound_s = 1e-4f * (fabsf(s) > 1.0f ? fabsf(s) : 1.0f);
+    float bound_t = 1e-4f * (fabsf(t) > 1.0f ? fabsf(t) : 1.0f);
+
+    return fabsf(s_descriptor_ratio[index][0] - s) <= bound_s &&
+           fabsf(s_descriptor_ratio[index][1] - t) <= bound_t;
+}
+
+static unsigned wrap_ratio_count(float s, float t)
+{
+    unsigned index, count = 0U;
+
+    for (index = 0U; index < s_descriptor_count; ++index)
+        count += (unsigned)wrap_ratio_matches(index, s, t);
+    return count;
+}
+
+static void wrap_expect_ratio(const char *what, float s, float t)
+{
+    if (s_descriptor_count == 0U || wrap_ratio_count(s, t) != s_descriptor_count) {
+        unsigned index;
+
+        fprintf(stderr, "FAIL %s: expected texture coordinate (%g, %g) in %u descriptors\n",
+                what, s, t, s_descriptor_count);
+        for (index = 0U; index < s_descriptor_count; ++index)
+            fprintf(stderr, "  descriptor %u: (%g, %g)\n", index,
+                    s_descriptor_ratio[index][0], s_descriptor_ratio[index][1]);
+        assert(0);
+    }
+}
+
+static void test_rasterix_wrap_large_coordinates(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t wrap_s, wrap_t;
+        float s, t;
+    } cases[] = {
+        { "mirror both", MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT, 5.25f, -5.75f },
+        { "mirror S, repeat T", MW_GL_MIRRORED_REPEAT, MW_GL_REPEAT, 5.25f, -5.75f },
+        { "mirror S, clamp T", MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP, 6.5f, 7.25f },
+        { "border both", MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER, 5.25f, -5.75f },
+        { "repeat S, border T", MW_GL_REPEAT, MW_GL_CLAMP_TO_BORDER, -9.5f, 5.25f },
+        { "mirror S, border T", MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER, 200.25f, -6.5f },
+        { "border, far inside the range", MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT,
+          20000.5f, -20000.5f },
+    };
+    unsigned packed, index;
+
+    for (packed = 0U; packed < 2U; ++packed) {
+        s_wrap_packed = (int)packed;
+        for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+            const float st[3][2] = { { cases[index].s, cases[index].t },
+                                     { cases[index].s, cases[index].t },
+                                     { cases[index].s, cases[index].t } };
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+            struct wrap_result r;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_params(c, 1, 0x2600U, cases[index].wrap_s, cases[index].wrap_t);
+            s_wrap_st = st;
+            r = wrap_run(c);
+            s_wrap_st = NULL;
+            wrap_expect_hardware(&r, cases[index].name);
+            wrap_expect_ratio(cases[index].name, cases[index].s, cases[index].t);
+            wrap_close(c);
+        }
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_wrap_large_coordinates\n");
+}
+
+/* The second pass of the lightmap path takes the lightmap's own coordinates
+ * and wraps; the diffuse pass of repeating axes keeps the tile subtraction.
+ * A coordinate on a mirrored or border axis beyond what the TMU holds stays
+ * on the CPU, and so does nothing else about a repeating axis. */
+static void test_rasterix_wrap_large_coordinates_second_pass(void)
+{
+    static const float st[3][2] = { { 5.25f, -5.75f }, { 5.25f, -5.75f }, { 5.25f, -5.75f } };
+    static const float far_st[3][2] = { { 40000.0f, 0.5f }, { 40000.0f, 0.5f },
+                                        { 40000.0f, 0.5f } };
+    static const uint32_t extended[] = { MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER };
+    unsigned index;
+    mw_ctx *c;
+    struct wrap_result r;
+
+    for (index = 0U; index < 2U; ++index) {
+        c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_upload(c, 2, 0x1908, 136U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2601U, extended[index], extended[index]);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        wrap_state(c, MW_DEPTH_TEST, 1);
+        wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+        wrap_state(c, MW_DEPTH_MASK, 1);
+        s_wrap_st = st;
+        r = wrap_run(c);
+        s_wrap_st = NULL;
+        assert(r.hardware == 1U && r.software == 0U && r.words == 2U);
+        /* The repeating diffuse pass drops the tiles as it always did, the
+         * lightmap pass keeps its coordinate. */
+        assert(s_descriptor_count == 2U);
+        assert(wrap_ratio_count(0.25f, -0.75f) == 1U);
+        assert(wrap_ratio_count(5.25f, -5.75f) == 1U);
+        /* Beyond the range of a mirrored or border axis. */
+        s_wrap_st = far_st;
+        r = wrap_run(c);
+        s_wrap_st = NULL;
+        assert(r.hardware == 0U && r.software == 1U);
+        wrap_close(c);
+    }
+
+    /* One draw alone, past the range of a border axis; a repeating axis
+     * takes any coordinate. */
+    c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_REPEAT);
+    s_wrap_st = far_st;
+    r = wrap_run(c);
+    assert(r.hardware == 0U && r.software == 1U);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat far coordinate");
+    wrap_close(c);
+
+    /* Without the capability repeat keeps the tile subtraction. */
+    c = wrap_open(0U);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    s_wrap_st = st;
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat without capability");
+    wrap_expect_ratio("repeat without capability", 0.25f, -0.75f);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_large_coordinates_second_pass\n");
+}
+
+/* ---- LOD metadata follows level definitions ---- */
+
+/* One level of a 4x4 RGBA texture, `size` texels square, solid white with
+ * the alpha given. */
+static void lod_wire_alpha_level(mw_ctx *c, uint32_t name, unsigned level, unsigned size,
+                                 uint8_t alpha)
+{
+    uint8_t texels[4 * 4 * 4];
+    unsigned i;
+
+    for (i = 0U; i < size * size; ++i) {
+        texels[i * 4U] = texels[i * 4U + 1U] = texels[i * 4U + 2U] = 255U;
+        texels[i * 4U + 3U] = alpha;
+    }
+    wire_image(c, name, level, 0x1908, size, size, 0x1908, texels, size * size * 4U);
+}
+
+/* A complete chain with a min LOD, then a level redefined at another size:
+ * the CPU treats the chain as incomplete and samples the base image, so the
+ * mipmapped draw stays on the CPU until the level has its size again. */
+static void test_rasterix_lod_level_redefinition(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 2.0f);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    lod_expect(&r, "complete chain", 0x844U, 0x80008042U);
+    lod_wire_alpha_level(c, 1, 2, 1U, 136U);
+    r = wrap_run(c);
+    lod_expect_cpu(&r, "level 2 redefined as 1x1", ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    /* Level 2 of a 16x16 chain is 4x4 again. */
+    lod_wire_level(c, 1, 2);
+    r = wrap_run(c);
+    lod_expect(&r, "level 2 back at 4x4", 0x844U, 0x80008042U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_lod_level_redefinition\n");
+}
+
+/* An opaque level 0 stores the chain as RGB565.  The LOD clamps can select a
+ * deeper level with alpha, which RGB565 would drop, so only a draw whose
+ * selected levels are all opaque runs on RasterIX. */
+static void test_rasterix_lod_alpha_loss_in_selected_level(void)
+{
+    static const struct {
+        const char *name;
+        float min_lod, max_lod;
+        int hardware;
+    } cases[] = {
+        { "level 2 selected", 1.0f, 1.0f, 0 },
+        { "levels 1 to 2 selected", -1000.0f, 1000.0f, 0 },
+        { "level 1 selected", 0.0f, 0.0f, 1 },
+    };
+    unsigned index, test_alpha;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        for (test_alpha = 0U; test_alpha < 2U; ++test_alpha) {
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+            struct wrap_result r;
+
+            lod_wire_alpha_level(c, 1, 0, 4U, 255U);
+            lod_wire_alpha_level(c, 1, 1, 2U, 255U);
+            lod_wire_alpha_level(c, 1, 2, 1U, 0U);
+            lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, cases[index].min_lod);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, cases[index].max_lod);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            if (test_alpha)
+                wrap_alpha_test(c);
+            r = wrap_run(c);
+            if (cases[index].hardware)
+                wrap_expect_hardware(&r, cases[index].name);
+            else
+                lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_lod_alpha_loss_in_selected_level\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -3375,6 +3651,10 @@ int main(void)
     test_rasterix_lod_combine();
     test_rasterix_lod_lightmap_second_pass();
     test_rasterix_lod_packed_draw();
+    test_rasterix_wrap_large_coordinates();
+    test_rasterix_wrap_large_coordinates_second_pass();
+    test_rasterix_lod_level_redefinition();
+    test_rasterix_lod_alpha_loss_in_selected_level();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

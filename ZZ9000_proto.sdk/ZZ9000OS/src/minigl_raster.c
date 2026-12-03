@@ -6179,9 +6179,12 @@ int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint1
                 g_bound_texture_info[unit] = texture_info;
         }
     }
+    /* Any level definition can change what the LOD metadata describes (the
+     * base image, whether the chain is complete, its last level), so every
+     * successful upload refreshes it, not only level 0. */
     if (!cube && minigl_rix_backend_upload_texture(&g_rix, id, level,
                                           (const uint32_t *)(g_buffers.texture_pool + pool_offset),
-                                          width, height, texture_gpu_format(image)) && level == 0U)
+                                          width, height, texture_gpu_format(image)))
         texture_sync_gpu_params(id, texture_info);
     return 1;
 }
