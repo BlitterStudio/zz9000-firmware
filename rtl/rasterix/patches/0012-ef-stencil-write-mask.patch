@@ -1,349 +1,86 @@
-diff --git a/RasterIX/CoalesceAddrGen.v b/RasterIX/CoalesceAddrGen.v
---- a/RasterIX/CoalesceAddrGen.v
-+++ b/RasterIX/CoalesceAddrGen.v
-@@ -53,7 +53,8 @@
-     output wire [ 3 : 0]                        m_mem_axi_axcache,
-     output wire [ 2 : 0]                        m_mem_axi_axprot, 
-     output reg                                  m_mem_axi_axvalid,
--    input  wire                                 m_mem_axi_axready
-+    input  wire                                 m_mem_axi_axready,
-+    output wire                                 request_pending
- );
-     localparam TIMEOUT_MAX = (DATA_WIDTH / 8) + 1; // In cycles
-     localparam ADDR_BOUNDARY_MASK = ~(4096 - 1); // AXI requires a 4KB boundary
-@@ -72,6 +73,7 @@
-     reg [ID_WIDTH - 1 : 0]      skid_id;
-     reg                         skid_valid;
- 
-+    assign request_pending = coalescer_valid || mem_req_pending || m_mem_axi_axvalid;
-     assign m_mem_axi_axburst = 1; // INCR burst
-     assign m_mem_axi_axsize = AXSIZE[0 +: 3];
-     assign m_mem_axi_axlock = 0;
-diff --git a/RasterIX/Coalescer.v b/RasterIX/Coalescer.v
---- a/RasterIX/Coalescer.v
-+++ b/RasterIX/Coalescer.v
-@@ -29,6 +29,7 @@
- (
-     input  wire                                 aclk,
-     input  wire                                 resetn,
-+    output wire                                 write_pending,
- 
-     // Slave Memory Interface
-     input  wire [ID_WIDTH - 1 : 0]              s_mem_axi_awid,
-@@ -133,6 +134,8 @@
-             wire [ 2 : 0]               mem_axi_awprot; 
-             wire                        mem_axi_awvalid;
-             wire                        mem_axi_awready;
-+            wire                        address_pending;
-+            assign write_pending = address_pending || m_mem_axi_awvalid;
- 
-             // Read Channel
-             CoalesceAddrGen #(
-@@ -176,6 +179,7 @@
-             ) coalesce_addr_write_gen_inst (
-                 .aclk(aclk),
-                 .resetn(resetn),
-+                .request_pending(address_pending),
- 
-                 .s_mem_axi_axid(s_mem_axi_awid),
-                 .s_mem_axi_axaddr(s_mem_axi_awaddr),
-@@ -258,6 +262,7 @@
-         else
-         begin : gen_bypass
-             // Bypass coalescing entirely: connect slave AW/W/B/AR channels directly to master
-+            assign write_pending = m_mem_axi_awvalid;
-             assign m_mem_axi_awid = s_mem_axi_awid;
-             assign m_mem_axi_awaddr = s_mem_axi_awaddr;
-             assign m_mem_axi_awlen = s_mem_axi_awlen;
-diff --git a/RasterIX/CommandParser.v b/RasterIX/CommandParser.v
---- a/RasterIX/CommandParser.v
-+++ b/RasterIX/CommandParser.v
-@@ -70,6 +70,8 @@
-     output reg                                  stencilBufferCmdRead,
-     output reg  [FB_SIZE_IN_PIXEL_LG - 1 : 0]   stencilBufferSize,
- 
-+    input  wire                                 serializeTriangles,
+diff --git a/rtl/rasterix/RasterIX/FramebufferClear.v b/rtl/rasterix/RasterIX/FramebufferClear.v
+index 5f18972..cff4d84 100644
+--- a/rtl/rasterix/RasterIX/FramebufferClear.v
++++ b/rtl/rasterix/RasterIX/FramebufferClear.v
+@@ -31,7 +31,11 @@ module FramebufferClear #(
+     // Size of the framebuffer lanes
+     parameter PIXEL_WIDTH = 32,
+     parameter DEPTH_WIDTH = 16,
+-    parameter STENCIL_WIDTH = 4
++    parameter STENCIL_WIDTH = 4,
 +
-     // Performance signals
-     output wire                                 perfBusy,
-     output wire                                 perfTriangleRendering
-@@ -187,7 +189,8 @@
-                 rasterizationFinished = !rasterizerRunning && rasterizerIsStarted;
-                 framebufferFinished = !framebufferCommandApply && framebufferCommandApplied;
-                 tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
--                triangleFastPath = !dataInTriangleInterpolator
-+                // An EF stencil read must see the previous triangle's writes.
-+                triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
-                     && s_cmd_axis_tvalid 
-                     && (s_cmd_axis_tdata[OP_POS +: OP_SIZE] == OP_TRIANGLE_STREAM);
- 
-diff --git a/RasterIX/FramebufferAdapter.v b/RasterIX/FramebufferAdapter.v
---- a/RasterIX/FramebufferAdapter.v
-+++ b/RasterIX/FramebufferAdapter.v
-@@ -35,6 +35,7 @@
-     input  wire                             aclk,
-     input  wire                             resetn,
- 
-+    output wire                             write_pending,
-     /////////////////////////
-     // Read Side - Fragment Interface
-     /////////////////////////
-@@ -199,6 +200,7 @@
-             assign m_mem_axi_wvalid = bcast_m_axis_tvalid[1];
- 
-             assign m_mem_axi_bready = 1'b1;
-+            assign write_pending = bcast_m_axis_tvalid[0];
- 
-         end else begin
-             // Upsize mode: DATA_WIDTH > PIXEL_WIDTH
-@@ -253,6 +255,7 @@
-             ) writer (
-                 .aclk(aclk),
-                 .resetn(resetn),
-+                .write_pending(write_pending),
- 
-                 .s_frag_tvalid(s_frag_wvalid),
-                 .s_frag_tlast(s_frag_wlast),
-diff --git a/RasterIX/FramebufferPacker.v b/RasterIX/FramebufferPacker.v
---- a/RasterIX/FramebufferPacker.v
-+++ b/RasterIX/FramebufferPacker.v
-@@ -43,6 +43,7 @@
++    // 0: the scan follows the scissor rectangle as configured.
++    // 1: the scan is clipped to the framebuffer and an empty rectangle is skipped.
++    parameter EXACT_SCAN = 0
  ) (
      input   wire                            aclk,
      input   wire                            resetn,
-+    output wire                             write_pending,
+@@ -94,6 +98,19 @@ module FramebufferClear #(
  
-     /////////////////////////
-     // Fragment interface
-@@ -112,6 +113,7 @@
-             
-     assign tag = s_frag_taddr[INDEX_TAG_POS +: INDEX_TAG_WIDTH];
-     assign bytePos = s_frag_taddr[INDEX_BYTE_POS +: INDEX_BYTE_WIDTH];
-+    assign write_pending = (|lineStrobe) || !s_frag_tready || memRequest || m_mem_axi_awvalid;
+     wire [Y_BIT_WIDTH - 1 : 0] clampedScissorStartY = clampToYOffset(confScissorStartY, confYOffset, confYResolution);
+     wire [Y_BIT_WIDTH - 1 : 0] clampedScissorEndY = clampToYOffset(confScissorEndY, confYOffset, confYResolution);
++    // With EXACT_SCAN the scan never leaves the framebuffer horizontally:
++    // the scissor rectangle is cut at the resolution and an empty rectangle
++    // emits no pixel. The vertical clamp above applies in both modes.
++    wire [X_BIT_WIDTH - 1 : 0] clippedScissorEndX = (EXACT_SCAN && (confScissorEndX > confXResolution))
++        ? confXResolution : confScissorEndX;
++    wire [X_BIT_WIDTH - 1 : 0] exactXStart = confEnableScissor ? confScissorStartX : 0;
++    wire [X_BIT_WIDTH - 1 : 0] exactXEnd = confEnableScissor ? clippedScissorEndX : confXResolution;
++    wire [Y_BIT_WIDTH - 1 : 0] exactYStart = confEnableScissor ? clampedScissorStartY : 0;
++    wire [Y_BIT_WIDTH - 1 : 0] exactYEnd = confEnableScissor ? clampedScissorEndY : confYResolution;
++    // A rectangle of one pixel: its only pixel is the last one
++    wire exactSinglePixel = EXACT_SCAN
++        && (exactXEnd > exactXStart) && ((exactXEnd - exactXStart) == 1)
++        && (exactYEnd > exactYStart) && ((exactYEnd - exactYStart) == 1);
  
-     always @(posedge aclk)
-     begin
-diff --git a/RasterIX/FramebufferWriterClear.v b/RasterIX/FramebufferWriterClear.v
---- a/RasterIX/FramebufferWriterClear.v
-+++ b/RasterIX/FramebufferWriterClear.v
-@@ -34,6 +34,12 @@
- 
-     // Size of the pixels
-     parameter PIXEL_WIDTH = 16,
-+
-+    // 0: the upstream scan and completion timing, used by the colour and
-+    // depth buffers. 1: the stencil clear, which clips to the framebuffer
-+    // and scissor, can be disabled by a zero write mask, and acknowledges
-+    // only after the last output handshake.
-+    parameter STENCIL_CLEAR = 0,
-     localparam PIXEL_MASK_WIDTH = PIXEL_WIDTH / 8,
-     localparam PIXEL_WIDTH_LG = $clog2(PIXEL_WIDTH / 8)
- ) (
-@@ -44,6 +50,7 @@
-     // Configs
-     /////////////////////////
-     input  wire [PIXEL_WIDTH - 1 : 0]   confClearColor,
-+    input  wire                         confClearEnable,
-     input  wire [X_BIT_WIDTH - 1 : 0]   confXResolution,
-     input  wire [Y_BIT_WIDTH - 1 : 0]   confYResolution,
-     input  wire                         confEnableScissor,
-@@ -76,6 +83,7 @@
-     output wire [ADDR_WIDTH - 1 : 0]    m_frag_taddr,
-     output wire [X_BIT_WIDTH - 1 : 0]   m_frag_txpos,
-     output wire [X_BIT_WIDTH - 1 : 0]   m_frag_typos,
-+    output wire                         m_frag_clear,
-     
-     /////////////////////////
-     // Control
-@@ -83,70 +91,128 @@
- 
-     // Cmd interface
-     input  wire                         apply, // This start a command 
--    output reg                          applied // This marks if the commands has been applied.
-+    output wire                         applied // This marks if the command has been applied.
- 
- );
--    // Step 0 
-+    // Step 0
+     // Step 0
      // Calculation of the pixel positions
-     reg  [X_BIT_WIDTH - 1 : 0]  step0_xpos;
-     reg  [Y_BIT_WIDTH - 1 : 0]  step0_ypos;
-     reg                         step0_valid;
--    reg                         step0_last;
-     reg  [X_BIT_WIDTH - 1 : 0]  step0_xend;
-     reg  [Y_BIT_WIDTH - 1 : 0]  step0_yend;
-     reg  [X_BIT_WIDTH - 1 : 0]  step0_xstart;
--    wire [X_BIT_WIDTH - 1 : 0]  step0_xposNext = step0_xpos + 1;
--    wire [X_BIT_WIDTH - 1 : 0]  step0_yposNext = step0_ypos + 1;
--    always @(posedge aclk)
--    begin
--        if (!resetn)
--        begin
--            applied <= 1;
--            step0_last <= 0;
--            step0_valid <= 0;
--        end
--        else
--        begin
--            if (apply && !s_frag_tvalid)
--            begin
--                applied <= 0;
--                step0_xpos <= confEnableScissor ? confScissorStartX : 0;
--                step0_ypos <= confEnableScissor ? confScissorStartY : 0;
--                step0_xstart <= confEnableScissor ? confScissorStartX : 0;
+@@ -122,14 +139,16 @@ module FramebufferClear #(
+                 applied <= 0;
+                 step0_xpos <= confEnableScissor ? confScissorStartX : 0;
+                 step0_xstart <= confEnableScissor ? confScissorStartX : 0;
 -                step0_xend <= confEnableScissor ? confScissorEndX : confXResolution;
--                step0_yend <= confEnableScissor ? confScissorEndY : confYResolution;
--                step0_valid <= 1;
--                step0_last <= 0;
--            end
--    
--            if (!applied && m_frag_tready)
--            begin
--                if (step0_xpos >= (step0_xend - 1))
--                begin
--                    step0_xpos <= step0_xstart;
--                    step0_ypos <= step0_yposNext;
--
--                    // Emergency stop if xstart equals xend.
--                    // This also triggers the applied acknowledge cycle
--                    step0_last <= (step0_ypos >= (step0_yend - 1));
--                end
--                else
--                begin
--                    step0_xpos <= step0_xposNext;
--                    step0_last <= (step0_xposNext >= (step0_xend - 1)) && (step0_ypos >= (step0_yend - 1));
--                end
--                if (step0_last)
--                begin
--                    step0_valid <= 0;
--                    applied <= 1;
-+    reg                         step1_valid;
-+    wire                        step0_last;
-+    generate
-+    if (STENCIL_CLEAR)
-+    begin : exact
-+        // The command holds apply until it sees applied go low. Accept it once,
-+        // and wait for the final output handshake before acknowledging completion.
-+        reg                         started;
-+        wire [X_BIT_WIDTH - 1 : 0]  xstart = confEnableScissor ? confScissorStartX : 0;
-+        wire [Y_BIT_WIDTH - 1 : 0]  ystart = confEnableScissor ? confScissorStartY : 0;
-+        wire [X_BIT_WIDTH - 1 : 0]  xend = (confEnableScissor && confScissorEndX < confXResolution)
-+                                          ? confScissorEndX : confXResolution;
-+        wire [Y_BIT_WIDTH - 1 : 0]  yend = (confEnableScissor && confScissorEndY < confYResolution)
-+                                          ? confScissorEndY : confYResolution;
-+        wire [X_BIT_WIDTH - 1 : 0]  step0_xposNext = step0_xpos + 1'b1;
-+        wire [Y_BIT_WIDTH - 1 : 0]  step0_yposNext = step0_ypos + 1'b1;
-+        wire                        step0_rowLast = step0_xposNext == step0_xend;
-+        assign step0_last = step0_rowLast && step0_yposNext == step0_yend;
-+        assign applied = !started && !step0_valid && !step1_valid;
-+        always @(posedge aclk)
-+        begin
-+            if (!resetn)
-+            begin
-+                started <= 0;
-+                step0_valid <= 0;
-+            end
-+            else
-+            begin
-+                if (apply && !started && !s_frag_tvalid)
-+                begin
-+                    started <= 1;
-+                    step0_xpos <= xstart;
-+                    step0_ypos <= ystart;
-+                    step0_xstart <= xstart;
-+                    step0_xend <= xend;
-+                    step0_yend <= yend;
-+                    step0_valid <= confClearEnable && xstart < xend && ystart < yend;
-+                end
-+                else if (!apply)
-+                    started <= 0;
-+
-+                if (step0_valid && m_frag_tready)
-+                begin
-+                    step0_xpos <= step0_rowLast ? step0_xstart : step0_xposNext;
-+                    if (step0_rowLast)
-+                        step0_ypos <= step0_yposNext;
-+                    if (step0_last)
-+                        step0_valid <= 0;
++                step0_xend <= confEnableScissor ? clippedScissorEndX : confXResolution;
+                 if (!confEnableScissor)
+                 begin
+                     step0_ypos <= 0;
+                     step0_yend <= confYResolution;
+                     step0_valid <= 1;
                  end
+-                else if ((confYOffset != 0) && (clampedScissorEndY <= clampedScissorStartY))
++                else if ((confYOffset != 0 || EXACT_SCAN)
++                    && ((clampedScissorEndY <= clampedScissorStartY)
++                        || (EXACT_SCAN && (clippedScissorEndX <= confScissorStartX))))
+                 begin
+                     step0_ypos <= confYResolution;
+                     step0_yend <= confYResolution;
+@@ -142,7 +161,7 @@ module FramebufferClear #(
+                     step0_valid <= 1;
+                 end
+                 step0_yoffset <= confYOffset;
+-                step0_last <= 0;
++                step0_last <= exactSinglePixel;
              end
-         end
-     end
-+    else
-+    begin : legacy
-+        reg                         step0_last_q;
-+        reg                         applied_q;
-+        wire [X_BIT_WIDTH - 1 : 0]  step0_xposNext = step0_xpos + 1;
-+        wire [X_BIT_WIDTH - 1 : 0]  step0_yposNext = step0_ypos + 1;
-+        assign step0_last = step0_last_q;
-+        assign applied = applied_q;
-+        always @(posedge aclk)
-+        begin
-+            if (!resetn)
-+            begin
-+                applied_q <= 1;
-+                step0_last_q <= 0;
-+                step0_valid <= 0;
-+            end
-+            else
-+            begin
-+                if (apply && !s_frag_tvalid)
-+                begin
-+                    applied_q <= 0;
-+                    step0_xpos <= confEnableScissor ? confScissorStartX : 0;
-+                    step0_ypos <= confEnableScissor ? confScissorStartY : 0;
-+                    step0_xstart <= confEnableScissor ? confScissorStartX : 0;
-+                    step0_xend <= confEnableScissor ? confScissorEndX : confXResolution;
-+                    step0_yend <= confEnableScissor ? confScissorEndY : confYResolution;
-+                    step0_valid <= 1;
-+                    step0_last_q <= 0;
-+                end
-+
-+                if (!applied_q && m_frag_tready)
-+                begin
-+                    if (step0_xpos >= (step0_xend - 1))
-+                    begin
-+                        step0_xpos <= step0_xstart;
-+                        step0_ypos <= step0_yposNext;
-+
-+                        // Emergency stop if xstart equals xend.
-+                        // This also triggers the applied acknowledge cycle
-+                        step0_last_q <= (step0_ypos >= (step0_yend - 1));
-+                    end
-+                    else
-+                    begin
-+                        step0_xpos <= step0_xposNext;
-+                        step0_last_q <= (step0_xposNext >= (step0_xend - 1)) && (step0_ypos >= (step0_yend - 1));
-+                    end
-+                    if (step0_last_q)
-+                    begin
-+                        step0_valid <= 0;
-+                        applied_q <= 1;
-+                    end
-+                end
-+            end
-+        end
-+    end
-+    endgenerate
  
-     // Step 1
-     // Calculation of the pixel index
--    reg                         step1_valid;
-     reg                         step1_last;
-     reg  [X_BIT_WIDTH - 1 : 0]  step1_xpos;
-     reg  [Y_BIT_WIDTH - 1 : 0]  step1_ypos;
-@@ -176,6 +242,7 @@
-     // Step 2 
-     // Muxing
-     wire [ADDR_WIDTH - 1 : 0] step2_addr = { { (ADDR_WIDTH - INDEX_WIDTH) { 1'b0 } }, step1_index };
-+    assign m_frag_clear     = step1_valid;
-     assign m_frag_tvalid    = step1_valid ? 1              : s_frag_tvalid;
-     assign m_frag_tlast     = step1_valid ? step1_last     : s_frag_tlast;
-     assign s_frag_tready    = step1_valid ? 0              : m_frag_tready;
-diff --git a/RasterIX/PerFragmentPipeline.v b/RasterIX/PerFragmentPipeline.v
---- a/RasterIX/PerFragmentPipeline.v
-+++ b/RasterIX/PerFragmentPipeline.v
-@@ -271,6 +271,12 @@
+             if (!applied && m_frag_tready)
+@@ -154,7 +173,11 @@ module FramebufferClear #(
+ 
+                     // Emergency stop if xstart equals xend.
+                     // This also triggers the applied acknowledge cycle
+-                    step0_last <= (step0_ypos >= (step0_yend - 1));
++                    // With EXACT_SCAN a one pixel wide rectangle ends a row with every pixel, so the
++                    // next pixel is the last one when it is on the last row.
++                    step0_last <= (EXACT_SCAN && (step0_xstart >= (step0_xend - 1)))
++                        ? (step0_yposNext >= (step0_yend - 1))
++                        : (step0_ypos >= (step0_yend - 1));
+                 end
+                 else
+                 begin
+diff --git a/rtl/rasterix/RasterIX/PerFragmentPipeline.v b/rtl/rasterix/RasterIX/PerFragmentPipeline.v
+index c97d456..121f3a5 100644
+--- a/rtl/rasterix/RasterIX/PerFragmentPipeline.v
++++ b/rtl/rasterix/RasterIX/PerFragmentPipeline.v
+@@ -268,6 +268,12 @@ module PerFragmentPipeline
      // Clocks: 1
      wire                            step1_writeStencilBufferTmp;
      wire [STENCIL_WIDTH - 1 : 0 ]   step1_stencilTmp;
@@ -356,7 +93,7 @@ diff --git a/RasterIX/PerFragmentPipeline.v b/RasterIX/PerFragmentPipeline.v
      StencilOp #(
          .STENCIL_WIDTH(STENCIL_WIDTH)
      ) stencilOp (
-@@ -281,7 +287,8 @@
+@@ -278,7 +284,8 @@ module PerFragmentPipeline
          .opZPass(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_SIZE]),
          .opFail(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_SIZE]),
          .refVal(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_REF_POS +: RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE - (STENCIL_WIDTH - RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE)]),
@@ -366,7 +103,7 @@ diff --git a/RasterIX/PerFragmentPipeline.v b/RasterIX/PerFragmentPipeline.v
          .zTest(step1_depthTestTmp),
          .sTest(step1_stencilTestTmp),
          .sValIn(step1_destinationStencil),
-@@ -295,7 +302,8 @@
+@@ -292,7 +299,8 @@ module PerFragmentPipeline
      ) step1_stencilDelay (
          .clk(aclk), 
          .ce(ce), 
@@ -376,59 +113,11 @@ diff --git a/RasterIX/PerFragmentPipeline.v b/RasterIX/PerFragmentPipeline.v
          .out(step1_stencil)
      );
  
-diff --git a/RasterIX/RasterIXCoreEF.v b/RasterIX/RasterIXCoreEF.v
---- a/RasterIX/RasterIXCoreEF.v
-+++ b/RasterIX/RasterIXCoreEF.v
-@@ -21,8 +21,6 @@
- // - Alpha channel on framebuffer is not supported
- // - Write masks on the color components are not supported (its hard to map a RGB565 color onto 16 bits with 2 bit strobe)
- //  - Write mask on the color channel itself is supported
--// - Write masks on the single bits of the stencil buffer is not supported
--//  - Write mask on the whole stencil channel is supported
- // - Only RGB565 colors are supported
- module RasterIXCoreEF #(
-     // The pixel with in the framebuffer
-@@ -653,6 +651,7 @@
-                 .X_BIT_WIDTH(RENDER_CONFIG_X_SIZE),
-                 .Y_BIT_WIDTH(RENDER_CONFIG_Y_SIZE),
-                 .PIXEL_WIDTH(8),
-+                .STENCIL_BITS(STENCIL_WIDTH),
-                 .STRB_WIDTH(STRB_WIDTH)
-             ) stencilBuffer (
-                 .aclk(aclk),
-@@ -666,8 +665,9 @@
-                 .confScissorEndY(framebufferParamScissorEndY),
-                 .confXResolution(framebufferParamXResolution),
-                 .confYResolution(framebufferParamYResolution),
--                .confMask(|stencilBufferMask),
--                .confClearColor(stencilBufferClearStencil),
-+                .confMask(1'b1),
-+                .confStencilMask({{(8 - STENCIL_WIDTH){1'b0}}, stencilBufferMask}),
-+                .confClearColor({{(8 - STENCIL_WIDTH){1'b0}}, stencilBufferClearStencil}),
- 
-                 .apply(stencilBufferApply & stencilBufferCmdMemset),
-                 .applied(stencilBufferApplied),
-@@ -685,7 +685,7 @@
-                 .s_frag_wvalid(m_stencil_wvalid),
-                 .s_frag_wlast(m_stencil_wlast),
-                 .s_frag_wready(m_stencil_wready),
--                .s_frag_wdata(m_stencil_wdata),
-+                .s_frag_wdata({{(8 - STENCIL_WIDTH){1'b0}}, m_stencil_wdata}),
-                 .s_frag_wstrb(m_stencil_wstrb),
-                 .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_stencil_waddr }),
-                 .s_frag_wxpos(m_stencil_wscreenPosX),
-@@ -779,6 +779,7 @@
-         .ENABLE_MIPMAPPING(ENABLE_MIPMAPPING),
-         .ENABLE_TEXTURE_FILTERING(ENABLE_TEXTURE_FILTERING),
-         .ENABLE_FOG(ENABLE_FOG),
-+        .ENABLE_STENCIL_ORDERING(ENABLE_STENCIL_BUFFER),
-         .TMU_MEMORY_WIDTH(DATA_WIDTH),
-         .TEXTURE_PAGE_SIZE(TEXTURE_PAGE_SIZE),
-         .ENABLE_READ_FIFO(1),
-diff --git a/RasterIX/RasterIXRenderCore.v b/RasterIX/RasterIXRenderCore.v
---- a/RasterIX/RasterIXRenderCore.v
-+++ b/RasterIX/RasterIXRenderCore.v
-@@ -40,6 +40,7 @@
+diff --git a/rtl/rasterix/RasterIX/RasterIXRenderCore.v b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
+index 90d769c..2c2e12f 100644
+--- a/rtl/rasterix/RasterIX/RasterIXRenderCore.v
++++ b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
+@@ -40,6 +40,7 @@ module RasterIXRenderCore #(
  
      // Enables the fogging unit
      parameter ENABLE_FOG = 1,
@@ -436,35 +125,237 @@ diff --git a/RasterIX/RasterIXRenderCore.v b/RasterIX/RasterIXRenderCore.v
  
      // Enables the line mode in the rasterizer. This allows splitting a triangle into multiple lines. 
      // This is useful to render partial framebuffers (for instance in the IF config).
-@@ -321,6 +322,7 @@
-     wire             dataInTriangleInterpolator;
-     wire             startRendering;
-     wire             rasterizerRunning;
-+    wire             stencilBufferEnable;
-     CommandParser commandParser (
-         .aclk(aclk),
-         .resetn(resetn),
-@@ -350,6 +352,7 @@
+@@ -175,6 +176,8 @@ module RasterIXRenderCore #(
+     output wire                                 m_stencil_wlast,
+     output wire [STENCIL_WIDTH - 1 : 0]         m_stencil_wdata,
+     output wire [STENCIL_WIDTH - 1 : 0]         m_stencil_wstrb,
++    // High for fragments of a framebuffer clear. Their strobe is the write mask
++    output wire                                 m_stencil_wclear,
+ 
+     // TMU 0 memory access
+     output wire [ID_WIDTH - 1 : 0]              m_tmu0_axi_arid,
+@@ -341,6 +344,8 @@ module RasterIXRenderCore #(
          .rasterizerRunning(rasterizerRunning),
          .pixelInPipeline(pixelInPipeline),
          .dataInTriangleInterpolator(dataInTriangleInterpolator),
-+        .serializeTriangles(ENABLE_STENCIL_ORDERING && stencilBufferEnable),
- 
-         // applied
-         .colorBufferApply(colorBufferApply),
-@@ -520,7 +523,7 @@
-                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_G_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_G_SIZE], 
-                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_B_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_B_SIZE], 
-                     confFragmentPipelineConfig[RENDER_CONFIG_FRAGMENT_COLOR_MASK_A_POS +: RENDER_CONFIG_FRAGMENT_COLOR_MASK_A_SIZE] };
--    wire   stencilBufferEnable = confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS];
-+    assign stencilBufferEnable = confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_STENCIL_TEST_POS];
-     assign stencilBufferMask = confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_POS +: RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_SIZE - (RENDER_CONFIG_STENCIL_BUFFER_STENICL_MASK_SIZE - STENCIL_WIDTH)];
++        .serializeTriangles(ENABLE_STENCIL_ORDERING && confStencilBufferEnable),
++        .stencilWritesPending(stencilBufferWritesPending),
+         .framebufferWritesPending(colorBufferWritesPending
+             | depthBufferWritesPending
+             | stencilBufferWritesPending),
+@@ -378,6 +383,7 @@ module RasterIXRenderCore #(
+     );
+     defparam commandParser.CMD_STREAM_WIDTH = CMD_STREAM_WIDTH;
+     defparam commandParser.TEXTURE_STREAM_WIDTH = TEXTURE_STREAM_WIDTH;
++    defparam commandParser.ENABLE_STENCIL_ORDERING = ENABLE_STENCIL_ORDERING;
  
      ////////////////////////////////////////////////////////////////////////////
-diff --git a/RasterIX/StencilOp.v b/RasterIX/StencilOp.v
---- a/RasterIX/StencilOp.v
-+++ b/RasterIX/StencilOp.v
-@@ -93,6 +93,6 @@
+     // Register Bank for the triangle parameters
+@@ -487,6 +493,8 @@ module RasterIXRenderCore #(
+     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confRenderResolution;
+     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvConfig;
+     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureConfig;
++    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU0TextureLod;
++    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureLod;
+     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvColor;
+     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confStencilBufferConfig;
+     wire [SCREEN_POS_WIDTH - 1 : 0]             confFramebufferXResolution;
+@@ -514,6 +522,8 @@ module RasterIXRenderCore #(
+     assign confTMU0TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU0_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
+     assign confTMU1TexEnvConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV +: OP_RENDER_CONFIG_REG_WIDTH];
+     assign confTMU1TextureConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG +: OP_RENDER_CONFIG_REG_WIDTH];
++    assign confTMU0TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU0_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
++    assign confTMU1TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
+     assign confTMU1TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
+     assign confScissorStartXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_START_XY +: OP_RENDER_CONFIG_REG_WIDTH];
+     assign confScissorEndXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_END_XY +: OP_RENDER_CONFIG_REG_WIDTH];
+@@ -927,6 +937,9 @@ module RasterIXRenderCore #(
+     defparam rasterizer.Y_BIT_WIDTH = SCREEN_POS_WIDTH;
+     defparam rasterizer.INDEX_WIDTH = INDEX_WIDTH;
+     defparam rasterizer.LINE_MODE = LINE_MODE;
++    // Fixed-point attribute interpolation is modular, so the walk can skip provably outside sweeps
++    // without changing any attribute. The float interpolator is not associative: unchanged there.
++    defparam rasterizer.ENABLE_OUTSIDE_WALK_SHORTCUT = ((ENABLE_RASTERIZER_FLOAT_INTERPOLATION == 0) && (LINE_MODE == 0)) ? 1 : 0;
+ 
+     ////////////////////////////////////////////////////////////////////////////
+     // STEP 1
+@@ -1450,9 +1463,11 @@ module RasterIXRenderCore #(
+         .confStencilBufferConfig(confStencilBufferConfig),
+         .confTMU0TexEnvConfig(confTMU0TexEnvConfig),
+         .confTMU0TextureConfig(confTMU0TextureConfig),
++        .confTMU0TextureLod(confTMU0TextureLod),
+         .confTMU0TexEnvColor(confTMU0TexEnvColor),
+         .confTMU1TexEnvConfig(confTMU1TexEnvConfig),
+         .confTMU1TextureConfig(confTMU1TextureConfig),
++        .confTMU1TextureLod(confTMU1TextureLod),
+         .confTMU1TexEnvColor(confTMU1TexEnvColor),
+ 
+         .s_attrb_tready(alrp_tready),
+@@ -1668,7 +1683,7 @@ module RasterIXRenderCore #(
+     wire                            framebuffer_clear_stencil_wstrb;
+ 
+     localparam FRAMEBUFFER_FRAGMENT_WIDTH = INDEX_WIDTH + (SCREEN_POS_WIDTH * 2)
+-        + PIXEL_WIDTH + 1 + DEPTH_WIDTH + 1 + STENCIL_WIDTH + 1;
++        + PIXEL_WIDTH + 1 + DEPTH_WIDTH + 1 + STENCIL_WIDTH + 1 + 1;
+ 
+     FramebufferClear framebufferClear (
+         .aclk(aclk),
+@@ -1712,6 +1727,7 @@ module RasterIXRenderCore #(
+     defparam framebufferClear.PIXEL_WIDTH = PIXEL_WIDTH;
+     defparam framebufferClear.DEPTH_WIDTH = DEPTH_WIDTH;
+     defparam framebufferClear.STENCIL_WIDTH = STENCIL_WIDTH;
++    defparam framebufferClear.EXACT_SCAN = ENABLE_STENCIL_ORDERING;
+ 
+     wire                            framebuffer_mux_wvalid;
+     wire                            framebuffer_mux_wlast;
+@@ -1725,6 +1741,7 @@ module RasterIXRenderCore #(
+     wire                            framebuffer_mux_depth_wstrb;
+     wire [STENCIL_WIDTH - 1 : 0]    framebuffer_mux_stencil_wdata;
+     wire                            framebuffer_mux_stencil_wstrb;
++    wire                            framebuffer_mux_wclear;
+     StreamMux2 #(
+         .DATA_WIDTH(FRAMEBUFFER_FRAGMENT_WIDTH)
+     ) framebufferMux (
+@@ -1742,7 +1759,8 @@ module RasterIXRenderCore #(
+             framebuffer_pfp_depth_wdata,
+             framebuffer_pfp_depth_wstrb,
+             framebuffer_pfp_stencil_wdata,
+-            framebuffer_pfp_stencil_wstrb
++            framebuffer_pfp_stencil_wstrb,
++            1'b0
+         }),
+ 
+         .s1_valid(framebuffer_clear_wvalid),
+@@ -1757,7 +1775,8 @@ module RasterIXRenderCore #(
+             framebuffer_clear_depth_wdata,
+             framebuffer_clear_depth_wstrb,
+             framebuffer_clear_stencil_wdata,
+-            framebuffer_clear_stencil_wstrb
++            framebuffer_clear_stencil_wstrb,
++            1'b1
+         }),
+ 
+         .m_valid(framebuffer_mux_wvalid),
+@@ -1772,7 +1791,8 @@ module RasterIXRenderCore #(
+             framebuffer_mux_depth_wdata,
+             framebuffer_mux_depth_wstrb,
+             framebuffer_mux_stencil_wdata,
+-            framebuffer_mux_stencil_wstrb
++            framebuffer_mux_stencil_wstrb,
++            framebuffer_mux_wclear
+         })
+     );
+ 
+@@ -1788,6 +1808,9 @@ module RasterIXRenderCore #(
+     wire                            framebuffer_scissor_m_depth_wstrb;
+     wire [STENCIL_WIDTH - 1 : 0]    framebuffer_scissor_m_stencil_wdata;
+     wire                            framebuffer_scissor_m_stencil_wstrb;
++    wire                            framebuffer_scissor_m_wclear;
++    // The scissor result gates the strobes of all three buffers
++    wire                            framebuffer_scissor_pass;
+     wire                            framebuffer_scissor_tvalid;
+     wire                            framebuffer_scissor_tlast;
+     wire                            framebuffer_scissor_tready;
+@@ -1808,7 +1831,8 @@ module RasterIXRenderCore #(
+             framebuffer_mux_depth_wdata,
+             framebuffer_mux_depth_wstrb,
+             framebuffer_mux_stencil_wdata,
+-            framebuffer_mux_stencil_wstrb
++            framebuffer_mux_stencil_wstrb,
++            framebuffer_mux_wclear
+         }),
+         .s_frag_tstrb(1'b1),
+         .s_frag_taddr(framebuffer_mux_waddr),
+@@ -1824,14 +1848,15 @@ module RasterIXRenderCore #(
+             framebuffer_scissor_m_depth_wdata,
+             framebuffer_scissor_m_depth_wstrb,
+             framebuffer_scissor_m_stencil_wdata,
+-            framebuffer_scissor_m_stencil_wstrb
++            framebuffer_scissor_m_stencil_wstrb,
++            framebuffer_scissor_m_wclear
+         }),
+-        .m_frag_tstrb(),
++        .m_frag_tstrb(framebuffer_scissor_pass),
+         .m_frag_taddr(framebuffer_scissor_m_waddr)
+     );
+     defparam scissor.X_BIT_WIDTH = SCREEN_POS_WIDTH;
+     defparam scissor.Y_BIT_WIDTH = SCREEN_POS_WIDTH;
+-    defparam scissor.PIXEL_WIDTH = PIXEL_WIDTH + DEPTH_WIDTH + STENCIL_WIDTH + 3;
++    defparam scissor.PIXEL_WIDTH = PIXEL_WIDTH + DEPTH_WIDTH + STENCIL_WIDTH + 4;
+     defparam scissor.ADDR_WIDTH = INDEX_WIDTH;
+ 
+     ////////////////////////////////////////////////////////////////////////////
+@@ -1851,6 +1876,7 @@ module RasterIXRenderCore #(
+ 
+     wire [(STENCIL_WIDTH * 3) - 1 : 0]      framebuffer_bc_stencil_wdata;
+     wire [(STENCIL_WIDTH * 3) - 1 : 0]      framebuffer_bc_stencil_wstrb;
++    wire [ 2 : 0]                           framebuffer_bc_wclear;
+ 
+     axis_broadcast fragmentBroadcast (
+         .clk(aclk),
+@@ -1859,11 +1885,12 @@ module RasterIXRenderCore #(
+         .s_axis_tdata({
+             framebuffer_scissor_m_waddr,
+             framebuffer_scissor_m_color_wdata,
+-            confColorBufferMask & { NUMBER_OF_SUB_PIXELS { framebuffer_scissor_m_color_wstrb } },
++            confColorBufferMask & { NUMBER_OF_SUB_PIXELS { framebuffer_scissor_m_color_wstrb & framebuffer_scissor_pass } },
+             framebuffer_scissor_m_depth_wdata,
+-            confDepthBufferMask & framebuffer_scissor_m_depth_wstrb,
++            confDepthBufferMask & framebuffer_scissor_m_depth_wstrb & framebuffer_scissor_pass,
+             framebuffer_scissor_m_stencil_wdata,
+-            confStencilBufferMask & { STENCIL_WIDTH { framebuffer_scissor_m_stencil_wstrb } }
++            confStencilBufferMask & { STENCIL_WIDTH { framebuffer_scissor_m_stencil_wstrb & framebuffer_scissor_pass } },
++            framebuffer_scissor_m_wclear
+         }),
+         .s_axis_tlast(framebuffer_scissor_tlast),
+         .s_axis_tvalid(framebuffer_scissor_tvalid),
+@@ -1881,6 +1908,7 @@ module RasterIXRenderCore #(
+             framebuffer_bc_depth_wstrb[2],
+             framebuffer_bc_stencil_wdata[2 * STENCIL_WIDTH +: STENCIL_WIDTH],
+             framebuffer_bc_stencil_wstrb[(2 * STENCIL_WIDTH) +: STENCIL_WIDTH],
++            framebuffer_bc_wclear[2],
+             framebuffer_bc_waddr[1 * INDEX_WIDTH +: INDEX_WIDTH],
+             framebuffer_bc_color_wdata[1 * PIXEL_WIDTH +: PIXEL_WIDTH],
+             framebuffer_bc_color_wstrb[(1 * NUMBER_OF_SUB_PIXELS) +: NUMBER_OF_SUB_PIXELS],
+@@ -1888,13 +1916,15 @@ module RasterIXRenderCore #(
+             framebuffer_bc_depth_wstrb[1],
+             framebuffer_bc_stencil_wdata[1 * STENCIL_WIDTH +: STENCIL_WIDTH],
+             framebuffer_bc_stencil_wstrb[(1 * STENCIL_WIDTH) +: STENCIL_WIDTH],
++            framebuffer_bc_wclear[1],
+             framebuffer_bc_waddr[0 * INDEX_WIDTH +: INDEX_WIDTH],
+             framebuffer_bc_color_wdata[0 * PIXEL_WIDTH +: PIXEL_WIDTH],
+             framebuffer_bc_color_wstrb[(0 * NUMBER_OF_SUB_PIXELS) +: NUMBER_OF_SUB_PIXELS],
+             framebuffer_bc_depth_wdata[0 * DEPTH_WIDTH +: DEPTH_WIDTH],
+             framebuffer_bc_depth_wstrb[0],
+             framebuffer_bc_stencil_wdata[0 * STENCIL_WIDTH +: STENCIL_WIDTH],
+-            framebuffer_bc_stencil_wstrb[(0 * STENCIL_WIDTH) +: STENCIL_WIDTH]
++            framebuffer_bc_stencil_wstrb[(0 * STENCIL_WIDTH) +: STENCIL_WIDTH],
++            framebuffer_bc_wclear[0]
+         }),
+         .m_axis_tvalid(framebuffer_bc_wvalid),
+         .m_axis_tready({
+@@ -1909,7 +1939,7 @@ module RasterIXRenderCore #(
+         .m_axis_tuser()
+     );
+     defparam fragmentBroadcast.M_COUNT = 3;
+-    defparam fragmentBroadcast.DATA_WIDTH = INDEX_WIDTH + PIXEL_WIDTH + DEPTH_WIDTH + STENCIL_WIDTH + NUMBER_OF_SUB_PIXELS + 1 + STENCIL_WIDTH;
++    defparam fragmentBroadcast.DATA_WIDTH = INDEX_WIDTH + PIXEL_WIDTH + DEPTH_WIDTH + STENCIL_WIDTH + NUMBER_OF_SUB_PIXELS + 1 + STENCIL_WIDTH + 1;
+     defparam fragmentBroadcast.KEEP_ENABLE = 0;
+     defparam fragmentBroadcast.KEEP_WIDTH = 1;
+     defparam fragmentBroadcast.LAST_ENABLE = 1;
+@@ -1970,5 +2000,6 @@ module RasterIXRenderCore #(
+     assign m_stencil_wlast = framebuffer_bc_wlast[0];
+     assign m_stencil_wdata = framebuffer_bc_stencil_wdata[0 * STENCIL_WIDTH +: STENCIL_WIDTH];
+     assign m_stencil_wstrb = framebuffer_bc_stencil_wstrb[(0 * STENCIL_WIDTH) +: STENCIL_WIDTH];
++    assign m_stencil_wclear = framebuffer_bc_wclear[0];
+     assign framebuffer_bc_wready[0] = m_stencil_wready;
+ endmodule
+\ No newline at end of file
+diff --git a/rtl/rasterix/RasterIX/StencilOp.v b/rtl/rasterix/RasterIX/StencilOp.v
+index 8ca44eb..765f50b 100644
+--- a/rtl/rasterix/RasterIX/StencilOp.v
++++ b/rtl/rasterix/RasterIX/StencilOp.v
+@@ -93,6 +93,6 @@ module StencilOp
                  sValOut <= ~sValIn;
          endcase
  
@@ -473,222 +364,3 @@ diff --git a/RasterIX/StencilOp.v b/RasterIX/StencilOp.v
      end
  endmodule
 \ No newline at end of file
-diff --git a/RasterIX/StreamFramebuffer.v b/RasterIX/StreamFramebuffer.v
---- a/RasterIX/StreamFramebuffer.v
-+++ b/RasterIX/StreamFramebuffer.v
-@@ -16,10 +16,7 @@
- // along with this program.  If not, see <https://www.gnu.org/licenses/>.
- 
- // Framebuffer implementation which ready pixels directly from the memory.
--// No cache is implemented. No RAW/WAR avoidance strategies are implemented.
--// Only read a pixel from the same address again, when it is ensured, that
--// a already pending pixel was written to the memory. Otherwise previous 
--// results will be overwritten.
-+// Only the stencil path fences successive commands against pending DDR writes.
- // Performance: 1 (r/w) pixel per cycle. Theoretically it is capable to 
- // service the pipeline without stalling (as long as the memory connect to 
- // this module is fast enough)
-@@ -45,6 +42,7 @@
- 
-     // Size of the pixels
-     parameter PIXEL_WIDTH = 16,
-+    parameter STENCIL_BITS = 0,
-     localparam PIXEL_MASK_WIDTH = PIXEL_WIDTH / 8,
-     localparam PIXEL_WIDTH_LG = $clog2(PIXEL_WIDTH / 8)
- )
-@@ -64,6 +62,7 @@
-     input  wire [X_BIT_WIDTH - 1 : 0]       confXResolution,
-     input  wire [Y_BIT_WIDTH - 1 : 0]       confYResolution,
-     input  wire [PIXEL_MASK_WIDTH - 1 : 0]  confMask,
-+    input  wire [PIXEL_WIDTH - 1 : 0]       confStencilMask,
-     input  wire [PIXEL_WIDTH - 1 : 0]       confClearColor,
- 
-     /////////////////////////
-@@ -152,6 +151,22 @@
-     wire [ADDR_WIDTH - 1 : 0]        frag_taddr;
-     wire [X_BIT_WIDTH - 1 : 0]       frag_txpos;
-     wire [X_BIT_WIDTH - 1 : 0]       frag_typos;
-+    wire                             clear_pixel;
-+    wire                             clear_applied;
-+    wire                             adapter_write_pending;
-+    wire                             coalescer_write_pending;
-+    wire                             stencil_clear_enable;
-+    wire                             fetch_tvalid;
-+    wire                             fetch_tlast;
-+    wire [ADDR_WIDTH - 1 : 0]        fetch_taddr;
-+    wire                             fetch_tready;
-+    wire                             adapter_rvalid;
-+    wire                             adapter_rready;
-+    wire [PIXEL_WIDTH - 1 : 0]       adapter_rdata;
-+    wire                             adapter_rlast;
-+    wire                             writer_input_valid;
-+    wire                             writer_input_ready;
-+    wire [PIXEL_WIDTH - 1 : 0]       writer_input_data;
- 
-     wire                             scissor_tvalid;
-     wire                             scissor_tlast;
-@@ -220,18 +235,88 @@
-     wire                             coal_rvalid;
-     wire                             coal_rready;
- 
-+    assign s_frag_rdata = adapter_rdata;
-+    assign s_frag_rlast = adapter_rlast;
-+
-+    generate
-+        if (STENCIL_BITS != 0) begin : stencil
-+            // The scan emits unique, clipped byte addresses. Use the normal
-+            // framebuffer reader to reuse the aligned DDR beat across lanes.
-+            // Its final read token invalidates the cached beat at clear end.
-+            wire [STENCIL_BITS - 1 : 0] mask = confStencilMask[0 +: STENCIL_BITS];
-+            wire partial_clear = clear_pixel && stencil_clear_enable && !(&mask);
-+            reg clear_read_issued;
-+            // The EF crossbar can issue at most eight write transactions.
-+            reg [3:0] writes_outstanding;
-+            wire write_issue = m_mem_axi_awvalid && m_mem_axi_awready;
-+            wire write_complete = m_mem_axi_bvalid && m_mem_axi_bready;
-+
-+            assign stencil_clear_enable = |mask;
-+            assign fetch_tvalid = partial_clear ? !clear_read_issued : s_fetch_arvalid;
-+            assign fetch_tlast = partial_clear ? scissor_tlast : s_fetch_arlast;
-+            assign fetch_taddr = partial_clear ? scissor_taddr : s_fetch_araddr;
-+            assign s_fetch_arready = !partial_clear && fetch_tready;
-+            assign s_frag_rvalid = !partial_clear && adapter_rvalid;
-+            assign adapter_rready = partial_clear ? clear_read_issued && writer_input_ready : s_frag_rready;
-+
-+            assign writer_input_valid = scissor_tvalid &&
-+                (!partial_clear || (clear_read_issued && adapter_rvalid));
-+            assign scissor_tready = writer_input_ready &&
-+                (!partial_clear || (clear_read_issued && adapter_rvalid));
-+            assign writer_input_data = partial_clear
-+                ? {{(PIXEL_WIDTH - STENCIL_BITS){1'b0}},
-+                    (scissor_tdata[0 +: STENCIL_BITS] & mask) |
-+                    (adapter_rdata[0 +: STENCIL_BITS] & ~mask)}
-+                : scissor_tdata;
-+
-+            // An empty packer is not enough: coalescing can hold a burst
-+            // before AW, and AXI read/write channels have no mutual ordering.
-+            assign applied = clear_applied && !s_frag_wvalid &&
-+                !adapter_write_pending && !coalescer_write_pending && (writes_outstanding == 0);
-+
-+            always @(posedge aclk) begin
-+                if (!resetn) begin
-+                    clear_read_issued <= 0;
-+                    writes_outstanding <= 0;
-+                end else begin
-+                    if (partial_clear && fetch_tvalid && fetch_tready)
-+                        clear_read_issued <= 1;
-+                    if (partial_clear && scissor_tready)
-+                        clear_read_issued <= 0;
-+                    case ({write_issue, write_complete})
-+                        2'b10: writes_outstanding <= writes_outstanding + 1'b1;
-+                        2'b01: writes_outstanding <= writes_outstanding - 1'b1;
-+                        default: ;
-+                    endcase
-+                end
-+            end
-+        end else begin : no_stencil
-+            assign stencil_clear_enable = 1;
-+            assign fetch_tvalid = s_fetch_arvalid;
-+            assign fetch_tlast = s_fetch_arlast;
-+            assign fetch_taddr = s_fetch_araddr;
-+            assign s_fetch_arready = fetch_tready;
-+            assign s_frag_rvalid = adapter_rvalid;
-+            assign adapter_rready = s_frag_rready;
-+            assign writer_input_valid = scissor_tvalid;
-+            assign scissor_tready = writer_input_ready;
-+            assign writer_input_data = scissor_tdata;
-+            assign applied = clear_applied;
-+        end
-+    endgenerate
-+
-     FramebufferMMU #(
-         .ADDR_WIDTH(ADDR_WIDTH),
-         .PIXEL_WIDTH(PIXEL_WIDTH)
-     ) fbmmu_fetch (
-         .confAddr(confAddr),
- 
--        .s_frag_tvalid(s_fetch_arvalid),
--        .s_frag_tlast(s_fetch_arlast),
--        .s_frag_tready(s_fetch_arready),
-+        .s_frag_tvalid(fetch_tvalid),
-+        .s_frag_tlast(fetch_tlast),
-+        .s_frag_tready(fetch_tready),
-         .s_frag_tdata(0), // Unused for read address path
-         .s_frag_tstrb(0), // Unused for read address path
--        .s_frag_taddr(s_fetch_araddr),
-+        .s_frag_taddr(fetch_taddr),
- 
-         .m_frag_tvalid(fetch_mmu_tvalid),
-         .m_frag_tlast(fetch_mmu_tlast),
-@@ -250,16 +335,17 @@
-     ) fba (
-         .aclk(aclk),
-         .resetn(resetn),
-+        .write_pending(adapter_write_pending),
- 
-         .s_fetch_arvalid(fetch_mmu_tvalid),
-         .s_fetch_arlast(fetch_mmu_tlast),
-         .s_fetch_arready(fetch_mmu_tready),
-         .s_fetch_araddr(fetch_mmu_taddr),
- 
--        .s_frag_rvalid(s_frag_rvalid),
--        .s_frag_rready(s_frag_rready),
--        .s_frag_rdata(s_frag_rdata),
--        .s_frag_rlast(s_frag_rlast),
-+        .s_frag_rvalid(adapter_rvalid),
-+        .s_frag_rready(adapter_rready),
-+        .s_frag_rdata(adapter_rdata),
-+        .s_frag_rlast(adapter_rlast),
- 
-         .s_frag_wvalid(write_mmu_tvalid),
-         .s_frag_wlast(write_mmu_tlast),
-@@ -318,6 +404,7 @@
-     ) coalescer (
-         .aclk(aclk),
-         .resetn(resetn),
-+        .write_pending(coalescer_write_pending),
- 
-         .s_mem_axi_awid(coal_awid),
-         .s_mem_axi_awaddr(coal_awaddr),
-@@ -404,12 +491,14 @@
-         .ADDR_WIDTH(ADDR_WIDTH),
-         .X_BIT_WIDTH(X_BIT_WIDTH),
-         .Y_BIT_WIDTH(Y_BIT_WIDTH),
--        .PIXEL_WIDTH(PIXEL_WIDTH)
-+        .PIXEL_WIDTH(PIXEL_WIDTH),
-+        .STENCIL_CLEAR(STENCIL_BITS != 0)
-     ) fbwc (
-         .aclk(aclk),
-         .resetn(resetn),
- 
-         .confClearColor(confClearColor),
-+        .confClearEnable(stencil_clear_enable),
-         .confXResolution(confXResolution),
-         .confYResolution(confYResolution),
-         .confEnableScissor(confEnableScissor),
-@@ -435,9 +524,10 @@
-         .m_frag_taddr(frag_taddr),
-         .m_frag_txpos(frag_txpos),
-         .m_frag_typos(frag_typos),
-+        .m_frag_clear(clear_pixel),
- 
-         .apply(apply),
--        .applied(applied)
-+        .applied(clear_applied)
-     );
- 
-     FramebufferScissor #(
-@@ -476,10 +566,10 @@
-     ) fbwsg (
-         .confMask(confMask),
- 
--        .s_frag_tvalid(scissor_tvalid),
-+        .s_frag_tvalid(writer_input_valid),
-         .s_frag_tlast(scissor_tlast),
--        .s_frag_tready(scissor_tready),
--        .s_frag_tdata(scissor_tdata),
-+        .s_frag_tready(writer_input_ready),
-+        .s_frag_tdata(writer_input_data),
-         .s_frag_tstrb(scissor_tstrb),
-         .s_frag_taddr(scissor_taddr),
- 

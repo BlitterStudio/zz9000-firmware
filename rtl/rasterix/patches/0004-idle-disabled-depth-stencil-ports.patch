@@ -1,10 +1,11 @@
-diff --git a/RasterIX/RasterIXCoreIF.v b/RasterIX/RasterIXCoreIF.v
---- a/RasterIX/RasterIXCoreIF.v
-+++ b/RasterIX/RasterIXCoreIF.v
-@@ -382,9 +382,16 @@ module RasterIXCoreIF
+diff --git a/rtl/rasterix/RasterIX/RasterIXCoreIF.v b/rtl/rasterix/RasterIX/RasterIXCoreIF.v
+index 7577ff5..6bdfd23 100644
+--- a/rtl/rasterix/RasterIX/RasterIXCoreIF.v
++++ b/rtl/rasterix/RasterIX/RasterIXCoreIF.v
+@@ -352,9 +352,15 @@ module RasterIXCoreIF #(
              assign m_depth_arlast = 0;
              assign depthBufferApplied = 1;
--
+ 
 -            assign m_depth_axis_tvalid = 0;
 -            assign s_depth_axis_tready = 1;
 -            assign m_depth_avalid = 0;
@@ -17,10 +18,13 @@ diff --git a/RasterIX/RasterIXCoreIF.v b/RasterIX/RasterIXCoreIF.v
 +            assign m_depthbuffer_aaddr = 0;
 +            assign m_depthbuffer_abeats = 0;
 +            assign m_depthbuffer_arnw = 0;
-@@ -574,9 +581,16 @@ module RasterIXCoreIF
+         end
+     endgenerate
+ 
+@@ -524,9 +530,15 @@ module RasterIXCoreIF #(
              assign m_stencil_wready = 1;
              assign stencilBufferApplied = 1;
--
+ 
 -            assign m_stencil_axis_tvalid = 0;
 -            assign s_stencil_axis_tready = 1;
 -            assign m_stencil_avalid = 0;
@@ -33,3 +37,14 @@ diff --git a/RasterIX/RasterIXCoreIF.v b/RasterIX/RasterIXCoreIF.v
 +            assign m_stencilbuffer_aaddr = 0;
 +            assign m_stencilbuffer_abeats = 0;
 +            assign m_stencilbuffer_arnw = 0;
+         end
+     endgenerate
+ 
+@@ -622,6 +634,7 @@ module RasterIXCoreIF #(
+         .m_stencil_wdata(m_stencil_wdata),
+         .m_stencil_wstrb(m_stencil_wstrb),
+         .m_stencil_wlast(),
++        .m_stencil_wclear(),
+ 
+         .m_tmu0_axi_arid(m_tmu0_axi_arid),
+         .m_tmu0_axi_araddr(m_tmu0_axi_araddr),

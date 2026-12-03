@@ -2,11 +2,11 @@ RasterIX vendoring
 ==================
 
 Upstream: https://github.com/ToNi3141/RasterIX
-Superproject commit: 9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0
+Superproject commit: 3e2ee5aa5214b829c2a824250c445ce799ac8dc0
 License: GPL-3.0-or-later (verbatim LICENSE included here)
-Float submodule: https://github.com/ToNi3141/Float.git @ 060bde1fc3c480f46495b740ddbe2bdf24958491
+Float submodule: https://github.com/ToNi3141/Float.git @ 83485654e380392a726ee67f8e5d2f4f8f73dd32
 
-This directory contains only the byte-identical dependency closure needed by
+This directory contains only the dependency closure needed by
 RasterIX_IF/RasterIXCoreIF and RasterIX_EF/RasterIXCoreEF: RasterIX core,
 framebuffer, texture-cache and AXI helpers; Float arithmetic helpers; and the
 upstream GPL-3.0 license. The following upstream material is intentionally
@@ -15,6 +15,6 @@ HyperRAM, simulations, and unrelated third-party IP. ZZ9000-specific
 integration is exclusively in rtl/zz9k_rix/.
 
 Local changes are documented in `PATCHES.md`; those kept as patch files are
-`patches/0001` through `0017`. `test/rasterix/run.sh` byte-compares every
-vendored file against the pinned upstream revision except exactly the
-documented paths.
+`patches/0001` through `0017` (no file 0003: its change is part of 0011).
+`test/rasterix/run.sh` byte-compares every vendored file against the pinned
+upstream revision except exactly the documented paths.

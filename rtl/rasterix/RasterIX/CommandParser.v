@@ -18,7 +18,10 @@
 module CommandParser #(
     parameter CMD_STREAM_WIDTH = 32,
     parameter TEXTURE_STREAM_WIDTH = 32,
-    parameter FB_SIZE_IN_PIXEL_LG = 20
+    parameter FB_SIZE_IN_PIXEL_LG = 20,
+
+    // Orders EF stencil buffer accesses (see serializeTriangles and stencilWritesPending)
+    parameter ENABLE_STENCIL_ORDERING = 0
 ) (
     input  wire         aclk,
     input  wire         resetn,
@@ -47,12 +50,16 @@ module CommandParser #(
     input  wire             rasterizerRunning,
     input  wire             pixelInPipeline,
     input  wire             dataInTriangleInterpolator,
+    input  wire             framebufferWritesPending,
+    input  wire             textureMemoryTransactionsPending,
+
+    // High when all commands are executed and no memory transaction is outstanding
+    output wire             idle,
 
     // Color/Depth buffer control
     output reg                                  colorBufferApply,
     input  wire                                 colorBufferApplied,
     output reg                                  colorBufferCmdCommit,
-    output reg                                  colorBufferCmdMemset,
     output reg                                  colorBufferCmdSwap,
     output reg                                  colorBufferCmdRead,
     output reg                                  colorBufferCmdSwapEnableVsync,
@@ -60,17 +67,26 @@ module CommandParser #(
     output reg                                  depthBufferApply,
     input  wire                                 depthBufferApplied,
     output reg                                  depthBufferCmdCommit,
-    output reg                                  depthBufferCmdMemset,
     output reg                                  depthBufferCmdRead,
     output reg  [FB_SIZE_IN_PIXEL_LG - 1 : 0]   depthBufferSize,
     output reg                                  stencilBufferApply,
     input  wire                                 stencilBufferApplied,
     output reg                                  stencilBufferCmdCommit,
-    output reg                                  stencilBufferCmdMemset,
     output reg                                  stencilBufferCmdRead,
     output reg  [FB_SIZE_IN_PIXEL_LG - 1 : 0]   stencilBufferSize,
 
+    // Stencil ordering (ZZ9000): triangles do not take the fast path while the
+    // stencil test is active, and a stencil clear completes only when its writes
+    // have left the stencil framebuffer.
     input  wire                                 serializeTriangles,
+    input  wire                                 stencilWritesPending,
+
+    // Shared framebuffer clear control
+    output reg                                  framebufferClearApply,
+    input  wire                                 framebufferClearApplied,
+    output reg                                  framebufferClearColorSelect,
+    output reg                                  framebufferClearDepthSelect,
+    output reg                                  framebufferClearStencilSelect,
 
     // Performance signals
     output wire                                 perfBusy,
@@ -84,6 +100,7 @@ module CommandParser #(
     localparam WAIT_FOR_IDLE = 5'd0;
     localparam COMMAND_IN = 5'd1;
     localparam EXEC_STREAM = 5'd2;
+    localparam EXEC_FENCE = 5'd3;
 
     localparam MUX_NONE = 5'd0;
     localparam MUX_TRIANGLE_STREAM = 5'd1;
@@ -95,6 +112,10 @@ module CommandParser #(
     // Wait For Cache Apply Statemachine
     localparam FB_CONTROL_WAITFORCOMMAND = 0;
     localparam FB_CONTROL_WAITFOREND = 1;
+
+    // Shared framebuffer clear statemachine
+    localparam FB_CONTROL_CLEAR_WAITFORCOMMAND = 0;
+    localparam FB_CONTROL_CLEAR_WAITFOREND = 1;
 
     initial
     begin
@@ -109,6 +130,8 @@ module CommandParser #(
     wire            framebufferCommandApplied;
     reg             rasterizerIsStarted;
     reg  [ 1 : 0]   fbControlState;
+    reg  [ 1 : 0]   fbControlClearState;
+    reg             stencilClearFence;
 
     // Local Statemachine variables
     reg  [ 4 : 0]   state;
@@ -127,6 +150,11 @@ module CommandParser #(
     assign m_cmd_config_axis_tvalid      = (mux == MUX_RENDER_CONFIG) ? tvalid : 0;
 
     assign perfBusy = state != COMMAND_IN;
+    assign idle = (state == COMMAND_IN)
+        && !s_cmd_axis_tvalid
+        && !pixelInPipeline
+        && !framebufferWritesPending
+        && !textureMemoryTransactionsPending;
     assign perfTriangleRendering = rasterizerRunning && pixelInPipeline && dataInTriangleInterpolator;
 
     assign framebufferCommandApplied = colorBufferApplied & depthBufferApplied & stencilBufferApplied;
@@ -141,6 +169,7 @@ module CommandParser #(
             MUX_TEXTURE1_STREAM: tready = m_cmd_tmu1_axis_tready;
             MUX_TRIANGLE_STREAM: tready = m_cmd_rasterizer_axis_tready;
             MUX_NONE: tready = 1;
+            default: tready = 1;
         endcase 
 
         if (!resetn)
@@ -149,22 +178,25 @@ module CommandParser #(
             mux <= MUX_NONE;
 
             fbControlState <= FB_CONTROL_WAITFORCOMMAND;
+            fbControlClearState <= FB_CONTROL_CLEAR_WAITFORCOMMAND;
             framebufferCommandApply <= 0;
+            framebufferClearApply <= 0;
+            framebufferClearColorSelect <= 0;
+            framebufferClearDepthSelect <= 0;
+            framebufferClearStencilSelect <= 0;
+            stencilClearFence <= 0;
             colorBufferApply <= 0;
             colorBufferCmdCommit <= 0;
-            colorBufferCmdMemset <= 0;
             colorBufferCmdSwap <= 0;
             colorBufferCmdRead <= 0;
             colorBufferCmdSwapEnableVsync <= 0;
             colorBufferSize <= 0;
             depthBufferApply <= 0;
             depthBufferCmdCommit <= 0;
-            depthBufferCmdMemset <= 0;
             depthBufferCmdRead <= 0;
             depthBufferSize <= 0;
             stencilBufferApply <= 0;
             stencilBufferCmdCommit <= 0;
-            stencilBufferCmdMemset <= 0;
             stencilBufferCmdRead <= 0;
             stencilBufferSize <= 0;
             s_cmd_axis_tready <= 0;
@@ -185,10 +217,16 @@ module CommandParser #(
                 reg framebufferFinished;
                 reg tmuFinished;
                 reg triangleFastPath;
+                reg stencilClearDrained;
 
                 rasterizationFinished = !rasterizerRunning && rasterizerIsStarted;
-                framebufferFinished = !framebufferCommandApply && framebufferCommandApplied;
+                framebufferFinished = !framebufferCommandApply
+                    && (fbControlState == FB_CONTROL_WAITFORCOMMAND)
+                    && (fbControlClearState == FB_CONTROL_CLEAR_WAITFORCOMMAND)
+                    && !framebufferClearApply;
                 tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
+                // After a stencil clear every fragment has to leave the stencil framebuffer
+                stencilClearDrained = !stencilClearFence || (!pixelInPipeline && !stencilWritesPending);
                 // An EF stencil read must see the previous triangle's writes.
                 triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
                     && s_cmd_axis_tvalid 
@@ -206,8 +244,10 @@ module CommandParser #(
                         && framebufferFinished
                         && rasterizationFinished 
                         && tmuFinished
+                        && stencilClearDrained
                         && (triangleFastPath || !pixelInPipeline))
                     begin
+                        stencilClearFence <= 0;
                         s_cmd_axis_tready <= 1;
                         state <= COMMAND_IN;
                     end
@@ -266,27 +306,54 @@ module CommandParser #(
                     OP_FRAMEBUFFER:
                     begin
                         s_cmd_axis_tready <= 0;
-                        colorBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
-                        colorBufferCmdMemset <= s_cmd_axis_tdata[OP_FRAMEBUFFER_MEMSET_POS];
-                        colorBufferCmdSwap <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS];
-                        colorBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
-                        colorBufferCmdSwapEnableVsync <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_ENABLE_VSYNC_POS];
-                        colorBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
-                        depthBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
-                        depthBufferCmdMemset <= s_cmd_axis_tdata[OP_FRAMEBUFFER_MEMSET_POS];
-                        depthBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
-                        depthBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
-                        stencilBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
-                        stencilBufferCmdMemset <= s_cmd_axis_tdata[OP_FRAMEBUFFER_MEMSET_POS];
-                        stencilBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
-                        stencilBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
-                        colorBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS];
-                        depthBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS];
-                        stencilBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS];
-                        framebufferCommandApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS] 
-                            | (s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS] && !s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS])
-                            | (s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS] && !s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS]);
+                        colorBufferApply <= 0;
+                        depthBufferApply <= 0;
+                        stencilBufferApply <= 0;
+                        framebufferCommandApply <= 0;
+
+                        if (s_cmd_axis_tdata[OP_FRAMEBUFFER_MEMSET_POS])
+                        begin
+                            // MEMSET cannot be combined with another framebuffer operation.
+                            // The command stream has no error response, so consume it as a no-op.
+                            if (!(s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS]
+                                || s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS]
+                                || s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS]))
+                            begin
+                                framebufferClearColorSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS];
+                                framebufferClearDepthSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS];
+                                framebufferClearStencilSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS];
+                                framebufferClearApply <= 1;
+                                // The next command waits until the clear is visible in memory
+                                if (ENABLE_STENCIL_ORDERING && s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS])
+                                    stencilClearFence <= 1;
+                            end
+                        end
+                        else
+                        begin
+                            colorBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
+                            colorBufferCmdSwap <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS];
+                            colorBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
+                            colorBufferCmdSwapEnableVsync <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_ENABLE_VSYNC_POS];
+                            colorBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
+                            depthBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
+                            depthBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
+                            depthBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
+                            stencilBufferCmdCommit <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COMMIT_POS];
+                            stencilBufferCmdRead <= s_cmd_axis_tdata[OP_FRAMEBUFFER_READ_POS];
+                            stencilBufferSize <= s_cmd_axis_tdata[OP_FRAMEBUFFER_SIZE_POS +: OP_FRAMEBUFFER_SIZE_SIZE];
+                            colorBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS];
+                            depthBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS];
+                            stencilBufferApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS];
+                            framebufferCommandApply <= s_cmd_axis_tdata[OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS]
+                                | (s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS] && !s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS])
+                                | (s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS] && !s_cmd_axis_tdata[OP_FRAMEBUFFER_SWAP_POS]);
+                        end
                         state <= WAIT_FOR_IDLE;
+                    end
+                    OP_FENCE:
+                    begin
+                        s_cmd_axis_tready <= 0;
+                        state <= EXEC_FENCE;
                     end
                     OP_NOP_STREAM:
                     begin
@@ -294,6 +361,13 @@ module CommandParser #(
                         state <= WAIT_FOR_IDLE;
                     end
                     endcase
+                end
+            end
+            EXEC_FENCE:
+            begin
+                if (!framebufferWritesPending && !textureMemoryTransactionsPending)
+                begin
+                    state <= WAIT_FOR_IDLE;
                 end
             end
             EXEC_STREAM:
@@ -342,12 +416,9 @@ module CommandParser #(
             case (fbControlState)
             FB_CONTROL_WAITFORCOMMAND:
             begin
-                if (framebufferCommandApply)
+                if (framebufferCommandApply && !framebufferCommandApplied)
                 begin
-                    if (framebufferCommandApplied == 0)
-                    begin
-                        fbControlState <= FB_CONTROL_WAITFOREND;
-                    end
+                    fbControlState <= FB_CONTROL_WAITFOREND;
                 end
             end
             FB_CONTROL_WAITFOREND:
@@ -359,6 +430,24 @@ module CommandParser #(
                 if (framebufferCommandApplied)
                 begin
                     fbControlState <= FB_CONTROL_WAITFORCOMMAND;
+                end
+            end
+            endcase
+
+            case (fbControlClearState)
+            FB_CONTROL_CLEAR_WAITFORCOMMAND:
+            begin
+                if (framebufferClearApply && !framebufferClearApplied)
+                begin
+                    fbControlClearState <= FB_CONTROL_CLEAR_WAITFOREND;
+                end
+            end
+            FB_CONTROL_CLEAR_WAITFOREND:
+            begin
+                framebufferClearApply <= 0;
+                if (framebufferClearApplied)
+                begin
+                    fbControlClearState <= FB_CONTROL_CLEAR_WAITFORCOMMAND;
                 end
             end
             endcase

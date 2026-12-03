@@ -30,14 +30,15 @@ module RasterIX_EF #(
     parameter ENABLE_MIPMAPPING = 1,
     parameter ENABLE_TEXTURE_FILTERING = 1,
     parameter TEXTURE_PAGE_SIZE = 2048,
-    parameter ENABLE_EXTERNAL_TEXTURE_MEMORY = 0,
-    parameter CACHE_SIZE = 1024,
+    parameter ENABLE_TEXTURE_CACHE = 0,
+    parameter TEXTURE_CACHE_SIZE = 1024,
 
     // Enables the fog unit
     parameter ENABLE_FOG = 1,
 
     // The maximum size of a texture
-    parameter MAX_TEXTURE_SIZE = 256,
+    // The texture buffer is disabled when ENABLE_TEXTURE_CACHE is set to 1
+    parameter TEXTURE_BUFFER_MAX_TEXTURE_SIZE = 256,
 
     // Memory address width
     parameter ADDR_WIDTH = 32,
@@ -57,13 +58,13 @@ module RasterIX_EF #(
     // For compatibility reasons, it only cuts of the mantissa. By default it uses a 25x25 multiplier (for floatMul)
     // If you have a FPGA with only 18 bit native multipliers, reduce this value to 26.
     parameter RASTERIZER_FLOAT_PRECISION = 32,
-    // When RASTERIZER_ENABLE_FLOAT_INTERPOLATION is 0, then this configures the width of the multipliers for the fix point
+    // When ENABLE_RASTERIZER_FLOAT_INTERPOLATION is 0, then this configures the width of the multipliers for the fix point
     // calculations. A value of 25 will instantiate signed 25 bit multipliers. The 25 already including the sign bit.
     // Lower values can lead to distortions of the fog and texels.
     parameter RASTERIZER_FIXPOINT_PRECISION = 25,
     // Enables the floating point interpolation. If this is disabled, it falls back
     // to the fix point interpolation
-    parameter RASTERIZER_ENABLE_FLOAT_INTERPOLATION = 0,
+    parameter ENABLE_RASTERIZER_FLOAT_INTERPOLATION = 0,
 
     localparam CMD_STREAM_WIDTH = 32,
     localparam FB_SIZE_IN_PIXEL_LG = 20
@@ -128,6 +129,9 @@ module RasterIX_EF #(
     input  wire                             m_axi_rlast,
     input  wire                             m_axi_rvalid,
     output wire                             m_axi_rready,
+
+    // Registered; high when all commands are executed and no AXI transaction is outstanding
+    output reg                              idle,
 
     // Performance signals
     output wire                             perfBusy,
@@ -515,6 +519,20 @@ module RasterIX_EF #(
     wire                             cmd_axis_tready;
     wire                             cmd_axis_tlast;
     wire [CMD_STREAM_WIDTH - 1 : 0]  cmd_axis_tdata;
+    wire                             dmaIdle;
+    wire                             renderCoreIdle;
+
+    always @(posedge aclk)
+    begin
+        if (!resetn)
+        begin
+            idle <= 0;
+        end
+        else
+        begin
+            idle <= dmaIdle & renderCoreIdle;
+        end
+    end
 
     FrameStreamingCore #(
         .STREAM_WIDTH(CMD_STREAM_WIDTH),
@@ -523,6 +541,7 @@ module RasterIX_EF #(
     ) dma (
         .aclk(aclk),
         .resetn(resetn),
+        .idle(dmaIdle),
 
         .m_st1_axis_tvalid(cmd_axis_tvalid),
         .m_st1_axis_tready(cmd_axis_tready),
@@ -593,14 +612,14 @@ module RasterIX_EF #(
         .SUB_PIXEL_CALC_PRECISION(SUB_PIXEL_CALC_PRECISION),
         .ENABLE_STENCIL_BUFFER(ENABLE_STENCIL_BUFFER),
         .ENABLE_DEPTH_BUFFER(ENABLE_DEPTH_BUFFER),
-        .MAX_TEXTURE_SIZE(MAX_TEXTURE_SIZE),
+        .TEXTURE_BUFFER_MAX_TEXTURE_SIZE(TEXTURE_BUFFER_MAX_TEXTURE_SIZE),
         .ENABLE_MIPMAPPING(ENABLE_MIPMAPPING),
         .ENABLE_TEXTURE_FILTERING(ENABLE_TEXTURE_FILTERING),
-        .ENABLE_EXTERNAL_TEXTURE_MEMORY(ENABLE_EXTERNAL_TEXTURE_MEMORY),
-        .CACHE_SIZE(CACHE_SIZE),
+        .ENABLE_TEXTURE_CACHE(ENABLE_TEXTURE_CACHE),
+        .TEXTURE_CACHE_SIZE(TEXTURE_CACHE_SIZE),
         .ENABLE_FOG(ENABLE_FOG),
         .TMU_COUNT(TMU_COUNT),
-        .RASTERIZER_ENABLE_FLOAT_INTERPOLATION(RASTERIZER_ENABLE_FLOAT_INTERPOLATION),
+        .ENABLE_RASTERIZER_FLOAT_INTERPOLATION(ENABLE_RASTERIZER_FLOAT_INTERPOLATION),
         .RASTERIZER_FLOAT_PRECISION(RASTERIZER_FLOAT_PRECISION),
         .RASTERIZER_FIXPOINT_PRECISION(RASTERIZER_FIXPOINT_PRECISION),
         .ENABLE_MEMORY_COALESCING(ENABLE_MEMORY_COALESCING)
@@ -775,6 +794,8 @@ module RasterIX_EF #(
         .m_tmu1_axi_rlast(rd_axi_rlast[5 * 1 +: 1]),
         .m_tmu1_axi_rvalid(rd_axi_rvalid[5 * 1 +: 1]),
         .m_tmu1_axi_rready(rd_axi_rready[5 * 1 +: 1]),
+
+        .idle(renderCoreIdle),
 
         .perfBusy(perfBusy),
         .perfTriangleRendering(perfTriangleRendering),

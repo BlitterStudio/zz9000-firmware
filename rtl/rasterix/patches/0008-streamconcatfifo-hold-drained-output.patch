@@ -1,8 +1,8 @@
 diff --git a/rtl/rasterix/RasterIX/StreamConcatFifo.v b/rtl/rasterix/RasterIX/StreamConcatFifo.v
-index 7805a39c..f0023cf6 100644
+index 6cd71f1..0bc60fd 100644
 --- a/rtl/rasterix/RasterIX/StreamConcatFifo.v
 +++ b/rtl/rasterix/RasterIX/StreamConcatFifo.v
-@@ -200,6 +200,22 @@ module StreamConcatFifo
+@@ -204,6 +204,22 @@ module StreamConcatFifo
          end
      endgenerate
  

@@ -1,21 +1,255 @@
-diff --git a/RasterIX/RasterIXCoreEF.v b/RasterIX/RasterIXCoreEF.v
---- a/RasterIX/RasterIXCoreEF.v
-+++ b/RasterIX/RasterIXCoreEF.v
-@@ -433,8 +433,8 @@ module RasterIXCoreEF #(
+diff --git a/rtl/rasterix/RasterIX/RasterIXCoreEF.v b/rtl/rasterix/RasterIX/RasterIXCoreEF.v
+index 39e661f..61e1274 100644
+--- a/rtl/rasterix/RasterIX/RasterIXCoreEF.v
++++ b/rtl/rasterix/RasterIX/RasterIXCoreEF.v
+@@ -21,8 +21,6 @@
+ // - Alpha channel on framebuffer is not supported
+ // - Write masks on the color components are not supported (its hard to map a RGB565 color onto 16 bits with 2 bit strobe)
+ //  - Write mask on the color channel itself is supported
+-// - Write masks on the single bits of the stencil buffer is not supported
+-//  - Write mask on the whole stencil channel is supported
+ // - Only RGB565 colors are supported
+ module RasterIXCoreEF #(
+     // The pixel with in the framebuffer
+@@ -93,6 +91,7 @@ module RasterIXCoreEF #(
+ (
+     input  wire                             aclk,
+     input  wire                             resetn,
++    input  wire                             color_byte_swap,
+ 
+     // AXI Stream command interface
+     input  wire                             s_cmd_axis_tvalid,
+@@ -314,6 +313,7 @@ module RasterIXCoreEF #(
+     wire                                             colorBufferCmdCommit;
+     wire                                             colorBufferCmdRead;
+     wire                                             colorBufferCmdSwap;
++    wire                                             colorBufferCmdSwapEnableVsync;
+     wire                                             colorBufferWriteActive;
+     wire                                             m_color_arvalid;
+     wire                                             m_color_arlast;
+@@ -329,6 +329,9 @@ module RasterIXCoreEF #(
+     wire [PIPELINE_PIXEL_WIDTH - 1 : 0]              m_color_wdata;
+     wire [COLOR_NUMBER_OF_SUB_PIXEL - 1 : 0]         m_color_wstrb;
+     wire                                             m_color_wlast;
++    wire [DATA_WIDTH - 1 : 0]                        color_axi_wdata;
++    wire [STRB_WIDTH - 1 : 0]                        color_axi_wstrb;
++    wire [DATA_WIDTH - 1 : 0]                        color_axi_rdata;
+ 
+     // Depth buffer access
+     wire [ADDR_WIDTH - 1 : 0]                        depthBufferAddr;
+@@ -372,10 +375,36 @@ module RasterIXCoreEF #(
+     wire [STENCIL_WIDTH - 1 : 0]                     m_stencil_wdata;
+     wire [STENCIL_WIDTH - 1 : 0]                     m_stencil_wstrb;
+     wire                                             m_stencil_wlast;
++    wire                                             m_stencil_wclear;
+ 
+     assign m_stencil_rdata = m_stencil_rdata_byte[0 +: STENCIL_WIDTH];
+ 
+     assign fb_addr = colorBufferAddr;
++    function [DATA_WIDTH - 1 : 0] swap_rgb565_bytes;
++        input [DATA_WIDTH - 1 : 0] value;
++        integer byte_index;
++        begin
++            for (byte_index = 0; byte_index < DATA_WIDTH; byte_index = byte_index + 16)
++                swap_rgb565_bytes[byte_index +: 16] =
++                    {value[byte_index +: 8], value[byte_index + 8 +: 8]};
++        end
++    endfunction
++    function [STRB_WIDTH - 1 : 0] swap_rgb565_strobes;
++        input [STRB_WIDTH - 1 : 0] value;
++        integer strobe_index;
++        begin
++            for (strobe_index = 0; strobe_index < STRB_WIDTH; strobe_index = strobe_index + 2)
++                swap_rgb565_strobes[strobe_index +: 2] =
++                    {value[strobe_index], value[strobe_index + 1]};
++        end
++    endfunction
++
++    assign m_color_axi_wdata = color_byte_swap ? swap_rgb565_bytes(color_axi_wdata) :
++                                                  color_axi_wdata;
++    assign m_color_axi_wstrb = color_byte_swap ? swap_rgb565_strobes(color_axi_wstrb) :
++                                                  color_axi_wstrb;
++    assign color_axi_rdata = color_byte_swap ? swap_rgb565_bytes(m_color_axi_rdata) :
++                                                m_color_axi_rdata;
+ 
+     generate
+         if (ENABLE_DEPTH_BUFFER)
+@@ -396,7 +425,7 @@ module RasterIXCoreEF #(
+                 .s_fetch_arvalid(m_depth_arvalid),
+                 .s_fetch_arlast(m_depth_arlast),
+                 .s_fetch_arready(m_depth_arready),
 -                .s_fetch_araddr(m_depth_araddr),
 +                .s_fetch_araddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_depth_araddr }),
-@@ -445,8 +445,8 @@ module RasterIXCoreEF #(
+ 
+                 .s_frag_rvalid(m_depth_rvalid),
+                 .s_frag_rready(m_depth_rready),
+@@ -408,7 +437,7 @@ module RasterIXCoreEF #(
+                 .s_frag_wready(m_depth_wready),
+                 .s_frag_wdata(m_depth_wdata),
+                 .s_frag_wstrb({ (PIXEL_WIDTH / 8) { m_depth_wstrb } }),
 -                .s_frag_waddr(m_depth_waddr),
 +                .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_depth_waddr }),
-@@ -556,8 +556,8 @@ module RasterIXCoreEF #(
+ 
+                 .m_mem_axi_awid(m_depth_axi_awid),
+                 .m_mem_axi_awaddr(m_depth_axi_awaddr),
+@@ -503,7 +532,7 @@ module RasterIXCoreEF #(
+         .s_fetch_arvalid(m_color_arvalid),
+         .s_fetch_arlast(m_color_arlast),
+         .s_fetch_arready(m_color_arready),
 -        .s_fetch_araddr(m_color_araddr),
 +        .s_fetch_araddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_color_araddr }),
-@@ -568,8 +568,8 @@ module RasterIXCoreEF #(
+ 
+         .s_frag_rvalid(m_color_rvalid),
+         .s_frag_rready(m_color_rready),
+@@ -515,7 +544,7 @@ module RasterIXCoreEF #(
+         .s_frag_wready(m_color_wready),
+         .s_frag_wdata(XXX2RGB565(ColorBufferReduceVec(m_color_wdata))),
+         .s_frag_wstrb({ (PIXEL_WIDTH / 8) { &ColorBufferReduceMask(m_color_wstrb) } }),
 -        .s_frag_waddr(m_color_waddr),
 +        .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_color_waddr }),
-@@ -646,8 +646,8 @@ module RasterIXCoreEF #(
+ 
+         .m_mem_axi_awid(m_color_axi_awid),
+         .m_mem_axi_awaddr(m_color_axi_awaddr),
+@@ -528,8 +557,8 @@ module RasterIXCoreEF #(
+         .m_mem_axi_awvalid(m_color_axi_awvalid),
+         .m_mem_axi_awready(m_color_axi_awready),
+ 
+-        .m_mem_axi_wdata(m_color_axi_wdata),
+-        .m_mem_axi_wstrb(m_color_axi_wstrb),
++        .m_mem_axi_wdata(color_axi_wdata),
++        .m_mem_axi_wstrb(color_axi_wstrb),
+         .m_mem_axi_wlast(m_color_axi_wlast),
+         .m_mem_axi_wvalid(m_color_axi_wvalid),
+         .m_mem_axi_wready(m_color_axi_wready),
+@@ -551,7 +580,7 @@ module RasterIXCoreEF #(
+         .m_mem_axi_arready(m_color_axi_arready),
+ 
+         .m_mem_axi_rid(m_color_axi_rid),
+-        .m_mem_axi_rdata(m_color_axi_rdata),
++        .m_mem_axi_rdata(color_axi_rdata),
+         .m_mem_axi_rresp(m_color_axi_rresp),
+         .m_mem_axi_rlast(m_color_axi_rlast),
+         .m_mem_axi_rvalid(m_color_axi_rvalid),
+@@ -561,6 +590,67 @@ module RasterIXCoreEF #(
+     generate 
+         if (ENABLE_STENCIL_BUFFER)
+         begin
++            // The render core writes the stencil mask as one strobe bit per
++            // stencil bit; the framebuffer masks whole bytes only.
++            wire                                sf_stencil_arvalid;
++            wire                                sf_stencil_arlast;
++            wire                                sf_stencil_arready;
++            wire [FRAMEBUFFER_SIZE_IN_PIXEL_LG - 1 : 0] sf_stencil_araddr;
++            wire                                sf_stencil_rvalid;
++            wire                                sf_stencil_rready;
++            wire [7 : 0]                        sf_stencil_rdata;
++            wire                                sf_stencil_rlast;
++            wire                                sf_stencil_wvalid;
++            wire                                sf_stencil_wlast;
++            wire                                sf_stencil_wready;
++            wire [7 : 0]                        sf_stencil_wdata;
++            wire                                sf_stencil_wstrb;
++            wire [FRAMEBUFFER_SIZE_IN_PIXEL_LG - 1 : 0] sf_stencil_waddr;
++
++            StencilClearMerge #(
++                .INDEX_WIDTH(FRAMEBUFFER_SIZE_IN_PIXEL_LG),
++                .STENCIL_WIDTH(STENCIL_WIDTH),
++                .PIXEL_WIDTH(8)
++            ) stencilClearMerge (
++                .aclk(aclk),
++                .resetn(resetn),
++
++                .s_arvalid(m_stencil_arvalid),
++                .s_arlast(m_stencil_arlast),
++                .s_arready(m_stencil_arready),
++                .s_araddr(m_stencil_araddr),
++
++                .s_rvalid(m_stencil_rvalid),
++                .s_rready(m_stencil_rready),
++                .s_rdata(m_stencil_rdata_byte),
++                .s_rlast(m_stencil_rlast),
++
++                .s_wvalid(m_stencil_wvalid),
++                .s_wlast(m_stencil_wlast),
++                .s_wready(m_stencil_wready),
++                .s_wdata(m_stencil_wdata),
++                .s_wstrb(m_stencil_wstrb),
++                .s_waddr(m_stencil_waddr),
++                .s_wclear(m_stencil_wclear),
++
++                .m_arvalid(sf_stencil_arvalid),
++                .m_arlast(sf_stencil_arlast),
++                .m_arready(sf_stencil_arready),
++                .m_araddr(sf_stencil_araddr),
++
++                .m_rvalid(sf_stencil_rvalid),
++                .m_rready(sf_stencil_rready),
++                .m_rdata(sf_stencil_rdata),
++                .m_rlast(sf_stencil_rlast),
++
++                .m_wvalid(sf_stencil_wvalid),
++                .m_wlast(sf_stencil_wlast),
++                .m_wready(sf_stencil_wready),
++                .m_wdata(sf_stencil_wdata),
++                .m_wstrb(sf_stencil_wstrb),
++                .m_waddr(sf_stencil_waddr)
++            );
++
+             StreamFramebuffer #(
+                 .DATA_WIDTH(DATA_WIDTH),
+                 .ADDR_WIDTH(ADDR_WIDTH),
+@@ -574,22 +664,22 @@ module RasterIXCoreEF #(
+                 .active(stencilBufferWriteActive),
+ 
+                 .confAddr(stencilBufferAddr),
+-                .s_fetch_arvalid(m_stencil_arvalid),
+-                .s_fetch_arlast(m_stencil_arlast),
+-                .s_fetch_arready(m_stencil_arready),
 -                .s_fetch_araddr(m_stencil_araddr),
-+                .s_fetch_araddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_stencil_araddr }),
-@@ -658,8 +658,8 @@ module RasterIXCoreEF #(
+-
+-                .s_frag_rvalid(m_stencil_rvalid),
+-                .s_frag_rready(m_stencil_rready),
+-                .s_frag_rdata(m_stencil_rdata_byte),
+-                .s_frag_rlast(m_stencil_rlast),
+-
+-                .s_frag_wvalid(m_stencil_wvalid),
+-                .s_frag_wlast(m_stencil_wlast),
+-                .s_frag_wready(m_stencil_wready),
+-                .s_frag_wdata(m_stencil_wdata),
+-                .s_frag_wstrb(&m_stencil_wstrb),
 -                .s_frag_waddr(m_stencil_waddr),
-+                .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_stencil_waddr }),
++                .s_fetch_arvalid(sf_stencil_arvalid),
++                .s_fetch_arlast(sf_stencil_arlast),
++                .s_fetch_arready(sf_stencil_arready),
++                .s_fetch_araddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, sf_stencil_araddr }),
++
++                .s_frag_rvalid(sf_stencil_rvalid),
++                .s_frag_rready(sf_stencil_rready),
++                .s_frag_rdata(sf_stencil_rdata),
++                .s_frag_rlast(sf_stencil_rlast),
++
++                .s_frag_wvalid(sf_stencil_wvalid),
++                .s_frag_wlast(sf_stencil_wlast),
++                .s_frag_wready(sf_stencil_wready),
++                .s_frag_wdata(sf_stencil_wdata),
++                .s_frag_wstrb(sf_stencil_wstrb),
++                .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, sf_stencil_waddr }),
+ 
+                 .m_mem_axi_awid(m_stencil_axi_awid),
+                 .m_mem_axi_awaddr(m_stencil_axi_awaddr),
+@@ -679,6 +769,7 @@ module RasterIXCoreEF #(
+         .ENABLE_MIPMAPPING(ENABLE_MIPMAPPING),
+         .ENABLE_TEXTURE_FILTERING(ENABLE_TEXTURE_FILTERING),
+         .ENABLE_FOG(ENABLE_FOG),
++        .ENABLE_STENCIL_ORDERING(ENABLE_STENCIL_BUFFER),
+         .TMU_MEMORY_WIDTH(DATA_WIDTH),
+         .TEXTURE_PAGE_SIZE(TEXTURE_PAGE_SIZE),
+         .ENABLE_READ_FIFO(1),
+@@ -760,6 +851,7 @@ module RasterIXCoreEF #(
+         .m_stencil_wdata(m_stencil_wdata),
+         .m_stencil_wstrb(m_stencil_wstrb),
+         .m_stencil_wlast(m_stencil_wlast),
++        .m_stencil_wclear(m_stencil_wclear),
+ 
+         .m_tmu0_axi_arid(m_tmu0_axi_arid),
+         .m_tmu0_axi_araddr(m_tmu0_axi_araddr),

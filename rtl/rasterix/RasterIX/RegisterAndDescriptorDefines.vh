@@ -94,7 +94,7 @@ localparam OP_FRAMEBUFFER_COLOR_BUFFER_SELECT_POS = 4;
 localparam OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS = 5;
 localparam OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS = 6;
 localparam OP_FRAMEBUFFER_SWAP_ENABLE_VSYNC_POS = 7; // Enables the vertical synchronization of the OP_FRAMEBUFFER_SWAP_POS command
-localparam OP_FRAMEBUFFER_SIZE_POS = 8; // Note: Narrow sizes are not supported. For instance, when the memory width is 64bit, then the least log2(64) bits are ignored.
+localparam OP_FRAMEBUFFER_SIZE_POS = 8; // Exact framebuffer size in 16-bit pixels
 localparam OP_FRAMEBUFFER_SIZE_SIZE = 20;
 
 //---------------------------------------------------------------------------------------------------------
@@ -131,6 +131,15 @@ localparam TEXTURE_STREAM_SIZE_SIZE = 19;
 localparam TEXTURE_STREAM_TMU_NR_POS = TEXTURE_STREAM_SIZE_POS + TEXTURE_STREAM_SIZE_SIZE;
 localparam TEXTURE_STREAM_TMU_NR_SIZE = 2;
 
+//---------------------------------------------------------------------------------------------------------
+// Fence
+//  +-----------------------+
+//  | 4'h6 | 28'hx reserved |
+//  +-----------------------+
+// Blocks the command stream until all outstanding AXI transactions (framebuffer and texture memory) are finished.
+// Steam size 0 32bit value.
+localparam OP_FENCE = 6;
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Operation Arguments
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -138,6 +147,10 @@ localparam TEXTURE_STREAM_TMU_NR_SIZE = 2;
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////
 // OP_NOP_STREAM
 // Has no arguments. 
+
+//---------------------------------------------------------------------------------------------------------
+// OP_FENCE
+// Has no arguments.
 
 //---------------------------------------------------------------------------------------------------------
 // OP_TEXTURE_STREAM

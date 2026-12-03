@@ -1,23 +1,103 @@
-diff --git a/RasterIX/CommandParser.v b/RasterIX/CommandParser.v
---- a/RasterIX/CommandParser.v
-+++ b/RasterIX/CommandParser.v
-@@ -150,2 +150,19 @@ module CommandParser #(
+diff --git a/rtl/rasterix/RasterIX/CommandParser.v b/rtl/rasterix/RasterIX/CommandParser.v
+index 939e277..025341b 100644
+--- a/rtl/rasterix/RasterIX/CommandParser.v
++++ b/rtl/rasterix/RasterIX/CommandParser.v
+@@ -18,7 +18,10 @@
+ module CommandParser #(
+     parameter CMD_STREAM_WIDTH = 32,
+     parameter TEXTURE_STREAM_WIDTH = 32,
+-    parameter FB_SIZE_IN_PIXEL_LG = 20
++    parameter FB_SIZE_IN_PIXEL_LG = 20,
++
++    // Orders EF stencil buffer accesses (see serializeTriangles and stencilWritesPending)
++    parameter ENABLE_STENCIL_ORDERING = 0
+ ) (
+     input  wire         aclk,
+     input  wire         resetn,
+@@ -72,6 +75,12 @@ module CommandParser #(
+     output reg                                  stencilBufferCmdRead,
+     output reg  [FB_SIZE_IN_PIXEL_LG - 1 : 0]   stencilBufferSize,
+ 
++    // Stencil ordering (ZZ9000): triangles do not take the fast path while the
++    // stencil test is active, and a stencil clear completes only when its writes
++    // have left the stencil framebuffer.
++    input  wire                                 serializeTriangles,
++    input  wire                                 stencilWritesPending,
++
+     // Shared framebuffer clear control
+     output reg                                  framebufferClearApply,
+     input  wire                                 framebufferClearApplied,
+@@ -122,6 +131,7 @@ module CommandParser #(
+     reg             rasterizerIsStarted;
+     reg  [ 1 : 0]   fbControlState;
+     reg  [ 1 : 0]   fbControlClearState;
++    reg             stencilClearFence;
+ 
+     // Local Statemachine variables
+     reg  [ 4 : 0]   state;
+@@ -171,6 +181,24 @@ module CommandParser #(
+             fbControlClearState <= FB_CONTROL_CLEAR_WAITFORCOMMAND;
              framebufferCommandApply <= 0;
+             framebufferClearApply <= 0;
++            framebufferClearColorSelect <= 0;
++            framebufferClearDepthSelect <= 0;
++            framebufferClearStencilSelect <= 0;
++            stencilClearFence <= 0;
 +            colorBufferApply <= 0;
 +            colorBufferCmdCommit <= 0;
-+            colorBufferCmdMemset <= 0;
 +            colorBufferCmdSwap <= 0;
 +            colorBufferCmdRead <= 0;
 +            colorBufferCmdSwapEnableVsync <= 0;
 +            colorBufferSize <= 0;
 +            depthBufferApply <= 0;
 +            depthBufferCmdCommit <= 0;
-+            depthBufferCmdMemset <= 0;
 +            depthBufferCmdRead <= 0;
 +            depthBufferSize <= 0;
 +            stencilBufferApply <= 0;
 +            stencilBufferCmdCommit <= 0;
-+            stencilBufferCmdMemset <= 0;
 +            stencilBufferCmdRead <= 0;
 +            stencilBufferSize <= 0;
              s_cmd_axis_tready <= 0;
+ 
+             tvalid <= 0;
+@@ -189,6 +217,7 @@ module CommandParser #(
+                 reg framebufferFinished;
+                 reg tmuFinished;
+                 reg triangleFastPath;
++                reg stencilClearDrained;
+ 
+                 rasterizationFinished = !rasterizerRunning && rasterizerIsStarted;
+                 framebufferFinished = !framebufferCommandApply
+@@ -196,7 +225,10 @@ module CommandParser #(
+                     && (fbControlClearState == FB_CONTROL_CLEAR_WAITFORCOMMAND)
+                     && !framebufferClearApply;
+                 tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
+-                triangleFastPath = !dataInTriangleInterpolator
++                // After a stencil clear every fragment has to leave the stencil framebuffer
++                stencilClearDrained = !stencilClearFence || (!pixelInPipeline && !stencilWritesPending);
++                // An EF stencil read must see the previous triangle's writes.
++                triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
+                     && s_cmd_axis_tvalid 
+                     && (s_cmd_axis_tdata[OP_POS +: OP_SIZE] == OP_TRIANGLE_STREAM);
+ 
+@@ -212,8 +244,10 @@ module CommandParser #(
+                         && framebufferFinished
+                         && rasterizationFinished 
+                         && tmuFinished
++                        && stencilClearDrained
+                         && (triangleFastPath || !pixelInPipeline))
+                     begin
++                        stencilClearFence <= 0;
+                         s_cmd_axis_tready <= 1;
+                         state <= COMMAND_IN;
+                     end
+@@ -289,6 +323,9 @@ module CommandParser #(
+                                 framebufferClearDepthSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS];
+                                 framebufferClearStencilSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS];
+                                 framebufferClearApply <= 1;
++                                // The next command waits until the clear is visible in memory
++                                if (ENABLE_STENCIL_ORDERING && s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS])
++                                    stencilClearFence <= 1;
+                             end
+                         end
+                         else
