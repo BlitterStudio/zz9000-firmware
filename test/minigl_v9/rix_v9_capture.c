@@ -1068,6 +1068,197 @@ static void submit_plain_textured(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENES 5 and 6: mirrored repeat and clamp to border.  A 4x4 texture of
+ * strongly different texels is magnified and drawn with coordinates from
+ * -1.25 to 2.25 on both axes, so every quad shows the unwrapped texture, the
+ * repeats on both sides of it, and the mirrored or border regions.  Each
+ * scene pairs a GL_NEAREST quad with a GL_LINEAR quad.  Blending makes the
+ * border alpha visible: the RGBA texture has translucent texels and reads
+ * transparent black outside, the RGB texture (stored as RGB565) reads
+ * opaque black.  The scenes need the WRAP capability, which
+ * capture_scene reports for them only, so the other streams keep their
+ * texture words.
+ */
+struct wrap_quad {
+    uint32_t texture;
+    uint32_t internal;   /* 4 is GL_RGBA, 3 is GL_RGB */
+    uint32_t filter;
+    uint32_t wrap_s, wrap_t;
+    float x0, y0, x1, y1;
+};
+
+static int scene_reports_wrap(const char *name)
+{
+    return strcmp(name, "wrap_mirror") == 0 || strcmp(name, "wrap_border") == 0;
+}
+
+static void put_wrap_texture(uint8_t **cursor, const struct wrap_quad *quad)
+{
+    static const uint8_t colors[16][3] = {
+        { 255, 0, 0 },     { 0, 255, 0 },     { 0, 0, 255 },     { 255, 255, 0 },
+        { 0, 255, 255 },   { 255, 0, 255 },   { 255, 255, 255 }, { 255, 128, 0 },
+        { 0, 128, 255 },   { 128, 0, 255 },   { 128, 255, 0 },   { 255, 0, 128 },
+        { 0, 255, 128 },   { 200, 200, 200 }, { 90, 90, 90 },    { 128, 64, 0 }
+    };
+    uint8_t texels[4 * 4 * 4];
+    uint8_t *q = *cursor;
+    unsigned i;
+
+    for (i = 0U; i < 16U; ++i) {
+        texels[i * 4U] = colors[i][0];
+        texels[i * 4U + 1U] = colors[i][1];
+        texels[i * 4U + 2U] = colors[i][2];
+        /* 0xa0 is exact in RGBA4444; an RGB texture ignores alpha. */
+        texels[i * 4U + 3U] = (i % 5U == 3U) ? 160U : 255U;
+    }
+    mw_put_be32(q, MW_TEXTURE_IMAGE_RAW);
+    mw_put_be32(q + 4, 56U + sizeof(texels));
+    mw_put_be32(q + 8, quad->texture);
+    mw_put_be32(q + 12, 0U);
+    mw_put_be32(q + 16, quad->internal);
+    mw_put_be32(q + 20, 4U);
+    mw_put_be32(q + 24, 4U);
+    mw_put_be32(q + 28, 0x1908U);
+    mw_put_be32(q + 32, 0x1401U);
+    mw_put_be32(q + 36, 4U);
+    mw_put_be32(q + 40, 0U);
+    mw_put_be32(q + 44, 0U);
+    mw_put_be32(q + 48, 0U);
+    mw_put_be32(q + 52, 0U);
+    mw_put_be32(q + 56, 0U);
+    mw_put_be32(q + 60, sizeof(texels));
+    memcpy(q + 64, texels, sizeof(texels));
+    q += 8U + 56U + sizeof(texels);
+    put_texture_filter(&q, quad->texture, 0x2801U, quad->filter);
+    put_texture_filter(&q, quad->texture, 0x2800U, quad->filter);
+    put_texture_filter(&q, quad->texture, MW_GL_TEXTURE_WRAP_S, quad->wrap_s);
+    put_texture_filter(&q, quad->texture, MW_GL_TEXTURE_WRAP_T, quad->wrap_t);
+    *cursor = q;
+}
+
+static void put_wrap_quad(uint8_t **cursor, const struct wrap_quad *quad)
+{
+    static const float lo = -1.25f, hi = 2.25f;
+    uint8_t *q = *cursor;
+
+    put_texture_stage(&q, 0U, quad->texture, 1U, 0x1e01U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, quad->x0, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, hi, 0.0f, 0.0f);
+    *cursor = q;
+}
+
+static void submit_wrap_scene(mw_ctx *c, const struct wrap_quad *quads, unsigned count)
+{
+    static uint8_t upload[16 * 1024];
+    static uint8_t draw[16 * 1024];
+    uint8_t *q = packet_init(upload, count * 5U);
+    unsigned i;
+
+    for (i = 0U; i < count; ++i)
+        put_wrap_texture(&q, &quads[i]);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 7U + 2U * count);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.4f); mw_put_bef(q + 16, 0.4f); mw_put_bef(q + 20, 0.45f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+    put_state_u32(&q, MW_BLEND, 1U);
+    put_blend_factors(&q, 0x0302U, 0x0303U);
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    for (i = 0U; i < count; ++i)
+        put_wrap_quad(&q, &quads[i]);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/* Both axes mirrored: a nearest and a linear quad of one RGBA texture. */
+static void submit_wrap_mirror(mw_ctx *c)
+{
+    static const struct wrap_quad quads[2] = {
+        { 1U, 4U, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT,
+          -0.95f, -0.9f, -0.05f, 0.9f },
+        { 2U, 4U, 0x2601U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT,
+          0.05f, -0.9f, 0.95f, 0.9f }
+    };
+
+    submit_wrap_scene(c, quads, 2U);
+}
+
+/* A nearest quad of an RGBA texture with border on S and mirrored T (border
+ * reads transparent black, so the background shows), and a linear quad of an
+ * RGB texture with border on both axes (stored as RGB565, border reads
+ * opaque black).  Two quads keep the stream in one FIFO packet. */
+static void submit_wrap_border(mw_ctx *c)
+{
+    static const struct wrap_quad quads[2] = {
+        { 1U, 4U, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT,
+          -0.95f, -0.9f, -0.05f, 0.9f },
+        { 2U, 3U, 0x2601U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER,
+          0.05f, -0.9f, 0.95f, 0.9f }
+    };
+
+    submit_wrap_scene(c, quads, 2U);
+}
+
+/* Texture register writes in the captured stream that set a mirror or
+ * border bit (16-19), walked like relocate_capture_targets walks it. */
+static unsigned count_wrap_texture_words(const struct capture_model *model)
+{
+    size_t stream = 0U;
+    unsigned count = 0U;
+
+    while (stream < model->submitted_bytes) {
+        uint32_t dse_header = read_le32(model->submitted + stream);
+        size_t parser = stream + 8U;
+        size_t parser_end = parser + (dse_header & 0x0fffffffU);
+
+        assert((dse_header & 0xf0000000U) == 0x90000000U &&
+               parser_end <= model->submitted_bytes);
+        while (parser < parser_end) {
+            uint32_t command = read_le32(model->submitted + parser);
+            uint32_t kind = command & 0xf0000000U;
+
+            if (kind == RIX_OP_RENDER_CONFIG) {
+                if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) &&
+                    (read_le32(model->submitted + parser + 4U) & 0xf0000U) != 0U)
+                    ++count;
+                parser += 8U;
+            } else if (kind == RIX_OP_FRAMEBUFFER) {
+                parser += 4U;
+            } else if (kind == RIX_OP_TRIANGLE_STREAM) {
+                parser += 4U + (command & 0x3ffU);
+            } else if (kind == RIX_OP_TEXTURE_STREAM) {
+                parser += 4U + (size_t)(command & 0x7ffffU) * 4U;
+            } else if (kind == RIX_OP_FOG_LUT_STREAM) {
+                parser += 4U + (command & 0xffffU);
+            } else {
+                assert(!"unknown RasterIX parser command");
+            }
+        }
+        assert(parser == parser_end);
+        stream = parser_end;
+    }
+    return count;
+}
+
 
 #define GLQUAKE_WORLD_TEXTURE 11U
 #define GLQUAKE_LIGHTMAP_TEXTURE 12U
@@ -1294,6 +1485,8 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "gears") == 0) submit_gears(c);
     else if (strcmp(name, "textured_lightmap") == 0) submit_textured_lightmap(c);
     else if (strcmp(name, "plain_textured") == 0) submit_plain_textured(c);
+    else if (strcmp(name, "wrap_mirror") == 0) submit_wrap_mirror(c);
+    else if (strcmp(name, "wrap_border") == 0) submit_wrap_border(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else assert(!"unknown scene");
 }
@@ -1403,6 +1596,8 @@ static void capture_scene(const char *directory, const char *name)
     unsigned depth_relocations;
 
     capture_model_init(&model);
+    if (scene_reports_wrap(name))
+        model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = RIX_DRV_TEXTURE_CAP_WRAP;
     configure_capture_platform(&model);
 
     c = mw_host_create(WIDTH, HEIGHT);
@@ -1426,6 +1621,16 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_software() == 3U);
         assert(minigl_raster_first_fallback_reason() ==
                ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
+    }
+    if (scene_reports_wrap(name)) {
+        /* Every quad is a RasterIX draw in one submission, and the stream
+         * carries the mirror or border bits of each quad's texture. */
+        const unsigned quads = 2U;
+
+        assert(model.submitted_count == 1U);
+        assert(minigl_raster_draws_hardware() == quads);
+        assert(minigl_raster_draws_software() == 0U);
+        assert(count_wrap_texture_words(&model) == quads);
     }
 
     printf("captured scene=%s submissions=%u command_bytes=%zu targets=%u/%u\n",
@@ -1469,7 +1674,7 @@ int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured",
-        "glquake_like"
+        "wrap_mirror", "wrap_border", "glquake_like"
     };
     size_t index;
 

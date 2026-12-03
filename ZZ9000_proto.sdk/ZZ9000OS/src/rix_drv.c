@@ -360,6 +360,7 @@ int rix_drv_init(struct rix_drv *driver, const struct rix_drv_config *config)
     driver->available = 0;
     driver->enabled = 0;
     driver->stencil_bits = 0U;
+    driver->texture_cap = 0U;
     driver->fifo_vacancy_estimate = 0U;
     driver->device_reads = 0U;
 
@@ -375,6 +376,7 @@ int rix_drv_init(struct rix_drv *driver, const struct rix_drv_config *config)
         return RIX_DRV_UNAVAILABLE;
     if (rix_drv_read(driver, RIX_DRV_CSR_STENCIL_CAP) == RIX_DRV_STENCIL_CAP_VALUE)
         driver->stencil_bits = 4U;
+    driver->texture_cap = rix_drv_read(driver, RIX_DRV_CSR_TEXTURE_CAP);
     driver->available = 1;
     return RIX_DRV_OK;
 }

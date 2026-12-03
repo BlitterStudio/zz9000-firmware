@@ -159,7 +159,9 @@ typedef struct MiniGLRixTexture {
     uint8_t pin_count;
     /* Sampler state RasterIX cannot express exactly (LOD range or bias,
      * anisotropy, base or max level, cube or sampler modes); set by the
-     * rasterizer from the CPU texture's parameters. */
+     * rasterizer from the CPU texture's parameters.  Mirrored repeat and
+     * clamp to border are not part of it: the backend decides those from
+     * wrap_s and wrap_t and the WRAP capability. */
     uint8_t gl13_sampler;
     uint8_t gl13_class;
     uint8_t base_resampled;
@@ -307,6 +309,9 @@ void minigl_rix_backend_reinit(MiniGLRixBackend *backend,
                                const MiniGLRixPlatform *platform);
 void minigl_rix_backend_reset(MiniGLRixBackend *backend);
 int minigl_rix_backend_available(const MiniGLRixBackend *backend);
+/* True when the cached CSR TEXTURE capability reports WRAP: the TMU honours
+ * mirrored repeat and clamp to border. */
+int minigl_rix_backend_wrap_capable(const MiniGLRixBackend *backend);
 void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
                                   const ZZ9KMiniGLPacketSetState *state);
 struct mw_stage_state;

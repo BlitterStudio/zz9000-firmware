@@ -3570,6 +3570,201 @@ static void test_stencil_attachment_stream_and_fences(void)
     assert(model.quarantined_mask == 0U);
 }
 
+/* Mirrored repeat and clamp to border need the TEXTURE capability (CSR 0x58
+ * WRAP).  Without it the backend refuses them whatever the texture is;
+ * with it the texture register carries the mirror and border bits, and a
+ * border draw is accepted only where the border tap (raw texel 0: opaque
+ * black from RGB565, transparent black from RGBA4444) gives the colour the
+ * CPU renderer gives. */
+#define WRAP_MIRRORED 0x8370U
+#define WRAP_BORDER 0x812dU
+#define WRAP_CLAMP 0x2900U
+#define WRAP_EDGE 0x812fU
+#define WRAP_CLAMP_S (1U << 8)
+#define WRAP_CLAMP_T (1U << 9)
+#define WRAP_MIRROR_S (1U << 16)
+#define WRAP_MIRROR_T (1U << 17)
+#define WRAP_BORDER_S (1U << 18)
+#define WRAP_BORDER_T (1U << 19)
+#define WRAP_FORMAT_565 ((uint32_t)RIX_TEXTURE_RGB565 << 12)
+
+static unsigned texture_register_words(const struct model *model, uint32_t *words,
+                                       unsigned limit)
+{
+    unsigned buffer, count = 0U;
+    size_t word;
+
+    for (buffer = 0U; buffer < MINIGL_RIX_COMMAND_BUFFERS; ++buffer) {
+        const uint32_t *command = (const uint32_t *)model->command[buffer];
+
+        for (word = 0U; word + 1U < COMMAND_WORDS; ++word)
+            if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) && count < limit)
+                words[count++] = command[word + 1U];
+    }
+    return count;
+}
+
+struct wrap_backend_case {
+    const char *name;
+    uint32_t cap;
+    uint16_t format;      /* upload format word: INTERNAL_RGB and class */
+    uint32_t texel;
+    uint16_t width, height;
+    uint16_t wrap_s, wrap_t;
+    uint16_t env;
+    uint32_t flags;       /* enabled flags beside TEXTURE_2D_0 */
+    int sampler13;        /* the rasterizer flagged an LOD or cube sampler */
+    int accepted;
+    uint32_t word;        /* texture register word when accepted */
+};
+
+static void run_wrap_backend_case(const struct wrap_backend_case *test)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    static uint32_t texels[16U * 16U];
+    uint32_t words[4];
+    unsigned count, i;
+    int drawn;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = test->cap;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    assert(minigl_rix_backend_available(&backend));
+    assert(minigl_rix_backend_wrap_capable(&backend) == ((test->cap & 1U) != 0U));
+    for (i = 0U; i < (unsigned)test->width * test->height; ++i)
+        texels[i] = test->texel;
+    assert(minigl_rix_backend_upload_texture(&backend, 3U, 0U, texels, test->width,
+                                              test->height, test->format));
+    minigl_rix_backend_tex_params(&backend, 3U, GL_NEAREST, GL_NEAREST,
+                                  test->wrap_s, test->wrap_t);
+    if (test->sampler13)
+        minigl_rix_backend_tex_gl13(&backend, 3U, 1,
+                                    (uint8_t)((test->format >> MINIGL_RIX_TEXTURE_CLASS_SHIFT) & 7U));
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | test->flags;
+    state.tex_env_mode[0] = test->env;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) ==
+           (test->accepted ? ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_GL13_TEXTURE));
+    drawn = minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U) &&
+            minigl_rix_backend_add_triangle(&backend, &a, &b, &c) &&
+            minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U);
+    if (!drawn) {
+        minigl_rix_backend_abort_draw(&backend);
+        assert(!test->accepted);
+        assert(minigl_rix_backend_drain(&backend));
+        assert(texture_register_words(&model, words, 4U) == 0U);
+        return;
+    }
+    assert(test->accepted);
+    assert(minigl_rix_backend_drain(&backend));
+    count = texture_register_words(&model, words, 4U);
+    assert(count == 1U);
+    if (words[0] != test->word)
+        fprintf(stderr, "%s: texture word %08x, expected %08x\n", test->name,
+                (unsigned)words[0], (unsigned)test->word);
+    assert(words[0] == test->word);
+}
+
+static void test_texture_wrap_capability_and_border_exactness(void)
+{
+    const uint32_t wrap = RIX_DRV_TEXTURE_CAP_WRAP;
+    const uint16_t rgb = ZZ9K_MGL_TEX_INTERNAL_RGB |
+                         (uint16_t)(ZZ9K_MGL_TEXCLASS_RGB << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint16_t luminance = (uint16_t)(ZZ9K_MGL_TEXCLASS_LUMINANCE << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint16_t alpha = (uint16_t)(ZZ9K_MGL_TEXCLASS_ALPHA << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint32_t translucent = 0x336699aaU;
+    const uint32_t opaque = 0x336699ffU;
+    const uint32_t blend = ZZ9K_MGL_STATE_BLEND;
+    const uint32_t clamp_both = WRAP_CLAMP_S | WRAP_CLAMP_T;
+    const uint32_t size = 2U | (2U << 4);
+    const struct wrap_backend_case cases[] = {
+        /* Without the capability every extended wrap stays on the CPU. */
+        { "mirror without capability", 0U, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        { "border without capability", 0U, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        { "mixed without capability", 0U, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        /* Legacy wraps are unchanged either way, and set no new bits. */
+        { "repeat", 0U, 0, translucent, 4, 4, GL_REPEAT, GL_REPEAT, GL_REPLACE, 0U, 0, 1, size },
+        { "clamp", wrap, 0, translucent, 4, 4, WRAP_CLAMP, WRAP_EDGE, GL_REPLACE, 0U, 0, 1,
+          size | clamp_both },
+        /* With it: the contract's bits, exactly. */
+        { "mirror S", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_MIRROR_S },
+        { "mirror T", wrap, 0, translucent, 4, 4, GL_REPEAT, WRAP_MIRRORED, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_MIRROR_T },
+        { "mirror both", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_MIRRORED, GL_REPLACE, 0U,
+          0, 1, size | WRAP_MIRROR_S | WRAP_MIRROR_T },
+        { "border S", wrap, 0, translucent, 4, 4, WRAP_BORDER, GL_REPEAT, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_CLAMP_S | WRAP_BORDER_S },
+        { "border both", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE, 0U,
+          0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "mirror S border T", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 1, size | WRAP_MIRROR_S | WRAP_CLAMP_T | WRAP_BORDER_T },
+        { "border S mirror T", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_MIRRORED,
+          GL_REPLACE, 0U, 0, 1, size | WRAP_CLAMP_S | WRAP_BORDER_S | WRAP_MIRROR_T },
+        { "border with clamp T", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_CLAMP,
+          GL_REPLACE, 0U, 0, 1, size | clamp_both | WRAP_BORDER_S },
+        /* RGBA4444 storage: border (0,0,0,0) is the CPU's sample in every
+         * classic environment, with or without blending. */
+        { "4444 modulate blend", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, blend, 0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "4444 decal", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_DECAL, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "alpha class 4444 modulate blend", wrap, alpha, translucent, 4, 4, WRAP_BORDER,
+          WRAP_BORDER, GL_MODULATE, blend, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        /* RGB565 storage reads (0,0,0,1): fine until alpha is observed. */
+        { "rgb replace blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE,
+          blend, 0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "rgb modulate", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE, 0U, 0,
+          1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "rgb modulate blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE,
+          blend, 0, 0, 0U },
+        { "rgb modulate alpha test", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, ZZ9K_MGL_STATE_ALPHA_TEST, 0, 0, 0U },
+        { "rgb decal", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_DECAL, 0U, 0, 0, 0U },
+        { "luminance replace blend", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, blend, 0, 0, 0U },
+        { "luminance modulate", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "opaque rgba modulate blend", wrap, 0, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, blend, 0, 0, 0U },
+        { "opaque alpha class replace blend", wrap, alpha, opaque, 4, 4, WRAP_BORDER,
+          WRAP_BORDER, GL_REPLACE, blend, 0, 0, 0U },
+        /* Mirror reads no border: opaque storage is no obstacle. */
+        { "rgb mirror modulate blend", wrap, rgb, opaque, 4, 4, WRAP_MIRRORED, WRAP_MIRRORED,
+          GL_MODULATE, blend, 0, 1,
+          size | WRAP_MIRROR_S | WRAP_MIRROR_T | WRAP_FORMAT_565 },
+        /* A resampled base image and an LOD or cube sampler stay on the CPU. */
+        { "resampled mirror", wrap, 0, translucent, 3, 5, WRAP_MIRRORED, GL_REPEAT, GL_REPLACE,
+          0U, 0, 0, 0U },
+        { "resampled border", wrap, 0, translucent, 3, 5, GL_REPEAT, WRAP_BORDER, GL_REPLACE,
+          0U, 0, 0, 0U },
+        { "resampled repeat", wrap, 0, translucent, 3, 5, GL_REPEAT, GL_REPEAT, GL_REPLACE,
+          0U, 0, 1, 2U | (3U << 4) },
+        { "lod sampler with mirror", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT,
+          GL_REPLACE, 0U, 1, 0, 0U },
+        { "lod sampler with repeat", wrap, 0, translucent, 4, 4, GL_REPEAT, GL_REPEAT,
+          GL_REPLACE, 0U, 1, 0, 0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        run_wrap_backend_case(&cases[index]);
+    }
+}
+
 int main(void)
 {
     test_probe_version_compatibility();
@@ -3713,6 +3908,7 @@ int main(void)
     test_surface_handoff_and_recorded_texture_state();
     test_disabled_backend_is_one_shot();
     test_two_texture_multipass_recording();
+    test_texture_wrap_capability_and_border_exactness();
     test_dma_self_test_gates_transport();
     test_failed_memfetch_self_test_retains_list();
     test_self_test_retirement_clears_published_fence();

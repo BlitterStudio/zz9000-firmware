@@ -105,9 +105,13 @@ typedef struct RixTexEnvState {
 /* The hardware register word, shared by classic and recorded GL_COMBINE state. */
 uint32_t rix_tex_env_word(const RixTexEnvState *state);
 
+/* mirror_* and border_* are the TMU0 wrap extension (bits 16-19); they are
+ * valid only with the matching clamp unset (mirror) or set (border) and only
+ * on an image whose TEXTURE capability reports WRAP. */
 typedef struct RixTextureState {
     uint8_t width_log2, height_log2, clamp_s, clamp_t;
     uint8_t mag_linear, min_linear, pixel_format;
+    uint8_t mirror_s, mirror_t, border_s, border_t;
 } RixTextureState;
 
 void rix_cmd_init(RixCmdWriter *writer, void *bytes, size_t capacity);

@@ -32,6 +32,11 @@
 /* Exact STN1 reports the EF 4-bit masked stencil path; unmapped reads zero. */
 #define RIX_DRV_CSR_STENCIL_CAP  0x54U
 #define RIX_DRV_STENCIL_CAP_VALUE 0x53544e31U
+/* Read-only TEXTURE capability word; unmapped reads zero.  Bit 0 (WRAP) says
+ * the TMU0 texture register honours the mirror and border bits.  An image
+ * without it ignores them and would sample repeat or edge instead. */
+#define RIX_DRV_CSR_TEXTURE_CAP  0x58U
+#define RIX_DRV_TEXTURE_CAP_WRAP 0x00000001U
 
 /* FIFO offsets are relative to the AXI4-Lite register window (0x83c70000).
  * TDFD is on the core's AXI4 data interface (PG080 C_DATA_INTERFACE_TYPE=1:
@@ -203,6 +208,8 @@ struct rix_drv {
     uint8_t color_byte_swap;
     /* Cached by rix_drv_init(): 4 for STN1, otherwise 0. */
     uint8_t stencil_bits;
+    /* Cached by rix_drv_init(): the TEXTURE capability word, 0 when unmapped. */
+    uint32_t texture_cap;
 };
 
 #define RIX_DRV_FEED_MAX_WORDS 1024U

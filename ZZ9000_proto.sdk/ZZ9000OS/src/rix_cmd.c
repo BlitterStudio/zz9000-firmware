@@ -210,7 +210,11 @@ int rix_cmd_texture_state(RixCmdWriter *writer, uint8_t tmu, const RixTextureSta
             ((uint32_t)(state->clamp_t & 1U) << 9) |
             ((uint32_t)(state->mag_linear & 1U) << 10) |
             ((uint32_t)(state->min_linear & 1U) << 11) |
-            ((uint32_t)(state->pixel_format & 15U) << 12);
+            ((uint32_t)(state->pixel_format & 15U) << 12) |
+            ((uint32_t)(state->mirror_s & 1U) << 16) |
+            ((uint32_t)(state->mirror_t & 1U) << 17) |
+            ((uint32_t)(state->border_s & 1U) << 18) |
+            ((uint32_t)(state->border_t & 1U) << 19);
     return rix_cmd_register(writer, RIX_REG_TMU0_TEXTURE, value);
 }
 

@@ -222,9 +222,35 @@ rounds each product before summing and scaling it. Crossbar reads from
 another unit, ATI combine3, and `GL_COMBINE` with multiple enabled units
 also stay on the CPU. The classic two-pass lightmap path is unchanged.
 
+Mirrored repeat and clamp to border run on RasterIX when the image reports
+the WRAP bit of the read-only TEXTURE register at CSR offset `0x58`. The
+driver reads that register once when it initialises, next to the stencil
+capability. An image without the register reads zero there, and the firmware
+then keeps both wraps on the CPU as before. A texture whose only extended
+sampler state is one of these wraps on S or T draws on RasterIX through the
+same paths as any other 2D texture: unit 0 alone, the second pass of the
+two-pass lightmap path, and `GL_COMBINE` on unit 0. Cube maps, a base or max
+level, LOD limits, a LOD bias and anisotropy still select the CPU, and so
+does a texture whose base image was resampled to a power of two.
+
+A tap outside the image on a border axis reads the stored texel as zero.
+That is opaque black from an RGB565 texture and transparent black from an
+RGBA4444 texture, while the CPU samples (0, 0, 0, 0) from every texture.
+Draws with a border wrap run on RasterIX only where the result is the same.
+An RGBA4444 texture is fine in every classic environment. An RGB565 texture
+is fine when the draw enables neither blending nor the alpha test and the
+environment is not `DECAL`, or when it is an RGB texture under `REPLACE`,
+whose alpha comes from the fragment on the CPU. Under `GL_COMBINE` the CPU
+reads alpha 1 from RGB and luminance textures and alpha 0 from the other
+classes, so a draw runs on RasterIX when the storage gives the same alpha:
+RGB565 for those two classes and RGBA4444 for the rest. The second pass of
+the lightmap path always qualifies, because it modulates without blending or
+the alpha test. Mirrored repeat has no such condition.
+
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
-in the log and `[MGLP]` counters. As with other fallback reasons, the first
-CPU draw holds the frame on the CPU.
+in the log and `[MGLP]` counters. It also names a mirrored or border wrap
+the card cannot draw. As with other fallback reasons, the first CPU draw
+holds the frame on the CPU.
 
 ### App raster pixels
 

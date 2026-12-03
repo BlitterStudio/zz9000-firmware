@@ -99,6 +99,8 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #define GL_REPEAT 0x2901U
 #define GL_CLAMP 0x2900U
 #define GL_CLAMP_TO_EDGE 0x812fU
+#define GL_CLAMP_TO_BORDER 0x812dU
+#define GL_MIRRORED_REPEAT 0x8370U
 #define GL_NEAREST 0x2600U
 #define GL_LINEAR 0x2601U
 #define GL_NEAREST_MIPMAP_NEAREST 0x2700U
@@ -424,21 +426,76 @@ static int mip_filter(uint16_t filter)
            filter <= GL_LINEAR_MIPMAP_LINEAR;
 }
 
-/* Wrap modes the TMU has: repeat, and clamp (GL_CLAMP and GL_CLAMP_TO_EDGE
- * both sample the edge texel).  Mirrored repeat and clamp to border are not
- * available, and neither are the GL 1.3 LOD and anisotropy parameters. */
-static int texture_sampler_supported(const MiniGLRixTexture *texture)
+static int backend_wrap_capable(const MiniGLRixBackend *backend)
 {
-    return !texture->gl13_sampler &&
-           (texture->wrap_s == GL_REPEAT || texture->wrap_s == GL_CLAMP ||
-            texture->wrap_s == GL_CLAMP_TO_EDGE) &&
-           (texture->wrap_t == GL_REPEAT || texture->wrap_t == GL_CLAMP ||
-            texture->wrap_t == GL_CLAMP_TO_EDGE);
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_WRAP) != 0U;
 }
 
-static int texture_filter_supported(const MiniGLRixTexture *texture)
+int minigl_rix_backend_wrap_capable(const MiniGLRixBackend *backend)
 {
-    if (!texture_sampler_supported(texture))
+    return backend != NULL && backend_wrap_capable(backend);
+}
+
+static int wrap_extended(uint16_t wrap)
+{
+    return wrap == GL_MIRRORED_REPEAT || wrap == GL_CLAMP_TO_BORDER;
+}
+
+static int wrap_supported(const MiniGLRixBackend *backend, uint16_t wrap)
+{
+    return wrap == GL_REPEAT || wrap == GL_CLAMP || wrap == GL_CLAMP_TO_EDGE ||
+           (wrap_extended(wrap) && backend_wrap_capable(backend));
+}
+
+/* Wrap modes the TMU has: repeat, and clamp (GL_CLAMP and GL_CLAMP_TO_EDGE
+ * both sample the edge texel).  Mirrored repeat and clamp to border exist only
+ * when the image reports the WRAP capability, and only on a base image that
+ * was stored at its own size (a resampled one keeps them on the CPU).  The GL
+ * 1.3 LOD and anisotropy parameters are never available. */
+static int texture_sampler_supported(const MiniGLRixBackend *backend,
+                                     const MiniGLRixTexture *texture)
+{
+    return !texture->gl13_sampler &&
+           wrap_supported(backend, texture->wrap_s) &&
+           wrap_supported(backend, texture->wrap_t) &&
+           (!(wrap_extended(texture->wrap_s) || wrap_extended(texture->wrap_t)) ||
+            !texture->base_resampled);
+}
+
+/* A tap outside the image on a border axis reads the raw texel 0: RGB565
+ * storage unpacks it to (0, 0, 0, 1) and RGBA4444 to (0, 0, 0, 0).  The CPU
+ * samples (0, 0, 0, 0).  Classic environments consume that sample as stored
+ * (ext_classic), so the two agree when the storage has alpha.  Opaque
+ * storage differs in alpha only, which changes the colour just where alpha
+ * is observed (blend or alpha test) and in GL_DECAL, whose colour mixes by
+ * texture alpha.  GL_REPLACE of an RGB texture takes its alpha from the
+ * fragment on the CPU, so the border adds no divergence there.  GL_COMBINE
+ * applies the class (ext_apply_class): RGB and LUMINANCE read alpha 1, the
+ * other classes 0, and that must equal what the storage gives. */
+static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t environment,
+                                uint32_t enabled_flags)
+{
+    int rix_opaque;
+
+    if (texture->wrap_s != GL_CLAMP_TO_BORDER && texture->wrap_t != GL_CLAMP_TO_BORDER)
+        return 1;
+    rix_opaque = texture->format == RIX_TEXTURE_RGB565;
+    if (environment == MW_GL_COMBINE)
+        return rix_opaque == (texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
+                              texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE);
+    if (!rix_opaque)
+        return 1;
+    if (environment == GL_DECAL)
+        return 0;
+    if (environment == GL_REPLACE && texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB)
+        return 1;
+    return (enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) == 0U;
+}
+
+static int texture_filter_supported(const MiniGLRixBackend *backend,
+                                    const MiniGLRixTexture *texture)
+{
+    if (!texture_sampler_supported(backend, texture))
         return 0;
     if (!mip_filter(texture->min_filter))
         return texture->min_filter == texture->mag_filter;
@@ -464,9 +521,10 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     if (!tex || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-    if (!texture_sampler_supported(tex))
+    if (!texture_sampler_supported(backend, tex) ||
+        !texture_border_exact(tex, state->tex_env_mode[0], state->enabled_flags))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (!texture_filter_supported(tex))
+    if (!texture_filter_supported(backend, tex))
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     if (inputs == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
@@ -564,7 +622,8 @@ static int backend_multitexture_supported(const MiniGLRixBackend *backend)
     texture0 = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     texture1 = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
     return texture0 != NULL && texture1 != NULL &&
-           texture_filter_supported(texture0) && texture_filter_supported(texture1) &&
+           texture_filter_supported(backend, texture0) &&
+           texture_filter_supported(backend, texture1) &&
            (!mip_filter(texture0->min_filter) ||
             texture0->levels == texture0->required_levels) &&
            (!mip_filter(texture1->min_filter) ||
@@ -1650,14 +1709,22 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
             sampled.wrap_s = op->texture1_wrap_s;
             sampled.wrap_t = op->texture1_wrap_t;
         }
-        if (!texture_filter_supported(&sampled) ||
+        if (!texture_filter_supported(backend, &sampled) ||
             (mip_filter(sampled.min_filter) && sampled.levels != sampled.required_levels))
             return 0;
         texture.width_log2 = sampled.width_log2;
         texture.height_log2 = sampled.height_log2;
         texture.pixel_format = sampled.format;
-        texture.clamp_s = sampled.wrap_s != GL_REPEAT;
-        texture.clamp_t = sampled.wrap_t != GL_REPEAT;
+        /* GL_MIRRORED_REPEAT wraps (clamp off, mirror on) and
+         * GL_CLAMP_TO_BORDER clamps (clamp on, border on) set their bits
+         * only past texture_filter_supported, which admits them solely on
+         * an image reporting the WRAP capability. */
+        texture.clamp_s = sampled.wrap_s != GL_REPEAT && sampled.wrap_s != GL_MIRRORED_REPEAT;
+        texture.clamp_t = sampled.wrap_t != GL_REPEAT && sampled.wrap_t != GL_MIRRORED_REPEAT;
+        texture.mirror_s = sampled.wrap_s == GL_MIRRORED_REPEAT;
+        texture.mirror_t = sampled.wrap_t == GL_MIRRORED_REPEAT;
+        texture.border_s = sampled.wrap_s == GL_CLAMP_TO_BORDER;
+        texture.border_t = sampled.wrap_t == GL_CLAMP_TO_BORDER;
         texture.mag_linear = sampled.mag_filter == GL_LINEAR;
         texture.min_linear = mip_filter(sampled.min_filter);
         page_count = sampled.page_count;
@@ -3007,13 +3074,16 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         return 0;
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         texture0 = backend_texture(backend, backend->bound_texture);
-        if (texture0 == NULL || !texture_filter_supported(texture0) ||
+        if (texture0 == NULL || !texture_filter_supported(backend, texture0) ||
+            !texture_border_exact(texture0, backend->state.tex_env_mode[0],
+                                  backend->state.enabled_flags) ||
             (mip_filter(texture0->min_filter) && texture0->levels != texture0->required_levels))
             return 0;
     }
     if (two_pass) {
         texture1 = backend_texture(backend, backend->bound_texture1);
-        if (texture1 == NULL || !texture_filter_supported(texture1) ||
+        if (texture1 == NULL || !texture_filter_supported(backend, texture1) ||
+            !texture_border_exact(texture1, GL_MODULATE, backend->state.enabled_flags) ||
             (mip_filter(texture1->min_filter) && texture1->levels != texture1->required_levels))
             return 0;
     }
@@ -4046,13 +4116,18 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
 
-        if (tex != NULL && !texture_sampler_supported(tex))
+        if (tex != NULL &&
+            (!texture_sampler_supported(backend, tex) ||
+             !texture_border_exact(tex, backend->state.tex_env_mode[0],
+                                   backend->state.enabled_flags)))
             return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     }
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
 
-        if (tex != NULL && !texture_sampler_supported(tex))
+        if (tex != NULL &&
+            (!texture_sampler_supported(backend, tex) ||
+             !texture_border_exact(tex, GL_MODULATE, backend->state.enabled_flags)))
             return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     }
     if (backend->state.depth_bits != 16U && backend->state.depth_bits != 24U &&
@@ -4076,7 +4151,7 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
         if (tex == NULL)
             return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-        if (!texture_filter_supported(tex) ||
+        if (!texture_filter_supported(backend, tex) ||
             (mip_filter(tex->min_filter) && tex->levels != tex->required_levels))
             return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     }

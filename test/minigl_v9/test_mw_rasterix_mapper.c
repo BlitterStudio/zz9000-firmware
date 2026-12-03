@@ -81,6 +81,9 @@ static int s_capture_tex_env;
 static unsigned s_tex_env_count;
 static unsigned s_tex_clamped_draws;
 static uint32_t s_tex_env_words[2];
+static int s_capture_texture_words;
+static unsigned s_texture_word_count;
+static uint32_t s_texture_words[8];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -150,7 +153,12 @@ static void mock_render_packet(struct mock_platform *p)
                 p->color_address = p->packet[index + 1U];
             else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_CLEAR_COLOR))
                 p->clear_color = mock_fence_color(p->packet[index + 1U]);
-            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
+            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) &&
+                     s_capture_texture_words) {
+                assert(s_texture_word_count <
+                       sizeof(s_texture_words) / sizeof(s_texture_words[0]));
+                s_texture_words[s_texture_word_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
                 assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
                 s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
             }
@@ -2153,6 +2161,645 @@ static void test_sub_image_mips_incremental_vs_full(void)
     assert(incremental_cleans < full_cleans);
     printf("PASS: test_sub_image_mips_incremental_vs_full\n");
 }
+/* ---- GL_MIRRORED_REPEAT and GL_CLAMP_TO_BORDER on RasterIX ----
+ *
+ * These run the real wire path: the sampler parameters, texture environment
+ * and blend state arrive as wire commands, the draw is recorded by the
+ * backend and the TMU0 texture register word is read back from the packet
+ * the driver commits.  A draw RasterIX refuses lands on the CPU renderer and
+ * says why. */
+
+#define WRAP_ENV_DECAL 0x2101U
+#define WRAP_BITS_MIRROR_S (1U << 16)
+#define WRAP_BITS_MIRROR_T (1U << 17)
+#define WRAP_BITS_BORDER_S (1U << 18)
+#define WRAP_BITS_BORDER_T (1U << 19)
+#define WRAP_CLAMP_S (1U << 8)
+#define WRAP_CLAMP_T (1U << 9)
+#define WRAP_MAG_LINEAR (1U << 10)
+
+static MiniGLRixPlatform s_wrap_platform;
+
+static mw_ctx *wrap_open(uint32_t texture_cap)
+{
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, &s_wrap_platform);
+    s_mock.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = texture_cap;
+    minigl_raster_set_rix_platform(&s_wrap_platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    return c;
+}
+
+static void wrap_close(mw_ctx *c)
+{
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+}
+
+static void wrap_state(mw_ctx *c, uint32_t key, uint32_t value)
+{
+    uint8_t payload[12];
+
+    mw_put_be32(payload, key);
+    mw_put_be32(payload + 4, 1U);
+    mw_put_be32(payload + 8, value);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+static void wrap_alpha_test(mw_ctx *c)
+{
+    uint8_t payload[16];
+
+    wrap_state(c, MW_ALPHA_TEST, 1U);
+    mw_put_be32(payload, MW_ALPHA_FUNC);
+    mw_put_be32(payload + 4, 2U);
+    mw_put_be32(payload + 8, 0x0204U);
+    mw_put_bef(payload + 12, 0.5f);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+static void wrap_stage(mw_ctx *c, uint32_t unit, uint32_t name, uint32_t target,
+                       uint32_t environment)
+{
+    uint8_t payload[24];
+
+    mw_put_be32(payload, MW_TEXTURE_STAGE);
+    mw_put_be32(payload + 4, 4U);
+    mw_put_be32(payload + 8, unit);
+    mw_put_be32(payload + 12, name);
+    mw_put_be32(payload + 16, target);
+    mw_put_be32(payload + 20, environment);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+/* Texture combiner on unit 0 that returns the texture unchanged. */
+static void wrap_combine_texture(mw_ctx *c)
+{
+    const uint32_t values[17] = {
+        0, MW_GL_REPLACE, MW_GL_REPLACE,
+        MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+        MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+        MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+        MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA,
+        0x3f800000U, 0x3f800000U
+    };
+
+    wire_combine(c, values);
+}
+
+/* 4x4 texels, colour channels 0 or 255 so every storage format holds them
+ * exactly.  The one- and two-component classes upload in their own source
+ * format, so the stored texel is already (L, L, L, 255), (255, 255, 255, A),
+ * (L, L, L, A) or (I, I, I, I); the other two upload RGBA.  `bright` keeps
+ * red at 255 everywhere, which with GL_INTENSITY makes every alpha 255 and
+ * so the texture opaque. */
+static void wrap_upload(mw_ctx *c, uint32_t name, uint32_t internal, uint8_t alpha, int bright)
+{
+    uint8_t texels[4 * 4 * 4];
+    uint32_t format = 0x1908U;
+    uint32_t bytes = sizeof(texels);
+    unsigned i;
+
+    switch (internal) {
+    case 0x1906U:
+    case 0x1909U:
+    case 0x190aU:
+    case 0x8049U:
+        format = internal;
+        bytes = internal == 0x190aU ? 32U : 16U;
+        break;
+    default:
+        break;
+    }
+    for (i = 0U; i < 16U; ++i) {
+        uint8_t red = (bright || (i & 1U)) ? 255U : 0U;
+
+        switch (format) {
+        case 0x1906U:
+            texels[i] = alpha;
+            break;
+        case 0x1909U:
+        case 0x8049U:
+            texels[i] = red;
+            break;
+        case 0x190aU:
+            texels[i * 2U] = red;
+            texels[i * 2U + 1U] = alpha;
+            break;
+        default:
+            texels[i * 4U] = red;
+            texels[i * 4U + 1U] = (i & 2U) ? 255U : 0U;
+            texels[i * 4U + 2U] = (i & 4U) ? 255U : 0U;
+            texels[i * 4U + 3U] = alpha;
+            break;
+        }
+    }
+    wire_image(c, name, 0, internal, 4, 4, format, texels, bytes);
+}
+
+static void wrap_params(mw_ctx *c, uint32_t name, uint32_t filter, uint32_t wrap_s,
+                        uint32_t wrap_t)
+{
+    wire_param(c, name, 0x2801, filter);
+    wire_param(c, name, 0x2800, filter);
+    wire_param(c, name, MW_GL_TEXTURE_WRAP_S, wrap_s);
+    wire_param(c, name, MW_GL_TEXTURE_WRAP_T, wrap_t);
+}
+
+/* A triangle whose texture coordinates span -1.25 to 2.25 on both axes. */
+static void wrap_draw(mw_ctx *c)
+{
+    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const float st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    static uint8_t packet[24 + 8 + 3 * 76];
+    uint32_t payload = 8U + 3U * 76U;
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+        mw_put_bef(q + 32, st[i][0]);
+        mw_put_bef(q + 36, st[i][1]);
+        mw_put_bef(q + 44, 1.0f);
+        mw_put_bef(q + 48, st[i][0]);
+        mw_put_bef(q + 52, st[i][1]);
+        mw_put_bef(q + 60, 1.0f);
+    }
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+}
+
+struct wrap_result {
+    unsigned hardware;
+    unsigned software;
+    uint32_t reason;
+    unsigned words;
+    uint32_t word[2];
+};
+
+/* The same triangle as one packed draw (xyz and S/T per vertex, constant
+ * colour), the form the packed fast path takes. */
+static int s_wrap_packed;
+
+static void wrap_draw_packed(mw_ctx *c)
+{
+    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const float st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    static uint8_t packet[24 + 12 + 4 * (11 + 3 * 5)];
+    uint32_t payload = 12U + 4U * (11U + 3U * 5U);
+    uint8_t *q = packet + 24;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_PACKED);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    mw_put_be32(q + 8, (1U << MW_PACK_POSITION) | (1U << MW_PACK_TEX0));
+    q += 12;
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, 1.0f); /* constant colour */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 1 coordinate */
+    for (i = 0U; i < 3U; ++i, q += 4)
+        mw_put_bef(q, i == 2U ? 1.0f : 0.0f); /* constant normal */
+    for (i = 0U; i < 3U; ++i, q += 20) {
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 8, 0.0f);
+        mw_put_bef(q + 12, st[i][0]);
+        mw_put_bef(q + 16, st[i][1]);
+    }
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+}
+
+/* Draws once, flushes, and ends the frame so a CPU fallback does not hold
+ * the next case back.  The mock keeps a bounded log of committed packets;
+ * only this run's words are read, so it starts over each time. */
+static struct wrap_result wrap_run(mw_ctx *c)
+{
+    struct wrap_result result;
+
+    minigl_raster_reset_frame_counters();
+    s_texture_word_count = 0U;
+    s_mock.submissions = 0U;
+    s_capture_texture_words = 1;
+    if (s_wrap_packed)
+        wrap_draw_packed(c);
+    else
+        wrap_draw(c);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    result.hardware = minigl_raster_draws_hardware();
+    result.software = minigl_raster_draws_software();
+    result.reason = minigl_raster_first_fallback_reason();
+    result.words = s_texture_word_count;
+    result.word[0] = s_texture_words[0];
+    result.word[1] = s_texture_words[1];
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    return result;
+}
+
+static void wrap_expect_hardware(const struct wrap_result *r, const char *what)
+{
+    if (r->hardware != 1U || r->software != 0U || r->words != 1U) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u words=%u\n", what, r->hardware, r->software,
+               (unsigned)r->reason, r->words);
+        assert(0);
+    }
+}
+
+static void wrap_expect_cpu(const struct wrap_result *r, const char *what)
+{
+    if (r->hardware != 0U || r->software != 1U || r->words != 0U ||
+        r->reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u words=%u\n", what, r->hardware, r->software,
+               (unsigned)r->reason, r->words);
+        assert(0);
+    }
+}
+
+static uint32_t wrap_bits(uint32_t wrap, uint32_t clamp, uint32_t mirror, uint32_t border)
+{
+    switch (wrap) {
+    case MW_GL_REPEAT:
+        return 0U;
+    case MW_GL_MIRRORED_REPEAT:
+        return mirror;
+    case MW_GL_CLAMP_TO_BORDER:
+        return clamp | border;
+    default:
+        return clamp;
+    }
+}
+
+static int wrap_is_extended(uint32_t wrap)
+{
+    return wrap == MW_GL_MIRRORED_REPEAT || wrap == MW_GL_CLAMP_TO_BORDER;
+}
+
+/* Every S/T wrap pair, nearest and linear, with and without the capability.
+ * The texture word carries the mirror and border bits exactly; without the
+ * capability an extended wrap is a CPU draw for the reason it always was. */
+static void test_rasterix_wrap_texture_word(void)
+{
+    static const uint32_t wraps[] = {
+        MW_GL_REPEAT, MW_GL_CLAMP, MW_GL_CLAMP_TO_EDGE, MW_GL_MIRRORED_REPEAT,
+        MW_GL_CLAMP_TO_BORDER
+    };
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index, s_index, t_index, filter_index;
+
+    /* The mock's fence readback is not exact for every fence value, so each
+     * context draws only a handful of frames. */
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (filter_index = 0U; filter_index < 2U; ++filter_index) {
+            uint32_t filter = filter_index ? 0x2601U : 0x2600U;
+
+            for (s_index = 0U; s_index < 5U; ++s_index) {
+                mw_ctx *c = wrap_open(caps[cap_index]);
+
+                wrap_upload(c, 1, 0x1908, 136U, 0); /* RGBA4444 */
+                wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+                for (t_index = 0U; t_index < 5U; ++t_index) {
+                    uint32_t ws = wraps[s_index], wt = wraps[t_index];
+                    struct wrap_result r;
+                    uint32_t expected = 2U | (2U << 4) |
+                        (filter_index ? WRAP_MAG_LINEAR : 0U) |
+                        ((uint32_t)RIX_TEXTURE_RGBA4444 << 12) |
+                        wrap_bits(ws, WRAP_CLAMP_S, WRAP_BITS_MIRROR_S, WRAP_BITS_BORDER_S) |
+                        wrap_bits(wt, WRAP_CLAMP_T, WRAP_BITS_MIRROR_T, WRAP_BITS_BORDER_T);
+
+                    wrap_params(c, 1, filter, ws, wt);
+                    r = wrap_run(c);
+                    if (caps[cap_index] != 0U ||
+                        (!wrap_is_extended(ws) && !wrap_is_extended(wt))) {
+                        wrap_expect_hardware(&r, "wrap word");
+                        if (r.word[0] != expected) {
+                            fprintf(stderr,
+                                    "FAIL wrap word %08x expected %08x (s=%04x t=%04x cap=%u)\n",
+                                    (unsigned)r.word[0], (unsigned)expected, (unsigned)ws,
+                                    (unsigned)wt, (unsigned)caps[cap_index]);
+                            assert(0);
+                        }
+                        if (caps[cap_index] == 0U)
+                            assert((r.word[0] & 0xf0000U) == 0U);
+                    } else {
+                        wrap_expect_cpu(&r, "wrap word without capability");
+                    }
+                }
+                wrap_close(c);
+            }
+        }
+    }
+    printf("PASS: test_rasterix_wrap_texture_word\n");
+}
+
+/* Mirrored S with border T, as one explicit literal. */
+static void test_rasterix_wrap_mixed_axes(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirror S border T");
+    assert(r.word[0] == 0x00090222U);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "border S mirror T");
+    assert(r.word[0] == 0x00060122U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_mixed_axes\n");
+}
+
+struct wrap_kind {
+    const char *name;
+    uint32_t internal;
+    uint8_t alpha;
+    int bright;
+    /* Hardware draw expected with border on both axes under REPLACE,
+     * MODULATE, DECAL, REPLACE with blending, MODULATE with blending, and
+     * GL_COMBINE returning the texture. */
+    uint8_t hardware[6];
+};
+
+/* The border tap reads texel zero: (0,0,0,0) from RGBA4444 storage, (0,0,0,1)
+ * from RGB565.  Opaque storage only matches the CPU's (0,0,0,0) where alpha
+ * is not observed (blend, alpha test) and GL_DECAL does not weigh by it;
+ * REPLACE of an RGB texture takes the fragment alpha on the CPU already.
+ * GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
+static const struct wrap_kind s_wrap_kinds[] = {
+    { "RGBA 4444",         0x1908, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "RGBA opaque 565",   0x1908, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 1, 0, 1 } },
+    { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
+    { "LUM_ALPHA 4444",    0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "LUM_ALPHA opaque",  0x190a, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "ALPHA 4444",        0x1906, 136U, 0, { 1, 1, 1, 1, 1, 0 } },
+    { "ALPHA opaque",      0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "INTENSITY 4444",    0x8049, 255U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "INTENSITY opaque",  0x8049, 255U, 1, { 1, 1, 0, 0, 0, 0 } },
+};
+
+static void test_rasterix_border_class_and_format(void)
+{
+    unsigned kind, variant;
+
+    for (kind = 0U; kind < sizeof(s_wrap_kinds) / sizeof(s_wrap_kinds[0]); ++kind) {
+        const struct wrap_kind *k = &s_wrap_kinds[kind];
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        struct wrap_result r;
+        char label[64];
+
+        wrap_upload(c, 1, k->internal, k->alpha, k->bright);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_state(c, MW_BLEND, 1);
+        /* Control: the same texture with repeat wraps is always hardware. */
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, k->name);
+        wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER);
+        wrap_state(c, MW_BLEND, 0);
+        for (variant = 0U; variant < 6U; ++variant) {
+            const uint32_t environments[6] = {
+                MW_GL_REPLACE, MW_GL_MODULATE, WRAP_ENV_DECAL, MW_GL_REPLACE,
+                MW_GL_MODULATE, MW_GL_COMBINE
+            };
+
+            wrap_state(c, MW_BLEND, variant == 3U || variant == 4U);
+            wrap_stage(c, 0, 1, 1, environments[variant]);
+            if (variant == 5U)
+                wrap_combine_texture(c);
+            r = wrap_run(c);
+            snprintf(label, sizeof(label), "%s variant %u", k->name, variant);
+            if (k->hardware[variant]) {
+                wrap_expect_hardware(&r, label);
+                assert((r.word[0] & 0xf0300U) == (WRAP_BITS_BORDER_S | WRAP_BITS_BORDER_T |
+                                                   WRAP_CLAMP_S | WRAP_CLAMP_T));
+            } else {
+                wrap_expect_cpu(&r, label);
+            }
+        }
+        /* Alpha test makes opaque storage observable like blending does. */
+        wrap_state(c, MW_BLEND, 0);
+        wrap_alpha_test(c);
+        wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+        r = wrap_run(c);
+        if (k->hardware[4])
+            wrap_expect_hardware(&r, k->name);
+        else
+            wrap_expect_cpu(&r, k->name);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_border_class_and_format\n");
+}
+
+static void wrap_float_param(mw_ctx *c, uint32_t name, uint32_t pname, float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    wire_param(c, name, pname, bits);
+}
+
+/* The capability covers the two wraps only: every other sampler extension
+ * stays on the CPU, with or without a mirrored wrap beside it. */
+static void test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu(void)
+{
+    static const uint8_t face[4] = { 255, 0, 0, 255 };
+    unsigned variant, mirrored;
+    unsigned face_index;
+
+    for (variant = 0U; variant < 5U; ++variant) {
+        for (mirrored = 0U; mirrored < 2U; ++mirrored) {
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+            struct wrap_result r;
+            uint32_t wrap = mirrored ? MW_GL_MIRRORED_REPEAT : MW_GL_REPEAT;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_params(c, 1, 0x2600U, wrap, wrap);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "baseline");
+            switch (variant) {
+            case 0:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+                break;
+            case 1:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 0.5f);
+                break;
+            case 2:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, 0.5f);
+                break;
+            case 3:
+                wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 0U);
+                break;
+            default:
+                wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+                break;
+            }
+            r = wrap_run(c);
+            wrap_expect_cpu(&r, "lod");
+            wrap_close(c);
+        }
+    }
+
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        struct wrap_result r;
+
+        for (face_index = 0U; face_index < 6U; ++face_index) {
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + sizeof(face));
+
+            mw_put_be32(s_wire + 24, 1U);
+            mw_put_be32(s_wire + 28, face_index);
+            mw_put_be32(s_wire + 32, 0U);
+            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 40, 1U);
+            mw_put_be32(s_wire + 44, 1U);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, sizeof(face));
+            memcpy(s_wire + 84, face, sizeof(face));
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+        wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        r = wrap_run(c);
+        wrap_expect_cpu(&r, "cube");
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu\n");
+}
+
+/* A base image that was resampled to a power of two keeps the extended wraps
+ * on the CPU; repeat on the same texture stays on the card. */
+static void test_rasterix_wrap_resampled_base_stays_on_cpu(void)
+{
+    uint8_t texels[3 * 3 * 4];
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+    unsigned i;
+
+    for (i = 0U; i < sizeof(texels); ++i)
+        texels[i] = (uint8_t)(i % 3U == 0U ? 255U : (i & 4U) ? 255U : 0U);
+    wire_image(c, 1, 0, 0x1908, 3, 3, 0x1908, texels, sizeof(texels));
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "resampled repeat");
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_MIRRORED_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_cpu(&r, "resampled mirrored");
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP);
+    r = wrap_run(c);
+    wrap_expect_cpu(&r, "resampled border");
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_resampled_base_stays_on_cpu\n");
+}
+
+/* Pass 2 of the lightmap path samples texture 1.  The mirrored texture 1
+ * reaches the second pass's texture word; texture 0 keeps its own. */
+static void test_rasterix_wrap_lightmap_second_pass(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index, variant;
+
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (variant = 0U; variant < 3U; ++variant) {
+            mw_ctx *c = wrap_open(caps[cap_index]);
+            struct wrap_result r;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0); /* diffuse, RGBA4444 */
+            /* Lightmap: RGB565 for variants 0 and 2, RGBA4444 for 1. */
+            wrap_upload(c, 2, variant == 1U ? 0x1908 : 0x1907, variant == 1U ? 136U : 255U, 0);
+            wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_params(c, 2, 0x2601U, MW_GL_MIRRORED_REPEAT,
+                        variant == 0U ? MW_GL_REPEAT : MW_GL_CLAMP_TO_BORDER);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+            wrap_state(c, MW_DEPTH_TEST, 1);
+            wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+            wrap_state(c, MW_DEPTH_MASK, 1);
+            wrap_state(c, MW_BLEND, variant == 2U);
+            r = wrap_run(c);
+            if (caps[cap_index] != 0U && variant != 2U) {
+                uint32_t pass1 = 2U | (2U << 4) | WRAP_MAG_LINEAR | WRAP_BITS_MIRROR_S |
+                                 (variant == 0U ? 0U : (WRAP_BITS_BORDER_T | WRAP_CLAMP_T)) |
+                                 ((uint32_t)(variant == 1U ? RIX_TEXTURE_RGBA4444 :
+                                                            RIX_TEXTURE_RGB565) << 12);
+
+                assert(r.hardware == 1U && r.software == 0U && r.words == 2U);
+                assert(r.word[0] == (2U | (2U << 4) | ((uint32_t)RIX_TEXTURE_RGBA4444 << 12)));
+                assert(r.word[1] == pass1);
+            } else {
+                /* Without the capability, or with blending that shows the
+                 * opaque border's alpha, the draw is a CPU draw. */
+                assert(r.hardware == 0U && r.software == 1U);
+                assert(r.reason == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_wrap_lightmap_second_pass\n");
+}
+
+/* A packed draw with a mirrored or border texture takes the card with the
+ * capability and the CPU without it, like the object draw does. */
+static void test_rasterix_wrap_packed_draw(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index;
+
+    s_wrap_packed = 1;
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        mw_ctx *c = wrap_open(caps[cap_index]);
+        struct wrap_result r;
+
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_params(c, 1, 0x2601U, MW_GL_REPEAT, MW_GL_REPEAT);
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, "packed repeat");
+        wrap_params(c, 1, 0x2601U, MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER);
+        r = wrap_run(c);
+        if (caps[cap_index] != 0U) {
+            wrap_expect_hardware(&r, "packed mirror border");
+            assert(r.word[0] == (0x22U | WRAP_CLAMP_T | WRAP_MAG_LINEAR | WRAP_BITS_MIRROR_S |
+                                 WRAP_BITS_BORDER_T));
+        } else {
+            wrap_expect_cpu(&r, "packed mirror border without capability");
+        }
+        wrap_close(c);
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_wrap_packed_draw\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -2185,6 +2832,13 @@ int main(void)
     test_context_texture_restore();
     test_rasterix_large_texture_coords();
     test_sub_image_mips_incremental_vs_full();
+    test_rasterix_wrap_texture_word();
+    test_rasterix_wrap_mixed_axes();
+    test_rasterix_border_class_and_format();
+    test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
+    test_rasterix_wrap_resampled_base_stays_on_cpu();
+    test_rasterix_wrap_lightmap_second_pass();
+    test_rasterix_wrap_packed_draw();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }
