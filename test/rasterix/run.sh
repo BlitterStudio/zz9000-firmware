@@ -13,7 +13,7 @@ ROOT_DOCKER=$(cygpath -aw "$ROOT")
 OUTPUT_DOCKER=$(cygpath -aw "$OUTPUT")
 export MSYS_NO_PATHCONV=1
 PROFILE=${RASTERIX_PROFILE:-zz9000}
-REVISION=${RASTERIX_REVISION:-9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0}
+REVISION=${RASTERIX_REVISION:-3e2ee5aa5214b829c2a824250c445ce799ac8dc0}
 docker run --rm \
     -e RASTERIX_PROFILE="$PROFILE" \
     -e RASTERIX_REVISION="$REVISION" \
@@ -44,7 +44,7 @@ git -C "$work" submodule update --init --recursive --quiet
 revision=$(git -C "$work" rev-parse --short HEAD)
 band_dispatch=OFF
 
-if test "$RASTERIX_REVISION" = 9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0; then
+if test "$RASTERIX_REVISION" = 3e2ee5aa5214b829c2a824250c445ce799ac8dc0; then
     # The production RTL source is the vendored dependency closure. Refuse to
     # model a different implementation, then retain upstream-only top/display code.
     for part in RasterIX Float 3rdParty; do
@@ -53,11 +53,11 @@ if test "$RASTERIX_REVISION" = 9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0; then
             relative=${source#"/src/rtl/rasterix/$part/"}
             target="$work/rtl/$part/$relative"
             case "$part/$relative" in
-                RasterIX/XACPCommandReadCredit.v)
+                RasterIX/StencilClearMerge.v|RasterIX/XACPCommandReadCredit.v)
                     # ZZ9000 file with no upstream counterpart (PATCHES.md).
                     continue
                     ;;
-                Float/rtl/float/FloatToInt.v|RasterIX/TexEnv.v|RasterIX/TextureReader.v|RasterIX/TextureReaderController.v|RasterIX/TextureReaderContext.v|RasterIX/TextureCacheDirectMapped.v|RasterIX/TextureCacheDirectMappedController.v|RasterIX/TextureCacheDirectMappedContext.v|RasterIX/RasterIXCoreIF.v|RasterIX/InternalFramebufferCommandHandler.v|RasterIX/CommandParser.v|RasterIX/RasterIXCoreEF.v|RasterIX/RasterIX_EF.v|RasterIX/LodCalculator.v|RasterIX/StreamConcatFifo.v|RasterIX/ColorBlender.v|RasterIX/CoalesceAddrGen.v|RasterIX/CoalesceFiFo.v|RasterIX/Coalescer.v|RasterIX/FramebufferAdapter.v|RasterIX/FramebufferPacker.v|RasterIX/FramebufferWriterClear.v|RasterIX/PerFragmentPipeline.v|RasterIX/RasterIXRenderCore.v|RasterIX/Rasterizer.v|RasterIX/StencilOp.v|RasterIX/StreamFramebuffer.v|RasterIX/TextureSampler.v|RasterIX/TextureMappingUnit.v|RasterIX/RegisterAndDescriptorDefines.vh|RasterIX/PixelPipeline.v|RasterIX/RegisterBank.v)
+                Float/rtl/float/FloatToInt.v|RasterIX/CoalesceAddrGen.v|RasterIX/CoalesceFiFo.v|RasterIX/ColorBlender.v|RasterIX/CommandParser.v|RasterIX/FramebufferClear.v|RasterIX/InternalFramebufferCommandHandler.v|RasterIX/LodCalculator.v|RasterIX/PerFragmentPipeline.v|RasterIX/PixelPipeline.v|RasterIX/RasterIXCoreEF.v|RasterIX/RasterIXCoreIF.v|RasterIX/RasterIXRenderCore.v|RasterIX/RasterIX_EF.v|RasterIX/Rasterizer.v|RasterIX/RegisterAndDescriptorDefines.vh|RasterIX/RegisterBank.v|RasterIX/StencilOp.v|RasterIX/StreamConcatFifo.v|RasterIX/TexEnv.v|RasterIX/TextureCacheDirectMapped.v|RasterIX/TextureCacheDirectMappedContext.v|RasterIX/TextureCacheDirectMappedController.v|RasterIX/TextureMappingUnit.v|RasterIX/TextureReader.v|RasterIX/TextureReaderContext.v|RasterIX/TextureReaderController.v|RasterIX/TextureSampler.v)
                     continue
                     ;;
             esac
@@ -122,12 +122,12 @@ build_one() {
             --band-lg "$band_lg" --framebuffer-sub-pixel-width "$sub_pixel_width" --stencil "$stencil"
     fi
     verilator -Wno-SELRANGE -Wno-lint -Wno-WIDTH -DUNITTEST -DVARIANT=if -CFLAGS "-O3 -DNDEBUG" $trace_args $verilator_args \
-        -DFRAMEBUFFER_SIZE_IN_PIXEL_LG="$band_lg" --cc "$top" --top-module top --Mdir "$obj" \
+        -DIF_FRAMEBUFFER_SIZE_IN_PIXEL_LG="$band_lg" --cc "$top" --top-module top --Mdir "$obj" \
         -I"$work/rtl/RasterIX" -I"$work/rtl/3rdParty" -I"$work/rtl/Float/rtl/float" \
         -I"$work/rtl/3rdParty/verilog-axi" -I"$work/rtl/3rdParty/verilog-axis" -I"$work/rtl/Display"
     make -s -j"$(nproc)" -C "$obj" -f Vtop.mk
     cmake -S /src/test/rasterix -B "$build" -DRASTERIX_ROOT="$work" -DVERILATOR_OBJDIR="$obj" -DTMU_COUNT="$tmu" \
-        -DRIX_CORE_MAX_DISPLAY_WIDTH="$width" -DRIX_CORE_MAX_DISPLAY_HEIGHT="$height" -DRIX_CORE_FRAMEBUFFER_SIZE_IN_PIXEL_LG="$band_lg" \
+        -DRIX_CORE_MAX_DISPLAY_WIDTH="$width" -DRIX_CORE_MAX_DISPLAY_HEIGHT="$height" -DRIX_CORE_IF_FRAMEBUFFER_SIZE_IN_PIXEL_LG="$band_lg" \
         -DRIX_CORE_NUMBER_OF_TEXTURE_PAGES="$pages" -DRIX_CORE_NUMBER_OF_TEXTURES="$textures" -DRIX_CORE_TEXTURE_PAGE_SIZE="$page_bytes" \
         -DRIX_CORE_THREADED_RASTERIZATION="$threaded" -DRIX_CORE_THREADED_RASTERIZATION_DISPLAY_LIST_SIZE="$display_list_size" \
         -DRIX_CORE_COLOR_BUFFER_LOC_0=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_1=0x01E00000 -DRIX_CORE_COLOR_BUFFER_LOC_2=0x01C00000 \

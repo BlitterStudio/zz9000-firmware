@@ -18,6 +18,7 @@ from pathlib import Path
 
 VIVADO = r"D:\Xilinx\Vivado\2018.3"
 FILES = [r"3rdParty\sfifo.v", r"3rdParty\skidbuffer.v", r"3rdParty\verilog-axis\axis_broadcast.v",
+         r"Float\rtl\float\ValueTrack.v",
          r"RasterIX\StreamConcatFifo.v", r"RasterIX\TextureMMU.v",
          r"RasterIX\TextureReaderController.v", r"RasterIX\TextureReaderContext.v",
          r"RasterIX\TextureCacheDirectMapped.v", r"RasterIX\TextureCacheDirectMappedController.v",

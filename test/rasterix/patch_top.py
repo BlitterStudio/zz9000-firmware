@@ -14,13 +14,14 @@ args = parser.parse_args()
 
 source = args.input.read_text()
 replacements = {
-    ".FRAMEBUFFER_SIZE_IN_PIXEL_LG(FRAMEBUFFER_SIZE_IN_PIXEL_LG),": f".FRAMEBUFFER_SIZE_IN_PIXEL_LG({args.band_lg}),",
-    ".FRAMEBUFFER_SUB_PIXEL_WIDTH(6),": f".FRAMEBUFFER_SUB_PIXEL_WIDTH({args.framebuffer_sub_pixel_width}),",
+    ".IF_FRAMEBUFFER_SIZE_IN_PIXEL_LG(IF_FRAMEBUFFER_SIZE_IN_PIXEL_LG),": f".IF_FRAMEBUFFER_SIZE_IN_PIXEL_LG({args.band_lg}),",
+    ".IF_FRAMEBUFFER_SUB_PIXEL_WIDTH(6),": f".IF_FRAMEBUFFER_SUB_PIXEL_WIDTH({args.framebuffer_sub_pixel_width}),",
     ".ENABLE_STENCIL_BUFFER(1),": f".ENABLE_STENCIL_BUFFER({args.stencil}),",
     ".ENABLE_TEXTURE_FILTERING(1),": ".ENABLE_TEXTURE_FILTERING(1),",
-    ".MAX_TEXTURE_SIZE(MAX_TEXTURE_SIZE),": ".MAX_TEXTURE_SIZE(256),",
+    ".TEXTURE_BUFFER_MAX_TEXTURE_SIZE(TEXTURE_BUFFER_MAX_TEXTURE_SIZE),": ".TEXTURE_BUFFER_MAX_TEXTURE_SIZE(256),",
     ".TMU_COUNT(2),": f".TMU_COUNT({args.tmu_count}),",
-    ".RASTERIZER_ENABLE_FLOAT_INTERPOLATION(0)": ".RASTERIZER_ENABLE_FLOAT_INTERPOLATION(0),\n        .RASTERIZER_FIXPOINT_PRECISION(25)",
+    # The historical IF baseline keeps textures in the on-chip texture buffer.
+    "parameter ENABLE_TEXTURE_CACHE = 1": "parameter ENABLE_TEXTURE_CACHE = 0",
 }
 for old, new in replacements.items():
     if source.count(old) != 1:

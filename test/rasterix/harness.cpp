@@ -686,7 +686,7 @@ void writeResults(const std::filesystem::path& path, const std::vector<Result>& 
     const uint32_t bands = (width * height + kBandPixels - 1) / kBandPixels;
 #endif
     std::ofstream json(path);
-    json << "{\n  \"upstream_commit\": \"9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0\",\n"
+    json << "{\n  \"upstream_commit\": \"3e2ee5aa5214b829c2a824250c445ce799ac8dc0\",\n"
          << "  \"width\": " << width << ",\n  \"height\": " << height << ",\n"
          << "  \"tmu_count\": " << tmuCount << ",\n  \"clock_hz\": 100000000,\n"
          << "  \"internal_band_pixels\": " << kBandPixels << ",\n  \"band_count\": " << bands << ",\n"
