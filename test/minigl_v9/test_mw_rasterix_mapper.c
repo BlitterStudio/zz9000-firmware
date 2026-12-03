@@ -68,8 +68,8 @@ static void mock_csr_write(void *ctx, uint32_t offset, uint32_t value)
 
 static uint16_t mock_fence_color(uint32_t rgba)
 {
-    return (uint16_t)(((rgba >> 27U) << 11U) |
-                      ((rgba >> 18U) << 5U) | (rgba >> 11U));
+    return (uint16_t)((((rgba >> 27U) & 0x1fU) << 11U) |
+                      (((rgba >> 18U) & 0x3fU) << 5U) | ((rgba >> 11U) & 0x1fU));
 }
 
 /* Pixel coverage of every triangle RasterIX would draw while capture is on,
@@ -2470,8 +2470,6 @@ static void test_rasterix_wrap_texture_word(void)
     static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
     unsigned cap_index, s_index, t_index, filter_index;
 
-    /* The mock's fence readback is not exact for every fence value, so each
-     * context draws only a handful of frames. */
     for (cap_index = 0U; cap_index < 2U; ++cap_index) {
         for (filter_index = 0U; filter_index < 2U; ++filter_index) {
             uint32_t filter = filter_index ? 0x2601U : 0x2600U;
