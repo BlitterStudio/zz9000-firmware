@@ -485,6 +485,8 @@ module RasterIXRenderCore #(
     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confRenderResolution;
     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvConfig;
     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureConfig;
+    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU0TextureLod;
+    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureLod;
     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvColor;
     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confStencilBufferConfig;
     assign confFeatureEnable = renderConfigs[OP_RENDER_CONFIG_FEATURE_ENABLE +: OP_RENDER_CONFIG_REG_WIDTH];
@@ -495,6 +497,8 @@ module RasterIXRenderCore #(
     assign confTMU0TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU0_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confTMU1TexEnvConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confTMU1TextureConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG +: OP_RENDER_CONFIG_REG_WIDTH];
+    assign confTMU0TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU0_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
+    assign confTMU1TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confTMU1TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confScissorStartXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_START_XY +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confScissorEndXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_END_XY +: OP_RENDER_CONFIG_REG_WIDTH];
@@ -1436,9 +1440,11 @@ module RasterIXRenderCore #(
         .confStencilBufferConfig(confStencilBufferConfig),
         .confTMU0TexEnvConfig(confTMU0TexEnvConfig),
         .confTMU0TextureConfig(confTMU0TextureConfig),
+        .confTMU0TextureLod(confTMU0TextureLod),
         .confTMU0TexEnvColor(confTMU0TexEnvColor),
         .confTMU1TexEnvConfig(confTMU1TexEnvConfig),
         .confTMU1TextureConfig(confTMU1TextureConfig),
+        .confTMU1TextureLod(confTMU1TextureLod),
         .confTMU1TexEnvColor(confTMU1TexEnvColor),
 
         .s_attrb_tready(alrp_tready),

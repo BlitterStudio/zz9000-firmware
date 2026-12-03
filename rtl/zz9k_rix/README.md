@@ -15,11 +15,12 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | Offset | Name | Description |
 | --- | --- | --- |
 | `0x00` | `IDENTITY` | `0x52495831` (`RIX1`) |
-| `0x04` | `VERSION` | `0x00020000` (EF FIFO transport) |
-| `0x08` | `CONTROL` | bit 0 `ENABLE`; bit 1 W1P renderer soft reset.  Reset discards in-flight renderer state; firmware MUST reset the FIFO separately before reuse. |
+| `0x04` | `VERSION` | `0x00020003` (EF FIFO transport). Minor 1 added `DBG_BUSY_CYCLES`, minor 2 `CONTROL.COLOR_SWAP`, minor 3 the `TEXTURE` capability. |
+| `0x08` | `CONTROL` | bit 0 `ENABLE`; bit 1 W1P renderer soft reset; bit 2 `COLOR_SWAP`, swap the two bytes of every RGB565 colour-buffer access.  Reset discards in-flight renderer state; firmware MUST reset the FIFO separately before reuse. |
 | `0x0c` | `STATUS` | bit 0 enabled; bit 1 idle; bit 2 renderer busy; bit 3 triangle active; bit 4 rasterizer stall; bits 15:8 outstanding writes; bits 23:16 outstanding reads. |
 | `0x10` | `DBG_STREAM` | bit 0 command valid, bit 1 command ready, bit 2 RasterIX response valid, bit 3 response last. |
 | `0x14` | `DBG_RESPONSE` | last live RasterIX response word (diagnostic only) |
+| `0x18` | `DBG_BUSY_CYCLES` | renderer clocks while enabled and not idle; cleared by soft reset |
 | `0x38` | `DBG_AW` | accepted memory write addresses since reset |
 | `0x3c` | `DBG_W` | accepted memory write beats since reset |
 | `0x40` | `DBG_B` | accepted memory write responses since reset |
@@ -28,6 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Both are described below. Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -119,6 +121,29 @@ surface pitch/extent MUST keep every accessed byte inside the allocated target.
 The command stream sets resolution and target addresses, clears with full
 color/depth `MEMSET`, and then submits triangles.  A one-TMU lightmapped draw
 is two passes: base texture, then lightmap with `ZERO,SRC_COLOR` blending.
+
+Texture configuration bits 16 and 17 select mirrored repeat on S and T, bits
+18 and 19 clamp to border.  Mirror applies only on an axis whose clamp bit is
+clear and border only on an axis whose clamp bit is set.  Wrapping is applied
+to each filter tap at every mip level; a border tap reads the stored texel
+value zero, which unpacks to (0, 0, 0, 1) for RGB565 and (0, 0, 0, 0) for
+RGBA4444 and RGBA5551.  An image without the `WRAP` capability ignores bits
+16-19 and samples with repeat or clamp to edge, so firmware MUST NOT set them
+unless CSR `0x58` bit 0 is set.
+
+Render-config register 19 (`TMU0_TEXTURE_LOD`, register 20 for TMU1 in a
+two-TMU build) sets level clamps and an LOD bias.  Bit 31 enables it; while it
+is clear, which is the state after configuration, the TMU selects levels as
+before.  Bits 3:0 are the minimum level, bits 7:4 the maximum level, bits 15:8
+a bias mantissa `m` and bits 21:16 a signed bias exponent `e`, so the bias `b`
+is given by 2^b = 2^e * m / 128 (`m` from 128 to 255 covers a whole step).
+The TMU's texel step `s` is the larger change of the S and T coordinates, in
+level-0 texels, between a pixel and its diagonal neighbour.  The selected
+level is the largest `k` with `s * 2^b >= 1.5 * 2^(k - 1)`, or 0 when there
+is none, clamped to the minimum and maximum level.  Without mipmapping
+(min-filter bit clear) the level is the minimum level.  A base level is
+expressed as the minimum level.  Firmware MUST NOT write registers 19 and 20
+unless CSR `0x58` bit 1 is set: an older image has 19 render-config registers.
 
 A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
 accepts a stencil target: one byte per pixel, `width` bytes per row, in the

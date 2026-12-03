@@ -312,6 +312,55 @@ static void test_stencil_discovery(void)
     assert(model.stencil_cap_reads == 3U);
 }
 
+static void test_texture_cap_discovery(void)
+{
+    struct model model;
+    struct rix_drv driver;
+    struct rix_drv_config io;
+    uint32_t *cap;
+
+    memset(&model, 0, sizeof(model));
+    identify(&model);
+    io = config(&model, 1);
+    cap = &model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U];
+
+    /* Unmapped on older images; the CSR version is not consulted for it. */
+    driver.texture_cap = 0xffffffffU;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == 0U);
+
+    *cap = RIX_DRV_TEXTURE_CAP_WRAP;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == RIX_DRV_TEXTURE_CAP_WRAP);
+    model.csr[RIX_DRV_CSR_VERSION / 4U] = 0x00020003U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == RIX_DRV_TEXTURE_CAP_WRAP);
+
+    /* The word is read once at init and survives a later CSR change. */
+    *cap = 0U;
+    assert(rix_drv_enable(&driver) == RIX_DRV_OK);
+    assert(driver.texture_cap == RIX_DRV_TEXTURE_CAP_WRAP);
+
+    /* A failed init leaves no capability behind. */
+    *cap = RIX_DRV_TEXTURE_CAP_WRAP;
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = 0U;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_UNAVAILABLE);
+    assert(driver.texture_cap == 0U);
+
+    /* Bit 1 is the LOD capability, independent of WRAP, cached like it. */
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = RIX_DRV_IDENTITY_VALUE;
+    *cap = RIX_DRV_TEXTURE_CAP_LOD;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == RIX_DRV_TEXTURE_CAP_LOD);
+    assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_WRAP) == 0U);
+    *cap = RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == (RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD));
+    *cap = 0U;
+    assert(rix_drv_enable(&driver) == RIX_DRV_OK);
+    assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_LOD) != 0U);
+}
+
 static void test_cpu_packet_and_backpressure(void)
 {
     struct model model;
@@ -1072,6 +1121,7 @@ int main(void)
 {
     test_discovery_and_enable();
     test_stencil_discovery();
+    test_texture_cap_discovery();
     test_cpu_packet_and_backpressure();
     test_dma_chunking();
     test_async_defers_boundary_until_retire();

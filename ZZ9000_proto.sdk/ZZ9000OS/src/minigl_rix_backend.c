@@ -99,6 +99,8 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #define GL_REPEAT 0x2901U
 #define GL_CLAMP 0x2900U
 #define GL_CLAMP_TO_EDGE 0x812fU
+#define GL_CLAMP_TO_BORDER 0x812dU
+#define GL_MIRRORED_REPEAT 0x8370U
 #define GL_NEAREST 0x2600U
 #define GL_LINEAR 0x2601U
 #define GL_NEAREST_MIPMAP_NEAREST 0x2700U
@@ -424,21 +426,97 @@ static int mip_filter(uint16_t filter)
            filter <= GL_LINEAR_MIPMAP_LINEAR;
 }
 
-/* Wrap modes the TMU has: repeat, and clamp (GL_CLAMP and GL_CLAMP_TO_EDGE
- * both sample the edge texel).  Mirrored repeat and clamp to border are not
- * available, and neither are the GL 1.3 LOD and anisotropy parameters. */
-static int texture_sampler_supported(const MiniGLRixTexture *texture)
+static int backend_wrap_capable(const MiniGLRixBackend *backend)
 {
-    return !texture->gl13_sampler &&
-           (texture->wrap_s == GL_REPEAT || texture->wrap_s == GL_CLAMP ||
-            texture->wrap_s == GL_CLAMP_TO_EDGE) &&
-           (texture->wrap_t == GL_REPEAT || texture->wrap_t == GL_CLAMP ||
-            texture->wrap_t == GL_CLAMP_TO_EDGE);
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_WRAP) != 0U;
 }
 
-static int texture_filter_supported(const MiniGLRixTexture *texture)
+int minigl_rix_backend_wrap_capable(const MiniGLRixBackend *backend)
 {
-    if (!texture_sampler_supported(texture))
+    return backend != NULL && backend_wrap_capable(backend);
+}
+
+static int backend_lod_capable(const MiniGLRixBackend *backend)
+{
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_LOD) != 0U;
+}
+
+int minigl_rix_backend_lod_capable(const MiniGLRixBackend *backend)
+{
+    return backend != NULL && backend_lod_capable(backend);
+}
+
+static int wrap_extended(uint16_t wrap)
+{
+    return wrap == GL_MIRRORED_REPEAT || wrap == GL_CLAMP_TO_BORDER;
+}
+
+static int wrap_supported(const MiniGLRixBackend *backend, uint16_t wrap)
+{
+    return wrap == GL_REPEAT || wrap == GL_CLAMP || wrap == GL_CLAMP_TO_EDGE ||
+           (wrap_extended(wrap) && backend_wrap_capable(backend));
+}
+
+/* Whether the stored image of a level has another size than the application
+ * defined (a size above 256 or not a power of two).  A level the texture
+ * cannot hold counts as resampled. */
+static int texture_level_resampled(const MiniGLRixTexture *texture, uint8_t level)
+{
+    return level >= MINIGL_RIX_MAX_LEVELS ||
+           (texture->levels_resampled & (uint16_t)(1U << level)) != 0U;
+}
+
+/* Wrap modes the TMU has: repeat, and clamp (GL_CLAMP and GL_CLAMP_TO_EDGE
+ * both sample the edge texel).  Mirrored repeat and clamp to border exist only
+ * when the image reports the WRAP capability, and only on a base image that
+ * was stored at its own size (a resampled one keeps them on the CPU).  The
+ * LOD controls (base level, max level, min and max LOD) exist only when it
+ * reports the LOD capability.  Anisotropy and cube maps are never available. */
+static int texture_sampler_supported(const MiniGLRixBackend *backend,
+                                     const MiniGLRixTexture *texture)
+{
+    return !texture->gl13_sampler &&
+           (!texture->lod.controlled || backend_lod_capable(backend)) &&
+           wrap_supported(backend, texture->wrap_s) &&
+           wrap_supported(backend, texture->wrap_t) &&
+           (!(wrap_extended(texture->wrap_s) || wrap_extended(texture->wrap_t)) ||
+            !texture_level_resampled(texture, texture->lod.base_level));
+}
+
+/* A tap outside the image on a border axis reads the raw texel 0: RGB565
+ * storage unpacks it to (0, 0, 0, 1) and RGBA4444 to (0, 0, 0, 0).  The CPU
+ * samples (0, 0, 0, 0).  Classic environments consume that sample as stored
+ * (ext_classic), so the two agree when the storage has alpha.  Opaque
+ * storage differs in alpha only, which changes the colour just where alpha
+ * is observed (blend or alpha test) and in GL_DECAL, whose colour mixes by
+ * texture alpha.  GL_REPLACE needs no exception for an RGB texture: the CPU
+ * keeps the fragment alpha for it, but the mapping takes the alpha from the
+ * texture, so a border fragment would write alpha 1 where the CPU has the
+ * fragment's own.  GL_COMBINE applies the class (ext_apply_class): RGB and
+ * LUMINANCE read alpha 1, the other classes 0, and that must equal what the
+ * storage gives. */
+static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t environment,
+                                uint32_t enabled_flags)
+{
+    int rix_opaque;
+
+    if (texture->wrap_s != GL_CLAMP_TO_BORDER && texture->wrap_t != GL_CLAMP_TO_BORDER)
+        return 1;
+    rix_opaque = texture->format == RIX_TEXTURE_RGB565;
+    if (environment == MW_GL_COMBINE)
+        return rix_opaque == (texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
+                              texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE);
+    if (!rix_opaque)
+        return 1;
+    if (environment == GL_DECAL)
+        return 0;
+    return (enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) == 0U;
+}
+
+static int texture_filter_supported(const MiniGLRixBackend *backend,
+                                    const MiniGLRixTexture *texture)
+{
+    if (!texture_sampler_supported(backend, texture))
         return 0;
     if (!mip_filter(texture->min_filter))
         return texture->min_filter == texture->mag_filter;
@@ -446,6 +524,117 @@ static int texture_filter_supported(const MiniGLRixTexture *texture)
             texture->mag_filter == GL_NEAREST) ||
            (texture->min_filter == GL_LINEAR_MIPMAP_NEAREST &&
             texture->mag_filter == GL_LINEAR);
+}
+
+static uint8_t texture_level_loss(const MiniGLRixTexture *texture, uint8_t level)
+{
+    return level < MINIGL_RIX_MAX_LEVELS ? texture->level_input_loss[level] : 0xffU;
+}
+
+/* The level offset the CPU renderer samples for a LOD clamp: floor(lod + 0.5)
+ * limited to 0..span.  Rounding is monotonic, so clamping the rounded level
+ * to the rounded clamps equals rounding the clamped LOD. */
+static uint8_t lod_clamp_offset(float lod, uint8_t span)
+{
+    unsigned level;
+
+    if (!(lod > 0.0f))
+        return 0U;
+    if (lod >= (float)span + 0.5f)
+        return span;
+    level = (unsigned)(lod + 0.5f);
+    return level > span ? span : (uint8_t)level;
+}
+
+/* 2^bias as 2^exponent * mantissa / 128 with the mantissa in 128..255. */
+static void lod_bias_fields(float bias, RixTextureLodState *lod)
+{
+    float whole = floorf(bias);
+    int exponent = (int)whole;
+    unsigned mantissa = (unsigned)(exp2f(bias - whole) * 128.0f + 0.5f);
+
+    if (mantissa >= 256U) {
+        ++exponent;
+        mantissa = 128U;
+    }
+    lod->exponent = (int8_t)exponent;
+    lod->mantissa = (uint8_t)mantissa;
+}
+
+/* The TMU0 LOD register a draw of `texture` needs with its unit's `bias`, and
+ * in `needed` the levels that must be resident for it.  Returns 0 when
+ * RasterIX cannot draw it exactly.  A texture with default controls and no
+ * bias leaves the register disabled and, when mipmapped, needs every level
+ * of its stored chain, as it always did.
+ * Otherwise the register carries absolute levels: without mipmapping the
+ * level is the base level, with it the base level up to the last level of the
+ * CPU renderer's chain, narrowed by the min and max LOD where the CPU applies
+ * them (min LOD not above max LOD) and shifted by the bias.  Levels from the
+ * base level up must be resident, and level 0 still defines the stored
+ * texture, so it must be too.  Where the base level is not 0 its stored image
+ * must be the one the application defined, or the texel step the TMU measures
+ * in level 0 texels would not match the CPU renderer's. */
+static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
+                            float bias, RixTextureLodState *lod, uint16_t *needed)
+{
+    const MiniGLRixTextureLod *control = &texture->lod;
+    int mip = mip_filter(texture->min_filter);
+    unsigned first = control->base_level;
+    unsigned last = first;
+    unsigned low, high;
+
+    memset(lod, 0, sizeof(*lod));
+    *needed = 0U;
+    if (!mip) {
+        bias = 0.0f;
+        if (first == 0U)
+            return 1;
+    } else if (!control->controlled && bias == 0.0f) {
+        /* The CPU renderer samples only the base image of an incomplete
+         * chain.  A mirrored or border wrap is new to this path, so it
+         * stays on the CPU then; the repeat and clamp draws keep their
+         * routing. */
+        if ((wrap_extended(texture->wrap_s) || wrap_extended(texture->wrap_t)) &&
+            !control->complete)
+            return 0;
+        *needed = texture->required_levels;
+        return (texture->levels & *needed) == *needed;
+    }
+    if (!backend_lod_capable(backend))
+        return 0;
+    if (mip) {
+        if (!control->complete)
+            return 0;
+        last = control->last_level;
+    }
+    if (last < first || last >= MINIGL_RIX_MAX_LEVELS)
+        return 0;
+    *needed = (uint16_t)((((1U << (last + 1U)) - 1U) & ~((1U << first) - 1U)) | 1U);
+    if ((*needed & ~texture->required_levels) != 0U ||
+        (texture->levels & *needed) != *needed)
+        return 0;
+    if (first != 0U && texture_level_resampled(texture, (uint8_t)first))
+        return 0;
+    low = first;
+    high = last;
+    if (mip && control->min_lod <= control->max_lod) {
+        low = first + lod_clamp_offset(control->min_lod, (uint8_t)(last - first));
+        high = first + lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
+    }
+    /* The clamps can select any level from low to high, not just the base
+     * level, and an RGB565 chain drops alpha a deeper level holds. */
+    if (texture->format == RIX_TEXTURE_RGB565) {
+        unsigned level;
+
+        for (level = low > 1U ? low : 1U; level <= high; ++level)
+            if ((texture_level_loss(texture, (uint8_t)level) & RIX_COMBINE_ALPHA) != 0U)
+                return 0;
+    }
+    lod->enable = 1U;
+    lod->min_level = (uint8_t)low;
+    lod->max_level = (uint8_t)high;
+    lod_bias_fields(bias, lod);
+    return 1;
 }
 
 /* The hardware chooses mips from the largest coordinate delta in half
@@ -456,6 +645,8 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     const ZZ9KMiniGLPacketSetState *state = &backend->state;
     const MiniGLRixTexture *tex;
     uint32_t inputs = state->rix_combine_inputs;
+    unsigned first;
+    uint8_t loss;
     int one_texel;
 
     if (state->gl13_flags != ZZ9K_MGL_GL13_COMBINE ||
@@ -464,28 +655,32 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     if (!tex || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-    if (!texture_sampler_supported(tex))
+    if (!texture_sampler_supported(backend, tex) ||
+        !texture_border_exact(tex, state->tex_env_mode[0], state->enabled_flags))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (!texture_filter_supported(tex))
+    if (!texture_filter_supported(backend, tex))
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     if (inputs == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
 
-    one_texel = tex->width == 1U && tex->height == 1U;
-    if (tex->base_resampled || (!one_texel && mip_filter(tex->min_filter)) ||
+    first = tex->lod.base_level;
+    loss = texture_level_loss(tex, first);
+    one_texel = first < MINIGL_RIX_MAX_LEVELS && ((unsigned)tex->width >> first) <= 1U &&
+                ((unsigned)tex->height >> first) <= 1U;
+    if (texture_level_resampled(tex, first) || (!one_texel && mip_filter(tex->min_filter)) ||
         (!one_texel && tex->mag_filter == GL_LINEAR && (inputs & RIX_COMBINE_AMPLIFY) != 0U))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     if ((inputs & RIX_COMBINE_RGB) != 0U &&
         (tex->gl13_class == ZZ9K_MGL_TEXCLASS_ALPHA ||
-         (tex->base_input_loss & RIX_COMBINE_SWIZZLE_RGB) != 0U ||
-         ((tex->base_input_loss & RIX_COMBINE_RGB) != 0U &&
+         (loss & RIX_COMBINE_SWIZZLE_RGB) != 0U ||
+         ((loss & RIX_COMBINE_RGB) != 0U &&
           (tex->format != RIX_TEXTURE_RGB565 || (inputs & RIX_COMBINE_AMPLIFY) != 0U ||
            (!one_texel && tex->mag_filter == GL_LINEAR)))))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     if ((inputs & RIX_COMBINE_ALPHA) != 0U && tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
         (tex->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE ?
          tex->format != RIX_TEXTURE_RGB565 :
-         (tex->base_input_loss & (RIX_COMBINE_ALPHA | RIX_COMBINE_SWIZZLE_ALPHA)) != 0U))
+         (loss & (RIX_COMBINE_ALPHA | RIX_COMBINE_SWIZZLE_ALPHA)) != 0U))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     return ZZ9K_MGL_FALLBACK_NONE;
 }
@@ -502,6 +697,21 @@ static uint8_t texture_swizzle_check(const MiniGLRixTexture *tex)
     default:
         return 0U;
     }
+}
+
+/* What an upload of `level` must track.  RGB565 was selected for level 0 only
+ * for an RGB or fully opaque definition; a later level of a class that reads
+ * its alpha can still hold alpha, which RGB565 would drop. */
+static uint8_t texture_level_check(const MiniGLRixTexture *tex, uint8_t level)
+{
+    uint8_t check = tex->format == RIX_TEXTURE_RGB565 ?
+                    RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
+
+    if (level != 0U && tex->format == RIX_TEXTURE_RGB565 &&
+        tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
+        tex->gl13_class != ZZ9K_MGL_TEXCLASS_LUMINANCE)
+        check |= RIX_COMBINE_ALPHA;
+    return check | texture_swizzle_check(tex);
 }
 
 /* Quantization metadata is computed at upload, not at every draw. Repeated
@@ -546,6 +756,8 @@ static int backend_multitexture_supported(const MiniGLRixBackend *backend)
     const MiniGLRixTexture *texture0;
     const MiniGLRixTexture *texture1;
     uint32_t required;
+    RixTextureLodState lod;
+    uint16_t needed;
 
     if (backend == NULL)
         return 0;
@@ -563,12 +775,12 @@ static int backend_multitexture_supported(const MiniGLRixBackend *backend)
         return 0;
     texture0 = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     texture1 = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
-    return texture0 != NULL && texture1 != NULL &&
-           texture_filter_supported(texture0) && texture_filter_supported(texture1) &&
-           (!mip_filter(texture0->min_filter) ||
-            texture0->levels == texture0->required_levels) &&
-           (!mip_filter(texture1->min_filter) ||
-            texture1->levels == texture1->required_levels);
+    if (texture0 == NULL || texture1 == NULL ||
+        !texture_filter_supported(backend, texture0) ||
+        !texture_filter_supported(backend, texture1))
+        return 0;
+    return texture_lod_plan(backend, texture0, state->lod_bias[0], &lod, &needed) &&
+           texture_lod_plan(backend, texture1, state->lod_bias[1], &lod, &needed);
 }
 
 /* RasterIX samples power-of-two textures up to 256 texels a side.  Round a
@@ -933,6 +1145,15 @@ void minigl_rix_backend_tex_gl13(MiniGLRixBackend *backend, uint32_t id,
     }
 }
 
+void minigl_rix_backend_tex_lod(MiniGLRixBackend *backend, uint32_t id,
+                                const MiniGLRixTextureLod *lod)
+{
+    MiniGLRixTexture *texture = backend ? backend_texture(backend, id) : NULL;
+
+    if (texture != NULL && lod != NULL)
+        texture->lod = *lod;
+}
+
 void minigl_rix_backend_delete_texture(MiniGLRixBackend *backend, uint32_t id)
 {
     MiniGLRixTexture *texture = backend ? backend_texture(backend, id) : NULL;
@@ -1028,7 +1249,6 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         texture->wrap_t = wrap_t;
         texture->width = out_width;
         texture->height = out_height;
-        texture->base_resampled = (uint8_t)(width != out_width || height != out_height);
         texture->width_log2 = width_log2;
         texture->height_log2 = height_log2;
         texture->required_levels = texture_required_levels(width_log2, height_log2);
@@ -1060,13 +1280,18 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     if (offset == UINT32_MAX || bytes / 2U > UINT32_MAX - offset ||
         !backend_write_texture(backend, texture, offset, scaled, bytes / 2U))
         return 0;
-    if (level == 0U && !texture->base_resampled) {
-        /* RGB565 was selected only for an RGB or fully opaque definition. */
-        uint8_t check = texture->format == RIX_TEXTURE_RGB565 ?
-                        RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
-        check |= texture_swizzle_check(texture);
+    {
+        uint16_t bit = (uint16_t)(1U << level);
 
-        texture->base_input_loss = texture_input_loss(texture, rgba, (size_t)width * height, check, 0U);
+        texture->level_input_loss[level] = 0U;
+        if (width != out_width || height != out_height) {
+            texture->levels_resampled |= bit;
+        } else {
+            texture->levels_resampled &= (uint16_t)~bit;
+            texture->level_input_loss[level] =
+                texture_input_loss(texture, rgba, (size_t)width * height,
+                                   texture_level_check(texture, (uint8_t)level), 0U);
+        }
     }
     texture->levels |= (uint16_t)(1U << level);
     /* Rounding a dimension up can make the stored chain longer than the
@@ -1093,6 +1318,8 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                 !backend_write_texture(backend, texture, offset, scaled, texels))
                 return 0;
             texture->levels |= (uint16_t)(1U << next);
+            texture->levels_resampled |= (uint16_t)(1U << next);
+            texture->level_input_loss[next] = 0U;
         }
     }
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
@@ -1252,9 +1479,9 @@ int minigl_rix_backend_subimage_texture(MiniGLRixBackend *backend, uint32_t id,
             offset + (uint32_t)(yoffset + row) * level_width + xoffset,
             rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
             return 0;
-    if (level == 0U && !texture->base_resampled) {
+    if (!texture_level_resampled(texture, (uint8_t)level)) {
         uint8_t loss = (width == level_width && height == level_height) ?
-                       0U : texture->base_input_loss;
+                       0U : texture->level_input_loss[level];
 
         uint8_t check = texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ?
                         RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
@@ -1262,7 +1489,7 @@ int minigl_rix_backend_subimage_texture(MiniGLRixBackend *backend, uint32_t id,
         for (row = 0U; row < height && (loss & check) != check; ++row)
             loss = texture_input_loss(texture, rgba + (size_t)(yoffset + row) * source_width +
                                       xoffset, width, check, loss);
-        texture->base_input_loss = loss;
+        texture->level_input_loss[level] = loss;
     }
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
     minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
@@ -1594,6 +1821,7 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
     RixFragmentState fragment;
     RixTexEnvState environment;
     RixTextureState texture;
+    RixTextureLodState lod;
     MiniGLRixTexture sampled;
     MiniGLRixTexture *image;
     uint32_t features;
@@ -1631,14 +1859,19 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
             fragment.depth_mask = 0U;
     }
     memset(&texture, 0, sizeof(texture));
+    memset(&lod, 0, sizeof(lod));
     if ((state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         image = backend_recorded_texture(backend, op, pass);
         if (image == NULL)
             return 0;
         sampled = *image;
         /* This op already passed the sampler gate at record time. A later
-         * parameter command cannot invalidate its recorded sampler. */
+         * parameter or level command cannot invalidate its recorded sampler:
+         * the LOD controls and the level properties they were judged by are
+         * not looked at again, only that the levels it needs are resident. */
         sampled.gl13_sampler = 0U;
+        memset(&sampled.lod, 0, sizeof(sampled.lod));
+        sampled.levels_resampled = 0U;
         if (pass == 0U) {
             sampled.min_filter = op->min_filter;
             sampled.mag_filter = op->mag_filter;
@@ -1650,14 +1883,23 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
             sampled.wrap_s = op->texture1_wrap_s;
             sampled.wrap_t = op->texture1_wrap_t;
         }
-        if (!texture_filter_supported(&sampled) ||
-            (mip_filter(sampled.min_filter) && sampled.levels != sampled.required_levels))
+        if (!texture_filter_supported(backend, &sampled) ||
+            (sampled.levels & op->levels_needed[pass]) != op->levels_needed[pass])
             return 0;
+        lod = op->lod[pass];
         texture.width_log2 = sampled.width_log2;
         texture.height_log2 = sampled.height_log2;
         texture.pixel_format = sampled.format;
-        texture.clamp_s = sampled.wrap_s != GL_REPEAT;
-        texture.clamp_t = sampled.wrap_t != GL_REPEAT;
+        /* GL_MIRRORED_REPEAT wraps (clamp off, mirror on) and
+         * GL_CLAMP_TO_BORDER clamps (clamp on, border on) set their bits
+         * only past texture_filter_supported, which admits them solely on
+         * an image reporting the WRAP capability. */
+        texture.clamp_s = sampled.wrap_s != GL_REPEAT && sampled.wrap_s != GL_MIRRORED_REPEAT;
+        texture.clamp_t = sampled.wrap_t != GL_REPEAT && sampled.wrap_t != GL_MIRRORED_REPEAT;
+        texture.mirror_s = sampled.wrap_s == GL_MIRRORED_REPEAT;
+        texture.mirror_t = sampled.wrap_t == GL_MIRRORED_REPEAT;
+        texture.border_s = sampled.wrap_s == GL_CLAMP_TO_BORDER;
+        texture.border_t = sampled.wrap_t == GL_CLAMP_TO_BORDER;
         texture.mag_linear = sampled.mag_filter == GL_LINEAR;
         texture.min_linear = mip_filter(sampled.min_filter);
         page_count = sampled.page_count;
@@ -1680,6 +1922,7 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
            ((features & RIX_FEATURE_STENCIL) == 0U ||
             backend_emit_stencil(writer, &state.stencil)) &&
            rix_cmd_texture_state(writer, 0U, &texture) &&
+           (!backend_lod_capable(backend) || rix_cmd_texture_lod(writer, 0U, &lod)) &&
            (!emit_texenv ||
             ((state.tex_env_mode[0] == MW_GL_COMBINE &&
               (state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U ?
@@ -2424,6 +2667,10 @@ void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
     if (backend == NULL || state == NULL)
         return;
     backend->state = *state;
+    /* With the LOD capability a bias is drawn (lod_bias), so the flag that
+     * kept it on the CPU is not part of the state the backend judges. */
+    if (backend_lod_capable(backend))
+        backend->state.gl13_flags &= ~ZZ9K_MGL_GL13_LOD_BIAS;
     backend->force_cpu = (state->reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U;
 }
 
@@ -2494,11 +2741,18 @@ static int backend_emit_triangles(RixCmdWriter *writer, const MiniGLRixBackend *
                              op->triangle_count);
 }
 
+/* The register 19 write that follows each texture state with the LOD
+ * capability. */
+static size_t backend_lod_words(const MiniGLRixBackend *backend)
+{
+    return backend_lod_capable(backend) ? 2U : 0U;
+}
+
 static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
                                        const MiniGLRixRecordedOp *op, unsigned int pass)
 {
     uint16_t slot = pass == 0U ? op->texture_slot : op->texture1_slot;
-    size_t words = 33U;
+    size_t words = 33U + backend_lod_words(backend);
     if ((op->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U)
         words += 2U;
 
@@ -2537,7 +2791,8 @@ static int backend_two_pass_batchable(const ZZ9KMiniGLPacketSetState *state)
             state->depth_func == ZZ9K_MGL_WIRE_LEQUAL);
 }
 
-static size_t backend_batched_state_words(const ZZ9KMiniGLPacketSetState *state,
+static size_t backend_batched_state_words(const MiniGLRixBackend *backend,
+                                          const ZZ9KMiniGLPacketSetState *state,
                                           const MiniGLRixTexture *texture0,
                                           const MiniGLRixTexture *texture1)
 {
@@ -2545,7 +2800,8 @@ static size_t backend_batched_state_words(const ZZ9KMiniGLPacketSetState *state,
                       state->tex_env_color[0] == state->tex_env_color[1];
 
     return 33U + (texture0 != NULL ? texture0->page_count : 1U) +
-           33U + texture1->page_count - (texenv_same ? 4U : 0U);
+           33U + texture1->page_count - (texenv_same ? 4U : 0U) +
+           2U * backend_lod_words(backend);
 }
 
 /* The MEMSET walker takes GL's bottom-up rectangle, unlike the descriptor
@@ -2835,7 +3091,8 @@ static int words_differ(const void *a, const void *b, size_t bytes)
  * text one character per glBegin, so most ops repeat the previous state
  * (33 words plus one per texture page each). */
 static int backend_op_inherits_state(const MiniGLRixBackend *backend, int two_pass,
-                                     const MiniGLRixTexture *texture0)
+                                     const MiniGLRixTexture *texture0,
+                                     const RixTextureLodState *lod0)
 {
     const MiniGLRixRecordedOp *previous;
 
@@ -2852,7 +3109,8 @@ static int backend_op_inherits_state(const MiniGLRixBackend *backend, int two_pa
            previous->min_filter == texture0->min_filter &&
            previous->mag_filter == texture0->mag_filter &&
            previous->wrap_s == texture0->wrap_s &&
-           previous->wrap_t == texture0->wrap_t;
+           previous->wrap_t == texture0->wrap_t &&
+           memcmp(&previous->lod[0], lod0, sizeof(*lod0)) == 0;
 }
 
 static void backend_record_triangle_constants(const MiniGLRixBackend *backend,
@@ -2997,6 +3255,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     MiniGLRixTexture *texture0 = NULL;
     MiniGLRixTexture *texture1 = NULL;
     size_t state_words;
+    RixTextureLodState lod[2];
+    uint16_t needed[2] = { 0U, 0U };
     int two_pass = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
     int batched = two_pass && backend_two_pass_batchable(&backend->state);
     int inherits;
@@ -3005,22 +3265,29 @@ static int backend_record_draw(MiniGLRixBackend *backend)
 
     if (backend->op_count == MINIGL_RIX_MAX_OPS)
         return 0;
+    memset(lod, 0, sizeof(lod));
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         texture0 = backend_texture(backend, backend->bound_texture);
-        if (texture0 == NULL || !texture_filter_supported(texture0) ||
-            (mip_filter(texture0->min_filter) && texture0->levels != texture0->required_levels))
+        if (texture0 == NULL || !texture_filter_supported(backend, texture0) ||
+            !texture_border_exact(texture0, backend->state.tex_env_mode[0],
+                                  backend->state.enabled_flags) ||
+            !texture_lod_plan(backend, texture0, backend->state.lod_bias[0], &lod[0],
+                              &needed[0]))
             return 0;
     }
     if (two_pass) {
         texture1 = backend_texture(backend, backend->bound_texture1);
-        if (texture1 == NULL || !texture_filter_supported(texture1) ||
-            (mip_filter(texture1->min_filter) && texture1->levels != texture1->required_levels))
+        if (texture1 == NULL || !texture_filter_supported(backend, texture1) ||
+            !texture_border_exact(texture1, GL_MODULATE, backend->state.enabled_flags) ||
+            !texture_lod_plan(backend, texture1, backend->state.lod_bias[1], &lod[1],
+                              &needed[1]))
             return 0;
     }
-    inherits = backend_op_inherits_state(backend, two_pass, texture0);
+    inherits = backend_op_inherits_state(backend, two_pass, texture0, &lod[0]);
     state_words = inherits ? 0U :
-        batched ? backend_batched_state_words(&backend->state, texture0, texture1) :
-        two_pass ? 0U : 33U + stencil_words + (texture0 != NULL ? texture0->page_count : 0U);
+        batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
+        two_pass ? 0U : 33U + backend_lod_words(backend) + stencil_words +
+                        (texture0 != NULL ? texture0->page_count : 0U);
     /* Every op carries its full state and texture page list, so many small
      * draws (GLQuake's console and HUD: one glBegin per character) fill the
      * command budget through state alone.  Submit what is recorded and start
@@ -3032,8 +3299,9 @@ static int backend_record_draw(MiniGLRixBackend *backend)
             return 0;
         inherits = 0;
         state_words =
-            batched ? backend_batched_state_words(&backend->state, texture0, texture1) :
-            two_pass ? 0U : 33U + stencil_words + (texture0 != NULL ? texture0->page_count : 0U);
+            batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
+            two_pass ? 0U : 33U + backend_lod_words(backend) + stencil_words +
+                            (texture0 != NULL ? texture0->page_count : 0U);
         if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET)
             return 0;
     }
@@ -3047,6 +3315,9 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     op->two_pass = (uint8_t)two_pass;
     op->batched = (uint8_t)batched;
     op->inherits_state = (uint8_t)inherits;
+    memcpy(op->lod, lod, sizeof(lod));
+    op->levels_needed[0] = needed[0];
+    op->levels_needed[1] = needed[1];
     backend_record_triangle_constants(backend, op);
     if (texture0 != NULL) {
         op->texture_slot = (uint16_t)(texture0 - backend->textures);
@@ -3172,25 +3443,43 @@ static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *sour
     return 1;
 }
 
+/* The S16.15 coordinate the TMU computes holds magnitudes below 2^16.  A
+ * mirrored or border axis cannot take a coordinate much beyond that: a
+ * border tap would wrap back into the image.  Half the range is allowed. */
+#define BACKEND_TEXCOORD_LIMIT 32768.0f
+
 /* Legacy setup subtracts whole tiles for large coordinates. That only
- * preserves sampling on a repeating axis with unit Q. Scale homogeneous
- * S,T,Q together to keep the ratios while avoiding that adjustment. */
-static void backend_combine_texcoords(const MiniGLRixRecordedOp *op, RixVertex *v, unsigned count)
+ * preserves sampling on a repeating axis with unit Q: on a mirrored axis an
+ * odd number of tiles flips the parity, and a border or clamped axis has no
+ * tile to subtract.  Scale homogeneous S,T,Q together to keep the ratios
+ * while avoiding that adjustment.  GL_COMBINE draws and draws with a
+ * mirrored or border wrap need it; the classic repeat and clamp draws of an
+ * image without those wraps keep the legacy adjustment.  Returns 0 when a
+ * mirrored or border axis has a vertex ratio beyond BACKEND_TEXCOORD_LIMIT
+ * (or not a finite one), which the TMU would not sample as the CPU does. */
+static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combine,
+                                     RixVertex *v, unsigned count)
 {
+    int extended_s = wrap_extended(wrap_s), extended_t = wrap_extended(wrap_t);
     float extent = 4.0f, scale;
     int exp, projective = 0;
     unsigned i;
 
+    if (!combine && !extended_s && !extended_t)
+        return 1;
     for (i = 0U; i < count; ++i) {
-        float s = fabsf(v[i].s), t = fabsf(v[i].t);
+        float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
 
+        if ((extended_s && !(s < BACKEND_TEXCOORD_LIMIT * q)) ||
+            (extended_t && !(t < BACKEND_TEXCOORD_LIMIT * q)))
+            return 0;
         if (s > extent) extent = s;
         if (t > extent) extent = t;
         projective |= v[i].q != 1.0f;
     }
     if (extent == 4.0f || !isfinite(extent) ||
-        (!projective && op->wrap_s == GL_REPEAT && op->wrap_t == GL_REPEAT))
-        return;
+        (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT))
+        return 1;
     (void)frexpf(extent, &exp);
     scale = ldexpf(1.0f, 2 - exp);
     for (i = 0U; i < count; ++i) {
@@ -3198,6 +3487,7 @@ static void backend_combine_texcoords(const MiniGLRixRecordedOp *op, RixVertex *
         v[i].t *= scale;
         v[i].q *= scale;
     }
+    return 1;
 }
 
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
@@ -3249,8 +3539,11 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
-        if (op->state.rix_combine_inputs != 0U)
-            backend_combine_texcoords(op, vertices, 3U);
+        if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
+                                       op->state.rix_combine_inputs != 0U, vertices, 3U)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+            return 0;
+        }
     }
     if (passes == 2U) {
         texture1_vertices[0] = vertices[0];
@@ -3265,6 +3558,11 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         texture1_vertices[2].s = c->s1;
         texture1_vertices[2].t = c->t1;
         texture1_vertices[2].q = c->q1;
+        if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
+                                       texture1_vertices, 3U)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
+            return 0;
+        }
     }
     /* The triangle words are known before setup runs; when the current
      * buffer certainly has room (the complement of the flush condition
@@ -3449,9 +3747,9 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     constant.s = vertex->s;
     constant.t = vertex->t;
     constant.q = vertex->q;
-    if (op->state.rix_combine_inputs != 0U)
-        backend_combine_texcoords(op, &constant, 1U);
-    if (!rix_setup_constants(&attrs, &constant))
+    if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t, op->state.rix_combine_inputs != 0U,
+                                   &constant, 1U) ||
+        !rix_setup_constants(&attrs, &constant))
         return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
 #ifndef MINIGL_RIX_POINT_PAIR_ONLY
     single = rix_setup_square(out0, &attrs,
@@ -3524,7 +3822,7 @@ static void backend_recalculate_command_words(MiniGLRixBackend *backend)
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
             backend->command_words_estimate += backend->stencil_address != 0U ?
-                RIX_NATIVE_CLEAR_WORDS : 37U;
+                RIX_NATIVE_CLEAR_WORDS : 37U + backend_lod_words(backend);
         } else {
             if (!op->two_pass) {
                 if (!op->inherits_state)
@@ -3617,7 +3915,7 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
     uint32_t features;
     RixScissor scissor;
     int scissored = 0;
-    size_t words = 37U;
+    size_t words = 37U + backend_lod_words(backend);
 
     if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
         return 0;
@@ -4046,13 +4344,18 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
 
-        if (tex != NULL && !texture_sampler_supported(tex))
+        if (tex != NULL &&
+            (!texture_sampler_supported(backend, tex) ||
+             !texture_border_exact(tex, backend->state.tex_env_mode[0],
+                                   backend->state.enabled_flags)))
             return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     }
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
 
-        if (tex != NULL && !texture_sampler_supported(tex))
+        if (tex != NULL &&
+            (!texture_sampler_supported(backend, tex) ||
+             !texture_border_exact(tex, GL_MODULATE, backend->state.enabled_flags)))
             return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     }
     if (backend->state.depth_bits != 16U && backend->state.depth_bits != 24U &&
@@ -4074,10 +4377,13 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
         return ZZ9K_MGL_FALLBACK_BLEND_EQUATION;
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+        RixTextureLodState lod;
+        uint16_t needed;
+
         if (tex == NULL)
             return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-        if (!texture_filter_supported(tex) ||
-            (mip_filter(tex->min_filter) && tex->levels != tex->required_levels))
+        if (!texture_filter_supported(backend, tex) ||
+            !texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed))
             return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     }
     return ZZ9K_MGL_FALLBACK_NONE;

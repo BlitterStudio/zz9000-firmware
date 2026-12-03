@@ -1,0 +1,130 @@
+diff --git a/rtl/rasterix/RasterIX/TextureMappingUnit.v b/rtl/rasterix/RasterIX/TextureMappingUnit.v
+index 34bd7cba..a85c92b0 100644
+--- a/rtl/rasterix/RasterIX/TextureMappingUnit.v
++++ b/rtl/rasterix/RasterIX/TextureMappingUnit.v
+@@ -19,7 +19,7 @@
+ // It samples a texel from the texture memory, filters it and 
+ // executes the texture environment.
+ // Pipelined: yes
+-// Depth: 14 cycles
++// Depth: 15 cycles
+ module TextureMappingUnit
+ #(
+     parameter USER_WIDTH  = 1,
+@@ -364,9 +364,51 @@ module TextureMappingUnit
+ 
+     ////////////////////////////////////////////////////////////////////////////
+     // STEP 3
+-    // Unpack texel colors.  ZZ9000: a border tap unpacks the stored value zero.
+-    // Clocks: 0
++    // ZZ9000: a border tap reads the stored value zero.  The zeroed texels
++    // and everything that travels with them are registered here, so the
++    // border select does not sit between the FIFO block RAM and the filter
++    // multipliers.
++    // Clocks: 1
+     ////////////////////////////////////////////////////////////////////////////
++    wire                                    step3_ready;
++    reg                                     step3_valid;
++    reg  [PIXEL_WIDTH - 1 : 0]              step3_primaryColor;
++    reg  [PIXEL_WIDTH - 1 : 0]              step3_previousColor;
++    reg  [USER_WIDTH - 1 : 0]               step3_user;
++    reg  [15 : 0]                           step3_subCoordS;
++    reg  [15 : 0]                           step3_subCoordT;
++    reg  [TEXEL_WIDTH - 1 : 0]              step3_rawTexel00;
++    reg  [TEXEL_WIDTH - 1 : 0]              step3_rawTexel01;
++    reg  [TEXEL_WIDTH - 1 : 0]              step3_rawTexel10;
++    reg  [TEXEL_WIDTH - 1 : 0]              step3_rawTexel11;
++
++    assign step2_ready = step3_ready;
++
++    always @(posedge aclk)
++    if (!resetn)
++    begin
++        step3_valid <= 1'b0;
++    end
++    else if (step3_ready)
++    begin
++        step3_valid <= step2_valid;
++    end
++
++    always @(posedge aclk)
++    if (step3_ready)
++    begin
++        step3_primaryColor <= step2_primaryColor;
++        step3_previousColor <= step2_previousColor;
++        step3_user <= step2_user;
++        step3_subCoordS <= step2_subCoordS;
++        step3_subCoordT <= step2_subCoordT;
++        step3_rawTexel00 <= step2_border[0] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel00;
++        step3_rawTexel01 <= step2_border[1] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel01;
++        step3_rawTexel10 <= step2_border[2] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel10;
++        step3_rawTexel11 <= step2_border[3] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel11;
++    end
++
++    // Unpack texel colors.
+     wire [PIXEL_WIDTH - 1 : 0]  step3_texel00;
+     wire [PIXEL_WIDTH - 1 : 0]  step3_texel01;
+     wire [PIXEL_WIDTH - 1 : 0]  step3_texel10;
+@@ -376,7 +418,7 @@ module TextureMappingUnit
+         .TEXEL_WIDTH(TEXEL_WIDTH)
+     ) texelColorUnpack00 (
+         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
+-        .texelInput(step2_border[0] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel00),
++        .texelInput(step3_rawTexel00),
+         .texelOutput(step3_texel00)
+     );
+ 
+@@ -384,7 +426,7 @@ module TextureMappingUnit
+         .TEXEL_WIDTH(TEXEL_WIDTH)
+     ) texelColorUnpack01 (
+         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
+-        .texelInput(step2_border[1] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel01),
++        .texelInput(step3_rawTexel01),
+         .texelOutput(step3_texel01)
+     );
+ 
+@@ -392,7 +434,7 @@ module TextureMappingUnit
+         .TEXEL_WIDTH(TEXEL_WIDTH)
+     ) texelColorUnpack10 (
+         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
+-        .texelInput(step2_border[2] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel10),
++        .texelInput(step3_rawTexel10),
+         .texelOutput(step3_texel10)
+     );
+ 
+@@ -400,7 +442,7 @@ module TextureMappingUnit
+         .TEXEL_WIDTH(TEXEL_WIDTH)
+     ) texelColorUnpack11 (
+         .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
+-        .texelInput(step2_border[3] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel11),
++        .texelInput(step3_rawTexel11),
+         .texelOutput(step3_texel11)
+     );
+ 
+@@ -425,19 +467,19 @@ module TextureMappingUnit
+ 
+         .enable(ENABLE_TEXTURE_FILTERING & confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MAG_FILTER_POS +: RENDER_CONFIG_TMU_TEXTURE_MAG_FILTER_SIZE]),
+ 
+-        .s_valid(step2_valid),
+-        .s_ready(step2_ready),
++        .s_valid(step3_valid),
++        .s_ready(step3_ready),
+         .s_user({
+-            step2_primaryColor,
+-            step2_previousColor,
+-            step2_user
++            step3_primaryColor,
++            step3_previousColor,
++            step3_user
+         }),
+         .s_texel00(step3_texel00),
+         .s_texel01(step3_texel01),
+         .s_texel10(step3_texel10),
+         .s_texel11(step3_texel11),
+-        .s_texelSubCoordS(step2_subCoordS),
+-        .s_texelSubCoordT(step2_subCoordT),
++        .s_texelSubCoordS(step3_subCoordS),
++        .s_texelSubCoordT(step3_subCoordT),
+ 
+         .m_valid(step4_valid),
+         .m_ready(step4_ready),

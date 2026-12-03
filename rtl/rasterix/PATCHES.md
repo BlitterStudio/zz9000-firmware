@@ -300,6 +300,8 @@ reordering, seeds 1-4).
   step is registered before the level is chosen. Valid, user data and the
   enable pass through the same register: the module is two cycles deep
   instead of one, and the handshake-driven TMU pipeline sees nothing else.
+  Patch 0016 (below) keeps this selection and makes the module three cycles
+  deep.
 
 ## Coalescer simulation assertions
 
@@ -456,3 +458,109 @@ reordering, seeds 1-4).
   seeded synthetic descriptors only; the upstream `Rasterizer.v` it compares against is rebuilt from the vendored one
   by reverting patches 0014 and 0013). `XRES_MODE=1 test/rasterix_walk/run.sh` runs the focused set of raw
   out-of-width descriptors.
+
+## Texture wrap: mirrored repeat and clamp to border
+
+- Files: `RasterIX/RegisterAndDescriptorDefines.vh`, `TextureSampler.v`,
+  `TextureMappingUnit.v`. Upstream blobs `ca565326`, `58dc15c9`, `604b3ccc`;
+  local blobs `66aea9fd`, `feaa79ad`, `3da1a3ab`, in the order of the files.
+- Patch: `patches/0015-texture-wrap-mirror-border.patch`
+- Hazard: the TMU had one clamp bit per axis, so a texture using
+  `GL_MIRRORED_REPEAT` or `GL_CLAMP_TO_BORDER` had to be drawn by the CPU.
+- Change: texture-config bits 16 and 17 select mirrored repeat on S and T,
+  bits 18 and 19 clamp to border. Mirror applies when the axis clamp bit is
+  clear: a tap coordinate with an odd integer part has its 15 fraction bits
+  inverted, which maps texel `i` of `n` to `n - 1 - i` at every mip level.
+  Border applies when the clamp bit is set: `TextureSampler` flags each of the
+  four taps whose coordinate lies outside [0, 1) and `TextureMappingUnit`
+  carries the flags with the filter weights and replaces a flagged tap's
+  stored texel with zero before format unpack. A border tap therefore reads as
+  (0, 0, 0, 1) from RGB565 storage and (0, 0, 0, 0) from RGBA4444 and
+  RGBA5551. Wrapping is decided per tap in the unwrapped texel grid and the
+  bilinear weights are those of the unwrapped coordinate, as GL defines.
+- Default behaviour: with bits 16-19 clear, every address, weight and texel is
+  that of the tree before this patch. Firmware sets the bits only when the
+  wrapper's CSR `0x58` reports `WRAP` (see `rtl/zz9k_rix/README.md`).
+- Verification: `test/rasterix/run_texture_sampler_wrap_sim.sh` (Verilator)
+  compares the four tap addresses and border flags of `TextureSampler` with
+  GL's texel-index rules for repeat, clamp to edge, mirrored repeat and clamp
+  to border on each axis, nearest and linear, sizes 2 to 256 and mip levels 0
+  to 2, including the coordinates on either side of every period edge.
+
+## TMU level clamps and LOD bias
+
+- Files: `RasterIX/LodCalculator.v`, `PixelPipeline.v`,
+  `RasterIXRenderCore.v`, `RegisterAndDescriptorDefines.vh`,
+  `RegisterBank.v`, `TextureMappingUnit.v`. Blobs after patch 0015 and after
+  this patch: `d1c64522`/`cc0362dd`, `1762a567`/`4c6abb6b`,
+  `6c7aeb4a`/`15f669cd`, `66aea9fd`/`04132617`, `de990b25`/`201a9023`,
+  `3da1a3ab`/`34bd7cba`, in the order of the files.
+- Patch: `patches/0016-tmu-lod-clamp-bias.patch`
+- Hazard: the TMU chose the mip level from the texel step alone, so a texture
+  with a base or maximum level, minimum or maximum LOD, or an LOD bias had to
+  be drawn by the CPU.
+- Change: render-config registers 19 and 20 (`TMU0_TEXTURE_LOD`,
+  `TMU1_TEXTURE_LOD`; the bank grows from 19 to 21 registers) hold an enable
+  bit, minimum and maximum level and a bias as an 8-bit mantissa `m` and a
+  signed 6-bit exponent `e` (2^b = 2^e * m / 128). A bias adds to log2 of the
+  step, so it enters level selection as a scale of the step before the
+  threshold compare; no log2 unit is needed. The step keeps every bit of the
+  coordinate difference (2^-15 texel) instead of half a texel, so a positive
+  bias still selects the right level for a strongly magnified texture whose
+  step is a small fraction of a texel. The second stage multiplies the larger
+  step by `m`, the third finds the leading one `p` of the product `X` and
+  takes `p - 2 + X[p - 1]` (floor of log2(X / 3)), adds `e - 20` and clamps
+  to the minimum and maximum level. Without mipmapping the level is the minimum
+  level. Every unbiased threshold is a whole number of half texels, so with
+  the register disabled (`m` 128, `e` 0, levels 0 to 15) the selection
+  equals the half-texel table it replaces.
+- Default behaviour: the registers start at zero, so the enable bit is clear
+  until firmware writes it, and the TMU selects levels as before. In
+  hardware every bank register already configures to zero; `RegisterBank`
+  now also initialises them in simulation, where an unwritten register 19
+  read as unknown and stalled the texture reader in the capture replays. The
+  extra register stage makes the TMU fourteen cycles deep; the
+  handshake-driven pipeline sees nothing else. Firmware writes the registers
+  only when the wrapper's CSR `0x58` reports `LOD`.
+- Verification: `test/rasterix/run_lod_calculator_sim.sh` (Verilator) checks
+  400,000 random steps and texture sizes: with no bias and no clamp against
+  the previous half-texel table, and with random biases from -20 to +20 and
+  random clamps against an integer reference that compares
+  `step * m * 2^e` with `3 * 2^(k + 20)` for each level `k`, the step taken
+  exactly from the coordinate difference.
+
+## TMU: registered border texels
+
+- Files: `RasterIX/TextureMappingUnit.v` (blob `34bd7cba` after patch 0016,
+  `a85c92b0` after this patch).
+- Patch: `patches/0017-tmu-register-border-texels.patch`
+- Hazard: patch 0015 put the border select between the block RAM of
+  `textureReadConcat` and the multipliers of `texFilter`. Once patch 0016
+  carried the full texel step, a C28 build placed that path at 0.009 ns
+  setup slack, under the 0.100 ns floor of the timing gate.
+- Change: the border-zeroed raw texels, the sub-texel coordinates and the
+  colours and user data that travel with them are registered before format
+  unpack. The stage runs on the filter's clock enable like the rest of the
+  pipeline, and its valid bit resets. The TMU becomes fifteen cycles deep.
+- Default behaviour: every texel, weight and colour is the one before this
+  patch, one cycle later.
+- Verification: the capture replays in `test/rix_xsim/README.md` and
+  `run_tp_scenes.py --expect refs/frames.sha256`.
+- Cost of patches 0015 to 0017 together, 2026-12-03 stencil builds of
+  master `a2997c41` against this branch, same strategies (Vivado 2018.3):
+
+  | Build | LUTs | Registers | Slices | DSPs | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | C28 master | 34,069 | 46,175 | 12,940 (97.29%) | 84 | 0.316 ns | 0.161 ns |
+  | C28 patched | 33,969 | 46,265 | 12,887 (96.89%) | 85 | 0.208 ns | 0.208 ns |
+  | E7M master | 34,128 | 46,179 | 12,952 (97.38%) | 84 | 0.206 ns | 0.206 ns |
+  | E7M patched | 34,081 | 46,265 | 12,940 (97.29%) | 85 | 0.180 ns | 0.180 ns |
+
+  In the C28 build TMU0 grows from 1,655 to 1,727 LUTs, 1,623 to 1,757
+  registers and 32 to 33 DSPs. `lodCalculator` grows from 80 to 143 LUTs and
+  from 23 to 52 registers and takes the DSP for the mantissa product;
+  `textureSampler` goes from 445 to 433 LUTs. Block RAM stays at 77.5 tiles,
+  and the device LUT and slice totals move by placement noise. Both patched
+  images pass the timing gate. In both, as in the C28 master build, the worst
+  `clk_fpga_0` path runs from register 12 of the render-config bank into the
+  texture-environment multiplier, which these patches do not change.

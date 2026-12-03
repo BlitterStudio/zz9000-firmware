@@ -264,6 +264,7 @@ static unsigned g_test_rix_idle_first;
 static unsigned g_test_rix_soft_resets;
 static int g_test_rix_has_byte_swap;
 static uint32_t g_test_rix_stencil_cap;
+static uint32_t g_test_rix_texture_cap;
 static uint32_t g_test_rix_control;
 static int test_rix_csr_read(uint32_t offset, uint32_t *value)
 {
@@ -277,6 +278,8 @@ static int test_rix_csr_read(uint32_t offset, uint32_t *value)
         *value = RIX_DRV_VERSION_VALUE;
     else if (offset == RIX_DRV_CSR_STENCIL_CAP)
         *value = g_test_rix_stencil_cap;
+    else if (offset == RIX_DRV_CSR_TEXTURE_CAP)
+        *value = g_test_rix_texture_cap;
     else if (offset == RIX_DRV_CSR_STATUS && g_fetch_count != 0U) {
         if (g_test_rix_idle_first != 0U) {
             --g_test_rix_idle_first;

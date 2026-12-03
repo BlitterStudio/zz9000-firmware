@@ -222,9 +222,98 @@ rounds each product before summing and scaling it. Crossbar reads from
 another unit, ATI combine3, and `GL_COMBINE` with multiple enabled units
 also stay on the CPU. The classic two-pass lightmap path is unchanged.
 
+Mirrored repeat and clamp to border run on RasterIX when the image reports
+the WRAP bit of the read-only TEXTURE register at CSR offset `0x58`. The
+driver reads that register once when it initialises, next to the stencil
+capability. An image without the register reads zero there, and the firmware
+then keeps both wraps on the CPU as before. A texture whose only extended
+sampler state is one of these wraps on S or T draws on RasterIX through the
+same paths as any other 2D texture: unit 0 alone, the second pass of the
+two-pass lightmap path, and `GL_COMBINE` on unit 0. Cube maps and anisotropy
+still select the CPU, and so does a texture whose base image was resampled to
+a power of two. A base or max level, LOD limits and a LOD bias select the CPU
+unless the image also reports the LOD capability, described below.
+
+A tap outside the image on a border axis reads the stored texel as zero.
+That is opaque black from an RGB565 texture and transparent black from an
+RGBA4444 texture, while the CPU samples (0, 0, 0, 0) from every texture.
+Draws with a border wrap run on RasterIX only where the result is the same.
+An RGBA4444 texture is fine in every classic environment. An RGB565 texture
+is fine when the draw enables neither blending nor the alpha test and the
+environment is not `DECAL`. An RGB texture under `REPLACE` has no exception:
+the CPU keeps the fragment alpha there, while RasterIX takes the alpha from
+the texture, which reads 1 outside the image. Under `GL_COMBINE` the CPU
+reads alpha 1 from RGB and luminance textures and alpha 0 from the other
+classes, so a draw runs on RasterIX when the storage gives the same alpha:
+RGB565 for those two classes and RGBA4444 for the rest. The second pass of
+the lightmap path always qualifies, because it modulates without blending or
+the alpha test. Mirrored repeat has no such condition.
+
+Texture coordinates above 4 in magnitude on a draw with a mirrored or border wrap are
+not wrapped back by whole tiles, as repeat draws still are: an odd number of
+tiles would swap the mirror direction, and a border or clamped axis has no
+tile to remove. The firmware scales the texture coordinates of each vertex
+together with their Q instead, which keeps the ratio the TMU samples. A
+vertex whose ratio on a mirrored or border axis reaches 32768, half of what
+the TMU's S16.15 coordinate holds, sends the draw to the CPU. This applies to
+unit 0 and to the second pass of the lightmap path alike.
+
+A base level, a max level, min and max LOD limits and a LOD bias run on
+RasterIX when the image reports the LOD bit of the same TEXTURE register. An
+image without it has the render-config registers 0 to 18 only. The firmware
+never writes register 19 there, and a texture with any of these set, or a
+unit with a nonzero bias, draws on the CPU as before. With the capability,
+every TMU0 texture state the firmware sends is followed by a write of
+register 19. The write is zero (enable clear) for a texture with default
+sampler state, so the TMU picks levels as it always did. Otherwise it sets
+the level clamps and the bias. The register keeps its value between draws,
+which is why each texture state rewrites it, the clear and untextured
+states included. It goes through the same paths as the wraps: unit 0 alone,
+the second pass of the two-pass lightmap path with unit 1's texture and unit
+1's bias, and `GL_COMBINE` on unit 0.
+
+The register holds absolute levels, where level 0 is the stored level 0.
+Without mipmapping, the base level is both the minimum and the maximum level,
+and the bias has no effect. With mipmapping the levels run from the base
+level to the last level of the chain the CPU renderer samples: the smaller
+of the max level and the end of the chain. When min LOD is not above max LOD,
+each is rounded half up and limited to that chain, which gives the level the
+CPU renderer clamps to. When min LOD is above max LOD the CPU renderer skips
+the clamp, and so does the register. The bias is limited to the maximum the
+library reports, like on the CPU, and sent as a mantissa m from 128 to 255
+and a signed exponent e, with 2^bias equal to 2^e * m / 128.
+
+RasterIX picks the level from the larger texel step between a pixel and its
+diagonal neighbour and rounds at another point than the CPU renderer. The
+CPU takes the nearest level of the footprint's log2, while
+RasterIX takes the largest level k whose threshold 1.5 * 2^(k - 1) the step
+reaches. The two agree except for steps near the rounding points. That is the
+approximation the mipmapped draws without LOD controls already make, and
+`GL_COMBINE` keeps its rule: a base level without mipmapping is exact and
+runs on RasterIX, mipmapping on a texture larger than 1×1 stays on the CPU.
+Anisotropy above 1 and cube maps stay on the CPU.
+
+A draw that sets the register needs level 0, which gives the stored texture
+its size, and every level from the base level to the last level of the
+chain. Levels outside that range may be undefined. A mipmapped texture with
+default controls and no bias still needs every level of its chain, and with
+a mirrored or border wrap that chain must also be complete: the CPU renderer
+samples only the base image of an incomplete chain. A base level above
+0 also needs the base image stored at the size the application defined, not
+resampled to a power of two, so that the step the TMU measures in level 0
+texels matches the CPU renderer's. An opaque RGB565 image must not have
+dropped alpha from any level the clamps can select, which is every level from
+the lowest to the highest the register allows, not only the base level.
+Every other case stays on the CPU. That
+includes a base level above the max level, a base level with no image, and
+a base image of another class than level 0. The fallback reason is `gl13
+texturing` when the CPU renderer samples no image, and `texture filter` when
+levels it would sample are missing.
+
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
-in the log and `[MGLP]` counters. As with other fallback reasons, the first
-CPU draw holds the frame on the CPU.
+in the log and `[MGLP]` counters. It also names a mirrored or border wrap
+the card cannot draw, and LOD controls it cannot draw. As with other fallback
+reasons, the first CPU draw holds the frame on the CPU.
 
 ### App raster pixels
 

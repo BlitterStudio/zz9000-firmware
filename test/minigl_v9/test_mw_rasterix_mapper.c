@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,8 +69,8 @@ static void mock_csr_write(void *ctx, uint32_t offset, uint32_t value)
 
 static uint16_t mock_fence_color(uint32_t rgba)
 {
-    return (uint16_t)(((rgba >> 27U) << 11U) |
-                      ((rgba >> 18U) << 5U) | (rgba >> 11U));
+    return (uint16_t)((((rgba >> 27U) & 0x1fU) << 11U) |
+                      (((rgba >> 18U) & 0x3fU) << 5U) | ((rgba >> 11U) & 0x1fU));
 }
 
 /* Pixel coverage of every triangle RasterIX would draw while capture is on,
@@ -81,6 +82,16 @@ static int s_capture_tex_env;
 static unsigned s_tex_env_count;
 static unsigned s_tex_clamped_draws;
 static uint32_t s_tex_env_words[2];
+static int s_capture_texture_words;
+static unsigned s_texture_word_count;
+static uint32_t s_texture_words[8];
+static unsigned s_lod_word_count;
+static uint32_t s_lod_words[8];
+/* S/Q and T/Q of each triangle descriptor sent while texture words are
+ * captured: the texture coordinate at the descriptor's origin of a triangle
+ * whose vertices all carry one coordinate. */
+static unsigned s_descriptor_count;
+static float s_descriptor_ratio[8][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -141,6 +152,23 @@ static void mock_render_packet(struct mock_platform *p)
                         ++s_tex_clamped_draws;
                 }
             }
+            if (s_capture_texture_words) {
+                uint32_t offset;
+
+                for (offset = 0U; offset < words; offset += RIX_TRIANGLE_WORDS) {
+                    const uint32_t *descriptor = &p->packet[index + 1U + offset];
+                    float s, t, q;
+
+                    memcpy(&s, &descriptor[RIX_WORD_TEXTURE], sizeof(s));
+                    memcpy(&t, &descriptor[RIX_WORD_TEXTURE + 1U], sizeof(t));
+                    memcpy(&q, &descriptor[RIX_WORD_TEXTURE + 2U], sizeof(q));
+                    assert(s_descriptor_count <
+                           sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
+                    s_descriptor_ratio[s_descriptor_count][0] = s / q;
+                    s_descriptor_ratio[s_descriptor_count][1] = t / q;
+                    ++s_descriptor_count;
+                }
+            }
             index += words;
             continue;
         }
@@ -150,7 +178,16 @@ static void mock_render_packet(struct mock_platform *p)
                 p->color_address = p->packet[index + 1U];
             else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_CLEAR_COLOR))
                 p->clear_color = mock_fence_color(p->packet[index + 1U]);
-            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
+            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) &&
+                     s_capture_texture_words) {
+                assert(s_texture_word_count <
+                       sizeof(s_texture_words) / sizeof(s_texture_words[0]));
+                s_texture_words[s_texture_word_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE_LOD) &&
+                       s_capture_texture_words) {
+                assert(s_lod_word_count < sizeof(s_lod_words) / sizeof(s_lod_words[0]));
+                s_lod_words[s_lod_word_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
                 assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
                 s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
             }
@@ -2153,6 +2190,1443 @@ static void test_sub_image_mips_incremental_vs_full(void)
     assert(incremental_cleans < full_cleans);
     printf("PASS: test_sub_image_mips_incremental_vs_full\n");
 }
+/* ---- GL_MIRRORED_REPEAT and GL_CLAMP_TO_BORDER on RasterIX ----
+ *
+ * These run the real wire path: the sampler parameters, texture environment
+ * and blend state arrive as wire commands, the draw is recorded by the
+ * backend and the TMU0 texture register word is read back from the packet
+ * the driver commits.  A draw RasterIX refuses lands on the CPU renderer and
+ * says why. */
+
+#define WRAP_ENV_DECAL 0x2101U
+#define WRAP_BITS_MIRROR_S (1U << 16)
+#define WRAP_BITS_MIRROR_T (1U << 17)
+#define WRAP_BITS_BORDER_S (1U << 18)
+#define WRAP_BITS_BORDER_T (1U << 19)
+#define WRAP_CLAMP_S (1U << 8)
+#define WRAP_CLAMP_T (1U << 9)
+#define WRAP_MAG_LINEAR (1U << 10)
+
+static MiniGLRixPlatform s_wrap_platform;
+
+static mw_ctx *wrap_open(uint32_t texture_cap)
+{
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, &s_wrap_platform);
+    s_mock.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = texture_cap;
+    minigl_raster_set_rix_platform(&s_wrap_platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    return c;
+}
+
+static void wrap_close(mw_ctx *c)
+{
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+}
+
+static void wrap_state(mw_ctx *c, uint32_t key, uint32_t value)
+{
+    uint8_t payload[12];
+
+    mw_put_be32(payload, key);
+    mw_put_be32(payload + 4, 1U);
+    mw_put_be32(payload + 8, value);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+static void wrap_alpha_test(mw_ctx *c)
+{
+    uint8_t payload[16];
+
+    wrap_state(c, MW_ALPHA_TEST, 1U);
+    mw_put_be32(payload, MW_ALPHA_FUNC);
+    mw_put_be32(payload + 4, 2U);
+    mw_put_be32(payload + 8, 0x0204U);
+    mw_put_bef(payload + 12, 0.5f);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+static void wrap_stage(mw_ctx *c, uint32_t unit, uint32_t name, uint32_t target,
+                       uint32_t environment)
+{
+    uint8_t payload[24];
+
+    mw_put_be32(payload, MW_TEXTURE_STAGE);
+    mw_put_be32(payload + 4, 4U);
+    mw_put_be32(payload + 8, unit);
+    mw_put_be32(payload + 12, name);
+    mw_put_be32(payload + 16, target);
+    mw_put_be32(payload + 20, environment);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+/* Texture combiner on unit 0 that returns the texture unchanged. */
+static void wrap_combine_texture(mw_ctx *c)
+{
+    const uint32_t values[17] = {
+        0, MW_GL_REPLACE, MW_GL_REPLACE,
+        MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+        MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+        MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+        MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA,
+        0x3f800000U, 0x3f800000U
+    };
+
+    wire_combine(c, values);
+}
+
+/* 4x4 texels, colour channels 0 or 255 so every storage format holds them
+ * exactly.  The one- and two-component classes upload in their own source
+ * format, so the stored texel is already (L, L, L, 255), (255, 255, 255, A),
+ * (L, L, L, A) or (I, I, I, I); the other two upload RGBA.  `bright` keeps
+ * red at 255 everywhere, which with GL_INTENSITY makes every alpha 255 and
+ * so the texture opaque. */
+static void wrap_upload(mw_ctx *c, uint32_t name, uint32_t internal, uint8_t alpha, int bright)
+{
+    uint8_t texels[4 * 4 * 4];
+    uint32_t format = 0x1908U;
+    uint32_t bytes = sizeof(texels);
+    unsigned i;
+
+    switch (internal) {
+    case 0x1906U:
+    case 0x1909U:
+    case 0x190aU:
+    case 0x8049U:
+        format = internal;
+        bytes = internal == 0x190aU ? 32U : 16U;
+        break;
+    default:
+        break;
+    }
+    for (i = 0U; i < 16U; ++i) {
+        uint8_t red = (bright || (i & 1U)) ? 255U : 0U;
+
+        switch (format) {
+        case 0x1906U:
+            texels[i] = alpha;
+            break;
+        case 0x1909U:
+        case 0x8049U:
+            texels[i] = red;
+            break;
+        case 0x190aU:
+            texels[i * 2U] = red;
+            texels[i * 2U + 1U] = alpha;
+            break;
+        default:
+            texels[i * 4U] = red;
+            texels[i * 4U + 1U] = (i & 2U) ? 255U : 0U;
+            texels[i * 4U + 2U] = (i & 4U) ? 255U : 0U;
+            texels[i * 4U + 3U] = alpha;
+            break;
+        }
+    }
+    wire_image(c, name, 0, internal, 4, 4, format, texels, bytes);
+}
+
+static void wrap_params(mw_ctx *c, uint32_t name, uint32_t filter, uint32_t wrap_s,
+                        uint32_t wrap_t)
+{
+    wire_param(c, name, 0x2801, filter);
+    wire_param(c, name, 0x2800, filter);
+    wire_param(c, name, MW_GL_TEXTURE_WRAP_S, wrap_s);
+    wire_param(c, name, MW_GL_TEXTURE_WRAP_T, wrap_t);
+}
+
+/* The texture coordinates of the next wrap draw, three S/T pairs, when a
+ * test sets them; otherwise the draws span -1.25 to 2.25 on both axes. */
+static const float (*s_wrap_st)[2];
+
+/* A triangle whose texture coordinates span -1.25 to 2.25 on both axes. */
+static void wrap_draw(mw_ctx *c)
+{
+    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const float default_st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    const float (*st)[2] = s_wrap_st != NULL ? s_wrap_st : default_st;
+    static uint8_t packet[24 + 8 + 3 * 76];
+    uint32_t payload = 8U + 3U * 76U;
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+        mw_put_bef(q + 32, st[i][0]);
+        mw_put_bef(q + 36, st[i][1]);
+        mw_put_bef(q + 44, 1.0f);
+        mw_put_bef(q + 48, st[i][0]);
+        mw_put_bef(q + 52, st[i][1]);
+        mw_put_bef(q + 60, 1.0f);
+    }
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+}
+
+struct wrap_result {
+    unsigned hardware;
+    unsigned software;
+    uint32_t reason;
+    unsigned words;
+    uint32_t word[2];
+    unsigned lods;
+    uint32_t lod[2];
+};
+
+/* The same triangle as one packed draw (xyz and S/T per vertex, constant
+ * colour), the form the packed fast path takes. */
+static int s_wrap_packed;
+
+static void wrap_draw_packed(mw_ctx *c)
+{
+    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const float default_st[3][2] = { { 0.5f, 2.25f }, { -1.25f, -1.25f }, { 2.25f, -1.25f } };
+    const float (*st)[2] = s_wrap_st != NULL ? s_wrap_st : default_st;
+    static uint8_t packet[24 + 12 + 4 * (11 + 3 * 5)];
+    uint32_t payload = 12U + 4U * (11U + 3U * 5U);
+    uint8_t *q = packet + 24;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_PACKED);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    mw_put_be32(q + 8, (1U << MW_PACK_POSITION) | (1U << MW_PACK_TEX0));
+    q += 12;
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, 1.0f); /* constant colour */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 1 coordinate */
+    for (i = 0U; i < 3U; ++i, q += 4)
+        mw_put_bef(q, i == 2U ? 1.0f : 0.0f); /* constant normal */
+    for (i = 0U; i < 3U; ++i, q += 20) {
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 8, 0.0f);
+        mw_put_bef(q + 12, st[i][0]);
+        mw_put_bef(q + 16, st[i][1]);
+    }
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+}
+
+/* Draws once, flushes, and ends the frame so a CPU fallback does not hold
+ * the next case back.  The mock keeps a bounded log of committed packets;
+ * only this run's words are read, so it starts over each time. */
+static struct wrap_result wrap_run(mw_ctx *c)
+{
+    struct wrap_result result;
+
+    minigl_raster_reset_frame_counters();
+    s_texture_word_count = 0U;
+    s_descriptor_count = 0U;
+    s_lod_word_count = 0U;
+    s_mock.submissions = 0U;
+    s_capture_texture_words = 1;
+    if (s_wrap_packed)
+        wrap_draw_packed(c);
+    else
+        wrap_draw(c);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    result.hardware = minigl_raster_draws_hardware();
+    result.software = minigl_raster_draws_software();
+    result.reason = minigl_raster_first_fallback_reason();
+    result.words = s_texture_word_count;
+    result.word[0] = s_texture_words[0];
+    result.word[1] = s_texture_words[1];
+    result.lods = s_lod_word_count;
+    result.lod[0] = s_lod_words[0];
+    result.lod[1] = s_lod_words[1];
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    return result;
+}
+
+static void wrap_expect_hardware(const struct wrap_result *r, const char *what)
+{
+    if (r->hardware != 1U || r->software != 0U || r->words != 1U) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u words=%u\n", what, r->hardware, r->software,
+               (unsigned)r->reason, r->words);
+        assert(0);
+    }
+}
+
+static void wrap_expect_cpu(const struct wrap_result *r, const char *what)
+{
+    if (r->hardware != 0U || r->software != 1U || r->words != 0U ||
+        r->reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u words=%u\n", what, r->hardware, r->software,
+               (unsigned)r->reason, r->words);
+        assert(0);
+    }
+}
+
+static uint32_t wrap_bits(uint32_t wrap, uint32_t clamp, uint32_t mirror, uint32_t border)
+{
+    switch (wrap) {
+    case MW_GL_REPEAT:
+        return 0U;
+    case MW_GL_MIRRORED_REPEAT:
+        return mirror;
+    case MW_GL_CLAMP_TO_BORDER:
+        return clamp | border;
+    default:
+        return clamp;
+    }
+}
+
+static int wrap_is_extended(uint32_t wrap)
+{
+    return wrap == MW_GL_MIRRORED_REPEAT || wrap == MW_GL_CLAMP_TO_BORDER;
+}
+
+/* Every S/T wrap pair, nearest and linear, with and without the capability.
+ * The texture word carries the mirror and border bits exactly; without the
+ * capability an extended wrap is a CPU draw for the reason it always was. */
+static void test_rasterix_wrap_texture_word(void)
+{
+    static const uint32_t wraps[] = {
+        MW_GL_REPEAT, MW_GL_CLAMP, MW_GL_CLAMP_TO_EDGE, MW_GL_MIRRORED_REPEAT,
+        MW_GL_CLAMP_TO_BORDER
+    };
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index, s_index, t_index, filter_index;
+
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (filter_index = 0U; filter_index < 2U; ++filter_index) {
+            uint32_t filter = filter_index ? 0x2601U : 0x2600U;
+
+            for (s_index = 0U; s_index < 5U; ++s_index) {
+                mw_ctx *c = wrap_open(caps[cap_index]);
+
+                wrap_upload(c, 1, 0x1908, 136U, 0); /* RGBA4444 */
+                wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+                for (t_index = 0U; t_index < 5U; ++t_index) {
+                    uint32_t ws = wraps[s_index], wt = wraps[t_index];
+                    struct wrap_result r;
+                    uint32_t expected = 2U | (2U << 4) |
+                        (filter_index ? WRAP_MAG_LINEAR : 0U) |
+                        ((uint32_t)RIX_TEXTURE_RGBA4444 << 12) |
+                        wrap_bits(ws, WRAP_CLAMP_S, WRAP_BITS_MIRROR_S, WRAP_BITS_BORDER_S) |
+                        wrap_bits(wt, WRAP_CLAMP_T, WRAP_BITS_MIRROR_T, WRAP_BITS_BORDER_T);
+
+                    wrap_params(c, 1, filter, ws, wt);
+                    r = wrap_run(c);
+                    if (caps[cap_index] != 0U ||
+                        (!wrap_is_extended(ws) && !wrap_is_extended(wt))) {
+                        wrap_expect_hardware(&r, "wrap word");
+                        if (r.word[0] != expected) {
+                            fprintf(stderr,
+                                    "FAIL wrap word %08x expected %08x (s=%04x t=%04x cap=%u)\n",
+                                    (unsigned)r.word[0], (unsigned)expected, (unsigned)ws,
+                                    (unsigned)wt, (unsigned)caps[cap_index]);
+                            assert(0);
+                        }
+                        if (caps[cap_index] == 0U)
+                            assert((r.word[0] & 0xf0000U) == 0U);
+                    } else {
+                        wrap_expect_cpu(&r, "wrap word without capability");
+                    }
+                }
+                wrap_close(c);
+            }
+        }
+    }
+    printf("PASS: test_rasterix_wrap_texture_word\n");
+}
+
+/* Mirrored S with border T, as one explicit literal. */
+static void test_rasterix_wrap_mixed_axes(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirror S border T");
+    assert(r.word[0] == 0x00090222U);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "border S mirror T");
+    assert(r.word[0] == 0x00060122U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_mixed_axes\n");
+}
+
+struct wrap_kind {
+    const char *name;
+    uint32_t internal;
+    uint8_t alpha;
+    int bright;
+    /* Hardware draw expected with border on both axes under REPLACE,
+     * MODULATE, DECAL, REPLACE with blending, MODULATE with blending, and
+     * GL_COMBINE returning the texture. */
+    uint8_t hardware[6];
+};
+
+/* The border tap reads texel zero: (0,0,0,0) from RGBA4444 storage, (0,0,0,1)
+ * from RGB565.  Opaque storage only matches the CPU's (0,0,0,0) where alpha
+ * is not observed (blend, alpha test) and GL_DECAL does not weigh by it.
+ * That holds for REPLACE of an RGB texture too: the CPU keeps the fragment
+ * alpha there, RasterIX takes the texture's, 1 outside the image.
+ * GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
+static const struct wrap_kind s_wrap_kinds[] = {
+    { "RGBA 4444",         0x1908, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "RGBA opaque 565",   0x1908, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
+    { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
+    { "LUM_ALPHA 4444",    0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "LUM_ALPHA opaque",  0x190a, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "ALPHA 4444",        0x1906, 136U, 0, { 1, 1, 1, 1, 1, 0 } },
+    { "ALPHA opaque",      0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+    { "INTENSITY 4444",    0x8049, 255U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "INTENSITY opaque",  0x8049, 255U, 1, { 1, 1, 0, 0, 0, 0 } },
+};
+
+static void test_rasterix_border_class_and_format(void)
+{
+    unsigned kind, variant;
+
+    for (kind = 0U; kind < sizeof(s_wrap_kinds) / sizeof(s_wrap_kinds[0]); ++kind) {
+        const struct wrap_kind *k = &s_wrap_kinds[kind];
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        struct wrap_result r;
+        char label[64];
+
+        wrap_upload(c, 1, k->internal, k->alpha, k->bright);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_state(c, MW_BLEND, 1);
+        /* Control: the same texture with repeat wraps is always hardware. */
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, k->name);
+        wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER);
+        wrap_state(c, MW_BLEND, 0);
+        for (variant = 0U; variant < 6U; ++variant) {
+            const uint32_t environments[6] = {
+                MW_GL_REPLACE, MW_GL_MODULATE, WRAP_ENV_DECAL, MW_GL_REPLACE,
+                MW_GL_MODULATE, MW_GL_COMBINE
+            };
+
+            wrap_state(c, MW_BLEND, variant == 3U || variant == 4U);
+            wrap_stage(c, 0, 1, 1, environments[variant]);
+            if (variant == 5U)
+                wrap_combine_texture(c);
+            r = wrap_run(c);
+            snprintf(label, sizeof(label), "%s variant %u", k->name, variant);
+            if (k->hardware[variant]) {
+                wrap_expect_hardware(&r, label);
+                assert((r.word[0] & 0xf0300U) == (WRAP_BITS_BORDER_S | WRAP_BITS_BORDER_T |
+                                                   WRAP_CLAMP_S | WRAP_CLAMP_T));
+            } else {
+                wrap_expect_cpu(&r, label);
+            }
+        }
+        /* Alpha test makes opaque storage observable like blending does. */
+        wrap_state(c, MW_BLEND, 0);
+        wrap_alpha_test(c);
+        wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+        r = wrap_run(c);
+        if (k->hardware[4])
+            wrap_expect_hardware(&r, k->name);
+        else
+            wrap_expect_cpu(&r, k->name);
+        /* REPLACE observes the alpha the same way, RGB textures included. */
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        r = wrap_run(c);
+        if (k->hardware[3])
+            wrap_expect_hardware(&r, k->name);
+        else
+            wrap_expect_cpu(&r, k->name);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_border_class_and_format\n");
+}
+
+static void wrap_float_param(mw_ctx *c, uint32_t name, uint32_t pname, float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    wire_param(c, name, pname, bits);
+}
+
+/* The capability covers the two wraps only: every other sampler extension
+ * stays on the CPU, with or without a mirrored wrap beside it. */
+static void test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu(void)
+{
+    static const uint8_t face[4] = { 255, 0, 0, 255 };
+    unsigned variant, mirrored;
+    unsigned face_index;
+
+    for (variant = 0U; variant < 5U; ++variant) {
+        for (mirrored = 0U; mirrored < 2U; ++mirrored) {
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+            struct wrap_result r;
+            uint32_t wrap = mirrored ? MW_GL_MIRRORED_REPEAT : MW_GL_REPEAT;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_params(c, 1, 0x2600U, wrap, wrap);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "baseline");
+            switch (variant) {
+            case 0:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+                break;
+            case 1:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 0.5f);
+                break;
+            case 2:
+                wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, 0.5f);
+                break;
+            case 3:
+                wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 0U);
+                break;
+            default:
+                wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+                break;
+            }
+            r = wrap_run(c);
+            wrap_expect_cpu(&r, "lod");
+            wrap_close(c);
+        }
+    }
+
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        struct wrap_result r;
+
+        for (face_index = 0U; face_index < 6U; ++face_index) {
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + sizeof(face));
+
+            mw_put_be32(s_wire + 24, 1U);
+            mw_put_be32(s_wire + 28, face_index);
+            mw_put_be32(s_wire + 32, 0U);
+            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 40, 1U);
+            mw_put_be32(s_wire + 44, 1U);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, sizeof(face));
+            memcpy(s_wire + 84, face, sizeof(face));
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+        wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        r = wrap_run(c);
+        wrap_expect_cpu(&r, "cube");
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu\n");
+}
+
+/* A base image that was resampled to a power of two keeps the extended wraps
+ * on the CPU; repeat on the same texture stays on the card. */
+static void test_rasterix_wrap_resampled_base_stays_on_cpu(void)
+{
+    uint8_t texels[3 * 3 * 4];
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+    unsigned i;
+
+    for (i = 0U; i < sizeof(texels); ++i)
+        texels[i] = (uint8_t)(i % 3U == 0U ? 255U : (i & 4U) ? 255U : 0U);
+    wire_image(c, 1, 0, 0x1908, 3, 3, 0x1908, texels, sizeof(texels));
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "resampled repeat");
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_MIRRORED_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_cpu(&r, "resampled mirrored");
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP);
+    r = wrap_run(c);
+    wrap_expect_cpu(&r, "resampled border");
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_resampled_base_stays_on_cpu\n");
+}
+
+/* Pass 2 of the lightmap path samples texture 1.  The mirrored texture 1
+ * reaches the second pass's texture word; texture 0 keeps its own. */
+static void test_rasterix_wrap_lightmap_second_pass(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index, variant;
+
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (variant = 0U; variant < 3U; ++variant) {
+            mw_ctx *c = wrap_open(caps[cap_index]);
+            struct wrap_result r;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0); /* diffuse, RGBA4444 */
+            /* Lightmap: RGB565 for variants 0 and 2, RGBA4444 for 1. */
+            wrap_upload(c, 2, variant == 1U ? 0x1908 : 0x1907, variant == 1U ? 136U : 255U, 0);
+            wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_params(c, 2, 0x2601U, MW_GL_MIRRORED_REPEAT,
+                        variant == 0U ? MW_GL_REPEAT : MW_GL_CLAMP_TO_BORDER);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+            wrap_state(c, MW_DEPTH_TEST, 1);
+            wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+            wrap_state(c, MW_DEPTH_MASK, 1);
+            wrap_state(c, MW_BLEND, variant == 2U);
+            r = wrap_run(c);
+            if (caps[cap_index] != 0U && variant != 2U) {
+                uint32_t pass1 = 2U | (2U << 4) | WRAP_MAG_LINEAR | WRAP_BITS_MIRROR_S |
+                                 (variant == 0U ? 0U : (WRAP_BITS_BORDER_T | WRAP_CLAMP_T)) |
+                                 ((uint32_t)(variant == 1U ? RIX_TEXTURE_RGBA4444 :
+                                                            RIX_TEXTURE_RGB565) << 12);
+
+                assert(r.hardware == 1U && r.software == 0U && r.words == 2U);
+                assert(r.word[0] == (2U | (2U << 4) | ((uint32_t)RIX_TEXTURE_RGBA4444 << 12)));
+                assert(r.word[1] == pass1);
+            } else {
+                /* Without the capability, or with blending that shows the
+                 * opaque border's alpha, the draw is a CPU draw. */
+                assert(r.hardware == 0U && r.software == 1U);
+                assert(r.reason == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_wrap_lightmap_second_pass\n");
+}
+
+/* A packed draw with a mirrored or border texture takes the card with the
+ * capability and the CPU without it, like the object draw does. */
+static void test_rasterix_wrap_packed_draw(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_WRAP, 0U };
+    unsigned cap_index;
+
+    s_wrap_packed = 1;
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        mw_ctx *c = wrap_open(caps[cap_index]);
+        struct wrap_result r;
+
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_params(c, 1, 0x2601U, MW_GL_REPEAT, MW_GL_REPEAT);
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, "packed repeat");
+        wrap_params(c, 1, 0x2601U, MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER);
+        r = wrap_run(c);
+        if (caps[cap_index] != 0U) {
+            wrap_expect_hardware(&r, "packed mirror border");
+            assert(r.word[0] == (0x22U | WRAP_CLAMP_T | WRAP_MAG_LINEAR | WRAP_BITS_MIRROR_S |
+                                 WRAP_BITS_BORDER_T));
+        } else {
+            wrap_expect_cpu(&r, "packed mirror border without capability");
+        }
+        wrap_close(c);
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_wrap_packed_draw\n");
+}
+
+/* ---- Level clamps and LOD bias on RasterIX (CSR TEXTURE bit 1) ----
+ *
+ * The wire path again: GL texture parameters and the unit bias arrive as
+ * wire commands, and render-config register 19 is read back from the packet
+ * the driver commits.  The texture is 16x16 with levels 0 to 4, each a solid
+ * colour of its own.  A draw RasterIX refuses lands on the CPU renderer. */
+
+#define LOD_NEAREST 0x2600U
+#define LOD_NEAREST_MIPMAP_NEAREST 0x2700U
+#define LOD_ALL 0x1fU /* levels 0 to 4 */
+
+static void lod_wire_level(mw_ctx *c, uint32_t name, unsigned level)
+{
+    uint8_t texels[16 * 16 * 4];
+    unsigned size = 16U >> level, i;
+
+    for (i = 0U; i < size * size; ++i) {
+        texels[i * 4U] = (level & 1U) ? 255U : 0U;
+        texels[i * 4U + 1U] = (level & 2U) ? 255U : 0U;
+        texels[i * 4U + 2U] = (level & 4U) ? 255U : 0U;
+        texels[i * 4U + 3U] = 136U;
+    }
+    wire_image(c, name, level, 0x1908, size, size, 0x1908, texels, size * size * 4U);
+}
+
+/* The levels in `mask` (bit k is level k), in ascending order. */
+static void lod_wire_levels(mw_ctx *c, uint32_t name, unsigned mask)
+{
+    unsigned level;
+
+    for (level = 0U; level < 5U; ++level)
+        if ((mask & (1U << level)) != 0U)
+            lod_wire_level(c, name, level);
+}
+
+static void lod_wire_filters(mw_ctx *c, uint32_t name, uint32_t min_filter, uint32_t mag_filter)
+{
+    wire_param(c, name, 0x2801, min_filter);
+    wire_param(c, name, 0x2800, mag_filter);
+}
+
+static void lod_wire_bias(mw_ctx *c, uint32_t unit, float bias)
+{
+    uint8_t payload[16];
+
+    mw_put_be32(payload, MW_TEXTURE_LOD_BIAS);
+    mw_put_be32(payload + 4, 2U);
+    mw_put_be32(payload + 8, unit);
+    mw_put_bef(payload + 12, bias);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+struct lod_wire_case {
+    const char *name;
+    uint32_t min_filter, mag_filter;
+    unsigned levels;
+    uint32_t base_level, max_level;
+    float min_lod, max_lod, bias;
+    uint32_t word;    /* register 19 */
+};
+
+static void lod_expect(const struct wrap_result *r, const char *what, uint32_t texture_word,
+                       uint32_t lod_word)
+{
+    wrap_expect_hardware(r, what);
+    if (r->lods != 1U || r->lod[0] != lod_word || r->word[0] != texture_word) {
+        fprintf(stderr, "FAIL %s: texture word %08x (expected %08x), %u register 19 writes, "
+                "word %08x (expected %08x)\n", what, (unsigned)r->word[0],
+                (unsigned)texture_word, r->lods, (unsigned)r->lod[0], (unsigned)lod_word);
+        assert(0);
+    }
+}
+
+static void lod_expect_cpu(const struct wrap_result *r, const char *what, uint32_t reason)
+{
+    if (r->hardware != 0U || r->software != 1U || r->words != 0U || r->lods != 0U ||
+        r->reason != reason) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u (expected %u) texture words=%u "
+                "register 19 writes=%u\n", what, r->hardware, r->software, (unsigned)r->reason,
+                (unsigned)reason, r->words, r->lods);
+        assert(0);
+    }
+}
+
+static void test_rasterix_lod_register_words(void)
+{
+    const uint32_t nearest = LOD_NEAREST, mip = LOD_NEAREST_MIPMAP_NEAREST;
+    const struct lod_wire_case cases[] = {
+        { "default flat", nearest, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x0U },
+        { "default mip", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x0U },
+        { "base 2 flat", nearest, nearest, LOD_ALL, 2U, 1000U, -1000.0f, 1000.0f, 0.0f,
+          0x80008022U },
+        { "base 3 flat, levels 1 and 2 never defined", nearest, nearest, 0x19U, 3U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 0x80008033U },
+        { "base 1 mip", mip, nearest, LOD_ALL, 1U, 1000U, -1000.0f, 1000.0f, 0.0f, 0x80008041U },
+        { "base 2 mip, level 1 never defined", mip, nearest, 0x1dU, 2U, 1000U, -1000.0f,
+          1000.0f, 0.0f, 0x80008042U },
+        { "max level 2 mip", mip, nearest, LOD_ALL, 0U, 2U, -1000.0f, 1000.0f, 0.0f,
+          0x80008020U },
+        { "max level 2 mip, levels 3 and 4 never defined", mip, nearest, 0x07U, 0U, 2U,
+          -1000.0f, 1000.0f, 0.0f, 0x80008020U },
+        { "min lod 0.6 max lod 2.4", mip, nearest, LOD_ALL, 0U, 1000U, 0.6f, 2.4f, 0.0f,
+          0x80008021U },
+        { "min lod 1.5", mip, nearest, LOD_ALL, 0U, 1000U, 1.5f, 1000.0f, 0.0f, 0x80008042U },
+        { "max lod 1.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1.5f, 0.0f, 0x80008020U },
+        { "max lod 0.2", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 0.2f, 0.0f, 0x80008000U },
+        { "min lod above max lod", mip, nearest, LOD_ALL, 0U, 1000U, 3.0f, 1.0f, 0.0f,
+          0x80008040U },
+        { "negative lods", mip, nearest, LOD_ALL, 0U, 1000U, -2.0f, -0.7f, 0.0f, 0x80008000U },
+        { "flat ignores lod range", nearest, nearest, LOD_ALL, 0U, 1000U, 2.0f, 3.0f, 0.0f,
+          0x0U },
+        { "flat ignores bias", nearest, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 3.0f,
+          0x0U },
+        { "bias +0.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.5f, 0x8000b540U },
+        { "bias -0.25", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -0.25f,
+          0x803fd740U },
+        { "bias -1.5", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -1.5f, 0x803eb540U },
+        { "bias +0.999 carries", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.999f,
+          0x80018040U },
+        /* The CPU renderer limits the bias to the range it reports (8). */
+        { "bias +8", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 8.0f, 0x80088040U },
+        { "bias +12 limited", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 12.0f,
+          0x80088040U },
+        { "bias -12 limited", mip, nearest, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, -12.0f,
+          0x80388040U },
+        { "base 1, lod range and bias", mip, nearest, LOD_ALL, 1U, 1000U, 0.0f, 2.0f, 1.0f,
+          0x80018031U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        const struct lod_wire_case *test = &cases[index];
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+        int mipmapped = test->min_filter == mip;
+
+        lod_wire_levels(c, 1, test->levels);
+        lod_wire_filters(c, 1, test->min_filter, test->mag_filter);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, test->base_level);
+        wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, test->max_level);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, test->min_lod);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, test->max_lod);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        lod_wire_bias(c, 0U, test->bias);
+        r = wrap_run(c);
+        lod_expect(&r, test->name, 0x44U | (mipmapped ? 0x800U : 0U), test->word);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_register_words\n");
+}
+
+/* Parameter changes between draws reach the next draw, and a later change
+ * does not alter a draw that was already recorded. */
+static void test_rasterix_lod_follows_parameter_changes(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    lod_expect(&r, "default", 0x44U, 0x0U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 2", 0x44U, 0x80008022U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 3", 0x44U, 0x80008033U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 0U);
+    r = wrap_run(c);
+    lod_expect(&r, "base 0 again", 0x44U, 0x0U);
+    wrap_close(c);
+
+    /* Record a draw with base 2, then change what the next draw would use
+     * before the card is fed. */
+    c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+    minigl_raster_reset_frame_counters();
+    s_lod_word_count = 0U;
+    s_texture_word_count = 0U;
+    s_capture_texture_words = 1;
+    wrap_draw(c);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    lod_wire_bias(c, 0U, 2.0f);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+    assert(s_lod_word_count == 1U && s_lod_words[0] == 0x80008022U);
+    assert(s_texture_word_count == 1U && s_texture_words[0] == 0x44U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_lod_follows_parameter_changes\n");
+}
+
+/* A wrap that returns to GL_REPEAT in a later frame clears the mirror bit
+ * of the next texture word. */
+static void test_rasterix_wrap_returns_to_repeat(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirrored S");
+    assert(r.word[0] == 0x00010022U);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "repeat again");
+    assert(r.word[0] == 0x00000022U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_returns_to_repeat\n");
+}
+
+/* Without the capability nothing about the routing changes: register 19 is
+ * never written, a texture with LOD controls or a unit with a bias is a CPU
+ * draw for the reason it always was, and a default texture is a card draw. */
+static void test_rasterix_lod_without_capability(void)
+{
+    static const uint32_t caps[] = { 0U, RIX_DRV_TEXTURE_CAP_WRAP };
+    unsigned cap_index, variant;
+
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        for (variant = 0U; variant < 7U; ++variant) {
+            mw_ctx *c = wrap_open(caps[cap_index]);
+            struct wrap_result r;
+
+            lod_wire_levels(c, 1, LOD_ALL);
+            lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "default");
+            assert(r.lods == 0U && r.word[0] == 0x844U);
+            switch (variant) {
+            case 0: wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U); break;
+            case 1: wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 2U); break;
+            case 2: wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 1.0f); break;
+            case 3: wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, 3.0f); break;
+            case 4: lod_wire_bias(c, 0U, 1.0f); break;
+            case 5: lod_wire_bias(c, 0U, -0.5f); break;
+            default:
+                lod_wire_filters(c, 1, LOD_NEAREST, LOD_NEAREST);
+                wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+                break;
+            }
+            r = wrap_run(c);
+            lod_expect_cpu(&r, "lod without capability", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_lod_without_capability\n");
+}
+
+/* Anisotropy and cube maps stay on the CPU with the capability, alone or
+ * beside LOD controls; so does a base level that selects no image. */
+static void test_rasterix_lod_cpu_cases(void)
+{
+    static const uint8_t face[4] = { 255, 0, 0, 255 };
+    unsigned variant, face_index;
+
+    for (variant = 0U; variant < 7U; ++variant) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, variant == 6U ? 0x1cU : variant == 5U ? 0x03U : LOD_ALL);
+        lod_wire_filters(c, 1, variant == 4U || variant == 5U ? LOD_NEAREST :
+                         LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        if (variant != 6U) {
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "baseline");
+        }
+        switch (variant) {
+        case 0:
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+            break;
+        case 1:
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 4.0f);
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+            break;
+        case 2:
+            /* Base level above the max level: the CPU samples nothing. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 3U);
+            wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 1U);
+            break;
+        case 3:
+            /* A base level the texture has no image for. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 7U);
+            break;
+        case 4:
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+            break;
+        case 5:
+            /* Level 2 was never defined. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            break;
+        default:
+            /* Level 0 was never defined: the texture has no stored size. */
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 2U);
+            break;
+        }
+        r = wrap_run(c);
+        if (variant == 6U)
+            assert(r.hardware == 0U && r.software == 1U && r.lods == 0U);
+        else
+            lod_expect_cpu(&r, "cpu case", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        for (face_index = 0U; face_index < 6U; ++face_index) {
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + sizeof(face));
+
+            mw_put_be32(s_wire + 24, 1U);
+            mw_put_be32(s_wire + 28, face_index);
+            mw_put_be32(s_wire + 32, 0U);
+            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 40, 1U);
+            mw_put_be32(s_wire + 44, 1U);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, sizeof(face));
+            memcpy(s_wire + 84, face, sizeof(face));
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        r = wrap_run(c);
+        lod_expect_cpu(&r, "cube", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_cpu_cases\n");
+}
+
+/* A mipmapped texture whose chain is not resident for the levels a draw
+ * samples is a CPU draw with the texture filter reason; levels outside the
+ * base to last range may be missing. */
+static void test_rasterix_lod_incomplete_chain(void)
+{
+    static const struct {
+        const char *name;
+        unsigned levels;
+        uint32_t base_level, max_level;
+        float bias;
+        int hardware;
+    } cases[] = {
+        { "default chain, level 3 missing", 0x17U, 0U, 1000U, 0.0f, 0 },
+        { "default chain, level 3 missing, bias", 0x17U, 0U, 1000U, 1.0f, 0 },
+        { "max level 2, level 3 missing", 0x17U, 0U, 2U, 0.0f, 1 },
+        { "base 2, level 3 missing", 0x17U, 2U, 1000U, 0.0f, 0 },
+        { "base 2 max level 2, levels 3 and 4 missing", 0x07U, 2U, 2U, 0.0f, 1 },
+        { "base 3, levels 1 and 2 missing", 0x19U, 3U, 1000U, 0.0f, 1 },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, cases[index].levels);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base_level);
+        wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, cases[index].max_level);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        lod_wire_bias(c, 0U, cases[index].bias);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            wrap_expect_hardware(&r, cases[index].name);
+            assert(r.lods == 1U);
+        } else {
+            lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_incomplete_chain\n");
+}
+
+/* GL_COMBINE on unit 0 takes a base level without mipmapping, as it takes
+ * every non-mipmapped texture; with mipmapping it stays on the CPU, for a
+ * default texture and for LOD controls alike. */
+static void test_rasterix_lod_combine(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t min_filter;
+        uint32_t base_level;
+        float min_lod;
+        float bias;
+        int hardware;
+        uint32_t word;
+    } cases[] = {
+        { "default flat", LOD_NEAREST, 0U, -1000.0f, 0.0f, 1, 0x0U },
+        { "base 2 flat", LOD_NEAREST, 2U, -1000.0f, 0.0f, 1, 0x80008022U },
+        { "base 2 flat with bias", LOD_NEAREST, 2U, -1000.0f, 1.0f, 1, 0x80008022U },
+        { "bias alone, flat", LOD_NEAREST, 0U, -1000.0f, 1.0f, 1, 0x0U },
+        { "min lod alone, flat", LOD_NEAREST, 0U, 1.0f, 0.0f, 1, 0x0U },
+        { "default mip", LOD_NEAREST_MIPMAP_NEAREST, 0U, -1000.0f, 0.0f, 0, 0x0U },
+        { "base 1 mip", LOD_NEAREST_MIPMAP_NEAREST, 1U, -1000.0f, 0.0f, 0, 0x0U },
+        { "bias mip", LOD_NEAREST_MIPMAP_NEAREST, 0U, -1000.0f, 1.0f, 0, 0x0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_filters(c, 1, cases[index].min_filter, LOD_NEAREST);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base_level);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, cases[index].min_lod);
+        wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+        wrap_combine_texture(c);
+        lod_wire_bias(c, 0U, cases[index].bias);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            lod_expect(&r, cases[index].name, 0x44U, cases[index].word);
+        } else {
+            lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_combine\n");
+}
+
+/* The second pass of the lightmap path samples unit 1's texture with unit 1's
+ * bias and that texture's LOD controls; the first pass keeps unit 0's. */
+static void test_rasterix_lod_lightmap_second_pass(void)
+{
+    static const struct {
+        const char *name;
+        float bias0, bias1;
+        uint32_t base1;
+        unsigned levels1;
+        int hardware;
+        uint32_t word0, word1;
+    } cases[] = {
+        { "biases on both units", -1.0f, 0.5f, 0U, LOD_ALL, 1, 0x803f8040U, 0x8000b540U },
+        { "bias on unit 1 only", 0.0f, 0.5f, 0U, LOD_ALL, 1, 0x0U, 0x8000b540U },
+        { "bias on unit 0 only", -0.25f, 0.0f, 0U, LOD_ALL, 1, 0x803fd740U, 0x0U },
+        { "base level on unit 1", 0.0f, 0.5f, 1U, LOD_ALL, 1, 0x0U, 0x8000b541U },
+        { "base level on unit 1, chain incomplete", 0.0f, 0.5f, 1U, 0x17U, 0, 0x0U, 0x0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_levels(c, 2, cases[index].levels1);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        lod_wire_filters(c, 2, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wire_param(c, 2, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base1);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        lod_wire_bias(c, 0U, cases[index].bias0);
+        lod_wire_bias(c, 1U, cases[index].bias1);
+        wrap_state(c, MW_DEPTH_TEST, 1);
+        wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+        wrap_state(c, MW_DEPTH_MASK, 1);
+        r = wrap_run(c);
+        if (cases[index].hardware) {
+            if (r.hardware != 1U || r.software != 0U || r.words != 2U || r.lods != 2U ||
+                r.lod[0] != cases[index].word0 || r.lod[1] != cases[index].word1) {
+                fprintf(stderr, "FAIL %s: hw=%u sw=%u words=%u lods=%u %08x %08x\n",
+                        cases[index].name, r.hardware, r.software, r.words, r.lods,
+                        (unsigned)r.lod[0], (unsigned)r.lod[1]);
+                assert(0);
+            }
+        } else {
+            assert(r.hardware == 0U && r.software == 1U && r.lods == 0U);
+            assert(r.reason == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_lod_lightmap_second_pass\n");
+}
+
+/* A packed draw takes the card with a bias or LOD controls, and the CPU
+ * without the capability, like the object draw does. */
+static void test_rasterix_lod_packed_draw(void)
+{
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_LOD, 0U };
+    unsigned cap_index;
+
+    s_wrap_packed = 1;
+    for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+        mw_ctx *c = wrap_open(caps[cap_index]);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, LOD_ALL);
+        lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, "packed default");
+        lod_wire_bias(c, 0U, 1.0f);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+        r = wrap_run(c);
+        if (caps[cap_index] != 0U)
+            lod_expect(&r, "packed bias and base", 0x844U, 0x80018041U);
+        else
+            lod_expect_cpu(&r, "packed without capability", ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+        wrap_close(c);
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_lod_packed_draw\n");
+}
+
+/* ---- Texture coordinates beyond +-4 ----
+ *
+ * RasterIX setup subtracts whole tiles from coordinates beyond +-4, which
+ * only a repeating axis survives.  Every vertex of the triangle carries one
+ * coordinate, so the S/Q and T/Q of a descriptor are that coordinate itself
+ * wherever the triangle is sampled; a subtracted tile shows as a shift of the
+ * ratio.  5.25 on a mirrored axis would become 0.25 and sample the mirror
+ * image, and a border axis would sample the image instead of the border. */
+
+static int wrap_ratio_matches(unsigned index, float s, float t)
+{
+    float bound_s = 1e-4f * (fabsf(s) > 1.0f ? fabsf(s) : 1.0f);
+    float bound_t = 1e-4f * (fabsf(t) > 1.0f ? fabsf(t) : 1.0f);
+
+    return fabsf(s_descriptor_ratio[index][0] - s) <= bound_s &&
+           fabsf(s_descriptor_ratio[index][1] - t) <= bound_t;
+}
+
+static unsigned wrap_ratio_count(float s, float t)
+{
+    unsigned index, count = 0U;
+
+    for (index = 0U; index < s_descriptor_count; ++index)
+        count += (unsigned)wrap_ratio_matches(index, s, t);
+    return count;
+}
+
+static void wrap_expect_ratio(const char *what, float s, float t)
+{
+    if (s_descriptor_count == 0U || wrap_ratio_count(s, t) != s_descriptor_count) {
+        unsigned index;
+
+        fprintf(stderr, "FAIL %s: expected texture coordinate (%g, %g) in %u descriptors\n",
+                what, s, t, s_descriptor_count);
+        for (index = 0U; index < s_descriptor_count; ++index)
+            fprintf(stderr, "  descriptor %u: (%g, %g)\n", index,
+                    s_descriptor_ratio[index][0], s_descriptor_ratio[index][1]);
+        assert(0);
+    }
+}
+
+static void test_rasterix_wrap_large_coordinates(void)
+{
+    static const struct {
+        const char *name;
+        uint32_t wrap_s, wrap_t;
+        float s, t;
+    } cases[] = {
+        { "mirror both", MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT, 5.25f, -5.75f },
+        { "mirror S, repeat T", MW_GL_MIRRORED_REPEAT, MW_GL_REPEAT, 5.25f, -5.75f },
+        { "mirror S, clamp T", MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP, 6.5f, 7.25f },
+        { "border both", MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER, 5.25f, -5.75f },
+        { "repeat S, border T", MW_GL_REPEAT, MW_GL_CLAMP_TO_BORDER, -9.5f, 5.25f },
+        { "mirror S, border T", MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER, 200.25f, -6.5f },
+        { "border, far inside the range", MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT,
+          20000.5f, -20000.5f },
+    };
+    unsigned packed, index;
+
+    for (packed = 0U; packed < 2U; ++packed) {
+        s_wrap_packed = (int)packed;
+        for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+            const float st[3][2] = { { cases[index].s, cases[index].t },
+                                     { cases[index].s, cases[index].t },
+                                     { cases[index].s, cases[index].t } };
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+            struct wrap_result r;
+
+            wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_params(c, 1, 0x2600U, cases[index].wrap_s, cases[index].wrap_t);
+            s_wrap_st = st;
+            r = wrap_run(c);
+            s_wrap_st = NULL;
+            wrap_expect_hardware(&r, cases[index].name);
+            wrap_expect_ratio(cases[index].name, cases[index].s, cases[index].t);
+            wrap_close(c);
+        }
+    }
+    s_wrap_packed = 0;
+    printf("PASS: test_rasterix_wrap_large_coordinates\n");
+}
+
+/* The second pass of the lightmap path takes the lightmap's own coordinates
+ * and wraps; the diffuse pass of repeating axes keeps the tile subtraction.
+ * A coordinate on a mirrored or border axis beyond what the TMU holds stays
+ * on the CPU, and so does nothing else about a repeating axis. */
+static void test_rasterix_wrap_large_coordinates_second_pass(void)
+{
+    static const float st[3][2] = { { 5.25f, -5.75f }, { 5.25f, -5.75f }, { 5.25f, -5.75f } };
+    static const float far_st[3][2] = { { 40000.0f, 0.5f }, { 40000.0f, 0.5f },
+                                        { 40000.0f, 0.5f } };
+    static const uint32_t extended[] = { MW_GL_MIRRORED_REPEAT, MW_GL_CLAMP_TO_BORDER };
+    unsigned index;
+    mw_ctx *c;
+    struct wrap_result r;
+
+    for (index = 0U; index < 2U; ++index) {
+        c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_upload(c, 2, 0x1908, 136U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2601U, extended[index], extended[index]);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        wrap_state(c, MW_DEPTH_TEST, 1);
+        wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+        wrap_state(c, MW_DEPTH_MASK, 1);
+        s_wrap_st = st;
+        r = wrap_run(c);
+        s_wrap_st = NULL;
+        assert(r.hardware == 1U && r.software == 0U && r.words == 2U);
+        /* The repeating diffuse pass drops the tiles as it always did, the
+         * lightmap pass keeps its coordinate. */
+        assert(s_descriptor_count == 2U);
+        assert(wrap_ratio_count(0.25f, -0.75f) == 1U);
+        assert(wrap_ratio_count(5.25f, -5.75f) == 1U);
+        /* Beyond the range of a mirrored or border axis. */
+        s_wrap_st = far_st;
+        r = wrap_run(c);
+        s_wrap_st = NULL;
+        assert(r.hardware == 0U && r.software == 1U);
+        wrap_close(c);
+    }
+
+    /* One draw alone, past the range of a border axis; a repeating axis
+     * takes any coordinate. */
+    c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_REPEAT);
+    s_wrap_st = far_st;
+    r = wrap_run(c);
+    assert(r.hardware == 0U && r.software == 1U);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat far coordinate");
+    wrap_close(c);
+
+    /* Without the capability repeat keeps the tile subtraction. */
+    c = wrap_open(0U);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    s_wrap_st = st;
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat without capability");
+    wrap_expect_ratio("repeat without capability", 0.25f, -0.75f);
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_large_coordinates_second_pass\n");
+}
+
+/* ---- LOD metadata follows level definitions ---- */
+
+/* One level of a 4x4 RGBA texture, `size` texels square, solid white with
+ * the alpha given. */
+static void lod_wire_alpha_level(mw_ctx *c, uint32_t name, unsigned level, unsigned size,
+                                 uint8_t alpha)
+{
+    uint8_t texels[4 * 4 * 4];
+    unsigned i;
+
+    for (i = 0U; i < size * size; ++i) {
+        texels[i * 4U] = texels[i * 4U + 1U] = texels[i * 4U + 2U] = 255U;
+        texels[i * 4U + 3U] = alpha;
+    }
+    wire_image(c, name, level, 0x1908, size, size, 0x1908, texels, size * size * 4U);
+}
+
+/* A complete chain with a min LOD, then a level redefined at another size:
+ * the CPU treats the chain as incomplete and samples the base image, so the
+ * mipmapped draw stays on the CPU until the level has its size again. */
+static void test_rasterix_lod_level_redefinition(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, 2.0f);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    lod_expect(&r, "complete chain", 0x844U, 0x80008042U);
+    lod_wire_alpha_level(c, 1, 2, 1U, 136U);
+    r = wrap_run(c);
+    lod_expect_cpu(&r, "level 2 redefined as 1x1", ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    /* Level 2 of a 16x16 chain is 4x4 again. */
+    lod_wire_level(c, 1, 2);
+    r = wrap_run(c);
+    lod_expect(&r, "level 2 back at 4x4", 0x844U, 0x80008042U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_lod_level_redefinition\n");
+}
+
+/* The same redefinition with default LOD controls and a mirrored wrap: the
+ * CPU renderer samples only the base image of the incomplete chain, so the
+ * mipmapped mirrored draw stays on the CPU until level 2 has its size again. */
+static void test_rasterix_wrap_incomplete_chain(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    struct wrap_result r;
+
+    lod_wire_levels(c, 1, LOD_ALL);
+    lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_MIRRORED_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "complete mirrored chain");
+    lod_wire_alpha_level(c, 1, 2, 1U, 136U);
+    r = wrap_run(c);
+    lod_expect_cpu(&r, "mirrored, level 2 redefined as 1x1", ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    lod_wire_level(c, 1, 2);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "mirrored, level 2 back at 4x4");
+    wrap_close(c);
+    printf("PASS: test_rasterix_wrap_incomplete_chain\n");
+}
+
+/* An opaque level 0 stores the chain as RGB565.  The LOD clamps can select a
+ * deeper level with alpha, which RGB565 would drop, so only a draw whose
+ * selected levels are all opaque runs on RasterIX. */
+static void test_rasterix_lod_alpha_loss_in_selected_level(void)
+{
+    static const struct {
+        const char *name;
+        float min_lod, max_lod;
+        int hardware;
+    } cases[] = {
+        { "level 2 selected", 1.0f, 1.0f, 0 },
+        { "levels 1 to 2 selected", -1000.0f, 1000.0f, 0 },
+        { "level 1 selected", 0.0f, 0.0f, 1 },
+    };
+    unsigned index, test_alpha;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        for (test_alpha = 0U; test_alpha < 2U; ++test_alpha) {
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+            struct wrap_result r;
+
+            lod_wire_alpha_level(c, 1, 0, 4U, 255U);
+            lod_wire_alpha_level(c, 1, 1, 2U, 255U);
+            lod_wire_alpha_level(c, 1, 2, 1U, 0U);
+            lod_wire_filters(c, 1, LOD_NEAREST_MIPMAP_NEAREST, LOD_NEAREST);
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, cases[index].min_lod);
+            wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, cases[index].max_lod);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            if (test_alpha)
+                wrap_alpha_test(c);
+            r = wrap_run(c);
+            if (cases[index].hardware)
+                wrap_expect_hardware(&r, cases[index].name);
+            else
+                lod_expect_cpu(&r, cases[index].name, ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_lod_alpha_loss_in_selected_level\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -2185,6 +3659,27 @@ int main(void)
     test_context_texture_restore();
     test_rasterix_large_texture_coords();
     test_sub_image_mips_incremental_vs_full();
+    test_rasterix_wrap_texture_word();
+    test_rasterix_wrap_mixed_axes();
+    test_rasterix_border_class_and_format();
+    test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
+    test_rasterix_wrap_resampled_base_stays_on_cpu();
+    test_rasterix_wrap_lightmap_second_pass();
+    test_rasterix_wrap_packed_draw();
+    test_rasterix_lod_register_words();
+    test_rasterix_lod_follows_parameter_changes();
+    test_rasterix_wrap_returns_to_repeat();
+    test_rasterix_lod_without_capability();
+    test_rasterix_lod_cpu_cases();
+    test_rasterix_lod_incomplete_chain();
+    test_rasterix_lod_combine();
+    test_rasterix_lod_lightmap_second_pass();
+    test_rasterix_lod_packed_draw();
+    test_rasterix_wrap_large_coordinates();
+    test_rasterix_wrap_large_coordinates_second_pass();
+    test_rasterix_lod_level_redefinition();
+    test_rasterix_wrap_incomplete_chain();
+    test_rasterix_lod_alpha_loss_in_selected_level();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

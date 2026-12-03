@@ -677,7 +677,11 @@ defined, renders untextured. It never samples level 0 instead, and the draw
 stays on the CPU. The default texture (name 0) is sampled like any other.
 
 The [MiniGL module documentation](minigl-module.md#gl-13-texturing) lists
-which `GL_COMBINE` draws RasterIX can run in one pass.
+which `GL_COMBINE` draws RasterIX can run in one pass, which draws whose only
+extended sampler state is a mirrored repeat or clamp to border wrap RasterIX
+runs when its image reports the WRAP texture capability, and which base
+level, max level, LOD limit and LOD bias draws it runs when its image reports
+the LOD texture capability.
 
 ### 5.4 Latest-Frame Readback (`BRIDGE_READBACK` / Op 3)
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`

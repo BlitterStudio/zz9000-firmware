@@ -3570,6 +3570,766 @@ static void test_stencil_attachment_stream_and_fences(void)
     assert(model.quarantined_mask == 0U);
 }
 
+/* Mirrored repeat and clamp to border need the TEXTURE capability (CSR 0x58
+ * WRAP).  Without it the backend refuses them whatever the texture is;
+ * with it the texture register carries the mirror and border bits, and a
+ * border draw is accepted only where the border tap (raw texel 0: opaque
+ * black from RGB565, transparent black from RGBA4444) gives the colour the
+ * CPU renderer gives. */
+#define WRAP_MIRRORED 0x8370U
+#define WRAP_BORDER 0x812dU
+#define WRAP_CLAMP 0x2900U
+#define WRAP_EDGE 0x812fU
+#define WRAP_CLAMP_S (1U << 8)
+#define WRAP_CLAMP_T (1U << 9)
+#define WRAP_MIRROR_S (1U << 16)
+#define WRAP_MIRROR_T (1U << 17)
+#define WRAP_BORDER_S (1U << 18)
+#define WRAP_BORDER_T (1U << 19)
+#define WRAP_FORMAT_565 ((uint32_t)RIX_TEXTURE_RGB565 << 12)
+
+static unsigned texture_register_words(const struct model *model, uint32_t *words,
+                                       unsigned limit)
+{
+    unsigned buffer, count = 0U;
+    size_t word;
+
+    for (buffer = 0U; buffer < MINIGL_RIX_COMMAND_BUFFERS; ++buffer) {
+        const uint32_t *command = (const uint32_t *)model->command[buffer];
+
+        for (word = 0U; word + 1U < COMMAND_WORDS; ++word)
+            if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) && count < limit)
+                words[count++] = command[word + 1U];
+    }
+    return count;
+}
+
+struct wrap_backend_case {
+    const char *name;
+    uint32_t cap;
+    uint16_t format;      /* upload format word: INTERNAL_RGB and class */
+    uint32_t texel;
+    uint16_t width, height;
+    uint16_t wrap_s, wrap_t;
+    uint16_t env;
+    uint32_t flags;       /* enabled flags beside TEXTURE_2D_0 */
+    int sampler13;        /* the rasterizer flagged an LOD or cube sampler */
+    int accepted;
+    uint32_t word;        /* texture register word when accepted */
+};
+
+static void run_wrap_backend_case(const struct wrap_backend_case *test)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    static uint32_t texels[16U * 16U];
+    uint32_t words[4];
+    unsigned count, i;
+    int drawn;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = test->cap;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    assert(minigl_rix_backend_available(&backend));
+    assert(minigl_rix_backend_wrap_capable(&backend) == ((test->cap & 1U) != 0U));
+    for (i = 0U; i < (unsigned)test->width * test->height; ++i)
+        texels[i] = test->texel;
+    assert(minigl_rix_backend_upload_texture(&backend, 3U, 0U, texels, test->width,
+                                              test->height, test->format));
+    minigl_rix_backend_tex_params(&backend, 3U, GL_NEAREST, GL_NEAREST,
+                                  test->wrap_s, test->wrap_t);
+    if (test->sampler13)
+        minigl_rix_backend_tex_gl13(&backend, 3U, 1,
+                                    (uint8_t)((test->format >> MINIGL_RIX_TEXTURE_CLASS_SHIFT) & 7U));
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | test->flags;
+    state.tex_env_mode[0] = test->env;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) ==
+           (test->accepted ? ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_GL13_TEXTURE));
+    drawn = minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U) &&
+            minigl_rix_backend_add_triangle(&backend, &a, &b, &c) &&
+            minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U);
+    if (!drawn) {
+        minigl_rix_backend_abort_draw(&backend);
+        assert(!test->accepted);
+        assert(minigl_rix_backend_drain(&backend));
+        assert(texture_register_words(&model, words, 4U) == 0U);
+        return;
+    }
+    assert(test->accepted);
+    assert(minigl_rix_backend_drain(&backend));
+    count = texture_register_words(&model, words, 4U);
+    assert(count == 1U);
+    if (words[0] != test->word)
+        fprintf(stderr, "%s: texture word %08x, expected %08x\n", test->name,
+                (unsigned)words[0], (unsigned)test->word);
+    assert(words[0] == test->word);
+}
+
+static void test_texture_wrap_capability_and_border_exactness(void)
+{
+    const uint32_t wrap = RIX_DRV_TEXTURE_CAP_WRAP;
+    const uint16_t rgb = ZZ9K_MGL_TEX_INTERNAL_RGB |
+                         (uint16_t)(ZZ9K_MGL_TEXCLASS_RGB << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint16_t luminance = (uint16_t)(ZZ9K_MGL_TEXCLASS_LUMINANCE << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint16_t alpha = (uint16_t)(ZZ9K_MGL_TEXCLASS_ALPHA << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    const uint32_t translucent = 0x336699aaU;
+    const uint32_t opaque = 0x336699ffU;
+    const uint32_t blend = ZZ9K_MGL_STATE_BLEND;
+    const uint32_t clamp_both = WRAP_CLAMP_S | WRAP_CLAMP_T;
+    const uint32_t size = 2U | (2U << 4);
+    const struct wrap_backend_case cases[] = {
+        /* Without the capability every extended wrap stays on the CPU. */
+        { "mirror without capability", 0U, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        { "border without capability", 0U, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        { "mixed without capability", 0U, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 0, 0U },
+        /* Legacy wraps are unchanged either way, and set no new bits. */
+        { "repeat", 0U, 0, translucent, 4, 4, GL_REPEAT, GL_REPEAT, GL_REPLACE, 0U, 0, 1, size },
+        { "clamp", wrap, 0, translucent, 4, 4, WRAP_CLAMP, WRAP_EDGE, GL_REPLACE, 0U, 0, 1,
+          size | clamp_both },
+        /* With it: the contract's bits, exactly. */
+        { "mirror S", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_MIRROR_S },
+        { "mirror T", wrap, 0, translucent, 4, 4, GL_REPEAT, WRAP_MIRRORED, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_MIRROR_T },
+        { "mirror both", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_MIRRORED, GL_REPLACE, 0U,
+          0, 1, size | WRAP_MIRROR_S | WRAP_MIRROR_T },
+        { "border S", wrap, 0, translucent, 4, 4, WRAP_BORDER, GL_REPEAT, GL_REPLACE, 0U, 0, 1,
+          size | WRAP_CLAMP_S | WRAP_BORDER_S },
+        { "border both", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE, 0U,
+          0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "mirror S border T", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, WRAP_BORDER,
+          GL_REPLACE, 0U, 0, 1, size | WRAP_MIRROR_S | WRAP_CLAMP_T | WRAP_BORDER_T },
+        { "border S mirror T", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_MIRRORED,
+          GL_REPLACE, 0U, 0, 1, size | WRAP_CLAMP_S | WRAP_BORDER_S | WRAP_MIRROR_T },
+        { "border with clamp T", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_CLAMP,
+          GL_REPLACE, 0U, 0, 1, size | clamp_both | WRAP_BORDER_S },
+        /* RGBA4444 storage: border (0,0,0,0) is the CPU's sample in every
+         * classic environment, with or without blending. */
+        { "4444 modulate blend", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, blend, 0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "4444 decal", wrap, 0, translucent, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_DECAL, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        { "alpha class 4444 modulate blend", wrap, alpha, translucent, 4, 4, WRAP_BORDER,
+          WRAP_BORDER, GL_MODULATE, blend, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
+        /* RGB565 storage reads (0,0,0,1): fine until alpha is observed, and
+         * GL_REPLACE of an RGB texture is no exception: the CPU keeps the
+         * fragment alpha, the mapping takes the texture's. */
+        { "rgb replace blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE,
+          blend, 0, 0, 0U },
+        { "rgb replace alpha test", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, ZZ9K_MGL_STATE_ALPHA_TEST, 0, 0, 0U },
+        { "rgb replace", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "rgb modulate", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE, 0U, 0,
+          1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "rgb modulate blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_MODULATE,
+          blend, 0, 0, 0U },
+        { "rgb modulate alpha test", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, ZZ9K_MGL_STATE_ALPHA_TEST, 0, 0, 0U },
+        { "rgb decal", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_DECAL, 0U, 0, 0, 0U },
+        { "luminance replace blend", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_REPLACE, blend, 0, 0, 0U },
+        { "luminance modulate", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, 0U, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
+        { "opaque rgba modulate blend", wrap, 0, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
+          GL_MODULATE, blend, 0, 0, 0U },
+        { "opaque alpha class replace blend", wrap, alpha, opaque, 4, 4, WRAP_BORDER,
+          WRAP_BORDER, GL_REPLACE, blend, 0, 0, 0U },
+        /* Mirror reads no border: opaque storage is no obstacle. */
+        { "rgb mirror modulate blend", wrap, rgb, opaque, 4, 4, WRAP_MIRRORED, WRAP_MIRRORED,
+          GL_MODULATE, blend, 0, 1,
+          size | WRAP_MIRROR_S | WRAP_MIRROR_T | WRAP_FORMAT_565 },
+        /* A resampled base image and an LOD or cube sampler stay on the CPU. */
+        { "resampled mirror", wrap, 0, translucent, 3, 5, WRAP_MIRRORED, GL_REPEAT, GL_REPLACE,
+          0U, 0, 0, 0U },
+        { "resampled border", wrap, 0, translucent, 3, 5, GL_REPEAT, WRAP_BORDER, GL_REPLACE,
+          0U, 0, 0, 0U },
+        { "resampled repeat", wrap, 0, translucent, 3, 5, GL_REPEAT, GL_REPEAT, GL_REPLACE,
+          0U, 0, 1, 2U | (3U << 4) },
+        { "lod sampler with mirror", wrap, 0, translucent, 4, 4, WRAP_MIRRORED, GL_REPEAT,
+          GL_REPLACE, 0U, 1, 0, 0U },
+        { "lod sampler with repeat", wrap, 0, translucent, 4, 4, GL_REPEAT, GL_REPEAT,
+          GL_REPLACE, 0U, 1, 0, 0U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        run_wrap_backend_case(&cases[index]);
+    }
+}
+
+/* ---- TMU0 LOD register: render-config register 19, CSR TEXTURE bit 1 ----
+ *
+ * With the capability every TMU0 texture state is followed by register 19:
+ * enable clear for a default sampler, otherwise absolute levels and the bias.
+ * Without it register 19 is never written and a texture with LOD controls
+ * stays on the CPU.  The rasterizer states what the CPU renderer would sample
+ * (MiniGLRixTextureLod); the backend turns it into the register. */
+struct lod_stream {
+    unsigned texture_states;
+    unsigned lod_writes;
+    unsigned lod_follows_texture;
+    uint32_t lod_word[8];
+};
+
+/* Steps the command buffers by operation, as the hardware parser does, so
+ * descriptor data is never read as a command.  Every word that is not part
+ * of a register 19 write is handed to `keep` when it is not NULL, without
+ * the zero words after a buffer's last command. */
+static void scan_lod_stream(const struct model *model, struct lod_stream *scan,
+                            uint32_t *keep, size_t *kept)
+{
+    unsigned buffer;
+    size_t word, count = 0U, buffer_start;
+
+    memset(scan, 0, sizeof(*scan));
+    for (buffer = 0U; buffer < MINIGL_RIX_COMMAND_BUFFERS; ++buffer) {
+        const uint32_t *command = (const uint32_t *)model->command[buffer];
+
+        buffer_start = count;
+        for (word = 0U; word < COMMAND_WORDS;) {
+            uint32_t op = command[word] & 0xf0000000U;
+            size_t step = op == RIX_OP_RENDER_CONFIG ? 2U :
+                          op == RIX_OP_TRIANGLE_STREAM ? 1U + (command[word] & 0x3ffU) / 4U :
+                          op == RIX_OP_FOG_LUT_STREAM ? 65U :
+                          op == RIX_OP_TEXTURE_STREAM ? 1U + (command[word] & 0x7ffffU) : 1U;
+
+            if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE)) {
+                ++scan->texture_states;
+                if (word + 2U < COMMAND_WORDS &&
+                    command[word + 2U] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE_LOD))
+                    ++scan->lod_follows_texture;
+            }
+            if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE_LOD)) {
+                if (scan->lod_writes < sizeof(scan->lod_word) / sizeof(scan->lod_word[0]))
+                    scan->lod_word[scan->lod_writes] = command[word + 1U];
+                ++scan->lod_writes;
+            } else if (keep != NULL) {
+                size_t i;
+
+                for (i = 0U; i < step && word + i < COMMAND_WORDS; ++i)
+                    keep[count++] = command[word + i];
+            }
+            word += step;
+        }
+        while (keep != NULL && count > buffer_start && keep[count - 1U] == 0U)
+            --count;
+    }
+    if (kept != NULL)
+        *kept = count;
+}
+
+#define LOD_CAP RIX_DRV_TEXTURE_CAP_LOD
+#define LOD_FLAT GL_NEAREST, GL_NEAREST
+#define LOD_MIP GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
+#define LOD_ALL_LEVELS 0x7eU
+/* min LOD, max LOD, base level, last level, complete, controlled */
+#define LOD_DEFAULT { -1000.0f, 1000.0f, 0U, 6U, 1U, 0U }
+
+struct lod_backend_case {
+    const char *name;
+    uint32_t cap;
+    uint16_t min_filter, mag_filter;
+    unsigned levels;          /* levels above 0 that are uploaded, one bit each */
+    MiniGLRixTextureLod lod;
+    float bias;
+    uint32_t gl13_flags;
+    int sampler13;            /* anisotropy or cube map */
+    int odd_level;            /* level defined at a size that is stored resampled */
+    int opaque_base;          /* level 0 opaque, the others translucent */
+    uint32_t reason;          /* minigl_rix_backend_eval_fallback */
+    uint32_t word;            /* register 19 of an accepted draw */
+};
+
+static void lod_upload_chain(MiniGLRixBackend *backend, uint32_t id, unsigned levels,
+                             int odd_level, int opaque_base)
+{
+    static uint32_t texels[64U * 64U];
+    unsigned level, index;
+
+    for (level = 0U; level < 7U; ++level) {
+        unsigned size = 64U >> level;
+        uint32_t texel = (level == 0U && opaque_base) ? 0x204060ffU : 0x204060aaU;
+
+        if (level != 0U && (levels & (1U << level)) == 0U)
+            continue;
+        if ((int)level == odd_level)
+            size -= 1U;
+        for (index = 0U; index < size * size; ++index)
+            texels[index] = texel + (level << 8);
+        assert(minigl_rix_backend_upload_texture(backend, id, (uint16_t)level, texels,
+                                                  (uint16_t)size, (uint16_t)size, 0U));
+    }
+}
+
+static void run_lod_backend_case(const struct lod_backend_case *test)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    struct lod_stream scan;
+    uint32_t reason;
+    int drawn;
+
+    init_backend(&backend, &model, 64U);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = test->cap;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    assert(minigl_rix_backend_available(&backend));
+    assert(minigl_rix_backend_lod_capable(&backend) == ((test->cap & LOD_CAP) != 0U));
+    lod_upload_chain(&backend, 3U, test->levels, test->odd_level, test->opaque_base);
+    minigl_rix_backend_tex_params(&backend, 3U, test->min_filter, test->mag_filter,
+                                  GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_gl13(&backend, 3U, test->sampler13, 0U);
+    minigl_rix_backend_tex_lod(&backend, 3U, &test->lod);
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = GL_REPLACE;
+    state.lod_bias[0] = test->bias;
+    state.gl13_flags = test->gl13_flags;
+    minigl_rix_backend_set_state(&backend, &state);
+    reason = minigl_rix_backend_eval_fallback(&backend);
+    if (reason != test->reason)
+        fprintf(stderr, "%s: fallback %u, expected %u\n", test->name, (unsigned)reason,
+                (unsigned)test->reason);
+    assert(reason == test->reason);
+    drawn = minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U) &&
+            minigl_rix_backend_add_triangle(&backend, &a, &b, &c) &&
+            minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U);
+    if (!drawn)
+        minigl_rix_backend_abort_draw(&backend);
+    assert(drawn == (test->reason == ZZ9K_MGL_FALLBACK_NONE));
+    assert(minigl_rix_backend_drain(&backend));
+    scan_lod_stream(&model, &scan, NULL, NULL);
+    if (!drawn) {
+        assert(scan.lod_writes == 0U);
+        return;
+    }
+    assert(scan.texture_states == 1U);
+    if ((test->cap & LOD_CAP) == 0U) {
+        assert(scan.lod_writes == 0U);
+        return;
+    }
+    assert(scan.lod_writes == 1U && scan.lod_follows_texture == 1U);
+    if (scan.lod_word[0] != test->word)
+        fprintf(stderr, "%s: register 19 %08x, expected %08x\n", test->name,
+                (unsigned)scan.lod_word[0], (unsigned)test->word);
+    assert(scan.lod_word[0] == test->word);
+}
+
+static void test_lod_register_words(void)
+{
+    const uint32_t both = LOD_CAP | RIX_DRV_TEXTURE_CAP_WRAP;
+    const uint32_t none = ZZ9K_MGL_FALLBACK_NONE;
+    const uint32_t filter = ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    const uint32_t gl13 = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    const struct lod_backend_case cases[] = {
+        /* Default sampler state: the register is written with enable clear. */
+        { .name = "default flat", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .reason = none, .word = 0x00000000U },
+        { .name = "default mip", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .reason = none, .word = 0x00000000U },
+        { .name = "default mip with both capabilities", .cap = both, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = none, .word = 0x00000000U },
+        { .name = "default mip missing level", .cap = LOD_CAP, LOD_MIP, .levels = 0x3eU,
+          .lod = LOD_DEFAULT, .reason = filter },
+        /* The base level of a non-mipmapped texture is the minimum level and
+         * the maximum level. */
+        { .name = "base 2 flat", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = none, .word = 0x80008022U },
+        { .name = "base 2 flat, only that level", .cap = LOD_CAP, LOD_FLAT, .levels = 0x04U,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = none, .word = 0x80008022U },
+        { .name = "base 6 flat", .cap = LOD_CAP, LOD_FLAT, .levels = 0x40U,
+          .lod = { -1000.0f, 1000.0f, 6U, 6U, 1U, 1U }, .reason = none, .word = 0x80008066U },
+        { .name = "base 2 flat, level missing", .cap = LOD_CAP, LOD_FLAT, .levels = 0x02U,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = filter },
+        { .name = "base 7 flat, no such level", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 7U, 7U, 1U, 1U }, .reason = filter },
+        { .name = "flat ignores bias", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 2.0f, .reason = none, .word = 0x00000000U },
+        { .name = "flat ignores LOD range", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = { 2.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x00000000U },
+        { .name = "base 2 flat keeps unit bias out of the word", .cap = LOD_CAP, LOD_FLAT,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .bias = -3.0f,
+          .reason = none, .word = 0x80008022U },
+        /* Mipmapped: the chain from the base level to the last level, and
+         * only those levels have to be resident besides level 0. */
+        { .name = "base 1 last 5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 1U, 5U, 1U, 1U }, .reason = none, .word = 0x80008051U },
+        { .name = "max level 3", .cap = LOD_CAP, LOD_MIP, .levels = 0x0eU,
+          .lod = { -1000.0f, 1000.0f, 0U, 3U, 1U, 1U }, .reason = none, .word = 0x80008030U },
+        { .name = "max level 3, level 3 missing", .cap = LOD_CAP, LOD_MIP, .levels = 0x06U,
+          .lod = { -1000.0f, 1000.0f, 0U, 3U, 1U, 1U }, .reason = filter },
+        { .name = "base 2 without level 1", .cap = LOD_CAP, LOD_MIP, .levels = 0x7cU,
+          .lod = { -1000.0f, 1000.0f, 2U, 6U, 1U, 1U }, .reason = none, .word = 0x80008062U },
+        { .name = "base 2 without level 4", .cap = LOD_CAP, LOD_MIP, .levels = 0x6cU,
+          .lod = { -1000.0f, 1000.0f, 2U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "chain incomplete for the CPU", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 1000.0f, 0U, 0U, 0U, 1U },
+          .reason = filter },
+        { .name = "default chain incomplete for the CPU with bias", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 1000.0f, 0U, 0U, 0U, 0U }, .bias = 1.0f,
+          .reason = filter },
+        /* Min and max LOD round half up and clamp to the chain. */
+        { .name = "lod 1.4 .. 3.6", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 1.4f, 3.6f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008041U },
+        { .name = "lod 1.49 .. 2.49", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 1.49f, 2.49f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008021U },
+        { .name = "min lod 1.5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 1.5f, 1000.0f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008062U },
+        { .name = "max lod 2.5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 2.5f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008030U },
+        { .name = "negative lods", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { -3.0f, -1.0f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008000U },
+        { .name = "lods around zero", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { -0.5f, 0.49f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008000U },
+        { .name = "min lod above max lod", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 5.0f, 2.0f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008060U },
+        { .name = "min lod above max lod with base 1", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = { 5.0f, 2.0f, 1U, 5U, 1U, 1U }, .reason = none,
+          .word = 0x80008051U },
+        { .name = "lod range from base 2", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 1.0f, 2.0f, 2U, 6U, 1U, 1U }, .reason = none, .word = 0x80008043U },
+        { .name = "lod range past the chain end", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = { 0.0f, 100.0f, 5U, 6U, 1U, 1U }, .reason = none,
+          .word = 0x80008065U },
+        /* Bias: 2^b = 2^e * m / 128 with m in 128..255. */
+        { .name = "bias +1", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 1.0f, .reason = none, .word = 0x80018060U },
+        { .name = "bias -1", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = -1.0f, .reason = none, .word = 0x803f8060U },
+        { .name = "bias +0.5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 0.5f, .reason = none, .word = 0x8000b560U },
+        { .name = "bias +0.25", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 0.25f, .reason = none, .word = 0x80009860U },
+        { .name = "bias +0.75", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 0.75f, .reason = none, .word = 0x8000d760U },
+        { .name = "bias -0.25", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = -0.25f, .reason = none, .word = 0x803fd760U },
+        { .name = "bias -0.5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = -0.5f, .reason = none, .word = 0x803fb560U },
+        { .name = "bias +2.75", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 2.75f, .reason = none, .word = 0x8002d760U },
+        { .name = "bias -2.5", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = -2.5f, .reason = none, .word = 0x803db560U },
+        /* 2^0.999 * 128 rounds to 256: the mantissa carries into the exponent. */
+        { .name = "bias +0.999 carries", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 0.999f, .reason = none, .word = 0x80018060U },
+        { .name = "bias -0.001 carries to zero", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .bias = -0.001f, .reason = none,
+          .word = 0x80008060U },
+        { .name = "bias +8", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 8.0f, .reason = none, .word = 0x80088060U },
+        { .name = "bias -8", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = -8.0f, .reason = none, .word = 0x80388060U },
+        { .name = "bias with base and range", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = { 0.0f, 3.0f, 1U, 5U, 1U, 1U }, .bias = 1.0f,
+          .reason = none, .word = 0x80018041U },
+        /* The flag that kept a bias on the CPU is the card's business now. */
+        { .name = "bias flag with capability", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .bias = 1.0f,
+          .gl13_flags = ZZ9K_MGL_GL13_LOD_BIAS, .reason = none, .word = 0x80018060U },
+        { .name = "bias flag without capability", .cap = 0U, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 1.0f, .gl13_flags = ZZ9K_MGL_GL13_LOD_BIAS,
+          .reason = gl13 },
+        { .name = "bias flag with the wrap capability only", .cap = RIX_DRV_TEXTURE_CAP_WRAP,
+          LOD_MIP, .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .bias = 1.0f,
+          .gl13_flags = ZZ9K_MGL_GL13_LOD_BIAS, .reason = gl13 },
+        /* Without the capability: the same CPU routing and reasons as ever,
+         * and no register 19. */
+        { .name = "no capability default mip", .cap = 0U, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .reason = none },
+        { .name = "no capability base 2", .cap = 0U, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = gl13 },
+        { .name = "no capability max level", .cap = 0U, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 0U, 3U, 1U, 1U }, .reason = gl13 },
+        { .name = "no capability min lod", .cap = 0U, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = { 1.0f, 1000.0f, 0U, 6U, 1U, 1U }, .reason = gl13 },
+        { .name = "wrap capability only keeps lod on the CPU", .cap = RIX_DRV_TEXTURE_CAP_WRAP,
+          LOD_MIP, .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 3.0f, 0U, 6U, 1U, 1U },
+          .reason = gl13 },
+        /* Anisotropy and cube maps never reach the register. */
+        { .name = "anisotropy or cube", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .sampler13 = 1, .reason = gl13 },
+        { .name = "anisotropy with base 2", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .sampler13 = 1, .reason = gl13 },
+        /* A base level needs its stored image to be the one the application
+         * defined, and an RGB565 image must not have dropped its alpha. */
+        { .name = "base 2 resampled", .cap = LOD_CAP, LOD_FLAT, .levels = LOD_ALL_LEVELS,
+          .odd_level = 2, .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = filter },
+        { .name = "base 3 beside a resampled level 2", .cap = LOD_CAP, LOD_FLAT,
+          .levels = LOD_ALL_LEVELS, .odd_level = 2,
+          .lod = { -1000.0f, 1000.0f, 3U, 3U, 1U, 1U }, .reason = none, .word = 0x80008033U },
+        { .name = "resampled level 2 inside a default chain", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .odd_level = 2, .lod = LOD_DEFAULT, .reason = none,
+          .word = 0x00000000U },
+        { .name = "base 2 of an opaque 565 image with translucent levels", .cap = LOD_CAP,
+          LOD_FLAT, .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U }, .reason = filter },
+        /* The clamps can select a translucent level of an opaque 565 image:
+         * every level from the lowest to the highest selected is checked. */
+        { .name = "opaque 565 image, translucent levels selected", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { -1000.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "opaque 565 image, min LOD 1", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { 1.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "opaque 565 image, level 0 only", .cap = LOD_CAP, LOD_MIP,
+          .levels = LOD_ALL_LEVELS, .opaque_base = 1,
+          .lod = { -1000.0f, 0.2f, 0U, 6U, 1U, 1U }, .reason = none, .word = 0x80008000U },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index)
+        run_lod_backend_case(&cases[index]);
+}
+
+/* With the capability a default sampler writes register 19 with every
+ * texture state, clear and untextured states included, and nothing else
+ * differs from the stream of an image without the capability. */
+static void run_default_stream(uint32_t cap, struct lod_stream *scan, uint32_t *kept_words,
+                               size_t *kept)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    static uint32_t texels[16];
+    unsigned i;
+
+    init_backend(&backend, &model, 64U);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = cap;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    for (i = 0U; i < 16U; ++i)
+        texels[i] = 0x204060aaU;
+    assert(minigl_rix_backend_upload_texture(&backend, 3U, 0U, texels, 4U, 4U, 0U));
+    minigl_rix_backend_tex_params(&backend, 3U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    /* Untextured, textured, then a clear. */
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = GL_REPLACE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, 0x03000000U, 0x03100000U,
+                                    GL_COLOR_BUFFER_BIT, 0x102030ffU, 0U));
+    assert(minigl_rix_backend_drain(&backend));
+    scan_lod_stream(&model, scan, kept_words, kept);
+}
+
+static void test_lod_default_sampler_stream(void)
+{
+    static uint32_t with_cap[MINIGL_RIX_COMMAND_BUFFERS * COMMAND_WORDS];
+    static uint32_t without_cap[MINIGL_RIX_COMMAND_BUFFERS * COMMAND_WORDS];
+    struct lod_stream with_scan, without_scan;
+    size_t with_count, without_count, index;
+
+    run_default_stream(LOD_CAP, &with_scan, with_cap, &with_count);
+    run_default_stream(0U, &without_scan, without_cap, &without_count);
+    assert(without_scan.texture_states == 3U && without_scan.lod_writes == 0U);
+    assert(with_scan.texture_states == 3U);
+    assert(with_scan.lod_writes == 3U && with_scan.lod_follows_texture == 3U);
+    for (index = 0U; index < 3U; ++index)
+        assert(with_scan.lod_word[index] == 0U);
+    /* Dropping the register 19 writes leaves the stream of the older image. */
+    assert(with_count == without_count);
+    for (index = 0U; index < with_count; ++index)
+        assert(with_cap[index] == without_cap[index]);
+}
+
+/* The second pass of the lightmap path samples texture 1 with unit 1's bias:
+ * each pass gets its own register 19 word. */
+static void test_lod_lightmap_passes_use_their_unit(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    const MiniGLRixTextureLod chain = LOD_DEFAULT;
+    const MiniGLRixTextureLod unit1_lod = { -1000.0f, 2.0f, 0U, 6U, 1U, 1U };
+    struct lod_stream scan;
+
+    init_backend(&backend, &model, 64U);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = LOD_CAP;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    lod_upload_chain(&backend, 1U, LOD_ALL_LEVELS, 0, 0);
+    lod_upload_chain(&backend, 2U, LOD_ALL_LEVELS, 0, 0);
+    minigl_rix_backend_tex_params(&backend, 1U, LOD_MIP, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_params(&backend, 2U, LOD_MIP, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_lod(&backend, 1U, &chain);
+    minigl_rix_backend_tex_lod(&backend, 2U, &unit1_lod);
+    minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    minigl_rix_backend_bind_texture(&backend, 1U, 2U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                          ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
+    state.depth_func = ZZ9K_MGL_WIRE_LEQUAL;
+    state.tex_env_mode[0] = GL_REPLACE;
+    state.tex_env_mode[1] = GL_MODULATE;
+    state.lod_bias[0] = -1.0f;
+    state.lod_bias[1] = 0.5f;
+    state.gl13_flags = ZZ9K_MGL_GL13_LOD_BIAS;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    a.s1 = 0.0f; a.t1 = 0.0f;
+    b.s1 = 1.0f; b.t1 = 0.0f;
+    c.s1 = 0.0f; c.t1 = 1.0f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.ops[0].two_pass);
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    scan_lod_stream(&model, &scan, NULL, NULL);
+    assert(scan.texture_states == 2U && scan.lod_writes == 2U &&
+           scan.lod_follows_texture == 2U);
+    assert(scan.lod_word[0] == 0x803f8060U);   /* texture 0, bias -1 */
+    assert(scan.lod_word[1] == 0x8000b520U);   /* texture 1, bias 0.5, max LOD 2 */
+
+    /* A unit-1 chain that is not resident keeps the second pass on the CPU. */
+    minigl_rix_backend_delete_texture(&backend, 2U);
+    lod_upload_chain(&backend, 2U, 0x1eU, 0, 0);
+    minigl_rix_backend_tex_params(&backend, 2U, LOD_MIP, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_lod(&backend, 2U, &unit1_lod);
+    minigl_rix_backend_bind_texture(&backend, 1U, 2U);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+}
+
+/* A recorded draw keeps the sampler state it was judged by: a later change
+ * of the texture's parameters, LOD controls or the unit bias does not
+ * alter the register word its op writes. */
+static void test_lod_recorded_op_keeps_its_sampler(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U };
+    const MiniGLRixTextureLod fresh = LOD_DEFAULT;
+    struct lod_stream scan;
+
+    init_backend(&backend, &model, 64U);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = LOD_CAP;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    lod_upload_chain(&backend, 3U, LOD_ALL_LEVELS, 0, 0);
+    minigl_rix_backend_tex_params(&backend, 3U, LOD_FLAT, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_lod(&backend, 3U, &base2);
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = GL_REPLACE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    /* Everything the next draw of this texture might change. */
+    minigl_rix_backend_tex_params(&backend, 3U, LOD_MIP, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_lod(&backend, 3U, &fresh);
+    state.lod_bias[0] = 4.0f;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_drain(&backend));
+    scan_lod_stream(&model, &scan, NULL, NULL);
+    assert(scan.lod_writes == 1U && scan.lod_word[0] == 0x80008022U);
+}
+
+/* Two draws with the same packet state and texture but different LOD
+ * controls are two register 19 writes: the second op does not inherit the
+ * first one's registers. */
+static void test_lod_change_between_draws_is_not_inherited(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U };
+    const MiniGLRixTextureLod base3 = { -1000.0f, 1000.0f, 3U, 3U, 1U, 1U };
+    struct lod_stream scan;
+    unsigned draw;
+
+    init_backend(&backend, &model, 64U);
+    model.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = LOD_CAP;
+    io = platform(&model);
+    minigl_rix_backend_init(&backend, &io);
+    lod_upload_chain(&backend, 3U, LOD_ALL_LEVELS, 0, 0);
+    minigl_rix_backend_tex_params(&backend, 3U, LOD_FLAT, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_bind_texture(&backend, 0U, 3U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = GL_REPLACE;
+    minigl_rix_backend_set_state(&backend, &state);
+    for (draw = 0U; draw < 3U; ++draw) {
+        /* Base 2, base 3, base 3 again: the third draw repeats the second's
+         * state exactly and inherits it. */
+        minigl_rix_backend_tex_lod(&backend, 3U, draw == 0U ? &base2 : &base3);
+        assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+        assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    }
+    assert(backend.ops[1].inherits_state == 0U && backend.ops[2].inherits_state == 1U);
+    assert(minigl_rix_backend_drain(&backend));
+    scan_lod_stream(&model, &scan, NULL, NULL);
+    assert(scan.lod_writes == 2U && scan.lod_word[0] == 0x80008022U &&
+           scan.lod_word[1] == 0x80008033U);
+}
+
+static void test_texture_lod_encoder(void)
+{
+    static uint8_t bytes[64];
+    RixCmdWriter writer;
+    const uint32_t *words = (const uint32_t *)(const void *)bytes;
+    RixTextureLodState state = { 0U, 0U, 0U, 0U, 0 };
+
+    rix_cmd_init(&writer, bytes, sizeof(bytes));
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    state = (RixTextureLodState){ 1U, 2U, 5U, 181U, 0 };
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    state = (RixTextureLodState){ 1U, 15U, 15U, 255U, -32 };
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    state = (RixTextureLodState){ 1U, 0U, 0U, 128U, 31 };
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    assert(!rix_cmd_texture_lod(&writer, 1U, &state));
+    assert(rix_cmd_words(&writer) == 8U);
+    assert(words[0] == (RIX_OP_RENDER_CONFIG | 19U) && words[1] == 0x00000000U);
+    assert(words[2] == (RIX_OP_RENDER_CONFIG | 19U) && words[3] == 0x8000b552U);
+    assert(words[4] == (RIX_OP_RENDER_CONFIG | 19U) && words[5] == 0x8020ffffU);
+    assert(words[6] == (RIX_OP_RENDER_CONFIG | 19U) && words[7] == 0x801f8000U);
+    /* Register 20 is TMU1's, which no firmware here writes. */
+    assert(!rix_cmd_register(&writer, 20U, 0U));
+}
+
 int main(void)
 {
     test_probe_version_compatibility();
@@ -3713,6 +4473,13 @@ int main(void)
     test_surface_handoff_and_recorded_texture_state();
     test_disabled_backend_is_one_shot();
     test_two_texture_multipass_recording();
+    test_texture_wrap_capability_and_border_exactness();
+    test_lod_register_words();
+    test_lod_default_sampler_stream();
+    test_lod_lightmap_passes_use_their_unit();
+    test_lod_recorded_op_keeps_its_sampler();
+    test_lod_change_between_draws_is_not_inherited();
+    test_texture_lod_encoder();
     test_dma_self_test_gates_transport();
     test_failed_memfetch_self_test_retains_list();
     test_self_test_retirement_clears_published_fence();
