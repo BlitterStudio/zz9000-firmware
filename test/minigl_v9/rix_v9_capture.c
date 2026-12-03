@@ -1101,11 +1101,15 @@ static int scene_reports_wrap(const char *name)
 
 static void put_wrap_texture(uint8_t **cursor, const struct wrap_quad *quad)
 {
+    /* Every component is a multiple of 17, so RGBA4444 storage holds it
+     * exactly and the replay differs from the CPU reference only where the
+     * filters do; RGB565 storage of any value matches after the reference
+     * is quantised to RGB565. */
     static const uint8_t colors[16][3] = {
         { 255, 0, 0 },     { 0, 255, 0 },     { 0, 0, 255 },     { 255, 255, 0 },
-        { 0, 255, 255 },   { 255, 0, 255 },   { 255, 255, 255 }, { 255, 128, 0 },
-        { 0, 128, 255 },   { 128, 0, 255 },   { 128, 255, 0 },   { 255, 0, 128 },
-        { 0, 255, 128 },   { 200, 200, 200 }, { 90, 90, 90 },    { 128, 64, 0 }
+        { 0, 255, 255 },   { 255, 0, 255 },   { 255, 255, 255 }, { 255, 136, 0 },
+        { 0, 136, 255 },   { 136, 0, 255 },   { 136, 255, 0 },   { 255, 0, 136 },
+        { 0, 255, 136 },   { 204, 204, 204 }, { 85, 85, 85 },    { 136, 68, 0 }
     };
     uint8_t texels[4 * 4 * 4];
     uint8_t *q = *cursor;

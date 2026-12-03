@@ -248,6 +248,29 @@ index 66aea9fd..04132617 100644
  // OP_RENDER_CONFIG_Y_OFFSET
  //  +-----------------------------------------+
  //  | 5'hx reserved | 11'h y | 16'hx reserved |
+diff --git a/rtl/rasterix/RasterIX/RegisterBank.v b/rtl/rasterix/RasterIX/RegisterBank.v
+index de990b25..201a9023 100644
+--- a/rtl/rasterix/RasterIX/RegisterBank.v
++++ b/rtl/rasterix/RasterIX/RegisterBank.v
+@@ -57,6 +57,18 @@ module RegisterBank
+     reg [BANK_REG_WIDTH - 1 : 0] registerMem [0 : BANK_SIZE - 1];
+     reg [INDEX_WIDTH - 1 : 0] registerIndex;
+ 
++    // ZZ9000: registers a command stream never writes read as zero after
++    // configuration, as they do in hardware, instead of unknown in simulation.
++    // The TMU LOD register depends on it: older firmware does not write it.
++    integer initIndex;
++    initial
++    begin
++        for (initIndex = 0; initIndex < BANK_SIZE; initIndex = initIndex + 1)
++        begin
++            registerMem[initIndex] = 0;
++        end
++    end
++
+     always @(posedge aclk)
+     begin : Copy
+         integer i;
 diff --git a/rtl/rasterix/RasterIX/TextureMappingUnit.v b/rtl/rasterix/RasterIX/TextureMappingUnit.v
 index 3da1a3ab..34bd7cba 100644
 --- a/rtl/rasterix/RasterIX/TextureMappingUnit.v

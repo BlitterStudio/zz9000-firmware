@@ -491,9 +491,10 @@ reordering, seeds 1-4).
 
 - Files: `RasterIX/LodCalculator.v`, `PixelPipeline.v`,
   `RasterIXRenderCore.v`, `RegisterAndDescriptorDefines.vh`,
-  `TextureMappingUnit.v`. Blobs after patch 0015 and after this patch:
-  `d1c64522`/`e2f69d1d`, `1762a567`/`4c6abb6b`, `6c7aeb4a`/`15f669cd`,
-  `66aea9fd`/`04132617`, `3da1a3ab`/`34bd7cba`, in the order of the files.
+  `RegisterBank.v`, `TextureMappingUnit.v`. Blobs after patch 0015 and after
+  this patch: `d1c64522`/`e2f69d1d`, `1762a567`/`4c6abb6b`,
+  `6c7aeb4a`/`15f669cd`, `66aea9fd`/`04132617`, `de990b25`/`201a9023`,
+  `3da1a3ab`/`34bd7cba`, in the order of the files.
 - Patch: `patches/0016-tmu-lod-clamp-bias.patch`
 - Hazard: the TMU chose the mip level from the texel step alone, so a texture
   with a base or maximum level, minimum or maximum LOD, or an LOD bias had to
@@ -513,10 +514,13 @@ reordering, seeds 1-4).
   the register disabled (`m` 128, `e` 0, levels 0 to 15) the selection
   equals the half-texel table it replaces.
 - Default behaviour: the registers start at zero, so the enable bit is clear
-  until firmware writes it, and the TMU selects levels as before. The extra
-  register stage makes the TMU fourteen cycles deep; the handshake-driven
-  pipeline sees nothing else. Firmware writes the registers only when the
-  wrapper's CSR `0x58` reports `LOD`.
+  until firmware writes it, and the TMU selects levels as before. In
+  hardware every bank register already configures to zero; `RegisterBank`
+  now also initialises them in simulation, where an unwritten register 19
+  read as unknown and stalled the texture reader in the capture replays. The
+  extra register stage makes the TMU fourteen cycles deep; the
+  handshake-driven pipeline sees nothing else. Firmware writes the registers
+  only when the wrapper's CSR `0x58` reports `LOD`.
 - Verification: `test/rasterix/run_lod_calculator_sim.sh` (Verilator) checks
   400,000 random steps and texture sizes: with no bias and no clamp against
   the previous half-texel table, and with random biases from -20 to +20 and

@@ -57,6 +57,18 @@ module RegisterBank
     reg [BANK_REG_WIDTH - 1 : 0] registerMem [0 : BANK_SIZE - 1];
     reg [INDEX_WIDTH - 1 : 0] registerIndex;
 
+    // ZZ9000: registers a command stream never writes read as zero after
+    // configuration, as they do in hardware, instead of unknown in simulation.
+    // The TMU LOD register depends on it: older firmware does not write it.
+    integer initIndex;
+    initial
+    begin
+        for (initIndex = 0; initIndex < BANK_SIZE; initIndex = initIndex + 1)
+        begin
+            registerMem[initIndex] = 0;
+        end
+    end
+
     always @(posedge aclk)
     begin : Copy
         integer i;
