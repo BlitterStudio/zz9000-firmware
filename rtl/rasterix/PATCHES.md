@@ -526,3 +526,22 @@ reordering, seeds 1-4).
   the previous half-texel table, and with random biases from -20 to +20 and
   random clamps against an integer reference that compares
   `step * m * 2^e` with `3 * 2^(k + 9)` for each level `k`.
+- Cost of patches 0015 and 0016 together, 2026-12-03 stencil builds of
+  master `a2997c41` against this branch, same strategies (Vivado 2018.3):
+
+  | Build | LUTs | Slices | DSPs | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- |
+  | C28 master | 34,069 | 12,940 (97.29%) | 84 | 0.316 ns | 0.161 ns |
+  | C28 patched | 34,039 | 12,915 (97.11%) | 85 | 0.164 ns | 0.164 ns |
+  | E7M master | 34,128 | 12,952 (97.38%) | 84 | 0.206 ns | 0.206 ns |
+  | E7M patched | 34,020 | 12,843 (96.56%) | 85 | 0.199 ns | 0.199 ns |
+
+  TMU0 grows from 1,655 to 1,762 LUTs, 1,623 to 1,658 registers and 32 to 33
+  DSPs (C28). `lodCalculator` grows from 80 to 114 LUTs and takes the DSP for
+  the mantissa product; `textureSampler` goes from 445 to 434 LUTs and
+  `textureReadConcat` from 338 to 355. Block RAM stays at 77.5 tiles. The
+  device totals move by placement noise. Both
+  patched images pass the timing gate; the worst `clk_fpga_0` path of the
+  patched C28 build runs from `rasterizer/regW2` to `m_rr_tindex` in the
+  unchanged rasterizer, and the master build's from register 12 of the
+  render-config bank into the texture-environment multiplier.
