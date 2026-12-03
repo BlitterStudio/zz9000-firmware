@@ -69,20 +69,20 @@ module LodCalculator
     wire [31 : 0] diffT = s_texelT - s_texelTxy;
     wire [14 : 0] diffUnsignedS = diffS[31] ? ~diffS[0 +: 15] + 1 : diffS[0 +: 15];
     wire [14 : 0] diffUnsignedT = diffT[31] ? ~diffT[0 +: 15] + 1 : diffT[0 +: 15];
-    // ZZ9000: the texel step is kept to 1/16 texel, and the level is log2 of
-    // it rounded at 1.5 * 2^k, near OpenGL's sqrt(2) * 2^k.  Upstream took
-    // whole texels and picked level 1 for any step of one texel, so a texture
-    // drawn 1:1 (2D text, HUD) was sampled from its half-size level.  The
-    // fraction below a half texel does not move the unbiased level (every
-    // threshold is a whole number of half texels); it gives a fractional
-    // bias steps to act on.  Three register stages (step; biased step; level)
-    // keep the multiply and the priority encoder off the 100 MHz critical
-    // path; every output travels with its user data.
-    wire [11 : 0] diffU = diffUnsignedS[3 +: 12] >> (8 - s_textureSizeWidth);
-    wire [11 : 0] diffV = diffUnsignedT[3 +: 12] >> (8 - s_textureSizeHeight);
+    // ZZ9000: the level is log2 of the texel step rounded at 1.5 * 2^k, near
+    // OpenGL's sqrt(2) * 2^k.  Upstream took whole texels and picked level 1
+    // for any step of one texel, so a texture drawn 1:1 (2D text, HUD) was
+    // sampled from its half-size level.  The step keeps every bit of the
+    // coordinate difference (units of 2^-15 texel): the unbiased level only
+    // looks at half texels, but a positive bias scales steps far below a
+    // texel up to whole levels.  Three register stages (step; biased step;
+    // level) keep the multiply and the priority encoder off the 100 MHz
+    // critical path; every output travels with its user data.
+    wire [22 : 0] diffU = { 8'h0, diffUnsignedS } << s_textureSizeWidth;
+    wire [22 : 0] diffV = { 8'h0, diffUnsignedT } << s_textureSizeHeight;
 
-    reg [11 : 0]                step0_diffU;
-    reg [11 : 0]                step0_diffV;
+    reg [22 : 0]                step0_diffU;
+    reg [22 : 0]                step0_diffV;
     reg                         step0_enable;
     reg                         step0_valid;
     reg [USER_WIDTH - 1 : 0]    step0_user;
@@ -96,10 +96,10 @@ module LodCalculator
         step0_user <= s_user;
     end
 
-    // Step in units of 1/2048 texel when the mantissa is 128 (no fractional
+    // Step in units of 2^-22 texel when the mantissa is 128 (no fractional
     // bias).
-    wire [11 : 0] diffMax = (step0_diffU > step0_diffV) ? step0_diffU : step0_diffV;
-    reg  [19 : 0]               step1_scaled;
+    wire [22 : 0] diffMax = (step0_diffU > step0_diffV) ? step0_diffU : step0_diffV;
+    reg  [30 : 0]               step1_scaled;
     reg                         step1_enable;
     reg                         step1_valid;
     reg [USER_WIDTH - 1 : 0]    step1_user;
@@ -113,22 +113,22 @@ module LodCalculator
     end
 
     // floor(log2(X / 3)) for X > 0: with p the leading one of X, X >= 3 * 2^(p - 1)
-    // exactly when bit p - 1 is set.  Level k >= 1 needs X * 2^e >= 3 * 2^(k + 9),
-    // so the level is floor(log2(X / 3)) + e - 9.
+    // exactly when bit p - 1 is set.  Level k >= 1 needs X * 2^e >= 3 * 2^(k + 20),
+    // so the level is floor(log2(X / 3)) + e - 20.
     always @(posedge aclk)
     if (ce) begin : Level
         integer i;
         reg signed [ 7 : 0] logStep;
         reg signed [ 7 : 0] level;
         logStep = -8'sd2;
-        for (i = 1; i < 20; i = i + 1)
+        for (i = 1; i < 31; i = i + 1)
         begin
             if (step1_scaled[i])
             begin
                 logStep = i - 2 + step1_scaled[i - 1];
             end
         end
-        level = logStep + confBiasExponent - 8'sd9;
+        level = logStep + confBiasExponent - 8'sd20;
         if (!step1_enable || (step1_scaled == 0) || (level < $signed({ 4'h0, confMinLevel })))
         begin
             m_lod <= confMinLevel;

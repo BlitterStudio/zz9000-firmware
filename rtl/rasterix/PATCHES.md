@@ -492,7 +492,7 @@ reordering, seeds 1-4).
 - Files: `RasterIX/LodCalculator.v`, `PixelPipeline.v`,
   `RasterIXRenderCore.v`, `RegisterAndDescriptorDefines.vh`,
   `RegisterBank.v`, `TextureMappingUnit.v`. Blobs after patch 0015 and after
-  this patch: `d1c64522`/`e2f69d1d`, `1762a567`/`4c6abb6b`,
+  this patch: `d1c64522`/`cc0362dd`, `1762a567`/`4c6abb6b`,
   `6c7aeb4a`/`15f669cd`, `66aea9fd`/`04132617`, `de990b25`/`201a9023`,
   `3da1a3ab`/`34bd7cba`, in the order of the files.
 - Patch: `patches/0016-tmu-lod-clamp-bias.patch`
@@ -504,12 +504,13 @@ reordering, seeds 1-4).
   bit, minimum and maximum level and a bias as an 8-bit mantissa `m` and a
   signed 6-bit exponent `e` (2^b = 2^e * m / 128). A bias adds to log2 of the
   step, so it enters level selection as a scale of the step before the
-  threshold compare; no log2 unit is needed. The step keeps 1/16 texel
-  instead of half a texel so a fractional bias moves the level for steps
-  down to one texel. The second stage multiplies the larger step by `m`, the
-  third finds the leading one `p` of the product `X` and takes
-  `p - 2 + X[p - 1]` (floor of log2(X / 3)), adds `e - 9` and clamps to the
-  minimum and maximum level. Without mipmapping the level is the minimum
+  threshold compare; no log2 unit is needed. The step keeps every bit of the
+  coordinate difference (2^-15 texel) instead of half a texel, so a positive
+  bias still selects the right level for a strongly magnified texture whose
+  step is a small fraction of a texel. The second stage multiplies the larger
+  step by `m`, the third finds the leading one `p` of the product `X` and
+  takes `p - 2 + X[p - 1]` (floor of log2(X / 3)), adds `e - 20` and clamps
+  to the minimum and maximum level. Without mipmapping the level is the minimum
   level. Every unbiased threshold is a whole number of half texels, so with
   the register disabled (`m` 128, `e` 0, levels 0 to 15) the selection
   equals the half-texel table it replaces.
@@ -525,7 +526,8 @@ reordering, seeds 1-4).
   400,000 random steps and texture sizes: with no bias and no clamp against
   the previous half-texel table, and with random biases from -20 to +20 and
   random clamps against an integer reference that compares
-  `step * m * 2^e` with `3 * 2^(k + 9)` for each level `k`.
+  `step * m * 2^e` with `3 * 2^(k + 20)` for each level `k`, the step taken
+  exactly from the coordinate difference.
 - Cost of patches 0015 and 0016 together, 2026-12-03 stencil builds of
   master `a2997c41` against this branch, same strategies (Vivado 2018.3):
 

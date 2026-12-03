@@ -78,28 +78,28 @@ module lod_calculator_tb;
         end
     endfunction
 
-    // Largest k with step * 2^b >= 1.5 * 2^(k - 1) texels, the step in 1/16
+    // Largest k with step * 2^b >= 1.5 * 2^(k - 1) texels, the step in 2^-15
     // texel and 2^b = 2^exponent * mantissa / 128: step * mantissa * 2^exponent
-    // >= 3 * 2^(k + 9).  Plain integer comparison, one k at a time.
+    // >= 3 * 2^(k + 20).  Plain integer comparison, one k at a time.
     function integer biased_level;
-        input integer step16, m, e;
+        input integer step, m, e;
         reg [127:0] lhs, rhs;
         integer k, level;
         begin
             level = -1000;
             for (k = -40; k <= 40; k = k + 1) begin
-                lhs = step16 * m;
+                lhs = step * m;
                 rhs = 3;
                 if (e >= 0) lhs = lhs << e; else rhs = rhs << (-e);
-                if (k + 9 >= 0) rhs = rhs << (k + 9); else lhs = lhs << (-(k + 9));
-                if (lhs >= rhs && step16 != 0) level = k;
+                if (k + 20 >= 0) rhs = rhs << (k + 20); else lhs = lhs << (-(k + 20));
+                if (lhs >= rhs && step != 0) level = k;
             end
             biased_level = level;
         end
     endfunction
 
     task run_one;
-        integer step16_s, step16_t, step16, half_s, half_t, half, expected, lo, hi;
+        integer step_s, step_t, step, half_s, half_t, half, expected, lo, hi;
         reg [14:0] ds, dt;
         begin
             @(negedge clock);
@@ -109,9 +109,9 @@ module lod_calculator_tb;
             while (!m_valid) @(negedge clock);
             ds = magnitude(s_texelS, s_texelSxy);
             dt = magnitude(s_texelT, s_texelTxy);
-            step16_s = ds[14:3] >> (8 - width_log2);
-            step16_t = dt[14:3] >> (8 - height_log2);
-            step16 = step16_s > step16_t ? step16_s : step16_t;
+            step_s = ds << width_log2;
+            step_t = dt << height_log2;
+            step = step_s > step_t ? step_s : step_t;
             half_s = ds[14:6] >> (8 - width_log2);
             half_t = dt[14:6] >> (8 - height_log2);
             half = half_s > half_t ? half_s : half_t;
@@ -120,7 +120,7 @@ module lod_calculator_tb;
             end else if (mantissa == 128 && exponent == 0 && min_level == 0 && max_level == 15) begin
                 expected = previous_level(half);
             end else begin
-                expected = biased_level(step16, mantissa, exponent);
+                expected = biased_level(step, mantissa, exponent);
                 lo = min_level;
                 hi = max_level;
                 if (expected < lo) expected = lo;
@@ -128,8 +128,8 @@ module lod_calculator_tb;
             end
             if (m_lod !== expected[3:0]) begin
                 if (errors < 20)
-                    $display("MISMATCH w=%0d h=%0d step16=%0d enable=%0d bias=%0d*2^%0d/128 clamp=%0d..%0d lod=%0d expected=%0d",
-                             width_log2, height_log2, step16, enable, mantissa, exponent,
+                    $display("MISMATCH w=%0d h=%0d step=%0d enable=%0d bias=%0d*2^%0d/128 clamp=%0d..%0d lod=%0d expected=%0d",
+                             width_log2, height_log2, step, enable, mantissa, exponent,
                              min_level, max_level, m_lod, expected);
                 errors = errors + 1;
             end
