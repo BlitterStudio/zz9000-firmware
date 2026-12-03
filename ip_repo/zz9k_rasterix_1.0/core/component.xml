@@ -1724,11 +1724,6 @@
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/InternalFramebufferScissorFunc.vh</spirit:name>
-        <spirit:fileType>verilogSource</spirit:fileType>
-        <spirit:isIncludeFile>true</spirit:isIncludeFile>
-      </spirit:file>
-      <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/PixelUtil.vh</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
@@ -1847,7 +1842,7 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferScissor.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferClear.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -1855,11 +1850,11 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterClear.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/Scissor.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterStrobeGen.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/ShiftRegisterBank.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2116,16 +2111,19 @@
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:userFileType>CHECKSUM_f1379b8e</spirit:userFileType>
       </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StreamMux2.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StencilClearMerge.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
     </spirit:fileSet>
     <spirit:fileSet>
       <spirit:name>xilinx_anylanguagebehavioralsimulation_view_fileset</spirit:name>
       <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/RasterizerCommands.vh</spirit:name>
-        <spirit:fileType>verilogSource</spirit:fileType>
-        <spirit:isIncludeFile>true</spirit:isIncludeFile>
-      </spirit:file>
-      <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/InternalFramebufferScissorFunc.vh</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
       </spirit:file>
@@ -2248,7 +2246,7 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferScissor.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferClear.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2256,11 +2254,11 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterClear.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/Scissor.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterStrobeGen.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/ShiftRegisterBank.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2515,6 +2513,14 @@
         <spirit:name>../../../rtl/rasterix/RasterIX/XACPCommandReadCredit.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:userFileType>USED_IN_ipstatic</spirit:userFileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StreamMux2.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StencilClearMerge.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
     </spirit:fileSet>
     <spirit:fileSet>

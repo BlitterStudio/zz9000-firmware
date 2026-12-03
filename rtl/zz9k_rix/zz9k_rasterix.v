@@ -265,10 +265,10 @@ module zz9k_rasterix #(
         .TMU_COUNT(TMU_COUNT),
         .ENABLE_MIPMAPPING(1),
         .TEXTURE_PAGE_SIZE(2048),
-        .ENABLE_EXTERNAL_TEXTURE_MEMORY(1),
-        .CACHE_SIZE(8192),
+        .ENABLE_TEXTURE_CACHE(1),
+        .TEXTURE_CACHE_SIZE(8192),
         .ENABLE_FOG(1),
-        .MAX_TEXTURE_SIZE(256),
+        .TEXTURE_BUFFER_MAX_TEXTURE_SIZE(256),
         .ADDR_WIDTH(32),
         .ID_WIDTH(6),
         .DATA_WIDTH(64),
@@ -278,7 +278,7 @@ module zz9k_rasterix #(
         .ENABLE_MEMORY_COALESCING(1),
         .RASTERIZER_FLOAT_PRECISION(24),
         .RASTERIZER_FIXPOINT_PRECISION(18),
-        .RASTERIZER_ENABLE_FLOAT_INTERPOLATION(0)
+        .ENABLE_RASTERIZER_FLOAT_INTERPOLATION(0)
     ) renderer (
         .aclk(m_axi_aclk), .resetn(renderer_resetn),
         .s_cmd_axis_tvalid(s_cmd_axis_tvalid && enable_requested && !soft_reset),
@@ -301,6 +301,9 @@ module zz9k_rasterix #(
         .m_axi_arready(m_axi_arready), .m_axi_rid(m_axi_rid), .m_axi_rdata(m_axi_rdata),
         .m_axi_rresp(m_axi_rresp), .m_axi_rlast(m_axi_rlast), .m_axi_rvalid(m_axi_rvalid),
         .m_axi_rready(m_axi_rready), .perfBusy(renderer_busy),
-        .perfTriangleRendering(renderer_triangle_rendering), .perfRasterizerStall(renderer_stall)
+        .perfTriangleRendering(renderer_triangle_rendering), .perfRasterizerStall(renderer_stall),
+        // RasterIX_EF idle (commands executed, no AXI transaction outstanding) is not used: the wrapper keeps its
+        // own STATUS.IDLE and the swap timing of the previous RasterIX revision. See rtl/zz9k_rix/PATCHES.md.
+        .idle()
     );
 endmodule
