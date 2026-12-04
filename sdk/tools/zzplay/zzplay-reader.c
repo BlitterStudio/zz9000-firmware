@@ -186,7 +186,7 @@ static void zzplay_reader_entry(void)
   Signal(reader->player, 1UL << reader->exit_signal);
 }
 
-ZZPlayReader *zzplay_reader_open(const char *path, uint8_t *card,
+ZZPlayReader *zzplay_reader_open(const char *path, long start, uint8_t *card,
                                  uint32_t card_bytes)
 {
   ZZPlayReader *reader;
@@ -214,7 +214,9 @@ ZZPlayReader *zzplay_reader_open(const char *path, uint8_t *card,
   reader->stage = (uint8_t *)AllocVec(slot_bytes, MEMF_ANY);
   reader->exit_signal = AllocSignal(-1);
   reader->file = Open((CONST_STRPTR)path, MODE_OLDFILE);
-  if (!reader->stage || reader->exit_signal < 0 || !reader->file) {
+  if (!reader->stage || reader->exit_signal < 0 || !reader->file ||
+      (start != 0L &&
+       Seek(reader->file, (LONG)start, OFFSET_BEGINNING) < 0L)) {
     if (reader->file) {
       Close(reader->file);
     }

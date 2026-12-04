@@ -16,6 +16,7 @@
 #include "zzplay-ahi.h"
 #include "zzplay-engine.h"
 #include "zzplay-mp3-transport.h"
+#include "zzplay-reader.h"
 
 #include <stdint.h>
 #include "zzplay-sys.h"
@@ -62,7 +63,12 @@ typedef struct ZZPlayCodecEngine {
  * on-card pass (zzplay-codec-stream.c) whose PCM the card pump plays. */
 typedef struct ZZPlayCodecDecode {
   ZZ9KContext *ctx;
+  /* Input of the pass. The accelerated AHI pass reads a local file through
+   * `reader`, which fills the staging buffer ahead of the decode, and
+   * `file` is then 0. Network sources, the on-card pass and a local file
+   * whose reader could not start read `file` directly. */
   ZZPlayFile *file;
+  ZZPlayReader *reader;
   ZZ9KSharedBuffer compressed;
   ZZ9KSharedBuffer pcm;
   ZZ9KSharedBuffer staging;
