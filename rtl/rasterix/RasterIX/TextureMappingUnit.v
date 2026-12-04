@@ -45,6 +45,8 @@ module TextureMappingUnit
     input  wire [31 : 0]                confTextureConfig,
     // ZZ9000: level clamps and LOD bias, see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
     input  wire [31 : 0]                confTextureLod,
+    // ZZ9000: combine3 functions and ZERO sources, see OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT
+    input  wire [31 : 0]                confFuncExt,
     input  wire                         confEnable,
 
     // Texture memory read address channel
@@ -511,6 +513,7 @@ module TextureMappingUnit
         .resetn(resetn),
 
         .conf(confFunc),
+        .confExt(confFuncExt),
 
         .s_valid(step4_valid),
         .s_ready(step4_ready),

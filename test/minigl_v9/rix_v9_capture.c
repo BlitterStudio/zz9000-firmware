@@ -1153,6 +1153,10 @@ static void put_wrap_quad(uint8_t **cursor, const struct wrap_quad *quad)
     uint8_t *q = *cursor;
 
     put_texture_stage(&q, 0U, quad->texture, 1U, 0x1e01U);
+    /* Only the RGBA quads blend: the backend keeps an RGB565-stored border
+     * texture under blending on the CPU, because the border alpha differs
+     * there (docs/minigl-module.md). */
+    put_state_u32(&q, MW_BLEND, quad->internal == 4U ? 1U : 0U);
     mw_put_be32(q, MW_DRAW_OBJECT);
     mw_put_be32(q + 4, 8U + 6U * 76U);
     mw_put_be32(q + 8, 4U);
@@ -1179,7 +1183,7 @@ static void submit_wrap_scene(mw_ctx *c, const struct wrap_quad *quads, unsigned
     packet_finish(upload, q);
     assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
 
-    q = packet_init(draw, 7U + 2U * count);
+    q = packet_init(draw, 6U + 3U * count);
     mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
     mw_put_be32(q + 8, 3);
     mw_put_bef(q + 12, 0.4f); mw_put_bef(q + 16, 0.4f); mw_put_bef(q + 20, 0.45f);
@@ -1187,7 +1191,6 @@ static void submit_wrap_scene(mw_ctx *c, const struct wrap_quad *quads, unsigned
     mw_put_bef(q + 28, 1.0f);
     q += 32;
     put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
-    put_state_u32(&q, MW_BLEND, 1U);
     put_blend_factors(&q, 0x0302U, 0x0303U);
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
     put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
@@ -1347,6 +1350,8 @@ static int scene_draws_lod_quads(const char *name)
  * capability see it, so the other streams keep their texture words. */
 static uint32_t scene_texture_cap(const char *name)
 {
+    if (strcmp(name, "combine_ext") == 0)
+        return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_COMBINE;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -1576,6 +1581,188 @@ static void check_lod_reference(const struct lod_quad *lod_quads)
     }
 }
 
+/*
+ * SCENE 9: combine_ext.  Five quads of GL_COMBINE functions that need the
+ * COMBINE capability (CSR TEXTURE bit 2), each with its own environment and
+ * the constant colour (200, 100, 220, 64) / 255:
+ *
+ *   A  DOT3_RGB of the texture and the constant colour
+ *   B  DOT3_RGBA_EXT of the texture and the primary colour, RGB_SCALE 4,
+ *      which EXT dot3 ignores
+ *   C  DOT3_RGB of the texture and the constant colour, RGB_SCALE 2
+ *   D  MODULATE_ADD_ATI: texture * (1 - texture) + constant
+ *   E  MODULATE_SIGNED_ADD_ATI with a ONE argument next to GL_CONSTANT
+ *      (texture + constant - 0.5) and MODULATE_SUBTRACT_ATI alpha
+ *      (texture alpha - constant alpha), blended
+ *
+ * A to D sample an opaque 4x4 texture whose components RGB565 holds
+ * exactly, so it is stored as RGB565 without loss; E samples an RGBA texture
+ * of multiples of 17, which RGBA4444 holds exactly.  The primary colour is
+ * white.  Each quad is 112 pixels square, 28 pixels per texel.
+ */
+#define COMBINE_QUADS 5U
+#define COMBINE_QUAD_PIXELS 112U
+#define COMBINE_QUAD_STEP 124U
+#define COMBINE_QUAD_LEFT 16U
+#define COMBINE_QUAD_TOP 184U
+#define COMBINE_ONE 0x3f800000U
+#define COMBINE_TWO 0x40000000U
+#define COMBINE_FOUR 0x40800000U
+
+struct combine_quad {
+    uint32_t texture;
+    uint32_t values[17]; /* MW_TEXTURE_COMBINE: unit, functions, sources, operands, scales */
+    uint32_t ext;        /* render-config register 21 */
+    int blend;
+};
+
+static const struct combine_quad combine_quads[COMBINE_QUADS] = {
+    { 1U, { 0U, MW_GL_DOT3_RGB, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, COMBINE_ONE, COMBINE_ONE },
+      0x000U, 0 },
+    { 1U, { 0U, MW_GL_DOT3_RGBA_EXT, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_PRIMARY_COLOR, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, COMBINE_FOUR, COMBINE_FOUR },
+      0x000U, 0 },
+    { 1U, { 0U, MW_GL_DOT3_RGB, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, COMBINE_TWO, COMBINE_ONE },
+      0x000U, 0 },
+    { 1U, { 0U, MW_GL_MODULATE_ADD_ATI, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_TEXTURE0,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_ONE_MINUS_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, COMBINE_ONE, COMBINE_ONE },
+      0x001U, 0 },
+    { 2U, { 0U, MW_GL_MODULATE_SIGNED_ADD_ATI, MW_GL_MODULATE_SUBTRACT_ATI,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_ONE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_ONE,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, COMBINE_ONE, COMBINE_ONE },
+      0x24eU, 1 },
+};
+
+static int scene_reports_combine(const char *name)
+{
+    return strcmp(name, "combine_ext") == 0;
+}
+
+static uint8_t expand5(unsigned k) { return (uint8_t)((k << 3) | (k >> 2)); }
+static uint8_t expand6(unsigned k) { return (uint8_t)((k << 2) | (k >> 4)); }
+
+static void put_combine_state(uint8_t **cursor, const uint32_t values[17])
+{
+    uint8_t *q = *cursor;
+    unsigned i;
+
+    mw_put_be32(q, MW_STATE);
+    mw_put_be32(q + 4, 8U + 17U * 4U);
+    mw_put_be32(q + 8, MW_TEXTURE_COMBINE);
+    mw_put_be32(q + 12, 17U);
+    for (i = 0U; i < 17U; ++i)
+        mw_put_be32(q + 16U + i * 4U, values[i]);
+    *cursor = q + 16U + 17U * 4U;
+}
+
+static void put_env_color(uint8_t **cursor, const uint8_t rgba[4])
+{
+    uint8_t *q = *cursor;
+    unsigned i;
+
+    mw_put_be32(q, MW_STATE);
+    mw_put_be32(q + 4, 28U);
+    mw_put_be32(q + 8, MW_TEXTURE_ENV_COLOR);
+    mw_put_be32(q + 12, 5U);
+    mw_put_be32(q + 16, 0U);
+    for (i = 0U; i < 4U; ++i)
+        mw_put_bef(q + 20U + i * 4U, (float)rgba[i] / 255.0f);
+    *cursor = q + 36;
+}
+
+static void put_combine_quad(uint8_t **cursor, const struct combine_quad *quad, unsigned index,
+                             unsigned *commands)
+{
+    static const float lo = 0.001953125f, hi = 0.998046875f;
+    float x0 = (float)(COMBINE_QUAD_LEFT + index * COMBINE_QUAD_STEP) / 320.0f - 1.0f;
+    float x1 = x0 + (float)COMBINE_QUAD_PIXELS / 320.0f;
+    float y0 = 1.0f - (float)(COMBINE_QUAD_TOP + COMBINE_QUAD_PIXELS) / 240.0f;
+    float y1 = 1.0f - (float)COMBINE_QUAD_TOP / 240.0f;
+    uint8_t *q = *cursor;
+
+    put_texture_stage(&q, 0U, quad->texture, 1U, MW_GL_COMBINE);
+    put_combine_state(&q, quad->values);
+    put_state_u32(&q, MW_BLEND, quad->blend ? 1U : 0U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, x1, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, lo, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, x0, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, hi, 0.0f, 0.0f);
+    *commands += 4U;
+    *cursor = q;
+}
+
+static void submit_combine_ext(mw_ctx *c)
+{
+    static const uint8_t constant[4] = { 200U, 100U, 220U, 64U };
+    static uint8_t upload[4096];
+    static uint8_t draw[16 * 1024];
+    uint8_t opaque[4 * 4 * 4], translucent[4 * 4 * 4];
+    uint8_t *q = packet_init(upload, 6U);
+    unsigned i, commands = 0U;
+
+    for (i = 0U; i < 16U; ++i) {
+        opaque[i * 4U] = expand5((i * 7U + 3U) % 32U);
+        opaque[i * 4U + 1U] = expand6((i * 13U + 5U) % 64U);
+        opaque[i * 4U + 2U] = expand5((i * 11U + 17U) % 32U);
+        opaque[i * 4U + 3U] = 255U;
+        translucent[i * 4U] = (uint8_t)(17U * ((i * 5U + 1U) % 16U));
+        translucent[i * 4U + 1U] = (uint8_t)(17U * ((i * 3U + 7U) % 16U));
+        translucent[i * 4U + 2U] = (uint8_t)(17U * ((i * 9U + 2U) % 16U));
+        translucent[i * 4U + 3U] = (uint8_t)(17U * ((i * 7U + 4U) % 16U));
+    }
+    put_texture_image(&q, 1U, 4U, 4U, opaque);
+    put_texture_filter(&q, 1U, 0x2801U, 0x2600U);
+    put_texture_filter(&q, 1U, 0x2800U, 0x2600U);
+    put_texture_image(&q, 2U, 4U, 4U, translucent);
+    put_texture_filter(&q, 2U, 0x2801U, 0x2600U);
+    put_texture_filter(&q, 2U, 0x2800U, 0x2600U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = draw + 16;
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.4f); mw_put_bef(q + 16, 0.4f); mw_put_bef(q + 20, 0.45f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+    put_env_color(&q, constant);
+    put_blend_factors(&q, 0x0302U, 0x0303U);
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    commands = 7U;
+    for (i = 0U; i < COMBINE_QUADS; ++i)
+        put_combine_quad(&q, &combine_quads[i], i, &commands);
+    (void)packet_init(draw, commands);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
 
 #define GLQUAKE_WORLD_TEXTURE 11U
 #define GLQUAKE_LIGHTMAP_TEXTURE 12U
@@ -1969,6 +2156,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "wrap_border") == 0) submit_wrap_border(c);
     else if (strcmp(name, "lod_levels") == 0) submit_lod_levels(c);
     else if (strcmp(name, "mip_levels") == 0) submit_mip_levels(c);
+    else if (strcmp(name, "combine_ext") == 0) submit_combine_ext(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
     else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
@@ -2080,9 +2268,10 @@ static void capture_scene(const char *directory, const char *name)
     unsigned depth_relocations;
 
     capture_model_init(&model);
-    if (scene_draws_lod_quads(name)) {
-        /* Five quads of a 64x64 mipmapped texture do not fit the 248-word
-         * packet of the other scenes; a deeper FIFO takes them in one. */
+    if (scene_draws_lod_quads(name) || scene_reports_combine(name)) {
+        /* Five quads with their own sampler or environment state do not fit
+         * the 248-word packet of the other scenes; a deeper FIFO takes them
+         * in one. */
         model.packet_limit = CAPTURE_PACKET_WORDS_MAX + 2U;
         model.fifo[RIX_DRV_FIFO_TDFV / 4U] = model.packet_limit;
     }
@@ -2166,6 +2355,28 @@ static void capture_scene(const char *directory, const char *name)
         for (i = 0U; i < count; ++i)
             assert(words[i] == 0U);
     }
+    if (scene_reports_combine(name)) {
+        /* Every quad is a RasterIX draw in one submission.  Every texture
+         * environment is followed by a register 21 write: the clear's (zero)
+         * and each quad's. */
+        uint32_t words[COMBINE_QUADS + 1U];
+        unsigned i;
+
+        printf("  submissions=%u hardware=%u software=%u first_fallback=%s\n",
+               model.submitted_count, minigl_raster_draws_hardware(),
+               minigl_raster_draws_software(),
+               minigl_rix_backend_fallback_name(minigl_raster_first_fallback_reason()));
+        assert(model.submitted_count == 1U);
+        assert(minigl_raster_draws_hardware() == COMBINE_QUADS);
+        assert(minigl_raster_draws_software() == 0U);
+        assert(captured_register_words(&model, RIX_REG_TMU0_TEX_ENV_EXT, words,
+                                       COMBINE_QUADS + 1U) == COMBINE_QUADS + 1U);
+        assert(words[0] == 0U);
+        for (i = 0U; i < COMBINE_QUADS; ++i) {
+            printf("  quad %u register 21 = %08x\n", i, (unsigned)words[i + 1U]);
+            assert(words[i + 1U] == combine_quads[i].ext);
+        }
+    }
 
     printf("captured scene=%s submissions=%u command_bytes=%zu targets=%u/%u\n",
            name, model.submitted_count, model.submitted_bytes,
@@ -2226,7 +2437,7 @@ int main(int argc, char **argv)
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
         "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
-        "mip_levels"
+        "mip_levels", "combine_ext"
     };
     size_t index;
 

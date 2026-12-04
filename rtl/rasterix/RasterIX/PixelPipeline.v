@@ -66,10 +66,12 @@ module PixelPipeline
     input  wire [31 : 0]                            confTMU0TexEnvConfig,
     input  wire [31 : 0]                            confTMU0TextureConfig,
     input  wire [31 : 0]                            confTMU0TextureLod,
+    input  wire [31 : 0]                            confTMU0TexEnvExt,
     input  wire [PIXEL_WIDTH - 1 : 0]               confTMU0TexEnvColor,
     input  wire [31 : 0]                            confTMU1TexEnvConfig,
     input  wire [31 : 0]                            confTMU1TextureConfig,
     input  wire [31 : 0]                            confTMU1TextureLod,
+    input  wire [31 : 0]                            confTMU1TexEnvExt,
     input  wire [PIXEL_WIDTH - 1 : 0]               confTMU1TexEnvColor,
 
     // Fragment Stream
@@ -178,6 +180,7 @@ module PixelPipeline
         .confTextureEnvColor(confTMU0TexEnvColor),
         .confTextureConfig(confTMU0TextureConfig),
         .confTextureLod(confTMU0TextureLod),
+        .confFuncExt(confTMU0TexEnvExt),
         .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU0_POS]),
 
         .m_tr_valid(m_tr0_valid),
@@ -270,6 +273,7 @@ module PixelPipeline
                 .confTextureEnvColor(confTMU1TexEnvColor),
                 .confTextureConfig(confTMU1TextureConfig),
                 .confTextureLod(confTMU1TextureLod),
+                .confFuncExt(confTMU1TexEnvExt),
                 .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS]),
 
                 .m_tr_valid(m_tr1_valid),

@@ -136,6 +136,7 @@ typedef struct ZZ9KMiniGLPacketSetState {
     /* ZZ9K_MGL_GL13_* bits: wire state outside the original two-unit path. */
     uint32_t gl13_flags;
     uint32_t rix_combine_word;   /* TMU0 register, high bit marks a valid mapping */
+    uint32_t rix_combine_ext;    /* TMU0 TEX_ENV_EXT register of that mapping */
     uint32_t rix_combine_inputs; /* sampled components and their precision needs */
     /* Unit 0 and 1 LOD bias as the CPU renderer applies it (limited to the
      * reported range), zero for a disabled unit. */

@@ -160,9 +160,15 @@ static int map_blend(uint16_t value, uint8_t *out)
 #define RIX_COMBINE_AMPLIFY 4U
 #define RIX_COMBINE_SWIZZLE_RGB 8U
 #define RIX_COMBINE_SWIZZLE_ALPHA 16U
+/* The mapping needs TEX_ENV_EXT or the DOT3 rounding of the COMBINE capability. */
+#define RIX_COMBINE_EXTENDED 32U
 
-static unsigned combine_mode(uint32_t mode, uint8_t *out)
+/* Arguments the function reads, 0 for one RasterIX cannot run.  DOT3 is an RGB
+ * function only; it and the ATI combine3 functions need the COMBINE capability. */
+static unsigned combine_mode(uint32_t mode, int rgb, uint8_t *out, uint8_t *combine3,
+                             uint32_t *inputs)
 {
+    *combine3 = RIX_TEX3_NONE;
     switch (mode) {
     case MW_GL_REPLACE: *out = RIX_TEX_REPLACE; return 1U;
     case MW_GL_MODULATE: *out = RIX_TEX_MODULATE; return 2U;
@@ -170,14 +176,36 @@ static unsigned combine_mode(uint32_t mode, uint8_t *out)
     case MW_GL_ADD_SIGNED: *out = RIX_TEX_ADD_SIGNED; return 2U;
     case MW_GL_INTERPOLATE: *out = RIX_TEX_INTERPOLATE; return 3U;
     case MW_GL_SUBTRACT: *out = RIX_TEX_SUBTRACT; return 2U;
-    /* TexEnv rounds the three DOT3 products before summing and multiplying
-     * by four; even the unscaled modes can exceed one RGB565 step. */
+    case MW_GL_MODULATE_ADD_ATI: *combine3 = RIX_TEX3_MODULATE_ADD; break;
+    case MW_GL_MODULATE_SIGNED_ADD_ATI: *combine3 = RIX_TEX3_MODULATE_SIGNED_ADD; break;
+    case MW_GL_MODULATE_SUBTRACT_ATI: *combine3 = RIX_TEX3_MODULATE_SUBTRACT; break;
+    case MW_GL_DOT3_RGB:
+    case MW_GL_DOT3_RGB_EXT:
+    case MW_GL_DOT3_RGBA:
+    case MW_GL_DOT3_RGBA_EXT:
+        /* Without the capability the RTL rounds each of the three products
+         * before summing and multiplying by four (12 steps for a zero dot
+         * product); with it the products are summed exactly and rounded once. */
+        if (!rgb)
+            return 0U;
+        *out = mode == MW_GL_DOT3_RGB || mode == MW_GL_DOT3_RGB_EXT ? RIX_TEX_DOT3_RGB :
+                                                                     RIX_TEX_DOT3_RGBA;
+        *inputs |= RIX_COMBINE_EXTENDED;
+        return 2U;
     default: return 0U;
     }
+    /* combine3: the base function field is unused, the extension replaces it. */
+    *out = RIX_TEX_MODULATE;
+    *inputs |= RIX_COMBINE_EXTENDED;
+    return 3U;
 }
 
-static int combine_arg(uint32_t source, uint32_t operand, int rgb, uint8_t *mapped_source,
-                        uint8_t *mapped_operand, unsigned *constants)
+/* A ZERO or ONE source reads the constant register when nothing else needs it
+ * (`live_constant` clear; the register is then set to zero).  Otherwise it is
+ * a ZERO source of TEX_ENV_EXT.  ONE is ZERO with the operand inverted. */
+static int combine_arg(uint32_t source, uint32_t operand, int rgb, int live_constant,
+                       uint8_t *mapped_source, uint8_t *mapped_operand, uint8_t *zero,
+                       unsigned *constants, uint32_t *inputs)
 {
     switch (operand) {
     case MW_GL_SRC_COLOR: *mapped_operand = RIX_TEXOP_SRC_COLOR; break;
@@ -199,7 +227,12 @@ static int combine_arg(uint32_t source, uint32_t operand, int rgb, uint8_t *mapp
         break;
     case MW_GL_ZERO:
     case MW_GL_ONE:
-        *constants |= 2U;
+        if (live_constant) {
+            *zero = 1U;
+            *inputs |= RIX_COMBINE_EXTENDED;
+        } else {
+            *constants |= 2U;
+        }
         *mapped_source = RIX_TEXSRC_CONSTANT;
         if (source == MW_GL_ONE)
             *mapped_operand ^= 1U;
@@ -215,21 +248,44 @@ void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state, const mw_st
     RixTexEnvState env = { 0 };
     unsigned nr, na, i, rgb_reads = 0U, alpha_reads = 0U, constants = 0U;
     uint32_t inputs = 0U;
+    int live_constant = 0, dot3, dot3_ext;
 
     state->rix_combine_word = 0U;
+    state->rix_combine_ext = 0U;
     state->rix_combine_inputs = 0U;
     if ((state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) !=
          ZZ9K_MGL_STATE_TEXTURE_2D_0 || stage->environment != MW_GL_COMBINE)
         return;
-    nr = combine_mode(stage->combine_rgb, &env.combine_rgb);
-    na = combine_mode(stage->combine_alpha, &env.combine_alpha);
-    if (!nr || !na)
+    nr = combine_mode(stage->combine_rgb, 1, &env.combine_rgb, &env.combine3_rgb, &inputs);
+    dot3 = env.combine3_rgb == RIX_TEX3_NONE && nr != 0U && env.combine_rgb >= RIX_TEX_DOT3_RGB;
+    dot3_ext = stage->combine_rgb == MW_GL_DOT3_RGB_EXT || stage->combine_rgb == MW_GL_DOT3_RGBA_EXT;
+    if (dot3 && env.combine_rgb == RIX_TEX_DOT3_RGBA) {
+        /* The dot product replaces the alpha result: the alpha function and
+         * its arguments are not read, as on the CPU (args_alpha 0). */
+        na = 0U;
+        env.combine_alpha = RIX_TEX_REPLACE;
+        env.src_alpha[0] = RIX_TEXSRC_PRIMARY_COLOR;
+    } else {
+        na = combine_mode(stage->combine_alpha, 0, &env.combine_alpha, &env.combine3_alpha,
+                          &inputs);
+        if (!na)
+            return;
+    }
+    if (!nr)
         return;
-    env.shift_rgb = stage->rgb_scale == 4.0f ? 2U : stage->rgb_scale == 2.0f ? 1U : 0U;
-    env.shift_alpha = stage->alpha_scale == 4.0f ? 2U : stage->alpha_scale == 2.0f ? 1U : 0U;
+    /* EXT dot3 applies neither scale, also not to the alpha of DOT3_RGB_EXT. */
+    if (!dot3_ext) {
+        env.shift_rgb = stage->rgb_scale == 4.0f ? 2U : stage->rgb_scale == 2.0f ? 1U : 0U;
+        env.shift_alpha = stage->alpha_scale == 4.0f ? 2U : stage->alpha_scale == 2.0f ? 1U : 0U;
+    }
+    for (i = 0U; i < nr; ++i)
+        live_constant |= stage->src_rgb[i] == MW_GL_CONSTANT;
+    for (i = 0U; i < na; ++i)
+        live_constant |= stage->src_alpha[i] == MW_GL_CONSTANT;
     for (i = 0U; i < nr; ++i) {
-        if (!combine_arg(stage->src_rgb[i], stage->operand_rgb[i], 1, &env.src_rgb[i],
-                         &env.operand_rgb[i], &constants))
+        if (!combine_arg(stage->src_rgb[i], stage->operand_rgb[i], 1, live_constant,
+                         &env.src_rgb[i], &env.operand_rgb[i], &env.zero_rgb[i], &constants,
+                         &inputs))
             return;
         if (env.src_rgb[i] == RIX_TEXSRC_TEXTURE) {
             inputs |= env.operand_rgb[i] <= RIX_TEXOP_ONE_MINUS_SRC_ALPHA ?
@@ -238,23 +294,24 @@ void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state, const mw_st
         }
     }
     for (i = 0U; i < na; ++i) {
-        if (!combine_arg(stage->src_alpha[i], stage->operand_alpha[i], 0, &env.src_alpha[i],
-                         &env.operand_alpha[i], &constants))
+        if (!combine_arg(stage->src_alpha[i], stage->operand_alpha[i], 0, live_constant,
+                         &env.src_alpha[i], &env.operand_alpha[i], &env.zero_alpha[i],
+                         &constants, &inputs))
             return;
         if (env.src_alpha[i] == RIX_TEXSRC_TEXTURE) {
             inputs |= RIX_COMBINE_ALPHA;
             ++alpha_reads;
         }
     }
-    if (constants == 3U)
-        return; /* No second constant register for live ZERO/ONE and GL_CONSTANT. */
     if (constants == 2U)
         state->tex_env_color[0] = 0U;
-    if ((rgb_reads && (rgb_reads > 1U || env.shift_rgb)) ||
+    /* DOT3 multiplies by four on its own. */
+    if ((rgb_reads && (rgb_reads > 1U || env.shift_rgb || dot3)) ||
         (alpha_reads && (alpha_reads > 1U || env.shift_alpha)))
         inputs |= RIX_COMBINE_AMPLIFY;
     state->rix_combine_inputs = inputs;
     state->rix_combine_word = RIX_COMBINE_VALID | rix_tex_env_word(&env);
+    state->rix_combine_ext = rix_tex_env_ext_word(&env);
 }
 
 /* The GL 1.3 bits a pass of the draw has to honour in its texture
@@ -452,6 +509,11 @@ static int backend_lod_capable(const MiniGLRixBackend *backend)
 int minigl_rix_backend_lod_capable(const MiniGLRixBackend *backend)
 {
     return backend != NULL && backend_lod_capable(backend);
+}
+
+static int backend_combine_capable(const MiniGLRixBackend *backend)
+{
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_COMBINE) != 0U;
 }
 
 static int wrap_extended(uint16_t wrap)
@@ -689,8 +751,10 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     if (backend_gl13_texture_flags(state) == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
     if (backend_gl13_texture_flags(state) != ZZ9K_MGL_GL13_COMBINE ||
-        (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)
+        (state->rix_combine_word & RIX_COMBINE_VALID) == 0U ||
+        ((inputs & RIX_COMBINE_EXTENDED) != 0U && !backend_combine_capable(backend)))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    inputs &= ~RIX_COMBINE_EXTENDED;
     tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     if (!tex || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
@@ -1987,7 +2051,14 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
               rix_cmd_register(writer, RIX_REG_TMU0_TEX_ENV,
                                state.rix_combine_word & ~RIX_COMBINE_VALID) :
               rix_cmd_tex_env(writer, 0U, &environment)) &&
-             rix_cmd_tex_env_color(writer, 0U, state.tex_env_color[0]))) &&
+             rix_cmd_tex_env_color(writer, 0U, state.tex_env_color[0]) &&
+             /* The extension register keeps its value between draws, so
+              * every environment rewrites it, zero for the classic ones. */
+             (!backend_combine_capable(backend) ||
+              rix_cmd_tex_env_ext(writer, 0U,
+                                  state.tex_env_mode[0] == MW_GL_COMBINE &&
+                                  (state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U ?
+                                  state.rix_combine_ext : 0U)))) &&
            rix_cmd_texture_pages(writer, 0U, pages, page_count);
 }
 
@@ -2799,18 +2870,26 @@ static int backend_emit_triangles(RixCmdWriter *writer, const MiniGLRixBackend *
                              op->triangle_count);
 }
 
-/* The register 19 write that follows each texture state with the LOD
- * capability. */
-static size_t backend_lod_words(const MiniGLRixBackend *backend)
+/* The register writes an image's texture capabilities add to each texture
+ * state: register 19 with LOD, register 21 with COMBINE. */
+static size_t backend_capability_words(const MiniGLRixBackend *backend)
 {
-    return backend_lod_capable(backend) ? 2U : 0U;
+    return (backend_lod_capable(backend) ? 2U : 0U) +
+           (backend_combine_capable(backend) ? 2U : 0U);
+}
+
+/* The environment registers a pass can leave out when they repeat: TEX_ENV,
+ * its colour and, with COMBINE, TEX_ENV_EXT. */
+static size_t backend_texenv_words(const MiniGLRixBackend *backend)
+{
+    return backend_combine_capable(backend) ? 6U : 4U;
 }
 
 static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
                                        const MiniGLRixRecordedOp *op, unsigned int pass)
 {
     uint16_t slot = pass == 0U ? op->texture_slot : op->texture1_slot;
-    size_t words = 33U + backend_lod_words(backend);
+    size_t words = 33U + backend_capability_words(backend);
     if ((op->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U)
         words += 2U;
 
@@ -2835,7 +2914,8 @@ static size_t backend_two_pass_state_words(const MiniGLRixBackend *backend,
 {
     size_t words = backend_draw_state_words(backend, op, pass);
 
-    return transition && backend_two_pass_texenv_same(op) ? words - 4U : words;
+    return transition && backend_two_pass_texenv_same(op) ?
+           words - backend_texenv_words(backend) : words;
 }
 
 /* A two-pass draw whose first pass keeps the nearest fragment (depth test
@@ -2864,8 +2944,9 @@ static size_t backend_batched_state_words(const MiniGLRixBackend *backend,
                       state->tex_env_color[0] == state->tex_env_color[1];
 
     return 33U + (texture0 != NULL ? texture0->page_count : 1U) +
-           33U + (texture1 != NULL ? texture1->page_count : 1U) - (texenv_same ? 4U : 0U) +
-           2U * backend_lod_words(backend);
+           33U + (texture1 != NULL ? texture1->page_count : 1U) -
+           (texenv_same ? backend_texenv_words(backend) : 0U) +
+           2U * backend_capability_words(backend);
 }
 
 /* The MEMSET walker takes GL's bottom-up rectangle, unlike the descriptor
@@ -3357,7 +3438,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     inherits = backend_op_inherits_state(backend, two_pass, texture0, &lod[0]);
     state_words = inherits ? 0U :
         batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
-        two_pass ? 0U : 33U + backend_lod_words(backend) + stencil_words +
+        two_pass ? 0U : 33U + backend_capability_words(backend) + stencil_words +
                         (texture0 != NULL ? texture0->page_count : 0U);
     /* Every op carries its full state and texture page list, so many small
      * draws (GLQuake's console and HUD: one glBegin per character) fill the
@@ -3371,7 +3452,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         inherits = 0;
         state_words =
             batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
-            two_pass ? 0U : 33U + backend_lod_words(backend) + stencil_words +
+            two_pass ? 0U : 33U + backend_capability_words(backend) + stencil_words +
                             (texture0 != NULL ? texture0->page_count : 0U);
         if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET)
             return 0;
@@ -4003,7 +4084,7 @@ static void backend_recalculate_command_words(MiniGLRixBackend *backend)
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
             backend->command_words_estimate += backend->stencil_address != 0U ?
-                RIX_NATIVE_CLEAR_WORDS : 37U + backend_lod_words(backend);
+                RIX_NATIVE_CLEAR_WORDS : 37U + backend_capability_words(backend);
         } else {
             if (!op->two_pass) {
                 if (!op->inherits_state)
@@ -4096,7 +4177,7 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
     uint32_t features;
     RixScissor scissor;
     int scissored = 0;
-    size_t words = 37U + backend_lod_words(backend);
+    size_t words = 37U + backend_capability_words(backend);
 
     if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
         return 0;

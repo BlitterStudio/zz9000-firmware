@@ -30,6 +30,8 @@
 /* Present only when CSR TEXTURE bit 1 (LOD) is set: an older image has the
  * registers 0 to 18 and the encoder never checks for that. */
 #define RIX_REG_TMU0_TEXTURE_LOD    19U
+/* Present only when CSR TEXTURE bit 2 (COMBINE) is set. */
+#define RIX_REG_TMU0_TEX_ENV_EXT    21U
 #define RIX_REG_COLOR_BUFFER_ADDR   16U
 #define RIX_REG_DEPTH_BUFFER_ADDR   17U
 #define RIX_REG_STENCIL_BUFFER_ADDR 18U
@@ -77,6 +79,10 @@ enum RixTexSource { RIX_TEXSRC_TEXTURE, RIX_TEXSRC_CONSTANT, RIX_TEXSRC_PRIMARY_
 enum RixTexOperand { RIX_TEXOP_SRC_ALPHA, RIX_TEXOP_ONE_MINUS_SRC_ALPHA,
                      RIX_TEXOP_SRC_COLOR, RIX_TEXOP_ONE_MINUS_SRC_COLOR };
 enum RixTexAlphaOperand { RIX_TEXAOP_SRC_ALPHA, RIX_TEXAOP_ONE_MINUS_SRC_ALPHA };
+/* TEX_ENV_EXT combine3 functions; a nonzero one replaces combine_rgb or
+ * combine_alpha. */
+enum RixTexCombine3 { RIX_TEX3_NONE, RIX_TEX3_MODULATE_ADD, RIX_TEX3_MODULATE_SIGNED_ADD,
+                      RIX_TEX3_MODULATE_SUBTRACT };
 
 typedef struct RixCmdWriter {
     uint8_t *bytes;
@@ -98,15 +104,22 @@ typedef struct RixStencilState {
     uint8_t read_mask, ref, clear, write_mask;
 } RixStencilState;
 
+/* combine3_* and zero_* form the TEX_ENV_EXT register (21), which exists only
+ * on an image whose TEXTURE capability reports COMBINE.  A set zero_* makes
+ * that argument read zero before its operand. */
 typedef struct RixTexEnvState {
     uint8_t combine_rgb, combine_alpha;
     uint8_t src_rgb[3], src_alpha[3];
     uint8_t operand_rgb[3], operand_alpha[3];
     uint8_t shift_rgb, shift_alpha;
+    uint8_t combine3_rgb, combine3_alpha;
+    uint8_t zero_rgb[3], zero_alpha[3];
 } RixTexEnvState;
 
 /* The hardware register word, shared by classic and recorded GL_COMBINE state. */
 uint32_t rix_tex_env_word(const RixTexEnvState *state);
+/* The TEX_ENV_EXT word of the same state; zero for every classic environment. */
+uint32_t rix_tex_env_ext_word(const RixTexEnvState *state);
 
 /* mirror_* and border_* are the TMU0 wrap extension (bits 16-19); they are
  * valid only with the matching clamp unset (mirror) or set (border) and only
@@ -146,6 +159,7 @@ int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *sta
 int rix_cmd_tex_env_color(RixCmdWriter *writer, uint8_t tmu, uint32_t rgba);
 int rix_cmd_texture_state(RixCmdWriter *writer, uint8_t tmu, const RixTextureState *state);
 int rix_cmd_texture_lod(RixCmdWriter *writer, uint8_t tmu, const RixTextureLodState *state);
+int rix_cmd_tex_env_ext(RixCmdWriter *writer, uint8_t tmu, uint32_t word);
 int rix_cmd_buffer_address(RixCmdWriter *writer, uint8_t reg, uint32_t address);
 int rix_cmd_framebuffer(RixCmdWriter *writer, uint32_t flags, uint32_t pixels);
 int rix_cmd_triangle(RixCmdWriter *writer, const uint32_t *words, size_t count);

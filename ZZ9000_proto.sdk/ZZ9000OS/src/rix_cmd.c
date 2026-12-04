@@ -77,7 +77,9 @@ int rix_cmd_register(RixCmdWriter *writer, uint8_t reg, uint32_t value)
 {
     uint8_t *p;
 
-    if (reg > RIX_REG_TMU0_TEXTURE_LOD || !rix_cmd_has(writer, 8U)) {
+    /* Registers 13 to 15 and 20 belong to TMU1, which no firmware here has. */
+    if ((reg > RIX_REG_TMU0_TEXTURE_LOD && reg != RIX_REG_TMU0_TEX_ENV_EXT) ||
+        !rix_cmd_has(writer, 8U)) {
         if (writer != NULL) {
             writer->failed = 1;
         }
@@ -187,6 +189,18 @@ uint32_t rix_tex_env_word(const RixTexEnvState *state)
             ((uint32_t)(state->shift_alpha & 3U) << 29);
 }
 
+uint32_t rix_tex_env_ext_word(const RixTexEnvState *state)
+{
+    return ((uint32_t)(state->combine3_rgb & 3U)) |
+           ((uint32_t)(state->combine3_alpha & 3U) << 2) |
+           ((uint32_t)(state->zero_rgb[0] & 1U) << 4) |
+           ((uint32_t)(state->zero_rgb[1] & 1U) << 5) |
+           ((uint32_t)(state->zero_rgb[2] & 1U) << 6) |
+           ((uint32_t)(state->zero_alpha[0] & 1U) << 7) |
+           ((uint32_t)(state->zero_alpha[1] & 1U) << 8) |
+           ((uint32_t)(state->zero_alpha[2] & 1U) << 9);
+}
+
 int rix_cmd_tex_env(RixCmdWriter *writer, uint8_t tmu, const RixTexEnvState *state)
 {
     return tmu == 0U && state != NULL &&
@@ -233,6 +247,11 @@ int rix_cmd_texture_lod(RixCmdWriter *writer, uint8_t tmu, const RixTextureLodSt
         return 0;
     }
     return rix_cmd_register(writer, RIX_REG_TMU0_TEXTURE_LOD, rix_texture_lod_word(state));
+}
+
+int rix_cmd_tex_env_ext(RixCmdWriter *writer, uint8_t tmu, uint32_t word)
+{
+    return tmu == 0U && rix_cmd_register(writer, RIX_REG_TMU0_TEX_ENV_EXT, word);
 }
 
 int rix_cmd_buffer_address(RixCmdWriter *writer, uint8_t reg, uint32_t address)

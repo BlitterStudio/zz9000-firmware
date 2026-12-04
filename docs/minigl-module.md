@@ -212,15 +212,37 @@ operands and scales of 1, 2 and 4. `TEXTURE0` aliases `TEXTURE`, and
 `ZERO` and `ONE` can share the constant register if no live argument
 needs `CONSTANT`.
 
+When the image also reports the COMBINE bit (bit 2) of the read-only TEXTURE
+register at CSR offset `0x58`, RasterIX runs three more groups of
+`GL_COMBINE` state on unit 0:
+
+- `DOT3_RGB` and `DOT3_RGBA`, ARB and EXT. The image sums the three exact
+  products and rounds once, so the result is the 8-bit value the CPU renderer
+  computes. The ARB functions apply `RGB_SCALE`, the EXT functions neither
+  scale, and `DOT3_RGBA` puts the dot product in alpha without reading the
+  alpha arguments, as on the CPU.
+- The ATI combine3 functions `MODULATE_ADD_ATI`, `MODULATE_SIGNED_ADD_ATI`
+  and `MODULATE_SUBTRACT_ATI`, for RGB and for alpha.
+- `ZERO` and `ONE` sources next to a live `CONSTANT` argument. They then read
+  zero through render-config register 21 instead of the constant register.
+
+Every TMU0 texture environment the firmware sends on such an image is
+followed by a write of register 21: zero for the classic environments and
+for `GL_COMBINE` state that needs none of the above. An image without the
+bit has no register 21 and keeps all three groups on the CPU. Its RTL
+rounds each DOT3 product before summing and scaling it, which can be off by
+12 steps for a dot product of zero.
+
 Sampled textures must fit without resizing and use the same nearest or
 linear filter for minification and magnification. Mip selection on textures
 larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
 Draws fall back when the sampled format cannot preserve a required component
 or when repeated operands or scaling would amplify source quantization
-beyond RasterIX's RGB565 precision. DOT3 stays on the CPU because the RTL
-rounds each product before summing and scaling it. Crossbar reads from
-another unit, ATI combine3, and `GL_COMBINE` with multiple enabled units
-also stay on the CPU. The classic two-pass lightmap path is unchanged.
+beyond RasterIX's RGB565 precision. DOT3 counts as scaling, since it
+multiplies by four, so its texture arguments must be stored without loss and
+sampled with nearest filtering unless the image is a single texel. Crossbar
+reads from another unit and `GL_COMBINE` with multiple enabled units stay on
+the CPU. The classic two-pass lightmap path is unchanged.
 
 A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes,
 as the lightmap path does. The first pass is the draw without the secondary
