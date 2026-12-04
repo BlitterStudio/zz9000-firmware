@@ -203,6 +203,8 @@ static CubePoly g_cube_next[CUBE_POLY_MAX];
 /* Set while a unit-0 cube draw is collected.  Vertex r0 then holds the
  * post-matrix direction, and triangles are emitted per face. */
 static int g_cube_rix;
+/* Set while a cube draw is only checked: nothing is recorded (cube_draw_dry). */
+static int g_cube_dry;
 
 static MiniGLRasterBuffers g_buffers;
 static ZZ9KMiniGLPacketSetState g_state;
@@ -3995,6 +3997,14 @@ static int cube_emit_poly(const CubePoly *poly, int face)
 
     if (poly->n < 3U)
         return 1;
+    if (__builtin_expect(g_cube_dry, 0)) {
+        float s, t, q;
+
+        for (i = 0U; i < poly->n; ++i)
+            if (!cube_project(face, poly->v[i].d, &s, &t, &q))
+                return 0;
+        return 1;
+    }
     if (!minigl_rix_backend_cube_face(&g_rix, (uint8_t)face))
         return 0;
     for (i = 1U; i + 1U < poly->n; ++i)
@@ -4092,6 +4102,8 @@ static int cube_split_emit(const CubePoly *start)
         }
         if (all_zero) {
             /* A zero direction samples the centre of +X.  Q = 1 keeps S/Q. */
+            if (g_cube_dry)
+                continue;
             if (!minigl_rix_backend_cube_face(&g_rix, 0U))
                 return 0;
             for (v = 1U; v + 1U < poly->n; ++v) {
@@ -4122,9 +4134,13 @@ static int cube_split_emit(const CubePoly *start)
     return 1;
 }
 
+/* GL_FLAT gives every vertex the provoking vertex's colour before the face
+ * cut, so cut vertices interpolate equal colours and keep it. */
 static void cube_load(CubeVert *out, const Vertex *v)
 {
     out->v = *v;
+    if (g_state.shade_model == GL_FLAT)
+        out->v.color = v->flat_color;
     out->d[0] = v->u0;
     out->d[1] = v->v0;
     out->d[2] = v->r0;
@@ -4710,7 +4726,7 @@ point_cube_coords(const Vertex *vertex, float *ps, float *pt, float *pq)
     if (face < 0 ||
         (!cube_project(face, d, ps, pt, pq) &&
          !(cube_dir_zero(d) && (*ps = 0.5f, *pt = 0.5f, *pq = 1.0f, face = 0, 1))) ||
-        !minigl_rix_backend_cube_face(&g_rix, (uint8_t)face))
+        (!g_cube_dry && !minigl_rix_backend_cube_face(&g_rix, (uint8_t)face)))
         return 0;
     return 1;
 }
@@ -4753,9 +4769,13 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
             {
                 float ps = vertex->u0, pt = vertex->v0, pq = vertex->q0;
 
-                if (__builtin_expect(g_cube_rix, 0) && !point_cube_coords(vertex, &ps, &pt, &pq)) {
-                    g_rix_collecting = -1;
-                    return;
+                if (__builtin_expect(g_cube_rix, 0)) {
+                    if (!point_cube_coords(vertex, &ps, &pt, &pq)) {
+                        g_rix_collecting = -1;
+                        return;
+                    }
+                    if (g_cube_dry)
+                        return;
                 }
                 {
                     MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
@@ -5017,16 +5037,18 @@ static inline int ceil_to_int(float x)
 }
 
 /* The cube path copies three whole vertices; kept out of line so the common
- * triangle does not carry that stack frame. */
+ * triangle does not carry that stack frame.  `flat` is the provoking vertex's
+ * colour, which cube_load applies under GL_FLAT. */
 static __attribute__((noinline, cold)) void
 triangle_unclipped_cube(const Vertex *v0, const Vertex *v1, const Vertex *v2,
-                        uint32_t c0, uint32_t c1, uint32_t c2)
+                        uint32_t c0, uint32_t c1, uint32_t c2, uint32_t flat)
 {
     Vertex ca = *v0, cb = *v1, cc = *v2;
 
     ca.color = c0;
     cb.color = c1;
     cc.color = c2;
+    ca.flat_color = cb.flat_color = cc.flat_color = flat;
     clip_charge();
     if (!cube_submit(&ca, &cb, &cc))
         g_rix_collecting = -1;
@@ -5083,7 +5105,7 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
         c0 = v0->back_color; c1 = v1->back_color; c2 = v2->back_color;
     }
     if (__builtin_expect(g_cube_rix, 0)) {
-        triangle_unclipped_cube(v0, v1, v2, c0, c1, c2);
+        triangle_unclipped_cube(v0, v1, v2, c0, c1, c2, provoking->color);
     } else {
         MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, c0,
                                v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
@@ -6755,7 +6777,10 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
         }
     }
     if (cube) {
-        if (minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level, dest,
+        if (minigl_rix_backend_subimage_face(&g_rix, id, (uint8_t)face, level, xoffset,
+                                             yoffset, width, height, dest, image->width,
+                                             image->height) ||
+            minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level, dest,
                                            image->width, image->height,
                                            texture_gpu_format(image)))
             texture_sync_gpu_face(id, (uint8_t)face, texture_info);
@@ -7581,6 +7606,25 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
     g_user_clip_mask = 0U;
 }
 
+/* A cube draw is a run of ops, one per face, and a draw that went partly to
+ * the hardware cannot be taken back.  So the draw is first assembled without
+ * recording anything (g_cube_dry): every direction, cut and projection is
+ * checked, and a draw the face path would refuse goes to the CPU whole. */
+static __attribute__((noinline, cold)) int
+cube_draw_dry(uint16_t mode, const float *object_vertices, uint32_t count,
+              uint32_t flags, const uint32_t *edge_mask)
+{
+    int ok;
+
+    g_cube_dry = 1;
+    g_rix_collecting = 1;
+    assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+    ok = g_rix_collecting > 0;
+    g_rix_collecting = 0;
+    g_cube_dry = 0;
+    return ok;
+}
+
 static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
                           uint32_t flags, const uint32_t *edge_mask, uint32_t reason)
 {
@@ -7643,6 +7687,10 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
          * draws arrive here, and "draw rejected" alone named no cause. */
         if (!rix_mode_supported(mode)) {
             g_rix.reject_stage = MINIGL_RIX_REJECT_MODE;
+            rix_note_reject(mode);
+        } else if ((g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U && cube_rix_routable() &&
+                   !cube_draw_dry(mode, object_vertices, count, flags, edge_mask)) {
+            g_rix.reject_stage = MINIGL_RIX_REJECT_RECORD;
             rix_note_reject(mode);
         } else if (!rix_begin_draw()) {
             rix_note_reject(mode);

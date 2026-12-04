@@ -316,6 +316,7 @@ typedef struct MiniGLRixBackend {
     uint32_t cache_invalidates;
     uint8_t wait_active;
     uint8_t wait_watchdog_reason;
+    uint16_t draw_first_op;      /* first op of the draw being collected */
     uint64_t wait_started_us;
     uint64_t wait_last_dump_us;
 } MiniGLRixBackend;
@@ -396,6 +397,12 @@ int minigl_rix_backend_upload_face(MiniGLRixBackend *backend, uint32_t id,
                                    uint8_t face, uint16_t level,
                                    const uint32_t *rgba, uint16_t width,
                                    uint16_t height, uint16_t format);
+/* The face counterpart of minigl_rix_backend_subimage_texture. */
+int minigl_rix_backend_subimage_face(MiniGLRixBackend *backend, uint32_t id,
+                                     uint8_t face, uint16_t level, uint16_t xoffset,
+                                     uint16_t yoffset, uint16_t width,
+                                     uint16_t height, const uint32_t *rgba,
+                                     uint16_t source_width, uint16_t source_height);
 void minigl_rix_backend_delete_face(MiniGLRixBackend *backend, uint32_t id,
                                     uint8_t face);
 void minigl_rix_backend_delete_faces(MiniGLRixBackend *backend, uint32_t id);

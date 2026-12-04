@@ -104,6 +104,8 @@ static float s_descriptor_plane_extent[8];
 static float s_descriptor_repeat_extent[8];
 static float s_descriptor_plane_q[8];
 static float s_descriptor_step_s[8];
+static float s_descriptor_red[8];
+static uint32_t s_descriptor_color_gradient[8];
 static float s_descriptor_ratio[8][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
@@ -242,6 +244,17 @@ static void mock_render_packet(struct mock_platform *p)
 
                             memcpy(&sx, &descriptor[RIX_WORD_TEXTURE_X], sizeof(sx));
                             s_descriptor_step_s[s_descriptor_count] = sx / q;
+                        }
+                        {
+                            unsigned k;
+                            uint32_t gradient = 0U;
+
+                            memcpy(&s_descriptor_red[s_descriptor_count],
+                                   &descriptor[RIX_WORD_COLOR], sizeof(float));
+                            for (k = 0U; k < 4U; ++k)
+                                gradient |= (descriptor[RIX_WORD_COLOR_X + k] |
+                                             descriptor[RIX_WORD_COLOR_Y + k]) & 0x7fffffffU;
+                            s_descriptor_color_gradient[s_descriptor_count] = gradient;
                         }
                     }
                     ++s_descriptor_count;
@@ -5108,6 +5121,327 @@ static void test_rasterix_cube_faces(void)
     printf("PASS: test_rasterix_cube_faces\n");
 }
 
+/* ---- Review findings on unit-0 cube maps ---------------------------------- */
+
+/* Six `size` square faces; face +X also has level 1.  Nearest filtering, so
+ * the chain beyond that is not needed. */
+static void cube_upload_size(mw_ctx *c, uint32_t name, unsigned size)
+{
+    static uint8_t texels[16 * 16 * 4];
+    unsigned face, level, i;
+
+    for (i = 0U; i < sizeof(texels); ++i)
+        texels[i] = (i & 3U) == 3U ? 255U : (uint8_t)(i * 7U + 3U);
+    for (face = 0U; face < 6U; ++face) {
+        for (level = 0U; level < (face == 0U ? 2U : 1U); ++level) {
+            unsigned dim = size >> level;
+            uint32_t data = dim * dim * 4U;
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + data);
+
+            mw_put_be32(s_wire + 24, name);
+            mw_put_be32(s_wire + 28, face);
+            mw_put_be32(s_wire + 32, level);
+            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 40, dim);
+            mw_put_be32(s_wire + 44, dim);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, data);
+            memcpy(s_wire + 84, texels, data);
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+    }
+    wrap_params(c, name, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+}
+
+static void wire_cube_sub(mw_ctx *c, uint32_t name, uint32_t face, uint32_t level,
+                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          const uint8_t *data, uint32_t data_bytes)
+{
+    uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_SUB_RAW, 64U + ((data_bytes + 3U) & ~3U));
+
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, face);
+    mw_put_be32(s_wire + 32, level);
+    mw_put_be32(s_wire + 36, x);
+    mw_put_be32(s_wire + 40, y);
+    mw_put_be32(s_wire + 44, w);
+    mw_put_be32(s_wire + 48, h);
+    mw_put_be32(s_wire + 52, 0x1908U);
+    mw_put_be32(s_wire + 56, 0x1401U);
+    mw_put_be32(s_wire + 60, 1U);
+    mw_put_be32(s_wire + 84, data_bytes);
+    memcpy(s_wire + 88, data, data_bytes);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+/* One MW_DRAW_OBJECT of `tris` triangles.  dir is the cube direction of every
+ * vertex, rgba its colour (NULL: white), xy its clip position. */
+static void cube_draw_tris(mw_ctx *c, unsigned tris, const float (*dir)[3][3],
+                           const float (*rgba)[3][4], const float (*xy)[3][2])
+{
+    static uint8_t packet[24 + 8 + 4 * 3 * 76];
+    uint32_t total = 32U + tris * 3U * 76U;
+    uint8_t *q = packet + 32;
+    unsigned t, v, k;
+
+    assert(tris <= 4U);
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, total);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + tris * 3U * 76U);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, tris * 3U);
+    for (t = 0U; t < tris; ++t) {
+        for (v = 0U; v < 3U; ++v, q += 76) {
+            mw_put_bef(q, xy[t][v][0]);
+            mw_put_bef(q + 4, xy[t][v][1]);
+            mw_put_bef(q + 12, 1.0f);
+            for (k = 0U; k < 4U; ++k)
+                mw_put_bef(q + 16 + 4 * k, rgba != NULL ? rgba[t][v][k] : 1.0f);
+            mw_put_bef(q + 32, dir[t][v][0]);
+            mw_put_bef(q + 36, dir[t][v][1]);
+            mw_put_bef(q + 40, dir[t][v][2]);
+            mw_put_bef(q + 44, 1.0f);
+        }
+    }
+    assert(mw_host_submit(c, packet, total) == MW_STATUS_OK);
+}
+
+static void cube_capture_begin(void)
+{
+    minigl_raster_reset_frame_counters();
+    s_texture_word_count = 0U;
+    s_page_word_count = 0U;
+    s_descriptor_count = 0U;
+    s_capture_texture_words = 1;
+}
+
+static void cube_capture_end(void)
+{
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+}
+
+/* A triangle of the draw is refused after face ops were recorded: the
+ * whole draw goes to the CPU once, and no op of it stays queued. */
+static void test_rasterix_cube_refused_draw_leaves_nothing_queued(void)
+{
+    static const float xy[3][3][2] = {
+        { { -0.6f, -0.6f }, { -0.1f, -0.6f }, { -0.3f, 0.0f } },
+        { { 0.1f, -0.6f }, { 0.6f, -0.6f }, { 0.3f, 0.0f } },
+        { { -0.3f, 0.2f }, { 0.3f, 0.2f }, { 0.0f, 0.8f } }
+    };
+    float dir[3][3][3] = {
+        { { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 } },
+        { { -1, 0, 0 }, { -1, 0, 0 }, { -1, 0, 0 } },
+        { { 1, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 } }
+    };
+    mw_ctx *c = wrap_open(0U);
+
+    dir[2][1][0] = nanf("");
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    cube_capture_begin();
+    cube_draw_tris(c, 3U, dir, NULL, xy);
+    cube_capture_end();
+    if (minigl_raster_draws_hardware() != 0U || minigl_raster_draws_software() != 1U ||
+        s_descriptor_count != 0U || s_texture_word_count != 0U) {
+        fprintf(stderr, "FAIL refused cube draw: hw=%u sw=%u descriptors=%u texture words=%u\n",
+                minigl_raster_draws_hardware(), minigl_raster_draws_software(),
+                s_descriptor_count, s_texture_word_count);
+        assert(0);
+    }
+    wrap_close(c);
+}
+
+/* The backend rolls back every op of an aborted cube draw, with its pins. */
+static void test_rasterix_cube_abort_removes_every_op(void)
+{
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    ZZ9KMiniGLPacketSetState state;
+    MiniGLRixTextureLod lod;
+    static uint32_t texels[8 * 8];
+    MiniGLRixVertex v[3];
+    unsigned face, i;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_rix_backend_init(&backend, &platform);
+    memset(texels, 0xff, sizeof(texels));
+    memset(&lod, 0, sizeof(lod));
+    for (face = 0U; face < 6U; ++face) {
+        assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 0, texels, 8, 8, 0));
+        minigl_rix_backend_sync_face(&backend, 1, (uint8_t)face, 0x2600U, 0x2600U, 0, &lod);
+    }
+    memset(&state, 0, sizeof(state));
+    state.depth_bits = 24U;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = 0x1e01U;
+    state.gl13_flags = ZZ9K_MGL_GL13_CUBE;
+    state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+    state.blend_src = ZZ9K_MGL_WIRE_ONE;
+    state.blend_dst = ZZ9K_MGL_WIRE_ZERO;
+    state.color_mask = 15U;
+    minigl_rix_backend_set_state(&backend, &state);
+    minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    memset(v, 0, sizeof(v));
+    for (i = 0U; i < 3U; ++i) {
+        v[i].reciprocal_w = 1.0f;
+        v[i].rgba = 0xffffffffU;
+        v[i].q = 1.0f;
+    }
+    v[0].x = 10.0f; v[0].y = 10.0f;
+    v[1].x = 40.0f; v[1].y = 10.0f; v[1].s = 1.0f;
+    v[2].x = 10.0f; v[2].y = 40.0f; v[2].t = 1.0f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+    assert(minigl_rix_backend_cube_face(&backend, 1U));
+    assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+    assert(minigl_rix_backend_cube_face(&backend, 2U));
+    assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+    minigl_rix_backend_abort_draw(&backend);
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i)
+        if (backend.textures[i].valid)
+            assert(backend.textures[i].pin_count == 0U);
+    s_texture_word_count = 0U;
+    s_descriptor_count = 0U;
+    s_capture_texture_words = 1;
+    (void)minigl_rix_backend_submit(&backend);
+    s_capture_texture_words = 0;
+    if (s_descriptor_count != 0U) {
+        fprintf(stderr, "FAIL aborted cube draw left %u triangles queued\n", s_descriptor_count);
+        assert(0);
+    }
+}
+
+/* A cube point's S, T and Q are scaled together like a triangle's. */
+static void test_rasterix_cube_point_scales_projection(void)
+{
+    static const float dirs[] = { 16.0f, 0.0f, 0.0f };
+    uint8_t packet[24 + 8 + 76];
+    mw_ctx *c = wrap_open(0U);
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    wrap_state(c, MW_POINT_SIZE, sec_bits(3.0f));
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 76U);
+    mw_put_be32(packet + 24, 0U);
+    mw_put_be32(packet + 28, 1U);
+    mw_put_bef(q + 12, 1.0f);
+    for (i = 0U; i < 4U; ++i)
+        mw_put_bef(q + 16 + 4 * i, 1.0f);
+    mw_put_bef(q + 32, dirs[0]);
+    mw_put_bef(q + 36, dirs[1]);
+    mw_put_bef(q + 40, dirs[2]);
+    mw_put_bef(q + 44, 1.0f);
+    cube_capture_begin();
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+    cube_capture_end();
+    assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+    assert(s_descriptor_count >= 1U);
+    for (i = 0U; i < s_descriptor_count && i < 8U; ++i) {
+        if (!cube_near(s_descriptor_ratio[i][0], 0.5f) ||
+            !cube_near(s_descriptor_ratio[i][1], 0.5f)) {
+            fprintf(stderr, "FAIL cube point (16,0,0): S/Q=%g T/Q=%g\n",
+                    s_descriptor_ratio[i][0], s_descriptor_ratio[i][1]);
+            assert(0);
+        }
+    }
+    wrap_close(c);
+}
+
+/* A level of a face that a queued draw samples is copied before it is
+ * written, so the queued draw keeps the image it was recorded with. */
+static void test_rasterix_cube_subimage_level_copies_queued_face(void)
+{
+    static const float pos_x[3][3] = { { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 } };
+    static uint8_t texels[4 * 4 * 4];
+    mw_ctx *c = wrap_open(0U);
+
+    memset(texels, 0x55, sizeof(texels));
+    cube_upload_size(c, 1, 8U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    cube_capture_begin();
+    cube_draw_dirs(c, pos_x);
+    wire_cube_sub(c, 1, 0U, 1U, 0U, 0U, 4U, 4U, texels, sizeof(texels));
+    cube_draw_dirs(c, pos_x);
+    cube_capture_end();
+    if (minigl_raster_draws_hardware() != 2U || s_page_word_count != 2U ||
+        s_page_words[0] == s_page_words[1]) {
+        fprintf(stderr, "FAIL cube subimage level: hw=%u pages=%u %08x %08x\n",
+                minigl_raster_draws_hardware(), s_page_word_count,
+                s_page_words[0], s_page_words[1]);
+        assert(0);
+    }
+    wrap_close(c);
+}
+
+/* GL_FLAT: the provoking vertex's colour covers the whole triangle, also the
+ * pieces a face cut and a screen clip make of it. */
+static void test_rasterix_cube_flat_shading(void)
+{
+    static const float rgba[1][3][4] = {
+        { { 0.2f, 0.0f, 0.0f, 1.0f }, { 0.5f, 0.0f, 0.0f, 1.0f }, { 0.8f, 0.0f, 0.0f, 1.0f } }
+    };
+    static const float inside[1][3][2] = { { { -0.6f, -0.6f }, { 0.6f, -0.6f }, { 0.0f, 0.6f } } };
+    static const float clipped[1][3][2] = { { { -0.5f, -0.5f }, { 1.5f, -0.5f }, { -0.5f, 0.5f } } };
+    static const float one_face[1][3][3] = { { { 1, 0.1f, 0 }, { 1, -0.1f, 0 }, { 1, 0, 0.1f } } };
+    static const float crossing[1][3][3] = { { { 1, 0.2f, 0 }, { 0.2f, 1, 0 }, { 0, 0, 1 } } };
+    const float (*dirs[3])[3][3] = { one_face, crossing, one_face };
+    const float (*where[3])[3][2] = { inside, inside, clipped };
+    static const char *const names[3] = { "one face", "face cut", "clipped" };
+    uint32_t flat = 0x1d00U;
+    unsigned i, d;
+
+    for (i = 0U; i < 3U; ++i) {
+        mw_ctx *c = wrap_open(0U);
+
+        cube_upload(c, 1, 6U);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        sec_state(c, MW_SHADE_MODEL, &flat, 1U);
+        cube_capture_begin();
+        cube_draw_tris(c, 1U, dirs[i], rgba, where[i]);
+        cube_capture_end();
+        assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+        assert(s_descriptor_count >= 1U);
+        for (d = 0U; d < s_descriptor_count && d < 8U; ++d) {
+            if (s_descriptor_color_gradient[d] != 0U ||
+                (fabsf(s_descriptor_red[d] - 204.0f) > 0.01f &&
+                 fabsf(s_descriptor_red[d] - 0.8f) > 0.001f)) {
+                fprintf(stderr, "FAIL flat cube (%s) piece %u: red=%g gradient=%08x\n",
+                        names[i], d, s_descriptor_red[d], (unsigned)s_descriptor_color_gradient[d]);
+                assert(0);
+            }
+        }
+        wrap_close(c);
+    }
+}
+
+static void test_rasterix_cube_review_findings(void)
+{
+    test_rasterix_cube_refused_draw_leaves_nothing_queued();
+    test_rasterix_cube_abort_removes_every_op();
+    test_rasterix_cube_point_scales_projection();
+    test_rasterix_cube_subimage_level_copies_queued_face();
+    test_rasterix_cube_flat_shading();
+    printf("PASS: test_rasterix_cube_review_findings\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -5173,6 +5507,7 @@ int main(void)
     test_rasterix_secondary_command_budget();
     test_rasterix_combine_extension();
     test_rasterix_cube_faces();
+    test_rasterix_cube_review_findings();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

@@ -413,6 +413,17 @@ clip space, the same way the frustum clipper interpolates. The cut therefore
 lies where the CPU's per-fragment direction crosses the plane, also when w
 differs between the vertices. Each piece is drawn as a single-face triangle.
 
+Under `GL_FLAT` the provoking vertex's colour is applied to the three
+vertices before the cut, so every piece carries it, as the CPU's flat colour
+does. A `GL_POINTS` point on a cube map is a constant square. Its S, T and Q
+are scaled together by one power of two when the largest exceeds 4, as the
+three vertices of a triangle are, so a direction of large magnitude keeps its
+S/Q and T/Q.
+
+A sub-image of a face takes the same copy-on-write as a sub-image of a 2D
+texture. When a recorded draw still samples the face, the face is copied
+before it is written, and that draw keeps the image it was recorded with.
+
 The draw stays on the CPU when unit 1 is also a cube or is enabled, when any
 unit above 1 is enabled, when texgen is enabled on unit 0 (normal map and
 reflection map included), when anisotropy is above 1, when a direction is
@@ -423,6 +434,18 @@ triangles of the draw again, and a cube draw changes its texture between
 them), or when the environment is one RasterIX does not already draw. The fallback
 reason is `gl13 texturing`, except a draw that RasterIX accepts and then
 refuses, which is reported as `draw rejected`.
+
+A cube draw is a run of ops, one per run of triangles on a face, and a draw
+that has partly reached the hardware cannot be taken back. The firmware
+therefore assembles a cube draw once without recording anything before it
+records it. That pass makes the same checks as the real one: finite
+directions, a direction that no face can project, and the polygon limits of
+the cut. A draw that fails one goes to the CPU as a whole, with the reason
+`draw rejected`, before any op is recorded. The filter and level range of all
+six faces are checked with the other GL 1.3 conditions, so a face the
+hardware cannot sample also sends the whole draw to the CPU. If the backend
+still refuses a draw it has begun, the abort removes every op the draw
+recorded and releases their texture pins.
 
 RasterIX picks the mip level from the step to the diagonal neighbour after
 the S/Q, T/Q division. The CPU takes the derivatives of the projected
