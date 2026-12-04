@@ -113,6 +113,13 @@ enum zz_config_key {
 	 * big-endian RGB 4-4-4-4 (ZZ_SCANOUT_FORMATS_RGB4444_BE). Absent on
 	 * older firmware and on bitstreams without the formatter mode. */
 	ZZ_CONFIG_KEY_SCANOUT_FORMAT = 39,
+	/* Runtime state, query only: the output gamma in hundredths that an
+	 * Amiga reset restores, ZZ9000.CFG's gamma applied at card boot, else
+	 * 100 (identity). Like ZZ_CONFIG_KEY_GAMMA it reads value 0, flag 0
+	 * on a bitstream without the LUT stage. Absent on firmware that keeps
+	 * a runtime gamma across an Amiga reset, so its presence tells a
+	 * client the restore happens. */
+	ZZ_CONFIG_KEY_GAMMA_BOOT = 40,
 	ZZ_CONFIG_KEY_NUM
 };
 

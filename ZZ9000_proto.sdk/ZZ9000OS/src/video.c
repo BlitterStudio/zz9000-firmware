@@ -269,6 +269,7 @@ struct ZZ_VIDEO_STATE* video_init() {
 }
 
 static void scanout_format_clear(void);
+static void gamma_restore_boot(void);
 
 void video_reset() {
 	/* The VDMA keeps its last scanout through an Amiga reset. Blank it
@@ -306,6 +307,7 @@ void video_reset() {
 
 	hw_sprite_show(0);
 	scanout_format_clear();
+	gamma_restore_boot();
 }
 
 /* Scan-out format override (REG_ZZ_SCANOUT_FORMAT). Only the formatter is
@@ -794,6 +796,10 @@ void video_set_dpms(uint8_t level) {
 
 static uint16_t gamma_applied = GAMMA_HUNDREDTHS_IDENTITY;
 
+/* The curve an Amiga reset restores: ZZ9000.CFG's gamma as video_set_gamma_boot
+ * applied it at card boot, else identity. */
+static uint16_t gamma_boot = GAMMA_HUNDREDTHS_IDENTITY;
+
 static int gamma_hw_present(void)
 {
 	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
@@ -835,6 +841,32 @@ uint16_t video_gamma_query(uint16_t *present)
 	if (present != NULL)
 		*present = (uint16_t)available;
 	return available ? gamma_applied : 0;
+}
+
+int video_set_gamma_boot(uint16_t gamma_hundredths)
+{
+	if (!video_set_gamma(gamma_hundredths))
+		return 0;
+	gamma_boot = gamma_applied;
+	return 1;
+}
+
+uint16_t video_gamma_boot_query(uint16_t *present)
+{
+	int available = gamma_hw_present();
+
+	if (present != NULL)
+		*present = (uint16_t)available;
+	return available ? gamma_boot : 0;
+}
+
+/* Called from video_reset. gamma_applied only differs from gamma_boot after
+ * a successful video_set_gamma, which needs the LUT stage, so a bitstream
+ * without it never gets a formatter write here. */
+static void gamma_restore_boot(void)
+{
+	if (gamma_applied != gamma_boot)
+		(void)video_set_gamma(gamma_boot);
 }
 
 static void restore_rtg_pan(void)
