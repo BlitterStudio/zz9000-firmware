@@ -395,6 +395,11 @@ entry and samples it with clamp-to-edge on both axes, which is what the CPU
 sampler forces inside a face. The cube's own wrap modes, including wrap R,
 are not used.
 
+A face takes its sampler state from the same routine as a 2D texture. A face
+whose selected base level has another class or internal format than its level
+0, or whose texture has anisotropy above 1, is marked as one RasterIX cannot
+sample, as a 2D texture is, and a draw that can reach it stays on the CPU.
+
 A triangle whose three vertex directions select the same face is sent with
 that face's texture. The face is the CPU's: the first of X, Y, Z whose
 absolute value is greatest, the positive face when that component is not

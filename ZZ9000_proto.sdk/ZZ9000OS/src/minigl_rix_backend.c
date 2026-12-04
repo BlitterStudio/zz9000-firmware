@@ -1623,6 +1623,8 @@ void minigl_rix_backend_delete_faces(MiniGLRixBackend *backend, uint32_t id)
         minigl_rix_backend_delete_face(backend, id, face);
     if (backend->bound_texture == id)
         backend->bound_texture = 0U;
+    if (backend->bound_texture1 == id)
+        backend->bound_texture1 = 0U;
 }
 
 int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend, uint32_t id,
@@ -1634,6 +1636,7 @@ int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend, uint32_t i
 
 void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id, uint8_t face,
                                   uint16_t min_filter, uint16_t mag_filter, uint8_t klass,
+                                  int unsupported,
                                   const MiniGLRixTextureLod *lod)
 {
     MiniGLRixTexture *texture = backend ? backend_texture_face(backend, id, face) : NULL;
@@ -1644,7 +1647,7 @@ void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id, uint8_
     texture->mag_filter = mag_filter;
     texture->wrap_s = GL_CLAMP_TO_EDGE;
     texture->wrap_t = GL_CLAMP_TO_EDGE;
-    texture->gl13_sampler = 0U;
+    texture->gl13_sampler = unsupported ? 1U : 0U;
     texture->gl13_class = klass;
     texture->lod = *lod;
 }

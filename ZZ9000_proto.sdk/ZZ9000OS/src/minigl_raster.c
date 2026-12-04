@@ -5976,28 +5976,28 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
 
 /* The Texture shadow keeps the sampler state a client set, with or without a
  * RasterIX image. A new or recreated image starts from defaults, so a
- * successful level-0 upload copies the shadow onto it. */
-static void texture_sync_gpu_params(uint32_t id, const Texture *texture_info)
+ * successful level-0 upload copies the shadow onto it.  `face` is
+ * MINIGL_RASTER_FACE_2D for the 2D image of `id` or 0..5 for one face of a
+ * cube, whose image is its own backend entry.  One function, so a rule the 2D
+ * image gets (a base level of another class than level 0, anisotropy) holds
+ * for a face too; only a 2D image of a cube is never drawn as one. */
+static void texture_sync_gpu(uint32_t id, uint32_t face, const Texture *texture_info)
 {
     MiniGLRixTextureLod lod;
-    int lod_ok = texture_rix_lod(texture_info, &lod);
+    int unsupported = !texture_rix_lod(texture_info, &lod) || texture_info->max_aniso > 1.0f;
 
-    minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
-                                  texture_info->mag_filter, texture_info->wrap_s,
-                                  texture_info->wrap_t);
-    minigl_rix_backend_tex_gl13(&g_rix, id,
-                                texture_info->cube || texture_info->max_aniso > 1.0f || !lod_ok,
-                                texture_info->levels[0].klass);
-    minigl_rix_backend_tex_lod(&g_rix, id, &lod);
-}
-
-static void texture_sync_gpu_face(uint32_t id, uint8_t face, const Texture *texture_info)
-{
-    MiniGLRixTextureLod lod;
-
-    (void)texture_rix_lod(texture_info, &lod);
-    minigl_rix_backend_sync_face(&g_rix, id, face, texture_info->min_filter,
-                                 texture_info->mag_filter, texture_info->levels[0].klass, &lod);
+    if (face == MINIGL_RASTER_FACE_2D) {
+        minigl_rix_backend_tex_params(&g_rix, id, texture_info->min_filter,
+                                      texture_info->mag_filter, texture_info->wrap_s,
+                                      texture_info->wrap_t);
+        minigl_rix_backend_tex_gl13(&g_rix, id, unsupported || texture_info->cube,
+                                    texture_info->levels[0].klass);
+        minigl_rix_backend_tex_lod(&g_rix, id, &lod);
+    } else {
+        minigl_rix_backend_sync_face(&g_rix, id, (uint8_t)face, texture_info->min_filter,
+                                     texture_info->mag_filter, texture_info->levels[0].klass,
+                                     unsupported, &lod);
+    }
 }
 
 /* Faces missing from the RasterIX pool are uploaded from the CPU store.
@@ -6016,7 +6016,7 @@ static void cube_ensure_gpu(uint32_t id)
         if (info == NULL || info->levels[0].size == 0U)
             continue;
         if (minigl_rix_backend_face_resident(&g_rix, id, (uint8_t)face)) {
-            texture_sync_gpu_face(id, (uint8_t)face, info);
+            texture_sync_gpu(id, face, info);
             continue;
         }
         for (level = 0U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS && info->levels[level].size != 0U; ++level) {
@@ -6030,7 +6030,7 @@ static void cube_ensure_gpu(uint32_t id)
             }
         }
         if (level != 0U)
-            texture_sync_gpu_face(id, (uint8_t)face, info);
+            texture_sync_gpu(id, face, info);
     }
 }
 
@@ -6074,7 +6074,7 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
             }
         }
         if (level != 0U)
-            texture_sync_gpu_params(id, texture_info);
+            texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     }
     minigl_rix_backend_bind_texture(&g_rix, unit, id);
 }
@@ -6144,7 +6144,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
         minigl_rix_backend_bind_texture(&g_rix, 0U, 0U);
         minigl_rix_backend_bind_texture(&g_rix, 1U, 0U);
     } else {
-        texture_sync_gpu_params(id, texture_info);
+        texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     }
 }
 
@@ -6260,7 +6260,7 @@ void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler)
         texture_info->max_lod = sampler->max_lod;
         texture_info->max_aniso = sampler->max_anisotropy;
     }
-    texture_sync_gpu_params(id, first);
+    texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, first);
     if (first->cube)
         cube_ensure_gpu(id);
 }
@@ -6718,11 +6718,11 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
         if (minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level,
                 (const uint32_t *)(g_buffers.texture_pool + pool_offset),
                 width, height, texture_gpu_format(image)))
-            texture_sync_gpu_face(id, (uint8_t)face, texture_info);
+            texture_sync_gpu(id, face, texture_info);
     } else if (minigl_rix_backend_upload_texture(&g_rix, id, level,
                                           (const uint32_t *)(g_buffers.texture_pool + pool_offset),
                                           width, height, texture_gpu_format(image)))
-        texture_sync_gpu_params(id, texture_info);
+        texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     return 1;
 }
 
@@ -6783,14 +6783,14 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
             minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level, dest,
                                            image->width, image->height,
                                            texture_gpu_format(image)))
-            texture_sync_gpu_face(id, (uint8_t)face, texture_info);
+            texture_sync_gpu(id, face, texture_info);
     } else if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
                                              width, height, rgba_pixels,
                                              image->width, image->height) &&
         minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
                                           image->width, image->height,
                                           texture_gpu_format(image)) && level == 0U)
-        texture_sync_gpu_params(id, texture_info);
+        texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     return 1;
 }
 

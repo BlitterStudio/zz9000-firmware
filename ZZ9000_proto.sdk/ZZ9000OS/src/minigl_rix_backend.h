@@ -413,6 +413,7 @@ int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend,
 void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id,
                                   uint8_t face, uint16_t min_filter,
                                   uint16_t mag_filter, uint8_t klass,
+                                  int unsupported,
                                   const MiniGLRixTextureLod *lod);
 /* Retarget the open cube op at `face`, or start a new op when the current
  * one already has triangles.  Consecutive triangles of one face share an op. */

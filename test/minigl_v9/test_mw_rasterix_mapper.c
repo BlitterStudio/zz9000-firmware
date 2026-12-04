@@ -5277,7 +5277,7 @@ static void test_rasterix_cube_abort_removes_every_op(void)
     memset(&lod, 0, sizeof(lod));
     for (face = 0U; face < 6U; ++face) {
         assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 0, texels, 8, 8, 0));
-        minigl_rix_backend_sync_face(&backend, 1, (uint8_t)face, 0x2600U, 0x2600U, 0, &lod);
+        minigl_rix_backend_sync_face(&backend, 1, (uint8_t)face, 0x2600U, 0x2600U, 0, 0, &lod);
     }
     memset(&state, 0, sizeof(state));
     state.depth_bits = 24U;
@@ -5453,7 +5453,7 @@ static void cube_opaque_backend(MiniGLRixBackend *backend, MiniGLRixPlatform *pl
             assert(minigl_rix_backend_upload_face(backend, 1, (uint8_t)face, (uint16_t)level,
                                                   opaque, (uint16_t)(size >> level),
                                                   (uint16_t)(size >> level), 0));
-        minigl_rix_backend_sync_face(backend, 1, (uint8_t)face, min_filter, 0x2600U, 0, &lod);
+        minigl_rix_backend_sync_face(backend, 1, (uint8_t)face, min_filter, 0x2600U, 0, 0, &lod);
     }
     minigl_rix_backend_bind_texture(backend, 0U, 1U);
 }
@@ -5705,7 +5705,7 @@ static void stored_alpha_case(int cube)
                 assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 0, &opaque, 1,
                                                       1, format));
                 minigl_rix_backend_sync_face(&backend, 1, (uint8_t)face, 0x2600U, 0x2600U,
-                                             rgb ? ZZ9K_MGL_TEXCLASS_RGB : 0U, &lod);
+                                             rgb ? ZZ9K_MGL_TEXCLASS_RGB : 0U, 0, &lod);
             }
         } else {
             setup_mock_platform(&s_mock, &platform);
@@ -5754,6 +5754,66 @@ static void test_rasterix_stored_alpha_follows_updates(void)
     stored_alpha_case(1);
 }
 
+/* Six faces of a 2x2 level 0 and a 1x1 level 1, each level with its own
+ * internal format. */
+static void cube_upload_chain(mw_ctx *c, uint32_t name, uint32_t internal0, uint32_t internal1)
+{
+    static const uint8_t texels[16] = { 0x20, 0x40, 0x60, 0x80, 0x20, 0x40, 0x60, 0x80,
+                                        0x20, 0x40, 0x60, 0x80, 0x20, 0x40, 0x60, 0x80 };
+    unsigned face, level;
+
+    for (face = 0U; face < 6U; ++face) {
+        for (level = 0U; level < 2U; ++level) {
+            unsigned dim = 2U >> level;
+            uint32_t data = dim * dim * 4U;
+            uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + data);
+
+            mw_put_be32(s_wire + 24, name);
+            mw_put_be32(s_wire + 28, face);
+            mw_put_be32(s_wire + 32, level);
+            mw_put_be32(s_wire + 36, level ? internal1 : internal0);
+            mw_put_be32(s_wire + 40, dim);
+            mw_put_be32(s_wire + 44, dim);
+            mw_put_be32(s_wire + 48, 0x1908U);
+            mw_put_be32(s_wire + 52, 0x1401U);
+            mw_put_be32(s_wire + 56, 1U);
+            mw_put_be32(s_wire + 80, data);
+            memcpy(s_wire + 84, texels, data);
+            assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+        }
+    }
+    wrap_params(c, name, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+}
+
+/* A selected base level of another class than level 0 keeps the draw on the
+ * CPU for a cube as for a 2D texture: the RasterIX face keeps level 0's
+ * storage and class.  RGB level 0, RGBA level 1, base level 1, alpha test. */
+static void test_rasterix_cube_base_level_class_follows_2d(void)
+{
+    static const float pos_x[3][3] = { { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 } };
+    unsigned base;
+
+    for (base = 0U; base < 2U; ++base) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+
+        cube_upload_chain(c, 1, 0x1907U, 0x1908U);
+        if (base)
+            wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        wrap_alpha_test(c);
+        cube_capture_begin();
+        cube_draw_dirs(c, pos_x);
+        cube_capture_end();
+        if (minigl_raster_draws_hardware() != (base ? 0U : 1U) ||
+            minigl_raster_draws_software() != (base ? 1U : 0U)) {
+            fprintf(stderr, "FAIL cube base level %u: hw=%u sw=%u\n", base,
+                    minigl_raster_draws_hardware(), minigl_raster_draws_software());
+            assert(0);
+        }
+        wrap_close(c);
+    }
+}
+
 static void test_rasterix_cube_review_findings(void)
 {
     test_rasterix_cube_refused_draw_leaves_nothing_queued();
@@ -5768,6 +5828,7 @@ static void test_rasterix_cube_review_findings(void)
     test_rasterix_cube_combine_checks_every_face();
     test_rasterix_cube_classic_checks_every_face();
     printf("PASS: test_rasterix_cube_review_findings\n");
+    test_rasterix_cube_base_level_class_follows_2d();
 }
 
 int main(void)
