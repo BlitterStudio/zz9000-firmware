@@ -315,6 +315,7 @@ module RasterIXRenderCore #(
     wire             dataInTriangleInterpolator;
     wire             startRendering;
     wire             rasterizerRunning;
+    wire             confStencilBufferEnable; // Used by the parser before the config block below
     CommandParser commandParser (
         .aclk(aclk),
         .resetn(resetn),
@@ -513,7 +514,6 @@ module RasterIXRenderCore #(
     wire [STENCIL_WIDTH - 1 : 0]                confStencilBufferMask;
     wire                                        confDepthBufferEnable;
     wire                                        confColorBufferEnable;
-    wire                                        confStencilBufferEnable;
     assign confFeatureEnable = renderConfigs[OP_RENDER_CONFIG_FEATURE_ENABLE +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confFragmentPipelineConfig = renderConfigs[OP_RENDER_CONFIG_FRAGMENT_PIPELINE +: OP_RENDER_CONFIG_REG_WIDTH];
     assign confFragmentPipelineFogColor = renderConfigs[OP_RENDER_CONFIG_FRAGMENT_FOG_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
@@ -1684,6 +1684,11 @@ module RasterIXRenderCore #(
 
     localparam FRAMEBUFFER_FRAGMENT_WIDTH = INDEX_WIDTH + (SCREEN_POS_WIDTH * 2)
         + PIXEL_WIDTH + 1 + DEPTH_WIDTH + 1 + STENCIL_WIDTH + 1 + 1;
+    // A clear that selects the stencil buffer may read the stored stencil
+    // (partial masks). It starts only when the previous fragments are written
+    // and acknowledged by the memory, so the read sees their result.
+    wire framebufferClearMayStart = !ENABLE_STENCIL_ORDERING || !framebufferClearStencilSelect
+        || (!pixelInPipeline && !stencilBufferWritesPending);
 
     FramebufferClear framebufferClear (
         .aclk(aclk),
@@ -1717,7 +1722,7 @@ module RasterIXRenderCore #(
         .m_frag_txpos(framebuffer_clear_wscreenPosX),
         .m_frag_typos(framebuffer_clear_wscreenPosY),
 
-        .apply(framebufferClearApply),
+        .apply(framebufferClearApply && framebufferClearMayStart),
         .applied(framebufferClearApplied)
     );
     defparam framebufferClear.ADDR_WIDTH = INDEX_WIDTH;

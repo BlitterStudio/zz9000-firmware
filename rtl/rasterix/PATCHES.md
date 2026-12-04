@@ -419,7 +419,9 @@ reordering, seeds 1-4).
   nothing). `CommandParser` does not take the triangle fast path while the stencil test is active
   (`serializeTriangles`), and after a clear that selects the stencil buffer the next command waits until no pixel is in
   the pipeline and the stencil buffer reports no pending write (`stencilWritesPending`, upstream `active`). The clear
-  scan takes `EXACT_SCAN` (below).
+  scan takes `EXACT_SCAN` (below). A clear that selects the stencil buffer also does not start until no pixel is in the
+  pipeline and the stencil buffer has no write pending (`framebufferClearMayStart` in the render core), because a partial
+  mask clear reads the stored byte and must see the writes of the preceding triangle.
 - Default build: `ENABLE_STENCIL_ORDERING` (render core and parser, 0 unless the wrapper builds with `ENABLE_STENCIL=1`)
   gates `serializeTriangles`, the fence and `EXACT_SCAN`; with it unset, and with the stencil buffer disabled, the
   elaboration is the upstream one apart from the scissor change below.

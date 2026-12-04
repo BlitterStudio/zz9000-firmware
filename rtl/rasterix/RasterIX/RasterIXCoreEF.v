@@ -328,6 +328,11 @@ module RasterIXCoreEF #(
     wire [PIXEL_WIDTH - 1 : 0]                       m_color_rdata;
     wire [PIPELINE_PIXEL_WIDTH - 1 : 0]              m_color_wdata;
     wire [COLOR_NUMBER_OF_SUB_PIXEL - 1 : 0]         m_color_wstrb;
+    // ZZ9000: byte strobes of the RGB565 word from the reduced colour mask,
+    // G for the high byte and B for the low byte, as the EF wrote them
+    // before the render core took over the mask.  Upstream writes the pixel
+    // only when every colour component is enabled.
+    wire [FRAMEBUFFER_NUMBER_OF_SUB_PIXELS - 1 : 0]  m_color_wstrb_reduced = ColorBufferReduceMask(m_color_wstrb);
     wire                                             m_color_wlast;
     wire [DATA_WIDTH - 1 : 0]                        color_axi_wdata;
     wire [STRB_WIDTH - 1 : 0]                        color_axi_wstrb;
@@ -543,7 +548,7 @@ module RasterIXCoreEF #(
         .s_frag_wlast(m_color_wlast),
         .s_frag_wready(m_color_wready),
         .s_frag_wdata(XXX2RGB565(ColorBufferReduceVec(m_color_wdata))),
-        .s_frag_wstrb({ (PIXEL_WIDTH / 8) { &ColorBufferReduceMask(m_color_wstrb) } }),
+        .s_frag_wstrb(m_color_wstrb_reduced[0 +: (PIXEL_WIDTH / 8)]),
         .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_color_waddr }),
 
         .m_mem_axi_awid(m_color_axi_awid),
