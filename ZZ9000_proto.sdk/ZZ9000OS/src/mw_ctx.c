@@ -3260,6 +3260,13 @@ target_allocation_failed:
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 return 0;
             }
+        } else if (c->state.target.buffer_count == 1U) {
+            /* One storage slot: MW_TARGET left front, back and latest on
+             * it, and it is not slot 0 (back starts at 1).  Rotating to
+             * (back + 1) % 1 would move back to slot 0 and leave the
+             * presented frame in front, so the next frame would read its
+             * predecessor. */
+            next = old_back;
         } else {
             next = (old_back + 1U) % c->state.target.buffer_count;
         }
