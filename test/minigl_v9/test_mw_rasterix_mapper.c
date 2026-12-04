@@ -91,6 +91,12 @@ static uint32_t s_lod_words[8];
  * captured: the texture coordinate at the descriptor's origin of a triangle
  * whose vertices all carry one coordinate. */
 static unsigned s_descriptor_count;
+/* The largest plane magnitude and coordinate in repeats of each descriptor,
+ * see mock_texture_plane_extents, and its Q. */
+static float s_descriptor_plane_extent[8];
+static float s_descriptor_repeat_extent[8];
+static float s_descriptor_plane_q[8];
+static float s_descriptor_step_s[8];
 static float s_descriptor_ratio[8][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
@@ -118,6 +124,60 @@ static void mock_cover_triangle(const uint32_t *words)
             }
             if (inside && x >= 0 && y >= 0 && x < (int32_t)WIDTH && y < (int32_t)HEIGHT)
                 ++s_coverage[HEIGHT - 1U - (uint32_t)y][x];
+        }
+    }
+}
+
+/* The largest |S| or |T| of a descriptor's texture planes, and the largest
+ * |S / Q| or |T / Q| (the coordinate in repeats), over the pixels it covers and
+ * the diagonal neighbour of each, which the mip level step reads. */
+static void mock_texture_plane_extents(const uint32_t *words, float *plane, float *ratio)
+{
+    int32_t bx = (int32_t)(words[RIX_WORD_BB_START] & 0xffffU);
+    int32_t by = (int32_t)(words[RIX_WORD_BB_START] >> 16);
+    int32_t ex = (int32_t)(words[RIX_WORD_BB_END] & 0xffffU);
+    int32_t ey = (int32_t)(words[RIX_WORD_BB_END] >> 16);
+    float value[3], gx[3], gy[3];
+    int32_t x, y;
+    unsigned e, i;
+
+    for (i = 0U; i < 3U; ++i) {
+        memcpy(&value[i], &words[RIX_WORD_TEXTURE + i], sizeof(float));
+        memcpy(&gx[i], &words[RIX_WORD_TEXTURE_X + i], sizeof(float));
+        memcpy(&gy[i], &words[RIX_WORD_TEXTURE_Y + i], sizeof(float));
+    }
+    *plane = 0.0f;
+    *ratio = 0.0f;
+    for (y = by; y < ey; ++y) {
+        for (x = bx; x < ex; ++x) {
+            int inside = 1;
+
+            for (e = 0U; e < 3U && inside; ++e) {
+                int32_t wx = (int32_t)words[RIX_WORD_W_X + e];
+                int32_t wy = (int32_t)words[RIX_WORD_W_Y + e];
+                int32_t val = (int32_t)words[RIX_WORD_W_INIT + e] +
+                              wx * (x - bx) + wy * (y - by);
+                int inc = (wx > 0) || (wx == 0 && wy > 0);
+
+                inside = !((uint32_t)val >> 31) && ((val != 0) || inc);
+            }
+            if (!inside)
+                continue;
+            for (i = 0U; i < 2U; ++i) {
+                unsigned neighbour;
+
+                for (neighbour = 0U; neighbour < 2U; ++neighbour) {
+                    float dx = (float)(x - bx + (int32_t)neighbour);
+                    float dy = (float)(y - by + (int32_t)neighbour);
+                    float a = value[i] + gx[i] * dx + gy[i] * dy;
+                    float q = value[2] + gx[2] * dx + gy[2] * dy;
+
+                    if (fabsf(a) > *plane)
+                        *plane = fabsf(a);
+                    if (fabsf(a / q) > *ratio)
+                        *ratio = fabsf(a / q);
+                }
+            }
         }
     }
 }
@@ -166,6 +226,16 @@ static void mock_render_packet(struct mock_platform *p)
                            sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
                     s_descriptor_ratio[s_descriptor_count][0] = s / q;
                     s_descriptor_ratio[s_descriptor_count][1] = t / q;
+                    mock_texture_plane_extents(descriptor,
+                                               &s_descriptor_plane_extent[s_descriptor_count],
+                                               &s_descriptor_repeat_extent[s_descriptor_count]);
+                    s_descriptor_plane_q[s_descriptor_count] = q;
+                    {
+                        float sx;
+
+                        memcpy(&sx, &descriptor[RIX_WORD_TEXTURE_X], sizeof(sx));
+                        s_descriptor_step_s[s_descriptor_count] = sx / q;
+                    }
                     ++s_descriptor_count;
                 }
             }
@@ -3519,6 +3589,91 @@ static void test_rasterix_wrap_large_coordinates_second_pass(void)
     printf("PASS: test_rasterix_wrap_large_coordinates_second_pass\n");
 }
 
+/* A repeating draw whose triangle spans many repeats.  The planes hold the
+ * coordinates times w / |w|.  The TMU's S3.28 accumulators wrap at 8 and its
+ * perspective unit at 27.7 repeats for equal w: past either the texture jumps
+ * by a fraction of a repeat and the mip level selection reads the step across
+ * the jump at the pixel before it.  Spans the unit holds are centred and
+ * scaled, the rest stay on the CPU. */
+static void test_rasterix_repeat_span_stays_in_range(void)
+{
+    static const struct {
+        float st[3][2];
+        int hardware;
+    } spans[] = {
+        { { { 13.0f, 26.0f }, { 0.0f, 0.0f }, { 26.0f, 0.0f } }, 1 },
+        { { { 0.0f, 0.0f }, { 52.0f, 0.0f }, { 52.0f, 52.0f } }, 1 },
+        { { { -13.0f, 13.0f }, { 13.0f, 13.0f }, { 13.0f, -13.0f } }, 1 },
+        { { { 7.0f, 56.0f }, { 0.0f, 0.0f }, { 56.0f, 0.0f } }, 0 },
+        { { { 1000.5f, 0.0f }, { 0.0f, 1000.5f }, { 500.25f, 500.25f } }, 0 },
+    };
+    static const float small[3][2] = { { 0.5f, 5.25f }, { 0.0f, 0.0f }, { 5.0f, 0.0f } };
+    unsigned index;
+    mw_ctx *c;
+    struct wrap_result r;
+
+    for (index = 0U; index < sizeof(spans) / sizeof(spans[0]); ++index) {
+        unsigned d;
+
+        c = wrap_open(0U);
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        s_wrap_st = spans[index].st;
+        r = wrap_run(c);
+        s_wrap_st = NULL;
+        if (!spans[index].hardware) {
+            assert(r.hardware == 0U && r.software == 1U);
+            wrap_close(c);
+            continue;
+        }
+        wrap_expect_hardware(&r, "repeat across many tiles");
+        assert(s_descriptor_count != 0U);
+        for (d = 0U; d < s_descriptor_count; ++d) {
+            assert(s_descriptor_plane_extent[d] < 6.0f);
+            assert(s_descriptor_repeat_extent[d] < 27.0f);
+        }
+        wrap_close(c);
+    }
+
+    /* Scaling keeps the ratio: the first triangle takes s from 0 to 26 between
+     * its two bottom vertices, 1.6 NDC units or 0.8 * WIDTH pixels apart. */
+    c = wrap_open(0U);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    s_wrap_st = spans[0].st;
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat step");
+    assert(s_descriptor_count == 1U);
+    {
+        float expected = 26.0f / (0.8f * (float)WIDTH);
+
+        if (fabsf(s_descriptor_step_s[0] - expected) >= 0.02f * expected) {
+            fprintf(stderr, "FAIL repeat step: %g per pixel, expected %g\n",
+                    s_descriptor_step_s[0], expected);
+            assert(0);
+        }
+    }
+    wrap_close(c);
+
+    /* A span the whole-tile adjustment handles keeps it: Q stays at the
+     * normalised w of three equal vertices, 1 / sqrt(3). */
+    c = wrap_open(0U);
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    s_wrap_st = small;
+    r = wrap_run(c);
+    s_wrap_st = NULL;
+    wrap_expect_hardware(&r, "repeat across a few tiles");
+    assert(s_descriptor_count == 1U);
+    assert(fabsf(s_descriptor_plane_q[0] - 0.57735027f) < 1e-4f);
+    wrap_close(c);
+    printf("PASS: test_rasterix_repeat_span_stays_in_range\n");
+}
+
 /* ---- LOD metadata follows level definitions ---- */
 
 /* One level of a 4x4 RGBA texture, `size` texels square, solid white with
@@ -3677,6 +3832,7 @@ int main(void)
     test_rasterix_lod_packed_draw();
     test_rasterix_wrap_large_coordinates();
     test_rasterix_wrap_large_coordinates_second_pass();
+    test_rasterix_repeat_span_stays_in_range();
     test_rasterix_lod_level_redefinition();
     test_rasterix_wrap_incomplete_chain();
     test_rasterix_lod_alpha_loss_in_selected_level();

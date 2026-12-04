@@ -1193,6 +1193,50 @@ static void test_many_small_textured_draws_flush_instead_of_refusing(void)
     assert(model.packet_count >= 2U);
 }
 
+/* A repeat triangle spanning more repeats than the TMU holds sends its draw
+ * to the CPU while nothing of the draw is submitted.  Once a continuing flush
+ * has submitted part of the draw, a CPU redraw would draw that part twice, so
+ * the triangle stays on RasterIX with the legacy coordinate adjustment. */
+static void test_wide_repeat_after_partial_submission(void)
+{
+    MiniGLRixBackend backend;
+    static struct model model;
+    static uint32_t source[64U * 64U];
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    MiniGLRixVertex wide_a = a, wide_b = b, wide_c = c;
+    unsigned triangle, packets;
+
+    wide_b.s = 1000.5f;
+    wide_c.t = 1000.5f;
+    init_backend(&backend, &model, MINIGL_RIX_TEXTURE_PAGES);
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, source, 64U,
+                                              64U, ZZ9K_MGL_TEX_INTERNAL_RGB));
+    minigl_rix_backend_tex_params(&backend, 1U, GL_NEAREST, GL_NEAREST,
+                                  0x2901U, 0x2901U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = 0x1e01U;
+    minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    minigl_rix_backend_set_state(&backend, &state);
+
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(!minigl_rix_backend_add_triangle(&backend, &wide_a, &wide_b, &wide_c));
+    minigl_rix_backend_abort_draw(&backend);
+
+    packets = model.packet_count;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    for (triangle = 0U; model.packet_count == packets; ++triangle) {
+        assert(triangle < 4096U);
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    }
+    assert(minigl_rix_backend_add_triangle(&backend, &wide_a, &wide_b, &wide_c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+}
+
 /* Consecutive ops with identical state emit it once; a state change emits
  * again.  Counted by feature-enable writes: one per emitted state plus the
  * fence's. */
@@ -4464,6 +4508,7 @@ int main(void)
     test_clear_preserves_depth_feature();
     test_overflow_splits_with_reload();
     test_many_small_textured_draws_flush_instead_of_refusing();
+    test_wide_repeat_after_partial_submission();
     test_repeated_state_is_emitted_once();
     test_depth_mapping_and_ordering();
     test_fallback_reasons_and_logging();

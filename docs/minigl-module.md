@@ -258,6 +258,25 @@ vertex whose ratio on a mirrored or border axis reaches 32768, half of what
 the TMU's S16.15 coordinate holds, sends the draw to the CPU. This applies to
 unit 0 and to the second pass of the lightmap path alike.
 
+A triangle of a plain repeat draw (repeat on both axes, no extended wrap, unit
+Q) that spans many repeats needs the same care. The TMU interpolates S, T and
+Q in S3.28 accumulators that wrap at 8, and the ratio S/Q that its perspective
+unit computes wraps at 16 to 32 repeats: 27.7 when the three vertices have the
+same w, as in a 2D draw. Past either limit the texture jumps part way across
+the triangle. Because RasterIX takes the mip level from the step to the
+pixel's diagonal neighbour, the last pixel before the jump reads the jump as a
+step of dozens of texels and selects a far coarser level; on a quad that is
+one row and one column of pixels. When the whole-tile subtraction of setup
+would leave a coordinate above 6 in magnitude, the firmware subtracts the
+whole repeats of the triangle's centre instead and scales S, T and Q together
+by a power of two. A triangle that still reaches more than 27 repeats from its
+centre (15 when w differs between its vertices) sends its draw to the CPU. A
+draw too large for one command buffer is submitted in parts while it is
+recorded, and the CPU cannot redraw only the rest of it. When such a triangle
+comes after the first part has gone to RasterIX, it is drawn there with the
+whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q scaled by a
+power of two), and its texture can jump where the planes wrap.
+
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
 image without it has the render-config registers 0 to 18 only. The firmware

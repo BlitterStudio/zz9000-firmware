@@ -130,6 +130,43 @@ rix_setup_texture_planes(RixTriangle *triangle, const RixVertex *v0,
                   RIX_WORD_TEXTURE_Y + i, tex0[i], tex1[i], tex2[i], normals);
 }
 
+/* One axis of rix_setup_texture_exceeds: the whole-tile adjustment above moves
+ * every coordinate by the truncated minimum (below -4) and maximum (above 4). */
+static int rix_axis_exceeds(const float *c, unsigned count, float limit)
+{
+    float min_c = c[0], max_c = c[0], shift = 0.0f;
+    unsigned i;
+
+    for (i = 1U; i < count; ++i) {
+        if (c[i] < min_c) min_c = c[i];
+        if (c[i] > max_c) max_c = c[i];
+    }
+    if (min_c >= -4.0f && max_c <= 4.0f)
+        return 0;
+    if (isfinite(min_c) && min_c < -4.0f)
+        shift += truncf(min_c);
+    if (isfinite(max_c) && max_c > 4.0f)
+        shift += truncf(max_c);
+    for (i = 0U; i < count; ++i)
+        if (fabsf(c[i] - shift) > limit)
+            return 1;
+    return 0;
+}
+
+int rix_setup_texture_exceeds(const RixVertex *v, unsigned count, float limit)
+{
+    float s[3], t[3];
+    unsigned i;
+
+    if (count == 0U || count > 3U)
+        return 0;
+    for (i = 0U; i < count; ++i) {
+        s[i] = v[i].s;
+        t[i] = v[i].t;
+    }
+    return rix_axis_exceeds(s, count, limit) || rix_axis_exceeds(t, count, limit);
+}
+
 
 int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
                        const RixVertex *v1, const RixVertex *v2,

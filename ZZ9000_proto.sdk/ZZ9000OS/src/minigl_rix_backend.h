@@ -253,6 +253,8 @@ typedef struct MiniGLRixBackend {
     uint8_t available;
     uint8_t force_cpu;
     uint8_t collecting;
+    /* A continuing flush has submitted part of the draw being recorded. */
+    uint8_t draw_submitted;
     uint8_t frame_active;
     uint8_t needs_color_read;
     uint8_t needs_depth_read;

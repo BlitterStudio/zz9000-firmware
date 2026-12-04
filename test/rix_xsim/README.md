@@ -230,9 +230,10 @@ full matrix, the stream-level MMIO frame) byte for byte.
 ## Captured MiniGL scenes
 
 Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
-run `test/minigl_v9/rix_v9_capture OUT`. It emits `blended_quad`, `gears`,
-`textured_lightmap`, `plain_textured`, `glquake_like`, `wrap_mirror`,
-`wrap_border` and `lod_levels` directories containing `commands.hex`,
+run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
+`gears`, `textured_lightmap`, `plain_textured`, `glquake_like`, `wrap_mirror`,
+`wrap_border`, `lod_levels` and `mip_levels` directories (only the named ones
+when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
 
@@ -278,11 +279,25 @@ CPU's and RasterIX's rounding points.  The capture checks the register-19
 word of each quad and the CPU level colours.  On the replay every quad
 sampled its expected level except one full row and one full column in each of
 the two biased quads (446 pixels), which RasterIX drew one level coarser.
-The same capture without LOD controls (five plain mipmapped quads, no
-register 19) also has a row and a column of wrong levels in one quad, and a
-few single pixels in another, on the RTL before these patches, and its frame
-is byte-identical on the patched RTL.  The difference therefore predates the
-LOD register; its cause is not identified yet.
+`mip_levels` draws the same five quads without LOD controls: no register 19
+and texture capability 0.  The footprints are 2.1, 4.3, 7.5, 14.9 and 29.9
+level 0 texels per pixel (log2 1.1, 2.1, 2.9, 3.9 and 4.9), so the quads show
+levels 1 to 5.  The replay before the firmware change below had a row and a
+column of level 5 in the level 4 quad (223 pixels) and four single pixels of
+level 4 in the level 5 quad.  The same row, column and pixels appeared on the
+RTL before the LOD patches, so the difference predates the LOD register.  Its
+cause is the texture coordinate range of the triangles.  The quads span 26 and
+52 repeats (30 and 15 for the two biased quads of `lod_levels`), and setup
+subtracted whole tiles but left planes of up to 26 repeats.  The TMU's S3.28
+accumulators wrap at 8, and the ratio its perspective unit computes wraps at
+27.7 repeats when w is equal, so the texture jumped part way across the quad
+and the pixel before the jump read a step of 28 repeats (accumulators) or 55
+(ratio).  `LodCalculator`
+keeps 15 bits of that step and picked a coarser level (a finer one where both
+axes wrapped at once).  The firmware now subtracts the whole repeats of the
+triangle's centre and scales S, T and Q together (`backend_tile_texcoords` in
+`minigl_rix_backend.c`).  The replays of both scenes on 2026-12-04 show every
+pixel at its CPU level.
 
 `run_xsim.bat ROOT OUT SCENE LATENCY` automatically selects capture mode when
 `OUT\SCENE\commands.hex` (or the singular `command.hex`) and `ddr.hex` exist.
