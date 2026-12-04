@@ -54,7 +54,12 @@ enum {
     ZZ9K_MGL_FALLBACK_DRAW_REJECTED = 11,
     /* GL 1.3 texturing state or sampler parameters RasterIX cannot render. */
     ZZ9K_MGL_FALLBACK_GL13_TEXTURE = 12,
-    ZZ9K_MGL_FALLBACK_MAX = 13
+    /* The bound texture (or a face of a bound cube map) has no level 0 image,
+     * so the RasterIX pool holds nothing for it.  Values are only appended:
+     * the numbers above are exported through the status block and the
+     * profile line. */
+    ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0 = 13,
+    ZZ9K_MGL_FALLBACK_MAX = 14
 };
 
 #define ZZ9K_MGL_WIRE_TEXTURE_2D 0x0DE1U

@@ -5145,6 +5145,7 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
     case ZZ9K_MGL_FALLBACK_FORCED_CPU: return "forced CPU";
     case ZZ9K_MGL_FALLBACK_DRAW_REJECTED: return "draw rejected";
     case ZZ9K_MGL_FALLBACK_GL13_TEXTURE: return "gl13 texturing";
+    case ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0: return "texture without level 0";
     default: return "unknown";
     }
 }
@@ -5206,6 +5207,9 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
             backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
             backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
 
+        /* Not resident is all the backend can tell.  The rasterizer renames
+         * the reason when the application never defined level 0 (see
+         * rix_texture_reason in minigl_raster.c). */
         if (tex == NULL)
             return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
         reason = backend_texture_lod_fallback(backend, tex);

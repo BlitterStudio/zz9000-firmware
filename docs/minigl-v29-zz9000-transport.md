@@ -860,8 +860,9 @@ synchronous ops were processed in the window:
   packet kilobytes, wire commands, triangles queued for RasterIX (`tri`),
   triangles RasterIX setup found empty and dropped (`cull`), draws on
   RasterIX (`hw`) and on the CPU rasterizer (`sw`), the first fallback
-  reason (`fb`, `ZZ9K_MGL_FALLBACK_*`; `11` is an otherwise unmapped draw
-  rejection), and the compact per-reason CPU fallback histogram
+  reason (`fb`, `ZZ9K_MGL_FALLBACK_*`; `8` is a texture the card pool could
+  not hold, `11` is an otherwise unmapped draw rejection, `13` is a bound
+  texture with no level 0 image), and the compact per-reason CPU fallback histogram
   (`fbk=reason:draws/triangles,...`), FIFO command words (`fw`) and
   command-buffer submissions (`sub`),
   texture upload commands (`tx`), texture levels or sub-rectangles written
