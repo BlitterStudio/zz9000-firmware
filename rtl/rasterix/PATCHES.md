@@ -479,6 +479,20 @@ reordering, seeds 1-4).
   Patch 0011 already did this for two slots, so the upstream edit of that file is not taken.
 - `StreamConcatFifo.v`, `TextureCacheDirectMapped.v`: the upstream `OPT_READ_BYPASS` and full-flag changes are taken on top of
   patches 0008 and 0011.
+- Cost of the move, 2026-12-04 stencil builds of master `75648628` (old pin with patches 0001 to 0017) against
+  this tree, same strategies (Vivado 2018.3):
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 old pin | 33,969 | 46,265 | 12,887 (96.89%) | 85 | 77.5 | 0.208 ns | 0.208 ns |
+  | C28 `3e2ee5a` | 33,475 | 45,610 | 12,893 (96.94%) | 83 | 79 | 0.289 ns | 0.158 ns |
+  | E7M old pin | 34,081 | 46,265 | 12,940 (97.29%) | 85 | 77.5 | 0.180 ns | 0.180 ns |
+  | E7M `3e2ee5a` | 33,434 | 45,608 | 12,860 (96.69%) | 83 | 79 | 0.201 ns | 0.201 ns |
+
+  The RasterIX instance goes from 12,652 to 12,123 LUTs, 13,666 to 13,009 registers, 66 to 64 DSPs and 5 to 8
+  RAMB18 (C28); LUT memory drops from 2,708 to 2,577. The slice count barely moves. The C28 overall slack is set
+  by the 150 MHz pixel clock, which this change does not touch; the worst `clk_fpga_0` path is in the
+  rasterizer.
 
 ## Rasterizer: outside walk shortcut and out-of-width pixel drop (fixed-point interpolation only)
 
