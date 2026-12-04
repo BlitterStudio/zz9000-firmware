@@ -21,7 +21,7 @@ that live only in the tree.
 | `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
 | `RasterIX/LodCalculator.v` | `044708b6` | `cc0362dd` |
 | `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `121f3a55` |
-| `RasterIX/PixelPipeline.v` | `1762a567` | `817d7045` |
+| `RasterIX/PixelPipeline.v` | `1762a567` | `5c449df9` |
 | `RasterIX/RasterIXCoreEF.v` | `39e661ff` | `61e12742` |
 | `RasterIX/RasterIXCoreIF.v` | `7577ff5d` | `6bdfd23c` |
 | `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `75aa633d` |
@@ -674,7 +674,11 @@ reordering, seeds 1-4).
   operand selection is registered in a stage of its own in front of the combine-function stage. Before, a texel
   went from the texture-config register through format unpack, source, operand and function muxes into the DSP
   inputs in one clock: the worst `clk_fpga_0` path of the #369 and #370 builds. `TexEnv` is five cycles deep
-  instead of four and the TMU sixteen; the handshake-driven pipeline sees nothing else.
+  instead of four and the TMU sixteen; the handshake-driven pipeline sees nothing else. (4) `PixelPipeline`
+  registers the configuration words of both TMUs once before the TMUs. The command parser applies a
+  render-config write only while no fragment is in the pipeline, so no fragment sees the cycle of delay. With
+  (3) alone, the worst E7M `clk_fpga_0` path started at the same texture-config register and ran through its
+  148-load net into the texel address adders of `TextureSampler` (0.032 ns setup, under the 0.100 ns floor).
 - Default behaviour: register 21 is zero after configuration, and every function except DOT3 computes what it did
   before, one cycle later. DOT3 results change: they are now exact. Firmware routes DOT3 and writes register 21
   only when the wrapper's CSR `0x58` reports `COMBINE` (see `rtl/zz9k_rix/README.md`).
