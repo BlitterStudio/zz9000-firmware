@@ -322,6 +322,25 @@ static uint32_t backend_gl13_texture_flags(const ZZ9KMiniGLPacketSetState *state
     return state->gl13_flags & ~ZZ9K_MGL_GL13_SECONDARY;
 }
 
+/* COMBINE is mapped when its word is valid.  CUBE is a unit-0 cube drawn as
+ * one 2D face texture per triangle; every other GL 1.3 bit stays on the CPU.
+ * A cube with the secondary colour stays there too: the second pass walks the
+ * op's triangles again, and a cube op changes its texture between them. */
+static int backend_gl13_flags_ok(const ZZ9KMiniGLPacketSetState *state)
+{
+    uint32_t flags = backend_gl13_texture_flags(state);
+
+    if ((flags & ~(ZZ9K_MGL_GL13_CUBE | ZZ9K_MGL_GL13_COMBINE)) != 0U)
+        return 0;
+    if ((flags & ZZ9K_MGL_GL13_COMBINE) != 0U &&
+        (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)
+        return 0;
+    if ((flags & ZZ9K_MGL_GL13_CUBE) != 0U &&
+        (state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U)
+        return 0;
+    return 1;
+}
+
 static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
                               RixFragmentState *fragment,
                               RixTexEnvState *environment,
@@ -333,9 +352,7 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     /* RasterIX always stores depth as Z16.  MiniGL's 24/32-bit requests
      * are accepted with that documented precision on this backend. */
     if (state == NULL || fragment == NULL || environment == NULL || features == NULL ||
-        (backend_gl13_texture_flags(state) != 0U &&
-         (backend_gl13_texture_flags(state) != ZZ9K_MGL_GL13_COMBINE ||
-          (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)) ||
+        !backend_gl13_flags_ok(state) ||
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
         (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_1 |
@@ -459,10 +476,10 @@ static MiniGLRixTexture *backend_texture(MiniGLRixBackend *backend, uint32_t id)
      * or eviction that moved or reused it cannot return a stale texture, and
      * a hint another id shares or one never set (slot 0) just misses.  The
      * hints belong to the backend and start zeroed with it. */
-    if (cached->valid && !cached->deleted && cached->id == id)
+    if (cached->valid == 1U && !cached->deleted && cached->id == id)
         return cached;
     for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index)
-        if (backend->textures[index].valid && !backend->textures[index].deleted &&
+        if (backend->textures[index].valid == 1U && !backend->textures[index].deleted &&
             backend->textures[index].id == id) {
             *hint = (uint16_t)index;
             return &backend->textures[index];
@@ -470,6 +487,47 @@ static MiniGLRixTexture *backend_texture(MiniGLRixBackend *backend, uint32_t id)
     return NULL;
 }
 
+static __attribute__((noinline)) MiniGLRixTexture *
+backend_texture_face(MiniGLRixBackend *backend, uint32_t id, uint8_t face)
+{
+    uint32_t key = id * 6U + face;
+    uint16_t *hint = &backend->texture_hint[key % MINIGL_RIX_TEXTURE_HINTS];
+    MiniGLRixTexture *cached = &backend->textures[*hint];
+    size_t index;
+
+    if (face > 5U)
+        return NULL;
+    if (cached->valid == 2U + face && !cached->deleted && cached->id == id)
+        return cached;
+    for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index)
+        if (backend->textures[index].valid == 2U + face &&
+            !backend->textures[index].deleted &&
+            backend->textures[index].id == id) {
+            *hint = (uint16_t)index;
+            return &backend->textures[index];
+        }
+    return NULL;
+}
+
+/* All six faces resident at one square size, with level 0 defined. */
+static int backend_cube_faces_ready(const MiniGLRixBackend *backend, uint32_t id)
+{
+    const MiniGLRixTexture *first = backend_texture_face((MiniGLRixBackend *)backend, id, 0U);
+    uint8_t face;
+
+    if (first == NULL || (first->levels & 1U) == 0U || first->width != first->height)
+        return 0;
+    for (face = 1U; face < 6U; ++face) {
+        const MiniGLRixTexture *other =
+            backend_texture_face((MiniGLRixBackend *)backend, id, face);
+
+        if (other == NULL || (other->levels & 1U) == 0U ||
+            other->width != first->width || other->height != first->height ||
+            other->format != first->format)
+            return 0;
+    }
+    return 1;
+}
 static MiniGLRixTexture *backend_recorded_texture(MiniGLRixBackend *backend,
                                                    const MiniGLRixRecordedOp *op,
                                                    unsigned int unit)
@@ -541,7 +599,8 @@ static int texture_level_resampled(const MiniGLRixTexture *texture, uint8_t leve
  * when the image reports the WRAP capability, and only on a base image that
  * was stored at its own size (a resampled one keeps them on the CPU).  The
  * LOD controls (base level, max level, min and max LOD) exist only when it
- * reports the LOD capability.  Anisotropy and cube maps are never available. */
+ * reports the LOD capability.  Anisotropy is never available.  A cube map is
+ * not sampled as one texture: each face is a 2D entry with clamp-to-edge. */
 static int texture_sampler_supported(const MiniGLRixBackend *backend,
                                      const MiniGLRixTexture *texture)
 {
@@ -733,6 +792,10 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     uint8_t loss;
     int one_texel;
 
+    uint32_t flags = backend_gl13_texture_flags(state);
+    uint32_t rest = flags & ~ZZ9K_MGL_GL13_CUBE;
+    int cube = (flags & ZZ9K_MGL_GL13_CUBE) != 0U;
+
     /* Pass B must cover exactly the fragments pass A wrote. A blend, an
      * alpha test or a stencil test would have to see the colour sum, and the
      * lightmap path already uses the second pass. With depth writes, EQUAL
@@ -748,14 +811,19 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
                                   ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U ||
          backend_secondary_depth_cpu(state)))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (backend_gl13_texture_flags(state) == 0U)
+    if (!backend_gl13_flags_ok(state))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (cube && !backend_cube_faces_ready(backend, backend->bound_texture))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (rest == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
-    if (backend_gl13_texture_flags(state) != ZZ9K_MGL_GL13_COMBINE ||
+    if (rest != ZZ9K_MGL_GL13_COMBINE ||
         (state->rix_combine_word & RIX_COMBINE_VALID) == 0U ||
         ((inputs & RIX_COMBINE_EXTENDED) != 0U && !backend_combine_capable(backend)))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     inputs &= ~RIX_COMBINE_EXTENDED;
-    tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+    tex = cube ? backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
+                 backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
     if (!tex || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
     if (!texture_sampler_supported(backend, tex) ||
@@ -1286,10 +1354,10 @@ static int backend_drain_for(MiniGLRixBackend *backend, MiniGLProfileFeedWait re
     return result;
 }
 
-int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
-                                      uint16_t level, const uint32_t *rgba,
-                                      uint16_t width, uint16_t height,
-                                      uint16_t format)
+static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
+                                  int cube, uint8_t face, uint16_t level,
+                                  const uint32_t *rgba, uint16_t width,
+                                  uint16_t height, uint16_t format)
 {
     static uint32_t scaled[256U * 256U];
     MiniGLRixTexture *texture;
@@ -1299,12 +1367,12 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     uint32_t bytes;
 
     if (backend == NULL || rgba == NULL || width == 0U || height == 0U ||
-        backend->error)
+        backend->error || (cube && face > 5U))
         return 0;
     if (backend->platform.texture_memory == NULL &&
         !backend_grow_texture_pool(backend, MINIGL_RIX_TEXTURE_PAGE_BYTES))
         return 0;
-    texture = backend_texture(backend, id);
+    texture = cube ? backend_texture_face(backend, id, face) : backend_texture(backend, id);
     if (level == 0U) {
         uint8_t width_log2;
         uint8_t height_log2;
@@ -1346,10 +1414,12 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         }
         if (texture == NULL)
             return 0;
+        if (cube)
+            texture->valid = (uint8_t)(2U + face);
         texture->min_filter = min_filter;
         texture->mag_filter = mag_filter;
-        texture->wrap_s = wrap_s;
-        texture->wrap_t = wrap_t;
+        texture->wrap_s = cube ? GL_CLAMP_TO_EDGE : wrap_s;
+        texture->wrap_t = cube ? GL_CLAMP_TO_EDGE : wrap_t;
         texture->width = out_width;
         texture->height = out_height;
         texture->width_log2 = width_log2;
@@ -1429,6 +1499,74 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, bytes);
     backend_touch_texture(backend, texture);
     return 1;
+}
+
+int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
+                                      uint16_t level, const uint32_t *rgba,
+                                      uint16_t width, uint16_t height,
+                                      uint16_t format)
+{
+    return backend_upload_texture(backend, id, 0, 0U, level, rgba, width, height, format);
+}
+
+int minigl_rix_backend_upload_face(MiniGLRixBackend *backend, uint32_t id,
+                                   uint8_t face, uint16_t level,
+                                   const uint32_t *rgba, uint16_t width,
+                                   uint16_t height, uint16_t format)
+{
+    return backend_upload_texture(backend, id, 1, face, level, rgba, width, height, format);
+}
+
+static void backend_drop_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture)
+{
+    if (texture == NULL)
+        return;
+    texture->deleted = 1U;
+    if (texture->pin_count == 0U)
+        backend_release_texture(backend, texture);
+}
+
+void minigl_rix_backend_delete_face(MiniGLRixBackend *backend, uint32_t id, uint8_t face)
+{
+    if (backend == NULL)
+        return;
+    backend_drop_texture(backend, backend_texture_face(backend, id, face));
+}
+
+void minigl_rix_backend_delete_faces(MiniGLRixBackend *backend, uint32_t id)
+{
+    uint8_t face;
+
+    if (backend == NULL)
+        return;
+    for (face = 0U; face < 6U; ++face)
+        minigl_rix_backend_delete_face(backend, id, face);
+    if (backend->bound_texture == id)
+        backend->bound_texture = 0U;
+}
+
+int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend, uint32_t id,
+                                     uint8_t face)
+{
+    return backend != NULL &&
+           backend_texture_face((MiniGLRixBackend *)backend, id, face) != NULL;
+}
+
+void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id, uint8_t face,
+                                  uint16_t min_filter, uint16_t mag_filter, uint8_t klass,
+                                  const MiniGLRixTextureLod *lod)
+{
+    MiniGLRixTexture *texture = backend ? backend_texture_face(backend, id, face) : NULL;
+
+    if (texture == NULL || lod == NULL)
+        return;
+    texture->min_filter = min_filter;
+    texture->mag_filter = mag_filter;
+    texture->wrap_s = GL_CLAMP_TO_EDGE;
+    texture->wrap_t = GL_CLAMP_TO_EDGE;
+    texture->gl13_sampler = 0U;
+    texture->gl13_class = klass;
+    texture->lod = *lod;
 }
 
 static int backend_allocate_pages_without_drain(MiniGLRixBackend *backend,
@@ -3375,7 +3513,7 @@ static void backend_direct_op(MiniGLRixBackend *backend)
     size_t mark;
     int ok;
 
-    if (op->two_pass || backend->packet_ops != index)
+    if (op->cube || op->two_pass || backend->packet_ops != index)
         return;
     if (!backend->packet_held && (index != 0U || !backend_reserve_packet(backend)))
         return;
@@ -3419,7 +3557,9 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         return 0;
     memset(lod, 0, sizeof(lod));
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
-        texture0 = backend_texture(backend, backend->bound_texture);
+        texture0 = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
+            backend_texture_face(backend, backend->bound_texture, backend->cube_face) :
+            backend_texture(backend, backend->bound_texture);
         if (texture0 == NULL || !texture_filter_supported(backend, texture0) ||
             !texture_border_exact(texture0, backend->state.tex_env_mode[0],
                                   backend->state.enabled_flags) ||
@@ -3468,6 +3608,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     op->secondary = (uint8_t)secondary;
     op->batched = (uint8_t)batched;
     op->inherits_state = (uint8_t)inherits;
+    op->cube = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
+               (uint8_t)(1U + backend->cube_face) : 0U;
     memcpy(op->lod, lod, sizeof(lod));
     op->levels_needed[0] = needed[0];
     op->levels_needed[1] = needed[1];
@@ -3559,6 +3701,7 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         !backend_flush(backend, 1))
         return 0;
     backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+    backend->cube_face = 0U;
     if (!backend_record_draw(backend))
         return 0;
     backend->reject_stage = MINIGL_RIX_REJECT_NONE;
@@ -3737,6 +3880,93 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
     return 1;
 }
 
+/* S, T and Q of a cube face are one projective coordinate.  Setup subtracts
+ * whole tiles from S and T above 4 and leaves Q alone, which would change
+ * S/Q.  Scale all three by the same power of two so the planes stay inside
+ * the TMU accumulators and the ratio does not move.  Faces are clamped, so
+ * the ratio itself stays in [0, 1]. */
+static __attribute__((noinline, cold)) int backend_scale_cube_coords(RixVertex *v)
+{
+    float extent = 0.0f;
+    float scale;
+    int exp;
+    unsigned i;
+
+    for (i = 0U; i < 3U; ++i) {
+        float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
+
+        if (!isfinite(v[i].s) || !isfinite(v[i].t) || !(v[i].q > 0.0f))
+            return 0;
+        if (s > extent) extent = s;
+        if (t > extent) extent = t;
+        if (q > extent) extent = q;
+    }
+    if (!(extent > 4.0f))
+        return 1;
+    (void)frexpf(extent, &exp);
+    scale = ldexpf(1.0f, 2 - exp);
+    for (i = 0U; i < 3U; ++i) {
+        v[i].s *= scale;
+        v[i].t *= scale;
+        v[i].q *= scale;
+    }
+    return 1;
+}
+
+int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
+{
+    MiniGLRixRecordedOp *op;
+    MiniGLRixTexture *texture;
+    RixTextureLodState lod;
+    uint16_t needed;
+
+    if (backend == NULL || !backend->collecting || face > 5U)
+        return 0;
+    op = &backend->ops[backend->op_count - 1U];
+    if (!op->cube)
+        return 0;
+    if (op->cube == 1U + face)
+        return 1;
+    backend->cube_face = face;
+    texture = backend_texture_face(backend, backend->bound_texture, face);
+    if (texture == NULL || !texture_filter_supported(backend, texture) ||
+        !texture_lod_plan(backend, texture, backend->state.lod_bias[0], &lod, &needed))
+        return 0;
+    if (op->triangle_count == 0U) {
+        uint16_t slot = (uint16_t)(texture - backend->textures);
+
+        /* begin_draw recorded whatever cube_face was then, usually +X.
+         * A same-slot inherit must not survive a retarget: the emit would
+         * keep the previous face's pages. */
+        if (op->inherits_state && op->texture_slot != slot) {
+            size_t stencil_words =
+                (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) ? 2U : 0U;
+
+            op->inherits_state = 0U;
+            backend->command_words_estimate +=
+                33U + backend_capability_words(backend) + stencil_words + texture->page_count;
+        }
+        op->texture_slot = slot;
+        op->texture_incarnation = texture->incarnation;
+        op->min_filter = texture->min_filter;
+        op->mag_filter = texture->mag_filter;
+        op->wrap_s = texture->wrap_s;
+        op->wrap_t = texture->wrap_t;
+        op->lod[0] = lod;
+        op->levels_needed[0] = needed;
+        op->cube = (uint8_t)(1U + face);
+        if (backend->recorded_pins[op->texture_slot] == 0U) {
+            backend->recorded_pins[op->texture_slot] = 1U;
+            ++texture->pin_count;
+        }
+        backend_touch_texture(backend, texture);
+        return 1;
+    }
+    if (backend->op_count == MINIGL_RIX_MAX_OPS && !backend_flush(backend, 1))
+        return 0;
+    return backend_record_draw(backend);
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -3788,7 +4018,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   c->rgba, c->s, c->t, c->q};
         if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
                                        op->state.rix_combine_inputs != 0U,
-                                       !backend->draw_submitted, vertices, 3U)) {
+                                       !backend->draw_submitted, vertices, 3U) ||
+            (__builtin_expect(op->cube != 0U, 0) && !backend_scale_cube_coords(vertices))) {
             backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
             return 0;
         }
@@ -4604,7 +4835,10 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
             return reason;
     }
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
-        const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+        const MiniGLRixTexture *tex =
+            (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
+            backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
+            backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
 
         if (tex != NULL &&
             (!texture_sampler_supported(backend, tex) ||
@@ -4638,7 +4872,10 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if (backend->state.blend_equation != GL_FUNC_ADD)
         return ZZ9K_MGL_FALLBACK_BLEND_EQUATION;
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
-        const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
+        const MiniGLRixTexture *tex =
+            (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
+            backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
+            backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
         RixTextureLodState lod;
         uint16_t needed;
 
@@ -4706,5 +4943,9 @@ void minigl_rix_backend_test_retire_fences(MiniGLRixBackend *backend)
 uint8_t minigl_rix_backend_test_command_buffer_count(const MiniGLRixBackend *backend)
 {
     return backend == NULL ? 0U : backend->command_buffer_count;
+}
+size_t minigl_rix_backend_test_command_words(const MiniGLRixBackend *backend)
+{
+    return backend == NULL ? 0U : backend->command_words_estimate;
 }
 #endif

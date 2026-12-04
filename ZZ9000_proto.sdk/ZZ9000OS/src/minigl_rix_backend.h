@@ -173,6 +173,9 @@ typedef struct MiniGLRixTexture {
     uint8_t width_log2;
     uint8_t height_log2;
     uint8_t format;
+    /* 0 free; 1 a 2D texture; 2 + face (0..5: +X -X +Y -Y +Z -Z) a cube face,
+     * which is its own 2D residency entry.  A 2D lookup matches 1 only, so it
+     * never returns a face and costs no test beyond the one it always had. */
     uint8_t valid;
     uint8_t deleted;
     uint8_t pin_count;
@@ -231,6 +234,7 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t secondary;        /* two-pass: pass 1 adds the secondary colour, no texture */
     uint8_t scissor_empty;
     uint8_t depth_remap;
+    uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
 } MiniGLRixRecordedOp;
 
 
@@ -307,6 +311,7 @@ typedef struct MiniGLRixBackend {
     size_t packet_mark;          /* byte offset in `packet` where the last direct op starts */
     uint8_t packet_held;
     uint8_t packet_buffer;
+    uint8_t cube_face;           /* face the current cube draw samples next */
     /* Fence-pixel cache invalidates issued by retirement polls. */
     uint32_t cache_invalidates;
     uint8_t wait_active;
@@ -386,6 +391,25 @@ void minigl_rix_backend_tex_gl13(MiniGLRixBackend *backend, uint32_t id,
 void minigl_rix_backend_tex_lod(MiniGLRixBackend *backend, uint32_t id,
                                 const MiniGLRixTextureLod *lod);
 void minigl_rix_backend_delete_texture(MiniGLRixBackend *backend, uint32_t id);
+/* One face of a cube map, stored and sampled as its own 2D texture. */
+int minigl_rix_backend_upload_face(MiniGLRixBackend *backend, uint32_t id,
+                                   uint8_t face, uint16_t level,
+                                   const uint32_t *rgba, uint16_t width,
+                                   uint16_t height, uint16_t format);
+void minigl_rix_backend_delete_face(MiniGLRixBackend *backend, uint32_t id,
+                                    uint8_t face);
+void minigl_rix_backend_delete_faces(MiniGLRixBackend *backend, uint32_t id);
+int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend,
+                                     uint32_t id, uint8_t face);
+/* Sampler state of one face.  Wrap is forced to clamp-to-edge, matching the
+ * CPU cube sampler. */
+void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id,
+                                  uint8_t face, uint16_t min_filter,
+                                  uint16_t mag_filter, uint8_t klass,
+                                  const MiniGLRixTextureLod *lod);
+/* Retarget the open cube op at `face`, or start a new op when the current
+ * one already has triangles.  Consecutive triangles of one face share an op. */
+int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face);
 /* True only while all RasterIX page mappings for this texture are resident. */
 int minigl_rix_backend_texture_resident(const MiniGLRixBackend *backend, uint32_t id);
 /* RasterIX AXI read and write address counts (profiling; wrap at 2^32). */
@@ -449,6 +473,7 @@ void minigl_rix_backend_log_context_backend(const MiniGLRixBackend *backend);
 #ifdef MINIGL_HOST_TEST
 void minigl_rix_backend_test_retire_fences(MiniGLRixBackend *backend);
 uint8_t minigl_rix_backend_test_command_buffer_count(const MiniGLRixBackend *backend);
+size_t minigl_rix_backend_test_command_words(const MiniGLRixBackend *backend);
 #endif
 
 /* Stage at which RasterIX refused a draw that eval_fallback accepts. */

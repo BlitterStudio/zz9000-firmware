@@ -679,7 +679,9 @@ A unit that asks for a cube target or a sampler state the classic path lacks
 (mirrored repeat, clamp to border, a base or max level, LOD limits,
 anisotropy) and cannot be honoured, for example because the base level is not
 defined, renders untextured. It never samples level 0 instead, and the draw
-stays on the CPU. The default texture (name 0) is sampled like any other.
+stays on the CPU. A complete unit-0 cube with no texgen is the exception: it
+is drawn on RasterIX as one 2D texture per face, as the module documentation
+describes. The default texture (name 0) is sampled like any other.
 
 The [MiniGL module documentation](minigl-module.md#gl-13-texturing) lists
 which `GL_COMBINE` draws RasterIX can run in one pass, which draws whose only

@@ -182,6 +182,28 @@ typedef struct Vertex {
     uint32_t flat_spec;
 } Vertex;
 
+/* Unit-0 cube draws collected for RasterIX.  Defined before every other
+ * global so these 45 KB come last in .bss and the per-draw globals below stay
+ * next to the ones they always sat beside. */
+#define CUBE_VERT_MAX 8U
+#define CUBE_POLY_MAX 16U
+
+typedef struct CubeVert {
+    Vertex v;
+    float d[3];
+} CubeVert;
+
+typedef struct CubePoly {
+    CubeVert v[CUBE_VERT_MAX];
+    unsigned n;
+} CubePoly;
+
+static CubePoly g_cube_poly[CUBE_POLY_MAX];
+static CubePoly g_cube_next[CUBE_POLY_MAX];
+/* Set while a unit-0 cube draw is collected.  Vertex r0 then holds the
+ * post-matrix direction, and triangles are emitted per face. */
+static int g_cube_rix;
+
 static MiniGLRasterBuffers g_buffers;
 static ZZ9KMiniGLPacketSetState g_state;
 static uint8_t g_state_valid;
@@ -2139,6 +2161,8 @@ static void lerp_vertex_into(Vertex *out, const Vertex *a, const Vertex *b, floa
                          out->front_spec : color_lerp(a->back_spec, b->back_spec, amount);
         out->flat_spec = a->flat_spec;
     }
+    if (__builtin_expect(g_cube_rix, 0))
+        out->r0 = a->r0 + (b->r0 - a->r0) * amount;
 }
 
 static Vertex lerp_vertex(const Vertex *a, const Vertex *b, float amount)
@@ -2781,10 +2805,12 @@ static inline uint32_t blend_alpha_fast(uint32_t src, uint32_t dst, uint8_t a)
 /* ---- GL 1.3 texturing: the extended CPU path --------------------------------
  *
  * A draw takes this path when it needs more than the v9 fast paths and
- * RasterIX can express: a unit above 1, GL_COMBINE, a cube map, mirrored
- * repeat or border clamp, non-default LOD or anisotropy parameters, a LOD
- * bias, R or Q texgen, normal or reflection map texgen, or a secondary
- * colour (ext_build decides).  RasterIX that reports the WRAP texture
+ * RasterIX can express: a unit above 1, GL_COMBINE, a cube map RasterIX is
+ * not drawing as face textures, mirrored repeat or border clamp, non-default
+ * LOD or anisotropy parameters, a LOD bias, R or Q texgen, normal or
+ * reflection map texgen, or a secondary colour (ext_build decides).  A
+ * complete unit-0 cube with no texgen is drawn on RasterIX as one 2D face
+ * per triangle (cube_rix_routable).  RasterIX that reports the WRAP texture
  * capability draws a texture whose only such state is a mirrored repeat or
  * border clamp itself, and one that reports the LOD capability also draws a
  * base or max level, min or max LOD and a LOD bias (ext_sampler_blocks_rix);
@@ -2977,6 +3003,65 @@ static int ext_sampler_blocks_rix(void)
 {
     return ext_sampler_requested(minigl_rix_backend_wrap_capable(&g_rix),
                                  minigl_rix_backend_lod_capable(&g_rix));
+}
+
+static int cube_filter_rix(const Texture *t)
+{
+    if (!mip_filter(t->min_filter))
+        return t->min_filter == t->mag_filter &&
+               (t->min_filter == GL_NEAREST || t->min_filter == GL_LINEAR);
+    return (t->min_filter == GL_NEAREST_MIPMAP_NEAREST && t->mag_filter == GL_NEAREST) ||
+           (t->min_filter == GL_LINEAR_MIPMAP_NEAREST && t->mag_filter == GL_LINEAR);
+}
+
+/* Unit 0 cube, no texgen, no second unit, faces resident and complete.
+ * ZZ9K_MGL_GL13_TEXGEN stays on the CPU: reflection and normal maps are
+ * computed in the extended vertex path, which does not run while collecting. */
+static int cube_rix_routable(void)
+{
+    const Texture *tex;
+    const mw_texgen_state *gen;
+    unsigned face, u, first, last, level;
+    int complete;
+
+    if (g_mw_state == NULL || (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) == 0U)
+        return 0;
+    if ((g_state.gl13_flags & ~(ZZ9K_MGL_GL13_CUBE | ZZ9K_MGL_GL13_COMBINE)) != 0U)
+        return 0;
+    if (g_mw_state->stages[0].enabled != 2U || g_mw_state->stages[1].enabled)
+        return 0;
+    for (u = 2U; u < MAX_TMU; ++u)
+        if (g_mw_state->stages[u].enabled)
+            return 0;
+    gen = &g_mw_state->texgen[0];
+    if (gen->s_enabled || gen->t_enabled || gen->r_enabled || gen->q_enabled)
+        return 0;
+    tex = g_bound_texture_info[0];
+    if (tex == NULL || !tex->cube || tex->max_aniso > 1.0f || !cube_filter_rix(tex))
+        return 0;
+    if (tex->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || tex->base_level > tex->max_level)
+        return 0;
+    ext_mip_range(tex, &first, &last, &complete);
+    if (!tex->levels[first].size ||
+        tex->levels[first].width != tex->levels[first].height ||
+        (mip_filter(tex->min_filter) && !complete))
+        return 0;
+    for (face = 0U; face < 6U; ++face) {
+        const Texture *image = face == 0U ? tex : texture_face(tex->id, face);
+
+        if (image == NULL ||
+            !minigl_rix_backend_face_resident(&g_rix, tex->id, (uint8_t)face))
+            return 0;
+        for (level = first; level <= (mip_filter(tex->min_filter) ? last : first); ++level) {
+            const TextureLevel *a = &tex->levels[level];
+            const TextureLevel *b = &image->levels[level];
+
+            if (!b->size || b->width != a->width || b->height != a->height ||
+                b->internal_format != a->internal_format)
+                return 0;
+        }
+    }
+    return 1;
 }
 
 /* Arguments the combine function reads: argument 0 for REPLACE, 0 and 1 for
@@ -3797,6 +3882,293 @@ static void point_pixels_ext(const Vertex *vertex, uint32_t color, int x_first, 
             ext_emit(x, y, vertex->sz, &px, color, vertex->spec, vertex->fog_coord, polygon_offset);
 }
 
+/* GL 1.3 table 3.21, the same rule as ext_cube_face.  Ties take the first
+ * axis that reaches the maximum, X then Y then Z.  A zero direction is +X. */
+static int cube_face_of(const float d[3])
+{
+    float ax = fabsf(d[0]), ay = fabsf(d[1]), az = fabsf(d[2]);
+
+    if (ax >= ay && ax >= az)
+        return d[0] >= 0.0f ? 0 : 1;
+    if (ay >= az)
+        return d[1] >= 0.0f ? 2 : 3;
+    return d[2] >= 0.0f ? 4 : 5;
+}
+
+/* Closed cone of `face`, including the boundary planes.  A zero direction
+ * lies in every cone; cube_project rejects it. */
+static int cube_in_cone(int face, const float d[3])
+{
+    float ax = fabsf(d[0]), ay = fabsf(d[1]), az = fabsf(d[2]);
+
+    switch (face) {
+    case 0: return d[0] >= 0.0f && ax >= ay && ax >= az;
+    case 1: return d[0] <= 0.0f && ax >= ay && ax >= az;
+    case 2: return d[1] >= 0.0f && ay >= ax && ay >= az;
+    case 3: return d[1] <= 0.0f && ay >= ax && ay >= az;
+    case 4: return d[2] >= 0.0f && az >= ax && az >= ay;
+    default: return d[2] <= 0.0f && az >= ax && az >= ay;
+    }
+}
+
+/* S = 0.5*(sc+|ma|), T = 0.5*(tc+|ma|), Q = |ma|.  On the selected face ma
+ * is that component and is positive, so S/Q and T/Q are the CPU projection. */
+static int cube_project(int face, const float d[3], float *s, float *t, float *q)
+{
+    float sc, tc, ma;
+
+    switch (face) {
+    case 0: ma = d[0]; sc = -d[2]; tc = -d[1]; break;
+    case 1: ma = -d[0]; sc = d[2]; tc = -d[1]; break;
+    case 2: ma = d[1]; sc = d[0]; tc = d[2]; break;
+    case 3: ma = -d[1]; sc = d[0]; tc = -d[2]; break;
+    case 4: ma = d[2]; sc = d[0]; tc = -d[1]; break;
+    default: ma = -d[2]; sc = -d[0]; tc = -d[1]; break;
+    }
+    if (!(ma > 0.0f))
+        return 0;
+    *s = 0.5f * (sc + ma);
+    *t = 0.5f * (tc + ma);
+    *q = ma;
+    return 1;
+}
+
+static int cube_dir_finite(const float d[3])
+{
+    return isfinite(d[0]) && isfinite(d[1]) && isfinite(d[2]);
+}
+
+static int cube_dir_zero(const float d[3])
+{
+    return d[0] == 0.0f && d[1] == 0.0f && d[2] == 0.0f;
+}
+
+static float cube_plane_dist(const float d[3], unsigned plane)
+{
+    switch (plane) {
+    case 0U: return d[0] - d[1];
+    case 1U: return d[0] + d[1];
+    case 2U: return d[0] - d[2];
+    case 3U: return d[0] + d[2];
+    case 4U: return d[1] - d[2];
+    default: return d[1] + d[2];
+    }
+}
+
+
+static int cube_lerp(CubeVert *out, const CubeVert *a, const CubeVert *b, float amount)
+{
+    unsigned k;
+
+    lerp_vertex_into(&out->v, &a->v, &b->v, amount, 1);
+    for (k = 0U; k < 3U; ++k)
+        out->d[k] = a->d[k] + (b->d[k] - a->d[k]) * amount;
+    out->v.u0 = out->d[0];
+    out->v.v0 = out->d[1];
+    out->v.r0 = out->d[2];
+    return project(&out->v);
+}
+
+static int cube_emit(const CubeVert *a, const CubeVert *b, const CubeVert *c, int face)
+{
+    MiniGLRixVertex va, vb, vc;
+    float s, t, q;
+
+    if (!cube_project(face, a->d, &s, &t, &q))
+        return 0;
+    va = (MiniGLRixVertex){ a->v.sx, a->v.sy, a->v.sz, a->v.inv_w, a->v.color,
+                            s, t, q, a->v.u1, a->v.v1, a->v.q1, 0U };
+    if (!cube_project(face, b->d, &s, &t, &q))
+        return 0;
+    vb = (MiniGLRixVertex){ b->v.sx, b->v.sy, b->v.sz, b->v.inv_w, b->v.color,
+                            s, t, q, b->v.u1, b->v.v1, b->v.q1, 0U };
+    if (!cube_project(face, c->d, &s, &t, &q))
+        return 0;
+    vc = (MiniGLRixVertex){ c->v.sx, c->v.sy, c->v.sz, c->v.inv_w, c->v.color,
+                            s, t, q, c->v.u1, c->v.v1, c->v.q1, 0U };
+    return minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc);
+}
+
+static int cube_emit_poly(const CubePoly *poly, int face)
+{
+    unsigned i;
+
+    if (poly->n < 3U)
+        return 1;
+    if (!minigl_rix_backend_cube_face(&g_rix, (uint8_t)face))
+        return 0;
+    for (i = 1U; i + 1U < poly->n; ++i)
+        if (!cube_emit(&poly->v[0], &poly->v[i], &poly->v[i + 1U], face))
+            return 0;
+    return 1;
+}
+
+static int cube_clip_side(const CubePoly *in, unsigned plane, int positive, CubePoly *out)
+{
+    unsigned i, n = 0U;
+
+    for (i = 0U; i < in->n; ++i) {
+        unsigned next = i + 1U == in->n ? 0U : i + 1U;
+        float d0 = cube_plane_dist(in->v[i].d, plane);
+        float d1 = cube_plane_dist(in->v[next].d, plane);
+        int in0 = positive ? d0 >= 0.0f : d0 <= 0.0f;
+        int in1 = positive ? d1 >= 0.0f : d1 <= 0.0f;
+
+        if (in0) {
+            if (n >= CUBE_VERT_MAX)
+                return 0;
+            out->v[n++] = in->v[i];
+        }
+        if (in0 != in1) {
+            float amount = d0 / (d0 - d1);
+
+            if (n >= CUBE_VERT_MAX || !cube_lerp(&out->v[n], &in->v[i], &in->v[next], amount))
+                return 0;
+            ++n;
+        }
+    }
+    out->n = n;
+    return 1;
+}
+
+static int cube_split_emit(const CubePoly *start)
+{
+    unsigned count = 1U, plane, i;
+
+    g_cube_poly[0] = *start;
+    for (plane = 0U; plane < 6U; ++plane) {
+        unsigned next_count = 0U;
+
+        for (i = 0U; i < count; ++i) {
+            const CubePoly *poly = &g_cube_poly[i];
+            int pos = 0, neg = 0;
+            unsigned v;
+
+            for (v = 0U; v < poly->n; ++v) {
+                float dist = cube_plane_dist(poly->v[v].d, plane);
+
+                if (dist > 0.0f) pos = 1;
+                if (dist < 0.0f) neg = 1;
+            }
+            if (!(pos && neg)) {
+                if (next_count >= CUBE_POLY_MAX)
+                    return 0;
+                g_cube_next[next_count++] = *poly;
+                continue;
+            }
+            if (next_count + 2U > CUBE_POLY_MAX)
+                return 0;
+            if (!cube_clip_side(poly, plane, 1, &g_cube_next[next_count]) ||
+                !cube_clip_side(poly, plane, 0, &g_cube_next[next_count + 1U]))
+                return 0;
+            {
+                unsigned kept = next_count;
+
+                if (g_cube_next[kept].n >= 3U)
+                    ++next_count;
+                if (g_cube_next[kept + 1U].n >= 3U) {
+                    if (next_count != kept + 1U)
+                        g_cube_next[next_count] = g_cube_next[kept + 1U];
+                    ++next_count;
+                }
+            }
+        }
+        if (next_count == 0U)
+            return 1;
+        memcpy(g_cube_poly, g_cube_next, next_count * sizeof(g_cube_poly[0]));
+        count = next_count;
+    }
+    for (i = 0U; i < count; ++i) {
+        const CubePoly *poly = &g_cube_poly[i];
+        float centre[3] = { 0.0f, 0.0f, 0.0f };
+        int face, all_zero = 1;
+        unsigned v, k;
+
+        for (v = 0U; v < poly->n; ++v) {
+            if (!cube_dir_zero(poly->v[v].d))
+                all_zero = 0;
+            for (k = 0U; k < 3U; ++k)
+                centre[k] += poly->v[v].d[k];
+        }
+        if (all_zero) {
+            /* A zero direction samples the centre of +X.  Q = 1 keeps S/Q. */
+            if (!minigl_rix_backend_cube_face(&g_rix, 0U))
+                return 0;
+            for (v = 1U; v + 1U < poly->n; ++v) {
+                MiniGLRixVertex va, vb, vc;
+
+                va = (MiniGLRixVertex){ poly->v[0].v.sx, poly->v[0].v.sy, poly->v[0].v.sz,
+                    poly->v[0].v.inv_w, poly->v[0].v.color, 0.5f, 0.5f, 1.0f,
+                    poly->v[0].v.u1, poly->v[0].v.v1, poly->v[0].v.q1, 0U };
+                vb = (MiniGLRixVertex){ poly->v[v].v.sx, poly->v[v].v.sy, poly->v[v].v.sz,
+                    poly->v[v].v.inv_w, poly->v[v].v.color, 0.5f, 0.5f, 1.0f,
+                    poly->v[v].v.u1, poly->v[v].v.v1, poly->v[v].v.q1, 0U };
+                vc = (MiniGLRixVertex){ poly->v[v + 1U].v.sx, poly->v[v + 1U].v.sy,
+                    poly->v[v + 1U].v.sz, poly->v[v + 1U].v.inv_w, poly->v[v + 1U].v.color,
+                    0.5f, 0.5f, 1.0f, poly->v[v + 1U].v.u1, poly->v[v + 1U].v.v1,
+                    poly->v[v + 1U].v.q1, 0U };
+                if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
+                    return 0;
+            }
+            continue;
+        }
+        face = cube_face_of(centre);
+        for (v = 0U; v < poly->n; ++v)
+            if (!cube_dir_zero(poly->v[v].d) && !cube_in_cone(face, poly->v[v].d))
+                return 0;
+        if (!cube_emit_poly(poly, face))
+            return 0;
+    }
+    return 1;
+}
+
+static void cube_load(CubeVert *out, const Vertex *v)
+{
+    out->v = *v;
+    out->d[0] = v->u0;
+    out->d[1] = v->v0;
+    out->d[2] = v->r0;
+}
+
+/* One triangle whose directions are in u0, v0, r0.  A single face is exact.
+ * A crossing triangle is cut on the six direction planes, attributes lerped
+ * in clip space the way the frustum clipper lerps them.  0 falls the draw
+ * back to the CPU. */
+static int cube_submit(const Vertex *a, const Vertex *b, const Vertex *c)
+{
+    CubeVert va, vb, vc;
+    int fa, fb, fc;
+
+    cube_load(&va, a);
+    cube_load(&vb, b);
+    cube_load(&vc, c);
+    if (!cube_dir_finite(va.d) || !cube_dir_finite(vb.d) || !cube_dir_finite(vc.d))
+        return 0;
+    fa = cube_face_of(va.d);
+    fb = cube_face_of(vb.d);
+    fc = cube_face_of(vc.d);
+    if (fa == fb && fb == fc) {
+        CubePoly one;
+
+        one.v[0] = va;
+        one.v[1] = vb;
+        one.v[2] = vc;
+        one.n = 3U;
+        return cube_emit_poly(&one, fa) ||
+               (cube_dir_zero(va.d) && cube_dir_zero(vb.d) && cube_dir_zero(vc.d) &&
+                cube_split_emit(&one));
+    }
+    {
+        CubePoly one;
+
+        one.v[0] = va;
+        one.v[1] = vb;
+        one.v[2] = vc;
+        one.n = 3U;
+        return cube_split_emit(&one);
+    }
+}
+
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)
 {
     const Vertex *v0 = first;
@@ -3833,25 +4205,31 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     }
     if (g_rix_collecting != 0) {
         if (g_rix_collecting > 0) {
-            MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, v0->color,
-                                   v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
-            MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, v1->color,
-                                   v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
-            MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
-                                   v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
-
-            if (g_rix_secondary) {
-                va.spec = v0->spec;
-                vb.spec = v1->spec;
-                vc.spec = v2->spec;
-                if (g_state.shade_model == GL_FLAT) {
-                    va.rgba = vb.rgba = vc.rgba = v0->flat_color;
-                    va.spec = vb.spec = vc.spec = v0->flat_spec;
-                }
-            }
             clip_charge();
-            if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
-                g_rix_collecting = -1;
+            if (__builtin_expect(g_cube_rix, 0)) {
+                if (!cube_submit(v0, v1, v2))
+                    g_rix_collecting = -1;
+            } else {
+                MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, v0->color,
+                                       v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
+                MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, v1->color,
+                                       v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
+                MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
+                                       v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+
+                if (g_rix_secondary) {
+                    va.spec = v0->spec;
+                    vb.spec = v1->spec;
+                    vc.spec = v2->spec;
+                    if (g_state.shade_model == GL_FLAT) {
+                        va.rgba = vb.rgba = vc.rgba = v0->flat_color;
+                        va.spec = vb.spec = vc.spec = v0->flat_spec;
+                    }
+                }
+
+                if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
+                    g_rix_collecting = -1;
+            }
         }
         return;
     }
@@ -4322,6 +4700,21 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
  * general triangle path. */
 #define POINT_SQUARE_LIMIT 32768
 
+/* The face and projected S, T, Q of a cube point; 0 sends the draw to the CPU. */
+static __attribute__((noinline, cold)) int
+point_cube_coords(const Vertex *vertex, float *ps, float *pt, float *pq)
+{
+    float d[3] = { vertex->u0, vertex->v0, vertex->r0 };
+    int face = cube_dir_finite(d) ? cube_face_of(d) : -1;
+
+    if (face < 0 ||
+        (!cube_project(face, d, ps, pt, pq) &&
+         !(cube_dir_zero(d) && (*ps = 0.5f, *pt = 0.5f, *pq = 1.0f, face = 0, 1))) ||
+        !minigl_rix_backend_cube_face(&g_rix, (uint8_t)face))
+        return 0;
+    return 1;
+}
+
 static void point_screen(const Vertex *vertex, uint32_t color, float polygon_offset)
 {
     int size = g_state.point_size ? g_state.point_size : 1;
@@ -4358,14 +4751,21 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
             if (x0 > x1 || y0 > y1 || g_rix_collecting < 0)
                 return;
             {
-                MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
-                                        vertex->u0, vertex->v0, vertex->q0,
-                                        vertex->u1, vertex->v1, vertex->q1,
-                                        g_rix_secondary ? vertex->spec : 0U };
+                float ps = vertex->u0, pt = vertex->v0, pq = vertex->q0;
 
-                if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
-                                                         y_last, &rix))
+                if (__builtin_expect(g_cube_rix, 0) && !point_cube_coords(vertex, &ps, &pt, &pq)) {
                     g_rix_collecting = -1;
+                    return;
+                }
+                {
+                    MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
+                                            ps, pt, pq, vertex->u1, vertex->v1, vertex->q1,
+                                            g_rix_secondary ? vertex->spec : 0U };
+
+                    if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
+                                                             y_last, &rix))
+                        g_rix_collecting = -1;
+                }
             }
             return;
         }
@@ -4616,6 +5016,22 @@ static inline int ceil_to_int(float x)
     return i + (x > (float)i);
 }
 
+/* The cube path copies three whole vertices; kept out of line so the common
+ * triangle does not carry that stack frame. */
+static __attribute__((noinline, cold)) void
+triangle_unclipped_cube(const Vertex *v0, const Vertex *v1, const Vertex *v2,
+                        uint32_t c0, uint32_t c1, uint32_t c2)
+{
+    Vertex ca = *v0, cb = *v1, cc = *v2;
+
+    ca.color = c0;
+    cb.color = c1;
+    cc.color = c2;
+    clip_charge();
+    if (!cube_submit(&ca, &cb, &cc))
+        g_rix_collecting = -1;
+}
+
 static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex *v2)
 {
     float area = 0.0f;
@@ -4666,7 +5082,9 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
     } else {
         c0 = v0->back_color; c1 = v1->back_color; c2 = v2->back_color;
     }
-    {
+    if (__builtin_expect(g_cube_rix, 0)) {
+        triangle_unclipped_cube(v0, v1, v2, c0, c1, c2);
+    } else {
         MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, c0,
                                v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
         MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, c1,
@@ -5551,6 +5969,49 @@ static void texture_sync_gpu_params(uint32_t id, const Texture *texture_info)
     minigl_rix_backend_tex_lod(&g_rix, id, &lod);
 }
 
+static void texture_sync_gpu_face(uint32_t id, uint8_t face, const Texture *texture_info)
+{
+    MiniGLRixTextureLod lod;
+
+    (void)texture_rix_lod(texture_info, &lod);
+    minigl_rix_backend_sync_face(&g_rix, id, face, texture_info->min_filter,
+                                 texture_info->mag_filter, texture_info->levels[0].klass, &lod);
+}
+
+/* Faces missing from the RasterIX pool are uploaded from the CPU store.
+ * A face already resident keeps its pages; a sampler change syncs it. */
+static void cube_ensure_gpu(uint32_t id)
+{
+    Texture *master = texture_face(id, 0U);
+    unsigned face;
+
+    if (master == NULL || !master->cube)
+        return;
+    for (face = 0U; face < 6U; ++face) {
+        Texture *info = face == 0U ? master : texture_face(id, face);
+        unsigned level;
+
+        if (info == NULL || info->levels[0].size == 0U)
+            continue;
+        if (minigl_rix_backend_face_resident(&g_rix, id, (uint8_t)face)) {
+            texture_sync_gpu_face(id, (uint8_t)face, info);
+            continue;
+        }
+        for (level = 0U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS && info->levels[level].size != 0U; ++level) {
+            TextureLevel *image = &info->levels[level];
+
+            if (!minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, (uint16_t)level,
+                    (const uint32_t *)(g_buffers.texture_pool + image->offset),
+                    image->width, image->height, texture_gpu_format(image))) {
+                level = 0U;
+                break;
+            }
+        }
+        if (level != 0U)
+            texture_sync_gpu_face(id, (uint8_t)face, info);
+    }
+}
+
 void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
 {
     Texture *texture_info;
@@ -5566,8 +6027,15 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
     if (cube && texture_info != NULL)
         texture_info->cube = 1U;
     g_bound_texture_info[unit] = texture_info;
-    /* Units above 1 and cube maps are sampled by the CPU rasterizer only. */
-    if (unit >= LEGACY_TMU || cube)
+    /* Units above 1 stay on the CPU.  A cube map's faces are ordinary 2D
+     * images; the draw path binds one face per triangle. */
+    if (cube) {
+        cube_ensure_gpu(id);
+        if (unit < LEGACY_TMU)
+            minigl_rix_backend_bind_texture(&g_rix, unit, id);
+        return;
+    }
+    if (unit >= LEGACY_TMU)
         return;
     if (texture_info != NULL && texture_info->levels[0].size != 0U &&
         !minigl_rix_backend_texture_resident(&g_rix, id)) {
@@ -5771,6 +6239,8 @@ void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler)
         texture_info->max_aniso = sampler->max_anisotropy;
     }
     texture_sync_gpu_params(id, first);
+    if (first->cube)
+        cube_ensure_gpu(id);
 }
 
 void minigl_raster_delete_texture(uint32_t id)
@@ -5793,8 +6263,10 @@ void minigl_raster_delete_texture(uint32_t id)
         texture_index(id, face, 0U);
         memset(texture_info, 0, sizeof(*texture_info));
     }
-    if (any)
+    if (any) {
         minigl_rix_backend_delete_texture(&g_rix, id);
+        minigl_rix_backend_delete_faces(&g_rix, id);
+    }
     for (index = 0U; index < MAX_TMU; ++index)
         if (g_bound_texture[index] == id) {
             g_bound_texture[index] = 0U;
@@ -5831,7 +6303,9 @@ void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t kee
     texture_complete(texture_info);
     /* The RasterIX copy still holds the dropped levels. Forget it; the next
      * bind uploads the remaining levels from this store. */
-    if (!cube)
+    if (cube)
+        minigl_rix_backend_delete_face(&g_rix, id, (uint8_t)face);
+    else
         minigl_rix_backend_delete_texture(&g_rix, id);
 }
 
@@ -6148,9 +6622,12 @@ void minigl_raster_reset_frame_counters(void)
     g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
 }
 
-int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
-                               uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                               uint8_t klass, uint16_t internal_format)
+/* Shared by the exported upload and by minigl_raster_upload_rgba8, which
+ * passes the 2D face and folds the cube branches away. */
+static inline __attribute__((always_inline)) int
+raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                    uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
+                    uint8_t klass, uint16_t internal_format)
 {
     Texture *texture_info;
     TextureLevel *image;
@@ -6215,20 +6692,33 @@ int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint1
     /* Any level definition can change what the LOD metadata describes (the
      * base image, whether the chain is complete, its last level), so every
      * successful upload refreshes it, not only level 0. */
-    if (!cube && minigl_rix_backend_upload_texture(&g_rix, id, level,
+    if (cube) {
+        if (minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level,
+                (const uint32_t *)(g_buffers.texture_pool + pool_offset),
+                width, height, texture_gpu_format(image)))
+            texture_sync_gpu_face(id, (uint8_t)face, texture_info);
+    } else if (minigl_rix_backend_upload_texture(&g_rix, id, level,
                                           (const uint32_t *)(g_buffers.texture_pool + pool_offset),
                                           width, height, texture_gpu_format(image)))
         texture_sync_gpu_params(id, texture_info);
     return 1;
 }
 
+int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                               uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
+                               uint8_t klass, uint16_t internal_format)
+{
+    return raster_upload_level(id, face, level, width, height, rgba_pixels, internal_rgb,
+                               klass, internal_format);
+}
+
 int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
                                const uint32_t *rgba_pixels, int internal_rgb)
 {
-    return minigl_raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height,
-                                      rgba_pixels, internal_rgb,
-                                      internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
-                                      internal_rgb ? 0x1907U : 0x1908U);
+    return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height,
+                               rgba_pixels, internal_rgb,
+                               internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
+                               internal_rgb ? 0x1907U : 0x1908U);
 }
 
 int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
@@ -6264,8 +6754,12 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }
     }
-    if (!cube &&
-        !minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
+    if (cube) {
+        if (minigl_rix_backend_upload_face(&g_rix, id, (uint8_t)face, level, dest,
+                                           image->width, image->height,
+                                           texture_gpu_format(image)))
+            texture_sync_gpu_face(id, (uint8_t)face, texture_info);
+    } else if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
                                              width, height, rgba_pixels,
                                              image->width, image->height) &&
         minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
@@ -6324,6 +6818,29 @@ static void conv_prepare(void)
                              !g_matrix_is_identity[3];
 }
 
+/* A cube draw keeps the direction, through the texture matrix, in u0, v0 and
+ * r0 for the face selection.  Out of line: the other draws never take it. */
+static __attribute__((noinline, cold)) void
+cube_texcoords(const float tc[4], int use_matrix, Vertex *out)
+{
+    float s = tc[0], t = tc[1], r = tc[2], q = tc[3];
+
+    if (use_matrix) {
+        const float *m = g_matrix[2];
+        float ns = s * m[0] + t * m[4] + r * m[8] + q * m[12];
+        float nt = s * m[1] + t * m[5] + r * m[9] + q * m[13];
+        float nr = s * m[2] + t * m[6] + r * m[10] + q * m[14];
+
+        s = ns;
+        t = nt;
+        r = nr;
+    }
+    out->u0 = s;
+    out->v0 = t;
+    out->r0 = r;
+    out->q0 = 1.0f;
+}
+
 static inline void v9_vert_convert_plain(const float *v, Vertex *out)
 {
     uint32_t color;
@@ -6335,11 +6852,15 @@ static inline void v9_vert_convert_plain(const float *v, Vertex *out)
     out->back_color = color;
     out->color = color;
     out->flat_color = color;
-    out->u0 = v[8];
-    out->v0 = v[9];
-    out->q0 = v[11];
-    if (g_conv.texture_matrix0)
-        texture_matrix(0U, &out->u0, &out->v0, v[10], &out->q0);
+    if (__builtin_expect(g_cube_rix, 0)) {
+        cube_texcoords(&v[8], g_conv.texture_matrix0, out);
+    } else {
+        out->u0 = v[8];
+        out->v0 = v[9];
+        out->q0 = v[11];
+        if (g_conv.texture_matrix0)
+            texture_matrix(0U, &out->u0, &out->v0, v[10], &out->q0);
+    }
     out->u1 = v[12];
     out->v1 = v[13];
     out->q1 = v[15];
@@ -6625,11 +7146,15 @@ static void v9_vert_convert(const float *v, Vertex *out)
             }
         }
     }
-    out->u0 = tc0[0];
-    out->v0 = tc0[1];
-    out->q0 = tc0[3];
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0)
-        texture_matrix(0U, &out->u0, &out->v0, tc0[2], &out->q0);
+    if (__builtin_expect(g_cube_rix, 0)) {
+        cube_texcoords(tc0, !g_matrix_is_identity[2], out);
+    } else {
+        out->u0 = tc0[0];
+        out->v0 = tc0[1];
+        out->q0 = tc0[3];
+        if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0)
+            texture_matrix(0U, &out->u0, &out->v0, tc0[2], &out->q0);
+    }
 
     /* Unit 1 */
     float tc1[4] = { v[12], v[13], v[14], v[15] };
@@ -7046,10 +7571,13 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
     g_ext.active = !g_rix_collecting && ext_build();
     g_rix_secondary = g_rix_collecting > 0 &&
                       (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
+    g_cube_rix = g_rix_collecting > 0 && (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U &&
+                 cube_rix_routable();
     g_wire_base = object_vertices;
     assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
     g_ext.active = 0;
     g_rix_secondary = 0;
+    g_cube_rix = 0;
     g_user_clip_mask = 0U;
 }
 
@@ -7108,7 +7636,7 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     }
 
     if (!g_rix_cpu_frame && style == 0U && minigl_rix_backend_available(&g_rix) &&
-        !ext_sampler_blocks_rix() &&
+        (!ext_sampler_blocks_rix() || cube_rix_routable()) &&
         (g_state.gl13_flags == 0U ||
          minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
         /* Same refusal reporting as rix_draw: GLQuake's immediate-mode

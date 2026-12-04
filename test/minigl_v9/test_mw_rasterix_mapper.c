@@ -85,6 +85,8 @@ static uint32_t s_tex_env_words[2];
 static int s_capture_texture_words;
 static unsigned s_texture_word_count;
 static uint32_t s_texture_words[8];
+static uint32_t s_page_words[8];
+static unsigned s_page_word_count;
 static unsigned s_lod_word_count;
 static uint32_t s_lod_words[8];
 /* TEX_ENV and TEX_ENV_EXT words sent while texture words are captured. */
@@ -227,24 +229,36 @@ static void mock_render_packet(struct mock_platform *p)
                     memcpy(&s, &descriptor[RIX_WORD_TEXTURE], sizeof(s));
                     memcpy(&t, &descriptor[RIX_WORD_TEXTURE + 1U], sizeof(t));
                     memcpy(&q, &descriptor[RIX_WORD_TEXTURE + 2U], sizeof(q));
-                    assert(s_descriptor_count <
-                           sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
-                    s_descriptor_ratio[s_descriptor_count][0] = s / q;
-                    s_descriptor_ratio[s_descriptor_count][1] = t / q;
-                    mock_texture_plane_extents(descriptor,
-                                               &s_descriptor_plane_extent[s_descriptor_count],
-                                               &s_descriptor_repeat_extent[s_descriptor_count]);
-                    s_descriptor_plane_q[s_descriptor_count] = q;
-                    {
-                        float sx;
+                    if (s_descriptor_count <
+                        sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0])) {
+                        s_descriptor_ratio[s_descriptor_count][0] = s / q;
+                        s_descriptor_ratio[s_descriptor_count][1] = t / q;
+                        mock_texture_plane_extents(descriptor,
+                                                   &s_descriptor_plane_extent[s_descriptor_count],
+                                                   &s_descriptor_repeat_extent[s_descriptor_count]);
+                        s_descriptor_plane_q[s_descriptor_count] = q;
+                        {
+                            float sx;
 
-                        memcpy(&sx, &descriptor[RIX_WORD_TEXTURE_X], sizeof(sx));
-                        s_descriptor_step_s[s_descriptor_count] = sx / q;
+                            memcpy(&sx, &descriptor[RIX_WORD_TEXTURE_X], sizeof(sx));
+                            s_descriptor_step_s[s_descriptor_count] = sx / q;
+                        }
                     }
                     ++s_descriptor_count;
                 }
             }
             index += words;
+            continue;
+        }
+        if ((command & 0xf0000000U) == 0x50000000U) {
+            unsigned pages = command & 0x7ffffU;
+
+            if (s_capture_texture_words && pages > 0U && index + 1U < p->packet_words) {
+                if (s_page_word_count < sizeof(s_page_words) / sizeof(s_page_words[0]))
+                    s_page_words[s_page_word_count] = p->packet[index + 1U];
+                ++s_page_word_count;
+            }
+            index += pages;
             continue;
         }
         if ((command & 0xf0000000U) == RIX_OP_RENDER_CONFIG) {
@@ -255,25 +269,28 @@ static void mock_render_packet(struct mock_platform *p)
                 p->clear_color = mock_fence_color(p->packet[index + 1U]);
             else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE) &&
                      s_capture_texture_words) {
-                assert(s_texture_word_count <
-                       sizeof(s_texture_words) / sizeof(s_texture_words[0]));
-                s_texture_words[s_texture_word_count++] = p->packet[index + 1U];
+                if (s_texture_word_count <
+                    sizeof(s_texture_words) / sizeof(s_texture_words[0]))
+                    s_texture_words[s_texture_word_count] = p->packet[index + 1U];
+                ++s_texture_word_count;
             } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEXTURE_LOD) &&
                        s_capture_texture_words) {
                 assert(s_lod_word_count < sizeof(s_lod_words) / sizeof(s_lod_words[0]));
                 s_lod_words[s_lod_word_count++] = p->packet[index + 1U];
             } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV_EXT) &&
                        s_capture_texture_words) {
-                assert(s_ext_word_count < sizeof(s_ext_words) / sizeof(s_ext_words[0]));
-                s_ext_words[s_ext_word_count++] = p->packet[index + 1U];
+                if (s_ext_word_count < sizeof(s_ext_words) / sizeof(s_ext_words[0]))
+                    s_ext_words[s_ext_word_count] = p->packet[index + 1U];
+                ++s_ext_word_count;
             } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV)) {
                 if (s_capture_tex_env) {
                     assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
                     s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
                 }
                 if (s_capture_texture_words) {
-                    assert(s_env_word_count < sizeof(s_env_words) / sizeof(s_env_words[0]));
-                    s_env_words[s_env_word_count++] = p->packet[index + 1U];
+                    if (s_env_word_count < sizeof(s_env_words) / sizeof(s_env_words[0]))
+                        s_env_words[s_env_word_count] = p->packet[index + 1U];
+                    ++s_env_word_count;
                 }
             }
             ++index;
@@ -322,8 +339,7 @@ static void mock_fifo_write(void *ctx, uint32_t offset, uint32_t value)
         assert(p->packet[1] == 0U);
         if (s_packet_hook != NULL) {
             s_packet_hook(&p->packet[2], p->packet_words - 2U);
-        } else {
-            assert(p->submissions < sizeof(p->committed_words) / sizeof(p->committed_words[0]));
+        } else if (p->submissions < sizeof(p->committed_words) / sizeof(p->committed_words[0])) {
             p->committed_words[p->submissions] = p->packet_words;
             memcpy(p->committed[p->submissions], p->packet,
                    p->packet_words * sizeof(p->packet[0]));
@@ -4802,6 +4818,296 @@ static void test_rasterix_combine_extension(void)
     printf("PASS: test_rasterix_combine_extension\n");
 }
 
+static int cube_near(float a, float b)
+{
+    return fabsf(a - b) < 1.0e-4f;
+}
+
+static void cube_upload(mw_ctx *c, uint32_t name, unsigned faces)
+{
+    static const uint8_t color[6][4] = {
+        { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 },
+        { 255, 255, 0, 255 }, { 0, 255, 255, 255 }, { 255, 0, 255, 255 }
+    };
+    unsigned face;
+
+    for (face = 0U; face < faces && face < 6U; ++face) {
+        uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 64U);
+
+        mw_put_be32(s_wire + 24, name);
+        mw_put_be32(s_wire + 28, face);
+        mw_put_be32(s_wire + 32, 0U);
+        mw_put_be32(s_wire + 36, 0x1908U);
+        mw_put_be32(s_wire + 40, 1U);
+        mw_put_be32(s_wire + 44, 1U);
+        mw_put_be32(s_wire + 48, 0x1908U);
+        mw_put_be32(s_wire + 52, 0x1401U);
+        mw_put_be32(s_wire + 56, 1U);
+        mw_put_be32(s_wire + 80, 4U);
+        memcpy(s_wire + 84, color[face], 4U);
+        assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+    }
+    wrap_params(c, name, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+}
+
+/* One triangle.  dir[vertex][3] is the cube direction (S, T, R). */
+static void cube_draw_dirs(mw_ctx *c, const float dir[3][3])
+{
+    static const float xy[3][2] = { { 0.0f, 0.6f }, { -0.6f, -0.6f }, { 0.6f, -0.6f } };
+    static uint8_t packet[24 + 8 + 3 * 76];
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 3U * 76U);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+        mw_put_bef(q + 32, dir[i][0]);
+        mw_put_bef(q + 36, dir[i][1]);
+        mw_put_bef(q + 40, dir[i][2]);
+        mw_put_bef(q + 44, 1.0f);
+    }
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+}
+
+static struct wrap_result cube_run_dirs(mw_ctx *c, const float dir[3][3])
+{
+    struct wrap_result result;
+
+    minigl_raster_reset_frame_counters();
+    s_texture_word_count = 0U;
+    s_page_word_count = 0U;
+    s_descriptor_count = 0U;
+    s_capture_texture_words = 1;
+    cube_draw_dirs(c, dir);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    result.hardware = minigl_raster_draws_hardware();
+    result.software = minigl_raster_draws_software();
+    result.reason = minigl_raster_first_fallback_reason();
+    result.words = s_texture_word_count;
+    result.word[0] = s_page_word_count > 0U ? s_page_words[0] : 0U;
+    result.word[1] = s_page_word_count > 1U ? s_page_words[1] : 0U;
+    result.lods = s_descriptor_count;
+    result.lod[0] = 0U;
+    result.lod[1] = 0U;
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    return result;
+}
+
+static void cube_expect_ratio(const char *what, float s, float t)
+{
+    if (s_descriptor_count < 1U ||
+        !cube_near(s_descriptor_ratio[0][0], s) ||
+        !cube_near(s_descriptor_ratio[0][1], t)) {
+        fprintf(stderr, "FAIL %s: descriptors=%u s/q=%g t/q=%g\n", what,
+                s_descriptor_count,
+                s_descriptor_count ? s_descriptor_ratio[0][0] : 0.0,
+                s_descriptor_count ? s_descriptor_ratio[0][1] : 0.0);
+        assert(0);
+    }
+}
+
+static void test_rasterix_cube_faces(void)
+{
+    static const float pos_x[3][3] = { { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 } };
+    static const float neg_x[3][3] = { { -1, 0, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
+    static const float pos_y[3][3] = { { 0, 1, 0 }, { 0, 1, 0 }, { 0, 1, 0 } };
+    static const float neg_y[3][3] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, -1, 0 } };
+    static const float pos_z[3][3] = { { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 } };
+    static const float neg_z[3][3] = { { 0, 0, -1 }, { 0, 0, -1 }, { 0, 0, -1 } };
+    static const float tie_xy[3][3] = { { 1, 1, 0 }, { 1, 1, 0 }, { 1, 1, 0 } };
+    static const float projected[3][3] = { { 2, 0, -2 }, { 2, 0, -2 }, { 2, 0, -2 } };
+    static const float zero[3][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+    static const float cross[3][3] = { { 1, 0.2f, 0 }, { 0.2f, 1, 0 }, { 0, 0, 1 } };
+    static const float nan_dir[3][3] = { { 1, 0, 0 }, { 0, 0, 0 }, { 1, 0, 0 } };
+    const float (*faces[6])[3] = { pos_x, neg_x, pos_y, neg_y, pos_z, neg_z };
+    uint32_t face_word[6];
+    unsigned i;
+    mw_ctx *c;
+    struct wrap_result r;
+    float nandir[3][3];
+
+    c = wrap_open(0U);
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    for (i = 0U; i < 6U; ++i) {
+        r = cube_run_dirs(c, faces[i]);
+        wrap_expect_hardware(&r, "face");
+        assert(r.words == 1U);
+        face_word[i] = r.word[0];
+    }
+    for (i = 1U; i < 6U; ++i)
+        assert(face_word[i] != face_word[0]);
+    /* Two draws, no present between them. begin_draw records +X first, so
+     * the -X draw must not keep +X's pages by inheriting that slot. */
+    minigl_raster_reset_frame_counters();
+    s_page_word_count = 0U;
+    s_texture_word_count = 0U;
+    s_capture_texture_words = 1;
+    cube_draw_dirs(c, pos_x);
+    cube_draw_dirs(c, neg_x);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    if (minigl_raster_draws_hardware() != 2U || minigl_raster_draws_software() != 0U ||
+        s_page_word_count < 2U || s_page_words[0] != face_word[0] ||
+        s_page_words[1] != face_word[1]) {
+        fprintf(stderr, "FAIL consecutive faces: hw=%u sw=%u pages=%u %08x %08x\n",
+                minigl_raster_draws_hardware(), minigl_raster_draws_software(),
+                s_page_word_count,
+                s_page_word_count > 0U ? s_page_words[0] : 0U,
+                s_page_word_count > 1U ? s_page_words[1] : 0U);
+        assert(0);
+    }
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+
+    r = cube_run_dirs(c, tie_xy);
+    wrap_expect_hardware(&r, "tie +X");
+    assert(r.word[0] == face_word[0]);
+    cube_expect_ratio("tie projects to s=0.5 t=0", 0.5f, 0.0f);
+    r = cube_run_dirs(c, projected);
+    wrap_expect_hardware(&r, "projective +X");
+    assert(r.word[0] == face_word[0]);
+    cube_expect_ratio("S/Q T/Q of (2,0,-2)", 1.0f, 0.5f);
+    r = cube_run_dirs(c, zero);
+    wrap_expect_hardware(&r, "zero direction");
+    assert(r.word[0] == face_word[0]);
+    cube_expect_ratio("zero direction centre", 0.5f, 0.5f);
+    r = cube_run_dirs(c, cross);
+    if (r.hardware != 1U || r.software != 0U || r.words < 2U) {
+        fprintf(stderr, "FAIL crossing: hw=%u sw=%u words=%u\n",
+                r.hardware, r.software, r.words);
+        assert(0);
+    }
+    wrap_close(c);
+
+    c = wrap_open(0U);
+    cube_upload(c, 1, 5U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    r = cube_run_dirs(c, pos_x);
+    wrap_expect_cpu(&r, "incomplete faces");
+    wrap_close(c);
+
+    c = wrap_open(0U);
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_ANISOTROPY, 2.0f);
+    r = cube_run_dirs(c, pos_x);
+    wrap_expect_cpu(&r, "anisotropy");
+    wrap_close(c);
+
+    c = wrap_open(0U);
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 1, 1, 2, MW_GL_REPLACE);
+    r = cube_run_dirs(c, pos_x);
+    wrap_expect_cpu(&r, "unit 1 cube");
+    wrap_close(c);
+
+    c = wrap_open(0U);
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    memcpy(nandir, nan_dir, sizeof(nandir));
+    nandir[1][0] = nanf("");
+    r = cube_run_dirs(c, (const float (*)[3])nandir);
+    if (r.hardware != 0U || r.software != 1U ||
+        r.reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE) {
+        fprintf(stderr, "FAIL non-finite: hw=%u sw=%u reason=%u\n",
+                r.hardware, r.software, (unsigned)r.reason);
+        assert(0);
+    }
+    wrap_close(c);
+
+    /* The secondary colour is a second pass over the op's triangles, and a
+     * cube op changes its texture between them: the draw stays on the CPU. */
+    c = wrap_open(0U);
+    cube_upload(c, 1, 6U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    sec_lighting(c, 1, 0);
+    r = cube_run_dirs(c, pos_x);
+    if (r.hardware != 0U || r.software != 1U ||
+        r.reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE || r.words != 0U) {
+        fprintf(stderr, "FAIL cube with secondary colour: hw=%u sw=%u reason=%u words=%u\n",
+                r.hardware, r.software, (unsigned)r.reason, r.words);
+        assert(0);
+    }
+    wrap_close(c);
+
+    /* Alternating faces: each switch pays a texture state.  Enough of them
+     * overflow a command buffer that forgot those words. */
+    {
+        enum { N = 250 };
+        static uint8_t packet[24 + 8 + N * 3 * 76];
+        uint8_t *q;
+        unsigned tri;
+
+        c = wrap_open(0U);
+        cube_upload(c, 1, 6U);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        memset(packet, 0, sizeof(packet));
+        mw_put_be32(packet, MW_MAGIC);
+        mw_put_be32(packet + 4, MW_VERSION);
+        mw_put_be32(packet + 8, (uint32_t)sizeof(packet));
+        mw_put_be32(packet + 12, 1U);
+        mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+        mw_put_be32(packet + 20, 8U + N * 3U * 76U);
+        mw_put_be32(packet + 24, 4U);
+        mw_put_be32(packet + 28, N * 3U);
+        q = packet + 32;
+        for (tri = 0U; tri < N; ++tri) {
+            static const float axis[6][3] = {
+                { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 },
+                { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }
+            };
+            float x = -0.9f + (float)(tri % 20U) * 0.08f;
+            float y = -0.9f + (float)(tri / 20U) * 0.15f;
+            unsigned v;
+
+            for (v = 0U; v < 3U; ++v, q += 76) {
+                mw_put_bef(q, x + (v == 1U ? 0.03f : 0.0f));
+                mw_put_bef(q + 4, y + (v == 2U ? 0.03f : 0.0f));
+                mw_put_bef(q + 12, 1.0f);
+                mw_put_bef(q + 16, 1.0f);
+                mw_put_bef(q + 20, 1.0f);
+                mw_put_bef(q + 24, 1.0f);
+                mw_put_bef(q + 28, 1.0f);
+                mw_put_bef(q + 32, axis[tri % 6U][0]);
+                mw_put_bef(q + 36, axis[tri % 6U][1]);
+                mw_put_bef(q + 40, axis[tri % 6U][2]);
+                mw_put_bef(q + 44, 1.0f);
+            }
+        }
+        minigl_raster_reset_frame_counters();
+        s_texture_word_count = 0U;
+        s_capture_texture_words = 1;
+        assert(mw_host_submit(c, packet, (uint32_t)sizeof(packet)) == MW_STATUS_OK);
+        (void)minigl_raster_finish();
+        s_capture_texture_words = 0;
+        if (minigl_raster_draws_hardware() != 1U || minigl_raster_draws_software() != 0U ||
+            s_texture_word_count < N) {
+            fprintf(stderr, "FAIL face switches: hw=%u sw=%u words=%u\n",
+                    minigl_raster_draws_hardware(), minigl_raster_draws_software(),
+                    s_texture_word_count);
+            assert(0);
+        }
+        assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_cube_faces\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -4866,6 +5172,7 @@ int main(void)
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
     test_rasterix_combine_extension();
+    test_rasterix_cube_faces();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

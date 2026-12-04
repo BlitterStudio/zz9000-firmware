@@ -2146,6 +2146,153 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     (void)minigl_raster_finish();
 }
 
+/* Direction on `face` whose projection is (s, t), major axis 1. */
+static void cube_face_dir(int face, float s, float t, float d[3])
+{
+    float sc = 2.0f * s - 1.0f;
+    float tc = 2.0f * t - 1.0f;
+
+    d[0] = d[1] = d[2] = 0.0f;
+    switch (face) {
+    case 0: d[0] = 1.0f; d[2] = -sc; d[1] = -tc; break;
+    case 1: d[0] = -1.0f; d[2] = sc; d[1] = -tc; break;
+    case 2: d[1] = 1.0f; d[0] = sc; d[2] = tc; break;
+    case 3: d[1] = -1.0f; d[0] = sc; d[2] = -tc; break;
+    case 4: d[2] = 1.0f; d[0] = sc; d[1] = -tc; break;
+    default: d[2] = -1.0f; d[0] = -sc; d[1] = -tc; break;
+    }
+}
+
+static void put_cube_vertex(uint8_t **cursor, float x, float y, float z, float w,
+                            const float d[3])
+{
+    uint8_t *q = *cursor;
+
+    mw_put_bef(q, x);
+    mw_put_bef(q + 4, y);
+    mw_put_bef(q + 8, z);
+    mw_put_bef(q + 12, w);
+    mw_put_bef(q + 16, 1.0f);
+    mw_put_bef(q + 20, 1.0f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    mw_put_bef(q + 32, d[0]);
+    mw_put_bef(q + 36, d[1]);
+    mw_put_bef(q + 40, d[2]);
+    mw_put_bef(q + 44, 1.0f);
+    mw_put_bef(q + 60, 1.0f);
+    mw_put_bef(q + 72, 1.0f);
+    *cursor = q + 76;
+}
+
+static void put_cube_quad(uint8_t **cursor, int face, float x0, float y0, float x1, float y1,
+                          float w0, float w1)
+{
+    float d00[3], d10[3], d11[3], d01[3];
+    uint8_t *q = *cursor;
+
+    cube_face_dir(face, 0.15f, 0.15f, d00);
+    cube_face_dir(face, 0.85f, 0.15f, d10);
+    cube_face_dir(face, 0.85f, 0.85f, d11);
+    cube_face_dir(face, 0.15f, 0.85f, d01);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_cube_vertex(&q, x0, y0, -0.5f, w0, d00);
+    put_cube_vertex(&q, x1, y0, -0.5f, w0, d10);
+    put_cube_vertex(&q, x1, y1, -0.5f, w1, d11);
+    put_cube_vertex(&q, x0, y0, -0.5f, w0, d00);
+    put_cube_vertex(&q, x1, y1, -0.5f, w1, d11);
+    put_cube_vertex(&q, x0, y1, -0.5f, w1, d01);
+    *cursor = q;
+}
+
+/* Six face images, a quad looking at each, a perspective quad inside +Z,
+ * and one triangle whose vertices lie on +X, +Y and +Z. */
+static void submit_cube_faces(mw_ctx *c)
+{
+    enum { N = 8 };
+    static uint8_t upload[16 * 1024];
+    static uint8_t draw[16 * 1024];
+    uint8_t *q = packet_init(upload, 18U);
+    unsigned face, x, y;
+
+
+    for (face = 0U; face < 6U; ++face) {
+        uint8_t texels[N * N * 4];
+        uint8_t *image = q;
+
+        for (y = 0U; y < N; ++y) {
+            for (x = 0U; x < N; ++x) {
+                uint8_t *p = texels + (y * N + x) * 4U;
+                uint8_t ramp = (uint8_t)(32U + x * 24U);
+                uint8_t ramp_y = (uint8_t)(16U + y * 24U);
+
+                p[0] = p[1] = p[2] = 0U;
+                p[face / 2U] = face == 0U || face == 2U || face == 4U ? ramp : ramp_y;
+                if (face >= 2U)
+                    p[(face / 2U + 1U) % 3U] = ramp_y;
+                p[3] = 255U;
+            }
+        }
+        mw_put_be32(image, MW_TEXTURE_CUBE_IMAGE_RAW);
+        mw_put_be32(image + 4, 60U + sizeof(texels));
+        mw_put_be32(image + 8, 1U);
+        mw_put_be32(image + 12, face);
+        mw_put_be32(image + 16, 0U);
+        mw_put_be32(image + 20, 0x1908U);
+        mw_put_be32(image + 24, N);
+        mw_put_be32(image + 28, N);
+        mw_put_be32(image + 32, 0x1908U);
+        mw_put_be32(image + 36, 0x1401U);
+        mw_put_be32(image + 40, 4U);
+        mw_put_be32(image + 64, sizeof(texels));
+        memcpy(image + 68, texels, sizeof(texels));
+        q = image + 8U + 60U + sizeof(texels);
+        put_texture_filter(&q, 1U, 0x2801U, 0x2600U);
+        put_texture_filter(&q, 1U, 0x2800U, 0x2600U);
+    }
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 13U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.15f); mw_put_bef(q + 16, 0.15f); mw_put_bef(q + 20, 0.18f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    put_texture_stage(&q, 0U, 1U, 2U, 0x1e01U);
+    for (face = 0U; face < 6U; ++face) {
+        float x0 = -0.95f + (float)face * 0.32f;
+
+        put_cube_quad(&q, (int)face, x0, 0.42f, x0 + 0.28f, 0.92f, 1.0f, 1.0f);
+    }
+    /* Perspective, still inside +Z: the far edge has a larger w. */
+    put_cube_quad(&q, 4, -0.85f, -0.85f, -0.15f, -0.15f, 1.0f, 2.5f);
+    {
+        float a[3] = { 1.0f, 0.2f, 0.0f };
+        float b[3] = { 0.2f, 1.0f, 0.0f };
+        float cdir[3] = { 0.0f, 0.0f, 1.0f };
+        mw_put_be32(q, MW_DRAW_OBJECT);
+        mw_put_be32(q + 4, 8U + 3U * 76U);
+        mw_put_be32(q + 8, 4U);
+        mw_put_be32(q + 12, 3U);
+        q += 16;
+        put_cube_vertex(&q, 0.15f, -0.85f, -0.5f, 1.0f, a);
+        put_cube_vertex(&q, 0.85f, -0.85f, -0.5f, 1.0f, b);
+        put_cube_vertex(&q, 0.50f, -0.15f, -0.5f, 1.0f, cdir);
+    }
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2160,6 +2307,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
     else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
+    else if (strcmp(name, "cube_faces") == 0) submit_cube_faces(c);
     else assert(!"unknown scene");
 }
 
@@ -2437,7 +2585,7 @@ int main(int argc, char **argv)
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
         "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
-        "mip_levels", "combine_ext"
+        "mip_levels", "combine_ext", "cube_faces"
     };
     size_t index;
 
