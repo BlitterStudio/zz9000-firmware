@@ -5322,17 +5322,35 @@ static void test_rasterix_cube_abort_removes_every_op(void)
     }
 }
 
-/* A cube point's S, T and Q are scaled together like a triangle's. */
-static void test_rasterix_cube_point_scales_projection(void)
+/* The rule for the homogeneous S, T, Q of a cube triangle or point: one power
+ * of two brings the largest magnitude to [2, 4), up or down, and S/Q, T/Q stay
+ * (0.5, 0.5) for a direction (m, 0, 0).  The converter holds S3.28, so tiny
+ * values would round to zero. */
+static void cube_scale_check(const char *what, float mag)
 {
-    static const float dirs[] = { 16.0f, 0.0f, 0.0f };
+    unsigned i;
+
+    assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+    assert(s_descriptor_count >= 1U);
+    for (i = 0U; i < s_descriptor_count && i < 8U; ++i) {
+        if (!cube_near(s_descriptor_ratio[i][0], 0.5f) ||
+            !cube_near(s_descriptor_ratio[i][1], 0.5f) ||
+            !(s_descriptor_plane_q[i] / 0.57735027f >= 1.999f &&
+              s_descriptor_plane_q[i] / 0.57735027f < 4.001f)) {
+            fprintf(stderr, "FAIL cube %s (%g,0,0): S/Q=%g T/Q=%g Q=%g\n", what, (double)mag,
+                    (double)s_descriptor_ratio[i][0], (double)s_descriptor_ratio[i][1],
+                    (double)s_descriptor_plane_q[i]);
+            assert(0);
+        }
+    }
+}
+
+static void cube_point_draw(mw_ctx *c, float mag)
+{
     uint8_t packet[24 + 8 + 76];
-    mw_ctx *c = wrap_open(0U);
     uint8_t *q = packet + 32;
     unsigned i;
 
-    cube_upload(c, 1, 6U);
-    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
     wrap_state(c, MW_POINT_SIZE, sec_bits(3.0f));
     memset(packet, 0, sizeof(packet));
     mw_put_be32(packet, MW_MAGIC);
@@ -5346,24 +5364,128 @@ static void test_rasterix_cube_point_scales_projection(void)
     mw_put_bef(q + 12, 1.0f);
     for (i = 0U; i < 4U; ++i)
         mw_put_bef(q + 16 + 4 * i, 1.0f);
-    mw_put_bef(q + 32, dirs[0]);
-    mw_put_bef(q + 36, dirs[1]);
-    mw_put_bef(q + 40, dirs[2]);
+    mw_put_bef(q + 32, mag);
     mw_put_bef(q + 44, 1.0f);
-    cube_capture_begin();
     assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
-    cube_capture_end();
-    assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
-    assert(s_descriptor_count >= 1U);
-    for (i = 0U; i < s_descriptor_count && i < 8U; ++i) {
-        if (!cube_near(s_descriptor_ratio[i][0], 0.5f) ||
-            !cube_near(s_descriptor_ratio[i][1], 0.5f)) {
-            fprintf(stderr, "FAIL cube point (16,0,0): S/Q=%g T/Q=%g\n",
-                    s_descriptor_ratio[i][0], s_descriptor_ratio[i][1]);
-            assert(0);
+}
+
+static void test_rasterix_cube_scale_range(void)
+{
+    static const float mags[] = { 1e-9f, 16.0f, 1e9f };
+    static const float xy[1][3][2] = { { { 0.0f, 0.6f }, { -0.6f, -0.6f }, { 0.6f, -0.6f } } };
+    unsigned m, point;
+
+    for (m = 0U; m < sizeof(mags) / sizeof(mags[0]); ++m) {
+        for (point = 0U; point < 2U; ++point) {
+            mw_ctx *c = wrap_open(0U);
+
+            cube_upload(c, 1, 6U);
+            wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+            cube_capture_begin();
+            if (point) {
+                cube_point_draw(c, mags[m]);
+            } else {
+                const float dirs[1][3][3] = {
+                    { { mags[m], 0, 0 }, { mags[m], 0, 0 }, { mags[m], 0, 0 } } };
+
+                cube_draw_tris(c, 1U, dirs, NULL, xy);
+            }
+            cube_capture_end();
+            cube_scale_check(point ? "point" : "triangle", mags[m]);
+            wrap_close(c);
         }
     }
-    wrap_close(c);
+    /* A magnitude whose scale factor is beyond the float exponent range goes
+     * to the CPU as a whole draw, before anything is recorded. */
+    for (point = 0U; point < 2U; ++point) {
+        mw_ctx *c = wrap_open(0U);
+        const float dirs[1][3][3] = { { { 1e-40f, 0, 0 }, { 1e-40f, 0, 0 }, { 1e-40f, 0, 0 } } };
+
+        cube_upload(c, 1, 6U);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        cube_capture_begin();
+        if (point)
+            cube_point_draw(c, 1e-40f);
+        else
+            cube_draw_tris(c, 1U, dirs, NULL, xy);
+        cube_capture_end();
+        if (minigl_raster_draws_hardware() != 0U || minigl_raster_draws_software() != 1U ||
+            s_descriptor_count != 0U) {
+            fprintf(stderr, "FAIL cube %s 1e-40: hw=%u sw=%u descriptors=%u\n",
+                    point ? "point" : "triangle", minigl_raster_draws_hardware(),
+                    minigl_raster_draws_software(), s_descriptor_count);
+            assert(0);
+        }
+        wrap_close(c);
+    }
+}
+
+/* The same lift for a projective 2D triangle (a texture matrix or texgen Q)
+ * whose S, T and Q are all tiny; an ordinary projective one and a unit-Q one
+ * keep the values they were given. */
+static void test_rasterix_small_projective_2d_is_lifted(void)
+{
+    static const uint32_t texels[4] = { 0x204060ffU, 0x204060ffU, 0x204060ffU, 0x204060ffU };
+    static const struct { float q; float expect_q; } cases[] = {
+        { 1e-9f, 0.0f },   /* lifted into [2, 4) */
+        { 0.0625f, 0.0f }, /* lifted */
+        { 0.5f, 0.5f },    /* ordinary projective: unchanged */
+        { 1.0f, 1.0f }
+    };
+    unsigned k, i;
+
+    for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        MiniGLRixBackend backend;
+        MiniGLRixPlatform platform;
+        ZZ9KMiniGLPacketSetState state = { 0 };
+        MiniGLRixVertex v[3];
+
+        setup_mock_platform(&s_mock, &platform);
+        minigl_rix_backend_init(&backend, &platform);
+        assert(minigl_rix_backend_upload_texture(&backend, 1, 0, texels, 2, 2, 0));
+        minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U, MW_GL_CLAMP_TO_EDGE,
+                                      MW_GL_CLAMP_TO_EDGE);
+        minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+        state.depth_bits = 24U;
+        state.blend_equation = 0x8006U;
+        state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+        state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+        state.blend_src = ZZ9K_MGL_WIRE_ONE;
+        state.blend_dst = ZZ9K_MGL_WIRE_ZERO;
+        state.color_mask = 15U;
+        state.tex_env_mode[0] = MW_GL_REPLACE;
+        minigl_rix_backend_set_state(&backend, &state);
+        memset(v, 0, sizeof(v));
+        for (i = 0U; i < 3U; ++i) {
+            v[i].reciprocal_w = 1.0f;
+            v[i].rgba = 0xffffffffU;
+            v[i].s = v[i].t = 0.5f * cases[k].q;
+            v[i].q = cases[k].q;
+        }
+        v[0].x = 10.0f; v[0].y = 10.0f;
+        v[1].x = 40.0f; v[1].y = 10.0f;
+        v[2].x = 10.0f; v[2].y = 40.0f;
+        assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U));
+        assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+        assert(minigl_rix_backend_end_draw(&backend, 0x400000U, 0x500000U));
+        s_descriptor_count = 0U;
+        s_capture_texture_words = 1;
+        (void)minigl_rix_backend_submit(&backend);
+        s_capture_texture_words = 0;
+        assert(s_descriptor_count >= 1U);
+        {
+            /* Three equal w normalise to 1 / sqrt(3); undo it to read Q. */
+            float q = s_descriptor_plane_q[0] / 0.57735027f;
+            int ok = cases[k].expect_q == 0.0f ? (q >= 1.999f && q < 4.001f)
+                                               : cube_near(q, cases[k].expect_q);
+
+            if (!ok || !cube_near(s_descriptor_ratio[0][0], 0.5f * cases[k].q / cases[k].q)) {
+                fprintf(stderr, "FAIL 2D projective q=%g: Q=%g S/Q=%g\n", (double)cases[k].q,
+                        (double)q, (double)s_descriptor_ratio[0][0]);
+                assert(0);
+            }
+        }
+    }
 }
 
 /* A level of a face that a queued draw samples is copied before it is
@@ -5818,7 +5940,6 @@ static void test_rasterix_cube_review_findings(void)
 {
     test_rasterix_cube_refused_draw_leaves_nothing_queued();
     test_rasterix_cube_abort_removes_every_op();
-    test_rasterix_cube_point_scales_projection();
     test_rasterix_cube_subimage_level_copies_queued_face();
     test_rasterix_cube_flat_shading();
     test_rasterix_cube_retarget_abort_releases_pin();
@@ -5829,6 +5950,8 @@ static void test_rasterix_cube_review_findings(void)
     test_rasterix_cube_classic_checks_every_face();
     printf("PASS: test_rasterix_cube_review_findings\n");
     test_rasterix_cube_base_level_class_follows_2d();
+    test_rasterix_cube_scale_range();
+    test_rasterix_small_projective_2d_is_lifted();
 }
 
 int main(void)

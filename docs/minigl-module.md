@@ -420,10 +420,14 @@ differs between the vertices. Each piece is drawn as a single-face triangle.
 
 Under `GL_FLAT` the provoking vertex's colour is applied to the three
 vertices before the cut, so every piece carries it, as the CPU's flat colour
-does. A `GL_POINTS` point on a cube map is a constant square. Its S, T and Q
-are scaled together by one power of two when the largest exceeds 4, as the
-three vertices of a triangle are, so a direction of large magnitude keeps its
-S/Q and T/Q.
+does. The S, T and Q of a cube triangle or point are scaled together by one
+power of two so that the largest magnitude lands in [2, 4), up or down: the
+ratios S/Q and T/Q do not change, and the converter that feeds the TMU holds
+S, T and Q as S3.28, which would round a tiny triangle to zero and sample
+every texel at (0, 0). A `GL_POINTS` point on a cube map is a constant
+square and follows the same rule. A projective 2D triangle whose S, T and Q
+are all below 0.125 is lifted the same way; one of ordinary size keeps its
+values.
 
 Every write to a texture that a recorded draw still samples takes the same
 copy-on-write: a sub-image of any level, and a full upload of any level above
@@ -443,7 +447,8 @@ capability bit.
 The draw stays on the CPU when unit 1 is also a cube or is enabled, when any
 unit above 1 is enabled, when texgen is enabled on unit 0 (normal map and
 reflection map included), when anisotropy is above 1, when a direction is
-not finite, when a triangle mixes a zero direction with a non-zero one (Q
+not finite or so small that no power of two brings S, T and Q into [2, 4) (a
+magnitude of about 1e-38 or less), when a triangle mixes a zero direction with a non-zero one (Q
 would be 0 at that vertex), when the faces are not all resident and complete,
 when the separate specular colour is in use (its second pass walks the
 triangles of the draw again, and a cube draw changes its texture between

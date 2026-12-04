@@ -418,6 +418,11 @@ void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id,
 /* Retarget the open cube op at `face`, or start a new op when the current
  * one already has triangles.  Consecutive triangles of one face share an op. */
 int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face);
+/* 1 when S, T and Q whose largest magnitude is `extent` can be scaled by a
+ * power of two into [2, 4), the rule every cube triangle and point follows.
+ * The caller checks before it records, since a refusal after the draw has
+ * reached the hardware cannot be taken back. */
+int minigl_rix_backend_cube_scale_ok(float extent);
 /* True only while all RasterIX page mappings for this texture are resident. */
 int minigl_rix_backend_texture_resident(const MiniGLRixBackend *backend, uint32_t id);
 /* RasterIX AXI read and write address counts (profiling; wrap at 2^32). */

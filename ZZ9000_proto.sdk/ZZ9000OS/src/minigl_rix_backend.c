@@ -3897,14 +3897,31 @@ static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *sour
 #define BACKEND_TEXCOORD_REPEAT_FLAT 27.0f
 #define BACKEND_TEXCOORD_REPEAT 15.0f
 
+/* The scale factor of the one rule for homogeneous coordinates: a power of
+ * two that brings `extent`, the largest magnitude of S, T and Q, to [2, 4).
+ * 0 when `extent` is zero or not finite, or when the factor is beyond the
+ * float exponent range. */
+static int backend_scale_range_ok(float extent)
+{
+    int exp;
+
+    if (!(extent > 0.0f) || !isfinite(extent))
+        return 0;
+    (void)frexpf(extent, &exp);
+    return isfinite(ldexpf(1.0f, 2 - exp));
+}
+
 /* Scale the texture coordinates and q of every vertex by a power of two that
- * brings `extent`, their largest magnitude, to [2, 4). */
-static void backend_scale_texcoords(RixVertex *v, unsigned count, float extent)
+ * brings `extent`, their largest magnitude, to [2, 4), up or down.  Returns 0
+ * with the vertices unchanged when that is not possible. */
+static int backend_scale_texcoords(RixVertex *v, unsigned count, float extent)
 {
     float scale;
     int exp;
     unsigned i;
 
+    if (!backend_scale_range_ok(extent))
+        return 0;
     (void)frexpf(extent, &exp);
     scale = ldexpf(1.0f, 2 - exp);
     for (i = 0U; i < count; ++i) {
@@ -3912,6 +3929,7 @@ static void backend_scale_texcoords(RixVertex *v, unsigned count, float extent)
         v[i].t *= scale;
         v[i].q *= scale;
     }
+    return 1;
 }
 
 /* A triangle of a draw that repeats on both axes with unit q, whose
@@ -3960,6 +3978,31 @@ static int backend_tile_texcoords(uint16_t wrap_s, uint16_t wrap_t, RixVertex *v
     return 1;
 }
 
+/* Homogeneous coordinates all below this are tiny for the S3.28 converter. */
+#define BACKEND_TEXCOORD_SMALL 0.125f
+
+/* A projective triangle (a texture matrix or texgen Q) whose S, T and Q are
+ * all tiny reaches the converter as zeros.  Scale them up by the common rule
+ * so S/Q and T/Q survive; triangles of ordinary size are left as they are. */
+static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVertex *v,
+                                                                         unsigned count)
+{
+    float extent = 0.0f;
+    unsigned i;
+
+    for (i = 0U; i < count; ++i) {
+        float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
+
+        if (!isfinite(s) || !isfinite(t) || !isfinite(q))
+            return;
+        if (s > extent) extent = s;
+        if (t > extent) extent = t;
+        if (q > extent) extent = q;
+    }
+    if (extent > 0.0f && extent < BACKEND_TEXCOORD_SMALL)
+        (void)backend_scale_texcoords(v, count, extent);
+}
+
 /* Legacy setup subtracts whole tiles for large coordinates. That only
  * preserves sampling on a repeating axis with unit Q: on a mirrored axis an
  * odd number of tiles flips the parity, and a border or clamped axis has no
@@ -3982,6 +4025,9 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
     float extent = 4.0f;
     int projective = 0;
     unsigned i;
+
+    if (__builtin_expect(v[0].q != 1.0f || (count > 1U && (v[1].q != 1.0f || v[2].q != 1.0f)), 0))
+        backend_lift_small_projective(v, count);
 
     if (!combine && !extended_s && !extended_t)
         return backend_tile_texcoords(wrap_s, wrap_t, v, count) || !may_reject;
@@ -4008,14 +4054,16 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
 
 /* S, T and Q of a cube face are one projective coordinate.  Setup subtracts
  * whole tiles from S and T above 4 and leaves Q alone, which would change
- * S/Q.  Scale all three by the same power of two so the planes stay inside
- * the TMU accumulators and the ratio does not move.  Faces are clamped, so
- * the ratio itself stays in [0, 1]. */
+ * S/Q, and the converter that feeds the TMU holds S, T and Q as S3.28, so a
+ * triangle whose values are all tiny rounds to zero and every texel is read
+ * at (0, 0).  Scale all three by the same power of two so the largest
+ * magnitude lands in [2, 4), up or down; the ratios do not move.  Faces are
+ * clamped, so the ratio itself stays in [0, 1].  A triangle that cannot be
+ * scaled that way (not finite, or beyond the float exponent range) is
+ * refused: minigl_rix_backend_cube_scale_ok lets the caller know first. */
 static __attribute__((noinline, cold)) int backend_scale_cube_coords(RixVertex *v, unsigned count)
 {
     float extent = 0.0f;
-    float scale;
-    int exp;
     unsigned i;
 
     for (i = 0U; i < count; ++i) {
@@ -4027,16 +4075,12 @@ static __attribute__((noinline, cold)) int backend_scale_cube_coords(RixVertex *
         if (t > extent) extent = t;
         if (q > extent) extent = q;
     }
-    if (!(extent > 4.0f))
-        return 1;
-    (void)frexpf(extent, &exp);
-    scale = ldexpf(1.0f, 2 - exp);
-    for (i = 0U; i < count; ++i) {
-        v[i].s *= scale;
-        v[i].t *= scale;
-        v[i].q *= scale;
-    }
-    return 1;
+    return backend_scale_texcoords(v, count, extent);
+}
+
+int minigl_rix_backend_cube_scale_ok(float extent)
+{
+    return backend_scale_range_ok(extent);
 }
 
 static void backend_unpin_unused(MiniGLRixBackend *backend, uint16_t slot);

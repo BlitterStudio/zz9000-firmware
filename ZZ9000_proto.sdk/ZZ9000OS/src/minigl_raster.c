@@ -3998,10 +3998,18 @@ static int cube_emit_poly(const CubePoly *poly, int face)
     if (poly->n < 3U)
         return 1;
     if (__builtin_expect(g_cube_dry, 0)) {
+        float extent[CUBE_VERT_MAX];
         float s, t, q;
 
-        for (i = 0U; i < poly->n; ++i)
+        for (i = 0U; i < poly->n; ++i) {
             if (!cube_project(face, poly->v[i].d, &s, &t, &q))
+                return 0;
+            extent[i] = fmaxf(fabsf(s), fmaxf(fabsf(t), fabsf(q)));
+        }
+        /* Each triangle of the fan is scaled by its own largest value. */
+        for (i = 1U; i + 1U < poly->n; ++i)
+            if (!minigl_rix_backend_cube_scale_ok(
+                    fmaxf(extent[0], fmaxf(extent[i], extent[i + 1U]))))
                 return 0;
         return 1;
     }
@@ -4728,6 +4736,12 @@ point_cube_coords(const Vertex *vertex, float *ps, float *pt, float *pq)
          !(cube_dir_zero(d) && (*ps = 0.5f, *pt = 0.5f, *pq = 1.0f, face = 0, 1))) ||
         (!g_cube_dry && !minigl_rix_backend_cube_face(&g_rix, (uint8_t)face)))
         return 0;
+    if (g_cube_dry) {
+        float extent = fmaxf(fabsf(*ps), fmaxf(fabsf(*pt), fabsf(*pq)));
+
+        if (!minigl_rix_backend_cube_scale_ok(extent))
+            return 0;
+    }
     return 1;
 }
 
