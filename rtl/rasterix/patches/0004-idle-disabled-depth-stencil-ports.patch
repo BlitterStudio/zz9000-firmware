@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/RasterIXCoreIF.v b/rtl/rasterix/RasterIX/RasterIXCoreIF.v
-index 7577ff5..6bdfd23 100644
+index 7577ff5d..6bdfd23c 100644
 --- a/rtl/rasterix/RasterIX/RasterIXCoreIF.v
 +++ b/rtl/rasterix/RasterIX/RasterIXCoreIF.v
 @@ -352,9 +352,15 @@ module RasterIXCoreIF #(

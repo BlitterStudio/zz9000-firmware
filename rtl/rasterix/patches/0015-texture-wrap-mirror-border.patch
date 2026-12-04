@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/TextureSampler.v b/rtl/rasterix/RasterIX/TextureSampler.v
-index 58dc15c..feaa79a 100644
+index 58dc15c9..feaa79ad 100644
 --- a/rtl/rasterix/RasterIX/TextureSampler.v
 +++ b/rtl/rasterix/RasterIX/TextureSampler.v
 @@ -37,6 +37,9 @@ module TextureSampler #(

@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v b/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
-index a65aa6d..158a258 100644
+index a65aa6d8..158a2588 100644
 --- a/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
 +++ b/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
 @@ -106,16 +106,24 @@ module InternalFramebufferCommandHandler

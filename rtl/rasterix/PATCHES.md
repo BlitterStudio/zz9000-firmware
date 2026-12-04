@@ -456,6 +456,17 @@ reordering, seeds 1-4).
   read data (wrapper CSR `0x08` bit 2). `colorBufferCmdSwapEnableVsync` is declared explicitly; upstream relies on an
   implicit net.
 
+## EF colour writes keep byte strobes
+
+- File: `RasterIX/RasterIXCoreEF.v` (in patch 0007's diff of that file).
+- Upstream `3e2ee5a` masks fragment colour writes in the render core, and its EF core then writes the RGB565
+  pixel only when every colour component is enabled (`&` of the reduced mask). Before, a partial mask wrote the
+  bytes whose components were enabled.
+- Change: the EF core drives the write strobes from the reduced per-component strobe, G for the high byte and B
+  for the low byte, as the EF did before. A mask without R, G and B still writes nothing.
+- Verification: the `ef-mask` scene (G-only and B-only masks) renders its reference frame again; with the
+  upstream `&` it rendered only the clear colour.
+
 ## Upstream changes of 3e2ee5a that replace local changes
 
 - `FramebufferWriterClear.v`, `FramebufferScissor.v`, `FramebufferWriterStrobeGen.v` and

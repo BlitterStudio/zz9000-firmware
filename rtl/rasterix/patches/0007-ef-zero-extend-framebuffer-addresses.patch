@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/RasterIXCoreEF.v b/rtl/rasterix/RasterIX/RasterIXCoreEF.v
-index 39e661f..61e1274 100644
+index 39e661ff..d642f390 100644
 --- a/rtl/rasterix/RasterIX/RasterIXCoreEF.v
 +++ b/rtl/rasterix/RasterIX/RasterIXCoreEF.v
 @@ -21,8 +21,6 @@
@@ -27,9 +27,15 @@ index 39e661f..61e1274 100644
      wire                                             colorBufferWriteActive;
      wire                                             m_color_arvalid;
      wire                                             m_color_arlast;
-@@ -329,6 +329,9 @@ module RasterIXCoreEF #(
+@@ -328,7 +328,15 @@ module RasterIXCoreEF #(
+     wire [PIXEL_WIDTH - 1 : 0]                       m_color_rdata;
      wire [PIPELINE_PIXEL_WIDTH - 1 : 0]              m_color_wdata;
      wire [COLOR_NUMBER_OF_SUB_PIXEL - 1 : 0]         m_color_wstrb;
++    // ZZ9000: byte strobes of the RGB565 word from the reduced colour mask,
++    // G for the high byte and B for the low byte, as the EF wrote them
++    // before the render core took over the mask.  Upstream writes the pixel
++    // only when every colour component is enabled.
++    wire [FRAMEBUFFER_NUMBER_OF_SUB_PIXELS - 1 : 0]  m_color_wstrb_reduced = ColorBufferReduceMask(m_color_wstrb);
      wire                                             m_color_wlast;
 +    wire [DATA_WIDTH - 1 : 0]                        color_axi_wdata;
 +    wire [STRB_WIDTH - 1 : 0]                        color_axi_wstrb;
@@ -37,7 +43,7 @@ index 39e661f..61e1274 100644
  
      // Depth buffer access
      wire [ADDR_WIDTH - 1 : 0]                        depthBufferAddr;
-@@ -372,10 +375,36 @@ module RasterIXCoreEF #(
+@@ -372,10 +380,36 @@ module RasterIXCoreEF #(
      wire [STENCIL_WIDTH - 1 : 0]                     m_stencil_wdata;
      wire [STENCIL_WIDTH - 1 : 0]                     m_stencil_wstrb;
      wire                                             m_stencil_wlast;
@@ -74,7 +80,7 @@ index 39e661f..61e1274 100644
  
      generate
          if (ENABLE_DEPTH_BUFFER)
-@@ -396,7 +425,7 @@ module RasterIXCoreEF #(
+@@ -396,7 +430,7 @@ module RasterIXCoreEF #(
                  .s_fetch_arvalid(m_depth_arvalid),
                  .s_fetch_arlast(m_depth_arlast),
                  .s_fetch_arready(m_depth_arready),
@@ -83,7 +89,7 @@ index 39e661f..61e1274 100644
  
                  .s_frag_rvalid(m_depth_rvalid),
                  .s_frag_rready(m_depth_rready),
-@@ -408,7 +437,7 @@ module RasterIXCoreEF #(
+@@ -408,7 +442,7 @@ module RasterIXCoreEF #(
                  .s_frag_wready(m_depth_wready),
                  .s_frag_wdata(m_depth_wdata),
                  .s_frag_wstrb({ (PIXEL_WIDTH / 8) { m_depth_wstrb } }),
@@ -92,7 +98,7 @@ index 39e661f..61e1274 100644
  
                  .m_mem_axi_awid(m_depth_axi_awid),
                  .m_mem_axi_awaddr(m_depth_axi_awaddr),
-@@ -503,7 +532,7 @@ module RasterIXCoreEF #(
+@@ -503,7 +537,7 @@ module RasterIXCoreEF #(
          .s_fetch_arvalid(m_color_arvalid),
          .s_fetch_arlast(m_color_arlast),
          .s_fetch_arready(m_color_arready),
@@ -101,16 +107,18 @@ index 39e661f..61e1274 100644
  
          .s_frag_rvalid(m_color_rvalid),
          .s_frag_rready(m_color_rready),
-@@ -515,7 +544,7 @@ module RasterIXCoreEF #(
+@@ -514,8 +548,8 @@ module RasterIXCoreEF #(
+         .s_frag_wlast(m_color_wlast),
          .s_frag_wready(m_color_wready),
          .s_frag_wdata(XXX2RGB565(ColorBufferReduceVec(m_color_wdata))),
-         .s_frag_wstrb({ (PIXEL_WIDTH / 8) { &ColorBufferReduceMask(m_color_wstrb) } }),
+-        .s_frag_wstrb({ (PIXEL_WIDTH / 8) { &ColorBufferReduceMask(m_color_wstrb) } }),
 -        .s_frag_waddr(m_color_waddr),
++        .s_frag_wstrb(m_color_wstrb_reduced[0 +: (PIXEL_WIDTH / 8)]),
 +        .s_frag_waddr({ { (ADDR_WIDTH - FRAMEBUFFER_SIZE_IN_PIXEL_LG) { 1'b0 } }, m_color_waddr }),
  
          .m_mem_axi_awid(m_color_axi_awid),
          .m_mem_axi_awaddr(m_color_axi_awaddr),
-@@ -528,8 +557,8 @@ module RasterIXCoreEF #(
+@@ -528,8 +562,8 @@ module RasterIXCoreEF #(
          .m_mem_axi_awvalid(m_color_axi_awvalid),
          .m_mem_axi_awready(m_color_axi_awready),
  
@@ -121,7 +129,7 @@ index 39e661f..61e1274 100644
          .m_mem_axi_wlast(m_color_axi_wlast),
          .m_mem_axi_wvalid(m_color_axi_wvalid),
          .m_mem_axi_wready(m_color_axi_wready),
-@@ -551,7 +580,7 @@ module RasterIXCoreEF #(
+@@ -551,7 +585,7 @@ module RasterIXCoreEF #(
          .m_mem_axi_arready(m_color_axi_arready),
  
          .m_mem_axi_rid(m_color_axi_rid),
@@ -130,7 +138,7 @@ index 39e661f..61e1274 100644
          .m_mem_axi_rresp(m_color_axi_rresp),
          .m_mem_axi_rlast(m_color_axi_rlast),
          .m_mem_axi_rvalid(m_color_axi_rvalid),
-@@ -561,6 +590,67 @@ module RasterIXCoreEF #(
+@@ -561,6 +595,67 @@ module RasterIXCoreEF #(
      generate 
          if (ENABLE_STENCIL_BUFFER)
          begin
@@ -198,7 +206,7 @@ index 39e661f..61e1274 100644
              StreamFramebuffer #(
                  .DATA_WIDTH(DATA_WIDTH),
                  .ADDR_WIDTH(ADDR_WIDTH),
-@@ -574,22 +664,22 @@ module RasterIXCoreEF #(
+@@ -574,22 +669,22 @@ module RasterIXCoreEF #(
                  .active(stencilBufferWriteActive),
  
                  .confAddr(stencilBufferAddr),
@@ -237,7 +245,7 @@ index 39e661f..61e1274 100644
  
                  .m_mem_axi_awid(m_stencil_axi_awid),
                  .m_mem_axi_awaddr(m_stencil_axi_awaddr),
-@@ -679,6 +769,7 @@ module RasterIXCoreEF #(
+@@ -679,6 +774,7 @@ module RasterIXCoreEF #(
          .ENABLE_MIPMAPPING(ENABLE_MIPMAPPING),
          .ENABLE_TEXTURE_FILTERING(ENABLE_TEXTURE_FILTERING),
          .ENABLE_FOG(ENABLE_FOG),
@@ -245,7 +253,7 @@ index 39e661f..61e1274 100644
          .TMU_MEMORY_WIDTH(DATA_WIDTH),
          .TEXTURE_PAGE_SIZE(TEXTURE_PAGE_SIZE),
          .ENABLE_READ_FIFO(1),
-@@ -760,6 +851,7 @@ module RasterIXCoreEF #(
+@@ -760,6 +856,7 @@ module RasterIXCoreEF #(
          .m_stencil_wdata(m_stencil_wdata),
          .m_stencil_wstrb(m_stencil_wstrb),
          .m_stencil_wlast(m_stencil_wlast),

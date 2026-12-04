@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/CoalesceAddrGen.v b/rtl/rasterix/RasterIX/CoalesceAddrGen.v
-index dd50ac2..1c6c4f1 100644
+index dd50ac29..1c6c4f17 100644
 --- a/rtl/rasterix/RasterIX/CoalesceAddrGen.v
 +++ b/rtl/rasterix/RasterIX/CoalesceAddrGen.v
 @@ -69,8 +69,10 @@ module CoalesceAddrGen #(
@@ -107,7 +107,7 @@ index dd50ac2..1c6c4f1 100644
  endmodule
 \ No newline at end of file
 diff --git a/rtl/rasterix/RasterIX/CoalesceFiFo.v b/rtl/rasterix/RasterIX/CoalesceFiFo.v
-index d0edf59..3ca9d08 100644
+index d0edf59f..3ca9d08d 100644
 --- a/rtl/rasterix/RasterIX/CoalesceFiFo.v
 +++ b/rtl/rasterix/RasterIX/CoalesceFiFo.v
 @@ -177,12 +177,13 @@ module CoalesceFiFo #(

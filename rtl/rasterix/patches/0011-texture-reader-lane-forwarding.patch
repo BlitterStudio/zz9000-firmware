@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v b/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
-index c94cf21..7f6015e 100644
+index c94cf214..7f6015ef 100644
 --- a/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
 +++ b/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
 @@ -17,8 +17,11 @@
@@ -133,7 +133,7 @@ index c94cf21..7f6015e 100644
                  }),
                  .o_empty(commandFifoEmpty)
 diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v b/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
-index 9c4e7a0..99b082b 100644
+index 9c4e7a01..99b082bd 100644
 --- a/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
 +++ b/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
 @@ -17,8 +17,16 @@
@@ -481,7 +481,7 @@ index 9c4e7a0..99b082b 100644
 \ No newline at end of file
 +endmodule
 diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v b/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
-index 084acf2..3d855ff 100644
+index 084acf24..3d855ffb 100644
 --- a/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
 +++ b/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
 @@ -18,6 +18,13 @@
@@ -688,7 +688,7 @@ index 084acf2..3d855ff 100644
 \ No newline at end of file
 +endmodule
 diff --git a/rtl/rasterix/RasterIX/TextureReader.v b/rtl/rasterix/RasterIX/TextureReader.v
-index dd41a7f..56ed61d 100644
+index dd41a7f5..56ed61d8 100644
 --- a/rtl/rasterix/RasterIX/TextureReader.v
 +++ b/rtl/rasterix/RasterIX/TextureReader.v
 @@ -91,11 +91,16 @@ module TextureReader #(
@@ -895,7 +895,7 @@ index dd41a7f..56ed61d 100644
 \ No newline at end of file
 +endmodule 
 diff --git a/rtl/rasterix/RasterIX/TextureReaderContext.v b/rtl/rasterix/RasterIX/TextureReaderContext.v
-index 3b40bd0..8964937 100644
+index 3b40bd0e..89649375 100644
 --- a/rtl/rasterix/RasterIX/TextureReaderContext.v
 +++ b/rtl/rasterix/RasterIX/TextureReaderContext.v
 @@ -15,49 +15,65 @@
@@ -1063,7 +1063,7 @@ index 3b40bd0..8964937 100644
 \ No newline at end of file
 +endmodule 
 diff --git a/rtl/rasterix/RasterIX/TextureReaderController.v b/rtl/rasterix/RasterIX/TextureReaderController.v
-index fdc4367..038a6a9 100644
+index fdc43678..038a6a99 100644
 --- a/rtl/rasterix/RasterIX/TextureReaderController.v
 +++ b/rtl/rasterix/RasterIX/TextureReaderController.v
 @@ -16,6 +16,22 @@

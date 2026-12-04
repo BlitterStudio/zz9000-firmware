@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/TexEnv.v b/rtl/rasterix/RasterIX/TexEnv.v
-index 20ee2a2..62f4d3e 100644
+index 20ee2a24..62f4d3e5 100644
 --- a/rtl/rasterix/RasterIX/TexEnv.v
 +++ b/rtl/rasterix/RasterIX/TexEnv.v
 @@ -218,7 +218,7 @@ module TexEnv
