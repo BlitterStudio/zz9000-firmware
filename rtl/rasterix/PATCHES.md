@@ -576,7 +576,8 @@ reordering, seeds 1-4).
   LOD offset is computed, and registered. The second stage only wraps,
   shifts and adds the level offset. With the adders there too, the path from
   the coordinate to the texel address had 18 logic levels and was the worst
-  `clk_fpga_0` path of the E7M build of the TexEnv argument stage (-0.026 ns).
+  `clk_fpga_0` path of the E7M build of the TexEnv argument stage (0.086 ns in the timing gate, under the
+  0.100 ns floor).
   The sampler is still two cycles deep.
 - Verification: `test/rasterix/run_texture_sampler_wrap_sim.sh` (Verilator)
   compares the four tap addresses and border flags of `TextureSampler` with
@@ -695,3 +696,16 @@ reordering, seeds 1-4).
   including the (128, 128, 128) vector). Deliberate mutations of the DOT3 rounding, the product sum, a combine3
   sign, a combine3 alpha function and the ZERO gating each fail it. `run_texenv_modulate_sim.sh` still passes,
   and so does `run_tp_scenes.py --expect refs/frames.sha256`.
+- Cost, 2026-12-04 stencil builds of this tree against the `3e2ee5a` builds of #370, same strategies
+  (Vivado 2018.3); the rows include the sampler change of patch 0015 above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 `3e2ee5a` | 33,531 | 45,608 | 12,908 (97.05%) | 83 | 79 | 0.203 ns | 0.156 ns |
+  | C28 this tree | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
+  | E7M `3e2ee5a` | 33,434 | 45,608 | 12,860 (96.69%) | 83 | 79 | 0.201 ns | 0.201 ns |
+  | E7M this tree | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
+
+  The RasterIX instance goes from 12,125 to 12,294 LUTs and from 13,009 to 13,438 registers (C28); DSPs stay at
+  64. In both builds the overall slack is set by the 150 MHz pixel clock, and the worst `clk_fpga_0` path lies in
+  the rasterizer (edge-function and position registers), which this patch does not touch.
