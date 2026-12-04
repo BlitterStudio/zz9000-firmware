@@ -542,7 +542,8 @@ when the separate specular colour is in use (its second pass walks the
 triangles of the draw again, and a cube draw changes its texture between
 them), or when the environment is one RasterIX does not already draw. The fallback
 reason is `gl13 texturing`, except a draw that RasterIX accepts and then
-refuses, which is reported as `draw rejected`.
+refuses, which is reported as `draw rejected`, and a map with a face that has
+no level 0 image, which is `texture without level 0`.
 
 A cube draw is a run of ops, one per run of triangles on a face, and a draw
 that has partly reached the hardware cannot be taken back. The firmware
@@ -643,9 +644,10 @@ texture and for each face of a cube, and it does not ask whether the draw
 observes alpha. A class with no alpha to read (`GL_RGB`, `GL_LUMINANCE`) never
 loses any.
 Every other case stays on the CPU. That
-includes a base level above the max level, a base level with no image, and
-a base image of another class than level 0. The fallback reason is `gl13
-texturing` when the CPU renderer samples no image, and `texture filter` when
+includes a base level above the max level, a base level with no image, a
+texture with no level 0, and a base image of another class than level 0. The
+fallback reason is `gl13 texturing` when the CPU renderer samples no image,
+`texture without level 0` when level 0 is missing, and `texture filter` when
 levels it would sample are missing.
 
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
@@ -655,6 +657,17 @@ reasons, the first CPU draw holds the frame on the CPU. A secondary-colour
 draw that stays on the CPU because of blending, the alpha test, the stencil
 test, a second unit, or depth writes with `LESS`, `GREATER`, `NOTEQUAL` or
 `NEVER` records `gl13 texturing` as well.
+
+Two reasons concern the texture pool. `texture without level 0` means the
+bound texture, or a face of a bound cube map, has no level 0 image in the
+CPU store: the application never defined it, or defined only deeper levels,
+for example a base level of 1 with only level 1 uploaded. The card sizes a
+texture from level 0 and keeps no entry for one that lacks it, so these
+draws stay on the CPU, which samples the levels that exist. A real program
+rarely does this: a base level above 0 normally comes with a chain defined
+from level 0, and the conformance run builds the case on purpose.
+`residency exhausted` means the CPU store holds level 0 and the card does
+not, because the pool had no room for it. The numbers are 13 and 8.
 
 ### App raster pixels
 

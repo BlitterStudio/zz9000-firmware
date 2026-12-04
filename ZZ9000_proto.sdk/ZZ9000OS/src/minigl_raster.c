@@ -6439,6 +6439,31 @@ static uint32_t rix_draw_triangles(uint16_t mode, uint32_t count)
     }
 }
 
+/* The backend sees only its own pool: a texture it does not hold is
+ * "residency exhausted", and a cube map with a missing face is a GL 1.3
+ * reason.  The CPU store knows whether the application ever defined level 0
+ * of the image unit 0 samples.  An image with no level 0 (never defined,
+ * or only deeper levels) has nothing to upload, so nothing ran out; the draw
+ * is named for that. */
+static uint32_t rix_texture_reason(uint32_t reason)
+{
+    int cube = (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U;
+    unsigned face;
+
+    if ((reason != ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED &&
+         !(cube && reason == ZZ9K_MGL_FALLBACK_GL13_TEXTURE)) ||
+        (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) == 0U)
+        return reason;
+    for (face = 0U; face < (cube ? 6U : 1U); ++face) {
+        const Texture *image = cube ? texture_face(g_bound_texture[0], face) :
+                                      g_bound_texture_info[0];
+
+        if (image == NULL ? cube : image->levels[0].size == 0U)
+            return ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0;
+    }
+    return reason;
+}
+
 static uint32_t rix_fallback_reason(uint32_t reason)
 {
     if ((g_state.reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U)
@@ -6447,7 +6472,7 @@ static uint32_t rix_fallback_reason(uint32_t reason)
         g_rix_cpu_reason != ZZ9K_MGL_FALLBACK_NONE)
         return g_rix_cpu_reason;
     return reason == ZZ9K_MGL_FALLBACK_NONE ?
-        ZZ9K_MGL_FALLBACK_DRAW_REJECTED : reason;
+        ZZ9K_MGL_FALLBACK_DRAW_REJECTED : rix_texture_reason(reason);
 }
 static int rix_begin_draw(void)
 {

@@ -575,6 +575,7 @@ static void test_state_mapper_fallback_rules(void)
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_BLEND_EQUATION), "blend equation") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_TEXTURE_FILTER), "texture filter") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED), "residency exhausted") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0), "texture without level 0") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT), "backend disabled/absent") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_FORCED_CPU), "forced CPU") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_REJECTED), "draw rejected") == 0);
@@ -5623,7 +5624,12 @@ static void test_rasterix_cube_faces(void)
     cube_upload(c, 1, 5U);
     wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
     r = cube_run_dirs(c, pos_x);
-    wrap_expect_cpu(&r, "incomplete faces");
+    if (r.hardware != 0U || r.software != 1U ||
+        r.reason != ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0) {
+        fprintf(stderr, "FAIL incomplete faces: hw=%u sw=%u reason=%u\n",
+                r.hardware, r.software, (unsigned)r.reason);
+        assert(0);
+    }
     wrap_close(c);
 
     c = wrap_open(0U);
@@ -6728,6 +6734,174 @@ static void test_texel_la88(void)
     puts("PASS: test_texel_la88");
 }
 
+/* ---- GL 1.3 conformance replay: which texture layouts reach the CPU ----
+ *
+ * The GL 1.3 conformance run (mgl-conformance --gl13-only) draws a mip texture
+ * whose only defined level is 1, a texture whose base level is raised to a
+ * generated level, and a cube map generated from level 1.  Each case here
+ * sends the same texture commands and reads the reason the frame recorded. */
+
+#define GL13_FULL_CAP (RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD | \
+                       RIX_DRV_TEXTURE_CAP_COMBINE | RIX_DRV_TEXTURE_CAP_TRILINEAR | \
+                       RIX_DRV_TEXTURE_CAP_TEXEL_LA)
+#define GL13_GENERATE_MIPMAP 0x8191U
+#define GL13_NEAREST_MIPMAP_NEAREST 0x2700U
+
+static void gl13_cube_face_image(mw_ctx *c, uint32_t name, uint32_t face, uint32_t level,
+                                 uint32_t dim)
+{
+    uint8_t texels[2 * 2 * 4];
+    uint32_t data = dim * dim * 4U;
+    uint32_t bytes = wire_begin(MW_TEXTURE_CUBE_IMAGE_RAW, 60U + data);
+    uint32_t i;
+
+    for (i = 0U; i < dim * dim; ++i) {
+        texels[i * 4U] = (uint8_t)(40U * face);
+        texels[i * 4U + 1U] = (uint8_t)(255U - 40U * face);
+        texels[i * 4U + 2U] = (uint8_t)(20U + face);
+        texels[i * 4U + 3U] = 255U;
+    }
+    mw_put_be32(s_wire + 24, name);
+    mw_put_be32(s_wire + 28, face);
+    mw_put_be32(s_wire + 32, level);
+    mw_put_be32(s_wire + 36, 0x1908U);
+    mw_put_be32(s_wire + 40, dim);
+    mw_put_be32(s_wire + 44, dim);
+    mw_put_be32(s_wire + 48, 0x1908U);
+    mw_put_be32(s_wire + 52, 0x1401U);
+    mw_put_be32(s_wire + 56, 1U);
+    mw_put_be32(s_wire + 80, data);
+    memcpy(s_wire + 84, texels, data);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+}
+
+/* `what` names the replayed case, `hardware` is whether RasterIX must draw
+ * it, `reason` the first fallback reason the frame must report. */
+static void gl13_replay_expect(const struct wrap_result *r, const char *what, unsigned hardware,
+                               uint32_t reason)
+{
+    printf("  replay %-34s hw=%u sw=%u reason=%u (%s)\n", what, r->hardware, r->software,
+           (unsigned)r->reason, minigl_rix_backend_fallback_name(r->reason));
+    if (r->hardware != hardware || r->software != 1U - hardware || r->reason != reason) {
+        fprintf(stderr, "FAIL replay %s: hw=%u sw=%u reason=%u (expected hw=%u reason=%u)\n", what,
+                r->hardware, r->software, (unsigned)r->reason, hardware, (unsigned)reason);
+        assert(0);
+    }
+}
+
+static void test_rasterix_gl13_conformance_replay(void)
+{
+    static const uint8_t bgra[4] = { 200, 100, 50, 255 };
+    static const uint8_t two[8] = { 0, 0, 0, 255, 255, 255, 255, 255 };
+    static const float forward[3][3] = { { 0, 0, 1 }, { 0, 0, 1 }, { 0, 0, 1 } };
+    mw_ctx *c;
+    struct wrap_result r;
+    unsigned face;
+
+    /* A texture with level 0, as every other case of the run defines. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_image(c, 1, 0, 0x1908, 1, 1, 0x1908, bgra, 4U);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "level-0-baseline", 1U, ZZ9K_MGL_FALLBACK_NONE);
+    wrap_close(c);
+
+    /* nonzero-base-level: a mip texture whose only defined and sampled level
+     * is 1. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_param(c, 1, 0x2800, 0x2600U);
+    wire_param(c, 1, GL13_GENERATE_MIPMAP, 0U);
+    wire_image(c, 1, 1, 0x1908, 1, 1, 0x1908, bgra, 4U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+    wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 1U);
+    wire_param(c, 1, 0x2801, GL13_NEAREST_MIPMAP_NEAREST);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "nonzero-base-level", 0U, ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0);
+    wrap_close(c);
+
+    /* generated-level-becomes-base: level 0 is defined, so is the generated
+     * level 1 the base level then moves to. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_param(c, 1, 0x2801, 0x2600U);
+    wire_param(c, 1, 0x2800, 0x2600U);
+    wire_param(c, 1, GL13_GENERATE_MIPMAP, 1U);
+    wire_image(c, 1, 0, 0x1908, 2, 1, 0x1908, two, 8U);
+    wire_param(c, 1, GL13_GENERATE_MIPMAP, 0U);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+    wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 1U);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "generated-level-becomes-base", 1U, ZZ9K_MGL_FALLBACK_NONE);
+    wrap_close(c);
+
+    /* cube-normal-map-positive-z: six 1x1 faces at level 0. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_param(c, 1, 0x2800, 0x2600U);
+    wire_param(c, 1, 0x2801, 0x2600U);
+    for (face = 0U; face < 6U; ++face)
+        gl13_cube_face_image(c, 1, face, 0U, 1U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    r = cube_run_dirs(c, forward);
+    gl13_replay_expect(&r, "cube-normal-map-positive-z", 1U, ZZ9K_MGL_FALLBACK_NONE);
+    wrap_close(c);
+
+    /* cube-generated-from-level-one: six 2x2 faces at level 1, base 1, max 2,
+     * level 2 generated. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_param(c, 1, 0x2800, 0x2600U);
+    wire_param(c, 1, 0x2801, GL13_NEAREST_MIPMAP_NEAREST);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+    wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, 2U);
+    wire_param(c, 1, GL13_GENERATE_MIPMAP, 1U);
+    for (face = 0U; face < 6U; ++face)
+        gl13_cube_face_image(c, 1, face, 1U, 2U);
+    wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+    r = cube_run_dirs(c, forward);
+    gl13_replay_expect(&r, "cube-generated-from-level-one", 0U,
+                       ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0);
+    wrap_close(c);
+
+    /* Mirrored repeat, and the combine path, on a level 0 texture. */
+    c = wrap_open(GL13_FULL_CAP);
+    wire_image(c, 1, 0, 0x1908, 2, 1, 0x1908, two, 8U);
+    wrap_params(c, 1, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "mirrored-repeat", 1U, ZZ9K_MGL_FALLBACK_NONE);
+    wrap_combine_texture(c);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "combine-replace", 1U, ZZ9K_MGL_FALLBACK_NONE);
+    wrap_close(c);
+
+    /* A texture name that was bound and never defined has no image either. */
+    c = wrap_open(GL13_FULL_CAP);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "bound-never-defined", 0U, ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0);
+    wrap_close(c);
+
+    /* A level 0 image the pool has no room for is a real residency failure:
+     * the CPU store holds it, the card does not.  One page cannot hold a
+     * 32x32 texture and its chain. */
+    c = wrap_open(GL13_FULL_CAP);
+    s_wrap_platform.texture_bytes = MINIGL_RIX_TEXTURE_PAGE_BYTES;
+    minigl_raster_set_rix_platform(&s_wrap_platform);
+    {
+        static uint8_t big[32 * 32 * 4];
+
+        memset(big, 0x80, sizeof(big));
+        wire_image(c, 1, 0, 0x1908, 32, 32, 0x1908, big, sizeof(big));
+    }
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    gl13_replay_expect(&r, "level-0-pool-exhausted", 0U, ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED);
+    wrap_close(c);
+    printf("PASS: test_rasterix_gl13_conformance_replay\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -6803,6 +6977,7 @@ int main(void)
     test_rasterix_cube_faces();
     test_rasterix_cube_review_findings();
     test_texel_la88();
+    test_rasterix_gl13_conformance_replay();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }
