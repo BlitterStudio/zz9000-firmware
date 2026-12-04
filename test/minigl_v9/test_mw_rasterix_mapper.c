@@ -2863,6 +2863,57 @@ static void test_rasterix_border_class_and_format(void)
     printf("PASS: test_rasterix_border_class_and_format\n");
 }
 
+/* GL_INTENSITY is an internal format only, so its data arrives as GL_LUMINANCE
+ * or RGBA. The store holds (I, I, I, I) either way, which makes the texture
+ * opaque only when every I is 255: without the LA88 capability that picks
+ * RGB565, otherwise RGBA4444, and with it LA88 for every luminance class. */
+static void test_rasterix_intensity_from_luminance_source(void)
+{
+    static const uint32_t caps[2] = { 0U, RIX_DRV_TEXTURE_CAP_TEXEL_LA };
+    unsigned cap, kind, i;
+
+    for (cap = 0U; cap < 2U; ++cap) {
+        for (kind = 0U; kind < 4U; ++kind) {
+            /* internal format, source format, opaque, expected pixel format */
+            static const struct { uint32_t internal; uint32_t source; int opaque; } k[4] = {
+                { 0x8049U, 0x1909U, 1 }, { 0x8049U, 0x1909U, 0 },
+                { 0x1909U, 0x1908U, 0 }, { 0x190aU, 0x1908U, 0 }
+            };
+            const uint32_t expect[2][4] = { { 2U, 0U, 2U, 0U }, { 3U, 3U, 3U, 3U } };
+            uint8_t texels[16 * 4];
+            mw_ctx *c = wrap_open(caps[cap]);
+            struct wrap_result r;
+            uint32_t bytes = k[kind].source == 0x1909U ? 16U : 64U;
+
+            for (i = 0U; i < 16U; ++i) {
+                uint8_t value = (k[kind].opaque || (i & 1U)) ? 255U : 0U;
+
+                if (k[kind].source == 0x1909U) {
+                    texels[i] = value;
+                } else {
+                    texels[i * 4U] = value;
+                    texels[i * 4U + 1U] = 17U;
+                    texels[i * 4U + 2U] = 34U;
+                    texels[i * 4U + 3U] = kind == 3U ? 136U : 255U;
+                }
+            }
+            wire_image(c, 1, 0, k[kind].internal, 4, 4, k[kind].source, texels, bytes);
+            wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+            wrap_state(c, MW_BLEND, 1);
+            r = wrap_run(c);
+            wrap_expect_hardware(&r, "intensity source");
+            if (((r.word[0] >> 12) & 15U) != expect[cap][kind]) {
+                fprintf(stderr, "FAIL intensity source cap=%u kind=%u format=%u\n", cap, kind,
+                        (unsigned)((r.word[0] >> 12) & 15U));
+                assert(0);
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_intensity_from_luminance_source\n");
+}
+
 static void wrap_float_param(mw_ctx *c, uint32_t name, uint32_t pname, float value)
 {
     uint32_t bits;
@@ -5023,6 +5074,7 @@ int main(void)
     test_rasterix_wrap_texture_word();
     test_rasterix_wrap_mixed_axes();
     test_rasterix_border_class_and_format();
+    test_rasterix_intensity_from_luminance_source();
     test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
     test_rasterix_wrap_resampled_base_stays_on_cpu();
     test_rasterix_wrap_lightmap_second_pass();

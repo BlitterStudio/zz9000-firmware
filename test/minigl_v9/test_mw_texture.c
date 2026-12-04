@@ -1062,10 +1062,81 @@ static void test_generate_mipmap_base_level(void)
     printf("PASS: test_generate_mipmap_base_level\n");
 }
 
+/* The RGBA8888 store holds a texel the way its internal format keeps it, not
+ * the way the external data arrived: INTENSITY reads (I, I, I, I) and
+ * LUMINANCE reads alpha 1 whatever the external format is. The classic CPU
+ * path samples that store as it is. */
+static void test_internal_format_class_store(void)
+{
+    static const uint8_t rgba_texel[4] = { 0x10, 0x20, 0x30, 0x40 };
+    static const uint8_t lum_texel[1] = { 0x1f };
+    static const uint8_t la_texel[2] = { 0x40, 0x99 };
+    static const uint8_t alpha_texel[1] = { 0x40 };
+    static const uint32_t internals[] = { 1U, 2U, 0x1909U, 0x190aU, 0x8049U, 0x804bU };
+    mw_texture_manager tm;
+    mw_texture *t;
+    mw_mip_update update;
+    uint32_t klass, i;
+    uint8_t sub[4];
+
+    mw_texmgr_init(&tm);
+    /* INTENSITY from a GL_LUMINANCE source and from RGBA. */
+    put_image(&tm, 1U, 0U, 0x8049U, 1U, 1U, 0x1909U, lum_texel, 1U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 1U)->pixels[0][0] == 0x1f1f1f1fU);
+    put_image(&tm, 1U, 0U, 0x804bU, 1U, 1U, 0x1908U, rgba_texel, 4U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 1U)->pixels[0][0] == 0x10101010U);
+    /* LUMINANCE keeps red, drops green and blue and alpha, and reads alpha 1. */
+    put_image(&tm, 2U, 0U, 0x1909U, 1U, 1U, 0x1908U, rgba_texel, 4U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 2U)->pixels[0][0] == 0x101010ffU);
+    put_image(&tm, 2U, 0U, 0x1909U, 1U, 1U, 0x190aU, la_texel, 2U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 2U)->pixels[0][0] == 0x404040ffU);
+    /* LUMINANCE_ALPHA keeps red and alpha. */
+    put_image(&tm, 3U, 0U, 0x190aU, 1U, 1U, 0x1908U, rgba_texel, 4U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 3U)->pixels[0][0] == 0x10101040U);
+    put_image(&tm, 3U, 0U, 0x190aU, 1U, 1U, 0x190aU, la_texel, 2U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 3U)->pixels[0][0] == 0x40404099U);
+    /* The other classes keep what the external format gives. */
+    put_image(&tm, 4U, 0U, 0x1906U, 1U, 1U, 0x1906U, alpha_texel, 1U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 4U)->pixels[0][0] == 0xffffff40U);
+    put_image(&tm, 5U, 0U, 4U, 1U, 1U, 0x1909U, lum_texel, 1U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 5U)->pixels[0][0] == 0x1f1f1fffU);
+    put_image(&tm, 6U, 0U, 3U, 1U, 1U, 0x1908U, rgba_texel, 4U, NULL, 0U);
+    assert(mw_texmgr_find(&tm, 6U)->pixels[0][0] == 0x10203040U);
+
+    /* A sub-image takes the class of the level it lands in. */
+    put_image(&tm, 7U, 0U, 0x8049U, 2U, 1U, 0x1909U, (const uint8_t[]){ 1, 2 }, 2U, NULL, 0U);
+    sub[0] = 0x77U;
+    assert(put_sub(&tm, 7U, 0U, 1U, 0U, 1U, 1U, 0x1909U, sub, 1U, NULL, 0U, &update));
+    t = mw_texmgr_find(&tm, 7U);
+    assert(t->pixels[0][0] == 0x01010101U && t->pixels[0][1] == 0x77777777U);
+    sub[0] = 0x10U; sub[1] = 0x20U; sub[2] = 0x30U; sub[3] = 0x40U;
+    assert(put_sub(&tm, 7U, 0U, 0U, 0U, 1U, 1U, 0x1908U, sub, 4U, NULL, 0U, &update));
+    assert(t->pixels[0][0] == 0x10101010U);
+    put_image(&tm, 8U, 0U, 0x1909U, 2U, 1U, 0x1909U, (const uint8_t[]){ 1, 2 }, 2U, NULL, 0U);
+    assert(put_sub(&tm, 8U, 0U, 0U, 0U, 1U, 1U, 0x1908U, sub, 4U, NULL, 0U, &update));
+    assert(mw_texmgr_find(&tm, 8U)->pixels[0][0] == 0x101010ffU);
+    mw_texmgr_destroy(&tm);
+
+    /* The class conversion is idempotent for every class and internal format, which is
+     * what the rasterizer's extended path (ext_apply_class) relies on. */
+    for (i = 0U; i < sizeof(internals) / sizeof(internals[0]); ++i) {
+        uint32_t texel;
+
+        klass = mw_texmgr_internal_class(internals[i]);
+        for (texel = 0U; texel < 0x40000000U; texel += 0x01234567U) {
+            uint32_t once = mw_texmgr_apply_class(texel, (uint8_t)klass);
+
+            assert(mw_texmgr_apply_class(once, (uint8_t)klass) == once);
+        }
+    }
+    printf("PASS: test_internal_format_class_store\n");
+}
+
 int main(void)
 {
     test_texture_image_raw_rgba8();
     test_luminance_ubyte_decode();
+    test_internal_format_class_store();
     test_luminance_ubyte_incremental();
     test_texture_image_raw_rgb565();
     test_texture_generate_mipmap();

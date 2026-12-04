@@ -244,7 +244,9 @@ including a linear sample and a scaled combine operand. Alpha-only textures
 stay on the CPU: a combine stage can still need RGB from the previous colour,
 which an alpha texel does not hold. An image without the bit keeps the old
 choice, RGB565 when the definition is opaque and RGBA4444 otherwise, and the
-same draws fall back when that storage drops a bit the combine reads.
+same draws fall back when that storage drops a bit the combine reads. An
+intensity texture reads alpha equal to its intensity whatever format its data
+came in, so it is opaque only when every texel is 255.
 
 A 32-bit texel is not implemented. It would double storage (a 256x256 level
 0 is 262144 bytes instead of 131072) and would not fit

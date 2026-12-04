@@ -2227,7 +2227,8 @@ static void submit_texel_la(mw_ctx *c)
     q = packet_init(upload, 9U);
     put_class_image(&q, TEXEL_LA_L, 0x1909U, 0x1909U, 1U, luma, sizeof(luma));
     put_class_image(&q, TEXEL_LA_LA, 0x190aU, 0x190aU, 2U, la, sizeof(la));
-    put_class_image(&q, TEXEL_LA_I, 0x8049U, 0x8049U, 1U, intensity, sizeof(intensity));
+    /* GL_INTENSITY is an internal format only: the data arrives as GL_LUMINANCE. */
+    put_class_image(&q, TEXEL_LA_I, 0x8049U, 0x1909U, 1U, intensity, sizeof(intensity));
     put_texture_filter(&q, TEXEL_LA_L, 0x2801U, 0x2600U);
     put_texture_filter(&q, TEXEL_LA_L, 0x2800U, 0x2600U);
     put_texture_filter(&q, TEXEL_LA_LA, 0x2801U, 0x2600U);
