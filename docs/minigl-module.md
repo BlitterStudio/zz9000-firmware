@@ -329,9 +329,10 @@ capability. An image without the register reads zero there, and the firmware
 then keeps both wraps on the CPU as before. A texture whose only extended
 sampler state is one of these wraps on S or T draws on RasterIX through the
 same paths as any other 2D texture: unit 0 alone, the second pass of the
-two-pass lightmap path, and `GL_COMBINE` on unit 0. Cube maps and anisotropy
-still select the CPU, and so does a texture whose base image was resampled to
-a power of two. A base or max level, LOD limits and a LOD bias select the CPU
+two-pass lightmap path, and `GL_COMBINE` on unit 0. A unit 0 cube map is
+drawn as six 2D textures, described below. Anisotropy above 1 still selects
+the CPU, and so does a texture whose base image was resampled to a power of
+two. A base or max level, LOD limits and a LOD bias select the CPU
 unless the image also reports the LOD capability, described below.
 
 A tap outside the image on a border axis reads the stored texel as zero.
@@ -417,7 +418,107 @@ reaches. The two agree except for steps near the rounding points. That is the
 approximation the mipmapped draws without LOD controls already make, and
 `GL_COMBINE` keeps its rule: a base level without mipmapping is exact and
 runs on RasterIX, mipmapping on a texture larger than 1×1 stays on the CPU.
-Anisotropy above 1 and cube maps stay on the CPU.
+Anisotropy above 1 stays on the CPU. A unit 0 cube map does not.
+
+A unit 0 cube map is drawn on RasterIX as six ordinary 2D textures, one per
+face. The firmware uploads each face and its mip chain as its own residency
+entry and samples it with clamp-to-edge on both axes, which is what the CPU
+sampler forces inside a face. The cube's own wrap modes, including wrap R,
+are not used.
+
+A face takes its sampler state from the same routine as a 2D texture. A face
+whose selected base level has another class or internal format than its level
+0, or whose texture has anisotropy above 1, is marked as one RasterIX cannot
+sample, as a 2D texture is, and a draw that can reach it stays on the CPU.
+
+A triangle whose three vertex directions select the same face is sent with
+that face's texture. The face is the CPU's: the first of X, Y, Z whose
+absolute value is greatest, the positive face when that component is not
+negative, and +X for a zero direction. The texture coordinates are
+`S = 0.5*(sc+|ma|)`, `T = 0.5*(tc+|ma|)`, `Q = |ma|`, with sc, tc and ma
+from GL 1.3 table 3.21. RasterIX divides S/Q and T/Q per pixel. On one face
+those three quantities are linear in the direction, so the perspective-correct
+division matches the CPU's per-fragment projection.
+
+A triangle whose vertices select different faces is cut on the planes
+`x=±y`, `x=±z` and `y=±z` through the origin in direction space. The
+direction is a perspective-correct attribute, so it is linear in the
+clip-space parameter along an edge. Each new vertex takes that parameter
+from the signed plane distances and interpolates every attribute linearly in
+clip space, the same way the frustum clipper interpolates. The cut therefore
+lies where the CPU's per-fragment direction crosses the plane, also when w
+differs between the vertices. Each piece is drawn as a single-face triangle.
+
+Under `GL_FLAT` the provoking vertex's colour is applied to the three
+vertices before the cut, so every piece carries it, as the CPU's flat colour
+does. The S, T and Q of a cube triangle or point are scaled together by one
+power of two so that the largest magnitude lands in [2, 4), up or down: the
+ratios S/Q and T/Q do not change, and the converter that feeds the TMU holds
+S, T and Q as S3.28, which would round a tiny triangle to zero and sample
+every texel at (0, 0). A `GL_POINTS` point on a cube map is a constant
+square and follows the same rule. A projective 2D triangle whose S, T and Q
+are all below 0.125 is lifted the same way; one of ordinary size keeps its
+values.
+
+Every write to a texture that a recorded draw still samples takes the same
+copy-on-write: a sub-image of any level, and a full upload of any level above
+0 (level 0 already replaced the texture). This holds for a 2D texture and for
+a face alike. The texture is copied before it is written, or the queue is
+drained when no spare pages hold a copy, and that draw keeps the image it was
+recorded with.
+
+With `GL_REPLACE` the CPU cube path keeps the fragment alpha for an RGB cube
+map, since an RGB texture has no alpha of its own. A face of that class is
+stored in RGB565, so its alpha would read as 1. The environment of such a draw
+takes the alpha from the primary colour and the colour from the face, so
+blending and the alpha test see the fragment alpha as on the CPU. The classic
+environment words keep the colour and alpha functions apart, so this needs no
+capability bit.
+
+The draw stays on the CPU when unit 1 is also a cube or is enabled, when any
+unit above 1 is enabled, when texgen is enabled on unit 0 (normal map and
+reflection map included), when anisotropy is above 1, when a direction is
+not finite or so small that no power of two brings S, T and Q into [2, 4) (a
+magnitude of about 1e-38 or less), when a triangle mixes a zero direction with a non-zero one (Q
+would be 0 at that vertex), when the faces are not all resident and complete,
+when the separate specular colour is in use (its second pass walks the
+triangles of the draw again, and a cube draw changes its texture between
+them), or when the environment is one RasterIX does not already draw. The fallback
+reason is `gl13 texturing`, except a draw that RasterIX accepts and then
+refuses, which is reported as `draw rejected`.
+
+A cube draw is a run of ops, one per run of triangles on a face, and a draw
+that has partly reached the hardware cannot be taken back. The firmware
+therefore assembles a cube draw once without recording anything before it
+records it. That pass makes the same checks as the real one: finite
+directions, a direction that no face can project, and the polygon limits of
+the cut. A draw that fails one goes to the CPU as a whole, with the reason
+`draw rejected`, before any op is recorded. Every condition that decides
+whether a 2D texture draws exactly (sampler support, border, filter and level
+range, and with `GL_COMBINE` the rules for stored precision and alpha) is
+checked for all six faces with the bound state, so a face that cannot be
+drawn exactly, for example one whose alpha an update lost in RGB565 storage,
+sends the whole draw to the CPU. If the backend
+still refuses a draw it has begun, the abort removes every op the draw
+recorded and releases their texture pins.
+
+RasterIX picks the mip level from the step to the diagonal neighbour after
+the S/Q, T/Q division. The CPU takes the derivatives of the projected
+coordinates, and only when the neighbour pixel's direction still projects
+onto the same face. The two agree except near the rounding points and near a
+face boundary, which is the approximation plain mipmapping already makes.
+
+The xsim replay of the `cube_faces` capture (six 8x8 faces, nearest filter,
+latency 2) matches the CPU frame exactly on the six straight-on quads. The
+perspective quad and the face-crossing triangle differ only in pixels within
+0.003 texel of a texel edge: 134 of 307200 pixels (0.044%) are beyond one
+RGB565 LSB. On a ZZ9000 in a Zorro III A4000 with a 68060, a probe with six
+8x8 faces (nearest, `GL_REPLACE`), one straight-on quad per face and one
+quad crossing from +X into +Z matched the CPU frame in all 256 sampled
+pixels, with no `[RasterIX] fallback:` line. The GL 1.3 conformance run
+passed 19 of 19. GLQuake's timedemo, which uses no cube maps, ran at 29.3 to
+30.4 frames per second over six runs, inside the 29.1 to 30.5 that the module
+without cube maps gave on the same day.
 
 A draw that sets the register needs level 0, which gives the stored texture
 its size, and every level from the base level to the last level of the
@@ -428,8 +529,13 @@ samples only the base image of an incomplete chain. A base level above
 0 also needs the base image stored at the size the application defined, not
 resampled to a power of two, so that the step the TMU measures in level 0
 texels matches the CPU renderer's. An opaque RGB565 image must not have
-dropped alpha from any level the clamps can select, which is every level from
-the lowest to the highest the register allows, not only the base level.
+dropped alpha from any level a draw can sample: the range the clamps allow
+when there are LOD controls or a bias, otherwise every level of the chain, or
+level 0 alone when the texture is not mipmapped. That includes level 0 after a sub-image
+that wrote alpha into an image uploaded opaque. The rule is the same for a 2D
+texture and for each face of a cube, and it does not ask whether the draw
+observes alpha. A class with no alpha to read (`GL_RGB`, `GL_LUMINANCE`) never
+loses any.
 Every other case stays on the CPU. That
 includes a base level above the max level, a base level with no image, and
 a base image of another class than level 0. The fallback reason is `gl13

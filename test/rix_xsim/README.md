@@ -233,10 +233,21 @@ Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
-`lod_levels`, `mip_levels`, `combine_ext` and `texel_la` directories (only the named ones
+`lod_levels`, `mip_levels`, `combine_ext`, `texel_la` and `cube_faces` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
+
+`cube_faces` uploads six 8x8 faces with distinct gradients, draws a quad
+looking straight at each, a perspective quad whose directions stay inside
++Z (w from 1 to 2.5), and one triangle whose vertices lie on +X, +Y and +Z.
+The filter is nearest. The six straight-on quads match the CPU frame
+exactly. The perspective quad and the face-crossing triangle differ only in
+pixels that sit on a texel edge, where RasterIX's fixed-point interpolation
+picks the neighbouring texel: in the last replay (latency 2) 134 of 307200
+pixels (0.044%) were beyond one RGB565 LSB, 47 in the perspective quad and
+87 on the triangle, each within 0.003 texel of a texel edge. The comparison
+limit of one LSB still reports a failure for those pixels.
 
 `plain_textured` is one unit-0 texture draw. `textured_lightmap` is the
 two-pass lightmap mapping (unit 0, then `GL_EQUAL` with `DST_COLOR,ZERO`).
