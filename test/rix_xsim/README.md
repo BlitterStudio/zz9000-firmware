@@ -233,8 +233,9 @@ Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
-`lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`
-and `cube_faces` directories (only the named ones
+`lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
+`cube_faces`, `flat_shading`, `replace_rgb_alpha` and `replace_rgb_border`
+directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -249,6 +250,30 @@ picks the neighbouring texel: in the last replay (latency 2) 134 of 307200
 pixels (0.044%) were beyond one RGB565 LSB, 47 in the perspective quad and
 87 on the triangle, each within 0.003 texel of a texel edge. The comparison
 limit of one LSB still reports a failure for those pixels.
+
+`flat_shading` draws a triangle strip, a fan and a two-triangle list under
+`GL_FLAT` with a different colour at every vertex. Each triangle has the
+colour of its last vertex, so the replay has no gradient anywhere. At latency
+2 the frame matches `cpu.ppm` bit for bit. The same capture on the firmware
+before the flat-colour change put 33.7% of the pixels beyond one LSB, up to 31,
+63 and 31 steps in R5, G6 and B5, because RasterIX interpolated the vertex
+colours.
+
+`replace_rgb_alpha` blends two quads over a background with `GL_REPLACE`: the
+left quad has an RGB texture and a fragment alpha of 0.5, the right an RGBA
+texture (alpha `0x88`) and a fragment alpha of 0.25. The CPU keeps the
+fragment alpha for the RGB texture and takes the texture's alpha for the RGBA
+one. The replay is within one LSB of `cpu.ppm` everywhere (green is one step
+off over the whole RGBA quad, the usual RGB565 blend rounding), so the
+comparison's mean limit still reports a failure. On the firmware before the
+change 32% of the pixels were beyond one LSB, red by up to 9 steps, because the
+RGB quad drew opaque. `replace_rgb_border` is the RGB texture of `wrap_border`
+with clamp to border on both axes, `GL_REPLACE`, blending and a fragment alpha
+of 0.5. Before the change this draw stayed on the CPU, so there is no earlier
+capture. The replay is within one LSB everywhere, with green one step off on
+75% of the pixels. The `wrap_border` stream differs from the earlier one in
+one word: the alpha source of the RGB quad's environment. Its replayed frame
+is identical to the earlier replay's.
 
 `plain_textured` is one unit-0 texture draw. `textured_lightmap` is the
 two-pass lightmap mapping (unit 0, then `GL_EQUAL` with `DST_COLOR,ZERO`).
@@ -303,8 +328,8 @@ trilinear scenes (and `combine_ext` its own), and 0 for every other scene, so
 the older scenes' streams do not change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
 coordinates from -1.25 to 2.25, one quad nearest and one linear: mirrored
 repeat on both axes, and clamp to border with an RGB (RGB565-stored) and an
-RGBA (RGBA4444-stored, blended) texture; only the RGBA quads blend, because
-an RGB565-stored texture cannot run with blending as the CPU renderer does.
+RGBA (RGBA4444-stored, blended) texture; in `wrap_border` only the RGBA quad
+blends. `replace_rgb_border` blends the RGB quads too (see below).
 Every colour component is a
 multiple of 17, so RGBA4444 holds it exactly.  On the 2026-12-03 replay
 (`LATENCY=2`) every pixel was within 2 LSB of the CPU reference with no
