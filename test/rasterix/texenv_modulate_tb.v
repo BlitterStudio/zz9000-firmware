@@ -18,6 +18,7 @@ module texenv_modulate_tb;
         .aclk(clock),
         .resetn(resetn),
         .conf(conf),
+        .confExt(32'b0),
         .s_ready(),
         .s_valid(s_valid),
         .s_user(1'b0),

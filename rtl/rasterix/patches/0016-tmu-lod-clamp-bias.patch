@@ -131,42 +131,103 @@ index 044708b6..cc0362dd 100644
  endmodule
 \ No newline at end of file
 diff --git a/rtl/rasterix/RasterIX/PixelPipeline.v b/rtl/rasterix/RasterIX/PixelPipeline.v
-index 1762a567..4c6abb6b 100644
+index 1762a567..5c449df9 100644
 --- a/rtl/rasterix/RasterIX/PixelPipeline.v
 +++ b/rtl/rasterix/RasterIX/PixelPipeline.v
-@@ -65,9 +65,11 @@ module PixelPipeline
+@@ -65,9 +65,13 @@ module PixelPipeline
      input  wire [31 : 0]                            confStencilBufferConfig,
      input  wire [31 : 0]                            confTMU0TexEnvConfig,
      input  wire [31 : 0]                            confTMU0TextureConfig,
 +    input  wire [31 : 0]                            confTMU0TextureLod,
++    input  wire [31 : 0]                            confTMU0TexEnvExt,
      input  wire [PIXEL_WIDTH - 1 : 0]               confTMU0TexEnvColor,
      input  wire [31 : 0]                            confTMU1TexEnvConfig,
      input  wire [31 : 0]                            confTMU1TextureConfig,
 +    input  wire [31 : 0]                            confTMU1TextureLod,
++    input  wire [31 : 0]                            confTMU1TexEnvExt,
      input  wire [PIXEL_WIDTH - 1 : 0]               confTMU1TexEnvColor,
  
      // Fragment Stream
-@@ -175,6 +177,7 @@ module PixelPipeline
-         .confFunc(confTMU0TexEnvConfig),
-         .confTextureEnvColor(confTMU0TexEnvColor),
-         .confTextureConfig(confTMU0TextureConfig),
-+        .confTextureLod(confTMU0TextureLod),
+@@ -136,7 +140,7 @@ module PixelPipeline
+     ////////////////////////////////////////////////////////////////////////////
+     // STEP 1
+     // TMU0
+-    // Clocks: 14
++    // Clocks: 16
+     ////////////////////////////////////////////////////////////////////////////
+     wire [PIXEL_WIDTH - 1 : 0]              step1_fragmentColor;
+     wire [INDEX_WIDTH - 1 : 0]              step1_index;
+@@ -161,6 +165,35 @@ module PixelPipeline
+         s_attrb_tcolor_a
+     };
+ 
++    // ZZ9000: the TMU configuration is registered once before the TMUs.  The
++    // command parser applies a render-config write only while no fragment is
++    // in the pipeline, so a fragment never sees the cycle of delay, and the
++    // TMU paths start at these registers instead of at the register bank,
++    // whose outputs fan out across the design.
++    reg [31 : 0]                confTMU0TexEnvConfigReg;
++    reg [PIXEL_WIDTH - 1 : 0]   confTMU0TexEnvColorReg;
++    reg [31 : 0]                confTMU0TextureConfigReg;
++    reg [31 : 0]                confTMU0TextureLodReg;
++    reg [31 : 0]                confTMU0TexEnvExtReg;
++    reg [31 : 0]                confTMU1TexEnvConfigReg;
++    reg [PIXEL_WIDTH - 1 : 0]   confTMU1TexEnvColorReg;
++    reg [31 : 0]                confTMU1TextureConfigReg;
++    reg [31 : 0]                confTMU1TextureLodReg;
++    reg [31 : 0]                confTMU1TexEnvExtReg;
++    always @(posedge aclk)
++    begin
++        confTMU0TexEnvConfigReg <= confTMU0TexEnvConfig;
++        confTMU0TexEnvColorReg <= confTMU0TexEnvColor;
++        confTMU0TextureConfigReg <= confTMU0TextureConfig;
++        confTMU0TextureLodReg <= confTMU0TextureLod;
++        confTMU0TexEnvExtReg <= confTMU0TexEnvExt;
++        confTMU1TexEnvConfigReg <= confTMU1TexEnvConfig;
++        confTMU1TexEnvColorReg <= confTMU1TexEnvColor;
++        confTMU1TextureConfigReg <= confTMU1TextureConfig;
++        confTMU1TextureLodReg <= confTMU1TextureLod;
++        confTMU1TexEnvExtReg <= confTMU1TexEnvExt;
++    end
++
+     TextureMappingUnit #(
+         .USER_WIDTH(INDEX_WIDTH + (2 * SCREEN_POS_WIDTH) + 32 + FLOAT_SIZE + KEEP_WIDTH + 1 + (4 * 32) + PIXEL_WIDTH),
+         .SUB_PIXEL_WIDTH(SUB_PIXEL_WIDTH),
+@@ -172,9 +205,11 @@ module PixelPipeline
+         .aclk(aclk),
+         .resetn(resetn),
+ 
+-        .confFunc(confTMU0TexEnvConfig),
+-        .confTextureEnvColor(confTMU0TexEnvColor),
+-        .confTextureConfig(confTMU0TextureConfig),
++        .confFunc(confTMU0TexEnvConfigReg),
++        .confTextureEnvColor(confTMU0TexEnvColorReg),
++        .confTextureConfig(confTMU0TextureConfigReg),
++        .confTextureLod(confTMU0TextureLodReg),
++        .confFuncExt(confTMU0TexEnvExtReg),
          .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU0_POS]),
  
          .m_tr_valid(m_tr0_valid),
-@@ -266,6 +269,7 @@ module PixelPipeline
-                 .confFunc(confTMU1TexEnvConfig),
-                 .confTextureEnvColor(confTMU1TexEnvColor),
-                 .confTextureConfig(confTMU1TextureConfig),
-+                .confTextureLod(confTMU1TextureLod),
+@@ -263,9 +298,11 @@ module PixelPipeline
+                 .aclk(aclk),
+                 .resetn(resetn),
+ 
+-                .confFunc(confTMU1TexEnvConfig),
+-                .confTextureEnvColor(confTMU1TexEnvColor),
+-                .confTextureConfig(confTMU1TextureConfig),
++                .confFunc(confTMU1TexEnvConfigReg),
++                .confTextureEnvColor(confTMU1TexEnvColorReg),
++                .confTextureConfig(confTMU1TextureConfigReg),
++                .confTextureLod(confTMU1TextureLodReg),
++                .confFuncExt(confTMU1TexEnvExtReg),
                  .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS]),
  
                  .m_tr_valid(m_tr1_valid),
 diff --git a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
-index 43d99e63..fb0a747d 100644
+index 43d99e63..25aa959a 100644
 --- a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 +++ b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
-@@ -70,7 +70,10 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
+@@ -70,7 +70,13 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
  localparam OP_RENDER_CONFIG_COLOR_BUFFER_ADDR = 16 * OP_RENDER_CONFIG_REG_WIDTH;
  localparam OP_RENDER_CONFIG_DEPTH_BUFFER_ADDR = 17 * OP_RENDER_CONFIG_REG_WIDTH;
  localparam OP_RENDER_CONFIG_STENCIL_BUFFER_ADDR = 18 * OP_RENDER_CONFIG_REG_WIDTH;
@@ -174,11 +235,14 @@ index 43d99e63..fb0a747d 100644
 +// ZZ9000: TMU level clamps and LOD bias (see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD below).
 +localparam OP_RENDER_CONFIG_TMU0_TEXTURE_LOD = 19 * OP_RENDER_CONFIG_REG_WIDTH;
 +localparam OP_RENDER_CONFIG_TMU1_TEXTURE_LOD = 20 * OP_RENDER_CONFIG_REG_WIDTH;
-+localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 21;
++// ZZ9000: combine3 functions and ZERO sources (see OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT below).
++localparam OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT = 21 * OP_RENDER_CONFIG_REG_WIDTH;
++localparam OP_RENDER_CONFIG_TMU1_TEX_ENV_EXT = 22 * OP_RENDER_CONFIG_REG_WIDTH;
++localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 23;
  
  
  
-@@ -284,10 +287,13 @@ localparam RENDER_CONFIG_TMU_TEX_ENV_SHIFT_ALPHA_SIZE = 2;
+@@ -284,10 +290,13 @@ localparam RENDER_CONFIG_TMU_TEX_ENV_SHIFT_ALPHA_SIZE = 2;
  
  // OP_RENDER_CONFIG_TMU0_TEXTURE_CONFIG
  // OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG
@@ -195,7 +259,7 @@ index 43d99e63..fb0a747d 100644
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS = 0;
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE = 4;
  localparam RENDER_CONFIG_TMU_TEXTURE_HEIGHT_POS = RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS + RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE;
-@@ -302,11 +308,38 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
+@@ -302,11 +311,64 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
  localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE = 1;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS = RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS + RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE = 4;
@@ -230,6 +294,32 @@ index 43d99e63..fb0a747d 100644
 +localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE;
 +localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE = 6;
 +localparam RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS = 31;
++
++// OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT
++// OP_RENDER_CONFIG_TMU1_TEX_ENV_EXT
++//  +-------------------------------------------------------------------------------------------------+
++//  | 22'hx reserved | 3'hx zero a 2..0 | 3'hx zero RGB 2..0 | 2'hx combine3 a | 2'hx combine3 RGB |
++//  +-------------------------------------------------------------------------------------------------+
++// ZZ9000: ATI_texture_env_combine3 and ZERO sources for the texture environment of the same
++// TMU.  A nonzero combine3 field replaces the combine function of OP_RENDER_CONFIG_TMUx_TEX_ENV
++// for RGB or alpha: MODULATE_ADD is arg0 * arg2 + arg1, MODULATE_SIGNED_ADD arg0 * arg2 + arg1
++// - 0.5 and MODULATE_SUBTRACT arg0 * arg2 - arg1.  A set zero bit replaces the source of that
++// argument with zero before its operand is applied, so ONE_MINUS_SRC_COLOR or
++// ONE_MINUS_SRC_ALPHA turn it into one.  All zero is the state after configuration: the
++// environment is the one OP_RENDER_CONFIG_TMUx_TEX_ENV selects.
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_POS = 0;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_SIZE = 2;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_SIZE;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_SIZE = 2;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_SIZE;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_SIZE = 3;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_ALPHA_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_SIZE;
++localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_ALPHA_SIZE = 3;
++
++localparam COMBINE3_NONE = 0;
++localparam COMBINE3_MODULATE_ADD = 1;
++localparam COMBINE3_MODULATE_SIGNED_ADD = 2;
++localparam COMBINE3_MODULATE_SUBTRACT = 3;
 +
  // OP_RENDER_CONFIG_Y_OFFSET
  //  +-----------------------------------------+

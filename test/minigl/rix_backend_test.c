@@ -4370,8 +4370,31 @@ static void test_texture_lod_encoder(void)
     assert(words[2] == (RIX_OP_RENDER_CONFIG | 19U) && words[3] == 0x8000b552U);
     assert(words[4] == (RIX_OP_RENDER_CONFIG | 19U) && words[5] == 0x8020ffffU);
     assert(words[6] == (RIX_OP_RENDER_CONFIG | 19U) && words[7] == 0x801f8000U);
-    /* Register 20 is TMU1's, which no firmware here writes. */
+    /* Registers 20 and 22 are TMU1's, which no firmware here writes. */
     assert(!rix_cmd_register(&writer, 20U, 0U));
+    assert(!rix_cmd_register(&writer, 22U, 0U));
+}
+
+static void test_tex_env_ext_word(void)
+{
+    RixTexEnvState state;
+    uint32_t words[4] = { 0 };
+    RixCmdWriter writer;
+
+    memset(&state, 0, sizeof(state));
+    assert(rix_tex_env_ext_word(&state) == 0U);
+    state.combine3_rgb = RIX_TEX3_MODULATE_SUBTRACT;
+    state.combine3_alpha = RIX_TEX3_MODULATE_SIGNED_ADD;
+    state.zero_rgb[2] = 1U;
+    state.zero_alpha[0] = 1U;
+    assert(rix_tex_env_ext_word(&state) == 0x0cbU);
+    /* The base word does not see the extension fields. */
+    assert(rix_tex_env_word(&state) == 0U);
+    rix_cmd_init(&writer, words, sizeof(words));
+    assert(rix_cmd_tex_env_ext(&writer, 0U, 0x3ffU));
+    assert(!rix_cmd_tex_env_ext(&writer, 1U, 0U));
+    assert(rix_cmd_words(&writer) == 2U);
+    assert(words[0] == (RIX_OP_RENDER_CONFIG | 21U) && words[1] == 0x3ffU);
 }
 
 int main(void)
@@ -4525,6 +4548,7 @@ int main(void)
     test_lod_recorded_op_keeps_its_sampler();
     test_lod_change_between_draws_is_not_inherited();
     test_texture_lod_encoder();
+    test_tex_env_ext_word();
     test_dma_self_test_gates_transport();
     test_failed_memfetch_self_test_retains_list();
     test_self_test_retirement_clears_published_fence();

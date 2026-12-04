@@ -15,7 +15,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | Offset | Name | Description |
 | --- | --- | --- |
 | `0x00` | `IDENTITY` | `0x52495831` (`RIX1`) |
-| `0x04` | `VERSION` | `0x00020003` (EF FIFO transport). Minor 1 added `DBG_BUSY_CYCLES`, minor 2 `CONTROL.COLOR_SWAP`, minor 3 the `TEXTURE` capability. |
+| `0x04` | `VERSION` | `0x00020004` (EF FIFO transport). Minor 1 added `DBG_BUSY_CYCLES`, minor 2 `CONTROL.COLOR_SWAP`, minor 3 the `TEXTURE` capability, minor 4 its `COMBINE` bit. |
 | `0x08` | `CONTROL` | bit 0 `ENABLE`; bit 1 W1P renderer soft reset; bit 2 `COLOR_SWAP`, swap the two bytes of every RGB565 colour-buffer access.  Reset discards in-flight renderer state; firmware MUST reset the FIFO separately before reuse. |
 | `0x0c` | `STATUS` | bit 0 enabled; bit 1 idle; bit 2 renderer busy; bit 3 triangle active; bit 4 rasterizer stall; bits 15:8 outstanding writes; bits 23:16 outstanding reads. |
 | `0x10` | `DBG_STREAM` | bit 0 command valid, bit 1 command ready, bit 2 RasterIX response valid, bit 3 response last. |
@@ -29,7 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
-| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Both are described below. Images built before this register read 0. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. All three are described below. Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -144,6 +144,27 @@ is none, clamped to the minimum and maximum level.  Without mipmapping
 (min-filter bit clear) the level is the minimum level.  A base level is
 expressed as the minimum level.  Firmware MUST NOT write registers 19 and 20
 unless CSR `0x58` bit 1 is set: an older image has 19 render-config registers.
+
+With the `COMBINE` capability, the DOT3 functions of the texture environment
+(combine RGB 6 `DOT3_RGB` and 7 `DOT3_RGBA`) compute GL's 4 * ((r0 - 0.5) *
+(r1 - 0.5) + (g0 - 0.5) * (g1 - 0.5) + (b0 - 0.5) * (b1 - 0.5)) from the
+exact products, scale it by the RGB shift and round once, so the result is the
+nearest 8-bit value.  An image without the capability rounds each product
+before the sum, which can be off by more than ten 8-bit steps: two arguments
+of (128, 128, 128) give 12 instead of 0.
+
+Render-config register 21 (`TMU0_TEX_ENV_EXT`, register 22 for TMU1 in a
+two-TMU build) extends the environment of register 10 (13 for TMU1).  Bits
+1:0 replace the RGB combine function and bits 3:2 the alpha function when
+nonzero: 1 is `MODULATE_ADD_ATI` (arg0 * arg2 + arg1), 2
+`MODULATE_SIGNED_ADD_ATI` (arg0 * arg2 + arg1 - 0.5) and 3
+`MODULATE_SUBTRACT_ATI` (arg0 * arg2 - arg1).  Bits 6:4 make RGB arguments
+0 to 2 read zero instead of their source, and bits 9:7 do the same for the
+alpha arguments; the operand still applies, so `ONE_MINUS_SRC_COLOR` or
+`ONE_MINUS_SRC_ALPHA` of such an argument is one.  The register is zero after
+configuration, which leaves the environment of register 10 unchanged.
+Firmware MUST NOT write registers 21 and 22 unless CSR `0x58` bit 2 is set:
+an older image has fewer render-config registers.
 
 A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
 accepts a stencil target: one byte per pixel, `width` bytes per row, in the

@@ -233,8 +233,8 @@ Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
-`lod_levels` and `mip_levels` directories (only the named ones when scene
-names follow the output directory) containing `commands.hex`,
+`lod_levels`, `mip_levels` and `combine_ext` directories (only the named ones
+when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
 
@@ -290,7 +290,9 @@ the third, and 0 for every other scene, so the older scenes' streams do not
 change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
 coordinates from -1.25 to 2.25, one quad nearest and one linear: mirrored
 repeat on both axes, and clamp to border with an RGB (RGB565-stored) and an
-RGBA (RGBA4444-stored, blended) texture.  Every colour component is a
+RGBA (RGBA4444-stored, blended) texture; only the RGBA quads blend, because
+an RGB565-stored texture cannot run with blending as the CPU renderer does.
+Every colour component is a
 multiple of 17, so RGBA4444 holds it exactly.  On the 2026-12-03 replay
 (`LATENCY=2`) every pixel was within 2 LSB of the CPU reference with no
 coverage mismatch: a tap that read the wrong texel or missed the border
@@ -325,6 +327,17 @@ axes wrapped at once).  The firmware now subtracts the whole repeats of the
 triangle's centre and scales S, T and Q together (`backend_tile_texcoords` in
 `minigl_rix_backend.c`).  The replays of both scenes on 2026-12-04 show every
 pixel at its CPU level.
+
+`combine_ext` runs with `WRAP|LOD|COMBINE` and draws five quads with
+`GL_COMBINE` on unit 0 over textures whose texels RGB565 holds exactly:
+`DOT3_RGB` against `GL_CONSTANT` at scale 1 and 2, `DOT3_RGBA_EXT` against the
+primary colour with a scale of 4 that the EXT variant ignores,
+`MODULATE_ADD_ATI` with a `ONE_MINUS_SRC_COLOR` operand, and a blended quad
+with `MODULATE_SIGNED_ADD_ATI` (RGB) and `MODULATE_SUBTRACT_ATI` (alpha) that
+take a `GL_ONE` source next to `GL_CONSTANT`. The capture checks each quad's
+register 21 word and that every quad is a RasterIX draw. On the 2026-12-04
+replay the DOT3 quads matched the CPU frame exactly at RGB565 and the combine3
+quads within 1 LSB.
 
 `run_xsim.bat ROOT OUT SCENE LATENCY` automatically selects capture mode when
 `OUT\SCENE\commands.hex` (or the singular `command.hex`) and `ddr.hex` exist.

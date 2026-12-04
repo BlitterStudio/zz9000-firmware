@@ -1779,12 +1779,12 @@ module tb_zz9k_rasterix;
         axi_read(16'h0000, status);
         if (status != 32'h52495831) $fatal(1, "bad RIX identity %08x", status);
         axi_read(16'h0004, status);
-        if (status != 32'h00020003) $fatal(1, "unexpected RIX CSR version %08x", status);
+        if (status != 32'h00020004) $fatal(1, "unexpected RIX CSR version %08x", status);
         axi_read(16'h0058, status);
-        if (status !== 32'h00000003) $fatal(1, "texture capability CSR=%08x expected=00000003", status);
-        axi_write(16'h0058, 32'hfffffffe);
+        if (status !== 32'h00000007) $fatal(1, "texture capability CSR=%08x expected=00000007", status);
+        axi_write(16'h0058, 32'hfffffff8);
         axi_read(16'h0058, status);
-        if (status !== 32'h00000003) $fatal(1, "texture capability CSR changed on write: %08x", status);
+        if (status !== 32'h00000007) $fatal(1, "texture capability CSR changed on write: %08x", status);
         if (stencil_mask_probe || scene == "ef-stencil-csr") begin
             axi_read(16'h0054, status);
             if (status !== STENCIL_CAPABILITY)

@@ -173,10 +173,13 @@ module TextureSampler #(
     reg [ 3 : 0]                    step0_height;
     reg [ 3 : 0]                    step0_widthShift;
     reg [ 3 : 0]                    step0_heightShift;
-    reg [ 7 : 0]                    step0_widthPow2minus1;
-    reg [ 7 : 0]                    step0_heightPow2minus1;
-    reg [31 : 0]                    step0_texelS; // S16.15
-    reg [31 : 0]                    step0_texelT; // S16.15
+    // ZZ9000: the coordinates of both taps per axis are added here rather
+    // than in STEP 1, where the 32-bit adders, mirror, clamp, shifts and the
+    // offset adder made one 18-level path that limited clk_fpga_0.
+    reg [31 : 0]                    step0_texelS0; // S16.15
+    reg [31 : 0]                    step0_texelS1; // S16.15
+    reg [31 : 0]                    step0_texelT0; // S16.15
+    reg [31 : 0]                    step0_texelT1; // S16.15
     reg                             step0_clampS;
     reg                             step0_clampT;
     reg                             step0_mirrorS;
@@ -190,6 +193,8 @@ module TextureSampler #(
     if (ce) begin : LodOffsetCalc
         reg [ 3 : 0]                    width;
         reg [ 3 : 0]                    height;
+        reg [ 7 : 0]                    widthPow2minus1;
+        reg [ 7 : 0]                    heightPow2minus1;
         
         reg [TEX_MASK_SIZE - 1 : 0]     wMask;
         reg [TEX_MASK_SIZE - 1 : 0]     hMask;
@@ -216,10 +221,22 @@ module TextureSampler #(
         step0_height <= height;
         step0_widthShift <= 8 - width;
         step0_heightShift <= 8 - height;
-        step0_widthPow2minus1 <= 1 << (width - 1);
-        step0_heightPow2minus1 <= 1 << (height - 1);
-        step0_texelS <= s_texelS;
-        step0_texelT <= s_texelT;
+        widthPow2minus1 = 1 << (width - 1);
+        heightPow2minus1 = 1 << (height - 1);
+        if (enableHalfPixelOffset)
+        begin
+            step0_texelS0 <= s_texelS - convertToZeroPointFive(widthPow2minus1);
+            step0_texelS1 <= s_texelS + convertToZeroPointFive(widthPow2minus1);
+            step0_texelT0 <= s_texelT - convertToZeroPointFive(heightPow2minus1);
+            step0_texelT1 <= s_texelT + convertToZeroPointFive(heightPow2minus1);
+        end
+        else
+        begin
+            step0_texelS0 <= s_texelS;
+            step0_texelS1 <= s_texelS + convertToOnePointZero(widthPow2minus1);
+            step0_texelT0 <= s_texelT;
+            step0_texelT1 <= s_texelT + convertToOnePointZero(heightPow2minus1);
+        end
         step0_clampS <= s_clampS;
         step0_clampT <= s_clampT;
         step0_mirrorS <= s_mirrorS;
@@ -246,47 +263,28 @@ module TextureSampler #(
     
     always @(posedge aclk)
     if (ce) begin : TexAddrCalc
-        reg [31 : 0] texelS0; // S16.15
-        reg [31 : 0] texelS1; // S16.15
-        reg [31 : 0] texelT0; // S16.15
-        reg [31 : 0] texelT1; // S16.15
         reg          borderU0;
         reg          borderU1;
         reg          borderV0;
         reg          borderV1;
 
-        if (enableHalfPixelOffset)
-        begin
-            texelS0 = step0_texelS - convertToZeroPointFive(step0_widthPow2minus1);
-            texelS1 = step0_texelS + convertToZeroPointFive(step0_widthPow2minus1);
-            texelT0 = step0_texelT - convertToZeroPointFive(step0_heightPow2minus1);
-            texelT1 = step0_texelT + convertToZeroPointFive(step0_heightPow2minus1);
-        end
-        else
-        begin
-            texelS0 = step0_texelS;
-            texelS1 = step0_texelS + convertToOnePointZero(step0_widthPow2minus1);
-            texelT0 = step0_texelT;
-            texelT1 = step0_texelT + convertToOnePointZero(step0_heightPow2minus1);
-        end
+        step1_texelU0 = clampTexture(mirrorTexture(step0_texelS0, step0_mirrorS), step0_clampS);
+        step1_texelU1 = clampTexture(mirrorTexture(step0_texelS1, step0_mirrorS), step0_clampS);
+        step1_texelV0 = clampTexture(mirrorTexture(step0_texelT0, step0_mirrorT), step0_clampT);
+        step1_texelV1 = clampTexture(mirrorTexture(step0_texelT1, step0_mirrorT), step0_clampT);
 
-        step1_texelU0 = clampTexture(mirrorTexture(texelS0, step0_mirrorS), step0_clampS);
-        step1_texelU1 = clampTexture(mirrorTexture(texelS1, step0_mirrorS), step0_clampS);
-        step1_texelV0 = clampTexture(mirrorTexture(texelT0, step0_mirrorT), step0_clampT);
-        step1_texelV1 = clampTexture(mirrorTexture(texelT1, step0_mirrorT), step0_clampT);
-
-        borderU0 = step0_borderS && outsideTexture(texelS0);
-        borderU1 = step0_borderS && outsideTexture(texelS1);
-        borderV0 = step0_borderT && outsideTexture(texelT0);
-        borderV1 = step0_borderT && outsideTexture(texelT1);
+        borderU0 = step0_borderS && outsideTexture(step0_texelS0);
+        borderU1 = step0_borderS && outsideTexture(step0_texelS1);
+        borderV0 = step0_borderT && outsideTexture(step0_texelT0);
+        borderV1 = step0_borderT && outsideTexture(step0_texelT1);
         texelBorder <= { borderV1 | borderU1, borderV1 | borderU0, borderV0 | borderU1, borderV0 | borderU0 };
 
         texelAddr00 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV0[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU0[7 +: 8] >> step0_widthShift });
         texelAddr01 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV0[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU1[7 +: 8] >> step0_widthShift });
         texelAddr10 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV1[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU0[7 +: 8] >> step0_widthShift });
         texelAddr11 <= step0_offset[0 +: 17] + (({ 9'h0, step1_texelV1[7 +: 8] >> step0_heightShift } << step0_width) | { 9'h0, step1_texelU1[7 +: 8] >> step0_widthShift });
-        step1_subCoordU <= { texelS0[0 +: 15], 1'b0 } << step0_width;
-        step1_subCoordV <= { texelT0[0 +: 15], 1'b0 } << step0_height;
+        step1_subCoordU <= { step0_texelS0[0 +: 15], 1'b0 } << step0_width;
+        step1_subCoordV <= { step0_texelT0[0 +: 15], 1'b0 } << step0_height;
 
         step1_valid <= step0_valid;
         step1_user <= step0_user;

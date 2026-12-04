@@ -15,31 +15,32 @@ that live only in the tree.
 | `RasterIX/CoalesceAddrGen.v` | `dd50ac29` | `1c6c4f17` |
 | `RasterIX/CoalesceFiFo.v` | `d0edf59f` | `3ca9d08d` |
 | `RasterIX/ColorBlender.v` | `4d72c911` | `1d78b4c2` |
+| `RasterIX/ColorMixerSigned.v` | `c0d932e6` | `dcb169a4` |
 | `RasterIX/CommandParser.v` | `939e2779` | `412a2c11` |
 | `RasterIX/FramebufferClear.v` | `5f189720` | `cff4d84c` |
 | `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
 | `RasterIX/LodCalculator.v` | `044708b6` | `cc0362dd` |
 | `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `121f3a55` |
-| `RasterIX/PixelPipeline.v` | `1762a567` | `4c6abb6b` |
+| `RasterIX/PixelPipeline.v` | `1762a567` | `5c449df9` |
 | `RasterIX/RasterIXCoreEF.v` | `39e661ff` | `61e12742` |
 | `RasterIX/RasterIXCoreIF.v` | `7577ff5d` | `6bdfd23c` |
-| `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `2c2e12fe` |
+| `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `75aa633d` |
 | `RasterIX/RasterIX_EF.v` | `262c31ce` | `4132273f` |
 | `RasterIX/Rasterizer.v` | `e4b674ec` | `2c2c667e` |
-| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `fb0a747d` |
+| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `25aa959a` |
 | `RasterIX/RegisterBank.v` | `80adf2e8` | `abb13ab7` |
 | `RasterIX/StencilClearMerge.v` | `none` | `0a1b37f8` |
 | `RasterIX/StencilOp.v` | `8ca44eb2` | `765f50b0` |
 | `RasterIX/StreamConcatFifo.v` | `6cd71f10` | `0bc60fd6` |
-| `RasterIX/TexEnv.v` | `20ee2a24` | `62f4d3e5` |
+| `RasterIX/TexEnv.v` | `20ee2a24` | `79f05a40` |
 | `RasterIX/TextureCacheDirectMapped.v` | `c94cf214` | `7f6015ef` |
 | `RasterIX/TextureCacheDirectMappedContext.v` | `9c4e7a01` | `99b082bd` |
 | `RasterIX/TextureCacheDirectMappedController.v` | `084acf24` | `3d855ffb` |
-| `RasterIX/TextureMappingUnit.v` | `604b3ccc` | `a85c92b0` |
+| `RasterIX/TextureMappingUnit.v` | `604b3ccc` | `e4c43a7c` |
 | `RasterIX/TextureReader.v` | `dd41a7f5` | `56ed61d8` |
 | `RasterIX/TextureReaderContext.v` | `3b40bd0e` | `89649375` |
 | `RasterIX/TextureReaderController.v` | `fdc43678` | `038a6a99` |
-| `RasterIX/TextureSampler.v` | `58dc15c9` | `feaa79ad` |
+| `RasterIX/TextureSampler.v` | `58dc15c9` | `e4758f29` |
 | `RasterIX/XACPCommandReadCredit.v` | `none` | `ac1c2ecf` |
 
 `RasterIX/StencilClearMerge.v` and `RasterIX/XACPCommandReadCredit.v` have no upstream counterpart.
@@ -54,9 +55,9 @@ that live only in the tree.
 ## TexEnv only accepts valid input
 
 - File: `RasterIX/TexEnv.v`
-- Patch: `patches/0002-texenv-gate-select-on-valid.patch`
+- Patch: the whole diff of `TexEnv.v` is in `patches/0018-texenv-dot3-combine3.patch` (formerly patch 0002).
 - Evidence: after the FloatToInt correction, sparse texture-cache response bubbles overwrote TexEnv operand registers with unknown values, even though `m_valid` was delayed from `s_valid`. Real gears capture then failed before framebuffer completion.
-- Pipeline semantics: `ce` is `m_ready`, `s_ready` is also `m_ready`, and `m_valid` is `s_valid` delayed four enabled cycles. The SelectColor registers are the stage-0 payload for that valid token. A non-valid transfer has no output token and no payload that may legitimately replace them; gating only prevents payload mutation on bubbles and leaves every valid-cycle datapath unchanged.
+- Pipeline semantics: `ce` is `m_ready`, `s_ready` is also `m_ready`, and `m_valid` is `s_valid` delayed by the module's depth in enabled cycles. The operand registers are the payload of that valid token. A non-valid transfer has no output token and no payload that may legitimately replace them; gating only prevents payload mutation on bubbles and leaves every valid-cycle datapath unchanged. Since patch 0018 the argument stage is gated on `s_valid` and the parameter stage on the same valid one cycle later.
 - Synthesis safety: this adds `s_valid` to the existing clock enable; it does not change latency, ready propagation, or any valid-cycle expression.
 
 ## Texture-reader reset initialization
@@ -570,6 +571,14 @@ reordering, seeds 1-4).
 - Default behaviour: with bits 16-19 clear, every address, weight and texel is
   that of the tree before this patch. Firmware sets the bits only when the
   wrapper's CSR `0x58` reports `WRAP` (see `rtl/zz9k_rix/README.md`).
+- Timing: the tap coordinates (the coordinate plus or minus half a texel, or
+  plus one texel without filtering) are added in the first stage, where the
+  LOD offset is computed, and registered. The second stage only wraps,
+  shifts and adds the level offset. With the adders there too, the path from
+  the coordinate to the texel address had 18 logic levels and was the worst
+  `clk_fpga_0` path of the E7M build of the TexEnv argument stage (0.086 ns in the timing gate, under the
+  0.100 ns floor).
+  The sampler is still two cycles deep.
 - Verification: `test/rasterix/run_texture_sampler_wrap_sim.sh` (Verilator)
   compares the four tap addresses and border flags of `TextureSampler` with
   GL's texel-index rules for repeat, clamp to edge, mirrored repeat and clamp
@@ -649,3 +658,54 @@ reordering, seeds 1-4).
   images pass the timing gate. In both, as in the C28 master build, the worst
   `clk_fpga_0` path runs from register 12 of the render-config bank into the
   texture-environment multiplier, which these patches do not change.
+
+## TexEnv: argument stage, DOT3 rounding, combine3 and ZERO sources
+
+- Files: `RasterIX/TexEnv.v`, `ColorMixerSigned.v`, `RegisterAndDescriptorDefines.vh`, `RegisterBank.v` (bank size),
+  `TextureMappingUnit.v`, `PixelPipeline.v`, `RasterIXRenderCore.v`.
+- Patch: `patches/0018-texenv-dot3-combine3.patch` (`ColorMixerSigned.v` and the whole diff of `TexEnv.v`); the
+  register plumbing is in the file diffs of patches 0012 (`RasterIXRenderCore.v`), 0016 (`PixelPipeline.v`,
+  `RegisterAndDescriptorDefines.vh`) and 0017 (`TextureMappingUnit.v`).
+- Hazard: `ColorMixerSigned` rounds each (x0 - 0.5) * (x1 - 0.5) product (with a bias of one 8-bit step towards
+  positive) before `TexEnv` sums the three and multiplies by four, so DOT3 is off by up to 12 steps: two arguments
+  of (128, 128, 128) give 12 where GL gives 0. The ATI combine3 functions and ZERO or ONE sources next to a live
+  `GL_CONSTANT` had no encoding: the combine fields are three bits with all eight values taken, and the source
+  fields select only texture, constant, primary or previous colour.
+- Change: (1) DOT3 loads (2 * x - 255) for both arguments of each channel, which are exact nine-bit values, and
+  `ColorMixerSigned` reports the unrounded sum of the three products (`rgbProductSum`, registered with
+  `mixedColor`). The last stage scales it, divides by 255 with (y + 1 + (y >> 8)) >> 8 for y = scaled + 127,
+  exact below 255 * 256, and saturates above, so the result is GL's value rounded half up, as the CPU renderer
+  computes it. (2) Render-config registers 21 and 22 (`TMU0_TEX_ENV_EXT`, `TMU1_TEX_ENV_EXT`; the bank grows from 21
+  to 23 registers) carry a combine3 function for RGB and for alpha, which replaces the TEX_ENV function as
+  (x0 * x2) + (x1 * 1.0), (x0 * x2) + ((x1 - 0.5) * 1.0) or (x0 * x2) + (x1 * -1.0) on the existing multipliers,
+  and a ZERO bit per argument that replaces the selected source with zero before the operand. (3) The source and
+  operand selection is registered in a stage of its own in front of the combine-function stage. Before, a texel
+  went from the texture-config register through format unpack, source, operand and function muxes into the DSP
+  inputs in one clock: the worst `clk_fpga_0` path of the #369 and #370 builds. `TexEnv` is five cycles deep
+  instead of four and the TMU sixteen; the handshake-driven pipeline sees nothing else. (4) `PixelPipeline`
+  registers the configuration words of both TMUs once before the TMUs. The command parser applies a
+  render-config write only while no fragment is in the pipeline, so no fragment sees the cycle of delay. With
+  (3) alone, the worst E7M `clk_fpga_0` path started at the same texture-config register and ran through its
+  148-load net into the texel address adders of `TextureSampler` (0.032 ns setup, under the 0.100 ns floor).
+- Default behaviour: register 21 is zero after configuration, and every function except DOT3 computes what it did
+  before, one cycle later. DOT3 results change: they are now exact. Firmware routes DOT3 and writes register 21
+  only when the wrapper's CSR `0x58` reports `COMBINE` (see `rtl/zz9k_rix/README.md`).
+- Verification: `test/rasterix/run_texenv_combine_sim.sh` (Verilator) streams fragments under random
+  back-pressure through every combine function, combine3 function and ZERO mask with random sources, operands
+  and scales, and over a grid of DOT3 arguments with every scale, against an integer model (51,270 fragments,
+  including the (128, 128, 128) vector). Deliberate mutations of the DOT3 rounding, the product sum, a combine3
+  sign, a combine3 alpha function and the ZERO gating each fail it. `run_texenv_modulate_sim.sh` still passes,
+  and so does `run_tp_scenes.py --expect refs/frames.sha256`.
+- Cost, 2026-12-04 stencil builds of this tree against the `3e2ee5a` builds of #370, same strategies
+  (Vivado 2018.3); the rows include the sampler change of patch 0015 above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 `3e2ee5a` | 33,531 | 45,608 | 12,908 (97.05%) | 83 | 79 | 0.203 ns | 0.156 ns |
+  | C28 this tree | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
+  | E7M `3e2ee5a` | 33,434 | 45,608 | 12,860 (96.69%) | 83 | 79 | 0.201 ns | 0.201 ns |
+  | E7M this tree | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
+
+  The RasterIX instance goes from 12,125 to 12,294 LUTs and from 13,009 to 13,438 registers (C28); DSPs stay at
+  64. In both builds the overall slack is set by the 150 MHz pixel clock, and the worst `clk_fpga_0` path lies in
+  the rasterizer (edge-function and position registers), which this patch does not touch.

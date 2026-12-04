@@ -41,7 +41,12 @@ module ColorMixerSigned #(
 
     // mixedColor = (colorA * colorB) + (colorC * colorD)
     // Colors will be saturated
-    output reg  [PIXEL_WIDTH - 1 : 0]   mixedColor
+    output reg  [PIXEL_WIDTH - 1 : 0]   mixedColor,
+
+    // ZZ9000: the sum of the colorA * colorB products of sub pixels 1 to 3
+    // (RGB in the texture environment's packing), neither rounded nor
+    // saturated.  Registered with mixedColor.  TexEnv computes DOT3 from it.
+    output reg  signed [(((SUB_PIXEL_CALC_PRECISION - 1) * 2) + 1) + 1 : 0] rgbProductSum
 );
     localparam SIGN_WIDTH = 1;
     localparam SUB_PX_PRECISION_UNSIGNED_WIDTH = SUB_PIXEL_CALC_PRECISION - SIGN_WIDTH;
@@ -154,5 +159,10 @@ module ColorMixerSigned #(
             cd1[((SUB_PIXEL_CALC_PRECISION * 2) - 1) - SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH],
             cd0[((SUB_PIXEL_CALC_PRECISION * 2) - 1) - SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH]
         };
+    end
+
+    always @(posedge aclk)
+    if (ce) begin : ProductSum
+        rgbProductSum <= V01 + V02 + V03;
     end
 endmodule

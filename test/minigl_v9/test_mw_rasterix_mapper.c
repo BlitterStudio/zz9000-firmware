@@ -87,6 +87,11 @@ static unsigned s_texture_word_count;
 static uint32_t s_texture_words[8];
 static unsigned s_lod_word_count;
 static uint32_t s_lod_words[8];
+/* TEX_ENV and TEX_ENV_EXT words sent while texture words are captured. */
+static unsigned s_env_word_count;
+static uint32_t s_env_words[8];
+static unsigned s_ext_word_count;
+static uint32_t s_ext_words[8];
 /* S/Q and T/Q of each triangle descriptor sent while texture words are
  * captured: the texture coordinate at the descriptor's origin of a triangle
  * whose vertices all carry one coordinate. */
@@ -257,9 +262,19 @@ static void mock_render_packet(struct mock_platform *p)
                        s_capture_texture_words) {
                 assert(s_lod_word_count < sizeof(s_lod_words) / sizeof(s_lod_words[0]));
                 s_lod_words[s_lod_word_count++] = p->packet[index + 1U];
-            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV) && s_capture_tex_env) {
-                assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
-                s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV_EXT) &&
+                       s_capture_texture_words) {
+                assert(s_ext_word_count < sizeof(s_ext_words) / sizeof(s_ext_words[0]));
+                s_ext_words[s_ext_word_count++] = p->packet[index + 1U];
+            } else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV)) {
+                if (s_capture_tex_env) {
+                    assert(s_tex_env_count < sizeof(s_tex_env_words) / sizeof(s_tex_env_words[0]));
+                    s_tex_env_words[s_tex_env_count++] = p->packet[index + 1U];
+                }
+                if (s_capture_texture_words) {
+                    assert(s_env_word_count < sizeof(s_env_words) / sizeof(s_env_words[0]));
+                    s_env_words[s_env_word_count++] = p->packet[index + 1U];
+                }
             }
             ++index;
         } else if ((command & 0xf0000000U) == RIX_OP_FRAMEBUFFER &&
@@ -2534,6 +2549,10 @@ struct wrap_result {
     uint32_t word[2];
     unsigned lods;
     uint32_t lod[2];
+    unsigned envs;
+    uint32_t env[2];
+    unsigned exts;
+    uint32_t ext[2];
 };
 
 /* The same triangle as one packed draw (xyz and S/T per vertex, constant
@@ -2588,6 +2607,8 @@ static struct wrap_result wrap_run(mw_ctx *c)
     s_texture_word_count = 0U;
     s_descriptor_count = 0U;
     s_lod_word_count = 0U;
+    s_env_word_count = 0U;
+    s_ext_word_count = 0U;
     s_mock.submissions = 0U;
     s_capture_texture_words = 1;
     if (s_wrap_packed)
@@ -2605,6 +2626,12 @@ static struct wrap_result wrap_run(mw_ctx *c)
     result.lods = s_lod_word_count;
     result.lod[0] = s_lod_words[0];
     result.lod[1] = s_lod_words[1];
+    result.envs = s_env_word_count;
+    result.env[0] = s_env_words[0];
+    result.env[1] = s_env_words[1];
+    result.exts = s_ext_word_count;
+    result.ext[0] = s_ext_words[0];
+    result.ext[1] = s_ext_words[1];
     assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
     return result;
 }
@@ -4632,6 +4659,149 @@ static void test_rasterix_secondary_command_budget(void)
     printf("PASS: test_rasterix_secondary_command_budget\n");
 }
 
+/* DOT3, the ATI combine3 functions and a ZERO or ONE source next to
+ * GL_CONSTANT run on RasterIX only when the image reports COMBINE; the
+ * TEX_ENV_EXT register then follows every environment, zero for the others.
+ * A ZERO or ONE source without GL_CONSTANT keeps reading the constant
+ * register set to zero, on any image. */
+static void test_rasterix_combine_extension(void)
+{
+#define CX_ONE 0x3f800000U
+#define CX_TWO 0x40000000U
+#define CX_FOUR 0x40800000U
+    static const struct {
+        const char *name;
+        uint32_t combine[17];
+        uint32_t env, ext;
+        int needs_cap;
+    } cases[] = {
+        { "dot3 rgb",
+          { 0, MW_GL_DOT3_RGB, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_ONE, CX_ONE },
+          0x00280106U, 0x0U, 1 },
+        /* EXT dot3 ignores RGB_SCALE; DOT3_RGBA reads no alpha argument. */
+        { "dot3 rgba ext with scale 4",
+          { 0, MW_GL_DOT3_RGBA_EXT, MW_GL_MODULATE_ADD_ATI,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0 + 3U, MW_GL_TEXTURE0 + 3U, MW_GL_TEXTURE0 + 3U,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_FOUR, CX_FOUR },
+          0x00282107U, 0x0U, 1 },
+        { "dot3 rgba arb with scales 2 and 4",
+          { 0, MW_GL_DOT3_RGBA, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_CONSTANT, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_TWO, CX_FOUR },
+          0x48282107U, 0x0U, 1 },
+        { "modulate add, modulate subtract",
+          { 0, MW_GL_MODULATE_ADD_ATI, MW_GL_MODULATE_SUBTRACT_ATI,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_CONSTANT,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_CONSTANT,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_ONE, CX_ONE },
+          0x00a98609U, 0xdU, 1 },
+        { "modulate signed add",
+          { 0, MW_GL_MODULATE_SIGNED_ADD_ATI, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PRIMARY_COLOR,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_ONE_MINUS_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_ONE, CX_ONE },
+          0x00e80a01U, 0x2U, 1 },
+        /* ONE as arg2 and ZERO as the alpha source with GL_CONSTANT live. */
+        { "zero and one next to constant",
+          { 0, MW_GL_INTERPOLATE, MW_GL_REPLACE,
+            MW_GL_CONSTANT, MW_GL_TEXTURE0, MW_GL_ONE,
+            MW_GL_ZERO, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_ONE, CX_ONE },
+          0x00e81444U, 0xc0U, 1 },
+        { "zero without constant",
+          { 0, MW_GL_ADD, MW_GL_REPLACE,
+            MW_GL_TEXTURE0, MW_GL_ZERO, MW_GL_PREVIOUS,
+            MW_GL_TEXTURE0, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+            MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+            MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, CX_ONE, CX_ONE },
+          0x00280102U, 0x0U, 0 },
+    };
+    static const uint32_t caps[] = { RIX_DRV_TEXTURE_CAP_COMBINE, 0U };
+    unsigned index, cap_index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        for (cap_index = 0U; cap_index < 2U; ++cap_index) {
+            mw_ctx *c = wrap_open(caps[cap_index]);
+            struct wrap_result r;
+
+            wrap_upload(c, 1, 0x1908, 255U, 0);
+            wrap_params(c, 1, 0x2600, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+            wire_combine(c, cases[index].combine);
+            r = wrap_run(c);
+            if (caps[cap_index] != 0U || !cases[index].needs_cap) {
+                wrap_expect_hardware(&r, cases[index].name);
+                if (r.envs != 1U || r.env[0] != cases[index].env ||
+                    r.exts != (caps[cap_index] != 0U ? 1U : 0U) ||
+                    (r.exts != 0U && r.ext[0] != cases[index].ext)) {
+                    fprintf(stderr, "FAIL %s (cap %u): env %u %08x ext %u %08x\n",
+                            cases[index].name, (unsigned)caps[cap_index], r.envs,
+                            (unsigned)r.env[0], r.exts, (unsigned)r.ext[0]);
+                    assert(0);
+                }
+            } else {
+                wrap_expect_cpu(&r, cases[index].name);
+            }
+            wrap_close(c);
+        }
+    }
+
+    /* A classic environment writes TEX_ENV_EXT as zero, so a combine3 word
+     * of an earlier draw does not stay in force. */
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_COMBINE);
+        struct wrap_result r;
+
+        wrap_upload(c, 1, 0x1908, 255U, 0);
+        wrap_params(c, 1, 0x2600, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+        wire_combine(c, cases[3].combine);
+        r = wrap_run(c);
+        assert(r.exts == 1U && r.ext[0] == cases[3].ext);
+        wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+        r = wrap_run(c);
+        wrap_expect_hardware(&r, "classic after combine3");
+        assert(r.exts == 1U && r.ext[0] == 0U);
+        wrap_close(c);
+    }
+
+    /* The two-pass lightmap path with the extra register in every state:
+     * the command budget must count it. */
+    {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_COMBINE | RIX_DRV_TEXTURE_CAP_LOD);
+        struct wrap_result r;
+
+        wrap_upload(c, 1, 0x1908, 255U, 0);
+        wrap_upload(c, 2, 0x1908, 255U, 1);
+        wrap_params(c, 1, 0x2600, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2600, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        wrap_state(c, MW_DEPTH_TEST, 1);
+        wrap_state(c, MW_DEPTH_FUNC, 0x0203U);
+        wrap_state(c, MW_DEPTH_MASK, 1);
+        r = wrap_run(c);
+        assert(r.hardware == 1U && r.software == 0U && r.words == 2U);
+        assert(r.exts >= 1U && r.ext[0] == 0U && (r.exts == 1U || r.ext[1] == 0U));
+        wrap_close(c);
+    }
+#undef CX_ONE
+#undef CX_TWO
+#undef CX_FOUR
+    printf("PASS: test_rasterix_combine_extension\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -4695,6 +4865,7 @@ int main(void)
     test_rasterix_secondary_point();
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
+    test_rasterix_combine_extension();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

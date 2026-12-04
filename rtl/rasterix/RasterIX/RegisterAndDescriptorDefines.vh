@@ -73,7 +73,10 @@ localparam OP_RENDER_CONFIG_STENCIL_BUFFER_ADDR = 18 * OP_RENDER_CONFIG_REG_WIDT
 // ZZ9000: TMU level clamps and LOD bias (see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD below).
 localparam OP_RENDER_CONFIG_TMU0_TEXTURE_LOD = 19 * OP_RENDER_CONFIG_REG_WIDTH;
 localparam OP_RENDER_CONFIG_TMU1_TEXTURE_LOD = 20 * OP_RENDER_CONFIG_REG_WIDTH;
-localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 21;
+// ZZ9000: combine3 functions and ZERO sources (see OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT below).
+localparam OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT = 21 * OP_RENDER_CONFIG_REG_WIDTH;
+localparam OP_RENDER_CONFIG_TMU1_TEX_ENV_EXT = 22 * OP_RENDER_CONFIG_REG_WIDTH;
+localparam OP_RENDER_CONFIG_NUMBER_OR_REGS = 23;
 
 
 
@@ -339,6 +342,32 @@ localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE = 8;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE = 6;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS = 31;
+
+// OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT
+// OP_RENDER_CONFIG_TMU1_TEX_ENV_EXT
+//  +-------------------------------------------------------------------------------------------------+
+//  | 22'hx reserved | 3'hx zero a 2..0 | 3'hx zero RGB 2..0 | 2'hx combine3 a | 2'hx combine3 RGB |
+//  +-------------------------------------------------------------------------------------------------+
+// ZZ9000: ATI_texture_env_combine3 and ZERO sources for the texture environment of the same
+// TMU.  A nonzero combine3 field replaces the combine function of OP_RENDER_CONFIG_TMUx_TEX_ENV
+// for RGB or alpha: MODULATE_ADD is arg0 * arg2 + arg1, MODULATE_SIGNED_ADD arg0 * arg2 + arg1
+// - 0.5 and MODULATE_SUBTRACT arg0 * arg2 - arg1.  A set zero bit replaces the source of that
+// argument with zero before its operand is applied, so ONE_MINUS_SRC_COLOR or
+// ONE_MINUS_SRC_ALPHA turn it into one.  All zero is the state after configuration: the
+// environment is the one OP_RENDER_CONFIG_TMUx_TEX_ENV selects.
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_POS = 0;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_SIZE = 2;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_RGB_SIZE;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_SIZE = 2;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_COMBINE3_ALPHA_SIZE;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_SIZE = 3;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_ALPHA_POS = RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_POS + RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_RGB_SIZE;
+localparam RENDER_CONFIG_TMU_TEX_ENV_EXT_ZERO_ALPHA_SIZE = 3;
+
+localparam COMBINE3_NONE = 0;
+localparam COMBINE3_MODULATE_ADD = 1;
+localparam COMBINE3_MODULATE_SIGNED_ADD = 2;
+localparam COMBINE3_MODULATE_SUBTRACT = 3;
 
 // OP_RENDER_CONFIG_Y_OFFSET
 //  +-----------------------------------------+

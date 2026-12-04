@@ -66,10 +66,12 @@ module PixelPipeline
     input  wire [31 : 0]                            confTMU0TexEnvConfig,
     input  wire [31 : 0]                            confTMU0TextureConfig,
     input  wire [31 : 0]                            confTMU0TextureLod,
+    input  wire [31 : 0]                            confTMU0TexEnvExt,
     input  wire [PIXEL_WIDTH - 1 : 0]               confTMU0TexEnvColor,
     input  wire [31 : 0]                            confTMU1TexEnvConfig,
     input  wire [31 : 0]                            confTMU1TextureConfig,
     input  wire [31 : 0]                            confTMU1TextureLod,
+    input  wire [31 : 0]                            confTMU1TexEnvExt,
     input  wire [PIXEL_WIDTH - 1 : 0]               confTMU1TexEnvColor,
 
     // Fragment Stream
@@ -138,7 +140,7 @@ module PixelPipeline
     ////////////////////////////////////////////////////////////////////////////
     // STEP 1
     // TMU0
-    // Clocks: 14
+    // Clocks: 16
     ////////////////////////////////////////////////////////////////////////////
     wire [PIXEL_WIDTH - 1 : 0]              step1_fragmentColor;
     wire [INDEX_WIDTH - 1 : 0]              step1_index;
@@ -163,6 +165,35 @@ module PixelPipeline
         s_attrb_tcolor_a
     };
 
+    // ZZ9000: the TMU configuration is registered once before the TMUs.  The
+    // command parser applies a render-config write only while no fragment is
+    // in the pipeline, so a fragment never sees the cycle of delay, and the
+    // TMU paths start at these registers instead of at the register bank,
+    // whose outputs fan out across the design.
+    reg [31 : 0]                confTMU0TexEnvConfigReg;
+    reg [PIXEL_WIDTH - 1 : 0]   confTMU0TexEnvColorReg;
+    reg [31 : 0]                confTMU0TextureConfigReg;
+    reg [31 : 0]                confTMU0TextureLodReg;
+    reg [31 : 0]                confTMU0TexEnvExtReg;
+    reg [31 : 0]                confTMU1TexEnvConfigReg;
+    reg [PIXEL_WIDTH - 1 : 0]   confTMU1TexEnvColorReg;
+    reg [31 : 0]                confTMU1TextureConfigReg;
+    reg [31 : 0]                confTMU1TextureLodReg;
+    reg [31 : 0]                confTMU1TexEnvExtReg;
+    always @(posedge aclk)
+    begin
+        confTMU0TexEnvConfigReg <= confTMU0TexEnvConfig;
+        confTMU0TexEnvColorReg <= confTMU0TexEnvColor;
+        confTMU0TextureConfigReg <= confTMU0TextureConfig;
+        confTMU0TextureLodReg <= confTMU0TextureLod;
+        confTMU0TexEnvExtReg <= confTMU0TexEnvExt;
+        confTMU1TexEnvConfigReg <= confTMU1TexEnvConfig;
+        confTMU1TexEnvColorReg <= confTMU1TexEnvColor;
+        confTMU1TextureConfigReg <= confTMU1TextureConfig;
+        confTMU1TextureLodReg <= confTMU1TextureLod;
+        confTMU1TexEnvExtReg <= confTMU1TexEnvExt;
+    end
+
     TextureMappingUnit #(
         .USER_WIDTH(INDEX_WIDTH + (2 * SCREEN_POS_WIDTH) + 32 + FLOAT_SIZE + KEEP_WIDTH + 1 + (4 * 32) + PIXEL_WIDTH),
         .SUB_PIXEL_WIDTH(SUB_PIXEL_WIDTH),
@@ -174,10 +205,11 @@ module PixelPipeline
         .aclk(aclk),
         .resetn(resetn),
 
-        .confFunc(confTMU0TexEnvConfig),
-        .confTextureEnvColor(confTMU0TexEnvColor),
-        .confTextureConfig(confTMU0TextureConfig),
-        .confTextureLod(confTMU0TextureLod),
+        .confFunc(confTMU0TexEnvConfigReg),
+        .confTextureEnvColor(confTMU0TexEnvColorReg),
+        .confTextureConfig(confTMU0TextureConfigReg),
+        .confTextureLod(confTMU0TextureLodReg),
+        .confFuncExt(confTMU0TexEnvExtReg),
         .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU0_POS]),
 
         .m_tr_valid(m_tr0_valid),
@@ -266,10 +298,11 @@ module PixelPipeline
                 .aclk(aclk),
                 .resetn(resetn),
 
-                .confFunc(confTMU1TexEnvConfig),
-                .confTextureEnvColor(confTMU1TexEnvColor),
-                .confTextureConfig(confTMU1TextureConfig),
-                .confTextureLod(confTMU1TextureLod),
+                .confFunc(confTMU1TexEnvConfigReg),
+                .confTextureEnvColor(confTMU1TexEnvColorReg),
+                .confTextureConfig(confTMU1TextureConfigReg),
+                .confTextureLod(confTMU1TextureLodReg),
+                .confFuncExt(confTMU1TexEnvExtReg),
                 .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS]),
 
                 .m_tr_valid(m_tr1_valid),

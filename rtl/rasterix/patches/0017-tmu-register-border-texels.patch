@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/TextureMappingUnit.v b/rtl/rasterix/RasterIX/TextureMappingUnit.v
-index 604b3ccc..a85c92b0 100644
+index 604b3ccc..e4c43a7c 100644
 --- a/rtl/rasterix/RasterIX/TextureMappingUnit.v
 +++ b/rtl/rasterix/RasterIX/TextureMappingUnit.v
 @@ -19,7 +19,7 @@
@@ -11,16 +11,18 @@ index 604b3ccc..a85c92b0 100644
  module TextureMappingUnit
  #(
      parameter USER_WIDTH  = 1,
-@@ -43,6 +43,8 @@ module TextureMappingUnit
+@@ -43,6 +43,10 @@ module TextureMappingUnit
      input  wire [31 : 0]                confFunc, // See TexEnv for more documentation
      input  wire [PIXEL_WIDTH - 1 : 0]   confTextureEnvColor, // CONSTANT
      input  wire [31 : 0]                confTextureConfig,
 +    // ZZ9000: level clamps and LOD bias, see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
 +    input  wire [31 : 0]                confTextureLod,
++    // ZZ9000: combine3 functions and ZERO sources, see OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT
++    input  wire [31 : 0]                confFuncExt,
      input  wire                         confEnable,
  
      // Texture memory read address channel
-@@ -94,6 +96,14 @@ module TextureMappingUnit
+@@ -94,6 +98,14 @@ module TextureMappingUnit
      wire                        step0_valid;
      wire [USER_WIDTH - 1 : 0]   step0_user;
  
@@ -35,7 +37,7 @@ index 604b3ccc..a85c92b0 100644
      generate 
          if (ENABLE_LOD_CALC)
          begin
-@@ -104,6 +114,10 @@ module TextureMappingUnit
+@@ -104,6 +116,10 @@ module TextureMappingUnit
                  .resetn(resetn),
  
                  .confEnable(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS +: RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE]),
@@ -46,7 +48,7 @@ index 604b3ccc..a85c92b0 100644
  
                  .s_valid(s_valid),
                  .s_ready(s_ready),
-@@ -162,6 +176,7 @@ module TextureMappingUnit
+@@ -162,6 +178,7 @@ module TextureMappingUnit
      wire [ADDR_WIDTH - 1 : 0]   step1_addr01;
      wire [ADDR_WIDTH - 1 : 0]   step1_addr10;
      wire [ADDR_WIDTH - 1 : 0]   step1_addr11;
@@ -54,7 +56,7 @@ index 604b3ccc..a85c92b0 100644
  
      TextureSampler #(
          .USER_WIDTH((2 * PIXEL_WIDTH) + USER_WIDTH)
-@@ -177,6 +192,7 @@ module TextureMappingUnit
+@@ -177,6 +194,7 @@ module TextureMappingUnit
          .texelAddr01(step1_addr01),
          .texelAddr10(step1_addr10),
          .texelAddr11(step1_addr11),
@@ -62,7 +64,7 @@ index 604b3ccc..a85c92b0 100644
  
          .s_valid(step0_valid),
          .s_ready(step0_ready),
-@@ -189,6 +205,10 @@ module TextureMappingUnit
+@@ -189,6 +207,10 @@ module TextureMappingUnit
          .s_texelT(step0_textureT),
          .s_clampS(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_CLAMP_S_POS +: RENDER_CONFIG_TMU_TEXTURE_CLAMP_S_SIZE]),
          .s_clampT(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_CLAMP_T_POS +: RENDER_CONFIG_TMU_TEXTURE_CLAMP_T_SIZE]),
@@ -73,7 +75,7 @@ index 604b3ccc..a85c92b0 100644
          .s_textureLod(step0_lod),
          
          .m_valid(step1_valid),
-@@ -208,7 +228,7 @@ module TextureMappingUnit
+@@ -208,7 +230,7 @@ module TextureMappingUnit
      // Clocks: 2
      ////////////////////////////////////////////////////////////////////////////
      localparam ADDRESS_STREAM_WIDTH = 4 * ADDR_WIDTH;
@@ -82,7 +84,7 @@ index 604b3ccc..a85c92b0 100644
      localparam TEXEL_STREAM_WIDTH = 4 * TEXEL_WIDTH;
  
      wire                                    step2_ready;
-@@ -259,7 +279,8 @@ module TextureMappingUnit
+@@ -259,7 +281,8 @@ module TextureMappingUnit
              step1_previousColor,
              step1_user,
              step1_subCoordS,
@@ -92,7 +94,7 @@ index 604b3ccc..a85c92b0 100644
          }),
  
          .m_axis_tdata(step2_broadcastData),
-@@ -283,6 +304,8 @@ module TextureMappingUnit
+@@ -283,6 +306,8 @@ module TextureMappingUnit
  
      assign step2_broadcastReady[1] = step2_contextReady;
  
@@ -101,7 +103,7 @@ index 604b3ccc..a85c92b0 100644
      StreamConcatFifo #(
          .STREAM0_WIDTH(TEXEL_STREAM_WIDTH),
          .STREAM1_WIDTH(CONTEXT_STREAM_WIDTH),
-@@ -330,6 +353,7 @@ module TextureMappingUnit
+@@ -330,6 +355,7 @@ module TextureMappingUnit
              step2_user,
              step2_subCoordS,
              step2_subCoordT,
@@ -109,7 +111,7 @@ index 604b3ccc..a85c92b0 100644
              step2_texel11,
              step2_texel10,
              step2_texel01,
-@@ -340,9 +364,51 @@ module TextureMappingUnit
+@@ -340,9 +366,51 @@ module TextureMappingUnit
  
      ////////////////////////////////////////////////////////////////////////////
      // STEP 3
@@ -163,7 +165,7 @@ index 604b3ccc..a85c92b0 100644
      wire [PIXEL_WIDTH - 1 : 0]  step3_texel00;
      wire [PIXEL_WIDTH - 1 : 0]  step3_texel01;
      wire [PIXEL_WIDTH - 1 : 0]  step3_texel10;
-@@ -352,7 +418,7 @@ module TextureMappingUnit
+@@ -352,7 +420,7 @@ module TextureMappingUnit
          .TEXEL_WIDTH(TEXEL_WIDTH)
      ) texelColorUnpack00 (
          .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
@@ -172,7 +174,7 @@ index 604b3ccc..a85c92b0 100644
          .texelOutput(step3_texel00)
      );
  
-@@ -360,7 +426,7 @@ module TextureMappingUnit
+@@ -360,7 +428,7 @@ module TextureMappingUnit
          .TEXEL_WIDTH(TEXEL_WIDTH)
      ) texelColorUnpack01 (
          .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
@@ -181,7 +183,7 @@ index 604b3ccc..a85c92b0 100644
          .texelOutput(step3_texel01)
      );
  
-@@ -368,7 +434,7 @@ module TextureMappingUnit
+@@ -368,7 +436,7 @@ module TextureMappingUnit
          .TEXEL_WIDTH(TEXEL_WIDTH)
      ) texelColorUnpack10 (
          .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
@@ -190,7 +192,7 @@ index 604b3ccc..a85c92b0 100644
          .texelOutput(step3_texel10)
      );
  
-@@ -376,7 +442,7 @@ module TextureMappingUnit
+@@ -376,7 +444,7 @@ module TextureMappingUnit
          .TEXEL_WIDTH(TEXEL_WIDTH)
      ) texelColorUnpack11 (
          .confPixelFormat(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS +: RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE]),
@@ -199,7 +201,7 @@ index 604b3ccc..a85c92b0 100644
          .texelOutput(step3_texel11)
      );
  
-@@ -401,19 +467,19 @@ module TextureMappingUnit
+@@ -401,19 +469,19 @@ module TextureMappingUnit
  
          .enable(ENABLE_TEXTURE_FILTERING & confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MAG_FILTER_POS +: RENDER_CONFIG_TMU_TEXTURE_MAG_FILTER_SIZE]),
  
@@ -226,3 +228,11 @@ index 604b3ccc..a85c92b0 100644
  
          .m_valid(step4_valid),
          .m_ready(step4_ready),
+@@ -445,6 +513,7 @@ module TextureMappingUnit
+         .resetn(resetn),
+ 
+         .conf(confFunc),
++        .confExt(confFuncExt),
+ 
+         .s_valid(step4_valid),
+         .s_ready(step4_ready),
