@@ -68,7 +68,8 @@ $(BUILD_DIR)/video_mode_switch_test: video_mode_switch_test.c \
 		$(SRC_DIR)/mntzorro.h $(SRC_DIR)/video_scale.h $(SRC_DIR)/video_vdma.h \
 		$(SRC_DIR)/zz_custom_mode.h $(SRC_DIR)/zz_regs.h $(SRC_DIR)/zz_config.h \
 		$(SRC_DIR)/hdmi.c $(SRC_DIR)/hdmi.h \
-		$(SRC_DIR)/zz_video_modes.c $(SRC_DIR)/zz_video_modes.h
+		$(SRC_DIR)/zz_video_modes.c $(SRC_DIR)/zz_video_modes.h \
+		$(SRC_DIR)/gamma.c $(SRC_DIR)/gamma.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Istubs -I$(BSP_INCLUDE) \
 		-DXIL_IO_H -include stubs/xil_io.h \
@@ -76,7 +77,8 @@ $(BUILD_DIR)/video_mode_switch_test: video_mode_switch_test.c \
 		-ffunction-sections -fdata-sections \
 		-Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
 		-o $@ video_mode_switch_test.c $(SRC_DIR)/hdmi.c \
-		$(SRC_DIR)/zz_video_modes.c $(MODE_SWITCH_LDFLAGS)
+		$(SRC_DIR)/zz_video_modes.c $(SRC_DIR)/gamma.c \
+		$(MODE_SWITCH_LDFLAGS) -lm
 
 $(BUILD_DIR)/overlay_color_test: overlay_color_test.c $(SRC_DIR)/overlay_color.h
 	@mkdir -p $(BUILD_DIR)

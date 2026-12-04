@@ -140,7 +140,7 @@ word halves, including the upper half used by Zorro II reads.
 |---|---|---|
 | `scanline_mode` | `0`–`3` | `0` off, `1` black, `2` dimmed, `3` gradient. |
 | `scanline_parity` | `0`, `1` | Selects the darkened line parity. |
-| `gamma` | `0.20`–`5.00` | Output gamma filter; `1.00` or absent is identity. Above `1.00` brightens, below `1.00` darkens. Ignored by bitstreams without the FPGA gamma LUT; the `ZZGamma` tool also sets it live. |
+| `gamma` | `0.20`–`5.00` | Output gamma filter; `1.00` or absent is identity. Above `1.00` brightens, below `1.00` darkens. Ignored by bitstreams without the FPGA gamma LUT. The `ZZGamma` tool changes it live until the next Amiga reset, which restores this value. |
 | `int2` | `on`, `off`, `1`, `0` | Selects INT2 instead of INT6. |
 | `offscreen_bitmaps` | `on`, `off`, `1`, `0` | Enables or disables Picasso96 off-screen bitmaps. |
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
@@ -148,6 +148,17 @@ word halves, including the upper half used by Zorro II reads.
 Scanline mode and parity can change live. Save them to preserve the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
 precedence over equivalent file settings; remove old overrides when migrating.
+
+The `gamma` value is the boot gamma. `REG_ZZ_GAMMA` (`0x64`) changes the output
+gamma live, in hundredths (`20`–`500`, `0` or `100` for identity), and the
+change lasts until the next Amiga reset. A reset restores the boot gamma: the
+`gamma` value when the file sets one and the bitstream has the gamma LUT,
+otherwise identity. `REG_ZZ_CONFIG_KEY` query 35 (`ZZ_CONFIG_KEY_GAMMA`)
+reports the applied gamma in hundredths. Query 40 (`ZZ_CONFIG_KEY_GAMMA_BOOT`)
+reports the boot gamma, the value a reset restores. Both are absent on a
+bitstream without the gamma LUT. Firmware that restores the boot gamma at an
+Amiga reset reports query 40 as present; firmware without it keeps a live
+change across a reset until the card powers off.
 
 In ZZTop, open Scandoubler from the button above Audio or from
 `Project > Scandoubler`. Its Capture control opens sampling, framing, and

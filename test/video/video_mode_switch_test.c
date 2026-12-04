@@ -23,6 +23,8 @@ static uint32_t clock_mul_div, clock_div2;
 static unsigned clock_fail_locks;
 static uint8_t transmitter[256], i2c_register;
 static uint32_t formatter_data, formatter_ops[32];
+static unsigned gamma_writes;
+static uint32_t gamma_words[GAMMA_LUT_ENTRIES];
 static unsigned videocap_address_writes;
 static uint32_t videocap_address_write;
 static XAxiVdma_DmaSetup dma_setup;
@@ -120,7 +122,12 @@ void test_xil_out32(uintptr_t address, uint32_t value)
 	           (value & 0x80000000U)) {
 		uint16_t op = (uint16_t)value;
 
-		formatter_ops[op & 31U] = formatter_data;
+		if (op == MNTVF_OP_GAMMA) {
+			++gamma_writes;
+			gamma_words[formatter_data & 0xffU] = formatter_data;
+		} else {
+			formatter_ops[op & 31U] = formatter_data;
+		}
 		if (op == MNTVF_OP_COLORMODE)
 			++colormode_writes;
 		if (op == MNTVF_OP_VIDEOCAP_ADDRESS) {
@@ -446,6 +453,106 @@ static void test_scanout_format(void)
 
 	/* Leave the bitstream without the capability for the next tests. */
 	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	reg7_value = 0;
+}
+
+/* The output gamma an Amiga reset restores. The curve is read back from the
+ * formatter writes, so a reset that skips the LUT load, loads the wrong
+ * curve or touches a bitstream without the LUT stage shows. */
+static int gamma_lut_loaded(uint16_t hundredths)
+{
+	uint8_t lut[GAMMA_LUT_ENTRIES];
+
+	if (!gamma_table_build(lut, hundredths) ||
+	    gamma_writes != GAMMA_LUT_ENTRIES)
+		return 0;
+	for (uint32_t i = 0; i < GAMMA_LUT_ENTRIES; i++) {
+		uint32_t v = lut[i];
+
+		if (gamma_words[i] != ((v << 24) | (v << 16) | (v << 8) | i))
+			return 0;
+	}
+	return 1;
+}
+
+static void gamma_capture_clear(void)
+{
+	gamma_writes = 0;
+	memset(gamma_words, 0xff, sizeof(gamma_words));
+}
+
+static void test_gamma_boot(void)
+{
+	uint16_t present;
+
+	/* ABI pins: drivers hard-code these values. */
+	assert(REG_ZZ_GAMMA == 0x64);
+	assert(ZZ_CONFIG_KEY_GAMMA == 35);
+	assert(ZZ_CONFIG_KEY_GAMMA_BOOT == 40);
+
+	/* Bitstream without the LUT stage: nothing is applied, the boot gamma
+	 * stays identity (a failed CFG apply must not record 1.80), both keys
+	 * read absent, and a reset writes nothing. */
+	reg7_value = 0;
+	gamma_capture_clear();
+	assert(!video_set_gamma(200));
+	assert(!video_set_gamma_boot(180));
+	present = 0xffffU;
+	assert(video_gamma_boot_query(&present) == 0 && present == 0);
+	present = 0xffffU;
+	assert(video_gamma_query(&present) == 0 && present == 0);
+	video_reset();
+	assert(gamma_writes == 0);
+
+	/* LUT stage, no CFG gamma: the boot gamma is identity. A runtime change
+	 * survives until the Amiga reset, which puts the identity curve back. */
+	reg7_value = MNTZORRO_CAP_GAMMA_LUT;
+	present = 0;
+	assert(video_gamma_boot_query(&present) == 100 && present == 1);
+	gamma_capture_clear();
+	video_reset();
+	assert(gamma_writes == 0);
+	assert(video_set_gamma(200));
+	assert(gamma_lut_loaded(200));
+	assert(video_gamma_query(NULL) == 200);
+	assert(video_gamma_boot_query(NULL) == 100);
+	gamma_capture_clear();
+	video_reset();
+	assert(gamma_lut_loaded(100));
+	assert(video_gamma_query(NULL) == 100);
+	assert(video_gamma_boot_query(NULL) == 100);
+
+	/* CFG gamma 1.80: it is applied at boot and is what a reset restores,
+	 * whatever the runtime value was, 0 (identity) included. */
+	gamma_capture_clear();
+	assert(video_set_gamma_boot(180));
+	assert(gamma_lut_loaded(180));
+	assert(video_gamma_query(NULL) == 180);
+	assert(video_gamma_boot_query(NULL) == 180);
+	gamma_capture_clear();
+	video_reset();
+	assert(gamma_writes == 0);
+	assert(video_set_gamma(250));
+	assert(video_gamma_query(NULL) == 250);
+	gamma_capture_clear();
+	video_reset();
+	assert(gamma_lut_loaded(180));
+	assert(video_gamma_query(NULL) == 180);
+	assert(video_gamma_boot_query(NULL) == 180);
+	assert(video_set_gamma(0));
+	assert(video_gamma_query(NULL) == 100);
+	gamma_capture_clear();
+	video_reset();
+	assert(gamma_lut_loaded(180));
+
+	/* A rejected value neither changes the LUT nor the boot gamma. */
+	gamma_capture_clear();
+	assert(!video_set_gamma_boot(GAMMA_HUNDREDTHS_MAX + 1));
+	assert(gamma_writes == 0);
+	assert(video_gamma_boot_query(NULL) == 180);
+
+	/* Back to identity for the tests that follow. */
+	assert(video_set_gamma_boot(100));
 	reg7_value = 0;
 }
 
@@ -1287,6 +1394,7 @@ int main(void)
 
 	test_scanout_format();
 	test_rtg_handoff_and_sprite_requests();
+	test_gamma_boot();
 
 	puts("video mode switch: PASS");
 	return 0;

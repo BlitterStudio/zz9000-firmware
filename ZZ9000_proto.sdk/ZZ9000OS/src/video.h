@@ -224,13 +224,22 @@ int video_videocap_backing_reserve(void);
  * Zorro FSM exits reset. Safe to repeat. */
 int video_videocap_backing_arm(void);
 
-/* Output gamma (REG_ZZ_GAMMA, config key ZZ_CONFIG_KEY_GAMMA):
- * loads the formatter LUT. video_set_gamma takes hundredths, where 0
- * switches the filter off (identity curve); it returns 0 when the
- * loaded bitstream lacks the LUT stage or the value is out of range.
- * video_gamma_query reports the applied value, 0 when unsupported. */
+/* Output gamma (REG_ZZ_GAMMA, config keys ZZ_CONFIG_KEY_GAMMA and
+ * ZZ_CONFIG_KEY_GAMMA_BOOT): loads the formatter LUT. video_set_gamma takes
+ * hundredths, where 0 switches the filter off (identity curve); it returns 0
+ * when the loaded bitstream lacks the LUT stage or the value is out of range.
+ * video_gamma_query reports the applied value, 0 when unsupported.
+ *
+ * The boot gamma is what an Amiga reset restores (video_reset): the
+ * ZZ9000.CFG gamma applied at card boot, else identity. Runtime changes last
+ * until the next Amiga reset. video_set_gamma_boot is video_set_gamma that
+ * also records its value as the boot gamma; card boot calls it for the CFG
+ * value, and it leaves the boot gamma at identity when it returns 0.
+ * video_gamma_boot_query reports the boot gamma, 0 when unsupported. */
 int video_set_gamma(uint16_t gamma_hundredths);
+int video_set_gamma_boot(uint16_t gamma_hundredths);
 uint16_t video_gamma_query(uint16_t *present);
+uint16_t video_gamma_boot_query(uint16_t *present);
 
 /* Scan-out format override (REG_ZZ_SCANOUT_FORMAT, config key
  * ZZ_CONFIG_KEY_SCANOUT_FORMAT, docs/scanout-format.md). Takes a

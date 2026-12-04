@@ -79,7 +79,10 @@ enum zz_reg_offsets {
   REG_ZZ_SET_FEATURE    = 0x60,
   REG_ZZ_UNUSED_REG62   = 0x62,
   /* write: output gamma in hundredths (20..500, 0 or 100 = off); read the
-     applied value through ZZ_CONFIG_KEY_GAMMA. Needs MNTZORRO_CAP_GAMMA_LUT. */
+     applied value through ZZ_CONFIG_KEY_GAMMA. Needs MNTZORRO_CAP_GAMMA_LUT.
+     The change lasts until the next Amiga reset, which restores the boot
+     gamma (ZZ9000.CFG's gamma, else 100) that ZZ_CONFIG_KEY_GAMMA_BOOT
+     reports. */
   REG_ZZ_GAMMA          = 0x64,
   /* write-only scan-out format override, 16 bits: ZZ_SCANOUT_FORMAT_NATIVE
      (0) shows the frame buffer in the current mode's own format,

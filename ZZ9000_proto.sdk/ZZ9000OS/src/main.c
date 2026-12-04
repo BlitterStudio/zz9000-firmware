@@ -1295,10 +1295,12 @@ int main() {
 		// Load the output gamma curve the same way as the scanline
 		// options above: through the ARM formatter-op path. A
 		// bitstream without the LUT stage (REG7 bit 30) rejects the
-		// call and keeps its power-up identity table.
+		// call and keeps its power-up identity table. A curve that
+		// loads is also the boot gamma, which every Amiga reset
+		// restores; without one the boot gamma stays identity.
 		const struct zz_config *cfg = zz_config_get();
 
-		if (video_set_gamma(cfg->gamma)) {
+		if (video_set_gamma_boot(cfg->gamma)) {
 			printf("[CFG] gamma: %u.%02u\n",
 			       cfg->gamma / 100U, cfg->gamma % 100U);
 		} else {
@@ -2096,7 +2098,9 @@ int main() {
 					 * which the RTG driver caches as a blitter operand, so a
 					 * tool writing it would leave the driver's cache wrong.
 					 * The ZZTop slider writes at up to 10 Hz, so success
-					 * is silent; read back through ZZ_CONFIG_KEY_GAMMA. */
+					 * is silent; read back through ZZ_CONFIG_KEY_GAMMA. An
+					 * Amiga reset (video_reset) puts the boot gamma back,
+					 * which ZZ_CONFIG_KEY_GAMMA_BOOT reports. */
 					if (zdata != 0U && (zdata < GAMMA_HUNDREDTHS_MIN ||
 					    zdata > GAMMA_HUNDREDTHS_MAX)) {
 						printf("[gamma] rejected: %lu\n",
@@ -2857,6 +2861,11 @@ int main() {
 						 * file value: 0 means the loaded
 						 * bitstream has no LUT stage. */
 						value = video_gamma_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_GAMMA_BOOT) {
+						/* The gamma an Amiga reset restores, same
+						 * 0 = no LUT stage convention as key 35. */
+						value = video_gamma_boot_query(&present);
 					} else if (config_query_key >=
 					           ZZ_CONFIG_KEY_VCAP_GEOMETRY_REQUEST_WIDTH &&
 					           config_query_key <=
