@@ -359,6 +359,12 @@ static void test_texture_cap_discovery(void)
     *cap = 0U;
     assert(rix_drv_enable(&driver) == RIX_DRV_OK);
     assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_LOD) != 0U);
+
+    /* Bit 3 is the TRILINEAR capability, read like the others. */
+    *cap = RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR;
+    assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+    assert(driver.texture_cap == 0x0000000aU);
+    assert((driver.texture_cap & RIX_DRV_TEXTURE_CAP_COMBINE) == 0U);
 }
 
 static void test_cpu_packet_and_backpressure(void)

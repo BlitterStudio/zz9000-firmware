@@ -520,6 +520,55 @@ passed 19 of 19. GLQuake's timedemo, which uses no cube maps, ran at 29.3 to
 30.4 frames per second over six runs, inside the 29.1 to 30.5 that the module
 without cube maps gave on the same day.
 
+Trilinear filtering runs on RasterIX when the image also reports the TRILINEAR
+bit (bit 3) of the TEXTURE register. `GL_LINEAR_MIPMAP_LINEAR` with
+`GL_LINEAR` magnification and `GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST`
+magnification are card draws then. The TMU has one filter bit for every level
+and for magnification, so a combination whose magnification filter differs
+from its level filter stays on the CPU, and that includes the GL default of
+`GL_NEAREST_MIPMAP_LINEAR` with `GL_LINEAR`. Without the bit every
+`*_MIPMAP_LINEAR` filter stays on the CPU, as before.
+
+A trilinear texture always writes register 19 with the enable bit and bit 30
+set, for the levels from its base level to the last level of its chain, so
+its chain must be complete. The TMU takes the log2 of the biased texel step
+(the same step as above). The whole part is the level and the fraction, in
+1/256, is the weight of the next level. It samples both levels with the level
+filter and mixes them per channel as the CPU renderer does, rounded half up.
+A level below the minimum level takes the minimum level, and a level at or
+above the maximum level takes the maximum level, in both cases with one
+sample, which is what the CPU renderer's clamped LOD gives. The register
+holds whole levels, so a min or max LOD that is not a whole number sends a
+trilinear draw to the CPU, where the other filters round it. The default
+limits of -1000 and 1000, and a min LOD above the max LOD, are fine. A bias is
+sent as for the other filters, so the weight follows it within the 8-bit
+mantissa of the bias field.
+
+The weight comes from the seven bits of the step below its leading one, which
+puts it within 3/256 of the weight of that step, and a step within 1/128 of a
+power of two takes that one level. The step itself is the larger axis, and
+in the capture replay it was 1.5 to 2% too long in a regular minority of the
+columns of two quads, so the weight differs from the CPU renderer's by up to
+about 8/256, and by more where its footprint is longer than that axis. A
+fragment with two levels takes two texel fetches and two cycles in the texture
+sampler. In the capture replay of six quads at fractional levels, the textured
+span took about 2.5 times the cycles of the same quads with `*_MIPMAP_NEAREST`
+(3.7 against 1.5 cycles per pixel): the second fetch doubles the texel reads
+and the two levels compete for the texture cache. `GL_COMBINE` keeps its rule
+above.
+
+On a card (A4000 with a 68060, ZZ9000 C28 build of this branch, the CPU
+reference being the same module with `MINIGL_BACKEND=cpu`), a probe with a
+64x64 chain of one solid colour per level, drawn as 16 quads at fractional
+levels (8 `GL_LINEAR_MIPMAP_LINEAR` with `GL_LINEAR`, 8
+`GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST`), matched the CPU frame within one
+RGB565 step in all 256 sample points (160 exact, 96 one step) with no fallback
+line. The luminance-alpha probe stayed within one step of the CPU in all 256
+samples, the combine probe passed 9 of 9, the mip-edge probe found no pixel at
+another level, the conformance suite passed 19 of 19, and GLQuake, which uses
+`GL_LINEAR_MIPMAP_NEAREST` and so draws no trilinear fragment, ran at 29.9,
+29.8 and 30.1 fps against 29.1 to 30.5 fps on master the same day.
+
 A draw that sets the register needs level 0, which gives the stored texture
 its size, and every level from the base level to the last level of the
 chain. Levels outside that range may be undefined. A mipmapped texture with

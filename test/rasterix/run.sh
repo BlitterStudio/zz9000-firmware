@@ -53,7 +53,7 @@ if test "$RASTERIX_REVISION" = 3e2ee5aa5214b829c2a824250c445ce799ac8dc0; then
             relative=${source#"/src/rtl/rasterix/$part/"}
             target="$work/rtl/$part/$relative"
             case "$part/$relative" in
-                RasterIX/StencilClearMerge.v|RasterIX/XACPCommandReadCredit.v)
+                RasterIX/StencilClearMerge.v|RasterIX/TextureTrilinearJoin.v|RasterIX/XACPCommandReadCredit.v)
                     # ZZ9000 file with no upstream counterpart (PATCHES.md).
                     continue
                     ;;

@@ -29,7 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
-| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Bit 3 is clear. Images built before this register read 0. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -149,6 +149,29 @@ is none, clamped to the minimum and maximum level.  Without mipmapping
 (min-filter bit clear) the level is the minimum level.  A base level is
 expressed as the minimum level.  Firmware MUST NOT write registers 19 and 20
 unless CSR `0x58` bit 1 is set: an older image has 19 render-config registers.
+
+With the `TRILINEAR` capability (CSR `0x58` bit 3), bit 30 of register 19 or 20
+selects trilinear sampling.  It acts only while bit 31 (enable) is set and
+the texture is mipmapped (min-filter bit set).  The TMU forms `X = s * m` (`s`
+the texel step in 2^-15 texel, `m` the bias mantissa) and takes the position
+`p` of its leading one and the seven bits `j` below it.  The level is
+`k = p + e - 22`, which is floor(log2(s * 2^b)).  The weight `w`, in 1/256,
+comes from a table of 256 * log2(1 + (j + 0.5) / 128) for the 128 values of
+`j`.  The first entry (`j` = 0) is 0 and the last (`j` = 127) is 0 with `k` + 1,
+so a step within 1/128 of a power of two takes that one level.  The TMU
+samples level `k` and level `k` + 1 with the same filter, bilinear when the
+mag-filter bit is set and nearest when it is clear, and outputs for each
+channel `a + (b - a) * w / 256` rounded half up, `a` being the texel of
+level `k`.  A `k` below the minimum level selects the minimum level, and a
+`k` at or above the maximum level selects the maximum level, each with one
+sample; so does a step of zero.  The maximum level MUST NOT be above the
+last level of the stored chain.  A fragment with two samples occupies the
+texture sampler for two cycles.  Because the mag-filter bit also sets the
+filter at both levels and for magnification, the setting matches
+`GL_LINEAR_MIPMAP_LINEAR` with `GL_LINEAR` magnification and
+`GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST` magnification.  With bit 30
+clear, which is the state after configuration, the TMU selects one level as
+described above.  Firmware MUST NOT set bit 30 unless CSR `0x58` bit 3 is set.
 
 With the `COMBINE` capability, the DOT3 functions of the texture environment
 (combine RGB 6 `DOT3_RGB` and 7 `DOT3_RGBA`) compute GL's 4 * ((r0 - 0.5) *

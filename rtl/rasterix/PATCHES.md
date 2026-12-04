@@ -19,7 +19,7 @@ that live only in the tree.
 | `RasterIX/CommandParser.v` | `939e2779` | `412a2c11` |
 | `RasterIX/FramebufferClear.v` | `5f189720` | `cff4d84c` |
 | `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
-| `RasterIX/LodCalculator.v` | `044708b6` | `cc0362dd` |
+| `RasterIX/LodCalculator.v` | `044708b6` | `dba8994f` |
 | `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `121f3a55` |
 | `RasterIX/PixelPipeline.v` | `1762a567` | `5c449df9` |
 | `RasterIX/RasterIXCoreEF.v` | `39e661ff` | `61e12742` |
@@ -27,7 +27,7 @@ that live only in the tree.
 | `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `75aa633d` |
 | `RasterIX/RasterIX_EF.v` | `262c31ce` | `4132273f` |
 | `RasterIX/Rasterizer.v` | `e4b674ec` | `2c2c667e` |
-| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `9aaf108b` |
+| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `99744c1f` |
 | `RasterIX/RegisterBank.v` | `80adf2e8` | `abb13ab7` |
 | `RasterIX/StencilClearMerge.v` | `none` | `0a1b37f8` |
 | `RasterIX/StencilOp.v` | `8ca44eb2` | `765f50b0` |
@@ -37,14 +37,16 @@ that live only in the tree.
 | `RasterIX/TextureCacheDirectMapped.v` | `c94cf214` | `7f6015ef` |
 | `RasterIX/TextureCacheDirectMappedContext.v` | `9c4e7a01` | `99b082bd` |
 | `RasterIX/TextureCacheDirectMappedController.v` | `084acf24` | `3d855ffb` |
-| `RasterIX/TextureMappingUnit.v` | `604b3ccc` | `e4c43a7c` |
+| `RasterIX/TextureMappingUnit.v` | `604b3ccc` | `3fe749a4` |
 | `RasterIX/TextureReader.v` | `dd41a7f5` | `56ed61d8` |
 | `RasterIX/TextureReaderContext.v` | `3b40bd0e` | `89649375` |
 | `RasterIX/TextureReaderController.v` | `fdc43678` | `038a6a99` |
 | `RasterIX/TextureSampler.v` | `58dc15c9` | `e4758f29` |
+| `RasterIX/TextureTrilinearJoin.v` | `none` | `f94ebe33` |
 | `RasterIX/XACPCommandReadCredit.v` | `none` | `ac1c2ecf` |
 
-`RasterIX/StencilClearMerge.v` and `RasterIX/XACPCommandReadCredit.v` have no upstream counterpart.
+`RasterIX/StencilClearMerge.v`, `RasterIX/TextureTrilinearJoin.v` and `RasterIX/XACPCommandReadCredit.v` have no upstream
+counterpart.
 
 ## FloatToInt zero-shift rounding
 
@@ -336,7 +338,7 @@ reordering, seeds 1-4).
   enable pass through the same register: the module is two cycles deep
   instead of one, and the handshake-driven TMU pipeline sees nothing else.
   Patch 0016 (below) keeps this selection and makes the module three cycles
-  deep.
+  deep; the trilinear patch makes it four.
 
 ## Coalescer simulation assertions
 
@@ -726,7 +728,7 @@ reordering, seeds 1-4).
   Firmware sends format 3 only when that bit is set, and only for luminance,
   luminance-alpha and intensity. An image without the bit never sends format
   3, so formats 0-2 unpack as they did before this patch. Bit 3 of the
-  capability word is not set here.
+  capability word is the trilinear capability of the section below.
 - Cost: LA88 is still 16 bits, so storage, the page table and the DDR fetch
   width do not change. A native 32-bit texel and a packed 8-bit luminance
   texel do not fit this path. The numbers below are from the current RTL and
@@ -795,3 +797,74 @@ reordering, seeds 1-4).
   The RasterIX instance grows by 38 to 40 LUTs (C28 12,294 to 12,334). Both
   images pass the timing gate; the slack and slice differences are placement
   noise of this size.
+
+## TMU: trilinear filtering
+
+- Files: `RasterIX/LodCalculator.v`, `TextureMappingUnit.v`, `TextureTrilinearJoin.v` (new),
+  `RegisterAndDescriptorDefines.vh`.
+- Patch: `patches/0016-tmu-lod-clamp-bias.patch` (the whole file diffs of `LodCalculator.v` and
+  `RegisterAndDescriptorDefines.vh`) and `patches/0017-tmu-register-border-texels.patch` (the whole file diff of
+  `TextureMappingUnit.v`). `TextureTrilinearJoin.v` has no upstream counterpart, like `StencilClearMerge.v`; the IP
+  file list `ip_repo/zz9k_rasterix_1.0/core/component.xml` names it in both file sets, without a checksum.
+- Hazard: `GL_NEAREST_MIPMAP_LINEAR` and `GL_LINEAR_MIPMAP_LINEAR` mix two mip levels, and `LodCalculator` selected
+  one integer level, so both ran on the CPU.
+- Change: (1) Bit 30 of the TMU LOD registers (19 and 20) is `TRILINEAR`; it acts with the enable bit 31 and gives
+  `LodCalculator` the input `confTrilinear`. (2) `LodCalculator` gains a stage after the biased step: it finds the
+  leading one `p` of `X` (the step in 2^-22 texel at mantissa 128) and the seven bits `j` below it. The selection
+  of patch 0016 is `p - 2 + X[p - 1] + e - 20`; it is now `p + X[p - 1] + e - 22` over the same bits. The trilinear
+  selection is `p + carry + e - 22` with `carry = (j == 127)`, and the weight `m_lodFraction` comes from a 128-entry
+  table of 256 * log2(1 + (j + 0.5) / 128): bin 0 is 0, and bin 127 is 0 with the carry, so a step within 1/128 of a
+  power of two takes one level instead of two (axis-aligned quads at whole mip ratios are the common case). A level
+  below the minimum, a zero step or no mipmapping gives the minimum level, and a level at or above the maximum the
+  maximum level, with weight 0 and `m_lodTwoLevels` clear. With `confTrilinear` clear the outputs are the previous
+  selection, weight 0 and one level. The valid bits of the module reset now: the fork below holds the module on its
+  own output, and an undefined valid bit would hold it for good in simulation. The module is four cycles deep.
+  (3) `TextureMappingUnit` forks between `LodCalculator` and `TextureSampler` without a data register. For a
+  two-level fragment it presents the same calculator output twice, first with level L and then with L + 1, and holds
+  the calculator's `m_ready` low during the first presentation; one flip-flop tells the presentations apart. Each
+  token carries its kind (single, first, second) and the weight through the sampler, the reader context FIFO
+  (10 bits wider) and the filter. (4) `TextureTrilinearJoin` follows `TextureFilter`: a first token's texel is kept
+  and not output; a second token outputs `(a * 256 + (b - a) * w + 128) >> 8` per channel (the rounding of the CPU
+  renderer's `mix_texel` for a weight of w / 256), one registered stage; a single token takes the same path with a
+  weight of 256. The colours and user data of the fragment travel in a five-deep shift register beside the filter
+  and the join instead of through the filter's own delay and a register stage behind the join: the same shift-register
+  bits as before plus a few, where registers of the fragment's width would have cost hundreds of flip-flops.
+  The TMU is eighteen cycles deep, twenty for a trilinear fragment. (5) The wrapper's CSR `0x58` reports bit 3
+  `TRILINEAR`; `VERSION` stays `0x00020004`, since the bit is read, not assumed.
+- Default behaviour: bit 30 is clear after configuration, every level, texel and fragment is that of the tree before
+  this patch, a few cycles later. Firmware sets the bit only when CSR `0x58` reports `TRILINEAR` and `LOD`.
+- Verification: `test/rasterix/run_lod_calculator_sim.sh` (Verilator) checks the level, the weight and the
+  second-level flag against a model that takes the logarithm from real arithmetic: 300,000 random steps, biases,
+  clamps and texture sizes in trilinear mode, 100,000 steps at and next to powers of two, and the 400,000 checks of
+  patch 0016 with the weight and flag required to be 0 (800,000 checks in all). Mutations of one table entry, of the
+  first table entry, of the carry, of the maximum-level comparison, of the minimum clamp, of the bias offset and
+  of the two-level flag each fail it. `test/rasterix/run_texture_trilinear_join_sim.sh` streams 200,000 fragments
+  (single tokens, first and second pairs, bubbles, random back-pressure) through the join against an integer model
+  of the mix; mutations of the rounding, of the single weight, of the valid bit of a first token and of the weight
+  bits fail it. `run_texenv_combine_sim.sh`, `run_texture_sampler_wrap_sim.sh` and `run_texenv_modulate_sim.sh` still
+  pass. The `trilinear` capture scene replays in xsim with every pixel of the six quads within 2 LSB of the CPU
+  frame (see `test/rix_xsim/README.md`; the row and column outliers of the earlier tree are gone with the mip-edge
+  fix).
+  A first xsim run, before the valid bits reset, deadlocked at the first fragment of a draw: the fork's hold input
+  was undefined. After the fix `run_tp_scenes.py` (6 jobs, latency 2) passed all 21 scenes and every frame equals
+  its digest in `refs/frames.sha256`. Before the rebase onto the mip-edge fix, the `trilinear` scene with random read latency, reordered shared reads
+  (`SHARED=1 RAND_LATENCY=6 RAND_SEED=11`, `LATENCY=3`) gives a frame byte-identical to the one at `LATENCY=2`.
+- Cost, 2026-12-04 stencil builds of this tree (with LA88) against the LA88 tree, Vivado 2018.3. The C28 row is
+  the `ExtraTimingOpt` attempt of `build_timing_sweep.ps1 -Variant zorro3-aga -RasterIX`; the default placement
+  left 0.073 ns (an earlier build, before the LA88 rebase) and 0.077 ns of pixel-clock setup, under the 0.100 ns
+  floor, in the 150 MHz video formatter. The E7M row uses the default strategies:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 LA88 tree | 33,803 | 46,059 | 12,866 (96.74%) | 83 | 79 | 0.138 ns | 0.138 ns |
+  | C28 with trilinear (`ExtraTimingOpt`) | 33,750 | 46,320 | 12,663 (95.21%) | 87 | 79.5 | 0.265 ns | 0.208 ns |
+  | E7M LA88 tree | 33,847 | 46,060 | 12,842 (96.56%) | 83 | 79 | 0.580 ns | 0.194 ns |
+  | E7M with trilinear | 33,809 | 46,318 | 12,927 (97.20%) | 87 | 79.5 | 0.322 ns | 0.157 ns |
+
+  In the E7M build TMU0 holds `lodCalculator` at 485 LUTs (142 in a C28 build of the TexEnv tree), `trilinearJoin` at 36 LUTs, 65 registers
+  and 4 DSPs, and the RasterIX instance grows from 12,332 to 12,485 LUTs and from 13,442 to 13,719 registers.
+  Device LUT totals move by placement noise of this size. Both images pass the timing gate.
+- On the card (A4000/68060, C28 image of this tree) a 16-quad probe at fractional LODs, eight with
+  `LINEAR_MIPMAP_LINEAR` and eight with `NEAREST_MIPMAP_LINEAR`, matched the CPU frame within one RGB565 step in
+  all 256 samples (see `docs/minigl-module.md`).
+

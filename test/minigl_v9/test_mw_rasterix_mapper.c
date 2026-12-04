@@ -3559,6 +3559,112 @@ static void test_rasterix_lod_combine(void)
     printf("PASS: test_rasterix_lod_combine\n");
 }
 
+/* GL_LINEAR_MIPMAP_LINEAR with GL_LINEAR and GL_NEAREST_MIPMAP_LINEAR with
+ * GL_NEAREST are card draws on an image with the TRILINEAR capability, which
+ * sets bit 30 of register 19 and needs its level range: the register is
+ * enabled even for a default texture, and a min or max LOD between two
+ * levels stays on the CPU because the register holds whole levels.  Without
+ * the capability the routing is what it was. */
+#define TRI_LINEAR 0x2601U
+#define TRI_NEAREST_MIPMAP_LINEAR 0x2702U
+#define TRI_LINEAR_MIPMAP_LINEAR 0x2703U
+#define TRI_CAP (RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR)
+#define TRI_LL_TEXTURE_WORD 0xc44U
+#define TRI_NN_TEXTURE_WORD 0x844U
+
+static void test_rasterix_trilinear_routing(void)
+{
+    static const uint32_t filter = ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    static const uint32_t gl13 = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    static const struct {
+        const char *name;
+        uint32_t cap, min_filter, mag_filter;
+        unsigned levels;
+        uint32_t base_level, max_level;
+        float min_lod, max_lod, bias;
+        int combine;
+        int hardware;
+        uint32_t texture_word, lod_word, reason;
+    } cases[] = {
+        { "linear, default texture", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U,
+          1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008040U, 0U },
+        { "nearest, default texture", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR, LOD_NEAREST, LOD_ALL,
+          0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_NN_TEXTURE_WORD, 0xc0008040U, 0U },
+        { "linear, base 1", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 1U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008041U, 0U },
+        { "linear, max level 2", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U, 2U,
+          -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008020U, 0U },
+        { "linear, whole lod range 1 to 3", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR,
+          LOD_ALL, 0U, 1000U, 1.0f, 3.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008031U, 0U },
+        { "linear, whole lod range past the chain", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR,
+          LOD_ALL, 0U, 1000U, 2.0f, 100.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008042U, 0U },
+        { "linear, negative lod range", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL,
+          0U, 1000U, -3.0f, -1.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008000U, 0U },
+        { "nearest, bias +0.5", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR, LOD_NEAREST, LOD_ALL, 0U,
+          1000U, -1000.0f, 1000.0f, 0.5f, 0, 1, TRI_NN_TEXTURE_WORD, 0xc000b540U, 0U },
+        { "linear, bias -1.5", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U, 1000U,
+          -1000.0f, 1000.0f, -1.5f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc03eb540U, 0U },
+        { "linear, base 1 with lod range and bias", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR,
+          TRI_LINEAR, LOD_ALL, 1U, 1000U, 0.0f, 2.0f, 1.0f, 0, 1, TRI_LL_TEXTURE_WORD,
+          0xc0018031U, 0U },
+        /* The CPU applies no range when the minimum is above the maximum. */
+        { "fractional lods, min above max", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR,
+          LOD_ALL, 0U, 1000U, 3.5f, 1.5f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008040U, 0U },
+        /* A clamp between two levels cannot be held by the register. */
+        { "fractional min lod", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U,
+          1000U, 1.5f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "fractional max lod", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR, LOD_NEAREST, LOD_ALL, 0U,
+          1000U, -1000.0f, 2.5f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "small fractional lods", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U,
+          1000U, 0.25f, 0.75f, 0.0f, 0, 0, 0U, 0U, filter },
+        /* The TMU's filter bit is shared by both levels and magnification. */
+        { "linear mip with nearest magnification", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR,
+          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "nearest mip with linear magnification", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR,
+          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U, 0U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "max level 2, level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U,
+          0U, 2U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD, 0xc0008020U, 0U },
+        /* GL_COMBINE keeps its rule: a mipmapped texture above 1x1 is a CPU draw. */
+        { "combine", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 1, 0, 0U, 0U, gl13 },
+        /* Images without the capability keep both filters on the CPU. */
+        { "LOD capability only, linear", RIX_DRV_TEXTURE_CAP_LOD, TRI_LINEAR_MIPMAP_LINEAR,
+          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "LOD capability only, nearest", RIX_DRV_TEXTURE_CAP_LOD, TRI_NEAREST_MIPMAP_LINEAR,
+          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "no capability", 0U, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U, 1000U,
+          -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+        { "capability bit without LOD", RIX_DRV_TEXTURE_CAP_TRILINEAR, TRI_LINEAR_MIPMAP_LINEAR,
+          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(cases[index].cap);
+        struct wrap_result r;
+
+        lod_wire_levels(c, 1, cases[index].levels);
+        lod_wire_filters(c, 1, cases[index].min_filter, cases[index].mag_filter);
+        wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, cases[index].base_level);
+        wire_param(c, 1, MW_GL_TEXTURE_MAX_LEVEL, cases[index].max_level);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MIN_LOD, cases[index].min_lod);
+        wrap_float_param(c, 1, MW_GL_TEXTURE_MAX_LOD, cases[index].max_lod);
+        wrap_stage(c, 0, 1, 1, cases[index].combine ? MW_GL_COMBINE : MW_GL_REPLACE);
+        if (cases[index].combine)
+            wrap_combine_texture(c);
+        lod_wire_bias(c, 0U, cases[index].bias);
+        r = wrap_run(c);
+        if (cases[index].hardware)
+            lod_expect(&r, cases[index].name, cases[index].texture_word, cases[index].lod_word);
+        else
+            lod_expect_cpu(&r, cases[index].name, cases[index].reason);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_trilinear_routing\n");
+}
+
 /* The second pass of the lightmap path samples unit 1's texture with unit 1's
  * bias and that texture's LOD controls; the first pass keeps unit 0's. */
 static void test_rasterix_lod_lightmap_second_pass(void)
@@ -6238,6 +6344,7 @@ int main(void)
     test_rasterix_lod_cpu_cases();
     test_rasterix_lod_incomplete_chain();
     test_rasterix_lod_combine();
+    test_rasterix_trilinear_routing();
     test_rasterix_lod_lightmap_second_pass();
     test_rasterix_lod_packed_draw();
     test_rasterix_wrap_large_coordinates();

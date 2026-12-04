@@ -133,11 +133,14 @@ typedef struct RixTextureState {
 
 /* TMU0 texture LOD register: enable, level clamps (absolute levels) and the
  * bias 2^(exponent) * mantissa / 128 as a mantissa of 128..255 and a signed
- * 6-bit exponent.  All zero is the state after configuration: the TMU picks
- * levels as it always did. */
+ * 6-bit exponent.  `trilinear` (bit 30, only with `enable` and on an image
+ * whose TEXTURE capability reports TRILINEAR) mixes the two levels around the
+ * biased level by its fraction.  All zero is the state after configuration:
+ * the TMU picks levels as it always did. */
 typedef struct RixTextureLodState {
     uint8_t enable, min_level, max_level, mantissa;
     int8_t exponent;
+    uint8_t trilinear;
 } RixTextureLodState;
 
 uint32_t rix_texture_lod_word(const RixTextureLodState *state);

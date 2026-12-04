@@ -597,6 +597,14 @@ static uint32_t la88_stored_pixel(uint32_t rgba, uint8_t klass)
     return rgba;
 }
 
+/* Trilinear sampling is bit 30 of the LOD register, so the image needs the
+ * LOD capability too. */
+static int backend_trilinear_capable(const MiniGLRixBackend *backend)
+{
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_TRILINEAR) != 0U &&
+           backend_lod_capable(backend);
+}
+
 static int wrap_extended(uint16_t wrap)
 {
     return wrap == GL_MIRRORED_REPEAT || wrap == GL_CLAMP_TO_BORDER;
@@ -676,10 +684,19 @@ static int texture_filter_supported(const MiniGLRixBackend *backend,
         return 0;
     if (!mip_filter(texture->min_filter))
         return texture->min_filter == texture->mag_filter;
-    return (texture->min_filter == GL_NEAREST_MIPMAP_NEAREST &&
-            texture->mag_filter == GL_NEAREST) ||
-           (texture->min_filter == GL_LINEAR_MIPMAP_NEAREST &&
-            texture->mag_filter == GL_LINEAR);
+    if ((texture->min_filter == GL_NEAREST_MIPMAP_NEAREST &&
+         texture->mag_filter == GL_NEAREST) ||
+        (texture->min_filter == GL_LINEAR_MIPMAP_NEAREST &&
+         texture->mag_filter == GL_LINEAR))
+        return 1;
+    /* The TMU's filter bit applies to every level and to magnification, so
+     * the two trilinear filters it can draw are the ones whose magnification
+     * filter is the level filter. */
+    return backend_trilinear_capable(backend) &&
+           ((texture->min_filter == GL_NEAREST_MIPMAP_LINEAR &&
+             texture->mag_filter == GL_NEAREST) ||
+            (texture->min_filter == GL_LINEAR_MIPMAP_LINEAR &&
+             texture->mag_filter == GL_LINEAR));
 }
 
 static uint8_t texture_level_loss(const MiniGLRixTexture *texture, uint8_t level)
@@ -723,6 +740,23 @@ static uint8_t lod_clamp_offset(float lod, uint8_t span)
     return level > span ? span : (uint8_t)level;
 }
 
+/* The level offset of a LOD clamp that is a whole number, limited to 0..span:
+ * trilinear sampling keeps the clamped LOD, so a clamp between two levels
+ * would need a fraction the register's integer level clamps cannot hold.
+ * Returns 0 for such a clamp, otherwise 1 with the offset in `offset`. */
+static int lod_clamp_whole_offset(float lod, uint8_t span, uint8_t *offset)
+{
+    if (lod != floorf(lod))
+        return 0;
+    if (!(lod > 0.0f))
+        *offset = 0U;
+    else if (lod >= (float)span)
+        *offset = span;
+    else
+        *offset = (uint8_t)lod;
+    return 1;
+}
+
 /* 2^bias as 2^exponent * mantissa / 128 with the mantissa in 128..255. */
 static void lod_bias_fields(float bias, RixTextureLodState *lod)
 {
@@ -750,7 +784,11 @@ static void lod_bias_fields(float bias, RixTextureLodState *lod)
  * base level up must be resident, and level 0 still defines the stored
  * texture, so it must be too.  Where the base level is not 0 its stored image
  * must be the one the application defined, or the texel step the TMU measures
- * in level 0 texels would not match the CPU renderer's. */
+ * in level 0 texels would not match the CPU renderer's.
+ * A trilinear min filter always takes the second form, with the register's
+ * trilinear bit set, so the chain must be complete.  The level clamps keep
+ * their LOD there instead of rounding it, so a min or max LOD that is not a
+ * whole number stays on the CPU. */
 static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
                             float bias, RixTextureLodState *lod, uint16_t *needed)
 {
@@ -759,14 +797,18 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     unsigned first = control->base_level;
     unsigned last = first;
     unsigned low, high;
+    int trilinear = mip && (texture->min_filter == GL_NEAREST_MIPMAP_LINEAR ||
+                            texture->min_filter == GL_LINEAR_MIPMAP_LINEAR);
 
     memset(lod, 0, sizeof(*lod));
     *needed = 0U;
+    if (trilinear && !backend_trilinear_capable(backend))
+        return 0;
     if (!mip) {
         bias = 0.0f;
         if (first == 0U)
             return !texture_alpha_lost(texture, 0U, 0U);
-    } else if (!control->controlled && bias == 0.0f) {
+    } else if (!trilinear && !control->controlled && bias == 0.0f) {
         /* The CPU renderer samples only the base image of an incomplete
          * chain.  A mirrored or border wrap is new to this path, so it
          * stays on the CPU then; the repeat and clamp draws keep their
@@ -796,8 +838,18 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     low = first;
     high = last;
     if (mip && control->min_lod <= control->max_lod) {
-        low = first + lod_clamp_offset(control->min_lod, (uint8_t)(last - first));
-        high = first + lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
+        uint8_t low_offset, high_offset;
+
+        if (trilinear) {
+            if (!lod_clamp_whole_offset(control->min_lod, (uint8_t)(last - first), &low_offset) ||
+                !lod_clamp_whole_offset(control->max_lod, (uint8_t)(last - first), &high_offset))
+                return 0;
+        } else {
+            low_offset = lod_clamp_offset(control->min_lod, (uint8_t)(last - first));
+            high_offset = lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
+        }
+        low = first + low_offset;
+        high = first + high_offset;
     }
     /* The clamps can select any level from low to high, not just the base
      * level. */
@@ -806,6 +858,7 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     lod->enable = 1U;
     lod->min_level = (uint8_t)low;
     lod->max_level = (uint8_t)high;
+    lod->trilinear = (uint8_t)trilinear;
     lod_bias_fields(bias, lod);
     return 1;
 }
