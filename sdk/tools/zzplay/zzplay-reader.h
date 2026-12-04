@@ -8,7 +8,8 @@
 
 /* A child process reads the file in large blocks and copies them into
  * slots of the card-visible input buffer while the player waits on the
- * card, so neither the disk nor the copy to the card adds to a frame. The
+ * card or on AHI, so neither the disk nor the copy to the card adds to a
+ * video frame or delays the next AHI buffer. The
  * child runs above the player, so it copies in 8 KiB chunks and sleeps
  * between them whenever the player is waiting for the CPU: a card reply
  * that is already published is seen at most one chunk late. A slot becomes
@@ -16,11 +17,11 @@
  * exists at a time. */
 typedef struct ZZPlayReader ZZPlayReader;
 
-/* Opens path and starts filling card (card_bytes, at least two slots'
- * worth) from it. The reader writes card until it is closed, so close it
- * before the buffer goes. NULL when the file, the memory or the process
- * cannot be had. */
-ZZPlayReader *zzplay_reader_open(const char *path, uint8_t *card,
+/* Opens path, seeks to `start` and starts filling card (card_bytes, at
+ * least two slots' worth) from there. The reader writes card until it is
+ * closed, so close it before the buffer goes. NULL when the file, the seek,
+ * the memory or the process cannot be had. */
+ZZPlayReader *zzplay_reader_open(const char *path, long start, uint8_t *card,
                                  uint32_t card_bytes);
 
 /* The unwritten bytes of the oldest filled slot, as an offset into the

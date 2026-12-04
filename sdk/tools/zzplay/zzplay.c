@@ -3105,7 +3105,7 @@ static int zzplay_restart_session(struct ZZPlayRuntime *runtime,
     /* A fresh reader starts again at the beginning of the file. */
     zzplay_reader_close(runtime->reader);
     runtime->reader = zzplay_reader_open(
-        runtime->input_path, (uint8_t *)runtime->input.data,
+        runtime->input_path, 0L, (uint8_t *)runtime->input.data,
         (uint32_t)runtime->input.length);
     if (!runtime->reader) {
       return ZZ9K_STATUS_IO_ERROR;
@@ -4463,7 +4463,7 @@ static ZZPlayEngineResult zzplay_engine_media_session(
   if (!runtime.preloaded) {
     /* The streaming reader owns this buffer until its resource releases. */
     runtime.reader = zzplay_reader_open(
-        run->path, (uint8_t *)runtime.input.data,
+        run->path, 0L, (uint8_t *)runtime.input.data,
         (uint32_t)runtime.input.length);
     if (!runtime.reader) {
       zzplay_error(&runtime, "zzplay: cannot open %s\n", run->path);

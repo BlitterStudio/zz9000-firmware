@@ -493,6 +493,7 @@ static ZZPlayCodecPassResult zzplay_codec_decode_once(ZZPlayCodecDecode *decode)
   for (;;) {
     ZZ9KAudioStreamFeedDesc feed;
     size_t got;
+    uint32_t offset = 0U;
     uint32_t flags;
     unsigned retry = 0U;
 
@@ -517,23 +518,43 @@ static ZZPlayCodecPassResult zzplay_codec_decode_once(ZZPlayCodecDecode *decode)
     }
     zzplay_controller_set_engine_paused(decode->engine->ctl, 0);
     zzplay_codec_report_progress(decode);
-    got = zzplay_file_read(decode->file, zzplay_codec_chunk,
-                           zzplay_file_read_size(decode->file,
-                                                 decode->staging.length));
-    if (got == 0U && zzplay_file_error(decode->file)) {
-      return ZZPLAY_CODEC_PASS_FAILED;
+    if (decode->reader) {
+      uint32_t length;
+      int eof;
+
+      if (!zzplay_reader_peek(decode->reader, &offset, &length, &eof)) {
+        return ZZPLAY_CODEC_PASS_FAILED;
+      }
+      if (length == 0U && !eof) {
+        /* The disk is behind the decode. AHI plays what it already holds;
+         * reap it and look again after a tick. */
+        if (decode->ahi && decode->ahi_started &&
+            !zzplay_ahi_poll(decode->ahi)) {
+          return zzplay_codec_pass_failure(decode);
+        }
+        Delay(1U);
+        continue;
+      }
+      got = length;
+    } else {
+      got = zzplay_file_read(decode->file, zzplay_codec_chunk,
+                             zzplay_file_read_size(decode->file,
+                                                   decode->staging.length));
+      if (got == 0U && zzplay_file_error(decode->file)) {
+        return ZZPLAY_CODEC_PASS_FAILED;
+      }
+      if (got != 0U &&
+          !zz9k_shared_copy_to(&decode->staging, 0U, zzplay_codec_chunk,
+                               (uint32_t)got)) {
+        return ZZPLAY_CODEC_PASS_FAILED;
+      }
     }
     flags = got == 0U ? ZZ9K_AUDIO_STREAM_FEED_EOF : 0U;
-    if (got != 0U &&
-        !zz9k_shared_copy_to(&decode->staging, 0U, zzplay_codec_chunk,
-                             (uint32_t)got)) {
-      return ZZPLAY_CODEC_PASS_FAILED;
-    }
     do {
       if (++retry > 64U ||
           !zz9k_audio_build_stream_feed_desc(
               &feed, decode->result.session, decode->staging.handle,
-              0U, (uint32_t)got, flags)) {
+              offset, (uint32_t)got, flags)) {
         return ZZPLAY_CODEC_PASS_FAILED;
       }
       status = zz9k_audio_stream_feed(
@@ -550,7 +571,8 @@ static ZZPlayCodecPassResult zzplay_codec_decode_once(ZZPlayCodecDecode *decode)
        * ring could not then hold the decoder's largest unit (a shrunk
        * ring); otherwise it waits for the next decode to complete a period.
        * A short buffer would take one of the two AHI slots and shrink the
-       * audio that covers the next file read and decode. */
+       * audio that covers the next decode (and, without the reader, the
+       * next file read). */
       if ((decode->result.flags &
            ZZ9K_AUDIO_STREAM_RESULT_BACKPRESSURE) != 0U &&
           ((zzplay_mp3_partial_flush_due(
@@ -562,6 +584,9 @@ static ZZPlayCodecPassResult zzplay_codec_decode_once(ZZPlayCodecDecode *decode)
       }
     } while ((decode->result.flags &
               ZZ9K_AUDIO_STREAM_RESULT_BACKPRESSURE) != 0U);
+    if (decode->reader && got != 0U) {
+      zzplay_reader_consume(decode->reader, (uint32_t)got);
+    }
     decode->input_bytes += (uint32_t)got;
     if (flags != 0U) {
       break;
@@ -593,6 +618,9 @@ static ZZPlayCodecPassResult zzplay_codec_decode_once(ZZPlayCodecDecode *decode)
 
 void zzplay_codec_decode_cleanup(ZZPlayCodecDecode *decode)
 {
+  /* The reader writes into staging until it is closed. */
+  zzplay_reader_close(decode->reader);
+  decode->reader = 0;
   if (decode->session_open) {
     ZZ9KAudioStreamResult result;
     unsigned tries;
@@ -704,6 +732,20 @@ ZZPlayCodecEngine *engine, int *unavailable)
       }
       zzplay_codec_decode_cleanup(&decode);
       goto done;
+    }
+    /* A local file is read ahead by a child process, so a slow disk read
+     * no longer holds up the next AHI buffer: on an A4000/040 a 64 KiB
+     * read took up to 376 ms, which with the decode and the copy behind it
+     * outlasted the two AHI periods. Without the reader the pass reads the
+     * file itself, as network sources always do. */
+    if (!zzplay_file_is_network(decode.file)) {
+      decode.reader = zzplay_reader_open(run->path, (long)offset,
+                                         (uint8_t *)decode.staging.data,
+                                         decode.staging.length);
+      if (decode.reader) {
+        zzplay_file_close(decode.file);
+        decode.file = 0;
+      }
     }
     if (!engine->muted) {
       /* An AHI period never exceeds half the PCM ring, so a full period
