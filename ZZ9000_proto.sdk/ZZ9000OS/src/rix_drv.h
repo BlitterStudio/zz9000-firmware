@@ -39,11 +39,14 @@
  * bias; an image without it has only 19 registers (0 to 18).  Bit 2
  * (COMBINE) says DOT3 rounds once, as GL computes it, and render-config
  * register 21 holds the combine3 functions and ZERO sources; an image without
- * it rounds every DOT3 product and has no register 21. */
+ * it rounds every DOT3 product and has no register 21.  Bit 4 (TEXEL_LA)
+ * says pixel format 3 is LA88 (luminance in the high byte, alpha in the low
+ * byte).  Bit 3 is not this image's. */
 #define RIX_DRV_CSR_TEXTURE_CAP  0x58U
 #define RIX_DRV_TEXTURE_CAP_WRAP 0x00000001U
 #define RIX_DRV_TEXTURE_CAP_LOD  0x00000002U
 #define RIX_DRV_TEXTURE_CAP_COMBINE 0x00000004U
+#define RIX_DRV_TEXTURE_CAP_TEXEL_LA 0x00000010U
 
 /* FIFO offsets are relative to the AXI4-Lite register window (0x83c70000).
  * TDFD is on the core's AXI4 data interface (PG080 C_DATA_INTERFACE_TYPE=1:

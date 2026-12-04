@@ -16,7 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // Unpacks texel colors from the internal format to the external 32-bit RGBA format.
-// Supports RGB565, RGBA5551, and RGBA4444 internal formats.
+// Supports RGB565, RGBA5551, RGBA4444 and LA88 internal formats.
 // Pipelined: n/a
 // Depth: combinational
 module TexelColorUnpack #(
@@ -79,12 +79,29 @@ module TexelColorUnpack #(
         end
     endfunction
 
+    // LA88: alpha in bits 7:0, luminance in bits 15:8. rix_texture.c stores the
+    // 16-bit texel little-endian, and the reader lane returns those bits in
+    // texelInput[15:0] (TextureCacheDirectMappedContext GetTexel).
+    function [PIXEL_WIDTH - 1 : 0] LA88TO8888;
+        input [TEXEL_WIDTH - 1 : 0] pixels;
+        reg [SUB_PIXEL_WIDTH - 1 : 0] luminance;
+        begin
+            luminance = pixels[8 +: SUB_PIXEL_WIDTH];
+            LA88TO8888[0 * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = pixels[0 +: SUB_PIXEL_WIDTH];
+            LA88TO8888[1 * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = luminance;
+            LA88TO8888[2 * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = luminance;
+            LA88TO8888[3 * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = luminance;
+        end
+    endfunction
+
     `Expand(RGBA4444TO8888, SUB_PIXEL_WIDTH_INT, SUB_PIXEL_WIDTH, NUMBER_OF_SUB_PIXELS)
 
-    assign texelOutput = (confPixelFormat == RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGB565)  
+    assign texelOutput = (confPixelFormat == RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGB565)
                          ? RGB565TO8888(texelInput)
-                         : (confPixelFormat == RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA5551)  
+                         : (confPixelFormat == RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA5551)
                            ? RGBA5551TO8888(texelInput)
-                           : RGBA4444TO8888(texelInput);
+                           : (confPixelFormat == RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_LA88)
+                             ? LA88TO8888(texelInput)
+                             : RGBA4444TO8888(texelInput);
 
 endmodule

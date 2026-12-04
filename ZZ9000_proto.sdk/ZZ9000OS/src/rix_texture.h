@@ -11,7 +11,9 @@
 #include "rix_cmd.h"
 
 /* Converts RRGGBBAA client texels to the RasterIX device format.  The output
- * is explicitly little-endian, so it is suitable for the ARM's DDR upload. */
+ * is explicitly little-endian, so it is suitable for the ARM's DDR upload.
+ * LA88 stores alpha in the first byte and luminance (the red channel) in the
+ * second. */
 int rix_texture_convert_rgba8_le(uint8_t *destination, size_t destination_size,
                                  const uint32_t *rgba, size_t texel_count,
                                  enum RixTextureFormat format);

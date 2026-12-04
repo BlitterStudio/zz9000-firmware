@@ -16,6 +16,7 @@
 #include "minigl_raster.h"
 #include "minigl_rix_backend.h"
 #include "rix_cmd.h"
+#include "rix_texture.h"
 extern void (*g_rix_test_log)(const char *fmt, ...);
 #include <stdarg.h>
 static void test_log_wrapper(const char *fmt, ...)
@@ -2779,13 +2780,13 @@ static const struct wrap_kind s_wrap_kinds[] = {
     { "INTENSITY opaque",  0x8049, 255U, 1, { 1, 1, 0, 0, 0, 0 } },
 };
 
-static void test_rasterix_border_class_and_format(void)
+static void border_class_run(uint32_t cap, const struct wrap_kind *kinds, size_t count)
 {
     unsigned kind, variant;
 
-    for (kind = 0U; kind < sizeof(s_wrap_kinds) / sizeof(s_wrap_kinds[0]); ++kind) {
-        const struct wrap_kind *k = &s_wrap_kinds[kind];
-        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    for (kind = 0U; kind < count; ++kind) {
+        const struct wrap_kind *k = &kinds[kind];
+        mw_ctx *c = wrap_open(cap);
         struct wrap_result r;
         char label[64];
 
@@ -2836,6 +2837,29 @@ static void test_rasterix_border_class_and_format(void)
             wrap_expect_cpu(&r, k->name);
         wrap_close(c);
     }
+}
+
+/* LA88 unpacks texel 0 to (0, 0, 0, 0) for every class, like RGBA4444, and
+ * the CPU consumes that sample as stored in every classic environment, so
+ * every classic draw is exact whatever blend or alpha test is on. Only
+ * GL_COMBINE reads LUMINANCE as alpha 1 (ext_apply_class), which a zero
+ * texel does not give; luminance-alpha and intensity read alpha 0 on both
+ * sides. ALPHA never uses LA88 and keeps the RGBA4444 rows above. */
+static const struct wrap_kind s_wrap_kinds_la88[] = {
+    { "LUMINANCE LA88",    0x1909, 255U, 0, { 1, 1, 1, 1, 1, 0 } },
+    { "LUM_ALPHA LA88",    0x190a, 255U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "LUM_ALPHA a LA88",  0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
+    { "INTENSITY LA88",    0x8049, 255U, 1, { 1, 1, 1, 1, 1, 1 } },
+    { "ALPHA with LA",     0x1906, 136U, 0, { 1, 1, 1, 1, 1, 0 } },
+    { "ALPHA opaque w LA", 0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
+};
+
+static void test_rasterix_border_class_and_format(void)
+{
+    border_class_run(RIX_DRV_TEXTURE_CAP_WRAP, s_wrap_kinds,
+                     sizeof(s_wrap_kinds) / sizeof(s_wrap_kinds[0]));
+    border_class_run(RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_TEXEL_LA, s_wrap_kinds_la88,
+                     sizeof(s_wrap_kinds_la88) / sizeof(s_wrap_kinds_la88[0]));
     printf("PASS: test_rasterix_border_class_and_format\n");
 }
 
@@ -4802,6 +4826,168 @@ static void test_rasterix_combine_extension(void)
     printf("PASS: test_rasterix_combine_extension\n");
 }
 
+static void la_backend(MiniGLRixBackend *backend, MiniGLRixPlatform *platform, uint32_t cap)
+{
+    setup_mock_platform(&s_mock, platform);
+    s_mock.csr[RIX_DRV_CSR_TEXTURE_CAP / 4U] = cap;
+    minigl_rix_backend_init(backend, platform);
+    assert(minigl_rix_backend_available(backend));
+}
+
+static void la_combine(MiniGLRixBackend *backend, int linear)
+{
+    mw_stage_state stage = { 0 };
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    uint16_t filter = linear ? 0x2601U : 0x2600U;
+
+    state.depth_bits = 24;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.gl13_flags = ZZ9K_MGL_GL13_COMBINE;
+    stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
+    stage.combine_rgb = MW_GL_REPLACE;
+    stage.combine_alpha = MW_GL_REPLACE;
+    stage.rgb_scale = stage.alpha_scale = 1.0f;
+    stage.src_rgb[0] = MW_GL_TEXTURE0;
+    stage.operand_rgb[0] = MW_GL_SRC_COLOR;
+    stage.src_alpha[0] = MW_GL_TEXTURE0;
+    stage.operand_alpha[0] = MW_GL_SRC_ALPHA;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(backend, &state);
+    minigl_rix_backend_tex_params(backend, 1, filter, filter, MW_GL_REPEAT, MW_GL_REPEAT);
+    minigl_rix_backend_bind_texture(backend, 0, 1);
+}
+
+static void test_texel_la88(void)
+{
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    uint32_t rgba[4];
+    uint32_t sub[2];
+    uint8_t packed[8];
+    uint16_t luma = (uint16_t)(ZZ9K_MGL_TEXCLASS_LUMINANCE << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    uint16_t la = (uint16_t)(ZZ9K_MGL_TEXCLASS_LUM_ALPHA << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    uint16_t intensity = (uint16_t)(ZZ9K_MGL_TEXCLASS_INTENSITY << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    uint16_t alpha = (uint16_t)(ZZ9K_MGL_TEXCLASS_ALPHA << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    uint16_t rgb = (uint16_t)(ZZ9K_MGL_TEX_INTERNAL_RGB |
+                              (ZZ9K_MGL_TEXCLASS_RGB << MINIGL_RIX_TEXTURE_CLASS_SHIFT));
+    MiniGLRixTextureLod lod = { 0 };
+    ZZ9KMiniGLPacketSetState plain = { 0 };
+
+    rgba[0] = 0x01020304U;
+    rgba[1] = 0xaabbccddU;
+    rgba[2] = 0x000000ffU;
+    assert(rix_texture_convert_rgba8_le(packed, sizeof(packed), rgba, 3U, RIX_TEXTURE_LA88));
+    assert(packed[0] == 0x04U && packed[1] == 0x01U);
+    assert(packed[2] == 0xddU && packed[3] == 0xaaU);
+    assert(packed[4] == 0xffU && packed[5] == 0x00U);
+    assert(!rix_texture_convert_rgba8_le(packed, 1U, rgba, 1U, RIX_TEXTURE_LA88));
+    assert(!rix_texture_convert_rgba8_le(packed, sizeof(packed), rgba, 1U,
+                                          (enum RixTextureFormat)4));
+
+    /* Without the capability the old storage and the old rejection stand. */
+    la_backend(&backend, &platform, 0U);
+    rgba[0] = 0x010101ffU;
+    rgba[1] = 0x030303ffU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 2, 1, luma));
+    assert(s_mock.tex_pool[0] == 0x00U && s_mock.tex_pool[1] == 0x00U);
+    assert(s_mock.tex_pool[2] == 0x00U && s_mock.tex_pool[3] == 0x00U);
+    la_combine(&backend, 1);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    rgba[0] = 0x11223381U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, la));
+    la_combine(&backend, 0);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    rgba[0] = 0x81818111U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, intensity));
+    la_combine(&backend, 0);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+
+    la_backend(&backend, &platform, RIX_DRV_TEXTURE_CAP_TEXEL_LA);
+    rgba[0] = 0x010203ffU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, rgb));
+    assert(s_mock.tex_pool[0] == 0x00U && s_mock.tex_pool[1] == 0x00U);
+    rgba[0] = 0x11223380U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, alpha));
+    assert(s_mock.tex_pool[0] == 0x38U && s_mock.tex_pool[1] == 0x12U);
+    la_combine(&backend, 0);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+
+    rgba[0] = 0x010101ffU;
+    rgba[1] = 0x030303ffU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 2, 1, luma));
+    assert(s_mock.tex_pool[0] == 0xffU && s_mock.tex_pool[1] == 0x01U);
+    assert(s_mock.tex_pool[2] == 0xffU && s_mock.tex_pool[3] == 0x03U);
+    sub[0] = 0x05050500U;
+    sub[1] = 0x070707ffU;
+    assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, sub, 2, 1));
+    assert(s_mock.tex_pool[0] == 0xffU && s_mock.tex_pool[1] == 0x05U);
+    assert(s_mock.tex_pool[2] == 0xffU && s_mock.tex_pool[3] == 0x03U);
+    la_combine(&backend, 1);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    rgba[0] = 0x11223381U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, la));
+    assert(s_mock.tex_pool[0] == 0x81U && s_mock.tex_pool[1] == 0x11U);
+    la_combine(&backend, 1);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    rgba[0] = 0x81818111U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, intensity));
+    assert(s_mock.tex_pool[0] == 0x81U && s_mock.tex_pool[1] == 0x81U);
+    sub[0] = 0x22223311U;
+    assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, sub, 1, 1));
+    assert(s_mock.tex_pool[0] == 0x22U && s_mock.tex_pool[1] == 0x22U);
+    la_combine(&backend, 1);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    /* Border texel 0 is transparent black. Combine luminance wants alpha 1. */
+    la_backend(&backend, &platform,
+               RIX_DRV_TEXTURE_CAP_TEXEL_LA | RIX_DRV_TEXTURE_CAP_WRAP);
+    rgba[0] = 0x444444ffU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, luma));
+    la_combine(&backend, 0);
+    minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U,
+                                  MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    rgba[0] = 0x444444aaU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, la));
+    la_combine(&backend, 0);
+    minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U,
+                                  MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    rgba[0] = 0x44444444U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 1, 1, intensity));
+    la_combine(&backend, 0);
+    minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U,
+                                  MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    /* A deeper level's alpha is kept, so a LOD clamp that selects it is exact. */
+    la_backend(&backend, &platform,
+               RIX_DRV_TEXTURE_CAP_TEXEL_LA | RIX_DRV_TEXTURE_CAP_LOD);
+    rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0x44444480U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 0, rgba, 2, 2, la));
+    rgba[0] = 0x22222240U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1, 1, rgba, 1, 1, la));
+    minigl_rix_backend_tex_params(&backend, 1, 0x2700U, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    lod.min_lod = 1.0f;
+    lod.max_lod = 1.0f;
+    lod.base_level = 0U;
+    lod.last_level = 1U;
+    lod.complete = 1U;
+    lod.controlled = 1U;
+    minigl_rix_backend_tex_lod(&backend, 1, &lod);
+    minigl_rix_backend_bind_texture(&backend, 0, 1);
+    plain.depth_bits = 24;
+    plain.blend_equation = 0x8006U;
+    plain.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    minigl_rix_backend_set_state(&backend, &plain);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
+    puts("PASS: test_texel_la88");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -4866,6 +5052,7 @@ int main(void)
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
     test_rasterix_combine_extension();
+    test_texel_la88();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }
