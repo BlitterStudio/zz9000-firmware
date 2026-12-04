@@ -187,3 +187,31 @@ stall the single shared response channel behind it.  Reservation depths are
 64 beats for command lists, 16 for each framebuffer port, and 32 for each TMU.
 Framebuffer writes present W together with AW.  These credits protect both
 inline and memory-fetch command transport.
+
+## Two-TMU builds
+
+`build_bitstream.ps1 -RasterIXTMUCount 2` (`--rasterix-tmu-count 2` for
+`zz9000_project.tcl`) builds the core with a second TMU. The firmware does
+not drive one: it builds one-TMU triangle descriptors (`RIX_TRIANGLE_WORDS`
+in `rix_setup.h`) and draws a second texture unit as a second pass. A
+two-TMU image therefore needs firmware for the second TMU's descriptor
+planes and render-config registers before it can be used.
+
+Stencil builds of 2026-12-04, Vivado 2018.3, default strategies. "One TMU"
+is master after the TexEnv changes (#379); "3e2ee5a" is the tree of #370:
+
+| Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C28 one TMU | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
+| C28 two TMUs, 3e2ee5a | 38,134 | 49,876 | 13,155 (98.91%) | 132 | 90.5 | 0.007 ns | 0.119 ns |
+| C28 two TMUs | 38,563 | 50,698 | 13,217 (99.38%) | 132 | 90.5 | 0.217 ns | 0.065 ns |
+| E7M one TMU | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
+| E7M two TMUs, 3e2ee5a | 38,222 | 49,885 | 13,155 (98.91%) | 132 | 90.5 | 0.016 ns | 0.258 ns |
+| E7M two TMUs | 38,623 | 50,699 | 13,124 (98.68%) | 132 | 90.5 | 0.422 ns | 0.186 ns |
+
+The second TMU adds about 4,800 LUTs, 4,600 registers, 49 DSPs and 11.5
+block RAM tiles. In the `3e2ee5a` builds the worst `clk_fpga_0` path was the
+texel address path of TMU0's `TextureSampler` (18 logic levels), which the
+TexEnv changes split; the two-TMU E7M build of master then passes the timing
+gate, and the C28 build misses the 0.100 ns floor only in the 150 MHz video
+formatter, by placement. Either image leaves under 1.4% of the slices free.
