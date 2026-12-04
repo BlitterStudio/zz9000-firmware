@@ -488,8 +488,13 @@ samples only the base image of an incomplete chain. A base level above
 0 also needs the base image stored at the size the application defined, not
 resampled to a power of two, so that the step the TMU measures in level 0
 texels matches the CPU renderer's. An opaque RGB565 image must not have
-dropped alpha from any level the clamps can select, which is every level from
-the lowest to the highest the register allows, not only the base level.
+dropped alpha from any level a draw can sample: the range the clamps allow
+when there are LOD controls or a bias, otherwise every level of the chain, or
+level 0 alone when the texture is not mipmapped. That includes level 0 after a sub-image
+that wrote alpha into an image uploaded opaque. The rule is the same for a 2D
+texture and for each face of a cube, and it does not ask whether the draw
+observes alpha. A class with no alpha to read (`GL_RGB`, `GL_LUMINANCE`) never
+loses any.
 Every other case stays on the CPU. That
 includes a base level above the max level, a base level with no image, and
 a base image of another class than level 0. The fallback reason is `gl13

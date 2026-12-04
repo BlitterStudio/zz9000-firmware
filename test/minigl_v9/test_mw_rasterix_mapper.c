@@ -5637,6 +5637,123 @@ static void test_rasterix_cube_replace_rgb_keeps_fragment_alpha(void)
     }
 }
 
+/* The empty +X op that begin_draw records is retargeted to -X and the draw is
+ * aborted: the +X pin it took must go with it. */
+static void test_rasterix_cube_retarget_abort_releases_pin(void)
+{
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    unsigned i, pinned = 0U;
+
+    cube_opaque_backend(&backend, &platform, 1U, 0x2600U);
+    state.depth_bits = 24U;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+    state.blend_src = ZZ9K_MGL_WIRE_ONE;
+    state.blend_dst = ZZ9K_MGL_WIRE_ZERO;
+    state.color_mask = 15U;
+    state.gl13_flags = ZZ9K_MGL_GL13_CUBE;
+    state.tex_env_mode[0] = MW_GL_REPLACE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U));
+    assert(minigl_rix_backend_cube_face(&backend, 1U));
+    minigl_rix_backend_abort_draw(&backend);
+    (void)minigl_rix_backend_submit(&backend);
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i)
+        if (backend.textures[i].valid && backend.textures[i].pin_count != 0U)
+            ++pinned;
+    if (pinned != 0U) {
+        fprintf(stderr, "FAIL aborted retargeted cube draw leaves %u textures pinned\n", pinned);
+        assert(0);
+    }
+}
+
+/* An update that wrote alpha into a texture stored in RGB565 (it was opaque
+ * when uploaded) must keep the draws on the CPU, for a 2D texture and a face
+ * alike: the sample would read alpha 1 where the CPU reads the stored alpha. */
+static void stored_alpha_case(int cube)
+{
+    static const uint32_t opaque = 0x204060ffU, clear = 0x20406000U;
+    static const struct { uint16_t env; uint32_t flags; } combos[] = {
+        { MW_GL_REPLACE, ZZ9K_MGL_STATE_ALPHA_TEST },
+        { MW_GL_REPLACE, ZZ9K_MGL_STATE_BLEND },
+        { MW_GL_MODULATE, ZZ9K_MGL_STATE_ALPHA_TEST },
+        { 0x2101U, 0U },
+        { MW_GL_REPLACE, 0U },
+        { MW_GL_MODULATE, 0U }
+    };
+    unsigned rgb, i;
+
+    for (rgb = 0U; rgb < 2U; ++rgb) {
+        MiniGLRixBackend backend;
+        MiniGLRixPlatform platform;
+        ZZ9KMiniGLPacketSetState state = { 0 };
+        uint16_t format = rgb ? (uint16_t)(ZZ9K_MGL_TEX_INTERNAL_RGB |
+                                           (ZZ9K_MGL_TEXCLASS_RGB << MINIGL_RIX_TEXTURE_CLASS_SHIFT))
+                              : 0U;
+
+        if (cube) {
+            MiniGLRixTextureLod lod;
+            unsigned face;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_rix_backend_init(&backend, &platform);
+            memset(&lod, 0, sizeof(lod));
+            for (face = 0U; face < 6U; ++face) {
+                assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 0, &opaque, 1,
+                                                      1, format));
+                minigl_rix_backend_sync_face(&backend, 1, (uint8_t)face, 0x2600U, 0x2600U,
+                                             rgb ? ZZ9K_MGL_TEXCLASS_RGB : 0U, &lod);
+            }
+        } else {
+            setup_mock_platform(&s_mock, &platform);
+            minigl_rix_backend_init(&backend, &platform);
+            assert(minigl_rix_backend_upload_texture(&backend, 1, 0, &opaque, 1, 1, format));
+            minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U, MW_GL_CLAMP_TO_EDGE,
+                                          MW_GL_CLAMP_TO_EDGE);
+            if (rgb)
+                minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_RGB);
+        }
+        minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+        state.depth_bits = 24U;
+        state.blend_equation = 0x8006U;
+        state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+        state.blend_src = ZZ9K_MGL_WIRE_SRC_ALPHA;
+        state.blend_dst = ZZ9K_MGL_WIRE_ONE_MINUS_SRC_ALPHA;
+        state.alpha_func = ZZ9K_MGL_WIRE_GREATER;
+        state.color_mask = 15U;
+        state.gl13_flags = cube ? ZZ9K_MGL_GL13_CUBE : 0U;
+        if (cube)
+            assert(minigl_rix_backend_subimage_face(&backend, 1, 0U, 0, 0, 0, 1, 1, &clear, 1, 1));
+        else
+            assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, &clear, 1, 1));
+        for (i = 0U; i < sizeof(combos) / sizeof(combos[0]); ++i) {
+            uint32_t reason;
+
+            state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | combos[i].flags;
+            state.tex_env_mode[0] = combos[i].env;
+            minigl_rix_backend_set_state(&backend, &state);
+            reason = minigl_rix_backend_eval_fallback(&backend);
+            /* An RGB texture never has alpha to lose; whether a draw observes
+             * the alpha is not judged, as for the deeper levels. */
+            if ((reason == ZZ9K_MGL_FALLBACK_NONE) != (rgb != 0U)) {
+                fprintf(stderr, "FAIL %s %s env %04x flags %x: fallback %u\n",
+                        cube ? "face" : "2D", rgb ? "RGB" : "RGBA", (unsigned)combos[i].env,
+                        (unsigned)combos[i].flags, (unsigned)reason);
+                assert(0);
+            }
+        }
+    }
+}
+
+static void test_rasterix_stored_alpha_follows_updates(void)
+{
+    stored_alpha_case(0);
+    stored_alpha_case(1);
+}
+
 static void test_rasterix_cube_review_findings(void)
 {
     test_rasterix_cube_refused_draw_leaves_nothing_queued();
@@ -5644,6 +5761,8 @@ static void test_rasterix_cube_review_findings(void)
     test_rasterix_cube_point_scales_projection();
     test_rasterix_cube_subimage_level_copies_queued_face();
     test_rasterix_cube_flat_shading();
+    test_rasterix_cube_retarget_abort_releases_pin();
+    test_rasterix_stored_alpha_follows_updates();
     test_rasterix_upload_level_copies_pinned_texture();
     test_rasterix_cube_replace_rgb_keeps_fragment_alpha();
     test_rasterix_cube_combine_checks_every_face();

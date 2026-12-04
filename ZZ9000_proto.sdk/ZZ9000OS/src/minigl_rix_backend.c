@@ -660,6 +660,27 @@ static uint8_t texture_level_loss(const MiniGLRixTexture *texture, uint8_t level
     return level < MINIGL_RIX_MAX_LEVELS ? texture->level_input_loss[level] : 0xffU;
 }
 
+/* RGB565 holds no alpha.  A texture is stored in it only because the base
+ * image was opaque (or its class has no alpha to read); an update, or a level
+ * of the application's chain, that carries alpha leaves RIX_COMBINE_ALPHA in
+ * its level's loss, and the sample reads 1 where the CPU reads that alpha.
+ * Whether the alpha is observed (blend, alpha test, GL_DECAL, a texture
+ * environment that outputs it) depends on the draw, so a level in the range a
+ * draw can sample that lost alpha keeps the draw on the CPU.  Classes with no
+ * alpha to read never record the loss. */
+static int texture_alpha_lost(const MiniGLRixTexture *texture, unsigned low, unsigned high)
+{
+    unsigned level;
+
+    if (texture->format != RIX_TEXTURE_RGB565 || texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
+        texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE)
+        return 0;
+    for (level = low; level <= high && level < MINIGL_RIX_MAX_LEVELS; ++level)
+        if ((texture_level_loss(texture, (uint8_t)level) & RIX_COMBINE_ALPHA) != 0U)
+            return 1;
+    return 0;
+}
+
 /* The level offset the CPU renderer samples for a LOD clamp: floor(lod + 0.5)
  * limited to 0..span.  Rounding is monotonic, so clamping the rounded level
  * to the rounded clamps equals rounding the clamped LOD. */
@@ -717,7 +738,7 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     if (!mip) {
         bias = 0.0f;
         if (first == 0U)
-            return 1;
+            return !texture_alpha_lost(texture, 0U, 0U);
     } else if (!control->controlled && bias == 0.0f) {
         /* The CPU renderer samples only the base image of an incomplete
          * chain.  A mirrored or border wrap is new to this path, so it
@@ -727,7 +748,8 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
             !control->complete)
             return 0;
         *needed = texture->required_levels;
-        return (texture->levels & *needed) == *needed;
+        return (texture->levels & *needed) == *needed &&
+               !texture_alpha_lost(texture, 0U, MINIGL_RIX_MAX_LEVELS - 1U);
     }
     if (!backend_lod_capable(backend))
         return 0;
@@ -751,14 +773,9 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
         high = first + lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
     }
     /* The clamps can select any level from low to high, not just the base
-     * level, and an RGB565 chain drops alpha a deeper level holds. */
-    if (texture->format == RIX_TEXTURE_RGB565) {
-        unsigned level;
-
-        for (level = low > 1U ? low : 1U; level <= high; ++level)
-            if ((texture_level_loss(texture, (uint8_t)level) & RIX_COMBINE_ALPHA) != 0U)
-                return 0;
-    }
+     * level. */
+    if (texture_alpha_lost(texture, low, high))
+        return 0;
     lod->enable = 1U;
     lod->min_level = (uint8_t)low;
     lod->max_level = (uint8_t)high;
@@ -848,10 +865,10 @@ static uint32_t backend_texture_fallback(const MiniGLRixBackend *backend,
     if (tex == NULL || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
     reason = backend_texture_sampler_fallback(backend, tex);
-    if (reason == ZZ9K_MGL_FALLBACK_NONE)
-        reason = backend_texture_lod_fallback(backend, tex);
     if (reason == ZZ9K_MGL_FALLBACK_NONE && combine)
         reason = backend_texture_combine_fallback(backend, tex);
+    if (reason == ZZ9K_MGL_FALLBACK_NONE)
+        reason = backend_texture_lod_fallback(backend, tex);
     return reason;
 }
 
@@ -1476,6 +1493,11 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         texture->height_log2 = height_log2;
         texture->required_levels = texture_required_levels(width_log2, height_log2);
         texture->gl13_class = (uint8_t)((format >> MINIGL_RIX_TEXTURE_CLASS_SHIFT) & 7U);
+        /* An RGB internal format has no alpha to read, whatever class a caller
+         * left at the default RGBA. */
+        if ((format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U &&
+            texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGBA)
+            texture->gl13_class = ZZ9K_MGL_TEXCLASS_RGB;
         texture->format = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U ?
                           RIX_TEXTURE_RGB565 : RIX_TEXTURE_RGBA4444;
         if (texture->format == RIX_TEXTURE_RGBA4444) {
@@ -1511,6 +1533,12 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         texture->level_input_loss[level] = 0U;
         if (width != out_width || height != out_height) {
             texture->levels_resampled |= bit;
+            /* Resampled levels route GL_COMBINE to the CPU, but the alpha the
+             * RGB565 storage drops still has to be known to the classic
+             * environments. */
+            texture->level_input_loss[level] =
+                texture_input_loss(texture, rgba, (size_t)width * height,
+                                   RIX_COMBINE_ALPHA, 0U) & RIX_COMBINE_ALPHA;
         } else {
             texture->levels_resampled &= (uint16_t)~bit;
             texture->level_input_loss[level] =
@@ -1544,7 +1572,7 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                 return 0;
             texture->levels |= (uint16_t)(1U << next);
             texture->levels_resampled |= (uint16_t)(1U << next);
-            texture->level_input_loss[next] = 0U;
+            texture->level_input_loss[next] = texture->level_input_loss[level];
         }
     }
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
@@ -1785,9 +1813,9 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
         uint8_t loss = (width == level_width && height == level_height) ?
                        0U : texture->level_input_loss[level];
 
-        uint8_t check = texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ?
-                        RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
-        check |= texture_swizzle_check(texture);
+        /* Level 0 is judged like the others here: its RGB565 was chosen for
+         * the opaque image it had, and this update may carry alpha. */
+        uint8_t check = texture_level_check(texture, 1U);
         for (row = 0U; row < height && (loss & check) != check; ++row)
             loss = texture_input_loss(texture, rgba + (size_t)(yoffset + row) * source_width +
                                       xoffset, width, check, loss);
@@ -4008,6 +4036,8 @@ static __attribute__((noinline, cold)) int backend_scale_cube_coords(RixVertex *
     return 1;
 }
 
+static void backend_unpin_unused(MiniGLRixBackend *backend, uint16_t slot);
+
 int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
 {
     MiniGLRixRecordedOp *op;
@@ -4032,6 +4062,7 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
         return 0;
     if (op->triangle_count == 0U) {
         uint16_t slot = (uint16_t)(texture - backend->textures);
+        uint16_t displaced = op->texture_slot;
 
         /* begin_draw recorded whatever cube_face was then, usually +X.
          * A same-slot inherit must not survive a retarget: the emit would
@@ -4057,6 +4088,8 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
             backend->recorded_pins[op->texture_slot] = 1U;
             ++texture->pin_count;
         }
+        if (displaced != slot)
+            backend_unpin_unused(backend, displaced);
         backend_touch_texture(backend, texture);
         return 1;
     }
