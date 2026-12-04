@@ -603,10 +603,10 @@ mailbox byte order before filling public SDK structs.
 
 | Flag | Value | Effect and limit |
 | --- | ---: | --- |
-| `ZZ9K_ALLOC_HOST_WINDOW` | `1U << 0` | Requires CPU-visible memory. Zorro III ignores the bit because the shared heap is mapped. On a matched Zorro II stack, the library validates the returned range against the acknowledged aperture layout and AutoConfig size. The 2 MB and 4 MB profiles provide a 64 KiB host heap; the software-ready 8 MB profile provides 128 KiB. Firmware without layout support retains the historical fixed 4 MB behavior, so a legacy 2 MB request returns `ZZ9K_STATUS_UNSUPPORTED` before a mailbox request. Rejected returned allocations are freed on the card. |
+| `ZZ9K_ALLOC_HOST_WINDOW` | `1U << 0` | Requires CPU-visible memory. Zorro III ignores the bit because the shared heap is mapped. On a matched Zorro II stack, the library validates the returned range against the acknowledged aperture layout and AutoConfig size. With generation-2 firmware the 2 MB and 4 MB profiles provide a 16 KiB host heap and the software-ready 8 MB profile provides 80 KiB, because each profile reserves 48 KiB of its former heap for the Zorro II audio direct ring (see [Zorro II service support](zz9k-zorro2-services.md)). Generation-1 firmware provided 64 KiB and 128 KiB. Firmware without layout support retains the historical fixed 4 MB behavior, so a legacy 2 MB request returns `ZZ9K_STATUS_UNSUPPORTED` before a mailbox request. Rejected returned allocations are freed on the card. |
 | `ZZ9K_ALLOC_CARD_ONLY` | `1U << 1` | Keeps the allocation card-side. `ZZ9KSharedBuffer.data` is `NULL`, as for `ZZ9K_SURFACE_FLAG_ARM_LOCAL` surfaces. Use it for handle-only buffers such as audio rings. It avoids the Zorro II 4 MB board-window limit. |
 
-`ZZ9K_CAP_APERTURE_LAYOUT` advertises a queryable aperture mapping. `zz9k_query_aperture_layout()` returns the validated generation-1 layout.
+`ZZ9K_CAP_APERTURE_LAYOUT` advertises a queryable aperture mapping. `zz9k_query_aperture_layout()` returns the validated layout of either generation; the generation is in the profile word.
 `zz9k_read_diag_memory()` reports the layout state and host-heap total, free,
 largest-block, allocation, and invalid-slot counters used by `zz9k-info`.
 
