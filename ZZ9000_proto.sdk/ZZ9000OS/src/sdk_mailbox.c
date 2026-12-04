@@ -6460,8 +6460,21 @@ struct crypto_verify_params {
 	uint32_t sig_length;
 };
 
+struct crypto_modpow_params {
+	uint32_t base_addr;     /* mod_length bytes */
+	uint32_t exp_addr;
+	uint32_t exp_length;
+	uint32_t mod_addr;
+	uint32_t mod_length;
+	uint32_t dst_addr;      /* mod_length bytes */
+};
+
 typedef char crypto_params_fit_op_params[
-    (sizeof(struct crypto_aead_params) <= TASKQ_OP_PARAM_BYTES) ? 1 : -1];
+    (sizeof(struct crypto_aead_params) <= TASKQ_OP_PARAM_BYTES &&
+     sizeof(struct crypto_modpow_params) <= TASKQ_OP_PARAM_BYTES) ? 1 : -1];
+
+typedef char crypto_modpow_payload_fits_inline[
+    (sizeof(struct SDKCryptoModPowPayload) == 48U) ? 1 : -1];
 
 /* The core-1 worker (scheduler_arm.c) posts TASKQ_RESULT_PAYLOAD bytes for a
  * successful crypto completion; that must equal one full result payload. */
@@ -6688,6 +6701,27 @@ static uint16_t crypto_verify_compute(const struct crypto_verify_params *p,
 	return SDK_STATUS_OK;
 }
 
+/* MODPOW: TASK_LONG, so this runs on core 1 only (handle_crypto_modpow never
+ * computes inline and the single-core fallback fails stranded LONG tasks).
+ * sdk_modpow's static work buffers rely on that. */
+static uint16_t crypto_modpow_compute(const struct crypto_modpow_params *p,
+                                      uint8_t *result_payload)
+{
+	const uint8_t *base = (const uint8_t *)(uintptr_t)p->base_addr;
+	const uint8_t *exp = (const uint8_t *)(uintptr_t)p->exp_addr;
+	const uint8_t *mod = (const uint8_t *)(uintptr_t)p->mod_addr;
+	uint8_t *dst = (uint8_t *)(uintptr_t)p->dst_addr;
+
+	Xil_DCacheInvalidateRange((INTPTR)base, p->mod_length);
+	Xil_DCacheInvalidateRange((INTPTR)exp, p->exp_length);
+	Xil_DCacheInvalidateRange((INTPTR)mod, p->mod_length);
+	if (!sdk_modpow(base, exp, p->exp_length, mod, p->mod_length, dst))
+		return SDK_STATUS_BAD_REQUEST;  /* even modulus, m <= 1, base >= m */
+	Xil_DCacheFlushRange((INTPTR)dst, p->mod_length);
+	crypto_result(result_payload, p->mod_length, 0U, 0U);
+	return SDK_STATUS_OK;
+}
+
 /*
  * Run a crypto task's compute on the calling core. Shared by the core-1 worker
  * and the core-0 inline/fallback path. result_payload is a 48-byte
@@ -6714,6 +6748,9 @@ uint16_t sdk_mailbox_run_crypto_task(uint16_t opcode, const void *op_params,
 	case SDK_OP_CRYPTO_VERIFY:
 		return crypto_verify_compute(
 		    (const struct crypto_verify_params *)op_params, result_payload);
+	case SDK_OP_CRYPTO_MODPOW:
+		return crypto_modpow_compute(
+		    (const struct crypto_modpow_params *)op_params, result_payload);
 	default:
 		return SDK_STATUS_UNSUPPORTED;
 	}
@@ -6753,7 +6790,8 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 	case SDK_OP_CRYPTO_STREAM:
 	case SDK_OP_CRYPTO_AEAD:
 	case SDK_OP_CRYPTO_KX:
-	case SDK_OP_CRYPTO_VERIFY: {
+	case SDK_OP_CRYPTO_VERIFY:
+	case SDK_OP_CRYPTO_MODPOW: {
 		uint16_t s = sdk_mailbox_run_crypto_task((uint16_t)d->opcode,
 		                                         d->op_params, result_payload);
 		*result_len = (s == SDK_STATUS_OK) ?
@@ -8230,6 +8268,80 @@ static uint16_t handle_crypto_verify(volatile struct SDKMailboxEntry *req,
 	return crypto_dispatch(SDK_OP_CRYPTO_VERIFY, 0u, sizeof(vp), req, comp, &vp);
 }
 
+/*
+ * MODPOW front. A 3072-bit modulus with a 1024-bit exponent takes about a
+ * second, so unlike crypto_dispatch this never computes inline on core 0:
+ * the main loop must keep answering 68k bus cycles and kicking the whole-PS
+ * watchdog (see handle_decompress_batch). When core 1 is unavailable, the
+ * request is not the tail of its mailbox submission, or the task queue is
+ * full, it answers BUSY. The value checks (odd modulus, base < modulus) need
+ * the buffer contents and run in the compute on core 1.
+ */
+static uint16_t handle_crypto_modpow(volatile struct SDKMailboxEntry *req,
+                                     volatile struct SDKMailboxEntry *comp,
+                                     uint16_t payload_len)
+{
+	volatile struct SDKCryptoModPowPayload *p;
+	struct SDKSharedBuffer *base;
+	struct SDKSharedBuffer *exp;
+	struct SDKSharedBuffer *mod;
+	struct SDKSharedBuffer *dst;
+	struct crypto_modpow_params mp;
+	uint32_t base_off, exp_off, exp_len, mod_off, mod_len, dst_off;
+	taskq_shared_t *sh;
+	int slot;
+
+	if (payload_len < sizeof(struct SDKCryptoModPowPayload))
+		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
+
+	p = (volatile struct SDKCryptoModPowPayload *)req->payload;
+	if (get_be32(p->flags) != 0U)
+		return complete_status(req, comp, SDK_STATUS_UNSUPPORTED);
+	exp_len = get_be32(p->exp_length);
+	mod_len = get_be32(p->mod_length);
+	if (exp_len == 0U || exp_len > SDK_MODPOW_MAX_BYTES ||
+	    mod_len == 0U || mod_len > SDK_MODPOW_MAX_BYTES)
+		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
+
+	base = find_shared_buffer(get_be32(p->base_handle));
+	exp = find_shared_buffer(get_be32(p->exp_handle));
+	mod = find_shared_buffer(get_be32(p->mod_handle));
+	dst = find_shared_buffer(get_be32(p->dst_handle));
+	base_off = get_be32(p->base_offset);
+	exp_off = get_be32(p->exp_offset);
+	mod_off = get_be32(p->mod_offset);
+	dst_off = get_be32(p->dst_offset);
+	if (!buffer_range_valid(base, base_off, mod_len) ||
+	    !buffer_range_valid(exp, exp_off, exp_len) ||
+	    !buffer_range_valid(mod, mod_off, mod_len) ||
+	    !buffer_range_valid(dst, dst_off, mod_len))
+		return complete_status(req, comp, SDK_STATUS_BAD_HANDLE);
+
+	if (!scheduler_core1_available() || !g_request_is_batch_tail)
+		return complete_status(req, comp, SDK_STATUS_BUSY);
+
+	mp.base_addr = base->address + base_off;
+	mp.exp_addr = exp->address + exp_off;
+	mp.exp_length = exp_len;
+	mp.mod_addr = mod->address + mod_off;
+	mp.mod_length = mod_len;
+	mp.dst_addr = dst->address + dst_off;
+
+	sh = scheduler_shared();
+	slot = taskq_enqueue(&sh->queue, SDK_OP_CRYPTO_MODPOW, TASK_LONG,
+	                     0u, mod_len, 0u, 0u, get_be32(req->request_id),
+	                     get_be32(req->user_cookie), &mp, sizeof(mp));
+	if (slot < 0)
+		return complete_status(req, comp, SDK_STATUS_BUSY);
+
+	deferred_task_track(slot, request_client_id(req), &sh->queue.descs[slot]);
+	/* Stamp the mailbox generation so the task is dropped rather than
+	 * posted if the mailbox is re-initialised before it finishes. */
+	g_task_generation[slot] = sdk_mailbox_generation;
+	scheduler_core1_publish();
+	return SDK_STATUS_QUEUED;
+}
+
 static uint16_t handle_decompress(volatile struct SDKMailboxEntry *req,
                                   volatile struct SDKMailboxEntry *comp,
                                   uint16_t payload_len)
@@ -8856,6 +8968,7 @@ static int opcode_reserves_request_id_zero(uint16_t opcode)
 	case SDK_OP_CRYPTO_AEAD:
 	case SDK_OP_CRYPTO_KX:
 	case SDK_OP_CRYPTO_VERIFY:
+	case SDK_OP_CRYPTO_MODPOW:
 	case SDK_OP_IMAGE_ANIMATION_FRAME_NEXT:
 	case SDK_OP_IMAGE_ANIMATION_FRAME_PRESENT:
 	case SDK_OP_IMAGE_ANIMATION_FRAME_RETIRE:
@@ -9255,6 +9368,8 @@ static uint16_t handle_request(volatile struct SDKMailboxEntry *req,
 		return handle_crypto_kx(req, comp, payload_len);
 	case SDK_OP_CRYPTO_VERIFY:
 		return handle_crypto_verify(req, comp, payload_len);
+	case SDK_OP_CRYPTO_MODPOW:
+		return handle_crypto_modpow(req, comp, payload_len);
 	case SDK_OP_DIAG_READ:
 		return handle_diag_read(req, comp, pending_requests);
 	case SDK_OP_DIAG_TIMING:

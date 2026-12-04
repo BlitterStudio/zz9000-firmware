@@ -426,6 +426,10 @@ taskq_class_t taskq_class_for_opcode(uint32_t opcode, uint32_t in_len)
   case TASKQ_OP_CRYPTO_KX:
   case TASKQ_OP_CRYPTO_VERIFY:
     return TASK_SHORT;              /* asymmetric ops: always small/fast */
+  case TASKQ_OP_CRYPTO_MODPOW:
+    /* up to seconds per call, and sdk_modpow's work buffers are static:
+     * never drained on core 0 */
+    return TASK_LONG;
   case TASKQ_OP_CRYPTO_HASH:
   case TASKQ_OP_CRYPTO_STREAM:
   case TASKQ_OP_CRYPTO_AEAD:

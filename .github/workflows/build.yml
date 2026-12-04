@@ -211,6 +211,8 @@ jobs:
         run: bash test/release/minigl_kit_pin_test.sh
       - name: Scheduler host tests
         run: make -C test/scheduler test
+      - name: Crypto modpow suite
+        run: make -C test/crypto_modpow test
       - name: ZZ9000.CFG parser suite
         run: make -C test/config test
       - name: Surface allocator suite

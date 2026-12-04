@@ -175,7 +175,8 @@ typedef char sched_opcode_drift_check[
      TASKQ_OP_CRYPTO_STREAM == SDK_OP_CRYPTO_STREAM &&
      TASKQ_OP_CRYPTO_AEAD   == SDK_OP_CRYPTO_AEAD   &&
      TASKQ_OP_CRYPTO_KX     == SDK_OP_CRYPTO_KX     &&
-     TASKQ_OP_CRYPTO_VERIFY == SDK_OP_CRYPTO_VERIFY) ? 1 : -1];
+     TASKQ_OP_CRYPTO_VERIFY == SDK_OP_CRYPTO_VERIFY &&
+     TASKQ_OP_CRYPTO_MODPOW == SDK_OP_CRYPTO_MODPOW) ? 1 : -1];
 
 /* Same drift guard for the decompress opcode. */
 typedef char sched_decompress_opcode_drift_check[

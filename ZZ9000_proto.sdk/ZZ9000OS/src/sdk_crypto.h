@@ -127,6 +127,19 @@ int sdk_x25519(const uint8_t scalar[SDK_X25519_KEY_SIZE],
                const uint8_t point[SDK_X25519_POINT_SIZE],
                uint8_t shared[SDK_X25519_SHARED_SIZE]);
 
+/* Largest modulus (and exponent) sdk_modpow accepts: 4096 bits. */
+#define SDK_MODPOW_MAX_BYTES 512U
+
+/* dst = base^exp mod m (BearSSL br_i31_modpow_opt). base and dst are
+ * mod_length bytes, exp is exp_length bytes, all big-endian unsigned; dst
+ * may overlap the inputs. Returns 1 on success, 0 when a length is out of
+ * range, the modulus is even or not greater than 1, or base >= m. The run
+ * time depends on mod_length and exp_length only. Uses static work buffers
+ * (about 19 KB): not reentrant, so only one core may run it (the mailbox
+ * runs it on core 1 only). */
+int sdk_modpow(const uint8_t *base, const uint8_t *exp, uint32_t exp_length,
+               const uint8_t *mod, uint32_t mod_length, uint8_t *dst);
+
 /* P-256 ECDH (RFC 8422). scalar = private key (32 bytes BE),
    peer_point = uncompressed public key (65 bytes: 0x04 || X || Y),
    shared = output X coordinate of scalar*peer_point (32 bytes BE).

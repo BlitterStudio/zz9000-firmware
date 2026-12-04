@@ -139,9 +139,10 @@ static const struct SDKServiceDescriptor sdk_services[] = {
 			SDK_SERVICE_FLAG_CRYPTO_P256_KEYGEN |
 			SDK_SERVICE_FLAG_CRYPTO_ECDSA_P256 |
 			SDK_SERVICE_FLAG_CRYPTO_RSA_2048 |
-			SDK_SERVICE_FLAG_CRYPTO_AES_GCM,
+			SDK_SERVICE_FLAG_CRYPTO_AES_GCM |
+			SDK_SERVICE_FLAG_CRYPTO_MODPOW,
 		.opcode_base = SDK_SERVICE_CRYPTO,
-		.opcode_count = 5,
+		.opcode_count = 6,	/* 0x0800..0x0805: MODPOW is the last */
 		.name = "crypto"
 	},
 	{

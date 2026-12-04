@@ -21,7 +21,7 @@ static const struct ExpectedService expected[] = {
 	{ 0x0400U, 12U, "image" },
 	{ 0x0600U, 7U, "codec" },
 	{ 0x0500U, 28U, "audio" },
-	{ 0x0800U, 5U, "crypto" },
+	{ 0x0800U, 6U, "crypto" },	/* 0x0800..0x0805: MODPOW is the last */
 	{ 0x0900U, 4U, "diag" },
 	{ 0x0b00U, 17U, "video" },	/* 0x0b00..0x0b10: REFRESH is the last */
 	{ 0x0c00U, 12U, "app" },	/* 0x0c00..0x0c0b: KICK is the last */

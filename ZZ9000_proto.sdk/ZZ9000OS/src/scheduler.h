@@ -29,6 +29,7 @@
 #define TASKQ_OP_CRYPTO_AEAD   0x0802u
 #define TASKQ_OP_CRYPTO_KX     0x0803u
 #define TASKQ_OP_CRYPTO_VERIFY 0x0804u
+#define TASKQ_OP_CRYPTO_MODPOW 0x0805u
 
 /* Decompress opcode mirrored from sdk_mailbox.h (SDK_OP_DECOMPRESS); same
  * value, two namespaces, matching the crypto pattern above. */
