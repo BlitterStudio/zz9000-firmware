@@ -176,6 +176,80 @@ static int test_centered_output_keeps_native_content_geometry(uint32_t profile)
 	return 0;
 }
 
+/* PAL filtered 800x600: the VDMA scans 300 rows (600 interlaced) of 3200
+ * bytes from 834 words before the backing, and a field writes 284 rows. */
+static int test_unwritten_tail_is_below_written_rows(void)
+{
+	const uint32_t backing = 0x03400000U;
+	const uint32_t pitch = 3200U;
+	const uint32_t origin = backing - VIDEO_VIDEOCAP_PAL_800X600_SCANOUT_DELTA;
+	uint32_t start;
+
+	if (!expect_u32("progressive tail length",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 300U * pitch, pitch, 284U, 0U, &start),
+	                origin + 300U * pitch - (backing + 284U * pitch)) ||
+	    !expect_u32("progressive tail starts after row 283",
+	                start, backing + 284U * pitch)) {
+		return 1;
+	}
+	/* Woven fields of 285 and 284 rows: the A4000 wrote up to row 568, and
+	 * a 285-row field on odd rows would end at 569. */
+	if (!expect_u32("interlaced tail length",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 600U * pitch, pitch, 285U, 1U, &start),
+	                origin + 600U * pitch - (backing + 570U * pitch)) ||
+	    !expect_u32("interlaced tail starts after the woven rows",
+	                start, backing + 570U * pitch)) {
+		return 2;
+	}
+	/* Full width scans 256 rows of 5120 bytes: the field covers them. */
+	if (!expect_u32("no tail when the field fills the window",
+	                video_videocap_unwritten_tail(backing,
+	                backing + 256U * 5120U, 5120U, 284U, 0U, &start), 0U) ||
+	    !expect_u32("no tail start", start, 0U)) {
+		return 3;
+	}
+	if (!expect_u32("no tail before a row count is published",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 300U * pitch, pitch, 0U, 0U, &start), 0U)) {
+		return 4;
+	}
+
+	return 0;
+}
+
+static int test_tail_rows_wait_for_agreeing_fields(void)
+{
+	uint32_t seen[VIDEO_VIDEOCAP_TAIL_SAMPLES];
+	uint32_t i;
+
+	for (i = 0U; i < VIDEO_VIDEOCAP_TAIL_SAMPLES; i++)
+		seen[i] = 284U;
+	if (!expect_u32("steady progressive", video_videocap_tail_rows(seen, 0U),
+	                284U))
+		return 1;
+	seen[3] = 285U;
+	if (!expect_u32("one odd progressive field",
+	                video_videocap_tail_rows(seen, 0U), 0U))
+		return 2;
+	if (!expect_u32("interlaced N/N+1 takes the larger",
+	                video_videocap_tail_rows(seen, 1U), 285U))
+		return 3;
+	seen[5] = 300U;
+	if (!expect_u32("interlaced jump of more than a row",
+	                video_videocap_tail_rows(seen, 1U), 0U))
+		return 4;
+	for (i = 0U; i < VIDEO_VIDEOCAP_TAIL_SAMPLES; i++)
+		seen[i] = 284U;
+	seen[7] = 0U;
+	if (!expect_u32("no count published yet",
+	                video_videocap_tail_rows(seen, 0U), 0U))
+		return 5;
+
+	return 0;
+}
+
 int main(void)
 {
 	int result;
@@ -195,6 +269,14 @@ int main(void)
 	result = test_native_scanout_uses_capture_backing();
 	if (result)
 		return 70 + result;
+
+	result = test_unwritten_tail_is_below_written_rows();
+	if (result)
+		return 80 + result;
+
+	result = test_tail_rows_wait_for_agreeing_fields();
+	if (result)
+		return 85 + result;
 
 	result = test_centered_output_keeps_native_content_geometry(
 		ZZ_VIDEOCAP_OUTPUT_CENTERED_1080P_60);
