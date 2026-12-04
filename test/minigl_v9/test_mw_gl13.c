@@ -1206,6 +1206,56 @@ static void test_combiner_base_formats(void)
     puts("PASS: test_combiner_base_formats");
 }
 
+/* The classic environments sample the store as it is, so the store must hold
+ * the internal format's texel: INTENSITY is (I, I, I, I), LUMINANCE reads
+ * alpha 1 and LUMINANCE_ALPHA keeps its alpha, whichever external format the
+ * data came in. REPLACE puts the sampled texel in the frame. */
+static void test_classic_class_store(void)
+{
+    static const struct {
+        uint32_t internal;
+        uint32_t format;
+        uint8_t red;
+        uint8_t alpha;
+        const char *name;
+    } cases[] = {
+        { 0x804bU, 0x1908U,  64U,  64U, "INTENSITY8 from RGBA" },
+        { 0x804bU, 0x1909U,  64U,  64U, "INTENSITY8 from LUMINANCE" },
+        { 0x8049U, 0x1909U,  64U,  64U, "INTENSITY from LUMINANCE" },
+        { 0x8040U, 0x1908U,  64U, 255U, "LUMINANCE8 from RGBA" },
+        { 0x8045U, 0x1908U,  64U, 144U, "LUMINANCE8_ALPHA8 from RGBA" },
+        { 0x1909U, 0x1909U,  64U, 255U, "LUMINANCE from LUMINANCE" },
+    };
+    const uint8_t texel[4] = { 64, 192, 32, 144 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    unsigned i;
+
+    assert(c != NULL);
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        scene_begin(&p);
+        if (cases[i].format == 0x1909U) {
+            uint8_t *q = pk_begin(&p, MW_TEXTURE_IMAGE_RAW, 56 + 4);
+
+            mw_put_be32(q, 1);
+            image_words(q + 4, 0, 1, 1, 0x1909, 0x1401, 1);
+            mw_put_be32(q + 8, cases[i].internal);
+            q[56] = texel[0];
+        } else {
+            pk_image_internal(&p, 1, 0, 1, 1, cases[i].internal, texel);
+        }
+        pk_nearest(&p, 1);
+        pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+        draw_const(&p);
+        run(c, &p, out);
+        expect_px(out, 3, 3, cases[i].red, cases[i].red, cases[i].red, 1, cases[i].name);
+        assert(out[(3U * SIZE + 3U) * 4U + 3U] == cases[i].alpha);
+    }
+    mw_host_destroy(c);
+    puts("PASS: test_classic_class_store");
+}
+
 /* Cube map face selection by direction, then by texgen. */
 static void upload_cube(pk *p, uint32_t name)
 {
@@ -2154,6 +2204,7 @@ int main(void)
     test_six_units();
     test_combiner();
     test_combiner_base_formats();
+    test_classic_class_store();
     test_cube_map();
     test_wrap_modes();
     test_lod_controls();

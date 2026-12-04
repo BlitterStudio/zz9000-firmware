@@ -233,6 +233,30 @@ bit has no register 21 and keeps all three groups on the CPU. Its RTL
 rounds each DOT3 product before summing and scaling it, which can be off by
 12 steps for a dot product of zero.
 
+When the image also reports `TEXEL_LA` (bit 4 of the same TEXTURE register),
+luminance, luminance-alpha and intensity are stored as LA88 instead of RGB565
+or RGBA4444. LA88 is one byte of luminance and one byte of alpha, 16 bits,
+so a texture uses the same pages and the same DDR bandwidth as the 16-bit
+formats. Luminance is stored with alpha `0xFF`, luminance-alpha with the
+source alpha, and intensity with alpha equal to luminance. The unpacker
+replicates luminance into RGB, so those three classes are exact at 8 bits,
+including a linear sample and a scaled combine operand. Alpha-only textures
+stay on the CPU: a combine stage can still need RGB from the previous colour,
+which an alpha texel does not hold. An image without the bit keeps the old
+choice, RGB565 when the definition is opaque and RGBA4444 otherwise, and the
+same draws fall back when that storage drops a bit the combine reads. An
+intensity texture reads alpha equal to its intensity whatever format its data
+came in, so it is opaque only when every texel is 255.
+
+A 32-bit texel is not implemented. It would double storage (a 256x256 level
+0 is 262144 bytes instead of 131072) and would not fit
+`MINIGL_RIX_TEXTURE_VIRTUAL_BYTES` (262144), which is a 256x256 16-bit level
+0 plus the mip half. A 32-byte cache line would hold 8 texels instead of 16,
+and a cold bilinear quad would still move 64 or 128 bytes but miss twice as
+often. Packing luminance into 8 bits inside the current 16-bit slot saves no
+pages and no DDR. The cache-line and address-width figures are in
+`rtl/rasterix/PATCHES.md`.
+
 Sampled textures must fit without resizing and use the same nearest or
 linear filter for minification and magnification. Mip selection on textures
 larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
@@ -321,7 +345,14 @@ the CPU keeps the fragment alpha there, while RasterIX takes the alpha from
 the texture, which reads 1 outside the image. Under `GL_COMBINE` the CPU
 reads alpha 1 from RGB and luminance textures and alpha 0 from the other
 classes, so a draw runs on RasterIX when the storage gives the same alpha:
-RGB565 for those two classes and RGBA4444 for the rest. The second pass of
+RGB565 for those two classes and RGBA4444 for the rest. LA88 unpacks texel 0
+to transparent black, like RGBA4444, so a luminance texture stored as LA88
+does not match a border tap under `GL_COMBINE` (the CPU reads alpha 1) and
+that draw stays on the CPU. In the classic environments, with or without
+blending or the alpha test, luminance, luminance-alpha and intensity on LA88
+run on RasterIX with a border wrap, because the CPU consumes the same
+(0, 0, 0, 0) sample as stored there. Luminance-alpha and intensity on LA88
+also match under `GL_COMBINE`, because both sides read alpha 0. The second pass of
 the lightmap path always qualifies, because it modulates without blending or
 the alpha test. Mirrored repeat has no such condition.
 

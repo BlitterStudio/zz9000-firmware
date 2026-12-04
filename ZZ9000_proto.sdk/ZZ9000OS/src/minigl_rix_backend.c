@@ -516,6 +516,29 @@ static int backend_combine_capable(const MiniGLRixBackend *backend)
     return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_COMBINE) != 0U;
 }
 
+static int backend_texel_la_capable(const MiniGLRixBackend *backend)
+{
+    return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_TEXEL_LA) != 0U;
+}
+
+static int texture_la_class(uint8_t klass)
+{
+    return klass == ZZ9K_MGL_TEXCLASS_LUMINANCE ||
+           klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA ||
+           klass == ZZ9K_MGL_TEXCLASS_INTENSITY;
+}
+
+/* The class alpha LA88 stores. Luminance reads 1, intensity reads L, and
+ * luminance-alpha reads the source alpha. Red is the luminance. */
+static uint32_t la88_stored_pixel(uint32_t rgba, uint8_t klass)
+{
+    if (klass == ZZ9K_MGL_TEXCLASS_LUMINANCE)
+        return (rgba & 0xffffff00U) | 0xffU;
+    if (klass == ZZ9K_MGL_TEXCLASS_INTENSITY)
+        return (rgba & 0xffffff00U) | (rgba >> 24);
+    return rgba;
+}
+
 static int wrap_extended(uint16_t wrap)
 {
     return wrap == GL_MIRRORED_REPEAT || wrap == GL_CLAMP_TO_BORDER;
@@ -553,18 +576,22 @@ static int texture_sampler_supported(const MiniGLRixBackend *backend,
             !texture_level_resampled(texture, texture->lod.base_level));
 }
 
-/* A tap outside the image on a border axis reads the raw texel 0: RGB565
- * storage unpacks it to (0, 0, 0, 1) and RGBA4444 to (0, 0, 0, 0).  The CPU
- * samples (0, 0, 0, 0).  Classic environments consume that sample as stored
- * (ext_classic), so the two agree when the storage has alpha.  Opaque
+/* A tap outside the image on a border axis reads the raw texel 0. RGB565
+ * unpacks that to (0, 0, 0, 1). RGBA4444, RGBA5551 and LA88 unpack it to
+ * (0, 0, 0, 0): LA88 keeps alpha in the low byte, so a zero texel is
+ * transparent black even for a luminance class. The CPU samples
+ * (0, 0, 0, 0). Classic environments consume that sample as stored
+ * (ext_classic), so the two agree when the storage has alpha. Opaque
  * storage differs in alpha only, which changes the colour just where alpha
  * is observed (blend or alpha test) and in GL_DECAL, whose colour mixes by
- * texture alpha.  GL_REPLACE needs no exception for an RGB texture: the CPU
+ * texture alpha. GL_REPLACE needs no exception for an RGB texture: the CPU
  * keeps the fragment alpha for it, but the mapping takes the alpha from the
  * texture, so a border fragment would write alpha 1 where the CPU has the
- * fragment's own.  GL_COMBINE applies the class (ext_apply_class): RGB and
+ * fragment's own. GL_COMBINE applies the class (ext_apply_class): RGB and
  * LUMINANCE read alpha 1, the other classes 0, and that must equal what the
- * storage gives. */
+ * storage gives. LA88 luminance therefore does not match a border tap under
+ * GL_COMBINE (CPU alpha 1, texel 0 alpha 0). Luminance-alpha and intensity
+ * on LA88 do: both sides read alpha 0. */
 static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t environment,
                                 uint32_t enabled_flags)
 {
@@ -692,7 +719,8 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
         high = first + lod_clamp_offset(control->max_lod, (uint8_t)(last - first));
     }
     /* The clamps can select any level from low to high, not just the base
-     * level, and an RGB565 chain drops alpha a deeper level holds. */
+     * level, and an RGB565 chain drops alpha a deeper level holds. LA88
+     * keeps the class alpha at every level, so that scan does not apply. */
     if (texture->format == RIX_TEXTURE_RGB565) {
         unsigned level;
 
@@ -782,15 +810,19 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     if ((inputs & RIX_COMBINE_ALPHA) != 0U && tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
         (tex->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE ?
-         tex->format != RIX_TEXTURE_RGB565 :
+         (tex->format != RIX_TEXTURE_RGB565 && tex->format != RIX_TEXTURE_LA88) :
          (loss & (RIX_COMBINE_ALPHA | RIX_COMBINE_SWIZZLE_ALPHA)) != 0U))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     return ZZ9K_MGL_FALLBACK_NONE;
 }
 
-/* A native texel needs no swizzle if its stored components already agree. */
+/* A native texel needs no swizzle if its stored components already agree.
+ * LA88 applies the class swizzle in the unpacker, so there is nothing to
+ * scan for. */
 static uint8_t texture_swizzle_check(const MiniGLRixTexture *tex)
 {
+    if (tex->format == RIX_TEXTURE_LA88)
+        return 0U;
     switch (tex->gl13_class) {
     case ZZ9K_MGL_TEXCLASS_LUMINANCE:
     case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
@@ -807,8 +839,12 @@ static uint8_t texture_swizzle_check(const MiniGLRixTexture *tex)
  * its alpha can still hold alpha, which RGB565 would drop. */
 static uint8_t texture_level_check(const MiniGLRixTexture *tex, uint8_t level)
 {
-    uint8_t check = tex->format == RIX_TEXTURE_RGB565 ?
-                    RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
+    uint8_t check;
+
+    if (tex->format == RIX_TEXTURE_LA88)
+        return 0U;
+    check = tex->format == RIX_TEXTURE_RGB565 ?
+            RIX_COMBINE_RGB : RIX_COMBINE_RGB | RIX_COMBINE_ALPHA;
 
     if (level != 0U && tex->format == RIX_TEXTURE_RGB565 &&
         tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
@@ -824,6 +860,11 @@ static uint8_t texture_input_loss(const MiniGLRixTexture *tex, const uint32_t *r
                                   size_t count, uint8_t check, uint8_t loss)
 {
     size_t i;
+
+    /* LA88 stores 8-bit L and the class alpha, and the unpacker replicates L
+     * into RGB. Nothing in the source is lost. */
+    if (tex->format == RIX_TEXTURE_LA88)
+        return loss & check;
 
     for (i = 0U; i < count && (loss & check) != check; ++i) {
         uint32_t pixel = rgba[i];
@@ -1149,6 +1190,30 @@ static MiniGLRixTexture *backend_alloc_texture(MiniGLRixBackend *backend, uint32
     return candidate;
 }
 
+/* LA88 stores the class alpha, not whatever alpha the source happened to
+ * hold: luminance is 1, intensity is L. Luminance-alpha already has its
+ * alpha in the source pixel. */
+static int backend_convert_texels(uint8_t *destination, const uint32_t *rgba,
+                                  uint32_t count, const MiniGLRixTexture *texture)
+{
+    if (texture->format == RIX_TEXTURE_LA88 &&
+        (texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE ||
+         texture->gl13_class == ZZ9K_MGL_TEXCLASS_INTENSITY)) {
+        uint32_t index;
+
+        for (index = 0U; index < count; ++index) {
+            uint32_t pixel = la88_stored_pixel(rgba[index], texture->gl13_class);
+
+            if (!rix_texture_convert_rgba8_le(destination + (size_t)index * 2U, 2U,
+                                               &pixel, 1U, RIX_TEXTURE_LA88))
+                return 0;
+        }
+        return 1;
+    }
+    return rix_texture_convert_rgba8_le(destination, (size_t)count * 2U, rgba,
+                                         count, texture->format);
+}
+
 static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
                                  uint32_t offset, const uint32_t *rgba, uint32_t texels)
 {
@@ -1167,8 +1232,7 @@ static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *te
             chunk = texels - written;
         destination = backend->platform.texture_memory +
             (size_t)(texture->first_page + page) * MINIGL_RIX_TEXTURE_PAGE_BYTES + page_offset;
-        if (!rix_texture_convert_rgba8_le(destination, (size_t)chunk * 2U,
-                                           rgba + written, chunk, texture->format))
+        if (!backend_convert_texels(destination, rgba + written, chunk, texture))
             return 0;
         if (backend->platform.cache_clean != NULL)
             backend->platform.cache_clean(backend->platform.context,
@@ -1356,16 +1420,20 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         texture->height_log2 = height_log2;
         texture->required_levels = texture_required_levels(width_log2, height_log2);
         texture->gl13_class = (uint8_t)((format >> MINIGL_RIX_TEXTURE_CLASS_SHIFT) & 7U);
-        texture->format = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U ?
-                          RIX_TEXTURE_RGB565 : RIX_TEXTURE_RGBA4444;
-        if (texture->format == RIX_TEXTURE_RGBA4444) {
-            size_t texel;
+        if (backend_texel_la_capable(backend) && texture_la_class(texture->gl13_class))
+            texture->format = RIX_TEXTURE_LA88;
+        else {
+            texture->format = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U ?
+                              RIX_TEXTURE_RGB565 : RIX_TEXTURE_RGBA4444;
+            if (texture->format == RIX_TEXTURE_RGBA4444) {
+                size_t texel;
 
-            for (texel = 0U; texel < (size_t)width * height; ++texel)
-                if ((rgba[texel] & 0xffU) != 0xffU)
-                    break;
-            if (texel == (size_t)width * height)
-                texture->format = RIX_TEXTURE_RGB565;
+                for (texel = 0U; texel < (size_t)width * height; ++texel)
+                    if ((rgba[texel] & 0xffU) != 0xffU)
+                        break;
+                if (texel == (size_t)width * height)
+                    texture->format = RIX_TEXTURE_RGB565;
+            }
         }
     } else {
         if (texture == NULL || level >= 16U ||

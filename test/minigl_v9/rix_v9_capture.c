@@ -1352,6 +1352,8 @@ static uint32_t scene_texture_cap(const char *name)
 {
     if (strcmp(name, "combine_ext") == 0)
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_COMBINE;
+    if (strcmp(name, "texel_la") == 0)
+        return RIX_DRV_TEXTURE_CAP_TEXEL_LA;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -2146,6 +2148,139 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     (void)minigl_raster_finish();
 }
 
+/* L, LA and I gradients that RGB565 cannot hold, stored as LA88 when the
+ * image reports TEXEL_LA. Nearest and linear, MODULATE and REPLACE, and one
+ * blended LA quad so the alpha byte is in the colour. */
+#define TEXEL_LA_L 1U
+#define TEXEL_LA_LA 2U
+#define TEXEL_LA_I 3U
+#define TEXEL_LA_SIZE 8U
+
+static void put_class_image(uint8_t **cursor, uint32_t name, uint32_t internal,
+                            uint32_t format, unsigned pixel, const uint8_t *texels,
+                            uint32_t source_bytes)
+{
+    uint8_t *q = *cursor;
+    uint32_t payload = 56U + source_bytes;
+
+    mw_put_be32(q, MW_TEXTURE_IMAGE_RAW);
+    mw_put_be32(q + 4, payload);
+    mw_put_be32(q + 8, name);
+    mw_put_be32(q + 12, 0U);
+    mw_put_be32(q + 16, internal);
+    mw_put_be32(q + 20, TEXEL_LA_SIZE);
+    mw_put_be32(q + 24, TEXEL_LA_SIZE);
+    mw_put_be32(q + 28, format);
+    mw_put_be32(q + 32, 0x1401U);
+    mw_put_be32(q + 36, 1U);
+    mw_put_be32(q + 40, 0U);
+    mw_put_be32(q + 44, 0U);
+    mw_put_be32(q + 48, 0U);
+    mw_put_be32(q + 52, 0U);
+    mw_put_be32(q + 56, 0U);
+    mw_put_be32(q + 60, source_bytes);
+    memcpy(q + 64, texels, source_bytes);
+    *cursor = q + 8U + payload;
+    (void)pixel;
+}
+
+static void put_screen_quad(uint8_t **cursor, float x0, float y0, float x1, float y1,
+                            float red, float green, float blue)
+{
+    uint8_t *q = *cursor;
+    uint32_t payload = 8U + 6U * 76U;
+
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, payload);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex(&q, x0, y0, 0.0f, red, green, blue, 1.0f, 0.0625f, 0.0625f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y0, 0.0f, red, green, blue, 1.0f, 0.9375f, 0.0625f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, red, green, blue, 1.0f, 0.9375f, 0.9375f, 0.0f, 0.0f);
+    put_vertex(&q, x0, y0, 0.0f, red, green, blue, 1.0f, 0.0625f, 0.0625f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, red, green, blue, 1.0f, 0.9375f, 0.9375f, 0.0f, 0.0f);
+    put_vertex(&q, x0, y1, 0.0f, red, green, blue, 1.0f, 0.0625f, 0.9375f, 0.0f, 0.0f);
+    *cursor = q;
+}
+
+static void submit_texel_la(mw_ctx *c)
+{
+    static uint8_t luma[TEXEL_LA_SIZE * TEXEL_LA_SIZE];
+    static uint8_t la[TEXEL_LA_SIZE * TEXEL_LA_SIZE * 2U];
+    static uint8_t intensity[TEXEL_LA_SIZE * TEXEL_LA_SIZE];
+    static uint8_t upload[8U * 1024U];
+    static uint8_t draw[32U * 1024U];
+    uint8_t *q;
+    unsigned x, y;
+
+    for (y = 0U; y < TEXEL_LA_SIZE; ++y) {
+        for (x = 0U; x < TEXEL_LA_SIZE; ++x) {
+            uint8_t l = (uint8_t)(1U + 2U * x);
+            luma[y * TEXEL_LA_SIZE + x] = l;
+            intensity[y * TEXEL_LA_SIZE + x] = l;
+            la[(y * TEXEL_LA_SIZE + x) * 2U] = l;
+            la[(y * TEXEL_LA_SIZE + x) * 2U + 1U] = (uint8_t)(16U + 4U * x);
+        }
+    }
+
+    q = packet_init(upload, 9U);
+    put_class_image(&q, TEXEL_LA_L, 0x1909U, 0x1909U, 1U, luma, sizeof(luma));
+    put_class_image(&q, TEXEL_LA_LA, 0x190aU, 0x190aU, 2U, la, sizeof(la));
+    /* GL_INTENSITY is an internal format only: the data arrives as GL_LUMINANCE. */
+    put_class_image(&q, TEXEL_LA_I, 0x8049U, 0x1909U, 1U, intensity, sizeof(intensity));
+    put_texture_filter(&q, TEXEL_LA_L, 0x2801U, 0x2600U);
+    put_texture_filter(&q, TEXEL_LA_L, 0x2800U, 0x2600U);
+    put_texture_filter(&q, TEXEL_LA_LA, 0x2801U, 0x2600U);
+    put_texture_filter(&q, TEXEL_LA_LA, 0x2800U, 0x2600U);
+    put_texture_filter(&q, TEXEL_LA_I, 0x2801U, 0x2600U);
+    put_texture_filter(&q, TEXEL_LA_I, 0x2800U, 0x2600U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 25U);
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.05f);
+    mw_put_bef(q + 16, 0.08f);
+    mw_put_bef(q + 20, 0.12f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+
+    put_texture_stage(&q, 0U, TEXEL_LA_L, 1U, 0x2100U);
+    put_screen_quad(&q, -0.90f, 0.05f, -0.62f, 0.55f, 1.0f, 0.75f, 0.50f);
+    put_texture_stage(&q, 0U, TEXEL_LA_LA, 1U, 0x1e01U);
+    put_screen_quad(&q, -0.54f, 0.05f, -0.26f, 0.55f, 1.0f, 1.0f, 1.0f);
+    put_texture_stage(&q, 0U, TEXEL_LA_I, 1U, 0x2100U);
+    put_screen_quad(&q, -0.18f, 0.05f, 0.10f, 0.55f, 1.0f, 0.75f, 0.50f);
+
+    put_texture_filter(&q, TEXEL_LA_L, 0x2801U, 0x2601U);
+    put_texture_filter(&q, TEXEL_LA_L, 0x2800U, 0x2601U);
+    put_texture_stage(&q, 0U, TEXEL_LA_L, 1U, 0x1e01U);
+    put_screen_quad(&q, 0.18f, 0.05f, 0.46f, 0.55f, 1.0f, 1.0f, 1.0f);
+    put_texture_filter(&q, TEXEL_LA_I, 0x2801U, 0x2601U);
+    put_texture_filter(&q, TEXEL_LA_I, 0x2800U, 0x2601U);
+    put_texture_stage(&q, 0U, TEXEL_LA_I, 1U, 0x1e01U);
+    put_screen_quad(&q, 0.54f, 0.05f, 0.82f, 0.55f, 1.0f, 1.0f, 1.0f);
+
+    put_state_u32(&q, MW_BLEND, 1U);
+    put_blend_factors(&q, 0x0302U, 0x0303U);
+    put_texture_filter(&q, TEXEL_LA_LA, 0x2801U, 0x2601U);
+    put_texture_filter(&q, TEXEL_LA_LA, 0x2800U, 0x2601U);
+    put_texture_stage(&q, 0U, TEXEL_LA_LA, 1U, 0x2100U);
+    put_screen_quad(&q, -0.12f, -0.55f, 0.12f, -0.35f, 1.0f, 0.85f, 0.40f);
+
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2157,6 +2292,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "lod_levels") == 0) submit_lod_levels(c);
     else if (strcmp(name, "mip_levels") == 0) submit_mip_levels(c);
     else if (strcmp(name, "combine_ext") == 0) submit_combine_ext(c);
+    else if (strcmp(name, "texel_la") == 0) submit_texel_la(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
     else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
@@ -2268,7 +2404,8 @@ static void capture_scene(const char *directory, const char *name)
     unsigned depth_relocations;
 
     capture_model_init(&model);
-    if (scene_draws_lod_quads(name) || scene_reports_combine(name)) {
+    if (scene_draws_lod_quads(name) || scene_reports_combine(name) ||
+        strcmp(name, "texel_la") == 0) {
         /* Five quads with their own sampler or environment state do not fit
          * the 248-word packet of the other scenes; a deeper FIFO takes them
          * in one. */
@@ -2340,6 +2477,26 @@ static void capture_scene(const char *directory, const char *name)
                    lod_quads[i].level);
             assert(words[i + 1U] == lod_quads[i].word);
         }
+    }
+    if (strcmp(name, "texel_la") == 0) {
+        uint32_t words[8];
+        unsigned count;
+        unsigned i;
+        unsigned la88 = 0U;
+
+        assert(minigl_raster_draws_hardware() == 6U);
+        assert(minigl_raster_draws_software() == 0U);
+        count = captured_register_words(&model, RIX_REG_TMU0_TEXTURE, words, 8U);
+        assert(count >= 1U && count <= 8U);
+        for (i = 0U; i < count; ++i) {
+            unsigned fmt = (words[i] >> 12) & 15U;
+
+            assert(fmt == RIX_TEXTURE_RGB565 || fmt == RIX_TEXTURE_LA88);
+            if (fmt == RIX_TEXTURE_LA88)
+                ++la88;
+            printf("  texture word %u = %08x\n", i, (unsigned)words[i]);
+        }
+        assert(la88 >= 1U);
     }
     if (strcmp(name, "mip_levels") == 0) {
         /* The plain quads are RasterIX draws in one submission, and no draw
@@ -2437,7 +2594,7 @@ int main(int argc, char **argv)
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
         "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
-        "mip_levels", "combine_ext"
+        "mip_levels", "combine_ext", "texel_la"
     };
     size_t index;
 

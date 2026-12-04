@@ -2978,6 +2978,7 @@ target_allocation_failed:
                         px = src_buf[(size_t)src_y * c->width + (size_t)src_x];
                     if (t->internal_rgb[level])
                         px |= 0xffU;
+                    px = mw_texmgr_apply_class(px, t->klass[level]);
                     t->pixels[level][r * w + col] = px;
                 }
             }
@@ -2999,6 +3000,7 @@ target_allocation_failed:
                         px = src_buf[(size_t)src_y * c->width + (size_t)src_x];
                     if (t->internal_rgb[level])
                         px |= 0xffU;
+                    px = mw_texmgr_apply_class(px, t->klass[level]);
                     t->pixels[level][(yoffset + r) * t->widths[level] +
                                       (xoffset + col)] = px;
                 }

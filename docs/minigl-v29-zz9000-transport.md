@@ -647,8 +647,12 @@ perspective-correct interpolation for the additional units.
 
 Classic environments keep the two-unit behaviour on the stored texel, so an
 `ALPHA` texture reads (1, 1, 1, A) there. `GL_COMBINE` reads it as
-(0, 0, 0, A). Luminance and luminance-alpha sources replicate red into RGB,
-and intensity sources replicate red into RGBA. ARB dot3 applies the RGB
+(0, 0, 0, A). The store takes the class of the internal format, not of the
+external one: luminance and luminance-alpha textures replicate the red of
+the converted texel into RGB (luminance reads alpha 1), and intensity
+textures replicate it into RGBA, so `GL_INTENSITY` data sent as
+`GL_LUMINANCE` or `GL_RGBA` reads (I, I, I, I) in the classic environments
+too. ARB dot3 applies the RGB
 scale to the dot product; `DOT3_RGBA` also writes that value to alpha. EXT
 dot3 ignores both the RGB and alpha scales. Cube lookups use
 the face table of GL 1.3 with clamp-to-edge inside a face (`WRAP_R` is
