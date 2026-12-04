@@ -3409,6 +3409,7 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
     if (!backend_record_draw(backend))
         return 0;
     backend->reject_stage = MINIGL_RIX_REJECT_NONE;
+    backend->draw_submitted = 0U;
     backend->collecting = 1U;
     return 1;
 }
@@ -3495,9 +3496,9 @@ static void backend_scale_texcoords(RixVertex *v, unsigned count, float extent)
  * coordinates the legacy whole-tile adjustment of setup would leave beyond
  * BACKEND_TEXCOORD_TILED_LIMIT: subtract the whole repeats of its centre
  * (the sampling does not change), which leaves half its span, and scale s, t
- * and q together by a power of two so the planes stay below 4.  Returns 0 when
- * the half span is beyond what the TMU holds; the draw then stays on the CPU.
- * Every other triangle keeps the legacy adjustment. */
+ * and q together by a power of two so the planes stay below 4.  Returns 0,
+ * with the vertices unchanged, when the half span is beyond what the TMU
+ * holds.  Every other triangle keeps the legacy adjustment. */
 static int backend_tile_texcoords(uint16_t wrap_s, uint16_t wrap_t, RixVertex *v,
                                   unsigned count)
 {
@@ -3547,9 +3548,13 @@ static int backend_tile_texcoords(uint16_t wrap_s, uint16_t wrap_t, RixVertex *v
  * repeat draws of backend_tile_texcoords.  Returns 0 when a
  * mirrored or border axis has a vertex ratio beyond BACKEND_TEXCOORD_LIMIT
  * (or not a finite one), which the TMU would not sample as the CPU does, and
- * when a repeating triangle spans more repeats than the TMU holds. */
+ * when a repeating triangle spans more repeats than the TMU holds while
+ * `may_reject` is set.  Once a continuing flush has submitted part of the
+ * draw, a CPU redraw would draw that part twice, so such a triangle then
+ * keeps what the draw did before backend_tile_texcoords existed: the legacy
+ * adjustment, or the scaling of a GL_COMBINE draw. */
 static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combine,
-                                     RixVertex *v, unsigned count)
+                                     int may_reject, RixVertex *v, unsigned count)
 {
     int extended_s = wrap_extended(wrap_s), extended_t = wrap_extended(wrap_t);
     float extent = 4.0f;
@@ -3557,7 +3562,7 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
     unsigned i;
 
     if (!combine && !extended_s && !extended_t)
-        return backend_tile_texcoords(wrap_s, wrap_t, v, count);
+        return backend_tile_texcoords(wrap_s, wrap_t, v, count) || !may_reject;
     for (i = 0U; i < count; ++i) {
         float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
 
@@ -3570,8 +3575,11 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
     }
     if (extent == 4.0f || !isfinite(extent))
         return 1;
-    if (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT)
-        return backend_tile_texcoords(wrap_s, wrap_t, v, count);
+    if (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT &&
+        backend_tile_texcoords(wrap_s, wrap_t, v, count))
+        return 1;
+    if (may_reject && !projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT)
+        return 0;
     backend_scale_texcoords(v, count, extent);
     return 1;
 }
@@ -3626,7 +3634,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
         if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
-                                       op->state.rix_combine_inputs != 0U, vertices, 3U)) {
+                                       op->state.rix_combine_inputs != 0U,
+                                       !backend->draw_submitted, vertices, 3U)) {
             backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
             return 0;
         }
@@ -3645,7 +3654,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         texture1_vertices[2].t = c->t1;
         texture1_vertices[2].q = c->q1;
         if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
-                                       texture1_vertices, 3U)) {
+                                       !backend->draw_submitted, texture1_vertices, 3U)) {
             backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
             return 0;
         }
@@ -3718,6 +3727,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                 return 0;
             }
             op = &backend->ops[backend->op_count - 1U];
+            backend->draw_submitted = 1U;
             triangle_words = passes * (RIX_TRIANGLE_WORDS + 1U);
             if (op->two_pass && !op->batched)
                 triangle_words += backend_two_pass_state_words(backend, op, 0U, 0) +
@@ -3834,7 +3844,7 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     constant.t = vertex->t;
     constant.q = vertex->q;
     if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t, op->state.rix_combine_inputs != 0U,
-                                   &constant, 1U) ||
+                                   1, &constant, 1U) ||
         !rix_setup_constants(&attrs, &constant))
         return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
 #ifndef MINIGL_RIX_POINT_PAIR_ONLY

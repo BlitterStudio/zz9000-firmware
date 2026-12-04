@@ -270,7 +270,12 @@ one row and one column of pixels. When the whole-tile subtraction of setup
 would leave a coordinate above 6 in magnitude, the firmware subtracts the
 whole repeats of the triangle's centre instead and scales S, T and Q together
 by a power of two. A triangle that still reaches more than 27 repeats from its
-centre (15 when w differs between its vertices) draws on the CPU.
+centre (15 when w differs between its vertices) sends its draw to the CPU. A
+draw too large for one command buffer is submitted in parts while it is
+recorded, and the CPU cannot redraw only the rest of it. When such a triangle
+comes after the first part has gone to RasterIX, it is drawn there with the
+whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q scaled by a
+power of two), and its texture can jump where the planes wrap.
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
