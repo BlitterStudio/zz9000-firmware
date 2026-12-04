@@ -27,12 +27,13 @@ that live only in the tree.
 | `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `75aa633d` |
 | `RasterIX/RasterIX_EF.v` | `262c31ce` | `4132273f` |
 | `RasterIX/Rasterizer.v` | `e4b674ec` | `2c2c667e` |
-| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `25aa959a` |
+| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `9aaf108b` |
 | `RasterIX/RegisterBank.v` | `80adf2e8` | `abb13ab7` |
 | `RasterIX/StencilClearMerge.v` | `none` | `0a1b37f8` |
 | `RasterIX/StencilOp.v` | `8ca44eb2` | `765f50b0` |
 | `RasterIX/StreamConcatFifo.v` | `6cd71f10` | `0bc60fd6` |
 | `RasterIX/TexEnv.v` | `20ee2a24` | `79f05a40` |
+| `RasterIX/TexelColorUnpack.v` | `97dae33c` | `5dab53d1` |
 | `RasterIX/TextureCacheDirectMapped.v` | `c94cf214` | `7f6015ef` |
 | `RasterIX/TextureCacheDirectMappedContext.v` | `9c4e7a01` | `99b082bd` |
 | `RasterIX/TextureCacheDirectMappedController.v` | `084acf24` | `3d855ffb` |
@@ -709,3 +710,88 @@ reordering, seeds 1-4).
   The RasterIX instance goes from 12,125 to 12,294 LUTs and from 13,009 to 13,438 registers (C28); DSPs stay at
   64. In both builds the overall slack is set by the 150 MHz pixel clock, and the worst `clk_fpga_0` path lies in
   the rasterizer (edge-function and position registers), which this patch does not touch.
+
+## LA88 texel format
+
+- Files: `RasterIX/TexelColorUnpack.v`. The format constant is in
+  `RegisterAndDescriptorDefines.vh`, which belongs to patch 0016.
+- Patch: `patches/0019-texel-la88.patch` (the whole diff of `TexelColorUnpack.v`).
+- Change: pixel format 3 unpacks a 16-bit texel as alpha in bits 7:0 and
+  luminance in bits 15:8, and replicates luminance into R, G and B. That is
+  the byte order `rix_texture.c` writes (little-endian, alpha in the first
+  byte) and the order `GetTexel` returns (bit 0 is the first memory byte).
+  Formats 0, 1 and 2 are unchanged. A format other than 0, 1, 2 or 3 still
+  unpacks as RGBA4444.
+- Default behaviour: the wrapper reports bit 4 (`TEXEL_LA`) of CSR `0x58`.
+  Firmware sends format 3 only when that bit is set, and only for luminance,
+  luminance-alpha and intensity. An image without the bit never sends format
+  3, so formats 0-2 unpack as they did before this patch. Bit 3 of the
+  capability word is not set here.
+- Cost: LA88 is still 16 bits, so storage, the page table and the DDR fetch
+  width do not change. A native 32-bit texel and a packed 8-bit luminance
+  texel do not fit this path. The numbers below are from the current RTL and
+  the firmware constants, not from a synthesis run.
+
+  A texel address in `TextureSampler` is a 17-bit index of 16-bit words
+  (`ADDR_WIDTH = 17`, "texture word addresses"). `TextureReader` turns that
+  into a byte address by appending one zero (`{addr, 1'b0}`,
+  `BYTE_ADDR_WIDTH = TEX_ADDR_WIDTH + 1` = 18). 2^18 is 262144 bytes, which
+  is `MINIGL_RIX_TEXTURE_VIRTUAL_BYTES` (256 x 256 x 2 x 2): a 256x256 level
+  0 is 131072 bytes, and the mip tail uses the other half. The page is 2048
+  bytes, so the table has 2^(18-11) = 128 entries. Firmware strides are the
+  same 2 bytes (`byte_offset = offset * 2`, and `texture_page_count`
+  multiplies the texel end by 2).
+
+  The wrapper cache is 8192 bytes with a 32-byte line (`CACHE_LINE_SIZE` is
+  the module default; `TEXTURE_CACHE_SIZE(8192)` and `DATA_WIDTH(64)` are the
+  wrapper). A line holds 16 texels. A miss is one INCR of
+  `(32 / 8) - 1` = 3, so 4 beats of 8 bytes, 32 bytes. A bilinear sample is
+  four texel addresses. The reader loads at most two per command and issues
+  another command when more than two are missing. Each miss fetches one
+  32-byte line. The four texels are 8 bytes of payload. They sit on two rows,
+  so a cold quad that stays inside a line on each row moves 64 bytes, and one
+  that crosses a line on both rows moves 128 bytes.
+
+  `TEXEL_WIDTH` 32 doubles the payload (16 bytes for the same four texels)
+  and halves the texels in a 32-byte line (8 instead of 16), so the 8192-byte
+  cache holds 2048 texels instead of 4096 and the 128-byte quad is the common
+  case rather than the line-crossing case. The line fetch stays 32 bytes.
+  What doubles in the datapath is the texel port (`m_tc_texel` is
+  `2 * TEXEL_WIDTH`), the four reader lanes, the `2 * TEXEL_WIDTH` skid and
+  FIFO, the unpack input, and the texels selected out of `TextureBuffer`
+  (its memory width stays 64, so a word holds 2 texels instead of 4). The
+  cache RAM is sized in bytes (8192, stored twice, once per read slot), so
+  it grows only if it is enlarged to hold the same number of texels.
+  `TextureBuffer`'s address space is `$clog2(256*256)+1` = 17 bits, 128 KiB,
+  which is the 16-bit 256x256 image; a 32-bit 256x256 image is 256 KiB and
+  does not fit. The byte address would also need a 2-bit shift, so
+  `BYTE_ADDR_WIDTH` becomes 19 and the virtual space becomes 524288 bytes.
+  The current 18-bit byte address holds only 65536 of those texels, which is
+  exactly one 256x256 level and no mip tail. The hardcoded `{addr, 1'b0}`
+  does not become that shift by itself.
+
+  A packed 8-bit luminance texel in the existing 16-bit slot saves nothing:
+  the stride, the line and the page table are all 16-bit words. A real
+  `TEXEL_WIDTH` of 8 would halve storage (a 256x256 level 0 is 65536 bytes)
+  and put 32 texels in a 32-byte line, so the same cache holds 8192 texels
+  and a row crosses a line half as often. The fetch unit would still be 32
+  bytes. That width does not match the sampler, which counts 16-bit words,
+  or the reader, which appends one zero, or the firmware stride of 2. LA88
+  keeps the 16-bit word, the 16 texels per line and the 256 KiB virtual
+  space, and holds L and A at 8 bits.
+- Verification: `test/rasterix/run_texel_unpack_sim.sh` checks all four
+  formats, including that a format other than 0-3 still unpacks as RGBA4444.
+  The `texel_la` capture replay compares the CPU frame with the xsim frame.
+- Measured cost, 2026-12-04 stencil builds against the TexEnv tree (the
+  previous section), same strategies (Vivado 2018.3):
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 TexEnv tree | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
+  | C28 with LA88 | 33,803 | 46,059 | 12,866 (96.74%) | 83 | 79 | 0.138 ns | 0.138 ns |
+  | E7M TexEnv tree | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
+  | E7M with LA88 | 33,847 | 46,060 | 12,842 (96.56%) | 83 | 79 | 0.580 ns | 0.194 ns |
+
+  The RasterIX instance grows by 38 to 40 LUTs (C28 12,294 to 12,334). Both
+  images pass the timing gate; the slack and slice differences are placement
+  noise of this size.

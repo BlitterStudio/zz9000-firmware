@@ -244,6 +244,20 @@ static void mw_tex_raw_row(uint32_t *dst, const uint8_t *src, uint32_t width,
         dst[x] = mw_tex_raw_pixel(src + (size_t)x * pixel, format, type, swap);
 }
 
+/* Converted rows already agree with their class when the external format is
+ * the class's own; every other combination is converted by the class. */
+static void mw_tex_apply_class_row(uint32_t *dst, uint32_t width, uint32_t format, uint8_t klass)
+{
+    uint32_t x;
+
+    if (klass == ZZ9K_MGL_TEXCLASS_LUMINANCE ? format == 0x1909U :
+        klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA ? format == 0x190aU :
+        klass != ZZ9K_MGL_TEXCLASS_INTENSITY)
+        return;
+    for (x = 0; x < width; ++x)
+        dst[x] = mw_texmgr_apply_class(dst[x], klass);
+}
+
 #if MW_TEXMGR_CARD_POOL
 #define MW_TEXMGR_ARENA_ALIGN 8U
 #define MW_TEXMGR_ARENA_NONE UINT32_MAX
@@ -647,6 +661,28 @@ uint8_t mw_texmgr_internal_class(uint32_t f)
     return ZZ9K_MGL_TEXCLASS_RGBA;
 }
 
+/* The store holds the texel as the internal format keeps it: LUMINANCE takes
+ * L from the red of the converted texel, drops green and blue, and reads
+ * alpha 1; LUMINANCE_ALPHA keeps alpha; INTENSITY reads alpha = I. RGBA data
+ * for those internal formats therefore keeps only red (and alpha for
+ * LUMINANCE_ALPHA). The classes the rasterizer's extended path applies again
+ * (ext_apply_class) are already true of the result. */
+uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
+{
+    uint32_t luminance = texel >> 24;
+
+    switch (klass) {
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+        return luminance * 0x01010100U | 0xffU;
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        return luminance * 0x01010100U | (texel & 0xffU);
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        return luminance * 0x01010101U;
+    default:
+        return texel;
+    }
+}
+
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format)
 {
     return mw_texmgr_internal_class(internal_format) == ZZ9K_MGL_TEXCLASS_RGB ? 1U : 0U;
@@ -988,9 +1024,12 @@ static int mw_texmgr_image_raw_impl(mw_texture_manager *tm, const uint8_t *paylo
         row = ((source_width * pixel + alignment - 1) / alignment) * alignment;
         src = payload + 56 + (size_t)skip_rows * row + (size_t)skip_pixels * pixel;
 
-        for (y = 0; y < height; ++y)
-            mw_tex_raw_row(dst + (size_t)y * width, src + (size_t)y * row, width,
-                           pixel, format, type, swap);
+        for (y = 0; y < height; ++y) {
+            uint32_t *row_dst = dst + (size_t)y * width;
+
+            mw_tex_raw_row(row_dst, src + (size_t)y * row, width, pixel, format, type, swap);
+            mw_tex_apply_class_row(row_dst, width, format, t->klass[level]);
+        }
     }
 
     if (mw_texmgr_generates(t, level))
@@ -1103,9 +1142,12 @@ static int mw_texmgr_sub_raw_impl(mw_texture_manager *tm, const uint8_t *payload
         row = ((source_width * pixel + alignment - 1) / alignment) * alignment;
         src = payload + 60 + (size_t)skip_rows * row + (size_t)skip_pixels * pixel;
 
-        for (y = 0; y < height; ++y)
-            mw_tex_raw_row(dst + (size_t)(yoffset + y) * t->widths[level] + xoffset,
-                           src + (size_t)y * row, width, pixel, format, type, swap);
+        for (y = 0; y < height; ++y) {
+            uint32_t *row_dst = dst + (size_t)(yoffset + y) * t->widths[level] + xoffset;
+
+            mw_tex_raw_row(row_dst, src + (size_t)y * row, width, pixel, format, type, swap);
+            mw_tex_apply_class_row(row_dst, width, format, t->klass[level]);
+        }
     }
     if (!mw_texmgr_generates(t, level))
         return 1;

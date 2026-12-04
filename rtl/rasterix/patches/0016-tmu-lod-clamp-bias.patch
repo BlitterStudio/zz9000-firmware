@@ -224,7 +224,7 @@ index 1762a567..5c449df9 100644
  
                  .m_tr_valid(m_tr1_valid),
 diff --git a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
-index 43d99e63..25aa959a 100644
+index 43d99e63..9aaf108b 100644
 --- a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 +++ b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 @@ -70,7 +70,13 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
@@ -259,7 +259,7 @@ index 43d99e63..25aa959a 100644
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS = 0;
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE = 4;
  localparam RENDER_CONFIG_TMU_TEXTURE_HEIGHT_POS = RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS + RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE;
-@@ -302,11 +311,64 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
+@@ -302,10 +311,66 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
  localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE = 1;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS = RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS + RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE = 4;
@@ -275,7 +275,10 @@ index 43d99e63..25aa959a 100644
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA4444 = 0;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA5551 = 1;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGB565 = 2;
- 
++// ZZ9000: LA88, luminance in the high byte and alpha in the low byte.
++// Unpack is {L, L, L, A}. Value 3; 0-2 keep the formats above.
++localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_LA88 = 3;
++
 +// OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
 +// OP_RENDER_CONFIG_TMU1_TEXTURE_LOD
 +//  +---------------------------------------------------------------------------------------------------------+
@@ -320,10 +323,9 @@ index 43d99e63..25aa959a 100644
 +localparam COMBINE3_MODULATE_ADD = 1;
 +localparam COMBINE3_MODULATE_SIGNED_ADD = 2;
 +localparam COMBINE3_MODULATE_SUBTRACT = 3;
-+
+ 
  // OP_RENDER_CONFIG_Y_OFFSET
  //  +-----------------------------------------+
- //  | 5'hx reserved | 11'h y | 16'hx reserved |
 diff --git a/rtl/rasterix/RasterIX/RegisterBank.v b/rtl/rasterix/RasterIX/RegisterBank.v
 index 80adf2e8..abb13ab7 100644
 --- a/rtl/rasterix/RasterIX/RegisterBank.v

@@ -116,6 +116,7 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
 /* Internal format properties: GL_RGB-like formats have no alpha channel. */
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
 uint8_t mw_texmgr_internal_class(uint32_t internal_format);
+uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
 
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,

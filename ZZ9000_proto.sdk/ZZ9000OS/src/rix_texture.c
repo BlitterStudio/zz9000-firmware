@@ -22,6 +22,11 @@ static uint16_t rix_texture_pixel(uint32_t rgba, enum RixTextureFormat format)
         return (uint16_t)(((uint16_t)(r >> 3) << 11) |
                           ((uint16_t)(g >> 3) << 6) |
                           ((uint16_t)(b >> 3) << 1) | (uint16_t)(a >> 7));
+    case RIX_TEXTURE_LA88:
+        /* Alpha in the low byte, luminance (red) in the high byte. The
+         * unpacker replicates that byte into RGB. Callers that store a
+         * luminance or intensity class put the class alpha in `a` first. */
+        return (uint16_t)(((uint16_t)r << 8) | a);
     default:
         return 0U;
     }
@@ -33,7 +38,7 @@ int rix_texture_convert_rgba8_le(uint8_t *destination, size_t destination_size,
 {
     size_t i;
     if (destination == NULL || rgba == NULL || texel_count > destination_size / 2U ||
-        format > RIX_TEXTURE_RGB565) {
+        format > RIX_TEXTURE_LA88) {
         return 0;
     }
     for (i = 0U; i < texel_count; ++i) {
