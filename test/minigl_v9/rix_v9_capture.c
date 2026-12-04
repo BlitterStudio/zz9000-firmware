@@ -1322,9 +1322,25 @@ static const struct lod_quad lod_quads[LOD_QUADS] = {
     { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 1.8f, 3.1f, 0U, 6U, 5U, 0x8001df60U }
 };
 
+/* The plain case of the same scene: mipmapped quads whose footprint grows from
+ * 2.1 to 30 level 0 texels per pixel, with no LOD control of any kind, so the
+ * unit runs without register 19. */
+static const struct lod_quad mip_quads[LOD_QUADS] = {
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 0.0f, 1.1f, 0U, 6U, 1U, 0U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 0.0f, 2.1f, 0U, 6U, 2U, 0U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 0.0f, 2.9f, 0U, 6U, 3U, 0U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 0.0f, 3.9f, 0U, 6U, 4U, 0U },
+    { LOD_MIPMAP_FILTER, 0U, -1000.0f, 1000.0f, 0.0f, 4.9f, 0U, 6U, 5U, 0U }
+};
+
 static int scene_reports_lod(const char *name)
 {
     return strcmp(name, "lod_levels") == 0;
+}
+
+static int scene_draws_lod_quads(const char *name)
+{
+    return scene_reports_lod(name) || strcmp(name, "mip_levels") == 0;
 }
 
 /* The CSR TEXTURE word a scene runs under: only the scenes that need a
@@ -1441,7 +1457,7 @@ static void put_lod_quad(uint8_t **cursor, const struct lod_quad *quad, unsigned
     *cursor = q;
 }
 
-static void submit_lod_levels(mw_ctx *c)
+static void submit_lod_quads(mw_ctx *c, const struct lod_quad *lod_quads)
 {
     static uint8_t upload[32 * 1024];
     static uint8_t draw[16 * 1024];
@@ -1483,6 +1499,16 @@ static void submit_lod_levels(mw_ctx *c)
     packet_finish(draw, q);
     assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
     (void)minigl_raster_finish();
+}
+
+static void submit_lod_levels(mw_ctx *c)
+{
+    submit_lod_quads(c, lod_quads);
+}
+
+static void submit_mip_levels(mw_ctx *c)
+{
+    submit_lod_quads(c, mip_quads);
 }
 
 /* The values of every register `reg` write in the captured stream, walked
@@ -1527,7 +1553,7 @@ static unsigned captured_register_words(const struct capture_model *model, uint3
 }
 
 /* The CPU frame shows every quad in its level's colour. */
-static void check_lod_reference(void)
+static void check_lod_reference(const struct lod_quad *lod_quads)
 {
     const uint32_t *color = minigl_raster_color_buffer();
     unsigned i, point;
@@ -1779,6 +1805,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "wrap_mirror") == 0) submit_wrap_mirror(c);
     else if (strcmp(name, "wrap_border") == 0) submit_wrap_border(c);
     else if (strcmp(name, "lod_levels") == 0) submit_lod_levels(c);
+    else if (strcmp(name, "mip_levels") == 0) submit_mip_levels(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else assert(!"unknown scene");
 }
@@ -1888,7 +1915,7 @@ static void capture_scene(const char *directory, const char *name)
     unsigned depth_relocations;
 
     capture_model_init(&model);
-    if (scene_reports_lod(name)) {
+    if (scene_draws_lod_quads(name)) {
         /* Five quads of a 64x64 mipmapped texture do not fit the 248-word
          * packet of the other scenes; a deeper FIFO takes them in one. */
         model.packet_limit = CAPTURE_PACKET_WORDS_MAX + 2U;
@@ -1955,6 +1982,20 @@ static void capture_scene(const char *directory, const char *name)
             assert(words[i + 1U] == lod_quads[i].word);
         }
     }
+    if (strcmp(name, "mip_levels") == 0) {
+        /* The plain quads are RasterIX draws in one submission, and no draw
+         * enables the LOD register. */
+        uint32_t words[LOD_QUADS + 1U];
+        unsigned count, i;
+
+        assert(model.submitted_count == 1U);
+        assert(minigl_raster_draws_hardware() == LOD_QUADS);
+        assert(minigl_raster_draws_software() == 0U);
+        count = captured_register_words(&model, RIX_REG_TMU0_TEXTURE_LOD, words,
+                                        LOD_QUADS + 1U);
+        for (i = 0U; i < count; ++i)
+            assert(words[i] == 0U);
+    }
 
     printf("captured scene=%s submissions=%u command_bytes=%zu targets=%u/%u\n",
            name, model.submitted_count, model.submitted_bytes,
@@ -1990,16 +2031,31 @@ static void reference_scene(const char *directory, const char *name)
     assert(snprintf(path, sizeof(path), "%s/cpu.ppm", directory) > 0);
     write_ppm(path);
     if (scene_reports_lod(name))
-        check_lod_reference();
+        check_lod_reference(lod_quads);
+    else if (strcmp(name, "mip_levels") == 0)
+        check_lod_reference(mip_quads);
 
     mw_host_destroy(c);
+}
+
+/* No scene names after the directory selects every scene. */
+static int scene_selected(int argc, char **argv, const char *name)
+{
+    int i;
+
+    if (argc == 2)
+        return 1;
+    for (i = 2; i < argc; ++i)
+        if (strcmp(argv[i], name) == 0)
+            return 1;
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured",
-        "wrap_mirror", "wrap_border", "glquake_like", "lod_levels"
+        "wrap_mirror", "wrap_border", "glquake_like", "lod_levels", "mip_levels"
     };
     size_t index;
 
@@ -2007,8 +2063,8 @@ int main(int argc, char **argv)
         compose_glquake(argv[2]);
         return 0;
     }
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <output-directory>\n"
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <output-directory> [scene...]\n"
                         "       %s --compose <glquake_like-directory>\n",
                 argv[0], argv[0]);
         return 2;
@@ -2018,6 +2074,9 @@ int main(int argc, char **argv)
 
     for (index = 0U; index < sizeof(scenes) / sizeof(scenes[0]); ++index) {
         char scene_dir[1024];
+
+        if (!scene_selected(argc, argv, scenes[index]))
+            continue;
         assert(snprintf(scene_dir, sizeof(scene_dir), "%s/%s", argv[1], scenes[index]) > 0);
         (void)mkdir(scene_dir, 0777);
 

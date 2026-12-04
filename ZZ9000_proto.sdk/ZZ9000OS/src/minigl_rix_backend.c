@@ -3448,25 +3448,116 @@ static int backend_direct_put(MiniGLRixBackend *backend, const RixTriangle *sour
  * border tap would wrap back into the image.  Half the range is allowed. */
 #define BACKEND_TEXCOORD_LIMIT 32768.0f
 
+/* Two ranges of the TMU's interpolation limit how far a triangle's texture
+ * coordinates may reach (rtl/rasterix/RasterIX: AttributeInterpolationX and
+ * ExponentNormalizer in AttributePerspectiveCorrectionX).  The planes hold s,
+ * t and q times w / |w| in S3.28 accumulators that wrap at +-8.  The perspective
+ * unit then shifts s and q left by the k that normalises q and keeps s * 2^k
+ * below 128, so s / q wraps at 128 / (q * 2^k): 16 to 32 repeats, and 27.7 when
+ * w is the same at the three vertices (q * 2^k is then 4.62 everywhere).  A wrap
+ * makes the texture jump by twice that many repeats, a fraction of one out of
+ * phase.  RasterIX takes the mip level from the step to the pixel's diagonal
+ * neighbour, so the pixel before a wrap reads the jump as a step of dozens of
+ * texels and selects a far coarser level, on a whole row and a whole column of
+ * a quad.  Legacy setup subtracts whole tiles from coordinates beyond +-4 but
+ * keeps magnitudes up to the span of the triangle: 26 repeats at unit w leave
+ * about -15 in the planes, which wraps the accumulators. */
+
+/* Beyond this magnitude after the legacy adjustment the plain repeat draws
+ * below are shifted to their centre and scaled; up to it the adjustment is
+ * exact and stays in use. */
+#define BACKEND_TEXCOORD_TILED_LIMIT 6.0f
+
+/* The largest s / t magnitude a triangle may keep once it is centred.  The
+ * wrap of s / q is 27.7 for equal w, 16 otherwise, less a pixel step of the
+ * neighbour that the mip level reads. */
+#define BACKEND_TEXCOORD_REPEAT_FLAT 27.0f
+#define BACKEND_TEXCOORD_REPEAT 15.0f
+
+/* Scale the texture coordinates and q of every vertex by a power of two that
+ * brings `extent`, their largest magnitude, to [2, 4). */
+static void backend_scale_texcoords(RixVertex *v, unsigned count, float extent)
+{
+    float scale;
+    int exp;
+    unsigned i;
+
+    (void)frexpf(extent, &exp);
+    scale = ldexpf(1.0f, 2 - exp);
+    for (i = 0U; i < count; ++i) {
+        v[i].s *= scale;
+        v[i].t *= scale;
+        v[i].q *= scale;
+    }
+}
+
+/* A triangle of a draw that repeats on both axes with unit q, whose
+ * coordinates the legacy whole-tile adjustment of setup would leave beyond
+ * BACKEND_TEXCOORD_TILED_LIMIT: subtract the whole repeats of its centre
+ * (the sampling does not change), which leaves half its span, and scale s, t
+ * and q together by a power of two so the planes stay below 4.  Returns 0 when
+ * the half span is beyond what the TMU holds; the draw then stays on the CPU.
+ * Every other triangle keeps the legacy adjustment. */
+static int backend_tile_texcoords(uint16_t wrap_s, uint16_t wrap_t, RixVertex *v,
+                                  unsigned count)
+{
+    float min_s, max_s, min_t, max_t, shift_s, shift_t, extent = 0.0f;
+    unsigned i;
+
+    if (count != 3U || wrap_s != GL_REPEAT || wrap_t != GL_REPEAT ||
+        !rix_setup_texture_exceeds(v, count, BACKEND_TEXCOORD_TILED_LIMIT))
+        return 1;
+    min_s = max_s = v[0].s;
+    min_t = max_t = v[0].t;
+    for (i = 0U; i < count; ++i) {
+        if (v[i].q != 1.0f || !isfinite(v[i].s) || !isfinite(v[i].t))
+            return 1;
+        if (v[i].s < min_s) min_s = v[i].s;
+        if (v[i].s > max_s) max_s = v[i].s;
+        if (v[i].t < min_t) min_t = v[i].t;
+        if (v[i].t > max_t) max_t = v[i].t;
+    }
+    shift_s = roundf(0.5f * (min_s + max_s));
+    shift_t = roundf(0.5f * (min_t + max_t));
+    for (i = 0U; i < count; ++i) {
+        float s = fabsf(v[i].s - shift_s), t = fabsf(v[i].t - shift_t);
+
+        if (s > extent) extent = s;
+        if (t > extent) extent = t;
+    }
+    if (!(extent <= (v[0].w == v[1].w && v[1].w == v[2].w ? BACKEND_TEXCOORD_REPEAT_FLAT :
+                                                           BACKEND_TEXCOORD_REPEAT)))
+        return 0;
+    for (i = 0U; i < count; ++i) {
+        v[i].s -= shift_s;
+        v[i].t -= shift_t;
+    }
+    if (extent > 4.0f)
+        backend_scale_texcoords(v, count, extent);
+    return 1;
+}
+
 /* Legacy setup subtracts whole tiles for large coordinates. That only
  * preserves sampling on a repeating axis with unit Q: on a mirrored axis an
  * odd number of tiles flips the parity, and a border or clamped axis has no
  * tile to subtract.  Scale homogeneous S,T,Q together to keep the ratios
  * while avoiding that adjustment.  GL_COMBINE draws and draws with a
  * mirrored or border wrap need it; the classic repeat and clamp draws of an
- * image without those wraps keep the legacy adjustment.  Returns 0 when a
+ * image without those wraps keep the legacy adjustment, except the plain
+ * repeat draws of backend_tile_texcoords.  Returns 0 when a
  * mirrored or border axis has a vertex ratio beyond BACKEND_TEXCOORD_LIMIT
- * (or not a finite one), which the TMU would not sample as the CPU does. */
+ * (or not a finite one), which the TMU would not sample as the CPU does, and
+ * when a repeating triangle spans more repeats than the TMU holds. */
 static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combine,
                                      RixVertex *v, unsigned count)
 {
     int extended_s = wrap_extended(wrap_s), extended_t = wrap_extended(wrap_t);
-    float extent = 4.0f, scale;
-    int exp, projective = 0;
+    float extent = 4.0f;
+    int projective = 0;
     unsigned i;
 
     if (!combine && !extended_s && !extended_t)
-        return 1;
+        return backend_tile_texcoords(wrap_s, wrap_t, v, count);
     for (i = 0U; i < count; ++i) {
         float s = fabsf(v[i].s), t = fabsf(v[i].t), q = fabsf(v[i].q);
 
@@ -3477,16 +3568,11 @@ static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combi
         if (t > extent) extent = t;
         projective |= v[i].q != 1.0f;
     }
-    if (extent == 4.0f || !isfinite(extent) ||
-        (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT))
+    if (extent == 4.0f || !isfinite(extent))
         return 1;
-    (void)frexpf(extent, &exp);
-    scale = ldexpf(1.0f, 2 - exp);
-    for (i = 0U; i < count; ++i) {
-        v[i].s *= scale;
-        v[i].t *= scale;
-        v[i].q *= scale;
-    }
+    if (!projective && wrap_s == GL_REPEAT && wrap_t == GL_REPEAT)
+        return backend_tile_texcoords(wrap_s, wrap_t, v, count);
+    backend_scale_texcoords(v, count, extent);
     return 1;
 }
 
