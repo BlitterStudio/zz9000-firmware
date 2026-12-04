@@ -253,8 +253,14 @@ environments and rounds once. RasterIX stores the first pass as RGB565 before
 the second pass adds to it, so the two frames are not bit-exact. In the xsim
 replay of the `secondary_light` scene (see `test/rix_xsim/README.md`) every
 channel is within one RGB565 step of the CPU frame. On a card, a lit quad
-pair with depth writes differed from the CPU frame by one step in 167 of 256
-sampled pixels and by two steps in the blue channel of one pixel.
+pair with `LEQUAL` and depth writes differed from the CPU frame by one step in
+167 of 256 sampled pixels and by two steps in the blue channel of one pixel.
+Both quads have the same w at every vertex. RasterIX interpolates vertex
+colours linearly in screen space: the perspective correction of colours in
+upstream `AttributeInterpolator.v` is left out, for the primary colour of
+every draw and so for the secondary colour too. The CPU rasterizer corrects
+both for perspective, so on a triangle whose w varies strongly a highlight
+can differ by far more than one step.
 
 The draw stays on the CPU when blending, the alpha test or the stencil test
 is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
