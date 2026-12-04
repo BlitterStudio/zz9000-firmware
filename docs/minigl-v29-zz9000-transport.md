@@ -459,6 +459,11 @@ The ZZ9000 transport implements the 7 standard bridge operations matching Amiber
 | `5` | `BRIDGE_REQUEST` | `handle`, `req`, `req_b`, `desc` | Synchronous request with bounded reply |
 | `6` | `BRIDGE_BLIT` | `handle`, `req`, `req_b`, `desc` | In-place reply: presentation into P96 bitmap |
 
+A context whose `MW_TARGET` asks for one buffer has a single colour target.
+`MW_PRESENT` leaves front, back and latest on that target, so a
+`glReadPixels` from `GL_FRONT` or `GL_BACK` answers the frame just drawn,
+including the second frame after the first present.
+
 ### 5.2 Packet-Owned Asynchronous Presentation (`MW_PRESENT_SPAN`)
 When capability bit 20 is negotiated, `MGLSwitchDisplay` places
 `MW_PRESENT_SPAN` immediately after `MW_PRESENT` in the submitted ring packet.
