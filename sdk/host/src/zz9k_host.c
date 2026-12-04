@@ -3718,6 +3718,33 @@ int zz9k_crypto_kx(ZZ9KContext *ctx, const ZZ9KCryptoKxDesc *desc,
   return zz9k_reply_crypto_result(&reply, ZZ9K_OP_CRYPTO_KX, result);
 }
 
+int zz9k_crypto_modpow(ZZ9KContext *ctx, const ZZ9KCryptoModPowDesc *desc,
+                       ZZ9KCryptoResult *result)
+{
+  ZZ9KRequest request;
+  ZZ9KMailboxEntry reply;
+  int status;
+
+  if (!ctx || !desc || !result) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+
+  memset(result, 0, sizeof(*result));
+  memset(&reply, 0, sizeof(reply));
+  status = zz9k_request_crypto_modpow(&request, desc);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+
+  status = zz9k_call(ctx, &request, &reply,
+                     ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+
+  return zz9k_reply_crypto_result(&reply, ZZ9K_OP_CRYPTO_MODPOW, result);
+}
+
 int zz9k_crypto_verify(ZZ9KContext *ctx, const ZZ9KCryptoVerifyDesc *desc,
                        int *valid)
 {

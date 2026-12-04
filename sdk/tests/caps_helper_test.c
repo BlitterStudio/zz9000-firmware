@@ -478,7 +478,7 @@ static int test_service_flag_names(void)
 
 static int test_service_flag_iteration(void)
 {
-  if (zz9k_known_service_flag_count(ZZ9K_SERVICE_CRYPTO) != 5U) {
+  if (zz9k_known_service_flag_count(ZZ9K_SERVICE_CRYPTO) != 6U) {
     return 1;
   }
   if (zz9k_known_service_flag(ZZ9K_SERVICE_CRYPTO, 0) !=
@@ -493,7 +493,11 @@ static int test_service_flag_iteration(void)
       ZZ9K_SERVICE_FLAG_CRYPTO_X25519) {
     return 4;
   }
-  if (zz9k_known_service_flag(ZZ9K_SERVICE_CRYPTO, 5) != 0U) {
+  if (zz9k_known_service_flag(ZZ9K_SERVICE_CRYPTO, 5) !=
+      ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW) {
+    return 140;
+  }
+  if (zz9k_known_service_flag(ZZ9K_SERVICE_CRYPTO, 6) != 0U) {
     return 40;
   }
   if (zz9k_service_flag_name(ZZ9K_SERVICE_CRYPTO,
@@ -502,6 +506,13 @@ static int test_service_flag_iteration(void)
                                     ZZ9K_SERVICE_FLAG_CRYPTO_X25519),
              "x25519") != 0) {
     return 41;
+  }
+  if (zz9k_service_flag_name(ZZ9K_SERVICE_CRYPTO,
+                             ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW) == 0 ||
+      strcmp(zz9k_service_flag_name(ZZ9K_SERVICE_CRYPTO,
+                                    ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW),
+             "modpow") != 0) {
+    return 141;
   }
   if (zz9k_known_service_flag_count(ZZ9K_SERVICE_SURFACE) != 5U) {
     return 42;

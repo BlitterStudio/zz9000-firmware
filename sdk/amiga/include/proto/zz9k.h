@@ -1193,6 +1193,26 @@ static __inline int __ZZ9KVoiceGetStatusInline(
 #define ZZ9KVoiceGetStatus(session, status) \
   __ZZ9KVoiceGetStatusInline((session), (status))
 
+/* A 3072-bit modulus with a 1024-bit exponent takes about a second on the
+ * card; the call waits for it. Gate on ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW and
+ * ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW. */
+static __inline int __ZZ9KCryptoModPowInline(
+    const ZZ9KCryptoModPowDesc *desc,
+    ZZ9KCryptoResult *result)
+{
+  register int zz9k_d0 __asm("d0");
+  register struct Library *zz9k_a6 __asm("a6") = ZZ9KBase;
+  register const ZZ9KCryptoModPowDesc *zz9k_a0 __asm("a0") = desc;
+  register ZZ9KCryptoResult *zz9k_a1 __asm("a1") = result;
+  __asm volatile("jsr -390(a6)"
+                 : "=r"(zz9k_d0), "+r"(zz9k_a0), "+r"(zz9k_a1)
+                 : "r"(zz9k_a6)
+                 : ZZ9K_INLINE_CLOBBERS_A0_A1);
+  return zz9k_d0;
+}
+#define ZZ9KCryptoModPow(desc, result) \
+  __ZZ9KCryptoModPowInline((desc), (result))
+
 
 
 #endif

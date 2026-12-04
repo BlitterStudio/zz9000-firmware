@@ -152,7 +152,7 @@ m68k-amigaos-gcc $CFLAGS -Itools/lha-unix build/m68k/zz9k_host.o $LHA_OBJS tools
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-irqtest.c -o build/zz9k-irqtest
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-chacha.c -o build/zz9k-chacha
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-aead.c -o build/zz9k-aead
-m68k-amigaos-gcc $CFLAGS -Itools build/m68k/zz9k_host.o tools/zz9k-crypto-soft.c tools/zz9k-cryptobench.c -o build/zz9k-cryptobench
+m68k-amigaos-gcc $CFLAGS -Itools -Iamiga/include build/m68k/zz9k_host.o tools/zz9k-crypto-soft.c tools/zz9k-cryptobench.c -o build/zz9k-cryptobench
 m68k-amigaos-gcc $CFLAGS -Itools tools/zz9k-m68kbench.c -o build/zz9k-m68kbench
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zzplay/zzplay-mp3-transport.c tools/zz9k-mp3.c -o build/zz9k-mp3
 # swapstack.o grows the stack at startup to the __stack zzplay.c asks for:

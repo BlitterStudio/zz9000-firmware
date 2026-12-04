@@ -10,8 +10,8 @@
 
 #define ZZ9K_LIBRARY_NAME "zz9k.library"
 #define ZZ9K_LIBRARY_VERSION 2
-#define ZZ9K_LIBRARY_REVISION 44
-#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.44 (23.11.2026)"
+#define ZZ9K_LIBRARY_REVISION 45
+#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.45 (05.12.2026)"
 /* Static clients proxy async completions through the resident library.
  * Revision 36 routes a foreign completion seen during a synchronous call
  * into the pending-request registry. Revisions 34 and 35 drop it, so a
@@ -56,8 +56,8 @@
 #define ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION 32
 #define ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_EX 33
 /* Revision 42 adds the wavetable voice engine calls ZZ9KVoiceOpen through
- * ZZ9KVoiceGetStatus, at the vectors from -354 up; the table ends at
- * ZZ9KVoiceGetStatus (-384). */
+ * ZZ9KVoiceGetStatus, at the vectors from -354 up to ZZ9KVoiceGetStatus
+ * (-384). */
 #define ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE 42
 /* Revision 43 accepts ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY in ZZ9KVoiceOpen().
  * It adds no calls. Revision 42 refuses the flag as an unknown bit. */
@@ -69,6 +69,11 @@
  * release never ended them. It adds no calls. A task that never opened the
  * library still sends 0. */
 #define ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID 44
+/* Revision 45 adds ZZ9KCryptoModPow at -390, the constant-time modular
+ * exponentiation call. The library only forwards the request, so also gate
+ * on ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW, which firmware advertises when it
+ * implements the op. */
+#define ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW 45
 
 #define ZZ9K_LVO_OPEN (-6)
 #define ZZ9K_LVO_CLOSE (-12)
@@ -138,6 +143,7 @@
 #define ZZ9K_LVO_VOICE_UPLOAD (-372)
 #define ZZ9K_LVO_VOICE_WRITE (-378)
 #define ZZ9K_LVO_VOICE_GET_STATUS (-384)
-#define ZZ9K_LVO_FUNCTION_COUNT 60
+#define ZZ9K_LVO_CRYPTO_MODPOW (-390)
+#define ZZ9K_LVO_FUNCTION_COUNT 61
 
 #endif /* ZZ9K_LIBRARY_VECTORS_H */

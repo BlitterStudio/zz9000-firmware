@@ -8,8 +8,9 @@ shared buffers. The SDK exposes the service directly and the AmiSSL provider
 uses it for TLS where the installed firmware advertises the required feature.
 
 The current firmware service is version `0x00020000` and occupies opcodes
-`0x0800` through `0x0804`. Its implementations use the firmware crypto code and
-BearSSL routines for AES-GCM, P-256, ECDSA, and RSA verification.
+`0x0800` through `0x0805`. Its implementations use the firmware crypto code and
+BearSSL routines for AES-GCM, P-256, ECDSA, RSA verification, and modular
+exponentiation.
 
 ## Available operations
 
@@ -25,6 +26,7 @@ caller must gate individually.
 | AEAD | `zz9k_crypto_aead()` | ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM | `ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM` for AES-GCM |
 | Key exchange | `zz9k_crypto_kx()` | X25519, P-256 ECDH, P-256 public-key generation | `ZZ9K_SERVICE_FLAG_CRYPTO_X25519`, `ZZ9K_SERVICE_FLAG_CRYPTO_P256`, `ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN` |
 | Signature verification | `zz9k_crypto_verify()` | ECDSA P-256/SHA-256 and RSA PKCS#1 v1.5/SHA-256 | `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256`, `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` |
+| Modular exponentiation | `zz9k_crypto_modpow()` | `base^exp mod modulus` for a modulus of up to 4096 bits, on ARM core 1 only | `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW` |
 
 `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` is the compatibility flag name. The
 firmware verification path accepts RSA moduli and signatures up to 4096 bits.
@@ -48,7 +50,8 @@ vectors from `amiga/include/clib/zz9k_protos.h`.
    nonce, AAD, and destination buffers, then build a descriptor that references
    their handles and offsets.
 3. Submit the descriptor with `zz9k_crypto_hash()`, `zz9k_crypto_stream()`,
-   `zz9k_crypto_aead()`, `zz9k_crypto_kx()`, or `zz9k_crypto_verify()`.
+   `zz9k_crypto_aead()`, `zz9k_crypto_kx()`, `zz9k_crypto_verify()`, or
+   `zz9k_crypto_modpow()`.
    Read `ZZ9KCryptoResult` for byte count, algorithm, and flags. Verification
    returns its boolean result through `valid`.
 4. Free every shared buffer and close the context when it is no longer needed.
@@ -70,10 +73,35 @@ time. The batch APIs take `count`, `max_in_flight`, and `timeout_ticks`.
 | P-256 ECDH | 32-byte private scalar, 65-byte uncompressed peer point (`0x04 || X || Y`), and 32-byte shared-X-coordinate output. |
 | P-256 key generation | Set `ZZ9K_CRYPTO_KX_FLAG_KEYGEN`; the 32-byte scalar produces a 65-byte uncompressed public point. Gate this operation on `ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN`. |
 | ECDSA P-256 verification | A 32-byte SHA-256 digest, a 65-byte uncompressed public point, and a raw 64-byte `r || s` signature. |
+| Modular exponentiation | Base and result of `mod_length` bytes, exponent of `exp_length` bytes, modulus of `mod_length` bytes, all big-endian unsigned. Both lengths run from 1 to `ZZ9K_CRYPTO_MODPOW_MAX_BYTES` (512). The modulus must be odd and greater than 1 and the base lower than the modulus, or the card answers `ZZ9K_STATUS_BAD_REQUEST`. `flags` must be 0, or the card answers `ZZ9K_STATUS_UNSUPPORTED`. The result buffer may overlap the inputs. Gate this operation on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW`. |
 
 The AEAD descriptor carries its algorithm in bits 8 through 15 of `flags`.
 A zero algorithm field retains the legacy ChaCha20-Poly1305 default. Set only
 `ZZ9K_CRYPTO_AEAD_FLAG_DECRYPT` in addition to the algorithm field.
+
+### Modular exponentiation
+
+`zz9k_crypto_modpow()` computes `dst = base^exp mod modulus`. The first user is
+an SRP-6a pairing with a 3072-bit group, where the exponentiations are the
+costly step. `zz9k_crypto_build_modpow_desc()` builds the descriptor from the
+handles, offsets, and lengths of the four buffers and checks the handles and
+length limits. The card checks the values.
+
+The firmware runs the operation on ARM core 1 only and never on core 0. It
+answers `ZZ9K_STATUS_BUSY` when core 1 cannot take it: core 1 is down or held
+by an ARM app, the request is not the last in its mailbox batch, or the task
+queue is full. A caller that sees `BUSY` retries later or computes the result
+itself. The run time depends only on `mod_length` and `exp_length`, not on the
+values, because the firmware uses the BearSSL constant-time `br_i31_modpow_opt`
+routine. A 3072-bit modulus with a 1024-bit exponent is expected to take about
+one second, so `zz9k_crypto_modpow()` waits up to
+`ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS` (30 seconds) for the reply.
+
+`zz9k-cryptobench` checks the operation against Python `pow()` results for the
+3072-bit SRP group of RFC 5054 with 256, 512, and 1024-bit exponents, then
+times it. It runs at most 8 iterations per exponent size and exits with a
+non-zero status on a wrong result or a failed call. Card timings are not
+measured yet.
 
 ## Performance results
 
@@ -161,9 +189,10 @@ approximately 2.5x crypto slowdown. Use the library built for the target CPU.
 ## Status and history
 
 The firmware implements the service, including AES-GCM, X25519, P-256 ECDH and
-key generation, ECDSA P-256 verification, and RSA PKCS#1 SHA-256 verification.
-The service catalog advertises the corresponding crypto feature flags. The
-optional FPGA AES phase remains unimplemented in this service.
+key generation, ECDSA P-256 verification, RSA PKCS#1 SHA-256 verification, and
+modular exponentiation. The service catalog advertises the corresponding crypto
+feature flags. The optional FPGA AES phase remains unimplemented in this
+service.
 
 | Phase | Result |
 |---|---|

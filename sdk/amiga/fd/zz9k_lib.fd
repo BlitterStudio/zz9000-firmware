@@ -63,4 +63,5 @@ ZZ9KVoiceReset(session)(a0)
 ZZ9KVoiceUpload(session,desc)(a0/a1)
 ZZ9KVoiceWrite(session,records,count)(a0/a1/d0)
 ZZ9KVoiceGetStatus(session,status)(a0/a1)
+ZZ9KCryptoModPow(desc,result)(a0/a1)
 ##end

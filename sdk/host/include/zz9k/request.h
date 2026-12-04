@@ -1497,6 +1497,40 @@ static inline int zz9k_request_crypto_kx(ZZ9KRequest *request,
   return ZZ9K_STATUS_OK;
 }
 
+/* Modular exponentiation. Like the other crypto builders this checks only
+ * the handles; the card validates lengths, flags and values. */
+static inline int zz9k_request_crypto_modpow(
+    ZZ9KRequest *request, const ZZ9KCryptoModPowDesc *desc)
+{
+  struct ZZ9KCryptoModPowPayload *payload;
+
+  if (!request || !desc ||
+      desc->base_handle == ZZ9K_INVALID_HANDLE ||
+      desc->exp_handle  == ZZ9K_INVALID_HANDLE ||
+      desc->mod_handle  == ZZ9K_INVALID_HANDLE ||
+      desc->dst_handle  == ZZ9K_INVALID_HANDLE) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+
+  zz9k_request_init(request, ZZ9K_OP_CRYPTO_MODPOW);
+  request->entry.payload_len = sizeof(struct ZZ9KCryptoModPowPayload);
+  payload =
+      (struct ZZ9KCryptoModPowPayload *)request->entry.payload.inline_data;
+  zz9k_put_be32(payload->base_handle, desc->base_handle);
+  zz9k_put_be32(payload->base_offset, desc->base_offset);
+  zz9k_put_be32(payload->exp_handle,  desc->exp_handle);
+  zz9k_put_be32(payload->exp_offset,  desc->exp_offset);
+  zz9k_put_be32(payload->exp_length,  desc->exp_length);
+  zz9k_put_be32(payload->mod_handle,  desc->mod_handle);
+  zz9k_put_be32(payload->mod_offset,  desc->mod_offset);
+  zz9k_put_be32(payload->mod_length,  desc->mod_length);
+  zz9k_put_be32(payload->dst_handle,  desc->dst_handle);
+  zz9k_put_be32(payload->dst_offset,  desc->dst_offset);
+  zz9k_put_be32(payload->flags,       desc->flags);
+  zz9k_put_be32(payload->reserved,    0U);
+  return ZZ9K_STATUS_OK;
+}
+
 static inline int zz9k_request_crypto_verify(ZZ9KRequest *request,
                                               const ZZ9KCryptoVerifyDesc *desc)
 {

@@ -291,6 +291,30 @@ typedef struct ZZ9KCryptoKxDesc {
   uint32_t flags;
 } ZZ9KCryptoKxDesc;
 
+/* Modular exponentiation: dst = base^exp mod modulus (ZZ9K_OP_CRYPTO_MODPOW).
+ * base and dst are mod_length bytes, exp is exp_length bytes, all big-endian
+ * unsigned. The modulus must be odd and greater than 1 and the base lower
+ * than the modulus; otherwise the card answers ZZ9K_STATUS_BAD_REQUEST.
+ * flags must be 0 (the card answers UNSUPPORTED otherwise). The card runs
+ * the operation on ARM core 1 only and answers ZZ9K_STATUS_BUSY when core 1
+ * cannot take it, so callers retry or compute on the host. The run time
+ * depends on mod_length and exp_length, never on the values. dst may
+ * overlap the inputs. Callers must gate on
+ * ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW. */
+typedef struct ZZ9KCryptoModPowDesc {
+  uint32_t base_handle;
+  uint32_t base_offset;
+  uint32_t exp_handle;
+  uint32_t exp_offset;
+  uint32_t exp_length;
+  uint32_t mod_handle;
+  uint32_t mod_offset;
+  uint32_t mod_length;
+  uint32_t dst_handle;
+  uint32_t dst_offset;
+  uint32_t flags;
+} ZZ9KCryptoModPowDesc;
+
 typedef struct ZZ9KCryptoVerifyDesc {
   uint32_t hash_handle;
   uint32_t hash_offset;
@@ -378,6 +402,39 @@ static inline int zz9k_crypto_build_p256_keygen_desc(
   desc->dst_offset    = dst_offset;
   desc->algorithm     = ZZ9K_CRYPTO_KX_P256;
   desc->flags         = ZZ9K_CRYPTO_KX_FLAG_KEYGEN;
+  return 1;
+}
+
+/* Fill a modular-exponentiation descriptor. Lengths are in bytes, from 1 to
+ * ZZ9K_CRYPTO_MODPOW_MAX_BYTES. Value rules (odd modulus, base below the
+ * modulus) are checked by the card, not here. */
+static inline int zz9k_crypto_build_modpow_desc(
+    ZZ9KCryptoModPowDesc *desc,
+    uint32_t base_handle, uint32_t base_offset,
+    uint32_t exp_handle, uint32_t exp_offset, uint32_t exp_length,
+    uint32_t mod_handle, uint32_t mod_offset, uint32_t mod_length,
+    uint32_t dst_handle, uint32_t dst_offset)
+{
+  if (!desc ||
+      base_handle == ZZ9K_INVALID_HANDLE ||
+      exp_handle  == ZZ9K_INVALID_HANDLE ||
+      mod_handle  == ZZ9K_INVALID_HANDLE ||
+      dst_handle  == ZZ9K_INVALID_HANDLE ||
+      mod_length == 0U || mod_length > ZZ9K_CRYPTO_MODPOW_MAX_BYTES ||
+      exp_length == 0U || exp_length > ZZ9K_CRYPTO_MODPOW_MAX_BYTES)
+    return 0;
+  memset(desc, 0, sizeof(*desc));
+  desc->base_handle = base_handle;
+  desc->base_offset = base_offset;
+  desc->exp_handle  = exp_handle;
+  desc->exp_offset  = exp_offset;
+  desc->exp_length  = exp_length;
+  desc->mod_handle  = mod_handle;
+  desc->mod_offset  = mod_offset;
+  desc->mod_length  = mod_length;
+  desc->dst_handle  = dst_handle;
+  desc->dst_offset  = dst_offset;
+  desc->flags       = 0U;
   return 1;
 }
 
