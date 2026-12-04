@@ -635,7 +635,7 @@
         <spirit:parameters>
           <spirit:parameter>
             <spirit:name>viewChecksum</spirit:name>
-            <spirit:value>bd2aee7c</spirit:value>
+            <spirit:value>a00877a4</spirit:value>
           </spirit:parameter>
         </spirit:parameters>
       </spirit:view>
@@ -651,7 +651,7 @@
         <spirit:parameters>
           <spirit:parameter>
             <spirit:name>viewChecksum</spirit:name>
-            <spirit:value>bd2aee7c</spirit:value>
+            <spirit:value>a00877a4</spirit:value>
           </spirit:parameter>
         </spirit:parameters>
       </spirit:view>
@@ -665,7 +665,7 @@
         <spirit:parameters>
           <spirit:parameter>
             <spirit:name>viewChecksum</spirit:name>
-            <spirit:value>29c9e1fa</spirit:value>
+            <spirit:value>29c1439d</spirit:value>
           </spirit:parameter>
         </spirit:parameters>
       </spirit:view>
@@ -1724,11 +1724,6 @@
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/InternalFramebufferScissorFunc.vh</spirit:name>
-        <spirit:fileType>verilogSource</spirit:fileType>
-        <spirit:isIncludeFile>true</spirit:isIncludeFile>
-      </spirit:file>
-      <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/PixelUtil.vh</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
@@ -1847,7 +1842,7 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferScissor.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferClear.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -1855,11 +1850,11 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterClear.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/Scissor.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterStrobeGen.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/ShiftRegisterBank.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2116,16 +2111,20 @@
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:userFileType>CHECKSUM_f1379b8e</spirit:userFileType>
       </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StreamMux2.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StencilClearMerge.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+        <spirit:userFileType>CHECKSUM_17c0e06f</spirit:userFileType>
+      </spirit:file>
     </spirit:fileSet>
     <spirit:fileSet>
       <spirit:name>xilinx_anylanguagebehavioralsimulation_view_fileset</spirit:name>
       <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/RasterizerCommands.vh</spirit:name>
-        <spirit:fileType>verilogSource</spirit:fileType>
-        <spirit:isIncludeFile>true</spirit:isIncludeFile>
-      </spirit:file>
-      <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/InternalFramebufferScissorFunc.vh</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:isIncludeFile>true</spirit:isIncludeFile>
       </spirit:file>
@@ -2248,7 +2247,7 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferScissor.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferClear.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2256,11 +2255,11 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterClear.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/Scissor.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
-        <spirit:name>../../../rtl/rasterix/RasterIX/FramebufferWriterStrobeGen.v</spirit:name>
+        <spirit:name>../../../rtl/rasterix/RasterIX/ShiftRegisterBank.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
@@ -2516,6 +2515,14 @@
         <spirit:fileType>verilogSource</spirit:fileType>
         <spirit:userFileType>USED_IN_ipstatic</spirit:userFileType>
       </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StreamMux2.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/StencilClearMerge.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
     </spirit:fileSet>
     <spirit:fileSet>
       <spirit:name>xilinx_xpgui_view_fileset</spirit:name>
@@ -2579,17 +2586,17 @@
         <xilinx:xpmLibrary>XPM_MEMORY</xilinx:xpmLibrary>
       </xilinx:xpmLibraries>
       <xilinx:coreRevision>1</xilinx:coreRevision>
-      <xilinx:coreCreationDateTime>2026-11-11T22:36:58Z</xilinx:coreCreationDateTime>
+      <xilinx:coreCreationDateTime>2026-12-04T01:20:13Z</xilinx:coreCreationDateTime>
     </xilinx:coreExtensions>
     <xilinx:packagingInfo>
       <xilinx:xilinxVersion>2018.3</xilinx:xilinxVersion>
       <xilinx:checksum xilinx:scope="busInterfaces" xilinx:value="3e4ae456"/>
       <xilinx:checksum xilinx:scope="addressSpaces" xilinx:value="1387f2f3"/>
       <xilinx:checksum xilinx:scope="memoryMaps" xilinx:value="80da0bd3"/>
-      <xilinx:checksum xilinx:scope="fileGroups" xilinx:value="a76047ea"/>
+      <xilinx:checksum xilinx:scope="fileGroups" xilinx:value="8793ed1f"/>
       <xilinx:checksum xilinx:scope="ports" xilinx:value="8e6a377b"/>
-      <xilinx:checksum xilinx:scope="hdlParameters" xilinx:value="b76e2a7a"/>
-      <xilinx:checksum xilinx:scope="parameters" xilinx:value="c8a4fe1c"/>
+      <xilinx:checksum xilinx:scope="hdlParameters" xilinx:value="07bb9de9"/>
+      <xilinx:checksum xilinx:scope="parameters" xilinx:value="99073451"/>
     </xilinx:packagingInfo>
   </spirit:vendorExtensions>
 </spirit:component>

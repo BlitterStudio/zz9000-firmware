@@ -30,7 +30,7 @@ diff --git a/rtl/rasterix/RasterIX/Rasterizer.v b/rtl/rasterix/RasterIX/Rasteriz
 +    // value at each of them are unchanged: the skipped X_INC/X_DEC beats only moved the interpolators out
 +    // and back (modular fixed-point adds), and a row that ends where it stands needs no return to bbStart.
 +    // Valid only for fixed-point attribute interpolation (modular arithmetic); the float interpolator is not
-+    // associative, so RasterIXRenderCore enables this only when RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0.
++    // associative, so RasterIXRenderCore enables this only when ENABLE_RASTERIZER_FLOAT_INTERPOLATION == 0.
 +    // Falls back to the original walk for a malformed bounding box (bbEnd.x <= bbStart.x), any wIncX with
 +    // |wIncX| >= 2^(30 - X_BIT_WIDTH) and any W that is not within +-2^30.
 +    localparam WX_SMALL_LOG2 = 30 - X_BIT_WIDTH;
@@ -124,16 +124,3 @@ diff --git a/rtl/rasterix/RasterIX/Rasterizer.v b/rtl/rasterix/RasterIX/Rasteriz
                              end
                              else
                              begin
-diff --git a/rtl/rasterix/RasterIX/RasterIXRenderCore.v b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
---- a/rtl/rasterix/RasterIX/RasterIXRenderCore.v
-+++ b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
-@@ -900,6 +900,9 @@
-     defparam rasterizer.Y_BIT_WIDTH = SCREEN_POS_WIDTH;
-     defparam rasterizer.INDEX_WIDTH = INDEX_WIDTH;
-     defparam rasterizer.LINE_MODE = LINE_MODE;
-+    // Fixed-point attribute interpolation is modular, so the walk can skip provably outside sweeps
-+    // without changing any attribute. The float interpolator is not associative: unchanged there.
-+    defparam rasterizer.ENABLE_OUTSIDE_WALK_SHORTCUT = ((RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0) && (LINE_MODE == 0)) ? 1 : 0;
- 
-     ////////////////////////////////////////////////////////////////////////////
-     // STEP 1

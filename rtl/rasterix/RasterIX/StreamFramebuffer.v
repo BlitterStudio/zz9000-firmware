@@ -16,7 +16,10 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // Framebuffer implementation which ready pixels directly from the memory.
-// Only the stencil path fences successive commands against pending DDR writes.
+// No cache is implemented. No RAW/WAR avoidance strategies are implemented.
+// Only read a pixel from the same address again, when it is ensured, that
+// a already pending pixel was written to the memory. Otherwise previous 
+// results will be overwritten.
 // Performance: 1 (r/w) pixel per cycle. Theoretically it is capable to 
 // service the pipeline without stalling (as long as the memory connect to 
 // this module is fast enough)
@@ -36,42 +39,20 @@ module StreamFramebuffer
     // that many beats into a single AXI transaction.
     parameter MAX_BEATS_TO_COALESCE = 0,
 
-    // The maximum size of the screen in power of two
-    parameter X_BIT_WIDTH = 11,
-    parameter Y_BIT_WIDTH = 11,
-
     // Size of the pixels
     parameter PIXEL_WIDTH = 16,
-    parameter STENCIL_BITS = 0,
     localparam PIXEL_MASK_WIDTH = PIXEL_WIDTH / 8,
     localparam PIXEL_WIDTH_LG = $clog2(PIXEL_WIDTH / 8)
 )
 (
     input  wire                             aclk,
     input  wire                             resetn,
+    output wire                             active,
 
     /////////////////////////
     // Configs
     /////////////////////////
     input  wire [ADDR_WIDTH - 1 : 0]        confAddr,
-    input  wire                             confEnableScissor,
-    input  wire [X_BIT_WIDTH - 1 : 0]       confScissorStartX,
-    input  wire [Y_BIT_WIDTH - 1 : 0]       confScissorStartY,
-    input  wire [X_BIT_WIDTH - 1 : 0]       confScissorEndX,
-    input  wire [Y_BIT_WIDTH - 1 : 0]       confScissorEndY,
-    input  wire [X_BIT_WIDTH - 1 : 0]       confXResolution,
-    input  wire [Y_BIT_WIDTH - 1 : 0]       confYResolution,
-    input  wire [PIXEL_MASK_WIDTH - 1 : 0]  confMask,
-    input  wire [PIXEL_WIDTH - 1 : 0]       confStencilMask,
-    input  wire [PIXEL_WIDTH - 1 : 0]       confClearColor,
-
-    /////////////////////////
-    // Control
-    /////////////////////////
-
-    // Cmd interface
-    input  wire                             apply, // This start a command framebuffer clear
-    output wire                             applied, // This marks if the commands has been applied.
 
     /////////////////////////
     // Fragment Interface
@@ -94,10 +75,8 @@ module StreamFramebuffer
     input  wire                             s_frag_wlast,
     output wire                             s_frag_wready,
     input  wire [PIXEL_WIDTH - 1 : 0]       s_frag_wdata,
-    input  wire                             s_frag_wstrb,
+    input  wire [PIXEL_MASK_WIDTH - 1 : 0]  s_frag_wstrb,
     input  wire [ADDR_WIDTH - 1 : 0]        s_frag_waddr,
-    input  wire [X_BIT_WIDTH - 1 : 0]       s_frag_wxpos,
-    input  wire [X_BIT_WIDTH - 1 : 0]       s_frag_wypos,
 
     /////////////////////////
     // Memory Interface
@@ -143,45 +122,6 @@ module StreamFramebuffer
     input  wire                             m_mem_axi_rvalid,
     output wire                             m_mem_axi_rready
 );
-    wire                             frag_tvalid;
-    wire                             frag_tlast;
-    wire                             frag_tready;
-    wire [PIXEL_WIDTH - 1 : 0]       frag_tdata;
-    wire                             frag_tstrb;
-    wire [ADDR_WIDTH - 1 : 0]        frag_taddr;
-    wire [X_BIT_WIDTH - 1 : 0]       frag_txpos;
-    wire [X_BIT_WIDTH - 1 : 0]       frag_typos;
-    wire                             clear_pixel;
-    wire                             clear_applied;
-    wire                             adapter_write_pending;
-    wire                             coalescer_write_pending;
-    wire                             stencil_clear_enable;
-    wire                             fetch_tvalid;
-    wire                             fetch_tlast;
-    wire [ADDR_WIDTH - 1 : 0]        fetch_taddr;
-    wire                             fetch_tready;
-    wire                             adapter_rvalid;
-    wire                             adapter_rready;
-    wire [PIXEL_WIDTH - 1 : 0]       adapter_rdata;
-    wire                             adapter_rlast;
-    wire                             writer_input_valid;
-    wire                             writer_input_ready;
-    wire [PIXEL_WIDTH - 1 : 0]       writer_input_data;
-
-    wire                             scissor_tvalid;
-    wire                             scissor_tlast;
-    wire                             scissor_tready;
-    wire [PIXEL_WIDTH - 1 : 0]       scissor_tdata;
-    wire                             scissor_tstrb;
-    wire [ADDR_WIDTH - 1 : 0]        scissor_taddr;
-
-    wire                             strobegen_tvalid;
-    wire                             strobegen_tlast;
-    wire                             strobegen_tready;
-    wire [PIXEL_WIDTH - 1 : 0]       strobegen_tdata;
-    wire [PIXEL_MASK_WIDTH - 1 : 0]  strobegen_tstrb;
-    wire [ADDR_WIDTH - 1 : 0]        strobegen_taddr;
-
     wire                             write_mmu_tvalid;
     wire                             write_mmu_tlast;
     wire                             write_mmu_tready;
@@ -235,75 +175,9 @@ module StreamFramebuffer
     wire                             coal_rvalid;
     wire                             coal_rready;
 
-    assign s_frag_rdata = adapter_rdata;
-    assign s_frag_rlast = adapter_rlast;
-
-    generate
-        if (STENCIL_BITS != 0) begin : stencil
-            // The scan emits unique, clipped byte addresses. Use the normal
-            // framebuffer reader to reuse the aligned DDR beat across lanes.
-            // Its final read token invalidates the cached beat at clear end.
-            wire [STENCIL_BITS - 1 : 0] mask = confStencilMask[0 +: STENCIL_BITS];
-            wire partial_clear = clear_pixel && stencil_clear_enable && !(&mask);
-            reg clear_read_issued;
-            // The EF crossbar can issue at most eight write transactions.
-            reg [3:0] writes_outstanding;
-            wire write_issue = m_mem_axi_awvalid && m_mem_axi_awready;
-            wire write_complete = m_mem_axi_bvalid && m_mem_axi_bready;
-
-            assign stencil_clear_enable = |mask;
-            assign fetch_tvalid = partial_clear ? !clear_read_issued : s_fetch_arvalid;
-            assign fetch_tlast = partial_clear ? scissor_tlast : s_fetch_arlast;
-            assign fetch_taddr = partial_clear ? scissor_taddr : s_fetch_araddr;
-            assign s_fetch_arready = !partial_clear && fetch_tready;
-            assign s_frag_rvalid = !partial_clear && adapter_rvalid;
-            assign adapter_rready = partial_clear ? clear_read_issued && writer_input_ready : s_frag_rready;
-
-            assign writer_input_valid = scissor_tvalid &&
-                (!partial_clear || (clear_read_issued && adapter_rvalid));
-            assign scissor_tready = writer_input_ready &&
-                (!partial_clear || (clear_read_issued && adapter_rvalid));
-            assign writer_input_data = partial_clear
-                ? {{(PIXEL_WIDTH - STENCIL_BITS){1'b0}},
-                    (scissor_tdata[0 +: STENCIL_BITS] & mask) |
-                    (adapter_rdata[0 +: STENCIL_BITS] & ~mask)}
-                : scissor_tdata;
-
-            // An empty packer is not enough: coalescing can hold a burst
-            // before AW, and AXI read/write channels have no mutual ordering.
-            assign applied = clear_applied && !s_frag_wvalid &&
-                !adapter_write_pending && !coalescer_write_pending && (writes_outstanding == 0);
-
-            always @(posedge aclk) begin
-                if (!resetn) begin
-                    clear_read_issued <= 0;
-                    writes_outstanding <= 0;
-                end else begin
-                    if (partial_clear && fetch_tvalid && fetch_tready)
-                        clear_read_issued <= 1;
-                    if (partial_clear && scissor_tready)
-                        clear_read_issued <= 0;
-                    case ({write_issue, write_complete})
-                        2'b10: writes_outstanding <= writes_outstanding + 1'b1;
-                        2'b01: writes_outstanding <= writes_outstanding - 1'b1;
-                        default: ;
-                    endcase
-                end
-            end
-        end else begin : no_stencil
-            assign stencil_clear_enable = 1;
-            assign fetch_tvalid = s_fetch_arvalid;
-            assign fetch_tlast = s_fetch_arlast;
-            assign fetch_taddr = s_fetch_araddr;
-            assign s_fetch_arready = fetch_tready;
-            assign s_frag_rvalid = adapter_rvalid;
-            assign adapter_rready = s_frag_rready;
-            assign writer_input_valid = scissor_tvalid;
-            assign scissor_tready = writer_input_ready;
-            assign writer_input_data = scissor_tdata;
-            assign applied = clear_applied;
-        end
-    endgenerate
+    wire adapter_active;
+    wire coalescer_active;
+    assign active = adapter_active | coalescer_active;
 
     FramebufferMMU #(
         .ADDR_WIDTH(ADDR_WIDTH),
@@ -311,12 +185,12 @@ module StreamFramebuffer
     ) fbmmu_fetch (
         .confAddr(confAddr),
 
-        .s_frag_tvalid(fetch_tvalid),
-        .s_frag_tlast(fetch_tlast),
-        .s_frag_tready(fetch_tready),
+        .s_frag_tvalid(s_fetch_arvalid),
+        .s_frag_tlast(s_fetch_arlast),
+        .s_frag_tready(s_fetch_arready),
         .s_frag_tdata(0), // Unused for read address path
         .s_frag_tstrb(0), // Unused for read address path
-        .s_frag_taddr(fetch_taddr),
+        .s_frag_taddr(s_fetch_araddr),
 
         .m_frag_tvalid(fetch_mmu_tvalid),
         .m_frag_tlast(fetch_mmu_tlast),
@@ -331,21 +205,23 @@ module StreamFramebuffer
         .ADDR_WIDTH(ADDR_WIDTH),
         .STRB_WIDTH(STRB_WIDTH),
         .ID_WIDTH(ID_WIDTH),
-        .PIXEL_WIDTH(PIXEL_WIDTH)
+        .PIXEL_WIDTH(PIXEL_WIDTH),
+        // The coalescer below tracks merged writes and their responses.
+        .TRACK_WRITE_RESPONSES(0)
     ) fba (
         .aclk(aclk),
         .resetn(resetn),
-        .write_pending(adapter_write_pending),
+        .active(adapter_active),
 
         .s_fetch_arvalid(fetch_mmu_tvalid),
         .s_fetch_arlast(fetch_mmu_tlast),
         .s_fetch_arready(fetch_mmu_tready),
         .s_fetch_araddr(fetch_mmu_taddr),
 
-        .s_frag_rvalid(adapter_rvalid),
-        .s_frag_rready(adapter_rready),
-        .s_frag_rdata(adapter_rdata),
-        .s_frag_rlast(adapter_rlast),
+        .s_frag_rvalid(s_frag_rvalid),
+        .s_frag_rready(s_frag_rready),
+        .s_frag_rdata(s_frag_rdata),
+        .s_frag_rlast(s_frag_rlast),
 
         .s_frag_wvalid(write_mmu_tvalid),
         .s_frag_wlast(write_mmu_tlast),
@@ -404,7 +280,7 @@ module StreamFramebuffer
     ) coalescer (
         .aclk(aclk),
         .resetn(resetn),
-        .write_pending(coalescer_write_pending),
+        .active(coalescer_active),
 
         .s_mem_axi_awid(coal_awid),
         .s_mem_axi_awaddr(coal_awaddr),
@@ -487,25 +363,11 @@ module StreamFramebuffer
         .m_mem_axi_rready(m_mem_axi_rready)
     );
 
-    FramebufferWriterClear #(
+    FramebufferMMU #(
         .ADDR_WIDTH(ADDR_WIDTH),
-        .X_BIT_WIDTH(X_BIT_WIDTH),
-        .Y_BIT_WIDTH(Y_BIT_WIDTH),
-        .PIXEL_WIDTH(PIXEL_WIDTH),
-        .STENCIL_CLEAR(STENCIL_BITS != 0)
-    ) fbwc (
-        .aclk(aclk),
-        .resetn(resetn),
-
-        .confClearColor(confClearColor),
-        .confClearEnable(stencil_clear_enable),
-        .confXResolution(confXResolution),
-        .confYResolution(confYResolution),
-        .confEnableScissor(confEnableScissor),
-        .confScissorStartX(confScissorStartX),
-        .confScissorStartY(confScissorStartY),
-        .confScissorEndX(confScissorEndX),
-        .confScissorEndY(confScissorEndY),
+        .PIXEL_WIDTH(PIXEL_WIDTH)
+    ) fbmmu_write (
+        .confAddr(confAddr),
 
         .s_frag_tvalid(s_frag_wvalid),
         .s_frag_tlast(s_frag_wlast),
@@ -513,86 +375,6 @@ module StreamFramebuffer
         .s_frag_tdata(s_frag_wdata),
         .s_frag_tstrb(s_frag_wstrb),
         .s_frag_taddr(s_frag_waddr),
-        .s_frag_txpos(s_frag_wxpos),
-        .s_frag_typos(s_frag_wypos),
-
-        .m_frag_tvalid(frag_tvalid),
-        .m_frag_tlast(frag_tlast),
-        .m_frag_tready(frag_tready),
-        .m_frag_tdata(frag_tdata),
-        .m_frag_tstrb(frag_tstrb),
-        .m_frag_taddr(frag_taddr),
-        .m_frag_txpos(frag_txpos),
-        .m_frag_typos(frag_typos),
-        .m_frag_clear(clear_pixel),
-
-        .apply(apply),
-        .applied(clear_applied)
-    );
-
-    FramebufferScissor #(
-        .X_BIT_WIDTH(X_BIT_WIDTH),
-        .Y_BIT_WIDTH(Y_BIT_WIDTH),
-        .PIXEL_WIDTH(PIXEL_WIDTH),
-        .ADDR_WIDTH(ADDR_WIDTH)
-    ) fbs (
-        .confEnableScissor(confEnableScissor),
-        .confScissorStartX(confScissorStartX),
-        .confScissorStartY(confScissorStartY),
-        .confScissorEndX(confScissorEndX),
-        .confScissorEndY(confScissorEndY),
-
-        .s_frag_tvalid(frag_tvalid),
-        .s_frag_tlast(frag_tlast),
-        .s_frag_tready(frag_tready),
-        .s_frag_tdata(frag_tdata),
-        .s_frag_tstrb(frag_tstrb),
-        .s_frag_taddr(frag_taddr),
-        .s_frag_txpos(frag_txpos),
-        .s_frag_typos(frag_typos),
-
-        .m_frag_tvalid(scissor_tvalid),
-        .m_frag_tlast(scissor_tlast),
-        .m_frag_tready(scissor_tready),
-        .m_frag_tdata(scissor_tdata),
-        .m_frag_tstrb(scissor_tstrb),
-        .m_frag_taddr(scissor_taddr)
-    );
-
-    FramebufferWriterStrobeGen #(
-        .MASK_WIDTH(PIXEL_MASK_WIDTH),
-        .PIXEL_WIDTH(PIXEL_WIDTH),
-        .ADDR_WIDTH(ADDR_WIDTH)
-    ) fbwsg (
-        .confMask(confMask),
-
-        .s_frag_tvalid(writer_input_valid),
-        .s_frag_tlast(scissor_tlast),
-        .s_frag_tready(writer_input_ready),
-        .s_frag_tdata(writer_input_data),
-        .s_frag_tstrb(scissor_tstrb),
-        .s_frag_taddr(scissor_taddr),
-
-        .m_frag_tvalid(strobegen_tvalid),
-        .m_frag_tlast(strobegen_tlast),
-        .m_frag_tready(strobegen_tready),
-        .m_frag_tdata(strobegen_tdata),
-        .m_frag_tstrb(strobegen_tstrb),
-        .m_frag_taddr(strobegen_taddr)
-    );
-
-    FramebufferMMU #(
-        .ADDR_WIDTH(ADDR_WIDTH),
-        .PIXEL_WIDTH(PIXEL_WIDTH)
-    ) fbmmu_write (
-        .confAddr(confAddr),
-
-        .s_frag_tvalid(strobegen_tvalid),
-        .s_frag_tlast(strobegen_tlast),
-        .s_frag_tready(strobegen_tready),
-        .s_frag_tdata(strobegen_tdata),
-        .s_frag_tstrb(strobegen_tstrb),
-        .s_frag_taddr(strobegen_taddr),
 
         .m_frag_tvalid(write_mmu_tvalid),
         .m_frag_tlast(write_mmu_tlast),

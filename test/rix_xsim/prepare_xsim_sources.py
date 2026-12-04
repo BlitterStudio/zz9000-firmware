@@ -97,10 +97,10 @@ def main() -> int:
         core_if,
         "        if (ENABLE_DEPTH_BUFFER)\n"
         "        begin\n"
-        "            wire [PIXEL_PER_BEAT - 1 : 0] m_depthbuffer_unconverted_axis_tstrb;\n",
+        "            genvar depthPixel;\n",
         "        if (ENABLE_DEPTH_BUFFER)\n"
         "        begin : genDepthBuffer\n"
-        "            wire [PIXEL_PER_BEAT - 1 : 0] m_depthbuffer_unconverted_axis_tstrb;\n",
+        "            genvar depthPixel;\n",
     )
     print(f"prepared XSim-only RasterIX copy at {output}")
     return 0

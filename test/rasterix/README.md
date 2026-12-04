@@ -11,7 +11,7 @@ Verilator, and prints their actual versions. The observed container versions are
 GCC 13.3.0, CMake 3.28.3, and Verilator 5.020 (Debian package `5.020-1`). A named
 Docker volume (`zz9000-rasterix-harness-cache`) retains only the disposable clone
 and compiled model between runs; the worktree remains mounted read-only. The script
-clones RasterIX at `9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0` with submodules, and
+clones RasterIX at `3e2ee5aa5214b829c2a824250c445ce799ac8dc0` with submodules, and
 compares the vendored `rtl/rasterix/{RasterIX,Float,3rdParty}` dependency closure
 byte for byte against that checkout, except for the files named in
 [`rtl/rasterix/PATCHES.md`](../../rtl/rasterix/PATCHES.md). It substitutes the

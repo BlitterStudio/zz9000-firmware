@@ -74,7 +74,8 @@ module tb_texture_reader;
         .m_axi_arburst(arburst), .m_axi_arlock(arlock), .m_axi_arcache(arcache), .m_axi_arprot(arprot),
         .m_axi_arvalid(arvalid), .m_axi_arready(arready),
         .m_axi_rid(rid), .m_axi_rdata(rdata), .m_axi_rresp(2'b00), .m_axi_rlast(rlast),
-        .m_axi_rvalid(rvalid), .m_axi_rready(rready)
+        .m_axi_rvalid(rvalid), .m_axi_rready(rready),
+        .memoryTransactionsPending()
     );
 
     // ---------------------------------------------------------------- memory

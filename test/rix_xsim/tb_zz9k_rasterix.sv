@@ -895,6 +895,8 @@ module tb_zz9k_rasterix;
                             11: expected = 8'h0a; // Depth fail; color unchanged.
                             12: begin expected = 8'h0b; rgb565 = 16'h07e0; end // Depth pass.
                             13: begin expected = 8'h0f; rgb565 = 16'h001f; end // Read after draw/clear.
+                            15: begin expected = 8'h0c; rgb565 = 16'hffff; end // Six back-to-back INCR triangles on 0xa6.
+                            16: begin expected = 8'h0b; rgb565 = 16'hffff; end // Six back-to-back INCR triangles on 0xa5.
                             default: ;
                         endcase
                     end
@@ -1845,10 +1847,11 @@ module tb_zz9k_rasterix;
                 if (status[1]) begin
 `ifdef RASTERIX_VARIANT_EF
                     /* EF STATUS.IDLE only reports the command FIFO and the
-                     * memory-transaction counters drained; the StreamFramebuffer
-                     * memset engines start a few cycles after FIFO acceptance
-                     * and keep running past it.  The parser holds
-                     * FB_CONTROL_WAITFOREND until every selected buffer
+                     * memory-transaction counters drained; the framebuffer
+                     * clear engine of the render core starts a few cycles
+                     * after FIFO acceptance and keeps running past it.  The
+                     * parser holds FB_CONTROL_WAITFOREND and
+                     * FB_CONTROL_CLEAR_WAITFOREND until every selected buffer
                      * reported applied, so settle first, then gate on the
                      * parser being back between commands with idle still set. */
                     command_complete = 0;
@@ -1858,6 +1861,7 @@ module tb_zz9k_rasterix;
                         axi_read(16'h000c, status);
                         if (status[1] &&
                             (dut.renderer.rixef.graphicCore.commandParser.fbControlState == 0) &&
+                            (dut.renderer.rixef.graphicCore.commandParser.fbControlClearState == 0) &&
                             (dut.renderer.rixef.graphicCore.commandParser.state == 1) &&
                             !dut.renderer.rixef.graphicCore.rasterizerRunning &&
                             !dut.renderer.rixef.graphicCore.pixelInPipeline &&

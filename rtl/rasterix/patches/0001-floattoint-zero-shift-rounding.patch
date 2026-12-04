@@ -1,7 +1,7 @@
-diff --git a/Float/rtl/float/FloatToInt.v b/Float/rtl/float/FloatToInt.v
+diff --git a/rtl/rasterix/Float/rtl/float/FloatToInt.v b/rtl/rasterix/Float/rtl/float/FloatToInt.v
 index f9cb6366..523b3b5f 100644
---- a/Float/rtl/float/FloatToInt.v
-+++ b/Float/rtl/float/FloatToInt.v
+--- a/rtl/rasterix/Float/rtl/float/FloatToInt.v
++++ b/rtl/rasterix/Float/rtl/float/FloatToInt.v
 @@ -106,7 +106,13 @@ module FloatToInt
          end
          else 

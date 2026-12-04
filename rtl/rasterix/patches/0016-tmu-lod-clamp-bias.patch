@@ -1,12 +1,12 @@
 diff --git a/rtl/rasterix/RasterIX/LodCalculator.v b/rtl/rasterix/RasterIX/LodCalculator.v
-index d1c64522..cc0362dd 100644
+index 044708b6..cc0362dd 100644
 --- a/rtl/rasterix/RasterIX/LodCalculator.v
 +++ b/rtl/rasterix/RasterIX/LodCalculator.v
 @@ -25,7 +25,7 @@
  //  -------------------------
  //
  // Pipelined: yes
--// Depth: 2 cycles
+-// Depth: 1 cycles
 +// Depth: 3 cycles
  module LodCalculator
  #(
@@ -28,18 +28,13 @@ index d1c64522..cc0362dd 100644
      output wire                         s_ready,
      input  wire                         s_valid,
      input  wire [USER_WIDTH - 1 : 0]    s_user,
-@@ -59,17 +69,20 @@ module LodCalculator
+@@ -59,33 +69,79 @@ module LodCalculator
      wire [31 : 0] diffT = s_texelT - s_texelTxy;
      wire [14 : 0] diffUnsignedS = diffS[31] ? ~diffS[0 +: 15] + 1 : diffS[0 +: 15];
      wire [14 : 0] diffUnsignedT = diffT[31] ? ~diffT[0 +: 15] + 1 : diffT[0 +: 15];
--    // ZZ9000: the texel step is kept to half a texel, and the level is
--    // log2 of it rounded at 1.5 * 2^k, near OpenGL's sqrt(2) * 2^k.  Upstream
--    // took whole texels and picked level 1 for any step of one texel, so a
--    // texture drawn 1:1 (2D text, HUD) was sampled from its half-size level.
--    // Two register stages (step, then level) keep the wider compare off the
--    // 100 MHz critical path; every output travels with its user data.
--    wire [ 8 : 0] diffU = diffUnsignedS[6 +: 9] >> (8 - s_textureSizeWidth);
--    wire [ 8 : 0] diffV = diffUnsignedT[6 +: 9] >> (8 - s_textureSizeHeight);
+-    wire [ 7 : 0] diffU = diffUnsignedS[7 +: 8] >> (8 - s_textureSizeWidth);
+-    wire [ 7 : 0] diffV = diffUnsignedT[7 +: 8] >> (8 - s_textureSizeHeight);
+-    wire [ 7 : 0] diffMax = diffV | diffU;
 +    // ZZ9000: the level is log2 of the texel step rounded at 1.5 * 2^k, near
 +    // OpenGL's sqrt(2) * 2^k.  Upstream took whole texels and picked level 1
 +    // for any step of one texel, so a texture drawn 1:1 (2D text, HUD) was
@@ -51,19 +46,36 @@ index d1c64522..cc0362dd 100644
 +    // critical path; every output travels with its user data.
 +    wire [22 : 0] diffU = { 8'h0, diffUnsignedS } << s_textureSizeWidth;
 +    wire [22 : 0] diffV = { 8'h0, diffUnsignedT } << s_textureSizeHeight;
- 
--    reg [ 8 : 0]                step0_diffU;
--    reg [ 8 : 0]                step0_diffV;
++
 +    reg [22 : 0]                step0_diffU;
 +    reg [22 : 0]                step0_diffV;
-     reg                         step0_enable;
-     reg                         step0_valid;
-     reg [USER_WIDTH - 1 : 0]    step0_user;
-@@ -83,39 +96,52 @@ module LodCalculator
-         step0_user <= s_user;
-     end
++    reg                         step0_enable;
++    reg                         step0_valid;
++    reg [USER_WIDTH - 1 : 0]    step0_user;
++
+     always @(posedge aclk)
+-    if (ce) begin : Mux
+-        reg [ 3 : 0] lodReg;
+-        casez (diffMax)
+-            8'b00000000: lodReg = 0;
+-            8'b00000001: lodReg = 1;
+-            8'b0000001?: lodReg = 2;
+-            8'b000001??: lodReg = 3;
+-            8'b00001???: lodReg = 4;
+-            8'b0001????: lodReg = 5;
+-            8'b001?????: lodReg = 6;
+-            8'b01??????: lodReg = 7;
+-            8'b1???????: lodReg = 8;
+-        endcase
++    if (ce) begin
++        step0_diffU <= diffU;
++        step0_diffV <= diffV;
++        step0_enable <= confEnable;
++        step0_valid <= s_valid;
++        step0_user <= s_user;
++    end
  
--    wire [ 8 : 0] diffMax = (step0_diffU > step0_diffV) ? step0_diffU : step0_diffV;
+-        if (confEnable)
 +    // Step in units of 2^-22 texel when the mantissa is 128 (no fractional
 +    // bias).
 +    wire [22 : 0] diffMax = (step0_diffU > step0_diffV) ? step0_diffU : step0_diffV;
@@ -72,36 +84,14 @@ index d1c64522..cc0362dd 100644
 +    reg                         step1_valid;
 +    reg [USER_WIDTH - 1 : 0]    step1_user;
 +
-     always @(posedge aclk)
--    if (ce) begin : Mux
--        reg [ 3 : 0] lodReg;
--        casez (diffMax) // half texels
--            9'b00000000?: lodReg = 0;
--            9'b000000010: lodReg = 0;
--            9'b000000011: lodReg = 1;
--            9'b00000010?: lodReg = 1;
--            9'b00000011?: lodReg = 2;
--            9'b0000010??: lodReg = 2;
--            9'b0000011??: lodReg = 3;
--            9'b000010???: lodReg = 3;
--            9'b000011???: lodReg = 4;
--            9'b00010????: lodReg = 4;
--            9'b00011????: lodReg = 5;
--            9'b0010?????: lodReg = 5;
--            9'b0011?????: lodReg = 6;
--            9'b010??????: lodReg = 6;
--            9'b011??????: lodReg = 7;
--            9'b10???????: lodReg = 7;
--            9'b11???????: lodReg = 8;
--        endcase
++    always @(posedge aclk)
 +    if (ce) begin
 +        step1_scaled <= diffMax * confBiasMantissa;
 +        step1_enable <= step0_enable;
 +        step1_valid <= step0_valid;
 +        step1_user <= step0_user;
 +    end
- 
--        if (step0_enable)
++
 +    // floor(log2(X / 3)) for X > 0: with p the leading one of X, X >= 3 * 2^(p - 1)
 +    // exactly when bit p - 1 is set.  Level k >= 1 needs X * 2^e >= 3 * 2^(k + 20),
 +    // so the level is floor(log2(X / 3)) + e - 20.
@@ -133,8 +123,8 @@ index d1c64522..cc0362dd 100644
 -            m_lod <= 0;
 +            m_lod <= level[3 : 0];
          end
--        m_valid <= step0_valid;
--        m_user <= step0_user;
+-        m_valid <= s_valid;
+-        m_user <= s_user;
 +        m_valid <= step1_valid;
 +        m_user <= step1_user;
      end
@@ -172,42 +162,8 @@ index 1762a567..4c6abb6b 100644
                  .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS]),
  
                  .m_tr_valid(m_tr1_valid),
-diff --git a/rtl/rasterix/RasterIX/RasterIXRenderCore.v b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
-index 6c7aeb4a..15f669cd 100644
---- a/rtl/rasterix/RasterIX/RasterIXRenderCore.v
-+++ b/rtl/rasterix/RasterIX/RasterIXRenderCore.v
-@@ -485,6 +485,8 @@ module RasterIXRenderCore #(
-     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confRenderResolution;
-     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvConfig;
-     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureConfig;
-+    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU0TextureLod;
-+    wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TextureLod;
-     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confTMU1TexEnvColor;
-     wire [OP_RENDER_CONFIG_REG_WIDTH - 1 : 0]   confStencilBufferConfig;
-     assign confFeatureEnable = renderConfigs[OP_RENDER_CONFIG_FEATURE_ENABLE +: OP_RENDER_CONFIG_REG_WIDTH];
-@@ -495,6 +497,8 @@ module RasterIXRenderCore #(
-     assign confTMU0TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU0_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
-     assign confTMU1TexEnvConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV +: OP_RENDER_CONFIG_REG_WIDTH];
-     assign confTMU1TextureConfig = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG +: OP_RENDER_CONFIG_REG_WIDTH];
-+    assign confTMU0TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU0_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
-+    assign confTMU1TextureLod = renderConfigs[OP_RENDER_CONFIG_TMU1_TEXTURE_LOD +: OP_RENDER_CONFIG_REG_WIDTH];
-     assign confTMU1TexEnvColor = renderConfigs[OP_RENDER_CONFIG_TMU1_TEX_ENV_COLOR +: OP_RENDER_CONFIG_REG_WIDTH];
-     assign confScissorStartXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_START_XY +: OP_RENDER_CONFIG_REG_WIDTH];
-     assign confScissorEndXY = renderConfigs[OP_RENDER_CONFIG_SCISSOR_END_XY +: OP_RENDER_CONFIG_REG_WIDTH];
-@@ -1436,9 +1440,11 @@ module RasterIXRenderCore #(
-         .confStencilBufferConfig(confStencilBufferConfig),
-         .confTMU0TexEnvConfig(confTMU0TexEnvConfig),
-         .confTMU0TextureConfig(confTMU0TextureConfig),
-+        .confTMU0TextureLod(confTMU0TextureLod),
-         .confTMU0TexEnvColor(confTMU0TexEnvColor),
-         .confTMU1TexEnvConfig(confTMU1TexEnvConfig),
-         .confTMU1TextureConfig(confTMU1TextureConfig),
-+        .confTMU1TextureLod(confTMU1TextureLod),
-         .confTMU1TexEnvColor(confTMU1TexEnvColor),
- 
-         .s_attrb_tready(alrp_tready),
 diff --git a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
-index 66aea9fd..04132617 100644
+index 43d99e63..fb0a747d 100644
 --- a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 +++ b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 @@ -70,7 +70,10 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
@@ -222,7 +178,37 @@ index 66aea9fd..04132617 100644
  
  
  
-@@ -305,6 +308,25 @@ localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA4444 = 0;
+@@ -284,10 +287,13 @@ localparam RENDER_CONFIG_TMU_TEX_ENV_SHIFT_ALPHA_SIZE = 2;
+ 
+ // OP_RENDER_CONFIG_TMU0_TEXTURE_CONFIG
+ // OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG
+-//  +---------------------------------------------------------------------------------------------------------------------------------+
+-//  | 16'hx reserved | 4'hx pixel format | 1'hx min filter | 1'hx mag filter | 1'hx clamp t | 1'hx clamp s | 4'hx height | 4'hx width |
+-//  +---------------------------------------------------------------------------------------------------------------------------------+
++//  +----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
++//  | 12'hx reserved | 1'hx border t | 1'hx border s | 1'hx mirror t | 1'hx mirror s | 4'hx pixel format | 1'hx min filter | 1'hx mag filter | 1'hx clamp t | 1'hx clamp s | 4'hx height | 4'hx width |
++//  +----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+ // Texture hight and width are in power of two minus one, means: 4'b0 = 1px, 4'b1 = 2px, 4'b10 = 8px ...
++// ZZ9000: mirror selects GL_MIRRORED_REPEAT on an axis whose clamp bit is clear.  Border
++// selects GL_CLAMP_TO_BORDER on an axis whose clamp bit is set: a filter tap outside the
++// texture reads the stored texel value zero.
+ localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS = 0;
+ localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE = 4;
+ localparam RENDER_CONFIG_TMU_TEXTURE_HEIGHT_POS = RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS + RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE;
+@@ -302,11 +308,38 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
+ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE = 1;
+ localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS = RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS + RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE;
+ localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE = 4;
++localparam RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_POS = RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS + RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE;
++localparam RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_SIZE = 1;
++localparam RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_POS = RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_POS + RENDER_CONFIG_TMU_TEXTURE_MIRROR_S_SIZE;
++localparam RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_SIZE = 1;
++localparam RENDER_CONFIG_TMU_TEXTURE_BORDER_S_POS = RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_POS + RENDER_CONFIG_TMU_TEXTURE_MIRROR_T_SIZE;
++localparam RENDER_CONFIG_TMU_TEXTURE_BORDER_S_SIZE = 1;
++localparam RENDER_CONFIG_TMU_TEXTURE_BORDER_T_POS = RENDER_CONFIG_TMU_TEXTURE_BORDER_S_POS + RENDER_CONFIG_TMU_TEXTURE_BORDER_S_SIZE;
++localparam RENDER_CONFIG_TMU_TEXTURE_BORDER_T_SIZE = 1;
+ 
+ localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA4444 = 0;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGBA5551 = 1;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_RGB565 = 2;
  
@@ -249,10 +235,10 @@ index 66aea9fd..04132617 100644
  //  +-----------------------------------------+
  //  | 5'hx reserved | 11'h y | 16'hx reserved |
 diff --git a/rtl/rasterix/RasterIX/RegisterBank.v b/rtl/rasterix/RasterIX/RegisterBank.v
-index de990b25..201a9023 100644
+index 80adf2e8..abb13ab7 100644
 --- a/rtl/rasterix/RasterIX/RegisterBank.v
 +++ b/rtl/rasterix/RasterIX/RegisterBank.v
-@@ -57,6 +57,18 @@ module RegisterBank
+@@ -56,6 +56,18 @@ module RegisterBank
      reg [BANK_REG_WIDTH - 1 : 0] registerMem [0 : BANK_SIZE - 1];
      reg [INDEX_WIDTH - 1 : 0] registerIndex;
  
@@ -271,51 +257,3 @@ index de990b25..201a9023 100644
      always @(posedge aclk)
      begin : Copy
          integer i;
-diff --git a/rtl/rasterix/RasterIX/TextureMappingUnit.v b/rtl/rasterix/RasterIX/TextureMappingUnit.v
-index 3da1a3ab..34bd7cba 100644
---- a/rtl/rasterix/RasterIX/TextureMappingUnit.v
-+++ b/rtl/rasterix/RasterIX/TextureMappingUnit.v
-@@ -19,7 +19,7 @@
- // It samples a texel from the texture memory, filters it and 
- // executes the texture environment.
- // Pipelined: yes
--// Depth: 13 cycles
-+// Depth: 14 cycles
- module TextureMappingUnit
- #(
-     parameter USER_WIDTH  = 1,
-@@ -43,6 +43,8 @@ module TextureMappingUnit
-     input  wire [31 : 0]                confFunc, // See TexEnv for more documentation
-     input  wire [PIXEL_WIDTH - 1 : 0]   confTextureEnvColor, // CONSTANT
-     input  wire [31 : 0]                confTextureConfig,
-+    // ZZ9000: level clamps and LOD bias, see OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
-+    input  wire [31 : 0]                confTextureLod,
-     input  wire                         confEnable,
- 
-     // Texture memory read address channel
-@@ -94,6 +96,14 @@ module TextureMappingUnit
-     wire                        step0_valid;
-     wire [USER_WIDTH - 1 : 0]   step0_user;
- 
-+    // ZZ9000: with the LOD register disabled the calculator selects levels as
-+    // before: no bias (2^0 * 128 / 128) and levels 0 to 15.
-+    wire       lodEnable = confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS];
-+    wire [3:0] lodMinLevel = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE] : 4'd0;
-+    wire [3:0] lodMaxLevel = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_SIZE] : 4'd15;
-+    wire [7:0] lodBiasMantissa = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE] : 8'd128;
-+    wire [5:0] lodBiasExponent = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE] : 6'd0;
-+
-     generate 
-         if (ENABLE_LOD_CALC)
-         begin
-@@ -104,6 +114,10 @@ module TextureMappingUnit
-                 .resetn(resetn),
- 
-                 .confEnable(confTextureConfig[RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS +: RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE]),
-+                .confMinLevel(lodMinLevel),
-+                .confMaxLevel(lodMaxLevel),
-+                .confBiasMantissa(lodBiasMantissa),
-+                .confBiasExponent(lodBiasExponent),
- 
-                 .s_valid(s_valid),
-                 .s_ready(s_ready),

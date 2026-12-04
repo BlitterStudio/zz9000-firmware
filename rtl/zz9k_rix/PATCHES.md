@@ -25,3 +25,12 @@ read-only CSR `0x54` returns `0x53544e31` (`STN1`). With the default it passes
 `xgui/zz9k_rasterix_v1_0.tcl`) exposes the parameter and `zz9000_project.tcl`
 sets it from `--rasterix-stencil`. The renderer changes behind it are
 `patches/0012-ef-stencil-write-mask.patch` in `rtl/rasterix/PATCHES.md`.
+
+## RasterIX idle output and fence command
+
+`RasterIX_EF` now has an `idle` output (command stream executed, no AXI
+transaction outstanding) and the command stream a `FENCE` operation that waits
+for the same condition. The wrapper leaves `idle` unconnected: `STATUS.IDLE`
+keeps its own definition and the colour swap is not delayed, as before. A driver
+that wants a frame fence can send `FENCE` before the swap command, or the wrapper
+can later gate `swap_fb` on `idle`; either changes swap timing on the card.

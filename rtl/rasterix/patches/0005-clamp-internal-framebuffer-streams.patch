@@ -1,42 +1,46 @@
-diff --git a/RasterIX/InternalFramebufferCommandHandler.v b/RasterIX/InternalFramebufferCommandHandler.v
---- a/RasterIX/InternalFramebufferCommandHandler.v
-+++ b/RasterIX/InternalFramebufferCommandHandler.v
-@@ -123,11 +123,17 @@ module InternalFramebufferCommandHandler
-     localparam COMMAND_MEMSET = 2;
-     localparam COMMAND_READ = 3;
+diff --git a/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v b/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
+index a65aa6d8..158a2588 100644
+--- a/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
++++ b/rtl/rasterix/RasterIX/InternalFramebufferCommandHandler.v
+@@ -106,16 +106,24 @@ module InternalFramebufferCommandHandler
+     reg  [MEM_ADDR_WIDTH - 1 : 0]       cmdMemAddr;
+     wire [MEM_ADDR_WIDTH - 1 : 0]       cmdMemAddrNext = cmdMemAddr + 1;
+     wire [TRANSFER_SIZE_WIDTH - 1 : 0]  cmdMemAddrNextExtended =
+-        { { (TRANSFER_SIZE_WIDTH - MEM_ADDR_WIDTH) { 1'b0 } }, cmdMemAddrNext };
++        { { (TRANSFER_SIZE_WIDTH - MEM_ADDR_WIDTH) { 1'b0 } }, cmdMemAddr } + 1;
+     reg  [TRANSFER_SIZE_WIDTH - 1 : 0]  cmdFbSizeInBeats;
      
--    // State variables
-+    // The internal address has no representation for the last beat.  Keep
-+    // the stream count one bit wider so a complete band is explicit instead
-+    // of being represented as zero after truncation.
-+    localparam [MEM_ADDR_WIDTH : 0] MAX_MEM_BEATS = 1 << MEM_ADDR_WIDTH;
-+    wire [FB_SIZE_IN_PIXEL_LG - PIXEL_PER_BEAT_LOG2 - 1 : 0] cmdSizeInBeats = cmdSize >> PIXEL_PER_BEAT_LOG2;
-+    wire [MEM_ADDR_WIDTH : 0] cmdSizeInBeatsClamped =
-+        (cmdSizeInBeats > MAX_MEM_BEATS) ? MAX_MEM_BEATS : cmdSizeInBeats[MEM_ADDR_WIDTH : 0];
-     reg  [MEM_ADDR_WIDTH - 1 : 0]   cmdMemAddr;
--    wire [MEM_ADDR_WIDTH - 1 : 0]   cmdMemAddrNext = cmdMemAddr + 1;
-+    wire [MEM_ADDR_WIDTH : 0]       cmdMemAddrNext = { 1'b0, cmdMemAddr } + 1;
-     reg  [5 : 0]                    cmdState;
--    reg  [MEM_ADDR_WIDTH - 1 : 0]   cmdFbSizeInBeats;
-+    reg  [MEM_ADDR_WIDTH : 0]       cmdFbSizeInBeats;
+     // State variables
+     reg  [1 : 0]                        cmdState;
++
++    // A stream longer than the internal memory is clamped to the memory. The
++    // internal address has no representation for the last beat, so the beat
++    // counters are one bit wider: a complete band is explicit instead of being
++    // represented as zero after truncation.
++    localparam [TRANSFER_SIZE_WIDTH - 1 : 0] MAX_MEM_BEATS = 1 << MEM_ADDR_WIDTH;
      
-     // Scissor variables
-     reg  [X_BIT_WIDTH - 1 : 0]      scissorX;
-@@ -204,7 +210,7 @@ module InternalFramebufferCommandHandler
-                 scissorX <= 0;
+     // AXI writes use fixed 16-beat bursts; keep that padding internal to the IF transfer.
+     wire [TRANSFER_SIZE_WIDTH - 1 : 0]  roundedCmdSize =
+         ({ 1'b0, cmdSize } + AXI_BURST_PIXEL_COUNT - 1) & ~(AXI_BURST_PIXEL_COUNT - 1);
+     wire [TRANSFER_SIZE_WIDTH - 1 : 0]  cmdTransferBeats = roundedCmdSize >> PIXEL_PER_BEAT_LOG2;
++    wire [TRANSFER_SIZE_WIDTH - 1 : 0]  cmdTransferBeatsClamped =
++        (cmdTransferBeats > MAX_MEM_BEATS) ? MAX_MEM_BEATS : cmdTransferBeats;
+ 
+     // Pixel offsets preserve the exact logical size despite padded transport beats.
+     reg  [FB_SIZE_IN_PIXEL_LG : 0]      pixelOffset;
+@@ -178,13 +186,13 @@ module InternalFramebufferCommandHandler
+                 pixelOffset <= 0;
                  writeEnablePort <= 0;
  
--                cmdFbSizeInBeats <= cmdSize[PIXEL_PER_BEAT_LOG2 +: MEM_ADDR_WIDTH];
-+                cmdFbSizeInBeats <= cmdSizeInBeatsClamped;
+-                cmdFbSizeInBeats <= cmdTransferBeats;
++                cmdFbSizeInBeats <= cmdTransferBeatsClamped;
  
                  if (apply && !m_avalid)
                  begin
-@@ -225,7 +231,7 @@ module InternalFramebufferCommandHandler
-                         cmdState <= COMMAND_MEMSET;
-                     end
+                     applied <= 0;
  
--                    m_abeats <= { 12'b0, cmdSize } >> PIXEL_PER_BEAT_LOG2;
-+                    m_abeats <= cmdSizeInBeatsClamped;
+-                    m_abeats <= { { (ADDR_WIDTH - TRANSFER_SIZE_WIDTH) { 1'b0 } }, cmdTransferBeats };
++                    m_abeats <= { { (ADDR_WIDTH - TRANSFER_SIZE_WIDTH) { 1'b0 } }, cmdTransferBeatsClamped };
                      m_aaddr <= cmdAddr;
  
                      if (cmdCommit)

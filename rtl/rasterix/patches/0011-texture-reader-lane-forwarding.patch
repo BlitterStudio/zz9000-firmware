@@ -1,7 +1,7 @@
-diff --git a/RasterIX/TextureCacheDirectMapped.v b/RasterIX/TextureCacheDirectMapped.v
-index 23d476e9..f6140c2c 100644
---- a/RasterIX/TextureCacheDirectMapped.v
-+++ b/RasterIX/TextureCacheDirectMapped.v
+diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v b/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
+index c94cf214..7f6015ef 100644
+--- a/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
++++ b/rtl/rasterix/RasterIX/TextureCacheDirectMapped.v
 @@ -17,8 +17,11 @@
  
  // Direct-mapped texture cache which interfaces with the AXI memory system.
@@ -42,38 +42,35 @@ index 23d476e9..f6140c2c 100644
 -    wire                        controllerReady;
 -    wire                        controllerCmd;
 -    wire [ADDR_WIDTH - 1 : 0]   controllerAddr;
--
--    wire                        contextSlaveReady;
--    wire                        contextMasterReady;
--
--    wire                        commandFifoFull;
--    wire                        commandFifoEmpty;
--    wire                        commandFifoCmd;
--    wire [ADDR_WIDTH - 1 : 0]   commandFifoAddr;
--
--    wire                        readFifoFull;
--    wire                        readFifoEmpty;
--    wire [ID_WIDTH - 1 : 0]     readFifoId;
--    wire [DATA_WIDTH - 1 : 0]   readFifoData;
--    wire [1 : 0]                readFifoResponse;
--    wire                        readFifoLast;
 +    wire                            controllerValid;
 +    wire                            controllerReady;
 +    wire                            controllerCmd;
 +    wire [ 1 : 0]                   controllerRead;
 +    wire                            controllerEmit;
 +    wire [2 * ADDR_WIDTH - 1 : 0]   controllerAddr;
-+
+ 
+-    wire                        contextSlaveReady;
+-    wire                        contextMasterReady;
 +    wire                            contextSlaveReady;
 +    wire                            contextMasterReady;
-+
+ 
+-    wire                        commandFifoFull;
+-    wire                        commandFifoEmpty;
+-    wire                        commandFifoCmd;
+-    wire [ADDR_WIDTH - 1 : 0]   commandFifoAddr;
 +    wire                            commandFifoFull;
 +    wire                            commandFifoEmpty;
 +    wire                            commandFifoCmd;
 +    wire [ 1 : 0]                   commandFifoRead;
 +    wire                            commandFifoEmit;
 +    wire [2 * ADDR_WIDTH - 1 : 0]   commandFifoAddr;
-+
+ 
+-    wire                        readFifoFull;
+-    wire                        readFifoEmpty;
+-    wire [ID_WIDTH - 1 : 0]     readFifoId;
+-    wire [DATA_WIDTH - 1 : 0]   readFifoData;
+-    wire [1 : 0]                readFifoResponse;
+-    wire                        readFifoLast;
 +    wire                            readFifoFull;
 +    wire                            readFifoEmpty;
 +    wire [ID_WIDTH - 1 : 0]         readFifoId;
@@ -117,7 +114,7 @@ index 23d476e9..f6140c2c 100644
              assign commandFifoAddr = controllerAddr;
              assign commandFifoEmpty = !controllerValid;
              assign commandFifoFull = 1'b0;
-@@ -171,6 +186,8 @@ module TextureCacheDirectMapped #(
+@@ -172,6 +187,8 @@ module TextureCacheDirectMapped #(
                  .i_wr(controllerValid && controllerReady),
                  .i_data({ 
                      controllerAddr,
@@ -126,7 +123,7 @@ index 23d476e9..f6140c2c 100644
                      controllerCmd
                  }),
                  .o_full(commandFifoFull),
-@@ -178,6 +195,8 @@ module TextureCacheDirectMapped #(
+@@ -179,6 +196,8 @@ module TextureCacheDirectMapped #(
                  .i_rd(!commandFifoEmpty && contextSlaveReady),
                  .o_data({ 
                      commandFifoAddr,
@@ -135,10 +132,10 @@ index 23d476e9..f6140c2c 100644
                      commandFifoCmd
                  }),
                  .o_empty(commandFifoEmpty)
-diff --git a/RasterIX/TextureCacheDirectMappedContext.v b/RasterIX/TextureCacheDirectMappedContext.v
-index 5c0fa312..99b082bd 100644
---- a/RasterIX/TextureCacheDirectMappedContext.v
-+++ b/RasterIX/TextureCacheDirectMappedContext.v
+diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v b/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
+index 9c4e7a01..99b082bd 100644
+--- a/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
++++ b/rtl/rasterix/RasterIX/TextureCacheDirectMappedContext.v
 @@ -17,8 +17,16 @@
  
  // Direct-mapped texture cache context which manages the cache and handles read requests.
@@ -177,7 +174,7 @@ index 5c0fa312..99b082bd 100644
 +    input  wire                             s_tc_emit,      // The output transfer is complete after this read
 +    input  wire [2 * ADDR_WIDTH - 1 : 0]    s_tc_addr,      // Byte address of slot { B, A }
  
--    output reg  [TEXEL_WIDTH - 1 : 0]       m_tc_texel,
+-    output wire [TEXEL_WIDTH - 1 : 0]       m_tc_texel,
 +    output reg  [2 * TEXEL_WIDTH - 1 : 0]   m_tc_texel,     // { slot B, slot A }
      output reg                              m_tc_valid,
      input  wire                             m_tc_ready,
@@ -193,7 +190,7 @@ index 5c0fa312..99b082bd 100644
      function [ADDR_WIDTH - 1 : 0] GetCacheGroupAddress;
          input [ADDR_WIDTH - 1 : 0] addr;
          begin
-@@ -75,58 +91,103 @@ module TextureCacheDirectMappedContext #(
+@@ -75,31 +91,31 @@ module TextureCacheDirectMappedContext #(
          end
      endfunction
  
@@ -227,21 +224,19 @@ index 5c0fa312..99b082bd 100644
      endfunction
  
      function [TEXEL_WIDTH - 1 : 0] GetTexel;
+-        input [DATA_WIDTH - 1 : 0] word;
 -        input [ADDR_WIDTH - 1 : 0] addr;
 -        localparam TEXEL_OFFSET_WIDTH = (DATA_WIDTH / TEXEL_WIDTH) > 1
 -                                      ? $clog2(DATA_WIDTH / TEXEL_WIDTH)
 -                                      : 1;
--        reg [DATA_WIDTH - 1 : 0] word;
 -        reg [DATA_WIDTH - 1 : 0] shiftedWord;
 +        input [DATA_WIDTH - 1 : 0]          word;
 +        input [TEXEL_OFFSET_WIDTH - 1 : 0]  offset;
 +        reg   [DATA_WIDTH - 1 : 0]          shiftedWord;
          integer texelShift;
          begin
--            word = rCacheMemory[GetWordAddress(addr)];
              if (DATA_WIDTH == TEXEL_WIDTH)
-             begin
-                 texelShift = 0;
+@@ -108,73 +124,70 @@ module TextureCacheDirectMappedContext #(
              end
              else
              begin
@@ -254,6 +249,8 @@ index 5c0fa312..99b082bd 100644
      endfunction
  
 -    reg  [DATA_WIDTH - 1 : 0]       rCacheMemory [0 : (CACHE_SIZE / (DATA_WIDTH / 8)) - 1];
+-    reg  [DATA_WIDTH - 1 : 0]       rReadWord;
+-    reg  [ADDR_WIDTH - 1 : 0]       rReadAddr;
 -
      reg                             rSkidValid;
      reg                             rSkidCmd;
@@ -275,29 +272,69 @@ index 5c0fa312..99b082bd 100644
 +    reg  [TEXEL_OFFSET_WIDTH - 1 : 0] rReadOffsetB;
 +    reg  [DATA_WIDTH - 1 : 0]       rReadWordA;
 +    reg  [DATA_WIDTH - 1 : 0]       rReadWordB;
-+
+ 
+-    wire [LG_CACHE_WORDS - 1 : 0]   wMemWriteAddr = GetWordAddress(GetCacheGroupAddress(rAxiAddr) + rI);
+-    wire [LG_CACHE_WORDS - 1 : 0]   wMemReadAddr = GetWordAddress(wAddr);
+-    wire                            wMemWrite = m_axi_rready && m_axi_rvalid;
+-    wire                            wLastBeat = rI == (CACHE_LINE_SIZE - (DATA_WIDTH / 8));
+-    wire                            wCanAccept = (ENABLE_EARLY_FETCH || !m_axi_rready) && (!m_tc_valid || m_tc_ready);
+-    wire                            wRequestValid = s_tc_valid || rSkidValid;
+-    wire                            wLoadCmd = wCmd == LOAD_CACHE_LINE;
+-    wire                            wReadCmd = wCmd == READ_CACHE_ENTRY;
+-    wire                            wWordPending = m_axi_rready && (GetWordAddress(rI) <= GetWordAddress(GetByteAddress(wAddr)));
 +    wire                            wCmd  = rSkidValid ? rSkidCmd  : s_tc_cmd;
 +    wire [ 1 : 0]                   wRead = rSkidValid ? rSkidRead : s_tc_read;
 +    wire                            wEmit = rSkidValid ? rSkidEmit : s_tc_emit;
 +    wire [2 * ADDR_WIDTH - 1 : 0]   wAddr = rSkidValid ? rSkidAddr : s_tc_addr;
 +    wire [ADDR_WIDTH - 1 : 0]       wAddrA = wAddr[0 +: ADDR_WIDTH];
 +    wire [ADDR_WIDTH - 1 : 0]       wAddrB = wAddr[ADDR_WIDTH +: ADDR_WIDTH];
-+
+ 
+-    wire                            wMemRead = wCanAccept && wRequestValid && wReadCmd && !wWordPending;
 +    // The output stage takes the read of the memory stage when it is free
 +    wire                            wOutputFree = !m_tc_valid || m_tc_ready;
 +    // The memory stage takes a new read when its read moves on
 +    wire                            wReadAdvance = !rReadValid || wOutputFree;
-+
+ 
+-    assign m_tc_texel = GetTexel(rReadWord, rReadAddr);
 +    // The word of a read is not loaded yet while the cache line is filled. rI is below the
 +    // line size while a fill runs, therefore only the word index within the line is compared.
 +    wire [LINE_WORDS_LG - 1 : 0]    wFillWord = rI[LG_DATA_BYTES +: LINE_WORDS_LG];
 +    wire                            wWaitFillA = m_axi_rready && (wFillWord <= wAddrA[LG_DATA_BYTES +: LINE_WORDS_LG]);
 +    wire                            wWaitFillB = m_axi_rready && (wFillWord <= wAddrB[LG_DATA_BYTES +: LINE_WORDS_LG]);
 +    wire                            wWaitFill = (wRead[0] && wWaitFillA) || (wRead[1] && wWaitFillB);
-+
+ 
+-    generate
+-        if (ENABLE_EARLY_FETCH)
+-        begin : gen_dual_port
+-            always @(posedge aclk)
+-            begin
+-                if (wMemWrite)
+-                begin
+-                    rCacheMemory[wMemWriteAddr] <= m_axi_rdata;
+-                end
+-                if (wMemRead)
+-                begin
+-                    rReadWord <= rCacheMemory[wMemReadAddr];
+-                end
+-            end
+-        end
+-        else
+-        begin : gen_single_port
+-            wire [LG_CACHE_WORDS - 1 : 0] wMemAddr = m_axi_rready ? wMemWriteAddr : wMemReadAddr;
 +    wire                            wWrite = m_axi_rready && m_axi_rvalid;
 +    wire [LG_CACHE_WORDS - 1 : 0]   wWriteWord = GetWordAddress(GetCacheGroupAddress(rAxiAddr) + rI);
-+
+ 
+-            always @(posedge aclk)
+-            begin
+-                if (wMemWrite)
+-                begin
+-                    rCacheMemory[wMemAddr] <= m_axi_rdata;
+-                end
+-                else if (wMemRead)
+-                begin
+-                    rReadWord <= rCacheMemory[wMemAddr];
+-                end
+-            end
 +    // Both memories are read at the same time. The output registers hold their
 +    // value while the memory stage cannot advance. A word which is written
 +    // while it is read cannot be requested, because a read only waits for
@@ -308,7 +345,8 @@ index 5c0fa312..99b082bd 100644
 +        begin
 +            rCacheMemoryA[wWriteWord] <= m_axi_rdata;
 +            rCacheMemoryB[wWriteWord] <= m_axi_rdata;
-+        end
+         end
+-    endgenerate
 +        if (wReadAdvance)
 +        begin
 +            rReadWordA <= rCacheMemoryA[GetWordAddress(wAddrA)];
@@ -318,7 +356,7 @@ index 5c0fa312..99b082bd 100644
  
      always @(posedge aclk) 
      begin
-@@ -136,12 +197,34 @@ module TextureCacheDirectMappedContext #(
+@@ -184,12 +197,35 @@ module TextureCacheDirectMappedContext #(
              s_tc_ready   <= 1'b1;
              m_tc_valid   <= 1'b0;
              m_axi_rready <= 1'b0;
@@ -326,8 +364,7 @@ index 5c0fa312..99b082bd 100644
          end 
          else 
          begin
--            if ((ENABLE_EARLY_FETCH || !m_axi_rready) && 
--                (!m_tc_valid || (m_tc_valid && m_tc_ready)))
+-            if (wCanAccept)
 +            // Output stage: select the texels of the read
 +            if (wOutputFree)
 +            begin
@@ -345,6 +382,7 @@ index 5c0fa312..99b082bd 100644
 +            // Memory stage: the read of this stage moves to the output stage
 +            if (wReadAdvance)
              begin
+-                if (wRequestValid)
 +                rReadValid <= 1'b0;
 +            end
 +
@@ -352,10 +390,18 @@ index 5c0fa312..99b082bd 100644
 +            if ((ENABLE_EARLY_FETCH || !m_axi_rready) && wReadAdvance)
 +            begin
 +
-                 if (s_tc_valid || rSkidValid)
++                if (s_tc_valid || rSkidValid)
                  begin
                      if (rSkidValid)
-@@ -156,39 +239,39 @@ module TextureCacheDirectMappedContext #(
+                     begin
+@@ -197,45 +233,45 @@ module TextureCacheDirectMappedContext #(
+                         s_tc_ready   <= 1'b1;
+                     end
+                     
+-                    if (wLoadCmd)
++                    if (wCmd == LOAD_CACHE_LINE)
+                     begin
+                         if (m_axi_rready)
                          begin
                              rSkidAddr  <= wAddr;
                              rSkidCmd   <= wCmd;
@@ -374,9 +420,10 @@ index 5c0fa312..99b082bd 100644
 +                            rAxiAddr     <= wAddrA;
                          end
                      end
-                     else if (wCmd == READ_CACHE_ENTRY)
+-                    else if (wReadCmd)
++                    else if (wCmd == READ_CACHE_ENTRY)
                      begin
--                        if (m_axi_rready && (GetWordAddress(rI) <= GetWordAddress(GetByteAddress(wAddr))))
+-                        if (wWordPending)
 +                        if (wWaitFill)
                          begin
                              rSkidAddr  <= wAddr;
@@ -389,7 +436,7 @@ index 5c0fa312..99b082bd 100644
                          end
                          else
                          begin
--                            m_tc_texel <= GetTexel(wAddr);
+-                            rReadAddr  <= wAddr;
 -                            m_tc_valid <= 1'b1;
 +                            rReadValid   <= 1'b1;
 +                            rReadSlots   <= wRead;
@@ -406,7 +453,7 @@ index 5c0fa312..99b082bd 100644
              end
              else
              begin
-@@ -196,15 +279,16 @@ module TextureCacheDirectMappedContext #(
+@@ -243,15 +279,17 @@ module TextureCacheDirectMappedContext #(
                  begin
                      rSkidAddr  <= s_tc_addr;
                      rSkidCmd   <= s_tc_cmd;
@@ -417,25 +464,26 @@ index 5c0fa312..99b082bd 100644
                  end
              end
  
--            if (m_axi_rready && m_axi_rvalid)
+-            if (wMemWrite)
 +            if (wWrite)
              begin
                  rI <= rI + (DATA_WIDTH / 8);
--                rCacheMemory[GetWordAddress(GetCacheGroupAddress(rAxiAddr) + rI)] <= m_axi_rdata;
-                 if (rI == (CACHE_LINE_SIZE - (DATA_WIDTH / 8)))
+-                if (wLastBeat)
++                if (rI == (CACHE_LINE_SIZE - (DATA_WIDTH / 8)))
                  begin
                      m_axi_rready <= 1'b0;
-@@ -213,4 +297,4 @@ module TextureCacheDirectMappedContext #(
+                 end
+@@ -259,4 +297,4 @@ module TextureCacheDirectMappedContext #(
          end
      end
  
 -endmodule 
 \ No newline at end of file
 +endmodule
-diff --git a/RasterIX/TextureCacheDirectMappedController.v b/RasterIX/TextureCacheDirectMappedController.v
+diff --git a/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v b/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
 index 084acf24..3d855ffb 100644
---- a/RasterIX/TextureCacheDirectMappedController.v
-+++ b/RasterIX/TextureCacheDirectMappedController.v
+--- a/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
++++ b/rtl/rasterix/RasterIX/TextureCacheDirectMappedController.v
 @@ -18,6 +18,13 @@
  // Direct-mapped texture cache controller which manages the cache.
  // It checks for cache hits and misses and loads new data into the 
@@ -639,14 +687,14 @@ index 084acf24..3d855ffb 100644
 -endmodule 
 \ No newline at end of file
 +endmodule
-diff --git a/RasterIX/TextureReader.v b/RasterIX/TextureReader.v
-index 442d1348..19b7d9d2 100644
---- a/RasterIX/TextureReader.v
-+++ b/RasterIX/TextureReader.v
-@@ -81,11 +81,16 @@ module TextureReader #(
-     input  wire                             m_axi_rvalid,
-     output wire                             m_axi_rready
- );
+diff --git a/rtl/rasterix/RasterIX/TextureReader.v b/rtl/rasterix/RasterIX/TextureReader.v
+index dd41a7f5..56ed61d8 100644
+--- a/rtl/rasterix/RasterIX/TextureReader.v
++++ b/rtl/rasterix/RasterIX/TextureReader.v
+@@ -91,11 +91,16 @@ module TextureReader #(
+         .valueInPipeline(memoryTransactionsPending)
+     );
+ 
 -    wire [ 1 : 0]                   ttcmTexelPos;
 -    wire [BYTE_ADDR_WIDTH - 1 : 0]  ttcmAddr;
 -    wire                            ttcmCmd;
@@ -665,7 +713,7 @@ index 442d1348..19b7d9d2 100644
      TextureReaderController #(
          .TEX_ADDR_WIDTH(TEX_ADDR_WIDTH),
          .TEXEL_WIDTH(TEXEL_WIDTH),
-@@ -104,39 +109,42 @@ module TextureReader #(
+@@ -114,39 +119,42 @@ module TextureReader #(
          .s_tr_valid(s_tr_valid),
          .s_tr_ready(s_tr_ready),
  
@@ -735,7 +783,7 @@ index 442d1348..19b7d9d2 100644
          .KEEP_ENABLE(0),
          .LAST_ENABLE(1),
          .ID_ENABLE(0),
-@@ -147,9 +155,10 @@ module TextureReader #(
+@@ -157,9 +165,10 @@ module TextureReader #(
          .rst(!resetn),
  
          .s_axis_tdata({
@@ -748,7 +796,7 @@ index 442d1348..19b7d9d2 100644
          }),
          .s_axis_tkeep(~0),
          .s_axis_tvalid(ttcmValid),
-@@ -160,12 +169,14 @@ module TextureReader #(
+@@ -170,12 +179,14 @@ module TextureReader #(
          .s_axis_tuser(0),
  
          .m_axis_tdata({
@@ -767,7 +815,7 @@ index 442d1348..19b7d9d2 100644
          }),
          .m_axis_tkeep(),
          .m_axis_tvalid({ bcValid1, bcValid0 }),
-@@ -191,6 +202,7 @@ module TextureReader #(
+@@ -201,6 +212,7 @@ module TextureReader #(
          .invalidate(s_axis_tvalid),
          .enable(enable),
  
@@ -775,7 +823,7 @@ index 442d1348..19b7d9d2 100644
          .s_tc_addr(bcAddr0),
          .s_tc_valid(bcValid0),
          .s_tc_ready(bcReady0),
-@@ -255,14 +267,18 @@ module TextureReader #(
+@@ -265,14 +277,18 @@ module TextureReader #(
          .m_axi_arready(m_axi_arready)
      );
  
@@ -801,7 +849,7 @@ index 442d1348..19b7d9d2 100644
          .STREAM2_WIDTH(1),
          .STREAM3_WIDTH(1),
  
-@@ -282,8 +298,8 @@ module TextureReader #(
+@@ -292,8 +308,8 @@ module TextureReader #(
          .s_stream1_tenable(1'b1),
          .s_stream1_tvalid(bcValid1),
          .s_stream1_tdata({ 
@@ -812,7 +860,7 @@ index 442d1348..19b7d9d2 100644
          }),
          .s_stream1_tready(bcReady1),
  
-@@ -298,13 +314,7 @@ module TextureReader #(
+@@ -308,13 +324,7 @@ module TextureReader #(
          .s_stream3_tready(),
  
          .m_stream_tvalid(fifoValid),
@@ -827,7 +875,7 @@ index 442d1348..19b7d9d2 100644
          .m_stream_tready(fifoReady)
      );
  
-@@ -314,9 +324,9 @@ module TextureReader #(
+@@ -324,9 +334,9 @@ module TextureReader #(
          .aclk(aclk),
          .resetn(resetn),
          
@@ -839,17 +887,17 @@ index 442d1348..19b7d9d2 100644
          .s_trc_valid(fifoValid),
          .s_trc_ready(fifoReady),
  
-@@ -328,4 +338,4 @@ module TextureReader #(
+@@ -338,4 +348,4 @@ module TextureReader #(
          .m_tr_ready(m_tr_ready)
      );
  
 -endmodule 
 \ No newline at end of file
 +endmodule 
-diff --git a/RasterIX/TextureReaderContext.v b/RasterIX/TextureReaderContext.v
-index 0a0442a8..89649375 100644
---- a/RasterIX/TextureReaderContext.v
-+++ b/RasterIX/TextureReaderContext.v
+diff --git a/rtl/rasterix/RasterIX/TextureReaderContext.v b/rtl/rasterix/RasterIX/TextureReaderContext.v
+index 3b40bd0e..89649375 100644
+--- a/rtl/rasterix/RasterIX/TextureReaderContext.v
++++ b/rtl/rasterix/RasterIX/TextureReaderContext.v
 @@ -15,49 +15,65 @@
  // You should have received a copy of the GNU General Public License
  // along with this program.  If not, see <https://www.gnu.org/licenses/>.
@@ -946,18 +994,22 @@ index 0a0442a8..89649375 100644
  
      always @(posedge aclk)
      begin
-@@ -72,10 +88,6 @@ module TextureReaderContext #(
-              * neighbours cannot inject an unknown into downstream texenv
-              * pipeline state before a linear request has populated them.
-              */
--            rTexel00 <= { TEXEL_WIDTH { 1'b0 } };
--            rTexel01 <= { TEXEL_WIDTH { 1'b0 } };
--            rTexel10 <= { TEXEL_WIDTH { 1'b0 } };
--            rTexel11 <= { TEXEL_WIDTH { 1'b0 } };
-             m_tr_texel_00 <= { TEXEL_WIDTH { 1'b0 } };
-             m_tr_texel_01 <= { TEXEL_WIDTH { 1'b0 } };
-             m_tr_texel_10 <= { TEXEL_WIDTH { 1'b0 } };
-@@ -85,27 +97,13 @@ module TextureReaderContext #(
+@@ -66,32 +82,28 @@ module TextureReaderContext #(
+             m_tr_valid <= 1'b0;
+             s_trc_ready <= 1'b1;
+             rSkidValid <= 1'b0;
++            /*
++             * Nearest filtering requests only texel 00, but the registered
++             * sample is four-wide.  Reset every cached lane so the unused
++             * neighbours cannot inject an unknown into downstream texenv
++             * pipeline state before a linear request has populated them.
++             */
++            m_tr_texel_00 <= { TEXEL_WIDTH { 1'b0 } };
++            m_tr_texel_01 <= { TEXEL_WIDTH { 1'b0 } };
++            m_tr_texel_10 <= { TEXEL_WIDTH { 1'b0 } };
++            m_tr_texel_11 <= { TEXEL_WIDTH { 1'b0 } };
+         end
+         else
          begin
              if (!m_tr_valid || (m_tr_valid && m_tr_ready))
              begin
@@ -991,7 +1043,7 @@ index 0a0442a8..89649375 100644
  
                      if (rSkidValid)
                      begin
-@@ -122,13 +120,13 @@ module TextureReaderContext #(
+@@ -108,13 +120,13 @@ module TextureReaderContext #(
              begin
                  if (!rSkidValid)
                  begin
@@ -1010,10 +1062,10 @@ index 0a0442a8..89649375 100644
 -endmodule 
 \ No newline at end of file
 +endmodule 
-diff --git a/RasterIX/TextureReaderController.v b/RasterIX/TextureReaderController.v
+diff --git a/rtl/rasterix/RasterIX/TextureReaderController.v b/rtl/rasterix/RasterIX/TextureReaderController.v
 index fdc43678..038a6a99 100644
---- a/RasterIX/TextureReaderController.v
-+++ b/RasterIX/TextureReaderController.v
+--- a/rtl/rasterix/RasterIX/TextureReaderController.v
++++ b/rtl/rasterix/RasterIX/TextureReaderController.v
 @@ -16,6 +16,22 @@
  // along with this program.  If not, see <https://www.gnu.org/licenses/>.
  

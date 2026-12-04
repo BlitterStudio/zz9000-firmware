@@ -29,7 +29,6 @@ module Coalescer #(
 (
     input  wire                                 aclk,
     input  wire                                 resetn,
-    output wire                                 write_pending,
 
     // Slave Memory Interface
     input  wire [ID_WIDTH - 1 : 0]              s_mem_axi_awid,
@@ -111,7 +110,9 @@ module Coalescer #(
     input  wire [ 1 : 0]                        m_mem_axi_rresp,
     input  wire                                 m_mem_axi_rlast,
     input  wire                                 m_mem_axi_rvalid,
-    output wire                                 m_mem_axi_rready
+    output wire                                 m_mem_axi_rready,
+
+    output wire                                 active
 );
 
     assign s_mem_axi_rdata = m_mem_axi_rdata;
@@ -124,6 +125,8 @@ module Coalescer #(
     generate
         if (MAX_BEATS_TO_COALESCE > 1)
         begin : gen_coalesce
+            wire                        write_addr_active;
+            wire                        write_fifo_active;
             wire [ID_WIDTH - 1 : 0]     mem_axi_awid;
             wire [ADDR_WIDTH - 1 : 0]   mem_axi_awaddr;
             wire [ 7 : 0]               mem_axi_awlen; 
@@ -134,8 +137,6 @@ module Coalescer #(
             wire [ 2 : 0]               mem_axi_awprot; 
             wire                        mem_axi_awvalid;
             wire                        mem_axi_awready;
-            wire                        address_pending;
-            assign write_pending = address_pending || m_mem_axi_awvalid;
 
             // Read Channel
             CoalesceAddrGen #(
@@ -179,7 +180,6 @@ module Coalescer #(
             ) coalesce_addr_write_gen_inst (
                 .aclk(aclk),
                 .resetn(resetn),
-                .request_pending(address_pending),
 
                 .s_mem_axi_axid(s_mem_axi_awid),
                 .s_mem_axi_axaddr(s_mem_axi_awaddr),
@@ -201,7 +201,8 @@ module Coalescer #(
                 .m_mem_axi_axcache(mem_axi_awcache),
                 .m_mem_axi_axprot(mem_axi_awprot),
                 .m_mem_axi_axvalid(mem_axi_awvalid),
-                .m_mem_axi_axready(mem_axi_awready)
+                .m_mem_axi_axready(mem_axi_awready),
+                .active(write_addr_active)
             );
 
             CoalesceFiFo #(
@@ -256,13 +257,24 @@ module Coalescer #(
                 .m_mem_axi_bid(m_mem_axi_bid),
                 .m_mem_axi_bresp(m_mem_axi_bresp),
                 .m_mem_axi_bvalid(m_mem_axi_bvalid),
-                .m_mem_axi_bready(m_mem_axi_bready)
+                .m_mem_axi_bready(m_mem_axi_bready),
+                .active(write_fifo_active)
             );
+            assign active = write_addr_active | write_fifo_active;
         end
         else
         begin : gen_bypass
+            wire outstanding_write_active;
+
+            ValueTrack outstandingWriteTrack (
+                .aclk(aclk),
+                .resetn(resetn),
+                .sigIncomingValue(m_mem_axi_awvalid && m_mem_axi_awready),
+                .sigOutgoingValue(m_mem_axi_bvalid && m_mem_axi_bready),
+                .valueInPipeline(outstanding_write_active)
+            );
+
             // Bypass coalescing entirely: connect slave AW/W/B/AR channels directly to master
-            assign write_pending = m_mem_axi_awvalid;
             assign m_mem_axi_awid = s_mem_axi_awid;
             assign m_mem_axi_awaddr = s_mem_axi_awaddr;
             assign m_mem_axi_awlen = s_mem_axi_awlen;
@@ -295,6 +307,9 @@ module Coalescer #(
             assign m_mem_axi_arprot = s_mem_axi_arprot;
             assign m_mem_axi_arvalid = s_mem_axi_arvalid;
             assign s_mem_axi_arready = m_mem_axi_arready;
+
+            assign active = s_mem_axi_awvalid | s_mem_axi_wvalid
+                | m_mem_axi_awvalid | m_mem_axi_wvalid | outstanding_write_active;
         end
     endgenerate
 

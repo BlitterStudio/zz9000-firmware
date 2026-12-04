@@ -1,12 +1,52 @@
 # Local RasterIX patches
 
-The files below intentionally differ from those blobs; every other file in `RasterIX`, `Float`, and `3rdParty` remains byte-identical and is checked by `test/rasterix/run.sh`.
+The vendored tree is RasterIX `3e2ee5aa5214b829c2a824250c445ce799ac8dc0` with the Float submodule at
+`83485654e380392a726ee67f8e5d2f4f8f73dd32`. The files below intentionally differ from the upstream blobs; every other
+file in `RasterIX`, `Float`, and `3rdParty` remains byte-identical and is checked by `test/rasterix/run.sh`.
+
+The patch files in `patches/` are unified diffs against the upstream files. A file that several changes touch appears
+whole in one patch file (named in its section); the patch files are not an ordered series except `0013` and
+`0014`, which reverse-apply to the upstream `Rasterizer.v` in that order. Sections without a patch file are changes
+that live only in the tree.
+
+| File | Upstream blob | Local blob |
+| --- | --- | --- |
+| `Float/rtl/float/FloatToInt.v` | `f9cb6366` | `523b3b5f` |
+| `RasterIX/CoalesceAddrGen.v` | `dd50ac29` | `1c6c4f17` |
+| `RasterIX/CoalesceFiFo.v` | `d0edf59f` | `3ca9d08d` |
+| `RasterIX/ColorBlender.v` | `4d72c911` | `1d78b4c2` |
+| `RasterIX/CommandParser.v` | `939e2779` | `412a2c11` |
+| `RasterIX/FramebufferClear.v` | `5f189720` | `cff4d84c` |
+| `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
+| `RasterIX/LodCalculator.v` | `044708b6` | `cc0362dd` |
+| `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `121f3a55` |
+| `RasterIX/PixelPipeline.v` | `1762a567` | `4c6abb6b` |
+| `RasterIX/RasterIXCoreEF.v` | `39e661ff` | `61e12742` |
+| `RasterIX/RasterIXCoreIF.v` | `7577ff5d` | `6bdfd23c` |
+| `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `2c2e12fe` |
+| `RasterIX/RasterIX_EF.v` | `262c31ce` | `4132273f` |
+| `RasterIX/Rasterizer.v` | `e4b674ec` | `2c2c667e` |
+| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `fb0a747d` |
+| `RasterIX/RegisterBank.v` | `80adf2e8` | `abb13ab7` |
+| `RasterIX/StencilClearMerge.v` | `none` | `0a1b37f8` |
+| `RasterIX/StencilOp.v` | `8ca44eb2` | `765f50b0` |
+| `RasterIX/StreamConcatFifo.v` | `6cd71f10` | `0bc60fd6` |
+| `RasterIX/TexEnv.v` | `20ee2a24` | `62f4d3e5` |
+| `RasterIX/TextureCacheDirectMapped.v` | `c94cf214` | `7f6015ef` |
+| `RasterIX/TextureCacheDirectMappedContext.v` | `9c4e7a01` | `99b082bd` |
+| `RasterIX/TextureCacheDirectMappedController.v` | `084acf24` | `3d855ffb` |
+| `RasterIX/TextureMappingUnit.v` | `604b3ccc` | `a85c92b0` |
+| `RasterIX/TextureReader.v` | `dd41a7f5` | `56ed61d8` |
+| `RasterIX/TextureReaderContext.v` | `3b40bd0e` | `89649375` |
+| `RasterIX/TextureReaderController.v` | `fdc43678` | `038a6a99` |
+| `RasterIX/TextureSampler.v` | `58dc15c9` | `feaa79ad` |
+| `RasterIX/XACPCommandReadCredit.v` | `none` | `ac1c2ecf` |
+
+`RasterIX/StencilClearMerge.v` and `RasterIX/XACPCommandReadCredit.v` have no upstream counterpart.
 
 ## FloatToInt zero-shift rounding
 
 - File: `Float/rtl/float/FloatToInt.v`
-- Upstream blob: `f9cb6366`
-- Local blob: `523b3b5f`
 - Patch: `patches/0001-floattoint-zero-shift-rounding.patch`
 - Evidence: real MiniGL gears capture had known fractional primary colours, but the `attr_color` signal was unknown. `shiftSize == 0` selected `number[-1]`; the xsim run then propagated X through pixel output. The patched run produced known primary colour values.
 - Synthesis safety: this is a combinational condition within the existing clocked assignment and preserves all `shiftSize > 0` behavior. A no-shift conversion has no discarded rounding bit, so zero is the defined rounding input.
@@ -14,8 +54,6 @@ The files below intentionally differ from those blobs; every other file in `Rast
 ## TexEnv only accepts valid input
 
 - File: `RasterIX/TexEnv.v`
-- Upstream blob: `20ee2a24`
-- Local blob: `46f98da3`
 - Patch: `patches/0002-texenv-gate-select-on-valid.patch`
 - Evidence: after the FloatToInt correction, sparse texture-cache response bubbles overwrote TexEnv operand registers with unknown values, even though `m_valid` was delayed from `s_valid`. Real gears capture then failed before framebuffer completion.
 - Pipeline semantics: `ce` is `m_ready`, `s_ready` is also `m_ready`, and `m_valid` is `s_valid` delayed four enabled cycles. The SelectColor registers are the stage-0 payload for that valid token. A non-valid transfer has no output token and no payload that may legitimately replace them; gating only prevents payload mutation on bubbles and leaves every valid-cycle datapath unchanged.
@@ -24,9 +62,8 @@ The files below intentionally differ from those blobs; every other file in `Rast
 ## Texture-reader reset initialization
 
 - File: `RasterIX/TextureReaderContext.v`
-- Upstream blob: `3b40bd0e`
-- Local blob: `0a0442a8`
-- Patch: `patches/0003-texture-reader-reset-all-lanes.patch`
+- Patch: none. The reset values of all four lanes are part of
+  `patches/0011-texture-reader-lane-forwarding.patch`; the former patch 0003 is not a separate file any more.
 - Evidence: nearest filtering populates texel 00 only while the registered sample has four lanes. Before a linear request, uninitialized neighbour lanes propagated X through the real MiniGL capture path.
 - Synthesis safety: adds reset values only; normal request, cache, and sampling behavior is unchanged.
 
@@ -44,7 +81,7 @@ The files below intentionally differ from those blobs; every other file in `Rast
 
 ## Internal framebuffer stream length is clamped
 
-- File: `RasterIX/InternalFramebufferCommandHandler.v`
+- File: `RasterIX/InternalFramebufferCommandHandler.v` (upstream 3e2ee5a rounds the transfer up to whole AXI bursts and keeps the exact pixel count in `pixelOffset`; the clamp is applied to that beat count)
 - Patch: `patches/0005-clamp-internal-framebuffer-streams.patch`
 - Evidence: with 16,384 pixels of internal color memory and two pixels per
   stream beat, a 307,200-pixel COMMIT advertised 153,600 beats to the
@@ -63,7 +100,7 @@ The files below intentionally differ from those blobs; every other file in `Rast
 
 ## Command-parser reset initialization
 
-- File: `RasterIX/CommandParser.v`
+- File: `RasterIX/CommandParser.v` (the file diff in `patches/0006-command-parser-reset-initialization.patch` also holds the stencil ordering of the stencil section below)
 - Patch: `patches/0006-command-parser-reset-initialization.patch`
 - Evidence: `colorBufferApply`, `depthBufferApply`, `stencilBufferApply`, and
   related command registers were uninitialized on reset. In simulation, their
@@ -76,7 +113,7 @@ The files below intentionally differ from those blobs; every other file in `Rast
 ## EF framebuffer addresses are zero-extended
 
 - File: `RasterIX/RasterIXCoreEF.v`
-- Patch: `patches/0007-ef-zero-extend-framebuffer-addresses.patch`
+- Patch: `patches/0007-ef-zero-extend-framebuffer-addresses.patch` (the file diff of `RasterIXCoreEF.v`; it also holds the stencil wiring and the colour byte swap described below)
 - Evidence: `m_color_araddr`/`m_color_waddr` (and depth/stencil equivalents)
   are `FRAMEBUFFER_SIZE_IN_PIXEL_LG` bits wide while the `StreamFramebuffer`
   fragment ports are `ADDR_WIDTH` bits. Passing the narrow vector undriven the
@@ -91,8 +128,6 @@ The files below intentionally differ from those blobs; every other file in `Rast
 ## StreamConcatFifo holds drained output data
 
 - File: `RasterIX/StreamConcatFifo.v`
-- Upstream blob: `7805a39c`
-- Local blob: `f0023cf6`
 - Patch: `patches/0008-streamconcatfifo-hold-drained-output.patch`
 - Evidence: the wire-v9 MiniGL blended_quad capture (two triangles with
   blending over a shared diagonal) committed unknown bytes to the framebuffer
@@ -116,8 +151,6 @@ The files below intentionally differ from those blobs; every other file in `Rast
 ## ColorBlender select stage is nonblocking
 
 - File: `RasterIX/ColorBlender.v`
-- Upstream blob: `4d72c911`
-- Local blob: `1d78b4c2`
 - Patch: `patches/0009-colorblender-nonblocking-select-stage.patch`
 - Evidence: the `ef-stress` xsim scene (overlapping depth-tested block-
   textured triangles, then a `ZERO,SRC_COLOR` lightmap pass) rendered 1,756
@@ -216,7 +249,7 @@ cache and all local fixes above while taking the specific silicon-proven fix.
 ## EF memory coalescing enabled
 
 The EF wrapper instantiates RasterIX with `ENABLE_MEMORY_COALESCING(1)`
-(`rtl/zz9k_rix/zz9k_rasterix.v`).  `FramebufferAdapter` issues only
+(`rtl/zz9k_rix/zz9k_rasterix.v`). `Coalescer`, `FramebufferAdapter`, `FramebufferPacker` and `StreamFramebuffer` are the upstream files; the `active` outputs of upstream 3e2ee5a report held and outstanding writes.  `FramebufferAdapter` issues only
 single-beat AR/AW transactions, and `CoalesceAddrGen` merges runs of
 consecutive ones into INCR bursts of up to `NR_OF_COALESCED_BEATS_*` beats
 (colour 4, depth 4, stencil 2 at `DATA_WIDTH=64`), which `CoalesceFiFo`
@@ -321,12 +354,8 @@ reordering, seeds 1-4).
 - Files: `RasterIX/TextureReaderController.v`, `TextureReaderContext.v`,
   `TextureReader.v`, `TextureCacheDirectMapped.v`,
   `TextureCacheDirectMappedController.v`, `TextureCacheDirectMappedContext.v`
-- Upstream blobs: `fdc43678` (Controller), `3b40bd0e` (Context, before patch
-  0003), `442d1348`, `23d476e9`, `084acf24`, `5c0fa312`; local blobs are those
-  of the files in this tree.
-- Patch: `patches/0011-texture-reader-lane-forwarding.patch` (diff against the
-  tree with patches 0001-0010; supersedes the lane reset of patch 0003, which the
-  new `TextureReaderContext.v` keeps).
+- Patch: `patches/0011-texture-reader-lane-forwarding.patch` (all six files). It also carries the lane reset that
+  the former patch 0003 added to `TextureReaderContext.v`.
 - Evidence: measured on the card (640x480), bilinear sampling at about one
   texel step per pixel cost 40-43 ns per pixel against 10.3 ns for a flat
   fill. The controller compared each requested address only with the address
@@ -370,50 +399,110 @@ reordering, seeds 1-4).
 
 ## EF four-bit stencil writes and clears (optional)
 
-- Files: `RasterIX/CoalesceAddrGen.v`, `Coalescer.v`, `CommandParser.v`,
-  `FramebufferAdapter.v`, `FramebufferPacker.v`, `FramebufferWriterClear.v`,
-  `PerFragmentPipeline.v`, `RasterIXCoreEF.v`, `RasterIXRenderCore.v`,
-  `StencilOp.v`, `StreamFramebuffer.v`
-- Blobs before the patch (this tree with patches 0001-0011) and after:
-  `6bf42072`/`4d18323c`, `658d2440`/`731133a9`, `0af3b9ea`/`7052c829`,
-  `b3dbebe1`/`42cade5f`, `d47e0802`/`23af98b0`, `f719e052`/`00bbd009`,
-  `44597853`/`043fa7a5`, `b5f216db`/`c5d1ab8c`, `90f98b4f`/`a12e6739`,
-  `8ca44eb2`/`765f50b0`, `5eac15ca`/`965d68d5`, in the order of the files.
+- Files: `RasterIX/PerFragmentPipeline.v`, `StencilOp.v`, `CommandParser.v`, `FramebufferClear.v`,
+  `RasterIXRenderCore.v`, `RasterIXCoreEF.v`, and the new `StencilClearMerge.v` (no upstream counterpart).
+- Patch: `patches/0012-ef-stencil-write-mask.patch` (`PerFragmentPipeline.v`, `StencilOp.v`, `FramebufferClear.v`,
+  `RasterIXRenderCore.v`); the diffs of `CommandParser.v` and `RasterIXCoreEF.v` are in patches 0006 and 0007, and
+  `StencilClearMerge.v` is a new file like `XACPCommandReadCredit.v`.
+- Hazard: the EF core treated a stencil byte as one unit, so GL `glStencilMask` and a masked `glClear(GL_STENCIL_BUFFER_BIT)`
+  could not be honoured per bit. The fragment stage read the old stencil value before the previous triangle's write
+  reached DDR, and a clear could be acknowledged before its writes were visible.
+- Upstream: the render core clears all buffers through the fragment stream (`FramebufferClear`, `StreamMux2`), applies the
+  stencil write mask as one strobe bit per stencil bit and reports pending writes through the `active` outputs. The EF
+  core writes a stencil byte only when every strobe bit is set, so a partial mask drops the write.
+- Change: `PerFragmentPipeline` merges the selected operation's result with the old nibble fetched for the fragment, so
+  only the configured mask bits change; a zero mask, KEEP (`StencilOp`) or a failed alpha test performs no write. The
+  render core sends a `m_stencil_wclear` flag with every fragment of a clear (the flag travels through mux, scissor and
+  broadcast with the data). `StencilClearMerge` sits between the render core and the stencil `StreamFramebuffer`: a
+  clear fragment with a partial mask reads the stored byte through the framebuffer read channel, replaces the masked
+  bits and writes the byte; every other write passes (any set strobe bit writes the merged byte, a zero strobe writes
+  nothing). `CommandParser` does not take the triangle fast path while the stencil test is active
+  (`serializeTriangles`), and after a clear that selects the stencil buffer, or a triangle while the stencil test is
+  active, the next command waits until no pixel is in the pipeline and the stencil buffer reports no pending write
+  (`stencilWritesPending`, upstream `active`). `pixelInPipeline` alone ends when the fragment is handed to the write
+  path, before the memory has acknowledged it. The clear
+  scan takes `EXACT_SCAN` (below). A clear that selects the stencil buffer also does not start until no pixel is in the
+  pipeline and the stencil buffer has no write pending (`framebufferClearMayStart` in the render core), because a partial
+  mask clear reads the stored byte and must see the writes of the preceding triangle.
+- Default build: `ENABLE_STENCIL_ORDERING` (render core and parser, 0 unless the wrapper builds with `ENABLE_STENCIL=1`)
+  gates `serializeTriangles`, the fence and `EXACT_SCAN`; with it unset, and with the stencil buffer disabled, the
+  elaboration is the upstream one apart from the scissor change below.
+
+## Clear scan stays inside the framebuffer (EXACT_SCAN)
+
+- File: `RasterIX/FramebufferClear.v` (parameter `EXACT_SCAN`, default 0; the render core sets it to `ENABLE_STENCIL_ORDERING`).
 - Patch: `patches/0012-ef-stencil-write-mask.patch`
-- Hazard: the EF core treated a stencil byte as one unit: its write mask was
-  a single on/off bit per byte, so GL `glStencilMask` and a masked
-  `glClear(GL_STENCIL_BUFFER_BIT)` could not be honoured per bit. The fragment stage
-  read the old stencil value before the previous triangle's write reached DDR,
-  and `applied` for a clear could rise before the clear's writes were visible.
-- Change: the fragment stage merges the selected stencil operation's result
-  with the old nibble fetched for that fragment. Only the configured
-  write-mask bits change; a zero mask, KEEP, or a failed alpha test performs
-  no write. The stencil clear clips to the framebuffer and scissor. A partial
-  clear reads the affected bytes through the stencil reader and merges before
-  packing; a full mask writes directly and a zero mask is a no-op. One byte
-  still represents each stencil pixel and only the low four bits are used.
-  The stencil `StreamFramebuffer` acknowledges a command only after the
-  packer, the coalescer and the AXI write-response channel have drained
-  (`write_pending` outputs on `FramebufferPacker`, `FramebufferAdapter`,
-  `Coalescer` and `CoalesceAddrGen`), and `CommandParser` does not take the
-  triangle fast path while stencil tests are active
-  (`serializeTriangles`).
-- Default build: `RasterIXRenderCore` gets `ENABLE_STENCIL_ORDERING` (0 unless
-  the wrapper builds with `ENABLE_STENCIL=1`) and `StreamFramebuffer` gets
-  `STENCIL_BITS` (0 except on the stencil buffer instance).
-  `FramebufferWriterClear` keeps the previous scan and
-  completion logic in a `legacy` generate branch for every buffer that is not
-  the stencil buffer (`STENCIL_CLEAR=0`), so the colour and depth clears, the
-  stencil-disabled elaboration and the `serializeTriangles` input (tied low)
-  keep the behaviour of the tree before this patch. The new `write_pending`
-  outputs are unused then.
+- Hazard: upstream scans the scissor rectangle as configured. A rectangle that reaches beyond the resolution writes
+  pixel indices that wrap into the next row, an empty rectangle still emits one pixel, and a one pixel wide rectangle
+  emits one extra pixel in the row after the last. The stencil build clipped such clears to the framebuffer and the
+  scissor before this port, and `ef-stencil-mask` checks scissored, empty and unaligned clears.
+- Change: with `EXACT_SCAN` the scissor end is cut at the resolution, an empty or fully outside rectangle emits nothing,
+  and the last flag of one pixel and one column wide rectangles is exact. With the parameter at 0 the module is clock for
+  clock identical to upstream (checked against the upstream module in Verilator).
+
+## Scissor result is applied to framebuffer writes
+
+- File: `RasterIX/RasterIXRenderCore.v`
+- Patch: `patches/0012-ef-stencil-write-mask.patch`
+- Hazard: upstream 3e2ee5a moved the scissor test into the render core but leaves the `Scissor` strobe output
+  unconnected, so out-of-scissor fragments are written. The EF stencil scene relies on the hardware scissor
+  (triangles with a larger bounding box than the scissor).
+- Change: the scissor pass flag gates the colour, depth and stencil strobes before the fragment broadcast. This also holds
+  for the clear, which scans the scissor rectangle.
+
+## Colour byte swap and declared swap wire
+
+- Files: `RasterIX/RasterIX_EF.v`, `RasterIX/RasterIXCoreEF.v`
+- Patch: none (the diff of `RasterIXCoreEF.v` is in patch 0007).
+- The port `color_byte_swap` swaps the two bytes of every RGB565 pixel on the colour write data and strobes and on the colour
+  read data (wrapper CSR `0x08` bit 2). `colorBufferCmdSwapEnableVsync` is declared explicitly; upstream relies on an
+  implicit net.
+
+## EF colour writes keep byte strobes
+
+- File: `RasterIX/RasterIXCoreEF.v` (in patch 0007's diff of that file).
+- Upstream `3e2ee5a` masks fragment colour writes in the render core, and its EF core then writes the RGB565
+  pixel only when every colour component is enabled (`&` of the reduced mask). Before, a partial mask wrote the
+  bytes whose components were enabled.
+- Change: the EF core drives the write strobes from the reduced per-component strobe, G for the high byte and B
+  for the low byte, as the EF did before. A mask without R, G and B still writes nothing.
+- Verification: the `ef-mask` scene (G-only and B-only masks) renders its reference frame again; with the
+  upstream `&` it rendered only the clear colour.
+
+## Upstream changes of 3e2ee5a that replace local changes
+
+- `FramebufferWriterClear.v`, `FramebufferScissor.v`, `FramebufferWriterStrobeGen.v` and
+  `InternalFramebufferScissorFunc.vh` are gone upstream (clear and scissor moved into the render core as
+  `FramebufferClear.v`, `Scissor.v`); the former stencil clear logic is re-applied as described above.
+- The `write_pending` outputs of `FramebufferPacker`, `FramebufferAdapter`, `Coalescer` and `CoalesceAddrGen` are replaced by the upstream
+  `active` outputs (with `TRACK_WRITE_RESPONSES`); `StreamFramebuffer` carries no local change.
+- `Float/rtl/float/ValueTrack.v` initialises `valueInPipeline` upstream (Float 83485654); the local file equals it.
+- `TextureCacheDirectMappedContext.v`: upstream now reads the cache memory through a registered output for one slot.
+  Patch 0011 already did this for two slots, so the upstream edit of that file is not taken.
+- `StreamConcatFifo.v`, `TextureCacheDirectMapped.v`: the upstream `OPT_READ_BYPASS` and full-flag changes are taken on top of
+  patches 0008 and 0011.
+- Cost of the move, 2026-12-04 stencil builds of master `75648628` (old pin with patches 0001 to 0017) against
+  this tree, same strategies (Vivado 2018.3). The C28 row is the final tree; the E7M row was built one commit
+  earlier, before the stencil fence between triangles (a parser condition, 2 LUTs in the C28 build):
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 old pin | 33,969 | 46,265 | 12,887 (96.89%) | 85 | 77.5 | 0.208 ns | 0.208 ns |
+  | C28 `3e2ee5a` | 33,531 | 45,608 | 12,908 (97.05%) | 83 | 79 | 0.203 ns | 0.156 ns |
+  | E7M old pin | 34,081 | 46,265 | 12,940 (97.29%) | 85 | 77.5 | 0.180 ns | 0.180 ns |
+  | E7M `3e2ee5a` | 33,434 | 45,608 | 12,860 (96.69%) | 83 | 79 | 0.201 ns | 0.201 ns |
+
+  The RasterIX instance goes from 12,652 to 12,125 LUTs, 13,666 to 13,009 registers, 66 to 64 DSPs and 5 to 8
+  RAMB18 (C28); LUT memory drops from 2,708 to 2,577. The slice count barely moves. The C28 overall slack is set
+  by the 150 MHz pixel clock, which this change does not touch.
 
 ## Rasterizer: outside walk shortcut and out-of-width pixel drop (fixed-point interpolation only)
 
-- Files: `RasterIX/Rasterizer.v` (upstream blob `e4b674ec`; local blob `6a87d891` after patch 0013, `d5b77cd3` after
-  patch 0014) and `RasterIX/RasterIXRenderCore.v` (local blob before `a12e6739`, after `6c7aeb4a`).
-- Patches: `patches/0013-rasterizer-outside-walk-shortcut.patch` (both files), then
-  `patches/0014-rasterizer-drop-out-of-width-pixels.patch` (`Rasterizer.v`, applies on top of 0013).
+- Files: `RasterIX/Rasterizer.v` and `RasterIX/RasterIXRenderCore.v`.
+- Patches: `patches/0013-rasterizer-outside-walk-shortcut.patch` (`Rasterizer.v`), then
+  `patches/0014-rasterizer-drop-out-of-width-pixels.patch` (`Rasterizer.v`, applies on top of 0013). Both reverse-apply
+  to the upstream `Rasterizer.v`. The `defparam` in `RasterIXRenderCore.v` is part of `patches/0012-ef-stencil-write-mask.patch`,
+  which holds the whole diff of that file.
 - Hazard: after a row the edge walker steps one pixel per clock in both directions even when every pixel it
   visits is provably outside the triangle. A row that has no pixel, or whose pixels lie on the other side of the
   start position, makes `SEARCH_LEFT_EDGE` sweep to `bbEnd`, turn, and `SEARCH_RIGHT_EDGE` sweep back. Every one
@@ -432,10 +521,10 @@ reordering, seeds 1-4).
   unchanged (fixed-point interpolation adds modulo 2^32, so a skipped excursion that returns to its start, or a
   row that ends where it stands, leaves the same values). The float interpolator is not associative, so
   `RasterIXRenderCore` sets the parameter itself (`defparam rasterizer.ENABLE_OUTSIDE_WALK_SHORTCUT`) only for
-  `RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0` and `LINE_MODE == 0`; every other configuration keeps the upstream
+  `ENABLE_RASTERIZER_FLOAT_INTERPOLATION == 0` and `LINE_MODE == 0`; every other configuration keeps the upstream
   walk. `RasterIXRenderCore` and `RasterIXCoreEF` default the float parameter to 1, which leaves the shortcut off.
   The ZZ9000 renderer turns it on: `rtl/zz9k_rix/zz9k_rasterix.v` instantiates `RasterIX_EF` with
-  `RASTERIZER_ENABLE_FLOAT_INTERPOLATION(0)` (`RasterIX_EF` and `RasterIX_IF` also default it to 0), so every
+  `ENABLE_RASTERIZER_FLOAT_INTERPOLATION(0)` (`RasterIX_EF` and `RasterIX_IF` also default it to 0), so every
   `zz9k_rasterix` build, with or without stencil, runs the shortcut and the pixel drop below.
 - Out-of-width pixels (patch 0014): with the parameter set, a pixel beat at `x >= xResolution` (only possible for a
   descriptor whose `bbEnd.x` exceeds the framebuffer width, e.g. built by `rix_setup_triangle` with a NULL scissor)
@@ -462,9 +551,9 @@ reordering, seeds 1-4).
 ## Texture wrap: mirrored repeat and clamp to border
 
 - Files: `RasterIX/RegisterAndDescriptorDefines.vh`, `TextureSampler.v`,
-  `TextureMappingUnit.v`. Upstream blobs `ca565326`, `58dc15c9`, `604b3ccc`;
-  local blobs `66aea9fd`, `feaa79ad`, `3da1a3ab`, in the order of the files.
-- Patch: `patches/0015-texture-wrap-mirror-border.patch`
+  `TextureMappingUnit.v`.
+- Patch: `patches/0015-texture-wrap-mirror-border.patch` (`TextureSampler.v`; the diffs of `TextureMappingUnit.v` and
+  `RegisterAndDescriptorDefines.vh` are in patches 0017 and 0016, which hold the whole file diffs)
 - Hazard: the TMU had one clamp bit per axis, so a texture using
   `GL_MIRRORED_REPEAT` or `GL_CLAMP_TO_BORDER` had to be drawn by the CPU.
 - Change: texture-config bits 16 and 17 select mirrored repeat on S and T,
@@ -490,11 +579,8 @@ reordering, seeds 1-4).
 ## TMU level clamps and LOD bias
 
 - Files: `RasterIX/LodCalculator.v`, `PixelPipeline.v`,
-  `RasterIXRenderCore.v`, `RegisterAndDescriptorDefines.vh`,
-  `RegisterBank.v`, `TextureMappingUnit.v`. Blobs after patch 0015 and after
-  this patch: `d1c64522`/`cc0362dd`, `1762a567`/`4c6abb6b`,
-  `6c7aeb4a`/`15f669cd`, `66aea9fd`/`04132617`, `de990b25`/`201a9023`,
-  `3da1a3ab`/`34bd7cba`, in the order of the files.
+  `RasterIXRenderCore.v` (diff in patch 0012), `RegisterAndDescriptorDefines.vh`,
+  `RegisterBank.v`, `TextureMappingUnit.v` (diff in patch 0017).
 - Patch: `patches/0016-tmu-lod-clamp-bias.patch`
 - Hazard: the TMU chose the mip level from the texel step alone, so a texture
   with a base or maximum level, minimum or maximum LOD, or an LOD bias had to
@@ -531,9 +617,8 @@ reordering, seeds 1-4).
 
 ## TMU: registered border texels
 
-- Files: `RasterIX/TextureMappingUnit.v` (blob `34bd7cba` after patch 0016,
-  `a85c92b0` after this patch).
-- Patch: `patches/0017-tmu-register-border-texels.patch`
+- Files: `RasterIX/TextureMappingUnit.v`.
+- Patch: `patches/0017-tmu-register-border-texels.patch` (whole file diff, which includes the border handling of patch 0015 and the LOD plumbing of patch 0016)
 - Hazard: patch 0015 put the border select between the block RAM of
   `textureReadConcat` and the multipliers of `texFilter`. Once patch 0016
   carried the full texel step, a C28 build placed that path at 0.009 ns

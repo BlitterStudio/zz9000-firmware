@@ -165,7 +165,7 @@ module Rasterizer
     // value at each of them are unchanged: the skipped X_INC/X_DEC beats only moved the interpolators out
     // and back (modular fixed-point adds), and a row that ends where it stands needs no return to bbStart.
     // Valid only for fixed-point attribute interpolation (modular arithmetic); the float interpolator is not
-    // associative, so RasterIXRenderCore enables this only when RASTERIZER_ENABLE_FLOAT_INTERPOLATION == 0.
+    // associative, so RasterIXRenderCore enables this only when ENABLE_RASTERIZER_FLOAT_INTERPOLATION == 0.
     // Falls back to the original walk for a malformed bounding box (bbEnd.x <= bbStart.x), any wIncX with
     // |wIncX| >= 2^(30 - X_BIT_WIDTH) and any W that is not within +-2^30.
     localparam WX_SMALL_LOG2 = 30 - X_BIT_WIDTH;

@@ -54,7 +54,9 @@ module CoalesceAddrGen #(
     output wire [ 2 : 0]                        m_mem_axi_axprot, 
     output reg                                  m_mem_axi_axvalid,
     input  wire                                 m_mem_axi_axready,
-    output wire                                 request_pending
+
+    // Indicates address requests held or buffered by the coalescer.
+    output wire                                 active
 );
     localparam TIMEOUT_MAX = (DATA_WIDTH / 8) + 1; // In cycles
     localparam ADDR_BOUNDARY_MASK = ~(4096 - 1); // AXI requires a 4KB boundary
@@ -73,12 +75,13 @@ module CoalesceAddrGen #(
     reg [ID_WIDTH - 1 : 0]      skid_id;
     reg                         skid_valid;
 
-    assign request_pending = coalescer_valid || mem_req_pending || m_mem_axi_axvalid;
     assign m_mem_axi_axburst = 1; // INCR burst
     assign m_mem_axi_axsize = AXSIZE[0 +: 3];
     assign m_mem_axi_axlock = 0;
     assign m_mem_axi_axcache = 4'b0011;
     assign m_mem_axi_axprot = 0;
+    assign active = s_mem_axi_axvalid | coalescer_valid | mem_req_pending
+        | skid_valid | m_mem_axi_axvalid;
 
     always @(posedge aclk) 
     begin

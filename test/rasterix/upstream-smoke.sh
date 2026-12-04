@@ -4,7 +4,7 @@
 # remains reproducible from its pinned source closure.
 set -euo pipefail
 
-readonly RASTERIX_REV=9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0
+readonly RASTERIX_REV=3e2ee5aa5214b829c2a824250c445ce799ac8dc0
 export MSYS_NO_PATHCONV=1
 docker run --rm --entrypoint /usr/bin/timeout verilator/verilator:latest \
     --foreground 45m bash -lc '

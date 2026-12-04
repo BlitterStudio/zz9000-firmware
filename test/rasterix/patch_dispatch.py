@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-pin = "9269a01c9bd4c3342bfa70ef8e3cdd751c15c6d0"
+pin = "3e2ee5aa5214b829c2a824250c445ce799ac8dc0"
 revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
 if revision != pin:
     raise SystemExit(f"IF band patch requires RasterIX {pin}, found {revision}")
@@ -32,28 +32,22 @@ def load(relative):
 
 load("RenderConfigs.hpp")
 replace("""        constexpr std::size_t MAX_FRAMEBUFFER_SIZE = MAX_DISPLAY_WIDTH * MAX_DISPLAY_HEIGHT;
-        if constexpr (MAX_FRAMEBUFFER_SIZE == FRAMEBUFFER_SIZE_IN_PIXEL)
+        if constexpr (MAX_FRAMEBUFFER_SIZE == IF_FRAMEBUFFER_SIZE_IN_PIXEL)
         {
             return 1;
         }
-        return (MAX_FRAMEBUFFER_SIZE / FRAMEBUFFER_SIZE_IN_PIXEL) + 1;""", """        return getDisplayLines(MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT);
+        return (MAX_FRAMEBUFFER_SIZE / IF_FRAMEBUFFER_SIZE_IN_PIXEL) + 1;""", """        return getDisplayLines(MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT);
     }
 
     static constexpr std::size_t getDisplayLines(std::size_t width, std::size_t height)
     {
-        const std::size_t rows = FRAMEBUFFER_SIZE_IN_PIXEL / width;
+        const std::size_t rows = IF_FRAMEBUFFER_SIZE_IN_PIXEL / width;
         return (height + rows - 1) / rows;""")
 path.write_text(source)
 
 # Renderer starts writing to COLOR_BUFFER_LOC_1. The first swap must select LOC_2.
 load("renderer/Renderer.hpp")
 replace("    bool m_selectedColorBuffer { true };", "    bool m_selectedColorBuffer { false };")
-path.write_text(source)
-
-load("renderer/commands/FramebufferCmd.hpp")
-section("        // Note: size is in 16 bit pixel", "    }\n", """        // IF commands and the simulated display reader accept exact pixel counts.
-        m_op |= (static_cast<uint32_t>(size) & OP_FRAMEBUFFER_SIZE_MASK) << OP_FRAMEBUFFER_SIZE_POS;
-""")
 path.write_text(source)
 
 load("renderer/displaylist/DisplayListDispatcher.hpp")
@@ -95,7 +89,7 @@ section("    template <typename Factory, typename Pred>\n    bool addCommandWith
     {
         if (x == 0 || x > RenderConfig::MAX_DISPLAY_WIDTH || (x & 1) || y == 0 || y > RenderConfig::MAX_DISPLAY_HEIGHT)
             return false;
-        const std::size_t rows = RenderConfig::FRAMEBUFFER_SIZE_IN_PIXEL / x;
+        const std::size_t rows = RenderConfig::IF_FRAMEBUFFER_SIZE_IN_PIXEL / x;
         m_xResolution = x;
         m_yResolution = y;
         m_rowsPerBand = rows;
@@ -106,7 +100,7 @@ section("    template <typename Factory, typename Pred>\n    bool addCommandWith
 """)
 replace("    std::size_t m_yLineResolution { 128 };\n    std::size_t m_xResolution { 640 };", """    std::size_t m_xResolution { RenderConfig::MAX_DISPLAY_WIDTH };
     std::size_t m_yResolution { RenderConfig::MAX_DISPLAY_HEIGHT };
-    std::size_t m_rowsPerBand { RenderConfig::FRAMEBUFFER_SIZE_IN_PIXEL / RenderConfig::MAX_DISPLAY_WIDTH };""")
+    std::size_t m_rowsPerBand { RenderConfig::IF_FRAMEBUFFER_SIZE_IN_PIXEL / RenderConfig::MAX_DISPLAY_WIDTH };""")
 path.write_text(source)
 
 load("renderer/threadedvertextransformer/ThreadedVertexTransformer.hpp")
