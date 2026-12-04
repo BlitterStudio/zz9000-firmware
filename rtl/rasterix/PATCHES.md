@@ -40,7 +40,7 @@ that live only in the tree.
 | `RasterIX/TextureReader.v` | `dd41a7f5` | `56ed61d8` |
 | `RasterIX/TextureReaderContext.v` | `3b40bd0e` | `89649375` |
 | `RasterIX/TextureReaderController.v` | `fdc43678` | `038a6a99` |
-| `RasterIX/TextureSampler.v` | `58dc15c9` | `feaa79ad` |
+| `RasterIX/TextureSampler.v` | `58dc15c9` | `e4758f29` |
 | `RasterIX/XACPCommandReadCredit.v` | `none` | `ac1c2ecf` |
 
 `RasterIX/StencilClearMerge.v` and `RasterIX/XACPCommandReadCredit.v` have no upstream counterpart.
@@ -571,6 +571,13 @@ reordering, seeds 1-4).
 - Default behaviour: with bits 16-19 clear, every address, weight and texel is
   that of the tree before this patch. Firmware sets the bits only when the
   wrapper's CSR `0x58` reports `WRAP` (see `rtl/zz9k_rix/README.md`).
+- Timing: the tap coordinates (the coordinate plus or minus half a texel, or
+  plus one texel without filtering) are added in the first stage, where the
+  LOD offset is computed, and registered. The second stage only wraps,
+  shifts and adds the level offset. With the adders there too, the path from
+  the coordinate to the texel address had 18 logic levels and was the worst
+  `clk_fpga_0` path of the E7M build of the TexEnv argument stage (-0.026 ns).
+  The sampler is still two cycles deep.
 - Verification: `test/rasterix/run_texture_sampler_wrap_sim.sh` (Verilator)
   compares the four tap addresses and border flags of `TextureSampler` with
   GL's texel-index rules for repeat, clamp to edge, mirrored repeat and clamp
