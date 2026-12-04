@@ -420,9 +420,20 @@ are scaled together by one power of two when the largest exceeds 4, as the
 three vertices of a triangle are, so a direction of large magnitude keeps its
 S/Q and T/Q.
 
-A sub-image of a face takes the same copy-on-write as a sub-image of a 2D
-texture. When a recorded draw still samples the face, the face is copied
-before it is written, and that draw keeps the image it was recorded with.
+Every write to a texture that a recorded draw still samples takes the same
+copy-on-write: a sub-image of any level, and a full upload of any level above
+0 (level 0 already replaced the texture). This holds for a 2D texture and for
+a face alike. The texture is copied before it is written, or the queue is
+drained when no spare pages hold a copy, and that draw keeps the image it was
+recorded with.
+
+With `GL_REPLACE` the CPU cube path keeps the fragment alpha for an RGB cube
+map, since an RGB texture has no alpha of its own. A face of that class is
+stored in RGB565, so its alpha would read as 1. The environment of such a draw
+takes the alpha from the primary colour and the colour from the face, so
+blending and the alpha test see the fragment alpha as on the CPU. The classic
+environment words keep the colour and alpha functions apart, so this needs no
+capability bit.
 
 The draw stays on the CPU when unit 1 is also a cube or is enabled, when any
 unit above 1 is enabled, when texgen is enabled on unit 0 (normal map and

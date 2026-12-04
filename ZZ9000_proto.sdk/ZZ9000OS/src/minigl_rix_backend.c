@@ -1402,6 +1402,8 @@ static int backend_drain_for(MiniGLRixBackend *backend, MiniGLProfileFeedWait re
     return result;
 }
 
+static int backend_writable_texture(MiniGLRixBackend *backend, MiniGLRixTexture **texture);
+
 static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                                   int cube, uint8_t face, uint16_t level,
                                   const uint32_t *rgba, uint16_t width,
@@ -1493,6 +1495,8 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         out_height = texture->height >> level;
         if (out_width == 0U) out_width = 1U;
         if (out_height == 0U) out_height = 1U;
+        if (!backend_writable_texture(backend, &texture))
+            return 0;
     }
     texture_resample(scaled, out_width, out_height, rgba, width, height);
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
@@ -1721,6 +1725,25 @@ static MiniGLRixTexture *backend_clone_texture(MiniGLRixBackend *backend,
     return copy;
 }
 
+/* The texture a write goes to: itself, or a copy when a recorded draw still
+ * samples it, or itself after the queue drained when no spare pages hold a
+ * copy.  0 when the drain fails.  Used for every level of 2D textures and
+ * cube faces alike. */
+static int backend_writable_texture(MiniGLRixBackend *backend, MiniGLRixTexture **texture)
+{
+    MiniGLRixTexture *copy;
+
+    if ((*texture)->pin_count == 0U)
+        return 1;
+    copy = backend_clone_texture(backend, *texture);
+    if (copy != NULL) {
+        *texture = copy;
+        return 1;
+    }
+    minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
+    return backend_drain_for(backend, MGLP_FEED_WAIT_TEXTURE);
+}
+
 /* Writes a rectangle of one level of `texture`.  A texture that a recorded
  * draw samples is cloned first (or the queue drained), so the draw keeps the
  * image it was recorded with.  Cube faces are textures of their own. */
@@ -1747,17 +1770,8 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
     if (source_width != level_width || source_height != level_height ||
         xoffset > level_width - width || yoffset > level_height - height)
         return 0;
-    if (texture->pin_count != 0U) {
-        MiniGLRixTexture *copy = backend_clone_texture(backend, texture);
-
-        if (copy != NULL)
-            texture = copy;
-        else {
-            minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
-            if (!backend_drain_for(backend, MGLP_FEED_WAIT_TEXTURE))
-                return 0;
-        }
-    }
+    if (!backend_writable_texture(backend, &texture))
+        return 0;
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                     (uint8_t)level);
     if (offset == UINT32_MAX)
@@ -2221,6 +2235,14 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         texture.width_log2 = sampled.width_log2;
         texture.height_log2 = sampled.height_log2;
         texture.pixel_format = sampled.format;
+        /* The CPU cube path keeps the fragment alpha for an RGB texture under
+         * GL_REPLACE (ext_classic); a face is stored without alpha, so the
+         * mapping that takes alpha from the texture would write 1.  The alpha
+         * function of the classic environment is separate from the colour
+         * one, so it takes the primary colour, as with no texture. */
+        if (pass == 0U && op->cube != 0U && state.tex_env_mode[0] == GL_REPLACE &&
+            sampled.gl13_class == ZZ9K_MGL_TEXCLASS_RGB)
+            environment.src_alpha[0] = RIX_TEXSRC_PRIMARY_COLOR;
         /* GL_MIRRORED_REPEAT wraps (clamp off, mirror on) and
          * GL_CLAMP_TO_BORDER clamps (clamp on, border on) set their bits
          * only past texture_filter_supported, which admits them solely on

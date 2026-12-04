@@ -5125,7 +5125,7 @@ static void test_rasterix_cube_faces(void)
 
 /* Six `size` square faces; face +X also has level 1.  Nearest filtering, so
  * the chain beyond that is not needed. */
-static void cube_upload_size(mw_ctx *c, uint32_t name, unsigned size)
+static void cube_upload_size(mw_ctx *c, uint32_t name, unsigned size, uint32_t internal)
 {
     static uint8_t texels[16 * 16 * 4];
     unsigned face, level, i;
@@ -5141,7 +5141,7 @@ static void cube_upload_size(mw_ctx *c, uint32_t name, unsigned size)
             mw_put_be32(s_wire + 24, name);
             mw_put_be32(s_wire + 28, face);
             mw_put_be32(s_wire + 32, level);
-            mw_put_be32(s_wire + 36, 0x1908U);
+            mw_put_be32(s_wire + 36, internal);
             mw_put_be32(s_wire + 40, dim);
             mw_put_be32(s_wire + 44, dim);
             mw_put_be32(s_wire + 48, 0x1908U);
@@ -5218,6 +5218,7 @@ static void cube_capture_begin(void)
     s_texture_word_count = 0U;
     s_page_word_count = 0U;
     s_descriptor_count = 0U;
+    s_env_word_count = 0U;
     s_capture_texture_words = 1;
 }
 
@@ -5374,7 +5375,7 @@ static void test_rasterix_cube_subimage_level_copies_queued_face(void)
     mw_ctx *c = wrap_open(0U);
 
     memset(texels, 0x55, sizeof(texels));
-    cube_upload_size(c, 1, 8U);
+    cube_upload_size(c, 1, 8U, 0x1908U);
     wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
     cube_capture_begin();
     cube_draw_dirs(c, pos_x);
@@ -5538,6 +5539,104 @@ static void test_rasterix_cube_classic_checks_every_face(void)
     }
 }
 
+/* Redefining a level above 0 of a texture that a recorded draw samples must
+ * not write the pages that draw reads: the draw keeps its image, the next one
+ * reads the new one.  A 2D texture and a cube face alike. */
+static void upload_level_case(int cube)
+{
+    static const uint32_t opaque[4] = { 0x204060ffU, 0x204060ffU, 0x204060ffU, 0x204060ffU };
+    static const uint32_t changed = 0xe0a020ffU;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    MiniGLRixVertex v[3];
+    unsigned draw, i;
+
+    if (cube) {
+        cube_opaque_backend(&backend, &platform, 2U, 0x2600U);
+    } else {
+        setup_mock_platform(&s_mock, &platform);
+        minigl_rix_backend_init(&backend, &platform);
+        assert(minigl_rix_backend_upload_texture(&backend, 1, 0, opaque, 2, 2, 0));
+        assert(minigl_rix_backend_upload_texture(&backend, 1, 1, opaque, 1, 1, 0));
+        minigl_rix_backend_tex_params(&backend, 1, 0x2600U, 0x2600U, MW_GL_CLAMP_TO_EDGE,
+                                      MW_GL_CLAMP_TO_EDGE);
+        minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    }
+    state.depth_bits = 24U;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+    state.blend_src = ZZ9K_MGL_WIRE_ONE;
+    state.blend_dst = ZZ9K_MGL_WIRE_ZERO;
+    state.color_mask = 15U;
+    state.gl13_flags = cube ? ZZ9K_MGL_GL13_CUBE : 0U;
+    state.tex_env_mode[0] = MW_GL_REPLACE;
+    minigl_rix_backend_set_state(&backend, &state);
+    memset(v, 0, sizeof(v));
+    for (i = 0U; i < 3U; ++i) {
+        v[i].reciprocal_w = 1.0f;
+        v[i].rgba = 0xffffffffU;
+        v[i].q = 1.0f;
+    }
+    v[0].x = 10.0f; v[0].y = 10.0f;
+    v[1].x = 40.0f; v[1].y = 10.0f; v[1].s = 1.0f;
+    v[2].x = 10.0f; v[2].y = 40.0f; v[2].t = 1.0f;
+    for (draw = 0U; draw < 2U; ++draw) {
+        assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U));
+        assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+        assert(minigl_rix_backend_end_draw(&backend, 0x400000U, 0x500000U));
+        if (draw == 0U) {
+            if (cube)
+                assert(minigl_rix_backend_upload_face(&backend, 1, 0U, 1, &changed, 1, 1, 0));
+            else
+                assert(minigl_rix_backend_upload_texture(&backend, 1, 1, &changed, 1, 1, 0));
+        }
+    }
+    s_page_word_count = 0U;
+    s_capture_texture_words = 1;
+    (void)minigl_rix_backend_submit(&backend);
+    s_capture_texture_words = 0;
+    if (s_page_word_count != 2U || s_page_words[0] == s_page_words[1]) {
+        fprintf(stderr, "FAIL %s level 1 upload under a queued draw: pages=%u %08x %08x\n",
+                cube ? "cube face" : "2D", s_page_word_count, s_page_words[0], s_page_words[1]);
+        assert(0);
+    }
+}
+
+static void test_rasterix_upload_level_copies_pinned_texture(void)
+{
+    upload_level_case(0);
+    upload_level_case(1);
+}
+
+/* GL_REPLACE with an RGB cube keeps the fragment alpha (CPU ext_classic):
+ * the environment's alpha comes from the primary colour, not the face. */
+static void test_rasterix_cube_replace_rgb_keeps_fragment_alpha(void)
+{
+    static const float pos_x[3][3] = { { 1, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 } };
+    unsigned rgb;
+
+    for (rgb = 0U; rgb < 2U; ++rgb) {
+        mw_ctx *c = wrap_open(0U);
+        unsigned source;
+
+        cube_upload_size(c, 1, 8U, rgb ? 0x1907U : 0x1908U);
+        wrap_stage(c, 0, 1, 2, MW_GL_REPLACE);
+        cube_capture_begin();
+        cube_draw_dirs(c, pos_x);
+        cube_capture_end();
+        assert(minigl_raster_draws_hardware() == 1U && s_env_word_count >= 1U);
+        source = (s_env_words[0] >> 12) & 3U;
+        if (source != (rgb ? (unsigned)RIX_TEXSRC_PRIMARY_COLOR : (unsigned)RIX_TEXSRC_TEXTURE)) {
+            fprintf(stderr, "FAIL cube REPLACE %s: alpha source %u\n", rgb ? "RGB" : "RGBA",
+                    source);
+            assert(0);
+        }
+        wrap_close(c);
+    }
+}
+
 static void test_rasterix_cube_review_findings(void)
 {
     test_rasterix_cube_refused_draw_leaves_nothing_queued();
@@ -5545,6 +5644,8 @@ static void test_rasterix_cube_review_findings(void)
     test_rasterix_cube_point_scales_projection();
     test_rasterix_cube_subimage_level_copies_queued_face();
     test_rasterix_cube_flat_shading();
+    test_rasterix_upload_level_copies_pinned_texture();
+    test_rasterix_cube_replace_rgb_keeps_fragment_alpha();
     test_rasterix_cube_combine_checks_every_face();
     test_rasterix_cube_classic_checks_every_face();
     printf("PASS: test_rasterix_cube_review_findings\n");
