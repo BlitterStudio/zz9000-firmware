@@ -55,13 +55,14 @@ static inline uint32_t video_videocap_scanout_address(uint32_t capture_address,
  * other row into them). Returns the length of that tail of the window
  * (scan_end exclusive) and sets *start to its first byte; returns 0 when the
  * written rows reach scan_end. field_rows is the completed post-crop row
- * count of one field. An interlaced frame weaves two fields at stride 2,
- * and the longer field and its parity add up to two rows. */
+ * count of one field; for an interlaced source it must be the larger of the
+ * two fields. The fields are woven at stride 2, so the higher one ends at
+ * row 2 * field_rows - 1 at most, whichever parity it has. */
 static inline uint32_t video_videocap_unwritten_tail(uint32_t capture_address,
 		uint32_t scan_end, uint32_t pitch_bytes, uint32_t field_rows,
 		uint32_t interlace, uint32_t *start)
 {
-	uint32_t rows = interlace != 0U ? 2U * field_rows + 2U : field_rows;
+	uint32_t rows = interlace != 0U ? 2U * field_rows : field_rows;
 	uint32_t tail;
 
 	*start = 0U;
@@ -72,6 +73,31 @@ static inline uint32_t video_videocap_unwritten_tail(uint32_t capture_address,
 		return 0U;
 	*start = tail;
 	return scan_end - tail;
+}
+
+/* Field row counts (REG2) of the last vblanks. Eight hold both fields of an
+ * interlaced source several times over at a 50 or 60 Hz output. */
+#define VIDEO_VIDEOCAP_TAIL_SAMPLES 8U
+
+/* The field row count to clear below, or 0 while the samples disagree.
+ * Progressive needs them all equal; interlaced fields alternate between N
+ * and N+1 rows, so they may differ by one and the larger one counts. */
+static inline uint32_t video_videocap_tail_rows(
+		const uint32_t seen[VIDEO_VIDEOCAP_TAIL_SAMPLES], uint32_t interlace)
+{
+	uint32_t lo = seen[0];
+	uint32_t hi = seen[0];
+	uint32_t i;
+
+	for (i = 1U; i < VIDEO_VIDEOCAP_TAIL_SAMPLES; i++) {
+		if (seen[i] < lo)
+			lo = seen[i];
+		if (seen[i] > hi)
+			hi = seen[i];
+	}
+	if (lo == 0U || hi - lo > (interlace != 0U ? 1U : 0U))
+		return 0U;
+	return hi;
 }
 
 static inline uint32_t video_vdma_stride_bytes(uint32_t hsize, uint32_t hdiv,

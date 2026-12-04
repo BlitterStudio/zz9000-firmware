@@ -175,7 +175,8 @@ static uint32_t vdma_scanout_stride;
  * capture does not own the scanout. */
 static uint32_t videocap_scan_end;
 static uint32_t videocap_scan_pitch;
-static uint32_t videocap_tail_rows_last;
+static uint32_t videocap_tail_rows_seen[VIDEO_VIDEOCAP_TAIL_SAMPLES];
+static uint32_t videocap_tail_rows_next;
 
 static void vdma_scanout_clear(void)
 {
@@ -195,20 +196,25 @@ static void videocap_scan_window_record(void)
 
 /* Keeps the rows the capture scan window shows below the last row a field
  * writes black (issue #179); otherwise only a capture reprogram clears them.
- * The row count must read the same at two vblanks in a row, so one odd
- * field never blanks rows that steady fields write. */
+ * The field row counts of the last few vblanks must agree (within one row
+ * for interlaced fields of N and N+1 rows), so one odd field never blanks
+ * rows that steady fields write. */
 static void videocap_unwritten_tail_clear(uint32_t field_rows, int interlace)
 {
 	uint32_t start;
 	uint32_t bytes;
-	int settled = field_rows == videocap_tail_rows_last;
+	uint32_t rows;
 
-	videocap_tail_rows_last = field_rows;
-	if (!settled || videocap_scan_end == 0U)
+	videocap_tail_rows_seen[videocap_tail_rows_next] = field_rows;
+	videocap_tail_rows_next = (videocap_tail_rows_next + 1U) %
+		VIDEO_VIDEOCAP_TAIL_SAMPLES;
+	rows = video_videocap_tail_rows(videocap_tail_rows_seen,
+		(uint32_t)(interlace > 0));
+	if (rows == 0U || videocap_scan_end == 0U)
 		return;
 	bytes = video_videocap_unwritten_tail(
 		vs.videocap_backing_address - FRAMEBUFFER_ADDRESS,
-		videocap_scan_end, videocap_scan_pitch, field_rows,
+		videocap_scan_end, videocap_scan_pitch, rows,
 		(uint32_t)(interlace > 0), &start);
 	if (bytes != 0U)
 		memset((uint8_t *)vs.framebuffer + start, 0, bytes);

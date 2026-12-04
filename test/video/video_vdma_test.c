@@ -193,10 +193,11 @@ static int test_unwritten_tail_is_below_written_rows(void)
 	                start, backing + 284U * pitch)) {
 		return 1;
 	}
-	/* Woven fields of 284 and 285 rows at stride 2 reach row 570. */
+	/* Woven fields of 285 and 284 rows: the A4000 wrote up to row 568, and
+	 * a 285-row field on odd rows would end at 569. */
 	if (!expect_u32("interlaced tail length",
 	                video_videocap_unwritten_tail(backing,
-	                origin + 600U * pitch, pitch, 284U, 1U, &start),
+	                origin + 600U * pitch, pitch, 285U, 1U, &start),
 	                origin + 600U * pitch - (backing + 570U * pitch)) ||
 	    !expect_u32("interlaced tail starts after the woven rows",
 	                start, backing + 570U * pitch)) {
@@ -214,6 +215,37 @@ static int test_unwritten_tail_is_below_written_rows(void)
 	                origin + 300U * pitch, pitch, 0U, 0U, &start), 0U)) {
 		return 4;
 	}
+
+	return 0;
+}
+
+static int test_tail_rows_wait_for_agreeing_fields(void)
+{
+	uint32_t seen[VIDEO_VIDEOCAP_TAIL_SAMPLES];
+	uint32_t i;
+
+	for (i = 0U; i < VIDEO_VIDEOCAP_TAIL_SAMPLES; i++)
+		seen[i] = 284U;
+	if (!expect_u32("steady progressive", video_videocap_tail_rows(seen, 0U),
+	                284U))
+		return 1;
+	seen[3] = 285U;
+	if (!expect_u32("one odd progressive field",
+	                video_videocap_tail_rows(seen, 0U), 0U))
+		return 2;
+	if (!expect_u32("interlaced N/N+1 takes the larger",
+	                video_videocap_tail_rows(seen, 1U), 285U))
+		return 3;
+	seen[5] = 300U;
+	if (!expect_u32("interlaced jump of more than a row",
+	                video_videocap_tail_rows(seen, 1U), 0U))
+		return 4;
+	for (i = 0U; i < VIDEO_VIDEOCAP_TAIL_SAMPLES; i++)
+		seen[i] = 284U;
+	seen[7] = 0U;
+	if (!expect_u32("no count published yet",
+	                video_videocap_tail_rows(seen, 0U), 0U))
+		return 5;
 
 	return 0;
 }
@@ -241,6 +273,10 @@ int main(void)
 	result = test_unwritten_tail_is_below_written_rows();
 	if (result)
 		return 80 + result;
+
+	result = test_tail_rows_wait_for_agreeing_fields();
+	if (result)
+		return 85 + result;
 
 	result = test_centered_output_keeps_native_content_geometry(
 		ZZ_VIDEOCAP_OUTPUT_CENTERED_1080P_60);
