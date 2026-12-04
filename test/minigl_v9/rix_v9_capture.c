@@ -1092,11 +1092,13 @@ struct wrap_quad {
     uint32_t filter;
     uint32_t wrap_s, wrap_t;
     float x0, y0, x1, y1;
+    int blend_rgb;       /* blend an RGB quad too, with fragment alpha 0.5 */
 };
 
 static int scene_reports_wrap(const char *name)
 {
-    return strcmp(name, "wrap_mirror") == 0 || strcmp(name, "wrap_border") == 0;
+    return strcmp(name, "wrap_mirror") == 0 || strcmp(name, "wrap_border") == 0 ||
+           strcmp(name, "replace_rgb_border") == 0;
 }
 
 static void put_wrap_texture(uint8_t **cursor, const struct wrap_quad *quad)
@@ -1150,24 +1152,26 @@ static void put_wrap_texture(uint8_t **cursor, const struct wrap_quad *quad)
 static void put_wrap_quad(uint8_t **cursor, const struct wrap_quad *quad)
 {
     static const float lo = -1.25f, hi = 2.25f;
+    const float alpha = quad->blend_rgb ? 0.5f : 1.0f;
     uint8_t *q = *cursor;
 
     put_texture_stage(&q, 0U, quad->texture, 1U, 0x1e01U);
-    /* Only the RGBA quads blend: the backend keeps an RGB565-stored border
-     * texture under blending on the CPU, because the border alpha differs
-     * there (docs/minigl-module.md). */
-    put_state_u32(&q, MW_BLEND, quad->internal == 4U ? 1U : 0U);
+    /* The RGBA quads blend.  An RGB quad blends only where the scene asks
+     * for it (blend_rgb, with a fragment alpha of 0.5); its border texel is
+     * opaque black in RGB565 storage, and the REPLACE environment takes the
+     * fragment's alpha, so the blend is the CPU's. */
+    put_state_u32(&q, MW_BLEND, quad->internal == 4U || quad->blend_rgb ? 1U : 0U);
     mw_put_be32(q, MW_DRAW_OBJECT);
     mw_put_be32(q + 4, 8U + 6U * 76U);
     mw_put_be32(q + 8, 4U);
     mw_put_be32(q + 12, 6U);
     q += 16;
-    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
-    put_vertex(&q, quad->x1, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, lo, 0.0f, 0.0f);
-    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
-    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, lo, 0.0f, 0.0f);
-    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, hi, hi, 0.0f, 0.0f);
-    put_vertex(&q, quad->x0, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, lo, hi, 0.0f, 0.0f);
+    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, alpha, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, alpha, hi, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, alpha, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, quad->x0, quad->y0, 0.0f, 1.0f, 1.0f, 1.0f, alpha, lo, lo, 0.0f, 0.0f);
+    put_vertex(&q, quad->x1, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, alpha, hi, hi, 0.0f, 0.0f);
+    put_vertex(&q, quad->x0, quad->y1, 0.0f, 1.0f, 1.0f, 1.0f, alpha, lo, hi, 0.0f, 0.0f);
     *cursor = q;
 }
 
@@ -1207,9 +1211,26 @@ static void submit_wrap_mirror(mw_ctx *c)
 {
     static const struct wrap_quad quads[2] = {
         { 1U, 4U, 0x2600U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT,
-          -0.95f, -0.9f, -0.05f, 0.9f },
+          -0.95f, -0.9f, -0.05f, 0.9f, 0 },
         { 2U, 4U, 0x2601U, MW_GL_MIRRORED_REPEAT, MW_GL_MIRRORED_REPEAT,
-          0.05f, -0.9f, 0.95f, 0.9f }
+          0.05f, -0.9f, 0.95f, 0.9f, 0 }
+    };
+
+    submit_wrap_scene(c, quads, 2U);
+}
+
+/* SCENE replace_rgb_border: the RGB texture of wrap_border under GL_REPLACE
+ * with blending on and a fragment alpha of 0.5, one nearest and one linear
+ * quad with border on both axes.  The border texel reads opaque black from
+ * RGB565 storage, but the alpha the draw writes is the fragment's, as on the
+ * CPU, so the border blends half-way into the background. */
+static void submit_replace_rgb_border(mw_ctx *c)
+{
+    static const struct wrap_quad quads[2] = {
+        { 1U, 3U, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER,
+          -0.95f, -0.9f, -0.05f, 0.9f, 1 },
+        { 2U, 3U, 0x2601U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER,
+          0.05f, -0.9f, 0.95f, 0.9f, 1 }
     };
 
     submit_wrap_scene(c, quads, 2U);
@@ -1223,9 +1244,9 @@ static void submit_wrap_border(mw_ctx *c)
 {
     static const struct wrap_quad quads[2] = {
         { 1U, 4U, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_MIRRORED_REPEAT,
-          -0.95f, -0.9f, -0.05f, 0.9f },
+          -0.95f, -0.9f, -0.05f, 0.9f, 0 },
         { 2U, 3U, 0x2601U, MW_GL_CLAMP_TO_BORDER, MW_GL_CLAMP_TO_BORDER,
-          0.05f, -0.9f, 0.95f, 0.9f }
+          0.05f, -0.9f, 0.95f, 0.9f, 0 }
     };
 
     submit_wrap_scene(c, quads, 2U);
@@ -2153,6 +2174,157 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE flat_shading: GL_FLAT with a colour per vertex.  A triangle strip, a
+ * fan and a triangle list; each triangle takes the colour of its last vertex
+ * on the CPU, so every one is a single colour.  Interpolating the vertex
+ * colours, as RasterIX did without the secondary colour, would show
+ * gradients.
+ */
+static void put_object_header(uint8_t **cursor, uint32_t mode, uint32_t count)
+{
+    uint8_t *q = *cursor;
+
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + count * 76U);
+    mw_put_be32(q + 8, mode);
+    mw_put_be32(q + 12, count);
+    *cursor = q + 16;
+}
+
+static void submit_flat_shading(mw_ctx *c)
+{
+    static uint8_t draw[8192];
+    static const float colors[5][3] = {
+        { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+        { 1.0f, 1.0f, 0.0f }, { 0.0f, 1.0f, 1.0f }
+    };
+    static const float strip[5][2] = {
+        { -0.9f, -0.8f }, { -0.9f, 0.0f }, { -0.6f, -0.8f }, { -0.6f, 0.0f }, { -0.3f, -0.8f }
+    };
+    static const float fan[5][2] = {
+        { 0.3f, -0.35f }, { 0.9f, -0.35f }, { 0.8f, 0.4f }, { 0.3f, 0.8f }, { -0.2f, 0.3f }
+    };
+    static const float list[6][2] = {
+        { -0.1f, -0.9f }, { 0.4f, -0.9f }, { 0.15f, -0.5f },
+        { 0.5f, -0.9f }, { 0.95f, -0.9f }, { 0.7f, -0.5f }
+    };
+    uint8_t *q = packet_init(draw, 5U);
+    unsigned i;
+
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.02f);
+    mw_put_bef(q + 16, 0.03f);
+    mw_put_bef(q + 20, 0.06f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_state_u32(&q, MW_SHADE_MODEL, 0x1d00U);
+    put_object_header(&q, 5U, 5U);
+    for (i = 0U; i < 5U; ++i)
+        put_vertex(&q, strip[i][0], strip[i][1], 0.0f, colors[i][0], colors[i][1],
+                   colors[i][2], 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_object_header(&q, 6U, 5U);
+    for (i = 0U; i < 5U; ++i)
+        put_vertex(&q, fan[i][0], fan[i][1], 0.0f, colors[i][0], colors[i][1],
+                   colors[i][2], 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_object_header(&q, 4U, 6U);
+    for (i = 0U; i < 6U; ++i)
+        put_vertex(&q, list[i][0], list[i][1], 0.0f, colors[(i + 1U) % 5U][0],
+                   colors[(i + 1U) % 5U][1], colors[(i + 1U) % 5U][2], 1.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/*
+ * SCENE replace_rgb_alpha: GL_REPLACE with blending over a background.  The
+ * left quad has an RGB texture, so its alpha is the vertex alpha (0.5) as on
+ * the CPU; RGB565 storage alone would make it opaque.  The right quad has an
+ * RGBA texture with alpha 0x88, which replaces the vertex alpha (0.25).
+ */
+static void put_solid_texture(uint8_t **cursor, uint32_t name, uint32_t internal,
+                             const uint8_t rgba[4])
+{
+    uint8_t texels[8 * 8 * 4];
+    uint8_t *q = *cursor;
+    unsigned i;
+
+    for (i = 0U; i < 64U; ++i)
+        memcpy(texels + i * 4U, rgba, 4U);
+    mw_put_be32(q, MW_TEXTURE_IMAGE_RAW);
+    mw_put_be32(q + 4, 56U + sizeof(texels));
+    mw_put_be32(q + 8, name);
+    mw_put_be32(q + 12, 0U);
+    mw_put_be32(q + 16, internal);
+    mw_put_be32(q + 20, 8U);
+    mw_put_be32(q + 24, 8U);
+    mw_put_be32(q + 28, 0x1908U);
+    mw_put_be32(q + 32, 0x1401U);
+    mw_put_be32(q + 36, 4U);
+    mw_put_be32(q + 40, 0U);
+    mw_put_be32(q + 44, 0U);
+    mw_put_be32(q + 48, 0U);
+    mw_put_be32(q + 52, 0U);
+    mw_put_be32(q + 56, 0U);
+    mw_put_be32(q + 60, sizeof(texels));
+    memcpy(q + 64, texels, sizeof(texels));
+    *cursor = q + 8U + 56U + sizeof(texels);
+    put_texture_filter(cursor, name, 0x2801U, 0x2600U);
+    put_texture_filter(cursor, name, 0x2800U, 0x2600U);
+}
+
+static void put_replace_quad(uint8_t **cursor, uint32_t name, float x0, float x1, float alpha)
+{
+    uint8_t *q = *cursor;
+
+    put_texture_stage(&q, 0U, name, 1U, 0x1e01U);
+    put_object_header(&q, 4U, 6U);
+    put_vertex(&q, x0, -0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.125f, 0.125f, 0.0f, 0.0f);
+    put_vertex(&q, x1, -0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.875f, 0.125f, 0.0f, 0.0f);
+    put_vertex(&q, x1, 0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.875f, 0.875f, 0.0f, 0.0f);
+    put_vertex(&q, x0, -0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.125f, 0.125f, 0.0f, 0.0f);
+    put_vertex(&q, x1, 0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.875f, 0.875f, 0.0f, 0.0f);
+    put_vertex(&q, x0, 0.8f, 0.0f, 1.0f, 1.0f, 1.0f, alpha, 0.125f, 0.875f, 0.0f, 0.0f);
+    *cursor = q;
+}
+
+static void submit_replace_rgb_alpha(mw_ctx *c)
+{
+    static uint8_t upload[8192];
+    static uint8_t draw[8192];
+    static const uint8_t rgb_texel[4] = { 198U, 132U, 66U, 255U };
+    static const uint8_t rgba_texel[4] = { 204U, 68U, 34U, 136U };
+    uint8_t *q = packet_init(upload, 6U);
+
+    put_solid_texture(&q, 1U, 3U, rgb_texel);
+    put_solid_texture(&q, 2U, 4U, rgba_texel);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 8U);
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.2f);
+    mw_put_bef(q + 16, 0.5f);
+    mw_put_bef(q + 20, 0.3f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+    put_blend_factors(&q, 0x0302U, 0x0303U);
+    put_state_u32(&q, MW_BLEND, 1U);
+    put_replace_quad(&q, 1U, -0.9f, -0.1f, 0.5f);
+    put_replace_quad(&q, 2U, 0.1f, 0.9f, 0.25f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 /* Direction on `face` whose projection is (s, t), major axis 1. */
 static void cube_face_dir(int face, float s, float t, float d[3])
 {
@@ -2557,6 +2729,9 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "trilinear") == 0) submit_trilinear(c, 0);
     else if (strcmp(name, "trilinear_base") == 0) submit_trilinear(c, 1);
     else if (strcmp(name, "cube_faces") == 0) submit_cube_faces(c);
+    else if (strcmp(name, "flat_shading") == 0) submit_flat_shading(c);
+    else if (strcmp(name, "replace_rgb_alpha") == 0) submit_replace_rgb_alpha(c);
+    else if (strcmp(name, "replace_rgb_border") == 0) submit_replace_rgb_border(c);
     else assert(!"unknown scene");
 }
 
@@ -2884,7 +3059,7 @@ int main(int argc, char **argv)
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
         "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
-        "cube_faces"
+        "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border"
     };
     size_t index;
 

@@ -201,6 +201,67 @@ A name reserved by `GenLists` is not yet a list. Deletion clears the
 definition. Material changes keep the immediate renderer's behavior: it
 samples material state at `End` for the `Begin`/`End` block.
 
+### RasterIX flat shading and REPLACE alpha
+
+A draw runs on RasterIX only where it gives the colours the CPU rasterizer
+gives; otherwise it goes to the CPU. Two rules cover cases that earlier
+images drew differently. Neither needs a capability bit or a new register
+encoding, so every image follows them.
+
+Under `GL_FLAT` every triangle takes the colour of one provoking vertex on
+all three vertices, so the colour planes of its descriptor have zero gradient.
+This holds whether or not the draw has a secondary colour. The CPU rasterizer
+and RasterIX both use the vertex GL names:
+
+- a triangle list, a strip and a fan: the third vertex of each triangle;
+- a quad: its fourth vertex, for both of its triangles;
+- a quad strip: the last vertex of each quad, vertex `2i+3`, for both of its
+  triangles;
+- a polygon: its first vertex, for every triangle.
+
+A triangle cut by the frustum or a user clip plane keeps the colour of the
+original's provoking vertex on every piece.
+
+Quads and polygons reach the rasterizer in two forms. The 68k library lowers
+`GL_QUADS` and `GL_QUAD_STRIP` itself into a triangle list (`(v0, v1, v2)`
+and `(v0, v2, v3)` for a quad, `(v0, v1, v3)` and `(v0, v3, v2)` for a strip
+pair) and, under `GL_FLAT`, gives the third vertex of both triangles the colour
+of the quad's last vertex. It sends `GL_POLYGON` as a fan whose vertices all
+carry the first vertex's colour. The wire primitives `GL_QUADS`,
+`GL_QUAD_STRIP` and `GL_POLYGON` (7 to 9) are sent only in `MW_DRAW_LOWERED`,
+which the library uses when a polygon mode other than `GL_FILL` is set and
+when a draw has texture units 2 to 5 enabled. The module lowers those into
+the same triangles and applies the rule above to them.
+
+Both passes of the lightmap path carry the flat colour. The first pass of a
+secondary-colour draw carries the flat primary colour and the second the flat
+secondary colour. The packed draw fast path applies the rule too. The older
+array-draw entry gives a quad its last vertex and a polygon its first, and
+RasterIX follows it there.
+
+`GL_REPLACE` with an RGB texture (`GL_RGB`) keeps the fragment's alpha on the
+CPU: the result is the texel's colour with the incoming alpha. RGB textures
+are stored as RGB565, so the texture reads alpha 1, and the usual `REPLACE`
+mapping that takes alpha from the texture would write 1. The firmware
+therefore sends the environment of such a draw with the alpha function reading
+the primary colour and the colour function reading the texture. The classic
+environment words keep the two functions apart. A texture with alpha, and a
+luminance texture, which reads alpha 1 on the CPU as well, take the alpha
+from the texture. The environment follows the texture the draw samples, so two
+draws with the same GL environment and textures of different classes send
+different environments.
+
+In the lightmap path, unit 0 is drawn first with the rule above. The second
+pass applies unit 1's modulation by blending, which multiplies the alpha
+already in the frame by the alpha of the second pass, so that pass reads
+alpha from its own texture. An RGB lightmap reads alpha 1 and leaves the
+alpha alone, as `MODULATE` with an RGB texture does on the CPU. When the
+unit 0 texture is RGB the two passes have different environments, and the
+second pass writes its own instead of reusing the first. `MODULATE`, `ADD`
+and `BLEND` multiply the fragment alpha by the texture alpha, and `DECAL`
+keeps the fragment alpha. An RGB texture reads alpha 1, which gives the same
+result as the CPU in all four, so they need no change.
+
 ### GL 1.3 texturing
 
 The CPU rasterizer implements the wire-v9 GL 1.3 texturing capability
@@ -341,9 +402,9 @@ RGBA4444 texture, while the CPU samples (0, 0, 0, 0) from every texture.
 Draws with a border wrap run on RasterIX only where the result is the same.
 An RGBA4444 texture is fine in every classic environment. An RGB565 texture
 is fine when the draw enables neither blending nor the alpha test and the
-environment is not `DECAL`. An RGB texture under `REPLACE` has no exception:
-the CPU keeps the fragment alpha there, while RasterIX takes the alpha from
-the texture, which reads 1 outside the image. Under `GL_COMBINE` the CPU
+environment is not `DECAL`. An RGB texture under `REPLACE` is exact in every
+case, because the fragment alpha is what both sides write for it (see RasterIX
+flat shading and REPLACE alpha). Under `GL_COMBINE` the CPU
 reads alpha 1 from RGB and luminance textures and alpha 0 from the other
 classes, so a draw runs on RasterIX when the storage gives the same alpha:
 RGB565 for those two classes and RGBA4444 for the rest. LA88 unpacks texel 0
@@ -467,13 +528,9 @@ a face alike. The texture is copied before it is written, or the queue is
 drained when no spare pages hold a copy, and that draw keeps the image it was
 recorded with.
 
-With `GL_REPLACE` the CPU cube path keeps the fragment alpha for an RGB cube
-map, since an RGB texture has no alpha of its own. A face of that class is
-stored in RGB565, so its alpha would read as 1. The environment of such a draw
-takes the alpha from the primary colour and the colour from the face, so
-blending and the alpha test see the fragment alpha as on the CPU. The classic
-environment words keep the colour and alpha functions apart, so this needs no
-capability bit.
+A cube map follows the `GL_REPLACE` rule for RGB textures described under
+RasterIX flat shading and REPLACE alpha: the CPU keeps the fragment alpha for
+an RGB cube map and so does the environment of the face draw.
 
 The draw stays on the CPU when unit 1 is also a cube or is enabled, when any
 unit above 1 is enabled, when texgen is enabled on unit 0 (normal map and

@@ -2793,13 +2793,13 @@ struct wrap_kind {
 /* The border tap reads texel zero: (0,0,0,0) from RGBA4444 storage, (0,0,0,1)
  * from RGB565.  Opaque storage only matches the CPU's (0,0,0,0) where alpha
  * is not observed (blend, alpha test) and GL_DECAL does not weigh by it.
- * That holds for REPLACE of an RGB texture too: the CPU keeps the fragment
- * alpha there, RasterIX takes the texture's, 1 outside the image.
+ * That does not hold for REPLACE of an RGB texture: the CPU keeps the
+ * fragment alpha there and so does the environment RasterIX is given.
  * GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
 static const struct wrap_kind s_wrap_kinds[] = {
     { "RGBA 4444",         0x1908, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "RGBA opaque 565",   0x1908, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
-    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
+    { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 1, 0, 1 } },
     { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
     { "LUM_ALPHA 4444",    0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "LUM_ALPHA opaque",  0x190a, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
@@ -2857,7 +2857,8 @@ static void border_class_run(uint32_t cap, const struct wrap_kind *kinds, size_t
             wrap_expect_hardware(&r, k->name);
         else
             wrap_expect_cpu(&r, k->name);
-        /* REPLACE observes the alpha the same way, RGB textures included. */
+        /* REPLACE observes the alpha the same way, except for an RGB texture,
+         * whose alpha is the fragment's on both sides. */
         wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
         r = wrap_run(c);
         if (k->hardware[3])
@@ -4658,6 +4659,436 @@ static void test_rasterix_secondary_shade_model(void)
     printf("PASS: test_rasterix_secondary_shade_model\n");
 }
 
+/* ---- GL_FLAT and the REPLACE alpha of an RGB texture on RasterIX ----
+ *
+ * Both are rules of the CPU renderer the hardware draw has to meet.  The CPU
+ * gives every triangle of a primitive the colour of its provoking vertex, as
+ * GL names it: the last vertex of the triangle for a list, strip or fan (the
+ * third of (v0, v1, v2)), the last vertex of the quad for both triangles of a
+ * quad or quad strip pair, the first vertex for a polygon.  The guest library
+ * lowers GL_QUADS and GL_QUAD_STRIP to triangle lists itself, with the quad's
+ * last vertex colour on both triangles, and sends GL_POLYGON as a fan whose
+ * vertices all carry the first vertex's colour; the wire quad, quad strip and
+ * polygon primitives (MW_DRAW_LOWERED) are lowered by the module and give the
+ * same colours.  The descriptors read from the command stream show it: the
+ * colour of every triangle is the provoking vertex's and the colour
+ * gradients are zero. */
+
+#define FLAT_MAX_VERTICES 8U
+
+/* Vertex k of a flat draw: eight colours, each different in every channel. */
+static void flat_rgb(unsigned k, int rgb[3])
+{
+    rgb[0] = (int)(30U + 31U * k);
+    rgb[1] = (int)(220U - 25U * k);
+    rgb[2] = (int)(10U + 17U * k);
+}
+
+/* Colour index of each vertex of the next flat draw; NULL gives vertex k
+ * colour k. */
+static const unsigned *s_flat_color_of;
+
+/* One unlit draw, a colour per vertex, texture coordinates following the
+ * position on both units.  `packed` sends it as the packed form the fast path
+ * takes, which only draws a triangle list, strip or fan. */
+static void flat_draw(mw_ctx *c, uint32_t mode, const float (*xy)[2], unsigned count, int packed)
+{
+    static uint8_t packet[24 + 12 + 4 * (7 + FLAT_MAX_VERTICES * 6)];
+    static uint8_t object[24 + 16 + FLAT_MAX_VERTICES * 76];
+    unsigned i;
+
+    assert(count <= FLAT_MAX_VERTICES);
+    if (packed) {
+        uint32_t payload = 12U + 4U * (7U + count * 6U);
+        uint8_t *q = packet + 24;
+
+        memset(packet, 0, sizeof(packet));
+        mw_put_be32(packet, MW_MAGIC);
+        mw_put_be32(packet + 4, MW_VERSION);
+        mw_put_be32(packet + 8, 24U + payload);
+        mw_put_be32(packet + 12, 1U);
+        mw_put_be32(packet + 16, MW_DRAW_PACKED);
+        mw_put_be32(packet + 20, payload);
+        mw_put_be32(q, mode);
+        mw_put_be32(q + 4, count);
+        mw_put_be32(q + 8, (1U << MW_PACK_POSITION) | (1U << MW_PACK_COLOR) |
+                           (1U << MW_PACK_TEX0));
+        q += 12;
+        for (i = 0U; i < 4U; ++i, q += 4)
+            mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 1 coordinate */
+        for (i = 0U; i < 3U; ++i, q += 4)
+            mw_put_bef(q, i == 2U ? 1.0f : 0.0f); /* constant normal */
+        for (i = 0U; i < count; ++i, q += 24) {
+            int rgb[3];
+
+            flat_rgb(i, rgb);
+            mw_put_bef(q, xy[i][0]);
+            mw_put_bef(q + 4, xy[i][1]);
+            mw_put_bef(q + 8, 0.0f);
+            mw_put_be32(q + 12, ((uint32_t)rgb[0] << 24) | ((uint32_t)rgb[1] << 16) |
+                                ((uint32_t)rgb[2] << 8) | 0xffU);
+            mw_put_bef(q + 16, xy[i][0] * 0.5f + 0.5f);
+            mw_put_bef(q + 20, xy[i][1] * 0.5f + 0.5f);
+        }
+        assert(mw_host_submit(c, packet, 24U + payload) == MW_STATUS_OK);
+    } else {
+        /* Quads and polygons come as lowered draws: mode, count, group and
+         * flags, then the vertices. */
+        const int lowered = mode > 6U;
+        const uint32_t header = lowered ? 16U : 8U;
+        uint32_t payload = header + count * 76U;
+        uint8_t *q = object + 24 + header;
+
+        memset(object, 0, sizeof(object));
+        mw_put_be32(object, MW_MAGIC);
+        mw_put_be32(object + 4, MW_VERSION);
+        mw_put_be32(object + 8, 24U + payload);
+        mw_put_be32(object + 12, 1U);
+        mw_put_be32(object + 16, lowered ? MW_DRAW_LOWERED : MW_DRAW_OBJECT);
+        mw_put_be32(object + 20, payload);
+        mw_put_be32(object + 24, mode);
+        mw_put_be32(object + 28, count);
+        /* The library sets the flat bit of a lowered draw under GL_FLAT; the
+         * host does not read it. */
+        mw_put_be32(object + 36, lowered ? (uint32_t)MW_LOWERED_FLAT : 0U);
+        for (i = 0U; i < count; ++i, q += 76) {
+            int rgb[3];
+
+            flat_rgb(s_flat_color_of ? s_flat_color_of[i] : i, rgb);
+            mw_put_bef(q, xy[i][0]);
+            mw_put_bef(q + 4, xy[i][1]);
+            mw_put_bef(q + 12, 1.0f);
+            mw_put_bef(q + 16, (float)rgb[0] / 255.0f);
+            mw_put_bef(q + 20, (float)rgb[1] / 255.0f);
+            mw_put_bef(q + 24, (float)rgb[2] / 255.0f);
+            mw_put_bef(q + 28, 1.0f);
+            mw_put_bef(q + 32, xy[i][0] * 0.5f + 0.5f);
+            mw_put_bef(q + 36, xy[i][1] * 0.5f + 0.5f);
+            mw_put_bef(q + 44, 1.0f);
+            mw_put_bef(q + 48, xy[i][0] * 0.5f + 0.5f);
+            mw_put_bef(q + 52, xy[i][1] * 0.5f + 0.5f);
+            mw_put_bef(q + 60, 1.0f);
+        }
+        assert(mw_host_submit(c, object, 24U + payload) == MW_STATUS_OK);
+    }
+}
+
+/* The colour of every triangle of the draw is the colour of vertex
+ * provoking[i] and its gradients are zero; with smooth shading the same draw
+ * has gradients, which shows the draw can tell the two apart.  `tris` 0 takes
+ * any number of triangles, all with provoking[0]. */
+static void flat_expect(const char *what, int flat, unsigned tris, const unsigned *provoking)
+{
+    unsigned i;
+
+    if (tris != 0U && s_sec_tri_count != tris) {
+        fprintf(stderr, "FAIL %s: %u triangles, expected %u\n", what, s_sec_tri_count, tris);
+        assert(0);
+    }
+    assert(s_sec_tri_count != 0U);
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        int rgb[3];
+
+        flat_rgb(s_flat_color_of ? s_flat_color_of[provoking[tris != 0U ? i : 0U]] :
+                                   provoking[tris != 0U ? i : 0U], rgb);
+        if (flat) {
+            sec_expect_color(&s_sec_tri[i], rgb[0], rgb[1], rgb[2], what);
+            if (!sec_gradient_is_zero(&s_sec_tri[i])) {
+                fprintf(stderr, "FAIL %s: triangle %u has colour gradients\n", what, i);
+                assert(0);
+            }
+        } else {
+            assert(!sec_gradient_is_zero(&s_sec_tri[i]));
+        }
+    }
+}
+
+static void test_rasterix_flat_shading_primitives(void)
+{
+    static const float list_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.5f, 0.0f },
+        { 0.2f, -0.8f }, { 0.8f, -0.8f }, { 0.5f, 0.0f }
+    };
+    static const float strip_xy[5][2] = {
+        { -0.8f, -0.8f }, { -0.8f, 0.0f }, { -0.2f, -0.8f }, { -0.2f, 0.0f }, { 0.4f, -0.8f }
+    };
+    static const float fan_xy[5][2] = {
+        { 0.0f, -0.4f }, { 0.8f, -0.4f }, { 0.6f, 0.6f }, { 0.0f, 0.8f }, { -0.7f, 0.4f }
+    };
+    static const float quads_xy[8][2] = {
+        { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.2f, 0.0f }, { -0.8f, 0.0f },
+        { 0.2f, -0.8f }, { 0.8f, -0.8f }, { 0.8f, 0.0f }, { 0.2f, 0.0f }
+    };
+    static const float quad_strip_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.8f, 0.0f }, { 0.0f, -0.8f }, { 0.0f, 0.0f },
+        { 0.8f, -0.8f }, { 0.8f, 0.0f }
+    };
+    static const float lib_quad_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.2f, 0.0f },
+        { -0.8f, -0.8f }, { -0.2f, 0.0f }, { -0.8f, 0.0f }
+    };
+    static const float lib_strip_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.8f, 0.0f }, { 0.0f, 0.0f },
+        { -0.8f, -0.8f }, { 0.0f, 0.0f }, { 0.0f, -0.8f }
+    };
+    /* What the guest library does under GL_FLAT: the quad (v0..v3) as the
+     * list (v0, v1, v2, v0, v2, v3), the quad strip pair as (v0, v1, v3, v0,
+     * v3, v2), and the third vertex of each triangle carries the colour of
+     * the quad's last vertex.  Entries are the colour index of each vertex. */
+    static const unsigned lib_colors[6] = { 0U, 1U, 3U, 0U, 3U, 3U };
+    static const struct {
+        const char *name;
+        uint32_t mode;
+        const float (*xy)[2];
+        unsigned vertices, tris;
+        unsigned provoking[4];
+        int packed;
+        const unsigned *color_of;   /* colour index per vertex; NULL: the vertex's own */
+    } cases[] = {
+        { "triangles", 4U, list_xy, 6U, 2U, { 2U, 5U }, 0, NULL },
+        { "triangle strip", 5U, strip_xy, 5U, 3U, { 2U, 3U, 4U }, 0, NULL },
+        { "triangle fan", 6U, fan_xy, 5U, 3U, { 2U, 3U, 4U }, 0, NULL },
+        /* GL_QUADS as the library sends it: a triangle list.  Both triangles
+         * have the colour of the quad's last vertex, GL's rule. */
+        { "library quad list", 4U, lib_quad_xy, 6U, 2U, { 2U, 5U }, 0, lib_colors },
+        { "library quad strip list", 4U, lib_strip_xy, 6U, 2U, { 2U, 5U }, 0, lib_colors },
+        /* The wire primitives 7 to 9 come only in MW_DRAW_LOWERED, which the
+         * library sends for a polygon mode other than GL_FILL and for a draw
+         * with texture units 2 to 5 enabled.  The module lowers them itself
+         * and follows GL: both triangles of a quad take its last vertex, the
+         * pair of a quad strip its fourth vertex, a polygon its first. */
+        { "wire quads", 7U, quads_xy, 8U, 4U, { 3U, 3U, 7U, 7U }, 0, NULL },
+        { "wire quad strip", 8U, quad_strip_xy, 6U, 4U, { 3U, 3U, 5U, 5U }, 0, NULL },
+        { "wire polygon", 9U, fan_xy, 5U, 3U, { 0U, 0U, 0U }, 0, NULL },
+        { "packed triangles", 4U, list_xy, 6U, 2U, { 2U, 5U }, 1, NULL },
+        { "packed triangle strip", 5U, strip_xy, 5U, 3U, { 2U, 3U, 4U }, 1, NULL },
+        { "packed triangle fan", 6U, fan_xy, 5U, 3U, { 2U, 3U, 4U }, 1, NULL },
+    };
+    unsigned index, flat;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        for (flat = 0U; flat < 2U; ++flat) {
+            mw_ctx *c = wrap_open(0U);
+            struct sec_result r;
+
+            wrap_state(c, MW_SHADE_MODEL, flat ? 0x1d00U : 0x1d01U);
+            s_flat_color_of = cases[index].color_of;
+            sec_capture_begin();
+            flat_draw(c, cases[index].mode, cases[index].xy, cases[index].vertices,
+                      cases[index].packed);
+            r = sec_capture_end(c);
+            sec_expect_hardware(&r, 1U, cases[index].name);
+            flat_expect(cases[index].name, (int)flat, cases[index].tris, cases[index].provoking);
+            s_flat_color_of = NULL;
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_flat_shading_primitives\n");
+}
+
+/* A triangle cut by the viewport edge is several triangles; every one of them
+ * has the colour of the provoking vertex of the original. */
+static void test_rasterix_flat_shading_clipped(void)
+{
+    static const float cut_xy[3][2] = { { -0.5f, -0.5f }, { 1.5f, -0.5f }, { -0.5f, 0.5f } };
+    static const unsigned provoking[1] = { 2U };
+    unsigned flat;
+
+    for (flat = 0U; flat < 2U; ++flat) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        wrap_state(c, MW_SHADE_MODEL, flat ? 0x1d00U : 0x1d01U);
+        sec_capture_begin();
+        flat_draw(c, 4U, cut_xy, 3U, 0);
+        r = sec_capture_end(c);
+        sec_expect_hardware(&r, 1U, "clipped flat");
+        assert(s_sec_tri_count >= 2U);
+        flat_expect("clipped flat", (int)flat, 0U, provoking);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_flat_shading_clipped\n");
+}
+
+/* A wire quad or polygon cut by the viewport edge keeps the GL provoking
+ * vertex's colour on every piece: the quad's last vertex, the polygon's
+ * first. */
+static void test_rasterix_flat_shading_clipped_lowered(void)
+{
+    static const float cut_xy[4][2] = {
+        { -0.5f, -0.5f }, { 1.5f, -0.5f }, { 1.5f, 0.5f }, { -0.5f, 0.5f }
+    };
+    static const struct { const char *name; uint32_t mode; unsigned provoking; } cases[2] = {
+        { "clipped wire quad", 7U, 3U }, { "clipped wire polygon", 9U, 0U }
+    };
+    unsigned index;
+
+    for (index = 0U; index < 2U; ++index) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        wrap_state(c, MW_SHADE_MODEL, 0x1d00U);
+        sec_capture_begin();
+        flat_draw(c, cases[index].mode, cut_xy, 4U, 0);
+        r = sec_capture_end(c);
+        sec_expect_hardware(&r, 1U, cases[index].name);
+        assert(s_sec_tri_count >= 2U);
+        flat_expect(cases[index].name, 1, 0U, &cases[index].provoking);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_flat_shading_clipped_lowered\n");
+}
+
+/* The lightmap draw sends the same triangles twice, diffuse then lightmap;
+ * both passes carry the flat colour. */
+static void test_rasterix_flat_shading_lightmap(void)
+{
+    static const float list_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.5f, 0.0f },
+        { 0.2f, -0.8f }, { 0.8f, -0.8f }, { 0.5f, 0.0f }
+    };
+    unsigned batched;
+
+    for (batched = 0U; batched < 2U; ++batched) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+        struct sec_result r;
+        unsigned i;
+
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_upload(c, 2, 0x1907, 255U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+        /* The lightmap pass needs depth test and write: LEQUAL runs the passes
+         * batched, ALWAYS alternates them per triangle. */
+        sec_depth_setup(c, 1, batched ? 0x0203U : 0x0207U, 1);
+        wrap_state(c, MW_SHADE_MODEL, 0x1d00U);
+        sec_capture_begin();
+        flat_draw(c, 4U, list_xy, 6U, 0);
+        r = sec_capture_end(c);
+        sec_expect_hardware(&r, 1U, "flat lightmap");
+        assert(s_sec_tri_count == 4U);
+        for (i = 0U; i < s_sec_tri_count; ++i) {
+            int rgb[3];
+
+            /* Batched: both diffuse triangles, then both lightmap ones.
+             * Alternating: each triangle's diffuse and lightmap pass. */
+            flat_rgb(batched ? (i % 2U ? 5U : 2U) : (i & 2U ? 5U : 2U), rgb);
+            sec_expect_color(&s_sec_tri[i], rgb[0], rgb[1], rgb[2], "flat lightmap");
+            assert(sec_gradient_is_zero(&s_sec_tri[i]));
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_flat_shading_lightmap\n");
+}
+
+/* The alpha source of the texture environment in force for a triangle. */
+static unsigned env_alpha_source(const struct sec_tri *t)
+{
+    return (t->texenv >> 12) & 3U;
+}
+
+static void env_expect_source(const struct sec_tri *t, unsigned want, const char *what,
+                              unsigned index)
+{
+    if (env_alpha_source(t) != want) {
+        fprintf(stderr, "FAIL %s: triangle %u has alpha source %u, expected %u\n", what, index,
+                env_alpha_source(t), want);
+        assert(0);
+    }
+}
+
+/* GL_REPLACE with an RGB texture keeps the fragment alpha on the CPU
+ * (texture_env: the texel colour with the incoming alpha), while the texture
+ * is stored RGB565 and reads alpha 1.  So the alpha of the environment comes
+ * from the primary colour for an RGB texture and from the texture for one
+ * with alpha.  The texture of every draw decides, also when the GL
+ * environment repeats: textures 1 (RGBA) and 2 (RGB) are drawn in one frame. */
+static void test_rasterix_replace_alpha_follows_texture_class(void)
+{
+    static const unsigned names[] = { 1U, 2U, 2U, 1U, 2U };
+    unsigned order, i;
+
+    for (order = 0U; order < 2U; ++order) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+        const unsigned count = order == 0U ? 1U : (unsigned)(sizeof(names) / sizeof(names[0]));
+
+        wrap_upload(c, 1, 0x1908, 136U, 0);
+        wrap_upload(c, 2, 0x1907, 255U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        sec_capture_begin();
+        for (i = 0U; i < count; ++i) {
+            /* A single draw takes the RGB texture; the sequence repeats it. */
+            wrap_stage(c, 0, order == 0U ? 2U : names[i], 1, MW_GL_REPLACE);
+            wrap_draw(c);
+        }
+        r = sec_capture_end(c);
+        sec_expect_hardware(&r, count, "REPLACE alpha");
+        assert(s_sec_tri_count == count);
+        for (i = 0U; i < count; ++i)
+            env_expect_source(&s_sec_tri[i],
+                              (order == 0U ? 2U : names[i]) == 2U ?
+                                  (unsigned)RIX_TEXSRC_PRIMARY_COLOR :
+                                  (unsigned)RIX_TEXSRC_TEXTURE,
+                              "REPLACE alpha", i);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_replace_alpha_follows_texture_class\n");
+}
+
+/* The lightmap draw: unit 0 is REPLACE over texture 1, the lightmap is
+ * multiplied in by a second pass whose blend multiplies the destination alpha
+ * by the pass's alpha, so that pass keeps the texture's alpha.  The first
+ * pass takes the alpha of its own texture class, and the second pass's
+ * environment must be written even where both GL environments are REPLACE
+ * with one colour: the two environments differ for an RGB diffuse texture. */
+static void test_rasterix_replace_alpha_two_pass(void)
+{
+    static const float list_xy[6][2] = {
+        { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.5f, 0.0f },
+        { 0.2f, -0.8f }, { 0.8f, -0.8f }, { 0.5f, 0.0f }
+    };
+    unsigned rgb, batched;
+
+    for (rgb = 0U; rgb < 2U; ++rgb) {
+        for (batched = 0U; batched < 2U; ++batched) {
+            mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+            struct sec_result r;
+            unsigned i;
+
+            if (rgb)
+                wrap_upload(c, 1, 0x1907, 255U, 0);
+            else
+                wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_upload(c, 2, 0x1907, 255U, 0);
+            wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+            sec_depth_setup(c, 1, batched ? 0x0203U : 0x0207U, 1);
+            sec_capture_begin();
+            flat_draw(c, 4U, list_xy, 6U, 0);
+            r = sec_capture_end(c);
+            sec_expect_hardware(&r, 1U, "two-pass REPLACE alpha");
+            assert(s_sec_tri_count == 4U);
+            for (i = 0U; i < s_sec_tri_count; ++i) {
+                const struct sec_tri *t = &s_sec_tri[i];
+                const int lightmap_pass = (t->feature & RIX_FEATURE_BLEND) != 0U;
+
+                env_expect_source(t, !lightmap_pass && rgb ? (unsigned)RIX_TEXSRC_PRIMARY_COLOR :
+                                                             (unsigned)RIX_TEXSRC_TEXTURE,
+                                  rgb ? "two-pass RGB REPLACE alpha" :
+                                        "two-pass RGBA REPLACE alpha", i);
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_replace_alpha_two_pass\n");
+}
+
 /* A triangle clipped by the viewport goes through the polygon clipper; the
  * secondary colour of the clipped vertices is interpolated like the primary. */
 static void test_rasterix_secondary_clipped_triangle(void)
@@ -6358,6 +6789,12 @@ int main(void)
     test_rasterix_secondary_textured_and_combine();
     test_rasterix_secondary_back_face();
     test_rasterix_secondary_shade_model();
+    test_rasterix_flat_shading_primitives();
+    test_rasterix_flat_shading_clipped();
+    test_rasterix_flat_shading_clipped_lowered();
+    test_rasterix_flat_shading_lightmap();
+    test_rasterix_replace_alpha_follows_texture_class();
+    test_rasterix_replace_alpha_two_pass();
     test_rasterix_secondary_clipped_triangle();
     test_rasterix_secondary_point();
     test_rasterix_secondary_cpu_cases();

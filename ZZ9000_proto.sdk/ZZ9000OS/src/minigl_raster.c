@@ -4241,14 +4241,17 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                 MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
                                        v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
 
+                if (g_state.shade_model == GL_FLAT) {
+                    /* The flat colour render_clipped_polygon and the point
+                     * square set: the provoking vertex's, as on the CPU. */
+                    va.rgba = vb.rgba = vc.rgba = v0->flat_color;
+                }
                 if (g_rix_secondary) {
                     va.spec = v0->spec;
                     vb.spec = v1->spec;
                     vc.spec = v2->spec;
-                    if (g_state.shade_model == GL_FLAT) {
-                        va.rgba = vb.rgba = vc.rgba = v0->flat_color;
+                    if (g_state.shade_model == GL_FLAT)
                         va.spec = vb.spec = vc.spec = v0->flat_spec;
-                    }
                 }
 
                 if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
@@ -4811,6 +4814,7 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         for (index = 0U; index < 4U; ++index) {
             corner[index] = *vertex;
             corner[index].color = color;
+            corner[index].flat_color = color;
         }
         corner[0].sx = corner[3].sx = (float)x_first;
         corner[1].sx = corner[2].sx = (float)x_last + 1.0f;
@@ -4892,12 +4896,13 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
     }
 }
 
-static void primitive_triangle(const Vertex *first, const Vertex *second, const Vertex *third)
+static void primitive_triangle_provoking(const Vertex *first, const Vertex *second,
+                                         const Vertex *third, const Vertex *provoking)
 {
     g_clip_start_cycle = minigl_profile_cycles();
     if (g_ext.active || g_rix_secondary) {
-        g_flat_spec_front = third->front_spec;
-        g_flat_spec_back = third->back_spec;
+        g_flat_spec_front = provoking->front_spec;
+        g_flat_spec_back = provoking->back_spec;
     }
 
     unsigned c0 = vertex_outcode(first);
@@ -4916,7 +4921,7 @@ static void primitive_triangle(const Vertex *first, const Vertex *second, const 
             clip_charge();
             return;
         }
-        render_clipped_polygon(clipped, 3U, third->color);
+        render_clipped_polygon(clipped, 3U, provoking->color);
         return;
     }
 
@@ -4928,7 +4933,7 @@ static void primitive_triangle(const Vertex *first, const Vertex *second, const 
     input[0] = *first;
     input[1] = *second;
     input[2] = *third;
-    input[0].flat_color = input[1].flat_color = input[2].flat_color = third->color;
+    input[0].flat_color = input[1].flat_color = input[2].flat_color = provoking->color;
     count = clip_polygon_ex(input, 3U, clipped, 0);
     if (!count) {
         clip_charge();
@@ -4939,7 +4944,12 @@ static void primitive_triangle(const Vertex *first, const Vertex *second, const 
             clip_charge();
             return;
         }
-    render_clipped_polygon(clipped, count, third->color);
+    render_clipped_polygon(clipped, count, provoking->color);
+}
+
+static void primitive_triangle(const Vertex *first, const Vertex *second, const Vertex *third)
+{
+    primitive_triangle_provoking(first, second, third, third);
 }
 
 /* ---- wire-v9 triangle path for RasterIX collection -------------------------
@@ -5068,11 +5078,12 @@ triangle_unclipped_cube(const Vertex *v0, const Vertex *v1, const Vertex *v2,
         g_rix_collecting = -1;
 }
 
-static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex *v2)
+static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex *v2,
+                               const Vertex *flat_provoking)
 {
     float area = 0.0f;
     const Vertex *swap;
-    const Vertex *provoking = v2;
+    const Vertex *provoking = flat_provoking;
     int front;
     int x0;
     int x1;
@@ -5128,18 +5139,18 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
         MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, c2,
                                v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
 
-        if (g_rix_secondary) {
-            if (g_state.shade_model == GL_FLAT) {
-                /* The CPU path's flat colour is the provoking vertex's
-                 * colour, its flat secondary colour that of the face drawn. */
-                va.rgba = vb.rgba = vc.rgba = provoking->color;
+        if (g_state.shade_model == GL_FLAT) {
+            /* The CPU path's flat colour is the provoking vertex's colour,
+             * whatever the face drawn; its flat secondary colour is that of
+             * the face drawn. */
+            va.rgba = vb.rgba = vc.rgba = provoking->color;
+            if (g_rix_secondary)
                 va.spec = vb.spec = vc.spec = front ? provoking->front_spec :
                                                       provoking->back_spec;
-            } else {
-                va.spec = front ? v0->front_spec : v0->back_spec;
-                vb.spec = front ? v1->front_spec : v1->back_spec;
-                vc.spec = front ? v2->front_spec : v2->back_spec;
-            }
+        } else if (g_rix_secondary) {
+            va.spec = front ? v0->front_spec : v0->back_spec;
+            vb.spec = front ? v1->front_spec : v1->back_spec;
+            vc.spec = front ? v2->front_spec : v2->back_spec;
         }
         clip_charge();
         if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
@@ -5147,14 +5158,18 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
     }
 }
 
-static void primitive_triangle_tv(TriVertex *a, TriVertex *b, TriVertex *c)
+/* `provoking` is the vertex whose colour a GL_FLAT triangle takes: the third
+ * vertex for a list, strip or fan, and the vertex GL names for the quads and
+ * polygons lowered here. */
+static void primitive_triangle_tv(TriVertex *a, TriVertex *b, TriVertex *c,
+                                  const TriVertex *provoking)
 {
     unsigned c0;
     unsigned c1;
     unsigned c2;
 
     if (!g_tri.fast || g_rix_collecting <= 0) {
-        primitive_triangle(&a->v, &b->v, &c->v);
+        primitive_triangle_provoking(&a->v, &b->v, &c->v, &provoking->v);
         return;
     }
     g_clip_start_cycle = minigl_profile_cycles();
@@ -5166,14 +5181,14 @@ static void primitive_triangle_tv(TriVertex *a, TriVertex *b, TriVertex *c)
         return;
     }
     if ((c0 | c1 | c2) != 0U) {
-        primitive_triangle(&a->v, &b->v, &c->v);
+        primitive_triangle_provoking(&a->v, &b->v, &c->v, &provoking->v);
         return;
     }
     if (!project_tv(a) || !project_tv(b) || !project_tv(c)) {
         clip_charge();
         return;
     }
-    triangle_unclipped(&a->v, &b->v, &c->v);
+    triangle_unclipped(&a->v, &b->v, &c->v, &provoking->v);
 }
 
 static void primitive_quad(const Vertex *first, const Vertex *second, const Vertex *third, const Vertex *fourth)
@@ -7521,7 +7536,7 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
             tri_vertex_convert(object_vertices + (i - 2) * MW_OBJECT_WORDS, &slot[0]);
             tri_vertex_convert(object_vertices + (i - 1) * MW_OBJECT_WORDS, &slot[1]);
             tri_vertex_convert(object_vertices + i * MW_OBJECT_WORDS, &slot[2]);
-            primitive_triangle_tv(&slot[0], &slot[1], &slot[2]);
+            primitive_triangle_tv(&slot[0], &slot[1], &slot[2], &slot[2]);
         }
         return;
     }
@@ -7535,9 +7550,9 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
         for (i = 2; i < count; ++i) {
             tri_vertex_convert(object_vertices + i * MW_OBJECT_WORDS, pc);
             if (i & 1)
-                primitive_triangle_tv(pb, pa, pc);
+                primitive_triangle_tv(pb, pa, pc, pc);
             else
-                primitive_triangle_tv(pa, pb, pc);
+                primitive_triangle_tv(pa, pb, pc, pc);
             swap = pa;
             pa = pb;
             pb = pc;
@@ -7556,7 +7571,9 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
         tri_vertex_convert(object_vertices + MW_OBJECT_WORDS, pb);
         for (i = 2; i < count; ++i) {
             tri_vertex_convert(object_vertices + i * MW_OBJECT_WORDS, pc);
-            primitive_triangle_tv(pa, pb, pc);
+            /* A flat polygon takes its first vertex's colour, a fan its
+             * triangle's last vertex. */
+            primitive_triangle_tv(pa, pb, pc, mode == GL_POLYGON ? pa : pc);
             swap = pb;
             pb = pc;
             pc = swap;
@@ -7566,14 +7583,15 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
 
     if (mode == GL_QUADS) {
         /* A lowered quad is expanded into two triangles before clipping,
-         * mirroring the reference's guest-lowering (expand_lowered). */
+         * mirroring the reference's guest-lowering (expand_lowered).  GL_FLAT
+         * gives both the colour of the quad's last vertex. */
         for (i = 3; i < count; i += 4) {
             tri_vertex_convert(object_vertices + (i - 3) * MW_OBJECT_WORDS, &slot[0]);
             tri_vertex_convert(object_vertices + (i - 2) * MW_OBJECT_WORDS, &slot[1]);
             tri_vertex_convert(object_vertices + (i - 1) * MW_OBJECT_WORDS, &slot[2]);
             tri_vertex_convert(object_vertices + i * MW_OBJECT_WORDS, &slot[3]);
-            primitive_triangle_tv(&slot[0], &slot[1], &slot[2]);
-            primitive_triangle_tv(&slot[0], &slot[2], &slot[3]);
+            primitive_triangle_tv(&slot[0], &slot[1], &slot[2], &slot[3]);
+            primitive_triangle_tv(&slot[0], &slot[2], &slot[3], &slot[3]);
         }
         return;
     }
@@ -7587,8 +7605,9 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
         for (i = 3; i < count; i += 2) {
             tri_vertex_convert(object_vertices + (i - 1) * MW_OBJECT_WORDS, pc);
             tri_vertex_convert(object_vertices + i * MW_OBJECT_WORDS, pd);
-            primitive_triangle_tv(pa, pb, pd);
-            primitive_triangle_tv(pa, pd, pc);
+            /* GL_FLAT: both triangles of a quad take its last vertex. */
+            primitive_triangle_tv(pa, pb, pd, pd);
+            primitive_triangle_tv(pa, pd, pc, pd);
             swap = pa;
             pa = pc;
             pc = swap;
@@ -7878,6 +7897,17 @@ static void fast_triangle(const FastVert *v0, const FastVert *v1, const FastVert
     front = negative == g_tri.front_is_negative;
     if (g_tri.cull_enabled && (front ? g_tri.cull_front : g_tri.cull_back))
         return;
+    if (__builtin_expect(g_state.shade_model == GL_FLAT, 0)) {
+        /* The provoking vertex is the third one the caller names, whichever
+         * way the winding swaps the other two. */
+        MiniGLRixVertex fa = *a, fb = *b, fc = *c;
+
+        fa.rgba = fb.rgba = fc.rgba = c->rgba;
+        if (!minigl_rix_backend_add_triangle(&g_rix, &fa, negative ? &fc : &fb,
+                                             negative ? &fb : &fc))
+            g_rix_collecting = -1;
+        return;
+    }
     if (!minigl_rix_backend_add_triangle(&g_rix, a, negative ? c : b, negative ? b : c))
         g_rix_collecting = -1;
 }
