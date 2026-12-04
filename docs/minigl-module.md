@@ -441,9 +441,12 @@ therefore assembles a cube draw once without recording anything before it
 records it. That pass makes the same checks as the real one: finite
 directions, a direction that no face can project, and the polygon limits of
 the cut. A draw that fails one goes to the CPU as a whole, with the reason
-`draw rejected`, before any op is recorded. The filter and level range of all
-six faces are checked with the other GL 1.3 conditions, so a face the
-hardware cannot sample also sends the whole draw to the CPU. If the backend
+`draw rejected`, before any op is recorded. Every condition that decides
+whether a 2D texture draws exactly (sampler support, border, filter and level
+range, and with `GL_COMBINE` the rules for stored precision and alpha) is
+checked for all six faces with the bound state, so a face that cannot be
+drawn exactly, for example one whose alpha an update lost in RGB565 storage,
+sends the whole draw to the CPU. If the backend
 still refuses a draw it has begun, the abort removes every op the draw
 recorded and releases their texture pins.
 

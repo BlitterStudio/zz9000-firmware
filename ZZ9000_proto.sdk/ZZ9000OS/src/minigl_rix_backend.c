@@ -780,81 +780,44 @@ static int backend_secondary_depth_cpu(const ZZ9KMiniGLPacketSetState *state)
            state->depth_func != ZZ9K_MGL_WIRE_ALWAYS;
 }
 
-/* minigl_rix_backend_cube_face refuses a face whose filter or level range the
- * hardware cannot sample.  A draw can reach any face, so every one is checked
- * up front: a draw never learns after its first ops that a face is refused. */
-static int backend_cube_samplers_ready(const MiniGLRixBackend *backend)
+/* Every per-texture condition that decides whether unit 0 draws a texture
+ * exactly.  A 2D texture is judged once; a cube map is six textures that a
+ * draw can each reach, so each of its faces is judged with the same state
+ * before a draw records anything.  A condition added to one of these helpers
+ * therefore holds for faces too. */
+static uint32_t backend_texture_sampler_fallback(const MiniGLRixBackend *backend,
+                                                 const MiniGLRixTexture *tex)
 {
-    uint8_t face;
+    return texture_sampler_supported(backend, tex) &&
+           texture_border_exact(tex, backend->state.tex_env_mode[0],
+                                backend->state.enabled_flags) ?
+           ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+}
 
-    for (face = 0U; face < 6U; ++face) {
-        const MiniGLRixTexture *texture =
-            backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, face);
-        RixTextureLodState lod;
-        uint16_t needed;
+static uint32_t backend_texture_lod_fallback(const MiniGLRixBackend *backend,
+                                             const MiniGLRixTexture *tex)
+{
+    RixTextureLodState lod;
+    uint16_t needed;
 
-        if (texture == NULL || !texture_filter_supported(backend, texture) ||
-            !texture_lod_plan(backend, texture, backend->state.lod_bias[0], &lod, &needed))
-            return 0;
-    }
-    return 1;
+    return texture_filter_supported(backend, tex) &&
+           texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed) ?
+           ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
 }
 
 /* The hardware chooses mips from the largest coordinate delta in half
  * texels, not the floating-point footprint used by GL_COMBINE. The two
  * filters also share an enable bit, so retain the legacy filter gate. */
-static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
+static uint32_t backend_texture_combine_fallback(const MiniGLRixBackend *backend,
+                                                 const MiniGLRixTexture *tex)
 {
-    const ZZ9KMiniGLPacketSetState *state = &backend->state;
-    const MiniGLRixTexture *tex;
-    uint32_t inputs = state->rix_combine_inputs;
+    uint32_t inputs = backend->state.rix_combine_inputs & ~RIX_COMBINE_EXTENDED;
     unsigned first;
     uint8_t loss;
     int one_texel;
 
-    uint32_t flags = backend_gl13_texture_flags(state);
-    uint32_t rest = flags & ~ZZ9K_MGL_GL13_CUBE;
-    int cube = (flags & ZZ9K_MGL_GL13_CUBE) != 0U;
-
-    /* Pass B must cover exactly the fragments pass A wrote. A blend, an
-     * alpha test or a stencil test would have to see the colour sum, and the
-     * lightmap path already uses the second pass. With depth writes, EQUAL
-     * does that only for LEQUAL, GEQUAL, EQUAL and ALWAYS: a fragment that
-     * passes leaves the stored depth equal to its own, and one that fails
-     * leaves it different. LESS, GREATER and NOTEQUAL can fail a fragment
-     * whose depth already equals the stored one, and NEVER writes nothing, so
-     * those stay on the CPU. Fog, polygon offset and the other GL 1.3 bits
-     * are refused by their own checks. */
-    if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
-        ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
-                                  ZZ9K_MGL_STATE_STENCIL_TEST |
-                                  ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U ||
-         backend_secondary_depth_cpu(state)))
-        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (!backend_gl13_flags_ok(state))
-        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (cube && (!backend_cube_faces_ready(backend, backend->bound_texture) ||
-                 !backend_cube_samplers_ready(backend)))
-        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (rest == 0U)
-        return ZZ9K_MGL_FALLBACK_NONE;
-    if (rest != ZZ9K_MGL_GL13_COMBINE ||
-        (state->rix_combine_word & RIX_COMBINE_VALID) == 0U ||
-        ((inputs & RIX_COMBINE_EXTENDED) != 0U && !backend_combine_capable(backend)))
-        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    inputs &= ~RIX_COMBINE_EXTENDED;
-    tex = cube ? backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
-                 backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
-    if (!tex || (tex->levels & 1U) == 0U)
-        return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-    if (!texture_sampler_supported(backend, tex) ||
-        !texture_border_exact(tex, state->tex_env_mode[0], state->enabled_flags))
-        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (!texture_filter_supported(backend, tex))
-        return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     if (inputs == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
-
     first = tex->lod.base_level;
     loss = texture_level_loss(tex, first);
     one_texel = first < MINIGL_RIX_MAX_LEVELS && ((unsigned)tex->width >> first) <= 1U &&
@@ -874,6 +837,70 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
          tex->format != RIX_TEXTURE_RGB565 :
          (loss & (RIX_COMBINE_ALPHA | RIX_COMBINE_SWIZZLE_ALPHA)) != 0U))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    return ZZ9K_MGL_FALLBACK_NONE;
+}
+
+static uint32_t backend_texture_fallback(const MiniGLRixBackend *backend,
+                                         const MiniGLRixTexture *tex, int combine)
+{
+    uint32_t reason;
+
+    if (tex == NULL || (tex->levels & 1U) == 0U)
+        return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
+    reason = backend_texture_sampler_fallback(backend, tex);
+    if (reason == ZZ9K_MGL_FALLBACK_NONE)
+        reason = backend_texture_lod_fallback(backend, tex);
+    if (reason == ZZ9K_MGL_FALLBACK_NONE && combine)
+        reason = backend_texture_combine_fallback(backend, tex);
+    return reason;
+}
+
+static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
+{
+    const ZZ9KMiniGLPacketSetState *state = &backend->state;
+    uint32_t flags = backend_gl13_texture_flags(state);
+    uint32_t rest = flags & ~ZZ9K_MGL_GL13_CUBE;
+    int cube = (flags & ZZ9K_MGL_GL13_CUBE) != 0U;
+    unsigned face;
+
+    /* Pass B must cover exactly the fragments pass A wrote. A blend, an
+     * alpha test or a stencil test would have to see the colour sum, and the
+     * lightmap path already uses the second pass. With depth writes, EQUAL
+     * does that only for LEQUAL, GEQUAL, EQUAL and ALWAYS: a fragment that
+     * passes leaves the stored depth equal to its own, and one that fails
+     * leaves it different. LESS, GREATER and NOTEQUAL can fail a fragment
+     * whose depth already equals the stored one, and NEVER writes nothing, so
+     * those stay on the CPU. Fog, polygon offset and the other GL 1.3 bits
+     * are refused by their own checks. */
+    if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
+        ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
+                                  ZZ9K_MGL_STATE_STENCIL_TEST |
+                                  ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U ||
+         backend_secondary_depth_cpu(state)))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (!backend_gl13_flags_ok(state))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (cube && !backend_cube_faces_ready(backend, backend->bound_texture))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (rest == 0U && !cube)
+        return ZZ9K_MGL_FALLBACK_NONE;
+    if (rest != 0U &&
+        (rest != ZZ9K_MGL_GL13_COMBINE ||
+         (state->rix_combine_word & RIX_COMBINE_VALID) == 0U ||
+         ((state->rix_combine_inputs & RIX_COMBINE_EXTENDED) != 0U &&
+          !backend_combine_capable(backend))))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    for (face = 0U; face < (cube ? 6U : 1U); ++face) {
+        uint32_t reason = backend_texture_fallback(
+            backend,
+            cube ? backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture,
+                                        (uint8_t)face) :
+                   backend_texture((MiniGLRixBackend *)backend, backend->bound_texture),
+            rest != 0U);
+
+        if (reason != ZZ9K_MGL_FALLBACK_NONE)
+            return reason;
+    }
     return ZZ9K_MGL_FALLBACK_NONE;
 }
 
@@ -3975,7 +4002,10 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
         return 1;
     backend->cube_face = face;
     texture = backend_texture_face(backend, backend->bound_texture, face);
-    if (texture == NULL || !texture_filter_supported(backend, texture) ||
+    if (texture == NULL ||
+        backend_texture_fallback(backend, texture,
+                                 (backend->state.gl13_flags & ZZ9K_MGL_GL13_COMBINE) != 0U) !=
+            ZZ9K_MGL_FALLBACK_NONE ||
         !texture_lod_plan(backend, texture, backend->state.lod_bias[0], &lod, &needed))
         return 0;
     if (op->triangle_count == 0U) {
@@ -4871,12 +4901,14 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
 
 uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
 {
+    uint32_t reason;
+
     if (backend != NULL && backend->force_cpu)
         return ZZ9K_MGL_FALLBACK_FORCED_CPU;
     if (backend == NULL || !backend->available || backend->error)
         return ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT;
     if (backend->state.gl13_flags != 0U) {
-        uint32_t reason = backend_gl13_fallback(backend);
+        reason = backend_gl13_fallback(backend);
 
         if (reason != ZZ9K_MGL_FALLBACK_NONE)
             return reason;
@@ -4887,11 +4919,11 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
             backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
             backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
 
-        if (tex != NULL &&
-            (!texture_sampler_supported(backend, tex) ||
-             !texture_border_exact(tex, backend->state.tex_env_mode[0],
-                                   backend->state.enabled_flags)))
-            return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+        if (tex != NULL) {
+            reason = backend_texture_sampler_fallback(backend, tex);
+            if (reason != ZZ9K_MGL_FALLBACK_NONE)
+                return reason;
+        }
     }
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
@@ -4923,14 +4955,12 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
             (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
             backend_texture_face((MiniGLRixBackend *)backend, backend->bound_texture, 0U) :
             backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
-        RixTextureLodState lod;
-        uint16_t needed;
 
         if (tex == NULL)
             return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
-        if (!texture_filter_supported(backend, tex) ||
-            !texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed))
-            return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+        reason = backend_texture_lod_fallback(backend, tex);
+        if (reason != ZZ9K_MGL_FALLBACK_NONE)
+            return reason;
     }
     return ZZ9K_MGL_FALLBACK_NONE;
 }

@@ -5432,6 +5432,112 @@ static void test_rasterix_cube_flat_shading(void)
     }
 }
 
+/* Six opaque 1x1 faces of cube 1, nearest, bound to unit 0. */
+static void cube_opaque_backend(MiniGLRixBackend *backend, MiniGLRixPlatform *platform,
+                                unsigned size, uint16_t min_filter)
+{
+    static const uint32_t opaque[4] = { 0x204060ffU, 0x204060ffU, 0x204060ffU, 0x204060ffU };
+    MiniGLRixTextureLod lod;
+    unsigned face, level;
+
+    setup_mock_platform(&s_mock, platform);
+    minigl_rix_backend_init(backend, platform);
+    memset(&lod, 0, sizeof(lod));
+    lod.min_lod = -1000.0f;
+    lod.max_lod = 1000.0f;
+    lod.complete = size > 1U;
+    lod.last_level = size > 1U ? 1U : 0U;
+    for (face = 0U; face < 6U; ++face) {
+        for (level = 0U; (size >> level) != 0U; ++level)
+            assert(minigl_rix_backend_upload_face(backend, 1, (uint8_t)face, (uint16_t)level,
+                                                  opaque, (uint16_t)(size >> level),
+                                                  (uint16_t)(size >> level), 0));
+        minigl_rix_backend_sync_face(backend, 1, (uint8_t)face, min_filter, 0x2600U, 0, &lod);
+    }
+    minigl_rix_backend_bind_texture(backend, 0U, 1U);
+}
+
+/* Every condition that decides whether the bound texture draws exactly holds
+ * for all six faces, not only +X: a face that lost its alpha after an update
+ * keeps the cube on the CPU. */
+static void test_rasterix_cube_combine_checks_every_face(void)
+{
+    static const uint32_t opaque = 0x204060ffU, clear = 0x20406000U;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    mw_stage_state stage = { 0 };
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    unsigned face, i;
+
+    cube_opaque_backend(&backend, &platform, 1U, 0x2600U);
+    state.depth_bits = 24U;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.gl13_flags = ZZ9K_MGL_GL13_CUBE | ZZ9K_MGL_GL13_COMBINE;
+    stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
+    stage.combine_rgb = stage.combine_alpha = MW_GL_REPLACE;
+    stage.rgb_scale = stage.alpha_scale = 1.0f;
+    stage.src_rgb[0] = stage.src_alpha[0] = MW_GL_TEXTURE0;
+    stage.operand_rgb[0] = MW_GL_SRC_COLOR;
+    stage.operand_alpha[0] = MW_GL_SRC_ALPHA;
+    for (i = 1U; i < 3U; ++i)
+        stage.operand_rgb[i] = MW_GL_SRC_COLOR;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    for (face = 0U; face < 6U; ++face) {
+        assert(minigl_rix_backend_subimage_face(&backend, 1, (uint8_t)face, 0, 0, 0, 1, 1,
+                                                &clear, 1, 1));
+        if (minigl_rix_backend_eval_fallback(&backend) != ZZ9K_MGL_FALLBACK_GL13_TEXTURE) {
+            fprintf(stderr, "FAIL cube COMBINE: face %u lost its alpha, fallback %u\n", face,
+                    (unsigned)minigl_rix_backend_eval_fallback(&backend));
+            assert(0);
+        }
+        assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U));
+        assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 0, &opaque, 1, 1, 0));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    }
+}
+
+/* The checks of the classic environments hold for every face too.  With a
+ * LOD bias the register can select a deeper level, and an RGB565 chain
+ * drops the alpha such a level got from an update (texture_lod_plan). */
+static void test_rasterix_cube_classic_checks_every_face(void)
+{
+    static const uint32_t opaque = 0x204060ffU, clear = 0x20406000U;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform platform;
+    ZZ9KMiniGLPacketSetState state = { 0 };
+    unsigned face;
+
+    cube_opaque_backend(&backend, &platform, 2U, 0x2700U);
+    backend.driver.texture_cap |= RIX_DRV_TEXTURE_CAP_LOD;
+    state.depth_bits = 24U;
+    state.blend_equation = 0x8006U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_ALPHA_TEST;
+    state.alpha_func = ZZ9K_MGL_WIRE_GREATER;
+    state.depth_func = ZZ9K_MGL_WIRE_ALWAYS;
+    state.blend_src = ZZ9K_MGL_WIRE_ONE;
+    state.blend_dst = ZZ9K_MGL_WIRE_ZERO;
+    state.color_mask = 15U;
+    state.gl13_flags = ZZ9K_MGL_GL13_CUBE;
+    state.tex_env_mode[0] = MW_GL_MODULATE;
+    state.lod_bias[0] = 1.0f;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    for (face = 0U; face < 6U; ++face) {
+        assert(minigl_rix_backend_subimage_face(&backend, 1, (uint8_t)face, 1, 0, 0, 1, 1,
+                                                &clear, 1, 1));
+        if (minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE ||
+            minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x400000U, 0x500000U)) {
+            fprintf(stderr, "FAIL cube MODULATE: face %u level 1 lost its alpha\n", face);
+            assert(0);
+        }
+        assert(minigl_rix_backend_upload_face(&backend, 1, (uint8_t)face, 1, &opaque, 1, 1, 0));
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    }
+}
+
 static void test_rasterix_cube_review_findings(void)
 {
     test_rasterix_cube_refused_draw_leaves_nothing_queued();
@@ -5439,6 +5545,8 @@ static void test_rasterix_cube_review_findings(void)
     test_rasterix_cube_point_scales_projection();
     test_rasterix_cube_subimage_level_copies_queued_face();
     test_rasterix_cube_flat_shading();
+    test_rasterix_cube_combine_checks_every_face();
+    test_rasterix_cube_classic_checks_every_face();
     printf("PASS: test_rasterix_cube_review_findings\n");
 }
 
