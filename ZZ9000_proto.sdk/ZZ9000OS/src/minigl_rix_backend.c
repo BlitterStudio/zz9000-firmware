@@ -645,6 +645,20 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     return 1;
 }
 
+/* With depth writes, pass B's EQUAL covers pass A's fragments only for these
+ * functions. LESS, GREATER, NOTEQUAL and NEVER do not, so they stay on the
+ * CPU (see backend_gl13_fallback). */
+static int backend_secondary_depth_cpu(const ZZ9KMiniGLPacketSetState *state)
+{
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) == 0U ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) == 0U)
+        return 0;
+    return state->depth_func != ZZ9K_MGL_WIRE_LEQUAL &&
+           state->depth_func != ZZ9K_MGL_WIRE_GEQUAL &&
+           state->depth_func != ZZ9K_MGL_WIRE_EQUAL &&
+           state->depth_func != ZZ9K_MGL_WIRE_ALWAYS;
+}
+
 /* The hardware chooses mips from the largest coordinate delta in half
  * texels, not the floating-point footprint used by GL_COMBINE. The two
  * filters also share an enable bit, so retain the legacy filter gate. */
@@ -657,15 +671,20 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     uint8_t loss;
     int one_texel;
 
-    /* The second pass adds the secondary colour with ONE, ONE and the
-     * unchanged depth test.  A blend, an alpha test or a stencil test would
-     * have to see the colour sum, and the lightmap pass already uses the
-     * second pass of two texture units.  Fog, polygon offset and the other
-     * GL 1.3 bits are refused by their own checks. */
+    /* Pass B must cover exactly the fragments pass A wrote. A blend, an
+     * alpha test or a stencil test would have to see the colour sum, and the
+     * lightmap path already uses the second pass. With depth writes, EQUAL
+     * does that only for LEQUAL, GEQUAL, EQUAL and ALWAYS: a fragment that
+     * passes leaves the stored depth equal to its own, and one that fails
+     * leaves it different. LESS, GREATER and NOTEQUAL can fail a fragment
+     * whose depth already equals the stored one, and NEVER writes nothing, so
+     * those stay on the CPU. Fog, polygon offset and the other GL 1.3 bits
+     * are refused by their own checks. */
     if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
-        (state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
-                                 ZZ9K_MGL_STATE_STENCIL_TEST |
-                                 ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U)
+        ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
+                                  ZZ9K_MGL_STATE_STENCIL_TEST |
+                                  ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U ||
+         backend_secondary_depth_cpu(state)))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     if (backend_gl13_texture_flags(state) == 0U)
         return ZZ9K_MGL_FALLBACK_NONE;
@@ -1857,10 +1876,12 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
     if (pass != 0U && op->secondary) {
         /* The secondary colour added to the first pass: the same triangles
          * with it as the vertex colour, no texture, ONE, ONE (the blender
-         * saturates), the colour mask of the draw and no depth write.  A draw
-         * that writes depth meets its own depth with EQUAL.  One that does
-         * not write it repeats its depth function, which the first pass left
-         * unchanged, and a draw without a depth test stays without. */
+         * saturates), the colour mask of the draw and no depth write. A draw
+         * that writes depth has already been limited to LEQUAL, GEQUAL, EQUAL
+         * or ALWAYS, so EQUAL meets exactly the fragments the first pass
+         * wrote. One that writes no depth repeats its own function, which the
+         * first pass left unchanged, and a draw without a depth test stays
+         * without. */
         if ((state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U &&
             (state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) != 0U)
             state.depth_func = ZZ9K_MGL_WIRE_EQUAL;
@@ -3301,11 +3322,14 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     RixTextureLodState lod[2];
     uint16_t needed[2] = { 0U, 0U };
     /* The second pass is the unit 1 lightmap or the secondary colour; a draw
-     * with both stays on the CPU (backend_gl13_fallback). */
+     * with both stays on the CPU (backend_gl13_fallback). A secondary draw
+     * always alternates the passes: two coplanar triangles of one draw can
+     * both pass pass A, and a batched EQUAL pass B would then add the
+     * secondary colour to both. The lightmap path keeps its batching. */
     int secondary = (backend->state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     int lightmap = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
     int two_pass = lightmap || secondary;
-    int batched = two_pass && backend_two_pass_batchable(&backend->state);
+    int batched = lightmap && backend_two_pass_batchable(&backend->state);
     int inherits;
     size_t stencil_words =
         (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) ? 2U : 0U;

@@ -560,33 +560,53 @@ static void test_state_mapper_fallback_rules(void)
     {
         const struct {
             uint32_t gl13, enabled;
+            uint16_t depth_func;
             uint32_t reason;
         } cases[] = {
-            { ZZ9K_MGL_GL13_SECONDARY, 0U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, 0U, 0U, ZZ9K_MGL_FALLBACK_NONE },
+            /* Writes on: EQUAL covers pass A only for these four. */
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0203U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0206U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0202U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0207U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0201U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0204U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0205U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              0x0200U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            /* Writes off: pass B repeats the function, so LESS stays. */
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST, 0x0201U,
               ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_CULL_FACE,
-              ZZ9K_MGL_FALLBACK_NONE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_BLEND, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_ALPHA_TEST, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_STENCIL_TEST, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, ZZ9K_MGL_FALLBACK_FOG },
+              0U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_BLEND, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_ALPHA_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_STENCIL_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, 0U, ZZ9K_MGL_FALLBACK_FOG },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL,
-              ZZ9K_MGL_FALLBACK_POLYGON_OFFSET },
-            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_UNITS, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_TEXGEN, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_LOD_BIAS, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0U, ZZ9K_MGL_FALLBACK_POLYGON_OFFSET },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_UNITS, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_TEXGEN, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_LOD_BIAS, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             /* A combiner without a valid mapping stays on the CPU with or without the
              * secondary colour. */
-            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_COMBINE, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_COMBINE, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
         };
         size_t k;
 
         for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
             state.gl13_flags = cases[k].gl13;
             state.enabled_flags = cases[k].enabled;
+            state.depth_func = cases[k].depth_func != 0U ? cases[k].depth_func : 0x0201U;
             minigl_rix_backend_set_state(&backend, &state);
             if (minigl_rix_backend_eval_fallback(&backend) != cases[k].reason) {
                 fprintf(stderr, "FAIL secondary case %u: reason %u, expected %u\n", (unsigned)k,
@@ -4181,10 +4201,11 @@ static void sec_depth_setup(mw_ctx *c, int depth_test, uint32_t func, int mask)
     wrap_state(c, MW_DEPTH_MASK, (uint32_t)mask);
 }
 
-/* Pass order and pass B state for every depth rule: a draw that writes depth
- * with LESS or LEQUAL runs every pass A triangle and then every pass B
- * triangle (EQUAL, no writes); any other draw alternates A and B, and keeps
- * its own function when it writes no depth. */
+/* Pass order and pass B state. A secondary draw always alternates A and B.
+ * With depth writes, only LEQUAL, GEQUAL, EQUAL and ALWAYS run on RasterIX,
+ * and pass B is EQUAL; LESS, GREATER, NOTEQUAL and NEVER stay on the CPU.
+ * Without writes pass B repeats the draw's function, and without a depth
+ * test neither pass has one. */
 static void test_rasterix_secondary_two_passes(void)
 {
     static const struct {
@@ -4192,30 +4213,48 @@ static void test_rasterix_secondary_two_passes(void)
         int depth_test;
         uint32_t func;
         int mask;
-        const char *order;
+        int cpu;
     } cases[] = {
-        { "less with writes", 1, 0x0201U, 1, "AABB" },
-        { "lequal with writes", 1, 0x0203U, 1, "AABB" },
-        { "greater with writes", 1, 0x0204U, 1, "ABAB" },
-        { "less without writes", 1, 0x0201U, 0, "ABAB" },
-        { "always without writes", 1, 0x0207U, 0, "ABAB" },
-        { "no depth test", 0, 0x0201U, 1, "ABAB" },
+        { "lequal with writes", 1, 0x0203U, 1, 0 },
+        { "gequal with writes", 1, 0x0206U, 1, 0 },
+        { "equal with writes", 1, 0x0202U, 1, 0 },
+        { "always with writes", 1, 0x0207U, 1, 0 },
+        { "less without writes", 1, 0x0201U, 0, 0 },
+        { "greater without writes", 1, 0x0204U, 0, 0 },
+        { "notequal without writes", 1, 0x0205U, 0, 0 },
+        { "never without writes", 1, 0x0200U, 0, 0 },
+        { "always without writes", 1, 0x0207U, 0, 0 },
+        { "no depth test", 0, 0x0201U, 1, 0 },
+        { "less with writes", 1, 0x0201U, 1, 1 },
+        { "greater with writes", 1, 0x0204U, 1, 1 },
+        { "notequal with writes", 1, 0x0205U, 1, 1 },
+        { "never with writes", 1, 0x0200U, 1, 1 },
     };
     unsigned index;
 
     for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
         mw_ctx *c = wrap_open(0U);
         struct sec_result r;
-        const struct sec_tri *a, *b;
+        const struct sec_tri *a;
         unsigned i;
 
         sec_lighting(c, 1, 0);
         sec_depth_setup(c, cases[index].depth_test, cases[index].func, cases[index].mask);
         r = sec_run(c, s_sec_quad, 6U);
+        if (cases[index].cpu) {
+            if (r.hardware != 0U || r.software != 1U ||
+                r.reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE || s_sec_tri_count != 0U) {
+                fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u triangles=%u\n",
+                        cases[index].name, r.hardware, r.software, (unsigned)r.reason,
+                        s_sec_tri_count);
+                assert(0);
+            }
+            wrap_close(c);
+            continue;
+        }
         sec_expect_hardware(&r, 1U, cases[index].name);
-        sec_expect_order(cases[index].name, cases[index].order);
+        sec_expect_order(cases[index].name, "ABAB");
         a = &s_sec_tri[0];
-        b = &s_sec_tri[strchr(cases[index].order, 'B') - cases[index].order];
         for (i = 0U; i < s_sec_tri_count; ++i) {
             const struct sec_tri *t = &s_sec_tri[i];
 
@@ -4229,10 +4268,8 @@ static void test_rasterix_secondary_two_passes(void)
                 sec_expect_color(t, 128, 64, 32, cases[index].name);
             }
         }
-        if (cases[index].depth_test && cases[index].mask) {
-            assert(sec_depth_mask(a) == 1U);
-            assert(sec_depth_func(b) == RIX_FUNC_EQUAL);
-        }
+        if (cases[index].depth_test && cases[index].mask)
+            assert(sec_depth_func(&s_sec_tri[1]) == RIX_FUNC_EQUAL);
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_two_passes\n");
@@ -4283,7 +4320,7 @@ static void test_rasterix_secondary_textured_and_combine(void)
         if (combine)
             wrap_combine_texture(c);
         sec_lighting(c, separate, 0);
-        sec_depth_setup(c, 1, 0x0201U, 1);
+        sec_depth_setup(c, 1, 0x0203U, 1);
         r = sec_run(c, s_sec_quad, 6U);
         sec_expect_hardware(&r, 1U, "textured");
         a = &s_sec_tri[0];
@@ -4295,8 +4332,8 @@ static void test_rasterix_secondary_textured_and_combine(void)
             wrap_close(c);
             continue;
         }
-        sec_expect_order("textured", "AABB");
-        b = &s_sec_tri[2];
+        sec_expect_order("textured", "ABAB");
+        b = &s_sec_tri[1];
         assert(sec_is_pass_b(b) && a->texture != sec_white_texture_word());
         sec_expect_pass_b(a, b, "textured");
         assert(b->texenv == rix_tex_env_word(&plain));
@@ -4482,7 +4519,7 @@ static void test_rasterix_secondary_cpu_cases(void)
         wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
         wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
         sec_lighting(c, 1, 0);
-        sec_depth_setup(c, 1, 0x0201U, 1);
+        sec_depth_setup(c, 1, 0x0203U, 1);
         switch (index) {
         case BLEND:
             wrap_state(c, MW_BLEND, 1U);
@@ -4535,10 +4572,10 @@ static void test_rasterix_secondary_cpu_cases(void)
     printf("PASS: test_rasterix_secondary_cpu_cases\n");
 }
 
-/* A frame of many draws of every kind (batched, alternating, textured, and
- * plain draws that follow a two-pass one) must fit the command buffer
- * accounting: no draw is refused, and every secondary-colour draw sends the
- * same number of triangles in each pass. */
+/* A frame of many alternating two-pass draws, textured and not, plus plain
+ * draws that follow one, must fit the command buffer accounting: no draw is
+ * refused, and every secondary-colour draw sends the same number of
+ * triangles in each pass. */
 static void test_rasterix_secondary_command_budget(void)
 {
     enum { KINDS = 5U, DRAWS = 140U };
@@ -4552,18 +4589,18 @@ static void test_rasterix_secondary_command_budget(void)
     sec_capture_begin();
     for (draw = 0U; draw < DRAWS; ++draw) {
         switch (draw % KINDS) {
-        case 0U: /* batched */
+        case 0U: /* writes, alternating */
             wrap_stage(c, 0, 1, 0, MW_GL_MODULATE);
-            sec_depth_setup(c, 1, 0x0201U, 1);
+            sec_depth_setup(c, 1, 0x0203U, 1);
             ++secondary_draws;
             break;
         case 1U: /* alternating, no depth test */
             sec_depth_setup(c, 0, 0x0201U, 1);
             ++secondary_draws;
             break;
-        case 2U: /* textured, alternating */
+        case 2U: /* textured, writes, alternating */
             wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
-            sec_depth_setup(c, 1, 0x0204U, 1);
+            sec_depth_setup(c, 1, 0x0203U, 1);
             ++secondary_draws;
             break;
         case 3U: /* the same state without the secondary colour */

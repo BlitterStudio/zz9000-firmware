@@ -248,15 +248,16 @@ without that edge band.  RasterIX stores textures as RGB565, so modulated
 results can differ from the RGBA8888 CPU reference by one LSB.
 
 `secondary_light` is lighting with `GL_SEPARATE_SPECULAR_COLOR` and the depth
-test on (`LESS`, writes): a smooth quad, a flat quad in front of its right
+test on (`LEQUAL`, writes): a smooth quad, a flat quad in front of its right
 side, and a smooth quad under a `MODULATE` texture. Every corner has its own
 normal, so the primary and the secondary colour both vary. The texel is one
-value that RGB565 stores exactly. RasterIX draws each quad in two passes, the
-quad and then its secondary colour with `ONE, ONE` where the depth is equal,
-while the CPU adds the colour once and rounds once. The capture asserts three
-RasterIX draws and no CPU draw. The first pass reaches RGB565 before the
-second adds to it, so the frames are not bit-exact. On the 2026-12-04 replay
-(`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
+value that RGB565 stores exactly. RasterIX draws each quad in two passes,
+alternating per triangle, the quad and then its secondary colour with
+`ONE, ONE` and `GL_EQUAL`. `LESS` with depth writes stays on the CPU, so this
+scene uses `LEQUAL`. The CPU adds the colour once and rounds once. The capture
+asserts three RasterIX draws and no CPU draw. The first pass reaches RGB565
+before the second adds to it, so the frames are not bit-exact.
+On the 2026-12-04 replay after the scene moved to `LEQUAL` (`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
 no coverage mismatch. Of the 307,200 pixels, 52,464 (17.1%) differed by one
 step in R5, 63,029 (20.5%) in G6 and 21,201 (6.9%) in B5, with means of
 0.171, 0.205 and 0.069 steps. The one-step errors fall on both sides of the

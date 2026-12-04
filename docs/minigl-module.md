@@ -229,19 +229,24 @@ texture environment of unit 0. The second pass draws the same triangles with
 the secondary colour as the vertex colour and the texture off. It blends with
 `ONE, ONE`, which the blender saturates, and keeps the colour mask of the draw.
 A draw that writes depth runs the second pass with `GL_EQUAL` and no depth
-writes, so only the fragments the first pass left visible gain the colour. A
-draw that writes no depth repeats its own depth function, still without
-writes, and a draw without a depth test has none in either pass. The
-secondary colour of a vertex is the specular term that lighting computes for
+writes only when that covers exactly the fragments the first pass wrote.
+`LEQUAL`, `GEQUAL`, `EQUAL` and `ALWAYS` do: a fragment that passes leaves
+the stored depth equal to its own, and one that fails leaves it different.
+`LESS`, `GREATER` and `NOTEQUAL` can fail a fragment whose depth already
+equals the stored one, and `NEVER` writes nothing, so a draw that writes
+depth with one of those stays on the CPU. A draw that writes no depth
+repeats its own depth function, still without writes, and a draw without a
+depth test has none in either pass. The secondary colour of a vertex is the
+specular term that lighting computes for
 the face being drawn, so a back face under two-sided lighting uses the back
 material. Smooth shading interpolates it. Flat shading takes both colours
 from the provoking vertex, the last vertex of the triangle, as the CPU
 rasterizer does.
 
-A draw with `LESS` or `LEQUAL` that writes depth sends every first-pass
-triangle and then every second-pass one, the rule the lightmap path uses. Any
-other draw alternates the passes triangle by triangle, so that the `EQUAL`
-test of a second-pass triangle only meets the depth its own first pass left.
+The passes always alternate, one triangle at a time. Two coplanar triangles
+of one draw can both pass the first pass, and running every first pass before
+every second pass would then add the secondary colour twice. The lightmap
+path keeps its own batching.
 
 The CPU rasterizer adds the secondary colour to the result of the texture
 environments and rounds once. RasterIX stores the first pass as RGB565 before
@@ -252,7 +257,8 @@ pair with depth writes differed from the CPU frame by one step in 167 of 256
 sampled pixels and by two steps in the blue channel of one pixel.
 
 The draw stays on the CPU when blending, the alpha test or the stencil test
-is enabled, when unit 1 is also enabled (the second pass belongs to the
+is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
+`NEVER`, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
 generation, or a LOD bias on an image without the LOD capability. Fog and
@@ -376,7 +382,8 @@ in the log and `[MGLP]` counters. It also names a mirrored or border wrap
 the card cannot draw, and LOD controls it cannot draw. As with other fallback
 reasons, the first CPU draw holds the frame on the CPU. A secondary-colour
 draw that stays on the CPU because of blending, the alpha test, the stencil
-test or a second unit records `gl13 texturing` as well.
+test, a second unit, or depth writes with `LESS`, `GREATER`, `NOTEQUAL` or
+`NEVER` records `gl13 texturing` as well.
 
 ### App raster pixels
 

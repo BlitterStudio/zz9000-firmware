@@ -1798,7 +1798,7 @@ static void submit_glquake_like(mw_ctx *c)
 
 /*
  * SCENE secondary_light: lighting with GL_SEPARATE_SPECULAR_COLOR and the
- * depth test on (LESS, writes).  A smooth-shaded quad, a flat-shaded quad in
+ * depth test on (LEQUAL, writes).  A smooth-shaded quad, a flat-shaded quad in
  * front of its right side, and a smooth quad under a MODULATE texture, each
  * with a normal per corner so the primary and the secondary colour both vary.
  * RasterIX draws every quad in two passes: the quad, then its secondary
@@ -1940,7 +1940,7 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     mw_put_bef(q + 28, 1.0f);
     q += 32;
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
-    put_state_u32(&q, MW_DEPTH_FUNC, 0x0201U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
     put_secondary_lighting(&q, separate);
     /* Smooth, far. */
