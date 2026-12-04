@@ -169,6 +169,13 @@ static void videocap_detection_reset() {
  * isr_video() leaves the VDMA alone, so this is what the monitor shows. */
 static uint32_t vdma_scanout_address;
 static uint32_t vdma_scanout_bytes;
+static uint32_t vdma_scanout_stride;
+/* End (as an offset into vs.framebuffer) and pitch of the capture scan
+ * window, recorded where capture starts the VDMA; the end is 0 while
+ * capture does not own the scanout. */
+static uint32_t videocap_scan_end;
+static uint32_t videocap_scan_pitch;
+static uint32_t videocap_tail_rows_last;
 
 static void vdma_scanout_clear(void)
 {
@@ -177,6 +184,34 @@ static void vdma_scanout_clear(void)
 		       (vdma_scanout_address -
 			(uint32_t)(uintptr_t)vs.framebuffer),
 		       0, vdma_scanout_bytes);
+}
+
+static void videocap_scan_window_record(void)
+{
+	videocap_scan_end = vdma_scanout_address -
+		(uint32_t)(uintptr_t)vs.framebuffer + vdma_scanout_bytes;
+	videocap_scan_pitch = vdma_scanout_stride;
+}
+
+/* Keeps the rows the capture scan window shows below the last row a field
+ * writes black (issue #179); otherwise only a capture reprogram clears them.
+ * The row count must read the same at two vblanks in a row, so one odd
+ * field never blanks rows that steady fields write. */
+static void videocap_unwritten_tail_clear(uint32_t field_rows, int interlace)
+{
+	uint32_t start;
+	uint32_t bytes;
+	int settled = field_rows == videocap_tail_rows_last;
+
+	videocap_tail_rows_last = field_rows;
+	if (!settled || videocap_scan_end == 0U)
+		return;
+	bytes = video_videocap_unwritten_tail(
+		vs.videocap_backing_address - FRAMEBUFFER_ADDRESS,
+		videocap_scan_end, videocap_scan_pitch, field_rows,
+		(uint32_t)(interlace > 0), &start);
+	if (bytes != 0U)
+		memset((uint8_t *)vs.framebuffer + start, 0, bytes);
 }
 
 // S_AXI_HP0 carries video scanout DMA and is 64-bit in every block design.
@@ -290,6 +325,7 @@ void video_reset() {
 	vs.videocap_enabled_old = 0;
 	vs.videocap_backing_address = 0;
 	vs.videocap_backing_programmed = 0;
+	videocap_scan_end = 0U;
 	videocap_detection_reset();
 	vs.framebuffer_pan_width = 0;
 	vs.framebuffer_pan_offset = 0;
@@ -492,6 +528,7 @@ int init_vdma(int hsize, int source_rows, int hdiv, u32 bufpos) {
 	vdma_scanout_address = bufpos;
 	vdma_scanout_bytes = source_rows > 0 ?
 		(u32)(source_rows - 1) * stride + line_bytes : 0U;
+	vdma_scanout_stride = stride;
 	return XST_SUCCESS;
 }
 
@@ -968,6 +1005,7 @@ void isr_video(void *dummy) {
 			}
 		}
 		vs.videocap_enabled_old = 0;
+		videocap_scan_end = 0U;
 		videocap_detection_reset();
 	} else if (videocap_active) {
 		// videocap owns the scanout decisions from here on; if an
@@ -984,8 +1022,10 @@ void isr_video(void *dummy) {
 					videocap_ntsc,
 					videocap_full_width,
 					videocap_source_class);
-			init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows, vs.vmode_hdiv,
-					(u32)vs.framebuffer + vs.framebuffer_pan_offset);
+			if (init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows, vs.vmode_hdiv,
+					(u32)vs.framebuffer + vs.framebuffer_pan_offset) ==
+				XST_SUCCESS)
+				videocap_scan_window_record();
 			overlay_scanout_released();
 		}
 		if (vblank) {
@@ -1204,6 +1244,7 @@ void isr_video(void *dummy) {
 							(u32)vs.framebuffer + vs.framebuffer_pan_offset) ==
 						XST_SUCCESS) {
 						videocap_geometry_commit(geometry_width, geometry_height);
+						videocap_scan_window_record();
 						videocap_rows_applied = (int)videocap_source_rows;
 						videocap_words_applied = (int)videocap_live_words;
 					}
@@ -1222,6 +1263,8 @@ void isr_video(void *dummy) {
 					vs.videocap_ntsc_old = videocap_ntsc;
 					vs.videocap_shres_old = videocap_shres;
 					vs.videocap_source_class_old = videocap_source_class;
+					videocap_unwritten_tail_clear(videocap_live_rows,
+						vs.interlace_old);
 				}
 			}
 	}

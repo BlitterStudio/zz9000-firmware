@@ -47,6 +47,33 @@ static inline uint32_t video_videocap_scanout_address(uint32_t capture_address,
 	return capture_address - VIDEO_VIDEOCAP_PAL_800X600_SCANOUT_DELTA;
 }
 
+/* The capture scan window can reach below the last row a field writes: the
+ * PAL filtered profile scans 300 rows and a field writes 284 (field lines
+ * minus crop minus 2). Those rows are cleared only when capture is
+ * reprogrammed, so whatever a transient field wrote there stays on screen
+ * (issue #179: after a cold start, a field taken as interlaced writes every
+ * other row into them). Returns the length of that tail of the window
+ * (scan_end exclusive) and sets *start to its first byte; returns 0 when the
+ * written rows reach scan_end. field_rows is the completed post-crop row
+ * count of one field. An interlaced frame weaves two fields at stride 2,
+ * and the longer field and its parity add up to two rows. */
+static inline uint32_t video_videocap_unwritten_tail(uint32_t capture_address,
+		uint32_t scan_end, uint32_t pitch_bytes, uint32_t field_rows,
+		uint32_t interlace, uint32_t *start)
+{
+	uint32_t rows = interlace != 0U ? 2U * field_rows + 2U : field_rows;
+	uint32_t tail;
+
+	*start = 0U;
+	if (field_rows == 0U || pitch_bytes == 0U)
+		return 0U;
+	tail = capture_address + rows * pitch_bytes;
+	if (tail >= scan_end)
+		return 0U;
+	*start = tail;
+	return scan_end - tail;
+}
+
 static inline uint32_t video_vdma_stride_bytes(uint32_t hsize, uint32_t hdiv,
                                                uint32_t framebuffer_pan_width,
                                                uint32_t stride_div)

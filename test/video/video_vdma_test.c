@@ -176,6 +176,48 @@ static int test_centered_output_keeps_native_content_geometry(uint32_t profile)
 	return 0;
 }
 
+/* PAL filtered 800x600: the VDMA scans 300 rows (600 interlaced) of 3200
+ * bytes from 834 words before the backing, and a field writes 284 rows. */
+static int test_unwritten_tail_is_below_written_rows(void)
+{
+	const uint32_t backing = 0x03400000U;
+	const uint32_t pitch = 3200U;
+	const uint32_t origin = backing - VIDEO_VIDEOCAP_PAL_800X600_SCANOUT_DELTA;
+	uint32_t start;
+
+	if (!expect_u32("progressive tail length",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 300U * pitch, pitch, 284U, 0U, &start),
+	                origin + 300U * pitch - (backing + 284U * pitch)) ||
+	    !expect_u32("progressive tail starts after row 283",
+	                start, backing + 284U * pitch)) {
+		return 1;
+	}
+	/* Woven fields of 284 and 285 rows at stride 2 reach row 570. */
+	if (!expect_u32("interlaced tail length",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 600U * pitch, pitch, 284U, 1U, &start),
+	                origin + 600U * pitch - (backing + 570U * pitch)) ||
+	    !expect_u32("interlaced tail starts after the woven rows",
+	                start, backing + 570U * pitch)) {
+		return 2;
+	}
+	/* Full width scans 256 rows of 5120 bytes: the field covers them. */
+	if (!expect_u32("no tail when the field fills the window",
+	                video_videocap_unwritten_tail(backing,
+	                backing + 256U * 5120U, 5120U, 284U, 0U, &start), 0U) ||
+	    !expect_u32("no tail start", start, 0U)) {
+		return 3;
+	}
+	if (!expect_u32("no tail before a row count is published",
+	                video_videocap_unwritten_tail(backing,
+	                origin + 300U * pitch, pitch, 0U, 0U, &start), 0U)) {
+		return 4;
+	}
+
+	return 0;
+}
+
 int main(void)
 {
 	int result;
@@ -195,6 +237,10 @@ int main(void)
 	result = test_native_scanout_uses_capture_backing();
 	if (result)
 		return 70 + result;
+
+	result = test_unwritten_tail_is_below_written_rows();
+	if (result)
+		return 80 + result;
 
 	result = test_centered_output_keeps_native_content_geometry(
 		ZZ_VIDEOCAP_OUTPUT_CENTERED_1080P_60);
