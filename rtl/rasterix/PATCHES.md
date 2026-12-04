@@ -15,7 +15,7 @@ that live only in the tree.
 | `RasterIX/CoalesceAddrGen.v` | `dd50ac29` | `1c6c4f17` |
 | `RasterIX/CoalesceFiFo.v` | `d0edf59f` | `3ca9d08d` |
 | `RasterIX/ColorBlender.v` | `4d72c911` | `1d78b4c2` |
-| `RasterIX/CommandParser.v` | `939e2779` | `025341bf` |
+| `RasterIX/CommandParser.v` | `939e2779` | `412a2c11` |
 | `RasterIX/FramebufferClear.v` | `5f189720` | `cff4d84c` |
 | `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
 | `RasterIX/LodCalculator.v` | `044708b6` | `cc0362dd` |
@@ -417,8 +417,10 @@ reordering, seeds 1-4).
   clear fragment with a partial mask reads the stored byte through the framebuffer read channel, replaces the masked
   bits and writes the byte; every other write passes (any set strobe bit writes the merged byte, a zero strobe writes
   nothing). `CommandParser` does not take the triangle fast path while the stencil test is active
-  (`serializeTriangles`), and after a clear that selects the stencil buffer the next command waits until no pixel is in
-  the pipeline and the stencil buffer reports no pending write (`stencilWritesPending`, upstream `active`). The clear
+  (`serializeTriangles`), and after a clear that selects the stencil buffer, or a triangle while the stencil test is
+  active, the next command waits until no pixel is in the pipeline and the stencil buffer reports no pending write
+  (`stencilWritesPending`, upstream `active`). `pixelInPipeline` alone ends when the fragment is handed to the write
+  path, before the memory has acknowledged it. The clear
   scan takes `EXACT_SCAN` (below). A clear that selects the stencil buffer also does not start until no pixel is in the
   pipeline and the stencil buffer has no write pending (`framebufferClearMayStart` in the render core), because a partial
   mask clear reads the stored byte and must see the writes of the preceding triangle.

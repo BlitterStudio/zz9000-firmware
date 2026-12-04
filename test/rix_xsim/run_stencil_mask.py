@@ -13,8 +13,8 @@ then elaborates the wrapper twice:
        0 and ignore writes;
   on   RIX_XSIM_ENABLE_STENCIL (wrapper parameter ENABLE_STENCIL=1): CSR 0x54
        must read 0x53544e31 (STN1) and ignore writes, then scene
-       ef-stencil-mask runs three times (ideal memory; randomized, reordered
-       shared reads; stalled write channel) and compares the literal stencil,
+       ef-stencil-mask runs four times (ideal memory; randomized, reordered
+       shared reads; stalled write channel, two stall lengths) and compares the literal stencil,
        colour and depth bytes, the neighbouring DDR bytes and the bounds of
        every stencil-port burst.
 
@@ -40,6 +40,9 @@ RUNS = {
         ("random", "ef-stencil-mask", "53544e31",
          ["LATENCY=2", "RAND_SEED=137", "RAND_LATENCY=16"]),
         ("write-stall", "ef-stencil-mask", "53544e31", ["LATENCY=0", "WRITE_STALL_CYCLES=96"]),
+        # Longer than the time a triangle needs from its command to its first stencil read:
+        # only then can a read overtake the write of the triangle before it.
+        ("write-stall-long", "ef-stencil-mask", "53544e31", ["LATENCY=0", "WRITE_STALL_CYCLES=600"]),
     ],
 }
 

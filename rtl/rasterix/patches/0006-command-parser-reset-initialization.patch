@@ -1,5 +1,5 @@
 diff --git a/rtl/rasterix/RasterIX/CommandParser.v b/rtl/rasterix/RasterIX/CommandParser.v
-index 939e2779..025341bf 100644
+index 939e2779..412a2c11 100644
 --- a/rtl/rasterix/RasterIX/CommandParser.v
 +++ b/rtl/rasterix/RasterIX/CommandParser.v
 @@ -18,7 +18,10 @@
@@ -73,7 +73,7 @@ index 939e2779..025341bf 100644
                      && !framebufferClearApply;
                  tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
 -                triangleFastPath = !dataInTriangleInterpolator
-+                // After a stencil clear every fragment has to leave the stencil framebuffer
++                // After a stencil clear or a triangle with the stencil test every fragment has to leave the stencil framebuffer
 +                stencilClearDrained = !stencilClearFence || (!pixelInPipeline && !stencilWritesPending);
 +                // An EF stencil read must see the previous triangle's writes.
 +                triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
@@ -91,7 +91,18 @@ index 939e2779..025341bf 100644
                          s_cmd_axis_tready <= 1;
                          state <= COMMAND_IN;
                      end
-@@ -289,6 +323,9 @@ module CommandParser #(
+@@ -232,6 +266,10 @@ module CommandParser #(
+                         /* verilator lint_off WIDTH */
+                         rasterizerIsStarted <= 0;
+                         mux <= MUX_TRIANGLE_STREAM;
++                        // The next command (a triangle reads the stencil too) waits until this triangle's
++                        // stencil writes have left the stencil framebuffer
++                        if (ENABLE_STENCIL_ORDERING && serializeTriangles)
++                            stencilClearFence <= 1;
+                         state <= EXEC_STREAM;
+                     end
+                     OP_TEXTURE_STREAM:
+@@ -289,6 +327,9 @@ module CommandParser #(
                                  framebufferClearDepthSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_DEPTH_BUFFER_SELECT_POS];
                                  framebufferClearStencilSelect <= s_cmd_axis_tdata[OP_FRAMEBUFFER_STENCIL_BUFFER_SELECT_POS];
                                  framebufferClearApply <= 1;

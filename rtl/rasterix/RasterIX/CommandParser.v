@@ -225,7 +225,7 @@ module CommandParser #(
                     && (fbControlClearState == FB_CONTROL_CLEAR_WAITFORCOMMAND)
                     && !framebufferClearApply;
                 tmuFinished = m_cmd_tmu0_axis_tready && m_cmd_tmu1_axis_tready;
-                // After a stencil clear every fragment has to leave the stencil framebuffer
+                // After a stencil clear or a triangle with the stencil test every fragment has to leave the stencil framebuffer
                 stencilClearDrained = !stencilClearFence || (!pixelInPipeline && !stencilWritesPending);
                 // An EF stencil read must see the previous triangle's writes.
                 triangleFastPath = !serializeTriangles && !dataInTriangleInterpolator
@@ -266,6 +266,10 @@ module CommandParser #(
                         /* verilator lint_off WIDTH */
                         rasterizerIsStarted <= 0;
                         mux <= MUX_TRIANGLE_STREAM;
+                        // The next command (a triangle reads the stencil too) waits until this triangle's
+                        // stencil writes have left the stencil framebuffer
+                        if (ENABLE_STENCIL_ORDERING && serializeTriangles)
+                            stencilClearFence <= 1;
                         state <= EXEC_STREAM;
                     end
                     OP_TEXTURE_STREAM:

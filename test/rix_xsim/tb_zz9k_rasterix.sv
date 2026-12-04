@@ -895,6 +895,8 @@ module tb_zz9k_rasterix;
                             11: expected = 8'h0a; // Depth fail; color unchanged.
                             12: begin expected = 8'h0b; rgb565 = 16'h07e0; end // Depth pass.
                             13: begin expected = 8'h0f; rgb565 = 16'h001f; end // Read after draw/clear.
+                            15: begin expected = 8'h0c; rgb565 = 16'hffff; end // Six back-to-back INCR triangles on 0xa6.
+                            16: begin expected = 8'h0b; rgb565 = 16'hffff; end // Six back-to-back INCR triangles on 0xa5.
                             default: ;
                         endcase
                     end

@@ -408,11 +408,14 @@ elaborates `tb_zz9k_rasterix.sv` twice, with and without `RIX_XSIM_ENABLE_STENCI
   guard bytes on both sides of both stencil buffers, and that every stencil
   AXI burst is 64-bit INCR and inside its buffer.
 
-The stencil build runs three memory models: ideal (`LATENCY=0`); randomized
+The stencil build runs four memory models: ideal (`LATENCY=0`); randomized
 reordered shared reads (`LATENCY=2 RAND_SEED=137 RAND_LATENCY=16`); and a write
 channel that accepts writes in only 16 of every 112 cycles
 (`WRITE_STALL_CYCLES=96`), so a command that reads before the previous
-command's writes have landed returns stale data. Plusargs `CMD`, `SCENE`, `SHARED`, `LATENCY` and the others are those of
+command's writes have landed returns stale data; and the same with 600 stalled
+cycles (`WRITE_STALL_CYCLES=600`), long enough that the stencil read of a
+triangle can overtake the write of the triangle before it. The scene ends with
+six back-to-back INCR triangles over the same two pixels, expected stencil +6. Plusargs `CMD`, `SCENE`, `SHARED`, `LATENCY` and the others are those of
 `run_xsim.bat`.
 
 The existing regressions also run against the stencil build: pass `--stencil`

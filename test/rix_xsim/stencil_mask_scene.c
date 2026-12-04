@@ -27,6 +27,7 @@
 #define FULL_STENCIL_ADDR 0x00310000u
 #define TEXTURE_ADDR 0x00340000u
 #define STENCIL_OP_INVERT 7u
+#define STENCIL_OP_INCR 3u
 #define STENCIL_SCISSOR (RIX_FEATURE_TMU0 | RIX_FEATURE_STENCIL | RIX_FEATURE_SCISSOR)
 
 static int clear_stencil(RixCmdWriter *w, uint16_t x0, uint16_t y0,
@@ -117,7 +118,23 @@ int main(void)
         /* Zero write mask with a nonempty scissor, then empty X/Y scissors. */
         !clear_stencil(&w, 7, 5, 17, 10, 0, 0xf) ||
         !clear_stencil(&w, 11, 8, 11, 10, 0xf, 2) ||
-        !clear_stencil(&w, 10, 9, 14, 9, 4, 4)) {
+        !clear_stencil(&w, 10, 9, 14, 9, 4, 4) ||
+        /* Six back-to-back triangles over the same pixels with no host wait:
+         * each reads the byte the previous one has just incremented, so the
+         * stencil writes of one triangle must have drained before the next
+         * triangle starts, whatever the phase of a stalled write channel. */
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11)) ||
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11)) ||
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11)) ||
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11)) ||
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11)) ||
+        !draw(&w, 15, 17, 0xffffffffu, 0xf, 0, 0, RIX_FUNC_ALWAYS,
+              (STENCIL_OP_INCR << 17) | (STENCIL_OP_INCR << 14) | (STENCIL_OP_INCR << 11))) {
         fputs("could not assemble stencil mask scene\n", stderr);
         return EXIT_FAILURE;
     }
