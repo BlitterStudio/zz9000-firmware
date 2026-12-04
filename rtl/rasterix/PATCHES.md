@@ -782,3 +782,16 @@ reordering, seeds 1-4).
 - Verification: `test/rasterix/run_texel_unpack_sim.sh` checks all four
   formats, including that a format other than 0-3 still unpacks as RGBA4444.
   The `texel_la` capture replay compares the CPU frame with the xsim frame.
+- Measured cost, 2026-12-04 stencil builds against the TexEnv tree (the
+  previous section), same strategies (Vivado 2018.3):
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 TexEnv tree | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
+  | C28 with LA88 | 33,803 | 46,059 | 12,866 (96.74%) | 83 | 79 | 0.138 ns | 0.138 ns |
+  | E7M TexEnv tree | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
+  | E7M with LA88 | 33,847 | 46,060 | 12,842 (96.56%) | 83 | 79 | 0.580 ns | 0.194 ns |
+
+  The RasterIX instance grows by 38 to 40 LUTs (C28 12,294 to 12,334). Both
+  images pass the timing gate; the slack and slice differences are placement
+  noise of this size.
