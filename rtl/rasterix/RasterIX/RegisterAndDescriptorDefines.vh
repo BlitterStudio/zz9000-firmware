@@ -329,13 +329,16 @@ localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_LA88 = 3;
 
 // OP_RENDER_CONFIG_TMU0_TEXTURE_LOD
 // OP_RENDER_CONFIG_TMU1_TEXTURE_LOD
-//  +---------------------------------------------------------------------------------------------------------+
-//  | 1'hx enable | 9'hx reserved | 6'hx bias exponent | 8'hx bias mantissa | 4'hx max level | 4'hx min level |
-//  +---------------------------------------------------------------------------------------------------------+
+//  +-----------------------------------------------------------------------------------------------------------------------------------+
+//  | 1'hx enable | 1'hx trilinear | 8'hx reserved | 6'hx bias exponent | 8'hx bias mantissa | 4'hx max level | 4'hx min level |
+//  +-----------------------------------------------------------------------------------------------------------------------------------+
 // ZZ9000: with enable set the LOD bias b, 2^b = 2^exponent * mantissa / 128 (exponent is
 // signed), scales the texel step before the mip level is chosen, and the level is clamped
 // to [min level, max level]; without mipmapping the level is the min level.  With enable
-// clear the TMU selects levels as before (min 0, max 15, no bias).
+// clear the TMU selects levels as before (min 0, max 15, no bias).  Trilinear (needs enable)
+// samples the two levels around log2 of the biased step and mixes them by its fraction in
+// 1/256, for a texture whose min and mag filters take the same filter at every level; a level
+// below the minimum or at the maximum takes one level.
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS = 0;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE = 4;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_MIN_LEVEL_SIZE;
@@ -345,6 +348,7 @@ localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE = 8;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS = RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS + RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE = 6;
 localparam RENDER_CONFIG_TMU_TEXTURE_LOD_ENABLE_POS = 31;
+localparam RENDER_CONFIG_TMU_TEXTURE_LOD_TRILINEAR_POS = 30;
 
 // OP_RENDER_CONFIG_TMU0_TEX_ENV_EXT
 // OP_RENDER_CONFIG_TMU1_TEX_ENV_EXT

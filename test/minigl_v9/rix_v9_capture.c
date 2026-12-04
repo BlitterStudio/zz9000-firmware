@@ -1346,12 +1346,17 @@ static int scene_draws_lod_quads(const char *name)
     return scene_reports_lod(name) || strcmp(name, "mip_levels") == 0;
 }
 
+static int scene_reports_trilinear(const char *name);
+
 /* The CSR TEXTURE word a scene runs under: only the scenes that need a
  * capability see it, so the other streams keep their texture words. */
 static uint32_t scene_texture_cap(const char *name)
 {
     if (strcmp(name, "combine_ext") == 0)
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_COMBINE;
+    if (scene_reports_trilinear(name))
+        return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD |
+               RIX_DRV_TEXTURE_CAP_COMBINE | RIX_DRV_TEXTURE_CAP_TRILINEAR;
     if (strcmp(name, "texel_la") == 0)
         return RIX_DRV_TEXTURE_CAP_TEXEL_LA;
     if (scene_reports_lod(name))
@@ -2281,6 +2286,112 @@ static void submit_texel_la(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE 10: trilinear (and trilinear_base).  The 64x64 texture of lod_levels,
+ * its seven levels solid colours of their own, drawn as six axis-aligned
+ * quads whose footprint (and so lambda) falls between two levels, so the
+ * colour of a pixel names the mix of two levels.  The quads are
+ * GL_LINEAR_MIPMAP_LINEAR with GL_LINEAR and GL_NEAREST_MIPMAP_LINEAR with
+ * GL_NEAREST, the two filters RasterIX draws trilinear on an image with the
+ * TRILINEAR capability, at lambda 0.5, 1.75, 3.25 (linear) and 0.75, 2.5
+ * (nearest), and one linear quad whose footprint of 3.5 is lowered by a unit
+ * bias of -1.25 to lambda 2.25.  An axis-aligned quad has the same step on
+ * both axes, so the CPU's Euclidean footprint and RasterIX's larger-axis
+ * step agree.  trilinear_base draws the same quads with
+ * GL_LINEAR_MIPMAP_NEAREST and GL_NEAREST_MIPMAP_NEAREST, which take one
+ * level and one fetch, for the cost of the second fetch.  Both scenes report
+ * the WRAP, LOD, COMBINE and TRILINEAR capabilities.
+ */
+#define TRI_QUADS 6U
+#define TRI_QUAD_PIXELS 128U
+#define TRI_COLUMN_STEP 208U
+#define TRI_ROW_STEP 200U
+#define TRI_LEFT 32U
+#define TRI_TOP 64U
+#define TRI_NEAREST_MIPMAP_NEAREST 0x2700U
+#define TRI_LINEAR_MIPMAP_NEAREST 0x2701U
+#define TRI_NEAREST_MIPMAP_LINEAR 0x2702U
+#define TRI_LINEAR_MIPMAP_LINEAR 0x2703U
+#define TRI_LINEAR 0x2601U
+
+struct tri_quad {
+    int linear;
+    float log2_scale;          /* level 0 texels per pixel, as a power of two */
+    float bias;
+};
+
+static const struct tri_quad tri_quads[TRI_QUADS] = {
+    { 1, 0.5f, 0.0f }, { 1, 1.75f, 0.0f }, { 1, 3.25f, 0.0f },
+    { 0, 0.75f, 0.0f }, { 0, 2.5f, 0.0f }, { 1, 3.5f, -1.25f }
+};
+
+static int scene_reports_trilinear(const char *name)
+{
+    return strcmp(name, "trilinear") == 0 || strcmp(name, "trilinear_base") == 0;
+}
+
+static void put_tri_quad(uint8_t **cursor, const struct tri_quad *quad, unsigned index,
+                         int baseline)
+{
+    float extent = exp2f(quad->log2_scale) * (float)TRI_QUAD_PIXELS / 64.0f;
+    unsigned column = index % 3U, row = index / 3U;
+    float x0 = (float)(TRI_LEFT + column * TRI_COLUMN_STEP) / 320.0f - 1.0f;
+    float x1 = x0 + (float)TRI_QUAD_PIXELS / 320.0f;
+    float y0 = 1.0f - (float)(TRI_TOP + row * TRI_ROW_STEP + TRI_QUAD_PIXELS) / 240.0f;
+    float y1 = 1.0f - (float)(TRI_TOP + row * TRI_ROW_STEP) / 240.0f;
+    uint32_t min_filter = quad->linear ?
+        (baseline ? TRI_LINEAR_MIPMAP_NEAREST : TRI_LINEAR_MIPMAP_LINEAR) :
+        (baseline ? TRI_NEAREST_MIPMAP_NEAREST : TRI_NEAREST_MIPMAP_LINEAR);
+    uint8_t *q = *cursor;
+
+    put_texture_filter(&q, LOD_TEXTURE, 0x2801U, min_filter);
+    put_texture_filter(&q, LOD_TEXTURE, 0x2800U, quad->linear ? TRI_LINEAR : LOD_NEAREST_FILTER);
+    put_state_u32_float(&q, MW_TEXTURE_LOD_BIAS, 0U, quad->bias);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, extent, 0.0f, 0.0f);
+    put_vertex(&q, x0, y0, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    put_vertex(&q, x1, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, extent, extent, 0.0f, 0.0f);
+    put_vertex(&q, x0, y1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, extent, 0.0f, 0.0f);
+    *cursor = q;
+}
+
+static void submit_trilinear(mw_ctx *c, int baseline)
+{
+    static uint8_t upload[32 * 1024];
+    static uint8_t draw[16 * 1024];
+    uint8_t *q = packet_init(upload, LOD_LEVELS);
+    unsigned i;
+
+    for (i = 0U; i < LOD_LEVELS; ++i)
+        put_lod_level(&q, i);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 6U + 4U * TRI_QUADS);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.4f); mw_put_bef(q + 16, 0.4f); mw_put_bef(q + 20, 0.45f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
+    put_texture_stage(&q, 0U, LOD_TEXTURE, 1U, 0x1e01U);
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    for (i = 0U; i < TRI_QUADS; ++i)
+        put_tri_quad(&q, &tri_quads[i], i, baseline);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2296,6 +2407,8 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
     else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
     else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
+    else if (strcmp(name, "trilinear") == 0) submit_trilinear(c, 0);
+    else if (strcmp(name, "trilinear_base") == 0) submit_trilinear(c, 1);
     else assert(!"unknown scene");
 }
 
@@ -2405,7 +2518,7 @@ static void capture_scene(const char *directory, const char *name)
 
     capture_model_init(&model);
     if (scene_draws_lod_quads(name) || scene_reports_combine(name) ||
-        strcmp(name, "texel_la") == 0) {
+        scene_reports_trilinear(name) || strcmp(name, "texel_la") == 0) {
         /* Five quads with their own sampler or environment state do not fit
          * the 248-word packet of the other scenes; a deeper FIFO takes them
          * in one. */
@@ -2535,6 +2648,34 @@ static void capture_scene(const char *directory, const char *name)
         }
     }
 
+    if (scene_reports_trilinear(name)) {
+        /* Every quad is a RasterIX draw.  A draw whose texture state equals
+         * the previous draw's writes no register again, so the stream holds
+         * the clear's register 19 (zero) and one write per change: trilinear
+         * quads enable it with bit 30 and the levels 0 to 6; the base scene's
+         * one-level filters leave bit 30 clear. */
+        const int baseline = strcmp(name, "trilinear_base") == 0;
+        uint32_t words[TRI_QUADS + 1U];
+        unsigned count, i;
+
+        printf("  submissions=%u hardware=%u software=%u first_fallback=%s\n",
+               model.submitted_count, minigl_raster_draws_hardware(),
+               minigl_raster_draws_software(),
+               minigl_rix_backend_fallback_name(minigl_raster_first_fallback_reason()));
+        assert(minigl_raster_draws_hardware() == TRI_QUADS);
+        assert(minigl_raster_draws_software() == 0U);
+        count = captured_register_words(&model, RIX_REG_TMU0_TEXTURE_LOD, words,
+                                        TRI_QUADS + 1U);
+        assert(count >= 2U && words[0] == 0U);
+        for (i = 1U; i < count; ++i) {
+            printf("  register 19 write %u = %08x\n", i, (unsigned)words[i]);
+            if (baseline)
+                assert((words[i] & 0x40000000U) == 0U);
+            else
+                assert((words[i] & 0xc0000000U) == 0xc0000000U && (words[i] & 0xffU) == 0x60U);
+        }
+    }
+
     printf("captured scene=%s submissions=%u command_bytes=%zu targets=%u/%u\n",
            name, model.submitted_count, model.submitted_bytes,
            color_relocations, depth_relocations);
@@ -2594,7 +2735,7 @@ int main(int argc, char **argv)
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
         "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
-        "mip_levels", "combine_ext", "texel_la"
+        "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base"
     };
     size_t index;
 

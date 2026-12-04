@@ -59,6 +59,7 @@ uint64_t minigl_platform_time_us(void)
 #define GL_DEPTH_BUFFER_BIT 0x00000100U
 #define GL_STENCIL_BUFFER_BIT 0x00000400U
 #define TEST_STENCIL_ADDRESS 0x03900000U
+#define GL_NEAREST_MIPMAP_LINEAR 0x2702U
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703U
 #define GL_DECAL 0x2101U
 #define GL_REPLACE 0x1e01U
@@ -3877,8 +3878,11 @@ static void scan_lod_stream(const struct model *model, struct lod_stream *scan,
 }
 
 #define LOD_CAP RIX_DRV_TEXTURE_CAP_LOD
+#define TRI_CAP (RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR)
 #define LOD_FLAT GL_NEAREST, GL_NEAREST
 #define LOD_MIP GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
+#define LOD_TRI_LINEAR GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR
+#define LOD_TRI_NEAREST GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST
 #define LOD_ALL_LEVELS 0x7eU
 /* min LOD, max LOD, base level, last level, complete, controlled */
 #define LOD_DEFAULT { -1000.0f, 1000.0f, 0U, 6U, 1U, 0U }
@@ -4109,6 +4113,56 @@ static void test_lod_register_words(void)
         { .name = "wrap capability only keeps lod on the CPU", .cap = RIX_DRV_TEXTURE_CAP_WRAP,
           LOD_MIP, .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 3.0f, 0U, 6U, 1U, 1U },
           .reason = gl13 },
+        /* Trilinear filters: with the capability register 19 is enabled with the
+         * trilinear bit for the chain from the base to the last level; without
+         * it the filters stay on the CPU as before. */
+        { .name = "trilinear linear", .cap = TRI_CAP, LOD_TRI_LINEAR, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .reason = none, .word = 0xc0008060U },
+        { .name = "trilinear nearest", .cap = TRI_CAP, LOD_TRI_NEAREST, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .reason = none, .word = 0xc0008060U },
+        { .name = "trilinear with the wrap capability", .cap = TRI_CAP | RIX_DRV_TEXTURE_CAP_WRAP,
+          LOD_TRI_LINEAR, .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = none,
+          .word = 0xc0008060U },
+        { .name = "trilinear base 1 last 5", .cap = TRI_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 1000.0f, 1U, 5U, 1U, 1U },
+          .reason = none, .word = 0xc0008051U },
+        { .name = "trilinear whole lods", .cap = TRI_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = { 1.0f, 3.0f, 0U, 6U, 1U, 1U }, .reason = none,
+          .word = 0xc0008031U },
+        { .name = "trilinear lods past the chain", .cap = TRI_CAP, LOD_TRI_NEAREST,
+          .levels = LOD_ALL_LEVELS, .lod = { -2.0f, 100.0f, 0U, 6U, 1U, 1U }, .reason = none,
+          .word = 0xc0008060U },
+        { .name = "trilinear bias +1", .cap = TRI_CAP, LOD_TRI_LINEAR, .levels = LOD_ALL_LEVELS,
+          .lod = LOD_DEFAULT, .bias = 1.0f, .reason = none, .word = 0xc0018060U },
+        { .name = "trilinear min lod 1.5", .cap = TRI_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = { 1.5f, 1000.0f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "trilinear max lod 2.5", .cap = TRI_CAP, LOD_TRI_NEAREST,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 2.5f, 0U, 6U, 1U, 1U }, .reason = filter },
+        { .name = "trilinear min lod above max lod, fractional", .cap = TRI_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = { 3.5f, 1.5f, 0U, 6U, 1U, 1U }, .reason = none,
+          .word = 0xc0008060U },
+        { .name = "trilinear level missing", .cap = TRI_CAP, LOD_TRI_LINEAR, .levels = 0x3eU,
+          .lod = LOD_DEFAULT, .reason = filter },
+        { .name = "trilinear chain incomplete for the CPU", .cap = TRI_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = { -1000.0f, 1000.0f, 0U, 0U, 0U, 0U },
+          .reason = filter },
+        { .name = "trilinear opaque 565 image, translucent levels", .cap = TRI_CAP,
+          LOD_TRI_LINEAR, .levels = LOD_ALL_LEVELS, .opaque_base = 1, .lod = LOD_DEFAULT,
+          .reason = filter },
+        { .name = "trilinear linear with nearest magnification", .cap = TRI_CAP,
+          GL_LINEAR_MIPMAP_LINEAR, GL_NEAREST, .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT,
+          .reason = filter },
+        { .name = "trilinear nearest with linear magnification", .cap = TRI_CAP,
+          GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR, .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT,
+          .reason = filter },
+        { .name = "trilinear without capability", .cap = LOD_CAP, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = filter },
+        { .name = "trilinear nearest without capability", .cap = LOD_CAP, LOD_TRI_NEAREST,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = filter },
+        { .name = "trilinear with no capability at all", .cap = 0U, LOD_TRI_LINEAR,
+          .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = filter },
+        { .name = "trilinear bit without the LOD bit", .cap = RIX_DRV_TEXTURE_CAP_TRILINEAR,
+          LOD_TRI_LINEAR, .levels = LOD_ALL_LEVELS, .lod = LOD_DEFAULT, .reason = filter },
         /* Anisotropy and cube maps never reach the register. */
         { .name = "anisotropy or cube", .cap = LOD_CAP, LOD_MIP, .levels = LOD_ALL_LEVELS,
           .lod = LOD_DEFAULT, .sampler13 = 1, .reason = gl13 },
@@ -4354,22 +4408,29 @@ static void test_texture_lod_encoder(void)
     static uint8_t bytes[64];
     RixCmdWriter writer;
     const uint32_t *words = (const uint32_t *)(const void *)bytes;
-    RixTextureLodState state = { 0U, 0U, 0U, 0U, 0 };
+    RixTextureLodState state = { 0U, 0U, 0U, 0U, 0, 0U };
 
     rix_cmd_init(&writer, bytes, sizeof(bytes));
     assert(rix_cmd_texture_lod(&writer, 0U, &state));
-    state = (RixTextureLodState){ 1U, 2U, 5U, 181U, 0 };
+    state = (RixTextureLodState){ 1U, 2U, 5U, 181U, 0, 0U };
     assert(rix_cmd_texture_lod(&writer, 0U, &state));
-    state = (RixTextureLodState){ 1U, 15U, 15U, 255U, -32 };
+    state = (RixTextureLodState){ 1U, 15U, 15U, 255U, -32, 0U };
     assert(rix_cmd_texture_lod(&writer, 0U, &state));
-    state = (RixTextureLodState){ 1U, 0U, 0U, 128U, 31 };
+    state = (RixTextureLodState){ 1U, 0U, 0U, 128U, 31, 0U };
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    state = (RixTextureLodState){ 1U, 0U, 4U, 128U, 0, 1U };
+    assert(rix_cmd_texture_lod(&writer, 0U, &state));
+    state = (RixTextureLodState){ 1U, 1U, 3U, 181U, -2, 3U };
     assert(rix_cmd_texture_lod(&writer, 0U, &state));
     assert(!rix_cmd_texture_lod(&writer, 1U, &state));
-    assert(rix_cmd_words(&writer) == 8U);
+    assert(rix_cmd_words(&writer) == 12U);
     assert(words[0] == (RIX_OP_RENDER_CONFIG | 19U) && words[1] == 0x00000000U);
     assert(words[2] == (RIX_OP_RENDER_CONFIG | 19U) && words[3] == 0x8000b552U);
     assert(words[4] == (RIX_OP_RENDER_CONFIG | 19U) && words[5] == 0x8020ffffU);
     assert(words[6] == (RIX_OP_RENDER_CONFIG | 19U) && words[7] == 0x801f8000U);
+    /* Bit 30 is the trilinear bit; a larger value does not reach other bits. */
+    assert(words[8] == (RIX_OP_RENDER_CONFIG | 19U) && words[9] == 0xc0008040U);
+    assert(words[10] == (RIX_OP_RENDER_CONFIG | 19U) && words[11] == 0xc03eb531U);
     /* Registers 20 and 22 are TMU1's, which no firmware here writes. */
     assert(!rix_cmd_register(&writer, 20U, 0U));
     assert(!rix_cmd_register(&writer, 22U, 0U));

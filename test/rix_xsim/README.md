@@ -233,7 +233,8 @@ Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
-`lod_levels`, `mip_levels`, `combine_ext` and `texel_la` directories (only the named ones
+`lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear` and `trilinear_base`
+directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -284,10 +285,11 @@ loads the replayed `frame.ppm` into the live RGB565 target and finishes the
 frame through the production drain/convert and CPU fallback path into
 `composite.ppm`, which is compared with `cpu.ppm`.
 
-`wrap_mirror`, `wrap_border` and `lod_levels` run with the texture capability
-word (CSR `0x58`) the image reports: `WRAP` for the first two, `WRAP|LOD` for
-the third, and 0 for every other scene, so the older scenes' streams do not
-change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
+`wrap_mirror`, `wrap_border`, `lod_levels` and the trilinear scenes run with
+the texture capability word (CSR `0x58`) the image reports: `WRAP` for the
+first two, `WRAP|LOD` for the third, `WRAP|LOD|COMBINE|TRILINEAR` for the
+trilinear scenes (and `combine_ext` its own), and 0 for every other scene, so
+the older scenes' streams do not change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
 coordinates from -1.25 to 2.25, one quad nearest and one linear: mirrored
 repeat on both axes, and clamp to border with an RGB (RGB565-stored) and an
 RGBA (RGBA4444-stored, blended) texture; only the RGBA quads blend, because
@@ -349,6 +351,54 @@ six hardware draws, no CPU draw, and at least one texture word with format 3.
 Replay with `run_xsim.bat ROOT OUT texel_la 2` and compare `cpu.ppm` with
 `frame.ppm`. A run of the capture tool can name the scene:
 `rix_v9_capture OUT texel_la`.
+
+`trilinear` draws the 64x64 texture of `lod_levels`, its seven levels solid
+colours, as six axis-aligned 128-pixel quads at fractional levels: three
+`GL_LINEAR_MIPMAP_LINEAR` quads with `GL_LINEAR` magnification at 0.5, 1.75
+and 3.25, two `GL_NEAREST_MIPMAP_LINEAR` quads with `GL_NEAREST` at 0.75 and
+2.5, and a linear quad whose footprint of 3.5 a unit bias of -1.25 lowers to
+2.25.  The footprint is the same on both axes, so the CPU's Euclidean
+footprint and RasterIX's larger-axis step agree, and the colour of a pixel
+names the weight between two levels.  `trilinear_base` draws the same quads
+with `GL_LINEAR_MIPMAP_NEAREST` and `GL_NEAREST_MIPMAP_NEAREST`, which take
+one level and one fetch.  The capture checks that all six quads are card
+draws and that register 19 carries bit 30 in `trilinear` and not in
+`trilinear_base`.  `trilinear_quad_errors.py cpu.ppm frame.ppm` prints the
+error histogram of each quad (largest RGB565 channel difference per pixel).
+
+On the 2026-12-04 replay (`LATENCY=2`, tree with the mip-edge fix) `trilinear`
+ran to completion and gave these counts of pixels per quad and error (largest
+RGB565 channel difference to the CPU frame), each quad being 16,384 pixels:
+
+| Quad | Level | Errors |
+| --- | --- | --- |
+| 0 linear | 0.50 | 0: 300, 1: 15,856, 2: 228 |
+| 1 linear | 1.75 | 0: 8,464, 1: 7,920 |
+| 2 linear | 3.25 | 0: 15,759, 1: 625 |
+| 3 nearest | 0.75 | 0: 12,100, 2: 4,284 |
+| 4 nearest | 2.50 | 1: 16,384 |
+| 5 linear, bias | 2.25 | 0: 16,263, 1: 121 |
+
+Every pixel of the six quads is within 2 LSB of the CPU frame.  Before the
+mip-edge fix, quads 2 and 5 each had one full row and one full column (255
+pixels) at a level far off; they are gone.  `trilinear_base` is exact in four
+quads and one whole level off in the two quads where the CPU's rounding of
+the level falls on the other side (0.5 and 2.5).  The remaining error is the
+weight.  In quads 0 and 3 the frame holds two colours: the weight is the
+exact 192/256 in 12,100 pixels of quad 3 and 5 to 8/256 higher in the other
+4,284, in a regular pattern (one column in seven in quad 3, one in 3.8 in
+quad 0).  That is a step 1.5 to 2% too long in those columns.  The pattern
+is the same with the rasterizer's float format widened from 24 to 32 bits
+(`RASTERIZER_FLOAT_PRECISION`), so the float width of the interpolator is not
+the cause; the cause is not found.  The 128-bin table adds at most 3/256, and
+the 565 truncation of the frame the rest.
+
+The same scenes give the cost of the second fetch.  `trilinear` ends at
+cycle 668,209 and `trilinear_base` at 450,397 (the clear takes the first
+307,410).  The texture reader saw 196,632 requests against 98,316, its
+`span` (first to last request) was 360,659 cycles against 142,847, and it
+filled the texture cache 2,242 times against 372: 3.7 cycles per pixel
+against 1.5.
 
 `run_xsim.bat ROOT OUT SCENE LATENCY` automatically selects capture mode when
 `OUT\SCENE\commands.hex` (or the singular `command.hex`) and `ddr.hex` exist.

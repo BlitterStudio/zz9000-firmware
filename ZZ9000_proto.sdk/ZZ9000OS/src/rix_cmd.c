@@ -235,6 +235,7 @@ int rix_cmd_texture_state(RixCmdWriter *writer, uint8_t tmu, const RixTextureSta
 uint32_t rix_texture_lod_word(const RixTextureLodState *state)
 {
     return ((uint32_t)(state->enable & 1U) << 31) |
+           ((uint32_t)(state->trilinear & 1U) << 30) |
            ((uint32_t)((uint8_t)state->exponent & 63U) << 16) |
            ((uint32_t)state->mantissa << 8) |
            ((uint32_t)(state->max_level & 15U) << 4) |

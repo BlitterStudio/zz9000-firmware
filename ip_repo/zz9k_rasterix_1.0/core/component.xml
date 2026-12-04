@@ -2026,6 +2026,10 @@
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/TextureTrilinearJoin.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/TriangleStreamF2XConverter.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
@@ -2428,6 +2432,10 @@
       </spirit:file>
       <spirit:file>
         <spirit:name>../../../rtl/rasterix/RasterIX/TextureSampler.v</spirit:name>
+        <spirit:fileType>verilogSource</spirit:fileType>
+      </spirit:file>
+      <spirit:file>
+        <spirit:name>../../../rtl/rasterix/RasterIX/TextureTrilinearJoin.v</spirit:name>
         <spirit:fileType>verilogSource</spirit:fileType>
       </spirit:file>
       <spirit:file>

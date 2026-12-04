@@ -19,7 +19,7 @@
 // It samples a texel from the texture memory, filters it and 
 // executes the texture environment.
 // Pipelined: yes
-// Depth: 15 cycles
+// Depth: 18 cycles, 20 for a fragment sampled from two mip levels
 module TextureMappingUnit
 #(
     parameter USER_WIDTH  = 1,
@@ -33,7 +33,11 @@ module TextureMappingUnit
     parameter TEXEL_WIDTH = 16,
 
     localparam ADDR_WIDTH = 17, // Based on the maximum texture size, of 256x256 (8 bit x 8 bit) + mipmap levels in PIXEL_WIDTH word addresses
-    localparam FIFO_DEPTH_LG = 5 // Maximum number of on the fly texels
+    localparam FIFO_DEPTH_LG = 5, // Maximum number of on the fly texels
+    // ZZ9000: what a trilinear sample carries with each texel request: the kind
+    // of token in bits 1:0 (0 single, 1 first level, 2 second level) and the
+    // weight of the second level in 1/256 in bits 9:2
+    localparam TOKEN_WIDTH = 10
 )
 (
     input  wire                         aclk,
@@ -97,6 +101,11 @@ module TextureMappingUnit
     wire                        step0_ready;
     wire                        step0_valid;
     wire [USER_WIDTH - 1 : 0]   step0_user;
+    wire [ 3 : 0]               step0_lodCalc;
+    wire [ 7 : 0]               step0_fraction;
+    wire                        step0_twoLevels;
+    wire                        step0_lodReady;
+    wire                        step0_lodAdvance;
 
     // ZZ9000: with the LOD register disabled the calculator selects levels as
     // before: no bias (2^0 * 128 / 128) and levels 0 to 15.
@@ -105,6 +114,9 @@ module TextureMappingUnit
     wire [3:0] lodMaxLevel = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_MAX_LEVEL_SIZE] : 4'd15;
     wire [7:0] lodBiasMantissa = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_MANTISSA_SIZE] : 8'd128;
     wire [5:0] lodBiasExponent = lodEnable ? confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_POS +: RENDER_CONFIG_TMU_TEXTURE_LOD_BIAS_EXPONENT_SIZE] : 6'd0;
+    // ZZ9000: bit 30 of the LOD register selects trilinear sampling, which
+    // needs the register enabled.
+    wire       lodTrilinear = lodEnable & confTextureLod[RENDER_CONFIG_TMU_TEXTURE_LOD_TRILINEAR_POS];
 
     generate 
         if (ENABLE_LOD_CALC)
@@ -120,6 +132,7 @@ module TextureMappingUnit
                 .confMaxLevel(lodMaxLevel),
                 .confBiasMantissa(lodBiasMantissa),
                 .confBiasExponent(lodBiasExponent),
+                .confTrilinear(lodTrilinear),
 
                 .s_valid(s_valid),
                 .s_ready(s_ready),
@@ -138,7 +151,7 @@ module TextureMappingUnit
                 .s_texelTxy(s_mipmapT),
 
                 .m_valid(step0_valid),
-                .m_ready(step0_ready),
+                .m_ready(step0_lodReady),
                 .m_user({
                     step0_primaryColor,
                     step0_previousColor,
@@ -146,12 +159,17 @@ module TextureMappingUnit
                     step0_textureT,
                     step0_user
                 }),
-                .m_lod(step0_lod)
+                .m_lod(step0_lodCalc),
+                .m_lodFraction(step0_fraction),
+                .m_lodTwoLevels(step0_twoLevels),
+                .s_lodAdvance(step0_lodAdvance)
             );
         end
         else
         begin
-            assign step0_lod = 0;
+            assign step0_lodCalc = 0;
+            assign step0_fraction = 0;
+            assign step0_twoLevels = 0;
             assign step0_primaryColor = s_primaryColor;
             assign step0_previousColor = s_previousColor;
             assign step0_textureS = s_textureS;
@@ -161,6 +179,38 @@ module TextureMappingUnit
             assign s_ready = step0_ready;
         end
     endgenerate
+
+    ////////////////////////////////////////////////////////////////////////////
+    // STEP 0b
+    // ZZ9000: trilinear fork.  A fragment the calculator marks as two-level
+    // goes into the sampler twice: first with level L, then with level L + 1.
+    // It is the same calculator output both times, so the fork holds the
+    // calculator (its m_ready) low during the first presentation and needs no
+    // data register; one flip-flop tells the presentations apart.  Each token
+    // carries its kind and the weight of the second level to the join behind
+    // the texture filter.
+    // Clocks: 0
+    ////////////////////////////////////////////////////////////////////////////
+    reg                         step0_second;
+    wire                        step0_first = step0_valid & step0_twoLevels & !step0_second;
+    wire [ 1 : 0]               step0_kind = !step0_twoLevels ? 2'b00 : (step0_second ? 2'b10 : 2'b01);
+    wire [TOKEN_WIDTH - 1 : 0]  step0_token = { step0_fraction, step0_kind };
+
+    assign step0_lodReady = step0_ready & !step0_first;
+    // The calculator steps its own level register to L + 1 when the sampler
+    // takes the first presentation, so the sampler sees a register output.
+    assign step0_lodAdvance = step0_first & step0_ready;
+    assign step0_lod = step0_lodCalc;
+
+    always @(posedge aclk)
+    if (!resetn)
+    begin
+        step0_second <= 1'b0;
+    end
+    else if (step0_valid & step0_twoLevels & step0_ready)
+    begin
+        step0_second <= !step0_second;
+    end
 
     ////////////////////////////////////////////////////////////////////////////
     // STEP 1
@@ -179,9 +229,10 @@ module TextureMappingUnit
     wire [ADDR_WIDTH - 1 : 0]   step1_addr10;
     wire [ADDR_WIDTH - 1 : 0]   step1_addr11;
     wire [ 3 : 0]               step1_border;
+    wire [TOKEN_WIDTH - 1 : 0]  step1_token;
 
     TextureSampler #(
-        .USER_WIDTH((2 * PIXEL_WIDTH) + USER_WIDTH)
+        .USER_WIDTH((2 * PIXEL_WIDTH) + USER_WIDTH + TOKEN_WIDTH)
     ) textureSampler (
         .aclk(aclk),
         .resetn(resetn),
@@ -201,7 +252,8 @@ module TextureMappingUnit
         .s_user({
             step0_primaryColor,
             step0_previousColor,
-            step0_user
+            step0_user,
+            step0_token
         }),
         .s_texelS(step0_textureS),
         .s_texelT(step0_textureT),
@@ -218,7 +270,8 @@ module TextureMappingUnit
         .m_user({
             step1_primaryColor,
             step1_previousColor,
-            step1_user
+            step1_user,
+            step1_token
         }),
         .m_texelSubCoordS(step1_subCoordS),
         .m_texelSubCoordT(step1_subCoordT)
@@ -230,7 +283,7 @@ module TextureMappingUnit
     // Clocks: 2
     ////////////////////////////////////////////////////////////////////////////
     localparam ADDRESS_STREAM_WIDTH = 4 * ADDR_WIDTH;
-    localparam CONTEXT_STREAM_WIDTH = (2 * PIXEL_WIDTH) + USER_WIDTH + 16 + 16 + 4;
+    localparam CONTEXT_STREAM_WIDTH = (2 * PIXEL_WIDTH) + USER_WIDTH + 16 + 16 + 4 + TOKEN_WIDTH;
     localparam TEXEL_STREAM_WIDTH = 4 * TEXEL_WIDTH;
 
     wire                                    step2_ready;
@@ -244,6 +297,7 @@ module TextureMappingUnit
     wire [TEXEL_WIDTH - 1 : 0]              step2_texel01;
     wire [TEXEL_WIDTH - 1 : 0]              step2_texel10;
     wire [TEXEL_WIDTH - 1 : 0]              step2_texel11;
+    wire [TOKEN_WIDTH - 1 : 0]              step2_token;
 
     wire [ 1 : 0]                           step2_broadcastValid;
     wire [ 1 : 0]                           step2_broadcastReady;
@@ -282,7 +336,8 @@ module TextureMappingUnit
             step1_user,
             step1_subCoordS,
             step1_subCoordT,
-            step1_border
+            step1_border,
+            step1_token
         }),
 
         .m_axis_tdata(step2_broadcastData),
@@ -356,6 +411,7 @@ module TextureMappingUnit
             step2_subCoordS,
             step2_subCoordT,
             step2_border,
+            step2_token,
             step2_texel11,
             step2_texel10,
             step2_texel01,
@@ -377,6 +433,7 @@ module TextureMappingUnit
     reg  [PIXEL_WIDTH - 1 : 0]              step3_primaryColor;
     reg  [PIXEL_WIDTH - 1 : 0]              step3_previousColor;
     reg  [USER_WIDTH - 1 : 0]               step3_user;
+    reg  [TOKEN_WIDTH - 1 : 0]              step3_token;
     reg  [15 : 0]                           step3_subCoordS;
     reg  [15 : 0]                           step3_subCoordT;
     reg  [TEXEL_WIDTH - 1 : 0]              step3_rawTexel00;
@@ -402,6 +459,7 @@ module TextureMappingUnit
         step3_primaryColor <= step2_primaryColor;
         step3_previousColor <= step2_previousColor;
         step3_user <= step2_user;
+        step3_token <= step2_token;
         step3_subCoordS <= step2_subCoordS;
         step3_subCoordT <= step2_subCoordT;
         step3_rawTexel00 <= step2_border[0] ? { TEXEL_WIDTH { 1'b0 } } : step2_texel00;
@@ -450,9 +508,17 @@ module TextureMappingUnit
 
     ////////////////////////////////////////////////////////////////////////////
     // STEP 4
-    // Filter Texture
-    // Clocks: 4
+    // Filter texture, then join the two samples of a trilinear fragment.  The
+    // colours and user data wait in a shift register beside the filter and the
+    // join (5 clocks), which is cheaper than registers of the fragment's width
+    // behind the join.  Both run on the clock enable of the texture
+    // environment, as the filter alone did.
+    // Clocks: 4 + 1
     ////////////////////////////////////////////////////////////////////////////
+    wire [PIXEL_WIDTH - 1 : 0]  stepF_texel;
+    wire                        stepF_ready;
+    wire                        stepF_valid;
+    wire [TOKEN_WIDTH - 1 : 0]  stepF_token;
     wire [PIXEL_WIDTH - 1 : 0]  step4_primaryColor;
     wire [PIXEL_WIDTH - 1 : 0]  step4_previousColor;
     wire [PIXEL_WIDTH - 1 : 0]  step4_texel;
@@ -461,7 +527,7 @@ module TextureMappingUnit
     wire [USER_WIDTH - 1 : 0]   step4_user;
 
     TextureFilter #(
-        .USER_WIDTH((2 * PIXEL_WIDTH) + USER_WIDTH),
+        .USER_WIDTH(TOKEN_WIDTH),
         .SUB_PIXEL_CALC_PRECISION(SUB_PIXEL_CALC_PRECISION)
     ) texFilter (
         .aclk(aclk),
@@ -471,11 +537,7 @@ module TextureMappingUnit
 
         .s_valid(step3_valid),
         .s_ready(step3_ready),
-        .s_user({
-            step3_primaryColor,
-            step3_previousColor,
-            step3_user
-        }),
+        .s_user(step3_token),
         .s_texel00(step3_texel00),
         .s_texel01(step3_texel01),
         .s_texel10(step3_texel10),
@@ -483,14 +545,43 @@ module TextureMappingUnit
         .s_texelSubCoordS(step3_subCoordS),
         .s_texelSubCoordT(step3_subCoordT),
 
+        .m_valid(stepF_valid),
+        .m_ready(stepF_ready),
+        .m_user(stepF_token),
+        .m_texel(stepF_texel)
+    );
+
+    TextureTrilinearJoin trilinearJoin (
+        .aclk(aclk),
+        .resetn(resetn),
+
+        .s_valid(stepF_valid),
+        .s_ready(stepF_ready),
+        .s_kind(stepF_token[0 +: 2]),
+        .s_fraction(stepF_token[2 +: 8]),
+        .s_texel(stepF_texel),
+
         .m_valid(step4_valid),
         .m_ready(step4_ready),
-        .m_user({
+        .m_texel(step4_texel)
+    );
+
+    ValueDelay #(
+        .VALUE_SIZE((2 * PIXEL_WIDTH) + USER_WIDTH),
+        .DELAY(5)
+    ) step4UserDelay (
+        .clk(aclk),
+        .ce(step4_ready),
+        .in({
+            step3_primaryColor,
+            step3_previousColor,
+            step3_user
+        }),
+        .out({
             step4_primaryColor,
             step4_previousColor,
             step4_user
-        }),
-        .m_texel(step4_texel)
+        })
     );
 
     ////////////////////////////////////////////////////////////////////////////
