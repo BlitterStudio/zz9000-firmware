@@ -283,6 +283,11 @@ static uint32_t mock_fifo_read(void *ctx, uint32_t offset)
     return ((struct mock_platform *)ctx)->fifo[offset / 4U];
 }
 
+/* A test that needs every submitted command, however many packets they fill,
+ * takes the payload words of each committed packet here instead of the
+ * bounded committed[] copy. */
+static void (*s_packet_hook)(const uint32_t *words, unsigned count);
+
 static void mock_fifo_write(void *ctx, uint32_t offset, uint32_t value)
 {
     struct mock_platform *p = (struct mock_platform *)ctx;
@@ -300,10 +305,14 @@ static void mock_fifo_write(void *ctx, uint32_t offset, uint32_t value)
         assert(p->packet[0] == (0x90000000U |
                                 ((p->packet_words - 2U) * sizeof(uint32_t))));
         assert(p->packet[1] == 0U);
-        assert(p->submissions < sizeof(p->committed_words) / sizeof(p->committed_words[0]));
-        p->committed_words[p->submissions] = p->packet_words;
-        memcpy(p->committed[p->submissions], p->packet,
-               p->packet_words * sizeof(p->packet[0]));
+        if (s_packet_hook != NULL) {
+            s_packet_hook(&p->packet[2], p->packet_words - 2U);
+        } else {
+            assert(p->submissions < sizeof(p->committed_words) / sizeof(p->committed_words[0]));
+            p->committed_words[p->submissions] = p->packet_words;
+            memcpy(p->committed[p->submissions], p->packet,
+                   p->packet_words * sizeof(p->packet[0]));
+        }
         mock_render_packet(p);
         ++p->submissions;
         p->packet_words = 0U;
@@ -526,11 +535,12 @@ static void test_state_mapper_fallback_rules(void)
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_REJECTED), "draw rejected") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_GL13_TEXTURE), "gl13 texturing") == 0);
 
-    /* 1i. GL 1.3 texturing state is CPU only, for every flag. */
+    /* 1i. GL 1.3 texturing state is CPU only, for every flag but the secondary
+     * colour, which RasterIX adds in a second pass (see 1j). */
     {
         const uint32_t flags[] = {
             ZZ9K_MGL_GL13_UNITS, ZZ9K_MGL_GL13_COMBINE, ZZ9K_MGL_GL13_CUBE,
-            ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_GL13_TEXGEN, ZZ9K_MGL_GL13_LOD_BIAS
+            ZZ9K_MGL_GL13_TEXGEN, ZZ9K_MGL_GL13_LOD_BIAS
         };
         size_t k;
 
@@ -540,6 +550,53 @@ static void test_state_mapper_fallback_rules(void)
             assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
         }
         state.gl13_flags = 0U;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    }
+
+    /* 1j. The secondary colour: a state RasterIX draws in two passes, and the
+     * states that stay on the CPU, each for the reason it has without it or
+     * for gl13 texturing. */
+    {
+        const struct {
+            uint32_t gl13, enabled;
+            uint32_t reason;
+        } cases[] = {
+            { ZZ9K_MGL_GL13_SECONDARY, 0U, ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
+              ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_CULL_FACE,
+              ZZ9K_MGL_FALLBACK_NONE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_BLEND, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_ALPHA_TEST, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_STENCIL_TEST, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, ZZ9K_MGL_FALLBACK_FOG },
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL,
+              ZZ9K_MGL_FALLBACK_POLYGON_OFFSET },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_UNITS, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_TEXGEN, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_LOD_BIAS, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            /* A combiner without a valid mapping stays on the CPU with or without the
+             * secondary colour. */
+            { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_COMBINE, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+        };
+        size_t k;
+
+        for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+            state.gl13_flags = cases[k].gl13;
+            state.enabled_flags = cases[k].enabled;
+            minigl_rix_backend_set_state(&backend, &state);
+            if (minigl_rix_backend_eval_fallback(&backend) != cases[k].reason) {
+                fprintf(stderr, "FAIL secondary case %u: reason %u, expected %u\n", (unsigned)k,
+                        (unsigned)minigl_rix_backend_eval_fallback(&backend),
+                        (unsigned)cases[k].reason);
+                assert(0);
+            }
+        }
+        state.gl13_flags = 0U;
+        state.enabled_flags = 0U;
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     }
@@ -3782,6 +3839,762 @@ static void test_rasterix_lod_alpha_loss_in_selected_level(void)
     printf("PASS: test_rasterix_lod_alpha_loss_in_selected_level\n");
 }
 
+/* ---- GL_SEPARATE_SPECULAR_COLOR on RasterIX ----
+ *
+ * A lit draw with the separate specular colour is drawn in two passes: the
+ * draw with its primary colour and texture environment, then the same
+ * triangles with the secondary colour as the vertex colour, no texture,
+ * ONE, ONE blending and the depth rule of the draw.  The tests read every
+ * command the draw sent: register states and the colour planes of each
+ * triangle descriptor. */
+
+#define SEC_STREAM_WORDS (1U << 17)
+#define SEC_MAX_TRIANGLES 2048U
+
+struct sec_tri {
+    uint32_t feature, fragment, texture, texenv;
+    float color[4];
+    float gradient[8]; /* x then y gradients of the four colour planes */
+};
+
+static uint32_t s_sec_stream[SEC_STREAM_WORDS];
+static unsigned s_sec_stream_words;
+static struct sec_tri s_sec_tri[SEC_MAX_TRIANGLES];
+static unsigned s_sec_tri_count;
+
+static void sec_hook(const uint32_t *words, unsigned count)
+{
+    assert(s_sec_stream_words + count <= SEC_STREAM_WORDS);
+    memcpy(&s_sec_stream[s_sec_stream_words], words, count * sizeof(*words));
+    s_sec_stream_words += count;
+}
+
+static float sec_float(uint32_t bits)
+{
+    float value;
+
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static uint32_t sec_bits(float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* Each triangle with the register state in force when it was sent. */
+static void sec_decode(void)
+{
+    uint32_t reg[32];
+    unsigned i = 0U;
+
+    memset(reg, 0, sizeof(reg));
+    s_sec_tri_count = 0U;
+    while (i < s_sec_stream_words) {
+        uint32_t command = s_sec_stream[i];
+        uint32_t op = command & 0xf0000000U;
+
+        if (op == RIX_OP_RENDER_CONFIG) {
+            assert(i + 1U < s_sec_stream_words);
+            if ((command & 0xffU) < 32U)
+                reg[command & 0xffU] = s_sec_stream[i + 1U];
+            i += 2U;
+        } else if (op == RIX_OP_TRIANGLE_STREAM) {
+            unsigned words = (command & 0x3ffU) / 4U;
+            const uint32_t *descriptor = &s_sec_stream[i + 1U];
+            struct sec_tri *t;
+            unsigned k;
+
+            assert(words == RIX_TRIANGLE_WORDS && i + words < s_sec_stream_words);
+            assert(s_sec_tri_count < SEC_MAX_TRIANGLES);
+            t = &s_sec_tri[s_sec_tri_count++];
+            t->feature = reg[RIX_REG_FEATURE_ENABLE];
+            t->fragment = reg[RIX_REG_FRAGMENT_PIPELINE];
+            t->texture = reg[RIX_REG_TMU0_TEXTURE];
+            t->texenv = reg[RIX_REG_TMU0_TEX_ENV];
+            for (k = 0U; k < 4U; ++k) {
+                t->color[k] = sec_float(descriptor[RIX_WORD_COLOR + k]);
+                t->gradient[k] = sec_float(descriptor[RIX_WORD_COLOR_X + k]);
+                t->gradient[4U + k] = sec_float(descriptor[RIX_WORD_COLOR_Y + k]);
+            }
+            i += 1U + words;
+        } else if (op == RIX_OP_TEXTURE_STREAM) {
+            i += 1U + (command & 0x7ffffU);
+        } else {
+            ++i; /* a framebuffer command or parser padding */
+        }
+    }
+}
+
+static void sec_state(mw_ctx *c, uint32_t key, const uint32_t *words, unsigned count)
+{
+    uint8_t payload[8 + 26 * 4];
+    unsigned i;
+
+    mw_put_be32(payload, key);
+    mw_put_be32(payload + 4, count);
+    for (i = 0U; i < count; ++i)
+        mw_put_be32(payload + 8U + i * 4U, words[i]);
+    assert(submit_single_command(c, MW_STATE, payload, 8U + count * 4U) == MW_STATUS_OK);
+}
+
+/* One directional light along +z with white ambient 0, diffuse and specular.
+ * A normal of (0, 0, 1) lights the front material fully; (0, 0, -1) lights
+ * the back material of a two-sided model.  The shininess is zero so the
+ * specular term is the light times the material specular wherever the
+ * diffuse term is positive.
+ *   front: diffuse (.5, .25, .125) -> 128, 64, 32   specular (.25, .5, .75) -> 64, 128, 191
+ *   back:  diffuse (.125, .25, .5) -> 32, 64, 128   specular (.75, .5, .25) -> 191, 128, 64 */
+static void sec_lighting(mw_ctx *c, int separate, int two_side)
+{
+    static const float material[2][2][3] = {
+        { { 0.5f, 0.25f, 0.125f }, { 0.25f, 0.5f, 0.75f } },
+        { { 0.125f, 0.25f, 0.5f }, { 0.75f, 0.5f, 0.25f } }
+    };
+    uint32_t w[26];
+    unsigned face, k;
+
+    w[0] = 1U;
+    sec_state(c, MW_LIGHTING, w, 1U);
+    memset(w, 0, sizeof(w));
+    w[1] = 1U;
+    w[5] = sec_bits(1.0f);
+    for (k = 6U; k < 14U; ++k)
+        w[k] = sec_bits(1.0f);
+    w[16] = sec_bits(1.0f);
+    w[20] = sec_bits(-1.0f);
+    w[22] = sec_bits(180.0f);
+    w[23] = sec_bits(1.0f);
+    sec_state(c, MW_LIGHT, w, 26U);
+    for (face = 0U; face < 2U; ++face) {
+        memset(w, 0, sizeof(w));
+        w[0] = face;
+        w[4] = sec_bits(1.0f);
+        for (k = 0U; k < 3U; ++k) {
+            w[5U + k] = sec_bits(material[face][0][k]);
+            w[9U + k] = sec_bits(material[face][1][k]);
+        }
+        w[8] = sec_bits(1.0f);
+        w[12] = sec_bits(1.0f);
+        w[16] = sec_bits(1.0f);
+        sec_state(c, MW_MATERIAL, w, 18U);
+    }
+    memset(w, 0, sizeof(w));
+    w[3] = sec_bits(1.0f);
+    w[5] = (uint32_t)two_side;
+    sec_state(c, MW_LIGHT_MODEL, w, 6U);
+    w[0] = separate ? MW_GL_SEPARATE_SPECULAR_COLOR : MW_GL_SINGLE_COLOR;
+    sec_state(c, MW_LIGHT_MODEL_COLOR_CONTROL, w, 1U);
+}
+
+struct sec_vertex {
+    float x, y, nx, ny, nz;
+};
+
+/* GL_TRIANGLES; texture coordinates follow the position. */
+static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+{
+    static uint8_t packet[24 + 8 + 12 * 76];
+    uint32_t payload = 8U + count * 76U;
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    assert(count <= 12U);
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 24U + payload);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, count);
+    for (i = 0U; i < count; ++i, q += 76) {
+        mw_put_bef(q, v[i].x);
+        mw_put_bef(q + 4, v[i].y);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+        mw_put_bef(q + 32, v[i].x * 0.5f + 0.5f);
+        mw_put_bef(q + 36, v[i].y * 0.5f + 0.5f);
+        mw_put_bef(q + 44, 1.0f);
+        mw_put_bef(q + 48, v[i].x * 0.5f + 0.5f);
+        mw_put_bef(q + 52, v[i].y * 0.5f + 0.5f);
+        mw_put_bef(q + 60, 1.0f);
+        mw_put_bef(q + 64, v[i].nx);
+        mw_put_bef(q + 68, v[i].ny);
+        mw_put_bef(q + 72, v[i].nz);
+    }
+    assert(mw_host_submit(c, packet, 24U + payload) == MW_STATUS_OK);
+}
+
+/* Two front-facing triangles with the front-lit normal. */
+static const struct sec_vertex s_sec_quad[6] = {
+    { -0.8f, -0.8f, 0.0f, 0.0f, 1.0f }, { 0.8f, -0.8f, 0.0f, 0.0f, 1.0f },
+    { 0.8f, 0.8f, 0.0f, 0.0f, 1.0f },
+    { -0.8f, -0.8f, 0.0f, 0.0f, 1.0f }, { 0.8f, 0.8f, 0.0f, 0.0f, 1.0f },
+    { -0.8f, 0.8f, 0.0f, 0.0f, 1.0f }
+};
+
+struct sec_result {
+    unsigned hardware, software;
+    uint32_t reason;
+};
+
+static void sec_capture_begin(void)
+{
+    minigl_raster_reset_frame_counters();
+    s_sec_stream_words = 0U;
+    s_packet_hook = sec_hook;
+}
+
+static struct sec_result sec_capture_end(mw_ctx *c)
+{
+    struct sec_result result;
+
+    (void)minigl_raster_finish();
+    s_packet_hook = NULL;
+    result.hardware = minigl_raster_draws_hardware();
+    result.software = minigl_raster_draws_software();
+    result.reason = minigl_raster_first_fallback_reason();
+    sec_decode();
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    return result;
+}
+
+static struct sec_result sec_run(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+{
+    sec_capture_begin();
+    sec_draw(c, v, count);
+    return sec_capture_end(c);
+}
+
+static int sec_is_pass_b(const struct sec_tri *t)
+{
+    return (t->feature & RIX_FEATURE_BLEND) != 0U &&
+           ((t->fragment >> 19) & 15U) == RIX_BLEND_ONE &&
+           ((t->fragment >> 23) & 15U) == RIX_BLEND_ONE;
+}
+
+static unsigned sec_depth_func(const struct sec_tri *t)
+{
+    return t->fragment & 7U;
+}
+
+static unsigned sec_depth_mask(const struct sec_tri *t)
+{
+    return (t->fragment >> 14) & 1U;
+}
+
+static unsigned sec_color_mask(const struct sec_tri *t)
+{
+    return (t->fragment >> 15) & 15U;
+}
+
+static void sec_expect_color(const struct sec_tri *t, int r, int g, int b, const char *what)
+{
+    const int want[3] = { r, g, b };
+    unsigned k;
+
+    for (k = 0U; k < 3U; ++k) {
+        int got = (int)lroundf(t->color[k] * 255.0f);
+
+        if (abs(got - want[k]) > 1) {
+            fprintf(stderr, "FAIL %s: channel %u is %d, expected %d\n", what, k, got, want[k]);
+            assert(0);
+        }
+    }
+}
+
+static int sec_gradient_is_zero(const struct sec_tri *t)
+{
+    unsigned k;
+
+    for (k = 0U; k < 8U; ++k)
+        if (t->gradient[k] != 0.0f)
+            return 0;
+    return 1;
+}
+
+/* The white 8x8 texture an untextured pass samples. */
+static uint32_t sec_white_texture_word(void)
+{
+    return 3U | (3U << 4) | WRAP_CLAMP_S | WRAP_CLAMP_T | ((uint32_t)RIX_TEXTURE_RGB565 << 12);
+}
+
+/* Every pass B triangle after `a`: no texture, ONE, ONE, no depth write, the
+ * colour mask of pass A and the depth rule of the draw. */
+static void sec_expect_pass_b(const struct sec_tri *a, const struct sec_tri *b, const char *what)
+{
+    int a_depth = (a->feature & RIX_FEATURE_DEPTH) != 0U;
+    int a_writes = a_depth && sec_depth_mask(a);
+
+    if ((b->feature & (RIX_FEATURE_ALPHA | RIX_FEATURE_STENCIL)) != 0U ||
+        (b->feature & RIX_FEATURE_TMU0) == 0U ||
+        b->texture != sec_white_texture_word() ||
+        sec_depth_mask(b) != 0U || sec_color_mask(b) != sec_color_mask(a) ||
+        ((b->feature & RIX_FEATURE_DEPTH) != 0U) != a_depth ||
+        (a_depth && sec_depth_func(b) != (a_writes ? (unsigned)RIX_FUNC_EQUAL :
+                                                     sec_depth_func(a)))) {
+        fprintf(stderr, "FAIL %s: pass B feature=%03x fragment=%08x texture=%08x\n", what,
+                (unsigned)b->feature, (unsigned)b->fragment, (unsigned)b->texture);
+        assert(0);
+    }
+}
+
+static void sec_expect_order(const char *what, const char *order)
+{
+    unsigned i;
+
+    if (s_sec_tri_count != strlen(order)) {
+        fprintf(stderr, "FAIL %s: %u triangles, expected %u\n", what, s_sec_tri_count,
+                (unsigned)strlen(order));
+        assert(0);
+    }
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i]) != (order[i] == 'B')) {
+            fprintf(stderr, "FAIL %s: triangle %u is pass %c, expected %c\n", what, i,
+                    order[i] == 'B' ? 'A' : 'B', order[i]);
+            assert(0);
+        }
+    }
+}
+
+static void sec_expect_hardware(const struct sec_result *r, unsigned draws, const char *what)
+{
+    if (r->hardware != draws || r->software != 0U) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u\n", what, r->hardware, r->software,
+                (unsigned)r->reason);
+        assert(0);
+    }
+}
+
+static void sec_depth_setup(mw_ctx *c, int depth_test, uint32_t func, int mask)
+{
+    wrap_state(c, MW_DEPTH_TEST, (uint32_t)depth_test);
+    wrap_state(c, MW_DEPTH_FUNC, func);
+    wrap_state(c, MW_DEPTH_MASK, (uint32_t)mask);
+}
+
+/* Pass order and pass B state for every depth rule: a draw that writes depth
+ * with LESS or LEQUAL runs every pass A triangle and then every pass B
+ * triangle (EQUAL, no writes); any other draw alternates A and B, and keeps
+ * its own function when it writes no depth. */
+static void test_rasterix_secondary_two_passes(void)
+{
+    static const struct {
+        const char *name;
+        int depth_test;
+        uint32_t func;
+        int mask;
+        const char *order;
+    } cases[] = {
+        { "less with writes", 1, 0x0201U, 1, "AABB" },
+        { "lequal with writes", 1, 0x0203U, 1, "AABB" },
+        { "greater with writes", 1, 0x0204U, 1, "ABAB" },
+        { "less without writes", 1, 0x0201U, 0, "ABAB" },
+        { "always without writes", 1, 0x0207U, 0, "ABAB" },
+        { "no depth test", 0, 0x0201U, 1, "ABAB" },
+    };
+    unsigned index;
+
+    for (index = 0U; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+        const struct sec_tri *a, *b;
+        unsigned i;
+
+        sec_lighting(c, 1, 0);
+        sec_depth_setup(c, cases[index].depth_test, cases[index].func, cases[index].mask);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, cases[index].name);
+        sec_expect_order(cases[index].name, cases[index].order);
+        a = &s_sec_tri[0];
+        b = &s_sec_tri[strchr(cases[index].order, 'B') - cases[index].order];
+        for (i = 0U; i < s_sec_tri_count; ++i) {
+            const struct sec_tri *t = &s_sec_tri[i];
+
+            if (sec_is_pass_b(t)) {
+                sec_expect_pass_b(a, t, cases[index].name);
+                sec_expect_color(t, 64, 128, 191, cases[index].name);
+                assert(t->color[3] == 0.0f);
+            } else {
+                assert(t->feature == a->feature && t->fragment == a->fragment);
+                assert((t->feature & RIX_FEATURE_BLEND) == 0U);
+                sec_expect_color(t, 128, 64, 32, cases[index].name);
+            }
+        }
+        if (cases[index].depth_test && cases[index].mask) {
+            assert(sec_depth_mask(a) == 1U);
+            assert(sec_depth_func(b) == RIX_FUNC_EQUAL);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_secondary_two_passes\n");
+}
+
+/* Without the separate colour the specular term is part of the primary colour
+ * and the draw is one pass. */
+static void test_rasterix_secondary_single_colour_is_one_pass(void)
+{
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    unsigned i;
+
+    sec_lighting(c, 0, 0);
+    r = sec_run(c, s_sec_quad, 6U);
+    sec_expect_hardware(&r, 1U, "single colour");
+    sec_expect_order("single colour", "AA");
+    for (i = 0U; i < 2U; ++i)
+        sec_expect_color(&s_sec_tri[i], 191, 191, 223, "single colour");
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_single_colour_is_one_pass\n");
+}
+
+/* The first pass keeps its texture and environment; the second has the white
+ * texture and the primary-colour environment.  GL_COMBINE composes: its
+ * register is the first pass's, as without the secondary colour. */
+static void test_rasterix_secondary_textured_and_combine(void)
+{
+    RixTexEnvState plain;
+    uint32_t combine_alone = 0U;
+    unsigned variant;
+
+    memset(&plain, 0, sizeof(plain));
+    plain.combine_rgb = plain.combine_alpha = RIX_TEX_REPLACE;
+    plain.src_rgb[0] = plain.src_alpha[0] = RIX_TEXSRC_PRIMARY_COLOR;
+    plain.operand_rgb[0] = RIX_TEXOP_SRC_COLOR;
+    plain.operand_alpha[0] = RIX_TEXAOP_SRC_ALPHA;
+    for (variant = 0U; variant < 4U; ++variant) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+        const int combine = variant >= 2U;
+        const int separate = (variant & 1U) != 0U;
+        const struct sec_tri *a, *b;
+
+        wrap_upload(c, 1, 0x1908, 255U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, combine ? MW_GL_COMBINE : MW_GL_MODULATE);
+        if (combine)
+            wrap_combine_texture(c);
+        sec_lighting(c, separate, 0);
+        sec_depth_setup(c, 1, 0x0201U, 1);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, "textured");
+        a = &s_sec_tri[0];
+        if (!separate) {
+            sec_expect_order("textured, single colour", "AA");
+            assert(a->texture != sec_white_texture_word());
+            if (combine)
+                combine_alone = a->texenv;
+            wrap_close(c);
+            continue;
+        }
+        sec_expect_order("textured", "AABB");
+        b = &s_sec_tri[2];
+        assert(sec_is_pass_b(b) && a->texture != sec_white_texture_word());
+        sec_expect_pass_b(a, b, "textured");
+        assert(b->texenv == rix_tex_env_word(&plain));
+        assert(a->texenv != b->texenv);
+        if (combine)
+            assert(a->texenv == combine_alone);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_secondary_textured_and_combine\n");
+}
+
+/* Two-sided lighting: each pass B triangle carries the secondary colour of
+ * the face it draws.  A back face with a normal along -z is lit by the back
+ * material; a model that is not two-sided lights it with the front material,
+ * where this normal gives no diffuse and so no specular term. */
+static void test_rasterix_secondary_back_face(void)
+{
+    static const struct sec_vertex mixed[6] = {
+        /* front: counter-clockwise, normal +z */
+        { -0.8f, -0.8f, 0.0f, 0.0f, 1.0f }, { 0.0f, -0.8f, 0.0f, 0.0f, 1.0f },
+        { -0.4f, 0.8f, 0.0f, 0.0f, 1.0f },
+        /* back: clockwise, normal -z */
+        { 0.1f, -0.8f, 0.0f, 0.0f, -1.0f }, { 0.5f, 0.8f, 0.0f, 0.0f, -1.0f },
+        { 0.9f, -0.8f, 0.0f, 0.0f, -1.0f }
+    };
+    unsigned two_side;
+
+    for (two_side = 0U; two_side < 2U; ++two_side) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        sec_lighting(c, 1, (int)two_side);
+        sec_depth_setup(c, 0, 0x0201U, 1);
+        r = sec_run(c, mixed, 6U);
+        sec_expect_hardware(&r, 1U, "back face");
+        sec_expect_order("back face", "ABAB");
+        sec_expect_color(&s_sec_tri[0], 128, 64, 32, "front primary");
+        sec_expect_color(&s_sec_tri[1], 64, 128, 191, "front secondary");
+        if (two_side) {
+            sec_expect_color(&s_sec_tri[2], 32, 64, 128, "back primary");
+            sec_expect_color(&s_sec_tri[3], 191, 128, 64, "back secondary");
+        } else {
+            sec_expect_color(&s_sec_tri[2], 0, 0, 0, "back primary without two-sided lighting");
+            sec_expect_color(&s_sec_tri[3], 0, 0, 0, "back secondary without two-sided lighting");
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_secondary_back_face\n");
+}
+
+/* Smooth shading interpolates the secondary colour; flat shading takes both
+ * colours from the provoking (last) vertex of the triangle, whose normal
+ * lights it while the other two are dark. */
+static void test_rasterix_secondary_shade_model(void)
+{
+    static const struct sec_vertex bright_last[3] = {
+        { -0.8f, -0.8f, 0.0f, 0.0f, -1.0f }, { 0.8f, -0.8f, 0.0f, 0.0f, -1.0f },
+        { 0.0f, 0.8f, 0.0f, 0.0f, 1.0f }
+    };
+    unsigned flat;
+
+    for (flat = 0U; flat < 2U; ++flat) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        sec_lighting(c, 1, 0);
+        sec_depth_setup(c, 0, 0x0201U, 1);
+        wrap_state(c, MW_SHADE_MODEL, flat ? 0x1d00U : 0x1d01U);
+        r = sec_run(c, bright_last, 3U);
+        sec_expect_hardware(&r, 1U, "shade model");
+        sec_expect_order("shade model", "AB");
+        if (flat) {
+            sec_expect_color(&s_sec_tri[0], 128, 64, 32, "flat primary");
+            sec_expect_color(&s_sec_tri[1], 64, 128, 191, "flat secondary");
+            assert(sec_gradient_is_zero(&s_sec_tri[0]) && sec_gradient_is_zero(&s_sec_tri[1]));
+        } else {
+            assert(!sec_gradient_is_zero(&s_sec_tri[0]));
+            assert(!sec_gradient_is_zero(&s_sec_tri[1]));
+            /* The dark vertices carry no specular term, the bright one all
+             * of it: the blue plane rises towards the last vertex. */
+            assert(s_sec_tri[1].gradient[2] != 0.0f || s_sec_tri[1].gradient[6] != 0.0f);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_secondary_shade_model\n");
+}
+
+/* A triangle clipped by the viewport goes through the polygon clipper; the
+ * secondary colour of the clipped vertices is interpolated like the primary. */
+static void test_rasterix_secondary_clipped_triangle(void)
+{
+    static const struct sec_vertex big[3] = {
+        { -1.6f, -1.6f, 0.0f, 0.0f, 1.0f }, { 1.6f, -1.6f, 0.0f, 0.0f, 1.0f },
+        { 0.0f, 1.9f, 0.0f, 0.0f, 1.0f }
+    };
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    unsigned i;
+    unsigned passes_b = 0U;
+
+    sec_lighting(c, 1, 0);
+    sec_depth_setup(c, 0, 0x0201U, 1);
+    r = sec_run(c, big, 3U);
+    sec_expect_hardware(&r, 1U, "clipped");
+    assert(s_sec_tri_count >= 4U && (s_sec_tri_count % 2U) == 0U);
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i])) {
+            ++passes_b;
+            sec_expect_color(&s_sec_tri[i], 64, 128, 191, "clipped secondary");
+        } else {
+            sec_expect_color(&s_sec_tri[i], 128, 64, 32, "clipped primary");
+        }
+    }
+    assert(passes_b * 2U == s_sec_tri_count);
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_clipped_triangle\n");
+}
+
+/* A point carries its own secondary colour in a second pass. */
+static void test_rasterix_secondary_point(void)
+{
+    uint8_t packet[24 + 8 + 76];
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    sec_lighting(c, 1, 0);
+    sec_depth_setup(c, 0, 0x0201U, 1);
+    wrap_state(c, MW_POINT_SIZE, sec_bits(3.0f));
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 76U);
+    mw_put_be32(packet + 24, 0U);
+    mw_put_be32(packet + 28, 1U);
+    mw_put_bef(q + 12, 1.0f);
+    mw_put_bef(q + 44, 1.0f);
+    mw_put_bef(q + 60, 1.0f);
+    mw_put_bef(q + 72, 1.0f);
+    sec_capture_begin();
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+    r = sec_capture_end(c);
+    sec_expect_hardware(&r, 1U, "point");
+    assert(s_sec_tri_count >= 2U && (s_sec_tri_count % 2U) == 0U);
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i]))
+            sec_expect_color(&s_sec_tri[i], 64, 128, 191, "point secondary");
+        else
+            sec_expect_color(&s_sec_tri[i], 128, 64, 32, "point primary");
+    }
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_point\n");
+}
+
+/* Every condition that keeps a secondary-colour draw on the CPU, and the
+ * reason it records. */
+static void test_rasterix_secondary_cpu_cases(void)
+{
+    enum { BLEND, ALPHA_TEST, TWO_UNITS, THIRD_UNIT, FOG, POLYGON_OFFSET, COMBINE_UNUSABLE, CASES };
+    static const char *const names[CASES] = {
+        "blend", "alpha test", "two texture units", "third texture unit", "fog",
+        "polygon offset", "combine without a mapping"
+    };
+    static const uint32_t reasons[CASES] = {
+        ZZ9K_MGL_FALLBACK_GL13_TEXTURE, ZZ9K_MGL_FALLBACK_GL13_TEXTURE,
+        ZZ9K_MGL_FALLBACK_GL13_TEXTURE, ZZ9K_MGL_FALLBACK_GL13_TEXTURE,
+        ZZ9K_MGL_FALLBACK_FOG, ZZ9K_MGL_FALLBACK_POLYGON_OFFSET,
+        ZZ9K_MGL_FALLBACK_GL13_TEXTURE
+    };
+    unsigned index;
+
+    for (index = 0U; index < CASES; ++index) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+        uint32_t w[2];
+
+        wrap_upload(c, 1, 0x1908, 255U, 0);
+        wrap_upload(c, 2, 0x1908, 255U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        sec_lighting(c, 1, 0);
+        sec_depth_setup(c, 1, 0x0201U, 1);
+        switch (index) {
+        case BLEND:
+            wrap_state(c, MW_BLEND, 1U);
+            break;
+        case ALPHA_TEST:
+            wrap_alpha_test(c);
+            break;
+        case TWO_UNITS:
+            wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+            wrap_stage(c, 1, 2, 1, MW_GL_MODULATE);
+            break;
+        case THIRD_UNIT:
+            wrap_stage(c, 2, 1, 1, MW_GL_MODULATE);
+            break;
+        case FOG:
+            wrap_state(c, MW_FOG, 1U);
+            break;
+        case POLYGON_OFFSET:
+            w[0] = sec_bits(1.0f);
+            w[1] = sec_bits(1.0f);
+            sec_state(c, MW_POLYGON_OFFSET, w, 2U);
+            wrap_state(c, MW_OFFSET_FILL, 1U);
+            break;
+        default:
+            /* A combiner that reads another unit has no RasterIX mapping. */
+            wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+            {
+                const uint32_t values[17] = {
+                    0, MW_GL_REPLACE, MW_GL_REPLACE,
+                    MW_GL_TEXTURE0 + 1U, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+                    MW_GL_TEXTURE0 + 1U, MW_GL_PREVIOUS, MW_GL_PREVIOUS,
+                    MW_GL_SRC_COLOR, MW_GL_SRC_COLOR, MW_GL_SRC_COLOR,
+                    MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA, MW_GL_SRC_ALPHA,
+                    0x3f800000U, 0x3f800000U
+                };
+
+                wire_combine(c, values);
+            }
+            break;
+        }
+        r = sec_run(c, s_sec_quad, 6U);
+        if (r.hardware != 0U || r.software != 1U || r.reason != reasons[index] ||
+            s_sec_tri_count != 0U) {
+            fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u triangles=%u\n", names[index],
+                    r.hardware, r.software, (unsigned)r.reason, s_sec_tri_count);
+            assert(0);
+        }
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_secondary_cpu_cases\n");
+}
+
+/* A frame of many draws of every kind (batched, alternating, textured, and
+ * plain draws that follow a two-pass one) must fit the command buffer
+ * accounting: no draw is refused, and every secondary-colour draw sends the
+ * same number of triangles in each pass. */
+static void test_rasterix_secondary_command_budget(void)
+{
+    enum { KINDS = 5U, DRAWS = 140U };
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    unsigned draw, i, pass_a = 0U, pass_b = 0U, secondary_draws = 0U;
+
+    wrap_upload(c, 1, 0x1908, 255U, 0);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    sec_lighting(c, 1, 0);
+    sec_capture_begin();
+    for (draw = 0U; draw < DRAWS; ++draw) {
+        switch (draw % KINDS) {
+        case 0U: /* batched */
+            wrap_stage(c, 0, 1, 0, MW_GL_MODULATE);
+            sec_depth_setup(c, 1, 0x0201U, 1);
+            ++secondary_draws;
+            break;
+        case 1U: /* alternating, no depth test */
+            sec_depth_setup(c, 0, 0x0201U, 1);
+            ++secondary_draws;
+            break;
+        case 2U: /* textured, alternating */
+            wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+            sec_depth_setup(c, 1, 0x0204U, 1);
+            ++secondary_draws;
+            break;
+        case 3U: /* the same state without the secondary colour */
+            sec_lighting(c, 0, 0);
+            break;
+        default: /* an unlit draw after it */
+            wrap_state(c, MW_LIGHTING, 0U);
+            break;
+        }
+        sec_draw(c, s_sec_quad, 6U);
+        if (draw % KINDS == 3U)
+            sec_lighting(c, 1, 0);
+        else if (draw % KINDS == 4U)
+            wrap_state(c, MW_LIGHTING, 1U);
+    }
+    r = sec_capture_end(c);
+    sec_expect_hardware(&r, DRAWS, "command budget");
+    /* Recorded commands overran one command buffer's budget. */
+    assert(s_sec_stream_words > MINIGL_RIX_COMMAND_WORD_BUDGET);
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i]))
+            ++pass_b;
+        else
+            ++pass_a;
+    }
+    assert(pass_b == secondary_draws * 2U);
+    assert(pass_a == DRAWS * 2U);
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_command_budget\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -3836,6 +4649,15 @@ int main(void)
     test_rasterix_lod_level_redefinition();
     test_rasterix_wrap_incomplete_chain();
     test_rasterix_lod_alpha_loss_in_selected_level();
+    test_rasterix_secondary_two_passes();
+    test_rasterix_secondary_single_colour_is_one_pass();
+    test_rasterix_secondary_textured_and_combine();
+    test_rasterix_secondary_back_face();
+    test_rasterix_secondary_shade_model();
+    test_rasterix_secondary_clipped_triangle();
+    test_rasterix_secondary_point();
+    test_rasterix_secondary_cpu_cases();
+    test_rasterix_secondary_command_budget();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

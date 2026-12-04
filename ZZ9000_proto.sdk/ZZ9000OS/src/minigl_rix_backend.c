@@ -257,6 +257,14 @@ void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state, const mw_st
     state->rix_combine_word = RIX_COMBINE_VALID | rix_tex_env_word(&env);
 }
 
+/* The GL 1.3 bits a pass of the draw has to honour in its texture
+ * environment.  The secondary colour is not one: it is added by a second pass
+ * with the texture off (see backend_emit_state). */
+static uint32_t backend_gl13_texture_flags(const ZZ9KMiniGLPacketSetState *state)
+{
+    return state->gl13_flags & ~ZZ9K_MGL_GL13_SECONDARY;
+}
+
 static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
                               RixFragmentState *fragment,
                               RixTexEnvState *environment,
@@ -268,8 +276,8 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     /* RasterIX always stores depth as Z16.  MiniGL's 24/32-bit requests
      * are accepted with that documented precision on this backend. */
     if (state == NULL || fragment == NULL || environment == NULL || features == NULL ||
-        (state->gl13_flags != 0U &&
-         (state->gl13_flags != ZZ9K_MGL_GL13_COMBINE ||
+        (backend_gl13_texture_flags(state) != 0U &&
+         (backend_gl13_texture_flags(state) != ZZ9K_MGL_GL13_COMBINE ||
           (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)) ||
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
@@ -649,7 +657,19 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     uint8_t loss;
     int one_texel;
 
-    if (state->gl13_flags != ZZ9K_MGL_GL13_COMBINE ||
+    /* The second pass adds the secondary colour with ONE, ONE and the
+     * unchanged depth test.  A blend, an alpha test or a stencil test would
+     * have to see the colour sum, and the lightmap pass already uses the
+     * second pass of two texture units.  Fog, polygon offset and the other
+     * GL 1.3 bits are refused by their own checks. */
+    if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
+        (state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
+                                 ZZ9K_MGL_STATE_STENCIL_TEST |
+                                 ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U)
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
+    if (backend_gl13_texture_flags(state) == 0U)
+        return ZZ9K_MGL_FALLBACK_NONE;
+    if (backend_gl13_texture_flags(state) != ZZ9K_MGL_GL13_COMBINE ||
         (state->rix_combine_word & RIX_COMBINE_VALID) == 0U)
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture);
@@ -1834,7 +1854,24 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
      * rest is written before it is used. */
     pages[0] = 0U;
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
-    if (pass != 0U) {
+    if (pass != 0U && op->secondary) {
+        /* The secondary colour added to the first pass: the same triangles
+         * with it as the vertex colour, no texture, ONE, ONE (the blender
+         * saturates), the colour mask of the draw and no depth write.  A draw
+         * that writes depth meets its own depth with EQUAL.  One that does
+         * not write it repeats its depth function, which the first pass left
+         * unchanged, and a draw without a depth test stays without. */
+        if ((state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U &&
+            (state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) != 0U)
+            state.depth_func = ZZ9K_MGL_WIRE_EQUAL;
+        state.enabled_flags |= ZZ9K_MGL_STATE_BLEND;
+        state.enabled_flags &= ~(ZZ9K_MGL_STATE_DEPTH_WRITE | ZZ9K_MGL_STATE_ALPHA_TEST |
+                                 ZZ9K_MGL_STATE_TEXTURE_2D_0);
+        state.blend_src = state.blend_dst = ZZ9K_MGL_WIRE_ONE;
+        state.blend_src_alpha = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE;
+        state.gl13_flags = 0U;
+        state.tex_env_mode[0] = GL_REPLACE;
+    } else if (pass != 0U) {
         state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 |
                                ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_BLEND;
         state.enabled_flags &= ~(ZZ9K_MGL_STATE_DEPTH_WRITE |
@@ -2758,11 +2795,16 @@ static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
 
     if (slot < MINIGL_RIX_MAX_TEXTURES)
         words += backend->textures[slot].page_count;
+    else if (op->secondary && pass != 0U)
+        words += 1U; /* the white page of the untextured secondary pass */
     return words;
 }
+/* The texture environment words can be left out of a state that follows one
+ * with the same environment.  The secondary pass has no texture, so its
+ * environment is not the first pass's. */
 static int backend_two_pass_texenv_same(const MiniGLRixRecordedOp *op)
 {
-    return op->state.tex_env_mode[0] == GL_REPLACE &&
+    return !op->secondary && op->state.tex_env_mode[0] == GL_REPLACE &&
            op->state.tex_env_color[0] == op->state.tex_env_color[1];
 }
 
@@ -2791,16 +2833,17 @@ static int backend_two_pass_batchable(const ZZ9KMiniGLPacketSetState *state)
             state->depth_func == ZZ9K_MGL_WIRE_LEQUAL);
 }
 
+/* `texture1` is NULL for the secondary pass. */
 static size_t backend_batched_state_words(const MiniGLRixBackend *backend,
                                           const ZZ9KMiniGLPacketSetState *state,
                                           const MiniGLRixTexture *texture0,
                                           const MiniGLRixTexture *texture1)
 {
-    int texenv_same = state->tex_env_mode[0] == GL_REPLACE &&
+    int texenv_same = texture1 != NULL && state->tex_env_mode[0] == GL_REPLACE &&
                       state->tex_env_color[0] == state->tex_env_color[1];
 
     return 33U + (texture0 != NULL ? texture0->page_count : 1U) +
-           33U + texture1->page_count - (texenv_same ? 4U : 0U) +
+           33U + (texture1 != NULL ? texture1->page_count : 1U) - (texenv_same ? 4U : 0U) +
            2U * backend_lod_words(backend);
 }
 
@@ -3257,7 +3300,11 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     size_t state_words;
     RixTextureLodState lod[2];
     uint16_t needed[2] = { 0U, 0U };
-    int two_pass = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
+    /* The second pass is the unit 1 lightmap or the secondary colour; a draw
+     * with both stays on the CPU (backend_gl13_fallback). */
+    int secondary = (backend->state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
+    int lightmap = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
+    int two_pass = lightmap || secondary;
     int batched = two_pass && backend_two_pass_batchable(&backend->state);
     int inherits;
     size_t stencil_words =
@@ -3275,7 +3322,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
                               &needed[0]))
             return 0;
     }
-    if (two_pass) {
+    if (lightmap) {
         texture1 = backend_texture(backend, backend->bound_texture1);
         if (texture1 == NULL || !texture_filter_supported(backend, texture1) ||
             !texture_border_exact(texture1, GL_MODULATE, backend->state.enabled_flags) ||
@@ -3313,6 +3360,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     op->texture1_slot = UINT16_MAX;
     op->first_triangle = backend->triangle_count;
     op->two_pass = (uint8_t)two_pass;
+    op->secondary = (uint8_t)secondary;
     op->batched = (uint8_t)batched;
     op->inherits_state = (uint8_t)inherits;
     memcpy(op->lod, lod, sizeof(lod));
@@ -3644,19 +3692,28 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         texture1_vertices[0] = vertices[0];
         texture1_vertices[1] = vertices[1];
         texture1_vertices[2] = vertices[2];
-        texture1_vertices[0].s = a->s1;
-        texture1_vertices[0].t = a->t1;
-        texture1_vertices[0].q = a->q1;
-        texture1_vertices[1].s = b->s1;
-        texture1_vertices[1].t = b->t1;
-        texture1_vertices[1].q = b->q1;
-        texture1_vertices[2].s = c->s1;
-        texture1_vertices[2].t = c->t1;
-        texture1_vertices[2].q = c->q1;
-        if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
-                                       !backend->draw_submitted, texture1_vertices, 3U)) {
-            backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
-            return 0;
+        if (op->secondary) {
+            /* The second pass draws the secondary colour as the vertex
+             * colour; the geometry and the other attributes are the first
+             * pass's and unused, the texture being off. */
+            texture1_vertices[0].rgba = a->spec;
+            texture1_vertices[1].rgba = b->spec;
+            texture1_vertices[2].rgba = c->spec;
+        } else {
+            texture1_vertices[0].s = a->s1;
+            texture1_vertices[0].t = a->t1;
+            texture1_vertices[0].q = a->q1;
+            texture1_vertices[1].s = b->s1;
+            texture1_vertices[1].t = b->t1;
+            texture1_vertices[1].q = b->q1;
+            texture1_vertices[2].s = c->s1;
+            texture1_vertices[2].t = c->t1;
+            texture1_vertices[2].q = c->q1;
+            if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
+                                           !backend->draw_submitted, texture1_vertices, 3U)) {
+                backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
+                return 0;
+            }
         }
     }
     /* The triangle words are known before setup runs; when the current
@@ -3704,10 +3761,14 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
             &prepared_texture1;
 
         backend_copy_triangle(texture1, triangle);
-        if (!rix_setup_texture(texture1, &texture1_vertices[0],
-                               &texture1_vertices[1], &texture1_vertices[2])) {
+        if (!(op->secondary ?
+              rix_setup_color(texture1, &texture1_vertices[0], &texture1_vertices[1],
+                              &texture1_vertices[2]) :
+              rix_setup_texture(texture1, &texture1_vertices[0], &texture1_vertices[1],
+                                &texture1_vertices[2]))) {
             minigl_profile_geom_add_cycles(MGLP_GEOM_SETUP, c_setup);
-            backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
+            backend->reject_stage = op->secondary ? MINIGL_RIX_REJECT_RECORD :
+                                                    MINIGL_RIX_REJECT_TEXTURE1;
             return 0;
         }
     }

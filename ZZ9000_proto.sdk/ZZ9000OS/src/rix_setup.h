@@ -56,6 +56,10 @@ int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
  * texture planes has been applied.  The planes hold s and t times w / |w|,
  * which is at most 1 in magnitude.  The TMU's S3.28 accumulators wrap at 8. */
 int rix_setup_texture_exceeds(const RixVertex *v, unsigned count, float limit);
+/* Replaces just the colour planes (the vertices' rgba) in an already set-up
+ * descriptor. */
+int rix_setup_color(RixTriangle *triangle, const RixVertex *v0,
+                    const RixVertex *v1, const RixVertex *v2);
 
 /* Attribute planes of a triangle whose three vertices carry identical
  * attributes: only plane values, as float bits.  Every gradient is a signed

@@ -222,6 +222,48 @@ rounds each product before summing and scaling it. Crossbar reads from
 another unit, ATI combine3, and `GL_COMBINE` with multiple enabled units
 also stay on the CPU. The classic two-pass lightmap path is unchanged.
 
+A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes,
+as the lightmap path does. The first pass is the draw without the secondary
+colour: the lit primary colour, which leaves the specular term out, and the
+texture environment of unit 0. The second pass draws the same triangles with
+the secondary colour as the vertex colour and the texture off. It blends with
+`ONE, ONE`, which the blender saturates, and keeps the colour mask of the draw.
+A draw that writes depth runs the second pass with `GL_EQUAL` and no depth
+writes, so only the fragments the first pass left visible gain the colour. A
+draw that writes no depth repeats its own depth function, still without
+writes, and a draw without a depth test has none in either pass. The
+secondary colour of a vertex is the specular term that lighting computes for
+the face being drawn, so a back face under two-sided lighting uses the back
+material. Smooth shading interpolates it. Flat shading takes both colours
+from the provoking vertex, the last vertex of the triangle, as the CPU
+rasterizer does.
+
+A draw with `LESS` or `LEQUAL` that writes depth sends every first-pass
+triangle and then every second-pass one, the rule the lightmap path uses. Any
+other draw alternates the passes triangle by triangle, so that the `EQUAL`
+test of a second-pass triangle only meets the depth its own first pass left.
+
+The CPU rasterizer adds the secondary colour to the result of the texture
+environments and rounds once. RasterIX stores the first pass as RGB565 before
+the second pass adds to it, so the two frames are not bit-exact. In the xsim
+replay of the `secondary_light` scene (see `test/rix_xsim/README.md`) every
+channel is within one RGB565 step of the CPU frame. On a card, a lit quad
+pair with depth writes differed from the CPU frame by one step in 167 of 256
+sampled pixels and by two steps in the blue channel of one pixel.
+
+The draw stays on the CPU when blending, the alpha test or the stencil test
+is enabled, when unit 1 is also enabled (the second pass belongs to the
+lightmap there), or when other GL 1.3 state applies: a third or later unit, a
+cube map, R or Q texture coordinate generation, normal map or reflection map
+generation, or a LOD bias on an image without the LOD capability. Fog and
+polygon offset keep their own reasons. Eye linear, object linear and sphere
+map generation of S and T is computed on the ARM before the triangles are
+recorded, as for every RasterIX draw, and does not keep the draw on the CPU.
+`GL_COMBINE` on unit 0 composes with the secondary colour, because the
+combiner result is the first pass: a combine draw that RasterIX runs alone
+runs with the secondary colour too. The wire state has no logic op, so there
+is none to refuse.
+
 Mirrored repeat and clamp to border run on RasterIX when the image reports
 the WRAP bit of the read-only TEXTURE register at CSR offset `0x58`. The
 driver reads that register once when it initialises, next to the stencil
@@ -332,7 +374,9 @@ levels it would sample are missing.
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
 in the log and `[MGLP]` counters. It also names a mirrored or border wrap
 the card cannot draw, and LOD controls it cannot draw. As with other fallback
-reasons, the first CPU draw holds the frame on the CPU.
+reasons, the first CPU draw holds the frame on the CPU. A secondary-colour
+draw that stays on the CPU because of blending, the alpha test, the stencil
+test or a second unit records `gl13 texturing` as well.
 
 ### App raster pixels
 
