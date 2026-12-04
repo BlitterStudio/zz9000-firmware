@@ -134,6 +134,10 @@ typedef struct MiniGLRixVertex {
     uint32_t rgba;
     float s, t, q;
     float s1, t1, q1;
+    /* Secondary colour (0xRRGGBBAA) of a draw that carries
+     * ZZ9K_MGL_GL13_SECONDARY; its second pass draws it as the vertex
+     * colour.  Read only for such a draw. */
+    uint32_t spec;
 } MiniGLRixVertex;
 
 /* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
@@ -224,6 +228,7 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t type;
     uint8_t inherits_state;   /* same state as the previous op: emit none */
     uint8_t batched;          /* two-pass: every pass-0 triangle, then every pass 1 */
+    uint8_t secondary;        /* two-pass: pass 1 adds the secondary colour, no texture */
     uint8_t scissor_empty;
     uint8_t depth_remap;
 } MiniGLRixRecordedOp;

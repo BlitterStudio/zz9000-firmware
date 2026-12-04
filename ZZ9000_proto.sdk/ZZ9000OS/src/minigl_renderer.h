@@ -168,7 +168,9 @@ typedef struct ZZ9KMiniGLPacketSetState {
 #define ZZ9K_MGL_GL13_TEXGEN (1U << 4)    /* R/Q generation or normal/reflection map */
 #define ZZ9K_MGL_GL13_LOD_BIAS (1U << 5)  /* unit 0 or 1 has a nonzero LOD bias */
 /* RasterIX whose TEXTURE capability reports LOD draws a nonzero bias itself
- * (lod_bias above); the backend then drops this bit from the state it keeps. */
+ * (lod_bias above); the backend then drops this bit from the state it keeps.
+ * SECONDARY alone, or with COMBINE, is drawn by RasterIX in a second pass
+ * (minigl_rix_backend.c); every other combination stays on the CPU. */
 
 /* Base format of a texture level: how its stored RGBA8 texels read as
  * (Cs, As) in GL 1.3 texture environments. */

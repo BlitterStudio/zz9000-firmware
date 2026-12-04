@@ -170,8 +170,9 @@ typedef struct Vertex {
     uint32_t front_color;
     uint32_t back_color;
     uint32_t flat_color;
-    /* Extended texturing (g_ext.active only): R of units 0 and 1, S,T,R,Q of
-     * units 2..5 and the secondary colour.  Never read or written otherwise. */
+    /* Extended texturing (g_ext.active only): R of units 0 and 1 and S,T,R,Q of
+     * units 2..5.  Never read or written otherwise.  The secondary colour
+     * below is also set while collecting a draw for RasterIX (g_rix_secondary). */
     float r0;
     float r1;
     float tcx[4][4];
@@ -321,6 +322,11 @@ static MiniGLRasterTexturePoolGrowFn g_texture_pool_grow;
 static void *g_texture_pool_grow_context;
 /* Positive while assemble emits setup triangles, negative on capacity failure. */
 static int g_rix_collecting;
+/* Set while assemble_wire_v9 collects a draw whose state carries
+ * ZZ9K_MGL_GL13_SECONDARY: the vertices then carry the secondary colour the
+ * CPU path computes only for the extended draw (g_ext.active), and
+ * flat shading takes both colours from the provoking vertex. */
+static int g_rix_secondary;
 static uint32_t g_frame_draws_hardware = 0U;
 static uint32_t g_frame_draws_software = 0U;
 static uint32_t g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
@@ -2125,6 +2131,8 @@ static void lerp_vertex_into(Vertex *out, const Vertex *a, const Vertex *b, floa
             for (component = 0U; component < 4U; ++component)
                 out->tcx[unit][component] = a->tcx[unit][component] +
                     (b->tcx[unit][component] - a->tcx[unit][component]) * amount;
+    }
+    if (g_ext.active || g_rix_secondary) {
         out->spec = with_color ? color_lerp(a->spec, b->spec, amount) : a->spec;
         out->front_spec = color_lerp(a->front_spec, b->front_spec, amount);
         out->back_spec = (a->front_spec == a->back_spec && b->front_spec == b->back_spec) ?
@@ -3826,11 +3834,21 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     if (g_rix_collecting != 0) {
         if (g_rix_collecting > 0) {
             MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, v0->color,
-                                   v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1 };
+                                   v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
             MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, v1->color,
-                                   v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1 };
+                                   v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
             MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
-                                   v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1 };
+                                   v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+
+            if (g_rix_secondary) {
+                va.spec = v0->spec;
+                vb.spec = v1->spec;
+                vc.spec = v2->spec;
+                if (g_state.shade_model == GL_FLAT) {
+                    va.rgba = vb.rgba = vc.rgba = v0->flat_color;
+                    va.spec = vb.spec = vc.spec = v0->flat_spec;
+                }
+            }
             clip_charge();
             if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
                 g_rix_collecting = -1;
@@ -4342,7 +4360,8 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
             {
                 MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
                                         vertex->u0, vertex->v0, vertex->q0,
-                                        vertex->u1, vertex->v1, vertex->q1 };
+                                        vertex->u1, vertex->v1, vertex->q1,
+                                        g_rix_secondary ? vertex->spec : 0U };
 
                 if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
                                                          y_last, &rix))
@@ -4414,7 +4433,7 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
     for (i = 0U; i < count; ++i) {
         verts[i].color = front ? verts[i].front_color : verts[i].back_color;
         verts[i].flat_color = flat_color;
-        if (g_ext.active) {
+        if (g_ext.active || g_rix_secondary) {
             verts[i].spec = front ? verts[i].front_spec : verts[i].back_spec;
             verts[i].flat_spec = front ? g_flat_spec_front : g_flat_spec_back;
         }
@@ -4442,7 +4461,7 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
 static void primitive_triangle(const Vertex *first, const Vertex *second, const Vertex *third)
 {
     g_clip_start_cycle = minigl_profile_cycles();
-    if (g_ext.active) {
+    if (g_ext.active || g_rix_secondary) {
         g_flat_spec_front = third->front_spec;
         g_flat_spec_back = third->back_spec;
     }
@@ -4601,6 +4620,7 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
 {
     float area = 0.0f;
     const Vertex *swap;
+    const Vertex *provoking = v2;
     int front;
     int x0;
     int x1;
@@ -4648,12 +4668,25 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
     }
     {
         MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, c0,
-                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1 };
+                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
         MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, c1,
-                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1 };
+                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
         MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, c2,
-                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1 };
+                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
 
+        if (g_rix_secondary) {
+            if (g_state.shade_model == GL_FLAT) {
+                /* The CPU path's flat colour is the provoking vertex's
+                 * colour, its flat secondary colour that of the face drawn. */
+                va.rgba = vb.rgba = vc.rgba = provoking->color;
+                va.spec = vb.spec = vc.spec = front ? provoking->front_spec :
+                                                      provoking->back_spec;
+            } else {
+                va.spec = front ? v0->front_spec : v0->back_spec;
+                vb.spec = front ? v1->front_spec : v1->back_spec;
+                vc.spec = front ? v2->front_spec : v2->back_spec;
+            }
+        }
         clip_charge();
         if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
             g_rix_collecting = -1;
@@ -6537,7 +6570,17 @@ static void v9_vert_convert(const float *v, Vertex *out)
     }
 
     if (g_mw_state && g_mw_state->lighting_enabled) {
-        minigl_lighting_shade_wire_v9(eye, normal_eye, &v[4], &out->front_color, &out->back_color);
+        if (g_rix_secondary) {
+            uint32_t front_spec, back_spec;
+
+            minigl_lighting_shade_wire_v9_separate(eye, normal_eye, &v[4], &out->front_color,
+                                                   &out->back_color, &front_spec, &back_spec);
+            out->spec = out->front_spec = out->flat_spec = front_spec;
+            out->back_spec = back_spec;
+        } else {
+            minigl_lighting_shade_wire_v9(eye, normal_eye, &v[4], &out->front_color,
+                                          &out->back_color);
+        }
     } else {
         uint8_t r = (uint8_t)(clamp01(v[4]) * 255.0f + 0.5f);
         uint8_t g = (uint8_t)(clamp01(v[5]) * 255.0f + 0.5f);
@@ -7001,9 +7044,12 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
     g_user_clip_mask = g_mw_state ?
         g_mw_state->user_clip_mask & ((1U << MW_USER_CLIP_PLANES) - 1U) : 0U;
     g_ext.active = !g_rix_collecting && ext_build();
+    g_rix_secondary = g_rix_collecting > 0 &&
+                      (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     g_wire_base = object_vertices;
     assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
     g_ext.active = 0;
+    g_rix_secondary = 0;
     g_user_clip_mask = 0U;
 }
 

@@ -1747,7 +1747,8 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
         rstate.lod_bias[unit] = bias > MW_GL13_MAX_LOD_BIAS ? MW_GL13_MAX_LOD_BIAS :
                                 bias < -MW_GL13_MAX_LOD_BIAS ? -MW_GL13_MAX_LOD_BIAS : bias;
     }
-    if ((rstate.gl13_flags & ~ZZ9K_MGL_GL13_LOD_BIAS) == ZZ9K_MGL_GL13_COMBINE)
+    if ((rstate.gl13_flags & ~(ZZ9K_MGL_GL13_LOD_BIAS | ZZ9K_MGL_GL13_SECONDARY)) ==
+        ZZ9K_MGL_GL13_COMBINE)
         minigl_rix_backend_map_combine(&rstate, &s->stages[0]);
     rstate.fog_mode = (uint16_t)s->fog_mode;
     rstate.fog_density = s->fog_density;

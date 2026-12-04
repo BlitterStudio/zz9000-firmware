@@ -59,6 +59,7 @@ def main():
 
     sums = [0, 0, 0]
     maxima = [0, 0, 0]
+    histogram = [{}, {}, {}]
     beyond_one = 0
     coverage = 0
     diff = bytearray(width * height * 3)
@@ -72,6 +73,7 @@ def main():
         for channel in range(3):
             sums[channel] += error[channel]
             maxima[channel] = max(maxima[channel], error[channel])
+            histogram[channel][error[channel]] = histogram[channel].get(error[channel], 0) + 1
         if max(error) > 1:
             beyond_one += 1
         expected_drawn = expected != expected_clear
@@ -90,6 +92,8 @@ def main():
         "rgb565_lsb": {
             "max": dict(zip(("r5", "g6", "b5"), maxima)),
             "mean": dict(zip(("r5", "g6", "b5"), (value / pixels for value in sums))),
+            "histogram": {name: {str(error): count for error, count in sorted(counts.items())}
+                          for name, counts in zip(("r5", "g6", "b5"), histogram)},
             "pixels_beyond_1_lsb": beyond_one,
             "pixels_beyond_1_lsb_percent": beyond_one * 100.0 / pixels,
             "coverage_mismatches": coverage,

@@ -168,6 +168,40 @@ int rix_setup_texture_exceeds(const RixVertex *v, unsigned count, float limit)
 }
 
 
+/* The colour planes of a descriptor.  wx1, wx2, wy1 and wy2 are the x and y
+ * increments of the edge functions of vertices 1 and 2 (their signs fix the
+ * gradients of a constant colour). */
+static inline __attribute__((always_inline)) void
+rix_setup_color_planes(RixTriangle *triangle, const RixVertex *v0, const RixVertex *v1,
+                       const RixVertex *v2, const RixNormals *normals,
+                       int32_t wx1, int32_t wx2, int32_t wy1, int32_t wy2)
+{
+    unsigned int i;
+
+    if (v0->rgba == v1->rgba && v0->rgba == v2->rgba) {
+        /* Equal vertex colours: both differences are +0, so the plane value
+         * is the colour itself (A + (+/-0) + (+/-0) == A for a colour
+         * A >= +0) and each gradient is the sum of two signed zeros, -0
+         * exactly when both weights' gradients are negative. */
+        uint32_t gradient_x = (wx1 < 0 && wx2 < 0) ? 0x80000000U : 0U;
+        uint32_t gradient_y = (wy1 < 0 && wy2 < 0) ? 0x80000000U : 0U;
+
+        for (i = 0U; i < 4U; ++i) {
+            float value = rix_color_component(v0->rgba, i);
+
+            memcpy(&triangle->words[RIX_WORD_COLOR + i], &value, sizeof(uint32_t));
+            triangle->words[RIX_WORD_COLOR_X + i] = gradient_x;
+            triangle->words[RIX_WORD_COLOR_Y + i] = gradient_y;
+        }
+    } else {
+        for (i = 0U; i < 4U; ++i)
+            rix_plane(triangle->words, RIX_WORD_COLOR + i, RIX_WORD_COLOR_X + i,
+                      RIX_WORD_COLOR_Y + i,
+                      rix_color_component(v0->rgba, i), rix_color_component(v1->rgba, i),
+                      rix_color_component(v2->rgba, i), normals);
+    }
+}
+
 int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
                        const RixVertex *v1, const RixVertex *v2,
                        const RixScissor *scissor)
@@ -262,28 +296,7 @@ int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
      * to A + (B-A)*w1 + (C-A)*w2 -- two multiplies per output word instead
      * of three, across colour, depth and texture (the form Xanxi's
      * librixgpu 1.5 `rix_desc_delta` uses). */
-    if (v0->rgba == v1->rgba && v0->rgba == v2->rgba) {
-        /* Equal vertex colours: both differences are +0, so the plane value
-         * is the colour itself (A + (+/-0) + (+/-0) == A for a colour
-         * A >= +0) and each gradient is the sum of two signed zeros, -0
-         * exactly when both weights' gradients are negative. */
-        uint32_t gradient_x = (wx[1] < 0 && wx[2] < 0) ? 0x80000000U : 0U;
-        uint32_t gradient_y = (wy[1] < 0 && wy[2] < 0) ? 0x80000000U : 0U;
-
-        for (i = 0U; i < 4U; ++i) {
-            float value = rix_color_component(v0->rgba, i);
-
-            memcpy(&triangle->words[RIX_WORD_COLOR + i], &value, sizeof(uint32_t));
-            triangle->words[RIX_WORD_COLOR_X + i] = gradient_x;
-            triangle->words[RIX_WORD_COLOR_Y + i] = gradient_y;
-        }
-    } else {
-        for (i = 0U; i < 4U; ++i)
-            rix_plane(triangle->words, RIX_WORD_COLOR + i, RIX_WORD_COLOR_X + i,
-                      RIX_WORD_COLOR_Y + i,
-                      rix_color_component(v0->rgba, i), rix_color_component(v1->rgba, i),
-                      rix_color_component(v2->rgba, i), &normals);
-    }
+    rix_setup_color_planes(triangle, v0, v1, v2, &normals, wx[1], wx[2], wy[1], wy[2]);
     rix_plane(triangle->words, RIX_WORD_DEPTH, RIX_WORD_DEPTH_X, RIX_WORD_DEPTH_Y,
               v0->z, v1->z, v2->z, &normals);
     rix_plane(triangle->words, RIX_WORD_DEPTH + 1U, RIX_WORD_DEPTH_X + 1U,
@@ -292,17 +305,19 @@ int rix_setup_triangle(RixTriangle *triangle, const RixVertex *v0,
     return 1;
 }
 
-int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
-                      const RixVertex *v1, const RixVertex *v2)
+/* The barycentric normals of the triangle of an already set-up descriptor,
+ * whose bounding box start gives the edge origin, and the x and y increments
+ * of the edge functions of vertices 1 and 2 (wx[0], wx[1], wy[0], wy[1]).
+ * Returns 0 for a triangle of zero area. */
+static inline __attribute__((always_inline)) int
+rix_setup_normals(const RixTriangle *triangle, const RixVertex *v0, const RixVertex *v1,
+                  const RixVertex *v2, RixNormals *normals, int32_t *wx, int32_t *wy)
 {
     RixPoint p0, p1, p2, origin;
-    int32_t area, sign, wi1, wi2, wx1, wx2, wy1, wy2;
-    RixNormals normals;
+    int32_t area, sign, wi1, wi2;
     float area_inv;
     uint32_t start;
 
-    if (triangle == NULL || v0 == NULL || v1 == NULL || v2 == NULL)
-        return 0;
     p0.x = rix_fixed_coordinate(v0->x); p0.y = rix_fixed_coordinate(v0->y);
     p1.x = rix_fixed_coordinate(v1->x); p1.y = rix_fixed_coordinate(v1->y);
     p2.x = rix_fixed_coordinate(v2->x); p2.y = rix_fixed_coordinate(v2->y);
@@ -316,18 +331,43 @@ int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
     origin.y = (int32_t)(uint16_t)(start >> 16U) << RIX_EDGE_SHIFT;
     wi1 = rix_edge(&p2, &p0, &origin) * sign;
     wi2 = rix_edge(&p0, &p1, &origin) * sign;
-    wx1 = (p0.y - p2.y) * RIX_EDGE_ONE * sign;
-    wx2 = (p1.y - p0.y) * RIX_EDGE_ONE * sign;
-    wy1 = (p2.x - p0.x) * RIX_EDGE_ONE * sign;
-    wy2 = (p0.x - p1.x) * RIX_EDGE_ONE * sign;
+    wx[0] = (p0.y - p2.y) * RIX_EDGE_ONE * sign;
+    wx[1] = (p1.y - p0.y) * RIX_EDGE_ONE * sign;
+    wy[0] = (p2.x - p0.x) * RIX_EDGE_ONE * sign;
+    wy[1] = (p0.x - p1.x) * RIX_EDGE_ONE * sign;
     area_inv = 1.0f / (float)area;
-    normals.n1 = (float)wi1 * area_inv;
-    normals.n2 = (float)wi2 * area_inv;
-    normals.nx1 = (float)wx1 * area_inv;
-    normals.nx2 = (float)wx2 * area_inv;
-    normals.ny1 = (float)wy1 * area_inv;
-    normals.ny2 = (float)wy2 * area_inv;
+    normals->n1 = (float)wi1 * area_inv;
+    normals->n2 = (float)wi2 * area_inv;
+    normals->nx1 = (float)wx[0] * area_inv;
+    normals->nx2 = (float)wx[1] * area_inv;
+    normals->ny1 = (float)wy[0] * area_inv;
+    normals->ny2 = (float)wy[1] * area_inv;
+    return 1;
+}
+
+int rix_setup_texture(RixTriangle *triangle, const RixVertex *v0,
+                      const RixVertex *v1, const RixVertex *v2)
+{
+    RixNormals normals;
+    int32_t wx[2], wy[2];
+
+    if (triangle == NULL || v0 == NULL || v1 == NULL || v2 == NULL ||
+        !rix_setup_normals(triangle, v0, v1, v2, &normals, wx, wy))
+        return 0;
     rix_setup_texture_planes(triangle, v0, v1, v2, &normals);
+    return 1;
+}
+
+int rix_setup_color(RixTriangle *triangle, const RixVertex *v0,
+                    const RixVertex *v1, const RixVertex *v2)
+{
+    RixNormals normals;
+    int32_t wx[2], wy[2];
+
+    if (triangle == NULL || v0 == NULL || v1 == NULL || v2 == NULL ||
+        !rix_setup_normals(triangle, v0, v1, v2, &normals, wx, wy))
+        return 0;
+    rix_setup_color_planes(triangle, v0, v1, v2, &normals, wx[0], wx[1], wy[0], wy[1]);
     return 1;
 }
 

@@ -604,7 +604,7 @@ static ZZ9KMiniGLPacketSetState state16(void)
 static MiniGLRixVertex vertex(float x, float y, uint32_t color)
 {
     MiniGLRixVertex value = { x, y, 0.5f, 1.0f, color,
-                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f };
+                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0U };
     return value;
 }
 

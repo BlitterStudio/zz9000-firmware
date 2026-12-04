@@ -1796,6 +1796,169 @@ static void submit_glquake_like(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE secondary_light: lighting with GL_SEPARATE_SPECULAR_COLOR and the
+ * depth test on (LEQUAL, writes).  A smooth-shaded quad, a flat-shaded quad in
+ * front of its right side, and a smooth quad under a MODULATE texture, each
+ * with a normal per corner so the primary and the secondary colour both vary.
+ * RasterIX draws every quad in two passes: the quad, then its secondary
+ * colour added with ONE, ONE where the depth equals the first pass's.  The
+ * CPU frame adds the colour once, before the single RGB565 conversion.
+ * secondary_light_single is the same scene with GL_SINGLE_COLOR, one pass, and
+ * without flat shading (RasterIX draws a draw without the secondary colour
+ * smooth whatever the shade model).  It shows the difference between the CPU
+ * and RasterIX frames that the second pass does not cause.
+ */
+#define SECONDARY_TEXTURE 1U
+#define SECONDARY_DRAWS 3U
+
+static uint32_t float_bits(float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static void put_state_words(uint8_t **cursor, uint32_t key, const uint32_t *words,
+                            unsigned count)
+{
+    uint8_t *q = *cursor;
+    unsigned index;
+
+    mw_put_be32(q, MW_STATE);
+    mw_put_be32(q + 4, 8U + count * 4U);
+    mw_put_be32(q + 8, key);
+    mw_put_be32(q + 12, count);
+    for (index = 0U; index < count; ++index)
+        mw_put_be32(q + 16U + index * 4U, words[index]);
+    *cursor = q + 16U + count * 4U;
+}
+
+/* Five commands: one white directional light, a material with a strong
+ * specular term, a dim global ambient and the colour control. */
+static void put_secondary_lighting(uint8_t **cursor, int separate)
+{
+    uint32_t w[26];
+    unsigned k;
+
+    put_state_u32(cursor, MW_LIGHTING, 1U);
+    memset(w, 0, sizeof(w));
+    w[1] = 1U;
+    w[2] = w[3] = w[4] = float_bits(0.15f);
+    w[5] = float_bits(1.0f);
+    for (k = 6U; k < 14U; ++k)
+        w[k] = float_bits(1.0f);
+    w[14] = float_bits(-0.4f);
+    w[15] = float_bits(0.5f);
+    w[16] = float_bits(0.76f); /* w = 0: directional */
+    w[20] = float_bits(-1.0f);
+    w[22] = float_bits(180.0f);
+    w[23] = float_bits(1.0f);
+    put_state_words(cursor, MW_LIGHT, w, 26U);
+    memset(w, 0, sizeof(w));
+    w[1] = w[2] = w[3] = float_bits(0.4f);
+    w[4] = float_bits(1.0f);
+    w[5] = float_bits(0.55f);
+    w[6] = float_bits(0.5f);
+    w[7] = float_bits(0.45f);
+    w[8] = float_bits(1.0f);
+    w[9] = w[10] = float_bits(0.8f);
+    w[11] = float_bits(0.7f);
+    w[12] = float_bits(1.0f);
+    w[16] = float_bits(1.0f);
+    w[17] = float_bits(12.0f);
+    put_state_words(cursor, MW_MATERIAL, w, 18U);
+    memset(w, 0, sizeof(w));
+    w[0] = w[1] = w[2] = float_bits(0.2f);
+    w[3] = float_bits(1.0f);
+    put_state_words(cursor, MW_LIGHT_MODEL, w, 6U);
+    put_state_u32(cursor, MW_LIGHT_MODEL_COLOR_CONTROL,
+                  separate ? MW_GL_SEPARATE_SPECULAR_COLOR : MW_GL_SINGLE_COLOR);
+}
+
+static void put_lit_vertex(uint8_t **cursor, float x, float y, float z, float s, float t,
+                           float nx, float ny, float nz)
+{
+    put_vertex(cursor, x, y, z, 1.0f, 1.0f, 1.0f, 1.0f, s, t, 0.0f, 0.0f);
+    mw_put_bef(*cursor - 12, nx);
+    mw_put_bef(*cursor - 8, ny);
+    mw_put_bef(*cursor - 4, nz);
+}
+
+/* One GL_TRIANGLES draw of two triangles; the normal of each corner leans
+ * away from the quad's centre. */
+static void put_lit_quad(uint8_t **cursor, float x0, float y0, float x1, float y1, float z)
+{
+    const float lean = 0.5f, up = 0.70710678f;
+    uint8_t *q = *cursor;
+
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_lit_vertex(&q, x0, y0, z, 0.001953125f, 0.001953125f, -lean, -lean, up);
+    put_lit_vertex(&q, x1, y0, z, 0.998046875f, 0.001953125f, lean, -lean, up);
+    put_lit_vertex(&q, x1, y1, z, 0.998046875f, 0.998046875f, lean, lean, up);
+    put_lit_vertex(&q, x0, y0, z, 0.001953125f, 0.001953125f, -lean, -lean, up);
+    put_lit_vertex(&q, x1, y1, z, 0.998046875f, 0.998046875f, lean, lean, up);
+    put_lit_vertex(&q, x0, y1, z, 0.001953125f, 0.998046875f, -lean, lean, up);
+    *cursor = q;
+}
+
+static void submit_secondary_light(mw_ctx *c, int separate)
+{
+    static uint8_t upload[32 * 1024];
+    static uint8_t draw[8192];
+    static uint8_t texel[64 * 64 * 4];
+    uint8_t *q = packet_init(upload, 3);
+    unsigned index;
+
+    /* One texel value that RGB565 stores exactly, so the texture adds no
+     * quantization of its own to the comparison. */
+    for (index = 0U; index < 64U * 64U; ++index) {
+        texel[index * 4U] = 198U;
+        texel[index * 4U + 1U] = 134U;
+        texel[index * 4U + 2U] = 66U;
+        texel[index * 4U + 3U] = 255U;
+    }
+    put_texture_image(&q, SECONDARY_TEXTURE, 64U, 64U, texel);
+    put_texture_filter(&q, SECONDARY_TEXTURE, 0x2801U, 0x2600U);
+    put_texture_filter(&q, SECONDARY_TEXTURE, 0x2800U, 0x2600U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 17);
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.02f);
+    mw_put_bef(q + 16, 0.03f);
+    mw_put_bef(q + 20, 0.06f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_state_u32(&q, MW_DEPTH_TEST, 1U);
+    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_MASK, 1U);
+    put_secondary_lighting(&q, separate);
+    /* Smooth, far. */
+    put_state_u32(&q, MW_SHADE_MODEL, 0x1d01U);
+    put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 0U, 0x2100U);
+    put_lit_quad(&q, -0.9f, -0.6f, -0.1f, 0.6f, 0.2f);
+    /* Flat, in front of the right side of the first. */
+    put_state_u32(&q, MW_SHADE_MODEL, separate ? 0x1d00U : 0x1d01U);
+    put_lit_quad(&q, -0.5f, -0.3f, 0.3f, 0.8f, -0.2f);
+    /* Smooth and textured. */
+    put_state_u32(&q, MW_SHADE_MODEL, 0x1d01U);
+    put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 1U, 0x2100U);
+    put_lit_quad(&q, 0.35f, -0.7f, 0.9f, 0.5f, 0.0f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -1807,6 +1970,8 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "lod_levels") == 0) submit_lod_levels(c);
     else if (strcmp(name, "mip_levels") == 0) submit_mip_levels(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
+    else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
+    else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
     else assert(!"unknown scene");
 }
 
@@ -1956,6 +2121,11 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_software() == 0U);
         assert(count_wrap_texture_words(&model) == quads);
     }
+    if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0) {
+        /* Every quad is a RasterIX draw, none a CPU draw. */
+        assert(minigl_raster_draws_hardware() == SECONDARY_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
+    }
     if (scene_reports_lod(name)) {
         /* Every quad is a RasterIX draw in one submission and none is a CPU
          * draw.  Every texture state is followed by a register 19 write: the
@@ -2054,8 +2224,9 @@ static int scene_selected(int argc, char **argv, const char *name)
 int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
-        "blended_quad", "gears", "textured_lightmap", "plain_textured",
-        "wrap_mirror", "wrap_border", "glquake_like", "lod_levels", "mip_levels"
+        "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
+        "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
+        "mip_levels"
     };
     size_t index;
 
