@@ -1348,8 +1348,10 @@ static float first_triangle_depth(const struct model *model)
 }
 
 /* One triangle whose third vertex has depth zc, drawn with the given offset
- * enables, factor and units; the depth plane value RasterIX received. */
-static float offset_triangle_depth(uint32_t offset_flags, float factor, float units, float zc)
+ * enables, factor and units, as a polygon or as a point's square.  Returns
+ * whether RasterIX took it, with the depth plane value it received. */
+static int offset_triangle(uint32_t offset_flags, float factor, float units, float zc,
+                           int point, float *depth)
 {
     static struct model model;
     MiniGLRixBackend backend;
@@ -1357,6 +1359,7 @@ static float offset_triangle_depth(uint32_t offset_flags, float factor, float un
     MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    int added;
 
     c.z = zc;
     init_backend(&backend, &model, TEXTURE_SLOTS);
@@ -1367,21 +1370,38 @@ static float offset_triangle_depth(uint32_t offset_flags, float factor, float un
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
-    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    backend.point_triangles = (uint8_t)point;
+    added = minigl_rix_backend_add_triangle(&backend, &a, &b, &c);
+    backend.point_triangles = 0U;
+    if (!added) {
+        minigl_rix_backend_abort_draw(&backend);
+        return 0;
+    }
     assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
     assert(minigl_rix_backend_drain(&backend));
-    return first_triangle_depth(&model);
+    *depth = first_triangle_depth(&model);
+    return 1;
+}
+
+static float offset_triangle_depth(uint32_t offset_flags, float factor, float units, float zc)
+{
+    float depth;
+
+    assert(offset_triangle(offset_flags, factor, units, zc, 0, &depth));
+    return depth;
 }
 
 /* glPolygonOffset draws on RasterIX: a filled triangle's depth moves by
  * factor * max(|dz/dx|, |dz/dy|) + units / 65535, and offset values without
  * GL_POLYGON_OFFSET_FILL, or with only the line and point enables, move
- * nothing. */
+ * nothing.  A point's square keeps its depth, and a triangle the bias would
+ * push partly outside [0, 1] goes to the CPU, which clamps per fragment. */
 static void test_polygon_offset_biases_fill_depth(void)
 {
     const float flat = offset_triangle_depth(0U, 0.0f, 0.0f, 0.5f);
     /* dz/dy = 0.25 over 50 rows. */
     const float sloped = offset_triangle_depth(0U, 0.0f, 0.0f, 0.75f);
+    float depth;
 
     assert(offset_triangle_depth(0U, 4.0f, 8.0f, 0.5f) == flat);
     assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE |
@@ -1393,6 +1413,10 @@ static void test_polygon_offset_biases_fill_depth(void)
                  (sloped + 0.01f)) < 1e-5f);
     assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, -2.0f, -655.35f, 0.75f) -
                  (sloped - 0.02f)) < 1e-5f);
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f, 1, &depth));
+    assert(depth == flat);
+    /* 0.995 + 0.01 leaves [0, 1] at the third vertex only. */
+    assert(!offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.995f, 0, &depth));
 }
 
 static void test_fallback_reasons_and_logging(void)

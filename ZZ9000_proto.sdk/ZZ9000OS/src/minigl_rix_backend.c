@@ -4149,15 +4149,23 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
  * depth is an affine plane in screen space, so adding the bias to the three
  * vertices moves every fragment by it.  The offset applies to filled
  * polygons only: RasterIX draws no lines, polygon modes other than fill stay
- * on the CPU, and GL leaves points primitives alone.  Returns 0 for a bias
- * that is not finite. */
-static int backend_polygon_offset(const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
+ * on the CPU, and the squares of points primitives (point_triangles) keep
+ * their depth.  GL clamps the biased depth per fragment; clamping vertices
+ * would tilt the plane, so a triangle with a biased vertex outside [0, 1]
+ * returns 0 for the CPU.  Once part of the draw is submitted it cannot go
+ * to the CPU (that part would be drawn twice), and such a triangle keeps
+ * clamped vertices, or its depth for a bias that is not finite. */
+static int backend_polygon_offset(const MiniGLRixBackend *backend,
+                                  const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
 {
     float bias = state->polygon_offset_units * (1.0f / 65535.0f);
     float area;
+    float z[3];
+    int outside = 0;
     unsigned index;
 
-    if ((state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
+    if (backend->point_triangles ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
         (state->polygon_offset_factor == 0.0f && state->polygon_offset_units == 0.0f))
         return 1;
     area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
@@ -4169,9 +4177,15 @@ static int backend_polygon_offset(const ZZ9KMiniGLPacketSetState *state, RixVert
         bias += state->polygon_offset_factor * fmaxf(fabsf(dzdx), fabsf(dzdy));
     }
     if (!isfinite(bias))
+        return backend->draw_submitted;
+    for (index = 0U; index < 3U; ++index) {
+        z[index] = v[index].z + bias;
+        outside |= !(z[index] >= 0.0f && z[index] <= 1.0f);
+    }
+    if (outside && !backend->draw_submitted)
         return 0;
     for (index = 0U; index < 3U; ++index)
-        v[index].z = fminf(fmaxf(v[index].z + bias, 0.0f), 1.0f);
+        v[index].z = fminf(fmaxf(z[index], 0.0f), 1.0f);
     return 1;
 }
 
@@ -4366,7 +4380,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
-        if (!backend_polygon_offset(&op->state, vertices) ||
+        if (!backend_polygon_offset(backend, &op->state, vertices) ||
             !backend_prepare_texcoords(op->wrap_s, op->wrap_t,
                                        op->state.rix_combine_inputs != 0U,
                                        !backend->draw_submitted, vertices, 3U) ||
@@ -4519,6 +4533,7 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
 {
     MiniGLRixVertex corner[4];
     unsigned index;
+    int ok;
 
     for (index = 0U; index < 4U; ++index)
         corner[index] = *vertex;
@@ -4526,8 +4541,11 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
     corner[1].x = corner[2].x = (float)x_last + 1.0f;
     corner[0].y = corner[1].y = (float)y_first;
     corner[2].y = corner[3].y = (float)y_last + 1.0f;
-    return minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
-           minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
+    backend->point_triangles = 1U;
+    ok = minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
+         minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
+    backend->point_triangles = 0U;
+    return ok;
 }
 
 /* A point's pixel square needs no float plane setup: every vertex carries the

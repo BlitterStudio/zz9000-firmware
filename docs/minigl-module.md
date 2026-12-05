@@ -266,14 +266,18 @@ result as the CPU in all four, so they need no change.
 
 `GL_POLYGON_OFFSET_FILL` draws on RasterIX. The backend adds GL's bias,
 `factor * max(|dz/dx|, |dz/dy|) + units * r`, to the window depth of the
-three vertices of each filled triangle, clamped to [0, 1], before setup.
-Window depth is an affine plane in screen space, so every fragment moves by
-the same amount. `r` is one step of RasterIX's Z16 depth buffer (1/65535)
-whatever depth size the context asked for. The CPU rasterizer computes the
-bias once per polygon; RasterIX does it per triangle, which is the same for
-a planar polygon. `GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT`
-affect only polygons drawn in line or point mode, and those stay on the
-CPU. Offset values set while no offset is enabled do not affect a draw.
+three vertices of each filled triangle before setup. Window depth is an
+affine plane in screen space, so every fragment moves by the same amount.
+`r` is one step of RasterIX's Z16 depth buffer (1/65535) whatever depth size
+the context asked for. The CPU rasterizer computes the bias once per
+polygon; RasterIX does it per triangle, which is the same for a planar
+polygon. GL clamps the biased depth per fragment, so a draw with a triangle
+whose biased vertices leave [0, 1] goes to the CPU; if part of the draw has
+already been submitted, that triangle keeps clamped vertices instead.
+`GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
+drawn in line or point mode, and those stay on the CPU. The squares RasterIX
+draws for points primitives take no offset. Offset values set while no
+offset is enabled do not affect a draw.
 
 ### GL 1.3 texturing
 
