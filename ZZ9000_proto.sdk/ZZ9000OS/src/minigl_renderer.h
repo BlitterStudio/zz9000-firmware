@@ -10,11 +10,23 @@
 
 #include <stdint.h>
 
-#define ZZ9K_MINIGL_MAX_WIDTH 1024U
-#define ZZ9K_MINIGL_MAX_HEIGHT 768U
+/* Largest render target: RasterIX's X and Y resolution registers have 11
+ * bits and its framebuffer pixel index and OP_FRAMEBUFFER size field have
+ * 20 (RENDER_CONFIG_X_SIZE and OP_FRAMEBUFFER_SIZE_SIZE in
+ * rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh).  1280x720 and
+ * 1280x800 fit; 1024x1024 and 1280x1024 do not. */
+#define ZZ9K_MINIGL_MAX_SIDE 0x7ffU
+#define ZZ9K_MINIGL_MAX_PIXELS 0xfffffU
 #define MINIGL_RASTER_STAGING_SLOT_BYTES (2U * 1024U * 1024U)
 #define ZZ9K_MINIGL_MAX_TEXTURES 1024U
 #define ZZ9K_MINIGL_MAX_MIP_LEVELS 16U
+
+static inline int minigl_target_size_valid(uint32_t width, uint32_t height)
+{
+    return width != 0U && height != 0U &&
+           width <= ZZ9K_MINIGL_MAX_SIDE && height <= ZZ9K_MINIGL_MAX_SIDE &&
+           width * height <= ZZ9K_MINIGL_MAX_PIXELS;
+}
 
 
 /* Renderer-internal normalized vertex record, independent of any guest ABI. */

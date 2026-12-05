@@ -584,8 +584,7 @@ int mw_ctx_attach_stencil(mw_ctx *c)
     uint32_t bytes;
     uintptr_t stencil;
 
-    if (!c || c->stencil != NULL || !c->rix_enabled || !minigl_raster_stencil_supported() ||
-        !minigl_raster_stencil_geometry_valid(c->width, c->height))
+    if (!c || c->stencil != NULL || !c->rix_enabled || !minigl_raster_stencil_supported())
         return 0;
     bytes = (c->width * c->height + MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U) &
             ~(MINIGL_RIX_COLOR_CACHE_LINE_BYTES - 1U);
@@ -1842,7 +1841,7 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     mw_ctx *c;
     int i;
 
-    if (!width || !height || width > MW_MAX_DIMENSION || height > MW_MAX_DIMENSION)
+    if (!minigl_target_size_valid(width, height))
         return NULL;
 
 #if defined(MINIGL_MODULE)

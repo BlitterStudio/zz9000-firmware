@@ -21,14 +21,25 @@ extern int minigl_raster_test_level_pixel(uint32_t id, uint16_t level,
 
 static void test_create_destroy(void)
 {
-    mw_ctx *c = mw_host_create(64, 48);
-    assert(c != NULL);
-    mw_host_destroy(c);
+    /* RasterIX draws targets up to 2047 wide or high and 0xfffff pixels:
+     * 1280x720 is in (issue #402), 1024x1024 is one pixel over. */
+    static const uint32_t fits[][2] = {
+        { 64U, 48U }, { 1024U, 768U }, { 1280U, 720U }, { 1280U, 800U },
+        { 2047U, 512U }, { 512U, 2047U }
+    };
+    static const uint32_t refused[][2] = {
+        { 0U, 48U }, { 64U, 0U }, { 5000U, 48U }, { 2048U, 1U }, { 1U, 2048U },
+        { 1024U, 1024U }, { 1280U, 1024U }, { 1920U, 1080U }
+    };
+    size_t i;
 
-    /* Invalid dimensions */
-    assert(mw_host_create(0, 48) == NULL);
-    assert(mw_host_create(64, 0) == NULL);
-    assert(mw_host_create(5000, 48) == NULL);
+    for (i = 0; i < sizeof(fits) / sizeof(fits[0]); ++i) {
+        mw_ctx *c = mw_host_create(fits[i][0], fits[i][1]);
+        assert(c != NULL);
+        mw_host_destroy(c);
+    }
+    for (i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        assert(mw_host_create(refused[i][0], refused[i][1]) == NULL);
 
     printf("PASS: test_create_destroy\n");
 }

@@ -101,7 +101,9 @@ The runtime admits one app GL binding at a time. The
 display-id checks. The runtime acquires the module, validates its registration and binds the
 context. Failure returns `NULL` to the app; the internal helper reports
 `AAR_E_NOSYS` for an unavailable module and `AAR_E_BUSY` for an existing
-binding. There is no resident GL fallback.
+binding. There is no resident GL fallback. The bound display surface has the
+[size limit of a wire context](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create);
+a larger surface makes the bind fail with `AAR_E_INVAL`.
 
 The module's app wrappers bracket front-end calls with the firmware API guard.
 Swap uses the app-host display and flip callbacks. Unbind, app stop and fault

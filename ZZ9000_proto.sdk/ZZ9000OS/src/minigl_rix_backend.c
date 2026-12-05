@@ -3207,8 +3207,7 @@ static int backend_stencil_target_valid(const MiniGLRixBackend *backend,
 
     return backend->driver.stencil_bits == RIX_STENCIL_BITS &&
            address != 0U && (address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) == 0U &&
-           width <= 0x7ffU && height <= 0x7ffU &&
-           pixels != 0U && pixels <= 0xfffffU && pixels - 1U <= UINT32_MAX - address;
+           minigl_target_size_valid(width, height) && pixels - 1U <= UINT32_MAX - address;
 }
 
 static int backend_target_changed(const MiniGLRixBackend *backend,
@@ -3412,9 +3411,7 @@ static int backend_emit_native_clear(RixCmdWriter *writer,
 
 static int backend_emit_frame_head(const MiniGLRixBackend *backend, RixCmdWriter *writer)
 {
-    uint32_t pixels = (uint32_t)backend->width * (uint32_t)backend->height;
-
-    return pixels != 0U && pixels <= 0x000fffffU &&
+    return minigl_target_size_valid(backend->width, backend->height) &&
            rix_cmd_resolution(writer, backend->width, backend->height) &&
            rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR, backend->color_address) &&
            rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address) &&

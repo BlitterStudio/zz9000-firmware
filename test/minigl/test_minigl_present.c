@@ -72,7 +72,7 @@ int main(void)
     assert(!minigl_present_copy(&p,src,vram,sizeof(vram)));
     p.dest_offset=0x10008; p.dest_format=99;
     assert(!minigl_present_copy(&p,src,vram,sizeof(vram)));
-    p.dest_format=0; p.target_width=ZZ9K_MINIGL_MAX_WIDTH+1;
+    p.dest_format=0; p.target_width=ZZ9K_MINIGL_MAX_SIDE+1;
     assert(!minigl_present_copy(&p,src,vram,sizeof(vram)));
     assert(memcmp(vram,unchanged,sizeof(vram))==0);
     puts("MiniGL presentation: explicit pitch, 8 pixel formats, cliprects and bounds passed");

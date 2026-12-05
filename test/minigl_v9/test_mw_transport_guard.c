@@ -182,6 +182,7 @@ static void test_ring_reject_survives_next_success_and_reopen(void)
     uint8_t *packet = g_window + MW_WINDOW_SLOT0_OFFSET + MW_WINDOW_SLOT_STRIDE_Z3;
     uint32_t first, reopened;
 
+    assert((uint32_t)mw_service_open(1280, 1024, 1, &first) == MW_STATUS_INVALID && first == 0U);
     assert(mw_service_open(8, 8, 1, &first) == MW_STATUS_OK);
     set_host_u32(&ctrl->op_handle, first);
     set_host_u32(&ctrl->producer_seq, 1U); /* slot 0 has no packet */
