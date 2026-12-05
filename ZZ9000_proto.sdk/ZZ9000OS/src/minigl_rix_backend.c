@@ -3936,8 +3936,11 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         !backend_stencil_target_valid(backend, width, height))
         return 0;
     mapped_state = backend->state;
-    if (backend->stencil_target_address != 0U &&
-        (mapped_state.color_mask & 7U) != 0U &&
+    /* RasterIX applies the colour mask to whole bytes of the RGB565 pixel,
+     * and red, green and blue share those bytes: with green masked on a
+     * direct P96 target, red was not written either.  Only all of red,
+     * green and blue or none of them is exact; alpha is not stored. */
+    if ((mapped_state.color_mask & 7U) != 0U &&
         !backend_full_rgb_mask(mapped_state.color_mask)) {
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
@@ -4802,7 +4805,8 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
                (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ||
                (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) != 0U ||
                mask == 0U ||
-               ((mask & GL_COLOR_BUFFER_BIT) != 0U && (backend->state.color_mask & 0xfU) != 0xfU)) {
+               ((mask & GL_COLOR_BUFFER_BIT) != 0U &&
+                !backend_full_rgb_mask(backend->state.color_mask))) {
         return 0;
     } else {
         scissored = (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U;

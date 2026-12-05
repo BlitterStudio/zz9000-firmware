@@ -201,6 +201,15 @@ A name reserved by `GenLists` is not yet a list. Deletion clears the
 definition. Material changes keep the immediate renderer's behavior: it
 samples material state at `End` for the `Begin`/`End` block.
 
+### RasterIX colour mask
+
+RasterIX applies the colour mask to whole bytes of its RGB565 pixels, and
+red, green and blue share those bytes. A draw or clear whose colour mask
+keeps some of red, green and blue but not all of them runs on the CPU; with
+green masked RasterIX also left red unwritten. A draw with all three on or
+all three off, and a colour clear with all three on, run on RasterIX
+whatever the mask says for alpha, which RGB565 does not store.
+
 ### RasterIX flat shading and REPLACE alpha
 
 A draw runs on RasterIX only where it gives the colours the CPU rasterizer

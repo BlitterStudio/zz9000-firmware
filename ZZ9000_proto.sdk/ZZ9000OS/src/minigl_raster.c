@@ -5771,8 +5771,9 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         minigl_rix_backend_log_context_backend(&g_rix);
     }
     if (minigl_rix_backend_available(&g_rix) && rix_clear_replaces_targets(clear_mask) &&
-        (g_state.color_mask & 0xfU) == 0xfU) {
-        /* RasterIX rewrites both targets in full: drop CPU-format copies. */
+        (g_state.color_mask & 7U) == 7U) {
+        /* RasterIX rewrites both targets in full (RGB565 keeps no alpha):
+         * drop CPU-format copies. */
         rix_cpu_dirty_release(g_buffers.color, 1);
         rix_cpu_dirty_release(g_buffers.depth, 1);
     }
