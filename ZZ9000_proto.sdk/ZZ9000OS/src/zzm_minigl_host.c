@@ -139,10 +139,11 @@ static void graphics_fifo_write(void *context, uint32_t offset, uint32_t value)
 static void graphics_cache_clean(void *context, uintptr_t address, size_t bytes)
 {
     (void)context;
-    /* P96 scanout is completed by vblank's way flush; avoid a redundant L2
-     * walk here. Other MiniGL buffers use the serialized l2_maint path. */
+    /* Scanout reads DDR, and core 0's vblank way flush is too late for the
+     * refresh in progress: clean P96 spans through L1 and L2 now, keeping
+     * the lines for the next frame's writes. */
     if (graphics_p96_span(address, bytes))
-        Xil_L1DCacheFlushRange((INTPTR)address, (u32)bytes);
+        l2_maint_dcache_clean_range((intptr_t)address, (uint32_t)bytes);
     else
         Xil_DCacheFlushRange((INTPTR)address, (u32)bytes);
 }
