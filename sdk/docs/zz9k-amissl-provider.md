@@ -22,7 +22,7 @@ operation timings and measurement method.
 The provider opens the board once during initialization and queries
 `ZZ9K_SERVICE_CRYPTO`. It advertises an algorithm only when the corresponding
 firmware capability is available. If opening the board, querying the service,
-or allocating the initial 32-byte `ZZ9K_ALLOC_HOST_WINDOW` buffer fails, the
+or allocating the initial 192-byte `ZZ9K_ALLOC_HOST_WINDOW` buffer fails, the
 provider loads without hardware algorithms and AmiSSL uses `default`.
 
 | OpenSSL operation | Board operation | Capability gate | Fallback |
@@ -159,13 +159,25 @@ provider still registers, but exposes no hardware algorithms and AmiSSL uses
 `ENV:ZZ9K_OFFLOAD_TIMEOUT_MS` sets the board polling timeout. Its default is
 250 ms. Empty, invalid, or non-positive values use the default.
 
-The offload context keeps shared scratch buffers and expands them in exact
-16-byte-aligned capacities. Each allocation uses `ZZ9K_ALLOC_HOST_WINDOW`.
-On Zorro II, that heap is shared by CPU-visible SDK clients, so concurrent
-image, archive, audio, or DataType work can prevent a later allocation. AEAD,
-P-256, ECDSA, and RSA operations use their documented default-provider
-fallbacks in that case. X25519 reports an operation failure after it has been
-advertised.
+Each operation places its inputs and output in one shared buffer at 16-byte
+aligned offsets, allocated with `ZZ9K_ALLOC_HOST_WINDOW`. The buffer allocated
+at open holds every key exchange and ECDSA P-256 verification and normally
+stays for the life of the provider context, so X25519 does not need a later
+allocation. AEAD records and RSA verification need more room. On Zorro III
+the buffer grows to the exact size once and stays. On Zorro II the host
+window is shared by every CPU-visible SDK client, so such an operation
+allocates a buffer of its own and frees it before it returns; each AmiSSL
+task keeps only its 192 bytes. If the window cannot supply that buffer
+because image, archive, audio, DataType or other TLS work is using it, AEAD
+and RSA operations use their documented default-provider fallbacks. An AEAD
+record needs a buffer of about twice its size and falls back whenever the
+largest free block is smaller than that.
+
+After an operation times out, the card may still be working on its buffer,
+so the provider does not use that buffer again. It frees it, or waits until
+the card releases it; until then every offload operation of that context
+fails at once, X25519 included, and the others use their fallbacks. A new
+192-byte buffer is allocated by the next operation that needs it.
 
 On Zorro II, current generation-2 2 MiB and 4 MiB layouts expose a 16 KiB host window. Generation-1 layouts exposed 64 KiB; the generation-2 reduction reserves space for the Z2 audio direct-ring grant. See [Zorro II service support](zz9k-zorro2-services.md) for the layout and release-set requirements.
 
