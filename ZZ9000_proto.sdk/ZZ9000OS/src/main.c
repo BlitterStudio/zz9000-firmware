@@ -2866,6 +2866,11 @@ int main() {
 						/* The gamma an Amiga reset restores, same
 						 * 0 = no LUT stage convention as key 35. */
 						value = video_gamma_boot_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_P2D_MASK) {
+						/* OP_P2D_MASK is in this image. */
+						value = ZZ_P2D_MASK_ABI;
+						present = 1;
 					} else if (config_query_key >=
 					           ZZ_CONFIG_KEY_VCAP_GEOMETRY_REQUEST_WIDTH &&
 					           config_query_key <=

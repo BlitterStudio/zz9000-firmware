@@ -120,6 +120,11 @@ enum zz_config_key {
 	 * a runtime gamma across an Amiga reset, so its presence tells a
 	 * client the restore happens. */
 	ZZ_CONFIG_KEY_GAMMA_BOOT = 40,
+	/* Runtime capability, query only: present when the firmware has the
+	 * GFXData op OP_P2D_MASK, with value ZZ_P2D_MASK_ABI (gfx.h,
+	 * docs/p2d-mask.md). Absent on older firmware, which ignores the
+	 * opcode. */
+	ZZ_CONFIG_KEY_P2D_MASK = 41,
 	ZZ_CONFIG_KEY_NUM
 };
 

@@ -1036,6 +1036,141 @@ static void test_p2d(void)
 	check_frame("p2d_rect invert native");
 }
 
+/* The bit of the OP_P2D_MASK mask plane for destination pixel (x, y) of a
+ * blit from sx: the plane after min(planes, 8) source planes, addressed
+ * like them. */
+static int ref_mask_bit(const uint8_t *plane_data, uint8_t planes,
+	uint16_t src_line_pitch, int h, int sx, int x, int y)
+{
+	uint32_t plane_size = (uint32_t)src_line_pitch * h;
+	const uint8_t *m = plane_data + (size_t)plane_size * (planes > 8 ? 8 : planes);
+	int bit_pos = sx + x;
+
+	return (m[(size_t)(y % h) * src_line_pitch + (bit_pos / 8) % src_line_pitch] &
+		(0x80 >> (bit_pos & 7))) != 0;
+}
+
+/* expected_fb holds the unmasked result: put back the pixels of before
+ * where the mask bit is 0. */
+static void ref_apply_mask(const uint32_t *before, const uint8_t *plane_data,
+	uint8_t planes, uint16_t src_line_pitch, int h, int sx, int dx, int dy,
+	int w, uint32_t color_format)
+{
+	for (int yy = 0; yy < h; yy++) {
+		for (int xx = 0; xx < w; xx++) {
+			if (ref_mask_bit(plane_data, planes, src_line_pitch, h, sx, xx, yy))
+				continue;
+			put_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, color_format,
+				get_pixel((uint32_t *)before, FB_PITCH_WORDS, dx + xx, dy + yy,
+					color_format));
+		}
+	}
+}
+
+static void test_p2d_mask(void)
+{
+	enum {
+		M_W = 37,
+		M_H = 12,
+		M_PITCH = 8,
+		M_MAX_PLANES = 8,
+		M_BYTES = 256 * 4 + (M_MAX_PLANES + 1) * M_PITCH * M_H,
+	};
+	static uint32_t before[FB_WORDS];
+	uint8_t data[M_BYTES];
+	uint32_t *pal = (uint32_t *)data;
+	uint8_t *planes = data + 256 * 4;
+	static const struct {
+		const char *name;
+		uint8_t planes, mode, sx;
+		uint32_t format;
+	} cases[] = {
+		{ "p2d_rect_masked src 32, sx 3", 8, MINTERM_SRC, 3, MNTVA_COLOR_32BIT },
+		{ "p2d_rect_masked src 16, aligned, 4 planes", 4, MINTERM_SRC, 0, MNTVA_COLOR_16BIT565 },
+		{ "p2d_rect_masked notsrc 32, 3 planes", 3, MINTERM_NOTSRC, 5, MNTVA_COLOR_32BIT },
+		{ "p2d_rect_masked eor 32", 8, MINTERM_EOR, 2, MNTVA_COLOR_32BIT },
+		{ "p2d_rect_masked invert 32", 8, MINTERM_INVERT, 1, MNTVA_COLOR_32BIT },
+	};
+
+	for (int i = 0; i < 256; i++)
+		pal[i] = 0xff000000u | (uint32_t)(i * 0x00010101u);
+
+	for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+		uint8_t np = cases[c].planes;
+		uint8_t *mask_plane = planes + (size_t)np * M_PITCH * M_H;
+		const int dx = 9, dy = 6;
+
+		make_planar(planes, np + 1, M_PITCH, M_H, 0x5101 + (uint32_t)c);
+		/* whole-byte 0x00 and 0xff runs next to mixed bytes, so the 8-pixel
+		 * path meets all three cases */
+		for (int y = 0; y < M_H; y++) {
+			mask_plane[y * M_PITCH + 1] = 0xff;
+			mask_plane[y * M_PITCH + 2] = 0x00;
+		}
+		seed_frame(0x5110 + (uint32_t)c);
+		/* EOR reads the destination back through the palette */
+		if (cases[c].mode == MINTERM_EOR) {
+			for (int y = 0; y < FB_H; y++) {
+				for (int x = 0; x < FB_W; x++) {
+					uint32_t px = pal[(x * 7 + y) & 0xff];
+					put_pixel(actual_fb, FB_PITCH_WORDS, x, y, cases[c].format, px);
+					put_pixel(expected_fb, FB_PITCH_WORDS, x, y, cases[c].format, px);
+				}
+			}
+		}
+		memcpy(before, expected_fb, sizeof(before));
+
+		p2d_rect_masked(cases[c].sx, 0, dx, dy, M_W, M_H, cases[c].mode, np, 0xff,
+			0xff, 0x00ffffff, M_PITCH, data, cases[c].format);
+		if (cases[c].mode == MINTERM_INVERT) {
+			for (int y = dy; y < dy + M_H; y++)
+				for (int x = dx; x < dx + M_W; x++)
+					row32(expected_fb, FB_PITCH_WORDS, y)[x] ^= 0x00ffffff;
+		} else {
+			ref_p2d_rect(cases[c].sx, 0, dx, dy, M_W, M_H, M_H, cases[c].mode, np,
+				0xff, M_PITCH, data, cases[c].format);
+		}
+		ref_apply_mask(before, planes, np, M_PITCH, M_H, cases[c].sx, dx, dy, M_W,
+			cases[c].format);
+		check_frame(cases[c].name);
+	}
+
+	/* The mask plane is part of the source: one byte short, nothing is drawn,
+	 * INVERT (which reads no source plane) included. */
+	for (int short_by = 0; short_by <= 1; short_by++) {
+		const uint8_t modes[] = { MINTERM_SRC, MINTERM_INVERT };
+		const size_t span = 256 * 4 + (size_t)(4 + 1) * M_PITCH * M_H;
+
+		make_planar(planes, 5, M_PITCH, M_H, 0x5120);
+		for (size_t m = 0; m < sizeof(modes); m++) {
+			char name[80];
+
+			seed_frame(0x5130 + (uint32_t)(short_by * 2 + m));
+			memcpy(before, expected_fb, sizeof(before));
+			set_src_window(data, data + span - short_by);
+			p2d_rect_masked(0, 0, 4, 3, M_W, M_H, modes[m], 4, 0xff, 0xff,
+				0x00ffffff, M_PITCH, data, MNTVA_COLOR_32BIT);
+			set_src_window(NULL, NULL);
+			if (!short_by) {
+				if (modes[m] == MINTERM_INVERT) {
+					for (int y = 3; y < 3 + M_H; y++)
+						for (int x = 4; x < 4 + M_W; x++)
+							row32(expected_fb, FB_PITCH_WORDS, y)[x] ^= 0x00ffffff;
+				} else {
+					ref_p2d_rect(0, 0, 4, 3, M_W, M_H, M_H, modes[m], 4, 0xff,
+						M_PITCH, data, MNTVA_COLOR_32BIT);
+				}
+				ref_apply_mask(before, planes, 4, M_PITCH, M_H, 0, 4, 3, M_W,
+					MNTVA_COLOR_32BIT);
+			}
+			snprintf(name, sizeof(name), "p2d_rect_masked %s %s",
+				modes[m] == MINTERM_SRC ? "src" : "invert",
+				short_by ? "dropped one byte short" : "drawn at exact span");
+			check_frame(name);
+		}
+	}
+}
+
 static void test_template(void)
 {
 	enum {
@@ -2177,6 +2312,7 @@ static void run_tests(void)
 	test_lines_pattern();
 	test_planar();
 	test_p2d();
+	test_p2d_mask();
 	test_template();
 	test_pattern();
 	test_acc_blit();

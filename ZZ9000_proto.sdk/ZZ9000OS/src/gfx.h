@@ -87,6 +87,9 @@ void draw_line_solid(int16_t rect_x1, int16_t rect_y1, int16_t rect_x2, int16_t 
 
 void p2c_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src);
 void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format);
+/* p2d_rect with a mask plane after the source planes: a pixel is written
+ * only where its mask bit is 1 (OP_P2D_MASK, docs/p2d-mask.md). */
+void p2d_rect_masked(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format);
 void yuv422_to_rgb_rect(int16_t phase, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t variant, uint8_t color_format, uint16_t src_pitch, uint8_t *src);
 void overlay_composite_frame(uint8_t *dst, uint32_t dst_pitch, const uint8_t *screen, uint32_t screen_pitch, uint16_t scr_w, uint16_t scr_h, uint8_t color_format, const uint8_t *src, uint16_t src_pitch, uint16_t src_w, uint16_t src_h, uint8_t variant, int16_t dst_x, int16_t dst_y, int16_t dst_w, int16_t dst_h, uint32_t key_native, uint8_t key_enabled);
 void overlay_composite_planar420_frame(uint8_t *dst, uint32_t dst_pitch,
@@ -647,8 +650,15 @@ enum gfx_dma_op {
   OP_SET_PALETTE,
   OP_WRITE_YUV,
   OP_VIDEO_OVERLAY,
+  /* OP_P2D with a mask plane after the source planes (docs/p2d-mask.md).
+   * Clients check ZZ_CONFIG_KEY_P2D_MASK first: older firmware ignores
+   * the opcode and draws nothing. */
+  OP_P2D_MASK,
   OP_NUM,
 };
+
+/* Value of ZZ_CONFIG_KEY_P2D_MASK: the OP_P2D_MASK layout revision. */
+#define ZZ_P2D_MASK_ABI 1U
 
 enum gfx_acc_op {
   ACC_OP_NONE,
