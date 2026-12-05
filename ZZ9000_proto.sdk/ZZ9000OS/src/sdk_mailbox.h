@@ -403,6 +403,9 @@ typedef char SDKAudioVoiceUploadPayload_must_be_48_bytes[
 /* P-256 keygen (scalar*G -> full point) via the KX KEYGEN flag. Distinct from
  * CRYPTO_P256 (derive only), which shipped without keygen. */
 #define SDK_SERVICE_FLAG_CRYPTO_P256_KEYGEN (1U << 21)
+/* Modular exponentiation (SDK_OP_CRYPTO_MODPOW) for moduli up to
+ * SDK_MODPOW_MAX_BYTES. */
+#define SDK_SERVICE_FLAG_CRYPTO_MODPOW      (1U << 22)
 
 /* Crypto verify payload: 48 bytes to match the inline mailbox entry size and
  * the SDK ZZ9KCryptoVerifyPayload byte-for-byte. All fields are big-endian
@@ -424,6 +427,29 @@ struct SDKCryptoVerifyPayload {
 	uint8_t key_offset[4];
 	uint8_t key_length[4];
 	uint8_t reserved[8];
+};
+
+/* Modular exponentiation: dst = base^exp mod m. base and dst are mod_length
+ * bytes and exp is exp_length bytes, all big-endian unsigned; the modulus
+ * must be odd and greater than 1 and the base lower than the modulus. It
+ * runs only on core 1 (TASK_LONG): when core 1 cannot take it the front
+ * answers BUSY instead of computing on core 0. 48 bytes, matching the SDK
+ * ZZ9KCryptoModPowPayload byte for byte; flags must be 0. */
+#define SDK_OP_CRYPTO_MODPOW           0x0805U
+
+struct SDKCryptoModPowPayload {
+	uint8_t base_handle[4];
+	uint8_t base_offset[4];
+	uint8_t exp_handle[4];
+	uint8_t exp_offset[4];
+	uint8_t exp_length[4];
+	uint8_t mod_handle[4];
+	uint8_t mod_offset[4];
+	uint8_t mod_length[4];
+	uint8_t dst_handle[4];
+	uint8_t dst_offset[4];
+	uint8_t flags[4];
+	uint8_t reserved[4];
 };
 
 #define SDK_OP_DIAG_READ               0x0900U

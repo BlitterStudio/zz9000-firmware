@@ -526,6 +526,9 @@ static uint32_t zz9k_lib_voice_write(REG(a6, struct ZZ9KBase *base),
 static int zz9k_lib_voice_get_status(REG(a6, struct ZZ9KBase *base),
                                      REG(a0, ZZ9KVoiceSession *session),
                                      REG(a1, ZZ9KVoiceStatus *status));
+static int zz9k_lib_crypto_modpow(REG(a6, struct ZZ9KBase *base),
+                                  REG(a0, const ZZ9KCryptoModPowDesc *desc),
+                                  REG(a1, ZZ9KCryptoResult *result));
 
 static const APTR zz9k_lib_vectors[] = {
   (APTR)zz9k_lib_open,
@@ -592,6 +595,7 @@ static const APTR zz9k_lib_vectors[] = {
   (APTR)zz9k_lib_voice_upload,
   (APTR)zz9k_lib_voice_write,
   (APTR)zz9k_lib_voice_get_status,
+  (APTR)zz9k_lib_crypto_modpow,
   (APTR)-1
 };
 
@@ -2439,6 +2443,19 @@ static int zz9k_lib_crypto_kx(REG(a6, struct ZZ9KBase *base),
     return status;
   }
   status = ZZ9KCryptoKeyExchange(&base->core, desc, result);
+  zz9k_lib_leave(base);
+  return status;
+}
+
+static int zz9k_lib_crypto_modpow(REG(a6, struct ZZ9KBase *base),
+                                  REG(a0, const ZZ9KCryptoModPowDesc *desc),
+                                  REG(a1, ZZ9KCryptoResult *result))
+{
+  int status = zz9k_lib_enter(base);
+  if (status != ZZ9K_STATUS_OK) {
+    return status;
+  }
+  status = ZZ9KCryptoModPow(&base->core, desc, result);
   zz9k_lib_leave(base);
   return status;
 }

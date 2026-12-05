@@ -176,6 +176,7 @@ int main(int argc, char **argv)
     "zz9k_lib_crypto_aead",
     "zz9k_lib_crypto_aead_batch",
     "zz9k_lib_crypto_kx",
+    "zz9k_lib_crypto_modpow",
     "zz9k_lib_fill_surface",
     "zz9k_lib_copy_surface"
   };

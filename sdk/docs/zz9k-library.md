@@ -2,7 +2,7 @@
 
 `zz9k.library` is the AmigaOS 3.x API for SDK v2. It serializes mailbox requests for Amiga-side programs and provides synchronous, asynchronous, and message-port calls for the firmware services described below. New programs should use the library instead of programming mailbox registers directly.
 
-The current interface is `zz9k.library` version 2, revision 44 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION`, and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 requires firmware with service discovery. Query capabilities and the service descriptor before using an optional operation.
+The current interface is `zz9k.library` version 2, revision 45 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION`, and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 requires firmware with service discovery. Query capabilities and the service descriptor before using an optional operation.
 
 ## Contents
 
@@ -116,8 +116,8 @@ either.
 
 The service task releases the opener record and the client id of a task that
 is gone without `CloseLibrary()`. Revision 42 added the voice engine calls at
-`-354` to `-384`; the vector table ends at `ZZ9KVoiceGetStatus`, 60 public
-functions.
+`-354` to `-384`. Revision 45 added `ZZ9KCryptoModPow()` at `-390`, where the
+vector table now ends: 61 public functions.
 
 ## ARM app client
 
@@ -472,7 +472,7 @@ All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The se
 | Image | `0x0400` SCALE_IMAGE, `0x0401` DECODE_JPEG, `0x0402` DECODE_PNG (one-shot; needs `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT`), `0x0403` DECODE_GIF (reserved; always `UNSUPPORTED`), `0x0404` IMAGE_SESSION_BEGIN, `0x0405` IMAGE_SESSION_FEED, `0x0406` IMAGE_SESSION_CLOSE, `0x0407` SCALE_IMAGE_CLIPPED, `0x0408` IMAGE_ANIMATION_FRAME_NEXT, `0x0409` IMAGE_ANIMATION_FRAME_PRESENT, `0x040a` IMAGE_ANIMATION_FRAME_RETIRE, `0x040b` IMAGE_ANIMATION_RESTART |
 | Audio | `0x0500` DECODE_MP3, `0x0501` MIX_AUDIO, `0x0502` RESAMPLE_AUDIO, `0x0503` STREAM_BEGIN, `0x0504` STREAM_FEED, `0x0505` STREAM_READ, `0x0506` STREAM_CLOSE, `0x0507` STREAM_PLAY, `0x0508` STREAM_STOP, `0x0509`–`0x050e` control and metering, `0x0512` FABRIC_STATE_GET, `0x0513` RING_ACQUIRE, `0x0514` RING_RELEASE, `0x0515` STREAM_GAIN, `0x0516` STREAM_BEGIN_EX, `0x0517` OUTPUT_CLOCK, `0x0518` VOICE_OPEN, `0x0519` VOICE_CLOSE, `0x051a` VOICE_RESET, `0x051b` VOICE_UPLOAD |
 | Codec | `0x0600` DECOMPRESS, `0x0601` DECOMPRESS_TEST, `0x0602` STREAM_BEGIN, `0x0603` STREAM_READ, `0x0604` STREAM_CLOSE, `0x0605` STREAM_FEED, `0x0606` DECOMPRESS_BATCH |
-| Crypto | `0x0800` HASH, `0x0801` STREAM, `0x0802` AEAD, `0x0803` KX, `0x0804` VERIFY |
+| Crypto | `0x0800` HASH, `0x0801` STREAM, `0x0802` AEAD, `0x0803` KX, `0x0804` VERIFY, `0x0805` MODPOW |
 | Diagnostics | `0x0900` DIAG_READ, `0x0901` DIAG_TIMING, `0x0902` DIAG_SCHED, `0x0903` DIAG_MEMORY |
 | Module | `0x0a00` MODULE_STATUS |
 | Video | `0x0b00`–`0x0b03` reserved (retired video-session ops, answered `ZZ9K_STATUS_UNSUPPORTED`); `0x0b04`–`0x0b10` media-session begin/write/decode/audio-read/present/discard/status/audio-bind/audio-unbind/close/output-config/subpicture/refresh |
@@ -2195,6 +2195,34 @@ matching crypto service flags: `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` or
 verify. Library callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_KX` for
 key exchange and `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` for verify.
 
+## Crypto Modular Exponentiation
+
+`ZZ9KCryptoModPow()` computes `dst = base^exp mod modulus` on the card for a
+modulus of up to 4096 bits. The call is at `-390` (`ZZ9K_LVO_CRYPTO_MODPOW`),
+takes its descriptor in a0 and the result in a1, and returns a
+`ZZ9K_STATUS_*` code.
+
+```c
+ZZ9KCryptoModPowDesc desc;
+ZZ9KCryptoResult result;
+
+/* 3072-bit modulus, 1024-bit exponent. */
+if (zz9k_crypto_build_modpow_desc(&desc, base.handle, 0,
+                                  exp.handle, 0, 128,
+                                  mod.handle, 0, 384,
+                                  out.handle, 0)) {
+  status = ZZ9KCryptoModPow(&desc, &result);
+}
+```
+
+The value rules, the `BUSY` answer when core 1 cannot take the call, and the
+timings measured on a card are in
+[the crypto guide](zz9k-crypto-acceleration.md#modular-exponentiation).
+
+Gate on `ZZ9K_CAP_CRYPTO`, on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW` in the crypto
+service flags, and on `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` (45) for the
+library vector. `zz9k_crypto_modpow()` is the host transport equivalent.
+
 ## Async Calls
 
 For AmigaOS programs, prefer event-driven message-port completion. Include
@@ -2286,9 +2314,10 @@ Use the named minimum-revision constant whenever an application requires an LVO 
 | 37 | `ZZ9K_LIBRARY_MIN_REVISION_SYNC_CONCURRENT` | A synchronous caller holds the transport lock only to submit, drain, route, or cancel. Its pending record has an owner signal, so another drainer wakes it after routing its completion. |
 | 38 | `ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM` | Per-opener client ids and `ZZ9K_OP_CLIENT_RELEASE`; the final `CloseLibrary()` resubmits the release while the firmware answers `BUSY` and reclaims that opener's owned SDK resources after worker quiescence |
 | 40 | None | The service task releases the opener record and the client id of a task that is gone without `CloseLibrary()` |
-| 42 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` | The voice engine calls `ZZ9KVoiceOpen()`, `ZZ9KVoiceClose()`, `ZZ9KVoiceReset()`, `ZZ9KVoiceUpload()`, `ZZ9KVoiceWrite()` and `ZZ9KVoiceGetStatus()` at `-354` to `-384`; the vector table ends at `ZZ9KVoiceGetStatus`. See [the voice engine guide](zz9k-voice.md) |
+| 42 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` | The voice engine calls `ZZ9KVoiceOpen()`, `ZZ9KVoiceClose()`, `ZZ9KVoiceReset()`, `ZZ9KVoiceUpload()`, `ZZ9KVoiceWrite()` and `ZZ9KVoiceGetStatus()` at `-354` to `-384`. See [the voice engine guide](zz9k-voice.md) |
 | 43 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_LOW_LATENCY` | `ZZ9KVoiceOpen()` accepts `ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY`; no new calls. See [the voice engine guide](zz9k-voice.md) |
 | 44 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` | Every request an opener's task makes carries its client id, the Voice API calls and their buffer allocations included; before, only `ZZ9KCall()` and `ZZ9KCallAsync()` did. A voice session is owned by its opener, and the opener's release closes it. No new calls. See [the voice engine guide](zz9k-voice.md) |
+| 45 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` | `ZZ9KCryptoModPow()` at `ZZ9K_LVO_CRYPTO_MODPOW` (`-390`), a constant-time modular exponentiation for a modulus of up to 4096 bits. The vector table now ends here, at 61 public functions. Firmware support is separate: gate on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW` |
 
 ### Async submission and wait helpers
 

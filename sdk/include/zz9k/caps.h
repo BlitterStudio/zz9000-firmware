@@ -174,7 +174,7 @@ static inline uint32_t zz9k_known_service_flag_count(uint32_t service_id)
     return 19U;
   }
   if (service_id == ZZ9K_SERVICE_CRYPTO) {
-    return 5U;
+    return 6U;
   }
   if (service_id == ZZ9K_SERVICE_VIDEO) {
     return 20U;
@@ -314,6 +314,8 @@ static inline uint32_t zz9k_known_service_flag(uint32_t service_id,
     switch (index) {
     case 4:
       return ZZ9K_SERVICE_FLAG_CRYPTO_X25519;
+    case 5:
+      return ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW;
     default:
       return 0U;
     }
@@ -569,6 +571,8 @@ static inline const char *zz9k_service_flag_name(uint32_t service_id,
     switch (service_flag) {
     case ZZ9K_SERVICE_FLAG_CRYPTO_X25519:
       return "x25519";
+    case ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW:
+      return "modpow";
     default:
       return 0;
     }

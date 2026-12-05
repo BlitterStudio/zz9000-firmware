@@ -261,6 +261,74 @@ static int test_verify_descriptor(void)
   return 0;
 }
 
+static int test_modpow_descriptor(void)
+{
+  ZZ9KCryptoModPowDesc desc;
+
+  /* 3072-bit modulus, 1024-bit exponent: fields land where they belong. */
+  memset(&desc, 0xA5, sizeof(desc));
+  if (!zz9k_crypto_build_modpow_desc(&desc, 1U, 4U, 2U, 8U, 128U,
+                                     3U, 12U, 384U, 5U, 16U))
+    return 1;
+  if (desc.base_handle != 1U || desc.base_offset != 4U) return 2;
+  if (desc.exp_handle != 2U || desc.exp_offset != 8U ||
+      desc.exp_length != 128U)
+    return 3;
+  if (desc.mod_handle != 3U || desc.mod_offset != 12U ||
+      desc.mod_length != 384U)
+    return 4;
+  if (desc.dst_handle != 5U || desc.dst_offset != 16U) return 5;
+  if (desc.flags != 0U) return 6;
+
+  /* The 4096-bit limit is accepted. */
+  if (!zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U,
+                                     ZZ9K_CRYPTO_MODPOW_MAX_BYTES,
+                                     3U, 0U, ZZ9K_CRYPTO_MODPOW_MAX_BYTES,
+                                     5U, 0U))
+    return 7;
+  if (desc.mod_length != 512U || desc.exp_length != 512U) return 8;
+  /* Smallest lengths are accepted too. */
+  if (!zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 1U,
+                                     3U, 0U, 1U, 5U, 0U))
+    return 9;
+
+  /* NULL descriptor. */
+  if (zz9k_crypto_build_modpow_desc(0, 1U, 0U, 2U, 0U, 128U,
+                                    3U, 0U, 384U, 5U, 0U))
+    return 10;
+
+  /* Each handle must be valid. */
+  if (zz9k_crypto_build_modpow_desc(&desc, ZZ9K_INVALID_HANDLE, 0U, 2U, 0U,
+                                    128U, 3U, 0U, 384U, 5U, 0U))
+    return 11;
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, ZZ9K_INVALID_HANDLE, 0U,
+                                    128U, 3U, 0U, 384U, 5U, 0U))
+    return 12;
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 128U,
+                                    ZZ9K_INVALID_HANDLE, 0U, 384U, 5U, 0U))
+    return 13;
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 128U,
+                                    3U, 0U, 384U, ZZ9K_INVALID_HANDLE, 0U))
+    return 14;
+
+  /* Modulus length 0 and 513 are rejected. */
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 128U,
+                                    3U, 0U, 0U, 5U, 0U))
+    return 15;
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 128U,
+                                    3U, 0U, 513U, 5U, 0U))
+    return 16;
+  /* Exponent length 0 and 513 are rejected. */
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 0U,
+                                    3U, 0U, 384U, 5U, 0U))
+    return 17;
+  if (zz9k_crypto_build_modpow_desc(&desc, 1U, 0U, 2U, 0U, 513U,
+                                    3U, 0U, 384U, 5U, 0U))
+    return 18;
+
+  return 0;
+}
+
 static int test_aes_gcm_descriptor(void)
 {
   ZZ9KCryptoAeadDesc desc;
@@ -319,6 +387,9 @@ int main(void)
 
   result = test_verify_descriptor();
   if (result) return 160 + result;
+
+  result = test_modpow_descriptor();
+  if (result) return 220 + result;
 
   result = test_aes_gcm_descriptor();
   if (result) return 190 + result;

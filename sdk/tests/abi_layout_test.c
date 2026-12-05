@@ -596,6 +596,19 @@ int main(void)
     return 93;
   }
 
+  /* ZZ9K_OP_CRYPTO_MODPOW: twelve u32 fields fill the 48-byte inline payload
+   * and the fields sit at consecutive 4-byte offsets in wire order. */
+  if (sizeof(struct ZZ9KCryptoModPowPayload) != 48U) return 170;
+  if ((int)ZZ9K_OP_CRYPTO_MODPOW != 0x0805) return 171;
+  if (ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW != (1U << 22)) return 172;
+  if (ZZ9K_CRYPTO_MODPOW_MAX_BYTES != 512U) return 173;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, base_handle) != 0U) return 174;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, exp_length) != 16U) return 175;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, mod_length) != 28U) return 176;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, dst_offset) != 36U) return 177;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, flags) != 40U) return 178;
+  if (offsetof(struct ZZ9KCryptoModPowPayload, reserved) != 44U) return 179;
+
   zz9k_put_be16(data, 0x1234U);
   if (zz9k_get_be16(data) != 0x1234U) return 1;
 

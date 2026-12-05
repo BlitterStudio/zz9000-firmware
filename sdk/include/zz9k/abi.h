@@ -260,6 +260,7 @@ enum ZZ9KOpcode {
   ZZ9K_OP_CRYPTO_AEAD = ZZ9K_SERVICE_CRYPTO + 0x02,
   ZZ9K_OP_CRYPTO_KX        = ZZ9K_SERVICE_CRYPTO + 0x03,
   ZZ9K_OP_CRYPTO_VERIFY    = ZZ9K_SERVICE_CRYPTO + 0x04,
+  ZZ9K_OP_CRYPTO_MODPOW    = ZZ9K_SERVICE_CRYPTO + 0x05,
 
   /* 0x0b00..0x0b03 were the experimental video-session ops (begin, write,
    * decode, close). They are retired and stay reserved: firmware answers
@@ -532,7 +533,10 @@ enum ZZ9KServiceFlags {
   /* P-256 keygen (scalar*G -> full 65-byte point) via the KX op's KEYGEN flag.
    * Distinct from CRYPTO_P256 (derive only): v2.2.0 advertises derive without
    * keygen, so the provider must gate ECDHE keygen offload on this bit. */
-  ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN = 1U << 21
+  ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN = 1U << 21,
+  /* Constant-time modular exponentiation (ZZ9K_OP_CRYPTO_MODPOW), up to a
+   * 4096-bit modulus. Run on ARM core 1 only; callers must gate on this bit. */
+  ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW = 1U << 22
 };
 
 /* MPEG-2 video in Program Stream (.mpg/.vob), Transport Stream (.ts) and
@@ -1809,6 +1813,23 @@ struct ZZ9KCryptoKxPayload {
   uint8_t flags[4];
   uint8_t reserved[16];
 };
+
+/* ZZ9K_OP_CRYPTO_MODPOW: dst = base^exp mod modulus. Twelve big-endian u32
+ * fields fill the 48-byte inline payload exactly. */
+typedef struct ZZ9KCryptoModPowPayload {
+  uint8_t base_handle[4];
+  uint8_t base_offset[4];
+  uint8_t exp_handle[4];
+  uint8_t exp_offset[4];
+  uint8_t exp_length[4];
+  uint8_t mod_handle[4];
+  uint8_t mod_offset[4];
+  uint8_t mod_length[4];
+  uint8_t dst_handle[4];
+  uint8_t dst_offset[4];
+  uint8_t flags[4];
+  uint8_t reserved[4];
+} ZZ9KCryptoModPowPayload;
 
 typedef struct ZZ9KCryptoVerifyPayload {
   uint8_t algorithm[4];
@@ -3486,6 +3507,10 @@ typedef enum ZZ9KCryptoVerifyAlgorithm {
 
 #define ZZ9K_CRYPTO_X25519_KEY_BYTES    32U
 #define ZZ9K_CRYPTO_X25519_SHARED_BYTES 32U
+
+/* Largest modulus (and so base and result) and exponent ZZ9K_OP_CRYPTO_MODPOW
+ * takes, in bytes: 4096 bits. */
+#define ZZ9K_CRYPTO_MODPOW_MAX_BYTES 512U
 
 /* P-256 public point is the uncompressed SEC1 form: 0x04 || X(32) || Y(32). */
 #define ZZ9K_CRYPTO_P256_POINT_BYTES   65U

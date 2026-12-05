@@ -1127,6 +1127,80 @@ static int test_crypto_kx_uses_library_context(void)
   return 0;
 }
 
+static int test_crypto_modpow_uses_library_context(void)
+{
+  struct TestMailbox mailbox;
+  ZZ9KLibrary library;
+  ZZ9KCryptoModPowDesc desc;
+  ZZ9KCryptoResult result;
+
+  init_mailbox(&mailbox);
+  if (!zz9k_crypto_build_modpow_desc(&desc, 0x40000090UL, 0U,
+                                     0x40000091UL, 0U, 128U,
+                                     0x40000092UL, 0U, 384U,
+                                     0x40000093UL, 0U)) {
+    return 1;
+  }
+  prepare_completion(&mailbox, 1, ZZ9K_OP_CRYPTO_MODPOW, ZZ9K_STATUS_OK,
+                     sizeof(ZZ9KCryptoResultPayload));
+  zz9k_put_be32(&mailbox.completion_ring[0].payload[0], 384U);
+
+  ZZ9KInit(&library);
+  if (attach_library(&library, &mailbox) != 0) return 2;
+
+  memset(&result, 0, sizeof(result));
+  if (ZZ9KCryptoModPow(&library, &desc, &result) != ZZ9K_STATUS_OK) {
+    return 3;
+  }
+  if (zz9k_get_be16(mailbox.request_ring[0].opcode) !=
+      ZZ9K_OP_CRYPTO_MODPOW) {
+    return 4;
+  }
+  if (zz9k_get_be16(mailbox.request_ring[0].payload_len) != 48U) return 5;
+  if (zz9k_get_be32(&mailbox.request_ring[0].payload[16]) != 128U ||
+      zz9k_get_be32(&mailbox.request_ring[0].payload[28]) != 384U) {
+    return 6;
+  }
+  if (result.bytes_written != 384U || result.algorithm != 0U ||
+      result.flags != 0U) {
+    return 7;
+  }
+
+  ZZ9KClose(&library);
+  return 0;
+}
+
+/* Core 1 may be unavailable: the card answers BUSY and the caller must see
+ * that status, not a result. */
+static int test_crypto_modpow_reports_busy(void)
+{
+  struct TestMailbox mailbox;
+  ZZ9KLibrary library;
+  ZZ9KCryptoModPowDesc desc;
+  ZZ9KCryptoResult result;
+
+  init_mailbox(&mailbox);
+  if (!zz9k_crypto_build_modpow_desc(&desc, 0x40000090UL, 0U,
+                                     0x40000091UL, 0U, 128U,
+                                     0x40000092UL, 0U, 384U,
+                                     0x40000093UL, 0U)) {
+    return 1;
+  }
+  prepare_completion(&mailbox, 1, ZZ9K_OP_CRYPTO_MODPOW, ZZ9K_STATUS_BUSY, 0U);
+
+  ZZ9KInit(&library);
+  if (attach_library(&library, &mailbox) != 0) return 2;
+
+  memset(&result, 0xA5, sizeof(result));
+  if (ZZ9KCryptoModPow(&library, &desc, &result) != ZZ9K_STATUS_BUSY) {
+    return 3;
+  }
+  if (result.bytes_written != 0U) return 4;
+
+  ZZ9KClose(&library);
+  return 0;
+}
+
 static int test_async_call_completes_matching_request(void)
 {
   struct TestMailbox mailbox;
@@ -2021,6 +2095,12 @@ int main(void)
 
   result = test_crypto_kx_uses_library_context();
   if (result) return 300 + result;
+
+  result = test_crypto_modpow_uses_library_context();
+  if (result) return 310 + result;
+
+  result = test_crypto_modpow_reports_busy();
+  if (result) return 320 + result;
 
   result = test_async_batch_queues_until_request_ring_fills();
   if (result) return 32 + result;

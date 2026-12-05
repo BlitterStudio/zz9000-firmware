@@ -12,6 +12,7 @@
 #include "bearssl/bearssl_block.h"
 #include "bearssl/bearssl_aead.h"
 #include "bearssl/bearssl_hash.h"
+#include "bearssl/inner.h"
 #include <string.h>
 
 typedef sdk_sha256_context_t SDKSHA256Context;
@@ -878,6 +879,51 @@ int sdk_x25519(const uint8_t scalar[32], const uint8_t point[32],
 	for (i = 0; i < 32; i++)
 		nonzero |= shared[i];
 	return ok != 0 && nonzero != 0;
+}
+
+/* One i31 integer of up to SDK_MODPOW_MAX_BYTES: a header word and 31-bit
+ * value words, rounded up to an even count as br_i31_modpow_opt does. */
+#define MODPOW_WORDS (((SDK_MODPOW_MAX_BYTES * 8U + 30U) / 31U + 2U) & ~1U)
+/* Room for the 5-bit window (2^5 + 1 temporaries) at the largest modulus. */
+#define MODPOW_TMP_WORDS (33U * MODPOW_WORDS)
+
+static uint32_t modpow_m[MODPOW_WORDS];
+static uint32_t modpow_x[MODPOW_WORDS];
+static uint32_t modpow_tmp[MODPOW_TMP_WORDS];
+
+int sdk_modpow(const uint8_t *base, const uint8_t *exp, uint32_t exp_length,
+               const uint8_t *mod, uint32_t mod_length, uint8_t *dst)
+{
+	uint32_t m0i;
+	uint32_t i;
+	uint8_t above_one;
+	int ok;
+
+	if (mod_length == 0U || mod_length > SDK_MODPOW_MAX_BYTES ||
+	    exp_length == 0U || exp_length > SDK_MODPOW_MAX_BYTES)
+		return 0;
+	/* odd, and greater than 1 */
+	if ((mod[mod_length - 1U] & 1U) == 0U)
+		return 0;
+	above_one = (uint8_t)(mod[mod_length - 1U] & 0xfeU);
+	for (i = 0; i + 1U < mod_length; i++)
+		above_one |= mod[i];
+	if (above_one == 0U)
+		return 0;
+
+	br_i31_decode(modpow_m, mod, mod_length);
+	m0i = br_i31_ninv31(modpow_m[1]);
+	ok = 0;
+	if (br_i31_decode_mod(modpow_x, base, mod_length, modpow_m) &&
+	    br_i31_modpow_opt(modpow_x, exp, exp_length, modpow_m, m0i,
+	                      modpow_tmp, MODPOW_TMP_WORDS)) {
+		br_i31_encode(dst, mod_length, modpow_x);
+		ok = 1;
+	}
+	/* the exponent is often secret: drop every intermediate */
+	memset(modpow_x, 0, sizeof(modpow_x));
+	memset(modpow_tmp, 0, sizeof(modpow_tmp));
+	return ok;
 }
 
 int sdk_p256_ecdh(const uint8_t scalar[32], const uint8_t peer_point[65],

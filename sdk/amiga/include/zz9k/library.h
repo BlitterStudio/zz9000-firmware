@@ -250,6 +250,9 @@ int ZZ9KCryptoAeadBatch(ZZ9KLibrary *library,
 int ZZ9KCryptoKeyExchange(ZZ9KLibrary *library,
                           const ZZ9KCryptoKxDesc *desc,
                           ZZ9KCryptoResult *result);
+int ZZ9KCryptoModPow(ZZ9KLibrary *library,
+                     const ZZ9KCryptoModPowDesc *desc,
+                     ZZ9KCryptoResult *result);
 int ZZ9KCryptoVerify(ZZ9KLibrary *library,
                      const ZZ9KCryptoVerifyDesc *desc,
                      int *valid);

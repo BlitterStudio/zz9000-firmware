@@ -145,6 +145,10 @@ typedef struct ZZ9KServiceInfo {
 } ZZ9KServiceInfo;
 
 #define ZZ9K_DEFAULT_TIMEOUT_TICKS 250UL
+/* Modular exponentiation takes about 0.3 s on the card for a 3072-bit modulus
+ * with a 1024-bit exponent and grows with both lengths: 30 s covers the
+ * 4096-bit limits with room to spare. */
+#define ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS 1500UL
 #define ZZ9K_OFFLOAD_TIMEOUT_MS 250UL
 #define ZZ9K_OFFLOAD_ITER_BACKSTOP 1000000UL
 #define ZZ9K_CRYPTO_BATCH_MAX_IN_FLIGHT 16U
@@ -481,6 +485,8 @@ int zz9k_crypto_aead(ZZ9KContext *ctx, const ZZ9KCryptoAeadDesc *desc,
                      ZZ9KCryptoResult *result);
 int zz9k_crypto_kx(ZZ9KContext *ctx, const ZZ9KCryptoKxDesc *desc,
                    ZZ9KCryptoResult *result);
+int zz9k_crypto_modpow(ZZ9KContext *ctx, const ZZ9KCryptoModPowDesc *desc,
+                       ZZ9KCryptoResult *result);
 int zz9k_crypto_verify(ZZ9KContext *ctx, const ZZ9KCryptoVerifyDesc *desc,
                        int *valid);
 int zz9k_crypto_aead_batch(ZZ9KContext *ctx,

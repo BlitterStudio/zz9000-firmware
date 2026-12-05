@@ -425,6 +425,13 @@ static void test_class_kx_verify_always_short(void)
   expect_int("verify_short", taskq_class_for_opcode(TASKQ_OP_CRYPTO_VERIFY, 999999u), TASK_SHORT);
 }
 
+static void test_class_modpow_always_long(void)
+{
+  /* even a tiny modulus never drains on core 0 */
+  expect_int("modpow_long_small", taskq_class_for_opcode(TASKQ_OP_CRYPTO_MODPOW, 1u), TASK_LONG);
+  expect_int("modpow_long_large", taskq_class_for_opcode(TASKQ_OP_CRYPTO_MODPOW, 512u), TASK_LONG);
+}
+
 static void test_class_data_ops_size_threshold(void)
 {
   expect_int("aead_small", taskq_class_for_opcode(TASKQ_OP_CRYPTO_AEAD, 4096u), TASK_SHORT);
@@ -814,6 +821,7 @@ int main(void)
   test_has_active_tracks_queued_and_claimed();
   test_has_active_ignores_failed();
   test_class_kx_verify_always_short();
+  test_class_modpow_always_long();
   test_class_data_ops_size_threshold();
   test_class_unknown_is_long();
   test_class_media_sessions_are_core1_long();

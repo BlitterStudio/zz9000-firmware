@@ -1370,6 +1370,17 @@ int ZZ9KCryptoKeyExchange(ZZ9KLibrary *library,
   return zz9k_crypto_kx(library->ctx, desc, result);
 }
 
+int ZZ9KCryptoModPow(ZZ9KLibrary *library,
+                     const ZZ9KCryptoModPowDesc *desc,
+                     ZZ9KCryptoResult *result)
+{
+  if (!zz9k_library_has_context(library)) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+
+  return zz9k_crypto_modpow(library->ctx, desc, result);
+}
+
 int ZZ9KCryptoVerify(ZZ9KLibrary *library,
                      const ZZ9KCryptoVerifyDesc *desc,
                      int *valid)

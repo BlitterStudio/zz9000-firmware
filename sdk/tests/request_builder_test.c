@@ -1254,6 +1254,71 @@ static int test_crypto_kx_builder_allows_p256_keygen(void)
   return 0;
 }
 
+static int test_crypto_modpow_builder_encodes_descriptor(void)
+{
+  ZZ9KCryptoModPowDesc desc;
+  ZZ9KRequest request;
+  const uint8_t *data;
+
+  if (!zz9k_crypto_build_modpow_desc(&desc, 0x11U, 0x1000U, 0x22U, 0x2000U,
+                                     128U, 0x33U, 0x3000U, 384U,
+                                     0x44U, 0x4000U))
+    return 1;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_OK) return 2;
+  if (request.entry.opcode != ZZ9K_OP_CRYPTO_MODPOW) return 3;
+  if (request.entry.opcode != 0x0805) return 4;
+  if (request.entry.payload_len != 48U) return 5;
+
+  /* Every field is big-endian at its own 4-byte slot, in wire order. */
+  data = request.entry.payload.inline_data;
+  if (zz9k_get_be32(&data[0])  != 0x11U)   return 6;
+  if (zz9k_get_be32(&data[4])  != 0x1000U) return 7;
+  if (zz9k_get_be32(&data[8])  != 0x22U)   return 8;
+  if (zz9k_get_be32(&data[12]) != 0x2000U) return 9;
+  if (zz9k_get_be32(&data[16]) != 128U)    return 10;
+  if (zz9k_get_be32(&data[20]) != 0x33U)   return 11;
+  if (zz9k_get_be32(&data[24]) != 0x3000U) return 12;
+  if (zz9k_get_be32(&data[28]) != 384U)    return 13;
+  if (zz9k_get_be32(&data[32]) != 0x44U)   return 14;
+  if (zz9k_get_be32(&data[36]) != 0x4000U) return 15;
+  if (zz9k_get_be32(&data[40]) != 0U)      return 16;
+  if (zz9k_get_be32(&data[44]) != 0U)      return 17;
+  /* 384 = 0x0180 must not be byte-swapped or truncated. */
+  if (data[28] != 0U || data[29] != 0U || data[30] != 0x01U ||
+      data[31] != 0x80U)
+    return 18;
+
+  /* The firmware answers a non-zero flags word UNSUPPORTED; the request
+   * builder passes it through instead of masking it. */
+  desc.flags = 1U;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_OK) return 19;
+  if (zz9k_get_be32(&request.entry.payload.inline_data[40]) != 1U) return 20;
+
+  /* Each of the four buffers needs a valid handle; NULL is rejected. */
+  desc.flags = 0U;
+  desc.base_handle = ZZ9K_INVALID_HANDLE;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_BAD_REQUEST)
+    return 21;
+  desc.base_handle = 0x11U;
+  desc.exp_handle = ZZ9K_INVALID_HANDLE;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_BAD_REQUEST)
+    return 22;
+  desc.exp_handle = 0x22U;
+  desc.mod_handle = ZZ9K_INVALID_HANDLE;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_BAD_REQUEST)
+    return 23;
+  desc.mod_handle = 0x33U;
+  desc.dst_handle = ZZ9K_INVALID_HANDLE;
+  if (zz9k_request_crypto_modpow(&request, &desc) != ZZ9K_STATUS_BAD_REQUEST)
+    return 24;
+  desc.dst_handle = 0x44U;
+  if (zz9k_request_crypto_modpow(0, &desc) != ZZ9K_STATUS_BAD_REQUEST)
+    return 25;
+  if (zz9k_request_crypto_modpow(&request, 0) != ZZ9K_STATUS_BAD_REQUEST)
+    return 26;
+  return 0;
+}
+
 static int test_crypto_verify_builder_encodes_descriptor(void)
 {
   ZZ9KCryptoVerifyDesc desc;
@@ -1491,6 +1556,9 @@ int main(void)
 
   result = test_crypto_kx_builder_allows_p256_keygen();
   if (result) return 260 + result;
+
+  result = test_crypto_modpow_builder_encodes_descriptor();
+  if (result) return 270 + result;
 
   result = test_crypto_verify_builder_encodes_descriptor();
   if (result) return 220 + result;

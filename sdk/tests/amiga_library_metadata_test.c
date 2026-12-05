@@ -360,6 +360,11 @@ int main(int argc, char **argv)
      "int ZZ9KVoiceGetStatus(ZZ9KVoiceSession *session, "
      "ZZ9KVoiceStatus *status);",
      "jsr -384(a6)"},
+    {"ZZ9KCryptoModPow",
+     "ZZ9KCryptoModPow(desc,result)(a0/a1)",
+     "int ZZ9KCryptoModPow(const ZZ9KCryptoModPowDesc *desc, "
+     "ZZ9KCryptoResult *result);",
+     "jsr -390(a6)"},
   };
   char *fd;
   char *clib;
@@ -408,7 +413,7 @@ int main(int argc, char **argv)
   ok &= expect_absent("clib", clib, "app_client");
   ok &= expect_absent("proto", proto, "ZZ9KApp");
   ok &= expect_absent("proto", proto, "app_client");
-  ok &= expect_absent("proto", proto, "jsr -390(a6)");
+  ok &= expect_absent("proto", proto, "jsr -396(a6)");
 
   free(fd);
   free(clib);
