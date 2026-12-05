@@ -1917,9 +1917,10 @@ static void submit_glquake_alias(mw_ctx *c)
 
     put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
     put_texture_stage(&q, 0U, GLQUAKE_ALIAS_TEXTURE, 1U, 0x2100U);
-    /* Polygon offset draws on RasterIX. Fog does not: fog with density 0
-     * changes no colour and hands this draw and the rest of the frame to
-     * the CPU. */
+    /* Polygon offset draws on RasterIX. Fog does not here: this scene loads
+     * no projection, so the clip w is not an eye distance and fog (density 0
+     * changes no colour) hands this draw and the rest of the frame to the
+     * CPU. */
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
     put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
@@ -2869,8 +2870,9 @@ static void capture_scene(const char *directory, const char *name)
     assert(snprintf(path, sizeof(path), "%s/ddr.hex", directory) > 0);
     write_ddr(path, &model);
     if (strcmp(name, "glquake_like") == 0) {
-        /* One accelerated world draw, then fog hands the alias model and
-         * everything after it to the CPU for the frame. */
+        /* One accelerated world draw, then fog without a perspective
+         * projection hands the alias model and everything after it to the
+         * CPU for the frame. */
         assert(model.submitted_count == 1U);
         assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 3U);

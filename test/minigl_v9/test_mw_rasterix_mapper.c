@@ -82,6 +82,9 @@ static int s_capture_coverage;
 static int s_capture_tex_env;
 static unsigned s_tex_env_count;
 static unsigned s_tex_clamped_draws;
+/* Fog tables, fog colour writes and feature words with the fog bit the mock
+ * has seen. */
+static unsigned s_fog_lut_count, s_fog_color_count, s_fog_feature_count;
 static uint32_t s_tex_env_words[2];
 static int s_capture_texture_words;
 static unsigned s_texture_word_count;
@@ -264,6 +267,12 @@ static void mock_render_packet(struct mock_platform *p)
             index += words;
             continue;
         }
+        if ((command & 0xf0000000U) == RIX_OP_FOG_LUT_STREAM) {
+            assert(index + 64U < p->packet_words);
+            ++s_fog_lut_count;
+            index += 64U;
+            continue;
+        }
         if ((command & 0xf0000000U) == 0x50000000U) {
             unsigned pages = command & 0x7ffffU;
 
@@ -277,6 +286,11 @@ static void mock_render_packet(struct mock_platform *p)
         }
         if ((command & 0xf0000000U) == RIX_OP_RENDER_CONFIG) {
             assert(index + 1U < p->packet_words);
+            if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_FOG_COLOR))
+                ++s_fog_color_count;
+            else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_FEATURE_ENABLE) &&
+                     (p->packet[index + 1U] & RIX_FEATURE_FOG) != 0U)
+                ++s_fog_feature_count;
             if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_COLOR_BUFFER_ADDR))
                 p->color_address = p->packet[index + 1U];
             else if (command == (RIX_OP_RENDER_CONFIG | RIX_REG_CLEAR_COLOR))
@@ -530,11 +544,47 @@ static void test_state_mapper_fallback_rules(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
-    /* 1c. Fog */
-    state.enabled_flags |= ZZ9K_MGL_STATE_FOG;
-    minigl_rix_backend_set_state(&backend, &state);
-    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
-    state.enabled_flags &= ~ZZ9K_MGL_STATE_FOG;
+    /* 1c. Fog: RasterIX fogs a perspective projection with a mode GL has, and
+     * only that.  Without a projection the backend knows of (as after a
+     * reset), or with an orthographic one, the CPU keeps the draw. */
+    {
+        float modelview[16] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                                0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+        /* glFrustum / gluPerspective with near 1 and far 100. */
+        float perspective[16] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                                  0.0f, 0.0f, -101.0f / 99.0f, -1.0f,
+                                  0.0f, 0.0f, -200.0f / 99.0f, 0.0f };
+        float ortho[16] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                            0.0f, 0.0f, -0.02f, 0.0f, 0.0f, 0.0f, -1.0f, 1.0f };
+
+        state.enabled_flags |= ZZ9K_MGL_STATE_FOG;
+        state.fog_mode = 0x0800U; /* GL_EXP */
+        state.fog_density = 0.5f;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        minigl_rix_backend_set_projection(&backend, modelview, ortho);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        minigl_rix_backend_set_projection(&backend, modelview, perspective);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        state.fog_mode = 0x2601U; /* GL_LINEAR */
+        state.fog_start = 2.0f;
+        state.fog_end = 50.0f;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        state.fog_mode = 0U;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        state.fog_mode = 0x0800U;
+        /* Fog with a second texture unit is two passes: the CPU. */
+        state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        state.enabled_flags &= ~(ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_TEXTURE_2D_1);
+        minigl_rix_backend_set_projection(&backend, modelview, ortho);
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        minigl_rix_backend_set_projection(&backend, NULL, NULL);
+    }
 
     /* 1d. Multitexture */
     state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
@@ -875,6 +925,195 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     minigl_raster_set_rix_platform(NULL);
 
     printf("PASS: test_wire_v9_draw_routing_and_fallback\n");
+}
+
+/* The wire state of the fog tests: a projection (a frustum, or an orthographic
+ * matrix), exponential fog and its parameters. */
+static void fog_wire_state(mw_ctx *c, int ortho)
+{
+    uint8_t packet[256];
+    uint8_t *q = packet + 16;
+    float matrix[16] = { 0.0f };
+    unsigned v;
+
+    matrix[0] = matrix[5] = 1.0f;
+    if (!ortho) {
+        /* glFrustum / gluPerspective with near 1 and far 100. */
+        matrix[10] = -101.0f / 99.0f;
+        matrix[11] = -1.0f;
+        matrix[14] = -200.0f / 99.0f;
+    } else {
+        matrix[10] = -0.02f;
+        matrix[14] = -1.0f;
+        matrix[15] = 1.0f;
+    }
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 4U);
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 72U);
+    mw_put_be32(q + 8, MW_PROJECTION); mw_put_be32(q + 12, 16U);
+    for (v = 0U; v < 16U; ++v)
+        mw_put_bef(q + 16U + v * 4U, matrix[v]);
+    q += 80;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
+    mw_put_be32(q + 8, MW_FOG_MODE); mw_put_be32(q + 12, 1U);
+    mw_put_be32(q + 16, 0x0800U); /* GL_EXP */
+    q += 20;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 20U);
+    mw_put_be32(q + 8, MW_FOG_PARAMS); mw_put_be32(q + 12, 3U);
+    mw_put_bef(q + 16, 0.5f); mw_put_bef(q + 20, 0.0f); mw_put_bef(q + 24, 1.0f);
+    q += 28;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
+    mw_put_be32(q + 8, MW_FOG); mw_put_be32(q + 12, 1U);
+    mw_put_be32(q + 16, 1U);
+    q += 20;
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+static const float s_fog_wire_xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+
+/* One triangle at eye distance 5 whose vertices are (x, y, -5) scaled by w:
+ * the same point as w = 1, with an object w of w. */
+static void fog_wire_object(mw_ctx *c, float w)
+{
+    uint8_t packet[320];
+    uint8_t *q = packet + 32;
+    unsigned v;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 3U * 76U);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, 3U);
+    for (v = 0U; v < 3U; ++v, q += 76) {
+        mw_put_bef(q, s_fog_wire_xy[v][0] * w); mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
+        mw_put_bef(q + 8, -5.0f * w); mw_put_bef(q + 12, w);
+        mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
+    }
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+/* The same triangle as one packed draw with a position of xyz (w is 1) or
+ * xyzw, and constant colour, texture coordinates and normal. */
+static void fog_wire_packed(mw_ctx *c, unsigned position, float w)
+{
+    uint8_t packet[24 + 12 + 4 * (15 + 3 * 4)];
+    uint32_t payload = 12U + 4U * (15U + 3U * position);
+    uint8_t *q = packet + 24;
+    unsigned i, v;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_PACKED);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    mw_put_be32(q + 8, (position - 2U) << MW_PACK_POSITION);
+    q += 12;
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, 1.0f); /* constant colour */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 0 coordinate */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 1 coordinate */
+    for (i = 0U; i < 3U; ++i, q += 4)
+        mw_put_bef(q, i == 2U ? 1.0f : 0.0f); /* constant normal */
+    for (v = 0U; v < 3U; ++v) {
+        mw_put_bef(q, s_fog_wire_xy[v][0] * w);
+        mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
+        mw_put_bef(q + 8, -5.0f * w);
+        q += 12;
+        if (position == 4U) {
+            mw_put_bef(q, w);
+            q += 4;
+        }
+    }
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+static void fog_wire_present(mw_ctx *c)
+{
+    uint8_t present_packet[24];
+
+    memset(present_packet, 0, sizeof(present_packet));
+    mw_put_be32(present_packet, MW_MAGIC);
+    mw_put_be32(present_packet + 4, MW_VERSION);
+    mw_put_be32(present_packet + 8, sizeof(present_packet));
+    mw_put_be32(present_packet + 12, 1);
+    mw_put_be32(present_packet + 16, MW_PRESENT);
+    assert(mw_host_submit(c, present_packet, sizeof(present_packet)) == MW_STATUS_OK);
+}
+
+/* Fog follows the projection through the whole stack: the wire state loads
+ * the matrix into the raster, which tells the backend.  A frustum draws the
+ * fogged triangle on RasterIX; an orthographic matrix leaves it on the CPU
+ * with the fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so
+ * a vertex whose w is not 1 keeps the draw on the CPU too, as object
+ * vertices and as a packed position with a w; a packed xyz position and an
+ * xyzw one with w of 1 draw on RasterIX. */
+static void test_wire_v9_fog_follows_projection(void)
+{
+    static const struct {
+        int ortho;
+        int packed;      /* 0: object vertices; 3 or 4: packed position size */
+        float w;
+        int hardware;
+    } cases[] = {
+        { 0, 0, 1.0f, 1 }, { 0, 0, 2.0f, 0 }, { 0, 3, 1.0f, 1 }, { 0, 4, 1.0f, 1 },
+        { 0, 4, 2.0f, 0 }, { 1, 0, 1.0f, 0 }, { 1, 3, 1.0f, 0 },
+    };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    unsigned k;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    minigl_raster_reset_frame_counters();
+    s_fog_lut_count = s_fog_color_count = s_fog_feature_count = 0U;
+
+    for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        uint32_t sw_before, hw_before;
+
+        fog_wire_state(c, cases[k].ortho);
+        sw_before = minigl_raster_draws_software();
+        hw_before = minigl_raster_draws_hardware();
+        if (cases[k].packed != 0)
+            fog_wire_packed(c, (unsigned)cases[k].packed, cases[k].w);
+        else
+            fog_wire_object(c, cases[k].w);
+        if (cases[k].hardware) {
+            assert(minigl_raster_draws_hardware() > hw_before);
+            assert(minigl_raster_draws_software() == sw_before);
+        } else {
+            assert(minigl_raster_draws_hardware() == hw_before);
+            assert(minigl_raster_draws_software() > sw_before);
+            assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
+        }
+        /* The present submits what was recorded and starts a new frame, so a
+         * CPU draw does not hold the next case back. */
+        fog_wire_present(c);
+        if (k == 0U) {
+            /* One table, one colour and a feature word with the fog bit
+             * reached the engine. */
+            assert(s_fog_lut_count == 1U && s_fog_color_count == 1U);
+            assert(s_fog_feature_count >= 1U);
+        }
+    }
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_wire_v9_fog_follows_projection\n");
 }
 
 /* Wire state that needs the GL 1.3 sampler or combiner keeps the draw on the
@@ -6949,6 +7188,7 @@ int main(void)
     test_texture_env_modes();
     test_second_pass_descriptor_derivation();
     test_wire_v9_draw_routing_and_fallback();
+    test_wire_v9_fog_follows_projection();
     test_gl13_state_routes_to_cpu();
     test_gl13_combine_routing();
     test_gl13_combine_precision();

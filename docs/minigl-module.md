@@ -292,6 +292,60 @@ drawn in line or point mode, and those stay on the CPU. The squares RasterIX
 draws for points primitives take no offset. Offset values set while no
 offset is enabled do not affect a draw.
 
+### RasterIX fog
+
+`GL_FOG` with `GL_LINEAR`, `GL_EXP` or `GL_EXP2` draws on RasterIX under a
+perspective projection. The fog unit mixes the RGB of each fragment toward
+the fog colour and leaves alpha alone, as GL does, by a factor it reads from
+a table of 33 points. The backend sets the fog feature bit, writes the fog
+colour when it changes and the table when the mode, its start and end or
+density, or the projection's near distance change, and does so before the
+triangles that use them. A draw whose fog state equals the previous draw's in
+the same command buffer writes neither.
+
+The unit looks the table up by the reciprocal of a value it interpolates
+across each triangle. The backend fills that value with the reciprocal clip
+w, which is linear in screen space. When the fourth row of the projection is
+(0, 0, -s, 0), as `glFrustum` and `gluPerspective` give with any window
+offset, the clip w is `s` times the eye distance `d` that GL fog depends on.
+Each vertex's reciprocal w is multiplied by `s * n / 4`, with `n` the near
+distance of the projection, so the unit sees `4 * d / n`, and the point at
+`W = 2^i` holds the CPU rasterizer's fog factor of the distance
+`n * 2^(i - 2)`, clamped to [0, 1]. Nothing else uses that value, and a draw
+without fog keeps the plain reciprocal w.
+
+The table is an approximation of the fog function:
+
+- The unit interpolates linearly in the reciprocal between two points, not
+  in the distance. `GL_EXP` and `GL_EXP2` are smooth enough for that to be
+  close. `GL_LINEAR` is exact at the points and between two of them can
+  differ by up to 17% of its change over that octave.
+- A value of 0.5 or more, which is `W` of 2 or less, reads as no fog. A
+  visible fragment is at least `n` away and gets 0.25 or less, so geometry on
+  the near plane is fogged like the rest.
+- The unit receives the value with 15 fractional bits, so the distance it
+  resolves is accurate to about `d / (n * 2^13)` of itself, and from
+  `n * 2^13` on the value reads zero, which fogs fully.
+
+The draw stays on the CPU, with the fog reason, for an orthographic
+projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
+third row has x or y terms, for a modelview that changes w, for a fog mode GL
+does not have, for a second pass (unit 1 or a secondary colour would fog its
+terms separately), and when the fog factor is above 1/64 anywhere from
+`n * 2^13` to the far plane (to infinity without one). The factor is
+monotone in the distance in every mode but does not always fall, as with
+linear fog whose start is above its end, so the two ends of that range are
+checked. Clears are not fogged and do not depend on any of this.
+
+With the affine modelview the backend requires, an object w other than 1
+breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
+carries `|eye z|`, and on every path the near plane moves to `n * w`, so the
+plane value is no longer bounded by 0.25 and geometry the CPU fogs as near can
+read the unit's no-fog cutoff. A fogged draw with any vertex whose w is not 1
+therefore stays on the CPU with the fog reason, on the wire path, for packed
+draws (one whose position carries w takes the general path so that every w
+is checked) and for the array draws of the older vertex layout.
+
 ### GL 1.3 texturing
 
 The CPU rasterizer implements the wire-v9 GL 1.3 texturing capability
@@ -404,8 +458,9 @@ is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
 `NEVER`, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
-generation, or a LOD bias on an image without the LOD capability. Fog keeps
-its own reason; polygon offset biases both passes alike. Eye linear, object
+generation, or a LOD bias on an image without the LOD capability. Fog with a
+second pass stays on the CPU with its own reason (see RasterIX fog); polygon
+offset biases both passes alike. Eye linear, object
 linear and sphere map generation of S and T is computed on the ARM before the
 triangles are recorded, as for every RasterIX draw, and does not keep the
 draw on the CPU.

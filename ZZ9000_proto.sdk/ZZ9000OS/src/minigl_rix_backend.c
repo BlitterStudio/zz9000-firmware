@@ -71,6 +71,7 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #endif
 
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 #define RIX_TIMEOUT 1000000U
@@ -341,6 +342,170 @@ static int backend_gl13_flags_ok(const ZZ9KMiniGLPacketSetState *state)
     return 1;
 }
 
+/* Fog on RasterIX.
+ *
+ * The fog unit mixes the fragment colour toward the fog colour by an
+ * intensity it reads from a 33-point table at W = 1 / p, where p is the
+ * interpolated "w" plane of the triangle descriptor.  Nothing else reads that
+ * plane (rix_setup normalises w before it builds the texture planes), so a
+ * draw can put any screen-linear quantity in it.  The backend puts
+ *
+ *     p = k / w_clip,   k = s * n / 4,
+ *
+ * where the projection makes w_clip = s * d for eye distance d (see
+ * minigl_rix_backend_set_projection) and n is its near distance.  W is then
+ * 4 * d / n, and table point i, at W = 2^i, holds the fog factor of the
+ * distance n * 2^(i - 2).  The unit's limits shape this:
+ *  - p of 0.5 or more (W of 2 or less) reads as no fog.  Visible geometry has
+ *    d >= n, so p <= 0.25: geometry on the near plane still reads below the
+ *    cutoff, nothing visible is lost, and the plane stays well inside the
+ *    S1.30 range it holds.
+ *  - The plane reaches the table as S1.15, so p below 2^-15 reads 0, which
+ *    means fully fogged: distances from n * 2^13 on.  A draw whose fog still
+ *    lets light through there stays on the CPU (backend_fog_supported).
+ *  - The table is interpolated linearly in p, that is in 1/W, between its
+ *    points.  Exp and exp2 fog are smooth enough for that; linear fog is
+ *    exact at the points and off by up to 17% of an octave's span between
+ *    them.
+ * The unit mixes RGB only and keeps alpha, as GL does. */
+#define GL_EXP 0x0800U
+#define GL_EXP2 0x0801U
+#define BACKEND_FOG_POINTS 33U
+#define BACKEND_FOG_COLOR_WORDS 2U
+#define BACKEND_FOG_LUT_WORDS 65U
+/* Eye distance, in near distances, from which the fog plane reads 0. */
+#define BACKEND_FOG_REACH 8192.0f
+/* Past the reach the unit fogs fully; a factor below 1/64 (four levels of
+ * 255) there is not worth a CPU draw. */
+#define BACKEND_FOG_TAIL (1.0f / 64.0f)
+
+/* The fog factor of an eye distance, as the CPU rasterizer computes it
+ * (apply_fog in minigl_raster.c), clamped to [0, 1]. */
+static float backend_fog_factor(const ZZ9KMiniGLPacketSetState *state, float distance)
+{
+    float factor;
+
+    if (state->fog_mode == GL_EXP) {
+        factor = expf(-state->fog_density * distance);
+    } else if (state->fog_mode == GL_EXP2) {
+        float density_distance = state->fog_density * distance;
+
+        factor = expf(-(density_distance * density_distance));
+    } else {
+        factor = state->fog_end == state->fog_start ?
+            (distance < state->fog_end ? 1.0f : 0.0f) :
+            (state->fog_end - distance) / (state->fog_end - state->fog_start);
+    }
+    return factor >= 1.0f ? 1.0f : (factor > 0.0f ? factor : 0.0f);
+}
+
+static void backend_fog_lut(const ZZ9KMiniGLPacketSetState *state, float near_distance,
+                            float lut[BACKEND_FOG_POINTS])
+{
+    float distance = near_distance * 0.25f;
+    unsigned int point;
+
+    for (point = 0U; point < BACKEND_FOG_POINTS; ++point) {
+        lut[point] = backend_fog_factor(state, distance);
+        distance *= 2.0f;
+    }
+}
+
+/* 1 when the current state can be fogged on RasterIX.  A projection other
+ * than the perspective form of set_projection, a fog mode GL does not have, a
+ * second pass (a lightmap or secondary colour pass would fog its terms
+ * separately) and a fog that is still visible past the reach of the plane all
+ * stay on the CPU. */
+static int backend_fog_supported(const MiniGLRixBackend *backend)
+{
+    const ZZ9KMiniGLPacketSetState *state = &backend->state;
+    float reach;
+
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U)
+        return 1;
+    if ((state->fog_mode != GL_LINEAR && state->fog_mode != GL_EXP &&
+         state->fog_mode != GL_EXP2) ||
+        !(backend->fog_near > 0.0f) || !(backend->fog_w_scale > 0.0f) ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U ||
+        (state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U)
+        return 0;
+    reach = backend->fog_near * BACKEND_FOG_REACH;
+    if (backend->fog_far > 0.0f && backend->fog_far <= reach)
+        return 1;
+    /* The fog factor is monotone in the distance in every mode, but not
+     * always falling (linear fog with start above end, a negative density), so
+     * the largest factor past the reach is at one end of it: the reach or the
+     * far plane, with FLT_MAX standing for an unbounded one. */
+    return backend_fog_factor(state, reach) <= BACKEND_FOG_TAIL &&
+           backend_fog_factor(state, backend->fog_far > 0.0f ? backend->fog_far : FLT_MAX) <=
+               BACKEND_FOG_TAIL;
+}
+
+/* The previous op when its fog registers are the ones the stream holds at
+ * `index`: a single-pass draw with fog on, in this command buffer.  Every op
+ * that writes state writes the fog registers when it needs them, so the
+ * registers after such an op are its own. */
+static const MiniGLRixRecordedOp *backend_fog_previous(const MiniGLRixBackend *backend,
+                                                       size_t index)
+{
+    const MiniGLRixRecordedOp *previous;
+
+    if (index == 0U)
+        return NULL;
+    previous = &backend->ops[index - 1U];
+    return previous->type == MINIGL_RIX_OP_DRAW && !previous->two_pass &&
+           (previous->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U ? previous : NULL;
+}
+
+static int backend_fog_lut_same(const MiniGLRixRecordedOp *previous,
+                                const ZZ9KMiniGLPacketSetState *state, float near_distance)
+{
+    if (previous == NULL || previous->fog_near != near_distance ||
+        previous->state.fog_mode != state->fog_mode)
+        return 0;
+    if (state->fog_mode == GL_EXP || state->fog_mode == GL_EXP2)
+        return previous->state.fog_density == state->fog_density;
+    return previous->state.fog_start == state->fog_start &&
+           previous->state.fog_end == state->fog_end;
+}
+
+/* Command words of the fog registers of the op at `index`: the colour and the
+ * table, each left out when the op before it wrote the same. */
+static size_t backend_fog_words(const MiniGLRixBackend *backend, size_t index,
+                                const ZZ9KMiniGLPacketSetState *state, float near_distance)
+{
+    const MiniGLRixRecordedOp *previous;
+
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U)
+        return 0U;
+    previous = backend_fog_previous(backend, index);
+    return (previous != NULL && previous->state.fog_color == state->fog_color ?
+                0U : BACKEND_FOG_COLOR_WORDS) +
+           (backend_fog_lut_same(previous, state, near_distance) ? 0U : BACKEND_FOG_LUT_WORDS);
+}
+
+/* The render configuration writes and the table stream wait for the fragments
+ * in flight, so a triangle sees the colour and table of the state before it
+ * and the one before it is unaffected. */
+static int backend_emit_fog(RixCmdWriter *writer, const MiniGLRixBackend *backend,
+                            const MiniGLRixRecordedOp *op,
+                            const ZZ9KMiniGLPacketSetState *state)
+{
+    const MiniGLRixRecordedOp *previous;
+    float lut[BACKEND_FOG_POINTS];
+
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U || op->type != MINIGL_RIX_OP_DRAW)
+        return 1;
+    previous = backend_fog_previous(backend, (size_t)(op - backend->ops));
+    if ((previous == NULL || previous->state.fog_color != state->fog_color) &&
+        !rix_cmd_fog_color(writer, state->fog_color))
+        return 0;
+    if (backend_fog_lut_same(previous, state, op->fog_near))
+        return 1;
+    backend_fog_lut(state, op->fog_near, lut);
+    return rix_cmd_fog_lut(writer, lut);
+}
+
 static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
                               RixFragmentState *fragment,
                               RixTexEnvState *environment,
@@ -355,7 +520,7 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
         !backend_gl13_flags_ok(state) ||
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
-        (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_1 | ZZ9K_MGL_STATE_FOG)) != 0U ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U ||
         (state->polygon_mode != 0U && state->polygon_mode != GL_FILL) ||
         state->blend_equation != GL_FUNC_ADD) {
         return 0;
@@ -383,6 +548,7 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     if (enabled & ZZ9K_MGL_STATE_ALPHA_TEST) *features |= RIX_FEATURE_ALPHA;
     if (enabled & ZZ9K_MGL_STATE_BLEND) *features |= RIX_FEATURE_BLEND;
     if (enabled & ZZ9K_MGL_STATE_STENCIL_TEST) *features |= RIX_FEATURE_STENCIL;
+    if (enabled & ZZ9K_MGL_STATE_FOG) *features |= RIX_FEATURE_FOG;
     /* Scissoring is applied in software by rix_setup_triangle's bounding box
      * clip; the RTL scissor compares band-local descriptor rows and stays
      * disabled. */
@@ -2358,6 +2524,9 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_0;
     if (!backend_maps_state(&state, &fragment, &environment, &features))
         return 0;
+    /* A clear writes its colour straight to the buffer; fog belongs to draws. */
+    if (op->type != MINIGL_RIX_OP_DRAW)
+        features &= ~RIX_FEATURE_FOG;
     if (backend->stencil_address != 0U) {
         /* The target has no alpha channel; an alpha-only mask must not
          * turn either RGB565 byte strobe on. */
@@ -2439,6 +2608,7 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
            rix_cmd_fragment_state(writer, &fragment) &&
            ((features & RIX_FEATURE_STENCIL) == 0U ||
             backend_emit_stencil(writer, &state.stencil)) &&
+           backend_emit_fog(writer, backend, op, &state) &&
            rix_cmd_texture_state(writer, 0U, &texture) &&
            (!backend_lod_capable(backend) || rix_cmd_texture_lod(writer, 0U, &lod)) &&
            (!emit_texenv ||
@@ -3199,6 +3369,51 @@ void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
     backend->force_cpu = (state->reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U;
 }
 
+void minigl_rix_backend_set_projection(MiniGLRixBackend *backend,
+                                       const float *modelview, const float *projection)
+{
+    float scale, near_term, far_term, near_distance, w_scale;
+
+    if (backend == NULL)
+        return;
+    backend->fog_near = 0.0f;
+    backend->fog_far = 0.0f;
+    backend->fog_w_scale = 0.0f;
+    /* The clip w of a visible vertex is -P[11] * z_eye when the fourth row of
+     * the projection is (0, 0, P[11], 0) and the modelview leaves w alone: it
+     * then stands for the eye distance, which GL fog is a function of.  That
+     * is glFrustum and gluPerspective (P[11] = -1), whatever the skew in x and
+     * y.  The near plane is then a distance too only when the third row has
+     * no x and y terms. */
+    if (modelview == NULL || projection == NULL ||
+        modelview[3] != 0.0f || modelview[7] != 0.0f || modelview[11] != 0.0f ||
+        modelview[15] != 1.0f ||
+        projection[2] != 0.0f || projection[6] != 0.0f ||
+        projection[3] != 0.0f || projection[7] != 0.0f || projection[15] != 0.0f)
+        return;
+    scale = -projection[11];
+    /* The near plane, z_clip + w_clip >= 0, is d >= P[14] / (P[10] - s). */
+    near_term = projection[10] - scale;
+    if (!(scale > 0.0f) || !(near_term < 0.0f) || !(projection[14] < 0.0f))
+        return;
+    near_distance = projection[14] / near_term;
+    w_scale = scale * near_distance * 0.25f;
+    if (!(near_distance > 0.0f) || !isfinite(near_distance) ||
+        !(w_scale > 0.0f) || !isfinite(w_scale))
+        return;
+    backend->fog_near = near_distance;
+    backend->fog_w_scale = w_scale;
+    /* The far plane, w_clip - z_clip >= 0, is d <= P[14] / (P[10] + s); a
+     * projection with no such bound reaches infinity. */
+    far_term = projection[10] + scale;
+    if (far_term < 0.0f) {
+        float far_distance = projection[14] / far_term;
+
+        if (far_distance > near_distance && isfinite(far_distance))
+            backend->fog_far = far_distance;
+    }
+}
+
 static int backend_stencil_target_valid(const MiniGLRixBackend *backend,
                                          uint16_t width, uint16_t height)
 {
@@ -3287,6 +3502,7 @@ static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
     size_t words = 33U + backend_capability_words(backend);
     if ((op->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U)
         words += 2U;
+    words += backend_fog_words(backend, (size_t)(op - backend->ops), &op->state, op->fog_near);
 
     if (slot < MINIGL_RIX_MAX_TEXTURES)
         words += backend->textures[slot].page_count;
@@ -3663,6 +3879,11 @@ static int backend_op_inherits_state(const MiniGLRixBackend *backend, int two_pa
     if (previous->type != MINIGL_RIX_OP_DRAW || previous->two_pass ||
         words_differ(&previous->state, &backend->state, sizeof(backend->state)))
         return 0;
+    if (previous->fog_near != ((backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U ?
+                               backend->fog_near : 0.0f) ||
+        previous->fog_w_scale != ((backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U ?
+                                  backend->fog_w_scale : 1.0f))
+        return 0;
     if (texture0 == NULL)
         return previous->texture_slot == UINT16_MAX;
     return previous->texture_slot == (uint16_t)(texture0 - backend->textures) &&
@@ -3842,7 +4063,9 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     state_words = inherits ? 0U :
         batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
         two_pass ? 0U : 33U + backend_capability_words(backend) + stencil_words +
-                        (texture0 != NULL ? texture0->page_count : 0U);
+                        (texture0 != NULL ? texture0->page_count : 0U) +
+                        backend_fog_words(backend, backend->op_count, &backend->state,
+                                          backend->fog_near);
     /* Every op carries its full state and texture page list, so many small
      * draws (GLQuake's console and HUD: one glBegin per character) fill the
      * command budget through state alone.  Submit what is recorded and start
@@ -3856,7 +4079,9 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         state_words =
             batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
             two_pass ? 0U : 33U + backend_capability_words(backend) + stencil_words +
-                            (texture0 != NULL ? texture0->page_count : 0U);
+                            (texture0 != NULL ? texture0->page_count : 0U) +
+                            backend_fog_words(backend, backend->op_count, &backend->state,
+                                              backend->fog_near);
         if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET)
             return 0;
     }
@@ -3864,6 +4089,12 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     memset(op, 0, sizeof(*op));
     op->type = MINIGL_RIX_OP_DRAW;
     op->state = backend->state;
+    if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U) {
+        op->fog_near = backend->fog_near;
+        op->fog_w_scale = backend->fog_w_scale;
+    } else {
+        op->fog_w_scale = 1.0f;
+    }
     op->texture_slot = UINT16_MAX;
     op->texture1_slot = UINT16_MAX;
     op->first_triangle = backend->triangle_count;
@@ -3925,6 +4156,10 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         return 0;
     if (backend->state.gl13_flags != 0U &&
         backend_gl13_fallback(backend) != ZZ9K_MGL_FALLBACK_NONE) {
+        backend->reject_stage = MINIGL_RIX_REJECT_STATE;
+        return 0;
+    }
+    if (!backend_fog_supported(backend)) {
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
     }
@@ -4300,7 +4535,9 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
 
             op->inherits_state = 0U;
             backend->command_words_estimate +=
-                33U + backend_capability_words(backend) + stencil_words + texture->page_count;
+                33U + backend_capability_words(backend) + stencil_words + texture->page_count +
+                backend_fog_words(backend, (size_t)(op - backend->ops), &op->state,
+                                  op->fog_near);
         }
         op->texture_slot = slot;
         op->texture_incarnation = texture->incarnation;
@@ -4368,11 +4605,11 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
             zb = op->depth_base + zb * op->depth_scale;
             zc = op->depth_base + zc * op->depth_scale;
         }
-        vertices[0] = (RixVertex){a->x - 0.5f, top - a->y, za, a->reciprocal_w,
+        vertices[0] = (RixVertex){a->x - 0.5f, top - a->y, za, a->reciprocal_w * op->fog_w_scale,
                                   a->rgba, a->s, a->t, a->q};
-        vertices[1] = (RixVertex){b->x - 0.5f, top - b->y, zb, b->reciprocal_w,
+        vertices[1] = (RixVertex){b->x - 0.5f, top - b->y, zb, b->reciprocal_w * op->fog_w_scale,
                                   b->rgba, b->s, b->t, b->q};
-        vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
+        vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w * op->fog_w_scale,
                                   c->rgba, c->s, c->t, c->q};
         backend_polygon_offset(backend, &op->state, vertices);
         if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
@@ -4598,7 +4835,7 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     }
     c_setup = minigl_profile_cycles();
     constant.z = op->depth_remap ? op->depth_base + vertex->z * op->depth_scale : vertex->z;
-    constant.w = vertex->reciprocal_w;
+    constant.w = vertex->reciprocal_w * op->fog_w_scale;
     constant.rgba = vertex->rgba;
     constant.s = vertex->s;
     constant.t = vertex->t;
@@ -5234,7 +5471,10 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if (backend->state.depth_bits != 16U && backend->state.depth_bits != 24U &&
         backend->state.depth_bits != 32U)
         return ZZ9K_MGL_FALLBACK_DEPTH_BITS;
-    if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U)
+    /* Fog draws on RasterIX with a perspective projection (where the clip w
+     * stands for the eye distance), a mode GL has and one pass; with an
+     * orthographic or any other projection it stays on the CPU. */
+    if (!backend_fog_supported(backend))
         return ZZ9K_MGL_FALLBACK_FOG;
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U &&
         !backend_multitexture_supported(backend))
