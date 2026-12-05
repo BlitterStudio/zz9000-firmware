@@ -1,0 +1,12 @@
+ReflectorAARProbe's fixed scene and its host reference
+
+scene      Showcase.rsd, 640 x 512, quality Good (no pictures on surfaces)
+core id    0xa13b517f (the reflectorzz.library build it belongs to)
+rays       8526986
+RGBE sum   0x180d380e   (FNV-1a over the picture's RGBE bytes: the probe's "sum")
+PPM sum    0x815fb440   (FNV-1a over the PPM's pixel bytes, after its header)
+
+SHA-256
+479755b826c3801450b529814890961cbfcda487086adea41738f8b102c4642d  Showcase.ppm
+6d4ac2630b48ce6c30dccc30d2562879db99f60dbda387e63c08dc7ea3fd409e  Showcase.rzzp
+d65cc18995d303df4cf34af8ebce86f58d60d0ad111ac688e6e4a9262e8afc07  Showcase.rzzt

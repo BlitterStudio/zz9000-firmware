@@ -1,0 +1,18 @@
+# Showcase.rsd -- every kind of object Reflector knows so far
+camera { from 0 2.4 7.5  to 0 0.8 0  fov 50 }
+sky    { zenith #2F5FB3  horizon #E4ECF5  sun on }
+light sun   { towards -0.5 0.8 0.6  colour #FFF1DC  strength 3  angle 3 }
+light point { at 2.6 3.2 2.2  colour #FFD9A0  power 8  radius 0.15  visible on }
+
+material floor { checker #D8D8D0 #3A3F4A  size 1  rough 0.6 }
+plane { normal 0 1 0  material floor }
+
+box      { centre -2.3 0.6 0  size 1.2 1.2 1.2  turn 0 30 0
+           material { colour #2E7D5B  rough 0.3 } }
+cylinder { from 0 0 -1.2  to 0 1.8 -1.2  radius 0.5  material copper }
+sphere   { centre 0 0.6 1.0  radius 0.6  material glass }
+disc     { centre 2.3 0.01 0.4  normal 0 1 0  radius 0.95  material mirror }
+sphere   { centre 2.3 0.5 0.4  radius 0.5  material gold }
+chain    { material { bright  colour #C8102E }
+           from -1.3 0.15 2.3 radius 0.15
+           to    1.3 0.15 2.3 radius 0.15 steps 9 }
