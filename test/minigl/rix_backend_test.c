@@ -1395,8 +1395,8 @@ static float offset_triangle_depth(uint32_t offset_flags, float factor, float un
  * factor * max(|dz/dx|, |dz/dy|) + units / 65535, and offset values without
  * GL_POLYGON_OFFSET_FILL, or with only the line and point enables, move
  * nothing.  A point's square keeps its depth.  A plane the bias pushes past
- * 1 keeps its slope (RasterIX saturates per fragment); one far outside goes
- * to the CPU. */
+ * 1 keeps its slope (RasterIX saturates per fragment), and a bias of 1 or
+ * more in either direction gives the flat plane every fragment clamps to. */
 static void test_polygon_offset_biases_fill_depth(void)
 {
     const float flat = offset_triangle_depth(0U, 0.0f, 0.0f, 0.5f);
@@ -1425,8 +1425,17 @@ static void test_polygon_offset_biases_fill_depth(void)
                                &depth));
         assert(fabsf(depth - (edge + 0.01f)) < 1e-5f);
     }
-    /* A bias of 0.6 takes that vertex to 1.595. */
-    assert(!offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 39321.0f, 0.995f, 0, &depth));
+    /* A bias of 0.6 takes that vertex to 1.595, still a moved plane. */
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 39321.0f, 0.995f, 0, &depth));
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(fabsf(depth - (edge + 0.6f)) < 1e-4f);
+    }
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, -98302.5f, 0.75f) ==
+           0.0f);
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 98302.5f, 0.75f) ==
+           1.0f);
 }
 
 /* RasterIX masks whole bytes of its RGB565 pixels, so a colour mask that

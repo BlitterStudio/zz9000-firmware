@@ -282,9 +282,9 @@ the context asked for. The CPU rasterizer computes the bias once per
 polygon; RasterIX does it per triangle, which is the same for a planar
 polygon. GL clamps the biased depth per fragment, and so does RasterIX: it
 saturates the interpolated depth to [0, 1] before the depth test, so the
-vertices keep the unclamped plane. A triangle whose biased vertices leave
-[-0.5, 1.5] sends the draw to the CPU; if part of the draw has already been
-submitted, that triangle keeps its depth instead.
+vertices keep the unclamped plane. A bias of -1 or less, or 1 or more, takes
+every fragment to 0 or 1, and the triangle is drawn at that depth; this
+keeps the vertices inside the range RasterIX's depth interpolation holds.
 `GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
 drawn in line or point mode, and those stay on the CPU. The squares RasterIX
 draws for points primitives take no offset. Offset values set while no

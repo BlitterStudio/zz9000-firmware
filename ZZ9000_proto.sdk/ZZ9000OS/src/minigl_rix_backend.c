@@ -4155,23 +4155,23 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
  * on the CPU, and the squares of points primitives (point_triangles) keep
  * their depth.  GL clamps the biased depth per fragment, and so does
  * RasterIX: its perspective-correction stage saturates the interpolated
- * S1.30 depth to [0, 1] before the depth test.  The vertices therefore keep
- * the unclamped plane.  S1.30 holds (-2, 2); a bias that takes a vertex
- * outside [-0.5, 1.5] -- an extreme slope -- returns 0 for the CPU, unless part
- * of the draw is already submitted (the CPU would draw that part twice),
- * where that triangle keeps its depth.  So does a bias that is not finite. */
-static int backend_polygon_offset(const MiniGLRixBackend *backend,
-                                  const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
+ * S1.30 depth to [0, 1] before the depth test, so the vertices keep the
+ * unclamped plane.  Window depth lies in [0, 1], so a bias in (-1, 1) keeps
+ * every vertex inside S1.30's (-2, 2).  A bias of -1 or less (or 1 or more)
+ * takes every fragment to 0 (or 1), which a flat plane gives exactly; an
+ * edge-on triangle's slope term reaches that easily.  A bias that is not a
+ * number leaves the depth alone. */
+static void backend_polygon_offset(const MiniGLRixBackend *backend,
+                                   const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
 {
     float bias = state->polygon_offset_units * (1.0f / 65535.0f);
     float area;
-    float z[3];
     unsigned index;
 
     if (backend->point_triangles ||
         (state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
         (state->polygon_offset_factor == 0.0f && state->polygon_offset_units == 0.0f))
-        return 1;
+        return;
     area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
     if (state->polygon_offset_factor != 0.0f && area != 0.0f) {
         float dzdx = ((v[1].z - v[0].z) * (v[2].y - v[0].y) -
@@ -4180,14 +4180,10 @@ static int backend_polygon_offset(const MiniGLRixBackend *backend,
                       (v[2].x - v[0].x) * (v[1].z - v[0].z)) / area;
         bias += state->polygon_offset_factor * fmaxf(fabsf(dzdx), fabsf(dzdy));
     }
-    for (index = 0U; index < 3U; ++index) {
-        z[index] = v[index].z + bias;
-        if (!(z[index] >= -0.5f && z[index] <= 1.5f))
-            return backend->draw_submitted;
-    }
+    if (bias != bias)
+        return;
     for (index = 0U; index < 3U; ++index)
-        v[index].z = z[index];
-    return 1;
+        v[index].z = bias <= -1.0f ? 0.0f : bias >= 1.0f ? 1.0f : v[index].z + bias;
 }
 
 /* Legacy setup subtracts whole tiles for large coordinates. That only
@@ -4381,8 +4377,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
-        if (!backend_polygon_offset(backend, &op->state, vertices) ||
-            !backend_prepare_texcoords(op->wrap_s, op->wrap_t,
+        backend_polygon_offset(backend, &op->state, vertices);
+        if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
                                        op->state.rix_combine_inputs != 0U,
                                        !backend->draw_submitted, vertices, 3U) ||
             (__builtin_expect(op->cube != 0U, 0) && !backend_scale_cube_coords(vertices, 3U))) {
