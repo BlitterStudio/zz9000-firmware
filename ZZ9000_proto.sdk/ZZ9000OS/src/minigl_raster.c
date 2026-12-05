@@ -515,6 +515,9 @@ static void update_mvp(void)
 #if defined(__ARM_NEON)
     g_mvp_neon_ok = matrix_neon_ok(g_mvp);
 #endif
+    /* RasterIX fog needs to know whether the clip w stands for the eye
+     * distance (minigl_rix_backend_set_projection). */
+    minigl_rix_backend_set_projection(&g_rix, g_matrix[0], g_matrix[1]);
 }
 static int mode_ok(uint16_t mode) { return mode < 4U; }
 static uint32_t pixels(void) { return (uint32_t)g_buffers.width * g_buffers.height; }
@@ -570,6 +573,8 @@ void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
      * teardown skip waiting for work submitted from now on. */
     g_rix_abandoned = 0;
     minigl_rix_backend_reinit(&g_rix, &g_rix_platform);
+    /* Reinitializing cleared what the backend knew of the matrices. */
+    minigl_rix_backend_set_projection(&g_rix, g_matrix[0], g_matrix[1]);
 }
 
 /* The Z16/565 -> CPU conversions rewrite the first two bytes of every pixel in
