@@ -1129,6 +1129,22 @@ The control block separates platform and client writes:
   until the claim is released, so a client can read the last samples of an
   app that has ended; a second load of the same claim closes it first.
 
+The control block can announce the A32 debugger channel (`aar/debug.h`).
+A client opts in by sending `HALT` for its claim. A halt on a loaded image
+takes effect at entry before the app executes. A running app stops at a saved
+user-mode frame. If the app is parked in a system call, the debugger shows
+the registers at that call instruction; the pending call and its normal
+wake or timeout are preserved. Other apps continue to run.
+
+While the app is held, the client can read its general-purpose and VFP
+registers and up to 512 bytes per request from its readable user mappings.
+Registers are little-endian. Buffers shared with the client or hardware can
+still change while the app is held. `CONTINUE` releases the hold; `DETACH` also
+cancels a halt that has not taken effect. Terminal stop, lease expiry and
+reset take precedence. CPU faults still end the app and leave the usual
+diagnostic record. Hardware breakpoints and single-step return `AAR_E_NOSYS`;
+the channel does not enable ARM monitor or external debug.
+
 Display flip state, tracked present results, surface words and palette
 generations are private to the firmware. Client capabilities without a
 control block word (`ZZAPP_CLIENT_LEASE_EXTENDED`, `_AUDIO_AHI`,

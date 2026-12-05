@@ -19,6 +19,7 @@
 #include "zzapp_xport.h"
 #include "zzapp_runtime.h"
 #include "zzapp_rec.h"
+#include "zzapp_debug.h"
 #include "zzapp_services.h"
 #include "zzapp_svc.h"
 #ifndef ZZAPP_HOST_TEST
@@ -326,6 +327,7 @@ static int svc_current_runnable(void)
         zzapp_kernel_thread(&g_kernel, (uint32_t)pid) : NULL;
 
     return thread && thread->state == ZZAPP_THREAD_RUNNABLE &&
+           !thread->debug_halt &&
            !g_kernel.service_due && !thread->yield_pending;
 }
 
@@ -1485,6 +1487,9 @@ int zzapp_rec_retire(uint32_t pid)
      * moves forward. */
     (void)zzapp_rec_set_state(rec, ZZAPP_REC_RETIRING);
     zzapp_kernel_stop_app(&g_kernel, pid);
+    zzapp_debug_clear(rec, &g_kernel, 0U);
+    rec->thread.context.debug_svc.spsr = 0U;
+    rec->debug_reply = 0U;
     zzapp_rec_set_stage(rec, ZZAPP_RETIRE_DETACHED);
     RETIRE_HALT(ZZAPP_RETIRE_DETACHED);
     zzapp_loader_retire_resources();
@@ -1627,6 +1632,7 @@ static void service_watch_slot(uint64_t now)
     if (visible(slot)->commit_active)
         return;
     if (coh->running && stop_requested()) {
+        zzapp_debug_clear(rec_must(slot), &g_kernel, now);
         if (!host->stop_mark)
             host->stop_mark = now;
         wake_sleeper_for_stop(slot);
@@ -2458,8 +2464,18 @@ static void run_app(uint32_t argc)
     }
     coh->running = 1;
     publish_state(ZZAPP_ST_RUNNING);
-    (void)zzapp_kernel_start_app(&g_kernel, slot);
+    {
+        uint32_t irq = smp_local_irq_save();
+
+        (void)zzapp_kernel_start_app(&g_kernel, slot);
+        /* Satisfy a loaded HALT from the prepared entry frame before an
+         * IRQ can pick this newly runnable app for the first time. */
+        zzapp_debug_poll(life_rec(), &g_kernel, now_ticks());
+        smp_local_irq_restore(irq);
+    }
 #ifdef ZZAPP_HOST_TEST
+    if (rec_must(slot)->thread.debug_paused)
+        return;
     zzapp_kernel_set_current_thread((int)slot);
     zzapp_private_timer_enable();
     if (g_test_entry)
@@ -2603,6 +2619,7 @@ void zzapp_worker_hook(void)
             abort_loading_stop();
             continue;
         }
+        zzapp_debug_poll(rec_must(slot), &g_kernel, now);
         argc = 0U;
         if (host->state == ZZAPP_ST_LOADING &&
             zzapp_services_take_start(&argc)) {

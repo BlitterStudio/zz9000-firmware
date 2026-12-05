@@ -404,6 +404,9 @@ typedef struct zzapp_rec {
 	zzapp_rec_svc_part_t svc;
 	zzapp_rec_decode_part_t decode;
 	zzapp_rec_xport_t xport;
+	/* Core 1 debugger wire state. */
+	uint32_t debug_reply;
+	uint8_t debug_stop;
 } zzapp_rec_t;
 
 _Static_assert(sizeof(zzapp_rec_hdr_t) == 64, "record header is one line");

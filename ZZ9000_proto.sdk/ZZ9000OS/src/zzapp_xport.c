@@ -7,6 +7,7 @@
  */
 
 #include <string.h>
+#include <aar/debug.h>
 
 #include "zzapp_xport.h"
 
@@ -535,6 +536,7 @@ uint32_t zzapp_xport_admit(zzapp_rec_t *rec)
 	x->next_id = 1U;
 	aar_put_be32(cb + AAR_CB_STATE, AAR_STATE_CLAIMED);
 	aar_put_be32(cb + AAR_CB_SHARED_USED_LO, x->shared_used);
+	be32_publish(cb + AAR_CB_DBG_VERSION, AAR_DBG_VERSION_A32);
 	/* The block is complete before the record, and with it the token, is
 	 * published. */
 	run_release();

@@ -25,7 +25,7 @@ $(BUILD)/i/proto_wire_test: i/proto_wire_test.c $(FW)/zzapp_proto.h | $(BUILD)
 # spelled out so the rule does not depend on which tests.mk make reads first.
 LIFE_TEST_OBJS := $(BUILD)/a/zzapp_loader_real_as_incremental.o \
 	$(BUILD)/a/zzapp_host.o $(BUILD)/a/zzapp_api.o $(BUILD)/a/zzapp_kernel.o \
-	$(BUILD)/a/zzapp_rec.o $(BUILD)/a/host_decode_stubs.o
+	$(BUILD)/a/zzapp_rec.o $(BUILD)/a/zzapp_debug.o $(BUILD)/a/host_decode_stubs.o
 LIFE_TEST_SOURCES := $(FW)/zzapp_xport.c $(FW)/zzapp_mem.c $(FW)/card_pool.c \
 	$(FW)/sdk_smp_lock.c $(FW)/zzapp_as.c $(FW)/mmu_page.c \
 	../card_pool/host_card_pool.c
@@ -42,3 +42,9 @@ $(BUILD)/i/fault_profile_test: i/fault_profile_test.c $(LIFE_TEST_OBJS) $(LIFE_T
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -DSMP_LOCK_HOST_TEST -DMMU_PAGE_HOST_TEST \
 		-I../card_pool -I../mmu/mock -o $@ i/fault_profile_test.c $(LIFE_TEST_OBJS) \
 		$(LIFE_TEST_SOURCES)
+
+# The debugger drives real command parsing, short-descriptor maps and picks.
+$(BUILD)/i/debug_test: i/debug_test.c $(LIFE_TEST_SOURCES) $(FW)/zzapp_debug.c $(FW)/zzapp_kernel.c $(FW)/zzapp_rec.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(ZZAPP_HARNESS_CFLAGS) -fno-pie -no-pie -DSMP_LOCK_HOST_TEST \
+		-DMMU_PAGE_HOST_TEST -I../card_pool -I../mmu/mock -o $@ $^
