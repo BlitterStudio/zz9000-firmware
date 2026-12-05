@@ -754,6 +754,14 @@ static int rix_make_cpu_visible_now(void)
     if (!rix_target_is_rgb565())
         return !g_rix_depth_z16 ||
             (minigl_rix_backend_drain(&g_rix) && rix_make_cpu_depth_visible());
+    /* The backend marks its surface RGB565 when it submits. A clear that
+     * replaces both targets adopts them (rix_adopt_cleared_targets) while
+     * it is only recorded, so a healthy engine can still say otherwise:
+     * submit the recorded work first. A failed drain leaves the mark clear
+     * and takes the fail-stop path below, as before. */
+    if (!minigl_rix_backend_surface_is_rgb565(&g_rix) &&
+        minigl_rix_backend_available(&g_rix))
+        (void)minigl_rix_backend_drain(&g_rix);
     if (!minigl_rix_backend_surface_is_rgb565(&g_rix)) {
         if (g_rix_fail_stop_target_handler == NULL ||
             !g_rix_fail_stop_target_handler(g_rix_fail_stop_target_context,

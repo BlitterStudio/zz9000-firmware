@@ -1579,6 +1579,48 @@ static void test_wire_cpu_handoffs(void)
     printf("PASS: test_wire_cpu_handoffs\n");
 }
 
+/* A clear on an unchanged target is only recorded: nothing is submitted until
+ * the next flush.  A CPU handoff right after it must submit that clear and
+ * convert the target, not take the healthy engine for a failed one and
+ * replace the context's buffers. */
+static void test_cpu_handoff_after_recorded_clear(void)
+{
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    uint8_t upload[20] = { 0 };
+    uint32_t *color;
+    uint8_t *depth;
+    int round;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(2U, 2U);
+    assert(c != NULL);
+    mw_put_be32(upload + 8, 1U);
+    mw_put_be32(upload + 12, 1U);
+    upload[16] = 0x12U;
+    upload[17] = 0x34U;
+    upload[18] = 0x56U;
+    upload[19] = 0x78U;
+    color = c->color_buffers[c->state.target.back];
+    depth = c->depth_buffer;
+    for (round = 0; round < 3; ++round) {
+        /* Colour and depth: the clear replaces both targets, so the raster
+         * adopts them as RGB565 without converting anything first. */
+        minigl_raster_clear(0x4100U, 0U, 0U);
+        assert(minigl_raster_present_is_rgb565());
+        assert(submit_single_command(c, MW_UPLOAD, upload, sizeof(upload)) == MW_STATUS_OK);
+        assert(!c->rix_target_quarantined);
+        assert(c->color_buffers[c->state.target.back] == color);
+        assert(c->depth_buffer == depth);
+        assert(!minigl_raster_present_is_rgb565());
+        assert(color[0] == 0x12345678U);
+    }
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_cpu_handoff_after_recorded_clear\n");
+}
+
 /* A queued GPU frame does not change the layout of the next, untouched
  * colour target.  Its first CPU fallback must see the initial RGBA layout. */
 static void test_queued_present_preserves_incoming_format(void)
@@ -6926,6 +6968,7 @@ int main(void)
     test_triangles_sample_pixel_centres();
     test_backend_disable_cpu_rerender_present();
     test_wire_cpu_handoffs();
+    test_cpu_handoff_after_recorded_clear();
     test_queued_present_preserves_incoming_format();
     test_cpu_frames_preserve_recycled_gpu_target_format();
     test_watertight_tessellation();
