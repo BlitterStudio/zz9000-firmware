@@ -71,6 +71,7 @@ __attribute__((weak)) uint64_t minigl_platform_time_us(void)
 #endif
 
 #include <string.h>
+#include <float.h>
 #include <math.h>
 
 #define RIX_TIMEOUT 1000000U
@@ -429,8 +430,15 @@ static int backend_fog_supported(const MiniGLRixBackend *backend)
         (state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U)
         return 0;
     reach = backend->fog_near * BACKEND_FOG_REACH;
-    return (backend->fog_far > 0.0f && backend->fog_far <= reach) ||
-           backend_fog_factor(state, reach) <= BACKEND_FOG_TAIL;
+    if (backend->fog_far > 0.0f && backend->fog_far <= reach)
+        return 1;
+    /* The fog factor is monotone in the distance in every mode, but not
+     * always falling (linear fog with start above end, a negative density), so
+     * the largest factor past the reach is at one end of it: the reach or the
+     * far plane, with FLT_MAX standing for an unbounded one. */
+    return backend_fog_factor(state, reach) <= BACKEND_FOG_TAIL &&
+           backend_fog_factor(state, backend->fog_far > 0.0f ? backend->fog_far : FLT_MAX) <=
+               BACKEND_FOG_TAIL;
 }
 
 /* The previous op when its fog registers are the ones the stream holds at

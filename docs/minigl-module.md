@@ -329,17 +329,20 @@ The draw stays on the CPU, with the fog reason, for an orthographic
 projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
 third row has x or y terms, for a modelview that changes w, for a fog mode GL
 does not have, for a second pass (unit 1 or a secondary colour would fog its
-terms separately), and when the fog factor at `n * 2^13` is above 1/64 and
-the far plane is farther than that. Clears are not fogged and do not depend
-on any of this.
+terms separately), and when the fog factor is above 1/64 anywhere from
+`n * 2^13` to the far plane (to infinity without one). The factor is
+monotone in the distance in every mode but does not always fall, as with
+linear fog whose start is above its end, so the two ends of that range are
+checked. Clears are not fogged and do not depend on any of this.
 
-Wire draws fog `|eye z / eye w|` on the CPU, and the plane carries `|eye z|`.
-With the affine modelview the backend requires, eye w is the object w, so a
-vertex whose w is not 1 would be fogged differently. A fogged wire draw with
-any such vertex stays on the CPU with the fog reason; a packed draw whose
-position carries w takes the general path so that every w is checked. The
-array draws of the older vertex layout fog `|eye z|` on the CPU as well, so
-they draw on RasterIX whatever their w.
+With the affine modelview the backend requires, an object w other than 1
+breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
+carries `|eye z|`, and on every path the near plane moves to `n * w`, so the
+plane value is no longer bounded by 0.25 and geometry the CPU fogs as near can
+read the unit's no-fog cutoff. A fogged draw with any vertex whose w is not 1
+therefore stays on the CPU with the fog reason, on the wire path, for packed
+draws (one whose position carries w takes the general path so that every w
+is checked) and for the array draws of the older vertex layout.
 
 ### GL 1.3 texturing
 

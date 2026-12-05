@@ -6518,6 +6518,30 @@ static void rix_note_reject(uint16_t mode)
     }
 }
 
+/* With an object w other than 1 the near plane is at the eye distance n * w
+ * (the clip test is z_clip + w_clip >= 0 and both carry w), so the fog plane
+ * value is no longer bounded by 0.25: geometry the CPU fogs as near can read
+ * the unit's no-fog cutoff or leave its range.  As on the wire path
+ * (wire_fog_w_not_one), a fogged draw with any vertex whose w is not 1 stays on
+ * the CPU. */
+static int arrays_fog_w_not_one(uint32_t base, const uint8_t *indices, uint32_t first,
+                                uint32_t count)
+{
+    uint32_t index;
+
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U)
+        return 0;
+    for (index = 0U; index < count; ++index) {
+        const uint8_t *source;
+
+        if (vertex_address(base, index_at(indices, first, index), MINIGL_RASTER_VERTEX_STRIDE,
+                           &source) &&
+            bef(source + 44U) != 1.0f)
+            return 1;
+    }
+    return 0;
+}
+
 static int rix_draw(uint16_t mode, uint16_t stride, uint32_t base,
                     const uint8_t *indices, uint32_t first, uint32_t count)
 {
@@ -6560,11 +6584,14 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (rix_draw(mode, vertex_stride, vertex_base_offset, NULL, first, count)) {
+    int fog_w = arrays_fog_w_not_one(vertex_base_offset, NULL, first, count);
+
+    if (!fog_w && rix_draw(mode, vertex_stride, vertex_base_offset, NULL, first, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
     } else if (rix_cpu_draw_permitted()) {
-        uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
+        uint32_t reason = rix_fallback_reason(fog_w ? ZZ9K_MGL_FALLBACK_FOG :
+                              minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
         minigl_profile_fallback(reason, rix_draw_triangles(mode, count));
@@ -6609,11 +6636,14 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (rix_draw(mode, vertex_stride, vertex_base_offset, indices, 0U, count)) {
+    int fog_w = arrays_fog_w_not_one(vertex_base_offset, indices, 0U, count);
+
+    if (!fog_w && rix_draw(mode, vertex_stride, vertex_base_offset, indices, 0U, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
     } else if (rix_cpu_draw_permitted()) {
-        uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
+        uint32_t reason = rix_fallback_reason(fog_w ? ZZ9K_MGL_FALLBACK_FOG :
+                              minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
         minigl_profile_fallback(reason, rix_draw_triangles(mode, count));

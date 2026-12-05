@@ -1012,6 +1012,91 @@ static void assert_rix_ownership_transitions(void)
     minigl_raster_set_rix_platform(NULL);
 }
 
+/* RasterIX fog is fed |eye z| through the clip w.  With an object w other than
+ * 1 the near plane moves to n * w, so the plane value is no longer bounded by
+ * what the fog unit can read; the CPU fogs by the eye z.  A fogged arrays
+ * draw, plain or indexed, stays on the CPU with the fog reason then, and
+ * draws on RasterIX when every w is 1.  The w = 0.25 triangle lies on the near
+ * plane of a frustum with near 1 (z = -0.25 and w = 0.25 clip to the plane)
+ * and linear fog 0 to 0.1 fogs it fully. */
+static void assert_rix_fog_w_stays_on_cpu(void)
+{
+    static struct rix_raster_model model;
+    static const float xy[3][2] = { { -0.8f, -0.8f }, { 0.8f, -0.8f }, { 0.0f, 0.8f } };
+    MiniGLRixPlatform platform;
+    ZZ9KMiniGLPacketSetState s = state();
+    float projection[16] = { 0.0f };
+    const unsigned index_offset = 100U * VSTRIDE;
+    unsigned pass, indexed, v;
+
+    memset(&model, 0, sizeof(model));
+    model.complete = 1;
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = RIX_DRV_IDENTITY_VALUE;
+    model.csr[RIX_DRV_CSR_VERSION / 4U] = RIX_DRV_VERSION_VALUE;
+    model.csr[RIX_DRV_CSR_STATUS / 4U] = RIX_DRV_STATUS_IDLE;
+    model.command_address[0] = 0x01000000U;
+    model.command_address[1] = 0x01010000U;
+    memset(&platform, 0, sizeof(platform));
+    platform.context = &model;
+    platform.csr_read = rix_raster_read;
+    platform.csr_write = rix_raster_write;
+    platform.fifo_read = rix_raster_fifo_read;
+    platform.fifo_write = rix_raster_fifo_write;
+    platform.cache_clean = rix_raster_cache_clean;
+    platform.cache_invalidate = rix_raster_cache_invalidate;
+    platform.command_buffer[0] = model.command[0];
+    platform.command_buffer[1] = model.command[1];
+    platform.command_address[0] = model.command_address[0];
+    platform.command_address[1] = model.command_address[1];
+    platform.command_capacity = MINIGL_RIX_COMMAND_BYTES;
+    platform.white_texture = model.white;
+    platform.white_texture_address = 0x02000000U;
+    platform.white_texture_bytes = sizeof(model.white);
+
+    minigl_raster_set_rix_platform(&platform);
+    minigl_raster_init();
+    /* glFrustum with near 1 and far 3. */
+    projection[0] = projection[5] = 1.0f;
+    projection[10] = -2.0f;
+    projection[11] = -1.0f;
+    projection[14] = -3.0f;
+    minigl_raster_load_matrix(1U, projection);
+    s.enabled_flags = ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE |
+                      ZZ9K_MGL_STATE_FOG;
+    s.fog_mode = GL_LINEAR;
+    s.fog_start = 0.0f;
+    s.fog_end = 0.1f;
+    s.fog_color = 0x336699ffU;
+    minigl_raster_set_state(&s);
+    for (pass = 0U; pass < 2U; ++pass) {
+        const float w = pass ? 0.25f : 1.0f;
+        const float z = pass ? -0.25f : -2.0f;
+
+        for (indexed = 0U; indexed < 2U; ++indexed) {
+            for (v = 0U; v < 3U; ++v) {
+                vertex(v, xy[v][0] * w, xy[v][1] * w, z, 0xff0000ffU, 0.0f, 0.0f);
+                putfloat(vertices + v * VSTRIDE + 44U, w);
+                put16(vertices + index_offset + v * 2U, (uint16_t)v);
+            }
+            minigl_raster_reset_frame_counters();
+            if (indexed)
+                minigl_raster_draw_elements(GL_TRIANGLES, 0U, VSTRIDE, 3U, 0U, index_offset);
+            else
+                minigl_raster_draw_arrays(GL_TRIANGLES, 0U, VSTRIDE, 0U, 3U, 0U);
+            if (pass == 0U) {
+                assert(minigl_raster_draws_hardware() == 1U);
+                assert(minigl_raster_draws_software() == 0U);
+            } else {
+                assert(minigl_raster_draws_hardware() == 0U);
+                assert(minigl_raster_draws_software() == 1U);
+                assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
+            }
+            assert(minigl_raster_finish());
+        }
+    }
+    minigl_raster_set_rix_platform(NULL);
+}
+
 /* A write-back data cache over the depth buffer: CPU stores stay dirty until
  * a clean, and a dirty line may be evicted at any moment, writing its CPU
  * bytes over whatever RasterIX stored in DDR since. The model holds the DDR
@@ -1640,6 +1725,7 @@ int main(void)
     assert_sampler_defaults();
     assert_integer_vertices();
     assert_texture_compaction();
+    assert_rix_fog_w_stays_on_cpu();
     assert_rix_ownership_transitions();
 #ifndef MINIGL_BASE_RASTER
     assert_rix_cpu_dirty_lifetime();

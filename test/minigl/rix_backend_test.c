@@ -1905,6 +1905,21 @@ static void test_fog_cpu_cases(void)
     state.fog_start = 16000.0f;
     state.fog_end = 100.0f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    /* A fog that rises past the end but is still small at the reach: the whole
+     * tail up to the far plane counts, not only its first point.  Beyond the
+     * reach the plane reads zero, so geometry at 1e6 would be fogged fully. */
+    {
+        float deep[16];
+
+        fog_frustum(deep, 1.0f, 2000000.0f);
+        state = fog_state(GL_LINEAR, 1000000.0f, 100.0f, 0.0f);
+        assert(fog_expected(GL_LINEAR, 1000000.0f, 100.0f, 0.0f, 8192.0f) < 1.0f / 64.0f);
+        assert(fog_run(&state, modelview, deep, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+        assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+        /* The same far plane with a fog that falls to nothing is fine. */
+        state = fog_state(GL_LINEAR, 100.0f, 8000.0f, 0.0f);
+        assert(fog_run(&state, modelview, deep, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    }
 
     /* A second pass would fog its terms separately. */
     state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
