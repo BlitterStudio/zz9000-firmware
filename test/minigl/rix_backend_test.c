@@ -1322,6 +1322,36 @@ static void test_depth_mapping_and_ordering(void)
     assert(minigl_rix_backend_drain(&backend));
 }
 
+/* RasterIX masks whole bytes of its RGB565 pixels, so a colour mask that
+ * keeps some of red, green and blue but not all stays on the CPU, for draws
+ * and clears.  Alpha alone does not matter: RGB565 stores none. */
+static void test_partial_rgb_mask_stays_on_cpu(void)
+{
+    static const struct { uint32_t mask; int hardware; } cases[] = {
+        { 0xfU, 1 }, { 0x7U, 1 }, { 0x8U, 1 }, { 0x0U, 1 },
+        { 0xdU, 0 }, { 0xeU, 0 }, { 0xbU, 0 }, { 0x1U, 0 }, { 0x6U, 0 }
+    };
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = state16();
+    size_t k;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        int clear_hardware = cases[k].hardware && (cases[k].mask & 7U) == 7U;
+
+        state.color_mask = cases[k].mask;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U) ==
+               cases[k].hardware);
+        if (cases[k].hardware)
+            assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+        assert(minigl_rix_backend_clear(&backend, 64U, 64U, 0x03000000U, 0x03100000U,
+                                        GL_COLOR_BUFFER_BIT, 0U, 0U) == clear_hardware);
+        assert(minigl_rix_backend_drain(&backend));
+    }
+}
+
 static void test_fallback_reasons_and_logging(void)
 {
     static struct model model;
@@ -4641,6 +4671,7 @@ int main(void)
     test_wide_repeat_after_partial_submission();
     test_repeated_state_is_emitted_once();
     test_depth_mapping_and_ordering();
+    test_partial_rgb_mask_stays_on_cpu();
     test_fallback_reasons_and_logging();
     test_timeout_diagnostics();
     test_abort_draw_rolls_back_recording();
