@@ -142,6 +142,37 @@ WEAK int zzapp_svc_file_get_comment(const char *path, void *buf, uint32_t bytes,
 WEAK int zzapp_svc_file_set_comment(const char *path, const void *data,
                                     uint32_t bytes)
 { (void)path; (void)data; (void)bytes; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_socket(uint32_t family, uint32_t type, uint32_t flags)
+{ (void)family; (void)type; (void)flags; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_close(int id) { (void)id; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_connect(int id, const aar_sockaddr *to)
+{ (void)id; (void)to; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_bind(int id, const aar_sockaddr *addr)
+{ (void)id; (void)addr; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_listen(int id, uint32_t backlog)
+{ (void)id; (void)backlog; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_accept(int id, aar_sockaddr *peer)
+{ (void)id; (void)peer; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_send(int id, const void *buf, uint32_t len, uint32_t flags,
+                            const aar_sockaddr *to, uint32_t *out)
+{ (void)id; (void)buf; (void)len; (void)flags; (void)to; if (out) *out = 0; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_recv(int id, void *buf, uint32_t len, uint32_t flags,
+                            aar_sockaddr *from, uint32_t *out)
+{ (void)id; (void)buf; (void)len; (void)flags; (void)from; if (out) *out = 0; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_shutdown(int id, uint32_t how)
+{ (void)id; (void)how; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_name(int id, uint32_t which, aar_sockaddr *out)
+{ (void)id; (void)which; (void)out; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_set_option(int id, uint32_t option, uint32_t value)
+{ (void)id; (void)option; (void)value; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_get_option(int id, uint32_t option, uint32_t *value)
+{ (void)id; (void)option; (void)value; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_poll(aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
+                            uint32_t *out)
+{ (void)fds; (void)n; (void)timeout_us; if (out) *out = 0; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
+                               uint32_t max, uint32_t *count)
+{ (void)host; (void)family; (void)out; (void)max; if (count) *count = 0; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_info(uint32_t id, aar_display_info *out)
 { (void)id; (void)out; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_modes(aar_display_mode *out, uint32_t max, uint32_t *count)
@@ -1344,6 +1375,137 @@ static int api_clip_write(uint32_t unit, uint32_t type, const void *data,
     return rc;
 }
 
+/* Network (AAR_GROUP_NET). */
+static int api_net_socket(uint32_t family, uint32_t type, uint32_t flags)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_socket(family, type, flags);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_close(int s)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_close(s);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_connect(int s, const aar_sockaddr *to)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_connect(s, to);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_bind(int s, const aar_sockaddr *addr)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_bind(s, addr);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_listen(int s, uint32_t backlog)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_listen(s, backlog);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_accept(int s, aar_sockaddr *peer)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_accept(s, peer);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_send(int s, const void *buf, uint32_t len, uint32_t flags,
+                        const aar_sockaddr *to, uint32_t *out_n)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_send(s, buf, len, flags, to, out_n);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_recv(int s, void *buf, uint32_t len, uint32_t flags,
+                        aar_sockaddr *from, uint32_t *out_n)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_recv(s, buf, len, flags, from, out_n);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_shutdown(int s, uint32_t how)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_shutdown(s, how);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_name(int s, uint32_t which, aar_sockaddr *out)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_name(s, which, out);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_set_option(int s, uint32_t option, uint32_t value)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_set_option(s, option, value);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_get_option(int s, uint32_t option, uint32_t *value)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_get_option(s, option, value);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_poll(aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
+                        uint32_t *out_n)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_poll(fds, n, timeout_us, out_n);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
+                           uint32_t max, uint32_t *out_n)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_net_resolve(host, family, out, max, out_n);
+    zzapp_api_leave();
+    return rc;
+}
+
 static int api_display_info(uint32_t id, aar_display_info *out)
 {
     int rc;
@@ -1539,6 +1701,14 @@ static const aar_api g_api_full = {
     .audio_decode_open = api_audio_open_decode,
     .audio_decode = api_audio_decode_app,
     .audio_decode_close = api_audio_close_decode,
+    /* network */
+    .net_socket = api_net_socket, .net_close = api_net_close,
+    .net_connect = api_net_connect, .net_bind = api_net_bind,
+    .net_listen = api_net_listen, .net_accept = api_net_accept,
+    .net_send = api_net_send, .net_recv = api_net_recv,
+    .net_shutdown = api_net_shutdown, .net_name = api_net_name,
+    .net_set_option = api_net_set_option, .net_get_option = api_net_get_option,
+    .net_poll = api_net_poll, .net_resolve = api_net_resolve,
     .file_read_async = api_file_read_async,
     .file_write_async = api_file_write_async,
     .file_collect = api_file_collect,
@@ -1574,6 +1744,8 @@ static void api_build_table(uint32_t groups)
         CLEAR_SLOTS(gl_bind, gl_unbind);
     if ((groups & AAR_GROUP_SERVICES) == 0u)
         CLEAR_SLOTS(sha256, audio_decode_close);
+    if ((groups & AAR_GROUP_NET) == 0u)
+        CLEAR_SLOTS(net_socket, net_resolve);
     g_api_out_valid = 1;
 }
 

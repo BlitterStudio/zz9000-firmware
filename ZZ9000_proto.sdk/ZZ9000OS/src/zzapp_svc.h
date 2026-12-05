@@ -61,7 +61,10 @@ typedef enum {
     ZZAPP_SVC_LENGTH_BOUNDED_STRING,
     ZZAPP_SVC_LENGTH_GL_LIST_NAMES,
     ZZAPP_SVC_LENGTH_GL_BITMAP,
-    ZZAPP_SVC_LENGTH_GL_DRAW_PIXELS
+    ZZAPP_SVC_LENGTH_GL_DRAW_PIXELS,
+    /* Like COUNT, for a call whose count is bounded: a count above the limit
+     * in type_argument checks no bytes, and the handler refuses it. */
+    ZZAPP_SVC_LENGTH_COUNT_LIMIT
 } zzapp_svc_length_t;
 
 typedef struct {

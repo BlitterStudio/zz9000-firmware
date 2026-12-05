@@ -282,6 +282,8 @@ static int zz_query(struct aar_plat *p, struct aar_plat_query *q)
 		q->groups |= AAR_GROUP_AUDIO;
 	if (qi.caps & ZZAPP_CAP_GL)
 		q->groups |= AAR_GROUP_GL;
+	if (qi.caps & ZZAPP_CAP_NET)
+		q->groups |= AAR_GROUP_NET;
 	q->queue_depth = qi.queue_depth;
 	q->platform[AAR_ZZ9000_INFO_RECORDS_FREE] = qi.records_free;
 	q->platform[AAR_ZZ9000_INFO_TABLES_FREE] = qi.tables_free;

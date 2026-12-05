@@ -765,6 +765,36 @@ static void test_requester_pointers(void)
     teardown_dispatch();
 }
 
+static int mock_net_accept(int id, aar_sockaddr *peer)
+{
+    if (peer)
+        *peer = (aar_sockaddr){ .family = AAR_AF_INET, .port = 99U };
+    return id + 1;
+}
+
+static void test_net_accept_pointer(void)
+{
+    zzapp_svc_frame_t frame;
+    uint32_t slot = api_slot(offsetof(aar_api, net_accept));
+    uint32_t args[2];
+    aar_sockaddr *peer;
+
+    setup_dispatch();
+    if (user_page) {
+        api.net_accept = mock_net_accept;
+        peer = (aar_sockaddr *)(void *)(user_page + 0x110U);
+        memset(peer, 0, sizeof(*peer));
+        args[0] = 3U;
+        args[1] = user_va + 0xffcU;
+        dispatch_words(slot, &frame, args, 2U);
+        CHECK((int32_t)frame.r[0] == AAR_E_FAULT);
+        args[1] = user_va + 0x110U;
+        dispatch_words(slot, &frame, args, 2U);
+        CHECK(frame.r[0] == 4U && peer->family == AAR_AF_INET && peer->port == 99U);
+    }
+    teardown_dispatch();
+}
+
 static unsigned menu_calls;
 
 static int mock_display_set_menu(uint32_t id, const aar_menu_entry *entries,
@@ -926,7 +956,7 @@ static void test_descriptors_cover_callable_slots(void)
     uint32_t i;
 
     CHECK(zzapp_svc_api_count() == AAR_API_SLOT_COUNT);
-    CHECK(api_slot(offsetof(aar_api, requester)) == 83U);
+    CHECK(api_slot(offsetof(aar_api, requester)) == 97U);
     for (i = 0U; i < zzapp_svc_api_count(); ++i)
         CHECK(zzapp_svc_api_descriptor(i) != NULL);
     for (i = 0U; i < zzapp_svc_gl_count(); ++i)
@@ -3055,6 +3085,7 @@ int main(void)
     test_pointer_checks();
     test_file_request_pointers();
     run_on_low_stack(test_requester_pointers);
+    run_on_low_stack(test_net_accept_pointer);
     test_display_menu_pointers();
     test_large_and_section_pointer_checks();
     test_gl_span_validation();
