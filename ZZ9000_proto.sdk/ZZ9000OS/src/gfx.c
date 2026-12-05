@@ -1532,7 +1532,32 @@ static inline uint8_t reverse_lookup(uint32_t *bmp_pal, uint8_t planes, uint32_t
 	return 0;
 }
 
-void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
+/* Eight decoded pixels, stored only where their bit in m is set (bit 7 is
+ * the first pixel, as in the planes). */
+static inline void p2d_store_8pixels_masked(uint32_t *dp, int16_t x,
+	uint64_t pixels, uint32_t *bmp_pal, uint32_t color_format, uint8_t m)
+{
+	for (uint8_t i = 0; i < 8; i++) {
+		if (!(m & (0x80 >> i)))
+			continue;
+		uint32_t c = bmp_pal[(pixels >> (i * 8)) & 0xff];
+		switch (color_format) {
+		case MNTVA_COLOR_16BIT565:
+		case MNTVA_COLOR_15BIT:
+			((uint16_t *)dp)[x + i] = (uint16_t)c;
+			break;
+		case MNTVA_COLOR_32BIT:
+			dp[x + i] = c;
+			break;
+		}
+	}
+}
+
+/* p2d_rect and p2d_rect_masked. With masked set, a mask plane follows the
+ * source planes (after min(planes, 8) of them, with the same pitch, rows
+ * and sx bit offset), and a destination pixel is written only where its
+ * mask bit is 1, whatever the minterm. */
+static void p2d_rect_common(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format, int masked) {
 	/* h also sets the source plane stride and wrap below, so only the row
 	 * loop bound is clamped (h_draw), never h itself. */
 	if (dx < 0 || dy < 0 || w <= 0 || h <= 0)
@@ -1548,23 +1573,47 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 	int16_t h_draw = (int16_t)h_draw_u16;
 
 	uint32_t *dp = fb + (dy * fb_pitch);
+	uint8_t *mp_base = NULL, *mp = NULL;
+	if (masked) {
+		uint32_t mask_planes = (planes > 8 ? 8 : planes);
+
+		if (src_line_pitch == 0 || !src_span_at(bmp_data_src, 0, 256 * 4 +
+				(uint64_t)(mask_planes + 1) * src_line_pitch * (uint16_t)h))
+			return;
+		mp_base = mp = bmp_data_src + 256 * 4 +
+			(uint32_t)src_line_pitch * (uint16_t)h * mask_planes;
+	}
 
 	/* Picasso96 defines direct-color INVERT on the native destination value;
 	 * it needs neither planar decoding nor an inverse color-map lookup. */
 	if (draw_mode == MINTERM_INVERT) {
+		uint8_t bit0 = (uint8_t)(0x80 >> (sx % 8));
+		uint16_t byte0 = mp ? (uint16_t)((sx / 8) % src_line_pitch) : 0;
+
 		for (int16_t line_y = 0; line_y < h_draw; line_y++) {
-			switch (color_format) {
-				case MNTVA_COLOR_16BIT565:
-				case MNTVA_COLOR_15BIT:
-					for (int32_t x = dx; x < (int32_t)dx + w_draw; x++)
-						((uint16_t *)dp)[x] ^= (uint16_t)color_mask;
-					break;
-				case MNTVA_COLOR_32BIT:
-					for (int32_t x = dx; x < (int32_t)dx + w_draw; x++)
-						dp[x] ^= color_mask;
-					break;
+			uint8_t bit = bit0;
+			uint16_t byte = byte0;
+
+			for (int32_t x = dx; x < (int32_t)dx + w_draw; x++) {
+				if (!mp || (mp[byte] & bit)) {
+					switch (color_format) {
+						case MNTVA_COLOR_16BIT565:
+						case MNTVA_COLOR_15BIT:
+							((uint16_t *)dp)[x] ^= (uint16_t)color_mask;
+							break;
+						case MNTVA_COLOR_32BIT:
+							dp[x] ^= color_mask;
+							break;
+					}
+				}
+				if ((bit >>= 1) == 0) {
+					bit = 0x80;
+					if (++byte >= src_line_pitch) byte = 0;
+				}
 			}
 			dp += fb_pitch;
+			if (mp)
+				mp = ((line_y + sy + 1) % h) ? mp + src_line_pitch : mp_base;
 		}
 		return;
 	}
@@ -1600,29 +1649,38 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 		if (direct_copy) {
 			while (x < rect_x2) {
 				if (cur_bit == 0x80 && x + 8 <= rect_x2) {
-					uint64_t pixels = p2c_decode_8pixels(pp, planes, layer_mask,
-						cur_byte, invert_planar);
-					p2d_store_8pixels(dp, x, pixels, bmp_pal, color_format);
+					uint8_t m = mp ? mp[cur_byte] : 0xff;
+					if (m) {
+						uint64_t pixels = p2c_decode_8pixels(pp, planes, layer_mask,
+							cur_byte, invert_planar);
+						if (m == 0xff)
+							p2d_store_8pixels(dp, x, pixels, bmp_pal, color_format);
+						else
+							p2d_store_8pixels_masked(dp, x, pixels, bmp_pal,
+								color_format, m);
+					}
 					x += 8;
 					cur_byte++;
 					if (cur_byte >= src_line_pitch) cur_byte = 0;
 					continue;
 				}
 
-				uint8_t d = 0;
-				if (invert_planar)
-					DECODE_INVERTED_PLANAR_PIXEL(d)
-				else
-					DECODE_PLANAR_PIXEL(d)
+				if (!mp || (mp[cur_byte] & cur_bit)) {
+					uint8_t d = 0;
+					if (invert_planar)
+						DECODE_INVERTED_PLANAR_PIXEL(d)
+					else
+						DECODE_PLANAR_PIXEL(d)
 
-				switch (color_format) {
-					case MNTVA_COLOR_16BIT565:
-					case MNTVA_COLOR_15BIT:
-						((uint16_t *)dp)[x] = bmp_pal[d];
-						break;
-					case MNTVA_COLOR_32BIT:
-						dp[x] = bmp_pal[d];
-						break;
+					switch (color_format) {
+						case MNTVA_COLOR_16BIT565:
+						case MNTVA_COLOR_15BIT:
+							((uint16_t *)dp)[x] = bmp_pal[d];
+							break;
+						case MNTVA_COLOR_32BIT:
+							dp[x] = bmp_pal[d];
+							break;
+					}
 				}
 
 				x++;
@@ -1636,6 +1694,8 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 		else {
 			for (; x < rect_x2; x++) {
 				uint8_t b=0,nb=0,c,d=0;
+				if (mp && !(mp[cur_byte] & cur_bit))
+					goto next_pixel;
 				switch(draw_mode) {
 					case MINTERM_FALSE:
 						d = 0;
@@ -1713,6 +1773,7 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 						break;
 				}
 
+next_pixel:
 				if ((cur_bit >>= 1) == 0) {
 					cur_bit = 0x80;
 					cur_byte++;
@@ -1725,15 +1786,28 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 			bmp_data += src_line_pitch;
 			for (int i = 0; i < planes && i < 8; i++)
 				pp[i] += src_line_pitch;
+			if (mp)
+				mp += src_line_pitch;
 		}
 		else {
 			bmp_data = bmp_data_src + (256 * 4);
 			for (int i = 0; i < planes && i < 8; i++)
 				pp[i] = bmp_data + (plane_size * i);
+			mp = mp_base;
 		}
 		cur_bit = base_bit;
 		cur_byte = base_byte;
 	}
+}
+
+void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
+	p2d_rect_common(sx, sy, dx, dy, w, h, draw_mode, planes, mask, layer_mask,
+		color_mask, src_line_pitch, bmp_data_src, color_format, 0);
+}
+
+void p2d_rect_masked(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
+	p2d_rect_common(sx, sy, dx, dy, w, h, draw_mode, planes, mask, layer_mask,
+		color_mask, src_line_pitch, bmp_data_src, color_format, 1);
 }
 
 void orig_p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {

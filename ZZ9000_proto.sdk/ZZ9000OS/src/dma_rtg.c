@@ -140,7 +140,8 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
         }
 
         case OP_P2C:
-        case OP_P2D: {
+        case OP_P2D:
+        case OP_P2D_MASK: {
             SWAP16(data->x[0]);		SWAP16(data->x[1]);		SWAP16(data->x[2]);
             SWAP16(data->y[0]);		SWAP16(data->y[1]);		SWAP16(data->y[2]);
 
@@ -160,6 +161,11 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
                 p2c_rect(data->x[0], 0, data->x[1], data->y[1], data->x[2],
                         data->y[2], data->minterm, data->user[1], data->mask,
                         data->user[0], data->pitch[1], bmp_data);
+            }
+            else if (zdata == OP_P2D_MASK) {
+                p2d_rect_masked(data->x[0], 0, data->x[1], data->y[1], data->x[2],
+                        data->y[2], data->minterm, data->user[1], data->mask, data->user[0],
+                        data->rgb[0], data->pitch[1], bmp_data, data->u8_user[GFXDATA_U8_COLORMODE]);
             }
             else {
                 p2d_rect(data->x[0], 0, data->x[1], data->y[1], data->x[2],
