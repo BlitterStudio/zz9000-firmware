@@ -1,0 +1,19 @@
+##base _ReflectorZZBase
+##bias 30
+*
+* fd/reflectorzz_lib.fd
+*
+* Function definitions for reflectorzz.library
+*
+##public
+RZZ_AvailableTagList(tags)(a0)
+RZZ_AllocRendererTagList(tags)(a0)
+RZZ_FreeRenderer(renderer)(a0)
+RZZ_SetSceneTagList(renderer,scene,tags)(a0,a1,a2)
+RZZ_StartRenderTagList(renderer,tags)(a0,a1)
+RZZ_PollRender(renderer,picture,progress)(a0,a1,a2)
+RZZ_StopRender(renderer)(a0)
+RZZ_GetRendererAttr(renderer,attr)(a0,d0)
+* diagnostics only (RZZProbe): a timed PING or FILL through the renderer
+RZZ_TestTagList(renderer,tags)(a0,a1)
+##end
