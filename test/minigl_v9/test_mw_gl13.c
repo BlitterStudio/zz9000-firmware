@@ -395,7 +395,7 @@ static void test_features_request(void)
     assert(mw_be32(reply) == MW_FEATURE_GL13);
     assert(mw_be32(reply + 4) == 6);
     assert(mw_be32(reply + 8) == 256);
-    assert(mw_bef(reply + 12) == 4.0f);
+    assert(mw_bef(reply + 12) == 16.0f);
     assert(mw_bef(reply + 16) == 8.0f);
 
     /* The request is the id alone. */
@@ -1553,11 +1553,13 @@ static void test_anisotropy(void)
     mw_ctx *c = mw_host_create(SIZE, SIZE);
     static pk p;
     uint8_t out[SIZE * SIZE * 4];
-    static const float limits[] = { 1.0f, 2.0f, 4.0f };
-    static const int expect[3][3] = {
+    static const float limits[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f };
+    static const int expect[5][3] = {
         { 255, 255, 0 },     /* level 4 */
         { 255, 255, 255 },   /* level 3 */
-        { 0, 0, 255 }        /* level 2 */
+        { 0, 0, 255 },       /* level 2 */
+        { 0, 255, 0 },       /* level 1: eight taps cover the 8:1 footprint */
+        { 0, 255, 0 }        /* level 1: no more taps than the footprint needs */
     };
     int i;
 
@@ -1566,7 +1568,7 @@ static void test_anisotropy(void)
     upload_chain(&p, 40, 5);
     pk_stage(&p, 0, 40, 1, MW_GL_REPLACE);
     run(c, &p, out);
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 5; ++i) {
         pk_init(&p);
         pk_param(&p, 40, MW_GL_TEXTURE_MAX_ANISOTROPY, F(limits[i]));
         pk_begin(&p, MW_PRESENT, 0);

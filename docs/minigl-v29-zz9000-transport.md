@@ -597,7 +597,7 @@ that buffer after completion; there is no fixed reply address.
 `MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
 the feature bits, the maximum texture units, the maximum cube-map size, the
 maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
-sets `MW_FEATURE_GL13` (bit 0) and reports 6 units, 256, 4.0 and 8.0. A reply
+sets `MW_FEATURE_GL13` (bit 0) and reports 6 units, 256, 16.0 and 8.0. A reply
 shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
 never asks, or a peer that does not know id 5, stays on the two-unit protocol:
 every word below is emitted only after the peer has granted the bit, and the
@@ -623,7 +623,8 @@ map; Q eye or object. `MW_TEXTURE_PARAM` adds wrap modes `GL_CLAMP_TO_EDGE`,
 `GL_CLAMP_TO_BORDER` and `GL_MIRRORED_REPEAT`, `GL_TEXTURE_WRAP_R`, base and
 max level (up to 1000), and f32 bit patterns for min LOD, max LOD and max
 anisotropy. Min and max LOD accept any finite value. Max anisotropy is 1.0 to
-16.0; the firmware samples with at most its reported 4.0. Border colour is
+16.0, and the firmware samples with up to that many taps along the major
+axis (on the CPU, as RasterIX has no anisotropic filter). Border colour is
 always (0, 0, 0, 0).
 
 Opcodes 56, 57 and 58 (`MW_TEXTURE_CUBE_IMAGE_RAW`, `_SUB_RAW`, `_COPY`) are
