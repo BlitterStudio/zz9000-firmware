@@ -271,6 +271,25 @@ and `BLEND` multiply the fragment alpha by the texture alpha, and `DECAL`
 keeps the fragment alpha. An RGB texture reads alpha 1, which gives the same
 result as the CPU in all four, so they need no change.
 
+### RasterIX polygon offset
+
+`GL_POLYGON_OFFSET_FILL` draws on RasterIX. The backend adds GL's bias,
+`factor * max(|dz/dx|, |dz/dy|) + units * r`, to the window depth of the
+three vertices of each filled triangle before setup. Window depth is an
+affine plane in screen space, so every fragment moves by the same amount.
+`r` is one step of RasterIX's Z16 depth buffer (1/65535) whatever depth size
+the context asked for. The CPU rasterizer computes the bias once per
+polygon; RasterIX does it per triangle, which is the same for a planar
+polygon. GL clamps the biased depth per fragment, and so does RasterIX: it
+saturates the interpolated depth to [0, 1] before the depth test, so the
+vertices keep the unclamped plane. A bias of -1 or less, or 1 or more, takes
+every fragment to 0 or 1, and the triangle is drawn at that depth; this
+keeps the vertices inside the range RasterIX's depth interpolation holds.
+`GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
+drawn in line or point mode, and those stay on the CPU. The squares RasterIX
+draws for points primitives take no offset. Offset values set while no
+offset is enabled do not affect a draw.
+
 ### GL 1.3 texturing
 
 The CPU rasterizer implements the wire-v9 GL 1.3 texturing capability
@@ -383,10 +402,11 @@ is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
 `NEVER`, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
-generation, or a LOD bias on an image without the LOD capability. Fog and
-polygon offset keep their own reasons. Eye linear, object linear and sphere
-map generation of S and T is computed on the ARM before the triangles are
-recorded, as for every RasterIX draw, and does not keep the draw on the CPU.
+generation, or a LOD bias on an image without the LOD capability. Fog keeps
+its own reason; polygon offset biases both passes alike. Eye linear, object
+linear and sphere map generation of S and T is computed on the ARM before the
+triangles are recorded, as for every RasterIX draw, and does not keep the
+draw on the CPU.
 `GL_COMBINE` on unit 0 composes with the secondary colour, because the
 combiner result is the first pass: a combine draw that RasterIX runs alone
 runs with the secondary colour too. The wire state has no logic op, so there

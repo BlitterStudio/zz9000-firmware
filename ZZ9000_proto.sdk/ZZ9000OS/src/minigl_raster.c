@@ -4828,8 +4828,11 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         corner[1].sx = corner[2].sx = (float)x_last + 1.0f;
         corner[0].sy = corner[1].sy = (float)y_first;
         corner[2].sy = corner[3].sy = (float)y_last + 1.0f;
+        /* A point's square: no polygon offset on RasterIX. */
+        g_rix.point_triangles = 1U;
         triangle_fill(&corner[0], &corner[1], &corner[2], polygon_offset);
         triangle_fill(&corner[0], &corner[2], &corner[3], polygon_offset);
+        g_rix.point_triangles = 0U;
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);

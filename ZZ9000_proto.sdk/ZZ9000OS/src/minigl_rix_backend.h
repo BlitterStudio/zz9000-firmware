@@ -264,6 +264,9 @@ typedef struct MiniGLRixBackend {
     uint8_t collecting;
     /* A continuing flush has submitted part of the draw being recorded. */
     uint8_t draw_submitted;
+    /* The triangles being added draw a point's square: polygon offset,
+     * which GL applies to polygons only, leaves them alone. */
+    uint8_t point_triangles;
     uint8_t frame_active;
     uint8_t needs_color_read;
     uint8_t needs_depth_read;

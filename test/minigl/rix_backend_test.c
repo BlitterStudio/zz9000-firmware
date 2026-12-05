@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 
 #include "card_pool.h"
@@ -1322,6 +1323,121 @@ static void test_depth_mapping_and_ordering(void)
     assert(minigl_rix_backend_drain(&backend));
 }
 
+/* The depth plane value of the first triangle descriptor in command buffer 0. */
+static float first_triangle_depth(const struct model *model)
+{
+    const uint32_t *command = (const uint32_t *)model->command[0];
+    size_t word;
+
+    for (word = 0U; word < COMMAND_WORDS;) {
+        uint32_t op = command[word] & 0xf0000000U;
+
+        if (command[word] == (RIX_OP_TRIANGLE_STREAM | RIX_TRIANGLE_WORDS * 4U)) {
+            float depth;
+
+            memcpy(&depth, &command[word + 1U + RIX_WORD_DEPTH], sizeof(depth));
+            return depth;
+        }
+        word += op == RIX_OP_RENDER_CONFIG ? 2U :
+                op == RIX_OP_TRIANGLE_STREAM ? 1U + (command[word] & 0x3ffU) / 4U :
+                op == RIX_OP_FOG_LUT_STREAM ? 65U :
+                op == RIX_OP_TEXTURE_STREAM ? 1U + (command[word] & 0x7ffffU) : 1U;
+    }
+    assert(!"no triangle descriptor");
+    return 0.0f;
+}
+
+/* One triangle whose third vertex has depth zc, drawn with the given offset
+ * enables, factor and units, as a polygon or as a point's square.  Returns
+ * whether RasterIX took it, with the depth plane value it received. */
+static int offset_triangle(uint32_t offset_flags, float factor, float units, float zc,
+                           int point, float *depth)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    int added;
+
+    c.z = zc;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    state.enabled_flags = ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | offset_flags;
+    state.depth_far = 0x00ffffffU;
+    state.polygon_offset_factor = factor;
+    state.polygon_offset_units = units;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    backend.point_triangles = (uint8_t)point;
+    added = minigl_rix_backend_add_triangle(&backend, &a, &b, &c);
+    backend.point_triangles = 0U;
+    if (!added) {
+        minigl_rix_backend_abort_draw(&backend);
+        return 0;
+    }
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    *depth = first_triangle_depth(&model);
+    return 1;
+}
+
+static float offset_triangle_depth(uint32_t offset_flags, float factor, float units, float zc)
+{
+    float depth;
+
+    assert(offset_triangle(offset_flags, factor, units, zc, 0, &depth));
+    return depth;
+}
+
+/* glPolygonOffset draws on RasterIX: a filled triangle's depth moves by
+ * factor * max(|dz/dx|, |dz/dy|) + units / 65535, and offset values without
+ * GL_POLYGON_OFFSET_FILL, or with only the line and point enables, move
+ * nothing.  A point's square keeps its depth.  A plane the bias pushes past
+ * 1 keeps its slope (RasterIX saturates per fragment), and a bias of 1 or
+ * more in either direction gives the flat plane every fragment clamps to. */
+static void test_polygon_offset_biases_fill_depth(void)
+{
+    const float flat = offset_triangle_depth(0U, 0.0f, 0.0f, 0.5f);
+    /* dz/dy = 0.25 over 50 rows. */
+    const float sloped = offset_triangle_depth(0U, 0.0f, 0.0f, 0.75f);
+    float depth;
+
+    assert(offset_triangle_depth(0U, 4.0f, 8.0f, 0.5f) == flat);
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE |
+                                 ZZ9K_MGL_STATE_POLYGON_OFFSET_POINT,
+                                 4.0f, 8.0f, 0.5f) == flat);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f) -
+                 (flat + 0.01f)) < 1e-5f);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 2.0f, 0.0f, 0.75f) -
+                 (sloped + 0.01f)) < 1e-5f);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, -2.0f, -655.35f, 0.75f) -
+                 (sloped - 0.02f)) < 1e-5f);
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f, 1, &depth));
+    assert(depth == flat);
+    /* 0.995 + 0.01 leaves [0, 1] at the third vertex only: the plane is
+     * moved, not tilted. */
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.995f, 0,
+                               &depth));
+        assert(fabsf(depth - (edge + 0.01f)) < 1e-5f);
+    }
+    /* A bias of 0.6 takes that vertex to 1.595, still a moved plane. */
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 39321.0f, 0.995f, 0, &depth));
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(fabsf(depth - (edge + 0.6f)) < 1e-4f);
+    }
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, -98302.5f, 0.75f) ==
+           0.0f);
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 98302.5f, 0.75f) ==
+           1.0f);
+}
+
 /* RasterIX masks whole bytes of its RGB565 pixels, so a colour mask that
  * keeps some of red, green and blue but not all stays on the CPU, for draws
  * and clears.  Alpha alone does not matter: RGB565 stores none. */
@@ -1384,11 +1500,6 @@ static void test_fallback_reasons_and_logging(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
-
-    state.enabled_flags |= ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
-    minigl_rix_backend_set_state(&backend, &state);
-    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
-    state.enabled_flags &= ~ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
 
     state.polygon_mode = 0x1b01U;
     minigl_rix_backend_set_state(&backend, &state);
@@ -4671,6 +4782,7 @@ int main(void)
     test_wide_repeat_after_partial_submission();
     test_repeated_state_is_emitted_once();
     test_depth_mapping_and_ordering();
+    test_polygon_offset_biases_fill_depth();
     test_partial_rgb_mask_stays_on_cpu();
     test_fallback_reasons_and_logging();
     test_timeout_diagnostics();

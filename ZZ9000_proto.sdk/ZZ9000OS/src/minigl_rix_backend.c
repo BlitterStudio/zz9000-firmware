@@ -355,13 +355,8 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
         !backend_gl13_flags_ok(state) ||
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
-        (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_1 |
-                                 ZZ9K_MGL_STATE_FOG |
-                                 ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL |
-                                 ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE |
-                                 ZZ9K_MGL_STATE_POLYGON_OFFSET_POINT)) != 0U ||
+        (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_1 | ZZ9K_MGL_STATE_FOG)) != 0U ||
         (state->polygon_mode != 0U && state->polygon_mode != GL_FILL) ||
-        state->polygon_offset_factor != 0.0f || state->polygon_offset_units != 0.0f ||
         state->blend_equation != GL_FUNC_ADD) {
         return 0;
     }
@@ -983,8 +978,8 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
      * passes leaves the stored depth equal to its own, and one that fails
      * leaves it different. LESS, GREATER and NOTEQUAL can fail a fragment
      * whose depth already equals the stored one, and NEVER writes nothing, so
-     * those stay on the CPU. Fog, polygon offset and the other GL 1.3 bits
-     * are refused by their own checks. */
+     * those stay on the CPU. Fog and the other GL 1.3 bits are refused by
+     * their own checks; polygon offset biases both passes alike. */
     if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
         ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
                                   ZZ9K_MGL_STATE_STENCIL_TEST |
@@ -4152,6 +4147,45 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
         (void)backend_scale_texcoords(v, count, extent);
 }
 
+/* glPolygonOffset for a filled triangle in window coordinates: factor times
+ * the larger depth slope plus units steps of RasterIX's Z16 buffer.  Window
+ * depth is an affine plane in screen space, so adding the bias to the three
+ * vertices moves every fragment by it.  The offset applies to filled
+ * polygons only: RasterIX draws no lines, polygon modes other than fill stay
+ * on the CPU, and the squares of points primitives (point_triangles) keep
+ * their depth.  GL clamps the biased depth per fragment, and so does
+ * RasterIX: its perspective-correction stage saturates the interpolated
+ * S1.30 depth to [0, 1] before the depth test, so the vertices keep the
+ * unclamped plane.  Window depth lies in [0, 1], so a bias in (-1, 1) keeps
+ * every vertex inside S1.30's (-2, 2).  A bias of -1 or less (or 1 or more)
+ * takes every fragment to 0 (or 1), which a flat plane gives exactly; an
+ * edge-on triangle's slope term reaches that easily.  A bias that is not a
+ * number leaves the depth alone. */
+static void backend_polygon_offset(const MiniGLRixBackend *backend,
+                                   const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
+{
+    float bias = state->polygon_offset_units * (1.0f / 65535.0f);
+    float area;
+    unsigned index;
+
+    if (backend->point_triangles ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
+        (state->polygon_offset_factor == 0.0f && state->polygon_offset_units == 0.0f))
+        return;
+    area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+    if (state->polygon_offset_factor != 0.0f && area != 0.0f) {
+        float dzdx = ((v[1].z - v[0].z) * (v[2].y - v[0].y) -
+                      (v[2].z - v[0].z) * (v[1].y - v[0].y)) / area;
+        float dzdy = ((v[1].x - v[0].x) * (v[2].z - v[0].z) -
+                      (v[2].x - v[0].x) * (v[1].z - v[0].z)) / area;
+        bias += state->polygon_offset_factor * fmaxf(fabsf(dzdx), fabsf(dzdy));
+    }
+    if (bias != bias)
+        return;
+    for (index = 0U; index < 3U; ++index)
+        v[index].z = bias <= -1.0f ? 0.0f : bias >= 1.0f ? 1.0f : v[index].z + bias;
+}
+
 /* Legacy setup subtracts whole tiles for large coordinates. That only
  * preserves sampling on a repeating axis with unit Q: on a mirrored axis an
  * odd number of tiles flips the parity, and a border or clamped axis has no
@@ -4343,6 +4377,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                   b->rgba, b->s, b->t, b->q};
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w,
                                   c->rgba, c->s, c->t, c->q};
+        backend_polygon_offset(backend, &op->state, vertices);
         if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
                                        op->state.rix_combine_inputs != 0U,
                                        !backend->draw_submitted, vertices, 3U) ||
@@ -4495,6 +4530,7 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
 {
     MiniGLRixVertex corner[4];
     unsigned index;
+    int ok;
 
     for (index = 0U; index < 4U; ++index)
         corner[index] = *vertex;
@@ -4502,8 +4538,11 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
     corner[1].x = corner[2].x = (float)x_last + 1.0f;
     corner[0].y = corner[1].y = (float)y_first;
     corner[2].y = corner[3].y = (float)y_last + 1.0f;
-    return minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
-           minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
+    backend->point_triangles = 1U;
+    ok = minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
+         minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
+    backend->point_triangles = 0U;
+    return ok;
 }
 
 /* A point's pixel square needs no float plane setup: every vertex carries the
@@ -5203,11 +5242,6 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U &&
         !backend_multitexture_supported(backend))
         return ZZ9K_MGL_FALLBACK_MULTITEXTURE;
-    if ((backend->state.enabled_flags & (ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL |
-                                         ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE |
-                                         ZZ9K_MGL_STATE_POLYGON_OFFSET_POINT)) != 0U ||
-        backend->state.polygon_offset_factor != 0.0f || backend->state.polygon_offset_units != 0.0f)
-        return ZZ9K_MGL_FALLBACK_POLYGON_OFFSET;
     if (backend->state.polygon_mode != 0U && backend->state.polygon_mode != GL_FILL)
         return ZZ9K_MGL_FALLBACK_POLYGON_MODE;
     if (backend->state.blend_equation != GL_FUNC_ADD)
