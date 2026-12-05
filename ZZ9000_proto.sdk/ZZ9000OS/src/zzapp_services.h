@@ -23,6 +23,8 @@ struct aar_display_mode;
 struct aar_pointer;
 struct aar_menu_entry;
 struct aar_present_result;
+struct aar_sockaddr;
+struct aar_pollfd;
 struct zzapp_rec;
 
 /* SDK status numbers. Match sdk_mailbox.h; guarded so either include order works. */
@@ -148,6 +150,33 @@ int zzapp_svc_clip_read(uint32_t unit, uint32_t type, void *buf,
 			uint32_t bytes, uint32_t *out_n);
 int zzapp_svc_clip_write(uint32_t unit, uint32_t type, const void *data,
 			 uint32_t bytes);
+/* AAR_GROUP_NET (spec 8.9): one parked request per call, with no deadline of
+ * the runtime's own (a stop ends the wait with AAR_E_IO). Socket ids share
+ * the id table of the open files: a file call on a socket id and a network
+ * call on a file id answer AAR_E_BADF. net_accept takes the new id before the
+ * request and frees it when the accept fails. net_send and net_recv move at
+ * most one staging buffer (ZZAPP_XPORT_DATA_MAX bytes, with the address
+ * record) per call and report what the client moved. */
+int zzapp_svc_net_socket(uint32_t family, uint32_t type, uint32_t flags);
+int zzapp_svc_net_close(int id);
+int zzapp_svc_net_connect(int id, const struct aar_sockaddr *to);
+int zzapp_svc_net_bind(int id, const struct aar_sockaddr *addr);
+int zzapp_svc_net_listen(int id, uint32_t backlog);
+int zzapp_svc_net_accept(int id, struct aar_sockaddr *peer);
+int zzapp_svc_net_send(int id, const void *buf, uint32_t len, uint32_t flags,
+		       const struct aar_sockaddr *to, uint32_t *out_n);
+int zzapp_svc_net_recv(int id, void *buf, uint32_t len, uint32_t flags,
+		       struct aar_sockaddr *from, uint32_t *out_n);
+int zzapp_svc_net_shutdown(int id, uint32_t how);
+int zzapp_svc_net_name(int id, uint32_t which, struct aar_sockaddr *out);
+int zzapp_svc_net_set_option(int id, uint32_t option, uint32_t value);
+int zzapp_svc_net_get_option(int id, uint32_t option, uint32_t *value);
+/* n 0 only waits the timeout. */
+int zzapp_svc_net_poll(struct aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
+		       uint32_t *out_n);
+int zzapp_svc_net_resolve(const char *host, uint32_t family,
+			  struct aar_sockaddr *out, uint32_t max,
+			  uint32_t *out_n);
 /* API 0.6 file comments: parked requests like the above, the comment in the
  * native bytes (at most AAR_FILE_COMMENT_MAX, no NUL, no terminator written).
  * get_comment copies min(bytes, length), sets *out_n to the full length and

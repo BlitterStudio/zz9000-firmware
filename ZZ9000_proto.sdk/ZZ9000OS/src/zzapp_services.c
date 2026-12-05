@@ -39,7 +39,7 @@ uint32_t __attribute__((weak)) zzapp_host_visible_capacity(void)
 uint32_t __attribute__((weak)) zzapp_runtime_groups(void)
 {
 	return AAR_GROUP_DISPLAY | AAR_GROUP_INPUT | AAR_GROUP_AUDIO |
-	       AAR_GROUP_GL | AAR_GROUP_SERVICES;
+	       AAR_GROUP_GL | AAR_GROUP_SERVICES | AAR_GROUP_NET;
 }
 extern int zzapp_host_take_low_memory_event(uint32_t slot)
 	__attribute__((weak));
@@ -126,13 +126,11 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
  * the client's watch armed for the app's next call. The wait is never
  * shorter than the timeout the app asked for. */
 #define ZZAPP_VBLANK_GRACE_US 20000ull
-/* File descriptors the services hand out for the AAR file and list calls. */
-#ifndef ZZAPP_FD_BASE
-#define ZZAPP_FD_BASE         3
-#endif
-#ifndef ZZAPP_FD_COUNT
-#define ZZAPP_FD_COUNT        16
-#endif
+/* Files and sockets draw from the same pool; directory lists are separate. */
+#define ZZAPP_FD_BASE         AAR_FD_BASE
+#define ZZAPP_ID_COUNT        (ZZAPP_FD_COUNT + ZZAPP_SOCKET_COUNT)
+/* file_access of an id that names a socket. */
+#define ZZAPP_ID_SOCKET       0x80U
 
 #ifndef ZZAPP_HOST_TEST
 /* The host-visible heap of the card as the transport's allocator. */
@@ -260,13 +258,17 @@ struct zzapp_file_io {
 /* The services' per-record state, in the services part of the record. */
 struct zzapp_service_runtime {
 	struct zzapp_deferred defer;
-	int file_open[ZZAPP_FD_COUNT];
+	/* The ids of files and sockets: 0 free, 1 live, 2 retired by a timeout
+	 * or by a request the client may still complete (the id is not
+	 * allocated again until the app ends). */
+	uint8_t file_open[ZZAPP_ID_COUNT];
 	/* AAR_FILE_READ and AAR_FILE_WRITE of the open that made the id: a
 	 * read through an id opened without READ, or a write through one
-	 * opened without WRITE, is AAR_E_BADF (spec 7.1). */
-	uint8_t file_access[ZZAPP_FD_COUNT];
+	 * opened without WRITE, is AAR_E_BADF (spec 7.1). A socket's id has
+	 * ZZAPP_ID_SOCKET and neither. */
+	uint8_t file_access[ZZAPP_ID_COUNT];
 	struct zzapp_file_io file_io;
-	int list_open[ZZAPP_FD_COUNT];
+	uint8_t list_open[ZZAPP_FD_COUNT];
 	volatile int display_bound;
 	int display_back_owned;
 	uint32_t display_id;          /* the surface id the app sees */
@@ -1750,18 +1752,18 @@ void zzapp_services_on_reset(void)
 	ctx_restore(saved);
 }
 
-static int fd_index(int fd)
+static int id_index(int id, int count)
 {
-	if (fd < ZZAPP_FD_BASE || fd >= ZZAPP_FD_BASE + ZZAPP_FD_COUNT)
+	if (id < ZZAPP_FD_BASE || id >= ZZAPP_FD_BASE + count)
 		return -1;
-	return fd - ZZAPP_FD_BASE;
+	return id - ZZAPP_FD_BASE;
 }
 
-static int alloc_fd(int *table)
+static int alloc_fd(uint8_t *table, int count)
 {
 	int i;
 
-	for (i = 0; i < ZZAPP_FD_COUNT; i++) {
+	for (i = 0; i < count; i++) {
 		if (!table[i]) {
 			table[i] = 1;
 			return ZZAPP_FD_BASE + i;
@@ -1770,21 +1772,62 @@ static int alloc_fd(int *table)
 	return -1;
 }
 
+/* The one allocator of file and socket ids. A kind that holds its limit of
+ * ids (retired ones count) gets -1. */
+static int alloc_id(struct zzapp_service_runtime *state, int socket)
+{
+	int free = -1;
+	int used = 0;
+	int i;
+
+	for (i = 0; i < ZZAPP_ID_COUNT; i++) {
+		if (state->file_open[i] == 0) {
+			if (free < 0)
+				free = i;
+		} else if (((state->file_access[i] & ZZAPP_ID_SOCKET) != 0U) == socket) {
+			used++;
+		}
+	}
+	if (free < 0 || used >= (socket ? ZZAPP_SOCKET_COUNT : ZZAPP_FD_COUNT))
+		return -1;
+	state->file_open[free] = 1U;
+	state->file_access[free] = socket ? ZZAPP_ID_SOCKET : 0U;
+	return ZZAPP_FD_BASE + free;
+}
+
 /* 1 is a live fd. 2 is retired by a timeout: aar-run may still complete the
  * abandoned op into that index, so it must not be allocated again. */
-static int slot_live(const int *table, int fd)
+static int slot_live(const uint8_t *table, int count, int fd)
 {
-	int ix = fd_index(fd);
+	int ix = id_index(fd, count);
 
 	return ix >= 0 && table[ix] == 1;
 }
 
-static void release_slot(int *table, int fd, int timed_out)
+static void release_slot(uint8_t *table, int count, int fd, int timed_out)
 {
-	int ix = fd_index(fd);
+	int ix = id_index(fd, count);
 
 	if (ix >= 0)
-		table[ix] = timed_out ? 2 : 0;
+		table[ix] = timed_out ? 2U : 0U;
+}
+
+/* A live open file: a socket's id is not one (AAR_E_BADF for the file
+ * calls), and a file's id is not a live socket for the network calls. */
+static int file_live(const struct zzapp_service_runtime *state, int fd)
+{
+	int ix = id_index(fd, ZZAPP_ID_COUNT);
+
+	return ix >= 0 && state->file_open[ix] == 1 &&
+	       (state->file_access[ix] & ZZAPP_ID_SOCKET) == 0U;
+}
+
+static int socket_live(const struct zzapp_service_runtime *state, int id)
+{
+	int ix = id_index(id, ZZAPP_ID_COUNT);
+
+	return ix >= 0 && state->file_open[ix] == 1 &&
+	       (state->file_access[ix] & ZZAPP_ID_SOCKET) != 0U;
 }
 
 static uint16_t zz_to_sdk(int zz)
@@ -1951,13 +1994,15 @@ io_error:
  * `args` are the request's arg words, `buf` a payload buffer of the claim (a
  * service area or a block) and `buf_len` the bytes of it that matter. Returns
  * the wait's failure, or the completion's result (AAR_OK or an AAR_E_*);
- * `out`, when given, holds the completion either way.
+ * `out`, when given, is filled only after a matching completion. `posted`,
+ * when given, tells whether the request was published even if the wait failed.
  */
 static int blocking_request_flags(uint32_t op, uint16_t flags,
 				  enum zzapp_wait_kind wk, uint64_t deadline,
 				  const uint32_t *args, uint32_t nargs,
 				  const zzapp_xport_buf_t *buf,
-				  uint32_t buf_len, aar_completion *out)
+				  uint32_t buf_len, aar_completion *out,
+				  int *posted)
 {
 	aar_completion local;
 	aar_request req;
@@ -1965,6 +2010,8 @@ static int blocking_request_flags(uint32_t op, uint16_t flags,
 	uint32_t i;
 	int rc;
 
+	if (posted)
+		*posted = 0;
 	if (!out)
 		out = &local;
 	memset(&req, 0, sizeof(req));
@@ -1980,6 +2027,8 @@ static int blocking_request_flags(uint32_t op, uint16_t flags,
 	rc = req_post(ZZAPP_XPORT_REQ_BLOCKING, &req, deadline, &id);
 	if (rc != AAR_OK)
 		return rc;
+	if (posted)
+		*posted = 1;
 	rc = req_wait(ZZAPP_XPORT_REQ_BLOCKING, wk, id, deadline, out);
 	if (rc != AAR_OK)
 		return rc;
@@ -1992,7 +2041,7 @@ static int blocking_request(uint32_t op, enum zzapp_wait_kind wk,
 			    uint32_t buf_len, aar_completion *out)
 {
 	return blocking_request_flags(op, 0U, wk, deadline, args, nargs, buf,
-				      buf_len, out);
+				      buf_len, out, NULL);
 }
 
 /* ---- Files ---------------------------------------------------------------- */
@@ -2092,8 +2141,8 @@ static int file_async_begin(int fd, void *buf, uint32_t len, uint32_t *ticket,
 	if (!rec || zzapp_services_stop_requested())
 		return AAR_E_IO;
 	state = runtime_of(rec);
-	if (!slot_live(state->file_open, fd) ||
-	    (state->file_access[fd_index(fd)] & access) == 0U)
+	if (!file_live(state, fd) ||
+	    (state->file_access[id_index(fd, ZZAPP_ID_COUNT)] & access) == 0U)
 		return AAR_E_BADF;
 	if (state->file_io.ticket != 0U || file_async_abandoned(rec))
 		return AAR_E_BUSY;
@@ -2379,16 +2428,16 @@ int zzapp_svc_file_open(const char *path, uint32_t flags)
 	rc = put_path(path, &buf, &len);
 	if (rc != AAR_OK)
 		return rc;
-	fd = alloc_fd(state->file_open);
+	fd = alloc_id(state, 0);
 	if (fd < 0)
 		return AAR_E_NOMEM;
-	state->file_access[fd_index(fd)] =
+	state->file_access[id_index(fd, ZZAPP_ID_COUNT)] =
 		(uint8_t)(flags & (AAR_FILE_READ | AAR_FILE_WRITE));
 	args[AAR_A_FILE_OPEN_FD] = (uint32_t)fd;
 	args[AAR_A_FILE_OPEN_FLAGS] = flags;
 	rc = file_request(AAR_OP_FILE_OPEN, args, 2U, &buf, len, NULL);
 	if (rc != AAR_OK) {
-		release_slot(state->file_open, fd, rc == AAR_E_TIMEDOUT);
+		release_slot(state->file_open, ZZAPP_ID_COUNT, fd, rc == AAR_E_TIMEDOUT);
 		return rc;
 	}
 	return fd;
@@ -2400,12 +2449,12 @@ int zzapp_svc_file_close(int fd)
 	uint32_t arg = (uint32_t)fd;
 	int rc;
 
-	if (!slot_live(state->file_open, fd))
+	if (!file_live(state, fd))
 		return AAR_E_BADF;
 	if (file_async_fd_busy(service_rec(), fd))
 		return AAR_E_BUSY;
 	rc = file_request(AAR_OP_FILE_CLOSE, &arg, 1U, NULL, 0U, NULL);
-	release_slot(state->file_open, fd, rc == AAR_E_TIMEDOUT);
+	release_slot(state->file_open, ZZAPP_ID_COUNT, fd, rc == AAR_E_TIMEDOUT);
 	return rc;
 }
 
@@ -2422,10 +2471,10 @@ int zzapp_svc_file_read(int fd, void *buf, uint32_t len, uint32_t *out_n)
 	if (!out_n)
 		return AAR_E_INVAL;
 	*out_n = 0U;
-	if (!slot_live(state->file_open, fd) || !dst)
+	if (!file_live(state, fd) || !dst)
 		return AAR_E_BADF;
 	/* The id was opened without READ (spec 7.1). */
-	if ((state->file_access[fd_index(fd)] & AAR_FILE_READ) == 0U)
+	if ((state->file_access[id_index(fd, ZZAPP_ID_COUNT)] & AAR_FILE_READ) == 0U)
 		return AAR_E_BADF;
 	if (file_async_fd_busy(rec, fd))
 		return AAR_E_BUSY;
@@ -2470,10 +2519,10 @@ int zzapp_svc_file_write(int fd, const void *buf, uint32_t len, uint32_t *out_n)
 	if (!out_n)
 		return AAR_E_INVAL;
 	*out_n = 0U;
-	if (!slot_live(state->file_open, fd) || (!src && len != 0U))
+	if (!file_live(state, fd) || (!src && len != 0U))
 		return AAR_E_BADF;
 	/* The id was opened without WRITE (spec 7.1). */
-	if ((state->file_access[fd_index(fd)] & AAR_FILE_WRITE) == 0U)
+	if ((state->file_access[id_index(fd, ZZAPP_ID_COUNT)] & AAR_FILE_WRITE) == 0U)
 		return AAR_E_BADF;
 	if (file_async_fd_busy(rec, fd))
 		return AAR_E_BUSY;
@@ -2514,7 +2563,7 @@ int zzapp_svc_file_seek(int fd, int64_t off, int whence, int64_t *out_pos)
 	uint32_t args[4];
 	int rc;
 
-	if (!slot_live(state->file_open, fd))
+	if (!file_live(state, fd))
 		return AAR_E_BADF;
 	if (file_async_fd_busy(service_rec(), fd))
 		return AAR_E_BUSY;
@@ -2574,13 +2623,13 @@ int zzapp_svc_file_list_open(const char *path)
 	rc = put_path(path, &buf, &len);
 	if (rc != AAR_OK)
 		return rc;
-	list = alloc_fd(state->list_open);
+	list = alloc_fd(state->list_open, ZZAPP_FD_COUNT);
 	if (list < 0)
 		return AAR_E_NOMEM;
 	arg = (uint32_t)list;
 	rc = file_request(AAR_OP_LIST_OPEN, &arg, 1U, &buf, len, NULL);
 	if (rc != AAR_OK) {
-		release_slot(state->list_open, list, rc == AAR_E_TIMEDOUT);
+		release_slot(state->list_open, ZZAPP_FD_COUNT, list, rc == AAR_E_TIMEDOUT);
 		return rc;
 	}
 	return list;
@@ -2596,7 +2645,7 @@ int zzapp_svc_file_list_next(int list, aar_dirent *out)
 	uint32_t n;
 	int rc;
 
-	if (!slot_live(state->list_open, list) || !out)
+	if (!slot_live(state->list_open, ZZAPP_FD_COUNT, list) || !out)
 		return AAR_E_BADF;
 	rc = zzapp_xport_service_area(service_rec(), ZZAPP_XPORT_AREA_SCRATCH, &buf);
 	if (rc != AAR_OK)
@@ -2620,10 +2669,10 @@ int zzapp_svc_file_list_close(int list)
 	uint32_t arg = (uint32_t)list;
 	int rc;
 
-	if (!slot_live(state->list_open, list))
+	if (!slot_live(state->list_open, ZZAPP_FD_COUNT, list))
 		return AAR_E_BADF;
 	rc = file_request(AAR_OP_LIST_CLOSE, &arg, 1U, NULL, 0U, NULL);
-	release_slot(state->list_open, list, rc == AAR_E_TIMEDOUT);
+	release_slot(state->list_open, ZZAPP_FD_COUNT, list, rc == AAR_E_TIMEDOUT);
 	return rc;
 }
 
@@ -2716,8 +2765,8 @@ int zzapp_svc_file_truncate(int fd, uint64_t size)
 		return AAR_E_IO;
 	/* A retired id (timed out) is not live; an id opened without WRITE is
 	 * the wrong direction. */
-	if (!slot_live(state->file_open, fd) ||
-	    (state->file_access[fd_index(fd)] & AAR_FILE_WRITE) == 0U)
+	if (!file_live(state, fd) ||
+	    (state->file_access[id_index(fd, ZZAPP_ID_COUNT)] & AAR_FILE_WRITE) == 0U)
 		return AAR_E_BADF;
 	if (file_async_fd_busy(service_rec(), fd))
 		return AAR_E_BUSY;
@@ -2834,7 +2883,7 @@ static int host_request(uint32_t op, uint16_t flags, const uint32_t *args,
 			uint32_t buf_len, aar_completion *c)
 {
 	return blocking_request_flags(op, flags, ZZAPP_WAIT_FILE, 0U, args,
-				      nargs, buf, buf_len, c);
+				      nargs, buf, buf_len, c, NULL);
 }
 
 /* A staging buffer of `bytes` (1 to ZZAPP_XPORT_DATA_MAX): the scratch area
@@ -3094,6 +3143,601 @@ int zzapp_svc_clip_write(uint32_t unit, uint32_t type, const void *data,
 		if (last)
 			return AAR_OK;
 	}
+}
+
+/* ---- Network (spec 8.9, AAR_GROUP_NET) ----------------------------------------- */
+
+/*
+ * Socket ids come from the id table of the open files (alloc_id): an id names
+ * a file or a socket, never both, and the calls of one kind answer
+ * AAR_E_BADF for the other's ids. Every call is one request; a call that
+ * waits parks the app with no deadline of the runtime's own: the client ends
+ * it when the socket is ready, when the socket's timeout option runs out, or
+ * with AAR_E_IO when the app is stopped. A request the app gave up on (stop)
+ * keeps the buffer it names held until the client completes it or the claim
+ * ends (zzapp_xport_abandon). The client sees addresses and poll records as
+ * big-endian bytes in the staging buffer (aar/transport.h).
+ */
+
+/* How far a network request got: what the id of a socket the request names
+ * may be told from. */
+enum net_phase {
+	NET_NOT_POSTED,		/* the client has not seen it */
+	NET_UNANSWERED,		/* posted; the wait ended without a completion */
+	NET_ANSWERED,		/* completed (the result may be an error) */
+	NET_MALFORMED		/* completed with a result no call returns */
+};
+
+/* One network request: post, park, the completion. Returns the result of
+ * the completion (AAR_OK or an AAR_E_*) or the failure of the wait; `*phase`
+ * tells which. A result that is positive or below AAR_E_NOHOST is a broken
+ * client: AAR_E_IO. */
+static int net_request(uint32_t op, uint16_t flags, const uint32_t *args,
+		       uint32_t nargs, const zzapp_xport_buf_t *buf,
+		       uint32_t buf_len, aar_completion *c, enum net_phase *phase)
+{
+	int posted;
+	int rc;
+
+	c->id = 0U;
+	rc = blocking_request_flags(op, flags, ZZAPP_WAIT_FILE, 0U, args, nargs,
+				    buf, buf_len, c, &posted);
+	if (c->id == 0U) {
+		*phase = posted ? NET_UNANSWERED : NET_NOT_POSTED;
+		return rc;
+	}
+	if (c->flags != 0U || c->result > 0 || c->result < AAR_E_NOHOST) {
+		*phase = NET_MALFORMED;
+		return AAR_E_IO;
+	}
+	*phase = NET_ANSWERED;
+	return c->result;
+}
+
+/* The id of a socket whose creating request did not succeed: free when the
+ * client cannot have made the socket, retired for the rest of the app's life
+ * when it may still (a stop, a broken completion). */
+static void net_id_settle(struct zzapp_service_runtime *state, int id,
+			  enum net_phase phase)
+{
+	release_slot(state->file_open, ZZAPP_ID_COUNT, id,
+		     phase == NET_UNANSWERED || phase == NET_MALFORMED);
+}
+
+static int net_family_valid(uint32_t family)
+{
+	return family == AAR_AF_INET || family == AAR_AF_INET6;
+}
+
+static void net_addr_put(uint8_t *rec, const aar_sockaddr *a)
+{
+	int v6 = a->family == AAR_AF_INET6;
+
+	memset(rec, 0, AAR_NET_ADDR_REC_BYTES);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_FAMILY, a->family);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_PORT, a->port);
+	zzapp_put_be32(rec + AAR_NET_ADDR_REC_SCOPE, v6 ? a->scope_id : 0U);
+	memcpy(rec + AAR_NET_ADDR_REC_ADDR, a->addr, v6 ? 16U : 4U);
+}
+
+/* The address record of a completion as an aar_sockaddr (an IPv4 address
+ * leaves the rest of addr and the scope id zero), or AAR_E_IO for a family
+ * no address has. */
+static int net_addr_get(const uint8_t *rec, aar_sockaddr *a)
+{
+	uint32_t family = zzapp_get_be16(rec + AAR_NET_ADDR_REC_FAMILY);
+	int v6 = family == AAR_AF_INET6;
+
+	if (!net_family_valid(family))
+		return AAR_E_IO;
+	if (!v6) {
+		static const uint8_t zero[12] = { 0 };
+
+		if (zzapp_get_be32(rec + AAR_NET_ADDR_REC_SCOPE) != 0U ||
+		    memcmp(rec + AAR_NET_ADDR_REC_ADDR + 4U, zero, sizeof(zero)) != 0)
+			return AAR_E_IO;
+	}
+	memset(a, 0, sizeof(*a));
+	a->family = (uint16_t)family;
+	a->port = zzapp_get_be16(rec + AAR_NET_ADDR_REC_PORT);
+	if (v6)
+		a->scope_id = zzapp_get_be32(rec + AAR_NET_ADDR_REC_SCOPE);
+	memcpy(a->addr, rec + AAR_NET_ADDR_REC_ADDR, v6 ? 16U : 4U);
+	return AAR_OK;
+}
+
+/* A call that names a socket and returns with no data: the arguments after
+ * the id are `args[1..]`. */
+static int net_simple(uint32_t op, int id, uint32_t a1, uint32_t a2,
+		      uint32_t nargs, aar_completion *c)
+{
+	enum net_phase phase;
+	uint32_t args[3];
+
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[1] = a1;
+	args[2] = a2;
+	return net_request(op, 0U, args, nargs, NULL, 0U, c, &phase);
+}
+
+int zzapp_svc_net_socket(uint32_t family, uint32_t type, uint32_t flags)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+	enum net_phase phase;
+	uint32_t args[4];
+	int id;
+	int rc;
+
+	if (!net_family_valid(family) ||
+	    (type != AAR_SOCK_STREAM && type != AAR_SOCK_DGRAM) ||
+	    (flags & ~AAR_SOCKF_NONBLOCK) != 0U)
+		return AAR_E_INVAL;
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	id = alloc_id(state, 1);
+	if (id < 0)
+		return AAR_E_NOMEM;
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[AAR_A_NET_FAMILY] = family;
+	args[AAR_A_NET_TYPE] = type;
+	args[AAR_A_NET_SOCK_FLAGS] = flags;
+	rc = net_request(AAR_OP_NET_SOCKET, 0U, args, 4U, NULL, 0U, &c, &phase);
+	if (rc != AAR_OK) {
+		net_id_settle(state, id, phase);
+		return rc;
+	}
+	return id;
+}
+
+/* The id is freed whatever the native close says; it stays only when the
+ * request never went out (the client has not closed anything yet). */
+int zzapp_svc_net_close(int id)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+	enum net_phase phase;
+	uint32_t args[1];
+	int rc;
+
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	rc = net_request(AAR_OP_NET_CLOSE, 0U, args, 1U, NULL, 0U, &c, &phase);
+	if (phase != NET_NOT_POSTED)
+		net_id_settle(state, id, phase);
+	return rc;
+}
+
+/* connect and bind: the address record is the request's buffer. */
+static int net_address_call(uint32_t op, int id, const aar_sockaddr *addr)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area;
+	aar_completion c;
+	enum net_phase phase;
+	uint32_t args[1];
+	int rc;
+
+	if (!addr || !net_family_valid(addr->family))
+		return AAR_E_INVAL;
+	if (!rec || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	rc = stage_buffer(rec, AAR_NET_ADDR_REC_BYTES, &area);
+	if (rc != AAR_OK)
+		return rc;
+	net_addr_put(area.ptr, addr);
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	return net_request(op, 0U, args, 1U, &area, AAR_NET_ADDR_REC_BYTES, &c,
+			   &phase);
+}
+
+int zzapp_svc_net_connect(int id, const aar_sockaddr *to)
+{
+	return net_address_call(AAR_OP_NET_CONNECT, id, to);
+}
+
+int zzapp_svc_net_bind(int id, const aar_sockaddr *addr)
+{
+	return net_address_call(AAR_OP_NET_BIND, id, addr);
+}
+
+int zzapp_svc_net_listen(int id, uint32_t backlog)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	return net_simple(AAR_OP_NET_LISTEN, id, backlog, 0U, 2U, &c);
+}
+
+/* The id of the accepted socket is taken before the request and given back
+ * when the accept fails. */
+int zzapp_svc_net_accept(int id, aar_sockaddr *peer)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area;
+	aar_completion c;
+	aar_sockaddr addr;
+	enum net_phase phase;
+	uint32_t args[2];
+	int new_id;
+	int rc;
+
+	if (!rec || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	new_id = alloc_id(state, 1);
+	if (new_id < 0)
+		return AAR_E_NOMEM;
+	rc = stage_buffer(rec, AAR_NET_ADDR_REC_BYTES, &area);
+	if (rc != AAR_OK) {
+		net_id_settle(state, new_id, NET_NOT_POSTED);
+		return rc;
+	}
+	memset(area.ptr, 0, AAR_NET_ADDR_REC_BYTES);
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[AAR_A_NET_NEW_ID] = (uint32_t)new_id;
+	rc = net_request(AAR_OP_NET_ACCEPT, 0U, args, 2U, &area,
+			 AAR_NET_ADDR_REC_BYTES, &c, &phase);
+	if (rc != AAR_OK) {
+		net_id_settle(state, new_id, phase);
+		return rc;
+	}
+	if (net_addr_get(area.ptr, &addr) != AAR_OK) {
+		/* The client made the socket: its id stays taken. */
+		net_id_settle(state, new_id, NET_MALFORMED);
+		return AAR_E_IO;
+	}
+	if (peer)
+		*peer = addr;
+	return new_id;
+}
+
+/* One request moves at most what the staging buffer holds, and may move
+ * less: *out_n is what the client took. */
+int zzapp_svc_net_send(int id, const void *buf, uint32_t len, uint32_t flags,
+		       const aar_sockaddr *to, uint32_t *out_n)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area = { NULL, 0U, 0U, 0U };
+	aar_completion c;
+	enum net_phase phase;
+	uint32_t args[3];
+	uint32_t head = to ? AAR_NET_ADDR_REC_BYTES : 0U;
+	uint32_t n, total;
+	int rc;
+
+	if (!out_n)
+		return AAR_E_INVAL;
+	if ((flags & ~AAR_NETF_DONTWAIT) != 0U || (len != 0U && !buf) ||
+	    (to && !net_family_valid(to->family)))
+		return AAR_E_INVAL;
+	if (!rec || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	n = len < ZZAPP_XPORT_DATA_MAX - head ? len : ZZAPP_XPORT_DATA_MAX - head;
+	total = head + n;
+	if (total != 0U) {
+		rc = stage_buffer(rec, total, &area);
+		if (rc != AAR_OK)
+			return rc;
+		if (to)
+			net_addr_put(area.ptr, to);
+		if (n != 0U)
+			memcpy((uint8_t *)area.ptr + head, buf, n);
+	}
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[AAR_A_NET_LEN] = n;
+	args[AAR_A_NET_FLAGS] = flags;
+	rc = net_request(AAR_OP_NET_SEND,
+			 to ? (uint16_t)AAR_NET_ENTRY_ADDR : 0U, args, 3U,
+			 total != 0U ? &area : NULL, total, &c, &phase);
+	if (rc != AAR_OK)
+		return rc;
+	if (c.out[AAR_R_NET_COUNT] > n)
+		return AAR_E_IO;
+	*out_n = c.out[AAR_R_NET_COUNT];
+	return AAR_OK;
+}
+
+/* The client writes the sender's record (when asked) and then up to LEN data
+ * bytes; nothing reaches the app's memory before the count and the record
+ * are known to be sound. */
+int zzapp_svc_net_recv(int id, void *buf, uint32_t len, uint32_t flags,
+		       aar_sockaddr *from, uint32_t *out_n)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area = { NULL, 0U, 0U, 0U };
+	aar_completion c;
+	aar_sockaddr addr;
+	enum net_phase phase;
+	uint32_t args[3];
+	uint32_t head = from ? AAR_NET_ADDR_REC_BYTES : 0U;
+	uint32_t n, total, count;
+	int rc;
+
+	if (!out_n)
+		return AAR_E_INVAL;
+	if ((flags & ~(AAR_NETF_PEEK | AAR_NETF_DONTWAIT)) != 0U ||
+	    (len != 0U && !buf))
+		return AAR_E_INVAL;
+	if (!rec || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	n = len < ZZAPP_XPORT_DATA_MAX - head ? len : ZZAPP_XPORT_DATA_MAX - head;
+	total = head + n;
+	if (total != 0U) {
+		rc = stage_buffer(rec, total, &area);
+		if (rc != AAR_OK)
+			return rc;
+		/* A client that writes no record leaves family 0. */
+		memset(area.ptr, 0, head);
+	}
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[AAR_A_NET_LEN] = n;
+	args[AAR_A_NET_FLAGS] = flags;
+	rc = net_request(AAR_OP_NET_RECV,
+			 from ? (uint16_t)AAR_NET_ENTRY_ADDR : 0U, args, 3U,
+			 total != 0U ? &area : NULL, total, &c, &phase);
+	if (rc != AAR_OK)
+		return rc;
+	count = c.out[AAR_R_NET_COUNT];
+	if (count > n)
+		return AAR_E_IO;
+	if (from && net_addr_get(area.ptr, &addr) != AAR_OK)
+		return AAR_E_IO;
+	if (count != 0U)
+		memcpy(buf, (const uint8_t *)area.ptr + head, count);
+	if (from)
+		*from = addr;
+	*out_n = count;
+	return AAR_OK;
+}
+
+int zzapp_svc_net_shutdown(int id, uint32_t how)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+
+	if (how != AAR_SHUT_RD && how != AAR_SHUT_WR && how != AAR_SHUT_RDWR)
+		return AAR_E_INVAL;
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	return net_simple(AAR_OP_NET_SHUTDOWN, id, how, 0U, 2U, &c);
+}
+
+int zzapp_svc_net_name(int id, uint32_t which, aar_sockaddr *out)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area;
+	aar_completion c;
+	aar_sockaddr addr;
+	enum net_phase phase;
+	uint32_t args[2];
+	int rc;
+
+	if ((which != AAR_NAME_LOCAL && which != AAR_NAME_PEER) || !out)
+		return AAR_E_INVAL;
+	if (!rec || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	rc = stage_buffer(rec, AAR_NET_ADDR_REC_BYTES, &area);
+	if (rc != AAR_OK)
+		return rc;
+	memset(area.ptr, 0, AAR_NET_ADDR_REC_BYTES);
+	args[AAR_A_NET_ID] = (uint32_t)id;
+	args[AAR_A_NET_WHICH] = which;
+	rc = net_request(AAR_OP_NET_NAME, 0U, args, 2U, &area,
+			 AAR_NET_ADDR_REC_BYTES, &c, &phase);
+	if (rc != AAR_OK)
+		return rc;
+	if (net_addr_get(area.ptr, &addr) != AAR_OK)
+		return AAR_E_IO;
+	*out = addr;
+	return AAR_OK;
+}
+
+static int net_option_boolean(uint32_t option)
+{
+	return option == AAR_SO_NONBLOCK || option == AAR_SO_REUSEADDR ||
+	       option == AAR_SO_KEEPALIVE || option == AAR_SO_BROADCAST ||
+	       option == AAR_TCP_NODELAY;
+}
+
+/* A known option; AAR_SO_ERROR and AAR_SO_NREAD can only be read. */
+static int net_option_valid(uint32_t option, int set)
+{
+	if (option == AAR_SO_ERROR || option == AAR_SO_NREAD)
+		return !set;
+	return net_option_boolean(option) || option == AAR_SO_RCVBUF ||
+	       option == AAR_SO_SNDBUF || option == AAR_SO_RCVTIMEO_MS ||
+	       option == AAR_SO_SNDTIMEO_MS;
+}
+
+int zzapp_svc_net_set_option(int id, uint32_t option, uint32_t value)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+
+	if (!net_option_valid(option, 1) ||
+	    (net_option_boolean(option) && value > 1U))
+		return AAR_E_INVAL;
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	return net_simple(AAR_OP_NET_SET_OPTION, id, option, value, 3U, &c);
+}
+
+int zzapp_svc_net_get_option(int id, uint32_t option, uint32_t *value)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_completion c;
+	uint32_t v;
+	int rc;
+
+	if (!value || !net_option_valid(option, 0))
+		return AAR_E_INVAL;
+	if (!service_rec() || !state)
+		return AAR_E_IO;
+	if (!socket_live(state, id))
+		return AAR_E_BADF;
+	rc = net_simple(AAR_OP_NET_GET_OPTION, id, option, 0U, 2U, &c);
+	if (rc != AAR_OK)
+		return rc;
+	v = c.out[AAR_R_NET_VALUE];
+	if ((net_option_boolean(option) && v > 1U) ||
+	    (option == AAR_SO_ERROR &&
+	     ((int32_t)v > 0 || (int32_t)v < AAR_E_NOHOST)))
+		return AAR_E_IO;
+	*value = v;
+	return AAR_OK;
+}
+
+#define NET_POLL_EVENTS (AAR_POLL_IN | AAR_POLL_OUT)
+#define NET_POLL_REVENTS (NET_POLL_EVENTS | AAR_POLL_ERR | AAR_POLL_HUP | \
+			  AAR_POLL_NVAL)
+
+/* The client writes revents into the records; every record must still be the
+ * one sent, a negative id must report nothing, and the ready count must match
+ * the records, before the app's array changes. */
+int zzapp_svc_net_poll(aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
+		       uint32_t *out_n)
+{
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area;
+	aar_completion c;
+	enum net_phase phase;
+	uint32_t args[2];
+	uint8_t *r;
+	uint32_t i, ready = 0U;
+	int rc;
+
+	if (!out_n)
+		return AAR_E_INVAL;
+	if (n > AAR_NET_POLL_MAX || (n != 0U && !fds))
+		return AAR_E_INVAL;
+	for (i = 0U; i < n; i++)
+		if ((fds[i].events & ~NET_POLL_EVENTS) != 0U)
+			return AAR_E_INVAL;
+	if (!rec)
+		return AAR_E_IO;
+	r = NULL;
+	if (n != 0U) {
+		rc = stage_buffer(rec, n * AAR_NET_POLL_REC_BYTES, &area);
+		if (rc != AAR_OK)
+			return rc;
+		r = area.ptr;
+	}
+	for (i = 0U; i < n; i++) {
+		uint8_t *p = r + i * AAR_NET_POLL_REC_BYTES;
+
+		zzapp_put_be32(p + AAR_NET_POLL_REC_ID, (uint32_t)fds[i].id);
+		zzapp_put_be16(p + AAR_NET_POLL_REC_EVENTS, fds[i].events);
+		zzapp_put_be16(p + AAR_NET_POLL_REC_REVENTS, 0U);
+	}
+	args[AAR_A_NET_POLL_COUNT] = n;
+	args[AAR_A_NET_POLL_TIMEOUT_US] = timeout_us;
+	rc = net_request(AAR_OP_NET_POLL, 0U, args, 2U, n ? &area : NULL,
+			 n * AAR_NET_POLL_REC_BYTES, &c, &phase);
+	if (rc != AAR_OK)
+		return rc;
+	for (i = 0U; i < n; i++) {
+		const uint8_t *p = r + i * AAR_NET_POLL_REC_BYTES;
+		int32_t id = zzapp_get_be32s(p + AAR_NET_POLL_REC_ID);
+		uint16_t events = zzapp_get_be16(p + AAR_NET_POLL_REC_EVENTS);
+		uint16_t revents = zzapp_get_be16(p + AAR_NET_POLL_REC_REVENTS);
+
+		if (id != fds[i].id || events != fds[i].events ||
+		    (revents & ~NET_POLL_REVENTS) != 0U ||
+		    (revents & NET_POLL_EVENTS & ~events) != 0U ||
+		    (id < 0 ? revents != 0U :
+		     socket_live(runtime_of(rec), id) ? (revents & AAR_POLL_NVAL) != 0U :
+		     revents != AAR_POLL_NVAL))
+			return AAR_E_IO;
+		if (revents != 0U)
+			ready++;
+	}
+	if (c.out[AAR_R_NET_COUNT] != ready)
+		return AAR_E_IO;
+	for (i = 0U; i < n; i++)
+		fds[i].revents = zzapp_get_be16(r + i * AAR_NET_POLL_REC_BYTES +
+						AAR_NET_POLL_REC_REVENTS);
+	*out_n = ready;
+	return AAR_OK;
+}
+
+/* The host name goes to the staging buffer with its NUL; the client writes
+ * the records over it from offset 0. */
+int zzapp_svc_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
+			  uint32_t max, uint32_t *out_n)
+{
+	zzapp_rec_t *rec = service_rec();
+	zzapp_xport_buf_t area;
+	aar_completion c;
+	aar_sockaddr found[AAR_NET_RESOLVE_MAX];
+	enum net_phase phase;
+	uint32_t args[2];
+	uint32_t len, need, count, i;
+	int rc;
+
+	if (!out_n)
+		return AAR_E_INVAL;
+	if (!host || !out || max == 0U || max > AAR_NET_RESOLVE_MAX ||
+	    (family != 0U && !net_family_valid(family)))
+		return AAR_E_INVAL;
+	for (len = 0U; len <= AAR_NET_HOST_MAX && host[len] != '\0'; len++)
+		;
+	if (len == 0U || len > AAR_NET_HOST_MAX)
+		return AAR_E_INVAL;
+	if (!rec)
+		return AAR_E_IO;
+	need = len + 1U;
+	if (need < max * AAR_NET_ADDR_REC_BYTES)
+		need = max * AAR_NET_ADDR_REC_BYTES;
+	rc = stage_buffer(rec, need, &area);
+	if (rc != AAR_OK)
+		return rc;
+	memcpy(area.ptr, host, len + 1U);
+	memset((uint8_t *)area.ptr + len + 1U, 0, need - len - 1U);
+	args[AAR_A_NET_RESOLVE_FAMILY] = family;
+	args[AAR_A_NET_RESOLVE_MAX] = max;
+	rc = net_request(AAR_OP_NET_RESOLVE, 0U, args, 2U, &area, need, &c,
+			 &phase);
+	if (rc != AAR_OK)
+		return rc;
+	count = c.out[AAR_R_NET_COUNT];
+	if (count == 0U || count > max)
+		return AAR_E_IO;
+	for (i = 0U; i < count; i++) {
+		if (net_addr_get((const uint8_t *)area.ptr +
+				 i * AAR_NET_ADDR_REC_BYTES, &found[i]) != AAR_OK ||
+		    found[i].port != 0U ||
+		    (family != 0U && found[i].family != family))
+			return AAR_E_IO;
+	}
+	memcpy(out, found, count * sizeof(found[0]));
+	*out_n = count;
+	return AAR_OK;
 }
 
 /* A record dropped by the services' rate limit counts with the ones the
@@ -7484,7 +8128,7 @@ uint16_t zzapp_mailbox_dispatch(uint16_t opcode, const uint8_t *req,
 	if (opcode == ZZAPP_OP_QUERY) {
 		put_query(reply, reply_len,
 			  ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO |
-			  ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8);
+			  ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET);
 		return SDK_STATUS_OK;
 	}
 	if (opcode == ZZAPP_OP_CLAIM) {

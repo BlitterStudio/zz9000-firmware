@@ -1003,7 +1003,11 @@ int zzapp_loader_set_image(uint32_t entry, uint32_t image_end,
 
 uint32_t zzapp_current_generation(void) { return zzapp_loader_generation(); }
 uint32_t zzapp_runtime_state(void) { return zzapp_loader_state(); }
-uint32_t zzapp_runtime_caps(void) { return ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO | ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8; }
+uint32_t zzapp_runtime_caps(void)
+{
+    return ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO |
+           ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET;
+}
 
 #ifdef ZZAPP_HOST_TEST
 static uint32_t g_test_groups;
@@ -1011,7 +1015,10 @@ static int g_test_groups_override;
 #endif
 
 /* Input has no table slots: the client's input events feed event_poll
- * whenever the runtime serves a client, which every ZZ9000 runtime does. */
+ * whenever the runtime serves a client, which every ZZ9000 runtime does.
+ * The network group is always declared: the runtime serves it as requests,
+ * and a client that does not serve it answers AAR_E_NOSYS (or AAR_E_ACCES
+ * when its policy refuses). */
 uint32_t zzapp_runtime_groups(void)
 {
     uint32_t caps = zzapp_runtime_caps();
@@ -1027,6 +1034,8 @@ uint32_t zzapp_runtime_groups(void)
         groups |= AAR_GROUP_AUDIO;
     if (caps & ZZAPP_CAP_GL)
         groups |= AAR_GROUP_GL;
+    if (caps & ZZAPP_CAP_NET)
+        groups |= AAR_GROUP_NET;
     return groups;
 }
 int zzapp_host_faulted(void)
@@ -3469,6 +3478,8 @@ int zzapp_host_info(struct aar_info *out)
     info.shared_used = visible(slot)->used +
                        zzapp_xport_shared_used(rec_must(slot));
     info.max_files = ZZAPP_FD_COUNT;
+    info.max_sockets = (info.groups & AAR_GROUP_NET) != 0u ?
+                       ZZAPP_SOCKET_COUNT : 0u;
     memcpy(out, &info, size < sizeof(info) ? size : sizeof(info));
     return AAR_OK;
 }

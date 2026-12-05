@@ -124,6 +124,10 @@ static void test_header(void)
         memset(&info, 0, sizeof(info));
         info.size = sizeof(info);
         assert(api->info(&info) == AAR_OK && info.groups == groups_cases[i]);
+        if (info.groups & AAR_GROUP_NET)
+            assert(info.max_sockets >= AAR_MIN_SOCKETS);
+        else
+            assert(info.max_sockets == 0u);
     }
     zzapp_test_set_groups(0u, 0);
     api = zzapp_api_table();
@@ -191,7 +195,9 @@ static void test_info_values(void)
     assert(info.shared_used == PAIR_BYTES);
     assert(info.max_files == 16u);
     assert(info.max_files >= AAR_MIN_FILES);
-    for (i = 0u; i < 5u; i++)
+    assert((info.groups & AAR_GROUP_NET) != 0u);
+    assert(info.max_sockets >= AAR_MIN_SOCKETS);
+    for (i = 0u; i < sizeof(info.reserved) / sizeof(info.reserved[0]); i++)
         assert(info.reserved[i] == 0u);
     assert(api->info(NULL) == AAR_E_INVAL);
 }
@@ -580,6 +586,7 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     int audio = (groups & AAR_GROUP_AUDIO) != 0u;
     int gl = (groups & AAR_GROUP_GL) != 0u;
     int services = (groups & AAR_GROUP_SERVICES) != 0u;
+    int net = (groups & AAR_GROUP_NET) != 0u;
 
     GCHECK(t->groups == groups);
     GCHECK((t->display_open != NULL) == display);
@@ -607,6 +614,20 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     GCHECK((t->audio_decode_open != NULL) == services);
     GCHECK((t->audio_decode != NULL) == services);
     GCHECK((t->audio_decode_close != NULL) == services);
+    GCHECK((t->net_socket != NULL) == net);
+    GCHECK((t->net_close != NULL) == net);
+    GCHECK((t->net_connect != NULL) == net);
+    GCHECK((t->net_bind != NULL) == net);
+    GCHECK((t->net_listen != NULL) == net);
+    GCHECK((t->net_accept != NULL) == net);
+    GCHECK((t->net_send != NULL) == net);
+    GCHECK((t->net_recv != NULL) == net);
+    GCHECK((t->net_shutdown != NULL) == net);
+    GCHECK((t->net_name != NULL) == net);
+    GCHECK((t->net_set_option != NULL) == net);
+    GCHECK((t->net_get_option != NULL) == net);
+    GCHECK((t->net_poll != NULL) == net);
+    GCHECK((t->net_resolve != NULL) == net);
     /* The core slots never depend on a group. */
     GCHECK(t->exit && t->yield && t->should_stop && t->time_us &&
            t->sleep_us && t->info && t->heap_range && t->shared_alloc &&

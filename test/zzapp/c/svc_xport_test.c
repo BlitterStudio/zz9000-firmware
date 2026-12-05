@@ -244,8 +244,8 @@ static struct {
 	uint32_t clock_step;		/* microseconds per yield */
 	unsigned stop_at_yield;		/* set the host stop on this yield; 0: never */
 	unsigned yields;
-	unsigned nreq[0x60];
-	aar_request last[0x60];
+	unsigned nreq[0x70];
+	aar_request last[0x70];
 	char path[300];
 	uint8_t written[1u << 20];
 	uint32_t written_len;
@@ -306,6 +306,23 @@ static struct {
 	unsigned blank_at_yield;
 	uint32_t blank_addr;
 	int blank_mailbox;
+	/* AAR_GROUP_NET: the records the client answers with and what it saw.
+	 * result of every net op is cl.result; net_out0 replaces out[0] (the
+	 * count or the value) when net_out0_set. */
+	uint8_t net_rec[AAR_NET_ADDR_REC_BYTES];	/* ACCEPT, RECV, NAME */
+	uint8_t net_rec_in[AAR_NET_ADDR_REC_BYTES];	/* CONNECT, BIND, SEND */
+	uint8_t net_list[AAR_NET_RESOLVE_MAX][AAR_NET_ADDR_REC_BYTES];
+	uint32_t net_list_n;
+	uint8_t net_in[2048];
+	uint32_t net_in_len, net_in_pos;
+	uint8_t net_sent[4096];
+	uint32_t net_sent_len, net_take;
+	uint32_t net_value;
+	int net_out0_set;
+	uint32_t net_out0;
+	uint16_t net_revents[AAR_NET_POLL_MAX];
+	uint8_t net_poll_in[AAR_NET_POLL_MAX * AAR_NET_POLL_REC_BYTES];
+	int net_poll_corrupt_id;
 } cl;
 
 static uint64_t fake_now;
@@ -334,7 +351,7 @@ static void client_handle(client_t *c, const aar_request *r)
 	uint8_t *buf = r->buf ? (uint8_t *)map_token(r->buf) + r->buf_off : NULL;
 	uint32_t i;
 
-	if (r->op < 0x60U) {
+	if (r->op < 0x70U) {
 		cl.nreq[r->op]++;
 		cl.last[r->op] = *r;
 	}
@@ -652,9 +669,96 @@ static void client_handle(client_t *c, const aar_request *r)
 		d.out[AAR_R_AUDIO_OPEN_FRAMES] =
 			(r->buf_len - AAR_AUDIO_RING_HDR_BYTES) / 4U;
 		break;
+	case AAR_OP_NET_CONNECT:
+	case AAR_OP_NET_BIND:
+		CHECK(buf && r->buf_len == AAR_NET_ADDR_REC_BYTES);
+		if (buf && r->buf_len == AAR_NET_ADDR_REC_BYTES)
+			memcpy(cl.net_rec_in, buf, AAR_NET_ADDR_REC_BYTES);
+		break;
+	case AAR_OP_NET_ACCEPT:
+	case AAR_OP_NET_NAME:
+		CHECK(buf && r->buf_len == AAR_NET_ADDR_REC_BYTES);
+		if (buf && r->buf_len == AAR_NET_ADDR_REC_BYTES)
+			memcpy(buf, cl.net_rec, AAR_NET_ADDR_REC_BYTES);
+		break;
+	case AAR_OP_NET_SEND: {
+		uint32_t head = (r->flags & AAR_NET_ENTRY_ADDR) ?
+				AAR_NET_ADDR_REC_BYTES : 0U;
+		uint32_t n = r->arg[AAR_A_NET_LEN];
+		uint32_t room = n < sizeof(cl.net_sent) ? n : sizeof(cl.net_sent);
+
+		CHECK(r->buf_len == head + n);
+		if (head != 0U && buf)
+			memcpy(cl.net_rec_in, buf, head);
+		if (n != 0U && buf)
+			memcpy(cl.net_sent, buf + head, room);
+		cl.net_sent_len = n;
+		d.out[AAR_R_NET_COUNT] = cl.net_take != 0U && cl.net_take < n ?
+			cl.net_take : n;
+		break;
+	}
+	case AAR_OP_NET_RECV: {
+		uint32_t head = (r->flags & AAR_NET_ENTRY_ADDR) ?
+				AAR_NET_ADDR_REC_BYTES : 0U;
+		uint32_t n = r->arg[AAR_A_NET_LEN];
+		uint32_t left = cl.net_in_len - cl.net_in_pos;
+		uint32_t take = n < left ? n : left;
+
+		CHECK(r->buf_len == head + n);
+		if (head != 0U && buf)
+			memcpy(buf, cl.net_rec, head);
+		if (take != 0U && buf)
+			memcpy(buf + head, cl.net_in + cl.net_in_pos, take);
+		if ((r->arg[AAR_A_NET_FLAGS] & AAR_NETF_PEEK) == 0U)
+			cl.net_in_pos += take;
+		d.out[AAR_R_NET_COUNT] = take;
+		break;
+	}
+	case AAR_OP_NET_GET_OPTION:
+		d.out[AAR_R_NET_VALUE] = cl.net_value;
+		break;
+	case AAR_OP_NET_POLL: {
+		uint32_t n = r->arg[AAR_A_NET_POLL_COUNT];
+		uint32_t ready = 0U;
+
+		CHECK(n <= AAR_NET_POLL_MAX && r->buf_len == n * AAR_NET_POLL_REC_BYTES &&
+		      (n == 0U ? buf == NULL : buf != NULL));
+		if (!buf || n > AAR_NET_POLL_MAX)
+			break;
+		memcpy(cl.net_poll_in, buf, n * AAR_NET_POLL_REC_BYTES);
+		for (i = 0U; i < n; i++) {
+			uint8_t *p = buf + i * AAR_NET_POLL_REC_BYTES;
+
+			zzapp_put_be16(p + AAR_NET_POLL_REC_REVENTS,
+				       cl.net_revents[i]);
+			if (cl.net_revents[i] != 0U)
+				ready++;
+		}
+		if (cl.net_poll_corrupt_id)
+			zzapp_put_be32(buf + AAR_NET_POLL_REC_ID, 99U);
+		d.out[AAR_R_NET_COUNT] = ready;
+		break;
+	}
+	case AAR_OP_NET_RESOLVE: {
+		uint32_t max = r->arg[AAR_A_NET_RESOLVE_MAX];
+		uint32_t n = cl.net_list_n < max ? cl.net_list_n : max;
+
+		CHECK(buf && max >= 1U && max <= AAR_NET_RESOLVE_MAX &&
+		      r->buf_len >= max * AAR_NET_ADDR_REC_BYTES &&
+		      r->buf_len >= strlen((const char *)buf) + 1U);
+		if (!buf)
+			break;
+		strncpy(cl.path, (const char *)buf, sizeof(cl.path) - 1U);
+		memcpy(buf, cl.net_list, n * AAR_NET_ADDR_REC_BYTES);
+		d.out[AAR_R_NET_COUNT] = n;
+		break;
+	}
 	default:
 		break;
 	}
+	if (cl.net_out0_set && r->op >= AAR_OP_NET_SOCKET &&
+	    r->op <= AAR_OP_NET_RESOLVE)
+		d.out[0] = cl.net_out0;
 	if (!cl.ignore)
 		client_post(c, &d);
 }
@@ -847,6 +951,7 @@ static void test_claim_release(void)
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_HOSTHEAP_LARGEST) == 0x80000U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_RECORDS_FREE) == before.free);
 	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_Z3) != 0U);
+	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_NET) != 0U);
 
 	rec = claim(&c, &handle);
 	CHECK(rec && zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_LIVE);
@@ -5393,6 +5498,842 @@ static void test_events(void)
 	CHECK(zzapp_xport_events_block() == NULL);
 }
 
+/* ---- AAR_GROUP_NET ------------------------------------------------------------------------ */
+
+static aar_sockaddr net_sa4(uint32_t ip, uint16_t port)
+{
+	aar_sockaddr a;
+
+	memset(&a, 0, sizeof(a));
+	a.family = AAR_AF_INET;
+	a.port = port;
+	zzapp_put_be32(a.addr, ip);
+	return a;
+}
+
+static void net_rec4(uint8_t *rec, uint32_t ip, uint16_t port)
+{
+	memset(rec, 0, AAR_NET_ADDR_REC_BYTES);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_FAMILY, AAR_AF_INET);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_PORT, port);
+	zzapp_put_be32(rec + AAR_NET_ADDR_REC_ADDR, ip);
+}
+
+static const uint8_t net_ll6[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+				     0, 0, 0, 0, 0, 0, 0, 1 };
+
+static void net_rec6(uint8_t *rec, uint16_t port, uint32_t scope)
+{
+	memset(rec, 0, AAR_NET_ADDR_REC_BYTES);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_FAMILY, AAR_AF_INET6);
+	zzapp_put_be16(rec + AAR_NET_ADDR_REC_PORT, port);
+	zzapp_put_be32(rec + AAR_NET_ADDR_REC_SCOPE, scope);
+	memcpy(rec + AAR_NET_ADDR_REC_ADDR, net_ll6, sizeof(net_ll6));
+}
+
+static int net_stream(void)
+{
+	return zzapp_svc_net_socket(AAR_AF_INET, AAR_SOCK_STREAM, 0U);
+}
+
+/* Network requests the client has been sent. */
+static unsigned net_posted(void)
+{
+	unsigned op, n = 0U;
+
+	for (op = AAR_OP_NET_SOCKET; op <= AAR_OP_NET_RESOLVE; op++)
+		n += cl.nreq[op];
+	return n;
+}
+
+static int net_mark(int *seen, unsigned count, int id)
+{
+	if (id < 0 || (unsigned)id >= count || seen[id])
+		return 0;
+	seen[id] = 1;
+	return 1;
+}
+#define ARRAY_SIZE_NET(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Files and sockets share the id table: ids never collide, each kind is
+ * refused with BADF by the other's calls and holds its own limit, a freed id
+ * is the next one taken, and the end of the app frees them all. */
+static void test_net_ids(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle, got, v, i, posted;
+	int sock[ZZAPP_SOCKET_COUNT];
+	int file[ZZAPP_FD_COUNT];
+	int seen[ZZAPP_FD_BASE + ZZAPP_ID_COUNT];
+	aar_sockaddr a = net_sa4(0x7f000001U, 80U);
+	int64_t pos;
+	uint8_t buf[4] = { 0 };
+	int s, f;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	f = zzapp_svc_file_open("Work:a.txt", AAR_FILE_READ | AAR_FILE_WRITE);
+	CHECK(f == ZZAPP_FD_BASE);
+	s = net_stream();
+	CHECK(s >= ZZAPP_FD_BASE && s != f);
+	CHECK(socket_live(runtime_of(rec), s) && !file_live(runtime_of(rec), s));
+	CHECK(file_live(runtime_of(rec), f) && !socket_live(runtime_of(rec), f));
+
+	posted = net_posted();
+	CHECK(zzapp_svc_file_close(s) == AAR_E_BADF);
+	CHECK(zzapp_svc_file_read(s, buf, 4U, &got) == AAR_E_BADF);
+	CHECK(zzapp_svc_file_write(s, buf, 4U, &got) == AAR_E_BADF);
+	CHECK(zzapp_svc_file_seek(s, 0, AAR_SEEK_SET, &pos) == AAR_E_BADF);
+	CHECK(zzapp_svc_file_truncate(s, 0U) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_close(f) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_connect(f, &a) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_bind(f, &a) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_listen(f, 1U) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_accept(f, NULL) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_send(f, buf, 4U, 0U, NULL, &got) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_recv(f, buf, 4U, 0U, NULL, &got) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_shutdown(f, AAR_SHUT_RD) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_name(f, AAR_NAME_LOCAL, &a) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_set_option(f, AAR_SO_NONBLOCK, 1U) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_get_option(f, AAR_SO_NONBLOCK, &v) == AAR_E_BADF);
+	/* Nothing went out for any of them. */
+	CHECK(net_posted() == posted);
+
+	memset(seen, 0, sizeof(seen));
+	CHECK(net_mark(seen, ARRAY_SIZE_NET(seen), f));
+	CHECK(net_mark(seen, ARRAY_SIZE_NET(seen), s));
+	sock[0] = s;
+	for (i = 1U; i < ZZAPP_SOCKET_COUNT; i++) {
+		sock[i] = net_stream();
+		CHECK(net_mark(seen, ARRAY_SIZE_NET(seen), sock[i]));
+	}
+	posted = net_posted();
+	CHECK(net_stream() == AAR_E_NOMEM);
+	CHECK(net_posted() == posted);
+	file[0] = f;
+	for (i = 1U; i < ZZAPP_FD_COUNT; i++) {
+		file[i] = zzapp_svc_file_open("Work:b.txt", AAR_FILE_READ);
+		CHECK(net_mark(seen, ARRAY_SIZE_NET(seen), file[i]));
+	}
+	CHECK(zzapp_svc_file_open("Work:c.txt", AAR_FILE_READ) == AAR_E_NOMEM);
+
+	/* A freed id is the next one its kind takes. */
+	CHECK(zzapp_svc_net_close(sock[3]) == AAR_OK);
+	CHECK(zzapp_svc_net_close(sock[3]) == AAR_E_BADF);
+	CHECK(net_stream() == sock[3]);
+	CHECK(zzapp_svc_file_close(file[5]) == AAR_OK);
+	CHECK(zzapp_svc_file_open("Work:d.txt", AAR_FILE_READ) == file[5]);
+	/* The native close failing still frees the id. */
+	cl.result = AAR_E_CONNRESET;
+	CHECK(zzapp_svc_net_close(sock[4]) == AAR_E_CONNRESET);
+	cl.result = AAR_OK;
+	CHECK(zzapp_svc_net_close(sock[4]) == AAR_E_BADF);
+	CHECK(net_stream() == sock[4]);
+	/* A released file id can become a socket, and vice versa. */
+	CHECK(zzapp_svc_file_close(f) == AAR_OK);
+	CHECK(zzapp_svc_net_close(s) == AAR_OK);
+	CHECK(net_stream() == f);
+	CHECK(zzapp_svc_file_open("Work:d.txt", AAR_FILE_READ) == s);
+
+	/* The app's end frees every id. */
+	rec->claim.state = ZZAPP_ST_RUNNING;
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+	zzapp_services_set_terminal(ZZAPP_END_FORCED);
+	zzapp_services_on_app_end();
+	for (i = 0U; i < ZZAPP_ID_COUNT; i++)
+		CHECK(runtime_of(rec)->file_open[i] == 0U);
+	CHECK(zzapp_rec_retire(rec->hdr.pid) == 1);
+}
+
+/* The calls that name a socket: what goes in the request, which arguments are
+ * refused before it goes out, and how the completion is judged. */
+static void test_net_calls(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	const aar_request *r;
+	uint32_t handle, v, i, posted;
+	aar_sockaddr a, a6, got, keep;
+	uint8_t want[AAR_NET_ADDR_REC_BYTES];
+	int s, s2, s3;
+
+	reset_all();
+	rec = claim(&c, &handle);
+
+	/* socket */
+	CHECK(zzapp_svc_net_socket(0U, AAR_SOCK_STREAM, 0U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_socket(AAR_AF_INET, 0U, 0U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_socket(AAR_AF_INET, 3U, 0U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_socket(AAR_AF_INET, AAR_SOCK_STREAM, 2U) == AAR_E_INVAL);
+	CHECK(net_posted() == 0U);
+	s = zzapp_svc_net_socket(AAR_AF_INET6, AAR_SOCK_DGRAM, AAR_SOCKF_NONBLOCK);
+	CHECK(s >= ZZAPP_FD_BASE);
+	r = &cl.last[AAR_OP_NET_SOCKET];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s &&
+	      r->arg[AAR_A_NET_FAMILY] == AAR_AF_INET6 &&
+	      r->arg[AAR_A_NET_TYPE] == AAR_SOCK_DGRAM &&
+	      r->arg[AAR_A_NET_SOCK_FLAGS] == AAR_SOCKF_NONBLOCK &&
+	      r->flags == 0U && r->buf == 0U);
+	/* A refusal gives the id back; a result no call returns retires it. */
+	cl.result = AAR_E_NOSYS;
+	CHECK(zzapp_svc_net_socket(AAR_AF_INET6, AAR_SOCK_STREAM, 0U) == AAR_E_NOSYS);
+	cl.result = AAR_OK;
+	s2 = net_stream();
+	CHECK(s2 == s + 1);
+	cl.result = 1;
+	CHECK(net_stream() == AAR_E_IO);
+	cl.result = AAR_E_NOHOST - 1;
+	CHECK(net_stream() == AAR_E_IO);
+	cl.result = AAR_OK;
+	CHECK(runtime_of(rec)->file_open[s + 2 - ZZAPP_FD_BASE] == 2U);
+	CHECK(runtime_of(rec)->file_open[s + 3 - ZZAPP_FD_BASE] == 2U);
+	s3 = net_stream();
+	CHECK(s3 == s + 4);
+	CHECK(zzapp_svc_net_close(s + 2) == AAR_E_BADF);
+
+	/* connect and bind carry the address record, big-endian. */
+	a = net_sa4(0x0a000001U, 8080U);
+	CHECK(zzapp_svc_net_connect(s2, &a) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_CONNECT];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 && r->flags == 0U &&
+	      r->buf_len == AAR_NET_ADDR_REC_BYTES);
+	net_rec4(want, 0x0a000001U, 8080U);
+	CHECK(memcmp(cl.net_rec_in, want, sizeof(want)) == 0);
+	memset(&a6, 0, sizeof(a6));
+	a6.family = AAR_AF_INET6;
+	a6.port = 443U;
+	a6.scope_id = 5U;
+	memcpy(a6.addr, net_ll6, sizeof(net_ll6));
+	CHECK(zzapp_svc_net_bind(s2, &a6) == AAR_OK);
+	CHECK(cl.last[AAR_OP_NET_BIND].arg[AAR_A_NET_ID] == (uint32_t)s2);
+	net_rec6(want, 443U, 5U);
+	CHECK(memcmp(cl.net_rec_in, want, sizeof(want)) == 0);
+	/* An IPv4 address sends zeros after its four bytes and no scope. */
+	a = net_sa4(0x0a000001U, 8080U);
+	memset(a.addr + 4, 0x55, 12);
+	a.scope_id = 9U;
+	CHECK(zzapp_svc_net_connect(s2, &a) == AAR_OK);
+	net_rec4(want, 0x0a000001U, 8080U);
+	CHECK(memcmp(cl.net_rec_in, want, sizeof(want)) == 0);
+	posted = net_posted();
+	CHECK(zzapp_svc_net_connect(s2, NULL) == AAR_E_INVAL);
+	a.family = 0U;
+	CHECK(zzapp_svc_net_connect(s2, &a) == AAR_E_INVAL);
+	a.family = 7U;
+	CHECK(zzapp_svc_net_bind(s2, &a) == AAR_E_INVAL);
+	a.family = AAR_AF_INET;
+	CHECK(zzapp_svc_net_connect(s2 + 100, &a) == AAR_E_BADF);
+	CHECK(net_posted() == posted);
+	for (i = 0U; i < 11U; i++) {
+		cl.result = AAR_E_AGAIN - (int32_t)i;
+		CHECK(zzapp_svc_net_connect(s2, &a) == AAR_E_AGAIN - (int32_t)i);
+	}
+	cl.result = 3;
+	CHECK(zzapp_svc_net_connect(s2, &a) == AAR_E_IO);
+	cl.result = AAR_OK;
+
+	/* listen, shutdown */
+	CHECK(zzapp_svc_net_listen(s2, 5U) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_LISTEN];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 && r->arg[AAR_A_NET_BACKLOG] == 5U);
+	CHECK(zzapp_svc_net_shutdown(s2, AAR_SHUT_RDWR) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_SHUTDOWN];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 && r->arg[AAR_A_NET_HOW] == AAR_SHUT_RDWR);
+	posted = net_posted();
+	CHECK(zzapp_svc_net_shutdown(s2, 3U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_listen(s2 + 100, 1U) == AAR_E_BADF);
+	CHECK(net_posted() == posted);
+
+	/* name: the client's record, as an address */
+	net_rec4(cl.net_rec, 0xc0a80002U, 1234U);
+	memset(&got, 0xEE, sizeof(got));
+	CHECK(zzapp_svc_net_name(s2, AAR_NAME_PEER, &got) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_NAME];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 &&
+	      r->arg[AAR_A_NET_WHICH] == AAR_NAME_PEER &&
+	      r->buf_len == AAR_NET_ADDR_REC_BYTES);
+	CHECK(got.family == AAR_AF_INET && got.port == 1234U && got.scope_id == 0U);
+	CHECK(got.addr[0] == 192U && got.addr[1] == 168U && got.addr[2] == 0U &&
+	      got.addr[3] == 2U);
+	for (i = 4U; i < sizeof(got.addr); i++)
+		CHECK(got.addr[i] == 0U);
+	net_rec6(cl.net_rec, 99U, 3U);
+	CHECK(zzapp_svc_net_name(s2, AAR_NAME_LOCAL, &got) == AAR_OK);
+	CHECK(got.family == AAR_AF_INET6 && got.port == 99U && got.scope_id == 3U &&
+	      memcmp(got.addr, net_ll6, sizeof(net_ll6)) == 0);
+	posted = net_posted();
+	CHECK(zzapp_svc_net_name(s2, 2U, &got) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_name(s2, AAR_NAME_LOCAL, NULL) == AAR_E_INVAL);
+	CHECK(net_posted() == posted);
+	keep = got;
+	zzapp_put_be16(cl.net_rec, 7U);
+	CHECK(zzapp_svc_net_name(s2, AAR_NAME_LOCAL, &got) == AAR_E_IO);
+	CHECK(memcmp(&got, &keep, sizeof(got)) == 0);
+
+	/* options */
+	CHECK(zzapp_svc_net_set_option(s2, AAR_SO_RCVBUF, 8192U) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_SET_OPTION];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 &&
+	      r->arg[AAR_A_NET_OPTION] == AAR_SO_RCVBUF &&
+	      r->arg[AAR_A_NET_VALUE] == 8192U);
+	CHECK(zzapp_svc_net_set_option(s2, AAR_SO_NONBLOCK, 1U) == AAR_OK);
+	CHECK(zzapp_svc_net_set_option(s2, AAR_TCP_NODELAY, 0U) == AAR_OK);
+	posted = net_posted();
+	CHECK(zzapp_svc_net_set_option(s2, 0U, 1U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_set_option(s2, 12U, 1U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_set_option(s2, AAR_SO_ERROR, 0U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_set_option(s2, AAR_SO_NREAD, 0U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_set_option(s2, AAR_SO_KEEPALIVE, 2U) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_set_option(s2 + 100, AAR_SO_KEEPALIVE, 1U) == AAR_E_BADF);
+	CHECK(zzapp_svc_net_get_option(s2, 0U, &v) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_SNDBUF, NULL) == AAR_E_INVAL);
+	CHECK(net_posted() == posted);
+	cl.net_value = 4096U;
+	v = 0U;
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_SNDBUF, &v) == AAR_OK && v == 4096U);
+	r = &cl.last[AAR_OP_NET_GET_OPTION];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 && r->arg[AAR_A_NET_OPTION] == AAR_SO_SNDBUF);
+	cl.net_value = (uint32_t)AAR_E_CONNRESET;
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_ERROR, &v) == AAR_OK &&
+	      (int32_t)v == AAR_E_CONNRESET);
+	cl.net_value = 7U;
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_NREAD, &v) == AAR_OK && v == 7U);
+	v = 55U;
+	cl.net_value = 5U;
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_ERROR, &v) == AAR_E_IO && v == 55U);
+	cl.net_value = (uint32_t)(AAR_E_NOHOST - 1);
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_ERROR, &v) == AAR_E_IO && v == 55U);
+	cl.net_value = 2U;
+	CHECK(zzapp_svc_net_get_option(s2, AAR_SO_KEEPALIVE, &v) == AAR_E_IO && v == 55U);
+
+	/* close frees the id; a second close finds none */
+	CHECK(zzapp_svc_net_close(s2) == AAR_OK);
+	r = &cl.last[AAR_OP_NET_CLOSE];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s2 && r->buf == 0U);
+	CHECK(zzapp_svc_net_close(s2) == AAR_E_BADF);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+/* The id of an accepted socket is taken before the request and freed when
+ * the accept fails. */
+static void test_net_accept(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	const aar_request *r;
+	aar_sockaddr peer, keep;
+	uint32_t handle, posted, failed, taken;
+	int s, n1, n2, n3, i;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	net_rec4(cl.net_rec, 0x0a000005U, 4000U);
+	n1 = zzapp_svc_net_accept(s, &peer);
+	CHECK(n1 >= ZZAPP_FD_BASE && n1 != s);
+	r = &cl.last[AAR_OP_NET_ACCEPT];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s &&
+	      r->arg[AAR_A_NET_NEW_ID] == (uint32_t)n1 &&
+	      r->buf_len == AAR_NET_ADDR_REC_BYTES);
+	CHECK(peer.family == AAR_AF_INET && peer.port == 4000U &&
+	      peer.addr[0] == 10U && peer.addr[3] == 5U && peer.addr[4] == 0U);
+	CHECK(socket_live(runtime_of(rec), n1));
+	CHECK(zzapp_svc_net_close(n1) == AAR_OK);
+	/* peer may be NULL; the id of the closed socket comes back */
+	n2 = zzapp_svc_net_accept(s, NULL);
+	CHECK(n2 == n1);
+	CHECK(zzapp_svc_net_close(n2) == AAR_OK);
+
+	/* A failed accept frees the id it took. */
+	cl.result = AAR_E_AGAIN;
+	memset(&peer, 0xEE, sizeof(peer));
+	keep = peer;
+	CHECK(zzapp_svc_net_accept(s, &peer) == AAR_E_AGAIN);
+	CHECK(memcmp(&peer, &keep, sizeof(peer)) == 0);
+	cl.result = AAR_OK;
+	failed = cl.last[AAR_OP_NET_ACCEPT].arg[AAR_A_NET_NEW_ID];
+	CHECK(!socket_live(runtime_of(rec), (int)failed));
+	n3 = net_stream();
+	CHECK(n3 == (int)failed);
+	CHECK(zzapp_svc_net_close(n3) == AAR_OK);
+
+	/* A peer record that is not an address: the client made the socket, so
+	 * its id stays taken. */
+	net_rec4(cl.net_rec, 0x0a000005U, 4000U);
+	zzapp_put_be16(cl.net_rec, 99U);
+	CHECK(zzapp_svc_net_accept(s, &peer) == AAR_E_IO);
+	CHECK(memcmp(&peer, &keep, sizeof(peer)) == 0);
+	taken = cl.last[AAR_OP_NET_ACCEPT].arg[AAR_A_NET_NEW_ID];
+	CHECK(runtime_of(rec)->file_open[taken - ZZAPP_FD_BASE] == 2U);
+	CHECK(net_stream() != (int)taken);
+	CHECK(zzapp_svc_net_close((int)taken) == AAR_E_BADF);
+	cl.result = 1;
+	CHECK(zzapp_svc_net_accept(s, NULL) == AAR_E_IO);
+	cl.result = AAR_OK;
+
+	/* Nothing to take an id from: no request. */
+	for (i = 0; i < 40 && net_stream() >= 0; i++)
+		;
+	posted = net_posted();
+	CHECK(zzapp_svc_net_accept(s, &peer) == AAR_E_NOMEM);
+	CHECK(zzapp_svc_net_accept(s + 100, &peer) == AAR_E_BADF);
+	CHECK(net_posted() == posted);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+static uint8_t net_big[ZZAPP_XPORT_DATA_MAX + 200U];
+
+/* One request per call, capped at the staging buffer; the count is the
+ * client's, and nothing it says reaches the app before it is checked. */
+static void test_net_send_recv(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	const aar_request *r;
+	aar_sockaddr to, from, keep;
+	uint8_t data[300], in[300], want[AAR_NET_ADDR_REC_BYTES];
+	uint32_t handle, n, posted, i;
+	int s;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	(void)rec;
+	s = net_stream();
+	for (i = 0U; i < sizeof(data); i++)
+		data[i] = (uint8_t)(i * 3U + 1U);
+
+	/* send */
+	CHECK(zzapp_svc_net_send(s, data, 300U, AAR_NETF_DONTWAIT, NULL, &n) == AAR_OK &&
+	      n == 300U);
+	r = &cl.last[AAR_OP_NET_SEND];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s && r->arg[AAR_A_NET_LEN] == 300U &&
+	      r->arg[AAR_A_NET_FLAGS] == AAR_NETF_DONTWAIT && r->flags == 0U &&
+	      r->buf_len == 300U);
+	CHECK(memcmp(cl.net_sent, data, 300U) == 0);
+	to = net_sa4(0x0a000002U, 5000U);
+	CHECK(zzapp_svc_net_send(s, data, 10U, 0U, &to, &n) == AAR_OK && n == 10U);
+	CHECK(r->flags == AAR_NET_ENTRY_ADDR && r->arg[AAR_A_NET_LEN] == 10U &&
+	      r->buf_len == AAR_NET_ADDR_REC_BYTES + 10U);
+	net_rec4(want, 0x0a000002U, 5000U);
+	CHECK(memcmp(cl.net_rec_in, want, sizeof(want)) == 0);
+	CHECK(memcmp(cl.net_sent, data, 10U) == 0);
+	cl.net_take = 100U;
+	CHECK(zzapp_svc_net_send(s, data, 300U, 0U, NULL, &n) == AAR_OK && n == 100U);
+	cl.net_take = 0U;
+	CHECK(zzapp_svc_net_send(s, NULL, 0U, 0U, NULL, &n) == AAR_OK && n == 0U);
+	CHECK(r->buf == 0U && r->buf_len == 0U && r->arg[AAR_A_NET_LEN] == 0U);
+	CHECK(zzapp_svc_net_send(s, NULL, 0U, 0U, &to, &n) == AAR_OK && n == 0U);
+	CHECK(r->flags == AAR_NET_ENTRY_ADDR && r->buf_len == AAR_NET_ADDR_REC_BYTES);
+	/* One request moves at most the staging buffer, record included. */
+	memset(net_big, 0x5a, sizeof(net_big));
+	CHECK(zzapp_svc_net_send(s, net_big, sizeof(net_big), 0U, NULL, &n) == AAR_OK);
+	CHECK(n == ZZAPP_XPORT_DATA_MAX && r->arg[AAR_A_NET_LEN] == ZZAPP_XPORT_DATA_MAX &&
+	      r->buf_len == ZZAPP_XPORT_DATA_MAX);
+	CHECK(zzapp_svc_net_send(s, net_big, sizeof(net_big), 0U, &to, &n) == AAR_OK);
+	CHECK(n == ZZAPP_XPORT_DATA_MAX - AAR_NET_ADDR_REC_BYTES &&
+	      r->arg[AAR_A_NET_LEN] == n && r->buf_len == ZZAPP_XPORT_DATA_MAX);
+	/* refused before a request */
+	posted = net_posted();
+	n = 77U;
+	CHECK(zzapp_svc_net_send(s, NULL, 5U, 0U, NULL, &n) == AAR_E_INVAL && n == 77U);
+	CHECK(zzapp_svc_net_send(s, data, 5U, AAR_NETF_PEEK, NULL, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_send(s, data, 5U, 4U, NULL, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_send(s, data, 5U, 0U, NULL, NULL) == AAR_E_INVAL);
+	to.family = 0U;
+	CHECK(zzapp_svc_net_send(s, data, 5U, 0U, &to, &n) == AAR_E_INVAL);
+	to.family = AAR_AF_INET;
+	CHECK(zzapp_svc_net_send(s + 100, data, 5U, 0U, NULL, &n) == AAR_E_BADF);
+	CHECK(net_posted() == posted);
+	/* a count above LEN is a broken client; an error carries no count */
+	n = 77U;
+	cl.net_out0_set = 1;
+	cl.net_out0 = 301U;
+	CHECK(zzapp_svc_net_send(s, data, 300U, 0U, NULL, &n) == AAR_E_IO && n == 77U);
+	cl.net_out0_set = 0;
+	n = 77U;
+	cl.result = AAR_E_CONNRESET;
+	CHECK(zzapp_svc_net_send(s, data, 300U, 0U, NULL, &n) == AAR_E_CONNRESET && n == 77U);
+	cl.result = AAR_OK;
+
+	/* recv: at most the returned count is copied */
+	memcpy(cl.net_in, "hello world", 11U);
+	cl.net_in_len = 11U;
+	memset(in, 0xEE, sizeof(in));
+	CHECK(zzapp_svc_net_recv(s, in, 5U, AAR_NETF_PEEK, NULL, &n) == AAR_OK && n == 5U);
+	CHECK(memcmp(in, "hello", 5U) == 0 && in[5] == 0xEEU);
+	r = &cl.last[AAR_OP_NET_RECV];
+	CHECK(r->arg[AAR_A_NET_ID] == (uint32_t)s && r->arg[AAR_A_NET_LEN] == 5U &&
+	      r->arg[AAR_A_NET_FLAGS] == AAR_NETF_PEEK && r->flags == 0U && r->buf_len == 5U);
+	CHECK(zzapp_svc_net_recv(s, in, 64U, AAR_NETF_DONTWAIT, NULL, &n) == AAR_OK && n == 11U);
+	CHECK(memcmp(in, "hello world", 11U) == 0 && in[11] == 0xEEU);
+	/* the peer has closed: OK and no bytes */
+	n = 77U;
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, NULL, &n) == AAR_OK && n == 0U);
+	/* the sender's record comes first, the data at +24 */
+	net_rec4(cl.net_rec, 0x0a010203U, 99U);
+	cl.net_in_pos = 0U;
+	memset(&from, 0xEE, sizeof(from));
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, &from, &n) == AAR_OK && n == 11U);
+	CHECK(r->flags == AAR_NET_ENTRY_ADDR && r->arg[AAR_A_NET_LEN] == 64U &&
+	      r->buf_len == AAR_NET_ADDR_REC_BYTES + 64U);
+	CHECK(from.family == AAR_AF_INET && from.port == 99U && from.addr[0] == 10U &&
+	      from.addr[1] == 1U && from.addr[2] == 2U && from.addr[3] == 3U);
+	CHECK(memcmp(in, "hello world", 11U) == 0);
+	/* a count above LEN, or a record that is no address: the app's bytes
+	 * and `from` stay as they were */
+	cl.net_in_pos = 0U;
+	memset(in, 0xEE, sizeof(in));
+	memset(&from, 0xDD, sizeof(from));
+	keep = from;
+	n = 77U;
+	cl.net_out0_set = 1;
+	cl.net_out0 = 65U;
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, &from, &n) == AAR_E_IO && n == 77U);
+	CHECK(in[0] == 0xEEU && memcmp(&from, &keep, sizeof(from)) == 0);
+	cl.net_out0_set = 0;
+	cl.net_in_pos = 0U;
+	zzapp_put_be16(cl.net_rec, 0U);
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, &from, &n) == AAR_E_IO && n == 77U);
+	CHECK(in[0] == 0xEEU && memcmp(&from, &keep, sizeof(from)) == 0);
+	/* nobody reads the record when `from` was not asked for */
+	cl.net_in_pos = 0U;
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, NULL, &n) == AAR_OK && n == 11U);
+	/* errors leave everything alone */
+	memset(in, 0xEE, sizeof(in));
+	n = 77U;
+	cl.result = AAR_E_AGAIN;
+	CHECK(zzapp_svc_net_recv(s, in, 64U, 0U, &from, &n) == AAR_E_AGAIN && n == 77U);
+	CHECK(in[0] == 0xEEU && memcmp(&from, &keep, sizeof(from)) == 0);
+	cl.result = AAR_OK;
+	/* no room, a missing buffer, flags, ids */
+	CHECK(zzapp_svc_net_recv(s, NULL, 0U, 0U, NULL, &n) == AAR_OK && n == 0U);
+	CHECK(r->buf == 0U && r->buf_len == 0U);
+	posted = net_posted();
+	CHECK(zzapp_svc_net_recv(s, NULL, 5U, 0U, NULL, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_recv(s, in, 5U, 4U, NULL, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_recv(s, in, 5U, 0U, NULL, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_recv(s + 100, in, 5U, 0U, NULL, &n) == AAR_E_BADF);
+	CHECK(net_posted() == posted);
+	/* the cap, with the record */
+	cl.net_in_len = 0U;
+	cl.net_in_pos = 0U;
+	net_rec4(cl.net_rec, 1U, 2U);
+	CHECK(zzapp_svc_net_recv(s, net_big, sizeof(net_big), 0U, &from, &n) == AAR_OK && n == 0U);
+	CHECK(r->arg[AAR_A_NET_LEN] == ZZAPP_XPORT_DATA_MAX - AAR_NET_ADDR_REC_BYTES &&
+	      r->buf_len == ZZAPP_XPORT_DATA_MAX);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+/* Poll records round-trip as bytes; only revents changes, and only after
+ * every record has been checked against what was sent. */
+static void test_net_poll(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	const aar_request *r;
+	aar_pollfd fds[3], keep[3];
+	uint32_t handle, n, posted;
+	int s;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	fds[0].id = s;
+	fds[0].events = AAR_POLL_IN | AAR_POLL_OUT;
+	fds[0].revents = 0xAAAAU;
+	fds[1].id = -1;
+	fds[1].events = AAR_POLL_IN;
+	fds[1].revents = 0xBBBBU;
+	fds[2].id = s + 1;
+	fds[2].events = AAR_POLL_IN;
+	fds[2].revents = 0xCCCCU;
+	cl.net_revents[0] = AAR_POLL_IN;
+	cl.net_revents[1] = 0U;
+	cl.net_revents[2] = AAR_POLL_NVAL;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 1234U, &n) == AAR_OK && n == 2U);
+	r = &cl.last[AAR_OP_NET_POLL];
+	CHECK(r->arg[AAR_A_NET_POLL_COUNT] == 3U &&
+	      r->arg[AAR_A_NET_POLL_TIMEOUT_US] == 1234U &&
+	      r->buf_len == 3U * AAR_NET_POLL_REC_BYTES);
+	CHECK(fds[0].revents == AAR_POLL_IN && fds[1].revents == 0U &&
+	      fds[2].revents == AAR_POLL_NVAL);
+	CHECK(zzapp_get_be32s(cl.net_poll_in + AAR_NET_POLL_REC_ID) == s);
+	CHECK(zzapp_get_be16(cl.net_poll_in + AAR_NET_POLL_REC_EVENTS) ==
+	      (AAR_POLL_IN | AAR_POLL_OUT));
+	CHECK(zzapp_get_be16(cl.net_poll_in + AAR_NET_POLL_REC_REVENTS) == 0U);
+	CHECK(zzapp_get_be32s(cl.net_poll_in + AAR_NET_POLL_REC_BYTES + AAR_NET_POLL_REC_ID) == -1);
+	CHECK(zzapp_get_be16(cl.net_poll_in + AAR_NET_POLL_REC_BYTES + AAR_NET_POLL_REC_REVENTS) == 0U);
+	CHECK(zzapp_svc_net_poll(fds, 1U, AAR_NET_WAIT_FOREVER, &n) == AAR_OK);
+	CHECK(r->arg[AAR_A_NET_POLL_TIMEOUT_US] == AAR_NET_WAIT_FOREVER);
+	{
+		static aar_pollfd many[AAR_NET_POLL_MAX];
+		uint32_t i;
+
+		for (i = 0U; i < AAR_NET_POLL_MAX; i++) {
+			many[i].id = s;
+			many[i].events = AAR_POLL_IN;
+			many[i].revents = 0U;
+		}
+		memset(cl.net_revents, 0, sizeof(cl.net_revents));
+		cl.net_revents[AAR_NET_POLL_MAX - 1U] = AAR_POLL_IN;
+		CHECK(zzapp_svc_net_poll(many, AAR_NET_POLL_MAX, 0U, &n) == AAR_OK && n == 1U);
+		CHECK(r->arg[AAR_A_NET_POLL_COUNT] == AAR_NET_POLL_MAX &&
+		      many[AAR_NET_POLL_MAX - 1U].revents == AAR_POLL_IN &&
+		      many[0].revents == 0U);
+		cl.net_revents[AAR_NET_POLL_MAX - 1U] = 0U;
+		posted = net_posted();
+		CHECK(zzapp_svc_net_poll(many, AAR_NET_POLL_MAX + 1U, 0U, &n) == AAR_E_INVAL);
+		CHECK(net_posted() == posted);
+	}
+
+	/* refused before a request: the array is left alone */
+	fds[0].revents = 0x1234U;
+	memcpy(keep, fds, sizeof(keep));
+	posted = net_posted();
+	fds[1].events = 0x0002U;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_INVAL);
+	fds[1].events = AAR_POLL_ERR;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_INVAL);
+	fds[1].events = AAR_POLL_IN;
+	CHECK(zzapp_svc_net_poll(NULL, 1U, 0U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, NULL) == AAR_E_INVAL);
+	CHECK(net_posted() == posted);
+
+	/* a completion that is not what was sent is a broken client */
+	cl.net_revents[0] = AAR_POLL_IN;
+	cl.net_revents[1] = 0U;
+	cl.net_revents[2] = AAR_POLL_NVAL;
+	cl.net_poll_corrupt_id = 1;
+	n = 77U;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_IO && n == 77U);
+	CHECK(memcmp(keep, fds, sizeof(keep)) == 0);
+	cl.net_poll_corrupt_id = 0;
+	cl.net_revents[0] = AAR_POLL_IN | AAR_POLL_OUT;
+	fds[0].events = AAR_POLL_IN;
+	memcpy(keep, fds, sizeof(keep));
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_IO);	/* OUT, unasked */
+	CHECK(memcmp(keep, fds, sizeof(keep)) == 0);
+	cl.net_revents[0] = 0x0100U;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_IO);	/* no such bit */
+	cl.net_revents[0] = AAR_POLL_IN;
+	cl.net_revents[1] = AAR_POLL_IN;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_IO);	/* skipped id */
+	cl.net_revents[1] = 0U;
+	cl.net_out0_set = 1;
+	cl.net_out0 = 1U;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_E_IO);	/* wrong ready count */
+	cl.net_out0_set = 0;
+	cl.net_revents[2] = AAR_POLL_NVAL;
+	CHECK(zzapp_svc_net_poll(fds, 3U, 0U, &n) == AAR_OK && n == 2U);
+	CHECK(fds[2].revents == AAR_POLL_NVAL);
+	CHECK(memcmp(keep, fds, sizeof(keep)) != 0);
+
+	/* Empty poll carries a timeout but no buffer. */
+	CHECK(zzapp_svc_net_poll(NULL, 0U, 0U, &n) == AAR_OK && n == 0U);
+	CHECK(r->buf == 0U && r->buf_len == 0U && r->arg[AAR_A_NET_POLL_COUNT] == 0U);
+	cl.ignore = 1;
+	cl.stop_at_yield = cl.yields + 3U;
+	CHECK(zzapp_svc_net_poll(NULL, 0U, AAR_NET_WAIT_FOREVER, &n) == AAR_E_IO);
+	CHECK(zzapp_services_stop_requested() && r->arg[AAR_A_NET_POLL_TIMEOUT_US] == AAR_NET_WAIT_FOREVER);
+	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+static void test_net_resolve(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	const aar_request *r;
+	aar_sockaddr out[AAR_NET_RESOLVE_MAX], keep[AAR_NET_RESOLVE_MAX];
+	char host[300];
+	uint32_t handle, n, posted;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	(void)rec;
+	net_rec4(cl.net_list[0], 0x5db8d822U, 0U);
+	net_rec6(cl.net_list[1], 0U, 0U);
+	cl.net_list_n = 2U;
+	memset(out, 0xEE, sizeof(out));
+	CHECK(zzapp_svc_net_resolve("example.org", 0U, out, 4U, &n) == AAR_OK && n == 2U);
+	r = &cl.last[AAR_OP_NET_RESOLVE];
+	CHECK(r->arg[AAR_A_NET_RESOLVE_FAMILY] == 0U && r->arg[AAR_A_NET_RESOLVE_MAX] == 4U &&
+	      r->buf_len == 4U * AAR_NET_ADDR_REC_BYTES && r->flags == 0U);
+	CHECK(strcmp(cl.path, "example.org") == 0);
+	CHECK(out[0].family == AAR_AF_INET && out[0].port == 0U && out[0].addr[0] == 0x5dU &&
+	      out[0].addr[3] == 0x22U && out[0].addr[4] == 0U);
+	CHECK(out[1].family == AAR_AF_INET6 &&
+	      memcmp(out[1].addr, net_ll6, sizeof(net_ll6)) == 0);
+	/* beyond the records the caller's array is untouched */
+	CHECK(out[2].family == 0xEEEEU);
+	/* the room is as long as the name when that is more than the records */
+	memset(host, 'a', 100U);
+	host[100] = '\0';
+	CHECK(zzapp_svc_net_resolve(host, AAR_AF_INET, out, 1U, &n) == AAR_OK && n == 1U);
+	CHECK(r->arg[AAR_A_NET_RESOLVE_FAMILY] == AAR_AF_INET && r->buf_len == 101U);
+	memset(host, 'b', AAR_NET_HOST_MAX);
+	host[AAR_NET_HOST_MAX] = '\0';
+	CHECK(zzapp_svc_net_resolve(host, 0U, out, 1U, &n) == AAR_OK);
+	CHECK(r->buf_len == AAR_NET_HOST_MAX + 1U);
+
+	/* refused before a request */
+	posted = net_posted();
+	memset(host, 'c', 256U);
+	host[256] = '\0';
+	CHECK(zzapp_svc_net_resolve(host, 0U, out, 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("", 0U, out, 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve(NULL, 0U, out, 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("a", 0U, NULL, 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("a", 0U, out, 0U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("a", 0U, out, AAR_NET_RESOLVE_MAX + 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("a", 3U, out, 1U, &n) == AAR_E_INVAL);
+	CHECK(zzapp_svc_net_resolve("a", 0U, out, 1U, NULL) == AAR_E_INVAL);
+	CHECK(net_posted() == posted);
+
+	/* errors, and completions that cannot be right, leave the array alone */
+	memset(out, 0xEE, sizeof(out));
+	memcpy(keep, out, sizeof(keep));
+	n = 77U;
+	cl.result = AAR_E_NOHOST;
+	CHECK(zzapp_svc_net_resolve("nowhere.invalid", 0U, out, 4U, &n) == AAR_E_NOHOST && n == 77U);
+	cl.result = AAR_E_TIMEDOUT;
+	CHECK(zzapp_svc_net_resolve("slow.example", 0U, out, 4U, &n) == AAR_E_TIMEDOUT);
+	cl.result = AAR_OK;
+	cl.net_out0_set = 1;
+	cl.net_out0 = 5U;
+	CHECK(zzapp_svc_net_resolve("example.org", 0U, out, 4U, &n) == AAR_E_IO && n == 77U);
+	cl.net_out0 = 0U;
+	CHECK(zzapp_svc_net_resolve("example.org", 0U, out, 4U, &n) == AAR_E_IO);
+	cl.net_out0_set = 0;
+	CHECK(zzapp_svc_net_resolve("example.org", AAR_AF_INET, out, 4U, &n) == AAR_E_IO);
+	net_rec4(cl.net_list[1], 1U, 9U);
+	CHECK(zzapp_svc_net_resolve("example.org", AAR_AF_INET, out, 4U, &n) == AAR_E_IO);
+	zzapp_put_be16(cl.net_list[1] + AAR_NET_ADDR_REC_FAMILY, 0U);
+	memset(out, 0xEE, sizeof(out));
+	CHECK(zzapp_svc_net_resolve("example.org", 0U, out, 4U, &n) == AAR_E_IO);
+	CHECK(memcmp(out, keep, sizeof(out)) == 0);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+/* A call that parks has no deadline of the runtime's own: the file deadline
+ * is 30 s, and a receive that waits for 300 s completes. */
+static void net_slow_yield(void)
+{
+	cl.yields++;
+	fake_now += 100000000U;
+	if (cl.yields < 3U)
+		CHECK(zzapp_services_wait_registered(cur_rec->hdr.pid));
+	else
+		client_service(cur_client);
+}
+
+static void test_net_parking(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	uint8_t in[16];
+	uint64_t t0;
+	uint32_t handle, n;
+	int s;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	memcpy(cl.net_in, "late", 4U);
+	cl.net_in_len = 4U;
+	zzapp_services_test_set_yield(net_slow_yield);
+	cl.yields = 0U;
+	t0 = fake_now;
+	CHECK(zzapp_svc_net_recv(s, in, sizeof(in), 0U, NULL, &n) == AAR_OK && n == 4U);
+	CHECK(cl.yields == 3U && fake_now - t0 >= 300000000U);
+	CHECK(memcmp(in, "late", 4U) == 0);
+	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
+	CHECK(zzapp_xport_req_state(rec, ZZAPP_XPORT_REQ_BLOCKING) == ZZAPP_XPORT_REQ_FREE);
+	zzapp_services_test_set_yield(client_yield);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+/* A stop ends the wait with AAR_E_IO; the staging buffer stays the client's
+ * until it completes the request; an id a request may still have made is
+ * retired for the rest of the app's life. */
+static void test_net_stop(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	aar_completion late = { 0 };
+	aar_sockaddr peer;
+	uint8_t in[16];
+	uint32_t handle, n, id;
+	unsigned posted;
+	int s, s2;
+
+	/* a receive */
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	cl.ignore = 1;
+	cl.yields = 0U;
+	zzapp_services_test_set_yield(requester_stop_yield);
+	memset(in, 0xEE, sizeof(in));
+	n = 77U;
+	CHECK(zzapp_svc_net_recv(s, in, sizeof(in), 0U, NULL, &n) == AAR_E_IO);
+	CHECK(n == 77U && in[0] == 0xEEU && cl.yields == 1U && zzapp_services_stop_requested());
+	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
+	CHECK(zzapp_xport_buffer_held(rec, ZZAPP_XPORT_NAMES_AREA(ZZAPP_XPORT_AREA_SCRATCH)));
+	CHECK(cl.nreq[AAR_OP_NET_RECV] == 1U);
+	zzapp_services_test_set_yield(client_yield);
+	/* The buffer the client holds is not reused, and a close that cannot go
+	 * out leaves the id. */
+	posted = net_posted();
+	CHECK(zzapp_svc_net_send(s, "x", 1U, 0U, NULL, &n) == AAR_E_BUSY);
+	CHECK(zzapp_svc_net_close(s) == AAR_E_BUSY);
+	CHECK(net_posted() == posted && socket_live(runtime_of(rec), s));
+	late.id = cl.last[AAR_OP_NET_RECV].id;
+	late.op = AAR_OP_NET_RECV;
+	late.out[AAR_R_NET_COUNT] = 16U;
+	cl.ignore = 0;
+	client_post(&c, &late);
+	CHECK(zzapp_xport_pump(rec) >= 0);
+	CHECK(!zzapp_xport_buffer_held(rec, ZZAPP_XPORT_NAMES_AREA(ZZAPP_XPORT_AREA_SCRATCH)));
+	CHECK(in[0] == 0xEEU);
+	CHECK(zzapp_svc_net_close(s) == AAR_E_IO);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+
+	/* socket, accept and close: the client may still act on the id */
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	cl.ignore = 1;
+	cl.stop_at_yield = cl.yields + 2U;
+	s2 = net_stream();
+	CHECK(s2 == AAR_E_IO);
+	id = cl.last[AAR_OP_NET_SOCKET].arg[AAR_A_NET_ID];
+	CHECK(id != (uint32_t)s && runtime_of(rec)->file_open[id - ZZAPP_FD_BASE] == 2U);
+	CHECK(zzapp_svc_net_close((int)id) == AAR_E_BADF);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	cl.ignore = 1;
+	cl.stop_at_yield = cl.yields + 2U;
+	CHECK(zzapp_svc_net_accept(s, &peer) == AAR_E_IO);
+	id = cl.last[AAR_OP_NET_ACCEPT].arg[AAR_A_NET_NEW_ID];
+	CHECK(id != (uint32_t)s && runtime_of(rec)->file_open[id - ZZAPP_FD_BASE] == 2U);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+
+	reset_all();
+	rec = claim(&c, &handle);
+	s = net_stream();
+	cl.ignore = 1;
+	cl.stop_at_yield = cl.yields + 2U;
+	CHECK(zzapp_svc_net_close(s) == AAR_E_IO);
+	CHECK(!socket_live(runtime_of(rec), s) && runtime_of(rec)->file_open[s - ZZAPP_FD_BASE] == 2U);
+	CHECK(zzapp_svc_net_close(s) == AAR_E_BADF);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
 int main(void)
 {
 	test_claim_release();
@@ -5451,6 +6392,14 @@ int main(void)
 	test_lease_and_quarantine();
 	test_reset();
 	test_churn();
+	test_net_ids();
+	test_net_calls();
+	test_net_accept();
+	test_net_send_recv();
+	test_net_poll();
+	test_net_resolve();
+	test_net_parking();
+	test_net_stop();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

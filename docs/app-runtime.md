@@ -288,11 +288,13 @@ not yield remains subject to the API watchdog rather than a scheduler preemption
 
 File and directory operations, `aar_file_request`, `aar_requester`, console
 read and backpressure, display open, flip and menu updates, non-host audio
-open and close, `aar_msg_wait`, and sleep park the caller at the SVC handoff.
+open and close, `aar_msg_wait`, network calls that wait, and sleep park the
+caller at the SVC handoff.
 `aar_gl_swap` parks through its flip.
 Completion wakes the record READY. File and directory I/O waits with a
 deadline wake TIMEOUT after 30 seconds and return `AAR_E_TIMEDOUT`. Native
-requesters and menu updates have no deadline and park only the calling app.
+requesters, menu updates, and network requests have no firmware deadline and
+park only the calling app. Network timeouts are handled by the client.
 
 On a latched stop (the client's `STOP` or its stop word), the core-1 service pass
 wakes every parked wait except core 0's bounded audio handoff. A waiter
@@ -646,8 +648,10 @@ platform adapter rejects a different version before claiming a slot.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
 `AAR_GROUP_INPUT` and `AAR_GROUP_SERVICES` always, and `AAR_GROUP_DISPLAY`,
-`AAR_GROUP_AUDIO`, `AAR_GROUP_GL` when the client capability word has the
-matching bit. The mask is authoritative in both directions (spec 3.3 rule 2):
+`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
+capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
+`aar.library` report `AAR_GROUP_NET`. The mask is authoritative in both
+directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
 no slots. `audio_stats` is `NULL`. On the card route the runtime counts
@@ -861,6 +865,26 @@ the client closes an open dialog and the firmware ends an unanswered wait
 with `AAR_E_IO`. Anything other than a valid selection leaves the app's
 choice unchanged.
 
+**Network.** The 14 `aar_net_*` calls follow the audio decoder slots and
+precede the asynchronous file slots in the 99-slot app table. The Amiga
+client serves the calls using its TCP/IP stack. With `aar-run`, pass `NET`
+to allow networking; otherwise the client refuses it with `AAR_E_ACCES`.
+A client without network support returns `AAR_E_NOSYS`.
+
+An app can hold 16 open files and 16 open sockets at the same time. They
+use one id space. File calls reject socket ids with `AAR_E_BADF`, and
+socket calls reject file ids. Directory list ids are separate. A failed
+accept releases its reserved id when the client reports failure. A native
+close error still frees the socket id. On app exit the runtime clears its
+ids and the client closes the native sockets.
+
+Send and receive each use one request of up to 256 KiB, including the
+24-byte address record when present. Apps must check the returned byte
+count. Poll uses big-endian records and an empty poll sends only the
+timeout. Resolve sends the host name and receives address records in the
+same staging buffer. See the [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md)
+for socket options, address families, and the client timeout rules.
+
 **Shared buffers.** `aar_shared_alloc` takes flags 0 and returns a block from
 the host-visible heap, rounded to the 4096-byte granule, with at most 64 live
 blocks per app and the `shared_limit` described under `LOAD_BEGIN`. The
@@ -872,7 +896,7 @@ the Zorro master reaches the heap through the ACP. A byte count whose high
 word is not zero is `AAR_E_INVAL`. `aar_get_info` reports `msg_capacity` 63
 (the inbox holds 63 messages), a 4096-byte `shared_granule`, `heap_granule` 1
 MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
-`max_files` 16, and the flags `AAR_INFOF_ISOLATED` and
+`max_files` 16, `max_sockets` 16, and the flags `AAR_INFOF_ISOLATED` and
 `AAR_INFOF_SHARED_COHERENT`.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
@@ -924,8 +948,8 @@ binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
 `QUERY` (no handle) fills 48 bytes: the ABI major and minor words (0 and 6),
 `EVENTS` at 8 (the board offset of the event block, described with the
 control block below; 0 when there is none), the capability word at 12
-(`Z3`, `DISPLAY`, `AUDIO`, `GL`,
-`CLUT8`), `HOSTHEAP_LARGEST` at 16 (the largest free block of the
+(`Z3`, `DISPLAY`, `AUDIO`, `GL`, `CLUT8`, `NET`), `HOSTHEAP_LARGEST` at 16
+(the largest free block of the
 host-visible heap), `QUEUE_DEPTH` at 20 (the depth of a new claim's queues,
 64), `COMMIT_FREE` at 24 and `COMMIT_TOTAL` at 28 (the bytes still admissible
 for app commits after the system reserve, and that plus the committed bytes),
@@ -995,11 +1019,12 @@ most five blocks of the surface allocator on top of the app's own 64
 bitmap and SDK buffer).
 
 A buffer a request names stays allocated and unchanged until the client has
-completed that request. The data block (`FILE_READ`, `FILE_WRITE`), the audio
-ring (`AUDIO_OPEN`; `AUDIO_CLOSE` also names it, because it tells the client to
-stop using it), the 1 KiB scratch area (paths and requester input), and the
-console-input room are such buffers. When the app gives up on a posted request (a
-timeout, a stop, a corrupt completion queue) its entry keeps the buffer held,
+completed that request. The data block, the audio ring (`AUDIO_OPEN`;
+`AUDIO_CLOSE` tells the client to stop using it), the 1 KiB scratch area,
+and the console-input room are such buffers. File data uses the data
+block. Network requests stage their payload in scratch or the data block.
+When the app gives up on a posted request (timeout, stop, or a corrupt
+completion queue), its entry keeps the buffer held,
 with the request's id and op, until a completion with both arrives. Meanwhile
 nothing frees, replaces, reuses or rewrites the buffer (a read or write of any
 size, another path call, a larger read: each answers `BUSY`), and the entry
