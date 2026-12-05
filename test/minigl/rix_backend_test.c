@@ -1499,7 +1499,7 @@ static float fog_near_of(const float projection[16])
 
 static float fog_plane_factor(const float projection[16])
 {
-    return fog_near_of(projection) * 0.5f;
+    return fog_near_of(projection) * 0.25f;
 }
 
 /* The CPU rasterizer's fog factor (apply_fog in minigl_raster.c). */
@@ -1631,7 +1631,7 @@ static uint32_t fog_run(const ZZ9KMiniGLPacketSetState *state, const float *mode
 /* GL fog on a perspective projection draws on RasterIX: the fog feature bit,
  * the fog colour, and a table of the CPU's factor at the distances the plane
  * stands for.  Point i of the table is W = 2^i, which is the eye distance
- * n * 2^(i - 1). */
+ * n * 2^(i - 2). */
 static void test_fog_draws_on_rasterix(void)
 {
     static const struct { uint32_t mode; float start, end, density; } fogs[] = {
@@ -1663,14 +1663,14 @@ static void test_fog_draws_on_rasterix(void)
             for (i = 0U; i < 33U; ++i) {
                 float expected = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
                                               fogs[fog].density,
-                                              ldexpf(near_distance * 0.5f, (int)i));
+                                              ldexpf(near_distance * 0.25f, (int)i));
                 float value = (float)(int32_t)scan.lut[2U * i + 1U] / 1073741824.0f;
 
                 assert(fabsf(value - expected) < 1e-5f);
                 if (i < 32U) {
                     float next = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
                                               fogs[fog].density,
-                                              ldexpf(near_distance * 0.5f, (int)i + 1));
+                                              ldexpf(near_distance * 0.25f, (int)i + 1));
 
                     assert(fabsf((float)(int32_t)scan.lut[2U * i] / 4194304.0f -
                                  (next - expected)) < 1e-5f);
@@ -1680,7 +1680,7 @@ static void test_fog_draws_on_rasterix(void)
     }
 }
 
-/* The w plane carries reciprocal w times s * n / 2, so the plane is 0.5 at the
+/* The w plane carries reciprocal w times s * n / 4, so the plane is 0.25 at the
  * near distance and falls off as 1 / distance, whatever the projection's n. */
 static void test_fog_plane_is_scaled_reciprocal_w(void)
 {
@@ -1709,16 +1709,82 @@ static void test_fog_plane_is_scaled_reciprocal_w(void)
             assert(fabsf(fog_float(on.w[0][i]) - expected) <= 1e-5f * fabsf(expected));
         }
     }
-    /* A vertex at the near plane (clip w 2) gets 0.5; the table reads
-     * that as no fog, and nothing nearer is visible. */
+    /* A vertex at the near plane (clip w 2) gets 0.25: below the 0.5 from which
+     * the unit reads no fog, and nothing nearer is visible. */
     {
         const float at_near[3] = { 0.5f, 0.5f, 0.5f };
 
         assert(fog_run(&fogged, modelview, projection, at_near, &on) == ZZ9K_MGL_FALLBACK_NONE);
         assert(fog_float(on.w[0][0]) == 0.5f * fog_plane_factor(projection));
-        assert(fog_float(on.w[0][0]) <= 0.5f);
+        assert(fog_float(on.w[0][0]) < 0.5f);
     }
 }
+
+/* The fog unit's lookup (FunctionInterpolator.v): the plane value, truncated to
+ * S1.15, is a float x = 1 / W.  From 0.5 up the factor is 1, at or below
+ * zero it is 0, and otherwise entry 126 - exponent(x) is interpolated on the
+ * top 8 mantissa bits, linearly in x. */
+static float fog_unit_factor(const uint32_t lut[64], float plane)
+{
+    int32_t q = (int32_t)floorf(plane * 32768.0f);
+    float x;
+    uint32_t bits, entry, mantissa;
+    int32_t m, b, value;
+
+    if (q <= 0)
+        return 0.0f;
+    x = (float)q / 32768.0f;
+    if (x >= 0.5f)
+        return 1.0f;
+    memcpy(&bits, &x, sizeof(bits));
+    entry = 126U - ((bits >> 23) & 0xffU);
+    mantissa = (bits >> 15) & 0xffU;
+    m = (int32_t)lut[2U * entry] >> 8;
+    b = (int32_t)lut[2U * entry + 1U] >> 8;
+    value = m * (int32_t)(256U - mantissa) + b;
+    return value < 0 ? 0.0f : (float)value / 4194304.0f;
+}
+
+/* What the unit makes of the plane the backend writes, against the CPU's
+ * factor: geometry on the near plane is fogged like the CPU fogs it (a plane of
+ * exactly 0.5 would read as no fog), and the table points are met exactly. */
+static void test_fog_unit_reads_the_plane_the_backend_writes(void)
+{
+    static const float distances[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f };
+    float modelview[16], projection[16];
+    unsigned i, mode;
+
+    fog_identity(modelview);
+    /* Near 1, far 3, linear fog 0 to 0.5: everything on or past the near plane
+     * is fully fogged. */
+    fog_frustum(projection, 1.0f, 3.0f);
+    for (i = 0U; i < 3U; ++i) {
+        ZZ9KMiniGLPacketSetState state = fog_state(GL_LINEAR, 0.0f, 0.5f, 0.0f);
+        const float w[3] = { 1.0f / distances[i], 1.0f / distances[i], 1.0f / distances[i] };
+        struct fog_scan scan;
+
+        assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(fog_float(scan.w[0][0]) < 0.5f);
+        assert(fog_unit_factor(scan.lut, fog_float(scan.w[0][0])) < 1e-3f);
+    }
+    fog_frustum(projection, 1.0f, 64.0f);
+    for (mode = 0U; mode < 3U; ++mode) {
+        const uint32_t modes[3] = { GL_LINEAR, FOG_EXP, FOG_EXP2 };
+        ZZ9KMiniGLPacketSetState state = fog_state(modes[mode], 1.0f, 40.0f, 0.3f);
+
+        for (i = 0U; i < sizeof(distances) / sizeof(distances[0]); ++i) {
+            const float w[3] = { 1.0f / distances[i], 1.0f / distances[i], 1.0f / distances[i] };
+            struct fog_scan scan;
+            float expected = fog_expected(modes[mode], 1.0f, 40.0f, 0.3f, distances[i]);
+            float got;
+
+            assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+            got = fog_unit_factor(scan.lut, fog_float(scan.w[0][0]));
+            assert(fabsf(got - expected) < 5e-3f);
+        }
+    }
+}
+
 
 /* A draw without fog is what it was: no fog bit, colour or table, and the
  * reciprocal w untouched, with or without a perspective projection and after
@@ -1818,7 +1884,7 @@ static void test_fog_cpu_cases(void)
     assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     state.fog_mode = FOG_EXP;
 
-    /* Past n * 2^14 the plane reads zero, which fogs fully.  An unbounded far
+    /* Past n * 2^13 the plane reads zero, which fogs fully.  An unbounded far
      * plane lets a draw get there, so a fog that is still visible stays on the
      * CPU; the bounded frustum never gets there. */
     state.fog_density = 1e-5f;
@@ -1829,11 +1895,11 @@ static void test_fog_cpu_cases(void)
     state.fog_mode = FOG_EXP2;
     state.fog_density = 1e-4f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
-    state.fog_density = 2e-4f;
+    state.fog_density = 3e-4f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
     state = fog_state(GL_LINEAR, 100.0f, 20000.0f, 0.0f);
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
-    state.fog_end = 16000.0f;
+    state.fog_end = 8000.0f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
     /* A fog that comes back past the end. */
     state.fog_start = 16000.0f;
@@ -5239,6 +5305,7 @@ int main(void)
     test_polygon_offset_biases_fill_depth();
     test_fog_draws_on_rasterix();
     test_fog_plane_is_scaled_reciprocal_w();
+    test_fog_unit_reads_the_plane_the_backend_writes();
     test_fog_off_draws_unchanged();
     test_fog_cpu_cases();
     test_fog_does_not_hold_back_clears();

@@ -349,17 +349,18 @@ static int backend_gl13_flags_ok(const ZZ9KMiniGLPacketSetState *state)
  * plane (rix_setup normalises w before it builds the texture planes), so a
  * draw can put any screen-linear quantity in it.  The backend puts
  *
- *     p = k / w_clip,   k = s * n / 2,
+ *     p = k / w_clip,   k = s * n / 4,
  *
  * where the projection makes w_clip = s * d for eye distance d (see
  * minigl_rix_backend_set_projection) and n is its near distance.  W is then
- * 2 * d / n, and table point i, at W = 2^i, holds the fog factor of the
- * distance n * 2^(i - 1).  The unit's limits shape this:
+ * 4 * d / n, and table point i, at W = 2^i, holds the fog factor of the
+ * distance n * 2^(i - 2).  The unit's limits shape this:
  *  - p of 0.5 or more (W of 2 or less) reads as no fog.  Visible geometry has
- *    d >= n, so p <= 0.5: nothing visible is lost, and the plane stays well
- *    inside the S1.30 range it holds.
+ *    d >= n, so p <= 0.25: geometry on the near plane still reads below the
+ *    cutoff, nothing visible is lost, and the plane stays well inside the
+ *    S1.30 range it holds.
  *  - The plane reaches the table as S1.15, so p below 2^-15 reads 0, which
- *    means fully fogged: distances from n * 2^14 on.  A draw whose fog still
+ *    means fully fogged: distances from n * 2^13 on.  A draw whose fog still
  *    lets light through there stays on the CPU (backend_fog_supported).
  *  - The table is interpolated linearly in p, that is in 1/W, between its
  *    points.  Exp and exp2 fog are smooth enough for that; linear fog is
@@ -372,7 +373,7 @@ static int backend_gl13_flags_ok(const ZZ9KMiniGLPacketSetState *state)
 #define BACKEND_FOG_COLOR_WORDS 2U
 #define BACKEND_FOG_LUT_WORDS 65U
 /* Eye distance, in near distances, from which the fog plane reads 0. */
-#define BACKEND_FOG_REACH 16384.0f
+#define BACKEND_FOG_REACH 8192.0f
 /* Past the reach the unit fogs fully; a factor below 1/64 (four levels of
  * 255) there is not worth a CPU draw. */
 #define BACKEND_FOG_TAIL (1.0f / 64.0f)
@@ -400,7 +401,7 @@ static float backend_fog_factor(const ZZ9KMiniGLPacketSetState *state, float dis
 static void backend_fog_lut(const ZZ9KMiniGLPacketSetState *state, float near_distance,
                             float lut[BACKEND_FOG_POINTS])
 {
-    float distance = near_distance * 0.5f;
+    float distance = near_distance * 0.25f;
     unsigned int point;
 
     for (point = 0U; point < BACKEND_FOG_POINTS; ++point) {
@@ -3388,7 +3389,7 @@ void minigl_rix_backend_set_projection(MiniGLRixBackend *backend,
     if (!(scale > 0.0f) || !(near_term < 0.0f) || !(projection[14] < 0.0f))
         return;
     near_distance = projection[14] / near_term;
-    w_scale = scale * near_distance * 0.5f;
+    w_scale = scale * near_distance * 0.25f;
     if (!(near_distance > 0.0f) || !isfinite(near_distance) ||
         !(w_scale > 0.0f) || !isfinite(w_scale))
         return;

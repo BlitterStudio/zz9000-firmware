@@ -927,16 +927,154 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     printf("PASS: test_wire_v9_draw_routing_and_fallback\n");
 }
 
+/* The wire state of the fog tests: a projection (a frustum, or an orthographic
+ * matrix), exponential fog and its parameters. */
+static void fog_wire_state(mw_ctx *c, int ortho)
+{
+    uint8_t packet[256];
+    uint8_t *q = packet + 16;
+    float matrix[16] = { 0.0f };
+    unsigned v;
+
+    matrix[0] = matrix[5] = 1.0f;
+    if (!ortho) {
+        /* glFrustum / gluPerspective with near 1 and far 100. */
+        matrix[10] = -101.0f / 99.0f;
+        matrix[11] = -1.0f;
+        matrix[14] = -200.0f / 99.0f;
+    } else {
+        matrix[10] = -0.02f;
+        matrix[14] = -1.0f;
+        matrix[15] = 1.0f;
+    }
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 4U);
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 72U);
+    mw_put_be32(q + 8, MW_PROJECTION); mw_put_be32(q + 12, 16U);
+    for (v = 0U; v < 16U; ++v)
+        mw_put_bef(q + 16U + v * 4U, matrix[v]);
+    q += 80;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
+    mw_put_be32(q + 8, MW_FOG_MODE); mw_put_be32(q + 12, 1U);
+    mw_put_be32(q + 16, 0x0800U); /* GL_EXP */
+    q += 20;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 20U);
+    mw_put_be32(q + 8, MW_FOG_PARAMS); mw_put_be32(q + 12, 3U);
+    mw_put_bef(q + 16, 0.5f); mw_put_bef(q + 20, 0.0f); mw_put_bef(q + 24, 1.0f);
+    q += 28;
+    mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
+    mw_put_be32(q + 8, MW_FOG); mw_put_be32(q + 12, 1U);
+    mw_put_be32(q + 16, 1U);
+    q += 20;
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+static const float s_fog_wire_xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+
+/* One triangle at eye distance 5 whose vertices are (x, y, -5) scaled by w:
+ * the same point as w = 1, with an object w of w. */
+static void fog_wire_object(mw_ctx *c, float w)
+{
+    uint8_t packet[320];
+    uint8_t *q = packet + 32;
+    unsigned v;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 3U * 76U);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, 3U);
+    for (v = 0U; v < 3U; ++v, q += 76) {
+        mw_put_bef(q, s_fog_wire_xy[v][0] * w); mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
+        mw_put_bef(q + 8, -5.0f * w); mw_put_bef(q + 12, w);
+        mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
+    }
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+/* The same triangle as one packed draw with a position of xyz (w is 1) or
+ * xyzw, and constant colour, texture coordinates and normal. */
+static void fog_wire_packed(mw_ctx *c, unsigned position, float w)
+{
+    uint8_t packet[24 + 12 + 4 * (15 + 3 * 4)];
+    uint32_t payload = 12U + 4U * (15U + 3U * position);
+    uint8_t *q = packet + 24;
+    unsigned i, v;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_PACKED);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    mw_put_be32(q + 8, (position - 2U) << MW_PACK_POSITION);
+    q += 12;
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, 1.0f); /* constant colour */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 0 coordinate */
+    for (i = 0U; i < 4U; ++i, q += 4)
+        mw_put_bef(q, i == 3U ? 1.0f : 0.0f); /* constant texture 1 coordinate */
+    for (i = 0U; i < 3U; ++i, q += 4)
+        mw_put_bef(q, i == 2U ? 1.0f : 0.0f); /* constant normal */
+    for (v = 0U; v < 3U; ++v) {
+        mw_put_bef(q, s_fog_wire_xy[v][0] * w);
+        mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
+        mw_put_bef(q + 8, -5.0f * w);
+        q += 12;
+        if (position == 4U) {
+            mw_put_bef(q, w);
+            q += 4;
+        }
+    }
+    mw_put_be32(packet + 8, (uint32_t)(q - packet));
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+}
+
+static void fog_wire_present(mw_ctx *c)
+{
+    uint8_t present_packet[24];
+
+    memset(present_packet, 0, sizeof(present_packet));
+    mw_put_be32(present_packet, MW_MAGIC);
+    mw_put_be32(present_packet + 4, MW_VERSION);
+    mw_put_be32(present_packet + 8, sizeof(present_packet));
+    mw_put_be32(present_packet + 12, 1);
+    mw_put_be32(present_packet + 16, MW_PRESENT);
+    assert(mw_host_submit(c, present_packet, sizeof(present_packet)) == MW_STATUS_OK);
+}
+
 /* Fog follows the projection through the whole stack: the wire state loads
  * the matrix into the raster, which tells the backend.  A frustum draws the
  * fogged triangle on RasterIX; an orthographic matrix leaves it on the CPU
- * with the fog reason. */
+ * with the fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so
+ * a vertex whose w is not 1 keeps the draw on the CPU too, as object
+ * vertices and as a packed position with a w; a packed xyz position and an
+ * xyzw one with w of 1 draw on RasterIX. */
 static void test_wire_v9_fog_follows_projection(void)
 {
-    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const struct {
+        int ortho;
+        int packed;      /* 0: object vertices; 3 or 4: packed position size */
+        float w;
+        int hardware;
+    } cases[] = {
+        { 0, 0, 1.0f, 1 }, { 0, 0, 2.0f, 0 }, { 0, 3, 1.0f, 1 }, { 0, 4, 1.0f, 1 },
+        { 0, 4, 2.0f, 0 }, { 1, 0, 1.0f, 0 }, { 1, 3, 1.0f, 0 },
+    };
     MiniGLRixPlatform platform;
     mw_ctx *c;
-    unsigned pass;
+    unsigned k;
 
     setup_mock_platform(&s_mock, &platform);
     minigl_raster_set_rix_platform(&platform);
@@ -945,84 +1083,32 @@ static void test_wire_v9_fog_follows_projection(void)
     minigl_raster_reset_frame_counters();
     s_fog_lut_count = s_fog_color_count = s_fog_feature_count = 0U;
 
-    for (pass = 0U; pass < 2U; ++pass) {
-        uint8_t packet[512];
-        uint8_t *q = packet + 16;
-        float matrix[16] = { 0.0f };
-        unsigned v;
-        uint32_t sw_before = minigl_raster_draws_software();
-        uint32_t hw_before = minigl_raster_draws_hardware();
+    for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        uint32_t sw_before, hw_before;
 
-        if (pass == 0U) {
-            /* glFrustum / gluPerspective with near 1 and far 100. */
-            matrix[0] = matrix[5] = 1.0f;
-            matrix[10] = -101.0f / 99.0f;
-            matrix[11] = -1.0f;
-            matrix[14] = -200.0f / 99.0f;
-        } else {
-            matrix[0] = matrix[5] = 1.0f;
-            matrix[10] = -0.02f;
-            matrix[14] = -1.0f;
-            matrix[15] = 1.0f;
-        }
-        memset(packet, 0, sizeof(packet));
-        mw_put_be32(packet, MW_MAGIC);
-        mw_put_be32(packet + 4, MW_VERSION);
-        mw_put_be32(packet + 12, 5U);
-        mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 72U);
-        mw_put_be32(q + 8, MW_PROJECTION); mw_put_be32(q + 12, 16U);
-        for (v = 0U; v < 16U; ++v)
-            mw_put_bef(q + 16U + v * 4U, matrix[v]);
-        q += 80;
-        mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
-        mw_put_be32(q + 8, MW_FOG_MODE); mw_put_be32(q + 12, 1U);
-        mw_put_be32(q + 16, 0x0800U); /* GL_EXP */
-        q += 20;
-        mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 20U);
-        mw_put_be32(q + 8, MW_FOG_PARAMS); mw_put_be32(q + 12, 3U);
-        mw_put_bef(q + 16, 0.5f); mw_put_bef(q + 20, 0.0f); mw_put_bef(q + 24, 1.0f);
-        q += 28;
-        mw_put_be32(q, MW_STATE); mw_put_be32(q + 4, 12U);
-        mw_put_be32(q + 8, MW_FOG); mw_put_be32(q + 12, 1U);
-        mw_put_be32(q + 16, 1U);
-        q += 20;
-        mw_put_be32(q, MW_DRAW_OBJECT);
-        mw_put_be32(q + 4, 8U + 3U * 76U);
-        mw_put_be32(q + 8, 4U); /* GL_TRIANGLES */
-        mw_put_be32(q + 12, 3U);
-        q += 16;
-        for (v = 0U; v < 3U; ++v) {
-            mw_put_bef(q, xy[v][0]); mw_put_bef(q + 4, xy[v][1]);
-            mw_put_bef(q + 8, -5.0f); mw_put_bef(q + 12, 1.0f);
-            mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f);
-            mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
-            q += 76;
-        }
-        mw_put_be32(packet + 8, (uint32_t)(q - packet));
-        assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
-        if (pass == 0U) {
+        fog_wire_state(c, cases[k].ortho);
+        sw_before = minigl_raster_draws_software();
+        hw_before = minigl_raster_draws_hardware();
+        if (cases[k].packed != 0)
+            fog_wire_packed(c, (unsigned)cases[k].packed, cases[k].w);
+        else
+            fog_wire_object(c, cases[k].w);
+        if (cases[k].hardware) {
             assert(minigl_raster_draws_hardware() > hw_before);
             assert(minigl_raster_draws_software() == sw_before);
-            /* The present submits what was recorded: one table, one colour
-             * and a feature word with the fog bit reached the engine. */
-            {
-                uint8_t present_packet[24];
-
-                memset(present_packet, 0, sizeof(present_packet));
-                mw_put_be32(present_packet, MW_MAGIC);
-                mw_put_be32(present_packet + 4, MW_VERSION);
-                mw_put_be32(present_packet + 8, sizeof(present_packet));
-                mw_put_be32(present_packet + 12, 1);
-                mw_put_be32(present_packet + 16, MW_PRESENT);
-                assert(mw_host_submit(c, present_packet, sizeof(present_packet)) ==
-                       MW_STATUS_OK);
-            }
-            assert(s_fog_lut_count == 1U && s_fog_color_count == 1U);
-            assert(s_fog_feature_count >= 1U);
         } else {
             assert(minigl_raster_draws_hardware() == hw_before);
             assert(minigl_raster_draws_software() > sw_before);
             assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
+        }
+        /* The present submits what was recorded and starts a new frame, so a
+         * CPU draw does not hold the next case back. */
+        fog_wire_present(c);
+        if (k == 0U) {
+            /* One table, one colour and a feature word with the fog bit
+             * reached the engine. */
+            assert(s_fog_lut_count == 1U && s_fog_color_count == 1U);
+            assert(s_fog_feature_count >= 1U);
         }
     }
     mw_host_destroy(c);

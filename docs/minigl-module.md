@@ -306,10 +306,10 @@ across each triangle. The backend fills that value with the reciprocal clip
 w, which is linear in screen space. When the fourth row of the projection is
 (0, 0, -s, 0), as `glFrustum` and `gluPerspective` give with any window
 offset, the clip w is `s` times the eye distance `d` that GL fog depends on.
-Each vertex's reciprocal w is multiplied by `s * n / 2`, with `n` the near
-distance of the projection, so the unit sees `2 * d / n`, and the point at
+Each vertex's reciprocal w is multiplied by `s * n / 4`, with `n` the near
+distance of the projection, so the unit sees `4 * d / n`, and the point at
 `W = 2^i` holds the CPU rasterizer's fog factor of the distance
-`n * 2^(i - 1)`, clamped to [0, 1]. Nothing else uses that value, and a draw
+`n * 2^(i - 2)`, clamped to [0, 1]. Nothing else uses that value, and a draw
 without fog keeps the plain reciprocal w.
 
 The table is an approximation of the fog function:
@@ -319,18 +319,27 @@ The table is an approximation of the fog function:
   close. `GL_LINEAR` is exact at the points and between two of them can
   differ by up to 17% of its change over that octave.
 - A value of 0.5 or more, which is `W` of 2 or less, reads as no fog. A
-  visible fragment is at least `n` away, so it does not reach that range.
+  visible fragment is at least `n` away and gets 0.25 or less, so geometry on
+  the near plane is fogged like the rest.
 - The unit receives the value with 15 fractional bits, so the distance it
-  resolves is accurate to about `d / (n * 2^14)` of itself, and from
-  `n * 2^14` on the value reads zero, which fogs fully.
+  resolves is accurate to about `d / (n * 2^13)` of itself, and from
+  `n * 2^13` on the value reads zero, which fogs fully.
 
 The draw stays on the CPU, with the fog reason, for an orthographic
 projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
 third row has x or y terms, for a modelview that changes w, for a fog mode GL
 does not have, for a second pass (unit 1 or a secondary colour would fog its
-terms separately), and when the fog factor at `n * 2^14` is above 1/64 and
+terms separately), and when the fog factor at `n * 2^13` is above 1/64 and
 the far plane is farther than that. Clears are not fogged and do not depend
 on any of this.
+
+Wire draws fog `|eye z / eye w|` on the CPU, and the plane carries `|eye z|`.
+With the affine modelview the backend requires, eye w is the object w, so a
+vertex whose w is not 1 would be fogged differently. A fogged wire draw with
+any such vertex stays on the CPU with the fog reason; a packed draw whose
+position carries w takes the general path so that every w is checked. The
+array draws of the older vertex layout fog `|eye z|` on the CPU as well, so
+they draw on RasterIX whatever their w.
 
 ### GL 1.3 texturing
 
