@@ -1134,8 +1134,8 @@ audio-stream service and generic AHI output, or the optional runtime
 `mhizz9000.library` path when ZZ9000AX is available.
 
 ZZPlay also plays MP3, FLAC and Ogg Vorbis audio from `http://` and
-`https://` addresses through `bsdsocket.library` (and AmiSSL 5 for
-`https://`), and lists and searches music services through service modules
+`https://` addresses through `bsdsocket.library` (and AmiSSL 6.1 or
+later for `https://`), and lists and searches music services through service modules
 in `C/Providers/`: internet radio and Plex Media Server. Network audio uses
 the same card decode and output paths as files; the network, Browse window,
 module and ARexx details are in `zzplay.md`.

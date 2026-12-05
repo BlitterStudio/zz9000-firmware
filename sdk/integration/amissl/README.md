@@ -139,7 +139,9 @@ A recorded hardware comparison found that the `os3-68020` build runs on a
 `build-cryptoprofile.sh` builds `zz9k-cryptoprofile`, an AmiSSL client that
 times the installed library's default context against a software-only context.
 It expects the `amigadev/crosstools:m68k-amigaos` image and writes the
-executable to `work/out/`. Use it after installation when a per-operation
+executable to `work/out/`. It opens `AMISSL_CURRENT_VERSION` of the AmiSSL SDK
+in that image, so it times the library of that series: `amissl_v41x.library`
+with the current image, which ships the AmiSSL 6 SDK. Use it after installation when a per-operation
 comparison is needed.
 
 ## Offload coverage and limits
