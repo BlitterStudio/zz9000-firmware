@@ -194,7 +194,7 @@ static inline int mw_resident_layout(uint32_t format, uint32_t *prefix, uint32_t
 /* Limits this implementation reports with MW_FEATURE_GL13. */
 #define MW_GL13_MAX_UNITS           6UL
 #define MW_GL13_MAX_CUBE_SIZE       256UL
-#define MW_GL13_MAX_ANISOTROPY      4.0f
+#define MW_GL13_MAX_ANISOTROPY      16.0f
 #define MW_GL13_MAX_LOD_BIAS        8.0f
 /* Ranges the decoder accepts. A peer clamps to the maximum it reports, so
  * these are wider than the reported limits. */
