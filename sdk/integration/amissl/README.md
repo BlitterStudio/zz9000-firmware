@@ -158,11 +158,13 @@ provider remains loaded and AmiSSL uses its default provider.
 | AES-128-GCM, AES-256-GCM | Record crypto when `ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM` is present. | Records below the configured threshold, and failed offloads, use the default provider. |
 | ChaCha20-Poly1305 | Record crypto whenever the crypto service is available. | Records below the configured threshold, and failed offloads, use the default provider. |
 
-On Zorro II, the provider first allocates a persistent 32-byte
-`ZZ9K_ALLOC_HOST_WINDOW` probe. It does not advertise hardware algorithms when
-that allocation fails. Later scratch buffers use exact 16-byte-aligned growth
-and share the CPU-visible host-window heap with other SDK clients. Allocation
-contention can therefore trigger the per-operation outcomes in the table.
+On Zorro II, the provider first allocates a persistent 192-byte
+`ZZ9K_ALLOC_HOST_WINDOW` buffer, large enough for every key exchange and
+ECDSA P-256 verification. It does not advertise hardware algorithms when
+that allocation fails. AEAD records and RSA verification allocate a buffer of
+their own from the CPU-visible host-window heap, which other SDK clients
+share, and free it before they return. Allocation contention can therefore
+trigger the per-operation outcomes in the table.
 
 The record-crypto threshold defaults to 2048 bytes. Set
 `ENV:ZZ9K_AEAD_OFFLOAD_MIN` to a non-negative byte value to change it. The
