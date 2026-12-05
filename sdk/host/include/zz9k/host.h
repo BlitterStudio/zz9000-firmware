@@ -145,9 +145,9 @@ typedef struct ZZ9KServiceInfo {
 } ZZ9KServiceInfo;
 
 #define ZZ9K_DEFAULT_TIMEOUT_TICKS 250UL
-/* Modular exponentiation takes about a second for a 3072-bit modulus with a
- * 1024-bit exponent and grows with both lengths: 30 s covers the 4096-bit
- * limits. */
+/* Modular exponentiation takes about 0.3 s on the card for a 3072-bit modulus
+ * with a 1024-bit exponent and grows with both lengths: 30 s covers the
+ * 4096-bit limits with room to spare. */
 #define ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS 1500UL
 #define ZZ9K_OFFLOAD_TIMEOUT_MS 250UL
 #define ZZ9K_OFFLOAD_ITER_BACKSTOP 1000000UL

@@ -2198,10 +2198,9 @@ key exchange and `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` for verify.
 ## Crypto Modular Exponentiation
 
 `ZZ9KCryptoModPow()` computes `dst = base^exp mod modulus` on the card for a
-modulus of up to 4096 bits. It is the heavy step of an SRP-6a pairing and of
-any other finite-field Diffie-Hellman or RSA private-key work an Amiga program
-wants off its own CPU. The call is at `-390` (`ZZ9K_LVO_CRYPTO_MODPOW`), takes
-its descriptor in a0 and the result in a1, and returns a `ZZ9K_STATUS_*` code.
+modulus of up to 4096 bits. The call is at `-390` (`ZZ9K_LVO_CRYPTO_MODPOW`),
+takes its descriptor in a0 and the result in a1, and returns a
+`ZZ9K_STATUS_*` code.
 
 ```c
 ZZ9KCryptoModPowDesc desc;
@@ -2216,23 +2215,9 @@ if (zz9k_crypto_build_modpow_desc(&desc, base.handle, 0,
 }
 ```
 
-The base and the destination are `mod_length` bytes of big-endian unsigned
-integer, and the exponent is `exp_length` bytes of the same. Both lengths run
-from 1 to `ZZ9K_CRYPTO_MODPOW_MAX_BYTES` (512). The modulus must be odd and
-greater than 1, and the base must be lower than the modulus; otherwise the card
-answers `ZZ9K_STATUS_BAD_REQUEST`. The descriptor `flags` must be 0 or the card
-answers `ZZ9K_STATUS_UNSUPPORTED`. A handle or range outside its buffer gives
-`ZZ9K_STATUS_BAD_HANDLE`. On success `bytes_written` is `mod_length`. The
-output buffer may overlap the inputs.
-
-The card runs the operation on ARM core 1 only and answers
-`ZZ9K_STATUS_BUSY` when core 1 cannot take it: core 1 is down or held by an ARM
-app, the request is not the last in its mailbox batch, or the task queue is
-full. It never computes on core 0, so a caller that gets `BUSY` should retry
-later or fall back to its own code. The run time depends only on `mod_length`
-and `exp_length`, never on the values, so the call is suitable for secret
-exponents. A 3072-bit modulus with a 1024-bit exponent takes about a second.
-The call waits up to `ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS` for the reply.
+The value rules, the `BUSY` answer when core 1 cannot take the call, and the
+timings measured on a card are in
+[the crypto guide](zz9k-crypto-acceleration.md#modular-exponentiation).
 
 Gate on `ZZ9K_CAP_CRYPTO`, on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW` in the crypto
 service flags, and on `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` (45) for the

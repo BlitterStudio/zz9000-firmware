@@ -1193,7 +1193,7 @@ static __inline int __ZZ9KVoiceGetStatusInline(
 #define ZZ9KVoiceGetStatus(session, status) \
   __ZZ9KVoiceGetStatusInline((session), (status))
 
-/* A 3072-bit modulus with a 1024-bit exponent takes about a second on the
+/* A 3072-bit modulus with a 1024-bit exponent takes about 0.3 s on the
  * card; the call waits for it. Gate on ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW and
  * ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW. */
 static __inline int __ZZ9KCryptoModPowInline(

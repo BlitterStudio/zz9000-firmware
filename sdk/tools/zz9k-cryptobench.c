@@ -1213,7 +1213,7 @@ out:
 #define ZZ9K_CRYPTOBENCH_MODPOW_BYTES 384U
 #define ZZ9K_CRYPTOBENCH_MODPOW_EXP_MAX 128U
 #define ZZ9K_CRYPTOBENCH_MODPOW_CASES 3U
-/* Each operation takes about a second on the card, so the section runs at
+/* Each operation takes up to a third of a second on the card, so the section runs at
  * most this many per exponent size whatever iteration count was asked for. */
 #define ZZ9K_CRYPTOBENCH_MODPOW_MAX_ITERATIONS 8U
 

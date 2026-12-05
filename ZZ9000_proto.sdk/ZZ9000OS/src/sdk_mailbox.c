@@ -8269,8 +8269,9 @@ static uint16_t handle_crypto_verify(volatile struct SDKMailboxEntry *req,
 }
 
 /*
- * MODPOW front. A 3072-bit modulus with a 1024-bit exponent takes about a
- * second, so unlike crypto_dispatch this never computes inline on core 0:
+ * MODPOW front. A 3072-bit modulus with a 1024-bit exponent takes about 0.3 s
+ * (seconds at the 4096-bit limits), so unlike crypto_dispatch this never
+ * computes inline on core 0:
  * the main loop must keep answering 68k bus cycles and kicking the whole-PS
  * watchdog (see handle_decompress_batch). When core 1 is unavailable, the
  * request is not the tail of its mailbox submission, or the task queue is
