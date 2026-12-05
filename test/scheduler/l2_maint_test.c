@@ -25,8 +25,10 @@ typedef uint32_t u32;
 #define L2_REG_CACHE_SYNC       0x0730U
 #define L2_REG_CACHE_INVLD_PA   0x0770U
 #define L2_REG_CACHE_CLEAN_PA   0x07B0U
+#define L2_REG_CACHE_CLEAN_WAY  0x07BCU
 #define L2_REG_CACHE_INV_CLN_PA 0x07F0U
 #define L2_REG_DEBUG_CTRL       0x0F40U
+#define L2_WAYS                 8U
 #define MAX_L2_WRITES (LINES + LINES / (L2_MAINT_CHUNK_BYTES / LINE) + 2U)
 
 struct l2_write {
@@ -61,6 +63,10 @@ static unsigned l2_ops_unlocked;
 static unsigned lock_holds;
 static unsigned max_bytes_per_hold;
 static unsigned bytes_this_hold;
+/* Ways are modelled as line index modulo L2_WAYS. */
+static unsigned way_cleans_per_hold;
+static unsigned max_way_cleans_per_hold;
+static unsigned l1_clean_alls;
 
 int smp_cpu_id(void) { return test_cpu; }
 uint32_t smp_local_irq_save(void)
@@ -76,6 +82,7 @@ void smp_raw_spin_lock(volatile uint32_t *word)
     *word = 1U;
     lock_holds++;
     bytes_this_hold = 0U;
+    way_cleans_per_hold = 0U;
     syncs_at_lock_acquire = l2_syncs;
 }
 int smp_raw_spin_try_lock(volatile uint32_t *word)
@@ -85,13 +92,14 @@ int smp_raw_spin_try_lock(volatile uint32_t *word)
     *word = 1U;
     lock_holds++;
     bytes_this_hold = 0U;
+    way_cleans_per_hold = 0U;
     syncs_at_lock_acquire = l2_syncs;
     return 1;
 }
 void smp_raw_spin_unlock(volatile uint32_t *word)
 {
     assert(*word == 1U);
-    if (bytes_this_hold != 0U)
+    if (bytes_this_hold != 0U || way_cleans_per_hold != 0U)
         assert(l2_syncs > syncs_at_lock_acquire);
     *word = 0U;
 }
@@ -262,6 +270,16 @@ void l2_maint_platform_l1_clean_range(INTPTR address, u32 length)
     drain_stores();
 }
 
+void l2_maint_platform_l1_clean_all(void)
+{
+    unsigned i;
+
+    for (i = 0U; i < LINES; i++)
+        l1_clean(i);
+    drain_stores();
+    l1_clean_alls++;
+}
+
 void l2_maint_platform_l1_flush(void)
 {
     unsigned i;
@@ -313,6 +331,16 @@ void l2_maint_platform_l2_write(u32 offset, u32 value)
         l2[i].valid = 0;
         l2[i].dirty = 0;
         break;
+    case L2_REG_CACHE_CLEAN_WAY:
+        if (irq_masked == 0U)
+            l2_ops_unlocked++;
+        assert(bytes_this_hold == 0U);
+        if (++way_cleans_per_hold > max_way_cleans_per_hold)
+            max_way_cleans_per_hold = way_cleans_per_hold;
+        for (i = 0U; i < LINES; i++)
+            if ((value & (1U << (i % L2_WAYS))) != 0U)
+                l2_clean(i);
+        break;
     case L2_REG_CACHE_SYNC:
         pending_at_last_sync = pending_stores();   /* a publish whose Cache Sync ran with stores still in the core is the bug */
         if (irq_masked == 0U)
@@ -325,6 +353,13 @@ void l2_maint_platform_l2_write(u32 offset, u32 value)
     default:
         assert(0);
     }
+}
+
+/* The model completes a way operation as soon as it is written. */
+u32 l2_maint_platform_l2_read(u32 offset)
+{
+    assert(offset == L2_REG_CACHE_CLEAN_WAY);
+    return 0U;
 }
 
 void l2_maint_platform_l2_flush(void)
@@ -381,6 +416,9 @@ static void reset_model(void)
     memset(sb_valid, 0, sizeof(sb_valid));
     dsb_calls = 0U;
     pending_at_last_sync = 0U;
+    way_cleans_per_hold = 0U;
+    max_way_cleans_per_hold = 0U;
+    l1_clean_alls = 0U;
 }
 
 /* Each 4 KiB serialized PL310 batch covers every line, then syncs once. */
@@ -515,6 +553,62 @@ static void test_present_clean_reaches_ddr(void)
     assert(max_bytes_per_hold <= L2_MAINT_CHUNK_BYTES);
     assert(l2_ops_unlocked == 0U);
     assert(irq_masked == 0U);
+}
+
+/* A written frame of at least L2_MAINT_WAY_CLEAN_MIN_BYTES reaches DDR through
+ * one L1 set/way clean and one clean per PL310 way, each in its own lock hold
+ * with a sync, and stays cached. */
+static void test_written_range_cleans_by_way(void)
+{
+    const u32 buf = BASE + 0x20U;
+    const u32 len = L2_MAINT_WAY_CLEAN_MIN_BYTES + 3U * LINE;
+    u32 a;
+    unsigned i, ways = 0U;
+
+    reset_model();
+    for (a = buf; a < buf + len; a++)
+        cpu_store(a, (uint8_t)(a * 7U));
+    l2_maint_dcache_clean_written_range((INTPTR)buf, len);
+    for (a = buf; a < buf + len; a++)
+        assert(ddr[a - BASE] == (uint8_t)(a * 7U));
+    for (i = index_of((INTPTR)buf); i <= index_of((INTPTR)((buf + len - 1U) & ~(LINE - 1U))); i++)
+        assert(l1[i].valid && !l1[i].dirty);
+    for (i = 0U; i < l2_write_count; i++) {
+        if (l2_writes[i].offset == L2_REG_CACHE_CLEAN_WAY) {
+            assert(l2_writes[i].value == 1U << ways);
+            ways++;
+        } else {
+            assert(l2_writes[i].offset == L2_REG_CACHE_SYNC);
+        }
+    }
+    assert(ways == L2_WAYS);
+    assert(l1_clean_alls == 1U);
+    assert(l2_clean_calls == 0U);
+    assert(l2_syncs == L2_WAYS);
+    assert(lock_holds == L2_WAYS);
+    assert(max_way_cleans_per_hold == 1U);
+    assert(l2_ops_unlocked == 0U);
+    assert(irq_masked == 0U);
+}
+
+/* Below the threshold the written-range clean is the clean by address. */
+static void test_written_range_small_uses_lines(void)
+{
+    const u32 buf = BASE;
+    const u32 len = L2_MAINT_WAY_CLEAN_MIN_BYTES - LINE;
+    u32 a;
+
+    reset_model();
+    for (a = buf; a < buf + len; a++)
+        cpu_store(a, (uint8_t)(a * 11U));
+    l2_maint_dcache_clean_written_range((INTPTR)buf, len);
+    for (a = buf; a < buf + len; a++)
+        assert(ddr[a - BASE] == (uint8_t)(a * 11U));
+    assert(l2_clean_calls == len / LINE);
+    assert(l1_clean_alls == 0U);
+    assert(max_way_cleans_per_hold == 0U);
+    assert(max_bytes_per_hold <= L2_MAINT_CHUNK_BYTES);
+    assert(l2_ops_unlocked == 0U);
 }
 
 /* Flush pushes every dirty byte of the range to DDR, in bounded chunks. */
@@ -878,6 +972,8 @@ int main(void)
     test_invalidate_within_one_line();
     test_l2_invalidate_keeps_neighbours();
     test_present_clean_reaches_ddr();
+    test_written_range_cleans_by_way();
+    test_written_range_small_uses_lines();
     test_flush_reaches_ddr();
     test_whole_cache_flush();
     test_loader_code_visible();

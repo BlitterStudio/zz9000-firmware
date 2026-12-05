@@ -142,9 +142,10 @@ the host's cache flushes.
 The PL310 is shared by both Cortex-A9 cores. Its r3p3 TRM “Background
 operations” rule forbids a maintenance-register write while a way operation is
 active. Firmware cache maintenance must therefore use `l2_maint_*`; the wrapper
-keeps L1 work core-local and serializes L2 work in 4 KiB chunks, while vblank's
-way flush takes priority after the current chunk. Modules request cache work
-through the cache service rather than calling the BSP.
+keeps L1 work core-local and serializes L2 work in 4 KiB chunks, or one way at
+a time for a large range the calling core has written, while vblank's way
+flush takes priority after the current chunk or way. Modules request cache
+work through the cache service rather than calling the BSP.
 
 ### MiniGL command-ring window
 

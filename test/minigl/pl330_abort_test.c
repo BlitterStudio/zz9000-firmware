@@ -89,7 +89,7 @@ void Xil_ICacheInvalidateRange(uint32_t address, uint32_t length)
     (void)length;
 }
 
-void l2_maint_dcache_clean_range(intptr_t address, uint32_t length)
+void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length)
 {
     (void)address;
     (void)length;

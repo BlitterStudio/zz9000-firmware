@@ -729,10 +729,11 @@ static void module_dcache_clean(uint32_t address, uint32_t length)
         return;
 #if !defined(MINIGL_HOST_TEST)
     /* Scanout reads DDR. Core 0's vblank way flush comes too late: the
-     * refresh in progress would show the lines still dirty in L2. Clean
-     * without invalidating so the next frame's writes still hit. */
+     * refresh in progress would show the lines still dirty in L2. Module
+     * code writes P96 spans (a MiniGL present) on the core that then asks
+     * for this clean, so the written-range clean applies. */
     if (module_p96_span(address, length)) {
-        l2_maint_dcache_clean_range((intptr_t)address, length);
+        l2_maint_dcache_clean_written_range((intptr_t)address, length);
         return;
     }
 #endif
@@ -830,7 +831,7 @@ static int module_dcache_clean_owned(uint32_t owner, uint32_t address,
         return 1;
 #if !defined(MINIGL_HOST_TEST)
     if (module_p96_span(address, length))
-        l2_maint_dcache_clean_range((intptr_t)address, length);
+        l2_maint_dcache_clean_written_range((intptr_t)address, length);
     else
 #endif
         Xil_DCacheFlushRange(address, length);

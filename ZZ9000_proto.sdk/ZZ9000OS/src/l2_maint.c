@@ -67,24 +67,30 @@ static void l2_maint_release(void)
 #define L2_MAINT_REG_CACHE_SYNC       0x0730U
 #define L2_MAINT_REG_CACHE_INVLD_PA   0x0770U
 #define L2_MAINT_REG_CACHE_CLEAN_PA   0x07B0U
+#define L2_MAINT_REG_CACHE_CLEAN_WAY  0x07BCU
 #define L2_MAINT_REG_CACHE_INV_CLN_PA 0x07F0U
 #define L2_MAINT_REG_DEBUG_CTRL       0x0F40U
 #else
 #define L2_MAINT_REG_CACHE_SYNC       XPS_L2CC_CACHE_SYNC_OFFSET
 #define L2_MAINT_REG_CACHE_INVLD_PA   XPS_L2CC_CACHE_INVLD_PA_OFFSET
 #define L2_MAINT_REG_CACHE_CLEAN_PA   XPS_L2CC_CACHE_CLEAN_PA_OFFSET
+#define L2_MAINT_REG_CACHE_CLEAN_WAY  XPS_L2CC_CACHE_CLEAN_WAY_OFFSET
 #define L2_MAINT_REG_CACHE_INV_CLN_PA XPS_L2CC_CACHE_INV_CLN_PA_OFFSET
 #define L2_MAINT_REG_DEBUG_CTRL       XPS_L2CC_DEBUG_CTRL_OFFSET
 #endif
 
+/* Zynq's PL310: 512 KiB in 8 ways of 64 KiB. */
+#define L2_MAINT_L2_WAYS 8U
 
 #ifdef L2_MAINT_HOST_TEST
 extern void l2_maint_platform_l1_flush_range(INTPTR address, u32 length);
 extern void l2_maint_platform_l1_clean_range(INTPTR address, u32 length);
+extern void l2_maint_platform_l1_clean_all(void);
 extern void l2_maint_platform_l1_flush(void);
 extern void l2_maint_platform_l1_clean_inv_line(INTPTR address);
 extern void l2_maint_platform_l1_inv_line(INTPTR address);
 extern void l2_maint_platform_l2_write(u32 offset, u32 value);
+extern u32 l2_maint_platform_l2_read(u32 offset);
 extern void l2_maint_platform_l2_flush(void);
 extern void l2_maint_platform_l1_icache_invalidate_range(INTPTR address, u32 length);
 #else
@@ -108,6 +114,19 @@ static void l2_maint_platform_l1_clean_range(INTPTR address, u32 length)
     dsb();
 }
 
+/* Clean this core's whole L1 by set/way (Cortex-A9: 32 KiB, 4 ways of 256
+ * sets of 32 bytes): 1024 operations whatever the range, where a clean by
+ * address costs one per line. Set/way operations are not broadcast. */
+static void l2_maint_platform_l1_clean_all(void)
+{
+    u32 way, set;
+
+    for (way = 0U; way < 4U; ++way)
+        for (set = 0U; set < 256U; ++set)
+            mtcp(XREG_CP15_CLEAN_DC_LINE_SW, (way << 30) | (set << 5));
+    dsb();
+}
+
 static void l2_maint_platform_l1_flush(void)
 {
     Xil_L1DCacheFlush();
@@ -126,6 +145,11 @@ static void l2_maint_platform_l1_inv_line(INTPTR address)
 static void l2_maint_platform_l2_write(u32 offset, u32 value)
 {
     Xil_Out32(XPS_L2CC_BASEADDR + offset, value);
+}
+
+static u32 l2_maint_platform_l2_read(u32 offset)
+{
+    return Xil_In32(XPS_L2CC_BASEADDR + offset);
 }
 
 
@@ -222,6 +246,34 @@ void l2_maint_dcache_clean_range(INTPTR address, u32 length)
     /* L1 is private to the executing core; it must not extend the PL310 lock. */
     l2_maint_platform_l1_clean_range(address, length);
     l2_maint_clean_lines(address, length);
+}
+
+/* A clean by way is a background operation: hold the lock until the PL310
+ * reports it done, so no other maintenance write can overlap it. One way per
+ * hold bounds a waiting core 0 to one 64 KiB way. Clean only (no
+ * invalidate), so erratum 727915 does not apply. */
+static void l2_maint_clean_ways(void)
+{
+    u32 way;
+
+    for (way = 0U; way < L2_MAINT_L2_WAYS; ++way) {
+        l2_maint_acquire();
+        l2_maint_platform_l2_write(L2_MAINT_REG_CACHE_CLEAN_WAY, 1U << way);
+        while ((l2_maint_platform_l2_read(L2_MAINT_REG_CACHE_CLEAN_WAY) & (1U << way)) != 0U)
+            ;
+        l2_maint_platform_l2_sync();
+        l2_maint_release();
+    }
+}
+
+void l2_maint_dcache_clean_written_range(INTPTR address, u32 length)
+{
+    if (length < L2_MAINT_WAY_CLEAN_MIN_BYTES) {
+        l2_maint_dcache_clean_range(address, length);
+        return;
+    }
+    l2_maint_platform_l1_clean_all();
+    l2_maint_clean_ways();
 }
 
 void l2_maint_dcache_clean_outer_nc_range(INTPTR address, u32 length)
