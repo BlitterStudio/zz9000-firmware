@@ -4553,6 +4553,50 @@ int main(void)
     assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
     assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
     assert(minigl_rix_backend_drain(&backend));
+    /* GL's scissor box is bottom-up, as the triangle descriptors are: a box
+     * at the bottom of the target must stay at the bottom, or a draw inside
+     * it is clipped away. A scissored clear stays on RasterIX and scans only
+     * the box. */
+    state = state16();
+    state.enabled_flags |= ZZ9K_MGL_STATE_SCISSOR_TEST;
+    state.scissor_x = 2;
+    state.scissor_y = 3;
+    state.scissor_w = 9U;
+    state.scissor_h = 11U;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(backend.ops[0].scissor.start_x == 2U);
+    assert(backend.ops[0].scissor.start_y == 3U);
+    assert(backend.ops[0].scissor.end_x == 11U);
+    assert(backend.ops[0].scissor.end_y == 14U);
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, 0x03000000U, 0x03100000U,
+                                   GL_COLOR_BUFFER_BIT, 0U, 0U));
+    assert(backend.ops[backend.op_count - 1U].type == MINIGL_RIX_OP_CLEAR);
+    assert(minigl_rix_backend_submit(&backend));
+    {
+        const uint32_t *stream =
+            (const uint32_t *)(const void *)model.command[backend.current_buffer];
+        size_t at, count = backend.submitted_command_words[backend.current_buffer];
+        int scissor_seen = 0, memset_seen = 0;
+
+        for (at = 0U; at + 5U < count; ++at) {
+            if (stream[at] == (RIX_OP_RENDER_CONFIG | RIX_REG_FEATURE_ENABLE) &&
+                stream[at + 1U] == RIX_FEATURE_SCISSOR) {
+                assert(stream[at + 2U] == (RIX_OP_RENDER_CONFIG | RIX_REG_SCISSOR_START));
+                assert(stream[at + 3U] == (3U << 16 | 2U));
+                assert(stream[at + 4U] == (RIX_OP_RENDER_CONFIG | RIX_REG_SCISSOR_END));
+                assert(stream[at + 5U] == (14U << 16 | 11U));
+                scissor_seen = 1;
+            }
+            if ((stream[at] & 0xf0000000U) == RIX_OP_FRAMEBUFFER &&
+                (stream[at] & RIX_FRAMEBUFFER_MEMSET) != 0U)
+                memset_seen = scissor_seen;
+        }
+        assert(memset_seen);
+    }
+    assert(minigl_rix_backend_drain(&backend));
     state = state16();
     minigl_rix_backend_set_state(&backend, &state);
     {

@@ -3359,10 +3359,11 @@ static size_t backend_batched_state_words(const MiniGLRixBackend *backend,
            2U * backend_capability_words(backend);
 }
 
-/* The MEMSET walker takes GL's bottom-up rectangle, unlike the descriptor
- * bounding boxes used for drawn primitives. Avoid issuing empty rectangles. */
-static int backend_clear_scissor(const ZZ9KMiniGLPacketSetState *state,
-                                  uint16_t width, uint16_t height, RixScissor *rect)
+/* GL's scissor box as a RasterIX rectangle: bottom-up like the MEMSET
+ * walker and the triangle descriptors (rix_setup_* reflect the vertices to
+ * GL's y axis), clipped to the target. 0 when nothing is left. */
+static int backend_scissor_rect(const ZZ9KMiniGLPacketSetState *state,
+                                uint16_t width, uint16_t height, RixScissor *rect)
 {
     int32_t x0 = state->scissor_x;
     int32_t y0 = state->scissor_y;
@@ -3426,6 +3427,10 @@ static int backend_emit_frame_head(const MiniGLRixBackend *backend, RixCmdWriter
             rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR, backend->stencil_address));
 }
 
+/* A clear writes 37 words plus the capability registers; a scissored one
+ * adds FEATURE_ENABLE and the two scissor registers. */
+#define BACKEND_CLEAR_SCISSOR_WORDS 6U
+
 static int backend_emit_clear(MiniGLRixBackend *backend, RixCmdWriter *writer,
                               const MiniGLRixRecordedOp *op)
 {
@@ -3435,6 +3440,14 @@ static int backend_emit_clear(MiniGLRixBackend *backend, RixCmdWriter *writer,
     if (backend->stencil_address != 0U)
         return backend_emit_native_clear(writer, op, pixels);
     if (!backend_emit_state(backend, writer, op, 0U, 1))
+        return 0;
+    /* The clear scans the scissor rectangle. Only the clear switches the
+     * scissor feature on: every draw op emits its own FEATURE_ENABLE, and a
+     * draw never inherits state from a clear. */
+    if (op->scissor.enabled &&
+        (!rix_cmd_feature_enable(writer, RIX_FEATURE_SCISSOR) ||
+         !rix_cmd_scissor(writer, op->scissor.start_x, op->scissor.start_y,
+                          op->scissor.end_x, op->scissor.end_y)))
         return 0;
     if (op->mask & GL_COLOR_BUFFER_BIT)
         clear_flags |= RIX_FRAMEBUFFER_COLOR;
@@ -3679,25 +3692,10 @@ static void backend_record_triangle_constants(const MiniGLRixBackend *backend,
     op->scissor.end_x = backend->width;
     op->scissor.end_y = backend->height;
     op->scissor.enabled = 1U;
-    if ((state->enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U) {
-        int32_t x0 = state->scissor_x;
-        int32_t y0 = (int32_t)backend->height - state->scissor_y -
-                     (int32_t)state->scissor_h;
-        int32_t x1 = x0 + (int32_t)state->scissor_w;
-        int32_t y1 = y0 + (int32_t)state->scissor_h;
-
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > (int32_t)backend->width) x1 = (int32_t)backend->width;
-        if (y1 > (int32_t)backend->height) y1 = (int32_t)backend->height;
-        if (x1 <= x0 || y1 <= y0) {
-            op->scissor_empty = 1U;
-            return;
-        }
-        op->scissor.start_x = (uint16_t)x0;
-        op->scissor.start_y = (uint16_t)y0;
-        op->scissor.end_x = (uint16_t)x1;
-        op->scissor.end_y = (uint16_t)y1;
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U &&
+        !backend_scissor_rect(state, backend->width, backend->height, &op->scissor)) {
+        op->scissor_empty = 1U;
+        return;
     }
     if (state->depth_near != 0U || state->depth_far != 0x00ffffffU) {
         op->depth_remap = 1U;
@@ -4642,7 +4640,8 @@ static void backend_recalculate_command_words(MiniGLRixBackend *backend)
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
             backend->command_words_estimate += backend->stencil_address != 0U ?
-                RIX_NATIVE_CLEAR_WORDS : 37U + backend_capability_words(backend);
+                RIX_NATIVE_CLEAR_WORDS : 37U + backend_capability_words(backend) +
+                (op->scissor.enabled ? BACKEND_CLEAR_SCISSOR_WORDS : 0U);
         } else {
             if (!op->two_pass) {
                 if (!op->inherits_state)
@@ -4753,15 +4752,23 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
             mask &= ~GL_STENCIL_BUFFER_BIT;
         scissored = (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U;
         if (mask == 0U || (scissored &&
-            !backend_clear_scissor(&backend->state, width, height, &scissor)))
+            !backend_scissor_rect(&backend->state, width, height, &scissor)))
             return 1;
         words = RIX_NATIVE_CLEAR_WORDS;
     } else if (!backend_maps_state(&backend->state, &fragment, &environment, &features) ||
                (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ||
                (mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) != 0U ||
-               mask == 0U || (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U ||
-               ((mask & GL_COLOR_BUFFER_BIT) != 0U && (backend->state.color_mask & 0xfU) != 0xfU))
+               mask == 0U ||
+               ((mask & GL_COLOR_BUFFER_BIT) != 0U && (backend->state.color_mask & 0xfU) != 0xfU)) {
         return 0;
+    } else {
+        scissored = (backend->state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) != 0U;
+        if (scissored) {
+            if (!backend_scissor_rect(&backend->state, width, height, &scissor))
+                return 1;
+            words += BACKEND_CLEAR_SCISSOR_WORDS;
+        }
+    }
     if (backend->frame_active &&
         backend_target_changed(backend, width, height, color_address, depth_address) &&
         !backend_flush(backend, 0))
