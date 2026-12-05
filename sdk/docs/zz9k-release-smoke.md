@@ -227,7 +227,7 @@ default shared heap are Zorro III diagnostics.
     An `.m2ts` file with 192-byte packets plays the same.
 
 11. Check ZZPlay network playback. This needs a running TCP/IP stack;
-    the `https://` part also needs AmiSSL 5. Use an MP3 station that the
+    the `https://` part also needs AmiSSL 6.1 or later. Use an MP3 station that the
     test network reaches.
 
     ```text

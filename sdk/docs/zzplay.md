@@ -172,9 +172,10 @@ addresses, including Shoutcast and Icecast radio stations. It needs a running
 TCP/IP stack that provides `bsdsocket.library` version 4, such as Roadshow,
 AmiTCP or MiamiDX.
 
-`https://` also needs AmiSSL 5. ZZPlay accepts TLS 1.2 or later and checks
-the server's certificate and name against AmiSSL's certificate store. Without
-AmiSSL, `https://` items fail with a message and `http://` keeps working.
+`https://` also needs AmiSSL 6.1 or later; AmiSSL 5 is not enough. ZZPlay
+accepts TLS 1.2 or later and checks the server's certificate and name against
+AmiSSL's certificate store. Without AmiSSL 6, `https://` items fail with a
+message and `http://` keeps working.
 ZZPlay never follows a redirect from `https://` to `http://`.
 
 ### Adding an address
