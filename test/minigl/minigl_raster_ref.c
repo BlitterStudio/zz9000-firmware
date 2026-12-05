@@ -325,9 +325,8 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
     uint32_t count;
 
     if (!buffers || !buffers->color || !buffers->depth || !buffers->vertices ||
-        !buffers->texture_staging || !buffers->texture_pool || !buffers->width ||
-        !buffers->height || buffers->width > ZZ9K_MINIGL_MAX_WIDTH ||
-        buffers->height > ZZ9K_MINIGL_MAX_HEIGHT) {
+        !buffers->texture_staging || !buffers->texture_pool ||
+        !minigl_target_size_valid(buffers->width, buffers->height)) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
@@ -369,9 +368,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
 {
     MiniGLRasterBuffers buffers;
 
-    if (!width || !height || width > ZZ9K_MINIGL_MAX_WIDTH ||
-        height > ZZ9K_MINIGL_MAX_HEIGHT || width > UINT16_MAX || height > UINT16_MAX ||
-        !ready()) {
+    if (!minigl_target_size_valid(width, height) || !ready()) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }

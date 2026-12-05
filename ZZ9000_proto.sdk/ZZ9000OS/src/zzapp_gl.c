@@ -1653,9 +1653,7 @@ int zzapp_gl_bind(uint32_t surface_id, uint32_t flags,
         return AAR_E_BUSY;
     if (zzapp_display_bound(&w, &h, &pitch, &format, &front, &back) != AAR_OK)
         return AAR_E_INVAL;
-    if (!w || !h || w > MW_MAX_DIMENSION || h > MW_MAX_DIMENSION || !pitch)
-        return AAR_E_INVAL;
-    if (stencil && !minigl_raster_stencil_geometry_valid(w, h))
+    if (!minigl_target_size_valid(w, h) || !pitch)
         return AAR_E_INVAL;
     if (format != AAR_FMT_RGB565 && format != AAR_FMT_BGRA8888)
         return AAR_E_INVAL;

@@ -749,7 +749,14 @@ The reverse of `MW_BLIT`: captures the current background of a window into the M
 
 ### 6.1 Context Creation (`BRIDGE_CREATE`)
 `bridge_call(BRIDGE_TRAP, BRIDGE_CREATE, width, height)`:
-1. Core 1 validates dimensions ($1 \le W, H \le 4096$, `MW_MAX_DIMENSION`).
+1. Core 1 checks the size against what RasterIX can draw into: width and
+   height from 1 to 2047 and at most 1048575 (`0xfffff`) pixels, from the
+   11-bit resolution registers and the 20-bit framebuffer index
+   (`minigl_target_size_valid()` in `minigl_renderer.h`). 1280x720 and
+   1280x800 fit; 1024x1024, 1280x1024 and 1920x1080 do not. A refused size
+   returns `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
+   `[MGL9] context WxH refused`, and `mglCreateContext()` returns NULL for
+   screen and window contexts alike.
 2. Allocates one of eight wire-context entries.
 3. Generates a 32-bit handle combining generation and entry index:
    $$\text{handle} = (\text{g\_generation} \ll 16) \mid (\text{entry\_index} + 1)$$

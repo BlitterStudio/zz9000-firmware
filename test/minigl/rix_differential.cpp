@@ -111,10 +111,12 @@ static unsigned int comparison_case;
  *    defines.  Unscissored triangles that start at a negative coordinate wrap
  *    the origin and are counted as wrapped.  The shipped renderer scissors to
  *    the render target (minigl_rix_backend.c, op->scissor), clips to the
- *    frustum, and caps the target at 1024x768 (minigl_raster.c:1025), so its
- *    descriptors never wrap; the scissored random set therefore must contain
- *    no wrapped descriptor, which main() asserts.  For ordinary descriptors
- *    the two planes must agree within the bound, which is asserted.
+ *    frustum, and caps the target at 0xfffff pixels (minigl_target_size_valid
+ *    in minigl_renderer.h).  A triangle inside the target covers less than
+ *    2^19 square pixels, so its edge functions in 1/32 pixel units stay below
+ *    2^30 and its descriptors never wrap; the scissored random set therefore
+ *    must contain no wrapped descriptor, which main() asserts.  For ordinary
+ *    descriptors the two planes must agree within the bound, which is asserted.
  *  - The explicit oversized triangle is a separate case
  *    (compare_oversized_triangle): its integer words are compared exactly,
  *    its planes are not compared at all, and it is asserted to be wrapped.
@@ -527,6 +529,21 @@ static void test_triangles(void)
     compare_oversized_triangle(make_vertex(-2000.0f, -2000.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
                                make_vertex(3000.0f, 0.0f, 1.0f, 1.0f, 0xffffffffU, 1.0f, 0.0f, 1.0f),
                                make_vertex(0.0f, 3000.0f, 0.5f, 1.0f, 0xffffffffU, 0.0f, 1.0f, 1.0f));
+    /* Triangles that cover the largest admitted targets do not wrap. */
+    {
+        const RixScissor hd { 0U, 0U, 1280U, 720U, 1U };
+        const RixScissor wide { 0U, 0U, 2047U, 512U, 1U };
+
+        assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                 make_vertex(1280.0f, 0.0f, 1.0f, 1.0f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
+                                 make_vertex(1280.0f, 720.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f), &hd));
+        assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                 make_vertex(1280.0f, 720.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f),
+                                 make_vertex(0.0f, 720.0f, 1.0f, 1.0f, 0x00ff00ffU, 0.0f, 1.0f, 1.0f), &hd));
+        assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                 make_vertex(2047.0f, 0.0f, 1.0f, 1.0f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
+                                 make_vertex(2047.0f, 512.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f), &wide));
+    }
     compare_triangle_all_scissors(make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
                                   make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
                                   make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f));

@@ -185,8 +185,7 @@ uint32_t minigl_raster_draws_software(void);
 uint32_t minigl_raster_first_fallback_reason(void);
 void minigl_raster_reset_frame_counters(void);
 int minigl_raster_hardware_available(void);
-/* Native app stencil attachment requirements; depth is a bind-time choice. */
-int minigl_raster_stencil_geometry_valid(uint32_t width, uint32_t height);
+/* Native app stencil attachment requirement; depth is a bind-time choice. */
 int minigl_raster_stencil_supported(void);
 int minigl_raster_take_required_hardware_error(void);
 /* Snapshot the RasterIX CSR state without changing command ownership. */

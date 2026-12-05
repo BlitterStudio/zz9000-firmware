@@ -23,8 +23,6 @@
 #define MAX_TEXTURES ZZ9K_MINIGL_MAX_TEXTURES
 #define VERTEX_CACHE_SIZE 128U
 #define MATRIX_STACK_DEPTH 32U
-#define RASTER_MAX_WIDTH 1024U
-#define RASTER_MAX_HEIGHT 768U
 #define RAST_SUBPIX_SHIFT 8
 #define RAST_SUBPIX_ONE   (1 << RAST_SUBPIX_SHIFT)
 #define RAST_SUBPIX_HALF  (RAST_SUBPIX_ONE / 2)
@@ -1116,16 +1114,14 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
     uint32_t count;
 
     if (!buffers || !buffers->color || !buffers->depth || !buffers->vertices ||
-        !buffers->texture_staging || !buffers->texture_pool || !buffers->width ||
-        !buffers->height || buffers->width > RASTER_MAX_WIDTH ||
-        buffers->height > RASTER_MAX_HEIGHT) {
+        !buffers->texture_staging || !buffers->texture_pool ||
+        !minigl_target_size_valid(buffers->width, buffers->height)) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
     count = (uint32_t)buffers->width * buffers->height;
     if (buffers->stencil_address != 0U &&
         (!minigl_raster_stencil_supported() ||
-         !minigl_raster_stencil_geometry_valid(buffers->width, buffers->height) ||
          (buffers->stencil_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U ||
          count > buffers->stencil_bytes ||
          count - 1U > UINT32_MAX - buffers->stencil_address))
@@ -1200,13 +1196,6 @@ int minigl_raster_take_required_hardware_error(void)
     return rejected;
 }
 
-int minigl_raster_stencil_geometry_valid(uint32_t width, uint32_t height)
-{
-    return width != 0U && height != 0U &&
-           width <= RASTER_MAX_WIDTH && height <= RASTER_MAX_HEIGHT &&
-           width <= 0x7ffU && height <= 0x7ffU && width * height <= 0xfffffU;
-}
-
 int minigl_raster_stencil_supported(void)
 {
     return g_rix.available && !g_rix.error && g_rix.driver.stencil_bits == RIX_STENCIL_BITS;
@@ -1216,9 +1205,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
 {
     MiniGLRasterBuffers buffers;
 
-    if (!width || !height || width > ZZ9K_MINIGL_MAX_WIDTH ||
-        height > ZZ9K_MINIGL_MAX_HEIGHT || width > UINT16_MAX || height > UINT16_MAX ||
-        !ready()) {
+    if (!minigl_target_size_valid(width, height) || !ready()) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
