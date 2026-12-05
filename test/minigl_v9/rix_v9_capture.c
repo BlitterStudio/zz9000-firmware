@@ -598,6 +598,21 @@ static void put_state_u32_float(uint8_t **cursor, uint32_t key,
     *cursor = q + 24;
 }
 
+static void put_state_words(uint8_t **cursor, uint32_t key, const uint32_t *words,
+                            unsigned count)
+{
+    uint8_t *q = *cursor;
+    unsigned index;
+
+    mw_put_be32(q, MW_STATE);
+    mw_put_be32(q + 4, 8U + count * 4U);
+    mw_put_be32(q + 8, key);
+    mw_put_be32(q + 12, count);
+    for (index = 0U; index < count; ++index)
+        mw_put_be32(q + 16U + index * 4U, words[index]);
+    *cursor = q + 16U + count * 4U;
+}
+
 static void put_texture_stage(uint8_t **cursor, uint32_t unit, uint32_t name,
                               uint32_t enabled, uint32_t environment)
 {
@@ -1897,18 +1912,22 @@ static void submit_glquake_world(mw_ctx *c)
 static void submit_glquake_alias(mw_ctx *c)
 {
     static uint8_t packet[4096];
-    uint8_t *q = packet_init(packet, 9U);
+    uint8_t *q = packet_init(packet, 11U);
     uint32_t payload_bytes = 8U + 12U * 76U;
 
     put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
     put_texture_stage(&q, 0U, GLQUAKE_ALIAS_TEXTURE, 1U, 0x2100U);
-    /* Polygon offset has no exact RasterIX equivalent; this draw remains CPU. */
+    /* Polygon offset draws on RasterIX. Fog does not: fog with density 0
+     * changes no colour and hands this draw and the rest of the frame to
+     * the CPU. */
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
     put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
     put_state_u32(&q, MW_BLEND, 0U);
     put_state_float2(&q, MW_POLYGON_OFFSET, 1.0f, 1.0f);
     put_state_u32(&q, MW_OFFSET_FILL, 1U);
+    put_state_words(&q, MW_FOG_PARAMS, (const uint32_t[]){ 0U, 0U, 0x3f800000U }, 3U);
+    put_state_u32(&q, MW_FOG, 1U);
 
     mw_put_be32(q, MW_DRAW_OBJECT);
     mw_put_be32(q + 4, payload_bytes);
@@ -1938,9 +1957,10 @@ static void submit_glquake_alias(mw_ctx *c)
 static void submit_glquake_particles(mw_ctx *c)
 {
     static uint8_t packet[2048];
-    uint8_t *q = packet_init(packet, 7U);
+    uint8_t *q = packet_init(packet, 8U);
     uint32_t payload_bytes = 8U + 9U * 76U;
 
+    put_state_u32(&q, MW_FOG, 0U);
     put_state_u32(&q, MW_OFFSET_FILL, 0U);
     put_state_float2(&q, MW_POLYGON_OFFSET, 0.0f, 0.0f);
     put_texture_stage(&q, 0U, 0U, 0U, 0x1e01U);
@@ -2033,21 +2053,6 @@ static uint32_t float_bits(float value)
 
     memcpy(&bits, &value, sizeof(bits));
     return bits;
-}
-
-static void put_state_words(uint8_t **cursor, uint32_t key, const uint32_t *words,
-                            unsigned count)
-{
-    uint8_t *q = *cursor;
-    unsigned index;
-
-    mw_put_be32(q, MW_STATE);
-    mw_put_be32(q + 4, 8U + count * 4U);
-    mw_put_be32(q + 8, key);
-    mw_put_be32(q + 12, count);
-    for (index = 0U; index < count; ++index)
-        mw_put_be32(q + 16U + index * 4U, words[index]);
-    *cursor = q + 16U + count * 4U;
 }
 
 /* Five commands: one white directional light, a material with a strong
@@ -2818,12 +2823,11 @@ static void compose_glquake(const char *directory)
     assert(model.submitted_count == 1U && model.replayed == 1U);
     assert(minigl_raster_draws_hardware() == 1U);
     assert(minigl_raster_draws_software() == 3U);
-    assert(minigl_raster_first_fallback_reason() ==
-           ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
+    assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
     assert(snprintf(path, sizeof(path), "%s/composite.ppm", directory) > 0);
     write_ppm(path);
     printf("composed scene=glquake_like hardware=1 software=3 first_fallback=%s\n",
-           minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_POLYGON_OFFSET));
+           minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_FOG));
     mw_host_destroy(c);
     minigl_raster_set_rix_platform(NULL);
     capture_model_destroy(&model);
@@ -2865,13 +2869,12 @@ static void capture_scene(const char *directory, const char *name)
     assert(snprintf(path, sizeof(path), "%s/ddr.hex", directory) > 0);
     write_ddr(path, &model);
     if (strcmp(name, "glquake_like") == 0) {
-        /* One accelerated world draw, then polygon offset forces the alias
-         * model and everything after it onto the CPU for the frame. */
+        /* One accelerated world draw, then fog hands the alias model and
+         * everything after it to the CPU for the frame. */
         assert(model.submitted_count == 1U);
         assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 3U);
-        assert(minigl_raster_first_fallback_reason() ==
-               ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
+        assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
     }
     if (scene_reports_wrap(name)) {
         /* Every quad is a RasterIX draw in one submission, and the stream

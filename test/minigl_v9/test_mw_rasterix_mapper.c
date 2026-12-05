@@ -542,16 +542,18 @@ static void test_state_mapper_fallback_rules(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
 
-    /* 1e. Polygon offset */
+    /* 1e. Polygon offset: filled triangles take the bias on RasterIX, and
+     * offset values without the enable change nothing. */
     state.enabled_flags |= ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
-    minigl_rix_backend_set_state(&backend, &state);
-    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
-    state.enabled_flags &= ~ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
-
     state.polygon_offset_factor = 1.0f;
+    state.polygon_offset_units = 1.0f;
     minigl_rix_backend_set_state(&backend, &state);
-    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     state.polygon_offset_factor = 0.0f;
+    state.polygon_offset_units = 0.0f;
 
     /* 1f. Polygon mode */
     state.polygon_mode = 0x1b01U; /* GL_LINE */
@@ -638,7 +640,7 @@ static void test_state_mapper_fallback_rules(void)
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, 0U, ZZ9K_MGL_FALLBACK_FOG },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL,
-              0U, ZZ9K_MGL_FALLBACK_POLYGON_OFFSET },
+              0U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_UNITS, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_TEXGEN, 0U, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
@@ -5207,23 +5209,21 @@ static void test_rasterix_secondary_point(void)
  * reason it records. */
 static void test_rasterix_secondary_cpu_cases(void)
 {
-    enum { BLEND, ALPHA_TEST, TWO_UNITS, THIRD_UNIT, FOG, POLYGON_OFFSET, COMBINE_UNUSABLE, CASES };
+    enum { BLEND, ALPHA_TEST, TWO_UNITS, THIRD_UNIT, FOG, COMBINE_UNUSABLE, CASES };
     static const char *const names[CASES] = {
         "blend", "alpha test", "two texture units", "third texture unit", "fog",
-        "polygon offset", "combine without a mapping"
+        "combine without a mapping"
     };
     static const uint32_t reasons[CASES] = {
         ZZ9K_MGL_FALLBACK_GL13_TEXTURE, ZZ9K_MGL_FALLBACK_GL13_TEXTURE,
         ZZ9K_MGL_FALLBACK_GL13_TEXTURE, ZZ9K_MGL_FALLBACK_GL13_TEXTURE,
-        ZZ9K_MGL_FALLBACK_FOG, ZZ9K_MGL_FALLBACK_POLYGON_OFFSET,
-        ZZ9K_MGL_FALLBACK_GL13_TEXTURE
+        ZZ9K_MGL_FALLBACK_FOG, ZZ9K_MGL_FALLBACK_GL13_TEXTURE
     };
     unsigned index;
 
     for (index = 0U; index < CASES; ++index) {
         mw_ctx *c = wrap_open(0U);
         struct sec_result r;
-        uint32_t w[2];
 
         wrap_upload(c, 1, 0x1908, 255U, 0);
         wrap_upload(c, 2, 0x1908, 255U, 0);
@@ -5247,12 +5247,6 @@ static void test_rasterix_secondary_cpu_cases(void)
             break;
         case FOG:
             wrap_state(c, MW_FOG, 1U);
-            break;
-        case POLYGON_OFFSET:
-            w[0] = sec_bits(1.0f);
-            w[1] = sec_bits(1.0f);
-            sec_state(c, MW_POLYGON_OFFSET, w, 2U);
-            wrap_state(c, MW_OFFSET_FILL, 1U);
             break;
         default:
             /* A combiner that reads another unit has no RasterIX mapping. */
