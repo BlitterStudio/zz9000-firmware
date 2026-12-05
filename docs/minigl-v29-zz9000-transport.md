@@ -727,7 +727,7 @@ When the target window resides on a Picasso96 screen displayed by the ZZ9000:
    - ARM Core 1 copies pixels directly into VRAM, strictly bounded by the supplied ClipRects.
    - **Zero Zorro Bus Turnaround**: No pixel data crosses the Zorro bus during presentation!
 4. **Cache Clean**:
-   Core 1 executes `Xil_DCacheFlushRange()` on the written VRAM spans so the FPGA video scanout displays the new frame immediately.
+   Core 1 cleans the written VRAM rows through L1 and L2 (`l2_maint_dcache_clean_range()`) before the operation retires, so the FPGA video scanout reads the new frame from DDR. Core 0's vblank L2 way flush is too late for that: the refresh in progress would show the lines still dirty in L2 as stripes of the previous frame.
 5. **Return**: Op 6 returns `0` (`SUCCESS`).
 
 #### Fallback Path (Window Not in Card Memory):
