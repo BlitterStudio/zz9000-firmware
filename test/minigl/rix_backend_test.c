@@ -1394,8 +1394,9 @@ static float offset_triangle_depth(uint32_t offset_flags, float factor, float un
 /* glPolygonOffset draws on RasterIX: a filled triangle's depth moves by
  * factor * max(|dz/dx|, |dz/dy|) + units / 65535, and offset values without
  * GL_POLYGON_OFFSET_FILL, or with only the line and point enables, move
- * nothing.  A point's square keeps its depth, and a triangle the bias would
- * push partly outside [0, 1] goes to the CPU, which clamps per fragment. */
+ * nothing.  A point's square keeps its depth.  A plane the bias pushes past
+ * 1 keeps its slope (RasterIX saturates per fragment); one far outside goes
+ * to the CPU. */
 static void test_polygon_offset_biases_fill_depth(void)
 {
     const float flat = offset_triangle_depth(0U, 0.0f, 0.0f, 0.5f);
@@ -1415,8 +1416,17 @@ static void test_polygon_offset_biases_fill_depth(void)
                  (sloped - 0.02f)) < 1e-5f);
     assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f, 1, &depth));
     assert(depth == flat);
-    /* 0.995 + 0.01 leaves [0, 1] at the third vertex only. */
-    assert(!offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.995f, 0, &depth));
+    /* 0.995 + 0.01 leaves [0, 1] at the third vertex only: the plane is
+     * moved, not tilted. */
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.995f, 0,
+                               &depth));
+        assert(fabsf(depth - (edge + 0.01f)) < 1e-5f);
+    }
+    /* A bias of 0.6 takes that vertex to 1.595. */
+    assert(!offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 39321.0f, 0.995f, 0, &depth));
 }
 
 static void test_fallback_reasons_and_logging(void)

@@ -4150,18 +4150,19 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
  * vertices moves every fragment by it.  The offset applies to filled
  * polygons only: RasterIX draws no lines, polygon modes other than fill stay
  * on the CPU, and the squares of points primitives (point_triangles) keep
- * their depth.  GL clamps the biased depth per fragment; clamping vertices
- * would tilt the plane, so a triangle with a biased vertex outside [0, 1]
- * returns 0 for the CPU.  Once part of the draw is submitted it cannot go
- * to the CPU (that part would be drawn twice), and such a triangle keeps
- * clamped vertices, or its depth for a bias that is not finite. */
+ * their depth.  GL clamps the biased depth per fragment, and so does
+ * RasterIX: its perspective-correction stage saturates the interpolated
+ * S1.30 depth to [0, 1] before the depth test.  The vertices therefore keep
+ * the unclamped plane.  S1.30 holds (-2, 2); a bias that takes a vertex
+ * outside [-0.5, 1.5] -- an extreme slope -- returns 0 for the CPU, unless part
+ * of the draw is already submitted (the CPU would draw that part twice),
+ * where that triangle keeps its depth.  So does a bias that is not finite. */
 static int backend_polygon_offset(const MiniGLRixBackend *backend,
                                   const ZZ9KMiniGLPacketSetState *state, RixVertex *v)
 {
     float bias = state->polygon_offset_units * (1.0f / 65535.0f);
     float area;
     float z[3];
-    int outside = 0;
     unsigned index;
 
     if (backend->point_triangles ||
@@ -4176,16 +4177,13 @@ static int backend_polygon_offset(const MiniGLRixBackend *backend,
                       (v[2].x - v[0].x) * (v[1].z - v[0].z)) / area;
         bias += state->polygon_offset_factor * fmaxf(fabsf(dzdx), fabsf(dzdy));
     }
-    if (!isfinite(bias))
-        return backend->draw_submitted;
     for (index = 0U; index < 3U; ++index) {
         z[index] = v[index].z + bias;
-        outside |= !(z[index] >= 0.0f && z[index] <= 1.0f);
+        if (!(z[index] >= -0.5f && z[index] <= 1.5f))
+            return backend->draw_submitted;
     }
-    if (outside && !backend->draw_submitted)
-        return 0;
     for (index = 0U; index < 3U; ++index)
-        v[index].z = fminf(fmaxf(z[index], 0.0f), 1.0f);
+        v[index].z = z[index];
     return 1;
 }
 
