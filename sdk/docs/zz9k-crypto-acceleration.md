@@ -93,15 +93,26 @@ by an ARM app, the request is not the last in its mailbox batch, or the task
 queue is full. A caller that sees `BUSY` retries later or computes the result
 itself. The run time depends only on `mod_length` and `exp_length`, not on the
 values, because the firmware uses the BearSSL constant-time `br_i31_modpow_opt`
-routine. A 3072-bit modulus with a 1024-bit exponent is expected to take about
-one second, so `zz9k_crypto_modpow()` waits up to
+routine. A 4096-bit modulus with a 4096-bit exponent can take a few
+seconds, so `zz9k_crypto_modpow()` waits up to
 `ZZ9K_CRYPTO_MODPOW_TIMEOUT_TICKS` (30 seconds) for the reply.
 
 `zz9k-cryptobench` checks the operation against Python `pow()` results for the
 3072-bit SRP group of RFC 5054 with 256, 512, and 1024-bit exponents, then
 times it. It runs at most 8 iterations per exponent size and exits with a
-non-zero status on a wrong result or a failed call. Card timings are not
-measured yet.
+non-zero status on a wrong result or a failed call. On a Zorro III card in an
+A4000 with a 68060 (firmware `ab165fd6`, `zz9k.library` 2.45), each call took,
+including the round trip:
+
+| 3072-bit modulus, exponent | ms per call |
+|---|---:|
+| 256 bits | 88 |
+| 512 bits | 166 |
+| 1024 bits | 322 |
+
+For comparison, BoingCast's 68060 assembler needs about 10.9 s for the two
+exponentiations of its SRP proof (512-bit and 1025-bit exponents), which take
+about 0.5 s together on the card.
 
 ## Performance results
 
