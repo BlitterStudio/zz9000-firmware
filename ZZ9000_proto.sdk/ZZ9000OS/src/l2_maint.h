@@ -8,8 +8,10 @@
  * Zynq's PL310 r3p2 TRM, "Background operations" (3.3.11): no maintenance
  * register may be written while a way operation is in progress.  All firmware
  * L2 maintenance therefore goes through these functions.  Core 1 holds the
- * lock for at most L2_MAINT_CHUNK_BYTES; a waiting core 0 takes priority at
- * the next chunk, so vblank can wait for no more than one 4 KiB chunk.
+ * lock for at most L2_MAINT_CHUNK_BYTES of line operations or one way
+ * operation; a waiting core 0 takes priority at the next chunk or way, so
+ * vblank waits for no more than one 4 KiB chunk or one 64 KiB way (about
+ * 35 us on the A4000 card).
  *
  * The firmware link wraps the BSP entry points (-Wl,--wrap, see the
  * Makefile) so every caller lands here: firmware objects and the BSP's own
@@ -21,6 +23,17 @@
 
 /* Clean a scanout range to DDR while retaining its L1 and L2 cache lines. */
 void l2_maint_dcache_clean_range(intptr_t address, uint32_t length);
+/*
+ * The same for a range the calling core has just written, such as a frame it
+ * copied into the visible screen. From L2_MAINT_WAY_CLEAN_MIN_BYTES on, the
+ * cost stops growing with the range: this core's whole L1 is cleaned by
+ * set/way and the PL310 by way, one way per lock hold. On the A4000 card a
+ * 600 KiB frame took 0.28 ms this way and 1.6 ms by address. Set/way
+ * operations are not broadcast, so this is only for lines the calling core
+ * wrote: a line another core dirtied afterwards can stay in that core's L1.
+ */
+#define L2_MAINT_WAY_CLEAN_MIN_BYTES (128U * 1024U)
+void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length);
 /*
  * Publish CPU stores in a range mapped outer non-cacheable (the MiniGL command
  * ring window) to DDR for a device that only reads it: clean the L1 lines by

@@ -141,9 +141,9 @@ static void graphics_cache_clean(void *context, uintptr_t address, size_t bytes)
     (void)context;
     /* Scanout reads DDR, and core 0's vblank way flush is too late for the
      * refresh in progress: clean P96 spans through L1 and L2 now, keeping
-     * the lines for the next frame's writes. */
+     * the lines for the next frame's writes. Core 1 wrote them. */
     if (graphics_p96_span(address, bytes))
-        l2_maint_dcache_clean_range((intptr_t)address, (uint32_t)bytes);
+        l2_maint_dcache_clean_written_range((intptr_t)address, (uint32_t)bytes);
     else
         Xil_DCacheFlushRange((INTPTR)address, (u32)bytes);
 }

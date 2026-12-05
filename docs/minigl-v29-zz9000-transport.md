@@ -727,7 +727,7 @@ When the target window resides on a Picasso96 screen displayed by the ZZ9000:
    - ARM Core 1 copies pixels directly into VRAM, strictly bounded by the supplied ClipRects.
    - **Zero Zorro Bus Turnaround**: No pixel data crosses the Zorro bus during presentation!
 4. **Cache Clean**:
-   Core 1 cleans the written VRAM rows through L1 and L2 (`l2_maint_dcache_clean_range()`) before the operation retires, so the FPGA video scanout reads the new frame from DDR. Core 0's vblank L2 way flush is too late for that: the refresh in progress would show the lines still dirty in L2 as stripes of the previous frame.
+   Core 1 cleans the written VRAM rows out of L1 and L2 (`l2_maint_dcache_clean_written_range()`) before the operation retires, so the FPGA video scanout reads the new frame from DDR. Core 0's vblank L2 way flush is too late for that: the refresh in progress would show the lines still dirty in L2 as stripes of the previous frame. A frame of 128 KiB or more is cleaned by cleaning core 1's whole L1 by set/way and the L2 one way at a time, which costs the same whatever the frame size (0.28 ms on the A4000, where cleaning a 600 KiB frame line by line took 1.6 ms).
 5. **Return**: Op 6 returns `0` (`SUCCESS`).
 
 #### Fallback Path (Window Not in Card Memory):
