@@ -357,6 +357,12 @@ struct zzapp_service_runtime {
 	volatile uint32_t *audio_write_frame;
 	int16_t *audio_samples;
 	uint64_t audio_staged;
+	/* The app ring's last seen produced byte count and the compositor
+	 * period in which it changed: a partial tail that stayed unchanged for
+	 * a period is handed over as done (audio_tail_hand_over). */
+	uint64_t audio_tail_produced;
+	uint32_t audio_tail_seq;
+	uint8_t audio_tail_valid;
 	volatile uint32_t audio_first_write_seen;
 	uint32_t audio_grant_base;
 	uint32_t audio_grant_bytes;
@@ -6311,6 +6317,54 @@ static void audio_note_underrun(struct zzapp_service_runtime *state)
 	*word = *word + 1U;
 }
 
+/* The card route's cursor bookkeeping for an app ring: no hardware, so it is
+ * built for the host tests too. Only audio_tail_test calls it in a host
+ * build, hence the unused attribute. The caller holds the slot-state lock. */
+
+/* The compositor pulls whole periods of rate / 50 frames. A tail shorter
+ * than a period is the end of a sound once a whole period passed without a
+ * write: it is handed over as done for that one period, and the compositor
+ * pulls it zero-padded instead of counting silence. A stream that is still
+ * filling its next period writes at least once per period and is never
+ * handed over. The catch-up fill snapshots the same period again; the
+ * compositor's period counter (isr_seq) tells that from a period that
+ * passed. produced and staged are byte counts. */
+__attribute__((unused))
+static int audio_tail_hand_over(struct zzapp_service_runtime *state,
+				uint64_t produced, uint64_t staged,
+				uint32_t isr_seq)
+{
+	if (!state->audio_tail_valid ||
+	    state->audio_tail_produced != produced) {
+		state->audio_tail_valid = 1U;
+		state->audio_tail_produced = produced;
+		state->audio_tail_seq = isr_seq;
+		return 0;
+	}
+	return produced > staged &&
+	       produced - staged < ((uint32_t)state->audio_rate / 50U) * 4U &&
+	       isr_seq != state->audio_tail_seq;
+}
+
+__attribute__((unused))
+static int audio_ring_stage(struct zzapp_service_runtime *state, uint32_t bytes)
+{
+	uint64_t produced = audio_produced_frames(*state->audio_write_frame,
+						  state->audio_staged) * 4U;
+
+	if (produced < state->audio_staged ||
+	    produced - state->audio_staged < bytes)
+		return 0;
+	state->audio_staged += bytes;
+	return 1;
+}
+
+__attribute__((unused))
+static void audio_ring_retire(struct zzapp_service_runtime *state, uint32_t bytes)
+{
+	*state->audio_read_frame += bytes / 4U;
+}
+
 #ifndef ZZAPP_HOST_TEST
 #if ZZAPP_PERF_COUNTERS
 static uint32_t runtime_pid(const struct zzapp_service_runtime *state)
@@ -6344,7 +6398,6 @@ static int app_audio_snapshot_for(uint32_t producer_slot,
 				  struct audio_fabric_source *source)
 {
 	struct zzapp_service_runtime *state;
-	uint32_t wr;
 	uint64_t staged;
 	int snapshot = 0;
 
@@ -6352,12 +6405,12 @@ static int app_audio_snapshot_for(uint32_t producer_slot,
 	state = audio_runtime(producer_slot);
 	if (!state || !state->audio_samples || !state->audio_write_frame)
 		goto out;
-	wr = *state->audio_write_frame;
 	staged = state->audio_staged;
 	memset(source, 0, sizeof(*source));
 	source->ring = (uint8_t *)state->audio_samples;
 	source->capacity = state->audio_frames * 4U;
-	source->produced_bytes = audio_produced_frames(wr, staged) * 4U;
+	source->produced_bytes = audio_produced_frames(*state->audio_write_frame,
+						       staged) * 4U;
 	source->staged_bytes = staged;
 	source->sample_rate = state->audio_rate;
 	source->channels = 2U;
@@ -6365,6 +6418,9 @@ static int app_audio_snapshot_for(uint32_t producer_slot,
 	/* The app stores PCM through its cacheable, shareable alias of the
 	 * ring: the fabric reads it without invalidating. */
 	source->coherent = 1U;
+	source->done = (uint8_t)audio_tail_hand_over(state, source->produced_bytes,
+						     staged,
+						     audio_fabric_isr_seq());
 #if ZZAPP_PERF_COUNTERS
 	if (source->produced_bytes - source->staged_bytes <= source->capacity / 4U) {
 		if (!state->audio_low_water_latched) {
@@ -6386,20 +6442,12 @@ out:
 static int app_audio_stage_for(uint32_t producer_slot, uint32_t bytes)
 {
 	struct zzapp_service_runtime *state;
-	uint64_t produced;
 	int staged = 0;
 
 	slot_state_lock_acquire();
 	state = audio_runtime(producer_slot);
-	if (state && state->audio_write_frame) {
-		produced = audio_produced_frames(*state->audio_write_frame,
-						 state->audio_staged) * 4U;
-		if (produced >= state->audio_staged &&
-		    produced - state->audio_staged >= bytes) {
-			state->audio_staged += bytes;
-			staged = 1;
-		}
-	}
+	if (state && state->audio_write_frame)
+		staged = audio_ring_stage(state, bytes);
 	slot_state_lock_release();
 	return staged;
 }
@@ -6411,7 +6459,7 @@ static void app_audio_retire_for(uint32_t producer_slot, uint32_t bytes)
 	slot_state_lock_acquire();
 	state = audio_runtime(producer_slot);
 	if (state && state->audio_read_frame && (bytes & 3U) == 0U)
-		*state->audio_read_frame += bytes / 4U;
+		audio_ring_retire(state, bytes);
 	slot_state_lock_release();
 }
 
@@ -6574,6 +6622,7 @@ static void audio_detach(void)
 	state->audio_frames = 0U;
 	state->audio_staged = 0U;
 	state->audio_first_write_seen = 0U;
+	state->audio_tail_valid = 0U;
 	state->audio_ahi_route = 0;
 #if ZZAPP_PERF_COUNTERS
 	state->audio_low_water_latched = 0U;
@@ -6655,6 +6704,7 @@ static int audio_attach(void)
 	state->audio_samples = (int16_t *)(base + AAR_AUDIO_RING_HDR_BYTES);
 	state->audio_staged = 0U;
 	state->audio_first_write_seen = 0U;
+	state->audio_tail_valid = 0U;
 	state->audio_slot = slot;
 #if ZZAPP_PERF_COUNTERS
 	state->audio_low_water_latched = 0U;

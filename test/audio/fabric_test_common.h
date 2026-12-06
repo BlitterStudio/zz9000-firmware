@@ -47,6 +47,9 @@ struct src_model {
 	uint32_t channels;
 	uint32_t sample_format;
 	int done;
+	/* done for the next snapshot only: an app ring hands a flushed tail
+	 * over as done for one period (audio_ring_snapshot in the runtime). */
+	int done_once;
 	int faulted;
 	int snapshot_ok;
 	/* The ring is written through shareable cacheable memory (the

@@ -126,7 +126,8 @@ int model_snapshot(struct src_model *m, void *source)
 	s->sample_rate = m->sample_rate;
 	s->channels = m->channels;
 	s->sample_format = m->sample_format;
-	s->done = (uint8_t)(m->done ? 1 : 0);
+	s->done = (uint8_t)((m->done_once || m->done) ? 1 : 0);
+	m->done_once = 0;
 	s->faulted = (uint8_t)(m->faulted ? 1 : 0);
 	s->coherent = (uint8_t)(m->coherent ? 1 : 0);
 	return 1;
