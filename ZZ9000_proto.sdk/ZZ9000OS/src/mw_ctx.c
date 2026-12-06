@@ -1968,7 +1968,7 @@ int mw_host_bind_direct_rgb565(mw_ctx *c, uint32_t front, uint32_t back,
 
 struct mw_draw_resident_slot {
     uint32_t serial, base, vertices, format;
-    uint8_t draw[MW_DRAW_RESIDENT_SLOT_BYTES];
+    uint8_t draw[];
 };
 
 struct mw_draw_resident {
@@ -1989,14 +1989,50 @@ _Static_assert(sizeof(struct mw_draw_index_resident) + 256U +
                MW_DRAW_RESIDENT_INDEX_SLOTS * (sizeof(struct mw_draw_index_slot) + 256U) <= 280U * 1024U,
                "resident index cache exceeds its per-context memory budget");
 
-/* Reserve a 64-byte granule for each of the libzzm_rt and heap
- * headers plus a possible final unsplit 64-byte fragment per block. */
-_Static_assert(sizeof(struct mw_draw_resident_slot) % 64U == 0U &&
-               sizeof(struct mw_draw_resident) % 64U == 0U,
-               "resident allocations should fill module heap granules");
-_Static_assert((sizeof(struct mw_draw_resident) + 192U) +
-               MW_DRAW_RESIDENT_SLOTS * (sizeof(struct mw_draw_resident_slot) + 192U) <= 2U * 1024U * 1024U,
-               "resident draw cache exceeds its per-context memory budget");
+#define MW_RESIDENT_ALIGN_UP(bytes, alignment) \
+    (((bytes) + (alignment) - 1U) & ~(size_t)((alignment) - 1U))
+#define MW_RESIDENT_ALLOC_BYTES(payload) \
+    MW_RESIDENT_ALIGN_UP(sizeof(struct mw_draw_resident_slot) + (payload), 64U)
+
+/* Small blocks charge one granule each for libzzm_rt rounding, the heap
+ * header, and the possible unsplit remainder. Large blocks (128 KiB and
+ * above, including the libzzm_rt header) round to full card pool pages. */
+#define MW_RESIDENT_TABLE_CHARGE (MW_RESIDENT_ALIGN_UP(sizeof(struct mw_draw_resident), 64U) + 192U)
+#define MW_RESIDENT_LEGACY_SLOT_CHARGE (MW_RESIDENT_ALLOC_BYTES(MW_DRAW_RESIDENT_SLOT_BYTES) + 192U)
+#define MW_RESIDENT_NORMAL_SLOT_CHARGE \
+    MW_RESIDENT_ALIGN_UP(MW_RESIDENT_ALLOC_BYTES(MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES) + 64U, CARD_POOL_PAGE_BYTES)
+
+/* Live block charges, excluding vacant space in shared small-block heap
+ * chunks. At most one extra vertex slot is live during a replacement. */
+_Static_assert(MW_RESIDENT_TABLE_CHARGE +
+               MW_DRAW_RESIDENT_SLOTS * MW_RESIDENT_LEGACY_SLOT_CHARGE <= 2U * 1024U * 1024U,
+               "legacy resident draw cache exceeds its per-context memory budget");
+_Static_assert(MW_RESIDENT_TABLE_CHARGE +
+               (MW_DRAW_RESIDENT_SLOTS + 1U) * MW_RESIDENT_LEGACY_SLOT_CHARGE <= (2U * 1024U + 32U) * 1024U,
+               "legacy resident draw replacement exceeds its per-context memory budget");
+_Static_assert(MW_RESIDENT_TABLE_CHARGE +
+               (MW_DRAW_RESIDENT_SLOTS + 1U) * MW_RESIDENT_NORMAL_SLOT_CHARGE <= (16U * 1024U + 257U) * 1024U,
+               "resident draw replacement exceeds its per-context memory budget");
+#undef MW_RESIDENT_NORMAL_SLOT_CHARGE
+#undef MW_RESIDENT_LEGACY_SLOT_CHARGE
+#undef MW_RESIDENT_TABLE_CHARGE
+
+static size_t mw_resident_alloc_bytes(uint32_t format, uint32_t vertices)
+{
+    const uint32_t max_tail = (2U * MW_MAX_VERTICES + 3U) & ~3U;
+    const uint32_t limit = mw_resident_slot_bytes(format);
+    uint32_t prefix = 0, stride = 0, geometry, tail;
+
+    /* Validated shapes have at most 8,192 vertices at 32 bytes each,
+     * and their packed prefix plus vertices fits the format limit. Opcode
+     * 55 stores can be replayed via opcode 54 with larger live lists. */
+    (void)mw_resident_layout(format, &prefix, &stride);
+    geometry = prefix + vertices * stride;
+    tail = limit - geometry;
+    return MW_RESIDENT_ALLOC_BYTES(geometry + (tail < max_tail ? tail : max_tail));
+}
+#undef MW_RESIDENT_ALLOC_BYTES
+#undef MW_RESIDENT_ALIGN_UP
 
 void mw_host_destroy(mw_ctx *c)
 {
@@ -3572,7 +3608,7 @@ static uint32_t mw_preflight_resident_draws(const mw_ctx *c, const uint8_t *pack
 
 #if defined(MINIGL_HOST_TEST)
 uint32_t mw_test_resident_view_bytes;
-uint8_t mw_test_resident_view[MW_DRAW_RESIDENT_SLOT_BYTES];
+uint8_t mw_test_resident_view[MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES];
 #endif
 
 static int mw_execute_resident_draw(mw_ctx *c, const mw_command *cmd)
@@ -3586,45 +3622,45 @@ static int mw_execute_resident_draw(mw_ctx *c, const mw_command *cmd)
     const uint8_t *packed = p + header;
     const uint32_t vertices = mw_be32(packed + 4U), count = mw_be32(packed + 8U);
     const uint32_t format = mw_be32(packed + 12U);
+    struct mw_draw_resident *cache = c->draw_resident;
+    struct mw_draw_resident_slot *old_entry = cache ? cache->slot[slot] : NULL;
+    struct mw_draw_resident_slot *entry = old_entry;
+    struct mw_draw_index_resident *index_cache = c->draw_index_resident;
     struct mw_draw_index_slot *index = NULL;
-    uint32_t index_action = 0, index_retired = 0, index_bytes = 0;
-    struct mw_draw_resident_slot *entry;
+    uint32_t index_slot = 0, index_action = 0, index_retired = 0, index_bytes = 0;
     mw_command draw = { MW_DRAW_PACKED_INDEXED, packed, cmd->bytes - header };
 
     /* Both packet framing and the ordered slot references were checked in
      * preflight. The ring slot remains owned by this consumer until return. */
+    if (action == MW_DRAW_RESIDENT_STORE) {
+        const size_t slot_bytes = mw_resident_alloc_bytes(format, vertices);
+
+        if (!cache) {
+            cache = calloc(1, sizeof(*cache));
+            if (!cache)
+                goto oom;
+        }
+        if (!entry || slot_bytes != mw_resident_alloc_bytes(entry->format, entry->vertices)) {
+            entry = malloc(slot_bytes);
+            if (!entry)
+                goto oom;
+        }
+    }
     if (both) {
-        const uint32_t index_slot = mw_be32(p + 24U);
+        index_slot = mw_be32(p + 24U);
         index_action = mw_be32(p + 32U);
         index_retired = mw_be32(p + 36U);
         index_bytes = (count * 2U + 3U) & ~3U;
-        if (!c->draw_index_resident) {
-            c->draw_index_resident = calloc(1, sizeof(*c->draw_index_resident));
-            if (!c->draw_index_resident)
+        if (!index_cache) {
+            index_cache = calloc(1, sizeof(*index_cache));
+            if (!index_cache)
                 goto oom;
         }
-        index = c->draw_index_resident->slot[index_slot];
+        index = index_cache->slot[index_slot];
         if (!index) {
             index = malloc(sizeof(*index));
             if (!index)
                 goto oom;
-            index->serial = 0; /* An allocation failure must not leave an uninitialized root. */
-            c->draw_index_resident->slot[index_slot] = index;
-        }
-    }
-    entry = c->draw_resident ? c->draw_resident->slot[slot] : NULL;
-    if (action == MW_DRAW_RESIDENT_STORE) {
-        if (!c->draw_resident) {
-            c->draw_resident = calloc(1, sizeof(*c->draw_resident));
-            if (!c->draw_resident)
-                goto oom;
-        }
-        if (!entry) {
-            entry = malloc(sizeof(*entry));
-            if (!entry)
-                goto oom;
-            entry->serial = 0;
-            c->draw_resident->slot[slot] = entry;
         }
     }
 
@@ -3636,11 +3672,18 @@ static int mw_execute_resident_draw(mw_ctx *c, const mw_command *cmd)
         index->vertices = vertices;
         index->count = count;
         memcpy(index->data, packed + draw.bytes - index_bytes, index_bytes);
+        index_cache->slot[index_slot] = index;
+        c->draw_index_resident = index_cache;
         c->draw_index_serial = index->serial;
     }
     if (index_retired > c->draw_index_retired)
         c->draw_index_retired = index_retired;
     if (action == MW_DRAW_RESIDENT_STORE) {
+        if (entry != old_entry) {
+            free(old_entry);
+            cache->slot[slot] = entry;
+        }
+        c->draw_resident = cache;
         entry->serial = serial;
         entry->base = base;
         entry->vertices = vertices;
@@ -3680,6 +3723,12 @@ static int mw_execute_resident_draw(mw_ctx *c, const mw_command *cmd)
     return mw_execute_command(c, &draw, 1);
 
 oom:
+    if (entry != old_entry)
+        free(entry);
+    if (cache != c->draw_resident)
+        free(cache);
+    if (index_cache != c->draw_index_resident)
+        free(index_cache);
     mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
     return 0;
 }
@@ -3765,8 +3814,9 @@ static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
     }
 
     if (trusted)
-        status = mw_parse_packet_trusted_report(packet, bytes, NULL, NULL,
-                                                failed_opcode);
+        status = MW_TRUSTED_SUBMIT_VALIDATE ?
+            mw_validate_packet_report(packet, bytes, failed_opcode) :
+            mw_parse_packet_trusted_report(packet, bytes, NULL, NULL, failed_opcode);
     else
         status = mw_validate_wire_packet_report(packet, bytes, failed_opcode, &has_resident_draw);
     if (status == MW_STATUS_OK && has_resident_draw)
@@ -3843,11 +3893,8 @@ uint32_t mw_host_submit(mw_ctx *c, const uint8_t *packet, uint32_t bytes)
 
 uint32_t mw_host_submit_trusted(mw_ctx *c, const uint8_t *packet, uint32_t bytes)
 {
-#if MW_TRUSTED_SUBMIT_VALIDATE
-    return mw_host_submit_profiled(c, packet, bytes, 0);
-#else
+    /* Debug validation checks packet structure without selecting wire execution. */
     return mw_host_submit_profiled(c, packet, bytes, 1);
-#endif
 }
 
 static inline uint8_t mw_widen5(uint32_t v) {

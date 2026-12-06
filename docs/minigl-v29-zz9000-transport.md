@@ -149,6 +149,9 @@ Probe the SDK registers before acquiring the module:
      fresh indices. A 68k library must observe bits 21 and 24 together.
    - Bit 25 (`MW_CAP_DRAW_RESIDENT_BOTH`) enables independent resident
      U16 indices. The library must observe bits 21, 24 and 25 together.
+   - Bit 26 (`MW_CAP_DRAW_RESIDENT_NORMALS`) enables the two normal-bearing
+     layouts below. The library must observe bits 21 and 24 as well,
+     and bit 25 when using opcode 55. The wire version stays at 9.
 7. **Transport Handshake (`BRIDGE_QUERY`)**:
    The library inspects the MiniGL Control Block at the descriptor's
    address:
@@ -518,21 +521,39 @@ The packed draw header and constants follow on both actions. STORE then
 carries the packed vertices; REUSE omits them. Both carry this draw's
 rebased U16 indices and a zero U16 pad when the count is odd.
 
-This version accepts triangle lists and packed layouts `0x011` (XYZ/ST0),
-`0x051` (XYZ/ST0/ST1) and `0x015` (XYZ/RGBA8/ST0). Counts and indices
-obey the ordinary indexed draw limits. The lock span must fit the U16
-source index range, and the reconstructed draw may not exceed 32,496 bytes.
-Before running the packet, the card checks its byte lengths, every index
-and all resident references in order, including references to stores in the
-same packet. Stores must increase the incarnation across the context.
-Reuse must match the slot's incarnation, base, vertex count and layout.
-The card allocates slots as needed, with less than 2 MiB of resident cache
-storage per context. Packed decoding and triangle setup consume geometry
+These commands accept triangle lists and packed layouts `0x011` (XYZ/ST0),
+`0x051` (XYZ/ST0/ST1) and `0x015` (XYZ/RGBA8/ST0). With bit 26 they also
+accept `0x101` (XYZ/normal, 64-byte packed prefix, 24-byte vertex) and
+`0x111` (XYZ/ST0/normal, 48-byte packed prefix, 32-byte vertex). The vertices
+use the ordinary packed order: XYZ, ST0 if present, then the three normal
+components. The reconstructed draw, including the packed prefix and padded
+index tail, may not exceed 32,496 bytes for the first three layouts or
+196,592 bytes for the two normal-bearing layouts.
+
+Counts and indices obey the ordinary indexed draw limits. The lock span must
+fit the U16 source index range. Before running the packet, the card checks its
+byte lengths, every live index and all resident references in order, including
+references to stores in the same packet. Stores must increase the incarnation
+across the context. Reuse must match the slot's incarnation, base, vertex
+count and layout. Constants and live indices come from the current draw.
+
+The card sizes each stored vertex slot to its packed prefix and geometry,
+plus room for the largest live index tail, up to 16,384 bytes and clipped by
+the layout's draw limit. A reuse can carry more live indices than the store
+without growing the slot. Packed decoding and triangle setup consume geometry
 before returning; RasterIX keeps its own recorded triangles and state.
 
-With this capability the 68k library reports `GL_RGL_static_arrays`,
-`GL_RGL_dynamic_arrays` and `GL_RGL_arrays_tag`. `GLHint(0x52474c01,
-GL_NICEST)` promises immutable client vertices, including across locks.
+Legacy slots charge at most 2 MiB per context, or 2 MiB plus 32 KiB while a
+replacement and its old slot coexist. With normal-bearing layouts the upper
+bound is 16 MiB plus 257 KiB, including a replacement. These bounds cover
+live vertex slot allocations and allocator overhead. Large allocations
+round up to 64 KiB card pages. The separate index cache has its own limit
+below.
+
+With bits 21 and 24, the 68k library reports `GL_RGL_static_arrays`,
+`GL_RGL_dynamic_arrays` and `GL_RGL_arrays_tag`. Bit 26 adds no OpenGL
+extension string. `GLHint(0x52474c01, GL_NICEST)` promises immutable client
+vertices, including across locks.
 `GL_DONT_CARE` suspends reuse without ending the promise. Call
 `GL_FASTEST` on this target before freeing or modifying the promised data;
 the next resident draw carries the retirement watermark. Changing the
@@ -544,13 +565,13 @@ cleared. Without bit 25 the library accepts the static-indices target
 target retires both sets of guest keys.
 
 The library uses residency only for a successful nonempty array lock, U16
-indices inside that lock and matching raw interleaved `GL_FLOAT` positions
-and coordinates. For `0x015` it also requires a nonzero tag and interleaved
+indices inside that lock and matching raw interleaved vertex arrays for the
+selected layout. For `0x015` it also requires a nonzero tag and interleaved
 `MGL_UBYTE_ARGB` at offset 20 of the 24-byte client record. A store converts
 these colors to the usual packed RGBA8 wire order. Unsupported or oversized
 draws keep the existing draw paths. Rejections retire affected card slots
-and guest keys. Context closure or transport loss drops residency. Other
-v9 peers and in-process ARM producers do not use the new command.
+and guest keys. Context closure or transport loss drops residency. In-process
+ARM producers cannot submit resident commands.
 
 #### Independent indices (`MW_DRAW_RESIDENT_BOTH`, opcode 55)
 

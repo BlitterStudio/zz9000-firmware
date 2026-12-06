@@ -37,6 +37,11 @@ static void set_host_u32(const volatile uint32_t *field, uint32_t value)
 static void test_bind_zeroes_control_memory(void)
 {
     volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    static const uint32_t z2_sizes[] = { MW_WINDOW_SIZE_Z2_1SLOT, MW_WINDOW_SIZE_Z2_2SLOT };
+    const uint32_t capabilities = MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
+        MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED | MW_CAP_DRAW_CACHE_INDEXED |
+        MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH | (1U << 26);
+    unsigned i;
     volatile ZZ9KMiniGLStatusV9 *status =
         (volatile ZZ9KMiniGLStatusV9 *)(void *)(g_window + MW_WINDOW_STATUS_OFFSET);
 
@@ -54,11 +59,12 @@ static void test_bind_zeroes_control_memory(void)
     assert(mw_wire_ld32(&ctrl->op_handle) == 0);
     assert(mw_wire_ld32(&ctrl->op_seq) == 0);
 
-    assert(mw_wire_ld32(&status->capabilities) ==
-           (MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
-            MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED | MW_CAP_DRAW_CACHE_INDEXED |
-            MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH));
+    assert(mw_wire_ld32(&status->capabilities) == capabilities);
     assert(mw_service_has_work() == 0);
+    for (i = 0; i < sizeof(z2_sizes) / sizeof(z2_sizes[0]); ++i) {
+        assert(mw_service_bind_region(g_window, z2_sizes[i]) == 1);
+        assert(mw_wire_ld32(&status->capabilities) == capabilities);
+    }
     printf("PASS: test_bind_zeroes_control_memory\n");
 }
 

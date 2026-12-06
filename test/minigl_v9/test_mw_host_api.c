@@ -1715,11 +1715,118 @@ static void test_resident_both_oracle(void)
     printf("PASS: independent resident roots, live state, byte-exact render and atomic preflight\n");
 }
 
+static void test_resident_normal_oracle(void)
+{
+    static const struct { uint32_t format, prefix, stride, reuse_count; } layouts[] = {
+        {0x101U, 64U, 24U, 8190U}, {0x111U, 48U, 32U, 3231U}
+    };
+    static const float xy[3][2] = {{-0.75f, -0.75f}, {0.75f, -0.75f}, {0.0f, 0.75f}};
+    const uint32_t vertices = 5940U;
+    const uint32_t max_packet = RESIDENT_DRAW_PAYLOAD + MW_DRAW_RESIDENT_BOTH_HEADER +
+                                MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES + 8U;
+    mw_ctx *a = mw_host_create(32, 32), *b = mw_host_create(32, 32);
+    uint8_t *wire = malloc(max_packet), *ordinary = malloc(max_packet);
+    uint32_t bytes, layout;
+
+    assert(a && b && wire && ordinary);
+    enable_depth_lequal(a);
+    enable_depth_lequal(b);
+    /* Grow and then shrink the same slot across layouts. */
+    bytes = resident_fixture(wire, MW_DRAW_RESIDENT_INDEXED, MW_DRAW_RESIDENT_STORE,
+                             a->handle, 7U, 1U, 9U, 0U, 0U);
+    assert(mw_host_submit(a, wire, bytes) == MW_STATUS_OK);
+    for (layout = 0; layout < sizeof(layouts) / sizeof(layouts[0]); ++layout) {
+        const uint32_t prefix = layouts[layout].prefix, stride = layouts[layout].stride;
+        const uint32_t vertex_bytes = vertices * stride;
+        uint8_t *p = ordinary + RESIDENT_DRAW_PAYLOAD, *root = wire + RESIDENT_DRAW_PAYLOAD;
+        uint8_t *indices = p + prefix + vertex_bytes;
+        uint32_t i, action;
+
+        (void)resident_fixture(ordinary, MW_DRAW_PACKED_INDEXED, 0, 0, 0, 0, 0, 0, 0);
+        memset(p, 0, prefix);
+        mw_put_be32(p, 4U);
+        mw_put_be32(p + 4U, vertices);
+        mw_put_be32(p + 12U, layouts[layout].format);
+        mw_put_bef(p + 28U, 1.0f);
+        for (i = 32U; i < prefix; i += 4U)
+            mw_put_bef(p + i, i * 0.03125f);
+        for (i = 0; i < vertices; ++i) {
+            uint8_t *v = p + prefix + i * stride;
+            mw_put_bef(v, xy[i % 3U][0]);
+            mw_put_bef(v + 4U, xy[i % 3U][1]);
+            mw_put_bef(v + 8U, i < vertices - 3U ? -0.25f : 0.25f);
+            if (stride == 32U) {
+                mw_put_bef(v + 12U, 0.25f);
+                mw_put_bef(v + 16U, -0.5f);
+            }
+            mw_put_bef(v + stride - 12U, (i % 3U) * 0.125f);
+            mw_put_bef(v + stride - 8U, -0.375f);
+            mw_put_bef(v + stride - 4U, 1.0f);
+        }
+        for (action = MW_DRAW_RESIDENT_STORE; action <= MW_DRAW_RESIDENT_REUSE; ++action) {
+            const int store = action == MW_DRAW_RESIDENT_STORE;
+            const int both = store && layout == 0U;
+            const uint32_t header = both ? MW_DRAW_RESIDENT_BOTH_HEADER : MW_DRAW_RESIDENT_HEADER;
+            const uint32_t count = store ? 3U : layouts[layout].reuse_count;
+            const uint32_t index_bytes = (count * 2U + 3U) & ~3U;
+            const uint32_t first = store ? 0U : vertices - 3U;
+            const uint32_t packed_bytes = prefix + vertex_bytes + index_bytes;
+            const uint32_t sent = prefix + (store ? vertex_bytes : 0U);
+
+            mw_put_be32(p + 8U, count);
+            mw_put_bef(p + 16U, store ? 1.0f : 0.0f);
+            mw_put_bef(p + 20U, store ? 0.0f : 1.0f);
+            mw_put_bef(p + prefix - 4U, store ? 1.0f : 0.5f);
+            memset(indices, 0, index_bytes);
+            for (i = 0; i < 3U; ++i)
+                mw_put_be16(indices + i * 2U, first + i);
+            mw_put_be32(indices + index_bytes, MW_PRESENT);
+            mw_put_be32(indices + index_bytes + 4U, 0U);
+            mw_put_be32(p - 4U, packed_bytes);
+            mw_put_be32(ordinary + 8U, RESIDENT_DRAW_PAYLOAD + packed_bytes + 8U);
+
+            memcpy(wire, ordinary, RESIDENT_DRAW_PAYLOAD);
+            bytes = header + sent + index_bytes;
+            mw_put_be32(wire + 8U, RESIDENT_DRAW_PAYLOAD + bytes + 8U);
+            mw_put_be32(root - 8U, both ? MW_DRAW_RESIDENT_BOTH : MW_DRAW_RESIDENT_INDEXED);
+            mw_put_be32(root - 4U, bytes);
+            mw_put_be32(root, a->handle);
+            mw_put_be32(root + 4U, 7U);
+            mw_put_be32(root + 8U, layout + 2U);
+            mw_put_be32(root + 12U, action);
+            mw_put_be32(root + 16U, 9U);
+            mw_put_be32(root + 20U, 0U);
+            if (both) {
+                mw_put_be32(root + 24U, 11U);
+                mw_put_be32(root + 28U, 1U);
+                mw_put_be32(root + 32U, MW_DRAW_RESIDENT_STORE);
+                mw_put_be32(root + 36U, 0U);
+            }
+            memcpy(root + header, p, sent);
+            memcpy(root + header + sent, indices, index_bytes + 8U);
+            if (store)
+                assert(mw_host_submit_trusted(a, wire, RESIDENT_DRAW_PAYLOAD + bytes + 8U) == MW_STATUS_FAILED);
+            assert(mw_host_submit(a, wire, RESIDENT_DRAW_PAYLOAD + bytes + 8U) == MW_STATUS_OK);
+            assert(mw_host_submit(b, ordinary, RESIDENT_DRAW_PAYLOAD + packed_bytes + 8U) == MW_STATUS_OK);
+            assert_resident_view_and_depth(a, b, ordinary);
+        }
+    }
+    bytes = resident_fixture(wire, MW_DRAW_RESIDENT_INDEXED, MW_DRAW_RESIDENT_STORE,
+                             a->handle, 7U, 4U, 9U, 0U, 0U);
+    assert(mw_host_submit(a, wire, bytes) == MW_STATUS_OK);
+    free(ordinary);
+    free(wire);
+    mw_host_destroy(b);
+    mw_host_destroy(a);
+    printf("PASS: large normal-bearing resident STORE and REUSE match ordinary packed draws\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--resident-indexed") == 0) {
         test_resident_indexed_oracle();
         test_resident_both_oracle();
+        test_resident_normal_oracle();
         return 0;
     }
     test_create_destroy();
@@ -1740,6 +1847,7 @@ int main(int argc, char **argv)
     test_draw_cache_indexed_oracle();
     test_resident_indexed_oracle();
     test_resident_both_oracle();
+    test_resident_normal_oracle();
     test_direct_rgb565_read_pixels();
     test_read_pixels_activates_its_context();
     test_palette_snapshot();
