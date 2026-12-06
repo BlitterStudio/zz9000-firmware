@@ -2,13 +2,24 @@
 #define LIBRARIES_REFLECTORZZ_H
 
 /*
- * reflectorzz.library -- Reflector's tracer on the MNT ZZ9000's ARM core 1.
+ * reflectorzz.library -- Reflector's tracer on the MNT ZZ9000's ARM.
  *
  * Reflector builds and prepares the scene as always; the library writes it
- * onto the card, where a resident kernel renders it with Reflector's own
- * core (the same one: RZZA_CoreID) and hands the picture back row by row.
- * Needs MNT ZZ9000 firmware 1.x (REG_ZZ_ARM_RUN; BlitterStudio 2.8 and
- * later have no launcher) on a Zorro III board with ZZ9000.card 1.x.
+ * onto the card, where Reflector's own core (the same one: RZZA_CoreID)
+ * renders it and hands the picture back row by row. A Zorro III board is
+ * needed. RZZ_AllocRenderer() picks one of two backends by what the card
+ * offers (RZZA_Info's ri_Backend and RZZRA_Backend say which):
+ *
+ *  - RZZBE_KERNEL, MNT firmware 1.x with ZZ9000.card 1.x: the library
+ *    launches its resident bare-metal kernel on ARM core 1 (REG_ZZ_ARM_RUN).
+ *  - RZZBE_AAR, BlitterStudio firmware with the AAR runtime (API 0.6:
+ *    master 7122879f or later) and its aar.library: the library loads its
+ *    A32 app image through aar.library (AARLoadMemory, AARStart) and talks
+ *    to it by AAR messages and shared blocks. One owner process per
+ *    renderer ("reflectorzz card") holds the aar.library handle.
+ *
+ * BlitterStudio firmware without the AAR runtime has no launcher for the
+ * kernel either: RZZERR_NOAAR.
  *
  *   r = RZZ_AllocRendererTags(RZZA_CoreID, RZZ_CORE_ID, RZZA_Error, &err, TAG_DONE);
  *   RZZ_SetSceneTags(r, &scene, RZZA_Look, RZZ_LOOK_MODERN, TAG_DONE);
@@ -22,7 +33,8 @@
  * RZZ_StartRender() while a render runs stops it and starts the new one
  * (the latest wins: a drag's frames).
  *
- * After RZZ_FreeRenderer() core 1 stays PARKED in the kernel (a WFE loop,
+ * The kernel backend (MNT 1.x) only, from here to the end of this note:
+ * after RZZ_FreeRenderer() core 1 stays PARKED in the kernel (a WFE loop,
  * MMU and caches off) until the next renderer or until the card restarts:
  * a launch into a parked core comes up at once, while firmware 1.13 loses
  * most launches from its own idle loop. MEASURED on the A4000T: after a
@@ -137,13 +149,16 @@ struct Picture;                         /* Reflector's (picture.h) */
 #define RZZERR_NOMEM            1       /* Amiga memory */
 #define RZZERR_NOCARD           2       /* no ZZ9000 */
 #define RZZERR_ZORRO2           3       /* a Zorro II board: not supported */
-#define RZZERR_FIRMWARE         4       /* not firmware 1.x: no ARM launcher */
+#define RZZERR_FIRMWARE         4       /* kernel backend: not firmware 1.x (no ARM
+                                           launcher); see also RZZERR_NOAAR */
 #define RZZERR_DRIVER           5       /* ZZ9000.card not 1.x (its memory may reach ours) */
 #define RZZERR_BUSY             6       /* another renderer has the ARM core */
-#define RZZERR_COREID           7       /* the caller's core is not the kernel's */
-#define RZZERR_LAUNCH           8       /* the kernel did not come up */
-#define RZZERR_MEMORY           9       /* a Fast RAM board lands on the kernel's memory */
-#define RZZERR_KERNEL           10      /* the kernel failed (an exception) */
+#define RZZERR_COREID           7       /* the caller's core is not the kernel's / app's */
+#define RZZERR_LAUNCH           8       /* the kernel (the AAR app) did not come up */
+#define RZZERR_MEMORY           9       /* kernel: a Fast RAM board lands on its memory;
+                                           AAR: not enough card memory for the app */
+#define RZZERR_KERNEL           10      /* the kernel failed (an exception); AAR: the
+                                           app failed or the runtime refused its image */
 #define RZZERR_TIMEOUT          11      /* the kernel stopped answering */
 #define RZZERR_ARGS             12      /* missing or wrong tags */
 #define RZZERR_TOOBIG           13      /* the scene or the picture does not fit */
@@ -244,7 +259,8 @@ struct RZZProgress
                                            0: none yet). The kernel backend and an older
                                            library answer 0 */
 
-/* ---- RZZ_TestTagList(): DIAGNOSTICS ONLY (RZZProbe) ----
+/* ---- RZZ_TestTagList(): DIAGNOSTICS ONLY (Reflector's card test tools,
+ * e.g. ReflectorAARProbe's PING) ----
  * One check on the card through the renderer's own path, timed: a PING (the
  * caller's staging bytes read back by the card, their echo and sum) or a
  * FILL (a pattern the card writes into the picture area, read back and

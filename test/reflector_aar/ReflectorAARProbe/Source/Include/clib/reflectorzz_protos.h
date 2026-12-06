@@ -22,7 +22,7 @@ BOOL RZZ_StartRenderTags(struct RZZRenderer *renderer, Tag tag1, ...);
 LONG RZZ_PollRender(struct RZZRenderer *renderer, struct Picture *picture, struct RZZProgress *progress);
 void RZZ_StopRender(struct RZZRenderer *renderer);
 ULONG RZZ_GetRendererAttr(struct RZZRenderer *renderer, ULONG attr);
-/* diagnostics only (RZZProbe) */
+/* diagnostics only (Reflector's card test tools) */
 LONG RZZ_TestTagList(struct RZZRenderer *renderer, struct TagItem *tags);
 LONG RZZ_TestTags(struct RZZRenderer *renderer, Tag tag1, ...);
 

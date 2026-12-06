@@ -75,7 +75,7 @@
 	LP2(0x48, ULONG, RZZ_GetRendererAttr, struct RZZRenderer *, renderer, a0, ULONG, attr, d0, \
 	, REFLECTORZZ_BASE_NAME)
 
-/* diagnostics only (RZZProbe) */
+/* diagnostics only (Reflector's card test tools) */
 #define RZZ_TestTagList(renderer, tags) \
 	LP2(0x4e, LONG, RZZ_TestTagList, struct RZZRenderer *, renderer, a0, struct TagItem *, tags, a1, \
 	, REFLECTORZZ_BASE_NAME)

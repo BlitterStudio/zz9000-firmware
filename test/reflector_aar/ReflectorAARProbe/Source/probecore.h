@@ -1,7 +1,9 @@
 /*
  * probecore.h -- ReflectorAARProbe: the parts that need no AmigaOS (the
- * scene stream, the comparison, the numbers and the result rows), so the
- * Mac tests them as they run on the Amiga. C89.
+ * scene stream, the comparison, the numbers and the result rows), so a
+ * host test runs them as they run on the Amiga: Test/test_probecore.c,
+ * "make test" in the probe's source drawer (in Reflector's tree:
+ * zz/probe/test_probecore.c, gmake -f zz/zz.mk probe-test). C89.
  *
  * Copyright (c) 2026 Marcus Gerards
  *

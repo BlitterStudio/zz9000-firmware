@@ -14,6 +14,6 @@ RZZ_StartRenderTagList(renderer,tags)(a0,a1)
 RZZ_PollRender(renderer,picture,progress)(a0,a1,a2)
 RZZ_StopRender(renderer)(a0)
 RZZ_GetRendererAttr(renderer,attr)(a0,d0)
-* diagnostics only (RZZProbe): a timed PING or FILL through the renderer
+* diagnostics only (Reflector's card test tools): a timed PING or FILL through the renderer
 RZZ_TestTagList(renderer,tags)(a0,a1)
 ##end

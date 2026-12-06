@@ -1,11 +1,12 @@
 /*
  * aarprobe.c -- ReflectorAARProbe: renders one fixed Reflector scene on the
  * MNT ZZ9000 through reflectorzz.library, times it, and checks the
- * picture against the host's reference, byte for byte. A Shell tool.
+ * picture against the host's reference by its sum (a 32-bit FNV-1a over
+ * the RGBE bytes). A Shell tool.
  *
  *   ReflectorAARProbe [RUNS <n>] [LOAD <label>] [IDLE <ms>] [TO <file.ppm>]
  *                     [STOP <ms>] [RESET START|VERIFY] [PING <bytes>] [LIB <path>]
- *                     [REF <file>]
+ *                     [REF <file>] [RESIDENT]
  *
  * RUNS (3): renders the scene n times on one renderer, each timed by the
  *   E-clock from RZZ_StartRender() to the whole picture back; ends with a
@@ -13,24 +14,32 @@
  * LOAD: the label in that row ("Idle" when not given).
  * IDLE: the idle median in ms (from an idle row), for the row's drop.
  * TO: the card's picture as a PPM (the first one that differs, else the
- *   last), toned as the reference PPM.
+ *   last whole one), toned as the reference PPM.
  * STOP: the stop check: a render, RZZ_StopRender() that many ms into it,
- *   the time until the library reports it stopped; then a whole render
- *   again, which must match.
+ *   the time until the library reports it STOPPED; then a whole render
+ *   again, which must match. A render that ends DONE after the stop fails
+ *   the check (the stop was not seen).
  * RESET START: renders again and again until the Amiga is reset (the
- *   operator resets it). RESET VERIFY, after the boot: the renderer at
- *   once, one render, its timings from the probe's start and its picture.
+ *   operator resets it); leaves PROGDIR:ResetCheck.txt for VERIFY, and
+ *   removes it again when it ends without a reset. RESET VERIFY, after the
+ *   boot: needs that file; the renderer at once, one render, its timings
+ *   from the probe's start and its picture.
  * PING: the card's round trip instead of a render: RUNS (20) PINGs of that
  *   many bytes through the library's own path (RZZ_TestTagList), polled,
  *   and on the AAR backend signalled too; median, min, max. Only where the
  *   library offers the call.
- * LIB: the library (PROGDIR:Libs/reflectorzz.library).
+ * LIB: the library (PROGDIR:Libs/reflectorzz.library). A library of that
+ *   name already in memory is what OpenLibrary() returns, whatever the
+ *   file: when its ident is not the file's, the probe stops (RC 10).
  * REF: the reference picture (PROGDIR:Reference/<scene>.rzzp), read only
  *   to describe a difference; every picture is checked by its sum.
+ * RESIDENT: go on with a reflectorzz.library that was already in memory
+ *   (to test that one on purpose; the result row says so).
  *
  * Return codes: 0 all well, 5 a picture differs, 10 this Amiga or card
- * cannot run it (no ZZ9000, no AAR runtime, a version mismatch), 20 a
- * failure.
+ * cannot run it (no ZZ9000, no AAR runtime, a version mismatch, another
+ * reflectorzz.library in memory), 20 a failure (a render failed, timed out
+ * or ignored a stop, Ctrl-C, bad arguments, missing files).
  *
  * Uses only reflectorzz.library's public API. Builds with SAS/C 6.58 and
  * m68k-amigaos-gcc (libnix), 68000 and up.
@@ -73,11 +82,11 @@
 #include "probecore.h"
 #include "probescene.h"
 
-#define PROBE_VERS  "ReflectorAARProbe 1.0 (05.12.2026)"
+#define PROBE_VERS  "ReflectorAARProbe 1.1 (06.12.2026)"
 const char g_VerTag[] = "$VER: " PROBE_VERS;     /* (not static: kept) */
 
-#define TEMPLATE    "RUNS/K/N,LOAD/K,IDLE/K/N,TO/K,STOP/K/N,RESET/K,PING/K/N,LIB/K,REF/K"
-enum { A_RUNS, A_LOAD, A_IDLE, A_TO, A_STOP, A_RESET, A_PING, A_LIB, A_REF, A_COUNT };
+#define TEMPLATE    "RUNS/K/N,LOAD/K,IDLE/K/N,TO/K,STOP/K/N,RESET/K,PING/K/N,LIB/K,REF/K,RESIDENT/S"
+enum { A_RUNS, A_LOAD, A_IDLE, A_TO, A_STOP, A_RESET, A_PING, A_LIB, A_REF, A_RESIDENT, A_COUNT };
 
 #define DEF_LIB         "PROGDIR:Libs/reflectorzz.library"
 #define DEF_RUNS        3
@@ -148,6 +157,7 @@ typedef struct Probe
     BOOL                hadResident;    /* one was in memory before */
     char                libId[96];      /* the opened library's ident */
     char                fileId[96];     /* the file's $VER */
+    char                resetText[96];  /* RESET VERIFY: ResetCheck.txt's line */
     ULONG               wall[PROBE_MAXRUNS], card[PROBE_MAXRUNS];
     UBYTE               io[1024];
     char                line[PROBE_LINEMAX];
@@ -226,6 +236,17 @@ static ULONG ms_since(const Probe *p, ULONG then)
 static BOOL ctrl_c(void)
 {
     return (BOOL) ((SetSignal(0, SIGBREAKF_CTRL_C) & SIGBREAKF_CTRL_C) != 0);
+}
+
+/* Between the library's calls: the library takes no break of its own, so a
+ * Ctrl-C while it allocates the renderer or takes the scene is acted on as
+ * soon as that call returns */
+static LONG check_break(void)
+{
+    if (!ctrl_c())
+        return RETURN_OK;
+    PutStr("*** Break\n");
+    return RETURN_FAIL;
 }
 
 /* The last failure: what failed, the library's text or the probe's name
@@ -342,8 +363,15 @@ static LONG open_library(Probe *p)
         }
         Probe_Append(l, " (");
         Probe_Append(l, p->fileId[0] ? p->fileId : "no version string");
-        Probe_Append(l, "). Run 'Avail FLUSH' (or reboot) and start the probe again.");
+        Probe_Append(l, ").");
         say_line(p);
+        if (!p->args[A_RESIDENT])
+        {
+            say("*** Run 'Avail FLUSH' (or reboot) and start the probe again, or add RESIDENT to\n"
+                "    test the library in memory on purpose.\n");
+            return RETURN_ERROR;
+        }
+        say("          RESIDENT: going on with the library in memory\n");
     }
     return RETURN_OK;
 }
@@ -781,13 +809,14 @@ static LONG do_runs(Probe *p)
     RenderRun rr;
     ProbeRow row;
     LONG i, matched, done, rc;
-    BOOL same;
+    BOOL same, failed;
     ULONG rays, minMs, maxMs;
     char head[PROBE_LINEMAX];
 
     rc = RETURN_OK;
     matched = 0;
     rays = 0;
+    failed = FALSE;
     rr.stopAfterMs = 0;
     for (i = 0; i < p->runs; i++)
     {
@@ -795,6 +824,7 @@ static LONG do_runs(Probe *p)
         if (rr.state != RZZST_DONE)
         {
             rc = render_failed(p, &rr);
+            failed = TRUE;
             break;
         }
         p->wall[i] = rr.wallMs;
@@ -812,8 +842,15 @@ static LONG do_runs(Probe *p)
         }
     }
     done = i;
+    /* the last whole picture; a run that did not finish cleared p->pic at
+     * its start, so after one there is none left to write */
     if (p->args[A_TO] && !p->ppmWritten && done > 0)
-        write_ppm(p);
+    {
+        if (failed)
+            say("picture : not written (the last run did not finish, and its picture is gone)\n");
+        else
+            write_ppm(p);
+    }
     if (done == 0)
         return rc;
     minMs = maxMs = p->wall[0];
@@ -833,7 +870,7 @@ static LONG do_runs(Probe *p)
     row.rays = rays;
     say("\n");
     if (p->wrongLib)
-        say("*** WARNING: not the drawer's reflectorzz.library (see above)\n");
+        say("*** WARNING: not the drawer's reflectorzz.library (RESIDENT, see above)\n");
     Probe_TableHead(head, 0);
     say(head);
     say("\n");
@@ -872,11 +909,19 @@ static LONG do_stop(Probe *p)
     Probe_Append(l, "stop    : RZZ_StopRender() ");
     Probe_AppendNum(l, rr.wallMs - rr.stopAckMs);
     Probe_Append(l, " ms into the render; ");
-    Probe_Append(l, rr.state == RZZST_STOPPED ? "STOPPED" : "DONE (it had finished)");
+    Probe_Append(l, rr.state == RZZST_STOPPED ? "STOPPED" : "DONE");
     Probe_Append(l, " after ");
     Probe_AppendNum(l, rr.stopAckMs);
     Probe_Append(l, " ms (polled every tick)");
     say_line(p);
+    if (rr.state != RZZST_STOPPED)
+    {
+        /* it ran to its end after the stop: the stop was not seen (or came
+         * as the last rows were done; a STOP well before the end tells) */
+        say("*** the render ran to its end after RZZ_StopRender(): the stop was not seen\n"
+            "    (give a STOP well before the render's end: the check counts only STOPPED)\n");
+        return RETURN_FAIL;
+    }
     rr.stopAfterMs = 0;
     render_once(p, &rr);
     if (rr.state != RZZST_DONE)
@@ -902,8 +947,8 @@ static LONG do_reset_start(Probe *p)
     char day[LEN_DATSTRING], date[LEN_DATSTRING], tim[LEN_DATSTRING];
     BPTR fh;
     ProbeLine *l;
-    LONG n;
-    BOOL same;
+    LONG n, rc;
+    BOOL same, ok;
 
     DateStamp(&dt.dat_Stamp);
     dt.dat_Format = FORMAT_DOS;
@@ -919,10 +964,18 @@ static LONG do_reset_start(Probe *p)
     Probe_Append(l, tim);
     Probe_Append(l, "\n");
     fh = Open(RESET_FILE, MODE_NEWFILE);
-    if (fh)
+    ok = (BOOL) (fh != 0);
+    if (ok)
     {
-        Write(fh, p->line, l->len);
-        Close(fh);
+        ok = (BOOL) (Write(fh, p->line, l->len) == l->len);
+        if (!Close(fh))
+            ok = FALSE;
+    }
+    if (!ok)
+    {
+        PrintFault(IoErr(), "*** cannot write " RESET_FILE " (RESET VERIFY needs it)");
+        DeleteFile(RESET_FILE);
+        return RETURN_FAIL;
     }
     say("reset   : the scene now renders again and again. RESET THE AMIGA NOW (Ctrl-Amiga-Amiga)\n"
         "          while it renders; after the boot run: ReflectorAARProbe RESET VERIFY\n");
@@ -946,36 +999,52 @@ static LONG do_reset_start(Probe *p)
             say_line(p);
         }
     } while (rr.state == RZZST_DONE);
-    if (rr.broke)
-        DeleteFile(RESET_FILE);     /* (no reset came: nothing for VERIFY) */
-    return render_failed(p, &rr);
+    /* here only without a reset (a reset never comes back): a Break, a
+     * render that failed or timed out -- nothing for VERIFY to check */
+    rc = render_failed(p, &rr);
+    if (DeleteFile(RESET_FILE))
+        say("          (" RESET_FILE " removed: no reset came)\n");
+    return rc;
+}
+
+/* RESET VERIFY, first: RESET START's marker, read and removed (one VERIFY
+ * per reset), before the library is opened. Without it there was no reset
+ * to check: RC 20 */
+static LONG read_reset_marker(Probe *p)
+{
+    BPTR fh;
+    LONG n;
+    ProbeLine *l;
+
+    fh = Open(RESET_FILE, MODE_OLDFILE);
+    if (!fh)
+    {
+        say("*** no " RESET_FILE ": RESET VERIFY checks a reset made during RESET START.\n"
+            "    Run ReflectorAARProbe RESET START, reset the Amiga while it renders, then VERIFY.\n");
+        return RETURN_FAIL;
+    }
+    n = Read(fh, p->io, sizeof(p->io) - 1);
+    Close(fh);
+    p->io[n > 0 ? n : 0] = 0;
+    while (n > 0 && (p->io[n - 1] == '\n' || p->io[n - 1] == '\r'))
+        p->io[--n] = 0;
+    copy_ident(p->resetText, (const char *) p->io);
+    DeleteFile(RESET_FILE);
+    l = line(p);
+    Probe_Append(l, "verify  : after ");
+    Probe_Append(l, p->resetText[0] ? p->resetText : "a RESET START (its file is empty)");
+    say_line(p);
+    return RETURN_OK;
 }
 
 /* RESET VERIFY: the renderer at once after the boot */
 static LONG do_reset_verify(Probe *p)
 {
     RenderRun rr;
-    BPTR fh;
-    LONG n, rc;
+    LONG rc;
     BOOL same;
     ProbeLine *l;
 
-    fh = Open(RESET_FILE, MODE_OLDFILE);
-    if (fh)
-    {
-        n = Read(fh, p->io, sizeof(p->io) - 1);
-        Close(fh);
-        p->io[n > 0 ? n : 0] = 0;
-        while (n > 0 && (p->io[n - 1] == '\n' || p->io[n - 1] == '\r'))
-            p->io[--n] = 0;
-        l = line(p);
-        Probe_Append(l, "verify  : after ");
-        Probe_Append(l, p->io);
-        say_line(p);
-        DeleteFile(RESET_FILE);
-    }
-    else
-        say("verify  : no RESET START was seen (no ResetCheck.txt): checking a fresh renderer\n");
     rr.stopAfterMs = 0;
     render_once(p, &rr);
     if (rr.state != RZZST_DONE)
@@ -1174,6 +1243,12 @@ static LONG run(Probe *p)
     if (rc != RETURN_OK)
         return rc;
     say(PROBE_VERS "\n");
+    if (p->mode == MODE_RESETCHECK)
+    {
+        rc = read_reset_marker(p);
+        if (rc != RETURN_OK)
+            return rc;
+    }
     err = Probe_ParseScene(probe_rzzt, probe_rzzt_words, &p->sc);
     if (err != PROBE_SCENE_OK)
     {
@@ -1187,10 +1262,14 @@ static LONG run(Probe *p)
     rc = open_library(p);
     if (rc == RETURN_OK)
         rc = alloc_renderer(p);
+    if (rc == RETURN_OK)
+        rc = check_break();             /* (a Ctrl-C during the allocation) */
     if (rc == RETURN_OK && p->mode == MODE_PING)
         return do_ping(p);
     if (rc == RETURN_OK)
         rc = send_scene(p);
+    if (rc == RETURN_OK)
+        rc = check_break();
     if (rc != RETURN_OK)
         return rc;
     p->pic.w = p->sc.w;

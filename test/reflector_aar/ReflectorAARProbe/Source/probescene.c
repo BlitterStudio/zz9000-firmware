@@ -1,6 +1,11 @@
 /*
  * probescene.c -- ReflectorAARProbe's fixed scene: Showcase.rsd, 640 x 512, quality Good.
- * Made by zz/tools/probe_scene.sh (zz/probe/probegen.c); do not edit.
+ * Made by Reflector's build, do not edit: zz/tools/probe_scene.sh runs
+ * zz/probe/probegen.c (both are in the probe source's Generator/; they
+ * build only inside Reflector's own tree, github.com/bubbob42/Reflector,
+ * a private repository). Reference/Digests.txt names the Reflector
+ * commit, and Test/test_probecore.c checks this data against the
+ * scene and reference files.
  *
  * The scene is a prepared Reflector scene as an RZZT stream (the
  * frame and the scene's blob for reflectorzz.library, opaque here);
