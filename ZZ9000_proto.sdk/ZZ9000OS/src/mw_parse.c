@@ -632,7 +632,7 @@ static int mw_valid_resident_indexed(const uint8_t *p, size_t bytes, int both)
         return 0;
     geometry = vertices * stride;
     padded = (count * 2U + 3U) & ~3U;
-    if (prefix + geometry + padded > MW_DRAW_RESIDENT_SLOT_BYTES ||
+    if (prefix + geometry + padded > mw_resident_slot_bytes(format) ||
         bytes != prefix + (action == MW_DRAW_RESIDENT_STORE ? geometry : 0U) +
                           (index_action == MW_DRAW_RESIDENT_STORE ? padded : 0U))
         return 0;
