@@ -668,6 +668,15 @@ two converter slots, shared with other fabric producers, and gets
 `AAR_E_BUSY` when both are in use. A 48,000 Hz stream bypasses conversion
 and can open if a card stream slot is free.
 
+The card route pulls an app ring in whole periods of `rate / 50` frames (882
+at 44,100 Hz) and counts a period it had to leave silent as a played
+underrun. When a tail shorter than a period is still queued and the write
+cursor is unchanged across two consecutive audio interrupts, the fabric
+plays the tail zero-padded without counting an underrun for that period.
+The startup check before the first interrupt does not start that timer.
+Short sounds can play and a stream can drain while its ring stays open.
+`aar_audio_close` detaches immediately and drops any audio still queued.
+
 On the `AUDIO=AHI` route, the runtime names the ring and its rate in
 `AUDIO_OPEN`. The launcher echoes that rate and sends it to `ahi.device`
 as the source frequency. AHI resamples to the selected unit's output rate

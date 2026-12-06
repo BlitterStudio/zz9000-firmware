@@ -917,6 +917,108 @@ static void scenario_excluded_underrun(void)
 	      "excluded: no rebase callback for a done slot", "");
 }
 
+/*
+ * The runtime marks an idle app ring's tail as done. The fabric plays it
+ * zero-padded without counting an underrun for that period, then counts
+ * silence again. A catch-up interrupt still has only one period ID.
+ */
+static void scenario_transient_done_tail(void)
+{
+	static const uint8_t zero[AUDIO_TX_BUFFER_SIZE];
+	const uint32_t tail = TICK_BYTES / 2U;
+	const uint32_t periods = AUDIO_TX_BUFFER_SIZE / TICK_BYTES;
+	uint32_t seq, underruns, rebases, audible = 0U, p, i;
+	int flush_period = -1;
+
+	fabric_reset_state();
+	model_init(&g_model_c, 48000U, 2U, SDK_AUDIO_SAMPLE_FORMAT_S16LE);
+	model_publish(&g_model_c, tail);
+	g_dma_count = 0U;
+	memset(g_fabric_tx, 0, AUDIO_TX_BUFFER_SIZE);
+	(void)audio_fabric_producer_attach(AUDIO_FABRIC_SLOT_MAILBOX,
+	                                   &g_ops_c);
+	check(audio_fabric_producer_go_live_when_ready(
+			AUDIO_FABRIC_SLOT_MAILBOX, 1) != 0,
+	      "transient done: first write activates producer", "");
+	check(g_model_c.snapshot_calls != 0U && g_model_c.snapshot_seq == 0U,
+	      "period counter: priming does not observe a period", "");
+	/* The tail waits: nothing is staged and the silence is owed. */
+	for (i = 0U; i < 3U; i++) {
+		dma_tick(1);
+		audio_fabric_isr();
+	}
+	check(g_model_c.staged == 0U,
+	      "transient done: partial tail waits for a period or a write",
+	      fmt("staged=%llu", (unsigned long long)g_model_c.staged));
+	check(memcmp(g_fabric_tx, zero, sizeof(zero)) == 0,
+	      "transient done: nothing audible while the tail waits", "");
+	underruns = audio_fabric_slot_underruns(AUDIO_FABRIC_SLOT_MAILBOX);
+	rebases = g_model_c.underrun_calls;
+	check(underruns != 0U,
+	      "transient done: a waiting tail is owed silence", "");
+
+	/* The one period in which the runtime says done. */
+	g_model_c.done_once = 1;
+	seq = g_model_c.snapshot_seq;
+	dma_tick(1);
+	audio_fabric_isr();
+	check(g_model_c.snapshot_seq == seq + 1U,
+	      "period counter: one per interrupt", "");
+	check(audio_fabric_isr_seq() == 0U,
+	      "period counter: sequence is not visible outside interrupt", "");
+	check(g_model_c.staged == tail,
+	      "transient done: the tail is pulled once",
+	      fmt("staged=%llu tail=%u", (unsigned long long)g_model_c.staged,
+	          tail));
+	/* A waiting tick owes two periods (the rebase and the fill). The flush
+	 * tick has no rebase, and the catch-up fill adds at most one silent
+	 * period behind the tail: the tail's own period is not owed. */
+	check(g_model_c.underrun_calls == rebases,
+	      "transient done: no rebase in the flushed period", "");
+	check(audio_fabric_slot_underruns(AUDIO_FABRIC_SLOT_MAILBOX) <= underruns + 1U,
+	      "transient done: the flushed period is not owed silence",
+	      fmt("before=%u after=%u", underruns,
+	          audio_fabric_slot_underruns(AUDIO_FABRIC_SLOT_MAILBOX)));
+	for (p = 0U; p < periods; p++) {
+		if (memcmp(&g_fabric_tx[p * TICK_BYTES], zero, TICK_BYTES) == 0)
+			continue;
+		audible++;
+		flush_period = (int)p;
+	}
+	check(audible == 1U && flush_period >= 0,
+	      "transient done: exactly one period carries the tail",
+	      fmt("audible=%u", audible));
+	if (flush_period >= 0) {
+		const uint8_t *at = &g_fabric_tx[(uint32_t)flush_period * TICK_BYTES];
+		int same = 1;
+
+		for (i = 0U; i < TICK_BYTES; i++) {
+			uint8_t want = 0U;
+
+			if (i < tail)
+				pcm_byte(&want, i, 0);
+			same = same && at[i] == want;
+		}
+		check(same, "transient done: the tail plays, zero-padded", "");
+	}
+
+	/* Afterwards the ring is empty and not done: the silence is owed again. */
+	dma_tick(1);
+	audio_fabric_isr();
+	check(g_model_c.staged == tail,
+	      "transient done: nothing more to pull", "");
+	check(audio_fabric_slot_underruns(AUDIO_FABRIC_SLOT_MAILBOX) > underruns,
+	      "transient done: the silence after the flush counts again", "");
+
+	/* One interrupt that fills several periods is still one period of the
+	 * counter the producers read. */
+	dma_tick(4);
+	seq = g_model_c.snapshot_seq;
+	audio_fabric_isr();
+	check(g_model_c.snapshot_seq == seq + 1U,
+	      "period counter: a catch-up interrupt is one period", "");
+}
+
 /* A snapshot that fails mid-fill-loop silences only the remaining
  * periods of that IRQ (the pump's mid-loop behavior); the next ISR's
  * top-of-loop snapshot drops the slot outright -- an abrupt unbind
@@ -1479,6 +1581,7 @@ int main(int argc, char **argv)
 	scenario_formatter();
 	scenario_terminal_fault_tail();
 	scenario_excluded_underrun();
+	scenario_transient_done_tail();
 	scenario_snapshot_midloop();
 	scenario_ring_authority();
 	scenario_coherent_source_keeps_dirty_pcm();

@@ -30,6 +30,16 @@ retirement and underrun state. A late, paused, absent, or malformed source
 contributes silence for that period. Its underrun counter changes without
 blocking the other slots.
 
+`audio_fabric_isr_seq()` returns a nonzero period ID during the interrupt
+and zero during main-loop priming. Catch-up snapshots within an interrupt
+see the same ID. The compositor pulls whole periods of
+`rate / 50` source frames. A source whose tail is shorter than a period
+reports itself `done` to have that tail pulled zero-padded. A `done` that
+lasts one snapshot pulls the tail once, and the underrun counter leaves the
+slot alone for that period only. An AAR app ring does this after a sound
+ended and a whole period passed without a write; the details are in the
+[app runtime guide](app-runtime.md#app-interface).
+
 The slot table has four entries.
 
 | Slot | Producer | Availability |
