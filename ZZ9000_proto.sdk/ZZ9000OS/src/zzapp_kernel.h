@@ -6,6 +6,7 @@
 #ifndef ZZAPP_KERNEL_H
 #define ZZAPP_KERNEL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef ZZAPP_PERF_COUNTERS
@@ -154,11 +155,15 @@ typedef struct {
 } zzapp_arm_frame_t;
 /* FRAME_BYTES in zzapp_kernel_asm.S copies this struct. */
 _Static_assert(sizeof(zzapp_arm_frame_t) == 328, "exception frame size");
+_Static_assert(offsetof(zzapp_arm_frame_t, vfp) == 12 &&
+               offsetof(zzapp_arm_frame_t, r) == 272 &&
+               offsetof(zzapp_arm_frame_t, exception_lr) == 324,
+               "SVC debug snapshot offsets");
 
-/* The exception handler uses this scratch stack below frame while saving
- * the current context. */
+/* The scheduler restores frame. The SVC vector records pre-call user state
+ * separately so a parked SYS continuation can be inspected without resuming. */
 typedef struct {
-	uint32_t exception_stack[sizeof(zzapp_arm_frame_t) / sizeof(uint32_t)];
+	zzapp_arm_frame_t debug_svc;
 	zzapp_arm_frame_t frame;
 } zzapp_thread_context_t;
 
@@ -255,6 +260,8 @@ typedef struct {
 	uint8_t yield_pending;
 	/* 1 while the pid is on the kernel's run list (not STOPPED). */
 	uint8_t in_run;
+	uint8_t debug_halt;
+	uint8_t debug_paused;
 	uint32_t quantum_left;
 	uint64_t user_ticks;
 	uint64_t svc_ticks;
@@ -410,6 +417,10 @@ zzapp_arm_frame_t *zzapp_kernel_switch_frame(zzapp_kernel_t *kernel,
 /* Runtime glue in zzapp_host.c, called by the SVC vector after an API
  * call: returns the selected return frame. */
 zzapp_arm_frame_t *zzapp_kernel_svc_return(zzapp_arm_frame_t *frame);
+/* Called on core 1 with IRQs masked. A debug hold does not change the
+ * thread's wait state or the context that the scheduler will restore. */
+int zzapp_kernel_debug_hold(zzapp_kernel_t *kernel, uint32_t pid);
+void zzapp_kernel_debug_resume(zzapp_kernel_t *kernel, uint32_t pid);
 int zzapp_kernel_block(zzapp_kernel_t *kernel, uint32_t pid);
 /* Atomically release API lock, snapshot now, and enter SLEEPING under IRQ
  * mask. The sleep lasts at least `sleep_us` microseconds of
