@@ -477,7 +477,7 @@ All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The se
 | Module | `0x0a00` MODULE_STATUS |
 | Video | `0x0b00`–`0x0b03` reserved (retired video-session ops, answered `ZZ9K_STATUS_UNSUPPORTED`); `0x0b04`–`0x0b10` media-session begin/write/decode/audio-read/present/discard/status/audio-bind/audio-unbind/close/output-config/subpicture/refresh |
 
-The voice engine opcodes `0x0518` through `0x051b` dispatch in firmware on both buses. The audio service descriptor covers them (28 opcodes through `0x051b`) and sets `ZZ9K_SERVICE_FLAG_AUDIO_VOICE` and `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` on Zorro III. The flags are not set on Zorro II yet, because the engine has not been tested on a Zorro II machine. See [zz9k-voice.md](zz9k-voice.md).
+The voice engine opcodes `0x0518` through `0x051b` dispatch in firmware on both buses. The audio service descriptor covers them (28 opcodes through `0x051b`) and sets `ZZ9K_SERVICE_FLAG_AUDIO_VOICE` and `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` on Zorro III and on Zorro II. See [zz9k-voice.md](zz9k-voice.md), whose Zorro II section describes the host-window limit there.
 
 `ZZ9K_OP_MODULE_STATUS` takes a 48-byte `ZZ9KModuleStatusRequestPayload`:
 the only nonzero field is the big-endian zero-based `index`. It returns a
@@ -1659,13 +1659,15 @@ client 0, so only a task without an opener could mix it with `ZZ9KCall()`
 uploads on one session.
 
 The mailbox opcodes are `ZZ9K_OP_AUDIO_VOICE_OPEN` (`0x0518`), `_CLOSE`
-(`0x0519`), `_RESET` (`0x051a`) and `_UPLOAD` (`0x051b`). The firmware sets
-`ZZ9K_SERVICE_FLAG_AUDIO_VOICE` on Zorro III and does not set it on Zorro II
-yet, so a client on a card without the flag tries Open and handles the
-refusal; see the discovery section of the voice guide. The stereo sample
-formats have their own flag, `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` (bit 29),
-which the firmware sets on Zorro III with the voice flag; the voice guide
-describes the formats and the timing helpers in `zz9k/voice.h`.
+`(0x0519`), `_RESET` (`0x051a`) and `_UPLOAD` (`0x051b`). The firmware sets
+`ZZ9K_SERVICE_FLAG_AUDIO_VOICE` on Zorro III and on Zorro II. Firmware without
+the voice engine answers Open with `ZZ9K_STATUS_UNSUPPORTED`. On Zorro II an
+open can also answer `ZZ9K_STATUS_NO_MEMORY` when the host window has no room
+for the session buffers. See the discovery section of the voice guide. The
+stereo sample formats have their own flag,
+`ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` (bit 29), reported with the voice flag;
+the voice guide describes the formats and the timing helpers in
+`zz9k/voice.h`.
 
 ## Decompression Jobs
 

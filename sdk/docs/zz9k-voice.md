@@ -630,8 +630,8 @@ and 4 bytes in S16S.
   partial frame, because the length is rounded down.
 
 Firmware advertises the formats with `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO`
-(see [Discovery](#discovery)). It sets the flag on Zorro III, together with
-`ZZ9K_SERVICE_FLAG_AUDIO_VOICE`, and not on Zorro II.
+(see [Discovery](#discovery)). It sets the flag together with
+`ZZ9K_SERVICE_FLAG_AUDIO_VOICE`, on Zorro III and on Zorro II.
 
 ## Timing helpers
 
@@ -789,14 +789,19 @@ does not use the window. See [zz9k-zorro2-services.md](zz9k-zorro2-services.md)
 for the window sizes of each layout and the other clients that compete for
 it. A 4096-record ring needs more than the 16 KiB window.
 
+When the window cannot supply the three buffers, `zz9k_voice_open()` answers
+`ZZ9K_STATUS_NO_MEMORY` before it sends the open request. A client can then ask
+for a smaller ring and staging buffer, within the ranges above, and try again
+at the cost of more upload round trips.
+
 ## Discovery
 
 The firmware sets `ZZ9K_SERVICE_FLAG_AUDIO_VOICE` (bit 28 of the audio
-service flags, printed as `audio-voice`) on Zorro III. It does not set the
-flag on Zorro II yet, because the engine has not been tested on a Zorro II
-machine. The audio service opcode count is 28 and covers `0x0500` to
-`0x051B`, including the voice opcodes. The opcodes dispatch on both buses
-regardless of the flag.
+service flags, printed as `audio-voice`) on Zorro III and on Zorro II. The
+audio service opcode count is 28 and covers `0x0500` to `0x051B`, including
+the voice opcodes. The opcodes dispatch on both buses regardless of the flag.
+On Zorro II the flag says the engine is present, not that a session fits; see
+[Zorro II](#zorro-ii).
 
 A client should check the flag first, as it does for other optional services.
 A client that opens without checking handles the refusal:
@@ -812,7 +817,7 @@ The stereo sample formats have their own flag,
 `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` (bit 29, printed as
 `audio-voice-stereo`), reported together with `audio-voice`. A client that
 wants S8S or S16S samples checks it and defines only the mono formats when it
-is clear. Firmware with stereo support sets the flag on Zorro III together
+is clear. Firmware with stereo support sets the flag on both buses together
 with `audio-voice`. Earlier firmware with the voice engine plays both formats
 but never sets the flag, so a client does not use them there. A firmware
 without the stereo support refuses a DEFINE in format 2 or 3 with
@@ -1046,7 +1051,34 @@ record latency read 160 to 320 ms. The engine rate measured against the 68k
 EClock read 47790 to 47989 Hz. That spread comes from the EClock comparison
 and the status sampling, not from a measured DAC rate.
 
-Zorro II has not been tested. The flag stays clear there until it is.
+The kit's `zz9k-voiceplay` then ran on two Zorro II machines with the 4 MiB
+aperture: the tool built from firmware `5941f17f` with `zz9k.library` 2.44,
+which printed engine features `0x8f`. The testers reported what they heard.
+Nobody recorded the output except for the eight-voice run, a video of which
+shows the eight expected tones.
+
+| Machine | Run | Heard | Smallest scheduling margin | Largest firmware poll gap |
+| --- | --- | --- | ---: | ---: |
+| Not reported | Clicks, standard and low-latency | Yes | 140 ms, 40 ms | 0.66 ms, 2.6 ms |
+| | Four-voice module, linear, two runs | Yes | 158 ms, 99 ms | 3.1 ms, 0.74 ms |
+| | Eight voices at `RATE=96000` | Yes | 160 ms | 0.67 ms |
+| | 32 stereo voices with churn, ramp and limiter, standard and low-latency | Not at an audible pitch: the tones were 21 to 118 Hz | 120 ms, 20 ms | 3.6 ms, 4.1 ms |
+| A2000TX, 68030 at 66 MHz | Clicks, standard, 15 s | Yes | 80 ms | 0.72 ms |
+
+Every run reported zero late, rejected, underrun and dropped records and no
+ring-full waits. The 68k time per tick averaged 0.12 to 0.37 ms for the clicks,
+the module and the eight voices. The 32-voice churn runs restarted all 32
+voices every tick and averaged 3.2 ms, with a maximum of 21 ms. At the default
+`RATE` of 22050 the eight voices play tones of 22 to 86 Hz, which the tester
+heard as a slight hum or silence, the same as the 32-voice runs.
+
+On the A2000TX the other seven kit tests were refused at open because another
+client held the host window. The click run above was made with
+`ENV:ZZ9K_DISABLE_OFFLOAD` set, which keeps the ZZ9000 AmiSSL provider out of
+the window.
+
+Not run on Zorro II: the 32-voice load at an audible pitch, a disk copy under
+load during playback, the 2 MiB aperture, and the AHI hardware-mixing modes.
 
 ### Volume ramps
 
@@ -1191,8 +1223,8 @@ listener heard both as clean with no clear difference. This is a listening
 check of the effect handling, not a measurement of the ramp.
 
 Still open after these four pairs: the held oversampling and envelope
-listening, and Zorro II. These sessions do not qualify any of them. Full-load
-video and window-open timing were measured separately, see the next section.
+listening, which these sessions do not qualify. Full-load video and
+window-open timing were measured separately, see the next section.
 
 ### Low-latency sessions
 
