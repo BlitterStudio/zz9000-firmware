@@ -30,9 +30,9 @@ retirement and underrun state. A late, paused, absent, or malformed source
 contributes silence for that period. Its underrun counter changes without
 blocking the other slots.
 
-`audio_fabric_isr_seq()` counts those interrupts, one per call. A producer
-reads it in its snapshot to tell one period from the snapshots the catch-up
-fill takes of the same period. The compositor pulls whole periods of
+`audio_fabric_isr_seq()` returns a nonzero period ID during the interrupt
+and zero during main-loop priming. Catch-up snapshots within an interrupt
+see the same ID. The compositor pulls whole periods of
 `rate / 50` source frames. A source whose tail is shorter than a period
 reports itself `done` to have that tail pulled zero-padded. A `done` that
 lasts one snapshot pulls the tail once, and the underrun counter leaves the

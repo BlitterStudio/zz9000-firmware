@@ -6334,6 +6334,10 @@ static int audio_tail_hand_over(struct zzapp_service_runtime *state,
 				uint64_t produced, uint64_t staged,
 				uint32_t isr_seq)
 {
+	/* Priming runs in the main loop, not at a period boundary. */
+	if (isr_seq == 0U)
+		return 0;
+
 	if (!state->audio_tail_valid ||
 	    state->audio_tail_produced != produced) {
 		state->audio_tail_valid = 1U;

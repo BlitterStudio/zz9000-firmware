@@ -109,6 +109,22 @@ static void test_stream_filling_its_period(void)
     assert(g_read_frame == 6U * 882U);
 }
 
+static void test_priming_before_interrupt(void)
+{
+    uint32_t whole = period_bytes(48000U);
+    int done, staged;
+
+    ring_open(48000U);
+    publish(480U);
+    done = period(0U, whole, &staged); /* main-loop priming */
+    assert(done == 0 && staged == 0);
+    done = period(101U, whole, &staged); /* first IRQ, no elapsed period */
+    assert(done == 0 && staged == 0);
+    publish(480U);
+    done = period(102U, whole, &staged);
+    assert(done == 0 && staged == 1 && g_read_frame == 960U);
+}
+
 /* The catch-up fill snapshots the same period again: that is not a period
  * that passed. */
 static void test_same_period_snapshots(void)
@@ -175,6 +191,7 @@ int main(void)
     svc_env_init(8U, 0U, NULL);
     test_short_sound();
     test_stream_filling_its_period();
+    test_priming_before_interrupt();
     test_same_period_snapshots();
     test_sound_after_sound();
     test_wrap_in_the_tail();

@@ -918,13 +918,9 @@ static void scenario_excluded_underrun(void)
 }
 
 /*
- * An app ring hands a tail shorter than a period over as done for the one
- * period in which it is flushed: the app runtime does that after a sound
- * ended and a whole period passed without a write (audio_ring_snapshot in
- * zzapp_services.c). The compositor pulls that tail zero-padded, the slot's
- * underrun counter does not move for that period, and the silence owed
- * afterwards is counted again. The period counter advances once per
- * interrupt, also when one interrupt fills several periods.
+ * The runtime marks an idle app ring's tail as done. The fabric plays it
+ * zero-padded without counting an underrun for that period, then counts
+ * silence again. A catch-up interrupt still has only one period ID.
  */
 static void scenario_transient_done_tail(void)
 {
@@ -944,6 +940,8 @@ static void scenario_transient_done_tail(void)
 	check(audio_fabric_producer_go_live_when_ready(
 			AUDIO_FABRIC_SLOT_MAILBOX, 1) != 0,
 	      "transient done: first write activates producer", "");
+	check(g_model_c.snapshot_calls != 0U && g_model_c.snapshot_seq == 0U,
+	      "period counter: priming does not observe a period", "");
 	/* The tail waits: nothing is staged and the silence is owed. */
 	for (i = 0U; i < 3U; i++) {
 		dma_tick(1);
@@ -961,11 +959,13 @@ static void scenario_transient_done_tail(void)
 
 	/* The one period in which the runtime says done. */
 	g_model_c.done_once = 1;
-	seq = audio_fabric_isr_seq();
+	seq = g_model_c.snapshot_seq;
 	dma_tick(1);
 	audio_fabric_isr();
-	check(audio_fabric_isr_seq() == seq + 1U,
+	check(g_model_c.snapshot_seq == seq + 1U,
 	      "period counter: one per interrupt", "");
+	check(audio_fabric_isr_seq() == 0U,
+	      "period counter: sequence is not visible outside interrupt", "");
 	check(g_model_c.staged == tail,
 	      "transient done: the tail is pulled once",
 	      fmt("staged=%llu tail=%u", (unsigned long long)g_model_c.staged,
@@ -1013,9 +1013,9 @@ static void scenario_transient_done_tail(void)
 	/* One interrupt that fills several periods is still one period of the
 	 * counter the producers read. */
 	dma_tick(4);
-	seq = audio_fabric_isr_seq();
+	seq = g_model_c.snapshot_seq;
 	audio_fabric_isr();
-	check(audio_fabric_isr_seq() == seq + 1U,
+	check(g_model_c.snapshot_seq == seq + 1U,
 	      "period counter: a catch-up interrupt is one period", "");
 }
 

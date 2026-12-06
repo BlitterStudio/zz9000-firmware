@@ -670,13 +670,12 @@ and can open if a card stream slot is free.
 
 The card route pulls an app ring in whole periods of `rate / 50` frames (882
 at 44,100 Hz) and counts a period it had to leave silent as a played
-underrun. A tail shorter than a period is the end of a sound once a whole
-period passed without a write: the runtime hands it over as done for that
-one period, and the fabric plays it zero-padded without counting an
-underrun. A sound shorter than 20 ms therefore plays, and a stream drains
-while its ring stays open. A stream that writes at least once per period is
-never handed over early. `aar_audio_close` detaches at once and drops a
-tail that has not waited a period.
+underrun. When a tail shorter than a period is still queued and the write
+cursor is unchanged across two consecutive audio interrupts, the fabric
+plays the tail zero-padded without counting an underrun for that period.
+The startup check before the first interrupt does not start that timer.
+Short sounds can play and a stream can drain while its ring stays open.
+`aar_audio_close` detaches immediately and drops any audio still queued.
 
 On the `AUDIO=AHI` route, the runtime names the ring and its rate in
 `AUDIO_OPEN`. The launcher echoes that rate and sends it to `ahi.device`
