@@ -728,6 +728,49 @@ present. If the client never replies or a LATEST frame never latches within
 30 s, firmware records a timeout result without releasing the buffer.
 An acknowledgement timestamp is not a physical scanout measurement.
 
+**Same-format window copy.** On Zorro III, an AAR client can stage a
+same-format window frame in a Picasso96 bitmap without reading the pixels
+over Zorro. The app keeps its stable display buffer. The client locks its
+staging bitmap for the copy,
+then uses Picasso96 `BltBitMapRastPort` to draw into the window with the
+normal layer clipping. The firmware copy does not convert pixels, manage
+layers, or acknowledge the app's flip.
+
+The private register block starts at `cd_BoardAddr + 0x11c`, in the
+firmware-serviced register page rather than the direct FPGA register page.
+The offsets below are relative to `cd_BoardAddr`. The client checks support
+with an aligned 32-bit read of `0x12c`; the upper word must be `0x4152`.
+Zorro II and older firmware return zero there. This check is independent
+of the AAR and mailbox ABI versions.
+
+| Offset | Access | Value |
+| --- | --- | --- |
+| `0x11c` | write 16-bit | Upper word of source board offset |
+| `0x11e` | write 16-bit | Lower word of source board offset |
+| `0x120` | write 16-bit | Upper word of destination board offset |
+| `0x122` | write 16-bit | Lower word of destination board offset |
+| `0x124` | write 16-bit | Source pitch in bytes |
+| `0x126` | write 16-bit | Destination pitch in bytes |
+| `0x128` | write 16-bit | Bytes to copy per row, 1 to 16384 |
+| `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
+| `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
+
+Both address fields use SDK board offsets: the ARM address is the offset
+plus `ADDR_ADJ`. Each pitch must be at least the copy width. Each span
+extends from the first byte through the last copied byte, including any
+gaps between rows, and the spans must not overlap. The source must start
+at a live host-heap allocation that covers its span. The destination must
+fit in Picasso96 VRAM or start at a live host-heap allocation that covers
+its span. Fixed control reservations are excluded. Firmware validates both
+spans before writing any bytes and leaves row padding untouched.
+
+The client serializes the parameter writes, commit and status read with
+other users of this register block, and keeps both buffers live through
+completion. Firmware completes the copy before serving the status read;
+there is no pending state to poll. If support is absent, the format or
+staging bitmap is unsuitable, or the copy is refused, the client uses its
+CPU window presentation path.
+
 `aar_display_set_menu` is optional and requires both DISPLAY and INPUT.
 Firmware checks that the surface ID names the app's active display. The SVC
 copies the app's entry array and bounded labels before the service uses them.
