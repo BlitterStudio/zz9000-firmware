@@ -82,6 +82,7 @@ void Xil_AssertNonVoid() {}
 #include "sdk_aperture_layout.h"
 #include "sdk_palette.h"
 #include "surface_allocator.h"
+#include "aar_window_copy.h"
 #include "mmu_page.h"
 #include "minigl_ring_window.h"
 #include "zzapp_as.h"
@@ -675,6 +676,11 @@ static void init_storage_services() {
 		fw_update_cleanup_backups();
 		sd_boot_init();
 	}
+}
+
+static uint8_t *aar_window_copy_card_ptr(uint32_t address)
+{
+	return (uint8_t *)(uintptr_t)address;
 }
 
 typedef char z2_gfxdata_must_fit_template_scratch[
@@ -1532,6 +1538,8 @@ int main() {
 	uint16_t blitter_user1 = 0;
 	uint16_t blitter_user2 = 0;
 	int16_t blitter_user3 = 0;	// line Bresenham work-variable seed
+	struct aar_window_copy_args aar_copy = {0};
+	uint32_t aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 	// REG_ZZ_VCAP_GEOMETRY_WIDTH, consumed by the next COMMIT
 	struct vcap_geometry_reg vcap_geometry_reg = { 0, 0 };
 
@@ -2557,6 +2565,50 @@ int main() {
 					audio_set_interrupt_mask(mask);
 					break;
 				}
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_HI:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_LO:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_HI:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_LO:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH:
+					if (z3)
+						aar_copy.src_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_PITCH:
+					if (z3)
+						aar_copy.dst_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES:
+					if (z3)
+						aar_copy.row_bytes = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROWS:
+					if (z3) {
+						aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+						if (aar_window_copy_rows(&aar_copy, (uint16_t)zdata,
+									 aar_window_copy_card_ptr)) {
+							/* Complete the DDR stores before the
+							 * Zorro write ACK lets the host proceed. */
+							__asm__ volatile("dsb st" ::: "memory");
+							aar_copy_status = ZZ_AAR_WINDOW_COPY_OK;
+						}
+					}
+					break;
 				case REG_ZZ_SDK_DOORBELL:
 					sdk_mailbox_register_events |= SDK_MAILBOX_EVENT_DOORBELL;
 					sdk_diag_doorbell_count++;
@@ -2818,6 +2870,10 @@ int main() {
 						break;
 					case REG_ZZ_SDK_DIAG_ZADDR:
 						data = sdk_diag_last_reg_write_raw_addr;
+						break;
+					case REG_ZZ_AAR_WINDOW_COPY_STATUS:
+						if (z3)
+							data = ZZ_AAR_WINDOW_COPY_MAGIC | aar_copy_status;
 						break;
 					case REG_ZZ_USB_STATUS:
 						data = usb_status << 16;
@@ -3214,6 +3270,8 @@ int main() {
 				if (!amiga_reset_seen) {
 					minigl_begin_amiga_reset();
 					amiga_reset_seen = 1;
+					aar_copy = (struct aar_window_copy_args){0};
+					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 					videocap_backing_arm_pending = 1;
 				}
 			} else {
