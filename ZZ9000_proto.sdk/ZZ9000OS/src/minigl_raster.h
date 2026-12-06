@@ -221,6 +221,9 @@ void minigl_raster_set_wire_extra_units(const float *extra);
 void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
                                 uint32_t count, uint32_t flags,
                                 const uint32_t *edge_mask);
+struct mw_packed_indexed;
+/* Draw a validated packed XYZ triangle list, keeping the indices for assembly. */
+void minigl_raster_draw_wire_v9_indexed(const struct mw_packed_indexed *draw);
 /* 1: drawn on hardware.  0: not started, the caller draws it the general
  * way.  -1: hardware accepted the draw and then refused it; the caller
  * decodes into `scratch` and calls minigl_raster_cpu_redraw. */

@@ -244,6 +244,11 @@ which the library uses when a polygon mode other than `GL_FILL` is set and
 when a draw has texture units 2 to 5 enabled. The module lowers those into
 the same triangles and applies the rule above to them.
 
+For packed indexed triangle lists with XYZ positions, the module can reuse a
+vertex's transformed data wherever the same index appears in the draw. This
+also works with lighting and texture coordinate generation. Clipping and
+flat shading follow the same rules as for triangle lists sent without indices.
+
 Both passes of the lightmap path carry the flat colour. The first pass of a
 secondary-colour draw carries the flat primary colour and the second the flat
 secondary colour. The packed draw fast path applies the rule too. The older
