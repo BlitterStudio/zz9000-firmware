@@ -1147,9 +1147,11 @@ diagnostic record.
 `AAR_CB_DBG_CAPS` starts at zero. Once `HALT` has stopped the app, the
 firmware reports `AAR_DBG_CAP_BREAK` if core 1 can claim its Cortex-A9
 monitor debug bank. Firmware leaves this bit clear if debug permissions
-are disabled or the bank is already in use. Do not start a JTAG debug
-session while a claim is using monitor debug. The firmware does not change
-debug authentication or enable external halting.
+are disabled, a debugger already owns the bank, or a comparator is
+enabled. Disabled comparators can hold nonzero values after reset; those
+values do not reserve the bank. Do not start a JTAG debug session while
+a claim uses monitor debug. The firmware does not change debug
+authentication or enable external halting.
 
 `BREAK_ADD` and `BREAK_REMOVE` require a stopped app. Give kind 4 and a
 four-byte-aligned address. An unsupported kind or alignment returns

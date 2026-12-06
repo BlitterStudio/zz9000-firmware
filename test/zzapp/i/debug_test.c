@@ -19,8 +19,10 @@ struct xil_cache_mock_state g_xil_cache_mock;
 static int cpu_id = 1;
 int smp_cpu_id(void) { return cpu_id; }
 
-static uint32_t dscr, claims, ifsr, auth = 0x11U;
-static uint32_t bvr[6], bcr[6];
+static uint32_t dscr = 0x03000002U, claims, ifsr, auth = 0xffU;
+/* Values read from core 1 before claiming its idle monitor on the A4000. */
+static uint32_t bvr[6] = { 0U, 0U, 0x4080U, 0x40000U, 0x20000004U, 8U };
+static uint32_t bcr[6] = { 0U, 0x20U };
 static int no_mismatch;
 
 uint32_t zzapp_test_cp14_read(unsigned n, unsigned m, unsigned op)
@@ -42,7 +44,7 @@ uint32_t zzapp_test_cp14_read(unsigned n, unsigned m, unsigned op)
         return 0U;
     if (n == 7U && op == 6U) {
         switch (m) {
-        case 8: return 3U;
+        case 8: return 0xffU;
         case 9: return claims;
         case 14: return auth;
         }
@@ -241,7 +243,7 @@ static void breakpoint_commands(zzapp_rec_t *app, zzapp_rec_t *peer)
 
     cmd(app, 115U, AAR_DBG_CONTINUE, 0, 0, AAR_OK, 0);
     dispatch(&frame, (int)app->hdr.pid);
-    assert(bvr[0] == pc && bcr[0] == 0x1e5U && !bcr[1] && !bcr[5]);
+    assert(bvr[0] == pc && bcr[0] == 0x1e5U && !(bcr[1] & 1U) && !bcr[5]);
     cmd(app, 116U, AAR_DBG_BREAK_REMOVE, pc, 4, AAR_E_BUSY, 0);
     frame.exception_lr = pc + 4U;
     frame.r[0] = 0xfedcba98U;
@@ -328,7 +330,7 @@ static void restart_and_gates(zzapp_rec_t *peer)
     cmd(peer, 6U, AAR_DBG_BREAK_ADD, VA, 4, AAR_E_NOSYS, 0);
     cmd(peer, 7U, AAR_DBG_DETACH, 0, 0, AAR_OK, 0);
 
-    auth = 0x11U;
+    auth = 0xffU;
     claims = 1U;
     bvr[0] = 0x87654320U;
     bcr[0] = 0x1e3U;
@@ -336,14 +338,19 @@ static void restart_and_gates(zzapp_rec_t *peer)
     assert(word(peer, AAR_CB_DBG_CAPS) == 0U && claims == 1U);
     assert(bvr[0] == 0x87654320U && bcr[0] == 0x1e3U);
     cmd(peer, 9U, AAR_DBG_DETACH, 0, 0, AAR_OK, 0);
-    claims = bvr[0] = bcr[0] = 0U;
+    claims = 0U;
+    cmd(peer, 10U, AAR_DBG_HALT, 0, 0, AAR_OK, 0);
+    assert(word(peer, AAR_CB_DBG_CAPS) == 0U && !claims);
+    assert(bvr[0] == 0x87654320U && bcr[0] == 0x1e3U);
+    cmd(peer, 11U, AAR_DBG_DETACH, 0, 0, AAR_OK, 0);
+    bvr[0] = bcr[0] = 0U;
 
     no_mismatch = 1;
-    cmd(peer, 10U, AAR_DBG_HALT, 0, 0, AAR_OK, 0);
+    cmd(peer, 12U, AAR_DBG_HALT, 0, 0, AAR_OK, 0);
     assert(word(peer, AAR_CB_DBG_CAPS) == AAR_DBG_CAP_BREAK);
     cmd(peer, 13U, AAR_DBG_STEP, 0, 0, AAR_E_NOSYS, 0);
-    cmd(peer, 11U, AAR_DBG_BREAK_ADD, VA, 4, AAR_OK, 0);
-    cmd(peer, 12U, AAR_DBG_CONTINUE, 0, 0, AAR_OK, 0);
+    cmd(peer, 14U, AAR_DBG_BREAK_ADD, VA, 4, AAR_OK, 0);
+    cmd(peer, 15U, AAR_DBG_CONTINUE, 0, 0, AAR_OK, 0);
     dispatch(&frame, (int)peer->hdr.pid);
     assert(bcr[0] == 0x1e5U);
     cpu_id = 0;

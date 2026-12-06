@@ -166,8 +166,9 @@ static int monitor_acquire(void)
         (dscr & DBG_DSCR_BUSY) || DBG_READ(7, 9, 6) ||
         !(DBG_READ(7, 8, 6) & DBG_CLAIM_SELF) || DBG_READ(0, 7, 0))
         return 0;
+    /* A9 can reset with nonzero BVR and BCR contents in disabled slots. */
     for (i = 0U; i <= ZZAPP_DEBUG_BREAK_MAX; i++)
-        if (read_bp(i, 1) || read_bp(i, 0))
+        if (read_bp(i, 1) & 1U)
             return 0;
     if ((DBG_READ(0, 0, 7) | DBG_READ(0, 1, 7) |
          DBG_READ(0, 2, 7) | DBG_READ(0, 3, 7)) & 1U)
