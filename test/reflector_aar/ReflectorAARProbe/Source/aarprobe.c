@@ -23,7 +23,10 @@
  *   operator resets it); leaves PROGDIR:ResetCheck.txt for VERIFY, and
  *   removes it again when it ends without a reset. RESET VERIFY, after the
  *   boot: needs that file; the renderer at once, one render, its timings
- *   from the probe's start and its picture.
+ *   from the probe's start and its picture. The file goes once the check
+ *   has a result (a picture compared, or the card failing); a failure
+ *   before that (another library in memory, no card) keeps it, so VERIFY
+ *   can run again once the cause is fixed.
  * PING: the card's round trip instead of a render: RUNS (20) PINGs of that
  *   many bytes through the library's own path (RZZ_TestTagList), polled,
  *   and on the AAR backend signalled too; median, min, max. Only where the
@@ -82,7 +85,7 @@
 #include "probecore.h"
 #include "probescene.h"
 
-#define PROBE_VERS  "ReflectorAARProbe 1.1 (06.12.2026)"
+#define PROBE_VERS  "ReflectorAARProbe 1.2 (06.12.2026)"
 const char g_VerTag[] = "$VER: " PROBE_VERS;     /* (not static: kept) */
 
 #define TEMPLATE    "RUNS/K/N,LOAD/K,IDLE/K/N,TO/K,STOP/K/N,RESET/K,PING/K/N,LIB/K,REF/K,RESIDENT/S"
@@ -158,6 +161,7 @@ typedef struct Probe
     char                libId[96];      /* the opened library's ident */
     char                fileId[96];     /* the file's $VER */
     char                resetText[96];  /* RESET VERIFY: ResetCheck.txt's line */
+    BOOL                verdict;        /* RESET VERIFY: the check has a result */
     ULONG               wall[PROBE_MAXRUNS], card[PROBE_MAXRUNS];
     UBYTE               io[1024];
     char                line[PROBE_LINEMAX];
@@ -939,6 +943,16 @@ static LONG do_stop(Probe *p)
     return rc;
 }
 
+/* ResetCheck.txt removed; when it cannot be, the reason and what to do */
+static BOOL remove_reset_marker(const char *byHand)
+{
+    if (DeleteFile(RESET_FILE))
+        return TRUE;
+    PrintFault(IoErr(), "*** cannot remove " RESET_FILE);
+    say(byHand);
+    return FALSE;
+}
+
 /* RESET START: the marker for VERIFY, then renders until the reset */
 static LONG do_reset_start(Probe *p)
 {
@@ -974,7 +988,11 @@ static LONG do_reset_start(Probe *p)
     if (!ok)
     {
         PrintFault(IoErr(), "*** cannot write " RESET_FILE " (RESET VERIFY needs it)");
-        DeleteFile(RESET_FILE);
+        if (fh && !DeleteFile(RESET_FILE))
+        {
+            PrintFault(IoErr(), "*** cannot remove the part written of " RESET_FILE);
+            say("    Delete it by hand before a RESET VERIFY.\n");
+        }
         return RETURN_FAIL;
     }
     say("reset   : the scene now renders again and again. RESET THE AMIGA NOW (Ctrl-Amiga-Amiga)\n"
@@ -1002,39 +1020,80 @@ static LONG do_reset_start(Probe *p)
     /* here only without a reset (a reset never comes back): a Break, a
      * render that failed or timed out -- nothing for VERIFY to check */
     rc = render_failed(p, &rr);
-    if (DeleteFile(RESET_FILE))
+    if (remove_reset_marker("    Delete it by hand: no reset came, and a VERIFY must not take it for one.\n"))
         say("          (" RESET_FILE " removed: no reset came)\n");
+    else
+        rc = RETURN_FAIL;
     return rc;
 }
 
-/* RESET VERIFY, first: RESET START's marker, read and removed (one VERIFY
- * per reset), before the library is opened. Without it there was no reset
- * to check: RC 20 */
+/* RESET VERIFY, first: RESET START's marker, read before the library is
+ * opened, and kept; settle_reset_marker() removes it once the check has a
+ * result (one VERIFY per reset). Without it there was no reset to check:
+ * RC 20, as when it cannot be read */
 static LONG read_reset_marker(Probe *p)
 {
     BPTR fh;
-    LONG n;
+    LONG n, ioerr;
     ProbeLine *l;
 
     fh = Open(RESET_FILE, MODE_OLDFILE);
     if (!fh)
     {
+        ioerr = IoErr();
+        if (ioerr != ERROR_OBJECT_NOT_FOUND)
+        {
+            PrintFault(ioerr, "*** cannot open " RESET_FILE);
+            return RETURN_FAIL;
+        }
         say("*** no " RESET_FILE ": RESET VERIFY checks a reset made during RESET START.\n"
             "    Run ReflectorAARProbe RESET START, reset the Amiga while it renders, then VERIFY.\n");
         return RETURN_FAIL;
     }
     n = Read(fh, p->io, sizeof(p->io) - 1);
+    ioerr = IoErr();
     Close(fh);
-    p->io[n > 0 ? n : 0] = 0;
+    if (n < 0)
+    {
+        PrintFault(ioerr, "*** cannot read " RESET_FILE);
+        return RETURN_FAIL;
+    }
+    p->io[n] = 0;
     while (n > 0 && (p->io[n - 1] == '\n' || p->io[n - 1] == '\r'))
         p->io[--n] = 0;
     copy_ident(p->resetText, (const char *) p->io);
-    DeleteFile(RESET_FILE);
     l = line(p);
     Probe_Append(l, "verify  : after ");
     Probe_Append(l, p->resetText[0] ? p->resetText : "a RESET START (its file is empty)");
     say_line(p);
     return RETURN_OK;
+}
+
+/* RESET VERIFY, last: the marker goes once the check has a result (a
+ * picture compared, or the card failing); a failure before that (another
+ * library in memory, no card, Ctrl-C) keeps it for the next VERIFY. A
+ * marker that cannot be removed is a failure: it would let a VERIFY
+ * without a reset pass for one */
+static LONG settle_reset_marker(Probe *p, LONG rc)
+{
+    if (!p->verdict)
+    {
+        say("          (" RESET_FILE " kept: run RESET VERIFY again once the above is fixed)\n");
+        return rc;
+    }
+    if (!remove_reset_marker("    Delete it by hand: its reset has been checked, and the next VERIFY needs a\n"
+                             "    new RESET START.\n"))
+        return RETURN_FAIL;
+    return rc;
+}
+
+/* A card call that failed in RESET VERIFY: a failure of the card (RC 20
+ * with the library's code) is the check's result; one that says this Amiga
+ * or card cannot run the probe (RC 10) is not */
+static void card_verdict(Probe *p, LONG rc)
+{
+    if (rc == RETURN_FAIL && p->err != RZZERR_OK)
+        p->verdict = TRUE;
 }
 
 /* RESET VERIFY: the renderer at once after the boot */
@@ -1047,6 +1106,7 @@ static LONG do_reset_verify(Probe *p)
 
     rr.stopAfterMs = 0;
     render_once(p, &rr);
+    p->verdict = (BOOL) !rr.broke;      /* (a Ctrl-C is no result) */
     if (rr.state != RZZST_DONE)
         return render_failed(p, &rr);
     same = check_picture(p);
@@ -1230,25 +1290,13 @@ static LONG open_timer(Probe *p)
     return RETURN_OK;
 }
 
-static LONG run(Probe *p)
+/* The scene, the library, the renderer, then the mode */
+static LONG probe_card(Probe *p)
 {
     LONG rc, err;
     ULONG bytes;
     ProbeLine *l;
 
-    rc = parse_args(p);
-    if (rc != RETURN_OK)
-        return rc;
-    rc = open_timer(p);
-    if (rc != RETURN_OK)
-        return rc;
-    say(PROBE_VERS "\n");
-    if (p->mode == MODE_RESETCHECK)
-    {
-        rc = read_reset_marker(p);
-        if (rc != RETURN_OK)
-            return rc;
-    }
     err = Probe_ParseScene(probe_rzzt, probe_rzzt_words, &p->sc);
     if (err != PROBE_SCENE_OK)
     {
@@ -1260,14 +1308,18 @@ static LONG run(Probe *p)
         return RETURN_FAIL;
     }
     rc = open_library(p);
-    if (rc == RETURN_OK)
-        rc = alloc_renderer(p);
+    if (rc != RETURN_OK)
+        return rc;
+    rc = alloc_renderer(p);
+    card_verdict(p, rc);
     if (rc == RETURN_OK)
         rc = check_break();             /* (a Ctrl-C during the allocation) */
     if (rc == RETURN_OK && p->mode == MODE_PING)
         return do_ping(p);
-    if (rc == RETURN_OK)
-        rc = send_scene(p);
+    if (rc != RETURN_OK)
+        return rc;
+    rc = send_scene(p);
+    card_verdict(p, rc);
     if (rc == RETURN_OK)
         rc = check_break();
     if (rc != RETURN_OK)
@@ -1289,6 +1341,26 @@ static LONG run(Probe *p)
     if (p->mode == MODE_RESETCHECK)
         return do_reset_verify(p);
     return do_runs(p);
+}
+
+static LONG run(Probe *p)
+{
+    LONG rc;
+
+    rc = parse_args(p);
+    if (rc != RETURN_OK)
+        return rc;
+    rc = open_timer(p);
+    if (rc != RETURN_OK)
+        return rc;
+    say(PROBE_VERS "\n");
+    if (p->mode != MODE_RESETCHECK)
+        return probe_card(p);
+    rc = read_reset_marker(p);
+    if (rc != RETURN_OK)
+        return rc;
+    rc = probe_card(p);
+    return settle_reset_marker(p, rc);
 }
 
 static void cleanup(Probe *p)

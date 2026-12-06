@@ -96,11 +96,15 @@ Arguments
                you reset the Amiga. Leaves PROGDIR:ResetCheck.txt for
                VERIFY; when it ends without a reset (Ctrl-C, a failed
                render) it removes the file again
-  RESET VERIFY the second half, right after the boot: needs that file (it
-               reads and removes it; without it: return code 20, nothing
-               rendered); allocates the renderer at once, renders, checks
-               the picture, and reports how long each step took from the
-               probe's start
+  RESET VERIFY the second half, right after the boot: needs that file
+               (without it: return code 20, nothing rendered); allocates
+               the renderer at once, renders, checks the picture, and
+               reports how long each step took from the probe's start.
+               The file is removed once the check has a result (the
+               picture compared, or the card failing). When the probe
+               stops before that (another library in memory, no card,
+               Ctrl-C), the file stays: fix the cause and run RESET VERIFY
+               again
   PING <bytes> the card's round trip instead of a render: RUNS (default 20)
                PINGs of that many bytes through the library's own path,
                polled, and on the AAR backend also signalled; median, min,
@@ -114,7 +118,8 @@ Return codes: 0 all well, 5 a picture differs from the reference, 10 this
 Amiga or card cannot run it (no ZZ9000, no AAR runtime, a version
 mismatch, another reflectorzz.library in memory), 20 a failure (the render
 failed, timed out or ran on after a stop, Ctrl-C, bad arguments, missing
-files such as ResetCheck.txt for RESET VERIFY).
+files such as ResetCheck.txt for RESET VERIFY, a ResetCheck.txt that
+cannot be written, read or removed).
 
 
 The runs, in order

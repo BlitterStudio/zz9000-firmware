@@ -89,4 +89,4 @@ steps, and `Reference/Digests.txt` names the commit.
   aar.library's public interface, as LICENSING.md describes.
 
 Built from Reflector 0.15 (reflectorzz.library 1.1, unchanged) with
-ReflectorAARProbe 1.1.
+ReflectorAARProbe 1.2.

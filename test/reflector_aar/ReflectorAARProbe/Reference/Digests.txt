@@ -11,12 +11,12 @@ SHA-256
 6d4ac2630b48ce6c30dccc30d2562879db99f60dbda387e63c08dc7ea3fd409e  Showcase.rzzp
 d65cc18995d303df4cf34af8ebce86f58d60d0ad111ac688e6e4a9262e8afc07  Showcase.rzzt
 
-The binaries in this drawer, built from Reflector commit bd048abf82ed65168f7fc86a71c0ff143c8af5ae
+The binaries in this drawer, built from Reflector commit 6e8b450c99e3cffaa36f6221e0119c361e224c5d
 (github.com/bubbob42/Reflector, a private repository) with
 m68k-amigaos-gcc (GCC) 6.5.0b 260602123145:
 
-9bf54473d2e4378a5c526d11165662a761d8e78dbf5802e1a81afc5c88381596  ReflectorAARProbe
+042eb9850e0d1587c404771cd45479d45b6e3c0a8c30a51a87de09efefade06f  ReflectorAARProbe
 6d5fa25dd7523951df232c72d97c17c6e4c9abb298679c8625fde803d4d6f795  Libs/reflectorzz.library
 
-ReflectorAARProbe: ReflectorAARProbe 1.1 (06.12.2026)
+ReflectorAARProbe: ReflectorAARProbe 1.2 (06.12.2026)
 Libs/reflectorzz.library: reflectorzz.library 1.1 (5.12.2026)
