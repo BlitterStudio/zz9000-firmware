@@ -43,7 +43,7 @@ static uint8_t mw_diag_component(float value)
     return (uint8_t)(value * 255.0f + 0.5f);
 }
 
-static void mw_ctx_diag_draw(mw_ctx *c)
+static void mw_ctx_diag_draw(mw_ctx *c, const float color[4])
 {
     mw_frame_diag *diag;
     mw_texture *texture;
@@ -62,10 +62,10 @@ static void mw_ctx_diag_draw(mw_ctx *c)
     key.texture_enabled = c->state.stages[0].enabled;
     key.alpha_test = c->state.alpha_test;
     key.depth_test = c->state.depth_test;
-    key.color = ((uint32_t)mw_diag_component(c->vertex_scratch[4]) << 24U) |
-                ((uint32_t)mw_diag_component(c->vertex_scratch[5]) << 16U) |
-                ((uint32_t)mw_diag_component(c->vertex_scratch[6]) << 8U) |
-                mw_diag_component(c->vertex_scratch[7]);
+    key.color = ((uint32_t)mw_diag_component(color[0]) << 24U) |
+                ((uint32_t)mw_diag_component(color[1]) << 16U) |
+                ((uint32_t)mw_diag_component(color[2]) << 8U) |
+                mw_diag_component(color[3]);
     if (key.texture_enabled) {
         texture = mw_texmgr_find(&c->texmgr, c->state.stages[0].name);
         key.texture = c->state.stages[0].name;
@@ -2357,7 +2357,7 @@ static int mw_buffer_cpu_visible(mw_ctx *c, uint32_t index)
     return 1;
 }
 
-static int mw_execute_command_body(void *user, const mw_command *cmd)
+static int mw_execute_command_body(void *user, const mw_command *cmd, int wire_validated)
 {
     mw_ctx *c = (mw_ctx *)user;
     const uint8_t *p = cmd->payload;
@@ -3077,6 +3077,8 @@ target_allocation_failed:
         uint32_t mode = 0, count = 0, flags = 0;
         const uint8_t *edge_mask = NULL;
         float *extra = NULL; /* S,T,R,Q of units 2..5 per vertex, or NULL */
+        mw_packed_indexed indexed;
+        const mw_packed_indexed *packed = NULL;
         int ok = 0;
 
         if ((cmd->opcode == MW_DRAW_PACKED || cmd->opcode == MW_DRAW_PACKED_INDEXED) &&
@@ -3113,7 +3115,6 @@ target_allocation_failed:
             minigl_profile_pop();
         }
 
-
         if (cmd->opcode == MW_DRAW_PACKED) {
             uint32_t constants, words, format;
             uint32_t per_vertex = MW_OBJECT_WORDS;
@@ -3136,32 +3137,34 @@ target_allocation_failed:
                                           (const float (*)[4])&c->state.texcoord_current[2],
                                           &mode, &count);
         } else if (cmd->opcode == MW_DRAW_PACKED_INDEXED) {
-            uint32_t v_count, idx_count, constants, words, format;
-            uint32_t per_vertex = MW_OBJECT_WORDS;
-            if (cmd->bytes < 16 ||
-                !mw_packed_layout(mw_be32(p + 12), &constants, &words)) {
+            if (!mw_read_packed_indexed(p, cmd->bytes, &indexed)) {
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 goto command_complete;
             }
-            format = mw_be32(p + 12);
-            v_count = mw_be32(p + 4);
-            idx_count = mw_be32(p + 8);
-            if (!v_count || v_count > MW_MAX_VERTICES ||
-                !idx_count || idx_count > MW_MAX_VERTICES) {
-                mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
-                goto command_complete;
+            if (indexed.mode == 4U && ((indexed.format >> MW_PACK_POSITION) & 3U) == 1U) {
+                if (!wire_validated && !mw_packed_indexed_indices_valid(&indexed)) {
+                    mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+                    goto command_complete;
+                }
+                packed = &indexed;
+                ok = 1;
+            } else {
+                uint32_t records = indexed.vertex_count + indexed.count;
+                uint32_t per_vertex = MW_OBJECT_WORDS;
+
+                if (indexed.format >> MW_PACK_TEX2)
+                    per_vertex += MW_OBJECT_VERTEX_UNITS_WORDS;
+                if (!mw_ensure_scratch(c, records * per_vertex)) {
+                    mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
+                    goto command_complete;
+                }
+                if (indexed.format >> MW_PACK_TEX2)
+                    extra = c->vertex_scratch + (size_t)records * MW_OBJECT_WORDS;
+                ok = mw_expand_packed_indexed(&indexed, c->vertex_scratch, extra,
+                                              (const float (*)[4])&c->state.texcoord_current[2]);
+                mode = indexed.mode;
+                count = indexed.count;
             }
-            if (format >> MW_PACK_TEX2)
-                per_vertex += MW_OBJECT_VERTEX_UNITS_WORDS;
-            if (!mw_ensure_scratch(c, (v_count + idx_count) * per_vertex)) {
-                mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
-                goto command_complete;
-            }
-            if (format >> MW_PACK_TEX2)
-                extra = c->vertex_scratch + (size_t)(v_count + idx_count) * MW_OBJECT_WORDS;
-            ok = mw_decode_draw_packed_indexed_ex(p, cmd->bytes, c->vertex_scratch, extra,
-                                                  (const float (*)[4])&c->state.texcoord_current[2],
-                                                  &mode, &count);
         } else if (cmd->opcode == MW_DRAW_OBJECT) {
             count = mw_be32(p + 4);
             if (!mw_ensure_scratch(c, count * MW_OBJECT_WORDS)) {
@@ -3197,13 +3200,27 @@ target_allocation_failed:
             goto command_complete;
         }
 
-        mw_ctx_diag_draw(c);
+        if (packed) {
+            if (minigl_profile_enabled()) {
+                float first[MW_OBJECT_WORDS];
+
+                mw_packed_indexed_vertex_init(packed, first, NULL, NULL);
+                mw_packed_indexed_vertex_load(packed, mw_be16(packed->indices), first, NULL);
+                mw_ctx_diag_draw(c, first + 4);
+            }
+        } else {
+            mw_ctx_diag_draw(c, c->vertex_scratch + 4);
+        }
         mw_ctx_sync_to_raster(c);
         minigl_profile_push(MGLP_GEOM);
-        flags &= ~(uint32_t)MW_LOWERED_UNITS;
-        minigl_raster_set_wire_extra_units(extra);
-        minigl_raster_draw_wire_v9((uint16_t)mode, c->vertex_scratch, count, flags, (const uint32_t *)edge_mask);
-        minigl_raster_set_wire_extra_units(NULL);
+        if (packed) {
+            minigl_raster_draw_wire_v9_indexed(packed);
+        } else {
+            flags &= ~(uint32_t)MW_LOWERED_UNITS;
+            minigl_raster_set_wire_extra_units(extra);
+            minigl_raster_draw_wire_v9((uint16_t)mode, c->vertex_scratch, count, flags, (const uint32_t *)edge_mask);
+            minigl_raster_set_wire_extra_units(NULL);
+        }
         minigl_profile_pop();
         if (c->stencil != NULL && minigl_raster_take_required_hardware_error()) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
@@ -3385,7 +3402,7 @@ command_complete:
 /* Texture uploads are charged to TEX (conversion, mip generation, RasterIX
  * residency); everything else stays in the packet's PARSE stage, with the
  * draw path's own GEOM/CPU/RasterIX stages nested inside. */
-static int mw_execute_command(void *user, const mw_command *cmd)
+static int mw_execute_command(void *user, const mw_command *cmd, int wire_validated)
 {
     int texture = cmd->opcode == MW_TEXTURE_IMAGE_RAW ||
                   cmd->opcode == MW_TEXTURE_SUB_RAW ||
@@ -3427,11 +3444,16 @@ static int mw_execute_command(void *user, const mw_command *cmd)
         minigl_profile_push(MGLP_TEX);
         minigl_profile_count(MGLP_N_TEX_UPLOADS, 1U);
     }
-    result = mw_execute_command_body(user, cmd);
+    result = mw_execute_command_body(user, cmd, wire_validated);
     if (texture)
         minigl_profile_pop();
     return result;
 }
+static int mw_execute_trusted_command(void *user, const mw_command *cmd)
+{
+    return mw_execute_command(user, cmd, 0);
+}
+
 
 struct mw_draw_cache {
     struct {
@@ -3655,7 +3677,7 @@ static int mw_execute_resident_draw(mw_ctx *c, const mw_command *cmd)
     mw_test_resident_view_bytes = draw.bytes;
     memcpy(mw_test_resident_view, draw.payload, draw.bytes);
 #endif
-    return mw_execute_command(c, &draw);
+    return mw_execute_command(c, &draw, 1);
 
 oom:
     mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
@@ -3672,7 +3694,7 @@ static int mw_execute_wire_command(void *user, const mw_command *cmd)
     if (cmd->opcode == MW_DRAW_RESIDENT_INDEXED || cmd->opcode == MW_DRAW_RESIDENT_BOTH)
         return mw_execute_resident_draw(c, cmd);
     if (cmd->opcode != MW_DRAW_CACHE_INDEXED)
-        return mw_execute_command(user, cmd);
+        return mw_execute_command(user, cmd, 1);
     /* The transport's handle is shared control state. The embedded handle
      * ensures a cache command cannot be replayed in another live context. */
     if (mw_be32(p) != c->handle)
@@ -3722,7 +3744,7 @@ static int mw_execute_wire_command(void *user, const mw_command *cmd)
         minigl_profile_count(MGLP_N_DRAW_CACHE_HITS, 1U);
         minigl_profile_count(MGLP_N_DRAW_CACHE_REPLAY_BYTES, draw.bytes - prefix);
     }
-    return mw_execute_command(user, &draw);
+    return mw_execute_command(user, &draw, 1);
 }
 
 static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
@@ -3779,7 +3801,7 @@ static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
     mw_ctx_sync_to_raster(c);
 
     status = trusted ?
-        mw_parse_packet_trusted_report(packet, bytes, mw_execute_command, c,
+        mw_parse_packet_trusted_report(packet, bytes, mw_execute_trusted_command, c,
                                        failed_opcode) :
         mw_parse_packet_validated_report(packet, bytes, mw_execute_wire_command, c,
                                          failed_opcode);

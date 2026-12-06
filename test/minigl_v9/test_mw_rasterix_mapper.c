@@ -4395,6 +4395,7 @@ static void test_rasterix_lod_alpha_loss_in_selected_level(void)
 
 struct sec_tri {
     uint32_t feature, fragment, texture, texenv;
+    const uint32_t *descriptor;
     float color[4];
     float gradient[8]; /* x then y gradients of the four colour planes */
 };
@@ -4453,6 +4454,7 @@ static void sec_decode(void)
             assert(words == RIX_TRIANGLE_WORDS && i + words < s_sec_stream_words);
             assert(s_sec_tri_count < SEC_MAX_TRIANGLES);
             t = &s_sec_tri[s_sec_tri_count++];
+            t->descriptor = descriptor;
             t->feature = reg[RIX_REG_FEATURE_ENABLE];
             t->fragment = reg[RIX_REG_FRAGMENT_PIPELINE];
             t->texture = reg[RIX_REG_TMU0_TEXTURE];
@@ -5192,6 +5194,140 @@ static void test_rasterix_flat_shading_clipped(void)
         wrap_close(c);
     }
     printf("PASS: test_rasterix_flat_shading_clipped\n");
+}
+
+/* Vertices 0 and 512 collide in the transformed cache. The first triangle
+ * also crosses the right clip plane, and the next triangle shares two of
+ * its vertices but has a different provoking vertex. */
+static uint32_t indexed_scene(mw_ctx *c, int indexed, int extra, int bad_index)
+{
+    enum { VERTICES = 513, COUNT = 6 };
+    static const float xy[4][2] = {
+        { -0.75f, -0.75f }, { 1.25f, -0.75f }, { 0.75f, 0.75f }, { -0.75f, 0.75f }
+    };
+    static const uint32_t rgba[4] = { 0x00ff00ffU, 0xffff00ffU, 0x0000ffffU, 0xff0000ffU };
+    static const unsigned index_order[COUNT] = { 0U, 512U, 1U, 0U, 1U, 2U };
+    static const unsigned vertex_order[COUNT] = { 0U, 1U, 2U, 0U, 2U, 3U };
+    static uint8_t packet[24U + 16U + 16U + VERTICES * 44U + COUNT * 2U];
+    const unsigned stride = extra ? 44U : 36U;
+    const unsigned header = indexed ? 16U : 12U;
+    const unsigned payload = header + 16U + (indexed ? VERTICES * stride + COUNT * 2U : COUNT * stride);
+    uint8_t *p = packet + 24;
+    uint8_t *v = p + header + 16U;
+
+    memset(packet, 0, 24U + payload);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 24U + payload);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, indexed ? MW_DRAW_PACKED_INDEXED : MW_DRAW_PACKED);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(p, 4U); /* GL_TRIANGLES */
+    mw_put_be32(p + 4, indexed ? VERTICES : COUNT);
+    if (indexed)
+        mw_put_be32(p + 8, COUNT);
+    mw_put_be32(p + header - 4U, (1U << MW_PACK_POSITION) | (1U << MW_PACK_COLOR) |
+                                 (1U << MW_PACK_TEX0) | (1U << MW_PACK_NORMAL) |
+                                 (extra ? 1U << (MW_PACK_TEX2 + 2U) : 0U));
+    mw_put_bef(p + header + 12U, 1.0f); /* unit 1 constant q */
+    for (unsigned i = 0U; i < COUNT; ++i) {
+        unsigned k = vertex_order[i];
+        uint8_t *q = v + (indexed ? index_order[i] : i) * stride;
+        float s = xy[k][0] * 0.5f + 0.5f;
+
+        mw_put_bef(q, xy[k][0]);
+        mw_put_bef(q + 4, xy[k][1]);
+        mw_put_be32(q + 12, rgba[k]);
+        mw_put_bef(q + 16, s);
+        mw_put_bef(q + 20, 0.5f);
+        mw_put_bef(q + 32, k == 1U ? 0.5f : 1.0f);
+        if (extra) {
+            mw_put_bef(q + 36, s);
+            mw_put_bef(q + 40, 0.5f);
+        }
+        if (indexed)
+            mw_put_be16(v + VERTICES * stride + i * 2U,
+                        i == COUNT - 1U && bad_index ? VERTICES : index_order[i]);
+    }
+    return mw_host_submit(c, packet, 24U + payload);
+}
+
+static void test_wire_v9_packed_indexed_geometry(void)
+{
+    static const uint32_t color_material[] = { 1U, 0x0408U, 0x1201U }; /* both faces, diffuse */
+    static const uint8_t unit2[] = { 255U, 0U, 0U, 255U, 255U, 255U, 255U, 255U };
+    static const uint8_t unit3[] = { 0U, 255U, 0U, 255U, 0U, 0U, 255U, 255U };
+    uint32_t reference[3][RIX_TRIANGLE_WORDS];
+    uint32_t pixels[WIDTH * HEIGHT];
+    mw_ctx *c = wrap_open(0U);
+
+    sec_lighting(c, 0, 0); /* Lighting excludes the packed fast path. */
+    sec_state(c, MW_COLOR_MATERIAL, color_material, 3U);
+    for (unsigned flat = 0U; flat < 2U; ++flat) {
+        wrap_state(c, MW_SHADE_MODEL, flat ? 0x1d00U : 0x1d01U);
+        for (unsigned indexed = 0U; indexed < 2U; ++indexed) {
+            struct sec_result result;
+
+            sec_capture_begin();
+            assert(indexed_scene(c, indexed, 0, 0) == MW_STATUS_OK);
+            result = sec_capture_end(c);
+            sec_expect_hardware(&result, 1U, "lit indexed geometry");
+            assert(s_sec_tri_count == 3U);
+            if (flat) {
+                assert(sec_gradient_is_zero(&s_sec_tri[0]));
+                assert(memcmp(s_sec_tri[0].color, s_sec_tri[1].color,
+                              sizeof(s_sec_tri[0].color)) == 0);
+                assert(s_sec_tri[0].color[2] > s_sec_tri[2].color[2]);
+                assert(s_sec_tri[0].color[0] < s_sec_tri[2].color[0]);
+            }
+            for (unsigned i = 0U; i < s_sec_tri_count; ++i) {
+                if (indexed)
+                    assert(memcmp(reference[i], s_sec_tri[i].descriptor, sizeof(reference[i])) == 0);
+                else
+                    memcpy(reference[i], s_sec_tri[i].descriptor, sizeof(reference[i]));
+            }
+        }
+    }
+    sec_capture_begin();
+    assert(indexed_scene(c, 1, 0, 1) == MW_STATUS_INVALID);
+    {
+        struct sec_result result = sec_capture_end(c);
+
+        assert(result.hardware == 0U && result.software == 0U && s_sec_tri_count == 0U);
+    }
+    wrap_close(c);
+
+    /* A user clip plane needs the cached eye position. Unit 2 has a current
+     * coordinate, while unit 3 takes its coordinate from each wire vertex. */
+    for (unsigned indexed = 0U; indexed < 2U; ++indexed) {
+        const uint32_t *surface;
+
+        c = wrap_open(0U);
+        c->state.user_clip_mask = 1U;
+        c->state.user_clip_plane[0][0] = 1.0f;
+        c->state.user_clip_plane[0][3] = 0.25f;
+        c->state.texcoord_current[2][0] = 0.75f;
+        wire_image(c, 1, 0, 0x1908U, 2, 1, 0x1908U, unit2, sizeof(unit2));
+        wire_image(c, 2, 0, 0x1908U, 2, 1, 0x1908U, unit3, sizeof(unit3));
+        wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_CLAMP);
+        wrap_params(c, 2, 0x2600U, MW_GL_CLAMP, MW_GL_CLAMP);
+        wrap_stage(c, 2, 1, 1, MW_GL_REPLACE);
+        wrap_stage(c, 3, 2, 1, MW_GL_MODULATE);
+        minigl_raster_reset_frame_counters();
+        assert(indexed_scene(c, indexed, 1, 0) == MW_STATUS_OK);
+        assert(minigl_raster_draws_software() == 1U && minigl_raster_draws_hardware() == 0U);
+        assert(minigl_raster_finish());
+        surface = c->color_buffers[c->state.target.latest];
+        assert(surface[HEIGHT / 2U * WIDTH + 12U] == 0x000000ffU);
+        assert(surface[HEIGHT / 2U * WIDTH + 28U] == 0x00ff00ffU);
+        assert(surface[HEIGHT / 2U * WIDTH + 44U] == 0x0000ffffU);
+        if (indexed)
+            assert(memcmp(pixels, surface, sizeof(pixels)) == 0);
+        else
+            memcpy(pixels, surface, sizeof(pixels));
+        wrap_close(c);
+    }
+    printf("PASS: test_wire_v9_packed_indexed_geometry\n");
 }
 
 /* A wire quad or polygon cut by the viewport edge keeps the GL provoking
@@ -7242,6 +7378,7 @@ int main(void)
     test_rasterix_secondary_shade_model();
     test_rasterix_flat_shading_primitives();
     test_rasterix_flat_shading_clipped();
+    test_wire_v9_packed_indexed_geometry();
     test_rasterix_flat_shading_clipped_lowered();
     test_rasterix_flat_shading_lightmap();
     test_rasterix_replace_alpha_follows_texture_class();

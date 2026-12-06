@@ -7408,9 +7408,6 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
     Vertex a, b;
     TriVertex slot[4];
 
-    conv_prepare();
-    tri_prepare();
-
     if (g_user_clip_mask && (flags & V9_POLYGON_STYLE_MASK) && mode >= GL_TRIANGLES) {
         v9_clipped_lowered(mode, object_vertices, count, flags, edge_mask);
         return;
@@ -7678,10 +7675,56 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
     }
 }
 
+/* Per-assembly cache: the dry run and CPU replay can have different
+ * conversion state. Clear only the tags, never the transformed records. */
+#define WIRE_TRI_CACHE_SIZE 512U
+static TriVertex g_wire_tri_cache[WIRE_TRI_CACHE_SIZE];
+
+static __attribute__((noinline)) void assemble_wire_indexed(const mw_packed_indexed *draw)
+{
+    uint16_t keys[WIRE_TRI_CACHE_SIZE];
+    TriVertex spill[2];
+    float vertex[MW_OBJECT_WORDS];
+    float extra_coords[MW_OBJECT_VERTEX_UNITS_WORDS];
+    float *extra = g_ext.active && (draw->format >> MW_PACK_TEX2) ? extra_coords : NULL;
+    const float *saved_extra = g_wire_extra;
+    const float *saved_base = g_wire_base;
+
+    memset(keys, 0xff, sizeof(keys));
+    mw_packed_indexed_vertex_init(draw, vertex, extra,
+                                 extra ? (const float (*)[4])&g_mw_state->texcoord_current[2] : NULL);
+    g_wire_base = vertex;
+    g_wire_extra = extra;
+    for (uint32_t i = 0; i < draw->count; i += 3U) {
+        TriVertex *corner[3];
+
+        for (unsigned j = 0; j < 3U; ++j) {
+            uint16_t index = mw_be16(draw->indices + (i + j) * 2U);
+            unsigned slot = index & (WIRE_TRI_CACHE_SIZE - 1U);
+            TriVertex *t = &g_wire_tri_cache[slot];
+
+            if (keys[slot] != index) {
+                /* An earlier corner can still point here. Convert a
+                 * conflicting index into its own slot until emission. */
+                if ((j >= 1U && t == corner[0]) || (j == 2U && t == corner[1]))
+                    t = &spill[j - 1U];
+                else
+                    keys[slot] = index;
+                mw_packed_indexed_vertex_load(draw, index, vertex, extra);
+                tri_vertex_convert(vertex, t);
+            }
+            corner[j] = t;
+        }
+        primitive_triangle_tv(corner[0], corner[1], corner[2], corner[2]);
+    }
+    g_wire_extra = saved_extra;
+    g_wire_base = saved_base;
+}
+
 /* RasterIX collection and CPU fallback both go through this assembly. */
 static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
                              uint32_t count, uint32_t flags,
-                             const uint32_t *edge_mask)
+                             const uint32_t *edge_mask, const mw_packed_indexed *packed)
 {
     g_user_clip_mask = g_mw_state ?
         g_mw_state->user_clip_mask & ((1U << MW_USER_CLIP_PLANES) - 1U) : 0U;
@@ -7690,8 +7733,14 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
                       (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     g_cube_rix = g_rix_collecting > 0 && (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U &&
                  cube_rix_routable();
-    g_wire_base = object_vertices;
-    assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
+    conv_prepare();
+    tri_prepare();
+    if (packed) {
+        assemble_wire_indexed(packed);
+    } else {
+        g_wire_base = object_vertices;
+        assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
+    }
     g_ext.active = 0;
     g_rix_secondary = 0;
     g_cube_rix = 0;
@@ -7704,13 +7753,13 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
  * checked, and a draw the face path would refuse goes to the CPU whole. */
 static __attribute__((noinline, cold)) int
 cube_draw_dry(uint16_t mode, const float *object_vertices, uint32_t count,
-              uint32_t flags, const uint32_t *edge_mask)
+              uint32_t flags, const uint32_t *edge_mask, const mw_packed_indexed *packed)
 {
     int ok;
 
     g_cube_dry = 1;
     g_rix_collecting = 1;
-    assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+    assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
     ok = g_rix_collecting > 0;
     g_rix_collecting = 0;
     g_cube_dry = 0;
@@ -7718,7 +7767,8 @@ cube_draw_dry(uint16_t mode, const float *object_vertices, uint32_t count,
 }
 
 static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
-                          uint32_t flags, const uint32_t *edge_mask, uint32_t reason)
+                          uint32_t flags, const uint32_t *edge_mask,
+                          const mw_packed_indexed *packed, uint32_t reason)
 {
     if (!rix_cpu_draw_permitted())
         return;
@@ -7737,7 +7787,7 @@ static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t 
     minigl_profile_push(MGLP_CPU);
     if (minigl_raster_finish()) {
         g_rix_collecting = 0;
-        assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+        assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
     }
     minigl_profile_pop();
 }
@@ -7759,14 +7809,14 @@ static int wire_fog_w_not_one(const float *object_vertices, uint32_t count)
     return 0;
 }
 
-void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
-                                uint32_t count, uint32_t flags,
-                                const uint32_t *edge_mask)
+static void draw_wire_v9(uint16_t mode, const float *object_vertices,
+                         uint32_t count, uint32_t flags, const uint32_t *edge_mask,
+                         const mw_packed_indexed *packed)
 {
     uint32_t c_geom_start = minigl_profile_cycles();
     unsigned style = 0;
 
-    if (!ready() || count == 0 || !object_vertices)
+    if (!ready() || count == 0 || (!object_vertices && !packed))
         return;
 
     if (!g_context_backend_logged) {
@@ -7788,7 +7838,8 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
         style = (flags >> (front ? MW_LOWERED_FRONT_SHIFT : MW_LOWERED_BACK_SHIFT)) & 3U;
     }
 
-    int fog_w = wire_fog_w_not_one(object_vertices, count);
+    /* The indexed entry only accepts XYZ, whose object w is always 1. */
+    int fog_w = !packed && wire_fog_w_not_one(object_vertices, count);
 
     if (!g_rix_cpu_frame && style == 0U && !fog_w && minigl_rix_backend_available(&g_rix) &&
         (!ext_sampler_blocks_rix() || cube_rix_routable()) &&
@@ -7800,14 +7851,14 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
             g_rix.reject_stage = MINIGL_RIX_REJECT_MODE;
             rix_note_reject(mode);
         } else if ((g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U && cube_rix_routable() &&
-                   !cube_draw_dry(mode, object_vertices, count, flags, edge_mask)) {
+                   !cube_draw_dry(mode, object_vertices, count, flags, edge_mask, packed)) {
             g_rix.reject_stage = MINIGL_RIX_REJECT_RECORD;
             rix_note_reject(mode);
         } else if (!rix_begin_draw()) {
             rix_note_reject(mode);
         } else {
             g_rix_collecting = 1;
-            assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+            assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
             if (g_rix_collecting > 0 &&
                 minigl_rix_backend_end_draw(&g_rix, (uintptr_t)g_buffers.color,
                                             (uintptr_t)g_buffers.depth)) {
@@ -7831,8 +7882,20 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     if (style == 0U && base_reason == ZZ9K_MGL_FALLBACK_NONE && ext_sampler_blocks_rix())
         base_reason = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     uint32_t reason = rix_fallback_reason(base_reason);
-    draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, reason);
+    draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, packed, reason);
     minigl_profile_geom_add_total_cycles(c_geom_start);
+}
+
+void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
+                                uint32_t count, uint32_t flags,
+                                const uint32_t *edge_mask)
+{
+    draw_wire_v9(mode, object_vertices, count, flags, edge_mask, NULL);
+}
+
+void minigl_raster_draw_wire_v9_indexed(const mw_packed_indexed *draw)
+{
+    draw_wire_v9(GL_TRIANGLES, NULL, draw->count, 0, NULL, draw);
 }
 
 /* Packed draws whose state makes the general convert a plain transform
@@ -8399,6 +8462,6 @@ int minigl_raster_draw_packed_fast(const uint8_t *payload, uint32_t bytes,
 
 void minigl_raster_cpu_redraw(uint16_t mode, const float *object_vertices, uint32_t count)
 {
-    draw_wire_cpu(mode, object_vertices, count, 0, NULL,
+    draw_wire_cpu(mode, object_vertices, count, 0, NULL, NULL,
                   rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix)));
 }
