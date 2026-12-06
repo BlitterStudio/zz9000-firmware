@@ -19,13 +19,13 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 # of the firmware tree. aar-run and libaarserve.a are built from the same
 # checkout (client/run, client/serve, MIT) and do not link the platform layer.
 # The pinned aar checkout comes from scripts/fetch-aar.sh
-# (run it from a POSIX shell, or pass -AarDir <your checkout>); the wire header
-# is staged under build/.
+# (run it from a POSIX shell, or pass -AarDir <your checkout>); the private
+# firmware headers are staged under build/.
 if (-not $AarDir) { $AarDir = Join-Path $RepoRoot "aar" }
 if (-not (Test-Path (Join-Path $AarDir "include/aar/transport.h"))) {
-  throw "aar checkout not found at $AarDir: run sh scripts/fetch-aar.sh or pass -AarDir"
+  throw "aar checkout not found at ${AarDir}: run sh scripts/fetch-aar.sh or pass -AarDir"
 }
-foreach ($f in "aar_core.c", "aar_shell.c", "aar_probe.c", "aar_plat.h") {
+foreach ($f in "aar_core.c", "aar_shell.c", "aar_probe.c", "aar_plat.h", "aar_diag_zz9000.h") {
   if (-not (Test-Path (Join-Path $AarDir "client/src/$f"))) {
     throw "$AarDir/client/src/$f is missing: sdk/AAR_REF must name an aar commit with the client library"
   }
@@ -41,9 +41,12 @@ foreach ($f in "run/aar_run.c", "run/aar_run_zz9000.c", "run/aar-run.info", "run
     throw "$AarDir/client/$f is missing: sdk/AAR_REF must name an aar commit with aar-run and the serving loop"
   }
 }
-$FirmwareProto = Join-Path $RepoRoot "..\ZZ9000_proto.sdk\ZZ9000OS\src\zzapp_proto.h"
-New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "build\stage") | Out-Null
-Copy-Item -LiteralPath $FirmwareProto -Destination (Join-Path $RepoRoot "build\stage\zzapp_proto.h") -Force
+$FirmwareSrc = Join-Path $RepoRoot "..\ZZ9000_proto.sdk\ZZ9000OS\src"
+$Stage = Join-Path $RepoRoot "build\stage"
+New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+foreach ($f in "zzapp_proto.h", "zz_regs.h", "zz_custom_mode.h") {
+  Copy-Item -LiteralPath (Join-Path $FirmwareSrc $f) -Destination $Stage -Force
+}
 
 $BuildScript = @'
 set -e
