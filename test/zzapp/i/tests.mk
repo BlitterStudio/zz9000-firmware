@@ -44,7 +44,12 @@ $(BUILD)/i/fault_profile_test: i/fault_profile_test.c $(LIFE_TEST_OBJS) $(LIFE_T
 		$(LIFE_TEST_SOURCES)
 
 # The debugger drives real command parsing, short-descriptor maps and picks.
-$(BUILD)/i/debug_test: i/debug_test.c $(LIFE_TEST_SOURCES) $(FW)/zzapp_debug.c $(FW)/zzapp_kernel.c $(FW)/zzapp_rec.c | $(BUILD)
+$(BUILD)/i/debug_test: i/debug_test.c $(LIFE_TEST_SOURCES) $(FW)/zzapp_debug.c $(FW)/zzapp_step_a32.h $(FW)/zzapp_kernel.c $(FW)/zzapp_rec.c | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -fno-pie -no-pie -DSMP_LOCK_HOST_TEST \
-		-DMMU_PAGE_HOST_TEST -I../card_pool -I../mmu/mock -o $@ $^
+		-DMMU_PAGE_HOST_TEST -DZZAPP_DEBUG_CP14_TEST -I../card_pool -I../mmu/mock \
+		-o $@ $(filter %.c,$^)
+
+$(BUILD)/i/step_a32_test: i/step_a32_test.c $(FW)/zzapp_step_a32.h $(FW)/zzapp_kernel.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(ZZAPP_HARNESS_CFLAGS) -o $@ $<

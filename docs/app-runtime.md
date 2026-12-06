@@ -1142,8 +1142,35 @@ Registers are little-endian. Buffers shared with the client or hardware can
 still change while the app is held. `CONTINUE` releases the hold; `DETACH` also
 cancels a halt that has not taken effect. Terminal stop, lease expiry and
 reset take precedence. CPU faults still end the app and leave the usual
-diagnostic record. Hardware breakpoints and single-step return `AAR_E_NOSYS`;
-the channel does not enable ARM monitor or external debug.
+diagnostic record.
+
+`AAR_CB_DBG_CAPS` starts at zero. Once `HALT` has stopped the app, the
+firmware reports `AAR_DBG_CAP_BREAK` if core 1 can claim its Cortex-A9
+monitor debug bank. Firmware leaves this bit clear if debug permissions
+are disabled or the bank is already in use. Do not start a JTAG debug
+session while a claim is using monitor debug. The firmware does not change
+debug authentication or enable external halting.
+
+`BREAK_ADD` and `BREAK_REMOVE` require a stopped app. Give kind 4 and a
+four-byte-aligned address. An unsupported kind or alignment returns
+`AAR_E_INVAL`; adding a breakpoint outside executable memory returns
+`AAR_E_FAULT`. Inserting the same address twice or removing
+an absent breakpoint succeeds. Each claim can set five distinct addresses;
+an additional address returns `AAR_E_NOMEM`. The core applies them only
+to the dispatched app's user instructions. The app code is unchanged.
+A match stops before the instruction with `SIGTRAP` and the matching PC.
+Remove that breakpoint before continuing past it, or it will stop again.
+Detach and app teardown remove the claim's breakpoints.
+
+`STEP` requires a stopped A32 app. It reports `AAR_DBG_CAP_STEP` when the
+monitor also provides an instruction-address mismatch comparator. The core
+temporarily suppresses a breakpoint at the current PC when stepping.
+Instructions that can leave the PC unchanged are handled from the saved
+user frame. A step into an AAR call stops when the call returns to user
+code, or reports app exit if the app ends. Debugger stops leave peer apps
+runnable. If the required comparator is unavailable, `STEP` returns
+`AAR_E_NOSYS`. A PC load that would enter Thumb or load an unaligned
+instruction address returns `AAR_E_INVAL` with the app still stopped.
 
 Display flip state, tracked present results, surface words and palette
 generations are private to the firmware. Client capabilities without a

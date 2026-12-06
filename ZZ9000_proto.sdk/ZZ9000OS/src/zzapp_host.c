@@ -314,9 +314,17 @@ zzapp_arm_frame_t *zzapp_kernel_arch_dispatch(zzapp_arm_frame_t *frame,
 {
     if (frame && source == (uint32_t)ZZAPP_KERNEL_DISPATCH_TICK)
         app_tick_frame(frame, return_adjust);
-    return zzapp_kernel_switch_frame(&g_kernel, frame,
+    return zzapp_debug_switch_frame(&g_kernel, frame,
         (zzapp_kernel_dispatch_t)source, return_adjust);
 }
+
+#ifndef ZZAPP_HOST_TEST
+/* Entry from the core 1 prefetch vector, before ordinary fault handling. */
+zzapp_arm_frame_t *zzapp_kernel_arch_debug_prefetch(zzapp_arm_frame_t *frame)
+{
+    return zzapp_debug_prefetch(&g_kernel, frame);
+}
+#endif
 
 /* After an API call, service work takes precedence over returning to an app.
  * It runs only after the exception return path has selected the system thread. */

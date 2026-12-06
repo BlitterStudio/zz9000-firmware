@@ -400,11 +400,18 @@ core1_vector_svc:
 core1_vector_pabort:
 	perf_switch_entry
 	save_frame
+	mov r0, sp
+	bl zzapp_kernel_arch_debug_prefetch
+	cmp r0, #0
+	movne sp, r0
+	bne 1f
 	ldr r0, =PrefetchAbortAddr
-	sub r1, lr, #4
+	ldr r1, [sp, #324]
+	sub r1, r1, #4
 	str r1, [r0]
 	bl arm_exception_handler_id_prefetch_abort
 	select_frame 1, 4
+1:
 	restore_switch_frame 4
 
 core1_vector_dabort:

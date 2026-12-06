@@ -207,6 +207,7 @@ const uint32_t *zzapp_as_l2_for(const zzapp_as_t *as, uint32_t address);
 /* Translate one readable address in this app's user window. The caller
  * keeps the address space from changing until it has read the result. */
 int zzapp_as_user_phys(const zzapp_as_t *as, uint32_t address, uint32_t *phys);
+int zzapp_as_user_executable(const zzapp_as_t *as, uint32_t address);
 /* mmu_page.c calls this after changing a BSP mapping. */
 void zzapp_as_mmu_page_changed(uint32_t section, uint32_t descriptor,
 				const uint32_t *pages);

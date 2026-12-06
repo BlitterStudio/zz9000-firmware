@@ -21,6 +21,7 @@
 #include "zzm_loader.h"
 #include "zzm_runtime.h"
 #include "zzapp_runtime.h"
+#include "zzapp_debug.h"
 #include "cpu_tls.h"
 #include "zzapp_state.h"
 #include "interrupt.h"
@@ -675,6 +676,7 @@ void core1_loop() {
 	// reaches record_fault() (which fails the task and requests a cold restart)
 	// instead of vectoring through stale state or dying on a garbage SP.
 	core1_init_exception_state();
+	zzapp_debug_core1_reset();
 	/* PPI 29 is configured locally on core 1. It remains disabled until an
 	 * app runs; core 0 never enables or handles this private timer. */
 	zzapp_private_timer_init_core1();
