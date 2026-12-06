@@ -202,23 +202,27 @@ static const struct SDKServiceDescriptor sdk_services[] = {
 /* Service flags that depend on the bus the card is on. The static
  * descriptors carry no bus-dependent flag; the firmware ORs these in when
  * it serves a descriptor. The voice engine and its stereo sample formats
- * are advertised on Zorro III only: they passed hardware qualification
- * there, and a Zorro II machine has not been tested. The opcodes and the
- * formats work on both buses. The palette query is Zorro III only for a
- * different reason: only the Zorro III path loads the CLUT through the
+ * are advertised on both buses: the opcodes and the formats are the same
+ * on each, and the engine ran on Zorro III and on two Zorro II machines
+ * (sdk/docs/zz9k-voice.md, "Hardware measurements"). On Zorro II the flags say
+ * the engine is present, not that a session fits: its three buffers must
+ * come from the 16 KiB host window, so an open there can fail with
+ * SDK_STATUS_NO_MEMORY while other clients hold the window. The memory
+ * media input flag and the palette query stay Zorro III only. The palette
+ * query because only the Zorro III path loads the CLUT through the
  * OP_SET_PALETTE op the firmware shadows, so on Zorro II the shadow never
  * fills and QUERY_PALETTE answers UNSUPPORTED. */
 static uint32_t sdk_service_bus_flags(uint32_t service_id, int zorro3)
 {
 	uint32_t flags = 0U;
 
-	if (!zorro3)
-		return 0U;
-	if (service_id == SDK_SERVICE_MEMORY)
-		flags |= SDK_SERVICE_FLAG_MEMORY_MEDIA_INPUT;
 	if (service_id == SDK_SERVICE_AUDIO)
 		flags |= SDK_SERVICE_FLAG_AUDIO_VOICE |
 			 SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO;
+	if (!zorro3)
+		return flags;
+	if (service_id == SDK_SERVICE_MEMORY)
+		flags |= SDK_SERVICE_FLAG_MEMORY_MEDIA_INPUT;
 	if (service_id == SDK_SERVICE_SURFACE)
 		flags |= SDK_SERVICE_FLAG_SURFACE_PALETTE_QUERY;
 	return flags;

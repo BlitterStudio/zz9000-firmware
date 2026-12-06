@@ -73,9 +73,9 @@ int main(void)
 		}
 	}
 
-	/* The voice engine and its stereo formats are advertised on Zorro III
-	 * only; the other flag that follows the bus is the memory media input
-	 * flag. */
+	/* The voice engine and its stereo formats are advertised on both
+	 * buses with the same flags. The other flags that follow the bus, the
+	 * memory media input flag and the palette query, are Zorro III only. */
 	for (i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
 		uint32_t z3_flags, z2_flags;
 
@@ -88,21 +88,22 @@ int main(void)
 			service->flags | sdk_service_bus_flags(service->service_id, 0),
 			48U);
 		z2_flags = read_be32(info.flags);
-		if (z2_flags != service->flags) {
-			printf("service discovery: Zorro II changed flags of 0x%04x\n",
-			       (unsigned)expected[i].id);
-			return 1;
-		}
 		if (expected[i].id == SDK_SERVICE_AUDIO) {
 			const uint32_t voice = SDK_SERVICE_FLAG_AUDIO_VOICE |
 				SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO;
 
 			if ((z3_flags & voice) != voice ||
-			    (z2_flags & voice) != 0U ||
-			    (z3_flags & ~voice) != service->flags) {
-				puts("service discovery: voice flags are not Zorro III only");
+			    (z2_flags & voice) != voice ||
+			    (z3_flags & ~voice) != service->flags ||
+			    (z2_flags & ~voice) != service->flags) {
+				puts("service discovery: voice flags are not the "
+				     "same on Zorro III and Zorro II");
 				return 1;
 			}
+		} else if (z2_flags != service->flags) {
+			printf("service discovery: Zorro II changed flags of 0x%04x\n",
+			       (unsigned)expected[i].id);
+			return 1;
 		} else if (expected[i].id == SDK_SERVICE_MEMORY) {
 			if (z3_flags != (service->flags |
 					 SDK_SERVICE_FLAG_MEMORY_MEDIA_INPUT)) {

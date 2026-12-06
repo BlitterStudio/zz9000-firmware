@@ -240,8 +240,8 @@ enum ZZ9KOpcode {
   ZZ9K_OP_AUDIO_OUTPUT_CLOCK = ZZ9K_SERVICE_AUDIO + 0x17,
   /* Wavetable voice engine (zz9k/voice.h): a firmware-mixed slot of up to
    * 32 voices driven by timestamped records in a shared-memory ring. The
-   * opcodes dispatch from firmware on both buses. The firmware advertises
-   * them with ZZ9K_SERVICE_FLAG_AUDIO_VOICE on Zorro III only. */
+   * opcodes dispatch from firmware on both buses, which advertise them
+   * with ZZ9K_SERVICE_FLAG_AUDIO_VOICE. */
   ZZ9K_OP_AUDIO_VOICE_OPEN = ZZ9K_SERVICE_AUDIO + 0x18,
   ZZ9K_OP_AUDIO_VOICE_CLOSE = ZZ9K_SERVICE_AUDIO + 0x19,
   ZZ9K_OP_AUDIO_VOICE_RESET = ZZ9K_SERVICE_AUDIO + 0x1a,
@@ -480,14 +480,14 @@ enum ZZ9KServiceFlags {
    * and output_channels (1 mixes stereo down, 2 duplicates mono). */
   ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE = 1U << 27,
   /* The wavetable voice engine opcodes (ZZ9K_OP_AUDIO_VOICE_*) are
-   * advertised. The firmware sets it on Zorro III, where the engine passed
-   * on-hardware qualification, and leaves it clear on Zorro II until the
-   * engine is tested on a Zorro II machine. */
+   * advertised. The firmware sets it on Zorro III and on Zorro II, where
+   * the session's buffers must fit the host window, so an open can still
+   * answer ZZ9K_STATUS_NO_MEMORY. */
   ZZ9K_SERVICE_FLAG_AUDIO_VOICE = 1U << 28,
   /* The voice engine accepts the stereo sample formats
    * ZZ9K_VOICE_FORMAT_S8S and ZZ9K_VOICE_FORMAT_S16S in an UPLOAD DEFINE
-   * (interleaved left and right). Reported only with
-   * ZZ9K_SERVICE_FLAG_AUDIO_VOICE; no firmware sets it yet. */
+   * (interleaved left and right). Reported together with
+   * ZZ9K_SERVICE_FLAG_AUDIO_VOICE. */
   ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO = 1U << 29,
 
 

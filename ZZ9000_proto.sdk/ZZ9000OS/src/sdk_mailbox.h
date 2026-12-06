@@ -177,13 +177,13 @@
  * (audio_reduce.h). */
 #define SDK_SERVICE_FLAG_AUDIO_STREAM_REDUCE (1U << 27)
 /* Wavetable voice engine opcodes (0x0518..0x051b). Set at runtime by
- * sdk_service_bus_flags on Zorro III, where the engine passed hardware
- * qualification. Not set on Zorro II until it is tested on a Zorro II
- * machine; the opcodes dispatch on both buses. */
+ * sdk_service_bus_flags on both buses; the opcodes dispatch on both. On
+ * Zorro II a session needs room in the host window, so an open can still
+ * fail with SDK_STATUS_NO_MEMORY. */
 #define SDK_SERVICE_FLAG_AUDIO_VOICE (1U << 28)
 /* The voice engine plays the interleaved stereo sample formats S8S and
  * S16S (AUDIO_VOICE_FMT_S8S, AUDIO_VOICE_FMT_S16S). Set with
- * SDK_SERVICE_FLAG_AUDIO_VOICE by sdk_service_bus_flags on Zorro III. */
+ * SDK_SERVICE_FLAG_AUDIO_VOICE by sdk_service_bus_flags. */
 #define SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO (1U << 29)
 #define SDK_SERVICE_FLAG_CODEC_DEFLATE_RAW      (1U << 16)
 #define SDK_SERVICE_FLAG_CODEC_ZLIB             (1U << 17)
