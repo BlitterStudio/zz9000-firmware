@@ -803,6 +803,36 @@ to `aar_zz9000_gl_bind_flags`. If the module cannot supply stencil,
 the bind fails and returns no table. The ordinary `aar_gl_bind` uses no
 stencil attachment. See the [MiniGL module's stencil limits](minigl-module.md#app-stencil).
 
+### Card-local window copies
+
+On a Picasso96 screen on the same Zorro III ZZ9000, `aar-run` can copy
+an unscaled window frame from its shared surface to a staging bitmap on
+the card. The source and bitmap must have the same pixel format. The
+client checks that the installed `aar.library` extension table covers
+`surface_can_copy` and `surface_copy` before calling them. The adapter
+checks the screen's board memory base against the attached card and probes
+the firmware's copy status. An older library or firmware, a screen on
+another card, or a failed copy leaves presentation on the pixel-array path.
+The app sees only the shared surface. Picasso96 draws from the staging
+bitmap after the client unlocks it, so normal window clipping and refresh
+still apply.
+
+The client holds the source live and the staging bitmap locked while
+`surface_copy` runs. The adapter checks both pitched spans against the
+card aperture before it writes the private Zorro registers. Firmware
+also checks that the source is inside a live shared-heap allocation
+and that the destination is inside VRAM or a live shared-heap allocation.
+The spans may not overlap. The copy accepts up to 4096 rows of at most
+16384 bytes each, with pitches at least the row length and at most
+65535 bytes. It returns `AAR_OK` after the card finishes writing the
+destination, `AAR_E_NOSYS` if the copy facility is unavailable, or
+`AAR_E_INVAL` for an invalid span or copy geometry.
+
+Only the register packet and its completion read exclude Amiga task
+switches. The adapter does not take a mailbox lock or wait for a task
+during that interval. After completion, the client unlocks the staging
+bitmap and lets Picasso96 blit it to the window with the usual clipping.
+
 ### Direct presentation on the mailbox display
 
 An ARM app can request `AAR_ZZ9000_GL_BIND_DIRECT_PRESENT` on a

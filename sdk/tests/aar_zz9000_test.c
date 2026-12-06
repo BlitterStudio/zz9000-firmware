@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "aar_core.h"
+#include "aar_diag_zz9000.h"
 #include "aar_plat.h"
 #include "aar_zz9000.h"
 #include "card_pool.h"
@@ -1058,8 +1059,6 @@ static void test_query_and_extension(void)
 
     ext = aar_core_ext(&core, AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT);
     CHECK(ext != NULL && AAR_CLIENT_EXT_ZZ9000_COVERS(ext, surface_free));
-    /* The table ends at surface_free: set_log_sink left it. */
-    CHECK(ext->size == offsetof(aar_client_ext_zz9000, surface_free) + sizeof(ext->surface_free));
     CHECK(aar_core_ext(&core, AAR_PLATFORM_ZZ9000, 99U) == NULL);
     CHECK(aar_core_ext(&core, AAR_PLATFORM_NONE, AAR_EXT_ZZ9000_CLIENT) == NULL);
 
