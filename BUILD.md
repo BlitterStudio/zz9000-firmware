@@ -47,6 +47,12 @@ libvpx, and libopus before invoking `make -C ZZ9000_proto.sdk/ZZ9000OS`.
 Their sources and outputs are cached below
 `ZZ9000_proto.sdk/ZZ9000OS/build/deps/`.
 
+`build_firmware.sh` stamps the firmware with the Git revision and checkout
+status at build start. The UART boot banner reports `dirty=dirty` if Git
+sees tracked changes or non-ignored untracked files. CI keeps its toolchain,
+bootgen checkout and release archives under the ignored `build/ci/` tree and
+checks that each packaged `BOOT.bin` reports the expected clean revision.
+
 The ARM app SDK that the firmware and `test/zzapp` build against lives in
 [BlitterStudio/aar](https://github.com/BlitterStudio/aar), the Amiga ARM
 Runtime. `sdk/AAR_REF` pins the commit. `build_firmware.sh` runs
