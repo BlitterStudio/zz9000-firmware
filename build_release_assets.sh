@@ -23,7 +23,6 @@ usage() {
 Usage: ./build_release_assets.sh [--tag TAG] [--output DIR] [--require-all]
                                  [--elf-set standard|rasterix]
                                  [--firmware-flavor SUFFIX]
-                                 [--minigl-kit DIRECTORY]
 
 Options:
   --tag TAG               Release/build label used in archive names
@@ -43,8 +42,6 @@ Options:
                           a firmware ELF or matrix rows.
                           CI should not use this for PAL/native-video
                           defaults; use ZZ9000.CFG instead.
-  --minigl-kit DIRECTORY  Verified module-release directory containing
-                          MINIGL.ZZM, MINIGL.KIT.json, and its source tarball.
 EOF
 }
 
@@ -54,7 +51,6 @@ REQUIRE_ALL=0
 CHECK_QUALIFICATION=0
 ELF_SET=standard
 FIRMWARE_FLAVOR=
-MINIGL_KIT_DIR=
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -100,15 +96,6 @@ while [ "$#" -gt 0 ]; do
                 exit 1
             fi
             FIRMWARE_FLAVOR=$2
-            shift 2
-            ;;
-        --minigl-kit)
-            if [ "$#" -lt 2 ]; then
-                echo "ERROR: --minigl-kit needs a directory." >&2
-                usage
-                exit 1
-            fi
-            MINIGL_KIT_DIR=$2
             shift 2
             ;;
         -h|--help)
@@ -231,16 +218,18 @@ bash ./util/check_elf_vectors.sh "$FIRMWARE_ELF"
 
 MODULE_DIR=ZZ9000_proto.sdk/ZZ9000OS/build/modules
 make -C ZZ9000_proto.sdk/ZZ9000OS modules
+release_modules=()
 for spec in "MPEG2 1 MPEG2 0x09000000 0x00200000" \
             "WEBM 2 WEBM 0x09200000 0x00400000" \
             "WEBP 3 WEBP 0x09600000 0x00200000"; do
     set -- $spec
     READELF=arm-none-eabi-readelf bash util/check_zzm_conformance.sh \
         "$MODULE_DIR/$(printf '%s' "$1" | tr A-Z a-z)/$1.elf" "$2" "$3" "$4" "$5"
+    release_modules+=("$MODULE_DIR/$1.ZZM")
 done
-for module in MPEG2.ZZM WEBM.ZZM WEBP.ZZM; do
-    if [ ! -f "$MODULE_DIR/$module" ]; then
-        echo "ERROR: missing built module $MODULE_DIR/$module." >&2
+for module in "${release_modules[@]}"; do
+    if [ ! -f "$module" ]; then
+        echo "ERROR: missing built module $module." >&2
         exit 1
     fi
 done
@@ -248,10 +237,7 @@ done
 # Keep the modules alongside the archives for CI consumers that install a
 # firmware artifact directly rather than unpacking a release ZIP.
 mkdir -p "$OUT_DIR/ZZ9K"
-cp "$MODULE_DIR"/*.ZZM "$OUT_DIR/ZZ9K/"
-if [ -n "$MINIGL_KIT_DIR" ]; then
-    sh ./util/stage_minigl_kit.sh "$MINIGL_KIT_DIR" "$OUT_DIR" --require-source
-fi
+cp "${release_modules[@]}" "$OUT_DIR/ZZ9K/"
 
 variant_defs=()
 while IFS= read -r def; do
@@ -304,11 +290,7 @@ for def in "${variant_defs[@]}"; do
     # discover it; copying it to the SD card as-is changes nothing.
     cp ZZ9000.CFG "$archive_root/ZZ9000.CFG"
     mkdir -p "$archive_root/ZZ9K"
-    if [ -n "$MINIGL_KIT_DIR" ]; then
-        cp "$OUT_DIR/ZZ9K/MINIGL.ZZM" "$archive_root/ZZ9K/MINIGL.ZZM"
-        cp "$OUT_DIR/ZZ9K/MINIGL.KIT.json" "$archive_root/ZZ9K/MINIGL.KIT.json"
-    fi
-    cp "$MODULE_DIR"/*.ZZM "$archive_root/ZZ9K/"
+    cp "${release_modules[@]}" "$archive_root/ZZ9K/"
 
     rm -f "$zip_path"
     (

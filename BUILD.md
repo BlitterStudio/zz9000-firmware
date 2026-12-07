@@ -352,6 +352,43 @@ standard and RasterIX builds link it into their current and legacy-bitstream
 ELFs. The shared linker script requires the reboot handler, poll, and
 Fast RAM interlock.
 
+### Stage the Aminet packages
+
+After both GitHub releases are public under the same `vX.Y.Z` tag, run this
+from the firmware checkout with Python 3 and an authenticated `gh`. Staging
+uses LHa for UNIX (`lha`) if installed, or the `amigadev/crosstools:m68k-amigaos`
+Docker image to write the firmware archive.
+
+```sh
+python3 util/stage_aminet_release.py vX.Y.Z \
+    --uploader "$AMINET_EMAIL" \
+    --firmware-highlights firmware-highlights.txt \
+    --drivers-highlights drivers-highlights.txt \
+    --output release/aminet
+```
+
+Set `AMINET_EMAIL` to the maintainer's Aminet contact address. From the final
+release notes, prepare a plain ASCII highlights file for each package, with
+one concrete change per line and no bullet markers. Each file must have at
+least one highlight. Each readme starts with an overview of what the
+package does, followed by `What's new in X.Y.Z` and installation
+instructions. The script writes printable ASCII with LF line endings and
+at most 78 characters per line.
+
+The output directory must be new. The script checks the drivers' SDK pin
+against the firmware tag and stages four files:
+
+| Archive | Aminet readme | Contents |
+|---|---|---|
+| `zz9000-firmware.lha` | `zz9000-firmware.readme` | One drawer per board variant under `zz9000-firmware/`, each with `BOOT.bin`, `ZZ9000.CFG` and its `ZZ9K/` modules. |
+| `zz9000-drivers.lha` | `zz9000-drivers.readme` | The GitHub installer LHA, unchanged except for its filename. |
+
+The firmware LhA contains no nested ZIPs. Staging copies each variant's
+payload files unchanged and rejects ZIPs containing MiniGL files.
+
+Use the [stack release checklist](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md#submit-to-aminet)
+to verify and submit both pairs.
+
 ## Rebuild the FSBL
 
 The committed `bootimage_work/FSBL_exec.elf` is the default FSBL input for
@@ -517,18 +554,10 @@ packages every required variant with the sample `ZZ9000.CFG`, then creates a
 GitHub Release from the ZIP files. A tag containing `-`, such as `v2.3.0-rc1`,
 becomes a pre-release.
 
-The zips also carry the MiniGL module kit (`ZZ9K/MINIGL.ZZM`, its
-`MINIGL.KIT.json` and source tarball) from the amiberry-minigl-library release
-named in `util/minigl-kit.pin`, which holds `<tag> <MINIGL.ZZM sha256>` or
-`none`. The tag build downloads that release with the `MINIGL_RELEASE_TOKEN`
-secret and fails if the module's SHA-256 differs from the pin; with `none` the
-release ships without the module. Point the pin at a new library release before
-tagging:
-
-```bash
-sh util/minigl-kit-pin.sh set v30.0   # or: set none
-sh util/minigl-kit-pin.sh current
-```
+Firmware release ZIPs include the MPEG-2, WebM and WebP modules. The RasterIX
+firmware and bitstreams still ship for Zorro III. The [MiniGL distribution
+notes](docs/minigl-module.md#build-and-distribution) cover the separate module
+and library.
 
 ```bash
 sh util/check_release_version.sh v2.3.0

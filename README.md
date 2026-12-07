@@ -52,6 +52,9 @@ image with a bitstream that has four-bit stencil for
 [AAR apps using the matching MiniGL module](docs/minigl-module.md#app-stencil).
 The Zorro II and A500 variants have neither RasterIX nor stencil.
 
+The firmware and driver packages do not include MiniGL. See the [MiniGL
+distribution notes](docs/minigl-module.md#build-and-distribution).
+
 ## Configure the card
 
 `ZZ9000.CFG` is optional. The firmware reads it from the microSD root beside

@@ -887,8 +887,8 @@ Per-file licences and the SDK linking rules are described in
 [LICENSING.md](../LICENSING.md); a binary kit must include the matching source
 bundle and compatibility manifest.
 
-[BUILD.md](../BUILD.md#publish-a-release) describes `util/minigl-kit.pin` and
-release staging. The pin can be `none`, in which case firmware packages ship
-without MiniGL. Firmware works without the module; GL bind or transport
-acquire then reports it unavailable.
+`MINIGL.ZZM` and `minigl.library` are available separately from the ZZ9000 stack.
+The firmware and drivers releases on GitHub and Aminet do not include either
+component. Firmware works without the module; GL bind or transport acquire
+reports MiniGL unavailable.
 
