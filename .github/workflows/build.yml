@@ -490,7 +490,7 @@ jobs:
           retention-days: 14
 
   release:
-    name: Publish release
+    name: Create GitHub release
     needs: [build, host-tests, abi-mirror, sdk-host-tests, sdk-m68k-build, sdk-amissl-sources, image-webp-host-tests]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -510,21 +510,13 @@ jobs:
           path: dist
 
       - name: Stage and rename release assets
-        id: stage
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           mkdir -p release
           find dist -type f -name 'zz9000-firmware-*.zip' -exec cp {} release/ \;
           if ! find release -maxdepth 1 -type f | grep -q .; then
             echo "ERROR: no release assets staged." >&2
             exit 1
-          fi
-          # Pre-release if tag contains a hyphen (v1.14-rc1, v1.14-beta, …).
-          if [[ "$TAG" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           ls -lh release/
 
@@ -533,10 +525,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          FLAGS=(--generate-notes --title "ZZ9000 firmware ${TAG}")
-          if [[ "${{ steps.stage.outputs.prerelease }}" == "true" ]]; then
+          TAG="$GITHUB_REF_NAME"
+          FLAGS=(--verify-tag --generate-notes --title "ZZ9000 firmware ${TAG}")
+          if [[ "$TAG" == *-* ]]; then
             FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--draft)
           fi
           mapfile -t ASSETS < <(find release -maxdepth 1 -type f | sort)
           gh release create "$TAG" "${FLAGS[@]}" "${ASSETS[@]}"

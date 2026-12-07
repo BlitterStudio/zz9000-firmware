@@ -298,10 +298,10 @@ acceptance does not establish monitor support. Back up `BOOT.bin`,
 
 ## USB host stack
 
-Firmware 2.8.0 RC3 and `zzusbhw.device` 2.2 form one USB proxy release. The
-matched pair negotiates protocol v2 before advertising persistent interrupt,
-simple ISO, or realtime ISO support. A driver without the required capability
-set leaves those public capabilities disabled.
+Install the USB driver and firmware from the same release. The matched pair
+negotiates USB proxy protocol v2 before advertising persistent interrupt,
+simple ISO, or realtime ISO support. The driver leaves capabilities disabled
+when the firmware does not advertise the required support.
 
 The transport supports control, bulk, persistent interrupt, and high-speed or
 split full-speed ISO IN/OUT. Full-speed ISO needs a high-speed hub transaction
