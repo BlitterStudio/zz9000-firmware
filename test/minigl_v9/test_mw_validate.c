@@ -83,8 +83,10 @@ static void test_opcode_validation(void)
     mw_put_bef(packet + 44, 1.0f);
     assert(mw_validate_packet(packet, 48) == MW_STATUS_OK);
 
-    /* Bad clear mask (e.g. bit 2 set) */
-    mw_put_be32(packet + 24, 4);
+    /* Bits 2 (stencil) and 3 (accumulation buffer) are valid, bit 4 is not */
+    mw_put_be32(packet + 24, 15);
+    assert(mw_validate_packet(packet, 48) == MW_STATUS_OK);
+    mw_put_be32(packet + 24, 16);
     assert(mw_validate_packet(packet, 48) == MW_STATUS_INVALID);
     mw_put_be32(packet + 24, 3);
 

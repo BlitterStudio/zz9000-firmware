@@ -71,7 +71,14 @@ enum {
      * the numbers above are exported through the status block and the
      * profile line. */
     ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0 = 13,
-    ZZ9K_MGL_FALLBACK_MAX = 14
+    /* Wire state only the CPU renders (ZZ9KMiniGLPacketSetState
+     * feature_flags), and raster images. */
+    ZZ9K_MGL_FALLBACK_STENCIL = 14,
+    ZZ9K_MGL_FALLBACK_LOGIC_OP = 15,
+    ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE = 16,
+    ZZ9K_MGL_FALLBACK_TEXTURE_3D = 17,
+    ZZ9K_MGL_FALLBACK_DRAW_IMAGE = 18,
+    ZZ9K_MGL_FALLBACK_MAX = 19
 };
 
 #define ZZ9K_MGL_WIRE_TEXTURE_2D 0x0DE1U
@@ -158,7 +165,14 @@ typedef struct ZZ9KMiniGLPacketSetState {
     /* Unit 0 and 1 LOD bias as the CPU renderer applies it (limited to the
      * reported range), zero for a disabled unit. */
     float lod_bias[2];
+    /* ZZ9K_MGL_FEATURE_* bits: enabled wire state that only the CPU renders. */
+    uint32_t feature_flags;
 } ZZ9KMiniGLPacketSetState;
+
+#define ZZ9K_MGL_FEATURE_STENCIL (1U << 0)    /* wire stencil test, 8-bit CPU buffer */
+#define ZZ9K_MGL_FEATURE_LOGIC_OP (1U << 1)
+#define ZZ9K_MGL_FEATURE_STIPPLE (1U << 2)    /* polygon stipple */
+#define ZZ9K_MGL_FEATURE_TEXTURE_3D (1U << 3) /* an enabled unit samples a 3D texture */
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U
 #define ZZ9K_MGL_TEXFMT_RGB565 1U

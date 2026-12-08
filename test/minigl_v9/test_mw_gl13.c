@@ -392,7 +392,10 @@ static void test_features_request(void)
     mw_put_be32(request, MW_FEATURES);
     assert(mw_host_request(c, request, 4, reply, sizeof(reply), &reply_bytes) == MW_STATUS_OK);
     assert(reply_bytes == MW_FEATURES_REPLY_BYTES);
-    assert(mw_be32(reply) == MW_FEATURE_GL13);
+    assert(mw_be32(reply) == (MW_FEATURE_GL13 | MW_FEATURE_CLIP_PLANES | MW_FEATURE_STENCIL |
+                              MW_FEATURE_LOGIC_OP | MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
+                              MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
+                              MW_FEATURE_PALETTED));
     assert(mw_be32(reply + 4) == 6);
     assert(mw_be32(reply + 8) == 256);
     assert(mw_bef(reply + 12) == 16.0f);
@@ -431,12 +434,15 @@ static void test_validate_stage_and_state(void)
     uint32_t w[41];
     combine c;
 
-    /* MW_TEXTURE_STAGE: unit 0..5, target 0/1/2, combine accepted. */
+    /* MW_TEXTURE_STAGE: unit 0..5, target 0/1/2/3 (3 is GL_TEXTURE_3D),
+     * combine accepted. */
     w[0] = 5; w[1] = 1; w[2] = 2; w[3] = MW_GL_COMBINE;
     assert(state_ok(MW_TEXTURE_STAGE, 4, w));
     w[0] = 6;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));
     w[0] = 5; w[2] = 3;
+    assert(state_ok(MW_TEXTURE_STAGE, 4, w));
+    w[2] = 4;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));
     w[2] = 1; w[3] = 0x1234;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));

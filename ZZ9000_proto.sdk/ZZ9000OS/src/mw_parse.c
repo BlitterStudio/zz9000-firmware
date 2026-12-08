@@ -208,11 +208,66 @@ static int mw_color_table(const uint8_t *p, size_t bytes)
     type = mw_be32(p + 20);
     source = mw_be32(p + 24);
 
-    return (target == 0x80d0 || target == 0x81fb) && width <= 256 &&
+    /* A texture's own palette (target GL_TEXTURE_2D, the name in word 1) has
+     * a power-of-two width; the shared tables keep any width up to 256. */
+    return (target == MW_GL_COLOR_TABLE || target == MW_GL_SHARED_TEXTURE_PALETTE ||
+            (target == MW_GL_TEXTURE_2D && width != 0U && (width & (width - 1U)) == 0U)) &&
+           width <= 256 &&
            mw_raw_layout(format, type, &pixel) &&
            (format == 0x1907 || format == 0x1908) && type == 0x1401 &&
            source == (uint64_t)width * pixel &&
            (28 + (( (uint64_t)source + 3) & ~(uint64_t)3) == bytes);
+}
+
+/* A 3D image or sub-image record: tightly packed source rows. */
+static int mw_raw_3d(const uint8_t *p, size_t bytes, int sub)
+{
+    const size_t header = sub ? MW_TEXTURE_3D_SUB_HEADER : MW_TEXTURE_3D_IMAGE_HEADER;
+    const uint8_t *dims = p + (sub ? 20 : 12);
+    uint32_t width, height, depth, pixel, source;
+    uint64_t need;
+
+    if (bytes < header || mw_be32(p + 4) > 12 ||
+        (!sub && !mw_internal_format(mw_be32(p + 8))))
+        return 0;
+    width = mw_be32(dims);
+    height = mw_be32(dims + 4);
+    depth = mw_be32(dims + 8);
+    source = mw_be32(p + header - 4);
+    if (!width || !height || !depth || width > MW_LIMIT_MAX_3D_SIZE ||
+        height > MW_LIMIT_MAX_3D_SIZE || depth > MW_LIMIT_MAX_3D_SIZE ||
+        !mw_raw_layout(mw_be32(dims + 12), mw_be32(dims + 16), &pixel))
+        return 0;
+    if (sub && (mw_be32(p + 8) > MW_LIMIT_MAX_3D_SIZE - width ||
+                mw_be32(p + 12) > MW_LIMIT_MAX_3D_SIZE - height ||
+                mw_be32(p + 16) > MW_LIMIT_MAX_3D_SIZE - depth))
+        return 0;
+    need = (uint64_t)width * height * depth * pixel;
+    return ((!sub && source == 0U) || need == source) &&
+           header + (((uint64_t)source + 3U) & ~(uint64_t)3U) == bytes;
+}
+
+static int mw_draw_image(const uint8_t *p, size_t bytes)
+{
+    uint32_t kind, width, height;
+    uint64_t row;
+
+    if (bytes < MW_DRAW_IMAGE_HEADER)
+        return 0;
+    kind = mw_be32(p);
+    width = mw_be32(p + 24);
+    height = mw_be32(p + 28);
+    if (kind > MW_DRAW_IMAGE_DEPTH || !mw_finite(p + 4, 5) || !mw_finite(p + 32, 4) ||
+        !width || !height || width > MW_MAX_DIMENSION || height > MW_MAX_DIMENSION)
+        return 0;
+    row = kind == MW_DRAW_IMAGE_BITMAP ? 4U * (((uint64_t)width + 31U) / 32U) : 4U * (uint64_t)width;
+    return MW_DRAW_IMAGE_HEADER + row * height == bytes;
+}
+
+static int mw_stencil_op(uint32_t v)
+{
+    return v == MW_GL_KEEP || v == MW_GL_ZERO || v == MW_GL_REPLACE ||
+           v == MW_GL_INCR || v == MW_GL_DECR || v == MW_GL_INVERT;
 }
 
 static int mw_array_scalar(uint32_t type, uint32_t *bytes)
@@ -427,7 +482,8 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
         3, 4, 4, 1, 1, 1, 1, 4, 1, 1,
         16, 16, 0, 16, 16, 20, 20, 0, /* key 38 and key 43 retired */
         1, 26, 6, 18, 3, 1, 5,
-        17, 2, 17, 41, 1, 5 /* keys 51..56 */
+        17, 2, 17, 41, 1, 5, /* keys 51..56 */
+        6, 1, 3, 3, 1, 1, 2, 33, 4, 1 /* keys 57..66 */
     };
     uint32_t key, n;
     const uint8_t *v;
@@ -496,7 +552,7 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
     case MW_FOG_COLOR:
         return mw_finite(v, 4);
     case MW_TEXTURE_STAGE:
-        return mw_unit(mw_be32(v)) && mw_be32(v + 8) <= 2 && mw_environment(mw_be32(v + 12));
+        return mw_unit(mw_be32(v)) && mw_be32(v + 8) <= 3 && mw_environment(mw_be32(v + 12));
     case MW_DRAW_BUFFER:
     case MW_READ_BUFFER:
         return mw_buffer(mw_be32(v));
@@ -553,6 +609,25 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
         return mw_be32(v) == MW_GL_SINGLE_COLOR || mw_be32(v) == MW_GL_SEPARATE_SPECULAR_COLOR;
     case MW_TEXCOORD_CURRENT:
         return mw_unit(mw_be32(v)) && mw_finite(v + 4, 4);
+    case MW_CLIP_PLANE:
+        return mw_be32(v) < MW_LIMIT_CLIP_PLANES && mw_be32(v + 4) <= 1 && mw_finite(v + 8, 4);
+    case MW_STENCIL_TEST:
+    case MW_POLYGON_STIPPLE:
+    case MW_SHARED_PALETTE:
+        return mw_be32(v) <= 1;
+    case MW_STENCIL_FUNC:
+        return mw_compare(mw_be32(v));
+    case MW_STENCIL_OP:
+        return mw_stencil_op(mw_be32(v)) && mw_stencil_op(mw_be32(v + 4)) &&
+               mw_stencil_op(mw_be32(v + 8));
+    case MW_STENCIL_WRITEMASK:
+    case MW_STENCIL_CLEAR:
+        return 1;
+    case MW_LOGIC_OP:
+        return mw_be32(v) <= 1 && mw_be32(v + 4) >= MW_GL_LOGIC_CLEAR &&
+               mw_be32(v + 4) <= MW_GL_LOGIC_SET;
+    case MW_ACCUM_CLEAR:
+        return mw_finite(v, 4);
     default:
         return 0;
     }
@@ -650,7 +725,18 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
 {
     switch (opcode) {
     case MW_CLEAR:
-        return bytes == 24 && !(mw_be32(p) & ~3U) && mw_finite(p + 4, 5);
+        return bytes == 24 && !(mw_be32(p) & ~15U) && mw_finite(p + 4, 5);
+
+    case MW_ACCUM:
+        return bytes == 8 && mw_be32(p) >= MW_GL_ACCUM && mw_be32(p) <= MW_GL_ACCUM_ADD &&
+               mw_finite(p + 4, 1);
+
+    case MW_TEXTURE_3D_IMAGE_RAW:
+    case MW_TEXTURE_3D_SUB_RAW:
+        return mw_raw_3d(p, bytes, opcode == MW_TEXTURE_3D_SUB_RAW);
+
+    case MW_DRAW_IMAGE:
+        return mw_draw_image(p, bytes);
 
     case MW_DRAW_CACHE_INDEXED:
     case MW_DRAW_PACKED_INDEXED:
@@ -810,6 +896,11 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
     default:
         return 0;
     }
+}
+
+int mw_command_valid(uint32_t opcode, const uint8_t *payload, uint32_t bytes)
+{
+    return (bytes & 3U) == 0U && mw_valid_command(opcode, payload, bytes);
 }
 
 static uint32_t mw_validate_packet_impl(const uint8_t *packet, uint32_t bytes,

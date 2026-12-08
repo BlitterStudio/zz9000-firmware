@@ -48,6 +48,38 @@
 #define MW_TEXTURE_CUBE_IMAGE_RAW   56UL
 #define MW_TEXTURE_CUBE_SUB_RAW     57UL
 #define MW_TEXTURE_CUBE_COPY        58UL
+/* --- 30.6 feature opcodes, each sent only after its MW_FEATURE_* bit. --- */
+/* ACCUM (ACCUM): op (GL_ACCUM 0x0100, GL_LOAD 0x0101, GL_RETURN 0x0102,
+ * GL_MULT 0x0103, GL_ADD 0x0104), f32 value. */
+#define MW_ACCUM                    60UL
+/* TEXTURE_3D_IMAGE_RAW (TEXTURE_3D): name, level, internal, width, height,
+ * depth, format, type, source bytes, source. TEXTURE_3D_SUB_RAW: name, level,
+ * x, y, z, width, height, depth, format, type, source bytes, source. Formats,
+ * types and internal formats as MW_TEXTURE_IMAGE_RAW. The source is tightly
+ * packed (alignment 1, no row or image skips): rows bottom first within each
+ * slice, slices in increasing z. Source bytes 0 in an IMAGE record defines
+ * storage only; large uploads follow as SUB records banded by slices or rows. */
+#define MW_TEXTURE_3D_IMAGE_RAW     61UL
+#define MW_TEXTURE_3D_SUB_RAW       62UL
+#define MW_TEXTURE_3D_IMAGE_HEADER  36UL
+#define MW_TEXTURE_3D_SUB_HEADER    44UL
+/* DRAW_IMAGE (DRAW_IMAGE): kind (0 RGBA8, 1 BITMAP, 2 DEPTH), f32 x, f32 y
+ * (window position of the image's lower-left corner), f32 z (window depth
+ * 0..1), f32 zoom x, f32 zoom y, width, height (1..MW_MAX_DIMENSION),
+ * f32 colour RGBA (used by kinds 1 and 2), then the data, rows bottom first:
+ * kind 0 width*4 bytes per row (R,G,B,A); kind 1 ceil(width/32) words per
+ * row, bit 31 of a row's first word is its leftmost pixel; kind 2 one f32
+ * depth per pixel. Image pixel (i,j) covers the window rectangle
+ * [x+i*zx, x+(i+1)*zx) x [y+j*zy, y+(j+1)*zy) (negative zoom mirrors);
+ * window pixels whose centre lies inside it get a fragment. Applied: scissor,
+ * alpha test, stencil, depth test, blending, logic op, colour/depth/stencil
+ * write masks. Not applied: texturing, lighting, fog, polygon stipple, clip
+ * planes. */
+#define MW_DRAW_IMAGE               63UL
+#define MW_DRAW_IMAGE_HEADER        48UL
+#define MW_DRAW_IMAGE_RGBA8         0UL
+#define MW_DRAW_IMAGE_BITMAP        1UL
+#define MW_DRAW_IMAGE_DEPTH         2UL
 /* Capability-gated direct-card presentation. Its payload is an MW_BLIT
  * request followed by the board-relative destination offset and span bytes,
  * so old v9 implementations reject it and the library keeps BRIDGE_BLIT. */
@@ -194,6 +226,17 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_TEXGEN_UNIT              54UL /* 41 words */
 #define MW_LIGHT_MODEL_COLOR_CONTROL 55UL /* GL_SINGLE_COLOR or GL_SEPARATE_SPECULAR_COLOR */
 #define MW_TEXCOORD_CURRENT         56UL /* unit 0..5, f32 S,T,R,Q */
+/* --- 30.6 feature keys, each sent only after its MW_FEATURE_* bit. --- */
+#define MW_CLIP_PLANE 57UL        /* 6 words: index 0..5, enabled 0/1, f32 a,b,c,d in EYE space (CLIP_PLANES) */
+#define MW_STENCIL_TEST 58UL      /* 1 word: 0/1 (STENCIL) */
+#define MW_STENCIL_FUNC 59UL      /* 3 words: func (GL_NEVER..GL_ALWAYS value), ref (i32), value mask (STENCIL) */
+#define MW_STENCIL_OP 60UL        /* 3 words: sfail, dpfail, dppass (GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT values) (STENCIL) */
+#define MW_STENCIL_WRITEMASK 61UL /* 1 word (STENCIL) */
+#define MW_STENCIL_CLEAR 62UL     /* 1 word: clear value (STENCIL) */
+#define MW_LOGIC_OP 63UL          /* 2 words: enabled 0/1, opcode GL_CLEAR 0x1500 .. GL_SET 0x150F (LOGIC_OP) */
+#define MW_POLYGON_STIPPLE 64UL   /* 33 words: enabled 0/1, then 32 pattern rows (STIPPLE) */
+#define MW_ACCUM_CLEAR 65UL       /* 4 words: f32 RGBA clear value (ACCUM) */
+#define MW_SHARED_PALETTE 66UL    /* 1 word: GL_SHARED_TEXTURE_PALETTE_EXT enabled 0/1 (PALETTED) */
 
 /* Synchronous requests */
 #define MW_READ_PIXELS              1UL
@@ -207,6 +250,31 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_FEATURES                 5UL
 #define MW_FEATURES_REPLY_BYTES     20UL
 #define MW_FEATURE_GL13             (1UL << 0)
+#define MW_FEATURE_CLIP_PLANES      (1UL << 1)
+#define MW_FEATURE_STENCIL          (1UL << 2)
+#define MW_FEATURE_LOGIC_OP         (1UL << 3)
+#define MW_FEATURE_STIPPLE          (1UL << 4)
+#define MW_FEATURE_ACCUM            (1UL << 5)
+#define MW_FEATURE_TEXTURE_3D       (1UL << 6)
+#define MW_FEATURE_DRAW_IMAGE       (1UL << 7)
+#define MW_FEATURE_PALETTED         (1UL << 8)
+/* LIMITS request is the id alone; the reply is four big-endian words: stencil
+ * bits (0, 4 or 8; nonzero exactly when MW_FEATURE_STENCIL is set), user clip
+ * planes (0 or 6; 6 exactly when MW_FEATURE_CLIP_PLANES is set), maximum 3D
+ * texture size (a power of two from 16 to MW_MAX_DIMENSION, 0 without
+ * MW_FEATURE_TEXTURE_3D), accumulation bits per channel (0, or 16 or more
+ * when MW_FEATURE_ACCUM is set). A peer that does not know it fails the
+ * request and the caller drops bits 1..8. */
+#define MW_LIMITS                   6UL
+#define MW_LIMITS_REPLY_BYTES       16UL
+/* Limits this implementation reports with the 30.6 feature bits: an 8-bit
+ * stencil buffer, six planes, 3D textures up to 128 texels on a side (a
+ * 128 x 128 x 128 RGBA8 level is 8 MiB of each texture store) and a float
+ * accumulation buffer. */
+#define MW_LIMIT_STENCIL_BITS       8UL
+#define MW_LIMIT_CLIP_PLANES        6UL
+#define MW_LIMIT_MAX_3D_SIZE        128UL
+#define MW_LIMIT_ACCUM_BITS         32UL
 /* Limits this implementation reports with MW_FEATURE_GL13. */
 #define MW_GL13_MAX_UNITS           6UL
 #define MW_GL13_MAX_CUBE_SIZE       256UL
@@ -267,6 +335,24 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_GL_REFLECTION_MAP        0x8512UL
 #define MW_GL_SINGLE_COLOR          0x81f9UL
 #define MW_GL_SEPARATE_SPECULAR_COLOR 0x81faUL
+/* GL enumerants of the 30.6 feature words. */
+#define MW_GL_TEXTURE_3D            0x806fUL
+#define MW_GL_COLOR_TABLE           0x80d0UL
+#define MW_GL_SHARED_TEXTURE_PALETTE 0x81fbUL
+#define MW_GL_COLOR_INDEX           0x1900UL
+#define MW_GL_STENCIL_INDEX         0x1901UL
+#define MW_GL_KEEP                  0x1e00UL
+#define MW_GL_INCR                  0x1e02UL
+#define MW_GL_DECR                  0x1e03UL
+#define MW_GL_INVERT                0x150aUL
+#define MW_GL_LOGIC_CLEAR           0x1500UL
+#define MW_GL_LOGIC_COPY            0x1503UL
+#define MW_GL_LOGIC_SET             0x150fUL
+#define MW_GL_ACCUM                 0x0100UL
+#define MW_GL_LOAD                  0x0101UL
+#define MW_GL_RETURN                0x0102UL
+#define MW_GL_MULT                  0x0103UL
+#define MW_GL_ACCUM_ADD             0x0104UL
 
 /* Bridge return status codes */
 #define MW_STATUS_OK                0x00000000U

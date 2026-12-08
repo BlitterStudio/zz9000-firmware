@@ -483,6 +483,21 @@ static void mw_texmgr_free_level(mw_texture_manager *tm, mw_texture *t,
     }
     t->widths[level] = 0U;
     t->heights[level] = 0U;
+    t->depths[level] = 0U;
+}
+
+/* Every level and the own palette of one entry. */
+static void mw_texmgr_free_entry(mw_texture_manager *tm, mw_texture *t)
+{
+    uint32_t lvl;
+
+    for (lvl = 0; lvl < MW_MAX_MIP_LEVELS; ++lvl)
+        mw_texmgr_free_level(tm, t, lvl);
+    if (t->palette) {
+        mw_texmgr_free(tm, t->palette, &t->palette_address);
+        t->palette = NULL;
+        t->palette_width = 0U;
+    }
 }
 
 void mw_texmgr_destroy(mw_texture_manager *tm)
@@ -498,13 +513,12 @@ void mw_texmgr_destroy(mw_texture_manager *tm)
                                  tm->card_pool_owner);
     memset(tm, 0, sizeof(*tm));
 #else
-    uint32_t i, lvl;
+    uint32_t i;
 
     if (!tm->textures)
         return;
     for (i = 0; i < tm->capacity; ++i)
-        for (lvl = 0; lvl < MW_MAX_MIP_LEVELS; ++lvl)
-            mw_texmgr_free_level(tm, &tm->textures[i], lvl);
+        mw_texmgr_free_entry(tm, &tm->textures[i]);
     mw_texmgr_free(tm, tm->textures, &tm->textures_address);
     tm->textures = NULL;
     tm->capacity = 0U;
@@ -596,8 +610,9 @@ mw_texture *mw_texmgr_get_or_create_target(mw_texture_manager *tm, uint32_t id,
 {
     mw_texture *master, *t;
 
-    if ((target != MW_TEXTURE_TARGET_2D && target != MW_TEXTURE_TARGET_CUBE) ||
-        face >= MW_CUBE_FACES || (target == MW_TEXTURE_TARGET_2D && face != 0U))
+    if ((target != MW_TEXTURE_TARGET_2D && target != MW_TEXTURE_TARGET_CUBE &&
+         target != MW_TEXTURE_TARGET_3D) ||
+        face >= MW_CUBE_FACES || (target != MW_TEXTURE_TARGET_CUBE && face != 0U))
         return NULL;
     master = mw_texmgr_get_or_create(tm, id);
     if (!master || (master->target != MW_TEXTURE_TARGET_NONE && master->target != target))
@@ -630,7 +645,7 @@ mw_texture *mw_texmgr_get_or_create_target(mw_texture_manager *tm, uint32_t id,
 
 void mw_texmgr_delete(mw_texture_manager *tm, uint32_t id)
 {
-    uint32_t i, lvl;
+    uint32_t i;
 
     if (!tm || !tm->textures)
         return;
@@ -639,8 +654,7 @@ void mw_texmgr_delete(mw_texture_manager *tm, uint32_t id)
 
         if (!t->valid || t->id != id)
             continue;
-        for (lvl = 0; lvl < MW_MAX_MIP_LEVELS; ++lvl)
-            mw_texmgr_free_level(tm, t, lvl);
+        mw_texmgr_free_entry(tm, t);
         memset(t, 0, sizeof(*t));
         tm->count--;
     }
@@ -703,21 +717,60 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t)
 }
 
 
-int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
-                             uint32_t level, uint32_t width, uint32_t height)
+uint32_t mw_texmgr_level_texels(const mw_texture *t, uint32_t level)
+{
+    return t->widths[level] * t->heights[level] * t->depths[level];
+}
+
+uint32_t mw_texmgr_palette_texel(const uint8_t palette[256][4], uint32_t palette_width,
+                                 uint32_t index)
+{
+    if (!palette || index >= palette_width)
+        return 0x000000ffU;
+    return ((uint32_t)palette[index][0] << 24) | ((uint32_t)palette[index][1] << 16) |
+           ((uint32_t)palette[index][2] << 8) | (uint32_t)palette[index][3];
+}
+
+int mw_texmgr_set_palette(mw_texture_manager *tm, mw_texture *t, const uint8_t *data,
+                          uint32_t width, uint32_t format)
+{
+    uint32_t stride = format == 0x1908U ? 4U : 3U;
+    uint32_t i;
+
+    if (width > 256U)
+        return 0;
+    if (!t->palette) {
+        t->palette = (uint8_t (*)[4])mw_texmgr_alloc(tm, 256U * 4U, &t->palette_address);
+        if (!t->palette)
+            return 0;
+    }
+    for (i = 0U; i < width; ++i) {
+        const uint8_t *src = data + (size_t)i * stride;
+
+        t->palette[i][0] = src[0];
+        t->palette[i][1] = src[1];
+        t->palette[i][2] = src[2];
+        t->palette[i][3] = stride == 4U ? src[3] : 255U;
+    }
+    t->palette_width = width;
+    return 1;
+}
+
+static int mw_texmgr_allocate_volume(mw_texture_manager *tm, mw_texture *t, uint32_t level,
+                                     uint32_t width, uint32_t height, uint32_t depth)
 {
     uint32_t address = 0U;
     uint32_t *pixels;
     size_t bytes;
 
-    if (!t || level >= MW_MAX_MIP_LEVELS || !width || !height ||
-        width > SIZE_MAX / height ||
-        (size_t)width * height > SIZE_MAX / sizeof(*pixels))
+    if (!t || level >= MW_MAX_MIP_LEVELS || !width || !height || !depth ||
+        width > SIZE_MAX / height || (size_t)width * height > SIZE_MAX / depth ||
+        (size_t)width * height * depth > SIZE_MAX / sizeof(*pixels))
         return 0;
     if (t->pixels[level] && t->widths[level] == width &&
-        t->heights[level] == height)
+        t->heights[level] == height && t->depths[level] == depth)
         return 1;
-    bytes = (size_t)width * height * sizeof(*pixels);
+    bytes = (size_t)width * height * depth * sizeof(*pixels);
     pixels = (uint32_t *)mw_texmgr_alloc(tm, bytes, &address);
     if (!pixels)
         return 0;
@@ -731,7 +784,14 @@ int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
     t->pixel_addresses[level] = address;
     t->widths[level] = width;
     t->heights[level] = height;
+    t->depths[level] = depth;
     return 1;
+}
+
+int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
+                             uint32_t level, uint32_t width, uint32_t height)
+{
+    return mw_texmgr_allocate_volume(tm, t, level, width, height, 1U);
 }
 
 static int mw_texmgr_allocate_indices(mw_texture_manager *tm, mw_texture *t,
@@ -741,14 +801,11 @@ static int mw_texmgr_allocate_indices(mw_texture_manager *tm, mw_texture *t,
     size_t bytes;
     uint8_t *indices;
 
-    if (!t || level >= MW_MAX_MIP_LEVELS || !t->widths[level] ||
-        !t->heights[level])
+    if (!t || level >= MW_MAX_MIP_LEVELS || !t->pixels[level])
         return 0;
     if (t->indices[level])
         return 1;
-    if (t->widths[level] > SIZE_MAX / t->heights[level])
-        return 0;
-    bytes = (size_t)t->widths[level] * t->heights[level];
+    bytes = mw_texmgr_level_texels(t, level);
     indices = (uint8_t *)mw_texmgr_alloc(tm, bytes, &address);
     if (!indices)
         return 0;
@@ -786,6 +843,38 @@ static void mw_mip_fill(uint32_t *dst, uint32_t w, uint32_t x0, uint32_t y0,
             uint32_t a = ((p00 & 0xffU) + (p10 & 0xffU) +
                           (p01 & 0xffU) + (p11 & 0xffU) + 2U) / 4U;
             dst[y * w + x] = (r << 24) | (g << 16) | (b << 8) | a;
+        }
+    }
+}
+
+/* A whole 3D level from the pw x ph x pd level above it: the mean of the 2 x 2
+ * x 2 texels each texel covers, edges repeated as in mw_mip_fill. */
+static void mw_mip_fill_volume(uint32_t *dst, uint32_t w, uint32_t h, uint32_t d,
+                               const uint32_t *src, uint32_t pw, uint32_t ph, uint32_t pd)
+{
+    uint32_t x, y, z, k, c;
+
+    for (z = 0U; z < d; ++z) {
+        uint32_t sz[2] = { z * 2U, z * 2U + 1U < pd ? z * 2U + 1U : z * 2U };
+
+        for (y = 0U; y < h; ++y) {
+            uint32_t sy[2] = { y * 2U, y * 2U + 1U < ph ? y * 2U + 1U : y * 2U };
+
+            for (x = 0U; x < w; ++x) {
+                uint32_t sx[2] = { x * 2U, x * 2U + 1U < pw ? x * 2U + 1U : x * 2U };
+                uint32_t sum[4] = { 4U, 4U, 4U, 4U }, out = 0U;
+
+                for (k = 0U; k < 8U; ++k) {
+                    uint32_t texel = src[((size_t)sz[k >> 2] * ph + sy[(k >> 1) & 1U]) * pw +
+                                         sx[k & 1U]];
+
+                    for (c = 0U; c < 4U; ++c)
+                        sum[c] += (texel >> (24U - 8U * c)) & 0xffU;
+                }
+                for (c = 0U; c < 4U; ++c)
+                    out |= (sum[c] / 8U) << (24U - 8U * c);
+                dst[((size_t)z * h + y) * w + x] = out;
+            }
         }
     }
 }
@@ -830,17 +919,19 @@ int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
     for (lvl = base + 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
         uint32_t pw = t->widths[lvl - 1U];
         uint32_t ph = t->heights[lvl - 1U];
-        uint32_t w, h;
+        uint32_t pd = t->depths[lvl - 1U];
+        uint32_t w, h, d;
         uint32_t rem;
 
-        if (!t->pixels[lvl - 1U] || (pw <= 1U && ph <= 1U) || lvl > limit) {
+        if (!t->pixels[lvl - 1U] || (pw <= 1U && ph <= 1U && pd <= 1U) || lvl > limit) {
             for (rem = lvl; rem < MW_MAX_MIP_LEVELS; ++rem)
                 mw_texmgr_free_level(tm, t, rem);
             break;
         }
         w = pw > 1U ? pw / 2U : 1U;
         h = ph > 1U ? ph / 2U : 1U;
-        if (!mw_texmgr_allocate_level(tm, t, lvl, w, h))
+        d = pd > 1U ? pd / 2U : 1U;
+        if (!mw_texmgr_allocate_volume(tm, t, lvl, w, h, d))
             return 0;
         if (t->indices[lvl]) {
             mw_texmgr_free(tm, t->indices[lvl], &t->index_addresses[lvl]);
@@ -849,7 +940,10 @@ int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
         t->internal_rgb[lvl] = t->internal_rgb[base];
         t->klass[lvl] = t->klass[base];
         t->internal_format[lvl] = t->internal_format[base];
-        mw_mip_fill(t->pixels[lvl], w, 0U, 0U, w, h, t->pixels[lvl - 1U], pw, ph);
+        if (t->target == MW_TEXTURE_TARGET_3D)
+            mw_mip_fill_volume(t->pixels[lvl], w, h, d, t->pixels[lvl - 1U], pw, ph, pd);
+        else
+            mw_mip_fill(t->pixels[lvl], w, 0U, 0U, w, h, t->pixels[lvl - 1U], pw, ph);
         t->max_level = (uint8_t)lvl;
     }
     t->stale = 0U;
@@ -1001,14 +1095,7 @@ static int mw_texmgr_image_raw_impl(mw_texture_manager *tm, const uint8_t *paylo
                 uint32_t index = mw_tex_raw_word(src_row + (size_t)x * pixel, pixel, swap);
                 uint8_t idx = (uint8_t)index;
                 idx_row[x] = idx;
-                if (palette && index < palette_width) {
-                    dst_row[x] = ((uint32_t)palette[index][0] << 24) |
-                                 ((uint32_t)palette[index][1] << 16) |
-                                 ((uint32_t)palette[index][2] << 8)  |
-                                 (uint32_t)palette[index][3];
-                } else {
-                    dst_row[x] = 0x000000ffU;
-                }
+                dst_row[x] = mw_texmgr_palette_texel(palette, palette_width, index);
             }
         }
     } else {
@@ -1091,7 +1178,7 @@ static int mw_texmgr_sub_raw_impl(mw_texture_manager *tm, const uint8_t *payload
         return 0;
 
     t = mw_texmgr_find_face(tm, name, face);
-    if (!t || !t->pixels[level])
+    if (!t || !t->pixels[level] || t->target == MW_TEXTURE_TARGET_3D)
         return 0;
 
     if (xoffset > t->widths[level] || width > t->widths[level] - xoffset ||
@@ -1125,14 +1212,7 @@ static int mw_texmgr_sub_raw_impl(mw_texture_manager *tm, const uint8_t *payload
                 uint32_t index = mw_tex_raw_word(src_row + (size_t)x * pixel, pixel, swap);
                 uint8_t idx = (uint8_t)index;
                 idx_row[x] = idx;
-                if (palette && index < palette_width) {
-                    dst_row[x] = ((uint32_t)palette[index][0] << 24) |
-                                 ((uint32_t)palette[index][1] << 16) |
-                                 ((uint32_t)palette[index][2] << 8)  |
-                                 (uint32_t)palette[index][3];
-                } else {
-                    dst_row[x] = 0x000000ffU;
-                }
+                dst_row[x] = mw_texmgr_palette_texel(palette, palette_width, index);
             }
         }
     } else {
@@ -1175,6 +1255,129 @@ int mw_texmgr_cube_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_
         return 0;
     return mw_texmgr_sub_raw_impl(tm, payload + 4, bytes - 4, palette, palette_width, update,
                                   mw_be32(payload), mw_be32(payload + 4));
+}
+
+/* Writes a box of tightly packed, big-endian source texels into a 3D level:
+ * rows bottom first within each slice, slices in increasing z.  Index data
+ * keeps the indices and expands them through `palette`. */
+static int mw_texmgr_write_box(mw_texture_manager *tm, mw_texture *t, uint32_t level,
+                               const uint32_t origin[3], const uint32_t size[3],
+                               uint32_t format, uint32_t type, const uint8_t *src,
+                               int indexed, const uint8_t palette[256][4],
+                               uint32_t palette_width)
+{
+    uint32_t w = t->widths[level], h = t->heights[level];
+    uint32_t pixel = indexed ? mw_tex_raw_scalar_bytes(type) : mw_tex_pixel_bytes(format, type);
+    uint32_t y, z, x;
+
+    if (indexed) {
+        if (!mw_texmgr_allocate_indices(tm, t, level))
+            return 0;
+        t->indexed = 1U;
+    } else {
+        mw_texmgr_discard_indices(tm, t);
+    }
+    for (z = 0U; z < size[2]; ++z) {
+        for (y = 0U; y < size[1]; ++y) {
+            size_t at = ((size_t)(origin[2] + z) * h + origin[1] + y) * w + origin[0];
+            uint32_t *dst = t->pixels[level] + at;
+
+            if (indexed) {
+                for (x = 0U; x < size[0]; ++x) {
+                    uint32_t index = mw_tex_raw_word(src + (size_t)x * pixel, pixel, 0);
+
+                    t->indices[level][at + x] = (uint8_t)index;
+                    dst[x] = mw_texmgr_palette_texel(palette, palette_width, index);
+                }
+            } else {
+                mw_tex_raw_row(dst, src, size[0], pixel, format, type, 0);
+                mw_tex_apply_class_row(dst, size[0], format, t->klass[level]);
+            }
+            src += (size_t)size[0] * pixel;
+        }
+    }
+    return 1;
+}
+
+int mw_texmgr_image_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                           const uint8_t palette[256][4], uint32_t palette_width)
+{
+    static const uint32_t origin[3] = { 0U, 0U, 0U };
+    uint32_t level, internal_format, size[3], format, type, source;
+    mw_texture *t;
+
+    if (bytes < MW_TEXTURE_3D_IMAGE_HEADER)
+        return 0;
+    level = mw_be32(payload + 4);
+    internal_format = mw_be32(payload + 8);
+    size[0] = mw_be32(payload + 12);
+    size[1] = mw_be32(payload + 16);
+    size[2] = mw_be32(payload + 20);
+    format = mw_be32(payload + 24);
+    type = mw_be32(payload + 28);
+    source = mw_be32(payload + 32);
+    if (level >= MW_MAX_MIP_LEVELS)
+        return 0;
+    t = mw_texmgr_get_or_create_target(tm, mw_be32(payload), 0U, MW_TEXTURE_TARGET_3D);
+    if (!t)
+        return 0;
+    t->stale = 1U;
+    if (!mw_texmgr_allocate_volume(tm, t, level, size[0], size[1], size[2]))
+        return 0;
+    t->base_format[level] = format;
+    t->internal_rgb[level] = mw_texmgr_internal_rgb(internal_format);
+    t->klass[level] = mw_texmgr_internal_class(internal_format);
+    t->internal_format[level] = (uint16_t)internal_format;
+    if (format == MW_GL_COLOR_INDEX) {
+        t->internal_rgb[level] = 0U;
+        t->klass[level] = ZZ9K_MGL_TEXCLASS_RGBA;
+    }
+    if (source == 0U) {
+        if (format == MW_GL_COLOR_INDEX) {
+            if (!mw_texmgr_allocate_indices(tm, t, level))
+                return 0;
+            t->indexed = 1U;
+        } else {
+            mw_texmgr_discard_indices(tm, t);
+        }
+        memset(t->pixels[level], 0, (size_t)mw_texmgr_level_texels(t, level) * sizeof(uint32_t));
+    } else if (!mw_texmgr_write_box(tm, t, level, origin, size, format, type,
+                                    payload + MW_TEXTURE_3D_IMAGE_HEADER,
+                                    format == MW_GL_COLOR_INDEX, palette, palette_width)) {
+        return 0;
+    }
+    return mw_texmgr_generates(t, level) ? mw_texmgr_generate_mips(tm, t) : 1;
+}
+
+int mw_texmgr_sub_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                         const uint8_t palette[256][4], uint32_t palette_width)
+{
+    uint32_t level, origin[3], size[3], format, type, i;
+    mw_texture *t;
+
+    if (bytes < MW_TEXTURE_3D_SUB_HEADER)
+        return 0;
+    level = mw_be32(payload + 4);
+    for (i = 0U; i < 3U; ++i) {
+        origin[i] = mw_be32(payload + 8 + 4 * i);
+        size[i] = mw_be32(payload + 20 + 4 * i);
+    }
+    format = mw_be32(payload + 32);
+    type = mw_be32(payload + 36);
+    if (level >= MW_MAX_MIP_LEVELS)
+        return 0;
+    t = mw_texmgr_find(tm, mw_be32(payload));
+    if (!t || t->target != MW_TEXTURE_TARGET_3D || !t->pixels[level] ||
+        origin[0] > t->widths[level] || size[0] > t->widths[level] - origin[0] ||
+        origin[1] > t->heights[level] || size[1] > t->heights[level] - origin[1] ||
+        origin[2] > t->depths[level] || size[2] > t->depths[level] - origin[2])
+        return 0;
+    t->stale = 1U;
+    if (!mw_texmgr_write_box(tm, t, level, origin, size, format, type,
+                             payload + MW_TEXTURE_3D_SUB_HEADER,
+                             t->indexed && format == MW_GL_COLOR_INDEX, palette, palette_width))
+        return 0;
+    return mw_texmgr_generates(t, level) ? mw_texmgr_generate_mips(tm, t) : 1;
 }
 
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue)
