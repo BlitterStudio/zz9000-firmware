@@ -109,6 +109,11 @@ before starting RTG scanout. The hardware pointer follows the latest
 show/hide request and uses its latest position when shown; moving the mouse
 again is not required to restore it.
 
+A Picasso96 screen that was pulled down keeps its split row across a mode
+change. The card applies the row with the vertical scale of the current RTG
+mode and shows no split while the row is below the picture or while native
+video is shown. The pointer and screen updates continue in both cases.
+
 The runtime geometry request is distinct from the persistent file keys.
 Firmware capability bit 8 accepts a runtime capture-window request, and bit 10
 adds its acknowledgement contract. `REG_ZZ_CONFIG_KEY` queries 28–34 report
