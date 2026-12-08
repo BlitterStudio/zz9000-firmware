@@ -235,6 +235,8 @@ jobs:
         run: make -C test/ethernet test
       - name: Ethernet IRQ re-raise throttle suite
         run: make -C test/eth_irq_throttle test
+      - name: Zorro reset watch suite
+        run: make -C test/zorro_reset test
       - name: Console encoder suite
         run: make -C test/console test
       - name: Core-1 console ring suite
