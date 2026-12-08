@@ -50,7 +50,11 @@ static void print_status(const char *prefix, int status)
 }
 
 #if ZZ9K_IRQTEST_AMIGA
-static uint32_t zz9k_irqtest_isr(ZZ9KIRQTestState *state __asm__("a1"))
+/* Exec reads the Z flag a server returns with, not D0, and a C return
+ * cannot promise a flag state. The frame below sets Z from the result of
+ * this function; A1 (is_Data) passes through. */
+static uint32_t __attribute__((used))
+zz9k_irqtest_server(ZZ9KIRQTestState *state __asm__("a1"))
 {
   uint16_t irq_status = 0;
 
@@ -71,6 +75,13 @@ static uint32_t zz9k_irqtest_isr(ZZ9KIRQTestState *state __asm__("a1"))
   }
   return 1;
 }
+
+uint32_t zz9k_irqtest_isr(void);
+__asm__("\t.even\n"
+        "_zz9k_irqtest_isr:\n"
+        "\tjbsr\t_zz9k_irqtest_server\n"
+        "\ttst.l\td0\n"
+        "\trts\n");
 
 static int zz9k_irqtest_install_irq(ZZ9KIRQTestState *state,
                                     ZZ9KContext *ctx)

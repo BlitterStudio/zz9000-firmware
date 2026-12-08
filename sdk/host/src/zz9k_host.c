@@ -1531,7 +1531,19 @@ int zz9k_sdk_use_int2(const ZZ9KContext *ctx)
 
 #if ZZ9K_HOST_AMIGA
 
-static uint32_t zz9k_sdk_isr(ZZ9KContext *ctx __asm__("a1"))
+/* Exec walks a server chain with `jsr (a5)` / `beq next`: it reads the Z
+ * flag a server returns with, not D0. A C return cannot promise a flag
+ * state, because restoring a saved data register after the result is set
+ * changes Z. A server that looks "handled" by accident hides the card from
+ * the servers behind it; the level then stays asserted and the machine
+ * locks. Exec is therefore given the frame below, which sets Z from the
+ * result of this function. A1 (is_Data) passes through.
+ *
+ * Only the frame refers to this function, so it has external linkage: the
+ * AmiSSL provider build compiles this file with GCC 2.95.3, which has no
+ * `used` attribute and would drop a static one. */
+uint32_t zz9k_sdk_server(ZZ9KContext *ctx __asm__("a1"));
+uint32_t zz9k_sdk_server(ZZ9KContext *ctx __asm__("a1"))
 {
   uint16_t status = 0;
 
@@ -1547,6 +1559,13 @@ static uint32_t zz9k_sdk_isr(ZZ9KContext *ctx __asm__("a1"))
   }
   return 1;
 }
+
+uint32_t zz9k_sdk_isr(void);
+__asm__("\t.even\n"
+        "_zz9k_sdk_isr:\n"
+        "\tjbsr\t_zz9k_sdk_server\n"
+        "\ttst.l\td0\n"
+        "\trts\n");
 
 static int zz9k_timer_open(ZZ9KContext *ctx)
 {
