@@ -3,7 +3,7 @@
 
 param(
   # Same pinned GCC 16 image as build-m68k-amigaos.sh.
-  [string]$Image = "amigadev/crosstools:m68k-amigaos@sha256:463871924d326b4e9ad009e70e2bfebcb5fd3cd91a72fd087833ab0f243731a1",
+  [string]$Image = "amigadev/crosstools:m68k-amigaos@sha256:21e9ae09d0e38a251920b84beaccdec9ed1dfe4608ed20e65f4a1c1ba710e96f",
   # The aar checkout aar.library is built from (client/src); default sdk/aar.
   [string]$AarDir = ""
 )
