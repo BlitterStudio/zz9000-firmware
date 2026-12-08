@@ -127,6 +127,13 @@ Original firmware sources are credited to MNT Research GmbH and contributors.
 Scanlines V1/V2 are by Xanxi and were adapted for this fork by Dimitris
 Panokostas. Per-file copyright notices remain in the source tree.
 
+The [RasterIX 3D core](https://github.com/ToNi3141/RasterIX) is by ToNi3141.
+The external-framebuffer integration follows the design of Xanxi's RasterIX
+port in [XACP-ZZ9000](https://github.com/Xanxi-Amiga/XACP-ZZ9000). This fork
+adapts Xanxi's `XACPCommandReadCredit.v` for all RasterIX read ports and
+follows `librixgpu` for command packet and texture ordering. See the
+[RasterIX patch notes](rtl/rasterix/PATCHES.md) for the RTL changes.
+
 SPDX-License-Identifier: `GPL-3.0-or-later`. See [LICENSE](LICENSE). The SDK
 client headers, fd files, examples, and the ARM app library are MIT, and the
 firmware licence does not cover programs that use the card through its
