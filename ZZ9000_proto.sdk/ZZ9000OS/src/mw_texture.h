@@ -22,6 +22,7 @@ extern "C" {
 #define MW_TEXTURE_TARGET_NONE 0U
 #define MW_TEXTURE_TARGET_2D 1U
 #define MW_TEXTURE_TARGET_CUBE 2U
+#define MW_TEXTURE_TARGET_3D 3U
 
 typedef struct mw_texture {
     uint32_t id;
@@ -48,6 +49,7 @@ typedef struct mw_texture {
 
     uint32_t widths[MW_MAX_MIP_LEVELS];
     uint32_t heights[MW_MAX_MIP_LEVELS];
+    uint32_t depths[MW_MAX_MIP_LEVELS]; /* 1 for 2D and cube levels */
     uint32_t *pixels[MW_MAX_MIP_LEVELS];
     uint8_t  internal_rgb[MW_MAX_MIP_LEVELS];
     uint32_t base_format[MW_MAX_MIP_LEVELS];
@@ -56,6 +58,11 @@ typedef struct mw_texture {
     uint8_t  *indices[MW_MAX_MIP_LEVELS];
     uint32_t pixel_addresses[MW_MAX_MIP_LEVELS];
     uint32_t index_addresses[MW_MAX_MIP_LEVELS];
+    /* The name's own palette (GL_EXT_paletted_texture), kept on the face 0
+     * entry; NULL until MW_COLOR_TABLE sets one. */
+    uint8_t  (*palette)[4];
+    uint32_t palette_width;
+    uint32_t palette_address;
 } mw_texture;
 
 typedef struct mw_texmgr_arena_chunk {
@@ -121,6 +128,14 @@ uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
                              uint32_t level, uint32_t width, uint32_t height);
+/* Texels of a level: width x height x depth. */
+uint32_t mw_texmgr_level_texels(const mw_texture *t, uint32_t level);
+/* Expands an index into RGBA8 through `palette` (0x000000ff past its width). */
+uint32_t mw_texmgr_palette_texel(const uint8_t palette[256][4], uint32_t palette_width,
+                                 uint32_t index);
+/* Sets the name's own palette from `width` RGB or RGBA bytes. */
+int mw_texmgr_set_palette(mw_texture_manager *tm, mw_texture *t, const uint8_t *data,
+                          uint32_t width, uint32_t format);
 int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
                         const uint8_t palette[256][4], uint32_t palette_width);
 int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
@@ -133,6 +148,13 @@ int mw_texmgr_cube_image_raw(mw_texture_manager *tm, const uint8_t *payload, siz
 int mw_texmgr_cube_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
                            const uint8_t palette[256][4], uint32_t palette_width,
                            mw_mip_update *update);
+/* 3D forms (MW_TEXTURE_3D_IMAGE_RAW and MW_TEXTURE_3D_SUB_RAW, the payload
+ * from the name on).  A 3D sub-image regenerates the whole chain when the
+ * texture generates mipmaps. */
+int mw_texmgr_image_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                           const uint8_t palette[256][4], uint32_t palette_width);
+int mw_texmgr_sub_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
+                         const uint8_t palette[256][4], uint32_t palette_width);
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue);
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t);
 /* The level GL_GENERATE_MIPMAP builds from (GL_TEXTURE_BASE_LEVEL clamped to

@@ -760,6 +760,29 @@ from level 0, and the conformance run builds the case on purpose.
 `residency exhausted` means the CPU store holds level 0 and the card does
 not, because the pool had no room for it. The numbers are 13 and 8.
 
+### Wire features drawn on the CPU
+
+User clip planes cut the geometry in eye space before rasterisation, so a
+clipped draw stays on RasterIX. A draw with the stencil test, a logic op, the
+polygon stipple or a 3D texture stage enabled runs on the CPU rasterizer,
+lines and points included, with the fallback reason `stencil`, `logic op`,
+`polygon stipple` or `3D texture` (numbers 14 to 17). `MW_DRAW_IMAGE` always
+draws on the CPU and counts as a CPU draw with reason `raster image` (18). As
+with other reasons, the first CPU draw holds the frame on the CPU.
+
+The wire stencil buffer has eight bits in one byte per pixel and is allocated,
+cleared to zero, on the first draw, clear or read that needs it; it does not
+use the RasterIX stencil of the app binding. The accumulation buffer stores
+four floats per pixel and is allocated on the first `MW_ACCUM` or
+accumulation clear. Both are freed with the context and when the drawable is
+resized. Logic ops work on the 8-bit channels before the RGB565 store.
+
+A linear filter on a 3D texture also interpolates between slices, and
+`GL_GENERATE_MIPMAP` builds its chain with a 2x2x2 box filter. A
+per-texture palette expands the texture's colour-index images; changing it,
+the shared palette, or the shared palette enable expands the affected
+textures again.
+
 ### App raster pixels
 
 BOOT and `MINIGL.ZZM` built with the appended AAR GL slots expose
@@ -813,7 +836,8 @@ The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
 and `AAR_E_INVAL` for dimensions outside 1 to 1024 pixels wide by 1 to 768
 pixels high. The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
-function slots NULL. The 68k wire-v9 renderer does not use stencil.
+function slots NULL. The 68k wire-v9 stencil is a separate CPU buffer,
+described under [Wire features drawn on the CPU](#wire-features-drawn-on-the-cpu).
 
 The attachment starts at zero and has four stencil bits in one byte per
 pixel. It stays with the context when its colour targets rotate, including

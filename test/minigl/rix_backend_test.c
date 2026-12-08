@@ -2046,6 +2046,27 @@ static void test_fallback_reasons_and_logging(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_BLEND_EQUATION);
     state.blend_equation = ZZ9K_MGL_WIRE_FUNC_ADD;
 
+    /* Wire state only the CPU renders: each bit has its own reason, a 3D
+     * texture names the draw first, and the draw is refused before it
+     * records anything. */
+    state.feature_flags = ZZ9K_MGL_FEATURE_STIPPLE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE);
+    assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(backend.reject_stage == MINIGL_RIX_REJECT_STATE);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_LOGIC_OP;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_LOGIC_OP);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_STENCIL;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_STENCIL);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_TEXTURE_3D;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_TEXTURE_3D);
+    state.feature_flags = 0U;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+
     state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0;
     minigl_rix_backend_bind_texture(&backend, 0U, 99U);
     minigl_rix_backend_set_state(&backend, &state);
@@ -2063,6 +2084,11 @@ static void test_fallback_reasons_and_logging(void)
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT), "backend disabled/absent") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_FORCED_CPU), "forced CPU") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_REJECTED), "draw rejected") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_STENCIL), "stencil") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_LOGIC_OP), "logic op") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE), "polygon stipple") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_TEXTURE_3D), "3D texture") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_IMAGE), "raster image") == 0);
 }
 static void test_timeout_diagnostics(void)
 {

@@ -108,6 +108,7 @@ typedef struct TextureLevel {
     uint32_t size;
     uint16_t width;
     uint16_t height;
+    uint16_t depth; /* slices of a 3D level, 1 otherwise */
     uint16_t format;
     uint16_t internal_format;
     uint8_t internal_rgb;
@@ -117,7 +118,8 @@ typedef struct TextureLevel {
 
 /* One texture name, or one face of a cube-map name: a cube map is six
  * entries with the same id and faces 0..5 (+X -X +Y -Y +Z -Z).  Sampler state
- * is kept on every entry. */
+ * is kept on every entry.  A 3D texture is one entry whose levels hold their
+ * slices one after another; only the extended path samples it. */
 typedef struct Texture {
     uint32_t id;
     TextureLevel levels[ZZ9K_MINIGL_MAX_MIP_LEVELS];
@@ -131,6 +133,7 @@ typedef struct Texture {
     uint8_t last_level;
     uint8_t face;
     uint8_t cube;
+    uint8_t volume;
     uint32_t base_level;
     uint32_t max_level;
     float min_lod;
@@ -246,6 +249,7 @@ static unsigned g_user_clip_mask;
 typedef struct ExtUnit {
     uint8_t active;       /* enabled with a texture that can be sampled */
     uint8_t cube;
+    uint8_t volume;       /* a 3D texture, sampled at (s, t, r) */
     uint8_t mip;          /* the chain is complete and the min filter uses it */
     uint8_t lod_needed;   /* the footprint changes the result */
     uint8_t sampler_ext;  /* sampler state the legacy path does not implement */
@@ -256,7 +260,7 @@ typedef struct ExtUnit {
     uint8_t args_rgb;     /* RGB and alpha combine arguments that are read */
     uint8_t args_alpha;
     unsigned first, last; /* level range: base level .. max level */
-    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r;
     float lod_bias, min_lod, max_lod, max_aniso;
     const Texture *face[6];
 } ExtUnit;
@@ -1811,8 +1815,126 @@ static uint32_t mask_color(uint32_t old, uint32_t value)
     return value;
 }
 
-/* Scissor, depth range and depth test of one fragment.  Returns 0 when it is
- * rejected; otherwise `index` is its pixel and `depth_value` its depth. */
+/* ---- Wire stencil, logic op and polygon stipple ---------------------------
+ * Only the CPU renders these (ZZ9K_MGL_FEATURE_*): the fast triangle loops
+ * and RasterIX are bypassed while any of them is on.  The stencil buffer is
+ * the context's 8-bit buffer, rows top-down like the colour target. */
+#define FRAGMENT_FEATURES (ZZ9K_MGL_FEATURE_STENCIL | ZZ9K_MGL_FEATURE_LOGIC_OP | \
+                           ZZ9K_MGL_FEATURE_STIPPLE)
+/* With the stencil test a fragment that fails the depth test still reaches
+ * the stencil update; its depth value carries this bit instead. */
+#define FRAGMENT_DEPTH_FAIL 0x80000000U
+
+/* Pattern of the filled polygon being rasterized, NULL when not stippled. */
+static const uint32_t *g_stipple;
+
+static const uint32_t *fill_stipple(void)
+{
+    return (g_state.feature_flags & ZZ9K_MGL_FEATURE_STIPPLE) && g_mw_state ?
+           g_mw_state->polygon_stipple : NULL;
+}
+
+/* Window row y counts from the bottom; the target's rows from the top. */
+static inline int stipple_keeps(int x, int y)
+{
+    uint32_t row = g_stipple[((uint32_t)g_buffers.height - 1U - (uint32_t)y) & 31U];
+
+    return (int)((row >> (31U - ((uint32_t)x & 31U))) & 1U);
+}
+
+static uint8_t stencil_ref(void)
+{
+    int32_t ref = g_mw_state->stencil_ref;
+
+    return (uint8_t)(ref < 0 ? 0 : ref > 255 ? 255 : ref);
+}
+
+static uint8_t stencil_apply(uint32_t op, uint8_t value, uint8_t ref)
+{
+    switch (op) {
+    case MW_GL_ZERO: return 0U;
+    case MW_GL_REPLACE: return ref;
+    case MW_GL_INCR: return value == 255U ? 255U : (uint8_t)(value + 1U);
+    case MW_GL_DECR: return value == 0U ? 0U : (uint8_t)(value - 1U);
+    case MW_GL_INVERT: return (uint8_t)~value;
+    default: return value; /* GL_KEEP */
+    }
+}
+
+/* Stencil test and update of a fragment that passed the alpha test.  Returns
+ * 1 when it passes both the stencil and the depth test. */
+static int fragment_stencil(uint32_t index, uint32_t depth_value)
+{
+    const mw_state *s = g_mw_state;
+    uint8_t *at = g_buffers.stencil8 + index;
+    uint8_t ref = stencil_ref();
+    uint8_t mask = (uint8_t)s->stencil_value_mask;
+    uint8_t write = (uint8_t)s->stencil_writemask;
+    uint32_t op;
+    int pass = 0;
+
+    if (!compare(s->stencil_func, ref & mask, *at & mask))
+        op = s->stencil_fail;
+    else if (depth_value & FRAGMENT_DEPTH_FAIL)
+        op = s->stencil_zfail;
+    else {
+        op = s->stencil_zpass;
+        pass = 1;
+    }
+    *at = (uint8_t)((*at & ~write) | (stencil_apply(op, *at, ref) & write));
+    return pass;
+}
+
+/* GL_CLEAR (0x1500) .. GL_SET (0x150f) on whole stored words: the operation
+ * is bitwise, so it gives the same high bits as one on an RGB565 target. */
+static uint32_t logic_op(uint32_t op, uint32_t s, uint32_t d)
+{
+    switch (op & 0xfU) {
+    case 0x0U: return 0U;
+    case 0x1U: return s & d;
+    case 0x2U: return s & ~d;
+    case 0x3U: return s;
+    case 0x4U: return ~s & d;
+    case 0x5U: return d;
+    case 0x6U: return s ^ d;
+    case 0x7U: return s | d;
+    case 0x8U: return ~(s | d);
+    case 0x9U: return ~(s ^ d);
+    case 0xaU: return ~d;
+    case 0xbU: return s | ~d;
+    case 0xcU: return ~s;
+    case 0xdU: return ~s | d;
+    case 0xeU: return ~(s & d);
+    default: return 0xffffffffU;
+    }
+}
+
+static int fragment_in_scissor(int x, int y)
+{
+    int32_t left, top;
+
+    if (!(g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST))
+        return 1;
+    left = g_state.scissor_x;
+    top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
+    return x >= left && x < left + g_state.scissor_w && y >= top && y < top + g_state.scissor_h;
+}
+
+/* Depth test of a fragment with window depth `depth_value`.  Returns 0 when
+ * it is rejected; with the stencil test the result is kept in the value. */
+static int fragment_depth_test(uint32_t index, uint32_t *depth_value)
+{
+    if (compare(g_state.depth_func, *depth_value, depth_get(index)))
+        return 1;
+    if (!(g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL))
+        return 0;
+    *depth_value |= FRAGMENT_DEPTH_FAIL;
+    return 1;
+}
+
+/* Scissor, stipple, depth range and depth test of one fragment.  Returns 0
+ * when it is rejected; otherwise `index` is its pixel and `depth_value` its
+ * depth. */
 static int fragment_depth(int x, int y, float z, float polygon_offset,
                           uint32_t *out_index, uint32_t *out_depth)
 {
@@ -1821,15 +1943,9 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
     float ranged_depth;
 
     if (x < 0 || y < 0 || x >= g_buffers.width || y >= g_buffers.height ||
-        z < 0.0f || z > 1.0f)
+        z < 0.0f || z > 1.0f || !fragment_in_scissor(x, y) ||
+        (g_stipple && !stipple_keeps(x, y)))
         return 0;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
-        int32_t left = g_state.scissor_x;
-        int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
-        if (x < left || x >= left + g_state.scissor_w ||
-            y < top || y >= top + g_state.scissor_h)
-            return 0;
-    }
     index = (uint32_t)y * g_buffers.width + (uint32_t)x;
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) {
         if (g_state.depth_offset == 0.0f && polygon_offset == 0.0f && (z == 0.0f || z == 1.0f)) {
@@ -1843,7 +1959,7 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
             depth_value = (uint32_t)(ranged_depth * depth_max() + 0.5f);
             if (depth_value > depth_max()) depth_value = depth_max();
         }
-        if (!compare(g_state.depth_func, depth_value, depth_get(index)))
+        if (!fragment_depth_test(index, &depth_value))
             return 0;
     } else {
         depth_value = 0;
@@ -1853,26 +1969,42 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
     return 1;
 }
 
-/* Alpha test, fog, depth write, blend and colour write of a textured fragment. */
-static void fragment_output(uint32_t index, uint32_t depth_value, uint32_t color, float fog_coord)
+/* Alpha test and stencil test of a fragment.  Returns 0 when it is dropped. */
+static int fragment_tests(uint32_t index, uint32_t depth_value, uint32_t color)
 {
     if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
         !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
                  g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
-        return;
-    color = apply_fog(color, fog_coord);
+        return 0;
+    return !(g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL) ||
+           fragment_stencil(index, depth_value);
+}
+
+/* Depth write, then blend or logic op and colour write. */
+static void fragment_store(uint32_t index, uint32_t depth_value, uint32_t color)
+{
     if ((g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
         (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE))
         depth_put(index, depth_value);
     /* Masking color output must not bypass alpha rejection or depth writes. */
     if ((g_state.color_mask & 0xfU) == 0U)
         return;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
+    if (g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP)
+        color = logic_op(g_mw_state->logic_op, color, g_buffers.color[index]);
+    else if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
         color = blend(color, g_buffers.color[index]);
     if ((g_state.color_mask & 0xfU) == 0xfU)
         g_buffers.color[index] = color;
     else
         g_buffers.color[index] = mask_color(g_buffers.color[index], color);
+}
+
+/* Alpha test, stencil, fog, depth write, blend and colour write of a textured
+ * fragment.  Fog leaves alpha alone, so it can follow the alpha test. */
+static void fragment_output(uint32_t index, uint32_t depth_value, uint32_t color, float fog_coord)
+{
+    if (fragment_tests(index, depth_value, color))
+        fragment_store(index, depth_value, apply_fog(color, fog_coord));
 }
 
 static void fragment(int x, int y, float z, float u0, float v0, float u1, float v1,
@@ -2859,13 +2991,14 @@ static int texture_sampler_extended(const Texture *t)
 }
 
 /* Level range base..q of GL 1.2 (q = min(p, max level)) and whether every
- * level in it exists at the size halving gives. */
+ * level in it exists at the size halving gives.  The depth of a 3D texture
+ * halves with the width and height. */
 static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int *complete)
 {
     unsigned base = t->base_level > ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U ?
                     ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U : (unsigned)t->base_level;
     unsigned p = base, limit, level;
-    uint16_t w, h;
+    uint16_t w, h, d;
 
     *first = base;
     *last = base;
@@ -2874,9 +3007,11 @@ static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int
         return;
     w = t->levels[base].width;
     h = t->levels[base].height;
-    while ((w > 1U || h > 1U) && p + 1U < ZZ9K_MINIGL_MAX_MIP_LEVELS) {
+    d = t->volume ? t->levels[base].depth : 1U;
+    while ((w > 1U || h > 1U || d > 1U) && p + 1U < ZZ9K_MINIGL_MAX_MIP_LEVELS) {
         w = w > 1U ? (uint16_t)(w / 2U) : 1U;
         h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        d = d > 1U ? (uint16_t)(d / 2U) : 1U;
         ++p;
     }
     limit = t->max_level < p ? (unsigned)t->max_level : p;
@@ -2884,13 +3019,16 @@ static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int
         limit = base;
     w = t->levels[base].width;
     h = t->levels[base].height;
+    d = t->volume ? t->levels[base].depth : 1U;
     *complete = 1;
     for (level = base + 1U; level <= limit; ++level) {
         const TextureLevel *image = &t->levels[level];
 
         w = w > 1U ? (uint16_t)(w / 2U) : 1U;
         h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        d = d > 1U ? (uint16_t)(d / 2U) : 1U;
         if (!image->size || image->width != w || image->height != h ||
+            (t->volume && image->depth != d) ||
             image->internal_format != t->levels[base].internal_format) {
             *complete = 0;
             return;
@@ -2912,7 +3050,8 @@ static int ext_unit_setup(unsigned u)
     if (!stage->enabled)
         return 0;
     tex = g_bound_texture_info[u];
-    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U))
+    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U) ||
+        (stage->enabled == 3U) != (tex->volume != 0U))
         return 0;
     if (tex->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || tex->base_level > tex->max_level)
         return 0;
@@ -2941,6 +3080,10 @@ static int ext_unit_setup(unsigned u)
             }
         }
         eu->cube = 1U;
+    }
+    if (tex->volume) {
+        eu->volume = 1U;
+        eu->wrap_r = tex->wrap_r;
     }
     eu->first = first;
     eu->last = complete ? last : first;
@@ -2982,8 +3125,8 @@ static int ext_unit_requested(unsigned u, int rix_wrap, int rix_lod)
 
     if (!g_mw_state->stages[u].enabled)
         return 0;
-    return g_mw_state->stages[u].enabled == 2U ||
-           (tex != NULL && (tex->cube != 0U ||
+    return g_mw_state->stages[u].enabled >= 2U ||
+           (tex != NULL && (tex->cube != 0U || tex->volume != 0U ||
                             (rix_lod ? tex->max_aniso > 1.0f : texture_lod_extended(tex)) ||
                             (!rix_wrap && texture_wrap_extended(tex))));
 }
@@ -3144,7 +3287,7 @@ static int ext_build(void)
             continue;
         }
         g_ext.units = u + 1U;
-        if (g_ext.unit[u].cube || g_ext.unit[u].sampler_ext)
+        if (g_ext.unit[u].cube || g_ext.unit[u].volume || g_ext.unit[u].sampler_ext)
             need = 1;
     }
     for (u = 0U; u < g_ext.units; ++u)
@@ -3250,26 +3393,74 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     return mix_texel(t00, t10, t01, t11, sx - (float)ix, sy - (float)iy);
 }
 
-/* Filtered colour (0..1 per channel) of a texture at (s, t).  `grad` holds the
- * change of (s, t) over one pixel to the right and down as {ds/dx, dt/dx,
- * ds/dy, dt/dy}, or is NULL for a footprint of one texel. */
+/* One level of a 3D texture at one filter: nearest, or the trilinear mix of
+ * the eight texels around (s, t, r).  The border colour is (0, 0, 0, 0). */
+static uint32_t ext_level_sample_volume(const ExtUnit *eu, const Texture *tex, unsigned level,
+                                        uint16_t filter, const float str[3])
+{
+    const TextureLevel *image = &tex->levels[level];
+    const uint32_t *texels = (const uint32_t *)(g_buffers.texture_pool + image->offset);
+    const int size[3] = { image->width, image->height, image->depth };
+    const uint16_t wrap[3] = { eu->wrap_s, eu->wrap_t, eu->wrap_r };
+    int index[3][2], border[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    float frac[3];
+    uint32_t corner[8];
+    unsigned axis, k;
+
+    for (axis = 0U; axis < 3U; ++axis) {
+        float u = ext_wrap_coord(str[axis], wrap[axis]) * (float)size[axis];
+        int i;
+
+        if (filter == GL_LINEAR)
+            u -= 0.5f;
+        i = ext_floor_to_int(u);
+        frac[axis] = u - (float)i;
+        index[axis][0] = ext_texel_index(i, size[axis], wrap[axis], &border[axis][0]);
+        index[axis][1] = ext_texel_index(i + 1, size[axis], wrap[axis], &border[axis][1]);
+    }
+    for (k = 0U; k < (filter == GL_LINEAR ? 8U : 1U); ++k) {
+        unsigned x = k & 1U, y = (k >> 1) & 1U, z = k >> 2;
+
+        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? 0U :
+                    texels[((size_t)index[2][z] * size[1] + (size_t)index[1][y]) * size[0] +
+                           (size_t)index[0][x]];
+    }
+    if (filter != GL_LINEAR)
+        return corner[0];
+    {
+        uint32_t near_slice = mix_texel(corner[0], corner[1], corner[2], corner[3],
+                                        frac[0], frac[1]);
+        uint32_t far_slice = mix_texel(corner[4], corner[5], corner[6], corner[7],
+                                       frac[0], frac[1]);
+
+        return mix_texel(near_slice, far_slice, near_slice, far_slice, frac[2], 0.0f);
+    }
+}
+
+/* Filtered colour (0..1 per channel) of a texture at (s, t, r); r is read for
+ * a 3D texture only.  `grad` holds the change of (s, t, r) over one pixel to
+ * the right and down as {ds/dx, dt/dx, dr/dx, ds/dy, dt/dy, dr/dy}, or is
+ * NULL for a footprint of one texel. */
 static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, uint16_t wrap_t,
-                       float s, float t, const float *grad, float out[4])
+                       const float str[3], const float *grad, float out[4])
 {
     const TextureLevel *base = &tex->levels[eu->first];
     uint16_t min_f = eu->min_filter;
     uint16_t mag_f = eu->mag_filter;
     float lambda = 0.0f;
-    float major_s = 0.0f, major_t = 0.0f;
+    float major[3] = { 0.0f, 0.0f, 0.0f };
     float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     unsigned samples = 1U, l0 = eu->first, l1 = eu->first, i, k;
     uint16_t filter;
     float frac = 0.0f, threshold;
 
     if (grad && eu->lod_needed) {
+        float depth = eu->volume ? (float)base->depth : 0.0f;
         float ux = grad[0] * (float)base->width, vx = grad[1] * (float)base->height;
-        float uy = grad[2] * (float)base->width, vy = grad[3] * (float)base->height;
-        float rx2 = ux * ux + vx * vx, ry2 = uy * uy + vy * vy;
+        float wx = grad[2] * depth;
+        float uy = grad[3] * (float)base->width, vy = grad[4] * (float)base->height;
+        float wy = grad[5] * depth;
+        float rx2 = ux * ux + vx * vx + wx * wx, ry2 = uy * uy + vy * vy + wy * wy;
         float rmax2 = rx2 > ry2 ? rx2 : ry2, rmin2 = rx2 > ry2 ? ry2 : rx2;
         float rho2 = rmax2;
 
@@ -3281,8 +3472,8 @@ static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, u
             if (n > 1U) {
                 samples = n;
                 rho2 = rmax2 / (float)(n * n);
-                major_s = rx2 > ry2 ? grad[0] : grad[2];
-                major_t = rx2 > ry2 ? grad[1] : grad[3];
+                for (k = 0U; k < 3U; ++k)
+                    major[k] = rx2 > ry2 ? grad[k] : grad[3U + k];
             }
         }
         lambda = rho2 > 0.0f ? 0.5f * log2f(rho2) : -1000.0f;
@@ -3319,11 +3510,17 @@ static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, u
     }
     for (i = 0U; i < samples; ++i) {
         float offset = samples > 1U ? ((float)i + 0.5f) / (float)samples - 0.5f : 0.0f;
-        float ss = s + offset * major_s, tt = t + offset * major_t;
-        uint32_t texel = ext_level_sample(tex, l0, filter, wrap_s, wrap_t, ss, tt);
+        float at[3];
+        uint32_t texel;
 
+        for (k = 0U; k < 3U; ++k)
+            at[k] = str[k] + offset * major[k];
+        texel = eu->volume ? ext_level_sample_volume(eu, tex, l0, filter, at) :
+                             ext_level_sample(tex, l0, filter, wrap_s, wrap_t, at[0], at[1]);
         if (l1 != l0 && frac > 0.0f) {
-            uint32_t deeper = ext_level_sample(tex, l1, filter, wrap_s, wrap_t, ss, tt);
+            uint32_t deeper = eu->volume ?
+                ext_level_sample_volume(eu, tex, l1, filter, at) :
+                ext_level_sample(tex, l1, filter, wrap_s, wrap_t, at[0], at[1]);
 
             texel = mix_texel(texel, deeper, texel, deeper, frac, 0.0f);
         }
@@ -3407,29 +3604,32 @@ static const float *ext_tex(unsigned u, ExtPixel *px)
         const float *c0 = px->a0[u];
         float dir[3] = { c0[0], c0[1], c0[2] };
         int face = ext_cube_face(dir);
-        float s = 0.5f, t = 0.5f, grad[4];
+        float str[3] = { 0.5f, 0.5f, 0.0f }, grad[6];
         int have = 0;
 
         if (!isfinite(dir[0]) || !isfinite(dir[1]) || !isfinite(dir[2])) {
             out[0] = out[1] = out[2] = out[3] = 0.0f;
             return out;
         }
-        (void)ext_cube_project(face, dir, &s, &t);
+        (void)ext_cube_project(face, dir, &str[0], &str[1]);
         if (px->grad && eu->lod_needed) {
             float sx, tx, sy, ty;
             float rx[3] = { px->ax[u][0], px->ax[u][1], px->ax[u][2] };
             float ry[3] = { px->ay[u][0], px->ay[u][1], px->ay[u][2] };
 
             if (ext_cube_project(face, rx, &sx, &tx) && ext_cube_project(face, ry, &sy, &ty)) {
-                grad[0] = sx - s; grad[1] = tx - t; grad[2] = sy - s; grad[3] = ty - t;
+                grad[0] = sx - str[0]; grad[1] = tx - str[1]; grad[2] = 0.0f;
+                grad[3] = sy - str[0]; grad[4] = ty - str[1]; grad[5] = 0.0f;
                 have = 1;
             }
         }
-        ext_filter(eu, eu->face[face], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, s, t,
+        ext_filter(eu, eu->face[face], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, str,
                    have ? grad : NULL, out);
     } else {
+        /* 2D textures read s and t; 3D textures also read r. */
         const float *c0 = px->a0[u];
-        float s, t, grad[4];
+        float str[3], grad[6];
+        unsigned k;
         int have = 0;
 
         if (c0[3] == 0.0f || !isfinite(c0[3])) {
@@ -3437,20 +3637,19 @@ static const float *ext_tex(unsigned u, ExtPixel *px)
             out[0] = out[1] = out[2] = out[3] = 0.0f;
             return out;
         }
-        s = c0[0] / c0[3];
-        t = c0[1] / c0[3];
-        if (!(s > -1.0e6f && s < 1.0e6f))
-            s = 0.0f;
-        if (!(t > -1.0e6f && t < 1.0e6f))
-            t = 0.0f;
+        for (k = 0U; k < 3U; ++k) {
+            str[k] = c0[k] / c0[3];
+            if (!(str[k] > -1.0e6f && str[k] < 1.0e6f))
+                str[k] = 0.0f;
+        }
         if (px->grad && eu->lod_needed && px->ax[u][3] != 0.0f && px->ay[u][3] != 0.0f) {
-            grad[0] = px->ax[u][0] / px->ax[u][3] - s;
-            grad[1] = px->ax[u][1] / px->ax[u][3] - t;
-            grad[2] = px->ay[u][0] / px->ay[u][3] - s;
-            grad[3] = px->ay[u][1] / px->ay[u][3] - t;
+            for (k = 0U; k < 3U; ++k) {
+                grad[k] = px->ax[u][k] / px->ax[u][3] - str[k];
+                grad[3U + k] = px->ay[u][k] / px->ay[u][3] - str[k];
+            }
             have = 1;
         }
-        ext_filter(eu, eu->face[0], eu->wrap_s, eu->wrap_t, s, t, have ? grad : NULL, out);
+        ext_filter(eu, eu->face[0], eu->wrap_s, eu->wrap_t, str, have ? grad : NULL, out);
     }
     /* The stored texel; the class applies where a combiner reads it. */
     return out;
@@ -4310,7 +4509,8 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         (g_state.depth_near == 0U && g_state.depth_far == 0x00ffffffU) &&
         (g_state.depth_offset == 0.0f && polygon_offset == 0.0f) &&
         ((g_state.color_mask & 0xfU) == 0xfU) &&
-        !(g_state.enabled_flags & (ZZ9K_MGL_STATE_ALPHA_TEST | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST));
+        !(g_state.enabled_flags & (ZZ9K_MGL_STATE_ALPHA_TEST | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST)) &&
+        !(g_state.feature_flags & FRAGMENT_FEATURES);
 
     if (base_depth_ok &&
         (g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
@@ -4414,6 +4614,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
     }
     else if (!(g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST)) &&
+        !(g_state.feature_flags & FRAGMENT_FEATURES) &&
         (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
         (g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
         (g_state.alpha_func == GL_GREATER) &&
@@ -4890,11 +5091,13 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
             line_screen(&verts[i], &verts[i + 1U == count ? 0U : i + 1U], polygon_offset);
         break;
     default:
+        g_stipple = fill_stipple();
         for (i = 2U; i < count; ++i) {
             if (i > 2U)
                 g_clip_start_cycle = minigl_profile_cycles();
             triangle_fill(&verts[0], &verts[i - 1U], &verts[i], polygon_offset);
         }
+        g_stipple = NULL;
         break;
     }
 }
@@ -5440,10 +5643,13 @@ static void polygon_stream_emit(PolygonStream *stream, unsigned planes,
         if (g_ext.active)
             vertex.spec = stream->front ? vertex.front_spec : vertex.back_spec;
         if (!stream->measure && !stream->rejected) {
-            if (stream->mode == GL_FILL)
+            if (stream->mode == GL_FILL) {
+                g_stipple = fill_stipple();
                 triangle_fill(&stream->anchor, &stream->previous, &vertex, stream->depth_bias);
-            else if (stream->previous_edge)
+                g_stipple = NULL;
+            } else if (stream->previous_edge) {
                 polygon_stream_boundary(stream, &stream->previous, &vertex);
+            }
         }
     }
     stream->previous = vertex;
@@ -6072,8 +6278,9 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
     Texture *texture_info;
     unsigned level;
     int cube = target == (uint16_t)MW_GL_TEXTURE_CUBE_MAP;
+    int volume = target == (uint16_t)MW_GL_TEXTURE_3D;
 
-    if (unit >= MAX_TMU || (target != GL_TEXTURE_2D && !cube)) {
+    if (unit >= MAX_TMU || (target != GL_TEXTURE_2D && !cube && !volume)) {
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
@@ -6082,8 +6289,10 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
     if (cube && texture_info != NULL)
         texture_info->cube = 1U;
     g_bound_texture_info[unit] = texture_info;
-    /* Units above 1 stay on the CPU.  A cube map's faces are ordinary 2D
-     * images; the draw path binds one face per triangle. */
+    /* Units above 1 and 3D textures stay on the CPU.  A cube map's faces are
+     * ordinary 2D images; the draw path binds one face per triangle. */
+    if (volume)
+        return;
     if (cube) {
         cube_ensure_gpu(id);
         if (unit < LEGACY_TMU)
@@ -6732,12 +6941,13 @@ void minigl_raster_reset_frame_counters(void)
     g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
 }
 
-/* Shared by the exported upload and by minigl_raster_upload_rgba8, which
- * passes the 2D face and folds the cube branches away. */
+/* Shared by the exported uploads and by minigl_raster_upload_rgba8, which
+ * passes the 2D face and folds the cube branches away.  A 3D level
+ * (MINIGL_RASTER_FACE_3D) stays in the CPU store only. */
 static inline __attribute__((always_inline)) int
 raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
-                    uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                    uint8_t klass, uint16_t internal_format)
+                    uint16_t height, uint16_t depth, const uint32_t *rgba_pixels,
+                    int internal_rgb, uint8_t klass, uint16_t internal_format)
 {
     Texture *texture_info;
     TextureLevel *image;
@@ -6745,14 +6955,15 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     uint64_t texels;
     uint64_t output_size;
     uint32_t index;
-    int cube = face != MINIGL_RASTER_FACE_2D;
+    int volume = face == MINIGL_RASTER_FACE_3D;
+    int cube = face != MINIGL_RASTER_FACE_2D && !volume;
 
-    if (!ready() || !width || !height || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+    if (!ready() || !width || !height || !depth || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
         (cube && face > 5U)) {
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
-    texels = (uint64_t)width * height;
+    texels = (uint64_t)width * height * depth;
     output_size = texels * sizeof(uint32_t);
     if (!texture_pool_ensure((uint32_t)output_size, g_texture_used)) {
         g_error |= RASTER_ERR_TEXTURE;
@@ -6770,6 +6981,8 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     texture_info = texture_create_face(id, cube ? face : 0U);
     if (cube && texture_info)
         texture_info->cube = 1U;
+    if (volume && texture_info)
+        texture_info->volume = 1U;
     image = texture_info ? &texture_info->levels[level] : NULL;
     if (!image || !texture_alloc(image, (uint32_t)output_size, &pool_offset)) {
         g_error |= RASTER_ERR_TEXTURE;
@@ -6787,6 +7000,7 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     }
     image->width = width;
     image->height = height;
+    image->depth = depth;
     image->format = internal_rgb ? ZZ9K_MGL_TEX_INTERNAL_RGB : 0U;
     image->internal_rgb = (uint8_t)(internal_rgb ? 1U : 0U);
     image->klass = klass;
@@ -6799,6 +7013,8 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                 g_bound_texture_info[unit] = texture_info;
         }
     }
+    if (volume)
+        return 1;
     /* Any level definition can change what the LOD metadata describes (the
      * base image, whether the chain is complete, its last level), so every
      * successful upload refreshes it, not only level 0. */
@@ -6818,17 +7034,60 @@ int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint1
                                uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
                                uint8_t klass, uint16_t internal_format)
 {
-    return raster_upload_level(id, face, level, width, height, rgba_pixels, internal_rgb,
+    return raster_upload_level(id, face, level, width, height, 1U, rgba_pixels, internal_rgb,
                                klass, internal_format);
+}
+
+int minigl_raster_upload_volume(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
+                                uint16_t depth, const uint32_t *rgba_pixels, int internal_rgb,
+                                uint8_t klass, uint16_t internal_format)
+{
+    return raster_upload_level(id, MINIGL_RASTER_FACE_3D, level, width, height, depth,
+                               rgba_pixels, internal_rgb, klass, internal_format);
 }
 
 int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
                                const uint32_t *rgba_pixels, int internal_rgb)
 {
-    return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height,
+    return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height, 1U,
                                rgba_pixels, internal_rgb,
                                internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
                                internal_rgb ? 0x1907U : 0x1908U);
+}
+
+int minigl_raster_subimage_volume(uint32_t id, uint16_t level, const uint32_t origin[3],
+                                  const uint32_t size[3], const uint32_t *level_pixels,
+                                  int internal_rgb)
+{
+    Texture *texture_info = texture_face(id, 0U);
+    TextureLevel *image = (texture_info && texture_info->volume &&
+                           level < ZZ9K_MINIGL_MAX_MIP_LEVELS) ?
+                          &texture_info->levels[level] : NULL;
+    uint32_t *dest;
+    uint32_t y, z, x;
+
+    if (!ready() || !image || !image->size || !level_pixels ||
+        origin[0] > image->width || size[0] > image->width - origin[0] ||
+        origin[1] > image->height || size[1] > image->height - origin[1] ||
+        origin[2] > image->depth || size[2] > image->depth - origin[2]) {
+        g_error |= RASTER_ERR_TEXTURE;
+        return 0;
+    }
+    dest = (uint32_t *)(g_buffers.texture_pool + image->offset);
+    for (z = 0U; z < size[2]; ++z) {
+        for (y = 0U; y < size[1]; ++y) {
+            size_t at = ((size_t)(origin[2] + z) * image->height + origin[1] + y) *
+                        image->width + origin[0];
+
+            if (internal_rgb) {
+                for (x = 0U; x < size[0]; ++x)
+                    dest[at + x] = level_pixels[at + x] | 0xffU;
+            } else {
+                memcpy(dest + at, level_pixels + at, (size_t)size[0] * sizeof(uint32_t));
+            }
+        }
+    }
+    return 1;
 }
 
 int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
@@ -7766,15 +8025,13 @@ cube_draw_dry(uint16_t mode, const float *object_vertices, uint32_t count,
     return ok;
 }
 
-static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
-                          uint32_t flags, const uint32_t *edge_mask,
-                          const mw_packed_indexed *packed, uint32_t reason)
+/* Counts a draw the CPU renders for `reason`.  Once the shared target was
+ * handed to the CPU, the rest of the frame stays there. */
+static void cpu_draw_note(uint32_t reason, uint32_t triangles)
 {
-    if (!rix_cpu_draw_permitted())
-        return;
     ++g_frame_draws_software;
     minigl_profile_count(MGLP_N_DRAW_SW, 1U);
-    minigl_profile_fallback(reason, rix_draw_triangles(mode, count));
+    minigl_profile_fallback(reason, triangles);
     if (g_frame_fallback_reason == ZZ9K_MGL_FALLBACK_NONE && reason != ZZ9K_MGL_FALLBACK_NONE)
         g_frame_fallback_reason = reason;
     if (reason != ZZ9K_MGL_FALLBACK_NONE && !(g_logged_fallback_mask & (1U << reason))) {
@@ -7784,12 +8041,122 @@ static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t 
     g_rix_cpu_reason = reason;
     if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
         g_rix_cpu_frame = 1;
+}
+
+static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
+                          uint32_t flags, const uint32_t *edge_mask,
+                          const mw_packed_indexed *packed, uint32_t reason)
+{
+    if (!rix_cpu_draw_permitted())
+        return;
+    cpu_draw_note(reason, rix_draw_triangles(mode, count));
     minigl_profile_push(MGLP_CPU);
     if (minigl_raster_finish()) {
         g_rix_collecting = 0;
         assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
     }
     minigl_profile_pop();
+}
+
+/* Window pixels [*first, *last) whose centres lie in the span from `origin`
+ * over `count` zoomed pixels, limited to [0, limit). */
+static void image_span(float origin, float zoom, uint32_t count, int limit,
+                       int *first, int *last)
+{
+    float end = origin + zoom * (float)count;
+    float lo = fminf(origin, end), hi = fmaxf(origin, end);
+
+    *first = lo < 0.0f ? 0 : lo > (float)limit ? limit : (int)ceilf(lo - 0.5f);
+    *last = hi < 0.0f ? 0 : hi > (float)limit ? limit : (int)ceilf(hi - 0.5f);
+}
+
+/* Image pixel of a window pixel centre, or -1 outside the image. */
+static inline int image_index(float centre, float origin, float zoom, uint32_t count)
+{
+    float at = (centre - origin) / zoom;
+
+    at = zoom < 0.0f ? ceilf(at) - 1.0f : floorf(at);
+    return at >= 0.0f && at < (float)count ? (int)at : -1;
+}
+
+void minigl_raster_draw_image(const MiniGLRasterImage *image)
+{
+    const uint32_t bitmap_words = (image->width + 31U) / 32U;
+    const int depth_test = (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U;
+    int x0, x1, y0, y1, wx, wy;
+
+    if (!ready() || !rix_cpu_draw_permitted())
+        return;
+    image_span(image->x, image->zoom_x, image->width, (int)g_buffers.width, &x0, &x1);
+    image_span(image->y, image->zoom_y, image->height, (int)g_buffers.height, &y0, &y1);
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    cpu_draw_note(minigl_rix_backend_available(&g_rix) ? ZZ9K_MGL_FALLBACK_DRAW_IMAGE :
+                                                         minigl_rix_backend_eval_fallback(&g_rix),
+                  0U);
+    if (!minigl_raster_finish())
+        return;
+    for (wy = y0; wy < y1; ++wy) {
+        int j = image_index((float)wy + 0.5f, image->y, image->zoom_y, image->height);
+        int y = (int)g_buffers.height - 1 - wy;
+
+        if (j < 0)
+            continue;
+        for (wx = x0; wx < x1; ++wx) {
+            int i = image_index((float)wx + 0.5f, image->x, image->zoom_x, image->width);
+            uint32_t index = (uint32_t)y * g_buffers.width + (uint32_t)wx;
+            uint32_t color = image->color, depth_value = 0U;
+            float z = image->z;
+
+            if (i < 0 || !fragment_in_scissor(wx, y))
+                continue;
+            if (image->kind == MW_DRAW_IMAGE_RGBA8) {
+                color = be32(image->data + ((size_t)j * image->width + (size_t)i) * 4U);
+            } else if (image->kind == MW_DRAW_IMAGE_BITMAP) {
+                uint32_t word = be32(image->data +
+                                     ((size_t)j * bitmap_words + (size_t)i / 32U) * 4U);
+
+                if (!((word >> (31U - ((uint32_t)i & 31U))) & 1U))
+                    continue;
+            } else {
+                z = bef(image->data + ((size_t)j * image->width + (size_t)i) * 4U);
+            }
+            if (depth_test) {
+                uint32_t max_depth = depth_max();
+
+                depth_value = (uint32_t)(clamp01(z) * (float)max_depth + 0.5f);
+                if (depth_value > max_depth)
+                    depth_value = max_depth;
+                if (!fragment_depth_test(index, &depth_value))
+                    continue;
+            }
+            if (fragment_tests(index, depth_value, color))
+                fragment_store(index, depth_value, color);
+        }
+    }
+    mark_dirty(x0, (int)g_buffers.height - y1, x1 - 1, (int)g_buffers.height - 1 - y0);
+}
+
+void minigl_raster_accum_return(const float *accum, float value, uint32_t x0, uint32_t y0,
+                                uint32_t x1, uint32_t y1)
+{
+    uint32_t x, y;
+
+    if (!ready() || (g_state.color_mask & 0xfU) == 0U || x0 >= x1 || y0 >= y1 ||
+        !rix_cpu_draw_permitted() || !minigl_raster_finish())
+        return;
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            size_t index = (size_t)y * g_buffers.width + x;
+            const float *a = accum + index * 4U;
+            uint32_t color = rgba(ext_byte(a[0] * value), ext_byte(a[1] * value),
+                                  ext_byte(a[2] * value), ext_byte(a[3] * value));
+
+            g_buffers.color[index] = (g_state.color_mask & 0xfU) == 0xfU ? color :
+                                     mask_color(g_buffers.color[index], color);
+        }
+    }
+    mark_dirty((int)x0, (int)y0, (int)x1 - 1, (int)y1 - 1);
 }
 
 /* The CPU fog distance of a wire vertex is |eye z / eye w| (v9_vert_convert),
@@ -7843,7 +8210,7 @@ static void draw_wire_v9(uint16_t mode, const float *object_vertices,
 
     if (!g_rix_cpu_frame && style == 0U && !fog_w && minigl_rix_backend_available(&g_rix) &&
         (!ext_sampler_blocks_rix() || cube_rix_routable()) &&
-        (g_state.gl13_flags == 0U ||
+        ((g_state.gl13_flags == 0U && g_state.feature_flags == 0U) ||
          minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
         /* Same refusal reporting as rix_draw: GLQuake's immediate-mode
          * draws arrive here, and "draw rejected" alone named no cause. */
@@ -7929,7 +8296,7 @@ static int packed_fast_eligible(void)
     uint16_t polygon_mode = g_state.polygon_mode ? g_state.polygon_mode : GL_FILL;
 
     if (!ready() || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) ||
-        packed_fast_needs_ext())
+        g_state.feature_flags != 0U || packed_fast_needs_ext())
         return 0;
     if (polygon_mode == GL_POINT || polygon_mode == GL_LINE)
         return 0;

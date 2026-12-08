@@ -4154,8 +4154,9 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
     backend->reject_stage = MINIGL_RIX_REJECT_UNAVAILABLE;
     if (!minigl_rix_backend_available(backend) || width == 0U || height == 0U)
         return 0;
-    if (backend->state.gl13_flags != 0U &&
-        backend_gl13_fallback(backend) != ZZ9K_MGL_FALLBACK_NONE) {
+    if ((backend->state.gl13_flags != 0U &&
+         backend_gl13_fallback(backend) != ZZ9K_MGL_FALLBACK_NONE) ||
+        backend->state.feature_flags != 0U) {
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
     }
@@ -5430,6 +5431,11 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
     case ZZ9K_MGL_FALLBACK_DRAW_REJECTED: return "draw rejected";
     case ZZ9K_MGL_FALLBACK_GL13_TEXTURE: return "gl13 texturing";
     case ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0: return "texture without level 0";
+    case ZZ9K_MGL_FALLBACK_STENCIL: return "stencil";
+    case ZZ9K_MGL_FALLBACK_LOGIC_OP: return "logic op";
+    case ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE: return "polygon stipple";
+    case ZZ9K_MGL_FALLBACK_TEXTURE_3D: return "3D texture";
+    case ZZ9K_MGL_FALLBACK_DRAW_IMAGE: return "raster image";
     default: return "unknown";
     }
 }
@@ -5442,6 +5448,15 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
         return ZZ9K_MGL_FALLBACK_FORCED_CPU;
     if (backend == NULL || !backend->available || backend->error)
         return ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT;
+    /* Wire state only the CPU renders, named in this order. */
+    if (backend->state.feature_flags & ZZ9K_MGL_FEATURE_TEXTURE_3D)
+        return ZZ9K_MGL_FALLBACK_TEXTURE_3D;
+    if (backend->state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL)
+        return ZZ9K_MGL_FALLBACK_STENCIL;
+    if (backend->state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP)
+        return ZZ9K_MGL_FALLBACK_LOGIC_OP;
+    if (backend->state.feature_flags & ZZ9K_MGL_FEATURE_STIPPLE)
+        return ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE;
     if (backend->state.gl13_flags != 0U) {
         reason = backend_gl13_fallback(backend);
 

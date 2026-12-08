@@ -618,7 +618,8 @@ that buffer after completion; there is no fixed reply address.
 `MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
 the feature bits, the maximum texture units, the maximum cube-map size, the
 maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
-sets `MW_FEATURE_GL13` (bit 0) and reports 6 units, 256, 16.0 and 8.0. A reply
+sets `MW_FEATURE_GL13` (bit 0) and the eight feature bits listed under
+"30.6 feature words" below, and reports 6 units, 256, 16.0 and 8.0. A reply
 shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
 never asks, or a peer that does not know id 5, stays on the two-unit protocol:
 every word below is emitted only after the peer has granted the bit, and the
@@ -716,6 +717,35 @@ runs when its image reports the WRAP texture capability, which base
 level, max level, LOD limit and LOD bias draws it runs when its image reports
 the LOD texture capability, and which lit draws with
 `GL_SEPARATE_SPECULAR_COLOR` it runs in two passes.
+
+#### 30.6 feature words
+
+Bits 1 to 8 of `MW_FEATURES` are user clip planes, stencil, logic op, polygon
+stipple, accumulation buffer, 3D textures, raster images and per-texture
+palettes. `MW_LIMITS` (request id 6, the id word alone) returns four
+big-endian words: stencil bits (8), user clip planes (6), the largest 3D
+texture size (128) and accumulation bits per channel (32). A reply capacity
+under 16 bytes returns `MW_STATUS_CAPACITY`.
+
+State keys 57 to 66 carry user clip planes (`MW_CLIP_PLANE`: index, enable and
+an eye-space plane), the stencil test, function, operations, write mask and
+clear value, the logic op, the polygon stipple (enable and 32 row words), the
+accumulation clear colour and `GL_SHARED_TEXTURE_PALETTE_EXT`. The
+`MW_TEXTURE_STAGE` target word adds 3 for `GL_TEXTURE_3D`, and the
+`MW_CLEAR` mask adds bit 2 (stencil) and bit 3 (accumulation).
+
+Opcode 60 (`MW_ACCUM`) takes the GL operation and an f32 value. Opcodes 61
+and 62 upload a 3D image and sub-image with 36 and 44 byte headers (the 2D
+header with a depth, and a z offset for the sub-image); the data is big-endian
+with no swap word. Opcode 63 (`MW_DRAW_IMAGE`) has a 48 byte header: kind
+(0 RGBA8, 1 bitmap, 2 depth), window x, y and z, the x and y zoom, width,
+height and the bitmap RGBA, then the rows. `MW_TEXTURE_COLOR_TABLE` accepts
+`GL_TEXTURE_2D` as its target with a texture name, giving that texture its own
+palette, which it uses unless the shared palette is enabled. `MW_READ_PIXELS`
+accepts `GL_STENCIL_INDEX`.
+
+The [MiniGL module documentation](minigl-module.md#wire-features-drawn-on-the-cpu)
+describes which of these draws RasterIX takes.
 
 ### 5.4 Latest-Frame Readback (`BRIDGE_READBACK` / Op 3)
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`
