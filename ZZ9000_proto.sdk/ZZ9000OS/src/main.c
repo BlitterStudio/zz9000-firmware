@@ -78,6 +78,7 @@ void Xil_AssertNonVoid() {}
 #include "zz_video_modes.h"
 #include "zz_config.h"
 #include "usb_proxy.h"
+#include "zorro_reset_watch.h"
 #include "sdk_mailbox.h"
 #include "sdk_aperture_layout.h"
 #include "sdk_palette.h"
@@ -1555,7 +1556,8 @@ int main() {
 
 	// zorro state
 	u32 zstate_raw = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
-	int amiga_reset_seen = ((zstate_raw & 0xff) == 0);
+	struct zorro_reset_watch reset_watch;
+	zorro_reset_watch_init(&reset_watch, zstate_raw);
 	int need_req_ack = 0;
 	int videocap_backing_arm_pending = 1;
 
@@ -3266,21 +3268,24 @@ int main() {
 			}
 
 			minigl_reset_poll();
-			if ((zstate & 0xff) == 0) {
-				if (!amiga_reset_seen) {
+			{
+				enum zorro_reset_event reset_event =
+					zorro_reset_watch_step(&reset_watch, zstate);
+
+				if (reset_event != ZORRO_RESET_NONE) {
+					if (reset_event == ZORRO_RESET_INFERRED)
+						printf("[reset] pulse not sampled; card is unconfigured again\r\n");
 					minigl_begin_amiga_reset();
-					amiga_reset_seen = 1;
 					aar_copy = (struct aar_window_copy_args){0};
 					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 					videocap_backing_arm_pending = 1;
 				}
-			} else {
-				if (videocap_backing_arm_pending) {
-					if (!video_videocap_backing_arm())
-						printf("[video] videocap backing unavailable after reset\n");
-					videocap_backing_arm_pending = 0;
-				}
-				amiga_reset_seen = 0;
+			}
+			if ((zstate & 0xff) != ZORRO_STATE_RESET &&
+			    videocap_backing_arm_pending) {
+				if (!video_videocap_backing_arm())
+					printf("[video] videocap backing unavailable after reset\n");
+				videocap_backing_arm_pending = 0;
 			}
 
 			if (audio_request_init) {
