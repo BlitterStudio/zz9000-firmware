@@ -7313,6 +7313,101 @@ static void test_rasterix_gl13_conformance_replay(void)
     printf("PASS: test_rasterix_gl13_conformance_replay\n");
 }
 
+static void feature_expect(const struct wrap_result *r, unsigned hardware, uint32_t reason,
+                           const char *what)
+{
+    if (r->hardware != hardware || r->software != (hardware ? 0U : 1U) || r->reason != reason) {
+        fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u\n", what, r->hardware, r->software,
+                (unsigned)r->reason);
+        assert(0);
+    }
+}
+
+static void feature_words(mw_ctx *c, uint32_t key, uint32_t count, const uint32_t *words)
+{
+    uint8_t payload[8 + 33 * 4];
+    uint32_t i;
+
+    mw_put_be32(payload, key);
+    mw_put_be32(payload + 4, count);
+    for (i = 0U; i < count; ++i)
+        mw_put_be32(payload + 8 + 4 * i, words[i]);
+    assert(submit_single_command(c, MW_STATE, payload, 8U + 4U * count) == MW_STATUS_OK);
+}
+
+/* Wire state only the CPU renders sends a draw there with its own reason, in
+ * the object and in the packed form; user clip planes cut the geometry before
+ * RasterIX and stay on it.  A raster image is always a CPU draw. */
+static void test_feature_state_routes_to_cpu(void)
+{
+    mw_ctx *c = wrap_open(0U);
+    uint32_t words[33];
+    uint8_t image[MW_DRAW_IMAGE_HEADER + 4];
+    struct wrap_result r;
+    unsigned packed, i;
+
+    for (packed = 0U; packed < 2U; ++packed) {
+        s_wrap_packed = (int)packed;
+        r = wrap_run(c);
+        feature_expect(&r, 1U, ZZ9K_MGL_FALLBACK_NONE, "plain draw");
+
+        wrap_state(c, MW_STENCIL_TEST, 1U);
+        r = wrap_run(c);
+        feature_expect(&r, 0U, ZZ9K_MGL_FALLBACK_STENCIL, "stencil test");
+        wrap_state(c, MW_STENCIL_TEST, 0U);
+
+        words[0] = 1U;
+        words[1] = 0x1506U; /* GL_XOR */
+        feature_words(c, MW_LOGIC_OP, 2U, words);
+        r = wrap_run(c);
+        feature_expect(&r, 0U, ZZ9K_MGL_FALLBACK_LOGIC_OP, "logic op");
+        words[0] = 0U;
+        feature_words(c, MW_LOGIC_OP, 2U, words);
+
+        words[0] = 1U;
+        for (i = 1U; i < 33U; ++i)
+            words[i] = 0xffffffffU;
+        feature_words(c, MW_POLYGON_STIPPLE, 33U, words);
+        r = wrap_run(c);
+        feature_expect(&r, 0U, ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE, "polygon stipple");
+        words[0] = 0U;
+        feature_words(c, MW_POLYGON_STIPPLE, 33U, words);
+
+        wrap_stage(c, 0U, 5U, 3U, MW_GL_MODULATE);
+        r = wrap_run(c);
+        feature_expect(&r, 0U, ZZ9K_MGL_FALLBACK_TEXTURE_3D, "3D texture");
+        wrap_stage(c, 0U, 0U, 0U, MW_GL_MODULATE);
+
+        words[0] = 0U;
+        words[1] = 1U;
+        words[2] = 0x3f800000U; /* x_eye + 0.5 >= 0 */
+        words[3] = 0U;
+        words[4] = 0U;
+        words[5] = 0x3f000000U;
+        feature_words(c, MW_CLIP_PLANE, 6U, words);
+        r = wrap_run(c);
+        feature_expect(&r, 1U, ZZ9K_MGL_FALLBACK_NONE, "clip plane");
+        words[1] = 0U;
+        feature_words(c, MW_CLIP_PLANE, 6U, words);
+    }
+    s_wrap_packed = 0;
+
+    memset(image, 0, sizeof(image));
+    mw_put_bef(image + 16, 1.0f);
+    mw_put_bef(image + 20, 1.0f);
+    mw_put_be32(image + 24, 1U);
+    mw_put_be32(image + 28, 1U);
+    image[MW_DRAW_IMAGE_HEADER] = 255U;
+    image[MW_DRAW_IMAGE_HEADER + 3] = 255U;
+    minigl_raster_reset_frame_counters();
+    assert(submit_single_command(c, MW_DRAW_IMAGE, image, sizeof(image)) == MW_STATUS_OK);
+    assert(minigl_raster_draws_hardware() == 0U && minigl_raster_draws_software() == 1U);
+    assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_DRAW_IMAGE);
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    wrap_close(c);
+    printf("PASS: test_feature_state_routes_to_cpu\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -7326,6 +7421,7 @@ int main(void)
     test_wire_v9_draw_routing_and_fallback();
     test_wire_v9_fog_follows_projection();
     test_gl13_state_routes_to_cpu();
+    test_feature_state_routes_to_cpu();
     test_gl13_combine_routing();
     test_gl13_combine_precision();
     test_cpu_present_orientation();

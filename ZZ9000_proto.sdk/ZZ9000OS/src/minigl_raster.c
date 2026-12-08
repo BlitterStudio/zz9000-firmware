@@ -3287,7 +3287,7 @@ static int ext_build(void)
             continue;
         }
         g_ext.units = u + 1U;
-        if (g_ext.unit[u].cube || g_ext.unit[u].sampler_ext)
+        if (g_ext.unit[u].cube || g_ext.unit[u].volume || g_ext.unit[u].sampler_ext)
             need = 1;
     }
     for (u = 0U; u < g_ext.units; ++u)

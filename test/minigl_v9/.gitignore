@@ -11,3 +11,4 @@ test_mw_card_pool
 test_mw_transport_guard
 test_mw_gl13
 test_mw_frames
+test_mw_features
