@@ -72,7 +72,8 @@ int surface_allocator_free(uint32_t address)
 	return 0;
 }
 void Xil_L1DCacheFlush(void) {}
-void Xil_L2CacheFlush(void) {}
+static unsigned l2_flushes;
+void Xil_L2CacheFlush(void) { ++l2_flushes; }
 uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *state)
 {
 	return (uint32_t)state->framebuffer + state->framebuffer_pan_offset;
@@ -612,6 +613,109 @@ static void test_rtg_handoff_and_sprite_requests(void)
 	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((36U << 16) | 63U));
 	for (uint32_t i = 0; i < page_size; ++i)
 		assert(page[i] == 0x6cU);
+}
+
+/* One output frame as the video interrupt sees it: the split-line
+ * interrupt arrives only when the programmed line is inside the picture. */
+static void split_test_frame(uint32_t picture_lines)
+{
+	uint32_t line = formatter_ops[MNTVF_OP_REPORT_LINE];
+
+	if (line != 0 && line < picture_lines) {
+		videocap_zstate = 0;
+		isr_video(NULL);
+	}
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+}
+
+/* A screen pulled down sets a split line. The per-frame work (cache flush,
+ * pointer, split position) moves to the split-line interrupt and has to
+ * keep running when a mode set leaves that line outside the picture. */
+static void test_split_line_frame_work(void)
+{
+	const uint32_t offscreen_xy = (2000U << 16) | 2000U;
+
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	vs.split_request_pos = 0;
+	split_test_frame(600);
+	assert(vs.split_pos == 0);
+
+	/* The split line takes the work, once per frame. */
+	vs.bgbuf_offset = 0x00400000U;
+	vs.split_request_pos = 590;
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+	l2_flushes = 0;
+	split_test_frame(600);
+	split_test_frame(600);
+	assert(l2_flushes == 2);
+
+	/* A lower mode has no line 590. The next vblank still flushes,
+	 * serves the pointer and takes the line out of the formatter. */
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	vs.sprite_x_offset = 0;
+	vs.sprite_y_offset = 0;
+	hw_sprite_show(1);
+	vs.sprite_x_base = 42;
+	vs.sprite_y_base = 24;
+	update_hw_sprite_pos();
+	l2_flushes = 0;
+	split_test_frame(480);
+	assert(l2_flushes == 1);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((25U << 16) | 45U));
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	split_test_frame(480);
+	assert(l2_flushes == 2);
+
+	/* The driver's request survives and applies again where it fits. */
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+
+	/* The line follows the vertical scale of the mode. */
+	vs.split_request_pos = 100;
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 100U);
+	video_mode_init(ZZVMODE_800x600, 2, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 200U);
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 100U);
+
+	/* A request made while native video is shown must not be scaled by
+	 * the capture mode: 300 lines times two is the last line of this
+	 * mode, where the interrupt would read as vblank from then on. */
+	vs.split_request_pos = 0;
+	split_test_frame(600);
+	videocap_zstate = (1U << 21) | (1U << 23);
+	geometry_native_vblank();
+	assert(vs.videocap_enabled_old &&
+	       video_vertical_scale_factor((uint32_t)vs.scalemode) > 1U);
+	vs.split_request_pos = 300;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0);
+	videocap_zstate = 1U << 21;
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 300U);
+	l2_flushes = 0;
+	split_test_frame(600);
+	assert(l2_flushes == 1);
+
+	/* An Amiga reset drops the split and hides the pointer on the next
+	 * interrupt, whichever of the two it is. The Zorro FSM reports
+	 * capture enabled while it holds reset. */
+	vs.split_request_pos = 590;
+	split_test_frame(600);
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	video_reset();
+	videocap_zstate = (1U << 21) | (1U << 23);
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == offscreen_xy);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	videocap_zstate = 1U << 21;
 }
 
 int main(void)
@@ -1394,6 +1498,7 @@ int main(void)
 
 	test_scanout_format();
 	test_rtg_handoff_and_sprite_requests();
+	test_split_line_frame_work();
 	test_gamma_boot();
 
 	puts("video mode switch: PASS");
