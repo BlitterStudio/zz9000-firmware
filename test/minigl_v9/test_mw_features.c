@@ -890,6 +890,33 @@ static void test_draw_image(void)
     expect_px(out, 2, 1, 255, 255, 255, 0, "mirrored image pixel (1,1)");
     expect_px(out, 6, 1, GREY, GREY, GREY, 0, "right of the mirrored image");
 
+    /* Negative zoom with edges directly on pixel centres: [lo, hi) owns the
+     * lower edge and excludes the upper edge, for outer and internal edges. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_ALPHA_TEST, 0);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2.5f, 2.5f, 0.0f, -1.0f, -1.0f, 1, 1, WHITE, 4);
+    memcpy(data, pixels + 12, 4); /* white */
+    run(c, &p, out);
+    expect_px(out, 1, 1, 255, 255, 255, 0, "negative-zoom 1x1 lower centre");
+    expect_px(out, 2, 1, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper x edge");
+    expect_px(out, 1, 2, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper y edge");
+    expect_px(out, 2, 2, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper corner");
+
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 3.5f, 3.5f, 0.0f, -1.0f, -1.0f, 2, 2, WHITE, 16);
+    memcpy(data, pixels, sizeof(pixels));
+    run(c, &p, out);
+    expect_px(out, 2, 2, 255, 0, 0, 0, "negative-zoom 2x2 pixel (0,0)");
+    expect_px(out, 1, 2, 0, 255, 0, 0, "negative-zoom 2x2 pixel (1,0)");
+    expect_px(out, 2, 1, 0, 0, 255, 0, "negative-zoom 2x2 pixel (0,1)");
+    expect_px(out, 1, 1, 255, 255, 255, 0, "negative-zoom 2x2 pixel (1,1)");
+    expect_px(out, 3, 2, GREY, GREY, GREY, 0, "negative-zoom 2x2 right edge");
+    expect_px(out, 2, 3, GREY, GREY, GREY, 0, "negative-zoom 2x2 top edge");
+    expect_px(out, 0, 1, GREY, GREY, GREY, 0, "negative-zoom 2x2 left of image");
+    expect_px(out, 1, 0, GREY, GREY, GREY, 0, "negative-zoom 2x2 below image");
+
     /* A bitmap: bit 31 of the row word is its leftmost pixel. */
     pk_init(&p);
     pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
@@ -913,6 +940,32 @@ static void test_draw_image(void)
     expect_px(out, 0, 0, 255, 0, 0, 0, "image depth 0.2 stays in front");
     expect_px(out, 1, 0, 0, 255, 0, 0, "image depth 0.8 is behind");
     expect_px(out, 2, 0, 0, 255, 0, 0, "outside the depth image");
+
+    /* Depth 1.0 on a 24-bit attachment must clamp to 0xffffff, not round up to
+     * 0x1000000 (which fails GL_LEQUAL against a 1.0 clear and wraps to 0 on
+     * 3-byte storage). */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_DEPTH_TEST, 1);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x203); /* GL_LEQUAL */
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1, 1, WHITE, 4);
+    memcpy(data, pixels, 4); /* red */
+    data = pk_image(&p, MW_DRAW_IMAGE_DEPTH, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1, 1, GREEN, 4);
+    mw_put_bef(data, 1.0f);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x207); /* GL_ALWAYS */
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1, 1, WHITE, 4);
+    data[0] = 255; data[1] = 255; data[2] = 0; data[3] = 255;
+    run(c, &p, out);
+    expect_px(out, 0, 0, 255, 0, 0, 0, "RGBA8 image at z=1 passes GL_LEQUAL");
+    expect_px(out, 1, 0, 0, 255, 0, 0, "DEPTH image at z=1 passes GL_LEQUAL");
+    expect_px(out, 2, 0, 255, 255, 0, 0, "RGBA8 image at z=1 with GL_ALWAYS");
+    pk_init(&p);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x201); /* GL_LESS */
+    pk_full(&p, 0.0f, BLUE);
+    run(c, &p, out);
+    expect_px(out, 0, 0, 0, 0, 255, 0, "z=1 RGBA8 depth did not wrap to 0");
+    expect_px(out, 1, 0, 0, 0, 255, 0, "z=1 DEPTH depth did not wrap to 0");
+    expect_px(out, 2, 0, 0, 0, 255, 0, "z=1 GL_ALWAYS depth did not wrap to 0");
 
     /* The stencil test and logic op apply to images too. */
     pk_init(&p);

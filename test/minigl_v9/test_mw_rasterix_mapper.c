@@ -7408,6 +7408,75 @@ static void test_feature_state_routes_to_cpu(void)
     printf("PASS: test_feature_state_routes_to_cpu\n");
 }
 
+/* Fail-stop target replacement keeps the wire context's CPU stencil buffer:
+ * a stencil-tested CPU draw after a RasterIX timeout still reads and updates
+ * the allocated stencil attachment instead of dereferencing NULL. */
+static void test_fail_stop_preserves_cpu_stencil(void)
+{
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    uint8_t *old_stencil;
+    uint8_t clear[24];
+    uint8_t image[MW_DRAW_IMAGE_HEADER + 4];
+    uint32_t words[3];
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(4U, 4U);
+    assert(c != NULL);
+
+    /* Allocate and fill the CPU stencil buffer before RasterIX fails. */
+    wrap_state(c, MW_STENCIL_CLEAR, 5U);
+    memset(clear, 0, sizeof(clear));
+    mw_put_be32(clear, 4U); /* stencil only */
+    mw_put_bef(clear + 16, 1.0f);
+    mw_put_bef(clear + 20, 1.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(c->cpu_stencil != NULL);
+    old_stencil = c->cpu_stencil;
+    assert(old_stencil[3U * 4U + 0U] == 5U);
+
+    /* Record a hardware clear whose drain will time out on the next CPU draw. */
+    s_mock.complete_submissions = 0;
+    mw_put_be32(clear, 3U); /* colour + depth */
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(minigl_raster_present_is_rgb565());
+
+    /* Submit a stencil-tested MW_DRAW_IMAGE: its drain times out and triggers
+     * mw_ctx_replace_rix_target() before fragment_stencil() runs. */
+    wrap_state(c, MW_STENCIL_TEST, 1U);
+    words[0] = 0x202U; /* GL_EQUAL */
+    words[1] = 5U;
+    words[2] = 0xffU;
+    feature_words(c, MW_STENCIL_FUNC, 3U, words);
+    words[0] = MW_GL_KEEP;
+    words[1] = MW_GL_KEEP;
+    words[2] = MW_GL_INCR;
+    feature_words(c, MW_STENCIL_OP, 3U, words);
+
+    memset(image, 0, sizeof(image));
+    mw_put_bef(image + 16, 1.0f);
+    mw_put_bef(image + 20, 1.0f);
+    mw_put_be32(image + 24, 1U);
+    mw_put_be32(image + 28, 1U);
+    image[MW_DRAW_IMAGE_HEADER + 0] = 255U;
+    image[MW_DRAW_IMAGE_HEADER + 1] = 255U;
+    image[MW_DRAW_IMAGE_HEADER + 2] = 255U;
+    image[MW_DRAW_IMAGE_HEADER + 3] = 255U;
+    assert(submit_single_command(c, MW_DRAW_IMAGE, image, sizeof(image)) == MW_STATUS_OK);
+
+    assert(c->rix_target_quarantined);
+    assert(c->cpu_stencil == old_stencil);
+    assert(c->color_buffers[c->state.target.back][3U * 4U + 0U] == 0xffffffffU);
+    assert(c->color_buffers[c->state.target.back][3U * 4U + 1U] == 0U);
+    assert(c->cpu_stencil[3U * 4U + 0U] == 6U);
+    assert(c->cpu_stencil[3U * 4U + 1U] == 5U);
+
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_fail_stop_preserves_cpu_stencil\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -7422,6 +7491,7 @@ int main(void)
     test_wire_v9_fog_follows_projection();
     test_gl13_state_routes_to_cpu();
     test_feature_state_routes_to_cpu();
+    test_fail_stop_preserves_cpu_stencil();
     test_gl13_combine_routing();
     test_gl13_combine_precision();
     test_cpu_present_orientation();

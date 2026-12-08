@@ -1598,6 +1598,7 @@ static int mw_ctx_replace_rix_target(void *context,
     replacement->color_bytes = (uint32_t)color_bytes;
     replacement->depth = c->depth_buffer;
     replacement->depth_bytes = (uint32_t)depth_bytes;
+    replacement->stencil8 = c->cpu_stencil;
     replacement->vertices = g_dummy_vertices;
     replacement->vertices_bytes = sizeof(g_dummy_vertices);
     replacement->texture_staging = g_dummy_staging;

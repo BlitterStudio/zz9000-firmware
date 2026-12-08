@@ -8073,8 +8073,9 @@ static void image_span(float origin, float zoom, uint32_t count, int limit,
 /* Image pixel of a window pixel centre, or -1 outside the image. */
 static inline int image_index(float centre, float origin, float zoom, uint32_t count)
 {
-    float at = floorf((centre - origin) / zoom);
+    float at = (centre - origin) / zoom;
 
+    at = zoom < 0.0f ? ceilf(at) - 1.0f : floorf(at);
     return at >= 0.0f && at < (float)count ? (int)at : -1;
 }
 
@@ -8121,7 +8122,11 @@ void minigl_raster_draw_image(const MiniGLRasterImage *image)
                 z = bef(image->data + ((size_t)j * image->width + (size_t)i) * 4U);
             }
             if (depth_test) {
-                depth_value = (uint32_t)(clamp01(z) * (float)depth_max() + 0.5f);
+                uint32_t max_depth = depth_max();
+
+                depth_value = (uint32_t)(clamp01(z) * (float)max_depth + 0.5f);
+                if (depth_value > max_depth)
+                    depth_value = max_depth;
                 if (!fragment_depth_test(index, &depth_value))
                     continue;
             }
