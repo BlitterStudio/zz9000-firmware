@@ -10,8 +10,8 @@
 
 #define ZZ9K_LIBRARY_NAME "zz9k.library"
 #define ZZ9K_LIBRARY_VERSION 2
-#define ZZ9K_LIBRARY_REVISION 45
-#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.45 (05.12.2026)"
+#define ZZ9K_LIBRARY_REVISION 46
+#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.46 (09.12.2026)"
 /* Static clients proxy async completions through the resident library.
  * Revision 36 routes a foreign completion seen during a synchronous call
  * into the pending-request registry. Revisions 34 and 35 drop it, so a

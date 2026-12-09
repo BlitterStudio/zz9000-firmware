@@ -2,7 +2,7 @@
 
 `zz9k.library` is the AmigaOS 3.x API for SDK v2. It serializes mailbox requests for Amiga-side programs and provides synchronous, asynchronous, and message-port calls for the firmware services described below. New programs should use the library instead of programming mailbox registers directly.
 
-The current interface is `zz9k.library` version 2, revision 45 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION`, and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 requires firmware with service discovery. Query capabilities and the service descriptor before using an optional operation.
+The current interface is `zz9k.library` version 2, revision 46 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION`, and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 requires firmware with service discovery. Query capabilities and the service descriptor before using an optional operation.
 
 ## Contents
 
@@ -117,7 +117,9 @@ either.
 The service task releases the opener record and the client id of a task that
 is gone without `CloseLibrary()`. Revision 42 added the voice engine calls at
 `-354` to `-384`. Revision 45 added `ZZ9KCryptoModPow()` at `-390`, where the
-vector table now ends: 61 public functions.
+vector table now ends: 61 public functions. Revision 46 changes no call: the
+library's interrupt server returns through an entry frame that sets the Z
+flag from its result, as Exec's server chain expects.
 
 ## ARM app client
 
