@@ -98,6 +98,17 @@ typedef struct ZZ9KMediaClock {
 #define ZZ9K_REG_CONFIG_PRESENT     0x00eaU
 #define ZZ9K_CFG_KEY_INT2           5U
 
+/*
+ * Firmware build id: three 16-bit words of one 48-bit number, most
+ * significant first, printed as 12 hex digits. BUILD_DIRTY is 1 when the
+ * image was built from a tree with local changes. These keys do not come
+ * from the config file; firmware without them reports them absent.
+ */
+#define ZZ9K_CFG_KEY_BUILD_ID_HI    42U
+#define ZZ9K_CFG_KEY_BUILD_ID_MID   43U
+#define ZZ9K_CFG_KEY_BUILD_ID_LO    44U
+#define ZZ9K_CFG_KEY_BUILD_DIRTY    45U
+
 #define ZZ9K_INTERRUPT_ETH          0x0001U
 #define ZZ9K_INTERRUPT_AUDIO        0x0002U
 #define ZZ9K_INTERRUPT_VBLANK       0x0004U

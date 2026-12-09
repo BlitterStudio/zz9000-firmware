@@ -224,6 +224,38 @@ the FPGA does not answer Zorro until the Amiga resets and autoconfigures
 the card again. `ZZCardReboot` waits using the native video beam counter,
 then cold-reboots the Amiga.
 
+## Reading the firmware build id
+
+Two images of one firmware version can differ. The build id tells them
+apart. `build_firmware.sh` takes it from `git rev-parse --short=12 HEAD`
+and also records whether the tree had local changes. The firmware prints
+both at boot in the line that starts
+`[boot] build git=<id> dirty=<clean, dirty or unknown>`.
+
+Four query-only keys report the same values to the Amiga. For each one,
+write the key as a 16-bit word to `REG_ZZ_CONFIG_KEY` (0xE8), then read the
+value at 0xE8 and the presence flag at 0xEA.
+
+| Key | Name | Value |
+| --- | --- | --- |
+| 42 | `ZZ_CONFIG_KEY_BUILD_ID_HI` | Bits 47..32 of the build id |
+| 43 | `ZZ_CONFIG_KEY_BUILD_ID_MID` | Bits 31..16 |
+| 44 | `ZZ_CONFIG_KEY_BUILD_ID_LO` | Bits 15..0 |
+| 45 | `ZZ_CONFIG_KEY_BUILD_DIRTY` | 0 = built from a clean tree, 1 = the tree had local changes |
+
+The three id words are the 12 hex digits read as one 48-bit number: build
+`e584154ba767` reads `0xe584`, `0x154b` and `0xa767`. Keys 42 to 44 are
+present when the image was built with an id of exactly 12 hex digits. An
+image built outside a git checkout, or with `make` run directly, has the id
+`unknown`, and all three keys read value 0 with flag 0. Key 45 is present
+when the build recorded `clean` or `dirty`, and reads value 0 with flag 0
+otherwise. Older firmware reports all four keys as absent.
+
+`zz9k-info` reads keys 42 to 45 and prints
+`Firmware build:       e584154ba767`, with ` (modified)` appended when key
+45 is present and reads 1. It prints no build line when any of keys 42 to
+44 is absent.
+
 ## Fixed arena and codec slots
 
 The [memory map](memory-map.md) reserves the module image arena separately
