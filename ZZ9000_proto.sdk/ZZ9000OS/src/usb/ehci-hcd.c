@@ -1537,7 +1537,6 @@ struct int_queue {
 	struct int_queue *next_quarantined;
 	struct int_queue *next_active;
 	int linked;
-	int one_shot;
 	struct ehci_periodic_plan plan;
 };
 
@@ -1704,9 +1703,7 @@ static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 		struct int_queue *next = queue->next_active;
 		uint32_t target;
 
-		while (next && next->one_shot)
-			next = next->next_active;
-		target = (!queue->one_shot && next) ?
+		target = next ?
 			(uint32_t)(unsigned long)next->first :
 			(uint32_t)(unsigned long)&ctrl->periodic_queue;
 		queue->last->qh_link =
@@ -1721,24 +1718,11 @@ static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 
 		if (!link)
 			return -EINVAL;
-		queue = NULL;
-		for (struct int_queue *candidate = active_interrupt_queues;
-		     candidate; candidate = candidate->next_active) {
-			if (candidate->one_shot &&
-			    ehci_periodic_frame_due(
-				    &candidate->plan, (uint16_t)frame)) {
-				queue = candidate;
+		for (queue = active_interrupt_queues; queue;
+		     queue = queue->next_active) {
+			if (ehci_periodic_frame_due(
+				    &queue->plan, (uint16_t)frame))
 				break;
-			}
-		}
-		if (!queue) {
-			for (queue = active_interrupt_queues; queue;
-			     queue = queue->next_active) {
-				if (!queue->one_shot &&
-				    ehci_periodic_frame_due(
-					    &queue->plan, (uint16_t)frame))
-					break;
-			}
 		}
 		target = queue ?
 			(uint32_t)(unsigned long)queue->first :
@@ -1752,7 +1736,7 @@ static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 
 static struct int_queue *_ehci_create_int_queue(struct usb_device *dev,
 			unsigned long pipe, int queuesize, int elementsize,
-			void *buffer, int interval, int one_shot)
+			void *buffer, int interval)
 {
 	struct ehci_ctrl *ctrl = ehci_get_ctrl(dev);
 	struct int_queue *result = NULL;
@@ -1768,16 +1752,6 @@ static struct int_queue *_ehci_create_int_queue(struct usb_device *dev,
 		return NULL;
 	if (ehci_recovery_required)
 		return NULL;
-	if (one_shot) {
-		uint32_t frame_index = ehci_readl(&ctrl->hcor->or_frindex);
-
-		plan.interval_microframes = 8192U;
-		plan.frame_interval = 1024U;
-		plan.frame_phase = (uint16_t)(
-			((frame_index >> 3) + 2U) & 0x3ffU);
-		plan.start_mask = 0x01U;
-		plan.complete_mask = 0;
-	}
 
 	/*
 	 * Each queue element must fit in one transaction and one qTD. Persistent
@@ -1813,7 +1787,6 @@ static struct int_queue *_ehci_create_int_queue(struct usb_device *dev,
 	if (!result->first) {
 		goto fail2;
 	}
-	result->one_shot = one_shot;
 	result->current = result->first;
 	result->last = result->first + queuesize - 1;
 	result->tds = memalign(USB_DMA_MINALIGN,
@@ -2092,12 +2065,6 @@ int ehci_controller_needs_recovery(void)
 	return ehci_recovery_required;
 }
 
-int ehci_async_schedule_active(struct ehci_ctrl *ctrl)
-{
-	return ctrl && ctrl->hcor &&
-	       (ehci_readl(&ctrl->hcor->or_usbsts) & STS_ASS) != 0;
-}
-
 int ehci_controller_recover(void)
 {
 	struct ehci_ctrl *ctrl = &ehcic[0];
@@ -2154,8 +2121,7 @@ static int _ehci_submit_int_msg(struct usb_device *dev, unsigned long pipe,
 	unsigned long timeout;
 	int result = 0, ret;
 
-	queue = _ehci_create_int_queue(dev, pipe, 1, length, buffer, interval,
-				       0);
+	queue = _ehci_create_int_queue(dev, pipe, 1, length, buffer, interval);
 	if (!queue)
 		return -1;
 
@@ -2200,74 +2166,6 @@ static int _ehci_submit_int_msg(struct usb_device *dev, unsigned long pipe,
 
 	return result;
 }
-/*
- * Execute one high-speed interrupt opportunity at microframe zero of a
- * selected near-future frame. Unlike a persistent qTD, this queue is linked
- * into only that frame-list slot and then unlinked, so software can honor
- * intervals longer than the 1024-frame EHCI list without exposing the
- * endpoint on adjacent frames or list rollovers.
- */
-static int _ehci_submit_int_msg_once(struct usb_device *dev,
-				     unsigned long pipe,
-				     void *buffer, int length)
-{
-	struct ehci_ctrl *ctrl = ehci_get_ctrl(dev);
-	struct int_queue *queue;
-	void *backbuffer = NULL;
-	unsigned long timeout;
-	uint16_t target_frame;
-	int result = 0;
-	int ret;
-
-	if (!ctrl || dev->speed != USB_SPEED_HIGH)
-		return -EINVAL;
-	queue = _ehci_create_int_queue(dev, pipe, 1, length, buffer, 4, 1);
-	if (!queue)
-		return -1;
-	target_frame = queue->plan.frame_phase;
-	timeout = get_timer(0);
-	for (;;) {
-		uint32_t frame_index;
-
-		backbuffer = _ehci_poll_int_queue(dev, queue);
-		if (backbuffer)
-			break;
-		frame_index = ehci_readl(&ctrl->hcor->or_frindex);
-		{
-			uint16_t frame = (uint16_t)(
-				(frame_index >> 3) & 0x3ffU);
-			uint16_t distance = (uint16_t)(
-				(frame - target_frame) & 0x3ffU);
-
-			if ((distance == 0U && (frame_index & 7U) != 0U) ||
-			    (distance > 0U && distance < 512U)) {
-				backbuffer = _ehci_poll_int_queue(dev, queue);
-				if (!backbuffer) {
-					dev->status = usb_pipein(pipe) ?
-						0 : USB_ST_NAK_REC;
-					dev->act_len = 0;
-				}
-				break;
-			}
-		}
-		if (ehci_deadline_expired_u32((uint32_t)get_timer(0),
-					      (uint32_t)timeout, 5U)) {
-			dev->status = usb_pipein(pipe) ?
-				0 : USB_ST_NAK_REC;
-			dev->act_len = 0;
-			break;
-		}
-	}
-	if (backbuffer && backbuffer != buffer) {
-		dev->status = USB_ST_BUF_ERR;
-		result = -EINVAL;
-	}
-	ret = _ehci_destroy_int_queue(dev, queue);
-	if (ret < 0 && result == 0)
-		result = ret;
-	return result;
-}
-
 
 int submit_bulk_msg(struct usb_device *dev, unsigned long pipe,
 			    void *buffer, int length)
@@ -2286,11 +2184,6 @@ int submit_int_msg(struct usb_device *dev, unsigned long pipe,
 {
 	return _ehci_submit_int_msg(dev, pipe, buffer, length, interval);
 }
-int submit_int_msg_once(struct usb_device *dev, unsigned long pipe,
-			void *buffer, int length)
-{
-	return _ehci_submit_int_msg_once(dev, pipe, buffer, length);
-}
 
 
 struct int_queue *create_int_queue(struct usb_device *dev,
@@ -2298,7 +2191,7 @@ struct int_queue *create_int_queue(struct usb_device *dev,
 		void *buffer, int interval)
 {
 	return _ehci_create_int_queue(dev, pipe, queuesize, elementsize,
-				      buffer, interval, 0);
+				      buffer, interval);
 }
 
 void *poll_int_queue(struct usb_device *dev, struct int_queue *queue)
