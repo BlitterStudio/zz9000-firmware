@@ -85,7 +85,7 @@
 #include "probecore.h"
 #include "probescene.h"
 
-#define PROBE_VERS  "ReflectorAARProbe 1.3 (09.12.2026)"
+#define PROBE_VERS  "ReflectorAARProbe 1.4 (09.12.2026)"
 const char g_VerTag[] = "$VER: " PROBE_VERS;     /* (not static: kept) */
 
 #define TEMPLATE    "RUNS/K/N,LOAD/K,IDLE/K/N,TO/K,STOP/K/N,RESET/K,PING/K/N,LIB/K,REF/K,RESIDENT/S"
@@ -724,8 +724,16 @@ static BOOL check_picture(Probe *p)
     return FALSE;
 }
 
-/* The picture as TO's PPM, toned as the reference's */
-static void write_ppm(Probe *p)
+/* The return code with a requested picture that could not be written: 20,
+ * unless the pictures differ (5 says more) */
+static LONG pic_rc(LONG rc, LONG pic)
+{
+    return pic == RETURN_OK || rc == RETURN_WARN ? rc : pic;
+}
+
+/* The picture as TO's PPM, toned as the reference's. RETURN_OK when it was
+ * written and closed, RETURN_FAIL otherwise */
+static LONG write_ppm(Probe *p)
 {
     CONST_STRPTR path;
     BPTR fh;
@@ -783,6 +791,7 @@ static void write_ppm(Probe *p)
         Probe_Append(l, path);
     }
     say_line(p);
+    return ok ? RETURN_OK : RETURN_FAIL;
 }
 
 /* ---- the modes ------------------------------------------------------------- */
@@ -825,7 +834,8 @@ static LONG do_runs(Probe *p)
     for (i = 0; i < p->runs; i++)
     {
         render_once(p, &rr);
-        if (rr.state != RZZST_DONE)
+        /* (a Ctrl-C or a timeout whose next poll says DONE ended the run) */
+        if (rr.state != RZZST_DONE || rr.broke || rr.timedOut)
         {
             rc = render_failed(p, &rr);
             failed = TRUE;
@@ -842,7 +852,7 @@ static LONG do_runs(Probe *p)
         {
             rc = RETURN_WARN;
             if (p->args[A_TO] && !p->ppmWritten)
-                write_ppm(p);
+                rc = pic_rc(rc, write_ppm(p));
         }
     }
     done = i;
@@ -853,7 +863,7 @@ static LONG do_runs(Probe *p)
         if (failed)
             say("picture : not written (the last run did not finish, and its picture is gone)\n");
         else
-            write_ppm(p);
+            rc = pic_rc(rc, write_ppm(p));
     }
     if (done == 0)
         return rc;
@@ -928,7 +938,7 @@ static LONG do_stop(Probe *p)
     }
     rr.stopAfterMs = 0;
     render_once(p, &rr);
-    if (rr.state != RZZST_DONE)
+    if (rr.state != RZZST_DONE || rr.broke || rr.timedOut)
         return render_failed(p, &rr);
     same = check_picture(p);
     rc = same ? RETURN_OK : RETURN_WARN;
@@ -939,7 +949,7 @@ static LONG do_stop(Probe *p)
     Probe_Append(l, same ? "matches" : "DIFFERENT");
     say_line(p);
     if (p->args[A_TO])
-        write_ppm(p);
+        rc = pic_rc(rc, write_ppm(p));
     return rc;
 }
 
@@ -1002,7 +1012,7 @@ static LONG do_reset_start(Probe *p)
     do
     {
         render_once(p, &rr);
-        if (rr.state == RZZST_DONE)
+        if (rr.state == RZZST_DONE && !rr.broke && !rr.timedOut)
         {
             n++;
             same = check_picture(p);
@@ -1016,7 +1026,7 @@ static LONG do_reset_start(Probe *p)
             Probe_Append(l, "; again (still waiting for the reset)");
             say_line(p);
         }
-    } while (rr.state == RZZST_DONE);
+    } while (rr.state == RZZST_DONE && !rr.broke && !rr.timedOut);
     /* here only without a reset (a reset never comes back): a Break, a
      * render that failed or timed out -- nothing for VERIFY to check */
     rc = render_failed(p, &rr);
@@ -1102,14 +1112,16 @@ static void card_verdict(Probe *p, LONG rc)
 static LONG do_reset_verify(Probe *p)
 {
     RenderRun rr;
+    ULONG tDone;
     LONG rc;
     BOOL same;
     ProbeLine *l;
 
     rr.stopAfterMs = 0;
     render_once(p, &rr);
-    p->verdict = (BOOL) !rr.broke;      /* (a Ctrl-C is no result) */
-    if (rr.state != RZZST_DONE)
+    tDone = eclock();        /* (before the comparison and the output) */
+    p->verdict = (BOOL) !rr.broke && !rr.timedOut;    /* (a Ctrl-C is no result) */
+    if (rr.state != RZZST_DONE || rr.broke || rr.timedOut)
         return render_failed(p, &rr);
     same = check_picture(p);
     rc = same ? RETURN_OK : RETURN_WARN;
@@ -1128,12 +1140,12 @@ static LONG do_reset_verify(Probe *p)
     say_line(p);
     l = line(p);
     Probe_Append(l, "verify  : from the probe's start to the first whole picture ");
-    Probe_AppendNum(l, ms_since(p, p->t0));
+    Probe_AppendNum(l, Probe_TicksToMs(tDone - p->t0, p->efreq));
     Probe_Append(l, " ms; picture ");
     Probe_Append(l, same ? "matches" : "DIFFERENT");
     say_line(p);
     if (p->args[A_TO])
-        write_ppm(p);
+        rc = pic_rc(rc, write_ppm(p));
     return rc;
 }
 

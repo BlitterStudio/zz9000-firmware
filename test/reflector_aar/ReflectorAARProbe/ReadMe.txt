@@ -119,7 +119,8 @@ Amiga or card cannot run it (no ZZ9000, no AAR runtime, a version
 mismatch, another reflectorzz.library in memory), 20 a failure (the render
 failed, timed out or ran on after a stop, Ctrl-C, bad arguments, missing
 files such as ResetCheck.txt for RESET VERIFY, a ResetCheck.txt that
-cannot be written, read or removed).
+cannot be written, read or removed, a requested picture that could not be
+written).
 
 
 The runs, in order
