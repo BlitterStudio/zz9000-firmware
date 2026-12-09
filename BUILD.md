@@ -559,7 +559,11 @@ Once the firmware and all release bitstreams are committed and the matching
 drivers installer has passed CI, push the approved annotated `v*` tag.
 GitHub Actions builds both firmware configurations, packages every required
 variant, and attaches the ZIPs to a GitHub release. Tags with a suffix, such
-as `v2.3.0-rc1`, publish as prereleases. Stable tags create drafts.
+as `v2.3.0-rc1`, publish as prereleases with generated notes. Stable tags
+create drafts whose notes hold only a compare link to the previous stable
+release: ZZTop 3.2 and older read the latest release through the GitHub API
+and stop with "Release information is too large" when that object reaches
+64 KiB, so keep the stable page to the hand-written notes and that link.
 Keep the stable firmware draft unpublished until the qualified matching
 drivers installer is public. See the [paired release procedure](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md).
 
