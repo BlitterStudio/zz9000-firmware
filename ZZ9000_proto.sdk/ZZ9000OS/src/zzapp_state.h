@@ -61,5 +61,8 @@ static inline uint32_t zzapp_fault_to_aar(uint32_t fault, uint32_t fsr)
 
 /* Per-claim limits the runtime reports. */
 #define ZZAPP_FD_COUNT             16
+/* Open sockets per app (aar_info.max_sockets with AAR_GROUP_NET). Sockets and
+ * files take their ids from one table of ZZAPP_FD_COUNT + ZZAPP_SOCKET_COUNT. */
+#define ZZAPP_SOCKET_COUNT         16
 
 #endif /* ZZAPP_STATE_H */

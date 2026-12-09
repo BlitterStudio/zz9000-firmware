@@ -13,7 +13,7 @@ series whose SDK it was built with, and AmiSSL 6 installs beside AmiSSL 5:
 | `AMISSL_MAJOR` | Pin | AmiSSL | OpenSSL | Library |
 | --- | --- | --- | --- | --- |
 | `5` | `AMISSL_REF.v5` | 5.27 | 3.6 | `amissl_v362.library` |
-| `6` | `AMISSL_REF.v6` | 6.1 | 4.1 | `amissl_v41x.library` |
+| `6` | `AMISSL_REF.v6` | 6.2 | 4.1 | `amissl_v41x.library` |
 
 The same patch and provider sources build both series.
 
@@ -94,7 +94,7 @@ The script accepts these environment variables:
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ZZ9000_SDK` | SDK root, resolved as `../..` from this directory | SDK tree containing `amiga/`, `host/`, `include/`, and `tools/`. |
-| `AMISSL_MAJOR` | `6` | AmiSSL series: `5` (5.27, `amissl_v362.library`) or `6` (6.1, `amissl_v41x.library`). Selects the pin file and the clone directory. |
+| `AMISSL_MAJOR` | `6` | AmiSSL series: `5` (5.27, `amissl_v362.library`) or `6` (6.2, `amissl_v41x.library`). Selects the pin file and the clone directory. |
 | `AMISSL_DIR` | unset | Existing AmiSSL checkout, used as-is. When unset, the script clones AmiSSL into `work/amissl-v<AMISSL_MAJOR>` and checks out the series pin. |
 | `AMISSL_REPO` | `https://github.com/jens-maus/amissl.git` | Repository used when cloning AmiSSL. |
 | `OS` | `os3-68020` | AmiSSL target: `os3-68020` or `os3-68060`. |
@@ -139,7 +139,9 @@ A recorded hardware comparison found that the `os3-68020` build runs on a
 `build-cryptoprofile.sh` builds `zz9k-cryptoprofile`, an AmiSSL client that
 times the installed library's default context against a software-only context.
 It expects the `amigadev/crosstools:m68k-amigaos` image and writes the
-executable to `work/out/`. Use it after installation when a per-operation
+executable to `work/out/`. It opens `AMISSL_CURRENT_VERSION` of the AmiSSL SDK
+in that image, so it times the library of that series: `amissl_v41x.library`
+with the current image, which ships the AmiSSL 6 SDK. Use it after installation when a per-operation
 comparison is needed.
 
 ## Offload coverage and limits
@@ -158,11 +160,13 @@ provider remains loaded and AmiSSL uses its default provider.
 | AES-128-GCM, AES-256-GCM | Record crypto when `ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM` is present. | Records below the configured threshold, and failed offloads, use the default provider. |
 | ChaCha20-Poly1305 | Record crypto whenever the crypto service is available. | Records below the configured threshold, and failed offloads, use the default provider. |
 
-On Zorro II, the provider first allocates a persistent 32-byte
-`ZZ9K_ALLOC_HOST_WINDOW` probe. It does not advertise hardware algorithms when
-that allocation fails. Later scratch buffers use exact 16-byte-aligned growth
-and share the CPU-visible host-window heap with other SDK clients. Allocation
-contention can therefore trigger the per-operation outcomes in the table.
+On Zorro II, the provider first allocates a persistent 192-byte
+`ZZ9K_ALLOC_HOST_WINDOW` buffer, large enough for every key exchange and
+ECDSA P-256 verification. It does not advertise hardware algorithms when
+that allocation fails. AEAD records and RSA verification allocate a buffer of
+their own from the CPU-visible host-window heap, which other SDK clients
+share, and free it before they return. Allocation contention can therefore
+trigger the per-operation outcomes in the table.
 
 The record-crypto threshold defaults to 2048 bytes. Set
 `ENV:ZZ9K_AEAD_OFFLOAD_MIN` to a non-negative byte value to change it. The

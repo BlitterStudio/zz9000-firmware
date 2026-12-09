@@ -17,7 +17,7 @@ sources, and host tests.
 - Full-rate native capture and centered 1080p output profiles, with matching-tool calibration and live geometry support.
 - Picasso96 video overlay support and custom progressive modelines.
 - ZZ9000AX boot-time audio scenes, mixer baseline settings, stereo separation, and clean-level ceilings.
-- ZZ9000AX voice engine: a card-side mixer for up to 32 sample voices at 48 kHz, with optional volume ramps, a soft limiter, cubic interpolation, and low-latency sessions. Programs reach it through the Voice API of `zz9k.library`, and the AHI hardware-mixing modes of the matching `zz9000ax.audio` driver use it. It is advertised on Zorro III only. See the [voice engine guide](sdk/docs/zz9k-voice.md).
+- ZZ9000AX voice engine: a card-side mixer for up to 32 sample voices at 48 kHz, with optional volume ramps, a soft limiter, cubic interpolation, and low-latency sessions. Programs reach it through the Voice API of `zz9k.library`, and the AHI hardware-mixing modes of the matching `zz9000ax.audio` driver use it. It is advertised on Zorro II and Zorro III. See the [voice engine guide](sdk/docs/zz9k-voice.md).
 - USB proxy protocol v2 with control, bulk, persistent-interrupt, and selected ISO transport paths.
 - Firmware-file updates from AmigaOS through the matching driver tools.
 - SDK media, image, archive, audio, and AmiSSL-provider components.
@@ -52,6 +52,9 @@ image with a bitstream that has four-bit stencil for
 [AAR apps using the matching MiniGL module](docs/minigl-module.md#app-stencil).
 The Zorro II and A500 variants have neither RasterIX nor stencil.
 
+The firmware and driver packages do not include MiniGL. See the [MiniGL
+distribution notes](docs/minigl-module.md#build-and-distribution).
+
 ## Configure the card
 
 `ZZ9000.CFG` is optional. The firmware reads it from the microSD root beside
@@ -63,9 +66,9 @@ options, audio scenes, USB behavior, and Amiga MMU/cache settings.
 RAM. Its decision is fail-closed: a missing, malformed, unreadable, or `off`
 configuration does not advertise Fast RAM.
 
-Firmware 2.9.0 moves the Fast-RAM landing window and guards it in the FPGA.
-Install its matching bitstream and drivers as one update; do not pair the
-2.9.0 firmware with an older image.
+Since firmware 2.9.0 the Fast-RAM landing window sits at a new address and
+the FPGA guards it. Install the firmware and the matching drivers as one
+update; do not pair firmware 2.9.0 or later with an older bitstream.
 
 The [documentation index](docs/README.md) lists every document by task:
 setting up the card, writing Amiga programs that use card services, writing
@@ -123,6 +126,13 @@ fork belong in this repository. Original upstream:
 Original firmware sources are credited to MNT Research GmbH and contributors.
 Scanlines V1/V2 are by Xanxi and were adapted for this fork by Dimitris
 Panokostas. Per-file copyright notices remain in the source tree.
+
+The [RasterIX 3D core](https://github.com/ToNi3141/RasterIX) is by ToNi3141.
+The external-framebuffer integration follows the design of Xanxi's RasterIX
+port in [XACP-ZZ9000](https://github.com/Xanxi-Amiga/XACP-ZZ9000). This fork
+adapts Xanxi's `XACPCommandReadCredit.v` for all RasterIX read ports and
+follows `librixgpu` for command packet and texture ordering. See the
+[RasterIX patch notes](rtl/rasterix/PATCHES.md) for the RTL changes.
 
 SPDX-License-Identifier: `GPL-3.0-or-later`. See [LICENSE](LICENSE). The SDK
 client headers, fd files, examples, and the ARM app library are MIT, and the

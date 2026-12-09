@@ -157,7 +157,7 @@ ZZ9000_BUILD_DATE ?= unknown
 #
 # Control-path objects (configuration, loaders, firmware update, app and
 # module bookkeeping, diagnostics, boot): Thumb-2 at -Os.
-SIZE_OBJS = adc.o bootrom.o fw_update.o gamma.o host_reboot.o newlib_compat.o platform.o \
+SIZE_OBJS = adc.o bootrom.o build_id.o fw_update.o gamma.o host_reboot.o newlib_compat.o platform.o \
 	sd_activity_led.o sd_boot.o sd_boot_deadline.o sdk_aperture_layout.o \
 	sdk_decode_reclaim.o sdk_media_session.o sdk_video_mpeg2_glue.o \
 	sdk_video_webm_module.o usb.o usb/ulpi-viewport.o usb/usb_hub.o \
@@ -252,6 +252,7 @@ C_SRCS = \
 	$(SRC_DIR)/zzapp_as.c \
 	$(SRC_DIR)/zzapp_rec.c \
 	$(SRC_DIR)/zzapp_xport.c \
+	$(SRC_DIR)/zzapp_debug.c \
 	$(SRC_DIR)/zzapp_kernel.c \
 	$(SRC_DIR)/cpu_tls.c \
 	$(SRC_DIR)/sdk_palette.c \
@@ -276,6 +277,7 @@ C_SRCS = \
 	$(SRC_DIR)/zz_config.c \
 	$(SRC_DIR)/fw_update.c \
 	$(SRC_DIR)/host_reboot.c \
+	$(SRC_DIR)/build_id.c \
 	$(SRC_DIR)/zzm_manifest.c \
 	$(SRC_DIR)/zzm_runtime.c \
 	$(SRC_DIR)/zzm_loader.c \

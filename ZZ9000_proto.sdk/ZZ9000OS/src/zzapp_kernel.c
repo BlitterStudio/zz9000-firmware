@@ -32,6 +32,7 @@ uint64_t __attribute__((weak)) zzapp_kernel_now_us(void)
 #endif
 
 static volatile int current_thread = -1;
+zzapp_arm_frame_t *volatile zzapp_kernel_debug_svc_frame;
 volatile uintptr_t zzapp_kernel_svc_stack_top;
 
 /* The record area as the scheduler was given it. Kept apart from the kernel
@@ -600,13 +601,17 @@ void __attribute__((weak)) zzapp_kernel_switch_kernel_address_space(void)
 }
 
 
+static int thread_runnable(const zzapp_thread_t *thread)
+{
+	return thread->state == ZZAPP_THREAD_RUNNABLE && !thread->debug_paused;
+}
+
 static int app_runnable(const zzapp_kernel_t *kernel)
 {
 	uint32_t i;
 
 	for (i = 0U; i < kernel->run_count; i++)
-		if (kernel_thread(kernel, kernel->run[i])->state ==
-		    ZZAPP_THREAD_RUNNABLE)
+		if (thread_runnable(kernel_thread(kernel, kernel->run[i])))
 			return 1;
 	return 0;
 }
@@ -782,7 +787,7 @@ static int runnable_vruntime_min(const zzapp_kernel_t *kernel, uint64_t *min)
 		const zzapp_thread_t *thread = kernel_thread(kernel,
 							     kernel->run[i]);
 
-		if (thread->state == ZZAPP_THREAD_RUNNABLE &&
+		if (thread_runnable(thread) &&
 		    (!found || thread->vruntime < *min)) {
 			*min = thread->vruntime;
 			found = 1;
@@ -918,13 +923,23 @@ static void acct_woken(const zzapp_kernel_t *kernel, zzapp_thread_t *thread,
 
 	acct_now(kernel, &now, &sys, &app);
 	acct_close(a, now, sys, app);
-	/* A wake before the app hands off the core ends its park without a
-	 * wait behind itself. Inside a switch the pick decides who runs. */
-	if (!kernel->acct_at_boundary && current_thread == (int)pid)
-		acct_run(a, now);
-	else
-		acct_wait(a, sys, app);
+	/* A wake before handoff needs no wait behind itself. A debugger hold
+	 * also ends the real wait, but leaves the app unschedulable. */
+	if (!thread->debug_paused) {
+		if (!kernel->acct_at_boundary && current_thread == (int)pid)
+			acct_run(a, now);
+		else
+			acct_wait(a, sys, app);
+	}
 	a->wakes++;
+}
+
+static void acct_debug_ready(const zzapp_kernel_t *kernel, zzapp_thread_t *thread)
+{
+	uint64_t now, sys, app;
+
+	acct_now(kernel, &now, &sys, &app);
+	acct_wait(&thread->acct, sys, app);
 }
 
 /* Stop at the live boundary, but do not sample again on repeated teardown. */
@@ -940,6 +955,7 @@ static void acct_stop(const zzapp_kernel_t *kernel, zzapp_thread_t *thread)
 #define ACCT_START(k, t) acct_start((k), (t))
 #define ACCT_BLOCK(k, t, kind) acct_block((k), (t), (kind))
 #define ACCT_WOKEN(k, t, pid) acct_woken((k), (t), (pid))
+#define ACCT_DEBUG_READY(k, t) acct_debug_ready((k), (t))
 #define ACCT_STOP(k, t) acct_stop((k), (t))
 #define ACCT_BOUNDARY_BEGIN(k, now, app) acct_boundary_begin((k), (now), (app))
 #define ACCT_BOUNDARY_END(k) ((k)->acct_at_boundary = 0U)
@@ -949,6 +965,7 @@ static void acct_stop(const zzapp_kernel_t *kernel, zzapp_thread_t *thread)
 #define ACCT_START(k, t) ((void)0)
 #define ACCT_BLOCK(k, t, kind) ((void)0)
 #define ACCT_WOKEN(k, t, pid) ((void)0)
+#define ACCT_DEBUG_READY(k, t) ((void)0)
 #define ACCT_STOP(k, t) ((void)0)
 #define ACCT_BOUNDARY_BEGIN(k, now, app) ((void)0)
 #define ACCT_BOUNDARY_END(k) ((void)0)
@@ -1147,6 +1164,9 @@ void zzapp_kernel_set_current_thread(int pid)
 			 offsetof(zzapp_rec_t, svc)) :
 		(void *)idle_counter_block;
 #endif
+	zzapp_kernel_debug_svc_frame = app ?
+		(void *)(pub_threads + (size_t)pid * pub_stride +
+			 offsetof(zzapp_rec_t, thread.context.debug_svc)) : NULL;
 	if (!app)
 		zzapp_kernel_svc_stack_top = 0U;
 }
@@ -1185,6 +1205,22 @@ static void kernel_wake_event(void)
 #endif
 }
 
+static void clamp_wake_vruntime(zzapp_kernel_t *kernel, zzapp_thread_t *thread)
+{
+	uint64_t min;
+	uint64_t credit = ZZAPP_KERNEL_WAKE_CREDIT;
+
+	if (runnable_vruntime_min(kernel, &min) && min > kernel->vfloor)
+		kernel->vfloor = min;
+	if (thread->vruntime + credit < kernel->vfloor) {
+#if ZZAPP_PERF_COUNTERS
+		thread->acct.clamps++;
+		thread->acct.clamp_vr += kernel->vfloor - credit - thread->vruntime;
+#endif
+		thread->vruntime = kernel->vfloor - credit;
+	}
+}
+
 int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
 		zzapp_wake_reason_t reason)
 {
@@ -1199,21 +1235,7 @@ int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
 	/* A thread that was parked comes back no further behind than
 	 * ZZAPP_KERNEL_WAKE_CREDIT below the floor, so it cannot bank the time
 	 * it was away and then take the core from the others. */
-	{
-		uint64_t min;
-		uint64_t credit = ZZAPP_KERNEL_WAKE_CREDIT;
-
-		if (runnable_vruntime_min(kernel, &min) && min > kernel->vfloor)
-			kernel->vfloor = min;
-		if (thread->vruntime + credit < kernel->vfloor) {
-#if ZZAPP_PERF_COUNTERS
-			thread->acct.clamps++;
-			thread->acct.clamp_vr += kernel->vfloor - credit -
-						 thread->vruntime;
-#endif
-			thread->vruntime = kernel->vfloor - credit;
-		}
-	}
+	clamp_wake_vruntime(kernel, thread);
 	thread->state = ZZAPP_THREAD_RUNNABLE;
 	ACCT_WOKEN(kernel, thread, pid);
 	thread->wake_reason = reason;
@@ -1232,6 +1254,44 @@ int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
 	kernel->wake_log_count++;
 	kernel_wake_event();
 	return 0;
+}
+
+int zzapp_kernel_debug_hold(zzapp_kernel_t *kernel, uint32_t pid)
+{
+	zzapp_thread_t *thread = kernel_thread(kernel, pid);
+
+	if (!thread || thread->state == ZZAPP_THREAD_STOPPED ||
+	    kernel->api_lock_owner == (int)pid || kernel->api_handoff == pid)
+		return 0;
+	thread->debug_halt = 0U;
+	thread->debug_paused = 1U;
+	if (thread->state == ZZAPP_THREAD_RUNNABLE)
+		ACCT_STOP(kernel, thread);
+	if (kernel->active == pid)
+		kernel->active = ZZAPP_PID_NONE;
+	return 1;
+}
+
+void zzapp_kernel_debug_resume(zzapp_kernel_t *kernel, uint32_t pid)
+{
+	zzapp_thread_t *thread = kernel_thread(kernel, pid);
+
+	if (!thread)
+		return;
+	thread->debug_halt = 0U;
+	if (!thread->debug_paused)
+		return;
+	/* A debugger stop must not build scheduling credit. */
+	if (thread->state == ZZAPP_THREAD_RUNNABLE) {
+		clamp_wake_vruntime(kernel, thread);
+		ACCT_DEBUG_READY(kernel, thread);
+	}
+	thread->debug_paused = 0U;
+	if (kernel->api_lock_owner == -1 && kernel->api_handoff == ZZAPP_PID_NONE &&
+	    kernel_words(kernel, pid)->api_waiting)
+		handoff_api_lock(kernel);
+	if (thread_runnable(thread))
+		kernel_wake_event();
 }
 
 int zzapp_kernel_sleep(zzapp_kernel_t *kernel, uint32_t pid,
@@ -1324,7 +1384,7 @@ void zzapp_kernel_yield(zzapp_kernel_t *kernel)
 		uint32_t pid = kernel->run[i];
 		const zzapp_thread_t *peer = kernel_thread(kernel, pid);
 
-		if (pid != (uint32_t)current && peer->state == ZZAPP_THREAD_RUNNABLE &&
+		if (pid != (uint32_t)current && thread_runnable(peer) &&
 		    yield_peer_entitled(kernel, yielder, peer)) {
 			/* A yield not yet spent by a pick gives way to this one.
 			 * The flag and its owner are published together: an IRQ
@@ -1469,7 +1529,7 @@ static int active_is_lagged(const zzapp_kernel_t *kernel,
 		const zzapp_thread_t *thread = kernel_thread(kernel, kernel->run[i]);
 		uint64_t gap;
 
-		if (thread == active || thread->state != ZZAPP_THREAD_RUNNABLE ||
+		if (thread == active || !thread_runnable(thread) ||
 		    thread->yield_pending || thread->vruntime >= active->vruntime)
 			continue;
 		gap = active->vruntime - thread->vruntime;
@@ -1483,7 +1543,7 @@ static int active_is_lagged(const zzapp_kernel_t *kernel,
 	for (i = 0U; i < kernel->run_count; i++) {
 		zzapp_thread_t *thread = thread_at(kernel, kernel->run[i]);
 
-		if (thread != active && thread->state == ZZAPP_THREAD_RUNNABLE &&
+		if (thread != active && thread_runnable(thread) &&
 		    !thread->yield_pending && thread->vruntime < active->vruntime)
 			thread->acct.hold_skips++;
 	}
@@ -1511,7 +1571,7 @@ static int choose_app(zzapp_kernel_t *kernel)
 	int lagged = 0;
 
 	if (kernel->active < kernel->capacity &&
-	    kernel_thread(kernel, kernel->active)->state == ZZAPP_THREAD_RUNNABLE &&
+	    thread_runnable(kernel_thread(kernel, kernel->active)) &&
 	    kernel_thread(kernel, kernel->active)->quantum_left != 0U &&
 	    !kernel_thread(kernel, kernel->active)->yield_pending) {
 		if (!active_is_lagged(kernel, kernel_thread(kernel, kernel->active))) {
@@ -1527,7 +1587,7 @@ static int choose_app(zzapp_kernel_t *kernel)
 		uint32_t pid = kernel->run[(start + i) % count];
 		const zzapp_thread_t *thread = kernel_thread(kernel, pid);
 
-		if (thread->state != ZZAPP_THREAD_RUNNABLE)
+		if (!thread_runnable(thread))
 			continue;
 		if (!have_floor || thread->vruntime < lowest) {
 			lowest = thread->vruntime;
@@ -1618,8 +1678,7 @@ int zzapp_kernel_schedule(zzapp_kernel_t *kernel, uint32_t elapsed_ms)
 	    kernel->api_handoff != ZZAPP_PID_NONE &&
 	    !kernel->api_handoff_service_deferred) {
 		pick = (int)kernel->api_handoff;
-		if (kernel_thread(kernel, kernel->api_handoff)->state ==
-		    ZZAPP_THREAD_RUNNABLE) {
+		if (thread_runnable(kernel_thread(kernel, kernel->api_handoff))) {
 			PICK_REASON(kernel, ZZAPP_PICK_HANDOFF);
 			goto charge_app;
 		}
@@ -1630,7 +1689,8 @@ int zzapp_kernel_schedule(zzapp_kernel_t *kernel, uint32_t elapsed_ms)
 		uint32_t i;
 
 		for (i = 0U; i < kernel->run_count; i++) {
-			if (!kernel_words(kernel, kernel->run[i])->api_waiting)
+			if (kernel_thread(kernel, kernel->run[i])->debug_paused ||
+			    !kernel_words(kernel, kernel->run[i])->api_waiting)
 				continue;
 			if (!runnable || kernel->service_in_window + elapsed_ms <=
 			    ZZAPP_KERNEL_SERVICE_LIMIT_MS) {
@@ -1645,8 +1705,7 @@ int zzapp_kernel_schedule(zzapp_kernel_t *kernel, uint32_t elapsed_ms)
 		}
 	} else if (kernel->api_lock_owner >= 0 &&
 		   (uint32_t)kernel->api_lock_owner < kernel->capacity &&
-		   kernel_thread(kernel, (uint32_t)kernel->api_lock_owner)->state ==
-		   ZZAPP_THREAD_RUNNABLE) {
+		   thread_runnable(kernel_thread(kernel, (uint32_t)kernel->api_lock_owner))) {
 		pick = kernel->api_lock_owner;
 		PICK_REASON(kernel, ZZAPP_PICK_OWNER);
 		goto charge_app;
@@ -1667,8 +1726,7 @@ int zzapp_kernel_schedule(zzapp_kernel_t *kernel, uint32_t elapsed_ms)
 	if (kernel->api_lock_owner == -1 &&
 	    kernel->api_handoff != ZZAPP_PID_NONE) {
 		pick = (int)kernel->api_handoff;
-		if (kernel_thread(kernel, kernel->api_handoff)->state ==
-		    ZZAPP_THREAD_RUNNABLE) {
+		if (thread_runnable(kernel_thread(kernel, kernel->api_handoff))) {
 			PICK_REASON(kernel, ZZAPP_PICK_HANDOFF);
 			goto charge_app;
 		}
@@ -1753,7 +1811,7 @@ static void acct_switch(zzapp_kernel_t *kernel, int cur, int app, int pick)
 
 		if (thread->acct.state == ACCT_RUN) {
 			acct_close(&thread->acct, now, sys, apps);
-			if (thread->state == ZZAPP_THREAD_RUNNABLE) {
+			if (thread_runnable(thread)) {
 				if (pick < 0 && kernel->pick_reason == ZZAPP_PICK_SYSTEM)
 					thread->acct.preempt[ZZAPP_PREEMPT_SYSTEM]++;
 				acct_wait(&thread->acct, sys, apps);
@@ -1768,7 +1826,7 @@ static void acct_switch(zzapp_kernel_t *kernel, int cur, int app, int pick)
 		    kernel->acct_last != (uint32_t)pick) {
 			zzapp_thread_t *last = thread_at(kernel, kernel->acct_last);
 
-			if (last->state == ZZAPP_THREAD_RUNNABLE &&
+			if (thread_runnable(last) &&
 			    last->acct.state == ACCT_WAIT) {
 				uint32_t kind;
 
@@ -1863,6 +1921,9 @@ zzapp_arm_frame_t *zzapp_kernel_switch_frame(zzapp_kernel_t *kernel,
 	if (app) {
 		context_save(&thread_at(kernel, (uint32_t)cur)->context, frame,
 			     return_adjust);
+		if (thread_at(kernel, (uint32_t)cur)->debug_halt &&
+		    (frame->spsr & 0x1fU) == ZZAPP_KERNEL_APP_CPSR)
+			(void)zzapp_kernel_debug_hold(kernel, (uint32_t)cur);
 		pick = zzapp_kernel_dispatch(kernel, source, 0U);
 	} else {
 		context_save(&kernel->system_context, frame, return_adjust);
@@ -1933,7 +1994,7 @@ static void handoff_api_lock(zzapp_kernel_t *kernel)
 		uint32_t pid = kernel->run[i];
 		zzapp_rec_kernel_t *words = kernel_words(kernel, pid);
 
-		if (!words->api_waiting ||
+		if (!words->api_waiting || kernel_thread(kernel, pid)->debug_paused ||
 		    kernel_thread(kernel, pid)->state == ZZAPP_THREAD_STOPPED)
 			continue;
 		if (next == ZZAPP_PID_NONE ||
@@ -2430,6 +2491,8 @@ void zzapp_kernel_stop_app(zzapp_kernel_t *kernel, uint32_t pid)
 	memset(&words->resources, 0, sizeof(words->resources));
 	thread->wake_reason = ZZAPP_WAKE_CANCELLED;
 	thread->state = ZZAPP_THREAD_STOPPED;
+	thread->debug_halt = 0U;
+	thread->debug_paused = 0U;
 	thread->quantum_left = 0U;
 	run_remove(kernel, pid);
 	if (kernel->active == pid)

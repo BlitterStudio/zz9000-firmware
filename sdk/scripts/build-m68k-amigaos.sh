@@ -5,7 +5,7 @@ set -e
 
 # GCC 16. The tag follows release candidates, so the digest pins the
 # compiler; card runs of it happen before releases.
-IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:013e62a9bfa908a77c59211e88fbf543773d18515fa7f67e221a37faeeae99e9}"
+IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:b31f5f4857f67d35466289c51447b0a9fcdb9448e46c71954e53eccecfb56ca8}"
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 # aar.library is built here from the aar checkout pinned in sdk/AAR_REF: the
@@ -16,13 +16,13 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 # zzapp_proto.h of the firmware tree. aar-run and libaarserve.a are built from
 # the same checkout (client/run, client/serve, MIT) and do not link the
 # platform layer. The pinned aar checkout comes from
-# scripts/fetch-aar.sh (or AAR_DIR=<your checkout>); the wire header is staged
-# under build/.
+# scripts/fetch-aar.sh (or AAR_DIR=<your checkout>); the private firmware
+# headers are staged under build/.
 AAR_DIR="${AAR_DIR:-$REPO_ROOT/aar}"
 if [ ! -f "$AAR_DIR/include/aar/transport.h" ]; then
   sh "$REPO_ROOT/scripts/fetch-aar.sh" "$AAR_DIR"
 fi
-for f in aar_core.c aar_shell.c aar_probe.c aar_plat.h; do
+for f in aar_core.c aar_shell.c aar_probe.c aar_plat.h aar_diag_zz9000.h; do
   if [ ! -f "$AAR_DIR/client/src/$f" ]; then
     echo "build-m68k-amigaos: $AAR_DIR/client/src/$f is missing; sdk/AAR_REF must name an aar commit with the client library" >&2
     exit 1
@@ -42,8 +42,10 @@ for f in run/aar_run.c run/aar_run_zz9000.c run/aar-run.info run/README.md \
   fi
 done
 mkdir -p "$REPO_ROOT/build/stage"
-cp "$REPO_ROOT/../ZZ9000_proto.sdk/ZZ9000OS/src/zzapp_proto.h" \
-  "$REPO_ROOT/build/stage/zzapp_proto.h"
+FW_SRC="$REPO_ROOT/../ZZ9000_proto.sdk/ZZ9000OS/src"
+for f in zzapp_proto.h zz_regs.h zz_custom_mode.h; do
+  cp "$FW_SRC/$f" "$REPO_ROOT/build/stage/"
+done
 
 # Run as root inside the container: the toolchain NDK headers under
 # /opt/m68k-amigaos are not world-readable, so a non-root --user cannot

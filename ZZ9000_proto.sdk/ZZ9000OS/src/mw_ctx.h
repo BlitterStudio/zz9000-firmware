@@ -115,6 +115,13 @@ struct mw_ctx {
     uint32_t present_submit_frame[3];
     uint8_t  *depth_buffer;
     mw_stencil_state *stencil;
+    /* Wire stencil (8 bits per pixel) and accumulation buffer (RGBA f32 per
+     * pixel), rows top-down like the colour buffers.  Allocated zeroed on
+     * first use, freed with the context or a resize. */
+    uint8_t  *cpu_stencil;
+    float    *accum;
+    uint32_t cpu_stencil_address;
+    uint32_t accum_address;
     uint8_t  *texture_pool;
     uint32_t texture_pool_bytes;
 

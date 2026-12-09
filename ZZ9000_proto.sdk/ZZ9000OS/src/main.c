@@ -54,6 +54,7 @@ void Xil_AssertNonVoid() {}
 #include "sd_boot.h"
 #include "fw_update.h"
 #include "host_reboot.h"
+#include "build_id.h"
 #include "zzm_loader.h"
 #ifdef ZZM_LOAD_BENCH
 #include "zzm_load_bench.h"
@@ -78,10 +79,12 @@ void Xil_AssertNonVoid() {}
 #include "zz_video_modes.h"
 #include "zz_config.h"
 #include "usb_proxy.h"
+#include "zorro_reset_watch.h"
 #include "sdk_mailbox.h"
 #include "sdk_aperture_layout.h"
 #include "sdk_palette.h"
 #include "surface_allocator.h"
+#include "aar_window_copy.h"
 #include "mmu_page.h"
 #include "minigl_ring_window.h"
 #include "zzapp_as.h"
@@ -118,13 +121,13 @@ extern uint32_t MMUTable;
  * Startup operation 16 enters the shared acknowledged RTL control engine;
  * live calibration also requires the bitstream's exact capability. Other
  * SDK additions use service flags and status pages that self-gate. */
-#define REVISION_MAJOR 2
-#define REVISION_MINOR 9
+#define REVISION_MAJOR 3
+#define REVISION_MINOR 0
 /* Third release-tag component. REG_ZZ_FW_VERSION reads major.minor at
  * 0xC0 and this at 0xC2 (ZZ_FW_CAP_FW_VERSION_PATCH); ZZTop compares the
  * three against the latest GitHub release, and util/check_release_version.sh
  * makes tag builds fail when they disagree with the tag. */
-#define REVISION_PATCH 1
+#define REVISION_PATCH 0
 
 #ifndef ZZ9000_SKIP_INITIAL_MEDIA_INIT
 #define ZZ9000_SKIP_INITIAL_MEDIA_INIT 0
@@ -675,6 +678,11 @@ static void init_storage_services() {
 		fw_update_cleanup_backups();
 		sd_boot_init();
 	}
+}
+
+static uint8_t *aar_window_copy_card_ptr(uint32_t address)
+{
+	return (uint8_t *)(uintptr_t)address;
 }
 
 typedef char z2_gfxdata_must_fit_template_scratch[
@@ -1532,6 +1540,8 @@ int main() {
 	uint16_t blitter_user1 = 0;
 	uint16_t blitter_user2 = 0;
 	int16_t blitter_user3 = 0;	// line Bresenham work-variable seed
+	struct aar_window_copy_args aar_copy = {0};
+	uint32_t aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 	// REG_ZZ_VCAP_GEOMETRY_WIDTH, consumed by the next COMMIT
 	struct vcap_geometry_reg vcap_geometry_reg = { 0, 0 };
 
@@ -1547,7 +1557,8 @@ int main() {
 
 	// zorro state
 	u32 zstate_raw = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
-	int amiga_reset_seen = ((zstate_raw & 0xff) == 0);
+	struct zorro_reset_watch reset_watch;
+	zorro_reset_watch_init(&reset_watch, zstate_raw);
 	int need_req_ack = 0;
 	int videocap_backing_arm_pending = 1;
 
@@ -2557,6 +2568,50 @@ int main() {
 					audio_set_interrupt_mask(mask);
 					break;
 				}
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_HI:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_LO:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_HI:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_LO:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH:
+					if (z3)
+						aar_copy.src_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_PITCH:
+					if (z3)
+						aar_copy.dst_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES:
+					if (z3)
+						aar_copy.row_bytes = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROWS:
+					if (z3) {
+						aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+						if (aar_window_copy_rows(&aar_copy, (uint16_t)zdata,
+									 aar_window_copy_card_ptr)) {
+							/* Complete the DDR stores before the
+							 * Zorro write ACK lets the host proceed. */
+							__asm__ volatile("dsb st" ::: "memory");
+							aar_copy_status = ZZ_AAR_WINDOW_COPY_OK;
+						}
+					}
+					break;
 				case REG_ZZ_SDK_DOORBELL:
 					sdk_mailbox_register_events |= SDK_MAILBOX_EVENT_DOORBELL;
 					sdk_diag_doorbell_count++;
@@ -2819,6 +2874,10 @@ int main() {
 					case REG_ZZ_SDK_DIAG_ZADDR:
 						data = sdk_diag_last_reg_write_raw_addr;
 						break;
+					case REG_ZZ_AAR_WINDOW_COPY_STATUS:
+						if (z3)
+							data = ZZ_AAR_WINDOW_COPY_MAGIC | aar_copy_status;
+						break;
 					case REG_ZZ_USB_STATUS:
 						data = usb_status << 16;
 						break;
@@ -2893,6 +2952,14 @@ int main() {
 					           ZZ_CONFIG_KEY_SCANOUT_FORMAT) {
 						/* runtime bitstream capability, not file content */
 						value = video_scanout_format_query(&present);
+					} else if (config_query_key >=
+					           ZZ_CONFIG_KEY_BUILD_ID_HI &&
+					           config_query_key <=
+					           ZZ_CONFIG_KEY_BUILD_DIRTY) {
+						/* which build this image is, not file content */
+						value = build_id_query(config_query_key,
+							ZZ9000_BUILD_GIT, ZZ9000_BUILD_DIRTY,
+							&present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);
@@ -3210,19 +3277,24 @@ int main() {
 			}
 
 			minigl_reset_poll();
-			if ((zstate & 0xff) == 0) {
-				if (!amiga_reset_seen) {
+			{
+				enum zorro_reset_event reset_event =
+					zorro_reset_watch_step(&reset_watch, zstate);
+
+				if (reset_event != ZORRO_RESET_NONE) {
+					if (reset_event == ZORRO_RESET_INFERRED)
+						printf("[reset] pulse not sampled; card is unconfigured again\r\n");
 					minigl_begin_amiga_reset();
-					amiga_reset_seen = 1;
+					aar_copy = (struct aar_window_copy_args){0};
+					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 					videocap_backing_arm_pending = 1;
 				}
-			} else {
-				if (videocap_backing_arm_pending) {
-					if (!video_videocap_backing_arm())
-						printf("[video] videocap backing unavailable after reset\n");
-					videocap_backing_arm_pending = 0;
-				}
-				amiga_reset_seen = 0;
+			}
+			if ((zstate & 0xff) != ZORRO_STATE_RESET &&
+			    videocap_backing_arm_pending) {
+				if (!video_videocap_backing_arm())
+					printf("[video] videocap backing unavailable after reset\n");
+				videocap_backing_arm_pending = 0;
 			}
 
 			if (audio_request_init) {

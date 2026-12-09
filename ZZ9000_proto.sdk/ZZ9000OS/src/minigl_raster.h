@@ -26,6 +26,9 @@ typedef struct MiniGLRasterBuffers {
     uint16_t height;
     uint8_t mailbox_color;
     uint32_t stencil_address, stencil_bytes;
+    /* The wire context's 8-bit stencil buffer, width x height bytes with rows
+     * top-down; NULL until the context needs one.  Only the CPU reads it. */
+    uint8_t *stencil8;
 } MiniGLRasterBuffers;
 typedef int (*MiniGLRasterFailStopTargetFn)(void *context,
                                             MiniGLRasterBuffers *replacement);
@@ -157,6 +160,24 @@ typedef struct MiniGLRasterPixels {
  * format and ownership. Returns zero for unsupported state or engine failure. */
 int minigl_raster_draw_pixels(const MiniGLRasterPixels *pixels);
 
+/* MW_DRAW_IMAGE: an image at window position (x, y) of its lower-left corner
+ * with pixel zoom, through scissor, alpha test, stencil, depth test, blending
+ * or logic op and the write masks.  `data` holds big-endian rows, bottom row
+ * first, in the layout of the wire record. */
+typedef struct MiniGLRasterImage {
+    uint32_t kind; /* MW_DRAW_IMAGE_RGBA8, _BITMAP or _DEPTH */
+    float x, y, z, zoom_x, zoom_y;
+    uint32_t width, height;
+    uint32_t color; /* packed RGBA of bitmap and depth fragments */
+    const uint8_t *data;
+} MiniGLRasterImage;
+void minigl_raster_draw_image(const MiniGLRasterImage *image);
+/* GL_RETURN: `value` times the RGBA float accumulation buffer (width x height,
+ * rows top-down), clamped to [0, 1], into the bound colour target through
+ * the colour mask, within target rows y0..y1-1 and columns x0..x1-1. */
+void minigl_raster_accum_return(const float *accum, float value, uint32_t x0, uint32_t y0,
+                                uint32_t x1, uint32_t y1);
+
 void minigl_raster_clear(uint32_t mask, uint32_t color_rgba, uint32_t depth_value);
 void minigl_raster_set_state(const ZZ9KMiniGLPacketSetState *state);
 void minigl_raster_load_matrix(uint16_t mode, const float *m);
@@ -185,8 +206,7 @@ uint32_t minigl_raster_draws_software(void);
 uint32_t minigl_raster_first_fallback_reason(void);
 void minigl_raster_reset_frame_counters(void);
 int minigl_raster_hardware_available(void);
-/* Native app stencil attachment requirements; depth is a bind-time choice. */
-int minigl_raster_stencil_geometry_valid(uint32_t width, uint32_t height);
+/* Native app stencil attachment requirement; depth is a bind-time choice. */
 int minigl_raster_stencil_supported(void);
 int minigl_raster_take_required_hardware_error(void);
 /* Snapshot the RasterIX CSR state without changing command ownership. */
@@ -201,6 +221,8 @@ int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, 
 /* GL 1.3 texturing.  `face` is MINIGL_RASTER_FACE_2D for a 2D texture or 0..5
  * for a cube-map face (+X -X +Y -Y +Z -Z); `klass` is ZZ9K_MGL_TEXCLASS_*. */
 #define MINIGL_RASTER_FACE_2D 0xffU
+/* A 3D texture's levels; RasterIX never receives them. */
+#define MINIGL_RASTER_FACE_3D 0xfeU
 typedef struct MiniGLRasterSampler {
     uint16_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r;
     uint32_t base_level, max_level;
@@ -212,6 +234,14 @@ int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint1
 int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
                                  uint16_t yoffset, uint16_t width, uint16_t height,
                                  const uint32_t *rgba_pixels, int internal_rgb);
+/* 3D levels: `level_pixels` of a sub-image is the whole level, of which the
+ * box at `origin` of `size` texels is copied. */
+int minigl_raster_upload_volume(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
+                                uint16_t depth, const uint32_t *rgba_pixels, int internal_rgb,
+                                uint8_t klass, uint16_t internal_format);
+int minigl_raster_subimage_volume(uint32_t id, uint16_t level, const uint32_t origin[3],
+                                  const uint32_t size[3], const uint32_t *level_pixels,
+                                  int internal_rgb);
 /* Sampler state of a name, applied to every face. */
 void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler);
 void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t keep);
@@ -222,6 +252,9 @@ void minigl_raster_set_wire_extra_units(const float *extra);
 void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
                                 uint32_t count, uint32_t flags,
                                 const uint32_t *edge_mask);
+struct mw_packed_indexed;
+/* Draw a validated packed XYZ triangle list, keeping the indices for assembly. */
+void minigl_raster_draw_wire_v9_indexed(const struct mw_packed_indexed *draw);
 /* 1: drawn on hardware.  0: not started, the caller draws it the general
  * way.  -1: hardware accepted the draw and then refused it; the caller
  * decodes into `scratch` and calls minigl_raster_cpu_redraw. */

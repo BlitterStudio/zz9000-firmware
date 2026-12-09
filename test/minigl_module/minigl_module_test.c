@@ -3059,7 +3059,7 @@ static void test_app_stencil(const zzm_minigl_ops_v1_t *ops, void *context)
     unsigned draws = g_fsc.stencil_triangles;
     int32_t value;
 
-    display_width = 1025U;
+    display_width = ZZ9K_MINIGL_MAX_SIDE + 1U;
     assert(ops->app_bind_flags(context, 1U, ZZAPP_GL_BIND_STENCIL4, &gl) == AAR_E_INVAL);
     assert(gl == NULL && card_pool.block_count == base_blocks);
     display_width = saved_width;

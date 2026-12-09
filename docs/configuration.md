@@ -109,6 +109,11 @@ before starting RTG scanout. The hardware pointer follows the latest
 show/hide request and uses its latest position when shown; moving the mouse
 again is not required to restore it.
 
+A Picasso96 screen that was pulled down keeps its split row across a mode
+change. The card applies the row with the vertical scale of the current RTG
+mode and shows no split while the row is below the picture or while native
+video is shown. The pointer and screen updates continue in both cases.
+
 The runtime geometry request is distinct from the persistent file keys.
 Firmware capability bit 8 accepts a runtime capture-window request, and bit 10
 adds its acknowledgement contract. `REG_ZZ_CONFIG_KEY` queries 28–34 report
@@ -193,9 +198,9 @@ the configuration requests it. On an unstable 68040/68060 system, remove
 Software reboot is unavailable once the card has advertised Fast RAM;
 see [Restarting the card after an update](modules.md#restarting-the-card-after-an-update).
 
-For firmware 2.9.0, install the matching 2.9.0 bitstream and RTG drivers
-before enabling `fast_ram`. The Fast-RAM location and its RTL guard changed
-together in this release.
+Fast RAM needs the bitstream and RTG driver that belong to the installed
+firmware. The Fast-RAM location and its RTL guard changed together in
+firmware 2.9.0; install the matching set before enabling `fast_ram`.
 
 ## ZZ9000AX audio
 
@@ -298,10 +303,10 @@ acceptance does not establish monitor support. Back up `BOOT.bin`,
 
 ## USB host stack
 
-Firmware 2.8.0 RC3 and `zzusbhw.device` 2.2 form one USB proxy release. The
-matched pair negotiates protocol v2 before advertising persistent interrupt,
-simple ISO, or realtime ISO support. A driver without the required capability
-set leaves those public capabilities disabled.
+Install the USB driver and firmware from the same release. The matched pair
+negotiates USB proxy protocol v2 before advertising persistent interrupt,
+simple ISO, or realtime ISO support. The driver leaves capabilities disabled
+when the firmware does not advertise the required support.
 
 The transport supports control, bulk, persistent interrupt, and high-speed or
 split full-speed ISO IN/OUT. Full-speed ISO needs a high-speed hub transaction

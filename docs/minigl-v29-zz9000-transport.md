@@ -149,6 +149,9 @@ Probe the SDK registers before acquiring the module:
      fresh indices. A 68k library must observe bits 21 and 24 together.
    - Bit 25 (`MW_CAP_DRAW_RESIDENT_BOTH`) enables independent resident
      U16 indices. The library must observe bits 21, 24 and 25 together.
+   - Bit 26 (`MW_CAP_DRAW_RESIDENT_NORMALS`) enables the two normal-bearing
+     layouts below. The library must observe bits 21 and 24 as well,
+     and bit 25 when using opcode 55. The wire version stays at 9.
 7. **Transport Handshake (`BRIDGE_QUERY`)**:
    The library inspects the MiniGL Control Block at the descriptor's
    address:
@@ -518,21 +521,39 @@ The packed draw header and constants follow on both actions. STORE then
 carries the packed vertices; REUSE omits them. Both carry this draw's
 rebased U16 indices and a zero U16 pad when the count is odd.
 
-This version accepts triangle lists and packed layouts `0x011` (XYZ/ST0),
-`0x051` (XYZ/ST0/ST1) and `0x015` (XYZ/RGBA8/ST0). Counts and indices
-obey the ordinary indexed draw limits. The lock span must fit the U16
-source index range, and the reconstructed draw may not exceed 32,496 bytes.
-Before running the packet, the card checks its byte lengths, every index
-and all resident references in order, including references to stores in the
-same packet. Stores must increase the incarnation across the context.
-Reuse must match the slot's incarnation, base, vertex count and layout.
-The card allocates slots as needed, with less than 2 MiB of resident cache
-storage per context. Packed decoding and triangle setup consume geometry
+These commands accept triangle lists and packed layouts `0x011` (XYZ/ST0),
+`0x051` (XYZ/ST0/ST1) and `0x015` (XYZ/RGBA8/ST0). With bit 26 they also
+accept `0x101` (XYZ/normal, 64-byte packed prefix, 24-byte vertex) and
+`0x111` (XYZ/ST0/normal, 48-byte packed prefix, 32-byte vertex). The vertices
+use the ordinary packed order: XYZ, ST0 if present, then the three normal
+components. The reconstructed draw, including the packed prefix and padded
+index tail, may not exceed 32,496 bytes for the first three layouts or
+196,592 bytes for the two normal-bearing layouts.
+
+Counts and indices obey the ordinary indexed draw limits. The lock span must
+fit the U16 source index range. Before running the packet, the card checks its
+byte lengths, every live index and all resident references in order, including
+references to stores in the same packet. Stores must increase the incarnation
+across the context. Reuse must match the slot's incarnation, base, vertex
+count and layout. Constants and live indices come from the current draw.
+
+The card sizes each stored vertex slot to its packed prefix and geometry,
+plus room for the largest live index tail, up to 16,384 bytes and clipped by
+the layout's draw limit. A reuse can carry more live indices than the store
+without growing the slot. Packed decoding and triangle setup consume geometry
 before returning; RasterIX keeps its own recorded triangles and state.
 
-With this capability the 68k library reports `GL_RGL_static_arrays`,
-`GL_RGL_dynamic_arrays` and `GL_RGL_arrays_tag`. `GLHint(0x52474c01,
-GL_NICEST)` promises immutable client vertices, including across locks.
+Legacy slots charge at most 2 MiB per context, or 2 MiB plus 32 KiB while a
+replacement and its old slot coexist. With normal-bearing layouts the upper
+bound is 16 MiB plus 257 KiB, including a replacement. These bounds cover
+live vertex slot allocations and allocator overhead. Large allocations
+round up to 64 KiB card pages. The separate index cache has its own limit
+below.
+
+With bits 21 and 24, the 68k library reports `GL_RGL_static_arrays`,
+`GL_RGL_dynamic_arrays` and `GL_RGL_arrays_tag`. Bit 26 adds no OpenGL
+extension string. `GLHint(0x52474c01, GL_NICEST)` promises immutable client
+vertices, including across locks.
 `GL_DONT_CARE` suspends reuse without ending the promise. Call
 `GL_FASTEST` on this target before freeing or modifying the promised data;
 the next resident draw carries the retirement watermark. Changing the
@@ -544,13 +565,13 @@ cleared. Without bit 25 the library accepts the static-indices target
 target retires both sets of guest keys.
 
 The library uses residency only for a successful nonempty array lock, U16
-indices inside that lock and matching raw interleaved `GL_FLOAT` positions
-and coordinates. For `0x015` it also requires a nonzero tag and interleaved
+indices inside that lock and matching raw interleaved vertex arrays for the
+selected layout. For `0x015` it also requires a nonzero tag and interleaved
 `MGL_UBYTE_ARGB` at offset 20 of the 24-byte client record. A store converts
 these colors to the usual packed RGBA8 wire order. Unsupported or oversized
 draws keep the existing draw paths. Rejections retire affected card slots
-and guest keys. Context closure or transport loss drops residency. Other
-v9 peers and in-process ARM producers do not use the new command.
+and guest keys. Context closure or transport loss drops residency. In-process
+ARM producers cannot submit resident commands.
 
 #### Independent indices (`MW_DRAW_RESIDENT_BOTH`, opcode 55)
 
@@ -597,7 +618,8 @@ that buffer after completion; there is no fixed reply address.
 `MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
 the feature bits, the maximum texture units, the maximum cube-map size, the
 maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
-sets `MW_FEATURE_GL13` (bit 0) and reports 6 units, 256, 4.0 and 8.0. A reply
+sets `MW_FEATURE_GL13` (bit 0) and the eight feature bits listed under
+"30.6 feature words" below, and reports 6 units, 256, 16.0 and 8.0. A reply
 shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
 never asks, or a peer that does not know id 5, stays on the two-unit protocol:
 every word below is emitted only after the peer has granted the bit, and the
@@ -623,7 +645,8 @@ map; Q eye or object. `MW_TEXTURE_PARAM` adds wrap modes `GL_CLAMP_TO_EDGE`,
 `GL_CLAMP_TO_BORDER` and `GL_MIRRORED_REPEAT`, `GL_TEXTURE_WRAP_R`, base and
 max level (up to 1000), and f32 bit patterns for min LOD, max LOD and max
 anisotropy. Min and max LOD accept any finite value. Max anisotropy is 1.0 to
-16.0; the firmware samples with at most its reported 4.0. Border colour is
+16.0, and the firmware samples with up to that many taps along the major
+axis (on the CPU, as RasterIX has no anisotropic filter). Border colour is
 always (0, 0, 0, 0).
 
 Opcodes 56, 57 and 58 (`MW_TEXTURE_CUBE_IMAGE_RAW`, `_SUB_RAW`, `_COPY`) are
@@ -695,6 +718,35 @@ level, max level, LOD limit and LOD bias draws it runs when its image reports
 the LOD texture capability, and which lit draws with
 `GL_SEPARATE_SPECULAR_COLOR` it runs in two passes.
 
+#### 30.6 feature words
+
+Bits 1 to 8 of `MW_FEATURES` are user clip planes, stencil, logic op, polygon
+stipple, accumulation buffer, 3D textures, raster images and per-texture
+palettes. `MW_LIMITS` (request id 6, the id word alone) returns four
+big-endian words: stencil bits (8), user clip planes (6), the largest 3D
+texture size (128) and accumulation bits per channel (32). A reply capacity
+under 16 bytes returns `MW_STATUS_CAPACITY`.
+
+State keys 57 to 66 carry user clip planes (`MW_CLIP_PLANE`: index, enable and
+an eye-space plane), the stencil test, function, operations, write mask and
+clear value, the logic op, the polygon stipple (enable and 32 row words), the
+accumulation clear colour and `GL_SHARED_TEXTURE_PALETTE_EXT`. The
+`MW_TEXTURE_STAGE` target word adds 3 for `GL_TEXTURE_3D`, and the
+`MW_CLEAR` mask adds bit 2 (stencil) and bit 3 (accumulation).
+
+Opcode 60 (`MW_ACCUM`) takes the GL operation and an f32 value. Opcodes 61
+and 62 upload a 3D image and sub-image with 36 and 44 byte headers (the 2D
+header with a depth, and a z offset for the sub-image); the data is big-endian
+with no swap word. Opcode 63 (`MW_DRAW_IMAGE`) has a 48 byte header: kind
+(0 RGBA8, 1 bitmap, 2 depth), window x, y and z, the x and y zoom, width,
+height and the bitmap RGBA, then the rows. `MW_TEXTURE_COLOR_TABLE` accepts
+`GL_TEXTURE_2D` as its target with a texture name, giving that texture its own
+palette, which it uses unless the shared palette is enabled. `MW_READ_PIXELS`
+accepts `GL_STENCIL_INDEX`.
+
+The [MiniGL module documentation](minigl-module.md#wire-features-drawn-on-the-cpu)
+describes which of these draws RasterIX takes.
+
 ### 5.4 Latest-Frame Readback (`BRIDGE_READBACK` / Op 3)
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`
 from `target.latest`, produces top-row-first RGBA8 in the Reply Buffer, and
@@ -748,7 +800,14 @@ The reverse of `MW_BLIT`: captures the current background of a window into the M
 
 ### 6.1 Context Creation (`BRIDGE_CREATE`)
 `bridge_call(BRIDGE_TRAP, BRIDGE_CREATE, width, height)`:
-1. Core 1 validates dimensions ($1 \le W, H \le 4096$, `MW_MAX_DIMENSION`).
+1. Core 1 checks the size against what RasterIX can draw into: width and
+   height from 1 to 2047 and at most 1048575 (`0xfffff`) pixels, from the
+   11-bit resolution registers and the 20-bit framebuffer index
+   (`minigl_target_size_valid()` in `minigl_renderer.h`). 1280x720 and
+   1280x800 fit; 1024x1024, 1280x1024 and 1920x1080 do not. A refused size
+   returns `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
+   `[MGL9] context WxH refused`, and `mglCreateContext()` returns NULL for
+   screen and window contexts alike.
 2. Allocates one of eight wire-context entries.
 3. Generates a 32-bit handle combining generation and entry index:
    $$\text{handle} = (\text{g\_generation} \ll 16) \mid (\text{entry\_index} + 1)$$

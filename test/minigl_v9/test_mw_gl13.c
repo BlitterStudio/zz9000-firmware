@@ -392,10 +392,13 @@ static void test_features_request(void)
     mw_put_be32(request, MW_FEATURES);
     assert(mw_host_request(c, request, 4, reply, sizeof(reply), &reply_bytes) == MW_STATUS_OK);
     assert(reply_bytes == MW_FEATURES_REPLY_BYTES);
-    assert(mw_be32(reply) == MW_FEATURE_GL13);
+    assert(mw_be32(reply) == (MW_FEATURE_GL13 | MW_FEATURE_CLIP_PLANES | MW_FEATURE_STENCIL |
+                              MW_FEATURE_LOGIC_OP | MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
+                              MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
+                              MW_FEATURE_PALETTED));
     assert(mw_be32(reply + 4) == 6);
     assert(mw_be32(reply + 8) == 256);
-    assert(mw_bef(reply + 12) == 4.0f);
+    assert(mw_bef(reply + 12) == 16.0f);
     assert(mw_bef(reply + 16) == 8.0f);
 
     /* The request is the id alone. */
@@ -431,12 +434,15 @@ static void test_validate_stage_and_state(void)
     uint32_t w[41];
     combine c;
 
-    /* MW_TEXTURE_STAGE: unit 0..5, target 0/1/2, combine accepted. */
+    /* MW_TEXTURE_STAGE: unit 0..5, target 0/1/2/3 (3 is GL_TEXTURE_3D),
+     * combine accepted. */
     w[0] = 5; w[1] = 1; w[2] = 2; w[3] = MW_GL_COMBINE;
     assert(state_ok(MW_TEXTURE_STAGE, 4, w));
     w[0] = 6;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));
     w[0] = 5; w[2] = 3;
+    assert(state_ok(MW_TEXTURE_STAGE, 4, w));
+    w[2] = 4;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));
     w[2] = 1; w[3] = 0x1234;
     assert(!state_ok(MW_TEXTURE_STAGE, 4, w));
@@ -1553,11 +1559,13 @@ static void test_anisotropy(void)
     mw_ctx *c = mw_host_create(SIZE, SIZE);
     static pk p;
     uint8_t out[SIZE * SIZE * 4];
-    static const float limits[] = { 1.0f, 2.0f, 4.0f };
-    static const int expect[3][3] = {
+    static const float limits[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f };
+    static const int expect[5][3] = {
         { 255, 255, 0 },     /* level 4 */
         { 255, 255, 255 },   /* level 3 */
-        { 0, 0, 255 }        /* level 2 */
+        { 0, 0, 255 },       /* level 2 */
+        { 0, 255, 0 },       /* level 1: eight taps cover the 8:1 footprint */
+        { 0, 255, 0 }        /* level 1: no more taps than the footprint needs */
     };
     int i;
 
@@ -1566,7 +1574,7 @@ static void test_anisotropy(void)
     upload_chain(&p, 40, 5);
     pk_stage(&p, 0, 40, 1, MW_GL_REPLACE);
     run(c, &p, out);
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 5; ++i) {
         pk_init(&p);
         pk_param(&p, 40, MW_GL_TEXTURE_MAX_ANISOTROPY, F(limits[i]));
         pk_begin(&p, MW_PRESENT, 0);

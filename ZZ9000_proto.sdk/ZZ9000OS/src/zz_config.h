@@ -125,6 +125,20 @@ enum zz_config_key {
 	 * docs/p2d-mask.md). Absent on older firmware, which ignores the
 	 * opcode. */
 	ZZ_CONFIG_KEY_P2D_MASK = 41,
+	/* Runtime, query only: the build id of this image, the 12 hex
+	 * digits of ZZ9000_BUILD_GIT (git rev-parse --short=12 HEAD at
+	 * build time) read as one 48-bit number. HI is bits 47..32, MID
+	 * bits 31..16, LO bits 15..0: e584154ba767 reads 0xe584, 0x154b,
+	 * 0xa767. All three are absent (value 0, flag 0) when the image
+	 * was built without a 12-digit id, and on older firmware. */
+	ZZ_CONFIG_KEY_BUILD_ID_HI = 42,
+	ZZ_CONFIG_KEY_BUILD_ID_MID = 43,
+	ZZ_CONFIG_KEY_BUILD_ID_LO = 44,
+	/* Runtime, query only: 0 when the image was built from a clean
+	 * tree, 1 when the tree had local changes (ZZ9000_BUILD_DIRTY).
+	 * Absent when the build did not record either, and on older
+	 * firmware. */
+	ZZ_CONFIG_KEY_BUILD_DIRTY = 45,
 	ZZ_CONFIG_KEY_NUM
 };
 

@@ -8,6 +8,8 @@ FIRMWARE := $(ROOT)/ZZ9000_proto.sdk/ZZ9000OS/src
 MINIGL_MODULE_BACKEND ?= $(FIRMWARE)
 CPPFLAGS := -I$(FIRMWARE) -DMINIGL_HOST_TEST
 RIX_BACKEND := $(MINIGL_MODULE_BACKEND)/minigl_rix_backend.c $(MINIGL_MODULE_BACKEND)/rix_cmd.c $(MINIGL_MODULE_BACKEND)/rix_texture.c $(MINIGL_MODULE_BACKEND)/rix_setup.c $(MINIGL_MODULE_BACKEND)/rix_drv.c
+RASTER_BACKEND := $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c \
+	$(MINIGL_MODULE_BACKEND)/minigl_platform.c $(MINIGL_MODULE_BACKEND)/mw_draw.c $(RIX_BACKEND)
 TARGETS := rix_point_setup_test minigl_raster_test minigl_polygon_test minigl_present_test minigl_lighting_test minigl_oracle_test rix_core_test rix_coverage_test rix_drv_test rix_backend_test minigl_profile_test pl330_abort_test
 
 .PHONY: test differential clean
@@ -30,11 +32,9 @@ differential:
 
 
 
-minigl_raster_test: minigl_raster_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c \
-	$(MINIGL_MODULE_BACKEND)/minigl_platform.c $(RIX_BACKEND)
+minigl_raster_test: minigl_raster_test.c $(RASTER_BACKEND)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
-minigl_polygon_test: minigl_polygon_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c \
-	$(MINIGL_MODULE_BACKEND)/minigl_platform.c $(RIX_BACKEND)
+minigl_polygon_test: minigl_polygon_test.c $(RASTER_BACKEND)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 rix_core_test: rix_core_test.c $(MINIGL_MODULE_BACKEND)/rix_cmd.c $(MINIGL_MODULE_BACKEND)/rix_setup.c
@@ -70,7 +70,7 @@ minigl_lighting_test: minigl_lighting_test.c $(MINIGL_MODULE_BACKEND)/minigl_lig
 minigl_raster_ref.o: minigl_raster_ref.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -O3 -c $< -o $@
 
-minigl_oracle_test: minigl_oracle_test.c $(MINIGL_MODULE_BACKEND)/minigl_raster.c $(MINIGL_MODULE_BACKEND)/minigl_lighting.c $(MINIGL_MODULE_BACKEND)/minigl_present.c $(MINIGL_MODULE_BACKEND)/minigl_platform.c minigl_raster_ref.o $(RIX_BACKEND)
+minigl_oracle_test: minigl_oracle_test.c $(MINIGL_MODULE_BACKEND)/minigl_present.c minigl_raster_ref.o $(RASTER_BACKEND)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
 
 

@@ -83,6 +83,10 @@ static struct {
 	uint64_t output_frames_retired;
 	uint32_t output_clock_last;
 	uint8_t output_clock_armed;
+	/* One per audio_fabric_isr call while active: the producers' period
+	 * clock (audio_fabric_isr_seq). */
+	uint32_t isr_seq;
+	uint8_t in_isr;
 	struct audio_fabric_slot slot[AUDIO_FABRIC_SLOT_COUNT];
 } g_audio_fabric;
 
@@ -1432,9 +1436,18 @@ void audio_fabric_isr(void)
 {
 	if (g_audio_fabric.ownership != AUDIO_FABRIC_ACTIVE)
 		return;
+	if (++g_audio_fabric.isr_seq == 0U)
+		++g_audio_fabric.isr_seq;
+	g_audio_fabric.in_isr = 1U;
 	fabric_fill_ahead_step();
 	fabric_lease_isr_tick();
 	audio_fabric_compositor_fill();
+	g_audio_fabric.in_isr = 0U;
+}
+
+uint32_t audio_fabric_isr_seq(void)
+{
+	return g_audio_fabric.in_isr ? g_audio_fabric.isr_seq : 0U;
 }
 
 int audio_fabric_producer_attach(uint32_t slot,

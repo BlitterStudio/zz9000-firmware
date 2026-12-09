@@ -43,7 +43,7 @@ B_REC_DEPS := $(FW)/zzapp_rec.h $(FW)/zzapp_xport.h mock_client.h $(FW)/zzapp_as
 B_REC_FLAGS := -fno-pie -no-pie -DMMU_PAGE_HOST_TEST -DSMP_LOCK_HOST_TEST \
 	-I../card_pool -I../mmu/mock
 B_STANDALONE_TESTS := mock_client_test services_test present_flush_test msg_wait_test \
-	admission_test queue_runtime_test stop_wake_test
+	admission_test queue_runtime_test stop_wake_test audio_tail_test
 # Sources a standalone suite links besides the shared set: the strong
 # zzapp_host_latch_stop of the host runtime, where the suite checks that a
 # STOP reached the record.

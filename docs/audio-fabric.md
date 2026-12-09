@@ -30,6 +30,16 @@ retirement and underrun state. A late, paused, absent, or malformed source
 contributes silence for that period. Its underrun counter changes without
 blocking the other slots.
 
+`audio_fabric_isr_seq()` returns a nonzero period ID during the interrupt
+and zero during main-loop priming. Catch-up snapshots within an interrupt
+see the same ID. The compositor pulls whole periods of
+`rate / 50` source frames. A source whose tail is shorter than a period
+reports itself `done` to have that tail pulled zero-padded. A `done` that
+lasts one snapshot pulls the tail once, and the underrun counter leaves the
+slot alone for that period only. An AAR app ring does this after a sound
+ended and a whole period passed without a write; the details are in the
+[app runtime guide](app-runtime.md#app-interface).
+
 The slot table has four entries.
 
 | Slot | Producer | Availability |
@@ -205,7 +215,7 @@ line. The data does not pass through mailbox payloads.
 The audio service advertises 28 opcodes, `0x0500` through `0x051B`. The
 retired copy-submit range `0x050f` through `0x0511` remains reserved, as do
 `0x0501` and `0x0502`. The voice engine opcodes `0x0518` through `0x051B` are
-inside the count, and the voice service flag is set on Zorro III only.
+inside the count, and the voice service flags are set on both buses.
 
 A successful acquire zeroes the ring and control block, publishes a fresh
 generation, and begins in `LEASED`. The slot becomes `ACTIVE` after the first
@@ -286,8 +296,8 @@ never needs conversion.
 | `SDK_CAP_AUDIO_FABRIC` | bit 27 | Audio fabric is available |
 | `SDK_SERVICE_FLAG_AUDIO_FABRIC` | bit 22 | Direct-ring audio fabric is available in the audio service |
 | `SDK_SERVICE_FLAG_AUDIO_FABRIC_RATE` | bit 23 | Source-rate leases are available |
-| `SDK_SERVICE_FLAG_AUDIO_VOICE` | bit 28 | Voice engine opcodes are advertised. The firmware sets it on Zorro III; it is not set on Zorro II yet |
-| `SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO` | bit 29 | The voice engine's stereo sample formats are advertised. The firmware sets it on Zorro III with the voice flag; it is not set on Zorro II yet |
+| `SDK_SERVICE_FLAG_AUDIO_VOICE` | bit 28 | Voice engine opcodes are advertised. The firmware sets it on Zorro III and on Zorro II |
+| `SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO` | bit 29 | The voice engine's stereo sample formats are advertised. The firmware sets it on both buses, with the voice flag |
 
 Clients should check the capability and service flags before using the
 opcodes. Firmware that does not recognize the source-rate flag returns

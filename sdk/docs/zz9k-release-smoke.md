@@ -25,7 +25,11 @@ default shared heap are Zorro III diagnostics.
    capabilities, and memory information. A missing required capability, service
    flag, opcode range, or major-version match blocks the release pair. On
    Zorro II, `APERTURE_LAYOUT` must be present; Zorro III does not advertise
-   that Zorro II-only capability.
+   that Zorro II-only capability. When the firmware reports a build id,
+   `zz9k-info` prints it before the `SDK ABI` line as `Firmware build:`
+   followed by 12 hex digits, with ` (modified)` appended for an image built
+   from a tree with local changes. Firmware that reports no build id gets no
+   such line.
 
 2. Run the core surface checks on Zorro III.
 
@@ -227,7 +231,7 @@ default shared heap are Zorro III diagnostics.
     An `.m2ts` file with 192-byte packets plays the same.
 
 11. Check ZZPlay network playback. This needs a running TCP/IP stack;
-    the `https://` part also needs AmiSSL 5. Use an MP3 station that the
+    the `https://` part also needs AmiSSL 6.1 or later. Use an MP3 station that the
     test network reaches.
 
     ```text

@@ -127,6 +127,13 @@ struct audio_fabric_producer_ops {
 void audio_fabric_isr(void);
 
 /*
+ * The current interrupt's period ID, or zero outside the interrupt.
+ * All snapshots within one interrupt, including catch-up fills, see
+ * the same nonzero ID. Main-loop priming does not observe a period.
+ */
+uint32_t audio_fabric_isr_seq(void);
+
+/*
  * Producer lifecycle (main-loop context). attach registers the ops and
  * leaves the slot FROZEN so the caller can rebuild cursors (restart)
  * before publishing with go_live; entering from IDLE claims the output

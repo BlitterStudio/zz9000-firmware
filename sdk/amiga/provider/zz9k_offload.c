@@ -10,12 +10,24 @@
  * result, or -1 when it could not run (allocation/mailbox error) so the caller
  * can fall back to software. Verify helpers set *valid on success.
  *
- * Shared-buffer allocation is a synchronous mailbox round trip (~6 ms,
- * docs/zz9k-crypto-acceleration.md), so the context keeps one persistent
- * scratch buffer per role and only the crypto call itself touches the mailbox
- * on a warm path. Buffers use exact aligned capacities so a negotiated Z2 host
- * window is not lost to geometric over-allocation; all are released by
- * zz9k_offload_close.
+ * Every operation lays its inputs and output out in one shared buffer (a
+ * slab) at 16-byte aligned offsets. The context keeps one persistent slab,
+ * allocated at open with room for every key exchange and for ECDSA P-256
+ * verification, so unless a timeout retires it (below) those do not allocate
+ * after open. An operation that needs more room (AEAD records, RSA
+ * verification) differs by bus:
+ *
+ * - Zorro III: the persistent slab grows to the exact size and stays, so the
+ *   warm path touches the mailbox only for the crypto call itself.
+ * - Zorro II: the slab comes from the small host-window heap that every
+ *   CPU-visible SDK client shares, so the operation allocates a slab of its
+ *   own and frees it when it returns. Each AmiSSL task has its own context;
+ *   persistent growth there let a few TLS clients hold the whole window.
+ *
+ * After a timeout the card may still be working on the slab, so it is not
+ * used again: it is freed, or kept as stale when the card still pins it.
+ * Nothing starts while a stale slab is outstanding; it is retried before
+ * each operation and at close.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -31,6 +43,14 @@
 
 #define ZZ9K_OFFLOAD_ALIGN 16U
 
+/* Persistent slab size: the largest fixed layout. P-256 derive needs
+ * 32 + 80 + 32 = 144 bytes, ECDSA P-256 verification 32 + 64 + 80 = 176. */
+#define ZZ9K_OFFLOAD_PERSIST_BYTES 192U
+
+/* AES-GCM and ChaCha20-Poly1305 nonce and tag sizes. */
+#define ZZ9K_OFFLOAD_NONCE_BYTES 12U
+#define ZZ9K_OFFLOAD_TAG_BYTES 16U
+
 /* The provider-local verify ids mirror the ABI enum so the operation files can
  * stay free of SDK headers; these compile-time checks (portable to gcc 2.95,
  * which builds this file inside amissl.library) keep the two in lockstep. */
@@ -41,61 +61,133 @@ typedef char zz9k_offload_assert_rsa_id[
     (ZZ9K_OFFLOAD_VERIFY_RSA_PKCS1 == ZZ9K_CRYPTO_VERIFY_RSA_PKCS1_2048_SHA256)
         ? 1 : -1];
 
-/* Persistent scratch slots. `key` is sized for the widest key marshalling
- * (RSA-4096 modulus + 4-byte exponent); `small` carries 32-byte inputs
- * (digest, X25519 point); `src`/`dst`/`aad` grow with the data. */
 typedef struct {
   ZZ9KContext *sdk;
   int in_use;               /* reentrancy guard; provider contexts are
                                per-task (AmiSSL initialises per task), so a
                                plain flag suffices */
-  ZZ9KSharedBuffer key;     /* up to 516 bytes */
-  ZZ9KSharedBuffer small;   /* 32 bytes */
-  ZZ9KSharedBuffer nonce;   /* 12 bytes */
-  ZZ9KSharedBuffer aad;
-  ZZ9KSharedBuffer src;
-  ZZ9KSharedBuffer dst;
+  int release_after_use;    /* Zorro II: free oversize slabs per operation */
+  ZZ9KSharedBuffer slab;    /* persistent slab, or empty after a timeout */
+  uint32_t stale;           /* handle the card still holds, or 0 */
 } ZZ9KOffloadCtx;
 
-/* Make sure `b` exists and holds at least `need` bytes. Exact aligned growth
- * keeps the persistent TLS scratch set comfortably inside the compact Z2 host
- * window while preserving the allocation-free warm path. */
-static int zz9k_offload_ensure(ZZ9KOffloadCtx *o, ZZ9KSharedBuffer *b,
-                               uint32_t need)
-{
-  uint32_t cap;
+/* The slab one operation works in. */
+typedef struct {
+  ZZ9KSharedBuffer buf;
+  int temporary;            /* freed when the operation returns */
+  int timed_out;            /* the card may still read or write it */
+} ZZ9KOffloadSlab;
 
-  if (need == 0U) {
-    need = 1U;
-  }
-  if (b->handle != 0U && b->length >= need) {
-    return 1;
-  }
-  if (need > 0xffffffffUL - (ZZ9K_OFFLOAD_ALIGN - 1U)) {
+/* Reserve `len` bytes at the next aligned offset of a layout whose end is
+ * *cursor (always aligned). Returns 0 when the layout would overflow. */
+static int zz9k_offload_place(uint32_t *cursor, uint32_t len,
+                              uint32_t *offset)
+{
+  uint32_t start = *cursor;
+
+  if (len > 0xffffffffUL - (ZZ9K_OFFLOAD_ALIGN - 1U) - start) {
     return 0;
   }
-  cap = (need + ZZ9K_OFFLOAD_ALIGN - 1U) & ~(ZZ9K_OFFLOAD_ALIGN - 1U);
-  if (b->handle != 0U) {
-    zz9k_free_shared(o->sdk, b->handle);
-    memset(b, 0, sizeof(*b));
-  }
-  if (zz9k_alloc_shared(o->sdk, cap, ZZ9K_OFFLOAD_ALIGN,
-                        ZZ9K_ALLOC_HOST_WINDOW, b) !=
-      ZZ9K_STATUS_OK) {
-    memset(b, 0, sizeof(*b));
-    return 0;
-  }
+  *offset = start;
+  *cursor = start + ((len + ZZ9K_OFFLOAD_ALIGN - 1U) &
+                     ~(ZZ9K_OFFLOAD_ALIGN - 1U));
   return 1;
 }
 
-static ZZ9KOffloadCtx *zz9k_offload_acquire(void *vctx)
+/* Free a slab. When the card refuses (a timed-out task still pins it) or the
+ * free itself times out, the slab is kept as stale and retried later. */
+static void zz9k_offload_release(ZZ9KOffloadCtx *o, uint32_t handle)
+{
+  int status = zz9k_free_shared(o->sdk, handle);
+
+  if (status == ZZ9K_STATUS_BUSY || status == ZZ9K_STATUS_TIMEOUT) {
+    o->stale = handle;
+  }
+}
+
+/* Retry the stale free. BAD_HANDLE means a free that timed out on the host
+ * did complete on the card. True when nothing stale is left. */
+static int zz9k_offload_reap(ZZ9KOffloadCtx *o)
+{
+  if (o->stale != 0U) {
+    int status = zz9k_free_shared(o->sdk, o->stale);
+
+    if (status == ZZ9K_STATUS_OK || status == ZZ9K_STATUS_BAD_HANDLE) {
+      o->stale = 0U;
+    }
+  }
+  return o->stale == 0U;
+}
+
+/* Point `s` at a slab of at least `need` bytes: the persistent one when it is
+ * big enough; otherwise a temporary one on Zorro II, or a persistent one
+ * (re)allocated, no smaller than the open size, on Zorro III. Operations
+ * start only with nothing stale and release at most one slab, so a single
+ * stale slot is enough: a slab whose release fails is never used again. */
+static int zz9k_offload_slab(ZZ9KOffloadCtx *o, uint32_t need,
+                             ZZ9KOffloadSlab *s)
+{
+  if (need == 0U) {
+    need = ZZ9K_OFFLOAD_ALIGN;
+  }
+  if (o->slab.handle != 0U && o->slab.length >= need) {
+    s->buf = o->slab;
+    return 1;
+  }
+  if (o->release_after_use && need > ZZ9K_OFFLOAD_PERSIST_BYTES) {
+    if (zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
+                          ZZ9K_ALLOC_HOST_WINDOW, &s->buf) != ZZ9K_STATUS_OK) {
+      memset(&s->buf, 0, sizeof(s->buf));
+      return 0;
+    }
+    s->temporary = 1;
+    return 1;
+  }
+  if (o->slab.handle != 0U) {
+    zz9k_offload_release(o, o->slab.handle);
+    memset(&o->slab, 0, sizeof(o->slab));
+    if (o->stale != 0U) {
+      return 0;
+    }
+  }
+  if (need < ZZ9K_OFFLOAD_PERSIST_BYTES) {
+    need = ZZ9K_OFFLOAD_PERSIST_BYTES;
+  }
+  if (zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
+                        ZZ9K_ALLOC_HOST_WINDOW, &o->slab) != ZZ9K_STATUS_OK) {
+    memset(&o->slab, 0, sizeof(o->slab));
+    return 0;
+  }
+  s->buf = o->slab;
+  return 1;
+}
+
+/* Start an operation. While a stale slab is outstanding the card is still
+ * running a timed-out task, so the operation does not start. */
+static ZZ9KOffloadCtx *zz9k_offload_acquire(void *vctx, ZZ9KOffloadSlab *s)
 {
   ZZ9KOffloadCtx *o = (ZZ9KOffloadCtx *)vctx;
-  if (o == NULL || o->in_use) {
+  memset(s, 0, sizeof(*s));
+  if (o == NULL || o->in_use || !zz9k_offload_reap(o)) {
     return NULL;
   }
   o->in_use = 1;
   return o;
+}
+
+/* End an operation: free a temporary slab, and retire the persistent slab
+ * if the card may still write into it after a timeout, because the next
+ * operation lays different data over the same bytes. */
+static void zz9k_offload_finish(ZZ9KOffloadCtx *o, ZZ9KOffloadSlab *s)
+{
+  if (s->temporary) {
+    zz9k_offload_release(o, s->buf.handle);
+  } else if (s->timed_out && s->buf.handle != 0U &&
+             s->buf.handle == o->slab.handle) {
+    memset(&o->slab, 0, sizeof(o->slab));
+    zz9k_offload_release(o, s->buf.handle);
+  }
+  o->in_use = 0;
 }
 
 /* A momentarily busy mailbox is worth a bounded retry: the crypto ops are pure
@@ -177,11 +269,17 @@ void *zz9k_offload_open(unsigned int *service_flags)
   }
   memset(o, 0, sizeof(*o));
   o->sdk = sdk;
+  o->release_after_use = !zz9k_shared_heap_board_visible(sdk);
   zz9k_set_offload_timeout_ms(
       sdk, zz9k_env_u32("ZZ9K_OFFLOAD_TIMEOUT_MS", ZZ9K_OFFLOAD_TIMEOUT_MS));
   /* Do not advertise hardware-owned algorithms until a CPU-visible scratch
-   * allocation has proved that this SDK/driver/firmware layout is usable. */
-  if (!zz9k_offload_ensure(o, &o->small, 32U)) {
+   * allocation has proved that this SDK/driver/firmware layout is usable.
+   * The same allocation is the persistent slab, so X25519, which fails
+   * rather than falls back once advertised, needs no other allocation
+   * unless a timeout retires that slab. */
+  if (zz9k_alloc_shared(sdk, ZZ9K_OFFLOAD_PERSIST_BYTES, ZZ9K_OFFLOAD_ALIGN,
+                        ZZ9K_ALLOC_HOST_WINDOW, &o->slab) != ZZ9K_STATUS_OK) {
+    memset(&o->slab, 0, sizeof(o->slab));
     zz9k_offload_close(o);
     return NULL;
   }
@@ -197,12 +295,10 @@ void zz9k_offload_close(void *vctx)
   if (o == NULL) {
     return;
   }
-  if (o->key.handle)   zz9k_free_shared(o->sdk, o->key.handle);
-  if (o->small.handle) zz9k_free_shared(o->sdk, o->small.handle);
-  if (o->nonce.handle) zz9k_free_shared(o->sdk, o->nonce.handle);
-  if (o->aad.handle)   zz9k_free_shared(o->sdk, o->aad.handle);
-  if (o->src.handle)   zz9k_free_shared(o->sdk, o->src.handle);
-  if (o->dst.handle)   zz9k_free_shared(o->sdk, o->dst.handle);
+  if (o->slab.handle) {
+    zz9k_free_shared(o->sdk, o->slab.handle);
+  }
+  (void)zz9k_offload_reap(o);
   zz9k_close(o->sdk);
   free(o);
 }
@@ -211,33 +307,43 @@ int zz9k_offload_x25519(void *vctx, unsigned char out[32],
                         const unsigned char scalar[32],
                         const unsigned char point[32])
 {
-  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx);
+  ZZ9KOffloadSlab s;
+  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx, &s);
   ZZ9KCryptoKxDesc desc;
   ZZ9KCryptoResult result;
+  uint32_t end = 0U;
+  uint32_t scalar_off, point_off, dst_off;
+  unsigned char *data;
+  int status;
   int rc = -1;
 
   if (o == NULL) {
     return -1;
   }
-  if (!zz9k_offload_ensure(o, &o->key, 32U) ||
-      !zz9k_offload_ensure(o, &o->small, 32U) ||
-      !zz9k_offload_ensure(o, &o->dst, 32U)) {
+  if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
+      !zz9k_offload_place(&end, 32U, &point_off) ||
+      !zz9k_offload_place(&end, 32U, &dst_off) ||
+      !zz9k_offload_slab(o, end, &s)) {
     goto out;
   }
-  memcpy((void *)o->key.data, scalar, 32);
-  memcpy((void *)o->small.data, point, 32);
-  if (!zz9k_crypto_build_x25519_desc(&desc, o->key.handle, 0, o->small.handle,
-                                     0, o->dst.handle, 0)) {
+  data = (unsigned char *)s.buf.data;
+  memcpy(data + scalar_off, scalar, 32);
+  memcpy(data + point_off, point, 32);
+  if (!zz9k_crypto_build_x25519_desc(&desc, s.buf.handle, scalar_off,
+                                     s.buf.handle, point_off, s.buf.handle,
+                                     dst_off)) {
     goto out;
   }
   memset(&result, 0, sizeof(result));
-  if (zz9k_offload_run_kx(o->sdk, &desc, &result) == ZZ9K_STATUS_OK) {
-    memcpy(out, (const void *)o->dst.data, 32);
+  status = zz9k_offload_run_kx(o->sdk, &desc, &result);
+  s.timed_out = status == ZZ9K_STATUS_TIMEOUT;
+  if (status == ZZ9K_STATUS_OK) {
+    memcpy(out, data + dst_off, 32);
     rc = 1;
   }
 
 out:
-  o->in_use = 0;
+  zz9k_offload_finish(o, &s);
   return rc;
 }
 
@@ -245,64 +351,83 @@ int zz9k_offload_p256_derive(void *vctx, unsigned char out[32],
                              const unsigned char scalar[32],
                              const unsigned char peer[65])
 {
-  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx);
+  ZZ9KOffloadSlab s;
+  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx, &s);
   ZZ9KCryptoKxDesc desc;
   ZZ9KCryptoResult result;
+  uint32_t end = 0U;
+  uint32_t scalar_off, peer_off, dst_off;
+  unsigned char *data;
+  int status;
   int rc = -1;
 
   if (o == NULL) {
     return -1;
   }
-  if (!zz9k_offload_ensure(o, &o->key, 32U) ||
-      !zz9k_offload_ensure(o, &o->src, 65U) ||
-      !zz9k_offload_ensure(o, &o->dst, 32U)) {
+  if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
+      !zz9k_offload_place(&end, 65U, &peer_off) ||
+      !zz9k_offload_place(&end, 32U, &dst_off) ||
+      !zz9k_offload_slab(o, end, &s)) {
     goto out;
   }
-  memcpy((void *)o->key.data, scalar, 32);
-  memcpy((void *)o->src.data, peer, 65);   /* src carries the 65-byte peer point */
-  if (!zz9k_crypto_build_p256_desc(&desc, o->key.handle, 0, o->src.handle, 0,
-                                   o->dst.handle, 0)) {
+  data = (unsigned char *)s.buf.data;
+  memcpy(data + scalar_off, scalar, 32);
+  memcpy(data + peer_off, peer, 65);
+  if (!zz9k_crypto_build_p256_desc(&desc, s.buf.handle, scalar_off,
+                                   s.buf.handle, peer_off, s.buf.handle,
+                                   dst_off)) {
     goto out;
   }
   memset(&result, 0, sizeof(result));
-  if (zz9k_offload_run_kx(o->sdk, &desc, &result) == ZZ9K_STATUS_OK) {
-    memcpy(out, (const void *)o->dst.data, 32);
+  status = zz9k_offload_run_kx(o->sdk, &desc, &result);
+  s.timed_out = status == ZZ9K_STATUS_TIMEOUT;
+  if (status == ZZ9K_STATUS_OK) {
+    memcpy(out, data + dst_off, 32);
     rc = 1;
   }
 
 out:
-  o->in_use = 0;
+  zz9k_offload_finish(o, &s);
   return rc;
 }
 
 int zz9k_offload_p256_keygen(void *vctx, unsigned char pub[65],
                              const unsigned char scalar[32])
 {
-  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx);
+  ZZ9KOffloadSlab s;
+  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx, &s);
   ZZ9KCryptoKxDesc desc;
   ZZ9KCryptoResult result;
+  uint32_t end = 0U;
+  uint32_t scalar_off, dst_off;
+  unsigned char *data;
+  int status;
   int rc = -1;
 
   if (o == NULL) {
     return -1;
   }
-  if (!zz9k_offload_ensure(o, &o->key, 32U) ||
-      !zz9k_offload_ensure(o, &o->dst, 65U)) {
+  if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
+      !zz9k_offload_place(&end, 65U, &dst_off) ||
+      !zz9k_offload_slab(o, end, &s)) {
     goto out;
   }
-  memcpy((void *)o->key.data, scalar, 32);
-  if (!zz9k_crypto_build_p256_keygen_desc(&desc, o->key.handle, 0,
-                                          o->dst.handle, 0)) {
+  data = (unsigned char *)s.buf.data;
+  memcpy(data + scalar_off, scalar, 32);
+  if (!zz9k_crypto_build_p256_keygen_desc(&desc, s.buf.handle, scalar_off,
+                                          s.buf.handle, dst_off)) {
     goto out;
   }
   memset(&result, 0, sizeof(result));
-  if (zz9k_offload_run_kx(o->sdk, &desc, &result) == ZZ9K_STATUS_OK) {
-    memcpy(pub, (const void *)o->dst.data, 65);
+  status = zz9k_offload_run_kx(o->sdk, &desc, &result);
+  s.timed_out = status == ZZ9K_STATUS_TIMEOUT;
+  if (status == ZZ9K_STATUS_OK) {
+    memcpy(pub, data + dst_off, 65);
     rc = 1;
   }
 
 out:
-  o->in_use = 0;
+  zz9k_offload_finish(o, &s);
   return rc;
 }
 
@@ -312,60 +437,76 @@ int zz9k_offload_aead(void *vctx, int aes, unsigned int keylen, int decrypt,
                       const unsigned char *in, unsigned int inlen,
                       unsigned char *out, unsigned char *tag)
 {
-  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx);
+  ZZ9KOffloadSlab s;
+  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx, &s);
   ZZ9KCryptoAeadDesc desc;
   ZZ9KCryptoResult result;
-  unsigned int src_len = inlen + (decrypt ? 16U : 0U);
-  unsigned int dst_len = inlen + (decrypt ? 0U : 16U);
+  uint32_t end = 0U;
+  uint32_t nonce_off, key_off, aad_off = 0U, src_off, dst_off;
   uint32_t flags = decrypt ? ZZ9K_CRYPTO_AEAD_FLAG_DECRYPT : 0U;
+  unsigned char *data;
   int built;
+  int status;
   int rc = -1;
 
   if (o == NULL) {
     return -1;
   }
-  if (!zz9k_offload_ensure(o, &o->src, src_len) ||
-      !zz9k_offload_ensure(o, &o->dst, dst_len) ||
-      !zz9k_offload_ensure(o, &o->key, keylen) ||
-      !zz9k_offload_ensure(o, &o->nonce, 12U) ||
-      (aadlen > 0U && !zz9k_offload_ensure(o, &o->aad, aadlen))) {
+  if (inlen > 0xffffffffUL - ZZ9K_OFFLOAD_TAG_BYTES) {
     goto out;
   }
-  memcpy((void *)o->key.data, key, keylen);
-  memcpy((void *)o->nonce.data, iv, 12);
-  if (aadlen > 0U) {
-    memcpy((void *)o->aad.data, aad, aadlen);
+  /* The nonce goes first: the AEAD request has no nonce offset, and the card
+   * reads the nonce from offset 0 of its buffer. The source carries the tag
+   * after the ciphertext when decrypting; the destination receives it after
+   * the ciphertext when encrypting. */
+  if (!zz9k_offload_place(&end, ZZ9K_OFFLOAD_NONCE_BYTES, &nonce_off) ||
+      !zz9k_offload_place(&end, keylen, &key_off) ||
+      (aadlen > 0U && !zz9k_offload_place(&end, aadlen, &aad_off)) ||
+      !zz9k_offload_place(&end, inlen + (decrypt ? ZZ9K_OFFLOAD_TAG_BYTES : 0U),
+                          &src_off) ||
+      !zz9k_offload_place(&end, inlen + (decrypt ? 0U : ZZ9K_OFFLOAD_TAG_BYTES),
+                          &dst_off) ||
+      !zz9k_offload_slab(o, end, &s)) {
+    goto out;
   }
-  memcpy((void *)o->src.data, in, inlen);
+  data = (unsigned char *)s.buf.data;
+  memcpy(data + nonce_off, iv, ZZ9K_OFFLOAD_NONCE_BYTES);
+  memcpy(data + key_off, key, keylen);
+  if (aadlen > 0U) {
+    memcpy(data + aad_off, aad, aadlen);
+  }
+  memcpy(data + src_off, in, inlen);
   if (decrypt) {
-    memcpy((unsigned char *)o->src.data + inlen, tag, 16);
+    memcpy(data + src_off + inlen, tag, ZZ9K_OFFLOAD_TAG_BYTES);
   }
 
   if (aes) {
     built = zz9k_crypto_build_aes_gcm_desc(
-        &desc, o->src.handle, 0, inlen, o->dst.handle, 0,
-        aadlen ? o->aad.handle : ZZ9K_INVALID_HANDLE, 0, aadlen,
-        o->key.handle, 0, keylen, o->nonce.handle, flags);
+        &desc, s.buf.handle, src_off, inlen, s.buf.handle, dst_off,
+        aadlen ? s.buf.handle : ZZ9K_INVALID_HANDLE, aad_off, aadlen,
+        s.buf.handle, key_off, keylen, s.buf.handle, flags);
   } else {
     built = zz9k_crypto_build_chacha20_poly1305_desc(
-        &desc, o->src.handle, 0, inlen, o->dst.handle, 0,
-        aadlen ? o->aad.handle : ZZ9K_INVALID_HANDLE, 0, aadlen,
-        o->key.handle, 0, o->nonce.handle, flags);
+        &desc, s.buf.handle, src_off, inlen, s.buf.handle, dst_off,
+        aadlen ? s.buf.handle : ZZ9K_INVALID_HANDLE, aad_off, aadlen,
+        s.buf.handle, key_off, s.buf.handle, flags);
   }
   if (!built) {
     goto out;
   }
   memset(&result, 0, sizeof(result));
-  if (zz9k_offload_run_aead(o->sdk, &desc, &result) == ZZ9K_STATUS_OK) {
-    memcpy(out, (const void *)o->dst.data, inlen);
+  status = zz9k_offload_run_aead(o->sdk, &desc, &result);
+  s.timed_out = status == ZZ9K_STATUS_TIMEOUT;
+  if (status == ZZ9K_STATUS_OK) {
+    memcpy(out, data + dst_off, inlen);
     if (!decrypt) {
-      memcpy(tag, (const unsigned char *)o->dst.data + inlen, 16);
+      memcpy(tag, data + dst_off + inlen, ZZ9K_OFFLOAD_TAG_BYTES);
     }
     rc = 1;
   }
 
 out:
-  o->in_use = 0;
+  zz9k_offload_finish(o, &s);
   return rc;
 }
 
@@ -374,31 +515,40 @@ int zz9k_offload_verify(void *vctx, unsigned int algorithm,
                         unsigned int siglen, const unsigned char *key,
                         unsigned int keylen, int *valid)
 {
-  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx);
+  ZZ9KOffloadSlab s;
+  ZZ9KOffloadCtx *o = zz9k_offload_acquire(vctx, &s);
   ZZ9KCryptoVerifyDesc desc;
+  uint32_t end = 0U;
+  uint32_t hash_off, sig_off, key_off;
+  unsigned char *data;
+  int status;
   int rc = -1;
 
   if (o == NULL) {
     return -1;
   }
-  if (!zz9k_offload_ensure(o, &o->small, 32U) ||
-      !zz9k_offload_ensure(o, &o->src, siglen) ||
-      !zz9k_offload_ensure(o, &o->key, keylen)) {
+  if (!zz9k_offload_place(&end, 32U, &hash_off) ||
+      !zz9k_offload_place(&end, siglen, &sig_off) ||
+      !zz9k_offload_place(&end, keylen, &key_off) ||
+      !zz9k_offload_slab(o, end, &s)) {
     goto out;
   }
-  memcpy((void *)o->small.data, hash, 32);
-  memcpy((void *)o->src.data, sig, siglen);
-  memcpy((void *)o->key.data, key, keylen);
-  if (!zz9k_crypto_build_verify_desc(&desc, algorithm, o->small.handle, 0, 32U,
-                                     o->src.handle, 0, siglen, o->key.handle,
-                                     0, keylen)) {
+  data = (unsigned char *)s.buf.data;
+  memcpy(data + hash_off, hash, 32);
+  memcpy(data + sig_off, sig, siglen);
+  memcpy(data + key_off, key, keylen);
+  if (!zz9k_crypto_build_verify_desc(&desc, algorithm, s.buf.handle, hash_off,
+                                     32U, s.buf.handle, sig_off, siglen,
+                                     s.buf.handle, key_off, keylen)) {
     goto out;
   }
-  if (zz9k_offload_run_verify(o->sdk, &desc, valid) == ZZ9K_STATUS_OK) {
+  status = zz9k_offload_run_verify(o->sdk, &desc, valid);
+  s.timed_out = status == ZZ9K_STATUS_TIMEOUT;
+  if (status == ZZ9K_STATUS_OK) {
     rc = 1;
   }
 
 out:
-  o->in_use = 0;
+  zz9k_offload_finish(o, &s);
   return rc;
 }

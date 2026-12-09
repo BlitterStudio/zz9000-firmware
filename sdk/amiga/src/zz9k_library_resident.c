@@ -116,8 +116,8 @@ static BPTR zz9k_lib_close(REG(a6, struct ZZ9KBase *base));
 static BPTR zz9k_lib_expunge(REG(a6, struct ZZ9KBase *base));
 static ULONG zz9k_lib_null(void);
 static struct ZZ9KBase *zz9k_lib_init(REG(a0, BPTR segment));
-static ULONG zz9k_lib_irq_isr(REG(a1, struct ZZ9KBase *base));
-static ULONG zz9k_lib_vblank_isr(REG(a1, struct ZZ9KBase *base));
+ULONG zz9k_lib_irq_isr(void);
+ULONG zz9k_lib_vblank_isr(void);
 static int zz9k_lib_wait_for_irq_event(ZZ9KLibrary *library,
                                        void *user_data);
 static void zz9k_lib_dispatcher_proc(void);
@@ -612,7 +612,22 @@ static const struct Resident zz9k_romtag __attribute__((used)) = {
   (APTR)zz9k_lib_init
 };
 
-static ULONG zz9k_lib_irq_isr(REG(a1, struct ZZ9KBase *base))
+/* Exec walks a server chain with `jsr (a5)` / `beq next`: it reads the Z
+ * flag a server returns with, not D0. A C return cannot promise a flag
+ * state, because restoring a saved data register after the result is set
+ * changes Z. A server that looks "handled" by accident hides the card from
+ * the servers behind it; the level then stays asserted and the machine
+ * locks. Exec is therefore given these frames, which set Z from the result
+ * of the C server. A1 (is_Data) passes through. */
+#define ZZ9K_LIB_INT_SERVER_FRAME(entry, server) \
+  __asm__("\t.even\n"                           \
+          "_" #entry ":\n"                      \
+          "\tjbsr\t_" #server "\n"              \
+          "\ttst.l\td0\n"                       \
+          "\trts\n")
+
+static ULONG __attribute__((used))
+zz9k_lib_irq_server(REG(a1, struct ZZ9KBase *base))
 {
   uint16_t status;
 
@@ -630,10 +645,12 @@ static ULONG zz9k_lib_irq_isr(REG(a1, struct ZZ9KBase *base))
   }
   return 1;
 }
+ZZ9K_LIB_INT_SERVER_FRAME(zz9k_lib_irq_isr, zz9k_lib_irq_server);
 
 /* INTB_VERTB is a real Amiga vblank source.  The board VBlank source is
  * optional and starts disabled, so it cannot drive the owner check. */
-static ULONG zz9k_lib_vblank_isr(REG(a1, struct ZZ9KBase *base))
+static ULONG __attribute__((used))
+zz9k_lib_vblank_server(REG(a1, struct ZZ9KBase *base))
 {
   if (!base) {
     return 0;
@@ -646,6 +663,7 @@ static ULONG zz9k_lib_vblank_isr(REG(a1, struct ZZ9KBase *base))
   }
   return 0;
 }
+ZZ9K_LIB_INT_SERVER_FRAME(zz9k_lib_vblank_isr, zz9k_lib_vblank_server);
 
 static void zz9k_lib_task_stamp_read(struct Task *task, ZZ9KTaskStamp *out)
 {

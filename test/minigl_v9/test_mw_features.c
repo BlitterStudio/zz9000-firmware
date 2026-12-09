@@ -1,0 +1,1104 @@
+/*
+ * The 30.6 wire features: the MW_LIMITS request, validation of the new state
+ * keys and opcodes, and CPU renderer pixels for user clip planes, stencil,
+ * logic op, polygon stipple, the accumulation buffer, 3D textures, raster
+ * images and per-texture palettes.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "mw_parse.h"
+#include "mw_ctx.h"
+#include "mw_host.h"
+#include "mw_types.h"
+
+#define SIZE 8
+/* A clear to 0.5 stores 127 (the colour conversion truncates). */
+#define GREY 127
+
+/* ------------------------------------------------------------------ */
+/* Packet builder                                                      */
+
+typedef struct {
+    uint8_t b[16384];
+    uint32_t len;
+    uint32_t count;
+} pk;
+
+static uint32_t F(float f)
+{
+    union { float f; uint32_t u; } v;
+
+    v.f = f;
+    return v.u;
+}
+
+static void pk_init(pk *p)
+{
+    memset(p->b, 0, 16);
+    mw_put_be32(p->b, MW_MAGIC);
+    mw_put_be32(p->b + 4, MW_VERSION);
+    p->len = 16;
+    p->count = 0;
+}
+
+static uint8_t *pk_begin(pk *p, uint32_t op, uint32_t payload)
+{
+    uint8_t *q = p->b + p->len;
+
+    assert(p->len + 8 + payload <= sizeof(p->b));
+    memset(q, 0, 8 + payload);
+    mw_put_be32(q, op);
+    mw_put_be32(q + 4, payload);
+    p->len += 8 + payload;
+    p->count++;
+    return q + 8;
+}
+
+static uint32_t pk_end(pk *p)
+{
+    mw_put_be32(p->b + 8, p->len);
+    mw_put_be32(p->b + 12, p->count);
+    return p->len;
+}
+
+static void pk_state(pk *p, uint32_t key, uint32_t n, const uint32_t *w)
+{
+    uint8_t *q = pk_begin(p, MW_STATE, 8 + 4 * n);
+    uint32_t i;
+
+    mw_put_be32(q, key);
+    mw_put_be32(q + 4, n);
+    for (i = 0; i < n; ++i)
+        mw_put_be32(q + 8 + 4 * i, w[i]);
+}
+
+static void pk_state1(pk *p, uint32_t key, uint32_t value)
+{
+    pk_state(p, key, 1, &value);
+}
+
+static void pk_state3(pk *p, uint32_t key, uint32_t a, uint32_t b, uint32_t c)
+{
+    const uint32_t w[3] = { a, b, c };
+
+    pk_state(p, key, 3, w);
+}
+
+static void pk_box(pk *p, uint32_t key, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    const uint32_t words[4] = { x, y, w, h };
+
+    pk_state(p, key, 4, words);
+}
+
+static void pk_clear(pk *p, uint32_t mask, float r, float g, float b)
+{
+    uint8_t *q = pk_begin(p, MW_CLEAR, 24);
+
+    mw_put_be32(q, mask);
+    mw_put_bef(q + 4, r);
+    mw_put_bef(q + 8, g);
+    mw_put_bef(q + 12, b);
+    mw_put_bef(q + 16, 1.0f);
+    mw_put_bef(q + 20, 1.0f);
+}
+
+static void pk_param(pk *p, uint32_t name, uint32_t pname, uint32_t value)
+{
+    uint8_t *q = pk_begin(p, MW_TEXTURE_PARAM, 12);
+
+    mw_put_be32(q, name);
+    mw_put_be32(q + 4, pname);
+    mw_put_be32(q + 8, value);
+}
+
+static void pk_filter(pk *p, uint32_t name, uint32_t min_filter, uint32_t mag_filter)
+{
+    pk_param(p, name, 0x2801, min_filter);
+    pk_param(p, name, 0x2800, mag_filter);
+}
+
+static void pk_stage(pk *p, uint32_t unit, uint32_t name, uint32_t target, uint32_t env)
+{
+    const uint32_t w[4] = { unit, name, target, env };
+
+    pk_state(p, MW_TEXTURE_STAGE, 4, w);
+}
+
+static void pk_accum(pk *p, uint32_t op, float value)
+{
+    uint8_t *q = pk_begin(p, MW_ACCUM, 8);
+
+    mw_put_be32(q, op);
+    mw_put_bef(q + 4, value);
+}
+
+/* Two triangles over the NDC rectangle (x0, y0)-(x1, y1) at depth z, one
+ * colour, unit 0 coordinates `tc` (S, T, R, Q per corner, corners counter-
+ * clockwise from (x0, y0)) or (0, 0, 0, 1). */
+static void pk_quad(pk *p, float x0, float y0, float x1, float y1, float z,
+                    const float rgba[4], const float tc[4][4])
+{
+    static const int corner[6] = { 0, 1, 2, 0, 2, 3 };
+    const float xy[4][2] = { { x0, y0 }, { x1, y0 }, { x1, y1 }, { x0, y1 } };
+    uint8_t *q = pk_begin(p, MW_DRAW_OBJECT, 8 + 6 * MW_OBJECT_BYTES);
+    int v, k;
+
+    mw_put_be32(q, 4);
+    mw_put_be32(q + 4, 6);
+    q += 8;
+    for (v = 0; v < 6; ++v, q += MW_OBJECT_BYTES) {
+        int at = corner[v];
+
+        mw_put_bef(q, xy[at][0]);
+        mw_put_bef(q + 4, xy[at][1]);
+        mw_put_bef(q + 8, z);
+        mw_put_bef(q + 12, 1.0f);
+        for (k = 0; k < 4; ++k)
+            mw_put_bef(q + 16 + 4 * k, rgba[k]);
+        for (k = 0; k < 4; ++k)
+            mw_put_bef(q + 32 + 4 * k, tc ? tc[at][k] : (k == 3 ? 1.0f : 0.0f));
+        mw_put_bef(q + 60, 1.0f);
+        mw_put_bef(q + 72, 1.0f);
+    }
+}
+
+static void pk_full(pk *p, float z, const float rgba[4])
+{
+    pk_quad(p, -1.0f, -1.0f, 1.0f, 1.0f, z, rgba, NULL);
+}
+
+/* One texture coordinate everywhere. */
+static void tc_const(float tc[4][4], float s, float t, float r, float q)
+{
+    int i;
+
+    for (i = 0; i < 4; ++i) {
+        tc[i][0] = s;
+        tc[i][1] = t;
+        tc[i][2] = r;
+        tc[i][3] = q;
+    }
+}
+
+static const float RED[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+static const float GREEN[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+static const float BLUE[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+static const float YELLOW[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+static const float WHITE[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+static void submit(mw_ctx *c, pk *p)
+{
+    assert(mw_host_submit(c, p->b, pk_end(p)) == MW_STATUS_OK);
+}
+
+static void run(mw_ctx *c, pk *p, uint8_t out[SIZE * SIZE * 4])
+{
+    pk_begin(p, MW_PRESENT, 0);
+    submit(c, p);
+    assert(mw_host_readback_rgba8(c, out, SIZE * SIZE * 4) == MW_STATUS_OK);
+}
+
+/* (x, y) is a window pixel: y counts from the bottom row. */
+static void expect_px(const uint8_t *out, int x, int y, int r, int g, int b, int tol,
+                      const char *what)
+{
+    const uint8_t *px = out + ((size_t)(SIZE - 1 - y) * SIZE + (size_t)x) * 4;
+
+    if (abs(px[0] - r) > tol || abs(px[1] - g) > tol || abs(px[2] - b) > tol) {
+        fprintf(stderr, "%s: pixel (%d,%d) is (%d,%d,%d), expected (%d,%d,%d)\n",
+                what, x, y, px[0], px[1], px[2], r, g, b);
+        abort();
+    }
+}
+
+/* Every pixel of window columns [x0, x1) is the colour. */
+static void expect_columns(const uint8_t *out, int x0, int x1, int r, int g, int b,
+                           const char *what)
+{
+    int x, y;
+
+    for (y = 0; y < SIZE; ++y)
+        for (x = x0; x < x1; ++x)
+            expect_px(out, x, y, r, g, b, 0, what);
+}
+
+/* The stencil values of window row y. */
+static void read_stencil_row(mw_ctx *c, int y, uint32_t values[SIZE])
+{
+    uint8_t request[24];
+    uint8_t reply[SIZE * 4];
+    uint32_t reply_bytes = 0;
+    int x;
+
+    mw_put_be32(request, MW_READ_PIXELS);
+    mw_put_be32(request + 4, MW_GL_STENCIL_INDEX);
+    mw_put_be32(request + 8, 0);
+    mw_put_be32(request + 12, (uint32_t)y);
+    mw_put_be32(request + 16, SIZE);
+    mw_put_be32(request + 20, 1);
+    assert(mw_host_request(c, request, sizeof(request), reply, sizeof(reply), &reply_bytes) ==
+           MW_STATUS_OK);
+    assert(reply_bytes == sizeof(reply));
+    for (x = 0; x < SIZE; ++x)
+        values[x] = mw_be32(reply + 4 * x);
+}
+
+static void expect_stencil_halves(mw_ctx *c, uint32_t left, uint32_t right, const char *what)
+{
+    uint32_t values[SIZE];
+    int x, y;
+
+    for (y = 0; y < SIZE; y += 7) {
+        read_stencil_row(c, y, values);
+        for (x = 0; x < SIZE; ++x) {
+            uint32_t want = x < SIZE / 2 ? left : right;
+
+            if (values[x] != want) {
+                fprintf(stderr, "%s: stencil (%d,%d) is %u, expected %u\n", what, x, y,
+                        (unsigned)values[x], (unsigned)want);
+                abort();
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* MW_LIMITS                                                           */
+
+static void test_limits_request(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t request[8] = { 0 };
+    uint8_t reply[32];
+    uint32_t reply_bytes = 0;
+
+    assert(c != NULL);
+    mw_put_be32(request, MW_LIMITS);
+    assert(mw_host_request(c, request, 4, reply, sizeof(reply), &reply_bytes) == MW_STATUS_OK);
+    assert(reply_bytes == MW_LIMITS_REPLY_BYTES);
+    assert(mw_be32(reply) == 8U);
+    assert(mw_be32(reply + 4) == 6U);
+    assert(mw_be32(reply + 8) == 128U);
+    assert(mw_be32(reply + 12) >= 16U);
+    assert(mw_host_request(c, request, 8, reply, sizeof(reply), &reply_bytes) == MW_STATUS_INVALID);
+    assert(mw_host_request(c, request, 4, reply, 12, &reply_bytes) == MW_STATUS_CAPACITY);
+    mw_host_destroy(c);
+    printf("PASS: test_limits_request\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Validation                                                          */
+
+static int state_ok(uint32_t key, uint32_t n, const uint32_t *w)
+{
+    static pk p;
+
+    pk_init(&p);
+    pk_state(&p, key, n, w);
+    return mw_validate_packet(p.b, pk_end(&p)) == MW_STATUS_OK;
+}
+
+static int command_ok(uint32_t opcode, const uint8_t *payload, uint32_t bytes)
+{
+    static pk p;
+
+    pk_init(&p);
+    memcpy(pk_begin(&p, opcode, bytes), payload, bytes);
+    return mw_validate_packet(p.b, pk_end(&p)) == MW_STATUS_OK;
+}
+
+static void test_validate_state_keys(void)
+{
+    uint32_t w[33];
+    unsigned i;
+
+    /* Clip plane: index 0..5, enabled 0/1, four finite coefficients. */
+    w[0] = 5; w[1] = 1; w[2] = F(1.0f); w[3] = F(0.0f); w[4] = F(-2.0f); w[5] = F(0.5f);
+    assert(state_ok(MW_CLIP_PLANE, 6, w));
+    assert(!state_ok(MW_CLIP_PLANE, 5, w));
+    w[0] = 6;
+    assert(!state_ok(MW_CLIP_PLANE, 6, w));
+    w[0] = 0; w[1] = 2;
+    assert(!state_ok(MW_CLIP_PLANE, 6, w));
+    w[1] = 1; w[3] = F(NAN);
+    assert(!state_ok(MW_CLIP_PLANE, 6, w));
+
+    /* Stencil words. */
+    w[0] = 1;
+    assert(state_ok(MW_STENCIL_TEST, 1, w));
+    w[0] = 2;
+    assert(!state_ok(MW_STENCIL_TEST, 1, w));
+    w[0] = 0x207; w[1] = (uint32_t)-5; w[2] = 0xffffffffU;
+    assert(state_ok(MW_STENCIL_FUNC, 3, w));
+    w[0] = 0x208;
+    assert(!state_ok(MW_STENCIL_FUNC, 3, w));
+    w[0] = MW_GL_KEEP; w[1] = MW_GL_INVERT; w[2] = MW_GL_REPLACE;
+    assert(state_ok(MW_STENCIL_OP, 3, w));
+    w[1] = MW_GL_ZERO; w[2] = MW_GL_DECR; w[0] = MW_GL_INCR;
+    assert(state_ok(MW_STENCIL_OP, 3, w));
+    w[2] = 0x8507; /* GL_INCR_WRAP is GL 1.4 */
+    assert(!state_ok(MW_STENCIL_OP, 3, w));
+    w[0] = 0x12345678U;
+    assert(state_ok(MW_STENCIL_WRITEMASK, 1, w));
+    assert(state_ok(MW_STENCIL_CLEAR, 1, w));
+    assert(!state_ok(MW_STENCIL_CLEAR, 2, w));
+
+    /* Logic op: GL_CLEAR .. GL_SET. */
+    w[0] = 1; w[1] = MW_GL_LOGIC_CLEAR;
+    assert(state_ok(MW_LOGIC_OP, 2, w));
+    w[1] = MW_GL_LOGIC_SET;
+    assert(state_ok(MW_LOGIC_OP, 2, w));
+    w[1] = MW_GL_LOGIC_SET + 1U;
+    assert(!state_ok(MW_LOGIC_OP, 2, w));
+    w[0] = 2; w[1] = MW_GL_LOGIC_COPY;
+    assert(!state_ok(MW_LOGIC_OP, 2, w));
+
+    /* Stipple: enable and 32 rows of any bits. */
+    w[0] = 1;
+    for (i = 1; i < 33; ++i)
+        w[i] = 0xdeadbeefU * i;
+    assert(state_ok(MW_POLYGON_STIPPLE, 33, w));
+    assert(!state_ok(MW_POLYGON_STIPPLE, 32, w));
+    w[0] = 3;
+    assert(!state_ok(MW_POLYGON_STIPPLE, 33, w));
+
+    /* Accumulation clear value and shared palette enable. */
+    w[0] = F(-1.0f); w[1] = F(0.5f); w[2] = F(2.0f); w[3] = F(0.0f);
+    assert(state_ok(MW_ACCUM_CLEAR, 4, w));
+    w[2] = F(INFINITY);
+    assert(!state_ok(MW_ACCUM_CLEAR, 4, w));
+    w[0] = 1;
+    assert(state_ok(MW_SHARED_PALETTE, 1, w));
+    w[0] = 2;
+    assert(!state_ok(MW_SHARED_PALETTE, 1, w));
+
+    /* Key 67 is not defined. */
+    w[0] = 0;
+    assert(!state_ok(67, 1, w));
+    printf("PASS: test_validate_state_keys\n");
+}
+
+static void test_validate_opcodes(void)
+{
+    uint8_t payload[2048];
+
+    /* MW_ACCUM: op GL_ACCUM .. GL_ADD, finite value. */
+    memset(payload, 0, sizeof(payload));
+    mw_put_be32(payload, MW_GL_RETURN);
+    mw_put_bef(payload + 4, 0.5f);
+    assert(command_ok(MW_ACCUM, payload, 8));
+    assert(!command_ok(MW_ACCUM, payload, 12));
+    mw_put_be32(payload, MW_GL_ACCUM_ADD + 1U);
+    assert(!command_ok(MW_ACCUM, payload, 8));
+    mw_put_be32(payload, MW_GL_MULT);
+    mw_put_bef(payload + 4, NAN);
+    assert(!command_ok(MW_ACCUM, payload, 8));
+
+    /* MW_TEXTURE_3D_IMAGE_RAW: 2x2x2 RGBA bytes. */
+    memset(payload, 0, sizeof(payload));
+    mw_put_be32(payload, 7);
+    mw_put_be32(payload + 8, 0x1908);
+    mw_put_be32(payload + 12, 2);
+    mw_put_be32(payload + 16, 2);
+    mw_put_be32(payload + 20, 2);
+    mw_put_be32(payload + 24, 0x1908);
+    mw_put_be32(payload + 28, 0x1401);
+    mw_put_be32(payload + 32, 32);
+    assert(command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36 + 32));
+    assert(!command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36 + 36));
+    mw_put_be32(payload + 32, 0); /* storage only */
+    assert(command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36));
+    mw_put_be32(payload + 32, 28);
+    assert(!command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36 + 28));
+    mw_put_be32(payload + 32, 0);
+    mw_put_be32(payload + 20, 129); /* past the reported size */
+    assert(!command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36));
+    mw_put_be32(payload + 20, 2);
+    mw_put_be32(payload + 8, 0x804e); /* not an internal format */
+    assert(!command_ok(MW_TEXTURE_3D_IMAGE_RAW, payload, 36));
+
+    /* MW_TEXTURE_3D_SUB_RAW: one 2x2x1 slice of GL_RGB bytes at z = 1. */
+    memset(payload, 0, sizeof(payload));
+    mw_put_be32(payload, 7);
+    mw_put_be32(payload + 16, 1);
+    mw_put_be32(payload + 20, 2);
+    mw_put_be32(payload + 24, 2);
+    mw_put_be32(payload + 28, 1);
+    mw_put_be32(payload + 32, 0x1907);
+    mw_put_be32(payload + 36, 0x1401);
+    mw_put_be32(payload + 40, 12);
+    assert(command_ok(MW_TEXTURE_3D_SUB_RAW, payload, 44 + 12));
+    mw_put_be32(payload + 40, 0);
+    assert(!command_ok(MW_TEXTURE_3D_SUB_RAW, payload, 44));
+    mw_put_be32(payload + 40, 12);
+    mw_put_be32(payload + 16, 128); /* z + depth past the reported size */
+    assert(!command_ok(MW_TEXTURE_3D_SUB_RAW, payload, 44 + 12));
+
+    /* MW_DRAW_IMAGE: the data length follows the kind. */
+    memset(payload, 0, sizeof(payload));
+    mw_put_bef(payload + 16, 1.0f);
+    mw_put_bef(payload + 20, -2.0f);
+    mw_put_be32(payload + 24, 33);
+    mw_put_be32(payload + 28, 2);
+    mw_put_be32(payload, MW_DRAW_IMAGE_RGBA8);
+    assert(command_ok(MW_DRAW_IMAGE, payload, 48 + 33 * 4 * 2));
+    mw_put_be32(payload, MW_DRAW_IMAGE_BITMAP);
+    assert(command_ok(MW_DRAW_IMAGE, payload, 48 + 2 * 4 * 2));
+    assert(!command_ok(MW_DRAW_IMAGE, payload, 48 + 1 * 4 * 2));
+    mw_put_be32(payload, MW_DRAW_IMAGE_DEPTH);
+    assert(command_ok(MW_DRAW_IMAGE, payload, 48 + 33 * 4 * 2));
+    mw_put_be32(payload, 3);
+    assert(!command_ok(MW_DRAW_IMAGE, payload, 48 + 33 * 4 * 2));
+    mw_put_be32(payload, MW_DRAW_IMAGE_DEPTH);
+    mw_put_bef(payload + 16, INFINITY);
+    assert(!command_ok(MW_DRAW_IMAGE, payload, 48 + 33 * 4 * 2));
+    mw_put_bef(payload + 16, 1.0f);
+    mw_put_bef(payload + 40, NAN);
+    assert(!command_ok(MW_DRAW_IMAGE, payload, 48 + 33 * 4 * 2));
+    mw_put_bef(payload + 40, 1.0f);
+    mw_put_be32(payload + 24, 0);
+    assert(!command_ok(MW_DRAW_IMAGE, payload, 48));
+
+    /* MW_COLOR_TABLE: a texture's own palette has a power-of-two width. */
+    memset(payload, 0, sizeof(payload));
+    mw_put_be32(payload, MW_GL_TEXTURE_2D);
+    mw_put_be32(payload + 4, 9);
+    mw_put_be32(payload + 16, 0x1908);
+    mw_put_be32(payload + 20, 0x1401);
+    mw_put_be32(payload + 12, 4);
+    mw_put_be32(payload + 24, 16);
+    assert(command_ok(MW_COLOR_TABLE, payload, 28 + 16));
+    mw_put_be32(payload + 12, 3);
+    mw_put_be32(payload + 24, 12);
+    assert(!command_ok(MW_COLOR_TABLE, payload, 28 + 12));
+    mw_put_be32(payload, MW_GL_SHARED_TEXTURE_PALETTE);
+    assert(command_ok(MW_COLOR_TABLE, payload, 28 + 12));
+    mw_put_be32(payload, 0x0de0); /* GL_TEXTURE_1D is not a palette target */
+    assert(!command_ok(MW_COLOR_TABLE, payload, 28 + 12));
+    printf("PASS: test_validate_opcodes\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Pixels                                                              */
+
+static void test_clip_planes(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    uint32_t plane[6] = { 2, 1, F(1.0f), F(0.0f), F(0.0f), F(0.0f) };
+    pk p;
+
+    /* x_eye >= 0 keeps the right half. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state(&p, MW_CLIP_PLANE, 6, plane);
+    pk_full(&p, 0.0f, RED);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, GREY, GREY, GREY, "clip plane keeps the left half clear");
+    expect_columns(out, SIZE / 2, SIZE, 255, 0, 0, "clip plane draws the right half");
+
+    /* Disabled again, the whole quad is drawn. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    plane[1] = 0;
+    pk_state(&p, MW_CLIP_PLANE, 6, plane);
+    pk_full(&p, 0.0f, RED);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 255, 0, 0, "disabled clip plane");
+    mw_host_destroy(c);
+    printf("PASS: test_clip_planes\n");
+}
+
+static void test_stencil(void)
+{
+    static const uint32_t no_color[4] = { 0, 0, 0, 0 };
+    static const uint32_t all_color[4] = { 1, 1, 1, 1 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    pk p;
+
+    /* Mark the left half with 1 without drawing colour, then draw where the
+     * stencil equals 1. */
+    pk_init(&p);
+    pk_clear(&p, 1 | 2 | 4, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x207, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_REPLACE);
+    pk_state(&p, MW_COLOR_MASK, 4, no_color);
+    pk_quad(&p, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, RED, NULL);
+    pk_state(&p, MW_COLOR_MASK, 4, all_color);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x202, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_KEEP);
+    pk_full(&p, 0.0f, BLUE);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 0, 0, 255, "stencil EQUAL 1 draws the marked half");
+    expect_columns(out, SIZE / 2, SIZE, GREY, GREY, GREY, "stencil EQUAL 1 keeps the rest");
+    expect_stencil_halves(c, 1, 0, "stencil REPLACE");
+
+    /* The value mask: (0x11 & 0x0f) == (1 & 0x0f). */
+    pk_init(&p);
+    pk_clear(&p, 1, 0.5f, 0.5f, 0.5f);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x202, 0x11, 0x0f);
+    pk_full(&p, 0.0f, GREEN);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 0, 255, 0, "stencil value mask");
+    expect_columns(out, SIZE / 2, SIZE, GREY, GREY, GREY, "stencil value mask elsewhere");
+
+    /* A stencil clear goes through the write mask. */
+    pk_init(&p);
+    pk_state1(&p, MW_STENCIL_WRITEMASK, 6);
+    pk_state1(&p, MW_STENCIL_CLEAR, 7);
+    pk_clear(&p, 4, 0.0f, 0.0f, 0.0f);
+    submit(c, &p);
+    expect_stencil_halves(c, 7, 6, "stencil clear write mask");
+
+    /* Depth fail, depth pass and stencil fail each take their operation. */
+    pk_init(&p);
+    pk_state1(&p, MW_STENCIL_WRITEMASK, 0xff);
+    pk_state1(&p, MW_STENCIL_CLEAR, 0);
+    pk_clear(&p, 1 | 2 | 4, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_DEPTH_TEST, 1);
+    pk_state1(&p, MW_STENCIL_TEST, 0);
+    pk_full(&p, -0.5f, GREEN);
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x207, 0, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_INCR, MW_GL_INVERT);
+    pk_quad(&p, -1.0f, -1.0f, 0.0f, 1.0f, 0.5f, RED, NULL);
+    pk_quad(&p, 0.0f, -1.0f, 1.0f, 1.0f, -0.9f, BLUE, NULL);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 0, 255, 0, "depth-failing fragments are not drawn");
+    expect_columns(out, SIZE / 2, SIZE, 0, 0, 255, "depth-passing fragments are drawn");
+    expect_stencil_halves(c, 1, 255, "stencil dpfail INCR and dppass INVERT");
+
+    pk_init(&p);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x200, 0, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_DECR, MW_GL_KEEP, MW_GL_KEEP);
+    pk_full(&p, -1.0f, RED);
+    submit(c, &p);
+    expect_stencil_halves(c, 0, 254, "stencil sfail DECR");
+    mw_host_destroy(c);
+    printf("PASS: test_stencil\n");
+}
+
+static void test_logic_op(void)
+{
+    static const uint32_t zero_factors[4] = { 0, 0, 0, 0 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    uint32_t op[2] = { 1, 0x1506 }; /* GL_XOR */
+    pk p;
+
+    /* The logic op replaces blending (here a blend that would write 0). */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_BLEND, 1);
+    pk_state(&p, MW_BLEND_FACTORS, 4, zero_factors);
+    pk_state(&p, MW_LOGIC_OP, 2, op);
+    pk_full(&p, 0.0f, YELLOW);
+    op[1] = MW_GL_INVERT;
+    pk_state(&p, MW_LOGIC_OP, 2, op);
+    pk_quad(&p, 0.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, NULL);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 255, 0, 0, "GL_XOR of yellow over green");
+    expect_columns(out, SIZE / 2, SIZE, 0, 255, 255, "GL_INVERT of the XOR result");
+
+    /* Disabled, the blend applies again. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.0f, 1.0f, 0.0f);
+    op[0] = 0;
+    pk_state(&p, MW_LOGIC_OP, 2, op);
+    pk_full(&p, 0.0f, YELLOW);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 0, 0, 0, "blend after the logic op is disabled");
+    mw_host_destroy(c);
+    printf("PASS: test_logic_op\n");
+}
+
+static void test_polygon_stipple(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    uint32_t stipple[33];
+    uint8_t *q;
+    int i, x, y;
+    pk p;
+
+    /* Even rows keep even columns; odd rows keep nothing. */
+    stipple[0] = 1;
+    for (i = 0; i < 32; ++i)
+        stipple[1 + i] = (i & 1) ? 0U : 0xaaaaaaaaU;
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state(&p, MW_POLYGON_STIPPLE, 33, stipple);
+    pk_full(&p, 0.0f, RED);
+    /* A line on window row 1 is not stippled. */
+    q = pk_begin(&p, MW_DRAW_OBJECT, 8 + 2 * MW_OBJECT_BYTES);
+    mw_put_be32(q, 1);
+    mw_put_be32(q + 4, 2);
+    for (i = 0; i < 2; ++i) {
+        uint8_t *v = q + 8 + i * MW_OBJECT_BYTES;
+
+        mw_put_bef(v, i ? 1.0f : -1.0f);
+        mw_put_bef(v + 4, -0.625f);
+        mw_put_bef(v + 12, 1.0f);
+        mw_put_bef(v + 24, 1.0f);
+        mw_put_bef(v + 28, 1.0f);
+        mw_put_bef(v + 44, 1.0f);
+        mw_put_bef(v + 60, 1.0f);
+    }
+    run(c, &p, out);
+    for (y = 0; y < SIZE; ++y)
+        for (x = 0; x < SIZE; ++x) {
+            if (y == 1)
+                expect_px(out, x, y, 0, 0, 255, 0, "lines ignore the stipple");
+            else if (!(y & 1) && !(x & 1))
+                expect_px(out, x, y, 255, 0, 0, 0, "stipple bit set");
+            else
+                expect_px(out, x, y, GREY, GREY, GREY, 0, "stipple bit clear");
+        }
+    mw_host_destroy(c);
+    printf("PASS: test_polygon_stipple\n");
+}
+
+static void test_accumulation(void)
+{
+    const uint32_t accum_clear[4] = { F(0.25f), F(0.5f), F(0.75f), F(1.0f) };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    pk p;
+
+    /* Half of red plus half of blue. */
+    pk_init(&p);
+    pk_clear(&p, 3, 1.0f, 0.0f, 0.0f);
+    pk_accum(&p, MW_GL_LOAD, 0.5f);
+    pk_clear(&p, 3, 0.0f, 0.0f, 1.0f);
+    pk_accum(&p, MW_GL_ACCUM, 0.5f);
+    pk_clear(&p, 3, 0.0f, 1.0f, 0.0f);
+    pk_accum(&p, MW_GL_RETURN, 1.0f);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 128, 0, 128, "GL_LOAD, GL_ACCUM and GL_RETURN");
+
+    /* GL_MULT and GL_RETURN within the scissor box. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_SCISSOR, 1);
+    pk_box(&p, MW_SCISSOR_BOX, 0, 0, SIZE / 2, SIZE);
+    pk_accum(&p, MW_GL_MULT, 2.0f);
+    pk_accum(&p, MW_GL_RETURN, 1.0f);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 255, 0, 255, "GL_MULT in the scissor box");
+    expect_columns(out, SIZE / 2, SIZE, 0, 255, 0, "GL_RETURN outside the scissor box");
+
+    /* GL_ADD on the left, an accumulation clear on the right, a full return. */
+    pk_init(&p);
+    pk_state1(&p, MW_SCISSOR, 0);
+    pk_clear(&p, 3, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_SCISSOR, 1);
+    pk_accum(&p, MW_GL_ACCUM_ADD, -1.0f);
+    pk_box(&p, MW_SCISSOR_BOX, SIZE / 2, 0, SIZE / 2, SIZE);
+    pk_state(&p, MW_ACCUM_CLEAR, 4, accum_clear);
+    pk_clear(&p, 8, 0.0f, 0.0f, 0.0f);
+    pk_state1(&p, MW_SCISSOR, 0);
+    pk_accum(&p, MW_GL_RETURN, 1.0f);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 0, 0, 0, "GL_ADD clamps the return to zero");
+    expect_columns(out, SIZE / 2, SIZE, 64, 128, 191, "accumulation clear value");
+    mw_host_destroy(c);
+    printf("PASS: test_accumulation\n");
+}
+
+/* A 2x2x2 RGBA texture: slice 0 red, slice 1 green. */
+static void pk_image_3d(pk *p, uint32_t name)
+{
+    uint8_t *q = pk_begin(p, MW_TEXTURE_3D_IMAGE_RAW, 36 + 32);
+    int i;
+
+    mw_put_be32(q, name);
+    mw_put_be32(q + 8, 0x1908);
+    mw_put_be32(q + 12, 2);
+    mw_put_be32(q + 16, 2);
+    mw_put_be32(q + 20, 2);
+    mw_put_be32(q + 24, 0x1908);
+    mw_put_be32(q + 28, 0x1401);
+    mw_put_be32(q + 32, 32);
+    for (i = 0; i < 8; ++i) {
+        q[36 + i * 4] = i < 4 ? 255 : 0;
+        q[36 + i * 4 + 1] = i < 4 ? 0 : 255;
+        q[36 + i * 4 + 3] = 255;
+    }
+}
+
+static void test_texture_3d(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    float tc[4][4];
+    uint8_t *q;
+    int i;
+    pk p;
+
+    /* Nearest: r selects the slice, r / q included. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_image_3d(&p, 7);
+    pk_filter(&p, 7, 0x2600, 0x2600);
+    pk_stage(&p, 0, 7, 3, MW_GL_REPLACE);
+    tc_const(tc, 0.5f, 0.5f, 0.25f, 1.0f);
+    pk_quad(&p, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, WHITE, tc);
+    tc_const(tc, 1.0f, 1.0f, 1.5f, 2.0f);
+    pk_quad(&p, 0.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, tc);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 255, 0, 0, "3D slice 0");
+    expect_columns(out, SIZE / 2, SIZE, 0, 255, 0, "3D slice 1 at r / q");
+
+    /* GL_TEXTURE_WRAP_R: r = 1.25 repeats to slice 0 or clamps to slice 1. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    tc_const(tc, 0.5f, 0.5f, 1.25f, 1.0f);
+    pk_quad(&p, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, WHITE, tc);
+    pk_param(&p, 7, MW_GL_TEXTURE_WRAP_R, MW_GL_CLAMP_TO_EDGE);
+    pk_quad(&p, 0.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, tc);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE / 2, 255, 0, 0, "GL_REPEAT in r");
+    expect_columns(out, SIZE / 2, SIZE, 0, 255, 0, "GL_CLAMP_TO_EDGE in r");
+
+    /* Linear: halfway between the slices. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_filter(&p, 7, 0x2601, 0x2601);
+    tc_const(tc, 0.5f, 0.5f, 0.5f, 1.0f);
+    pk_quad(&p, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, tc);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 128, 128, 0, "trilinear between slices");
+    expect_px(out, 0, 0, 128, 127, 0, 1, "trilinear between slices");
+
+    /* A sub-image replaces slice 1 with blue. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_filter(&p, 7, 0x2600, 0x2600);
+    q = pk_begin(&p, MW_TEXTURE_3D_SUB_RAW, 44 + 16);
+    mw_put_be32(q, 7);
+    mw_put_be32(q + 16, 1);
+    mw_put_be32(q + 20, 2);
+    mw_put_be32(q + 24, 2);
+    mw_put_be32(q + 28, 1);
+    mw_put_be32(q + 32, 0x1908);
+    mw_put_be32(q + 36, 0x1401);
+    mw_put_be32(q + 40, 16);
+    for (i = 0; i < 4; ++i) {
+        q[44 + i * 4 + 2] = 255;
+        q[44 + i * 4 + 3] = 255;
+    }
+    tc_const(tc, 0.5f, 0.5f, 0.75f, 1.0f);
+    pk_quad(&p, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, tc);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 0, 0, 255, "3D sub-image");
+
+    /* A generated chain halves the depth too: level 1 is the 1x1x1 mean. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_param(&p, 8, 0x8191, 1);
+    pk_image_3d(&p, 8);
+    pk_filter(&p, 8, 0x2700, 0x2600);
+    pk_stage(&p, 0, 8, 3, MW_GL_REPLACE);
+    for (i = 0; i < 4; ++i) {
+        tc[i][0] = (i == 1 || i == 2) ? 16.0f : 0.0f;
+        tc[i][1] = (i >= 2) ? 16.0f : 0.0f;
+        tc[i][2] = 0.25f;
+        tc[i][3] = 1.0f;
+    }
+    pk_quad(&p, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, tc);
+    run(c, &p, out);
+    expect_px(out, 3, 3, 128, 128, 0, 1, "generated 3D level 1");
+
+    /* A 2D stage leaves the 3D name untextured: the vertex colour shows. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_stage(&p, 0, 8, 1, MW_GL_REPLACE);
+    pk_quad(&p, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, YELLOW, tc);
+    run(c, &p, out);
+    expect_columns(out, 0, SIZE, 255, 255, 0, "3D name on a 2D stage");
+    mw_host_destroy(c);
+    printf("PASS: test_texture_3d\n");
+}
+
+static uint8_t *pk_image(pk *p, uint32_t kind, float x, float y, float z, float zx, float zy,
+                         uint32_t w, uint32_t h, const float rgba[4], uint32_t data_bytes)
+{
+    uint8_t *q = pk_begin(p, MW_DRAW_IMAGE, MW_DRAW_IMAGE_HEADER + data_bytes);
+    int k;
+
+    mw_put_be32(q, kind);
+    mw_put_bef(q + 4, x);
+    mw_put_bef(q + 8, y);
+    mw_put_bef(q + 12, z);
+    mw_put_bef(q + 16, zx);
+    mw_put_bef(q + 20, zy);
+    mw_put_be32(q + 24, w);
+    mw_put_be32(q + 28, h);
+    for (k = 0; k < 4; ++k)
+        mw_put_bef(q + 32 + 4 * k, rgba[k]);
+    return q + MW_DRAW_IMAGE_HEADER;
+}
+
+static void test_draw_image(void)
+{
+    /* Rows bottom first: red, green / blue, white. */
+    static const uint8_t pixels[16] = {
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255
+    };
+    const uint32_t alpha_func[2] = { 0x204, F(0.5f) };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    uint8_t *data;
+    pk p;
+
+    /* RGBA8 at (2, 2), zoom 2: each image pixel covers 2x2 window pixels. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2.0f, 2.0f, 0.0f, 2.0f, 2.0f, 2, 2, WHITE, 16);
+    memcpy(data, pixels, sizeof(pixels));
+    run(c, &p, out);
+    expect_px(out, 2, 2, 255, 0, 0, 0, "zoomed image pixel (0,0)");
+    expect_px(out, 3, 3, 255, 0, 0, 0, "zoomed image pixel (0,0)");
+    expect_px(out, 4, 2, 0, 255, 0, 0, "zoomed image pixel (1,0)");
+    expect_px(out, 2, 5, 0, 0, 255, 0, "zoomed image pixel (0,1)");
+    expect_px(out, 5, 5, 255, 255, 255, 0, "zoomed image pixel (1,1)");
+    expect_px(out, 1, 2, GREY, GREY, GREY, 0, "left of the image");
+    expect_px(out, 6, 5, GREY, GREY, GREY, 0, "right of the image");
+
+    /* Negative x zoom mirrors from x = 6; the alpha test drops alpha 0. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_ALPHA_TEST, 1);
+    pk_state(&p, MW_ALPHA_FUNC, 2, alpha_func);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 6.0f, 0.0f, 0.0f, -2.0f, 1.0f, 2, 2, WHITE, 16);
+    memcpy(data, pixels, sizeof(pixels));
+    data[3] = 0;
+    run(c, &p, out);
+    expect_px(out, 5, 0, GREY, GREY, GREY, 0, "alpha-tested image pixel");
+    expect_px(out, 3, 0, 0, 255, 0, 0, "mirrored image pixel (1,0)");
+    expect_px(out, 5, 1, 0, 0, 255, 0, "mirrored image pixel (0,1)");
+    expect_px(out, 2, 1, 255, 255, 255, 0, "mirrored image pixel (1,1)");
+    expect_px(out, 6, 1, GREY, GREY, GREY, 0, "right of the mirrored image");
+
+    /* Negative zoom with edges directly on pixel centres: [lo, hi) owns the
+     * lower edge and excludes the upper edge, for outer and internal edges. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_ALPHA_TEST, 0);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2.5f, 2.5f, 0.0f, -1.0f, -1.0f, 1, 1, WHITE, 4);
+    memcpy(data, pixels + 12, 4); /* white */
+    run(c, &p, out);
+    expect_px(out, 1, 1, 255, 255, 255, 0, "negative-zoom 1x1 lower centre");
+    expect_px(out, 2, 1, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper x edge");
+    expect_px(out, 1, 2, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper y edge");
+    expect_px(out, 2, 2, GREY, GREY, GREY, 0, "negative-zoom 1x1 upper corner");
+
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 3.5f, 3.5f, 0.0f, -1.0f, -1.0f, 2, 2, WHITE, 16);
+    memcpy(data, pixels, sizeof(pixels));
+    run(c, &p, out);
+    expect_px(out, 2, 2, 255, 0, 0, 0, "negative-zoom 2x2 pixel (0,0)");
+    expect_px(out, 1, 2, 0, 255, 0, 0, "negative-zoom 2x2 pixel (1,0)");
+    expect_px(out, 2, 1, 0, 0, 255, 0, "negative-zoom 2x2 pixel (0,1)");
+    expect_px(out, 1, 1, 255, 255, 255, 0, "negative-zoom 2x2 pixel (1,1)");
+    expect_px(out, 3, 2, GREY, GREY, GREY, 0, "negative-zoom 2x2 right edge");
+    expect_px(out, 2, 3, GREY, GREY, GREY, 0, "negative-zoom 2x2 top edge");
+    expect_px(out, 0, 1, GREY, GREY, GREY, 0, "negative-zoom 2x2 left of image");
+    expect_px(out, 1, 0, GREY, GREY, GREY, 0, "negative-zoom 2x2 below image");
+
+    /* A bitmap: bit 31 of the row word is its leftmost pixel. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_ALPHA_TEST, 0);
+    data = pk_image(&p, MW_DRAW_IMAGE_BITMAP, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 3, 1, YELLOW, 4);
+    mw_put_be32(data, 0xa0000000U);
+    run(c, &p, out);
+    expect_px(out, 1, 1, 255, 255, 0, 0, "bitmap bit 0");
+    expect_px(out, 2, 1, GREY, GREY, GREY, 0, "bitmap bit 1");
+    expect_px(out, 3, 1, 255, 255, 0, 0, "bitmap bit 2");
+
+    /* Depth data: written through the depth test, then tested against. */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_DEPTH_TEST, 1);
+    data = pk_image(&p, MW_DRAW_IMAGE_DEPTH, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 2, 1, RED, 8);
+    mw_put_bef(data, 0.2f);
+    mw_put_bef(data + 4, 0.8f);
+    pk_full(&p, 0.0f, GREEN);
+    run(c, &p, out);
+    expect_px(out, 0, 0, 255, 0, 0, 0, "image depth 0.2 stays in front");
+    expect_px(out, 1, 0, 0, 255, 0, 0, "image depth 0.8 is behind");
+    expect_px(out, 2, 0, 0, 255, 0, 0, "outside the depth image");
+
+    /* Depth 1.0 on a 24-bit attachment must clamp to 0xffffff, not round up to
+     * 0x1000000 (which fails GL_LEQUAL against a 1.0 clear and wraps to 0 on
+     * 3-byte storage). */
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_DEPTH_TEST, 1);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x203); /* GL_LEQUAL */
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1, 1, WHITE, 4);
+    memcpy(data, pixels, 4); /* red */
+    data = pk_image(&p, MW_DRAW_IMAGE_DEPTH, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1, 1, GREEN, 4);
+    mw_put_bef(data, 1.0f);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x207); /* GL_ALWAYS */
+    data = pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1, 1, WHITE, 4);
+    data[0] = 255; data[1] = 255; data[2] = 0; data[3] = 255;
+    run(c, &p, out);
+    expect_px(out, 0, 0, 255, 0, 0, 0, "RGBA8 image at z=1 passes GL_LEQUAL");
+    expect_px(out, 1, 0, 0, 255, 0, 0, "DEPTH image at z=1 passes GL_LEQUAL");
+    expect_px(out, 2, 0, 255, 255, 0, 0, "RGBA8 image at z=1 with GL_ALWAYS");
+    pk_init(&p);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x201); /* GL_LESS */
+    pk_full(&p, 0.0f, BLUE);
+    run(c, &p, out);
+    expect_px(out, 0, 0, 0, 0, 255, 0, "z=1 RGBA8 depth did not wrap to 0");
+    expect_px(out, 1, 0, 0, 0, 255, 0, "z=1 DEPTH depth did not wrap to 0");
+    expect_px(out, 2, 0, 0, 0, 255, 0, "z=1 GL_ALWAYS depth did not wrap to 0");
+
+    /* The stencil test and logic op apply to images too. */
+    pk_init(&p);
+    pk_clear(&p, 3 | 4, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_DEPTH_TEST, 0);
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x207, 3, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_REPLACE);
+    {
+        const uint32_t xor_op[2] = { 1, 0x1506 };
+
+        pk_state(&p, MW_LOGIC_OP, 2, xor_op);
+    }
+    data = pk_image(&p, MW_DRAW_IMAGE_BITMAP, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1, 1, YELLOW, 4);
+    mw_put_be32(data, 0x80000000U);
+    run(c, &p, out);
+    expect_px(out, 0, 0, 255, 0, 0, 0, "logic op on a bitmap");
+    expect_px(out, 1, 0, 0, 255, 0, 0, "next to the bitmap");
+    {
+        uint32_t values[SIZE];
+
+        read_stencil_row(c, 0, values);
+        assert(values[0] == 3U && values[1] == 0U);
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_draw_image\n");
+}
+
+/* A 1x1 GL_COLOR_INDEX texture holding index 1. */
+static void pk_index_texture(pk *p, uint32_t name)
+{
+    uint8_t *q = pk_begin(p, MW_TEXTURE_IMAGE_RAW, 56 + 4);
+
+    mw_put_be32(q, name);
+    mw_put_be32(q + 8, 0x1908);
+    mw_put_be32(q + 12, 1);
+    mw_put_be32(q + 16, 1);
+    mw_put_be32(q + 20, MW_GL_COLOR_INDEX);
+    mw_put_be32(q + 24, 0x1401);
+    mw_put_be32(q + 28, 1);
+    mw_put_be32(q + 52, 1);
+    q[56] = 1;
+}
+
+/* Entries 0 and 1 of a palette: `target` names the table, `name` the
+ * texture for GL_TEXTURE_2D. */
+static void pk_palette(pk *p, uint32_t target, uint32_t name, const uint8_t rgba[8])
+{
+    uint8_t *q = pk_begin(p, MW_COLOR_TABLE, 28 + 8);
+
+    mw_put_be32(q, target);
+    mw_put_be32(q + 4, name);
+    mw_put_be32(q + 8, 0x1908);
+    mw_put_be32(q + 12, 2);
+    mw_put_be32(q + 16, 0x1908);
+    mw_put_be32(q + 20, 0x1401);
+    mw_put_be32(q + 24, 8);
+    memcpy(q + 28, rgba, 8);
+}
+
+static void palette_scene(mw_ctx *c, uint32_t shared, uint8_t out[SIZE * SIZE * 4])
+{
+    pk p;
+
+    pk_init(&p);
+    pk_clear(&p, 3, 0.5f, 0.5f, 0.5f);
+    pk_state1(&p, MW_SHARED_PALETTE, shared);
+    pk_stage(&p, 0, 9, 1, MW_GL_REPLACE);
+    pk_quad(&p, -1.0f, -1.0f, 0.0f, 1.0f, 0.0f, WHITE, NULL);
+    pk_stage(&p, 0, 10, 1, MW_GL_REPLACE);
+    pk_quad(&p, 0.0f, -1.0f, 1.0f, 1.0f, 0.0f, WHITE, NULL);
+    run(c, &p, out);
+}
+
+static void test_paletted_textures(void)
+{
+    static const uint8_t shared[8] = { 255, 0, 0, 255, 0, 255, 0, 255 };
+    static const uint8_t own[8] = { 0, 0, 255, 255, 255, 255, 0, 255 };
+    static const uint8_t own2[8] = { 0, 0, 0, 255, 255, 0, 255, 255 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    pk p;
+
+    /* Both textures read the shared palette: index 1 is green. */
+    pk_init(&p);
+    pk_palette(&p, MW_GL_SHARED_TEXTURE_PALETTE, 0, shared);
+    pk_index_texture(&p, 9);
+    pk_filter(&p, 9, 0x2600, 0x2600);
+    pk_index_texture(&p, 10);
+    pk_filter(&p, 10, 0x2600, 0x2600);
+    submit(c, &p);
+    palette_scene(c, 0, out);
+    expect_columns(out, 0, SIZE, 0, 255, 0, "shared palette");
+
+    /* Texture 9 gets its own palette: index 1 is yellow there. */
+    pk_init(&p);
+    pk_palette(&p, MW_GL_TEXTURE_2D, 9, own);
+    submit(c, &p);
+    palette_scene(c, 0, out);
+    expect_columns(out, 0, SIZE / 2, 255, 255, 0, "own palette");
+    expect_columns(out, SIZE / 2, SIZE, 0, 255, 0, "texture without its own palette");
+
+    /* GL_SHARED_TEXTURE_PALETTE_EXT overrides it, and gives it back. */
+    palette_scene(c, 1, out);
+    expect_columns(out, 0, SIZE, 0, 255, 0, "shared palette enabled");
+    palette_scene(c, 0, out);
+    expect_columns(out, 0, SIZE / 2, 255, 255, 0, "shared palette disabled again");
+
+    /* A new own palette re-expands; a new shared one leaves it alone. */
+    pk_init(&p);
+    pk_palette(&p, MW_GL_TEXTURE_2D, 9, own2);
+    pk_palette(&p, MW_GL_SHARED_TEXTURE_PALETTE, 0, own);
+    submit(c, &p);
+    palette_scene(c, 0, out);
+    expect_columns(out, 0, SIZE / 2, 255, 0, 255, "replaced own palette");
+    expect_columns(out, SIZE / 2, SIZE, 255, 255, 0, "replaced shared palette");
+    mw_host_destroy(c);
+    printf("PASS: test_paletted_textures\n");
+}
+
+int main(void)
+{
+    test_limits_request();
+    test_validate_state_keys();
+    test_validate_opcodes();
+    test_clip_planes();
+    test_stencil();
+    test_logic_op();
+    test_polygon_stipple();
+    test_accumulation();
+    test_texture_3d();
+    test_draw_image();
+    test_paletted_textures();
+    printf("All 30.6 feature tests PASSED!\n");
+    return 0;
+}

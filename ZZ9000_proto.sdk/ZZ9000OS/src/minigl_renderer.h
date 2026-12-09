@@ -10,11 +10,23 @@
 
 #include <stdint.h>
 
-#define ZZ9K_MINIGL_MAX_WIDTH 1024U
-#define ZZ9K_MINIGL_MAX_HEIGHT 768U
+/* Largest render target: RasterIX's X and Y resolution registers have 11
+ * bits and its framebuffer pixel index and OP_FRAMEBUFFER size field have
+ * 20 (RENDER_CONFIG_X_SIZE and OP_FRAMEBUFFER_SIZE_SIZE in
+ * rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh).  1280x720 and
+ * 1280x800 fit; 1024x1024 and 1280x1024 do not. */
+#define ZZ9K_MINIGL_MAX_SIDE 0x7ffU
+#define ZZ9K_MINIGL_MAX_PIXELS 0xfffffU
 #define MINIGL_RASTER_STAGING_SLOT_BYTES (2U * 1024U * 1024U)
 #define ZZ9K_MINIGL_MAX_TEXTURES 1024U
 #define ZZ9K_MINIGL_MAX_MIP_LEVELS 16U
+
+static inline int minigl_target_size_valid(uint32_t width, uint32_t height)
+{
+    return width != 0U && height != 0U &&
+           width <= ZZ9K_MINIGL_MAX_SIDE && height <= ZZ9K_MINIGL_MAX_SIDE &&
+           width * height <= ZZ9K_MINIGL_MAX_PIXELS;
+}
 
 
 /* Renderer-internal normalized vertex record, independent of any guest ABI. */
@@ -59,7 +71,14 @@ enum {
      * the numbers above are exported through the status block and the
      * profile line. */
     ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0 = 13,
-    ZZ9K_MGL_FALLBACK_MAX = 14
+    /* Wire state only the CPU renders (ZZ9KMiniGLPacketSetState
+     * feature_flags), and raster images. */
+    ZZ9K_MGL_FALLBACK_STENCIL = 14,
+    ZZ9K_MGL_FALLBACK_LOGIC_OP = 15,
+    ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE = 16,
+    ZZ9K_MGL_FALLBACK_TEXTURE_3D = 17,
+    ZZ9K_MGL_FALLBACK_DRAW_IMAGE = 18,
+    ZZ9K_MGL_FALLBACK_MAX = 19
 };
 
 #define ZZ9K_MGL_WIRE_TEXTURE_2D 0x0DE1U
@@ -146,7 +165,14 @@ typedef struct ZZ9KMiniGLPacketSetState {
     /* Unit 0 and 1 LOD bias as the CPU renderer applies it (limited to the
      * reported range), zero for a disabled unit. */
     float lod_bias[2];
+    /* ZZ9K_MGL_FEATURE_* bits: enabled wire state that only the CPU renders. */
+    uint32_t feature_flags;
 } ZZ9KMiniGLPacketSetState;
+
+#define ZZ9K_MGL_FEATURE_STENCIL (1U << 0)    /* wire stencil test, 8-bit CPU buffer */
+#define ZZ9K_MGL_FEATURE_LOGIC_OP (1U << 1)
+#define ZZ9K_MGL_FEATURE_STIPPLE (1U << 2)    /* polygon stipple */
+#define ZZ9K_MGL_FEATURE_TEXTURE_3D (1U << 3) /* an enabled unit samples a 3D texture */
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U
 #define ZZ9K_MGL_TEXFMT_RGB565 1U

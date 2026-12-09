@@ -1278,8 +1278,19 @@ void isr_video(void *dummy) {
 	if (vblank)
 		overlay_vblank_rearm();
 
-	// on vblanks, handle arm cache flush, amiga interrupts and sprites
-	if (!vblank || (vs.split_pos == 0)) {
+	/* Once per frame: cache flush, sprite and split position. With a
+	 * split this runs on the split-line interrupt, after the buffer
+	 * switch. That interrupt reads as vblank or does not arrive at all
+	 * when the programmed line is outside the picture, which a mode set
+	 * under an existing split can cause. A vblank that follows no
+	 * split-line interrupt therefore does the work itself: otherwise
+	 * nothing would flush, move the pointer or reprogram the line again,
+	 * and an Amiga reset would not end that state either. */
+	static int split_irq_seen;
+	int frame_work = !vblank || vs.split_pos == 0 || !split_irq_seen;
+
+	split_irq_seen = !vblank;
+	if (frame_work) {
 		// flush the data caches synchronized to full frames. this is NOT
 		// only for ARM-written video data: the Zorro bridge enters the PS
 		// through the cache-coherent ACP port, so Amiga reads/writes of
@@ -1316,10 +1327,20 @@ void isr_video(void *dummy) {
 		}
 		sprite_request_update_pos = 0;
 
-		// handle screen dragging
-		if (vs.split_request_pos != vs.split_pos) {
-			int scale = (int)video_vertical_scale_factor(vs.scalemode);
-			vs.split_pos = vs.split_request_pos * scale;
+		/* Screen dragging. The driver gives the split row in screen
+		 * lines and the formatter compares output lines. Both the
+		 * scale and the picture height change with the mode, so the
+		 * line is derived again on every pass. Capture has no split,
+		 * and a line at or below the end of the picture would never
+		 * interrupt inside it. */
+		uint32_t split_line = videocap_enabled ? 0U :
+			vs.split_request_pos *
+			video_vertical_scale_factor((uint32_t)vs.scalemode);
+
+		if (split_line >= vs.vmode_vsize)
+			split_line = 0U;
+		if (split_line != vs.split_pos) {
+			vs.split_pos = (uint16_t)split_line;
 			video_formatter_write(vs.split_pos, MNTVF_OP_REPORT_LINE);
 		}
 	}

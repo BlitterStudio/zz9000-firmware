@@ -12,6 +12,7 @@
 #include <libraries/aar_zz9000.h>
 
 #include "aar_core.h"
+#include "aar_diag_zz9000.h"
 #include "aar_plat.h"
 #include "aar_zz9000.h"
 
@@ -282,6 +283,8 @@ static int zz_query(struct aar_plat *p, struct aar_plat_query *q)
 		q->groups |= AAR_GROUP_AUDIO;
 	if (qi.caps & ZZAPP_CAP_GL)
 		q->groups |= AAR_GROUP_GL;
+	if (qi.caps & ZZAPP_CAP_NET)
+		q->groups |= AAR_GROUP_NET;
 	q->queue_depth = qi.queue_depth;
 	q->platform[AAR_ZZ9000_INFO_RECORDS_FREE] = qi.records_free;
 	q->platform[AAR_ZZ9000_INFO_TABLES_FREE] = qi.tables_free;
@@ -826,6 +829,12 @@ static LONG ext_surface_free(ULONG handle)
 	return s->board.surface_free(s->board.user, handle);
 }
 
+#if AAR_ZZ9000_AMIGA
+static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base);
+static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
+			     ULONG dst_pitch, ULONG row_bytes, ULONG rows);
+#endif
+
 static aar_client_ext_zz9000 zz_ext = {
 	sizeof(aar_client_ext_zz9000),
 	0u,
@@ -834,9 +843,16 @@ static aar_client_ext_zz9000 zz_ext = {
 	/* The two that take a handle act on the core's own state. The log sink
 	 * is not in this table: AARSetLogSink is a call of the base library. */
 	aar_core_ext_stats,
-	aar_core_ext_lease_pause,
+	aar_core_lease_pause,
 	ext_surface_alloc,
 	ext_surface_free,
+#if AAR_ZZ9000_AMIGA
+	ext_surface_can_copy,
+	ext_surface_copy,
+#else
+	NULL,
+	NULL,
+#endif
 };
 
 static const void *zz_ext_get(struct aar_plat *p, uint32_t ext_id)
@@ -932,6 +948,7 @@ struct aar_plat *aar_plat_get(void)
 #include <proto/zz9k.h>
 #include "zz9k/library_vectors.h"
 #include "zz9k/request.h"
+#include "zz_regs.h"
 
 #define ZZ_LONG_OP_MS         120000UL
 #define ZZ_MIN_REVISION       36
@@ -1132,6 +1149,78 @@ static int amiga_token(void *user, const volatile void *ptr, uint32_t bytes,
 		return AAR_E_INVAL;
 	*token = address - a->base;
 	return AAR_OK;
+}
+
+static uint32_t amiga_window_copy_status(const zz_amiga *a)
+{
+	return *(volatile uint32_t *)(uintptr_t)
+		(a->base + REG_ZZ_AAR_WINDOW_COPY_STATUS);
+}
+
+static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t from;
+
+	/* board_attach found the Zorro III ConfigDev. P96 reports the
+	 * start of its VRAM, not the AutoConfig base of the registers. */
+	if (!zz.attached || a->size <= ZZ9K_AMIGA_MEMORY_OFFSET ||
+	    (uintptr_t)screen_board_mem_base != a->base + ZZ9K_AMIGA_MEMORY_OFFSET)
+		return AAR_E_NOSYS;
+	if (amiga_token(a, src, 1u, &from) != AAR_OK ||
+	    from < ZZ9K_AMIGA_MEMORY_OFFSET)
+		return AAR_E_INVAL;
+	return (amiga_window_copy_status(a) & 0xffff0000u) ==
+		ZZ_AAR_WINDOW_COPY_MAGIC ? AAR_OK : AAR_E_NOSYS;
+}
+
+static inline void amiga_window_copy_word(uintptr_t base, unsigned reg, uint16_t value)
+{
+	*(volatile uint16_t *)(base + reg) = value;
+}
+
+static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
+			     ULONG dst_pitch, ULONG row_bytes, ULONG rows)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t src_bytes, dst_bytes, from, to, status;
+	uintptr_t base;
+
+	if (!zz.attached)
+		return AAR_E_NOSYS;
+	/* Check the wire field widths and the limits in aar_window_copy.h.
+	 * With these bounds, neither span calculation can overflow. */
+	if (rows == 0u || rows > 4096u || row_bytes == 0u || row_bytes > 16384u ||
+	    src_pitch < row_bytes || src_pitch > UINT16_MAX ||
+	    dst_pitch < row_bytes || dst_pitch > UINT16_MAX)
+		return AAR_E_INVAL;
+	src_bytes = (rows - 1u) * src_pitch + row_bytes;
+	dst_bytes = (rows - 1u) * dst_pitch + row_bytes;
+	if (amiga_token(a, src, src_bytes, &from) != AAR_OK ||
+	    amiga_token(a, dst, dst_bytes, &to) != AAR_OK ||
+	    from < ZZ9K_AMIGA_MEMORY_OFFSET || to < ZZ9K_AMIGA_MEMORY_OFFSET ||
+	    (from < to + dst_bytes && to < from + src_bytes))
+		return AAR_E_INVAL;
+
+	/* The caller qualified its screen and keeps both buffers live. The
+	 * row count commits the copy. Read status before another task may
+	 * write this packet or P96 reuses the destination bitmap. */
+	base = a->base;
+	Forbid();
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_HI, (uint16_t)(from >> 16));
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_LO, (uint16_t)from);
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_HI, (uint16_t)(to >> 16));
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_LO, (uint16_t)to);
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH, (uint16_t)src_pitch);
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_PITCH, (uint16_t)dst_pitch);
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES, (uint16_t)row_bytes);
+	amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_ROWS, (uint16_t)rows);
+	status = amiga_window_copy_status(a);
+	Permit();
+	if ((status & 0xffff0000u) != ZZ_AAR_WINDOW_COPY_MAGIC)
+		return AAR_E_NOSYS;
+	return status == (ZZ_AAR_WINDOW_COPY_MAGIC | ZZ_AAR_WINDOW_COPY_OK) ?
+		AAR_OK : AAR_E_INVAL;
 }
 
 /* One allocation of the card's shared heap (zz9k.library ZZ9KAllocShared, the

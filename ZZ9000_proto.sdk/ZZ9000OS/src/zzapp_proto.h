@@ -59,6 +59,7 @@
 #define ZZAPP_CAP_AUDIO            (1u << 2)
 #define ZZAPP_CAP_GL               (1u << 3)
 #define ZZAPP_CAP_CLUT8            (1u << 4)
+#define ZZAPP_CAP_NET              (1u << 5)
 
 /* Status of a request whose handle is not the live one. Matches
  * SDK_STATUS_BAD_HANDLE. */

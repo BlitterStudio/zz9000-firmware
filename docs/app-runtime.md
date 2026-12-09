@@ -288,11 +288,13 @@ not yield remains subject to the API watchdog rather than a scheduler preemption
 
 File and directory operations, `aar_file_request`, `aar_requester`, console
 read and backpressure, display open, flip and menu updates, non-host audio
-open and close, `aar_msg_wait`, and sleep park the caller at the SVC handoff.
+open and close, `aar_msg_wait`, network calls that wait, and sleep park the
+caller at the SVC handoff.
 `aar_gl_swap` parks through its flip.
 Completion wakes the record READY. File and directory I/O waits with a
 deadline wake TIMEOUT after 30 seconds and return `AAR_E_TIMEDOUT`. Native
-requesters and menu updates have no deadline and park only the calling app.
+requesters, menu updates, and network requests have no firmware deadline and
+park only the calling app. Network timeouts are handled by the client.
 
 On a latched stop (the client's `STOP` or its stop word), the core-1 service pass
 wakes every parked wait except core 0's bounded audio handoff. A waiter
@@ -646,8 +648,10 @@ platform adapter rejects a different version before claiming a slot.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
 `AAR_GROUP_INPUT` and `AAR_GROUP_SERVICES` always, and `AAR_GROUP_DISPLAY`,
-`AAR_GROUP_AUDIO`, `AAR_GROUP_GL` when the client capability word has the
-matching bit. The mask is authoritative in both directions (spec 3.3 rule 2):
+`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
+capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
+`aar.library` report `AAR_GROUP_NET`. The mask is authoritative in both
+directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
 no slots. `audio_stats` is `NULL`. On the card route the runtime counts
@@ -663,6 +667,15 @@ plays at 48,000 Hz. A 22,050 or 44,100 Hz stream needs one of the fabric's
 two converter slots, shared with other fabric producers, and gets
 `AAR_E_BUSY` when both are in use. A 48,000 Hz stream bypasses conversion
 and can open if a card stream slot is free.
+
+The card route pulls an app ring in whole periods of `rate / 50` frames (882
+at 44,100 Hz) and counts a period it had to leave silent as a played
+underrun. When a tail shorter than a period is still queued and the write
+cursor is unchanged across two consecutive audio interrupts, the fabric
+plays the tail zero-padded without counting an underrun for that period.
+The startup check before the first interrupt does not start that timer.
+Short sounds can play and a stream can drain while its ring stays open.
+`aar_audio_close` detaches immediately and drops any audio still queued.
 
 On the `AUDIO=AHI` route, the runtime names the ring and its rate in
 `AUDIO_OPEN`. The launcher echoes that rate and sends it to `ahi.device`
@@ -715,6 +728,49 @@ present. If the client never replies or a LATEST frame never latches within
 30 s, firmware records a timeout result without releasing the buffer.
 An acknowledgement timestamp is not a physical scanout measurement.
 
+**Same-format window copy.** On Zorro III, an AAR client can stage a
+same-format window frame in a Picasso96 bitmap without reading the pixels
+over Zorro. The app keeps its stable display buffer. The client locks its
+staging bitmap for the copy,
+then uses Picasso96 `BltBitMapRastPort` to draw into the window with the
+normal layer clipping. The firmware copy does not convert pixels, manage
+layers, or acknowledge the app's flip.
+
+The private register block starts at `cd_BoardAddr + 0x11c`, in the
+firmware-serviced register page rather than the direct FPGA register page.
+The offsets below are relative to `cd_BoardAddr`. The client checks support
+with an aligned 32-bit read of `0x12c`; the upper word must be `0x4152`.
+Zorro II and older firmware return zero there. This check is independent
+of the AAR and mailbox ABI versions.
+
+| Offset | Access | Value |
+| --- | --- | --- |
+| `0x11c` | write 16-bit | Upper word of source board offset |
+| `0x11e` | write 16-bit | Lower word of source board offset |
+| `0x120` | write 16-bit | Upper word of destination board offset |
+| `0x122` | write 16-bit | Lower word of destination board offset |
+| `0x124` | write 16-bit | Source pitch in bytes |
+| `0x126` | write 16-bit | Destination pitch in bytes |
+| `0x128` | write 16-bit | Bytes to copy per row, 1 to 16384 |
+| `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
+| `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
+
+Both address fields use SDK board offsets: the ARM address is the offset
+plus `ADDR_ADJ`. Each pitch must be at least the copy width. Each span
+extends from the first byte through the last copied byte, including any
+gaps between rows, and the spans must not overlap. The source must start
+at a live host-heap allocation that covers its span. The destination must
+fit in Picasso96 VRAM or start at a live host-heap allocation that covers
+its span. Fixed control reservations are excluded. Firmware validates both
+spans before writing any bytes and leaves row padding untouched.
+
+The client serializes the parameter writes, commit and status read with
+other users of this register block, and keeps both buffers live through
+completion. Firmware completes the copy before serving the status read;
+there is no pending state to poll. If support is absent, the format or
+staging bitmap is unsuitable, or the copy is refused, the client uses its
+CPU window presentation path.
+
 `aar_display_set_menu` is optional and requires both DISPLAY and INPUT.
 Firmware checks that the surface ID names the app's active display. The SVC
 copies the app's entry array and bounded labels before the service uses them.
@@ -746,6 +802,36 @@ To require a four-bit stencil attachment, pass `AAR_ZZ9000_GL_BIND_STENCIL4`
 to `aar_zz9000_gl_bind_flags`. If the module cannot supply stencil,
 the bind fails and returns no table. The ordinary `aar_gl_bind` uses no
 stencil attachment. See the [MiniGL module's stencil limits](minigl-module.md#app-stencil).
+
+### Card-local window copies
+
+On a Picasso96 screen on the same Zorro III ZZ9000, `aar-run` can copy
+an unscaled window frame from its shared surface to a staging bitmap on
+the card. The source and bitmap must have the same pixel format. The
+client checks that the installed `aar.library` extension table covers
+`surface_can_copy` and `surface_copy` before calling them. The adapter
+checks the screen's board memory base against the attached card and probes
+the firmware's copy status. An older library or firmware, a screen on
+another card, or a failed copy leaves presentation on the pixel-array path.
+The app sees only the shared surface. Picasso96 draws from the staging
+bitmap after the client unlocks it, so normal window clipping and refresh
+still apply.
+
+The client holds the source live and the staging bitmap locked while
+`surface_copy` runs. The adapter checks both pitched spans against the
+card aperture before it writes the private Zorro registers. Firmware
+also checks that the source is inside a live shared-heap allocation
+and that the destination is inside VRAM or a live shared-heap allocation.
+The spans may not overlap. The copy accepts up to 4096 rows of at most
+16384 bytes each, with pitches at least the row length and at most
+65535 bytes. It returns `AAR_OK` after the card finishes writing the
+destination, `AAR_E_NOSYS` if the copy facility is unavailable, or
+`AAR_E_INVAL` for an invalid span or copy geometry.
+
+Only the register packet and its completion read exclude Amiga task
+switches. The adapter does not take a mailbox lock or wait for a task
+during that interval. After completion, the client unlocks the staging
+bitmap and lets Picasso96 blit it to the window with the usual clipping.
 
 ### Direct presentation on the mailbox display
 
@@ -861,6 +947,26 @@ the client closes an open dialog and the firmware ends an unanswered wait
 with `AAR_E_IO`. Anything other than a valid selection leaves the app's
 choice unchanged.
 
+**Network.** The 14 `aar_net_*` calls follow the audio decoder slots and
+precede the asynchronous file slots in the 99-slot app table. The Amiga
+client serves the calls using its TCP/IP stack. With `aar-run`, pass `NET`
+to allow networking; otherwise the client refuses it with `AAR_E_ACCES`.
+A client without network support returns `AAR_E_NOSYS`.
+
+An app can hold 16 open files and 16 open sockets at the same time. They
+use one id space. File calls reject socket ids with `AAR_E_BADF`, and
+socket calls reject file ids. Directory list ids are separate. A failed
+accept releases its reserved id when the client reports failure. A native
+close error still frees the socket id. On app exit the runtime clears its
+ids and the client closes the native sockets.
+
+Send and receive each use one request of up to 256 KiB, including the
+24-byte address record when present. Apps must check the returned byte
+count. Poll uses big-endian records and an empty poll sends only the
+timeout. Resolve sends the host name and receives address records in the
+same staging buffer. See the [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md)
+for socket options, address families, and the client timeout rules.
+
 **Shared buffers.** `aar_shared_alloc` takes flags 0 and returns a block from
 the host-visible heap, rounded to the 4096-byte granule, with at most 64 live
 blocks per app and the `shared_limit` described under `LOAD_BEGIN`. The
@@ -872,7 +978,7 @@ the Zorro master reaches the heap through the ACP. A byte count whose high
 word is not zero is `AAR_E_INVAL`. `aar_get_info` reports `msg_capacity` 63
 (the inbox holds 63 messages), a 4096-byte `shared_granule`, `heap_granule` 1
 MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
-`max_files` 16, and the flags `AAR_INFOF_ISOLATED` and
+`max_files` 16, `max_sockets` 16, and the flags `AAR_INFOF_ISOLATED` and
 `AAR_INFOF_SHARED_COHERENT`.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
@@ -924,8 +1030,8 @@ binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
 `QUERY` (no handle) fills 48 bytes: the ABI major and minor words (0 and 6),
 `EVENTS` at 8 (the board offset of the event block, described with the
 control block below; 0 when there is none), the capability word at 12
-(`Z3`, `DISPLAY`, `AUDIO`, `GL`,
-`CLUT8`), `HOSTHEAP_LARGEST` at 16 (the largest free block of the
+(`Z3`, `DISPLAY`, `AUDIO`, `GL`, `CLUT8`, `NET`), `HOSTHEAP_LARGEST` at 16
+(the largest free block of the
 host-visible heap), `QUEUE_DEPTH` at 20 (the depth of a new claim's queues,
 64), `COMMIT_FREE` at 24 and `COMMIT_TOTAL` at 28 (the bytes still admissible
 for app commits after the system reserve, and that plus the committed bytes),
@@ -995,11 +1101,12 @@ most five blocks of the surface allocator on top of the app's own 64
 bitmap and SDK buffer).
 
 A buffer a request names stays allocated and unchanged until the client has
-completed that request. The data block (`FILE_READ`, `FILE_WRITE`), the audio
-ring (`AUDIO_OPEN`; `AUDIO_CLOSE` also names it, because it tells the client to
-stop using it), the 1 KiB scratch area (paths and requester input), and the
-console-input room are such buffers. When the app gives up on a posted request (a
-timeout, a stop, a corrupt completion queue) its entry keeps the buffer held,
+completed that request. The data block, the audio ring (`AUDIO_OPEN`;
+`AUDIO_CLOSE` tells the client to stop using it), the 1 KiB scratch area,
+and the console-input room are such buffers. File data uses the data
+block. Network requests stage their payload in scratch or the data block.
+When the app gives up on a posted request (timeout, stop, or a corrupt
+completion queue), its entry keeps the buffer held,
 with the request's id and op, until a completion with both arrives. Meanwhile
 nothing frees, replaces, reuses or rewrites the buffer (a read or write of any
 size, another path call, a larger read: each answers `BUSY`), and the entry
@@ -1103,6 +1210,51 @@ The control block separates platform and client writes:
   runs, then the head is stored as one aligned 32-bit word. The ring stays
   until the claim is released, so a client can read the last samples of an
   app that has ended; a second load of the same claim closes it first.
+
+The control block can announce the A32 debugger channel (`aar/debug.h`).
+A client opts in by sending `HALT` for its claim. A halt on a loaded image
+takes effect at entry before the app executes. A running app stops at a saved
+user-mode frame. If the app is parked in a system call, the debugger shows
+the registers at that call instruction; the pending call and its normal
+wake or timeout are preserved. Other apps continue to run.
+
+While the app is held, the client can read its general-purpose and VFP
+registers and up to 512 bytes per request from its readable user mappings.
+Registers are little-endian. Buffers shared with the client or hardware can
+still change while the app is held. `CONTINUE` releases the hold; `DETACH` also
+cancels a halt that has not taken effect. Terminal stop, lease expiry and
+reset take precedence. CPU faults still end the app and leave the usual
+diagnostic record.
+
+`AAR_CB_DBG_CAPS` starts at zero. Once `HALT` has stopped the app, the
+firmware reports `AAR_DBG_CAP_BREAK` if core 1 can claim its Cortex-A9
+monitor debug bank. Firmware leaves this bit clear if debug permissions
+are disabled, a debugger already owns the bank, or a comparator is
+enabled. Disabled comparators can hold nonzero values after reset; those
+values do not reserve the bank. Do not start a JTAG debug session while
+a claim uses monitor debug. The firmware does not change debug
+authentication or enable external halting.
+
+`BREAK_ADD` and `BREAK_REMOVE` require a stopped app. Give kind 4 and a
+four-byte-aligned address. An unsupported kind or alignment returns
+`AAR_E_INVAL`; adding a breakpoint outside executable memory returns
+`AAR_E_FAULT`. Inserting the same address twice or removing
+an absent breakpoint succeeds. Each claim can set five distinct addresses;
+an additional address returns `AAR_E_NOMEM`. The core applies them only
+to the dispatched app's user instructions. The app code is unchanged.
+A match stops before the instruction with `SIGTRAP` and the matching PC.
+Remove that breakpoint before continuing past it, or it will stop again.
+Detach and app teardown remove the claim's breakpoints.
+
+`STEP` requires a stopped A32 app. It reports `AAR_DBG_CAP_STEP` when the
+monitor also provides an instruction-address mismatch comparator. The core
+temporarily suppresses a breakpoint at the current PC when stepping.
+Instructions that can leave the PC unchanged are handled from the saved
+user frame. A step into an AAR call stops when the call returns to user
+code, or reports app exit if the app ends. Debugger stops leave peer apps
+runnable. If the required comparator is unavailable, `STEP` returns
+`AAR_E_NOSYS`. A PC load that would enter Thumb or load an unaligned
+instruction address returns `AAR_E_INVAL` with the app still stopped.
 
 Display flip state, tracked present results, surface words and palette
 generations are private to the firmware. Client capabilities without a

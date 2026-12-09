@@ -32,8 +32,8 @@ typedef struct mw_target_state {
 #define MW_TEXTURE_UNITS 6U
 
 /* One texture unit's environment.  `enabled` is the bound target: 0 off,
- * 1 GL_TEXTURE_2D, 2 GL_TEXTURE_CUBE_MAP.  The combine fields apply when
- * `environment` is GL_COMBINE. */
+ * 1 GL_TEXTURE_2D, 2 GL_TEXTURE_CUBE_MAP, 3 GL_TEXTURE_3D.  The combine fields
+ * apply when `environment` is GL_COMBINE. */
 typedef struct mw_stage_state {
     uint32_t name;
     uint32_t environment;
@@ -111,9 +111,37 @@ typedef struct mw_state {
     uint32_t scissor_w, scissor_h;
     uint8_t  scissor_enabled;
 
-    /* Eye-space planes for the native app binding; not part of wire v9. */
+    /* Eye-space planes: MW_CLIP_PLANE on the wire, glClipPlane in the
+     * native app binding.  Bit i of the mask enables plane i. */
     float    user_clip_plane[MW_USER_CLIP_PLANES][4];
     uint8_t  user_clip_mask;
+
+    /* Wire stencil (MW_STENCIL_*), tested on the CPU against the context's
+     * 8-bit stencil buffer.  Values are GL enumerants; the reference is
+     * clamped to the buffer's range when it is used. */
+    uint8_t  stencil_test;
+    uint32_t stencil_func;
+    int32_t  stencil_ref;
+    uint32_t stencil_value_mask;
+    uint32_t stencil_fail;
+    uint32_t stencil_zfail;
+    uint32_t stencil_zpass;
+    uint32_t stencil_writemask;
+    uint32_t stencil_clear;
+
+    /* Logic op (MW_LOGIC_OP): replaces blending while enabled. */
+    uint8_t  logic_op_enabled;
+    uint32_t logic_op;
+
+    /* Polygon stipple (MW_POLYGON_STIPPLE): row y & 31, bit 31 - (x & 31). */
+    uint8_t  polygon_stipple_enabled;
+    uint32_t polygon_stipple[32];
+
+    /* Accumulation buffer clear value (MW_ACCUM_CLEAR). */
+    float    accum_clear[4];
+
+    /* GL_SHARED_TEXTURE_PALETTE_EXT (MW_SHARED_PALETTE). */
+    uint8_t  shared_palette;
 
     /* Clear values */
     float    clear_color[4];
@@ -304,6 +332,16 @@ static inline void mw_state_init(mw_state *s, uint32_t width, uint32_t height)
     s->scissor_w = width;
     s->scissor_h = height;
     s->scissor_enabled = 0;
+
+    s->stencil_func = 0x207; /* GL_ALWAYS */
+    s->stencil_value_mask = 0xffffffffU;
+    s->stencil_fail = MW_GL_KEEP;
+    s->stencil_zfail = MW_GL_KEEP;
+    s->stencil_zpass = MW_GL_KEEP;
+    s->stencil_writemask = 0xffffffffU;
+    s->logic_op = MW_GL_LOGIC_COPY;
+    for (i = 0; i < 32; ++i)
+        s->polygon_stipple[i] = 0xffffffffU;
 
     s->clear_color[0] = 0.0f;
     s->clear_color[1] = 0.0f;

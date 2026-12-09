@@ -101,7 +101,9 @@ The runtime admits one app GL binding at a time. The
 display-id checks. The runtime acquires the module, validates its registration and binds the
 context. Failure returns `NULL` to the app; the internal helper reports
 `AAR_E_NOSYS` for an unavailable module and `AAR_E_BUSY` for an existing
-binding. There is no resident GL fallback.
+binding. There is no resident GL fallback. The bound display surface has the
+[size limit of a wire context](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create);
+a larger surface makes the bind fail with `AAR_E_INVAL`.
 
 The module's app wrappers bracket front-end calls with the firmware API guard.
 Swap uses the app-host display and flip callbacks. Unbind, app stop and fault
@@ -201,6 +203,15 @@ A name reserved by `GenLists` is not yet a list. Deletion clears the
 definition. Material changes keep the immediate renderer's behavior: it
 samples material state at `End` for the `Begin`/`End` block.
 
+### RasterIX colour mask
+
+RasterIX applies the colour mask to whole bytes of its RGB565 pixels, and
+red, green and blue share those bytes. A draw or clear whose colour mask
+keeps some of red, green and blue but not all of them runs on the CPU; with
+green masked RasterIX also left red unwritten. A draw with all three on or
+all three off, and a colour clear with all three on, run on RasterIX
+whatever the mask says for alpha, which RGB565 does not store.
+
 ### RasterIX flat shading and REPLACE alpha
 
 A draw runs on RasterIX only where it gives the colours the CPU rasterizer
@@ -233,6 +244,11 @@ which the library uses when a polygon mode other than `GL_FILL` is set and
 when a draw has texture units 2 to 5 enabled. The module lowers those into
 the same triangles and applies the rule above to them.
 
+For packed indexed triangle lists with XYZ positions, the module can reuse a
+vertex's transformed data wherever the same index appears in the draw. This
+also works with lighting and texture coordinate generation. Clipping and
+flat shading follow the same rules as for triangle lists sent without indices.
+
 Both passes of the lightmap path carry the flat colour. The first pass of a
 secondary-colour draw carries the flat primary colour and the second the flat
 secondary colour. The packed draw fast path applies the rule too. The older
@@ -261,6 +277,79 @@ second pass writes its own instead of reusing the first. `MODULATE`, `ADD`
 and `BLEND` multiply the fragment alpha by the texture alpha, and `DECAL`
 keeps the fragment alpha. An RGB texture reads alpha 1, which gives the same
 result as the CPU in all four, so they need no change.
+
+### RasterIX polygon offset
+
+`GL_POLYGON_OFFSET_FILL` draws on RasterIX. The backend adds GL's bias,
+`factor * max(|dz/dx|, |dz/dy|) + units * r`, to the window depth of the
+three vertices of each filled triangle before setup. Window depth is an
+affine plane in screen space, so every fragment moves by the same amount.
+`r` is one step of RasterIX's Z16 depth buffer (1/65535) whatever depth size
+the context asked for. The CPU rasterizer computes the bias once per
+polygon; RasterIX does it per triangle, which is the same for a planar
+polygon. GL clamps the biased depth per fragment, and so does RasterIX: it
+saturates the interpolated depth to [0, 1] before the depth test, so the
+vertices keep the unclamped plane. A bias of -1 or less, or 1 or more, takes
+every fragment to 0 or 1, and the triangle is drawn at that depth; this
+keeps the vertices inside the range RasterIX's depth interpolation holds.
+`GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
+drawn in line or point mode, and those stay on the CPU. The squares RasterIX
+draws for points primitives take no offset. Offset values set while no
+offset is enabled do not affect a draw.
+
+### RasterIX fog
+
+`GL_FOG` with `GL_LINEAR`, `GL_EXP` or `GL_EXP2` draws on RasterIX under a
+perspective projection. The fog unit mixes the RGB of each fragment toward
+the fog colour and leaves alpha alone, as GL does, by a factor it reads from
+a table of 33 points. The backend sets the fog feature bit, writes the fog
+colour when it changes and the table when the mode, its start and end or
+density, or the projection's near distance change, and does so before the
+triangles that use them. A draw whose fog state equals the previous draw's in
+the same command buffer writes neither.
+
+The unit looks the table up by the reciprocal of a value it interpolates
+across each triangle. The backend fills that value with the reciprocal clip
+w, which is linear in screen space. When the fourth row of the projection is
+(0, 0, -s, 0), as `glFrustum` and `gluPerspective` give with any window
+offset, the clip w is `s` times the eye distance `d` that GL fog depends on.
+Each vertex's reciprocal w is multiplied by `s * n / 4`, with `n` the near
+distance of the projection, so the unit sees `4 * d / n`, and the point at
+`W = 2^i` holds the CPU rasterizer's fog factor of the distance
+`n * 2^(i - 2)`, clamped to [0, 1]. Nothing else uses that value, and a draw
+without fog keeps the plain reciprocal w.
+
+The table is an approximation of the fog function:
+
+- The unit interpolates linearly in the reciprocal between two points, not
+  in the distance. `GL_EXP` and `GL_EXP2` are smooth enough for that to be
+  close. `GL_LINEAR` is exact at the points and between two of them can
+  differ by up to 17% of its change over that octave.
+- A value of 0.5 or more, which is `W` of 2 or less, reads as no fog. A
+  visible fragment is at least `n` away and gets 0.25 or less, so geometry on
+  the near plane is fogged like the rest.
+- The unit receives the value with 15 fractional bits, so the distance it
+  resolves is accurate to about `d / (n * 2^13)` of itself, and from
+  `n * 2^13` on the value reads zero, which fogs fully.
+
+The draw stays on the CPU, with the fog reason, for an orthographic
+projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
+third row has x or y terms, for a modelview that changes w, for a fog mode GL
+does not have, for a second pass (unit 1 or a secondary colour would fog its
+terms separately), and when the fog factor is above 1/64 anywhere from
+`n * 2^13` to the far plane (to infinity without one). The factor is
+monotone in the distance in every mode but does not always fall, as with
+linear fog whose start is above its end, so the two ends of that range are
+checked. Clears are not fogged and do not depend on any of this.
+
+With the affine modelview the backend requires, an object w other than 1
+breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
+carries `|eye z|`, and on every path the near plane moves to `n * w`, so the
+plane value is no longer bounded by 0.25 and geometry the CPU fogs as near can
+read the unit's no-fog cutoff. A fogged draw with any vertex whose w is not 1
+therefore stays on the CPU with the fog reason, on the wire path, for packed
+draws (one whose position carries w takes the general path so that every w
+is checked) and for the array draws of the older vertex layout.
 
 ### GL 1.3 texturing
 
@@ -374,10 +463,12 @@ is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
 `NEVER`, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
-generation, or a LOD bias on an image without the LOD capability. Fog and
-polygon offset keep their own reasons. Eye linear, object linear and sphere
-map generation of S and T is computed on the ARM before the triangles are
-recorded, as for every RasterIX draw, and does not keep the draw on the CPU.
+generation, or a LOD bias on an image without the LOD capability. Fog with a
+second pass stays on the CPU with its own reason (see RasterIX fog); polygon
+offset biases both passes alike. Eye linear, object
+linear and sphere map generation of S and T is computed on the ARM before the
+triangles are recorded, as for every RasterIX draw, and does not keep the
+draw on the CPU.
 `GL_COMBINE` on unit 0 composes with the secondary colour, because the
 combiner result is the first pass: a combine draw that RasterIX runs alone
 runs with the secondary colour too. The wire state has no logic op, so there
@@ -669,6 +760,29 @@ from level 0, and the conformance run builds the case on purpose.
 `residency exhausted` means the CPU store holds level 0 and the card does
 not, because the pool had no room for it. The numbers are 13 and 8.
 
+### Wire features drawn on the CPU
+
+User clip planes cut the geometry in eye space before rasterisation, so a
+clipped draw stays on RasterIX. A draw with the stencil test, a logic op, the
+polygon stipple or a 3D texture stage enabled runs on the CPU rasterizer,
+lines and points included, with the fallback reason `stencil`, `logic op`,
+`polygon stipple` or `3D texture` (numbers 14 to 17). `MW_DRAW_IMAGE` always
+draws on the CPU and counts as a CPU draw with reason `raster image` (18). As
+with other reasons, the first CPU draw holds the frame on the CPU.
+
+The wire stencil buffer has eight bits in one byte per pixel and is allocated,
+cleared to zero, on the first draw, clear or read that needs it; it does not
+use the RasterIX stencil of the app binding. The accumulation buffer stores
+four floats per pixel and is allocated on the first `MW_ACCUM` or
+accumulation clear. Both are freed with the context and when the drawable is
+resized. Logic ops work on the 8-bit channels before the RGB565 store.
+
+A linear filter on a 3D texture also interpolates between slices, and
+`GL_GENERATE_MIPMAP` builds its chain with a 2x2x2 box filter. A
+per-texture palette expands the texture's colour-index images; changing it,
+the shared palette, or the shared palette enable expands the affected
+textures again.
+
 ### App raster pixels
 
 BOOT and `MINIGL.ZZM` built with the appended AAR GL slots expose
@@ -722,7 +836,8 @@ The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
 and `AAR_E_INVAL` for dimensions outside 1 to 1024 pixels wide by 1 to 768
 pixels high. The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
-function slots NULL. The 68k wire-v9 renderer does not use stencil.
+function slots NULL. The 68k wire-v9 stencil is a separate CPU buffer,
+described under [Wire features drawn on the CPU](#wire-features-drawn-on-the-cpu).
 
 The attachment starts at zero and has four stencil bits in one byte per
 pixel. It stays with the context when its colour targets rotate, including
@@ -796,8 +911,8 @@ Per-file licences and the SDK linking rules are described in
 [LICENSING.md](../LICENSING.md); a binary kit must include the matching source
 bundle and compatibility manifest.
 
-[BUILD.md](../BUILD.md#publish-a-release) describes `util/minigl-kit.pin` and
-release staging. The pin can be `none`, in which case firmware packages ship
-without MiniGL. Firmware works without the module; GL bind or transport
-acquire then reports it unavailable.
+`MINIGL.ZZM` and `minigl.library` are available separately from the ZZ9000 stack.
+The firmware and drivers releases on GitHub and Aminet do not include either
+component. Firmware works without the module; GL bind or transport acquire
+reports MiniGL unavailable.
 

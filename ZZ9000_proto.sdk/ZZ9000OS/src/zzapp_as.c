@@ -1807,6 +1807,49 @@ const uint32_t *zzapp_as_l2_for(const zzapp_as_t *as, uint32_t address)
 	return index < 0 ? NULL : l2_pool[index];
 }
 
+static uint32_t user_mapping(const zzapp_as_t *as, uint32_t address,
+			     int *section)
+{
+	uint32_t descriptor;
+	int index;
+
+	if (!as->active || address < ZZAPP_AS_WINDOW_BASE ||
+	    address >= ZZAPP_AS_WINDOW_END)
+		return 0;
+	descriptor = as->l1[address >> SECTION_SHIFT];
+	*section = (descriptor & L1_TYPE_MASK) == L1_SECTION;
+	if (*section)
+		return (descriptor & L1_AP_USER_RO) != 0U ? descriptor : 0U;
+	index = l2_index_for_descriptor(descriptor);
+	if (index < 0)
+		return 0;
+	descriptor = l2_pool[index][(address >> PAGE_SHIFT) & (L2_ENTRIES - 1U)];
+	return l2_is_mapped(descriptor) && (descriptor & L2_AP_USER_RO) != 0U ?
+		descriptor : 0U;
+}
+
+int zzapp_as_user_phys(const zzapp_as_t *as, uint32_t address, uint32_t *phys)
+{
+	int section;
+	uint32_t descriptor = user_mapping(as, address, &section);
+
+	if (!descriptor)
+		return 0;
+	*phys = section ? (descriptor & SECTION_MASK) | (address & ~SECTION_MASK) :
+		l2_physical(descriptor, address);
+	return 1;
+}
+
+int zzapp_as_user_executable(const zzapp_as_t *as, uint32_t address)
+{
+	int section;
+	uint32_t descriptor = user_mapping(as, address, &section);
+
+	return descriptor &&
+		!(descriptor & (section ? L1_XN :
+		  l2_is_large(descriptor) ? L2_LARGE_XN : L2_SMALL_XN));
+}
+
 #ifndef MMU_PAGE_HOST_TEST
 /* Every Xil_SetTlbAttributes call, including those inside the BSP archive,
  * lands here (-Wl,--wrap in the Makefile). It rewrites a BSP section that

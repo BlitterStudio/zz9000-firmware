@@ -1005,8 +1005,10 @@ static void test_note_v1_load_rules(void)
     expect_note_word(TEST_NOTE_W_GROUPS_REQUIRED,
                      AAR_GROUP_INPUT | AAR_GROUP_DISPLAY, AAR_E_NOGROUP);
     expect_note_word(TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUP_INPUT, AAR_OK);
+    expect_note_word(TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUP_NET, AAR_E_NOGROUP);
     expect_note_word(TEST_NOTE_W_GROUPS_OPTIONAL, AAR_GROUP_DISPLAY, AAR_OK);
     zzapp_test_set_groups(0u, 0);
+    expect_note_word(TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUP_NET, AAR_OK);
 
     /* Exactly one AAR note. None: refused, whatever other notes say. */
     zzapp_boot_init();

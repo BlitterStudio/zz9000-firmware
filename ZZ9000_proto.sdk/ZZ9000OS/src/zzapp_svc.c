@@ -43,8 +43,10 @@ typedef union {
 /* One more veneer than the table has slots: aar_ext_zz9000.gl_bind_flags. */
 #define API_VENEERS (API_COUNT + 1U)
 _Static_assert(API_COUNT == AAR_API_SLOT_COUNT, "aar_api slot count");
-_Static_assert(API_SLOT(requester) == 83U, "message requester ABI slot");
-_Static_assert(API_SLOT(display_set_menu) == 84U, "menu ABI slot");
+_Static_assert(API_SLOT(net_socket) == 79U && API_SLOT(net_resolve) == 92U,
+               "network ABI slots");
+_Static_assert(API_SLOT(requester) == 97U, "message requester ABI slot");
+_Static_assert(API_SLOT(display_set_menu) == 98U, "menu ABI slot");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -830,6 +832,11 @@ static inline void gl_telemetry_frontend_end(svc_state_t *st)
 #define OUT_ARG64_OPT(a, n) OPT(a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_ARGUMENT64, n, 1U, 0U)
 #define IN_COUNT_OPT(a, n, e) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_COUNT, n, e, 0U)
 #define OUT_COUNT_OPT(a, n, e) OPT(a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_COUNT, n, e, 0U)
+/* A pointer to at most `max` elements (the handler refuses a bigger count). */
+#define IO_COUNT_LIMIT_OPT(a, n, e, max) \
+    { a, ZZAPP_SVC_POINTER_INOUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
+#define OUT_COUNT_LIMIT_OPT(a, n, e, max) \
+    { a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
 #define IN_STRING_LIMIT_OPT(a, n) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_BOUNDED_STRING, 0U, n, 1U)
 #define IN_STRING_OPT(a) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_STRING, 0U, STRING_BYTES, 1U)
 #define OUT_PTR(a) OUT_OPTIONAL(a, sizeof(void *), 1U)
@@ -937,6 +944,24 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
     [API_SLOT(audio_decode_open)] = D(2, ZZAPP_SVC_RETURN_INT, OUT_U32(1), N, N),
     [API_SLOT(audio_decode)] = D(7, ZZAPP_SVC_RETURN_INT, IN_ARG_OPT(1, 2), OUT_COUNT_OPT(4, 5, 4U), OUT_OPTIONAL(6, sizeof(aar_audio_decode_result), 1U)),
     [API_SLOT(audio_decode_close)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    /* network: an address is a copied 24-byte aar_sockaddr, an out address
+     * is copied back only on success, a result that is also an id
+     * (net_accept) copies out when positive */
+    [API_SLOT(net_socket)] = D(3, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(net_close)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(net_connect)] = D(2, ZZAPP_SVC_RETURN_INT, IN_OPT(1, sizeof(aar_sockaddr)), N, N),
+    [API_SLOT(net_bind)] = D(2, ZZAPP_SVC_RETURN_INT, IN_OPT(1, sizeof(aar_sockaddr)), N, N),
+    [API_SLOT(net_listen)] = D(2, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(net_accept)] = DP(2, ZZAPP_SVC_RETURN_INT, OUT_OPTIONAL(1, sizeof(aar_sockaddr), 1U), N, N),
+    [API_SLOT(net_send)] = D(6, ZZAPP_SVC_RETURN_INT, IN_ARG_OPT(1, 2), IN_OPT(4, sizeof(aar_sockaddr)), OUT_U32(5)),
+    [API_SLOT(net_recv)] = D(6, ZZAPP_SVC_RETURN_INT, OUT_ARG_OPT(1, 2), OUT_OPTIONAL(4, sizeof(aar_sockaddr), 1U), OUT_U32(5)),
+    [API_SLOT(net_shutdown)] = D(2, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(net_name)] = D(3, ZZAPP_SVC_RETURN_INT, OUT_OPTIONAL(2, sizeof(aar_sockaddr), 1U), N, N),
+    [API_SLOT(net_set_option)] = D(3, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(net_get_option)] = D(3, ZZAPP_SVC_RETURN_INT, OUT_U32(2), N, N),
+    [API_SLOT(net_poll)] = D(4, ZZAPP_SVC_RETURN_INT, IO_COUNT_LIMIT_OPT(0, 1, sizeof(aar_pollfd), AAR_NET_POLL_MAX), OUT_U32(3), N),
+    [API_SLOT(net_resolve)] = D(5, ZZAPP_SVC_RETURN_INT, IN_STRING_LIMIT_OPT(0, AAR_NET_HOST_MAX + 1U),
+        OUT_COUNT_LIMIT_OPT(2, 3, sizeof(aar_sockaddr), AAR_NET_RESOLVE_MAX), OUT_U32(4)),
     /* optional async files */
     [API_SLOT(file_read_async)] = D(4, ZZAPP_SVC_RETURN_INT, OUT_ARG_OPT(1, 2), OUT_U32(3), N),
     [API_SLOT(file_write_async)] = D(4, ZZAPP_SVC_RETURN_INT, IN_ARG_OPT(1, 2), OUT_U32(3), N),
@@ -1720,6 +1745,9 @@ static int pointer_bytes(const svc_state_t *st, const zzapp_svc_pointer_t *point
     }
     else if (pointer->length == ZZAPP_SVC_LENGTH_COUNT)
         length = (uint64_t)args[pointer->length_argument] * pointer->element_bytes;
+    else if (pointer->length == ZZAPP_SVC_LENGTH_COUNT_LIMIT)
+        length = args[pointer->length_argument] > pointer->type_argument ? 0U :
+            (uint64_t)args[pointer->length_argument] * pointer->element_bytes;
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_PIXELS)
         return gl_pixel_bytes(st, args, pointer, bytes);
     else if (pointer->length == ZZAPP_SVC_LENGTH_GL_BITMAP ||

@@ -83,8 +83,10 @@ static void test_opcode_validation(void)
     mw_put_bef(packet + 44, 1.0f);
     assert(mw_validate_packet(packet, 48) == MW_STATUS_OK);
 
-    /* Bad clear mask (e.g. bit 2 set) */
-    mw_put_be32(packet + 24, 4);
+    /* Bits 2 (stencil) and 3 (accumulation buffer) are valid, bit 4 is not */
+    mw_put_be32(packet + 24, 15);
+    assert(mw_validate_packet(packet, 48) == MW_STATUS_OK);
+    mw_put_be32(packet + 24, 16);
     assert(mw_validate_packet(packet, 48) == MW_STATUS_INVALID);
     mw_put_be32(packet + 24, 3);
 
@@ -379,13 +381,15 @@ static void test_raw_texture_empty_payload(void)
 
 static void test_resident_indexed_capacity(void)
 {
-    static const struct { uint32_t format, prefix, stride, max_indices; } layouts[] = {
-        {MW_DRAW_RESIDENT_XYZ_ST, 60U, 20U, 5976U},
-        {MW_DRAW_RESIDENT_XYZ_ST_ST, 44U, 28U, 1890U},
-        {MW_DRAW_RESIDENT_XYZ_RGBA_ST, 44U, 24U, 3936U}
+    static const struct { uint32_t format, prefix, stride, vertices, max_indices; } layouts[] = {
+        {MW_DRAW_RESIDENT_XYZ_ST, 60U, 20U, 1024U, 5976U},
+        {MW_DRAW_RESIDENT_XYZ_ST_ST, 44U, 28U, 1024U, 1890U},
+        {MW_DRAW_RESIDENT_XYZ_RGBA_ST, 44U, 24U, 1024U, 3936U},
+        {0x101U, 64U, 24U, 7688U, 6006U},
+        {0x111U, 48U, 32U, 5940U, 3231U}
     };
-    const uint32_t vertices = 1024U;
-    uint8_t *packet = calloc(1, 24U + MW_DRAW_RESIDENT_HEADER + MW_DRAW_RESIDENT_SLOT_BYTES + 16U);
+    uint8_t *packet = calloc(1, 24U + MW_DRAW_RESIDENT_HEADER +
+                                MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES + 16U);
     uint8_t *p;
     uint32_t i, action, oversize, count, bytes, failed;
 
@@ -398,11 +402,12 @@ static void test_resident_indexed_capacity(void)
     mw_put_be32(p, 1U);
     mw_put_be32(p + 4, MW_DRAW_RESIDENT_SLOTS - 1U);
     mw_put_be32(p + 8, 1U);
-    mw_put_be32(p + 16, 0x10000U - vertices);
     p += MW_DRAW_RESIDENT_HEADER;
     mw_put_be32(p, 4U);
-    mw_put_be32(p + 4, vertices);
     for (i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i) {
+        const uint32_t vertices = layouts[i].vertices;
+        mw_put_be32(p - MW_DRAW_RESIDENT_HEADER + 16U, 0x10000U - vertices);
+        mw_put_be32(p + 4, vertices);
         mw_put_be32(p + 12, layouts[i].format);
         for (action = MW_DRAW_RESIDENT_STORE; action <= MW_DRAW_RESIDENT_REUSE; ++action) {
             mw_put_be32(packet + 36, action);
@@ -421,7 +426,7 @@ static void test_resident_indexed_capacity(void)
         }
     }
     free(packet);
-    printf("PASS: resident STORE and REUSE capacity edge, all three layouts\n");
+    printf("PASS: resident STORE and REUSE capacity edges, legacy and normal layouts\n");
 }
 
 int main(void)

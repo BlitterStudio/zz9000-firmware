@@ -47,6 +47,12 @@ libvpx, and libopus before invoking `make -C ZZ9000_proto.sdk/ZZ9000OS`.
 Their sources and outputs are cached below
 `ZZ9000_proto.sdk/ZZ9000OS/build/deps/`.
 
+`build_firmware.sh` stamps the firmware with the Git revision and checkout
+status at build start. The UART boot banner reports `dirty=dirty` if Git
+sees tracked changes or non-ignored untracked files. CI keeps its toolchain,
+bootgen checkout and release archives under the ignored `build/ci/` tree and
+checks that each packaged `BOOT.bin` reports the expected clean revision.
+
 The ARM app SDK that the firmware and `test/zzapp` build against lives in
 [BlitterStudio/aar](https://github.com/BlitterStudio/aar), the Amiga ARM
 Runtime. `sdk/AAR_REF` pins the commit. `build_firmware.sh` runs
@@ -352,6 +358,43 @@ standard and RasterIX builds link it into their current and legacy-bitstream
 ELFs. The shared linker script requires the reboot handler, poll, and
 Fast RAM interlock.
 
+### Stage the Aminet packages
+
+After both GitHub releases are public under the same `vX.Y.Z` tag, run this
+from the firmware checkout with Python 3 and an authenticated `gh`. Staging
+uses LHa for UNIX (`lha`) if installed, or the `amigadev/crosstools:m68k-amigaos`
+Docker image to write the firmware archive.
+
+```sh
+python3 util/stage_aminet_release.py vX.Y.Z \
+    --uploader "$AMINET_EMAIL" \
+    --firmware-highlights firmware-highlights.txt \
+    --drivers-highlights drivers-highlights.txt \
+    --output release/aminet
+```
+
+Set `AMINET_EMAIL` to the maintainer's Aminet contact address. From the final
+release notes, prepare a plain ASCII highlights file for each package, with
+one concrete change per line and no bullet markers. Each file must have at
+least one highlight. Each readme starts with an overview of what the
+package does, followed by `What's new in X.Y.Z` and installation
+instructions. The script writes printable ASCII with LF line endings and
+at most 78 characters per line.
+
+The output directory must be new. The script checks the drivers' SDK pin
+against the firmware tag and stages four files:
+
+| Archive | Aminet readme | Contents |
+|---|---|---|
+| `zz9000-firmware.lha` | `zz9000-firmware.readme` | One drawer per board variant under `zz9000-firmware/`, each with `BOOT.bin`, `ZZ9000.CFG` and its `ZZ9K/` modules. |
+| `zz9000-drivers.lha` | `zz9000-drivers.readme` | The GitHub installer LHA, unchanged except for its filename. |
+
+The firmware LhA contains no nested ZIPs. Staging copies each variant's
+payload files unchanged and rejects ZIPs containing MiniGL files.
+
+Use the [stack release checklist](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md#submit-to-aminet)
+to verify and submit both pairs.
+
 ## Rebuild the FSBL
 
 The committed `bootimage_work/FSBL_exec.elf` is the default FSBL input for
@@ -497,6 +540,7 @@ you changed.
 | Firmware-file push (including the CRC check), restore and guarded reboot | `make -C test/fwupdate test` (needs the zlib development headers) |
 | SD activity LED | `make -C test/sd_activity_led test` |
 | Ethernet IRQ re-raise throttle | `make -C test/eth_irq_throttle test` |
+| Amiga reset detection from the Zorro state | `make -C test/zorro_reset test` |
 | SD boot metadata | `make -C test/sd_boot test` |
 
 Hardware validation remains necessary before treating bus-timing or performance
@@ -511,24 +555,22 @@ when it checks for updates. Tag builds run `util/check_release_version.sh`,
 which fails when the tag (ignoring any `-rc1` style suffix) and the
 `REVISION_*` values differ.
 
-Push an annotated `v*` tag after the firmware and every release bitstream have
-been committed. GitHub Actions builds the standard and RasterIX firmware images,
-packages every required variant with the sample `ZZ9000.CFG`, then creates a
-GitHub Release from the ZIP files. A tag containing `-`, such as `v2.3.0-rc1`,
-becomes a pre-release.
+Once the firmware and all release bitstreams are committed and the matching
+drivers installer has passed CI, push the approved annotated `v*` tag.
+GitHub Actions builds both firmware configurations, packages every required
+variant, and attaches the ZIPs to a GitHub release. Tags with a suffix, such
+as `v2.3.0-rc1`, publish as prereleases with generated notes. Stable tags
+create drafts whose notes hold only a compare link to the previous stable
+release: ZZTop 3.2 and older read the latest release through the GitHub API
+and stop with "Release information is too large" when that object reaches
+64 KiB, so keep the stable page to the hand-written notes and that link.
+Keep the stable firmware draft unpublished until the qualified matching
+drivers installer is public. See the [paired release procedure](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md).
 
-The zips also carry the MiniGL module kit (`ZZ9K/MINIGL.ZZM`, its
-`MINIGL.KIT.json` and source tarball) from the amiberry-minigl-library release
-named in `util/minigl-kit.pin`, which holds `<tag> <MINIGL.ZZM sha256>` or
-`none`. The tag build downloads that release with the `MINIGL_RELEASE_TOKEN`
-secret and fails if the module's SHA-256 differs from the pin; with `none` the
-release ships without the module. Point the pin at a new library release before
-tagging:
-
-```bash
-sh util/minigl-kit-pin.sh set v30.0   # or: set none
-sh util/minigl-kit-pin.sh current
-```
+Firmware release ZIPs include the MPEG-2, WebM and WebP modules. The RasterIX
+firmware and bitstreams still ship for Zorro III. The [MiniGL distribution
+notes](docs/minigl-module.md#build-and-distribution) cover the separate module
+and library.
 
 ```bash
 sh util/check_release_version.sh v2.3.0
@@ -537,9 +579,9 @@ git push origin v2.3.0
 ```
 
 ZZTop downloads `zz9000-firmware-<tag>-<variant>.zip` from the latest
-non-prerelease release and installs the `BOOT.bin` inside it. Keep the asset
-names and the archive layout above stable, or older ZZTop versions will no
-longer find the image for their variant.
+published stable release and installs the `BOOT.bin` inside it. Keep the
+asset names and archive layout stable so older ZZTop versions can still
+find the correct image.
 
 Use `ZZ9000.CFG` to select PAL or native-video defaults. Do not publish a
 separate `ns-pal` firmware flavor.

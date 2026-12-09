@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 
 #include "card_pool.h"
@@ -1322,6 +1323,684 @@ static void test_depth_mapping_and_ordering(void)
     assert(minigl_rix_backend_drain(&backend));
 }
 
+/* The depth plane value of the first triangle descriptor in command buffer 0. */
+static float first_triangle_depth(const struct model *model)
+{
+    const uint32_t *command = (const uint32_t *)model->command[0];
+    size_t word;
+
+    for (word = 0U; word < COMMAND_WORDS;) {
+        uint32_t op = command[word] & 0xf0000000U;
+
+        if (command[word] == (RIX_OP_TRIANGLE_STREAM | RIX_TRIANGLE_WORDS * 4U)) {
+            float depth;
+
+            memcpy(&depth, &command[word + 1U + RIX_WORD_DEPTH], sizeof(depth));
+            return depth;
+        }
+        word += op == RIX_OP_RENDER_CONFIG ? 2U :
+                op == RIX_OP_TRIANGLE_STREAM ? 1U + (command[word] & 0x3ffU) / 4U :
+                op == RIX_OP_FOG_LUT_STREAM ? 65U :
+                op == RIX_OP_TEXTURE_STREAM ? 1U + (command[word] & 0x7ffffU) : 1U;
+    }
+    assert(!"no triangle descriptor");
+    return 0.0f;
+}
+
+/* One triangle whose third vertex has depth zc, drawn with the given offset
+ * enables, factor and units, as a polygon or as a point's square.  Returns
+ * whether RasterIX took it, with the depth plane value it received. */
+static int offset_triangle(uint32_t offset_flags, float factor, float units, float zc,
+                           int point, float *depth)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
+    int added;
+
+    c.z = zc;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    state.enabled_flags = ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | offset_flags;
+    state.depth_far = 0x00ffffffU;
+    state.polygon_offset_factor = factor;
+    state.polygon_offset_units = units;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    backend.point_triangles = (uint8_t)point;
+    added = minigl_rix_backend_add_triangle(&backend, &a, &b, &c);
+    backend.point_triangles = 0U;
+    if (!added) {
+        minigl_rix_backend_abort_draw(&backend);
+        return 0;
+    }
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    *depth = first_triangle_depth(&model);
+    return 1;
+}
+
+static float offset_triangle_depth(uint32_t offset_flags, float factor, float units, float zc)
+{
+    float depth;
+
+    assert(offset_triangle(offset_flags, factor, units, zc, 0, &depth));
+    return depth;
+}
+
+/* glPolygonOffset draws on RasterIX: a filled triangle's depth moves by
+ * factor * max(|dz/dx|, |dz/dy|) + units / 65535, and offset values without
+ * GL_POLYGON_OFFSET_FILL, or with only the line and point enables, move
+ * nothing.  A point's square keeps its depth.  A plane the bias pushes past
+ * 1 keeps its slope (RasterIX saturates per fragment), and a bias of 1 or
+ * more in either direction gives the flat plane every fragment clamps to. */
+static void test_polygon_offset_biases_fill_depth(void)
+{
+    const float flat = offset_triangle_depth(0U, 0.0f, 0.0f, 0.5f);
+    /* dz/dy = 0.25 over 50 rows. */
+    const float sloped = offset_triangle_depth(0U, 0.0f, 0.0f, 0.75f);
+    float depth;
+
+    assert(offset_triangle_depth(0U, 4.0f, 8.0f, 0.5f) == flat);
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_LINE |
+                                 ZZ9K_MGL_STATE_POLYGON_OFFSET_POINT,
+                                 4.0f, 8.0f, 0.5f) == flat);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f) -
+                 (flat + 0.01f)) < 1e-5f);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 2.0f, 0.0f, 0.75f) -
+                 (sloped + 0.01f)) < 1e-5f);
+    assert(fabsf(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, -2.0f, -655.35f, 0.75f) -
+                 (sloped - 0.02f)) < 1e-5f);
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.5f, 1, &depth));
+    assert(depth == flat);
+    /* 0.995 + 0.01 leaves [0, 1] at the third vertex only: the plane is
+     * moved, not tilted. */
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 655.35f, 0.995f, 0,
+                               &depth));
+        assert(fabsf(depth - (edge + 0.01f)) < 1e-5f);
+    }
+    /* A bias of 0.6 takes that vertex to 1.595, still a moved plane. */
+    assert(offset_triangle(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 39321.0f, 0.995f, 0, &depth));
+    {
+        const float edge = offset_triangle_depth(0U, 0.0f, 0.0f, 0.995f);
+
+        assert(fabsf(depth - (edge + 0.6f)) < 1e-4f);
+    }
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, -98302.5f, 0.75f) ==
+           0.0f);
+    assert(offset_triangle_depth(ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL, 0.0f, 98302.5f, 0.75f) ==
+           1.0f);
+}
+
+/* RasterIX masks whole bytes of its RGB565 pixels, so a colour mask that
+ * keeps some of red, green and blue but not all stays on the CPU, for draws
+ * and clears.  Alpha alone does not matter: RGB565 stores none. */
+static void test_partial_rgb_mask_stays_on_cpu(void)
+{
+    static const struct { uint32_t mask; int hardware; } cases[] = {
+        { 0xfU, 1 }, { 0x7U, 1 }, { 0x8U, 1 }, { 0x0U, 1 },
+        { 0xdU, 0 }, { 0xeU, 0 }, { 0xbU, 0 }, { 0x1U, 0 }, { 0x6U, 0 }
+    };
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = state16();
+    size_t k;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    for (k = 0U; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+        int clear_hardware = cases[k].hardware && (cases[k].mask & 7U) == 7U;
+
+        state.color_mask = cases[k].mask;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U) ==
+               cases[k].hardware);
+        if (cases[k].hardware)
+            assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+        assert(minigl_rix_backend_clear(&backend, 64U, 64U, 0x03000000U, 0x03100000U,
+                                        GL_COLOR_BUFFER_BIT, 0U, 0U) == clear_hardware);
+        assert(minigl_rix_backend_drain(&backend));
+    }
+}
+
+/* ---- Fog on RasterIX ---- */
+
+#define FOG_EXP 0x0800U
+#define FOG_EXP2 0x0801U
+#define FOG_COLOR 0x336699ffU
+
+static void fog_identity(float m[16])
+{
+    memset(m, 0, 16U * sizeof(float));
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+/* glFrustum with a symmetric window: the fourth row is (0, 0, -1, 0). */
+static void fog_frustum(float m[16], float near_distance, float far_distance)
+{
+    memset(m, 0, 16U * sizeof(float));
+    m[0] = 1.0f;
+    m[5] = 1.0f;
+    m[10] = -(far_distance + near_distance) / (far_distance - near_distance);
+    m[11] = -1.0f;
+    m[14] = -2.0f * far_distance * near_distance / (far_distance - near_distance);
+}
+
+/* The backend's near distance of a frustum, and the plane factor it derives. */
+static float fog_near_of(const float projection[16])
+{
+    return projection[14] / (projection[10] - 1.0f);
+}
+
+static float fog_plane_factor(const float projection[16])
+{
+    return fog_near_of(projection) * 0.25f;
+}
+
+/* The CPU rasterizer's fog factor (apply_fog in minigl_raster.c). */
+static float fog_expected(uint32_t mode, float start, float end, float density, float distance)
+{
+    float f;
+
+    if (mode == FOG_EXP)
+        f = expf(-density * distance);
+    else if (mode == FOG_EXP2)
+        f = expf(-(density * distance) * (density * distance));
+    else
+        f = (end - distance) / (end - start);
+    return f < 0.0f ? 0.0f : (f > 1.0f ? 1.0f : f);
+}
+
+static ZZ9KMiniGLPacketSetState fog_state(uint32_t mode, float start, float end, float density)
+{
+    ZZ9KMiniGLPacketSetState state = state16();
+
+    state.enabled_flags = ZZ9K_MGL_STATE_FOG;
+    state.fog_mode = mode;
+    state.fog_start = start;
+    state.fog_end = end;
+    state.fog_density = density;
+    state.fog_color = FOG_COLOR;
+    return state;
+}
+
+#define FOG_SCAN_TRIANGLES 16U
+
+struct fog_scan {
+    unsigned colors, luts, triangles, feature_writes, fog_feature_writes;
+    uint32_t features, color, lut[64];
+    /* Per triangle: its w plane and the x and y gradients of it as float
+     * bits, the feature word in force, and the fog colour and table writes
+     * that came before it. */
+    uint32_t w[FOG_SCAN_TRIANGLES][3];
+    uint32_t features_before[FOG_SCAN_TRIANGLES];
+    unsigned colors_before[FOG_SCAN_TRIANGLES], luts_before[FOG_SCAN_TRIANGLES];
+};
+
+static void fog_scan_stream(const struct model *model, struct fog_scan *scan)
+{
+    const uint32_t *command = (const uint32_t *)model->command[0];
+    size_t word;
+
+    memset(scan, 0, sizeof(*scan));
+    for (word = 0U; word < COMMAND_WORDS;) {
+        uint32_t op = command[word] & 0xf0000000U;
+
+        if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_FEATURE_ENABLE)) {
+            scan->features = command[word + 1U];
+            ++scan->feature_writes;
+            if ((scan->features & RIX_FEATURE_FOG) != 0U)
+                ++scan->fog_feature_writes;
+        } else if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_FOG_COLOR)) {
+            scan->color = command[word + 1U];
+            ++scan->colors;
+        } else if (op == RIX_OP_FOG_LUT_STREAM) {
+            memcpy(scan->lut, &command[word + 1U], sizeof(scan->lut));
+            ++scan->luts;
+        } else if (command[word] == (RIX_OP_TRIANGLE_STREAM | RIX_TRIANGLE_WORDS * 4U)) {
+            if (scan->triangles < FOG_SCAN_TRIANGLES) {
+                unsigned t = scan->triangles;
+
+                scan->w[t][0] = command[word + 1U + RIX_WORD_DEPTH + 1U];
+                scan->w[t][1] = command[word + 1U + RIX_WORD_DEPTH_X + 1U];
+                scan->w[t][2] = command[word + 1U + RIX_WORD_DEPTH_Y + 1U];
+                scan->features_before[t] = scan->features;
+                scan->colors_before[t] = scan->colors;
+                scan->luts_before[t] = scan->luts;
+            }
+            ++scan->triangles;
+        }
+        word += op == RIX_OP_RENDER_CONFIG ? 2U :
+                op == RIX_OP_TRIANGLE_STREAM ? 1U + (command[word] & 0x3ffU) / 4U :
+                op == RIX_OP_FOG_LUT_STREAM ? 65U :
+                op == RIX_OP_TEXTURE_STREAM ? 1U + (command[word] & 0x7ffffU) : 1U;
+    }
+}
+
+static float fog_float(uint32_t bits)
+{
+    float value;
+
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void fog_draw_triangle(MiniGLRixBackend *backend, const float w[3])
+{
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xff0000ffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0x00ff00ffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0x0000ffffU);
+
+    a.reciprocal_w = w[0];
+    b.reciprocal_w = w[1];
+    c.reciprocal_w = w[2];
+    assert(minigl_rix_backend_begin_draw(backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(backend, 0x03000000U, 0x03100000U));
+}
+
+/* One triangle with reciprocal w `w` under the given matrices and state.
+ * Returns the backend's fallback reason; when it is none the draw has been
+ * recorded and replayed into `scan`, otherwise begin_draw refused it. */
+static uint32_t fog_run(const ZZ9KMiniGLPacketSetState *state, const float *modelview,
+                        const float *projection, const float w[3], struct fog_scan *scan)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    uint32_t reason;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, projection);
+    minigl_rix_backend_set_state(&backend, state);
+    reason = minigl_rix_backend_eval_fallback(&backend);
+    if (reason != ZZ9K_MGL_FALLBACK_NONE) {
+        assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+        return reason;
+    }
+    fog_draw_triangle(&backend, w);
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, scan);
+    return reason;
+}
+
+/* GL fog on a perspective projection draws on RasterIX: the fog feature bit,
+ * the fog colour, and a table of the CPU's factor at the distances the plane
+ * stands for.  Point i of the table is W = 2^i, which is the eye distance
+ * n * 2^(i - 2). */
+static void test_fog_draws_on_rasterix(void)
+{
+    static const struct { uint32_t mode; float start, end, density; } fogs[] = {
+        { GL_LINEAR, 4.0f, 40.0f, 0.0f },
+        { FOG_EXP, 0.0f, 0.0f, 0.5f },
+        { FOG_EXP2, 0.0f, 0.0f, 0.3f },
+    };
+    /* Near distances of 1 and 0.25: the table follows the projection. */
+    static const float nears[] = { 1.0f, 0.25f };
+    const float constant_w[3] = { 0.25f, 0.25f, 0.25f };
+    float modelview[16], projection[16];
+    size_t fog, near_index;
+
+    fog_identity(modelview);
+    for (near_index = 0U; near_index < 2U; ++near_index) {
+        fog_frustum(projection, nears[near_index], 64.0f);
+        for (fog = 0U; fog < sizeof(fogs) / sizeof(fogs[0]); ++fog) {
+            ZZ9KMiniGLPacketSetState state = fog_state(fogs[fog].mode, fogs[fog].start,
+                                                       fogs[fog].end, fogs[fog].density);
+            struct fog_scan scan;
+            float near_distance = fog_near_of(projection);
+            unsigned i;
+
+            assert(fog_run(&state, modelview, projection, constant_w, &scan) ==
+                   ZZ9K_MGL_FALLBACK_NONE);
+            assert((scan.features_before[0] & RIX_FEATURE_FOG) != 0U);
+            assert(scan.colors == 1U && scan.color == FOG_COLOR);
+            assert(scan.luts == 1U && scan.triangles == 1U);
+            for (i = 0U; i < 33U; ++i) {
+                float expected = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
+                                              fogs[fog].density,
+                                              ldexpf(near_distance * 0.25f, (int)i));
+                float value = (float)(int32_t)scan.lut[2U * i + 1U] / 1073741824.0f;
+
+                assert(fabsf(value - expected) < 1e-5f);
+                if (i < 32U) {
+                    float next = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
+                                              fogs[fog].density,
+                                              ldexpf(near_distance * 0.25f, (int)i + 1));
+
+                    assert(fabsf((float)(int32_t)scan.lut[2U * i] / 4194304.0f -
+                                 (next - expected)) < 1e-5f);
+                }
+            }
+        }
+    }
+}
+
+/* The w plane carries reciprocal w times s * n / 4, so the plane is 0.25 at the
+ * near distance and falls off as 1 / distance, whatever the projection's n. */
+static void test_fog_plane_is_scaled_reciprocal_w(void)
+{
+    const ZZ9KMiniGLPacketSetState fogged = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+    ZZ9KMiniGLPacketSetState plain = fogged;
+    const float constant_w[3] = { 0.25f, 0.25f, 0.25f };
+    /* Distances 1, 2 and 4 of a near distance of 1: a plane that varies. */
+    const float varying_w[3] = { 1.0f, 0.5f, 0.25f };
+    float modelview[16], projection[16];
+    struct fog_scan on, off;
+    unsigned i;
+
+    plain.enabled_flags &= ~ZZ9K_MGL_STATE_FOG;
+    fog_identity(modelview);
+    fog_frustum(projection, 2.0f, 64.0f);
+    {
+        const float k = fog_plane_factor(projection);
+
+        assert(fog_run(&fogged, modelview, projection, constant_w, &on) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(fog_float(on.w[0][0]) == 0.25f * k);
+        assert(fog_run(&fogged, modelview, projection, varying_w, &on) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(fog_run(&plain, modelview, projection, varying_w, &off) == ZZ9K_MGL_FALLBACK_NONE);
+        for (i = 0U; i < 3U; ++i) {
+            float expected = fog_float(off.w[0][i]) * k;
+
+            assert(fabsf(fog_float(on.w[0][i]) - expected) <= 1e-5f * fabsf(expected));
+        }
+    }
+    /* A vertex at the near plane (clip w 2) gets 0.25: below the 0.5 from which
+     * the unit reads no fog, and nothing nearer is visible. */
+    {
+        const float at_near[3] = { 0.5f, 0.5f, 0.5f };
+
+        assert(fog_run(&fogged, modelview, projection, at_near, &on) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(fog_float(on.w[0][0]) == 0.5f * fog_plane_factor(projection));
+        assert(fog_float(on.w[0][0]) < 0.5f);
+    }
+}
+
+/* The fog unit's lookup (FunctionInterpolator.v): the plane value, truncated to
+ * S1.15, is a float x = 1 / W.  From 0.5 up the factor is 1, at or below
+ * zero it is 0, and otherwise entry 126 - exponent(x) is interpolated on the
+ * top 8 mantissa bits, linearly in x. */
+static float fog_unit_factor(const uint32_t lut[64], float plane)
+{
+    int32_t q = (int32_t)floorf(plane * 32768.0f);
+    float x;
+    uint32_t bits, entry, mantissa;
+    int32_t m, b, value;
+
+    if (q <= 0)
+        return 0.0f;
+    x = (float)q / 32768.0f;
+    if (x >= 0.5f)
+        return 1.0f;
+    memcpy(&bits, &x, sizeof(bits));
+    entry = 126U - ((bits >> 23) & 0xffU);
+    mantissa = (bits >> 15) & 0xffU;
+    m = (int32_t)lut[2U * entry] >> 8;
+    b = (int32_t)lut[2U * entry + 1U] >> 8;
+    value = m * (int32_t)(256U - mantissa) + b;
+    return value < 0 ? 0.0f : (float)value / 4194304.0f;
+}
+
+/* What the unit makes of the plane the backend writes, against the CPU's
+ * factor: geometry on the near plane is fogged like the CPU fogs it (a plane of
+ * exactly 0.5 would read as no fog), and the table points are met exactly. */
+static void test_fog_unit_reads_the_plane_the_backend_writes(void)
+{
+    static const float distances[] = { 1.0f, 2.0f, 4.0f, 8.0f, 16.0f };
+    float modelview[16], projection[16];
+    unsigned i, mode;
+
+    fog_identity(modelview);
+    /* Near 1, far 3, linear fog 0 to 0.5: everything on or past the near plane
+     * is fully fogged. */
+    fog_frustum(projection, 1.0f, 3.0f);
+    for (i = 0U; i < 3U; ++i) {
+        ZZ9KMiniGLPacketSetState state = fog_state(GL_LINEAR, 0.0f, 0.5f, 0.0f);
+        const float w[3] = { 1.0f / distances[i], 1.0f / distances[i], 1.0f / distances[i] };
+        struct fog_scan scan;
+
+        assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(fog_float(scan.w[0][0]) < 0.5f);
+        assert(fog_unit_factor(scan.lut, fog_float(scan.w[0][0])) < 1e-3f);
+    }
+    fog_frustum(projection, 1.0f, 64.0f);
+    for (mode = 0U; mode < 3U; ++mode) {
+        const uint32_t modes[3] = { GL_LINEAR, FOG_EXP, FOG_EXP2 };
+        ZZ9KMiniGLPacketSetState state = fog_state(modes[mode], 1.0f, 40.0f, 0.3f);
+
+        for (i = 0U; i < sizeof(distances) / sizeof(distances[0]); ++i) {
+            const float w[3] = { 1.0f / distances[i], 1.0f / distances[i], 1.0f / distances[i] };
+            struct fog_scan scan;
+            float expected = fog_expected(modes[mode], 1.0f, 40.0f, 0.3f, distances[i]);
+            float got;
+
+            assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+            got = fog_unit_factor(scan.lut, fog_float(scan.w[0][0]));
+            assert(fabsf(got - expected) < 5e-3f);
+        }
+    }
+}
+
+
+/* A draw without fog is what it was: no fog bit, colour or table, and the
+ * reciprocal w untouched, with or without a perspective projection and after
+ * fog was on. */
+static void test_fog_off_draws_unchanged(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+    const float w[3] = { 0.75f, 0.5f, 0.25f };
+    float modelview[16], projection[16];
+    struct fog_scan scan, reference;
+    unsigned i;
+
+    fog_identity(modelview);
+    fog_frustum(projection, 1.0f, 64.0f);
+    state.enabled_flags = 0U;
+    assert(fog_run(&state, modelview, projection, w, &reference) == ZZ9K_MGL_FALLBACK_NONE);
+    assert((reference.features_before[0] & RIX_FEATURE_FOG) == 0U);
+    assert(reference.colors == 0U && reference.luts == 0U);
+
+    /* No projection known: the same words. */
+    assert(fog_run(&state, modelview, modelview, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(memcmp(&scan, &reference, sizeof(scan)) == 0);
+
+    /* Fog on, then off again on the same backend. */
+    state.enabled_flags = ZZ9K_MGL_STATE_FOG;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, projection);
+    minigl_rix_backend_set_state(&backend, &state);
+    fog_draw_triangle(&backend, w);
+    state.enabled_flags = 0U;
+    minigl_rix_backend_set_state(&backend, &state);
+    fog_draw_triangle(&backend, w);
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.triangles == 2U && scan.luts == 1U && scan.luts_before[1] == 1U);
+    assert(scan.w[0][0] != reference.w[0][0]);
+    /* The second triangle is the unfogged one: its w plane is the plain
+     * reciprocal w, and the last state wrote no fog bit. */
+    for (i = 0U; i < 3U; ++i)
+        assert(scan.w[1][i] == reference.w[0][i]);
+    assert((scan.features_before[0] & RIX_FEATURE_FOG) != 0U);
+    assert((scan.features_before[1] & RIX_FEATURE_FOG) == 0U);
+}
+
+/* Fog stays on the CPU where the plane cannot stand for the eye distance, for
+ * a mode GL does not have, for a second pass and for a fog the plane cannot
+ * reproduce; each draw then reports the fog reason and is refused. */
+static void test_fog_cpu_cases(void)
+{
+    const float w[3] = { 0.25f, 0.25f, 0.25f };
+    float modelview[16], bent[16], projection[16], ortho[16], off_axis[16], oblique[16];
+    float infinite[16], backwards[16];
+    struct fog_scan scan;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+
+    fog_identity(modelview);
+    fog_identity(bent);
+    bent[3] = 0.1f;
+    fog_frustum(projection, 1.0f, 64.0f);
+    fog_identity(ortho);
+    ortho[10] = -0.02f;
+    ortho[14] = -1.0f;
+    memcpy(off_axis, projection, sizeof(off_axis));
+    off_axis[8] = 0.5f;
+    off_axis[9] = -0.25f;
+    memcpy(oblique, projection, sizeof(oblique));
+    oblique[2] = 0.1f;
+    /* gluPerspective with an infinite far plane. */
+    memcpy(infinite, projection, sizeof(infinite));
+    infinite[10] = -1.0f;
+    infinite[14] = -2.0f;
+    /* The fourth row (0, 0, +1, 0): the clip w grows with z, not with -z. */
+    memcpy(backwards, projection, sizeof(backwards));
+    backwards[11] = 1.0f;
+
+    /* Draws: a frustum, one with an off-centre window (it moves x and y only)
+     * and an infinite far plane under a fog that is gone long before. */
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_run(&state, modelview, off_axis, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_float(scan.w[0][0]) == 0.25f * fog_plane_factor(infinite));
+
+    /* Projections that are not that perspective, or a modelview that
+     * changes w. */
+    assert(fog_run(&state, modelview, ortho, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    assert(fog_run(&state, modelview, modelview, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    assert(fog_run(&state, modelview, oblique, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    assert(fog_run(&state, modelview, backwards, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    assert(fog_run(&state, bent, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+
+    /* Modes GL does not have. */
+    state.fog_mode = 0U;
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_mode = 0x2600U;
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_mode = FOG_EXP;
+
+    /* Past n * 2^13 the plane reads zero, which fogs fully.  An unbounded far
+     * plane lets a draw get there, so a fog that is still visible stays on the
+     * CPU; the bounded frustum never gets there. */
+    state.fog_density = 1e-5f;
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_density = 0.0f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_mode = FOG_EXP2;
+    state.fog_density = 1e-4f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_density = 3e-4f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    state = fog_state(GL_LINEAR, 100.0f, 20000.0f, 0.0f);
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_end = 8000.0f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    /* A fog that comes back past the end. */
+    state.fog_start = 16000.0f;
+    state.fog_end = 100.0f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    /* A fog that rises past the end but is still small at the reach: the whole
+     * tail up to the far plane counts, not only its first point.  Beyond the
+     * reach the plane reads zero, so geometry at 1e6 would be fogged fully. */
+    {
+        float deep[16];
+
+        fog_frustum(deep, 1.0f, 2000000.0f);
+        state = fog_state(GL_LINEAR, 1000000.0f, 100.0f, 0.0f);
+        assert(fog_expected(GL_LINEAR, 1000000.0f, 100.0f, 0.0f, 8192.0f) < 1.0f / 64.0f);
+        assert(fog_run(&state, modelview, deep, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+        assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+        /* The same far plane with a fog that falls to nothing is fine. */
+        state = fog_state(GL_LINEAR, 100.0f, 8000.0f, 0.0f);
+        assert(fog_run(&state, modelview, deep, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    }
+
+    /* A second pass would fog its terms separately. */
+    state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+    state.gl13_flags = ZZ9K_MGL_GL13_SECONDARY;
+    assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+}
+
+/* A clear is not fogged and does not depend on the projection. */
+static void test_fog_does_not_hold_back_clears(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP, 0.0f, 0.0f, 0.5f);
+    float modelview[16], ortho[16];
+    struct fog_scan scan;
+
+    fog_identity(modelview);
+    fog_identity(ortho);
+    ortho[10] = -0.02f;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, ortho);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+    assert(minigl_rix_backend_clear(&backend, 64U, 64U, 0x03000000U, 0x03100000U,
+                                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, 0U, 0U));
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.fog_feature_writes == 0U && scan.colors == 0U && scan.luts == 0U);
+}
+
+/* The colour and the table are written when they change, before the triangles
+ * that use them, and not for a state that changes something else. */
+static void test_fog_registers_follow_changes(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP, 5.0f, 50.0f, 0.5f);
+    const float w[3] = { 0.25f, 0.25f, 0.25f };
+    float modelview[16], projection[16], closer[16];
+    struct fog_scan scan;
+    /* Cumulative colour and table writes before draw i. */
+    static const unsigned colors[] = { 1U, 1U, 1U, 2U, 2U, 2U, 2U, 2U, 3U, 3U };
+    static const unsigned luts[] = { 1U, 1U, 2U, 2U, 3U, 3U, 4U, 4U, 5U, 5U };
+    unsigned draw;
+
+    fog_identity(modelview);
+    fog_frustum(projection, 1.0f, 64.0f);
+    fog_frustum(closer, 0.5f, 64.0f);
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, projection);
+    for (draw = 0U; draw < 10U; ++draw) {
+        switch (draw) {
+        case 1: state.depth_func = ZZ9K_MGL_WIRE_LEQUAL; break;      /* not fog */
+        case 2: state.fog_density = 0.25f; break;                    /* table */
+        case 3: state.fog_color = 0x112233ffU; break;                /* colour */
+        case 4: state.fog_mode = FOG_EXP2; break;                    /* table */
+        case 5: state.fog_start = 1.0f; state.fog_end = 9.0f; break; /* unused by exp2 */
+        case 6: minigl_rix_backend_set_projection(&backend, modelview, closer); break;
+        case 7: state.enabled_flags &= ~ZZ9K_MGL_STATE_FOG; break;   /* fog off */
+        case 8: state.enabled_flags |= ZZ9K_MGL_STATE_FOG; break;    /* after an unfogged op */
+        default: break;
+        }
+        if (draw == 9U)
+            state.depth_func = ZZ9K_MGL_WIRE_LESS;                   /* not fog */
+        minigl_rix_backend_set_state(&backend, &state);
+        fog_draw_triangle(&backend, w);
+    }
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.triangles == 10U);
+    for (draw = 0U; draw < 10U; ++draw) {
+        assert(scan.colors_before[draw] == colors[draw]);
+        assert(scan.luts_before[draw] == luts[draw]);
+    }
+    assert(scan.color == 0x112233ffU);
+}
+
+
 static void test_fallback_reasons_and_logging(void)
 {
     static struct model model;
@@ -1345,6 +2024,8 @@ static void test_fallback_reasons_and_logging(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     state.depth_bits = 24U;
 
+    /* The backend has been told no projection: fog stays on the CPU (the fog
+     * tests above cover the perspective case). */
     state.enabled_flags |= ZZ9K_MGL_STATE_FOG;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
@@ -1355,11 +2036,6 @@ static void test_fallback_reasons_and_logging(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
 
-    state.enabled_flags |= ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
-    minigl_rix_backend_set_state(&backend, &state);
-    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_OFFSET);
-    state.enabled_flags &= ~ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL;
-
     state.polygon_mode = 0x1b01U;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_MODE);
@@ -1369,6 +2045,27 @@ static void test_fallback_reasons_and_logging(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_BLEND_EQUATION);
     state.blend_equation = ZZ9K_MGL_WIRE_FUNC_ADD;
+
+    /* Wire state only the CPU renders: each bit has its own reason, a 3D
+     * texture names the draw first, and the draw is refused before it
+     * records anything. */
+    state.feature_flags = ZZ9K_MGL_FEATURE_STIPPLE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE);
+    assert(!minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(backend.reject_stage == MINIGL_RIX_REJECT_STATE);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_LOGIC_OP;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_LOGIC_OP);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_STENCIL;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_STENCIL);
+    state.feature_flags |= ZZ9K_MGL_FEATURE_TEXTURE_3D;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_TEXTURE_3D);
+    state.feature_flags = 0U;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
     state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0;
     minigl_rix_backend_bind_texture(&backend, 0U, 99U);
@@ -1387,6 +2084,11 @@ static void test_fallback_reasons_and_logging(void)
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_BACKEND_DISABLED_OR_ABSENT), "backend disabled/absent") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_FORCED_CPU), "forced CPU") == 0);
     assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_REJECTED), "draw rejected") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_STENCIL), "stencil") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_LOGIC_OP), "logic op") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE), "polygon stipple") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_TEXTURE_3D), "3D texture") == 0);
+    assert(strcmp(minigl_rix_backend_fallback_name(ZZ9K_MGL_FALLBACK_DRAW_IMAGE), "raster image") == 0);
 }
 static void test_timeout_diagnostics(void)
 {
@@ -4641,6 +5343,15 @@ int main(void)
     test_wide_repeat_after_partial_submission();
     test_repeated_state_is_emitted_once();
     test_depth_mapping_and_ordering();
+    test_polygon_offset_biases_fill_depth();
+    test_fog_draws_on_rasterix();
+    test_fog_plane_is_scaled_reciprocal_w();
+    test_fog_unit_reads_the_plane_the_backend_writes();
+    test_fog_off_draws_unchanged();
+    test_fog_cpu_cases();
+    test_fog_does_not_hold_back_clears();
+    test_fog_registers_follow_changes();
+    test_partial_rgb_mask_stays_on_cpu();
     test_fallback_reasons_and_logging();
     test_timeout_diagnostics();
     test_abort_draw_rolls_back_recording();

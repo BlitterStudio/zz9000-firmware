@@ -222,7 +222,22 @@ enum zz_reg_offsets {
   REG_ZZ_SDK_DIAG_WRITE = 0x110,
   REG_ZZ_SDK_DIAG_DATA  = 0x114,
   REG_ZZ_SDK_DIAG_ZADDR = 0x118,
+
+  /* Private AAR window copy (Z3 firmware register page). */
+  REG_ZZ_AAR_WINDOW_COPY_SRC_HI    = 0x11C,
+  REG_ZZ_AAR_WINDOW_COPY_SRC_LO    = 0x11E,
+  REG_ZZ_AAR_WINDOW_COPY_DST_HI    = 0x120,
+  REG_ZZ_AAR_WINDOW_COPY_DST_LO    = 0x122,
+  REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH = 0x124,
+  REG_ZZ_AAR_WINDOW_COPY_DST_PITCH = 0x126,
+  REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES = 0x128,
+  REG_ZZ_AAR_WINDOW_COPY_ROWS      = 0x12A, /* commit */
+  REG_ZZ_AAR_WINDOW_COPY_STATUS    = 0x12C, /* 32-bit read */
 };
+
+#define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
+#define ZZ_AAR_WINDOW_COPY_OK      0U
+#define ZZ_AAR_WINDOW_COPY_INVALID 1U
 
 /* Token written by the RTG driver to REG_ZZ_ALLOC_CLEAR_PROTOCOL at
  * init to activate the conditional ACC surface clear. */
