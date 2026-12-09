@@ -342,8 +342,9 @@ struct periodic_endpoint {
     struct int_queue *queue;
     struct ehci_periodic_plan plan;
     struct ehci_periodic_plan bandwidth_plan;
-    uint64_t interval_ticks;
-    uint64_t next_due;
+    /* Earliest rearm. Only the split-stall grace sets it: the frame list
+     * already spaces the polls of an endpoint by its interval. */
+    uint64_t rearm_after;
     uint32_t length;
     uint32_t actual;
     uint16_t completion_status;
@@ -523,7 +524,7 @@ void usb_proxy_periodic_pump(void)
         if (endpoint->needs_rearm) {
             if (!zzusb_periodic_rearm_ready(
                     endpoint->needs_rearm, endpoint->rearm_requested) ||
-                now < endpoint->next_due)
+                now < endpoint->rearm_after)
                 continue;
             if (rearm_int_queue(&endpoint->dev, endpoint->queue) < 0) {
                 endpoint->failed = 1;
@@ -540,7 +541,6 @@ void usb_proxy_periodic_pump(void)
         if (!completed)
             continue;
         save_toggle(endpoint->key.address, &endpoint->dev);
-        endpoint->next_due = now + endpoint->interval_ticks;
         if (endpoint->dev.status == USB_ST_NAK_REC) {
             /*
              * A missed microframe retires the qTD without attempting the
@@ -562,8 +562,15 @@ void usb_proxy_periodic_pump(void)
                     (endpoint->key.flags & ZZUSB_FLAG_SPLIT) != 0,
                     endpoint->key.direction != 0,
                     endpoint->stall_deferred)) {
+                /*
+                 * A disappearing split child can halt its interrupt qTD
+                 * before the hub change endpoint is serviced. Defer the
+                 * first STALL so Poseidon can receive the hub report and
+                 * abort this IOR instead of entering hid.class's
+                 * clear-halt retry loop.
+                 */
                 endpoint->stall_deferred = 1;
-                endpoint->next_due =
+                endpoint->rearm_after =
                     now + ZZUSB_PERIODIC_STALL_GRACE_TICKS;
                 endpoint->needs_rearm = 1;
                 endpoint->rearm_requested = 1;
@@ -707,11 +714,6 @@ static uint16_t handle_periodic_arm(volatile struct ZZUSBCommand *cmd,
     endpoint->dev = dev;
     endpoint->plan = plan;
     endpoint->length = length;
-    endpoint->interval_ticks =
-        ((uint64_t)plan.interval_microframes * COUNTS_PER_SECOND + 7999ULL) /
-        8000ULL;
-    if (!endpoint->interval_ticks)
-        endpoint->interval_ticks = 1;
     endpoint->bandwidth_plan = plan;
     ehci_periodic_prepare_bandwidth_plan(&endpoint->bandwidth_plan);
     endpoint->reservation_mask =
