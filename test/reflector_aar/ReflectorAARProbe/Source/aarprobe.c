@@ -85,7 +85,7 @@
 #include "probecore.h"
 #include "probescene.h"
 
-#define PROBE_VERS  "ReflectorAARProbe 1.2 (06.12.2026)"
+#define PROBE_VERS  "ReflectorAARProbe 1.3 (09.12.2026)"
 const char g_VerTag[] = "$VER: " PROBE_VERS;     /* (not static: kept) */
 
 #define TEMPLATE    "RUNS/K/N,LOAD/K,IDLE/K/N,TO/K,STOP/K/N,RESET/K,PING/K/N,LIB/K,REF/K,RESIDENT/S"
@@ -1089,10 +1089,12 @@ static LONG settle_reset_marker(Probe *p, LONG rc)
 
 /* A card call that failed in RESET VERIFY: a failure of the card (RC 20
  * with the library's code) is the check's result; one that says this Amiga
- * or card cannot run the probe (RC 10) is not */
+ * or card cannot run the probe (RC 10) is not. Out of Amiga memory is not
+ * a card failure either: nothing was rendered, so the marker stays for a
+ * VERIFY after memory was freed */
 static void card_verdict(Probe *p, LONG rc)
 {
-    if (rc == RETURN_FAIL && p->err != RZZERR_OK)
+    if (rc == RETURN_FAIL && p->err != RZZERR_OK && p->err != RZZERR_NOMEM)
         p->verdict = TRUE;
 }
 

@@ -103,8 +103,8 @@ Arguments
                The file is removed once the check has a result (the
                picture compared, or the card failing). When the probe
                stops before that (another library in memory, no card,
-               Ctrl-C), the file stays: fix the cause and run RESET VERIFY
-               again
+               Ctrl-C), or Amiga memory runs out, the file stays: fix the
+               cause and run RESET VERIFY again
   PING <bytes> the card's round trip instead of a render: RUNS (default 20)
                PINGs of that many bytes through the library's own path,
                polled, and on the AAR backend also signalled; median, min,
