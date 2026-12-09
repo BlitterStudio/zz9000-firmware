@@ -1120,7 +1120,7 @@ static LONG do_reset_verify(Probe *p)
     rr.stopAfterMs = 0;
     render_once(p, &rr);
     tDone = eclock();        /* (before the comparison and the output) */
-    p->verdict = (BOOL) !rr.broke && !rr.timedOut;    /* (a Ctrl-C is no result) */
+    p->verdict = (BOOL) !rr.broke;      /* (a Ctrl-C is no result; a timeout is) */
     if (rr.state != RZZST_DONE || rr.broke || rr.timedOut)
         return render_failed(p, &rr);
     same = check_picture(p);
