@@ -13,7 +13,7 @@ series whose SDK it was built with, and AmiSSL 6 installs beside AmiSSL 5:
 | `AMISSL_MAJOR` | Pin | AmiSSL | OpenSSL | Library |
 | --- | --- | --- | --- | --- |
 | `5` | `AMISSL_REF.v5` | 5.27 | 3.6 | `amissl_v362.library` |
-| `6` | `AMISSL_REF.v6` | 6.1 | 4.1 | `amissl_v41x.library` |
+| `6` | `AMISSL_REF.v6` | 6.2 | 4.1 | `amissl_v41x.library` |
 
 The same patch and provider sources build both series.
 
@@ -94,7 +94,7 @@ The script accepts these environment variables:
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `ZZ9000_SDK` | SDK root, resolved as `../..` from this directory | SDK tree containing `amiga/`, `host/`, `include/`, and `tools/`. |
-| `AMISSL_MAJOR` | `6` | AmiSSL series: `5` (5.27, `amissl_v362.library`) or `6` (6.1, `amissl_v41x.library`). Selects the pin file and the clone directory. |
+| `AMISSL_MAJOR` | `6` | AmiSSL series: `5` (5.27, `amissl_v362.library`) or `6` (6.2, `amissl_v41x.library`). Selects the pin file and the clone directory. |
 | `AMISSL_DIR` | unset | Existing AmiSSL checkout, used as-is. When unset, the script clones AmiSSL into `work/amissl-v<AMISSL_MAJOR>` and checks out the series pin. |
 | `AMISSL_REPO` | `https://github.com/jens-maus/amissl.git` | Repository used when cloning AmiSSL. |
 | `OS` | `os3-68020` | AmiSSL target: `os3-68020` or `os3-68060`. |
