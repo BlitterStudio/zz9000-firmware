@@ -353,7 +353,6 @@ struct periodic_endpoint {
     uint8_t rearm_requested;
     uint8_t failed;
     uint8_t stall_deferred;
-    uint8_t software_polled;
     uint8_t bandwidth_reserved;
     uint8_t reservation_mask;
     uint16_t reservation_bytes;
@@ -408,24 +407,16 @@ static int periodic_release_slot(unsigned index)
 
     if (!endpoint->used)
         return 0;
-    if (endpoint->software_polled) {
-        if (!ehci_periodic_buffer_reclaimable(
-                ehci_controller_needs_recovery())) {
-            endpoint->failed = 1;
-            return -1;
-        }
-    } else {
-        if (!endpoint->queue)
-            return -1;
-        if (destroy_int_queue(&endpoint->dev, endpoint->queue) < 0) {
-            /* The queue is quarantined until controller reset. Preserve the
-             * endpoint-owned DMA buffer and suppress its pump meanwhile. */
-            endpoint->queue = NULL;
-            endpoint->failed = 1;
-            return -1;
-        }
-        save_toggle(endpoint->key.address, &endpoint->dev);
+    if (!endpoint->queue)
+        return -1;
+    if (destroy_int_queue(&endpoint->dev, endpoint->queue) < 0) {
+        /* The queue is quarantined until controller reset. Preserve the
+         * endpoint-owned DMA buffer and suppress its pump meanwhile. */
+        endpoint->queue = NULL;
+        endpoint->failed = 1;
+        return -1;
     }
+    save_toggle(endpoint->key.address, &endpoint->dev);
     for (position = 0; position < periodic_ready_count; position++) {
         if (periodic_ready[(periodic_ready_head + position) %
                            ZZUSB_PERIODIC_ENDPOINTS] == index) {
@@ -512,30 +503,6 @@ static uint64_t periodic_now(void)
     XTime_GetTime(&now);
     return (uint64_t)now;
 }
-static uint16_t periodic_poll_software(struct periodic_endpoint *endpoint,
-                                       uint32_t *actual)
-{
-    unsigned long pipe;
-    int result;
-
-    if (endpoint->key.direction & 0x80)
-        pipe = usb_rcvintpipe(&endpoint->dev, endpoint->key.endpoint);
-    else
-        pipe = usb_sndintpipe(&endpoint->dev, endpoint->key.endpoint);
-    endpoint->dev.status = 0;
-    endpoint->dev.act_len = 0;
-    result = submit_int_msg_once(&endpoint->dev, pipe, endpoint->buffer,
-                                 (int)endpoint->length);
-    save_toggle(endpoint->key.address, &endpoint->dev);
-    if (result >= 0 && endpoint->dev.status == 0) {
-        *actual = endpoint->dev.act_len;
-        return ZZUSB_STATUS_OK;
-    }
-    *actual = 0;
-    return usb_status_to_zz(endpoint->dev.status,
-                            endpoint->key.direction & 0x80);
-}
-
 
 void usb_proxy_periodic_pump(void)
 {
@@ -558,63 +525,13 @@ void usb_proxy_periodic_pump(void)
                     endpoint->needs_rearm, endpoint->rearm_requested) ||
                 now < endpoint->next_due)
                 continue;
-            if (!endpoint->software_polled &&
-                rearm_int_queue(&endpoint->dev, endpoint->queue) < 0) {
+            if (rearm_int_queue(&endpoint->dev, endpoint->queue) < 0) {
                 endpoint->failed = 1;
                 periodic_queue_completion(index, ZZUSB_STATUS_HOSTERROR, 0);
                 continue;
             }
             endpoint->needs_rearm = 0;
             endpoint->rearm_requested = 0;
-        }
-        if (endpoint->software_polled) {
-            uint16_t status;
-            uint32_t actual;
-
-            /*
-             * A software-polled endpoint creates and retires a temporary
-             * periodic QH. Do not mutate that schedule from inside an active
-             * async control/bulk transfer; defer the hub poll to the next
-             * pump pass instead.
-             */
-            if (ehci_async_schedule_active(endpoint->dev.controller))
-                continue;
-            if (now < endpoint->next_due)
-                continue;
-            endpoint->next_due = now + endpoint->interval_ticks;
-            actual = 0;
-            status = periodic_poll_software(endpoint, &actual);
-            if (actual > endpoint->length)
-                actual = endpoint->length;
-            if (status == ZZUSB_STATUS_OK) {
-                endpoint->stall_deferred = 0;
-                if (endpoint->key.direction == 0 || actual != 0) {
-                    if (endpoint->key.direction != 0 && actual != 0)
-                        periodic_quiesce_changed_children(index, actual);
-                    periodic_queue_completion(index, status, actual);
-                }
-            } else if (status != ZZUSB_STATUS_NAK) {
-                if (zzusb_periodic_defer_split_stall(
-                        status == ZZUSB_STATUS_STALL,
-                        (endpoint->key.flags & ZZUSB_FLAG_SPLIT) != 0,
-                        endpoint->key.direction != 0,
-                        endpoint->stall_deferred)) {
-                    /*
-                     * A disappearing split child can halt its interrupt qTD
-                     * before the hub change endpoint is serviced. Defer the
-                     * first STALL for one full round-robin pass so Poseidon
-                     * can receive the hub report and abort this IOR instead
-                     * of entering hid.class's clear-halt retry loop.
-                     */
-                    endpoint->stall_deferred = 1;
-                    endpoint->next_due =
-                        now + ZZUSB_PERIODIC_STALL_GRACE_TICKS;
-                } else {
-                    endpoint->failed = 1;
-                    periodic_queue_completion(index, status, 0);
-                }
-            }
-            continue;
         }
         if (!endpoint->queue)
             continue;
@@ -796,8 +713,7 @@ static uint16_t handle_periodic_arm(volatile struct ZZUSBCommand *cmd,
     if (!endpoint->interval_ticks)
         endpoint->interval_ticks = 1;
     endpoint->bandwidth_plan = plan;
-    ehci_periodic_prepare_bandwidth_plan(
-        dev.speed, &endpoint->bandwidth_plan);
+    ehci_periodic_prepare_bandwidth_plan(&endpoint->bandwidth_plan);
     endpoint->reservation_mask =
         (uint8_t)(plan.start_mask | plan.complete_mask);
     endpoint->reservation_bytes = key.max_packet;
@@ -816,14 +732,6 @@ static uint16_t handle_periodic_arm(volatile struct ZZUSBCommand *cmd,
     }
     if (!is_in)
         memcpy(endpoint->buffer, data_buf, length);
-    if (ehci_periodic_use_software_poll(dev.speed, &plan)) {
-        endpoint->software_polled = 1;
-        endpoint->next_due = periodic_now();
-        endpoint->used = 1;
-        zzusb_diag_count(ZZUSB_DIAG_COUNT_PERIODIC_ARM);
-        put_be32(&cmd->actual_length, 0);
-        return ZZUSB_STATUS_OK;
-    }
     if (is_in)
         pipe = usb_rcvintpipe(&endpoint->dev, key.endpoint);
     else
