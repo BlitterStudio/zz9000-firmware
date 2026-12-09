@@ -63,6 +63,7 @@ static long tk_read_file(const char *path, char **buf)
         return -1;
     }
     fclose(f);
+    (*buf)[n] = '\0';           /* (callers search the text) */
     return n;
 }
 
