@@ -1,0 +1,23 @@
+ReflectorAARProbe's fixed scene and its host reference
+
+scene      Showcase.rsd, 640 x 512, quality Good (no pictures on surfaces)
+core id    0xa13b517f (the reflectorzz.library build it belongs to)
+rays       8526986
+RGBE sum   0x180d380e   (FNV-1a over the picture's RGBE bytes: the probe's "sum")
+PPM sum    0x815fb440   (FNV-1a over the PPM's pixel bytes, after its header)
+
+SHA-256
+479755b826c3801450b529814890961cbfcda487086adea41738f8b102c4642d  Showcase.ppm
+6d4ac2630b48ce6c30dccc30d2562879db99f60dbda387e63c08dc7ea3fd409e  Showcase.rzzp
+d65cc18995d303df4cf34af8ebce86f58d60d0ad111ac688e6e4a9262e8afc07  Showcase.rzzt
+
+The binaries in this drawer, built from Reflector commit 6e8b450c99e3cffaa36f6221e0119c361e224c5d
+(github.com/bubbob42/Reflector, a private repository):
+Libs/reflectorzz.library with m68k-amigaos-gcc (GCC) 6.5.0b 260602123145,
+ReflectorAARProbe with m68k-amigaos-gcc (GCC) 16.2.1b 20261010182711.
+
+83849244ef244677d9a62342a61f3739e83b5693b35e133277dc14d26a741c78  ReflectorAARProbe
+6d5fa25dd7523951df232c72d97c17c6e4c9abb298679c8625fde803d4d6f795  Libs/reflectorzz.library
+
+ReflectorAARProbe: ReflectorAARProbe 1.4 (09.12.2026)
+Libs/reflectorzz.library: reflectorzz.library 1.1 (5.12.2026)
