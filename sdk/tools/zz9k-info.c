@@ -4,9 +4,58 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "zz9k/abi.h"
 #include "zz9k/caps.h"
 #include "zz9k/host.h"
+#include <stdint.h>
 #include <stdio.h>
+
+static volatile uint16_t *reg16(uint32_t board_addr, uint32_t offset)
+{
+  return (volatile uint16_t *)((uint8_t *)(uintptr_t)board_addr + offset);
+}
+
+/* Config query: select a key, then read its value and its present flag. */
+static uint16_t config_query(uint32_t board_addr, uint16_t key,
+                             uint16_t *present)
+{
+  uint16_t value;
+
+  *reg16(board_addr, ZZ9K_REG_CONFIG_KEY) = key;
+  value = *reg16(board_addr, ZZ9K_REG_CONFIG_KEY);
+  *present = *reg16(board_addr, ZZ9K_REG_CONFIG_PRESENT);
+  return value;
+}
+
+/* Print the firmware build id when the card reports all three words of
+ * it. Firmware without the build id keys reports them absent, and then
+ * nothing is printed. */
+static void print_firmware_build(void)
+{
+  ZZ9KBoard board;
+  uint16_t words[3];
+  uint16_t dirty;
+  uint16_t present;
+  unsigned i;
+
+  if (zz9k_find_board(&board) != ZZ9K_STATUS_OK) {
+    return;
+  }
+
+  for (i = 0; i < 3U; i++) {
+    words[i] = config_query(board.board_addr,
+                            (uint16_t)(ZZ9K_CFG_KEY_BUILD_ID_HI + i),
+                            &present);
+    if (!present) {
+      return;
+    }
+  }
+
+  dirty = config_query(board.board_addr, ZZ9K_CFG_KEY_BUILD_DIRTY, &present);
+  printf("Firmware build:       %04x%04x%04x%s\n",
+         (unsigned)words[0], (unsigned)words[1], (unsigned)words[2],
+         (present && dirty) ? " (modified)" : "");
+}
 
 static void print_capability_name(int *first, const char *name)
 {
@@ -311,6 +360,7 @@ int main(void)
     return 1;
   }
 
+  print_firmware_build();
   print_caps(&caps);
   if ((caps.capability_bits & ZZ9K_CAP_APERTURE_LAYOUT) != 0U) {
     status = zz9k_query_aperture_layout(ctx, &layout);

@@ -54,6 +54,7 @@ void Xil_AssertNonVoid() {}
 #include "sd_boot.h"
 #include "fw_update.h"
 #include "host_reboot.h"
+#include "build_id.h"
 #include "zzm_loader.h"
 #ifdef ZZM_LOAD_BENCH
 #include "zzm_load_bench.h"
@@ -2951,6 +2952,14 @@ int main() {
 					           ZZ_CONFIG_KEY_SCANOUT_FORMAT) {
 						/* runtime bitstream capability, not file content */
 						value = video_scanout_format_query(&present);
+					} else if (config_query_key >=
+					           ZZ_CONFIG_KEY_BUILD_ID_HI &&
+					           config_query_key <=
+					           ZZ_CONFIG_KEY_BUILD_DIRTY) {
+						/* which build this image is, not file content */
+						value = build_id_query(config_query_key,
+							ZZ9000_BUILD_GIT, ZZ9000_BUILD_DIRTY,
+							&present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);

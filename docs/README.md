@@ -47,7 +47,7 @@ and programs that use the card.
 | Document | Contents |
 | --- | --- |
 | [memory-map.md](memory-map.md) | DDR reservations, the linker image, the record arena and the card pool. |
-| [modules.md](modules.md) | Module runtime v2: verified, on-demand codec `.ZZM` modules, service tables and allocation; the CRC check of firmware-update data and the guarded card reboot. |
+| [modules.md](modules.md) | Module runtime v2: verified, on-demand codec `.ZZM` modules, service tables and allocation; the CRC check of firmware-update data, the guarded card reboot and the firmware build id query. |
 | [audio-fabric.md](audio-fabric.md) | Mixing SDK playback, direct-ring audio and the voice engine into the TX ring. |
 | [audio-conversion.md](audio-conversion.md) | PCM rate conversion to and from the 48 kHz period. |
 | [audio-saturation-ceiling.md](audio-saturation-ceiling.md) | Paula and AX saturation calibration. |
