@@ -66,9 +66,9 @@ options, audio scenes, USB behavior, and Amiga MMU/cache settings.
 RAM. Its decision is fail-closed: a missing, malformed, unreadable, or `off`
 configuration does not advertise Fast RAM.
 
-Firmware 2.9.0 moves the Fast-RAM landing window and guards it in the FPGA.
-Install its matching bitstream and drivers as one update; do not pair the
-2.9.0 firmware with an older image.
+Since firmware 2.9.0 the Fast-RAM landing window sits at a new address and
+the FPGA guards it. Install the firmware and the matching drivers as one
+update; do not pair firmware 2.9.0 or later with an older bitstream.
 
 The [documentation index](docs/README.md) lists every document by task:
 setting up the card, writing Amiga programs that use card services, writing

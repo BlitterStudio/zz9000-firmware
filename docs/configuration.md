@@ -198,9 +198,9 @@ the configuration requests it. On an unstable 68040/68060 system, remove
 Software reboot is unavailable once the card has advertised Fast RAM;
 see [Restarting the card after an update](modules.md#restarting-the-card-after-an-update).
 
-For firmware 2.9.0, install the matching 2.9.0 bitstream and RTG drivers
-before enabling `fast_ram`. The Fast-RAM location and its RTL guard changed
-together in this release.
+Fast RAM needs the bitstream and RTG driver that belong to the installed
+firmware. The Fast-RAM location and its RTL guard changed together in
+firmware 2.9.0; install the matching set before enabling `fast_ram`.
 
 ## ZZ9000AX audio
 
