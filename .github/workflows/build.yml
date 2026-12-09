@@ -554,11 +554,19 @@ jobs:
             echo "ERROR: a release or draft already exists for $TAG." >&2
             exit 1
           fi
-          FLAGS=(--verify-tag --generate-notes --title "ZZ9000 firmware ${TAG}")
+          FLAGS=(--verify-tag --title "ZZ9000 firmware ${TAG}")
           if [[ "$TAG" == *-* ]]; then
-            FLAGS+=(--prerelease)
+            FLAGS+=(--prerelease --generate-notes)
           else
-            FLAGS+=(--draft)
+            # ZZTop reads the latest stable release through the API into a
+            # 64 KiB buffer. The generated pull-request list alone can fill
+            # it, so a stable draft starts with a compare link only.
+            PREVIOUS=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
+            NOTES=""
+            if [[ -n "$PREVIOUS" ]]; then
+              NOTES="**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/compare/${PREVIOUS}...${TAG}"
+            fi
+            FLAGS+=(--draft --notes "$NOTES")
           fi
           mapfile -t ASSETS < <(find release -maxdepth 1 -type f | sort)
           gh release create "$TAG" "${FLAGS[@]}" "${ASSETS[@]}"
