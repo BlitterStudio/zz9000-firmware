@@ -32,9 +32,9 @@ static void test_library_identity(void)
 {
   expect_str("name", ZZ9K_LIBRARY_NAME, "zz9k.library");
   expect_u32("version", ZZ9K_LIBRARY_VERSION, 2);
-  expect_u32("revision", ZZ9K_LIBRARY_REVISION, 45);
+  expect_u32("revision", ZZ9K_LIBRARY_REVISION, 46);
   expect_str("id string", ZZ9K_LIBRARY_ID_STRING,
-             "zz9k.library 2.45 (05.12.2026)");
+             "zz9k.library 2.46 (09.12.2026)");
   expect_u32("client reclaim", ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM, 38);
 }
 

@@ -120,13 +120,13 @@ extern uint32_t MMUTable;
  * Startup operation 16 enters the shared acknowledged RTL control engine;
  * live calibration also requires the bitstream's exact capability. Other
  * SDK additions use service flags and status pages that self-gate. */
-#define REVISION_MAJOR 2
-#define REVISION_MINOR 9
+#define REVISION_MAJOR 3
+#define REVISION_MINOR 0
 /* Third release-tag component. REG_ZZ_FW_VERSION reads major.minor at
  * 0xC0 and this at 0xC2 (ZZ_FW_CAP_FW_VERSION_PATCH); ZZTop compares the
  * three against the latest GitHub release, and util/check_release_version.sh
  * makes tag builds fail when they disagree with the tag. */
-#define REVISION_PATCH 1
+#define REVISION_PATCH 0
 
 #ifndef ZZ9000_SKIP_INITIAL_MEDIA_INIT
 #define ZZ9000_SKIP_INITIAL_MEDIA_INIT 0
