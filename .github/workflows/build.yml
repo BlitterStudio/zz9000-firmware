@@ -289,7 +289,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ARM_TOOLCHAIN_VERSION: 15.3.rel2
-      ARM_TOOLCHAIN_DIR: ${{ github.workspace }}/.toolchain/arm-gnu-toolchain
+      ARM_TOOLCHAIN_DIR: ${{ github.workspace }}/build/ci/arm-gnu-toolchain
+      BOOTGEN_DIR: ${{ github.workspace }}/build/ci/bootgen
+      RELEASE_ASSETS_DIR: build/ci/release-assets
       BOOTGEN_REF: master
 
     steps:
@@ -337,10 +339,11 @@ jobs:
           # From 15.3 on, Arm publishes the toolchain on its GitLab package registry.
           URL="https://gitlab.arm.com/api/v4/projects/tooling%2Fgnu-toolchains-for-arm/packages/generic/gnu-toolchain/${ARM_TOOLCHAIN_VERSION}/${TC_BASE}.tar.xz"
           mkdir -p "${ARM_TOOLCHAIN_DIR}"
-          wget -q "$URL" -O toolchain.tar.xz
-          echo "${TC_SHA256}  toolchain.tar.xz" | sha256sum -c -
-          tar xf toolchain.tar.xz --strip-components=1 -C "${ARM_TOOLCHAIN_DIR}"
-          rm toolchain.tar.xz
+          TC_ARCHIVE="$ARM_TOOLCHAIN_DIR.tar.xz"
+          wget -q "$URL" -O "$TC_ARCHIVE"
+          echo "${TC_SHA256}  $TC_ARCHIVE" | sha256sum -c -
+          tar xf "$TC_ARCHIVE" --strip-components=1 -C "$ARM_TOOLCHAIN_DIR"
+          rm "$TC_ARCHIVE"
 
       - name: Add toolchain to PATH
         run: echo "${ARM_TOOLCHAIN_DIR}/bin" >> "$GITHUB_PATH"
@@ -351,28 +354,29 @@ jobs:
         id: bootgen-cache
         uses: actions/cache@v5
         with:
-          path: ${{ github.workspace }}/.toolchain/bootgen
+          path: ${{ env.BOOTGEN_DIR }}
           key: bootgen-${{ env.BOOTGEN_REF }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build bootgen from source
         if: steps.bootgen-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${BOOTGEN_REF}" https://github.com/Xilinx/bootgen.git bootgen-src
-          make -C bootgen-src -j"$(nproc)"
-          mkdir -p "${{ github.workspace }}/.toolchain/bootgen"
-          if [ -x bootgen-src/bootgen ]; then
-            cp bootgen-src/bootgen "${{ github.workspace }}/.toolchain/bootgen/bootgen"
-          elif [ -x bootgen-src/build/bin/bootgen ]; then
-            cp bootgen-src/build/bin/bootgen "${{ github.workspace }}/.toolchain/bootgen/bootgen"
+          BOOTGEN_SOURCE="${BOOTGEN_DIR}-src"
+          mkdir -p "$BOOTGEN_DIR"
+          git clone --depth 1 --branch "$BOOTGEN_REF" https://github.com/Xilinx/bootgen.git "$BOOTGEN_SOURCE"
+          make -C "$BOOTGEN_SOURCE" -j"$(nproc)"
+          if [ -x "$BOOTGEN_SOURCE/bootgen" ]; then
+            cp "$BOOTGEN_SOURCE/bootgen" "$BOOTGEN_DIR/bootgen"
+          elif [ -x "$BOOTGEN_SOURCE/build/bin/bootgen" ]; then
+            cp "$BOOTGEN_SOURCE/build/bin/bootgen" "$BOOTGEN_DIR/bootgen"
           else
-            find bootgen-src -maxdepth 4 -type f -name bootgen -print
+            find "$BOOTGEN_SOURCE" -maxdepth 4 -type f -name bootgen -print
             echo "bootgen executable not found after build" >&2
             exit 1
           fi
 
       - name: Export BOOTGEN
-        run: echo "BOOTGEN=${{ github.workspace }}/.toolchain/bootgen/bootgen" >> "$GITHUB_ENV"
+        run: echo "BOOTGEN=$BOOTGEN_DIR/bootgen" >> "$GITHUB_ENV"
 
       # Codec deps are downloaded + built from source per run. Cache the
       # built archives keyed on every input that shapes them: the build
@@ -417,7 +421,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_LABEL="${GITHUB_REF_NAME//\//-}"
-          ARGS=(--tag "$BUILD_LABEL" --output release_assets --elf-set standard)
+          ARGS=(--tag "$BUILD_LABEL" --output "$RELEASE_ASSETS_DIR" --elf-set standard)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             ARGS+=(--require-all)
           fi
@@ -434,7 +438,7 @@ jobs:
           TEMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TEMP_DIR"' EXIT
           python3 -c 'import pathlib, sys, zipfile; pathlib.Path(sys.argv[3]).write_bytes(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' \
-            "release_assets/${ARCHIVE_ROOT}.zip" "${ARCHIVE_ROOT}/BOOT.bin" "$TEMP_DIR/BOOT.bin"
+            "$RELEASE_ASSETS_DIR/${ARCHIVE_ROOT}.zip" "${ARCHIVE_ROOT}/BOOT.bin" "$TEMP_DIR/BOOT.bin"
           python3 util/check_firmware_size.py \
             ZZ9000_proto.sdk/ZZ9000OS/build/ZZ9000OS.elf \
             "$TEMP_DIR/BOOT.bin"
@@ -456,7 +460,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_LABEL="${GITHUB_REF_NAME//\//-}"
-          ARGS=(--tag "$BUILD_LABEL" --output release_assets --elf-set rasterix)
+          ARGS=(--tag "$BUILD_LABEL" --output "$RELEASE_ASSETS_DIR" --elf-set rasterix)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             ARGS+=(--require-all)
           fi
@@ -471,7 +475,23 @@ jobs:
       - name: Verify A4000 C28 release BOOT payloads
         run: |
           BUILD_LABEL="${GITHUB_REF_NAME//\//-}"
-          python3 test/release/verify_a4000_c28_assets.py release_assets "$BUILD_LABEL"
+          python3 test/release/verify_a4000_c28_assets.py "$RELEASE_ASSETS_DIR" "$BUILD_LABEL"
+
+      - name: Verify packaged firmware build stamps
+        run: |
+          python3 - "$RELEASE_ASSETS_DIR" "$(git rev-parse --short=12 HEAD)" <<'PY'
+          from pathlib import Path
+          import sys
+          from zipfile import ZipFile
+
+          revision = sys.argv[2]
+          stamp = f"[boot] build git={revision} dirty=clean date=".encode("ascii")
+          for path in sorted(Path(sys.argv[1]).glob("zz9000-firmware-*.zip")):
+              with ZipFile(path) as archive:
+                  if stamp not in archive.read(f"{path.stem}/BOOT.bin"):
+                      raise SystemExit(f"{path.name}: missing clean build stamp for {revision}")
+              print(f"{path.name}: clean build stamp for {revision}")
+          PY
 
       # The former "ns-pal" firmware flavor (PAL Amiga ~49.92Hz videocap
       # default, issue #7) is no longer packaged: the same behavior comes
@@ -484,17 +504,17 @@ jobs:
         with:
           name: zz9000-firmware-${{ github.sha }}
           path: |
-            release_assets/*.zip
-            release_assets/ZZ9K/MPEG2.ZZM
-            release_assets/ZZ9K/WEBM.ZZM
-            release_assets/ZZ9K/WEBP.ZZM
+            ${{ env.RELEASE_ASSETS_DIR }}/*.zip
+            ${{ env.RELEASE_ASSETS_DIR }}/ZZ9K/MPEG2.ZZM
+            ${{ env.RELEASE_ASSETS_DIR }}/ZZ9K/WEBM.ZZM
+            ${{ env.RELEASE_ASSETS_DIR }}/ZZ9K/WEBP.ZZM
           if-no-files-found: error
           retention-days: 14
 
   release:
-    name: Publish release
+    name: Create GitHub release
     needs: [build, host-tests, abi-mirror, sdk-host-tests, sdk-m68k-build, sdk-amissl-sources, image-webp-host-tests]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -512,21 +532,13 @@ jobs:
           path: dist
 
       - name: Stage and rename release assets
-        id: stage
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
           mkdir -p release
           find dist -type f -name 'zz9000-firmware-*.zip' -exec cp {} release/ \;
           if ! find release -maxdepth 1 -type f | grep -q .; then
             echo "ERROR: no release assets staged." >&2
             exit 1
-          fi
-          # Pre-release if tag contains a hyphen (v1.14-rc1, v1.14-beta, …).
-          if [[ "$TAG" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           ls -lh release/
 
@@ -535,10 +547,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          FLAGS=(--generate-notes --title "ZZ9000 firmware ${TAG}")
-          if [[ "${{ steps.stage.outputs.prerelease }}" == "true" ]]; then
+          TAG="$GITHUB_REF_NAME"
+          # Refuse to create a second draft or replace a published release.
+          RELEASE_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$RELEASE_TAGS"; then
+            echo "ERROR: a release or draft already exists for $TAG." >&2
+            exit 1
+          fi
+          FLAGS=(--verify-tag --generate-notes --title "ZZ9000 firmware ${TAG}")
+          if [[ "$TAG" == *-* ]]; then
             FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--draft)
           fi
           mapfile -t ASSETS < <(find release -maxdepth 1 -type f | sort)
           gh release create "$TAG" "${FLAGS[@]}" "${ASSETS[@]}"

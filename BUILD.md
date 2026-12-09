@@ -47,6 +47,12 @@ libvpx, and libopus before invoking `make -C ZZ9000_proto.sdk/ZZ9000OS`.
 Their sources and outputs are cached below
 `ZZ9000_proto.sdk/ZZ9000OS/build/deps/`.
 
+`build_firmware.sh` stamps the firmware with the Git revision and checkout
+status at build start. The UART boot banner reports `dirty=dirty` if Git
+sees tracked changes or non-ignored untracked files. CI keeps its toolchain,
+bootgen checkout and release archives under the ignored `build/ci/` tree and
+checks that each packaged `BOOT.bin` reports the expected clean revision.
+
 The ARM app SDK that the firmware and `test/zzapp` build against lives in
 [BlitterStudio/aar](https://github.com/BlitterStudio/aar), the Amiga ARM
 Runtime. `sdk/AAR_REF` pins the commit. `build_firmware.sh` runs
@@ -549,11 +555,13 @@ when it checks for updates. Tag builds run `util/check_release_version.sh`,
 which fails when the tag (ignoring any `-rc1` style suffix) and the
 `REVISION_*` values differ.
 
-Push an annotated `v*` tag after the firmware and every release bitstream have
-been committed. GitHub Actions builds the standard and RasterIX firmware images,
-packages every required variant with the sample `ZZ9000.CFG`, then creates a
-GitHub Release from the ZIP files. A tag containing `-`, such as `v2.3.0-rc1`,
-becomes a pre-release.
+Once the firmware and all release bitstreams are committed and the matching
+drivers installer has passed CI, push the approved annotated `v*` tag.
+GitHub Actions builds both firmware configurations, packages every required
+variant, and attaches the ZIPs to a GitHub release. Tags with a suffix, such
+as `v2.3.0-rc1`, publish as prereleases. Stable tags create drafts.
+Keep the stable firmware draft unpublished until the qualified matching
+drivers installer is public. See the [paired release procedure](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md).
 
 Firmware release ZIPs include the MPEG-2, WebM and WebP modules. The RasterIX
 firmware and bitstreams still ship for Zorro III. The [MiniGL distribution
@@ -567,9 +575,9 @@ git push origin v2.3.0
 ```
 
 ZZTop downloads `zz9000-firmware-<tag>-<variant>.zip` from the latest
-non-prerelease release and installs the `BOOT.bin` inside it. Keep the asset
-names and the archive layout above stable, or older ZZTop versions will no
-longer find the image for their variant.
+published stable release and installs the `BOOT.bin` inside it. Keep the
+asset names and archive layout stable so older ZZTop versions can still
+find the correct image.
 
 Use `ZZ9000.CFG` to select PAL or native-video defaults. Do not publish a
 separate `ns-pal` firmware flavor.
