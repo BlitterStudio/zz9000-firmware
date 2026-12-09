@@ -578,6 +578,10 @@ static void render_once(Probe *p, RenderRun *rr)
         rr->stopAckMs = Probe_TicksToMs(tPoll - tStop, p->efreq);
     rr->cardMs = prog.millis;
     rr->rays = prog.rays;
+    /* (a Ctrl-C that came during the last Delay or poll was not sampled
+     * above: the loop left on the state before it asked) */
+    if (!rr->broke && ctrl_c())
+        rr->broke = TRUE;
     if (st == RZZST_FAILED)
     {
         rr->error = prog.error;
