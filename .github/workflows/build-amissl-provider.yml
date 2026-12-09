@@ -16,7 +16,7 @@
 #
 # Trigger manually (Actions tab -> Run workflow) or on changes to the provider
 # or integration files. Each AmiSSL series (5.27 -> amissl_v362.library,
-# 6.1 -> amissl_v41x.library) is built for both CPU targets. Artifacts:
+# 6.2 -> amissl_v41x.library) is built for both CPU targets. Artifacts:
 # amissl-zz9000-v<major>-<platform>.
 name: Build AmiSSL + ZZ9000 provider
 

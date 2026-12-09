@@ -12,7 +12,7 @@
 # Environment overrides:
 #   ZZ9000_SDK   path to the zz9000-sdk checkout      (default: repo root)
 #   AMISSL_MAJOR AmiSSL series: 5 (5.27, amissl_v362.library) or
-#                6 (6.1, amissl_v41x.library)           (default: 6)
+#                6 (6.2, amissl_v41x.library)           (default: 6)
 #   AMISSL_DIR   use an existing AmiSSL checkout       (default: clone into
 #                work/amissl-v<AMISSL_MAJOR>)
 #   AMISSL_REPO  git URL to clone when AMISSL_DIR unset
