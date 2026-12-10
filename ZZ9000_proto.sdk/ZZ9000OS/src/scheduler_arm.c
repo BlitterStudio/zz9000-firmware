@@ -153,9 +153,7 @@ void scheduler_core1_host_test_init(taskq_shared_t *sh)
 #include "zzapp_services.h"
 #include "zzm_runtime.h"
 #include <stdio.h>
-#if ZZAPP_PERF_COUNTERS
 #include "xtime_l.h"
-#endif
 
 #define SCHED_CORE1_DOORBELL_SGI 15U
 #define SCHED_CORE1_DOORBELL_CPU 2U
@@ -564,6 +562,46 @@ static zzapp_perf_service_t scheduler_perf_class(const taskq_desc_t *desc)
 	return ZZAPP_PERF_SERVICE_SDK;
 }
 #endif
+
+/* Accessed only by the core-1 system thread, with the kernel lock held. */
+static uint64_t core1_minigl_resume;
+
+static int scheduler_core1_minigl_poll(taskq_shared_t *sh)
+{
+  int contended = zzapp_kernel_apps_runnable(zzapp_runtime_kernel());
+  XTime start = 0;
+  int worked;
+
+  if (contended)
+    XTime_GetTime(&start);
+  if (!sched_worker_minigl_ready(&core1_minigl_resume, start, contended))
+    return 0;
+#if ZZAPP_PERF_COUNTERS
+  uint32_t stamp = contended ? (uint32_t)start : scheduler_perf_stamp();
+
+  zzapp_kernel_perf_service_begin(zzapp_runtime_kernel(),
+                                  ZZAPP_PERF_SERVICE_MINIGL, stamp);
+#endif
+  sh->minigl_in_flight = 1;
+  dmb();
+  worked = zzm_minigl_service_tick(0);
+  sh->minigl_in_flight = 0;
+  dmb();
+  if (contended && worked) {
+    XTime end;
+
+    XTime_GetTime(&end);
+    core1_minigl_resume = sched_worker_minigl_resume(
+        start, end, COUNTS_PER_SECOND / 50U); /* At most 20 ms. */
+  }
+#if ZZAPP_PERF_COUNTERS
+  zzapp_kernel_perf_service_end(zzapp_runtime_kernel(),
+                                ZZAPP_PERF_SERVICE_MINIGL,
+                                scheduler_perf_stamp());
+#endif
+  return worked;
+}
+
 /* Bounded service body used between app calls. It never sleeps: while an
  * app is live the next timer tick or cooperative yield returns here. */
 void scheduler_core1_service_once(void)
@@ -601,23 +639,8 @@ void scheduler_core1_service_once(void)
   action = sh->minigl_reset_request != 0U ? SCHED_WORKER_ACTION_RESET :
                                            SCHED_WORKER_ACTION_MINIGL;
   if (scheduler_minigl_submission_action(sh, action) ==
-      SCHED_WORKER_ACTION_MINIGL) {
-#if ZZAPP_PERF_COUNTERS
-    uint32_t stamp = scheduler_perf_stamp();
-    zzapp_kernel_perf_service_begin(zzapp_runtime_kernel(),
-                                    ZZAPP_PERF_SERVICE_MINIGL, stamp);
-#endif
-    sh->minigl_in_flight = 1;
-    dmb();
-    zzm_minigl_service_tick(0);
-    sh->minigl_in_flight = 0;
-    dmb();
-#if ZZAPP_PERF_COUNTERS
-    zzapp_kernel_perf_service_end(zzapp_runtime_kernel(),
-                                  ZZAPP_PERF_SERVICE_MINIGL,
-                                  scheduler_perf_stamp());
-#endif
-  }
+      SCHED_WORKER_ACTION_MINIGL)
+    (void)scheduler_core1_minigl_poll(sh);
 }
 
 static uint32_t scheduler_doorbell_drain(void *context, uint32_t batch)
@@ -678,6 +701,7 @@ void scheduler_core1_worker(void)
 {
   taskq_shared_t *sh = scheduler_shared();
 
+  core1_minigl_resume = 0;
   for (;;) {
     if (scheduler_core1_kernel_lock_or_yield())
       break;
@@ -760,6 +784,7 @@ void scheduler_core1_worker(void)
        * interval so core 0's mailbox quiesce cannot reclaim its buffers. */
       int result;
 
+      core1_minigl_resume = 0;
       sh->minigl_in_flight = 1;
       dmb();
       result = zzm_minigl_reset_step();
@@ -801,24 +826,9 @@ void scheduler_core1_worker(void)
     }
 
     case SCHED_WORKER_ACTION_MINIGL:
-    case SCHED_WORKER_ACTION_POLL_IDLE: {
-#if ZZAPP_PERF_COUNTERS
-      uint32_t stamp = scheduler_perf_stamp();
-      zzapp_kernel_perf_service_begin(zzapp_runtime_kernel(),
-                                      ZZAPP_PERF_SERVICE_MINIGL, stamp);
-#endif
-      sh->minigl_in_flight = 1;
-      dmb();
-      mgl_progress = zzm_minigl_service_tick(0);
-      sh->minigl_in_flight = 0;
-      dmb();
-#if ZZAPP_PERF_COUNTERS
-      zzapp_kernel_perf_service_end(zzapp_runtime_kernel(),
-                                    ZZAPP_PERF_SERVICE_MINIGL,
-                                    scheduler_perf_stamp());
-#endif
+    case SCHED_WORKER_ACTION_POLL_IDLE:
+      mgl_progress = scheduler_core1_minigl_poll(sh);
       break;
-    }
 
     case SCHED_WORKER_ACTION_WFE:
     default:

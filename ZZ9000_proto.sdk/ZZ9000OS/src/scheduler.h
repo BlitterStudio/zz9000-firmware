@@ -245,6 +245,10 @@ typedef enum {
 
 sched_worker_action_t sched_worker_decide(int reset_requested, int task_available,
                                           int minigl_work_available, int minigl_bound);
+/* Pace whole MiniGL turns, not individual packets or reset steps. */
+int sched_worker_minigl_ready(uint64_t *resume, uint64_t now, int apps_runnable);
+uint64_t sched_worker_minigl_resume(uint64_t start, uint64_t end,
+                                   uint64_t max_delay);
 /* Whether the worker may WFE after running `action`.  A MiniGL step that
  * made no progress (a full FIFO or a DMA in flight, and no app parked in a
  * GL call) is not retried at once; the next tick or SEV resumes it.  The
