@@ -548,6 +548,41 @@ static void test_sched_worker_decide_priorities(void)
   expect_int("decide_wfe_unbound", sched_worker_decide(0, 0, 0, 0), SCHED_WORKER_ACTION_WFE);
 }
 
+static void test_minigl_shares_core_with_runnable_app(void)
+{
+  uint64_t now = 0;
+  uint64_t resume = 0;
+  uint32_t app_us = 0;
+  uint32_t polls = 0;
+
+  /* Backlogged MiniGL takes 13 ms per poll, like a console redraw.
+   * On each return to the worker, the app has run for one 5 ms quantum. */
+  while (now < 280000U) {
+    if (sched_worker_minigl_ready(&resume, now, 1)) {
+      resume = sched_worker_minigl_resume(now, now + 13000U, 20000U);
+      now += 13000U;
+      polls++;
+    }
+    now += 5000U;
+    app_us += 5000U;
+  }
+  expect_u32("busy_app_gets_half_the_core", app_us, 150000U);
+  expect_u32("backlogged_host_still_gets_turns", polls, 10U);
+
+  /* A slow turn doesn't hold the next host operation for its full cost,
+   * and a parked app shouldn't throttle MiniGL at all. */
+  resume = sched_worker_minigl_resume(now, now + 120000U, 20000U);
+  now += 120000U;
+  expect_int("long_turn_yields_to_app",
+             sched_worker_minigl_ready(&resume, now + 19999U, 1), 0);
+  expect_int("next_turn_after_bounded_delay",
+             sched_worker_minigl_ready(&resume, now + 20000U, 1), 1);
+  expect_int("parked_app_does_not_delay_host",
+             sched_worker_minigl_ready(&resume, now, 0), 1);
+  expect_int("newly_runnable_app_inherits_no_debt",
+             sched_worker_minigl_ready(&resume, now, 1), 1);
+}
+
 static void test_reset_admission_blocks_selected_submission(void)
 {
   taskq_shared_t shared = { 0 };
@@ -830,6 +865,7 @@ int main(void)
   test_watchdog_trips_at_threshold();
   test_watchdog_success_resets_counter();
   test_sched_worker_decide_priorities();
+  test_minigl_shares_core_with_runnable_app();
   test_reset_admission_blocks_selected_submission();
   test_reset_admission_acks_after_reset_step();
   test_minigl_reset_handshake_flow();

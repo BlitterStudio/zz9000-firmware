@@ -184,6 +184,13 @@ it does not guarantee 5% to each app.
 [Card measurements under MiniGL and audio load](https://github.com/BlitterStudio/zz9000-firmware/issues/330)
 show throughput for one workload, not a scheduler guarantee.
 
+While an app is runnable, a MiniGL poll leaves room before the next poll
+for about as much core-1 time as it used, up to 20 ms. The current poll
+still finishes; the delay applies only to the next one. This can lower
+the frame rate of a MiniGL program that continually submits work. The
+delay does not apply when all apps are waiting or stopped, and does not
+change the priority of reset, audio, or other SDK work.
+
 Deferred client operations (`LOAD_BEGIN`, `LOAD_CHUNK`, `LOAD_END`, `START`)
 are selected round-robin across records. Each service pass advances at most
 one record by one bounded step, preserving per-record request order without

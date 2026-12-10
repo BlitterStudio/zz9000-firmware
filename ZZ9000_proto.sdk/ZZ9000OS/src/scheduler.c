@@ -522,6 +522,23 @@ sched_worker_action_t sched_worker_decide(int reset_requested, int task_availabl
   return SCHED_WORKER_ACTION_WFE;
 }
 
+int sched_worker_minigl_ready(uint64_t *resume, uint64_t now, int apps_runnable)
+{
+  if (!apps_runnable)
+    *resume = 0;
+  return now >= *resume;
+}
+
+uint64_t sched_worker_minigl_resume(uint64_t start, uint64_t end,
+                                   uint64_t max_delay)
+{
+  uint64_t elapsed = end - start;
+
+  /* Match time spent in the last MiniGL turn. Bound the delay after an
+   * unusually long turn so the next host fence or command is not held up. */
+  return end + (elapsed < max_delay ? elapsed : max_delay);
+}
+
 int sched_worker_may_wfe(sched_worker_action_t action, int minigl_progress,
                          int task_active, int reset_requested, int doorbell,
                          int minigl_registered)
