@@ -223,9 +223,8 @@ enum ZZ9KOpcode {
   ZZ9K_OP_AUDIO_STREAM_STOP = ZZ9K_SERVICE_AUDIO + 0x08,
   /* Firmware-authoritative audio control plane (scenes, trims, metering).
    * SHORT-task dispatch with 48-byte inline payloads; firmware without
-   * these handlers completes ZZ9K_STATUS_UNSUPPORTED. Nothing here is
-   * advertised by a capability word until the on-hardware verification
-   * session passes (see ZZ9K_CAP_AUDIO_CONTROL). */
+   * these handlers completes ZZ9K_STATUS_UNSUPPORTED. Firmware that has
+   * them advertises ZZ9K_CAP_AUDIO_CONTROL. */
   ZZ9K_OP_AUDIO_SCENE_SELECT = ZZ9K_SERVICE_AUDIO + 0x09,
   ZZ9K_OP_AUDIO_SCENE_WRITE = ZZ9K_SERVICE_AUDIO + 0x0a,
   ZZ9K_OP_AUDIO_TRIM_SUBMIT = ZZ9K_SERVICE_AUDIO + 0x0b,
@@ -235,9 +234,8 @@ enum ZZ9KOpcode {
   /* Audio fabric direct-ring producer plane (implemented in
    * firmware): producers acquire generation-bound host-visible PCM
    * rings and publish cursors through shared control lines, so the
-   * steady data path needs no synchronous mailbox work. Dispatch is
-   * live but still deliberately not advertised until the on-hardware
-   * verification session passes (see ZZ9K_CAP_AUDIO_FABRIC). Values
+   * steady data path needs no synchronous mailbox work. Firmware that
+   * has the plane advertises ZZ9K_CAP_AUDIO_FABRIC. Values
    * 0x050f..0x0511 belonged to the retired copy-submit lease
    * transport and are never reused. */
   ZZ9K_OP_AUDIO_FABRIC_STATE_GET = ZZ9K_SERVICE_AUDIO + 0x12,
@@ -344,15 +342,11 @@ enum ZZ9KCapability {
   /* The firmware publishes an aperture-relative Zorro 2 memory layout; the
    * RTG driver acknowledges it before HOST_WINDOW becomes mappable. */
   ZZ9K_CAP_APERTURE_LAYOUT = 1U << 24,
-  /* Audio control plane / metering. Append-only but deliberately NOT
-   * advertised by any capability word until the on-hardware verification
-   * session qualifies them (R12). */
+  /* Audio control plane / metering (append-only). */
   ZZ9K_CAP_AUDIO_CONTROL = 1U << 25,
   ZZ9K_CAP_AUDIO_METERING = 1U << 26,
   /* Audio fabric compositor (direct-ring producer plane, opcodes
-   * 0x0512+). Append-only but deliberately NOT advertised by any
-   * capability word until the on-hardware verification session
-   * qualifies them, per the ZZ9K_CAP_AUDIO_CONTROL (R12) discipline. */
+   * 0x0512+; append-only). */
   ZZ9K_CAP_AUDIO_FABRIC = 1U << 27,
   /* Codec capability flags for the FLAC and Vorbis audio-stream backends. */
   ZZ9K_CAP_AUDIO_FLAC = 1U << 28,
@@ -468,18 +462,16 @@ enum ZZ9KServiceFlags {
   ZZ9K_SERVICE_FLAG_AUDIO_RESAMPLE = 1U << 18,
   ZZ9K_SERVICE_FLAG_AUDIO_PCM16_STEREO = 1U << 19,
   ZZ9K_SERVICE_FLAG_AUDIO_MP3_STREAM = 1U << 20,
-  /* Control-plane audio opcodes (0x0509+) are dispatchable. Follows the
-   * ZZ9K_CAP_AUDIO_CONTROL gated-advertising discipline. */
+  /* Control-plane audio opcodes (0x0509+) are dispatchable. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_CONTROL = 1U << 21,
-  /* Direct-ring fabric opcodes (0x0512+) are dispatchable (firmware
-   * U3). Follows the ZZ9K_CAP_AUDIO_FABRIC gated-advertising
-   * discipline: still not reported in the audio service flags until
-   * qualified. */
+  /* Direct-ring fabric opcodes (0x0512+) are dispatchable. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_FABRIC = 1U << 22,
   /* Rate-bearing direct-ring leases (AHI migration): acquire may
    * carry ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE and a source rate;
-   * firmware converts per-slot with the qualified kernel. Gated the
-   * same way as AUDIO_FABRIC itself. */
+   * firmware converts per-slot with the qualified kernel. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE = 1U << 23,
   /* Per-session SDK stream attenuation through the fabric pump. */
   ZZ9K_SERVICE_FLAG_AUDIO_STREAM_GAIN = 1U << 24,
@@ -1083,9 +1075,8 @@ typedef struct ZZ9KAudioStreamResultPayload {
 /* --------------------------------------------------------------------
  * Firmware-authoritative audio control plane (opcodes 0x0509+).
  * All payload fields are big-endian, 48 bytes per the inline-payload
- * convention. The surface ships unadvertised: no capability word or
- * service flag reports it until the on-hardware verification session
- * passes (see ZZ9K_CAP_AUDIO_CONTROL / ZZ9K_CAP_AUDIO_METERING).
+ * convention. Advertised as ZZ9K_CAP_AUDIO_CONTROL,
+ * ZZ9K_CAP_AUDIO_METERING and ZZ9K_SERVICE_FLAG_AUDIO_CONTROL.
  * ------------------------------------------------------------------ */
 
 #define ZZ9K_AUDIO_SCENE_COUNT        8U
@@ -1300,7 +1291,8 @@ typedef struct ZZ9KAudioControlStateGetPayload {
  * balance words. ceiling is the enforced boundary in AX-equivalent
  * mixer units. ceiling_paula and ceiling_ax are the persisted per-card
  * clean ceilings; firmware derives Paula weight as ceiling_ax /
- * ceiling_paula and boundary as 3/4 of ceiling_ax. separation is the
+ * ceiling_paula and the boundary as ceiling_paula * weight + ceiling_ax,
+ * which is 2 * ceiling_ax. separation is the
  * stereo separation percent (0..100), valid when
  * ZZ9K_AUDIO_CONTROL_FLAG_SEPARATION is set. save_status stays the
  * append-only tail word and reports the save machine outcome. */
@@ -1319,11 +1311,8 @@ typedef struct ZZ9KAudioControlStateResultPayload {
 } ZZ9KAudioControlStateResultPayload;
 
 /* --------------------------------------------------------------------
- * Audio fabric direct-ring producer plane (opcodes 0x0512+). The
- * plane is implemented in firmware (U3): dispatch is live but still
- * deliberately not advertised in any capability word or service flag
- * until it passes the on-hardware verification session (see
- * ZZ9K_CAP_AUDIO_FABRIC). Mailbox payload fields are big-endian, 48
+ * Audio fabric direct-ring producer plane (opcodes 0x0512+), advertised
+ * as ZZ9K_CAP_AUDIO_FABRIC. Mailbox payload fields are big-endian, 48
  * bytes per the inline-payload convention. The control lines below
  * are NOT mailbox payloads: they live in board-visible shared memory
  * beside the granted PCM ring and are accessed through the seqlock
@@ -1373,9 +1362,8 @@ typedef struct ZZ9KAudioControlStateResultPayload {
 /* Acquire-request flags. SOURCE_RATE makes the carved
  * source_rate_hz word meaningful: the lease delivers stereo S16LE at
  * that rate and firmware converts to the 48-kHz output domain with
- * the qualified per-slot kernel. The rate vocabulary is exactly the
- * qualified conversion table (and the AHI mix-rate table):
- * 8000/12000/24000/32000/44100/48000 Hz. Firmware without
+ * the qualified per-slot kernel. Accepted rates:
+ * 8000/12000/16000/22050/24000/32000/44100/48000 Hz. Firmware without
  * ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE rejects any nonzero flags word
  * with BAD_REQUEST -- that refusal is the client's fallback signal. */
 #define ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE (1U << 0)
