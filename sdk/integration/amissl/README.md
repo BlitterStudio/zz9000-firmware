@@ -154,7 +154,7 @@ provider remains loaded and AmiSSL uses its default provider.
 
 | Operation | Board path | Software behavior |
 | --- | --- | --- |
-| X25519 | Key management and key exchange when `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` is present. | Once advertised, a failed board operation fails rather than falling back. |
+| X25519 | Key management and key exchange when `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` is present. | A failed board operation delegates to the default provider. |
 | P-256 | ECDHE key generation and derive when the relevant P-256 capability is present. | Operations that cannot use the board delegate to the default provider. |
 | ECDSA P-256 | SHA-256 certificate verification when `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` is present. | Failed offloads and unsupported EC operations delegate to the default provider. |
 | RSA up to 4096 bits | PKCS#1 v1.5/SHA-256 certificate verification when `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` is present and `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set. | Without `ENV:ZZ9K_RSA_VERIFY_OFFLOAD`, verification runs in the default provider. RSA-PSS, signing, key generation, and unsupported verification delegate to the default provider. |

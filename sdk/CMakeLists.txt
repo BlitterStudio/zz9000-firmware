@@ -300,6 +300,23 @@ if(OpenSSL_FOUND)
     endif()
     add_test(NAME ${provtest} COMMAND ${provtest})
   endforeach()
+  # The same X25519 test with the provider built to take the default-provider
+  # path the Amiga uses when the card cannot finish a key exchange.
+  add_executable(provider_x25519_fallback_test
+    tests/provider_x25519_test.c
+    ${ZZ9K_PROVIDER_SOURCES}
+  )
+  target_include_directories(provider_x25519_fallback_test
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/amiga/provider
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_compile_definitions(provider_x25519_fallback_test
+    PRIVATE ZZ9K_TEST_DEFAULT_FALLBACK)
+  target_link_libraries(provider_x25519_fallback_test PRIVATE OpenSSL::Crypto)
+  add_test(NAME provider_x25519_fallback_test
+           COMMAND provider_x25519_fallback_test)
   # The full TLS handshake test additionally needs libssl.
   if(TARGET OpenSSL::SSL)
     add_executable(provider_tls_handshake_test

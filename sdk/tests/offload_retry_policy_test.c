@@ -169,6 +169,32 @@ void zz9k_set_offload_timeout_ms(ZZ9KContext *ctx, uint32_t timeout_ms)
   g_set_timeout_calls++;
 }
 
+const char *zz9k_status_name(int status)
+{
+  switch (status) {
+  case ZZ9K_STATUS_TIMEOUT: return "TIMEOUT";
+  case ZZ9K_STATUS_BUSY: return "BUSY";
+  case ZZ9K_STATUS_NO_MEMORY: return "NO_MEMORY";
+  default: return "OTHER";
+  }
+}
+
+/* Debug output from the provider, kept for the assertions below. */
+static char g_debug[1024];
+
+static void capture_debug(const char *text)
+{
+  size_t used = strlen(g_debug);
+  size_t len = strlen(text);
+
+  if (len >= sizeof(g_debug) - used) {
+    len = sizeof(g_debug) - used - 1U;
+  }
+  memcpy(g_debug + used, text, len);
+  g_debug[used + len] = '\0';
+}
+
+#define ZZ9K_OFFLOAD_DEBUG_PUT(text) capture_debug(text)
 #include "../amiga/provider/zz9k_offload.c"
 
 static void set_crypto_statuses(int a, int b, int c)
@@ -276,8 +302,8 @@ static int run_aead(void *ctx)
                            g_in, sizeof(g_in), g_out, tag);
 }
 
-/* Key exchange and ECDSA verification fit the slab allocated at open, so
- * X25519, which fails instead of falling back, never allocates later. */
+/* Key exchange and ECDSA verification fit the slab allocated at open, so a
+ * key exchange never allocates later. */
 static int test_fixed_layouts_use_the_open_slab(void)
 {
   void *ctx = open_on_bus(0);
@@ -303,6 +329,36 @@ static int test_fixed_layouts_use_the_open_slab(void)
   if (g_alloc_calls != 0 || g_live_count != 1) return 10;
   zz9k_offload_close(ctx);
   return g_live_count != 0 ? 11 : 0;
+}
+
+/* A key exchange the card does not finish writes one line to the debug
+ * output, with the status, so a user's log shows why TLS ran in software. */
+static int test_failed_key_exchange_is_logged(void)
+{
+  void *ctx = open_on_bus(1);
+
+  if (!ctx) return 1;
+  g_debug[0] = '\0';
+  if (zz9k_offload_x25519(ctx, g_out, g_bytes, g_bytes) != 1) return 2;
+  if (g_debug[0] != '\0') return 3;
+  set_crypto_statuses(ZZ9K_STATUS_TIMEOUT, ZZ9K_STATUS_TIMEOUT,
+                      ZZ9K_STATUS_TIMEOUT);
+  g_free_status = ZZ9K_STATUS_BUSY;
+  if (zz9k_offload_x25519(ctx, g_out, g_bytes, g_bytes) != -1) return 4;
+  if (strcmp(g_debug, "ZZ9000 AmiSSL: X25519 on the card failed: status "
+                      "TIMEOUT (7), using software\n") != 0)
+    return 5;
+  /* The card still holds the timed-out buffer: the next one does not start,
+   * and says so. */
+  g_debug[0] = '\0';
+  if (zz9k_offload_p256_keygen(ctx, g_out, g_bytes) != -1) return 6;
+  if (strcmp(g_debug, "ZZ9000 AmiSSL: P-256 key generation on the card "
+                      "failed: earlier request still running, using "
+                      "software\n") != 0)
+    return 7;
+  g_free_status = ZZ9K_STATUS_OK;
+  zz9k_offload_close(ctx);
+  return g_live_count != 0 ? 8 : 0;
 }
 
 /* Zorro II: an AEAD record gets a slab of its own, laid out with the nonce
@@ -485,6 +541,12 @@ int main(void)
   if (result) {
     printf("free completed after timeout failed: %d\n", result);
     return 90 + result;
+  }
+
+  result = test_failed_key_exchange_is_logged();
+  if (result) {
+    printf("failed key exchange logging failed: %d\n", result);
+    return 100 + result;
   }
 
   printf("offload_retry_policy_test: passed\n");
