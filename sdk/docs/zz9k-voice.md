@@ -181,7 +181,7 @@ OPEN fails with:
 
 | Status | When |
 | --- | --- |
-| `ZZ9K_STATUS_BAD_REQUEST` | Voices not 1 to 32, bank not 1 byte to 32 MiB, an unknown flag, a nonzero reserved field, a ring below 16 records or a status buffer below 64 bytes |
+| `ZZ9K_STATUS_BAD_REQUEST` | Voices not 1 to 32, bank not 1 byte to 32 MiB, an unknown flag, a nonzero reserved field, a ring below 16 records, or a status buffer below 64 bytes or not 32-byte aligned |
 | `ZZ9K_STATUS_BAD_HANDLE` | A buffer is missing, belongs to another client, is card-only or media memory, is the same buffer as another of the three, or on Zorro II is not host-window memory |
 | `ZZ9K_STATUS_BUSY` | A session is already open, a register-driven (AHI) client holds the audio output, or a buffer cannot be pinned |
 | `ZZ9K_STATUS_NO_MEMORY` | The card cannot allocate the bank |
@@ -200,16 +200,15 @@ this.
 
 Every record carries a stamp, the engine frame it takes effect at. The
 firmware renders whole 960-frame periods (20 ms) on its main loop, up to
-`playing_frame + lead_frames`, into a staging ring, one period per pass of
-the loop so that the 68k's register accesses are served between periods. A
-session starts playing once the whole lead is staged, as long after the first
-record as it takes to render the lead. Until then the status `horizon` climbs
-one period per pass and `playing_frame` stays 0. The fabric copies those
-periods into the transmit ring from its interrupt. A record must reach the
-firmware before the
-engine renders its frame. A record whose frame has already been rendered is
-applied at the first frame of the next period the engine renders, and counts
-as late.
+`playing_frame + lead_frames`, into a staging ring. It renders one period per
+pass of the loop, so that the 68k's register accesses are served between
+periods. A session starts playing once the full lead is staged, which takes as
+long after the first record as rendering the lead does. Until then the status
+`horizon` climbs one period per pass and `playing_frame` stays 0. The fabric
+copies the staged periods into the transmit ring from its interrupt. A record
+must reach the firmware before the engine renders its frame. A record whose
+frame has already been rendered is applied at the first frame of the next
+period the engine renders, and counts as late.
 
 Three numbers in the grant bound the lead:
 
@@ -300,7 +299,7 @@ helper `ZZ9KVoiceWrite()` encodes records to the wire form.
 | LOOP | 2 | Unused | Loop start in bytes from the sample start | Loop length in bytes, 0 for no loop |
 | SET | 3 | 1 sets the rate, 2 sets the volume, 4 makes the rate Hz | The rate: a Paula period, or Hz with flag 4 | Left volume in the high 16 bits, right volume in the low 16 bits, each 0 to 65535 |
 | STOP | 4 | Unused | Unused | Unused |
-| MASTER | 5 | Unused | Gain in Q8.8, 256 is unity, at most 0xFFFF | Unused |
+| MASTER | 5 | Unused | Gain in Q8.8, 256 is unity; values above 0xFFFF are clamped to 0xFFFF | Unused |
 | DIRECTION | 6 | 1 plays backward, 0 plays forward | Unused | Unused |
 | MODE | 7 | 1 sets the interpolation of the voice | The selector, 0 (the session default) to 3 | 0 |
 | ENVELOPE | 8 | Reserved | Reserved | Reserved |
@@ -311,9 +310,10 @@ Behaviour of each op:
 - START begins forward at the offset with a zero fraction and clears the
   loop. The rate and volume from earlier SET records stay. The first pass ends
   at offset plus length, or at the sample end. A START with an undefined
-  sample id, or with an offset at or beyond the sample length, silences the
-  voice and counts as rejected. Every byte quantity is divided into sample
-  frames, rounding down: by 1 for S8, 2 for S16 and S8S, and 4 for S16S.
+  sample id, an offset at or beyond the sample length, or a nonzero length
+  shorter than one frame silences the voice and counts as rejected. Every
+  byte quantity is divided into sample frames, rounding down: by 1 for S8, 2
+  for S16 and S8S, and 4 for S16S.
 - LOOP changes the running voice at once without moving its position or the
   end of its current pass. The loop is used when the pass reaches its end.
   Without a loop, the loop start is the lower bound of backward play. A loop
@@ -417,8 +417,7 @@ time with 32 voices and 32 fade slots is inside the 5 ms budget on the card.
 The limiter is a static soft knee on the final mix, on after a CONFIG record
 with flag 2 and arg1 1, off after one with arg1 0 and off by default. It acts
 on each side of each frame after the master gain (Q8.8) has scaled the sum
-and before the 16-bit output. With it off the engine clamps to 16 bits as it
-always did.
+and before the 16-bit output. With it off, the engine clamps to 16 bits.
 
 Let x be a side's sample after the master gain and d = |x| - 24576. With the
 limiter on:
@@ -446,14 +445,13 @@ gain or the per-voice volumes, and it is not the ADAU1701 limiter or the
 calibrated saturation ceilings of the audio path, which still apply to the
 mixed output, see [Audio saturation ceilings](../../docs/audio-saturation-ceiling.md).
 
-Discovery. The firmware advertises the `LIMITER` feature bit after the card
-timing gate in [Limiter timing](#limiter-timing). The bit says that the
+The firmware advertises the `LIMITER` feature bit because the knee passed the
+card timing gate in [Limiter timing](#limiter-timing). The bit says that the
 render time of the knee with 32 voices and a full fade pool is inside the
-budget; it says nothing about how the knee sounds, see the listening note
-under [Limiter timing](#limiter-timing). A client that
-uses the limiter checks the `CONFIG` and `LIMITER` bits first; firmware
-without `LIMITER` may still accept the record, as it accepted ramp records
-before `RAMP` was advertised, and that use is for testing only.
+budget. It says nothing about how the knee sounds; see the listening note
+under [Limiter timing](#limiter-timing). A client that uses the limiter checks
+the `CONFIG` and `LIMITER` bits first. Firmware without `LIMITER` may still
+accept the record; use it there only for qualification runs.
 
 ### Interpolation
 
@@ -488,7 +486,8 @@ a MODE record names a voice that the grant does not have.
   session default included. Later MODE and CONFIG records, or a later change
   of the default, never change a tail. With MODE and START at one stamp, the
   record first in the ring decides the tail.
-- Nearest and linear read as they always did. With no MODE record and no
+- Nearest and linear reading give the same samples as the frozen copy of the
+  earlier engine in `test/audio/baseline`. With no MODE record and no
   interpolation CONFIG record the output is identical to an engine without
   them, sample for sample, and a voice set to linear in a nearest session
   gives the same samples as the same voice in a linear session.
@@ -534,15 +533,15 @@ within 1.64 of the curve, the volume's floor adding to the rounding.
   master clamp or the limiter shapes the overshoot of the mix. With the
   limiter off, a mix that overshoots past the rails clips there.
 
-Cubic costs more render time than linear, since it reads four frames for each
-output frame. The `CUBIC` and `VOICE_INTERP` bits are set: the card timing
-gate passed with 32 voices and a full fade pool, as it did for ramps and the
-limiter, see [Cubic timing](#cubic-timing). The firmware plays nearest or
-linear unless a client asks for cubic with a `MODE` record or a default
-interpolation. A client checks the `CONFIG` bit before it sends a default and
-the `VOICE_INTERP` and `CUBIC` bits before it uses them outside a
-qualification run. A firmware without the records counts them as rejected and
-plays as before.
+Cubic costs more render time than linear, because it reads four frames for
+each output frame. The firmware sets the `CUBIC` and `VOICE_INTERP` bits: the
+card timing gate passed with 32 voices and a full fade pool, as it did for
+ramps and the limiter (see [Cubic timing](#cubic-timing)). The firmware plays
+nearest or linear unless a client asks for cubic with a `MODE` record or a
+default interpolation. A client checks the `CONFIG` bit before it sends a
+default, and the `VOICE_INTERP` and `CUBIC` bits before it uses them outside a
+qualification run. Firmware without the records counts them as rejected and
+keeps the interpolation it had.
 
 The builders in `zz9k/voice.h` are `zz9k_voice_build_mode_interp()` (voice,
 selector) and `zz9k_voice_build_config_interp()` (selector). The generic
@@ -600,8 +599,9 @@ Rules:
   address each sound by the START offset, which is what `zz9k-voiceplay` does
   for modules. A client that sends its own requests can send COPY and DEFINE
   separately and define several samples over one copied region.
-- The call refuses a zero length and a sample id above the grant before it
-  sends anything.
+- `ZZ9KVoiceUpload()` refuses a zero length, a sample id at or above the
+  granted `max_samples`, a range outside the bank and a format that DEFINE
+  would refuse, before it sends anything.
 
 ## Stereo samples
 
@@ -619,7 +619,7 @@ and 4 bytes in S16S.
   count frames.
 - A stereo voice scales its left sample by the left volume and its right
   sample by the right volume, so volumes of (65535, 0) play the left channel
-  only. A mono voice feeds its one sample to both sides, as before.
+  only. A mono voice feeds its one sample to both sides.
 - Linear interpolation blends the left samples with each other and the right
   samples with each other, and the cubic reads the four frames of each side
   the same way.
@@ -761,13 +761,14 @@ A second OPEN, from any client, fails with `ZZ9K_STATUS_BUSY` while a session
 is open. A session id from another client is refused with
 `ZZ9K_STATUS_BAD_HANDLE`.
 
-A session belongs to the client id its Open carried. From revision 44 that is
-the id of the calling task's library opener, on Open, Close, Reset and the
-buffer allocations as on `ZZ9KCall()`, so an opener can send its own UPLOAD
-requests with `ZZ9KCall()` on a session `ZZ9KVoiceOpen()` made. Before
-revision 44 the Voice API sent client 0 whoever called, and `ZZ9KCall()` sent
-the opener's id, so only a task without an opener, which sends 0 on both,
-could mix them. Such a task still can.
+A session belongs to the client id its Open carried. From revision 44 the
+library sends the id of the calling task's opener on Open, Close, Reset and
+the buffer allocations, as it does on `ZZ9KCall()`, so an opener can send its
+own UPLOAD requests with `ZZ9KCall()` on a session that `ZZ9KVoiceOpen()`
+made. Revisions 42 and 43 send client 0 on the voice calls whoever calls, and
+the opener's id on `ZZ9KCall()`, so with them only a task without an opener,
+which sends 0 on both, can mix the two. Such a task can still mix them with
+revision 44.
 
 ## Zorro II
 
@@ -860,9 +861,9 @@ zz9k-voiceplay <any of the above> [RAMP=frames] [LIMITER] [INTERP=nearest|linear
 | `VOICES` | LOAD mode only: the number of voices, 1 to 32 (default 32) |
 | `STEREO` | LOAD mode only: the sample is interleaved stereo S16S instead of mono S16 |
 | `RATE` | LOAD mode only: the centre rate in Hz, 1 to 192000 (default 22050) |
-| `RAMP` | Any mode: send a `CONFIG` ramp record of this many frames (0 to 512) before any other record. Needs firmware with the `CONFIG` feature; the tool says when `RAMP` is not advertised yet and runs the ramp anyway, which is how the firmware is qualified |
+| `RAMP` | Any mode: send a `CONFIG` ramp record of this many frames (0 to 512) before any other record. Needs firmware with the `CONFIG` feature, otherwise the tool exits with code 20. When `RAMP` is not advertised the tool says so and runs the ramp anyway, which is how the firmware is qualified |
 | `LIMITER` | Any mode: switch the static soft knee on with a `CONFIG` record (flag 2, arg1 1) before any other record. Needs firmware with the `CONFIG` feature, otherwise the tool exits with code 20. When `LIMITER` is not advertised it prints a warning that the knee is unqualified and runs it anyway, which is how the firmware is qualified. There is no option to send arg1 0 |
-| `INTERP` | Any mode: `nearest`, `linear` or `cubic`, the interpolation of the session, in place of `LINEAR`. Sent as a `CONFIG` default (flag 4) before any note, or with `PERVOICE` as a `MODE` record for each voice. When the firmware does not advertise `VOICE_INTERP` (or `CUBIC` with `cubic`) the tool prints a warning that the setting is unqualified and runs it anyway, which is how the firmware is qualified |
+| `INTERP` | Any mode: `nearest`, `linear` or `cubic`, the interpolation of the session, in place of `LINEAR`. Sent as a `CONFIG` default (flag 4) before any note, or with `PERVOICE` as a `MODE` record for each voice. Without `PERVOICE` it needs firmware with the `CONFIG` feature, otherwise the tool exits with code 20. When the firmware does not advertise `VOICE_INTERP` (or `CUBIC` with `cubic`) the tool prints a warning that the setting is unqualified and runs it anyway, which is how the firmware is qualified |
 | `PERVOICE` | With `INTERP`: send a `MODE` record for each voice in place of the `CONFIG` default |
 | `GAIN` | LOAD mode only: the volume of every voice on each side, 0 to 65535, in place of 65535 divided by the voice count |
 | `CHURN` | LOAD mode only: restart the voices continuously, see below |
@@ -1051,11 +1052,10 @@ record latency read 160 to 320 ms. The engine rate measured against the 68k
 EClock read 47790 to 47989 Hz. That spread comes from the EClock comparison
 and the status sampling, not from a measured DAC rate.
 
-The kit's `zz9k-voiceplay` then ran on two Zorro II machines with the 4 MiB
-aperture: the tool built from firmware `5941f17f` with `zz9k.library` 2.44,
-which printed engine features `0x8f`. The testers reported what they heard.
-Nobody recorded the output except for the eight-voice run, a video of which
-shows the eight expected tones.
+`zz9k-voiceplay` also ran on two Zorro II machines with the 4 MiB aperture,
+built from firmware `5941f17f` with `zz9k.library` 2.44; it printed engine
+features `0x8f`. The testers reported what they heard. Only the eight-voice
+run was recorded, on a video that shows the eight expected tones.
 
 | Machine | Run | Heard | Smallest scheduling margin | Largest firmware poll gap |
 | --- | --- | --- | ---: | ---: |
@@ -1072,7 +1072,7 @@ voices every tick and averaged 3.2 ms, with a maximum of 21 ms. At the default
 `RATE` of 22050 the eight voices play tones of 22 to 86 Hz, which the tester
 heard as a slight hum or silence, the same as the 32-voice runs.
 
-On the A2000TX the other seven kit tests were refused at open because another
+On the A2000TX the other seven runs were refused at open because another
 client held the host window. The click run above was made with
 `ENV:ZZ9K_DISABLE_OFFLOAD` set, which keeps the ZZ9000 AmiSSL provider out of
 the window.
@@ -1104,9 +1104,10 @@ nearest. RATE defaults to 22050 Hz.
 | `RAMP=0 STEREO LINEAR` (churn without ramps) | 1440.97 | 1748.10 |
 
 The largest render maximum in these loads was 3216.21 us, below the
-5000 us render budget. The firmware now advertises `ZZ9K_VOICE_FEATURE_RAMP`
-alongside `ZZ9K_VOICE_FEATURE_CONFIG`. These measurements cover the listed
-loads, not every command pattern or later feature combination.
+5000 us render budget. The firmware advertises `ZZ9K_VOICE_FEATURE_RAMP`
+alongside `ZZ9K_VOICE_FEATURE_CONFIG` on this evidence. These measurements
+cover the listed loads, not every command pattern or later feature
+combination.
 
 ### Limiter timing
 
@@ -1171,12 +1172,10 @@ unless the first column says otherwise.
 | `STEREO RATE=96000 LIMITER`, `GAIN` omitted (default 2047) | 4137.71 | 4484.22 |
 | `STEREO RATE=96000 LIMITER RAMP=512` (half the restarts, 60419, so not the same work) | 4054.10 | 4392.78 |
 
-Before the change the same first load took 5570.12 us on average and 5918.96
-us at most with cubic, against 2987.77 and 3340.34 us with linear, over the
-budget. The kernel now reads the four taps of a frame with one load and
-transposes four frames at a time, and the left and right sides run
-together; the output is the same bit for bit as the scalar reference. A
-guard-page test (`test/audio/audio_voice_cubic_guard_test.c`) puts the sample
+The cubic kernel reads the four taps of a frame with one load, transposes
+four frames at a time and runs the left and right sides together. Its output
+is the same bit for bit as the scalar reference. A guard-page test
+(`test/audio/audio_voice_cubic_guard_test.c`) puts the sample
 bank against protected pages and checks that the final partial blocks of a
 run read nothing outside the four taps of a frame, for all four formats in
 both directions.
@@ -1190,12 +1189,12 @@ listening is in the next section.
 
 ### Listening session
 
-This is part of the listening gate, not all of it. The card was the
-same Zorro III A4000/68060 on production firmware `3671df80` (features word
-0x8F), the maintainer listened to four pairs (eight clips), and no bench
-budget was measured. There was no analogue capture and no independent PCM
-measurement, so each result is what one listener heard plus the counters the
-tools printed. No oversampling, envelope or event feature was requested.
+The maintainer listened to four pairs of clips (eight clips) on the same
+Zorro III A4000/68060 with production firmware `3671df80` (features word
+0x8F). No bench budget was measured, and there was no analogue capture and no
+independent PCM measurement, so each result is what one listener heard plus
+the counters the tools printed. No oversampling, envelope or event feature
+was requested.
 
 | Pair | Commands | Heard | Counters |
 | --- | --- | --- | --- |
@@ -1222,9 +1221,10 @@ frames each) differed only in the ramp, with cubic and the limiter on. The
 listener heard both as clean with no clear difference. This is a listening
 check of the effect handling, not a measurement of the ramp.
 
-Still open after these four pairs: the held oversampling and envelope
-listening, which these sessions do not qualify. Full-load video and
-window-open timing were measured separately, see the next section.
+These pairs do not cover oversampling or envelopes, which the firmware does
+not have. Full-load video and window-open timing were measured separately;
+see [Low-latency sessions](#low-latency-sessions) and
+[Full load with video](#full-load-with-video).
 
 ### Low-latency sessions
 
@@ -1245,10 +1245,8 @@ a low-latency session and 7680 frames (160 ms) in a standard one. The
 maintainer judged the low-latency session tighter when playing from the
 keyboard. Of 41 keys in the first low-latency run, 2 notes were late.
 
-On firmware before the mailbox changes of #297 and #298, the firmware once
-stood still for about 255 ms while a program opened its window, and a
-low-latency session underran (48 underruns in one run). This no longer
-reproduces on master (2026-11-25):
+Programs that open windows during a low-latency session, on firmware from
+master of 2026-11-25:
 
 | Load | Session | Result | Longest firmware poll gap |
 | --- | --- | --- | --- |
@@ -1257,15 +1255,17 @@ reproduces on master (2026-11-25):
 
 The late tick fits the Exec time slice: ZZPlay and `zz9k-voiceplay` both ran
 at priority 0, and a slice of 80 ms is longer than the 60 ms lead. This start
-case was not rerun with the producer above priority 0; in the full-load run
-below, a producer at priority 1 had nothing late. A low-latency producer
+case was not rerun with the producer above priority 0. In a full-load run
+with the producer at priority 1, nothing was late, see
+[Full load with video](#full-load-with-video). A low-latency producer
 should run above the programs it competes with.
 
 ### Full load with video
 
 ZZPlay played a 30 s PAL MPEG-2 file (750 pictures, direct AX audio) while
 `zz9k-voiceplay LOAD VOICES=32 STEREO RATE=96000 RAMP=256 GAIN=65535 CHURN
-LIMITER LINEAR` ran for 20 s, both at priority 0, on master (2026-11-25):
+LIMITER LINEAR` ran for 20 s, both at priority 0, on firmware from master of
+2026-11-25:
 
 | Session | Pictures presented | Voice late, underruns |
 | --- | --- | --- |
@@ -1273,7 +1273,8 @@ LIMITER LINEAR` ran for 20 s, both at priority 0, on master (2026-11-25):
 | Low latency, repeated | 745 of 750 | 0, 0 |
 | Standard | 749 of 750 | 0, 0 |
 
-Before #297 and #298 the same test presented 477 of 750 pictures. When both
-programs ran below priority 0, the video dropped 17 to 20 pictures and the
-low-latency session reported late records, so measure coexistence at the
-priority a user would start the programs with.
+When both programs ran below priority 0, the video dropped 17 to 20 pictures
+and the low-latency session reported late records. With ZZPlay still below
+priority 0 and the low-latency `zz9k-voiceplay` at priority 1, no voice record
+was late and the video presented 728 of 750 pictures. Measure coexistence at
+the priority a user would start the programs with.

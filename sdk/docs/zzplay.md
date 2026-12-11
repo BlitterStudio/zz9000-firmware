@@ -92,11 +92,12 @@ Run:
 ZZPlay [options] [file|drawer|pattern|playlist ...]
 ```
 
-The installer places ZZPlay in `SYS:Utilities/ZZ9000/` and can add that drawer
-to the command path. File arguments, drawers, AmigaDOS patterns, and playlists
-can be mixed. A drawer adds matching files from sub-drawers up to four levels
-deep. At most 64 paths may appear on one command line; use a pattern, drawer,
-or playlist when more are needed.
+The installer puts ZZPlay in a `ZZ9000` drawer, `SYS:Utilities/ZZ9000/` by
+default, and can add that drawer to the command path. File arguments,
+drawers, AmigaDOS patterns, and playlists can be mixed. A drawer adds
+matching files from sub-drawers up to four levels deep. At most 64 paths may
+appear on one command line; use a pattern, drawer, or playlist when more are
+needed.
 
 For example:
 
@@ -143,19 +144,23 @@ that begin with `--` are errors.
 
 ## Audio output
 
-`AUTO` uses MHI for MP3 when an MHI driver can play it, otherwise it uses
-accelerated decode with AHI on a ZZ9000. Without a ZZ9000, `AUTO` tries other
-MHI drivers when the configured driver cannot play, then uses a software
-`mpega.library` decoder with AHI. `AUDIO=MHI` and `AUDIO=AHI` are strict.
-For MPEG and WebM sound, `AUTO` tries the ZZ9000AX daughterboard first and then
-AHI. FLAC and Ogg Vorbis try card output and fall back to AHI if the card
-refuses the output or ZZ9000AX is busy; the MP3 and video settings do not
-apply to them. An explicit `AUDIO=AX` request is strict and reports failure
-instead of falling back. An explicit `AUDIO=MHI` request for FLAC or Ogg
-Vorbis is rejected.
+`AUTO` picks the output for each item:
+
+- MP3 uses MHI when an MHI driver can play it. Otherwise it uses accelerated
+  decode with AHI on a ZZ9000. Without a ZZ9000, `AUTO` tries other MHI
+  drivers when the configured driver cannot play, then uses a software
+  `mpega.library` decoder with AHI.
+- MPEG and WebM sound tries the ZZ9000AX daughterboard first, then AHI.
+- FLAC and Ogg Vorbis try card output and fall back to AHI if the card
+  refuses the output or ZZ9000AX is busy. The MP3 and video settings do not
+  apply to them.
+
+An explicit `AUDIO=MHI`, `AUDIO=AHI` or `AUDIO=AX` request is strict and
+reports failure instead of falling back. An explicit `AUDIO=MHI` request for
+FLAC or Ogg Vorbis is rejected.
 
 Only one backend can use the ZZ9000AX daughterboard at a time. A strict request
-reports `BUSY` when another program owns it; automatic selection can fall back.
+reports `BUSY` when another program owns it. Automatic selection can fall back.
 
 The volume control works when the output can change its level: AHI always,
 card output for FLAC and Ogg Vorbis when the firmware offers stream gain, and
@@ -252,8 +257,8 @@ Each installed service has a Browse item in **Services** and a settings item in
   shown and starts the first one. **Add all** appends them, and **Play all
   next** in the menu puts them after the playing entry. These work on
   folders the service marks as collections, such as a Plex album, artist or
-  playlist. Because one click on a folder opens it, this is how you play a
-  whole album or artist.
+  playlist. One click on a folder only opens it, so use these to play an
+  album or an artist.
 - While ZZPlay collects the tracks, the status line counts them ("Adding 37
   tracks..."). **Stop**, or opening another folder, cancels and leaves the
   playlist as it was. The playlist holds at most 4,096 entries; the status
@@ -288,7 +293,7 @@ file to empty the list.
 
 #### Window layout
 
-- The buttons sit in two rows of five, all the same width.
+- The buttons are in two rows of five, all the same width.
 - Resize the window from its bottom right corner. The list and the buttons
   grow with it. The smallest size still shows every button and three list
   rows. ZZPlay remembers the window's place and size in `ZZPlay.prefs`.
@@ -346,11 +351,13 @@ field.
 `radio.zzprov` uses the radio-browser.info station directory over plain
 `http://`, so it does not need AmiSSL. Its top level has five folders:
 
-- **Favourites**: the stations you added with **Favourite** (up to 64).
-- **My stations**: your own station addresses.
-- **Top voted**: the directory's most popular stations.
-- **By tag**: genres and other tags, each opening a list of stations.
-- **By country**: countries, each opening a list of stations.
+| Folder | Contents |
+| --- | --- |
+| **Favourites** | The stations you added with **Favourite**, up to 64. |
+| **My stations** | Your own station addresses, up to 64. |
+| **Top voted** | The directory's most popular stations. |
+| **By tag** | Genres and other tags, each opening a list of stations. |
+| **By country** | Countries, each opening a list of stations. |
 
 Open **My stations** and choose **Add station...**. Enter a name and an
 `http://` or `https://` address. The address can point to a stream or to a
@@ -394,18 +401,12 @@ accepting the token, for example after it was revoked, opening Plex says so.
 
 To set up the connection by hand, open Plex Settings and set:
 
-- **Server URL**: the server's address with its port, for example
-  `http://192.168.1.10:32400`.
-- **Connection**: `Secure (https)`, the default, or `Plain (http, faster)`.
-  Plain `http` starts tracks much faster on a 68k, but the token and what
-  you play cross the home network unencrypted. After a plex.tv sign-in you
-  can switch without signing in again. If the chosen address does not
-  answer, the error message names this setting.
-- **Token**: your Plex token. In Plex Web, open a track's menu, choose
-  **Get Info**, then **View XML**. The address of the page that opens ends in
-  `X-Plex-Token=` followed by the token.
-- **Bitrate**: the MP3 bitrate in kbit/s for tracks the server has to
-  convert. The default is 192.
+| Setting | Value |
+| --- | --- |
+| **Server URL** | The server's address with its port, for example `http://192.168.1.10:32400`. |
+| **Connection** | `Secure (https)`, the default, or `Plain (http, faster)`. Plain `http` starts tracks much faster on a 68k, but the token and what you play cross the home network unencrypted. After a plex.tv sign-in you can switch without signing in again. If the chosen address does not answer, the error message names this setting. |
+| **Token** | Your Plex token. In Plex Web, open a track's menu, choose **Get Info**, then **View XML**. The address of the page that opens ends in `X-Plex-Token=` followed by the token. |
+| **Bitrate** | The MP3 bitrate in kbit/s for tracks the server has to convert. The default is 192. |
 
 The token is stored in `ENVARC:ZZPlay/plex.prefs` as plain text. ZZPlay sends
 it only to that server and, during sign-in, to plex.tv. For a plain `http://`
@@ -460,8 +461,8 @@ repeat cycle gadget, the **Shuffle** check box, and the playlist. A message
 line reports errors and notices. The window remembers its position.
 
 When the sound plays through the card (MHI with `mhizz9000.library`, or the
-card's own output), the playing time follows frames the card has actually
-output, divided by its 48 kHz rate, not the file's bitrate. A VBR file and a
+card's own output), the playing time follows the frames the card has output,
+divided by its 48 kHz rate, not the file's bitrate. A VBR file and a
 file with a large ID3 tag therefore keep time with the audio. Over AHI the
 time follows the frames the AHI unit has played, so it also runs on Paula
 and other non-card units. Another MHI driver keeps a bitrate estimate.
@@ -494,6 +495,7 @@ on. Changing the audio settings clears the marks; double-clicking the entry
 tries it again.
 
 ### Menus
+
 | Menu | Item | Shortcut | Action |
 | --- | --- | --- | --- |
 | Project | Open... | Amiga-O | Replace the playlist with the chosen files and play the first one. |
@@ -529,7 +531,7 @@ These keys work in the player window and in the video window.
 | N, P | Next or previous item. |
 | L | Cycle repeat through off, track, and all. |
 | S | Toggle shuffle. |
-| `+`, `-`, Cursor up, Cursor down | Change volume. |
+| `+`, `=`, `-`, Cursor up, Cursor down | Change volume. |
 | Cursor right, Cursor left | Seek 10 seconds forward or back in MP3 playback. |
 | F | Turn the **Fullscreen video** setting on or off. A playing video switches immediately. |
 | Ctrl-C | Quit from a shell launch. |
@@ -577,7 +579,7 @@ invalid value resets only that key:
 
 ## Fullscreen video
 
-**Fullscreen video** in the Control menu (Amiga-F) is a setting: while it is
+**Fullscreen video** in the Control menu (Amiga-F) is a setting. While it is
 checked, every video in the playlist plays fullscreen, and the desktop player
 remembers it in the prefs file (`FULLSCREEN`) for the next launch. It can be
 changed while nothing is playing. A one-shot launch plays fullscreen only when
@@ -669,7 +671,7 @@ Values come back in `RESULT` when the script uses `OPTIONS RESULTS`.
 | Return code | Meaning |
 | --- | --- |
 | 0 | Success. |
-| 5 | The command cannot apply right now: `PAUSE` with nothing playing, `SEEK` on a format without seeking, a `SEARCH` with no matches, or a collection with nothing to add. |
+| 5 | The command cannot apply right now: `PAUSE` with nothing playing, `SEEK` on a format without seeking, a `SEARCH` with no matches, a collection with nothing to add, or `QUIT` while a file requester is open. |
 | 10 | An unknown command, a wrong argument, a position outside the playlist, an unknown or failed service, or `ADD`/`OPEN` paths that add nothing (`OPEN` then leaves the playlist unchanged). |
 
 `ADD`, `OPEN`, `SEARCH`, `PLAYALL` and `ADDALL` can take a while. Like a drop
@@ -683,5 +685,5 @@ waits for the reply, and commands from other scripts wait their turn.
 rolling playback and decode-call frame rates. `--trace` writes per-frame timing
 diagnostics.
 
-`zz9k-mp3` remains the lower-level MP3 decoder diagnostic. Use it when raw or
+`zz9k-mp3` is the lower-level MP3 decoder diagnostic. Use it when raw or
 WAV output is needed for exactness checks.

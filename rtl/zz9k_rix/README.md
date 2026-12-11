@@ -3,7 +3,7 @@
 Zorro III release images include the external-framebuffer RasterIX EF renderer.
 Other release images do not instantiate RasterIX or alter its ports. The
 renderer is a 100 MHz FCLK0, one-TMU RGB565/Z16 core with a 64-bit AXI memory
-master dedicated to PS HP3. HP0 remains scanout, HP1 remains MNTZorro plus
+master on its own PS port, HP3. HP0 carries scanout, HP1 MNTZorro and
 capture, and audio TX/RX share an interconnect on HP2.
 
 ## Discovery and CSR (`0x83c60000`)
@@ -42,11 +42,11 @@ held high; streams MUST NOT request `OP_FRAMEBUFFER SWAP`.
 
 The command ingress is Xilinx `axi_fifo_mm_s` TX-only, depth 4096 words.  Its
 `AXI_STR_TXD` connects directly to RasterIX `s_cmd_axis` (FrameStreamingCore
-ST0).  The FIFO is the sole command ingress: `zz9k_cmd_fetcher` and all
-`CMD_ADDR`/`CMD_WORDS`/`CMD_START` protocol are absent.  The FrameStreamingCore
-can either forward inline words from ST0 to the parser on ST1 or fetch parser
-words from DDR through RasterIX's HP3 AXI master; memory fetch needs no
-additional top-level port.
+ST0).  The FIFO is the only command ingress: `zz9k_cmd_fetcher.v` is not
+instantiated, and there is no `CMD_ADDR`/`CMD_WORDS`/`CMD_START` protocol.
+The FrameStreamingCore either forwards inline words from ST0 to the parser on
+ST1 or fetches parser words from DDR through RasterIX's HP3 AXI master; memory
+fetch needs no additional top-level port.
 
 The FIFO uses the AXI4 data interface (`C_DATA_INTERFACE_TYPE=1`): its
 registers stay on the AXI4-Lite `S_AXI` at `0x83c70000` (GP1 `M08`), while
@@ -69,7 +69,7 @@ MUST start at `0x83c80000`; an INCR burst then covers its beats.
 An inline packet is one complete FrameStreamingCore ST0 sequence: write its
 `0x90000000 | payload_bytes` header, unused address word, and parser payload
 words to `TDFD`, execute the required ARM barrier, then write the total packet
-byte count to `TLF`.  Producers MUST wait until `TDFV` covers the entire packet
+byte count to `TLF`.  Producers MUST wait until `TDFV` covers the full packet
 and never overrun the FIFO.  Firmware samples reset `TDFV`: legacy 512-word
 cores retain 248-word payload packets, while the 4096-word core uses up to
 4090 payload words plus the two-word header.
@@ -138,8 +138,8 @@ image does not implement, is in `rtl/rasterix/PATCHES.md`.
 
 Render-config register 19 (`TMU0_TEXTURE_LOD`, register 20 for TMU1 in a
 two-TMU build) sets level clamps and an LOD bias.  Bit 31 enables it; while it
-is clear, which is the state after configuration, the TMU selects levels as
-before.  Bits 3:0 are the minimum level, bits 7:4 the maximum level, bits 15:8
+is clear, which is the state after configuration, the clamps and bias do not
+apply.  Bits 3:0 are the minimum level, bits 7:4 the maximum level, bits 15:8
 a bias mantissa `m` and bits 21:16 a signed bias exponent `e`, so the bias `b`
 is given by 2^b = 2^e * m / 128 (`m` from 128 to 255 covers a whole step).
 The TMU's texel step `s` is the larger change of the S and T coordinates, in
@@ -209,7 +209,7 @@ build without the option has no stencil buffer.
 every RasterIX crossbar read port: port 0 command-list reads, ports 1-3
 colour/depth/stencil, and ports 4-5 the two TMUs.  All six ports arbitrate
 through one AXI crossbar output dedicated to HP3; the crossbar permits at most
-eight issued reads.  Each port reserves response space for a whole burst
+eight issued reads.  Each port reserves response space for a complete burst
 before its AR is issued and accepts R unconditionally, so one client cannot
 stall the single shared response channel behind it.  Reservation depths are
 64 beats for command lists, 16 for each framebuffer port, and 32 for each TMU.
@@ -220,26 +220,21 @@ inline and memory-fetch command transport.
 
 `build_bitstream.ps1 -RasterIXTMUCount 2` (`--rasterix-tmu-count 2` for
 `zz9000_project.tcl`) builds the core with a second TMU. The firmware does
-not drive one: it builds one-TMU triangle descriptors (`RIX_TRIANGLE_WORDS`
+not drive it: it builds one-TMU triangle descriptors (`RIX_TRIANGLE_WORDS`
 in `rix_setup.h`) and draws a second texture unit as a second pass. A
-two-TMU image therefore needs firmware for the second TMU's descriptor
-planes and render-config registers before it can be used.
+two-TMU image needs firmware support for the second TMU's descriptor planes
+and render-config registers before it can be used.
 
-Stencil builds of 2026-12-04, Vivado 2018.3, default strategies. "One TMU"
-is master after the TexEnv changes (#379); "3e2ee5a" is the tree of #370:
+Stencil builds of 2026-12-04 (after #379), Vivado 2018.3, default strategies:
 
 | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | C28 one TMU | 33,769 | 46,076 | 12,790 (96.17%) | 83 | 79 | 0.231 ns | 0.167 ns |
-| C28 two TMUs, 3e2ee5a | 38,134 | 49,876 | 13,155 (98.91%) | 132 | 90.5 | 0.007 ns | 0.119 ns |
 | C28 two TMUs | 38,563 | 50,698 | 13,217 (99.38%) | 132 | 90.5 | 0.217 ns | 0.065 ns |
 | E7M one TMU | 33,814 | 46,054 | 12,945 (97.33%) | 83 | 79 | 0.243 ns | 0.178 ns |
-| E7M two TMUs, 3e2ee5a | 38,222 | 49,885 | 13,155 (98.91%) | 132 | 90.5 | 0.016 ns | 0.258 ns |
 | E7M two TMUs | 38,623 | 50,699 | 13,124 (98.68%) | 132 | 90.5 | 0.422 ns | 0.186 ns |
 
 The second TMU adds about 4,800 LUTs, 4,600 registers, 49 DSPs and 11.5
-block RAM tiles. In the `3e2ee5a` builds the worst `clk_fpga_0` path was the
-texel address path of TMU0's `TextureSampler` (18 logic levels), which the
-TexEnv changes split; the two-TMU E7M build of master then passes the timing
-gate, and the C28 build misses the 0.100 ns floor only in the 150 MHz video
-formatter, by placement. Either image leaves under 1.4% of the slices free.
+block RAM tiles. The two-TMU E7M build passes the timing gate. The two-TMU
+C28 build misses the 0.100 ns floor only in the 150 MHz video formatter, by
+placement. Either two-TMU image leaves under 1.4% of the slices free.

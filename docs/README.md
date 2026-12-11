@@ -8,7 +8,7 @@ and programs that use the card.
 
 | Document | Contents |
 | --- | --- |
-| [configuration.md](configuration.md) | `ZZ9000.CFG` settings: native video capture, scanlines, Fast RAM, network, SD boot, audio, Picasso96 modelines, USB, and Amiga MMU and cache settings. |
+| [configuration.md](configuration.md) | `ZZ9000.CFG` settings: native video capture, scanlines, Fast RAM, network, SD boot, audio, AGA video-slot capture, Picasso96 modelines, USB, and Amiga MMU and cache settings. |
 
 ## Write Amiga programs that use card services
 

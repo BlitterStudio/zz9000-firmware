@@ -16,7 +16,7 @@ renderers and transport run in `MINIGL.ZZM`; the firmware supplies the
 module host and resource services. See [minigl-module.md](minigl-module.md)
 for module admission, memory ownership and reset.
 
-### 1.2 System Architecture
+### 1.2 System architecture
 
 ```
 +-------------------------------------------------------------------------+
@@ -40,11 +40,11 @@ for module admission, memory ownership and reset.
 |                           |             | - MNTZorro doorbell (no ARM)  |
 +---------------------------+             +-------------------------------+
                                                            |
-====================== Zorro II / Zorro III Bus ===========|===============
+====================== Zorro III Bus ======================|===============
                                                            v
                                           +-------------------------------+
                                           | FPGA / MNTZorro Logic         |
-                                          | - Doorbell DTACK after DDR B  |
+                                          | - DTACK after DDR writes done |
                                           | - Direct register aperture    |
                                           +-------------------------------+
                                                            |
@@ -70,21 +70,25 @@ for module admission, memory ownership and reset.
                              +------------------------+  +-----------------------+
 ```
 
----
+## 2. Discovery and precedence
 
-## 2. Discovery and Precedence
+### 2.1 Precedence rule
 
-### 2.1 Precedence Rule
-When `minigl.library` initializes (`MGLInit()` or library open), it must determine the active backend. The precedence order is strict:
+When `minigl.library` initializes (`MGLInit()` or library open), it selects
+the backend in this fixed order:
 
-1. **Amiberry Hypervisor Trap (Trap 120)**:
-   - The library queries `OpenResource("uae.resource")`.
-   - If present and `rom_base` is non-NULL, it tests trap selector 120 with opcode 0 (`BRIDGE_QUERY`).
-   - If the call succeeds and returns `MW_VERSION` (9), the library binds the Amiberry transport and returns immediately.
-   - *Rationale*: An emulated Amiga in Amiberry may have an emulated ZZ9000 RTG board attached, but Amiberry does not emulate the dual-core ARM Cortex-A9 CPU or run ZZ9000 firmware. If the ZZ9000 were probed first in an emulator, the library would find the board but freeze or fail when signaling the absent ARM. Furthermore, Trap 120 connects directly to host OpenGL/Vulkan, delivering maximum host performance.
-
-2. **ZZ9000 Physical Hardware Transport**:
-   - Only if Trap 120 is absent, unconfigured (`native_code=false`), or returns version 0 / mismatch, the library proceeds to probe for a ZZ9000 card.
+1. Amiberry trap 120. The library calls `OpenResource("uae.resource")`. If
+   the resource is present and its `rom_base` is non-NULL, it calls trap
+   selector 120 with opcode 0 (`BRIDGE_QUERY`). If that call returns
+   `MW_VERSION` (9), the library binds the Amiberry transport and stops
+   probing. Amiberry is probed first because an emulated Amiga can have an
+   emulated ZZ9000 RTG board without the card's ARM Cortex-A9 cores or
+   firmware; probing the ZZ9000 first would find the board and then hang or
+   fail when it signals the missing ARM. Trap 120 also connects directly to
+   host OpenGL/Vulkan.
+2. ZZ9000 hardware transport. The library probes for a ZZ9000 card only when
+   trap 120 is absent, not configured (`native_code=false`), or returns 0 or
+   another version.
 
 ### 2.2 ZZ9000 board probing
 
@@ -102,46 +106,42 @@ Zorro II is not a fallback for this transport.
 
 Probe the SDK registers before acquiring the module:
 
-1. **SDK Magic Register Probe**:
-   Read 16-bit register at board offset `0x0100` (`ZZ9K_REG_SDK_MAGIC`).
-   - Must return `0x5a39` (`ZZ9K_REG_SDK_MAGIC_VALUE`).
-2. **SDK ABI Version Probe**:
-   Read board offset `0x0102` (`ZZ9K_REG_SDK_VERSION`); the major version
-   (high byte) must be at least 2.
-3. **SDK Mailbox Location**:
-   Read the 16-bit register pair at board offsets `0x0104`/`0x0106`
-   (`REG_ZZ_SDK_MAILBOX_HI/LO`). The combined 32-bit value is the ARM
-   address of the SDK mailbox reservation; its board offset is
+1. SDK magic: the 16-bit register at board offset `0x0100`
+   (`ZZ9K_REG_SDK_MAGIC`) must read `0x5a39` (`ZZ9K_REG_SDK_MAGIC_VALUE`).
+2. SDK ABI version: at board offset `0x0102` (`ZZ9K_REG_SDK_VERSION`) the
+   major version (high byte) must be at least 2.
+3. SDK mailbox location: the 16-bit register pair at board offsets
+   `0x0104`/`0x0106` (`REG_ZZ_SDK_MAILBOX_HI/LO`) holds the 32-bit ARM
+   address of the SDK mailbox reservation. Its board offset is
    `arm − 0x001F0000`. A zero or out-of-aperture value means the firmware
-   has no mailbox (Zorro II, or an unacknowledised generation-2 aperture):
-   the MiniGL service is unavailable and the transport fails its probe.
-4. Send `MINIGL_MODULE_ACQUIRE` through the SDK mailbox and wait for its
-   completion before requiring a MiniGL descriptor. See the
+   has no mailbox (Zorro II, or a generation-2 aperture that has not been
+   acknowledged). The MiniGL service is then unavailable and the transport
+   fails its probe.
+4. Send `MINIGL_MODULE_ACQUIRE` through the SDK mailbox (the library calls
+   `zz9k.library` for this) and wait for its completion before requiring a
+   MiniGL descriptor. See the
    [module acquire contract](minigl-module.md#transport-memory).
-5. **Transport Allocation Descriptor**:
-   At mailbox board offset + `0x8000` the firmware publishes a versioned
-   **big-endian** descriptor (magic `'MGTD'`, `descriptor_version` 1)
-   holding the transport window address/size, `address_adjust`, the
-   control/status/slot/reply offsets and capacities, the required
-   alignment, cache rules, the BLIT/CAPTURE VRAM limit, and an allocation
-   generation. The library must reject an absent, invalid, or
-   newer-version descriptor and fall back. It must never compute addresses by
-   arithmetic on a fixed base. The live control block may
-   narrow the descriptor geometry (a constrained session) but never
-   widen it.
-6. **MiniGL Wire-v9 Capability Bits**:
-   Firmware advertises Wire-v9 support and optional transport extensions in
-   `ZZ9KMiniGLStatus.capabilities`:
+5. Transport allocation descriptor: at mailbox board offset + `0x8000` the
+   firmware publishes a versioned big-endian descriptor (magic `'MGTD'`,
+   `descriptor_version` 1). It holds the transport window address and size,
+   `address_adjust`, the control, status, slot and reply offsets and
+   capacities, the required alignment, the cache rules, the BLIT/CAPTURE
+   VRAM limit and an allocation generation. The library must reject an
+   absent, invalid or newer-version descriptor and fall back. It must never
+   compute addresses from a fixed base. The live control block may narrow
+   the descriptor geometry (a constrained session) but never widen it.
+6. MiniGL wire-v9 capability bits: the firmware advertises wire-v9 support
+   and optional transport extensions in `ZZ9KMiniGLStatus.capabilities`:
    - `#define ZZ9K_CAP_MINIGL_WIRE_V9 (1U << 18)`
    - `#define ZZ9K_CAP_MINIGL_LATEST_READBACK_ROWS (1U << 19)`
      makes Op 3 use `op_arg1 = first_row`, `op_arg2 = row_count` and return
-     top-row-first RGBA8 rows through the bounded reply window.
+     top-row-first RGBA8 rows through the bounded reply window. Without
+     bit 19 the library uses the compatible `MW_READ_PIXELS` path.
    - `#define ZZ9K_CAP_MINIGL_ASYNC_PRESENT (1U << 20)` permits the additive
-     `MW_PRESENT_SPAN` packet command. A library MUST emit it only when this
-     bit is observed; otherwise it uses the compatible synchronous Op 6 path.
-     An old library ignores the bit and continues using Op 6, while a new
-     library paired with old firmware sees no bit and does the same.
-     Without bit 19, the library uses the compatible `MW_READ_PIXELS` path.
+     `MW_PRESENT_SPAN` packet command. A library MUST emit it only when it
+     observes this bit; otherwise it uses the synchronous Op 6 path. An old
+     library ignores the bit and keeps using Op 6, and a new library paired
+     with old firmware sees no bit and does the same.
    - Bit 21 (`MW_CAP_DRAW_PACKED_INDEXED`) enables indexed packed draws.
    - Bit 22 (`MW_CAP_DRAW_CACHE_INDEXED`) enables the indexed geometry cache
      below. A 68k library must observe both bits to emit cache commands.
@@ -152,12 +152,11 @@ Probe the SDK registers before acquiring the module:
    - Bit 26 (`MW_CAP_DRAW_RESIDENT_NORMALS`) enables the two normal-bearing
      layouts below. The library must observe bits 21 and 24 as well,
      and bit 25 when using opcode 55. The wire version stays at 9.
-7. **Transport Handshake (`BRIDGE_QUERY`)**:
-   The library inspects the MiniGL Control Block at the descriptor's
-   address:
-   - `magic` must equal `0x4D474C39UL` (ASCII `'MGL9'`).
-   - `wire_version` must equal `9` (`MW_VERSION`).
-   - If `wire_version != 9`, initialization aborts with `GL_FALSE`.
+7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
+   control block at the descriptor's address. `magic` must equal
+   `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
+   (`MW_VERSION`). If `wire_version` is not 9, initialization fails with
+   `GL_FALSE`.
 
 ### 2.4 Module availability
 
@@ -168,16 +167,17 @@ modules leave the transport unavailable. The client releases its module
 lease after forgetting the window pointers, not at each context close; see
 [minigl-module.md](minigl-module.md#transport-memory).
 
-## 3. Shared Memory Architecture (Zorro III and Zorro II)
+## 3. Shared memory (Zorro III)
 
-### 3.1 Address Mapping
-Card DDR is mapped to the Amiga Zorro bus through an address adjustment:
-- ARM DDR Framebuffer Base: `0x00200000` (`FRAMEBUFFER_ADDRESS`)
-- Board Aperture Offset: `0x00010000` (`MNT_FB_BASE`, 64 KiB register headroom)
-- Address Adjustment Constant: `ADDR_ADJ = (0x00200000 - 0x00010000) = 0x001F0000`
+### 3.1 Address mapping
+
+Card DDR appears on the Zorro bus at a fixed offset:
+
+- ARM DDR framebuffer base: `0x00200000` (`FRAMEBUFFER_ADDRESS`)
+- Board aperture offset: `0x00010000` (`MNT_FB_BASE`, 64 KiB register headroom)
+- Address adjustment: `ADDR_ADJ = (0x00200000 - 0x00010000) = 0x001F0000`
 - `Board_Offset = ARM_Address - 0x001F0000`
 - `ARM_Address = Board_Offset + 0x001F0000`
-
 
 ### 3.2 Transport window layout
 
@@ -189,11 +189,11 @@ base. Offsets inside a full Z3 window:
 
 | Region | Window offset | Size | Ownership | Purpose |
 |---|---|---|---|---|
-| **Control Block** | `0x0000` | 128 B | FW (0..63) / Host (64..127) | Ring cursors, fences, sequence numbers |
-| **Status Block** | `0x0080` | 128 B | FW (0..63) / Host (64..127) | Heartbeat, caps, error state, telemetry |
-| **Packet Slot 0** | `0x1000` | 256 KiB | Host producer, FW consumer | Wire-v9 command packet submission buffer 0 |
-| **Packet Slot 1** | `0x41000` | 256 KiB | Host producer, FW consumer | Wire-v9 command packet submission buffer 1 |
-| **Reply Buffer** | `0x81000` | 64 KiB | FW producer, Host consumer | Staging buffer for bounded REQUEST / READ_PIXELS |
+| Control block | `0x0000` | 128 B | FW (0..63) / Host (64..127) | Ring cursors, fences, sequence numbers |
+| Status block | `0x0080` | 128 B | FW (0..63) / Host (64..127) | Heartbeat, caps, error state, telemetry |
+| Packet slot 0 | `0x1000` | 256 KiB | Host producer, FW consumer | Wire-v9 command packet submission buffer 0 |
+| Packet slot 1 | `0x41000` | 256 KiB | Host producer, FW consumer | Wire-v9 command packet submission buffer 1 |
+| Reply buffer | `0x81000` | 64 KiB | FW producer, Host consumer | Staging buffer for bounded REQUEST / READ_PIXELS |
 
 Render targets, depth buffers, textures and draw scratch use context-owned
 card-pool allocations, separate from the transport window. CPU texture
@@ -207,19 +207,23 @@ failed hardware teardown can quarantine memory until recovery.
 The module host-window service refuses Zorro II. The 68k module transport
 probes Z3 only, so no Z2 window or descriptor is negotiated.
 
-### 3.4 Ownership Blocks and Alignment
+### 3.4 Ownership blocks and alignment
 
-**Byte order**: every multi-byte field in the Control and Status Blocks is
-a big-endian wire value, matching the transport descriptor and the wire
-packet framing. The little-endian ARM firmware serializes them with
-byte-order-explicit stores; the 68k library reads and writes them
-natively.
+Every multi-byte field in the control and status blocks is a big-endian wire
+value, like the transport descriptor and the wire packet framing. The
+little-endian ARM firmware writes them with byte-order-explicit stores; the
+68k library reads and writes them natively.
 
-Cache line sharing between the 68k (up to 16 bytes on 68040/060; 64 bytes for bursting) and ARM Cortex-A9 (32-byte L1, 32-byte L2) presents false-sharing risks.
-- **Rule**: All shared control structures are divided into independent 64-byte blocks.
-- **Firmware Block (Bytes 0..63)**: Written only by ARM; read-only to 68k.
-- **Host Block (Bytes 64..127)**: Written only by 68k; read-only to ARM.
-- Flushing a dirty line on one side never overwrites concurrent progress fields on the other.
+The 68k (16-byte cache lines on 68040/060; 64 bytes for bursting) and the ARM
+Cortex-A9 (32-byte L1 and L2 lines) could otherwise share a cache line and
+overwrite each other's fields. Each shared control structure is therefore
+divided into two 64-byte blocks:
+
+- Firmware block (bytes 0..63): written only by the ARM; read-only to the 68k.
+- Host block (bytes 64..127): written only by the 68k; read-only to the ARM.
+
+Flushing a dirty line on one side never overwrites progress fields of the
+other.
 
 ```c
 /* Control Block: Exactly 128 bytes, 64-byte ownership partition */
@@ -253,12 +257,18 @@ typedef struct ZZ9KMiniGLControlBlock {
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlock;
 ```
 
-#### Synchronous Operation Completion Handshake:
-1. The host sets `op_code`, `op_handle`, `op_arg1..3`, and increments `op_seq` in the Host Block (bytes 64..127).
-2. The host flushes bytes 64..127 (`CacheClearE`) and pulses the doorbell register.
-3. Firmware observes `op_seq != op_done_seq`, executes the requested operation, and publishes completion results (`op_status`, `op_reply_bytes`, `op_reply_handle`, and `op_done_seq = op_seq`) strictly in the Firmware Block (bytes 0..63).
-4. The host polls until `op_done_seq == op_seq`, invalidating ONLY the 64-byte Firmware Block on each retry.
-5. During operation, firmware writes only its ownership block. Initial binding
+#### Synchronous operation handshake
+
+1. The host sets `op_code`, `op_handle` and `op_arg1..3`, and increments
+   `op_seq`, in the host block (bytes 64..127).
+2. The host flushes bytes 64..127 (`CacheClearE`) and pulses the doorbell
+   register.
+3. The firmware sees `op_seq != op_done_seq`, runs the operation, and
+   publishes the results (`op_status`, `op_reply_bytes`, `op_reply_handle`,
+   and `op_done_seq = op_seq`) only in the firmware block (bytes 0..63).
+4. The host polls until `op_done_seq == op_seq`, invalidating only the
+   64-byte firmware block on each retry.
+5. During operation the firmware writes only its own block. Initial binding
    zeroes both halves before publishing the window.
 
 ```c
@@ -290,20 +300,26 @@ typedef struct ZZ9KMiniGLStatus {
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLStatus;
 ```
 
-### 3.5 Cache Rules & Coherence Maintenance
+### 3.5 Cache rules and coherence
 
-#### Amiga 68k Side:
-- 68020/68030 processors have no copyback data cache; stores go straight to the bus.
-- 68040 and 68060 processors have copyback data caches. Stores to card memory can remain in CPU cache lines until flushed.
-- **Before Ringing Doorbell**: The 68k library MUST push dirty cache lines to DDR:
+#### Amiga 68k side
+
+- 68020/68030 processors have no copyback data cache; stores go straight to
+  the bus.
+- 68040 and 68060 processors have copyback data caches. Stores to card memory
+  can stay in CPU cache lines until flushed.
+- Before ringing the doorbell, the 68k library MUST push dirty cache lines to
+  DDR:
   ```c
   CacheClearE((APTR)packet_address, packet_bytes, CACRF_ClearD);
   ```
-- **Before Reading Status or Reply**: The 68k library MUST invalidate its cache to discard stale lines:
+- Before reading status or a reply, the 68k library MUST invalidate its cache
+  to discard stale lines:
   ```c
   CacheClearE((APTR)status_address, sizeof(status), CACRF_ClearD);
   ```
-- Memory barriers: An explicit compiler barrier (`__asm__ volatile ("" ::: "memory")`) follows all cache sync operations.
+- A compiler barrier (`__asm__ volatile ("" ::: "memory")`) follows every
+  cache operation.
 
 #### ARM Cortex-A9 side
 
@@ -318,77 +334,84 @@ cacheable. Module code requests cache work through `libzzm_rt` and the
 firmware cache service. Present paths clean written VRAM spans before
 publishing completion so video scanout sees them.
 
----
+## 4. Submission and flow control
 
-## 4. Submission Mechanism & Flow Control
+### 4.1 Wire-v9 packet framing
 
-### 4.1 Wire-v9 Packet Framing
-Command packets are submitted in the wire-v9 format:
-- **Packet Header (16 bytes)**:
-  - `0x00`: Magic `0x414D3344` (`MW_MAGIC`, big-endian ASCII `'AM3D'`).
-  - `0x04`: Wire Version `9` (`MW_VERSION`).
-  - `0x08`: Total packet length in bytes (including 16-byte header).
-  - `0x0C`: Command count ($1 \le N \le 4096$).
-- **Commands**: Consecutive 8-byte command headers (`uint32_t opcode`, `uint32_t payload_bytes`) followed by 4-byte-aligned payload data.
-- **Maximum Limits**: 256 KiB per packet on Z3, 4096 commands per packet, 8192 vertices per draw.
+Command packets use the wire-v9 format:
 
-### 4.2 Packet Slot Ring and Flow Control
-To minimize bus turnaround latency, the transport uses **double-buffered packet slots** (Slot 0 and Slot 1) on Z3:
-1. **Producer (68k)**:
-   - Sits at `producer_seq`.
+- Packet header (16 bytes):
+  - `0x00`: magic `0x414D3344` (`MW_MAGIC`, big-endian ASCII `'AM3D'`).
+  - `0x04`: wire version `9` (`MW_VERSION`).
+  - `0x08`: total packet length in bytes, including the 16-byte header.
+  - `0x0C`: command count ($1 \le N \le 4096$).
+- Commands: consecutive 8-byte command headers (`uint32_t opcode`,
+  `uint32_t payload_bytes`), each followed by 4-byte-aligned payload data.
+- Limits: 256 KiB per packet on Z3, 4096 commands per packet, 8192 vertices
+  per draw.
+
+### 4.2 Packet slot ring and flow control
+
+The transport has two packet slots (slot 0 and slot 1) on Z3, so the 68k can
+fill one while the ARM consumes the other:
+
+1. Producer (68k):
+   - Starts at `producer_seq`.
    - Selects slot `slot_idx = producer_seq % slot_count`.
-   - Flow control check:
+   - Checks flow control:
      $$\text{producer\_seq} - \text{consumer\_seq} < \text{slot\_count}$$
-   - If both slots are occupied, the 68k enters a bounded fast poll on `consumer_seq` (see Section 4.4).
-   - Writes packet into Slot `slot_idx`.
-   - Clears 68k data cache for that slot.
-   - Updates `g_ctrl->producer_seq = ++producer_seq`.
-   - Pulses doorbell register.
-2. **Consumer (ARM Core 1)**:
-   - Polls `g_ctrl->producer_seq` in its worker loop (woken by doorbell flag).
+   - If both slots are occupied, polls `consumer_seq` for a bounded time
+     (see section 4.4).
+   - Writes the packet into slot `slot_idx`.
+   - Clears the 68k data cache for that slot.
+   - Sets `g_ctrl->producer_seq = ++producer_seq`.
+   - Pulses the doorbell register.
+2. Consumer (ARM core 1):
+   - Reads `g_ctrl->producer_seq` in its worker loop (woken by the doorbell
+     flag).
    - While `consumer_seq < producer_seq`:
-     - Reads Slot `consumer_seq % slot_count`.
-     - Validates framing (see Section 4.3).
-     - Executes commands (transform, RasterIX rendering, state updates).
-     - Updates `g_ctrl->consumer_seq = ++consumer_seq`.
+     - Reads slot `consumer_seq % slot_count`.
+     - Validates framing (see section 4.4).
+     - Executes the commands (transform, RasterIX rendering, state updates).
+     - Sets `g_ctrl->consumer_seq = ++consumer_seq`.
      - Updates `g_ctrl->completion_fence`.
 
-   Consumer guard rails (firmware 2.9.x hardening, from the A4000 boot-loop
-   postmortem: the window is a raw host-visible heap allocation, and
-   uninitialized control memory read as `producer_seq = 0xffffffff`, which
-   the worker drained one rejected packet at a time with an unthrottled
-   diagnostic print per packet, flooding the shared polled UART and
-   starving core 0's console while the Amiga waited on the bus):
-   - **Quiescent binding**: `mw_service_bind_region` zeroes both ownership
+   The window is a raw host-visible heap allocation, so its control memory
+   can hold stale data. Stale memory that reads as
+   `producer_seq = 0xffffffff` would make the worker drain one rejected
+   packet at a time with a diagnostic line for each, flooding the polled UART
+   that core 0 shares while the Amiga waits on the bus. The consumer
+   prevents that with four rules:
+   - Quiescent binding: `mw_service_bind_region` zeroes both ownership
      halves of the control and status blocks before publishing, so a fresh
-     window presents `producer_seq = op_seq = 0` ("no host has opened the
-     transport yet") whatever the DDR last held.
-   - **Absorbing re-init**: `mw_service_init` (core-1 start/restart,
-     transport reset) adopts `consumer_seq = producer_seq` and completes a
+     window shows `producer_seq = op_seq = 0` (no host has opened the
+     transport yet) whatever the DDR held before.
+   - Absorbing re-init: `mw_service_init` (core-1 start or restart,
+     transport reset) sets `consumer_seq = producer_seq` and completes a
      pending synchronous op with `CONTEXT_LOST`, so retired slots are never
-     replayed as a phantom backlog.
-   - **Bounded drain**: one `mw_service_poll` call drains at most 64 ring
-     packets, and a gap larger than 1024 -- impossible for a compliant
-     host, which can be at most `slot_count` packets ahead -- is treated as
-     destroyed control memory and resynchronized (`consumer_seq =
-     producer_seq`) in a single step.
-   - **Throttled rejects**: reject diagnostics log the first rejection and
-     then one line per 1024 with the suppressed count; a bad transport can
-     never monopolize the UART FIFO shared with core 0.
+     replayed as a backlog.
+   - Bounded drain: one `mw_service_poll` call drains at most 64 ring
+     packets. A gap larger than 1024 packets is treated as destroyed control
+     memory and resynchronized (`consumer_seq = producer_seq`) in one step;
+     a compliant host is at most `slot_count` packets ahead.
+   - Throttled rejects: reject diagnostics log the first rejection and then
+     one line per 1024 rejections with the suppressed count, so a bad
+     transport cannot fill the UART FIFO shared with core 0.
 
-### 4.3 Doorbell Signaling via MNTZorro
-- The 68k signals the card by writing to the 16-bit doorbell register:
-  - Zorro III Direct Register: `cd_BoardAddr + 0x1108` (`ZZ9K_REG_SDK_DOORBELL`).
-  - Zorro II Register: `cd_BoardAddr + 0x0108`.
+### 4.3 Doorbell signaling through MNTZorro
+
+- The 68k signals the card by writing the 16-bit doorbell register at
+  `cd_BoardAddr + 0x1108` (`ZZ9K_REG_SDK_DOORBELL` in the Zorro III direct
+  register window).
 - The FPGA waits for AXI write responses for earlier host DDR stores before
   publishing the doorbell and acknowledging the register write.
 - With no outstanding writes, acknowledgement is immediate. It never waits
-  for ARM polling, service, or acknowledgement.
+  for ARM polling, service or acknowledgement.
 - The FPGA sets `MNTZORRO_STATUS_SDK_DOORBELL` when it acknowledges the write.
 - Core 0 calls the module host doorbell and publishes work to core 1.
-- Core 1 runs the registered worker; packet parsing remains on core 1.
+- Core 1 runs the registered worker; packet parsing stays on core 1.
 
-### 4.4 Accepted vs retired semantics
+### 4.4 Accepted and retired packets
 
 `BRIDGE_SUBMIT` returns after publishing a valid packet into a free slot;
 it does not wait for that packet's rendering fence.
@@ -407,52 +430,64 @@ it does not wait for that packet's rendering fence.
            +---------------------> ARM Core 1:
                                    [ Parse & Validate ]
                                    [ Vertex Transform & Setup ]
-                                   [ RasterIX Draw / Binning ]
+                                   [ RasterIX Draw ]
                                    [ Advance completion_fence ]
 ```
 
-1. **Accepted (Synchronous return from `BRIDGE_SUBMIT`)**:
-   - The transport checks:
-     - Is the hardware initialized and generation matched?
-     - Is the packet header valid (magic, version, size)?
-     - Is a slot free?
-   - If yes: returns `0` (`SUCCESS`) immediately to `amiberry_flush()`.
-   - If framing error: returns `0xfffffffe` (`INVALID`).
-   - If ring full and timeout expires: returns `0xfffffffd` (`CAPACITY`).
-   - If card reset occurred: returns `0xfffffffc` (`CONTEXT_LOST`).
-2. **Retired (Asynchronous Fence Advance)**:
-   - Rendering executes asynchronously on Core 1 / RasterIX.
-   - When `MW_PRESENT_SPAN` capability is negotiated, one packet-owned
-     presentation is in flight by default. The 68k returns after the packet
-     is accepted, not after the RasterIX fence or P96 write. A build for a
-     verified double-buffered screen MAY set `MINIGL_ASYNC_PRESENT_FRAMES=2`;
-     the library MUST otherwise retire the oldest presentation fence before
-     queuing another. `glFinish`, readback, `MGLLockBack`, context destruction,
-     target/mode changes, and synchronous fallback presentation all retire
-     outstanding fences before observing or reusing their result.
-     Reset and fault recovery must stop the worker and protect GPU-visible
-     buffers before reclamation. The
+1. Accepted (synchronous return from `BRIDGE_SUBMIT`). The transport checks
+   that the hardware is initialized and the generation matches, that the
+   packet header (magic, version, size) is valid, and that a slot is free.
+   - If all three hold, it returns `0` (`SUCCESS`) to `amiberry_flush()`.
+   - On a framing error it returns `0xfffffffe` (`INVALID`).
+   - If the ring stays full until the timeout, it returns `0xfffffffd`
+     (`CAPACITY`).
+   - After a card reset it returns `0xfffffffc` (`CONTEXT_LOST`).
+2. Retired (the fence advances later). Core 1 and RasterIX render
+   asynchronously.
+   - With the `MW_PRESENT_SPAN` capability negotiated, the 68k returns after
+     the packet is accepted, not after the RasterIX fence or the P96 write.
+     One packet-owned presentation is in flight by default. The library
+     allows two only for a context that owns its screen, presents to that
+     screen rather than to a bitmap, has three or more buffers, and has a
+     two-slot ring; otherwise it retires the oldest presentation fence
+     before queuing another. `glFinish`, readback, `MGLLockBack`, context
+     destruction, target or mode changes, and synchronous fallback
+     presentation all retire outstanding fences before they read or reuse
+     the result.
+   - Reset and fault recovery must stop the worker and protect GPU-visible
+     buffers before reclaiming them. The
      [module reset contract](minigl-module.md#worker-unload-and-reset)
      describes that ordering.
 
-Wire framing is validated before execution. A valid command that encounters a
+Wire framing is validated before execution. A valid command that meets a
 GL-level condition (for example an incomplete texture, an allocation failure,
 or an unavailable raster upload) records the context's first GL error and
-skips that command; it does **not** reject the packet or prevent its later
-commands from retiring. Only malformed wire framing may reject a packet.
-### 4.5 Drop-on-Failure Rule (No Resubmit Storms)
-If a packet fails submission or execution (returns non-zero status):
-- The 68k guest library **MUST immediately reset the packet buffer** (`packet_reset(context)`), resetting `packet_bytes = 16` and `command_count = 0`.
-- The library flags `context->state_resync_needed = GL_TRUE`.
-- On the next valid command, the library resends complete state keys from its local shadow state. Texture image data from the dropped packet is discarded and not re-sent.
-- *Rule*: A rejected packet is NEVER re-submitted. Retrying a rejected packet produces infinite submit storms and hangs the application.
+skips that command. It does not reject the packet or stop its later commands
+from retiring. Only malformed wire framing rejects a packet.
 
----
+### 4.5 Drop on failure
 
-### 5.1 Transport Operation Table
-The ZZ9000 transport implements the 7 standard bridge operations matching Amiberry trap 120:
+If a packet fails submission or execution (non-zero status):
 
-| Opcode | Bridge Operation | Parameters | Description |
+- The 68k library MUST reset the packet buffer at once
+  (`packet_reset(context)`), setting `packet_bytes = 16` and
+  `command_count = 0`.
+- The library sets `context->state_resync_needed = GL_TRUE`.
+- On the next valid command, the library resends all state keys from its
+  local shadow state. Texture image data from the dropped packet is
+  discarded and not re-sent.
+
+A rejected packet is never re-submitted. Retrying it would resubmit the same
+packet forever and hang the application.
+
+## 5. Bridge operations
+
+### 5.1 Transport operation table
+
+The ZZ9000 transport implements the seven bridge operations of Amiberry
+trap 120:
+
+| Opcode | Bridge operation | Parameters | Description |
 |---|---|---|---|
 | `0` | `BRIDGE_QUERY` | None | Returns wire version (must be 9) |
 | `1` | `BRIDGE_CREATE` | `width`, `height` | Allocates renderer context; returns handle |
@@ -467,7 +502,8 @@ A context whose `MW_TARGET` asks for one buffer has a single colour target.
 `glReadPixels` from `GL_FRONT` or `GL_BACK` answers the frame just drawn,
 including the second frame after the first present.
 
-### 5.2 Packet-Owned Asynchronous Presentation (`MW_PRESENT_SPAN`)
+### 5.2 Packet-owned asynchronous presentation (`MW_PRESENT_SPAN`)
+
 When capability bit 20 is negotiated, `MGLSwitchDisplay` places
 `MW_PRESENT_SPAN` immediately after `MW_PRESENT` in the submitted ring packet.
 Its payload is the complete `MW_BLIT` request (format, pitch, origin and
@@ -600,9 +636,9 @@ index path. An old peer sees no opcode 55. The renderer still consumes an
 ordinary packed indexed draw; on REUSE, its index tail is copied from the
 index slot into the vertex slot's temporary draw view.
 
-### 5.3 Synchronous Requests (`BRIDGE_REQUEST` / Op 5)
+### 5.3 Synchronous requests (`BRIDGE_REQUEST` / Op 5)
 
-`BRIDGE_REQUEST` executes synchronous queries through the Reply Buffer.
+`BRIDGE_REQUEST` runs synchronous queries through the reply buffer.
 The client stages the request there and supplies its length in `op_arg1`
 and reply capacity in `op_arg3`. The firmware calls `mw_host_request` with
 that same staging buffer for input and output, then publishes
@@ -747,59 +783,80 @@ accepts `GL_STENCIL_INDEX`.
 The [MiniGL module documentation](minigl-module.md#wire-features-drawn-on-the-cpu)
 describes which of these draws RasterIX takes.
 
-### 5.4 Latest-Frame Readback (`BRIDGE_READBACK` / Op 3)
+### 5.4 Latest-frame readback (`BRIDGE_READBACK` / Op 3)
+
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`
-from `target.latest`, produces top-row-first RGBA8 in the Reply Buffer, and
-returns the exact byte count in `op_reply_bytes`. Each request must fit the
-bounded Reply Buffer. This permits presentation and screenshots to select the
-latest rendered frame without depending on GL read-buffer state.
+from `target.latest`, writes them top-row-first as RGBA8 into the reply
+buffer, and returns the exact byte count in `op_reply_bytes`. Each request
+must fit the bounded reply buffer. Presentation and screenshots can then read
+the latest rendered frame without depending on GL read-buffer state.
 
-Without bit 19, the library uses bounded `MW_READ_PIXELS` requests while
-explicitly selecting and restoring the read buffer.
+Without bit 19, the library uses bounded `MW_READ_PIXELS` requests and
+selects and restores the read buffer itself.
 
-### 5.5 In-Place Presentation (`BRIDGE_BLIT` / Op 6)
-Frame presentation (`MGLSwitchDisplay()`) issues `BRIDGE_BLIT` with request opcode `MW_BLIT`.
-The request carries:
+### 5.5 In-place presentation (`BRIDGE_BLIT` / Op 6)
+
+Frame presentation (`MGLSwitchDisplay()`) issues `BRIDGE_BLIT` with request
+opcode `MW_BLIT`. The request carries:
+
 - Destination RGB format (`RGBFTYPE` 2..13)
 - Destination byte pitch
 - Origin offset $(X, Y)$ where frame pixel $(0,0)$ lands
 - Array of active, unobscured ClipRects ($x_0, y_0, x_1, y_1$)
 - Reply descriptor pointing to the locked Picasso96 bitmap memory span.
 
-#### Direct VRAM Blit (Fast Path - Default):
-When the target window resides on a Picasso96 screen displayed by the ZZ9000:
-1. **Address Detection**:
-   The 68k transport checks whether `bitmap_base` falls within the ZZ9000 board range:
+#### Direct VRAM blit (default)
+
+When the target window is on a Picasso96 screen displayed by the ZZ9000:
+
+1. Address check: the 68k transport checks whether `bitmap_base` is inside
+   the ZZ9000 board range:
    $$\text{cd\_BoardAddr} + 0x00010000 \le \text{bitmap\_base} < \text{cd\_BoardAddr} + \text{VRAM\_END}$$
-2. **Card Offset Translation**:
+2. Card offset translation:
    $$\text{card\_offset} = \text{bitmap\_base} - \text{cd\_BoardAddr}$$
    $$\text{arm\_vram\_addr} = \text{FRAMEBUFFER\_ADDRESS} + (\text{card\_offset} - \text{MNT\_FB\_BASE}) = \text{card\_offset} + 0x001F0000$$
-3. **Execution on Core 1**:
-   - ARM Core 1 converts the rendered 3D frame (from RasterIX RGB565 or software RGBA8) to the target screen format (`RGBFB_R5G6B5`, `RGBFB_R5G6B5PC`, `RGBFB_B8G8R8A8`, etc.).
-   - ARM Core 1 copies pixels directly into VRAM, strictly bounded by the supplied ClipRects.
-   - **Zero Zorro Bus Turnaround**: No pixel data crosses the Zorro bus during presentation!
-4. **Cache Clean**:
-   Core 1 cleans the written VRAM rows out of L1 and L2 (`l2_maint_dcache_clean_written_range()`) before the operation retires, so the FPGA video scanout reads the new frame from DDR. Core 0's vblank L2 way flush is too late for that: the refresh in progress would show the lines still dirty in L2 as stripes of the previous frame. A frame of 128 KiB or more is cleaned by cleaning core 1's whole L1 by set/way and the L2 one way at a time, which costs the same whatever the frame size (0.28 ms on the A4000, where cleaning a 600 KiB frame line by line took 1.6 ms).
-5. **Return**: Op 6 returns `0` (`SUCCESS`).
+3. Execution on core 1:
+   - Core 1 converts the rendered frame (RasterIX RGB565 or software RGBA8)
+     to the target screen format (`RGBFB_R5G6B5`, `RGBFB_R5G6B5PC`,
+     `RGBFB_B8G8R8A8`, etc.).
+   - Core 1 copies the pixels directly into VRAM, limited to the supplied
+     ClipRects.
+   - No pixel data crosses the Zorro bus during presentation.
+4. Cache clean: core 1 cleans the written VRAM rows out of L1 and L2
+   (`l2_maint_dcache_clean_written_range()`) before the operation retires,
+   so the FPGA video scanout reads the new frame from DDR. Core 0's vblank
+   L2 way flush comes too late for that: the refresh in progress would show
+   lines still dirty in L2 as stripes of the previous frame. For a frame of
+   128 KiB or more, core 1 cleans all of its L1 by set/way and then the L2
+   one way at a time. That costs the same for any frame size: 0.28 ms on the
+   A4000, where cleaning a 600 KiB frame line by line took 1.6 ms.
+5. Return: Op 6 returns `0` (`SUCCESS`).
 
-#### Fallback Path (Window Not in Card Memory):
+#### Fallback (window not in card memory)
+
 If the destination is outside the supported card VRAM range or its format
 cannot be presented directly, Op 6 returns `UNAVAILABLE`. The 68k library
-can read RGBA8 rows through `BRIDGE_READBACK` and use `p96WritePixelArray()`
-to transfer them to the destination. Indexed presentation uses the
-firmware palette service when supported by the present path.
+can then read RGBA8 rows through `BRIDGE_READBACK` and copy them to the
+destination with `p96WritePixelArray()`. Indexed presentation uses the
+firmware palette service when the present path supports it.
 
-### 5.6 Window Capture (`MW_CAPTURE`)
-The reverse of `MW_BLIT`: captures the current background of a window into the MiniGL draw buffer (used when a window context begins rendering without a full color clear).
-- If the bitmap is in ZZ9000 VRAM, Core 1 copies from VRAM into the 3D render buffer.
-- If outside, the library stages the capture via `p96ReadPixelArray()` followed by `MW_UPLOAD`.
+### 5.6 Window capture (`MW_CAPTURE`)
 
----
+`MW_CAPTURE` is the reverse of `MW_BLIT`: it copies the current background of
+a window into the MiniGL draw buffer. A window context uses it when it starts
+rendering without a full colour clear.
 
-## 6. Context Lifecycle and Resource Ownership
+- If the bitmap is in ZZ9000 VRAM, core 1 copies from VRAM into the render
+  buffer.
+- Otherwise the library reads the background with `p96ReadPixelArray()` and
+  sends it with `MW_UPLOAD`.
 
-### 6.1 Context Creation (`BRIDGE_CREATE`)
+## 6. Context lifecycle and resource ownership
+
+### 6.1 Context creation (`BRIDGE_CREATE`)
+
 `bridge_call(BRIDGE_TRAP, BRIDGE_CREATE, width, height)`:
+
 1. Core 1 checks the size against what RasterIX can draw into: width and
    height from 1 to 2047 and at most 1048575 (`0xfffff`) pixels, from the
    11-bit resolution registers and the 20-bit framebuffer index
@@ -808,158 +865,194 @@ The reverse of `MW_BLIT`: captures the current background of a window into the M
    returns `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
    `[MGL9] context WxH refused`, and `mglCreateContext()` returns NULL for
    screen and window contexts alike.
-2. Allocates one of eight wire-context entries.
-3. Generates a 32-bit handle combining generation and entry index:
-   $$\text{handle} = (\text{g\_generation} \ll 16) \mid (\text{entry\_index} + 1)$$
-4. Creates a typed `MINIGL_CONTEXT` owner through the reclaim service and
-   allocates the context's render targets, texture storage and command buffers
-   under that owner. Texture budgets are described in section 3.2.
-5. Configures rasterizer dimensions and initializes GL state defaults.
-6. Returns the 32-bit context handle.
+2. Core 1 takes one of eight wire-context entries.
+3. It builds a 32-bit handle from a context serial number, which starts at 1
+   and increases with every created context, and the entry index:
+   $$\text{handle} = (\text{context\_serial} \ll 4) \mid (\text{entry\_index} + 1)$$
+4. It creates a typed `MINIGL_CONTEXT` owner through the reclaim service and
+   allocates the context's render targets, texture storage and command
+   buffers under that owner. Section 3.2 gives the texture budgets.
+5. It sets the rasterizer dimensions and the GL state defaults.
+6. It returns the handle.
 
-### 6.2 Context Destruction (`BRIDGE_DESTROY`)
+### 6.2 Context destruction (`BRIDGE_DESTROY`)
+
 `bridge_call(BRIDGE_TRAP, BRIDGE_DESTROY, handle)`:
+
 1. Core 1 destroys the renderer context and stops its outstanding work.
-2. Closes the context's typed owner through the reclaim service.
-3. Clears the wire-context entry. A failed hardware stop can quarantine
-   allocations rather than return memory still in use by the GPU.
+2. It closes the context's typed owner through the reclaim service.
+3. It clears the wire-context entry. A failed hardware stop can quarantine
+   allocations instead of returning memory the GPU still uses.
 
-### 6.3 Multi-Context Handling
-Firmware supports multiple concurrent contexts (e.g. multiple running 3D applications or test utilities):
-- Active context is identified by `handle` in command submissions.
-- Switching contexts:
-  - If incoming packet specifies a handle different from current:
-    - Core 1 drains RasterIX rendering for the active context.
-    - Swaps texture residency tables and GL state.
-    - Binds the new context and proceeds.
+### 6.3 Multiple contexts
 
-### 6.4 Reset and LOST Semantics
+The firmware keeps up to eight contexts at once, for example for several 3D
+applications or test tools. Each context owns its GL state, render targets
+and textures. A ring packet runs on the context named by `op_handle` in the
+host block; when `op_handle` is 0 it runs on the most recently created
+context. A packet whose handle names no live context is rejected with
+`CONTEXT_LOST`.
+
+### 6.4 Reset and `CONTEXT_LOST`
+
 The [module reset contract](minigl-module.md#worker-unload-and-reset)
-defines app, transport, worker and hardware teardown ordering. The module's
-wire reset advances its generation and publishes `CONTEXT_LOST` for pending
-operations. Reset diagnostics report producer/consumer sequences, recent
-packets, fence state and the last synchronous operation before teardown.
+defines the order of app, transport, worker and hardware teardown. The
+module's wire reset advances its generation and publishes `CONTEXT_LOST` for
+pending operations. Before teardown, reset diagnostics report the producer
+and consumer sequences, recent packets, fence state and the last synchronous
+operation.
 
-A guest that observes a changed generation discards its cached context
-handles and returns `MINIGL_BRIDGE_ERROR_CONTEXT_LOST`. It must not reuse
-them after a reset.
+A guest that sees a changed generation discards its cached context handles
+and returns `MINIGL_BRIDGE_ERROR_CONTEXT_LOST`. It must not reuse them after
+a reset.
 
-### 6.5 Library Expunge
+### 6.5 Library expunge
+
 The client destroys abandoned contexts and forgets the cached control,
 status, slot and reply pointers before `MINIGL_MODULE_RELEASE`. That release
-allows firmware to free the window and drop the module reference.
+lets the firmware free the window and drop the module reference.
 
----
+## 7. Status and error codes
 
-## 7. Status and Error Code Mapping
+The ZZ9000 transport returns the wire-v9 bridge status values, so the rest of
+`minigl.library` handles errors the same way for every transport:
 
-The ZZ9000 transport returns the exact status values specified by the Wire v9 Bridge protocol. The higher layers of `minigl.library` require zero changes to error evaluation:
-
-| Status Code | Value | Wire Protocol Symbolic Name | Firmware Meaning on ZZ9000 | Library Action |
+| Status code | Value | Wire protocol name | Meaning on ZZ9000 | Library action |
 |---|---|---|---|---|
-| `0x00000000` | `0` | `SUCCESS` | Operation accepted or completed successfully | Continues execution |
-| `0xffffffff` | `-1` | `MINIGL_BRIDGE_ERROR_UNAVAILABLE` | Direct VRAM blit not possible (window off-card) | Falls back to Readback + P96 copy |
+| `0x00000000` | `0` | `SUCCESS` | Operation accepted or completed | Continues |
+| `0xffffffff` | `-1` | `MINIGL_BRIDGE_ERROR_UNAVAILABLE` | Direct VRAM blit not possible (window off-card) | Falls back to readback and P96 copy |
 | `0xfffffffe` | `-2` | `MINIGL_BRIDGE_ERROR_INVALID` | Malformed packet, illegal opcode, size overflow | Drops packet, flags resync, sets `GL_INVALID_OPERATION` |
-| `0xfffffffdu` | `-3` | `MINIGL_BRIDGE_ERROR_CAPACITY` | Submission ring full, out of packet slots | Retries after wait; drops if timeout |
-| `0xfffffffcu` | `-4` | `MINIGL_BRIDGE_ERROR_CONTEXT_LOST` | Firmware reset, generation change, Core 1 fault | Aborts rendering, sets `GL_OUT_OF_MEMORY` |
-| `0xfffffffbu` | `-5` | `MINIGL_BRIDGE_ERROR_FAILED` | Internal rendering or allocation failure | Drops packet, sets `GL_INVALID_OPERATION` |
+| `0xfffffffdu` | `-3` | `MINIGL_BRIDGE_ERROR_CAPACITY` | Submission ring full, no free packet slot | The transport waits for a slot first; on timeout the library drops the packet, flags resync and sets `GL_INVALID_OPERATION` |
+| `0xfffffffcu` | `-4` | `MINIGL_BRIDGE_ERROR_CONTEXT_LOST` | Firmware reset, generation change, core 1 fault | Drops packet, flags resync, sets `GL_OUT_OF_MEMORY` |
+| `0xfffffffbu` | `-5` | `MINIGL_BRIDGE_ERROR_FAILED` | Internal rendering or allocation failure | Drops packet, flags resync, sets `GL_INVALID_OPERATION` |
 
----
-
-## 8. Performance Budget and Bus Utilization
+## 8. Performance and bus use
 
 ### 8.1 Submission traffic
 
-The client rings one doorbell after publishing a packet, rather than
-handshaking each GL command. The FPGA acknowledges the doorbell after earlier
-host DDR writes complete, without waiting for ARM service. Ring-space and
-rendering-fence waits are separate from that acknowledgement.
+The client rings one doorbell after publishing a packet instead of a
+handshake for each GL command. The FPGA acknowledges the doorbell after
+earlier host DDR writes complete, without waiting for ARM service.
+Ring-space and rendering-fence waits are separate from that acknowledgement.
 
-### 8.2 Bus Traffic Comparison: Wire v9 vs Legacy MGL5 (GLQuake)
-GLQuake frame profile (640x480, timedemo demo1, ~2,000 visible vertices per frame):
+### 8.2 Bus traffic compared with MGL5 (GLQuake)
 
-| Metric | Legacy MGL5 (Old ZZ9000) | Wire v9 (`MW_DRAW_PACKED`) | Improvement |
+Approximate figures for one GLQuake frame (640x480, `timedemo demo1`, about
+2,000 visible vertices per frame), for the earlier ZZ9000 MGL5 protocol and
+for wire v9:
+
+| Metric | MGL5 | Wire v9 (`MW_DRAW_PACKED`) | Change |
 |---|---|---|---|
-| **Vertex Record Size** | 64 bytes (fixed big-endian) | 24 bytes (XYZ float + RGBA8 + ST float) | **62.5% reduction** |
-| **Multitexture Vertex** | 64 bytes + 2nd pass upload | 32 bytes (XYZ + RGBA8 + ST0 + ST1) | **50% reduction** |
-| **State Updates** | 124-byte snapshot per change | 8-byte key/value pair (delta only) | **>90% reduction** |
-| **Frame Geometry Traffic** | ~140 KiB per frame | ~48 KiB per frame | **65.7% reduction** |
-| **Total Frame Zorro Bytes** | ~180 KiB | ~55 KiB | **69.4% reduction** |
-| **Z3 Bus Transfer Time** | ~10.5 ms (@ 17 MB/s) | ~3.2 ms (@ 17 MB/s) | **7.3 ms saved / frame** |
-| **Presentation Bus Copy** | ~600 KiB (if CPU blit) | **0 bytes** (direct ARM VRAM blit) | **100% bus savings** |
+| Vertex record size | 64 bytes (fixed big-endian) | 24 bytes (XYZ float + RGBA8 + ST float) | 62.5% less |
+| Multitexture vertex | 64 bytes + second-pass upload | 32 bytes (XYZ + RGBA8 + ST0 + ST1) | 50% less |
+| State updates | 124-byte snapshot per change | 8-byte key/value pair (changes only) | over 90% less |
+| Frame geometry traffic | ~140 KiB per frame | ~48 KiB per frame | 65.7% less |
+| Total Zorro bytes per frame | ~180 KiB | ~55 KiB | 69.4% less |
+| Z3 bus transfer time | ~10.5 ms (at 17 MB/s) | ~3.2 ms (at 17 MB/s) | 7.3 ms less per frame |
+| Presentation bus copy | ~600 KiB (with a CPU blit) | 0 bytes (direct ARM VRAM blit) | ~600 KiB less |
 
-### 8.3 Waiting Locations
+### 8.3 Where the 68k waits
+
 Draw calls append commands to the current packet. When that packet fills,
-submission can wait for a free slot. Two packet slots permit the host to
-prepare another packet while core 1 renders the preceding one.
-Waiting also occurs at:
-   - `MGLSwitchDisplay`: without `MW_PRESENT_SPAN`, the 68k waits for
-     `completion_fence` before unlocking the Picasso96 bitmap. With the
-     capability negotiated, it returns after the packet is accepted and
-     retires the oldest presentation fence before queuing another beyond
-     `MINIGL_ASYNC_PRESENT_FRAMES` (default 1).
-   - `glFinish` / `glReadPixels` / back-buffer lock: the 68k waits for the
-     Core 1 fence, including any presentation still in flight.
+submission can wait for a free slot. With two packet slots the host can
+prepare one packet while core 1 renders the one before it. The 68k also
+waits in these places:
 
-### 8.4 Pipeline Profiling (`[MGLP]`)
+- `MGLSwitchDisplay`: without `MW_PRESENT_SPAN`, the 68k waits for
+  `completion_fence` before unlocking the Picasso96 bitmap. With the
+  capability negotiated, it returns after the packet is accepted, and
+  retires the oldest presentation fence when one presentation (two in the
+  case described in section 4.4) is already in flight.
+- `glFinish`, `glReadPixels` and a back-buffer lock: the 68k waits for the
+  core 1 fence, including any presentation still in flight.
+
+### 8.4 Pipeline profiling (`[MGLP]`)
+
 The firmware keeps exclusive per-stage timers (Cortex-A9 global timer) on
 the core that runs `mw_service_poll`. They are off until the host writes a
-non-zero `trace_enabled` in the status block; the profiling
-`minigl.library` build does that when `MGL_PROFILE=1` and clears it when the
-last context goes away, and every transport bind (Amiga reset) zeroes it.
-While on, one line is printed every 5 s or more, only when packets or
-synchronous ops were processed in the window:
+non-zero `trace_enabled` in the status block. The profiling `minigl.library`
+build does that when `MGL_PROFILE=1` and clears it when the last context
+goes away, and every transport bind (Amiga reset) zeroes it. While the
+timers are on, the firmware prints a summary every 5 s or more, and only
+when packets or synchronous ops were processed in that window. The `[MGLP]`
+line has this layout (values omitted):
 
 ```
-[MGLP] 5.0s pk=15 op=15 ap=15 kB=2100 cmd=4800 tri=18000 cull=12 hw=4700 sw=0 fb=0 fw=1200000 sub=80 tx=30 up=30 ub=120 pin=4 ev=0 fbk= | parse=1.2 geom=3.0 cpu=0.0 emit=0.3 fifo=2.5 stall=0.1 fence=4.0 tgt=3.0 tex=0.5 pres=2.0 op=0.1 idle=300.0 | max=25.1 log=22.0 ms
+[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
 ```
 
-- Counters for the window: ring packets (`pk`), synchronous ops (`op`),
-  packet-owned direct presentations (`ap`),
-  packet kilobytes, wire commands, triangles queued for RasterIX (`tri`),
-  triangles RasterIX setup found empty and dropped (`cull`), draws on
-  RasterIX (`hw`) and on the CPU rasterizer (`sw`), the first fallback
-  reason (`fb`, `ZZ9K_MGL_FALLBACK_*`; `8` is a texture the card pool could
-  not hold, `11` is an otherwise unmapped draw rejection, `13` is a bound
-  texture with no level 0 image), and the compact per-reason CPU fallback histogram
-  (`fbk=reason:draws/triangles,...`), FIFO command words (`fw`) and
-  command-buffer submissions (`sub`),
-  texture upload commands (`tx`), texture levels or sub-rectangles written
-  to RasterIX memory (`up`, including re-uploads after eviction), kilobytes
-  written to those pages (`ub`), uploads that had to
-  drain RasterIX because the texture was still queued for drawing
-  (`pin`), and textures evicted from the RasterIX pool (`ev`).
-- Stage columns are milliseconds per ring packet (one frame for GLQuake),
-  or window totals when no packet arrived. Each region charges only its own
-  time: `parse` (validate, command walk, decode, state), `geom` (vertex
-  convert, clip, RasterIX setup), `cpu` (software-rasterized draws),
-  `emit` (command buffer build), `fifo` (buffer clean and FIFO push),
-  `stall` (TDFV vacancy waits), `fence` (RasterIX completion waits), `tgt`
+- Window counters: `MW_PRESENT` frames (`fr`), ring packets (`pk`),
+  synchronous ops (`op`), packet-owned direct presentations (`ap`), packet
+  kilobytes (`kB`), wire commands (`cmd`), triangles queued for RasterIX
+  (`tri`), triangles RasterIX setup found empty and dropped (`cull`), draws
+  on RasterIX (`hw`) and on the CPU rasterizer (`sw`), and the first
+  fallback reason (`fb`, `ZZ9K_MGL_FALLBACK_*`; `8` is a texture the card
+  pool could not hold, `11` is an otherwise unmapped draw rejection, `13` is
+  a bound texture with no level 0 image). Then FIFO command words (`fw`),
+  command-buffer submissions (`sub`), FIFO packets pushed to RasterIX by MMIO
+  or DMA (`fp`), texture upload commands (`tx`), texture levels or
+  sub-rectangles written to RasterIX memory (`up`, including re-uploads
+  after eviction), kilobytes written to those pages (`ub`), uploads that had
+  to drain RasterIX because the texture was still queued for drawing
+  (`pin`), textures evicted from the RasterIX pool (`ev`), and the
+  per-reason CPU fallback histogram (`fbk=reason:draws/triangles,...`).
+- Stage columns are milliseconds per frame. Without `MW_PRESENT` frames in
+  the window they are per ring packet, and window totals when no packet
+  arrived either. Each region charges only its own time: `parse` (validate,
+  command walk, decode, state), `geom` (vertex convert, clip, RasterIX
+  setup; split into `g_conv` convert and transform, `g_clip` clip, project
+  and screen setup, `g_setup` RasterIX triangle setup, `g_rec` descriptor
+  record and buffer copy), `cpu` (software-rasterized draws), `emit`
+  (command buffer build), `fifo` (buffer clean and FIFO push), `stall` (TDFV
+  vacancy waits), `fence` (RasterIX fence and idle waits), `tgt`
   (RGB565/Z16 to RGBA8/Z24 target conversions), `tex` (texture uploads),
-  `pres` (BLIT/CAPTURE op), `op` (other ops), `idle` (worker outside
-  MiniGL work: waiting for the host).
-- `max` is the longest single packet; `log` is how long the previous
-  summary line held the worker on the UART (it is excluded from every
-  stage).
+  `pres` (synchronous BLIT/CAPTURE op), `sdr` (waiting for a queued RasterIX
+  frame), `scpy` (colour target copy or conversion into a P96 bitmap),
+  `sfli` (waiting for or publishing a P96 flip), `op` (other ops), `front`
+  (inside an ARM app's GL call, outside the other stages) and `idle`
+  (worker outside MiniGL work).
+- `max` is the longest single packet.
+- The `feed` group counts RasterIX feed chunks by source (`svc` service,
+  `deadline` scheduler, `park` parked app call, `swap`), feeds that found the
+  FIFO empty (`empty`) or full (`full`), retries, `TSE` and `TPOE` errors,
+  completed DMA transfers (`dma`), the highest queued count (`qhi`),
+  deadline wake-ups (`dwake`), feed steps with their device reads and cache
+  invalidates per frame (`steps`, `step-rd`, `step-inv`), and waits for ring
+  space, drain, target and texture with their milliseconds per frame.
+  `busy` is the renderer's share of busy time from `DBG_BUSY_CYCLES`, or
+  `n/a`.
+- The `hw` group, per frame: RasterIX state blocks (`st`), texture page-list
+  words in them (`pgw`), and AXI read and write bursts (`ar`, `aw`). From
+  samples taken when the next FIFO packet was ready: the share of samples
+  with the renderer busy (`sbusy`) or stalled (`stall`), the average
+  outstanding reads (`rd`), the average free FIFO words (`vac`), and the
+  sample count (`n`).
 
----
+Each summary is followed by an `[MGLO]` line with commands and bytes per
+frame for each opcode, and draws, vertices and bytes per frame for each
+vertex layout. When the indexed geometry cache was used in the window, an
+`[MGLC]` line follows (see section 5.2).
 
-## 9. Transport Versioning and Compatibility
+## 9. Transport versioning and compatibility
 
-### 9.1 Version Separation
-- **`wire_version` (Protocol Level)**:
-  - Governed by the MiniGL Wire Protocol (currently 9).
-  - Determines packet format, opcodes, packed vertex encodings, state key IDs.
+### 9.1 Version separation
+
+- `wire_version` (protocol level):
+  - Set by the MiniGL wire protocol (currently 9).
+  - Determines packet format, opcodes, packed vertex encodings and state key
+    IDs.
   - Checked by `BRIDGE_QUERY`.
-- **`transport_version` (Hardware Level)**:
-  - Governs control block layout, ring geometry, register offsets, and memory aperture.
-  - Published in `ZZ9KMiniGLControlBlock.transport_version` (Version 1).
-  - Allows firmware transport revisions without modifying the wire protocol.
+- `transport_version` (hardware level):
+  - Covers control block layout, ring geometry, register offsets and memory
+    aperture.
+  - Published in `ZZ9KMiniGLControlBlock.transport_version` (version 1).
+  - Lets the firmware revise the transport without changing the wire
+    protocol.
 
-### 9.2 Append-Only Extension Rules
-1. All new fields in `ZZ9KMiniGLControlBlock` and `ZZ9KMiniGLStatus` are appended to the reserved padding regions. Existing field offsets never shift.
-2. New features (e.g. DMA-assisted submission, PL rasterizer features) are advertised as bit flags in `capabilities`.
-3. If an unrecognized capability bit is seen by either side, it is safely ignored.
+### 9.2 Append-only extension rules
 
----
-
+1. New fields in `ZZ9KMiniGLControlBlock` and `ZZ9KMiniGLStatus` go into the
+   reserved padding. Existing field offsets never move.
+2. New features (for example DMA-assisted submission or PL rasterizer
+   features) are advertised as bit flags in `capabilities`.
+3. Either side ignores a capability bit it does not recognize.

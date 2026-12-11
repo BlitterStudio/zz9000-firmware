@@ -26,9 +26,9 @@ stage, so the limiter is not a substitute for calibrated per-leg ceilings.
 | Limiter boot threshold | 0.47 FS, Q23 `3942646` | `LIMITER_BOOT_THRESHOLD_Q23` |
 
 The ceiling pair is a conservative first-run setting from one measured R1
-card. It is not a clean-output guarantee for every board revision. Firmware
-accepts saved ceiling values from 1 through 4095; the mixer legs remain
-8-bit values.
+card. It does not guarantee clean output on every board revision. Firmware
+accepts saved ceiling values from 1 through 4095; the mixer legs stay 8-bit
+values.
 
 ## How the boundary is enforced
 
@@ -80,11 +80,6 @@ mixer pair, boundary, per-leg ceilings, and whether the current trim was
 bounded. The boundary in that report is calculated by
 `audio_scene_enforced_boundary()`.
 
-The SDK ABI comment beside `ZZ9KAudioControlStateResultPayload` still says
-that the boundary is three quarters of the AX ceiling. The firmware instead
-returns $2C_A$. Consumers should use the returned value rather than that
-comment.
-
 `ZZ9K_AUDIO_BALANCE_NEUTRAL` (`0x7f7f`) releases an owner's trim and keeps
 the operator baseline. It reserves an absolute 127/127 trim request.
 
@@ -104,8 +99,9 @@ It is a third mechanism next to the two above and replaces neither:
   boot threshold. The knee bounds one source, so it does not repair
   distortion that another source or a later stage adds.
 - It is not calibrated. The ceilings in this document come from one R1 card
-  and say nothing about the knee. The knee is off by default, and production
-  firmware does not advertise it: a test sends the `CONFIG` record on its own.
+  and say nothing about the knee. The knee is off until a client switches it
+  on with a `CONFIG` record. The firmware advertises it with the `LIMITER`
+  feature bit.
 
 `zz9k-voiceplay LOAD GAIN=65535` drives the engine far past full scale to
 exercise the knee, and `GAIN=65535 CHURN RAMP=256` adds full-volume fade
@@ -134,14 +130,14 @@ python3 util/analyze_audio_saturation.py --auto-tone --channel 1 \
     --reference-channel 2 --levels <ascending-levels> <captures...>
 ```
 
-The analyzer still prints a three-quarter headroom suggestion. That suggestion
-is historical analysis output and is not the firmware boundary rule.
+The analyzer also prints a three-quarter headroom suggestion. The firmware
+does not use that rule; its boundary is the weighted rule above.
 
 ## Recorded R1 result
 
-The fallback pair comes from the corrected `a205` session on one R1 card.
-These measurements establish the fallback only; they do not qualify another
-card or revision.
+The fallback pair comes from the `a205` session on one R1 card. These
+measurements set the fallback only; they do not qualify another card or
+revision.
 
 | Source path | Last clean level | First saturated level | Recorded onset interval | Decisive observation |
 |---|---:|---:|---|---|
@@ -149,12 +145,4 @@ card or revision.
 | Paula, cross-channel reference | 48 | 56 | `(48, 56]` | Returned-output THD rise was within 0.18 percentage points through 48 and 0.564 points at 56; no capture reached rail. |
 
 The unequal intervals require the weighted model. The 48/80 pair gives Paula
-a weight of $80/48$ and the current boundary of 160.
-
-## History
-
-| Period | Finding | Effect on current design |
-|---|---|---|
-| 2026-08, pre-`a205` sweep | The Paula branch bypassed scene controls in the measured topology. | That sweep was superseded; the corrected `a205` result supplies the 48/80 fallback. |
-| 2026-08, early calibration policy | Analysis used a three-quarter headroom suggestion, giving 60 for AX 80. | The current limiter-era implementation uses the weighted sum of both per-leg ceilings, giving 160 for 48/80. |
-| Limiter-era firmware | A boot-time limiter threshold of 0.47 FS was added. | Per-leg clamps remain in place because post-mix limiting cannot correct earlier source-path distortion. |
+a weight of $80/48$ and a boundary of 160.

@@ -1,6 +1,6 @@
 [![CI](https://github.com/BlitterStudio/zz9000-firmware/actions/workflows/build.yml/badge.svg)](https://github.com/BlitterStudio/zz9000-firmware/actions/workflows/build.yml)
 
-# ZZ9000 Firmware
+# ZZ9000 firmware
 
 ZZ9000 Firmware is the FPGA logic and bare-metal ARM software for the MNT
 ZZ9000 Zorro II/III graphics and coprocessor card. It builds the boot image

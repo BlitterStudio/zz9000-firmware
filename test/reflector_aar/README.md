@@ -1,12 +1,13 @@
 # Reflector's AAR render probe
 
-For [#357](https://github.com/BlitterStudio/zz9000-firmware/issues/357)
-(follow-up to #330): one fixed Reflector scene, rendered on the ZZ9000
-through reflectorzz.library's AAR backend and timed. Each picture is
-checked against the host's reference by its sum: a 32-bit FNV-1a over the
-picture's RGBE bytes, compared with the reference's. The reference file is
-read only to describe a difference. The probe also covers the two separate
-checks: a stop during a render and an Amiga reset during a render.
+The probe renders one fixed Reflector scene on the ZZ9000 through
+reflectorzz.library's AAR backend and times it
+([#357](https://github.com/BlitterStudio/zz9000-firmware/issues/357), a
+follow-up to #330). Each picture is checked against the host's reference by
+its sum: a 32-bit FNV-1a over the picture's RGBE bytes, compared with the
+reference's. The probe reads the reference file only to describe a
+difference. It also runs two separate checks: a stop during a render and an
+Amiga reset during a render.
 
 `ReflectorAARProbe/` is the drawer to copy to the Amiga, as it is. Nothing
 needs installing. The probe opens the library from its own drawer.
@@ -36,57 +37,60 @@ The scene is Showcase.rsd at 640 x 512, quality Good: 8,526,986 rays, about
 
 `Test/test_probecore.c` runs the probe's portable parts (`probecore.c`) on
 the host, as they run on the Amiga, and checks the probe's built-in data
-(`probescene.c`) against the files. It covers:
+(`probescene.c`) against the files. It checks:
 
-- **Error codes:** every `RZZERR_` code in the library's header gets its
-  return code (10: this Amiga or card can't run it; 20: a failure) and a
-  name of its own, so a renumbered header fails the test.
-- **Comparison:** pictures that match, a one-pixel mismatch, and
-  differences spread out (first pixel, bounding box, largest RGBE and shown
-  difference).
-- **Numbers and the result row:** odd and even medians, the E-clock
-  conversion, and the drop vs. idle with its sign.
-- **The scene stream:** bad RZZT streams (length, magic, version, pictures,
+- Error codes: every `RZZERR_` code in the library's header gets its return
+  code (10: this Amiga or card can't run it; 20: a failure) and a name of its
+  own, so a renumbered header fails the test.
+- Comparison: pictures that match, a one-pixel mismatch, and differences
+  spread out (first pixel, bounding box, largest RGBE and shown difference).
+- Numbers and the result row: odd and even medians, the E-clock conversion,
+  and the drop vs. idle with its sign.
+- The scene stream: bad RZZT streams (length, magic, version, pictures,
   size) and the real one.
-- **The data:** `probe_rzzt[]` against `Scene/Showcase.rzzt`, word for word.
+- The data: `probe_rzzt[]` against `Scene/Showcase.rzzt`, word for word;
   `Probe_Sum` over `Reference/Showcase.rzzp` against `probe_ref_sum` and a
-  plain FNV-1a. `Digests.txt`'s RGBE sum, PPM sum and core id.
-- **The PPM:** the probe's toning of the reference (what `TO` writes for a
+  plain FNV-1a; and the RGBE sum, PPM sum and core id in `Digests.txt`.
+- The PPM: the probe's toning of the reference (what `TO` writes for a
   right picture) must give `Reference/Showcase.ppm`, byte for byte.
 
 ## Generator
 
-`probescene.c` and `Reference/` are made by Reflector's build:
+Reflector's build makes `probescene.c` and `Reference/`:
 `Generator/probe_scene.sh` runs Reflector's host tools and
-`Generator/probegen.c`. Both are here so it's clear what the data is.
-They build only inside Reflector's own tree, which is a private repository
+`Generator/probegen.c`. Both are here to show what the data is. They build
+only inside Reflector's own tree, which is a private repository
 (github.com/bubbob42/Reflector). `Generator/ReadMe.txt` describes the
 steps, and `Reference/Digests.txt` names the commit.
 
 ## The app
 
-- **Toolchain:** built with clang (`armv7a-none-eabihf`, Cortex-A9, VFP only)
-  and linked with `pielink.py`, the same combination as
-  `tests/data/aar-clang-fixture` in the aar repository. No newlib and no
-  libaar.
-- **Note:** `AAR_NOTE(0, 8, 0, 0)`. The heap starts at 8 MiB and grows on
-  demand. A failed grow comes back as "not enough card memory".
-- **Validation:** the image passes `aar-check` and the reference loader at aar
-  21fecd39 (API 0.6).
-- **Library side:** the library opens aar.library with `OpenLibrary()` and
-  calls it only through the MIT client headers. One owner process per
-  renderer holds the handle.
+The app image is built with clang (`armv7a-none-eabihf`, Cortex-A9, VFP only)
+and linked with `pielink.py`, the same combination as
+`tests/data/aar-clang-fixture` in the aar repository. It uses no newlib and
+no libaar.
+
+Its note is `AAR_NOTE(0, 8, 0, 0)`. The heap starts at 8 MiB and grows on
+demand. A failed grow comes back as "not enough card memory".
+
+The image passes `aar-check` and the reference loader at aar 21fecd39
+(API 0.6).
+
+The library opens aar.library with `OpenLibrary()` and calls it only through
+the MIT client headers. One owner process per renderer holds the handle.
 
 ## Licences
 
-- **The probe's source** (`Source/*.c`, `Source/*.h`, `Source/Makefile`,
-  `Source/Test/`, `Source/Generator/`) is MIT, as are the library headers in
-  `Source/Include/`.
-- **`Libs/reflectorzz.library`** is a binary build of Reflector's renderer
-  (Reflector is MIT). Its source is not part of this change. `Digests.txt`
-  ties it to its Reflector commit.
-- **Relation to the firmware:** both programs use the card only through
-  aar.library's public interface, as LICENSING.md describes.
+The probe's source (`Source/*.c`, `Source/*.h`, `Source/Makefile`,
+`Source/Test/`, `Source/Generator/`) is MIT, as are the library headers in
+`Source/Include/`.
+
+`Libs/reflectorzz.library` is a binary build of Reflector's renderer
+(Reflector is MIT). Its source is not in this repository. `Digests.txt` ties
+it to its Reflector commit.
+
+Both programs use the card only through aar.library's public interface, as
+[LICENSING.md](../../LICENSING.md) describes.
 
 Built from Reflector 0.15 (reflectorzz.library 1.1, unchanged) with
 ReflectorAARProbe 1.4.

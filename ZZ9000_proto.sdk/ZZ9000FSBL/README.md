@@ -69,9 +69,11 @@ known-good `BOOT.bin`, then use a second card for the rebuilt image. Test boot,
 video modes at multiple depths, network, and audio before committing a new
 `FSBL_exec.elf`.
 
-## Historical validation
+## AFI0 bus width
 
-| Date | Result |
-|---|---|
-| 2026-07-07 | An Arm GNU Toolchain 13.2.rel1 rebuild contained 639 PS operations, compared with 645 in the May 2026 image. The six removed operations were AFI0 `32BIT_EN` mask writes at `0xF8008000` and `0xF8008014` for three silicon revisions. |
-| Current firmware safeguard | `video_hp0_bus_width_init()` clears those AFI0 bits before VDMA traffic, protecting scanout when an older FSBL is used. |
+`S_AXI_HP0` carries the 64-bit video scanout DMA. Some older FSBL images set
+the AFI0 `32BIT_EN` bit (mask writes at `0xF8008000` and `0xF8008014`), which
+corrupts half of every 64-bit VDMA beat. The committed `FSBL_exec.elf` does
+not set it. The firmware also clears that bit in both AFI0 registers in
+`video_hp_bus_width_init()` before any VDMA traffic, so scanout works with an
+older FSBL too.

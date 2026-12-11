@@ -4,9 +4,8 @@
 bitmap, converting each pixel through a palette. `OP_P2D_MASK` does the
 same with one more plane, the mask: a destination pixel is written only
 where its mask bit is 1. That is what `BltMaskBitMapRastPort` needs for
-icons and other shaped images, so a driver can send the whole image in one
-call instead of cutting it into rows that P2D can draw and rows the CPU
-draws.
+icons and other shaped images, so a driver can send the image in one call
+instead of cutting it into rows that P2D can draw and rows the CPU draws.
 
 Both ops go through the GFXData mailbox and `REG_ZZ_BLITTER_DMA_OP`, like
 the other DMA RTG ops. The write of the opcode completes once the firmware
@@ -60,8 +59,8 @@ memory are offsets from MemoryBase (board base + 0x10000).
 2. The source planes, one after the other, each `y[2]` rows of `pitch[1]`
    bytes.
 3. `OP_P2D_MASK` only: the mask plane, laid out like a source plane and
-   placed after the source planes. With more than 8 planes in `user[1]` it
-   still follows the eighth.
+   placed after the source planes. If `user[1]` is larger than 8, the mask
+   still follows the eighth plane.
 
 The mask uses the same bit positions as the source planes, including the
 `x[0]` offset. It applies to every minterm, `INVERT` included: where the

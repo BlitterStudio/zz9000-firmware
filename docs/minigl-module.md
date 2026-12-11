@@ -161,7 +161,8 @@ any user plane enabled, packed draws use the geometry path that keeps
 eye coordinates for clipping.
 In smooth polygon point mode a new boundary vertex uses its interpolated
 color. Flat shading still uses the original provoking vertex.
-This does not add clip planes to the 68k wire protocol.
+The 68k wire protocol has its own user clip planes (`MW_CLIP_PLANE`); see
+[Wire features drawn on the CPU](#wire-features-drawn-on-the-cpu).
 
 The binding draws into and reads the swap target. In copy mode it rotates
 three colour targets and presents the back one; the front target is the frame
@@ -207,17 +208,18 @@ samples material state at `End` for the `Begin`/`End` block.
 
 RasterIX applies the colour mask to whole bytes of its RGB565 pixels, and
 red, green and blue share those bytes. A draw or clear whose colour mask
-keeps some of red, green and blue but not all of them runs on the CPU; with
-green masked RasterIX also left red unwritten. A draw with all three on or
-all three off, and a colour clear with all three on, run on RasterIX
-whatever the mask says for alpha, which RGB565 does not store.
+keeps some of red, green and blue but not all of them runs on the CPU,
+because with green masked RasterIX would leave red unwritten too. A draw
+with all three on or all three off, and a colour clear with all three on,
+run on RasterIX whatever the mask says for alpha, which RGB565 does not
+store.
 
 ### RasterIX flat shading and REPLACE alpha
 
 A draw runs on RasterIX only where it gives the colours the CPU rasterizer
-gives; otherwise it goes to the CPU. Two rules cover cases that earlier
-images drew differently. Neither needs a capability bit or a new register
-encoding, so every image follows them.
+gives; otherwise it goes to the CPU. The two rules below, for flat shading
+and for `REPLACE` alpha, need no capability bit or new register encoding, so
+every image follows them.
 
 Under `GL_FLAT` every triangle takes the colour of one provoking vertex on
 all three vertices, so the colour planes of its descriptor have zero gradient.
@@ -392,9 +394,9 @@ source alpha, and intensity with alpha equal to luminance. The unpacker
 replicates luminance into RGB, so those three classes are exact at 8 bits,
 including a linear sample and a scaled combine operand. Alpha-only textures
 stay on the CPU: a combine stage can still need RGB from the previous colour,
-which an alpha texel does not hold. An image without the bit keeps the old
-choice, RGB565 when the definition is opaque and RGBA4444 otherwise, and the
-same draws fall back when that storage drops a bit the combine reads. An
+which an alpha texel does not hold. An image without the bit stores these
+classes as RGB565 when the definition is opaque and as RGBA4444 otherwise,
+and the same draws fall back when that storage drops a bit the combine reads. An
 intensity texture reads alpha equal to its intensity whatever format its data
 came in, so it is opaque only when every texel is 255.
 
@@ -478,7 +480,7 @@ Mirrored repeat and clamp to border run on RasterIX when the image reports
 the WRAP bit of the read-only TEXTURE register at CSR offset `0x58`. The
 driver reads that register once when it initialises, next to the stencil
 capability. An image without the register reads zero there, and the firmware
-then keeps both wraps on the CPU as before. A texture whose only extended
+then keeps both wraps on the CPU. A texture whose only extended
 sampler state is one of these wraps on S or T draws on RasterIX through the
 same paths as any other 2D texture: unit 0 alone, the second pass of the
 two-pass lightmap path, and `GL_COMBINE` on unit 0. A unit 0 cube map is
@@ -541,10 +543,10 @@ A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
 image without it has the render-config registers 0 to 18 only. The firmware
 never writes register 19 there, and a texture with any of these set, or a
-unit with a nonzero bias, draws on the CPU as before. With the capability,
+unit with a nonzero bias, draws on the CPU. With the capability,
 every TMU0 texture state the firmware sends is followed by a write of
 register 19. The write is zero (enable clear) for a texture with default
-sampler state, so the TMU picks levels as it always did. Otherwise it sets
+sampler state, so the clamps and bias do not apply. Otherwise it sets
 the level clamps and the bias. The register keeps its value between draws,
 which is why each texture state rewrites it, the clear and untextured
 states included. It goes through the same paths as the wraps: unit 0 alone,
@@ -641,13 +643,13 @@ that has partly reached the hardware cannot be taken back. The firmware
 therefore assembles a cube draw once without recording anything before it
 records it. That pass makes the same checks as the real one: finite
 directions, a direction that no face can project, and the polygon limits of
-the cut. A draw that fails one goes to the CPU as a whole, with the reason
+the cut. A draw that fails one goes to the CPU, with the reason
 `draw rejected`, before any op is recorded. Every condition that decides
 whether a 2D texture draws exactly (sampler support, border, filter and level
 range, and with `GL_COMBINE` the rules for stored precision and alpha) is
 checked for all six faces with the bound state, so a face that cannot be
 drawn exactly, for example one whose alpha an update lost in RGB565 storage,
-sends the whole draw to the CPU. If the backend
+sends the draw to the CPU. If the backend
 still refuses a draw it has begun, the abort removes every op the draw
 recorded and releases their texture pins.
 
@@ -676,18 +678,18 @@ magnification are card draws then. The TMU has one filter bit for every level
 and for magnification, so a combination whose magnification filter differs
 from its level filter stays on the CPU, and that includes the GL default of
 `GL_NEAREST_MIPMAP_LINEAR` with `GL_LINEAR`. Without the bit every
-`*_MIPMAP_LINEAR` filter stays on the CPU, as before.
+`*_MIPMAP_LINEAR` filter stays on the CPU.
 
 A trilinear texture always writes register 19 with the enable bit and bit 30
 set, for the levels from its base level to the last level of its chain, so
 its chain must be complete. The TMU takes the log2 of the biased texel step
-(the same step as above). The whole part is the level and the fraction, in
+(the same step as above). The integer part is the level and the fraction, in
 1/256, is the weight of the next level. It samples both levels with the level
 filter and mixes them per channel as the CPU renderer does, rounded half up.
 A level below the minimum level takes the minimum level, and a level at or
 above the maximum level takes the maximum level, in both cases with one
 sample, which is what the CPU renderer's clamped LOD gives. The register
-holds whole levels, so a min or max LOD that is not a whole number sends a
+holds integer levels, so a min or max LOD that is not an integer sends a
 trilinear draw to the CPU, where the other filters round it. The default
 limits of -1000 and 1000, and a min LOD above the max LOD, are fine. A bias is
 sent as for the other filters, so the weight follows it within the 8-bit
@@ -706,17 +708,17 @@ span took about 2.5 times the cycles of the same quads with `*_MIPMAP_NEAREST`
 and the two levels compete for the texture cache. `GL_COMBINE` keeps its rule
 above.
 
-On a card (A4000 with a 68060, ZZ9000 C28 build of this branch, the CPU
-reference being the same module with `MINIGL_BACKEND=cpu`), a probe with a
-64x64 chain of one solid colour per level, drawn as 16 quads at fractional
-levels (8 `GL_LINEAR_MIPMAP_LINEAR` with `GL_LINEAR`, 8
-`GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST`), matched the CPU frame within one
-RGB565 step in all 256 sample points (160 exact, 96 one step) with no fallback
-line. The luminance-alpha probe stayed within one step of the CPU in all 256
-samples, the combine probe passed 9 of 9, the mip-edge probe found no pixel at
-another level, the conformance suite passed 19 of 19, and GLQuake, which uses
-`GL_LINEAR_MIPMAP_NEAREST` and so draws no trilinear fragment, ran at 29.9,
-29.8 and 30.1 fps against 29.1 to 30.5 fps on master the same day.
+On a card (A4000 with a 68060, ZZ9000 C28 build, the CPU reference being the
+same module with `MINIGL_BACKEND=cpu`), a probe with a 64x64 chain of one
+solid colour per level, drawn as 16 quads at fractional levels (8
+`GL_LINEAR_MIPMAP_LINEAR` with `GL_LINEAR`, 8 `GL_NEAREST_MIPMAP_LINEAR` with
+`GL_NEAREST`), matched the CPU frame within one RGB565 step in all 256 sample
+points (160 exact, 96 one step) with no fallback line. The luminance-alpha
+probe stayed within one step of the CPU in all 256 samples, the combine probe
+passed 9 of 9, the mip-edge probe found no pixel at another level, and the
+conformance suite passed 19 of 19. GLQuake uses `GL_LINEAR_MIPMAP_NEAREST` and
+so draws no trilinear fragment; it ran at 29.9, 29.8 and 30.1 fps, against
+29.1 to 30.5 fps for the module without trilinear filtering on the same day.
 
 A draw that sets the register needs level 0, which gives the stored texture
 its size, and every level from the base level to the last level of the
@@ -833,8 +835,10 @@ neither RasterIX nor stencil. To use stencil, install the matching
 
 The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
 `AAR_E_NOMEM` if it cannot allocate the attachment,
-and `AAR_E_INVAL` for dimensions outside 1 to 1024 pixels wide by 1 to 768
-pixels high. The AAR bind wrapper returns NULL on failure. Bindings without
+and `AAR_E_INVAL` for a display that is 0 or more than 2047 pixels wide or
+high, or has more than 1048575 pixels (the same
+[limit as a wire context](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create)).
+The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
 function slots NULL. The 68k wire-v9 stencil is a separate CPU buffer,
 described under [Wire features drawn on the CPU](#wire-features-drawn-on-the-cpu).

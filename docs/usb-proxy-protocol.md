@@ -78,7 +78,7 @@ strictly newer request ID and the returned epoch. Firmware resets its remembered
 request ID whenever it advances the epoch. A port reset, a detected detach, a
 recovery reset, or a rejected late completion advances that epoch.
 
-`ZZUSB_CAP_BASE` currently includes these capability bits:
+`ZZUSB_CAP_BASE` contains these capability bits:
 
 | Bit | Identifier |
 |---:|---|
@@ -96,7 +96,7 @@ recovery reset, or a rejected late completion advances that epoch.
 
 ## Commands, statuses, and validation
 
-Legacy command IDs remain in the range `0x01–0x0c`. Version 2 additions occupy
+Legacy command IDs use the range `0x01–0x0c`. Version 2 additions use
 `0x0d–0x16`.
 
 | Command | Value | Firmware action |
@@ -232,7 +232,8 @@ Readers copy the page only when the generation is even and unchanged before and
 after the copy. Firmware writes an odd generation, flushes the page body, then
 writes and flushes the final even generation.
 
-Boot-time proxy initialization records one event of type `13` without
-changing the page layout: `detail` contains the root `PORTSC` as read once the
-controller runs, and status is `0`. Types `14` and `15` are no longer
-recorded; earlier firmware used them for a boot VBUS cycle.
+Boot-time proxy initialization records one event of type `13`
+(`ZZUSB_DIAG_EVENT_BOOT_PORTSC`) without changing the page layout: `detail`
+holds the root `PORTSC` as read once the controller runs, and status is `0`.
+Current firmware records no event of type `14` or `15`; older firmware used
+them for a boot VBUS cycle.

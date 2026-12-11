@@ -4,8 +4,8 @@ These seven FPGA bitstreams select the card's hardware and autoconfig variant.
 Both Zorro III variants build with RasterIX and four-bit stencil and pair
 their bitstreams with the RasterIX-enabled firmware ELF. The other five
 variants have neither RasterIX nor stencil and use the standard `ZZ9000OS.elf`.
-`ZZ9000.CFG` controls runtime choices such as video capture settings, scanlines, INT2, MAC
-address, HDF selection, and Zorro III Fast RAM.
+`ZZ9000.CFG` controls runtime choices such as video capture settings,
+scanlines, INT2, MAC address, HDF selection, and Zorro III Fast RAM.
 
 ## Variants
 
@@ -19,9 +19,9 @@ address, HDF selection, and Zorro III Fast RAM.
 | `a500-2mb` | `bootimage_work/variants/zz9000_ps_wrapper-a500-2mb.bit` | A500 2 MB, ZZ9500CX Denise adapter |
 | `a500plus` | `bootimage_work/variants/zz9000_ps_wrapper-a500plus.bit` | A500+ or Super Denise, ZZ9500CX Denise adapter |
 
-`variant-matrix.sh` is the canonical release matrix consumed by the shell
-variant builder, release packager, and PowerShell timing sweep. Update it
-before adding, removing, or changing a release variant.
+`variant-matrix.sh` is the canonical release matrix. The shell variant
+builder, the release packager and the PowerShell timing sweep read it.
+Update it before adding, removing, or changing a release variant.
 
 ## Build
 
@@ -48,9 +48,10 @@ CI packages the bitstreams present in the tree in two ELF-set passes. Tagged
 releases pass `--require-all`, which requires every image in the table to have
 a matching passing SHA-256 entry in `timing-qualification.json`. The timing
 sweep updates that record with its selected result; copy the selected bitstream
-into the listed release path and commit both changes together. The
-`zorro3-aga` image is also checked against `a4000-c28-builds.json`; update its
-routed bitstream and record together after a C28 rebuild.
+into the listed release path and commit both changes together. CI also checks
+the `zorro3-aga` image in the release ZIPs against `a4000-c28-builds.json`
+(`test/release/verify_a4000_c28_assets.py`); update its routed bitstream and
+that record together after a C28 rebuild.
 
-The retired no-USB-autoboot images, `zorro3-nofast` images, and the `ns-pal`
-firmware flavor are outside the release matrix.
+The no-USB-autoboot images, the `zorro3-nofast` images, and the `ns-pal`
+firmware flavor are not part of the release matrix.

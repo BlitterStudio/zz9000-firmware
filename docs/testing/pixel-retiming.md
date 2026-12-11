@@ -2,8 +2,8 @@
 
 The paths below recur in the 20-worst setup/hold reports from the master,
 ExtraTimingOpt, Default, Explore, and zorro3-default placements. Slack is the
-reported positive pre-change margin, not a budget. The report names in the
-first column identify the measurement source.
+reported positive margin before the change, not a budget. The report names in
+the first column identify the measurement source.
 
 | Path and pre-change slack | Change | Latency and alignment contract | Simulation proof |
 | --- | --- | --- | --- |
@@ -41,10 +41,10 @@ so the established quiet window is unchanged. Geometry data is captured
 unconditionally only while source sync is disengaged or re-arming; the
 registered re-arm predicate removes the wide live/adopted comparison from
 lock-state enables. Fractional scaling snapshots its next state after
-`counter_x == 0` and commits it on the same `fractional_line_update_x` edge
-as before. The overlay start candidate is captured from VSYNC through the
-frame wrap, and the viewport-end register is the same sum that previously
-fed the active-pixel comparison directly.
+`counter_x == 0` and commits it on the same `fractional_line_update_x` edge.
+The overlay start candidate is captured from VSYNC through the frame wrap.
+The viewport-end register holds the same sum that the active-pixel
+comparison used directly before the change.
 
 `video_overlay_filter` has one additional interpolation stage between the
 horizontal sum and vertical interpolation. The formatter changes
@@ -55,47 +55,48 @@ their relative timing.
 
 ## Formatter OOC timing
 
-Fresh, isolated formatter OOC synthesis at `fe6d813b` completed on
-2026-10-19 19:55:32 +0200 with formatter-pixel WNS/TNS/WHS
-`-0.793/-6.342/+0.164 ns` (8 setup endpoints, 5520 timed pixel endpoints).
-The fresh head run completed on 2026-10-19 19:57:46 +0200 with
-`-0.793/-6.342/+0.164 ns` (8 setup endpoints, 5608 timed pixel endpoints).
-Thus this OOC constraint has not improved its aggregate WNS/WHS; its evidence
-is the recurring placed-design path table above, not a claimed OOC aggregate
-improvement. `report_formatter_ooc_timing.tcl` now writes beside the OOC run
-and `verify_formatter_ooc_timing.tcl` reads that exact run directory, so the
-fresh head report passes the generated-Tcl and 6.667/10.000 ns clock checks.
+Isolated formatter OOC synthesis at `fe6d813b` (2026-10-19 19:55:32 +0200)
+gave formatter-pixel WNS/TNS/WHS of `-0.793/-6.342/+0.164 ns` (8 setup
+endpoints, 5520 timed pixel endpoints). The run at the head of that work
+(2026-10-19 19:57:46 +0200) gave the same `-0.793/-6.342/+0.164 ns` (8 setup
+endpoints, 5608 timed pixel endpoints). The OOC constraint therefore did not
+improve the aggregate WNS/WHS; the evidence for the retiming is the table of
+recurring placed-design paths above. `report_formatter_ooc_timing.tcl`
+writes its report beside the OOC run, and `verify_formatter_ooc_timing.tcl`
+reads that run directory, so the head report passes the generated-Tcl and
+6.667/10.000 ns clock checks.
 
 ## I2S LRCLK timing
 
-The first retiming attempt passed LRCLK through
-`audio_clock.sampled_lrclk`.  The ADAU1701 changes LRCLK 5–40 ns after BCLK
+A first retiming attempt passed LRCLK through the IOB register
+`audio_clock.sampled_lrclk`. The ADAU1701 changes LRCLK 5–40 ns after BCLK
 falls (`tSODM`, [Table 7, Serial Input/Output Ports](https://www.analog.com/media/en/technical-documentation/data-sheets/ADAU1701.pdf)),
-so that IOB register changed at the following BCLK rising edge and shifted the
-TDM frame by one serial bit.  Hardware validation rejected it: MHI playback
+so that register changed at the following BCLK rising edge and shifted the
+TDM frame by one serial bit. Hardware validation rejected it: MHI playback
 was loudly distorted.
 
 `audio_clock` regenerates transmitter LRCLK. Kept LUTs and a fabric
 falling-edge sampler keep the zero-minimum `tSODM` edge arriving after F0
 even with pad-to-pad skew; the sample at F1 therefore has about half a BCLK
-of setup margin and identifies the prior boundary. A free-running 256-bit
-phase counter predicts subsequent edges, and the transmitter receives only
-the falling-edge registered output, itself buffered past a coincident
-`clkgen[2]` rising edge by kept output LUTs so the transmitter resolves the
-previous value exactly as it does with the codec's `tSODM`-delayed LRCLK.
+of setup margin and identifies the prior boundary. A free-running phase
+counter over the 256-BCLK frame predicts subsequent edges. The transmitter
+receives only the falling-edge registered output. Kept output LUTs buffer
+that output past a coincident `clkgen[2]` rising edge, so the transmitter
+resolves the previous value exactly as it does with the codec's
+`tSODM`-delayed LRCLK.
 Only a low transition preceded by a nominal half-frame of continuous LRCLK
 high (96..160 BCLK) steers the lock; wrong-format transitions, glitches and
 the first edge after a long idle are ignored, and a candidate timeout of 512
 BCLK drops the lock when the codec stops framing. Three consistent qualified
 frames acquire the lock; three consecutive phase mismatches or the timeout
 release it. Before lock, the output is held high so playback cannot begin
-with a malformed frame. The capture bridge continues to use its independent
-rising-edge LRCLK/SDATA samples.
+with a malformed frame. The capture bridge keeps its own rising-edge
+LRCLK/SDATA samples.
 
-The registered-LRCLK trial's reported `+1.118 ns`, `+35 ns`, and `+29 ns`
-margins were from disconnected pins and are not timing evidence. The
-regenerator's connected transmitter path has roughly `+1.1 ns` setup
-margin in the qualified implementation.
+The registered-LRCLK trial also left the `I2SO_LRCLK` pad disconnected, so its
+reported `+1.118 ns`, `+35 ns`, and `+29 ns` margins came from disconnected
+pins and are not timing evidence. The regenerator's connected transmitter
+path has about `+1.1 ns` setup margin in the qualified implementation.
 
 `audio_clock_i2s_tx_tb.sv` drives the production Xilinx transmitter and a
 direct-wiring reference through the firmware's boot sequence: absent

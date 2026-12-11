@@ -12,9 +12,9 @@ Run every command in this guide from the repository root.
 Install the official Arm GNU Toolchain with newlib (15.3.rel2, the version CI
 uses; [Arm's GitLab releases](https://gitlab.arm.com/tooling/gnu-toolchains-for-arm/-/releases))
 so that `arm-none-eabi-gcc` and `arm-none-eabi-objcopy` are on `PATH`. Install a host
-C compiler as `cc`, plus `cmake`, `make`, `wget`, and `7z`, `7za`, or `7zr`.
-The firmware build fetches and builds its pinned codec dependencies when they
-are absent.
+C compiler as `cc` (or set `CC_FOR_BUILD`), plus `git`, `cmake`, `make`,
+`wget`, and `7z`, `7za`, or `7zr`. The firmware build fetches and builds its
+pinned codec dependencies when they are absent.
 
 Firmware and module sources build with `-Werror`, and the build has no
 warnings with 15.3.rel2. Another compiler version may report new ones; fix
@@ -36,14 +36,14 @@ The commands create these files:
 
 | File | Purpose |
 |---|---|
-| `ZZ9000_proto.sdk/ZZ9000OS/build/ZZ9000OS.elf` | Firmware for the selected build |
+| `ZZ9000_proto.sdk/ZZ9000OS/build/ZZ9000OS.elf` | Firmware for the selected build (standard, or RasterIX with `--rasterix`) |
 | `ZZ9000_proto.sdk/ZZ9000OS/build/ZZ9000OS-legacy-bitstream.elf` | Firmware for legacy bitstreams |
-| `bootimage_work/BOOT.bin` | Current unsuffixed `zorro3` release image to copy to the ZZ9000 SD card |
+| `bootimage_work/BOOT.bin` | Image for the `zorro3` bitstream to copy to the ZZ9000 SD card |
 | `bootimage_work/bootrom.bin` | Generated 8 KiB autoboot ROM data partition |
 
 `build_firmware.sh` runs the dependency builders for libjpeg-turbo, libpng
 (and zlib), the LZMA SDK, libwebp, libmpeg2/liba52, libFLAC, Tremor/libogg,
-libvpx, and libopus before invoking `make -C ZZ9000_proto.sdk/ZZ9000OS`.
+libvpx, and libopus before it runs `make -C ZZ9000_proto.sdk/ZZ9000OS`.
 Their sources and outputs are cached below
 `ZZ9000_proto.sdk/ZZ9000OS/build/deps/`.
 
@@ -57,7 +57,7 @@ The ARM app SDK that the firmware and `test/zzapp` build against lives in
 [BlitterStudio/aar](https://github.com/BlitterStudio/aar), the Amiga ARM
 Runtime. `sdk/AAR_REF` pins the commit. `build_firmware.sh` runs
 `sh sdk/scripts/fetch-aar.sh`, which clones the repository into `sdk/aar/`
-(gitignored) or moves an existing checkout to that commit, and it refuses to
+(gitignored) or moves an existing checkout to that commit. It refuses to
 touch a checkout with local changes. Run the script yourself before
 `make -C test/zzapp test` or any direct
 `make -C ZZ9000_proto.sdk/ZZ9000OS`. `AAR_REPO` overrides the repository URL
@@ -113,7 +113,8 @@ for the guarded reboot protocol used by Amiga tools.
 
 Use the Docker wrappers when the Arm toolchain is unavailable locally. Both
 use `debian:bookworm-slim` by default, cache the Arm GNU Toolchain and bootgen
-in the `zz9000-arm-toolchain` and `zz9000-bootgen` Docker volumes, and write
+in the `zz9000-arm-toolchain` and `zz9000-bootgen` Docker volumes, build the
+standard firmware (without `--rasterix`), and write
 `bootimage_work/BOOT-sdk-docker.bin` by default.
 
 From a POSIX shell:
@@ -145,7 +146,8 @@ Use Vivado 2018.3. On Linux, the default installation is
 installation. On Windows, pass `-VivadoBat` or set `VIVADO_BAT` or
 `VIVADO_DIR` if Vivado is not at one of the script's default locations.
 
-For a local E7M build with RasterIX and stencil, pass both switches. On Linux:
+For a local E7M build with RasterIX and stencil, pass both switches. A
+RasterIX build requires an explicit output path. On Linux:
 
 ```bash
 ./build_bitstream.sh --rasterix --rasterix-stencil --output /tmp/zz9000-e7m-stencil.bit
@@ -166,17 +168,25 @@ separate output path for diagnostics. CI packages committed bitstreams and
 does not run Vivado. Use the [timing sweep](#sweep-placement-directives-for-a-timing-qualified-variant)
 to qualify a release bitstream before committing it.
 
-The fixed-point RasterIX walker changes routing. If the default route misses
-the release floor, set `ZZ9000_ROUTE_DIRECTIVE` to a Vivado routing directive.
-An incremental route can also use `ZZ9000_INCREMENTAL_CHECKPOINT`, the absolute
-path to a routed `.dcp` from the same hardware variant. The qualified C28
-walker build used default placement, `Explore` routing and an incremental
-reference. Neither override bypasses placement, CDC or timing checks. This
-does not replace the committed release bitstreams.
+Implementation uses Vivado's `Default` placement directive. Three
+environment variables change the implementation run:
 
-Run the walker stream check with `sh test/rasterix_walk/run.sh --quick`.
-Set `XRES_MODE=1` for the focused framebuffer-width test. Both compare
-emitted pixels and interpolated attributes with the unmodified walker.
+| Variable | Effect |
+|---|---|
+| `ZZ9000_PLACE_DIRECTIVE` | Placement directive; the timing sweep sets it for each attempt. |
+| `ZZ9000_ROUTE_DIRECTIVE` | Vivado routing directive, for example when the default route misses the release floor. |
+| `ZZ9000_INCREMENTAL_CHECKPOINT` | Absolute path to a routed `.dcp` from the same hardware variant, for an incremental implementation. |
+
+None of them bypasses the placement, CDC or timing checks.
+
+`build_bitstream.ps1 -AllowMarginalTiming` lowers the release slack floors to
+zero for a diagnostic bitstream; every path must still close. It requires
+`-OutputBitstream` outside `bootimage_work/`.
+
+Run the RasterIX walker stream check with
+`sh test/rasterix_walk/run.sh --quick`. Set `XRES_MODE=1` for the focused
+framebuffer-width test. Both compare emitted pixels and interpolated
+attributes with the unmodified walker.
 
 Build a diagnostic bitstream without the Zorro autoboot ROM advertisement:
 
@@ -200,29 +210,30 @@ it must not replace the default E7M bitstream.
 .\build_bitstream.ps1 -CaptureC28
 ```
 
-The synthesis flow runs `verify_formatter_ooc_timing.tcl`,
-`verify_i2s_tx_wiring.tcl`, `verify_vcap_cdc_timing.tcl`, and
-`verify_runtime_pixel_timing.tcl` before `write_bitstream`. A failure stops
-the build. The final bitstream is written under
+The synthesis flow runs these gates, and a failure stops the build:
+`verify_formatter_ooc_timing.tcl` after the formatter's out-of-context
+synthesis, `verify_i2s_tx_wiring.tcl` after synthesis, and
+`verify_vcap_iob_placement.tcl`, `verify_vcap_cdc_timing.tcl` and
+`verify_runtime_pixel_timing.tcl` after implementation, before
+`write_bitstream`. The final bitstream is written under
 `ZZ9000_proto/ZZ9000_proto.runs/impl_1/` before the builder copies it to its
 requested output.
 
-The earlier registered-LRCLK experiment shifted the TDM frame by one serial
-bit and left the `I2SO_LRCLK` pad disconnected. Its reported `+1.118 ns`,
-`+35 ns`, and `+29 ns` margins are therefore invalid. The release uses the
-LRCLK regenerator instead; its qualified connected transmitter path has
-roughly `+1.1 ns` setup margin. The wiring gate requires the LRCLK pad to
-drive `audio_clock_0`, the regenerated LRCLK to drive the transmitter, and
-`audio_clock_0/bclk_out` to drive its serial clock.
+The I2S wiring gate requires the `I2SO_LRCLK` pad to drive `audio_clock_0`,
+the regenerated LRCLK to drive the transmitter, and `audio_clock_0/bclk_out`
+to drive its serial clock. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
+describes the regenerator, its setup margin, and why the margins of the
+registered-LRCLK trial are not timing evidence.
 
 ### Sweep placement directives for a timing-qualified variant
 
 Use the Windows sweep driver to build one variant serially through
 `Default`, `Explore`, `ExtraTimingOpt`, `ExtraNetDelay_high`, and
 `AltSpreadLogic_high`. It starts each clean implementation with
-`NUMBER_OF_PROCESSORS=4`, embeds the current eight-digit `VCAP_DIAG_BUILD_ID`
-(or the supplied `-BuildId`), and stops on the first implementation that
-passes every gate, including the pixel, overall, and I2S timing floors.
+`NUMBER_OF_PROCESSORS=4` and embeds an eight-digit `VCAP_DIAG_BUILD_ID`: the
+short hash of the current commit, or the value of `-BuildId`. It stops on the
+first implementation that passes every gate, including the pixel, overall,
+and I2S timing floors.
 
 ```powershell
 .\build_timing_sweep.ps1 -Variant zorro3-aga
@@ -233,13 +244,14 @@ matrix entries. The Zorro II and A500 variants build without either feature.
 
 The driver writes the selected bitstream, final timing reports, per-attempt
 logs and reports, `SHA256SUMS`, and `sweep-summary.json` below
-`build/timing/<variant>/`; it also refreshes
+`build/timing/<variant>/`. It also refreshes
 `build/timing/timing-sweep-summary.md` and updates the selected variant entry
 in `bootimage_work/variants/timing-qualification.json`. It never copies a
-selected bitstream to `bootimage_work/`. If every directive fails, the best
-attempt is selected by the smallest slack normalised to its applicable floor
-and retained with its post-route physical-optimization checkpoint for
-diagnosis; the command exits nonzero and does not update qualification.
+selected bitstream to `bootimage_work/`. If every directive fails, it keeps
+the attempt with the largest minimum margin, each margin normalised to its
+floor, together with its post-route physical-optimization checkpoint for
+diagnosis. The command then exits nonzero and does not update the
+qualification record.
 
 For a release, copy only timing-qualified selected results into
 `bootimage_work/`, then commit the matching bitstream and qualification record
@@ -267,12 +279,10 @@ Build selected variants:
 The supported variant names are `zorro3`, `zorro3-aga`, `zorro2`,
 `zorro2-2mb`, `a500`, `a500-2mb`, and `a500plus`. The standard `zorro3` build
 writes `bootimage_work/zz9000_ps_wrapper.bit`; the other outputs are under
-`bootimage_work/variants/`.
-The canonical matrix is `bootimage_work/variants/variant-matrix.sh`; both build
-drivers and release packaging consume it. The two Zorro III rows select the
-RasterIX firmware ELF set and build RasterIX with stencil: `zorro3` uses E7M
-capture and `zorro3-aga` uses C28 capture. The Zorro II and A500 rows have
-neither RasterIX nor stencil.
+`bootimage_work/variants/`. The canonical matrix is
+`bootimage_work/variants/variant-matrix.sh`; both build drivers and release
+packaging read it. [bootimage_work/variants/README.md](bootimage_work/variants/README.md)
+lists each variant's hardware, capture clock and firmware ELF set.
 
 From Git Bash on Windows, use the PowerShell builder. Both RasterIX commands
 must include `-RasterIXStencil` and end with `-OutputBitstream`, so the
@@ -316,34 +326,34 @@ the cycle that already stages the position. This adds 24 flip-flops without
 changing latency or pixel output. Builds without stencil keep the original
 formatter.
 
-In the earlier timing qualification, the stencil image used about 97.5% of
-the slices. Without the stage, Explore placement gave the overlay sample-weight
-path +0.054 ns of setup slack, below the +0.100 ns pixel-clock floor. The path
-ran from the position register through the floor compare and edge decode to
+When the stage was added, the stencil image used about 97.5% of the slices.
+Without the stage, Explore placement left the overlay sample-weight path at
++0.054 ns of setup slack, below the +0.100 ns pixel-clock floor. That path
+runs from the position register through the floor compare and edge decode to
 the weight registers' synchronous reset pins. In a stencil-off comparison
-with Default placement, adding the stage yielded +0.077 ns on a different
-path, from the line-wrap compare in `video_source_sync.v` to the reset pins of
-`bound_max_raw`. The original formatter passed that comparison at +0.176 ns.
+with Default placement, the stage gave +0.077 ns on a different path, from
+the line-wrap compare in `video_source_sync.v` to the reset pins of
+`bound_max_raw`, while the original formatter passed at +0.176 ns.
 
 The directed XSim proof of the masked writes and clears, the scissor bounds,
 the neighbouring DDR bytes and the write ordering runs with
 `py -3 test/rix_xsim/run_stencil_mask.py --root . --out <scratch>`; see
-`test/rix_xsim/README.md`.
+[test/rix_xsim/README.md](test/rix_xsim/README.md#stencil-proof).
 
 ## Package release assets
 
 Build the firmware and the required variant bitstreams before packaging a
-release. `build_release_assets.sh` writes ZIP files to `release/` by default.
-Each archive directory is named `zz9000-firmware-<tag>-<variant>` and contains
-`BOOT.bin`, the sample `ZZ9000.CFG`, and `ZZ9K/*.ZZM` optional codec modules.
-Install every file in `ZZ9K/` before `BOOT.bin`; do not overwrite
-`ZZ9000.CFG`.
+release. `build_release_assets.sh` needs `zip` and writes ZIP files to
+`release/` by default (`--output DIR` changes it). Each archive directory is
+named `zz9000-firmware-<tag>-<variant>` and contains `BOOT.bin`, the sample
+`ZZ9000.CFG`, and the `ZZ9K/*.ZZM` optional codec modules. Install every file
+in `ZZ9K/` before `BOOT.bin`; do not overwrite `ZZ9000.CFG`.
 
 ```bash
 ./build_firmware.sh
-./build_release_assets.sh --tag v2.2.0 --require-all --elf-set standard
+./build_release_assets.sh --tag vX.Y.Z --require-all --elf-set standard
 ./build_firmware.sh --rasterix
-./build_release_assets.sh --tag v2.2.0 --require-all --elf-set rasterix
+./build_release_assets.sh --tag vX.Y.Z --require-all --elf-set rasterix
 ```
 
 The two packaging passes produce the seven unsuffixed release archives. The
@@ -351,12 +361,13 @@ matrix selects the required firmware ELF set; `--firmware-flavor SUFFIX` only
 adds a diagnostic archive-name suffix. Only the unsuffixed `zorro3` package
 updates `bootimage_work/BOOT.bin`. `--require-all` verifies every
 release-matrix bitstream against its passing SHA-256 entry in
-`bootimage_work/variants/timing-qualification.json`.
+`bootimage_work/variants/timing-qualification.json`;
+`--check-qualification` runs only that check and exits.
 
 Every release variant uses the same guarded host-reboot code. Both the
 standard and RasterIX builds link it into their current and legacy-bitstream
-ELFs. The shared linker script requires the reboot handler, poll, and
-Fast RAM interlock.
+ELFs. The shared linker script requires the reboot write handler, poll and
+query, and the Fast RAM interlock.
 
 ### Stage the Aminet packages
 
@@ -399,9 +410,7 @@ to verify and submit both pairs.
 
 The committed `bootimage_work/FSBL_exec.elf` is the default FSBL input for
 `build_bootimage.sh`. Rebuild it only after a Vivado build when the PS
-configuration has changed. `ps7_init_gpl.c` and `ps7_init_gpl.h` must match
-the `zz9000_ps_wrapper.sysdef` generated below
-`ZZ9000_proto/ZZ9000_proto.runs/impl_1/`.
+configuration has changed:
 
 ```bash
 util/refresh_ps7_init.sh
@@ -409,15 +418,12 @@ util/refresh_ps7_init.sh
 ```
 
 The FSBL ELF is written to
-`ZZ9000_proto.sdk/ZZ9000FSBL/build/ZZ9000FSBL.elf`. After validating the
-result and preparing recovery media, replace the boot-image input explicitly:
-
-```bash
-./build_fsbl.sh --install
-```
-
-`--install` copies the rebuilt ELF to `bootimage_work/FSBL_exec.elf`. A stale
-FSBL can program PS registers for a different bitstream configuration.
+`ZZ9000_proto.sdk/ZZ9000FSBL/build/ZZ9000FSBL.elf`. `./build_fsbl.sh --install`
+copies it to `bootimage_work/FSBL_exec.elf`. A stale FSBL can program PS
+registers for a different bitstream configuration, and a broken one stops
+the card from booting. Follow
+[ZZ9000_proto.sdk/ZZ9000FSBL/README.md](ZZ9000_proto.sdk/ZZ9000FSBL/README.md)
+to compare, test and install a rebuilt FSBL.
 
 ## Targeted checks
 
@@ -434,7 +440,7 @@ Run the host checks for the area you changed before building the BOOT image.
 | ARM app runtime | `make -C test/zzapp test` (needs the AAR checkout, see above) |
 | MiniGL module and app GL glue | `make -C test/minigl_module test MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (also needs the AAR checkout) |
 | AAR display-list fixture | `make -C test/minigl_module test-display-lists MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (also needs the AAR checkout) |
-| AAR pixel transfer fixture | `make -C test/minigl_module test-pixels MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (needs the AAR headers with the appended pixel slots) |
+| AAR pixel transfer fixture | `make -C test/minigl_module test-pixels MINIGL_LIB_DIR=<amiberry-minigl-library checkout>` (also needs the AAR checkout) |
 
 The WebP CI job and the AmiSSL toolchain image use Ubuntu's Azure mirror
 for 24.04 packages. They keep the standard Ubuntu suites and signing key.
@@ -446,6 +452,7 @@ make -C test/image sanitize
 make -C test/flac sanitize
 make -C test/vorbis sanitize
 ```
+
 For USB proxy ISO protocol changes, also check the matching driver checkout:
 
 ```bash
@@ -491,9 +498,9 @@ bash test/zorro_order/run_verilator.sh
 ```
 
 The video formatter's colour modes, including the RGB 4-4-4-4 scan-out mode,
-also run in Verilator and the workflow runs it. It uses the xsim testbench
-with test-only models of the XPM macros and skips the overlay phases, which
-only the xsim run covers:
+also run in Verilator and the workflow runs them. The run uses the xsim
+testbench with test-only models of the XPM macros and skips the overlay
+phases, which only the xsim run covers:
 
 ```bash
 bash test/video/run_formatter_verilator_sim.sh
@@ -518,7 +525,6 @@ committed bitstreams. It does not run Vivado. Tagged builds require every
 listed variant bitstream; branch and pull-request builds package the variants
 that are present.
 
-
 ## Additional host checks
 
 The workflow also runs these host suites. Run the suites that cover the code
@@ -527,7 +533,6 @@ you changed.
 | Area | Command |
 |---|---|
 | Video codecs | `make -C test/video_codec test` |
-| RTG comparative micro-benchmarks | `make -C test/rtg bench` |
 | Media sessions | `make -C test/media test` |
 | Palette shadow state | `make -C test/palette test` |
 | SDK service catalog and mailbox handlers (discovery, palette query, retired video-session opcodes) | `make -C test/sdk_service test` |
@@ -542,6 +547,9 @@ you changed.
 | Ethernet IRQ re-raise throttle | `make -C test/eth_irq_throttle test` |
 | Amiga reset detection from the Zorro state | `make -C test/zorro_reset test` |
 | SD boot metadata | `make -C test/sd_boot test` |
+
+`make -C test/rtg bench` runs the RTG comparative micro-benchmarks; the
+workflow does not run it. See [test/rtg/README.md](test/rtg/README.md).
 
 Hardware validation remains necessary before treating bus-timing or performance
 changes as proven.
@@ -559,23 +567,23 @@ Once the firmware and all release bitstreams are committed and the matching
 drivers installer has passed CI, push the approved annotated `v*` tag.
 GitHub Actions builds both firmware configurations, packages every required
 variant, and attaches the ZIPs to a GitHub release. Tags with a suffix, such
-as `v2.3.0-rc1`, publish as prereleases with generated notes. Stable tags
+as `vX.Y.Z-rc1`, publish as prereleases with generated notes. Stable tags
 create drafts whose notes hold only a compare link to the previous stable
-release: ZZTop 3.2 and older read the latest release through the GitHub API
+release. ZZTop 3.2 and older read the latest release through the GitHub API
 and stop with "Release information is too large" when that object reaches
 64 KiB, so keep the stable page to the hand-written notes and that link.
 Keep the stable firmware draft unpublished until the qualified matching
 drivers installer is public. See the [paired release procedure](https://github.com/BlitterStudio/zz9000-drivers/blob/master/RELEASING.md).
 
-Firmware release ZIPs include the MPEG-2, WebM and WebP modules. The RasterIX
-firmware and bitstreams still ship for Zorro III. The [MiniGL distribution
-notes](docs/minigl-module.md#build-and-distribution) cover the separate module
-and library.
+Firmware release ZIPs include the MPEG-2, WebM and WebP modules. The two
+Zorro III archives carry the RasterIX firmware and bitstreams. The [MiniGL
+distribution notes](docs/minigl-module.md#build-and-distribution) cover the
+separate module and library.
 
 ```bash
-sh util/check_release_version.sh v2.3.0
-git tag -a v2.3.0 -m "Firmware 2.3.0"
-git push origin v2.3.0
+sh util/check_release_version.sh vX.Y.Z
+git tag -a vX.Y.Z -m "Firmware X.Y.Z"
+git push origin vX.Y.Z
 ```
 
 ZZTop downloads `zz9000-firmware-<tag>-<variant>.zip` from the latest
