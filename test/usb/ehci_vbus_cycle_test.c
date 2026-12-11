@@ -21,6 +21,14 @@ int main(void)
     CHECK(!zzusb_vbus_cycle_needed(ZZUSB_PORTSC_CCS));
     CHECK(!zzusb_vbus_cycle_needed(0x88000207U));
 
+    /* Idle PHY: FS transceiver, FS termination, normal mode, not suspended
+     * (ULPI Function Control 0x45), whenever the port has no connection. */
+    CHECK(ZZUSB_ULPI_FC_IDLE == 0x45U);
+    CHECK(zzusb_phy_idle_needed(0x8c000000U));
+    CHECK(zzusb_phy_idle_needed(0x8c001000U));
+    CHECK(!zzusb_phy_idle_needed(0x80001803U));
+    CHECK(!zzusb_phy_idle_needed(0x88001207U));
+
     puts("EHCI boot VBUS cycle decision satisfied");
     return EXIT_SUCCESS;
 }

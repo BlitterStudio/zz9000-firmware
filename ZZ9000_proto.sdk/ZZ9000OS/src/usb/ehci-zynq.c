@@ -134,21 +134,22 @@ ulpi_write(&ulpi_vp, &ulpi->otg_ctrl,
 	   ULPI_OTG_EXTVBUSIND);
 
 /*
- * Start the ULPI PHY in HS (XCVR_SELECT = 00) mode so high-speed
- * devices (mass storage, hubs) get full 480 Mbit/s throughput.
+ * Start the ULPI PHY in its idle state for an unconnected host port:
+ * full-speed transceiver with its termination (see
+ * ehci_zynq_set_phy_idle below).
  *
- * Earlier revisions hard-coded FS4LS as a workaround for LS devices
- * wedging the reset path: PHY in HS mode wouldn't complete LS
- * chirp negotiation, PR stayed latched, and the HC hung.
+ * Earlier revisions started in HS (XCVR_SELECT = 00, TERMSELECT = 0).
+ * The 45 ohm HS terminations then hold both lines near ground against
+ * the 1.5 k pull-up of a device that is already attached at power-on,
+ * so PORTSC never reports the connect: a hub present at cold boot stayed
+ * invisible until it was replugged (zz9000-firmware#194).
  *
- * The fix is dynamic mode switching (see ehci_zynq_set_phy_mode_ls
- * below), called by usb_proxy's reset handler when it detects a
- * low-speed device by line state. HS is the default resting state;
- * we only dip into FS4LS for LS attach, then switch back.
+ * The reset handler in usb_proxy still selects the mode a reset needs
+ * (HS, or FS4LS for a low-speed device) and the wire speed afterwards;
+ * it returns here when a reset finds nothing connected.
  */
 ulpi_write(&ulpi_vp, &ulpi->function_ctrl,
-	   ULPI_FC_HIGH_SPEED | ULPI_FC_OPMODE_NORMAL |
-	   ULPI_FC_SUSPENDM);
+	   ZZUSB_ULPI_FC_IDLE);
 
 ulpi_write(&ulpi_vp, &ulpi->iface_ctrl, 0);
 
@@ -235,6 +236,22 @@ static int ehci_zynq_set_phy_xcvr(unsigned xcvr)
 
 	return ulpi_write(&ulpi_vp, &ulpi->function_ctrl,
 	                  xcvr | ULPI_FC_OPMODE_NORMAL | ULPI_FC_SUSPENDM);
+}
+
+/*
+ * No device on the root port: full-speed transceiver and termination, the
+ * state in which the 15 k pull-downs let a device pull-up show as J or K.
+ */
+int ehci_zynq_set_phy_idle(void)
+{
+	struct usb_ehci *ehci = (struct usb_ehci *)USB_BASE_ADDR;
+	struct ulpi_viewport ulpi_vp;
+	struct ulpi_regs *ulpi = (struct ulpi_regs *)0;
+
+	ulpi_vp.viewport_addr = (u32)&ehci->ulpi_viewpoint;
+	ulpi_vp.port_num = 0;
+
+	return ulpi_write(&ulpi_vp, &ulpi->function_ctrl, ZZUSB_ULPI_FC_IDLE);
 }
 
 int ehci_zynq_set_phy_mode(int for_low_speed)

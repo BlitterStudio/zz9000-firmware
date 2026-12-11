@@ -299,6 +299,7 @@ int ehci_zynq_cycle_vbus_if_disconnected(
  * FS/LS devices, and then to select the actual post-reset device
  * speed. See ehci-zynq.c for rationale.
  */
+int ehci_zynq_set_phy_idle(void);
 int ehci_zynq_set_phy_mode(int for_low_speed);
 int ehci_zynq_set_phy_speed(enum usb_device_speed speed);
 
