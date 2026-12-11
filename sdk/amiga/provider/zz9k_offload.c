@@ -41,6 +41,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Debug output for a key exchange the card did not complete. On AmigaOS it
+ * goes through debug.lib's KPutStr (RawPutChar), so Sushi, a serial terminal
+ * or ZZDebugOut shows it; AmiSSL links debug.lib into every OS3 build. The
+ * host test defines ZZ9K_OFFLOAD_DEBUG_PUT to capture the lines. */
+#ifndef ZZ9K_OFFLOAD_DEBUG_PUT
+#if defined(__amigaos__) || defined(__amiga__) || defined(__AMIGA__)
+#include <exec/types.h>
+#include <clib/debug_protos.h>
+#define ZZ9K_OFFLOAD_DEBUG_PUT(text) KPutStr(text)
+#else
+#define ZZ9K_OFFLOAD_DEBUG_PUT(text) ((void)(text))
+#endif
+#endif
+
+#define ZZ9K_OFFLOAD_LOG_BYTES 112U
+
 #define ZZ9K_OFFLOAD_ALIGN 16U
 
 /* Persistent slab size: the largest fixed layout. P-256 derive needs
@@ -76,7 +92,54 @@ typedef struct {
   ZZ9KSharedBuffer buf;
   int temporary;            /* freed when the operation returns */
   int timed_out;            /* the card may still read or write it */
+  int status;               /* why no slab could be had */
 } ZZ9KOffloadSlab;
+
+static void zz9k_offload_log_append(char *line, const char *text)
+{
+  size_t used = strlen(line);
+  size_t len = strlen(text);
+
+  if (len > ZZ9K_OFFLOAD_LOG_BYTES - 1U - used) {
+    len = ZZ9K_OFFLOAD_LOG_BYTES - 1U - used;
+  }
+  memcpy(line + used, text, len);
+  line[used + len] = '\0';
+}
+
+/* One line per failed key exchange: the operation, what went wrong and, when
+ * the SDK returned one, the status. The caller then computes the result in
+ * software. A status below 0 means none. */
+static void zz9k_offload_log_failure(const char *op, const char *reason,
+                                     int status)
+{
+  char line[ZZ9K_OFFLOAD_LOG_BYTES];
+  char digits[12];
+  char *p;
+  unsigned long value;
+
+  line[0] = '\0';
+  zz9k_offload_log_append(line, "ZZ9000 AmiSSL: ");
+  zz9k_offload_log_append(line, op);
+  zz9k_offload_log_append(line, " on the card failed: ");
+  zz9k_offload_log_append(line, reason);
+  if (status >= 0) {
+    value = (unsigned long)status;
+    p = digits + sizeof(digits) - 1;
+    *p = '\0';
+    do {
+      *--p = (char)('0' + (int)(value % 10UL));
+      value /= 10UL;
+    } while (value != 0UL);
+    zz9k_offload_log_append(line, " ");
+    zz9k_offload_log_append(line, zz9k_status_name(status));
+    zz9k_offload_log_append(line, " (");
+    zz9k_offload_log_append(line, p);
+    zz9k_offload_log_append(line, ")");
+  }
+  zz9k_offload_log_append(line, ", using software\n");
+  ZZ9K_OFFLOAD_DEBUG_PUT(line);
+}
 
 /* Reserve `len` bytes at the next aligned offset of a layout whose end is
  * *cursor (always aligned). Returns 0 when the layout would overflow. */
@@ -135,8 +198,9 @@ static int zz9k_offload_slab(ZZ9KOffloadCtx *o, uint32_t need,
     return 1;
   }
   if (o->release_after_use && need > ZZ9K_OFFLOAD_PERSIST_BYTES) {
-    if (zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
-                          ZZ9K_ALLOC_HOST_WINDOW, &s->buf) != ZZ9K_STATUS_OK) {
+    s->status = zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
+                                  ZZ9K_ALLOC_HOST_WINDOW, &s->buf);
+    if (s->status != ZZ9K_STATUS_OK) {
       memset(&s->buf, 0, sizeof(s->buf));
       return 0;
     }
@@ -147,14 +211,16 @@ static int zz9k_offload_slab(ZZ9KOffloadCtx *o, uint32_t need,
     zz9k_offload_release(o, o->slab.handle);
     memset(&o->slab, 0, sizeof(o->slab));
     if (o->stale != 0U) {
+      s->status = ZZ9K_STATUS_BUSY;
       return 0;
     }
   }
   if (need < ZZ9K_OFFLOAD_PERSIST_BYTES) {
     need = ZZ9K_OFFLOAD_PERSIST_BYTES;
   }
-  if (zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
-                        ZZ9K_ALLOC_HOST_WINDOW, &o->slab) != ZZ9K_STATUS_OK) {
+  s->status = zz9k_alloc_shared(o->sdk, need, ZZ9K_OFFLOAD_ALIGN,
+                                ZZ9K_ALLOC_HOST_WINDOW, &o->slab);
+  if (s->status != ZZ9K_STATUS_OK) {
     memset(&o->slab, 0, sizeof(o->slab));
     return 0;
   }
@@ -274,9 +340,8 @@ void *zz9k_offload_open(unsigned int *service_flags)
       sdk, zz9k_env_u32("ZZ9K_OFFLOAD_TIMEOUT_MS", ZZ9K_OFFLOAD_TIMEOUT_MS));
   /* Do not advertise hardware-owned algorithms until a CPU-visible scratch
    * allocation has proved that this SDK/driver/firmware layout is usable.
-   * The same allocation is the persistent slab, so X25519, which fails
-   * rather than falls back once advertised, needs no other allocation
-   * unless a timeout retires that slab. */
+   * The same allocation is the persistent slab, so key exchanges need no
+   * other allocation unless a timeout retires that slab. */
   if (zz9k_alloc_shared(sdk, ZZ9K_OFFLOAD_PERSIST_BYTES, ZZ9K_OFFLOAD_ALIGN,
                         ZZ9K_ALLOC_HOST_WINDOW, &o->slab) != ZZ9K_STATUS_OK) {
     memset(&o->slab, 0, sizeof(o->slab));
@@ -318,12 +383,16 @@ int zz9k_offload_x25519(void *vctx, unsigned char out[32],
   int rc = -1;
 
   if (o == NULL) {
+    if (vctx != NULL) {
+      zz9k_offload_log_failure("X25519", "earlier request still running", -1);
+    }
     return -1;
   }
   if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
       !zz9k_offload_place(&end, 32U, &point_off) ||
       !zz9k_offload_place(&end, 32U, &dst_off) ||
       !zz9k_offload_slab(o, end, &s)) {
+    zz9k_offload_log_failure("X25519", "no shared buffer", s.status);
     goto out;
   }
   data = (unsigned char *)s.buf.data;
@@ -332,6 +401,7 @@ int zz9k_offload_x25519(void *vctx, unsigned char out[32],
   if (!zz9k_crypto_build_x25519_desc(&desc, s.buf.handle, scalar_off,
                                      s.buf.handle, point_off, s.buf.handle,
                                      dst_off)) {
+    zz9k_offload_log_failure("X25519", "bad descriptor", -1);
     goto out;
   }
   memset(&result, 0, sizeof(result));
@@ -340,6 +410,8 @@ int zz9k_offload_x25519(void *vctx, unsigned char out[32],
   if (status == ZZ9K_STATUS_OK) {
     memcpy(out, data + dst_off, 32);
     rc = 1;
+  } else {
+    zz9k_offload_log_failure("X25519", "status", status);
   }
 
 out:
@@ -362,12 +434,17 @@ int zz9k_offload_p256_derive(void *vctx, unsigned char out[32],
   int rc = -1;
 
   if (o == NULL) {
+    if (vctx != NULL) {
+      zz9k_offload_log_failure("P-256 ECDH", "earlier request still running",
+                               -1);
+    }
     return -1;
   }
   if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
       !zz9k_offload_place(&end, 65U, &peer_off) ||
       !zz9k_offload_place(&end, 32U, &dst_off) ||
       !zz9k_offload_slab(o, end, &s)) {
+    zz9k_offload_log_failure("P-256 ECDH", "no shared buffer", s.status);
     goto out;
   }
   data = (unsigned char *)s.buf.data;
@@ -376,6 +453,7 @@ int zz9k_offload_p256_derive(void *vctx, unsigned char out[32],
   if (!zz9k_crypto_build_p256_desc(&desc, s.buf.handle, scalar_off,
                                    s.buf.handle, peer_off, s.buf.handle,
                                    dst_off)) {
+    zz9k_offload_log_failure("P-256 ECDH", "bad descriptor", -1);
     goto out;
   }
   memset(&result, 0, sizeof(result));
@@ -384,6 +462,8 @@ int zz9k_offload_p256_derive(void *vctx, unsigned char out[32],
   if (status == ZZ9K_STATUS_OK) {
     memcpy(out, data + dst_off, 32);
     rc = 1;
+  } else {
+    zz9k_offload_log_failure("P-256 ECDH", "status", status);
   }
 
 out:
@@ -405,17 +485,24 @@ int zz9k_offload_p256_keygen(void *vctx, unsigned char pub[65],
   int rc = -1;
 
   if (o == NULL) {
+    if (vctx != NULL) {
+      zz9k_offload_log_failure("P-256 key generation",
+                               "earlier request still running", -1);
+    }
     return -1;
   }
   if (!zz9k_offload_place(&end, 32U, &scalar_off) ||
       !zz9k_offload_place(&end, 65U, &dst_off) ||
       !zz9k_offload_slab(o, end, &s)) {
+    zz9k_offload_log_failure("P-256 key generation", "no shared buffer",
+                             s.status);
     goto out;
   }
   data = (unsigned char *)s.buf.data;
   memcpy(data + scalar_off, scalar, 32);
   if (!zz9k_crypto_build_p256_keygen_desc(&desc, s.buf.handle, scalar_off,
                                           s.buf.handle, dst_off)) {
+    zz9k_offload_log_failure("P-256 key generation", "bad descriptor", -1);
     goto out;
   }
   memset(&result, 0, sizeof(result));
@@ -424,6 +511,8 @@ int zz9k_offload_p256_keygen(void *vctx, unsigned char pub[65],
   if (status == ZZ9K_STATUS_OK) {
     memcpy(pub, data + dst_off, 65);
     rc = 1;
+  } else {
+    zz9k_offload_log_failure("P-256 key generation", "status", status);
   }
 
 out:

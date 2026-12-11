@@ -27,7 +27,7 @@ provider loads without hardware algorithms and AmiSSL uses `default`.
 
 | OpenSSL operation | Board operation | Capability gate | Fallback |
 | --- | --- | --- | --- |
-| X25519 `KEYMGMT` and `KEYEXCH` | X25519 key generation and agreement | `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` | Fails after the provider has advertised X25519 if the hardware operation fails. |
+| X25519 `KEYMGMT` and `KEYEXCH` | X25519 key generation and agreement | `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` | Operations that cannot use the card use the default provider. |
 | EC `KEYMGMT` and ECDH `KEYEXCH` | P-256 key generation and ECDH agreement | EC is advertised with `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` or `ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN`; ECDH itself requires `ZZ9K_SERVICE_FLAG_CRYPTO_P256`. | Uses a default-provider shadow key when P-256 cannot be run on the board. |
 | ECDSA `SIGNATURE` | P-256 SHA-256 verification | `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` | Uses the default provider after an offload miss. |
 | RSA `KEYMGMT` and `SIGNATURE` | PKCS#1 v1.5/SHA-256 verification for keys up to 4096 bits, only when `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set | `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` | Verification runs in the default provider unless `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set. RSA-PSS, signing, unsupported sizes or digests, and offload misses also use the default provider. |
@@ -182,8 +182,20 @@ largest free block is smaller than that.
 After an operation times out, the card may still be working on its buffer,
 so the provider does not use that buffer again. It frees it, or waits until
 the card releases it; until then every offload operation of that context
-fails at once, X25519 included, and the others use their fallbacks. A new
-192-byte buffer is allocated by the next operation that needs it.
+fails at once and uses its default-provider fallback. A new 192-byte buffer
+is allocated by the next operation that needs it.
+
+Each X25519, P-256 ECDH or P-256 key generation that the card does not finish
+writes one line to the Amiga debug output (`RawPutChar`, shown by Sushi, a
+serial terminal or `ZZDebugOut`), then runs in the default provider:
+
+```text
+ZZ9000 AmiSSL: X25519 on the card failed: status TIMEOUT (7), using software
+```
+
+The reason is `status` followed by the SDK status the card request returned,
+`no shared buffer` followed by the allocation status, `earlier request still
+running` when a timed-out buffer is still held, or `bad descriptor`.
 
 On Zorro II, the current 2 MiB and 4 MiB layouts have a 16 KiB host window,
 which leaves room for the Zorro II audio direct-ring grant. See
