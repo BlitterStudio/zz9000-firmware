@@ -232,9 +232,7 @@ Readers copy the page only when the generation is even and unchanged before and
 after the copy. Firmware writes an odd generation, flushes the page body, then
 writes and flushes the final even generation.
 
-Boot-time proxy initialization records event types `13` through `15` without
-changing the page layout: type `13` contains the initial root `PORTSC` in
-`detail` and has status `1` when firmware ran a VBUS cycle (`0` when it
-skipped it because `CCS` was already set). Types `14` and `15` contain
-`PORTSC` after VBUS off and on respectively; their status is the signed ULPI
-write result represented as a 16-bit value, so `0` means success.
+Boot-time proxy initialization records one event of type `13` without
+changing the page layout: `detail` contains the root `PORTSC` as read once the
+controller runs, and status is `0`. Types `14` and `15` are no longer
+recorded; earlier firmware used them for a boot VBUS cycle.

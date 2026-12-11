@@ -33,22 +33,6 @@ struct zynq_ehci_priv _zynq_ehci;
 static int usb_host_initialized = 0;
 static int usb_host_scan_mode = -1;
 
-static void zz_usb_record_boot_vbus_cycle(
-		const struct ehci_zynq_vbus_cycle *cycle)
-{
-	zzusb_diag_record(ZZUSB_DIAG_EVENT_BOOT_PORTSC, cycle->cycled,
-			  0, 0, 0, 0, 0, 0, 0, cycle->before_portsc, 0);
-	if (!cycle->cycled)
-		return;
-
-	zzusb_diag_record(ZZUSB_DIAG_EVENT_BOOT_VBUS_OFF,
-			  (uint16_t)cycle->off_error, 0, 0, 0, 0, 0, 0, 0,
-			  cycle->off_portsc, 0);
-	zzusb_diag_record(ZZUSB_DIAG_EVENT_BOOT_VBUS_ON,
-			  (uint16_t)cycle->on_error, 0, 0, 0, 0, 0, 0, 0,
-			  cycle->on_portsc, 0);
-}
-
 /*
  * https://www.cypress.com/file/134171/download
  * https://elixir.bootlin.com/u-boot/latest/source/common/usb_storage.c#L653
@@ -76,11 +60,13 @@ static int zz_usb_host_init_mode(int scan_bus) {
 		return ret;
 
 	if (!scan_bus && !usb_host_initialized) {
-		struct ehci_zynq_vbus_cycle cycle;
+		/* A record of what the root port showed at boot. */
+		uint32_t portsc =
+			ehci_readl(&_zynq_ehci.ehcictrl.hcor->or_portsc[0]);
 
-		ehci_zynq_cycle_vbus_if_disconnected(&_zynq_ehci.ehcictrl,
-						     &cycle);
-		zz_usb_record_boot_vbus_cycle(&cycle);
+		printf("[USB] boot PORTSC=%08lx\n", (unsigned long)portsc);
+		zzusb_diag_record(ZZUSB_DIAG_EVENT_BOOT_PORTSC, 0,
+				  0, 0, 0, 0, 0, 0, 0, portsc, 0);
 	}
 	printf("[USB] initialized%s!\n", scan_bus ? "" : " (proxy-only)");
 	usb_host_initialized = 1;

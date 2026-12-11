@@ -31,7 +31,6 @@
 #include "usb_proxy_iso.h"
 #include "usb_proxy_periodic_ring.h"
 #include "usb/ehci.h"
-#include "usb/ehci-vbus-cycle.h"
 #include "usb/ehci-iso.h"
 #include "usb/ehci_periodic.h"
 #include "interrupt.h"
@@ -869,12 +868,8 @@ static void reset_port_abort(void)
         root_reset_reg &= ~EHCI_PS_PR;
         ehci_writel(&ctrl->hcor->or_portsc[0], root_reset_reg);
     }
-    if (ctrl) {
-        if (zzusb_phy_idle_needed(ehci_readl(&ctrl->hcor->or_portsc[0])))
-            ehci_zynq_set_phy_idle();
-        else
-            ehci_zynq_set_phy_speed(USB_SPEED_HIGH);
-    }
+    if (ctrl)
+        ehci_zynq_set_phy_speed(USB_SPEED_HIGH);
     zzusb_root_reset_abort(&root_reset);
 }
 
@@ -984,8 +979,7 @@ uint16_t usb_proxy_poll_reset_port(volatile struct ZZUSBCommand *cmd,
     case ZZUSB_ROOT_RESET_PORT_READY:
         if (!(reg & EHCI_PS_CS)) {
             root_port_speed_zz = ZZUSB_SPEED_FULL;
-            /* Nothing there: back to the state that can see an attach. */
-            ehci_zynq_set_phy_idle();
+            ehci_zynq_set_phy_speed(USB_SPEED_HIGH);
             diag_detail = reg;
             zzusb_root_reset_abort(&root_reset);
             result = ZZUSB_STATUS_ERROR;
@@ -1523,11 +1517,17 @@ static int is_port_connected(void)
         return 0;
     portsc = ehci_readl(&ctrl->hcor->or_portsc[0]);
     connected = (portsc & EHCI_PS_CS) ? 1 : 0;
+    /*
+     * The one place that returns the PHY to idle: the device left, or a
+     * reset ended (found nothing, failed, timed out or was aborted) and
+     * left the reset or data transceiver mode on an empty port.  Does
+     * nothing when the PHY is already idle.
+     */
+    if (!connected && !zzusb_root_reset_active(&root_reset))
+        ehci_zynq_set_phy_idle();
     if (!connected && root_port_connected) {
         memset(toggle_bits, 0, sizeof(toggle_bits));
         root_port_connected = 0;
-        /* The device left: stop terminating the lines for its speed. */
-        ehci_zynq_set_phy_idle();
         usb_proxy_advance_controller_epoch();
     } else if (connected && !root_port_connected) {
         memset(toggle_bits, 0, sizeof(toggle_bits));
