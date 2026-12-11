@@ -1517,6 +1517,14 @@ static int is_port_connected(void)
         return 0;
     portsc = ehci_readl(&ctrl->hcor->or_portsc[0]);
     connected = (portsc & EHCI_PS_CS) ? 1 : 0;
+    /*
+     * The one place that returns the PHY to idle: the device left, or a
+     * reset ended (found nothing, failed, timed out or was aborted) and
+     * left the reset or data transceiver mode on an empty port.  Does
+     * nothing when the PHY is already idle.
+     */
+    if (!connected && !zzusb_root_reset_active(&root_reset))
+        ehci_zynq_set_phy_idle();
     if (!connected && root_port_connected) {
         memset(toggle_bits, 0, sizeof(toggle_bits));
         root_port_connected = 0;

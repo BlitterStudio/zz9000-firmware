@@ -14,7 +14,6 @@
 #include "ehci-ci.h"
 #include "ulpi.h"
 #include "ehci.h"
-#include "ehci-vbus-cycle.h"
 #include <stdio.h>
 #include <xusbps_hw.h>
 #include <sleep.h>
@@ -24,8 +23,8 @@
 // see zynq TRM
 #define USB_BASE_ADDR 0xE0002000
 
-#define EHCI_ZYNQ_VBUS_OFF_US 100000U
-#define EHCI_ZYNQ_VBUS_ON_US   20000U
+/* Function Control holds the idle value (see ehci_zynq_set_phy_idle). */
+static int phy_idle;
 
 int ehci_hcd_init(int index, enum usb_init_type init,
 		struct ehci_hccr **hccr, struct ehci_hcor **hcor)
@@ -134,21 +133,24 @@ ulpi_write(&ulpi_vp, &ulpi->otg_ctrl,
 	   ULPI_OTG_EXTVBUSIND);
 
 /*
- * Start the ULPI PHY in HS (XCVR_SELECT = 00) mode so high-speed
- * devices (mass storage, hubs) get full 480 Mbit/s throughput.
+ * Start the ULPI PHY in its idle state for an unconnected host port:
+ * full-speed transceiver with its termination, Function Control 0x45
+ * (see ehci_zynq_set_phy_idle below).
  *
- * Earlier revisions hard-coded FS4LS as a workaround for LS devices
- * wedging the reset path: PHY in HS mode wouldn't complete LS
- * chirp negotiation, PR stayed latched, and the HC hung.
+ * Earlier revisions started in HS (XCVR_SELECT = 00, TERMSELECT = 0),
+ * Function Control 0x40.  Measured on a ZZ9000 with a powered hub
+ * attached at power-on: with 0x40 the PHY reports line state SE0 and
+ * PORTSC never shows the connect, with 0x45 it reports J and the hub
+ * connects at once (zz9000-firmware#194).  A hub plugged in later was
+ * seen with 0x40 as well; why the two cases differ is not known.
  *
- * The fix is dynamic mode switching (see ehci_zynq_set_phy_mode_ls
- * below), called by usb_proxy's reset handler when it detects a
- * low-speed device by line state. HS is the default resting state;
- * we only dip into FS4LS for LS attach, then switch back.
+ * The reset handler in usb_proxy still selects the mode a reset needs
+ * (HS, or FS4LS for a low-speed device) and the wire speed afterwards;
+ * usb_proxy returns the PHY here whenever the port is empty.
  */
-ulpi_write(&ulpi_vp, &ulpi->function_ctrl,
-	   ULPI_FC_HIGH_SPEED | ULPI_FC_OPMODE_NORMAL |
-	   ULPI_FC_SUSPENDM);
+phy_idle = ulpi_write(&ulpi_vp, &ulpi->function_ctrl,
+		      ULPI_FC_FULL_SPEED | ULPI_FC_TERMSELECT |
+		      ULPI_FC_OPMODE_NORMAL | ULPI_FC_SUSPENDM) == 0;
 
 ulpi_write(&ulpi_vp, &ulpi->iface_ctrl, 0);
 
@@ -162,58 +164,6 @@ usleep(10000);
 	// FIXME removing this made it work! probably because there is another ehci_reset in there?
 	//return ehci_register(&priv->ehcictrl, hccr, hcor, NULL, 0, USB_INIT_HOST);
 	return 0;
-}
-
-/*
- * A hub attached at cold boot can connect while the ChipIdea controller is
- * stopped, leaving PORTSC.CCS clear permanently.  Recreate its VBUS attach
- * only after ehci_common_init() has started the controller.
- */
-int ehci_zynq_cycle_vbus_if_disconnected(
-		struct ehci_ctrl *ctrl, struct ehci_zynq_vbus_cycle *cycle)
-{
-	struct usb_ehci *ehci = (struct usb_ehci *)USB_BASE_ADDR;
-	struct ulpi_viewport ulpi_vp;
-	struct ulpi_regs *ulpi = (struct ulpi_regs *)0;
-
-	ulpi_vp.viewport_addr = (u32)&ehci->ulpi_viewpoint;
-	ulpi_vp.port_num = 0;
-
-	cycle->before_portsc = ehci_readl(&ctrl->hcor->or_portsc[0]);
-	cycle->off_portsc = 0;
-	cycle->on_portsc = 0;
-	cycle->off_error = 0;
-	cycle->on_error = 0;
-	cycle->cycled = 0;
-	if (!zzusb_vbus_cycle_needed(cycle->before_portsc)) {
-		printf("[USB] boot VBUS: PORTSC=%08lx, cycle skipped\n",
-		       (unsigned long)cycle->before_portsc);
-		return 0;
-	}
-
-	cycle->cycled = 1;
-	cycle->off_error = ulpi_write(&ulpi_vp, &ulpi->otg_ctrl_clear,
-				      ULPI_OTG_DRVVBUS | ULPI_OTG_DRVVBUS_EXT);
-	if (cycle->off_error)
-		printf("[USB] boot VBUS off ULPI error: %d\n",
-		       cycle->off_error);
-	/* Let an attached hub recognize VBUS removal before restoring it. */
-	usleep(EHCI_ZYNQ_VBUS_OFF_US);
-	cycle->off_portsc = ehci_readl(&ctrl->hcor->or_portsc[0]);
-
-	cycle->on_error = ulpi_write(&ulpi_vp, &ulpi->otg_ctrl_set,
-				     ULPI_OTG_DRVVBUS | ULPI_OTG_DRVVBUS_EXT);
-	if (cycle->on_error)
-		printf("[USB] boot VBUS on ULPI error: %d\n", cycle->on_error);
-	usleep(EHCI_ZYNQ_VBUS_ON_US);
-	cycle->on_portsc = ehci_readl(&ctrl->hcor->or_portsc[0]);
-
-	printf("[USB] boot VBUS: before=%08lx off=%08lx on=%08lx "
-	       "errors=%d/%d\n", (unsigned long)cycle->before_portsc,
-	       (unsigned long)cycle->off_portsc,
-	       (unsigned long)cycle->on_portsc, cycle->off_error,
-	       cycle->on_error);
-	return cycle->off_error ? cycle->off_error : cycle->on_error;
 }
 
 /*
@@ -233,8 +183,27 @@ static int ehci_zynq_set_phy_xcvr(unsigned xcvr)
 	ulpi_vp.viewport_addr = (u32)&ehci->ulpi_viewpoint;
 	ulpi_vp.port_num = 0;
 
+	phy_idle = 0;
 	return ulpi_write(&ulpi_vp, &ulpi->function_ctrl,
 	                  xcvr | ULPI_FC_OPMODE_NORMAL | ULPI_FC_SUSPENDM);
+}
+
+/*
+ * No device on the root port: full-speed transceiver and termination
+ * (Function Control 0x45), the state in which an attached device shows
+ * as J or K.  Every other transceiver setting clears phy_idle, so the
+ * caller can ask for idle on each port poll without a ULPI write.
+ */
+int ehci_zynq_set_phy_idle(void)
+{
+	int ret;
+
+	if (phy_idle)
+		return 0;
+	ret = ehci_zynq_set_phy_xcvr(ULPI_FC_FULL_SPEED | ULPI_FC_TERMSELECT);
+	if (!ret)
+		phy_idle = 1;
+	return ret;
 }
 
 int ehci_zynq_set_phy_mode(int for_low_speed)
