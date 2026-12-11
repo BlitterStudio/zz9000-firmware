@@ -1,35 +1,36 @@
 # zz9k.library
 
-`zz9k.library` is the AmigaOS 3.x API for SDK v2. It serializes mailbox requests for Amiga-side programs and provides synchronous, asynchronous, and message-port calls for the firmware services described below. New programs should use the library instead of programming mailbox registers directly.
+`zz9k.library` is the AmigaOS 3.x API for SDK v2. It serializes mailbox requests for Amiga programs and provides synchronous, asynchronous and message-port calls for the firmware services described below. New programs should use the library instead of programming the mailbox registers directly.
 
-The current interface is `zz9k.library` version 2, revision 46 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION`, and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 requires firmware with service discovery. Query capabilities and the service descriptor before using an optional operation.
+The current interface is `zz9k.library` version 2, revision 46 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION` and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 needs firmware with the SDK service registry (service discovery); older firmware cannot run SDK v2 tools or `zz9k.library`. Query capabilities and the service descriptor before using an optional operation.
 
 ## Contents
 
 - [Build](#build)
 - [Headers and helpers](#developer-headers)
-- [ABI map](#abi-map)
+- [ARM app client](#arm-app-client)
+- [ABI map](#abi-map) and [library calls](#library-calls)
 - [Calling the library](#synchronous-calls)
 - [Memory and surfaces](#shared-buffer-allocation-flags)
 - [Image service](#image-scaling) and [video service](#streaming-video-sessions)
-- [Audio service](#audio-decode-jobs), [control plane](#audio-control-plane-and-metering), [direct rings](#audio-fabric-direct-ring-plane), and [voice engine](#voice-engine)
+- [Audio service](#audio-decode-jobs), [control plane](#audio-control-plane-and-metering), [direct rings](#audio-fabric-direct-ring-plane) and [voice engine](#voice-engine)
 - [Codec service](#decompression-jobs) and [crypto service](#crypto-hash-jobs)
 - [Asynchronous calls](#async-calls)
 - [Library compatibility history](#library-compatibility-history)
-- [Cancellation](#async-cancellation), [register clobbers](#register-clobbers), and [example](#example)
+- [Cancellation](#async-cancellation), [register clobbers](#register-clobbers) and [example](#example)
 
 ## Build
 
-Use the same m68k AmigaOS compiler flags as the SDK tools:
+The SDK builds its m68k AmigaOS tools with these flags (plus `-Werror`):
 
 ```sh
-m68k-amigaos-gcc -noixemul -Os -s \
+m68k-amigaos-gcc -fcommon -noixemul -Os -s \
   -Iinclude -Ihost/include -Iamiga/include \
   examples/amiga-library/zz9k-library-demo.c \
   -o build/zz9k-library-demo
 ```
 
-The repository build scripts also build the demo:
+The repository build scripts, `scripts/build-m68k-amigaos.sh` and `scripts/build-m68k-amigaos.ps1`, also build the demo:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-m68k-amigaos.ps1
@@ -37,32 +38,32 @@ powershell -ExecutionPolicy Bypass -File scripts\build-m68k-amigaos.ps1
 
 ## Developer Headers
 
-The SDK ships the conventional Amiga library metadata alongside the inline
-caller header:
+The SDK ships the usual Amiga library metadata next to the inline caller
+header:
 
 - `amiga/fd/zz9k_lib.fd` lists the public LVOs for stub generation.
-- `amiga/include/clib/zz9k_protos.h` declares the public C prototypes.
-- `amiga/include/proto/zz9k.h` provides inline m68k calls for programs that
-  include `proto/zz9k.h` directly.
+- `amiga/include/clib/zz9k_protos.h` declares the C prototypes.
+- `amiga/include/proto/zz9k.h` provides inline m68k calls.
 
-New C programs can include `proto/zz9k.h`. Ported code or build systems that
-expect Amiga FD/clib metadata can use the FD and clib files instead.
+New C programs can include `proto/zz9k.h`. Ported code and build systems that
+expect FD and clib files can use those instead.
 
-These files, the headers under `amiga/include/` and `include/zz9k/` (except
-the firmware-module headers `module.h` and `service_registry.h`), and the
+These files, the headers under `amiga/include/`, `host/include/zz9k/` and
+`include/zz9k/` (except `module.h` and `service_registry.h`) and the
 header-only helpers are MIT, so a program under any licence can include them
-to call `zz9k.library`. `zz9k.library` itself stays GPL-3.0-or-later. See
+to call `zz9k.library`. `zz9k.library` itself is GPL-3.0-or-later. See
 [LICENSING.md](../../LICENSING.md) at the top of the firmware repository
 (`Docs/LICENSING.guide` in the SDK package).
 
-For application-side helper code, `zz9k/sdk.h` is the umbrella include. It
-pulls in the SDK v2 ABI, host/request/reply types, and helper headers. AmigaOS
-programs still include `proto/zz9k.h` when they need to call the resident
-`zz9k.library` LVOs.
+`zz9k/sdk.h` is the umbrella include for application code. It pulls in the
+SDK v2 ABI, the host, request and reply types, and the helper headers. AmigaOS
+programs still include `proto/zz9k.h` to call the resident library.
 
-Small text helpers live in `zz9k/text.h`. They are header-only so AmigaOS
-programs that only call `zz9k.library` do not need to link `zz9k_host.o` just
-to print readable status names:
+### Text and capability helpers
+
+`zz9k/text.h` holds small header-only text helpers, so a program that only
+calls `zz9k.library` does not have to link `zz9k_host.o` to print status
+names:
 
 ```c
 #include "zz9k/text.h"
@@ -72,54 +73,201 @@ printf("surface format: %s\n", zz9k_surface_format_text(surface.format));
 printf("service: %s\n", zz9k_service_text(ZZ9K_SERVICE_IMAGE));
 ```
 
-SDK v2 is paired with the new SDK-service firmware. The pre-service firmware is
-not a supported runtime for SDK v2 tools or `zz9k.library`, because the mailbox
-service registry did not exist before this release pair.
+It also has `zz9k_image_codec_text()` and
+`zz9k_compression_algorithm_text()`. `zz9k_known_service_count()` and
+`zz9k_known_service_id()` enumerate the built-in service IDs the SDK knows,
+for checking the firmware service registry.
 
-### Mailbox consumer pairing
+The header-only capability helpers are in `zz9k/caps.h`:
 
-The mailbox has one completion ring and no complete or sound detector for a
-second direct consumer: an older statically linked client that reads the
-ring itself can steal a completion and hang the library. Install
-`zz9k.library` and `amissl.library` from the same SDK release: the current
-`amissl.library` proxies its SDK work through `zz9k.library`.
+```c
+#include "zz9k/caps.h"
 
-Revision 38 tags each request made through a library opener with a nonzero
-client id in reserved entry-flag bits. Older direct clients leave those bits
-clear and remain unowned. On an opener's final `CloseLibrary()`, the library
-sends `ZZ9K_OP_CLIENT_RELEASE` and resubmits it while the firmware answers
-`ZZ9K_STATUS_BUSY`, so the release tracks the client's worker activity --
-sessions, streams and buffers still finishing on the ARM side -- before that
-opener's owned resources are reclaimed.
+uint32_t required = ZZ9K_CAP_SHARED_ALLOC | ZZ9K_CAP_IMAGE_DECODE;
+if (!zz9k_has_capabilities(caps.capability_bits, required)) {
+  uint32_t missing = zz9k_missing_capabilities(caps.capability_bits,
+                                               required);
+  printf("missing SDK caps: 0x%08lx\n", (unsigned long)missing);
+}
+```
+
+`zz9k_has_service_flags()` and `zz9k_missing_service_flags()` do the same for
+the service descriptor flags that `ZZ9KQueryService()` returns.
+`zz9k_capability_name()` and `zz9k_service_flag_name()` return a fixed
+command-line name for a known bit, or `0` for an unknown bit:
+
+```c
+const char *name = zz9k_capability_name(ZZ9K_CAP_IMAGE_DECODE);
+if (name) {
+  printf("capability: %s\n", name);
+}
+```
+
+`zz9k_known_capability_count()` / `zz9k_known_capability_bit()` and
+`zz9k_known_service_flag_count()` / `zz9k_known_service_flag()` enumerate
+every bit the SDK knows, so a tool needs no table of its own.
+`zz9k_service_capability_mask()` and
+`zz9k_service_advertised_by_capabilities()` compare the global capability word
+with the service descriptors. Each built-in service family has its own
+capability bits: core/mailbox, memory, surface, gfx, image, audio, codec,
+storage, crypto, diagnostics and module loading. Firmware should advertise a
+service only when the matching capability bit is set and `ZZ9KQueryService()`
+returns a stable descriptor for it.
+
+### Release check
+
+To check that the SDK and the firmware on a card belong to the same release,
+run:
+
+```text
+zz9k-services --check-release
+```
+
+The command requires service discovery, queries the expected SDK v2 services,
+and checks their capabilities, service flags, service version major, opcode
+base and opcode count. It also checks capabilities that the firmware
+advertises globally:
+
+- `AUDIO_STREAM_DRAIN`, which `mhizz9000.library` requires before it allocates
+  a decoder;
+- `HOST_WINDOW_HEAP`, which Zorro II MHI and `mpega.library` staging allocate
+  from;
+- on Zorro II, `APERTURE_LAYOUT`, which makes that mapping verifiable. Zorro
+  III firmware does not set this bit.
+
+Missing bits are reported as `release missing firmware capabilities`. The
+command exits nonzero on any mismatch. Matching firmware ends with:
+
+```text
+release check ok
+```
+
+[`zz9k-release-smoke.md`](zz9k-release-smoke.md) is the package-level smoke
+pass. It groups the shipped tools by service family and lists the pass signal
+and failure routing for each check.
+
+### Surface, image, shared-buffer and crypto helpers
+
+`zz9k/compression.h` builds the shared-buffer descriptors that archive and
+datatype tools pass to the codec service. It does not parse archives.
+
+`zz9k/surface.h` sizes SDK surfaces before `ZZ9KAllocSurfaceEx()`:
+
+```c
+#include "zz9k/surface.h"
+
+uint32_t pitch;
+uint32_t length;
+uint32_t format = zz9k_surface_native_rtg_format();
+
+if (zz9k_surface_layout(width, height, format, &pitch, &length)) {
+  ZZ9KAllocSurfaceEx(width, height, format, 0, pitch, &surface);
+}
+```
+
+`zz9k_surface_rect_fits()` and `zz9k_surface_rect_fits_bpp()` check that a
+`ZZ9KRect` stays inside a surface's width, height, pitch and length, including
+integer overflow. `zz9k_known_surface_flag_count()` /
+`zz9k_known_surface_flag()` and `zz9k_surface_flag_name()` give fixed names
+for surface flags such as `cpu-visible`, `framebuffer` and `arm-local`.
+
+The same header builds descriptors for common surface operations:
+`zz9k_surface_build_fill_desc()`,
+`zz9k_surface_build_framebuffer_fill_desc()`,
+`zz9k_surface_build_copy_desc()` and
+`zz9k_surface_build_framebuffer_backup_copy_descs()`. Its colour helpers pack
+fill colours the way the firmware reads them: 32-bit formats use logical
+`0xAARRGGBB`, `RGB565` and `RGB555` use packed 16-bit values, and indexed
+surfaces use the palette index.
+
+`zz9k/image_geometry.h` holds the rectangle math of the SDK image tools, so
+datatypes and viewers can build framebuffer or surface scaler descriptors
+without tool code:
+
+```c
+#include "zz9k/image_geometry.h"
+
+ZZ9KRect area = { left, top, width, height };
+ZZ9KRect draw;
+ZZ9KScaleImageClippedDesc desc;
+
+if (zz9k_image_choose_draw_rect_in_area(&area, image_w, image_h, &draw) &&
+    zz9k_image_build_clipped_scale_desc(&desc, surface.handle,
+                                        image_w, image_h,
+                                        &draw, &area,
+                                        ZZ9K_SCALE_BILINEAR)) {
+  ZZ9KScaleImageClipped(&desc);
+}
+```
+
+`zz9k/image.h` builds one-shot decode descriptors, image-session begin
+descriptors for surface, framebuffer or tile output, and bounded input feed
+descriptors.
+
+`zz9k/shared.h` copies CPU-side bytes into or out of `ZZ9KSharedBuffer.data`,
+clears ranges and compacts streaming input in a shared buffer. Each helper
+checks the range against the mapped buffer and uses volatile byte access:
+
+```c
+#include "zz9k/shared.h"
+
+if (!zz9k_shared_copy_to(&input, 0, bytes, byte_count)) {
+  /* handle bad shared-buffer range */
+}
+```
+
+`zz9k/crypto.h` looks up digest sizes and builds descriptors for plain
+hashes, HMAC, Poly1305, ChaCha20 streams, ChaCha20-Poly1305 and AES-GCM AEAD,
+X25519 and P-256 key exchange, P-256 key generation, modular exponentiation,
+and ECDSA-P256 and RSA signature verification:
+
+```c
+#include "zz9k/crypto.h"
+
+ZZ9KCryptoStreamDesc stream;
+
+if (zz9k_crypto_build_chacha20_desc(&stream, input.handle, 0,
+                                    input.length, output.handle, 0,
+                                    key.handle, 0, nonce.handle, 0, 1)) {
+  ZZ9KCryptoStream(&stream, &result);
+}
+```
+
+### Mailbox clients and resource ownership
+
+The mailbox has one completion ring, and nothing detects a second client that
+reads it directly. An old statically linked client that reads the ring itself
+can take a completion meant for the library and hang it. Install
+`zz9k.library` and `amissl.library` from the same release:
+`amissl.library` sends its SDK work through `zz9k.library`.
+
+Each task that opens the library gets a nonzero client id. The library writes
+it into reserved entry-flag bits (`ZZ9K_ENTRY_CLIENT_ID_MASK`) of every
+request that task makes, including the Voice API calls and the shared buffers
+they allocate. A task that never opened the library sends client 0 on every
+path; firmware treats its requests as unowned.
+
+On an opener's final `CloseLibrary()`, the library sends
+`ZZ9K_OP_CLIENT_RELEASE` and sends it again while the firmware answers
+`ZZ9K_STATUS_BUSY`, that is while the opener's sessions, streams and buffers
+are still finishing on the ARM. The firmware then frees what that opener
+owns. The library's service task also releases the opener record and client
+id of a task that ended without `CloseLibrary()`.
 
 A release touches only what the releasing opener owns. It stops the AX
 playback pump only when the pump plays that opener's media session or audio
-stream, so a tool that opens `zz9k.library` beside a player and closes it
-again leaves the player's audio running. Earlier firmware stopped the pump of
-a media session on any opener's release, which left the owner's audio bound
-with nothing retiring it: the output clock stopped and the player held its
-next picture indefinitely.
+stream, so a tool that opens and closes `zz9k.library` beside a player leaves
+the player's audio running.
 
-Revision 44 makes that tag cover every request the opener's task makes.
-Revisions 38 to 43 stamped it on `ZZ9KCall()` and `ZZ9KCallAsync()` only; the
-host helpers that wait for their reply, among them `ZZ9KVoiceOpen()`,
-`ZZ9KVoiceClose()` and `ZZ9KVoiceReset()` and the shared buffers an open
-allocates, sent client 0. A voice session was therefore owned by client 0
-whichever task opened it, the final `CloseLibrary()` never ended it, and the
-task could not send `ZZ9KCall()` uploads on its own session. From revision 44
-the Voice API calls and `ZZ9KCall()` carry the same id, so an opener can mix
-them on one session, and its release closes the session and frees its
-buffers. A task that never opened the library still sends client 0 on every
-path, so a worker without an opener keeps one id for both. Require
-`ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` (44) before an opener relies on
-either.
-
-The service task releases the opener record and the client id of a task that
-is gone without `CloseLibrary()`. Revision 42 added the voice engine calls at
-`-354` to `-384`. Revision 45 added `ZZ9KCryptoModPow()` at `-390`, where the
-vector table now ends: 61 public functions. Revision 46 changes no call: the
-library's interrupt server returns through an entry frame that sets the Z
-flag from its result, as Exec's server chain expects.
+Client ids need revision 38 (`ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM`).
+Revisions 38 to 43 stamped the id on `ZZ9KCall()` and `ZZ9KCallAsync()` only.
+The host helpers that wait for their reply, among them `ZZ9KVoiceOpen()`,
+`ZZ9KVoiceClose()` and `ZZ9KVoiceReset()`, and the buffers an open allocates,
+sent client 0. A voice session opened through them was owned by client 0, the
+final `CloseLibrary()` did not end it, and the opener could not upload to it
+with `ZZ9KCall()`. Require `ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` (44)
+before an opener mixes Voice API calls and `ZZ9KCall()` on one session or
+relies on its release to close the session.
 
 ## ARM app client
 
@@ -130,28 +278,26 @@ shipped as `Libs/aar.library`. Its portable API is in the
 It claims an app, maps its control block and its pair of queues with
 `mmu.library`, loads and starts the image, serves the requests the app posts,
 exchanges messages and input events, keeps the lease and closes the claim.
-`zz9k.library` (revision 36 or later) carries only the mailbox calls
-underneath it: `aar.library` opens it once, from its dispatcher process, and
+Underneath, it uses `zz9k.library` (revision 36 or later) for the mailbox
+calls only: `aar.library` opens it once, from its dispatcher process, and
 never drives the board registers itself.
 
-The library is built from two parts that the SDK build links into one
-`build/aar.library`:
+The SDK build links two parts into one `build/aar.library`:
 
-- the portable core, the AmigaOS shell and the probe, `client/src/aar_core.c`,
-  `aar_shell.c` and `aar_probe.c`, and the shared image rules
-  `loader/aar_image.c`, all of the aar repository (MIT), pinned in
+- the portable core, the AmigaOS shell and the probe (`client/src/aar_core.c`,
+  `aar_shell.c` and `aar_probe.c`) and the shared image rules
+  (`loader/aar_image.c`), all from the aar repository (MIT), pinned in
   `sdk/AAR_REF` (`sh scripts/fetch-aar.sh`);
 - the ZZ9000 platform layer, `sdk/amiga/src/aar_zz9000.[ch]` (GPL), which
   implements the platform interface `client/src/aar_plat.h` with the private
   mailbox operations of `zzapp_proto.h`, the board and `mmu.library`.
 
-See [LICENSING.md](../../LICENSING.md) for the linked library's licence and
+[LICENSING.md](../../LICENSING.md) gives the licence of the linked library and
 the permission for programs that call its vectors through the MIT headers.
-The packaged SDK
-ships those headers under `Developer/Include` (`proto/aar.h`,
+The SDK package ships those headers under `Developer/Include` (`proto/aar.h`,
 `libraries/aar.h`, `libraries/aar_zz9000.h`, the generated `clib`, `pragmas`
-and `inline` files, and `aar/app.h` and `aar/transport.h` they include) and
-`Developer/FD/aar_lib.fd`.
+and `inline` files, and the `aar/app.h` and `aar/transport.h` they include)
+and the FD file as `Developer/FD/aar_lib.fd`.
 
 ```c
 #include <proto/aar.h>
@@ -176,36 +322,38 @@ CloseLibrary(AARBase);
 
 `aar-run`, the reference launcher, and `libaarserve.a`, the serving loop it is
 built on, come from the same pinned checkout (`client/run` and `client/serve`,
-MIT) and link no code of this repository: they call `aar.library` through its
-vectors. `aar-run` serves an app's files, console, display, audio and input;
-it ships as `C/aar-run` with `Docs/aar-run.guide` as its manual, generated from
-[aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md). The loop
-installs the log sink with `AARSetLogSink`. `Developer/Lib/libaarserve.a` and
-`libraries/aar_serve.h` let a program embed the same loop.
+MIT). They link no code of this repository and call `aar.library` through its
+vectors. `aar-run` serves an app's files, console, display, audio and input.
+It ships as `C/aar-run`, with `Docs/aar-run.guide` as its manual, generated
+from [aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
+The loop installs the log sink with `AARSetLogSink`.
+`Developer/Lib/libaarserve.a` and `libraries/aar_serve.h` let a program embed
+the same loop.
 
-Points that matter to a caller:
+What a caller has to know:
 
-- Every buffer the card names (control block, queues, console,
-  file data, audio ring, load buffer) is a board offset (a token) in memory the
-  card allocated 8 KiB aligned and sized. The platform layer makes it
+- Every buffer the card names (control block, queues, console, file data,
+  audio ring, load buffer) is a board offset (a token) in memory that the card
+  allocated 8 KiB aligned and sized. The platform layer makes it
   cache-inhibited with `mmu.library` once per block (`CacheClearE`,
-  `SetProperties`, `RebuildTree`) and the core keeps the mapping for the
+  `SetProperties`, `RebuildTree`), and the core keeps the mapping for the
   claim. `mmu.library` 41 or later is opened at the first claim or map, so
   `AARQuery` works without it and `AAROpen` answers `AAR_E_NOSYS` when it is
   missing. `AARSharedMap` maps any other token, for example the counter block
-  an app publishes, and `AARSharedToken` is its inverse. `AARSharedUnmap` is
-  bookkeeping: the pages stay cache-inhibited, because restoring them costs
-  about 0.7 s a range.
-- `AARExt(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT)` ends with
-  `surface_alloc(bytes, &handle, &ptr)` and `surface_free(handle)`: a stable,
-  host-visible, cache-inhibited block of the card's shared heap
-  (`ZZ9KAllocShared` of the `zz9k.library` the platform layer already holds)
-  for a window or scaling surface, whose address never moves until it is freed,
-  so it holds no lock and can be published as an `AARSharedToken`. The size is
-  rounded up to whole 4 KiB granules, the base is granule-aligned and the
-  contents are cleared, so an alias of it exposes nothing else. The card does
-  not know the aliases a caller makes: free the handle after releasing them.
-  A handle left open is reclaimed when the library closes `zz9k.library`.
+  an app publishes, and `AARSharedToken` is its inverse. `AARSharedUnmap` only
+  does bookkeeping: the pages stay cache-inhibited, because restoring them
+  costs about 0.7 s per range.
+- The ZZ9000 extension table, `AARExt(AAR_PLATFORM_ZZ9000,
+  AAR_EXT_ZZ9000_CLIENT)`, ends with `surface_alloc(bytes, &handle, &ptr)` and
+  `surface_free(handle)`. They return a stable, host-visible, cache-inhibited
+  block of the card's shared heap (`ZZ9KAllocShared` of the `zz9k.library` the
+  platform layer already holds) for a window or scaling surface. Its address
+  does not move until it is freed, so it holds no lock and can be published as
+  an `AARSharedToken`. The size is rounded up to whole 4 KiB granules, the base
+  is granule-aligned and the contents are cleared, so an alias of it exposes
+  nothing else. The card does not know about aliases a caller makes: free the
+  handle after releasing them. A handle left open is reclaimed when the
+  library closes `zz9k.library`.
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
   `AARSetTags` with `AAR_TAG_SHARED_MIB` above it returns `AAR_E_INVAL`.
@@ -214,243 +362,84 @@ Points that matter to a caller:
 - The firmware enforces the
   [claim lease](../../docs/app-runtime.md#leases). The library requests
   `ZZAPP_CLIENT_LEASE_EXTENDED` unless `AAR_TAG_LEASE_EXTENDED` says otherwise.
-  It stores the counter of every open handle from a vertical-blank interrupt
-  server about every 100 ms, so an owner that is blocked for a long time (a
-  requester, `Forbid()`) does not lose its app. The interrupt renews only
-  while the library's dispatcher process (priority 5) has run in the last
-  5 s; if it is killed or starved, renewal stops and the card's own expiry is
-  the backstop. The dispatcher also finds owners that died without closing
-  their handles (about once a second) and stops and releases their claims. A
-  task must not rename itself while it owns a handle. A wedged but live owner
-  keeps its app alive.
-- `AARServiceNext()` returns the next request of the app
-  (file, console, display, audio) with its buffer already mapped, and moves
-  messages and logs in front of it aside. `AARServiceReply()` posts the
-  completion and rings the card's doorbell (`ZZAPP_OP_KICK`, coalesced,
-  asynchronous). The doorbell request belongs to the claim, so tasks that
-  serve different claims never share one. `AARSendMessage()` and
-  `AARPostEvent()` ring it too after each post that reaches the completion
-  queue, so a parked app is woken at once. `AAR_E_BUSY` means the completion
-  queue is full: try again. A request that does not arrive is not an error:
-  `AARServiceNext()` returns `AAR_E_BUSY` when none waits.
-- When firmware publishes its event block (`QUERY` `EVENTS`, see
-  [the runtime contract](../../docs/app-runtime.md#the-control-block-and-the-doorbell)), the platform layer maps it once,
-  cache-inhibited, at the first claim. The dispatcher reads one word of it
-  per pass (`events_sample`) and the 15 group words only when that word
-  moved; `claim_news` then answers from those samples, without touching the
-  card, whether a claim's group (record index / 32; records from 480 up use
-  the global count) changed since that claim last asked. A firmware without
-  the block reports 0 and the library polls every armed claim as before.
-- Messages are 32 bytes. Sending is credited: at most `AAR_MSG_CAPACITY`
-  (63) messages may be unconsumed by the app (`AAR_CB_MSG_CONSUMED`), else
-  `AAR_E_BUSY`. A message the app sends is held in the library's inbox of 64
+  A vertical-blank interrupt server stores the counter of every open handle
+  about every 100 ms, so an owner that is blocked for a long time (a
+  requester, `Forbid()`) keeps its app. The interrupt renews only while the
+  library's dispatcher process (priority 5) has run in the last 5 s. If the
+  dispatcher is killed or starved, renewal stops and the card's own expiry
+  ends the claim. About once a second the dispatcher also looks for owners
+  that died without closing their handles, and stops and releases their
+  claims. A task must not rename itself while it owns a handle. An owner that
+  is alive but stuck keeps its app alive.
+- `AARServiceNext()` returns the app's next request (file, console, display,
+  audio) with its buffer already mapped, and moves messages and logs in front
+  of it aside. `AARServiceReply()` posts the completion and rings the card's
+  doorbell (`ZZAPP_OP_KICK`, coalesced, asynchronous). The doorbell request
+  belongs to the claim, so tasks that serve different claims never share one.
+  `AARSendMessage()` and `AARPostEvent()` also ring it after each post that
+  reaches the completion queue, so a parked app wakes at once. `AAR_E_BUSY`
+  means the completion queue is full: try again. `AARServiceNext()` also
+  returns `AAR_E_BUSY` when no request is waiting; that is not an error.
+- When the firmware publishes its event block (`QUERY` `EVENTS`, see
+  [the runtime contract](../../docs/app-runtime.md#the-control-block-and-the-doorbell)),
+  the platform layer maps it once, cache-inhibited, at the first claim. The
+  dispatcher reads one word of it per pass (`events_sample`), and the 15 group
+  words only when that word moved. `claim_news` then answers from those
+  samples, without touching the card, whether a claim's group changed since
+  that claim last asked (the group is the record index / 32; records from 480
+  up use the global count). Firmware without the block reports 0, and the
+  library polls every armed claim.
+- Messages are 32 bytes. Sending is credited: at most `AAR_MSG_CAPACITY` (63)
+  messages may be unconsumed by the app (`AAR_CB_MSG_CONSUMED`), else
+  `AAR_E_BUSY`. A message the app sends waits in the library's inbox of 64
   until read. When that inbox is full, the next message stays at the SQ head
-  and the app sees `AAR_E_BUSY` once the queue fills. Nothing is dropped.
-  The caller must drain messages with `AARGetMessage()` as well as serve
-  requests: a request behind a held message cannot pass it and resumes only
-  after the caller takes messages. The counters of the library (`sq_blocked`
-  counts pump passes held at a full inbox) are in the ZZ9000 extension table,
-  `AARExt(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT)`, next to the list of
-  all claims on the card, the administrative release of any of them and the
-  lease test hook (the log sink is not in this table: it is the base call
-  `AARSetLogSink`). `list(cursor, &info)` returns the first
-  live claim whose slot is at or after `cursor` and puts that raw slot in
-  `info.index`; the next cursor is `info.index + 1` (passing `info.index`
-  again returns the same claim). It returns 0 when no claim is left.
-- **Events.** `AARPostEvent()` coalesces mouse motion (sums `dx` and `dy`
-  while the button state is the same) and drops the newest event when the
-  completion queue is full, counting it in `AAR_CB_EVENTS_DROPPED`.
-- **Ownership and stale claims.** A handle belongs to the task that opened
-  it; another task's call answers `AAR_E_OWNER` (only `AARMessageSignal` may
-  be called from any task). After `AARClose()`, or when any mailbox call
-  answers `AAR_E_STALE` (the card revoked the claim: lease lost, quarantine),
-  the library drops every pointer of the claim and answers `AAR_E_STALE` to
-  all later calls without touching the memory, which the card may reuse. A
-  handle pointer that was closed is looked up before it is used, so it
-  answers `AAR_E_STALE` and never crashes.
-- **Status** (`AARStatus()`) is read from the control block: state, end
-  reason, exit code, fault record, load progress, accounting. A caller passes
-  the size of the structure it wants, and a poll with `size = 16` reads three
-  words. It stays readable after the app ended, until the handle is closed.
-- **Audio.** `AARAudioRead()` takes frames, not samples or bytes. The library
-  attaches the ring when it sees the `AUDIO_OPEN` completion and detaches it
-  at `AUDIO_CLOSE`. The ring's indices are little-endian aligned 32-bit
-  words. Each is read or written with one long access so the app cannot see a
-  partial carry while the client advances its read index. Indices wrap modulo
-  2^32; the sample slot wraps at the ring's frame capacity.
+  and the app gets `AAR_E_BUSY` once the queue fills. Nothing is dropped. The
+  caller must drain messages with `AARGetMessage()` as well as serve requests:
+  a request behind a held message cannot pass it and resumes only after the
+  caller takes messages.
+- The library's counters (`sq_blocked` counts pump passes held at a full
+  inbox) are in the ZZ9000 extension table, next to the list of all claims on
+  the card, the administrative release of any of them and the lease test
+  hook. The log sink is not in this table; it is the base call
+  `AARSetLogSink`. `list(cursor, &info)` returns the first live claim whose
+  slot is at or after `cursor` and puts that slot in `info.index`. The next
+  cursor is `info.index + 1`; passing `info.index` again returns the same
+  claim. It returns 0 when no claim is left.
+- `AARPostEvent()` coalesces mouse motion (it sums `dx` and `dy` while the
+  button state stays the same). When the completion queue is full it drops
+  the newest event and counts it in `AAR_CB_EVENTS_DROPPED`.
+- A handle belongs to the task that opened it. A call from another task
+  answers `AAR_E_OWNER`; only `AARMessageSignal` may be called from any task.
+  After `AARClose()`, or when any mailbox call answers `AAR_E_STALE` (the card
+  revoked the claim after a lost lease or a quarantine), the library drops
+  every pointer of the claim and answers `AAR_E_STALE` to all later calls
+  without touching the memory, which the card may reuse. The library looks up
+  a closed handle pointer before using it, so it answers `AAR_E_STALE` instead
+  of crashing.
+- `AARStatus()` reads the control block: state, end reason, exit code, fault
+  record, load progress and accounting. The caller passes the size of the
+  structure it wants; a poll with `size = 16` reads three words. The status
+  stays readable after the app ended, until the handle is closed.
+- `AARAudioRead()` takes frames, not samples or bytes. The library attaches
+  the ring when it sees the `AUDIO_OPEN` completion and detaches it at
+  `AUDIO_CLOSE`. The ring's indices are little-endian aligned 32-bit words,
+  each read or written with one long access, so the app cannot see a partial
+  carry while the client advances its read index. Indices wrap modulo 2^32;
+  the sample slot wraps at the ring's frame capacity.
 
 `zz9k-app-echo-test <path-to-echo.elf> [count]` is the hardware smoke client.
 
 `zz9k-app-ringtest <path-to-ringflood.elf> [seconds] [MAXLAT=<ms>]` floods the
 app-to-host ring and checks every message, ping latency, and a counter word
-read through a cache-inhibited mapping; see step 12 of `zz9k-release-smoke.md`.
-Both are clients of `aar.library`. The host test `tests/aar_zz9000_test.c` runs
-the library's portable core and the ZZ9000 platform layer against the
-firmware's `zzapp_xport.c` (the same queue code at both ends) over a fake
-board.
-
-Use `zz9k_known_service_count()` / `zz9k_known_service_id()` to enumerate the
-SDK-known built-in service IDs when checking the firmware service registry.
-
-Capability helpers live in `zz9k/caps.h` and are also header-only:
-
-```c
-#include "zz9k/caps.h"
-
-uint32_t required = ZZ9K_CAP_SHARED_ALLOC | ZZ9K_CAP_IMAGE_DECODE;
-if (!zz9k_has_capabilities(caps.capability_bits, required)) {
-  uint32_t missing = zz9k_missing_capabilities(caps.capability_bits,
-                                               required);
-  printf("missing SDK caps: 0x%08lx\n", (unsigned long)missing);
-}
-```
-
-Use `zz9k_has_service_flags()` and `zz9k_missing_service_flags()` the same way
-for service descriptor flags returned by `ZZ9KQueryService()`.
-`zz9k_capability_name()` and `zz9k_service_flag_name()` return stable
-CLI-friendly names for known bits, or `0` for unknown bits:
-
-```c
-const char *name = zz9k_capability_name(ZZ9K_CAP_IMAGE_DECODE);
-if (name) {
-  printf("capability: %s\n", name);
-}
-```
-Use `zz9k_known_capability_count()` / `zz9k_known_capability_bit()` and
-`zz9k_known_service_flag_count()` / `zz9k_known_service_flag()` when a tool
-needs to enumerate all SDK-known bits without maintaining its own table.
-Use `zz9k_service_capability_mask()` and
-`zz9k_service_advertised_by_capabilities()` when a diagnostic wants to compare
-global firmware capabilities with explicit service descriptors.
-The reserved built-in service families now have explicit capability ownership:
-core/mailbox, memory, surface, gfx, image, audio, codec, storage, crypto,
-diagnostics, and module loading. Firmware should only advertise a service when
-the matching capability bit is set and `ZZ9KQueryService()` can return a stable
-descriptor for it.
-
-For release-pair hardware validation, run:
-
-```text
-zz9k-services --check-release
-```
-
-The command requires service discovery, queries the expected SDK v2 services,
-checks required capabilities, service flags, service version major, opcode base,
-and opcode count, and exits nonzero if the SDK and firmware do not match the
-current release contract. It also checks the capabilities the firmware
-advertises globally rather than per service; `AUDIO_STREAM_DRAIN`, which
-`mhizz9000.library` requires before it will allocate a decoder,
-`HOST_WINDOW_HEAP`, which Zorro 2 MHI and `mpega.library` staging allocate
-from, and, when running on Zorro 2, `APERTURE_LAYOUT`, which makes that
-mapping verifiable. Matched Zorro 3 firmware deliberately omits the Z2-only
-layout bit. Missing required bits are reported as
-`release missing firmware capabilities`. A
-matching firmware ends with:
-
-```text
-release check ok
-```
-
-For the broader package-level runtime smoke pass, use
-[`zz9k-release-smoke.md`](zz9k-release-smoke.md). It groups the shipped tools
-by service family and records the expected pass signal and failure routing for
-each check.
-
-Compression helpers live in `zz9k/compression.h`. They build the low-level
-shared-buffer descriptors used by archive and datatype tools without turning
-the SDK into an archive parser.
-
-Surface layout helpers live in `zz9k/surface.h`. They are header-only and are
-intended for callers that need to size SDK surfaces before calling
-`ZZ9KAllocSurfaceEx()`:
-
-```c
-#include "zz9k/surface.h"
-
-uint32_t pitch;
-uint32_t length;
-uint32_t format = zz9k_surface_native_rtg_format();
-
-if (zz9k_surface_layout(width, height, format, &pitch, &length)) {
-  ZZ9KAllocSurfaceEx(width, height, format, 0, pitch, &surface);
-}
-```
-
-`zz9k_surface_rect_fits()` and `zz9k_surface_rect_fits_bpp()` validate that a
-`ZZ9KRect` stays inside a surface's width/height/pitch/length bounds, including
-integer overflow checks.
-`zz9k_known_surface_flag_count()` / `zz9k_known_surface_flag()` and
-`zz9k_surface_flag_name()` provide stable names for surface metadata flags such
-as `cpu-visible`, `framebuffer`, and `arm-local`.
-
-The same header also includes descriptor builders for common surface operations:
-`zz9k_surface_build_fill_desc()`,
-`zz9k_surface_build_framebuffer_fill_desc()`,
-`zz9k_surface_build_copy_desc()`, and
-`zz9k_surface_build_framebuffer_backup_copy_descs()`.
-
-Color helpers in `zz9k/surface.h` pack fill colors for the firmware semantics:
-32-bit formats use logical `0xAARRGGBB`, `RGB565`/`RGB555` use packed 16-bit
-values, and indexed surfaces use the palette index.
-
-Image geometry helpers live in `zz9k/image_geometry.h`. They are header-only
-and mirror the rectangle math used by the SDK image tools, so datatypes and
-viewers can build framebuffer or surface scaler descriptors without depending
-on tool-private code:
-
-```c
-#include "zz9k/image_geometry.h"
-
-ZZ9KRect area = { left, top, width, height };
-ZZ9KRect draw;
-ZZ9KScaleImageClippedDesc desc;
-
-if (zz9k_image_choose_draw_rect_in_area(&area, image_w, image_h, &draw) &&
-    zz9k_image_build_clipped_scale_desc(&desc, surface.handle,
-                                        image_w, image_h,
-                                        &draw, &area,
-                                        ZZ9K_SCALE_BILINEAR)) {
-  ZZ9KScaleImageClipped(&desc);
-}
-```
-
-Image decode/session helpers live in `zz9k/image.h`. They build one-shot
-decode descriptors, image-session begin descriptors for surface/framebuffer/tile
-output, and bounded input feed descriptors.
-
-Shared-buffer helpers live in `zz9k/shared.h`. Use them when copying CPU-side
-bytes into or out of `ZZ9KSharedBuffer.data`, clearing ranges, or compacting
-streaming input within a shared buffer; they bounds-check the mapped buffer and
-preserve volatile byte access:
-
-```c
-#include "zz9k/shared.h"
-
-if (!zz9k_shared_copy_to(&input, 0, bytes, byte_count)) {
-  /* handle bad shared-buffer range */
-}
-```
-
-Crypto helpers live in `zz9k/crypto.h`. They provide digest-size lookup and
-descriptor builders for plain hashes, HMAC, Poly1305, ChaCha20 streams,
-ChaCha20-Poly1305 AEAD, X25519/P-256 key exchange, and ECDSA-P256/RSA signature
-verification:
-
-```c
-#include "zz9k/crypto.h"
-
-ZZ9KCryptoStreamDesc stream;
-
-if (zz9k_crypto_build_chacha20_desc(&stream, input.handle, 0,
-                                    input.length, output.handle, 0,
-                                    key.handle, 0, nonce.handle, 0, 1)) {
-  ZZ9KCryptoStream(&stream, &result);
-}
-```
+read through a cache-inhibited mapping; see step 12 of
+[the release smoke procedure](zz9k-release-smoke.md#procedure). Both are
+clients of `aar.library`. The host test `tests/aar_zz9000_test.c` runs the
+library's portable core and the ZZ9000 platform layer against the firmware's
+`zzapp_xport.c` (the same queue code at both ends) over a fake board.
 
 ## ABI map
 
-All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The service base identifies an opcode range; query the corresponding service before sending an optional opcode.
+All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The service base identifies an opcode range; query the service before sending an optional opcode.
 
 | Service | Base | Main capability | Public descriptor types |
 | --- | ---: | --- | --- |
@@ -462,37 +451,53 @@ All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The se
 | Codec | `0x0600` | `ZZ9K_CAP_COMPRESSION` | `ZZ9KDecompress*Desc` |
 | Crypto | `0x0800` | `ZZ9K_CAP_CRYPTO` | `ZZ9KCrypto*Desc` |
 | Diagnostics | `0x0900` | `ZZ9K_CAP_DIAGNOSTICS` | `ZZ9KDiag*Payload` |
+| Module | `0x0a00` | `ZZ9K_CAP_MODULES` | `ZZ9KModuleStatus*Payload` |
 | Video | `0x0b00` | `ZZ9K_CAP_VIDEO_DECODE` | `ZZ9KMediaSession*Desc` |
+| App | `0x0c00` | None | Private to `aar.library` ([ARM app client](#arm-app-client)) |
+| Console | `0x8200` | None | `ZZ9KConsoleEncodePayload` |
+
+The module service has no descriptor: `ZZ9KQueryService()` answers
+`ZZ9K_STATUS_NOT_FOUND` for it, and `ZZ9K_OP_MODULE_STATUS` works without
+one. The console encoder is a firmware service in the vendor range, used by
+AmiNetXDuo; `zz9k/abi.h` documents its request.
 
 ### Opcode map
 
 | Service | Opcodes |
 | --- | --- |
-| Core | `0x0000` NOP, `0x0001` QUERY_CAPS, `0x0002` PING, `0x0003` CANCEL, `0x0004` QUERY_SERVICE, `0x0005` QUERY_APERTURE_LAYOUT |
+| Core | `0x0000` NOP, `0x0001` QUERY_CAPS, `0x0002` PING, `0x0003` CANCEL, `0x0004` QUERY_SERVICE, `0x0005` QUERY_APERTURE_LAYOUT, `0x0006` CLIENT_RELEASE |
 | Memory | `0x0100` ALLOC_SHARED, `0x0101` FREE_SHARED, `0x0102` MEM_FILL, `0x0103` MEM_COPY |
 | Surface | `0x0200` ALLOC_SURFACE, `0x0201` FREE_SURFACE, `0x0202` MAP_FRAMEBUFFER_SURFACE, `0x0203` FILL_SURFACE, `0x0204` COPY_SURFACE, `0x0205` QUERY_PALETTE (Zorro III only) |
 | Image | `0x0400` SCALE_IMAGE, `0x0401` DECODE_JPEG, `0x0402` DECODE_PNG (one-shot; needs `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT`), `0x0403` DECODE_GIF (reserved; always `UNSUPPORTED`), `0x0404` IMAGE_SESSION_BEGIN, `0x0405` IMAGE_SESSION_FEED, `0x0406` IMAGE_SESSION_CLOSE, `0x0407` SCALE_IMAGE_CLIPPED, `0x0408` IMAGE_ANIMATION_FRAME_NEXT, `0x0409` IMAGE_ANIMATION_FRAME_PRESENT, `0x040a` IMAGE_ANIMATION_FRAME_RETIRE, `0x040b` IMAGE_ANIMATION_RESTART |
-| Audio | `0x0500` DECODE_MP3, `0x0501` MIX_AUDIO, `0x0502` RESAMPLE_AUDIO, `0x0503` STREAM_BEGIN, `0x0504` STREAM_FEED, `0x0505` STREAM_READ, `0x0506` STREAM_CLOSE, `0x0507` STREAM_PLAY, `0x0508` STREAM_STOP, `0x0509`–`0x050e` control and metering, `0x0512` FABRIC_STATE_GET, `0x0513` RING_ACQUIRE, `0x0514` RING_RELEASE, `0x0515` STREAM_GAIN, `0x0516` STREAM_BEGIN_EX, `0x0517` OUTPUT_CLOCK, `0x0518` VOICE_OPEN, `0x0519` VOICE_CLOSE, `0x051a` VOICE_RESET, `0x051b` VOICE_UPLOAD |
+| Audio | `0x0500` DECODE_MP3, `0x0501` MIX_AUDIO and `0x0502` RESAMPLE_AUDIO (not implemented; `UNSUPPORTED`), `0x0503` STREAM_BEGIN, `0x0504` STREAM_FEED, `0x0505` STREAM_READ, `0x0506` STREAM_CLOSE, `0x0507` STREAM_PLAY, `0x0508` STREAM_STOP, `0x0509`–`0x050e` control and metering, `0x050f`–`0x0511` reserved, `0x0512` FABRIC_STATE_GET, `0x0513` RING_ACQUIRE, `0x0514` RING_RELEASE, `0x0515` STREAM_GAIN, `0x0516` STREAM_BEGIN_EX, `0x0517` OUTPUT_CLOCK, `0x0518` VOICE_OPEN, `0x0519` VOICE_CLOSE, `0x051a` VOICE_RESET, `0x051b` VOICE_UPLOAD |
 | Codec | `0x0600` DECOMPRESS, `0x0601` DECOMPRESS_TEST, `0x0602` STREAM_BEGIN, `0x0603` STREAM_READ, `0x0604` STREAM_CLOSE, `0x0605` STREAM_FEED, `0x0606` DECOMPRESS_BATCH |
 | Crypto | `0x0800` HASH, `0x0801` STREAM, `0x0802` AEAD, `0x0803` KX, `0x0804` VERIFY, `0x0805` MODPOW |
 | Diagnostics | `0x0900` DIAG_READ, `0x0901` DIAG_TIMING, `0x0902` DIAG_SCHED, `0x0903` DIAG_MEMORY |
-| Module | `0x0a00` MODULE_STATUS |
+| Module | `0x0a00` MODULE_STATUS, `0x0a01` MINIGL_MODULE_ACQUIRE, `0x0a02` MINIGL_MODULE_RELEASE ([MiniGL module](../../docs/minigl-module.md)) |
 | Video | `0x0b00`–`0x0b03` reserved (retired video-session ops, answered `ZZ9K_STATUS_UNSUPPORTED`); `0x0b04`–`0x0b10` media-session begin/write/decode/audio-read/present/discard/status/audio-bind/audio-unbind/close/output-config/subpicture/refresh |
+| App | `0x0c00` QUERY, `0x0c01` CLAIM, `0x0c02` LOAD_BEGIN, `0x0c03` LOAD_CHUNK, `0x0c04` LOAD_END, `0x0c05` START, `0x0c06` STOP, `0x0c09` LIST, `0x0c0a` RELEASE, `0x0c0b` KICK |
+| Console | `0x8200` CONSOLE_ENCODE |
 
-The voice engine opcodes `0x0518` through `0x051b` dispatch in firmware on both buses. The audio service descriptor covers them (28 opcodes through `0x051b`) and sets `ZZ9K_SERVICE_FLAG_AUDIO_VOICE` and `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` on Zorro III and on Zorro II. See [zz9k-voice.md](zz9k-voice.md), whose Zorro II section describes the host-window limit there.
+Firmware answers an opcode it does not implement with
+`ZZ9K_STATUS_UNSUPPORTED`. The audio service descriptor covers 28 opcodes,
+through `0x051b`. The voice engine opcodes `0x0518` to `0x051b` work on both
+buses, and the descriptor sets `ZZ9K_SERVICE_FLAG_AUDIO_VOICE` and
+`ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` on Zorro III and on Zorro II. The
+Zorro II section of [zz9k-voice.md](zz9k-voice.md) describes the host-window
+limit there.
 
-`ZZ9K_OP_MODULE_STATUS` takes a 48-byte `ZZ9KModuleStatusRequestPayload`:
-the only nonzero field is the big-endian zero-based `index`. It returns a
+`ZZ9K_OP_MODULE_STATUS` takes a 48-byte `ZZ9KModuleStatusRequestPayload`
+whose only nonzero field is the big-endian, zero-based `index`. It returns a
 48-byte `ZZ9KModuleStatusPayload` with big-endian module ID, version, ABI,
 slot address, image and BSS sizes, state and `detail`; `name` is a
-NUL-terminated module name. `detail` is the strong reference count while
-loaded, otherwise the state reason (including a missing service ID for
-`REJECTED_SERVICE`). An index outside the fixed manifest returns
-`ZZ9K_STATUS_NOT_FOUND`.
+NUL-terminated module name. While the module is loaded, `detail` is the strong
+reference count. In other states it is the state reason, for
+`ZZ9K_MODULE_REJECTED_SERVICE` the missing service ID. An index outside the
+fixed manifest returns `ZZ9K_STATUS_NOT_FOUND`.
 
 ### Public descriptor layout
 
-The public descriptors use 32-bit fields. Builders in the named SDK header validate basic ranges and encode their matching mailbox payload.
+The public descriptors use 32-bit fields. The builders in the SDK helper headers check basic ranges and encode the matching mailbox payload.
 
 | Struct | Fields, in layout order | Header |
 | --- | --- | --- |
@@ -504,43 +509,116 @@ The public descriptors use 32-bit fields. Builders in the named SDK header valid
 | `ZZ9KAudioStreamBeginDesc` | MP3 ring handle/capacity, PCM ring handle/capacity, output rate/channels/format, low/high water, `flags` | `zz9k/abi.h` |
 | `ZZ9KDecompressDesc` | source handle/offset/length, destination handle/offset/capacity, `algorithm`, `flags` | `zz9k/abi.h` |
 | `ZZ9KCryptoHashDesc` | source handle/offset/length, destination handle/offset, key handle/offset/length, `algorithm`, `flags` | `zz9k/abi.h` |
+
+## Library calls
+
+The vector table has 61 public functions (`ZZ9K_LVO_FUNCTION_COUNT`), from
+`-30` to `-390`; the `ZZ9K_LVO_*` constants in `library_vectors.h` name each
+offset. Every call returns a `ZZ9K_STATUS_*` code, except `ZZ9KVoiceWrite()`,
+which returns the number of records it queued. A call added after the first
+revisions has a minimum-revision constant: check `lib_Revision` against it
+before calling (see [Library compatibility history](#library-compatibility-history)).
+
+| LVO | Call | Registers | Minimum revision |
+| ---: | --- | --- | --- |
+| `-30` | `ZZ9KQueryCaps(caps)` | a0 | None |
+| `-36` | `ZZ9KQueryService(service_id, service)` | d0, a0 | None |
+| `-42` | `ZZ9KPing(payload, payload_len, reply_payload, reply_len)` | a0, d0, a1, a2 | None |
+| `-48` | `ZZ9KCall(request, reply, timeout_ticks)` | a0, a1, d0 | None |
+| `-54` | `ZZ9KCallAsync(async, request, callback, user_data)` | a0, a1, a2, a3 | None |
+| `-60` | `ZZ9KCallAsyncBatch(asyncs, requests, count, callback, user_data, queued)` | a0, a1, d0, a2, a3, a4 | None |
+| `-66` | `ZZ9KPoll(max_completions, completed)` | d0, a0 | None |
+| `-72` | `ZZ9KAllocShared(length, alignment, flags, buffer)` | d0, d1, d2, a0 | None |
+| `-78` | `ZZ9KFreeShared(handle)` | d0 | None |
+| `-84` | `ZZ9KMemFill(handle, offset, length, value)` | d0, d1, d2, d3 | None |
+| `-90` | `ZZ9KMemCopy(dst_handle, dst_offset, src_handle, src_offset, length)` | d0, d1, d2, d3, d4 | None |
+| `-96` | `ZZ9KAllocSurface(width, height, format, flags, surface)` | d0, d1, d2, d3, a0 | None |
+| `-102` | `ZZ9KAllocSurfaceEx(width, height, format, flags, pitch, surface)` | d0, d1, d2, d3, d4, a0 | None |
+| `-108` | `ZZ9KFreeSurface(handle)` | d0 | None |
+| `-114` | `ZZ9KMapFramebufferSurface(surface)` | a0 | None |
+| `-120` | `ZZ9KScaleImage(desc)` | a0 | None |
+| `-126` | `ZZ9KReadDiag(diag)` | a0 | None |
+| `-132` | `ZZ9KCallAsyncMsg(async, request, reply_port)` | a0, a1, a2 | None |
+| `-138` | `ZZ9KCallAsyncBatchMsg(asyncs, requests, count, reply_port, queued)` | a0, a1, d0, a2, a3 | `ZZ9K_LIBRARY_MIN_REVISION_CALL_ASYNC_BATCH_MSG` (1) |
+| `-144` | `ZZ9KCancelAsync(async)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_CANCEL_ASYNC` (2) |
+| `-150` | `ZZ9KWaitAsync(async, timeout_polls, polls_run)` | a0, d0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_WAIT_ASYNC` (3) |
+| `-156` | `ZZ9KWaitAsyncBatch(asyncs, count, timeout_polls, completed, polls_run)` | a0, d0, d1, a1, a2 | `ZZ9K_LIBRARY_MIN_REVISION_WAIT_ASYNC_BATCH` (4) |
+| `-162` | `ZZ9KDecodeImage(opcode, desc, result)` | d0, a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_ACCEL_JOB_WRAPPERS` (5) |
+| `-168` | `ZZ9KCryptoHash(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_ACCEL_JOB_WRAPPERS` (5) |
+| `-174` | `ZZ9KCryptoHashBatch(descs, results, count, max_in_flight, timeout_ticks)` | a0, a1, d0, d1, d2 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_HASH_BATCH` (6) |
+| `-180` | `ZZ9KCryptoStream(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_STREAM` (7) |
+| `-186` | `ZZ9KCryptoStreamBatch(descs, results, count, max_in_flight, timeout_ticks)` | a0, a1, d0, d1, d2 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_STREAM_BATCH` (8) |
+| `-192` | `ZZ9KCryptoAead(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD` (9) |
+| `-198` | `ZZ9KCryptoAeadBatch(descs, results, count, max_in_flight, timeout_ticks)` | a0, a1, d0, d1, d2 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD_BATCH` (10) |
+| `-204` | `ZZ9KFillSurface(desc)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_SURFACE_OPS` (11) |
+| `-210` | `ZZ9KCopySurface(desc)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_SURFACE_OPS` (11) |
+| `-216` | `ZZ9KImageSessionBegin(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_SESSIONS` (13) |
+| `-222` | `ZZ9KImageSessionFeed(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_SESSIONS` (13) |
+| `-228` | `ZZ9KImageSessionClose(session, flags)` | d0, d1 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_SESSIONS` (13) |
+| `-234` | `ZZ9KScaleImageClipped(desc)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_SCALE_IMAGE_CLIPPED` (14) |
+| `-240` | `ZZ9KDecodeJpeg(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_TYPED_IMAGE_DECODE` (15) |
+| `-246` | `ZZ9KDecodePng(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_TYPED_IMAGE_DECODE` (15) |
+| `-252` | `ZZ9KDecodeGif(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_TYPED_IMAGE_DECODE` (15) |
+| `-258` | `ZZ9KDecodeMp3(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_DECODE` (21) |
+| `-264` | `ZZ9KAudioStreamBegin(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM` (22) |
+| `-270` | `ZZ9KAudioStreamFeed(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM` (22) |
+| `-276` | `ZZ9KAudioStreamRead(session, pcm_read, flags, result)` | d0, d1, d2, a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM` (22) |
+| `-282` | `ZZ9KAudioStreamClose(session, flags, result)` | d0, d1, a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM` (22) |
+| `-288` | `ZZ9KCryptoKeyExchange(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_KX` (23) |
+| `-294` | `ZZ9KCryptoVerify(desc, valid)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` (24) |
+| `-300` | `ZZ9KAudioStreamPlay(session, flags, result)` | d0, d1, a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_PLAYBACK` (25) |
+| `-306` | `ZZ9KAudioStreamStop(session, flags, result)` | d0, d1, a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_PLAYBACK` (25) |
+| `-312` | `ZZ9KQueryPalette(desc)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_QUERY_PALETTE` (28) |
+| `-318` | `ZZ9KAudioStreamSetGain(session, gain, flags, result)` | d0, d1, d2, a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_GAIN` (31) |
+| `-324` | `ZZ9KImageAnimationFrameNext(session, flags, result)` | d0, d1, a0 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION` (32) |
+| `-330` | `ZZ9KImageAnimationFramePresent(session, frame_token, flags, result)` | d0, d1, d2, a0 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION` (32) |
+| `-336` | `ZZ9KImageAnimationFrameRetire(session, frame_token, flags, result)` | d0, d1, d2, a0 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION` (32) |
+| `-342` | `ZZ9KImageAnimationRestart(session, flags, result)` | d0, d1, a0 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION` (32) |
+| `-348` | `ZZ9KAudioStreamBeginEx(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_EX` (33) |
+| `-354` | `ZZ9KVoiceOpen(desc, session)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-360` | `ZZ9KVoiceClose(session)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-366` | `ZZ9KVoiceReset(session)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-372` | `ZZ9KVoiceUpload(session, desc)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-378` | `ZZ9KVoiceWrite(session, records, count)` | a0, a1, d0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-384` | `ZZ9KVoiceGetStatus(session, status)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
+| `-390` | `ZZ9KCryptoModPow(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` (45) |
+
 ## Synchronous Calls
 
-Use high-level wrappers such as `ZZ9KQueryCaps()`, `ZZ9KPing()`,
+Use the high-level wrappers, such as `ZZ9KQueryCaps()`, `ZZ9KPing()`,
 `ZZ9KAllocShared()`, `ZZ9KAllocSurfaceEx()`, `ZZ9KScaleImage()`,
 `ZZ9KScaleImageClipped()`, `ZZ9KFillSurface()`, `ZZ9KCopySurface()`,
 `ZZ9KDecodeImage()`, `ZZ9KDecodeJpeg()`, `ZZ9KDecodePng()`,
-`ZZ9KDecodeGif()`,
-`ZZ9KImageSessionBegin()`, `ZZ9KImageSessionFeed()`,
-`ZZ9KImageSessionClose()`,
-`ZZ9KCryptoHash()`, `ZZ9KCryptoHashBatch()`,
-`ZZ9KCryptoStream()`, `ZZ9KCryptoStreamBatch()`, `ZZ9KCryptoAead()`, and
-`ZZ9KCryptoAeadBatch()` for normal calls. The resident library serializes
+`ZZ9KDecodeGif()`, `ZZ9KImageSessionBegin()`, `ZZ9KImageSessionFeed()`,
+`ZZ9KImageSessionClose()`, `ZZ9KCryptoHash()`, `ZZ9KCryptoHashBatch()`,
+`ZZ9KCryptoStream()`, `ZZ9KCryptoStreamBatch()`, `ZZ9KCryptoAead()` and
+`ZZ9KCryptoAeadBatch()`, for normal calls. The resident library serializes
 short mailbox submissions and completion-ring drains, but never holds that
 lock while a synchronous caller waits.
 
 `ZZ9KDecodePng()` works on firmware that advertises
 `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT` and returns `ZZ9K_STATUS_UNSUPPORTED`
-on older firmware. `ZZ9KDecodeGif()` returns `ZZ9K_STATUS_UNSUPPORTED` on all
-firmware: there is no GIF decoder. See Image Decode Jobs.
+on firmware without it. `ZZ9KDecodeGif()` always returns
+`ZZ9K_STATUS_UNSUPPORTED`: there is no GIF decoder. See
+[Image Decode Jobs](#image-decode-jobs).
 
-For an empty completion ring, synchronous calls poll its producer index for up
-to 250 microseconds. They then wait on their own completion signal, while a
-1 ms timer returns them to the drain path when no dispatcher is running (a
-DOS tick, 20 ms, would cost every reply slower than the poll window a whole
-tick: ZZPlay's per-frame calls then ran at half the frame rate). Another task
-can drain the ring while a caller waits; it routes that caller's reply to its
-pending record and signals the owner. The caller's timeout remains a
-wall-clock DOS-tick budget. Firmware normally answers in about 6 microseconds,
-so this avoids a tick-scale latency for short calls without making a slow call
-block another task's submission. A completion interrupt that reaches the
-dispatcher while another task holds the transport lock is not dropped: the
-dispatcher signals itself again, up to 200 consecutive times, and the
-vertical-blank tick remains the backstop.
+When the completion ring is empty, a synchronous call polls its producer index
+for up to 250 microseconds. Firmware normally answers in about 6
+microseconds, so short calls finish inside that window. After it, the caller
+sleeps on its own completion signal. When no dispatcher is running, a 1 ms
+timer wakes it to drain the ring itself; a DOS tick (20 ms) would add up to a
+whole tick to every reply that missed the poll window. Another task can drain
+the ring while a caller waits: it routes that caller's reply to its pending
+record and signals the owner. The caller's timeout stays a wall-clock budget
+in DOS ticks. A slow call does not block another task's submission.
 
-The first synchronous call that outlasts the poll window starts the dispatcher
-if it is not running, with the transport lock released, so the card's
-completion interrupt drains the ring and signals the sleeping owner. A
+A completion interrupt that reaches the dispatcher while another task holds
+the transport lock is not lost: the dispatcher signals itself again, up to 200
+times in a row, and after that the vertical-blank tick picks it up.
+
+The first synchronous call that outlasts the poll window starts the
+dispatcher if it is not running, with the transport lock released, so the
+card's completion interrupt drains the ring and signals the sleeping owner. A
 dispatcher that cannot start is not retried on every call; the 1 ms timer
 keeps working without it.
 
@@ -551,25 +629,23 @@ if (ZZ9KQueryCaps(&caps) != ZZ9K_STATUS_OK) {
 }
 ```
 
-For custom service calls, fill a `ZZ9KRequest` and call `ZZ9KCall()`.
+For other service calls, fill a `ZZ9KRequest` and call `ZZ9KCall()`.
 
 ### Raw host contexts and completion IRQs
 
-`zz9k_open(ZZ9KContext **ctx)` discovers and opens a board context. `zz9k_attach_mailbox(ZZ9KContext **ctx, const ZZ9KBoard *board, volatile ZZ9KMailboxDescriptor *mailbox, volatile uint16_t *doorbell, volatile uint16_t *irq_ack)` attaches a context to already-known transport addresses. Close either with `zz9k_close()`.
+`zz9k_open(ZZ9KContext **ctx)` discovers and opens a board context. `zz9k_attach_mailbox(ZZ9KContext **ctx, const ZZ9KBoard *board, volatile ZZ9KMailboxDescriptor *mailbox, volatile uint16_t *doorbell, volatile uint16_t *irq_ack)` attaches a context to transport addresses the caller already knows. Close either with `zz9k_close()`.
 
-The static library transport inside `zz9k_open()` requires revision
-`ZZ9K_LIBRARY_MIN_REVISION_STATIC_PROXY` (36). Revisions 34 and 35 expose
-the same LVOs, but a synchronous convenience call such as `ZZ9KPing()`
-discards a nonmatching reply instead of forwarding it to the resident
-pending-request registry. A proxied asynchronous request can then remain
-pending indefinitely. An older resident returns `ZZ9K_STATUS_LIBRARY_TOO_OLD`.
+The static library transport inside `zz9k_open()` requires library revision
+`ZZ9K_LIBRARY_MIN_REVISION_STATIC_PROXY` (36) and returns
+`ZZ9K_STATUS_LIBRARY_TOO_OLD` with an older resident library. Revisions 34
+and 35 have the same LVOs, but a synchronous call such as `ZZ9KPing()` there
+discards a reply that is not its own instead of forwarding it to the resident
+pending-request registry, so a proxied asynchronous request can stay pending
+forever.
 
-Raw contexts poll by default. `zz9k_arm_completion_irq(ctx)` makes `zz9k_call()` wait on the SDK completion interrupt when firmware advertises `ZZ9K_CAP_IRQ_COMPLETION`; it returns `ZZ9K_STATUS_UNSUPPORTED` on the host or without that capability. The arming task is the wake target, so one task must own every armed call. Use `zz9k_disarm_completion_irq()` to reverse it. An armed wait is bounded by a context offload budget set with `zz9k_set_offload_timeout_ms()`, or by `ENV:ZZ9K_SYNC_WAIT_TIMEOUT_MS` (default 5 seconds), read once per context. A slow call serializes the shared mailbox lock until it completes or times out.
+Raw contexts poll by default. `zz9k_arm_completion_irq(ctx)` makes `zz9k_call()` wait on the SDK completion interrupt when the firmware advertises `ZZ9K_CAP_IRQ_COMPLETION`; it returns `ZZ9K_STATUS_UNSUPPORTED` on the host or without that capability. The arming task is the wake target, so one task must own every armed call. `zz9k_disarm_completion_irq()` reverses it. An armed wait is bounded by the context's offload budget, set with `zz9k_set_offload_timeout_ms()`, or else by `ENV:ZZ9K_SYNC_WAIT_TIMEOUT_MS` (default 5 seconds), read once per context. A slow call holds the shared mailbox lock until it completes or times out.
 
-
-
-Prefer the typed request builders in `zz9k/request.h` over hand-packing
-mailbox payload bytes:
+The typed request builders in `zz9k/request.h` fill mailbox payloads for you:
 
 ```c
 #include "zz9k/request.h"
@@ -579,13 +655,12 @@ zz9k_request_ping(&request, (const uint8_t *)"ping", 4);
 ZZ9KCall(&request, &reply, ZZ9K_DEFAULT_TIMEOUT_TICKS);
 ```
 
-The builders clear the request, set the opcode/inline-payload flags, validate
+The builders clear the request, set the opcode and inline-payload flags, check
 basic arguments, and encode multi-byte payload fields in the mailbox byte
-order. They are header-only so Amiga-side tools can use them without linking an
-extra helper object.
+order. They are header-only, so Amiga tools can use them without linking a
+helper object.
 
-Async callers can pair request builders with typed reply decoders from
-`zz9k/reply.h`:
+Async callers can decode replies with the typed decoders in `zz9k/reply.h`:
 
 ```c
 #include "zz9k/reply.h"
@@ -596,32 +671,37 @@ if (zz9k_reply_caps(&async.reply, &caps) == ZZ9K_STATUS_OK) {
 }
 ```
 
-The decoders check completion status, expected opcode, payload length, and
-mailbox byte order before filling public SDK structs.
+The decoders check the completion status, expected opcode, payload length
+and mailbox byte order before they fill the public SDK structs.
 
 ## Shared-Buffer Allocation Flags
 
-`ZZ9KAllocShared(length, alignment, flags, buffer)` accepts `enum ZZ9KAllocFlags` (library revision 26+, `ZZ9K_LIBRARY_MIN_REVISION_ALLOC_FLAGS`).
+`ZZ9KAllocShared(length, alignment, flags, buffer)` accepts `enum ZZ9KAllocFlags` from library revision 26 (`ZZ9K_LIBRARY_MIN_REVISION_ALLOC_FLAGS`).
 
 | Flag | Value | Effect and limit |
 | --- | ---: | --- |
-| `ZZ9K_ALLOC_HOST_WINDOW` | `1U << 0` | Requires CPU-visible memory. Zorro III ignores the bit because the shared heap is mapped. On a matched Zorro II stack, the library validates the returned range against the acknowledged aperture layout and AutoConfig size. With generation-2 firmware the 2 MB and 4 MB profiles provide a 16 KiB host heap and the software-ready 8 MB profile provides 80 KiB, because each profile reserves 48 KiB of its former heap for the Zorro II audio direct ring (see [Zorro II service support](zz9k-zorro2-services.md)). Generation-1 firmware provided 64 KiB and 128 KiB. Firmware without layout support retains the historical fixed 4 MB behavior, so a legacy 2 MB request returns `ZZ9K_STATUS_UNSUPPORTED` before a mailbox request. Rejected returned allocations are freed on the card. |
-| `ZZ9K_ALLOC_CARD_ONLY` | `1U << 1` | Keeps the allocation card-side. `ZZ9KSharedBuffer.data` is `NULL`, as for `ZZ9K_SURFACE_FLAG_ARM_LOCAL` surfaces. Use it for handle-only buffers such as audio rings. It avoids the Zorro II 4 MB board-window limit. |
+| `ZZ9K_ALLOC_HOST_WINDOW` | `1U << 0` | Requires CPU-visible memory. Zorro III ignores the bit because all of the shared heap is mapped there. On a matched Zorro II stack, the library checks the returned range against the acknowledged aperture layout and the AutoConfig size. With generation-2 firmware, the 2 MB and 4 MB profiles provide a 16 KiB host heap and the 8 MB profile 80 KiB, because each profile reserves 48 KiB for the Zorro II audio direct ring (see [Zorro II service support](zz9k-zorro2-services.md)). Generation-1 firmware provided 64 KiB and 128 KiB. Firmware without layout support keeps a fixed 4 MB layout, so a HOST_WINDOW request on a 2 MB board returns `ZZ9K_STATUS_UNSUPPORTED` before any mailbox request. The library frees a returned allocation it rejects on the card. Firmware support: `ZZ9K_CAP_HOST_WINDOW_HEAP`. |
+| `ZZ9K_ALLOC_CARD_ONLY` | `1U << 1` | Keeps the allocation card-side. `ZZ9KSharedBuffer.data` is `NULL`, as for `ZZ9K_SURFACE_FLAG_ARM_LOCAL` surfaces. Use it for buffers used by handle only, such as audio rings. It avoids the Zorro II 4 MB board-window limit. |
+| `ZZ9K_ALLOC_MEDIA` | `1U << 2` | Zorro III only (`ZZ9K_CAP_MEDIA_INPUT`, `ZZ9K_SERVICE_FLAG_MEMORY_MEDIA_INPUT`); Zorro II answers `ZZ9K_STATUS_UNSUPPORTED`. Requires `ZZ9K_ALLOC_CARD_ONLY` and no `ZZ9K_ALLOC_HOST_WINDOW`. Allocates owner-tracked storage from the card pool's 64 MiB media-input class instead of the shared heap, for media files preloaded to the card. The length is at most 64 MiB and the alignment at most 64 KiB; anything else returns `ZZ9K_STATUS_BAD_REQUEST`. |
 
-`ZZ9K_CAP_APERTURE_LAYOUT` advertises a queryable aperture mapping. `zz9k_query_aperture_layout()` returns the validated layout of either generation; the generation is in the profile word.
-`zz9k_read_diag_memory()` reports the layout state and host-heap total, free,
-largest-block, allocation, and invalid-slot counters used by `zz9k-info`.
+`ZZ9K_CAP_APERTURE_LAYOUT` advertises a layout that can be queried. `zz9k_query_aperture_layout()` returns the checked layout of either generation; the generation is in the profile word.
+`zz9k_read_diag_memory()` reports the layout state and the host-heap total,
+free, largest-block, allocation and invalid-slot counters that `zz9k-info`
+prints.
 
-Keep host-window allocations small and short-lived: the Zorro 2 heap is
-shared by every host-visible SDK client (the MHI driver's feed staging,
-mpega's staging + compact PCM ring, 32 KiB image-view staging, archive stream
-chunks, datatype tiles, and crypto scratch). Card-only rings do not consume
-this window.
+Keep host-window allocations small and short-lived. Every host-visible SDK
+client shares the Zorro II heap: the MHI driver's feed staging, mpega's
+staging and compact PCM ring, 32 KiB image-view staging, archive stream
+chunks, datatype tiles and crypto scratch. Card-only rings do not use it.
+
+`ZZ9KMemFill()` fills `length` bytes of a shared buffer from `offset` with
+`value`, and `ZZ9KMemCopy()` copies between two shared buffers; both run on
+the card. `ZZ9KFreeShared()` frees a buffer by handle.
 
 ## Surface Jobs
 
-SDK v2 exposes zero-copy surface primitives for ARM-side operations on SDK
-surfaces, including the mapped RTG framebuffer surface:
+SDK v2 has zero-copy surface operations that run on the ARM, on SDK surfaces
+and on the mapped RTG framebuffer surface (`ZZ9KMapFramebufferSurface()`):
 
 ```c
 #include "zz9k/surface.h"
@@ -635,108 +715,103 @@ if (zz9k_surface_build_framebuffer_fill_desc(
 }
 ```
 
-`ZZ9KFillSurface()` stores the logical `0xAARRGGBB` color in the destination
-surface byte order. `ZZ9KCopySurface()` copies a rectangle between same-format
-surfaces and supports framebuffer handles as either source or destination.
-Callers should query `ZZ9K_CAP_SURFACE_OPS` or the surface service descriptor
-before using these operations.
+`ZZ9KFillSurface()` stores the logical `0xAARRGGBB` colour in the destination
+surface's byte order. `ZZ9KCopySurface()` copies a rectangle between surfaces
+of the same format; either side can be the framebuffer handle. Check
+`ZZ9K_CAP_SURFACE_OPS` or the surface service descriptor before using these
+operations.
 
-Surface format names describe memory byte order at increasing addresses. The
-native 32-bit RTG framebuffer format is `ZZ9K_SURFACE_FORMAT_BGRA8888`, matching
-the BGRA mode advertised by the Picasso96 driver. ARGB and RGBA remain valid
-offscreen SDK formats, but direct-to-RTG decoders and blits should prefer BGRA
-to avoid swizzling. SDK callers can use `zz9k_surface_native_rtg_format()` and
-`zz9k_surface_is_native_rtg_format()` instead of hard-coding that choice.
+Surface format names give the memory byte order at increasing addresses. The
+native 32-bit RTG framebuffer format is `ZZ9K_SURFACE_FORMAT_BGRA8888`, the
+BGRA mode the Picasso96 driver advertises. ARGB and RGBA are valid offscreen
+SDK formats, but decoders and blits that write to the RTG screen should use
+BGRA to avoid swizzling. `zz9k_surface_native_rtg_format()` and
+`zz9k_surface_is_native_rtg_format()` save hard-coding that choice.
 
-When the system is running in an RTG mode, the active framebuffer is already
-card-side DDR3 memory managed by the same firmware used by Picasso96. Graphics
-operations should therefore stay ARM-side whenever possible: copy, fill, scale,
-decode, and restore through SDK surfaces or the framebuffer handle rather than
-round-tripping pixels through m68k-visible host memory.
+In an RTG screen mode the active framebuffer is already card-side DDR3,
+managed by the same firmware as Picasso96. Keep graphics work on the ARM where
+possible: copy, fill, scale, decode and restore through SDK surfaces or the
+framebuffer handle instead of moving pixels through m68k-visible memory.
 
-Large temporary graphics surfaces can be requested with
-`ZZ9K_SURFACE_FLAG_ARM_LOCAL`. These surfaces are valid SDK surface handles for
-ARM-side copy/fill/scale/decode work, but they are not mapped into the Amiga CPU
-address space and `ZZ9KSurface.data` may be `NULL`. Use this for scratch
-framebuffer snapshots and other card-local work that does not need direct m68k
-pixel access. Firmware must reserve the ARM-local heap separately from RTG
-scratch areas, because Picasso96 template and sprite uploads also use card-side
-DDR.
+`ZZ9K_SURFACE_FLAG_ARM_LOCAL` requests a large temporary surface. It is a
+valid SDK surface handle for copy, fill, scale and decode on the ARM, but it is
+not mapped into the Amiga CPU address space and `ZZ9KSurface.data` may be
+`NULL`. Use it for framebuffer snapshots and other card-local scratch work
+that needs no m68k pixel access. Firmware must reserve the ARM-local heap
+apart from RTG scratch areas, because Picasso96 template and sprite uploads
+also use card-side DDR.
 
-The `zz9k-surfaceops` tool is the real-card smoke test. On AmigaOS it opens an
-Intuition window and targets the window's inner rectangle for diagnostics. It
-saves a guarded framebuffer rectangle into an ARM-local backup surface, fills
-an inner framebuffer rectangle, fills an ARM-local source surface, copies that
-source to the framebuffer, and restores the guarded rectangle with another
-ARM-side surface copy. The `zz9k-surfaceops` diagnostic still uses absolute
-framebuffer coordinates after choosing that rectangle, so it is not
-layer-aware: it can draw over another window that is moved in front of the test
-window. Do not use that drawing model for release viewer or DataType rendering.
+`zz9k-surfaceops` is the real-card smoke test. On AmigaOS it opens an
+Intuition window and works on the window's inner rectangle. It saves a guarded
+framebuffer rectangle to an ARM-local backup surface, fills an inner
+framebuffer rectangle, fills an ARM-local source surface, copies that source to
+the framebuffer, and restores the guarded rectangle with another ARM surface
+copy. After choosing the rectangle it uses absolute framebuffer coordinates and
+ignores layers, so it can draw over a window moved in front of it. Do not use
+that drawing model for viewers or datatypes.
 
-The `zz9k-bench` tool measures a 1280x720 BGRA8888 ARM-local surface copy as
-`ARM local copy`. This path is intended to track RTG-sized card-local bandwidth:
-the benchmark fills and copies SDK surfaces entirely on the ARM/DDR3 side and
-does not require those pixels to be mapped into m68k address space.
+`zz9k-bench` measures a 1280x720 BGRA8888 ARM-local surface copy as
+`ARM local copy`. It fills and copies the surfaces entirely on the ARM and
+DDR3 side, without mapping the pixels into m68k address space, so the line
+tracks card-local bandwidth at RTG sizes.
 
-The complementary direction is measured by the `CPU shared write 16K` and
-`CPU shared write 256K` lines: the Amiga's own CPU running `memcpy` from local
-RAM into a shared buffer over the Zorro bus. Unlike `ARM local copy` (which
-never crosses the bus) and `ARM mem copy` (which runs on the card), these lines
-capture the bandwidth the 68k side actually pays to push bytes to the card;
-the host-side per-frame budget for any 68k→ARM broadcast protocol (game state,
-offload payloads). The small block exposes per-transfer overhead; the large
-block shows the sustained Zorro write ceiling. Expect these to be far slower
-than the card-local lines, and to vary strongly with the host's Zorro
-implementation (Zorro II vs III, accelerator bus bridges).
+The `CPU shared write 16K` and `CPU shared write 256K` lines measure the other
+direction: the Amiga CPU running `memcpy` from local RAM into a shared buffer
+over the Zorro bus. `ARM local copy` never crosses the bus and `ARM mem copy`
+runs on the card; these two lines show what the 68k pays to push bytes to the
+card, which bounds any per-frame 68k-to-ARM transfer such as game state or
+offload payloads. The small block shows the per-transfer overhead and the
+large block the sustained Zorro write rate. Expect them to be much slower than
+the card-local lines and to vary with the host's Zorro implementation (Zorro
+II or III, accelerator bus bridges).
 
 ### Diagnostics
 
-`ZZ9KReadDiag(ZZ9KDiagInfo *diag)` returns completion counters, last status, pending request count, shared-buffer and heap usage, mailbox location and ring size. Library revision 12 (`ZZ9K_LIBRARY_MIN_REVISION_DIAG_SURFACES`) appends `surfaces_used` and `allocator_invalid_slots`; require that revision before reading those fields.
+`ZZ9KReadDiag(ZZ9KDiagInfo *diag)` returns completion counters, the last status, the pending request count, shared-buffer and heap usage, and the mailbox location and ring size. Library revision 12 (`ZZ9K_LIBRARY_MIN_REVISION_DIAG_SURFACES`) appends `surfaces_used` and `allocator_invalid_slots`; require that revision before reading those fields.
 
 ### Palette query
 
-`ZZ9KQueryPalette()` reads the display-global INDEX8 CLUT into a caller-provided shared buffer. Set `ZZ9KPaletteQueryDesc.start` and `count` (at most `ZZ9K_PALETTE_MAX_ENTRIES`) and provide room for `count * ZZ9K_PALETTE_ENTRY_BYTES`. Entries are consecutive `0x00RRGGBB` words because the full 256-entry table does not fit in the 48-byte reply. `desc.surface` is reserved for future per-surface tables and does not select a palette. `ZZ9K_PALETTE_QUERY_FLAG_SECONDARY` is reserved; firmware returns `ZZ9K_STATUS_UNSUPPORTED` because it does not shadow the secondary CLUT. Require `ZZ9K_LIBRARY_MIN_REVISION_QUERY_PALETTE` and `ZZ9K_SERVICE_FLAG_SURFACE_PALETTE_QUERY`.
+`ZZ9KQueryPalette()` reads the display-global INDEX8 CLUT into a caller-provided shared buffer. Set `ZZ9KPaletteQueryDesc.start` and `count` (at most `ZZ9K_PALETTE_MAX_ENTRIES`) and provide room for `count * ZZ9K_PALETTE_ENTRY_BYTES`. The entries are consecutive `0x00RRGGBB` words; they go to a buffer because the 256-entry table does not fit in the 48-byte reply. `desc.surface` is reserved for per-surface tables and does not select a palette. `ZZ9K_PALETTE_QUERY_FLAG_SECONDARY` is reserved; the firmware returns `ZZ9K_STATUS_UNSUPPORTED` for it because it does not shadow the secondary CLUT. Require `ZZ9K_LIBRARY_MIN_REVISION_QUERY_PALETTE` and `ZZ9K_SERVICE_FLAG_SURFACE_PALETTE_QUERY`.
 
-The palette query is Zorro III only. Firmware shadows the CLUT only from the upload path the Zorro III RTG driver uses, so on Zorro II the shadow never fills. A Zorro II card does not advertise `ZZ9K_SERVICE_FLAG_SURFACE_PALETTE_QUERY`, and `ZZ9K_OP_QUERY_PALETTE` returns `ZZ9K_STATUS_UNSUPPORTED` there whatever the arguments are. The shadow is cleared at card init and at an Amiga reset. Otherwise it follows the palette uploads, so it matches the display CLUT, which a video mode change does not clear.
+The palette query works on Zorro III only. The firmware shadows the CLUT only on the upload path the Zorro III RTG driver uses, so on Zorro II the shadow never fills. A Zorro II card does not advertise `ZZ9K_SERVICE_FLAG_SURFACE_PALETTE_QUERY`, and `ZZ9K_OP_QUERY_PALETTE` returns `ZZ9K_STATUS_UNSUPPORTED` there whatever the arguments. The shadow is cleared at card init and at an Amiga reset. After that it follows the palette uploads, so it matches the display CLUT, which a video mode change does not clear.
 
 ## Image Scaling
 
-`ZZ9KScaleImage()` scales a same-format source surface into another SDK surface
-or the mapped framebuffer. Firmware that advertises
+`ZZ9KScaleImage()` scales a source surface into another SDK surface of the
+same format or into the mapped framebuffer. Firmware that advertises
 `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565` also converts BGRA8888
-sources to RGB565 or RGB555 destinations while scaling, allowing viewers to
-render into 16-bit and 15-bit RTG framebuffers. `ZZ9K_SCALE_NEAREST` is the
-compatibility path. Firmware builds with the bilinear scaler also accept
-`ZZ9K_SCALE_BILINEAR` for 32-bit formats and for the advertised BGRA-to-RGB15/16
-conversion. Bicubic and Lanczos constants are reserved but still return
-`UNSUPPORTED`.
-Programs can check `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BILINEAR` on the image
-service descriptor before submitting bilinear jobs, or use
+sources to RGB565 or RGB555 destinations while scaling, so viewers can draw
+on 16-bit and 15-bit RTG screens. `ZZ9K_SCALE_NEAREST` always works. Firmware
+with the bilinear scaler also accepts `ZZ9K_SCALE_BILINEAR` for 32-bit formats
+and for the BGRA-to-RGB15/16 conversion. The bicubic and Lanczos constants are
+reserved and return `UNSUPPORTED`. Check
+`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BILINEAR` on the image service descriptor
+before submitting bilinear jobs, or use
 `zz9k_image_scale_filter_supported_by_service()`.
 
-`ZZ9KScaleImageClipped()` uses the same full source and destination rectangle
-model, but also takes a destination clip rectangle. The ARM scaler intersects
-the destination with the clip before writing pixels, while preserving the
-mapping that would have been used for the full destination rectangle. This is
-the foundation for windowed redraw and damage-region handling where raw ARM
-framebuffer writes must stay inside the currently valid visible region.
-Programs should check clipped-scale support before using it. The helper
+`ZZ9KScaleImageClipped()` takes the same full source and destination
+rectangles plus a destination clip rectangle. The scaler intersects the
+destination with the clip before writing pixels and keeps the mapping of the
+full destination rectangle. Windowed redraw and damage-region handling use it
+to keep framebuffer writes inside the visible region. It requires
+`ZZ9K_LIBRARY_MIN_REVISION_SCALE_IMAGE_CLIPPED` and
+`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_CLIPPED`.
 `zz9k_image_service_supports_clipped_scale()` checks both the clipped-scale
 opcode count and the filter-specific service flags.
 
-The public `zz9k/image_geometry.h` helper provides `ZZ9KRect`,
+`zz9k/image_geometry.h` provides `ZZ9KRect`,
 `zz9k_image_fit_size_to_area()`, `zz9k_image_choose_draw_rect_in_area()`,
 `zz9k_image_build_framebuffer_scale_desc()`,
 `zz9k_image_build_surface_scale_desc()`,
 `zz9k_image_build_clipped_scale_desc()`,
-`zz9k_image_build_surface_clipped_scale_desc()`, and
-`zz9k_image_count_scale_slices()`. It also exposes service-check helpers for
-filter and clipped-scale support. Use these for datatype/window redraw paths:
-they preserve the full image-to-window mapping while optionally restricting
-writes to the current valid clip rectangle. The default SDK slice size is
-`ZZ9K_IMAGE_SCALE_DEFAULT_SLICE_ROWS`, currently 96 destination rows.
+`zz9k_image_build_surface_clipped_scale_desc()` and
+`zz9k_image_count_scale_slices()`, plus the service checks for filter and
+clipped-scale support. Use them for datatype and window redraws: they keep
+the full image-to-window mapping and can restrict writes to the current clip
+rectangle. The default slice size, `ZZ9K_IMAGE_SCALE_DEFAULT_SLICE_ROWS`, is
+96 destination rows.
 
-`zz9k-scaletest` can exercise both paths on hardware:
+`zz9k-scaletest` tests both paths on hardware:
 
 ```sh
 zz9k-scaletest --nearest
@@ -744,18 +819,19 @@ zz9k-scaletest --bilinear
 zz9k-scaletest --clip --bilinear
 ```
 
-The clipped `zz9k-scaletest` path builds its framebuffer descriptor through the
-same public image geometry helper, so it is a small real-hardware smoke test for
-the API shape that datatype and viewer code should use.
+The `--clip` path builds its framebuffer descriptor with the same public
+helper, so it is a small hardware test of the calls datatype and viewer code
+should use.
 
 ## Image Decode Jobs
 
-SDK v2 defines a shared-buffer to surface image decode job shape. Firmware
+The image service decodes from a shared buffer into a surface. Firmware
 decodes JPEG with libjpeg-turbo into 32-bit SDK surfaces. PNG decodes through
-libpng, either as a streaming image session or, on firmware that advertises
-`ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT`, as a one-shot job (see One-shot PNG
-below). The GIF opcode (`ZZ9K_OP_DECODE_GIF`, `0x0403`) is reserved: the
-firmware has no GIF decoder and always returns `ZZ9K_STATUS_UNSUPPORTED`.
+libpng, as a streaming image session or, on firmware that advertises
+`ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT`, as a one-shot job (see
+[One-shot PNG](#one-shot-png)). The GIF opcode (`ZZ9K_OP_DECODE_GIF`,
+`0x0403`) is reserved: the firmware has no GIF decoder and always returns
+`ZZ9K_STATUS_UNSUPPORTED`.
 
 ```c
 ZZ9KImageDecodeDesc desc;
@@ -771,12 +847,12 @@ if (zz9k_image_build_decode_desc(&desc, compressed_buffer.handle, 0,
 
 Synchronous callers can use `ZZ9KDecodeJpeg()`, `ZZ9KDecodePng()`,
 `ZZ9KDecodeGif()`, or the generic `ZZ9KDecodeImage()` /
-`zz9k_decode_image()` entry point. Async callers can build the request with
-`zz9k_request_decode_jpeg()` and decode completion payloads with
+`zz9k_decode_image()`. Async callers build the request with
+`zz9k_request_decode_jpeg()` and decode the completion with
 `zz9k_reply_image_decode_result()`.
 
-Typed decode wrappers were appended in library revision 15. Programs that call
-`ZZ9KDecodeJpeg()`, `ZZ9KDecodePng()`, or `ZZ9KDecodeGif()` through
+The typed decode calls need library revision 15. A program that calls
+`ZZ9KDecodeJpeg()`, `ZZ9KDecodePng()` or `ZZ9KDecodeGif()` through
 `proto/zz9k.h` should check:
 
 ```c
@@ -786,27 +862,27 @@ if (ZZ9KBase->lib_Revision <
 }
 ```
 
-`examples/amiga-typed-decode/zz9k-typed-decode-demo.c` is the compact
-developer example for this API. It loads one JPEG into a shared buffer, selects
+`examples/amiga-typed-decode/zz9k-typed-decode-demo.c` is a short example of
+this API. It loads one JPEG into a shared buffer, selects
 `zz9k_surface_native_rtg_format()`, sizes the output with
 `zz9k_surface_layout()`, allocates an ARM-local surface, and calls
 `ZZ9KDecodeJpeg(&desc, &result)`.
 
-#### One-shot PNG
+### One-shot PNG
 
 `ZZ9KDecodePng()` and `zz9k_request_decode_png()` use the same
 `ZZ9KImageDecodeDesc` as the JPEG call: the PNG file sits in one shared
 buffer, and the decoded pixels go to a surface. Check
 `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT` on the image service before calling.
-Earlier firmware returns `ZZ9K_STATUS_UNSUPPORTED` for every one-shot PNG
-request.
+Firmware without the flag returns `ZZ9K_STATUS_UNSUPPORTED` for every
+one-shot PNG request.
 
 The job runs the same decoder as a PNG image session, so a file decodes to the
 same pixels and fails with the same status either way. It decodes
 non-interlaced and Adam7 PNG, 8-bit and 16-bit, with palette, grey, RGB and
-alpha. The same limits apply as for a session: at most 24 megapixels, 8192
-pixels wide, and the shared decode-state budget for interlaced images. While it
-runs, the job holds one of the four image session slots, so it returns
+alpha. The session limits apply: at most 24 megapixels, 8192 pixels wide, and
+the shared decode-state budget for interlaced images. While it runs, the job
+holds one of the four image session slots, so it returns
 `ZZ9K_STATUS_NO_MEMORY` when all four are open.
 
 | Field | Behavior |
@@ -820,7 +896,7 @@ A corrupt or truncated file returns `ZZ9K_STATUS_IO_ERROR`; the surface may
 then hold part of the image. On success `ZZ9KImageDecodeResult` carries the
 PNG size, the output format, and `bytes_written` (width times height times
 bytes per pixel). Core 1 decodes the file in 64 KiB slices, so other requests
-keep being served; a surface that is ARM-local or the mapped framebuffer
+are still served; a surface that is ARM-local or the mapped framebuffer
 decodes on core 0 instead. Use an image session for files that do not fit a
 shared buffer or when the image needs scaling or tiled output.
 
@@ -829,10 +905,12 @@ this call. `zz9k-pngdecode file.png` decodes the file one-shot and through a
 session into two surfaces, prints both pixel checksums, and checks that they
 match, that FIT is refused, and that the GIF call returns `UNSUPPORTED`.
 
-Large JPEG inputs should use image sessions instead of a one-shot full input
-buffer plus full output surface. The Amiga side feeds compressed data through a
-bounded shared staging buffer and receives partial completions until the image
-is complete:
+### Image sessions
+
+Large JPEG files should use image sessions instead of a one-shot input buffer
+plus a full output surface. The Amiga feeds compressed data through a bounded
+shared staging buffer and receives partial completions until the image is
+complete:
 
 ```c
 ZZ9KImageSessionBeginDesc begin;
@@ -851,19 +929,19 @@ if (zz9k_surface_is_native_rtg_format(framebuffer.format) &&
 }
 ```
 
-Programs that require the public session LVOs should check
+Programs that need the session LVOs should check
 `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_SESSIONS`.
 
-Direct-to-RTG decode should use `zz9k_surface_native_rtg_format()` when
-targeting the mapped framebuffer, then confirm the mapped framebuffer with
-`zz9k_surface_is_native_rtg_format()`. That keeps callers aligned with the
-native 32-bit RTG byte order without duplicating the format constant. Callers
-must still use `ZZ9KQueryCaps()` / `ZZ9KQueryService()` to confirm that
-`ZZ9K_CAP_IMAGE_DECODE` is advertised by the firmware they are running.
-`zz9k_image_stream_required_service_flags()` builds the service flag mask for a
-streaming JPEG or PNG session, including the output-mode-specific framebuffer or
-tile requirement when needed.
-The image service descriptor reports backend capabilities through these flags.
+For a decode straight to the screen, select
+`zz9k_surface_native_rtg_format()` and confirm the mapped framebuffer with
+`zz9k_surface_is_native_rtg_format()`. That keeps the caller on the native
+32-bit RTG byte order without repeating the format constant. Also use
+`ZZ9KQueryCaps()` / `ZZ9KQueryService()` to confirm that the running firmware
+advertises `ZZ9K_CAP_IMAGE_DECODE`.
+`zz9k_image_stream_required_service_flags()` builds the service flag mask for
+a streaming JPEG or PNG session, including the framebuffer or tile flag the
+output mode needs. The image service descriptor reports the decoder features
+with these flags:
 
 | Flag | Meaning |
 | --- | --- |
@@ -873,78 +951,78 @@ The image service descriptor reports backend capabilities through these flags.
 | `ZZ9K_SERVICE_FLAG_IMAGE_JPEG_SCALING` | JPEG decode can scale. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_PNG_DIRECT_BGRA` | Streaming PNG can write 32-bit BGRA to a surface or framebuffer. Interlaced PNG and tile output are supported; PNG fit scaling and APNG are not. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT` | `ZZ9K_OP_DECODE_PNG` decodes a PNG file held in one shared buffer to a surface. `ZZ9K_OP_DECODE_GIF` stays unsupported. |
+| `ZZ9K_SERVICE_FLAG_IMAGE_RGB888_OUTPUT` | Decoders can write `ZZ9K_SURFACE_FORMAT_RGB888`. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BILINEAR` | `ZZ9K_SCALE_BILINEAR` is accepted for 32-bit surfaces. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_CLIPPED` | `ZZ9KScaleImageClipped()` is available. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565` | Scaling converts BGRA8888 to RGB555 or RGB565. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_STREAMING_INPUT` | Image sessions accept bounded input chunks. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_TILE_OUTPUT` | Image sessions can emit bounded BGRA tiles. |
 | `ZZ9K_SERVICE_FLAG_IMAGE_FRAMEBUFFER_OUTPUT` | Image sessions can write the mapped RTG framebuffer. |
-The current libjpeg-turbo backend advertises baseline JPEG, progressive JPEG,
-direct BGRA output, and bounded fit scaling for image sessions. The fit path
-uses libjpeg-turbo DCT scaling first, then a bounded row scaler when the image
-is still larger than the target framebuffer.
-The libpng backend uses direct or staged/tiled output as required by interlace
-and destination mode; use the generic ARM scaler for PNG fit/upscale behavior.
-`zz9k-services` prints these flags as `jpeg-baseline`, `jpeg-progressive`,
-`jpeg-direct-bgra`, `jpeg-scaling`, `png-direct-bgra`, `png-one-shot`,
-`scale-bilinear`, `scale-clipped`, `streaming-input`, `tile-output`, and
-`framebuffer-output`.
+| `ZZ9K_SERVICE_FLAG_IMAGE_WEBP` | WebP image sessions; see [WebP decoding](#webp-decoding). |
+| `ZZ9K_SERVICE_FLAG_IMAGE_WEBP_ANIMATION` | Timed WebP frames; see [Animation frames](#animation-frames). |
 
-#### WebP decoding
+The libjpeg-turbo backend advertises baseline JPEG, progressive JPEG, direct
+BGRA output and bounded fit scaling for image sessions. Fit scaling uses
+libjpeg-turbo DCT scaling first, then a bounded row scaler when the image is
+still larger than the target framebuffer. The libpng backend writes directly
+or through staged tiles, as the interlace mode and destination require; use
+the ARM scaler to fit or enlarge a PNG. `zz9k-services` prints these flags as
+`jpeg-baseline`, `jpeg-progressive`, `jpeg-direct-bgra`, `jpeg-scaling`,
+`png-direct-bgra`, `png-one-shot`, `scale-bilinear`, `scale-clipped`,
+`streaming-input`, `tile-output` and `framebuffer-output`.
 
-Codec ID `ZZ9K_IMAGE_CODEC_WEBP = 4` is gated by the image-service flag
+### WebP decoding
+
+Codec ID `ZZ9K_IMAGE_CODEC_WEBP = 4` needs the image-service flag
 `ZZ9K_SERVICE_FLAG_IMAGE_WEBP = 1U << 28`. Firmware decodes with libwebp
-1.6.0. Public image helpers, picture.datatype, zz9k-view and ZZPlay use it
-when the flag is advertised; older firmware does not advertise it. Do not
-infer support from the codec constant or generic image-decode capability
-alone.
+1.6.0, in the `WEBP.ZZM` module it loads on demand. The public image helpers,
+picture.datatype, zz9k-view and ZZPlay use WebP when the flag is advertised.
+Do not infer support from the codec constant or the generic image-decode
+capability; a missing flag means the firmware has no WebP decoder.
 
-The internal image-session path accepts lossy/lossless WebP and alpha. Animated
-input produces the first fully composited canvas, including frame offsets and
-transparent canvas regions. It validates the complete container before output;
-this preview does not certify decoding later frames and supplies no timed
-playback contract. No existing opcode, payload layout or LVO changes.
+An image session accepts lossy and lossless WebP with alpha. For animated
+input it produces the first fully composited canvas, including frame offsets
+and transparent canvas regions; later frames go through the
+[animation calls](#animation-frames). The session checks the complete
+container before any output.
 
-- Input is assembled once in ARM-local storage using the declared RIFF length.
-  Each copied fragment is acknowledged immediately; no output is published until
-  EOF validates the container and the static image/first canvas decodes.
-- Tile output reuses the caller's bounded tile buffer. Drain with empty EOF feeds
-  after the compressed bytes are consumed, copy each `TILE_READY` result before
-  the next feed, and continue until `COMPLETE`. Drains consume zero input bytes.
-- Provisional safety caps: 8 MiB compressed input, 8192 pixels per dimension,
-  6 MiPixels per canvas, 1024 top-level chunks, 1024 nested chunks per frame,
-  and 256 animation frames. One WebP session reserves the shared 72 MiB
-  decode-state budget; actual input, canvases, allocation headers and decoder
-  workspace must fit that quota. All of a session's allocations come from its
-  own arena of a few large regions, so the animation frame count does not
-  consume entries of the 64-entry core-1 reset tracker. Exhausted memory or
-  tracker entries return `NO_MEMORY`, even for inputs within those caps.
-  These are implementation bounds, not measured supported-image guarantees.
-- Decoding requires core 1. ARM-local surface destinations must match the
-  decoded canvas dimensions exactly and use an explicit cache handoff. Partial
-  ARM-local destination rectangles and FIT decoding are unsupported. Existing
-  JPEG/PNG core routing is unchanged.
+- Input is assembled once in ARM-local storage, using the declared RIFF
+  length. Each copied fragment is acknowledged at once; no output is published
+  until EOF has validated the container and the still image or first canvas
+  has decoded.
+- Tile output reuses the caller's bounded tile buffer. After the compressed
+  bytes are consumed, drain with empty EOF feeds, copy each `TILE_READY`
+  result before the next feed, and continue until `COMPLETE`. Drains consume
+  no input bytes.
+- The firmware limits are 8 MiB of compressed input, 8192 pixels per
+  dimension and 6 MiPixels per canvas. One WebP session reserves the shared
+  72 MiB decode-state budget, and the input, canvases, allocation headers and
+  decoder workspace must fit in it. All of a session's allocations come from
+  its own arena of a few large regions, so the frame count does not use
+  entries of the 64-entry core-1 reset tracker. Running out of memory or
+  tracker entries returns `NO_MEMORY`, even for inputs within those limits.
+  The limits are implementation bounds, and inputs within them are not
+  guaranteed to decode.
+- Decoding requires core 1. An ARM-local destination surface must match the
+  decoded canvas size exactly and use an explicit cache handoff. Partial
+  ARM-local destination rectangles and FIT decoding are unsupported.
 - An animation surface pitch must hold whole two-pixel YUV422CGX macropixels
   (`((width + 1) / 2) * 4` bytes). PRESENT copies the frame into the open
   `RGBFB_YUV422CGX` P96 PIP source bitmap, clipped to that bitmap. The PIP must
   be open before PRESENT, and its source width must be even. A PIP that is
-  reopened, for example by a fullscreen toggle, is repainted with the frame
-  still on show. A bound SDK video session takes precedence over the PIP.
-- Completed output, error and close release decoder allocations; a core-1 fault
-  poisons the session and reclaims tracked blocks without stale destructors.
-
-Firmware older than the release that advertises the flag lacks WebP, so a
-missing flag is a clean decline.
-
-The clipped scaler requires `ZZ9K_LIBRARY_MIN_REVISION_SCALE_IMAGE_CLIPPED` in addition to `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_CLIPPED`.
+  reopened, for example by a fullscreen toggle, is repainted with the frame on
+  show. A bound SDK video session takes precedence over the PIP.
+- A completed output, an error and a close release the decoder allocations.
+  A core-1 fault poisons the session and reclaims its tracked blocks without
+  running stale destructors.
 
 ### Animation frames
 
-When the image service advertises `ZZ9K_SERVICE_FLAG_IMAGE_WEBP_ANIMATION`, the resident frame LVOs `ZZ9KImageAnimationFrameNext()`, `ZZ9KImageAnimationFramePresent()`, `ZZ9KImageAnimationFrameRetire()`, and `ZZ9KImageAnimationRestart()` control timed WebP frames. Require `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION`.
+When the image service advertises `ZZ9K_SERVICE_FLAG_IMAGE_WEBP_ANIMATION`, the resident frame LVOs `ZZ9KImageAnimationFrameNext()`, `ZZ9KImageAnimationFramePresent()`, `ZZ9KImageAnimationFrameRetire()` and `ZZ9KImageAnimationRestart()` control timed WebP frames. Require `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION`.
 
 ### Image Tool Smoke Tests
 
-`zz9k-jpeg` runs the built-in 2x2 JPEG vector when no file is supplied. It can
+`zz9k-jpeg` decodes its built-in 2x2 JPEG vector when no file is given. It can
 also decode a JPEG file into an offscreen BGRA surface, or show it in an RTG
 window with `--fb`:
 
@@ -960,33 +1038,28 @@ zz9k-jpeg --fb --keep Work:Pictures/test.jpg
 ```
 
 On AmigaOS, `--fb` opens the shared image-window helper in fixed-size mode,
-streams JPEG input into a bounded ARM-local BGRA source surface, and asks the
-ARM scaler to draw that source into the window inner rectangle. This keeps the
-smoke test focused on JPEG decode plus ARM-side scale-to-framebuffer without
-copying pixels through the m68k CPU. Large JPEGs are decoded to a
-framebuffer-bounded source surface first, then scaled to the fixed window area.
-The tool backs up the affected window framebuffer rectangle with an ARM-local
-surface copy, shows the image, and restores the rectangle before exiting. The
-shared image-window helper requests refresh events even in fixed-size mode, and
-treats refresh as a redraw trigger. Visible framebuffer rendering is split into
-small clipped-scale bands so large bilinear draws do not monopolize a single
-mailbox call. Windowed redraws ask the helper for currently visible clips
-before filling or scaling the image, and windowed restore uses the same visible
-clip list before copying saved pixels back. `--hold N` changes the display
-time. `--view` is the standalone viewer mode: it implies framebuffer windowed
-output, enables resizing, and waits for the viewer window to close instead of
-using a fixed diagnostic hold time.
+streams the JPEG into a bounded ARM-local BGRA source surface, and has the ARM
+scaler draw that source into the window's inner rectangle. No pixels pass
+through the m68k CPU. A large JPEG is decoded to a source surface no larger
+than the framebuffer first, then scaled to the window. The tool backs up the
+affected framebuffer rectangle with an ARM-local surface copy, shows the
+image, and restores the rectangle before it exits. The helper requests
+refresh events even in fixed-size mode and redraws on refresh. Drawing is
+split into small clipped-scale bands, so a large bilinear draw does not hold
+one mailbox call for long. Windowed redraws and the restore ask the helper for
+the visible clips first and draw or copy only those. `--hold N` sets the
+display time. `--view` is the standalone viewer mode: it implies windowed
+framebuffer output, enables resizing, and waits for the window to close
+instead of a fixed hold time.
 
-`--resize` is an opt-in hardware test for the clipped scaler path. It enables
-the window size gadget, handles resize events, and redraws through
-`ZZ9KScaleImageClipped()` after checking the image service for `scale-clipped`.
-The normal `--fb` path remains fixed-size until the resizable path has more
-real-hardware coverage.
+`--resize` enables the window's size gadget, handles resize events, and
+redraws through `ZZ9KScaleImageClipped()` after checking the image service for
+`scale-clipped`. It is the hardware test of the clipped scaler path. Without
+it, `--fb` uses a fixed-size window.
 
-`zz9k-png` is the first PNG hardware smoke tool. It streams a PNG file through
-the image-session API in bounded input chunks and writes direct BGRA output to
-an ARM-local surface by default, or draws it through an Intuition window with
-`--fb`:
+`zz9k-png` is the PNG hardware smoke tool. It streams a PNG file through the
+image-session API in bounded input chunks and writes direct BGRA output to an
+ARM-local surface, or draws it in an Intuition window with `--fb`:
 
 ```sh
 zz9k-png Work:Pictures/test.png
@@ -998,72 +1071,69 @@ zz9k-png --fb --hold 200 Work:Pictures/test.png
 zz9k-png --fb --keep Work:Pictures/test.png
 ```
 
-On AmigaOS, `--fb` opens the same shared image-window path used by JPEG. The
-PNG decoder writes to an ARM-local BGRA source surface, then the ARM scaler
-draws into the window inner rectangle. Refresh and resize redraws query visible
-window clips before submitting clipped scale bands, and the affected
-framebuffer rectangle is backed up with ARM surface-copy operations unless
-`--keep` is supplied. Windowed restore copies only the currently visible clips
-from that backup surface. Static PNG, including interlaced input, is supported;
-image sessions also support tile output. APNG playback remains unsupported.
+On AmigaOS, `--fb` uses the same image-window path as `zz9k-jpeg`. The PNG
+decoder writes to an ARM-local BGRA source surface, and the ARM scaler draws
+it into the window's inner rectangle. Refresh and resize redraws query the
+visible window clips before submitting clipped scale bands. Unless `--keep`
+is given, the affected framebuffer rectangle is backed up with ARM surface
+copies, and the restore copies back only the visible clips. Static PNG,
+including interlaced input, is supported, and image sessions also support
+tile output. APNG playback is not supported.
 
 `zz9k-view` is the standalone ZZ9000 viewer for the SDK v2 image path. It
-accepts one or more JPEG, PNG, or WebP files, opens one resizable Intuition window,
-decodes the current image into an ARM-local surface, and redraws the fitted
-image through visible layer clips with sliced `ZZ9KScaleImageClipped()` jobs:
+accepts one or more JPEG, PNG or WebP files, opens one resizable Intuition
+window, decodes the current image into an ARM-local surface, and redraws the
+fitted image through the visible layer clips with sliced
+`ZZ9KScaleImageClipped()` jobs:
 
 ```sh
 zz9k-view Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
 ```
 
-Use Space/Right/Down for next image navigation, Left/Up/Backspace for previous,
-`r` to redraw/refit, and `q`, Esc, or the close gadget to exit. The lower-level
-`zz9k-jpeg --view` and `zz9k-png --view` commands remain useful codec smoke
-paths; `zz9k-view` is the user-facing demo viewer. With firmware advertising
-`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`, it supports RGB555,
-RGB565, and native 32-bit BGRA RTG screens.
-Animated WebP displays its first composited canvas as a documented still preview;
-timed multi-frame animation playback belongs to ZZPlay.
+Space, Right or Down shows the next image; Left, Up or Backspace the previous
+one. `r` redraws and refits, and `q`, Esc or the close gadget quits.
+`zz9k-jpeg --view` and `zz9k-png --view` stay as codec smoke tests;
+`zz9k-view` is the viewer for users. With firmware that advertises
+`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`, it works on RGB555,
+RGB565 and native 32-bit BGRA RTG screens. An animated WebP shows its first
+composited canvas as a still; ZZPlay plays timed animation.
 
-These CLI tools are hardware smoke tests. User-facing viewer and DataType output should
-enumerate visible layer or damage clip regions and submit clipped scale bands
-for those regions only, so refresh, occlusion, and window stacking semantics
-match Intuition/Layers instead of the diagnostic framebuffer rectangle model.
-The shared image-window helper now includes host-tested rectangle intersection
-and damage-clip list construction through
+Viewer and datatype output should enumerate the visible layer or damage clip
+regions and submit clipped scale bands for those regions only, so refresh,
+occlusion and window stacking behave as Intuition and Layers expect. The
+diagnostic tools' framebuffer rectangle model, with its hold and restore
+steps, is not suitable there. The shared image-window helper has
+host-tested rectangle intersection and damage-clip list construction in
 `zz9k_image_window_intersect_rect()` and
 `zz9k_image_window_build_damage_clips()`. On AmigaOS,
-`zz9k_image_window_visible_clips()` walks the window layer `ClipRect` list,
-skips obscured clip rectangles, intersects the remaining visible rectangles
-with the requested damage rectangle, and returns the clipped draw list.
-The JPEG/PNG smoke tools use that list for visible image fill/scale redraws and
-visible image restore. They are now suitable for real-hardware testing of
-window stacking behavior, while final DataType/viewer output should use the
-same visible-clip rendering model without relying on a diagnostic hold/restore
-workflow.
+`zz9k_image_window_visible_clips()` walks the window layer's `ClipRect` list,
+skips obscured clip rectangles, intersects the visible ones with the requested
+damage rectangle, and returns the clipped draw list. The JPEG and PNG smoke
+tools use that list for visible fill, scale and restore, so they can test
+window stacking on real hardware.
 
-`zz9k-jpeg-stream-demo` is the public `zz9k.library` version of the same
-bounded-input path. It is intended as a starting point for datatype classes or
-other Amiga-side libraries that must use the stable LVO interface instead of the
-SDK host helper internals:
+`zz9k-jpeg-stream-demo` is the same bounded-input path written against the
+public `zz9k.library` LVOs. It is a starting point for datatype classes and
+other Amiga libraries that must use the stable LVO interface instead of the
+SDK host helpers:
 
 ```sh
 zz9k-jpeg-stream-demo Work:Pictures/test.jpg
 zz9k-jpeg-stream-demo --fb Work:Pictures/test.jpg
 ```
 
-The tool prints allocator diagnostics before allocating its shared input
-buffer. If it reports `no-memory`, check the printed shared-buffer count,
-surface count, invalid allocator slot count, and largest free heap block to
-distinguish leaked SDK resources from an allocator metadata problem.
+The tool prints allocator diagnostics before it allocates its shared input
+buffer. If it reports `no-memory`, compare the printed shared-buffer count,
+surface count, invalid allocator slot count and largest free heap block to
+tell leaked SDK resources from an allocator metadata problem.
 
 ## Streaming Video Sessions
 
-The video service is codec- and container-neutral and decodes through media
-sessions (`ZZ9K_OP_MEDIA_SESSION_*`). A session is created with separate
-`video_codec`, `container`, and `output_format` fields plus an audio codec
-(`ZZ9KMediaSessionBeginDesc`). Firmware advertises the combinations it decodes
-with `ZZ9K_SERVICE_FLAG_VIDEO_*` bits. `output_format` is
+The video service does not depend on one codec or container. It decodes
+through media sessions (`ZZ9K_OP_MEDIA_SESSION_*`). A session is created with
+separate `video_codec`, `container` and `output_format` fields plus an audio
+codec (`ZZ9KMediaSessionBeginDesc`). Firmware advertises the combinations it
+decodes with `ZZ9K_SERVICE_FLAG_VIDEO_*` bits. `output_format` is
 `ZZ9K_VIDEO_OUTPUT_DIRECT_OVERLAY` (the P96 overlay) or
 `ZZ9K_VIDEO_OUTPUT_SHARED_BUFFER`, which writes scaled pictures into a buffer
 the client reads. The shared-buffer output, its opcode
@@ -1077,17 +1147,17 @@ is described in [zz9k-media-subpicture.md](zz9k-media-subpicture.md).
 
 The video-session opcodes `0x0b00` to `0x0b03` (begin, write, decode, close)
 are retired. The numbers stay reserved: firmware answers them with
-`ZZ9K_STATUS_UNSUPPORTED` and will not reuse them. The `zz9k_video_session_*`
-calls, their request and reply helpers, and the `ZZ9KVideoSession*Desc` and
-`ZZ9KVideoSessionResult` types are gone from the host library. Use the media
+`ZZ9K_STATUS_UNSUPPORTED` and will not reuse them. The host library has no
+`zz9k_video_session_*` calls, request or reply helpers, or
+`ZZ9KVideoSession*Desc` and `ZZ9KVideoSessionResult` types; use the media
 session calls below. The `ZZ9K_VIDEO_SESSION_*` flag and state constants stay
 in `zz9k/abi.h` because ZZPlay uses them.
 
-The decoder configuration and source geometry are immutable for a session. A
+The decoder configuration and source geometry are fixed for a session. A
 decode that produces a frame holds it. `zz9k_media_session_present` publishes
 the decoder-owned planar frame to the active overlay compositor and
-`zz9k_media_session_discard` drops it; no P96 bitmap pointer or pitch is
-passed by the client:
+`zz9k_media_session_discard` drops it; the client passes no P96 bitmap pointer
+or pitch:
 
 ```c
 ZZ9KMediaSessionBeginDesc begin = {0};
@@ -1106,17 +1176,17 @@ zz9k_media_session_decode(ctx, result.session, 0U, &result);
 zz9k_media_session_present(ctx, result.session, 0U, &result);
 ```
 
-Compressed input is supplied in bounded shared-buffer chunks with
+Compressed input arrives in bounded shared-buffer chunks with
 `ZZ9KMediaSessionWriteDesc`; mark the final chunk with
-`ZZ9K_MEDIA_SESSION_WRITE_EOF`. A write may be taken in part:
+`ZZ9K_MEDIA_SESSION_WRITE_EOF`. The firmware may take part of a write:
 `bytes_written` reports this write's count and `bytes_accepted` the running
 total, and the client resends the rest (with the EOF flag again if it was the
 final chunk). End of input takes effect only once the last byte is in.
-The `ZZ9K_MEDIA_SESSION_RESULT_NEED_INPUT`, `FRAME_HELD`, and `DONE` result
-flags drive the client loop without exposing backend-specific state.
+The `ZZ9K_MEDIA_SESSION_RESULT_NEED_INPUT`, `FRAME_HELD` and `DONE` result
+flags drive the client loop without exposing backend state.
 
 `build/zzplay` is the standalone AmigaOS media player. It is packaged and
-installed as `ZZPlay` (the build output keeps the lower-case name):
+installed as `ZZPlay`; the build output keeps the lower-case name:
 
 ```text
 ZZPlay Work:Video/test.mpg
@@ -1128,109 +1198,110 @@ ZZPlay --audio=mhi Work:Audio/test.mp3
 ZZPlay --audio=none --benchmark Work:Audio/test.mp3
 ```
 
-It accepts MPEG-1 and MPEG-2 Program Streams and Transport Streams, WebM and
-Matroska, MP3, FLAC and Ogg Vorbis (see `zzplay.md` for the full format list). MPEG video
-opens a P96 overlay window, publishes decoder-owned planar frames directly,
-and paces through `timer.device`. Standalone MP3 playback uses the accelerated
-audio-stream service and generic AHI output, or the optional runtime
-`mhizz9000.library` path when ZZ9000AX is available.
+It plays MPEG-1 and MPEG-2 Program Streams and Transport Streams, WebM and
+Matroska, MP3, FLAC and Ogg Vorbis (see [zzplay.md](zzplay.md) for the full
+format list). MPEG video opens a P96 overlay window, publishes decoder-owned
+planar frames directly, and paces through `timer.device`. Standalone MP3 uses
+the accelerated audio-stream service with generic AHI output, or the optional
+`mhizz9000.library` path when ZZ9000AX is present.
 
 ZZPlay also plays MP3, FLAC and Ogg Vorbis audio from `http://` and
-`https://` addresses through `bsdsocket.library` (and AmiSSL 6.1 or
-later for `https://`), and lists and searches music services through service modules
+`https://` addresses through `bsdsocket.library` (with AmiSSL 6.1 or later for
+`https://`), and lists and searches music services through the service modules
 in `C/Providers/`: internet radio and Plex Media Server. Network audio uses
-the same card decode and output paths as files; the network, Browse window,
-module and ARexx details are in `zzplay.md`.
+the same card decode and output paths as files; [zzplay.md](zzplay.md)
+describes the network, Browse window, modules and ARexx.
 
-On a matched Zorro 2 stack, Program Stream and Transport Stream video is enabled only after the
-driver has acknowledged a generation-1 layout with a PIP pool large enough for
-the aligned YUV422 frame. It uses a 24 KiB input window and 32 KiB PCM ring;
-oversized video remains unsupported and P96 rejects any pool overrun. The
-standalone MP3 fallback uses a card-only compressed ring plus 32 KiB PCM and
-16 KiB staging windows.
+On a matched Zorro II stack, Program Stream and Transport Stream video works
+only after the driver has acknowledged a generation-1 layout with a PIP pool
+large enough for the aligned YUV422 frame. It uses a 24 KiB input window and a
+32 KiB PCM ring. Video too large for the pool is unsupported, and P96 rejects
+any pool overrun. The standalone MP3 fallback uses a card-only compressed ring
+plus 32 KiB PCM and 16 KiB staging windows.
 
 For standalone MP3, `--audio=auto` tries to acquire MHI before playback and
-falls back to accelerated decode plus AHI only when that pre-play acquisition
-is unavailable. Explicit `--audio=mhi` never falls back. Direct
-`--audio=ax` is not a standalone-MP3 backend, and MHI is not a Program Stream
-or Transport Stream MP2 backend. Only one AHI, MHI, or direct-AX owner is held
-at a time.
+falls back to accelerated decode plus AHI only when that acquisition fails.
+`--audio=mhi` never falls back. `--audio=ax` is not a standalone-MP3 backend,
+and MHI is not a Program Stream or Transport Stream MP2 backend. ZZPlay holds
+only one AHI, MHI or direct-AX owner at a time.
 
 `--fps` prints rolling and final playback FPS plus `decode-call` FPS, which
-excludes deliberate pacing and includes time waiting for prior queued overlay
-composition. `--benchmark` also disables pacing, making playback FPS the
-uncapped end-to-end throughput for firmware comparisons. Console reporting is
-sampled every two seconds to keep its own overhead small. MPEG Program Stream
-and Transport Stream audio is synchronized to video through AHI or compatible
-direct AX output.
-Additional codecs are registered as codec/container backend entries and
-advertised via service flags without changing the session lifecycle.
+leaves out deliberate pacing and includes time waiting for earlier queued
+overlay composition. `--benchmark` also turns off pacing, so playback FPS is
+the uncapped end-to-end throughput for firmware comparisons. Console reports
+are sampled every two seconds to keep their own cost small. Program Stream and
+Transport Stream audio is synchronized to video through AHI or a compatible
+direct AX output. A new codec is added as a codec/container backend entry and
+advertised with a service flag; the session lifecycle stays the same.
 
 **MPEG Program Stream sessions** (`ZZ9K_VIDEO_CODEC_MPEG1` or
 `ZZ9K_VIDEO_CODEC_MPEG2` with `ZZ9K_VIDEO_CONTAINER_MPEG_PS`) decode pictures
 up to a 1920-pixel side and 1920&times;1088 pixels in either orientation; a
-larger picture fails at Begin with `ZZ9K_STATUS_UNSUPPORTED`. At HD sizes playback
-is best effort: late video may be dropped to keep audio flowing. Frames carry
-the picture size; plane pitches are the macroblock-rounded coded width. MPEG-1 sessions take audio
-`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2`, MPEG-2 sessions also LPCM
-and AC-3. For these sessions `ZZ9K_MEDIA_DECODE_SKIP_TO_KEYFRAME` skips
-B-pictures (no other picture predicts from them). When lag is far behind,
-`ZZ9K_MEDIA_DECODE_SKIP_TO_I_PICTURE` discards dependent P/B pictures until
-the next I picture resets the reference chain. Skipped pictures still advance
-the video clock, so a client can catch up without holding audio behind video.
+larger picture fails at Begin with `ZZ9K_STATUS_UNSUPPORTED`. At HD sizes
+playback is best effort: late video may be dropped to keep the audio going.
+Frames carry the picture size; the plane pitches are the macroblock-rounded
+coded width. MPEG-1 sessions take audio `ZZ9K_MEDIA_AUDIO_NONE` or
+`ZZ9K_MEDIA_AUDIO_MP2`; MPEG-2 sessions also take LPCM and AC-3. For these
+sessions `ZZ9K_MEDIA_DECODE_SKIP_TO_KEYFRAME` skips B-pictures (no other
+picture predicts from them). When playback is far behind,
+`ZZ9K_MEDIA_DECODE_SKIP_TO_I_PICTURE` discards dependent P and B pictures
+until the next I picture resets the reference chain. Skipped pictures still
+advance the video clock, so a client can catch up without holding audio
+behind video.
 
 **MPEG Transport Stream sessions** (`ZZ9K_VIDEO_CODEC_MPEG1` or
 `ZZ9K_VIDEO_CODEC_MPEG2` with `ZZ9K_VIDEO_CONTAINER_MPEG_TS`, container id 3)
-have the Program Stream limits above, the same frame layout, timeline and
-skip flags. The input is 188-byte packets, or 192-byte M2TS packets (a 4-byte
-timestamp before each 188-byte packet). The firmware finds the packet size from
-the sync bytes and finds them again after damaged bytes. It follows the first
-program of the PAT, and in its PMT the first video stream of stream type 0x01
-or 0x02 and the first audio stream of type 0x03 or 0x04. Audio is
-`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin refuses
-AC-3 and LPCM with `ZZ9K_STATUS_UNSUPPORTED`. Other streams, packets with the
-transport error flag and packets without payload are skipped, and a gap in the
-continuity counter of a followed stream drops the picture or audio packet that
-was being assembled. A stream with no PMT, or a PMT that names no MPEG video or
-audio stream, produces no pictures. No service flag names Transport Stream
-support: firmware without it refuses container 3 at Begin with
-`ZZ9K_STATUS_UNSUPPORTED`, and the flags that apply are those of a Program
-Stream (`ZZ9K_SERVICE_FLAG_VIDEO_MPEG_PS`, with
-`ZZ9K_SERVICE_FLAG_VIDEO_MPEG2` for MPEG-2).
+have the Program Stream size limits, frame layout, timeline and skip flags.
+The input is 188-byte packets, or 192-byte M2TS packets (a 4-byte timestamp
+before each 188-byte packet). The firmware finds the packet size from the sync
+bytes and finds them again after damaged bytes. It follows the first program
+of the PAT, and in its PMT the first video stream of stream type 0x01 or 0x02
+and the first audio stream of type 0x03 or 0x04. Audio is
+`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
+refuses AC-3 and LPCM with `ZZ9K_STATUS_UNSUPPORTED`. Other streams, packets
+with the transport error flag and packets without payload are skipped. A gap
+in the continuity counter of a followed stream drops the picture or audio
+packet being assembled. A stream with no PMT, or a PMT that names no MPEG
+video or audio stream, produces no pictures. No service flag names Transport
+Stream support: firmware without it refuses container 3 at Begin with
+`ZZ9K_STATUS_UNSUPPORTED`. The flags that apply are those of a Program Stream
+(`ZZ9K_SERVICE_FLAG_VIDEO_MPEG_PS`, with `ZZ9K_SERVICE_FLAG_VIDEO_MPEG2` for
+MPEG-2).
 
-**WebM sessions** (`ZZ9K_VIDEO_CONTAINER_WEBM` with `ZZ9K_VIDEO_CODEC_VP8` or
-`ZZ9K_VIDEO_CODEC_VP9`, and audio `ZZ9K_MEDIA_AUDIO_NONE`,
-`ZZ9K_MEDIA_AUDIO_OPUS`, or `ZZ9K_MEDIA_AUDIO_VORBIS`; gated by
+**WebM sessions** use `ZZ9K_VIDEO_CONTAINER_WEBM` with `ZZ9K_VIDEO_CODEC_VP8`
+or `ZZ9K_VIDEO_CODEC_VP9`, and audio `ZZ9K_MEDIA_AUDIO_NONE`,
+`ZZ9K_MEDIA_AUDIO_OPUS` or `ZZ9K_MEDIA_AUDIO_VORBIS`. They need
 `ZZ9K_SERVICE_FLAG_VIDEO_WEBM_VP8`, `ZZ9K_SERVICE_FLAG_VIDEO_WEBM_VP9`,
-`ZZ9K_SERVICE_FLAG_VIDEO_MEDIA_OPUS`, and `ZZ9K_SERVICE_FLAG_VIDEO_MEDIA_VORBIS`).
+`ZZ9K_SERVICE_FLAG_VIDEO_MEDIA_OPUS` and `ZZ9K_SERVICE_FLAG_VIDEO_MEDIA_VORBIS`
+respectively. The same backends decode those codecs in Matroska.
 
-The card accepts any frame size up to a safety cap: longest side &le; 1920
+The card accepts any frame size up to a safety limit: longest side &le; 1920
 and pixel count &le; 1920&times;1088 (2,088,960), in either orientation
-(horizontal or vertical like phone captures) and with odd dimensions allowed.
-Streams exceeding this cap fail closed at `ZZ9K_OP_MEDIA_SESSION_BEGIN` with
+(landscape, or portrait like phone recordings), and with odd dimensions.
+Larger streams fail at `ZZ9K_OP_MEDIA_SESSION_BEGIN` with
 `ZZ9K_STATUS_UNSUPPORTED`.
 
-The realtime envelope on a Cortex-A9 at 666 MHz is approximately 1280&times;720
-for VP8 and 854&times;480 for VP9. Above this envelope, playback is best-effort:
-audio stays continuous, and video pacing can skip to keyframes via the
-`ZZ9K_MEDIA_DECODE_SKIP_TO_KEYFRAME` flag in `ZZ9KMediaSessionCommandPayload.flags`
-when video lags audio by more than 500 ms.
+On the 666 MHz Cortex-A9, real-time playback reaches about 1280&times;720 for
+VP8 and 854&times;480 for VP9. Above that, playback is best effort: audio
+stays continuous, and when video lags audio by more than 500 ms the client
+can skip to keyframes with the `ZZ9K_MEDIA_DECODE_SKIP_TO_KEYFRAME` flag in
+`ZZ9KMediaSessionCommandPayload.flags`.
 
 Opus audio decodes at 48 kHz S16BE (mono or stereo). Vorbis audio decodes at
-the stream's native rate (8000..96000 Hz) and is converted by the card's audio
-pump. Timestamps from the Matroska container are converted internally to the
-90 kHz media clock using `TimestampScale`.
+the stream's native rate (8000..96000 Hz), and the card's audio pump converts
+it. Matroska timestamps are converted to the 90 kHz media clock using
+`TimestampScale`.
 
 ## Audio Decode Jobs
 
-The audio service reserves explicit feature flags for this service family:
-`mp3-decode`, `pcm-mix`, `resample`, and `pcm16-stereo`. Firmware must only
-advertise these after the matching `ZZ9K_OP_DECODE_MP3`, `ZZ9K_OP_MIX_AUDIO`,
-or `ZZ9K_OP_RESAMPLE_AUDIO` path is implemented and tested on hardware.
-`mp3-decode` is decode-to-PCM capability, not a promise that ZZ9000AX is
-installed. Firmware can expose MP3 decode for all ZZ9000 users and separately
-route decoded PCM to ZZ9000AX/card-local output when that optional hardware is
-available.
+The audio service defines feature flags `mp3-decode`, `pcm-mix`, `resample`
+and `pcm16-stereo` for `ZZ9K_OP_DECODE_MP3`, `ZZ9K_OP_MIX_AUDIO` and
+`ZZ9K_OP_RESAMPLE_AUDIO`. Firmware may advertise one only after its path is
+implemented and tested on hardware. Current firmware advertises `mp3-decode`;
+it does not implement MIX_AUDIO or RESAMPLE_AUDIO and answers them with
+`ZZ9K_STATUS_UNSUPPORTED`. `mp3-decode` means decode to PCM and says nothing
+about ZZ9000AX: every ZZ9000 can decode MP3, and firmware routes the PCM to
+ZZ9000AX or card-local output separately when that hardware is present.
 
 MP3 decode jobs use shared buffers for both input and output:
 
@@ -1247,21 +1318,22 @@ if (ZZ9KDecodeMp3(&desc, &result) == ZZ9K_STATUS_OK) {
 }
 ```
 
-`output_hz` and `output_channels` may be zero to request the source/native MP3
-rate and channel count. Callers that need this resident LVO should check
+`output_hz` and `output_channels` may be zero to keep the source MP3 rate
+and channel count. Callers of the resident LVO should check
 `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_DECODE`.
 
-`ZZ9K_AUDIO_DECODE_FLAG_EXPECT_END` says the source range is the complete MP3
-file. With it the firmware fails the call with `ZZ9K_STATUS_BAD_REQUEST` when
-the input does not end cleanly: the last frame is cut off, bytes follow the
-last frame that are not a tag, or the decoder stopped before the end of the
-stream (for example when the file holds more frames than its Xing or Info
-header counts). The output contents are undefined after `BAD_REQUEST`. These
-tags are not a fault: an ID3v2 tag at the start, and an ID3v1 tag (with or
-without its `TAG+` block) or an APEv2 tag (with or without a header) at the
-end. A Lyrics3 tag is not recognised and counts as bytes after the last frame.
-The check looks at the end of the stream only. A damaged frame in the middle
-is dropped by the decoder in both modes, and neither mode reports it.
+`ZZ9K_AUDIO_DECODE_FLAG_EXPECT_END` says that the source range is the
+complete MP3 file. With it, the firmware fails the call with
+`ZZ9K_STATUS_BAD_REQUEST` when the input does not end cleanly: the last frame
+is cut off, bytes that are not a tag follow the last frame, or the decoder
+stopped before the end of the stream (for example when the file holds more
+frames than its Xing or Info header counts). The output contents are undefined
+after `BAD_REQUEST`. These tags do not count as faults: an ID3v2 tag at the
+start, and an ID3v1 tag (with or without its `TAG+` block) or an APEv2 tag
+(with or without a header) at the end. A Lyrics3 tag is not recognised and
+counts as bytes after the last frame. The check looks at the end of the
+stream only. The decoder drops a damaged frame in the middle in both modes,
+and neither mode reports it.
 
 A file cut off exactly between two frames is reported only when it starts with
 a Xing or Info header, because that header declares the sample count and the
@@ -1270,65 +1342,65 @@ such a file looks complete.
 
 Running out of output space is not a fault. The call succeeds with
 `bytes_consumed` short of the source length and `ZZ9K_AUDIO_DECODE_RESULT_END`
-clear, whether or not `EXPECT_END` is set. A frame whose PCM only partly fits
-is not counted in `bytes_consumed`.
+clear, with or without `EXPECT_END`. A frame whose PCM fits only in part is
+not counted in `bytes_consumed`.
 
-Without `EXPECT_END` the same damaged input decodes what it can and succeeds.
+Without `EXPECT_END`, the same damaged input decodes what it can and succeeds.
 
 `ZZ9K_AUDIO_DECODE_RESULT_END` is set when the decoder used all the source
-bytes. After a complete decode `bytes_consumed` equals the source length, also
-when an ID3v1 or APEv2 tag follows the audio. Without `EXPECT_END`, a cut-off
-last frame or trailing junk leaves `END` set too, because the decoder skips
-what it cannot decode, and the last frame is missing from the output. `END`
-alone does not show that every frame was decoded; pass `EXPECT_END` when that
-matters. `zz9k-mp3` passes it on the one-shot path, so it reports a file with
-a cut-off end as `BAD_REQUEST`.
+bytes. After a complete decode `bytes_consumed` equals the source length,
+also when an ID3v1 or APEv2 tag follows the audio. Without `EXPECT_END`, a
+cut-off last frame or trailing junk also leaves `END` set, because the decoder
+skips what it cannot decode, and the last frame is missing from the output.
+`END` alone does not show that every frame was decoded; pass `EXPECT_END` when
+that matters. `zz9k-mp3` passes it on the one-shot path, so it reports a file
+with a cut-off end as `BAD_REQUEST`.
 
-The MP3-only `ZZ9KAudioStreamBegin(const ZZ9KAudioStreamBeginDesc *desc, ZZ9KAudioStreamResult *result)` begins the original stream contract. Use `ZZ9KAudioStreamBeginEx()` when the caller selects a codec explicitly. The result uses `ZZ9K_AUDIO_STREAM_RESULT_DONE` when EOF has been decoded and all PCM has been read. Its sample-format constants are `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE`, `ZZ9K_AUDIO_SAMPLE_FORMAT_S16BE`, `ZZ9K_AUDIO_SAMPLE_FORMAT_S32LE`, and `ZZ9K_AUDIO_SAMPLE_FORMAT_S32BE`.
+`ZZ9KAudioStreamBegin(const ZZ9KAudioStreamBeginDesc *desc, ZZ9KAudioStreamResult *result)` begins an MP3-only stream. Use `ZZ9KAudioStreamBeginEx()` to select a codec. The result sets `ZZ9K_AUDIO_STREAM_RESULT_DONE` when EOF has been decoded and all PCM has been read. The sample-format constants are `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE`, `ZZ9K_AUDIO_SAMPLE_FORMAT_S16BE`, `ZZ9K_AUDIO_SAMPLE_FORMAT_S32LE` and `ZZ9K_AUDIO_SAMPLE_FORMAT_S32BE`.
 
 ### Stream playback and gain
 
-`ZZ9KAudioStreamPlay()` binds a stream to the ZZ9000AX output; `ZZ9KAudioStreamStop()` pauses playback and retains the session. Closing the session or resetting the mailbox unbinds it. Require `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_PLAYBACK` and `ZZ9K_CAP_AUDIO_PLAYBACK`; unsupported firmware returns `ZZ9K_STATUS_UNSUPPORTED`. `ZZ9KAudioStreamSetGain(session, gain, flags, result)` requires `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_GAIN` and `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_GAIN`. Gain is per session under the active scene: 0 is silence, 128 preserves the scene level, and `flags` must be zero. The request is `ZZ9K_OP_AUDIO_STREAM_GAIN` (`0x0515`); the LVO is `ZZ9K_LVO_AUDIO_STREAM_SET_GAIN` (`-318`).
-
-
+`ZZ9KAudioStreamPlay()` binds a stream to the ZZ9000AX output; `ZZ9KAudioStreamStop()` pauses playback and keeps the session. Closing the session or resetting the mailbox unbinds it. Require `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_PLAYBACK` and `ZZ9K_CAP_AUDIO_PLAYBACK`; firmware without them returns `ZZ9K_STATUS_UNSUPPORTED`. `ZZ9KAudioStreamSetGain(session, gain, flags, result)` requires `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_GAIN` and `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_GAIN`. Gain is per session, under the active scene: 0 is silence, 128 keeps the scene level, and `flags` must be zero. The request is `ZZ9K_OP_AUDIO_STREAM_GAIN` (`0x0515`); the LVO is `ZZ9K_LVO_AUDIO_STREAM_SET_GAIN` (`-318`).
 
 ### Codec-aware audio streaming and PCM contract
 
-`ZZ9KAudioStreamBeginEx()` generalizes the audio streaming session model to
-codecs beyond MP3 (e.g. FLAC, Vorbis) while preserving the proven bounded
-shared-memory streaming state machine (`ZZ9KAudioStreamFeed()`,
-`ZZ9KAudioStreamRead()`, `ZZ9KAudioStreamClose()`).
+`ZZ9KAudioStreamBeginEx()` (`ZZ9K_LVO_AUDIO_STREAM_BEGIN_EX`, `-348`) opens
+the same bounded shared-memory stream as `ZZ9KAudioStreamBegin()`
+(`ZZ9KAudioStreamFeed()`, `ZZ9KAudioStreamRead()`,
+`ZZ9KAudioStreamClose()`) for any supported codec. Firmware without it
+returns `ZZ9K_STATUS_UNSUPPORTED`; the library does not fall back to an
+MP3-only Begin.
 
 | Field | Contract |
 | --- | --- |
-| Codecs | `enum ZZ9KAudioCodec` defines `ZZ9K_AUDIO_CODEC_MP3` (1), `ZZ9K_AUDIO_CODEC_FLAC` (2), and `ZZ9K_AUDIO_CODEC_VORBIS` (3). `ZZ9KAudioStreamBeginExDesc.codec` selects the codec. Unknown or unavailable values return `ZZ9K_STATUS_BAD_REQUEST` or `ZZ9K_STATUS_UNSUPPORTED`. |
-| Rate and channels | Set `output_hz` to 0 for the source rate and `output_channels` to 0 for the source channel count. Non-zero values ask the firmware to reduce the PCM before it reaches the ring; see Rate and channel reduction below. `ZZ9KAudioStreamResult.sample_rate` and `channels` return the geometry of the PCM in the ring. |
-| PCM format | `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE` (1), `S16BE` (2), `S32LE` (3), and `S32BE` (4) select signed linear PCM containers. A 24-bit source in a 32-bit container is left-aligned: bits 31..8 contain the sample and bits 7..0 are zero. Unsupported codec/format combinations return `ZZ9K_STATUS_UNSUPPORTED`. |
-| Cursors | `bytes_consumed`, `bytes_produced`, `pcm_write`, `pcm_read`, and capacities are byte counts. A read acknowledgement must contain whole PCM frames (`channels * bytes_per_sample`). |
-| Format stability | Sample rate, channel count, and sample format become fixed after header decode. An unannounced format change faults the session. |
-| Consumer | A session is either unbound readback (`ZZ9KAudioStreamRead()`) or bound playback (`ZZ9KAudioStreamPlay()`). Binding while another session owns playback returns `ZZ9K_STATUS_BUSY`. |
-| End and drain | `ZZ9K_AUDIO_STREAM_FEED_EOF` finishes the stream and returns `ZZ9K_AUDIO_STREAM_RESULT_DONE` after PCM is consumed. `ZZ9K_AUDIO_STREAM_FEED_DRAIN` requires `ZZ9K_CAP_AUDIO_STREAM_DRAIN`, decodes complete frames, retires queued PCM to `ZZ9K_AUDIO_STREAM_RESULT_DRAINED`, and retains incomplete compressed input for a later feed. |
-| Cleanup | Close reclaims decoder allocations and invalidates the session handle. A mailbox reset or firmware restart invalidates every active session. |
+| Codecs | `enum ZZ9KAudioCodec` defines `ZZ9K_AUDIO_CODEC_MP3` (1), `ZZ9K_AUDIO_CODEC_FLAC` (2) and `ZZ9K_AUDIO_CODEC_VORBIS` (3). `ZZ9KAudioStreamBeginExDesc.codec` selects the codec. Unknown or unavailable values return `ZZ9K_STATUS_BAD_REQUEST` or `ZZ9K_STATUS_UNSUPPORTED`. |
+| Rate and channels | Set `output_hz` to 0 for the source rate and `output_channels` to 0 for the source channel count. Nonzero values ask the firmware to reduce the PCM before it reaches the ring; see [Rate and channel reduction](#rate-and-channel-reduction). `ZZ9KAudioStreamResult.sample_rate` and `channels` return the layout of the PCM in the ring. |
+| PCM format | `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE` (1), `S16BE` (2), `S32LE` (3) and `S32BE` (4) select signed linear PCM containers. A 24-bit source in a 32-bit container is left-aligned: bits 31..8 hold the sample and bits 7..0 are zero. Unsupported codec and format combinations return `ZZ9K_STATUS_UNSUPPORTED`. |
+| Cursors | `bytes_consumed`, `bytes_produced`, `pcm_write`, `pcm_read` and the capacities are byte counts. A read acknowledgement must cover whole PCM frames (`channels * bytes_per_sample`). |
+| Format stability | Sample rate, channel count and sample format are fixed after the header is decoded. An unannounced format change faults the session. |
+| Consumer | A session is either read back unbound (`ZZ9KAudioStreamRead()`) or bound to playback (`ZZ9KAudioStreamPlay()`). Binding while another session owns playback returns `ZZ9K_STATUS_BUSY`. |
+| End and drain | `ZZ9K_AUDIO_STREAM_FEED_EOF` finishes the stream and returns `ZZ9K_AUDIO_STREAM_RESULT_DONE` after the PCM is consumed. `ZZ9K_AUDIO_STREAM_FEED_DRAIN` requires `ZZ9K_CAP_AUDIO_STREAM_DRAIN` (and library revision 27, `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN`). It decodes complete frames, plays out queued PCM until `ZZ9K_AUDIO_STREAM_RESULT_DRAINED`, and keeps incomplete compressed input for a later feed. |
+| Cleanup | Close frees the decoder allocations and invalidates the session handle. A mailbox reset or firmware restart invalidates every active session. |
 
 #### Rate and channel reduction
 
 Firmware that reports `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE` (bit 27 of the
 audio service flags, printed as `stream-reduce` by `zz9k-services`) honours
 `output_hz` and `output_channels` in `ZZ9KAudioStreamBegin()` and
-`ZZ9KAudioStreamBeginEx()`, for MP3, FLAC, and Vorbis. The reduction runs on
-the ARM before the PCM enters the ring, so the 68k reads less data and needs
-no filter of its own. Firmware without the flag returns
-`ZZ9K_STATUS_UNSUPPORTED` for a non-zero value. A client retries the Begin
-with both fields zero and converts on the 68k.
+`ZZ9KAudioStreamBeginEx()`, for MP3, FLAC and Vorbis. The ARM reduces the PCM
+before it enters the ring, so the 68k reads less data and needs no filter of
+its own. Firmware without the flag returns `ZZ9K_STATUS_UNSUPPORTED` for a
+nonzero value; the client then retries Begin with both fields zero and
+converts on the 68k.
 
 | Field | Contract |
 | --- | --- |
-| `output_channels` | 0 keeps the stream layout. 1 writes mono: a stereo stream is mixed down as `(L + R + 1) >> 1`, the average with halves rounded up. 2 writes stereo: a mono stream is duplicated to both channels. Any other value returns `ZZ9K_STATUS_UNSUPPORTED`. |
-| `output_hz` | 0 keeps the stream rate. A non-zero value is a maximum rate. The firmware picks the smallest divisor d in {1, 2, 4} with `stream_rate / d <= output_hz`, or 4 when none fits, and keeps every d-th sample after a low-pass filter. The ring rate is `stream_rate / d` rounded to the nearest integer. A stream rate at or below `output_hz` is left alone. |
-| Sample format | `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE` and `S16BE` only. A non-zero `output_hz` or `output_channels` with an S32 format returns `ZZ9K_STATUS_UNSUPPORTED`. The byte order of the ring stays as requested. |
-| Result geometry | `sample_rate` and `channels` in every `ZZ9KAudioStreamResult` describe the PCM written to the ring after reduction. They stay 0 until the decoder has read the stream header, as without reduction. |
-| Cursors and water marks | `bytes_produced`, `pcm_write`, `pcm_read`, `low_water_bytes`, and `high_water_bytes` count ring bytes, that is reduced PCM. A read acknowledgement covers complete reduced frames. A bound stream plays the reduced rate through the ZZ9000AX converter. |
-| Rate change | The divisor follows the decoder rate. A native codec that reports a different rate or channel count gets a new divisor and a cleared filter, and `sample_rate` and `channels` in later results follow. The MP3 stream faults on a rate change, as it does without reduction. |
+| `output_channels` | 0 keeps the stream layout. 1 writes mono: a stereo stream is mixed down as `(L + R + 1) >> 1`, the average with halves rounded up. 2 writes stereo: a mono stream is copied to both channels. Any other value returns `ZZ9K_STATUS_UNSUPPORTED`. |
+| `output_hz` | 0 keeps the stream rate. A nonzero value is a maximum rate. The firmware picks the smallest divisor d in {1, 2, 4} with `stream_rate / d <= output_hz`, or 4 when none fits, and keeps every d-th sample after a low-pass filter. The ring rate is `stream_rate / d` rounded to the nearest integer. A stream rate at or below `output_hz` is left alone. |
+| Sample format | `ZZ9K_AUDIO_SAMPLE_FORMAT_S16LE` and `S16BE` only. A nonzero `output_hz` or `output_channels` with an S32 format returns `ZZ9K_STATUS_UNSUPPORTED`. The ring keeps the requested byte order. |
+| Result layout | `sample_rate` and `channels` in every `ZZ9KAudioStreamResult` describe the PCM written to the ring after reduction. They stay 0 until the decoder has read the stream header, as without reduction. |
+| Cursors and water marks | `bytes_produced`, `pcm_write`, `pcm_read`, `low_water_bytes` and `high_water_bytes` count ring bytes, that is reduced PCM. A read acknowledgement covers complete reduced frames. A bound stream plays the reduced rate through the ZZ9000AX converter. |
+| Rate change | The divisor follows the decoder rate. When a native codec reports a different rate or channel count, it gets a new divisor and a cleared filter, and `sample_rate` and `channels` in later results follow. The MP3 stream faults on a rate change, as it does without reduction. |
 
 Divisors for common sources:
 
@@ -1358,265 +1430,288 @@ reads. Each stage delays the PCM by 29 samples of its input rate (about 0.6
 ms at 48 kHz); the last few samples of a stream stay in the filter when the
 stream ends.
 
-#### Native FLAC sessions (`ZZ9K_AUDIO_CODEC_FLAC`, gated by
-`ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` and `ZZ9K_CAP_AUDIO_FLAC`; firmware
-that does not advertise them refuses FLAC). Feed the complete native file from
-byte 0 (`fLaC`);
-firmware skips non-STREAMINFO metadata itself. `output_format` must be
-`S16BE` (sources of at most 16 bits), `S16LE` (the little-endian form of
-that 16-bit container; a deeper source is narrowed to the top 16 bits of
-the 32-bit MSB-justified sample), or `S32BE` (up to 24 bits). `S32LE`
-answers `ZZ9K_STATUS_UNSUPPORTED` at Begin; any other value is
-`ZZ9K_STATUS_BAD_REQUEST`. Samples are MSB-justified in a big-endian
-container (`value << (container_bits - source_bits)`), interleaved, native
-rate and channels; `S16LE` is that same 16-bit value stored little-endian.
-`sample_rate`/`channels` stay 0 until STREAMINFO is
-parsed. The first Feed that parses STREAMINFO returns
-`ZZ9K_STATUS_UNSUPPORTED` for more than two channels, more than 24 bits,
-`S16BE` with a deeper source, rates outside 8000..192000 Hz, Ogg-FLAC or
-ID3v2-prefixed input, or a largest frame that cannot fit `pcm_ring_capacity`.
-Corrupt, CRC-failing or truncated input faults with `ZZ9K_STATUS_IO_ERROR`;
-allocation failure with `ZZ9K_STATUS_NO_MEMORY`. Later Feed/Read calls repeat
-the fault status. A frame is decoded only once it is fully buffered (the next
-frame header is present, `FEED_EOF`, or a CRC-verified tail under
-`FEED_DRAIN`), so `input_ring_capacity` must hold at least one compressed
-frame plus a chunk; a ring that cannot accept the next chunk while the decoder
-waits for a frame faults `ZZ9K_STATUS_IO_ERROR`. `ZZ9KAudioStreamPlay()`
-binds an `S16LE` mono or stereo session whose rate the AX pump can convert
-to 48 kHz (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
-88200, 96000). Any other format, channel count, or rate answers
-`ZZ9K_STATUS_UNSUPPORTED` (the AHI fallback); Play before the rate is known
-answers `ZZ9K_STATUS_BAD_REQUEST`. Gain, Stop, Play-again, Feed EOF/drain
-and the result fields match an MP3 session. 11025 is converted in 40 ms
-quanta because 20 ms is not an integer frame count.
+#### FLAC sessions
 
-#### Ogg Vorbis sessions (`ZZ9K_AUDIO_CODEC_VORBIS`, gated by
-`ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM` and `ZZ9K_CAP_AUDIO_VORBIS`;
-firmware that does not advertise them refuses Vorbis). Feed the complete
-`.ogg`/`.oga` file from byte 0 (the identification BOS page). `output_format`
-must be `S16BE` or `S16LE` (Tremor's fixed-point output narrowed to 16 bits,
-stored in the requested byte order); 32-bit formats answer
-`ZZ9K_STATUS_UNSUPPORTED` at Begin, as does firmware running without its
-second core (Vorbis decodes only on core 1). Samples are interleaved at the
-native rate and channels; `sample_rate`/`channels` stay 0 until the
-identification header is parsed. The Feed that parses it returns
-`ZZ9K_STATUS_UNSUPPORTED` for more than two channels or rates outside
-8000..192000 Hz; the first page answers `ZZ9K_STATUS_UNSUPPORTED` for a
-non-Vorbis logical stream (Opus, Ogg-FLAC, Theora, ...). Exactly one logical
-stream is decoded: a second BOS page (multiplexed, or a chained second link)
-stops decoding, later input is discarded, and once every PCM byte of the
-first stream has been published and acknowledged by `ZZ9KAudioStreamRead()`
-the next Feed or Read (possibly the Read that acknowledges the last bytes,
-whose acknowledgement still applies) returns `ZZ9K_STATUS_UNSUPPORTED`; a
-player can therefore play the first link completely and then stop with an
-unsupported-stream error. Bytes after the stream's EOS page that are not an
-Ogg page (for example an ID3v1 tag) are ignored. Corrupt (page CRC, lost or
-out-of-sequence page, broken packet, missing or out-of-order header) or
-truncated input (EOF before the EOS page or inside a packet) faults with
-`ZZ9K_STATUS_IO_ERROR`; allocation failure, including reaching the 1 MiB
-per-session decoder ceiling, with `ZZ9K_STATUS_NO_MEMORY`. Comment headers
-are validated while streaming and never buffered, so embedded cover art of
-any size is accepted. Setup headers and audio packets larger than 64 KiB,
-and codebooks with more than 8192 used entries, answer
-`ZZ9K_STATUS_UNSUPPORTED`. Later Feed/Read calls repeat the fault status.
-Firmware copies input into its own page buffer, so any `input_ring_capacity`
-works and a drained session simply waits for the next page. `ZZ9KAudioStreamPlay()`
-accepts an `S16LE` mono or stereo Vorbis session on the same pump rates as
-FLAC, and answers `ZZ9K_STATUS_UNSUPPORTED` otherwise. Gain, Stop, and the
-result fields match MP3.
+`ZZ9K_AUDIO_CODEC_FLAC` needs `ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` and
+`ZZ9K_CAP_AUDIO_FLAC`; firmware that does not advertise them refuses FLAC.
+
+- Feed the complete native file from byte 0 (`fLaC`). The firmware skips
+  metadata other than STREAMINFO itself.
+- `output_format` must be `S16BE` (sources of at most 16 bits), `S16LE` (the
+  little-endian form of that 16-bit container; a deeper source is narrowed to
+  the top 16 bits of the 32-bit MSB-justified sample) or `S32BE` (up to 24
+  bits). `S32LE` answers `ZZ9K_STATUS_UNSUPPORTED` at Begin; any other value
+  is `ZZ9K_STATUS_BAD_REQUEST`.
+- Samples are MSB-justified in a big-endian container
+  (`value << (container_bits - source_bits)`), interleaved, at the native rate
+  and channel count; `S16LE` is the same 16-bit value stored little-endian.
+  `sample_rate` and `channels` stay 0 until STREAMINFO is parsed.
+- The first Feed that parses STREAMINFO returns `ZZ9K_STATUS_UNSUPPORTED` for
+  more than two channels, more than 24 bits, `S16BE` with a deeper source,
+  rates outside 8000..192000 Hz, Ogg-FLAC or ID3v2-prefixed input, or a
+  largest frame that cannot fit `pcm_ring_capacity`.
+- Corrupt, CRC-failing or truncated input faults with
+  `ZZ9K_STATUS_IO_ERROR`, and allocation failure with
+  `ZZ9K_STATUS_NO_MEMORY`. Later Feed and Read calls repeat the fault status.
+- A frame is decoded only once it is fully buffered: the next frame header is
+  present, `FEED_EOF` was given, or a CRC-verified tail arrived under
+  `FEED_DRAIN`. So `input_ring_capacity` must hold at least one compressed
+  frame plus a chunk; a ring that cannot accept the next chunk while the
+  decoder waits for a frame faults with `ZZ9K_STATUS_IO_ERROR`.
+- `ZZ9KAudioStreamPlay()` binds an `S16LE` mono or stereo session whose rate
+  the AX pump can convert to 48 kHz (8000, 11025, 12000, 16000, 22050, 24000,
+  32000, 44100, 48000, 88200, 96000). Any other format, channel count or rate
+  answers `ZZ9K_STATUS_UNSUPPORTED` (the client falls back to AHI); Play before
+  the rate is known answers `ZZ9K_STATUS_BAD_REQUEST`. 11025 Hz is converted
+  in 40 ms quanta, because 20 ms is not a whole number of frames.
+- Gain, Stop, Play again, Feed EOF and drain, and the result fields behave as
+  for an MP3 session.
+
+#### Ogg Vorbis sessions
+
+`ZZ9K_AUDIO_CODEC_VORBIS` needs `ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM` and
+`ZZ9K_CAP_AUDIO_VORBIS`; firmware that does not advertise them refuses
+Vorbis.
+
+- Feed the complete `.ogg` or `.oga` file from byte 0 (the identification BOS
+  page).
+- `output_format` must be `S16BE` or `S16LE`: Tremor's fixed-point output,
+  narrowed to 16 bits and stored in the requested byte order. 32-bit formats
+  answer `ZZ9K_STATUS_UNSUPPORTED` at Begin, and so does firmware running
+  without its second core, because Vorbis decodes only on core 1.
+- Samples are interleaved at the native rate and channel count; `sample_rate`
+  and `channels` stay 0 until the identification header is parsed. The Feed
+  that parses it returns `ZZ9K_STATUS_UNSUPPORTED` for more than two channels
+  or rates outside 8000..192000 Hz. The first page answers
+  `ZZ9K_STATUS_UNSUPPORTED` for a logical stream that is not Vorbis (Opus,
+  Ogg-FLAC, Theora and so on).
+- Only one logical stream is decoded. A second BOS page (multiplexed, or a
+  chained second link) stops decoding and later input is discarded. Once
+  every PCM byte of the first stream has been published and acknowledged by
+  `ZZ9KAudioStreamRead()`, the next Feed or Read returns
+  `ZZ9K_STATUS_UNSUPPORTED`. That can be the Read that acknowledges the last
+  bytes, whose acknowledgement still applies. A player can therefore play the
+  first link completely and then stop with an unsupported-stream error.
+- Bytes after the stream's EOS page that are not an Ogg page (for example an
+  ID3v1 tag) are ignored.
+- Corrupt input (page CRC, lost or out-of-sequence page, broken packet,
+  missing or out-of-order header) and truncated input (EOF before the EOS page
+  or inside a packet) fault with `ZZ9K_STATUS_IO_ERROR`. Allocation failure,
+  including reaching the 1 MiB per-session decoder ceiling, faults with
+  `ZZ9K_STATUS_NO_MEMORY`. Later Feed and Read calls repeat the fault status.
+- Comment headers are checked while streaming and never buffered, so embedded
+  cover art of any size is accepted. Setup headers and audio packets larger
+  than 64 KiB, and codebooks with more than 8192 used entries, answer
+  `ZZ9K_STATUS_UNSUPPORTED`.
+- Firmware copies input into its own page buffer, so any
+  `input_ring_capacity` works, and a drained session waits for the next page.
+- `ZZ9KAudioStreamPlay()` accepts an `S16LE` mono or stereo Vorbis session at
+  the same pump rates as FLAC and answers `ZZ9K_STATUS_UNSUPPORTED` otherwise.
+  Gain, Stop and the result fields behave as for MP3.
 
 `ZZ9KAudioStreamClose()` of a FLAC or Vorbis session never answers
-`ZZ9K_STATUS_BUSY`: the session handle is invalid as soon as Close returns
-(further Feed/Read/Play/Close answer `ZZ9K_STATUS_BAD_HANDLE`), and when the
-decoder heap belongs to the second core the firmware releases it there in the
-background, keeping the session slot reserved until that has happened.
+`ZZ9K_STATUS_BUSY`. The session handle is invalid as soon as Close returns
+(further Feed, Read, Play or Close calls answer `ZZ9K_STATUS_BAD_HANDLE`).
+When the decoder heap belongs to the second core, the firmware releases it
+there in the background and keeps the session slot reserved until that is
+done.
 
-`ZZ9KAudioStreamBeginDesc.low_water_bytes` is the PCM-ring refill
-threshold: while a session is bound to the AX output, the firmware tops the
-decoded PCM ring back up whenever it drains to this level. It is validated
-against `pcm_ring_capacity` (as is `high_water_bytes`); pass zero to refill
-only on explicit feeds. `high_water_bytes` caps the amount of PCM firmware should produce in a
-single mailbox call; pass zero for the firmware default, or a value below the
-PCM ring capacity to keep decode work sliced for interactive callers.
-`zz9k-mp3` remains the low-level decode/transport diagnostic rather than the
-end-user media player. `zz9k-mp3 --stats` prints timing counters for file reads, staging-buffer
-copies, feed calls, PCM copies, output writes, and read acknowledgements. Run
-without `--out` to measure decode/mailbox throughput without pulling PCM back
-to DOS, then compare against `--out` to isolate transfer and filesystem cost.
+#### Water marks and diagnostics
+
+`ZZ9KAudioStreamBeginDesc.low_water_bytes` is the PCM-ring refill threshold:
+while a session is bound to the AX output, the firmware tops the decoded PCM
+ring up again whenever it drains to this level. It is checked against
+`pcm_ring_capacity`, as is `high_water_bytes`; pass zero to refill only on
+explicit feeds. `high_water_bytes` caps the PCM the firmware produces in one
+mailbox call; pass zero for the firmware default, or a value below the PCM
+ring capacity to keep decode work in small slices for interactive callers.
+
+`zz9k-mp3` is a low-level decode and transport diagnostic; ZZPlay is the
+player. `zz9k-mp3 --stats` prints timing counters for file reads, staging-buffer
+copies, feed calls, PCM copies, output writes and read acknowledgements. Run
+it without `--out` to measure decode and mailbox throughput without pulling
+PCM back to DOS, then with `--out` to separate the transfer and filesystem
+cost.
 
 ## Audio Control Plane and Metering
 
-Firmware can expose a firmware-authoritative control plane over the audio
-service: named scenes own the master DSP chain (LPF, 10-band EQ, prefactor,
-output volume/pan), stream owners submit policy-bounded source trims on top
-of an operator baseline, per-direction metering is readable as non-tearing
-snapshots, and scene state persists in `ZZ9000.CFG` from firmware. The
-opcodes live at the top of the audio range:
+The firmware owns an audio control plane in the audio service. Named scenes
+own the master DSP chain (LPF, 10-band EQ, prefactor, output volume and pan).
+Stream owners submit source trims, bounded by policy, on top of an operator
+baseline. Metering for each direction can be read as snapshots that do not
+tear. The firmware saves scene state in `ZZ9000.CFG`. The opcodes are at the
+top of the audio range:
 
 | Opcode | Value | Purpose |
 | --- | --- | --- |
 | `ZZ9K_OP_AUDIO_SCENE_SELECT` | `0x0509` | Make a scene active (glitch-free commit) |
 | `ZZ9K_OP_AUDIO_SCENE_WRITE` | `0x050a` | Stage one scene parameter; `ZZ9K_AUDIO_SCENE_WRITE_FLAG_COMMIT` commits the staged group atomically |
-| `ZZ9K_OP_AUDIO_TRIM_SUBMIT` | `0x050b` | Submit this owner's source-trim balance; the reserved `ZZ9K_AUDIO_BALANCE_NEUTRAL` word is the keep-baseline release; result reports the applied pair, the bound, and `ZZ9K_AUDIO_TRIM_RESULT_BOUNDED` |
+| `ZZ9K_OP_AUDIO_TRIM_SUBMIT` | `0x050b` | Submit this owner's source-trim balance; the reserved `ZZ9K_AUDIO_BALANCE_NEUTRAL` word releases the trim back to the baseline; the result reports the applied pair, the bound and `ZZ9K_AUDIO_TRIM_RESULT_BOUNDED` |
 | `ZZ9K_OP_AUDIO_METER_READ` | `0x050c` | Read one direction's framed snapshot (generation-checked, read-and-clear peak hold) |
-| `ZZ9K_OP_AUDIO_SCENE_SAVE` | `0x050d` | Start the non-blocking persist to `ZZ9000.CFG` (temp-then-replace); result status `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (watch the state get's `save_status`) / `ZZ9K_AUDIO_SCENE_SAVE_BUSY` / `REJECTED`; the machine never blocks the mailbox dispatch |
-| `ZZ9K_OP_AUDIO_CONTROL_STATE_GET` | `0x050e` | Active scene, baseline/applied pairs, derived AX-equivalent boundary, per-card Paula/AX clean ceilings, flags, stereo separation, and append-only save status |
+| `ZZ9K_OP_AUDIO_SCENE_SAVE` | `0x050d` | Start the non-blocking save to `ZZ9000.CFG` (write a temporary file, then replace); the result is `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (watch `save_status` in the state), `ZZ9K_AUDIO_SCENE_SAVE_BUSY` or `REJECTED`; the save never blocks mailbox dispatch |
+| `ZZ9K_OP_AUDIO_CONTROL_STATE_GET` | `0x050e` | Active scene, baseline and applied pairs, the derived AX-equivalent boundary, the per-card Paula and AX clean ceilings, flags, stereo separation, and the save status in the last word |
 
-All payloads are the shared 48-byte inline convention, big-endian, mirrored
-as `ZZ9KAudio*Payload` structs in `include/zz9k/abi.h`. Staged scene
-parameters use the `ZZ9K_AUDIO_SCENE_PARAM_*` ids; note the value-word
-ranges deliberately differ per parameter: EQ/prefactor are 0..100 with 50 as
-0 dB, scene volume is 0..100 with 100 as 0 dB (the `audio_adau_set_vol_pan`
-range), while the pair parameters; baseline and trim balances; pack two
-0..255 mixer legs (127 = 0 dB each) like the historical
-`AP_DSP_SET_VOLUMES` register convention.
+All payloads use the shared 48-byte inline layout, big-endian, mirrored as
+`ZZ9KAudio*Payload` structs in `include/zz9k/abi.h`. Staged scene parameters
+use the `ZZ9K_AUDIO_SCENE_PARAM_*` ids. The value ranges differ per parameter:
+EQ and prefactor are 0..100 with 50 as 0 dB; scene volume is 0..100 with 100
+as 0 dB (the `audio_adau_set_vol_pan` range); the pair parameters (baseline
+and trim balances) pack two 0..255 mixer legs, 127 = 0 dB each, in the same
+packing as the `AP_DSP_SET_VOLUMES` register.
 
-Per-card gain calibration uses `ZZ9K_AUDIO_SCENE_PARAM_CALIBRATION`
-(17), a global scene-write parameter. Its value packs the measured
-Paula clean ceiling in bits 15..0 and AX clean ceiling in bits 31..16;
-both are 1..4095. Firmware derives Paula weight as AX/Paula and the
-AX-equivalent enforced boundary as 3/4 of AX. State get returns both
-ceilings in the former reserved words at offsets 24 and 28; save status
-remains the append-only tail word at offset 44. The pair applies live
-through the ordinary staged commit and persists as
-`audio_ceiling_paula` / `audio_ceiling_ax` on scene Save. Scene Save also
-preserves a present `audio_limiter` configuration key.
+Per-card gain calibration uses `ZZ9K_AUDIO_SCENE_PARAM_CALIBRATION` (17), a
+global scene-write parameter. Its value packs the measured Paula clean ceiling
+in bits 15..0 and the AX clean ceiling in bits 31..16; both are 1..4095. The
+firmware derives the Paula weight as AX/Paula and the enforced AX-equivalent
+boundary as the weighted sum of both ceilings, Paula × weight + AX, which is
+2 × AX. State get returns both ceilings in the words at offsets
+24 and 28; the save status stays the last word, at offset 44. The pair applies
+live through the normal staged commit and is saved as `audio_ceiling_paula` /
+`audio_ceiling_ax` on scene Save. Scene Save also keeps an existing
+`audio_limiter` configuration key.
 
-Stereo separation is a setting for all card output, Paula and AX alike,
-and not part of a scene. `ZZ9K_AUDIO_SCENE_PARAM_SEPARATION` (18) stages it
-through `ZZ9K_OP_AUDIO_SCENE_WRITE` as a percentage of 0 to
+Stereo separation applies to all card output, Paula and AX alike, and is not
+part of a scene. `ZZ9K_AUDIO_SCENE_PARAM_SEPARATION` (18) stages it through
+`ZZ9K_OP_AUDIO_SCENE_WRITE` as a percentage from 0 to
 `ZZ9K_AUDIO_SEPARATION_MAX` (100); a larger value returns
 `ZZ9K_STATUS_BAD_REQUEST`. The scene index is ignored, but a write that sets
 `ZZ9K_AUDIO_SCENE_WRITE_FLAG_COMMIT` still needs a valid one, like every
-commit. The value joins the next commit. 100, the default, is full stereo and
-0 is mono. State get returns the live value in the word at offset 32, which
-was reserved, and sets
-`ZZ9K_AUDIO_CONTROL_FLAG_SEPARATION` (bit 1) in `flags`; firmware without
-stereo separation leaves the word zero and the flag clear, so check the flag
-before reading it. Scene Save persists the value as `audio_separation`, which
-the firmware also applies at boot. The DSP matrix is described in
-[zz9000ax/README.md](../../zz9000ax/README.md).
+commit. The value takes effect at the next commit. 100, the default, is full
+stereo and 0 is mono. State get returns the live value in the word at offset
+32 and sets `ZZ9K_AUDIO_CONTROL_FLAG_SEPARATION` (bit 1) in `flags`. Firmware
+without stereo separation leaves the word zero and the flag clear, so check
+the flag before reading the word. Scene Save stores the value as
+`audio_separation`, which the firmware also applies at boot. The DSP matrix is
+described in [zz9000ax/README.md](../../zz9000ax/README.md).
 
-Scene **names** are user labels carried beside the master-chain
-parameters. They flow through two paths and no opcode of their own:
-`ZZ9K_AUDIO_SCENE_PARAM_NAME` (16) stages a name chunk through
-`ZZ9K_OP_AUDIO_SCENE_WRITE` (bits 15..8 = first char, 7..0 = second
-char, printable ASCII or the `0x0000` terminator; a rename stages the
-complete name; up to 8 chunks, 16 characters; then commits once,
-and the commit issues no DSP writes), and the `audio_scene<N>_nm1..8`
-keys persist names in `ZZ9000.CFG` with the same packing.
-`ZZ9K_OP_AUDIO_CONTROL_STATE_GET` deliberately does not report names:
-editors read them from the CFG file (or their own staged edits). An
-absent or empty name keeps the firmware's built-in `Scene N` label.
+Scene names are user labels kept beside the master-chain parameters. They
+have no opcode of their own. `ZZ9K_AUDIO_SCENE_PARAM_NAME` (16) stages a name
+chunk through `ZZ9K_OP_AUDIO_SCENE_WRITE`: bits 15..8 are the first character
+and bits 7..0 the second, each printable ASCII or the `0x0000` terminator. A
+rename stages the complete name, up to 8 chunks or 16 characters, and then
+commits once; that commit makes no DSP writes. The `audio_scene<N>_nm1..8`
+keys save names in `ZZ9000.CFG` with the same packing.
+`ZZ9K_OP_AUDIO_CONTROL_STATE_GET` does not report names: editors read them
+from the CFG file or from their own staged edits. An absent or empty name
+keeps the firmware's built-in `Scene N` label.
 
-For `ZZ9K_OP_AUDIO_TRIM_SUBMIT`, the balance word is the requested
-absolute composed pair (baseline-relative deltas are computed by the
-firmware). `ZZ9K_AUDIO_BALANCE_NEUTRAL` (`0x7f7f`) is reserved as
-keep-baseline: submitting it means "no trim from this owner" -- the
-firmware replies with the operator baseline pair as applied,
-unbounded, and does not restage the mixer. An absolute 127/127 trim
-request is therefore not expressible; owners that want the baseline
-submit the reserved word.
+For `ZZ9K_OP_AUDIO_TRIM_SUBMIT`, the balance word is the requested absolute
+combined pair; the firmware computes the deltas from the baseline.
+`ZZ9K_AUDIO_BALANCE_NEUTRAL` (`0x7f7f`) is reserved and means "no trim from
+this owner": the firmware replies with the operator baseline pair as applied,
+unbounded, and does not restage the mixer. An absolute 127/127 trim therefore
+cannot be requested; an owner that wants the baseline submits the reserved
+word.
 
-`ZZ9K_OP_AUDIO_SCENE_SAVE` runs the temp-then-replace SD sequence as a
-firmware state machine stepped by the service loop; at most one FatFs
-call per loop pass; so normal SD traffic interleaves with Zorro service
-instead of holding the mailbox dispatch during the save. The firmware's
-SDPS command/read/write polls also carry a two-second deadline; a controller
-that never signals completion returns an I/O error instead of spinning core 0
-forever (the historical freeze locked up the Amiga). The reply is immediate:
-`ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (3) when the machine started or queued
-behind an active DSP commit, `ZZ9K_AUDIO_SCENE_SAVE_BUSY` (4) when a
-previous save is still running (the new request is refused; retry
-after the current save settles), or an immediate
-`ZZ9K_AUDIO_SCENE_SAVE_REJECTED` when boundary validation runs before
-the reply. A save queued behind a DSP commit validates only after that
-commit settles, so its rejection is reported asynchronously. Clients
-observe every queued outcome by polling
-`ZZ9K_OP_AUDIO_CONTROL_STATE_GET`: its append-only `save_status` word
-reports `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` while the machine runs and the
-most recent settled status afterwards.
+`ZZ9K_OP_AUDIO_SCENE_SAVE` runs the temporary-file-then-replace SD sequence as
+a firmware state machine, stepped by the service loop with at most one FatFs
+call per pass, so normal SD traffic interleaves with Zorro service and the
+save does not hold mailbox dispatch. The firmware's SDPS command, read and
+write polls have a two-second deadline: a controller that never signals
+completion returns an I/O error instead of spinning core 0. The reply comes at
+once:
 
-Calibrated matched firmware advertises `ZZ9K_CAP_AUDIO_CONTROL` (bit
-25), `ZZ9K_CAP_AUDIO_METERING` (bit 26), and
-`ZZ9K_SERVICE_FLAG_AUDIO_CONTROL` (bit 21). The current audio service descriptor reports 28 opcode slots through `0x051b`, including the reserved `0x050f`–`0x0511` gap and the unassigned `0x0501` and `0x0502`. The control-plane subset occupies `0x0509` through `0x050e`. Older or uncalibrated firmware omits the bits, so clients must still gate exactly like every other surface:
+- `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (3) when the save started, or is queued
+  behind an active DSP commit;
+- `ZZ9K_AUDIO_SCENE_SAVE_BUSY` (4) when a previous save is still running; the
+  new request is refused, so retry after the current save finishes;
+- `ZZ9K_AUDIO_SCENE_SAVE_REJECTED` when boundary validation runs before the
+  reply.
+
+A save queued behind a DSP commit is validated only after that commit
+finishes, so its rejection is reported later. Clients see every queued
+outcome by polling `ZZ9K_OP_AUDIO_CONTROL_STATE_GET`: its `save_status` word
+reports `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` while the save runs and the most recent
+final status afterwards.
+
+Current firmware advertises `ZZ9K_CAP_AUDIO_CONTROL` (bit 25),
+`ZZ9K_CAP_AUDIO_METERING` (bit 26) and `ZZ9K_SERVICE_FLAG_AUDIO_CONTROL`
+(bit 21). The audio service descriptor reports 28 opcode slots through
+`0x051b`, including the reserved `0x050f`–`0x0511` gap and the unimplemented
+`0x0501` and `0x0502`; the control plane occupies `0x0509` to `0x050e`.
+Firmware without the control plane leaves the bits clear, so gate on them like
+any other feature:
 
 ```c
 if (!zz9k_has_capabilities(caps.capability_bits, ZZ9K_CAP_AUDIO_CONTROL)) {
-  /* normal old-firmware result: fall back, never corrupt playback */
+  /* firmware without the control plane: fall back, never corrupt playback */
 }
 ```
 
 Metering snapshots (`ZZ9KAudioMeterResultPayload`) frame one direction per
-reply: peaks are unsigned 16.16 (0x00010000 = digital full scale), counters
-saturate rather than wrap, `generation` must agree across frames of one
-read, and `ZZ9K_AUDIO_METER_RESULT_HOLD_RESET` marks the read-and-clear
-peak hold. The enforced combined-level ceiling the trim/scene paths clamp
-against, its bench-measured value, method, and the flip-after-pass runbook
-are documented in the firmware repo's
-`docs/audio-saturation-ceiling.md`.
+reply. Peaks are unsigned 16.16 (0x00010000 = digital full scale), counters
+saturate instead of wrapping, `generation` must agree across the frames of one
+read, and `ZZ9K_AUDIO_METER_RESULT_HOLD_RESET` marks the read-and-clear peak
+hold. The enforced combined-level ceiling that the trim and scene paths clamp
+against, its bench-measured value, the method, and the procedure for changing
+it are in the firmware repository's `docs/audio-saturation-ceiling.md`.
 
 ## Audio Fabric Direct-Ring Plane
 
-The audio fabric grants generation-bound host-visible rings to independent producers. Firmware reserves slot 0 for the playback pump. Zorro III exposes two direct-ring slots; Zorro II exposes one compact slot and refuses a second acquisition.
+The audio fabric grants host-visible rings, bound to a generation, to independent producers. The firmware reserves slot 0 for the playback pump. Zorro III has two direct-ring slots; Zorro II has one compact slot and refuses a second acquisition.
 
-The plane is advertised: the hardware qualification session passed on 2026-08-28 (firmware `docs/audio-fabric.md`), so firmware now sets `ZZ9K_CAP_AUDIO_FABRIC` and reports `ZZ9K_SERVICE_FLAG_AUDIO_FABRIC` in the audio service. Clients must still treat a missing capability as a clean decline; firmware older than the qualified release advertises nothing here.
+Current firmware sets `ZZ9K_CAP_AUDIO_FABRIC` and reports `ZZ9K_SERVICE_FLAG_AUDIO_FABRIC` in the audio service; the hardware results are in the firmware's `docs/audio-fabric.md`. Treat a missing capability as a clean decline: older firmware advertises nothing here.
 
 | Opcode | Value | Purpose |
 | --- | --- | --- |
-| `ZZ9K_OP_AUDIO_FABRIC_STATE_GET` | `0x0512` | Read a framed per-slot snapshot with generation, 64-bit cursors, heartbeat age, starvation, peak, and clip state |
-| `ZZ9K_OP_AUDIO_RING_ACQUIRE` | `0x0513` | Acquire a generation-bound ring and negotiated control-block grant |
+| `ZZ9K_OP_AUDIO_FABRIC_STATE_GET` | `0x0512` | Read a framed per-slot snapshot with generation, 64-bit cursors, heartbeat age, starvation, peak and clip state |
+| `ZZ9K_OP_AUDIO_RING_ACQUIRE` | `0x0513` | Acquire a ring bound to a generation, and the negotiated control-block grant |
 | `ZZ9K_OP_AUDIO_RING_RELEASE` | `0x0514` | Release the slot under its active generation |
 
-Values `0x050f` through `0x0511` belonged to the withdrawn copy-submit experiment and are never reused.
+Values `0x050f` to `0x0511` belonged to the withdrawn copy-submit transport and are never reused.
 
-Each grant reports board-visible ring and control offsets, capacity, 3,840-byte/20-ms period geometry, sample contract, applied gain, and bus slot count. The control block has two ownership-separated 64-byte lines. The producer line publishes generation, write cursor, heartbeat, and flags. The firmware line publishes generation, consumed cursor, and status. Both lines use big-endian 32-bit fields and even/odd seqlocks.
+Each grant reports the board-visible ring and control offsets, the capacity, the 3,840-byte/20-ms period layout, the sample contract, the applied gain and the bus slot count. The control block has two 64-byte lines with separate owners. The producer line publishes generation, write cursor, heartbeat and flags. The firmware line publishes generation, consumed cursor and status. Both lines use big-endian 32-bit fields and even/odd seqlocks.
 
-`ZZ9K_AUDIO_RING_ACQUIRE_FLAG_IDLE_PAUSED` (bit 2, valid with PCM and codec
-leases) asks the firmware not to run its 2,000 ms heartbeat timeout while the
-producer line carries `PAUSED`. It is for a client that cannot publish while the
-host operating system is active, such as a WHDLoad audio plugin that pauses its
-lease before the host leaves it. The timeout applies again from the next tick
-after the producer clears `PAUSED`. A paused lease of a client that died holds
-its slot until the next Amiga reset. No service flag advertises it: firmware
-without it answers `BAD_REQUEST`.
-
-Rate-bearing leases (AHI migration) extend the acquire append-only: the
-request may carry `ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE` with a
-`source_rate_hz` word carved from the former reserved area, and the
-grant then answers under sample contract
-`ZZ9K_AUDIO_RING_CONTRACT_SOURCE_RATE_STEREO_S16LE` with the validated
-rate echoed in its `source_rate` result word (populated as 48000 for
-bypass grants). The lease rate vocabulary is the qualified conversion
-table restricted to rates whose 20 ms period is an integer frame count
-that fits one 48 kHz period; 8000, 12000, 16000, 22050, 24000, 32000,
-44100, or 48000 Hz; and firmware converts each 20-ms source period
-(`rate/50 * 4` bytes) to the 48-kHz output domain with the qualified
-per-slot kernel; the ring geometry words still describe 3,840-byte periods. Firmware advertising this
-reports `ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE` in the audio service;
-older firmware rejects any nonzero acquire-flags word with
-`ZZ9K_STATUS_BAD_REQUEST`, which is a client's fallback signal. The
-first shipping consumer is the matched AHI driver, which mixes at its
-selected AHI rate and leases the card-side conversion.
-
-The steady data path performs no mailbox copy. A producer writes the data,
-makes the range visible, and commits its write cursor. Firmware validates the
+The steady data path makes no mailbox copy. A producer writes the data, makes
+the range visible, and commits its write cursor. The firmware checks the
 producer line and returns ring credits through the consumed cursor. Producers
 use those credits for backpressure; `FABRIC_STATE_GET` is telemetry.
 
+`ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE` (bit 0) requests a lease at a
+source rate, as the AHI driver uses. The request carries a `source_rate_hz`
+word in what was reserved space, and the grant answers with sample contract
+`ZZ9K_AUDIO_RING_CONTRACT_SOURCE_RATE_STEREO_S16LE` and the checked rate in
+its `source_rate` result word (48000 for a bypass grant). The accepted rates
+are the conversion table's rates whose 20 ms period is a whole number of
+frames that fits one 48 kHz period: 8000, 12000, 16000, 22050, 24000, 32000,
+44100 and 48000 Hz. The firmware converts each 20 ms source period
+(`rate/50 * 4` bytes) to the 48 kHz output with the per-slot conversion
+kernel; the ring layout words still describe 3,840-byte periods. Firmware with
+this feature reports `ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE` in the audio
+service. Older firmware rejects any nonzero acquire-flags word with
+`ZZ9K_STATUS_BAD_REQUEST`, which tells a client to fall back. The matched AHI
+driver mixes at its selected AHI rate and leases the card-side conversion.
+
+`ZZ9K_AUDIO_RING_ACQUIRE_FLAG_IDLE_PAUSED` (bit 2, valid with PCM and codec
+leases) asks the firmware not to run its 2,000 ms heartbeat timeout while the
+producer line carries `PAUSED`. It is for a client that cannot publish while
+the host operating system is active, such as a WHDLoad audio plugin that
+pauses its lease before the host leaves it. The timeout runs again from the
+next tick after the producer clears `PAUSED`. A paused lease of a client that
+died holds its slot until the next Amiga reset. No service flag advertises
+it: firmware without it answers `BAD_REQUEST`.
+
 `ZZ9K_AUDIO_RING_ACQUIRE_FLAG_CODEC` (bit 3) requests card-side MP3, FLAC,
-Ogg Vorbis, or raw PCM playback. Use a zero `source_rate_hz`, with no
+Ogg Vorbis or raw PCM playback. Use a zero `source_rate_hz` and no
 `SOURCE_RATE` flag. A successful grant returns
-`ZZ9K_AUDIO_RING_CONTRACT_CODEC_STREAM` and source rate zero. An older
-firmware answers `BAD_REQUEST`; clients can fall back to a PCM lease.
-After acquire, the host starts, flushes, or loops tracks by writing stream
-markers under the producer seqlock. There are no mailbox calls between
-tracks. The control fields, cursor and status rules are in
+`ZZ9K_AUDIO_RING_CONTRACT_CODEC_STREAM` and source rate zero. Older firmware
+answers `BAD_REQUEST`, and the client can fall back to a PCM lease. After
+acquire, the host starts, flushes or loops tracks by writing stream markers
+under the producer seqlock, with no mailbox calls between tracks. The control
+fields and the cursor and status rules are in
 [Stream markers and codec leases](../../docs/audio-fabric.md#stream-markers-and-codec-leases).
 
-The typed client surface in `include/zz9k/audio.h` validates grants, wraps ring writes, publishes producer state, reads firmware credits, refreshes heartbeats, and performs generation-bound release. The resident mailbox path accepts a legacy bypass grant only when source-rate conversion was not requested. It validates that a returned grant matches the requested contract and source rate, then releases malformed or mismatched grants before reporting failure. `tools/zz9k-fabriclease.c` exercises acquire, direct writes, credit pacing, heartbeat recovery, low-rate telemetry, drain, Ctrl-C cleanup, and Zorro II single-slot refusal.
+The typed client calls in `include/zz9k/audio.h` check grants, wrap ring
+writes, publish producer state, read firmware credits, refresh heartbeats and
+release under the generation. The resident mailbox path accepts a bypass grant
+(no rate conversion) only when no source-rate conversion was requested. It
+checks that a returned grant matches the requested contract and source rate,
+and releases a malformed or mismatched grant before reporting failure.
+`tools/zz9k-fabriclease.c` tests acquire, direct writes, credit pacing,
+heartbeat recovery, low-rate telemetry, drain, Ctrl-C cleanup and the Zorro II
+single-slot refusal.
 
-Zorro II aperture-layout generation 2 reserves one 48-KiB direct region and leaves 16 KiB in the general host-window heap. Zorro III grants two 16-period rings. A firmware or bitstream that predates the matched layout is declined cleanly.
+Zorro II aperture-layout generation 2 reserves one 48 KiB direct region and leaves 16 KiB in the general host-window heap. Zorro III grants two 16-period rings. Firmware or a bitstream without the matched layout declines cleanly.
 
 ## Voice Engine
 
@@ -1625,58 +1720,50 @@ fabric slot. A program uploads samples into a card-side bank, then queues
 timestamped command records through a shared-memory ring. The contract (the
 timeline and lead, the command records, uploads, the status block, the
 heartbeat and the Zorro II buffer sizes) is in [zz9k-voice.md](zz9k-voice.md).
-This section lists the calls.
 
-| Call | LVO | Registers |
-| --- | ---: | --- |
-| `ZZ9KVoiceOpen(desc, session)` | `-354` (`ZZ9K_LVO_VOICE_OPEN`) | a0, a1 |
-| `ZZ9KVoiceClose(session)` | `-360` (`ZZ9K_LVO_VOICE_CLOSE`) | a0 |
-| `ZZ9KVoiceReset(session)` | `-366` (`ZZ9K_LVO_VOICE_RESET`) | a0 |
-| `ZZ9KVoiceUpload(session, desc)` | `-372` (`ZZ9K_LVO_VOICE_UPLOAD`) | a0, a1 |
-| `ZZ9KVoiceWrite(session, records, count)` | `-378` (`ZZ9K_LVO_VOICE_WRITE`) | a0, a1, d0 |
-| `ZZ9KVoiceGetStatus(session, status)` | `-384` (`ZZ9K_LVO_VOICE_GET_STATUS`) | a0, a1 |
-
-Require `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42). The descriptors, record
-builders and status helpers are in `zz9k/voice.h`, which `zz9k/sdk.h`
-includes. Open, Close, Reset and Upload are mailbox calls and return a
-`ZZ9K_STATUS_*` code. Write returns the number of records it queued. Write
-and GetStatus only touch the session's shared buffers, so the resident
-library does not take its transport lock for them. Call GetStatus at least
-every 500 ms: the firmware closes a session whose heartbeat stays unchanged
-for 2 seconds.
+The calls are `ZZ9KVoiceOpen()`, `ZZ9KVoiceClose()`, `ZZ9KVoiceReset()`,
+`ZZ9KVoiceUpload()`, `ZZ9KVoiceWrite()` and `ZZ9KVoiceGetStatus()`, at `-354`
+to `-384` (`ZZ9K_LVO_VOICE_OPEN` to `ZZ9K_LVO_VOICE_GET_STATUS`; registers in
+[Library calls](#library-calls)). Require
+`ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42). The descriptors, record builders
+and status helpers are in `zz9k/voice.h`, which `zz9k/sdk.h` includes. Open,
+Close, Reset and Upload are mailbox calls and return a `ZZ9K_STATUS_*` code.
+Write returns the number of records it queued. Write and GetStatus only touch
+the session's shared buffers, so the resident library does not take its
+transport lock for them. Call GetStatus at least every 500 ms: the firmware
+closes a session whose heartbeat stays unchanged for 2 seconds.
 
 Open accepts `ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY` from revision 43
 (`ZZ9K_LIBRARY_MIN_REVISION_VOICE_LOW_LATENCY`). The flag adds no call. A
 revision 42 library refuses it with `ZZ9K_STATUS_BAD_REQUEST` before anything
-reaches the card, the same status firmware without the mode returns, so a
-client falls back by opening again without the flag. `ZZ9KVoiceGetStatus()`
-fills the unchanged `ZZ9KVoiceStatus`; the jitter words come from
+reaches the card, the same status that firmware without the mode returns, so
+a client falls back by opening again without the flag. `ZZ9KVoiceGetStatus()`
+fills the same `ZZ9KVoiceStatus` either way; the jitter words come from
 `zz9k_voice_jitter_read()` on `session.status`.
 
-Every Voice API call and the buffers Open allocates carry the calling task's
-client id from revision 44, the id `ZZ9KCall()` sends. The firmware ties the
-session to the id of the Open and refuses a Close, Reset or Upload under any
-other id with `ZZ9K_STATUS_BAD_HANDLE`. Before revision 44 the Voice API sent
-client 0, so only a task without an opener could mix it with `ZZ9KCall()`
-uploads on one session.
+From revision 44, every Voice API call and the buffers Open allocates carry
+the calling task's client id, the id `ZZ9KCall()` sends (see
+[Mailbox clients and resource ownership](#mailbox-clients-and-resource-ownership)).
+The firmware ties the session to the id of the Open and refuses a Close, Reset
+or Upload under any other id with `ZZ9K_STATUS_BAD_HANDLE`. Before revision
+44 the Voice API sent client 0, so only a task that never opened the library
+could mix it with `ZZ9KCall()` uploads on one session.
 
 The mailbox opcodes are `ZZ9K_OP_AUDIO_VOICE_OPEN` (`0x0518`), `_CLOSE`
-`(0x0519`), `_RESET` (`0x051a`) and `_UPLOAD` (`0x051b`). The firmware sets
-`ZZ9K_SERVICE_FLAG_AUDIO_VOICE` on Zorro III and on Zorro II. Firmware without
-the voice engine answers Open with `ZZ9K_STATUS_UNSUPPORTED`. On Zorro II an
-open can also answer `ZZ9K_STATUS_NO_MEMORY` when the host window has no room
-for the session buffers. See the discovery section of the voice guide. The
-stereo sample formats have their own flag,
-`ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` (bit 29), reported with the voice flag;
-the voice guide describes the formats and the timing helpers in
-`zz9k/voice.h`.
+(`0x0519`), `_RESET` (`0x051a`) and `_UPLOAD` (`0x051b`). The firmware sets
+`ZZ9K_SERVICE_FLAG_AUDIO_VOICE` (bit 28) on Zorro III and on Zorro II.
+Firmware without the voice engine answers Open with
+`ZZ9K_STATUS_UNSUPPORTED`. On Zorro II an open can also answer
+`ZZ9K_STATUS_NO_MEMORY` when the host window has no room for the session
+buffers; see the discovery section of the voice guide. The stereo sample
+formats have their own flag, `ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO` (bit 29),
+reported with the voice flag. The voice guide describes the formats and the
+timing helpers in `zz9k/voice.h`.
 
 ## Decompression Jobs
 
-SDK v2 reserves a buffer-to-buffer decompression job shape for archive tools:
-`ZZ9K_OP_DECOMPRESS` under `ZZ9K_SERVICE_CODEC`. The operation reads compressed
-bytes from one shared buffer and writes decompressed bytes to another shared
-buffer:
+The codec service decompresses from one shared buffer into another:
+`ZZ9K_OP_DECOMPRESS` under `ZZ9K_SERVICE_CODEC`.
 
 ```c
 #include "zz9k/compression.h"
@@ -1693,71 +1780,96 @@ if (zz9k_compression_build_decompress_desc(
 }
 ```
 
-The same request shape is used for `ZZ9K_COMPRESSION_LZMA_ALONE` and
-`ZZ9K_COMPRESSION_LZMA2` when firmware advertises the matching codec service
-flag. LZMA2 payloads use one byte of LZMA2 properties followed by the raw LZMA2
-stream, which maps directly to the property byte stored in simple 7z folders.
+The same request shape serves `ZZ9K_COMPRESSION_LZMA_ALONE` and
+`ZZ9K_COMPRESSION_LZMA2` when the firmware advertises the matching codec
+service flag. An LZMA2 payload is one byte of LZMA2 properties followed by the
+raw LZMA2 stream, which matches the property byte stored in simple 7z
+folders.
 
-Firmware that advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_TEST` also
-supports `ZZ9K_OP_DECOMPRESS_TEST` through `zz9k_decompress_test()`. That
-streamed test path reads the compressed shared buffer, decodes into an
-ARM-local scratch buffer, and returns the decoded byte count plus CRC32 without
-allocating a full decoded shared buffer. Archive `t` commands should prefer
-this path because it avoids the packed-input plus full-output shared-heap
-requirement of `ZZ9K_OP_DECOMPRESS`.
+The service decompresses payloads only and parses no ZIP, LHA or 7z
+container. CLI tools and datatypes parse archive and container metadata on the
+Amiga and send the raw deflate, zlib, gzip, LZMA-alone, LZMA2 and LHA payloads
+to the ARM when the firmware advertises the matching `ZZ9K_SERVICE_CODEC`
+flags. `ZZ9K_COMPRESSION_LZ4_BLOCK` and its flag are defined, but current
+firmware does not implement LZ4. Full `.7z` support needs more tool-side
+parsing for solid blocks, multi-coder folders, filters and encrypted or
+unsupported methods.
 
-Firmware that advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_STREAM` adds the
-streamed extraction path: `ZZ9K_OP_DECOMPRESS_STREAM_BEGIN`,
-`ZZ9K_OP_DECOMPRESS_STREAM_READ`, and `ZZ9K_OP_DECOMPRESS_STREAM_CLOSE`.
-Callers start a session with `zz9k_decompress_stream_begin()`, repeatedly ask
-the ARM side to fill a reusable shared output buffer with
-`zz9k_decompress_stream_read()`, write those chunks to disk, then close the
-session. This still keeps archive/container parsing on the Amiga side, but it
-removes the requirement to allocate the complete decoded file in the SDK shared
-heap. Current firmware supports `ZZ9K_COMPRESSION_LZMA_ALONE` for LZMA-alone
-files and simple `.7z` LZMA entries, plus `ZZ9K_COMPRESSION_LZMA2` for simple
-`.7z` LZMA2 entries.
-
-`zz9k-archive` sizes its two CPU-visible feed buffers from the acknowledged
-host window: their combined budget is `min(48 KiB, host heap)`, split evenly
-between input and output, so a generation-2 Zorro II layout (16 KiB heap)
-streams with 8 KiB chunks. Requests that do not fit shrink in halves down to
-4 KiB. Verify-only streams use a card-only output buffer. Large LHA batch
-arenas are bypassed on Zorro 2; those jobs retain the existing
-per-member/software fallback chain.
-
-Firmware that also advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_FEED` adds
-`ZZ9K_OP_DECOMPRESS_STREAM_FEED` and `zz9k_decompress_stream_feed()`. A caller
-begins the stream with `ZZ9K_DECOMPRESS_FLAG_FEED_INPUT`, feeds compressed
-chunks through a reusable shared input buffer, reads decoded chunks into a
-reusable shared output buffer, and feeds again whenever the read result reports
-`ZZ9K_DECOMPRESS_RESULT_NEED_INPUT`. This removes the remaining full packed
-shared-buffer requirement from streamed extraction. The generic
-`decompress-feed` flag means the feed operation exists; zlib-backed algorithms
-advertise their supported feed combinations explicitly with `deflate-feed`,
-`zlib-feed`, and `gzip-feed`. LZMA-alone and LZMA2 feed support are covered by
-their algorithm flags plus the generic `decompress-feed` flag for compatibility
-with the first feed-capable firmware.
-
-This is deliberately a decompression primitive, not a ZIP, LHA, or full 7z parser.
-CLI tools and datatypes should parse archive/container metadata on the Amiga
-side, then offload the expensive raw deflate, zlib, gzip, LZ4 block,
-LZMA-alone, or LZMA2 payload work to the ARM side when firmware advertises the
-matching `ZZ9K_SERVICE_CODEC` flags. This is the first 7z-relevant layer:
-broader `.7z` extraction still needs deeper tool-side parsing for solid blocks,
-multi-coder folders, filters, and encrypted/unsupported methods.
-
-Programs that call `zz9k.library` directly can submit the same job through the
-typed request layer with `zz9k_request_decompress()` and decode completions
-with `zz9k_reply_decompress_result()`. A future resident LVO can wrap the same
-descriptor without changing the wire format.
+Programs that call `zz9k.library` directly can submit the same job through
+`ZZ9KCall()` with `zz9k_request_decompress()` and decode the completion with
+`zz9k_reply_decompress_result()`. The codec service has no dedicated LVO.
 
 Callers must require `ZZ9K_CAP_COMPRESSION`, query `ZZ9K_SERVICE_CODEC`, and
 check `zz9k_compression_required_service_flags(desc.algorithm)` before
-submitting work. Unsupported algorithms are normal firmware-version
-differences, not fatal SDK errors.
+submitting work. An unsupported algorithm is a normal difference between
+firmware versions, not a fatal SDK error.
 
-`zz9k-archive` is the first archive frontend built on this split. It supports:
+### Test, stream and feed
+
+Firmware that advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_TEST` also
+supports `ZZ9K_OP_DECOMPRESS_TEST` through `zz9k_decompress_test()`. It reads
+the compressed shared buffer, decodes into an ARM-local scratch buffer, and
+returns the decoded byte count and CRC32 without a decoded shared buffer.
+Archive `t` commands should use it, because `ZZ9K_OP_DECOMPRESS` needs both
+the packed input and the full output in the shared heap.
+
+Firmware that advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_STREAM` adds
+streamed extraction: `ZZ9K_OP_DECOMPRESS_STREAM_BEGIN`,
+`ZZ9K_OP_DECOMPRESS_STREAM_READ` and `ZZ9K_OP_DECOMPRESS_STREAM_CLOSE`. A
+caller starts a session with `zz9k_decompress_stream_begin()`, has the ARM
+fill a reusable shared output buffer with `zz9k_decompress_stream_read()`,
+writes each chunk to disk, and closes the session. Archive and container
+parsing stays on the Amiga, but the complete decoded file no longer has to fit
+in the SDK shared heap. Current firmware streams `ZZ9K_COMPRESSION_LZMA_ALONE`
+for LZMA-alone files and simple `.7z` LZMA entries, and
+`ZZ9K_COMPRESSION_LZMA2` for simple `.7z` LZMA2 entries.
+
+Firmware that also advertises `ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_FEED` adds
+`ZZ9K_OP_DECOMPRESS_STREAM_FEED` and `zz9k_decompress_stream_feed()`. The
+caller begins the stream with `ZZ9K_DECOMPRESS_FLAG_FEED_INPUT`, feeds
+compressed chunks through a reusable shared input buffer, reads decoded chunks
+into a reusable shared output buffer, and feeds again whenever the read result
+reports `ZZ9K_DECOMPRESS_RESULT_NEED_INPUT`. Then the packed input no longer
+has to fit in the shared heap either. The generic `decompress-feed` flag means
+the feed operation exists. The zlib-based algorithms advertise their feed
+support separately with `deflate-feed`, `zlib-feed` and `gzip-feed`.
+LZMA-alone and LZMA2 feed support is covered by their algorithm flags plus the
+generic `decompress-feed` flag, for compatibility with the first firmware
+that had feed.
+
+`zz9k-archive` sizes its two CPU-visible feed buffers from the acknowledged
+host window: together they get `min(48 KiB, host heap)`, split evenly between
+input and output, so a generation-2 Zorro II layout (16 KiB heap) streams
+with 8 KiB chunks. A pair that does not fit is retried at half the size, down
+to 4 KiB. Verify-only streams use a card-only output buffer.
+
+### LZH decode and batches
+
+`ZZ9K_COMPRESSION_LH1`, `LH5`, `LH6` and `LH7` decode the LHA methods
+`-lh1-`, `-lh5-`, `-lh6-` and `-lh7-` with `ZZ9K_OP_DECOMPRESS` when the codec
+service advertises `ZZ9K_SERVICE_FLAG_CODEC_LZH` (`lzh`). LZH has no end
+marker, so `dst_capacity` must equal the member's exact decoded size.
+`ZZ9K_OP_DECOMPRESS_TEST` answers `ZZ9K_STATUS_UNSUPPORTED` for these
+algorithms.
+
+`ZZ9K_OP_DECOMPRESS_BATCH` (`0x0606`, flag
+`ZZ9K_SERVICE_FLAG_CODEC_DECOMPRESS_BATCH`, `decompress-batch`) decodes many
+LZH members in one call. The caller builds an arena in one shared buffer: a
+48-byte header, up to `ZZ9K_BATCH_MEMBER_LIMIT` (1024) 32-byte member
+descriptors, the concatenated compressed members, an output region in
+`ZZ9K_BATCH_MODE_EXTRACT`, and 16-byte result rows that the firmware writes.
+`ZZ9K_BATCH_MODE_TEST` decodes and discards. `zz9k/batch.h` lays out and
+writes the arena; `zz9k_decompress_batch()` (or
+`zz9k_request_decompress_batch()` and
+`zz9k_reply_decompress_batch_result()`) submits it and returns
+`members_total`, `members_ok` and `members_failed`. `members_ok` counts
+completed decodes only: the firmware does not compare the expected CRC, so
+check each result row's CRC-16 yourself. A test-mode member may expand to at
+most `ZZ9K_BATCH_TEST_MAX_EXPECTED` (64 MB).
+
+### zz9k-archive
+
+`zz9k-archive` is the archive front end built on the codec service:
 
 ```sh
 zz9k-archive l archive.zip
@@ -1774,223 +1886,219 @@ zz9k-archive x --match Prefs/ -o RAM:Extracted archive.lha
 zz9k-archive x --strip-components 1 -o RAM:Extracted archive.tar.gz
 ```
 
-All extractable member names run through the same path-safety checks before
-testing or extraction. Absolute paths, parent-directory components, backslashes,
-and Amiga-style volume/device names containing `:` such as `SYS:Prefs` are
-rejected rather than normalized into an output path.
+Every member name that could be extracted passes the same path-safety checks
+before testing or extraction. Absolute paths, parent-directory components,
+backslashes and Amiga volume or device names containing `:`, such as
+`SYS:Prefs`, are rejected, not rewritten into an output path.
 
-Extraction refuses to replace existing output files by default and prints
-`output exists, use --overwrite:` with the blocked path. Pass `--overwrite` to
-allow replacement when that is intentional, or pass `--skip-existing` to leave
-existing files untouched and continue extracting later members. Skipped files are
-reported with an `s` line. Existing directories may be reused while creating
-archive directory entries and parent paths, but file/directory type conflicts
-are rejected. If an output file path is already a directory, the tool prints
+Extraction does not replace existing output files by default and prints
+`output exists, use --overwrite:` with the blocked path. Pass `--overwrite`
+to allow replacement, or `--skip-existing` to leave existing files untouched
+and go on with later members; skipped files are reported on an `s` line.
+Existing directories may be reused for archive directory entries and parent
+paths, but a file where a directory is expected, or the reverse, is refused.
+If an output file path is already a directory, the tool prints
 `output path is a directory:`. If an archive directory entry would be created
-where an output file already exists, the tool prints `output path is a file:`.
+where an output file exists, it prints `output path is a file:`.
 
-`--dry-run` applies the same extraction filters, stripped output paths, and
-overwrite/skip policy checks without creating directories or writing files.
-Entries that would be extracted are reported with a `dry` line.
+`--dry-run` applies the same extraction filters, stripped output paths and
+overwrite or skip checks without creating directories or writing files.
+Entries that would be extracted are reported on a `dry` line.
 
-`--match text` filters archive members by normalized archive path substring for
-list, test, and extract commands. The same filter predicate is used for TAR,
-tar.gz streaming, ZIP, LHA, and 7z entry loops. Parent directories needed by a
-matching file are still created during extraction.
+`--match text` filters members by a substring of the normalized archive path,
+for list, test and extract. TAR, streamed tar.gz, ZIP, LHA and 7z use the same
+filter. Parent directories that a matching file needs are still created.
 
-`--strip-components n` applies to extraction output paths and removes `n`
-leading path components after archive path normalization and before output path
-safety checks. Entries that become empty after stripping are skipped, which
-matches the usual behavior for top-level archive directory entries.
+`--strip-components n` removes `n` leading path components from extraction
+output paths, after archive path normalization and before the output path
+safety checks. Entries that become empty after stripping are skipped, as is
+usual for top-level archive directory entries.
 
-The initial tool lists, tests, and extracts gzip, LZMA-alone, tar, tar.gz, and
-ZIP entries using store or deflate. ZIP deflate, gzip, known-size LZMA-alone,
-and simple 7z Deflate/LZMA/LZMA2 payloads are decompressed by the ARM codec
-service. LZMA-alone streams with unknown unpacked size can be tested or
-extracted when callers provide `--capacity bytes`. LHA level-0 and level-1
-`-lh0-` stored members can be listed, tested, and extracted on the Amiga side,
-and `-lhd-` directory entries are created during extraction. Level-1 and level-2
-LHA headers are parsed enough to list base names, apply file-name and
-directory-name extension headers, and skip extension-header chains. `-lh1-`,
-`-lh5-`, `-lh6-`, and `-lh7-` members are tested and extracted through the
-embedded LHa for UNIX decoder subset from `jca02266/lha` 1.14i-ac20220213.
-Other compressed LHA methods remain unsupported until their decoder paths are
-wired in. TAR, LHA, and ZIP container metadata stay on the Amiga side so
-path handling, overwrite policy, and future file-system rules remain normal CLI
-responsibilities. ZIP listing uses a file-backed central-directory path: the
-tool reads only the EOCD tail and central directory. ZIP test and extraction
-read each member's local header just before that member's data, so the first
-member starts without a pass over the whole archive, and copy stored entry
-byte ranges directly from the archive file. ZIP deflate test also uses the
-file-backed metadata path and
-sends only the compressed entry range through the codec. With firmware that
-supports raw-deflate `deflate-feed`, the tool streams the ZIP member from disk
-through reusable shared input/output buffers for both `t` and `x`: tests
-validate the decoded byte count without allocating either the full compressed
-member or the decoded output, and extraction writes decoded chunks directly to
-the output file.
-Older firmware that only advertises generic `decompress-feed` falls back to the
-one-shot `decompress-test` path, which still avoids the decoded output
-allocation but requires the compressed member to fit in the shared heap. ZIP
-deflate extraction on older firmware falls back to the legacy full-read path,
-which is useful for small entries but cannot handle large packed members. The
-file-backed ZIP parser accepts empty ZIP archives whose first record is the
-end-of-central-directory marker, and accepts a central-directory digital
-signature record after the expected entry records,
-matching ZIPs produced by tools that include trailing central-directory
-metadata. It also accepts Zip64 extra fields that resolve to 32-bit sizes and
-local-header offsets in both central-directory and local headers, plus Zip64
-EOCD records whose entry counts and central-directory ranges fit the current
-32-bit model. This covers small archives emitted by tools that enable Zip64
-metadata conservatively. Truly >2 GiB members remain outside the current
-Amiga-side archive model.
-Empty ZIP archives are accepted with zero entries. For non-empty ZIPs, `t` and
-`x` cross-check each member's central-directory entry against its local header
-name, flags, method, CRC, and sizes before the payload offset is trusted; data
-descriptor entries are allowed to omit CRC and sizes in the local header. A
-member whose local header does not match fails with
-`zip local header mismatch:`, and the remaining members are still processed.
-`l` does not read local headers. ZIP member names
-that use backslash path separators are normalized to `/`, and current-directory
-path components such as leading `./` current-directory prefixes and embedded
-`/./` are stripped, while duplicate slash separators are collapsed before the
-common archive path-safety checks run. ZIP
-archive-root metadata entries such as `./` are skipped rather than being
-exposed as unsafe extractable paths. If a
-ZIP deflate test still fails, the tool prints the entry name, packed size,
-expected unpacked size, data offset, ZIP flags, and ARM test output limit;
-extraction failures print the same container-to-codec boundary fields plus the
-feed output limit.
+#### Formats
 
-Plain `.gz` files also use a file-backed metadata path when firmware advertises
-`gzip-feed`: the tool parses the gzip header from the probe buffer, reads only
-the four-byte ISIZE footer, and streams the compressed file through reusable
-shared buffers for `t` and `x`. This avoids full packed-input and decoded-output
-shared-heap allocations for ordinary gzip payloads. Gzip header filenames are
-normalized with the same slash and current-directory component rules as archive
-member names before list/extract paths use them. Files that look like
-`.tar.gz`/`.tgz` use the same gzip feed path plus a streaming tar parser:
-decoded tar blocks are consumed as they arrive, so `l`, `t`, and `x` preserve
-tar semantics without materializing the complete decoded tar image in memory.
-Firmware without explicit `gzip-feed` still falls back to the older full-read
-path for compatibility. The tar parser normalizes current-directory path
-components such as leading `./` and embedded `/./`, collapses duplicate slash
-separators,
-skips archive-root metadata entries such as `./` without consuming output entry
-slots, applies GNU long-name metadata records to the following entry, and
-applies per-file PAX `path=`
-records before running the common path-safety checks. GNU long-name and PAX
-path metadata that resolves the following entry to archive root is skipped
-instead of rejecting the archive. Tar directory entries are
-recognized by either directory typeflag or a trailing slash name. Unsupported tar filesystem
-types such as symlinks, hardlinks, device nodes, FIFOs, volume headers, and GNU
-long-link metadata are skipped rather than being extracted as misleading regular
-files. Empty tar archives and metadata-only tar streams are accepted with zero
-extractable entries. Raw tar detection accepts both `ustar` archives and
-legacy checksum-only tar headers, and it recognizes true empty tar archives
-with the required zero blocks. Streaming tar/tar.gz handling allocates PAX
-metadata storage from the PAX header size instead of using a 512-byte fixed
-buffer, so ordinary extended headers with extra timestamp/comment records can
-still feed the following file entry. PAX `size=` records are honored in full-read listing,
-pre-counting, and streaming tar/tar.gz extraction, so archives that need PAX
-size metadata do not lose synchronization after the following file header.
-Other tar metadata layers remain future compatibility work. Tar headers are
-checksum-validated in both full-read and streaming paths before the entry
-metadata is trusted; both POSIX unsigned and historical signed checksum sums
-are accepted. Tar size fields accept normal octal and positive GNU/POSIX
-base-256 numeric encoding within the SDK's current 32-bit archive model. ZIP
-directory entries are recognized either by a trailing slash in the
-central-directory name or by DOS/Unix directory bits in the central directory
-external attributes.
+The tool lists, tests and extracts gzip, LZMA-alone, tar, tar.gz, ZIP (store
+and deflate), LHA and 7z. The ARM codec service decompresses ZIP deflate,
+gzip, known-size LZMA-alone, and simple 7z Deflate, LZMA and LZMA2 payloads.
+LZMA-alone streams with an unknown unpacked size can be tested or extracted
+when the caller gives `--capacity bytes`. Container metadata of TAR, LHA and
+ZIP stays on the Amiga, so path handling, overwrite policy and file-system
+rules stay in the CLI.
 
-Gzip, ZIP, and simple 7z CRC metadata is also preserved across the tool
-boundary. Gzip `t`/`x` and tar.gz feed operations compare the ARM-reported
-decoded CRC32 against the gzip trailer, while ZIP stored entries are checked on
-the Amiga side and ZIP deflate entries compare the ARM result CRC32 against the
-central directory before reporting success. Simple 7z Copy entries validate the
-file data CRC on the Amiga side using a streamed file-range CRC, and simple 7z
-Deflate, LZMA, and LZMA2 entries compare the ARM result CRC32 whenever the
-unencoded 7z metadata provides a per-file digest. Gzip headers that set FHCRC
-are rejected if the header CRC16 does not match.
+When the codec service reports `decompress-stream`, `zz9k-archive x` streams
+LZMA-alone payloads and 7z LZMA and LZMA2 entries: the packed input stays in
+shared memory and a small shared output buffer is reused for decoded chunks,
+so a large decoded file needs no shared allocation of its size. When
+`decompress-feed` is also present, the tool prefers feed mode for testing and
+extraction and also reuses the shared input buffer, so a large packed file
+needs no full packed shared allocation either. For LZMA-alone, the feed path
+reads only the file header first and then streams the archive file from disk
+into the shared input buffer.
 
-When the codec service reports `decompress-stream`, `zz9k-archive x` uses the
-streamed extraction path for LZMA-alone payloads and 7z LZMA/LZMA2 entries. It keeps
-the packed input in shared memory and reuses a small shared output buffer for
-decoded chunks, so large decoded files no longer require a same-sized shared
-allocation. When `decompress-feed` is also present, the tool prefers feed-mode
-testing and extraction and reuses both the shared input buffer and shared output
-buffer, so large packed files no longer require a full packed shared allocation
-either. For raw LZMA-alone testing/extraction, the feed path probes only the file
-header first and then streams the archive file directly from disk into the
-reusable shared input buffer. For simple unencoded 7z LZMA/LZMA2 testing/extraction,
-the feed path reads only the 7z metadata header into Amiga memory, then seeks to
-the packed member range and streams that range directly from disk with either
-the synthetic 13-byte LZMA-alone header or the 1-byte LZMA2 property prefix
-prepended in the shared input buffer.
-For simple unencoded 7z Deflate testing/extraction, the same disk-streaming
-path sends the packed member range directly to the raw-deflate codec with no
-synthetic prefix.
-For 7z listing and Copy-method extraction, the tool also uses that metadata-only
-file path; Copy entries are written by copying the packed file range directly
-from the archive to the output file.
+LHA:
 
-`.7z` support currently handles unencoded 7z headers well enough to list, test,
-and extract empty-file/empty-directory metadata and simple 7z Copy stored-file
-streams without involving the codec service. Copy folders with multiple
-substreams are flattened into normal file entries when the folder is stored
-contiguously, and true zero-file 7z archives stay on the metadata-only path, so
-a basic multi-file Copy archive can be listed, tested, and
-extracted without reading the full container into memory. A single-folder 7z Deflate
-stream with one file and one pack stream is offloaded through the raw Deflate
-codec. A single-folder 7z LZMA stream with one file, one pack stream, and the
-normal 5-byte LZMA coder properties is converted to the LZMA-alone stream shape
-and offloaded through the existing codec service. With `decompress-feed`,
-test/extract sends the synthetic LZMA-alone header separately from the packed
-7z bytes instead of allocating a complete wrapped payload; on the disk-streaming
-path it also avoids reading the full 7z container before the operation. Copy-encoded 7z headers
-are decoded by reading only the encoded header stream range and then parsing
-the resulting metadata normally; if that encoded header stream has CRC
-metadata, the copied bytes are validated before parsing. Deflate, LZMA, and
-LZMA2 encoded 7z headers are decoded through the codec service before parsing,
-which covers more archives produced with header compression enabled.
-The 7z parser now validates both the start-header CRC and the next-header CRC
-before trusting the metadata, and validates simple per-file Copy/LZMA data CRCs
-when the archive provides them. Common 7z timestamp and attribute metadata is
-skipped deliberately, while unknown file metadata properties are rejected rather
-than silently accepted. 7z member names are decoded from UTF-16, backslash
-separators are normalized to `/`, current-directory path components such as
-leading `./` and embedded `/./` are stripped, and duplicate slash separators
-are collapsed before the common path-safety checks run. Simple compressed
-multi-substream Deflate/LZMA/LZMA2 folders are listed with their substream
-names and sizes; on the file-backed `t`/`x` path, `zz9k-archive` decodes the
-folder once with `decompress-feed`, splits the decoded bytes across the listed
-entries, and validates CRCs only for selected substreams when the archive
-provides them. 7z
-archive-root metadata entries such as `./` are skipped and do not consume
-output entry slots. A single-folder 7z LZMA2 stream with one file, one pack
-stream, and the normal 1-byte LZMA2 property is offloaded through the LZMA2
-codec service. If the LZMA2 feed/stream path reports `no-memory` while
-allocating the ARM-side dictionary, `zz9k-archive` falls back to a one-shot
-LZMA2 decode for entries whose decoded output fits in the SDK shared heap; that
-one-shot firmware path uses the decoded output buffer as the dictionary. Larger
-entries with large LZMA2 dictionary properties still require enough ARM heap for
-the streaming dictionary. Multi-coder/filter chains, encrypted streams, and more
-complex 7z solid layouts remain future parser layers. Unsupported 7z folder
-layouts now report `7z unsupported layout: ...` with the parser reason, such as
-multi-coder/filter-chain folders or multiple input/output streams.
+- Level-0 and level-1 `-lh0-` stored members are listed, tested and extracted
+  on the Amiga, and `-lhd-` directory entries are created during extraction.
+- Level-1 and level-2 headers are parsed far enough to list base names, apply
+  the file-name and directory-name extension headers, and skip
+  extension-header chains.
+- `-lh1-`, `-lh5-`, `-lh6-` and `-lh7-` members decode on the card when the
+  codec service advertises `lzh` and the member fits the board heap. On Zorro
+  III with `decompress-batch`, `t` and `x` send many members in one batch
+  arena. Zorro II skips the large batch arenas and uses the per-member path. A
+  member too large for the board heap, or a card without `lzh`, decodes on the
+  Amiga with the embedded LHa for UNIX decoder subset from `jca02266/lha`
+  1.14i-ac20220213; the tool then prints
+  `lha lhN too large for board heap, software decode:` for that member.
+- Other compressed LHA methods are not supported.
 
-7z LZMA no-memory diagnostics are printed on failed test or extract jobs. The
-tool reports the packed size, requested output size, parsed dictionary size, and
-the 5-byte LZMA properties, then prints allocator state including Shared heap
-free and Largest free block. If the shared heap is healthy but the codec reports
-`no-memory`, the failure is likely inside the ARM-side LZMA decoder workspace
-allocation, usually due to a large dictionary setting in the archive.
+ZIP:
+
+- Listing reads only the end-of-central-directory (EOCD) tail and the central
+  directory from the file. `l` does not read local headers.
+- Test and extraction read each member's local header just before that
+  member's data, so the first member starts without a pass over the
+  archive. Stored entries are copied from the archive file by byte range.
+- Deflate test sends only the compressed entry range through the codec. With
+  firmware that supports raw-deflate `deflate-feed`, the tool streams the
+  member from disk through reusable shared input and output buffers for `t`
+  and `x`: tests check the decoded byte count without allocating the
+  compressed member or the decoded output, and extraction writes decoded
+  chunks straight to the output file.
+- Firmware with only the generic `decompress-feed` flag falls back to the
+  one-shot `decompress-test` path, which needs no decoded output allocation
+  but needs the compressed member to fit in the shared heap. ZIP deflate
+  extraction on such firmware reads each member completely, which works for small
+  entries but not for large packed members.
+- The parser accepts empty ZIP archives (zero entries, first record is the
+  EOCD), a central-directory digital signature record after the entry
+  records, Zip64 extra fields that resolve to 32-bit sizes and local-header
+  offsets in central and local headers, and Zip64 EOCD records whose entry
+  counts and central-directory ranges fit the 32-bit model. That covers small
+  archives from tools that write Zip64 metadata as a precaution. Members
+  larger than 2 GiB are outside the 32-bit archive model.
+- For non-empty ZIPs, `t` and `x` compare each member's central-directory
+  entry with its local header name, flags, method, CRC and sizes before
+  trusting the payload offset; entries with a data descriptor may leave CRC
+  and sizes out of the local header. A member whose local header does not
+  match fails with `zip local header mismatch:`, and the remaining members are
+  still processed.
+- Member names with backslash separators are normalized to `/`;
+  current-directory components such as a leading `./` or an embedded `/./`
+  are removed, and duplicate slashes are collapsed before the common
+  path-safety checks. Archive-root metadata entries such as `./` are skipped.
+  Directory entries are recognized by a trailing slash in the
+  central-directory name or by DOS or Unix directory bits in the external
+  attributes.
+- If a deflate test still fails, the tool prints the entry name, packed size,
+  expected unpacked size, data offset, ZIP flags and ARM test output limit.
+  Extraction failures print the same fields plus the feed output limit.
+
+gzip and tar:
+
+- When the firmware advertises `gzip-feed`, plain `.gz` files also use the
+  file-backed path: the tool parses the gzip header from the probe buffer,
+  reads only the four-byte ISIZE footer, and streams the compressed file
+  through reusable shared buffers for `t` and `x`, with no full packed-input
+  or decoded-output shared allocation. Gzip header file names are normalized
+  with the same slash and current-directory rules as member names.
+- `.tar.gz` and `.tgz` files use the same gzip feed path plus a streaming tar
+  parser: decoded tar blocks are used as they arrive, so `l`, `t` and `x` keep
+  tar semantics without holding the decoded tar image in memory.
+- Firmware without `gzip-feed` falls back to reading the complete file.
+- The tar parser normalizes current-directory components and duplicate
+  slashes, skips archive-root entries such as `./` without using an output
+  entry slot, applies GNU long-name records and per-file PAX `path=` records
+  to the following entry, and then runs the common path-safety checks. GNU
+  long-name and PAX path metadata that resolves to the archive root is
+  skipped instead of rejecting the archive.
+- Directory entries are recognized by the directory typeflag or a trailing
+  slash. Symlinks, hard links, device nodes, FIFOs, volume headers and GNU
+  long-link metadata are skipped, not extracted as regular files. Empty tar
+  archives and metadata-only tar streams are accepted with zero entries. Raw
+  tar detection accepts `ustar` archives, checksum-only tar headers, and empty
+  tar archives with the required zero blocks.
+- Streaming tar and tar.gz handling sizes PAX metadata storage from the PAX
+  header size, so extended headers with extra timestamp or comment records
+  still reach the following file entry. PAX `size=` records are honoured in
+  full-read listing, pre-counting and streaming extraction, so archives that
+  need them stay in sync after the following file header. Other tar metadata
+  layers are not supported.
+- Tar headers are checksum-validated in both the full-read and the streaming
+  path before the entry is trusted; POSIX unsigned and old signed checksum
+  sums are both accepted. Size fields accept octal and positive GNU/POSIX
+  base-256 encoding within the SDK's 32-bit archive model.
+
+7z:
+
+- The tool lists, tests and extracts unencoded 7z headers with empty-file and
+  empty-directory metadata and simple 7z Copy streams without the codec
+  service. Copy folders with several substreams are split into normal file
+  entries when the folder is stored contiguously, and 7z archives with no
+  files stay on the metadata-only path, so a multi-file Copy archive can be
+  listed, tested and extracted without reading the container into
+  memory.
+- For listing and Copy extraction, the tool reads only the 7z metadata header
+  and copies the packed file range from the archive straight to the output
+  file.
+- A single-folder Deflate stream with one file and one pack stream goes
+  through the raw Deflate codec, with no prefix, streamed from disk.
+- A single-folder LZMA stream with one file, one pack stream and the normal
+  5-byte LZMA coder properties is converted to the LZMA-alone stream form.
+  With `decompress-feed`, test and extract send the synthetic 13-byte
+  LZMA-alone header separately from the packed bytes instead of allocating a
+  wrapped payload, and stream the packed range from disk without reading the
+  container first.
+- A single-folder LZMA2 stream with one file, one pack stream and the normal
+  1-byte LZMA2 property goes through the LZMA2 codec, with the property byte
+  prepended in the shared input buffer. If the feed or stream path reports
+  `no-memory` while allocating the ARM-side dictionary, `zz9k-archive` falls
+  back to a one-shot LZMA2 decode for entries whose decoded output fits in the
+  SDK shared heap; that path uses the decoded output buffer as the dictionary.
+  Larger entries with large dictionary properties still need enough ARM heap
+  for the streaming dictionary.
+- Simple compressed Deflate, LZMA and LZMA2 folders with several substreams
+  are listed with their substream names and sizes. On the file-backed `t` and
+  `x` path the tool decodes the folder once with `decompress-feed`, splits the
+  decoded bytes across the entries, and checks CRCs for the selected
+  substreams when the archive has them.
+- Copy-encoded headers are decoded by reading only the encoded header stream
+  range and then parsed normally; if that stream has CRC metadata, the copied
+  bytes are checked before parsing. Deflate, LZMA and LZMA2 encoded headers
+  are decoded through the codec service before parsing, which covers archives
+  made with header compression.
+- The parser checks the start-header CRC and the next-header CRC before it
+  trusts the metadata. Common timestamp and attribute metadata is skipped;
+  unknown file metadata properties are rejected. Member names are decoded from
+  UTF-16, backslashes become `/`, current-directory components such as a
+  leading `./` or an embedded `/./` are removed, and duplicate slashes are
+  collapsed before the path-safety checks. Archive-root entries such as `./`
+  are skipped and use no output entry slot.
+- Multi-coder and filter-chain folders, encrypted streams and more complex
+  solid layouts are not supported. Such folders report
+  `7z unsupported layout: ...` with the reason, for example a multi-coder or
+  filter-chain folder or several input or output streams.
+- On a failed LZMA test or extract with `no-memory`, the tool prints the
+  packed size, requested output size, parsed dictionary size and the 5-byte
+  LZMA properties, then the allocator state including Shared heap free and
+  Largest free block. If the shared heap is healthy but the codec reports
+  `no-memory`, the ARM-side LZMA decoder workspace allocation most likely
+  failed, usually because of a large dictionary setting in the archive.
+
+CRC checks: gzip `t` and `x` and tar.gz feed operations compare the decoded
+CRC32 that the ARM reports with the gzip trailer. ZIP stored entries are
+checked on the Amiga, and ZIP deflate entries compare the ARM result CRC32
+with the central directory before reporting success. Simple 7z Copy entries
+check the file data CRC on the Amiga with a streamed file-range CRC, and
+simple 7z Deflate, LZMA and LZMA2 entries compare the ARM result CRC32
+whenever the unencoded 7z metadata has a per-file digest. Gzip headers that
+set FHCRC are rejected if the header CRC16 does not match.
 
 ## Crypto Hash Jobs
 
-SDK v2 defines a conservative hash/HMAC/MAC job shape for crypto offload.
-Current firmware support covers SHA-1, SHA-256, HMAC-SHA1, HMAC-SHA256, and
-Poly1305:
+The crypto service hashes and authenticates shared-buffer data. Current
+firmware supports SHA-1, SHA-256, HMAC-SHA1, HMAC-SHA256 and Poly1305.
+`zz9k/abi.h` also defines SHA-384, SHA-512 and BLAKE2s, which the firmware
+refuses.
 
 ```c
 ZZ9KCryptoHashDesc desc;
@@ -2003,22 +2111,22 @@ if (zz9k_crypto_build_hash_desc(&desc, ZZ9K_CRYPTO_HASH_SHA256,
 }
 ```
 
-For HMAC, use `zz9k_crypto_build_hmac_desc()` with a key buffer handle, offset,
-and length. Async callers can build the request with
-`zz9k_request_crypto_hash()` and decode completion payloads with
+For HMAC, use `zz9k_crypto_build_hmac_desc()` with a key buffer handle, offset
+and length. Async callers build the request with
+`zz9k_request_crypto_hash()` and decode the completion with
 `zz9k_reply_crypto_result()`.
 
 For Poly1305, use `zz9k_crypto_build_poly1305_desc()` with a 32-byte one-time
 key.
 
-This is primitive crypto ABI only. It is not an HTTPS stack, AmiSSL adapter, or
-browser integration layer. Callers must query for `ZZ9K_CAP_CRYPTO` and service
-availability before using it, and should treat unsupported algorithms as a
-normal firmware-version result.
+These are crypto primitives only, with no HTTPS stack, AmiSSL adapter or
+browser integration; [the crypto guide](zz9k-crypto-acceleration.md) covers
+the AmiSSL provider. Callers must check `ZZ9K_CAP_CRYPTO` and the service
+before using them, and should treat an unsupported algorithm as a normal
+firmware-version result.
 
-The `zz9k-hash` tool is a real-card smoke test for this path. With no
-arguments it hashes the built-in `abc` vector and verifies the returned
-SHA-256 digest:
+`zz9k-hash` is a real-card smoke test for this path. Without arguments it
+hashes the built-in `abc` vector and checks the returned SHA-256 digest:
 
 ```sh
 zz9k-hash
@@ -2027,23 +2135,23 @@ zz9k-hash --alg sha256 --hmac key abc
 zz9k-hash --alg poly1305
 ```
 
-`zz9k-crypto-demo` is the public `zz9k.library` example for these primitive
-crypto services. It uses only LVO calls: one `ZZ9KCryptoHash()` SHA-256 job,
-one `ZZ9KCryptoHashBatch()` with SHA-1 and SHA-256 descriptors, one
-`ZZ9KCryptoStream()` ChaCha20 RFC block vector, and one
-`ZZ9KCryptoAead()` ChaCha20-Poly1305 RFC record with decrypt roundtrip:
+`zz9k-crypto-demo` is the public `zz9k.library` example for these crypto
+services. It uses only LVO calls: one `ZZ9KCryptoHash()` SHA-256 job, one
+`ZZ9KCryptoHashBatch()` with SHA-1 and SHA-256 descriptors, one
+`ZZ9KCryptoStream()` ChaCha20 RFC block vector, and one `ZZ9KCryptoAead()`
+ChaCha20-Poly1305 RFC record with a decrypt round trip:
 
 ```sh
 zz9k-crypto-demo
 ```
 
-The `zz9k-bench` tool also includes SHA-1, SHA-256, HMAC-SHA1, and
-HMAC-SHA256 throughput lines when the crypto capability is advertised by the
-firmware. It also measures 16 KiB HMAC-SHA256 and Poly1305 records through the
-batch API, which is the closer shape for TLS-style workloads.
+When the firmware advertises the crypto capability, `zz9k-bench` also prints
+SHA-1, SHA-256, HMAC-SHA1 and HMAC-SHA256 throughput lines. It also measures
+16 KiB HMAC-SHA256 and Poly1305 records through the batch API, which is closer
+to TLS workloads.
 
-For multiple independent records, prefer `zz9k_crypto_hash_batch()` or
-`ZZ9KCryptoHashBatch()` over repeated synchronous calls:
+For several independent records, use `zz9k_crypto_hash_batch()` or
+`ZZ9KCryptoHashBatch()` instead of repeated synchronous calls:
 
 ```c
 ZZ9KCryptoHashDesc descs[16];
@@ -2053,14 +2161,14 @@ ZZ9KCryptoResult results[16];
 ZZ9KCryptoHashBatch(descs, results, 16, 16, ZZ9K_DEFAULT_TIMEOUT_TICKS);
 ```
 
-The helper submits up to `max_in_flight` requests, maps completions back to
-the matching result slot, and uses the existing mailbox timeout budget. Library
-callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_HASH_BATCH`.
+The helper keeps up to `max_in_flight` requests submitted, maps each
+completion to its result slot, and uses the normal mailbox timeout budget.
+Library callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_HASH_BATCH`.
 
 ## Crypto Stream Jobs
 
-SDK v2 also defines a shared-buffer stream-cipher job shape. Current firmware
-support covers ChaCha20 with a fixed 32-byte key and 12-byte nonce:
+The stream-cipher job works on shared buffers. Current firmware supports
+ChaCha20 with a 32-byte key and a 12-byte nonce:
 
 ```c
 ZZ9KCryptoStreamDesc desc;
@@ -2074,13 +2182,12 @@ if (zz9k_crypto_build_chacha20_desc(&desc, input.handle, 0,
 }
 ```
 
-This stream API is still primitive crypto ABI. It is not a TLS/AmiSSL
-integration. Callers must query for `ZZ9K_CAP_CRYPTO` and service availability
-before using it.
+This is a crypto primitive, not a TLS or AmiSSL integration. Callers must
+check `ZZ9K_CAP_CRYPTO` and the service before using it.
 
-The `zz9k-chacha` tool is the real-card smoke test for this path. It runs an
-RFC 8439 ChaCha20 block vector through the ARM service, then decrypts the
-result with the same job shape and verifies the round trip:
+`zz9k-chacha` is the real-card smoke test for this path. It runs an RFC 8439
+ChaCha20 block vector through the ARM service, then decrypts the result with
+the same job and checks the round trip:
 
 ```sh
 zz9k-chacha
@@ -2088,8 +2195,8 @@ zz9k-chacha
 
 Library callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_STREAM`.
 
-For multiple independent stream chunks, prefer `zz9k_crypto_stream_batch()` or
-`ZZ9KCryptoStreamBatch()` over repeated synchronous calls:
+For several independent stream chunks, use `zz9k_crypto_stream_batch()` or
+`ZZ9KCryptoStreamBatch()` instead of repeated synchronous calls:
 
 ```c
 ZZ9KCryptoStreamDesc descs[16];
@@ -2099,13 +2206,14 @@ ZZ9KCryptoResult results[16];
 ZZ9KCryptoStreamBatch(descs, results, 16, 16, ZZ9K_DEFAULT_TIMEOUT_TICKS);
 ```
 
-The `zz9k-bench` tool measures ChaCha20 both as a full-buffer synchronous job
-and as pipelined 16 KiB chunks. Library callers should require
-`ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_STREAM_BATCH` for the batch helper.
+`zz9k-bench` measures ChaCha20 both as one synchronous full-buffer job and as
+pipelined 16 KiB chunks. Library callers should require
+`ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_STREAM_BATCH` for the batch call.
 
 ## Crypto AEAD Jobs
 
-SDK v2 exposes ChaCha20-Poly1305 as a single AEAD job for TLS-style records:
+The AEAD job encrypts or decrypts one TLS-style record with
+ChaCha20-Poly1305:
 
 ```c
 ZZ9KCryptoAeadDesc desc;
@@ -2119,22 +2227,28 @@ if (zz9k_crypto_build_chacha20_poly1305_desc(
 }
 ```
 
-Encryption writes ciphertext at `dst_offset` and appends the 16-byte tag
-immediately after it. Decryption sets `ZZ9K_CRYPTO_AEAD_FLAG_DECRYPT`, reads
-ciphertext from `src_offset`, reads the tag immediately after the ciphertext,
-and writes plaintext to `dst_offset`. `src_length` is always the plaintext or
-ciphertext length, excluding the tag. The nonce buffer is read from offset 0.
+Encryption writes the ciphertext at `dst_offset` and appends the 16-byte tag
+right after it. Decryption sets `ZZ9K_CRYPTO_AEAD_FLAG_DECRYPT`, reads the
+ciphertext from `src_offset` and the tag right after the ciphertext, and
+writes the plaintext to `dst_offset`. `src_length` is always the plaintext or
+ciphertext length without the tag. The nonce buffer is read from offset 0.
 
-The `zz9k-aead` tool runs the RFC 8439 ChaCha20-Poly1305 vector through the
-ARM service, verifies ciphertext and tag, then decrypts and verifies the round
+The same call runs AES-128-GCM and AES-256-GCM on firmware that advertises
+`ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM`. `zz9k_crypto_build_aes_gcm_desc()` takes a
+16-byte or 32-byte key, encodes the AES algorithm in the AEAD flags, and uses
+a 12-byte nonce and a 16-byte tag laid out as above. The descriptor rules are
+in [the crypto guide](zz9k-crypto-acceleration.md).
+
+`zz9k-aead` runs the RFC 8439 ChaCha20-Poly1305 vector through the ARM
+service, checks the ciphertext and tag, then decrypts and checks the round
 trip:
 
 ```sh
 zz9k-aead
 ```
 
-For multiple independent AEAD records, prefer `zz9k_crypto_aead_batch()` or
-`ZZ9KCryptoAeadBatch()` over repeated synchronous calls:
+For several independent AEAD records, use `zz9k_crypto_aead_batch()` or
+`ZZ9KCryptoAeadBatch()` instead of repeated synchronous calls:
 
 ```c
 ZZ9KCryptoAeadDesc descs[16];
@@ -2145,17 +2259,16 @@ ZZ9KCryptoAeadBatch(descs, results, 16, 16, ZZ9K_DEFAULT_TIMEOUT_TICKS);
 ```
 
 Library callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD` for
-the single-call helper and `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD_BATCH` for
-the batch helper. `zz9k-bench` measures the synchronous full-buffer AEAD path
-as `ARM ChaCha20-Poly` and pipelined 16 KiB records as
-`ARM ChaCha20-Poly pipe`.
+the single call and `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD_BATCH` for the
+batch call. `zz9k-bench` reports the synchronous full-buffer AEAD path as
+`ARM ChaCha20-Poly` and pipelined 16 KiB records as `ARM ChaCha20-Poly pipe`.
 
 ## Crypto Key Exchange / Verify
 
-SDK v2 also offloads the asymmetric handshake primitives.
+The crypto service also runs the asymmetric handshake primitives.
 `ZZ9KCryptoKeyExchange()` runs a scalar-multiply key exchange and writes the
-32-byte shared secret to the output buffer. The supported algorithms are X25519
-(`ZZ9K_CRYPTO_KX_X25519`, with a 32-byte scalar and 32-byte peer point) and
+32-byte shared secret to the output buffer. The algorithms are X25519
+(`ZZ9K_CRYPTO_KX_X25519`, with a 32-byte scalar and a 32-byte peer point) and
 P-256 ECDH (`ZZ9K_CRYPTO_KX_P256`, with a 65-byte uncompressed peer point
 `0x04 || X || Y`):
 
@@ -2171,13 +2284,18 @@ if (zz9k_crypto_build_x25519_desc(&desc, scalar.handle, 0,
 ```
 
 `zz9k_crypto_build_p256_desc()` builds a P-256 ECDH descriptor with the same
-argument shape.
+arguments. `zz9k_crypto_build_p256_keygen_desc()` builds a P-256 key
+generation descriptor: it takes the 32-byte private scalar and an output
+buffer, needs no peer point, and sets `ZZ9K_CRYPTO_KX_FLAG_KEYGEN`. The call
+then writes the 65-byte uncompressed public point. Gate key generation on
+`ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN`; firmware without it rejects a nonzero
+flags word.
 
-`ZZ9KCryptoVerify()` checks a signature over a SHA-256 digest, either ECDSA-P256
-(`ZZ9K_CRYPTO_VERIFY_ECDSA_P256_SHA256`) or RSA-PKCS1-2048
-(`ZZ9K_CRYPTO_VERIFY_RSA_PKCS1_2048_SHA256`). The call's return value is the SDK
-status; the verification result is reported through the `int` out-parameter,
-which is set nonzero only when the signature is valid:
+`ZZ9KCryptoVerify()` checks a signature over a SHA-256 digest, either
+ECDSA-P256 (`ZZ9K_CRYPTO_VERIFY_ECDSA_P256_SHA256`) or RSA-PKCS1-2048
+(`ZZ9K_CRYPTO_VERIFY_RSA_PKCS1_2048_SHA256`). The return value is the SDK
+status; the verification result goes to the `int` out-parameter, which is set
+nonzero only when the signature is valid:
 
 ```c
 ZZ9KCryptoVerifyDesc desc;
@@ -2191,20 +2309,22 @@ if (zz9k_crypto_build_verify_desc(&desc, ZZ9K_CRYPTO_VERIFY_ECDSA_P256_SHA256,
 }
 ```
 
-These are primitive crypto ABI like the other crypto jobs. Callers must query
-`ZZ9K_CAP_CRYPTO` and service availability first, and gate hardware use on the
-matching crypto service flags: `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` or
+Like the other crypto jobs, these are primitives. Callers must check
+`ZZ9K_CAP_CRYPTO` and the service first, and gate each operation on its
+crypto service flag: `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` or
 `ZZ9K_SERVICE_FLAG_CRYPTO_P256` for key exchange, and
-`ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` or `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` for
-verify. Library callers should require `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_KX` for
-key exchange and `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` for verify.
+`ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` or `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048`
+for verify. Library callers should require
+`ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_KX` for key exchange and
+`ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` for verify.
 
 ## Crypto Modular Exponentiation
 
-`ZZ9KCryptoModPow()` computes `dst = base^exp mod modulus` on the card for a
-modulus of up to 4096 bits. The call is at `-390` (`ZZ9K_LVO_CRYPTO_MODPOW`),
-takes its descriptor in a0 and the result in a1, and returns a
-`ZZ9K_STATUS_*` code.
+`ZZ9KCryptoModPow()` computes `dst = base^exp mod modulus` on the card in
+constant time, for a modulus of up to 4096 bits
+(`ZZ9K_CRYPTO_MODPOW_MAX_BYTES`, 512). The call is at `-390`
+(`ZZ9K_LVO_CRYPTO_MODPOW`), takes its descriptor in a0 and the result in a1,
+and returns a `ZZ9K_STATUS_*` code.
 
 ```c
 ZZ9KCryptoModPowDesc desc;
@@ -2229,9 +2349,9 @@ library vector. `zz9k_crypto_modpow()` is the host transport equivalent.
 
 ## Async Calls
 
-For AmigaOS programs, prefer event-driven message-port completion. Include
-`zz9k/event_wait.h` if you want the small header-only timer helper used by the
-packaged example:
+AmigaOS programs should use message-port completion. Include
+`zz9k/event_wait.h` for the small header-only timer helper that the packaged
+example uses:
 
 ```c
 #include "zz9k/event_wait.h"
@@ -2255,13 +2375,12 @@ if (status == ZZ9K_STATUS_OK) {
 zz9k_event_timer_close(&timer);
 ```
 
-Batch callers can queue several requests to the same port with
-`ZZ9KCallAsyncBatchMsg()`. This is the preferred shape for datatypes, archive
-workers, crypto batches, and scaler/decode pipelines that need several jobs in
-flight. `zz9k_event_wait_async_port()` waits for one or more dispatcher-posted
-async replies on a dedicated SDK reply port, and
-`zz9k_event_drain_async_port()` drains replies that were already queued before
-the caller reached the wait point:
+`ZZ9KCallAsyncBatchMsg()` queues several requests to the same port. Use it
+for datatypes, archive workers, crypto batches, and scaler or decode pipelines
+that keep several jobs in flight. `zz9k_event_wait_async_port()` waits for one
+or more async replies that the dispatcher posts to a dedicated SDK reply port,
+and `zz9k_event_drain_async_port()` collects replies that were already queued
+before the caller reached the wait:
 
 ```c
 ZZ9KAsyncRequest *completed[8];
@@ -2276,11 +2395,11 @@ if (status == ZZ9K_STATUS_OK) {
 }
 ```
 
-If a program naturally owns several SDK reply ports, use the plural helpers
-instead of hand-building an Exec wait mask. `zz9k_event_wait_async_ports()`
-waits on every supplied port plus the timeout and cancel signals, while
-`zz9k_event_drain_async_ports()` collects already-posted replies across the
-same port set:
+A program with several SDK reply ports can use the plural helpers instead of
+building an Exec wait mask by hand. `zz9k_event_wait_async_ports()` waits on
+every port given plus the timeout and cancel signals, and
+`zz9k_event_drain_async_ports()` collects replies already posted to the same
+ports:
 
 ```c
 struct MsgPort *ports[2];
@@ -2293,61 +2412,52 @@ status = zz9k_event_wait_async_ports(&timer, ports, 2, 2,
                                      completed, 8, &drained, &signals);
 ```
 
-Library-version availability is listed in [Library compatibility history](#library-compatibility-history).
-
-## Library compatibility history
-
-Use the named minimum-revision constant whenever an application requires an LVO added after its oldest supported library revision. Firmware availability is separate: also query the relevant capability and service flag.
-
-| Revision | Minimum-revision constant | Added or changed interface |
-| ---: | --- | --- |
-| 2 | `ZZ9K_LIBRARY_MIN_REVISION_CANCEL_ASYNC` | `ZZ9KCancelAsync()` |
-| 3 | `ZZ9K_LIBRARY_MIN_REVISION_WAIT_ASYNC` | `ZZ9KWaitAsync()` |
-| 4 | `ZZ9K_LIBRARY_MIN_REVISION_WAIT_ASYNC_BATCH` | `ZZ9KWaitAsyncBatch()` |
-| 5–10 | `ZZ9K_LIBRARY_MIN_REVISION_ACCEL_JOB_WRAPPERS` through `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_AEAD_BATCH` | Decode/hash, hash batch, stream, stream batch, AEAD, and AEAD batch wrappers |
-| 11–15 | `ZZ9K_LIBRARY_MIN_REVISION_SURFACE_OPS` through `ZZ9K_LIBRARY_MIN_REVISION_TYPED_IMAGE_DECODE` | Surface copy/fill, diagnostic surface fields, image sessions, clipped scaling, and typed image decode |
-| 16–17 | `ZZ9K_LIBRARY_MIN_REVISION_EVENT_DISPATCHER` | IRQ-aware waits and dispatcher-delivered callbacks or message-port completion |
-| 20 | None | INT6 remains the default. `ENV:ZZ9K_INT2` selects INT2 before the library installs its interrupt server. Firmware ABI 2.3+ can store `int2 = on` in `ZZ9000.CFG`; the environment variable wins. |
-| 21–22 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_DECODE`, `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM` | MP3 decode and bounded MP3 streaming |
-| 23–24 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_KX`, `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_VERIFY` | X25519, P-256 ECDH, and ECDSA-P256/RSA-PKCS1-2048 verification |
-| 25–29 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_PLAYBACK` through `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN` | Stream play/stop, allocation flags, drain, palette query, and hardened direct-ring lease validation |
-| 31 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_GAIN` | `ZZ9KAudioStreamSetGain()`; gain 0 is silence, 128 preserves scene level, and flags are zero |
-| 32 | `ZZ9K_LIBRARY_MIN_REVISION_IMAGE_ANIMATION` | `ZZ9KImageAnimationFrameNext()`, Present, Retire, and Restart |
-| 33 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_EX` | `ZZ9KAudioStreamBeginEx()` at `ZZ9K_LVO_AUDIO_STREAM_BEGIN_EX` (`-348`); older firmware returns `ZZ9K_STATUS_UNSUPPORTED`, with no implicit MP3-only fallback |
-| 36 | `ZZ9K_LIBRARY_MIN_REVISION_STATIC_PROXY` | Synchronous completion waits poll for up to 250 microseconds before their existing event or DOS-tick wait. A synchronous call also routes foreign completions to the resident pending-request registry; the static host client requires this revision. |
-| 37 | `ZZ9K_LIBRARY_MIN_REVISION_SYNC_CONCURRENT` | A synchronous caller holds the transport lock only to submit, drain, route, or cancel. Its pending record has an owner signal, so another drainer wakes it after routing its completion. |
-| 38 | `ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM` | Per-opener client ids and `ZZ9K_OP_CLIENT_RELEASE`; the final `CloseLibrary()` resubmits the release while the firmware answers `BUSY` and reclaims that opener's owned SDK resources after worker quiescence |
-| 40 | None | The service task releases the opener record and the client id of a task that is gone without `CloseLibrary()` |
-| 42 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` | The voice engine calls `ZZ9KVoiceOpen()`, `ZZ9KVoiceClose()`, `ZZ9KVoiceReset()`, `ZZ9KVoiceUpload()`, `ZZ9KVoiceWrite()` and `ZZ9KVoiceGetStatus()` at `-354` to `-384`. See [the voice engine guide](zz9k-voice.md) |
-| 43 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_LOW_LATENCY` | `ZZ9KVoiceOpen()` accepts `ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY`; no new calls. See [the voice engine guide](zz9k-voice.md) |
-| 44 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` | Every request an opener's task makes carries its client id, the Voice API calls and their buffer allocations included; before, only `ZZ9KCall()` and `ZZ9KCallAsync()` did. A voice session is owned by its opener, and the opener's release closes it. No new calls. See [the voice engine guide](zz9k-voice.md) |
-| 45 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` | `ZZ9KCryptoModPow()` at `ZZ9K_LVO_CRYPTO_MODPOW` (`-390`), a constant-time modular exponentiation for a modulus of up to 4096 bits. The vector table now ends here, at 61 public functions. Firmware support is separate: gate on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW` |
-
 ### Async submission and wait helpers
 
 | Function | Contract |
 | --- | --- |
-| `ZZ9KCallAsync(async, request, callback, user_data)` | Queues one request with an optional callback. The callback runs in the dispatcher process, so it must not reenter `zz9k.library`. |
+| `ZZ9KCallAsync(async, request, callback, user_data)` | Queues one request with an optional callback. The callback runs in the dispatcher process, so it must not call `zz9k.library` again. |
 | `ZZ9KCallAsyncBatch(asyncs, requests, count, callback, user_data, queued)` | Queues a batch and reports the accepted count through `queued`. |
-| `zz9k_event_wait_signal(timer, signal_mask, timeout_secs, cancel_mask, signals_out)` | Waits for a callback-style task signal. It returns `ZZ9K_STATUS_OK`, `ZZ9K_STATUS_CANCELLED`, `ZZ9K_STATUS_TIMEOUT`, or `ZZ9K_STATUS_INTERNAL_ERROR` for an unexpected wakeup. |
+| `ZZ9KWaitAsync()` | Waits for one queued request while unrelated completions can still be dispatched. |
+| `ZZ9KWaitAsyncBatch()` | Waits for every entry of an async array or until the poll budget runs out. Unfinished requests stay queued. |
+| `ZZ9KCancelAsync()` | See [Async Cancellation](#async-cancellation). |
+| `ZZ9KPoll(max_completions, completed)` | Drains up to `max_completions` completions from the ring and reports how many it handled. |
+| `zz9k_event_wait_signal(timer, signal_mask, timeout_secs, cancel_mask, signals_out)` | Waits for a callback-style task signal. It returns `ZZ9K_STATUS_OK`, `ZZ9K_STATUS_CANCELLED`, `ZZ9K_STATUS_TIMEOUT`, `ZZ9K_STATUS_BAD_REQUEST` for bad arguments, or `ZZ9K_STATUS_INTERNAL_ERROR` for an unexpected wakeup. |
 
-### Wait helpers
+The library revision each call needs is in [Library calls](#library-calls).
 
-| Function | Behavior |
-| --- | --- |
-| `ZZ9KWaitAsync()` | Waits for one queued request while unrelated completions can still dispatch. |
-| `ZZ9KWaitAsyncBatch()` | Waits for every entry in an async array or until the poll budget expires. Unfinished requests remain queued. |
-| `ZZ9KCancelAsync()` | Removes a queued request, completes it locally with `ZZ9K_STATUS_CANCELLED`, and posts its ordinary callback or message-port completion. A later firmware completion is drained as stale. |
+## Library compatibility history
+
+Use the named minimum-revision constant whenever a program needs a call or a behaviour added after the oldest library revision it supports. [Library calls](#library-calls) lists the constant of every call. Firmware support is separate: also check the capability and service flag.
+
+This table lists the revisions that changed behaviour, and the constants that guard something other than a new call.
+
+| Revision | Minimum-revision constant | Change |
+| ---: | --- | --- |
+| 12 | `ZZ9K_LIBRARY_MIN_REVISION_DIAG_SURFACES` | `ZZ9KDiagInfo` gains `surfaces_used` and `allocator_invalid_slots` |
+| 16 | `ZZ9K_LIBRARY_MIN_REVISION_IRQ_WAIT` | Waits use the completion interrupt |
+| 17 | `ZZ9K_LIBRARY_MIN_REVISION_EVENT_DISPATCHER` | The dispatcher delivers callbacks and message-port completions |
+| 20 | None | INT6 stays the default interrupt. `ENV:ZZ9K_INT2`, when present, selects INT2 before the library installs its interrupt server. Without it, firmware ABI 2.3 or later can select INT2 with `int2 = on` in `ZZ9000.CFG`. |
+| 26 | `ZZ9K_LIBRARY_MIN_REVISION_ALLOC_FLAGS` | `ZZ9KAllocShared()` honours `ZZ9K_ALLOC_HOST_WINDOW` and `ZZ9K_ALLOC_CARD_ONLY` |
+| 27 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN` | Request validation accepts `ZZ9K_AUDIO_STREAM_FEED_DRAIN` |
+| 29 | None | Stricter checks of direct-ring lease grants |
+| 36 | `ZZ9K_LIBRARY_MIN_REVISION_STATIC_PROXY` | Synchronous completion waits poll for up to 250 microseconds before the event or DOS-tick wait. A synchronous call also routes completions that are not its own to the resident pending-request registry; the static host client requires this revision. |
+| 37 | `ZZ9K_LIBRARY_MIN_REVISION_SYNC_CONCURRENT` | A synchronous caller holds the transport lock only to submit, drain, route or cancel. Its pending record has an owner signal, so another task that drains its completion wakes it. |
+| 38 | `ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM` | Per-opener client ids and `ZZ9K_OP_CLIENT_RELEASE`. The final `CloseLibrary()` resends the release while the firmware answers `BUSY`, then the firmware frees that opener's SDK resources once its work has finished. |
+| 40 | None | The service task releases the opener record and client id of a task that ended without `CloseLibrary()` |
+| 43 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_LOW_LATENCY` | `ZZ9KVoiceOpen()` accepts `ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY`; no new calls. See [the voice engine guide](zz9k-voice.md) |
+| 44 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` | Every request an opener's task makes carries its client id, including the Voice API calls and their buffer allocations; before, only `ZZ9KCall()` and `ZZ9KCallAsync()` did. A voice session is owned by its opener, and the opener's release closes it. No new calls. See [the voice engine guide](zz9k-voice.md) |
+| 46 | None | No call changes. The library's interrupt server returns through an entry frame that sets the Z flag from its result, as Exec's server chain expects. |
 
 ## Async Cancellation
 
-Library revision 2 added `ZZ9KCancelAsync()`. It removes a queued request from
-the local pending list, completes it with `ZZ9K_STATUS_CANCELLED`, and posts the
-usual callback or message-port completion locally. If the firmware later returns
-the already-cancelled request, `ZZ9KPoll()` drains that stale completion without
+`ZZ9KCancelAsync()` (revision 2) removes a queued request from the local
+pending list, completes it locally with `ZZ9K_STATUS_CANCELLED`, and posts its
+normal callback or message-port completion. If the firmware later returns the
+cancelled request, `ZZ9KPoll()` drains that stale completion without
 reporting an internal error.
 
-Programs that require cancellation should check:
+Programs that need cancellation should check:
 
 ```c
 if (ZZ9KBase->lib_Revision < ZZ9K_LIBRARY_MIN_REVISION_CANCEL_ASYNC) {
@@ -2357,11 +2467,12 @@ if (ZZ9KBase->lib_Revision < ZZ9K_LIBRARY_MIN_REVISION_CANCEL_ASYNC) {
 
 ## Register Clobbers
 
-The inline caller header treats `d1`, `a0`, and `a1` as scratch registers across
-every LVO call. Do not rely on local variables staying in those registers after
-a `ZZ9K*()` call. This is already handled by `amiga/include/proto/zz9k.h`.
+The inline caller header treats `d1`, `a0` and `a1` as scratch registers
+across every LVO call. Do not rely on local variables staying in those
+registers after a `ZZ9K*()` call. `amiga/include/proto/zz9k.h` already
+handles this.
 
 ## Example
 
-See `examples/amiga-library/zz9k-library-demo.c` for a complete synchronous
-and message-port async example.
+`examples/amiga-library/zz9k-library-demo.c` is a complete synchronous and
+message-port async example.

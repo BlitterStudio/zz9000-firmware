@@ -76,7 +76,7 @@ time. The batch APIs take `count`, `max_in_flight`, and `timeout_ticks`.
 | Modular exponentiation | Base and result of `mod_length` bytes, exponent of `exp_length` bytes, modulus of `mod_length` bytes, all big-endian unsigned. Both lengths run from 1 to `ZZ9K_CRYPTO_MODPOW_MAX_BYTES` (512). The modulus must be odd and greater than 1 and the base lower than the modulus, or the card answers `ZZ9K_STATUS_BAD_REQUEST`. `flags` must be 0, or the card answers `ZZ9K_STATUS_UNSUPPORTED`. The result buffer may overlap the inputs. Gate this operation on `ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW`. |
 
 The AEAD descriptor carries its algorithm in bits 8 through 15 of `flags`.
-A zero algorithm field retains the legacy ChaCha20-Poly1305 default. Set only
+A zero algorithm field selects ChaCha20-Poly1305. Set only
 `ZZ9K_CRYPTO_AEAD_FLAG_DECRYPT` in addition to the algorithm field.
 
 ### Modular exponentiation
@@ -117,69 +117,50 @@ about 0.5 s together on the card.
 ## Performance results
 
 These are recorded hardware measurements, not source-derived results. They
-were collected on a 68060 with an EClock of 709 kHz. The older measurements
-predate the synchronous wait fix, so retain them for comparison rather than as
-current latency guidance.
+were collected on a 68060 with an EClock of 709 kHz.
 
-### Mailbox and ChaCha20-Poly1305 records
+### Board offload
 
-The original `zz9k-cryptobench` run used 16 iterations per size.
+These figures were recorded with the completion IRQ armed. A raw round-trip
+probe measured 225 to 339 µs, with a 279 µs average.
 
-| Record | Software KiB/s | Synchronous offload KiB/s | Offload time per record |
-|---|---:|---:|---:|
-| 64 B | 96 | 9 | 6.94 ms |
-| 256 B | 146 | 39 | 6.41 ms |
-| 1 KB | 161 | 158 | 6.33 ms |
-| 4 KB | 158 | 628 | 6.37 ms |
-| 16 KB | 162 | 2539 | 6.30 ms |
+| Metric | Result |
+|---|---:|
+| `SDK ping` | 0.28 ms/call, 3342 calls/s |
+| ChaCha20-Poly1305 synchronous break-even | 64 B |
+| ChaCha20-Poly1305 synchronous, 16 KB | 8550 KiB/s |
+| AES-128-GCM synchronous, 16 KB | 3588 KiB/s |
+| AES-128-GCM batch, 16 KB | 3969 KiB/s |
+| X25519 | 3.15 ms/op, 250 times the software rate |
+| P-256 ECDH | 8.91 ms/op |
+| P-256 key generation | 6.26 ms/op |
+| ECDSA P-256 verification | 15.90 ms/op |
+| RSA-2048 verification | 6.51 ms/op |
 
-The recorded synchronous break-even was 2 KB. The same record lists `SDK ping`
-at 161 calls/s, or 6.1 ms per call, and `SDK ping pipe` at 11,193 calls/s.
-Pipelined ChaCha20-Poly1305 at 16 KB reached about 9,539 KiB/s.
+64-byte batched records reached 578 KiB/s, against 162 KiB/s synchronous.
+An earlier `zz9k-cryptobench` run with 16 iterations per size, made before the
+synchronous wait was fixed, recorded `SDK ping pipe` at 11,193 calls/s and
+pipelined ChaCha20-Poly1305 at 16 KB at about 9,539 KiB/s.
 
-A later probe bypassed the old wait discipline and measured a 225–339 µs
-round-trip range, with a 279 µs average. With the completion IRQ explicitly
-armed, the following figures were recorded on the same 68060.
+### Software baselines
 
-| Metric | Before wait fix | After wait fix |
+`zz9k-cryptobench` timed the SDK software fallback on the m68k with 16
+iterations per size:
+
+| Record | ChaCha20-Poly1305 KiB/s | AES-128-GCM KiB/s |
 |---|---:|---:|
-| `SDK ping` | 6.1 ms/call, 161 calls/s | 0.28 ms/call, 3342 calls/s |
-| ChaCha20-Poly1305 synchronous break-even | 2 KB | 64 B |
-| ChaCha20-Poly1305 synchronous, 16 KB | 2539 KiB/s | 8550 KiB/s |
-| AES-128-GCM synchronous, 16 KB | 2487 KiB/s | 3588 KiB/s |
-| AES-128-GCM batch, 16 KB | 3584 KiB/s | 3969 KiB/s |
-| X25519 | 6.36 ms/op, 124x | 3.15 ms/op, 250x |
-| P-256 ECDH | 12.25 ms/op | 8.91 ms/op |
-| P-256 key generation | Not recorded | 6.26 ms/op |
-| ECDSA P-256 verification | 18.78 ms/op | 15.90 ms/op |
-| RSA-2048 verification | 11.29 ms/op | 6.51 ms/op |
+| 64 B | 96 | 7 |
+| 256 B | 146 | 9 |
+| 1 KB | 161 | 10 |
+| 4 KB | 158 | 10 |
+| 16 KB | 162 | 10 |
 
-The post-fix record also reports 64-byte batched throughput of 578 KiB/s,
-compared with 162 KiB/s for the corresponding synchronous result.
-
-### AES-128-GCM records before the wait fix
-
-The original AES sweep used 16 iterations per size and a batch depth of 16.
-
-| Record | Software KiB/s | Synchronous KiB/s | Batched KiB/s |
-|---|---:|---:|---:|
-| 64 B | 7 | 9 | 619 |
-| 256 B | 9 | 39 | 510 |
-| 1 KB | 10 | 157 | 1989 |
-| 4 KB | 10 | 635 | 3132 |
-| 16 KB | 10 | 2487 | 3584 |
-
-### Handshake primitives before the wait fix
-
-The `zz9k-cryptobench` asymmetric sections used 16 iterations. These results
-compare the SDK software fallback with synchronous firmware offload.
-
-| Primitive | Software m68k | Offload | Recorded speedup |
-|---|---:|---:|---:|
-| X25519 | 790.75 ms/op | 6.36 ms/op | 124x |
-| P-256 ECDH | 9593 ms/op | 12.25 ms/op | 783x |
-| ECDSA P-256 verification | 19123 ms/op | 18.78 ms/op | 1018x |
-| RSA-2048 PKCS#1 verification, `e=65537` | 1379 ms/op | 11.29 ms/op | 122x |
+| Primitive | Software m68k |
+|---|---:|
+| X25519 | 790.75 ms/op |
+| P-256 ECDH | 9593 ms/op |
+| ECDSA P-256 verification | 19123 ms/op |
+| RSA-2048 PKCS#1 verification, `e=65537` | 1379 ms/op |
 
 ## AmiSSL provider results
 
@@ -197,22 +178,15 @@ the drop-in library with offload enabled, that same library with
 A separate recorded run used an `os3-68020` library on a 68060 and measured an
 approximately 2.5x crypto slowdown. Use the library built for the target CPU.
 
-## Status and history
+## Status
 
 The firmware implements the service, including AES-GCM, X25519, P-256 ECDH and
 key generation, ECDSA P-256 verification, RSA PKCS#1 SHA-256 verification, and
 modular exponentiation. The service catalog advertises the corresponding crypto
-feature flags. The optional FPGA AES phase remains unimplemented in this
-service.
+feature flags. An FPGA AES core is not implemented.
 
-| Phase | Result |
-|---|---|
-| 0 | Benchmarking and the record-size sweep completed. |
-| 1 | X25519 completed. |
-| 2 | P-256 ECDH, P-256 ECDSA verification, and RSA verification completed. |
-| 3 | AES-GCM completed. |
-| 4 | The AmiSSL provider is integrated; the original record notes that end-to-end hardware remeasurement of the P-256 and certificate-verification browsing path was pending. |
-| 5 | Optional FPGA AES core remains a future item. |
+End-to-end hardware remeasurement of the P-256 and certificate-verification
+browsing path through the AmiSSL provider has not been recorded.
 
 ## Related source
 

@@ -4,9 +4,12 @@
 SDK ABI. A vendor service is described by `ZZ9KModuleServiceDesc` metadata and
 can be discovered with `ZZ9K_OP_QUERY_SERVICE` once its runtime registers it.
 
-Current firmware uses the static `sdk_services` catalog for service discovery.
-It has no vendor-service entry and does not dynamically load modules. A query
-for an unregistered service returns `ZZ9K_STATUS_NOT_FOUND`.
+Current firmware uses its static `sdk_services` catalog for service
+discovery. That catalog has one entry in the vendor range: the console
+encoder `ZZ9K_SERVICE_CONSOLE` (`0x8200`, opcode `ZZ9K_OP_CONSOLE_ENCODE`),
+which is built into the firmware and used by AmiNetXDuo. The `.ZZM` modules
+the firmware loads on demand add no catalog entries. A query for an
+unregistered service returns `ZZ9K_STATUS_NOT_FOUND`.
 
 ## Define a vendor service
 
@@ -22,10 +25,12 @@ assigning a vendor service ID and its opcodes:
 3. Start `version` at `1`. Increase it when an existing opcode changes its
    request or reply layout, or changes its meaning. Adding an opcode at the
    end of the range only changes `opcode_count`.
-4. Set `ZZ9K_SERVICE_FLAG_MODULE`. Do not set
-   `ZZ9K_SERVICE_FLAG_FIRMWARE` for a vendor service. Add
-   `ZZ9K_SERVICE_FLAG_ASYNC` or `ZZ9K_SERVICE_FLAG_ZERO_COPY` only when the
-   service implements that transport contract.
+4. Set `ZZ9K_SERVICE_FLAG_MODULE` for a service that a module provides, and
+   do not set `ZZ9K_SERVICE_FLAG_FIRMWARE` for it. Only a vendor service
+   built into the firmware, such as the console encoder, sets
+   `ZZ9K_SERVICE_FLAG_FIRMWARE`. Add `ZZ9K_SERVICE_FLAG_ASYNC` or
+   `ZZ9K_SERVICE_FLAG_ZERO_COPY` only when the service implements that
+   transport contract.
 5. Define `capability_bits` and any flag bits from bit 16 upward in the
    service's published interface. They are private to that `service_id`.
 
@@ -35,6 +40,7 @@ the same ID.
 | `service_id` | Owner | Notes |
 | --- | --- | --- |
 | `0x8100` | JEDI software renderer (TFE port) | Allocated for a loadable module. Current firmware does not register it. |
+| `0x8200` | Console encoder (AmiNetXDuo) | Built into the firmware (`ZZ9K_SERVICE_CONSOLE`), `ZZ9K_SERVICE_FLAG_FIRMWARE`, one opcode. Its request is described in `zz9k/abi.h`. |
 
 ## Discover and use a service
 

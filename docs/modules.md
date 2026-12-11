@@ -20,10 +20,11 @@ A v2 image has a 256-byte `ZZM2` header containing:
 - up to four required services and four provided services;
 - load policy, idle-unload timeout, memory class and one memory quota.
 
-`zzm_format.h` defines the layout. V2 has one quota, not separate resident
-and per-session quota fields. The loader checks header shape, ABI, exact
-file size, manifest slot, required services and available quota, then verifies
-the image hash. A failure leaves the module unavailable.
+`zzm_format.h` defines the layout. A v2 header has one memory quota; the v3
+header has separate resident and per-context quotas. The loader checks
+header shape, ABI, exact file size, manifest slot, required services and
+available quota, then verifies the image hash. A failure leaves the module
+unavailable.
 
 The packer reads little-endian ELF32 input. It rejects `SHT_REL`, `SHT_RELA`
 and `SHT_RELR` sections and allocated sections outside the assigned slot.
@@ -58,9 +59,10 @@ the session owner before allocating session resources. A module must not
 substitute an untracked private heap or call the card pool directly.
 
 Use `zzm_rt_log` for diagnostics. File and process syscall stubs such as
-`_open`, `_read`, `_close`, `_lseek` and `_kill` return `ENOSYS`; `_write`
-discards output and returns its length. `_gettimeofday` and `clock` use the
-core service's monotonic clock, not an Amiga wall clock.
+`_open`, `_read`, `_close`, `_lseek` and `_kill` return -1 with `errno` set
+to `ENOSYS`; `_write` discards output and returns its length.
+`_gettimeofday` and `clock` use the core service's monotonic clock, not an
+Amiga wall clock.
 
 Build C++ modules without exceptions or RTTI. The entry wrapper runs the
 preinit and init arrays before module init; the exit wrapper calls module
@@ -131,7 +133,7 @@ make -C ZZ9000_proto.sdk/ZZ9000OS EXTRA_CFLAGS='-DZZM_LOAD_BENCH'
 ZZM-BENCH mod=MPEG2 open=12us read=1480us bss=210us dflush=380us iflush=95us init=251340us fail=0us steps=57 t=123456ms
 ```
 
-`open` is the first step (storage check, quota, file open, and for v1 images
+`open` is the first step (storage check, quota, file open, and for v2 images
 the dependency loads), `read` one 12 KiB read-and-hash chunk, `bss`, `dflush`
 and `iflush` one 64 KiB clear, data-cache flush or instruction-cache
 invalidate chunk, `init` the module's init call and `fail` the cleanup after a
@@ -157,10 +159,10 @@ V3 release and reset ordering differ from the v2 idle path; see
 ## Checking an update's data
 
 `ZZFwUpdate` stages each chunk in the shared I/O buffer at board offset
-0xA000, which the USB proxy and `zzsd` use for their own payloads, so a chunk
-can be damaged before the firmware copies it. The firmware can check each
-chunk and the whole file against a CRC-32 that the client sends. The
-protocol is described at the top of
+0xA000. The USB proxy and `zzsd` use the same buffer for their own payloads,
+so a chunk can be damaged before the firmware copies it. The firmware can
+check each chunk, and at `CLOSE` every byte of the file, against a CRC-32
+that the client sends. The protocol is described at the top of
 [`fw_update.h`](../ZZ9000_proto.sdk/ZZ9000OS/src/fw_update.h).
 
 To check support, write key 38 (`ZZ_CONFIG_KEY_FWUP_CRC`) as a 16-bit word to
@@ -181,7 +183,7 @@ value; a later command never uses it, and an Amiga reset disarms it.
 | `CLOSE` | every byte appended since `OPEN` | The temporary file is discarded as `ABORT` does, the target file is untouched, the status is `FWUP_ERR_CRC` and the transfer is closed. |
 | `OPEN`, `ABORT`, `RESTORE` | nothing; the value is dropped | Not applicable. |
 
-A command with no armed CRC runs as it did on firmware without the key.
+A command with no armed CRC runs unchecked, as on firmware without the key.
 The check covers the bytes the firmware appended, not a read-back from the
 SD card.
 

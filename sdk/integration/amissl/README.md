@@ -67,12 +67,13 @@ libraries under `68020-40/` and `68060/`.
 The provider, `host/src/zz9k_host.c`, and every SDK header they include are
 compiled by the adtools GCC 2.95.3, not by the GCC 16 the rest of the SDK
 uses. Code there must stay valid for 2.95.3: no named asm operands
-(`%[name]`, GCC 3.1), no GCC 3+ extensions. The full build above runs only on
-pushes to `master` and takes about 15 minutes per target, so the pull-request
-job `sdk-amissl-sources` (`sdk/scripts/check-amissl-sources.sh`) compiles
-`zz9k_host.c` and `zz9k-crypto-soft.c` with the same compiler and flags.
-The provider sources need OpenSSL headers from an AmiSSL checkout and are
-covered only by the full build.
+(`%[name]`, GCC 3.1), no GCC 3+ extensions. The full build runs only on
+pushes that change the paths listed above, or by hand, and takes about 15
+minutes per target. The pull-request job `sdk-amissl-sources`
+(`sdk/scripts/check-amissl-sources.sh`) therefore compiles `zz9k_host.c` and
+`zz9k-crypto-soft.c` with the same compiler and flags. The provider sources
+need OpenSSL headers from an AmiSSL checkout and are covered only by the full
+build.
 
 ### Local build
 
@@ -109,10 +110,10 @@ ZZ9000_SDK=/path/to/zz9000-firmware/sdk \
 OS=os3-68060 sh build.sh
 ```
 
-Release output is written to `work/out/<OS>/amissl_v*.library`. The script uses
-`m68k-amigaos-strip -p -R.comment` unless `STRIP` overrides it, matching the
-release packaging step in its source comment. It removes the linker's stabs
-and symbol hunk, which the script records as approximately 3.4 MB.
+Release output is written to `work/out/<OS>/amissl_v*.library`. The script
+strips it with `m68k-amigaos-strip -p -R.comment` unless `STRIP` overrides
+the tool, the same strip AmiSSL's own release packaging uses. This removes the
+linker's stabs and symbol hunk, about 3.4 MB according to the script.
 
 The supported local environment is Linux with an ext4 working tree. The
 adtools 2017 cross compiler is a 32-bit program and can overflow on Windows
@@ -123,9 +124,9 @@ workflow container path above.
 ## Install and check
 
 1. Choose the artifact directory that matches the host CPU: `68020-40/` or
-   `68060/`.
-   The drivers-repo installer selects the target for the detected CPU. When
-   installing manually, choose this directory yourself.
+   `68060/`. The drivers-repo installer proposes the build for the detected
+   CPU and lets you change it. When installing manually, choose this directory
+   yourself.
 2. Back up each `amissl_v*.library` in `LIBS:AmiSSL/` that the artifact
    replaces: `amissl_v362.library` for AmiSSL 5, `amissl_v41x.library` for
    AmiSSL 6.
@@ -141,8 +142,8 @@ times the installed library's default context against a software-only context.
 It expects the `amigadev/crosstools:m68k-amigaos` image and writes the
 executable to `work/out/`. It opens `AMISSL_CURRENT_VERSION` of the AmiSSL SDK
 in that image, so it times the library of that series: `amissl_v41x.library`
-with the current image, which ships the AmiSSL 6 SDK. Use it after installation when a per-operation
-comparison is needed.
+with the current image, which ships the AmiSSL 6 SDK. Use it after
+installation when a per-operation comparison is needed.
 
 ## Offload coverage and limits
 
@@ -156,17 +157,17 @@ provider remains loaded and AmiSSL uses its default provider.
 | X25519 | Key management and key exchange when `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` is present. | Once advertised, a failed board operation fails rather than falling back. |
 | P-256 | ECDHE key generation and derive when the relevant P-256 capability is present. | Operations that cannot use the board delegate to the default provider. |
 | ECDSA P-256 | SHA-256 certificate verification when `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` is present. | Failed offloads and unsupported EC operations delegate to the default provider. |
-| RSA-2048 | PKCS#1 v1.5/SHA-256 certificate verification when `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` is present. | RSA-PSS, signing, key generation, and unsupported verification delegate to the default provider. |
+| RSA up to 4096 bits | PKCS#1 v1.5/SHA-256 certificate verification when `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` is present and `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set. | Without `ENV:ZZ9K_RSA_VERIFY_OFFLOAD`, verification runs in the default provider. RSA-PSS, signing, key generation, and unsupported verification delegate to the default provider. |
 | AES-128-GCM, AES-256-GCM | Record crypto when `ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM` is present. | Records below the configured threshold, and failed offloads, use the default provider. |
 | ChaCha20-Poly1305 | Record crypto whenever the crypto service is available. | Records below the configured threshold, and failed offloads, use the default provider. |
 
-On Zorro II, the provider first allocates a persistent 192-byte
-`ZZ9K_ALLOC_HOST_WINDOW` buffer, large enough for every key exchange and
-ECDSA P-256 verification. It does not advertise hardware algorithms when
-that allocation fails. AEAD records and RSA verification allocate a buffer of
-their own from the CPU-visible host-window heap, which other SDK clients
-share, and free it before they return. Allocation contention can therefore
-trigger the per-operation outcomes in the table.
+The provider first allocates a persistent 192-byte `ZZ9K_ALLOC_HOST_WINDOW`
+buffer, large enough for every key exchange and ECDSA P-256 verification. It
+does not advertise hardware algorithms when that allocation fails. On Zorro
+II, AEAD records and RSA verification allocate a buffer of their own from the
+CPU-visible host-window heap, which other SDK clients share, and free it
+before they return. Allocation contention can therefore trigger the
+per-operation outcomes in the table.
 
 The record-crypto threshold defaults to 2048 bytes. Set
 `ENV:ZZ9K_AEAD_OFFLOAD_MIN` to a non-negative byte value to change it. The
@@ -184,6 +185,10 @@ this switch to compare the installed library with and without board access.
 `ENV:ZZ9K_OFFLOAD_TIMEOUT_MS` sets the unarmed polling timeout. Its default is
 250 ms; empty, invalid, and non-positive values retain the default. Use it only
 when diagnosing display or bus contention.
+
+Set `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` to send RSA verification to the board. It is
+off by default because a mailbox wait can stall under display contention, and
+the board saves only about 90 ms per verification.
 
 ## Licensing
 

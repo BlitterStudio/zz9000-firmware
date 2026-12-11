@@ -118,16 +118,14 @@ files.
 ## Service requirements and errors
 
 MP3 needs `ZZ9K_SERVICE_FLAG_AUDIO_MP3_DECODE` and
-`ZZ9K_SERVICE_FLAG_AUDIO_MP3_STREAM`. FLAC and Vorbis need, respectively,
-`ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` or
+`ZZ9K_SERVICE_FLAG_AUDIO_MP3_STREAM`, plus `zz9k.library` revision 26
+(`ZZ9K_LIBRARY_MIN_REVISION_ALLOC_FLAGS`). FLAC and Vorbis need,
+respectively, `ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` or
 `ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM`, plus `zz9k.library` revision 33
 (`ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_EX`). A missing library revision or
 service flag returns `ERROR_NOT_IMPLEMENTED`; the class does not perform a
-software decode.
-
-Firmware implements the FLAC and Vorbis stream decoders, but its source marks
-their service flags for physical Zorro II and Zorro III qualification. Builds
-that do not advertise the required flag therefore return
+software decode. Current firmware advertises all four flags. On older
+firmware without the FLAC or Vorbis flag, the class returns
 `ERROR_NOT_IMPLEMENTED` for that format.
 
 | Condition | Result |

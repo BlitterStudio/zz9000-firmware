@@ -2,7 +2,9 @@
 
 This host-side harness compiles the production `gfx.c` and checks RTG drawing
 operations against independent reference implementations on deterministic
-buffers. It also checks the pitch contract used by the drawing code.
+buffers. It also checks the pitch contract used by the drawing code and the
+AAR window copy (`aar_window_copy_test.c`, built with the firmware's
+`surface_allocator.c` and `sdk_smp_lock.c`).
 
 ## Run
 
@@ -18,8 +20,9 @@ Run the host micro-benchmark with:
 make -C test/rtg bench
 ```
 
-`test` runs the regression executable and `pitch_contract_test.py`. `bench`
-runs the same executable with `--bench`.
+`test` runs the regression executable, the window-copy test and
+`pitch_contract_test.py`. `bench` runs the regression executable with
+`--bench`.
 
 The host build compiles only the scalar paths in `gfx.c`. To run the same
 checks on the NEON paths, built for the Cortex-A9 with the firmware's CPU

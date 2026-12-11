@@ -24,7 +24,7 @@ app thread per running app. The record capacity is chosen at boot from card
 memory; see [Record arena](#record-arena). An app process is a record that owns its
 address space, memory commit, resource ledger, transport pair, and handle.
 Its thread owns the saved user context, kernel stack, scheduler state,
-and CPU accounting. There is one app thread per process today.
+and CPU accounting. Each process has one app thread.
 
 An exception frame is the saved context. It includes the interrupted user
 registers, SYS `sp` and `lr`, SPSR, VFP registers, and FPSCR. A new app starts
@@ -39,20 +39,20 @@ index always selects the same record, core-1 kernel stack, L1 table, and
 user-table pages: they are parallel arrays carved once at boot from one
 card-pool block. A record is never returned to an allocator, so core 0
 reading a record that core 1 has just retired sees a generation mismatch, not
-freed memory (`zzapp_rec.h:15-20`, `zzapp_rec.c:201-219`).
+freed memory (`zzapp_rec.h`, `zzapp_rec_by_handle`).
 
 A handle is `(generation << 16) | pid`, built with `aar_handle_make`: a
 16-bit index and a 16-bit generation from 1 to `0xFFFF`, so a handle is never
-0 (`zzapp_rec.h:9-13`, `zzapp_rec.c:311`). Freeing a record bumps its
+0 (`zzapp_rec.h`, `zzapp_rec_admit`). Freeing a record bumps its
 generation first, and the generation wraps from `0xFFFF` to 1, so a handle
 from an earlier life of the index fails the lookup. The record keeps its
 handle until `FREE` is published, so a halt between the generation store and
 the state store is replayed from the handle alone: the free finishes whatever
 store it stopped after, and a handle of another life never matches
-(`zzapp_rec.c:382-425`). Free indices wait in a FIFO queue, so an index is
-reused as late as possible (`zzapp_rec.c:297-323`). The table holds at least 8
-and at most 1024 records (`ZZAPP_REC_MIN_APPS`, `ZZAPP_REC_MAX_APPS`,
-`zzapp_rec.h:41-42`).
+(`zzapp_rec_free`). Free indices wait in a FIFO queue, so an index is
+reused as late as possible (`zzapp_rec_admit`, `zzapp_rec_free`). The table
+holds at least 8 and at most 1024 records (`ZZAPP_REC_MIN_APPS`,
+`ZZAPP_REC_MAX_APPS` in `zzapp_rec.h`).
 
 A record is one 16 KiB block (`ZZAPP_REC_RECORD_BYTES`) holding the kernel
 thread, the words core 0 polls, the per-app scheduler words, the claim
@@ -83,47 +83,33 @@ The core 0 poll runs on every main-loop pass, so with no app on the card its
 cost is the cost of the empty sweep. It finds the next record that is not
 `FREE` with `zzapp_rec_next_allocated`: one byte load for each `FREE` record,
 and one acquire barrier for the record it returns, so what the walk then reads
-of that record is ordered as after `zzapp_rec_state`. The sweep used to call
-`zzapp_rec_state` for every index, which is a call, two loads of the arena
-words and a data memory barrier each. The poll still visits every allocated
-record on every pass, whatever its state (`CLAIMED`, `LIVE`, `RETIRING`,
-`RECLAIMED`), and still expires claims and ages the core 1 heartbeat with no
-app running.
+of that record is ordered as after `zzapp_rec_state`. The poll visits every
+allocated record on every pass, whatever its state (`CLAIMED`, `LIVE`,
+`RETIRING`, `RECLAIMED`), and expires claims and ages the core 1 heartbeat
+even with no app running. On one card with 231 records and no app (one bench
+build, a 30 s ZZPlay clip, default task priorities, no audio underruns), the
+idle poll took 3.3 us per pass, the scheduler section 4.0 us and the
+main-loop pass 8.0 us.
 
-Measured on one card with 231 records, no app and the same bench build with
-and without this change (one boot of each, a 30 s ZZPlay clip, default task
-priorities, no audio underruns in either): the idle poll fell from 7.8 us to
-3.3 us per pass, the scheduler section from 8.5 us to 4.0 us and the
-main-loop pass from 12.7 us to 8.0 us. In that build the mailbox request ring
-was scanned only on register events and every 256th idle pass, so the steady
-gap between scans fell from about 3.63 ms to 2.31 ms. ZZPlay's SDK write
-average fell from
-8593 us to 7697 us and its SDK retire average (the presentation and
-retirement path) from 3209 us to 2240 us. The core 1 write (308 us to 319 us)
-and decode (about 9.5 ms) times did not change. This removes part of the
-latency added since v2.9.1 and does not restore it. The SDK retire average
-was reported as about 0.7 ms on v2.9.1, but that comparison does not isolate
-the backend, so it does not say how much of the difference is left in the
-firmware or in fixed overhead.
-
-The request ring is now also scanned on a time basis. Besides a register
-event (IRQ acknowledge, doorbell and so on) and every 256th idle pass, an
-idle pass scans it once 250 us have passed since the last scan, whichever
-trigger made that scan; every scan restarts the 250 us. An idle pass is a
-main-loop pass with no Zorro read or write in service, and only those pass
-the check. Events and the periodic scan do not add deadline scans, they
-restart it. Both ends of the interval are the timer read at the top of a
-pass, so a scan comes after 250 us give or take one pass, plus any long work
-in the passes between: a pass that runs for several milliseconds costs one
-scan, not one per missed interval. It is not a hard real-time bound. The
-deadline scan counts in the scan count of the SDK diagnostic register
-(`REG_ZZ_SDK_DIAG_WRITE`, bits 11:4), like the periodic one. The 250 us is the compile-time define
-`MAILBOX_POLL_DEADLINE_US` in `main.c`; a build can override it
-(`EXTRA_CFLAGS='-DMAILBOX_POLL_DEADLINE_US=500'`) or turn the deadline scan
-off with `-DMAILBOX_POLL_DEADLINE_US=0`, which leaves the events and the
-every-256th-idle-pass scan. The decision is `mailbox_poll_deadline.h`, which
-`test/scheduler/mailbox_poll_deadline_test.c` drives through a model of the
-poll site (`make -C test/scheduler poll_deadline`).
+The core 0 main loop scans the mailbox request ring on a register event (IRQ
+acknowledge, doorbell and so on), on every 256th idle pass, and on an idle
+pass once 250 us have passed since the last scan, whichever trigger made that
+scan. Every scan restarts the 250 us. An idle pass is a main-loop pass with no
+Zorro read or write in service, and only those passes check the deadline.
+Events and the periodic scan do not add deadline scans; they restart the
+deadline. Both ends of the interval are the timer read at the top of a pass,
+so a scan comes after 250 us give or take one pass, plus any long work in the
+passes between. A pass that runs for several milliseconds costs one scan, not
+one per missed interval. This is not a hard real-time bound. The deadline
+scan counts in the scan count of the SDK diagnostic register
+(`REG_ZZ_SDK_DIAG_WRITE`, bits 11:4), like the periodic one. The 250 us is
+the compile-time define `MAILBOX_POLL_DEADLINE_US` in `main.c`. A build can
+override it (`EXTRA_CFLAGS='-DMAILBOX_POLL_DEADLINE_US=500'`) or turn the
+deadline scan off with `-DMAILBOX_POLL_DEADLINE_US=0`, which leaves the
+events and the every-256th-idle-pass scan. The decision is in
+`mailbox_poll_deadline.h`, which `test/scheduler/mailbox_poll_deadline_test.c`
+drives through a model of the poll site
+(`make -C test/scheduler poll_deadline`).
 
 Every mailbox request except `QUERY`, `CLAIM` and `LIST` names its record by
 handle at byte 40 of the payload, and the lookup (`zzapp_rec_by_handle`)
@@ -136,12 +122,13 @@ At boot one block of the card pool holds the L1 tables, the core-1 stacks, the
 records, the user API and GL table pages, and the shared L2 table pool. It is
 taken in class `CARD_POOL_CLASS_APP_ARENA`, 1 MiB aligned, after
 `card_pool_setup_card()` and before `zzapp_as_init()` and before any app
-extent exists (`main.c:1300-1344`, `zzapp_rec.c:155-179`). The class is
+extent exists (`main.c`, `zzapp_rec_arena_carve`). The class is
 permanent like `FIRMWARE`: the block is never placed in the revocable
 Fast-RAM tail, survives an Amiga reset, is never freed, and has no class cap
-(`card_pool.c:181-184`, `card_pool.h:63-68,87`).
+(`permanent_class` in `card_pool.c`, `CARD_POOL_LIMIT_APP_ARENA` in
+`card_pool.h`).
 
-The arena is sized by memory (`zzapp_rec.c:55-91`):
+The arena is sized by memory (`zzapp_rec_apps_for`, `zzapp_rec_layout_for`):
 
 - Records: `(permanent card-pool bytes - 128 MiB system reserve) / 2 MiB`,
   bounded to 8 at the least and 1024 at the most. 2 MiB is the commit floor of
@@ -151,7 +138,7 @@ The arena is sized by memory (`zzapp_rec.c:55-91`):
   16 L2 tables it is guaranteed.
 - L2 pool: 16 tables for the kernel template, 16 per record, and a shared
   remainder of 2 tables per MiB of host-visible heap, rounded up to a multiple
-  of 32. A table is 1 KiB plus 6 bytes of bookkeeping (`zzapp_as.h:30-38`).
+  of 32. A table is 1 KiB plus 6 bytes of bookkeeping (`zzapp_as.h`).
 - The total is rounded up to 1 MiB. If the block does not fit, the carve
   retries with half the records down to 8; if even 8 do not fit, no app can
   run and the boot log says `record arena: no memory, apps unavailable`. The
@@ -159,10 +146,11 @@ The arena is sized by memory (`zzapp_rec.c:55-91`):
   system thread still takes the kernel lock, so the shared core-1 worker keeps
   serving the SDK, media and MiniGL, and every admission is refused `MEMORY`.
 
-This board: the permanent prefix of the card pool is `0x0B000000` to
+On the ZZ9000 the permanent prefix of the card pool is `0x0B000000` to
 `0x2FE00000`, 590 MiB. That gives 231 records, 3872 L2 tables (16 template,
 3696 reserved, 160 shared for the 78.0625 MiB host-visible heap), and a 21 MiB
-arena, about 3.6 percent of the prefix (`test/zzapp/h/rec_test.c:95-114`). Boot
+arena, about 3.6 percent of the prefix (`test_sizing` in
+`test/zzapp/h/rec_test.c`). Boot
 prints `[zzapp] record arena N KiB at 0x...: N records, N L2 tables (N
 shared)`. The commit ledger sees the arena automatically, because the block
 is allocated from the pool before any app extent.
@@ -195,20 +183,19 @@ Deferred client operations (`LOAD_BEGIN`, `LOAD_CHUNK`, `LOAD_END`, `START`)
 are selected round-robin across records. Each service pass advances at most
 one record by one bounded step, preserving per-record request order without
 letting a long `LOAD_END` starve another record's `LOAD_BEGIN`, `LOAD_CHUNK`,
-or `START`. The scheduler walks a dense run list of the
-records whose thread is not stopped, not the record capacity
-(`zzapp_kernel.h:210-220`).
+or `START`. The scheduler walks a dense run list of the records whose thread
+is not stopped, not the record capacity (the run list in `zzapp_kernel.h`).
 
 Apps share the core in proportion to their weights. Every thread keeps a
 virtual run time. Each interval an app runs adds its run time in microseconds,
 scaled by a fixed factor and divided by the app's weight, so a weight-3 app
 advances a third as fast as a weight-1 app and runs three times as long. The
 runnable app with the smallest value runs next. Apps with equal values take
-turns in pid order. The system thread, the service floor, the API lock
-handoff and the parked and blocked states are unchanged. The
-scheduler reads the microsecond global timer at each switch
-(`zzapp_kernel_now_us`), so run time under a millisecond is charged too;
-the tick counters in `LIST` still count in milliseconds.
+turns in pid order. Weights do not change the system thread, the service
+floor, the API lock handoff, or the parked and blocked states. The scheduler
+reads the microsecond global timer at each switch (`zzapp_kernel_now_us`), so
+run time under a millisecond is charged too; the tick counters in `LIST`
+count in milliseconds.
 
 The running app keeps the core for its 5 ms quantum, with one exception: when
 a runnable app lags it by more than the wake granularity
@@ -235,19 +222,20 @@ app therefore comes back up to w quanta of its own run time behind the floor
 and may run that long before a weight-1 neighbour is ahead of it: a weight-8
 app runs 40 ms and a weight-256 app 1.28 s, which is its share at work. The
 first weight-1 app at the floor gets the core back within w * 5 ms plus a
-quantum, and one that was a quantum ahead within twice that. A credit of one
-quantum at the app's own weight is smaller than a weight-1 neighbour's
-quantum: an interactive weight-8 app that blocks for 0.1 ms next to a
-spinner then handed over a whole quantum and lost the 5 ms it ran ahead at
-the next wake, and got 67 % of the core against an 8/9 share in the model.
+quantum, and one that was a quantum ahead within twice that. The credit is
+not divided by the weight because a credit of one quantum at the app's own
+weight is smaller than a weight-1 neighbour's quantum: in the model, an
+interactive weight-8 app that blocks for 0.1 ms next to a spinner would hand
+over a full quantum and lose the 5 ms it ran ahead at each wake, and get
+67 % of the core instead of its 8/9 share.
 A yield puts the app behind a runnable peer for the next pick, even if the
 app's value is the smallest, when the peer is entitled to the core: its
 value is not above the yielder's by more than the wake granularity at the
 peer's weight (the scale of the lag rule). With no such peer the yield does
 nothing and the app keeps the core and its quantum, so an app that yields
 often is not made to hand a quantum to a neighbour that is far ahead. In the
-model a weight-8 app that yields every 1.5 ms next to a weight-1 spin kept
-60 % of the core with the old rule and keeps 8/9 with this one. The kernel
+model, a weight-8 app that yields every 1.5 ms next to a weight-1 spinner
+keeps its 8/9 share. The kernel
 records the one yielder, and the first pick that gives the core to an app
 spends the yield, whichever context made the pick: a timer interrupt that
 puts the system thread between the yield and the voluntary dispatch does not
@@ -266,20 +254,21 @@ longest pass of each kind measured, in XTime ticks at 333 MHz: zero 138667
 extraction 295814 (0.89 ms), relocation application 110622 (0.33 ms),
 allocation 13392 (0.04 ms), other worker work 227020 (0.68 ms). The
 progressive-JPEG coefficient step is bounded to about 1 ms.
-An on-demand v3 module load reads and hashes at most 12 KiB, then zeroes,
-flushes, invalidates, or failure-poisons at most 64 KiB. A FLAC, Vorbis, or
-MP3 decode pass produces at most 24 KiB of PCM plus one frame. A measured
-24 KiB pass took 1172743 XTime ticks, about 3.5 ms at 333 MHz.
+An on-demand module load (v2 or v3) reads and hashes at most 12 KiB, then
+zeroes, flushes, invalidates, or failure-poisons at most 64 KiB. A FLAC,
+Vorbis, or MP3 decode pass produces at most 24 KiB of PCM plus one frame. A
+measured 24 KiB pass took 1172743 XTime ticks, about 3.5 ms at 333 MHz.
 At 44.1 kHz stereo S16, 24 KiB is about 139 ms of playback and needs about
 7.2 refill passes per second, well below the roughly 200 service turns per
 second available to a CPU-bound app when the pump refills below low water.
 
-Those pass bounds do not make 64 KiB uploads, MiniGL batches, or whole image
-and JPEG operations universally 1 ms. Boot-time `IMAGE_SESSION_FEED` reached
-14.9 ms in the same measurement and is not covered by these app-runtime pass
-bounds. The mailbox JPEG task decodes two rows per invocation and invalidates
-or flushes at most 32 KiB of cache per invocation; host bound tests do not
-cover those limits. Image setup, scaling, and non-coefficient work remain
+These pass bounds do not make 64 KiB uploads, MiniGL batches, or complete
+image and JPEG operations universally 1 ms. Boot-time `IMAGE_SESSION_FEED`
+reached 14.9 ms in the same measurement and is not covered by these
+app-runtime pass bounds. The mailbox JPEG task decodes two rows per
+invocation and invalidates or flushes at most 32 KiB of cache per
+invocation; host bound tests do not cover those limits. Image setup,
+scaling, and non-coefficient work remain
 outside the progressive-JPEG step bound. TLS key exchange and signature
 checks offloaded by the AmiSSL provider cannot be split: one X25519, P-256 or
 RSA-2048 operation holds core 1 for about 5 to 25 ms, so a handshake stalls
@@ -477,10 +466,11 @@ runnable to when it runs, parks again, or stops. A timeout wake found during
 dispatch uses the same timestamp as the pick, so a sleeper that runs at once
 gets no runnable wait for that dispatch.
 
-`ZZAPP_SVC_PROBES=1` adds the `svcprobe` veneers used to characterize bare SVC
-paths. It defaults to off and is measurement tooling, not an application ABI.
-Build and run the dedicated probe firmware when enabling it; ordinary firmware
-does not expose those probe numbers.
+`ZZAPP_SVC_PROBES=1` adds SVC probe veneers (`ZZAPP_SVC_PROBE_P0` to
+`ZZAPP_SVC_PROBE_P4`) used to characterize bare SVC paths. It defaults to off
+and is measurement tooling, not an application ABI. Build and run the
+dedicated probe firmware when enabling it; ordinary firmware does not expose
+those probe numbers.
 
 ### Address spaces and SVC
 
@@ -495,7 +485,7 @@ firmware, devices, and other apps remain privileged-only.
 
 **L2 tables.** One pool of L2 tables serves every address space and the kernel
 template. Admission reserves 16 tables for each record: image sections that
-mix permissions, the first alias section, and slack (`zzapp_as.h:34-38`). A
+mix permissions, the first alias section, and slack (`ZZAPP_AS_L2_RESERVE`). A
 record's allocations use its own reserve first and then draw from the shared
 remainder, the free tables not promised to another record
 (`zzapp_as.c`, `l2_alloc`). A table allocation that cannot be given makes the map
@@ -505,7 +495,7 @@ app is the BSP translation-change hook; there the record is stopped with a
 forced fault, never the kernel (`zzapp_as_mmu_page_changed`,
 `zzapp_host.c`, `table_fault_hook`). Destroying an address space returns every table it
 owns. An address space tracks its alias ranges as at most 96 extents
-(`zzapp_as.h:42`).
+(`ZZAPP_AS_ALIAS_EXTENTS`).
 
 **ASIDs.** Hardware ASIDs 1 to 255 are handed out lazily: a record gets one at
 its first dispatch, not at creation (`zzapp_as_switch`).
@@ -552,7 +542,8 @@ s0-s15 reach the module entry as the veneer saved them (`svc_gl_fast`,
 checked user stack. The call still records the client-array state where the
 checked path does, still counts in the SVC and GL telemetry, and still goes
 through the module's `api_enter`/`api_leave`, so the API lock, the watchdog's
-`api_calls` and `in_api`, and the service pass after the call are as before.
+`api_calls` and `in_api`, and the service pass after the call are the same
+as on the checked path.
 The scalar short path declines calls with pointers, a pending `glGetError`
 result, an empty table slot, a stale GL binding or no running app thread.
 The checked path handles those cases. The API lock's common case (nobody
@@ -600,7 +591,7 @@ asks for; there is no fixed per-app memory block. `heap_grow` and
 `heap_shrink` add or return whole frames while keeping the heap VA range
 fixed. The commit is taken at the first `LOAD_END` step, all or nothing and
 before any zeroing, because the image size is not known earlier
-(`zzapp_loader.c:535-575`).
+(`map_loaded_image` in `zzapp_loader.c`).
 
 All terminal paths end in one idempotent retire function, `zzapp_rec_retire`,
 the only place the resources of an app are returned. Callers that end a
@@ -719,8 +710,8 @@ staging memory and the app's own surface, does not count. Stop and timeout
 behave as for direct scanout, and flips keep the client's completion. The
 screen is kept across `aar_display_resize` and dropped at close. An address
 outside the P96 window, equal to the app's front or back buffer, or a flag on
-a direct-scanout open is ignored and the wait is delegated to the client as
-before; the open does not fail. `aar_display_vsync` remains a
+a direct-scanout open is ignored and the wait is delegated to the client;
+the open does not fail. `aar_display_vsync` remains a
 pacing hint. Unbind GL before calling `aar_display_resize`: an active GL
 binding owns render targets sized for the old surface and returns
 `AAR_E_BUSY` on resize.
@@ -734,49 +725,6 @@ scanout. A timeout releases the buffer without recording a successful
 present. If the client never replies or a LATEST frame never latches within
 30 s, firmware records a timeout result without releasing the buffer.
 An acknowledgement timestamp is not a physical scanout measurement.
-
-**Same-format window copy.** On Zorro III, an AAR client can stage a
-same-format window frame in a Picasso96 bitmap without reading the pixels
-over Zorro. The app keeps its stable display buffer. The client locks its
-staging bitmap for the copy,
-then uses Picasso96 `BltBitMapRastPort` to draw into the window with the
-normal layer clipping. The firmware copy does not convert pixels, manage
-layers, or acknowledge the app's flip.
-
-The private register block starts at `cd_BoardAddr + 0x11c`, in the
-firmware-serviced register page rather than the direct FPGA register page.
-The offsets below are relative to `cd_BoardAddr`. The client checks support
-with an aligned 32-bit read of `0x12c`; the upper word must be `0x4152`.
-Zorro II and older firmware return zero there. This check is independent
-of the AAR and mailbox ABI versions.
-
-| Offset | Access | Value |
-| --- | --- | --- |
-| `0x11c` | write 16-bit | Upper word of source board offset |
-| `0x11e` | write 16-bit | Lower word of source board offset |
-| `0x120` | write 16-bit | Upper word of destination board offset |
-| `0x122` | write 16-bit | Lower word of destination board offset |
-| `0x124` | write 16-bit | Source pitch in bytes |
-| `0x126` | write 16-bit | Destination pitch in bytes |
-| `0x128` | write 16-bit | Bytes to copy per row, 1 to 16384 |
-| `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
-| `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
-
-Both address fields use SDK board offsets: the ARM address is the offset
-plus `ADDR_ADJ`. Each pitch must be at least the copy width. Each span
-extends from the first byte through the last copied byte, including any
-gaps between rows, and the spans must not overlap. The source must start
-at a live host-heap allocation that covers its span. The destination must
-fit in Picasso96 VRAM or start at a live host-heap allocation that covers
-its span. Fixed control reservations are excluded. Firmware validates both
-spans before writing any bytes and leaves row padding untouched.
-
-The client serializes the parameter writes, commit and status read with
-other users of this register block, and keeps both buffers live through
-completion. Firmware completes the copy before serving the status read;
-there is no pending state to poll. If support is absent, the format or
-staging bitmap is unsuitable, or the copy is refused, the client uses its
-CPU window presentation path.
 
 `aar_display_set_menu` is optional and requires both DISPLAY and INPUT.
 Firmware checks that the surface ID names the app's active display. The SVC
@@ -812,33 +760,62 @@ stencil attachment. See the [MiniGL module's stencil limits](minigl-module.md#ap
 
 ### Card-local window copies
 
-On a Picasso96 screen on the same Zorro III ZZ9000, `aar-run` can copy
-an unscaled window frame from its shared surface to a staging bitmap on
-the card. The source and bitmap must have the same pixel format. The
-client checks that the installed `aar.library` extension table covers
-`surface_can_copy` and `surface_copy` before calling them. The adapter
-checks the screen's board memory base against the attached card and probes
-the firmware's copy status. An older library or firmware, a screen on
-another card, or a failed copy leaves presentation on the pixel-array path.
-The app sees only the shared surface. Picasso96 draws from the staging
-bitmap after the client unlocks it, so normal window clipping and refresh
-still apply.
+On a Picasso96 screen on the same Zorro III ZZ9000, `aar-run` can copy an
+unscaled window frame from its shared surface to a staging bitmap on the
+card, without reading the pixels over Zorro. The source and bitmap must have
+the same pixel format. The app sees only its shared surface, which stays its
+stable display buffer. The client checks that the installed `aar.library`
+extension table covers `surface_can_copy` and `surface_copy` before calling
+them. The adapter checks the screen's board memory base against the
+attached card and probes the firmware's copy status. An older library or
+firmware, a screen on another card, an unsuitable format or staging bitmap,
+or a refused or failed copy leaves presentation on the CPU pixel-array path.
 
 The client holds the source live and the staging bitmap locked while
-`surface_copy` runs. The adapter checks both pitched spans against the
-card aperture before it writes the private Zorro registers. Firmware
-also checks that the source is inside a live shared-heap allocation
-and that the destination is inside VRAM or a live shared-heap allocation.
-The spans may not overlap. The copy accepts up to 4096 rows of at most
-16384 bytes each, with pitches at least the row length and at most
-65535 bytes. It returns `AAR_OK` after the card finishes writing the
-destination, `AAR_E_NOSYS` if the copy facility is unavailable, or
-`AAR_E_INVAL` for an invalid span or copy geometry.
+`surface_copy` runs. After completion it unlocks the staging bitmap and uses
+Picasso96 `BltBitMapRastPort` to draw into the window, so normal layer
+clipping and refresh apply. The firmware copy does not convert pixels,
+manage layers, or acknowledge the app's flip. `surface_copy` returns `AAR_OK`
+after the card finishes writing the destination, `AAR_E_NOSYS` if the copy
+facility is unavailable, or `AAR_E_INVAL` for an invalid span or copy
+geometry.
 
-Only the register packet and its completion read exclude Amiga task
-switches. The adapter does not take a mailbox lock or wait for a task
-during that interval. After completion, the client unlocks the staging
-bitmap and lets Picasso96 blit it to the window with the usual clipping.
+The private register block starts at `cd_BoardAddr + 0x11c`, in the
+firmware-serviced register page, not the direct FPGA register page. The
+offsets below are relative to `cd_BoardAddr`. The client checks support with
+an aligned 32-bit read of `0x12c`; the upper word must be `0x4152`. Zorro II
+and older firmware return zero there. This check is independent of the AAR
+and mailbox ABI versions.
+
+| Offset | Access | Value |
+| --- | --- | --- |
+| `0x11c` | write 16-bit | Upper word of source board offset |
+| `0x11e` | write 16-bit | Lower word of source board offset |
+| `0x120` | write 16-bit | Upper word of destination board offset |
+| `0x122` | write 16-bit | Lower word of destination board offset |
+| `0x124` | write 16-bit | Source pitch in bytes |
+| `0x126` | write 16-bit | Destination pitch in bytes |
+| `0x128` | write 16-bit | Bytes to copy per row, 1 to 16384 |
+| `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
+| `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
+
+Both address fields use SDK board offsets: the ARM address is the offset
+plus `ADDR_ADJ`. Each pitch must be at least the copy width; the 16-bit
+registers limit it to 65535 bytes. Each span extends from the first byte
+through the last copied byte, including any gaps between rows, and the spans
+must not overlap. The source must start at a live host-heap allocation that
+covers its span. The destination must fit in Picasso96 VRAM or start at a
+live host-heap allocation that covers its span. Fixed control reservations
+are excluded. The adapter checks both pitched spans against the card
+aperture before it writes the registers, and the firmware validates both
+spans before writing any bytes and leaves row padding untouched.
+
+The client serializes the parameter writes, commit and status read with
+other users of this register block, and keeps both buffers live through
+completion. Only the register packet and its completion read exclude Amiga
+task switches; the adapter does not take a mailbox lock or wait for a task
+during that interval. The firmware completes the copy before serving the
+status read, so there is no pending state to poll.
 
 ### Direct presentation on the mailbox display
 
@@ -869,6 +846,8 @@ Ordinary display flips and display close return `AAR_E_BUSY` until GL is
 unbound. Teardown drains RasterIX before releasing the lease; if the engine
 cannot be stopped, firmware keeps the surface reserved and does not report
 the app as retired. Recovery may require a coordinated Amiga and card reset.
+
+### Images, events, files and services
 
 **Image rules.** The loader reads an ELF32 ARM `ET_DYN` image. `e_flags` must
 say EABI version 5 and hard float, and must not say soft float; any other
@@ -990,7 +969,9 @@ MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
 returns the app's own copy of `aar_ext_zz9000`: `gl_bind_flags` (a veneer),
-`build_id` (the firmware build string) and `gl_build_id`. `gl_build_id` is
+`build_id` (the firmware build id, `ZZ9000_BUILD_GIT`: the 12-digit git id,
+or `unknown`; see [Reading the firmware build id](modules.md#reading-the-firmware-build-id))
+and `gl_build_id`. `gl_build_id` is
 always `NULL`, because the resident firmware has no source for the GL module's
 revision; the module prints it on the UART when it loads (`[ZZM] MINIGL loaded
 v1 build <id>`, see [minigl-module.md](minigl-module.md)). Any other platform
@@ -1023,7 +1004,7 @@ changes nothing.
 | `CLAIM` | `0x0c01` | No handle. Admits an app and returns the handle and the control block. |
 | `LOAD_BEGIN` | `0x0c02` | Reads the limits from the control block; request word 0 is the client capability word. Deferred. |
 | `LOAD_CHUNK` | `0x0c03` | File offset at 0, length at 4; the bytes are at the start of the load buffer. Deferred. |
-| `LOAD_END` | `0x0c04` | Deferred; incremental steps advance `AAR_CB_PROGRESS`. |
+| `LOAD_END` | `0x0c04` | Deferred; incremental steps advance the load progress (`AAR_CB_PROGRESS_HI`/`_LO`). |
 | `START` | `0x0c05` | `argc` at 0; the argv table and strings are in the load buffer. Deferred. |
 | `STOP` | `0x0c06` | An unconditional stop of the named claim. |
 | `LIST` | `0x0c09` | Cursor at 0, no handle. The next live claim at or after the cursor index. |
@@ -1166,7 +1147,7 @@ allocated before the client has written a limit.
 The control block separates platform and client writes:
 
 - The platform writes the lifecycle line (`AAR_CB_STATE`, `AAR_CB_END_REASON`,
-  `AAR_CB_EXIT_CODE`, `AAR_CB_FLAGS`, `AAR_CB_PROGRESS`,
+  `AAR_CB_EXIT_CODE`, `AAR_CB_FLAGS`, `AAR_CB_PROGRESS_HI`/`_LO`,
   `AAR_CB_LEASE_PERIOD_MS`, `AAR_CB_MSG_CONSUMED`), the fault record
   (`AAR_CB_FAULT_*`: class, syndrome, `pstate`, `pc`, `sp`, `lr` and address),
   the accounting words and the queue indices it owns. The fault record is
@@ -1371,8 +1352,8 @@ resource ran out) and, for `AAR_E_INVAL`, `AAR_E_NOMEM`, `AAR_E_PROFILE`,
 `AAR_E_NOGROUP` and `AAR_E_VERSION`, that code as a positive number at 4
 (`ZZAPP_REFUSAL_CODE`; the reply is then 8 bytes). `aar.library` returns the
 code, except that a reason makes it return `AAR_E_NORESOURCE` with the reason.
-A reply of 4 bytes or none, as an older firmware sends, leaves the library on
-the status mapping. When `LOAD_END` completes, the firmware writes
+With a reply of 4 bytes or none, as older firmware sends, the library falls
+back to the status mapping. When `LOAD_END` completes, the firmware writes
 `AAR_CB_LOAD_BASE_HI` and `AAR_CB_LOAD_BASE_LO`: the app address of image
 offset 0 (`0xc0000000`), which a fault's `pc` is relative to.
 
@@ -1394,10 +1375,10 @@ back`. A request that fails the handle check prints nothing.
 
 A `CLAIMED` or `LOADING` claim has a 30-second lease. `LOAD_BEGIN`, every
 completed `LOAD_CHUNK`, each incomplete `LOAD_END` step (it advances
-`AAR_CB_PROGRESS`) and each change of the lease counter renew it. This permits
+the load progress) and each change of the lease counter renew it. This permits
 slow Zorro transfers and long asynchronous file reads while reclaiming a
 client that has disappeared before or during a load. The client resets its
-own inactivity deadline whenever `AAR_CB_PROGRESS` changes.
+own inactivity deadline whenever the load progress changes.
 
 Once the app runs, the client must change `AAR_CB_LEASE_COUNTER` at least every
 two seconds. A client that announced `ZZAPP_CLIENT_LEASE_EXTENDED` gets ten
@@ -1449,7 +1430,8 @@ the client releases the claim.
   the client's stale `STOP` or `RELEASE`, an administrative `RELEASE` or an
   Amiga reset, which releases every held shell (see below).
 - `RELEASE` on a `LIVE` record latches a stop with reason `FORCED` and sets
-  `release_requested`; the retire that core 1 runs completes the release when
+  the release-requested flag (`ZZAPP_XPORT_F_RELEASE_REQUESTED`); the retire
+  that core 1 runs completes the release when
   it reaches its last stage. On a `RECLAIMED` record core 0 frees under the
   slot-state lock, after checking the retire stage. On a `CLAIMED` or `LOADING`
   record the record retires first, then it is freed. The reply is the status:

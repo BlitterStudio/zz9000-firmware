@@ -1,40 +1,56 @@
 # ZZ9000 SDK v2
 
-The ZZ9000 SDK v2 supplies an AmigaOS interface to the firmware service ABI. It
-builds `zz9k.library`, `mpega.library`, command-line tools, DataTypes classes,
-public headers, examples, and AmigaGuide manuals. Applications use the library
-and the headers to submit requests to services provided by matching ZZ9000
-firmware.
+The ZZ9000 SDK v2 is the AmigaOS interface to the firmware service ABI. It
+builds `zz9k.library`, `aar.library`, `mpega.library`, command-line tools,
+DataTypes classes, public headers, examples and AmigaGuide manuals.
+Applications use the library and the headers to send requests to the services
+of matching ZZ9000 firmware.
 
-This is the BlitterStudio continuation of the original MNT ZZ9000 ARM SDK. It
-is maintained independently and is not affiliated with, endorsed by, or
-supported by MNT Research GmbH. Direct hardware questions belong with MNT
-Research GmbH. SDK issues and fork-specific discussion belong here.
+This is the BlitterStudio continuation of the original MNT ZZ9000 ARM SDK
+(<https://source.mnt.re/amiga/zz9000-sdk>), which showed how to launch code on
+the ZZ9000 ARM processor. It is maintained independently and is not affiliated
+with, endorsed by, or supported by MNT Research GmbH. Direct hardware questions
+belong with MNT Research GmbH. SDK issues and fork-specific discussion belong
+here.
 
 | Path | Contents |
 |---|---|
 | `include/zz9k/` | Public SDK v2 ABI and helper headers |
 | `host/` | Mailbox host implementation and request/reply headers |
-| `amiga/` | `zz9k.library`, `mpega.library`, DataTypes, AmiSSL provider code, Amiga headers, and icons |
-| `tools/` | AmigaOS command-line tools, including the ARM-app client smoke tool, and ZZPlay sources |
-| `examples/` | AmigaOS library, JPEG streaming, typed decode, and crypto examples |
+| `amiga/` | `zz9k.library`, `mpega.library`, DataTypes, AmiSSL provider code, Amiga headers and icons |
+| `tools/` | AmigaOS command-line tools, including the ARM app tests, and ZZPlay sources |
+| `examples/` | AmigaOS library, JPEG streaming, typed decode and crypto examples |
+| `integration/amissl/` | Build of the AmiSSL core libraries with the ZZ9000 provider compiled in |
 | `docs/` | SDK reference |
-| `scripts/` | m68k build, package, descriptor-generation, and icon-generation scripts |
+| `scripts/` | m68k build, package, descriptor-generation and icon-generation scripts |
 | `tests/` | Host-side tests and test fixtures |
+| `aar/` | The BlitterStudio/aar checkout pinned in `AAR_REF`, fetched by `scripts/fetch-aar.sh` and not tracked in git |
 
-ARM apps on core 1 use [the developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
-and [the API reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md), which live in BlitterStudio/aar. The Amiga side reaches an app through `aar.library` ([client API](https://github.com/BlitterStudio/aar/blob/main/docs/aar-client-api.md)); the package includes it, its headers, `aar-run` (the launcher that serves the app), and
-`zz9k-app-echo-test`, which loads an `echo.elf` built from the ARM app
-template and verifies its 32-byte message round trip, and
-`zz9k-app-ringtest`, which floods the message ring from `ringflood.elf` and
-checks every message, the ping latency and a counter word. The
-[License](#license) section lists which files are MIT and which are
+ARM apps run on core 1. Their [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
+and [API reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
+live in BlitterStudio/aar. The Amiga side reaches an app through `aar.library`
+([client API](https://github.com/BlitterStudio/aar/blob/main/docs/aar-client-api.md)).
+The package includes `aar.library`, its headers, `aar-run` (the launcher that
+serves the app) and two tests:
+
+- `zz9k-app-echo-test` loads an `echo.elf` built from the ARM app template and
+  checks its 32-byte message round trip.
+- `zz9k-app-ringtest` floods the message ring from `ringflood.elf` and checks
+  every message, the ping latency and a counter word.
+
+The [License](#license) section lists which files are MIT and which are
 GPL-3.0-or-later.
 
 ## Build an AmigaOS 3 package
 
-Run the packaging script from `sdk/`. It invokes the m68k build unless you pass
+Run the packaging script from `sdk/`. It runs the m68k build unless you pass
 its skip-build option, then writes the package to `build/package/amigaos3`.
+
+The build needs the aar checkout pinned in `AAR_REF` at `sdk/aar`. The POSIX
+build script fetches it with `scripts/fetch-aar.sh` when it is missing. The
+PowerShell scripts do not: run `sh scripts/fetch-aar.sh` from a POSIX shell
+first, or pass `-AarDir <checkout>`. The POSIX scripts take `AAR_DIR=<checkout>`
+for the same purpose.
 
 On Windows, install Docker and Python, then run:
 
@@ -43,7 +59,7 @@ cd sdk
 powershell -ExecutionPolicy Bypass -File scripts\package-m68k-amigaos.ps1
 ```
 
-On a POSIX host, install Docker, Python 3, and `realpath`, then run:
+On a POSIX host, install Docker, Python 3 and `realpath`, then run:
 
 ```sh
 cd sdk
@@ -52,8 +68,8 @@ cd sdk
 
 Both build scripts use the `amigadev/crosstools:m68k-amigaos` Docker
 image (GCC 16), pinned by digest because the tag follows release candidates.
-Supply `-Image` to the PowerShell build script or set `IMAGE` when running the
-shell build script to try another image. The drivers repository builds with
+To try another image, pass `-Image` to the PowerShell build script or set
+`IMAGE` for the shell build script. The drivers repository builds with
 the same image.
 
 `scripts/m68k-toolchain-pin.sh current` prints the pinned image and
@@ -61,11 +77,11 @@ the same image.
 The daily `m68k toolchain update` workflow does that when the tag moves:
 it pushes the change to the `build/m68k-toolchain` branch and opens or
 updates a pull request, on which CI builds, packages and starts the SDK
-tools with the new image. It acts as the ZZ9000 toolchain GitHub App
+tools with the new image. The workflow acts as the ZZ9000 toolchain GitHub App
 (organization variable `M68K_TOOLCHAIN_APP_ID`, secret
 `M68K_TOOLCHAIN_APP_PRIVATE_KEY`), so that pull request gets normal CI.
 
-Run the build step separately when you need only the generated binaries:
+Run the build step on its own when you need only the generated binaries:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-m68k-amigaos.ps1
@@ -82,7 +98,7 @@ The package scripts accept these output controls:
 | PowerShell | `-SkipBuild` | `-OutputDir <path>` |
 | POSIX shell | `--skip-build` | `--output-dir <path>` |
 
-The chosen output directory must remain under `build/package`.
+The output directory must be under `build/package`.
 
 ## Package contents
 
@@ -106,13 +122,16 @@ The generated `build/package/amigaos3` tree contains:
   `aar-run` as an archive, with its header `libraries/aar_serve.h` in
   `Developer/Include/`, for programs that embed the loop
 - AmigaGuide manuals in `Docs/` and source examples in `Examples/`
+- The split 7-Zip test archives in `Archives/`, used by the release smoke
+  checklist
 - `MANIFEST.sha256`, containing a SHA-256 digest for every other packaged file
 
-Install the package with matching SDK-service firmware. `zz9k.library` and
-`amissl.library` must also come from the same package release: older statically
+Install the package with matching SDK-service firmware. Install
+`zz9k.library` and `amissl.library` from the same release: older statically
 linked AmiSSL clients consume mailbox completions directly and cannot safely
-share that consumer with the library. After booting the firmware and installing
-the package, run:
+share that consumer with the library (see
+[Mailbox clients and resource ownership](docs/zz9k-library.md#mailbox-clients-and-resource-ownership)).
+After you boot the firmware and install the package, run:
 
 ```text
 zz9k-services --check-release
@@ -230,57 +249,49 @@ Use the focused headers when a smaller include set suits the program:
 | `zz9k/surface.h` | Surface layouts plus fill and copy descriptors |
 | `zz9k/image_geometry.h` | Scaling and clipped-scaling descriptors |
 | `zz9k/image.h` | One-shot and streaming image decode descriptors |
+| `zz9k/media_output.h` | Shared-buffer output layouts and the fixed palettes of a media session |
+| `zz9k/media_subpicture.h` | Checks for the subpicture layer commands of a media session |
 | `zz9k/shared.h` | Shared-buffer byte-access helpers |
 | `zz9k/audio.h` | MP3 decode and streaming audio descriptors |
 | `zz9k/voice.h` | Voice engine descriptors, sample formats, command records, status helpers and timing helpers |
 | `zz9k/compression.h` | Decompression and streaming decompression descriptors |
-| `zz9k/crypto.h` | Hash, HMAC, Poly1305, ChaCha20, and AEAD descriptors |
+| `zz9k/crypto.h` | Hash, HMAC, Poly1305, ChaCha20 and AEAD descriptors |
 | `zz9k/text.h` | Status text for tools and applications |
 
 Start with [`docs/zz9k-library.md`](docs/zz9k-library.md) for the library
 interface. The service catalogue is in [`docs/zz9k-modules.md`](docs/zz9k-modules.md),
 and Zorro II service limits are in
 [`docs/zz9k-zorro2-services.md`](docs/zz9k-zorro2-services.md). The SDK also
-includes documentation for [the picture DataType](docs/zz9k-picture-datatype.md),
+documents [the picture DataType](docs/zz9k-picture-datatype.md),
 [the sound DataType](docs/zz9k-sound-datatype.md),
 [the voice engine](docs/zz9k-voice.md),
-[ZZPlay](docs/zzplay.md), and [the AmiSSL provider](docs/zz9k-amissl-provider.md).
+[ZZPlay](docs/zzplay.md) and [the AmiSSL provider](docs/zz9k-amissl-provider.md).
 The build scripts also build `zz9k-voiceplay`, the voice engine's player and
 test tool, as `build/zz9k-voiceplay`; the package does not include it.
 
 ## Compatibility
 
-The SDK depends on matching ZZ9000 SDK-service firmware. Check service
-capabilities before using an optional operation, because the available services
-and their limits depend on the firmware and hardware profile. Current
-generation-2 Zorro II profiles share a 16 KiB host-window heap, so concurrent
-clients can contend for it.
+The SDK needs matching ZZ9000 SDK-service firmware. Check service capabilities
+before you use an optional operation, because the available services and their
+limits depend on the firmware and the hardware profile. On Zorro II, the
+generation-2 layouts of the 2 MiB and 4 MiB apertures share a 16 KiB
+host-window heap, so concurrent clients can compete for it.
 
-Firmware v2.2.0 is the older baseline for the service ABI. Use matched current
-firmware, SDK payloads, and drivers for acknowledged Zorro II aperture layouts
-and host-window clients, 4 MB Zorro II PIP allocation, `ZZ9000.CFG` queries,
-and the newest service capability flags.
-
-## History
-
-| Period | SDK direction |
-|---|---|
-| Original MNT SDK | Demonstrated launching code on the ZZ9000 ARM processor |
-| This fork | Provides the SDK v2 service ABI, AmigaOS libraries, tools, examples, and packaging |
-
-The original SDK is available at
-<https://source.mnt.re/amiga/zz9000-sdk>.
+Firmware v2.2.0 is the first release with the service ABI. Acknowledged
+Zorro II aperture layouts and host-window clients, 4 MB Zorro II PIP
+allocation, `ZZ9000.CFG` queries and the newest service capability flags need
+firmware, SDK payloads and drivers from one current release.
 
 ## Third-party code
 
 `tools/lha-unix/` contains the LHa for UNIX decoder subset from
-`jca02266/lha`, version `1.14i-ac20220213`. It retains the original LHa for
+`jca02266/lha`, version `1.14i-ac20220213`. It keeps the original LHa for
 UNIX redistribution terms.
 
 ## License
 
 SDK v2, including the firmware-integrated service ABI, `zz9k.library`,
-AmigaOS tools, public headers, documentation, examples, and packaging work in
+AmigaOS tools, public headers, documentation, examples and packaging work in
 this fork, is copyright (C) 2024-2026 Dimitris Panokostas / BlitterStudio.
 
 The client side is MIT ([LICENSES/MIT.txt](LICENSES/MIT.txt)): the fd files,

@@ -89,7 +89,9 @@ descriptor to the big-endian `ZZ9KServiceInfoPayload` format used by
 ## Validation and registry rules
 
 `zz9k_module_validate_manifest()` rejects a manifest when any of these checks
-fail:
+fail. It returns `ZZ9K_STATUS_UNSUPPORTED` for an `abi_major` mismatch and
+`ZZ9K_STATUS_BAD_REQUEST` for every other failure, including a `NULL`
+manifest:
 
 - `magic`, `manifest_size`, or `service_desc_size` does not match the defined
   constants.
@@ -102,9 +104,10 @@ fail:
   (`48` bytes with the current 64-byte mailbox entry).
 
 The registry also rejects duplicate service IDs and overlapping opcode ranges,
-including conflicts between services in the same manifest. It returns
-`ZZ9K_STATUS_NO_MEMORY` when adding the manifest would exceed its 64-service
-capacity.
+including conflicts between services in the same manifest, with
+`ZZ9K_STATUS_BAD_REQUEST`. It returns `ZZ9K_STATUS_NO_MEMORY` when adding the
+manifest would exceed its 64-service capacity. The lookup functions return
+`NULL` when nothing matches.
 
 Module flags include `ZZ9K_MODULE_FLAG_FIRMWARE_BUILTIN`,
 `ZZ9K_MODULE_FLAG_LOADABLE`, and `ZZ9K_MODULE_FLAG_TRUSTED`. The format stores

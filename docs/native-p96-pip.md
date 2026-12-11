@@ -4,8 +4,7 @@ The ZZ9000 shows Picasso96 PIP windows with a dedicated overlay plane in the
 FPGA. The PL fetches the YUV source straight from DDR, converts it to RGB, and
 composites it into the display while scanning out. The ARM only programs the
 plane and hands over new frames at vblank. When the PL plane can't handle a
-window, the ARM software compositor takes over, as it did before the plane
-existed.
+window, the ARM software compositor draws it instead.
 
 Applications don't need to change. Programs that call `p96PIP_*` directly,
 and programs that go through cgxvideo, use the same driver path.
@@ -33,7 +32,9 @@ The firmware checks this against the current screen mode and picks a path.
 
 For a P96 source, the VDMA reads the packed YUV422 bitmap that P96 owns. It
 rescans that bitmap every frame, so a new picture written by the application
-appears without any work from the ARM.
+appears without any work from the ARM. `ZZ9000.card` sizes that bitmap from
+the friend bitmap's bytes per pixel and reserves a complete final YUV pair for
+odd widths, so the packed-YUV pitch is right at every screen depth.
 
 SDK video sessions with overlay output come from ZZPlay and other
 `zz9k.library` players. A session with shared-buffer output never reaches the
@@ -57,10 +58,10 @@ The native plane is used when all of these are true:
   `ZZ9000OS-legacy-bitstream.elf`).
 - The window is active, has a positive size, and at least part of it is on
   screen. The window may extend past any screen edge; the PL clips it.
-- The window is no more than 1.5 times smaller than the scanned source in
-  either direction. A P96 source is scanned at full size. An SDK frame is
-  scanned at half size when it is over 1280x720, or when its window is too
-  small for the full-size frame but not for the half-size one.
+- The scanned source is at most 1.5 times the window size in each direction.
+  A P96 source is scanned at full size. An SDK frame is scanned at half size
+  when it is over 1280x720, or when its window is too small for the
+  full-size frame but not for the half-size one.
 - The source is no larger than 2560x4095.
 
 Everything else goes to the ARM compositor: in practice, a window less than
@@ -141,14 +142,13 @@ The handoff runs in this order:
    restarts its fetch stepper at the first visible source row. The fetcher
    stops requesting rows once the raster leaves the visible frame.
 
-Committing the generation before restarting the VDMA was tried as the
-answer to the late row. On an A4000 that order showed a few top rows and
-then black on every frame after a shrunk window went fullscreen, and putting
-this order back cured it. The cause is unknown; the bench does not
-reproduce it. Without the held frame start, this order lost every frame in
-simulation of a 720p window on an overlay stream slowed to about a third of
-its rate: the late row took the frame start, and the new generation waited
-a whole stream frame for the next one.
+Keep this order. Committing the generation before restarting the VDMA, as a
+fix for the late row, showed a few top rows and then black on every frame on
+an A4000 after a shrunk window went fullscreen; the cause is unknown and the
+bench does not reproduce it. The order above depends on the held frame start:
+without it, simulation of a 720p window on an overlay stream slowed to about
+a third of its rate lost every frame, because the late row took the frame
+start and the new generation waited one full stream frame for the next one.
 
 The VDMA is connected directly to the line fetcher with no FIFO in between, so
 no data from the old frame can survive the reset.
@@ -215,9 +215,9 @@ and the two runs looked the same.
     one outstanding request
   - reading two rows at once, and holding a row pair back until both rows
     are loaded
-- `test/video/run_overlay_scale_sim.sh` checks every pixel of whole windows
-  against a bit-exact bilinear reference (`overlay_bilinear_ref.vh`), with
-  luma and chroma varying per pixel and per row. It covers downscales,
+- `test/video/run_overlay_scale_sim.sh` checks every pixel of complete
+  windows against a bit-exact bilinear reference (`overlay_bilinear_ref.vh`),
+  with luma and chroma varying per pixel and per row. It covers downscales,
   upscales, 1:1, an odd source width, windows clipped at each edge
   (including rows that fall into vertical blanking), the fullscreen toggle
   with and without a mode change, and an overlay stream that delivers a
@@ -225,12 +225,9 @@ and the two runs looked the same.
   with bilinear filtering; four left late rows.
 - The bilinear `zorro3-aga` build meets timing in Vivado 2018.3: +0.162 ns
   setup and +0.026 ns hold on the 150 MHz pixel clock, and uses 56.5 of 140
-  BRAM tiles and 19 DSPs. The first attempt missed by 1.87 ns: the BRAM
-  read address was computed from the position register in the same cycle
-  and fanned out to 32 RAMB36s. The read addresses, sample geometry and
-  bank selection are now registered, and reads use the BRAM output
-  register. The overlay crosses clock domains only through its three XPM
-  handshakes.
+  BRAM tiles and 19 DSPs. The BRAM read addresses, sample geometry and bank
+  selection are registered, and reads use the BRAM output register. The
+  overlay crosses clock domains only through its three XPM handshakes.
 
 ### Not yet qualified on hardware
 
@@ -240,64 +237,64 @@ and the two runs looked the same.
 - Wider clipping and scale-ratio coverage, which is part of the release
   matrix.
 - Bilinear scaling and the eight-bank fetcher, which have passed simulation
-  only. The nearest-neighbour four-bank build before them showed resized
-  windows down to the 1.5x limit correctly on an A4000 (`zorro3-aga`).
+  only. An earlier nearest-neighbour four-bank build showed resized windows
+  down to the 1.5x limit correctly on an A4000 (`zorro3-aga`).
 
 ## Known limitations
 
 - Colour-key occlusion is opportunistic: other windows on top of the PIP hide
   it only where the colour key matches.
-- SDK frames still need a pack step. Core 1 converts each planar 4:2:0 frame to
-  packed YUV422 before the plane can read it.
+- SDK frames need a pack step. Core 1 converts each planar 4:2:0 frame to
+  packed YUV422 before the plane can read it. A planar 4:2:0 fetch would
+  remove that step: the plane would read Y, Cb and Cr directly, with explicit
+  fences between the display and decode buffers, so the decoder could not
+  reuse a displayed frame until the PL had passed its last visible overlay
+  line. P96 would still own the window geometry and lifetime. The planar
+  fetch is not implemented.
 
-## Next step: planar 4:2:0 fetch
-
-The plane would read Y, Cb and Cr directly, using explicit fences between the
-display and decode buffers. The decoder could not reuse a displayed frame
-until the PL had passed its last visible overlay line. That removes the core 1
-pack step. P96 would still own the window geometry and lifetime.
-
-## Bring-up history
+## Design rules from bring-up
 
 The 1:1 plane needed nine hardware revisions (r3–r9b) before it showed
-correct video. The list gives the main faults in order. Each fix is still in
-the design.
+correct video. These rules came out of them, and the design still follows
+each one:
 
-| Rev | What was seen | Cause and fix |
-|---|---|---|
-| r3 | Corrupt, flickering output below and outside the PIP | Main scanout starved on the shared HP0 port. Fixed by giving main scanout AXI priority, using 64-bit overlay reads, starting the next-row prefetch at the PIP's last pixel, allocating staging buffers with the P96 pitch, and making formatter register writes IRQ-atomic. An off-by-range XPM line-buffer declaration was also fixed; Vivado had already rounded the BRAM, so this didn't change the bitstream. |
-| r5 | PIP solid cyan | The VDMA kept scanning the cleared P96 source. A new `START_ADDR` only takes effect after `VSIZE` is written. |
-| r6 | Two frames superimposed vertically, with flicker | The formatter started line zero at vblank, before the ARM's cache flush and address commit. Replaced with the acknowledged generation handoff and a VDMA reset each frame, and the overlay FIFO was removed. |
-| r7 | Mostly correct, still flickering | A full-width row had only horizontal blanking to load. Fetching and displaying a row became separate steps, so row N+1 is fetched while row N is shown. |
-| r8 | Worse flicker and random black rows | Row numbers, tags and valid flags crossed clock domains bit by bit. Replaced with bundled `xpm_cdc_handshake` transfers. |
-| r9 | Correct, no flicker | First hardware pass. |
-| r9b | PIP failed to open on a 16-bit Workbench | `ZZ_CreateFeature` in the driver always asked for half-width storage, which only gives the required packed-YUV pitch with a 32-bit friend bitmap. It now sizes the allocation from the friend's bytes per pixel and reserves a complete final YUV pair for odd widths. |
+- Main scanout has AXI priority over the overlay on HP0, and the overlay reads
+  64 bits at a time. Without that, main scanout starved on the shared port and
+  the output flickered and broke up around the PIP. Staging buffers use the
+  P96 pitch, and the ARM's formatter register writes are IRQ-atomic.
+- A new VDMA `START_ADDR` takes effect only after `VSIZE` is written.
+  Otherwise the VDMA keeps scanning the old (cleared) P96 source.
+- The formatter waits for the acknowledged generation handoff, the VDMA is
+  reset every frame, and there is no overlay FIFO. Starting line zero at
+  vblank, before the ARM's cache flush and address commit, showed two frames
+  superimposed.
+- Fetching and displaying a row are separate steps, so row N+1 is fetched
+  while row N is shown. A full-width row cannot load in horizontal blanking
+  alone.
+- Row numbers, tags and valid flags cross clock domains as bundled
+  `xpm_cdc_handshake` transfers, not bit by bit.
 
-Nearest-neighbour scaling and clipping in the PL came later, in #64. Before
-that, any resized or clipped window used the ARM compositor. Downscaled
-windows then went back to the compositor: every hardware test of a window
-smaller than its scanned source showed the first rows of the frame and then
-black. On an A4000 this happened with a 1920x1080 window and with a 720x576
+Downscaled windows need a fetcher that runs ahead of the display. A two-bank
+fetcher could only start a row once the previous one was on display, so each
+skipped source row put two rows inside one raster line, and a late row was
+dropped. On an A4000 every downscaled window then showed the first rows of
+the frame and then black, for example a 1920x1080 window and a 720x576
 MPEG-2 frame letterboxed to 720x405, while 1:1 and enlarged windows of the
-same clips were correct. The two-bank fetcher could only start a row once the
-previous one was on display, so each skipped source row put two rows inside
-one raster line. A row that arrived late was dropped, and at 1:1 it left the
-fetcher behind the display for the rest of the frame. Simulation shows late
-and dropped rows only when the stream is slow, as when the desktop scanout
-competes for HP0. It does not reproduce the 720x405 failure at that mode's
-27 MHz pixel clock, so the cause of that case is unconfirmed. The four-bank
-fetcher brought downscaled windows back to the native plane, up to a 1.5x
-reduction.
+same clips were correct. Simulation shows late and dropped rows only when the
+stream is slow, as when the desktop scanout competes for HP0. It does not
+reproduce the 720x405 failure at that mode's 27 MHz pixel clock, so the cause
+of that case is unconfirmed. The current fetcher holds eight rows and runs
+ahead of the display (see [Hardware](#hardware)).
 
 ## Comparison with Z3660
 
 The [Z3660](https://github.com/shanshe/Z3660) design was reviewed at `main`
-`1dddf79` (2026-07-22). It also uses a second VDMA, but has a single line buffer
-and fetches the next row at the visible-line boundary. Its own formatter source
-notes a VDMA switch timing window that causes a flickering line. It has no
-generation acknowledgement or ready tags, so ZZ9000 has nothing to take from
-it here. The fetch/display split described above addresses the same problem
-more thoroughly.
+`1dddf79` (2026-07-22). It also uses a second VDMA, but has a single line
+buffer and fetches the next row at the visible-line boundary. Its own
+formatter source notes a VDMA switch timing window that causes a flickering
+line. It has no generation acknowledgement or ready tags, so ZZ9000 has
+nothing to take from it here; the fetch/display split described above
+handles the same problem.
 
 Its MPEG-1 player does more of the work on the ARM. It buffers up to 1 MiB,
 copies FIFO data through a temporary allocation, converts planar output to
@@ -315,5 +312,5 @@ The NEON motion-compensation and IDCT experiments in Z3660's vendored
 ZZ9000 decodes MPEG-1 and MPEG-2 with libmpeg2. Its NEON kernels in
 `sdk_mpeg2_neon.c` compute the same results as the C code. The card runs a
 one-off comparison against the C code before installing them and keeps using
-C if they differ.
-`test/mpeg2_neon/run.sh` runs the same comparison under qemu-arm.
+C if they differ. `test/mpeg2_neon/run.sh` runs the same comparison under
+qemu-arm.

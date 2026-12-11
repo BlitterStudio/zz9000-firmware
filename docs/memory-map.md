@@ -7,15 +7,14 @@ places the firmware image and its heap.
 
 Ranges below use an exclusive end: `0x00000000`–`0x08000000` is 128 MiB.
 
-## Current layout
+## Layout
 
-Every boundary below is half-open. The Z3 main-board window holds two
-allocators that must never share an address. rtg.library allocates screens
-(and any bitmap the driver's AllocBitMap hook declines) itself inside the
-MemorySize the RTG driver reports, and the firmware cannot see those
-allocations. The driver therefore reports P96 VRAM up to the GFXData scratch
-only, and everything the firmware hands out comes from the host-visible heap
-above it.
+The Z3 main-board window holds two allocators that must never share an
+address. rtg.library allocates screens (and any bitmap the driver's
+AllocBitMap hook declines) itself inside the MemorySize the RTG driver
+reports, and the firmware cannot see those allocations. The driver therefore
+reports P96 VRAM up to the GFXData scratch only, and everything the firmware
+hands out comes from the host-visible heap above it.
 
 | Range | Size | Use |
 |---|---:|---|
@@ -26,7 +25,7 @@ above it.
 | `0x08200000`–`0x08600000` | 4 MiB | Firmware image and static data. App translation tables and process records live in the record arena in the card pool (see below). |
 | `0x08600000`–`0x08700000` | 1 MiB | Coherent dual-core task queue and shared session tables. |
 | `0x08700000`–`0x08800000` | 1 MiB | Full-descending core-1 stack. |
-| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap plus 22 KiB ARM exception-stack reservation. |
+| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap, 128 KiB core-0 system stack, and 6 KiB of ARM exception stacks. |
 | `0x09000000`–`0x0B000000` | 32 MiB | Fixed-slot firmware-module arena (`FIRMWARE_MODULE_ARENA_*` in `memorymap.h`). |
 | `0x0B000000`–`0x2FE00000` | 590 MiB | Permanent prefix of the card pool. The record arena is taken from it at boot, before any app extent. |
 | `0x2FE00000`–`0x3FE00000` | 256 MiB | Fast-RAM landing window when advertised; otherwise contiguous revocable card-pool tail. |
@@ -70,9 +69,8 @@ block counts one entry of the surface allocator's 4096-entry block table
 `SDK_ALLOC_HOST_WINDOW` uses the fixed 64 KiB reservation
 `0x080F0000`–`0x08100000` on Zorro III. It is in the firmware-owned
 host-visible heap and is reserved before P96 or SDK allocations, so it cannot
-overlap P96 VRAM. The former `0x005D0000` range remains the unchanged legacy
-Zorro II fallback; the firmware publishes the active address in allocation
-replies and `DIAG_MEMORY`.
+overlap P96 VRAM. Zorro II uses the legacy `0x005D0000` range. The firmware
+publishes the active address in allocation replies and `DIAG_MEMORY`.
 
 The linker-managed image/static and heap regions cannot grow across the task
 queue, core-1 stack, or first card-pool byte.
@@ -98,8 +96,8 @@ defines the layout inside the window.
 | `0x3FF70000`–`0x3FF76000` | Shared SD boot and USB proxy block buffer. |
 
 The legacy mapped-I/O host window (`ZZ9K_MAPPED_IO_ARM_START`) is the
-`0x3FF70000` USB/SD buffer. It must move with that buffer rather than alias a
-card-local audio range.
+`0x3FF70000` USB/SD buffer. It must move with that buffer and must not alias
+a card-local audio range.
 
 ## Card pool and Fast RAM
 
@@ -110,22 +108,22 @@ is withheld, the revocable tail is opened immediately after the permanent
 prefix, forming one contiguous pool. Before re-advertising Fast RAM, firmware
 revokes that tail and flushes cached ownership.
 
-Fast RAM is advertised only when `fast_ram=on` is valid **and** RTL capability
+Fast RAM is advertised only when `fast_ram=on` is valid and RTL capability
 bit `MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000` is present in `MNTZORRO_REG7`.
-This prevents new firmware from exposing Fast RAM on an old bitstream with a
+This keeps current firmware from exposing Fast RAM on an old bitstream with a
 different DDR landing base.
 
 Firmware 2.9.0 and later require a bitstream with that capability. The
-Fast-RAM guard and the relocated landing window are a single
+Fast RAM guard and the landing window at `0x2FE00000` form one
 hardware/software contract.
 
 ## Cache attributes
 
 DDR starts shareable write-back/write-allocate. The host-visible allocator
 uses the normal mapping except for its mailbox, direct-ring, and other
-non-coherent control pages, which use the existing second-level 4 KiB
-non-cacheable mappings. The RTL-pinned audio belt is non-cacheable; Ethernet
-descriptor/backlog storage uses its required strongly ordered mapping.
+non-coherent control pages, which use second-level 4 KiB non-cacheable
+mappings. The RTL-pinned audio belt is non-cacheable; Ethernet
+descriptor/backlog storage uses the strongly ordered mapping it requires.
 
 Zorro III accesses use the Zynq ACP, which is coherent with the ARM caches
 for shareable write-back memory. That is why ordinary host-visible
@@ -169,8 +167,8 @@ Bounded allocation messages record which blocks the window supplied.
 Ranges of at least 128 bytes inside the open window are published with a
 DSB and one PL310 Cache Sync. Shorter ranges, including the two-byte fence
 clear, use the regular cache path. The module still invalidates the fence
-before reading a value written by RasterIX. Memory outside the window
-keeps its existing cache policy.
+before reading a value written by RasterIX. Memory outside the window keeps
+its normal cache policy.
 
 ## Adding a fixed range
 
@@ -179,7 +177,7 @@ the Amiga protocol requires a stable address. A true fixed range must have
 derived exclusive bounds, overlap assertions in `memorymap.h`, matching RTL
 definitions where applicable, and an entry in this document.
 
-The card-pool has 17 classes including `NONE`. Capped classes are `FIRMWARE`
+The card pool has 17 classes including `NONE`. Capped classes are `FIRMWARE`
 64 MiB, `MEDIA` 128 MiB, `IMAGE` 72 MiB, `MEDIA_INPUT` 64 MiB,
 `SDK_SURFACE` 128 MiB, `CONSOLE` 32 MiB, `MINIGL` 384 MiB, `APP` 96 MiB,
 `MINIGL_MODULE` and `MINIGL_TRANSPORT` 4 MiB each, `MINIGL_CONTEXT`,

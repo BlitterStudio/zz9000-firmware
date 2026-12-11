@@ -10,7 +10,7 @@ provider.
 The provider is application-local. An application must call
 `zz9k_amissl_register()` for its own AmiSSL library context. The separate
 [Path A integration](../integration/amissl/README.md) builds the provider into
-the AmiSSL 5.27 (`amissl_v362.library`) and AmiSSL 6.1
+the AmiSSL 5.27 (`amissl_v362.library`) and AmiSSL 6.2
 (`amissl_v41x.library`) core libraries for applications that cannot be
 changed.
 
@@ -30,7 +30,7 @@ provider loads without hardware algorithms and AmiSSL uses `default`.
 | X25519 `KEYMGMT` and `KEYEXCH` | X25519 key generation and agreement | `ZZ9K_SERVICE_FLAG_CRYPTO_X25519` | Fails after the provider has advertised X25519 if the hardware operation fails. |
 | EC `KEYMGMT` and ECDH `KEYEXCH` | P-256 key generation and ECDH agreement | EC is advertised with `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` or `ZZ9K_SERVICE_FLAG_CRYPTO_P256_KEYGEN`; ECDH itself requires `ZZ9K_SERVICE_FLAG_CRYPTO_P256`. | Uses a default-provider shadow key when P-256 cannot be run on the board. |
 | ECDSA `SIGNATURE` | P-256 SHA-256 verification | `ZZ9K_SERVICE_FLAG_CRYPTO_ECDSA_P256` | Uses the default provider after an offload miss. |
-| RSA `KEYMGMT` and `SIGNATURE` | PKCS#1 v1.5/SHA-256 verification for keys up to 4096 bits | `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` | Uses the default provider for RSA-PSS, signing, unsupported sizes or digests, and offload misses. |
+| RSA `KEYMGMT` and `SIGNATURE` | PKCS#1 v1.5/SHA-256 verification for keys up to 4096 bits, only when `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set | `ZZ9K_SERVICE_FLAG_CRYPTO_RSA_2048` | Verification runs in the default provider unless `ENV:ZZ9K_RSA_VERIFY_OFFLOAD` is set. RSA-PSS, signing, unsupported sizes or digests, and offload misses also use the default provider. |
 | AES-128-GCM and AES-256-GCM | AEAD record encryption and decryption | `ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM` | Uses the default provider for small records or an offload miss. |
 | ChaCha20-Poly1305 | AEAD record encryption and decryption | Available whenever the crypto service is open | Uses the default provider for small records or an offload miss. |
 
@@ -159,6 +159,12 @@ provider still registers, but exposes no hardware algorithms and AmiSSL uses
 `ENV:ZZ9K_OFFLOAD_TIMEOUT_MS` sets the board polling timeout. Its default is
 250 ms. Empty, invalid, or non-positive values use the default.
 
+`ENV:ZZ9K_RSA_VERIFY_OFFLOAD`, when set, sends RSA PKCS#1 v1.5/SHA-256
+verification to the board. Without it the default provider verifies. The
+board saves about 90 ms per verification, but under display contention a
+mailbox wait can stall instead of timing out. The provider reads the variable
+once and keeps the result.
+
 Each operation places its inputs and output in one shared buffer at 16-byte
 aligned offsets, allocated with `ZZ9K_ALLOC_HOST_WINDOW`. The buffer allocated
 at open holds every key exchange and ECDSA P-256 verification and normally
@@ -179,7 +185,10 @@ the card releases it; until then every offload operation of that context
 fails at once, X25519 included, and the others use their fallbacks. A new
 192-byte buffer is allocated by the next operation that needs it.
 
-On Zorro II, current generation-2 2 MiB and 4 MiB layouts expose a 16 KiB host window. Generation-1 layouts exposed 64 KiB; the generation-2 reduction reserves space for the Z2 audio direct-ring grant. See [Zorro II service support](zz9k-zorro2-services.md) for the layout and release-set requirements.
+On Zorro II, the current 2 MiB and 4 MiB layouts have a 16 KiB host window,
+which leaves room for the Zorro II audio direct-ring grant. See
+[Zorro II service support](zz9k-zorro2-services.md) for the layout and
+release-set requirements.
 
 ## Status
 

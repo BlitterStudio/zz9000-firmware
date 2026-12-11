@@ -6,10 +6,10 @@ period to the frame count selected through `REG_ZZ_AUDIO_SCALE`, writes S16BE
 stereo frames back to that period, and reports the result through
 `REG_ZZ_AUDIO_RX_STATUS`.
 
-Playback and recording use the shared Amiga audio interrupt. The playback
+Playback and recording share the Amiga audio interrupt. The playback
 completion status at `REG_ZZ_AUDIO_TX_STATUS` identifies the ring period that
-is safe to refill. Recording remains available if the SDK audio fabric owns
-playback; in that case firmware clears the requested playback bit and retains
+is safe to refill. Recording stays available while the SDK audio fabric owns
+playback; in that case firmware clears the requested playback bit and keeps
 the recording bit.
 
 ## How a capture period is published
@@ -54,8 +54,8 @@ modulo 4096.
 | Write | 0 | Enable playback-period interrupts. |
 | Write | 1 | Enable capture-ready interrupts. |
 
-Writes are masked to bits 0 and 1. Existing playback software that writes
-only zero or one therefore retains the same control values.
+Writes are masked to bits 0 and 1, so playback software that writes only zero
+or one keeps its old meaning.
 
 `REG_ZZ_AUDIO_RX_STATUS` at `0xF6` is read-only.
 
@@ -75,13 +75,13 @@ only zero or one therefore retains the same control values.
 
 Firmware updates transmit status on every MM2S completion, before it raises a
 playback interrupt. A driver samples the sequence when playback starts and
-refills the reported completed period only after the sequence changes. This
-avoids assuming that the continuously running formatter starts at ring offset
-zero.
+refills the reported completed period only after the sequence changes, so it
+does not have to assume that the continuously running formatter starts at
+ring offset zero.
 
-A driver should interpret packed transmit status only when both the read bit 1
-at `0xF4` and bit 15 at `0xF8` are set. The receive protocol is indicated by
-bit 15 at `0xF6`.
+A driver should interpret packed transmit status only when both read bit 1 at
+`0xF4` and bit 15 at `0xF8` are set. Bit 15 at `0xF6` indicates the receive
+protocol.
 
 ## Conversion rules and limits
 
@@ -102,9 +102,9 @@ The converter preserves filter state between periods. A change to the selected
 frame count, recording start, or receive-ring reassignment resets that state.
 Repeated writes of the same frame count do not reset it.
 
-Values of zero or above 960 are clamped to 960 frames. Other values from 1
-through 959 use the 960-frame path, which changes sample byte order without
-resampling.
+Values of zero or above 960 are clamped to 960 frames. Any other value from 1
+through 959 that is not in the table uses the 960-frame path, which changes
+sample byte order without resampling.
 
 ## Receive-ring retargeting
 
@@ -122,10 +122,3 @@ the new ring. The receive sequence is retained across reassignment.
 
 The ring stride is 3840 bytes at every output rate. Only the converted byte
 count changes.
-
-## Compatibility history
-
-| Earlier interface | Current handling |
-| --- | --- |
-| Playback used `REG_ZZ_AUDIO_CONFIG` as a zero-or-one control value. | Those values remain valid write masks. |
-| Playback used a sequential refill cursor. | Drivers can use the capability-gated packed status at `0xF8` to refill the completed period. |

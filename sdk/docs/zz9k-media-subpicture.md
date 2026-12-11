@@ -5,14 +5,14 @@ presents. The player sends the card the subpicture units it reads from the
 disc, a colour table and the highlight rectangle of the current menu button.
 The card decodes each unit once, scales it to the output, and blends it into
 every picture it presents, on the overlay and in the shared-buffer output
-([zz9k-media-output.md](zz9k-media-output.md)). It does this with one command
-whenever something changes and nothing per picture. Sessions that never send a
-subpicture command behave as they did before, and their replies carry none of
-the new flags.
+([zz9k-media-output.md](zz9k-media-output.md)). The player sends one command
+whenever something changes and nothing per picture. A session that never
+sends a subpicture command presents its pictures as it would without the
+layer, and its replies carry none of the subpicture flags.
 
-The request came from luvwagn in issue 348, for Ambiance. The player walks the
-Program Stream itself for the NAV packs and the subpicture packets. This
-version takes subpictures from the host only.
+In issue 348, luvwagn asked for the layer for Ambiance. Such a player walks
+the Program Stream itself for the NAV packs and the subpicture packets. The
+card takes subpictures from the host only.
 
 Timing, audio and the decode loop are the ones of the media session described
 in [zz9k-library.md](zz9k-library.md#streaming-video-sessions).
@@ -356,7 +356,7 @@ restarts.
 
 ## Presenting
 
-PRESENT and REFRESH answer `ZZ9K_STATUS_BUSY` as before while the previous
+PRESENT and REFRESH answer `ZZ9K_STATUS_BUSY` while the previous
 picture is still being written. On the overlay, PRESENT also answers BUSY while
 a REFRESH waits for its compose, and the reverse. `ZZ9K_OP_MEDIA_SESSION_CLOSE`
 and DISCARD answer BUSY for a waiting REFRESH too. The wait on the overlay ends
@@ -453,9 +453,9 @@ needs nothing.
 
 A unit or highlight that started partway through a pass, such as the highlight
 of a button move, is not on the pictures before that point in the next pass. To
-keep it on the whole pass, send it again with an all-ones start on each jump,
-before the held PRESENT: a highlight replaces the active one, and a unit needs
-the replace flag.
+keep it on every picture of the pass, send it again with an all-ones start on
+each jump, before the held PRESENT: a highlight replaces the active one, and a
+unit needs the replace flag.
 
 ## Stills
 

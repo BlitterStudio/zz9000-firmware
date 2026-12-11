@@ -78,12 +78,13 @@ value keeps the existing history.
 ## Stream reduction
 
 `AUDIO_STREAM_BEGIN` and `AUDIO_STREAM_BEGIN_EX` accept `output_hz` and
-`output_channels` and the firmware advertises `SDK_SERVICE_FLAG_AUDIO_STREAM_REDUCE`
-(bit 27). The reduction lives in `audio_reduce.c`, apart from the polyphase
-converter above: it runs on S16 PCM as the stream decoder finishes a frame or
-a pass, before the PCM enters the stream ring. The filter always sees native
-S16 samples: an S16BE stream is swapped after the reduction for MP3 and swapped
-around it for FLAC and Vorbis. MP3 frames are reduced from the session's frame buffer.
+`output_channels`, and the firmware advertises
+`SDK_SERVICE_FLAG_AUDIO_STREAM_REDUCE` (bit 27). The reduction is in
+`audio_reduce.c`, separate from the polyphase converter above: it runs on S16
+PCM as the stream decoder finishes a frame or a pass, before the PCM enters
+the stream ring. The filter always sees native S16 samples: an S16BE stream
+is swapped after the reduction for MP3 and swapped around it for FLAC and
+Vorbis. MP3 frames are reduced from the session's frame buffer.
 FLAC and Vorbis write decoder PCM into the ring and `audio_stream_reduce_ring()`
 shrinks it in place, one chunk at a time, through the session's frame and
 scratch buffers; no pass allocates memory. S32 formats are not reduced and a
@@ -128,7 +129,7 @@ samples of a stream remain in the filter. The decode pass cap of 24 KiB counts
 the decoder PCM before reduction, so reduction does not lengthen a pass; the
 client's low and high water marks count ring bytes.
 
-## Current status
+## Tables and tests
 
 The generated tables are committed source. Regenerate them with:
 

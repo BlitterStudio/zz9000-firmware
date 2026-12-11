@@ -1,21 +1,34 @@
 # RasterIX XSim scenes
 
 `rix_xsim_gen.c` emits RasterIX EF command streams for
-`tb_zz9k_rasterix.sv` and `run_xsim.bat`, renders an analytic reference frame
-per scene with the exact `Rasterizer.v` edge rules, and gates replay through
-`compare_frames.py` full-image comparison via `run_scenes.sh`.  The matrix
-replays every scene inline, through FSC DDR memory fetch, with `SHARED=1` and
-`DMA_BURST=1`; it replays `ef-stress` with four randomized seeds and with a
-parser command split between memory-fetch envelopes.  It then replays every
-scene through the real FIFO command path and fails on any mismatch.
-`run_scenes.sh OUT LATENCY stream` runs only the stream-level matrix;
-`run_scenes.sh OUT LATENCY fifo` (or `run_fifo_path.sh [OUT] [LATENCY]`) runs
-only the FIFO path.
+`tb_zz9k_rasterix.sv` and `run_xsim.bat`, and renders an analytic reference
+frame per scene with the exact `Rasterizer.v` edge rules. `run_scenes.sh`
+builds the generator in a `gcc:13` container, replays the scenes and gates
+each replay on a full-image `compare_frames.py` comparison.
+
+`run_scenes.sh [OUT] [LATENCY] [all|stream|fifo]` (defaults: `out/scenes`,
+2, `all`) runs this matrix and fails on any mismatch:
+
+1. Every scene inline over MMIO, then through FSC DDR memory fetch; each
+   memory-fetch frame must equal its inline frame. `ef-stress` also runs with
+   a parser command split between memory-fetch envelopes.
+2. `ef-lm`, `ef-mask`, `ef-blendbe` and `ef-logicbe` with
+   `COLOR_BYTE_SWAP=1`; each frame must equal its swap-off frame.
+3. `ef-lm-tmu2` with `RASTERIX_TMU_COUNT=2`, inline and through memory fetch.
+4. Every scene with `SHARED=1` and with `DMA_BURST=1`, and `ef-stress` with
+   `SHARED=1` and four randomized seeds.
+5. Every scene through the real FIFO command path with the `mmio`, `pl330`
+   and `memfetch` transports, the `pl330-early` check per scene, and the
+   `irq` check on `ef-s4`.
+
+`stream` runs only steps 1 to 4. `fifo` (or `run_fifo_path.sh [OUT]
+[LATENCY]`) runs only step 5.
 
 `DISABLE_DURING_WORK=1 run_xsim.bat ROOT OUT ef-s1 2 ef` disables CSR
-command intake only after the renderer is active. The run requires STATUS.BUSY
-to remain asserted and STATUS.IDLE to remain clear until the outstanding work
-drains; it is the regression for treating ENABLE as a drain indication.
+command intake only after the renderer is active. The run requires
+STATUS.BUSY to stay asserted and STATUS.IDLE to stay clear until the
+outstanding work drains. It is the regression for treating ENABLE as a drain
+indication.
 
 | Scene | Workload | TMU0 state |
 | --- | --- | --- |
@@ -30,6 +43,7 @@ drains; it is the regression for treating ENABLE as a drain indication.
 | `ef-mask` | Directed partial byte-mask writes: a G-only color mask (RGB565 high byte, strobes `10`) and a B-only mask (low byte, `01`) over the byte-asymmetric red clear; the regression for the WSTRB pair swap of `swap_rgb565_strobes`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-blendbe` | Directed non-symmetric blend destination: flat `0x8410` base pass, then the `ZERO,SRC_COLOR` lightmap multiply against it; the regression for the read unswap (`color_axi_rdata`). | 8x8 white page for the base pass, then the 8x8 lightmap page. |
 | `ef-logicbe` | Directed fragment logic op: flat `0x8410` base pass, then an XOR logic op (feature bit `RIX_FEATURE_LOGIC`, op 10) against it; also depends on the read unswap. | 8x8 white texture; texenv uses primary colour. |
+| `ef-lm-tmu2` | `ef-lm` for a two-TMU build (`RASTERIX_TMU_COUNT=2`): both passes enable TMU0 and TMU1 and send two-TMU triangles | Base pass: the 8x8 white page on TMU0 and TMU1; lightmap pass: the 8x8 lightmap page on both. |
 
 Each scene sets the 640×480 RGB565 color target and Z16 depth target, then
 performs a single full-target color/depth `MEMSET` and renders directly to
@@ -37,6 +51,14 @@ DDR.  No scene emits IF bands, offsets, `READ`, segment `MEMSET`, or `COMMIT`.
 The testbench submits each DSE packet through the FIFO TX stream model; the
 `DMA_BURST` plusarg uses the same committed packet boundaries as a PL330
 producer.
+
+TMU0 MUST remain enabled for every scene that reaches the pixel pipeline.
+`TextureMappingUnit.v` always sends and joins the texture-read handshake
+before final colour selection, while `RasterIXRenderCore.v` enables the
+external `TextureReader` (`textureCacheEnableTmu0`) only when TMU0 and a
+texture source are configured. A MiniGL state mapper therefore must provide a
+valid texture state/page and keep a texture texenv source even for
+flat-primary-colour rendering.
 
 The default DDR model accepts one render read or write transaction at a time.
 It deasserts read-address readiness every fifth cycle, write-address
@@ -61,8 +83,10 @@ prints the presented read beat's owning crossbar port, the queued responses,
 the last 48 accepted read addresses and the per-port and fragment-pipeline
 handshakes, then fails; the same dump accompanies a completion timeout.
 `TRACE_AXI=1` adds a 250000-cycle counter heartbeat and `TRACE_AXI=2` prints
-every accepted read address.  All of these are `run_xsim.bat` environment
-variables.
+every accepted read address. All of these are `run_xsim.bat` environment
+variables. The others are `RASTERIX_TMU_COUNT` (1 or 2, default 1),
+`RASTERIX_STENCIL`, `COLOR_BYTE_SWAP`, `MEMFETCH` (`1` or `split`),
+`POLL_LIMIT` (default 2000000) and `TRACE_PIPE` (default 0).
 
 ## DDR memory-fetch transport
 
@@ -127,7 +151,7 @@ hardware frame-rate measurement.
 ## Coalescing cycle matrix (LATENCY=2, 2026-11-01)
 
 Cycles to completion with the framebuffer coalescer bypassed vs enabled. Each
-OFF/ON pair below was run from the merged tree; every compared frame was
+OFF/ON pair below was run from the same tree; every compared frame was
 bit-exact (maximum channel delta 0 and coverage mismatches 0).
 
 ### Stream-level transports
@@ -173,14 +197,6 @@ was rejected with `ISR.TSE` before any command word streamed.
 | 3 | 3,953,652 | 3,472,748 | 12.2% |
 | 4 | 3,948,588 | 3,474,373 | 12.0% |
 
-TMU0 MUST remain enabled for every scene that reaches the pixel pipeline.
-`TextureMappingUnit.v:275-339` always sends and joins the texture-read
-handshake before final colour selection, while
-`RasterIXRenderCore.v:546-571` only enables the external `TextureReader` when
-TMU0 and a texture source are configured. A MiniGL state mapper therefore must
-provide a valid texture state/page and retain a texture texenv source even for
-flat-primary-colour rendering.
-
 ## Real FIFO command path
 
 The stream-level harness feeds the RasterIX command stream directly.  With
@@ -215,8 +231,8 @@ how the payload reaches `TDFD`:
 | --- | --- |
 | `mmio` | One single-beat INCR store to `0x83c80000` per word, each waiting for its response (strongly ordered CPU stores). |
 | `pl330` | The firmware's PL330 program: header words as CPU stores, then the payload as 16-beat INCR bursts of 4-byte beats (shorter tail), each from `0x83c80000`, posted back to back, then the DMAWMB wait before `TLF`. |
-| `memfetch` | One two-word packet per DDR list: `0xb0000000 | bytes`, address, then `TLF=8`.  The parser payload never crosses GP1. |
-| `pl330-early` | The pre-fix completion race: `TLF` written after the header words, before the DMA payload.  The run passes only if `ISR.TSE` is set and nothing streamed, the failure mode observed on hardware. |
+| `memfetch` | One two-word packet per DDR list: `0xb0000000 \| bytes`, address, then `TLF=8`.  The parser payload never crosses GP1. |
+| `pl330-early` | The completion race: `TLF` written after the header words, before the DMA payload.  The run passes only if `ISR.TSE` is set and nothing streamed, the failure mode observed on hardware. |
 | `irq` | Directed `gpu_cmd_fifo` interrupt check over the mmio transport (`FIFO_IRQ=1`, run as `run_fifo_scene ef-s4 irq`): enables the engine (CSR `0x0008`), then stages a 3520-word DSE packet of `OP_NOP_STREAM` words. The parser consumes each NOP in ~2 cycles, so the TX FIFO occupancy crosses the 1024-word programmable-empty threshold both ways quickly without framebuffer traffic.  Passes only if the interrupt line stays low with `IER=0` while `ISR.TFPE` is set, rises with `IER.TFPE` when the FIFO drains back to the threshold, and clears on the `ISR.TFPE` W1C. |
 
 `run_scenes.sh` (or `run_fifo_path.sh`) builds the design once with
@@ -254,26 +270,22 @@ limit of one LSB still reports a failure for those pixels.
 `flat_shading` draws a triangle strip, a fan and a two-triangle list under
 `GL_FLAT` with a different colour at every vertex. Each triangle has the
 colour of its last vertex, so the replay has no gradient anywhere. At latency
-2 the frame matches `cpu.ppm` bit for bit. The same capture on the firmware
-before the flat-colour change put 33.7% of the pixels beyond one LSB, up to 31,
-63 and 31 steps in R5, G6 and B5, because RasterIX interpolated the vertex
-colours.
+2 the frame matches `cpu.ppm` bit for bit. The scene is the regression for
+flat colour: when RasterIX interpolated the vertex colours, 33.7% of the
+pixels were beyond one LSB, up to 31, 63 and 31 steps in R5, G6 and B5.
 
 `replace_rgb_alpha` blends two quads over a background with `GL_REPLACE`: the
 left quad has an RGB texture and a fragment alpha of 0.5, the right an RGBA
 texture (alpha `0x88`) and a fragment alpha of 0.25. The CPU keeps the
 fragment alpha for the RGB texture and takes the texture's alpha for the RGBA
 one. The replay is within one LSB of `cpu.ppm` everywhere (green is one step
-off over the whole RGBA quad, the usual RGB565 blend rounding), so the
-comparison's mean limit still reports a failure. On the firmware before the
-change 32% of the pixels were beyond one LSB, red by up to 9 steps, because the
-RGB quad drew opaque. `replace_rgb_border` is the RGB texture of `wrap_border`
-with clamp to border on both axes, `GL_REPLACE`, blending and a fragment alpha
-of 0.5. Before the change this draw stayed on the CPU, so there is no earlier
-capture. The replay is within one LSB everywhere, with green one step off on
-75% of the pixels. The `wrap_border` stream differs from the earlier one in
-one word: the alpha source of the RGB quad's environment. Its replayed frame
-is identical to the earlier replay's.
+off in every pixel of the RGBA quad, the usual RGB565 blend rounding), so the
+comparison's mean limit still reports a failure. The scene is the regression
+for an RGB quad that drew opaque, which put 32% of the pixels beyond one LSB,
+red by up to 9 steps. `replace_rgb_border` is the RGB texture of
+`wrap_border` with clamp to border on both axes, `GL_REPLACE`, blending and a
+fragment alpha of 0.5. The replay is within one LSB everywhere, with green
+one step off on 75% of the pixels.
 
 `plain_textured` is one unit-0 texture draw. `textured_lightmap` is the
 two-pass lightmap mapping (unit 0, then `GL_EQUAL` with `DST_COLOR,ZERO`).
@@ -294,7 +306,7 @@ alternating per triangle, the quad and then its secondary colour with
 scene uses `LEQUAL`. The CPU adds the colour once and rounds once. The capture
 asserts three RasterIX draws and no CPU draw. The first pass reaches RGB565
 before the second adds to it, so the frames are not bit-exact.
-On the 2026-12-04 replay after the scene moved to `LEQUAL` (`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
+On the 2026-12-04 replay (`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
 no coverage mismatch. Of the 307,200 pixels, 52,464 (17.1%) differed by one
 step in R5, 63,029 (20.5%) in G6 and 21,201 (6.9%) in B5, with means of
 0.171, 0.205 and 0.069 steps. The one-step errors fall on both sides of the
@@ -325,11 +337,13 @@ frame through the production drain/convert and CPU fallback path into
 the texture capability word (CSR `0x58`) the image reports: `WRAP` for the
 first two, `WRAP|LOD` for the third, `WRAP|LOD|COMBINE|TRILINEAR` for the
 trilinear scenes (and `combine_ext` its own), and 0 for every other scene, so
-the older scenes' streams do not change.  The wrap scenes draw a 4x4 texture of distinct colours with texture
-coordinates from -1.25 to 2.25, one quad nearest and one linear: mirrored
-repeat on both axes, and clamp to border with an RGB (RGB565-stored) and an
-RGBA (RGBA4444-stored, blended) texture; in `wrap_border` only the RGBA quad
-blends. `replace_rgb_border` blends the RGB quads too (see below).
+those scenes' streams match the streams for an image without these
+capabilities. The wrap scenes draw a
+4x4 texture of distinct colours with texture coordinates from -1.25 to 2.25,
+one quad nearest and one linear: mirrored repeat on both axes, and clamp to
+border with an RGB (RGB565-stored) and an RGBA (RGBA4444-stored, blended)
+texture; in `wrap_border` only the RGBA quad blends. `replace_rgb_border`
+blends the RGB quads too (see above).
 Every colour component is a
 multiple of 17, so RGBA4444 holds it exactly.  On the 2026-12-03 replay
 (`LATENCY=2`) every pixel was within 2 LSB of the CPU reference with no
@@ -343,28 +357,25 @@ different colours and draws five axis-aligned quads: a base level without
 mipmapping, a minimum LOD, a maximum LOD, and a negative and a positive
 fractional bias, each scaled so the level is at least 0.2 away from both the
 CPU's and RasterIX's rounding points.  The capture checks the register-19
-word of each quad and the CPU level colours.  On the replay every quad
-sampled its expected level except one full row and one full column in each of
-the two biased quads (446 pixels), which RasterIX drew one level coarser.
-`mip_levels` draws the same five quads without LOD controls: no register 19
-and texture capability 0.  The footprints are 2.1, 4.3, 7.5, 14.9 and 29.9
-level 0 texels per pixel (log2 1.1, 2.1, 2.9, 3.9 and 4.9), so the quads show
-levels 1 to 5.  The replay before the firmware change below had a row and a
-column of level 5 in the level 4 quad (223 pixels) and four single pixels of
-level 4 in the level 5 quad.  The same row, column and pixels appeared on the
-RTL before the LOD patches, so the difference predates the LOD register.  Its
-cause is the texture coordinate range of the triangles.  The quads span 26 and
-52 repeats (30 and 15 for the two biased quads of `lod_levels`), and setup
-subtracted whole tiles but left planes of up to 26 repeats.  The TMU's S3.28
-accumulators wrap at 8, and the ratio its perspective unit computes wraps at
-27.7 repeats when w is equal, so the texture jumped part way across the quad
-and the pixel before the jump read a step of 28 repeats (accumulators) or 55
-(ratio).  `LodCalculator`
-keeps 15 bits of that step and picked a coarser level (a finer one where both
-axes wrapped at once).  The firmware now subtracts the whole repeats of the
-triangle's centre and scales S, T and Q together (`backend_tile_texcoords` in
-`minigl_rix_backend.c`).  The replays of both scenes on 2026-12-04 show every
-pixel at its CPU level.
+word of each quad and the CPU level colours. `mip_levels` draws the same five
+quads without LOD controls: no register 19 and texture capability 0. The
+footprints are 2.1, 4.3, 7.5, 14.9 and 29.9 level 0 texels per pixel (log2
+1.1, 2.1, 2.9, 3.9 and 4.9), so the quads show levels 1 to 5.
+
+Both scenes are the regression for large texture-coordinate ranges. The quads
+span 26 and 52 repeats (30 and 15 for the two biased quads of `lod_levels`).
+When setup subtracted only whole tiles, planes of up to 26 repeats remained.
+The TMU's S3.28 accumulators wrap at 8, and the ratio its perspective unit
+computes wraps at 27.7 repeats when w is equal, so the texture jumped part way
+across the quad and the pixel before the jump read a step of 28 repeats
+(accumulators) or 55 (ratio). `LodCalculator` keeps 15 bits of that step and
+picked a coarser level (a finer one where both axes wrapped at once): one full
+row and one full column in each biased quad of `lod_levels` (446 pixels), and
+in `mip_levels` a row and a column of level 5 in the level 4 quad (223 pixels)
+and four single pixels of level 4 in the level 5 quad. The firmware subtracts
+the integer repeats of the triangle's centre and scales S, T and Q together
+(`backend_tile_texcoords` in `minigl_rix_backend.c`). The replays of both
+scenes on 2026-12-04 show every pixel at its CPU level.
 
 `combine_ext` runs with `WRAP|LOD|COMBINE` and draws five quads with
 `GL_COMBINE` on unit 0 over textures whose texels RGB565 holds exactly:
@@ -402,7 +413,7 @@ draws and that register 19 carries bit 30 in `trilinear` and not in
 `trilinear_base`.  `trilinear_quad_errors.py cpu.ppm frame.ppm` prints the
 error histogram of each quad (largest RGB565 channel difference per pixel).
 
-On the 2026-12-04 replay (`LATENCY=2`, tree with the mip-edge fix) `trilinear`
+On the 2026-12-04 replay (`LATENCY=2`) `trilinear`
 ran to completion and gave these counts of pixels per quad and error (largest
 RGB565 channel difference to the CPU frame), each quad being 16,384 pixels:
 
@@ -415,9 +426,8 @@ RGB565 channel difference to the CPU frame), each quad being 16,384 pixels:
 | 4 nearest | 2.50 | 1: 16,384 |
 | 5 linear, bias | 2.25 | 0: 16,263, 1: 121 |
 
-Every pixel of the six quads is within 2 LSB of the CPU frame.  Before the
-mip-edge fix, quads 2 and 5 each had one full row and one full column (255
-pixels) at a level far off; they are gone.  `trilinear_base` is exact in four
+Every pixel of the six quads is within 2 LSB of the CPU frame.
+`trilinear_base` is exact in four
 quads and one whole level off in the two quads where the CPU's rounding of
 the level falls on the other side (0.5 and 2.5).  The remaining error is the
 weight.  In quads 0 and 3 the frame holds two colours: the weight is the
@@ -442,7 +452,7 @@ It passes `CMDS`, `DDR`, `PPM`, and `SCENE` to the testbench; the output is
 `OUT\SCENE\frame.ppm`. For example:
 
 ```bat
-run_xsim.bat D:\Github\zz9000-rasterix-fit D:\captures cleared 2
+run_xsim.bat D:\Github\zz9000-firmware D:\captures gears 2
 ```
 
 `commands.hex` contains one little-endian 32-bit DSE word per line. It may
@@ -467,8 +477,8 @@ operands from host heap pointers to the harness's `0x07820000` color and
 offsets unchanged. The harness maps those targets to compact backing arrays
 and maps the capture's 24 MiB texture pool from `0x00380000`; the sparse
 preload represents omitted bytes as zero. It writes the PPM from the physical
-color location. Direct single-buffer `CMD`/`TEXTURE` operation remains the
-S1–S4 path.
+color location. The synthetic `ef-*` scenes use the direct single-buffer
+`CMD`/`TEXTURE` operation.
 For a mixed CPU/FPGA frame with RasterIX work after a CPU hand-off, an
 optional `handoff.ddr` is a sparse target snapshot written by the CPU
 fallback. The launcher applies it after captured submission 1 and before
@@ -481,12 +491,10 @@ lossless under this comparison; the nonzero aggregate allowance is reserved
 for a one-pixel raster edge band, not broad state, texture, or byte-order
 errors.
 
-
-
 ## Texture-reader and conversion regressions
 
-The captured MiniGL scenes exercise three RTL boundary cases that the original
-synthetic scenes did not. `TextureReaderContext` emits a four-texel sample
+The captured MiniGL scenes exercise three RTL boundary cases that the
+synthetic `ef-*` scenes do not. `TextureReaderContext` emits a four-texel sample
 even when nearest filtering loaded only texel 00; all lanes are reset so
 unused neighbours cannot become unknown pipeline data. `TexEnv` advances its
 operand registers only on a valid input transfer, preserving data alignment
@@ -501,10 +509,10 @@ three regressions are covered by the real service streams.
 `rix_xsim_gen` also writes ten `tp-*` scenes (textures at pages 70..341 of
 `textures.hex`). Each draws a 608x448 textured area inside a clear margin, with
 TMU0 `REPLACE`, so the frame shows exactly which texel reached the filter. They
-have no analytic reference: `refs/frames.sha256` holds the SHA-256 of every
-frame of the RTL before the texture reader lane forwarding (also for the
-older scenes), and `run_tp_scenes.py --expect refs/frames.sha256` requires
-byte-identical frames.
+have no analytic reference. `refs/frames.sha256` holds the SHA-256 of the
+frame of every `tp-*` scene and every `ef-*` scene except `ef-lm-tmu2`, as
+rendered by the RTL before the texture reader lane forwarding;
+`run_tp_scenes.py --expect refs/frames.sha256` requires byte-identical frames.
 
 | Scene | Workload |
 | --- | --- |
@@ -522,8 +530,11 @@ byte-identical frames.
 The testbench prints `TEXPERF scene frags first last span stall fills texels`:
 fragments accepted by the TMU0 reader, first accepted and last returned cycle,
 cycles a fragment waited for the reader, line fills on the TMU0 AXI port.
-`run_tp_scenes.py --root ROOT --scenes SCENES --out OUT` compiles once
-and runs scenes in parallel;
+`run_tp_scenes.py --root ROOT --scenes SCENES --out OUT [scene ...]` compiles
+once, runs the scenes in parallel and writes `OUT/summary-TAG.json` (`--tag`,
+default `base`). It also takes `--latency`, `--jobs`, `--tmu`, `--stencil`
+(the stencil build), `--no-compile` and `--env VAR=value` for the
+`run_xsim.bat` variables.
 `compare_tp_frames.py before.json after.json` prints frame identity and cost.
 
 To check RGB565 byte order on the RasterIX colour AXI port, run the same
@@ -534,20 +545,21 @@ Run `python check_byteswap.py OUT/summary-off.json OUT/summary-on.json`.
 It checks the logical frame, the stored byte order and the depth buffer
 for every scene.
 
-`tb_texture_reader.sv` (`run_tr_unit.py --root ROOT --out OUT [--cache N] [--perf]`)
-tests `TextureReader` alone against a scoreboard: traversal patterns, random
-gaps, back pressure, AXI latency, page-table rewrites with new page
-permutations, cache sizes from 256 bytes to 8 KiB. `--perf` prints cycles per
-fragment for ideal memory.
+`tb_texture_reader.sv` (`run_tr_unit.py --root ROOT --out OUT [--cache N]
+[--perf] [--seed N] [--sequences N] [--fragments N]`) tests `TextureReader`
+alone against a scoreboard: traversal patterns, random gaps, back pressure,
+AXI latency, page-table rewrites with new page permutations, cache sizes from
+256 bytes to 8 KiB. `--perf` prints cycles per fragment for ideal memory.
 
 ## Stencil proof
 
-`run_stencil_mask.py --root ROOT --out OUT [--cc GCC]` is the directed proof of
-the optional four-bit stencil (`rtl/rasterix/PATCHES.md`, patch 0012). It builds
-`stencil_mask_scene.c` against the firmware `rix_cmd.c` and `rix_setup.c`,
-writes one inline command stream (266 words, no host wait between commands) and
-elaborates `tb_zz9k_rasterix.sv` twice, with and without `RIX_XSIM_ENABLE_STENCIL`
-(wrapper parameter `ENABLE_STENCIL=1`).
+`run_stencil_mask.py --root ROOT --out OUT [--cc GCC] [--only off|on]` is the
+directed proof of the optional four-bit stencil (`rtl/rasterix/PATCHES.md`,
+patch 0012). It builds `stencil_mask_scene.c` against the firmware
+`rix_cmd.c` and `rix_setup.c`, writes one inline command stream (266 words,
+no host wait between commands) and elaborates `tb_zz9k_rasterix.sv` twice,
+with and without `RIX_XSIM_ENABLE_STENCIL` (wrapper parameter
+`ENABLE_STENCIL=1`). `--only` runs one of the two builds.
 
 - Default build, scene `ef-stencil-csr`: CSR `0x54` reads 0 and ignores a write.
 - Stencil build, scene `ef-stencil-mask`: CSR `0x54` reads `0x53544e31` and
@@ -560,15 +572,21 @@ elaborates `tb_zz9k_rasterix.sv` twice, with and without `RIX_XSIM_ENABLE_STENCI
   guard bytes on both sides of both stencil buffers, and that every stencil
   AXI burst is 64-bit INCR and inside its buffer.
 
-The stencil build runs four memory models: ideal (`LATENCY=0`); randomized
-reordered shared reads (`LATENCY=2 RAND_SEED=137 RAND_LATENCY=16`); and a write
-channel that accepts writes in only 16 of every 112 cycles
-(`WRITE_STALL_CYCLES=96`), so a command that reads before the previous
-command's writes have landed returns stale data; and the same with 600 stalled
-cycles (`WRITE_STALL_CYCLES=600`), long enough that the stencil read of a
-triangle can overtake the write of the triangle before it. The scene ends with
-six back-to-back INCR triangles over the same two pixels, expected stencil +6. Plusargs `CMD`, `SCENE`, `SHARED`, `LATENCY` and the others are those of
-`run_xsim.bat`.
+The stencil build runs four memory models:
+
+1. ideal (`LATENCY=0`);
+2. randomized, reordered shared reads (`LATENCY=2 RAND_SEED=137
+   RAND_LATENCY=16`);
+3. a write channel that accepts writes in only 16 of every 112 cycles
+   (`WRITE_STALL_CYCLES=96`), so a command that reads before the previous
+   command's writes have landed returns stale data;
+4. the same with 600 stalled cycles (`WRITE_STALL_CYCLES=600`), long enough
+   that the stencil read of a triangle can overtake the write of the triangle
+   before it.
+
+The scene ends with six back-to-back INCR triangles over the same two pixels,
+expected stencil +6. Plusargs `CMD`, `SCENE`, `SHARED`, `LATENCY` and the
+others are those of `run_xsim.bat`.
 
 The existing regressions also run against the stencil build: pass `--stencil`
 to `run_tp_scenes.py` (or set `RASTERIX_STENCIL=1` for `run_xsim.bat`) and use
