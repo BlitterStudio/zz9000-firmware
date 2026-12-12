@@ -1618,13 +1618,32 @@ static inline uint32_t modulate(uint32_t left, uint32_t right)
 #endif
 }
 
-static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, uint32_t env_color, int internal_rgb)
+/* REPLACE takes the fragment alpha for textures whose stored alpha is the
+ * class's 1, not data: RGB and LUMINANCE. */
+static inline int replace_keeps_alpha(const TextureLevel *level)
+{
+    return level->internal_rgb || level->klass == ZZ9K_MGL_TEXCLASS_LUMINANCE;
+}
+
+/* The classic environments by the class of the base level (GL 1.x table
+ * 3.22).  An ALPHA texel is stored (1, 1, 1, A), so MODULATE already keeps the
+ * fragment colour; REPLACE, BLEND and ADD take it explicitly.  DECAL is
+ * undefined for ALPHA and keeps the stored texel.  REPLACE keeps the fragment
+ * alpha for RGB and LUMINANCE textures, whose stored alpha is 1. */
+static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, uint32_t env_color,
+                            const TextureLevel *level)
 {
     uint8_t alpha = channel(incoming, 0U);
     uint8_t texel_alpha = channel(texel, 0U);
+    if (level->klass == ZZ9K_MGL_TEXCLASS_ALPHA) {
+        if (mode == GL_REPLACE)
+            return (incoming & 0xffffff00U) | texel_alpha;
+        if (mode == GL_TEXTURE_ENV_BLEND || mode == GL_ADD)
+            return (incoming & 0xffffff00U) | mul8(alpha, texel_alpha);
+    }
     switch (mode) {
     case GL_MODULATE: return modulate(incoming, texel);
-    case GL_REPLACE: return internal_rgb ? (texel & 0xffffff00U) | channel(incoming, 0U) : texel;
+    case GL_REPLACE: return replace_keeps_alpha(level) ? (texel & 0xffffff00U) | alpha : texel;
     case GL_DECAL:
         return rgba((uint8_t)(mul8(channel(texel, 24U), texel_alpha) + mul8(channel(incoming, 24U), (uint8_t)(255U - texel_alpha))),
                     (uint8_t)(mul8(channel(texel, 16U), texel_alpha) + mul8(channel(incoming, 16U), (uint8_t)(255U - texel_alpha))),
@@ -1647,12 +1666,12 @@ static uint32_t apply_textures(float u0, float v0, float u1, float v1, uint32_t 
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
         texture_info = g_bound_texture_info[0];
         if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[0], color, sample(texture_info, u0, v0, gradients ? &gradients[0] : NULL), g_state.tex_env_color[0], texture_info->levels[0].internal_rgb);
+            color = texture_env(g_state.tex_env_mode[0], color, sample(texture_info, u0, v0, gradients ? &gradients[0] : NULL), g_state.tex_env_color[0], &texture_info->levels[0]);
     }
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
         texture_info = g_bound_texture_info[1];
         if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[1], color, sample(texture_info, u1, v1, gradients ? &gradients[1] : NULL), g_state.tex_env_color[1], texture_info->levels[0].internal_rgb);
+            color = texture_env(g_state.tex_env_mode[1], color, sample(texture_info, u1, v1, gradients ? &gradients[1] : NULL), g_state.tex_env_color[1], &texture_info->levels[0]);
     }
     return color;
 }
@@ -3674,8 +3693,9 @@ static inline uint8_t ext_byte(float v)
 }
 
 /* The v9 environments on the stored texel, as the two unit path computes
- * them: an ALPHA texture is (1, 1, 1, A) here and an RGB texture keeps the
- * incoming alpha under REPLACE. */
+ * them (texture_env): an ALPHA texture is stored (1, 1, 1, A) and keeps the
+ * incoming colour in REPLACE, BLEND and ADD; RGB and LUMINANCE textures keep
+ * the incoming alpha under REPLACE. */
 static void ext_classic(uint32_t mode, unsigned klass, const float prev[4], const float cs[4],
                         const float cc[4], float out[4])
 {
@@ -3683,11 +3703,16 @@ static void ext_classic(uint32_t mode, unsigned klass, const float prev[4], cons
 
     for (k = 0U; k < 4U; ++k)
         out[k] = prev[k];
+    if (klass == ZZ9K_MGL_TEXCLASS_ALPHA &&
+        (mode == GL_REPLACE || mode == GL_TEXTURE_ENV_BLEND || mode == GL_ADD)) {
+        out[3] = clamp01(mode == GL_REPLACE ? cs[3] : prev[3] * cs[3]);
+        return;
+    }
     switch (mode) {
     case GL_REPLACE:
         for (k = 0U; k < 4U; ++k)
             out[k] = cs[k];
-        if (klass == ZZ9K_MGL_TEXCLASS_RGB)
+        if (klass == ZZ9K_MGL_TEXCLASS_RGB || klass == ZZ9K_MGL_TEXCLASS_LUMINANCE)
             out[3] = prev[3];
         break;
     case GL_MODULATE:
@@ -4501,7 +4526,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     unsigned shift_y0 = 0U, shift_y1 = 0U;
     int depth_func_is_less = (g_state.depth_func == GL_LESS);
     int blend_is_mult = 0;
-    int t0_internal_rgb = 0;
+    int t0_keep_alpha = 0;
     int is_fast_hud = 0;
     uint8_t alpha_ref_byte = (uint8_t)(g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref);
     int base_depth_ok = (g_depth_bits == 24U) &&
@@ -4518,14 +4543,14 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND) &&
         (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
         g_state.tex_env_mode[0] == GL_REPLACE &&
-        t0 && t0->levels[0].size &&
+        t0 && t0->levels[0].size && t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_ALPHA &&
         !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
         t0->wrap_s == GL_REPEAT && t0->wrap_t == GL_REPEAT &&
         (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
         (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U)
     {
         is_fast_world = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
+        t0_keep_alpha = replace_keeps_alpha(&t0->levels[0]);
         texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
         fw0 = (float)t0->levels[0].width;
         fh0 = (float)t0->levels[0].height;
@@ -4541,7 +4566,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
             (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1) &&
         g_state.tex_env_mode[0] == GL_REPLACE &&
         g_state.tex_env_mode[1] == GL_MODULATE &&
-        t0 && t0->levels[0].size &&
+        t0 && t0->levels[0].size && t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_ALPHA &&
         !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
         t0->wrap_s == GL_REPEAT && t0->wrap_t == GL_REPEAT &&
         (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
@@ -4553,7 +4578,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         (t1->levels[0].height & (t1->levels[0].height - 1U)) == 0U)
     {
         is_fast_lm_mt = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
+        t0_keep_alpha = replace_keeps_alpha(&t0->levels[0]);
         texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
         fw0 = (float)t0->levels[0].width;
         fh0 = (float)t0->levels[0].height;
@@ -4575,13 +4600,15 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         (g_state.blend_equation == ZZ9K_MGL_WIRE_FUNC_ADD || g_state.blend_equation == GL_FUNC_ADD) &&
         (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
         (g_state.tex_env_mode[0] == GL_REPLACE || g_state.tex_env_mode[0] == GL_MODULATE) &&
-        t0 && t0->levels[0].size &&
+        t0 && t0->levels[0].size && t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_ALPHA &&
         !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
         t0->wrap_s == GL_CLAMP && t0->wrap_t == GL_CLAMP &&
         (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
         (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U &&
         ((g_state.blend_src == GL_ZERO && g_state.blend_dst == GL_SRC_COLOR) ||
-         (g_state.blend_src == GL_SRC_ALPHA && g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA)))
+         (g_state.blend_src == GL_SRC_ALPHA && g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA &&
+          (g_state.tex_env_mode[0] != GL_REPLACE ||
+           t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_LUMINANCE))))
     {
         is_fast_lm_blend = 1;
         blend_is_mult = (g_state.blend_src == GL_ZERO && g_state.blend_dst == GL_SRC_COLOR);
@@ -4605,7 +4632,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U)
     {
         is_fast_alias = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
+        t0_keep_alpha = t0->levels[0].internal_rgb;
         texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
         fw0 = (float)t0->levels[0].width;
         fh0 = (float)t0->levels[0].height;
@@ -4620,7 +4647,8 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         (g_state.alpha_func == GL_GREATER) &&
         (g_state.tex_env_mode[0] == GL_REPLACE) &&
         ((g_state.color_mask & 0xfU) == 0xfU) &&
-        t0 && t0->levels[0].size &&
+        t0 && t0->levels[0].size && t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_ALPHA &&
+        t0->levels[0].klass != ZZ9K_MGL_TEXCLASS_LUMINANCE &&
         t0->min_filter == GL_NEAREST && t0->mag_filter == GL_NEAREST &&
         (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
         (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U &&
@@ -4692,7 +4720,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                     dp[1] = (uint8_t)(depth_val >> 8);
                     dp[2] = (uint8_t)depth_val;
                     uint32_t texel = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) texel = (texel & 0xffffff00U) | (a.color & 0xffU);
+                    if (t0_keep_alpha) texel = (texel & 0xffffff00U) | (a.color & 0xffU);
                     color_row[x] = texel;
                 } else if (is_fast_lm_mt) {
                     float q1 = wa * a.q1 * a.inv_w + wb * b.q1 * b.inv_w + wc * c.q1 * c.inv_w;
@@ -4706,7 +4734,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                     dp[2] = (uint8_t)depth_val;
 
                     uint32_t t0_col = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) t0_col = (t0_col & 0xffffff00U) | (a.color & 0xffU);
+                    if (t0_keep_alpha) t0_col = (t0_col & 0xffffff00U) | (a.color & 0xffU);
                     uint32_t t1_col = sample_pot_linear_clamp(texels1, u1, v1, fw1, fh1, max_x1, max_y1, shift_y1);
                     color_row[x] = modulate(t0_col, t1_col);
                 } else if (is_fast_lm_blend) {
@@ -4735,7 +4763,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                     uint32_t prim_col = (g_state.shade_model == GL_FLAT) ? a.flat_color :
                                         interp_color(&a, &b, &c, wa, wb, wc, denominator);
                     uint32_t t0_col = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) t0_col = (t0_col & 0xffffff00U) | (prim_col & 0xffU);
+                    if (t0_keep_alpha) t0_col = (t0_col & 0xffffff00U) | (prim_col & 0xffU);
                     color_row[x] = modulate(prim_col, t0_col);
                 }
             }
@@ -6374,6 +6402,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
     image->height = height;
     image->format = format & ZZ9K_MGL_TEX_INTERNAL_RGB;
     image->internal_rgb = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U;
+    image->klass = image->internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA;
     texture_complete(texture_info);
     if (image->internal_rgb)
         for (index = 0U; index < (uint32_t)texels; ++index)

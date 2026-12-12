@@ -4471,9 +4471,9 @@ static void test_texture_wrap_capability_and_border_exactness(void)
           WRAP_BORDER, GL_MODULATE, blend, 0, 1,
           size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T },
         /* RGB565 storage reads (0,0,0,1): fine until alpha is observed.
-         * GL_REPLACE of an RGB texture is the exception: the CPU keeps the
-         * fragment alpha and the environment takes it from the primary
-         * colour, so the border texel's alpha shows nowhere. */
+         * GL_REPLACE of an RGB or LUMINANCE texture is the exception: the CPU
+         * keeps the fragment alpha and the environment takes it from the
+         * primary colour, so the border texel's alpha shows nowhere. */
         { "rgb replace blend", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_REPLACE,
           blend, 0, 1, size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
         { "rgb replace alpha test", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
@@ -4489,7 +4489,8 @@ static void test_texture_wrap_capability_and_border_exactness(void)
           GL_MODULATE, ZZ9K_MGL_STATE_ALPHA_TEST, 0, 0, 0U },
         { "rgb decal", wrap, rgb, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER, GL_DECAL, 0U, 0, 0, 0U },
         { "luminance replace blend", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
-          GL_REPLACE, blend, 0, 0, 0U },
+          GL_REPLACE, blend, 0, 1,
+          size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
         { "luminance modulate", wrap, luminance, opaque, 4, 4, WRAP_BORDER, WRAP_BORDER,
           GL_MODULATE, 0U, 0, 1,
           size | clamp_both | WRAP_BORDER_S | WRAP_BORDER_T | WRAP_FORMAT_565 },
