@@ -7477,6 +7477,161 @@ static void test_fail_stop_preserves_cpu_stencil(void)
     printf("PASS: test_fail_stop_preserves_cpu_stencil\n");
 }
 
+/* glFrustum with a unit window, near n and far f. */
+static void game_projection(mw_ctx *c, float n, float f)
+{
+    uint8_t payload[8 + 64];
+    float m[16] = { 0.0f };
+    unsigned v;
+
+    m[0] = m[5] = 1.0f;
+    m[10] = -(f + n) / (f - n);
+    m[11] = -1.0f;
+    m[14] = -2.0f * f * n / (f - n);
+    mw_put_be32(payload, MW_PROJECTION);
+    mw_put_be32(payload + 4, 16U);
+    for (v = 0U; v < 16U; ++v)
+        mw_put_bef(payload + 8U + v * 4U, m[v]);
+    assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+}
+
+/* The state of a cel-shaded model: a 16x4 opaque RGBA ramp with GL_NEAREST
+ * (or the given) filters and GL_CLAMP on both axes, GL_MODULATE, the depth
+ * test, a perspective projection and GL_LINEAR fog from 0.3 f to f. */
+static mw_ctx *game_open(float n, float f, uint32_t min_filter, uint32_t mag_filter)
+{
+    uint8_t ramp[16 * 4 * 4];
+    uint8_t fog[20];
+    mw_ctx *c = wrap_open(0U);
+    unsigned i;
+
+    for (i = 0U; i < 16U * 4U; ++i) {
+        ramp[i * 4U] = ramp[i * 4U + 1U] = ramp[i * 4U + 2U] = (uint8_t)((i % 16U) * 17U);
+        ramp[i * 4U + 3U] = 255U;
+    }
+    game_projection(c, n, f);
+    wrap_state(c, MW_DEPTH_TEST, 1U);
+    wire_image(c, 1, 0, 0x1908U, 16, 4, 0x1908U, ramp, sizeof(ramp));
+    wire_param(c, 1, 0x2801, min_filter);
+    wire_param(c, 1, 0x2800, mag_filter);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP);
+    wire_param(c, 1, MW_GL_TEXTURE_WRAP_T, MW_GL_CLAMP);
+    wrap_stage(c, 0, 1, 1, MW_GL_MODULATE);
+    wrap_state(c, MW_FOG_MODE, 0x2601U);
+    mw_put_be32(fog, MW_FOG_PARAMS);
+    mw_put_be32(fog + 4, 3U);
+    mw_put_bef(fog + 8, 1.0f);
+    mw_put_bef(fog + 12, 0.3f * f);
+    mw_put_bef(fog + 16, f);
+    assert(submit_single_command(c, MW_STATE, fog, sizeof(fog)) == MW_STATUS_OK);
+    wrap_state(c, MW_FOG, 1U);
+    return c;
+}
+
+/* One triangle at eye depth z with a colour per vertex, S/T from 0 to 1. */
+static struct wrap_result game_run(mw_ctx *c, float z)
+{
+    static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+    static const float st[3][2] = { { 0.5f, 1.0f }, { 0.0f, 0.0f }, { 1.0f, 0.0f } };
+    static uint8_t packet[24 + 8 + 3 * 76];
+    struct wrap_result result;
+    uint8_t *q = packet + 32;
+    unsigned i;
+
+    memset(packet, 0, sizeof(packet));
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, sizeof(packet));
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 3U * 76U);
+    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, xy[i][0] * -z);
+        mw_put_bef(q + 4, xy[i][1] * -z);
+        mw_put_bef(q + 8, z);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, i == 0U ? 1.0f : 0.25f);
+        mw_put_bef(q + 20, i == 1U ? 1.0f : 0.25f);
+        mw_put_bef(q + 24, i == 2U ? 1.0f : 0.25f);
+        mw_put_bef(q + 28, 1.0f);
+        mw_put_bef(q + 32, st[i][0]);
+        mw_put_bef(q + 36, st[i][1]);
+        mw_put_bef(q + 44, 1.0f);
+    }
+    minigl_raster_reset_frame_counters();
+    s_texture_word_count = 0U;
+    s_lod_word_count = 0U;
+    s_env_word_count = 0U;
+    s_ext_word_count = 0U;
+    s_fog_lut_count = 0U;
+    s_capture_texture_words = 1;
+    assert(mw_host_submit(c, packet, sizeof(packet)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+    s_capture_texture_words = 0;
+    memset(&result, 0, sizeof(result));
+    result.hardware = minigl_raster_draws_hardware();
+    result.software = minigl_raster_draws_software();
+    result.reason = minigl_raster_first_fallback_reason();
+    result.words = s_texture_word_count;
+    result.word[0] = s_texture_words[0];
+    assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    return result;
+}
+
+/* A cel-shaded model of a game: GL_NEAREST for both filters samples on
+ * RasterIX with the nearest texel (no filter bits) and the clamp bits, and its
+ * linear fog from 0.3 f to f fogs on RasterIX up to f = n * 2^15, which a
+ * linear fog that starts at 2 n or later reaches (before, n * 2^13: this
+ * draw, f = 10000 n, stayed on the CPU for fog).  A far plane at 50000 n stays
+ * on the CPU for fog.  GLBench's GL_NEAREST filter test magnifies with
+ * GL_LINEAR: the TMU's one filter bit cannot tell minification from
+ * magnification, so that draw stays on the CPU for the texture filter. */
+static void test_rasterix_game_nearest_fog(void)
+{
+    const uint32_t word = 4U | (2U << 4) | WRAP_CLAMP_S | WRAP_CLAMP_T |
+                          ((uint32_t)RIX_TEXTURE_RGB565 << 12);
+    struct wrap_result r;
+    mw_ctx *c;
+
+    c = game_open(0.1f, 1000.0f, 0x2600U, 0x2600U);
+    r = game_run(c, -500.0f);
+    wrap_expect_hardware(&r, "game model, far 10000 n");
+    assert(r.word[0] == word);
+    assert(s_fog_lut_count == 1U);
+    /* Locked arrays arrive as packed indexed draws: the same routing. */
+    {
+        uint8_t payload[8 + 64];
+        unsigned v;
+
+        mw_put_be32(payload, MW_MODELVIEW);
+        mw_put_be32(payload + 4, 16U);
+        for (v = 0U; v < 16U; ++v)
+            mw_put_bef(payload + 8U + v * 4U,
+                       (v % 5U) == 0U ? 1.0f : v == 14U ? -5.0f : 0.0f);
+        assert(submit_single_command(c, MW_STATE, payload, sizeof(payload)) == MW_STATUS_OK);
+        minigl_raster_reset_frame_counters();
+        assert(indexed_scene(c, 1, 0, 0) == MW_STATUS_OK);
+        (void)minigl_raster_finish();
+        assert(minigl_raster_draws_hardware() == 1U && minigl_raster_draws_software() == 0U);
+        assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
+    }
+    wrap_close(c);
+
+    c = game_open(0.1f, 5000.0f, 0x2600U, 0x2600U);
+    r = game_run(c, -2500.0f);
+    assert(r.hardware == 0U && r.software == 1U && r.reason == ZZ9K_MGL_FALLBACK_FOG);
+    wrap_close(c);
+
+    c = game_open(1.0f, 100.0f, 0x2600U, 0x2601U);
+    r = game_run(c, -50.0f);
+    assert(r.hardware == 0U && r.software == 1U &&
+           r.reason == ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    wrap_close(c);
+    printf("PASS: test_rasterix_game_nearest_fog\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -7558,6 +7713,7 @@ int main(void)
     test_rasterix_cube_review_findings();
     test_texel_la88();
     test_rasterix_gl13_conformance_replay();
+    test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

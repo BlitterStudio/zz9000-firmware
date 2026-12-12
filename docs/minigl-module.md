@@ -315,11 +315,17 @@ across each triangle. The backend fills that value with the reciprocal clip
 w, which is linear in screen space. When the fourth row of the projection is
 (0, 0, -s, 0), as `glFrustum` and `gluPerspective` give with any window
 offset, the clip w is `s` times the eye distance `d` that GL fog depends on.
-Each vertex's reciprocal w is multiplied by `s * n / 4`, with `n` the near
-distance of the projection, so the unit sees `4 * d / n`, and the point at
-`W = 2^i` holds the CPU rasterizer's fog factor of the distance
-`n * 2^(i - 2)`, clamped to [0, 1]. Nothing else uses that value, and a draw
-without fog keeps the plain reciprocal w.
+Each vertex's reciprocal w is multiplied by `s * b`, with `b` the fog base
+distance of the draw, so the unit sees `d / b`, and the point at `W = 2^i`
+holds the CPU rasterizer's fog factor of the distance `b * 2^i`, clamped to
+[0, 1]. Nothing else uses that value, and a draw without fog keeps the plain
+reciprocal w.
+
+The base depends on the near distance `n` of the projection and on the fog.
+It is `n / 4` for `GL_EXP` and `GL_EXP2`. A `GL_LINEAR` fog whose start is
+below its end takes half its start, but no more than `n` and no less than
+`n / 4`, so a linear fog that starts at `2 * n` or later has `b = n`. The
+backend writes the table again when the base changes.
 
 The table is an approximation of the fog function:
 
@@ -327,22 +333,45 @@ The table is an approximation of the fog function:
   in the distance. `GL_EXP` and `GL_EXP2` are smooth enough for that to be
   close. `GL_LINEAR` is exact at the points and between two of them can
   differ by up to 17% of its change over that octave.
-- A value of 0.5 or more, which is `W` of 2 or less, reads as no fog. A
-  visible fragment is at least `n` away and gets 0.25 or less, so geometry on
-  the near plane is fogged like the rest.
+- A value of 0.5 or more, which is `W` of 2 or less, reads as no fog. That
+  is every distance up to `2 * b`. For `b = n / 4` a visible fragment, at
+  least `n` away, gets 0.25 or less and is fogged like the rest. A linear
+  fog with a larger base is 1 up to its start, which is at least `2 * b`
+  away, so it loses nothing either. The value is at most 1 on the near plane,
+  which the plane holds with the same headroom as the depth plane.
 - The unit receives the value with 15 fractional bits, so the distance it
-  resolves is accurate to about `d / (n * 2^13)` of itself, and from
-  `n * 2^13` on the value reads zero, which fogs fully.
+  resolves is accurate to about `d / (b * 2^15)` of itself, and from
+  `b * 2^15` on the value reads zero, which fogs fully. A larger base
+  therefore reaches further and steps more finely.
+
+The value reaches the table with 15 fractional bits because the ZZ9000
+build of the core interpolates with `RASTERIZER_FIXPOINT_PRECISION` 18
+(`rtl/zz9k_rix/zz9k_rasterix.v`), and the fog path keeps one bit less than
+that (`FOG_PRECISION` in `AttributePerspectiveCorrectionX.v`). A fog band
+that is short against `b * 2^15` therefore gets few steps. A linear fog from
+`0.3 * f` to a far plane `f` gets about `76000 * n / f` of them: some 760 at
+`f = 100 * n` and some 8 at `f = 10000 * n`. In a model of the unit the
+second case differs from the CPU's factor by up to 0.24, against 0.14 for the
+first, where the octave interpolation dominates. More fractional bits on
+this path need the RTL change; the firmware cannot add them.
 
 The draw stays on the CPU, with the fog reason, for an orthographic
 projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
 third row has x or y terms, for a modelview that changes w, for a fog mode GL
 does not have, for a second pass (unit 1 or a secondary colour would fog its
 terms separately), and when the fog factor is above 1/64 anywhere from
-`n * 2^13` to the far plane (to infinity without one). The factor is
+`b * 2^15` to the far plane (to infinity without one). The factor is
 monotone in the distance in every mode but does not always fall, as with
 linear fog whose start is above its end, so the two ends of that range are
 checked. Clears are not fogged and do not depend on any of this.
+
+Under an orthographic projection the clip w is 1, so the plane carries no
+distance. The eye distance is linear in screen space there, and the unit
+would reproduce a linear fog if the plane held a linear function of it, but
+the same w also drives the perspective division of the texture coordinates
+(`rix_setup.c`), and the CPU fogs `|eye z|`, which bends where eye z is 0.
+That needs a fog value per vertex next to w in the triangle setup, so such a
+draw stays on the CPU.
 
 With the affine modelview the backend requires, an object w other than 1
 breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
@@ -679,6 +708,23 @@ and for magnification, so a combination whose magnification filter differs
 from its level filter stays on the CPU, and that includes the GL default of
 `GL_NEAREST_MIPMAP_LINEAR` with `GL_LINEAR`. Without the bit every
 `*_MIPMAP_LINEAR` filter stays on the CPU.
+
+The same holds without mipmaps: `GL_NEAREST` for both filters draws on
+RasterIX, and `GL_NEAREST` minification with `GL_LINEAR` magnification stays
+on the CPU with the `texture filter` reason. GLBench's
+`tex.filter.nearest.*`, `tex.filter.nmn.*` and `tex.filter.nml.*` tests
+magnify with `GL_LINEAR`, so they measure the CPU. In `TextureMappingUnit.v`
+the MAG_FILTER bit of the texture word (bit 10) turns on the bilinear filter
+and its half-texel offset for every fragment, and the MIN_FILTER bit (bit 11)
+turns on the LOD unit only. The CPU renderer picks the magnification filter
+per pixel, where its footprint is at most one texel (the square root of two
+texels for `GL_LINEAR` magnification with a `GL_NEAREST_MIPMAP_*`
+minification). Drawing such a pair
+on the card needs an RTL change: a second filter bit for minification, a LOD
+computed for textures without mipmaps too, and a per-fragment choice of the
+filter and the offset by that LOD. The TMU measures the step on its larger
+axis in half texels, not the CPU's footprint, so fragments close to the
+switch could still choose differently.
 
 A trilinear texture always writes register 19 with the enable bit and bit 30
 set, for the levels from its base level to the last level of its chain, so
