@@ -305,9 +305,10 @@ static uint32_t quad_format(const utc *u)
     return f;
 }
 
-/* Two triangles covering the target at depth z. The colour is white and the
- * normal is constant. */
-static void pk_quad(pk *p, const utc *u, float z, const float normal[3])
+/* Two triangles covering the target at depth z with a constant colour and
+ * normal. */
+static void pk_quad_rgba(pk *p, const utc *u, float z, const float normal[3],
+                         const float rgba[4])
 {
     uint32_t format = quad_format(u);
     uint32_t consts = 4 + (u[0].fmt ? 0 : 4) + (u[1].fmt ? 0 : 4) + 3;
@@ -323,7 +324,7 @@ static void pk_quad(pk *p, const utc *u, float z, const float normal[3])
     mw_put_be32(q + 8, format);
     q += 12;
     for (i = 0; i < 4; ++i, q += 4)
-        mw_put_bef(q, 1.0f);
+        mw_put_bef(q, rgba[i]);
     if (!u[0].fmt)
         for (i = 0; i < 4; ++i, q += 4)
             mw_put_bef(q, i == 3 ? 1.0f : 0.0f);
@@ -346,6 +347,13 @@ static void pk_quad(pk *p, const utc *u, float z, const float normal[3])
                 mw_put_bef(q, u[unit].c[corner][i]);
         }
     }
+}
+
+static void pk_quad(pk *p, const utc *u, float z, const float normal[3])
+{
+    static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+    pk_quad_rgba(p, u, z, normal, white);
 }
 
 static const float normal_z[3] = { 0.0f, 0.0f, 1.0f };
@@ -1260,6 +1268,79 @@ static void test_classic_class_store(void)
     }
     mw_host_destroy(c);
     puts("PASS: test_classic_class_store");
+}
+
+/* The classic environments follow table 3.22 of GL 1.x for the class
+ * (issue #441): an ALPHA texture keeps the fragment colour in REPLACE,
+ * MODULATE, BLEND and ADD, and REPLACE of a LUMINANCE texture keeps the
+ * fragment alpha.  ALPHA data and RGBA data stored as ALPHA read the same.
+ * Both CPU paths: the two-unit texture_env, and ext_classic when unit 2 holds
+ * a white MODULATE stage. */
+static void test_classic_alpha_luminance_env(void)
+{
+    static const struct {
+        uint32_t internal;
+        uint32_t format;
+        uint32_t env;
+        uint8_t r, g, b, a;
+        const char *name;
+    } cases[] = {
+        { 0x1906U, 0x1906U, MW_GL_REPLACE,  51U, 102U, 230U, 153U, "ALPHA REPLACE" },
+        { 0x1906U, 0x1906U, MW_GL_MODULATE, 51U, 102U, 230U,  77U, "ALPHA MODULATE" },
+        { 0x1906U, 0x1906U, 0x0be2U,        51U, 102U, 230U,  77U, "ALPHA BLEND" },
+        { 0x1906U, 0x1906U, 0x0104U,        51U, 102U, 230U,  77U, "ALPHA ADD" },
+        { 0x803cU, 0x1908U, MW_GL_REPLACE,  51U, 102U, 230U, 153U, "ALPHA8 from RGBA REPLACE" },
+        { 0x803cU, 0x1908U, MW_GL_MODULATE, 51U, 102U, 230U,  77U, "ALPHA8 from RGBA MODULATE" },
+        { 0x1909U, 0x1909U, MW_GL_REPLACE,  64U,  64U,  64U, 128U, "LUMINANCE REPLACE" },
+        { 0x1909U, 0x1909U, MW_GL_MODULATE, 13U,  26U,  58U, 128U, "LUMINANCE MODULATE" },
+    };
+    static const float colour[4] = { 51.0f / 255.0f, 102.0f / 255.0f, 230.0f / 255.0f,
+                                     128.0f / 255.0f };
+    const uint8_t texel[4] = { 64, 192, 32, 153 };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[SIZE * SIZE * 4];
+    unsigned i, ext;
+
+    assert(c != NULL);
+    for (ext = 0U; ext < 2U; ++ext) {
+        for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            utc u[6];
+            char what[64];
+            uint8_t alpha;
+
+            scene_begin(&p);
+            if (cases[i].format != 0x1908U) {
+                /* One byte of the external format's only component. */
+                uint8_t *q = pk_begin(&p, MW_TEXTURE_IMAGE_RAW, 56 + 4);
+
+                mw_put_be32(q, 1);
+                image_words(q + 4, 0, 1, 1, cases[i].format, 0x1401, 1);
+                mw_put_be32(q + 8, cases[i].internal);
+                q[56] = cases[i].format == 0x1906U ? texel[3] : texel[0];
+            } else {
+                pk_image_internal(&p, 1, 0, 1, 1, cases[i].internal, texel);
+            }
+            pk_nearest(&p, 1);
+            pk_stage(&p, 0, 1, 1, cases[i].env);
+            if (ext) {
+                pk_solid(&p, 2, 255, 255, 255, 255);
+                pk_stage(&p, 2, 2, 1, MW_GL_MODULATE);
+            }
+            tc_all(u, 0.5f, 0.5f);
+            pk_quad_rgba(&p, u, 0.0f, normal_z, colour);
+            run(c, &p, out);
+            snprintf(what, sizeof(what), "%s%s", cases[i].name, ext ? " (extended)" : "");
+            expect_px(out, 3, 3, cases[i].r, cases[i].g, cases[i].b, 1, what);
+            alpha = out[(3U * SIZE + 3U) * 4U + 3U];
+            if (abs((int)alpha - (int)cases[i].a) > 1) {
+                fprintf(stderr, "%s: alpha %u, expected %u\n", what, alpha, cases[i].a);
+                abort();
+            }
+        }
+    }
+    mw_host_destroy(c);
+    puts("PASS: test_classic_alpha_luminance_env");
 }
 
 /* Cube map face selection by direction, then by texgen. */
@@ -2213,6 +2294,7 @@ int main(void)
     test_combiner();
     test_combiner_base_formats();
     test_classic_class_store();
+    test_classic_alpha_luminance_env();
     test_cube_map();
     test_wrap_modes();
     test_lod_controls();

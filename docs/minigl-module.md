@@ -257,17 +257,23 @@ secondary colour. The packed draw fast path applies the rule too. The older
 array-draw entry gives a quad its last vertex and a polygon its first, and
 RasterIX follows it there.
 
-`GL_REPLACE` with an RGB texture (`GL_RGB`) keeps the fragment's alpha on the
-CPU: the result is the texel's colour with the incoming alpha. RGB textures
-are stored as RGB565, so the texture reads alpha 1, and the usual `REPLACE`
-mapping that takes alpha from the texture would write 1. The firmware
-therefore sends the environment of such a draw with the alpha function reading
-the primary colour and the colour function reading the texture. The classic
-environment words keep the two functions apart. A texture with alpha, and a
-luminance texture, which reads alpha 1 on the CPU as well, take the alpha
-from the texture. The environment follows the texture the draw samples, so two
-draws with the same GL environment and textures of different classes send
-different environments.
+The classic environments follow table 3.22 of GL 1.x for each texture class.
+`GL_REPLACE` with an RGB texture (`GL_RGB`) or a luminance texture
+(`GL_LUMINANCE`) keeps the fragment's alpha on the CPU: the result is the
+texel's colour with the incoming alpha. Those textures are stored as RGB565 or
+LA88 with alpha 1, and the usual `REPLACE` mapping that takes alpha from the
+texture would write 1. The firmware therefore sends the environment of such a
+draw with the alpha function reading the primary colour and the colour
+function reading the texture. An alpha texture (`GL_ALPHA`) is stored as
+(1, 1, 1, A); under `GL_REPLACE`, `GL_BLEND` and `GL_ADD` the colour function
+reads the primary colour instead and the alpha function stays the mode's.
+`GL_MODULATE` by that white already keeps the fragment's colour, and
+`GL_DECAL`, which GL leaves undefined for alpha textures, mixes the stored
+white by the texel's alpha. The classic environment words keep the two
+functions apart. Textures with colour and alpha take both from the texture.
+The environment follows the texture the draw samples, so two draws with the
+same GL environment and textures of different classes send different
+environments.
 
 In the lightmap path, unit 0 is drawn first with the rule above. The second
 pass applies unit 1's modulation by blending, which multiplies the alpha

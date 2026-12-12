@@ -689,16 +689,35 @@ static int backend_cube_faces_ready(const MiniGLRixBackend *backend, uint32_t id
     }
     return 1;
 }
-/* GL_REPLACE with an RGB-class texture takes the fragment's alpha, not the
- * texture's: the CPU texture_env returns the texel's colour with the incoming
- * alpha for an internal-RGB texture.  RGB565 stores no alpha, so the hardware
- * REPLACE would read 1.  The other modes need nothing: a texel alpha of 1 is
- * what MODULATE, ADD and BLEND multiply by and what DECAL blends with, as on
- * the CPU. */
+/* The classic environments read the class of the texture (GL 1.x table
+ * 3.22), as the CPU's texture_env does.  GL_REPLACE with an RGB or LUMINANCE
+ * texture takes the fragment's alpha, not the texture's: RGB565 and LA88 store
+ * alpha 1 for those classes, so the hardware REPLACE would read 1.  The other
+ * modes need nothing for them: a texel alpha of 1 is what MODULATE, ADD and
+ * BLEND multiply by and what DECAL blends with, as on the CPU. */
 static int backend_replace_keeps_alpha(uint32_t mode, const MiniGLRixTexture *texture)
 {
     return mode == GL_REPLACE && texture != NULL &&
-           texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB;
+           (texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
+            texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE);
+}
+
+/* An ALPHA texture is stored (1, 1, 1, A).  MODULATE by that white keeps the
+ * fragment's colour; REPLACE, BLEND and ADD take it from the primary colour
+ * and keep the alpha function of the mode.  DECAL is undefined for ALPHA and
+ * samples the stored texel, as on the CPU. */
+static int backend_alpha_keeps_colour(uint32_t mode, const MiniGLRixTexture *texture)
+{
+    return texture != NULL && texture->gl13_class == ZZ9K_MGL_TEXCLASS_ALPHA &&
+           (mode == GL_REPLACE || mode == GL_BLEND || mode == GL_ADD);
+}
+
+/* Whether the first pass's environment is not the one backend_maps_state
+ * builds for the mode alone. */
+static int backend_env_follows_class(uint32_t mode, const MiniGLRixTexture *texture)
+{
+    return backend_replace_keeps_alpha(mode, texture) ||
+           backend_alpha_keeps_colour(mode, texture);
 }
 
 static const MiniGLRixTexture *backend_recorded_texture(const MiniGLRixBackend *backend,
@@ -842,10 +861,10 @@ static int texture_border_exact(const MiniGLRixTexture *texture, uint16_t enviro
     if (environment == MW_GL_COMBINE)
         return rix_opaque == (texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
                               texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE);
-    /* The alpha of an RGB texture under GL_REPLACE is the fragment's on both
-     * sides (backend_replace_keeps_alpha), so the opaque border texel shows
-     * nowhere. */
-    if (environment == GL_REPLACE && texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB)
+    /* The alpha of an RGB or LUMINANCE texture under GL_REPLACE is the
+     * fragment's on both sides (backend_replace_keeps_alpha), so the opaque
+     * border texel shows nowhere. */
+    if (backend_replace_keeps_alpha(environment, texture))
         return 1;
     if (!rix_opaque)
         return 1;
@@ -2566,17 +2585,24 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         texture.width_log2 = sampled.width_log2;
         texture.height_log2 = sampled.height_log2;
         texture.pixel_format = sampled.format;
-        /* GL_REPLACE with an RGB-class texture keeps the fragment alpha on the
-         * CPU (texture_env, ext_classic); the texture is stored RGB565 and
-         * reads alpha 1, so the mapping that takes alpha from the texture
-         * would write 1.  The alpha function of the classic environment is
-         * separate from the colour one, so it takes the primary colour, as
-         * with no texture.  Pass 1 of a lightmap draw is not the unit's
+        /* GL_REPLACE with an RGB or LUMINANCE texture keeps the fragment
+         * alpha on the CPU (texture_env, ext_classic); the texture is stored
+         * RGB565 or LA88 and reads alpha 1, so the mapping that takes alpha
+         * from the texture would write 1.  The alpha function of the classic
+         * environment is separate from the colour one, so it takes the
+         * primary colour, as with no texture.  An ALPHA texture under
+         * REPLACE, BLEND or ADD takes its colour from the primary colour in
+         * the same way.  Pass 1 of a lightmap draw is not the unit's
          * environment but the unit 1 modulation done by blending: the blend
-         * multiplies the destination alpha by this pass's alpha, which for an
-         * RGB lightmap must stay the texture's 1. */
+         * multiplies the destination by this pass's colour and alpha, which
+         * must stay the texture's. */
         if (pass == 0U && backend_replace_keeps_alpha(state.tex_env_mode[0], &sampled))
             environment.src_alpha[0] = RIX_TEXSRC_PRIMARY_COLOR;
+        if (pass == 0U && backend_alpha_keeps_colour(state.tex_env_mode[0], &sampled)) {
+            environment.combine_rgb = RIX_TEX_REPLACE;
+            environment.src_rgb[0] = RIX_TEXSRC_PRIMARY_COLOR;
+            environment.operand_rgb[0] = RIX_TEXOP_SRC_COLOR;
+        }
         /* GL_MIRRORED_REPEAT wraps (clamp off, mirror on) and
          * GL_CLAMP_TO_BORDER clamps (clamp on, border on) set their bits
          * only past texture_filter_supported, which admits them solely on
@@ -3513,15 +3539,17 @@ static size_t backend_draw_state_words(const MiniGLRixBackend *backend,
 /* The texture environment words can be left out of a state that follows one
  * with the same environment.  The secondary pass has no texture, so its
  * environment is not the first pass's; an untextured first pass, and a first
- * pass over an RGB texture (its alpha comes from the primary colour, the
- * lightmap pass's from the texture), have another environment too. */
+ * pass whose environment follows the texture's class (an RGB or LUMINANCE
+ * texture takes its alpha from the primary colour, an ALPHA texture its
+ * colour; the lightmap pass takes both from the texture), have another
+ * environment too. */
 static int backend_two_pass_texenv_same(const MiniGLRixBackend *backend,
                                         const MiniGLRixRecordedOp *op)
 {
     const MiniGLRixTexture *texture0 = backend_recorded_texture(backend, op, 0U);
 
     return !op->secondary && texture0 != NULL &&
-           !backend_replace_keeps_alpha(op->state.tex_env_mode[0], texture0) &&
+           !backend_env_follows_class(op->state.tex_env_mode[0], texture0) &&
            op->state.tex_env_mode[0] == GL_REPLACE &&
            op->state.tex_env_color[0] == op->state.tex_env_color[1];
 }
@@ -3559,7 +3587,7 @@ static size_t backend_batched_state_words(const MiniGLRixBackend *backend,
                                           const MiniGLRixTexture *texture1)
 {
     int texenv_same = texture0 != NULL && texture1 != NULL &&
-                      !backend_replace_keeps_alpha(state->tex_env_mode[0], texture0) &&
+                      !backend_env_follows_class(state->tex_env_mode[0], texture0) &&
                       state->tex_env_mode[0] == GL_REPLACE &&
                       state->tex_env_color[0] == state->tex_env_color[1];
 

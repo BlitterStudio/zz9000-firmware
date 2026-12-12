@@ -704,9 +704,12 @@ the cached draw (52) and the resident draws (54, 55) carry units 0 and 1
 only; the cached draw rejects units 2..5 in its format. The firmware uses
 perspective-correct interpolation for the additional units.
 
-Classic environments keep the two-unit behaviour on the stored texel, so an
-`ALPHA` texture reads (1, 1, 1, A) there. `GL_COMBINE` reads it as
-(0, 0, 0, A). The store takes the class of the internal format, not of the
+Classic environments follow table 3.22 of GL 1.x on the stored texel. An
+`ALPHA` texture is stored as (1, 1, 1, A) and keeps the fragment's colour in
+`GL_REPLACE`, `GL_MODULATE`, `GL_BLEND` and `GL_ADD`; `GL_DECAL` is undefined
+for it in GL and mixes the stored white. `GL_REPLACE` of an `RGB` or
+`LUMINANCE` texture keeps the fragment's alpha. `GL_COMBINE` reads an `ALPHA`
+texel as (0, 0, 0, A). The store takes the class of the internal format, not of the
 external one: luminance and luminance-alpha textures replicate the red of
 the converted texel into RGB (luminance reads alpha 1), and intensity
 textures replicate it into RGBA, so `GL_INTENSITY` data sent as

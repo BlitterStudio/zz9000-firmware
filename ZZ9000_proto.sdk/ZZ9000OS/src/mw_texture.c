@@ -252,6 +252,7 @@ static void mw_tex_apply_class_row(uint32_t *dst, uint32_t width, uint32_t forma
 
     if (klass == ZZ9K_MGL_TEXCLASS_LUMINANCE ? format == 0x1909U :
         klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA ? format == 0x190aU :
+        klass == ZZ9K_MGL_TEXCLASS_ALPHA ? format == 0x1906U :
         klass != ZZ9K_MGL_TEXCLASS_INTENSITY)
         return;
     for (x = 0; x < width; ++x)
@@ -677,10 +678,12 @@ uint8_t mw_texmgr_internal_class(uint32_t f)
 
 /* The store holds the texel as the internal format keeps it: LUMINANCE takes
  * L from the red of the converted texel, drops green and blue, and reads
- * alpha 1; LUMINANCE_ALPHA keeps alpha; INTENSITY reads alpha = I. RGBA data
- * for those internal formats therefore keeps only red (and alpha for
- * LUMINANCE_ALPHA). The classes the rasterizer's extended path applies again
- * (ext_apply_class) are already true of the result. */
+ * alpha 1; LUMINANCE_ALPHA keeps alpha; INTENSITY reads alpha = I; ALPHA
+ * keeps alpha with white colour, (1, 1, 1, A), as GL_ALPHA data converts.
+ * RGBA data for those internal formats therefore keeps only red (and alpha
+ * for LUMINANCE_ALPHA), or only alpha for ALPHA. The classes the rasterizer's
+ * extended path applies again (ext_apply_class) are already true of the
+ * result, or replace the white of ALPHA with the (0, 0, 0) GL_COMBINE reads. */
 uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
 {
     uint32_t luminance = texel >> 24;
@@ -692,6 +695,8 @@ uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
         return luminance * 0x01010100U | (texel & 0xffU);
     case ZZ9K_MGL_TEXCLASS_INTENSITY:
         return luminance * 0x01010101U;
+    case ZZ9K_MGL_TEXCLASS_ALPHA:
+        return 0xffffff00U | (texel & 0xffU);
     default:
         return texel;
     }

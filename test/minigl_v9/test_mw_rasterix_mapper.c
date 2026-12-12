@@ -3077,14 +3077,14 @@ struct wrap_kind {
 /* The border tap reads texel zero: (0,0,0,0) from RGBA4444 storage, (0,0,0,1)
  * from RGB565.  Opaque storage only matches the CPU's (0,0,0,0) where alpha
  * is not observed (blend, alpha test) and GL_DECAL does not weigh by it.
- * That does not hold for REPLACE of an RGB texture: the CPU keeps the
- * fragment alpha there and so does the environment RasterIX is given.
- * GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
+ * That does not hold for REPLACE of an RGB or LUMINANCE texture: the CPU
+ * keeps the fragment alpha there and so does the environment RasterIX is
+ * given.  GL_COMBINE applies the class: RGB and LUMINANCE read alpha 1. */
 static const struct wrap_kind s_wrap_kinds[] = {
     { "RGBA 4444",         0x1908, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "RGBA opaque 565",   0x1908, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
     { "RGB 565",           0x1907, 255U, 0, { 1, 1, 0, 1, 0, 1 } },
-    { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 0, 0, 1 } },
+    { "LUMINANCE 565",     0x1909, 255U, 0, { 1, 1, 0, 1, 0, 1 } },
     { "LUM_ALPHA 4444",    0x190a, 136U, 0, { 1, 1, 1, 1, 1, 1 } },
     { "LUM_ALPHA opaque",  0x190a, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
     { "ALPHA 4444",        0x1906, 136U, 0, { 1, 1, 1, 1, 1, 0 } },
@@ -3141,8 +3141,8 @@ static void border_class_run(uint32_t cap, const struct wrap_kind *kinds, size_t
             wrap_expect_hardware(&r, k->name);
         else
             wrap_expect_cpu(&r, k->name);
-        /* REPLACE observes the alpha the same way, except for an RGB texture,
-         * whose alpha is the fragment's on both sides. */
+        /* REPLACE observes the alpha the same way, except for an RGB or
+         * LUMINANCE texture, whose alpha is the fragment's on both sides. */
         wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
         r = wrap_run(c);
         if (k->hardware[3])
@@ -5459,30 +5459,96 @@ static void test_rasterix_replace_alpha_follows_texture_class(void)
     printf("PASS: test_rasterix_replace_alpha_follows_texture_class\n");
 }
 
+/* The fields of the classic environment word a triangle was drawn with. */
+static unsigned env_rgb_combine(const struct sec_tri *t)
+{
+    return t->texenv & 7U;
+}
+
+static unsigned env_rgb_source(const struct sec_tri *t)
+{
+    return (t->texenv >> 6) & 3U;
+}
+
+/* The classic environments follow the class (issue #441, GL 1.x table 3.22):
+ * an ALPHA texture is stored (1, 1, 1, A) and takes its colour from the
+ * primary colour under REPLACE, BLEND and ADD, while MODULATE by the white
+ * texel needs nothing.  REPLACE of a LUMINANCE texture takes the alpha from
+ * the primary colour, like an RGB one. */
+static void test_rasterix_classic_env_follows_alpha_and_luminance(void)
+{
+    static const struct {
+        uint32_t internal;
+        uint32_t env;
+        unsigned combine, rgb_source, alpha_source;
+        const char *name;
+    } cases[] = {
+        { 0x1906U, MW_GL_REPLACE, RIX_TEX_REPLACE, RIX_TEXSRC_PRIMARY_COLOR,
+          RIX_TEXSRC_TEXTURE, "ALPHA REPLACE" },
+        { 0x1906U, 0x0be2U /* GL_BLEND */, RIX_TEX_REPLACE, RIX_TEXSRC_PRIMARY_COLOR,
+          RIX_TEXSRC_TEXTURE, "ALPHA BLEND" },
+        { 0x1906U, 0x0104U /* GL_ADD */, RIX_TEX_REPLACE, RIX_TEXSRC_PRIMARY_COLOR,
+          RIX_TEXSRC_TEXTURE, "ALPHA ADD" },
+        { 0x1906U, MW_GL_MODULATE, RIX_TEX_MODULATE, RIX_TEXSRC_TEXTURE,
+          RIX_TEXSRC_TEXTURE, "ALPHA MODULATE" },
+        { 0x1909U, MW_GL_REPLACE, RIX_TEX_REPLACE, RIX_TEXSRC_TEXTURE,
+          RIX_TEXSRC_PRIMARY_COLOR, "LUMINANCE REPLACE" },
+        { 0x1909U, MW_GL_MODULATE, RIX_TEX_MODULATE, RIX_TEXSRC_TEXTURE,
+          RIX_TEXSRC_TEXTURE, "LUMINANCE MODULATE" },
+        { 0x1908U, MW_GL_REPLACE, RIX_TEX_REPLACE, RIX_TEXSRC_TEXTURE,
+          RIX_TEXSRC_TEXTURE, "RGBA REPLACE" },
+    };
+    unsigned i;
+
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        wrap_upload(c, 1, cases[i].internal, 136U, 0);
+        wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+        wrap_stage(c, 0, 1, 1, cases[i].env);
+        sec_capture_begin();
+        wrap_draw(c);
+        r = sec_capture_end(c);
+        sec_expect_hardware(&r, 1U, cases[i].name);
+        assert(s_sec_tri_count == 1U);
+        if (env_rgb_combine(&s_sec_tri[0]) != cases[i].combine ||
+            env_rgb_source(&s_sec_tri[0]) != cases[i].rgb_source) {
+            fprintf(stderr, "FAIL %s: colour combine %u source %u, expected %u %u\n",
+                    cases[i].name, env_rgb_combine(&s_sec_tri[0]),
+                    env_rgb_source(&s_sec_tri[0]), cases[i].combine, cases[i].rgb_source);
+            assert(0);
+        }
+        env_expect_source(&s_sec_tri[0], cases[i].alpha_source, cases[i].name, 0U);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_classic_env_follows_alpha_and_luminance\n");
+}
+
 /* The lightmap draw: unit 0 is REPLACE over texture 1, the lightmap is
- * multiplied in by a second pass whose blend multiplies the destination alpha
- * by the pass's alpha, so that pass keeps the texture's alpha.  The first
- * pass takes the alpha of its own texture class, and the second pass's
- * environment must be written even where both GL environments are REPLACE
- * with one colour: the two environments differ for an RGB diffuse texture. */
+ * multiplied in by a second pass whose blend multiplies the destination by
+ * the pass's colour and alpha, so that pass keeps the texture's.  The first
+ * pass follows its own texture class, and the second pass's environment must
+ * be written even where both GL environments are REPLACE with one colour:
+ * the two environments differ for an RGB or ALPHA diffuse texture. */
 static void test_rasterix_replace_alpha_two_pass(void)
 {
     static const float list_xy[6][2] = {
         { -0.8f, -0.8f }, { -0.2f, -0.8f }, { -0.5f, 0.0f },
         { 0.2f, -0.8f }, { 0.8f, -0.8f }, { 0.5f, 0.0f }
     };
-    unsigned rgb, batched;
+    static const uint32_t diffuse[3] = { 0x1908U, 0x1907U, 0x1906U };
+    unsigned kind, batched;
 
-    for (rgb = 0U; rgb < 2U; ++rgb) {
+    for (kind = 0U; kind < 3U; ++kind) {
         for (batched = 0U; batched < 2U; ++batched) {
+            const int rgb = diffuse[kind] == 0x1907U;
+            const int alpha_only = diffuse[kind] == 0x1906U;
             mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
             struct sec_result r;
             unsigned i;
 
-            if (rgb)
-                wrap_upload(c, 1, 0x1907, 255U, 0);
-            else
-                wrap_upload(c, 1, 0x1908, 136U, 0);
+            wrap_upload(c, 1, diffuse[kind], rgb ? 255U : 136U, 0);
             wrap_upload(c, 2, 0x1907, 255U, 0);
             wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
             wrap_params(c, 2, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
@@ -5502,6 +5568,13 @@ static void test_rasterix_replace_alpha_two_pass(void)
                                                              (unsigned)RIX_TEXSRC_TEXTURE,
                                   rgb ? "two-pass RGB REPLACE alpha" :
                                         "two-pass RGBA REPLACE alpha", i);
+                if (env_rgb_source(t) != (!lightmap_pass && alpha_only ?
+                                          (unsigned)RIX_TEXSRC_PRIMARY_COLOR :
+                                          (unsigned)RIX_TEXSRC_TEXTURE)) {
+                    fprintf(stderr, "FAIL two-pass kind %u: triangle %u colour source %u\n",
+                            kind, i, env_rgb_source(t));
+                    assert(0);
+                }
             }
             wrap_close(c);
         }
@@ -7548,6 +7621,7 @@ int main(void)
     test_rasterix_flat_shading_clipped_lowered();
     test_rasterix_flat_shading_lightmap();
     test_rasterix_replace_alpha_follows_texture_class();
+    test_rasterix_classic_env_follows_alpha_and_luminance();
     test_rasterix_replace_alpha_two_pass();
     test_rasterix_secondary_clipped_triangle();
     test_rasterix_secondary_point();
