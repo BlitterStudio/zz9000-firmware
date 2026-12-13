@@ -284,8 +284,10 @@ typedef struct {
 	zzapp_thread_context_t context;
 } zzapp_thread_t;
 
+#define ZZAPP_KERNEL_SURFACE_BUFFERS 3U
+
 typedef struct {
-	uint32_t surface_base;
+	uint32_t surface_buffers[ZZAPP_KERNEL_SURFACE_BUFFERS];
 	uint32_t surface_bytes;
 	uint32_t surface_generation;
 	uint32_t gl_generation;
@@ -516,8 +518,12 @@ int zzapp_kernel_system_unlock(zzapp_kernel_t *kernel);
 int zzapp_kernel_api_fault_release(zzapp_kernel_t *kernel, uint32_t pid);
 /* Core 0 calls this only while core 1 is held in reset. */
 void zzapp_kernel_reset_lock(zzapp_kernel_t *kernel);
+/* Lease the pages of front, back and spare separately. Front is required;
+ * zero in the other slots means no buffer. All buffers use the same byte size. */
 int zzapp_kernel_surface_bind(zzapp_kernel_t *kernel, uint32_t pid,
-			      uint32_t generation, uint32_t base, uint32_t bytes);
+			      uint32_t generation,
+			      const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS],
+			      uint32_t bytes);
 void zzapp_kernel_surface_unbind(zzapp_kernel_t *kernel, uint32_t pid);
 int zzapp_kernel_audio_open(zzapp_kernel_t *kernel, uint32_t pid,
 			    int direct_card_route);

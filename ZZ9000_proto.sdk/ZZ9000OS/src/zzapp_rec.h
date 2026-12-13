@@ -143,7 +143,6 @@ typedef struct {
 	/* Replace the 1U << slot report masks. */
 	uint8_t perf_report_pending;
 	uint8_t perf_report_force;
-	uint32_t reserved[2];
 } zzapp_rec_kernel_t;
 
 /* Cortex-A9 has six BRPs. Leave BRP5 free for an instruction mismatch. */

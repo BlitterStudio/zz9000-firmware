@@ -2334,41 +2334,56 @@ int zzapp_kernel_sleep_poll(zzapp_kernel_t *kernel, uint32_t horizon_us)
 	return near;
 }
 
-static int surface_overlaps(uint32_t base_a, uint32_t bytes_a,
-			    uint32_t base_b, uint32_t bytes_b)
+static int surface_overlaps(uint32_t addr_a, uint32_t bytes_a,
+			    uint32_t addr_b, uint32_t bytes_b)
 {
-	uint32_t end_a = base_a + bytes_a;
-	uint32_t end_b = base_b + bytes_b;
+	/* Compare inclusive page bounds, as app mappings grant whole pages. */
+	uint32_t last_a = addr_a + (bytes_a - 1U);
+	uint32_t last_b = addr_b + (bytes_b - 1U);
 
-	return end_a > base_b && end_b > base_a;
+	return addr_a / ZZAPP_KERNEL_PAGE_BYTES <= last_b / ZZAPP_KERNEL_PAGE_BYTES &&
+	       addr_b / ZZAPP_KERNEL_PAGE_BYTES <= last_a / ZZAPP_KERNEL_PAGE_BYTES;
 }
 
 int zzapp_kernel_surface_bind(zzapp_kernel_t *kernel, uint32_t pid,
-			      uint32_t generation, uint32_t base, uint32_t bytes)
+			      uint32_t generation,
+			      const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS],
+			      uint32_t bytes)
 {
 	zzapp_kernel_resources_t *resource;
-	uint32_t i;
+	uint32_t i, a, b;
 
-	if (!kernel_thread(kernel, pid) || !base || !bytes ||
-	    (base & (ZZAPP_KERNEL_PAGE_BYTES - 1U)) != 0U ||
-	    (bytes & (ZZAPP_KERNEL_PAGE_BYTES - 1U)) != 0U ||
-	    base + bytes < base)
+	if (!kernel_thread(kernel, pid) || !buffers[0] || !bytes)
 		return -1;
+	for (a = 0U; a < ZZAPP_KERNEL_SURFACE_BUFFERS; a++)
+		if (bytes - 1U > UINT32_MAX - buffers[a])
+			return -1;
+
 	resource = &kernel_words(kernel, pid)->resources;
 	if (resource->surface_bytes != 0U)
-		return resource->surface_base == base &&
-		       resource->surface_bytes == bytes &&
-		       resource->surface_generation == generation ? 0 : -1;
+		return resource->surface_bytes == bytes &&
+		       resource->surface_generation == generation &&
+		       memcmp(resource->surface_buffers, buffers,
+			      sizeof(resource->surface_buffers)) == 0 ? 0 : -1;
+
 	for (i = 0U; i < kernel->capacity; i++) {
 		const zzapp_kernel_resources_t *other =
 			&kernel_words(kernel, i)->resources;
 
-		if (i != pid && other->surface_bytes != 0U &&
-		    surface_overlaps(base, bytes, other->surface_base,
-				     other->surface_bytes))
-			return -1;
+		if (i == pid || other->surface_bytes == 0U)
+			continue;
+		for (a = 0U; a < ZZAPP_KERNEL_SURFACE_BUFFERS; a++) {
+			if (buffers[a] == 0U)
+				continue;
+			for (b = 0U; b < ZZAPP_KERNEL_SURFACE_BUFFERS; b++)
+				if (other->surface_buffers[b] != 0U &&
+				    surface_overlaps(buffers[a], bytes,
+						     other->surface_buffers[b],
+						     other->surface_bytes))
+					return -1;
+		}
 	}
-	resource->surface_base = base;
+	memcpy(resource->surface_buffers, buffers, sizeof(resource->surface_buffers));
 	resource->surface_bytes = bytes;
 	resource->surface_generation = generation;
 	return 0;
@@ -2379,7 +2394,8 @@ void zzapp_kernel_surface_unbind(zzapp_kernel_t *kernel, uint32_t pid)
 
 	if (!words)
 		return;
-	words->resources.surface_base = 0U;
+	memset(words->resources.surface_buffers, 0,
+	       sizeof(words->resources.surface_buffers));
 	words->resources.surface_bytes = 0U;
 	words->resources.surface_generation = 0U;
 }
