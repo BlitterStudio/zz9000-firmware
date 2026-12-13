@@ -1111,18 +1111,32 @@ nothing. The palette stage, the console output ring and the log slots have
 their own in-flight rules and are not held this way. `RELEASE` and an Amiga
 reset return everything. A request that could not be posted names nothing.
 
-`AAR_OP_FILE_REQUEST` (`0x24`) reuses the claim's scratch area. Its request
-arguments are the mode flags (`0` for Open, `AAR_FILE_REQUEST_SAVE` for Save
-As), the input byte count, and the output capacity capped at 256 bytes. The
-input is title, NUL, initial path, NUL. Each string may be empty and holds
-at most 255 bytes before its NUL. The title uses UTF-8 and the path uses
-native bytes. `buf_len` is the larger of the input byte count and output
-capacity. A selection returns result `1`, with `out[0]` giving the native
-path length before the NUL. The firmware verifies that the length is
-nonzero, fits the capacity with its NUL, and matches the first NUL in the
-buffer before copying the path into the app. An invalid selection reply
-returns `AAR_E_IO`. Cancel returns `0`; a path that does not fit returns
-`AAR_E_NOSPC`. Cancel and errors leave the app's output buffer unchanged.
+`AAR_OP_FILE_REQUEST` (`0x24`) takes three arguments: the mode, the input
+byte count, and the output capacity. The mode is `0` for Open,
+`AAR_FILE_REQUEST_SAVE` for Save As, or `AAR_FILE_REQUEST_MULTI` for
+multi-select Open. Save and multi-select cannot be combined. The input is
+title, NUL, initial path, NUL. Each string may be empty and holds at most
+255 bytes before its NUL. The title uses UTF-8 and the path uses native bytes.
+`buf_len` is the larger of the input byte count and the output capacity.
+Payloads up to 1 KiB use the claim's scratch area. Larger payloads use the
+data block and return `AAR_E_BUSY` if async file I/O still holds the block.
+
+For a single selection the firmware caps the output capacity at 256 bytes.
+A selection returns result `1`, with `out[0]` giving the path length before
+its NUL. The firmware checks that the length is nonzero, fits the capacity
+with its NUL, and matches the first NUL in the buffer.
+
+For multi-select the firmware caps the output capacity at
+`AAR_FILE_REQUEST_MULTI_MAX` (16,384 bytes). A selection still returns
+result `1`. The reply is one or more NUL-terminated native paths, followed
+by one extra NUL. `out[0]` gives the index of that extra NUL, so the reply
+takes `out[0] + 1` bytes. The firmware checks that all paths are nonempty
+and at most 255 bytes each, with no empty record before the extra NUL.
+The reply including that NUL must fit the output capacity.
+
+An invalid selection reply returns `AAR_E_IO`. Cancel returns `0`; a
+selection that does not fit returns `AAR_E_NOSPC`. Cancel and errors leave
+the app's output buffer unchanged.
 
 `AAR_OP_REQUESTER` (`0x25`) names the claim's scratch area with no flags or
 argument words in use. `buf_len` is exactly the byte count of title, NUL,

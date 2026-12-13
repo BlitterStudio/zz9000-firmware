@@ -1471,7 +1471,7 @@ static void test_file_requester(void)
 	memcpy(path, before, sizeof(path));
 	memset(long_input, 'x', sizeof(long_input) - 1U);
 	long_input[sizeof(long_input) - 1U] = '\0';
-	CHECK(zzapp_svc_file_request(2U, NULL, NULL, path, sizeof(path)) == AAR_E_INVAL);
+	CHECK(zzapp_svc_file_request(4U, NULL, NULL, path, sizeof(path)) == AAR_E_INVAL);
 	CHECK(zzapp_svc_file_request(0U, long_input, NULL, path, sizeof(path)) == AAR_E_INVAL);
 	CHECK(zzapp_svc_file_request(0U, NULL, long_input, path, sizeof(path)) == AAR_E_INVAL);
 	CHECK(zzapp_svc_file_request(0U, NULL, NULL, NULL, sizeof(path)) == AAR_E_INVAL);
@@ -1517,7 +1517,112 @@ static void test_file_requester(void)
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
 }
 
-static void test_file_requester_stop(void)
+static void test_file_requester_multi(void)
+{
+	static const uint32_t sizes[] = {257U, 1024U, 1025U, 16384U};
+	static const struct {
+		int32_t result;
+		uint32_t len;
+		const char *bytes;
+		uint32_t bytes_len;
+		int expected;
+	} replies[] = {
+		{ 0, 4U, "a\0b\0", 5U, 0 },
+		{ AAR_E_NOSYS, 0U, NULL, 0U, AAR_E_NOSYS },
+		{ AAR_E_NOSPC, 4U, "a\0b\0", 5U, AAR_E_NOSPC },
+		{ 2, 4U, "a\0b\0", 5U, AAR_E_IO },
+		{ 1, 0U, "", 1U, AAR_E_IO },
+		{ 1, 1U, "\0", 2U, AAR_E_IO },
+		{ 1, 4U, "a\0\0x", 5U, AAR_E_IO },
+		{ 1, 4U, "a\0b\0x", 5U, AAR_E_IO },
+		{ 1, 4U, "a\0bc", 5U, AAR_E_IO },
+		{ 1, UINT32_MAX, NULL, 0U, AAR_E_IO },
+	};
+	const uint32_t multi = AAR_FILE_REQUEST_MULTI;
+	const aar_request *r = &cl.last[AAR_OP_FILE_REQUEST];
+	const volatile uint8_t *slot;
+	char selection[AAR_FILE_REQUEST_MULTI_MAX];
+	char path[AAR_FILE_REQUEST_MULTI_MAX + 1U], unchanged[300];
+	client_t c;
+	uint32_t handle, i;
+
+	reset_all();
+	claim(&c, &handle);
+	memset(unchanged, '?', sizeof(unchanged));
+	memset(path, '?', sizeof(path));
+	CHECK(zzapp_svc_file_request(multi | AAR_FILE_REQUEST_SAVE, NULL, NULL,
+				     path, sizeof(path)) == AAR_E_INVAL);
+	CHECK(zzapp_svc_file_request(multi, NULL, NULL, path, 0U) == AAR_E_INVAL);
+	CHECK(memcmp(path, unchanged, sizeof(unchanged)) == 0);
+	CHECK(aar_queue_peek(&c.sq, NULL, &slot) == 0);
+
+	/* Fill with records of up to 255 bytes and a final empty record. */
+	cl.result = 1;
+	cl.picked_path = selection;
+	for (i = 0U; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		uint32_t bytes = sizes[i];
+		uint32_t cap = bytes == sizeof(selection) ? sizeof(path) : bytes;
+		uint32_t off = 0U;
+
+		while (off < bytes - 1U) {
+			uint32_t record = bytes - 1U - off;
+
+			if (record > 256U)
+				record = 256U;
+			memset(selection + off, 'A' + off / 256U % 26U, record - 1U);
+			off += record;
+			selection[off - 1U] = '\0';
+		}
+		selection[bytes - 1U] = '\0';
+		cl.picked_bytes = bytes;
+		cl.picked_len = bytes - 1U;
+		path[bytes] = '?';
+		CHECK(zzapp_svc_file_request(multi, NULL, NULL, path, cap) == 1);
+		CHECK(memcmp(path, selection, bytes) == 0 && path[bytes] == '?');
+		CHECK(r->arg[AAR_A_FILE_REQUEST_FLAGS] == multi);
+		CHECK(r->arg[AAR_A_FILE_REQUEST_CAP] == bytes && r->buf_len == bytes);
+	}
+
+	memcpy(path, unchanged, sizeof(unchanged));
+	for (i = 0U; i < sizeof(replies) / sizeof(replies[0]); i++) {
+		cl.result = replies[i].result;
+		cl.picked_path = replies[i].bytes;
+		cl.picked_bytes = replies[i].bytes_len;
+		cl.picked_len = replies[i].len;
+		CHECK(zzapp_svc_file_request(multi, NULL, NULL, path,
+					     sizeof(unchanged)) == replies[i].expected);
+		CHECK(memcmp(path, unchanged, sizeof(unchanged)) == 0);
+	}
+
+	cl.result = 1;
+	cl.picked_path = selection;
+	cl.picked_len = 257U;
+	cl.picked_bytes = cl.picked_len + 1U;
+	memset(selection, 'x', 256U);
+	selection[256] = selection[257] = '\0';
+	CHECK(zzapp_svc_file_request(multi, NULL, NULL, path,
+				     sizeof(unchanged)) == AAR_E_IO);
+	CHECK(memcmp(path, unchanged, sizeof(unchanged)) == 0);
+
+	/* A short write leaves the old input where the client claims a sentinel. */
+	cl.picked_path = "a\0";
+	cl.picked_bytes = 2U;
+	cl.picked_len = 2U;
+	CHECK(zzapp_svc_file_request(multi, "Open", NULL, path,
+				     sizeof(unchanged)) == AAR_E_IO);
+	CHECK(memcmp(path, unchanged, sizeof(unchanged)) == 0);
+
+	/* The input makes buf_len longer than the output window. */
+	cl.picked_bytes = 3U;
+	CHECK(zzapp_svc_file_request(multi, "Open", NULL, path, 2U) == AAR_E_IO);
+	CHECK(r->arg[AAR_A_FILE_REQUEST_CAP] == 2U && r->buf_len == 6U);
+	CHECK(memcmp(path, unchanged, sizeof(unchanged)) == 0);
+	CHECK(zzapp_svc_file_request(multi, "Open", NULL, path, 3U) == 1);
+	CHECK(memcmp(path, "a\0", 3U) == 0 && path[3] == '?');
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+static void test_file_requester_stop(uint32_t flags, uint32_t capacity)
 {
 	client_t c, other;
 	zzapp_rec_t *rec, *other_rec;
@@ -1525,23 +1630,25 @@ static void test_file_requester_stop(void)
 	const volatile uint8_t *slot;
 	aar_stat st;
 	uint32_t handle, other_handle;
-	char path[] = "unchanged";
+	uint32_t names = capacity > ZZAPP_XPORT_SCRATCH_BYTES ? ZZAPP_XPORT_NAMES_DATA :
+			 ZZAPP_XPORT_NAMES_AREA(ZZAPP_XPORT_AREA_SCRATCH);
+	char path[ZZAPP_XPORT_SCRATCH_BYTES + 1U] = "unchanged";
 
 	reset_all();
 	other_rec = claim(&other, &other_handle);
 	rec = claim(&c, &handle);
 	cl.ignore = 1;
 	zzapp_services_test_set_yield(requester_stop_yield);
-	CHECK(zzapp_svc_file_request(0U, NULL, NULL, path, sizeof(path)) == AAR_E_IO);
+	CHECK(zzapp_svc_file_request(flags, NULL, NULL, path, capacity) == AAR_E_IO);
 	CHECK(cl.yields == 1U && zzapp_services_stop_requested());
 	CHECK(!zzapp_services_wait_registered(rec->hdr.pid));
 	CHECK(strcmp(path, "unchanged") == 0);
-	CHECK(zzapp_xport_buffer_held(rec, ZZAPP_XPORT_NAMES_AREA(ZZAPP_XPORT_AREA_SCRATCH)));
+	CHECK(zzapp_xport_buffer_held(rec, names));
 	CHECK(cl.nreq[AAR_OP_FILE_REQUEST] == 1U);
-	CHECK(zzapp_svc_file_request(0U, NULL, NULL, path, sizeof(path)) == AAR_E_IO);
+	CHECK(zzapp_svc_file_request(flags, NULL, NULL, path, capacity) == AAR_E_IO);
 	CHECK(aar_queue_peek(&c.sq, NULL, &slot) == 0);
 
-	/* Neither the stop nor the occupied scratch prevents another app's I/O. */
+	/* Neither the stop nor the occupied buffer prevents another app's I/O. */
 	zzapp_services_select_pid(other_rec->hdr.pid);
 	cur_client = &other;
 	cur_rec = other_rec;
@@ -1552,13 +1659,13 @@ static void test_file_requester_stop(void)
 	CHECK(strcmp(cl.path, "Work:other.txt") == 0);
 	CHECK(mbox(ZZAPP_OP_RELEASE, other_handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
 
-	/* The abandoned request still owns its scratch until the exact completion. */
+	/* The abandoned request still owns its buffer until the exact completion. */
 	late.id = cl.last[AAR_OP_FILE_REQUEST].id;
 	late.op = AAR_OP_FILE_REQUEST;
 	late.result = 1;
 	client_post(&c, &late);
 	CHECK(zzapp_xport_pump(rec) >= 0);
-	CHECK(!zzapp_xport_buffer_held(rec, ZZAPP_XPORT_NAMES_AREA(ZZAPP_XPORT_AREA_SCRATCH)));
+	CHECK(!zzapp_xport_buffer_held(rec, names));
 	CHECK(strcmp(path, "unchanged") == 0);
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
 }
@@ -1695,6 +1802,7 @@ static void test_async_file_tickets(void)
 	aar_request req;
 	uint8_t buf[8] = {0};
 	uint8_t *big;
+	char selection[ZZAPP_XPORT_SCRATCH_BYTES + 1U] = "unchanged";
 	int fd, write_fd;
 	unsigned yields;
 
@@ -1723,8 +1831,14 @@ static void test_async_file_tickets(void)
 
 		CHECK(zzapp_svc_file_stat("Work:b", &st) == AAR_OK);
 	}
+	CHECK(zzapp_svc_file_request(AAR_FILE_REQUEST_MULTI, NULL, NULL, selection,
+				     sizeof(selection)) == AAR_E_BUSY);
 	client_handle(&c, &req);
 	zzapp_services_poll();
+	/* The requester must also leave a completed, uncollected read alone. */
+	CHECK(zzapp_svc_file_request(AAR_FILE_REQUEST_MULTI, NULL, NULL, selection,
+				     sizeof(selection)) == AAR_E_BUSY);
+	CHECK(strcmp(selection, "unchanged") == 0);
 	CHECK(zzapp_svc_file_write_async(write_fd, buf, 1U, &other) == AAR_E_BUSY);
 	CHECK(zzapp_svc_file_collect(ticket, &status, &n) == AAR_OK && status == AAR_OK && n == 5U);
 	CHECK(buf[0] == 3U && buf[4] == 31U && buf[5] == 0U);
@@ -6346,7 +6460,9 @@ int main(void)
 	test_release_running();
 	test_files();
 	test_file_requester();
-	test_file_requester_stop();
+	test_file_requester_multi();
+	test_file_requester_stop(0U, sizeof("unchanged"));
+	test_file_requester_stop(AAR_FILE_REQUEST_MULTI, ZZAPP_XPORT_SCRATCH_BYTES + 1U);
 	test_message_requester();
 	test_message_requester_stop();
 	test_file_timeout();
