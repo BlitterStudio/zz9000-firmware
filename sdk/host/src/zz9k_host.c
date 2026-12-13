@@ -1072,13 +1072,15 @@ int zz9k_resident_find_board(uint32_t address, ZZ9KBoard *board,
 
 int zz9k_visit_boards(ZZ9KBoardVisitor visit, void *user)
 {
+#if ZZ9K_HOST_AMIGA
+  struct ZZ9KBoardVisit state = {visit, user};
+#endif
+
   if (!visit) {
     return ZZ9K_STATUS_BAD_REQUEST;
   }
 
 #if ZZ9K_HOST_AMIGA
-  struct ZZ9KBoardVisit state = {visit, user};
-
   return zz9k_walk_boards(zz9k_visit_board, &state);
 #else
   (void)user;
