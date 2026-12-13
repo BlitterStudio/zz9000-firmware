@@ -2283,6 +2283,38 @@ static int put_path(const char *path, zzapp_xport_buf_t *buf, uint32_t *len)
 	return AAR_OK;
 }
 
+/* Small payloads use scratch. The data block is also shared with async file
+ * I/O; the reserve guards it until the last read can be collected. Both
+ * buffers stay held while an abandoned request names them. */
+static int stage_buffer(zzapp_rec_t *rec, uint32_t bytes,
+			zzapp_xport_buf_t *buf)
+{
+	if (bytes <= ZZAPP_XPORT_SCRATCH_BYTES)
+		return zzapp_xport_service_area(rec, ZZAPP_XPORT_AREA_SCRATCH,
+						buf);
+	return zzapp_xport_data_reserve(rec, bytes, buf);
+}
+
+static int file_request_paths_valid(const char *path, uint32_t len)
+{
+	const char *end = path + len;
+
+	/* The sentinel is outside the path records, each with its own NUL. */
+	if (*end != '\0')
+		return 0;
+	while (path < end) {
+		size_t room = (size_t)(end - path);
+		const char *nul = memchr(path, '\0',
+					 room < AAR_PATH_MAX + 1U ?
+					 room : AAR_PATH_MAX + 1U);
+
+		if (!nul || nul == path)
+			return 0;
+		path = nul + 1;
+	}
+	return 1;
+}
+
 int zzapp_svc_file_request(uint32_t flags, const char *title,
 			   const char *initial_path, char *path, uint32_t capacity)
 {
@@ -2290,13 +2322,18 @@ int zzapp_svc_file_request(uint32_t flags, const char *title,
 	zzapp_xport_buf_t buf;
 	aar_completion c;
 	uint32_t args[3];
-	uint32_t in_bytes, len;
+	int multi = flags == AAR_FILE_REQUEST_MULTI;
+	uint32_t cap_max = multi ? AAR_FILE_REQUEST_MULTI_MAX : AAR_PATH_MAX + 1U;
+	uint32_t in_bytes, buf_len, len;
 	size_t title_len, initial_len;
 	int rc;
 
 	_Static_assert(2U * (AAR_PATH_MAX + 1U) <= ZZAPP_XPORT_SCRATCH_BYTES,
 		       "file requester input fits scratch");
-	if ((flags & ~AAR_FILE_REQUEST_SAVE) != 0U || !path || capacity == 0U)
+	_Static_assert(AAR_FILE_REQUEST_MULTI_MAX <= ZZAPP_XPORT_DATA_MAX,
+		       "multi-select response fits data block");
+	if ((!multi && flags != 0U && flags != AAR_FILE_REQUEST_SAVE) ||
+	    !path || capacity == 0U)
 		return AAR_E_INVAL;
 	if (!rec || stop_requested_rec(rec))
 		return AAR_E_IO;
@@ -2307,9 +2344,10 @@ int zzapp_svc_file_request(uint32_t flags, const char *title,
 	if (title_len > AAR_PATH_MAX || initial_len > AAR_PATH_MAX)
 		return AAR_E_INVAL;
 	in_bytes = (uint32_t)(title_len + initial_len + 2U);
-	if (capacity > AAR_PATH_MAX + 1U)
-		capacity = AAR_PATH_MAX + 1U;
-	rc = zzapp_xport_service_area(rec, ZZAPP_XPORT_AREA_SCRATCH, &buf);
+	if (capacity > cap_max)
+		capacity = cap_max;
+	buf_len = in_bytes > capacity ? in_bytes : capacity;
+	rc = stage_buffer(rec, buf_len, &buf);
 	if (rc != AAR_OK)
 		return rc;
 	memcpy(buf.ptr, title, title_len + 1U);
@@ -2318,13 +2356,15 @@ int zzapp_svc_file_request(uint32_t flags, const char *title,
 	args[AAR_A_FILE_REQUEST_IN_BYTES] = in_bytes;
 	args[AAR_A_FILE_REQUEST_CAP] = capacity;
 	rc = blocking_request(AAR_OP_FILE_REQUEST, ZZAPP_WAIT_FILE, 0U, args, 3U,
-			      &buf, in_bytes > capacity ? in_bytes : capacity, &c);
+			      &buf, buf_len, &c);
 	if (rc != AAR_OK)
 		return rc;
 	if (c.result == 0)
 		return 0;
 	len = c.out[AAR_R_FILE_REQUEST_LEN];
-	if (c.result != 1 || len == 0U || len >= capacity ||
+	if (c.result != 1 || len == 0U || len >= capacity)
+		return AAR_E_IO;
+	if (multi ? !file_request_paths_valid(buf.ptr, len) :
 	    memchr(buf.ptr, '\0', len + 1U) != (char *)buf.ptr + len)
 		return AAR_E_IO;
 	memcpy(path, buf.ptr, len + 1U);
@@ -2887,18 +2927,6 @@ static int host_request(uint32_t op, uint16_t flags, const uint32_t *args,
 {
 	return blocking_request_flags(op, flags, ZZAPP_WAIT_FILE, 0U, args,
 				      nargs, buf, buf_len, c, NULL);
-}
-
-/* A staging buffer of `bytes` (1 to ZZAPP_XPORT_DATA_MAX): the scratch area
- * when it is small enough, the data block otherwise. Either answers
- * AAR_E_BUSY while an abandoned request still names it. */
-static int stage_buffer(zzapp_rec_t *rec, uint32_t bytes,
-			zzapp_xport_buf_t *buf)
-{
-	if (bytes <= ZZAPP_XPORT_SCRATCH_BYTES)
-		return zzapp_xport_service_area(rec, ZZAPP_XPORT_AREA_SCRATCH,
-						buf);
-	return zzapp_xport_data_reserve(rec, bytes, buf);
 }
 
 int zzapp_svc_time_unix_us(int64_t *out_us)

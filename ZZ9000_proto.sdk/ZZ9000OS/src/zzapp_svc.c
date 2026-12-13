@@ -966,7 +966,7 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
     [API_SLOT(file_read_async)] = D(4, ZZAPP_SVC_RETURN_INT, OUT_ARG_OPT(1, 2), OUT_U32(3), N),
     [API_SLOT(file_write_async)] = D(4, ZZAPP_SVC_RETURN_INT, IN_ARG_OPT(1, 2), OUT_U32(3), N),
     [API_SLOT(file_collect)] = D(3, ZZAPP_SVC_RETURN_INT, OUT_U32(1), OUT_U32(2), N),
-    /* Native file requester: only the selected path is written by the handler. */
+    /* Native file requester: only a valid selection is written by the handler. */
     [API_SLOT(file_request)] = D(5, ZZAPP_SVC_RETURN_INT,
         IN_STRING_LIMIT_OPT(1, AAR_PATH_MAX + 1U),
         IN_STRING_LIMIT_OPT(2, AAR_PATH_MAX + 1U), OUT_ARG_OPT(3, 4)),
