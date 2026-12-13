@@ -2452,19 +2452,25 @@ board. `ZZ9K_STATUS_NOT_FOUND` means there is no matching AutoConfig entry;
 `ZZ9K_STATUS_UNSUPPORTED` means its aperture or SDK transport cannot be
 used. On success, use `card` as the base for SDK calls, for example
 `ZZ9KCallAtBase`, `ZZ9KCallAsyncAtBase`, `ZZ9KPollAtBase`,
-`ZZ9KCancelAsyncAtBase` and `ZZ9KAllocSharedAtBase`. The same task must
-pair each successful open with `ZZ9KCloseBoardAtBase(public_base, card)`
-before it closes `public_base` with `CloseLibrary()`. `ZZ9KCloseBoard()`
-returns `ZZ9K_STATUS_NOT_FOUND` if the task has no matching open. Do not
-pass an explicit card base to Exec's `CloseLibrary()`.
+`ZZ9KCancelAsyncAtBase` and `ZZ9KAllocSharedAtBase`. The calling task must
+keep its `OpenLibrary()` reference to the public base while it has any
+board references. Close each reference with
+`ZZ9KCloseBoardAtBase(public_base, card)` before calling `CloseLibrary()`.
+`ZZ9KCloseBoard()` returns `ZZ9K_STATUS_NOT_FOUND` if the task has no
+matching open. If a close fails, for example with `ZZ9K_STATUS_NO_MEMORY`
+when no signal is available, the reference stays open so the task can
+retry the close. Do not pass an explicit card base to Exec's
+`CloseLibrary()`.
 
 Selecting the default reuses the public base, and repeated opens of a card
 share one mailbox transport. Requests, callbacks, allocated handles, and
 mapped pointers belong to that board. Request IDs and shared allocation
 handles can have the same numeric value on two cards. Closing the last
 reference to a nondefault card stops its dispatcher and detaches its
-mailbox without stopping another card's dispatcher. The firmware and ring
-format do not change.
+mailbox without stopping another card's dispatcher. If a task exits
+without closing its board references, the library reclaims those
+references independently of any Exec library opens. The firmware and
+ring format do not change.
 
 ## Library compatibility history
 

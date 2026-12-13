@@ -48,12 +48,16 @@ struct ZZ9KOpener {
    * record the service task already owns (dead) to it, so exactly one side
    * frees it. */
   volatile UBYTE closing;
+  /* A failed last CloseBoard may have reached the firmware. Only retry
+   * the release; do not let this opener submit more work. */
+  UBYTE release_pending;
 };
 
 struct ZZ9KBase {
   struct Library library;
   BPTR segment;
   struct SignalSemaphore lock;
+  struct SignalSemaphore dispatcher_launch;
   ZZ9KLibrary core;
   struct Interrupt irq;
   struct Interrupt vblank_irq;
@@ -72,13 +76,12 @@ struct ZZ9KBase {
   struct Task *dispatcher_stop_task;
   ULONG dispatcher_signal_mask;
   ULONG dispatcher_start_signal_mask;
-  ULONG dispatcher_stop_signal_mask;
   int dispatcher_start_status;
-  BYTE dispatcher_signal_bit;
   UBYTE dispatcher_running;
   UBYTE dispatcher_starting;
   UBYTE dispatcher_stop_requested;
   UBYTE dispatcher_start_failed;
+  UBYTE dispatcher_reap_close;
   struct ZZ9KOpener *openers;
   uint16_t next_client_id;
   /* Vertical blanks counted by the VBlank interrupt, the clock of the
@@ -113,6 +116,7 @@ struct ZZ9KSyncCall {
   uint32_t timeout_ticks;
   uint32_t drained;
   uint32_t fallback_ticks;
+  uint16_t release_client_id;
   BYTE signal_bit;
   UBYTE busy_armed;
   UBYTE busy_done;
@@ -152,7 +156,15 @@ static void zz9k_lib_task_stamp_read(struct Task *task, ZZ9KTaskStamp *out);
 static int zz9k_lib_task_lookup(const void *wanted, ZZ9KTaskStamp *out);
 static int zz9k_lib_opener_reap_locked(struct ZZ9KBase *base,
                                         struct ZZ9KOpener *opener);
+static void zz9k_lib_unlink_opener_locked(struct ZZ9KBase *base,
+                                          struct ZZ9KOpener *opener);
 static void zz9k_lib_dispatcher_stop(struct ZZ9KBase *base);
+static void zz9k_lib_wait_vblank(void);
+static int zz9k_lib_run_sync_call(struct ZZ9KBase *base,
+                                  const ZZ9KRequest *request,
+                                  ZZ9KMailboxEntry *reply,
+                                  uint32_t timeout_ticks,
+                                  uint16_t release_client_id);
 
 /* Dead-owner check bindings; the logic is shared with the host test. */
 #define ZZ9K_LIB_REAP_TASK_LOOKUP(base, task, out) \
@@ -172,6 +184,20 @@ static void zz9k_lib_dispatcher_stop(struct ZZ9KBase *base);
   (&((struct ZZ9KOpener *)(opener))->stamp)
 #define ZZ9K_LIB_REAP_OPENER_CLOSING(opener) \
   (((struct ZZ9KOpener *)(opener))->closing)
+#define ZZ9K_LIB_REAP_OPENER_CARD_REFS(opener) \
+  (((struct ZZ9KOpener *)(opener))->card_references)
+#define ZZ9K_LIB_REAP_PRIVATE_TOTAL(base) \
+  (((struct ZZ9KBase *)(base))->parent ? \
+      &((struct ZZ9KBase *)(base))->library.lib_OpenCnt : 0)
+#define ZZ9K_LIB_REAP_RETIRE_CARD(base) do { \
+  struct ZZ9KBase *retiring = (struct ZZ9KBase *)(base); \
+  retiring->closing_core = 1U; \
+  retiring->dispatcher_reap_close = 1U; \
+  retiring->dispatcher_stop_requested = 1U; \
+} while (0)
+#define ZZ9K_LIB_REAP_FORGET_OPENER(base, opener) \
+  zz9k_lib_unlink_opener_locked((struct ZZ9KBase *)(base), \
+                                (struct ZZ9KOpener *)(opener))
 #define ZZ9K_LIB_REAP_NODE_SUCC(node) (((const struct Node *)(node))->ln_Succ)
 #define ZZ9K_LIB_REAP_RELEASE_OPENER(base, opener) \
   zz9k_lib_opener_reap_locked((struct ZZ9KBase *)(base), \
@@ -182,7 +208,7 @@ static void zz9k_lib_dispatcher_stop(struct ZZ9KBase *base);
   ReleaseSemaphore(&((struct ZZ9KBase *)(base))->lock)
 #define ZZ9K_LIB_REAP_BACKOFF(base) do { \
   ZZ9K_LIB_REAP_UNLOCK(base); \
-  Delay(1); \
+  zz9k_lib_wait_vblank(); \
   ZZ9K_LIB_REAP_LOCK(base); \
 } while (0)
 #define ZZ9K_LIB_REAP_STOP_DISPATCHER(base) \
@@ -682,6 +708,49 @@ zz9k_lib_vblank_server(REG(a1, struct ZZ9KBase *base))
 }
 ZZ9K_LIB_INT_SERVER_FRAME(zz9k_lib_vblank_isr, zz9k_lib_vblank_server);
 
+/* One shot used when a bare Exec Task has no timer port. SIGF_SINGLE is
+ * Exec's single-event signal; clear it before arming, wait on it alone,
+ * and do not call anything that may wait between arming and Wait(). */
+static ULONG __attribute__((used))
+zz9k_lib_wait_vblank_server(REG(a1, struct Task **waiter))
+{
+  struct Task *task = *waiter;
+
+  if (task) {
+    *waiter = 0;
+    Signal(task, SIGF_SINGLE);
+  }
+  return 0;
+}
+
+ULONG zz9k_lib_wait_vblank_isr(void);
+ZZ9K_LIB_INT_SERVER_FRAME(zz9k_lib_wait_vblank_isr, zz9k_lib_wait_vblank_server);
+
+static void zz9k_lib_wait_vblank(void)
+{
+  struct Task *waiter = FindTask(0);
+  struct Interrupt irq = {0};
+
+  irq.is_Node.ln_Type = NT_INTERRUPT;
+  irq.is_Node.ln_Name = (char *)"zz9k.library wait";
+  irq.is_Data = &waiter;
+  irq.is_Code = (void *)zz9k_lib_wait_vblank_isr;
+  Forbid();
+  (void)SetSignal(0, SIGF_SINGLE);
+  AddIntServer(INTB_VERTB, &irq);
+  Wait(SIGF_SINGLE);
+  RemIntServer(INTB_VERTB, &irq);
+  Permit();
+}
+
+static int zz9k_lib_wait_release_tick(ZZ9KLibrary *library, void *user_data)
+{
+  (void)library;
+  (void)user_data;
+  zz9k_lib_wait_vblank();
+  return ZZ9K_STATUS_OK;
+}
+
 static void zz9k_lib_task_stamp_read(struct Task *task, ZZ9KTaskStamp *out)
 {
   out->task = task;
@@ -951,9 +1020,10 @@ static int zz9k_lib_sync_call_submit(void *opaque, void *record)
   struct ZZ9KOpener *opener;
   int status;
 
-  opener = zz9k_lib_find_opener_locked(base, call->task, 0);
-  status = ZZ9KSetClientId(&base->core,
-                           opener ? opener->lease.client_id : 0U);
+  opener = call->release_client_id ? 0 :
+      zz9k_lib_find_opener_locked(base, call->task, 0);
+  status = ZZ9KSetClientId(&base->core, opener && !opener->dead ?
+                           opener->lease.client_id : call->release_client_id);
   if (status == ZZ9K_STATUS_OK) {
     status = ZZ9KCallAsync(&base->core, &call->async, call->request,
                            zz9k_lib_sync_call_notify, call);
@@ -1000,7 +1070,7 @@ static int zz9k_lib_sync_call_fallback(void *record)
 {
   struct ZZ9KSyncCall *call = (struct ZZ9KSyncCall *)record;
 
-  Delay(1);
+  zz9k_lib_wait_vblank();
   call->fallback_ticks++;
   return call->fallback_ticks >= call->timeout_ticks
              ? ZZ9K_STATUS_TIMEOUT
@@ -1063,64 +1133,23 @@ static void zz9k_lib_signal_dispatcher_start_locked(struct ZZ9KBase *base,
   }
 }
 
-static void zz9k_lib_signal_dispatcher_stop(struct Task *task,
-                                            ULONG signal_mask)
-{
-  if (task && signal_mask) {
-    Signal(task, signal_mask);
-  }
-}
-
 static void zz9k_lib_dispatcher_proc(void)
 {
-  struct Process *process;
-  struct ZZ9KBase *base;
+  struct Process *process = (struct Process *)FindTask(0);
+  struct ZZ9KBase *base = (struct ZZ9KBase *)process->pr_Task.tc_UserData;
   struct Task *stop_task;
-  BYTE signal_bit;
+  BYTE signal_bit = AllocSignal(-1);
   ULONG signal_mask;
-  ULONG stop_signal_mask;
   int status;
   unsigned int lock_misses = 0U;
 
-  process = (struct Process *)FindTask(0);
-  base = (struct ZZ9KBase *)process->pr_Task.tc_UserData;
-  signal_bit = AllocSignal(-1);
-  if (!base || signal_bit < 0) {
-    if (base) {
-      ObtainSemaphore(&base->lock);
-      base->dispatcher_process = 0;
-      base->dispatcher_starting = 0;
-      zz9k_lib_signal_dispatcher_start_locked(base,
-          ZZ9K_STATUS_NO_MEMORY);
-      stop_task = base->dispatcher_stop_task;
-      stop_signal_mask = base->dispatcher_stop_signal_mask;
-      base->dispatcher_stop_task = 0;
-      base->dispatcher_stop_signal_mask = 0;
-      ReleaseSemaphore(&base->lock);
-      zz9k_lib_signal_dispatcher_stop(stop_task, stop_signal_mask);
-    }
-    return;
-  }
-
-  signal_mask = 1UL << signal_bit;
   ObtainSemaphore(&base->lock);
-  if (base->dispatcher_stop_requested) {
-    base->dispatcher_process = 0;
-    base->dispatcher_starting = 0;
-    zz9k_lib_signal_dispatcher_start_locked(base,
-        ZZ9K_STATUS_CANCELLED);
-    stop_task = base->dispatcher_stop_task;
-    stop_signal_mask = base->dispatcher_stop_signal_mask;
-    base->dispatcher_stop_task = 0;
-    base->dispatcher_stop_signal_mask = 0;
-    ReleaseSemaphore(&base->lock);
-    zz9k_lib_signal_dispatcher_stop(stop_task, stop_signal_mask);
-    FreeSignal(signal_bit);
-    return;
+  if (signal_bit < 0 || base->dispatcher_stop_requested) {
+    status = signal_bit < 0 ? ZZ9K_STATUS_NO_MEMORY : ZZ9K_STATUS_CANCELLED;
+    goto exit;
   }
-
+  signal_mask = 1UL << signal_bit;
   base->dispatcher_task = (struct Task *)process;
-  base->dispatcher_signal_bit = signal_bit;
   base->dispatcher_signal_mask = signal_mask;
   base->irq_task = (struct Task *)process;
   base->irq_signal_mask = signal_mask;
@@ -1134,59 +1163,57 @@ static void zz9k_lib_dispatcher_proc(void)
       base->irq_enabled = 1;
     }
   }
-  if (status != ZZ9K_STATUS_OK) {
-    zz9k_lib_irq_remove_locked(base);
-    zz9k_lib_vblank_remove_locked(base);
-    base->dispatcher_process = 0;
-    base->dispatcher_task = 0;
-    base->dispatcher_signal_bit = -1;
-    base->dispatcher_signal_mask = 0;
-    base->dispatcher_starting = 0;
-    base->irq_task = 0;
-    base->irq_signal_mask = 0;
-    zz9k_lib_signal_dispatcher_start_locked(base, status);
-    ReleaseSemaphore(&base->lock);
-    FreeSignal(signal_bit);
-    return;
-  }
+  if (status != ZZ9K_STATUS_OK) goto exit;
+
   base->dispatcher_running = 1;
   base->dispatcher_starting = 0;
   zz9k_lib_signal_dispatcher_start_locked(base, ZZ9K_STATUS_OK);
   ReleaseSemaphore(&base->lock);
 
   Signal((struct Task *)process, signal_mask);
-
   for (;;) {
-    ULONG signals;
+    ULONG signals = Wait(signal_mask | SIGBREAKF_CTRL_C);
 
-    signals = Wait(signal_mask | SIGBREAKF_CTRL_C);
-    if (signals & SIGBREAKF_CTRL_C) {
-      break;
-    }
-    if (zz9k_lib_dispatcher_wake(base, &base->lock, &lock_misses)) {
+    if (signals & SIGBREAKF_CTRL_C ||
+        zz9k_lib_dispatcher_wake(base, &base->lock, &lock_misses)) {
       break;
     }
   }
-
   ObtainSemaphore(&base->lock);
-  zz9k_lib_irq_disable_locked(base);
-  zz9k_lib_irq_remove_locked(base);
-  zz9k_lib_vblank_remove_locked(base);
+
+exit:
+  zz9k_lib_irq_stop_locked(base);
+  base->irq_task = 0;
+  base->irq_signal_mask = 0;
+  if (signal_bit >= 0) FreeSignal(signal_bit);
+  if (base->dispatcher_reap_close) {
+    /* The reaper owned the last private reference. It cannot join
+     * itself. No further polls or interrupts can use this transport. */
+    ZZ9KClose(&base->core);
+    base->dispatcher_start_failed = 0;
+  }
+
+  /* With no further blocking calls, publish exit and return straight
+   * to the DOS process trampoline before a waiter can expunge the
+   * library. In particular, do not Permit() in resident code here. */
+  Forbid();
+  if (base->dispatcher_starting) {
+    zz9k_lib_signal_dispatcher_start_locked(base, status);
+  }
+  stop_task = base->dispatcher_stop_task;
+  base->dispatcher_stop_task = 0;
   base->dispatcher_process = 0;
   base->dispatcher_task = 0;
-  base->dispatcher_signal_bit = -1;
   base->dispatcher_signal_mask = 0;
   base->dispatcher_running = 0;
   base->dispatcher_starting = 0;
   base->dispatcher_stop_requested = 0;
-  stop_task = base->dispatcher_stop_task;
-  stop_signal_mask = base->dispatcher_stop_signal_mask;
-  base->dispatcher_stop_task = 0;
-  base->dispatcher_stop_signal_mask = 0;
+  if (base->dispatcher_reap_close) {
+    base->dispatcher_reap_close = 0;
+    base->closing_core = 0;
+  }
   ReleaseSemaphore(&base->lock);
-
-  zz9k_lib_signal_dispatcher_stop(stop_task, stop_signal_mask);
-  FreeSignal(signal_bit);
+  if (stop_task) Signal(stop_task, SIGF_SINGLE);
 }
 
 static int zz9k_lib_dispatcher_ensure(struct ZZ9KBase *base)
@@ -1200,25 +1227,25 @@ static int zz9k_lib_dispatcher_ensure(struct ZZ9KBase *base)
     return ZZ9K_STATUS_BAD_REQUEST;
   }
 
+  ObtainSemaphore(&base->dispatcher_launch);
+  ObtainSemaphore(&base->lock);
+  if (!base->core.ctx || base->closing_core ||
+      base->dispatcher_stop_requested) {
+    status = ZZ9K_STATUS_BUSY;
+    goto done;
+  }
+  if (base->dispatcher_running) {
+    status = ZZ9K_STATUS_OK;
+    goto done;
+  }
+
   signal_bit = AllocSignal(-1);
   if (signal_bit < 0) {
-    return ZZ9K_STATUS_NO_MEMORY;
+    status = ZZ9K_STATUS_NO_MEMORY;
+    goto done;
   }
   signal_mask = 1UL << signal_bit;
-
-  ObtainSemaphore(&base->lock);
-  if (base->dispatcher_process || base->dispatcher_running ||
-      base->dispatcher_starting) {
-    ReleaseSemaphore(&base->lock);
-    FreeSignal(signal_bit);
-    return ZZ9K_STATUS_OK;
-  }
-
-  if (!base->core.ctx) {
-    ReleaseSemaphore(&base->lock);
-    FreeSignal(signal_bit);
-    return ZZ9K_STATUS_UNSUPPORTED;
-  }
+  (void)SetSignal(0, signal_mask);
 
   base->dispatcher_start_task = FindTask(0);
   base->dispatcher_start_signal_mask = signal_mask;
@@ -1241,9 +1268,9 @@ static int zz9k_lib_dispatcher_ensure(struct ZZ9KBase *base)
     base->dispatcher_start_signal_mask = 0;
     base->dispatcher_start_status = ZZ9K_STATUS_NO_MEMORY;
     base->dispatcher_starting = 0;
-    ReleaseSemaphore(&base->lock);
     FreeSignal(signal_bit);
-    return ZZ9K_STATUS_NO_MEMORY;
+    status = ZZ9K_STATUS_NO_MEMORY;
+    goto done;
   }
 
   base->dispatcher_process = process;
@@ -1255,12 +1282,10 @@ static int zz9k_lib_dispatcher_ensure(struct ZZ9KBase *base)
   status = base->dispatcher_start_status;
   base->dispatcher_start_task = 0;
   base->dispatcher_start_signal_mask = 0;
-  if (status != ZZ9K_STATUS_OK && !base->dispatcher_running) {
-    base->dispatcher_process = 0;
-  }
-  ReleaseSemaphore(&base->lock);
-
   FreeSignal(signal_bit);
+done:
+  ReleaseSemaphore(&base->lock);
+  ReleaseSemaphore(&base->dispatcher_launch);
   return status;
 }
 
@@ -1283,50 +1308,26 @@ static void zz9k_lib_sync_call_ensure_dispatcher(void *opaque)
 
 static void zz9k_lib_dispatcher_stop(struct ZZ9KBase *base)
 {
-  BYTE signal_bit;
-  ULONG signal_mask;
-  int should_wait;
+  struct Task *task = FindTask(0);
+  struct Process *process;
 
-  if (!base) {
+  ObtainSemaphore(&base->lock);
+  process = base->dispatcher_process;
+  if (!process) {
+    ReleaseSemaphore(&base->lock);
     return;
   }
 
-  signal_bit = AllocSignal(-1);
-  signal_mask = signal_bit >= 0 ? (1UL << signal_bit) : 0;
-  if (signal_mask) (void)SetSignal(0, signal_mask);
-  should_wait = 0;
-
-  ObtainSemaphore(&base->lock);
-  if (base->dispatcher_process || base->dispatcher_running ||
-      base->dispatcher_starting) {
-    base->dispatcher_stop_requested = 1;
-    should_wait = 1;
-    if (signal_bit >= 0) {
-      base->dispatcher_stop_task = FindTask(0);
-      base->dispatcher_stop_signal_mask = signal_mask;
-    }
-    if (base->dispatcher_task) {
-      Signal(base->dispatcher_task, SIGBREAKF_CTRL_C);
-    }
-  }
+  /* Drop the transport lock before sleeping. Forbid keeps exit from
+   * running between that unlock and arming the one-shot signal. */
+  Forbid();
+  base->dispatcher_stop_requested = 1;
   ReleaseSemaphore(&base->lock);
-
-  if (should_wait && signal_bit >= 0) {
-    Wait(signal_mask);
-  } else if (should_wait) {
-    /* No spare signal. Wait for the worker to detach before closing its
-     * transport, without holding the semaphore it needs to exit. */
-    for (;;) {
-      ObtainSemaphore(&base->lock);
-      should_wait = base->dispatcher_process != 0;
-      ReleaseSemaphore(&base->lock);
-      if (!should_wait) break;
-      Delay(1);
-    }
-  }
-  if (signal_bit >= 0) {
-    FreeSignal(signal_bit);
-  }
+  (void)SetSignal(0, SIGF_SINGLE);
+  base->dispatcher_stop_task = task;
+  Signal(&process->pr_Task, SIGBREAKF_CTRL_C);
+  Wait(SIGF_SINGLE);
+  Permit();
 }
 
 static int zz9k_lib_open_core_locked(struct ZZ9KBase *base)
@@ -1352,12 +1353,11 @@ static int zz9k_lib_open_core_locked(struct ZZ9KBase *base)
   return status;
 }
 
-static struct ZZ9KOpener *zz9k_lib_find_opener_locked(
-    struct ZZ9KBase *base, struct Task *task, struct ZZ9KOpener **previous);
-
 static int zz9k_lib_enter(struct ZZ9KBase *base)
 {
   struct ZZ9KOpener *opener;
+  struct Task *task = FindTask(0);
+  ZZ9KTaskStamp stamp;
   int status;
 
   if (!base) {
@@ -1365,11 +1365,25 @@ static int zz9k_lib_enter(struct ZZ9KBase *base)
   }
 
   ObtainSemaphore(&base->lock);
-  status = zz9k_lib_open_core_locked(base);
-  if (status == ZZ9K_STATUS_OK) {
-    opener = zz9k_lib_find_opener_locked(base, FindTask(0), 0);
-    status = ZZ9KSetClientId(&base->core,
-                             opener ? opener->lease.client_id : 0U);
+  opener = zz9k_lib_find_opener_locked(base, task, 0);
+  if (opener) {
+    zz9k_lib_task_stamp_read(task, &stamp);
+    if (zz9k_lib_opener_stale(opener->dead, &opener->stamp, &stamp)) {
+      opener->dead = 1U;
+      opener = 0;
+    }
+  }
+  if (base->closing_core || (opener && (opener->closing ||
+                                        opener->release_pending))) {
+    status = ZZ9K_STATUS_BUSY;
+  } else if (base->parent && !opener) {
+    status = ZZ9K_STATUS_NOT_FOUND;
+  } else {
+    status = zz9k_lib_open_core_locked(base);
+    if (status == ZZ9K_STATUS_OK) {
+      status = ZZ9KSetClientId(&base->core,
+                               opener ? opener->lease.client_id : 0U);
+    }
   }
   if (status != ZZ9K_STATUS_OK) {
     ReleaseSemaphore(&base->lock);
@@ -1406,20 +1420,22 @@ static struct ZZ9KOpener *zz9k_lib_find_opener_locked(
 static uint16_t zz9k_lib_allocate_client_id_locked(
     struct ZZ9KBase *base);
 
-static int zz9k_lib_retain(struct ZZ9KBase *base)
+/* Only genuine OpenLibrary calls count on the public base. An explicit
+ * default handle shares that opener's existing firmware lease. */
+static int zz9k_lib_retain_locked(struct ZZ9KBase *base, int card,
+                                    struct ZZ9KOpener **out)
 {
   struct ZZ9KOpener *opener;
   struct Task *task = FindTask(0);
   ZZ9KTaskStamp stamp;
-  int status = ZZ9K_STATUS_OK;
+  int counted = !card || base->parent;
 
-  zz9k_lib_task_stamp_read(task, &stamp);
-  ObtainSemaphore(&base->lock);
-  if (base->closing_core || base->library.lib_OpenCnt == UINT16_MAX) {
-    status = ZZ9K_STATUS_BUSY;
-    goto done;
+  if (base->closing_core ||
+      (counted && base->library.lib_OpenCnt == UINT16_MAX)) {
+    return ZZ9K_STATUS_BUSY;
   }
 
+  zz9k_lib_task_stamp_read(task, &stamp);
   opener = zz9k_lib_find_opener_locked(base, task, 0);
   if (opener && zz9k_lib_opener_stale(opener->dead, &opener->stamp, &stamp)) {
     /* Exec reused the address. Leave the old lease for the reaper. */
@@ -1427,39 +1443,41 @@ static int zz9k_lib_retain(struct ZZ9KBase *base)
     opener->dead = 1U;
     opener = 0;
   }
-  if (opener) {
-    status = ZZ9KClientLeaseRetain(&opener->lease);
-  } else {
+  if (card && !base->parent && !opener) return ZZ9K_STATUS_NOT_FOUND;
+  if (opener && (opener->closing || opener->release_pending ||
+                 (card && opener->card_references == UINT32_MAX))) {
+    return ZZ9K_STATUS_BUSY;
+  }
+  if (!opener) {
     uint16_t client_id = zz9k_lib_allocate_client_id_locked(base);
 
-    if (client_id == 0U) {
-      status = ZZ9K_STATUS_BUSY;
-      goto done;
-    }
+    if (client_id == 0U) return ZZ9K_STATUS_BUSY;
     opener = (struct ZZ9KOpener *)AllocVec(sizeof(*opener),
                                             MEMF_PUBLIC | MEMF_CLEAR);
-    if (!opener) {
-      status = ZZ9K_STATUS_NO_MEMORY;
-      goto done;
-    }
+    if (!opener) return ZZ9K_STATUS_NO_MEMORY;
     opener->task = task;
     opener->stamp = stamp;
-    ZZ9KClientLeaseInit(&opener->lease, client_id);
+    opener->lease.client_id = client_id;
     opener->next = base->openers;
     base->openers = opener;
   }
-  if (status == ZZ9K_STATUS_OK) {
-    base->library.lib_OpenCnt++;
-    base->library.lib_Flags &= (uint8_t)~LIBF_DELEXP;
-  }
-done:
-  ReleaseSemaphore(&base->lock);
-  return status;
+  if (card) opener->card_references++;
+  else opener->lease.references++;
+  if (counted) base->library.lib_OpenCnt++;
+  if (!card) base->library.lib_Flags &= (uint8_t)~LIBF_DELEXP;
+  if (out) *out = opener;
+  return ZZ9K_STATUS_OK;
 }
 
 static struct ZZ9KBase *zz9k_lib_open(REG(a6, struct ZZ9KBase *base))
 {
-  return base && zz9k_lib_retain(base) == ZZ9K_STATUS_OK ? base : 0;
+  int status;
+
+  if (!base || base->parent) return 0;
+  ObtainSemaphore(&base->lock);
+  status = zz9k_lib_retain_locked(base, 0, 0);
+  ReleaseSemaphore(&base->lock);
+  return status == ZZ9K_STATUS_OK ? base : 0;
 }
 
 static uint16_t zz9k_lib_allocate_client_id_locked(struct ZZ9KBase *base)
@@ -1491,80 +1509,121 @@ static uint16_t zz9k_lib_allocate_client_id_locked(struct ZZ9KBase *base)
   return 0U;
 }
 
+static void zz9k_lib_unlink_opener_locked(struct ZZ9KBase *base,
+                                          struct ZZ9KOpener *opener)
+{
+  struct ZZ9KOpener **link = &base->openers;
+
+  while (*link != opener) link = &(*link)->next;
+  *link = opener->next;
+  FreeVec(opener);
+}
+
+static int zz9k_lib_card_drop_locked(struct ZZ9KBase *base,
+                                      struct ZZ9KOpener *opener,
+                                      uint32_t count, int status)
+{
+  int last = zz9k_lib_card_drop_counts(&opener->card_references,
+      base->parent ? &base->library.lib_OpenCnt : 0, count, status);
+
+  if (base->parent && opener->card_references == 0U) {
+    zz9k_lib_unlink_opener_locked(base, opener);
+  }
+  if (last) base->closing_core = 1U;
+  return last;
+}
+
+static void zz9k_lib_init_release(ZZ9KRequest *request)
+{
+  memset(request, 0, sizeof(*request));
+  request->entry.opcode = ZZ9K_OP_CLIENT_RELEASE;
+  request->entry.flags = ZZ9K_ENTRY_INLINE_PAYLOAD;
+}
+
+static int zz9k_lib_release_client(struct ZZ9KBase *base, uint16_t client_id)
+{
+  ZZ9KRequest request;
+  ZZ9KMailboxEntry reply;
+
+  zz9k_lib_init_release(&request);
+  return zz9k_lib_run_sync_call(base, &request, &reply,
+                                ZZ9K_DEFAULT_TIMEOUT_TICKS, client_id);
+}
+
+/* Legacy CloseLibrary has no retry result and must work from a Task with
+ * no free signals. Use the polled client release with an Exec tick waiter. */
+static int zz9k_lib_release_client_locked(struct ZZ9KBase *base,
+                                            uint16_t client_id)
+{
+  ZZ9KRequest request;
+  ZZ9KMailboxEntry reply;
+  int status;
+
+  if (!base->core.ctx) return ZZ9K_STATUS_OK;
+  zz9k_lib_init_release(&request);
+  (void)ZZ9KSetEventWaiter(&base->core, zz9k_lib_wait_release_tick, 0);
+  (void)ZZ9KSetClientId(&base->core, client_id);
+  status = ZZ9KCall(&base->core, &request, &reply, ZZ9K_DEFAULT_TIMEOUT_TICKS);
+  (void)ZZ9KSetClientId(&base->core, 0U);
+  (void)ZZ9KSetEventWaiter(&base->core, 0, 0);
+  return status;
+}
+
+static void zz9k_lib_finish_close(struct ZZ9KBase *base)
+{
+  zz9k_lib_reap_final_close(base);
+  ObtainSemaphore(&base->lock);
+  zz9k_lib_irq_stop_locked(base);
+  ZZ9KClose(&base->core);
+  base->dispatcher_start_failed = 0U;
+  base->closing_core = 0U;
+  ReleaseSemaphore(&base->lock);
+}
+
 static BPTR zz9k_lib_close(REG(a6, struct ZZ9KBase *base))
 {
-  BPTR segment;
   struct ZZ9KOpener *opener;
-  struct ZZ9KOpener *previous;
-  struct Task *task;
-  int release_opener;
-  int action;
   int last;
 
-  if (!base || base->library.lib_OpenCnt == 0) return 0;
-  task = FindTask(0);
+  if (!base || base->parent) return 0;
   ObtainSemaphore(&base->lock);
-  opener = zz9k_lib_find_opener_locked(base, task, &previous);
-  if (!opener) {
+  opener = zz9k_lib_find_opener_locked(base, FindTask(0), 0);
+  if (!opener || opener->lease.references == 0U || opener->closing) {
     ReleaseSemaphore(&base->lock);
     return 0;
   }
-  action = zz9k_lib_opener_close_action(opener->dead,
-                                        opener->lease.references);
-  release_opener = action == ZZ9K_OPENER_CLOSE_RELEASE;
-  if (action == ZZ9K_OPENER_CLOSE_LEAVE_TO_REAPER) {
-    /* The service task already took this record, for instance because the
-     * task changed its own name. It releases the client id and frees it. */
-    opener->lease.references = 0U;
-  } else if (!release_opener) {
-    opener->lease.references--;
-  } else {
+
+  if (zz9k_lib_opener_close_action(opener->dead, opener->lease.references) ==
+      ZZ9K_OPENER_CLOSE_RELEASE) {
     opener->closing = 1U;
-    /*
-     * Keep the closing opener linked until the firmware has quiesced its
-     * resources, but never hold the transport lock over a BUSY retry.  Each
-     * zz9k_lib_call submits, polls, and waits with the lock released.
-     */
-    opener->lease.references = 0U;
-    ReleaseSemaphore(&base->lock);
     if (base->core.ctx) {
-      ZZ9KRequest request;
-      ZZ9KMailboxEntry reply;
       int status;
 
-      memset(&request, 0, sizeof(request));
-      request.entry.opcode = ZZ9K_OP_CLIENT_RELEASE;
-      request.entry.flags = ZZ9K_ENTRY_INLINE_PAYLOAD;
       do {
-        status = zz9k_lib_call(base, &request, &reply,
-                               ZZ9K_DEFAULT_TIMEOUT_TICKS);
+        ReleaseSemaphore(&base->lock);
+        status = zz9k_lib_release_client(base, opener->lease.client_id);
+        ObtainSemaphore(&base->lock);
+        if (status == ZZ9K_STATUS_NO_MEMORY) {
+          status = zz9k_lib_release_client_locked(base, opener->lease.client_id);
+        }
+        if (status == ZZ9K_STATUS_BUSY) {
+          ReleaseSemaphore(&base->lock);
+          zz9k_lib_wait_vblank();
+          ObtainSemaphore(&base->lock);
+        }
       } while (status == ZZ9K_STATUS_BUSY);
     }
-    ObtainSemaphore(&base->lock);
+    zz9k_lib_unlink_opener_locked(base, opener);
+  } else {
+    opener->lease.references--;
   }
-  if (release_opener) {
-    /* The list may have gained openers while the lock was released for
-     * the BUSY retries; unlink through a fresh predecessor. */
-    if (zz9k_lib_find_opener_locked(base, task, &previous) == opener) {
-      if (previous) previous->next = opener->next;
-      else base->openers = opener->next;
-    }
-  }
+
   last = --base->library.lib_OpenCnt == 0;
   if (last) base->closing_core = 1U;
   ReleaseSemaphore(&base->lock);
-  if (release_opener) FreeVec(opener);
   if (last) {
-    zz9k_lib_reap_final_close(base);
-    ObtainSemaphore(&base->lock);
-    zz9k_lib_irq_stop_locked(base);
-    ZZ9KClose(&base->core);
-    base->closing_core = 0U;
-    ReleaseSemaphore(&base->lock);
-    if (!base->parent && (base->library.lib_Flags & LIBF_DELEXP)) {
-      segment = zz9k_lib_expunge(base);
-      return segment;
-    }
+    zz9k_lib_finish_close(base);
+    if (base->library.lib_Flags & LIBF_DELEXP) return zz9k_lib_expunge(base);
   }
   return 0;
 }
@@ -1578,6 +1637,7 @@ static void zz9k_lib_free_base(struct ZZ9KBase *base)
 static BPTR zz9k_lib_expunge(REG(a6, struct ZZ9KBase *base))
 {
   BPTR segment;
+  struct ZZ9KBase *board;
 
   if (!base || base->parent) {
     return 0;
@@ -1587,10 +1647,17 @@ static BPTR zz9k_lib_expunge(REG(a6, struct ZZ9KBase *base))
     return 0;
   }
 
+  /* The Exec expunge vector may not wait. A private dispatcher clears
+   * these guards with rescheduling forbidden immediately before return. */
+  for (board = base->boards; board; board = board->next_board) {
+    if (board->library.lib_OpenCnt || board->closing_core ||
+        board->dispatcher_process) {
+      base->library.lib_Flags |= LIBF_DELEXP;
+      return 0;
+    }
+  }
   Remove((struct Node *)base);
-  while (base->boards) {
-    struct ZZ9KBase *board = base->boards;
-
+  while ((board = base->boards) != 0) {
     base->boards = board->next_board;
     zz9k_lib_free_base(board);
   }
@@ -1659,8 +1726,8 @@ static struct ZZ9KBase *zz9k_lib_make_base(void)
   base->library.lib_IdString = (APTR)ZZ9K_LIBRARY_ID_STRING;
   base->last_open_status = ZZ9K_STATUS_OK;
   base->irq_signal_bit = -1;
-  base->dispatcher_signal_bit = -1;
   InitSemaphore(&base->lock);
+  InitSemaphore(&base->dispatcher_launch);
   ZZ9KInit(&base->core);
   return base;
 }
@@ -1670,8 +1737,10 @@ static int zz9k_lib_open_board(REG(a6, struct ZZ9KBase *base),
                                REG(a0, struct Library **card))
 {
   struct ZZ9KBase *target;
+  struct ZZ9KOpener *opener;
   ZZ9KBoard board;
   int is_default;
+  int last;
   int status;
 
   if (!card) return ZZ9K_STATUS_BAD_REQUEST;
@@ -1681,13 +1750,20 @@ static int zz9k_lib_open_board(REG(a6, struct ZZ9KBase *base),
   status = zz9k_resident_find_board(address, &board, &is_default);
   if (status != ZZ9K_STATUS_OK) return status;
 
-  /* Pin the public resident while a private base is in use. */
-  status = zz9k_lib_retain(base);
-  if (status != ZZ9K_STATUS_OK) return status;
-
+  /* The caller keeps its genuine public reference until CloseBoard. */
   target = base;
   if (!is_default) {
+    struct Task *task = FindTask(0);
+    ZZ9KTaskStamp stamp;
+
+    zz9k_lib_task_stamp_read(task, &stamp);
     ObtainSemaphore(&base->lock);
+    opener = zz9k_lib_find_opener_locked(base, task, 0);
+    if (!opener || !opener->lease.references || opener->closing ||
+        zz9k_lib_opener_stale(opener->dead, &opener->stamp, &stamp)) {
+      ReleaseSemaphore(&base->lock);
+      return ZZ9K_STATUS_NOT_FOUND;
+    }
     for (target = base->boards; target; target = target->next_board) {
       if (target->selected_board.board_addr == address) break;
     }
@@ -1701,33 +1777,32 @@ static int zz9k_lib_open_board(REG(a6, struct ZZ9KBase *base),
       }
     }
     ReleaseSemaphore(&base->lock);
-    if (!target) {
-      (void)zz9k_lib_close(base);
-      return ZZ9K_STATUS_NO_MEMORY;
-    }
-    status = zz9k_lib_retain(target);
-    if (status != ZZ9K_STATUS_OK) {
-      (void)zz9k_lib_close(base);
-      return status;
-    }
+    if (!target) return ZZ9K_STATUS_NO_MEMORY;
   }
 
   /* Attaching a second board must not touch the default mailbox. */
   ObtainSemaphore(&target->lock);
+  status = zz9k_lib_retain_locked(target, 1, &opener);
+  if (status != ZZ9K_STATUS_OK) {
+    ReleaseSemaphore(&target->lock);
+    return status;
+  }
   status = zz9k_lib_open_core_locked(target);
   if (status == ZZ9K_STATUS_OK) {
-    struct ZZ9KOpener *opener = zz9k_lib_find_opener_locked(target, FindTask(0), 0);
-
-    opener->card_references++;
+    /* Start the owner check even if the caller never submits a request. */
+    ReleaseSemaphore(&target->lock);
+    status = zz9k_lib_dispatcher_ensure(target);
+    ObtainSemaphore(&target->lock);
   }
-  ReleaseSemaphore(&target->lock);
   if (status != ZZ9K_STATUS_OK) {
-    if (target != base) (void)zz9k_lib_close(target);
-    (void)zz9k_lib_close(base);
+    last = zz9k_lib_card_drop_locked(target, opener, 1U, ZZ9K_STATUS_OK);
+    ReleaseSemaphore(&target->lock);
+    if (last) zz9k_lib_finish_close(target);
     return status;
   }
 
   *card = &target->library;
+  ReleaseSemaphore(&target->lock);
   return ZZ9K_STATUS_OK;
 }
 
@@ -1738,7 +1813,8 @@ static int zz9k_lib_close_board(REG(a6, struct ZZ9KBase *base),
   struct ZZ9KOpener *opener;
   struct Task *task;
   ZZ9KTaskStamp stamp;
-  int opened;
+  int status = ZZ9K_STATUS_OK;
+  int last = 0;
 
   if (!base || base->parent || !card) return ZZ9K_STATUS_BAD_REQUEST;
 
@@ -1757,15 +1833,24 @@ static int zz9k_lib_close_board(REG(a6, struct ZZ9KBase *base),
   zz9k_lib_task_stamp_read(task, &stamp);
   ObtainSemaphore(&target->lock);
   opener = zz9k_lib_find_opener_locked(target, task, 0);
-  opened = opener && zz9k_lib_card_close_reference(
-      &opener->card_references, opener->dead, opener->closing,
-      &opener->stamp, &stamp);
+  if (!opener || !zz9k_lib_card_close_allowed(
+      opener->card_references, opener->dead, opener->closing,
+      &opener->stamp, &stamp)) {
+    ReleaseSemaphore(&target->lock);
+    return ZZ9K_STATUS_NOT_FOUND;
+  }
+  if (target->parent && opener->card_references == 1U) {
+    opener->closing = 1U;
+    ReleaseSemaphore(&target->lock);
+    status = zz9k_lib_release_client(target, opener->lease.client_id);
+    ObtainSemaphore(&target->lock);
+    opener->closing = 0U;
+    opener->release_pending = status != ZZ9K_STATUS_OK;
+  }
+  last = zz9k_lib_card_drop_locked(target, opener, 1U, status);
   ReleaseSemaphore(&target->lock);
-  if (!opened) return ZZ9K_STATUS_NOT_FOUND;
-
-  if (target != base) (void)zz9k_lib_close(target);
-  (void)zz9k_lib_close(base);
-  return ZZ9K_STATUS_OK;
+  if (last) zz9k_lib_finish_close(target);
+  return status;
 }
 
 static int zz9k_lib_query_caps(REG(a6, struct ZZ9KBase *base),
@@ -1809,10 +1894,11 @@ static int zz9k_lib_ping(REG(a6, struct ZZ9KBase *base),
   return status;
 }
 
-static int zz9k_lib_call(REG(a6, struct ZZ9KBase *base),
-                         REG(a0, ZZ9KRequest *request),
-                         REG(a1, ZZ9KMailboxEntry *reply),
-                         REG(d0, uint32_t timeout_ticks))
+static int zz9k_lib_run_sync_call(struct ZZ9KBase *base,
+                                  const ZZ9KRequest *request,
+                                  ZZ9KMailboxEntry *reply,
+                                  uint32_t timeout_ticks,
+                                  uint16_t release_client_id)
 {
   struct ZZ9KSyncCall call;
   int status;
@@ -1826,6 +1912,7 @@ static int zz9k_lib_call(REG(a6, struct ZZ9KBase *base),
   call.request = request;
   call.task = FindTask(0);
   call.timeout_ticks = timeout_ticks;
+  call.release_client_id = release_client_id;
   call.signal_bit = AllocSignal(-1);
   if (call.signal_bit < 0) {
     return ZZ9K_STATUS_NO_MEMORY;
@@ -1835,13 +1922,19 @@ static int zz9k_lib_call(REG(a6, struct ZZ9KBase *base),
   (void)zz9k_lib_timer_wait_open(&call.busy_timer);
   (void)zz9k_lib_timer_wait_open(&call.deadline_timer);
 
-  status = zz9k_lib_enter(base);
+  status = release_client_id ? ZZ9K_STATUS_OK : zz9k_lib_enter(base);
   if (status == ZZ9K_STATUS_OK) {
-    zz9k_lib_leave(base);
+    if (!release_client_id) zz9k_lib_leave(base);
     status = zz9k_lib_sync_call(base, &base->lock, &call);
   }
   if (call.async.completed) {
     *reply = call.async.reply;
+    /* Older firmware has no client release operation. An explicit reply
+     * saying so is terminal; a local error before submission is not. */
+    if (release_client_id && status == ZZ9K_STATUS_UNSUPPORTED &&
+        reply->status == ZZ9K_STATUS_UNSUPPORTED) {
+      status = ZZ9K_STATUS_OK;
+    }
   }
 
   zz9k_lib_timer_wait_disarm(&call.busy_timer, &call.busy_armed);
@@ -1851,6 +1944,14 @@ static int zz9k_lib_call(REG(a6, struct ZZ9KBase *base),
   zz9k_lib_timer_wait_close(&call.deadline_timer);
   FreeSignal(call.signal_bit);
   return status;
+}
+
+static int zz9k_lib_call(REG(a6, struct ZZ9KBase *base),
+                         REG(a0, ZZ9KRequest *request),
+                         REG(a1, ZZ9KMailboxEntry *reply),
+                         REG(d0, uint32_t timeout_ticks))
+{
+  return zz9k_lib_run_sync_call(base, request, reply, timeout_ticks, 0U);
 }
 
 static int zz9k_lib_call_async(REG(a6, struct ZZ9KBase *base),
@@ -2708,38 +2809,11 @@ static int zz9k_lib_query_palette(REG(a6, struct ZZ9KBase *base),
   return status;
 }
 
-/* Releases the client id of an opener whose task is gone, as the final
- * CloseLibrary would, but without lowering the library's open count: that
- * count was raised by the dead task and no CloseLibrary will lower it, and
- * lowering it here could reach zero while this task still runs. Returns 1
- * once the record is gone, 0 while the firmware still answers BUSY. */
 static int zz9k_lib_opener_reap_locked(struct ZZ9KBase *base,
                                         struct ZZ9KOpener *opener)
 {
-  struct ZZ9KOpener **link;
-
-  if (base->core.ctx) {
-    ZZ9KRequest request;
-    ZZ9KMailboxEntry reply;
-    int status;
-
-    memset(&request, 0, sizeof(request));
-    request.entry.opcode = ZZ9K_OP_CLIENT_RELEASE;
-    request.entry.flags = ZZ9K_ENTRY_INLINE_PAYLOAD;
-    (void)ZZ9KSetClientId(&base->core, opener->lease.client_id);
-    status = ZZ9KCall(&base->core, &request, &reply,
-                      ZZ9K_DEFAULT_TIMEOUT_TICKS);
-    (void)ZZ9KSetClientId(&base->core, 0U);
-    /* The firmware still has worker activity for this client; the service
-     * task offers the release again, and the last close retries it. */
-    if (status == ZZ9K_STATUS_BUSY) return 0;
-  }
-  for (link = &base->openers; *link; link = &(*link)->next) {
-    if (*link == opener) {
-      *link = opener->next;
-      FreeVec(opener);
-      return 1;
-    }
-  }
-  return 1;
+  /* BUSY means the firmware still has work for this client; retry on
+   * the next service pass instead of freeing the opener early. */
+  return zz9k_lib_release_client_locked(base, opener->lease.client_id) !=
+      ZZ9K_STATUS_BUSY;
 }

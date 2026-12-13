@@ -57,18 +57,14 @@ static inline int zz9k_lib_opener_stale(int dead, const ZZ9KTaskStamp *recorded,
   return dead || !zz9k_task_stamp_equal(recorded, current);
 }
 
-/* An explicit close consumes only a reference held by this live task. */
-static inline int zz9k_lib_card_close_reference(uint32_t *references,
-                                                int dead, int closing,
-                                                const ZZ9KTaskStamp *recorded,
-                                                const ZZ9KTaskStamp *current)
+/* Validate before release, leaving the reference intact until it commits. */
+static inline int zz9k_lib_card_close_allowed(uint32_t references,
+                                               int dead, int closing,
+                                               const ZZ9KTaskStamp *recorded,
+                                               const ZZ9KTaskStamp *current)
 {
-  if (closing || *references == 0U ||
-      zz9k_lib_opener_stale(dead, recorded, current)) {
-    return 0;
-  }
-  --*references;
-  return 1;
+  return references != 0U && !closing &&
+         !zz9k_lib_opener_stale(dead, recorded, current);
 }
 
 enum {
