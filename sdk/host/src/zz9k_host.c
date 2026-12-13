@@ -67,6 +67,10 @@ struct Library *ZZ9KBase;
 #include <libraries/expansion.h>
 #include <proto/exec.h>
 #include <proto/expansion.h>
+#include "zz9k_board_probe.h"
+#if defined(ZZ9K_HOST_LIBRARY_BUILD)
+#include "zz9k_host_resident.h"
+#endif
 #include <exec/interrupts.h>
 #include <exec/tasks.h>
 #include <exec/ports.h>
@@ -93,9 +97,8 @@ struct ExpansionBase *ExpansionBase;
  * this tentative definition merges with (and yields to) whatever DOSBase a
  * given link target already provides -- libnix startup for normal tools,
  * clib2 for the amissl os3 build, or the resident library's own copy -- and
- * supplies the symbol for any consumer that provides none.
- * zz9k_sync_wait_timeout_ms() opens dos.library itself and save/restores this
- * base around the call. */
+ * supplies the symbol for any consumer that provides none. GetVar uses the
+ * local DOSBase in zz9k_env_u32, so another card's call cannot replace it. */
 struct DosLibrary *DOSBase;
 #endif
 void zz9k_audio_ring_cache_flush(const volatile void *address, uint32_t length)
@@ -566,23 +569,17 @@ static int zz9k_parse_env_u32(const char *text, uint32_t *value)
 uint32_t zz9k_env_u32(const char *name, uint32_t fallback)
 {
 #if ZZ9K_HOST_AMIGA
-  struct DosLibrary *previous_dos_base;
-  struct Library *dos_base;
+  struct DosLibrary *DOSBase;
   UBYTE buf[16];
   LONG len;
   uint32_t value;
 
-  dos_base = OpenLibrary((CONST_STRPTR)"dos.library", 0);
-  if (!dos_base) {
+  DOSBase = (struct DosLibrary *)OpenLibrary((CONST_STRPTR)"dos.library", 0);
+  if (!DOSBase) {
     return fallback;
   }
-  previous_dos_base = DOSBase;
-  DOSBase = (struct DosLibrary *)dos_base;
-
   len = GetVar((CONST_STRPTR)name, buf, (LONG)sizeof(buf) - 1, 0);
-
-  DOSBase = previous_dos_base;
-  CloseLibrary(dos_base);
+  CloseLibrary((struct Library *)DOSBase);
 
   if (len > 0 && len < (LONG)sizeof(buf)) {
     buf[len] = '\0';
@@ -1012,6 +1009,83 @@ static uint16_t zz9k_read_reg16(uint32_t board_addr, uint32_t offset)
 }
 #endif
 
+#if ZZ9K_HOST_AMIGA
+static int zz9k_walk_boards(int (*visit)(void *, const ZZ9KBoard *, int),
+                            void *user)
+{
+  struct ExpansionBase *ExpansionBase;
+  static const uint16_t products[] = {ZZ9K_PRODUCT_Z3, ZZ9K_PRODUCT_Z2};
+  unsigned i;
+
+  ExpansionBase =
+      (struct ExpansionBase *)OpenLibrary((CONST_STRPTR)"expansion.library", 0);
+  if (!ExpansionBase) {
+    return ZZ9K_STATUS_IO_ERROR;
+  }
+  for (i = 0U; i < sizeof(products) / sizeof(products[0]); ++i) {
+    struct ConfigDev *dev = 0;
+    while ((dev = FindConfigDev(dev, ZZ9K_MNT_MANUFACTURER, products[i]))) {
+      const ZZ9KBoard board = {
+        (uint32_t)(uintptr_t)dev->cd_BoardAddr, dev->cd_BoardSize,
+        products[i], products[i] == ZZ9K_PRODUCT_Z3 ? 3U : 2U, 0U
+      };
+
+      if (visit(user, &board, (dev->cd_Flags & CDF_SHUTUP) != 0)) {
+        goto done;
+      }
+    }
+  }
+done:
+  CloseLibrary((struct Library *)ExpansionBase);
+  return ZZ9K_STATUS_OK;
+}
+
+struct ZZ9KBoardVisit {
+  ZZ9KBoardVisitor visit;
+  void *user;
+};
+
+static int zz9k_visit_board(void *user, const ZZ9KBoard *board, int shut_up)
+{
+  const struct ZZ9KBoardVisit *state = (const struct ZZ9KBoardVisit *)user;
+  ZZ9KBoardInfo info = {*board, 0U};
+
+  zz9k_probe_board(&info, shut_up, zz9k_read_reg16);
+  state->visit(state->user, &info);
+  return 0;
+}
+
+#if defined(ZZ9K_HOST_LIBRARY_BUILD)
+int zz9k_resident_find_board(uint32_t address, ZZ9KBoard *board,
+                             int *is_default)
+{
+  struct ZZ9KBoardSelection sel = {
+    address, board, ZZ9K_STATUS_NOT_FOUND, 1, 0
+  };
+  int status = zz9k_walk_boards(zz9k_select_board, &sel);
+
+  *is_default = sel.is_default;
+  return status == ZZ9K_STATUS_OK ? sel.status : status;
+}
+#endif
+#endif
+
+int zz9k_visit_boards(ZZ9KBoardVisitor visit, void *user)
+{
+  if (!visit) {
+    return ZZ9K_STATUS_BAD_REQUEST;
+  }
+
+#if ZZ9K_HOST_AMIGA
+  struct ZZ9KBoardVisit state = {visit, user};
+
+  return zz9k_walk_boards(zz9k_visit_board, &state);
+#else
+  (void)user;
+  return ZZ9K_STATUS_UNSUPPORTED;
+#endif
+}
+
 int zz9k_find_board(ZZ9KBoard *board)
 {
 #if ZZ9K_HOST_AMIGA
@@ -1136,12 +1210,53 @@ static const ZZ9KLibraryTransport zz9k_library_lvo_transport = {
 };
 #endif
 
+#if ZZ9K_HOST_AMIGA
+static int zz9k_open_raw_board(ZZ9KContext **ctx, const ZZ9KBoard *board)
+{
+  uint32_t mailbox_addr;
+  volatile ZZ9KMailboxDescriptor *mailbox;
+  int status;
+
+  if (zz9k_read_reg16(board->board_addr, ZZ9K_REG_SDK_MAGIC) !=
+      ZZ9K_REG_SDK_MAGIC_VALUE) {
+    return ZZ9K_STATUS_UNSUPPORTED;
+  }
+
+  mailbox_addr =
+      ((uint32_t)zz9k_read_reg16(board->board_addr, ZZ9K_REG_SDK_MAILBOX_HI)
+       << 16) |
+      zz9k_read_reg16(board->board_addr, ZZ9K_REG_SDK_MAILBOX_LO);
+  mailbox = (volatile ZZ9KMailboxDescriptor *)zz9k_arm_range_to_board_ptr(
+      board->board_addr, board->board_size, mailbox_addr,
+      ZZ9K_MAILBOX_DESCRIPTOR_SIZE);
+  if (!mailbox) {
+    return ZZ9K_STATUS_UNSUPPORTED;
+  }
+
+  status = zz9k_attach_mailbox(
+      ctx, board, mailbox,
+      zz9k_z3_register_window_reg16(board, ZZ9K_REG_SDK_DOORBELL), 0);
+  if (status == ZZ9K_STATUS_OK &&
+      ((*ctx)->capability_bits & ZZ9K_CAP_IRQ_COMPLETION) != 0U) {
+    (*ctx)->sdk_irq_control = zz9k_reg16(board->board_addr,
+                                         ZZ9K_REG_SDK_IRQ_ACK);
+  }
+  return status;
+}
+
+#if defined(ZZ9K_HOST_LIBRARY_BUILD)
+int zz9k_resident_open_board(ZZ9KContext **ctx, const ZZ9KBoard *board)
+{
+  *ctx = 0;
+  return zz9k_open_raw_board(ctx, board);
+}
+#endif
+#endif
+
 int zz9k_open(ZZ9KContext **ctx)
 {
 #if ZZ9K_HOST_AMIGA
   ZZ9KBoard board;
-  uint32_t mailbox_addr;
-  volatile ZZ9KMailboxDescriptor *mailbox;
   int status;
 #endif
 
@@ -1202,31 +1317,7 @@ int zz9k_open(ZZ9KContext **ctx)
     return status;
   }
 
-  if (zz9k_read_reg16(board.board_addr, ZZ9K_REG_SDK_MAGIC) !=
-      ZZ9K_REG_SDK_MAGIC_VALUE) {
-    return ZZ9K_STATUS_UNSUPPORTED;
-  }
-
-  mailbox_addr =
-      ((uint32_t)zz9k_read_reg16(board.board_addr, ZZ9K_REG_SDK_MAILBOX_HI)
-       << 16) |
-      zz9k_read_reg16(board.board_addr, ZZ9K_REG_SDK_MAILBOX_LO);
-  mailbox = (volatile ZZ9KMailboxDescriptor *)zz9k_arm_range_to_board_ptr(
-      board.board_addr, board.board_size, mailbox_addr,
-      ZZ9K_MAILBOX_DESCRIPTOR_SIZE);
-  if (!mailbox) {
-    return ZZ9K_STATUS_UNSUPPORTED;
-  }
-
-  status = zz9k_attach_mailbox(
-      ctx, &board, mailbox,
-      zz9k_z3_register_window_reg16(&board, ZZ9K_REG_SDK_DOORBELL), 0);
-  if (status == ZZ9K_STATUS_OK && *ctx &&
-      ((*ctx)->capability_bits & ZZ9K_CAP_IRQ_COMPLETION) != 0U) {
-    (*ctx)->sdk_irq_control = zz9k_reg16(board.board_addr,
-                                         ZZ9K_REG_SDK_IRQ_ACK);
-  }
-  return status;
+  return zz9k_open_raw_board(ctx, &board);
 #else
   if (zz9k_library_transport_for_test) {
     const ZZ9KLibraryTransport *transport = zz9k_library_transport_for_test;

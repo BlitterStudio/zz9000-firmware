@@ -9,6 +9,7 @@
 #include "zz9k/host.h"
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 static volatile uint16_t *reg16(uint32_t board_addr, uint32_t offset)
 {
@@ -326,7 +327,43 @@ static void print_diag_memory(const ZZ9KDiagMemoryInfo *memory)
          (unsigned long)memory->allocator_invalid_slots);
 }
 
-int main(void)
+static void print_board(void *user, const ZZ9KBoardInfo *info)
+{
+  unsigned *count = (unsigned *)user;
+  const ZZ9KBoard *board = &info->board;
+
+  printf("Zorro %s 0x%08lx size=0x%08lx",
+         board->zorro_version == 3U ? "III" : "II",
+         (unsigned long)board->board_addr, (unsigned long)board->board_size);
+  if ((info->flags & ZZ9K_BOARD_HAS_SDK) != 0U) {
+    printf(" SDK register=0x%04x AX=%s\n",
+           (unsigned)(board->firmware_version >> 16),
+           (info->flags & ZZ9K_BOARD_HAS_AX) != 0U ? "present" : "absent");
+  } else {
+    puts((info->flags & ZZ9K_BOARD_PROBED) != 0U
+             ? " SDK magic not found; AX unknown"
+             : " aperture not probed; AX unknown");
+  }
+  ++*count;
+}
+
+static int print_boards(void)
+{
+  unsigned count = 0U;
+  int status = zz9k_visit_boards(print_board, &count);
+
+  if (status != ZZ9K_STATUS_OK) {
+    printf("zz9k-info: board scan failed: %s (%d)\n",
+           zz9k_status_name(status), status);
+    return 1;
+  }
+  if (count == 0U) {
+    puts("zz9k-info: no ZZ9000 boards found");
+  }
+  return 0;
+}
+
+int main(int argc, char **argv)
 {
   ZZ9KContext *ctx = 0;
   ZZ9KCaps caps;
@@ -336,6 +373,14 @@ int main(void)
   ZZ9KApertureLayout layout;
   ZZ9KDiagMemoryInfo memory;
   int status;
+
+  if (argc == 2 && strcmp(argv[1], "--boards") == 0) {
+    return print_boards();
+  }
+  if (argc > 1) {
+    fputs("Usage: zz9k-info [--boards]\n", stderr);
+    return 1;
+  }
 
   printf("zz9k-info: opening SDK mailbox\n");
   fflush(stdout);

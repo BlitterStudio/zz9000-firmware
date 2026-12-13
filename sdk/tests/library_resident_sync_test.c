@@ -975,6 +975,7 @@ static void test_opener_ownership_rules(void)
 {
   ZZ9KTaskStamp recorded;
   ZZ9KTaskStamp now;
+  uint32_t card_refs = 1U;
 
   memset(&recorded, 0, sizeof(recorded));
   recorded.task = (const void *)(uintptr_t)0x1000U;
@@ -992,6 +993,19 @@ static void test_opener_ownership_rules(void)
   now.name = (const void *)(uintptr_t)0x3000U;
   expect(zz9k_lib_opener_stale(0, &recorded, &now),
          "Open shared a record made by another task at this address");
+
+  expect(!zz9k_lib_card_close_reference(&card_refs, 0, 0, &recorded, &now) &&
+             card_refs == 1U,
+         "replacement task consumed the prior owner's card reference");
+  expect(!zz9k_lib_card_close_reference(&card_refs, 1, 0, &recorded, &recorded) &&
+             !zz9k_lib_card_close_reference(&card_refs, 0, 1, &recorded, &recorded) &&
+             card_refs == 1U,
+         "card close took a reference from another close or reaper");
+  expect(zz9k_lib_card_close_reference(&card_refs, 0, 0, &recorded, &recorded) &&
+             card_refs == 0U,
+         "card close did not consume the live owner's reference");
+  expect(!zz9k_lib_card_close_reference(&card_refs, 0, 0, &recorded, &recorded),
+         "card close accepted an ordinary OpenLibrary reference");
 
   /* CloseLibrary: only the last reference releases, and a record the
    * service task already took is left to it. */

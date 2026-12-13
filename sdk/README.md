@@ -6,6 +6,13 @@ DataTypes classes, public headers, examples and AmigaGuide manuals.
 Applications use the library and the headers to send requests to the services
 of matching ZZ9000 firmware.
 
+`zz9k-info --boards` lists every ZZ9000 AutoConfig entry with its bus,
+address, aperture size and AX presence when the SDK registers can be read.
+It does not open a mailbox or require `zz9k.library`. Entries without SDK
+magic or a probeable aperture report AX as unknown. The address identifies
+the entry for this boot; it is not a permanent card ID. Without `--boards`,
+`zz9k-info` still reports diagnostics for the default board.
+
 This is the BlitterStudio continuation of the original MNT ZZ9000 ARM SDK
 (<https://source.mnt.re/amiga/zz9000-sdk>), which showed how to launch code on
 the ZZ9000 ARM processor. It is maintained independently and is not affiliated

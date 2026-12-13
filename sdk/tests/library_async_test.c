@@ -1251,6 +1251,61 @@ static int test_async_call_completes_matching_request(void)
   return 0;
 }
 
+static int test_two_boards_isolate_mailboxes(void)
+{
+  struct TestMailbox mailbox[2];
+  ZZ9KLibrary library[2];
+  ZZ9KAsyncRequest cancelled[2] = {{0}};
+  ZZ9KAsyncRequest pending[2] = {{0}};
+  ZZ9KRequest request = {0};
+  uint32_t done;
+  unsigned i;
+
+  request.entry.opcode = ZZ9K_OP_PING;
+  request.entry.flags = ZZ9K_ENTRY_INLINE_PAYLOAD;
+  request.entry.payload_len = 1U;
+  for (i = 0; i < 2; ++i) {
+    request.entry.payload.inline_data[0] = (uint8_t)('A' + i);
+    init_mailbox(&mailbox[i]);
+    ZZ9KInit(&library[i]);
+    if (attach_library(&library[i], &mailbox[i]) != 0) return 1;
+    if (ZZ9KCallAsync(&library[i], &cancelled[i], &request, 0, 0) !=
+        ZZ9K_STATUS_QUEUED) return 2;
+    if (ZZ9KCallAsync(&library[i], &pending[i], &request, 0, 0) !=
+        ZZ9K_STATUS_QUEUED) return 3;
+    if (mailbox[i].request_ring[1].payload[0] != (uint8_t)('A' + i)) return 4;
+  }
+  if (cancelled[0].request_id != cancelled[1].request_id ||
+      pending[0].request_id != pending[1].request_id) return 5;
+  if (ZZ9KCancelAsync(&library[0], &cancelled[1]) != ZZ9K_STATUS_NOT_FOUND ||
+      ZZ9KCancelAsync(&library[0], &cancelled[0]) != ZZ9K_STATUS_OK) return 6;
+
+  /* A late completion of A's cancelled ID must not touch B's open call. */
+  prepare_completion_at(&mailbox[0], 0, cancelled[0].request_id,
+                        ZZ9K_OP_PING, ZZ9K_STATUS_OK, 1U);
+  if (ZZ9KPoll(&library[0], 4, &done) != ZZ9K_STATUS_OK ||
+      cancelled[0].status != ZZ9K_STATUS_CANCELLED ||
+      !cancelled[1].queued) return 7;
+  ZZ9KClose(&library[0]);
+  if (!pending[0].completed || pending[0].status != ZZ9K_STATUS_CANCELLED ||
+      !pending[1].queued || !cancelled[1].queued) return 8;
+
+  /* B works after A closes, even when the requests completed out of order. */
+  prepare_completion_at(&mailbox[1], 0, pending[1].request_id,
+                        ZZ9K_OP_PING, ZZ9K_STATUS_OK, 1U);
+  mailbox[1].completion_ring[0].payload[0] = 'b';
+  prepare_completion_at(&mailbox[1], 1, cancelled[1].request_id,
+                        ZZ9K_OP_PING, ZZ9K_STATUS_OK, 1U);
+  mailbox[1].completion_ring[1].payload[0] = 'c';
+  if (ZZ9KPoll(&library[1], 4, &done) != ZZ9K_STATUS_OK || done != 2U ||
+      !pending[1].completed || pending[1].reply.payload.inline_data[0] != 'b' ||
+      !cancelled[1].completed || cancelled[1].reply.payload.inline_data[0] != 'c') {
+    return 9;
+  }
+  ZZ9KClose(&library[1]);
+  return 0;
+}
+
 static int test_cancel_async_completes_locally_and_ignores_late_reply(void)
 {
   struct TestMailbox mailbox;
@@ -2107,6 +2162,9 @@ int main(void)
 
   result = test_async_call_completes_matching_request();
   if (result) return 33 + result;
+
+  result = test_two_boards_isolate_mailboxes();
+  if (result) return 160 + result;
 
   result = test_cancel_async_completes_locally_and_ignores_late_reply();
   if (result) return 50 + result;
