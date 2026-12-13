@@ -698,7 +698,13 @@ not serve either request answers `AAR_E_NOSYS`.
 **Display.** A WINDOW or SCALED grant names off-screen buffers. Firmware
 does not point scanout at them, and records presentation when the client
 acknowledges a completed flip. Direct scanout records it when the new
-address is latched. `aar_display_wait_vblank` waits for the ZZ9000 blank
+address is latched. Each display leases the pages of its front, back and
+optional spare buffers separately. Apps can open windows at the same time
+when those pages are disjoint, even if a window's front and back are in
+different memory pools. An open that would share buffer pages with another
+app returns `AAR_E_BUSY`.
+
+`aar_display_wait_vblank` waits for the ZZ9000 blank
 when the card scans out the app's display. For WINDOW or SCALED displays it
 asks the client and can return `AAR_E_NOSYS`, unless the client set
 `AAR_DISP_REPLY_SCANOUT` in the `DISPLAY_OPEN` reply flags. Then

@@ -772,16 +772,14 @@ __attribute__((weak)) void zzapp_kernel_park_kind(zzapp_kernel_t *kernel,
 	(void)kind;
 }
 
-__attribute__((weak)) int zzapp_kernel_surface_bind(zzapp_kernel_t *kernel,
-						      uint32_t pid,
-						      uint32_t generation,
-						      uint32_t base,
-						      uint32_t bytes)
+__attribute__((weak)) int zzapp_kernel_surface_bind(
+	zzapp_kernel_t *kernel, uint32_t pid, uint32_t generation,
+	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS], uint32_t bytes)
 {
 	(void)kernel;
 	(void)pid;
 	(void)generation;
-	return base != 0U && bytes != 0U ? 0 : -1;
+	return buffers[0] != 0U && bytes != 0U ? 0 : -1;
 }
 __attribute__((weak)) void zzapp_kernel_surface_unbind(
 	zzapp_kernel_t *kernel, uint32_t pid)
@@ -1603,14 +1601,13 @@ static void revoke_surface_grants(void)
 	}
 }
 
-static int grant_surface_buffers(uint32_t front, uint32_t back,
-				 uint32_t spare, uint32_t bytes)
+static int grant_surface_buffers(
+	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS], uint32_t bytes)
 {
 	struct zzapp_service_runtime *state = current_runtime();
-	uint32_t buffers[3] = { front, back, spare };
 	uint32_t i;
 
-	for (i = 0U; i < 3U; i++) {
+	for (i = 0U; i < ZZAPP_KERNEL_SURFACE_BUFFERS; i++) {
 		if (buffers[i] == 0U)
 			continue;
 		if (grant_user_buffer(buffers[i], bytes,
@@ -4941,41 +4938,18 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	}
 	if (source == front || source == back)
 		source = 0U;
-	if (grant_surface_buffers(front, back, spare, bytes) != AAR_OK) {
+	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS] = { front, back, spare };
+
+	if (zzapp_kernel_surface_bind(zzapp_runtime_kernel(), service_pid(),
+				      zzapp_services_generation(), buffers,
+				      bytes) != 0) {
+		release_unbound_back(back);
+		return AAR_E_BUSY;
+	}
+	if (grant_surface_buffers(buffers, bytes) != AAR_OK) {
+		zzapp_kernel_surface_unbind(zzapp_runtime_kernel(), service_pid());
 		release_unbound_back(back);
 		return AAR_E_NOMEM;
-	}
-	{
-		uint32_t buffers[3] = { front, back, spare };
-		uint32_t lease_base = front;
-		uint64_t lease_end = (uint64_t)front + bytes;
-		uint32_t lease_bytes;
-		uint32_t i;
-
-		for (i = 1U; i < 3U; i++) {
-			if (buffers[i] == 0U)
-				continue;
-			if (buffers[i] < lease_base)
-				lease_base = buffers[i];
-			if ((uint64_t)buffers[i] + bytes > lease_end)
-				lease_end = (uint64_t)buffers[i] + bytes;
-		}
-		if (lease_end > UINT32_MAX) {
-			revoke_surface_grants();
-			release_unbound_back(back);
-			return AAR_E_INVAL;
-		}
-		lease_base &= ~(ZZAPP_KERNEL_PAGE_BYTES - 1U);
-		lease_bytes = ((uint32_t)lease_end - lease_base +
-			       ZZAPP_KERNEL_PAGE_BYTES - 1U) &
-			~(ZZAPP_KERNEL_PAGE_BYTES - 1U);
-		if (zzapp_kernel_surface_bind(zzapp_runtime_kernel(), service_pid(),
-					      zzapp_services_generation(), lease_base,
-					      lease_bytes) != 0) {
-			revoke_surface_grants();
-			release_unbound_back(back);
-			return AAR_E_BUSY;
-		}
 	}
 
 	state->display_width = width;
