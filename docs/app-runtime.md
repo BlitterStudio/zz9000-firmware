@@ -1085,7 +1085,7 @@ blocks of a claim are:
 | service | 48 KiB: 1 KiB scratch, 2 KiB palette (shadow and stage), 4 KiB console input, 8 KiB log, 32 KiB console output ring | first scratch, palette, console or log use | `RELEASE` |
 | data | 8 KiB steps up to 256 KiB | first file read or write | `RELEASE` (a growth replaces it, but not while a request still names it, below) |
 | audio ring | 40 KiB at 22,050 Hz (8,192 frames); 72 KiB at 44,100 or 48,000 Hz (16,384 frames). Each is `0x80 + frames * 4` bytes rounded to 8 KiB. | `aar_audio_open` | the audio close, once it is answered, and exit on the card route. On the AHI route the client maps the ring, so a close that was not posted, not answered or answered with an error, an exit without a close and a quarantined claim keep it until `RELEASE` |
-| load buffer | 72 KiB: 64 KiB staging, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, or at the end of the claim |
+| load buffer | 72 KiB: 64 KiB staging, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, when the loader refuses `LOAD_BEGIN` (the claim stays), or at the end of the claim |
 
 A spin app with no services costs 16 KiB. A console app costs 64 KiB. A game
 that reads files costs up to 320 KiB before audio, or up to 360 KiB with a
@@ -1357,8 +1357,12 @@ also takes a 16 MiB staging block of class `APP` (`ZZAPP_FILE_MAX`), subject
 to the [card-pool class cap](memory-map.md#adding-a-fixed-range).
 When the pool cannot give the block and another claim still holds its staging,
 `LOAD_BEGIN` answers `SDK_STATUS_BUSY` and the claim stays `CLAIMED`: the
-client asks again once a load has finished. When no other claim holds staging
-the claim ends with reason `MEMORY`. `LOAD_CHUNK` places
+client asks again once a load has finished. When no other claim holds staging,
+or the host-visible heap cannot give the load buffer, `LOAD_BEGIN` is refused
+with reason `MEMORY` and the claim also stays `CLAIMED`, holding nothing for
+the load: the client may send `LOAD_BEGIN` again or release the claim. Each
+`LOAD_BEGIN` starts without a reason, so a later refusal of the same claim
+does not report the reason of an earlier one. `LOAD_CHUNK` places
 `length` bytes from offset 0 of the load buffer at `file_off` of the image;
 nothing is invalidated, because the buffer is cacheable memory. `LOAD_END`
 commits the image on its first step, all or nothing and before any zeroing
