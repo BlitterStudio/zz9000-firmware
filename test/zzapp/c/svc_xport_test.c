@@ -1227,19 +1227,24 @@ static void test_load_refused(void)
 	reset_all();
 	service_test_loader_begin_hook = begin_hook;
 	rec = claim(&c, &handle);
-	/* The load buffer cannot be had: LOAD_BEGIN is refused with the reason,
-	 * the claim ends, and the shell stays for the client to release. */
+	/* The load buffer cannot be had: LOAD_BEGIN is refused with the reason
+	 * and the claim stays CLAIMED, holding only its pair, for the client to
+	 * load again or release. */
 	heap.fail_after = 0;
 	CHECK(deferred(ZZAPP_OP_LOAD_BEGIN, handle, 0U, 0U, reply, &len) ==
 	      SDK_STATUS_NO_MEMORY);
 	CHECK(len == ZZAPP_REFUSAL_CODE_REPLY_BYTES);
 	CHECK(zzapp_get_be32(reply + ZZAPP_REFUSAL_REASON) == AAR_REASON_MEMORY);
 	CHECK(zzapp_get_be32(reply + ZZAPP_REFUSAL_CODE) == (uint32_t)-AAR_E_NOMEM);
-	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_RECLAIMED);
-	CHECK(word(&c, AAR_CB_STATE) == AAR_STATE_IDLE);
+	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_LIVE);
+	CHECK(word(&c, AAR_CB_STATE) == AAR_STATE_CLAIMED);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, NULL) == 0);
 	CHECK(heap.live == 1U);
 	heap.fail_after = -1;
+	/* A claim that never loaded releases at once (a reload on the same claim
+	 * is covered by admission_test). */
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_FREE);
 	CHECK(heap.live == 0U);
 }
 

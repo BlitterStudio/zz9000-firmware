@@ -7480,6 +7480,9 @@ static void run_deferred(zzapp_rec_t *rec)
 			discard_deferred_run(rec);
 			return;
 		}
+		/* A refused LOAD_BEGIN keeps the claim, so a reason from an
+		 * earlier attempt must not answer this one. */
+		rec->claim.refusal_reason = AAR_REASON_NONE;
 		rc = zzapp_loader_set_generation(aar_handle_generation(rec->hdr.handle));
 		if (rc != AAR_OK) {
 			if (rc == AAR_E_INVAL)
@@ -7487,20 +7490,22 @@ static void run_deferred(zzapp_rec_t *rec)
 			break;
 		}
 		/* The load buffer (staging, then argv) lives until START has
-		 * read argv, or the claim ends. */
+		 * read argv, or the claim ends. A refusal here or from the
+		 * loader leaves the claim CLAIMED and holding nothing for the
+		 * load: the client may try again or release it. */
 		rc = zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_LOAD,
 					     ZZAPP_LOAD_BUFFER_BYTES, &load);
 		if (rc != AAR_OK) {
-			end_claim = 1;
+			if (rc == AAR_E_NOMEM)
+				rec->claim.refusal_reason = AAR_REASON_MEMORY;
 			break;
 		}
 		rc = zzapp_loader_begin();
 		if (rc != AAR_OK) {
 			(void)zzapp_xport_block_free(rec, ZZAPP_XPORT_BLOCK_LOAD);
-			if (rc == AAR_E_NOMEM || rc == AAR_E_NORESOURCE)
-				/* The staging block could not be had: the claim
-				 * ends and its record and tables go back. */
-				end_claim = 1;
+			if ((rc == AAR_E_NOMEM || rc == AAR_E_NORESOURCE) &&
+			    rec->claim.refusal_reason == AAR_REASON_NONE)
+				rec->claim.refusal_reason = AAR_REASON_MEMORY;
 			break;
 		}
 		publish_state = ZZAPP_ST_LOADING;

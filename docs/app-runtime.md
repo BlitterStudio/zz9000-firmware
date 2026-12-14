@@ -1357,8 +1357,12 @@ also takes a 16 MiB staging block of class `APP` (`ZZAPP_FILE_MAX`), subject
 to the [card-pool class cap](memory-map.md#adding-a-fixed-range).
 When the pool cannot give the block and another claim still holds its staging,
 `LOAD_BEGIN` answers `SDK_STATUS_BUSY` and the claim stays `CLAIMED`: the
-client asks again once a load has finished. When no other claim holds staging
-the claim ends with reason `MEMORY`. `LOAD_CHUNK` places
+client asks again once a load has finished. When no other claim holds staging,
+or the host-visible heap cannot give the load buffer, `LOAD_BEGIN` is refused
+with reason `MEMORY` and the claim also stays `CLAIMED`, holding nothing for
+the load: the client may send `LOAD_BEGIN` again or release the claim. Each
+`LOAD_BEGIN` starts without a reason, so a later refusal of the same claim
+does not report the reason of an earlier one. `LOAD_CHUNK` places
 `length` bytes from offset 0 of the load buffer at `file_off` of the image;
 nothing is invalidated, because the buffer is cacheable memory. `LOAD_END`
 commits the image on its first step, all or nothing and before any zeroing
