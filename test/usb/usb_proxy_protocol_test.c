@@ -185,6 +185,32 @@ int main(void)
               entry[2] == 0 && entry[3] == 0);
     }
 
+    {
+        uint32_t reset[2];
+
+        /* Clear-halt resets the one endpoint it names. */
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0000, 0x0082, reset);
+        CHECK(reset[0] == 0 && reset[1] == (1U << 2));
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0000, 0x0001, reset);
+        CHECK(reset[0] == (1U << 1) && reset[1] == 0);
+        /* Clearing another feature resets nothing. */
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0001, 0x0082, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        /* SET_CONFIGURATION resets every endpoint, also for config 0. */
+        zzusb_toggles_reset_by(0x00, 0x09, 0x0001, 0, reset);
+        CHECK(reset[0] == 0xffffU && reset[1] == 0xffffU);
+        zzusb_toggles_reset_by(0x00, 0x09, 0x0000, 0, reset);
+        CHECK(reset[0] == 0xffffU && reset[1] == 0xffffU);
+        /* SET_INTERFACE, a class request with bRequest 9 and
+         * GET_CONFIGURATION reset nothing. */
+        zzusb_toggles_reset_by(0x01, 0x0b, 0x0001, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        zzusb_toggles_reset_by(0x21, 0x09, 0x0200, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        zzusb_toggles_reset_by(0x80, 0x08, 0x0000, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+    }
+
     make_valid_control(&cmd, &ext);
     CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
           ZZUSB_STATUS_OK);

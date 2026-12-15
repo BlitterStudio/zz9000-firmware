@@ -1095,24 +1095,20 @@ static uint16_t control_xfer_complete(volatile struct ZZUSBCommand *cmd,
         }
 
         /*
-         * CLEAR_FEATURE(ENDPOINT_HALT): bmRequestType=0x02 (standard,
-         * endpoint recipient, host-to-device), bRequest=0x01,
-         * wValue=0x0000 (ENDPOINT_HALT), wIndex encodes endpoint
-         * number in bits 0-3 and direction (IN=1) in bit 7.
-         *
-         * The device resets its toggle to DATA0 on a successful
-         * clear-halt. If we don't mirror that in our per-address
-         * toggle cache, the next bulk/interrupt transfer on the
-         * endpoint will use the stale toggle value — which looks
-         * like a DATA0/DATA1 mismatch and fails. Mass-storage
-         * STALL recovery stops working after the first halt.
+         * A clear-halt or a SET_CONFIGURATION returns device toggles to
+         * DATA0. If the per-address cache does not follow, the next bulk
+         * transfer on the endpoint uses the stale toggle, which looks like
+         * a DATA0/DATA1 mismatch and fails. Mass-storage STALL recovery
+         * stopped working after the first halt for this reason, and a
+         * device configured again without a new address would hit it too.
          */
-        if (setup->requesttype == 0x02 && setup->request == 0x01 &&
-            setup->value == 0x0000 &&
-            dev_addr >= 0 && dev_addr < 128) {
-            int clr_ep  = setup->index & 0x0f;
-            int clr_dir = (setup->index & 0x80) ? 1 : 0;
-            toggle_bits[dev_addr][clr_dir] &= ~(1U << clr_ep);
+        if (dev_addr >= 0 && dev_addr < 128) {
+            uint32_t reset[2];
+
+            zzusb_toggles_reset_by(setup->requesttype, setup->request,
+                                   setup->value, setup->index, reset);
+            toggle_bits[dev_addr][0] &= ~reset[0];
+            toggle_bits[dev_addr][1] &= ~reset[1];
         }
         return ZZUSB_STATUS_OK;
     }
