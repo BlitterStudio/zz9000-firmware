@@ -158,6 +158,17 @@ periodic commands and ISO commands use normalized powers-of-two intervals throug
 ISO accepts high-speed endpoints or full-speed split endpoints. Low-speed ISO is
 invalid.
 
+Firmware keeps the data toggle of control and bulk endpoints per device
+address and endpoint, and follows the standard requests that reset it on the
+device. After a successful `SET_ADDRESS` both the old and the new address start
+at DATA0, after `CLEAR_FEATURE(ENDPOINT_HALT)` the named endpoint does, and
+after `SET_CONFIGURATION` every endpoint of the device does. `SET_INTERFACE`
+resets only the endpoints of that interface, which firmware cannot tell from
+the request, so it leaves the toggles alone. A host that selects an alternate
+setting with bulk endpoints it has used before sends `RETIRE_EP` for each of
+them. A root port reset, a detach and a controller recovery clear every
+toggle.
+
 ## Persistent interrupt queues and event source
 
 `PERIODIC_ARM` creates or reuses an endpoint keyed by epoch, device generation,

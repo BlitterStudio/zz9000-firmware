@@ -228,6 +228,27 @@ static inline void zzusb_ready_put_entry(uint8_t *entry, uint16_t address,
     entry[1] = (uint8_t)((endpoint & 0x0f) | (direction & 0x80));
     put_be16(&entry[2], generation);
 }
+
+/*
+ * The endpoints whose data toggle a successful standard control request
+ * returns to DATA0 on the device, one bit per endpoint number, for OUT
+ * (reset[0]) and IN (reset[1]). CLEAR_FEATURE(ENDPOINT_HALT) resets the
+ * endpoint it names (USB 2.0 9.4.5); SET_CONFIGURATION resets every endpoint
+ * of the device (9.4.7). SET_INTERFACE resets only the endpoints of that
+ * interface, which firmware cannot tell from the request, so it resets
+ * nothing here. SET_ADDRESS moves the device and is handled on its own.
+ */
+static inline void zzusb_toggles_reset_by(uint8_t requesttype,
+                                          uint8_t request, uint16_t value,
+                                          uint16_t index, uint32_t reset[2]) {
+    reset[0] = 0;
+    reset[1] = 0;
+    if (requesttype == 0x02 && request == 0x01 && value == 0x0000)
+        reset[(index & 0x80) ? 1 : 0] = 1U << (index & 0x0f);
+    else if (requesttype == 0x00 && request == 0x09)
+        reset[0] = reset[1] = 0xffffU;
+}
+
 static inline int zzusb_command_is_transfer(uint16_t command) {
     return command == ZZUSB_CMD_CONTROL_XFER ||
            command == ZZUSB_CMD_BULK_XFER ||
