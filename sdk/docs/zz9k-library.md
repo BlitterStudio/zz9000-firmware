@@ -2,7 +2,7 @@
 
 `zz9k.library` is the AmigaOS 3.x API for SDK v2. It serializes mailbox requests for Amiga programs and provides synchronous, asynchronous and message-port calls for the firmware services described below. New programs should use the library instead of programming the mailbox registers directly.
 
-The current interface is `zz9k.library` version 2, revision 46 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION` and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 needs firmware with the SDK service registry (service discovery); older firmware cannot run SDK v2 tools or `zz9k.library`. Query capabilities and the service descriptor before using an optional operation.
+The current interface is `zz9k.library` version 2, revision 47 (`ZZ9K_LIBRARY_NAME`, `ZZ9K_LIBRARY_VERSION` and `ZZ9K_LIBRARY_REVISION` in `sdk/amiga/include/zz9k/library_vectors.h`). SDK v2 needs firmware with the SDK service registry (service discovery); older firmware cannot run SDK v2 tools or `zz9k.library`. Query capabilities and the service descriptor before using an optional operation.
 
 ## Contents
 
@@ -11,6 +11,7 @@ The current interface is `zz9k.library` version 2, revision 46 (`ZZ9K_LIBRARY_NA
 - [ARM app client](#arm-app-client)
 - [ABI map](#abi-map) and [library calls](#library-calls)
 - [Calling the library](#synchronous-calls)
+- [Selecting a card](#selecting-a-card)
 - [Memory and surfaces](#shared-buffer-allocation-flags)
 - [Image service](#image-scaling) and [video service](#streaming-video-sessions)
 - [Audio service](#audio-decode-jobs), [control plane](#audio-control-plane-and-metering), [direct rings](#audio-fabric-direct-ring-plane) and [voice engine](#voice-engine)
@@ -58,6 +59,14 @@ to call `zz9k.library`. `zz9k.library` itself is GPL-3.0-or-later. See
 `zz9k/sdk.h` is the umbrella include for application code. It pulls in the
 SDK v2 ABI, the host, request and reply types, and the helper headers. AmigaOS
 programs still include `proto/zz9k.h` to call the resident library.
+
+AmigaOS tools linked with `zz9k_host.o` can call `zz9k_visit_boards` to
+inspect AutoConfig entries without opening a mailbox. It visits all matching
+Zorro III entries, then all Zorro II entries. Copy any record that must outlive
+the callback. `ZZ9K_BOARD_HAS_SDK` means the magic register matched, not that
+the firmware supports a particular service. `ZZ9K_BOARD_HAS_AX` reflects
+the hardware presence strap and is meaningful only when `ZZ9K_BOARD_HAS_SDK`
+is set. The visit does not change the default board used by library calls.
 
 ### Text and capability helpers
 
@@ -512,8 +521,8 @@ The public descriptors use 32-bit fields. The builders in the SDK helper headers
 
 ## Library calls
 
-The vector table has 61 public functions (`ZZ9K_LVO_FUNCTION_COUNT`), from
-`-30` to `-390`; the `ZZ9K_LVO_*` constants in `library_vectors.h` name each
+The vector table has 63 public functions (`ZZ9K_LVO_FUNCTION_COUNT`), from
+`-30` to `-402`; the `ZZ9K_LVO_*` constants in `library_vectors.h` name each
 offset. Every call returns a `ZZ9K_STATUS_*` code, except `ZZ9KVoiceWrite()`,
 which returns the number of records it queued. A call added after the first
 revisions has a minimum-revision constant: check `lib_Revision` against it
@@ -582,6 +591,8 @@ before calling (see [Library compatibility history](#library-compatibility-histo
 | `-378` | `ZZ9KVoiceWrite(session, records, count)` | a0, a1, d0 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
 | `-384` | `ZZ9KVoiceGetStatus(session, status)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE` (42) |
 | `-390` | `ZZ9KCryptoModPow(desc, result)` | a0, a1 | `ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW` (45) |
+| `-396` | `ZZ9KOpenBoard(address, card)` | d0, a0 | `ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT` (47) |
+| `-402` | `ZZ9KCloseBoard(card)` | a0 | `ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT` (47) |
 
 ## Synchronous Calls
 
@@ -2426,6 +2437,41 @@ status = zz9k_event_wait_async_ports(&timer, ports, 2, 2,
 
 The library revision each call needs is in [Library calls](#library-calls).
 
+## Selecting a card
+
+`OpenLibrary("zz9k.library", 2)` still selects the default for existing SDK
+calls: the first ZZ9000 Zorro III entry, or the first Zorro II entry if
+there is no Zorro III entry. For a different card, get its AutoConfig address
+with `zz9k-info --boards` or `zz9k_visit_boards()`. The address is valid for
+this boot. Check the public library's `lib_Revision` against
+`ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT` before calling either new vector.
+
+Use `ZZ9KOpenBoardAtBase(public_base, address, &card)` to open that specific
+mailbox. The call clears `card` on failure and does not fall back to another
+board. `ZZ9K_STATUS_NOT_FOUND` means there is no matching AutoConfig entry;
+`ZZ9K_STATUS_UNSUPPORTED` means its aperture or SDK transport cannot be
+used. On success, use `card` as the base for SDK calls, for example
+`ZZ9KCallAtBase`, `ZZ9KCallAsyncAtBase`, `ZZ9KPollAtBase`,
+`ZZ9KCancelAsyncAtBase` and `ZZ9KAllocSharedAtBase`. The calling task must
+keep its `OpenLibrary()` reference to the public base while it has any
+board references. Close each reference with
+`ZZ9KCloseBoardAtBase(public_base, card)` before calling `CloseLibrary()`.
+`ZZ9KCloseBoard()` returns `ZZ9K_STATUS_NOT_FOUND` if the task has no
+matching open. If a close fails, for example with `ZZ9K_STATUS_NO_MEMORY`
+when no signal is available, the reference stays open so the task can
+retry the close. Do not pass an explicit card base to Exec's
+`CloseLibrary()`.
+
+Selecting the default reuses the public base, and repeated opens of a card
+share one mailbox transport. Requests, callbacks, allocated handles, and
+mapped pointers belong to that board. Request IDs and shared allocation
+handles can have the same numeric value on two cards. Closing the last
+reference to a nondefault card stops its dispatcher and detaches its
+mailbox without stopping another card's dispatcher. If a task exits
+without closing its board references, the library reclaims those
+references independently of any Exec library opens. The firmware and
+ring format do not change.
+
 ## Library compatibility history
 
 Use the named minimum-revision constant whenever a program needs a call or a behaviour added after the oldest library revision it supports. [Library calls](#library-calls) lists the constant of every call. Firmware support is separate: also check the capability and service flag.
@@ -2448,6 +2494,7 @@ This table lists the revisions that changed behaviour, and the constants that gu
 | 43 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_LOW_LATENCY` | `ZZ9KVoiceOpen()` accepts `ZZ9K_VOICE_OPEN_FLAG_LOW_LATENCY`; no new calls. See [the voice engine guide](zz9k-voice.md) |
 | 44 | `ZZ9K_LIBRARY_MIN_REVISION_VOICE_CLIENT_ID` | Every request an opener's task makes carries its client id, including the Voice API calls and their buffer allocations; before, only `ZZ9KCall()` and `ZZ9KCallAsync()` did. A voice session is owned by its opener, and the opener's release closes it. No new calls. See [the voice engine guide](zz9k-voice.md) |
 | 46 | None | No call changes. The library's interrupt server returns through an entry frame that sets the Z flag from its result, as Exec's server chain expects. |
+| 47 | `ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT` | Explicit card contexts keep their mailboxes, IRQ handling, and client leases separate. |
 
 ## Async Cancellation
 

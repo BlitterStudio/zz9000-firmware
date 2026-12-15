@@ -32,9 +32,9 @@ static void test_library_identity(void)
 {
   expect_str("name", ZZ9K_LIBRARY_NAME, "zz9k.library");
   expect_u32("version", ZZ9K_LIBRARY_VERSION, 2);
-  expect_u32("revision", ZZ9K_LIBRARY_REVISION, 46);
+  expect_u32("revision", ZZ9K_LIBRARY_REVISION, 47);
   expect_str("id string", ZZ9K_LIBRARY_ID_STRING,
-             "zz9k.library 2.46 (09.12.2026)");
+             "zz9k.library 2.47 (13.12.2026)");
   expect_u32("client reclaim", ZZ9K_LIBRARY_MIN_REVISION_CLIENT_RECLAIM, 38);
 }
 
@@ -110,9 +110,11 @@ static void test_public_lvos(void)
   expect_u32("voice_write", ZZ9K_LVO_VOICE_WRITE, -378);
   expect_u32("voice_get_status", ZZ9K_LVO_VOICE_GET_STATUS, -384);
   expect_u32("crypto_modpow", ZZ9K_LVO_CRYPTO_MODPOW, -390);
-  /* The table ends here: 61 public functions from -30 to -390. */
-  expect_u32("function_count", ZZ9K_LVO_FUNCTION_COUNT, 61);
-  expect_u32("last vector", ZZ9K_LVO_CRYPTO_MODPOW,
+  expect_u32("open_board", ZZ9K_LVO_OPEN_BOARD, -396);
+  expect_u32("close_board", ZZ9K_LVO_CLOSE_BOARD, -402);
+  expect_u32("board_context_revision", ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT, 47);
+  expect_u32("function_count", ZZ9K_LVO_FUNCTION_COUNT, 63);
+  expect_u32("last vector", ZZ9K_LVO_CLOSE_BOARD,
              -(30 + 6 * (ZZ9K_LVO_FUNCTION_COUNT - 1)));
   expect_u32("voice min revision", ZZ9K_LIBRARY_MIN_REVISION_AUDIO_VOICE, 42);
   expect_u32("voice low latency min revision",

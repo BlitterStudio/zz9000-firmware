@@ -10,8 +10,8 @@
 
 #define ZZ9K_LIBRARY_NAME "zz9k.library"
 #define ZZ9K_LIBRARY_VERSION 2
-#define ZZ9K_LIBRARY_REVISION 46
-#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.46 (09.12.2026)"
+#define ZZ9K_LIBRARY_REVISION 47
+#define ZZ9K_LIBRARY_ID_STRING "zz9k.library 2.47 (13.12.2026)"
 /* Static clients proxy async completions through the resident library.
  * Revision 36 routes a foreign completion seen during a synchronous call
  * into the pending-request registry. Revisions 34 and 35 drop it, so a
@@ -74,6 +74,7 @@
  * on ZZ9K_SERVICE_FLAG_CRYPTO_MODPOW, which firmware advertises when it
  * implements the op. */
 #define ZZ9K_LIBRARY_MIN_REVISION_CRYPTO_MODPOW 45
+#define ZZ9K_LIBRARY_MIN_REVISION_BOARD_CONTEXT 47
 
 #define ZZ9K_LVO_OPEN (-6)
 #define ZZ9K_LVO_CLOSE (-12)
@@ -144,6 +145,8 @@
 #define ZZ9K_LVO_VOICE_WRITE (-378)
 #define ZZ9K_LVO_VOICE_GET_STATUS (-384)
 #define ZZ9K_LVO_CRYPTO_MODPOW (-390)
-#define ZZ9K_LVO_FUNCTION_COUNT 61
+#define ZZ9K_LVO_OPEN_BOARD (-396)
+#define ZZ9K_LVO_CLOSE_BOARD (-402)
+#define ZZ9K_LVO_FUNCTION_COUNT 63
 
 #endif /* ZZ9K_LIBRARY_VECTORS_H */
