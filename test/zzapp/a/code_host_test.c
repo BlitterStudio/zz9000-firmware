@@ -87,9 +87,27 @@ int main(void)
     assert(((volatile const uint8_t *)rwx.rx)[3] == 0x42);
     assert(committed() == 5u * MIB);
 
+    /* A descriptor kept inside the memory it frees is refused: it is
+     * zeroed after the views are gone. */
+    {
+        aar_code_region *inside = (aar_code_region *)((uint8_t *)dual.rw + 64);
+        aar_code_region *inside_rwx =
+            (aar_code_region *)((uint8_t *)rwx.rw + MIB - sizeof(rwx));
+
+        *inside = dual;
+        assert(api->code_free(inside) == AAR_E_INVAL);
+        *inside_rwx = rwx;
+        assert(api->code_free(inside_rwx) == AAR_E_INVAL);
+        assert(committed() == 5u * MIB);
+        /* In the other region's memory it is fine. */
+        *inside = rwx;
+        assert(api->code_free(inside) == AAR_OK);
+        assert(inside->rx == NULL && committed() == 4u * MIB);
+    }
+
     /* A freed region's memory is zeroed when it is handed out again. */
     assert(api->code_free(&dual) == AAR_OK);
-    assert(committed() == 3u * MIB);
+    assert(committed() == 2u * MIB);
     assert(api->code_alloc(2u * MIB, AAR_CODE_DUAL, &dual) == AAR_OK);
     x = dual.rx;
     assert(x[17] == 0u && x[2u * MIB - 1u] == 0u);

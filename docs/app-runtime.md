@@ -695,7 +695,11 @@ part.
 
 `aar_code_free` unmaps both views, with a TLB invalidation by MVA for every
 section, and returns the frames to the ledger; a pointer that is not a live
-region's executable base returns `AAR_E_INVAL`. Exit, stop and fault free
+region's executable base returns `AAR_E_INVAL`. The descriptor is zeroed
+after the views are gone, so a descriptor with any byte inside either view
+of the region it names returns `AAR_E_INVAL` and frees nothing; the SVC
+layer checks this before the call (`code_free_in_own_region` in
+`zzapp_svc.c`), for the read-only rx view as well. Exit, stop and fault free
 every region in the ordinary retire: destroying the address space drops the
 mappings and its ASID, and the ledger takes back every frame of the record.
 A fault in generated code is an ordinary user fault of that app: a fetch
@@ -798,7 +802,10 @@ a direct-scanout open is ignored and the wait is delegated to the client;
 the open does not fail. `aar_display_vsync` remains a
 pacing hint. Unbind GL before calling `aar_display_resize`: an active GL
 binding owns render targets sized for the old surface and returns
-`AAR_E_BUSY` on resize.
+`AAR_E_BUSY` on resize. The resize unmaps the old buffers before it writes
+the new `aar_surface`, so an `out` record with any byte inside the mapping
+of a buffer of the display returns `AAR_E_INVAL` before anything is asked of
+the client.
 
 For [per-frame feedback](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md#per-frame-present-feedback),
 firmware keeps the frame ID with the pending operation. A native LATEST

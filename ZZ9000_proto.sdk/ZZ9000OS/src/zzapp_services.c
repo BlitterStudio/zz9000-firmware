@@ -6621,6 +6621,24 @@ int zzapp_svc_display_modes(aar_display_mode *out, uint32_t max,
 	return total > n ? AAR_E_NOSPC : AAR_OK;
 }
 
+int zzapp_svc_display_grant_overlaps(uint32_t address, uint32_t bytes)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	uint64_t end = (uint64_t)address + bytes;
+	uint32_t i;
+
+	if (!state)
+		return 0;
+	for (i = 0U; i < 3U; i++) {
+		uint64_t base = state->display_grant_base[i];
+
+		if (state->display_grant_bytes[i] != 0U && address < base +
+		    state->display_grant_bytes[i] && base < end)
+			return 1;
+	}
+	return 0;
+}
+
 /*
  * The client reallocates the bitmap, so the moment its reply is in the old
  * surface is gone: the old mappings, the kernel's lease and a runtime-owned

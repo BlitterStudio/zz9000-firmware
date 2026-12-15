@@ -93,6 +93,9 @@ __attribute__((weak)) int zzapp_kernel_current_thread(void) { return -1; }
 __attribute__((weak)) zzapp_proc_t *zzapp_proc_slot(uint32_t pid)
 { (void)pid; return NULL; }
 __attribute__((weak)) const aar_api *zzapp_api_table(void) { return NULL; }
+__attribute__((weak)) int zzapp_svc_display_grant_overlaps(uint32_t address,
+                                                          uint32_t bytes)
+{ (void)address; (void)bytes; return 0; }
 #endif
 
 #define GL_STRING_FIRST 0x1f00U /* GL_VENDOR through GL_EXTENSIONS */
@@ -2004,6 +2007,51 @@ static int check_pointer_image(const zzapp_as_t *as, const aar_pointer *image)
                                 image->width * image->height * sizeof(uint32_t), 0);
 }
 
+static int ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b,
+                          uint64_t b_bytes)
+{
+    return a < b + b_bytes && b < a + a_bytes;
+}
+
+/* code_free's descriptor is copied in and written back (zeroed) after the
+ * call. When it lies in either view of the region it names, the call has
+ * unmapped that memory by then, so the call is refused (AAR_E_INVAL) before
+ * it runs. Checked before the pointer itself, so a descriptor in the
+ * read-only rx view gets the same answer. A descriptor whose rx word cannot
+ * be read is left to the pointer check. */
+static int code_free_in_own_region(const zzapp_proc_t *proc,
+                                   uint32_t address)
+{
+    uint32_t rx_at = address + (uint32_t)offsetof(aar_code_region, rx);
+    void *rx_word;
+    uint32_t rx;
+    uint32_t i;
+
+    if (!address || rx_at < address ||
+        zzapp_svc_check_user(&proc->as, rx_at, sizeof(void *), 0) != AAR_OK)
+        return 0;
+    memcpy(&rx_word, (const void *)(uintptr_t)rx_at, sizeof(rx_word));
+    rx = (uint32_t)(uintptr_t)rx_word;
+    for (i = 0U; i < ZZAPP_CODE_REGIONS; i++) {
+        uint16_t entry = proc->code[i];
+        uint64_t offset = (uint64_t)ZZAPP_CODE_FIRST(entry) *
+                          ZZAPP_MEM_FRAME_BYTES;
+        uint64_t bytes = (uint64_t)ZZAPP_CODE_FRAMES(entry) *
+                         ZZAPP_MEM_FRAME_BYTES;
+        uint64_t rx_view = ZZAPP_AS_WINDOW_BASE + ZZAPP_CODE_RX_OFFSET + offset;
+
+        if (!entry || rx_view != rx)
+            continue;
+        return ranges_overlap(address, sizeof(aar_code_region), rx_view,
+                              bytes) ||
+               ((entry & ZZAPP_CODE_RWX_BIT) == 0u &&
+                ranges_overlap(address, sizeof(aar_code_region),
+                               ZZAPP_AS_WINDOW_BASE + ZZAPP_CODE_RW_OFFSET +
+                               offset, bytes));
+    }
+    return 0;
+}
+
 /* heap_shrink's out pointer must not name memory the call gives back: its
  * store would land in a frame that is gone. */
 static int heap_shrink_out_overlaps(const zzapp_proc_t *proc,
@@ -2509,6 +2557,11 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
     if (!gl && number == API_SLOT(display_pointer) &&
         args[1] != AAR_POINTER_CUSTOM)
         args[2] = 0U;
+    if (status == AAR_OK && !gl && number == API_SLOT(code_free) &&
+        code_free_in_own_region(proc, args[0])) {
+        frame->r[0] = (uint32_t)AAR_E_INVAL;
+        return;
+    }
     if (status == AAR_OK)
         status = prepare_pointers(st, &proc->as, descriptor, args, copies,
                                   originals, lengths, tails);
@@ -2544,6 +2597,13 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
     if (!gl && number == API_SLOT(heap_shrink) &&
         heap_shrink_out_overlaps(proc, args, originals)) {
         frame->r[0] = (uint32_t)AAR_E_FAULT;
+        return;
+    }
+    /* display_resize revokes the surface's mappings before the new surface
+     * is written back: the record must not lie in them. */
+    if (!gl && number == API_SLOT(display_resize) && originals[0] &&
+        zzapp_svc_display_grant_overlaps(originals[0], sizeof(aar_surface))) {
+        frame->r[0] = (uint32_t)AAR_E_INVAL;
         return;
     }
     if (!gl && number == API_SLOT(image_open) && originals[0]) {

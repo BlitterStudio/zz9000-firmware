@@ -633,6 +633,22 @@ int zzapp_proc_code_free(aar_code_region *region)
     if (i < 0)
         return AAR_E_INVAL;
     entry = proc->code[i];
+    /* *region is zeroed after the views are gone, so it may not lie in
+     * them. On the card the SVC layer refuses this before the call (the
+     * handler then sees a kernel copy); in the host harness the app's own
+     * pointer arrives here. */
+    {
+        uintptr_t at = (uintptr_t)region;
+        uintptr_t size = (uintptr_t)ZZAPP_CODE_FRAMES(entry) *
+                         ZZAPP_MEM_FRAME_BYTES;
+        uintptr_t rx = zzapp_loader_code_view(ZZAPP_CODE_FIRST(entry), 1);
+        uintptr_t rw = zzapp_loader_code_view(ZZAPP_CODE_FIRST(entry), 0);
+
+        if ((at + sizeof(*region) > rx && at < rx + size) ||
+            ((entry & ZZAPP_CODE_RWX_BIT) == 0u &&
+             at + sizeof(*region) > rw && at < rw + size))
+            return AAR_E_INVAL;
+    }
     proc->code[i] = 0u;
     zzapp_loader_code_unmap(ZZAPP_CODE_FIRST(entry), ZZAPP_CODE_FRAMES(entry),
                             (entry & ZZAPP_CODE_RWX_BIT) != 0u);

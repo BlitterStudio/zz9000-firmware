@@ -272,6 +272,9 @@ int zzapp_svc_display_modes(struct aar_display_mode *out, uint32_t max,
 			    uint32_t *out_n);
 int zzapp_svc_display_resize(uint32_t surface_id, uint32_t w, uint32_t h,
 			     struct aar_surface *out);
+/* 1 when [address, address + bytes) of the current app touches a mapping of
+ * its display's buffers, which display_resize revokes. */
+int zzapp_svc_display_grant_overlaps(uint32_t address, uint32_t bytes);
 int zzapp_svc_display_set_title(uint32_t surface_id, const char *title);
 int zzapp_svc_display_set_menu(uint32_t surface_id,
 			       const struct aar_menu_entry *entries,

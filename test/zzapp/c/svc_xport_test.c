@@ -2942,6 +2942,35 @@ static void test_display_palette_sync(void)
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
 }
 
+/* What display_resize revokes, as the SVC layer asks before the call: the
+ * app's mappings of the surface's buffers, and nothing else. */
+static void test_display_grant_overlaps(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	uint32_t front;
+	uint32_t back;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
+	front = (uint32_t)(uintptr_t)s.front;
+	back = (uint32_t)(uintptr_t)s.back;
+	CHECK(front != 0U && back != 0U);
+	CHECK(zzapp_svc_display_grant_overlaps(front, sizeof(aar_surface)) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(back + 1280U * 479U, 16U) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(front - 8U, 16U) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(0x00001000U, 64U) == 0);
+	CHECK(zzapp_svc_display_close(1U) == AAR_OK);
+	CHECK(zzapp_svc_display_grant_overlaps(front, sizeof(aar_surface)) == 0);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
 /* The GL system worker presents in the service context of an app that is
  * parked in a wait of its own (here a file request). With
  * AAR_DISPCAP_PALETTE_SYNC the worker's flip must leave that wait as it
@@ -6638,6 +6667,7 @@ int main(void)
 	test_display_latest();
 	test_display_palette_sync();
 	test_display_palette_sync_worker();
+	test_display_grant_overlaps();
 	test_display_bad_tokens();
 	test_files_v06();
 	test_file_comments();
