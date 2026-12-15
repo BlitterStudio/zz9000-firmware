@@ -241,7 +241,8 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_reply_bytes;     /* Actual reply bytes written */
     uint32_t op_done_seq;        /* Echoed op_seq indicating completion */
     uint32_t op_reply_handle;    /* Context handle returned by CREATE */
-    uint8_t  firmware_reserved[20];
+    uint32_t work_progress;      /* Counts up while the card works (section 8.3) */
+    uint8_t  firmware_reserved[16];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     uint32_t producer_seq;       /* Submitted packet sequence */
@@ -986,6 +987,14 @@ waits in these places:
   case described in section 4.4) is already in flight.
 - `glFinish`, `glReadPixels` and a back-buffer lock: the 68k waits for the
   core 1 fence, including any presentation still in flight.
+
+Each wait, and the wait for a synchronous operation, gives up after about
+2 s (100 vertical blanks) in which the card shows no progress. Core 1 counts
+`work_progress` in the control block up after each packet it retires and
+every 16384 pixels the CPU rasterizer draws, so a frame the CPU draws for
+longer than 2 s is waited for, and a card that has stopped is not. A
+library that does not read `work_progress` gives up 2 s after the wait
+began, however busy the card is.
 
 ### 8.4 Pipeline profiling (`[MGLP]`)
 

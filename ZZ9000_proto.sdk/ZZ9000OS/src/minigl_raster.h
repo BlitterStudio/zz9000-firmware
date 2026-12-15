@@ -59,6 +59,12 @@ typedef void (*MiniGLRasterTraceHook)(uint32_t phase);
 /* Trace hook phase 1 brackets a vertex transform and attribute preparation. */
 void minigl_raster_set_trace_hook(MiniGLRasterTraceHook hook);
 
+typedef void (*MiniGLRasterProgressHook)(void);
+
+/* The CPU rasterizer runs the hook once every few thousand pixels it draws,
+ * so a long CPU draw can show the host that the card is still working. */
+void minigl_raster_set_progress_hook(MiniGLRasterProgressHook hook);
+
 
 /* Returns zero if any supplied board-memory region cannot contain the target. */
 int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers);

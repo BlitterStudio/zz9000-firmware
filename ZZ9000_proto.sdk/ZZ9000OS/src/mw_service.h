@@ -107,7 +107,8 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
     uint32_t op_reply_bytes;     /* bytes written to reply */
     uint32_t op_done_seq;        /* echoed op_seq on completion */
     uint32_t op_reply_handle;    /* context handle returned on create */
-    uint8_t  firmware_reserved[20];
+    uint32_t work_progress;      /* counts up while packets and CPU draws run */
+    uint8_t  firmware_reserved[16];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     const uint32_t producer_seq;
