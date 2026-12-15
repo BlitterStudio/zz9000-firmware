@@ -1129,6 +1129,169 @@ static void test_recorded_frame_replay(void)
     assert(reads == 0U);
 }
 
+struct band_scan {
+    uint32_t resolution, color, depth;
+    uint32_t memset_pixels[4];
+    unsigned memsets;
+    uint32_t scissor_start, scissor_end;
+    const uint32_t *triangles[4];
+    unsigned triangle_count;
+};
+
+/* Walks one band of a command list from its RESOLUTION write up to the next
+ * one (the next band or the fence).  Returns the index of that write. */
+static size_t scan_band(const uint32_t *words, size_t word, struct band_scan *scan)
+{
+    memset(scan, 0, sizeof(*scan));
+    assert(words[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_RESOLUTION));
+    scan->resolution = words[word + 1U];
+    for (word += 2U;; ) {
+        uint32_t op = words[word];
+
+        switch (op >> 28U) {
+        case 1U:
+            if ((op & 0xffU) == RIX_REG_RESOLUTION)
+                return word;
+            if ((op & 0xffU) == RIX_REG_COLOR_BUFFER_ADDR)
+                scan->color = words[word + 1U];
+            else if ((op & 0xffU) == RIX_REG_DEPTH_BUFFER_ADDR)
+                scan->depth = words[word + 1U];
+            else if ((op & 0xffU) == RIX_REG_SCISSOR_START)
+                scan->scissor_start = words[word + 1U];
+            else if ((op & 0xffU) == RIX_REG_SCISSOR_END)
+                scan->scissor_end = words[word + 1U];
+            word += 2U;
+            break;
+        case 2U:
+            if ((op & RIX_FRAMEBUFFER_MEMSET) != 0U) {
+                assert(scan->memsets < 4U);
+                scan->memset_pixels[scan->memsets++] = (op >> 8U) & 0xfffffU;
+            }
+            ++word;
+            break;
+        case 3U:
+            assert((op & 0x3ffU) == RIX_TRIANGLE_WORDS * sizeof(uint32_t));
+            assert(scan->triangle_count < 4U);
+            scan->triangles[scan->triangle_count++] = &words[word + 1U];
+            word += 1U + RIX_TRIANGLE_WORDS;
+            break;
+        case 4U:
+            word += 1U + 64U;
+            break;
+        case 5U:
+            word += 1U + (op & 0x7ffffU);
+            break;
+        default:
+            ++word;
+            break;
+        }
+        assert(word < COMMAND_WORDS);
+    }
+}
+
+/* 1920x1080 is above RasterIX's 20-bit pixel index: flush sends the frame
+ * once per band (minigl_target_band_rows: 544 and 536 rows), each with its
+ * resolution, buffer addresses and clears, and each triangle to the bands
+ * its box reaches, moved by rix_band_triangle.  A clear whose scissor misses
+ * a band is not sent there. */
+static void test_banded_target_replays_each_band(void)
+{
+    MiniGLRixBackend backend;
+    static struct model model;
+    ZZ9KMiniGLPacketSetState state = state16();
+    ZZ9KMiniGLPacketSetState scissored = state16();
+    MiniGLRixVertex seam_a = vertex(100.0f, 100.0f, 0xff0000ffU);
+    MiniGLRixVertex seam_b = vertex(900.0f, 1000.0f, 0x00ff00ffU);
+    MiniGLRixVertex seam_c = vertex(100.0f, 1000.0f, 0x0000ffffU);
+    MiniGLRixVertex top_a = vertex(10.0f, 10.0f, 0xff0000ffU);
+    MiniGLRixVertex top_b = vertex(60.0f, 10.0f, 0x00ff00ffU);
+    MiniGLRixVertex top_c = vertex(10.0f, 50.0f, 0x0000ffffU);
+    const uint32_t color = 0x03000000U;
+    const uint32_t depth = 0x04000000U;
+    RixTriangle recorded[2], expected;
+    struct band_scan scan;
+    const uint32_t *words;
+    size_t word = 0U;
+
+    assert(minigl_target_band_rows(1920U, 1080U) == 544U);
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_clear(&backend, 1920U, 1080U, color, depth,
+                                    GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT,
+                                    0x102030ffU, 0xffffffffU));
+    /* GL rows 1000..1049 (bottom-up) lie in the top band only. */
+    scissored.enabled_flags |= ZZ9K_MGL_STATE_SCISSOR_TEST;
+    scissored.scissor_x = 0;
+    scissored.scissor_y = 1000;
+    scissored.scissor_w = 1920U;
+    scissored.scissor_h = 50U;
+    minigl_rix_backend_set_state(&backend, &scissored);
+    assert(minigl_rix_backend_clear(&backend, 1920U, 1080U, color, depth,
+                                    GL_COLOR_BUFFER_BIT, 0x00ff00ffU, 0xffffffffU));
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 1920U, 1080U, color, depth));
+    assert(minigl_rix_backend_add_triangle(&backend, &seam_a, &seam_b, &seam_c));
+    assert(minigl_rix_backend_add_triangle(&backend, &top_a, &top_b, &top_c));
+    assert(minigl_rix_backend_end_draw(&backend, color, depth));
+    memcpy(recorded, backend.triangles, sizeof(recorded));
+    assert(minigl_rix_backend_drain(&backend));
+    assert(backend.error == 0U);
+    words = (const uint32_t *)(const void *)model.command[0];
+
+    /* Top band: rows 536..1079 bottom-up, the buffers' first 544 rows. */
+    word = scan_band(words, word, &scan);
+    assert(scan.resolution == (1920U | (544U << 16)));
+    assert(scan.color == color && scan.depth == depth);
+    assert(scan.memsets == 2U && scan.memset_pixels[0] == 1920U * 544U &&
+           scan.memset_pixels[1] == 1920U * 544U);
+    assert(scan.scissor_start == (0U | ((1000U - 536U) << 16)) &&
+           scan.scissor_end == (1920U | ((1050U - 536U) << 16)));
+    assert(scan.triangle_count == 2U);
+    assert(rix_band_triangle(&expected, &recorded[0], 536U, 544U));
+    assert(memcmp(scan.triangles[0], expected.words, sizeof(expected.words)) == 0);
+    assert(rix_band_triangle(&expected, &recorded[1], 536U, 544U));
+    assert(memcmp(scan.triangles[1], expected.words, sizeof(expected.words)) == 0);
+
+    /* Bottom band: rows 0..535, from buffer row 544. */
+    word = scan_band(words, word, &scan);
+    assert(scan.resolution == (1920U | (536U << 16)));
+    assert(scan.color == color + 544U * 3840U && scan.depth == depth + 544U * 3840U);
+    assert(scan.memsets == 1U && scan.memset_pixels[0] == 1920U * 536U);
+    assert(scan.scissor_start == 0U && scan.scissor_end == 0U);
+    assert(scan.triangle_count == 1U);
+    assert(!rix_band_triangle(&expected, &recorded[1], 0U, 536U));
+    assert(rix_band_triangle(&expected, &recorded[0], 0U, 536U));
+    assert(memcmp(scan.triangles[0], expected.words, sizeof(expected.words)) == 0);
+
+    /* Then the fence's 64x1 target. */
+    assert(words[word + 1U] == (64U | (1U << 16)));
+}
+
+/* Every band sends the recorded ops again, so a banded buffer records at
+ * most its share of the command budget: triangles that reach both bands
+ * fill a buffer twice as fast and must still all arrive. */
+static void test_banded_target_splits_buffers_within_budget(void)
+{
+    MiniGLRixBackend backend;
+    static struct model model;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(100.0f, 100.0f, 0xff0000ffU);
+    MiniGLRixVertex b = vertex(900.0f, 1000.0f, 0x00ff00ffU);
+    MiniGLRixVertex c = vertex(100.0f, 1000.0f, 0x0000ffffU);
+    unsigned triangle;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 1920U, 1080U, 0x03000000U, 0x04000000U));
+    for (triangle = 0U; triangle < 300U; ++triangle)
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x04000000U));
+    assert(minigl_rix_backend_drain(&backend));
+    assert(backend.error == 0U);
+    assert(model.packet_count >= 2U);
+    assert(model.triangles_parsed == 600U);
+}
+
 static void test_clear_preserves_depth_feature(void)
 {
     MiniGLRixBackend backend;
@@ -4267,7 +4430,7 @@ static void test_stencil_attachment_stream_and_fences(void)
     assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
                                     GL_STENCIL_BUFFER_BIT, 0U, 0U));
     backend.stencil_target_address = TEST_STENCIL_ADDRESS;
-    assert(!minigl_rix_backend_clear(&backend, 1024U, 1024U, TARGET_A, EAGER_DEPTH,
+    assert(!minigl_rix_backend_clear(&backend, 2047U, 2047U, TARGET_A, EAGER_DEPTH,
                                     GL_STENCIL_BUFFER_BIT, 0U, 0U));
     assert(!minigl_rix_backend_clear(&backend, 64U, 64U, TARGET_A, EAGER_DEPTH,
                                     GL_STENCIL_BUFFER_BIT | GL_COLOR_BUFFER_BIT, 0U, 0U));
@@ -5165,6 +5328,8 @@ static void test_tex_env_ext_word(void)
 
 int main(void)
 {
+    test_banded_target_replays_each_band();
+    test_banded_target_splits_buffers_within_budget();
     test_probe_version_compatibility();
     test_stencil_attachment_stream_and_fences();
     test_async_submit_queues_before_feed();

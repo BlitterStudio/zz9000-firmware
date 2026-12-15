@@ -262,6 +262,9 @@ typedef struct MiniGLRixBackend {
     uint32_t stencil_address, stencil_target_address;
     uint32_t mailbox_color_address;
     uint16_t width, height;
+    /* Rows per band (minigl_target_band_rows); below height, flush sends
+     * the recorded ops once per band. */
+    uint16_t band_rows;
     uint8_t current_buffer;
     uint8_t next_buffer;
     uint8_t available;

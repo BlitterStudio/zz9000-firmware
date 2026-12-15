@@ -43,11 +43,14 @@ indication.
 | `ef-mask` | Directed partial byte-mask writes: a G-only color mask (RGB565 high byte, strobes `10`) and a B-only mask (low byte, `01`) over the byte-asymmetric red clear; the regression for the WSTRB pair swap of `swap_rgb565_strobes`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-blendbe` | Directed non-symmetric blend destination: flat `0x8410` base pass, then the `ZERO,SRC_COLOR` lightmap multiply against it; the regression for the read unswap (`color_axi_rdata`). | 8x8 white page for the base pass, then the 8x8 lightmap page. |
 | `ef-logicbe` | Directed fragment logic op: flat `0x8410` base pass, then an XOR logic op (feature bit `RIX_FEATURE_LOGIC`, op 10) against it; also depends on the read unswap. | 8x8 white texture; texenv uses primary colour. |
+| `ef-band` | The `ef-probe` and `ef-s4` geometry over two flat triangles that cover the target right of x = 16, sent the way the firmware sends a target above 0xfffff pixels: three 640x160 bands, each with its own resolution, colour and depth addresses and `MEMSET`, and every triangle moved into the bands it reaches by `rix_band_triangle()`. The frame must equal the analytic reference of the whole-target triangles. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-lm-tmu2` | `ef-lm` for a two-TMU build (`RASTERIX_TMU_COUNT=2`): both passes enable TMU0 and TMU1 and send two-TMU triangles | Base pass: the 8x8 white page on TMU0 and TMU1; lightmap pass: the 8x8 lightmap page on both. |
 
 Each scene sets the 640×480 RGB565 color target and Z16 depth target, then
 performs a single full-target color/depth `MEMSET` and renders directly to
-DDR.  No scene emits IF bands, offsets, `READ`, segment `MEMSET`, or `COMMIT`.
+DDR.  `ef-band` instead sets a 640x160 target and `MEMSET` per band at the
+band's address offset.  No scene emits IF bands, Y offsets, `READ`, or
+`COMMIT`.
 The testbench submits each DSE packet through the FIFO TX stream model; the
 `DMA_BURST` plusarg uses the same committed packet boundaries as a PL330
 producer.

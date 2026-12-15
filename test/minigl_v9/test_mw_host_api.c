@@ -21,15 +21,17 @@ extern int minigl_raster_test_level_pixel(uint32_t id, uint16_t level,
 
 static void test_create_destroy(void)
 {
-    /* RasterIX draws targets up to 2047 wide or high and 0xfffff pixels:
-     * 1280x720 is in (issue #402), 1024x1024 is one pixel over. */
+    /* RasterIX draws targets up to 2047 wide or high (issue #402), above
+     * 0xfffff pixels in bands (issue #449), while (W+4)*(H+4) fits its
+     * edge functions and the bands can start 2 KiB aligned. */
     static const uint32_t fits[][2] = {
         { 64U, 48U }, { 1024U, 768U }, { 1280U, 720U }, { 1280U, 800U },
-        { 2047U, 512U }, { 512U, 2047U }
+        { 2047U, 512U }, { 512U, 2047U }, { 1024U, 1024U }, { 1280U, 1024U },
+        { 1920U, 1080U }
     };
     static const uint32_t refused[][2] = {
         { 0U, 48U }, { 64U, 0U }, { 5000U, 48U }, { 2048U, 1U }, { 1U, 2048U },
-        { 1024U, 1024U }, { 1280U, 1024U }, { 1920U, 1080U }
+        { 1920U, 1200U }, { 2047U, 2047U }, { 1281U, 1000U }
     };
     size_t i;
 

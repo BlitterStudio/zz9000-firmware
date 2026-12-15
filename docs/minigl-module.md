@@ -841,9 +841,10 @@ neither RasterIX nor stencil. To use stencil, install the matching
 
 The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
 `AAR_E_NOMEM` if it cannot allocate the attachment,
-and `AAR_E_INVAL` for a display that is 0 or more than 2047 pixels wide or
-high, or has more than 1048575 pixels (the same
-[limit as a wire context](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create)).
+and `AAR_E_INVAL` for a display size that a wire context would refuse (see
+[context creation](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create)):
+0 or more than 2047 pixels wide or high, (width+4) x (height+4) above
+2097152, or more than 1048575 pixels without a 2 KiB-aligned band split.
 The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
 function slots NULL. The 68k wire-v9 stencil is a separate CPU buffer,
