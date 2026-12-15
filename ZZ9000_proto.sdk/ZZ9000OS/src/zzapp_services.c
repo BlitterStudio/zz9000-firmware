@@ -6248,11 +6248,14 @@ int zzapp_svc_display_set_palette(uint32_t surface_id, uint32_t first,
  * answered the one before, and the flip waits (parked under
  * ZZAPP_WAIT_FLIP) until the last run is on the queue. That run may still be
  * in flight; it is ahead of the flip on the queue. A caller that cannot
- * park, the GL system worker, gets AAR_E_BUSY while runs still wait.
+ * park, the GL system worker, gets AAR_E_BUSY while runs still wait. Only a
+ * wait this call began is ended: the worker runs in the app's service
+ * context, and the app may be parked in a wait of its own.
  */
 static int palette_sync_before_flip(zzapp_rec_t *rec, int nonblocking)
 {
 	struct zzapp_service_runtime *state = runtime_of(rec);
+	int waited = 0;
 	int rc = AAR_OK;
 
 	if ((state->display_caps & AAR_DISPCAP_PALETTE_SYNC) == 0U)
@@ -6271,13 +6274,15 @@ static int palette_sync_before_flip(zzapp_rec_t *rec, int nonblocking)
 		}
 		state->palette_waiting = 1U;
 		wait_begin(ZZAPP_WAIT_FLIP, 0U, 0U);
+		waited = 1;
 		yield_wait_once();
 		rc = wait_status();
 		state->palette_waiting = 0U;
 		if (rc != AAR_OK)
 			break;
 	}
-	wait_end();
+	if (waited)
+		wait_end();
 	return rc;
 }
 

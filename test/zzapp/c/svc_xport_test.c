@@ -2942,6 +2942,63 @@ static void test_display_palette_sync(void)
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
 }
 
+/* The GL system worker presents in the service context of an app that is
+ * parked in a wait of its own (here a file request). With
+ * AAR_DISPCAP_PALETTE_SYNC the worker's flip must leave that wait as it
+ * found it, with no palette run waiting and with one: the app's completion
+ * still has to satisfy the wake test. */
+static void test_display_palette_sync_worker(void)
+{
+	static const uint32_t pal[2] = { 0x00102030U, 0x00405060U };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	st = runtime_of(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+	cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	cl.flip_flags = 0U;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(s.caps & AAR_DISPCAP_PALETTE_SYNC);
+
+	/* The app is parked in a file call. */
+	st->wait_kind = ZZAPP_WAIT_FILE;
+	st->wait_value = 1234U;
+	st->wait_deadline = 5678U;
+	/* Nothing dirty: the worker's flip goes out at once. */
+	CHECK(zzapp_kernel_current_thread() < 0);
+	CHECK(zzapp_display_flip_tracked(1U, 0U) == AAR_OK);
+	CHECK(st->wait_kind == ZZAPP_WAIT_FILE && st->wait_value == 1234U &&
+	      st->wait_deadline == 5678U);
+	client_service(&c);
+	zzapp_services_poll();
+
+	/* Two runs, the second behind the first's answer: the worker cannot
+	 * park, so it is told to come back, and the app's wait stays. */
+	CHECK(zzapp_svc_display_set_palette(1U, 0U, 2U, pal) == AAR_OK);
+	CHECK(zzapp_svc_display_set_palette(1U, 10U, 2U, pal) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_display_flip_tracked(1U, 0U) == AAR_E_BUSY);
+	CHECK(st->wait_kind == ZZAPP_WAIT_FILE && st->wait_value == 1234U &&
+	      st->wait_deadline == 5678U);
+
+	st->wait_kind = ZZAPP_WAIT_NONE;
+	st->wait_value = 0U;
+	st->wait_deadline = 0U;
+	client_service(&c);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
 /* A completion that names bitmaps outside the card's ranges is refused, and the
  * client is told to close its screen. */
 static void test_display_bad_tokens(void)
@@ -6580,6 +6637,7 @@ int main(void)
 	test_display_flip_front_and_timeout();
 	test_display_latest();
 	test_display_palette_sync();
+	test_display_palette_sync_worker();
 	test_display_bad_tokens();
 	test_files_v06();
 	test_file_comments();
