@@ -60,6 +60,16 @@
 #define ZZAPP_CAP_GL               (1u << 3)
 #define ZZAPP_CAP_CLUT8            (1u << 4)
 #define ZZAPP_CAP_NET              (1u << 5)
+/* API 0.7 groups the runtime serves alone; the client reports them in
+ * AARInfo.groups. CODEGEN is always there, BLOCK while the SD card holds a
+ * FAT volume for the block stores. */
+#define ZZAPP_CAP_CODEGEN          (1u << 6)
+#define ZZAPP_CAP_BLOCK            (1u << 7)
+/* The caps every Zorro III runtime of this firmware reports; ZZAPP_CAP_BLOCK
+ * is added while the block stores are available. */
+#define ZZAPP_CAPS_Z3_RUNTIME \
+	(ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO | ZZAPP_CAP_GL | \
+	 ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET | ZZAPP_CAP_CODEGEN)
 
 /* Status of a request whose handle is not the live one. Matches
  * SDK_STATUS_BAD_HANDLE. */

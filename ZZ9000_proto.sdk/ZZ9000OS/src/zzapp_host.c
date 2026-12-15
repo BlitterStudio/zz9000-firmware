@@ -1195,8 +1195,8 @@ uint32_t zzapp_current_generation(void) { return zzapp_loader_generation(); }
 uint32_t zzapp_runtime_state(void) { return zzapp_loader_state(); }
 uint32_t zzapp_runtime_caps(void)
 {
-    return ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO |
-           ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET;
+    return ZZAPP_CAPS_Z3_RUNTIME |
+           (zzapp_services_block_available() ? ZZAPP_CAP_BLOCK : 0u);
 }
 
 #ifdef ZZAPP_HOST_TEST
@@ -1208,12 +1208,12 @@ static int g_test_groups_override;
  * whenever the runtime serves a client, which every ZZ9000 runtime does.
  * The network group is always declared: the runtime serves it as requests,
  * and a client that does not serve it answers AAR_E_NOSYS (or AAR_E_ACCES
- * when its policy refuses). Code regions are the runtime's alone. */
+ * when its policy refuses). Code regions and block stores are the
+ * runtime's alone; the QUERY caps carry them so the client's groups match. */
 uint32_t zzapp_runtime_groups(void)
 {
     uint32_t caps = zzapp_runtime_caps();
-    uint32_t groups = AAR_GROUP_INPUT | AAR_GROUP_SERVICES |
-                      AAR_GROUP_CODEGEN;
+    uint32_t groups = AAR_GROUP_INPUT | AAR_GROUP_SERVICES;
 
 #ifdef ZZAPP_HOST_TEST
     if (g_test_groups_override)
@@ -1227,8 +1227,9 @@ uint32_t zzapp_runtime_groups(void)
         groups |= AAR_GROUP_GL;
     if (caps & ZZAPP_CAP_NET)
         groups |= AAR_GROUP_NET;
-    /* Block stores need the SD card's FAT volume (block_store.c). */
-    if (zzapp_services_block_available())
+    if (caps & ZZAPP_CAP_CODEGEN)
+        groups |= AAR_GROUP_CODEGEN;
+    if (caps & ZZAPP_CAP_BLOCK)
         groups |= AAR_GROUP_BLOCK;
     return groups;
 }

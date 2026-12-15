@@ -1065,6 +1065,22 @@ static void test_query_and_extension(void)
     CHECK(card.calls == 1U && card.claims == 0U);
     card.caps |= ZZAPP_CAP_NET;
     CHECK(aar_core_query(&core, &info) == AAR_OK && (info.groups & AAR_GROUP_NET) != 0U);
+    /* The runtime-only groups of minor 7 come from the caps too, so the
+     * library's groups equal what aar_get_info reports on the card. */
+    CHECK((info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == 0U);
+    CHECK(info.api_minor == ZZAPP_ABI_MINOR);
+    card.caps |= ZZAPP_CAP_CODEGEN;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == AAR_GROUP_CODEGEN);
+    card.caps |= ZZAPP_CAP_BLOCK;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) ==
+              (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK));
+    /* A minor-6 card: the library reports the card's minor, not its own. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    CHECK(aar_core_query(&core, &info) == AAR_OK && info.api_minor == 6U);
+    card.abi_minor = ZZAPP_ABI_MINOR;
+    card.caps &= ~(ZZAPP_CAP_CODEGEN | ZZAPP_CAP_BLOCK);
 
     ext = aar_core_ext(&core, AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT);
     CHECK(ext != NULL && AAR_CLIENT_EXT_ZZ9000_COVERS(ext, surface_free));

@@ -287,6 +287,12 @@ static int zz_query(struct aar_plat *p, struct aar_plat_query *q)
 		q->groups |= AAR_GROUP_GL;
 	if (qi.caps & ZZAPP_CAP_NET)
 		q->groups |= AAR_GROUP_NET;
+	if (qi.caps & ZZAPP_CAP_CODEGEN)
+		q->groups |= AAR_GROUP_CODEGEN;
+	if (qi.caps & ZZAPP_CAP_BLOCK)
+		q->groups |= AAR_GROUP_BLOCK;
+	/* A minor-6 card has no minor-7 slots; the library reports the lower. */
+	q->api_minor = qi.abi_minor;
 	q->queue_depth = qi.queue_depth;
 	q->platform[AAR_ZZ9000_INFO_RECORDS_FREE] = qi.records_free;
 	q->platform[AAR_ZZ9000_INFO_TABLES_FREE] = qi.tables_free;

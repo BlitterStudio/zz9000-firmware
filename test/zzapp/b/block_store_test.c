@@ -116,10 +116,21 @@ static void end_all(unsigned apps)
 
 static void test_group_declared(void)
 {
+	uint8_t reply[ZZAPP_MAILBOX_PAYLOAD_BYTES];
+	uint16_t len = 0U;
+
+	/* QUERY carries the block group to the client while, and only while,
+	 * the SD card's volume is there. */
 	block_store_attach(NULL, 0u);
 	CHECK(!zzapp_services_block_available());
+	CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, NULL, 0U, reply, &len, 1, 0U,
+				     0U) == SDK_STATUS_OK &&
+	      (zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_BLOCK) == 0U);
 	reset(1U);
 	CHECK(zzapp_services_block_available());
+	CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, NULL, 0U, reply, &len, 1, 0U,
+				     0U) == SDK_STATUS_OK &&
+	      (zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_BLOCK) != 0U);
 	end_all(1U);
 }
 

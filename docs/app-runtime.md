@@ -713,16 +713,20 @@ RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.7 in its ABI
 major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
 platform adapter claims a card that reports major 0 and a minor from 6
 (`AAR_API_MINOR_OLDEST`) to its own, because minor 7 only appended slots; it
-rejects any other version before claiming a slot. A library of the 0.6 SDK
-accepts only minor 6, so it does not claim this firmware.
+rejects any other version before claiming a slot. `AARInfo.api_minor` is the
+lower of the card's minor and the library's, so an app on a minor-6 card
+sees 6. A library of the 0.6 SDK accepts only minor 6, so it does not claim
+this firmware.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
-`AAR_GROUP_INPUT`, `AAR_GROUP_SERVICES` and `AAR_GROUP_CODEGEN` always, and `AAR_GROUP_DISPLAY`,
-`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
-capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
-`aar.library` report `AAR_GROUP_NET`. `AAR_GROUP_BLOCK` is set while the SD
-card holds a mounted FAT volume (see Block stores below); the client has no
-part in it. The mask is authoritative in both
+`AAR_GROUP_INPUT` and `AAR_GROUP_SERVICES` always, and `AAR_GROUP_DISPLAY`,
+`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET`, `AAR_GROUP_CODEGEN` and
+`AAR_GROUP_BLOCK` when the firmware capability word has the matching bit.
+The firmware always sets `ZZAPP_CAP_CODEGEN`, and sets `ZZAPP_CAP_BLOCK`
+while the SD card holds a mounted FAT volume (see Block stores below). The
+same word goes to the client in `QUERY`, so `aar.library` reports the same
+groups in `AARInfo.groups`; the client serves no part of code regions or
+block stores. The mask is authoritative in both
 directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
@@ -1157,7 +1161,8 @@ binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
 `QUERY` (no handle) fills 48 bytes: the ABI major and minor words (0 and 6),
 `EVENTS` at 8 (the board offset of the event block, described with the
 control block below; 0 when there is none), the capability word at 12
-(`Z3`, `DISPLAY`, `AUDIO`, `GL`, `CLUT8`, `NET`), `HOSTHEAP_LARGEST` at 16
+(`Z3` 1, `DISPLAY` 2, `AUDIO` 4, `GL` 8, `CLUT8` 0x10, `NET` 0x20, `CODEGEN`
+0x40, `BLOCK` 0x80), `HOSTHEAP_LARGEST` at 16
 (the largest free block of the
 host-visible heap), `QUEUE_DEPTH` at 20 (the depth of a new claim's queues,
 64), `COMMIT_FREE` at 24 and `COMMIT_TOTAL` at 28 (the bytes still admissible

@@ -354,6 +354,11 @@ What a caller has to know:
   nothing else. The card does not know about aliases a caller makes: free the
   handle after releasing them. A handle left open is reclaimed when the
   library closes `zz9k.library`.
+- `AARInfo.groups` follows the capability word of the card's `QUERY`, so it
+  equals what `aar_get_info` reports to an app on that card, including
+  `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's
+  FAT volume). `AARInfo.api_minor` is the lower of the card's API minor and
+  the library's own.
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
   `AARSetTags` with `AAR_TAG_SHARED_MIB` above it returns `AAR_E_INVAL`.

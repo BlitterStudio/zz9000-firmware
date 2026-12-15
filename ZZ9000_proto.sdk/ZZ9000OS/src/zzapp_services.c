@@ -9008,8 +9008,9 @@ uint16_t zzapp_mailbox_dispatch(uint16_t opcode, const uint8_t *req,
 	}
 	if (opcode == ZZAPP_OP_QUERY) {
 		put_query(reply, reply_len,
-			  ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO |
-			  ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET);
+			  ZZAPP_CAPS_Z3_RUNTIME |
+			  (zzapp_services_block_available() ? ZZAPP_CAP_BLOCK :
+							      0U));
 		return SDK_STATUS_OK;
 	}
 	if (opcode == ZZAPP_OP_CLAIM) {
