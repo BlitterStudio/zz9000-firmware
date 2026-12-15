@@ -712,7 +712,44 @@ static void assert_fragment_extensions(void)
         minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
         draw_point(0x90501040U);
         assert(pixel(W / 2U - 1U, H / 2U - 1U) == equations[index].expected);
+        /* A one-colour triangle with the depth test off takes the solid
+         * span path: the same result in every covered pixel. */
+        minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+        draw_depth_triangle(0x90501040U, 0.5f);
+        assert(pixel(W / 2U, H / 2U) == equations[index].expected);
+        assert(pixel(W / 2U - 6U, H / 2U + 6U) == equations[index].expected);
+        assert(pixel(1U, 1U) == 0x20406080U);
     }
+
+    /* Solid spans: the scissor clips the row, the alpha test decides for the
+     * whole triangle, and a partial colour mask keeps the masked bytes. */
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    s.enabled_flags = ZZ9K_MGL_STATE_SCISSOR_TEST;
+    s.scissor_x = 0; s.scissor_y = 0; s.scissor_w = W / 2U; s.scissor_h = H;
+    minigl_raster_set_state(&s);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U - 4U, H / 2U) == 0x90501040U);
+    assert(pixel(W / 2U - 1U, H / 2U) == 0x90501040U);
+    assert(pixel(W / 2U, H / 2U) == 0x20406080U);
+    assert(pixel(W / 2U + 4U, H / 2U) == 0x20406080U);
+    s = state();
+    s.enabled_flags = ZZ9K_MGL_STATE_ALPHA_TEST;
+    s.alpha_func = GL_GREATER; s.alpha_ref = 0x80U;
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x20406080U);
+    draw_depth_triangle(0x905010c0U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x905010c0U);
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    s.color_mask = 0xdU; /* green off */
+    minigl_raster_set_state(&s);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x90401040U);
 
     s = state(); s.enabled_flags = ZZ9K_MGL_STATE_BLEND;
     s.blend_src = GL_SRC_ALPHA; s.blend_dst = GL_ONE_MINUS_SRC_ALPHA;

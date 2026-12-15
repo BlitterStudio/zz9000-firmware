@@ -667,29 +667,47 @@ static void rix_cpu_round_trip_note(void)
         g_rix_cpu_frame = 1;
 }
 
+/* Swaps the two bytes of each of `count` 16-bit depth values in place: the
+ * CPU's big-endian Z16 and RasterIX's little-endian one.  Two values a word. */
+static void depth_swap16(uint8_t *depth, uint32_t count)
+{
+    uint32_t words = count / 2U, word;
+
+    for (; words != 0U; --words, depth += 4U) {
+        memcpy(&word, depth, sizeof(word));
+        word = ((word & 0x00ff00ffU) << 8U) | ((word >> 8U) & 0x00ff00ffU);
+        memcpy(depth, &word, sizeof(word));
+    }
+    if (count & 1U) {
+        uint8_t high = depth[0];
+
+        depth[0] = depth[1];
+        depth[1] = high;
+    }
+}
+
 static int rix_prepare_depth(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (g_rix_depth_z16)
         return 1;
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t high = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = high;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = 0U; index < pixels(); ++index) {
-            uint32_t value = ((uint32_t)depth[index * 3U] << 16U) |
-                             ((uint32_t)depth[index * 3U + 1U] << 8U) |
-                             depth[index * 3U + 2U];
-            uint16_t z16 = (uint16_t)(value >> 8U);
+        /* Big-endian Z24 to little-endian Z16, the top 16 bits, in place
+         * from the start: each pixel's two bytes are read before its
+         * output, which lies at or below them, is written. */
+        const uint8_t *in = depth;
+        uint8_t *out = depth;
+        uint32_t n;
 
-            depth[index * 2U] = (uint8_t)z16;
-            depth[index * 2U + 1U] = (uint8_t)(z16 >> 8U);
+        for (n = count; n != 0U; --n, in += 3, out += 2) {
+            uint8_t high = in[0], low = in[1];
+
+            out[0] = low;
+            out[1] = high;
         }
     }
     if (g_rix.platform.cache_clean != NULL)
@@ -702,8 +720,8 @@ static int rix_prepare_depth(void)
 
 static int rix_make_cpu_depth_visible(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (!g_rix_depth_z16)
         return 1;
@@ -711,21 +729,24 @@ static int rix_make_cpu_depth_visible(void)
         g_rix.platform.cache_invalidate(g_rix.platform.context, (uintptr_t)depth,
                                         pixels() * 2U);
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t low = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = low;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = pixels(); index != 0U; --index) {
-            uint16_t z16 = (uint16_t)depth[(index - 1U) * 2U] |
-                           (uint16_t)((uint16_t)depth[(index - 1U) * 2U + 1U] << 8U);
-            uint32_t value = (uint32_t)z16 << 8U;
+        /* Little-endian Z16 to big-endian Z24 (the value shifted up 8), in
+         * place from the end so no output overwrites an unread input. */
+        const uint8_t *in = depth + (size_t)count * 2U;
+        uint8_t *out = depth + (size_t)count * 3U;
+        uint32_t n;
 
-            depth[(index - 1U) * 3U] = (uint8_t)(value >> 16U);
-            depth[(index - 1U) * 3U + 1U] = (uint8_t)(value >> 8U);
-            depth[(index - 1U) * 3U + 2U] = (uint8_t)value;
+        for (n = count; n != 0U; --n) {
+            uint8_t low, high;
+
+            in -= 2;
+            out -= 3;
+            low = in[0];
+            high = in[1];
+            out[0] = high;
+            out[1] = low;
+            out[2] = 0U;
         }
     }
     g_rix_depth_z16 = 0;
