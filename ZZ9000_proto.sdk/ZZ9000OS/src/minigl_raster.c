@@ -1735,89 +1735,88 @@ static int compare(uint32_t function, uint32_t left, uint32_t right)
     }
 }
 
-static uint8_t factor(uint16_t function, uint8_t source, uint8_t destination,
-                      uint8_t source_alpha, uint8_t destination_alpha)
+/* A blend factor for all four channels at once, one byte each in the
+ * colour's layout.  The alpha byte is what the same function gives the
+ * alpha channel, so a colour function and the separate alpha function
+ * each take their own bytes from it. */
+static inline uint32_t factor4(uint16_t function, uint32_t source, uint32_t destination)
 {
+    uint32_t source_alpha = (source & 0xffU) * 0x01010101U;
+    uint32_t destination_alpha = (destination & 0xffU) * 0x01010101U;
+
     switch (function) {
     case GL_ZERO: return 0U;
-    case GL_ONE: return 255U;
+    case GL_ONE: return 0xffffffffU;
     case GL_SRC_ALPHA: return source_alpha;
-    case GL_ONE_MINUS_SRC_ALPHA: return (uint8_t)(255U - source_alpha);
+    case GL_ONE_MINUS_SRC_ALPHA: return ~source_alpha;
     case GL_DST_ALPHA: return destination_alpha;
-    case GL_ONE_MINUS_DST_ALPHA: return (uint8_t)(255U - destination_alpha);
+    case GL_ONE_MINUS_DST_ALPHA: return ~destination_alpha;
     case GL_SRC_COLOR: return source;
-    case GL_ONE_MINUS_SRC_COLOR: return (uint8_t)(255U - source);
+    case GL_ONE_MINUS_SRC_COLOR: return ~source;
     case GL_DST_COLOR: return destination;
-    case GL_ONE_MINUS_DST_COLOR: return (uint8_t)(255U - destination);
+    case GL_ONE_MINUS_DST_COLOR: return ~destination;
     case GL_SRC_ALPHA_SATURATE: {
-        uint8_t inv_dst = (uint8_t)(255U - destination_alpha);
-        return source_alpha < inv_dst ? source_alpha : inv_dst;
+        uint32_t inverse = 255U - (destination & 0xffU);
+        uint32_t alpha = source & 0xffU;
+
+        return (alpha < inverse ? alpha : inverse) * 0x01010101U;
     }
     default: return 0U;
     }
 }
 
-static uint8_t blend_equation(uint16_t equation, uint8_t source, uint8_t destination,
-                              uint8_t source_factor, uint8_t destination_factor)
-{
-    switch (equation) {
-    case GL_FUNC_ADD:
-        return satadd(mul8(source, source_factor), mul8(destination, destination_factor));
-    case GL_MIN:
-        return source < destination ? source : destination;
-    case GL_MAX:
-        return source > destination ? source : destination;
-    case GL_FUNC_SUBTRACT: {
-        int value = (int)mul8(source, source_factor) - (int)mul8(destination, destination_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    case GL_FUNC_REVERSE_SUBTRACT: {
-        int value = (int)mul8(destination, destination_factor) - (int)mul8(source, source_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    default:
-        return 0U;
-    }
-}
+/* Runs `expr` on each channel: s and d are the source and destination
+ * bytes, sf and df their factors. */
+#define BLEND_BYTES(expr) \
+    do { \
+        unsigned shift_; \
+        for (shift_ = 0U; shift_ < 32U; shift_ += 8U) { \
+            uint8_t s = (uint8_t)(source >> shift_), d = (uint8_t)(destination >> shift_); \
+            uint8_t sf = (uint8_t)(source_factor >> shift_); \
+            uint8_t df = (uint8_t)(destination_factor >> shift_); \
+            (void)sf; (void)df; \
+            out |= (uint32_t)(uint8_t)(expr) << shift_; \
+        } \
+    } while (0)
 
+/* GL blending of a source over a destination colour, 8 bits a channel.
+ * The factors are computed for all channels at once, the alpha byte with
+ * the separate alpha functions (GL_SRC_ALPHA_SATURATE is 1 for alpha). */
 static uint32_t blend(uint32_t source, uint32_t destination)
 {
-    const unsigned shifts[3] = {24U, 16U, 8U};
-    uint8_t out[4];
-    uint8_t source_alpha = channel(source, 0U);
-    uint8_t destination_alpha = channel(destination, 0U);
-    unsigned index;
-    if (g_state.blend_equation == GL_MIN || g_state.blend_equation == GL_MAX) {
-        for (index = 0U; index < 3U; ++index) {
-            uint8_t source_channel = channel(source, shifts[index]);
-            uint8_t destination_channel = channel(destination, shifts[index]);
-            out[index] = g_state.blend_equation == GL_MIN ?
-                (source_channel < destination_channel ? source_channel : destination_channel) :
-                (source_channel > destination_channel ? source_channel : destination_channel);
-        }
-        out[3] = g_state.blend_equation == GL_MIN ?
-            (source_alpha < destination_alpha ? source_alpha : destination_alpha) :
-            (source_alpha > destination_alpha ? source_alpha : destination_alpha);
-        return rgba(out[0], out[1], out[2], out[3]);
-    }
+    uint32_t source_factor = 0U, destination_factor = 0U, out = 0U;
+    uint16_t equation = g_state.blend_equation;
 
-    for (index = 0U; index < 3U; ++index) {
-        uint8_t source_channel = channel(source, shifts[index]);
-        uint8_t destination_channel = channel(destination, shifts[index]);
-        out[index] = blend_equation(g_state.blend_equation, source_channel, destination_channel,
-                                    factor(g_state.blend_src, source_channel, destination_channel,
-                                           source_alpha, destination_alpha),
-                                    factor(g_state.blend_dst, source_channel, destination_channel,
-                                           source_alpha, destination_alpha));
+    if (equation != GL_MIN && equation != GL_MAX) {
+        source_factor = (factor4(g_state.blend_src, source, destination) & 0xffffff00U) |
+            (g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 0xffU :
+             factor4(g_state.blend_src_alpha, source, destination) & 0xffU);
+        destination_factor = (factor4(g_state.blend_dst, source, destination) & 0xffffff00U) |
+            (factor4(g_state.blend_dst_alpha, source, destination) & 0xffU);
     }
-    out[3] = blend_equation(g_state.blend_equation, source_alpha, destination_alpha,
-                            g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 255U :
-                                factor(g_state.blend_src_alpha, source_alpha, destination_alpha,
-                                       source_alpha, destination_alpha),
-                            factor(g_state.blend_dst_alpha, source_alpha, destination_alpha,
-                                   source_alpha, destination_alpha));
-    return rgba(out[0], out[1], out[2], out[3]);
+    switch (equation) {
+    case GL_FUNC_ADD:
+        BLEND_BYTES(satadd(mul8(s, sf), mul8(d, df)));
+        break;
+    case GL_MIN:
+        BLEND_BYTES(s < d ? s : d);
+        break;
+    case GL_MAX:
+        BLEND_BYTES(s > d ? s : d);
+        break;
+    case GL_FUNC_SUBTRACT:
+        BLEND_BYTES(mul8(s, sf) > mul8(d, df) ? mul8(s, sf) - mul8(d, df) : 0);
+        break;
+    case GL_FUNC_REVERSE_SUBTRACT:
+        BLEND_BYTES(mul8(d, df) > mul8(s, sf) ? mul8(d, df) - mul8(s, sf) : 0);
+        break;
+    default:
+        break;
+    }
+    return out;
 }
+
+#undef BLEND_BYTES
 
 static uint32_t apply_fog(uint32_t color, float eye_distance)
 {
@@ -4442,6 +4441,84 @@ static int cube_submit(const Vertex *a, const Vertex *b, const Vertex *c)
     }
 }
 
+/* The colour of every pixel of an untextured, unfogged triangle whose
+ * colour does not vary: the flat colour, or the colour all three vertices
+ * share.  interp_color's perspective blend of three equal channels lands
+ * within a few float ulps of the channel, far inside the 0.5 its rounding
+ * allows, so it returns the shared colour exactly. */
+static int solid_triangle_color(const Vertex *a, const Vertex *b, const Vertex *c,
+                                uint32_t *color)
+{
+    if (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                                 ZZ9K_MGL_STATE_FOG))
+        return 0;
+    if (g_state.shade_model == GL_FLAT) {
+        *color = a->flat_color;
+        return 1;
+    }
+    *color = a->color;
+    return a->color == b->color && a->color == c->color;
+}
+
+/* fragment() for pixels left..right of row y, all inside the target, in
+ * one colour with no texture or fog and the depth test off, at a depth
+ * inside [0, 1] (solid_depth_free): the scissor and alpha test decide for
+ * the whole row, the stipple, stencil and colour write per pixel. */
+static void solid_span(int y, int left, int right, uint32_t color)
+{
+    uint32_t index;
+    int x;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
+        int32_t scissor_left = g_state.scissor_x;
+        int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
+
+        if (y < top || y >= top + g_state.scissor_h)
+            return;
+        if (left < scissor_left)
+            left = scissor_left;
+        if (right >= scissor_left + g_state.scissor_w)
+            right = scissor_left + g_state.scissor_w - 1;
+    }
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+        !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
+                 g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
+        return;
+    index = (uint32_t)y * g_buffers.width + (uint32_t)left;
+    for (x = left; x <= right; ++x, ++index) {
+        if (g_stipple && !stipple_keeps(x, y))
+            continue;
+        if ((g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL) && !fragment_stencil(index, 0U))
+            continue;
+        fragment_store(index, 0U, color);
+    }
+}
+
+/* With the depth test off a solid triangle's pixels need its barycentric
+ * weights only to drop a pixel whose weights all vanish or whose
+ * interpolated depth leaves [0, 1].  Neither can happen when every inv_w is
+ * a positive normal number, every depth lies in [0, 0.998] (or all are the
+ * same endpoint), and the weights sum to 1 within 2^-10: edge() rounds each
+ * of its products, all below 4 m^2, so the three weights together are off
+ * by less than 72 m^2 2^-24 / area, where m bounds the coordinates. */
+static int solid_depth_free(const Vertex *a, const Vertex *b, const Vertex *c, float area,
+                            int endpoint_depth)
+{
+    const Vertex *v[3] = { a, b, c };
+    float m = (float)(g_buffers.width > g_buffers.height ? g_buffers.width : g_buffers.height);
+    unsigned i;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST)
+        return 0;
+    for (i = 0U; i < 3U; ++i) {
+        if (!(v[i]->inv_w >= 1e-20f && v[i]->inv_w <= 1e20f) ||
+            (!endpoint_depth && !(v[i]->sz >= 0.0f && v[i]->sz <= 0.998f)))
+            return 0;
+        m = fmaxf(m, fmaxf(fabsf(v[i]->sx), fabsf(v[i]->sy)));
+    }
+    return 72.0f * m * m < area * 16384.0f;
+}
+
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)
 {
     const Vertex *v0 = first;
@@ -4799,6 +4876,9 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     RastPoint pa = rast_to_fixed(a.sx, a.sy);
     RastPoint pb = rast_to_fixed(b.sx, b.sy);
     RastPoint pc = rast_to_fixed(c.sx, c.sy);
+    uint32_t solid_color;
+    int solid = solid_triangle_color(&a, &b, &c, &solid_color);
+    int weightless = solid && solid_depth_free(&a, &b, &c, area, endpoint_depth);
     for (y = y0; y <= y1; ++y) {
         float py = y + 0.5f;
         float wa;
@@ -4810,6 +4890,25 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         edge_span(pb, pc, y, &left, &right);
         edge_span(pc, pa, y, &left, &right);
         edge_span(pa, pb, y, &left, &right);
+        if (weightless) {
+            solid_span(y, left, right, solid_color);
+            continue;
+        }
+        if (solid) {
+            for (x = left; x <= right; ++x) {
+                wa = edge(&b, &c, x + 0.5f, py) / area;
+                wb = edge(&c, &a, x + 0.5f, py) / area;
+                wc = edge(&a, &b, x + 0.5f, py) / area;
+                if (wa < 0.0f) wa = 0.0f;
+                if (wb < 0.0f) wb = 0.0f;
+                if (wc < 0.0f) wc = 0.0f;
+                if (wa * a.inv_w + wb * b.inv_w + wc * c.inv_w == 0.0f)
+                    continue;
+                fragment(x, y, endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz,
+                         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, solid_color, NULL, polygon_offset);
+            }
+            continue;
+        }
         for (x = left; x <= right; ++x) {
             wa = edge(&b, &c, x + 0.5f, py) / area;
             wb = edge(&c, &a, x + 0.5f, py) / area;
