@@ -15,6 +15,7 @@
 #define AMIGA_INTERRUPT_VBLANK 4
 #define AMIGA_INTERRUPT_SDK    8
 #define AMIGA_INTERRUPT_USB    ZZUSB_EVENT_INTERRUPT_BIT
+#define AMIGA_INTERRUPT_USB_DONE ZZUSB_DONE_INTERRUPT_BIT
 
 XScuGic* interrupt_get_intc();
 int interrupt_configure();

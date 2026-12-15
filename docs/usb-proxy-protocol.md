@@ -33,6 +33,16 @@ only when the shared header still describes the same request. The v2 check also
 matches the request ID and controller epoch. A mismatch records a late
 completion and advances the controller epoch.
 
+The host learns of the completion by reading the status field, or from an
+interrupt. A v2 request that sets `ZZUSB_FLAG_DONE_IRQ` (`0x0040`) in its
+flags makes firmware raise `AMIGA_INTERRUPT_USB_DONE` once the final status
+and any IN payload are in the aperture. A request that firmware leaves
+`PENDING` raises it when it completes later. Firmware with
+`ZZUSB_CAP_DONE_IRQ` honours the flag; older firmware ignores it, so a host
+sets it only when that bit was negotiated and its interrupt server is
+installed. A request without the flag, and every version 1 request, raises
+nothing.
+
 The maintenance mailbox is polled when no primary request is pending. It
 accepts `QUERY_CAPS`, `ISO_QUEUE`, `ISO_REAP`, and `ISO_STOP`; other validated
 commands return `UNSUPPORTED`. It does not use the primary doorbell.
@@ -93,6 +103,7 @@ recovery reset, or a rejected late completion advances that epoch.
 | 8 | `ZZUSB_CAP_EVENT_IRQ` |
 | 9 | `ZZUSB_CAP_PRECISE_ERRORS` |
 | 10 | `ZZUSB_CAP_MAINTENANCE` |
+| 11 | `ZZUSB_CAP_DONE_IRQ` |
 
 ## Commands, statuses, and validation
 
@@ -161,6 +172,12 @@ terminal error or available data queues a completion.
 asserts it while a periodic completion is ready or an ISO batch is ready, then
 clears it when neither condition remains. `ZZUSB_EVENT_ACK_GATE` (`1 << 3`) and
 `ZZUSB_EVENT_ACK_USB` (`1 << 8`) acknowledge that source together.
+
+`AMIGA_INTERRUPT_USB_DONE` is bit 5 of the same mask. Firmware asserts it when
+a primary request that set `ZZUSB_FLAG_DONE_IRQ` completes, and keeps it
+asserted until the host acknowledges it with `ZZUSB_EVENT_ACK_GATE` and
+`ZZUSB_EVENT_ACK_DONE` (`1 << 9`). One register write may acknowledge both USB
+sources. The host reads the mask in the upper word of `REG_ZZ_CONFIG`.
 
 ## ISO batches
 

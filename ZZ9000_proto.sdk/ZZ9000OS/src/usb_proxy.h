@@ -79,6 +79,9 @@ struct ehci_ctrl;
 #define ZZUSB_FLAG_BULK_IN_POLL 0x0008
 #define ZZUSB_FLAG_TT_THINK_SHIFT 4
 #define ZZUSB_FLAG_TT_THINK_MASK  0x0030
+/* v2 only: raise AMIGA_INTERRUPT_USB_DONE when this primary request
+ * completes. Firmware without ZZUSB_CAP_DONE_IRQ ignores the bit. */
+#define ZZUSB_FLAG_DONE_IRQ       0x0040
 
 #define ZZUSB_XFER_CONTROL      0
 #define ZZUSB_XFER_BULK         1
@@ -112,12 +115,13 @@ struct ehci_ctrl;
 #define ZZUSB_CAP_EVENT_IRQ        (1U << 8)
 #define ZZUSB_CAP_PRECISE_ERRORS   (1U << 9)
 #define ZZUSB_CAP_MAINTENANCE      (1U << 10)
+#define ZZUSB_CAP_DONE_IRQ         (1U << 11)
 #define ZZUSB_CAP_BASE (ZZUSB_CAP_PROTOCOL_V2 | ZZUSB_CAP_REQUEST_ID | \
                         ZZUSB_CAP_CONTROLLER_EPOCH | ZZUSB_CAP_VALIDATION | \
                         ZZUSB_CAP_DIAGNOSTICS | ZZUSB_CAP_PERIODIC | \
                         ZZUSB_CAP_ISO_SIMPLE | ZZUSB_CAP_ISO_REALTIME | \
                         ZZUSB_CAP_EVENT_IRQ | ZZUSB_CAP_PRECISE_ERRORS | \
-                        ZZUSB_CAP_MAINTENANCE)
+                        ZZUSB_CAP_MAINTENANCE | ZZUSB_CAP_DONE_IRQ)
 
 struct ZZUSBCommand {
     uint16_t cmd;
@@ -190,6 +194,14 @@ static inline void put_be32(volatile void *p, uint32_t v) {
     b[1] = (v >> 16) & 0xff;
     b[2] = (v >> 8) & 0xff;
     b[3] = v & 0xff;
+}
+
+/* Whether the completion of this primary request raises
+ * AMIGA_INTERRUPT_USB_DONE: a v2 request that set ZZUSB_FLAG_DONE_IRQ. A
+ * legacy peer never asked for it and might not acknowledge it. */
+static inline int zzusb_wants_done_irq(const volatile struct ZZUSBCommand *cmd,
+                                       int is_v2) {
+    return is_v2 && (be16(&cmd->flags) & ZZUSB_FLAG_DONE_IRQ) != 0;
 }
 
 static inline int zzusb_command_is_transfer(uint16_t command) {
