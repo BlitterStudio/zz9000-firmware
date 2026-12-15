@@ -44,9 +44,11 @@ card-pool block of class `CARD_POOL_CLASS_APP_ARENA`. Its sizing, board record
 capacity, L2 reserve, cache attributes and recovery limits are described in
 [app-runtime.md](app-runtime.md#record-arena).
 
-Each app maps its private image, heap, and stack at
-`0xC0000000`–`0xDFFFFFFF`. This 512 MiB virtual range is non-global and
-private to the record's ASID; it is not an identity mapping. The low identity
+Each app maps its private image, heap, stack and code regions at
+`0xC0000000`–`0xDFFFFFFF`; the code regions use `0xD4000000`–`0xDBFFFFFF`,
+below the alias range (see [app-runtime.md](app-runtime.md#code-regions)).
+This 512 MiB virtual range is non-global and private to the record's ASID; it
+is not an identity mapping. The low identity
 map is privileged-only except for user grants to that app's host-visible
 blocks and display surfaces.
 

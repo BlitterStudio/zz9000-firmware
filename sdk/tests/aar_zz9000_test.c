@@ -935,10 +935,14 @@ static void test_abi_and_capability_checks(void)
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
     card.abi_major = ZZAPP_ABI_MAJOR;
-    card.abi_minor = ZZAPP_ABI_MINOR - 1U;
+    /* A minor before the oldest table layout, or after this library's. */
+    card.abi_minor = AAR_API_MINOR_OLDEST - 1U;
     CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
+    card.abi_minor = ZZAPP_ABI_MINOR + 1U;
+    CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
+    CHECK(card.claims == 0U);
     card.abi_minor = ZZAPP_ABI_MINOR;
     card.caps = ZZAPP_CAP_DISPLAY;                 /* no Z3 */
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
@@ -947,6 +951,11 @@ static void test_abi_and_capability_checks(void)
     card.caps = ZZAPP_CAP_Z3;
     h = claim();
     CHECK(CLOSE(h) == AAR_OK);
+    /* A 0.6 card serves this library: minor 7 only appended. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    h = claim();
+    CHECK(CLOSE(h) == AAR_OK);
+    card.abi_minor = ZZAPP_ABI_MINOR;
 
     /* mmu.library missing: the query works, the claim is refused before it
      * reaches the card. */

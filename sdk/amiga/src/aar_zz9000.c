@@ -253,10 +253,12 @@ static int query_raw(struct zz_state *s, struct zz_query *qi)
 	qi->tables_free = be32(p + ZZAPP_QUERY_TABLES_FREE);
 	qi->tables_total = be32(p + ZZAPP_QUERY_TABLES_TOTAL);
 	qi->hostheap_free = be32(p + ZZAPP_QUERY_HOSTHEAP_FREE);
-	/* The 0.6 app table has a different slot layout; do not claim an older
-	 * card or negotiate a newer private mailbox layout here. */
-	if (qi->abi_major != ZZAPP_ABI_MAJOR || qi->abi_minor != ZZAPP_ABI_MINOR ||
-	    !(qi->caps & ZZAPP_CAP_Z3)) {
+	/* Cards before 0.6 have a different app table slot layout; minor 7 only
+	 * appended to it. Do not claim an older card, nor negotiate a newer
+	 * private mailbox layout here. */
+	if (qi->abi_major != ZZAPP_ABI_MAJOR ||
+	    qi->abi_minor < AAR_API_MINOR_OLDEST ||
+	    qi->abi_minor > ZZAPP_ABI_MINOR || !(qi->caps & ZZAPP_CAP_Z3)) {
 		s->abi_ok = 0;
 		return AAR_E_NOSYS;
 	}

@@ -1,6 +1,6 @@
 # ZZ9000 app runtime
 
-The ZZ9000 app kernel implements AAR API 0.6. The normative standard is
+The ZZ9000 app kernel implements AAR API 0.7. The normative standard is
 [aar spec/aar.md](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md).
 The [app call reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
 and [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
@@ -343,6 +343,21 @@ stage in order with the close. The end of the app gives the request up and
 its late answer is dropped by id. A client that never answers only costs that
 claim its palette updates.
 
+A display opened with `AAR_DISPLAY_PALETTE_SYNC`, whose client grants
+`AAR_DISPCAP_PALETTE_SYNC` in the open reply, also orders the palette against
+flips. Before a flip, asynchronous flip or present posts its request, every
+dirty run must be on the SQ: the call sends the runs one after another, each
+once the client has answered the one before, and parks as a `FLIP` wait
+while runs remain (`palette_sync_before_flip` in `zzapp_services.c`). The
+last run may still be unanswered when the flip goes out; it is ahead of the
+flip in the queue, so the client applies it with that frame. A stop ends the
+wait with `AAR_E_IO`. A flip from the GL system worker, which cannot park,
+returns `AAR_E_BUSY` while runs remain. Without the cap nothing changes: the
+flip does not wait, and a run still dirty goes out after it. A `LATEST`
+display on the card's mailbox is never granted the cap, because the card
+shows its frames without a flip request the client could apply the palette
+with.
+
 `aar_msg_wait` parks as an `EVENT` wait with the caller's timeout as its
 deadline. The client posts the message on the CQ and may ring `KICK`, but
 the firmware also polls, so the wait is a level test: the service pass pumps
@@ -479,7 +494,8 @@ from a privileged kernel template when the address space is created
 (`zzapp_as_pool_l1`, `zzapp_as_create`). The private
 virtual window is `0xC0000000`–`0xDFFFFFFF`. Image, heap, and stack are mapped
 there as non-global sections, 64 KiB large pages, or 4 KiB small pages as
-appropriate. The app sees only its private pages plus grants for its
+appropriate, and code regions as sections (see [Code regions](#code-regions)).
+The app sees only its private pages plus grants for its
 host-visible blocks and owned display surfaces. The rest of DDR,
 firmware, devices, and other apps remain privileged-only.
 
@@ -589,7 +605,8 @@ must fit in pool free memory after the system reserve and any per-app client
 limit. An app commits its image, its stack, and the `min_heap_mib` its note
 asks for; there is no fixed per-app memory block. `heap_grow` and
 `heap_shrink` add or return whole frames while keeping the heap VA range
-fixed. The commit is taken at the first `LOAD_END` step, all or nothing and
+fixed, apart from the first code region, which ends the range below the code
+area. The commit is taken at the first `LOAD_END` step, all or nothing and
 before any zeroing, because the image size is not known earlier
 (`map_loaded_image` in `zzapp_loader.c`).
 
@@ -633,19 +650,75 @@ watchdogs stop only their app. A separate core-0 backstop cold-restarts core 1
 after two seconds without both progress and timer ticks; that ends every
 live record with the restart reason.
 
+### Code regions
+
+`AAR_GROUP_CODEGEN` is always declared. `aar_code_alloc` takes whole 1 MiB
+frames from the commit ledger, zeroed, like heap frames: they count in
+`aar_heap_info.committed` and against the private limit, and a refusal of the
+ledger is `AAR_E_NOMEM`. An app may hold 64 MiB of code
+(`ZZAPP_CODE_LIMIT_BYTES`), or its private limit if that is smaller, in at
+most 8 live regions (`ZZAPP_CODE_REGIONS`); `aar_info` reports the limit in
+`code_limit` and the bytes held in `code_used`. More bytes, a ninth region or
+no run of free slots large enough return `AAR_E_NOMEM`. The region table is
+16 bytes of the process record (`zzapp_proc_t.code`); a region's frames are
+read back from its executable mapping when it is freed.
+
+The code area is 128 MiB just below the alias window: the writable views at
+window offsets `0x14000000`–`0x17FFFFFF` (`0xD4000000`–`0xD7FFFFFF`), the
+executable views 64 MiB above them, at `0xD8000000`–`0xDBFFFFFF`. A region
+of n frames takes n slots at the same offset in both: a DUAL region maps its
+frames once as user read/write sections with XN and once as user read-only
+executable sections. An RWX region, which this platform grants, maps them
+once at the executable place as user read/write and executable, so
+`rw == rx`. Every view is a non-global section in the app's ASID. The first
+region of an app stops its heap below the code area (`proc->heap_limit`
+becomes `0x14000000`, 320 MiB from the window base); a heap that has already
+grown past that point makes `aar_code_alloc` return `AAR_E_NOMEM`. An app
+that never allocates a region keeps the heap's full range up to the alias
+window. Before the call returns, the runtime cleans the L1 data cache by set
+and way and invalidates the instruction cache and branch predictor of
+core 1, so no line of the zeroing or of an earlier owner of the frames can be
+fetched (`zzapp_as_code_fresh`).
+
+`aar_code_sync` is a fast SVC: it takes no API lock, because it reads only
+the app's own region table, which changes only in the app's own calls. The
+range must lie inside the executable view of one live region, else
+`AAR_E_INVAL`. The handler runs on core 1 in the app's address space and
+works on the executable view by MVA, with the line sizes from CTR: DCCMVAU
+over the range (clean to the point of unification, L2 on this board), DSB,
+ICIMVAU and BPIMVA over the range, DSB, ISB (`zzapp_as_code_sync`). A range
+of 64 KiB or more (`ZZAPP_AS_CODE_SYNC_WHOLE_BYTES`) cleans the L1 data
+cache by set and way and uses ICIALLU and BPIALL instead.
+`aar_code_sync_all` does the same for the region whose executable base
+`region->rx` names. Apps run on core 1 only, so no other core's caches take
+part.
+
+`aar_code_free` unmaps both views, with a TLB invalidation by MVA for every
+section, and returns the frames to the ledger; a pointer that is not a live
+region's executable base returns `AAR_E_INVAL`. Exit, stop and fault free
+every region in the ordinary retire: destroying the address space drops the
+mappings and its ASID, and the ledger takes back every frame of the record.
+A fault in generated code is an ordinary user fault of that app: a fetch
+from the writable view is a permission fault on an XN section, a store
+through the executable view a permission fault on a read-only one.
+
 ## App interface
 
-The firmware implements the AAR 0.6 app table (`aar_api`, `aar/app.h`), the GL
+The firmware implements the AAR 0.7 app table (`aar_api`, `aar/app.h`), the GL
 table (`aar_gl`, `aar/gl.h`) and the ZZ9000 extension table
 (`aar_ext_zz9000`, `aar/ext_zz9000.h`) on the process records and the
 transport described below. Calls are `aar_*`, constants `AAR_*`, status
 codes `AAR_E_*`. The firmware's hardware names (`ZZ_*` audio, Ethernet,
-RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.6 in its ABI
+RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.7 in its ABI
 major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
-platform adapter rejects a different version before claiming a slot.
+platform adapter claims a card that reports major 0 and a minor from 6
+(`AAR_API_MINOR_OLDEST`) to its own, because minor 7 only appended slots; it
+rejects any other version before claiming a slot. A library of the 0.6 SDK
+accepts only minor 6, so it does not claim this firmware.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
-`AAR_GROUP_INPUT` and `AAR_GROUP_SERVICES` always, and `AAR_GROUP_DISPLAY`,
+`AAR_GROUP_INPUT`, `AAR_GROUP_SERVICES` and `AAR_GROUP_CODEGEN` always,
+never `AAR_GROUP_BLOCK` (its nine slots are `NULL`), and `AAR_GROUP_DISPLAY`,
 `AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
 capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
 `aar.library` report `AAR_GROUP_NET`. The mask is authoritative in both
@@ -879,7 +952,7 @@ profile other than A32 returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
-`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6.
+`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 and 0.7.
 Each `groups_required` bit must be present in the runtime mask
 (`AAR_E_NOGROUP`), and `min_heap_mib` must fit within the 512 MiB private
 window (`AAR_E_NOMEM`).
@@ -940,7 +1013,7 @@ with `AAR_E_IO`. Anything other than a valid selection leaves the app's
 choice unchanged.
 
 **Network.** The 14 `aar_net_*` calls follow the audio decoder slots and
-precede the asynchronous file slots in the 99-slot app table. The Amiga
+precede the asynchronous file slots in the 112-slot app table. The Amiga
 client serves the calls using its TCP/IP stack. With `aar-run`, pass `NET`
 to allow networking; otherwise the client refuses it with `AAR_E_ACCES`.
 A client without network support returns `AAR_E_NOSYS`.
@@ -971,7 +1044,11 @@ word is not zero is `AAR_E_INVAL`. `aar_get_info` reports `msg_capacity` 63
 (the inbox holds 63 messages), a 4096-byte `shared_granule`, `heap_granule` 1
 MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
 `max_files` 16, `max_sockets` 16, and the flags `AAR_INFOF_ISOLATED` and
-`AAR_INFOF_SHARED_COHERENT`.
+`AAR_INFOF_SHARED_COHERENT`. The minor 7 words: `code_limit` and `code_used`
+as described under [Code regions](#code-regions); `time_resolution_ns` 3,
+because `aar_time_us` reads the Cortex-A9 global timer, which counts at half
+the 666.67 MHz CPU clock; `time_call_ns` from `ZZAPP_TIME_CALL_NS`, 0 (unknown)
+until a card measurement is recorded there; `app_cores` 1.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
 returns the app's own copy of `aar_ext_zz9000`: `gl_bind_flags` (a veneer),

@@ -461,6 +461,186 @@ int zzapp_proc_heap_info(uint32_t *committed, uint32_t *limit,
     return AAR_OK;
 }
 
+/* ---- Code regions (spec 8.10) ------------------------------------------ */
+
+static uint32_t code_limit_of(const zzapp_proc_t *proc)
+{
+    uint32_t limit = proc->memory.limit & ~(ZZAPP_MEM_FRAME_BYTES - 1u);
+
+    return limit < ZZAPP_CODE_LIMIT_BYTES ? limit : ZZAPP_CODE_LIMIT_BYTES;
+}
+
+static uint32_t code_frames_of(const zzapp_proc_t *proc)
+{
+    uint32_t frames = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i])
+            frames += ZZAPP_CODE_FRAMES(proc->code[i]);
+    return frames;
+}
+
+uint32_t zzapp_proc_code_limit(void)
+{
+    return code_limit_of(proc_of(current_slot()));
+}
+
+uint32_t zzapp_proc_code_used(void)
+{
+    return code_frames_of(proc_of(current_slot())) * ZZAPP_MEM_FRAME_BYTES;
+}
+
+/* The lowest run of `frames` free code slots, or -1. */
+static int code_find_slots(const zzapp_proc_t *proc, uint32_t frames)
+{
+    uint64_t used = 0u;
+    uint32_t first;
+    uint32_t i;
+
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i]) {
+            uint32_t n = ZZAPP_CODE_FRAMES(proc->code[i]);
+
+            used |= (n == 64u ? ~0ull : ((1ull << n) - 1u))
+                    << ZZAPP_CODE_FIRST(proc->code[i]);
+        }
+    for (first = 0u; first + frames <= ZZAPP_CODE_SLOTS; first++) {
+        uint64_t want = (frames == 64u ? ~0ull : ((1ull << frames) - 1u))
+                        << first;
+
+        if ((used & want) == 0u)
+            return (int)first;
+    }
+    return -1;
+}
+
+/* The live region whose executable view starts at `rx`, or -1. */
+static int code_region_at(const zzapp_proc_t *proc, uintptr_t rx)
+{
+    uint32_t i;
+
+    if (!rx)
+        return -1;
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i] &&
+            zzapp_loader_code_view(ZZAPP_CODE_FIRST(proc->code[i]), 1) == rx)
+            return (int)i;
+    return -1;
+}
+
+int zzapp_proc_code_alloc(uint64_t bytes, uint32_t flags,
+                          aar_code_region *out)
+{
+    uint32_t slot = current_slot();
+    zzapp_proc_t *proc = proc_of(slot);
+    uint32_t frames;
+    uint32_t index;
+    int first;
+    int rwx;
+
+    if (!out || bytes == 0u ||
+        (flags != AAR_CODE_DUAL && flags != AAR_CODE_RWX))
+        return AAR_E_INVAL;
+    if (bytes > code_limit_of(proc))
+        return AAR_E_NOMEM;
+    frames = (uint32_t)((bytes + ZZAPP_MEM_FRAME_BYTES - 1u) /
+                        ZZAPP_MEM_FRAME_BYTES);
+    if ((code_frames_of(proc) + frames) * ZZAPP_MEM_FRAME_BYTES >
+            code_limit_of(proc) ||
+        frames * ZZAPP_MEM_FRAME_BYTES >
+            proc->memory.limit - proc->memory.committed)
+        return AAR_E_NOMEM;
+    for (index = 0u; index < ZZAPP_CODE_REGIONS; index++)
+        if (!proc->code[index])
+            break;
+    first = code_find_slots(proc, frames);
+    if (index == ZZAPP_CODE_REGIONS || first < 0)
+        return AAR_E_NOMEM;
+    /* The first region claims the code areas: the heap stops below them,
+     * and a heap that already reaches into them refuses the region. */
+    if (proc->heap_break > ZZAPP_CODE_RW_OFFSET)
+        return AAR_E_NOMEM;
+    rwx = flags == AAR_CODE_RWX;
+    if (zzapp_loader_code_map((uint32_t)first, frames, rwx) != AAR_OK)
+        return AAR_E_NOMEM;
+    if (proc->heap_limit > ZZAPP_CODE_RW_OFFSET)
+        proc->heap_limit = ZZAPP_CODE_RW_OFFSET;
+    proc->code[index] = ZZAPP_CODE_ENTRY((uint32_t)first, frames, rwx);
+    zzapp_xport_publish_private(rec_must(slot));
+    memset(out, 0, sizeof(*out));
+    out->bytes = (uint64_t)frames * ZZAPP_MEM_FRAME_BYTES;
+    out->flags = flags;
+    out->rx = (void *)zzapp_loader_code_view((uint32_t)first, 1);
+    out->rw = rwx ? out->rx :
+              (void *)zzapp_loader_code_view((uint32_t)first, 0);
+    return AAR_OK;
+}
+
+/* The range must lie inside the executable view of one live region. */
+int zzapp_proc_code_sync(const void *rx, uint64_t bytes)
+{
+    zzapp_proc_t *proc = proc_of(current_slot());
+    uintptr_t start = (uintptr_t)rx;
+    uint32_t i;
+
+    if (!rx || bytes == 0u)
+        return AAR_E_INVAL;
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++) {
+        uintptr_t base;
+        uint64_t size;
+
+        if (!proc->code[i])
+            continue;
+        base = zzapp_loader_code_view(ZZAPP_CODE_FIRST(proc->code[i]), 1);
+        size = (uint64_t)ZZAPP_CODE_FRAMES(proc->code[i]) *
+               ZZAPP_MEM_FRAME_BYTES;
+        if (start >= base && start - base < size &&
+            bytes <= size - (start - base)) {
+            zzapp_loader_code_sync(start, (uint32_t)bytes);
+            return AAR_OK;
+        }
+    }
+    return AAR_E_INVAL;
+}
+
+int zzapp_proc_code_sync_all(const aar_code_region *region)
+{
+    zzapp_proc_t *proc = proc_of(current_slot());
+    int i;
+
+    if (!region)
+        return AAR_E_INVAL;
+    i = code_region_at(proc, (uintptr_t)region->rx);
+    if (i < 0)
+        return AAR_E_INVAL;
+    zzapp_loader_code_sync((uintptr_t)region->rx,
+                           ZZAPP_CODE_FRAMES(proc->code[i]) *
+                           ZZAPP_MEM_FRAME_BYTES);
+    return AAR_OK;
+}
+
+int zzapp_proc_code_free(aar_code_region *region)
+{
+    uint32_t slot = current_slot();
+    zzapp_proc_t *proc = proc_of(slot);
+    uint16_t entry;
+    int i;
+
+    if (!region)
+        return AAR_E_INVAL;
+    i = code_region_at(proc, (uintptr_t)region->rx);
+    if (i < 0)
+        return AAR_E_INVAL;
+    entry = proc->code[i];
+    proc->code[i] = 0u;
+    zzapp_loader_code_unmap(ZZAPP_CODE_FIRST(entry), ZZAPP_CODE_FRAMES(entry),
+                            (entry & ZZAPP_CODE_RWX_BIT) != 0u);
+    zzapp_xport_publish_private(rec_must(slot));
+    memset(region, 0, sizeof(*region));
+    return AAR_OK;
+}
+
 #ifdef ZZAPP_HOST_TEST
 /* Stands in for the surface allocator's heap; the card's is about 78 MiB. */
 static uint32_t g_test_host_visible_heap = 78u << 20;
@@ -1028,11 +1208,12 @@ static int g_test_groups_override;
  * whenever the runtime serves a client, which every ZZ9000 runtime does.
  * The network group is always declared: the runtime serves it as requests,
  * and a client that does not serve it answers AAR_E_NOSYS (or AAR_E_ACCES
- * when its policy refuses). */
+ * when its policy refuses). Code regions are the runtime's alone. */
 uint32_t zzapp_runtime_groups(void)
 {
     uint32_t caps = zzapp_runtime_caps();
-    uint32_t groups = AAR_GROUP_INPUT | AAR_GROUP_SERVICES;
+    uint32_t groups = AAR_GROUP_INPUT | AAR_GROUP_SERVICES |
+                      AAR_GROUP_CODEGEN;
 
 #ifdef ZZAPP_HOST_TEST
     if (g_test_groups_override)
@@ -3505,6 +3686,13 @@ int zzapp_host_info(struct aar_info *out)
     info.max_files = ZZAPP_FD_COUNT;
     info.max_sockets = (info.groups & AAR_GROUP_NET) != 0u ?
                        ZZAPP_SOCKET_COUNT : 0u;
+    if ((info.groups & AAR_GROUP_CODEGEN) != 0u) {
+        info.code_limit = zzapp_proc_code_limit();
+        info.code_used = zzapp_proc_code_used();
+    }
+    info.time_resolution_ns = ZZAPP_TIME_RESOLUTION_NS;
+    info.time_call_ns = ZZAPP_TIME_CALL_NS;
+    info.app_cores = ZZAPP_APP_CORES;
     memcpy(out, &info, size < sizeof(info) ? size : sizeof(info));
     return AAR_OK;
 }

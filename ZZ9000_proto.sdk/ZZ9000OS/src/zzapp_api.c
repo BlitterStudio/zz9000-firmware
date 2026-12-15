@@ -1,5 +1,5 @@
 /*
- * Trusted app API table (aar_api, API 0.6). File/display/event/audio bodies
+ * Trusted app API table (aar_api, API 0.7). File/display/event/audio bodies
  * are the zzapp_svc_* services; this file adapts them to the table.
  * Copyright (C) 2026, Dimitris Panokostas <midwan@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -560,6 +560,44 @@ static int api_info(aar_info *out)
 
     zzapp_api_enter();
     rc = zzapp_host_info(out);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_code_alloc(uint64_t bytes, uint32_t flags, aar_code_region *out)
+{
+    int rc;
+
+    zzapp_api_enter();
+    rc = zzapp_proc_code_alloc(bytes, flags, out);
+    zzapp_api_leave();
+    return rc;
+}
+
+/* A fast SVC: it reads only the app's own region table, which changes only
+ * in the app's own calls, and does cache maintenance on this core. */
+static int api_code_sync(const void *rx, uint64_t bytes)
+{
+    zzapp_api_touch();
+    return zzapp_proc_code_sync(rx, bytes);
+}
+
+static int api_code_sync_all(const aar_code_region *region)
+{
+    int rc;
+
+    zzapp_api_enter();
+    rc = zzapp_proc_code_sync_all(region);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_code_free(aar_code_region *region)
+{
+    int rc;
+
+    zzapp_api_enter();
+    rc = zzapp_proc_code_free(region);
     zzapp_api_leave();
     return rc;
 }
@@ -1715,6 +1753,9 @@ static const aar_api g_api_full = {
     .file_request = api_file_request,
     .requester = api_requester,
     .display_set_menu = api_display_set_menu,
+    /* code generation; the block group is not implemented (NULL) */
+    .code_alloc = api_code_alloc, .code_sync = api_code_sync,
+    .code_sync_all = api_code_sync_all, .code_free = api_code_free,
 };
 
 /* The table the apps see: `groups` follows the runtime's group mask, and
@@ -1746,6 +1787,8 @@ static void api_build_table(uint32_t groups)
         CLEAR_SLOTS(sha256, audio_decode_close);
     if ((groups & AAR_GROUP_NET) == 0u)
         CLEAR_SLOTS(net_socket, net_resolve);
+    if ((groups & AAR_GROUP_CODEGEN) == 0u)
+        CLEAR_SLOTS(code_alloc, code_free);
     g_api_out_valid = 1;
 }
 

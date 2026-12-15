@@ -129,6 +129,11 @@ unsigned zzapp_as_test_tlb_all_invalidations;
 unsigned zzapp_as_test_tlb_mva_invalidations;
 uint32_t zzapp_as_test_tlb_mva_pages[256];
 unsigned zzapp_as_test_bp_invalidations;
+unsigned zzapp_as_test_code_mva_lines;
+uint32_t zzapp_as_test_code_first_line;
+uint32_t zzapp_as_test_code_last_line;
+unsigned zzapp_as_test_code_whole_syncs;
+unsigned zzapp_as_test_code_fresh;
 #endif
 
 static void as_clean(const void *address, uint32_t bytes)
@@ -1199,8 +1204,9 @@ void zzapp_as_reset_asids(void)
 	smp_local_irq_restore(irq);
 }
 
-int zzapp_as_map_frames(zzapp_as_t *as, uint32_t virtual_base,
-			const uint32_t *frames, uint32_t frame_count)
+static int map_sections(zzapp_as_t *as, uint32_t virtual_base,
+			const uint32_t *frames, uint32_t frame_count,
+			uint32_t attrs)
 {
 	uint32_t i;
 
@@ -1216,10 +1222,131 @@ int zzapp_as_map_frames(zzapp_as_t *as, uint32_t virtual_base,
 	for (i = 0U; i < frame_count; i++)
 		replace_live_descriptor(virtual_base + i * SECTION_BYTES,
 					&as->l1[(virtual_base >> SECTION_SHIFT) + i],
-					frames[i] | DDR_SECTION | L1_NG | L1_XN);
+					frames[i] | attrs);
 	as_clean(as->l1, ZZAPP_AS_L1_BYTES);
+	if ((attrs & L1_XN) == 0U)
+		as_invalidate_predictors();
 	sdk_smp_lock_release(&as_lock);
 	return 0;
+}
+
+int zzapp_as_map_frames(zzapp_as_t *as, uint32_t virtual_base,
+			const uint32_t *frames, uint32_t frame_count)
+{
+	return map_sections(as, virtual_base, frames, frame_count,
+			    DDR_SECTION | L1_NG | L1_XN);
+}
+
+int zzapp_as_map_code(zzapp_as_t *as, uint32_t virtual_base,
+		      const uint32_t *frames, uint32_t frame_count,
+		      uint32_t kind)
+{
+	uint32_t attrs = (DDR_SECTION & ~(L1_AP_MASK | L1_NG | L1_XN)) | L1_NG;
+
+	if (kind == ZZAPP_AS_CODE_RW)
+		attrs |= L1_AP_USER_RW | L1_XN;
+	else if (kind == ZZAPP_AS_CODE_RX)
+		attrs |= L1_AP_USER_RO;
+	else if (kind == ZZAPP_AS_CODE_RWX)
+		attrs |= L1_AP_USER_RW;
+	else
+		return -1;
+	return map_sections(as, virtual_base, frames, frame_count, attrs);
+}
+
+#ifndef MMU_PAGE_HOST_TEST
+/* Clean every line of this core's L1 data cache by set and way: dirty
+ * lines reach L2, the point of unification for instruction fetch. */
+static void l1_dcache_clean_all(void)
+{
+	uint32_t ccsidr;
+	uint32_t sets;
+	uint32_t ways;
+	uint32_t line_shift;
+	uint32_t way_shift;
+	uint32_t set;
+	uint32_t way;
+	uint32_t irq = smp_local_irq_save();
+
+	__asm__ __volatile__("mcr p15, 2, %0, c0, c0, 0\n\tisb" : : "r" (0U)
+		: "memory");
+	__asm__ __volatile__("mrc p15, 1, %0, c0, c0, 0" : "=r" (ccsidr));
+	line_shift = (ccsidr & 7U) + 4U;
+	ways = ((ccsidr >> 3) & 0x3ffU) + 1U;
+	sets = ((ccsidr >> 13) & 0x7fffU) + 1U;
+	way_shift = ways > 1U ? (uint32_t)__builtin_clz(ways - 1U) : 0U;
+	for (way = 0U; way < ways; way++)
+		for (set = 0U; set < sets; set++)
+			__asm__ __volatile__("mcr p15, 0, %0, c7, c10, 2" : :
+				"r" ((way << way_shift) | (set << line_shift))
+				: "memory");
+	dsb();
+	smp_local_irq_restore(irq);
+}
+
+/* ICIALLU and BPIALL, local to this core. */
+static void icache_invalidate_all(void)
+{
+	__asm__ __volatile__("mcr p15, 0, %0, c7, c5, 0\n\t"
+			     "mcr p15, 0, %0, c7, c5, 6\n\t"
+			     "dsb\n\tisb" : : "r" (0U) : "memory");
+}
+#endif
+
+void zzapp_as_code_sync(uint32_t va, uint32_t bytes)
+{
+	uint32_t iline;
+	uint32_t end;
+	uint32_t a;
+
+	if (bytes == 0U)
+		return;
+	if (bytes >= ZZAPP_AS_CODE_SYNC_WHOLE_BYTES) {
+#ifndef MMU_PAGE_HOST_TEST
+		l1_dcache_clean_all();
+		icache_invalidate_all();
+#else
+		zzapp_as_test_code_whole_syncs++;
+#endif
+		return;
+	}
+	end = va + bytes;
+#ifndef MMU_PAGE_HOST_TEST
+	uint32_t ctr;
+	uint32_t dline;
+
+	__asm__ __volatile__("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
+	dline = 4U << ((ctr >> 16) & 0xfU);
+	iline = 4U << (ctr & 0xfU);
+	for (a = va & ~(dline - 1U); a < end; a += dline)
+		__asm__ __volatile__("mcr p15, 0, %0, c7, c11, 1" : : "r" (a)
+			: "memory");
+	dsb();
+	for (a = va & ~(iline - 1U); a < end; a += iline)
+		__asm__ __volatile__("mcr p15, 0, %0, c7, c5, 1\n\t"
+				     "mcr p15, 0, %0, c7, c5, 7" : : "r" (a)
+				     : "memory");
+	dsb();
+	isb();
+#else
+	/* The Cortex-A9 has 32-byte lines in both L1 caches. */
+	iline = 32U;
+	zzapp_as_test_code_first_line = va & ~(iline - 1U);
+	for (a = va & ~(iline - 1U); a < end; a += iline) {
+		zzapp_as_test_code_last_line = a;
+		zzapp_as_test_code_mva_lines++;
+	}
+#endif
+}
+
+void zzapp_as_code_fresh(void)
+{
+#ifndef MMU_PAGE_HOST_TEST
+	l1_dcache_clean_all();
+	icache_invalidate_all();
+#else
+	zzapp_as_test_code_fresh++;
+#endif
 }
 
 int zzapp_as_unmap_frames(zzapp_as_t *as, uint32_t virtual_base,

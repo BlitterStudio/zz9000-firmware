@@ -259,6 +259,8 @@ static struct {
 	uint8_t msgs[16][AAR_MSG_BYTES];
 	unsigned msg_count;
 	uint32_t palette[256];
+	/* The client's palette when it handled the latest flip request. */
+	uint32_t palette_at_flip[256];
 	char names[4][24];
 	unsigned name_next;
 	unsigned wake_on_yield;
@@ -468,6 +470,7 @@ static void client_handle(client_t *c, const aar_request *r)
 		d.out[AAR_R_DISPLAY_OPEN_SPARE] = cl.open_spare;
 		break;
 	case AAR_OP_DISPLAY_FLIP:
+		memcpy(cl.palette_at_flip, cl.palette, sizeof(cl.palette));
 		d.flags = (uint16_t)cl.flip_flags;
 		d.out[AAR_R_DISPLAY_FLIP_FRONT] = cl.flip_front;
 		if ((cl.flip_flags & ZZAPP_FLIPF_SUBMITTED) != 0U && !cl.no_vblank)
@@ -2563,7 +2566,7 @@ static void test_display_pan(void)
 	st = runtime_of(rec);
 
 	CHECK(zzapp_svc_display_open(0U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_E_INVAL);
-	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x100U, &s) == AAR_E_INVAL);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x200U, &s) == AAR_E_INVAL);
 	CHECK(cl.nreq[AAR_OP_DISPLAY_OPEN] == 0U);
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
 	CHECK(cl.last[AAR_OP_DISPLAY_OPEN].arg[AAR_A_DISPLAY_OPEN_W] == 640U);
@@ -2843,6 +2846,93 @@ static void test_display_latest(void)
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_LATEST, &s) ==
 	      AAR_OK);
 	CHECK(!(s.caps & AAR_DISPCAP_LATEST));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* AAR_DISPCAP_PALETTE_SYNC: palette changes made before a flip reach the
+ * client ahead of that flip's request, although only one palette request is
+ * in flight at a time. Without the cap the flip may overtake them, as
+ * before. A LATEST display, whose frames the card shows without the client,
+ * is not granted the cap. */
+static void test_display_palette_sync(void)
+{
+	static const uint32_t pal_a[2] = { 0x00102030U, 0x00405060U };
+	static const uint32_t pal_b[2] = { 0x00708090U, 0x00a0b0c0U };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	int synced;
+
+	for (synced = 1; synced >= 0; synced--) {
+		reset_all();
+		rec = claim(&c, &handle);
+		give_space(rec);
+		rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+		cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+		cl.open_pitch = 320U;
+		cl.open_layout = AAR_LAYOUT_CLUT8;
+		cl.flip_flags = 0U;
+		CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+					     synced ? AAR_DISPLAY_PALETTE_SYNC : 0U,
+					     &s) == AAR_OK);
+		/* Granted only on request. */
+		CHECK(((s.caps & AAR_DISPCAP_PALETTE_SYNC) != 0U) == synced);
+		/* The first run goes out at once; the second waits for its
+		 * answer, which the client has not given yet. */
+		CHECK(zzapp_svc_display_set_palette(1U, 0U, 2U, pal_a) == AAR_OK);
+		CHECK(zzapp_svc_display_set_palette(1U, 10U, 2U, pal_b) == AAR_OK);
+		CHECK(cl.nreq[AAR_OP_DISPLAY_PALETTE] == 0U);
+		CHECK(zzapp_svc_display_flip(1U) == AAR_OK);
+		CHECK(cl.palette_at_flip[0] == pal_a[0] &&
+		      cl.palette_at_flip[1] == pal_a[1]);
+		if (synced)
+			CHECK(cl.palette_at_flip[10] == pal_b[0] &&
+			      cl.palette_at_flip[11] == pal_b[1]);
+		else
+			CHECK(cl.palette_at_flip[10] == 0U);
+		/* Either way the second run goes out after the first answer. */
+		zzapp_services_poll();
+		client_service(&c);
+		zzapp_services_poll();
+		client_service(&c);
+		CHECK(cl.nreq[AAR_OP_DISPLAY_PALETTE] == 2U);
+		CHECK(cl.palette[10] == pal_b[0] && cl.palette[11] == pal_b[1]);
+		zzapp_services_on_app_end();
+		(void)zzapp_rec_retire(rec->hdr.pid);
+		(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+	}
+
+	/* The client that does not offer it does not grant it. */
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(!(s.caps & AAR_DISPCAP_PALETTE_SYNC));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+
+	/* LATEST on the card's mailbox: the client never sees these frames. */
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8 | ZZAPP_CLIENT_LATEST;
+	cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	cl.open_spare = 0x00600000U;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_LATEST | AAR_DISPLAY_PALETTE_SYNC,
+				     &s) == AAR_OK);
+	CHECK(s.caps & AAR_DISPCAP_LATEST);
+	CHECK(!(s.caps & AAR_DISPCAP_PALETTE_SYNC));
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
@@ -3527,8 +3617,8 @@ static void test_display_caps_v06(void)
 	st = runtime_of(rec);
 	cl.open_spare = 0x00600000U;
 
-	/* An unknown flag bit is refused; the eight known ones are not. */
-	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x100U, &s) == AAR_E_INVAL);
+	/* An unknown flag bit is refused; the nine known ones are not. */
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x200U, &s) == AAR_E_INVAL);
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x80000000U, &s) == AAR_E_INVAL);
 	CHECK(cl.nreq[AAR_OP_DISPLAY_OPEN] == 0U);
 
@@ -6485,6 +6575,7 @@ int main(void)
 	test_display_vblank();
 	test_display_flip_front_and_timeout();
 	test_display_latest();
+	test_display_palette_sync();
 	test_display_bad_tokens();
 	test_files_v06();
 	test_file_comments();

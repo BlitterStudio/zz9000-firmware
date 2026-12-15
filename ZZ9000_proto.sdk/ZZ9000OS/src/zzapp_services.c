@@ -117,9 +117,9 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
 /* Requests carry paths and names as bytes in the scratch area. */
 #define ZZAPP_SVC_PATH_MAX    255u
 #define ZZAPP_SVC_NAME_ROOM   256u
-/* Every AAR_DISPLAY_* flag of API 0.6: VSYNC, LATEST, WINDOW, RESIZABLE,
- * POINTER_ABS, TEXT_INPUT, CLOSE_REQUEST, SCALE. */
-#define ZZAPP_DISPLAY_FLAGS_ALL 0xffu
+/* Every AAR_DISPLAY_* flag of API 0.7: VSYNC, LATEST, WINDOW, RESIZABLE,
+ * POINTER_ABS, TEXT_INPUT, CLOSE_REQUEST, SCALE, PALETTE_SYNC. */
+#define ZZAPP_DISPLAY_FLAGS_ALL 0x1ffu
 /* The runtime keeps a vertical-blank wait this long past the app's timeout:
  * the client ends it with AAR_E_TIMEDOUT at the timeout (rounded up to its
  * clock), and a request the runtime gave up on a moment earlier would leave
@@ -398,6 +398,9 @@ struct zzapp_service_runtime {
 	 * entry n), so a resize that replaces the client's screen can send the
 	 * colours again. */
 	uint32_t palette_set[ZZAPP_XPORT_PALETTE_ENTRIES / 32U];
+	/* 1 while a flip is parked under ZZAPP_WAIT_FLIP until every dirty
+	 * palette entry has gone out (AAR_DISPCAP_PALETTE_SYNC). */
+	uint8_t palette_waiting;
 	/* App-scoped, under g_slot_state_lock. A submission can park before
 	 * committing, so a stop must not publish its tentative reservation. */
 	aar_present_queue present_feedback;
@@ -4895,6 +4898,9 @@ static uint32_t display_feature_caps(uint32_t flags_req, uint32_t reply)
 	if ((flags_req & AAR_DISPLAY_SCALE) != 0U &&
 	    (reply & AAR_DISPCAP_SCALED) != 0U)
 		caps |= AAR_DISPCAP_SCALED;
+	if ((flags_req & AAR_DISPLAY_PALETTE_SYNC) != 0U &&
+	    (reply & AAR_DISPCAP_PALETTE_SYNC) != 0U)
+		caps |= AAR_DISPCAP_PALETTE_SYNC;
 	return caps;
 }
 
@@ -4921,6 +4927,7 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	uint32_t caps;
 	uint32_t source = 0U;
 	int client_owned;
+	int mailbox;
 	int rc;
 
 	if (state->display_bound && !resize)
@@ -4966,6 +4973,15 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	}
 	if (source == front || source == back)
 		source = 0U;
+	/* LATEST on the card: the firmware shows each frame itself through the
+	 * mailbox, without a flip request, so the client never sees a frame to
+	 * apply held palette changes with. Such a display does not get
+	 * AAR_DISPCAP_PALETTE_SYNC (spec 8.2). */
+	mailbox = (flags_req & AAR_DISPLAY_LATEST) != 0U && !client_owned &&
+		  (rec->claim.client_caps & ZZAPP_CLIENT_LATEST) != 0U &&
+		  !state->display_back_owned && spare != 0U;
+	if (mailbox)
+		caps &= ~AAR_DISPCAP_PALETTE_SYNC;
 	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS] = { front, back, spare };
 
 	if (zzapp_kernel_surface_bind(zzapp_runtime_kernel(), service_pid(),
@@ -5012,9 +5028,7 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	set_add(&set_display, rec->hdr.pid);
 	slot_state_lock_release();
 	display_mailbox_disable();
-	if ((flags_req & AAR_DISPLAY_LATEST) != 0U && !client_owned &&
-	    (rec->claim.client_caps & ZZAPP_CLIENT_LATEST) != 0U &&
-	    !state->display_back_owned && spare != 0U) {
+	if (mailbox) {
 		display_mailbox_lock_acquire();
 		state->display_mailbox_shown = front;
 		state->display_mailbox_pending = 0U;
@@ -5371,18 +5385,21 @@ int zzapp_display_invalidate(uint32_t address, uint32_t bytes)
  * made meanwhile collapse to the latest colours. Runs from the setter and
  * from the pass for a record with a request in flight or entries waiting.
  */
-static int palette_pending(zzapp_rec_t *rec)
+static int palette_dirty(const struct zzapp_service_runtime *state)
 {
-	const struct zzapp_service_runtime *state = runtime_of(rec);
 	unsigned i;
 
-	if (zzapp_xport_req_state(rec, ZZAPP_XPORT_REQ_PALETTE) !=
-	    ZZAPP_XPORT_REQ_FREE)
-		return 1;
 	for (i = 0U; i < ZZAPP_XPORT_PALETTE_ENTRIES / 32U; i++)
 		if (state->palette_dirty[i] != 0U)
 			return 1;
 	return 0;
+}
+
+static int palette_pending(zzapp_rec_t *rec)
+{
+	return zzapp_xport_req_state(rec, ZZAPP_XPORT_REQ_PALETTE) !=
+		       ZZAPP_XPORT_REQ_FREE ||
+	       palette_dirty(runtime_of(rec));
 }
 
 static void palette_service(zzapp_rec_t *rec)
@@ -5475,6 +5492,47 @@ int zzapp_svc_display_set_palette(uint32_t surface_id, uint32_t first,
 	slot_state_lock_release();
 	palette_service(rec);
 	return AAR_OK;
+}
+
+/*
+ * With AAR_DISPCAP_PALETTE_SYNC, every palette change the app made before a
+ * flip reaches the client ahead of that flip's request, so the client can
+ * apply it with the flipped frame. One palette request is in flight at a
+ * time: the dirty runs go out one after another, each once the client has
+ * answered the one before, and the flip waits (parked under
+ * ZZAPP_WAIT_FLIP) until the last run is on the queue. That run may still be
+ * in flight; it is ahead of the flip on the queue. A caller that cannot
+ * park, the GL system worker, gets AAR_E_BUSY while runs still wait.
+ */
+static int palette_sync_before_flip(zzapp_rec_t *rec, int nonblocking)
+{
+	struct zzapp_service_runtime *state = runtime_of(rec);
+	int rc = AAR_OK;
+
+	if ((state->display_caps & AAR_DISPCAP_PALETTE_SYNC) == 0U)
+		return AAR_OK;
+	for (;;) {
+		palette_service(rec);
+		if (!palette_dirty(state))
+			break;
+		if (nonblocking) {
+			rc = AAR_E_BUSY;
+			break;
+		}
+		if (!zzapp_xport_live(rec) || zzapp_services_stop_requested()) {
+			rc = AAR_E_IO;
+			break;
+		}
+		state->palette_waiting = 1U;
+		wait_begin(ZZAPP_WAIT_FLIP, 0U, 0U);
+		yield_wait_once();
+		rc = wait_status();
+		state->palette_waiting = 0U;
+		if (rc != AAR_OK)
+			break;
+	}
+	wait_end();
+	return rc;
 }
 
 struct flip_buffer {
@@ -5571,11 +5629,15 @@ static int display_flip(uint32_t surface_id, uint32_t flags, uint64_t frame_id,
 {
 	struct zzapp_service_runtime *state = current_runtime();
 	struct flip_buffer buffer;
+	int rc;
 
 	if (!state || !state->display_bound || surface_id != state->display_id)
 		return AAR_E_INVAL;
 	if (!zzapp_display_flip_idle())
 		return AAR_E_BUSY;
+	rc = palette_sync_before_flip(service_rec(), nonblocking);
+	if (rc != AAR_OK)
+		return rc;
 	buffer.state = state;
 	buffer.frame_id = frame_id;
 	buffer.nonblocking = nonblocking;
@@ -7056,6 +7118,12 @@ static int service_one_locked(zzapp_rec_t *rec)
 		ready |= state->console_tail != state->wait_value;
 		break;
 	case ZZAPP_WAIT_FLIP:
+		/* A flip that waits for its palette runs is parked under this
+		 * kind too: palette_service above posts the next run. */
+		if (state->palette_waiting) {
+			ready |= !palette_dirty(state);
+			break;
+		}
 		/* A native vertical-blank wait is parked under this kind too,
 		 * its value the blank count it started from. */
 		if (state->vblank_waiting) {

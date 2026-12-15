@@ -47,6 +47,10 @@ _Static_assert(API_SLOT(net_socket) == 79U && API_SLOT(net_resolve) == 92U,
                "network ABI slots");
 _Static_assert(API_SLOT(requester) == 97U, "message requester ABI slot");
 _Static_assert(API_SLOT(display_set_menu) == 98U, "menu ABI slot");
+_Static_assert(API_SLOT(code_alloc) == 99U && API_SLOT(code_free) == 102U,
+               "codegen ABI slots");
+_Static_assert(API_SLOT(block_list) == 103U && API_SLOT(block_collect) == 111U,
+               "block ABI slots");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -977,6 +981,16 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
     /* The bounded array and nested labels are copied by dispatch_display_menu. */
     [API_SLOT(display_set_menu)] = D(3, ZZAPP_SVC_RETURN_INT,
         IN_COUNT_OPT(1, 2, sizeof(aar_menu_entry)), N, N),
+    /* code generation: bytes is a register pair; code_sync's rx is an
+     * identity checked against the app's regions (rx, pad, bytes lo, hi),
+     * served without the API lock */
+    [API_SLOT(code_alloc)] = D(4, ZZAPP_SVC_RETURN_INT,
+        OUT_OPTIONAL(3, sizeof(aar_code_region), 1U), N, N),
+    [API_SLOT(code_sync)] = DL(4, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(code_sync_all)] = D(1, ZZAPP_SVC_RETURN_INT,
+        IN_OPT(0, sizeof(aar_code_region)), N, N),
+    [API_SLOT(code_free)] = D(1, ZZAPP_SVC_RETURN_INT,
+        IO_OPT(0, sizeof(aar_code_region)), N, N),
     /* aar_ext_zz9000.gl_bind_flags: not a table slot, the next veneer */
     [ZZAPP_SVC_EXT_GL_BIND_FLAGS] = D(2, ZZAPP_SVC_RETURN_POINTER, N, N, N)
 };
@@ -2561,6 +2575,14 @@ static int dispatch_fast_no_lock(const aar_api *api, uint32_t number,
         value = api->time_us();
         frame->r[0] = (uint32_t)value;
         frame->r[1] = (uint32_t)(value >> 32);
+        return AAR_OK;
+    }
+    if (number == API_SLOT(code_sync)) {
+        if (!api->code_sync)
+            return AAR_E_NOSYS;
+        frame->r[0] = (uint32_t)api->code_sync(
+            (const void *)(uintptr_t)frame->r[0],
+            ((uint64_t)frame->r[3] << 32) | frame->r[2]);
         return AAR_OK;
     }
     return AAR_E_NOSYS;
