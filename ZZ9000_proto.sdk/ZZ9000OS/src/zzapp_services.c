@@ -3868,7 +3868,10 @@ struct zzapp_bstore_channel {
 };
 
 static struct zzapp_bstore_channel bstore_channels[ZZAPP_BSTORE_CHANNELS];
-/* Core 0's SD DMA reads and writes these; cache-line aligned. */
+/* Core 0's SD DMA reads and writes these; cache-line aligned. The two cores
+ * are coherent through the SCU and share the L2, so the CPU copies on either
+ * side need only the release and acquire of the channel state; the cache
+ * maintenance around the DMA is block_store.c's, on core 0. */
 static uint8_t bstore_buffers[ZZAPP_BSTORE_CHANNELS][ZZAPP_BSTORE_BUFFER_BYTES]
 	__attribute__((aligned(64)));
 static uint32_t bstore_poll_cursor;
@@ -3895,28 +3898,6 @@ __attribute__((weak)) int block_store_flush(int slot)
 int zzapp_services_block_available(void)
 {
 	return block_store_available();
-}
-
-/* The SD controller DMAs the bounce buffer; core 1 filled or will read it
- * through its own cache. */
-static void bstore_clean(const void *buf, uint32_t bytes)
-{
-#ifndef ZZAPP_HOST_TEST
-	Xil_DCacheFlushRange((INTPTR)buf, bytes);
-#else
-	(void)buf;
-	(void)bytes;
-#endif
-}
-
-static void bstore_invalidate(const void *buf, uint32_t bytes)
-{
-#ifndef ZZAPP_HOST_TEST
-	Xil_DCacheInvalidateRange((INTPTR)buf, bytes);
-#else
-	(void)buf;
-	(void)bytes;
-#endif
 }
 
 static uint32_t bstore_state(const struct zzapp_bstore_channel *ch)
@@ -4005,8 +3986,6 @@ static void bstore_settle_async(zzapp_rec_t *rec,
 					    1) != AAR_OK) {
 			status = AAR_E_FAULT;
 		} else {
-			bstore_invalidate(bstore_buffers[bstore_index(ch)],
-					  ch->async_bytes);
 			memcpy(ch->async_buf, bstore_buffers[bstore_index(ch)],
 			       ch->async_bytes);
 		}
@@ -4132,8 +4111,6 @@ int zzapp_svc_block_list(aar_block_info *out, uint32_t max, uint32_t *out_n)
 		ch->op = BSTORE_OP_LIST;
 		ch->sector = copied;
 		ch->count = want;
-		bstore_clean(bstore_buffers[bstore_index(ch)],
-			     want * (uint32_t)sizeof(aar_block_info));
 		rc = bstore_call(ch);
 		if (rc != AAR_OK)
 			break;
@@ -4143,8 +4120,6 @@ int zzapp_svc_block_list(aar_block_info *out, uint32_t max, uint32_t *out_n)
 		if (got > want)
 			got = want;
 		if (rc == AAR_OK && got != 0U) {
-			bstore_invalidate(bstore_buffers[bstore_index(ch)],
-					  got * (uint32_t)sizeof(aar_block_info));
 			memcpy(out + copied, bstore_buffers[bstore_index(ch)],
 			       got * sizeof(aar_block_info));
 			copied += got;
@@ -4186,14 +4161,11 @@ int zzapp_svc_block_open(const char *name, uint32_t mode, aar_block_info *info)
 	ch->id = id;
 	ch->mode = mode;
 	strcpy(ch->name, name);
-	bstore_clean(bstore_buffers[bstore_index(ch)], sizeof(aar_block_info));
 	rc = bstore_call(ch);
 	if (rc != AAR_OK)
 		return rc;
 	rc = ch->result;
 	if (rc >= 0 && info) {
-		bstore_invalidate(bstore_buffers[bstore_index(ch)],
-				  sizeof(aar_block_info));
 		memcpy(info, bstore_buffers[bstore_index(ch)], sizeof(*info));
 	}
 	bstore_finish_call(ch);
@@ -4278,7 +4250,6 @@ static void bstore_post_transfer(struct zzapp_bstore_channel *ch, int id,
 
 	if (write)
 		memcpy(bounce, buf, bytes);
-	bstore_clean(bounce, bytes);
 	ch->op = write ? BSTORE_OP_WRITE : BSTORE_OP_READ;
 	ch->id = (uint32_t)id;
 	ch->sector = (uint32_t)sector;
@@ -4310,7 +4281,6 @@ static int bstore_transfer(int id, uint64_t sector, uint32_t count, void *buf,
 	if (rc == AAR_OK && !write) {
 		uint32_t bytes = count * BLOCK_STORE_SECTOR_BYTES;
 
-		bstore_invalidate(bstore_buffers[bstore_index(ch)], bytes);
 		memcpy(buf, bstore_buffers[bstore_index(ch)], bytes);
 	}
 	bstore_finish_call(ch);

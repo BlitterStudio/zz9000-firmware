@@ -25,6 +25,17 @@ extern struct ramdisk_stats ramdisk_stats;
 extern int ramdisk_fail_writes;
 
 void ramdisk_init(uint8_t fill);
+
+/*
+ * A write-back data cache over watched buffers, as the SD DMA sees them: the
+ * buffer itself is the CPU's view and the model keeps the memory behind it.
+ * Xil_DCacheFlushRange writes the CPU's lines to memory; a bare
+ * Xil_DCacheInvalidateRange replaces them with memory, dropping whatever the
+ * CPU wrote and did not clean. The DMA of disk_read and disk_write moves
+ * memory, not the CPU's view. Unwatched buffers (the FatFs window) have no
+ * cache. ramdisk_init drops every watch.
+ */
+void ramdisk_cache_watch(void *buf, uint32_t bytes);
 void ramdisk_reset_stats(void);
 
 /* For suites that cannot include ff.h beside their own mocks: a fresh FAT32

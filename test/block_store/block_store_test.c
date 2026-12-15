@@ -31,6 +31,8 @@ static FATFS fs;
 static uint8_t work[4096];
 static uint8_t buf[BLOCK_STORE_MAX_SECTORS * 512u] __attribute__((aligned(64)));
 static uint8_t chk[BLOCK_STORE_MAX_SECTORS * 512u];
+/* A buffer the SD DMA sees through the RAM disk's cache model. */
+static uint8_t dma[4u * 512u] __attribute__((aligned(64)));
 
 /* A fresh FAT32 volume, mounted and handed to the stores. */
 static void fresh_volume(void)
@@ -603,6 +605,35 @@ static void test_admin_wire(void)
 	printf("admin wire: ok\n");
 }
 
+/* The cache maintenance around the SD DMA is block_store.c's: data the CPU
+ * wrote reaches the card, and data the card wrote reaches the CPU, even
+ * where the cache still holds the CPU's lines. */
+static void test_dma_cache(void)
+{
+	int a;
+	uint32_t i;
+
+	fresh_volume();
+	ramdisk_cache_watch(dma, sizeof(dma));
+	make_file("0:/AAR/BLOCK/DMA.IMG", 4u, 6u);
+	a = block_store_open("DMA.IMG", AAR_BLOCK_READ | AAR_BLOCK_WRITE, NULL);
+	CHECK(a >= 0);
+	/* CPU stores, never cleaned by the caller. */
+	memset(dma, 0x5E, 2u * 512u);
+	CHECK(block_store_write(a, 0u, 2u, dma) == AAR_OK);
+	CHECK(file_matches("0:/AAR/BLOCK/DMA.IMG", 4u, 6u, 0u, 2u, 0x5Eu));
+	/* Dirty CPU lines over the buffer must not hide or overwrite what
+	 * the card reads into it. */
+	memset(dma, 0, sizeof(dma));
+	CHECK(block_store_read(a, 2u, 2u, dma) == AAR_OK);
+	for (i = 0u; i < 2u * 512u; i++)
+		if (dma[i] != pattern(2u + i / 512u, i % 512u, 6u))
+			break;
+	CHECK(i == 2u * 512u);
+	CHECK(block_store_close(a, AAR_BLOCK_READ | AAR_BLOCK_WRITE) == AAR_OK);
+	printf("DMA cache maintenance: ok\n");
+}
+
 int main(void)
 {
 	test_names();
@@ -618,6 +649,7 @@ int main(void)
 	test_create_delete();
 	test_medium_error();
 	test_admin_wire();
+	test_dma_cache();
 	if (failures) {
 		printf("block_store_test: %u failures\n", failures);
 		return 1;

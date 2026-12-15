@@ -94,6 +94,9 @@ static void reset(unsigned apps)
 		fprintf(stderr, "cannot make the RAM volume\n");
 		exit(2);
 	}
+	/* The channels' bounce buffers are the SD DMA's: core 1's copies reach
+	 * the card only through core 0's maintenance around the DMA. */
+	ramdisk_cache_watch(bstore_buffers, sizeof(bstore_buffers));
 	make_store("0:/AAR/BLOCK/DISK.IMG", 64u, 0x11u);
 	make_store("0:/AAR/BLOCK/SPARE.IMG", 16u, 0x22u);
 }

@@ -9,10 +9,16 @@
 #include <string.h>
 #include <ff.h>
 #include <diskio.h>
+#include <xil_types.h>
 
 #include "block_store_admin.h"
 #include "fat_extent.h"
 #include "zzapp_services.h" /* SDK_STATUS_* */
+
+/* The BSP's cache maintenance (xil_cache.h, declared here so the host
+ * suites can model it beside their own mocks). */
+void Xil_DCacheFlushRange(INTPTR adr, u32 len);
+void Xil_DCacheInvalidateRange(INTPTR adr, u32 len);
 
 /* Offset of the attribute byte in a FAT directory entry. */
 #define DIR_ENTRY_ATTR 11u
@@ -370,8 +376,20 @@ static int transfer(int slot, uint32_t sector, uint32_t count, uint8_t *buf,
 
 		if (n == 0u)
 			return AAR_E_INVAL;
-		dr = write ? disk_write(volume->pdrv, buf, lba, n) :
-			     disk_read(volume->pdrv, buf, lba, n);
+		/* The SD controller DMAs `buf`, whole cache lines of it. Before a
+		 * write to the card the CPU's data is cleaned to memory; before a
+		 * read nothing dirty may be left to be written back over the
+		 * DMA's data, and after it the stale lines go. The CPU copies
+		 * between the cores need no maintenance: the SCU keeps them
+		 * coherent. */
+		Xil_DCacheFlushRange((INTPTR)buf, n * BLOCK_STORE_SECTOR_BYTES);
+		if (write) {
+			dr = disk_write(volume->pdrv, buf, lba, n);
+		} else {
+			dr = disk_read(volume->pdrv, buf, lba, n);
+			Xil_DCacheInvalidateRange((INTPTR)buf,
+						  n * BLOCK_STORE_SECTOR_BYTES);
+		}
 		if (dr != RES_OK)
 			return AAR_E_IO;
 		sector += n;

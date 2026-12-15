@@ -77,7 +77,8 @@ int block_store_open(const char *name, uint32_t mode, aar_block_info *info);
 /* Undoes one open made with `mode`; a write open is flushed first. */
 int block_store_close(int slot, uint32_t mode);
 /* `count` sectors from `sector`; AAR_E_INVAL outside the store, AAR_E_IO
- * on a medium error. `buf` is DMA-able and cache-line aligned. */
+ * on a medium error. `buf` is DMA-able and cache-line aligned; the cache
+ * maintenance around the SD DMA is done here, on core 0. */
 int block_store_read(int slot, uint32_t sector, uint32_t count, void *buf);
 int block_store_write(int slot, uint32_t sector, uint32_t count,
 		      const void *buf);
