@@ -893,13 +893,42 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
     minigl_raster_reset_frame_counters();
 
-    /* A CPU fallback holds the hardware path until the actual wire frame
-     * boundary, not merely until the unsupported state is removed. */
-    mw_put_be32(fog_packet + 32, 0);
-    assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
-    sw_before = minigl_raster_draws_software();
-    assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
-    assert(minigl_raster_draws_software() > sw_before);
+    /* After a CPU fallback the next draw RasterIX can take goes back to
+     * RasterIX.  Each fallback from a RasterIX target is a round trip; after
+     * eight in one frame the frame stays on the CPU until the wire frame
+     * boundary, even once the unsupported state is removed. */
+    {
+        uint8_t present_packet[24] = { 0 };
+        unsigned trip;
+        uint32_t hw_before;
+
+        mw_put_be32(present_packet, MW_MAGIC);
+        mw_put_be32(present_packet + 4, MW_VERSION);
+        mw_put_be32(present_packet + 8, sizeof(present_packet));
+        mw_put_be32(present_packet + 12, 1);
+        mw_put_be32(present_packet + 16, MW_PRESENT);
+        assert(mw_host_submit(c, present_packet, sizeof(present_packet)) == MW_STATUS_OK);
+        for (trip = 1U; trip <= 8U; ++trip) {
+            mw_put_be32(fog_packet + 32, 0);
+            assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+            hw_before = minigl_raster_draws_hardware();
+            sw_before = minigl_raster_draws_software();
+            assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+            assert(minigl_raster_draws_hardware() == hw_before + 1U);
+            assert(minigl_raster_draws_software() == sw_before);
+            mw_put_be32(fog_packet + 32, 1);
+            assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+            assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+            assert(minigl_raster_draws_software() == sw_before + 1U);
+        }
+        mw_put_be32(fog_packet + 32, 0);
+        assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+        hw_before = minigl_raster_draws_hardware();
+        sw_before = minigl_raster_draws_software();
+        assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+        assert(minigl_raster_draws_software() == sw_before + 1U);
+        assert(minigl_raster_draws_hardware() == hw_before);
+    }
     {
         uint8_t present_packet[24];
         memset(present_packet, 0, sizeof(present_packet));

@@ -774,7 +774,8 @@ levels it would sample are missing.
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
 in the log and `[MGLP]` counters. It also names a mirrored or border wrap
 the card cannot draw, and LOD controls it cannot draw. As with other fallback
-reasons, the first CPU draw holds the frame on the CPU. A secondary-colour
+reasons, the frame goes back to RasterIX after the CPU draw (see CPU draws in
+a RasterIX frame). A secondary-colour
 draw that stays on the CPU because of blending, the alpha test, the stencil
 test, a second unit, or depth writes with `LESS`, `GREATER`, `NOTEQUAL` or
 `NEVER` records `gl13 texturing` as well.
@@ -798,7 +799,7 @@ polygon stipple or a 3D texture stage enabled runs on the CPU rasterizer,
 lines and points included, with the fallback reason `stencil`, `logic op`,
 `polygon stipple` or `3D texture` (numbers 14 to 17). `MW_DRAW_IMAGE` always
 draws on the CPU and counts as a CPU draw with reason `raster image` (18). As
-with other reasons, the first CPU draw holds the frame on the CPU.
+with other reasons, the frame goes back to RasterIX after the CPU draw.
 
 The wire stencil buffer has eight bits in one byte per pixel and is allocated,
 cleared to zero, on the first draw, clear or read that needs it; it does not
@@ -812,6 +813,19 @@ A linear filter on a 3D texture also interpolates between slices, and
 per-texture palette expands the texture's colour-index images; changing it,
 the shared palette, or the shared palette enable expands the affected
 textures again.
+
+### CPU draws in a RasterIX frame
+
+RasterIX draws into an RGB565 colour target and a Z16 depth target, and the
+CPU rasterizer into RGBA8 and Z24 (or its own Z16) in the same buffers. A CPU
+draw while RasterIX owns the target waits for RasterIX, then converts the
+whole colour and depth target to the CPU's formats; the next draw RasterIX
+takes converts them back. In `[MGLP]` the conversions are the `tgt` stage.
+One such round trip moves the target through memory twice, which is cheaper
+than drawing the rest of the frame on the CPU, so each CPU draw is followed
+by RasterIX again. After eight round trips in one frame the frame stays on
+the CPU until `MW_PRESENT`, which bounds the conversion cost of a frame that
+keeps switching.
 
 ### App raster pixels
 
