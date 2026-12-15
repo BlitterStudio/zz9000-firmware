@@ -226,10 +226,10 @@ typedef struct MiniGLRixRecordedOp {
     uint16_t levels_needed[2];
     RixScissor scissor;          /* translated once for every triangle in this draw */
     float depth_base;
-    /* The fog the draw was recorded with (see minigl_rix_backend_set_projection):
-     * the near distance its LUT is built from, and the factor applied to every
+    /* The fog the draw was recorded with (see backend_fog_base): the base
+     * distance its LUT is built from, and the factor applied to every
      * vertex's reciprocal w.  0 and 1 when fog is off. */
-    float fog_near;
+    float fog_base;
     float fog_w_scale;
     float depth_scale;
     uint8_t two_pass;
@@ -274,9 +274,9 @@ typedef struct MiniGLRixBackend {
     uint8_t point_triangles;
     /* What the current projection allows for fog, set by
      * minigl_rix_backend_set_projection: the near and far eye distances (far 0
-     * is unbounded) and the factor from the reciprocal clip w to the fog
-     * plane.  fog_near 0 means the projection cannot carry fog. */
-    float fog_near, fog_far, fog_w_scale;
+     * is unbounded) and the clip w per unit of eye distance.  fog_near 0 means
+     * the projection cannot carry fog. */
+    float fog_near, fog_far, fog_clip_scale;
     uint8_t frame_active;
     uint8_t needs_color_read;
     uint8_t needs_depth_read;
