@@ -130,7 +130,7 @@ run_fifo_scene() {
   fi
 }
 
-SCENES="ef-s1 ef-s2 ef-s3 ef-s4 ef-probe ef-lm ef-stress ef-texenv ef-mask ef-blendbe ef-logicbe"
+SCENES="ef-s1 ef-s2 ef-s3 ef-s4 ef-probe ef-lm ef-stress ef-texenv ef-mask ef-blendbe ef-logicbe ef-band"
 if [ "$MATRIX" != fifo ]; then
   for scene in $SCENES; do
     run_scene "$scene" "$OUT" mmio

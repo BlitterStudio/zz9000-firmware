@@ -3158,12 +3158,20 @@ static void test_app_stencil(const zzm_minigl_ops_v1_t *ops, void *context)
     assert(minigl_raster_draws_hardware() == 1U);
     draw->Disable(0x0b90U);
     assert(!draw->IsEnabled(0x0b90U));
-    draw->Begin(1U); /* Lines would otherwise use the CPU. */
+    draw->Begin(1U); /* Width-1 lines draw on RasterIX. */
+    draw->Vertex2f(-0.5f, -0.5f);
+    draw->Vertex2f(0.5f, -0.5f);
+    draw->End();
+    assert(draw->GetError() == 0U);
+    assert(minigl_raster_draws_hardware() == 2U);
+    draw->LineWidth(3.0f);
+    draw->Begin(1U); /* Wider lines would use the CPU. */
     draw->Vertex2f(-0.5f, -0.5f);
     draw->Vertex2f(0.5f, -0.5f);
     draw->End();
     assert(draw->GetError() == 0x0502U);
-    assert(minigl_raster_draws_hardware() == 1U);
+    draw->LineWidth(1.0f);
+    assert(minigl_raster_draws_hardware() == 2U);
     assert(minigl_raster_draws_software() == 0U);
 
     guest = amiberry_context(mini_CurrentContext);

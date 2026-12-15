@@ -596,3 +596,58 @@ int rix_setup_square(RixTriangle *out, const RixConstAttrs *attrs, int left,
                        ((uint32_t)end_y << 16) | (uint32_t)end_x);
     return 1;
 }
+
+/* The value, x and y words of every attribute plane: colour, depth and w,
+ * texture.  rix_band_triangle moves each value to another origin row. */
+static const uint8_t s_rix_plane_value[] = {
+    RIX_WORD_COLOR, RIX_WORD_COLOR + 1, RIX_WORD_COLOR + 2, RIX_WORD_COLOR + 3,
+    RIX_WORD_DEPTH, RIX_WORD_DEPTH + 1,
+    RIX_WORD_TEXTURE, RIX_WORD_TEXTURE + 1, RIX_WORD_TEXTURE + 2
+};
+static const uint8_t s_rix_plane_y[] = {
+    RIX_WORD_COLOR_Y, RIX_WORD_COLOR_Y + 1, RIX_WORD_COLOR_Y + 2, RIX_WORD_COLOR_Y + 3,
+    RIX_WORD_DEPTH_Y, RIX_WORD_DEPTH_Y + 1,
+    RIX_WORD_TEXTURE_Y, RIX_WORD_TEXTURE_Y + 1, RIX_WORD_TEXTURE_Y + 2
+};
+
+int rix_band_triangle(RixTriangle *out, const RixTriangle *in, uint16_t offset,
+                      uint16_t rows)
+{
+    uint32_t start = in->words[RIX_WORD_BB_START];
+    uint32_t end = in->words[RIX_WORD_BB_END];
+    uint32_t start_y = start >> 16;
+    uint32_t end_y = end >> 16;
+    uint32_t band_end = (uint32_t)offset + rows;
+    uint32_t skip;
+    unsigned int i;
+
+    if (end_y <= offset || start_y >= band_end)
+        return 0;
+    memcpy(out, in, sizeof(*out));
+    skip = start_y < offset ? offset - start_y : 0U;
+    if (end_y > band_end)
+        end_y = band_end;
+    out->words[RIX_WORD_BB_START] = ((start_y + skip - offset) << 16) | (start & 0xffffU);
+    out->words[RIX_WORD_BB_END] = ((end_y - offset) << 16) | (end & 0xffffU);
+    if (skip == 0U)
+        return 1;
+    /* RasterIX evaluates the edge functions and the planes relative to the
+     * box start.  The edge functions at the new start are exact integers
+     * inside the box, so they fit the 32-bit words.  A plane whose y
+     * gradient is a signed zero keeps its value bits (a constant attribute,
+     * rix_setup_constants). */
+    for (i = 0U; i < 3U; ++i)
+        out->words[RIX_WORD_W_INIT + i] += skip * in->words[RIX_WORD_W_Y + i];
+    for (i = 0U; i < sizeof(s_rix_plane_value); ++i) {
+        uint32_t gradient_bits = in->words[s_rix_plane_y[i]];
+        float value, gradient;
+
+        if ((gradient_bits & 0x7fffffffU) == 0U)
+            continue;
+        memcpy(&value, &in->words[s_rix_plane_value[i]], sizeof(value));
+        memcpy(&gradient, &gradient_bits, sizeof(gradient));
+        out->words[s_rix_plane_value[i]] =
+            rix_float_bits((float)((double)value + (double)skip * (double)gradient));
+    }
+    return 1;
+}

@@ -4828,6 +4828,44 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     }
 }
 
+/* A segment line_screen would draw, queued on RasterIX: width 1 only, and
+ * no cube map (its face is chosen per vertex).  A zero-length segment is
+ * line_screen's one-pixel square in the endpoint's colour. */
+static void rix_line(const Vertex *a, const Vertex *b, int width)
+{
+    MiniGLRixVertex va = { a->sx, a->sy, a->sz, a->inv_w, a->color,
+                           a->u0, a->v0, a->q0, a->u1, a->v1, a->q1, 0U };
+    MiniGLRixVertex vb = { b->sx, b->sy, b->sz, b->inv_w, b->color,
+                           b->u0, b->v0, b->q0, b->u1, b->v1, b->q1, 0U };
+    int ok;
+
+    clip_charge();
+    if (width != 1 || g_cube_rix) {
+        g_rix.reject_stage = MINIGL_RIX_REJECT_MODE;
+        g_rix_collecting = -1;
+        return;
+    }
+    if (g_rix_secondary) {
+        va.spec = a->spec;
+        vb.spec = b->spec;
+    }
+    if (a->sx == b->sx && a->sy == b->sy) {
+        int x = (int)floorf(a->sx + 0.5f);
+        int y = (int)floorf(a->sy + 0.5f);
+
+        ok = minigl_rix_backend_add_point_square(&g_rix, x, y, x, y, &va);
+    } else {
+        if (g_state.shade_model == GL_FLAT) {
+            va.rgba = vb.rgba = a->flat_color;
+            if (g_rix_secondary)
+                va.spec = vb.spec = a->flat_spec;
+        }
+        ok = minigl_rix_backend_add_line(&g_rix, &va, &vb);
+    }
+    if (!ok)
+        g_rix_collecting = -1;
+}
+
 static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
 {
     float dx = b->sx - a->sx;
@@ -4837,6 +4875,11 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
     unsigned unit;
     TextureSlope slopes[MAX_TMU];
 
+    if (g_rix_collecting != 0) {
+        if (g_rix_collecting > 0)
+            rix_line(a, b, width);
+        return;
+    }
     if (g_ext.active) {
         line_screen_ext(a, b, polygon_offset);
         return;
@@ -5050,10 +5093,10 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         corner[0].sy = corner[1].sy = (float)y_first;
         corner[2].sy = corner[3].sy = (float)y_last + 1.0f;
         /* A point's square: no polygon offset on RasterIX. */
-        g_rix.point_triangles = 1U;
+        g_rix.primitive_triangles = 1U;
         triangle_fill(&corner[0], &corner[1], &corner[2], polygon_offset);
         triangle_fill(&corner[0], &corner[2], &corner[3], polygon_offset);
-        g_rix.point_triangles = 0U;
+        g_rix.primitive_triangles = 0U;
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
@@ -5479,7 +5522,7 @@ static void primitive_line(const Vertex *first, const Vertex *second)
     input[0] = *first;
     input[1] = *second;
     input[0].flat_color = input[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         input[0].flat_spec = input[1].flat_spec = second->spec;
     count = clip_polygon(input, 2U, clipped);
     if (count < 2U || !project(&clipped[0]) || !project(&clipped[count - 1U]))
@@ -5540,7 +5583,7 @@ static void primitive_line_user(const Vertex *first, const Vertex *second)
     clipped[0] = t0 > 0.0f ? lerp_vertex(first, second, t0) : *first;
     clipped[1] = t1 < 1.0f ? lerp_vertex(first, second, t1) : *second;
     clipped[0].flat_color = clipped[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         clipped[0].flat_spec = clipped[1].flat_spec = second->spec;
     if (!project(&clipped[0]) || !project(&clipped[1]))
         return;
@@ -6659,11 +6702,12 @@ static int draw_arrays_valid(uint16_t attr_code, uint16_t stride, uint32_t first
            stride == MINIGL_RASTER_VERTEX_STRIDE &&
            last_byte <= g_buffers.vertices_bytes;
 }
-/* Points are queued as pixel squares (point_screen); lines still need the
- * CPU rasterizer. */
+/* Points are queued as pixel squares (point_screen), width-1 lines as two
+ * triangles each (line_screen); wider lines go to the CPU from there. */
 static int rix_mode_supported(uint16_t mode)
 {
-    return mode == GL_POINTS ||
+    return mode == GL_POINTS || mode == GL_LINES || mode == GL_LINE_LOOP ||
+           mode == GL_LINE_STRIP ||
            mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP ||
            mode == GL_TRIANGLE_FAN || mode == GL_QUADS ||
            mode == GL_QUAD_STRIP || mode == GL_POLYGON;
@@ -6671,6 +6715,9 @@ static int rix_mode_supported(uint16_t mode)
 static uint32_t rix_draw_triangles(uint16_t mode, uint32_t count)
 {
     switch (mode) {
+    case GL_LINES: return count & ~1U;
+    case GL_LINE_STRIP: return count >= 2U ? 2U * (count - 1U) : 0U;
+    case GL_LINE_LOOP: return count >= 2U ? 2U * count : 0U;
     case GL_TRIANGLES: return count / 3U;
     case GL_TRIANGLE_STRIP:
     case GL_TRIANGLE_FAN:

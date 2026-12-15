@@ -3469,13 +3469,17 @@ static int backend_start_frame(MiniGLRixBackend *backend, uint16_t width,
                                uint16_t height, uint32_t color_address,
                                uint32_t depth_address)
 {
-    if ((depth_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U ||
+    uint32_t band_rows = minigl_target_band_rows(width, height);
+
+    if (band_rows == 0U ||
+        (depth_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U ||
         ((color_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U &&
          (color_address != backend->mailbox_color_address ||
           (color_address & (MINIGL_RIX_MAILBOX_COLOR_ALIGNMENT - 1U)) != 0U)))
         return 0;
     backend->width = width;
     backend->height = height;
+    backend->band_rows = (uint16_t)band_rows;
     backend->color_address = color_address;
     backend->depth_address = depth_address;
     backend->stencil_address = backend->stencil_target_address;
@@ -3486,24 +3490,70 @@ static int backend_start_frame(MiniGLRixBackend *backend, uint16_t width,
     return 1;
 }
 
-static int backend_emit_triangle(RixCmdWriter *writer, const MiniGLRixBackend *backend,
-                                 const MiniGLRixRecordedOp *op, size_t index,
-                                 unsigned int pass)
+/* A target above ZZ9K_MINIGL_BAND_PIXELS is drawn in bands of
+ * backend->band_rows rows (minigl_target_band_rows).  Ops are recorded for
+ * the whole target, and flush replays them once per band: a band head sets
+ * the band's resolution and buffer addresses, clears cover the band, and
+ * each triangle goes to the bands its box reaches (rix_band_triangle).  A
+ * band is `rows` rows from the bottom-up row `offset`; NULL stands for the
+ * whole target, whose ops are sent as recorded. */
+typedef struct BackendBand {
+    uint16_t offset;
+    uint16_t rows;
+} BackendBand;
+
+static int backend_banded(const MiniGLRixBackend *backend)
+{
+    return backend->band_rows < backend->height;
+}
+
+/* The command words of a buffer: each band sends the ops again, and the
+ * recording estimate counts one copy (one band head included). */
+static size_t backend_word_budget(const MiniGLRixBackend *backend)
+{
+    size_t bands = backend_banded(backend) ?
+        ((size_t)backend->height + backend->band_rows - 1U) / backend->band_rows : 1U;
+
+    return MINIGL_RIX_COMMAND_WORD_BUDGET / bands;
+}
+
+/* Triangle `index` of `op`, moved into `band`: 0 when it has no row there. */
+static const RixTriangle *backend_band_triangle(const MiniGLRixBackend *backend,
+                                                const MiniGLRixRecordedOp *op,
+                                                size_t index, unsigned int pass,
+                                                const BackendBand *band,
+                                                RixTriangle *scratch)
 {
     const RixTriangle *triangle = &(pass == 0U ? backend->triangles :
                                    backend->texture1_triangles)[op->first_triangle + index];
 
+    if (band == NULL)
+        return triangle;
+    return rix_band_triangle(scratch, triangle, band->offset, band->rows) ? scratch : NULL;
+}
+
+static int backend_emit_triangle(RixCmdWriter *writer, const RixTriangle *triangle)
+{
     return rix_cmd_triangle(writer, triangle->words, RIX_TRIANGLE_WORDS);
 }
 
 static int backend_emit_triangles(RixCmdWriter *writer, const MiniGLRixBackend *backend,
-                                  const MiniGLRixRecordedOp *op, unsigned int pass)
+                                  const MiniGLRixRecordedOp *op, unsigned int pass,
+                                  const BackendBand *band)
 {
     const RixTriangle *first = &(pass == 0U ? backend->triangles :
                                  backend->texture1_triangles)[op->first_triangle];
+    RixTriangle scratch;
+    size_t index;
 
-    return rix_cmd_triangles(writer, first->words, RIX_TRIANGLE_WORDS,
-                             op->triangle_count);
+    if (band == NULL)
+        return rix_cmd_triangles(writer, first->words, RIX_TRIANGLE_WORDS,
+                                 op->triangle_count);
+    for (index = 0U; index < op->triangle_count; ++index)
+        if (rix_band_triangle(&scratch, &first[index], band->offset, band->rows) &&
+            !backend_emit_triangle(writer, &scratch))
+            return 0;
+    return 1;
 }
 
 /* The register writes an image's texture capabilities add to each texture
@@ -3621,15 +3671,15 @@ static int backend_scissor_rect(const ZZ9KMiniGLPacketSetState *state,
     return 1;
 }
 
-static int backend_emit_native_clear(RixCmdWriter *writer,
-                                     const MiniGLRixRecordedOp *op, uint32_t pixels)
+static int backend_emit_native_clear(RixCmdWriter *writer, const MiniGLRixRecordedOp *op,
+                                     const RixScissor *scissor, uint32_t pixels)
 {
     uint32_t flags = 0U;
 
-    if (!rix_cmd_feature_enable(writer, op->scissor.enabled ? RIX_FEATURE_SCISSOR : 0U) ||
-        (op->scissor.enabled &&
-         !rix_cmd_scissor(writer, op->scissor.start_x, op->scissor.start_y,
-                          op->scissor.end_x, op->scissor.end_y)))
+    if (!rix_cmd_feature_enable(writer, scissor->enabled ? RIX_FEATURE_SCISSOR : 0U) ||
+        (scissor->enabled &&
+         !rix_cmd_scissor(writer, scissor->start_x, scissor->start_y,
+                          scissor->end_x, scissor->end_y)))
         return 0;
     if (op->mask & GL_COLOR_BUFFER_BIT)
         flags |= RIX_FRAMEBUFFER_COLOR;
@@ -3653,37 +3703,83 @@ static int backend_emit_native_clear(RixCmdWriter *writer,
             rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_STENCIL, pixels));
 }
 
-static int backend_emit_frame_head(const MiniGLRixBackend *backend, RixCmdWriter *writer)
+/* Rows from the top of the buffers to the first memory row of `band`: the
+ * buffers are top-down, the band bottom-up. */
+static uint32_t backend_band_top(const MiniGLRixBackend *backend, const BackendBand *band)
 {
+    return band == NULL ? 0U : (uint32_t)backend->height - band->offset - band->rows;
+}
+
+static uint32_t backend_band_address(uint32_t address, uint32_t offset)
+{
+    return address == 0U ? 0U : address + offset;
+}
+
+static int backend_emit_frame_head(const MiniGLRixBackend *backend, RixCmdWriter *writer,
+                                   const BackendBand *band)
+{
+    uint32_t stencil_offset = backend_band_top(backend, band) * backend->width;
+    uint32_t color_offset = 2U * stencil_offset;
+
     return minigl_target_size_valid(backend->width, backend->height) &&
-           rix_cmd_resolution(writer, backend->width, backend->height) &&
-           rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR, backend->color_address) &&
-           rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR, backend->depth_address) &&
+           (band != NULL || !backend_banded(backend)) &&
+           rix_cmd_resolution(writer, backend->width,
+                              band != NULL ? band->rows : backend->height) &&
+           rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR,
+                                  backend_band_address(backend->color_address, color_offset)) &&
+           rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR,
+                                  backend_band_address(backend->depth_address, color_offset)) &&
            (backend->stencil_address == 0U ||
-            rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR, backend->stencil_address));
+            rix_cmd_buffer_address(writer, RIX_REG_STENCIL_BUFFER_ADDR,
+                                   backend->stencil_address + stencil_offset));
+}
+
+/* A clear's scissor rectangle within `band`, band-relative.  0 when the
+ * rectangle has no row in the band. */
+static int backend_band_scissor(const RixScissor *scissor, const BackendBand *band,
+                                RixScissor *out)
+{
+    uint16_t end;
+
+    *out = *scissor;
+    if (band == NULL || !scissor->enabled)
+        return 1;
+    end = (uint16_t)(band->offset + band->rows);
+    if (scissor->end_y <= band->offset || scissor->start_y >= end)
+        return 0;
+    out->start_y = (uint16_t)((scissor->start_y > band->offset ?
+                               scissor->start_y : band->offset) - band->offset);
+    out->end_y = (uint16_t)((scissor->end_y < end ? scissor->end_y : end) - band->offset);
+    return 1;
 }
 
 /* A clear writes 37 words plus the capability registers; a scissored one
  * adds FEATURE_ENABLE and the two scissor registers. */
 #define BACKEND_CLEAR_SCISSOR_WORDS 6U
 
+/* A clear whose scissor rectangle misses `band` sends nothing there: no draw
+ * inherits state from a clear. */
 static int backend_emit_clear(MiniGLRixBackend *backend, RixCmdWriter *writer,
-                              const MiniGLRixRecordedOp *op)
+                              const MiniGLRixRecordedOp *op, const BackendBand *band)
 {
-    uint32_t pixels = (uint32_t)backend->width * (uint32_t)backend->height;
+    uint32_t pixels = (uint32_t)backend->width *
+                      (uint32_t)(band != NULL ? band->rows : backend->height);
     uint32_t clear_flags = 0U;
+    RixScissor scissor;
 
+    if (!backend_band_scissor(&op->scissor, band, &scissor))
+        return 1;
     if (backend->stencil_address != 0U)
-        return backend_emit_native_clear(writer, op, pixels);
+        return backend_emit_native_clear(writer, op, &scissor, pixels);
     if (!backend_emit_state(backend, writer, op, 0U, 1))
         return 0;
     /* The clear scans the scissor rectangle. Only the clear switches the
      * scissor feature on: every draw op emits its own FEATURE_ENABLE, and a
      * draw never inherits state from a clear. */
-    if (op->scissor.enabled &&
+    if (scissor.enabled &&
         (!rix_cmd_feature_enable(writer, RIX_FEATURE_SCISSOR) ||
-         !rix_cmd_scissor(writer, op->scissor.start_x, op->scissor.start_y,
-                          op->scissor.end_x, op->scissor.end_y)))
+         !rix_cmd_scissor(writer, scissor.start_x, scissor.start_y,
+                          scissor.end_x, scissor.end_y)))
         return 0;
     if (op->mask & GL_COLOR_BUFFER_BIT)
         clear_flags |= RIX_FRAMEBUFFER_COLOR;
@@ -3694,10 +3790,10 @@ static int backend_emit_clear(MiniGLRixBackend *backend, RixCmdWriter *writer,
            rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET | clear_flags, pixels);
 }
 
-/* Ops [first_op, op_count): the ops before first_op are already in the
- * writer (direct packet). */
+/* Ops [first_op, op_count) for `band`: the ops before first_op are already
+ * in the writer (direct packet, whole target only). */
 static int backend_emit_ops(MiniGLRixBackend *backend, RixCmdWriter *writer,
-                            size_t first_op)
+                            size_t first_op, const BackendBand *band)
 {
     size_t op_index;
 
@@ -3705,35 +3801,68 @@ static int backend_emit_ops(MiniGLRixBackend *backend, RixCmdWriter *writer,
         const MiniGLRixRecordedOp *op = &backend->ops[op_index];
 
         if (op->type == MINIGL_RIX_OP_CLEAR) {
-            if (!backend_emit_clear(backend, writer, op))
+            if (!backend_emit_clear(backend, writer, op, band))
                 return 0;
         } else if (!op->two_pass) {
+            /* The state goes out even when no triangle reaches the band: the
+             * next op may inherit it. */
             if ((!op->inherits_state && !backend_emit_state(backend, writer, op, 0U, 1)) ||
-                !backend_emit_triangles(writer, backend, op, 0U))
+                !backend_emit_triangles(writer, backend, op, 0U, band))
                 return 0;
         } else if (op->batched) {
             if (!backend_emit_state(backend, writer, op, 0U, 1) ||
-                !backend_emit_triangles(writer, backend, op, 0U) ||
+                !backend_emit_triangles(writer, backend, op, 0U, band) ||
                 !backend_emit_state(backend, writer, op, 1U,
                                     !backend_two_pass_texenv_same(backend, op)) ||
-                !backend_emit_triangles(writer, backend, op, 1U))
+                !backend_emit_triangles(writer, backend, op, 1U, band))
                 return 0;
         } else {
             size_t triangle_index;
             int omit_texenv = backend_two_pass_texenv_same(backend, op);
+            int first = 1;
 
             for (triangle_index = 0U; triangle_index < op->triangle_count;
                  ++triangle_index) {
-                if (!backend_emit_state(backend, writer, op, 0U,
-                                        triangle_index == 0U || !omit_texenv) ||
-                    !backend_emit_triangle(writer, backend, op, triangle_index, 0U) ||
+                RixTriangle scratch[2];
+                const RixTriangle *pass0 =
+                    backend_band_triangle(backend, op, triangle_index, 0U, band, &scratch[0]);
+                const RixTriangle *pass1;
+
+                if (pass0 == NULL)
+                    continue;
+                pass1 = backend_band_triangle(backend, op, triangle_index, 1U, band,
+                                              &scratch[1]);
+                if (pass1 == NULL ||
+                    !backend_emit_state(backend, writer, op, 0U, first || !omit_texenv) ||
+                    !backend_emit_triangle(writer, pass0) ||
                     !backend_emit_state(backend, writer, op, 1U, !omit_texenv) ||
-                    !backend_emit_triangle(writer, backend, op, triangle_index, 1U))
+                    !backend_emit_triangle(writer, pass1))
                     return 0;
+                first = 0;
             }
         }
     }
     return !writer->failed;
+}
+
+/* Every recorded op, once per band of a banded target. */
+static int backend_emit_bands(MiniGLRixBackend *backend, RixCmdWriter *writer)
+{
+    BackendBand band;
+    uint32_t top;
+
+    if (!backend_banded(backend))
+        return backend_emit_frame_head(backend, writer, NULL) &&
+               backend_emit_ops(backend, writer, 0U, NULL);
+    for (top = 0U; top < backend->height; top += backend->band_rows) {
+        band.rows = (uint16_t)(backend->height - top < backend->band_rows ?
+                               backend->height - top : backend->band_rows);
+        band.offset = (uint16_t)(backend->height - top - band.rows);
+        if (!backend_emit_frame_head(backend, writer, &band) ||
+            !backend_emit_ops(backend, writer, 0U, &band))
+            return 0;
+    }
+    return 1;
 }
 
 static int backend_flush_now(MiniGLRixBackend *backend, int continue_frame)
@@ -3822,17 +3951,16 @@ static int backend_flush_now(MiniGLRixBackend *backend, int continue_frame)
     if (backend->platform.cache_clean != NULL)
         backend->platform.cache_clean(backend->platform.context, (uintptr_t)pixel,
                                       sizeof(*pixel));
-    if (backend->packet_held) {
+    held = backend->packet_held;
+    if (held) {
         writer = backend->packet;
         first_op = backend->packet_ops;
     } else {
         rix_cmd_init(&writer, buffer, backend->platform.command_capacity -
                                      MINIGL_RIX_TEXTURE_PAGE_BYTES);
-        if (!backend_emit_frame_head(backend, &writer))
-            return 0;
     }
-    held = backend->packet_held;
-    if (!backend_emit_ops(backend, &writer, first_op) ||
+    if (!(held ? backend_emit_ops(backend, &writer, first_op, NULL) :
+                 backend_emit_bands(backend, &writer)) ||
         !backend_emit_fence(backend, &writer, backend->current_buffer, fence) ||
         writer.length / sizeof(uint32_t) > MINIGL_RIX_COMMAND_WORD_BUDGET)
         return 0;
@@ -3991,7 +4119,9 @@ static int backend_reserve_packet(MiniGLRixBackend *backend)
     uint8_t *buffer;
     uint8_t index;
 
+    /* A banded target sends each op once per band, at flush. */
     if (!MINIGL_RIX_DIRECT_PACKET || !backend->platform.async_feed || backend->error ||
+        backend_banded(backend) ||
         backend->platform.command_capacity <= MINIGL_RIX_TEXTURE_PAGE_BYTES)
         return 0;
     for (index = 0U; index < backend_buffer_count(backend); ++index)
@@ -4005,7 +4135,7 @@ static int backend_reserve_packet(MiniGLRixBackend *backend)
         return 0;
     rix_cmd_init(&writer, buffer, backend->platform.command_capacity -
                                   MINIGL_RIX_TEXTURE_PAGE_BYTES);
-    if (!backend_emit_frame_head(backend, &writer))
+    if (!backend_emit_frame_head(backend, &writer, NULL))
         return 0;
     backend->packet = writer;
     backend->packet_buffer = index;
@@ -4031,7 +4161,7 @@ static void backend_direct_op(MiniGLRixBackend *backend)
         return;
     mark = backend->packet.length;
     if (op->type == MINIGL_RIX_OP_CLEAR)
-        ok = backend_emit_clear(backend, &backend->packet, op);
+        ok = backend_emit_clear(backend, &backend->packet, op, NULL);
     else
         ok = op->inherits_state ||
              backend_emit_state(backend, &backend->packet, op, 0U, 1);
@@ -4100,7 +4230,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
      * a new buffer rather than refusing the draw: a refusal sent the rest of
      * the frame to the CPU rasterizer.  The new buffer starts without a
      * previous op, so this op carries its state again. */
-    if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET) {
+    if (backend->command_words_estimate + state_words > backend_word_budget(backend)) {
         if (backend->op_count == 0U || !backend_flush(backend, 1))
             return 0;
         inherits = 0;
@@ -4110,7 +4240,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
                             (texture0 != NULL ? texture0->page_count : 0U) +
                             backend_fog_words(backend, backend->op_count, &backend->state,
                                               backend->fog_near);
-        if (backend->command_words_estimate + state_words > MINIGL_RIX_COMMAND_WORD_BUDGET)
+        if (backend->command_words_estimate + state_words > backend_word_budget(backend))
             return 0;
     }
     op = &backend->ops[backend->op_count];
@@ -4412,9 +4542,9 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
  * the larger depth slope plus units steps of RasterIX's Z16 buffer.  Window
  * depth is an affine plane in screen space, so adding the bias to the three
  * vertices moves every fragment by it.  The offset applies to filled
- * polygons only: RasterIX draws no lines, polygon modes other than fill stay
- * on the CPU, and the squares of points primitives (point_triangles) keep
- * their depth.  GL clamps the biased depth per fragment, and so does
+ * polygons only: polygon modes other than fill stay on the CPU, and the
+ * triangles of point squares and lines (primitive_triangles) keep their
+ * depth.  GL clamps the biased depth per fragment, and so does
  * RasterIX: its perspective-correction stage saturates the interpolated
  * S1.30 depth to [0, 1] before the depth test, so the vertices keep the
  * unclamped plane.  Window depth lies in [0, 1], so a bias in (-1, 1) keeps
@@ -4429,7 +4559,7 @@ static void backend_polygon_offset(const MiniGLRixBackend *backend,
     float area;
     unsigned index;
 
-    if (backend->point_triangles ||
+    if (backend->primitive_triangles ||
         (state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
         (state->polygon_offset_factor == 0.0f && state->polygon_offset_units == 0.0f))
         return;
@@ -4591,6 +4721,34 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
     return backend_record_draw(backend);
 }
 
+/* Tie rules of edge_rules, two bits per edge function of a descriptor (edge
+ * 0 is opposite the first vertex): keep RasterIX's rule, or cover (INCLUDE)
+ * or leave out (EXCLUDE) a sample whose edge function is exactly 0. */
+#define BACKEND_EDGE_KEEP 0U
+#define BACKEND_EDGE_INCLUDE 1U
+#define BACKEND_EDGE_EXCLUDE 2U
+#define BACKEND_EDGES(e0, e1, e2) ((uint8_t)((e0) | ((e1) << 2) | ((e2) << 4)))
+
+/* Rasterizer.v covers a sample when every edge function W is positive, or 0
+ * on an edge it calls inclusive (rix_coverage_test.c).  W is an exact
+ * integer, so W + 1 covers W == 0 on any edge and W - 1 leaves it out. */
+static void backend_apply_edge_rules(RixTriangle *triangle, uint8_t rules)
+{
+    unsigned int edge;
+
+    for (edge = 0U; edge < 3U; ++edge) {
+        unsigned int rule = (rules >> (2U * edge)) & 3U;
+        int32_t inc_x = (int32_t)triangle->words[RIX_WORD_W_X + edge];
+        int32_t inc_y = (int32_t)triangle->words[RIX_WORD_W_Y + edge];
+        int inclusive = inc_x > 0 || (inc_x == 0 && inc_y > 0);
+
+        if (rule == BACKEND_EDGE_INCLUDE && !inclusive)
+            triangle->words[RIX_WORD_W_INIT + edge] += 1U;
+        else if (rule == BACKEND_EDGE_EXCLUDE && inclusive)
+            triangle->words[RIX_WORD_W_INIT + edge] -= 1U;
+    }
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -4690,7 +4848,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
     if (backend->triangle_count < MINIGL_RIX_MAX_TRIANGLES &&
         backend_direct_room(backend, 1U) &&
         backend->command_words_estimate + triangle_words <=
-            MINIGL_RIX_COMMAND_WORD_BUDGET) {
+            backend_word_budget(backend)) {
         if (backend_last_direct(backend)) {
             /* The descriptor goes straight behind its stream header in the
              * held packet; the header and length are committed below. */
@@ -4716,6 +4874,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         minigl_profile_count(MGLP_N_CULLED, 1U);
         return 1;
     }
+    if (backend->edge_rules != 0U)
+        backend_apply_edge_rules(triangle, backend->edge_rules);
     if (passes == 2U) {
         RixTriangle *texture1 = in_place ?
             &backend->texture1_triangles[backend->triangle_count] :
@@ -4738,7 +4898,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         if (backend->triangle_count == MINIGL_RIX_MAX_TRIANGLES ||
             !backend_direct_room(backend, 1U) ||
             backend->command_words_estimate + triangle_words >
-                MINIGL_RIX_COMMAND_WORD_BUDGET) {
+                backend_word_budget(backend)) {
             backend->reject_stage = MINIGL_RIX_REJECT_BUDGET;
             if (backend->triangle_count == 0U && op->triangle_count == 0U) {
                 minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
@@ -4755,7 +4915,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                 triangle_words += backend_two_pass_state_words(backend, op, 0U, 0) +
                                   backend_two_pass_state_words(backend, op, 1U, 1);
             if (backend->command_words_estimate + triangle_words >
-                MINIGL_RIX_COMMAND_WORD_BUDGET) {
+                backend_word_budget(backend)) {
                 minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
                 return 0;
             }
@@ -4801,10 +4961,10 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
     corner[1].x = corner[2].x = (float)x_last + 1.0f;
     corner[0].y = corner[1].y = (float)y_first;
     corner[2].y = corner[3].y = (float)y_last + 1.0f;
-    backend->point_triangles = 1U;
+    backend->primitive_triangles = 1U;
     ok = minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
          minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
-    backend->point_triangles = 0U;
+    backend->primitive_triangles = 0U;
     return ok;
 }
 
@@ -4849,7 +5009,7 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
         backend->triangle_count + 2U > MINIGL_RIX_MAX_TRIANGLES ||
         !backend_direct_room(backend, 2U) ||
         backend->command_words_estimate + 2U * (RIX_TRIANGLE_WORDS + 1U) >
-            MINIGL_RIX_COMMAND_WORD_BUDGET)
+            backend_word_budget(backend))
         return backend_add_point_triangles(backend, x_first, y_first, x_last, y_last, vertex);
     if (backend_last_direct(backend)) {
         /* Descriptors land behind their stream headers; both slots are
@@ -4910,6 +5070,67 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     minigl_profile_count(MGLP_N_TRIANGLES, written);
     minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
     return 1;
+}
+
+/* The line is a parallelogram one pixel across the minor axis, centred on
+ * the segment and ending on the endpoints, split along a diagonal: lo, hi
+ * are the corners below and above the segment in RasterIX's axes (y up,
+ * samples at pixel centres).  Both corners at an end carry that endpoint's
+ * attributes, so every plane varies along the major axis alone, linearly
+ * between the endpoints as line_screen interpolates.  line_screen covers:
+ *  - x-major: the columns whose centre lies between the endpoints, ends
+ *    included, and in each the row whose centre (y down) is in
+ *    [py - 1/2, py + 1/2): with y up, the low edge is left out and the high
+ *    edge covered;
+ *  - y-major: the rows between the endpoints, ends included, and in each the
+ *    column whose centre is in [px - 1/2, px + 1/2): the low edge covered,
+ *    the high one left out.
+ * The first triangle (a_lo, b_lo, b_hi) has edge 0 on the b end, edge 1 on
+ * the shared diagonal and edge 2 on the low side; the second (a_lo, b_hi,
+ * a_hi) has edge 0 on the high side, edge 1 on the a end and edge 2 on the
+ * diagonal.  Exactly one of them covers a sample on the diagonal: the edge
+ * functions there are exact negatives.  The diagonal ends on a_lo, which
+ * belongs to the low side and the a end, and on b_hi, which belongs to the
+ * high side and the b end, so the triangle whose side is left out takes the
+ * diagonal: there its side decides one corner and the b or a end the
+ * other, and in the other triangle the diagonal leaves both out. */
+int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b)
+{
+    MiniGLRixVertex a_lo, a_hi, b_lo, b_hi;
+    uint8_t first, second;
+    int x_major, ok;
+
+    if (backend == NULL || !backend->collecting || a == NULL || b == NULL)
+        return 0;
+    x_major = fabsf(b->x - a->x) >= fabsf(b->y - a->y);
+    a_lo = a_hi = *a;
+    b_lo = b_hi = *b;
+    if (x_major) {
+        /* Screen rows grow downwards: the corner below the segment in
+         * RasterIX's axes is the one half a row further down the screen. */
+        a_lo.y += 0.5f; b_lo.y += 0.5f;
+        a_hi.y -= 0.5f; b_hi.y -= 0.5f;
+        first = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_INCLUDE,
+                              BACKEND_EDGE_EXCLUDE);
+        second = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_INCLUDE,
+                               BACKEND_EDGE_EXCLUDE);
+    } else {
+        a_lo.x -= 0.5f; b_lo.x -= 0.5f;
+        a_hi.x += 0.5f; b_hi.x += 0.5f;
+        first = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_EXCLUDE,
+                              BACKEND_EDGE_INCLUDE);
+        second = BACKEND_EDGES(BACKEND_EDGE_EXCLUDE, BACKEND_EDGE_INCLUDE,
+                               BACKEND_EDGE_INCLUDE);
+    }
+    backend->primitive_triangles = 1U;
+    backend->edge_rules = first;
+    ok = minigl_rix_backend_add_triangle(backend, &a_lo, &b_lo, &b_hi);
+    backend->edge_rules = second;
+    ok = ok && minigl_rix_backend_add_triangle(backend, &a_lo, &b_hi, &a_hi);
+    backend->edge_rules = 0U;
+    backend->primitive_triangles = 0U;
+    return ok;
 }
 
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,
@@ -5084,7 +5305,7 @@ int minigl_rix_backend_clear(MiniGLRixBackend *backend, uint16_t width,
         return 0;
     if (backend->op_count == MINIGL_RIX_MAX_OPS ||
         backend->command_words_estimate + words >
-            MINIGL_RIX_COMMAND_WORD_BUDGET) {
+            backend_word_budget(backend)) {
         if (!backend_flush(backend, 1))
             return 0;
     }

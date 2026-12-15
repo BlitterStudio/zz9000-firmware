@@ -518,9 +518,10 @@ int mw_service_open(uint32_t width, uint32_t height, uint32_t flags,
     if (handle)
         *handle = 0;
     if (!minigl_target_size_valid(width, height)) {
-        MW_DIAG("[MGL9] context %lux%lu refused: RasterIX draws at most %lu wide or high and %lu pixels\n",
+        MW_DIAG("[MGL9] context %lux%lu refused: RasterIX draws at most %lu wide or high, "
+                "(width+4)*(height+4) at most %lu, in bands it can align\n",
                 (unsigned long)width, (unsigned long)height,
-                (unsigned long)ZZ9K_MINIGL_MAX_SIDE, (unsigned long)ZZ9K_MINIGL_MAX_PIXELS);
+                (unsigned long)ZZ9K_MINIGL_MAX_SIDE, (unsigned long)ZZ9K_MINIGL_MAX_EDGE_AREA);
         return MW_STATUS_INVALID;
     }
     for (slot = 0; slot < MW_MAX_CONTEXTS; ++slot)

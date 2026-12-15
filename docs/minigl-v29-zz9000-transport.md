@@ -860,14 +860,32 @@ rendering without a full colour clear.
 
 `bridge_call(BRIDGE_TRAP, BRIDGE_CREATE, width, height)`:
 
-1. Core 1 checks the size against what RasterIX can draw into: width and
-   height from 1 to 2047 and at most 1048575 (`0xfffff`) pixels, from the
-   11-bit resolution registers and the 20-bit framebuffer index
-   (`minigl_target_size_valid()` in `minigl_renderer.h`). 1280x720 and
-   1280x800 fit; 1024x1024, 1280x1024 and 1920x1080 do not. A refused size
-   returns `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
+1. Core 1 checks the size against what RasterIX can draw into
+   (`minigl_target_size_valid()` in `minigl_renderer.h`):
+   - Width and height are 1 to 2047, from the 11-bit resolution registers.
+   - (width+4) x (height+4) is at most 2097152, so the 32-bit edge
+     functions of a triangle descriptor cannot overflow.
+   - A target of more than 1048575 (`0xfffff`) pixels, the 20-bit
+     framebuffer index, is drawn in horizontal bands of at most that many
+     pixels. Every band starts on a 2 KiB boundary of the colour, depth and
+     one-byte stencil buffers, so the width must allow such a split. The
+     bands have the same height except the last: 1280x1024 draws as
+     2 x 512 rows, 1920x1080 as 544 and 536 rows.
+
+   640x480 to 1280x800 draw in one band, 1024x1024, 1280x1024, 1600x1200
+   and 1920x1080 in two, 1680x1050 in three. 1920x1200 and 2047x2047 are
+   refused for the edge functions. 1281x1000 and 1366x768 are refused
+   because no band split keeps the 2 KiB alignment. A refused size returns
+   `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
    `[MGL9] context WxH refused`, and `mglCreateContext()` returns NULL for
    screen and window contexts alike.
+
+   The renderer records a frame's commands once for the whole target. For a
+   banded target it sends them once per band, with the band's resolution
+   and buffer addresses, and moves each triangle into every band its
+   bounding box reaches. A triangle that crosses a band edge is sent to both
+   bands, so a banded frame costs more command words and RasterIX setup
+   than the same scene in one band.
 2. Core 1 takes one of eight wire-context entries.
 3. It builds a 32-bit handle from a context serial number, which starts at 1
    and increases with every created context, and the entry index:
