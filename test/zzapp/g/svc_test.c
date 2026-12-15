@@ -2536,7 +2536,7 @@ static void test_size_first_info_extent(void)
     CHECK(info_calls == 1U);
     CHECK(user_page[0x43fU] == 0xccU && user_page[0x440U] == 0xccU);
 
-    size = sizeof(aar_info) + 12U;
+    size = (uint32_t)sizeof(aar_info) + 12U;
     memset(user_page + 0x400U, 0xcc, 160U);
     memcpy(user_page + 0x400U, &size, sizeof(size));
     dispatch(api_slot(offsetof(aar_api, info)), &frame,

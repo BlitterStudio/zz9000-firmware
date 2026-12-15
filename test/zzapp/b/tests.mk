@@ -86,3 +86,22 @@ $(BUILD)/b/$(1): b/$(1).c $$(LOADER_REAL_AS_HOST_OBJS) $$(LOADER_REAL_AS_HOST_SO
 		$$(LOADER_REAL_AS_HOST_SOURCES) $(BUILD)/a/host_rec_glue.o $$(B_RTX_$(1))
 endef
 $(foreach t,$(B_RT_TESTS),$(eval $(call B_RT_RULE,$(t))))
+
+# Block stores across the cores: the services standalone, with block_store.c
+# and the firmware's FatFs over the RAM disk of test/block_store as core 0's
+# side. The vendor FatFs source is built as shipped, without -Werror.
+B_BSP := ../../ZZ9000_proto.sdk/zz9000_bsp_new/ps7_cortexa9_0
+B_BLOCK_SOURCES := $(B_REC_SOURCES) c/svc_stubs.c ../block_store/ramdisk.c \
+	$(FW)/block_store.c $(FW)/fat_extent.c
+B_BLOCK_FLAGS := $(B_REC_FLAGS) -I../block_store -idirafter $(B_BSP)/include
+
+$(BUILD)/b/ff.o: $(B_BSP)/libsrc/xilffs_v4_0/src/ff.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O2 -g -w -I$(B_BSP)/include -c -o $@ $<
+
+$(BUILD)/b/block_store_test: b/block_store_test.c $(B_BLOCK_SOURCES) $(B_REC_DEPS) \
+	$(BUILD)/b/ff.o $(FW)/block_store.h $(FW)/fat_extent.h \
+	../block_store/ramdisk.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(ZZAPP_HARNESS_CFLAGS) $(B_BLOCK_FLAGS) -o $@ $< $(B_BLOCK_SOURCES) \
+		$(BUILD)/b/ff.o

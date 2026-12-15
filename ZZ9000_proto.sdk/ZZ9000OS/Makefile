@@ -167,7 +167,8 @@ SIZE_OBJS = adc.o bootrom.o build_id.o fw_update.o gamma.o host_reboot.o newlib_
 # LZH, the Amiga mailbox handler, surface/card allocators): Thumb-2 at -O2.
 # No loss against ARM on the card; network downloads were faster.
 THUMB_OBJS = usb/ehci-hcd.o usb/usb.o usb/usb_storage.o usb/ehci-zynq.o \
-	bsp/xsdps.o bsp/xsdps_options.o bsp/diskio.o sd_storage.o ethernet.o \
+	bsp/xsdps.o bsp/xsdps_options.o bsp/diskio.o fat_extent.o sd_storage.o \
+	block_store.o ethernet.o \
 	ethernet_mcast.o sdk_crypto.o sdk_mailbox.o card_pool.o \
 	surface_allocator.o sdk_surface.o sdk_media_profile.o zzm_minigl_host.o \
 	zzm_runtime.o
@@ -272,7 +273,9 @@ C_SRCS = \
 	$(SRC_DIR)/usb/usb_storage.c \
 	$(SRC_DIR)/usb/usb.c \
 	$(SRC_DIR)/sd_activity_led.c \
+	$(SRC_DIR)/fat_extent.c \
 	$(SRC_DIR)/sd_storage.c \
+	$(SRC_DIR)/block_store.c \
 	$(SRC_DIR)/sd_boot.c \
 	$(SRC_DIR)/zz_config.c \
 	$(SRC_DIR)/fw_update.c \

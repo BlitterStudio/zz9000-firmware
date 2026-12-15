@@ -25,6 +25,7 @@ struct aar_menu_entry;
 struct aar_present_result;
 struct aar_sockaddr;
 struct aar_pollfd;
+struct aar_block_info;
 struct zzapp_rec;
 
 /* SDK status numbers. Match sdk_mailbox.h; guarded so either include order works. */
@@ -177,6 +178,30 @@ int zzapp_svc_net_poll(struct aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
 int zzapp_svc_net_resolve(const char *host, uint32_t family,
 			  struct aar_sockaddr *out, uint32_t max,
 			  uint32_t *out_n);
+/* AAR_GROUP_BLOCK (spec 8.11): the stores are on core 0's SD card
+ * (block_store.h). Each call is one request on the app's channel, parked
+ * until core 0 completed it; a stop ends the wait with AAR_E_IO. The async
+ * calls return at once with the ticket, and the transfer runs on core 0. */
+int zzapp_svc_block_list(struct aar_block_info *out, uint32_t max,
+			 uint32_t *out_n);
+int zzapp_svc_block_open(const char *name, uint32_t mode,
+			 struct aar_block_info *info);
+int zzapp_svc_block_close(int id);
+int zzapp_svc_block_read(int id, uint64_t sector, uint32_t count, void *buf);
+int zzapp_svc_block_write(int id, uint64_t sector, uint32_t count,
+			  const void *buf);
+int zzapp_svc_block_flush(int id);
+int zzapp_svc_block_read_async(int id, uint64_t sector, uint32_t count,
+			       void *buf, uint32_t *ticket);
+int zzapp_svc_block_write_async(int id, uint64_t sector, uint32_t count,
+				const void *buf, uint32_t *ticket);
+int zzapp_svc_block_collect(uint32_t ticket, int32_t *status);
+/* 1 when the SD card holds a FAT volume the stores can live on. */
+int zzapp_services_block_available(void);
+/* Core 0's main loop, never while a firmware update owns the SD card: the
+ * next block request, and the stores of ended apps closed. */
+void zzapp_services_block_poll(void);
+
 /* API 0.6 file comments: parked requests like the above, the comment in the
  * native bytes (at most AAR_FILE_COMMENT_MAX, no NUL, no terminator written).
  * get_comment copies min(bytes, length), sets *out_n to the full length and

@@ -58,6 +58,7 @@
 #include "video.h"
 #include "video_scale.h"
 #include "overlay.h"
+#include "block_store_admin.h"
 #include "fw_update.h"
 #include "mp3/mp3.h"
 #include "mp3/minimp3.h"
@@ -9104,6 +9105,35 @@ static uint16_t handle_app_op(volatile struct SDKMailboxEntry *req,
 	return status;
 }
 
+/* zz9k-blockstore's administration of the AAR block stores, inline on core
+ * 0 like the rest of the SD card's FatFs work (block_store_admin.h). */
+typedef char block_admin_opcode_drift[
+	(SDK_OP_APP_BLOCK_CREATE == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_CREATE &&
+	 SDK_OP_APP_BLOCK_CREATE_STATUS ==
+		 SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_CREATE_STATUS &&
+	 SDK_OP_APP_BLOCK_DELETE == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_DELETE &&
+	 SDK_OP_APP_BLOCK_PROTECT == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_PROTECT &&
+	 BLOCK_ADMIN_REPLY_BYTES == sizeof(((struct SDKMailboxEntry *)0)->payload))
+	? 1 : -1];
+
+static uint16_t handle_block_admin(volatile struct SDKMailboxEntry *req,
+				   volatile struct SDKMailboxEntry *comp,
+				   uint16_t payload_len, uint16_t opcode)
+{
+	uint8_t reply[BLOCK_ADMIN_REPLY_BYTES];
+	uint16_t reply_len = 0U;
+	uint16_t status;
+
+	/* While an update job on core 1 owns the card, every op is BUSY. */
+	status = block_store_admin(opcode - SDK_OP_APP_BLOCK_LIST, req->payload,
+				   payload_len, fw_update_busy(), reply,
+				   &reply_len);
+	write_completion(comp, req, status, reply_len);
+	memset((void *)comp->payload, 0, sizeof(comp->payload));
+	memcpy((void *)comp->payload, reply, reply_len);
+	return status;
+}
+
 typedef char zzapp_opcode_drift[
 	(SDK_OP_APP_QUERY == ZZAPP_OP_QUERY &&
 	 SDK_OP_APP_CLAIM == ZZAPP_OP_CLAIM &&
@@ -9390,6 +9420,12 @@ static uint16_t handle_request(volatile struct SDKMailboxEntry *req,
 	case SDK_OP_APP_RELEASE:
 	case SDK_OP_APP_KICK:
 		return handle_app_op(req, comp, payload_len, opcode);
+	case SDK_OP_APP_BLOCK_LIST:
+	case SDK_OP_APP_BLOCK_CREATE:
+	case SDK_OP_APP_BLOCK_CREATE_STATUS:
+	case SDK_OP_APP_BLOCK_DELETE:
+	case SDK_OP_APP_BLOCK_PROTECT:
+		return handle_block_admin(req, comp, payload_len, opcode);
 	default:
 		write_completion(comp, req, SDK_STATUS_UNSUPPORTED, 0);
 		return SDK_STATUS_UNSUPPORTED;

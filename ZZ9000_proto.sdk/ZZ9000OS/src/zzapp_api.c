@@ -73,6 +73,7 @@ WEAK void zzapp_services_on_reset(void) {}
 WEAK void zzapp_services_on_app_end(void) {}
 WEAK void zzapp_services_cancel_start(int status) { (void)status; }
 WEAK void zzapp_services_on_launch(void) {}
+WEAK int zzapp_services_block_available(void) { return 0; }
 WEAK void zzapp_svc_log(const char *msg, uint32_t len) { (void)msg; (void)len; }
 WEAK int zzapp_svc_should_stop(void) { return 0; }
 WEAK int zzapp_svc_file_open(const char *p, uint32_t f) { (void)p; (void)f; return AAR_E_NOSYS; }
@@ -173,6 +174,25 @@ WEAK int zzapp_svc_net_poll(aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
 WEAK int zzapp_svc_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
                                uint32_t max, uint32_t *count)
 { (void)host; (void)family; (void)out; (void)max; if (count) *count = 0; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_list(aar_block_info *out, uint32_t max, uint32_t *count)
+{ (void)out; (void)max; if (count) *count = 0; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_open(const char *name, uint32_t mode, aar_block_info *info)
+{ (void)name; (void)mode; (void)info; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_close(int id) { (void)id; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_read(int id, uint64_t sector, uint32_t count, void *buf)
+{ (void)id; (void)sector; (void)count; (void)buf; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_write(int id, uint64_t sector, uint32_t count,
+                               const void *buf)
+{ (void)id; (void)sector; (void)count; (void)buf; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_flush(int id) { (void)id; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_read_async(int id, uint64_t sector, uint32_t count,
+                                    void *buf, uint32_t *ticket)
+{ (void)id; (void)sector; (void)count; (void)buf; (void)ticket; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_write_async(int id, uint64_t sector, uint32_t count,
+                                     const void *buf, uint32_t *ticket)
+{ (void)id; (void)sector; (void)count; (void)buf; (void)ticket; return AAR_E_NOSYS; }
+WEAK int zzapp_svc_block_collect(uint32_t ticket, int32_t *status)
+{ (void)ticket; (void)status; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_info(uint32_t id, aar_display_info *out)
 { (void)id; (void)out; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_display_modes(aar_display_mode *out, uint32_t max, uint32_t *count)
@@ -1544,6 +1564,91 @@ static int api_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
     return rc;
 }
 
+/* Block stores (AAR_GROUP_BLOCK). */
+static int api_block_list(aar_block_info *out, uint32_t max, uint32_t *out_n)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_list(out, max, out_n);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_open(const char *name, uint32_t mode, aar_block_info *info)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_open(name, mode, info);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_close(int id)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_close(id);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_read(int id, uint64_t sector, uint32_t count, void *buf)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_read(id, sector, count, buf);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_write(int id, uint64_t sector, uint32_t count,
+                           const void *buf)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_write(id, sector, count, buf);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_flush(int id)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_flush(id);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_read_async(int id, uint64_t sector, uint32_t count,
+                                void *buf, uint32_t *ticket)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_read_async(id, sector, count, buf, ticket);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_write_async(int id, uint64_t sector, uint32_t count,
+                                 const void *buf, uint32_t *ticket)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_write_async(id, sector, count, buf, ticket);
+    zzapp_api_leave();
+    return rc;
+}
+
+static int api_block_collect(uint32_t ticket, int32_t *status)
+{
+    int rc;
+    zzapp_api_enter();
+    rc = zzapp_svc_block_collect(ticket, status);
+    zzapp_api_leave();
+    return rc;
+}
+
 static int api_display_info(uint32_t id, aar_display_info *out)
 {
     int rc;
@@ -1753,9 +1858,16 @@ static const aar_api g_api_full = {
     .file_request = api_file_request,
     .requester = api_requester,
     .display_set_menu = api_display_set_menu,
-    /* code generation; the block group is not implemented (NULL) */
+    /* code generation */
     .code_alloc = api_code_alloc, .code_sync = api_code_sync,
     .code_sync_all = api_code_sync_all, .code_free = api_code_free,
+    /* block stores */
+    .block_list = api_block_list, .block_open = api_block_open,
+    .block_close = api_block_close, .block_read = api_block_read,
+    .block_write = api_block_write, .block_flush = api_block_flush,
+    .block_read_async = api_block_read_async,
+    .block_write_async = api_block_write_async,
+    .block_collect = api_block_collect,
 };
 
 /* The table the apps see: `groups` follows the runtime's group mask, and
@@ -1789,6 +1901,8 @@ static void api_build_table(uint32_t groups)
         CLEAR_SLOTS(net_socket, net_resolve);
     if ((groups & AAR_GROUP_CODEGEN) == 0u)
         CLEAR_SLOTS(code_alloc, code_free);
+    if ((groups & AAR_GROUP_BLOCK) == 0u)
+        CLEAR_SLOTS(block_list, block_collect);
     g_api_out_valid = 1;
 }
 

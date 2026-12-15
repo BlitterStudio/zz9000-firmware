@@ -186,6 +186,14 @@ for supported selector combinations.
 `hdf` names cannot start with `.` or include a path separator, drive prefix,
 `#`, `;`, whitespace, or non-printable ASCII.
 
+The same FAT partition can hold AAR block stores: image files in the folder
+`AAR/BLOCK` that ARM apps open as disks. `zzsd.device` serves only the HDF,
+and the HDF is never a block store. The firmware does the SD card work of
+both, and of firmware updates and `ZZ9000.CFG` saves, one after the other,
+so they never touch the card at once. Make stores with
+[`zz9k-blockstore`](../sdk/docs/zz9k-blockstore.md); the firmware does not
+create the folder on its own.
+
 Fast RAM stays disabled unless a valid `fast_ram = on` decision is available.
 The Fast RAM loader runs before the Zorro slot is advertised, and runs again
 on a later warm reset. A missing, malformed, unreadable, truncated, or

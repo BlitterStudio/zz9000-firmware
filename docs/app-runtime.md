@@ -717,11 +717,12 @@ rejects any other version before claiming a slot. A library of the 0.6 SDK
 accepts only minor 6, so it does not claim this firmware.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
-`AAR_GROUP_INPUT`, `AAR_GROUP_SERVICES` and `AAR_GROUP_CODEGEN` always,
-never `AAR_GROUP_BLOCK` (its nine slots are `NULL`), and `AAR_GROUP_DISPLAY`,
+`AAR_GROUP_INPUT`, `AAR_GROUP_SERVICES` and `AAR_GROUP_CODEGEN` always, and `AAR_GROUP_DISPLAY`,
 `AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
 capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
-`aar.library` report `AAR_GROUP_NET`. The mask is authoritative in both
+`aar.library` report `AAR_GROUP_NET`. `AAR_GROUP_BLOCK` is set while the SD
+card holds a mounted FAT volume (see Block stores below); the client has no
+part in it. The mask is authoritative in both
 directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
@@ -1032,6 +1033,52 @@ timeout. Resolve sends the host name and receives address records in the
 same staging buffer. See the [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md)
 for socket options, address families, and the client timeout rules.
 
+**Block stores.** The nine `aar_block_*` calls of `AAR_GROUP_BLOCK` (spec
+8.11) are the last slots of the table (103 to 111). A store is a
+preallocated image file in the folder `AAR/BLOCK` at the root of the SD
+card's FAT partition, and its name is the file's 8.3 name: at most eight
+characters, an optional dot and at most three more, from the characters the
+standard allows. `block_list` reports the names in upper case, and names
+compare without regard to case. A name the standard accepts that is not an
+8.3 name is `AAR_E_NOENT`, as is anything that is not a store: a file whose
+size is 0 or not whole 512-byte sectors, a directory, a file outside the
+folder, and the HDF that `zzsd.device` serves. The user makes, deletes and
+protects stores with
+[`zz9k-blockstore`](../sdk/docs/zz9k-blockstore.md); the firmware never
+creates the folder itself. The FAT read-only attribute is
+`AAR_BLOCKF_READONLY`, and a write open of such a store is `AAR_E_ACCES`.
+
+`aar_block_open` resolves the file's cluster chain into an extent map of at
+most 512 runs; a chain that needs more is refused with `AAR_E_IO`. Every
+read and write after that is raw sector I/O inside the map, so a store
+never grows and no write reaches FAT metadata, another file or `BOOT.bin`.
+Sectors are 512 bytes and `max_sectors` is 128 (64 KiB). Readers of a store
+share it; a write open is exclusive against every other open by any app and
+against the administration ops (`AAR_E_BUSY`). Eight stores can be open at
+once over all apps, and each app can hold eight block ids (0 to 7); either
+limit is `AAR_E_NOMEM`. `aar_block_flush` and the flush in
+`aar_block_close` issue the SD card's `CTRL_SYNC`. A medium error is
+`AAR_E_IO`.
+
+FatFs and the SD controller belong to core 0, which also serves
+`zzsd.device`, the firmware update and `ZZ9000.CFG`. A call validates its
+arguments on core 1 in the order the standard gives the codes, copies the
+data through a 64 KiB bounce buffer of one of four request channels, and
+parks (`LIST` shows it as a file wait); core 0 does the work in its main
+loop, one request per pass and never while a firmware update owns the card,
+and wakes the app. An app holds a channel while it has a store open, a
+ticket outstanding or a call in progress, so at most four apps use block
+stores at once; a fifth gets `AAR_E_NOMEM` from `aar_block_open` or
+`aar_block_list`. The asynchronous calls return a ticket at once and the
+transfer runs on core 0; a read's data reaches the app's buffer at the
+app's next block call. One ticket per app counts until `aar_block_collect`
+consumes it, finished or not; a second submission before that is
+`AAR_E_BUSY`. A stop ends a parked call with `AAR_E_IO`; after the stop
+request, a call that would park or start a transfer returns `AAR_E_IO` once
+its arguments pass the checks. When the app exits, stops or faults, core 0
+finishes any request in flight, flushes and closes its stores, and only then
+is its claim's state `IDLE`.
+
 **Shared buffers.** `aar_shared_alloc` takes flags 0 and returns a block from
 the host-visible heap, rounded to the 4096-byte granule, with at most 64 live
 blocks per app and the `shared_limit` described under `LOAD_BEGIN`. The
@@ -1074,7 +1121,8 @@ messages) and everything the client sends (input events, messages, replies)
 travels in the rings.
 
 Integers in mailbox payloads are big-endian. A request is 48 payload bytes
-except `QUERY`, `CLAIM` and `LIST`, which take no handle. Every other
+except `QUERY`, `CLAIM`, `LIST` and the `BLOCK_*` operations, which take no
+handle. Every other
 operation names its claim by handle at byte 40 (bytes 44 to 47 are reserved
 and zero). A handle that is not the live one of a record that owns a pair
 (handle 0, generation 0, an index out of range, a free record, a generation
@@ -1093,7 +1141,15 @@ changes nothing.
 | `LIST` | `0x0c09` | Cursor at 0, no handle. The next live claim at or after the cursor index. |
 | `RELEASE` | `0x0c0a` | Ends the claim and returns the pair and every buffer. |
 | `KICK` | `0x0c0b` | The doorbell, flags at 0. A hint only. |
+| `BLOCK_LIST` | `0x0c0c` | No handle. Block-store administration for `zz9k-blockstore`. |
+| `BLOCK_CREATE` | `0x0c0d` | No handle. |
+| `BLOCK_CREATE_STATUS` | `0x0c0e` | No handle. |
+| `BLOCK_DELETE` | `0x0c0f` | No handle. |
+| `BLOCK_PROTECT` | `0x0c10` | No handle. |
 
+The `BLOCK_*` operations run on core 0 beside the SD card's other users and
+answer `BUSY` while a firmware update owns the card. Their payloads are in
+`sdk_mailbox.h` and [zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md).
 A request with an opcode in `0x0c00` to `0x0c1f` that the table does not list
 is unsupported. The client reads lifecycle state from the control block and
 binds the display when it completes `AAR_OP_DISPLAY_OPEN`.

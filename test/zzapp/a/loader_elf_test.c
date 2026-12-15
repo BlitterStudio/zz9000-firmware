@@ -930,7 +930,7 @@ static void expect_note_word(uint32_t word, uint32_t value, int expected)
  * refusal. */
 static void test_note_v1_load_rules(void)
 {
-    static const struct {
+    const struct {
         uint32_t word;
         uint32_t value;
         int expected;
@@ -954,10 +954,11 @@ static void test_note_v1_load_rules(void)
         { TEST_NOTE_W_MIN_HEAP_MIB, 600u, AAR_E_NOMEM },
         { TEST_NOTE_W_RESERVED, 1u, AAR_E_INVAL },
         { TEST_NOTE_W_GROUPS_REQUIRED, 0x80000000u, AAR_E_NOGROUP },
-        { TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUPS_DEFINED & ~AAR_GROUP_BLOCK,
-          AAR_OK },
-        /* This runtime serves no block stores. */
-        { TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUP_BLOCK, AAR_E_NOGROUP },
+        /* Every group the runtime declares; one it lacks is refused. */
+        { TEST_NOTE_W_GROUPS_REQUIRED, zzapp_runtime_groups(), AAR_OK },
+        { TEST_NOTE_W_GROUPS_REQUIRED, AAR_GROUPS_DEFINED,
+          (zzapp_runtime_groups() & AAR_GROUPS_DEFINED) == AAR_GROUPS_DEFINED ?
+              AAR_OK : AAR_E_NOGROUP },
         { TEST_NOTE_W_GROUPS_OPTIONAL, 0x80000000u, AAR_OK },
     };
     uint8_t image[IMAGE_BYTES];
