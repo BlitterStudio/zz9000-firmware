@@ -1757,6 +1757,15 @@ static uint32_t *ehci_periodic_interrupt_link(struct ehci_ctrl *ctrl,
 	return NULL;
 }
 
+/*
+ * Chain every queue to the next one in the list and point each frame at the
+ * first queue due in it, with the periodic schedule stopped. Only links that
+ * change are written. A queue's link shares a cache line with its overlay,
+ * which the controller writes, so a link written needlessly can put back an
+ * overlay older than the controller's; and the frame list takes one cache
+ * maintenance operation per entry, so a full rewrite kept the schedule
+ * stopped for 1024 of them on every ARM and STOP.
+ */
 static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 {
 	struct int_queue *queue;
@@ -1767,11 +1776,15 @@ static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 		struct int_queue *next = queue->next_active;
 		uint32_t target;
 
-		target = next ?
+		target = cpu_to_hc32((next ?
 			(uint32_t)(unsigned long)next->first :
-			(uint32_t)(unsigned long)&ctrl->periodic_queue;
-		queue->last->qh_link =
-			cpu_to_hc32(target | QH_LINK_TYPE_QH);
+			(uint32_t)(unsigned long)&ctrl->periodic_queue) |
+			QH_LINK_TYPE_QH);
+		invalidate_dcache_range((unsigned long)queue->last,
+			ALIGN_END_ADDR(struct QH, queue->last, 1));
+		if (queue->last->qh_link == target)
+			continue;
+		queue->last->qh_link = target;
 		flush_dcache_range((unsigned long)queue->last,
 				   ALIGN_END_ADDR(struct QH, queue->last, 1));
 	}
@@ -1788,10 +1801,13 @@ static int ehci_rebuild_interrupt_schedule(struct ehci_ctrl *ctrl)
 				    &queue->plan, (uint16_t)frame))
 				break;
 		}
-		target = queue ?
+		target = cpu_to_hc32((queue ?
 			(uint32_t)(unsigned long)queue->first :
-			(uint32_t)(unsigned long)&ctrl->periodic_queue;
-		*link = cpu_to_hc32(target | QH_LINK_TYPE_QH);
+			(uint32_t)(unsigned long)&ctrl->periodic_queue) |
+			QH_LINK_TYPE_QH);
+		if (*link == target)
+			continue;
+		*link = target;
 		flush_dcache_range((unsigned long)link,
 				   ALIGN_END_ADDR(uint32_t, link, 1));
 	}
