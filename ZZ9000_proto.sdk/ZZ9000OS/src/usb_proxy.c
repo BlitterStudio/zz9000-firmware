@@ -63,7 +63,7 @@ static struct zzusb_set_address_recovery set_address_recovery;
 
 /*
  * One control, bulk or CLEAR_STALL transfer is in flight at a time (the
- * async schedule holds one QH). The command returns PENDING and finishes
+ * EHCI layer runs one async transfer). The command returns PENDING and finishes
  * on a later main-loop pass, so the core-0 loop keeps answering Zorro
  * register reads while a device NAKs; the device, setup packet and
  * completion context therefore outlive the handler.

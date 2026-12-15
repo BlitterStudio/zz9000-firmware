@@ -23,6 +23,7 @@
 
 #include "ehci.h"
 #include "memalign.h"
+#include "ehci_async_cache.h"
 #include "ehci_lifecycle.h"
 #include "ehci_periodic.h"
 #include "usb_proxy.h"
@@ -398,14 +399,46 @@ static int ehci_stop_async_schedule(struct ehci_ctrl *ctrl)
 			 STS_ASS, 0, 100 * 1000);
 }
 
-static int ehci_unlink_async_qh(struct ehci_ctrl *ctrl)
+/*
+ * Persistent async queue heads (ehci_async_cache.h). Each sits in its own
+ * cache lines, so flushing one never writes back a neighbour the controller
+ * has updated.
+ */
+struct ehci_async_qh_mem {
+	struct QH qh;
+} __attribute__((aligned(USB_DMA_MINALIGN)));
+
+static struct ehci_async_qh_mem async_qh_mem[EHCI_ASYNC_QH_SLOTS];
+static struct ehci_async_qh_table async_qhs;
+
+static struct QH *ehci_async_qh(int slot)
+{
+	return &async_qh_mem[slot].qh;
+}
+
+static uint32_t ehci_async_qh_link_value(struct QH *qh)
+{
+	return cpu_to_hc32(virt_to_phys(qh) | QH_LINK_TYPE_QH);
+}
+
+/* The async schedule stays enabled once a queue head is in it. */
+static int ehci_async_schedule_enable(struct ehci_ctrl *ctrl)
+{
+	uint32_t cmd = ehci_readl(&ctrl->hcor->or_usbcmd);
+
+	if (cmd & CMD_ASE)
+		return 0;
+	ehci_writel(&ctrl->hcor->or_asynclistaddr, virt_to_phys(&ctrl->qh_list));
+	ehci_writel(&ctrl->hcor->or_usbcmd, cmd | CMD_ASE);
+	return handshake((uint32_t *)&ctrl->hcor->or_usbsts, STS_ASS, STS_ASS,
+			 100 * 1000);
+}
+
+/* The controller holds no pointer into the async schedule it read before
+ * the doorbell once it acknowledges it (EHCI 4.8.2). */
+static int ehci_async_advance_doorbell(struct ehci_ctrl *ctrl)
 {
 	uint32_t cmd;
-
-	ctrl->qh_list.qh_link = cpu_to_hc32(
-		virt_to_phys(&ctrl->qh_list) | QH_LINK_TYPE_QH);
-	flush_dcache_range((unsigned long)&ctrl->qh_list,
-		ALIGN_END_ADDR(struct QH, &ctrl->qh_list, 1));
 
 	ehci_writel(&ctrl->hcor->or_usbsts, STS_IAA);
 	cmd = ehci_readl(&ctrl->hcor->or_usbcmd);
@@ -418,10 +451,111 @@ static int ehci_unlink_async_qh(struct ehci_ctrl *ctrl)
 }
 
 /*
- * The async schedule carries one QH, so one control or bulk transfer is in
- * flight at a time. The USB proxy starts a transfer and polls it from the
- * main loop, which keeps answering Zorro register reads while a device
- * NAKs; ehci_submit_async() drives the same steps in a loop.
+ * Take a linked queue head out of the async schedule. Afterwards neither it
+ * nor the qTDs it pointed at are referenced: the slot is free. When the
+ * controller does not acknowledge the doorbell, stopping the schedule is the
+ * fence instead; when that fails too, the slot stays dead until the
+ * controller reset that recovery runs.
+ */
+static int ehci_async_qh_unlink(struct ehci_ctrl *ctrl, int slot)
+{
+	struct QH *qh = ehci_async_qh(slot);
+	uint32_t target = ehci_async_qh_link_value(qh);
+	struct QH *pred = &ctrl->qh_list;
+	int other;
+
+	for (other = 0; other < EHCI_ASYNC_QH_SLOTS; other++) {
+		struct QH *candidate = ehci_async_qh(other);
+
+		if (async_qhs.state[other] == EHCI_ASYNC_QH_LINKED &&
+		    candidate->qh_link == target) {
+			pred = candidate;
+			break;
+		}
+	}
+	pred->qh_link = qh->qh_link;
+	flush_dcache_range((unsigned long)pred,
+			   ALIGN_END_ADDR(struct QH, pred, 1));
+	__asm__ __volatile__("dsb" ::: "memory");
+
+	/* A stopped schedule references nothing, and the doorbell would
+	 * never be acknowledged. */
+	if (!(ehci_readl(&ctrl->hcor->or_usbsts) & STS_ASS) ||
+	    ehci_async_advance_doorbell(ctrl) == 0 ||
+	    ehci_stop_async_schedule(ctrl) == 0) {
+		async_qhs.state[slot] = EHCI_ASYNC_QH_FREE;
+		return 0;
+	}
+	async_qhs.state[slot] = EHCI_ASYNC_QH_DEAD;
+	ehci_recovery_required = 1;
+	return -ETIMEDOUT;
+}
+
+/*
+ * The queue head for this transfer, linked and idle: its overlay is neither
+ * active nor halted and points at no qTD. Returns its slot, or -1 when no
+ * queue head can be had without a controller reset.
+ */
+static int ehci_async_qh_get(struct ehci_ctrl *ctrl, struct usb_device *dev,
+			     unsigned long pipe)
+{
+	struct QH *qh;
+	struct QH fields;
+	uint32_t endpt1, endpt2;
+	int rebuild;
+	int slot;
+	int c = (dev->speed != USB_SPEED_HIGH) && !usb_pipeendpoint(pipe);
+
+	endpt1 = QH_ENDPT1_RL(8) | QH_ENDPT1_C(c) |
+		QH_ENDPT1_MAXPKTLEN(usb_maxpacket(dev, pipe)) | QH_ENDPT1_H(0) |
+		QH_ENDPT1_DTC(QH_ENDPT1_DTC_DT_FROM_QTD) |
+		QH_ENDPT1_ENDPT(usb_pipeendpoint(pipe)) | QH_ENDPT1_I(0) |
+		QH_ENDPT1_DEVADDR(usb_pipedevice(pipe));
+	/* Force FS for fsl HS quirk */
+	if (!ctrl->has_fsl_erratum_a005275)
+		endpt1 |= QH_ENDPT1_EPS(ehci_encode_speed(dev->speed));
+	else
+		endpt1 |= QH_ENDPT1_EPS(ehci_encode_speed(QH_FULL_SPEED));
+	fields.qh_endpt2 = cpu_to_hc32(QH_ENDPT2_MULT(1) |
+				       QH_ENDPT2_UFCMASK(0) |
+				       QH_ENDPT2_UFSMASK(0));
+	ehci_update_endpt2_dev_n_port(dev, &fields);
+	endpt1 = cpu_to_hc32(endpt1);
+	endpt2 = fields.qh_endpt2;
+
+	slot = ehci_async_qh_pick(&async_qhs, endpt1, endpt2, &rebuild);
+	if (slot < 0)
+		return -1;
+	if (rebuild) {
+		if (async_qhs.state[slot] == EHCI_ASYNC_QH_LINKED &&
+		    ehci_async_qh_unlink(ctrl, slot) < 0)
+			return -1;
+		qh = ehci_async_qh(slot);
+		memset(qh, 0, sizeof(*qh));
+		qh->qh_endpt1 = endpt1;
+		qh->qh_endpt2 = endpt2;
+		qh->qh_overlay.qt_next = cpu_to_hc32(QT_NEXT_TERMINATE);
+		qh->qh_overlay.qt_altnext = cpu_to_hc32(QT_NEXT_TERMINATE);
+		/* Insert after the head; the controller sees the new queue
+		 * head only once it is complete. */
+		qh->qh_link = ctrl->qh_list.qh_link;
+		flush_dcache_range((unsigned long)qh,
+				   ALIGN_END_ADDR(struct QH, qh, 1));
+		__asm__ __volatile__("dsb" ::: "memory");
+		ctrl->qh_list.qh_link = ehci_async_qh_link_value(qh);
+		flush_dcache_range((unsigned long)&ctrl->qh_list,
+				   ALIGN_END_ADDR(struct QH, &ctrl->qh_list, 1));
+		ehci_async_qh_note_built(&async_qhs, slot, endpt1, endpt2);
+	}
+	ehci_async_qh_touch(&async_qhs, slot);
+	return slot;
+}
+
+/*
+ * Control and bulk transfers run on persistent queue heads in the async
+ * schedule, one transfer at a time. The USB proxy starts a transfer and
+ * polls it from the main loop, which keeps answering Zorro register reads
+ * while a device NAKs; ehci_submit_async() drives the same steps in a loop.
  */
 struct ehci_async_xfer {
 	int active;
@@ -432,6 +566,7 @@ struct ehci_async_xfer {
 	void *buffer;
 	int length;
 	struct ehci_async_allocation *allocation;
+	int qh_slot;
 	int qtd_count;
 	volatile struct qTD *vtd;
 	unsigned long ts;
@@ -440,22 +575,6 @@ struct ehci_async_xfer {
 };
 
 static struct ehci_async_xfer async_xfer;
-
-static int ehci_async_fail(struct ehci_ctrl *ctrl,
-			   struct ehci_async_allocation *allocation,
-			   int async_linked, int descriptors_reclaimable)
-{
-	if (async_linked && !descriptors_reclaimable &&
-	    ehci_unlink_async_qh(ctrl) == 0)
-		descriptors_reclaimable = 1;
-	if (async_linked && ehci_stop_async_schedule(ctrl) == 0)
-		descriptors_reclaimable = 1;
-	if (!async_linked || descriptors_reclaimable)
-		ehci_release_async(allocation);
-	else
-		ehci_quarantine_async(allocation);
-	return -1;
-}
 
 static int
 ehci_async_start(struct usb_device *dev, unsigned long pipe,
@@ -468,11 +587,9 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 	int qtd_count = 0;
 	int qtd_counter = 0;
 	uint32_t *tdp;
-	uint32_t endpt, maxpacket, token, usbsts;
-	uint32_t c, toggle;
-	uint32_t cmd;
-	int async_linked = 0;
-	int ret = 0;
+	uint32_t maxpacket, token, usbsts;
+	uint32_t toggle;
+	int slot;
 	struct ehci_ctrl *ctrl = ehci_get_ctrl(dev);
 	if (async_xfer.active) {
 		dev->status = USB_ST_CRC_ERR;
@@ -557,58 +674,30 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 	// FIXME needs 128kB ram?
 
 	allocation = malloc(sizeof(*allocation));
-	qh = memalign(USB_DMA_MINALIGN, sizeof(*qh));
 	qtd = memalign(USB_DMA_MINALIGN, qtd_count * sizeof(*qtd));
-	if (!allocation || !qh || !qtd) {
+	if (!allocation || !qtd) {
 		free(qtd);
-		free(qh);
 		free(allocation);
 		return -ENOMEM;
 	}
-	allocation->qh = qh;
+	allocation->qh = NULL;
 	allocation->qtd = qtd;
 	allocation->next = NULL;
-
-	memset(qh, 0, sizeof(struct QH));
 	memset(qtd, 0, qtd_count * sizeof(*qtd));
 
+	slot = ehci_async_qh_get(ctrl, dev, pipe);
+	if (slot < 0)
+		goto fail;
+	qh = ehci_async_qh(slot);
+	maxpacket = usb_maxpacket(dev, pipe);
 	toggle = usb_gettoggle(dev, usb_pipeendpoint(pipe), usb_pipeout(pipe));
 
 	/*
-	 * Setup QH (3.6 in ehci-r10.pdf)
-	 *
-	 *   qh_link ................. 03-00 H
-	 *   qh_endpt1 ............... 07-04 H
-	 *   qh_endpt2 ............... 0B-08 H
-	 * - qh_curtd
-	 *   qh_overlay.qt_next ...... 13-10 H
-	 * - qh_overlay.qt_altnext
+	 * The queue head is linked and idle, and its overlay points at no qTD.
+	 * The qTDs are chained here and attached to the overlay once they are
+	 * complete in memory.
 	 */
-	qh->qh_link = cpu_to_hc32(virt_to_phys(&ctrl->qh_list) | QH_LINK_TYPE_QH);
-	c = (dev->speed != USB_SPEED_HIGH) && !usb_pipeendpoint(pipe);
-	maxpacket = usb_maxpacket(dev, pipe);
-	endpt = QH_ENDPT1_RL(8) | QH_ENDPT1_C(c) |
-		QH_ENDPT1_MAXPKTLEN(maxpacket) | QH_ENDPT1_H(0) |
-		QH_ENDPT1_DTC(QH_ENDPT1_DTC_DT_FROM_QTD) |
-		QH_ENDPT1_ENDPT(usb_pipeendpoint(pipe)) | QH_ENDPT1_I(0) |
-		QH_ENDPT1_DEVADDR(usb_pipedevice(pipe));
-
-	/* Force FS for fsl HS quirk */
-	uint8_t eps = ehci_encode_speed(dev->speed);
-	if (!ctrl->has_fsl_erratum_a005275)
-		endpt |= QH_ENDPT1_EPS(eps);
-	else
-		endpt |= QH_ENDPT1_EPS(ehci_encode_speed(QH_FULL_SPEED));
-
-	qh->qh_endpt1 = cpu_to_hc32(endpt);
-	endpt = QH_ENDPT2_MULT(1) | QH_ENDPT2_UFCMASK(0) | QH_ENDPT2_UFSMASK(0);
-	qh->qh_endpt2 = cpu_to_hc32(endpt);
-	ehci_update_endpt2_dev_n_port(dev, qh);
-	flush_dcache_range((unsigned long)qh, ALIGN_END_ADDR(struct QH, qh, 1));
-	qh->qh_overlay.qt_next = cpu_to_hc32(QT_NEXT_TERMINATE);
-	qh->qh_overlay.qt_altnext = cpu_to_hc32(QT_NEXT_TERMINATE);
-
-	tdp = &qh->qh_overlay.qt_next;
+	tdp = NULL;
 	if (req != NULL) {
 		/*
 		 * Setup request qTD (3.5 in ehci-r10.pdf)
@@ -629,8 +718,6 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 		if (ehci_td_buffer(&qtd[qtd_counter], req, sizeof(*req))) {
 			goto fail;
 		}
-		/* Update previous qTD! */
-		*tdp = cpu_to_hc32(virt_to_phys(&qtd[qtd_counter]));
 		tdp = &qtd[qtd_counter++].qt_next;
 		toggle = 1;
 	}
@@ -688,7 +775,9 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 				goto fail;
 			}
 			/* Update previous qTD! */
-			*tdp = cpu_to_hc32(virt_to_phys(&qtd[qtd_counter]));
+			if (tdp)
+				*tdp = cpu_to_hc32(
+					virt_to_phys(&qtd[qtd_counter]));
 			tdp = &qtd[qtd_counter++].qt_next;
 			/*
 			 * Data toggle has to be adjusted since the qTD transfer
@@ -723,32 +812,29 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 		tdp = &qtd[qtd_counter++].qt_next;
 	}
 
-	ctrl->qh_list.qh_link = cpu_to_hc32(virt_to_phys(qh) | QH_LINK_TYPE_QH);
-	async_linked = 1;
-
-	/* Flush dcache */
-	uint32_t end = ALIGN_END_ADDR(struct QH, &ctrl->qh_list, 1);
-	flush_dcache_range((unsigned long)&ctrl->qh_list, end);
-	flush_dcache_range((unsigned long)qh, ALIGN_END_ADDR(struct QH, qh, 1));
 	flush_dcache_range((unsigned long)qtd,
 			   ALIGN_END_ADDR(struct qTD, qtd, qtd_count));
-
-	/* Set async. queue head pointer. */
-	ehci_writel(&ctrl->hcor->or_asynclistaddr, virt_to_phys(&ctrl->qh_list));
 
 	usbsts = ehci_readl(&ctrl->hcor->or_usbsts);
 	ehci_writel(&ctrl->hcor->or_usbsts, (usbsts & 0x3f));
 
-	/* Enable async. schedule. */
-	cmd = ehci_readl(&ctrl->hcor->or_usbcmd);
-	cmd |= CMD_ASE;
-	ehci_writel(&ctrl->hcor->or_usbcmd, cmd);
-
-	ret = handshake((uint32_t *)&ctrl->hcor->or_usbsts, STS_ASS, STS_ASS,
-			100 * 1000);
-	if (ret < 0) {
+	if (ehci_async_schedule_enable(ctrl) < 0) {
+		/* The queue head stays linked and idle; a controller that
+		 * does not run its schedule needs the recovery reset. */
+		ehci_recovery_required = 1;
 		goto fail;
 	}
+
+	/*
+	 * Attach the chain. The overlay is inactive with a terminated next
+	 * pointer, so the controller fetches the first qTD on its next visit
+	 * to the queue head (EHCI 4.10.2).
+	 */
+	__asm__ __volatile__("dsb" ::: "memory");
+	invalidate_dcache_range((unsigned long)qh,
+				ALIGN_END_ADDR(struct QH, qh, 1));
+	qh->qh_overlay.qt_next = cpu_to_hc32(virt_to_phys(&qtd[0]));
+	flush_dcache_range((unsigned long)qh, ALIGN_END_ADDR(struct QH, qh, 1));
 
 	async_xfer.active = 1;
 	async_xfer.aborted = 0;
@@ -758,6 +844,7 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 	async_xfer.buffer = buffer;
 	async_xfer.length = length;
 	async_xfer.allocation = allocation;
+	async_xfer.qh_slot = slot;
 	async_xfer.qtd_count = qtd_count;
 	async_xfer.vtd = &qtd[qtd_counter - 1];
 	async_xfer.ts = get_timer(0);
@@ -767,18 +854,20 @@ ehci_async_start(struct usb_device *dev, unsigned long pipe,
 	return 0;
 
 fail:
-	return ehci_async_fail(ctrl, allocation, async_linked, 0);
+	/* Nothing points at the qTDs before the attach. */
+	ehci_release_async(allocation);
+	dev->status = USB_ST_CRC_ERR;
+	dev->act_len = 0;
+	return -1;
 }
 
 static uint32_t ehci_async_token(void)
 {
-	struct ehci_ctrl *ctrl = async_xfer.ctrl;
 	struct ehci_async_allocation *allocation = async_xfer.allocation;
+	struct QH *qh = ehci_async_qh(async_xfer.qh_slot);
 
-	invalidate_dcache_range((unsigned long)&ctrl->qh_list,
-		ALIGN_END_ADDR(struct QH, &ctrl->qh_list, 1));
-	invalidate_dcache_range((unsigned long)allocation->qh,
-		ALIGN_END_ADDR(struct QH, allocation->qh, 1));
+	invalidate_dcache_range((unsigned long)qh,
+		ALIGN_END_ADDR(struct QH, qh, 1));
 	invalidate_dcache_range((unsigned long)allocation->qtd,
 		ALIGN_END_ADDR(struct qTD, allocation->qtd,
 			       async_xfer.qtd_count));
@@ -807,9 +896,8 @@ static int ehci_async_finish(void)
 	int length = async_xfer.length;
 	struct QH *qh;
 	uint32_t token, toggle;
-	int descriptors_reclaimable = 0;
+	uint8_t last_status;
 	int idle_bulk_in_timeout = 0;
-	int ret;
 
 	async_xfer.active = 0;
 	/* ehci_controller_recover() already quarantined the descriptors and
@@ -817,89 +905,62 @@ static int ehci_async_finish(void)
 	if (async_xfer.aborted)
 		return -1;
 
-	qh = allocation->qh;
+	qh = ehci_async_qh(async_xfer.qh_slot);
 	token = ehci_async_token();
-	if (async_xfer.idle_bulk_poll &&
-	    ehci_qtd_idle_active((uint8_t)QT_TOKEN_GET_STATUS(token)))
+	last_status = (uint8_t)QT_TOKEN_GET_STATUS(token);
+	if (async_xfer.idle_bulk_poll && ehci_qtd_idle_active(last_status))
 		idle_bulk_in_timeout = 1;
 
+	token = hc32_to_cpu(qh->qh_overlay.qt_token);
+
 	/*
-	 * Invalidate the memory area occupied by buffer
-	 * Don't try to fix the buffer alignment, if it isn't properly
-	 * aligned it's upper layer's fault so let invalidate_dcache_range()
-	 * vow about it. But we have to fix the length as it's actual
-	 * transfer length and can be unaligned. This is potentially
-	 * dangerous operation, it's responsibility of the calling
+	 * A clean completion leaves the queue head linked for the next
+	 * transfer. A deadline, an abort or a halt takes it out of the
+	 * schedule: its overlay is rebuilt the next time the slot is used,
+	 * so a stuck or halted qTD cannot poison the next transfer (a USB
+	 * Ethernet device once left "token=80020d50" on a retried bulk IN).
+	 * Until the controller acknowledges the unlink the qTDs may still be
+	 * read, so they are quarantined if it never does.
+	 */
+	if (!ehci_async_qh_idle_after(last_status,
+				      (uint8_t)QT_TOKEN_GET_STATUS(token),
+				      QT_TOKEN_STATUS_ACTIVE,
+				      QT_TOKEN_STATUS_HALTED)) {
+		if (ehci_async_qh_unlink(ctrl, async_xfer.qh_slot) < 0) {
+			dev->status = USB_ST_CRC_ERR;
+			dev->act_len = 0;
+			ehci_quarantine_async(allocation);
+			return -1;
+		}
+		/* The final overlay, read after the unlink. */
+		invalidate_dcache_range((unsigned long)qh,
+			ALIGN_END_ADDR(struct QH, qh, 1));
+		token = hc32_to_cpu(qh->qh_overlay.qt_token);
+	}
+	/*
+	 * Invalidate the memory area occupied by buffer, once the controller
+	 * no longer writes it. Don't try to fix the buffer alignment, if it
+	 * isn't properly aligned it's upper layer's fault so let
+	 * invalidate_dcache_range() vow about it. But we have to fix the
+	 * length as it's actual transfer length and can be unaligned. This is
+	 * potentially dangerous operation, it's responsibility of the calling
 	 * code to make sure enough space is reserved.
 	 */
 	if (buffer != NULL && length > 0)
 		invalidate_dcache_range((unsigned long)buffer,
 			ALIGN((unsigned long)buffer + length, ARCH_DMA_MINALIGN));
 
-
-	if (ehci_unlink_async_qh(ctrl) == 0)
-		descriptors_reclaimable = 1;
-
-	ret = ehci_stop_async_schedule(ctrl);
-	if (ret == 0)
-		descriptors_reclaimable = 1;
-	else
-		ehci_recovery_required = 1;
-
-	if (!ehci_dma_reclaimable(ret == 0, descriptors_reclaimable, 0)) {
-		dev->status = USB_ST_CRC_ERR;
-		dev->act_len = 0;
-		return ehci_async_fail(ctrl, allocation, 1,
-				       descriptors_reclaimable);
-	}
-
-	token = hc32_to_cpu(qh->qh_overlay.qt_token);
-
 	/*
-	 * On timeout (qTD still ACTIVE after USB_TIMEOUT_MS) or HALTED,
-	 * scrub the async-ring state so the next ehci_submit_async call
-	 * starts fresh:
-	 *
-	 *   1. Point qh_list.qh_link back at qh_list itself so no later
-	 *      schedule traversal reaches the retired heap QH.
-	 *   2. Zero qh_list.qh_overlay and set its qt_next / qt_altnext
-	 *      to TERMINATE — otherwise the HC, on the next async-enable,
-	 *      may resume from the cached overlay state (which may still
-	 *      have the HALTED bit or a stale qTD pointer).
-	 *   3. Clear any W1C error bits in USBSTS so subsequent
-	 *      handshakes don't misinterpret stale flags.
-	 *   4. Ensure dev->status conveys a mapped result. An error-free
-	 *      bulk-IN timeout is an idle endpoint (NAK); actual qTD error
-	 *      bits remain a CRC/transaction failure.
-	 *
-	 * Without this cleanup, a USB ethernet device that glitched and
-	 * left a stuck qTD would poison the next transfer's queue head
-	 * (we saw "token=80020d50" on the retried bulk IN), cascading
-	 * into further failures.
+	 * An error-free bulk-IN deadline is an idle endpoint (NAK) only for an
+	 * explicitly marked open-ended poll; other deadlines are timeouts.
+	 * Actual qTD error bits are decoded below.
 	 */
 	if (QT_TOKEN_GET_STATUS(token) &
 	    (QT_TOKEN_STATUS_ACTIVE | QT_TOKEN_STATUS_HALTED)) {
-		ctrl->qh_list.qh_link = cpu_to_hc32(
-			virt_to_phys(&ctrl->qh_list) | QH_LINK_TYPE_QH);
-		memset(&ctrl->qh_list.qh_overlay, 0,
-		       sizeof(ctrl->qh_list.qh_overlay));
-		ctrl->qh_list.qh_overlay.qt_next =
-			cpu_to_hc32(QH_LINK_TERMINATE);
-		ctrl->qh_list.qh_overlay.qt_altnext =
-			cpu_to_hc32(QH_LINK_TERMINATE);
-		flush_dcache_range((unsigned long)&ctrl->qh_list,
-			ALIGN_END_ADDR(struct QH, &ctrl->qh_list, 1));
-
 		/* Clear W1C error status bits */
 		uint32_t sts = ehci_readl(&ctrl->hcor->or_usbsts);
 		ehci_writel(&ctrl->hcor->or_usbsts, sts & 0x3f);
 
-		/*
-		 * Only an explicitly marked open-ended bulk-IN poll converts an
-		 * idle qTD deadline to NAK. Ordinary finite requests must surface
-		 * the requested timeout rather than remain pending indefinitely.
-		 * Real qTD transaction errors are decoded below.
-		 */
 		if (QT_TOKEN_GET_STATUS(token) & QT_TOKEN_STATUS_ACTIVE)
 			dev->status = idle_bulk_in_timeout ?
 				USB_ST_NAK_REC : USB_ST_TIMEOUT;
@@ -1347,6 +1408,9 @@ static int ehci_common_init(struct ehci_ctrl *ctrl, unsigned int tweaks)
 
 	flush_dcache_range((unsigned long)qh_list,
 			   ALIGN_END_ADDR(struct QH, qh_list, 1));
+	/* The async ring is the head alone again: every persistent queue head
+	 * is out of it. */
+	ehci_async_qh_table_reset(&async_qhs);
 
 	/* Set async. queue head pointer. */
 	ehci_writel(&ctrl->hcor->or_asynclistaddr, virt_to_phys(qh_list));
