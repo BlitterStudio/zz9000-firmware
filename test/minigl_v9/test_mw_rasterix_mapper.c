@@ -1450,9 +1450,11 @@ static void submit_vertices(mw_ctx *c, uint32_t mode, const float (*window)[2],
 }
 
 /* Draws the same vertices on RasterIX (coverage from the descriptors it is
- * sent) and on the CPU rasterizer, and requires the same pixels. */
-static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
-                                        const float (*window)[2], uint32_t count)
+ * sent) and on the CPU rasterizer, and requires the same pixels, each
+ * covered once, or at least once when `overlap` allows primitives of the
+ * draw to share pixels (the joints of a line strip). */
+static void assert_rasterix_covers_cpu(mw_ctx *c, uint32_t mode, const float (*window)[2],
+                                       uint32_t count, int overlap)
 {
     uint32_t hw_before, sw_before;
     const uint32_t *cpu;
@@ -1476,11 +1478,25 @@ static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
     submit_vertices(c, mode, window, count);
     cpu = c->color_buffers[c->state.target.back];
     for (y = 0U; y < HEIGHT; ++y)
-        for (x = 0U; x < WIDTH; ++x)
-            assert(s_coverage[y][x] == (cpu[y * WIDTH + x] != 0U ? 1U : 0U));
+        for (x = 0U; x < WIDTH; ++x) {
+            unsigned covered = overlap && s_coverage[y][x] > 1U ? 1U : s_coverage[y][x];
+
+            if (covered != (cpu[y * WIDTH + x] != 0U ? 1U : 0U)) {
+                fprintf(stderr, "FAIL mode %u: pixel %u,%u covered %u times, CPU %s\n",
+                        (unsigned)mode, x, y, (unsigned)s_coverage[y][x],
+                        cpu[y * WIDTH + x] != 0U ? "drew it" : "did not");
+                assert(0);
+            }
+        }
     /* The forced CPU draw latched this frame to the CPU. */
     minigl_raster_frame_boundary();
     c->state.force_cpu = 0;
+}
+
+static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
+                                        const float (*window)[2], uint32_t count)
+{
+    assert_rasterix_covers_cpu(c, mode, window, count, 0);
 }
 
 /* GL_POINTS (particles) stay on RasterIX instead of latching the frame to
@@ -1506,6 +1522,42 @@ static void test_points_render_on_rasterix(void)
     mw_host_destroy(c);
     minigl_raster_set_rix_platform(NULL);
     printf("PASS: test_points_render_on_rasterix\n");
+}
+
+/* Width-1 lines stay on RasterIX and cover the pixels the CPU rasterizer's
+ * line_screen covers: segments through pixel centres and corners (every
+ * fill-rule tie), steep, shallow and diagonal, both directions, as lists,
+ * strips and loops.  The endpoints lie on RasterIX's 1/32-pixel grid; off
+ * it, RasterIX rounds them and a near tie can land on the other pixel. */
+static void test_lines_render_on_rasterix(void)
+{
+    static const float lists[][8][2] = {
+        { { 4.0f, 10.0f }, { 40.0f, 10.0f }, { 4.5f, 20.5f }, { 40.5f, 20.5f },
+          { 10.0f, 4.0f }, { 10.0f, 44.0f }, { 20.5f, 44.5f }, { 20.5f, 4.5f } },
+        { { 5.5f, 5.5f }, { 45.5f, 45.5f }, { 50.0f, 6.0f }, { 10.0f, 46.0f },
+          { 3.25f, 30.75f }, { 60.75f, 33.25f }, { 30.125f, 2.25f }, { 33.75f, 46.875f } }
+    };
+    static const float strip[6][2] = {
+        { 2.5f, 2.5f }, { 61.5f, 7.0f }, { 55.25f, 44.75f }, { 8.0f, 42.5f },
+        { 32.0f, 32.0f }, { 33.0f, 2.0f }
+    };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    unsigned l, s;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    /* One segment a draw: crossing segments would share pixels. */
+    for (l = 0U; l < sizeof(lists) / sizeof(lists[0]); ++l)
+        for (s = 0U; s < 8U; s += 2U)
+            assert_rasterix_matches_cpu(c, 1U /* GL_LINES */, &lists[l][s], 2U);
+    assert_rasterix_covers_cpu(c, 3U /* GL_LINE_STRIP */, strip, 6U, 1);
+    assert_rasterix_covers_cpu(c, 2U /* GL_LINE_LOOP */, strip, 6U, 1);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_lines_render_on_rasterix\n");
 }
 
 /* RasterIX samples where OpenGL does (pixel centres): triangles whose edges
@@ -4538,8 +4590,9 @@ struct sec_vertex {
     float x, y, nx, ny, nz;
 };
 
-/* GL_TRIANGLES; texture coordinates follow the position. */
-static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+/* Texture coordinates follow the position. */
+static void sec_draw_mode(mw_ctx *c, uint32_t mode, const struct sec_vertex *v,
+                          unsigned count)
 {
     static uint8_t packet[24 + 8 + 12 * 76];
     uint32_t payload = 8U + count * 76U;
@@ -4554,7 +4607,7 @@ static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
     mw_put_be32(packet + 12, 1U);
     mw_put_be32(packet + 16, MW_DRAW_OBJECT);
     mw_put_be32(packet + 20, payload);
-    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 24, mode);
     mw_put_be32(packet + 28, count);
     for (i = 0U; i < count; ++i, q += 76) {
         mw_put_bef(q, v[i].x);
@@ -4575,6 +4628,11 @@ static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
         mw_put_bef(q + 72, v[i].nz);
     }
     assert(mw_host_submit(c, packet, 24U + payload) == MW_STATUS_OK);
+}
+
+static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+{
+    sec_draw_mode(c, 4U /* GL_TRIANGLES */, v, count);
 }
 
 /* Two front-facing triangles with the front-lit normal. */
@@ -4943,6 +5001,37 @@ static void test_rasterix_secondary_shade_model(void)
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_shade_model\n");
+}
+
+/* A flat-shaded line takes both colours from its provoking (second) vertex
+ * on RasterIX as on the CPU: each of the two triangles of the line, in both
+ * passes, carries the lit second vertex's colours. */
+static void test_rasterix_secondary_flat_line(void)
+{
+    static const struct sec_vertex dark_then_lit[2] = {
+        { -0.8f, -0.4f, 0.0f, 0.0f, -1.0f }, { 0.8f, 0.4f, 0.0f, 0.0f, 1.0f }
+    };
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    unsigned i;
+
+    sec_lighting(c, 1, 0);
+    sec_depth_setup(c, 0, 0x0201U, 1);
+    wrap_state(c, MW_SHADE_MODEL, 0x1d00U);
+    sec_capture_begin();
+    sec_draw_mode(c, 1U /* GL_LINES */, dark_then_lit, 2U);
+    r = sec_capture_end(c);
+    sec_expect_hardware(&r, 1U, "flat line");
+    sec_expect_order("flat line", "ABAB");
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i]))
+            sec_expect_color(&s_sec_tri[i], 64, 128, 191, "flat line secondary");
+        else
+            sec_expect_color(&s_sec_tri[i], 128, 64, 32, "flat line primary");
+        assert(sec_gradient_is_zero(&s_sec_tri[i]));
+    }
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_flat_line\n");
 }
 
 /* ---- GL_FLAT and the REPLACE alpha of an RGB texture on RasterIX ----
@@ -7573,6 +7662,7 @@ int main(void)
     test_rasterix_rgb565_present_formats();
     test_second_context_keeps_first_frame();
     test_points_render_on_rasterix();
+    test_lines_render_on_rasterix();
     test_closing_nonowning_context_retires_its_target();
     test_triangles_sample_pixel_centres();
     test_backend_disable_cpu_rerender_present();
@@ -7615,6 +7705,7 @@ int main(void)
     test_rasterix_secondary_textured_and_combine();
     test_rasterix_secondary_back_face();
     test_rasterix_secondary_shade_model();
+    test_rasterix_secondary_flat_line();
     test_rasterix_flat_shading_primitives();
     test_rasterix_flat_shading_clipped();
     test_wire_v9_packed_indexed_geometry();

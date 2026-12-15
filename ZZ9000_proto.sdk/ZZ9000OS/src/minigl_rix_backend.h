@@ -473,8 +473,9 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
  * line_screen covers: along the major axis every pixel whose centre lies
  * between the endpoints, ends included, and in each such column (row) the
  * one pixel whose centre lies in [c - 1/2, c + 1/2) of the line's crossing
- * c.  Attributes vary along the line as the CPU interpolates them.  Same
- * return convention as add_triangle. */
+ * c.  RasterIX rounds the endpoints to 1/32 pixel first, as it does a
+ * triangle's vertices.  Attributes vary along the line as the CPU
+ * interpolates them.  Same return convention as add_triangle. */
 int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
                                 const MiniGLRixVertex *b);
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,

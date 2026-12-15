@@ -5522,7 +5522,7 @@ static void primitive_line(const Vertex *first, const Vertex *second)
     input[0] = *first;
     input[1] = *second;
     input[0].flat_color = input[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         input[0].flat_spec = input[1].flat_spec = second->spec;
     count = clip_polygon(input, 2U, clipped);
     if (count < 2U || !project(&clipped[0]) || !project(&clipped[count - 1U]))
@@ -5583,7 +5583,7 @@ static void primitive_line_user(const Vertex *first, const Vertex *second)
     clipped[0] = t0 > 0.0f ? lerp_vertex(first, second, t0) : *first;
     clipped[1] = t1 < 1.0f ? lerp_vertex(first, second, t1) : *second;
     clipped[0].flat_color = clipped[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         clipped[0].flat_spec = clipped[1].flat_spec = second->spec;
     if (!project(&clipped[0]) || !project(&clipped[1]))
         return;

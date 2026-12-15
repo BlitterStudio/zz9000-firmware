@@ -317,11 +317,15 @@ cover the pixels the CPU rasterizer draws:
 - across it, the one pixel whose centre lies in `[c - 1/2, c + 1/2)` of the
   point `c` where the line crosses that column or row.
 
-A pixel on the diagonal the two triangles share is drawn once. Colour, depth
-and texture coordinates vary along the line as on the CPU, flat shading takes
-the colour of the segment's second vertex, and a segment of zero length draws
-the CPU's one-pixel square. Wider lines, and lines with a cube map bound, run
-on the CPU with the reason `draw rejected`.
+A pixel on the diagonal the two triangles share is drawn once. RasterIX holds
+vertex positions to 1/32 pixel, so an endpoint off that grid is rounded, and
+where the line passes within that rounding of a pixel boundary the pixel next
+to the CPU's can be drawn, as with triangles.
+
+Colour, depth and texture coordinates vary along the line as on the CPU. Flat
+shading takes both colours of the segment's second vertex, and a segment of
+zero length draws the CPU's one-pixel square. Wider lines, and lines with a
+cube map bound, run on the CPU with the reason `draw rejected`.
 
 ### RasterIX fog
 
