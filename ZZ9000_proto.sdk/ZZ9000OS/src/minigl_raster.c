@@ -370,11 +370,15 @@ static int g_rix_surface_rgb565;
 static int g_rix_depth_z16;
 static MiniGLRasterRixDiagnostics g_rix_diagnostics;
 
-/* A CPU fallback drains and converts the whole shared target.  Finish that
- * hand-off once, then keep the frame on CPU; bouncing after every primitive
- * would cost a full target READ/format conversion per draw. */
-#define MINIGL_RIX_CPU_FALLBACKS_PER_FRAME 1U
-static uint32_t g_rix_cpu_fallbacks;
+/* A CPU draw while RasterIX owns the target drains it and converts the
+ * whole target to the CPU's format, and the next RasterIX draw converts it
+ * back.  That round trip moves the target through memory twice, about
+ * 30 Mpix/s, while the CPU draws at 1 to 10 Mpix/s, so after a CPU draw the
+ * frame goes back to RasterIX.  A frame that keeps alternating stays on the
+ * CPU after this many round trips, which bounds what the conversions can
+ * cost it. */
+#define MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME 8U
+static uint32_t g_rix_cpu_round_trips;
 static uint32_t g_rix_cpu_reason;
 static int g_rix_cpu_frame;
 
@@ -655,29 +659,55 @@ static int rix_target_is_rgb565(void)
     return g_rix_surface_rgb565 && g_rix_surface == g_buffers.color;
 }
 
+/* Called for a CPU draw before it makes the target CPU-visible. */
+static void rix_cpu_round_trip_note(void)
+{
+    if (rix_target_is_rgb565() &&
+        ++g_rix_cpu_round_trips >= MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME)
+        g_rix_cpu_frame = 1;
+}
+
+/* Swaps the two bytes of each of `count` 16-bit depth values in place: the
+ * CPU's big-endian Z16 and RasterIX's little-endian one.  Two values a word. */
+static void depth_swap16(uint8_t *depth, uint32_t count)
+{
+    uint32_t words = count / 2U, word;
+
+    for (; words != 0U; --words, depth += 4U) {
+        memcpy(&word, depth, sizeof(word));
+        word = ((word & 0x00ff00ffU) << 8U) | ((word >> 8U) & 0x00ff00ffU);
+        memcpy(depth, &word, sizeof(word));
+    }
+    if (count & 1U) {
+        uint8_t high = depth[0];
+
+        depth[0] = depth[1];
+        depth[1] = high;
+    }
+}
+
 static int rix_prepare_depth(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (g_rix_depth_z16)
         return 1;
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t high = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = high;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = 0U; index < pixels(); ++index) {
-            uint32_t value = ((uint32_t)depth[index * 3U] << 16U) |
-                             ((uint32_t)depth[index * 3U + 1U] << 8U) |
-                             depth[index * 3U + 2U];
-            uint16_t z16 = (uint16_t)(value >> 8U);
+        /* Big-endian Z24 to little-endian Z16, the top 16 bits, in place
+         * from the start: each pixel's two bytes are read before its
+         * output, which lies at or below them, is written. */
+        const uint8_t *in = depth;
+        uint8_t *out = depth;
+        uint32_t n;
 
-            depth[index * 2U] = (uint8_t)z16;
-            depth[index * 2U + 1U] = (uint8_t)(z16 >> 8U);
+        for (n = count; n != 0U; --n, in += 3, out += 2) {
+            uint8_t high = in[0], low = in[1];
+
+            out[0] = low;
+            out[1] = high;
         }
     }
     if (g_rix.platform.cache_clean != NULL)
@@ -690,8 +720,8 @@ static int rix_prepare_depth(void)
 
 static int rix_make_cpu_depth_visible(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (!g_rix_depth_z16)
         return 1;
@@ -699,21 +729,24 @@ static int rix_make_cpu_depth_visible(void)
         g_rix.platform.cache_invalidate(g_rix.platform.context, (uintptr_t)depth,
                                         pixels() * 2U);
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t low = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = low;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = pixels(); index != 0U; --index) {
-            uint16_t z16 = (uint16_t)depth[(index - 1U) * 2U] |
-                           (uint16_t)((uint16_t)depth[(index - 1U) * 2U + 1U] << 8U);
-            uint32_t value = (uint32_t)z16 << 8U;
+        /* Little-endian Z16 to big-endian Z24 (the value shifted up 8), in
+         * place from the end so no output overwrites an unread input. */
+        const uint8_t *in = depth + (size_t)count * 2U;
+        uint8_t *out = depth + (size_t)count * 3U;
+        uint32_t n;
 
-            depth[(index - 1U) * 3U] = (uint8_t)(value >> 16U);
-            depth[(index - 1U) * 3U + 1U] = (uint8_t)(value >> 8U);
-            depth[(index - 1U) * 3U + 2U] = (uint8_t)value;
+        for (n = count; n != 0U; --n) {
+            uint8_t low, high;
+
+            in -= 2;
+            out -= 3;
+            low = in[0];
+            high = in[1];
+            out[0] = high;
+            out[1] = low;
+            out[2] = 0U;
         }
     }
     g_rix_depth_z16 = 0;
@@ -884,7 +917,7 @@ int minigl_raster_present_is_rgb565(void)
 
 void minigl_raster_frame_boundary(void)
 {
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
 }
@@ -1080,6 +1113,30 @@ void minigl_raster_set_trace_hook(MiniGLRasterTraceHook hook)
     g_trace_hook = hook;
 }
 
+/* CPU pixels between two runs of the progress hook: at the CPU path's
+ * slowest, about 1 Mpix/s, some 60 runs a second. */
+#define RASTER_PROGRESS_PIXELS 16384U
+
+static MiniGLRasterProgressHook g_progress_hook;
+static uint32_t g_progress_pixels;
+
+void minigl_raster_set_progress_hook(MiniGLRasterProgressHook hook)
+{
+    g_progress_hook = hook;
+}
+
+/* Counts pixels the CPU is about to draw: a triangle's row, a line, a
+ * point. */
+static inline void raster_progress(uint32_t pixels)
+{
+    g_progress_pixels += pixels;
+    if (g_progress_pixels >= RASTER_PROGRESS_PIXELS) {
+        g_progress_pixels = 0U;
+        if (g_progress_hook != NULL)
+            g_progress_hook();
+    }
+}
+
 static void mark_dirty(int x0, int y0, int x1, int y1)
 {
     if (x0 < 0) x0 = 0;
@@ -1230,7 +1287,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     buffers = g_buffers;
     buffers.width = (uint16_t)width;
@@ -1254,7 +1311,7 @@ void minigl_raster_reset(void)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     minigl_raster_init();
 }
@@ -1711,89 +1768,88 @@ static int compare(uint32_t function, uint32_t left, uint32_t right)
     }
 }
 
-static uint8_t factor(uint16_t function, uint8_t source, uint8_t destination,
-                      uint8_t source_alpha, uint8_t destination_alpha)
+/* A blend factor for all four channels at once, one byte each in the
+ * colour's layout.  The alpha byte is what the same function gives the
+ * alpha channel, so a colour function and the separate alpha function
+ * each take their own bytes from it. */
+static inline uint32_t factor4(uint16_t function, uint32_t source, uint32_t destination)
 {
+    uint32_t source_alpha = (source & 0xffU) * 0x01010101U;
+    uint32_t destination_alpha = (destination & 0xffU) * 0x01010101U;
+
     switch (function) {
     case GL_ZERO: return 0U;
-    case GL_ONE: return 255U;
+    case GL_ONE: return 0xffffffffU;
     case GL_SRC_ALPHA: return source_alpha;
-    case GL_ONE_MINUS_SRC_ALPHA: return (uint8_t)(255U - source_alpha);
+    case GL_ONE_MINUS_SRC_ALPHA: return ~source_alpha;
     case GL_DST_ALPHA: return destination_alpha;
-    case GL_ONE_MINUS_DST_ALPHA: return (uint8_t)(255U - destination_alpha);
+    case GL_ONE_MINUS_DST_ALPHA: return ~destination_alpha;
     case GL_SRC_COLOR: return source;
-    case GL_ONE_MINUS_SRC_COLOR: return (uint8_t)(255U - source);
+    case GL_ONE_MINUS_SRC_COLOR: return ~source;
     case GL_DST_COLOR: return destination;
-    case GL_ONE_MINUS_DST_COLOR: return (uint8_t)(255U - destination);
+    case GL_ONE_MINUS_DST_COLOR: return ~destination;
     case GL_SRC_ALPHA_SATURATE: {
-        uint8_t inv_dst = (uint8_t)(255U - destination_alpha);
-        return source_alpha < inv_dst ? source_alpha : inv_dst;
+        uint32_t inverse = 255U - (destination & 0xffU);
+        uint32_t alpha = source & 0xffU;
+
+        return (alpha < inverse ? alpha : inverse) * 0x01010101U;
     }
     default: return 0U;
     }
 }
 
-static uint8_t blend_equation(uint16_t equation, uint8_t source, uint8_t destination,
-                              uint8_t source_factor, uint8_t destination_factor)
-{
-    switch (equation) {
-    case GL_FUNC_ADD:
-        return satadd(mul8(source, source_factor), mul8(destination, destination_factor));
-    case GL_MIN:
-        return source < destination ? source : destination;
-    case GL_MAX:
-        return source > destination ? source : destination;
-    case GL_FUNC_SUBTRACT: {
-        int value = (int)mul8(source, source_factor) - (int)mul8(destination, destination_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    case GL_FUNC_REVERSE_SUBTRACT: {
-        int value = (int)mul8(destination, destination_factor) - (int)mul8(source, source_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    default:
-        return 0U;
-    }
-}
+/* Runs `expr` on each channel: s and d are the source and destination
+ * bytes, sf and df their factors. */
+#define BLEND_BYTES(expr) \
+    do { \
+        unsigned shift_; \
+        for (shift_ = 0U; shift_ < 32U; shift_ += 8U) { \
+            uint8_t s = (uint8_t)(source >> shift_), d = (uint8_t)(destination >> shift_); \
+            uint8_t sf = (uint8_t)(source_factor >> shift_); \
+            uint8_t df = (uint8_t)(destination_factor >> shift_); \
+            (void)sf; (void)df; \
+            out |= (uint32_t)(uint8_t)(expr) << shift_; \
+        } \
+    } while (0)
 
+/* GL blending of a source over a destination colour, 8 bits a channel.
+ * The factors are computed for all channels at once, the alpha byte with
+ * the separate alpha functions (GL_SRC_ALPHA_SATURATE is 1 for alpha). */
 static uint32_t blend(uint32_t source, uint32_t destination)
 {
-    const unsigned shifts[3] = {24U, 16U, 8U};
-    uint8_t out[4];
-    uint8_t source_alpha = channel(source, 0U);
-    uint8_t destination_alpha = channel(destination, 0U);
-    unsigned index;
-    if (g_state.blend_equation == GL_MIN || g_state.blend_equation == GL_MAX) {
-        for (index = 0U; index < 3U; ++index) {
-            uint8_t source_channel = channel(source, shifts[index]);
-            uint8_t destination_channel = channel(destination, shifts[index]);
-            out[index] = g_state.blend_equation == GL_MIN ?
-                (source_channel < destination_channel ? source_channel : destination_channel) :
-                (source_channel > destination_channel ? source_channel : destination_channel);
-        }
-        out[3] = g_state.blend_equation == GL_MIN ?
-            (source_alpha < destination_alpha ? source_alpha : destination_alpha) :
-            (source_alpha > destination_alpha ? source_alpha : destination_alpha);
-        return rgba(out[0], out[1], out[2], out[3]);
-    }
+    uint32_t source_factor = 0U, destination_factor = 0U, out = 0U;
+    uint16_t equation = g_state.blend_equation;
 
-    for (index = 0U; index < 3U; ++index) {
-        uint8_t source_channel = channel(source, shifts[index]);
-        uint8_t destination_channel = channel(destination, shifts[index]);
-        out[index] = blend_equation(g_state.blend_equation, source_channel, destination_channel,
-                                    factor(g_state.blend_src, source_channel, destination_channel,
-                                           source_alpha, destination_alpha),
-                                    factor(g_state.blend_dst, source_channel, destination_channel,
-                                           source_alpha, destination_alpha));
+    if (equation != GL_MIN && equation != GL_MAX) {
+        source_factor = (factor4(g_state.blend_src, source, destination) & 0xffffff00U) |
+            (g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 0xffU :
+             factor4(g_state.blend_src_alpha, source, destination) & 0xffU);
+        destination_factor = (factor4(g_state.blend_dst, source, destination) & 0xffffff00U) |
+            (factor4(g_state.blend_dst_alpha, source, destination) & 0xffU);
     }
-    out[3] = blend_equation(g_state.blend_equation, source_alpha, destination_alpha,
-                            g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 255U :
-                                factor(g_state.blend_src_alpha, source_alpha, destination_alpha,
-                                       source_alpha, destination_alpha),
-                            factor(g_state.blend_dst_alpha, source_alpha, destination_alpha,
-                                   source_alpha, destination_alpha));
-    return rgba(out[0], out[1], out[2], out[3]);
+    switch (equation) {
+    case GL_FUNC_ADD:
+        BLEND_BYTES(satadd(mul8(s, sf), mul8(d, df)));
+        break;
+    case GL_MIN:
+        BLEND_BYTES(s < d ? s : d);
+        break;
+    case GL_MAX:
+        BLEND_BYTES(s > d ? s : d);
+        break;
+    case GL_FUNC_SUBTRACT:
+        BLEND_BYTES(mul8(s, sf) > mul8(d, df) ? mul8(s, sf) - mul8(d, df) : 0);
+        break;
+    case GL_FUNC_REVERSE_SUBTRACT:
+        BLEND_BYTES(mul8(d, df) > mul8(s, sf) ? mul8(d, df) - mul8(s, sf) : 0);
+        break;
+    default:
+        break;
+    }
+    return out;
 }
+
+#undef BLEND_BYTES
 
 static uint32_t apply_fog(uint32_t color, float eye_distance)
 {
@@ -3976,6 +4032,7 @@ static void triangle_fill_ext(const Vertex *a, const Vertex *b, const Vertex *c,
         float py = y + 0.5f;
         int left = x0, right = x1;
 
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(ptb, ptc, y, &left, &right);
         edge_span(ptc, pta, y, &left, &right);
         edge_span(pta, ptb, y, &left, &right);
@@ -4417,6 +4474,96 @@ static int cube_submit(const Vertex *a, const Vertex *b, const Vertex *c)
     }
 }
 
+/* The colour of every pixel of an untextured, unfogged triangle whose
+ * colour does not vary: the flat colour, or the colour all three vertices
+ * share.  interp_color's perspective blend of three equal channels lands
+ * within a few float ulps of the channel, far inside the 0.5 its rounding
+ * allows, so it returns the shared colour exactly. */
+static int solid_triangle_color(const Vertex *a, const Vertex *b, const Vertex *c,
+                                uint32_t *color)
+{
+    if (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                                 ZZ9K_MGL_STATE_FOG))
+        return 0;
+    if (g_state.shade_model == GL_FLAT) {
+        *color = a->flat_color;
+        return 1;
+    }
+    *color = a->color;
+    return a->color == b->color && a->color == c->color;
+}
+
+/* fragment() for pixels left..right of row y, all inside the target, in
+ * one colour with no texture or fog and the depth test off, at a depth
+ * inside [0, 1] (solid_depth_free): the scissor and alpha test decide for
+ * the whole row, the stipple, stencil and colour write per pixel. */
+static void solid_span(int y, int left, int right, uint32_t color)
+{
+    uint32_t index;
+    int x;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
+        int32_t scissor_left = g_state.scissor_x;
+        int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
+
+        if (y < top || y >= top + g_state.scissor_h)
+            return;
+        if (left < scissor_left)
+            left = scissor_left;
+        if (right >= scissor_left + g_state.scissor_w)
+            right = scissor_left + g_state.scissor_w - 1;
+    }
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+        !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
+                 g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
+        return;
+    index = (uint32_t)y * g_buffers.width + (uint32_t)left;
+    for (x = left; x <= right; ++x, ++index) {
+        if (g_stipple && !stipple_keeps(x, y))
+            continue;
+        if ((g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL) && !fragment_stencil(index, 0U))
+            continue;
+        fragment_store(index, 0U, color);
+    }
+}
+
+/* With the depth test off a solid triangle's pixels need its barycentric
+ * weights only to drop a pixel whose weights all vanish or whose
+ * interpolated depth leaves [0, 1].  Neither can happen when every inv_w is
+ * a positive normal number, every depth lies in [0, 0.998] (or all are the
+ * same endpoint), and the clamped weights sum to 1 within 2^-10.  Two
+ * things move that sum away from 1:
+ * - edge() rounds each of its products, all below 4 m^2, where m bounds
+ *   the coordinates: the three weights together are off by less than
+ *   72 m^2 2^-24 / area;
+ * - coverage comes from vertices snapped to 1/256 pixel, so a covered pixel
+ *   centre can lie up to 1/256 pixel outside an unsnapped edge.  Its weight
+ *   there, the edge's length times that distance over area, is clamped to
+ *   zero, which raises the sum by less than the perimeter / (256 area).
+ * Both together stay below 2^-10 when 72 m^2 + 65536 P < 16384 area, with
+ * the perimeter P bounded by the sum of |dx| + |dy| over the edges. */
+static int solid_depth_free(const Vertex *a, const Vertex *b, const Vertex *c, float area,
+                            int endpoint_depth)
+{
+    const Vertex *v[3] = { a, b, c };
+    float m = (float)(g_buffers.width > g_buffers.height ? g_buffers.width : g_buffers.height);
+    float perimeter = 0.0f;
+    unsigned i;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST)
+        return 0;
+    for (i = 0U; i < 3U; ++i) {
+        const Vertex *next = v[(i + 1U) % 3U];
+
+        if (!(v[i]->inv_w >= 1e-20f && v[i]->inv_w <= 1e20f) ||
+            (!endpoint_depth && !(v[i]->sz >= 0.0f && v[i]->sz <= 0.998f)))
+            return 0;
+        m = fmaxf(m, fmaxf(fabsf(v[i]->sx), fabsf(v[i]->sy)));
+        perimeter += fabsf(next->sx - v[i]->sx) + fabsf(next->sy - v[i]->sy);
+    }
+    return 72.0f * m * m + 65536.0f * perimeter < area * 16384.0f;
+}
+
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)
 {
     const Vertex *v0 = first;
@@ -4680,6 +4827,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         for (y = y0; y <= y1; ++y) {
             float py = y + 0.5f;
             int left = x0, right = x1;
+            raster_progress((uint32_t)(x1 - x0 + 1));
             edge_span(pb, pc, y, &left, &right);
             edge_span(pc, pa, y, &left, &right);
             edge_span(pa, pb, y, &left, &right);
@@ -4773,6 +4921,9 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     RastPoint pa = rast_to_fixed(a.sx, a.sy);
     RastPoint pb = rast_to_fixed(b.sx, b.sy);
     RastPoint pc = rast_to_fixed(c.sx, c.sy);
+    uint32_t solid_color;
+    int solid = solid_triangle_color(&a, &b, &c, &solid_color);
+    int weightless = solid && solid_depth_free(&a, &b, &c, area, endpoint_depth);
     for (y = y0; y <= y1; ++y) {
         float py = y + 0.5f;
         float wa;
@@ -4780,9 +4931,29 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         float wc;
         int left = x0;
         int right = x1;
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(pb, pc, y, &left, &right);
         edge_span(pc, pa, y, &left, &right);
         edge_span(pa, pb, y, &left, &right);
+        if (weightless) {
+            solid_span(y, left, right, solid_color);
+            continue;
+        }
+        if (solid) {
+            for (x = left; x <= right; ++x) {
+                wa = edge(&b, &c, x + 0.5f, py) / area;
+                wb = edge(&c, &a, x + 0.5f, py) / area;
+                wc = edge(&a, &b, x + 0.5f, py) / area;
+                if (wa < 0.0f) wa = 0.0f;
+                if (wb < 0.0f) wb = 0.0f;
+                if (wc < 0.0f) wc = 0.0f;
+                if (wa * a.inv_w + wb * b.inv_w + wc * c.inv_w == 0.0f)
+                    continue;
+                fragment(x, y, endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz,
+                         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, solid_color, NULL, polygon_offset);
+            }
+            continue;
+        }
         for (x = left; x <= right; ++x) {
             wa = edge(&b, &c, x + 0.5f, py) / area;
             wb = edge(&c, &a, x + 0.5f, py) / area;
@@ -4880,6 +5051,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
             rix_line(a, b, width);
         return;
     }
+    raster_progress((uint32_t)(fabsf(dx) + fabsf(dy) + 1.0f) * (uint32_t)width);
     if (g_ext.active) {
         line_screen_ext(a, b, polygon_offset);
         return;
@@ -5100,6 +5272,7 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
+    raster_progress((uint32_t)size * (uint32_t)size);
     if (g_ext.active) {
         point_pixels_ext(vertex, color, x_first, x_last, y_first, y_last, polygon_offset);
         return;
@@ -5918,7 +6091,7 @@ void minigl_raster_init(void)
     g_rix.stencil_target_address = g_buffers.stencil_address;
     memset(&g_rix_diagnostics, 0, sizeof(g_rix_diagnostics));
     g_rix_depth_z16 = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     for (index = 0U; index < 4U; ++index) {
         identity(g_matrix[index]);
@@ -6874,8 +7047,7 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, NULL, first, count);
     }
@@ -6926,8 +7098,7 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, indices, 0U, count);
     }
@@ -6941,7 +7112,7 @@ void minigl_raster_present(const ZZ9KMiniGLPacketPresent *present)
     g_frame_draws_hardware = 0U;
     g_frame_draws_software = 0U;
     g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
     if (!present || !ready() ||
@@ -8115,8 +8286,7 @@ static void cpu_draw_note(uint32_t reason, uint32_t triangles)
         minigl_rix_backend_log_fallback(reason);
     }
     g_rix_cpu_reason = reason;
-    if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-        g_rix_cpu_frame = 1;
+    rix_cpu_round_trip_note();
 }
 
 static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
