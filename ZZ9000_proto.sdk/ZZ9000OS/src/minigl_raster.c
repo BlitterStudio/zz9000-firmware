@@ -4531,25 +4531,37 @@ static void solid_span(int y, int left, int right, uint32_t color)
  * weights only to drop a pixel whose weights all vanish or whose
  * interpolated depth leaves [0, 1].  Neither can happen when every inv_w is
  * a positive normal number, every depth lies in [0, 0.998] (or all are the
- * same endpoint), and the weights sum to 1 within 2^-10: edge() rounds each
- * of its products, all below 4 m^2, so the three weights together are off
- * by less than 72 m^2 2^-24 / area, where m bounds the coordinates. */
+ * same endpoint), and the clamped weights sum to 1 within 2^-10.  Two
+ * things move that sum away from 1:
+ * - edge() rounds each of its products, all below 4 m^2, where m bounds
+ *   the coordinates: the three weights together are off by less than
+ *   72 m^2 2^-24 / area;
+ * - coverage comes from vertices snapped to 1/256 pixel, so a covered pixel
+ *   centre can lie up to 1/256 pixel outside an unsnapped edge.  Its weight
+ *   there, the edge's length times that distance over area, is clamped to
+ *   zero, which raises the sum by less than the perimeter / (256 area).
+ * Both together stay below 2^-10 when 72 m^2 + 65536 P < 16384 area, with
+ * the perimeter P bounded by the sum of |dx| + |dy| over the edges. */
 static int solid_depth_free(const Vertex *a, const Vertex *b, const Vertex *c, float area,
                             int endpoint_depth)
 {
     const Vertex *v[3] = { a, b, c };
     float m = (float)(g_buffers.width > g_buffers.height ? g_buffers.width : g_buffers.height);
+    float perimeter = 0.0f;
     unsigned i;
 
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST)
         return 0;
     for (i = 0U; i < 3U; ++i) {
+        const Vertex *next = v[(i + 1U) % 3U];
+
         if (!(v[i]->inv_w >= 1e-20f && v[i]->inv_w <= 1e20f) ||
             (!endpoint_depth && !(v[i]->sz >= 0.0f && v[i]->sz <= 0.998f)))
             return 0;
         m = fmaxf(m, fmaxf(fabsf(v[i]->sx), fabsf(v[i]->sy)));
+        perimeter += fabsf(next->sx - v[i]->sx) + fabsf(next->sy - v[i]->sy);
     }
-    return 72.0f * m * m < area * 16384.0f;
+    return 72.0f * m * m + 65536.0f * perimeter < area * 16384.0f;
 }
 
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)

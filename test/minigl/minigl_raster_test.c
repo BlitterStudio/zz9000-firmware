@@ -743,6 +743,20 @@ static void assert_fragment_extensions(void)
     assert(pixel(W / 2U, H / 2U) == 0x20406080U);
     draw_depth_triangle(0x905010c0U, 0.5f);
     assert(pixel(W / 2U, H / 2U) == 0x905010c0U);
+    /* A covered pixel whose interpolated depth leaves [0, 1] stays empty on
+     * the solid span too.  This sliver near the far plane covers pixel
+     * (0, 20) only after the vertices snap to 1/256 pixel; its weights,
+     * from the unsnapped vertices with the negative one clamped to zero,
+     * sum to about 1.006, so its depth comes to about 1.004. */
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    vertex(0U, -1.0f, 1.0f - 20.5019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    vertex(1U, 1.0f, 1.0f - 20.5019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    vertex(2U, -1.0f, 1.0f - 20.8019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    minigl_raster_draw_arrays(GL_TRIANGLES, 0U, VSTRIDE, 0U, 3U, 0U);
+    assert(pixel(0U, 20U) == 0x20406080U);
+
     s = state();
     minigl_raster_set_state(&s);
     minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
