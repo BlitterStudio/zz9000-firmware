@@ -808,6 +808,33 @@ static uint16_t handle_periodic_reap(volatile struct ZZUSBCommand *cmd,
     return ZZUSB_STATUS_NAK;
 }
 
+/*
+ * Which endpoints have a completion queued, without taking any: a host
+ * then reaps only those instead of asking every armed endpoint, which
+ * answers NAK when it has nothing.
+ */
+static uint16_t handle_periodic_ready(volatile struct ZZUSBCommand *cmd,
+                                      uint8_t *data_buf)
+{
+    unsigned position;
+
+    for (position = 0; position < periodic_ready_count; position++) {
+        const struct periodic_key *key = &periodic_endpoints[
+            periodic_ready[(periodic_ready_head + position) %
+                           ZZUSB_PERIODIC_ENDPOINTS]].key;
+
+        zzusb_ready_put_entry(data_buf + ZZUSB_READY_HEADER_SIZE +
+                              position * ZZUSB_READY_ENTRY_SIZE,
+                              key->address, key->endpoint, key->direction,
+                              key->generation);
+    }
+    put_be16(&data_buf[0], (uint16_t)periodic_ready_count);
+    put_be16(&data_buf[2], 0);
+    put_be32(&cmd->actual_length, ZZUSB_READY_HEADER_SIZE +
+             periodic_ready_count * ZZUSB_READY_ENTRY_SIZE);
+    return ZZUSB_STATUS_OK;
+}
+
 static uint16_t handle_periodic_stop(volatile struct ZZUSBCommand *cmd)
 {
     unsigned index;
@@ -1794,6 +1821,9 @@ uint16_t usb_proxy_handle_command(volatile struct ZZUSBCommand *cmd,
             break;
         case ZZUSB_CMD_PERIODIC_STOP:
             result = handle_periodic_stop(cmd);
+            break;
+        case ZZUSB_CMD_PERIODIC_READY:
+            result = handle_periodic_ready(cmd, data_buf);
             break;
         case ZZUSB_CMD_ISO_QUEUE:
             result = usb_proxy_iso_handle_queue(cmd, data_buf);

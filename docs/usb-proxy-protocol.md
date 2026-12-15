@@ -104,11 +104,12 @@ recovery reset, or a rejected late completion advances that epoch.
 | 9 | `ZZUSB_CAP_PRECISE_ERRORS` |
 | 10 | `ZZUSB_CAP_MAINTENANCE` |
 | 11 | `ZZUSB_CAP_DONE_IRQ` |
+| 12 | `ZZUSB_CAP_PERIODIC_READY` |
 
 ## Commands, statuses, and validation
 
 Legacy command IDs use the range `0x01–0x0c`. Version 2 additions use
-`0x0d–0x16`.
+`0x0d–0x17`.
 
 | Command | Value | Firmware action |
 |---|---:|---|
@@ -128,6 +129,7 @@ Legacy command IDs use the range `0x01–0x0c`. Version 2 additions use
 | `DIAG_SNAPSHOT` | `0x10` | Publish the diagnostic page |
 | `PERIODIC_ARM`, `PERIODIC_REAP`, `PERIODIC_STOP` | `0x11–0x13` | Persistent interrupt queue operations |
 | `ISO_QUEUE`, `ISO_REAP`, `ISO_STOP` | `0x14–0x16` | ISO batch operations |
+| `PERIODIC_READY` | `0x17` | List the endpoints with a queued completion |
 
 | Status | Value |
 |---|---:|
@@ -163,6 +165,14 @@ address, endpoint, direction, speed, packet size, interval, and split topology.
 Firmware retains at most 16 endpoints and one unread completion per endpoint.
 It pauses an endpoint with an unread completion. `PERIODIC_REAP` returns the
 matching completion, and an IN endpoint rearms after a successful reap.
+
+`PERIODIC_READY` lists the queued completions without taking them, so a host
+can send `PERIODIC_REAP` only to those endpoints instead of to every armed one.
+It is a v2 IN request with interrupt transfer type, address and endpoint
+zero, and a data length of at least `ZZUSB_READY_SIZE` (68 bytes). The reply
+holds a `u16` count and a reserved `u16`, then one 4-byte entry per
+completion, oldest first: `u8` device address, `u8` endpoint address (number,
+`0x80` for IN), and `u16` device generation.
 
 A zero-length IN result and `NAK` do not queue a completion. For split IN
 endpoints, firmware defers the first `STALL` for 50 ms before reporting it. A

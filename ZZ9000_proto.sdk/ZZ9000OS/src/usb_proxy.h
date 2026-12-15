@@ -49,6 +49,19 @@ struct ehci_ctrl;
 #define ZZUSB_CMD_ISO_QUEUE       0x14
 #define ZZUSB_CMD_ISO_REAP        0x15
 #define ZZUSB_CMD_ISO_STOP        0x16
+#define ZZUSB_CMD_PERIODIC_READY  0x17
+
+/*
+ * PERIODIC_READY reply: a u16 count and a reserved u16, then one entry per
+ * queued periodic completion, oldest first: u8 device address, u8 endpoint
+ * address (number, 0x80 for IN), u16 device generation. Big-endian.
+ */
+#define ZZUSB_READY_HEADER_SIZE  4
+#define ZZUSB_READY_ENTRY_SIZE   4
+#define ZZUSB_READY_MAX_ENTRIES  16
+#define ZZUSB_READY_SIZE         (ZZUSB_READY_HEADER_SIZE + \
+                                  ZZUSB_READY_MAX_ENTRIES * \
+                                  ZZUSB_READY_ENTRY_SIZE)
 
 #define ZZUSB_STATUS_OK         0x00
 #define ZZUSB_STATUS_PENDING    0x01
@@ -116,12 +129,14 @@ struct ehci_ctrl;
 #define ZZUSB_CAP_PRECISE_ERRORS   (1U << 9)
 #define ZZUSB_CAP_MAINTENANCE      (1U << 10)
 #define ZZUSB_CAP_DONE_IRQ         (1U << 11)
+#define ZZUSB_CAP_PERIODIC_READY   (1U << 12)
 #define ZZUSB_CAP_BASE (ZZUSB_CAP_PROTOCOL_V2 | ZZUSB_CAP_REQUEST_ID | \
                         ZZUSB_CAP_CONTROLLER_EPOCH | ZZUSB_CAP_VALIDATION | \
                         ZZUSB_CAP_DIAGNOSTICS | ZZUSB_CAP_PERIODIC | \
                         ZZUSB_CAP_ISO_SIMPLE | ZZUSB_CAP_ISO_REALTIME | \
                         ZZUSB_CAP_EVENT_IRQ | ZZUSB_CAP_PRECISE_ERRORS | \
-                        ZZUSB_CAP_MAINTENANCE | ZZUSB_CAP_DONE_IRQ)
+                        ZZUSB_CAP_MAINTENANCE | ZZUSB_CAP_DONE_IRQ | \
+                        ZZUSB_CAP_PERIODIC_READY)
 
 struct ZZUSBCommand {
     uint16_t cmd;
@@ -204,6 +219,15 @@ static inline int zzusb_wants_done_irq(const volatile struct ZZUSBCommand *cmd,
     return is_v2 && (be16(&cmd->flags) & ZZUSB_FLAG_DONE_IRQ) != 0;
 }
 
+/* One PERIODIC_READY entry. */
+static inline void zzusb_ready_put_entry(uint8_t *entry, uint16_t address,
+                                         uint16_t endpoint,
+                                         uint16_t direction,
+                                         uint16_t generation) {
+    entry[0] = (uint8_t)address;
+    entry[1] = (uint8_t)((endpoint & 0x0f) | (direction & 0x80));
+    put_be16(&entry[2], generation);
+}
 static inline int zzusb_command_is_transfer(uint16_t command) {
     return command == ZZUSB_CMD_CONTROL_XFER ||
            command == ZZUSB_CMD_BULK_XFER ||
@@ -338,6 +362,12 @@ static inline uint16_t zzusb_validate_command(
         break;
     case ZZUSB_CMD_PERIODIC_STOP:
         if (xfer_type != ZZUSB_XFER_INTERRUPT || endpoint == 0)
+            return ZZUSB_STATUS_BADPARAM;
+        break;
+    case ZZUSB_CMD_PERIODIC_READY:
+        if (!is_v2 || xfer_type != ZZUSB_XFER_INTERRUPT ||
+            direction != 0x80 || be32(&cmd->dev_addr) != 0 ||
+            endpoint != 0 || data_length < ZZUSB_READY_SIZE)
             return ZZUSB_STATUS_BADPARAM;
         break;
     case ZZUSB_CMD_ISO_QUEUE:
