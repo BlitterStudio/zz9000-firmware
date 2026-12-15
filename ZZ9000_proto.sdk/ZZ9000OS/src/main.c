@@ -328,6 +328,9 @@ static void usb_proxy_poll_deferred_command(void)
 			       sizeof(usb_proxy_ext_snapshot));
 		Xil_DCacheFlushRange((u32)proxy_cmd, ZZUSB_V2_HEADER_SIZE);
 		__asm__ __volatile__("dsb" ::: "memory");
+		if (zzusb_wants_done_irq(&usb_proxy_cmd_snapshot,
+		                         usb_proxy_deferred_is_v2))
+			amiga_interrupt_set(AMIGA_INTERRUPT_USB_DONE);
 	} else {
 		usb_proxy_note_late_completion(&usb_proxy_cmd_snapshot,
 			&usb_proxy_ext_snapshot, usb_proxy_deferred_is_v2);
@@ -1836,9 +1839,8 @@ int main() {
 					if (zdata & 128) {
 						amiga_interrupt_clear(AMIGA_INTERRUPT_SDK);
 					}
-					if (zzusb_event_ack_mask(zdata)) {
-						amiga_interrupt_clear(AMIGA_INTERRUPT_USB);
-					}
+					if (zzusb_event_ack_mask(zdata))
+						amiga_interrupt_clear(zzusb_event_ack_mask(zdata));
 				} else {
 					if (zdata & 128) {
 						// bit 7 = vblank-only mode, only modify vblank enable
@@ -3171,6 +3173,10 @@ int main() {
 					Xil_DCacheFlushRange((u32)proxy_cmd,
 					                     ZZUSB_V2_HEADER_SIZE);
 					__asm__ __volatile__("dsb" ::: "memory");
+					if (result != ZZUSB_STATUS_PENDING &&
+					    zzusb_wants_done_irq(&usb_proxy_cmd_snapshot,
+					                         is_v2))
+						amiga_interrupt_set(AMIGA_INTERRUPT_USB_DONE);
 				} else {
 					usb_proxy_note_late_completion(
 						&usb_proxy_cmd_snapshot, &usb_proxy_ext_snapshot,

@@ -130,6 +130,22 @@ int main(void)
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_EVENT_IRQ) != 0);
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_ISO_SIMPLE) != 0);
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_ISO_REALTIME) != 0);
+    CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_DONE_IRQ) != 0);
+
+    /* The completion interrupt is a v2 opt-in that validation accepts on
+     * a direct and on a split request. */
+    make_valid_control(&cmd, &ext);
+    CHECK(!zzusb_wants_done_irq(&cmd, 1));
+    put_be16(&cmd.flags, ZZUSB_FLAG_DONE_IRQ);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) == ZZUSB_STATUS_OK);
+    CHECK(zzusb_wants_done_irq(&cmd, 1));
+    CHECK(!zzusb_wants_done_irq(&cmd, 0));
+    put_be16(&cmd.speed, ZZUSB_SPEED_FULL);
+    put_be16(&cmd.split_hub_addr, 2);
+    put_be16(&cmd.split_hub_port, 3);
+    put_be16(&cmd.flags, ZZUSB_FLAG_DONE_IRQ | ZZUSB_FLAG_SPLIT);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) == ZZUSB_STATUS_OK);
+    CHECK(zzusb_wants_done_irq(&cmd, 1));
 
     make_valid_control(&cmd, &ext);
     CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
