@@ -1046,6 +1046,9 @@ uint32_t zzapp_runtime_groups(void)
         groups |= AAR_GROUP_GL;
     if (caps & ZZAPP_CAP_NET)
         groups |= AAR_GROUP_NET;
+    /* Block stores need the SD card's FAT volume (block_store.c). */
+    if (zzapp_services_block_available())
+        groups |= AAR_GROUP_BLOCK;
     return groups;
 }
 int zzapp_host_faulted(void)

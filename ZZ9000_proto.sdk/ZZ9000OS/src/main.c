@@ -50,6 +50,7 @@ void Xil_AssertNonVoid() {}
 #include "ethernet_irq_throttle.h"
 #include "usb.h"
 #include "sd_activity_led.h"
+#include "block_store.h"
 #include "sd_storage.h"
 #include "sd_boot.h"
 #include "fw_update.h"
@@ -1636,6 +1637,12 @@ int main() {
 		if (sd_write_pending && !fw_update_busy()) {
 			sd_status = sd_storage_write_blocks(sd_storage_write_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_write_pending = 0;
+		}
+		/* AAR block stores share the card and FatFs with zzsd: one app
+		 * request and one step of a running create per pass. */
+		if (!fw_update_busy()) {
+			zzapp_services_block_poll();
+			(void)block_store_poll();
 		}
 
 		{

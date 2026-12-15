@@ -1,0 +1,482 @@
+/*
+ * AAR block stores across the two cores (spec 8.11, AAR_GROUP_BLOCK). An
+ * app's call runs here as core 1, validates, copies through its request
+ * channel and parks; core 0's main-loop poll (zzapp_services_block_poll)
+ * does the work in block_store.c over the firmware's FatFs, with a RAM disk
+ * in place of the SD card. The suite's yield hook is core 0's pass.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#define ZZAPP_SERVICES_STANDALONE_TEST
+#include "zzapp_services.c"
+#include "svc_env.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "ramdisk.h"
+
+static int checks;
+static int failures;
+
+#define CHECK(expr) do { \
+	checks++; \
+	if (!(expr)) { \
+		failures++; \
+		printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+	} \
+} while (0)
+
+#define RW (AAR_BLOCK_READ | AAR_BLOCK_WRITE)
+
+static uint8_t data[BLOCK_STORE_MAX_SECTORS * 512u];
+static uint8_t back[BLOCK_STORE_MAX_SECTORS * 512u];
+static unsigned yields;
+static unsigned core0_passes;
+static int core0_enabled;
+static void (*on_yield)(unsigned n);
+
+/* Core 0's main loop, as main.c runs it between its other work. */
+static void core0_pass(void)
+{
+	struct svc_ctx saved;
+
+	zzapp_services_test_set_core(0);
+	saved = ctx_save();
+	zzapp_services_block_poll();
+	ctx_restore(saved);
+	zzapp_services_test_set_core(1);
+	core0_passes++;
+}
+
+static void test_yield(void)
+{
+	yields++;
+	if (on_yield)
+		on_yield(yields);
+	if (core0_enabled)
+		core0_pass();
+}
+
+static void make_store(const char *path, uint32_t sectors, uint8_t fill)
+{
+	if (ramdisk_make_file(path, sectors, fill) != 0) {
+		fprintf(stderr, "cannot create %s\n", path);
+		exit(2);
+	}
+}
+
+/* Sector `s` of a store as FatFs reads it from the medium. */
+static void read_back(const char *path, uint32_t s, uint8_t *out)
+{
+	CHECK(ramdisk_read_sector(path, s, out) == 0);
+}
+
+static void reset(unsigned apps)
+{
+	unsigned i;
+
+	svc_apps_reset();
+	memset(&service_test_kernel, 0, sizeof(service_test_kernel));
+	for (i = 0U; i < apps; i++) {
+		svc_app_new(i);
+		test_force_state(i, AAR_STATE_RUNNING);
+	}
+	svc_select(0U);
+	zzapp_services_test_set_core(1);
+	zzapp_services_test_set_yield(test_yield);
+	yields = 0U;
+	core0_passes = 0U;
+	core0_enabled = 1;
+	on_yield = NULL;
+
+	if (ramdisk_volume(0xA5u) != 0) {
+		fprintf(stderr, "cannot make the RAM volume\n");
+		exit(2);
+	}
+	make_store("0:/AAR/BLOCK/DISK.IMG", 64u, 0x11u);
+	make_store("0:/AAR/BLOCK/SPARE.IMG", 16u, 0x22u);
+}
+
+/* The app's own stores never outlive it: every test ends with none open. */
+static void end_all(unsigned apps)
+{
+	unsigned i;
+
+	for (i = 0U; i < apps; i++) {
+		if (zzapp_rec_state(PID_OF(i)) != ZZAPP_REC_LIVE)
+			continue;
+		svc_select(i);
+		zzapp_services_on_app_end();
+		(void)zzapp_rec_retire(PID_OF(i));
+	}
+	core0_pass();
+	CHECK(block_store_open_count() == 0u);
+}
+
+static void test_group_declared(void)
+{
+	block_store_attach(NULL, 0u);
+	CHECK(!zzapp_services_block_available());
+	reset(1U);
+	CHECK(zzapp_services_block_available());
+	end_all(1U);
+}
+
+/* A call parks until core 0 has done the work, and moves the data both
+ * ways through the channel. */
+static void test_sync_io(void)
+{
+	aar_block_info info;
+	int id;
+	uint32_t i;
+
+	reset(1U);
+	memset(&info, 0, sizeof(info));
+	id = zzapp_svc_block_open("disk.img", RW, &info);
+	CHECK(id >= 0);
+	CHECK(yields >= 1U && core0_passes >= 1U);
+	CHECK(info.sector_count == 64u && info.sector_size == 512u &&
+	      info.max_sectors >= AAR_MIN_BLOCK_SECTORS &&
+	      strcmp(info.name, "DISK.IMG") == 0 &&
+	      info.flags == AAR_BLOCKF_IN_USE);
+	CHECK(!zzapp_services_wait_registered(PID_OF(0U)));
+
+	for (i = 0u; i < sizeof(data); i++)
+		data[i] = (uint8_t)(i * 3u + 1u);
+	/* An odd address: the app's buffer has no alignment rule. */
+	memmove(data + 1, data, 3u * 512u);
+	CHECK(zzapp_svc_block_write(id, 60u, 3u, data + 1) == AAR_OK);
+	read_back("0:/AAR/BLOCK/DISK.IMG", 61u, back);
+	CHECK(memcmp(back, data + 1 + 512u, 512u) == 0);
+	memset(back, 0, sizeof(back));
+	CHECK(zzapp_svc_block_read(id, 59u, 4u, back + 3) == AAR_OK);
+	CHECK(back[3] == 0x11u && memcmp(back + 3 + 512u, data + 1, 3u * 512u) == 0);
+	CHECK(zzapp_svc_block_flush(id) == AAR_OK);
+	CHECK(zzapp_svc_block_close(id) == AAR_OK);
+	CHECK(block_store_open_count() == 0u);
+	/* An app that holds nothing gives its channel back. */
+	CHECK(!block_handoff_pending(APP(0).rec));
+	end_all(1U);
+}
+
+/* The checks the spec lists are made on core 1, before anything moves. */
+static void test_validation(void)
+{
+	uint32_t ticket = 0u;
+	int ro;
+	int rw;
+
+	reset(1U);
+	CHECK(zzapp_svc_block_open(NULL, AAR_BLOCK_READ, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_open("disk.img", AAR_BLOCK_WRITE, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_open("disk.img", 7u, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_open(".disk", AAR_BLOCK_READ, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_open("NOSUCH.IMG", AAR_BLOCK_READ, NULL) == AAR_E_NOENT);
+	ro = zzapp_svc_block_open("SPARE.IMG", AAR_BLOCK_READ, NULL);
+	rw = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	CHECK(ro >= 0 && rw >= 0 && ro != rw);
+	yields = 0U;
+	CHECK(zzapp_svc_block_read(99, 0u, 1u, data) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_read(-1, 0u, 1u, data) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_write(ro, 0u, 1u, data) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_write_async(ro, 0u, 1u, data, &ticket) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_read(rw, 0u, 0u, data) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read(rw, 0u, BLOCK_STORE_MAX_SECTORS + 1u, data) ==
+	      AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read(rw, 63u, 2u, data) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read(rw, 64u, 1u, data) == AAR_E_INVAL);
+	/* No wrap: a sector near 2^64 is outside, whatever the count. */
+	CHECK(zzapp_svc_block_read(rw, UINT64_MAX, 2u, data) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read(rw, 1ull << 32, 1u, data) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read(rw, 0u, 1u, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read_async(rw, 0u, 1u, data, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_read_async(rw, 70u, 1u, data, &ticket) == AAR_E_INVAL);
+	CHECK(ticket == 0u);
+	CHECK(zzapp_svc_block_collect(1u, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_close(5) == AAR_E_BADF);
+	CHECK(yields == 0U);
+	CHECK(zzapp_svc_block_close(ro) == AAR_OK);
+	CHECK(zzapp_svc_block_close(ro) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_close(rw) == AAR_OK);
+	end_all(1U);
+}
+
+/* Spec 8.11 exclusivity holds across apps. */
+static void test_exclusive_across_apps(void)
+{
+	int w;
+	int r;
+
+	reset(2U);
+	svc_select(0U);
+	w = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	CHECK(w >= 0);
+	svc_select(1U);
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) == AAR_E_BUSY);
+	CHECK(zzapp_svc_block_open("DISK.IMG", RW, NULL) == AAR_E_BUSY);
+	r = zzapp_svc_block_open("SPARE.IMG", AAR_BLOCK_READ, NULL);
+	CHECK(r >= 0);
+	svc_select(0U);
+	CHECK(zzapp_svc_block_open("SPARE.IMG", AAR_BLOCK_READ, NULL) >= 0);
+	CHECK(zzapp_svc_block_open("SPARE.IMG", RW, NULL) == AAR_E_BUSY);
+	CHECK(zzapp_svc_block_close(w) == AAR_OK);
+	svc_select(1U);
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) >= 0);
+	end_all(2U);
+}
+
+static void test_readonly(void)
+{
+	aar_block_info list[4];
+	uint32_t n = 0u;
+	int r;
+
+	reset(1U);
+	CHECK(block_store_protect("DISK.IMG", 1) == AAR_OK);
+	CHECK(zzapp_svc_block_open("DISK.IMG", RW, NULL) == AAR_E_ACCES);
+	r = zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL);
+	CHECK(r >= 0);
+	CHECK(zzapp_svc_block_write(r, 0u, 1u, data) == AAR_E_BADF);
+	CHECK(zzapp_svc_block_list(list, 4u, &n) == AAR_OK && n == 2u);
+	CHECK(strcmp(list[0].name, "DISK.IMG") == 0 &&
+	      (list[0].flags & AAR_BLOCKF_READONLY) != 0u);
+	end_all(1U);
+}
+
+static void test_list(void)
+{
+	aar_block_info list[2];
+	uint32_t n = 99u;
+
+	reset(1U);
+	CHECK(zzapp_svc_block_list(NULL, 0u, &n) == AAR_E_NOSPC && n == 2u);
+	n = 0u;
+	memset(list, 0, sizeof(list));
+	CHECK(zzapp_svc_block_list(list, 1u, &n) == AAR_E_NOSPC && n == 2u &&
+	      strcmp(list[0].name, "DISK.IMG") == 0 && list[1].name[0] == '\0');
+	CHECK(zzapp_svc_block_list(list, 2u, &n) == AAR_OK && n == 2u &&
+	      strcmp(list[1].name, "SPARE.IMG") == 0 &&
+	      list[1].sector_count == 16u);
+	CHECK(zzapp_svc_block_list(list, 2u, NULL) == AAR_E_INVAL);
+	CHECK(zzapp_svc_block_list(NULL, 2u, &n) == AAR_E_INVAL);
+	/* Listing leaves no channel bound. */
+	CHECK(!block_handoff_pending(APP(0).rec));
+	end_all(1U);
+}
+
+/* One ticket per app: it counts until block_collect consumes it, finished
+ * or not, and it is consumed once. */
+static void test_ticket_rules(void)
+{
+	uint32_t t1 = 0u;
+	uint32_t t2 = 0u;
+	int32_t status = 1;
+	int id;
+
+	reset(1U);
+	id = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	CHECK(id >= 0);
+	core0_passes = 0U;
+	memset(back, 0, sizeof(back));
+	CHECK(zzapp_svc_block_read_async(id, 0u, 2u, back, &t1) == AAR_OK);
+	CHECK(t1 != 0u && core0_passes == 0U);
+	CHECK(zzapp_svc_block_read_async(id, 2u, 1u, back, &t2) == AAR_E_BUSY);
+	CHECK(zzapp_svc_block_collect(t1, &status) == AAR_E_BUSY);
+	CHECK(status == 1);
+	core0_pass();
+	/* Finished, not yet collected: still the app's one ticket, also once a
+	 * sync call has taken the transfer's data off the channel. */
+	CHECK(zzapp_svc_block_write_async(id, 2u, 1u, data, &t2) == AAR_E_BUSY);
+	CHECK(zzapp_svc_block_read(id, 5u, 1u, data) == AAR_OK);
+	CHECK(zzapp_svc_block_write_async(id, 2u, 1u, data, &t2) == AAR_E_BUSY);
+	CHECK(t2 == 0u);
+	CHECK(zzapp_svc_block_collect(t1 + 1u, &status) == AAR_E_STALE);
+	CHECK(zzapp_svc_block_collect(0u, &status) == AAR_E_STALE);
+	CHECK(zzapp_svc_block_collect(t1, &status) == AAR_OK && status == AAR_OK);
+	CHECK(back[0] == 0x11u && back[1023] == 0x11u);
+	CHECK(zzapp_svc_block_collect(t1, &status) == AAR_E_STALE);
+
+	/* The next ticket is a new one; a failed transfer reports its status. */
+	ramdisk_fail_writes = 1;
+	CHECK(zzapp_svc_block_write_async(id, 2u, 1u, data, &t2) == AAR_OK);
+	CHECK(t2 != 0u && t2 != t1);
+	core0_pass();
+	ramdisk_fail_writes = 0;
+	CHECK(zzapp_svc_block_collect(t2, &status) == AAR_OK && status == AAR_E_IO);
+
+	/* A sync call while a ticket's transfer is in flight waits for it; the
+	 * ticket stays collectable with its own result. */
+	memset(data, 0x5Au, 512u);
+	CHECK(zzapp_svc_block_write_async(id, 3u, 1u, data, &t1) == AAR_OK);
+	memset(data, 0x00u, 512u);
+	memset(back, 0, 512u);
+	CHECK(zzapp_svc_block_read(id, 3u, 1u, back) == AAR_OK);
+	CHECK(back[0] == 0x5Au && back[511] == 0x5Au);
+	CHECK(zzapp_svc_block_collect(t1, &status) == AAR_OK && status == AAR_OK);
+	end_all(1U);
+}
+
+/* Closing an id with a transfer of the ticket in flight waits for it; the
+ * ticket stays collectable after the close. */
+static void test_close_waits_for_ticket(void)
+{
+	uint32_t t = 0u;
+	int32_t status = 1;
+	int id;
+
+	reset(1U);
+	id = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	memset(data, 0x6Bu, 2u * 512u);
+	CHECK(zzapp_svc_block_write_async(id, 10u, 2u, data, &t) == AAR_OK);
+	core0_passes = 0U;
+	CHECK(zzapp_svc_block_close(id) == AAR_OK);
+	CHECK(core0_passes >= 2U);
+	read_back("0:/AAR/BLOCK/DISK.IMG", 11u, back);
+	CHECK(back[0] == 0x6Bu && back[511] == 0x6Bu);
+	CHECK(block_store_open_count() == 0u);
+	/* The ticket keeps the channel until it is collected. */
+	CHECK(block_handoff_pending(APP(0).rec));
+	CHECK(zzapp_svc_block_collect(t, &status) == AAR_OK && status == AAR_OK);
+	CHECK(!block_handoff_pending(APP(0).rec));
+	end_all(1U);
+}
+
+static void test_open_limit_and_channels(void)
+{
+	int ids[ZZAPP_BSTORE_IDS];
+	uint32_t i;
+
+	reset(ZZAPP_BSTORE_CHANNELS + 1U);
+	for (i = 0u; i < ZZAPP_BSTORE_IDS; i++) {
+		ids[i] = zzapp_svc_block_open(i & 1u ? "SPARE.IMG" : "DISK.IMG",
+					      AAR_BLOCK_READ, NULL);
+		CHECK(ids[i] == (int)i);
+	}
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) == AAR_E_NOMEM);
+	for (i = 0u; i < ZZAPP_BSTORE_IDS; i++)
+		CHECK(zzapp_svc_block_close(ids[i]) == AAR_OK);
+
+	/* Every channel held by an app with a store open: the next app has
+	 * none until one is given back. */
+	for (i = 0u; i < ZZAPP_BSTORE_CHANNELS; i++) {
+		svc_select(i);
+		CHECK(zzapp_svc_block_open("SPARE.IMG", AAR_BLOCK_READ, NULL) >= 0);
+	}
+	svc_select(ZZAPP_BSTORE_CHANNELS);
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) == AAR_E_NOMEM);
+	svc_select(0U);
+	CHECK(zzapp_svc_block_close(0) == AAR_OK);
+	svc_select(ZZAPP_BSTORE_CHANNELS);
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) >= 0);
+	end_all(ZZAPP_BSTORE_CHANNELS + 1U);
+}
+
+/* An app that ends with a store open for writing: core 0 flushes and closes
+ * it, and only then is the shell released and the store free again. */
+static void test_teardown_closes_and_holds_shell(void)
+{
+	uint32_t t = 0u;
+	uint32_t syncs;
+	int id;
+
+	reset(2U);
+	svc_select(0U);
+	id = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	CHECK(id >= 0);
+	/* A transfer still in flight when the app ends. */
+	memset(data, 0x4Du, 512u);
+	CHECK(zzapp_svc_block_write_async(id, 7u, 1u, data, &t) == AAR_OK);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(PID_OF(0U));
+	CHECK(zzapp_rec_state(PID_OF(0U)) == ZZAPP_REC_RECLAIMED);
+	CHECK(APP(0).rec->claim.state == ZZAPP_ST_STOPPING);
+	svc_select(1U);
+	CHECK(zzapp_svc_block_open("DISK.IMG", AAR_BLOCK_READ, NULL) == AAR_E_BUSY);
+	CHECK(block_store_open_count() == 1u);
+
+	syncs = ramdisk_stats.syncs;
+	core0_pass();
+	CHECK(ramdisk_stats.syncs > syncs);
+	read_back("0:/AAR/BLOCK/DISK.IMG", 7u, back);
+	CHECK(back[0] == 0x4Du);
+	CHECK(!block_handoff_pending(APP(0).rec));
+	CHECK(APP(0).rec->claim.state == ZZAPP_ST_IDLE);
+	CHECK(block_store_open_count() == 0u);
+	svc_select(1U);
+	CHECK(zzapp_svc_block_open("DISK.IMG", RW, NULL) >= 0);
+	end_all(2U);
+}
+
+/* A completed open the app thread never saw (it was stopped right after
+ * core 0 answered) is still closed at teardown: core 0 owns the ids. */
+static void test_teardown_after_unseen_open(void)
+{
+	struct zzapp_bstore_channel *ch;
+
+	reset(1U);
+	ch = bstore_bind(APP(0).rec);
+	CHECK(ch != NULL);
+	ch->op = BSTORE_OP_OPEN;
+	ch->id = 0u;
+	ch->mode = RW;
+	strcpy(ch->name, "DISK.IMG");
+	bstore_publish(ch, BSTORE_POSTED);
+	core0_pass();
+	CHECK(block_store_open_count() == 1u);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(PID_OF(0U));
+	core0_pass();
+	CHECK(block_store_open_count() == 0u);
+	CHECK(APP(0).rec->claim.state == ZZAPP_ST_IDLE);
+	end_all(1U);
+}
+
+static void stop_while_parked(unsigned n)
+{
+	(void)n;
+	/* The stop lands before core 0 got to the request. */
+	core0_enabled = 0;
+	CHECK(RT(0).wait_kind == ZZAPP_WAIT_BLOCK);
+	CHECK(mock_client_stop(&CL(0)) == SDK_STATUS_OK);
+}
+
+/* A stop ends the wait with AAR_E_IO; core 0 still finishes the request,
+ * and teardown closes the store. */
+static void test_stop_while_parked(void)
+{
+	int id;
+
+	reset(1U);
+	id = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	on_yield = stop_while_parked;
+	CHECK(zzapp_svc_block_write(id, 0u, 1u, data) == AAR_E_IO);
+	CHECK(!zzapp_services_wait_registered(PID_OF(0U)));
+	CHECK(zzapp_svc_block_flush(id) == AAR_E_IO);
+	on_yield = NULL;
+	core0_enabled = 1;
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(PID_OF(0U));
+	core0_pass();
+	CHECK(block_store_open_count() == 0u);
+	end_all(1U);
+}
+
+int main(void)
+{
+	svc_env_init(8U, 0U, NULL);
+	test_group_declared();
+	test_sync_io();
+	test_validation();
+	test_exclusive_across_apps();
+	test_readonly();
+	test_list();
+	test_ticket_rules();
+	test_close_waits_for_ticket();
+	test_open_limit_and_channels();
+	test_teardown_closes_and_holds_shell();
+	test_teardown_after_unseen_open();
+	test_stop_while_parked();
+	printf("block_store_test: %d checks, %d failures\n", checks, failures);
+	return failures != 0;
+}

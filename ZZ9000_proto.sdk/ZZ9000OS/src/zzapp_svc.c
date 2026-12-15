@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "block_store.h"
 #include "zzapp_gl_contract.h"
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
@@ -47,6 +48,8 @@ _Static_assert(API_SLOT(net_socket) == 79U && API_SLOT(net_resolve) == 92U,
                "network ABI slots");
 _Static_assert(API_SLOT(requester) == 97U, "message requester ABI slot");
 _Static_assert(API_SLOT(display_set_menu) == 98U, "menu ABI slot");
+_Static_assert(API_SLOT(block_list) == 103U && API_SLOT(block_collect) == 111U,
+               "block store ABI slots");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -837,6 +840,8 @@ static inline void gl_telemetry_frontend_end(svc_state_t *st)
     { a, ZZAPP_SVC_POINTER_INOUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
 #define OUT_COUNT_LIMIT_OPT(a, n, e, max) \
     { a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
+#define IN_COUNT_LIMIT_OPT(a, n, e, max) \
+    { a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
 #define IN_STRING_LIMIT_OPT(a, n) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_BOUNDED_STRING, 0U, n, 1U)
 #define IN_STRING_OPT(a) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_STRING, 0U, STRING_BYTES, 1U)
 #define OUT_PTR(a) OUT_OPTIONAL(a, sizeof(void *), 1U)
@@ -977,6 +982,28 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
     /* The bounded array and nested labels are copied by dispatch_display_menu. */
     [API_SLOT(display_set_menu)] = D(3, ZZAPP_SVC_RETURN_INT,
         IN_COUNT_OPT(1, 2, sizeof(aar_menu_entry)), N, N),
+    /* block stores: the sector is a uint64_t in an even register pair (id,
+     * pad, sector low and high, count, buf), and a buffer is checked for
+     * count sectors; a count above max_sectors checks nothing and the
+     * handler refuses it. The buffers are not copied here: the handler
+     * moves them through the request channel's bounce buffer. */
+    [API_SLOT(block_list)] = DN(3, OUT_COUNT_OPT(0, 1, sizeof(aar_block_info)), OUT_U32(2)),
+    [API_SLOT(block_open)] = DP(3, ZZAPP_SVC_RETURN_INT,
+        IN_STRING_LIMIT_OPT(0, AAR_BLOCK_NAME_MAX + 1U),
+        OUT_OPTIONAL(2, sizeof(aar_block_info), 1U), N),
+    [API_SLOT(block_close)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(block_read)] = D(6, ZZAPP_SVC_RETURN_INT,
+        OUT_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS), N, N),
+    [API_SLOT(block_write)] = D(6, ZZAPP_SVC_RETURN_INT,
+        IN_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS), N, N),
+    [API_SLOT(block_flush)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(block_read_async)] = D(7, ZZAPP_SVC_RETURN_INT,
+        OUT_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS),
+        OUT_U32(6), N),
+    [API_SLOT(block_write_async)] = D(7, ZZAPP_SVC_RETURN_INT,
+        IN_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS),
+        OUT_U32(6), N),
+    [API_SLOT(block_collect)] = D(2, ZZAPP_SVC_RETURN_INT, OUT_U32(1), N, N),
     /* aar_ext_zz9000.gl_bind_flags: not a table slot, the next veneer */
     [ZZAPP_SVC_EXT_GL_BIND_FLAGS] = D(2, ZZAPP_SVC_RETURN_POINTER, N, N, N)
 };

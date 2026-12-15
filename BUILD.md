@@ -547,6 +547,7 @@ you changed.
 | Ethernet IRQ re-raise throttle | `make -C test/eth_irq_throttle test` |
 | Amiga reset detection from the Zorro state | `make -C test/zorro_reset test` |
 | SD boot metadata | `make -C test/sd_boot test` |
+| AAR block stores and FAT extent maps, over the firmware's FatFs and a RAM disk | `make -C test/block_store test` (builds for i386: needs `gcc-multilib` on x86-64) |
 
 `make -C test/rtg bench` runs the RTG comparative micro-benchmarks; the
 workflow does not run it. See [test/rtg/README.md](test/rtg/README.md).

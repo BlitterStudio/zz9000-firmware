@@ -21,6 +21,7 @@ and programs that use the card.
 | [zz9k-amissl-provider.md](../sdk/docs/zz9k-amissl-provider.md) | The OpenSSL 3 provider for AmiSSL applications. |
 | [zz9k-picture-datatype.md](../sdk/docs/zz9k-picture-datatype.md) | `zz9k-picture.datatype` for JPEG, PNG, and WebP. |
 | [zz9k-sound-datatype.md](../sdk/docs/zz9k-sound-datatype.md) | `zz9k-sound.datatype` for MP3, FLAC, and Ogg Vorbis. |
+| [zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md) | `zz9k-blockstore`: create, list, delete and protect the AAR block stores in `AAR/BLOCK` on the SD card, which ARM apps open as disk images. |
 | [zz9k-voice.md](../sdk/docs/zz9k-voice.md) | The ZZ9000AX voice engine: up to 32 sample voices at 48 kHz driven by timestamped commands through the Voice API, with `zz9k-voiceplay`; the AHI hardware-mixing modes use it. |
 | [zz9k-media-output.md](../sdk/docs/zz9k-media-output.md) | Media sessions that write scaled INDEX8, planar, RGB565 or RGB555 pictures into a shared buffer, with `zz9k-mediaout`. |
 | [zz9k-media-subpicture.md](../sdk/docs/zz9k-media-subpicture.md) | Media sessions that draw DVD subtitles and menu highlights over the picture, on the overlay and in a shared buffer: the commands, timing, stills and timeline jumps, limits and costs, with `zz9k-subpic`. |

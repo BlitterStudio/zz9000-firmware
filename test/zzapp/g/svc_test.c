@@ -2536,7 +2536,7 @@ static void test_size_first_info_extent(void)
     CHECK(info_calls == 1U);
     CHECK(user_page[0x43fU] == 0xccU && user_page[0x440U] == 0xccU);
 
-    size = 100U;
+    size = (uint32_t)sizeof(aar_info) + 12U;
     memset(user_page + 0x400U, 0xcc, 160U);
     memcpy(user_page + 0x400U, &size, sizeof(size));
     dispatch(api_slot(offsetof(aar_api, info)), &frame,
@@ -2544,8 +2544,8 @@ static void test_size_first_info_extent(void)
     CHECK(frame.r[0] == (uint32_t)AAR_OK);
     CHECK(user_page[0x400U + sizeof(aar_info) - 1U] == 0xccU);
     CHECK(user_page[0x400U + sizeof(aar_info)] == 0U &&
-          user_page[0x400U + 99U] == 0U);
-    CHECK(user_page[0x400U + 100U] == 0xccU);
+          user_page[0x400U + size - 1U] == 0U);
+    CHECK(user_page[0x400U + size] == 0xccU);
 
     /* A size that runs off the mapped page is a bad pointer. */
     size = 0x1000U;

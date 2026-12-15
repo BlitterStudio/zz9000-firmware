@@ -523,6 +523,15 @@ struct SDKModuleStatusPayload {
 #define SDK_OP_APP_LIST                0x0c09U
 #define SDK_OP_APP_RELEASE             0x0c0aU
 #define SDK_OP_APP_KICK                0x0c0bU
+/* AAR block-store administration for zz9k-blockstore. They follow the claim
+ * ops in the app range, name no claim, and run inline on core 0; a firmware
+ * update that owns the SD card makes them BUSY. Payloads and replies are in
+ * block_store_admin.h. */
+#define SDK_OP_APP_BLOCK_LIST          0x0c0cU
+#define SDK_OP_APP_BLOCK_CREATE        0x0c0dU
+#define SDK_OP_APP_BLOCK_CREATE_STATUS 0x0c0eU
+#define SDK_OP_APP_BLOCK_DELETE        0x0c0fU
+#define SDK_OP_APP_BLOCK_PROTECT       0x0c10U
 
 struct SDKMediaSessionBeginPayload {
 	uint8_t video_codec[4];

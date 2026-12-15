@@ -587,6 +587,7 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     int gl = (groups & AAR_GROUP_GL) != 0u;
     int services = (groups & AAR_GROUP_SERVICES) != 0u;
     int net = (groups & AAR_GROUP_NET) != 0u;
+    int block = (groups & AAR_GROUP_BLOCK) != 0u;
 
     GCHECK(t->groups == groups);
     GCHECK((t->display_open != NULL) == display);
@@ -615,6 +616,15 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     GCHECK((t->audio_decode != NULL) == services);
     GCHECK((t->audio_decode_close != NULL) == services);
     GCHECK((t->net_socket != NULL) == net);
+    GCHECK((t->block_list != NULL) == block);
+    GCHECK((t->block_open != NULL) == block);
+    GCHECK((t->block_close != NULL) == block);
+    GCHECK((t->block_read != NULL) == block);
+    GCHECK((t->block_write != NULL) == block);
+    GCHECK((t->block_flush != NULL) == block);
+    GCHECK((t->block_read_async != NULL) == block);
+    GCHECK((t->block_write_async != NULL) == block);
+    GCHECK((t->block_collect != NULL) == block);
     GCHECK((t->net_close != NULL) == net);
     GCHECK((t->net_connect != NULL) == net);
     GCHECK((t->net_bind != NULL) == net);
