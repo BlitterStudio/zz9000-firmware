@@ -272,9 +272,13 @@ typedef struct MiniGLRixBackend {
     uint8_t collecting;
     /* A continuing flush has submitted part of the draw being recorded. */
     uint8_t draw_submitted;
-    /* The triangles being added draw a point's square: polygon offset,
-     * which GL applies to polygons only, leaves them alone. */
-    uint8_t point_triangles;
+    /* The triangles being added draw a point's square or a line: polygon
+     * offset, which GL applies to polygons only, leaves them alone. */
+    uint8_t primitive_triangles;
+    /* Tie rules for the edges of the triangle being added, set by
+     * minigl_rix_backend_add_line (BACKEND_EDGES in the .c); 0 keeps
+     * RasterIX's own rule. */
+    uint8_t edge_rules;
     /* What the current projection allows for fog, set by
      * minigl_rix_backend_set_projection: the near and far eye distances (far 0
      * is unbounded) and the factor from the reciprocal clip w to the fog
@@ -464,6 +468,15 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
 int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
                                         int y_first, int x_last, int y_last,
                                         const MiniGLRixVertex *vertex);
+/* Queues a width-1 line from `a` to `b` (screen pixels, rows top-down, the
+ * endpoints not equal) as two triangles that cover the pixels the CPU's
+ * line_screen covers: along the major axis every pixel whose centre lies
+ * between the endpoints, ends included, and in each such column (row) the
+ * one pixel whose centre lies in [c - 1/2, c + 1/2) of the line's crossing
+ * c.  Attributes vary along the line as the CPU interpolates them.  Same
+ * return convention as add_triangle. */
+int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b);
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,
                                 uint32_t depth_address);
 void minigl_rix_backend_abort_draw(MiniGLRixBackend *backend);

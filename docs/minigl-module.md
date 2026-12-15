@@ -301,9 +301,27 @@ vertices keep the unclamped plane. A bias of -1 or less, or 1 or more, takes
 every fragment to 0 or 1, and the triangle is drawn at that depth; this
 keeps the vertices inside the range RasterIX's depth interpolation holds.
 `GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
-drawn in line or point mode, and those stay on the CPU. The squares RasterIX
-draws for points primitives take no offset. Offset values set while no
-offset is enabled do not affect a draw.
+drawn in line or point mode, and those stay on the CPU. The triangles RasterIX
+draws for points and lines primitives take no offset. Offset values set while
+no offset is enabled do not affect a draw.
+
+### RasterIX lines
+
+`GL_LINES`, `GL_LINE_STRIP` and `GL_LINE_LOOP` of width 1 draw on RasterIX.
+The backend queues each segment as a parallelogram one pixel across, split
+into two triangles, and sets the tie rule of each edge so that the triangles
+cover the pixels the CPU rasterizer draws:
+
+- along the major axis, every pixel whose centre lies between the endpoints,
+  both ends included;
+- across it, the one pixel whose centre lies in `[c - 1/2, c + 1/2)` of the
+  point `c` where the line crosses that column or row.
+
+A pixel on the diagonal the two triangles share is drawn once. Colour, depth
+and texture coordinates vary along the line as on the CPU, flat shading takes
+the colour of the segment's second vertex, and a segment of zero length draws
+the CPU's one-pixel square. Wider lines, and lines with a cube map bound, run
+on the CPU with the reason `draw rejected`.
 
 ### RasterIX fog
 

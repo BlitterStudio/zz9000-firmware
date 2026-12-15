@@ -4542,9 +4542,9 @@ static __attribute__((noinline, cold)) void backend_lift_small_projective(RixVer
  * the larger depth slope plus units steps of RasterIX's Z16 buffer.  Window
  * depth is an affine plane in screen space, so adding the bias to the three
  * vertices moves every fragment by it.  The offset applies to filled
- * polygons only: RasterIX draws no lines, polygon modes other than fill stay
- * on the CPU, and the squares of points primitives (point_triangles) keep
- * their depth.  GL clamps the biased depth per fragment, and so does
+ * polygons only: polygon modes other than fill stay on the CPU, and the
+ * triangles of point squares and lines (primitive_triangles) keep their
+ * depth.  GL clamps the biased depth per fragment, and so does
  * RasterIX: its perspective-correction stage saturates the interpolated
  * S1.30 depth to [0, 1] before the depth test, so the vertices keep the
  * unclamped plane.  Window depth lies in [0, 1], so a bias in (-1, 1) keeps
@@ -4559,7 +4559,7 @@ static void backend_polygon_offset(const MiniGLRixBackend *backend,
     float area;
     unsigned index;
 
-    if (backend->point_triangles ||
+    if (backend->primitive_triangles ||
         (state->enabled_flags & ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL) == 0U ||
         (state->polygon_offset_factor == 0.0f && state->polygon_offset_units == 0.0f))
         return;
@@ -4721,6 +4721,34 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
     return backend_record_draw(backend);
 }
 
+/* Tie rules of edge_rules, two bits per edge function of a descriptor (edge
+ * 0 is opposite the first vertex): keep RasterIX's rule, or cover (INCLUDE)
+ * or leave out (EXCLUDE) a sample whose edge function is exactly 0. */
+#define BACKEND_EDGE_KEEP 0U
+#define BACKEND_EDGE_INCLUDE 1U
+#define BACKEND_EDGE_EXCLUDE 2U
+#define BACKEND_EDGES(e0, e1, e2) ((uint8_t)((e0) | ((e1) << 2) | ((e2) << 4)))
+
+/* Rasterizer.v covers a sample when every edge function W is positive, or 0
+ * on an edge it calls inclusive (rix_coverage_test.c).  W is an exact
+ * integer, so W + 1 covers W == 0 on any edge and W - 1 leaves it out. */
+static void backend_apply_edge_rules(RixTriangle *triangle, uint8_t rules)
+{
+    unsigned int edge;
+
+    for (edge = 0U; edge < 3U; ++edge) {
+        unsigned int rule = (rules >> (2U * edge)) & 3U;
+        int32_t inc_x = (int32_t)triangle->words[RIX_WORD_W_X + edge];
+        int32_t inc_y = (int32_t)triangle->words[RIX_WORD_W_Y + edge];
+        int inclusive = inc_x > 0 || (inc_x == 0 && inc_y > 0);
+
+        if (rule == BACKEND_EDGE_INCLUDE && !inclusive)
+            triangle->words[RIX_WORD_W_INIT + edge] += 1U;
+        else if (rule == BACKEND_EDGE_EXCLUDE && inclusive)
+            triangle->words[RIX_WORD_W_INIT + edge] -= 1U;
+    }
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -4846,6 +4874,8 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         minigl_profile_count(MGLP_N_CULLED, 1U);
         return 1;
     }
+    if (backend->edge_rules != 0U)
+        backend_apply_edge_rules(triangle, backend->edge_rules);
     if (passes == 2U) {
         RixTriangle *texture1 = in_place ?
             &backend->texture1_triangles[backend->triangle_count] :
@@ -4931,10 +4961,10 @@ static int backend_add_point_triangles(MiniGLRixBackend *backend, int x_first,
     corner[1].x = corner[2].x = (float)x_last + 1.0f;
     corner[0].y = corner[1].y = (float)y_first;
     corner[2].y = corner[3].y = (float)y_last + 1.0f;
-    backend->point_triangles = 1U;
+    backend->primitive_triangles = 1U;
     ok = minigl_rix_backend_add_triangle(backend, &corner[0], &corner[1], &corner[2]) &&
          minigl_rix_backend_add_triangle(backend, &corner[0], &corner[2], &corner[3]);
-    backend->point_triangles = 0U;
+    backend->primitive_triangles = 0U;
     return ok;
 }
 
@@ -5040,6 +5070,67 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     minigl_profile_count(MGLP_N_TRIANGLES, written);
     minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
     return 1;
+}
+
+/* The line is a parallelogram one pixel across the minor axis, centred on
+ * the segment and ending on the endpoints, split along a diagonal: lo, hi
+ * are the corners below and above the segment in RasterIX's axes (y up,
+ * samples at pixel centres).  Both corners at an end carry that endpoint's
+ * attributes, so every plane varies along the major axis alone, linearly
+ * between the endpoints as line_screen interpolates.  line_screen covers:
+ *  - x-major: the columns whose centre lies between the endpoints, ends
+ *    included, and in each the row whose centre (y down) is in
+ *    [py - 1/2, py + 1/2): with y up, the low edge is left out and the high
+ *    edge covered;
+ *  - y-major: the rows between the endpoints, ends included, and in each the
+ *    column whose centre is in [px - 1/2, px + 1/2): the low edge covered,
+ *    the high one left out.
+ * The first triangle (a_lo, b_lo, b_hi) has edge 0 on the b end, edge 1 on
+ * the shared diagonal and edge 2 on the low side; the second (a_lo, b_hi,
+ * a_hi) has edge 0 on the high side, edge 1 on the a end and edge 2 on the
+ * diagonal.  Exactly one of them covers a sample on the diagonal: the edge
+ * functions there are exact negatives.  The diagonal ends on a_lo, which
+ * belongs to the low side and the a end, and on b_hi, which belongs to the
+ * high side and the b end, so the triangle whose side is left out takes the
+ * diagonal: there its side decides one corner and the b or a end the
+ * other, and in the other triangle the diagonal leaves both out. */
+int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b)
+{
+    MiniGLRixVertex a_lo, a_hi, b_lo, b_hi;
+    uint8_t first, second;
+    int x_major, ok;
+
+    if (backend == NULL || !backend->collecting || a == NULL || b == NULL)
+        return 0;
+    x_major = fabsf(b->x - a->x) >= fabsf(b->y - a->y);
+    a_lo = a_hi = *a;
+    b_lo = b_hi = *b;
+    if (x_major) {
+        /* Screen rows grow downwards: the corner below the segment in
+         * RasterIX's axes is the one half a row further down the screen. */
+        a_lo.y += 0.5f; b_lo.y += 0.5f;
+        a_hi.y -= 0.5f; b_hi.y -= 0.5f;
+        first = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_INCLUDE,
+                              BACKEND_EDGE_EXCLUDE);
+        second = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_INCLUDE,
+                               BACKEND_EDGE_EXCLUDE);
+    } else {
+        a_lo.x -= 0.5f; b_lo.x -= 0.5f;
+        a_hi.x += 0.5f; b_hi.x += 0.5f;
+        first = BACKEND_EDGES(BACKEND_EDGE_INCLUDE, BACKEND_EDGE_EXCLUDE,
+                              BACKEND_EDGE_INCLUDE);
+        second = BACKEND_EDGES(BACKEND_EDGE_EXCLUDE, BACKEND_EDGE_INCLUDE,
+                               BACKEND_EDGE_INCLUDE);
+    }
+    backend->primitive_triangles = 1U;
+    backend->edge_rules = first;
+    ok = minigl_rix_backend_add_triangle(backend, &a_lo, &b_lo, &b_hi);
+    backend->edge_rules = second;
+    ok = ok && minigl_rix_backend_add_triangle(backend, &a_lo, &b_hi, &a_hi);
+    backend->edge_rules = 0U;
+    backend->primitive_triangles = 0U;
+    return ok;
 }
 
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,
