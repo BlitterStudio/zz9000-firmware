@@ -314,6 +314,14 @@ int mw_service_is_bound(void)
     return g_is_bound || (g_ctrl != NULL && g_status != NULL);
 }
 
+/* work_progress counts up after each packet and while the CPU rasterizer
+ * draws, so the host can tell a long CPU frame from a card that stopped. */
+static void mw_note_progress(void)
+{
+    if (g_ctrl)
+        mw_wire_st32(&g_ctrl->work_progress, mw_wire_ld32(&g_ctrl->work_progress) + 1U);
+}
+
 void mw_service_init(void)
 {
     /* No transport window is bound: the service stays unavailable and every
@@ -337,6 +345,8 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->slot_capacity, MW_DEFAULT_SLOT_CAPACITY_Z3);
     mw_wire_st32(&g_ctrl->slot_count, MW_DEFAULT_SLOT_COUNT_Z3);
     mw_wire_st32(&g_ctrl->firmware_heartbeat, 0);
+    mw_wire_st32(&g_ctrl->work_progress, 0);
+    minigl_raster_set_progress_hook(mw_note_progress);
     mw_wire_st32(&g_ctrl->op_reply_bytes, 0);
     mw_wire_st32(&g_ctrl->op_reply_handle, 0);
     /* Same for a synchronous op left pending by a previous worker life:
@@ -803,6 +813,7 @@ int mw_service_poll(void)
 
             mw_wire_st32(&g_ctrl->consumer_seq, mw_wire_ld32(&g_ctrl->consumer_seq) + 1U);
             mw_wire_st32(&g_ctrl->completion_fence, mw_wire_ld32(&g_ctrl->consumer_seq));
+            mw_note_progress();
             work_done++;
         }
     }

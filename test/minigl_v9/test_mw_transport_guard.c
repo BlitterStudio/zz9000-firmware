@@ -215,6 +215,48 @@ static void test_ring_reject_survives_next_success_and_reopen(void)
     printf("PASS: sticky wire rejection and fresh handle on reopen\n");
 }
 
+/* A packet the CPU draws for a long time shows progress while it draws, not
+ * only once it is retired: one triangle covering a 256x256 target is 65536
+ * CPU pixels, at least four runs of the rasterizer's progress hook. */
+static void test_cpu_draw_counts_work_progress(void)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    static const float corners[3][2] = { { -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f } };
+    uint8_t *packet = g_window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *q = packet + 32;
+    uint32_t payload = 8U + 3U * 76U;
+    uint32_t handle, before;
+    unsigned i;
+
+    assert(mw_service_open(256, 256, 1, &handle) == MW_STATUS_OK);
+    memset(packet, 0, 24U + payload);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 24U + payload);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, corners[i][0]);
+        mw_put_bef(q + 4, corners[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+    }
+    before = mw_wire_ld32(&ctrl->work_progress);
+    set_host_u32(&ctrl->op_handle, handle);
+    set_host_u32(&ctrl->producer_seq, mw_wire_ld32(&ctrl->consumer_seq) + 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_OK);
+    assert(mw_wire_ld32(&ctrl->work_progress) - before >= 1U + 4U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_cpu_draw_counts_work_progress\n");
+}
+
 int main(void)
 {
     printf("Starting ZZ9000 MiniGL Wire-v9 Transport Guard Tests...\n");
@@ -225,6 +267,7 @@ int main(void)
     test_reject_log_is_throttled();
     test_packet_diagnostics_ring();
     test_ring_reject_survives_next_success_and_reopen();
+    test_cpu_draw_counts_work_progress();
     printf("All transport guard tests passed.\n");
     return 0;
 }

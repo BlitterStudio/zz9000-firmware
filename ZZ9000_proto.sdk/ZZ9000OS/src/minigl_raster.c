@@ -1080,6 +1080,30 @@ void minigl_raster_set_trace_hook(MiniGLRasterTraceHook hook)
     g_trace_hook = hook;
 }
 
+/* CPU pixels between two runs of the progress hook: at the CPU path's
+ * slowest, about 1 Mpix/s, some 60 runs a second. */
+#define RASTER_PROGRESS_PIXELS 16384U
+
+static MiniGLRasterProgressHook g_progress_hook;
+static uint32_t g_progress_pixels;
+
+void minigl_raster_set_progress_hook(MiniGLRasterProgressHook hook)
+{
+    g_progress_hook = hook;
+}
+
+/* Counts pixels the CPU is about to draw: a triangle's row, a line, a
+ * point. */
+static inline void raster_progress(uint32_t pixels)
+{
+    g_progress_pixels += pixels;
+    if (g_progress_pixels >= RASTER_PROGRESS_PIXELS) {
+        g_progress_pixels = 0U;
+        if (g_progress_hook != NULL)
+            g_progress_hook();
+    }
+}
+
 static void mark_dirty(int x0, int y0, int x1, int y1)
 {
     if (x0 < 0) x0 = 0;
@@ -3976,6 +4000,7 @@ static void triangle_fill_ext(const Vertex *a, const Vertex *b, const Vertex *c,
         float py = y + 0.5f;
         int left = x0, right = x1;
 
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(ptb, ptc, y, &left, &right);
         edge_span(ptc, pta, y, &left, &right);
         edge_span(pta, ptb, y, &left, &right);
@@ -4680,6 +4705,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         for (y = y0; y <= y1; ++y) {
             float py = y + 0.5f;
             int left = x0, right = x1;
+            raster_progress((uint32_t)(x1 - x0 + 1));
             edge_span(pb, pc, y, &left, &right);
             edge_span(pc, pa, y, &left, &right);
             edge_span(pa, pb, y, &left, &right);
@@ -4780,6 +4806,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         float wc;
         int left = x0;
         int right = x1;
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(pb, pc, y, &left, &right);
         edge_span(pc, pa, y, &left, &right);
         edge_span(pa, pb, y, &left, &right);
@@ -4880,6 +4907,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
             rix_line(a, b, width);
         return;
     }
+    raster_progress((uint32_t)(fabsf(dx) + fabsf(dy) + 1.0f) * (uint32_t)width);
     if (g_ext.active) {
         line_screen_ext(a, b, polygon_offset);
         return;
@@ -5100,6 +5128,7 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
+    raster_progress((uint32_t)size * (uint32_t)size);
     if (g_ext.active) {
         point_pixels_ext(vertex, color, x_first, x_last, y_first, y_last, polygon_offset);
         return;
