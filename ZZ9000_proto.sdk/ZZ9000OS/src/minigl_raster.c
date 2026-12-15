@@ -370,11 +370,15 @@ static int g_rix_surface_rgb565;
 static int g_rix_depth_z16;
 static MiniGLRasterRixDiagnostics g_rix_diagnostics;
 
-/* A CPU fallback drains and converts the whole shared target.  Finish that
- * hand-off once, then keep the frame on CPU; bouncing after every primitive
- * would cost a full target READ/format conversion per draw. */
-#define MINIGL_RIX_CPU_FALLBACKS_PER_FRAME 1U
-static uint32_t g_rix_cpu_fallbacks;
+/* A CPU draw while RasterIX owns the target drains it and converts the
+ * whole target to the CPU's format, and the next RasterIX draw converts it
+ * back.  That round trip moves the target through memory twice, about
+ * 30 Mpix/s, while the CPU draws at 1 to 10 Mpix/s, so after a CPU draw the
+ * frame goes back to RasterIX.  A frame that keeps alternating stays on the
+ * CPU after this many round trips, which bounds what the conversions can
+ * cost it. */
+#define MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME 8U
+static uint32_t g_rix_cpu_round_trips;
 static uint32_t g_rix_cpu_reason;
 static int g_rix_cpu_frame;
 
@@ -655,6 +659,14 @@ static int rix_target_is_rgb565(void)
     return g_rix_surface_rgb565 && g_rix_surface == g_buffers.color;
 }
 
+/* Called for a CPU draw before it makes the target CPU-visible. */
+static void rix_cpu_round_trip_note(void)
+{
+    if (rix_target_is_rgb565() &&
+        ++g_rix_cpu_round_trips >= MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME)
+        g_rix_cpu_frame = 1;
+}
+
 static int rix_prepare_depth(void)
 {
     size_t index;
@@ -884,7 +896,7 @@ int minigl_raster_present_is_rgb565(void)
 
 void minigl_raster_frame_boundary(void)
 {
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
 }
@@ -1254,7 +1266,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     buffers = g_buffers;
     buffers.width = (uint16_t)width;
@@ -1278,7 +1290,7 @@ void minigl_raster_reset(void)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     minigl_raster_init();
 }
@@ -6046,7 +6058,7 @@ void minigl_raster_init(void)
     g_rix.stencil_target_address = g_buffers.stencil_address;
     memset(&g_rix_diagnostics, 0, sizeof(g_rix_diagnostics));
     g_rix_depth_z16 = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     for (index = 0U; index < 4U; ++index) {
         identity(g_matrix[index]);
@@ -7002,8 +7014,7 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, NULL, first, count);
     }
@@ -7054,8 +7065,7 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, indices, 0U, count);
     }
@@ -7069,7 +7079,7 @@ void minigl_raster_present(const ZZ9KMiniGLPacketPresent *present)
     g_frame_draws_hardware = 0U;
     g_frame_draws_software = 0U;
     g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
     if (!present || !ready() ||
@@ -8243,8 +8253,7 @@ static void cpu_draw_note(uint32_t reason, uint32_t triangles)
         minigl_rix_backend_log_fallback(reason);
     }
     g_rix_cpu_reason = reason;
-    if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-        g_rix_cpu_frame = 1;
+    rix_cpu_round_trip_note();
 }
 
 static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
