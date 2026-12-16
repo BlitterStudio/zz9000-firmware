@@ -236,7 +236,8 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t type;
     uint8_t inherits_state;   /* same state as the previous op: emit none */
     uint8_t batched;          /* two-pass: every pass-0 triangle, then every pass 1 */
-    uint8_t secondary;        /* two-pass: pass 1 adds the secondary colour, no texture */
+    uint8_t secondary;        /* two-pass: pass 1 is the secondary colour, no texture */
+    uint8_t secondary_first;  /* secondary: pass 1 runs first, pass 0 adds (backend_emit_state) */
     uint8_t scissor_empty;
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */

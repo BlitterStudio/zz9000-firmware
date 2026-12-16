@@ -1059,12 +1059,21 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     return 1;
 }
 
-/* With depth writes, pass B's EQUAL covers pass A's fragments only for these
- * functions. LESS, GREATER, NOTEQUAL and NEVER do not, so they stay on the
- * CPU (see backend_gl13_fallback). */
-static int backend_secondary_depth_cpu(const ZZ9KMiniGLPacketSetState *state)
+/* A secondary-colour draw normally adds its secondary colour in a second
+ * pass with EQUAL. With depth writes, that meets exactly the fragments the
+ * first pass wrote only for LEQUAL, GEQUAL, EQUAL and ALWAYS: a fragment that
+ * passes leaves the stored depth equal to its own, and one that fails leaves
+ * it different. LESS, GREATER and NOTEQUAL can fail a fragment whose depth
+ * already equals the stored one, which EQUAL would then pass, and NEVER
+ * writes nothing. Those draw the secondary colour first instead, without
+ * depth writes, and add the draw over it. That order also covers the other
+ * functions, but it rounds the secondary colour to RGB565 first, which in
+ * the xsim replay of secondary_light left the frame further from the CPU's
+ * (a downward bias and some two-step errors), so it is kept to these. */
+static int backend_secondary_first(const ZZ9KMiniGLPacketSetState *state)
 {
-    if ((state->enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) == 0U ||
+    if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) == 0U ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) == 0U ||
         (state->enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) == 0U)
         return 0;
     return state->depth_func != ZZ9K_MGL_WIRE_LEQUAL &&
@@ -1156,20 +1165,16 @@ static uint32_t backend_gl13_fallback(const MiniGLRixBackend *backend)
     int cube = (flags & ZZ9K_MGL_GL13_CUBE) != 0U;
     unsigned face;
 
-    /* Pass B must cover exactly the fragments pass A wrote. A blend, an
-     * alpha test or a stencil test would have to see the colour sum, and the
-     * lightmap path already uses the second pass. With depth writes, EQUAL
-     * does that only for LEQUAL, GEQUAL, EQUAL and ALWAYS: a fragment that
-     * passes leaves the stored depth equal to its own, and one that fails
-     * leaves it different. LESS, GREATER and NOTEQUAL can fail a fragment
-     * whose depth already equals the stored one, and NEVER writes nothing, so
-     * those stay on the CPU. Fog and the other GL 1.3 bits are refused by
-     * their own checks; polygon offset biases both passes alike. */
+    /* The two passes of a secondary-colour draw must meet the same fragments
+     * and leave their sum. A blend, an alpha test or a stencil test would
+     * have to see the colour sum or decide coverage in one pass only, and
+     * the lightmap path already uses the second pass. Every depth function
+     * runs (backend_secondary_first). Fog and the other GL 1.3 bits are
+     * refused by their own checks; polygon offset biases both passes alike. */
     if ((state->gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U &&
-        ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
-                                  ZZ9K_MGL_STATE_STENCIL_TEST |
-                                  ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U ||
-         backend_secondary_depth_cpu(state)))
+        (state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST |
+                                 ZZ9K_MGL_STATE_STENCIL_TEST |
+                                 ZZ9K_MGL_STATE_TEXTURE_2D_1)) != 0U)
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     if (!backend_gl13_flags_ok(state))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
@@ -2507,15 +2512,32 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
      * rest is written before it is used. */
     pages[0] = 0U;
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
-    if (pass != 0U && op->secondary) {
+    if (op->secondary_first) {
+        /* Pass 1 runs before pass 0 on each triangle (backend_emit_ops): the
+         * secondary colour as the vertex colour, with no texture, no blend
+         * and no depth write. Pass 0, the draw itself, adds to it with
+         * ONE, ONE. Both test the draw's own function against the same stored
+         * depth, since only pass 0 writes it, so they meet the same
+         * fragments: this is the order for a function that EQUAL cannot
+         * follow (backend_secondary_first). */
+        if (pass != 0U) {
+            state.enabled_flags &= ~(ZZ9K_MGL_STATE_DEPTH_WRITE |
+                                     ZZ9K_MGL_STATE_TEXTURE_2D_0);
+            state.gl13_flags = 0U;
+            state.tex_env_mode[0] = GL_REPLACE;
+        } else {
+            state.enabled_flags |= ZZ9K_MGL_STATE_BLEND;
+            state.blend_src = state.blend_dst = ZZ9K_MGL_WIRE_ONE;
+            state.blend_src_alpha = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE;
+        }
+    } else if (pass != 0U && op->secondary) {
         /* The secondary colour added to the first pass: the same triangles
          * with it as the vertex colour, no texture, ONE, ONE (the blender
          * saturates), the colour mask of the draw and no depth write. A draw
-         * that writes depth has already been limited to LEQUAL, GEQUAL, EQUAL
-         * or ALWAYS, so EQUAL meets exactly the fragments the first pass
-         * wrote. One that writes no depth repeats its own function, which the
-         * first pass left unchanged, and a draw without a depth test stays
-         * without. */
+         * that writes depth with LEQUAL, GEQUAL, EQUAL or ALWAYS gets EQUAL,
+         * which meets exactly the fragments the first pass wrote. One that
+         * writes no depth repeats its own function, which the first pass left
+         * unchanged, and a draw without a depth test stays without. */
         if ((state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U &&
             (state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) != 0U)
             state.depth_func = ZZ9K_MGL_WIRE_EQUAL;
@@ -3820,23 +3842,24 @@ static int backend_emit_ops(MiniGLRixBackend *backend, RixCmdWriter *writer,
             size_t triangle_index;
             int omit_texenv = backend_two_pass_texenv_same(backend, op);
             int first = 1;
+            unsigned int lead = op->secondary_first ? 1U : 0U;
 
             for (triangle_index = 0U; triangle_index < op->triangle_count;
                  ++triangle_index) {
                 RixTriangle scratch[2];
-                const RixTriangle *pass0 =
-                    backend_band_triangle(backend, op, triangle_index, 0U, band, &scratch[0]);
-                const RixTriangle *pass1;
+                const RixTriangle *pass[2];
 
-                if (pass0 == NULL)
+                pass[0] = backend_band_triangle(backend, op, triangle_index, 0U, band,
+                                                &scratch[0]);
+                if (pass[0] == NULL)
                     continue;
-                pass1 = backend_band_triangle(backend, op, triangle_index, 1U, band,
-                                              &scratch[1]);
-                if (pass1 == NULL ||
-                    !backend_emit_state(backend, writer, op, 0U, first || !omit_texenv) ||
-                    !backend_emit_triangle(writer, pass0) ||
-                    !backend_emit_state(backend, writer, op, 1U, !omit_texenv) ||
-                    !backend_emit_triangle(writer, pass1))
+                pass[1] = backend_band_triangle(backend, op, triangle_index, 1U, band,
+                                                &scratch[1]);
+                if (pass[1] == NULL ||
+                    !backend_emit_state(backend, writer, op, lead, first || !omit_texenv) ||
+                    !backend_emit_triangle(writer, pass[lead]) ||
+                    !backend_emit_state(backend, writer, op, lead ^ 1U, !omit_texenv) ||
+                    !backend_emit_triangle(writer, pass[lead ^ 1U]))
                     return 0;
                 first = 0;
             }
@@ -4185,8 +4208,10 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     /* The second pass is the unit 1 lightmap or the secondary colour; a draw
      * with both stays on the CPU (backend_gl13_fallback). A secondary draw
      * always alternates the passes: two coplanar triangles of one draw can
-     * both pass pass A, and a batched EQUAL pass B would then add the
-     * secondary colour to both. The lightmap path keeps its batching. */
+     * both pass pass 0, and a batched EQUAL pass 1 would then add the
+     * secondary colour to both; a pass 1 that runs first writes no depth,
+     * and batched it would test every triangle against the depth from before
+     * the draw. The lightmap path keeps its batching. */
     int secondary = (backend->state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     int lightmap = (backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U;
     int two_pass = lightmap || secondary;
@@ -4258,6 +4283,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     op->first_triangle = backend->triangle_count;
     op->two_pass = (uint8_t)two_pass;
     op->secondary = (uint8_t)secondary;
+    op->secondary_first = (uint8_t)backend_secondary_first(&backend->state);
     op->batched = (uint8_t)batched;
     op->inherits_state = (uint8_t)inherits;
     op->cube = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?

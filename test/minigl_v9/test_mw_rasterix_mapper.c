@@ -662,7 +662,8 @@ static void test_state_mapper_fallback_rules(void)
             uint32_t reason;
         } cases[] = {
             { ZZ9K_MGL_GL13_SECONDARY, 0U, 0U, ZZ9K_MGL_FALLBACK_NONE },
-            /* Writes on: EQUAL covers pass A only for these four. */
+            /* Every depth function, with writes on or off: both passes test
+             * the same stored depth. */
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
               0x0203U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
@@ -672,14 +673,13 @@ static void test_state_mapper_fallback_rules(void)
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
               0x0207U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0201U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0201U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0204U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0204U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0205U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0205U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0200U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            /* Writes off: pass B repeats the function, so LESS stays. */
+              0x0200U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST, 0x0201U,
               ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_CULL_FACE,
@@ -4464,10 +4464,13 @@ static void test_rasterix_lod_alpha_loss_in_selected_level(void)
 
 /* ---- GL_SEPARATE_SPECULAR_COLOR on RasterIX ----
  *
- * A lit draw with the separate specular colour is drawn in two passes: the
- * draw with its primary colour and texture environment, then the same
- * triangles with the secondary colour as the vertex colour, no texture,
- * ONE, ONE blending and the depth rule of the draw.  The tests read every
+ * A lit draw with the separate specular colour is drawn in two passes per
+ * triangle: pass A, the draw with its primary colour and texture environment,
+ * and pass B, the same triangle with the secondary colour as the vertex
+ * colour, no texture and no depth write.  Usually A runs first and B adds
+ * with ONE, ONE and the depth rule of the draw.  A draw that writes depth
+ * with LESS, GREATER, NOTEQUAL or NEVER runs B first, unblended, and A adds
+ * with ONE, ONE, both with the draw's depth function.  The tests read every
  * command the draw sent: register states and the colour planes of each
  * triangle descriptor. */
 
@@ -4705,7 +4708,8 @@ static struct sec_result sec_run(mw_ctx *c, const struct sec_vertex *v, unsigned
     return sec_capture_end(c);
 }
 
-static int sec_is_pass_b(const struct sec_tri *t)
+/* The second pass of a pair: blended with ONE, ONE. */
+static int sec_adds(const struct sec_tri *t)
 {
     return (t->feature & RIX_FEATURE_BLEND) != 0U &&
            ((t->fragment >> 19) & 15U) == RIX_BLEND_ONE &&
@@ -4720,6 +4724,24 @@ static unsigned sec_depth_func(const struct sec_tri *t)
 static unsigned sec_depth_mask(const struct sec_tri *t)
 {
     return (t->fragment >> 14) & 1U;
+}
+
+static int sec_writes_depth(const struct sec_tri *t)
+{
+    return (t->feature & RIX_FEATURE_DEPTH) != 0U && sec_depth_mask(t) != 0U;
+}
+
+/* Pass B never writes depth. Added second it is the adding triangle; run
+ * first it is the unblended triangle before an adding one that writes depth
+ * (pass A of a draw that writes depth). */
+static int sec_is_pass_b(const struct sec_tri *t)
+{
+    unsigned index = (unsigned)(t - s_sec_tri);
+
+    if (sec_adds(t))
+        return !sec_writes_depth(t);
+    return index + 1U < s_sec_tri_count && sec_adds(&s_sec_tri[index + 1U]) &&
+           sec_writes_depth(&s_sec_tri[index + 1U]);
 }
 
 static unsigned sec_color_mask(const struct sec_tri *t)
@@ -4758,20 +4780,24 @@ static uint32_t sec_white_texture_word(void)
     return 3U | (3U << 4) | WRAP_CLAMP_S | WRAP_CLAMP_T | ((uint32_t)RIX_TEXTURE_RGB565 << 12);
 }
 
-/* Every pass B triangle after `a`: no texture, ONE, ONE, no depth write, the
- * colour mask of pass A and the depth rule of the draw. */
+/* A pass B triangle `b` of the draw whose pass A is `a`: no texture, no
+ * depth write and the colour mask of pass A. Added second, with ONE, ONE, it
+ * tests EQUAL after an A that writes depth and A's function otherwise; run
+ * first, unblended, it tests A's function and A adds with ONE, ONE. */
 static void sec_expect_pass_b(const struct sec_tri *a, const struct sec_tri *b, const char *what)
 {
     int a_depth = (a->feature & RIX_FEATURE_DEPTH) != 0U;
-    int a_writes = a_depth && sec_depth_mask(a);
+    int b_second = sec_adds(b);
+    unsigned func = b_second && sec_writes_depth(a) ? (unsigned)RIX_FUNC_EQUAL :
+                                                      sec_depth_func(a);
 
-    if ((b->feature & (RIX_FEATURE_ALPHA | RIX_FEATURE_STENCIL)) != 0U ||
+    if ((b_second ? (a->feature & RIX_FEATURE_BLEND) != 0U : !sec_adds(a)) ||
+        (b->feature & (RIX_FEATURE_ALPHA | RIX_FEATURE_STENCIL)) != 0U ||
         (b->feature & RIX_FEATURE_TMU0) == 0U ||
         b->texture != sec_white_texture_word() ||
         sec_depth_mask(b) != 0U || sec_color_mask(b) != sec_color_mask(a) ||
         ((b->feature & RIX_FEATURE_DEPTH) != 0U) != a_depth ||
-        (a_depth && sec_depth_func(b) != (a_writes ? (unsigned)RIX_FUNC_EQUAL :
-                                                     sec_depth_func(a)))) {
+        (a_depth && sec_depth_func(b) != func)) {
         fprintf(stderr, "FAIL %s: pass B feature=%03x fragment=%08x texture=%08x\n", what,
                 (unsigned)b->feature, (unsigned)b->fragment, (unsigned)b->texture);
         assert(0);
@@ -4812,34 +4838,38 @@ static void sec_depth_setup(mw_ctx *c, int depth_test, uint32_t func, int mask)
     wrap_state(c, MW_DEPTH_MASK, (uint32_t)mask);
 }
 
-/* Pass order and pass B state. A secondary draw always alternates A and B.
- * With depth writes, only LEQUAL, GEQUAL, EQUAL and ALWAYS run on RasterIX,
- * and pass B is EQUAL; LESS, GREATER, NOTEQUAL and NEVER stay on the CPU.
- * Without writes pass B repeats the draw's function, and without a depth
- * test neither pass has one. */
+/* Pass order and pass state for every depth function, with and without
+ * depth writes. A secondary draw always alternates A and B. With depth
+ * writes, LEQUAL, GEQUAL, EQUAL and ALWAYS run A, then B with EQUAL. LESS,
+ * GREATER, NOTEQUAL and NEVER, for which EQUAL would also pass a fragment
+ * that failed A on a tie, run B first with the draw's function and no depth
+ * write, then A adding with ONE, ONE and writing depth. Without writes B
+ * repeats the draw's function after A, and without a depth test neither pass
+ * has one. */
 static void test_rasterix_secondary_two_passes(void)
 {
     static const struct {
         const char *name;
         int depth_test;
         uint32_t func;
+        unsigned rix_func;
         int mask;
-        int cpu;
+        int b_first;
     } cases[] = {
-        { "lequal with writes", 1, 0x0203U, 1, 0 },
-        { "gequal with writes", 1, 0x0206U, 1, 0 },
-        { "equal with writes", 1, 0x0202U, 1, 0 },
-        { "always with writes", 1, 0x0207U, 1, 0 },
-        { "less without writes", 1, 0x0201U, 0, 0 },
-        { "greater without writes", 1, 0x0204U, 0, 0 },
-        { "notequal without writes", 1, 0x0205U, 0, 0 },
-        { "never without writes", 1, 0x0200U, 0, 0 },
-        { "always without writes", 1, 0x0207U, 0, 0 },
-        { "no depth test", 0, 0x0201U, 1, 0 },
-        { "less with writes", 1, 0x0201U, 1, 1 },
-        { "greater with writes", 1, 0x0204U, 1, 1 },
-        { "notequal with writes", 1, 0x0205U, 1, 1 },
-        { "never with writes", 1, 0x0200U, 1, 1 },
+        { "lequal with writes", 1, 0x0203U, RIX_FUNC_LEQUAL, 1, 0 },
+        { "gequal with writes", 1, 0x0206U, RIX_FUNC_GEQUAL, 1, 0 },
+        { "equal with writes", 1, 0x0202U, RIX_FUNC_EQUAL, 1, 0 },
+        { "always with writes", 1, 0x0207U, RIX_FUNC_ALWAYS, 1, 0 },
+        { "less with writes", 1, 0x0201U, RIX_FUNC_LESS, 1, 1 },
+        { "greater with writes", 1, 0x0204U, RIX_FUNC_GREATER, 1, 1 },
+        { "notequal with writes", 1, 0x0205U, RIX_FUNC_NOTEQUAL, 1, 1 },
+        { "never with writes", 1, 0x0200U, RIX_FUNC_NEVER, 1, 1 },
+        { "less without writes", 1, 0x0201U, RIX_FUNC_LESS, 0, 0 },
+        { "greater without writes", 1, 0x0204U, RIX_FUNC_GREATER, 0, 0 },
+        { "notequal without writes", 1, 0x0205U, RIX_FUNC_NOTEQUAL, 0, 0 },
+        { "never without writes", 1, 0x0200U, RIX_FUNC_NEVER, 0, 0 },
+        { "always without writes", 1, 0x0207U, RIX_FUNC_ALWAYS, 0, 0 },
+        { "no depth test", 0, 0x0201U, RIX_FUNC_LESS, 1, 0 },
     };
     unsigned index;
 
@@ -4852,20 +4882,16 @@ static void test_rasterix_secondary_two_passes(void)
         sec_lighting(c, 1, 0);
         sec_depth_setup(c, cases[index].depth_test, cases[index].func, cases[index].mask);
         r = sec_run(c, s_sec_quad, 6U);
-        if (cases[index].cpu) {
-            if (r.hardware != 0U || r.software != 1U ||
-                r.reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE || s_sec_tri_count != 0U) {
-                fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u triangles=%u\n",
-                        cases[index].name, r.hardware, r.software, (unsigned)r.reason,
-                        s_sec_tri_count);
-                assert(0);
-            }
-            wrap_close(c);
-            continue;
-        }
         sec_expect_hardware(&r, 1U, cases[index].name);
-        sec_expect_order(cases[index].name, "ABAB");
-        a = &s_sec_tri[0];
+        sec_expect_order(cases[index].name, cases[index].b_first ? "BABA" : "ABAB");
+        a = &s_sec_tri[cases[index].b_first ? 1U : 0U];
+        if (cases[index].depth_test &&
+            (sec_depth_func(a) != cases[index].rix_func ||
+             sec_depth_mask(a) != (unsigned)cases[index].mask)) {
+            fprintf(stderr, "FAIL %s: pass A fragment=%08x\n", cases[index].name,
+                    (unsigned)a->fragment);
+            assert(0);
+        }
         for (i = 0U; i < s_sec_tri_count; ++i) {
             const struct sec_tri *t = &s_sec_tri[i];
 
@@ -4875,12 +4901,10 @@ static void test_rasterix_secondary_two_passes(void)
                 assert(t->color[3] == 0.0f);
             } else {
                 assert(t->feature == a->feature && t->fragment == a->fragment);
-                assert((t->feature & RIX_FEATURE_BLEND) == 0U);
+                assert(cases[index].b_first ? sec_adds(t) : (t->feature & RIX_FEATURE_BLEND) == 0U);
                 sec_expect_color(t, 128, 64, 32, cases[index].name);
             }
         }
-        if (cases[index].depth_test && cases[index].mask)
-            assert(sec_depth_func(&s_sec_tri[1]) == RIX_FUNC_EQUAL);
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_two_passes\n");

@@ -2044,6 +2044,14 @@ static void submit_glquake_like(mw_ctx *c)
  * without flat shading (RasterIX draws a draw without the secondary colour
  * smooth whatever the shade model).  It shows the difference between the CPU
  * and RasterIX frames that the second pass does not cause.
+ *
+ * SCENE secondary_less: secondary_light with LESS, which RasterIX draws the
+ * other way round: per triangle the secondary colour first, with no depth
+ * write, then the quad added with ONE, ONE, both with LESS against the same
+ * stored depth.  The flat quad is then drawn once more where it is,
+ * untextured: every fragment ties with the stored depth and fails LESS, so
+ * the frame must not change.  An EQUAL second pass would have added its
+ * secondary colour there.
  */
 #define SECONDARY_TEXTURE 1U
 #define SECONDARY_DRAWS 3U
@@ -2128,7 +2136,7 @@ static void put_lit_quad(uint8_t **cursor, float x0, float y0, float x1, float y
     *cursor = q;
 }
 
-static void submit_secondary_light(mw_ctx *c, int separate)
+static void submit_secondary_light(mw_ctx *c, int separate, int less)
 {
     static uint8_t upload[32 * 1024];
     static uint8_t draw[8192];
@@ -2150,7 +2158,7 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     packet_finish(upload, q);
     assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
 
-    q = packet_init(draw, 17);
+    q = packet_init(draw, less ? 20U : 17U);
     mw_put_be32(q, MW_CLEAR);
     mw_put_be32(q + 4, 24U);
     mw_put_be32(q + 8, 3U);
@@ -2161,7 +2169,7 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     mw_put_bef(q + 28, 1.0f);
     q += 32;
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
-    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_FUNC, less ? 0x0201U : 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
     put_secondary_lighting(&q, separate);
     /* Smooth, far. */
@@ -2175,6 +2183,12 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     put_state_u32(&q, MW_SHADE_MODEL, 0x1d01U);
     put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 1U, 0x2100U);
     put_lit_quad(&q, 0.35f, -0.7f, 0.9f, 0.5f, 0.0f);
+    if (less) {
+        /* The flat quad again, untextured: every fragment ties and fails. */
+        put_state_u32(&q, MW_SHADE_MODEL, 0x1d00U);
+        put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 0U, 0x2100U);
+        put_lit_quad(&q, -0.5f, -0.3f, 0.3f, 0.8f, -0.2f);
+    }
     packet_finish(draw, q);
     assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
     (void)minigl_raster_finish();
@@ -2730,8 +2744,9 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "combine_ext") == 0) submit_combine_ext(c);
     else if (strcmp(name, "texel_la") == 0) submit_texel_la(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
-    else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
-    else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
+    else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1, 0);
+    else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0, 0);
+    else if (strcmp(name, "secondary_less") == 0) submit_secondary_light(c, 1, 1);
     else if (strcmp(name, "trilinear") == 0) submit_trilinear(c, 0);
     else if (strcmp(name, "trilinear_base") == 0) submit_trilinear(c, 1);
     else if (strcmp(name, "cube_faces") == 0) submit_cube_faces(c);
@@ -2888,9 +2903,11 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_software() == 0U);
         assert(count_wrap_texture_words(&model) == quads);
     }
-    if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0) {
+    if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
+        strcmp(name, "secondary_less") == 0) {
         /* Every quad is a RasterIX draw, none a CPU draw. */
-        assert(minigl_raster_draws_hardware() == SECONDARY_DRAWS);
+        assert(minigl_raster_draws_hardware() ==
+               SECONDARY_DRAWS + (strcmp(name, "secondary_less") == 0 ? 1U : 0U));
         assert(minigl_raster_draws_software() == 0U);
     }
     if (scene_reports_lod(name)) {
@@ -3062,7 +3079,8 @@ int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
-        "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
+        "secondary_light_single", "secondary_less", "wrap_mirror", "wrap_border",
+        "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
         "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border"
     };

@@ -251,7 +251,7 @@ full matrix, the stream-level MMIO frame) byte for byte.
 Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
-`secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
+`secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
 `cube_faces`, `flat_shading`, `replace_rgb_alpha` and `replace_rgb_border`
 directories (only the named ones
@@ -305,8 +305,9 @@ side, and a smooth quad under a `MODULATE` texture. Every corner has its own
 normal, so the primary and the secondary colour both vary. The texel is one
 value that RGB565 stores exactly. RasterIX draws each quad in two passes,
 alternating per triangle, the quad and then its secondary colour with
-`ONE, ONE` and `GL_EQUAL`. `LESS` with depth writes stays on the CPU, so this
-scene uses `LEQUAL`. The CPU adds the colour once and rounds once. The capture
+`ONE, ONE` and `GL_EQUAL`. `LESS` with depth writes runs the passes the
+other way round, which `secondary_less` covers. The CPU adds the colour once
+and rounds once. The capture
 asserts three RasterIX draws and no CPU draw. The first pass reaches RGB565
 before the second adds to it, so the frames are not bit-exact.
 On the 2026-12-04 replay (`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
@@ -324,6 +325,27 @@ step, 3,041 pixels (1.0%) off by one in R5, 7,348 (2.4%) in G6 and 3,457
 (1.1%) in B5, with means of 0.010, 0.024 and 0.011 steps. The mean limit of
 `compare_frames.py` is 0.02, so its pass flag is false for G6 here and for
 all three channels of `secondary_light`; the maximum stays at one step.
+The 2026-12-16 replay of `secondary_light` gave the same counts.
+
+`secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
+flat quad drawn a second time where it already is, untextured. Every
+fragment of that draw ties with the stored depth and fails `LESS`, so it must
+leave the frame unchanged. A second pass with `GL_EQUAL` would pass those
+fragments and add the secondary colour, which is why such draws stayed on the
+CPU before. RasterIX now draws each triangle's secondary colour first,
+unblended and without depth writes, and then the quad added with
+`ONE, ONE`, both with `LESS` against the same stored depth. The capture
+asserts four RasterIX draws and no CPU draw. On the 2026-12-16 replay
+(`LATENCY=2`) no pixel's coverage differed from the CPU frame, so the tied
+draw changed nothing. 62,893 pixels (20.5%) differed by one step in R5,
+99,509 (32.4%) in G6 and 63,152 (20.6%) in B5, and 35 pixels (0.011%) by two
+steps (2 in R5, 25 in G6, 8 in B5), with means of 0.205, 0.324 and 0.206
+steps. Almost all of the errors are below the CPU value (in G6, 98,408
+pixels one step below and 1,101 above): this order rounds the secondary
+colour to RGB565 before the primary colour is added. The flat quad, which
+matches exactly in `secondary_light`, is one step low in part of its
+pixels here. That is why the firmware uses this order only for `LESS`,
+`GREATER`, `NOTEQUAL` and `NEVER` with depth writes.
 
 `glquake_like` is one frame: an accelerated two-pass lightmapped world, then
 an opaque alias model with polygon offset, alpha-blended particles with
