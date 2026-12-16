@@ -80,6 +80,43 @@ void block_store_jobs_forget(void)
 	inflight_slot = -1;
 }
 
+__attribute__((weak)) void scheduler_core1_run_unlocked(uint32_t owner,
+							 void (*fn)(void *),
+							 void *arg)
+{
+	(void)owner;
+	fn(arg);
+}
+
+static void run_channel(void *arg)
+{
+	zzapp_services_block_execute(*(const uint32_t *)arg);
+}
+
+static void run_create_step(void *arg)
+{
+	(void)arg;
+	(void)block_store_create_step();
+}
+
+struct admin_call {
+	uint32_t op;
+	const struct block_store_admin_job *job;
+	uint8_t *result;
+	uint16_t len;
+	uint16_t status;
+};
+
+static void run_admin(void *arg)
+{
+	struct admin_call *call = arg;
+
+	call->status = block_store_admin(call->op, call->job->payload,
+		(uint16_t)(call->job->len < BLOCK_JOB_ADMIN_BYTES ?
+			   call->job->len : BLOCK_JOB_ADMIN_BYTES),
+		call->result, &call->len);
+}
+
 uint16_t block_store_job_run(const void *params, uint8_t *result,
 			     uint32_t *result_len)
 {
@@ -90,13 +127,16 @@ uint16_t block_store_job_run(const void *params, uint8_t *result,
 	*result_len = 0u;
 	switch (job.kind) {
 	case BLOCK_JOB_CHANNEL:
-		zzapp_services_block_execute(job.channel);
+		scheduler_core1_run_unlocked(
+			zzapp_services_block_owner(job.channel), run_channel,
+			&job.channel);
 		break;
 	case BLOCK_JOB_RELEASE:
 		zzapp_services_block_release(job.channel);
 		break;
 	case BLOCK_JOB_CREATE_STEP:
-		(void)block_store_create_step();
+		scheduler_core1_run_unlocked(BLOCK_JOB_NO_OWNER,
+					     run_create_step, NULL);
 		break;
 	default:
 		return SDK_STATUS_BAD_REQUEST;
@@ -107,14 +147,9 @@ uint16_t block_store_job_run(const void *params, uint8_t *result,
 uint16_t block_store_job_admin_run(uint32_t op, const void *params,
 				   uint8_t *result, uint32_t *result_len)
 {
-	const struct block_store_admin_job *job = params;
-	uint16_t len = 0u;
-	uint16_t status;
+	struct admin_call call = { op, params, result, 0u, 0u };
 
-	status = block_store_admin(op, job->payload,
-				   (uint16_t)(job->len < BLOCK_JOB_ADMIN_BYTES ?
-					      job->len : BLOCK_JOB_ADMIN_BYTES),
-				   result, &len);
-	*result_len = len;
-	return status;
+	scheduler_core1_run_unlocked(BLOCK_JOB_NO_OWNER, run_admin, &call);
+	*result_len = call.len;
+	return call.status;
 }

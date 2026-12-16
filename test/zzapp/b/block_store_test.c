@@ -243,33 +243,42 @@ static void test_sync_io(void)
 	end_all(1U);
 }
 
-/* Each step of this clock is a millisecond. */
-static uint64_t charge_clock;
+/* The firmware's scheduler drops the kernel lock around the work and
+ * charges it to `owner`; here the work runs as it is and the owners of the
+ * last jobs are kept. */
+static uint32_t work_owners[4];
+static unsigned work_count;
 
-static uint64_t charge_time(void)
+void scheduler_core1_run_unlocked(uint32_t owner, void (*fn)(void *),
+				  void *arg)
 {
-	charge_clock += 1000U;
-	return charge_clock;
+	work_owners[work_count % 4u] = owner;
+	work_count++;
+	fn(arg);
 }
 
-/* The job's time on the card is the run time of the app that asked
- * (issue #464), not of the app that happens to share the channel pool. */
-static void test_job_time_charged_to_app(void)
+/* The job's work is for the app that asked (issues #464, #469), not for an
+ * app that shares the channel pool; a create step is nobody's. */
+static void test_job_work_owner(void)
 {
 	int id;
 
 	reset(2U);
-	zzapp_services_test_set_time(charge_time);
 	svc_select(1U);
 	id = zzapp_svc_block_open("disk.img", AAR_BLOCK_READ, NULL);
 	CHECK(id >= 0);
-	service_test_charged_pid = 0xffffffffU;
-	service_test_charged_us = 0U;
+	work_count = 0u;
 	CHECK(zzapp_svc_block_read(id, 0u, 8u, back) == AAR_OK);
-	CHECK(service_test_charged_pid == PID_OF(1U));
-	CHECK(service_test_charged_us >= 1000U);
+	CHECK(work_count == 1u && work_owners[0] == PID_OF(1U));
+	CHECK(back[0] == 0x11u);
 	CHECK(zzapp_svc_block_close(id) == AAR_OK);
-	zzapp_services_test_set_time(NULL);
+	CHECK(zzapp_services_block_owner(0u) == ZZAPP_PID_NONE);
+	CHECK(zzapp_services_block_owner(ZZAPP_BSTORE_CHANNELS) == ZZAPP_PID_NONE);
+	CHECK(block_store_create_begin("NEW.IMG", 4u) == AAR_OK);
+	work_count = 0u;
+	drain();
+	CHECK(work_count != 0u && work_owners[0] == BLOCK_JOB_NO_OWNER);
+	CHECK(!block_store_create_running());
 	end_all(2U);
 }
 
@@ -629,7 +638,7 @@ int main(void)
 	svc_env_init(8U, 0U, NULL);
 	test_group_declared();
 	test_sync_io();
-	test_job_time_charged_to_app();
+	test_job_work_owner();
 	test_validation();
 	test_exclusive_across_apps();
 	test_readonly();

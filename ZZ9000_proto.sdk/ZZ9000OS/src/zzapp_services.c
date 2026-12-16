@@ -764,25 +764,6 @@ __attribute__((weak)) int zzapp_kernel_wait_status(
 	return 0;
 }
 
-#ifdef ZZAPP_SERVICES_STANDALONE_TEST
-static uint32_t service_test_charged_pid = 0xffffffffU;
-static uint64_t service_test_charged_us;
-#endif
-
-__attribute__((weak)) void zzapp_kernel_charge_work(zzapp_kernel_t *kernel,
-						     uint32_t pid,
-						     uint64_t elapsed_us)
-{
-	(void)kernel;
-#ifdef ZZAPP_SERVICES_STANDALONE_TEST
-	service_test_charged_pid = pid;
-	service_test_charged_us += elapsed_us;
-#else
-	(void)pid;
-	(void)elapsed_us;
-#endif
-}
-
 __attribute__((weak)) int zzapp_kernel_wake(zzapp_kernel_t *kernel,
 					      uint32_t pid,
 					      zzapp_wake_reason_t reason)
@@ -1034,15 +1015,6 @@ static uint64_t now_us(void)
 	if (time_hook)
 		return time_hook();
 	return zzapp_host_time_us();
-}
-
-/* Without the kernel (the standalone suites) the system thread is never
- * preempted, so its run time is the clock. */
-__attribute__((weak)) uint64_t zzapp_kernel_system_time_us(
-	const zzapp_kernel_t *kernel)
-{
-	(void)kernel;
-	return now_us();
 }
 
 static void report_rejected_app_op(uint16_t opcode, const char *reason)
@@ -4531,26 +4503,30 @@ int zzapp_services_block_next(uint32_t *kind, uint32_t *channel)
 	return 0;
 }
 
+uint32_t zzapp_services_block_owner(uint32_t channel)
+{
+	const struct zzapp_bstore_channel *ch;
+
+	if (channel >= ZZAPP_BSTORE_CHANNELS)
+		return ZZAPP_PID_NONE;
+	ch = &bstore_channels[channel];
+	return bstore_state(ch) == BSTORE_POSTED ? ch->pid : ZZAPP_PID_NONE;
+}
+
+/* Runs without the kernel lock (block_store_job.h). It touches the request
+ * and reply fields of the channel, which its app leaves alone until DONE
+ * (a call a stop ended sets only `abandoned`), the stores and FatFs, and
+ * publishes through the channel's atomic state. */
 void zzapp_services_block_execute(uint32_t channel)
 {
 	struct zzapp_bstore_channel *ch;
-	uint64_t start;
 
 	if (channel >= ZZAPP_BSTORE_CHANNELS)
 		return;
 	ch = &bstore_channels[channel];
 	if (bstore_state(ch) != BSTORE_POSTED)
 		return;
-	/* The transfer polls the SD card on core 1 while the app is parked;
-	 * it is the app's run time, or a loop of calls would take the core
-	 * from every other app (issue #464). Only the system thread's own
-	 * time counts: an app that a tick put on the core meanwhile is
-	 * charged for its run already. */
-	start = zzapp_kernel_system_time_us(zzapp_runtime_kernel());
 	bstore_execute(ch, bstore_buffers[channel]);
-	zzapp_kernel_charge_work(zzapp_runtime_kernel(), ch->pid,
-				 zzapp_kernel_system_time_us(zzapp_runtime_kernel()) -
-				 start);
 	bstore_publish(ch, BSTORE_DONE);
 	ring_core1();
 }

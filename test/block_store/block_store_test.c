@@ -670,6 +670,12 @@ int zzapp_services_block_next(uint32_t *kind, uint32_t *channel)
 	return 0;
 }
 
+uint32_t zzapp_services_block_owner(uint32_t channel)
+{
+	(void)channel;
+	return BLOCK_JOB_NO_OWNER;
+}
+
 void zzapp_services_block_execute(uint32_t channel)
 {
 	(void)channel;

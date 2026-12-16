@@ -331,10 +331,10 @@ typedef struct {
 	 * charged to a context. */
 	uint64_t slice_started_us;
 	uint32_t slice_valid;
-	/* Microseconds the system thread held the core, up to slice_started_us
-	 * (the idle core excluded); zzapp_kernel_system_time_us adds the open
-	 * interval. */
-	uint64_t system_us;
+	/* The app the system thread is doing work for (zzapp_kernel_work_begin),
+	 * or ZZAPP_PID_NONE, and the clock reading its charge has reached. */
+	uint32_t work_owner;
+	uint64_t work_from_us;
 	/* Monotonic lower bound of the virtual run time of the runnable
 	 * threads: the reference of a start or a wake when none is runnable. */
 	uint64_t vfloor;
@@ -554,17 +554,15 @@ int zzapp_kernel_current_thread(void);
 int zzapp_kernel_svc_can_return(void);
 void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
 		uint32_t elapsed_ms);
-/* Work the system thread did for app `pid` while the app was parked (a
- * block-store transfer, which polls the SD card on core 1) counts as the
- * app's own run time for its share: its virtual run time grows as if it had
- * run `elapsed_us`. A stopped app or a pid that is not live is left alone. */
-void zzapp_kernel_charge_work(zzapp_kernel_t *kernel, uint32_t pid,
-		uint64_t elapsed_us);
-/* The system thread's run time so far in microseconds, the interval it is
- * in now included when it holds the core. Two readings taken by the system
- * thread differ by its own run time between them, not by the time an app
- * ran after a tick took the core from it. */
-uint64_t zzapp_kernel_system_time_us(const zzapp_kernel_t *kernel);
+/* The system thread, without the kernel lock, does work for app `owner`
+ * while that app is parked (a block-store transfer, which polls the SD card
+ * on core 1). Until zzapp_kernel_work_end, the system thread's run time is
+ * charged to the owner's virtual run time as if the owner ran, and a due
+ * service pass gives way to a runnable app that lags the owner by more than
+ * the wake granularity, as the owner itself would. ZZAPP_PID_NONE, or an app
+ * that is not running, charges nobody and gives way to nobody. */
+void zzapp_kernel_work_begin(zzapp_kernel_t *kernel, uint32_t owner);
+void zzapp_kernel_work_end(zzapp_kernel_t *kernel);
 void zzapp_kernel_stack_paint(uint8_t *stack, uint32_t bytes);
 uint32_t zzapp_kernel_stack_used(const uint8_t *stack, uint32_t bytes);
 

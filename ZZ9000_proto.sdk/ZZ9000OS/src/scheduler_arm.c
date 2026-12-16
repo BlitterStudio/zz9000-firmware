@@ -147,6 +147,7 @@ void scheduler_core1_host_test_init(taskq_shared_t *sh)
 #include "xreg_cortexa9.h"
 #include "scheduler_core1_minigl_init.h"
 #include "zzapp_as.h"
+#include "block_store_job.h"
 #include "zzapp_kernel.h"
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
@@ -671,6 +672,31 @@ void scheduler_core1_service_from_app(void)
                            scheduler_doorbell_more, sh, 1U) != 0U)
     return;
   scheduler_core1_service_once();
+}
+
+_Static_assert(BLOCK_JOB_NO_OWNER == ZZAPP_PID_NONE, "no owner is no pid");
+
+/* block_store_job.h. The worker holds the lock once, around the task. The
+ * way back cannot use scheduler_core1_kernel_lock_or_yield: a task is in
+ * progress, so a pending L1 clean must wait for the loop. The lock owner,
+ * or a waiter it was handed to, runs before a due service pass, so the
+ * yield ends once the app is out of its API body. */
+void scheduler_core1_run_unlocked(uint32_t owner, void (*fn)(void *),
+                                  void *arg)
+{
+  zzapp_kernel_t *kernel = zzapp_runtime_kernel();
+
+  if (zzapp_kernel_system_unlock(kernel) != 0) {
+    fn(arg);
+    return;
+  }
+  zzapp_kernel_work_begin(kernel, owner);
+  fn(arg);
+  zzapp_kernel_work_end(kernel);
+  while (zzapp_kernel_system_lock(kernel) != 0) {
+    zzapp_kernel_service_due(kernel);
+    __asm__ __volatile__("svc #0" ::: "memory");
+  }
 }
 
 static int scheduler_core1_kernel_lock_or_yield(void)
