@@ -214,6 +214,30 @@ with all three on or all three off, and a colour clear with all three on,
 run on RasterIX whatever the mask says for alpha, which RGB565 does not
 store.
 
+### RasterIX blend equations
+
+`GL_FUNC_ADD` blends on every RasterIX image. `GL_FUNC_SUBTRACT`,
+`GL_FUNC_REVERSE_SUBTRACT`, `GL_MIN` and `GL_MAX` blend on RasterIX when the
+image reports bit 5 (`BLEND_EQUATION`) of CSR `0x58`; the firmware then
+writes the equation into bits 11:9 of the feature register (see
+`rtl/zz9k_rix/README.md`). On an older image a draw that blends with one of
+them runs on the CPU with the fallback reason `blend equation`. The equation
+applies only while blending is enabled: a draw with blending off runs on
+RasterIX whatever equation the application left set, and the passes the
+module blends itself (the lightmap and secondary-colour passes) always add.
+
+RasterIX computes a subtraction from the two blend products and rounds once,
+where the CPU rasterizer rounds each product to 8 bits first, so a channel
+can differ by one 8-bit step before the RGB565 store, as it already can for
+`GL_FUNC_ADD` with factors other than `ZERO` and `ONE`. `GL_MIN` and
+`GL_MAX` ignore the factors and are exact. A blend also reads the
+destination back from RGB565, where the CPU rasterizer keeps 8 bits, and a
+subtraction passes that difference on. In the xsim replay of the
+`blend_equation` capture scene (see `test/rix_xsim/README.md`) every pixel
+of the five strips is within one RGB565 step of the CPU frame except 4 of
+307,200 pixels, which are two green steps off in the `GL_FUNC_SUBTRACT`
+strip; `blended_quad` still matches the CPU frame exactly.
+
 ### RasterIX flat shading and REPLACE alpha
 
 A draw runs on RasterIX only where it gives the colours the CPU rasterizer

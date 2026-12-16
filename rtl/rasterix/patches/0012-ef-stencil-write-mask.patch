@@ -77,10 +77,18 @@ index 5f189720..cff4d84c 100644
                  else
                  begin
 diff --git a/rtl/rasterix/RasterIX/PerFragmentPipeline.v b/rtl/rasterix/RasterIX/PerFragmentPipeline.v
-index c97d4567..121f3a55 100644
+index c97d4567..bc1cb09c 100644
 --- a/rtl/rasterix/RasterIX/PerFragmentPipeline.v
 +++ b/rtl/rasterix/RasterIX/PerFragmentPipeline.v
-@@ -268,6 +268,12 @@ module PerFragmentPipeline
+@@ -173,6 +173,7 @@ module PerFragmentPipeline
+ 
+         .funcSFactor(conf[RENDER_CONFIG_FRAGMENT_BLEND_FUNC_SFACTOR_POS +: RENDER_CONFIG_FRAGMENT_BLEND_FUNC_SFACTOR_SIZE]),
+         .funcDFactor(conf[RENDER_CONFIG_FRAGMENT_BLEND_FUNC_DFACTOR_POS +: RENDER_CONFIG_FRAGMENT_BLEND_FUNC_DFACTOR_SIZE]),
++        .funcEquation(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_POS +: RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_SIZE]),
+         .confEnable(confFeatureEnable[RENDER_CONFIG_FEATURE_ENABLE_BLENDING_POS]),
+         .sourceColor(step0_color),
+         .destColor(step0_destcolor),
+@@ -268,6 +269,12 @@ module PerFragmentPipeline
      // Clocks: 1
      wire                            step1_writeStencilBufferTmp;
      wire [STENCIL_WIDTH - 1 : 0 ]   step1_stencilTmp;
@@ -93,7 +101,7 @@ index c97d4567..121f3a55 100644
      StencilOp #(
          .STENCIL_WIDTH(STENCIL_WIDTH)
      ) stencilOp (
-@@ -278,7 +284,8 @@ module PerFragmentPipeline
+@@ -278,7 +285,8 @@ module PerFragmentPipeline
          .opZPass(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_ZPASS_SIZE]),
          .opFail(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_POS +: RENDER_CONFIG_STENCIL_BUFFER_OP_FAIL_SIZE]),
          .refVal(confStencilBufferConfig[RENDER_CONFIG_STENCIL_BUFFER_REF_POS +: RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE - (STENCIL_WIDTH - RENDER_CONFIG_STENCIL_BUFFER_REF_SIZE)]),
@@ -103,7 +111,7 @@ index c97d4567..121f3a55 100644
          .zTest(step1_depthTestTmp),
          .sTest(step1_stencilTestTmp),
          .sValIn(step1_destinationStencil),
-@@ -292,7 +299,8 @@ module PerFragmentPipeline
+@@ -292,7 +300,8 @@ module PerFragmentPipeline
      ) step1_stencilDelay (
          .clk(aclk), 
          .ce(ce), 

@@ -253,8 +253,8 @@ run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
-`cube_faces`, `flat_shading`, `replace_rgb_alpha` and `replace_rgb_border`
-directories (only the named ones
+`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border` and
+`blend_equation` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -326,6 +326,25 @@ step, 3,041 pixels (1.0%) off by one in R5, 7,348 (2.4%) in G6 and 3,457
 `compare_frames.py` is 0.02, so its pass flag is false for G6 here and for
 all three channels of `secondary_light`; the maximum stays at one step.
 The 2026-12-16 replay of `secondary_light` gave the same counts.
+
+`blend_equation` runs under an image that reports `BLEND_EQUATION` (CSR
+`0x58` bit 5). A smooth opaque quad covers the middle of a coloured clear,
+then five vertical strips with their own colour and alpha at every corner
+blend over it: `GL_FUNC_ADD` (`SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA`),
+`GL_FUNC_SUBTRACT` (`SRC_ALPHA`, `ONE`), `GL_FUNC_REVERSE_SUBTRACT`,
+`GL_MIN` and `GL_MAX` (all three `ONE`, `ONE`). A last quad is drawn with
+blending off and `GL_MAX` still set. The capture asserts seven RasterIX draws
+and no CPU draw. On the 2026-12-16 replay (`LATENCY=2`) every channel was
+within one RGB565 step of the CPU frame except in 4 pixels (0.0013%), two G6
+steps off in the subtract strip: the strip subtracts the destination, which
+RasterIX reads back as RGB565 and the CPU keeps at 8 bits. One-step
+differences: 19,030 pixels (6.2%) in R5, 18,774 (6.1%) in G6 and 17,836
+(5.8%) in B5, means 0.062, 0.061 and 0.058 steps; 1,059, 1,625 and 839 of
+them lie outside the strips, in the unblended base quad, where only colour
+interpolation differs. `compare_frames.py` also counts 6 coverage
+mismatches; they are pixels at the right edge of the base quad whose colour
+is one step from the clear colour, not missing or extra pixels.
+`blended_quad` on the same RTL is still bit-exact.
 
 `secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
 flat quad drawn a second time where it already is, untextured. Every

@@ -611,10 +611,15 @@ static void test_state_mapper_fallback_rules(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_MODE);
     state.polygon_mode = 0U;
 
-    /* 1g. Blend equation */
-    state.blend_equation = 0x8007U; /* GL_FUNC_SUBTRACT */
+    /* 1g. Blend equation: GL_MIN while blending, on an image without the
+     * BLEND_EQUATION capability; without blending it does not apply. */
+    state.blend_equation = 0x8007U; /* GL_MIN */
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags |= ZZ9K_MGL_STATE_BLEND;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_BLEND_EQUATION);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_BLEND;
     state.blend_equation = 0x8006U; /* GL_FUNC_ADD */
 
     /* 1h. Verify all fallback strings */
@@ -5867,6 +5872,99 @@ static void test_rasterix_secondary_cpu_cases(void)
     printf("PASS: test_rasterix_secondary_cpu_cases\n");
 }
 
+/* Blend equations go to RasterIX in bits 11:9 of the feature register on an
+ * image that reports BLEND_EQUATION; without it every equation but ADD stays
+ * on the CPU. The equation does not matter without blending, and a pass the
+ * backend blends itself (the secondary colour) always adds. */
+static void test_rasterix_blend_equations(void)
+{
+    static const struct {
+        uint32_t gl;
+        unsigned rix;
+    } equations[] = {
+        { 0x8006U, RIX_BLEND_EQUATION_ADD },
+        { 0x800aU, RIX_BLEND_EQUATION_SUBTRACT },
+        { 0x800bU, RIX_BLEND_EQUATION_REVERSE_SUBTRACT },
+        { 0x8007U, RIX_BLEND_EQUATION_MIN },
+        { 0x8008U, RIX_BLEND_EQUATION_MAX },
+    };
+    static const uint32_t factors[4] = { 0x0302U, 1U, 0x0302U, 1U };
+    unsigned cap, index, i;
+
+    for (cap = 0U; cap < 2U; ++cap) {
+        for (index = 0U; index < sizeof(equations) / sizeof(equations[0]); ++index) {
+            mw_ctx *c = wrap_open(cap ? RIX_DRV_TEXTURE_CAP_BLEND_EQUATION : 0U);
+            struct sec_result r;
+            int hardware = cap || equations[index].rix == RIX_BLEND_EQUATION_ADD;
+
+            wrap_state(c, MW_BLEND, 1U);
+            sec_state(c, MW_BLEND_FACTORS, factors, 4U);
+            wrap_state(c, MW_BLEND_EQUATION, equations[index].gl);
+            r = sec_run(c, s_sec_quad, 6U);
+            if (!hardware) {
+                if (r.hardware != 0U || r.software != 1U ||
+                    r.reason != ZZ9K_MGL_FALLBACK_BLEND_EQUATION || s_sec_tri_count != 0U) {
+                    fprintf(stderr, "FAIL equation %04x without the capability: hw=%u sw=%u "
+                            "reason=%u\n", (unsigned)equations[index].gl, r.hardware,
+                            r.software, (unsigned)r.reason);
+                    assert(0);
+                }
+                wrap_close(c);
+                continue;
+            }
+            sec_expect_hardware(&r, 1U, "blend equation");
+            assert(s_sec_tri_count == 2U);
+            for (i = 0U; i < s_sec_tri_count; ++i) {
+                const struct sec_tri *t = &s_sec_tri[i];
+
+                if ((t->feature & RIX_FEATURE_BLEND) == 0U ||
+                    ((t->feature & RIX_FEATURE_BLEND_EQUATION_MASK) >>
+                     RIX_FEATURE_BLEND_EQUATION_SHIFT) != equations[index].rix) {
+                    fprintf(stderr, "FAIL equation %04x: feature=%08x\n",
+                            (unsigned)equations[index].gl, (unsigned)t->feature);
+                    assert(0);
+                }
+            }
+            wrap_close(c);
+        }
+    }
+
+    /* GL_MAX left set with blending off: an ordinary draw, on any image. */
+    {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        wrap_state(c, MW_BLEND_EQUATION, 0x8008U);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, "equation without blending");
+        for (i = 0U; i < s_sec_tri_count; ++i)
+            assert((s_sec_tri[i].feature &
+                    (RIX_FEATURE_BLEND | RIX_FEATURE_BLEND_EQUATION_MASK)) == 0U);
+        wrap_close(c);
+    }
+
+    /* A secondary-colour draw does not blend, so GL_MAX left set must not
+     * reach the pass that adds, in either pass order (LEQUAL and LESS). */
+    for (index = 0U; index < 2U; ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_BLEND_EQUATION);
+        struct sec_result r;
+        unsigned adding = 0U;
+
+        sec_lighting(c, 1, 0);
+        sec_depth_setup(c, 1, index ? 0x0201U : 0x0203U, 1);
+        wrap_state(c, MW_BLEND_EQUATION, 0x8008U);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, "secondary with a stale equation");
+        for (i = 0U; i < s_sec_tri_count; ++i) {
+            assert((s_sec_tri[i].feature & RIX_FEATURE_BLEND_EQUATION_MASK) == 0U);
+            adding += sec_adds(&s_sec_tri[i]) ? 1U : 0U;
+        }
+        assert(adding == 2U);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_blend_equations\n");
+}
+
 /* A frame of many alternating two-pass draws, textured and not, plus plain
  * draws that follow one, must fit the command buffer accounting: no draw is
  * refused, and every secondary-colour draw sends the same number of
@@ -7771,6 +7869,7 @@ int main(void)
     test_rasterix_secondary_point();
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
+    test_rasterix_blend_equations();
     test_rasterix_combine_extension();
     test_rasterix_cube_faces();
     test_rasterix_cube_review_findings();

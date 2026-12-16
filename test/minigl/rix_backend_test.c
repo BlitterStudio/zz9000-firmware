@@ -2341,10 +2341,18 @@ static void test_fallback_reasons_and_logging(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_MODE);
     state.polygon_mode = 0U;
 
+    /* GL_MIN needs the image's equation field, which this one lacks; without
+     * blending the equation does not apply. */
     state.blend_equation = 0x8007U;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags |= ZZ9K_MGL_STATE_BLEND;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_BLEND_EQUATION);
     state.blend_equation = ZZ9K_MGL_WIRE_FUNC_ADD;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_BLEND;
 
     /* Wire state only the CPU renders: each bit has its own reason, a 3D
      * texture names the draw first, and the draw is refused before it

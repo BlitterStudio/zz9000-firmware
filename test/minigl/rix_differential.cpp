@@ -720,8 +720,18 @@ static void test_render_registers(void)
         features.setEnableLogicOp((value & RIX_FEATURE_LOGIC) != 0U);
         rix_cmd_init(&ours, bytes, sizeof(bytes));
         assert(rix_cmd_feature_enable(&ours, value));
-        /* Upstream leaves FeatureEnableReg's reserved high bits unspecified. */
-        compare_masked_register(ours, features, 0x17fU);
+        /* Upstream leaves FeatureEnableReg's reserved high bits unspecified.
+         * Bits 11:9 are the ZZ9000 blend equation, which upstream does not
+         * have: the rest of the word must match upstream, and those bits
+         * must pass through unchanged. */
+        {
+            rr::WriteRegisterCmd upstream { rr::RegisterVariant { features } };
+            const uint32_t word = le_word(ours.bytes, 1U);
+            assert(ours.length == 8U);
+            assert(le_word(ours.bytes, 0U) == upstream.command());
+            assert((word & ~RIX_FEATURE_BLEND_EQUATION_MASK) == (upstream.payload()[0] & 0x17fU));
+            assert((word & RIX_FEATURE_BLEND_EQUATION_MASK) == (value & RIX_FEATURE_BLEND_EQUATION_MASK));
+        }
 
         fragment.depth_func = static_cast<uint8_t>(next_random(random) & 7U);
         fragment.alpha_func = static_cast<uint8_t>(next_random(random) & 7U);

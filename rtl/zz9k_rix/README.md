@@ -29,7 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
-| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Images built before this register read 0. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Bit 5 `BLEND_EQUATION`: bits 11:9 of render-config register 0 (`FEATURE_ENABLE`) select the blend equation. The register is named after its first bits; bit 5 is not a texture capability. Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -193,6 +193,19 @@ alpha arguments; the operand still applies, so `ONE_MINUS_SRC_COLOR` or
 configuration, which leaves the environment of register 10 unchanged.
 Firmware MUST NOT write registers 21 and 22 unless CSR `0x58` bit 2 is set:
 an older image has fewer render-config registers.
+
+With the `BLEND_EQUATION` capability (CSR `0x58` bit 5), bits 11:9 of
+render-config register 0 (`FEATURE_ENABLE`) select the blend equation while
+blending is enabled: 0 `ADD`, 1 `SUBTRACT`, 2 `REVERSE_SUBTRACT`, 3 `MIN`, 4
+`MAX`; 5 to 7 act as `ADD`. One equation applies to all four channels. With
+the source term `S = s * sf` and the destination term `D = d * df`, in 8-bit
+fixed point (255 is 1.0), `ADD` gives `min(255, (S + D + 255) >> 8)` as
+before, `SUBTRACT` gives `(S - D + 255) >> 8`, or 0 when `D > S`, and
+`REVERSE_SUBTRACT` the same with `S` and `D` exchanged. `MIN` and `MAX` give
+the smaller or the larger of `s` and `d` per channel and ignore the factors,
+as GL does. The field is zero after configuration, which is `ADD`. An image
+without the capability ignores the bits and always adds, so firmware MUST NOT
+set them unless CSR `0x58` bit 5 is set.
 
 A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
 accepts a stencil target: one byte per pixel, `width` bytes per row, in the

@@ -1,8 +1,42 @@
 diff --git a/rtl/rasterix/RasterIX/ColorBlender.v b/rtl/rasterix/RasterIX/ColorBlender.v
-index 4d72c911..1d78b4c2 100644
+index 4d72c911..b81d30f1 100644
 --- a/rtl/rasterix/RasterIX/ColorBlender.v
 +++ b/rtl/rasterix/RasterIX/ColorBlender.v
-@@ -106,79 +106,82 @@ module ColorBlender
+@@ -36,6 +36,10 @@
+ //  DST_ALPHA = 8
+ //  ONE_MINUS_DST_ALPHA = 9
+ // Source and dest color are in the RGBA format, See RegisterAndDescriptorDefines.vh
++// ZZ9000 local patch: funcEquation selects the blend equation
++// (BLEND_EQUATION_* in RegisterAndDescriptorDefines.vh): ADD, SUBTRACT
++// (source term minus destination term), REVERSE_SUBTRACT, MIN and MAX. MIN
++// and MAX ignore the factors, as in GL. See rtl/rasterix/PATCHES.md.
+ // Pipelined: yes
+ // Depth: 3 cycles
+ module ColorBlender 
+@@ -52,6 +56,7 @@ module ColorBlender
+ 
+     input  wire [ 3 : 0]                funcSFactor,
+     input  wire [ 3 : 0]                funcDFactor,
++    input  wire [ 2 : 0]                funcEquation,
+     input  wire                         confEnable,
+ 
+     input  wire [PIXEL_WIDTH - 1 : 0]   sourceColor,
+@@ -81,6 +86,14 @@ module ColorBlender
+     reg [SUB_PIXEL_WIDTH - 1 : 0] v33;
+     wire [PIXEL_WIDTH - 1 : 0]    colorMixed;
+     wire [PIXEL_WIDTH - 1 : 0]    step_sourceColor;
++    // 0: the products are added, 1: source minus destination, 2: destination
++    // minus source. MIN and MAX use the sum: their Select stage sets
++    // A = 1.0, B = the chosen colour and C = 0.
++    localparam [1 : 0] MIX_ADD = 0;
++    localparam [1 : 0] MIX_SUBTRACT = 1;
++    localparam [1 : 0] MIX_REVERSE_SUBTRACT = 2;
++    reg  [1 : 0]                  step1_mix;
++    reg  [1 : 0]                  step2_mix;
+ 
+     ValueDelay #(.VALUE_SIZE(PIXEL_WIDTH), .DELAY(3)) 
+         step_sourceColorDelay (.clk(aclk), .ce(ce), .in(sourceColor), .out(step_sourceColor));
+@@ -106,79 +119,82 @@ module ColorBlender
          bd = destColor[COLOR_B_POS +: SUB_PIXEL_WIDTH];
          ad = destColor[COLOR_A_POS +: SUB_PIXEL_WIDTH];
  
@@ -129,7 +163,7 @@ index 4d72c911..1d78b4c2 100644
              end 
              default:
              begin
-@@ -189,59 +192,59 @@ module ColorBlender
+@@ -189,102 +205,153 @@ module ColorBlender
          case (funcDFactor)
              ZERO:
              begin
@@ -221,3 +255,131 @@ index 4d72c911..1d78b4c2 100644
              end 
              default:
              begin
+                 
+             end 
+         endcase
++
++        // ZZ9000 local patch: MIN and MAX take 1.0 times the smaller or
++        // larger of source and destination per channel, plus zero.
++        if ((funcEquation == BLEND_EQUATION_MIN) || (funcEquation == BLEND_EQUATION_MAX))
++        begin
++            v00 <= ONE_POINT_ZERO;
++            v01 <= ONE_POINT_ZERO;
++            v02 <= ONE_POINT_ZERO;
++            v03 <= ONE_POINT_ZERO;
++            v10 <= ((rs < rd) == (funcEquation == BLEND_EQUATION_MIN)) ? rs : rd;
++            v11 <= ((gs < gd) == (funcEquation == BLEND_EQUATION_MIN)) ? gs : gd;
++            v12 <= ((bs < bd) == (funcEquation == BLEND_EQUATION_MIN)) ? bs : bd;
++            v13 <= ((as < ad) == (funcEquation == BLEND_EQUATION_MIN)) ? as : ad;
++            v20 <= 0;
++            v21 <= 0;
++            v22 <= 0;
++            v23 <= 0;
++        end
++        step1_mix <= (funcEquation == BLEND_EQUATION_SUBTRACT) ? MIX_SUBTRACT :
++                     (funcEquation == BLEND_EQUATION_REVERSE_SUBTRACT) ? MIX_REVERSE_SUBTRACT :
++                     MIX_ADD;
++    end
++
++    // ZZ9000 local patch: the mixer of upstream's ColorMixer, inlined so it
++    // can subtract. The sum is (A * B + C * D + ONE) >> PRECISION, saturated
++    // at 1.0, as before. A difference is (X - Y + ONE) >> PRECISION, zero when
++    // Y > X: for SUBTRACT X = A * B (source term), for REVERSE_SUBTRACT
++    // X = C * D (destination term). X - Y + ONE cannot overflow.
++    localparam CALC = SUB_PIXEL_CALC_PRECISION;
++    localparam CALC_2X = CALC * 2;
++    localparam CALC_DIFF = SUB_PIXEL_WIDTH - CALC;
++    localparam [CALC_2X - 1 : 0] MIX_ONE = { { CALC { 1'b0 } }, { CALC { 1'b1 } } };
++
++    wire [PIXEL_WIDTH - 1 : 0] mixA = { v00, v01, v02, v03 };
++    wire [PIXEL_WIDTH - 1 : 0] mixB = { v10, v11, v12, v13 };
++    wire [PIXEL_WIDTH - 1 : 0] mixC = { v20, v21, v22, v23 };
++    wire [PIXEL_WIDTH - 1 : 0] mixD = { v30, v31, v32, v33 };
++
++    always @(posedge aclk)
++    if (ce)
++    begin
++        step2_mix <= step1_mix;
+     end
+ 
+-    ColorMixer #(
+-        .SUB_PIXEL_WIDTH(SUB_PIXEL_WIDTH),
+-        .SUB_PIXEL_CALC_PRECISION(SUB_PIXEL_CALC_PRECISION)
+-    ) colorMixer (
+-        .aclk(aclk),
+-        .resetn(resetn),
+-        .ce(ce),
++    genvar channel;
++    generate
++        for (channel = 0; channel < NUMBER_OF_SUB_PIXEL; channel = channel + 1)
++        begin : Mix
++            localparam POS = (channel * SUB_PIXEL_WIDTH) + CALC_DIFF;
++            reg  [CALC_2X - 1 : 0] productAB;
++            reg  [CALC_2X - 1 : 0] productCD;
++            wire [CALC_2X : 0]     sum = productAB + productCD + MIX_ONE;
++            wire [CALC_2X - 1 : 0] minuend = (step2_mix == MIX_REVERSE_SUBTRACT) ? productCD : productAB;
++            wire [CALC_2X - 1 : 0] subtrahend = (step2_mix == MIX_REVERSE_SUBTRACT) ? productAB : productCD;
++            wire [CALC_2X - 1 : 0] difference = minuend - subtrahend + MIX_ONE;
++            wire [CALC - 1 : 0]    sumTop = sum[CALC +: CALC];
++            wire [CALC - 1 : 0]    differenceTop = difference[CALC +: CALC];
++            wire [CALC_2X - 1 : 0] sumWide = { sumTop, sumTop };
++            wire [CALC_2X - 1 : 0] differenceWide = { differenceTop, differenceTop };
++            reg  [SUB_PIXEL_WIDTH - 1 : 0] mixed;
+ 
+-        .colorA({
+-            v00,
+-            v01,
+-            v02,
+-            v03
+-        }),
+-        .colorB({
+-            v10,
+-            v11,
+-            v12,
+-            v13
+-        }),
+-        .colorC({
+-            v20,
+-            v21,
+-            v22,
+-            v23
+-        }),
+-        .colorD({
+-            v30,
+-            v31,
+-            v32,
+-            v33
+-        }),
++            assign colorMixed[channel * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = mixed;
+ 
+-        .mixedColor(colorMixed)
+-    );
++            always @(posedge aclk)
++            if (ce)
++            begin
++                productAB <= mixA[POS +: CALC] * mixB[POS +: CALC];
++                productCD <= mixC[POS +: CALC] * mixD[POS +: CALC];
++            end
++
++            always @(posedge aclk)
++            if (ce)
++            begin
++                if (step2_mix == MIX_ADD)
++                begin
++                    mixed <= sum[CALC_2X]
++                        ? { SUB_PIXEL_WIDTH { 1'b1 } }
++                        : sumWide[CALC_2X - SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH];
++                end
++                else
++                begin
++                    mixed <= (subtrahend > minuend)
++                        ? { SUB_PIXEL_WIDTH { 1'b0 } }
++                        : differenceWide[CALC_2X - SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH];
++                end
++            end
++        end
++    endgenerate
+ 
+     assign color = (confEnable) ? colorMixed : step_sourceColor;
+ endmodule
+\ No newline at end of file
