@@ -251,9 +251,9 @@ vertex's transformed data wherever the same index appears in the draw. This
 also works with lighting and texture coordinate generation. Clipping and
 flat shading follow the same rules as for triangle lists sent without indices.
 
-Both passes of the lightmap path carry the flat colour. The first pass of a
-secondary-colour draw carries the flat primary colour and the second the flat
-secondary colour. The packed draw fast path applies the rule too. The older
+Both passes of the lightmap path carry the flat colour. The draw's own pass
+of a secondary-colour draw carries the flat primary colour and its secondary
+pass the flat secondary colour. The packed draw fast path applies the rule too. The older
 array-draw entry gives a quad its last vertex and a polygon its first, and
 RasterIX follows it there.
 
@@ -448,39 +448,59 @@ sampled with nearest filtering unless the image is a single texel. Crossbar
 reads from another unit and `GL_COMBINE` with multiple enabled units stay on
 the CPU. The classic two-pass lightmap path is unchanged.
 
-A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes,
-as the lightmap path does. The first pass is the draw without the secondary
-colour: the lit primary colour, which leaves the specular term out, and the
-texture environment of unit 0. The second pass draws the same triangles with
-the secondary colour as the vertex colour and the texture off. It blends with
-`ONE, ONE`, which the blender saturates, and keeps the colour mask of the draw.
-A draw that writes depth runs the second pass with `GL_EQUAL` and no depth
-writes only when that covers exactly the fragments the first pass wrote.
-`LEQUAL`, `GEQUAL`, `EQUAL` and `ALWAYS` do: a fragment that passes leaves
-the stored depth equal to its own, and one that fails leaves it different.
+A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes
+per triangle. One pass is the draw without the secondary colour: the lit
+primary colour, which leaves the specular term out, and the texture
+environment of unit 0. The other draws the same triangle with the secondary
+colour as the vertex colour, the texture off and no depth writes, and keeps
+the colour mask of the draw. Whichever runs second blends with `ONE, ONE`,
+which the blender saturates. The two passes must meet the same fragments.
+
+Usually the draw's own pass runs first and the secondary colour is added
+after it. A draw that writes depth then runs the secondary pass with
+`GL_EQUAL`. That covers exactly the fragments the first pass wrote for
+`LEQUAL`, `GEQUAL`, `EQUAL` and `ALWAYS`: a fragment that passes leaves the
+stored depth equal to its own, and one that fails leaves it different. A
+draw that writes no depth repeats its own depth function in both passes, and
+a draw without a depth test has none in either.
+
 `LESS`, `GREATER` and `NOTEQUAL` can fail a fragment whose depth already
-equals the stored one, and `NEVER` writes nothing, so a draw that writes
-depth with one of those stays on the CPU. A draw that writes no depth
-repeats its own depth function, still without writes, and a draw without a
-depth test has none in either pass. The secondary colour of a vertex is the
-specular term that lighting computes for
-the face being drawn, so a back face under two-sided lighting uses the back
-material. Smooth shading interpolates it. Flat shading takes both colours
-from the provoking vertex, the last vertex of the triangle, as the CPU
-rasterizer does.
+equals the stored one, which `GL_EQUAL` would then pass, and `NEVER` writes
+nothing. A draw that writes depth with one of those runs the passes the other
+way round: the secondary colour first, unblended, with the draw's depth
+function and no depth writes, then the draw's own pass added with
+`ONE, ONE`, with the same function and the draw's depth writes. Only the
+second pass writes depth, so both test against the same stored depth and
+pass for the same fragments. Before December 2026 these draws stayed on the
+CPU. The other order would cover every function, but it rounds the secondary
+colour to RGB565 first. In the xsim replays that left RasterIX's frame lower
+than the CPU's more often (see the `secondary_less` scene in
+`test/rix_xsim/README.md`), so it is used only where the usual order cannot
+be.
+
+The secondary colour of a vertex is the specular term that lighting computes
+for the face being drawn, so a back face under two-sided lighting uses the
+back material. Smooth shading interpolates it. Flat shading takes both
+colours from the provoking vertex, the last vertex of the triangle, as the
+CPU rasterizer does.
 
 The passes always alternate, one triangle at a time. Two coplanar triangles
 of one draw can both pass the first pass, and running every first pass before
-every second pass would then add the secondary colour twice. The lightmap
-path keeps its own batching.
+every second pass would then add the secondary colour twice. A secondary pass
+that runs first writes no depth, so batched it would test each triangle
+against the depth from before the draw. The lightmap path keeps its own
+batching.
 
 The CPU rasterizer adds the secondary colour to the result of the texture
 environments and rounds once. RasterIX stores the first pass as RGB565 before
 the second pass adds to it, so the two frames are not bit-exact. In the xsim
 replay of the `secondary_light` scene (see `test/rix_xsim/README.md`) every
-channel is within one RGB565 step of the CPU frame. On a card, a lit quad
-pair with `LEQUAL` and depth writes differed from the CPU frame by one step in
-167 of 256 sampled pixels and by two steps in the blue channel of one pixel.
+channel is within one RGB565 step of the CPU frame. In `secondary_less`,
+which runs the passes the other way round, 35 of 307,200 pixels are two
+steps off and most others that differ are one step low. On a card, a lit
+quad pair with `LEQUAL` and depth writes
+differed from the CPU frame by one step in 167 of 256 sampled pixels and by
+two steps in the blue channel of one pixel.
 Both quads have the same w at every vertex. RasterIX interpolates vertex
 colours linearly in screen space: the perspective correction of colours in
 upstream `AttributeInterpolator.v` is left out, for the primary colour of
@@ -489,8 +509,7 @@ both for perspective, so on a triangle whose w varies strongly a highlight
 can differ by far more than one step.
 
 The draw stays on the CPU when blending, the alpha test or the stencil test
-is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
-`NEVER`, when unit 1 is also enabled (the second pass belongs to the
+is enabled, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
 generation, or a LOD bias on an image without the LOD capability. Fog with a
@@ -777,8 +796,7 @@ the card cannot draw, and LOD controls it cannot draw. As with other fallback
 reasons, the frame goes back to RasterIX after the CPU draw (see CPU draws in
 a RasterIX frame). A secondary-colour
 draw that stays on the CPU because of blending, the alpha test, the stencil
-test, a second unit, or depth writes with `LESS`, `GREATER`, `NOTEQUAL` or
-`NEVER` records `gl13 texturing` as well.
+test or a second unit records `gl13 texturing` as well.
 
 Two reasons concern the texture pool. `texture without level 0` means the
 bound texture, or a face of a bound cube map, has no level 0 image in the
