@@ -136,6 +136,22 @@ static int map_compare(uint16_t value, uint8_t *out)
     return 1;
 }
 
+/* The blend equation as bits 11:9 of the feature register. Whether the image
+ * has them is checked in minigl_rix_backend_eval_fallback. */
+static int map_blend_equation(uint16_t value, uint32_t *out)
+{
+    switch (value) {
+    case ZZ9K_MGL_WIRE_FUNC_ADD: *out = RIX_BLEND_EQUATION_ADD; break;
+    case ZZ9K_MGL_WIRE_FUNC_SUBTRACT: *out = RIX_BLEND_EQUATION_SUBTRACT; break;
+    case ZZ9K_MGL_WIRE_FUNC_REVERSE_SUBTRACT: *out = RIX_BLEND_EQUATION_REVERSE_SUBTRACT; break;
+    case ZZ9K_MGL_WIRE_MIN: *out = RIX_BLEND_EQUATION_MIN; break;
+    case ZZ9K_MGL_WIRE_MAX: *out = RIX_BLEND_EQUATION_MAX; break;
+    default: return 0;
+    }
+    *out <<= RIX_FEATURE_BLEND_EQUATION_SHIFT;
+    return 1;
+}
+
 static int map_blend(uint16_t value, uint8_t *out)
 {
     switch (value) {
@@ -521,8 +537,7 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
         (state->depth_bits != 16U && state->depth_bits != 24U &&
          state->depth_bits != 32U) ||
         (state->enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U ||
-        (state->polygon_mode != 0U && state->polygon_mode != GL_FILL) ||
-        state->blend_equation != GL_FUNC_ADD) {
+        (state->polygon_mode != 0U && state->polygon_mode != GL_FILL)) {
         return 0;
     }
 
@@ -546,7 +561,15 @@ static int backend_maps_state(const ZZ9KMiniGLPacketSetState *state,
     *features = RIX_FEATURE_TMU0;
     if (enabled & ZZ9K_MGL_STATE_DEPTH_TEST) *features |= RIX_FEATURE_DEPTH;
     if (enabled & ZZ9K_MGL_STATE_ALPHA_TEST) *features |= RIX_FEATURE_ALPHA;
-    if (enabled & ZZ9K_MGL_STATE_BLEND) *features |= RIX_FEATURE_BLEND;
+    if (enabled & ZZ9K_MGL_STATE_BLEND) {
+        uint32_t equation;
+
+        /* The equation means nothing without blending, so a draw that left
+         * GL_MAX set with blending off is an ordinary draw. */
+        if (!map_blend_equation(state->blend_equation, &equation))
+            return 0;
+        *features |= RIX_FEATURE_BLEND | equation;
+    }
     if (enabled & ZZ9K_MGL_STATE_STENCIL_TEST) *features |= RIX_FEATURE_STENCIL;
     if (enabled & ZZ9K_MGL_STATE_FOG) *features |= RIX_FEATURE_FOG;
     /* Scissoring is applied in software by rix_setup_triangle's bounding box
@@ -769,6 +792,21 @@ static int backend_combine_capable(const MiniGLRixBackend *backend)
 static int backend_texel_la_capable(const MiniGLRixBackend *backend)
 {
     return (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_TEXEL_LA) != 0U;
+}
+
+/* Blending with an equation other than GL_FUNC_ADD needs the image's
+ * equation field; without blending the equation does not matter. */
+static int backend_blend_equation_ok(const MiniGLRixBackend *backend,
+                                     const ZZ9KMiniGLPacketSetState *state)
+{
+    uint32_t equation;
+
+    if ((state->enabled_flags & ZZ9K_MGL_STATE_BLEND) == 0U)
+        return 1;
+    if (!map_blend_equation(state->blend_equation, &equation))
+        return 0;
+    return equation == 0U ||
+           (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_BLEND_EQUATION) != 0U;
 }
 
 static int texture_la_class(uint8_t klass)
@@ -2512,6 +2550,10 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
      * rest is written before it is used. */
     pages[0] = 0U;
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    /* The passes below that blend add. Their draws do not blend, so the
+     * equation the application left set does not apply to them. */
+    if (op->two_pass)
+        state.blend_equation = GL_FUNC_ADD;
     if (op->secondary_first) {
         /* Pass 1 runs before pass 0 on each triangle (backend_emit_ops): the
          * secondary colour as the vertex colour, with no texture, no blend
@@ -4344,7 +4386,8 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
     }
-    if (!backend_fog_supported(backend)) {
+    if (!backend_fog_supported(backend) ||
+        !backend_blend_equation_ok(backend, &backend->state)) {
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
     }
@@ -5771,7 +5814,7 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
         return ZZ9K_MGL_FALLBACK_MULTITEXTURE;
     if (backend->state.polygon_mode != 0U && backend->state.polygon_mode != GL_FILL)
         return ZZ9K_MGL_FALLBACK_POLYGON_MODE;
-    if (backend->state.blend_equation != GL_FUNC_ADD)
+    if (!backend_blend_equation_ok(backend, &backend->state))
         return ZZ9K_MGL_FALLBACK_BLEND_EQUATION;
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) != 0U) {
         const MiniGLRixTexture *tex =

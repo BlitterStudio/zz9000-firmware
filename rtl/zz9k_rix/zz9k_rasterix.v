@@ -85,8 +85,9 @@ module zz9k_rasterix #(
     // COMBINE, DOT3 rounded once and the TEX_ENV_EXT registers (combine3
     // functions, ZERO sources). Bit 3 TRILINEAR, bit 30 of the TMU LOD
     // registers. Bit 4 TEXEL_LA, pixel format 3 (LA88): luminance in the high
-    // byte, alpha in the low byte, unpacked to {L, L, L, A}.
-    localparam [31:0] TEXTURE_CAPS = 32'h0000_001F;
+    // byte, alpha in the low byte, unpacked to {L, L, L, A}. Bit 5
+    // BLEND_EQUATION, bits 11:9 of the FEATURE_ENABLE render config.
+    localparam [31:0] TEXTURE_CAPS = 32'h0000_003F;
     localparam STENCIL_ENABLED = (ENABLE_STENCIL == 1);
     reg [C_S_AXI_ADDR_WIDTH-1:0] write_addr;
     reg [31:0] write_data;

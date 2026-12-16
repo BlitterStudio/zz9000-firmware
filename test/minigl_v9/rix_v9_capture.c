@@ -1395,6 +1395,8 @@ static uint32_t scene_texture_cap(const char *name)
                RIX_DRV_TEXTURE_CAP_COMBINE | RIX_DRV_TEXTURE_CAP_TRILINEAR;
     if (strcmp(name, "texel_la") == 0)
         return RIX_DRV_TEXTURE_CAP_TEXEL_LA;
+    if (strcmp(name, "blend_equation") == 0)
+        return RIX_DRV_TEXTURE_CAP_BLEND_EQUATION;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -2731,6 +2733,89 @@ static void submit_trilinear(mw_ctx *c, int baseline)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE blend_equation: the five blend equations over a varied destination.
+ * A smooth opaque quad covers the middle of a coloured clear, then five
+ * vertical strips blend over it with GL_FUNC_ADD (SRC_ALPHA,
+ * ONE_MINUS_SRC_ALPHA), GL_FUNC_SUBTRACT (SRC_ALPHA, ONE), GL_FUNC_REVERSE_SUBTRACT
+ * (ONE, ONE, as the Demo Party's dark glass), GL_MIN and GL_MAX (ONE, ONE, as
+ * its copper bars). Every corner of a strip has its own colour and alpha. A
+ * last quad is drawn with blending off and GL_MAX still set: the equation
+ * does not apply to it. The image reports BLEND_EQUATION, so every draw is a
+ * RasterIX draw.
+ */
+#define BLEND_EQUATION_DRAWS 7U
+
+static void put_colour_quad(uint8_t **cursor, float x0, float y0, float x1, float y1,
+                            const float (*rgba)[4])
+{
+    static const unsigned corner[6] = { 0U, 1U, 2U, 0U, 2U, 3U };
+    const float x[4] = { x0, x1, x1, x0 };
+    const float y[4] = { y0, y0, y1, y1 };
+    unsigned i;
+
+    put_object_header(cursor, 4U, 6U);
+    for (i = 0U; i < 6U; ++i) {
+        const unsigned k = corner[i];
+
+        put_vertex(cursor, x[k], y[k], 0.0f, rgba[k][0], rgba[k][1], rgba[k][2], rgba[k][3],
+                   0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+static void submit_blend_equation(mw_ctx *c)
+{
+    static uint8_t packet[16384];
+    static const float base[4][4] = {
+        { 0.9f, 0.1f, 0.3f, 1.0f }, { 0.2f, 0.8f, 0.1f, 1.0f },
+        { 0.1f, 0.3f, 0.95f, 1.0f }, { 0.6f, 0.6f, 0.6f, 1.0f }
+    };
+    static const float strip[4][4] = {
+        { 0.7f, 0.2f, 0.5f, 0.25f }, { 0.1f, 0.9f, 0.4f, 0.9f },
+        { 0.5f, 0.5f, 0.05f, 0.6f }, { 0.95f, 0.35f, 0.8f, 0.1f }
+    };
+    static const float plain[4][4] = {
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f },
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f }
+    };
+    static const struct {
+        uint32_t equation, source, destination;
+    } strips[5] = {
+        { 0x8006U, 0x0302U, 0x0303U },
+        { 0x800aU, 0x0302U, 1U },
+        { 0x800bU, 1U, 1U },
+        { 0x8007U, 1U, 1U },
+        { 0x8008U, 1U, 1U },
+    };
+    uint8_t *q = packet_init(packet, 3U + 3U * 5U + 2U);
+    unsigned index;
+
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.15f);
+    mw_put_bef(q + 16, 0.45f);
+    mw_put_bef(q + 20, 0.7f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_colour_quad(&q, -0.95f, -0.7f, 0.95f, 0.7f, base);
+    put_state_u32(&q, MW_BLEND, 1U);
+    for (index = 0U; index < 5U; ++index) {
+        const float x0 = -0.9f + 0.36f * (float)index;
+
+        put_blend_factors(&q, strips[index].source, strips[index].destination);
+        put_state_u32(&q, MW_BLEND_EQUATION, strips[index].equation);
+        put_colour_quad(&q, x0, -0.9f, x0 + 0.3f, 0.9f, strip);
+    }
+    put_state_u32(&q, MW_BLEND, 0U);
+    put_colour_quad(&q, -0.2f, -0.15f, 0.2f, 0.15f, plain);
+    assert((size_t)(q - packet) <= sizeof(packet));
+    packet_finish(packet, q);
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2753,6 +2838,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "flat_shading") == 0) submit_flat_shading(c);
     else if (strcmp(name, "replace_rgb_alpha") == 0) submit_replace_rgb_alpha(c);
     else if (strcmp(name, "replace_rgb_border") == 0) submit_replace_rgb_border(c);
+    else if (strcmp(name, "blend_equation") == 0) submit_blend_equation(c);
     else assert(!"unknown scene");
 }
 
@@ -2902,6 +2988,11 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_hardware() == quads);
         assert(minigl_raster_draws_software() == 0U);
         assert(count_wrap_texture_words(&model) == quads);
+    }
+    if (strcmp(name, "blend_equation") == 0) {
+        /* Every quad is a RasterIX draw, none a CPU draw. */
+        assert(minigl_raster_draws_hardware() == BLEND_EQUATION_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
     }
     if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
         strcmp(name, "secondary_less") == 0) {
@@ -3082,7 +3173,8 @@ int main(int argc, char **argv)
         "secondary_light_single", "secondary_less", "wrap_mirror", "wrap_border",
         "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
-        "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border"
+        "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
+        "blend_equation"
     };
     size_t index;
 
