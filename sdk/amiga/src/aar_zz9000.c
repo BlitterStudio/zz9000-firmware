@@ -38,6 +38,8 @@ static const struct aar_plat_info zz_info = {
 	AAR_GROUP_INPUT | AAR_GROUP_SERVICES,
 	AAR_INFOF_ISOLATED | AAR_INFOF_SHARED_COHERENT,
 	0u,                       /* max_apps: limited by resources */
+	/* Firmware without ZZAPP_CAP_STREAM_LOAD takes at most
+	 * ZZAPP_IMAGE_MAX_STAGED_BYTES; zz_load_chunk refuses more there. */
 	ZZAPP_IMAGE_MAX_BYTES,
 	ZZAPP_ARGV_MAX,
 	ZZAPP_ARGV_STR_MAX,
@@ -70,6 +72,7 @@ struct zz_state {
 	aar_zz_board board;
 	int attached;
 	int abi_ok;                 /* QUERY said: ABI and Z3 as required */
+	uint32_t caps;              /* the capability word of the last QUERY */
 	aar_barrier_fn acquire, release;
 	uint32_t events_token;      /* QUERY: the event block, 0: none */
 	volatile uint8_t *events;   /* its mapping; set last, NULL: no events */
@@ -84,6 +87,7 @@ static struct zz_state zz;
 struct zz_claim {
 	volatile uint8_t *load;     /* the load buffer, NULL once gone */
 	uint32_t chunk_max, argv_off;
+	uint32_t image_max;         /* the file limit of the card, at load begin */
 	uint8_t load_begun, started;
 	uint8_t news_asked;         /* claim_news answered 1 once */
 	uint32_t news_seen;         /* the count that answer saw */
@@ -253,6 +257,7 @@ static int query_raw(struct zz_state *s, struct zz_query *qi)
 	qi->tables_free = be32(p + ZZAPP_QUERY_TABLES_FREE);
 	qi->tables_total = be32(p + ZZAPP_QUERY_TABLES_TOTAL);
 	qi->hostheap_free = be32(p + ZZAPP_QUERY_HOSTHEAP_FREE);
+	s->caps = qi->caps;
 	/* Cards before 0.6 have a different app table slot layout; minor 7 only
 	 * appended to it. Do not claim an older card, nor negotiate a newer
 	 * private mailbox layout here. */
@@ -486,6 +491,10 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	rc = s->board.map(s->board.user, token, size, &ptr);
 	if (rc != AAR_OK || !ptr)
 		return AAR_E_IO;
+	/* A card that stages the file takes 16 MiB; one that streams it into
+	 * the app's memory takes the full limit. */
+	zc->image_max = (s->caps & ZZAPP_CAP_STREAM_LOAD) ?
+			ZZAPP_IMAGE_MAX_BYTES : ZZAPP_IMAGE_MAX_STAGED_BYTES;
 	zc->load = ptr;
 	zc->load_begun = 1u;
 	*staging = ptr;
@@ -504,7 +513,7 @@ static int zz_load_chunk(struct aar_plat *p, struct aar_plat_claim *c,
 	if (!zc->load_begun || zc->started)
 		return AAR_E_INVAL;
 	if (len < ZZAPP_CHUNK_MIN || len > zc->chunk_max ||
-	    file_off > ZZAPP_IMAGE_MAX_BYTES - len)
+	    file_off > zc->image_max - len)
 		return AAR_E_INVAL;
 	memset(req, 0, sizeof(req));
 	zzapp_build_load_chunk_request(req, c->handle, file_off, len);
