@@ -809,6 +809,17 @@ static int backend_blend_equation_ok(const MiniGLRixBackend *backend,
            (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_BLEND_EQUATION) != 0U;
 }
 
+/* A colour mask that keeps some of red, green and blue and writes others
+ * needs the image's COLOR_MASK: an older image masks whole bytes of the
+ * RGB565 pixel, and red, green and blue share those bytes (with green
+ * masked, red was not written either). All of them or none is exact on any
+ * image; alpha is not stored. */
+static int backend_color_mask_ok(const MiniGLRixBackend *backend, uint32_t color_mask)
+{
+    return (color_mask & 7U) == 0U || (color_mask & 7U) == 7U ||
+           (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_COLOR_MASK) != 0U;
+}
+
 static int texture_la_class(uint8_t klass)
 {
     return klass == ZZ9K_MGL_TEXCLASS_LUMINANCE ||
@@ -1334,7 +1345,8 @@ static int backend_multitexture_supported(const MiniGLRixBackend *backend)
                ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
     if ((state->enabled_flags & required) != required ||
         (state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) != 0U ||
-        (state->color_mask & 7U) != 7U ||
+        ((state->color_mask & 7U) != 7U &&
+         (backend->driver.texture_cap & RIX_DRV_TEXTURE_CAP_COLOR_MASK) == 0U) ||
         state->tex_env_mode[1] != GL_MODULATE ||
         (state->depth_func != ZZ9K_MGL_WIRE_LEQUAL &&
          state->depth_func != ZZ9K_MGL_WIRE_EQUAL &&
@@ -4396,12 +4408,7 @@ int minigl_rix_backend_begin_draw(MiniGLRixBackend *backend, uint16_t width,
         !backend_stencil_target_valid(backend, width, height))
         return 0;
     mapped_state = backend->state;
-    /* RasterIX applies the colour mask to whole bytes of the RGB565 pixel,
-     * and red, green and blue share those bytes: with green masked on a
-     * direct P96 target, red was not written either.  Only all of red,
-     * green and blue or none of them is exact; alpha is not stored. */
-    if ((mapped_state.color_mask & 7U) != 0U &&
-        !backend_full_rgb_mask(mapped_state.color_mask)) {
+    if (!backend_color_mask_ok(backend, mapped_state.color_mask)) {
         backend->reject_stage = MINIGL_RIX_REJECT_STATE;
         return 0;
     }

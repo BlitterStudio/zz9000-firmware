@@ -1397,6 +1397,8 @@ static uint32_t scene_texture_cap(const char *name)
         return RIX_DRV_TEXTURE_CAP_TEXEL_LA;
     if (strcmp(name, "blend_equation") == 0)
         return RIX_DRV_TEXTURE_CAP_BLEND_EQUATION;
+    if (strcmp(name, "color_mask") == 0)
+        return RIX_DRV_TEXTURE_CAP_COLOR_MASK;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -2816,6 +2818,75 @@ static void submit_blend_equation(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE color_mask: colour masks that keep some of red, green and blue. A
+ * smooth opaque quad covers the middle of a coloured clear, then eight
+ * vertical strips with their own colour and alpha at every corner are drawn
+ * over it, each with a colour mask: red, green or blue alone, red and green,
+ * green and blue, red and blue (no blending), and red and blue and green alone
+ * with SRC_ALPHA, ONE_MINUS_SRC_ALPHA blending. A last quad is drawn with the
+ * full mask and blending off. The image reports COLOR_MASK, so every draw is
+ * a RasterIX draw. A masked component keeps the destination's RGB565 value,
+ * so the unblended strips match the CPU frame exactly where the colour
+ * interpolation does.
+ */
+#define COLOR_MASK_DRAWS 10U
+
+static void submit_color_mask(mw_ctx *c)
+{
+    static uint8_t packet[16384];
+    static const float base[4][4] = {
+        { 0.9f, 0.1f, 0.3f, 1.0f }, { 0.2f, 0.8f, 0.1f, 1.0f },
+        { 0.1f, 0.3f, 0.95f, 1.0f }, { 0.6f, 0.6f, 0.6f, 1.0f }
+    };
+    static const float strip[4][4] = {
+        { 0.7f, 0.2f, 0.5f, 0.25f }, { 0.1f, 0.9f, 0.4f, 0.9f },
+        { 0.5f, 0.5f, 0.05f, 0.6f }, { 0.95f, 0.35f, 0.8f, 0.1f }
+    };
+    static const float plain[4][4] = {
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f },
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f }
+    };
+    static const struct {
+        uint32_t mask[4];
+        uint32_t blend;
+    } strips[8] = {
+        { { 1U, 0U, 0U, 1U }, 0U }, { { 0U, 1U, 0U, 1U }, 0U },
+        { { 0U, 0U, 1U, 1U }, 0U }, { { 1U, 1U, 0U, 1U }, 0U },
+        { { 0U, 1U, 1U, 1U }, 0U }, { { 1U, 0U, 1U, 1U }, 0U },
+        { { 1U, 0U, 1U, 1U }, 1U }, { { 0U, 1U, 0U, 0U }, 1U },
+    };
+    static const uint32_t full[4] = { 1U, 1U, 1U, 1U };
+    uint8_t *q = packet_init(packet, 2U + 4U * 8U + 3U);
+    unsigned index;
+
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.15f);
+    mw_put_bef(q + 16, 0.45f);
+    mw_put_bef(q + 20, 0.7f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_colour_quad(&q, -0.95f, -0.7f, 0.95f, 0.7f, base);
+    for (index = 0U; index < 8U; ++index) {
+        const float x0 = -0.9f + 0.225f * (float)index;
+
+        put_state_u32(&q, MW_BLEND, strips[index].blend);
+        put_blend_factors(&q, 0x0302U, 0x0303U);
+        put_state_words(&q, MW_COLOR_MASK, strips[index].mask, 4U);
+        put_colour_quad(&q, x0, -0.9f, x0 + 0.2f, 0.9f, strip);
+    }
+    put_state_words(&q, MW_COLOR_MASK, full, 4U);
+    put_state_u32(&q, MW_BLEND, 0U);
+    put_colour_quad(&q, -0.2f, -0.15f, 0.2f, 0.15f, plain);
+    assert((size_t)(q - packet) <= sizeof(packet));
+    packet_finish(packet, q);
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2839,6 +2910,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "replace_rgb_alpha") == 0) submit_replace_rgb_alpha(c);
     else if (strcmp(name, "replace_rgb_border") == 0) submit_replace_rgb_border(c);
     else if (strcmp(name, "blend_equation") == 0) submit_blend_equation(c);
+    else if (strcmp(name, "color_mask") == 0) submit_color_mask(c);
     else assert(!"unknown scene");
 }
 
@@ -2992,6 +3064,11 @@ static void capture_scene(const char *directory, const char *name)
     if (strcmp(name, "blend_equation") == 0) {
         /* Every quad is a RasterIX draw, none a CPU draw. */
         assert(minigl_raster_draws_hardware() == BLEND_EQUATION_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "color_mask") == 0) {
+        /* Every quad is a RasterIX draw, none a CPU draw. */
+        assert(minigl_raster_draws_hardware() == COLOR_MASK_DRAWS);
         assert(minigl_raster_draws_software() == 0U);
     }
     if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
@@ -3174,7 +3251,7 @@ int main(int argc, char **argv)
         "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
         "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
-        "blend_equation"
+        "blend_equation", "color_mask"
     };
     size_t index;
 

@@ -734,11 +734,13 @@ static void paint_reference_op(uint16_t *frame, const RixTriangle *triangle,
                 case REF_SOLID:
                     *pixel = color565;
                     break;
+                /* The masked components keep the destination's RGB565
+                 * bits: green is bits 10:5, blue bits 4:0. */
                 case REF_MASK_G:
-                    *pixel = (uint16_t)((*pixel & 0x00ffU) | (color565 & 0xff00U));
+                    *pixel = (uint16_t)((*pixel & ~0x07e0U) | (color565 & 0x07e0U));
                     break;
                 case REF_MASK_B:
-                    *pixel = (uint16_t)((*pixel & 0xff00U) | (color565 & 0x00ffU));
+                    *pixel = (uint16_t)((*pixel & ~0x001fU) | (color565 & 0x001fU));
                     break;
                 case REF_BLEND_LM:
                     *pixel = blend_lightmap_over(*pixel);
@@ -895,9 +897,10 @@ static int build_lm(RixTriangle *triangles, size_t *count)
     return add_triangle(triangles, count, &v0, &v1, &v2);
 }
 
-/* ef-mask: two disjoint byte-asymmetric triangles drawn with byte-granular
- * write masks.  The first keeps only the G color-mask bit (RGB565 high
- * byte, strobes 2'b10), the second only B (low byte, strobes 2'b01). */
+/* ef-mask: two disjoint byte-asymmetric triangles drawn with partial colour
+ * masks.  The first writes only green, the second only blue; red and the
+ * other component keep the destination's value, and the pixel is written
+ * whole (strobes 2'b11). */
 static int build_maskblend(RixTriangle *triangles, size_t *count)
 {
     RixVertex g0 = vertex(220.0f, 140.0f, 0.5f, 0x848284ffU, 0.0f, 0.0f);
@@ -1552,10 +1555,10 @@ static int emit_lightmap_pass(RixCmdWriter *writer, const RixTriangle *triangles
     return 1;
 }
 
-/* ef-mask: draw with a byte-granular color mask.  mask_g keeps only the G
- * bit (RGB565 high byte, per-lane strobes 2'b10), mask_b only B (low byte,
- * 2'b01).  Blending and logic ops stay off, so this isolates the masked
- * write path. */
+/* ef-mask: draw with a partial colour mask.  mask_g writes only green,
+ * mask_b only blue; the fragment pipeline reads the destination for the
+ * other components and the pixel is written whole.  Blending and logic ops
+ * stay off, so this isolates the masked write path. */
 static int emit_masked_triangles(RixCmdWriter *writer, const RixTriangle *triangles,
                                  size_t first, size_t triangle_count,
                                  uint8_t mask_g, uint8_t mask_b)

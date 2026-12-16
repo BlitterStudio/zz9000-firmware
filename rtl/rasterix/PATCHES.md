@@ -471,8 +471,9 @@ reordering, seeds 1-4).
   bytes whose components were enabled.
 - Change: the EF core drives the write strobes from the reduced per-component strobe, G for the high byte and B
   for the low byte, as the EF did before. A mask without R, G and B still writes nothing.
-- Verification: the `ef-mask` scene (G-only and B-only masks) renders its reference frame again; with the
-  upstream `&` it rendered only the clear colour.
+- Since the colour mask change below, the render core sets every component's strobe when any of red, green and
+  blue is enabled, so the two byte strobes of a pixel are always equal and a partial mask no longer writes one
+  byte. The EF core's wiring is unchanged.
 
 ## Upstream changes of 3e2ee5a that replace local changes
 
@@ -916,3 +917,34 @@ reordering, seeds 1-4).
   in RasterIX; the blender's longest path ends at its select-stage registers and comes from the fragment FIFO's
   ready logic, as before.
 
+
+## Colour mask per component
+
+- Files: `RasterIX/PerFragmentPipeline.v`, `RasterIX/RasterIXRenderCore.v`.
+- Patch: `patches/0012-ef-stencil-write-mask.patch`, which holds the whole diffs of both files.
+- Hazard: the render core turned the colour mask into one write strobe per component, and the EF core writes the
+  RGB565 pixel with two byte strobes: green's for the high byte and blue's for the low byte (see "EF colour writes
+  keep byte strobes"). Red, green and blue share those bytes, so a mask that keeps some of them and writes others
+  is not exact: with green masked, red was not written either, and with only red enabled nothing was. MiniGL kept
+  every draw with such a mask on the CPU; GLBench's `fill.colormask` (green off) and the red/cyan glasses of its
+  swarm scene are such draws.
+- Change: (1) The per-fragment pipeline keeps the destination colour beside the blend (a three-cycle delay of
+  the colour the pipeline already reads) and, in its write-back stage, takes each component the mask disables from
+  the destination and each one it enables from the blended or logic-op result. (2) The render core reads the
+  destination when blending is on, as before, or when the mask enables some of red, green and blue but not all of
+  them. (3) Every component's write strobe is set when any of red, green and blue is enabled, so the pixel is
+  written whole or not at all. The alpha bit does not count: RGB565 stores no alpha. RGB565 expands to the
+  pipeline's 8 bits by repeating the high bits and narrows by truncation, so a kept component returns to the
+  framebuffer unchanged.
+- Default behaviour: a mask with red, green and blue all on or all off writes what it did before, and reads the
+  destination only when blending is on. Clears do not go through the per-fragment pipeline: one with a partial
+  mask now writes the whole pixel instead of the strobe bytes, and MiniGL keeps such clears on the CPU as before.
+  The wrapper reports bit 6 (`COLOR_MASK`) of CSR `0x58`; MiniGL sends a partial mask only then.
+- Verification: `test/rasterix/run_per_fragment_mask_sim.sh` (Verilator) streams 6,144 fragments with random
+  clock-enable gaps through all sixteen masks under blending off, `ONE, ZERO` and `ONE, ONE` adds, `MIN`, `MAX`
+  and the `XOR` logic op, against an integer model; the previous `PerFragmentPipeline.v` fails 3,484 of them. The
+  `ef-mask` scene (green alone and blue alone over the byte-asymmetric clear) matches its analytic reference, now
+  written for kept components, in every pixel, and every scene fails if a colour write has the byte strobes `01`
+  or `10`. Under `run_tp_scenes.py --expect refs/frames.sha256` the other 20 scenes with a digest render their
+  frames unchanged. The
+  `color_mask` capture scene replays within one RGB565 step of the CPU frame (see `test/rix_xsim/README.md`).

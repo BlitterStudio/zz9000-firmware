@@ -40,7 +40,7 @@ indication.
 | `ef-lm` | Two-pass lightmap: white textured base, then `ZERO,SRC_COLOR` with the uniform `0x8410` lightmap page | 8x8 white page, then the 8x8 lightmap page. |
 | `ef-stress` | Read-channel stress: 40 large overlapping triangles in shuffled depth order (`LESS`, depth writes), then six disjoint `ZERO,SRC_COLOR` lightmap triangles with the depth test still on | 256x256 RGB565 texture of uniform 64x64 blocks (zero/full channels, UVs 4 texels inside each block) so the texture cache keeps missing; then the 8x8 lightmap page. |
 | `ef-texenv` | TexEnv operand timing: one triangle with `MODULATE` (gradient texel x interpolated primary colour) under a second `INTERPOLATE` triangle using the constant env colour. | 64x64 RGB565 per-texel gradient page; reference frame is the committed RTL-derived baseline `refs/ef-texenv_ref.ppm.gz` (perspective texture-coordinate interpolation is not bit-exactly reproducible in C). |
-| `ef-mask` | Directed partial byte-mask writes: a G-only color mask (RGB565 high byte, strobes `10`) and a B-only mask (low byte, `01`) over the byte-asymmetric red clear; the regression for the WSTRB pair swap of `swap_rgb565_strobes`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
+| `ef-mask` | Directed partial colour masks: a G-only and a B-only colour mask over the byte-asymmetric red clear. The fragment pipeline keeps red and the other component from the destination and the pixel is written whole (strobes `11`); with the byte swap on it also covers the read unswap. Every scene fails if any write has the byte-granular strobes `01` or `10`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-blendbe` | Directed non-symmetric blend destination: flat `0x8410` base pass, then the `ZERO,SRC_COLOR` lightmap multiply against it; the regression for the read unswap (`color_axi_rdata`). | 8x8 white page for the base pass, then the 8x8 lightmap page. |
 | `ef-logicbe` | Directed fragment logic op: flat `0x8410` base pass, then an XOR logic op (feature bit `RIX_FEATURE_LOGIC`, op 10) against it; also depends on the read unswap. | 8x8 white texture; texenv uses primary colour. |
 | `ef-band` | The `ef-probe` and `ef-s4` geometry over two flat triangles that cover the target right of x = 16, sent the way the firmware sends a target above 0xfffff pixels: three 640x160 bands, each with its own resolution, colour and depth addresses and `MEMSET`, and every triangle moved into the bands it reaches by `rix_band_triangle()`. The frame must equal the analytic reference of the whole-target triangles. | Enabled with the 8x8 white texture; texenv uses primary colour. |
@@ -253,8 +253,8 @@ run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
-`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border` and
-`blend_equation` directories (only the named ones
+`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation` and
+`color_mask` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -345,6 +345,21 @@ interpolation differs. `compare_frames.py` also counts 6 coverage
 mismatches; they are pixels at the right edge of the base quad whose colour
 is one step from the clear colour, not missing or extra pixels.
 `blended_quad` on the same RTL is still bit-exact.
+
+`color_mask` runs under an image that reports `COLOR_MASK` (CSR `0x58` bit
+6). A smooth opaque quad covers the middle of a coloured clear, then eight
+vertical strips with their own colour and alpha at every corner are drawn
+over it, each with a colour mask: red, green or blue alone, red and green,
+green and blue, red and blue without blending, then red and blue, and green
+alone, with `SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA` blending. A last quad is
+drawn with the full mask. The capture asserts ten RasterIX draws and no CPU
+draw. On the 2026-12-16 replay (`LATENCY=2`) every channel was within one
+RGB565 step of the CPU frame: 9,461 pixels (3.1%) one step off in R5, 12,385
+(4.0%) in G6 and 8,573 (2.8%) in B5, means 0.031, 0.040 and 0.028 steps.
+`compare_frames.py` counts 581 coverage
+mismatches; each is one step in a single channel that decides whether a
+pixel equals the clear colour, 560 of them green, mostly in the blended
+green-only strip where it covers the clear.
 
 `secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
 flat quad drawn a second time where it already is, untextured. Every
@@ -555,8 +570,11 @@ three regressions are covered by the real service streams.
 TMU0 `REPLACE`, so the frame shows exactly which texel reached the filter. They
 have no analytic reference. `refs/frames.sha256` holds the SHA-256 of the
 frame of every `tp-*` scene and every `ef-*` scene except `ef-lm-tmu2`, as
-rendered by the RTL before the texture reader lane forwarding;
-`run_tp_scenes.py --expect refs/frames.sha256` requires byte-identical frames.
+rendered by the RTL before the texture reader lane forwarding, except
+`ef-mask`: since the colour mask keeps the destination's components (see
+`rtl/rasterix/PATCHES.md`), its digest is the frame that equals its analytic
+reference; `run_tp_scenes.py --expect refs/frames.sha256` requires
+byte-identical frames.
 
 | Scene | Workload |
 | --- | --- |

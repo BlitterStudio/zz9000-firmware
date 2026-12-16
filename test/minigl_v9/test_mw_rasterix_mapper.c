@@ -798,6 +798,16 @@ static void test_texture_env_modes(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_BLEND;
+    /* Green masked: both passes keep it on an image with COLOR_MASK; an
+     * older image masks whole bytes, so the draw stays on the CPU. */
+    state.color_mask = 0xdU;
+    backend.driver.texture_cap &= ~RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    backend.driver.texture_cap |= RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.color_mask = 7U;
     state.tex_env_mode[1] = 0x2101U;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
@@ -5965,6 +5975,56 @@ static void test_rasterix_blend_equations(void)
     printf("PASS: test_rasterix_blend_equations\n");
 }
 
+/* A colour mask that keeps some of red, green and blue goes to RasterIX on an
+ * image that reports COLOR_MASK, with the mask bits as GL gave them; an older
+ * image masks whole bytes of the RGB565 pixel, so such a draw stays on the
+ * CPU. All of red, green and blue, or none of them, is exact on any image. */
+static void test_rasterix_color_mask(void)
+{
+    static const uint32_t masks[][4] = {
+        { 1U, 0U, 1U, 1U }, { 1U, 0U, 0U, 1U }, { 0U, 1U, 0U, 0U },
+        { 0U, 1U, 1U, 1U }, { 1U, 1U, 0U, 0U }, { 0U, 0U, 1U, 1U },
+        { 1U, 1U, 1U, 0U }, { 0U, 0U, 0U, 1U },
+    };
+    unsigned cap, index, i;
+
+    for (cap = 0U; cap < 2U; ++cap) {
+        for (index = 0U; index < sizeof(masks) / sizeof(masks[0]); ++index) {
+            const uint32_t *m = masks[index];
+            unsigned rgb = (m[0] << 2) | (m[1] << 1) | m[2];
+            unsigned want = (m[0] << 3) | (m[1] << 2) | (m[2] << 1) | m[3];
+            int hardware = cap || rgb == 0U || rgb == 7U;
+            mw_ctx *c = wrap_open(cap ? RIX_DRV_TEXTURE_CAP_COLOR_MASK : 0U);
+            struct sec_result r;
+
+            sec_state(c, MW_COLOR_MASK, m, 4U);
+            r = sec_run(c, s_sec_quad, 6U);
+            if (!hardware) {
+                if (r.hardware != 0U || r.software != 1U || s_sec_tri_count != 0U) {
+                    fprintf(stderr, "FAIL mask %u%u%u%u without the capability: hw=%u sw=%u\n",
+                            (unsigned)m[0], (unsigned)m[1], (unsigned)m[2], (unsigned)m[3],
+                            r.hardware, r.software);
+                    assert(0);
+                }
+                wrap_close(c);
+                continue;
+            }
+            sec_expect_hardware(&r, 1U, "colour mask");
+            assert(s_sec_tri_count == 2U);
+            for (i = 0U; i < s_sec_tri_count; ++i) {
+                if (sec_color_mask(&s_sec_tri[i]) != want) {
+                    fprintf(stderr, "FAIL mask %u%u%u%u: fragment=%08x\n",
+                            (unsigned)m[0], (unsigned)m[1], (unsigned)m[2], (unsigned)m[3],
+                            (unsigned)s_sec_tri[i].fragment);
+                    assert(0);
+                }
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_color_mask\n");
+}
+
 /* A frame of many alternating two-pass draws, textured and not, plus plain
  * draws that follow one, must fit the command buffer accounting: no draw is
  * refused, and every secondary-colour draw sends the same number of
@@ -7870,6 +7930,7 @@ int main(void)
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
     test_rasterix_blend_equations();
+    test_rasterix_color_mask();
     test_rasterix_combine_extension();
     test_rasterix_cube_faces();
     test_rasterix_cube_review_findings();
