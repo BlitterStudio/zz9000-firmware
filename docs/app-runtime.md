@@ -1113,8 +1113,8 @@ MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
 `AAR_INFOF_SHARED_COHERENT`. The minor 7 words: `code_limit` and `code_used`
 as described under [Code regions](#code-regions); `time_resolution_ns` 3,
 because `aar_time_us` reads the Cortex-A9 global timer, which counts at half
-the 666.67 MHz CPU clock; `time_call_ns` from `ZZAPP_TIME_CALL_NS`, 0 (unknown)
-until a card measurement is recorded there; `app_cores` 1.
+the 666.67 MHz CPU clock; `time_call_ns` 600 (rounded from 597 ns per call
+measured by C-TIME.14 on the ZZ9000); `app_cores` 1.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
 returns the app's own copy of `aar_ext_zz9000`: `gl_bind_flags` (a veneer),

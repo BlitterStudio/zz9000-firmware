@@ -62,12 +62,11 @@
 #define ZZAPP_LOG_UART_PER_SEC 8u
 #define ZZAPP_ENTRY_FPSCR      0u
 
-/* aar_info timing words. aar_time_us reads the Cortex-A9 global timer, which
- * counts at CPU/2 = 333.33 MHz: one tick is 3 ns. ZZAPP_TIME_CALL_NS is the
- * typical cost of one aar_time_us call as measured on a card, 0 while there
- * is no measurement. Apps run on core 1 only. */
+/* aar_time_us reads the Cortex-A9 global timer at CPU/2 (333.33 MHz).
+ * C-TIME.14 measured 597 ns per call on the ZZ9000; round to 600 ns.
+ * Apps run on core 1 only. */
 #define ZZAPP_TIME_RESOLUTION_NS 3u
-#define ZZAPP_TIME_CALL_NS     0u
+#define ZZAPP_TIME_CALL_NS     600u
 #define ZZAPP_APP_CORES        1u
 
 /*
