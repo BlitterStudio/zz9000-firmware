@@ -82,7 +82,9 @@ operations require a nonzero request ID. Multi-byte fields are big-endian
 and names are NUL-padded to 16 bytes. Every reply except `BLOCK_LIST`'s and
 `BLOCK_CREATE_STATUS`'s is an `AAR_E_*` code as a 32-bit word at 0; the
 status is `OK`, `BAD_REQUEST` (`AAR_E_INVAL`), `NOT_FOUND` (`AAR_E_NOENT`),
-`BUSY` (`AAR_E_BUSY`) or `IO_ERROR`.
+`BUSY` (`AAR_E_BUSY`) or `IO_ERROR` for every other code. Read the word at 0
+for those: `CREATE` of a taken name, for example, is `IO_ERROR` with
+`AAR_E_EXIST`.
 
 | Operation | Code | Request | Reply |
 | --- | --- | --- | --- |

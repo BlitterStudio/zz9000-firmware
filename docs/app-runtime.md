@@ -166,7 +166,10 @@ for reset-time cache handling.
 The core-1 private timer gives apps a 5 ms quantum. The scheduler first runs
 due system work: SDK tasks, MiniGL service, launcher work, and audio feeding.
 It then selects the runnable app thread with the smallest virtual run time,
-described below. In an overload window, the scheduler limits service work
+described below. Block-store work for an app is the exception: it takes
+that app's turn (see "Block stores" under
+[Images, events, files and services](#images-events-files-and-services)).
+In an overload window, the scheduler limits service work
 so runnable apps share a 5% floor on core 1. The floor applies to the group;
 it does not guarantee 5% to each app.
 [Card measurements under MiniGL and audio load](https://github.com/BlitterStudio/zz9000-firmware/issues/330)
