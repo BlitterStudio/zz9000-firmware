@@ -1271,6 +1271,340 @@ static void test_dynamic_presence_and_relocation_targets(void)
     assert(refusal_failures == 0U);
 }
 
+/* ---- Streaming the file into the frames ---------------------------------- */
+
+/* A byte of file offset `i` that differs between nearby megabytes. */
+static uint8_t stream_byte(uint32_t i)
+{
+    return (uint8_t)((i * 2654435761U) >> 24);
+}
+
+/* The `bytes` app bytes from image offset `offset` equal `src`, read frame
+ * by frame. */
+static int app_equal(uint32_t offset, const uint8_t *src, uint32_t bytes)
+{
+    while (bytes) {
+        uint32_t room = (1U << 20) - (offset & ((1U << 20) - 1U));
+        uint32_t n = bytes < room ? bytes : room;
+
+        if (memcmp(app_memory(0U, offset), src, n) != 0)
+            return 0;
+        offset += n;
+        src += n;
+        bytes -= n;
+    }
+    return 1;
+}
+
+/* LOAD_BEGIN, the file and LOAD_END to their end. Each LOAD_CHUNK pass that
+ * copies copies at most one chunk. */
+static int stream_load(const uint8_t *image, uint32_t bytes)
+{
+    uint32_t off;
+    int rc;
+
+    assert(zzapp_loader_begin() == AAR_OK);
+    for (off = 0U; off < bytes;) {
+        uint32_t n = bytes - off < LOADER_UPLOAD_CHUNK_BYTES ? bytes - off :
+                     LOADER_UPLOAD_CHUNK_BYTES;
+
+        do {
+            rc = zzapp_loader_chunk(off, image + off, n);
+            if (zzapp_test_loader_work_last_kind() == TEST_WORK_KIND_COPY)
+                assert(zzapp_test_loader_work_last_bytes() <=
+                       LOADER_UPLOAD_CHUNK_BYTES);
+        } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+        if (rc != AAR_OK)
+            return rc;
+        off += n;
+    }
+    do {
+        rc = zzapp_loader_end();
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    return rc;
+}
+
+/* A PT_LOAD whose file bytes run past 16 MiB, the old staging size: every
+ * byte lands in its frame, across frame boundaries. */
+static void test_load_past_16_mib(void)
+{
+    const uint32_t filesz = (17U << 20) + 4096U;
+    const uint32_t bytes = LOAD_OFF + filesz;
+    uint8_t *image = malloc(bytes);
+    uint32_t i;
+
+    assert(image != NULL);
+    zzapp_boot_init();
+    make_image(image);
+    put32(image + PHOFF + 16U, filesz);
+    put32(image + PHOFF + 20U, filesz + 64U);
+    for (i = 0U; i < filesz; i++)
+        image[LOAD_OFF + i] = stream_byte(i);
+    assert(stream_load(image, bytes) == AAR_OK);
+    assert(app_equal(LOAD_OFF, image + LOAD_OFF, filesz));
+    for (i = 0U; i < 64U; i++)
+        assert(app_memory(0U, LOAD_OFF + filesz + i)[0] == 0U);
+    /* 18 image frames and the stack. */
+    assert(zzapp_proc_slot(0U)->memory.committed == (19U << 20));
+    zzapp_loader_release();
+    free(image);
+}
+
+/* The chunks come in file order; one at another offset, or the same one
+ * again, is refused and changes nothing. */
+static void test_chunks_in_file_order(void)
+{
+    uint8_t image[IMAGE_BYTES];
+    int rc;
+
+    zzapp_boot_init();
+    make_reloc_image(image, 1);
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_chunk(0U, image, 0x80U) == AAR_OK);
+    assert(test_loader_chunk(0x100U, image + 0x100U, 0x80U) == AAR_E_INVAL);
+    assert(test_loader_chunk(0U, image, 0x80U) == AAR_E_INVAL);
+    assert(test_loader_chunk(0x40U, image + 0x40U, 0x80U) == AAR_E_INVAL);
+    assert(test_loader_chunk(0x80U, image + 0x80U, IMAGE_BYTES - 0x80U) ==
+           AAR_OK);
+    do {
+        rc = zzapp_loader_end();
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    assert(rc == AAR_OK);
+    assert(get32(app_memory(0U, LOAD_OFF)) ==
+           zzapp_test_arena_card() + LOAD_OFF);
+    zzapp_loader_release();
+}
+
+/* Sections no PT_LOAD maps (debug data, a symbol table) cost nothing: a file
+ * whose trailing 20 MiB are not loaded loads, and commits only the image
+ * frame and the stack. */
+static void test_large_trailing_section(void)
+{
+    const uint32_t bytes = IMAGE_BYTES + (20U << 20);
+    uint8_t *image = malloc(bytes);
+    uint32_t i;
+
+    assert(image != NULL);
+    zzapp_boot_init();
+    make_reloc_image(image, 1);
+    for (i = IMAGE_BYTES; i < bytes; i++)
+        image[i] = stream_byte(i);
+    assert(stream_load(image, bytes) == AAR_OK);
+    assert(zzapp_proc_slot(0U)->memory.committed == (2U << 20));
+    assert(get32(app_memory(0U, LOAD_OFF)) ==
+           zzapp_test_arena_card() + LOAD_OFF);
+    zzapp_loader_release();
+    free(image);
+}
+
+/* LOAD_BEGIN, then `stop` loader calls (each LOAD_CHUNK or LOAD_END call,
+ * IN_PROGRESS steps included), the first chunk `first` bytes long so the
+ * headers complete in the second. Returns 1 when the load finished first. */
+static int load_steps(const uint8_t *image, uint32_t bytes, uint32_t first,
+                      uint32_t stop, uint32_t *chunk_steps)
+{
+    uint32_t steps = 0U;
+    uint32_t off = 0U;
+    int rc;
+
+    *chunk_steps = 0U;
+    assert(zzapp_loader_begin() == AAR_OK);
+    while (off < bytes) {
+        uint32_t n = off == 0U ? first : bytes - off;
+
+        if (n > LOADER_UPLOAD_CHUNK_BYTES)
+            n = LOADER_UPLOAD_CHUNK_BYTES;
+        if (steps++ == stop)
+            return 0;
+        rc = zzapp_loader_chunk(off, image + off, n);
+        if (rc == ZZAPP_LOADER_IN_PROGRESS) {
+            (*chunk_steps)++;
+            continue;
+        }
+        assert(rc == AAR_OK);
+        off += n;
+    }
+    for (;;) {
+        if (steps++ == stop)
+            return 0;
+        rc = zzapp_loader_end();
+        if (rc != ZZAPP_LOADER_IN_PROGRESS)
+            break;
+    }
+    assert(rc == AAR_OK);
+    return 1;
+}
+
+/* An abort after any step of a load (before the headers are in, after the
+ * frames are allocated, after the head bytes are copied, while chunks stream,
+ * in every LOAD_END pass) gives back the pool, the ledger and the commit. */
+static void test_abort_at_each_streaming_step(void)
+{
+    const uint32_t bytes = (2U << 20) + 0x200U;
+    uint8_t *image = malloc(bytes);
+    uint32_t stop;
+    uint32_t most_chunk_steps = 0U;
+
+    assert(image != NULL);
+    memset(image, 0, bytes);
+    make_reloc_image(image, 1);
+    load0_from_file_start(image, bytes, bytes + (1U << 20));
+    for (stop = 0U;; stop++) {
+        uint32_t pool_used;
+        uint32_t ledger_free;
+        uint32_t chunk_steps;
+
+        zzapp_boot_init();
+        pool_used = host_card_pool_used();
+        ledger_free = zzapp_loader_pool_free();
+        if (load_steps(image, bytes, 40U, stop, &chunk_steps)) {
+            zzapp_loader_release();
+            break;
+        }
+        if (chunk_steps > most_chunk_steps)
+            most_chunk_steps = chunk_steps;
+        assert(zzapp_loader_abort() == AAR_OK);
+        assert(zzapp_loader_state() == ZZAPP_ST_IDLE);
+        assert(zzapp_proc_slot(0U)->memory.committed == 0U);
+        assert(host_card_pool_used() == pool_used);
+        assert(zzapp_loader_pool_free() == ledger_free);
+        /* A new load on the same record starts clean. */
+        assert(load_steps(image, bytes, 40U, UINT32_MAX, &chunk_steps));
+        zzapp_loader_release();
+        assert(host_card_pool_used() == pool_used);
+    }
+    /* The headers, the frame allocation and the head copy each took a
+     * LOAD_CHUNK pass of their own. */
+    assert(most_chunk_steps == 3U);
+    free(image);
+}
+
+/* A PT_NOTE no PT_LOAD covers, past the head buffer: it is kept beside the
+ * frames, and its descriptor (two MiB of heap) applies. */
+static void test_note_beyond_head_outside_loads(void)
+{
+    const uint32_t note_off = 0x18000U;
+    const uint32_t bytes = note_off + TEST_NOTE_BYTES + 0x1000U;
+    uint8_t *image = calloc(1U, bytes);
+
+    assert(image != NULL);
+    zzapp_boot_init();
+    make_image(image);
+    memcpy(image + note_off, image + NOTE_OFF, TEST_NOTE_BYTES);
+    memset(image + NOTE_OFF, 0, TEST_NOTE_BYTES);
+    test_note_set(image + note_off, TEST_NOTE_W_MIN_HEAP_MIB, 2U);
+    put32(image + PHOFF + 32U + 4U, note_off);
+    assert(stream_load(image, bytes) == AAR_OK);
+    assert(zzapp_proc_slot(0U)->heap_frame_count == 2U);
+    zzapp_loader_release();
+    free(image);
+}
+
+/* The program header table must end inside the head buffer. */
+static void test_phdrs_beyond_head(void)
+{
+    const uint32_t bytes = 0x12000U;
+    uint8_t *image = calloc(1U, bytes);
+
+    assert(image != NULL);
+    /* Inside the head the same headers load. */
+    zzapp_boot_init();
+    make_image(image);
+    (void)grow_phdrs(image, ZZAPP_LOAD_HEAD_BYTES - 4U * 32U);
+    assert(stream_load(image, bytes) == AAR_OK);
+    zzapp_loader_release();
+    zzapp_boot_init();
+    make_image(image);
+    (void)grow_phdrs(image, ZZAPP_LOAD_HEAD_BYTES - 4U * 32U + 4U);
+    assert(stream_load(image, bytes) == AAR_E_INVAL);
+    assert(zzapp_loader_state() == ZZAPP_ST_IDLE);
+    assert(zzapp_proc_slot(0U)->memory.committed == 0U);
+    free(image);
+}
+
+/* Segments that cannot be placed (two PT_LOADs overlap) leave nothing in the
+ * frames, yet the note inside a PT_LOAD is still read: a note error is
+ * reported before the segment error, as the checks have always run. */
+static void test_note_error_with_unplaceable_segments(void)
+{
+    uint8_t image[IMAGE_BYTES];
+    uint8_t *ph;
+
+    zzapp_boot_init();
+    make_image(image);
+    load0_from_file_start(image, LOAD_OFF + 4U, LOAD_OFF + 8U);
+    ph = grow_phdrs(image, 0x120U) + 3U * 32U;
+    put32(ph + 0U, 1U);                   /* PT_LOAD over the first one */
+    put32(ph + 8U, 0x80U);
+    put32(ph + 20U, 0x100U);
+    put32(ph + 24U, 6U);
+    assert(stream_load(image, IMAGE_BYTES) == AAR_E_INVAL);
+    zzapp_boot_init();
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_PROFILE, AAR_PROFILE_A64);
+    assert(stream_load(image, IMAGE_BYTES) == AAR_E_PROFILE);
+    zzapp_boot_init();
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_PROFILE, AAR_PROFILE_A32);
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_GROUPS_REQUIRED, 0x80000000U);
+    assert(stream_load(image, IMAGE_BYTES) == AAR_E_NOGROUP);
+    assert(zzapp_proc_slot(0U)->memory.committed == 0U);
+}
+
+/* A 64 MiB stack loads; 16 bytes more is refused. The stack sits below the
+ * code areas with an unmapped 1 MiB guard below it, and the heap stops at
+ * the guard. */
+static void test_large_stack_below_code_area(void)
+{
+    const uint32_t stack = 64U << 20;
+    uint8_t image[IMAGE_BYTES];
+    zzapp_proc_t *proc;
+    uint32_t phys;
+    uint32_t room;
+
+    launcher_memory_limit = 0U;
+    host_card_pool_reset(512U << 20);
+    zzapp_boot_init();
+    make_image(image);
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_STACK_BYTES, stack + 16U);
+    assert(load_end(image) == AAR_E_INVAL);
+
+    zzapp_boot_init();
+    make_image(image);
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_STACK_BYTES, stack);
+    assert(load_end(image) == AAR_OK);
+    proc = zzapp_proc_slot(0U);
+    assert(proc->stack_bytes == stack && proc->stack_frame_count == 64U);
+    assert(proc->memory.committed == (65U << 20));
+    assert(proc->stack_top == ZZAPP_CODE_RW_OFFSET);
+    assert(proc->stack_base == ZZAPP_CODE_RW_OFFSET - stack);
+    assert(proc->heap_limit == proc->stack_base - (1U << 20));
+    /* Every stack frame is mapped, the guard below it is not. */
+    assert(zzapp_as_user_phys(&proc->as, ZZAPP_AS_WINDOW_BASE +
+                              proc->stack_base, &phys));
+    assert(zzapp_as_user_phys(&proc->as, ZZAPP_AS_WINDOW_BASE +
+                              proc->stack_top - 4U, &phys));
+    assert(!zzapp_as_user_phys(&proc->as, ZZAPP_AS_WINDOW_BASE +
+                               proc->heap_limit, &phys));
+    /* The heap grows up to the guard and no further: the commit limit would
+     * take another frame, the range does not. */
+    room = proc->heap_limit - proc->heap_break;
+    assert(zzapp_proc_heap_grow(room, NULL) == AAR_OK);
+    assert(proc->heap_break == proc->heap_limit);
+    assert(proc->memory.committed + (1U << 20) <= proc->memory.limit);
+    assert(zzapp_proc_heap_grow(1U << 20, NULL) == AAR_E_NOMEM);
+    /* The host build counts aar_heap_grow's commit without frames. Take it
+     * back and map the frames the card's heap_grow maps: the last one ends
+     * at the guard, which stays unmapped. */
+    proc->memory.committed -= room;
+    assert(zzapp_loader_heap_grow(room) == AAR_OK);
+    assert(zzapp_as_user_phys(&proc->as, ZZAPP_AS_WINDOW_BASE +
+                              proc->heap_limit - 4U, &phys));
+    assert(!zzapp_as_user_phys(&proc->as, ZZAPP_AS_WINDOW_BASE +
+                               proc->heap_limit, &phys));
+    zzapp_loader_release();
+    assert(zzapp_proc_slot(0U)->memory.committed == 0U);
+    host_card_pool_reset(256U << 20);
+}
+
 int main(void)
 {
     uint8_t image[IMAGE_BYTES];
@@ -1301,6 +1635,14 @@ int main(void)
     test_dynamic_presence_and_relocation_targets();
     test_note_v1_load_rules();
     test_api_version_after_image_validation();
+    test_load_past_16_mib();
+    test_chunks_in_file_order();
+    test_large_trailing_section();
+    test_abort_at_each_streaming_step();
+    test_note_beyond_head_outside_loads();
+    test_phdrs_beyond_head();
+    test_note_error_with_unplaceable_segments();
+    test_large_stack_below_code_area();
     zzapp_boot_init();
     make_image(image);
     assert(zzapp_loader_begin() == AAR_OK);
