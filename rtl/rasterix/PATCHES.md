@@ -897,6 +897,22 @@ reordering, seeds 1-4).
   `MAX`, the unused codes 5 to 7 and blending off, against an integer model. Mutations that compute
   `REVERSE_SUBTRACT` as `SUBTRACT`, swap `MIN` for `MAX`, drop the clamp at zero or drop the rounding constant of a
   difference each fail it. The `blend_equation` capture scene replays in xsim within one RGB565 step of the CPU frame
-  except 4 pixels (see `test/rix_xsim/README.md`), and `blended_quad` stays bit-exact.
-- Cost: BLEND_EQUATION_COST
+  except 4 pixels (see `test/rix_xsim/README.md`), and `blended_quad` stays bit-exact. `run_tp_scenes.py --expect
+  refs/frames.sha256` (latency 2) passes all 22 scenes; the 21 with a digest render exactly that frame.
+- Cost: the timing sweep of `5e064172` (Vivado 2018.3, stencil builds) passed for zorro3-aga (C28) on `Default`
+  and for zorro3 (E7M) on `Explore` (`Default` missed the pixel-clock floor at -0.071 ns there). The trilinear rows
+  are the E7M and C28 builds of the section above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 with trilinear (`ExtraTimingOpt`) | 33,750 | 46,320 | 12,663 (95.21%) | 87 | 79.5 | 0.265 ns | | 0.208 ns |
+  | C28 with blend equations (`Default`) | 33,983 | 46,352 | 12,939 (97.29%) | 87 | 79.5 | 0.100 ns | 0.177 ns | 0.100 ns |
+  | E7M with trilinear | 33,809 | 46,318 | 12,927 (97.20%) | 87 | 79.5 | 0.322 ns | | 0.157 ns |
+  | E7M with blend equations (`Explore`) | 33,904 | 46,358 | 12,818 (96.38%) | 87 | 79.5 | 0.261 ns | 0.112 ns | 0.112 ns |
+
+  `ColorBlender` is 212 LUTs, 60 registers and 6 DSPs in both builds, and the RasterIX instance is 12,582 LUTs and
+  13,753 registers (C28; 12,485 and 13,719 in the E7M trilinear build). The worst `clk_fpga_0` path of the C28
+  build lies in the AXI protocol converter between `S_AXI_HP3` and the interconnect (`axi_interconnect_4`), not
+  in RasterIX; the blender's longest path ends at its select-stage registers and comes from the fragment FIFO's
+  ready logic, as before.
 
