@@ -1479,6 +1479,7 @@ void zzapp_kernel_idle_begin(zzapp_kernel_t *kernel)
 		kernel->service_ticks += elapsed;
 		kernel->service_in_window += elapsed;
 	}
+	kernel->system_us += elapsed_us;
 	kernel->idle = 1U;
 	smp_local_irq_restore(irq_state);
 }
@@ -1915,6 +1916,7 @@ zzapp_arm_frame_t *zzapp_kernel_switch_frame(zzapp_kernel_t *kernel,
 			else {
 				kernel->service_ticks += elapsed;
 				kernel->service_in_window += elapsed;
+				kernel->system_us += elapsed_us;
 			}
 		}
 	}
@@ -1980,6 +1982,26 @@ void zzapp_kernel_charge_work(zzapp_kernel_t *kernel, uint32_t pid,
 	irq_state = smp_local_irq_save();
 	charge_vruntime(thread, elapsed_us);
 	smp_local_irq_restore(irq_state);
+}
+
+uint64_t zzapp_kernel_system_time_us(const zzapp_kernel_t *kernel)
+{
+	uint32_t irq_state;
+	uint64_t total;
+	uint64_t now;
+
+	if (!kernel)
+		return 0U;
+	irq_state = smp_local_irq_save();
+	total = kernel->system_us;
+	if (kernel->slice_valid && !kernel->idle &&
+	    zzapp_kernel_current_thread() < 0) {
+		now = zzapp_kernel_now_us();
+		if (now > kernel->slice_started_us)
+			total += now - kernel->slice_started_us;
+	}
+	smp_local_irq_restore(irq_state);
+	return total;
 }
 
 static void wake_api_waiters(zzapp_kernel_t *kernel)

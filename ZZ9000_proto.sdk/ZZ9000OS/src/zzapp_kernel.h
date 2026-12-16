@@ -331,6 +331,10 @@ typedef struct {
 	 * charged to a context. */
 	uint64_t slice_started_us;
 	uint32_t slice_valid;
+	/* Microseconds the system thread held the core, up to slice_started_us
+	 * (the idle core excluded); zzapp_kernel_system_time_us adds the open
+	 * interval. */
+	uint64_t system_us;
 	/* Monotonic lower bound of the virtual run time of the runnable
 	 * threads: the reference of a start or a wake when none is runnable. */
 	uint64_t vfloor;
@@ -556,6 +560,11 @@ void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
  * run `elapsed_us`. A stopped app or a pid that is not live is left alone. */
 void zzapp_kernel_charge_work(zzapp_kernel_t *kernel, uint32_t pid,
 		uint64_t elapsed_us);
+/* The system thread's run time so far in microseconds, the interval it is
+ * in now included when it holds the core. Two readings taken by the system
+ * thread differ by its own run time between them, not by the time an app
+ * ran after a tick took the core from it. */
+uint64_t zzapp_kernel_system_time_us(const zzapp_kernel_t *kernel);
 void zzapp_kernel_stack_paint(uint8_t *stack, uint32_t bytes);
 uint32_t zzapp_kernel_stack_used(const uint8_t *stack, uint32_t bytes);
 

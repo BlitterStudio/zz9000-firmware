@@ -1036,6 +1036,15 @@ static uint64_t now_us(void)
 	return zzapp_host_time_us();
 }
 
+/* Without the kernel (the standalone suites) the system thread is never
+ * preempted, so its run time is the clock. */
+__attribute__((weak)) uint64_t zzapp_kernel_system_time_us(
+	const zzapp_kernel_t *kernel)
+{
+	(void)kernel;
+	return now_us();
+}
+
 static void report_rejected_app_op(uint16_t opcode, const char *reason)
 {
 #ifndef ZZAPP_HOST_TEST
@@ -4534,11 +4543,14 @@ void zzapp_services_block_execute(uint32_t channel)
 		return;
 	/* The transfer polls the SD card on core 1 while the app is parked;
 	 * it is the app's run time, or a loop of calls would take the core
-	 * from every other app (issue #464). */
-	start = now_us();
+	 * from every other app (issue #464). Only the system thread's own
+	 * time counts: an app that a tick put on the core meanwhile is
+	 * charged for its run already. */
+	start = zzapp_kernel_system_time_us(zzapp_runtime_kernel());
 	bstore_execute(ch, bstore_buffers[channel]);
 	zzapp_kernel_charge_work(zzapp_runtime_kernel(), ch->pid,
-				 now_us() - start);
+				 zzapp_kernel_system_time_us(zzapp_runtime_kernel()) -
+				 start);
 	bstore_publish(ch, BSTORE_DONE);
 	ring_core1();
 }

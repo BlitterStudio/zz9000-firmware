@@ -956,11 +956,15 @@ static void test_block_io_app_does_not_starve_a_spinner(void)
 				sim_run_for(&g_sim, until - clock_us);
 		}
 		if (parked && clock_us >= post_at) {
+			uint64_t start;
+
 			sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_DOORBELL);
 			CHECK(zzapp_kernel_current_thread() == -1);
+			start = zzapp_kernel_system_time_us(&g_sim.kernel);
 			sim_run_for(&g_sim, job_us);
 			jobs_us += job_us;
-			zzapp_kernel_charge_work(&g_sim.kernel, 1U, job_us);
+			zzapp_kernel_charge_work(&g_sim.kernel, 1U,
+				zzapp_kernel_system_time_us(&g_sim.kernel) - start);
 			CHECK(zzapp_kernel_wake(&g_sim.kernel, 1U,
 						ZZAPP_WAKE_READY) == 0);
 			sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
@@ -986,6 +990,35 @@ static void test_block_io_app_does_not_starve_a_spinner(void)
 	CHECK(THREAD(g_sim.kernel, 5U).vruntime == 0U);
 	zzapp_kernel_charge_work(&g_sim.kernel, 5U, job_us);
 	CHECK(THREAD(g_sim.kernel, 5U).vruntime == 0U);
+}
+
+/* The system thread's run time leaves out what an app ran after a tick took
+ * the core from it in the middle of a job, and what the idle core spent. */
+static void test_system_time_leaves_out_preemption(void)
+{
+	static const uint32_t pair[] = { 1U, 1U };
+	uint64_t start;
+
+	sim_start(&g_sim, pair, 2U);
+	zzapp_kernel_service_due(&g_sim.kernel);
+	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_TICK);
+	CHECK(zzapp_kernel_current_thread() == -1);
+	start = zzapp_kernel_system_time_us(&g_sim.kernel);
+	sim_run_for(&g_sim, 500U);
+	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 500U);
+	/* A tick with no service due gives the core to an app. */
+	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_TICK);
+	CHECK(zzapp_kernel_current_thread() >= 0);
+	sim_run_for(&g_sim, 1000U);
+	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 500U);
+	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_DOORBELL);
+	CHECK(zzapp_kernel_current_thread() == -1);
+	sim_run_for(&g_sim, 300U);
+	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 800U);
+	zzapp_kernel_idle_begin(&g_sim.kernel);
+	sim_run_for(&g_sim, 2000U);
+	zzapp_kernel_idle_end(&g_sim.kernel);
+	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 800U);
 }
 
 /* Runnable peers do not swap faster than the granularity: with a service pass
@@ -1555,6 +1588,8 @@ int main(int argc, char **argv)
 		 argv);
 	run_case("chatty", test_chatty_app_preempts_once_per_wake, argc, argv);
 	run_case("block_io", test_block_io_app_does_not_starve_a_spinner, argc,
+		 argv);
+	run_case("system_time", test_system_time_leaves_out_preemption, argc,
 		 argv);
 #if ZZAPP_PERF_COUNTERS
 	run_case("sched_split", test_sched_counters_split_the_time, argc, argv);
