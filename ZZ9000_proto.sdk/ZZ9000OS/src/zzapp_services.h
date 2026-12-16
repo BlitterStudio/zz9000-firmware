@@ -203,6 +203,8 @@ int zzapp_services_block_available(void);
  * BLOCK_JOB_RELEASE for an ended app's stores; 0 when none does. Never
  * touches the card. */
 int zzapp_services_block_next(uint32_t *kind, uint32_t *channel);
+/* The app whose request is posted on `channel`, or ZZAPP_PID_NONE. */
+uint32_t zzapp_services_block_owner(uint32_t channel);
 /* Core 1, in the job: runs the channel's posted request and publishes the
  * reply; closes (and flushes) an ended app's stores and frees its channel. */
 void zzapp_services_block_execute(uint32_t channel);

@@ -919,106 +919,165 @@ static void test_interactive_app_runs_when_woken(void)
 	check_interactive(8U, 200U, 1000U, 100U);
 }
 
-/* An app that loops on synchronous block-store calls (issue #464): it runs
- * run_us, posts a request and parks. After core 0's poll (poll_us of the
- * spinner) the doorbell puts the system thread on the core, which spends
- * job_us polling the SD card for the app, charges that to the app as the
- * services do, and wakes it. A tick pass comes every CARD_TICK_US. The
- * spinner beside it keeps half of the core, and the block app with its
- * transfers the other half. */
-static void test_block_io_app_does_not_starve_a_spinner(void)
+/* App 1 loops on synchronous block-store calls (issues #464, #469): it runs
+ * 100 us, posts a request and parks. 100 us later (core 0's poll) the
+ * doorbell asks for the system thread, which, once on the core, does job_us
+ * of work for app 1 between zzapp_kernel_work_begin and _end and wakes it.
+ * A tick every CARD_TICK_US marks service due, as the card's timer does; a
+ * service pass outside the work takes no time. App 0 spins. Time moves in
+ * 100 us steps. While each job runs, app 1's virtual run time grows by the
+ * job's own run time and nothing else: the time app 0 ran in between is
+ * app 0's. Returns app 0's run during the jobs and the jobs' wall time. */
+static void run_block_io(sim_t *sim, uint64_t total_us, uint64_t job_us,
+			 uint64_t *a_in_jobs, uint64_t *job_wall,
+			 uint64_t *job_run)
 {
 	static const uint32_t pair[] = { 1U, 1U };
-	const uint64_t total = 4ULL * 1000000U;
-	const uint64_t run_us = 100U;
-	const uint64_t poll_us = 20U;
-	const uint64_t job_us = 1700U;
-	uint64_t next_tick = CARD_TICK_US;
+	const uint64_t dt = 100U;
+	uint64_t b_left = 100U;
 	uint64_t post_at = 0U;
-	uint64_t jobs_us = 0U;
-	uint64_t b_share;
+	uint64_t work_left = 0U;
+	uint64_t job_start = 0U;
+	uint64_t vr_start = 0U;
 	int parked = 0;
+	int pending = 0;
+	int in_work = 0;
 
-	sim_start(&g_sim, pair, 2U);
-	while (clock_us < total) {
-		if (zzapp_kernel_current_thread() == 1 && !parked) {
-			sim_run_for(&g_sim, run_us);
-			CHECK(zzapp_kernel_block(&g_sim.kernel, 1U) == 0);
-			sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
-			parked = 1;
-			post_at = clock_us + poll_us;
-		} else {
-			uint64_t until = next_tick;
+	sim_start(sim, pair, 2U);
+	*a_in_jobs = 0U;
+	*job_wall = 0U;
+	*job_run = 0U;
+	while (clock_us < total_us) {
+		int cur = zzapp_kernel_current_thread();
 
-			if (parked && post_at < until)
-				until = post_at;
-			if (until > clock_us)
-				sim_run_for(&g_sim, until - clock_us);
+		sim_run_for(sim, dt);
+		if (in_work && cur == 0)
+			*a_in_jobs += dt;
+		if (cur == 1) {
+			b_left -= dt;
+			if (b_left == 0U) {
+				CHECK(zzapp_kernel_block(&sim->kernel, 1U) == 0);
+				sim_step(sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
+				parked = 1;
+				post_at = clock_us + 100U;
+				b_left = 100U;
+			}
+		} else if (cur == -1 && in_work) {
+			*job_run += dt;
+			work_left -= dt;
+			if (work_left == 0U) {
+				zzapp_kernel_work_end(&sim->kernel);
+				CHECK(THREAD(sim->kernel, 1U).vruntime - vr_start ==
+				      job_us * ZZAPP_KERNEL_VRUNTIME_SCALE);
+				*job_wall += clock_us - job_start;
+				in_work = 0;
+				CHECK(zzapp_kernel_wake(&sim->kernel, 1U,
+							ZZAPP_WAKE_READY) == 0);
+				sim_step(sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
+			}
 		}
 		if (parked && clock_us >= post_at) {
-			uint64_t start;
-
-			sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_DOORBELL);
-			CHECK(zzapp_kernel_current_thread() == -1);
-			start = zzapp_kernel_system_time_us(&g_sim.kernel);
-			sim_run_for(&g_sim, job_us);
-			jobs_us += job_us;
-			zzapp_kernel_charge_work(&g_sim.kernel, 1U,
-				zzapp_kernel_system_time_us(&g_sim.kernel) - start);
-			CHECK(zzapp_kernel_wake(&g_sim.kernel, 1U,
-						ZZAPP_WAKE_READY) == 0);
-			sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
 			parked = 0;
+			pending = 1;
+			sim_step(sim, 0U, ZZAPP_KERNEL_DISPATCH_DOORBELL);
 		}
-		if (clock_us >= next_tick) {
-			sim_pass(&g_sim, -1);
-			next_tick += CARD_TICK_US;
+		if (clock_us % CARD_TICK_US == 0U) {
+			zzapp_kernel_service_due(&sim->kernel);
+			sim_step(sim, 0U, ZZAPP_KERNEL_DISPATCH_TICK);
+		}
+		if (zzapp_kernel_current_thread() == -1 && !in_work) {
+			if (pending) {
+				pending = 0;
+				in_work = 1;
+				work_left = job_us;
+				job_start = clock_us;
+				vr_start = THREAD(sim->kernel, 1U).vruntime;
+				zzapp_kernel_work_begin(&sim->kernel, 1U);
+			} else {
+				sim_step(sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
+			}
 		}
 	}
-	b_share = g_sim.ran_us[1] + jobs_us;
+}
+
+/* Short jobs, as 4 KiB transfers make: the spinner keeps half of the core,
+ * and the block app with its transfers the other half (issue #464). */
+static void test_block_io_app_does_not_starve_a_spinner(void)
+{
+	const uint64_t total = 4ULL * 1000000U;
+	uint64_t a_in_jobs;
+	uint64_t job_wall;
+	uint64_t job_run;
+	uint64_t b_share;
+
+	run_block_io(&g_sim, total, 1700U, &a_in_jobs, &job_wall, &job_run);
+	b_share = g_sim.ran_us[1] + job_run;
 	if (g_sim.ran_us[0] * 100U < clock_us * 45U ||
 	    b_share * 100U < clock_us * 45U)
 		printf("spinner %llu us, block app %llu us + %llu us of jobs, "
 		       "of %llu us\n", (unsigned long long)g_sim.ran_us[0],
 		       (unsigned long long)g_sim.ran_us[1],
-		       (unsigned long long)jobs_us,
+		       (unsigned long long)job_run,
 		       (unsigned long long)clock_us);
 	CHECK(g_sim.ran_us[0] * 100U >= clock_us * 45U);
 	CHECK(b_share * 100U >= clock_us * 45U);
-	CHECK(g_sim.ran_us[0] + b_share == clock_us);
-	/* A charge for a pid that is not running changes nothing. */
-	CHECK(THREAD(g_sim.kernel, 5U).vruntime == 0U);
-	zzapp_kernel_charge_work(&g_sim.kernel, 5U, job_us);
+}
+
+/* One job that takes a second, as an SD card does now and then: the spinner
+ * still gets its half while it runs, not the service floor (issue #469). */
+static void test_long_block_job_shares_the_core(void)
+{
+	uint64_t a_in_jobs;
+	uint64_t job_wall;
+	uint64_t job_run;
+
+	run_block_io(&g_sim, 6ULL * 1000000U, 1000000U, &a_in_jobs, &job_wall,
+		     &job_run);
+	if (a_in_jobs * 100U < job_wall * 40U)
+		printf("spinner %llu us of %llu us of jobs\n",
+		       (unsigned long long)a_in_jobs,
+		       (unsigned long long)job_wall);
+	CHECK(job_wall != 0U);
+	CHECK(a_in_jobs * 100U >= job_wall * 40U);
+	/* Work for nobody charges nobody and gives way to nobody. */
 	CHECK(THREAD(g_sim.kernel, 5U).vruntime == 0U);
 }
 
-/* The system thread's run time leaves out what an app ran after a tick took
- * the core from it in the middle of a job, and what the idle core spent. */
-static void test_system_time_leaves_out_preemption(void)
+/* A thread kept off the core by the API lock is owed that time: its wake
+ * keeps its virtual run time. A block on anything else is clamped. */
+static void test_lock_wait_keeps_its_credit(void)
 {
 	static const uint32_t pair[] = { 1U, 1U };
-	uint64_t start;
+	uint64_t vr;
+	int i;
 
 	sim_start(&g_sim, pair, 2U);
-	zzapp_kernel_service_due(&g_sim.kernel);
-	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_TICK);
-	CHECK(zzapp_kernel_current_thread() == -1);
-	start = zzapp_kernel_system_time_us(&g_sim.kernel);
-	sim_run_for(&g_sim, 500U);
-	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 500U);
-	/* A tick with no service due gives the core to an app. */
-	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_TICK);
-	CHECK(zzapp_kernel_current_thread() >= 0);
-	sim_run_for(&g_sim, 1000U);
-	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 500U);
-	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_DOORBELL);
-	CHECK(zzapp_kernel_current_thread() == -1);
-	sim_run_for(&g_sim, 300U);
-	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 800U);
-	zzapp_kernel_idle_begin(&g_sim.kernel);
-	sim_run_for(&g_sim, 2000U);
-	zzapp_kernel_idle_end(&g_sim.kernel);
-	CHECK(zzapp_kernel_system_time_us(&g_sim.kernel) - start == 800U);
+	CHECK(zzapp_kernel_current_thread() == 0);
+	CHECK(zzapp_kernel_api_lock(&g_sim.kernel, 0U) == 0);
+	CHECK(zzapp_kernel_api_lock(&g_sim.kernel, 1U) == -1);
+	CHECK(zzapp_kernel_block(&g_sim.kernel, 1U) == 0);
+	vr = THREAD(g_sim.kernel, 1U).vruntime;
+	for (i = 0; i < 200; i++)
+		sim_step(&g_sim, CARD_TICK_US, ZZAPP_KERNEL_DISPATCH_TICK);
+	CHECK(zzapp_kernel_current_thread() == 0);
+	CHECK(zzapp_kernel_api_unlock(&g_sim.kernel, 0U) == 0);
+	CHECK(THREAD(g_sim.kernel, 1U).state == ZZAPP_THREAD_RUNNABLE);
+	CHECK(THREAD(g_sim.kernel, 1U).vruntime == vr);
+	CHECK(THREAD(g_sim.kernel, 0U).vruntime - vr >=
+	      900000ULL * ZZAPP_KERNEL_VRUNTIME_SCALE);
+	/* The waiter has the lock next. */
+	sim_step(&g_sim, 0U, ZZAPP_KERNEL_DISPATCH_VOLUNTARY);
+	CHECK(zzapp_kernel_current_thread() == 1);
+	CHECK(zzapp_kernel_api_lock(&g_sim.kernel, 1U) == 0);
+	CHECK(zzapp_kernel_api_unlock(&g_sim.kernel, 1U) == 0);
+
+	sim_start(&g_sim, pair, 2U);
+	CHECK(zzapp_kernel_block(&g_sim.kernel, 1U) == 0);
+	for (i = 0; i < 200; i++)
+		sim_step(&g_sim, CARD_TICK_US, ZZAPP_KERNEL_DISPATCH_TICK);
+	CHECK(zzapp_kernel_wake(&g_sim.kernel, 1U, ZZAPP_WAKE_READY) == 0);
+	CHECK(THREAD(g_sim.kernel, 1U).vruntime ==
+	      THREAD(g_sim.kernel, 0U).vruntime - WAKE_CREDIT);
 }
 
 /* Runnable peers do not swap faster than the granularity: with a service pass
@@ -1589,8 +1648,8 @@ int main(int argc, char **argv)
 	run_case("chatty", test_chatty_app_preempts_once_per_wake, argc, argv);
 	run_case("block_io", test_block_io_app_does_not_starve_a_spinner, argc,
 		 argv);
-	run_case("system_time", test_system_time_leaves_out_preemption, argc,
-		 argv);
+	run_case("block_long", test_long_block_job_shares_the_core, argc, argv);
+	run_case("lock_wait", test_lock_wait_keeps_its_credit, argc, argv);
 #if ZZAPP_PERF_COUNTERS
 	run_case("sched_split", test_sched_counters_split_the_time, argc, argv);
 	run_case("sched_park", test_sched_counters_split_parks_by_cause, argc,

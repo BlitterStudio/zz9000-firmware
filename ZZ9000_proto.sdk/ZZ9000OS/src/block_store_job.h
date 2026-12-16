@@ -77,9 +77,26 @@ int block_store_job_submit(const struct block_store_job *job);
 /* ---- Core 1 ------------------------------------------------------------- */
 
 /* Runs a TASKQ_OP_BSTORE task; the result is in the channel or the create
- * state, so the completion carries none. */
+ * state, so the completion carries none. A channel request, a create step
+ * and an administration op run through scheduler_core1_run_unlocked; the
+ * release of an ended app's channel lets its record go and keeps the lock. */
 uint16_t block_store_job_run(const void *params, uint8_t *result,
 			     uint32_t *result_len);
+
+/* No app: the work of a create step or an administration op. */
+#define BLOCK_JOB_NO_OWNER 0xffffffffu
+
+/* Core 1, in a job, which holds the kernel's system lock: runs fn(arg)
+ * without the lock and takes it back. The SD card can take most of a second
+ * for one operation, and an app's API call must not wait for that. The work
+ * touches only the channel's request and reply (its app leaves them alone
+ * until DONE), the stores and FatFs, which nothing but these jobs uses on
+ * core 1. `owner` is the app the work is for: its run time is charged to
+ * that app, and it takes its turn against the other apps as that app would
+ * (zzapp_kernel_work_begin). BLOCK_JOB_NO_OWNER is ZZAPP_PID_NONE. The
+ * firmware's is in scheduler_arm.c; without it fn just runs. */
+void scheduler_core1_run_unlocked(uint32_t owner, void (*fn)(void *),
+				  void *arg);
 
 /* Runs administration op `op` (BLOCK_ADMIN_*) from its params and writes
  * the reply (BLOCK_ADMIN_REPLY_BYTES at most). Returns the SDK_STATUS_*. */

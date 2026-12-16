@@ -227,7 +227,9 @@ not divided by the weight because a credit of one quantum at the app's own
 weight is smaller than a weight-1 neighbour's quantum: in the model, an
 interactive weight-8 app that blocks for 0.1 ms next to a spinner would hand
 over a full quantum and lose the 5 ms it ran ahead at each wake, and get
-67 % of the core instead of its 8/9 share.
+67 % of the core instead of its 8/9 share. An app that waited for the API
+lock is the exception: it wanted the core and the lock holder kept it off,
+so its wake keeps its own value and it gets back the run time it is owed.
 A yield puts the app behind a runnable peer for the next pick, even if the
 app's value is the smallest, when the peer is entitled to the core: its
 value is not above the yielder's by more than the wake granularity at the
@@ -1085,13 +1087,19 @@ had the card. A call validates its arguments in the order the standard
 gives the codes, copies the data through a 64 KiB bounce buffer of one of
 four request channels, and parks (`LIST` shows it as a file wait); the job
 does the transfer and wakes the app. The transfer polls the SD card, so
-core 1 is busy for the whole of it, and the scheduler counts the system
-thread's run time in the job as run time of the app that asked
-(`zzapp_kernel_charge_work`). An app that loops on block calls therefore
-gets its share of the core, transfers included, and an app beside it keeps
-the rest. An app holds a channel
-while it has a store open, a ticket outstanding or a call in progress,
-so at most four apps use block stores at once; a fifth gets `AAR_E_NOMEM` from
+core 1 is busy for the whole of it, and one operation can take most of a
+second. The job therefore runs without the kernel lock
+(`scheduler_core1_run_unlocked`), so an API call of another app does not
+wait for the card. The system thread's run time in the job counts as run
+time of the app that asked, and the job takes its turn as that app would:
+a due service pass gives way to a runnable app that lags it by more than
+the wake granularity (`zzapp_kernel_work_begin`). An app that loops on
+block calls therefore gets its share of the core, transfers included, and
+an app beside it keeps the rest, also while the card takes long. A create
+step and a `BLOCK_*` operation also run without the lock, for no app. An
+app holds a channel while it has a store open, a ticket outstanding or a
+call in progress, so at most four apps use block stores at once; a fifth
+gets `AAR_E_NOMEM` from
 `aar_block_open` or `aar_block_list`. The asynchronous calls return a
 ticket at once and the transfer runs in a job; a read's data reaches the
 app's buffer at the app's next block call. One ticket per app counts until
