@@ -73,8 +73,8 @@ $(BUILD)/a/loader_smoke: a/loader_smoke.c $(A_RUNTIME_OBJS) | $(BUILD)
 $(BUILD)/a/runtime_host_test: a/runtime_host_test.c $(A_RUNTIME_OBJS) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -o $@ $< $(A_RUNTIME_OBJS)
-# Suites that need the real card pool and commit ledger: the loader's staging
-# block is a class APP pool block, as on the card.
+# Suites that need the real card pool and commit ledger: the loader streams
+# the image into real frames of the commit ledger, as on the card.
 LOADER_INCREMENTAL_HOST_OBJS := $(BUILD)/a/zzapp_loader_incremental.o \
 	$(BUILD)/a/zzapp_host.o $(BUILD)/a/zzapp_api.o $(BUILD)/a/zzapp_kernel.o \
 	$(A_REC_OBJS)

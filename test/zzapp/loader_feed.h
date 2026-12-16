@@ -25,7 +25,7 @@ static inline int test_loader_chunk(uint32_t file_off, const void *src,
     return rc;
 }
 
-/* The whole file in chunks of ZZAPP_CHUNK_MAX: AAR_OK or the first
+/* All of the file in chunks of ZZAPP_CHUNK_MAX: AAR_OK or the first
  * refusal. */
 static inline int test_loader_feed(const uint8_t *image, uint32_t bytes)
 {

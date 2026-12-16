@@ -1670,8 +1670,8 @@ unsigned zzapp_test_retire_halt_stage;
  * and marks its number (zzapp_retire_stage_t) in the record, so a core-1
  * restart that interrupted it replays the rest:
  *   DETACHED   state RETIRING, the thread leaves the run list for good
- *   RESOURCES  host-visible blocks, API resources, loader staging and back
- *              buffer (zzapp_loader_retire_resources)
+ *   RESOURCES  host-visible blocks, API resources, loader head and side
+ *              buffers and back buffer (zzapp_loader_retire_resources)
  *   TABLES     alias extents, L2 list, L2 reserve, L1, ASID (zzapp_rec.c)
  *   COMMIT     frames returned to the ledger, host and process state cleared
  *   WIRE       services publishes IDLE, then frees the record or holds the

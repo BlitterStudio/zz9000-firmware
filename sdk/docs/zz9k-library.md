@@ -359,6 +359,16 @@ What a caller has to know:
   `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's
   FAT volume). `AARInfo.api_minor` is the lower of the card's API minor and
   the library's own.
+- `AARInfo.max_image_bytes` is 1 GiB (`ZZAPP_IMAGE_MAX_BYTES`), the largest
+  file a card that streams images into the app's memory takes. The library
+  reports it whatever the card, including older firmware that stages the
+  file and takes 16 MiB. The library reads the card's `STREAM_LOAD`
+  capability (0x100 in `AAR_ZZ9000_INFO_CAPS`) from the last `QUERY` it
+  sent (an `AARQuery`, or the first claim after it attached the card) when
+  a load begins. On a card without it the library refuses a `LOAD_CHUNK`
+  that ends past 16 MiB with `AAR_E_INVAL` before it reaches the card, so a
+  larger `AARLoadFile` or `AARLoadMemory` fails there. See
+  [Load, start and stop](../../docs/app-runtime.md#load-start-and-stop).
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
   `AARSetTags` with `AAR_TAG_SHARED_MIB` above it returns `AAR_E_INVAL`.

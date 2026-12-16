@@ -8474,7 +8474,7 @@ static void run_deferred(zzapp_rec_t *rec)
 			zzapp_xport_cb_put64(rec, AAR_CB_LOAD_BASE_HI,
 					     zzapp_loader_card());
 		/* A failed LOAD_END ends the claim: the loader dropped its
-		 * frames and staging, and the record goes through retire. */
+		 * frames and buffers, and the record goes through retire. */
 		if (rc != AAR_OK)
 			end_claim = 1;
 		break;

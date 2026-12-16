@@ -2007,7 +2007,7 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
 
 /* The image's structure, read through file_read: the head buffer holds the
  * ELF and program headers, the frames or the side buffer the rest. The
- * checks and their order are those of the loader that staged the whole
+ * checks and their order are those of the loader that staged all of the
  * file, so a refused image gets the same code. */
 static int parse_elf(struct load_image *img)
 {
