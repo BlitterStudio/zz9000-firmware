@@ -493,6 +493,14 @@ static void test_create_delete(void)
 	CHECK(block_store_close(a, AAR_BLOCK_READ) == AAR_OK);
 
 	CHECK(block_store_create_begin("NEW.IMG", 4u) == AAR_E_EXIST);
+	/* A protected store or a folder takes the name too (issue #466). */
+	CHECK(block_store_protect("NEW.IMG", 1) == AAR_OK);
+	CHECK(block_store_create_begin("NEW.IMG", 4u) == AAR_E_EXIST);
+	CHECK(block_store_protect("NEW.IMG", 0) == AAR_OK);
+	CHECK(f_mkdir("0:/AAR/BLOCK/DIR.IMG") == FR_OK);
+	CHECK(block_store_create_begin("DIR.IMG", 4u) == AAR_E_EXIST);
+	block_store_create_status(&state, &done, &total, &result, name);
+	CHECK(state == 2u && strcmp(name, "NEW.IMG") == 0);
 	CHECK(block_store_create_begin("a.b.c", 4u) == AAR_E_INVAL);
 	CHECK(block_store_create_begin("ok.img", 0u) == AAR_E_INVAL);
 	CHECK(block_store_delete("NEW.IMG") == AAR_OK);

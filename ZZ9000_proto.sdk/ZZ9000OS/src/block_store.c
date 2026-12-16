@@ -460,6 +460,11 @@ int block_store_create_begin(const char *name, uint32_t sectors)
 	fr = f_open(&create.file, path, FA_WRITE | FA_CREATE_NEW);
 	if (fr == FR_EXIST)
 		return AAR_E_EXIST;
+	/* FatFs refuses a read-only file or a folder of that name with
+	 * FR_DENIED before it checks FA_CREATE_NEW; a full folder gives
+	 * FR_DENIED too, so only a name that is there is AAR_E_EXIST. */
+	if (fr == FR_DENIED && f_stat(path, NULL) == FR_OK)
+		return AAR_E_EXIST;
 	if (fr != FR_OK)
 		return AAR_E_IO;
 	create.done = 0u;

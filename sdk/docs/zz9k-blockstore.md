@@ -68,7 +68,7 @@ a freshly formatted card keeps it in one piece.
 | `no such store (or no SD card)` | The name is not a store in `AAR/BLOCK`, or the card has no FAT volume. |
 | `in use` | An app has the store open, the card is still creating it, or the card's second core is not running or has no room for the operation. Try again later. |
 | `the store is protected` | `DELETE` of a read-only store; `UNPROTECT` it first. |
-| `a file of that name exists` | `CREATE` of a name that is taken. |
+| `a file of that name exists` | `CREATE` of a name that is taken, by a store (protected or not) or a folder. |
 | `the SD card is full` | `CREATE` ran out of space; the partial file was removed. |
 | `the file is too fragmented` | The new store needs more than 512 cluster runs; it was removed. |
 | `this firmware has no block stores` | The firmware predates block stores. |
