@@ -6,6 +6,7 @@
 #include "aar/app.h"
 #include "aar/transport.h"
 #include "zzapp_runtime.h"
+#include "loader_feed.h"
 #include "zzapp_xport.h"
 #include "aar_note_image.h"
 #include "host_card_pool.h"
@@ -419,7 +420,7 @@ static int load_end(uint8_t image[IMAGE_BYTES])
     uint32_t passes = 0U;
 
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
         if (rc == ZZAPP_LOADER_IN_PROGRESS)
@@ -459,7 +460,7 @@ static void test_large_load_is_bounded_and_exact(void)
 
         if (chunk > LOADER_UPLOAD_CHUNK_BYTES)
             chunk = LOADER_UPLOAD_CHUNK_BYTES;
-        assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
         offset += chunk;
     }
     do {
@@ -490,8 +491,9 @@ static void test_large_load_is_bounded_and_exact(void)
 static void test_uniform_megabyte_segments_map_as_sections(void)
 {
     const uint32_t text_bytes = 1U << 20;
-    const uint32_t table_off = LOAD_OFF + text_bytes;
-    const uint32_t image_bytes = table_off + 4U * 32U;
+    /* Inside the first segment and the loader's head buffer. */
+    const uint32_t table_off = 0x400U;
+    const uint32_t image_bytes = LOAD_OFF + text_bytes;
     const uint32_t section_memory = (7U << 12) | (1U << 16) |
                                     (1U << 3) | (1U << 2);
     uint8_t *image = calloc(1U, image_bytes);
@@ -526,7 +528,7 @@ static void test_uniform_megabyte_segments_map_as_sections(void)
 
         if (count > LOADER_UPLOAD_CHUNK_BYTES)
             count = LOADER_UPLOAD_CHUNK_BYTES;
-        assert(zzapp_loader_chunk(offset, image + offset, count) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, count) == AAR_OK);
         offset += count;
     }
     do {
@@ -561,8 +563,10 @@ static void test_uniform_megabyte_segments_map_as_sections(void)
 static void test_page_mapped_flush_work_is_bounded(void)
 {
     const uint32_t segment_bytes = 512U * 1024U;
-    const uint32_t table_off = LOAD_OFF + segment_bytes;
-    const uint32_t image_bytes = table_off + 4U * 32U;
+    /* Inside the segment and the loader's head buffer, after the pattern
+     * below is written. */
+    const uint32_t table_off = LOAD_OFF + 0x1000U;
+    const uint32_t image_bytes = LOAD_OFF + segment_bytes;
     uint8_t *image = malloc(image_bytes);
     const uint32_t *l1;
     uint32_t offset;
@@ -573,6 +577,8 @@ static void test_page_mapped_flush_work_is_bounded(void)
     uint8_t *load;
 
     make_image(image);
+    for (offset = 0U; offset < segment_bytes; offset++)
+        image[LOAD_OFF + offset] = (uint8_t)(offset * 29U + 17U);
     load = grow_phdrs(image, table_off);
     put32(load + 8U, 0U);
     put32(load + 16U, segment_bytes);
@@ -585,8 +591,6 @@ static void test_page_mapped_flush_work_is_bounded(void)
     put32(load + 16U, 0U);
     put32(load + 20U, segment_bytes);
     put32(load + 24U, 6U);
-    for (offset = 0U; offset < segment_bytes; offset++)
-        image[LOAD_OFF + offset] = (uint8_t)(offset * 29U + 17U);
 
     assert(zzapp_loader_begin() == AAR_OK);
     for (offset = 0U; offset < image_bytes;) {
@@ -594,7 +598,7 @@ static void test_page_mapped_flush_work_is_bounded(void)
 
         if (count > LOADER_UPLOAD_CHUNK_BYTES)
             count = LOADER_UPLOAD_CHUNK_BYTES;
-        assert(zzapp_loader_chunk(offset, image + offset, count) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, count) == AAR_OK);
         offset += count;
     }
     seen_flushes = zzapp_test_loader_flush_count();
@@ -671,7 +675,7 @@ static void test_relocation_allocation_and_zero_use_separate_passes(void)
 
         if (chunk > LOADER_UPLOAD_CHUNK_BYTES)
             chunk = LOADER_UPLOAD_CHUNK_BYTES;
-        assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
         offset += chunk;
     }
 
@@ -724,7 +728,7 @@ static void test_abort_releases_each_loader_slice(void)
 
             if (chunk > LOADER_UPLOAD_CHUNK_BYTES)
                 chunk = LOADER_UPLOAD_CHUNK_BYTES;
-            assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+            assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
             offset += chunk;
         }
         do {
@@ -776,7 +780,7 @@ static void test_relocation_validation_is_sliced(void)
 
             if (chunk > LOADER_UPLOAD_CHUNK_BYTES)
                 chunk = LOADER_UPLOAD_CHUNK_BYTES;
-            assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+            assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
             offset += chunk;
         }
         do {
@@ -845,7 +849,7 @@ static void test_relocation_passes_are_bounded_and_flushed(void)
 
         if (chunk > LOADER_UPLOAD_CHUNK_BYTES)
             chunk = LOADER_UPLOAD_CHUNK_BYTES;
-        assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
         offset += chunk;
     }
     while (rc == ZZAPP_LOADER_IN_PROGRESS) {
@@ -1275,8 +1279,6 @@ int main(void)
     aar_heap_info mem;
     host_card_pool_reset(256U << 20);
     zzapp_boot_init();
-    assert(sizeof(zzapp_proc_slot(0)->image_frames) /
-           sizeof(zzapp_proc_slot(0)->image_frames[0]) == ZZAPP_MEM_MAX_FRAMES);
     make_reloc_image(image, 1);
     assert(load_end(image) == AAR_OK);
     /* This host build uses the production address-space implementation. */
@@ -1302,7 +1304,7 @@ int main(void)
     zzapp_boot_init();
     make_image(image);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     while (zzapp_loader_end() == ZZAPP_LOADER_IN_PROGRESS)
         ;
     assert(zzapp_loader_state() == ZZAPP_ST_LOADING);
@@ -1314,7 +1316,7 @@ int main(void)
     zzapp_boot_init();
     make_image(image);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     assert(zzapp_loader_end() == ZZAPP_LOADER_IN_PROGRESS);
     assert(zzapp_loader_abort() == AAR_OK);
     assert(zzapp_test_arena_mem() == NULL);

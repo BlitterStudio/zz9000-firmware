@@ -12,9 +12,11 @@
 #define ZZAPP_AS_WINDOW_BASE 0xc0000000U
 #define ZZAPP_AS_WINDOW_END  0xe0000000U
 /*
- * Host-visible buffers live below the 1 MiB stack guard and the largest
- * permitted 1 MiB app stack at the top of the private window. The loader
- * must leave this range unmapped for private image, heap, and stack pages.
+ * Host-visible buffers live below the 1 MiB stack guard and the top 1 MiB
+ * frame of the private window, which holds an app stack of up to 1 MiB (a
+ * larger stack sits below the code areas, zzapp_stack_top in
+ * zzapp_runtime.h). The loader must leave this range unmapped for private
+ * image, heap, and stack pages.
  */
 #define ZZAPP_AS_ALIAS_BASE 0xdc000000U
 #define ZZAPP_AS_ALIAS_END  0xdfe00000U

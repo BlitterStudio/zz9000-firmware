@@ -48,14 +48,36 @@
 #endif
 #endif
 
-/* zzapp_loader_end() keeps the deferred LOAD_END request running while it
- * zeroes a private frame batch; this never crosses the mailbox ABI. */
+/* zzapp_loader_chunk() and zzapp_loader_end() keep the deferred LOAD_CHUNK
+ * or LOAD_END request running while they take a bounded step (allocating
+ * the image frames, zeroing a batch); this never crosses the mailbox ABI. */
 #define ZZAPP_LOADER_IN_PROGRESS 1
 #define ZZAPP_STACK_DEFAULT    (1u << 20)
 /* Largest stack a note may ask for on this platform (spec 2.3). */
-#define ZZAPP_STACK_MAX        (1u << 20)
+#define ZZAPP_STACK_MAX        (64u << 20)
 #define ZZAPP_STACK_MIN        (64u << 10)
+/* Stacks up to this size sit at the top of the private window, above the
+ * 1 MiB guard below the window's top frame. A larger stack sits directly
+ * below the code areas with a 1 MiB unmapped guard below it, which ends the
+ * heap range (zzapp_stack_top, zzapp_heap_limit). */
+#define ZZAPP_STACK_HIGH_MAX   (1u << 20)
+#define ZZAPP_STACK_GUARD_BYTES (1u << 20)
+#define ZZAPP_STACK_MAX_FRAMES (ZZAPP_STACK_MAX / ZZAPP_MEM_FRAME_BYTES)
+/* Frames of the window below the alias range, where the image and the heap
+ * live: neither can have more. */
+#define ZZAPP_RANGE_FRAMES \
+    ((ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE) / ZZAPP_MEM_FRAME_BYTES)
+/* The file limit of an uploaded image. The loaded content is limited by the
+ * private window and the process memory limit instead. */
 #define ZZAPP_FILE_MAX         ZZAPP_IMAGE_MAX_BYTES
+/* The loader keeps the first bytes of the file until the ELF header and the
+ * whole program header table are in; a table that ends beyond it refuses the
+ * image (AAR_E_INVAL). */
+#define ZZAPP_LOAD_HEAD_BYTES  (64u << 10)
+/* PT_NOTE and PT_DYNAMIC contents the loader cannot read from the image
+ * frames are kept beside them, at most this many bytes in all; more refuses
+ * the image (AAR_E_INVAL). */
+#define ZZAPP_LOAD_SIDE_BYTES  (16u << 10)
 #define ZZAPP_CANARY_BYTES     64u
 #define ZZAPP_IMAGE_SLACK      (64u << 10)
 #define ZZAPP_LOG_RING_PER_SEC 32u
@@ -84,6 +106,23 @@
 #define ZZAPP_CODE_RX_OFFSET \
     (ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE - ZZAPP_CODE_LIMIT_BYTES)
 #define ZZAPP_CODE_RW_OFFSET   (ZZAPP_CODE_RX_OFFSET - ZZAPP_CODE_LIMIT_BYTES)
+
+/* The window offset where the stack of `stack_commit` bytes (whole frames)
+ * ends. */
+static inline uint32_t zzapp_stack_top(uint32_t stack_commit)
+{
+    return stack_commit <= ZZAPP_STACK_HIGH_MAX ?
+           ZZAPP_MEM_PRIVATE_WINDOW_BYTES : ZZAPP_CODE_RW_OFFSET;
+}
+
+/* The window offset where the heap range ends for that stack: the alias
+ * window above a small stack, the guard below a large one. */
+static inline uint32_t zzapp_heap_limit(uint32_t stack_commit)
+{
+    return stack_commit <= ZZAPP_STACK_HIGH_MAX ?
+           ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE :
+           ZZAPP_CODE_RW_OFFSET - stack_commit - ZZAPP_STACK_GUARD_BYTES;
+}
 /* zzapp_proc_t.code[]: one live region per nonzero entry. */
 #define ZZAPP_CODE_LIVE        0x8000u
 #define ZZAPP_CODE_RWX_BIT     0x1000u
@@ -104,17 +143,17 @@ typedef struct zzapp_proc {
     uint32_t generation;
     uint32_t image_entry;
     uint32_t image_end;
-    uint32_t image_frames[ZZAPP_MEM_MAX_FRAMES];
+    uint32_t image_frames[ZZAPP_RANGE_FRAMES];
     uint32_t image_frame_count;
     uint32_t heap_base;
     uint32_t heap_start;
     uint32_t heap_break;
     uint32_t heap_limit;
-    uint32_t heap_frames[ZZAPP_MEM_MAX_FRAMES];
+    uint32_t heap_frames[ZZAPP_RANGE_FRAMES];
     uint32_t heap_frame_count;
     uint32_t stack_base;
     uint32_t stack_top;
-    uint32_t stack_frames[1];
+    uint32_t stack_frames[ZZAPP_STACK_MAX_FRAMES];
     uint32_t stack_frame_count;
     uint32_t stack_bytes;
     uint32_t host_visible_used;
@@ -159,14 +198,15 @@ void zzapp_host_yield_wait(void);
 void zzapp_host_sleep(uint32_t us);
 uint64_t zzapp_host_time_us(void);
 uint64_t zzapp_ticks_to_us(uint64_t ticks);
-/* Release every resource the loader holds for the selected record (staging,
- * frames, address space, commit) without ending the claim: the record, its
- * L2 reserve and its handle stay. */
+/* Release every resource the loader holds for the selected record (head and
+ * side buffers, frames, address space, commit) without ending the claim:
+ * the record, its L2 reserve and its handle stay. */
 void zzapp_loader_release(void);
 /* Retire stages the loader owns, called in this order by zzapp_rec_retire()
  * (and together by zzapp_loader_release()) for the selected record:
- * stage 3 returns host-visible blocks, API resources, staging and the back
- * buffer; stage 5 returns frames and clears the process and loader state.
+ * stage 3 returns host-visible blocks, API resources, the loader's head and
+ * side buffers, the relocation table and the back buffer; stage 5 returns
+ * frames and clears the process and loader state.
  * Between them the caller destroys the address space (stage 4). */
 void zzapp_loader_retire_resources(void);
 void zzapp_loader_retire_commit(void);

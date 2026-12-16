@@ -65,11 +65,16 @@
  * FAT volume for the block stores. */
 #define ZZAPP_CAP_CODEGEN          (1u << 6)
 #define ZZAPP_CAP_BLOCK            (1u << 7)
+/* LOAD_CHUNK streams the image into the app's memory: a file may be up to
+ * ZZAPP_IMAGE_MAX_BYTES. Without this bit the card stages the file and takes
+ * at most ZZAPP_IMAGE_MAX_STAGED_BYTES. */
+#define ZZAPP_CAP_STREAM_LOAD      (1u << 8)
 /* The caps every Zorro III runtime of this firmware reports; ZZAPP_CAP_BLOCK
  * is added while the block stores are available. */
 #define ZZAPP_CAPS_Z3_RUNTIME \
 	(ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO | ZZAPP_CAP_GL | \
-	 ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET | ZZAPP_CAP_CODEGEN)
+	 ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET | ZZAPP_CAP_CODEGEN | \
+	 ZZAPP_CAP_STREAM_LOAD)
 
 /* Status of a request whose handle is not the live one. Matches
  * SDK_STATUS_BAD_HANDLE. */
@@ -178,13 +183,17 @@
 #define ZZAPP_LOAD_BUFFER_BYTES    0x00012000u /* 72 KiB */
 
 /* LOAD_CHUNK: the firmware reads `length` bytes at offset 0 of the load
- * buffer and places them at `file_off` of the image. */
+ * buffer and places them at `file_off` of the image. The chunks of a load
+ * arrive in file order: each `file_off` is the number of bytes sent before
+ * it. */
 #define ZZAPP_CHUNK_FILE_OFF       0u
 #define ZZAPP_CHUNK_LENGTH         4u
 #define ZZAPP_CHUNK_REQ_BYTES      8u
 #define ZZAPP_CHUNK_MIN            1u
 #define ZZAPP_CHUNK_MAX            ZZAPP_LOAD_STAGING_BYTES
-#define ZZAPP_IMAGE_MAX_BYTES      0x01000000u
+#define ZZAPP_IMAGE_MAX_BYTES      0x40000000u
+/* The file limit of firmware without ZZAPP_CAP_STREAM_LOAD. */
+#define ZZAPP_IMAGE_MAX_STAGED_BYTES 0x01000000u
 
 /* LOAD_END replies with the status, and on a refusal the reason alone. */
 
