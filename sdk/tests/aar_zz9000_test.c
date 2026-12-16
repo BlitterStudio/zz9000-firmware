@@ -935,10 +935,14 @@ static void test_abi_and_capability_checks(void)
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
     card.abi_major = ZZAPP_ABI_MAJOR;
-    card.abi_minor = ZZAPP_ABI_MINOR - 1U;
+    /* A minor before the oldest table layout, or after this library's. */
+    card.abi_minor = AAR_API_MINOR_OLDEST - 1U;
     CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
+    card.abi_minor = ZZAPP_ABI_MINOR + 1U;
+    CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
+    CHECK(card.claims == 0U);
     card.abi_minor = ZZAPP_ABI_MINOR;
     card.caps = ZZAPP_CAP_DISPLAY;                 /* no Z3 */
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
@@ -947,6 +951,11 @@ static void test_abi_and_capability_checks(void)
     card.caps = ZZAPP_CAP_Z3;
     h = claim();
     CHECK(CLOSE(h) == AAR_OK);
+    /* A 0.6 card serves this library: minor 7 only appended. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    h = claim();
+    CHECK(CLOSE(h) == AAR_OK);
+    card.abi_minor = ZZAPP_ABI_MINOR;
 
     /* mmu.library missing: the query works, the claim is refused before it
      * reaches the card. */
@@ -1056,6 +1065,22 @@ static void test_query_and_extension(void)
     CHECK(card.calls == 1U && card.claims == 0U);
     card.caps |= ZZAPP_CAP_NET;
     CHECK(aar_core_query(&core, &info) == AAR_OK && (info.groups & AAR_GROUP_NET) != 0U);
+    /* The runtime-only groups of minor 7 come from the caps too, so the
+     * library's groups equal what aar_get_info reports on the card. */
+    CHECK((info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == 0U);
+    CHECK(info.api_minor == ZZAPP_ABI_MINOR);
+    card.caps |= ZZAPP_CAP_CODEGEN;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == AAR_GROUP_CODEGEN);
+    card.caps |= ZZAPP_CAP_BLOCK;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) ==
+              (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK));
+    /* A minor-6 card: the library reports the card's minor, not its own. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    CHECK(aar_core_query(&core, &info) == AAR_OK && info.api_minor == 6U);
+    card.abi_minor = ZZAPP_ABI_MINOR;
+    card.caps &= ~(ZZAPP_CAP_CODEGEN | ZZAPP_CAP_BLOCK);
 
     ext = aar_core_ext(&core, AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT);
     CHECK(ext != NULL && AAR_CLIENT_EXT_ZZ9000_COVERS(ext, surface_free));

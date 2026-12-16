@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "block_store.h"
 #include "zzapp_gl_contract.h"
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
@@ -47,6 +48,10 @@ _Static_assert(API_SLOT(net_socket) == 79U && API_SLOT(net_resolve) == 92U,
                "network ABI slots");
 _Static_assert(API_SLOT(requester) == 97U, "message requester ABI slot");
 _Static_assert(API_SLOT(display_set_menu) == 98U, "menu ABI slot");
+_Static_assert(API_SLOT(code_alloc) == 99U && API_SLOT(code_free) == 102U,
+               "codegen ABI slots");
+_Static_assert(API_SLOT(block_list) == 103U && API_SLOT(block_collect) == 111U,
+               "block store ABI slots");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -88,6 +93,9 @@ __attribute__((weak)) int zzapp_kernel_current_thread(void) { return -1; }
 __attribute__((weak)) zzapp_proc_t *zzapp_proc_slot(uint32_t pid)
 { (void)pid; return NULL; }
 __attribute__((weak)) const aar_api *zzapp_api_table(void) { return NULL; }
+__attribute__((weak)) int zzapp_svc_display_grant_overlaps(uint32_t address,
+                                                          uint32_t bytes)
+{ (void)address; (void)bytes; return 0; }
 #endif
 
 #define GL_STRING_FIRST 0x1f00U /* GL_VENDOR through GL_EXTENSIONS */
@@ -837,6 +845,8 @@ static inline void gl_telemetry_frontend_end(svc_state_t *st)
     { a, ZZAPP_SVC_POINTER_INOUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
 #define OUT_COUNT_LIMIT_OPT(a, n, e, max) \
     { a, ZZAPP_SVC_POINTER_OUT, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
+#define IN_COUNT_LIMIT_OPT(a, n, e, max) \
+    { a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_COUNT_LIMIT, n, e, 0U, 1U, 0U, max }
 #define IN_STRING_LIMIT_OPT(a, n) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_BOUNDED_STRING, 0U, n, 1U)
 #define IN_STRING_OPT(a) OPT(a, ZZAPP_SVC_POINTER_IN, ZZAPP_SVC_LENGTH_STRING, 0U, STRING_BYTES, 1U)
 #define OUT_PTR(a) OUT_OPTIONAL(a, sizeof(void *), 1U)
@@ -977,6 +987,38 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
     /* The bounded array and nested labels are copied by dispatch_display_menu. */
     [API_SLOT(display_set_menu)] = D(3, ZZAPP_SVC_RETURN_INT,
         IN_COUNT_OPT(1, 2, sizeof(aar_menu_entry)), N, N),
+    /* code generation: bytes is a register pair; code_sync's rx is an
+     * identity checked against the app's regions (rx, pad, bytes lo, hi),
+     * served without the API lock */
+    [API_SLOT(code_alloc)] = D(4, ZZAPP_SVC_RETURN_INT,
+        OUT_OPTIONAL(3, sizeof(aar_code_region), 1U), N, N),
+    [API_SLOT(code_sync)] = DL(4, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(code_sync_all)] = D(1, ZZAPP_SVC_RETURN_INT,
+        IN_OPT(0, sizeof(aar_code_region)), N, N),
+    [API_SLOT(code_free)] = D(1, ZZAPP_SVC_RETURN_INT,
+        IO_OPT(0, sizeof(aar_code_region)), N, N),
+    /* block stores: the sector is a uint64_t in an even register pair (id,
+     * pad, sector low and high, count, buf), and a buffer is checked for
+     * count sectors; a count above max_sectors checks nothing and the
+     * handler refuses it. The buffers are not copied here: the handler
+     * moves them through the request channel's bounce buffer. */
+    [API_SLOT(block_list)] = DN(3, OUT_COUNT_OPT(0, 1, sizeof(aar_block_info)), OUT_U32(2)),
+    [API_SLOT(block_open)] = DP(3, ZZAPP_SVC_RETURN_INT,
+        IN_STRING_LIMIT_OPT(0, AAR_BLOCK_NAME_MAX + 1U),
+        OUT_OPTIONAL(2, sizeof(aar_block_info), 1U), N),
+    [API_SLOT(block_close)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(block_read)] = D(6, ZZAPP_SVC_RETURN_INT,
+        OUT_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS), N, N),
+    [API_SLOT(block_write)] = D(6, ZZAPP_SVC_RETURN_INT,
+        IN_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS), N, N),
+    [API_SLOT(block_flush)] = D(1, ZZAPP_SVC_RETURN_INT, N, N, N),
+    [API_SLOT(block_read_async)] = D(7, ZZAPP_SVC_RETURN_INT,
+        OUT_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS),
+        OUT_U32(6), N),
+    [API_SLOT(block_write_async)] = D(7, ZZAPP_SVC_RETURN_INT,
+        IN_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS),
+        OUT_U32(6), N),
+    [API_SLOT(block_collect)] = D(2, ZZAPP_SVC_RETURN_INT, OUT_U32(1), N, N),
     /* aar_ext_zz9000.gl_bind_flags: not a table slot, the next veneer */
     [ZZAPP_SVC_EXT_GL_BIND_FLAGS] = D(2, ZZAPP_SVC_RETURN_POINTER, N, N, N)
 };
@@ -1965,6 +2007,51 @@ static int check_pointer_image(const zzapp_as_t *as, const aar_pointer *image)
                                 image->width * image->height * sizeof(uint32_t), 0);
 }
 
+static int ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b,
+                          uint64_t b_bytes)
+{
+    return a < b + b_bytes && b < a + a_bytes;
+}
+
+/* code_free's descriptor is copied in and written back (zeroed) after the
+ * call. When it lies in either view of the region it names, the call has
+ * unmapped that memory by then, so the call is refused (AAR_E_INVAL) before
+ * it runs. Checked before the pointer itself, so a descriptor in the
+ * read-only rx view gets the same answer. A descriptor whose rx word cannot
+ * be read is left to the pointer check. */
+static int code_free_in_own_region(const zzapp_proc_t *proc,
+                                   uint32_t address)
+{
+    uint32_t rx_at = address + (uint32_t)offsetof(aar_code_region, rx);
+    void *rx_word;
+    uint32_t rx;
+    uint32_t i;
+
+    if (!address || rx_at < address ||
+        zzapp_svc_check_user(&proc->as, rx_at, sizeof(void *), 0) != AAR_OK)
+        return 0;
+    memcpy(&rx_word, (const void *)(uintptr_t)rx_at, sizeof(rx_word));
+    rx = (uint32_t)(uintptr_t)rx_word;
+    for (i = 0U; i < ZZAPP_CODE_REGIONS; i++) {
+        uint16_t entry = proc->code[i];
+        uint64_t offset = (uint64_t)ZZAPP_CODE_FIRST(entry) *
+                          ZZAPP_MEM_FRAME_BYTES;
+        uint64_t bytes = (uint64_t)ZZAPP_CODE_FRAMES(entry) *
+                         ZZAPP_MEM_FRAME_BYTES;
+        uint64_t rx_view = ZZAPP_AS_WINDOW_BASE + ZZAPP_CODE_RX_OFFSET + offset;
+
+        if (!entry || rx_view != rx)
+            continue;
+        return ranges_overlap(address, sizeof(aar_code_region), rx_view,
+                              bytes) ||
+               ((entry & ZZAPP_CODE_RWX_BIT) == 0u &&
+                ranges_overlap(address, sizeof(aar_code_region),
+                               ZZAPP_AS_WINDOW_BASE + ZZAPP_CODE_RW_OFFSET +
+                               offset, bytes));
+    }
+    return 0;
+}
+
 /* heap_shrink's out pointer must not name memory the call gives back: its
  * store would land in a frame that is gone. */
 static int heap_shrink_out_overlaps(const zzapp_proc_t *proc,
@@ -2470,6 +2557,11 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
     if (!gl && number == API_SLOT(display_pointer) &&
         args[1] != AAR_POINTER_CUSTOM)
         args[2] = 0U;
+    if (status == AAR_OK && !gl && number == API_SLOT(code_free) &&
+        code_free_in_own_region(proc, args[0])) {
+        frame->r[0] = (uint32_t)AAR_E_INVAL;
+        return;
+    }
     if (status == AAR_OK)
         status = prepare_pointers(st, &proc->as, descriptor, args, copies,
                                   originals, lengths, tails);
@@ -2505,6 +2597,13 @@ static void zzapp_svc_dispatch_slow(const aar_api *api, zzapp_proc_t *proc,
     if (!gl && number == API_SLOT(heap_shrink) &&
         heap_shrink_out_overlaps(proc, args, originals)) {
         frame->r[0] = (uint32_t)AAR_E_FAULT;
+        return;
+    }
+    /* display_resize revokes the surface's mappings before the new surface
+     * is written back: the record must not lie in them. */
+    if (!gl && number == API_SLOT(display_resize) && originals[0] &&
+        zzapp_svc_display_grant_overlaps(originals[0], sizeof(aar_surface))) {
+        frame->r[0] = (uint32_t)AAR_E_INVAL;
         return;
     }
     if (!gl && number == API_SLOT(image_open) && originals[0]) {
@@ -2561,6 +2660,14 @@ static int dispatch_fast_no_lock(const aar_api *api, uint32_t number,
         value = api->time_us();
         frame->r[0] = (uint32_t)value;
         frame->r[1] = (uint32_t)(value >> 32);
+        return AAR_OK;
+    }
+    if (number == API_SLOT(code_sync)) {
+        if (!api->code_sync)
+            return AAR_E_NOSYS;
+        frame->r[0] = (uint32_t)api->code_sync(
+            (const void *)(uintptr_t)frame->r[0],
+            ((uint64_t)frame->r[3] << 32) | frame->r[2]);
         return AAR_OK;
     }
     return AAR_E_NOSYS;

@@ -354,6 +354,11 @@ What a caller has to know:
   nothing else. The card does not know about aliases a caller makes: free the
   handle after releasing them. A handle left open is reclaimed when the
   library closes `zz9k.library`.
+- `AARInfo.groups` follows the capability word of the card's `QUERY`, so it
+  equals what `aar_get_info` reports to an app on that card, including
+  `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's
+  FAT volume). `AARInfo.api_minor` is the lower of the card's API minor and
+  the library's own.
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
   `AARSetTags` with `AAR_TAG_SHARED_MIB` above it returns `AAR_E_INVAL`.
@@ -453,7 +458,7 @@ All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The se
 | Diagnostics | `0x0900` | `ZZ9K_CAP_DIAGNOSTICS` | `ZZ9KDiag*Payload` |
 | Module | `0x0a00` | `ZZ9K_CAP_MODULES` | `ZZ9KModuleStatus*Payload` |
 | Video | `0x0b00` | `ZZ9K_CAP_VIDEO_DECODE` | `ZZ9KMediaSession*Desc` |
-| App | `0x0c00` | None | Private to `aar.library` ([ARM app client](#arm-app-client)) |
+| App | `0x0c00` | None | Private to `aar.library` ([ARM app client](#arm-app-client)); the block-store operations take inline payloads ([zz9k-blockstore.md](zz9k-blockstore.md)) |
 | Console | `0x8200` | None | `ZZ9KConsoleEncodePayload` |
 
 The module service has no descriptor: `ZZ9KQueryService()` answers
@@ -475,7 +480,7 @@ AmiNetXDuo; `zz9k/abi.h` documents its request.
 | Diagnostics | `0x0900` DIAG_READ, `0x0901` DIAG_TIMING, `0x0902` DIAG_SCHED, `0x0903` DIAG_MEMORY |
 | Module | `0x0a00` MODULE_STATUS, `0x0a01` MINIGL_MODULE_ACQUIRE, `0x0a02` MINIGL_MODULE_RELEASE ([MiniGL module](../../docs/minigl-module.md)) |
 | Video | `0x0b00`–`0x0b03` reserved (retired video-session ops, answered `ZZ9K_STATUS_UNSUPPORTED`); `0x0b04`–`0x0b10` media-session begin/write/decode/audio-read/present/discard/status/audio-bind/audio-unbind/close/output-config/subpicture/refresh |
-| App | `0x0c00` QUERY, `0x0c01` CLAIM, `0x0c02` LOAD_BEGIN, `0x0c03` LOAD_CHUNK, `0x0c04` LOAD_END, `0x0c05` START, `0x0c06` STOP, `0x0c09` LIST, `0x0c0a` RELEASE, `0x0c0b` KICK |
+| App | `0x0c00` QUERY, `0x0c01` CLAIM, `0x0c02` LOAD_BEGIN, `0x0c03` LOAD_CHUNK, `0x0c04` LOAD_END, `0x0c05` START, `0x0c06` STOP, `0x0c09` LIST, `0x0c0a` RELEASE, `0x0c0b` KICK; block-store administration for `zz9k-blockstore` ([zz9k-blockstore.md](zz9k-blockstore.md)): `0x0c0c` BLOCK_LIST, `0x0c0d` BLOCK_CREATE, `0x0c0e` BLOCK_CREATE_STATUS, `0x0c0f` BLOCK_DELETE, `0x0c10` BLOCK_PROTECT |
 | Console | `0x8200` CONSOLE_ENCODE |
 
 Firmware answers an opcode it does not implement with

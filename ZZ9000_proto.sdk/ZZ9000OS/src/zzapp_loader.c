@@ -12,6 +12,9 @@
  * load_bias. DT_NEEDED, a PLT relocation table and any other relocation type
  * are refused.
  */
+#if defined(ZZAPP_HOST_TEST) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -497,6 +500,14 @@ static int host_as_unmap_frames(zzapp_as_t *as, uint32_t va, uint32_t count)
     (void)as; (void)va; (void)count;
     return 0;
 }
+static int host_as_map_code(zzapp_as_t *as, uint32_t va,
+                            const uint32_t *frames, uint32_t count,
+                            uint32_t kind)
+{
+    (void)as; (void)va; (void)frames; (void)count; (void)kind;
+    return 0;
+}
+#define zzapp_as_map_code host_as_map_code
 #define zzapp_as_create host_as_create
 #define zzapp_as_destroy host_as_destroy
 #define zzapp_as_map_frames host_as_map_frames
@@ -855,7 +866,184 @@ uint32_t zzapp_loader_pool_free(void)
 {
     return g_app_memory_ready ? zzapp_mem_free_bytes(&g_app_memory) : 0u;
 }
+
+uintptr_t zzapp_loader_code_view(uint32_t first, int rx)
+{
+    return (uintptr_t)(ZZAPP_AS_WINDOW_BASE +
+                       (rx ? ZZAPP_CODE_RX_OFFSET : ZZAPP_CODE_RW_OFFSET) +
+                       first * ZZAPP_MEM_FRAME_BYTES);
+}
+
+/* The frames come zeroed from the ledger, charged to the app's commit like
+ * heap frames. The executable view maps first: the app cannot run before
+ * this SVC returns, and by then the L1 data cache holds no dirty line of the
+ * zeroing and the instruction cache no line of an earlier owner. */
+int zzapp_loader_code_map(uint32_t first, uint32_t frames, int rwx)
+{
+    zzapp_proc_t *proc = zzapp_proc_slot(loader_pid());
+    uint32_t list[ZZAPP_CODE_SLOTS];
+    uint32_t rx = (uint32_t)zzapp_loader_code_view(first, 1);
+    uint32_t i;
+
+    if (!proc || !g_app_memory_ready || frames == 0U ||
+        frames > ZZAPP_CODE_SLOTS || first > ZZAPP_CODE_SLOTS - frames)
+        return AAR_E_NOMEM;
+    if (zzapp_mem_alloc(&g_app_memory, &proc->memory, frames, list))
+        return AAR_E_NOMEM;
+    if (zzapp_as_map_code(&proc->as, rx, list, frames,
+                          rwx ? ZZAPP_AS_CODE_RWX : ZZAPP_AS_CODE_RX))
+        goto release;
+    if (!rwx && zzapp_as_map_code(&proc->as,
+                                  (uint32_t)zzapp_loader_code_view(first, 0),
+                                  list, frames, ZZAPP_AS_CODE_RW)) {
+        (void)zzapp_as_unmap_frames(&proc->as, rx, frames);
+        goto release;
+    }
+    zzapp_as_code_fresh();
+    return AAR_OK;
+release:
+    for (i = 0U; i < frames; i++)
+        (void)zzapp_mem_release(&g_app_memory, &proc->memory, list[i]);
+    return AAR_E_NOMEM;
+}
+
+/* The frames are read back from the executable view before it goes. */
+void zzapp_loader_code_unmap(uint32_t first, uint32_t frames, int rwx)
+{
+    zzapp_proc_t *proc = zzapp_proc_slot(loader_pid());
+    uint32_t list[ZZAPP_CODE_SLOTS];
+    uint32_t rx = (uint32_t)zzapp_loader_code_view(first, 1);
+    uint32_t found = 0U;
+    uint32_t i;
+
+    if (!proc || frames == 0U || frames > ZZAPP_CODE_SLOTS ||
+        first > ZZAPP_CODE_SLOTS - frames)
+        return;
+    for (i = 0U; i < frames; i++) {
+        uint32_t phys;
+
+        if (zzapp_as_user_phys(&proc->as, rx + i * ZZAPP_MEM_FRAME_BYTES,
+                               &phys))
+            list[found++] = phys & ~(ZZAPP_MEM_FRAME_BYTES - 1u);
+    }
+    (void)zzapp_as_unmap_frames(&proc->as, rx, frames);
+    if (!rwx)
+        (void)zzapp_as_unmap_frames(&proc->as,
+                                    (uint32_t)zzapp_loader_code_view(first, 0),
+                                    frames);
+    for (i = 0U; i < found; i++)
+        (void)zzapp_mem_release(&g_app_memory, &proc->memory, list[i]);
+}
+
+void zzapp_loader_code_sync(uintptr_t address, uint32_t bytes)
+{
+    zzapp_as_code_sync((uint32_t)address, bytes);
+}
 #else
+#include <sys/mman.h>
+#include <unistd.h>
+
+/*
+ * The host harness runs apps natively, so a code area is a memfd of
+ * ZZAPP_CODE_LIMIT_BYTES mapped twice: writable and executable. An RWX
+ * region makes its part of the executable mapping writable as well. There
+ * is no ledger here; the commit is counted as heap growth counts it.
+ */
+static struct {
+    uint8_t *rw;
+    uint8_t *rx;
+} g_host_code[ZZAPP_REC_MAX_APPS];
+
+static int host_code_area(uint32_t pid)
+{
+    void *rw;
+    void *rx;
+    int fd;
+
+    if (pid >= ZZAPP_REC_MAX_APPS)
+        return -1;
+    if (g_host_code[pid].rw)
+        return 0;
+    fd = memfd_create("zzapp-code", 0);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, ZZAPP_CODE_LIMIT_BYTES) != 0) {
+        close(fd);
+        return -1;
+    }
+    rw = mmap(NULL, ZZAPP_CODE_LIMIT_BYTES, PROT_READ | PROT_WRITE,
+              MAP_SHARED, fd, 0);
+    rx = mmap(NULL, ZZAPP_CODE_LIMIT_BYTES, PROT_READ | PROT_EXEC,
+              MAP_SHARED, fd, 0);
+    close(fd);
+    if (rw == MAP_FAILED || rx == MAP_FAILED) {
+        if (rw != MAP_FAILED)
+            munmap(rw, ZZAPP_CODE_LIMIT_BYTES);
+        if (rx != MAP_FAILED)
+            munmap(rx, ZZAPP_CODE_LIMIT_BYTES);
+        return -1;
+    }
+    g_host_code[pid].rw = rw;
+    g_host_code[pid].rx = rx;
+    return 0;
+}
+
+static void host_code_release(uint32_t pid)
+{
+    if (pid >= ZZAPP_REC_MAX_APPS || !g_host_code[pid].rw)
+        return;
+    munmap(g_host_code[pid].rw, ZZAPP_CODE_LIMIT_BYTES);
+    munmap(g_host_code[pid].rx, ZZAPP_CODE_LIMIT_BYTES);
+    g_host_code[pid].rw = NULL;
+    g_host_code[pid].rx = NULL;
+}
+
+uintptr_t zzapp_loader_code_view(uint32_t first, int rx)
+{
+    uint32_t pid = loader_pid();
+
+    if (pid >= ZZAPP_REC_MAX_APPS || !g_host_code[pid].rw)
+        return 0U;
+    return (uintptr_t)((rx ? g_host_code[pid].rx : g_host_code[pid].rw) +
+                       first * ZZAPP_MEM_FRAME_BYTES);
+}
+
+int zzapp_loader_code_map(uint32_t first, uint32_t frames, int rwx)
+{
+    uint32_t pid = loader_pid();
+    size_t offset = (size_t)first * ZZAPP_MEM_FRAME_BYTES;
+    size_t bytes = (size_t)frames * ZZAPP_MEM_FRAME_BYTES;
+
+    if (frames == 0U || frames > ZZAPP_CODE_SLOTS ||
+        first > ZZAPP_CODE_SLOTS - frames || host_code_area(pid) != 0)
+        return AAR_E_NOMEM;
+    memset(g_host_code[pid].rw + offset, 0, bytes);
+    if (rwx && mprotect(g_host_code[pid].rx + offset, bytes,
+                        PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        return AAR_E_NOMEM;
+    zzapp_proc_slot(pid)->memory.committed += (uint32_t)bytes;
+    return AAR_OK;
+}
+
+void zzapp_loader_code_unmap(uint32_t first, uint32_t frames, int rwx)
+{
+    uint32_t pid = loader_pid();
+
+    if (pid >= ZZAPP_REC_MAX_APPS || !g_host_code[pid].rx)
+        return;
+    if (rwx)
+        (void)mprotect(g_host_code[pid].rx +
+                           (size_t)first * ZZAPP_MEM_FRAME_BYTES,
+                       (size_t)frames * ZZAPP_MEM_FRAME_BYTES,
+                       PROT_READ | PROT_EXEC);
+    zzapp_proc_slot(pid)->memory.committed -= frames * ZZAPP_MEM_FRAME_BYTES;
+}
+
+void zzapp_loader_code_sync(uintptr_t address, uint32_t bytes)
+{
+    __builtin___clear_cache((char *)address, (char *)address + bytes);
+}
+
 static uint32_t pool_alloc(uint32_t bytes, uint32_t owner)
 {
     if (owner == g_owner && g_host_mem)
@@ -939,6 +1127,8 @@ void zzapp_loader_retire_commit(void)
 
     if (proc)
         (void)zzapp_mem_release_proc(&g_app_memory, &proc->memory);
+#else
+    host_code_release(loader_pid());
 #endif
     g_card = 0;
     g_owner = 0;

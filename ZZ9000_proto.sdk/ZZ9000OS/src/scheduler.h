@@ -94,6 +94,11 @@
 /* Internal on-demand module image load.  It is a LONG task so FatFs runs on
  * core 1 with FWUP and never in a core-0 mailbox handler. */
 #define TASKQ_OP_ZZM_LOAD            0x0c01u
+/* Internal opcode: one AAR block-store job (block_store_job.h), the SD and
+ * FatFs work of the block stores, on core 1 like FWUP. Its slot gives the
+ * card back when core 0 harvests it (block_store_job_done). TASK_LONG via
+ * the default case. */
+#define TASKQ_OP_BSTORE              0x0c02u
 
 typedef enum {
   TASK_FREE    = 0,

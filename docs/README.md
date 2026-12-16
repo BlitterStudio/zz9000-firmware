@@ -21,6 +21,7 @@ and programs that use the card.
 | [zz9k-amissl-provider.md](../sdk/docs/zz9k-amissl-provider.md) | The OpenSSL 3 provider for AmiSSL applications. |
 | [zz9k-picture-datatype.md](../sdk/docs/zz9k-picture-datatype.md) | `zz9k-picture.datatype` for JPEG, PNG, and WebP. |
 | [zz9k-sound-datatype.md](../sdk/docs/zz9k-sound-datatype.md) | `zz9k-sound.datatype` for MP3, FLAC, and Ogg Vorbis. |
+| [zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md) | `zz9k-blockstore`: create, list, delete and protect the AAR block stores in `AAR/BLOCK` on the SD card, which ARM apps open as disk images. |
 | [zz9k-voice.md](../sdk/docs/zz9k-voice.md) | The ZZ9000AX voice engine: up to 32 sample voices at 48 kHz driven by timestamped commands through the Voice API, with `zz9k-voiceplay`; the AHI hardware-mixing modes use it. |
 | [zz9k-media-output.md](../sdk/docs/zz9k-media-output.md) | Media sessions that write scaled INDEX8, planar, RGB565 or RGB555 pictures into a shared buffer, with `zz9k-mediaout`. |
 | [zz9k-media-subpicture.md](../sdk/docs/zz9k-media-subpicture.md) | Media sessions that draw DVD subtitles and menu highlights over the picture, on the overlay and in a shared buffer: the commands, timing, stills and timeline jumps, limits and costs, with `zz9k-subpic`. |
@@ -34,11 +35,11 @@ and programs that use the card.
 
 | Document | Contents |
 | --- | --- |
-| [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md) | The normative AAR API 0.6 specification, including apps, the Amiga client library and transport. |
+| [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md) | The normative AAR API 0.7 specification, including apps, the Amiga client library and transport. |
 | [aar-run manual](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md) | The reference launcher, shipped by the SDK as `Docs/aar-run.guide`. |
 | [aar-developer-guide.md](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md) | Building (including freestanding apps), running, memory, scheduling, bit-identical maths, and porting apps. |
 | [aar-api.md](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md) | Every `aar_*` call and `AAR_*` constant, with the ZZ9000 notes and extension table. |
-| [app-runtime.md](app-runtime.md) | The firmware and client contract: AAR 0.6, process records and handles, admission, limits and leases, address spaces, transport, teardown, and the SVC interface. |
+| [app-runtime.md](app-runtime.md) | The firmware and client contract: AAR 0.7, process records and handles, admission, limits and leases, address spaces, transport, teardown, and the SVC interface. |
 | [host-runner/README.md in BlitterStudio/aar](https://github.com/BlitterStudio/aar/blob/main/host-runner/README.md) | Running apps on a PC with the host runner. |
 | [templates/README.md in BlitterStudio/aar](https://github.com/BlitterStudio/aar/blob/main/templates/README.md) | The app templates, including the freestanding, FPU probe, and ring conformance apps. |
 

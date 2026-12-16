@@ -62,6 +62,41 @@
 #define ZZAPP_LOG_UART_PER_SEC 8u
 #define ZZAPP_ENTRY_FPSCR      0u
 
+/* aar_time_us reads the Cortex-A9 global timer at CPU/2 (333.33 MHz).
+ * C-TIME.14 measured 597 ns per call on the ZZ9000; round to 600 ns.
+ * Apps run on core 1 only. */
+#define ZZAPP_TIME_RESOLUTION_NS 3u
+#define ZZAPP_TIME_CALL_NS     600u
+#define ZZAPP_APP_CORES        1u
+
+/*
+ * Code regions (AAR_GROUP_CODEGEN). Regions are whole 1 MiB frames from the
+ * commit ledger, placed in code slots: slot n is the frame at
+ * ZZAPP_CODE_RW_OFFSET + n MiB for the writable view and at
+ * ZZAPP_CODE_RX_OFFSET + n MiB for the executable view (offsets in the
+ * private window). An AAR_CODE_RWX region has one view, at the RX place.
+ * The two areas sit just below the alias window. The heap may not grow into
+ * them once the app has allocated its first region.
+ */
+#define ZZAPP_CODE_REGIONS     8u
+#define ZZAPP_CODE_LIMIT_BYTES (64u << 20)
+#define ZZAPP_CODE_SLOTS       (ZZAPP_CODE_LIMIT_BYTES / ZZAPP_MEM_FRAME_BYTES)
+#define ZZAPP_CODE_RX_OFFSET \
+    (ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE - ZZAPP_CODE_LIMIT_BYTES)
+#define ZZAPP_CODE_RW_OFFSET   (ZZAPP_CODE_RX_OFFSET - ZZAPP_CODE_LIMIT_BYTES)
+/* zzapp_proc_t.code[]: one live region per nonzero entry. */
+#define ZZAPP_CODE_LIVE        0x8000u
+#define ZZAPP_CODE_RWX_BIT     0x1000u
+#define ZZAPP_CODE_FIRST(e)    ((uint32_t)(e) & 0x3fu)
+#define ZZAPP_CODE_FRAMES(e)   ((((uint32_t)(e) >> 6) & 0x3fu) + 1u)
+#define ZZAPP_CODE_ENTRY(first, frames, rwx) \
+    ((uint16_t)(ZZAPP_CODE_LIVE | ((rwx) ? ZZAPP_CODE_RWX_BIT : 0u) | \
+                ((((uint32_t)(frames) - 1u) & 0x3fu) << 6) | \
+                ((uint32_t)(first) & 0x3fu)))
+_Static_assert(AAR_MIN_CODE_REGIONS <= ZZAPP_CODE_REGIONS,
+               "the platform grants the minimum number of code regions");
+_Static_assert(ZZAPP_CODE_SLOTS == 64u, "a code slot index fits six bits");
+
 typedef struct zzapp_proc {
     zzapp_mem_proc_t memory;
     zzapp_as_t as;
@@ -89,6 +124,9 @@ typedef struct zzapp_proc {
     uint32_t audio_direct;
     uint32_t image_sessions;
     uint32_t audio_sessions;
+    /* Live code regions (ZZAPP_CODE_ENTRY), 0 for a free entry. Their
+     * frames are found through the address space. */
+    uint16_t code[ZZAPP_CODE_REGIONS];
     void *coherent;
     uint64_t watchdog_stamp;
     uint64_t lease_stamp;
@@ -237,9 +275,31 @@ int zzapp_proc_heap_grow(uint32_t bytes, void **old_break);
 int zzapp_proc_heap_shrink(uint32_t bytes, void **new_break);
 int zzapp_proc_heap_info(uint32_t *committed, uint32_t *limit,
                          uint32_t *pool_free);
+/* Code regions of the current app (spec 8.10). */
+struct aar_code_region;
+int zzapp_proc_code_alloc(uint64_t bytes, uint32_t flags,
+                          struct aar_code_region *out);
+int zzapp_proc_code_sync(const void *rx, uint64_t bytes);
+int zzapp_proc_code_sync_all(const struct aar_code_region *region);
+int zzapp_proc_code_free(struct aar_code_region *region);
+/* Bytes of code regions the current app may hold and holds now. */
+uint32_t zzapp_proc_code_limit(void);
+uint32_t zzapp_proc_code_used(void);
 void zzapp_loader_memory_init(void);
 int zzapp_loader_heap_grow(uint32_t bytes);
 int zzapp_loader_heap_shrink(uint32_t bytes);
+/* The selected record's code slots [first, first + frames): commit zeroed
+ * frames, map them (rw and rx views, or one writable and executable view
+ * for rwx) and make them safe to fetch from. AAR_OK or AAR_E_NOMEM. Unmap
+ * gives the frames back. */
+int zzapp_loader_code_map(uint32_t first, uint32_t frames, int rwx);
+void zzapp_loader_code_unmap(uint32_t first, uint32_t frames, int rwx);
+/* Where the app sees code slot `first` through the executable view (rx 1)
+ * or the writable one (rx 0). */
+uintptr_t zzapp_loader_code_view(uint32_t first, int rx);
+/* Make [address, address + bytes) of the current app's executable view
+ * visible to instruction fetch on this core. */
+void zzapp_loader_code_sync(uintptr_t address, uint32_t bytes);
 zzapp_kernel_t *zzapp_runtime_kernel(void);
 uint32_t zzapp_loader_pool_free(void);
 

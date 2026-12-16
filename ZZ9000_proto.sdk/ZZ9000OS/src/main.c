@@ -50,6 +50,7 @@ void Xil_AssertNonVoid() {}
 #include "ethernet_irq_throttle.h"
 #include "usb.h"
 #include "sd_activity_led.h"
+#include "block_store_job.h"
 #include "sd_storage.h"
 #include "sd_boot.h"
 #include "fw_update.h"
@@ -65,6 +66,7 @@ void Xil_AssertNonVoid() {}
 #include "core2.h"
 #include "core1_console.h"
 #include "scheduler.h"
+#include "sdk_smp_lock.h"
 #include "zzapp_runtime.h"
 #include "adc.h"
 #include "ax.h"
@@ -501,6 +503,10 @@ static volatile int sd_read_pending = 0;
 static volatile int sd_write_pending = 0;
 
 uint16_t sd_boot_status = 0;
+static uint16_t sd_boot_pending;
+static int config_file_pending;
+static uint16_t config_file_status = ZZ_CONFIG_FILE_IDLE;
+static uint32_t config_file_len;
 
 /* Firmware-file push state (REG_ZZ_FWUP_*). Same BUSY-then-result
  * protocol as the SD block path: writing REG_ZZ_FWUP_CMD sets
@@ -521,6 +527,47 @@ static volatile int fwup_pending = 0;
 static int fwup_staged = 0;
 
 static struct host_reboot host_reboot_request;
+
+/* The Amiga polls these status registers after its command write. Keep
+ * answering the bus while core 1 owns the card. */
+static void sd_aux_poll(void)
+{
+	if (sd_card_core1_owned())
+		return;
+	if (config_file_pending) {
+		uint16_t status = zz_config_read_raw(
+			(void *)USB_BLOCK_STORAGE_ADDRESS,
+			ZZ_CONFIG_MAX_SIZE - 1, &config_file_len);
+
+		Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+				     ZZ_CONFIG_MAX_SIZE);
+		config_file_status = status;
+		config_file_pending = 0;
+	}
+	if (sd_boot_pending != 0U) {
+		uint32_t cmd = sd_boot_pending & 0xFU;
+		uint16_t status;
+
+		if (cmd == 1U) {
+			status = sd_boot_get_info((void *)USB_BLOCK_STORAGE_ADDRESS);
+			Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+					     24u * 1024u);
+		} else {
+			/* LOADFS streams a 16 KiB slice through the shared buffer. */
+			uint32_t chunk_offset = (sd_boot_pending >> 4) * (16u * 1024u);
+			uint32_t fs_size = 0U;
+
+			status = sd_boot_load_fs_chunk(cmd - 2U, chunk_offset,
+			                             16u * 1024u,
+			                             (void *)USB_BLOCK_STORAGE_ADDRESS,
+			                             &fs_size);
+			Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+					     16u * 1024u);
+		}
+		sd_boot_status = status;
+		sd_boot_pending = 0U;
+	}
+}
 
 /* Reset the Zynq PS so the BootROM and FSBL reload the SD card image. */
 static void __attribute__((noreturn)) host_reboot_reset_ps(void)
@@ -544,7 +591,8 @@ static void host_reboot_step(int audio_scene_busy)
 	switch (host_reboot_poll(&host_reboot_request,
 			(uint32_t)(now / (COUNTS_PER_SECOND / 1000U)),
 			sd_read_pending || sd_write_pending || fwup_pending ||
-			fw_update_busy() || audio_scene_busy)) {
+			sd_boot_pending || config_file_pending ||
+			sd_card_core1_owned() || audio_scene_busy)) {
 	case HOST_REBOOT_START_DRAIN:
 		printf("[boot] reboot requested by host\r\n");
 		break;
@@ -567,35 +615,32 @@ static void fwup_publish(uint16_t result) {
 		(BOOT_ROM_ADDRESS + BOOT_ROM_FWUP_MIRROR_OFFSET), result);
 }
 
-/* A FWUP job on core 1 owns FatFs and the SD card until it retires; core 0
- * code that needs either and cannot simply skip a main-loop pass waits
- * here. One SD write has been measured at 0.72 s, so the bound is 3 s.
- * Returns 1 once no job is running, 0 if one still is: a live caller then
- * fails its own command (the task queue holds other clients' requests and
- * stays untouched); only the reset path may stop core 1. */
-#define FWUP_WAIT_SPINS 30000u /* x 100 us */
-static int fwup_wait_idle(void) {
+/* During an Amiga reset, drain SD jobs before touching FatFs or tearing
+ * down the task queue. One SD write measured 0.72 s; cap the reset wait
+ * at 3 s. Live register handlers leave their commands pending instead. */
+#define SD_CARD_WAIT_SPINS 30000u /* x 100 us */
+static int sd_card_wait_idle(void) {
 	uint32_t spins;
 
-	for (spins = 0; fw_update_busy() && spins < FWUP_WAIT_SPINS; spins++) {
+	for (spins = 0; sd_card_core1_owned() && spins < SD_CARD_WAIT_SPINS;
+	     spins++) {
 		/* Harvests the finished job, which retires it. */
 		scheduler_core0_poll(1, 1);
-		if (fw_update_busy())
+		if (sd_card_core1_owned())
 			usleep(100);
 	}
-	if (fw_update_busy()) {
-		printf("[FWUP] core-1 job still running after 3 s\n");
+	if (sd_card_core1_owned()) {
+		printf("[SD] core-1 job still running after 3 s\n");
 		return 0;
 	}
 	return 1;
 }
 
-/* Module reads share FatFs with the staged FWUP worker.  On-demand loads fail
- * promptly while that core-1 job owns the volume rather than touching FatFs
- * concurrently or waiting unboundedly in a mailbox path. */
+/* Core 1 serializes on-demand module loads with block-store jobs in its
+ * worker. Core-0 probes require FatFs to be idle. */
 static int zzm_storage_idle(void)
 {
-	return !fw_update_busy();
+	return smp_cpu_id() == 1 ? !fw_update_busy() : !sd_card_core1_owned();
 }
 
 static void zzm_configure_v3_capabilities(void)
@@ -650,6 +695,10 @@ static void reset_storage_request_state() {
 	sd_read_pending = 0;
 	sd_write_pending = 0;
 	sd_boot_status = 0;
+	sd_boot_pending = 0U;
+	config_file_pending = 0;
+	config_file_status = ZZ_CONFIG_FILE_IDLE;
+	config_file_len = 0;
 
 	fw_update_reset();
 	zz_config_save_reset();
@@ -1014,14 +1063,15 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	const int boot_pass = amiga_boot_reset_pass;
 	sdk_mailbox_begin_amiga_reset();
 
-	/* A FWUP job on core 1 may still own FatFs and the SD card; the
-	 * Fast-RAM re-read and the storage reset below use both, and the
-	 * mailbox quiesce would cut a long SD write short. A job stuck past
-	 * the wait means core 1 is wedged in the SD driver: stop it now, as
-	 * the reset's own quiesce would, before core 0 touches the card. */
-	if (!fwup_wait_idle()) {
+	/* A FWUP or block-store job on core 1 may still own FatFs and the SD
+	 * card; the Fast-RAM re-read and the storage reset below use both,
+	 * and the mailbox quiesce would cut a long SD write short. A job stuck
+	 * past the wait means core 1 is wedged in the SD driver: stop it now,
+	 * as the reset's own quiesce would, before core 0 touches the card. */
+	if (!sd_card_wait_idle()) {
 		scheduler_quiesce_for_reset();
 		fw_update_forget_queued();
+		block_store_jobs_forget();
 	}
 	/* Fast-Ram gate (fast-ram-cfg KTD4): close the gate the moment a
 	 * reset is detected -- the fail-safe presentation -- then rederive
@@ -1554,10 +1604,6 @@ int main() {
 	// key selected for REG_ZZ_CONFIG_KEY queries
 	uint16_t config_query_key = ZZ_CONFIG_KEY_LOADED;
 
-	// REG_ZZ_CONFIG_FILE raw-read state
-	uint16_t config_file_status = ZZ_CONFIG_FILE_IDLE;
-	uint32_t config_file_len = 0;
-
 	// zorro state
 	u32 zstate_raw = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 	struct zorro_reset_watch reset_watch;
@@ -1629,19 +1675,23 @@ int main() {
 		}
 #endif
 
-		/* While a FWUP job runs on core 1 it owns FatFs and the SD
-		 * card; SD-drive requests wait (the Amiga keeps reading BUSY).
-		 * Their blocks share the USB aperture. */
-		if (sd_read_pending && !fw_update_busy()) {
+		/* While a FWUP or block-store job runs on core 1 it owns FatFs
+		 * and the SD card; SD-drive requests wait (the Amiga keeps
+		 * reading BUSY). A block-store job is one bounded unit, and no
+		 * new one starts while a request waits here. Their blocks
+		 * share the USB aperture. */
+		if (sd_read_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_read_blocks(sd_storage_read_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_read_pending = 0;
 			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
-		if (sd_write_pending && !fw_update_busy()) {
+		if (sd_write_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_write_blocks(sd_storage_write_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_write_pending = 0;
 			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
+		if (sd_boot_pending || config_file_pending)
+			sd_aux_poll();
 
 		{
 			uint16_t result;
@@ -1652,7 +1702,7 @@ int main() {
 			if (fw_update_take_result(&result) && !fwup_pending)
 				fwup_publish(result);
 		}
-		if (fwup_pending && !fw_update_busy()) {
+		if (fwup_pending && !sd_card_core1_owned()) {
 			/* Copy the command's bytes before the shared buffer is
 			 * reused, then let core 1 do the FatFs work: one SD write
 			 * has taken 0.72 s, and on this loop that holds every
@@ -1686,13 +1736,21 @@ int main() {
 		 * runs, so a scene/equalizer commit's ~170-transaction
 		 * sequence interleaves with the per-period AHI traffic and
 		 * never blocks the mailbox dispatch below. */
-		/* Its scene saves write ZZ9000.CFG, so it waits out a FWUP
+		/* Its scene saves write ZZ9000.CFG, so it waits out a core-1
 		 * job that owns the SD card. */
-		if (!fw_update_busy()) {
+		if (!sd_card_core1_owned()) {
 			audio_scene_busy = audio_scene_poll();
 			audio_dsp_watch();
 		}
 		host_reboot_step(audio_scene_busy);
+		/* AAR block stores: the next job for core 1 (an app's request,
+		 * an ended app's closes, a create step), queued last so that
+		 * zzsd, a firmware update and the scene saves above get the
+		 * card first whenever it comes free. Core 0 itself never
+		 * touches the card for a store; a pending reboot drains. */
+		if (!sd_read_pending && !sd_write_pending && !fwup_pending &&
+		    host_reboot_request.phase == HOST_REBOOT_IDLE)
+			block_store_jobs_poll();
 		/* MiniGL packet polling is core-1-only. */
 		u32 zstate = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 		u32 aperture_flags = sdk_aperture_runtime_flags();
@@ -2205,32 +2263,12 @@ int main() {
 					break;
 
 				case REG_ZZ_CONFIG_FILE:
-					// raw ZZ9000.CFG access for ZZTop: 0 resets the
-					// status handshake, 1 stages the file contents
-					// into the shared buffer (fresh from SD each time)
-					if (zdata == 0) {
+					/* RESET cancels a pending read; READ stages the
+					 * file when the card is available. */
+					if (zdata <= 1U) {
 						config_file_status = ZZ_CONFIG_FILE_IDLE;
-						config_file_len = 0;
-					} else if (zdata == 1) {
-						/* Reads ZZ9000.CFG from SD: not while a
-						 * FWUP job owns the card. */
-						if (fwup_wait_idle()) {
-							config_file_status = zz_config_read_raw(
-								(void*)USB_BLOCK_STORAGE_ADDRESS,
-								ZZ_CONFIG_MAX_SIZE - 1, &config_file_len);
-						} else {
-							config_file_status = ZZ_CONFIG_FILE_IO_ERROR;
-							config_file_len = 0;
-						}
-						// push ARM D-cache writes to DDR. The Zorro-bus read
-						// enters through the coherent ACP and would see cached
-						// bytes too; the flush keeps DDR current for any
-						// non-coherent DMA reader of this shared buffer
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
-						                     ZZ_CONFIG_MAX_SIZE);
-						printf("[CFG] raw read -> status %d len %lu\n",
-						       config_file_status,
-						       (unsigned long)config_file_len);
+						config_file_len = 0U;
+						config_file_pending = (zdata == 1U);
 					}
 					break;
 
@@ -2488,41 +2526,11 @@ int main() {
 				case REG_ZZ_SD_BOOT_CMD: {
 					/* BOOT_CMD encoding: bits [3:0] = cmd, [15:4] = chunk.
 					 * Single 16-bit register write from the m68k driver. */
-					u32 cmd_word = zdata & 0xFFFF;
-					u32 cmd = cmd_word & 0xF;
-					u32 chunk_idx = (cmd_word >> 4) & 0xFFF;
-					/* Both commands read the SD card: not while a
-					 * FWUP job owns it (one that outlasts the wait
-					 * fails the command). */
-					if (cmd >= 1 && cmd < 10 && !fwup_wait_idle()) {
-						sd_boot_status = (uint16_t)-1;
-					} else if (cmd == 1) {
-						sd_boot_status = sd_boot_get_info((void*)USB_BLOCK_STORAGE_ADDRESS);
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS, 24u * 1024u);
-						printf("[SD] GETINFO -> %d\n", sd_boot_status);
-					} else if (cmd >= 2 && cmd < 10) {
-						/* LOADFS streams one 16 KB chunk at a time: the
-						 * shared buffer is only 24 KB visible on the bus,
-						 * so filesystems bigger than that must be read in
-						 * pieces. chunk_idx selects which 16 KB slice. */
-						uint32_t fs_size = 0;
-						int fs_idx = cmd - 2;
-						uint32_t chunk_offset = chunk_idx * (16u * 1024u);
-						sd_boot_status = sd_boot_load_fs_chunk(fs_idx, chunk_offset,
-						                                      16u * 1024u,
-						                                      (void*)USB_BLOCK_STORAGE_ADDRESS,
-						                                      &fs_size);
-						/* Push ARM D-cache writes to DDR. The Zorro-bus read
-						 * enters through the coherent ACP and would see cached
-						 * bytes too; the flush keeps DDR current for any
-						 * non-coherent DMA reader of this shared buffer. */
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS, 16u * 1024u);
-						if (sd_boot_status != 0 || chunk_idx == 0) {
-							printf("[SD] LOADFS idx=%d chunk=%lu off=%lu -> %d bytes=%lu\n",
-							       fs_idx, (unsigned long)chunk_idx,
-							       (unsigned long)chunk_offset,
-							       sd_boot_status, (unsigned long)fs_size);
-						}
+					uint16_t cmd_word = (uint16_t)zdata;
+					uint32_t cmd = cmd_word & 0xFU;
+					if (cmd >= 1U && cmd < 10U) {
+						sd_boot_status = SD_STATUS_BUSY;
+						sd_boot_pending = cmd_word;
 					} else {
 						printf("[SD] BOOT_CMD: cmd %lu out of range\n",
 						       (unsigned long)cmd);

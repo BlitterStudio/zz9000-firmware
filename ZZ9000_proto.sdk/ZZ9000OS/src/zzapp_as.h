@@ -151,6 +151,32 @@ int zzapp_as_map_frames(zzapp_as_t *as, uint32_t virtual_base,
 /* Remove 1 MiB private mappings. */
 int zzapp_as_unmap_frames(zzapp_as_t *as, uint32_t virtual_base,
                           uint32_t frame_count);
+
+/* Code region views (AAR_GROUP_CODEGEN): 1 MiB app frames, non-global in the
+ * app's ASID. RW is user read/write and never executable, RX user read-only
+ * and executable, RWX user read/write and executable. */
+#define ZZAPP_AS_CODE_RW  1U
+#define ZZAPP_AS_CODE_RX  2U
+#define ZZAPP_AS_CODE_RWX 3U
+int zzapp_as_map_code(zzapp_as_t *as, uint32_t virtual_base,
+		      const uint32_t *frames, uint32_t frame_count,
+		      uint32_t kind);
+/* Ranges at least this long are synchronised by whole-cache operations. */
+#define ZZAPP_AS_CODE_SYNC_WHOLE_BYTES (64U << 10)
+/*
+ * Make [va, va + bytes) of the address space installed on this core visible
+ * to its instruction fetch: clean the data cache to the point of
+ * unification by MVA, DSB, invalidate the instruction cache and the branch
+ * predictor by MVA, DSB, ISB. The line size comes from CTR. A range of
+ * ZZAPP_AS_CODE_SYNC_WHOLE_BYTES or more cleans the L1 data cache by set and
+ * way and invalidates the whole instruction cache and predictor instead.
+ * The caller has checked that the range is mapped.
+ */
+void zzapp_as_code_sync(uint32_t va, uint32_t bytes);
+/* Freshly zeroed code frames: clean the L1 data cache by set and way and
+ * invalidate the whole instruction cache and branch predictor of this core,
+ * so no line another app left behind can be fetched. */
+void zzapp_as_code_fresh(void);
 /* Map [phys, phys + bytes) into this app's private alias range. phys and
  * bytes must be page aligned. alignment must be a power-of-two page
  * alignment. RO and RW mappings are XN; RX is executable. */
@@ -226,6 +252,14 @@ int zzapp_as_test_lock_held(void);
 void zzapp_as_test_scramble_pool(void);
 /* The ASID dispatched last on this host core, 0 for the kernel. */
 uint32_t zzapp_as_test_current_asid(void);
+/* Code synchronisation as the host model records it: lines cleaned and
+ * invalidated by MVA (first and last line address of the latest range),
+ * whole-cache synchronisations, and fresh-frame invalidations. */
+extern unsigned zzapp_as_test_code_mva_lines;
+extern uint32_t zzapp_as_test_code_first_line;
+extern uint32_t zzapp_as_test_code_last_line;
+extern unsigned zzapp_as_test_code_whole_syncs;
+extern unsigned zzapp_as_test_code_fresh;
 #endif
 
 #endif

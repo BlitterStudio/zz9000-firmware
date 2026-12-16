@@ -4,8 +4,9 @@
  * The app runtime's services over the AAR transport: claims and their
  * control blocks, the deferred load mailbox ops, files, console, log, events
  * and messages, display, palette and audio, all as requests, completions and
- * messages on the claim's queue pair (zzapp_xport.[ch]), and the quarantine
- * of claims whose client is gone.
+ * messages on the claim's queue pair (zzapp_xport.[ch]), the block-store
+ * request channels to core 0, and the quarantine of claims whose client is
+ * gone.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -18,6 +19,8 @@
 #include "aar/app.h"
 #include "aar/detail/present_feedback.h"
 #include "aar/transport.h"
+#include "block_store.h"
+#include "block_store_job.h"
 #include "zzapp_proto.h"
 #include "zzapp_runtime.h"
 #include "zzapp_rec.h"
@@ -117,9 +120,9 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
 /* Requests carry paths and names as bytes in the scratch area. */
 #define ZZAPP_SVC_PATH_MAX    255u
 #define ZZAPP_SVC_NAME_ROOM   256u
-/* Every AAR_DISPLAY_* flag of API 0.6: VSYNC, LATEST, WINDOW, RESIZABLE,
- * POINTER_ABS, TEXT_INPUT, CLOSE_REQUEST, SCALE. */
-#define ZZAPP_DISPLAY_FLAGS_ALL 0xffu
+/* Every AAR_DISPLAY_* flag of API 0.7: VSYNC, LATEST, WINDOW, RESIZABLE,
+ * POINTER_ABS, TEXT_INPUT, CLOSE_REQUEST, SCALE, PALETTE_SYNC. */
+#define ZZAPP_DISPLAY_FLAGS_ALL 0x1ffu
 /* The runtime keeps a vertical-blank wait this long past the app's timeout:
  * the client ends it with AAR_E_TIMEDOUT at the timeout (rounded up to its
  * clock), and a request the runtime gave up on a moment earlier would leave
@@ -217,11 +220,14 @@ enum zzapp_wait_kind {
 	ZZAPP_WAIT_AUDIO,
 	ZZAPP_WAIT_EVENT,
 	ZZAPP_WAIT_SQ_SPACE,
-	ZZAPP_WAIT_AUDIO_REQ
+	ZZAPP_WAIT_AUDIO_REQ,
+	/* A block store request: wait_value is the channel. */
+	ZZAPP_WAIT_BLOCK
 };
 #if ZZAPP_PERF_COUNTERS
 /* The scheduling counters name the park cause by this value (zzapp_kernel.c,
- * zzapp_kernel_sched_report). */
+ * zzapp_kernel_sched_report); a block-store wait counts as a file wait
+ * (wait_begin). */
 _Static_assert(ZZAPP_WAIT_AUDIO_REQ < ZZAPP_KERNEL_PARK_SLEEP,
 	       "wait kinds fit the park causes");
 #endif
@@ -398,10 +404,16 @@ struct zzapp_service_runtime {
 	 * entry n), so a resize that replaces the client's screen can send the
 	 * colours again. */
 	uint32_t palette_set[ZZAPP_XPORT_PALETTE_ENTRIES / 32U];
+	/* 1 while a flip is parked under ZZAPP_WAIT_FLIP until every dirty
+	 * palette entry has gone out (AAR_DISPCAP_PALETTE_SYNC). */
+	uint8_t palette_waiting;
 	/* App-scoped, under g_slot_state_lock. A submission can park before
 	 * committing, so a stop must not publish its tentative reservation. */
 	aar_present_queue present_feedback;
 	int present_submitting;
+	/* The last block ticket handed out, so a ticket stays unique while the
+	 * app runs even after its request channel went back to the pool. */
+	uint32_t block_serial;
 #ifdef ZZAPP_HOST_TEST
 	uint32_t audio_detach_count;
 #endif
@@ -497,6 +509,8 @@ static void slot_state_lock_release(void)
 
 static unsigned service_context(void);
 static int audio_handoff_pending(const struct zzapp_service_runtime *state);
+static int block_handoff_pending(const zzapp_rec_t *rec);
+static void block_teardown(zzapp_rec_t *rec);
 static int console_pending(zzapp_rec_t *rec);
 static void finish_shell_release(zzapp_rec_t *rec);
 static int discard_deferred(zzapp_rec_t *rec);
@@ -635,9 +649,12 @@ static void wait_begin(enum zzapp_wait_kind kind, uint32_t value,
 	state->wait_kind = kind;
 	state->wait_value = value;
 	state->wait_deadline = deadline;
-	/* The scheduling counters split the park by this kind. */
+	/* The scheduling counters split the park by this kind; their table in
+	 * the record has no room for another cause, so storage I/O on the SD
+	 * card counts with the file waits. */
 	zzapp_kernel_park_kind(zzapp_runtime_kernel(), service_pid(),
-			       (uint32_t)kind);
+			       (uint32_t)(kind == ZZAPP_WAIT_BLOCK ?
+					  ZZAPP_WAIT_FILE : kind));
 	slot_state_lock_acquire();
 	set_add(&set_svc, service_pid());
 	slot_state_lock_release();
@@ -1380,7 +1397,7 @@ static void finish_shell_release(zzapp_rec_t *rec)
 
 	if (zzapp_rec_state(rec->hdr.pid) != ZZAPP_REC_RECLAIMED ||
 	    __atomic_load_n(&state->defer.state, __ATOMIC_ACQUIRE) != DEFER_IDLE ||
-	    audio_handoff_pending(state))
+	    audio_handoff_pending(state) || block_handoff_pending(rec))
 		return;
 	if (zzapp_xport_flag_test(rec, ZZAPP_XPORT_F_RELEASE_REQUESTED)) {
 		release_shell_locked(rec);
@@ -1424,7 +1441,7 @@ int zzapp_services_retire_wire(struct zzapp_rec *rec)
 	if (zzapp_xport_flag_test(rec, ZZAPP_XPORT_F_QUARANTINED))
 		quarantine_locked(rec);
 	(void)zzapp_rec_set_state(rec, ZZAPP_REC_RECLAIMED);
-	if (audio_handoff_pending(runtime_of(rec)) ||
+	if (audio_handoff_pending(runtime_of(rec)) || block_handoff_pending(rec) ||
 	    (rec->claim.terminal_reason == ZZAPP_END_EXIT && console_pending(rec))) {
 		rec->claim.state = ZZAPP_ST_STOPPING;
 		cb_publish_state(rec, ZZAPP_ST_STOPPING);
@@ -1679,6 +1696,7 @@ void zzapp_services_on_app_end(void)
 		return;
 	display_mailbox_disable();
 	audio_post_teardown();
+	block_teardown(rec);
 	display_unbind(rec);
 	revoke_surface_grants();
 	zzapp_kernel_surface_unbind(zzapp_runtime_kernel(), service_pid());
@@ -3771,6 +3789,756 @@ int zzapp_svc_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
 	return AAR_OK;
 }
 
+/* ---- Block stores (spec 8.11, AAR_GROUP_BLOCK) ---------------------------------
+ *
+ * The stores live on the SD card, which core 1 owns while a block-store job
+ * runs (block_store_job.h). An app's call validates its arguments in the
+ * app's thread, copies the data through the bounce buffer of a request
+ * channel, posts the request and parks. Core 0 sees the posted channel
+ * (zzapp_services_block_next) and, once the card is free, queues a job;
+ * the core-1 task worker runs it (zzapp_services_block_execute) and
+ * publishes the reply. Core 0 never touches the card for a store. A channel
+ * is bound to one app while it has stores open, a ticket outstanding or a
+ * call in progress, and goes back to the pool after that; there are fewer
+ * channels than apps can run.
+ *
+ * Ownership: the app writes the request fields and publishes POSTED; the
+ * job writes the reply fields and the id table and publishes DONE; the app
+ * takes the reply and sets IDLE. Only the jobs change the id table, so an
+ * open that completed is closed at teardown even when the app thread never
+ * ran again to record it. Teardown sets `release`; once no request is in
+ * flight, core 0 queues a release job, which closes (and flushes) every
+ * store of the channel, frees the channel and lets the record's shell go
+ * (block_handoff_pending).
+ */
+
+#define ZZAPP_BSTORE_CHANNELS 4U
+#define ZZAPP_BSTORE_IDS      8U
+#define ZZAPP_BSTORE_BUFFER_BYTES \
+	(BLOCK_STORE_MAX_SECTORS * BLOCK_STORE_SECTOR_BYTES)
+#define ZZAPP_BSTORE_LIST_PAGE \
+	(ZZAPP_BSTORE_BUFFER_BYTES / sizeof(aar_block_info))
+_Static_assert(ZZAPP_BSTORE_IDS >= AAR_MIN_BLOCK_OPEN, "block ids per app");
+_Static_assert(BLOCK_STORE_MAX_SECTORS >= AAR_MIN_BLOCK_SECTORS,
+	       "block transfer size");
+
+enum {
+	BSTORE_FREE = 0,
+	BSTORE_IDLE,
+	BSTORE_POSTED,
+	BSTORE_DONE
+};
+
+enum {
+	BSTORE_OP_LIST = 1,
+	BSTORE_OP_OPEN,
+	BSTORE_OP_CLOSE,
+	BSTORE_OP_READ,
+	BSTORE_OP_WRITE,
+	BSTORE_OP_FLUSH
+};
+
+struct zzapp_bstore_id {
+	int32_t slot;            /* block_store slot, -1: free */
+	uint32_t mode;
+	uint64_t sectors;
+};
+
+struct zzapp_bstore_channel {
+	volatile uint32_t state;
+	volatile uint32_t release;
+	uint32_t pid;
+	uint32_t handle;
+	/* Request (core 1, before POSTED). */
+	uint32_t op;
+	uint32_t id;
+	uint32_t mode;
+	uint32_t sector;
+	uint32_t count;
+	char name[AAR_BLOCK_NAME_MAX + 1U];
+	/* Reply (core 0, before DONE). */
+	int32_t result;
+	uint32_t total;
+	struct zzapp_bstore_id ids[ZZAPP_BSTORE_IDS];
+	/* Core 1: the request in flight is the ticket's; a sync result nobody
+	 * waits for any more (the wait ended on a stop). */
+	uint8_t async_inflight;
+	uint8_t async_done;
+	uint8_t abandoned;
+	uint32_t ticket;
+	int32_t async_status;
+	uint32_t async_op;
+	void *async_buf;
+	uint32_t async_bytes;
+};
+
+static struct zzapp_bstore_channel bstore_channels[ZZAPP_BSTORE_CHANNELS];
+/* The SD DMA of a block-store job reads and writes these; cache-line
+ * aligned. The two cores are coherent through the SCU and share the L2, so
+ * the CPU copies need only the release and acquire of the channel state;
+ * the cache maintenance around the DMA is block_store.c's, in the job. */
+static uint8_t bstore_buffers[ZZAPP_BSTORE_CHANNELS][ZZAPP_BSTORE_BUFFER_BYTES]
+	__attribute__((aligned(64)));
+static uint32_t bstore_poll_cursor;
+
+/* The store backend is block_store.c; a build without it has no group. */
+__attribute__((weak)) int block_store_available(void) { return 0; }
+__attribute__((weak)) int block_store_list(uint32_t first, aar_block_info *out,
+					   uint32_t max, uint32_t *total)
+{ (void)first; (void)out; (void)max; *total = 0U; return AAR_E_NOSYS; }
+__attribute__((weak)) int block_store_open(const char *name, uint32_t mode,
+					   aar_block_info *info)
+{ (void)name; (void)mode; (void)info; return AAR_E_NOSYS; }
+__attribute__((weak)) int block_store_close(int slot, uint32_t mode)
+{ (void)slot; (void)mode; return AAR_E_NOSYS; }
+__attribute__((weak)) int block_store_read(int slot, uint32_t sector,
+					   uint32_t count, void *buf)
+{ (void)slot; (void)sector; (void)count; (void)buf; return AAR_E_NOSYS; }
+__attribute__((weak)) int block_store_write(int slot, uint32_t sector,
+					    uint32_t count, const void *buf)
+{ (void)slot; (void)sector; (void)count; (void)buf; return AAR_E_NOSYS; }
+__attribute__((weak)) int block_store_flush(int slot)
+{ (void)slot; return AAR_E_NOSYS; }
+
+int zzapp_services_block_available(void)
+{
+	return block_store_available();
+}
+
+static uint32_t bstore_state(const struct zzapp_bstore_channel *ch)
+{
+	return __atomic_load_n(&ch->state, __ATOMIC_ACQUIRE);
+}
+
+static void bstore_publish(struct zzapp_bstore_channel *ch, uint32_t state)
+{
+	__atomic_store_n(&ch->state, state, __ATOMIC_RELEASE);
+}
+
+static int bstore_index(const struct zzapp_bstore_channel *ch)
+{
+	return (int)(ch - bstore_channels);
+}
+
+/* Caller holds g_slot_state_lock or is the record's own core-1 context. */
+static struct zzapp_bstore_channel *bstore_bound(const zzapp_rec_t *rec)
+{
+	uint32_t i;
+
+	for (i = 0U; i < ZZAPP_BSTORE_CHANNELS; i++) {
+		struct zzapp_bstore_channel *ch = &bstore_channels[i];
+
+		if (bstore_state(ch) != BSTORE_FREE && ch->pid == rec->hdr.pid &&
+		    ch->handle == rec->hdr.handle)
+			return ch;
+	}
+	return NULL;
+}
+
+/* A shell stays until core 0 has closed the stores of its app. */
+static int block_handoff_pending(const zzapp_rec_t *rec)
+{
+	return bstore_bound(rec) != NULL;
+}
+
+static struct zzapp_bstore_channel *bstore_bind(zzapp_rec_t *rec)
+{
+	struct zzapp_bstore_channel *ch = bstore_bound(rec);
+	uint32_t i;
+	uint32_t id;
+
+	if (ch)
+		return ch;
+	for (i = 0U; i < ZZAPP_BSTORE_CHANNELS; i++) {
+		ch = &bstore_channels[i];
+		if (bstore_state(ch) != BSTORE_FREE)
+			continue;
+		memset(ch, 0, sizeof(*ch));
+		for (id = 0U; id < ZZAPP_BSTORE_IDS; id++)
+			ch->ids[id].slot = -1;
+		ch->pid = rec->hdr.pid;
+		ch->handle = rec->hdr.handle;
+		bstore_publish(ch, BSTORE_IDLE);
+		return ch;
+	}
+	return NULL;
+}
+
+/* The channel goes back to the pool when the app holds nothing on it. */
+static void bstore_unbind_idle(struct zzapp_bstore_channel *ch)
+{
+	uint32_t i;
+
+	if (bstore_state(ch) != BSTORE_IDLE || ch->ticket != 0U ||
+	    __atomic_load_n(&ch->release, __ATOMIC_ACQUIRE))
+		return;
+	for (i = 0U; i < ZZAPP_BSTORE_IDS; i++)
+		if (ch->ids[i].slot >= 0)
+			return;
+	bstore_publish(ch, BSTORE_FREE);
+}
+
+/* A finished async transfer: a read's data goes to the app's buffer now,
+ * since the next request reuses the bounce buffer. The ticket stays until
+ * block_collect consumes it. */
+static void bstore_settle_async(zzapp_rec_t *rec,
+				struct zzapp_bstore_channel *ch)
+{
+	int32_t status = ch->result;
+
+	if (status == AAR_OK && ch->async_op == BSTORE_OP_READ) {
+		if (file_async_check_buffer(rec, ch->async_buf, ch->async_bytes,
+					    1) != AAR_OK) {
+			status = AAR_E_FAULT;
+		} else {
+			memcpy(ch->async_buf, bstore_buffers[bstore_index(ch)],
+			       ch->async_bytes);
+		}
+	}
+	ch->async_status = status;
+	ch->async_done = 1U;
+	ch->async_inflight = 0U;
+	ch->async_buf = NULL;
+	bstore_publish(ch, BSTORE_IDLE);
+}
+
+/* Parks until a block-store job completed the channel's request. */
+static int bstore_wait_done(struct zzapp_bstore_channel *ch)
+{
+	int rc = AAR_OK;
+
+	if (bstore_state(ch) == BSTORE_DONE)
+		return AAR_OK;
+	wait_begin(ZZAPP_WAIT_BLOCK, (uint32_t)bstore_index(ch), 0U);
+	while (bstore_state(ch) != BSTORE_DONE) {
+		if (zzapp_services_stop_requested()) {
+			rc = AAR_E_IO;
+			break;
+		}
+		yield_wait_once();
+		rc = wait_status();
+		if (rc != AAR_OK)
+			break;
+	}
+	wait_end();
+	return bstore_state(ch) == BSTORE_DONE ? AAR_OK : rc;
+}
+
+/* Brings the channel to IDLE: a request still in flight (the ticket's, or
+ * one a stop abandoned) is waited for and settled first. */
+static int bstore_ready(zzapp_rec_t *rec, struct zzapp_bstore_channel *ch)
+{
+	int rc;
+
+	if (bstore_state(ch) == BSTORE_IDLE)
+		return AAR_OK;
+	rc = bstore_wait_done(ch);
+	if (rc != AAR_OK)
+		return rc;
+	if (ch->async_inflight) {
+		bstore_settle_async(rec, ch);
+	} else {
+		ch->abandoned = 0U;
+		bstore_publish(ch, BSTORE_IDLE);
+	}
+	return AAR_OK;
+}
+
+/* Posts the filled-in request and waits for its reply; the channel is IDLE
+ * again on AAR_OK. */
+static int bstore_call(struct zzapp_bstore_channel *ch)
+{
+	int rc;
+
+	bstore_publish(ch, BSTORE_POSTED);
+	rc = bstore_wait_done(ch);
+	if (rc != AAR_OK) {
+		ch->abandoned = 1U;
+		return rc;
+	}
+	return AAR_OK;
+}
+
+static void bstore_finish_call(struct zzapp_bstore_channel *ch)
+{
+	bstore_publish(ch, BSTORE_IDLE);
+}
+
+/* The app's channel for a call that needs one (bind) or names an id. */
+static int bstore_enter(zzapp_rec_t **rec_out,
+			struct zzapp_bstore_channel **ch_out, int bind)
+{
+	zzapp_rec_t *rec = service_rec();
+	struct zzapp_bstore_channel *ch;
+
+	if (!rec)
+		return AAR_E_IO;
+	ch = bind ? bstore_bind(rec) : bstore_bound(rec);
+	if (!ch)
+		return bind ? AAR_E_NOMEM : AAR_E_BADF;
+	*rec_out = rec;
+	*ch_out = ch;
+	return AAR_OK;
+}
+
+static const struct zzapp_bstore_id *bstore_id(
+	const struct zzapp_bstore_channel *ch, int id)
+{
+	if (id < 0 || (uint32_t)id >= ZZAPP_BSTORE_IDS || ch->ids[id].slot < 0)
+		return NULL;
+	return &ch->ids[id];
+}
+
+int zzapp_svc_block_list(aar_block_info *out, uint32_t max, uint32_t *out_n)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_bstore_channel *ch;
+	uint32_t copied = 0U;
+	uint32_t total = 0U;
+	int rc;
+
+	if (!out_n || (max != 0U && !out))
+		return AAR_E_INVAL;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_enter(&rec, &ch, 1);
+	if (rc != AAR_OK)
+		return rc;
+	rc = bstore_ready(rec, ch);
+	/* One request counts the stores, and each page of records is a
+	 * request of its own. */
+	while (rc == AAR_OK) {
+		uint32_t want = max - copied;
+		uint32_t got;
+
+		if (want > ZZAPP_BSTORE_LIST_PAGE)
+			want = ZZAPP_BSTORE_LIST_PAGE;
+		ch->op = BSTORE_OP_LIST;
+		ch->sector = copied;
+		ch->count = want;
+		rc = bstore_call(ch);
+		if (rc != AAR_OK)
+			break;
+		rc = ch->result;
+		total = ch->total;
+		got = total > copied ? total - copied : 0U;
+		if (got > want)
+			got = want;
+		if (rc == AAR_OK && got != 0U) {
+			memcpy(out + copied, bstore_buffers[bstore_index(ch)],
+			       got * sizeof(aar_block_info));
+			copied += got;
+		}
+		bstore_finish_call(ch);
+		if (rc != AAR_OK || got == 0U || copied >= max || copied >= total)
+			break;
+	}
+	bstore_unbind_idle(ch);
+	if (rc != AAR_OK)
+		return rc;
+	*out_n = total;
+	return max < total ? AAR_E_NOSPC : AAR_OK;
+}
+
+int zzapp_svc_block_open(const char *name, uint32_t mode, aar_block_info *info)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_bstore_channel *ch;
+	uint32_t id;
+	int rc;
+
+	if (!name || !block_store_name_valid(name) ||
+	    (mode != AAR_BLOCK_READ && mode != (AAR_BLOCK_READ | AAR_BLOCK_WRITE)))
+		return AAR_E_INVAL;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_enter(&rec, &ch, 1);
+	if (rc != AAR_OK)
+		return rc;
+	for (id = 0U; id < ZZAPP_BSTORE_IDS && ch->ids[id].slot >= 0; id++)
+		;
+	if (id == ZZAPP_BSTORE_IDS)
+		return AAR_E_NOMEM;
+	rc = bstore_ready(rec, ch);
+	if (rc != AAR_OK)
+		return rc;
+	ch->op = BSTORE_OP_OPEN;
+	ch->id = id;
+	ch->mode = mode;
+	strcpy(ch->name, name);
+	rc = bstore_call(ch);
+	if (rc != AAR_OK)
+		return rc;
+	rc = ch->result;
+	if (rc >= 0 && info) {
+		memcpy(info, bstore_buffers[bstore_index(ch)], sizeof(*info));
+	}
+	bstore_finish_call(ch);
+	bstore_unbind_idle(ch);
+	return rc;
+}
+
+/* Closing waits for a transfer of the ticket first; the ticket stays. */
+int zzapp_svc_block_close(int id)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_bstore_channel *ch;
+	int rc = bstore_enter(&rec, &ch, 0);
+
+	if (rc != AAR_OK)
+		return rc;
+	if (!bstore_id(ch, id))
+		return AAR_E_BADF;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_ready(rec, ch);
+	if (rc != AAR_OK)
+		return rc;
+	ch->op = BSTORE_OP_CLOSE;
+	ch->id = (uint32_t)id;
+	rc = bstore_call(ch);
+	if (rc != AAR_OK)
+		return rc;
+	rc = ch->result;
+	bstore_finish_call(ch);
+	bstore_unbind_idle(ch);
+	return rc;
+}
+
+int zzapp_svc_block_flush(int id)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_bstore_channel *ch;
+	int rc = bstore_enter(&rec, &ch, 0);
+
+	if (rc != AAR_OK)
+		return rc;
+	if (!bstore_id(ch, id))
+		return AAR_E_BADF;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_ready(rec, ch);
+	if (rc != AAR_OK)
+		return rc;
+	ch->op = BSTORE_OP_FLUSH;
+	ch->id = (uint32_t)id;
+	rc = bstore_call(ch);
+	if (rc != AAR_OK)
+		return rc;
+	rc = ch->result;
+	bstore_finish_call(ch);
+	return rc;
+}
+
+/* The checks every transfer makes before anything moves, in the order the
+ * spec gives the codes. */
+static int bstore_transfer_check(struct zzapp_bstore_channel *ch, int id,
+				 uint64_t sector, uint32_t count,
+				 const void *buf, int write)
+{
+	const struct zzapp_bstore_id *entry = bstore_id(ch, id);
+
+	if (!entry || (write && (entry->mode & AAR_BLOCK_WRITE) == 0U))
+		return AAR_E_BADF;
+	if (count == 0U || count > BLOCK_STORE_MAX_SECTORS ||
+	    sector > entry->sectors || count > entry->sectors - sector || !buf)
+		return AAR_E_INVAL;
+	return AAR_OK;
+}
+
+static void bstore_post_transfer(struct zzapp_bstore_channel *ch, int id,
+				 uint64_t sector, uint32_t count,
+				 const void *buf, int write)
+{
+	uint8_t *bounce = bstore_buffers[bstore_index(ch)];
+	uint32_t bytes = count * BLOCK_STORE_SECTOR_BYTES;
+
+	if (write)
+		memcpy(bounce, buf, bytes);
+	ch->op = write ? BSTORE_OP_WRITE : BSTORE_OP_READ;
+	ch->id = (uint32_t)id;
+	ch->sector = (uint32_t)sector;
+	ch->count = count;
+}
+
+static int bstore_transfer(int id, uint64_t sector, uint32_t count, void *buf,
+			   int write)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_bstore_channel *ch;
+	int rc = bstore_enter(&rec, &ch, 0);
+
+	if (rc != AAR_OK)
+		return rc;
+	rc = bstore_transfer_check(ch, id, sector, count, buf, write);
+	if (rc != AAR_OK)
+		return rc;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_ready(rec, ch);
+	if (rc != AAR_OK)
+		return rc;
+	bstore_post_transfer(ch, id, sector, count, buf, write);
+	rc = bstore_call(ch);
+	if (rc != AAR_OK)
+		return rc;
+	rc = ch->result;
+	if (rc == AAR_OK && !write) {
+		uint32_t bytes = count * BLOCK_STORE_SECTOR_BYTES;
+
+		memcpy(buf, bstore_buffers[bstore_index(ch)], bytes);
+	}
+	bstore_finish_call(ch);
+	return rc;
+}
+
+int zzapp_svc_block_read(int id, uint64_t sector, uint32_t count, void *buf)
+{
+	return bstore_transfer(id, sector, count, buf, 0);
+}
+
+int zzapp_svc_block_write(int id, uint64_t sector, uint32_t count,
+			  const void *buf)
+{
+	return bstore_transfer(id, sector, count, (void *)buf, 1);
+}
+
+static int bstore_transfer_async(int id, uint64_t sector, uint32_t count,
+				 void *buf, uint32_t *ticket, int write)
+{
+	zzapp_rec_t *rec;
+	struct zzapp_service_runtime *state;
+	struct zzapp_bstore_channel *ch;
+	int rc;
+
+	if (!ticket)
+		return AAR_E_INVAL;
+	rc = bstore_enter(&rec, &ch, 0);
+	if (rc != AAR_OK)
+		return rc;
+	rc = bstore_transfer_check(ch, id, sector, count, buf, write);
+	if (rc != AAR_OK)
+		return rc;
+	/* A ticket counts until block_collect consumes it, finished or not. */
+	if (ch->ticket != 0U)
+		return AAR_E_BUSY;
+	if (zzapp_services_stop_requested())
+		return AAR_E_IO;
+	rc = bstore_ready(rec, ch);
+	if (rc != AAR_OK)
+		return rc;
+	state = runtime_of(rec);
+	state->block_serial++;
+	if (state->block_serial == 0U)
+		state->block_serial = 1U;
+	bstore_post_transfer(ch, id, sector, count, buf, write);
+	ch->ticket = state->block_serial;
+	ch->async_inflight = 1U;
+	ch->async_done = 0U;
+	ch->async_op = ch->op;
+	ch->async_buf = write ? NULL : buf;
+	ch->async_bytes = count * BLOCK_STORE_SECTOR_BYTES;
+	bstore_publish(ch, BSTORE_POSTED);
+	*ticket = ch->ticket;
+	return AAR_OK;
+}
+
+int zzapp_svc_block_read_async(int id, uint64_t sector, uint32_t count,
+			       void *buf, uint32_t *ticket)
+{
+	return bstore_transfer_async(id, sector, count, buf, ticket, 0);
+}
+
+int zzapp_svc_block_write_async(int id, uint64_t sector, uint32_t count,
+				const void *buf, uint32_t *ticket)
+{
+	return bstore_transfer_async(id, sector, count, (void *)buf, ticket, 1);
+}
+
+int zzapp_svc_block_collect(uint32_t ticket, int32_t *status)
+{
+	zzapp_rec_t *rec = service_rec();
+	struct zzapp_bstore_channel *ch;
+
+	if (!status)
+		return AAR_E_INVAL;
+	if (!rec)
+		return AAR_E_IO;
+	ch = bstore_bound(rec);
+	if (!ch || ticket == 0U || ch->ticket != ticket)
+		return AAR_E_STALE;
+	if (ch->async_inflight) {
+		if (bstore_state(ch) != BSTORE_DONE)
+			return AAR_E_BUSY;
+		bstore_settle_async(rec, ch);
+	}
+	*status = ch->async_status;
+	ch->ticket = 0U;
+	ch->async_done = 0U;
+	bstore_unbind_idle(ch);
+	return AAR_OK;
+}
+
+/* Retire stage 3: a release job closes the stores, frees the channel and
+ * releases the shell. */
+static void block_teardown(zzapp_rec_t *rec)
+{
+	struct zzapp_bstore_channel *ch = bstore_bound(rec);
+
+	if (ch)
+		__atomic_store_n(&ch->release, 1U, __ATOMIC_RELEASE);
+}
+
+/* Core 1, in a block-store job: one request of a channel. */
+static void bstore_execute(struct zzapp_bstore_channel *ch, uint8_t *buf)
+{
+	struct zzapp_bstore_id *entry = ch->op == BSTORE_OP_LIST ||
+		ch->id >= ZZAPP_BSTORE_IDS ? NULL : &ch->ids[ch->id];
+	int rc;
+
+	ch->total = 0U;
+	switch (ch->op) {
+	case BSTORE_OP_LIST:
+		rc = block_store_list(ch->sector, (aar_block_info *)(void *)buf,
+				      ch->count, &ch->total);
+		break;
+	case BSTORE_OP_OPEN:
+		if (!entry || entry->slot >= 0) {
+			rc = AAR_E_INVAL;
+			break;
+		}
+		rc = block_store_open(ch->name, ch->mode,
+				      (aar_block_info *)(void *)buf);
+		if (rc >= 0) {
+			entry->slot = rc;
+			entry->mode = ch->mode;
+			entry->sectors = ((aar_block_info *)(void *)buf)->sector_count;
+			rc = (int)ch->id;
+		}
+		break;
+	case BSTORE_OP_CLOSE:
+		if (!entry || entry->slot < 0) {
+			rc = AAR_E_BADF;
+			break;
+		}
+		rc = block_store_close(entry->slot, entry->mode);
+		entry->slot = -1;
+		break;
+	case BSTORE_OP_READ:
+	case BSTORE_OP_WRITE:
+	case BSTORE_OP_FLUSH:
+		if (!entry || entry->slot < 0) {
+			rc = AAR_E_BADF;
+			break;
+		}
+		rc = ch->op == BSTORE_OP_FLUSH ? block_store_flush(entry->slot) :
+		     ch->op == BSTORE_OP_READ ?
+		     block_store_read(entry->slot, ch->sector, ch->count, buf) :
+		     block_store_write(entry->slot, ch->sector, ch->count, buf);
+		break;
+	default:
+		rc = AAR_E_INVAL;
+		break;
+	}
+	ch->result = rc;
+}
+
+/* Core 1, in a block-store job: the stores of an ended app are flushed and
+ * closed, the channel is freed, and the shell it held may go. */
+static void bstore_release(struct zzapp_bstore_channel *ch)
+{
+	uint32_t pid = ch->pid;
+	uint32_t handle = ch->handle;
+	zzapp_rec_t *rec;
+	uint32_t i;
+
+	for (i = 0U; i < ZZAPP_BSTORE_IDS; i++) {
+		if (ch->ids[i].slot < 0)
+			continue;
+		(void)block_store_close(ch->ids[i].slot, ch->ids[i].mode);
+		ch->ids[i].slot = -1;
+	}
+	__atomic_store_n(&ch->release, 0U, __ATOMIC_RELAXED);
+	slot_state_lock_acquire();
+	bstore_publish(ch, BSTORE_FREE);
+	rec = zzapp_rec_by_pid(pid);
+	if (rec && zzapp_rec_state(pid) != ZZAPP_REC_FREE &&
+	    rec->hdr.handle == handle)
+		finish_shell_release(rec);
+	slot_state_lock_release();
+}
+
+/* A channel whose app ended and that has no request in flight. */
+static int bstore_releasable(struct zzapp_bstore_channel *ch)
+{
+	uint32_t state = bstore_state(ch);
+
+	return state != BSTORE_FREE && state != BSTORE_POSTED &&
+	       __atomic_load_n(&ch->release, __ATOMIC_ACQUIRE);
+}
+
+/* Core 0: posted requests first, taken in turn so no channel waits behind
+ * another, then the releases of ended apps. */
+int zzapp_services_block_next(uint32_t *kind, uint32_t *channel)
+{
+	uint32_t n;
+
+	for (n = 0U; n < ZZAPP_BSTORE_CHANNELS; n++) {
+		uint32_t i = (bstore_poll_cursor + n) % ZZAPP_BSTORE_CHANNELS;
+
+		if (bstore_state(&bstore_channels[i]) == BSTORE_POSTED) {
+			bstore_poll_cursor = i + 1U;
+			*kind = BLOCK_JOB_CHANNEL;
+			*channel = i;
+			return 1;
+		}
+	}
+	for (n = 0U; n < ZZAPP_BSTORE_CHANNELS; n++) {
+		if (bstore_releasable(&bstore_channels[n])) {
+			*kind = BLOCK_JOB_RELEASE;
+			*channel = n;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void zzapp_services_block_execute(uint32_t channel)
+{
+	struct zzapp_bstore_channel *ch;
+
+	if (channel >= ZZAPP_BSTORE_CHANNELS)
+		return;
+	ch = &bstore_channels[channel];
+	if (bstore_state(ch) != BSTORE_POSTED)
+		return;
+	bstore_execute(ch, bstore_buffers[channel]);
+	bstore_publish(ch, BSTORE_DONE);
+	ring_core1();
+}
+
+void zzapp_services_block_release(uint32_t channel)
+{
+	if (channel < ZZAPP_BSTORE_CHANNELS &&
+	    bstore_releasable(&bstore_channels[channel]))
+		bstore_release(&bstore_channels[channel]);
+}
+
+void zzapp_services_block_fail(uint32_t channel)
+{
+	struct zzapp_bstore_channel *ch;
+
+	if (channel >= ZZAPP_BSTORE_CHANNELS)
+		return;
+	ch = &bstore_channels[channel];
+	if (bstore_state(ch) != BSTORE_POSTED)
+		return;
+	ch->total = 0U;
+	ch->result = AAR_E_IO;
+	bstore_publish(ch, BSTORE_DONE);
+	ring_core1();
+}
+
 /* A record dropped by the services' rate limit counts with the ones the
  * transport drops (no free slot, SQ full): one counter, which is also what
  * AAR_CB_LOG_DROPPED reads. */
@@ -4895,6 +5663,9 @@ static uint32_t display_feature_caps(uint32_t flags_req, uint32_t reply)
 	if ((flags_req & AAR_DISPLAY_SCALE) != 0U &&
 	    (reply & AAR_DISPCAP_SCALED) != 0U)
 		caps |= AAR_DISPCAP_SCALED;
+	if ((flags_req & AAR_DISPLAY_PALETTE_SYNC) != 0U &&
+	    (reply & AAR_DISPCAP_PALETTE_SYNC) != 0U)
+		caps |= AAR_DISPCAP_PALETTE_SYNC;
 	return caps;
 }
 
@@ -4921,6 +5692,7 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	uint32_t caps;
 	uint32_t source = 0U;
 	int client_owned;
+	int mailbox;
 	int rc;
 
 	if (state->display_bound && !resize)
@@ -4966,6 +5738,15 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	}
 	if (source == front || source == back)
 		source = 0U;
+	/* LATEST on the card: the firmware shows each frame itself through the
+	 * mailbox, without a flip request, so the client never sees a frame to
+	 * apply held palette changes with. Such a display does not get
+	 * AAR_DISPCAP_PALETTE_SYNC (spec 8.2). */
+	mailbox = (flags_req & AAR_DISPLAY_LATEST) != 0U && !client_owned &&
+		  (rec->claim.client_caps & ZZAPP_CLIENT_LATEST) != 0U &&
+		  !state->display_back_owned && spare != 0U;
+	if (mailbox)
+		caps &= ~AAR_DISPCAP_PALETTE_SYNC;
 	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS] = { front, back, spare };
 
 	if (zzapp_kernel_surface_bind(zzapp_runtime_kernel(), service_pid(),
@@ -5012,9 +5793,7 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	set_add(&set_display, rec->hdr.pid);
 	slot_state_lock_release();
 	display_mailbox_disable();
-	if ((flags_req & AAR_DISPLAY_LATEST) != 0U && !client_owned &&
-	    (rec->claim.client_caps & ZZAPP_CLIENT_LATEST) != 0U &&
-	    !state->display_back_owned && spare != 0U) {
+	if (mailbox) {
 		display_mailbox_lock_acquire();
 		state->display_mailbox_shown = front;
 		state->display_mailbox_pending = 0U;
@@ -5371,18 +6150,21 @@ int zzapp_display_invalidate(uint32_t address, uint32_t bytes)
  * made meanwhile collapse to the latest colours. Runs from the setter and
  * from the pass for a record with a request in flight or entries waiting.
  */
-static int palette_pending(zzapp_rec_t *rec)
+static int palette_dirty(const struct zzapp_service_runtime *state)
 {
-	const struct zzapp_service_runtime *state = runtime_of(rec);
 	unsigned i;
 
-	if (zzapp_xport_req_state(rec, ZZAPP_XPORT_REQ_PALETTE) !=
-	    ZZAPP_XPORT_REQ_FREE)
-		return 1;
 	for (i = 0U; i < ZZAPP_XPORT_PALETTE_ENTRIES / 32U; i++)
 		if (state->palette_dirty[i] != 0U)
 			return 1;
 	return 0;
+}
+
+static int palette_pending(zzapp_rec_t *rec)
+{
+	return zzapp_xport_req_state(rec, ZZAPP_XPORT_REQ_PALETTE) !=
+		       ZZAPP_XPORT_REQ_FREE ||
+	       palette_dirty(runtime_of(rec));
 }
 
 static void palette_service(zzapp_rec_t *rec)
@@ -5475,6 +6257,52 @@ int zzapp_svc_display_set_palette(uint32_t surface_id, uint32_t first,
 	slot_state_lock_release();
 	palette_service(rec);
 	return AAR_OK;
+}
+
+/*
+ * With AAR_DISPCAP_PALETTE_SYNC, every palette change the app made before a
+ * flip reaches the client ahead of that flip's request, so the client can
+ * apply it with the flipped frame. One palette request is in flight at a
+ * time: the dirty runs go out one after another, each once the client has
+ * answered the one before, and the flip waits (parked under
+ * ZZAPP_WAIT_FLIP) until the last run is on the queue. That run may still be
+ * in flight; it is ahead of the flip on the queue. A caller that cannot
+ * park, the GL system worker, gets AAR_E_BUSY while runs still wait. Only a
+ * wait this call began is ended: the worker runs in the app's service
+ * context, and the app may be parked in a wait of its own.
+ */
+static int palette_sync_before_flip(zzapp_rec_t *rec, int nonblocking)
+{
+	struct zzapp_service_runtime *state = runtime_of(rec);
+	int waited = 0;
+	int rc = AAR_OK;
+
+	if ((state->display_caps & AAR_DISPCAP_PALETTE_SYNC) == 0U)
+		return AAR_OK;
+	for (;;) {
+		palette_service(rec);
+		if (!palette_dirty(state))
+			break;
+		if (nonblocking) {
+			rc = AAR_E_BUSY;
+			break;
+		}
+		if (!zzapp_xport_live(rec) || zzapp_services_stop_requested()) {
+			rc = AAR_E_IO;
+			break;
+		}
+		state->palette_waiting = 1U;
+		wait_begin(ZZAPP_WAIT_FLIP, 0U, 0U);
+		waited = 1;
+		yield_wait_once();
+		rc = wait_status();
+		state->palette_waiting = 0U;
+		if (rc != AAR_OK)
+			break;
+	}
+	if (waited)
+		wait_end();
+	return rc;
 }
 
 struct flip_buffer {
@@ -5571,11 +6399,15 @@ static int display_flip(uint32_t surface_id, uint32_t flags, uint64_t frame_id,
 {
 	struct zzapp_service_runtime *state = current_runtime();
 	struct flip_buffer buffer;
+	int rc;
 
 	if (!state || !state->display_bound || surface_id != state->display_id)
 		return AAR_E_INVAL;
 	if (!zzapp_display_flip_idle())
 		return AAR_E_BUSY;
+	rc = palette_sync_before_flip(service_rec(), nonblocking);
+	if (rc != AAR_OK)
+		return rc;
 	buffer.state = state;
 	buffer.frame_id = frame_id;
 	buffer.nonblocking = nonblocking;
@@ -5836,6 +6668,24 @@ int zzapp_svc_display_modes(aar_display_mode *out, uint32_t max,
 	}
 	*out_n = total;
 	return total > n ? AAR_E_NOSPC : AAR_OK;
+}
+
+int zzapp_svc_display_grant_overlaps(uint32_t address, uint32_t bytes)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	uint64_t end = (uint64_t)address + bytes;
+	uint32_t i;
+
+	if (!state)
+		return 0;
+	for (i = 0U; i < 3U; i++) {
+		uint64_t base = state->display_grant_base[i];
+
+		if (state->display_grant_bytes[i] != 0U && address < base +
+		    state->display_grant_bytes[i] && base < end)
+			return 1;
+	}
+	return 0;
 }
 
 /*
@@ -7056,6 +7906,12 @@ static int service_one_locked(zzapp_rec_t *rec)
 		ready |= state->console_tail != state->wait_value;
 		break;
 	case ZZAPP_WAIT_FLIP:
+		/* A flip that waits for its palette runs is parked under this
+		 * kind too: palette_service above posts the next run. */
+		if (state->palette_waiting) {
+			ready |= !palette_dirty(state);
+			break;
+		}
 		/* A native vertical-blank wait is parked under this kind too,
 		 * its value the blank count it started from. */
 		if (state->vblank_waiting) {
@@ -7070,6 +7926,11 @@ static int service_one_locked(zzapp_rec_t *rec)
 		/* Core 0's bounded handoff, not cancellable: the waiter does
 		 * not look at a stop, so one must not wake it. */
 		ready |= state->audio_request == AUDIO_REQUEST_NONE;
+		break;
+	case ZZAPP_WAIT_BLOCK:
+		ready |= state->wait_value < ZZAPP_BSTORE_CHANNELS &&
+			 bstore_state(&bstore_channels[state->wait_value]) ==
+				 BSTORE_DONE;
 		break;
 	case ZZAPP_WAIT_EVENT:
 		/* An arrived message beats the deadline: the waiter reports a
@@ -7980,6 +8841,7 @@ static void put_list(uint8_t *reply, uint16_t *reply_len, uint32_t cursor)
 		switch (runtime_of(rec)->wait_kind) {
 		case ZZAPP_WAIT_FILE:
 		case ZZAPP_WAIT_SQ_SPACE:
+		case ZZAPP_WAIT_BLOCK:
 			block = ZZAPP_BLOCK_FILE;
 			break;
 		case ZZAPP_WAIT_CONSOLE_WRITE:
@@ -8188,8 +9050,9 @@ uint16_t zzapp_mailbox_dispatch(uint16_t opcode, const uint8_t *req,
 	}
 	if (opcode == ZZAPP_OP_QUERY) {
 		put_query(reply, reply_len,
-			  ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO |
-			  ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET);
+			  ZZAPP_CAPS_Z3_RUNTIME |
+			  (zzapp_services_block_available() ? ZZAPP_CAP_BLOCK :
+							      0U));
 		return SDK_STATUS_OK;
 	}
 	if (opcode == ZZAPP_OP_CLAIM) {
@@ -8337,6 +9200,8 @@ void zzapp_services_test_reset(void)
 	service_test_loader_abort_count = 0U;
 #endif
 	memset(slot_busy_test, 0, sizeof(slot_busy_test));
+	memset(bstore_channels, 0, sizeof(bstore_channels));
+	bstore_poll_cursor = 0U;
 }
 
 void zzapp_services_test_set_core(int core)

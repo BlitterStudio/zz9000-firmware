@@ -1,6 +1,6 @@
 # ZZ9000 app runtime
 
-The ZZ9000 app kernel implements AAR API 0.6. The normative standard is
+The ZZ9000 app kernel implements AAR API 0.7. The normative standard is
 [aar spec/aar.md](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md).
 The [app call reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
 and [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
@@ -343,6 +343,21 @@ stage in order with the close. The end of the app gives the request up and
 its late answer is dropped by id. A client that never answers only costs that
 claim its palette updates.
 
+A display opened with `AAR_DISPLAY_PALETTE_SYNC`, whose client grants
+`AAR_DISPCAP_PALETTE_SYNC` in the open reply, also orders the palette against
+flips. Before a flip, asynchronous flip or present posts its request, every
+dirty run must be on the SQ: the call sends the runs one after another, each
+once the client has answered the one before, and parks as a `FLIP` wait
+while runs remain (`palette_sync_before_flip` in `zzapp_services.c`). The
+last run may still be unanswered when the flip goes out; it is ahead of the
+flip in the queue, so the client applies it with that frame. A stop ends the
+wait with `AAR_E_IO`. A flip from the GL system worker, which cannot park,
+returns `AAR_E_BUSY` while runs remain. Without the cap nothing changes: the
+flip does not wait, and a run still dirty goes out after it. A `LATEST`
+display on the card's mailbox is never granted the cap, because the card
+shows its frames without a flip request the client could apply the palette
+with.
+
 `aar_msg_wait` parks as an `EVENT` wait with the caller's timeout as its
 deadline. The client posts the message on the CQ and may ring `KICK`, but
 the firmware also polls, so the wait is a level test: the service pass pumps
@@ -479,7 +494,8 @@ from a privileged kernel template when the address space is created
 (`zzapp_as_pool_l1`, `zzapp_as_create`). The private
 virtual window is `0xC0000000`–`0xDFFFFFFF`. Image, heap, and stack are mapped
 there as non-global sections, 64 KiB large pages, or 4 KiB small pages as
-appropriate. The app sees only its private pages plus grants for its
+appropriate, and code regions as sections (see [Code regions](#code-regions)).
+The app sees only its private pages plus grants for its
 host-visible blocks and owned display surfaces. The rest of DDR,
 firmware, devices, and other apps remain privileged-only.
 
@@ -589,7 +605,8 @@ must fit in pool free memory after the system reserve and any per-app client
 limit. An app commits its image, its stack, and the `min_heap_mib` its note
 asks for; there is no fixed per-app memory block. `heap_grow` and
 `heap_shrink` add or return whole frames while keeping the heap VA range
-fixed. The commit is taken at the first `LOAD_END` step, all or nothing and
+fixed, apart from the first code region, which ends the range below the code
+area. The commit is taken at the first `LOAD_END` step, all or nothing and
 before any zeroing, because the image size is not known earlier
 (`map_loaded_image` in `zzapp_loader.c`).
 
@@ -633,22 +650,87 @@ watchdogs stop only their app. A separate core-0 backstop cold-restarts core 1
 after two seconds without both progress and timer ticks; that ends every
 live record with the restart reason.
 
+### Code regions
+
+`AAR_GROUP_CODEGEN` is always declared. `aar_code_alloc` takes whole 1 MiB
+frames from the commit ledger, zeroed, like heap frames: they count in
+`aar_heap_info.committed` and against the private limit, and a refusal of the
+ledger is `AAR_E_NOMEM`. An app may hold 64 MiB of code
+(`ZZAPP_CODE_LIMIT_BYTES`), or its private limit if that is smaller, in at
+most 8 live regions (`ZZAPP_CODE_REGIONS`); `aar_info` reports the limit in
+`code_limit` and the bytes held in `code_used`. More bytes, a ninth region or
+no run of free slots large enough return `AAR_E_NOMEM`. The region table is
+16 bytes of the process record (`zzapp_proc_t.code`); a region's frames are
+read back from its executable mapping when it is freed.
+
+The code area is 128 MiB just below the alias window: the writable views at
+window offsets `0x14000000`–`0x17FFFFFF` (`0xD4000000`–`0xD7FFFFFF`), the
+executable views 64 MiB above them, at `0xD8000000`–`0xDBFFFFFF`. A region
+of n frames takes n slots at the same offset in both: a DUAL region maps its
+frames once as user read/write sections with XN and once as user read-only
+executable sections. An RWX region, which this platform grants, maps them
+once at the executable place as user read/write and executable, so
+`rw == rx`. Every view is a non-global section in the app's ASID. The first
+region of an app stops its heap below the code area (`proc->heap_limit`
+becomes `0x14000000`, 320 MiB from the window base); a heap that has already
+grown past that point makes `aar_code_alloc` return `AAR_E_NOMEM`. An app
+that never allocates a region keeps the heap's full range up to the alias
+window. Before the call returns, the runtime cleans the L1 data cache by set
+and way and invalidates the instruction cache and branch predictor of
+core 1, so no line of the zeroing or of an earlier owner of the frames can be
+fetched (`zzapp_as_code_fresh`).
+
+`aar_code_sync` is a fast SVC: it takes no API lock, because it reads only
+the app's own region table, which changes only in the app's own calls. The
+range must lie inside the executable view of one live region, else
+`AAR_E_INVAL`. The handler runs on core 1 in the app's address space and
+works on the executable view by MVA, with the line sizes from CTR: DCCMVAU
+over the range (clean to the point of unification, L2 on this board), DSB,
+ICIMVAU and BPIMVA over the range, DSB, ISB (`zzapp_as_code_sync`). A range
+of 64 KiB or more (`ZZAPP_AS_CODE_SYNC_WHOLE_BYTES`) cleans the L1 data
+cache by set and way and uses ICIALLU and BPIALL instead.
+`aar_code_sync_all` does the same for the region whose executable base
+`region->rx` names. Apps run on core 1 only, so no other core's caches take
+part.
+
+`aar_code_free` unmaps both views, with a TLB invalidation by MVA for every
+section, and returns the frames to the ledger; a pointer that is not a live
+region's executable base returns `AAR_E_INVAL`. The descriptor is zeroed
+after the views are gone, so a descriptor with any byte inside either view
+of the region it names returns `AAR_E_INVAL` and frees nothing; the SVC
+layer checks this before the call (`code_free_in_own_region` in
+`zzapp_svc.c`), for the read-only rx view as well. Exit, stop and fault free
+every region in the ordinary retire: destroying the address space drops the
+mappings and its ASID, and the ledger takes back every frame of the record.
+A fault in generated code is an ordinary user fault of that app: a fetch
+from the writable view is a permission fault on an XN section, a store
+through the executable view a permission fault on a read-only one.
+
 ## App interface
 
-The firmware implements the AAR 0.6 app table (`aar_api`, `aar/app.h`), the GL
+The firmware implements the AAR 0.7 app table (`aar_api`, `aar/app.h`), the GL
 table (`aar_gl`, `aar/gl.h`) and the ZZ9000 extension table
 (`aar_ext_zz9000`, `aar/ext_zz9000.h`) on the process records and the
 transport described below. Calls are `aar_*`, constants `AAR_*`, status
 codes `AAR_E_*`. The firmware's hardware names (`ZZ_*` audio, Ethernet,
-RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.6 in its ABI
+RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.7 in its ABI
 major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
-platform adapter rejects a different version before claiming a slot.
+platform adapter claims a card that reports major 0 and a minor from 6
+(`AAR_API_MINOR_OLDEST`) to its own, because minor 7 only appended slots; it
+rejects any other version before claiming a slot. `AARInfo.api_minor` is the
+lower of the card's minor and the library's, so an app on a minor-6 card
+sees 6. A library of the 0.6 SDK accepts only minor 6, so it does not claim
+this firmware.
 
 **Groups.** `aar_api.groups` and `aar_info.groups` report the same mask:
 `AAR_GROUP_INPUT` and `AAR_GROUP_SERVICES` always, and `AAR_GROUP_DISPLAY`,
-`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET` when the firmware
-capability word has the matching bit. `ZZAPP_CAP_NET` in `QUERY` also makes
-`aar.library` report `AAR_GROUP_NET`. The mask is authoritative in both
+`AAR_GROUP_AUDIO`, `AAR_GROUP_GL`, `AAR_GROUP_NET`, `AAR_GROUP_CODEGEN` and
+`AAR_GROUP_BLOCK` when the firmware capability word has the matching bit.
+The firmware always sets `ZZAPP_CAP_CODEGEN`, and sets `ZZAPP_CAP_BLOCK`
+while the SD card holds a mounted FAT volume (see Block stores below). The
+same word goes to the client in `QUERY`, so `aar.library` reports the same
+groups in `AARInfo.groups`; the client serves no part of code regions or
+block stores. The mask is authoritative in both
 directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
@@ -720,7 +802,10 @@ a direct-scanout open is ignored and the wait is delegated to the client;
 the open does not fail. `aar_display_vsync` remains a
 pacing hint. Unbind GL before calling `aar_display_resize`: an active GL
 binding owns render targets sized for the old surface and returns
-`AAR_E_BUSY` on resize.
+`AAR_E_BUSY` on resize. The resize unmaps the old buffers before it writes
+the new `aar_surface`, so an `out` record with any byte inside the mapping
+of a buffer of the display returns `AAR_E_INVAL` before anything is asked of
+the client.
 
 For [per-frame feedback](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md#per-frame-present-feedback),
 firmware keeps the frame ID with the pending operation. A native LATEST
@@ -879,7 +964,7 @@ profile other than A32 returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
-`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6.
+`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 and 0.7.
 Each `groups_required` bit must be present in the runtime mask
 (`AAR_E_NOGROUP`), and `min_heap_mib` must fit within the 512 MiB private
 window (`AAR_E_NOMEM`).
@@ -940,7 +1025,7 @@ with `AAR_E_IO`. Anything other than a valid selection leaves the app's
 choice unchanged.
 
 **Network.** The 14 `aar_net_*` calls follow the audio decoder slots and
-precede the asynchronous file slots in the 99-slot app table. The Amiga
+precede the asynchronous file slots in the 112-slot app table. The Amiga
 client serves the calls using its TCP/IP stack. With `aar-run`, pass `NET`
 to allow networking; otherwise the client refuses it with `AAR_E_ACCES`.
 A client without network support returns `AAR_E_NOSYS`.
@@ -959,6 +1044,60 @@ timeout. Resolve sends the host name and receives address records in the
 same staging buffer. See the [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md)
 for socket options, address families, and the client timeout rules.
 
+**Block stores.** The nine `aar_block_*` calls of `AAR_GROUP_BLOCK` (spec
+8.11) are the last slots of the table (103 to 111). A store is a
+preallocated image file in the folder `AAR/BLOCK` at the root of the SD
+card's FAT partition, and its name is the file's 8.3 name: at most eight
+characters, an optional dot and at most three more, from the characters the
+standard allows. `block_list` reports the names in upper case, and names
+compare without regard to case. A name the standard accepts that is not an
+8.3 name is `AAR_E_NOENT`, as is anything that is not a store: a file whose
+size is 0 or not whole 512-byte sectors, a directory, a file outside the
+folder, and the HDF that `zzsd.device` serves. The user makes, deletes and
+protects stores with
+[`zz9k-blockstore`](../sdk/docs/zz9k-blockstore.md); the firmware never
+creates the folder itself. The FAT read-only attribute is
+`AAR_BLOCKF_READONLY`, and a write open of such a store is `AAR_E_ACCES`.
+
+`aar_block_open` resolves the file's cluster chain into an extent map of at
+most 512 runs; a chain that needs more is refused with `AAR_E_IO`. Every
+read and write after that is raw sector I/O inside the map, so a store
+never grows and no write reaches FAT metadata, another file or `BOOT.bin`.
+Sectors are 512 bytes and `max_sectors` is 128 (64 KiB). Readers of a store
+share it; a write open is exclusive against every other open by any app and
+against the administration ops (`AAR_E_BUSY`). Eight stores can be open at
+once over all apps, and each app can hold eight block ids (0 to 7); either
+limit is `AAR_E_NOMEM`. `aar_block_flush` and the flush in
+`aar_block_close` issue the SD card's `CTRL_SYNC`. A medium error is
+`AAR_E_IO`.
+
+The SD card and FatFs are shared with `zzsd.device`, the firmware update and
+the `ZZ9000.CFG` saves, which core 0 serves. Core 0 also answers every
+Zorro register access of the Amiga, and the Amiga waits for that answer
+with no time limit, so core 0 never does block-store work on the card.
+The work runs on core 1 as jobs of the task queue, one bounded unit each:
+one app request, the closes of an ended app, one step of a create, or one
+`BLOCK_*` operation. From the moment core 0 queues a job until it has
+collected the job's completion, core 1 owns the card; `zzsd.device` then
+reads busy and waits, and core 0 queues the next job only after a waiting
+`zzsd.device` request, a firmware update command and a `ZZ9000.CFG` save
+had the card. A call validates its arguments in the order the standard
+gives the codes, copies the data through a 64 KiB bounce buffer of one of
+four request channels, and parks (`LIST` shows it as a file wait); the job
+does the transfer and wakes the app. An app holds a channel while it has a
+store open, a ticket outstanding or a call in progress, so at most four
+apps use block stores at once; a fifth gets `AAR_E_NOMEM` from
+`aar_block_open` or `aar_block_list`. The asynchronous calls return a
+ticket at once and the transfer runs in a job; a read's data reaches the
+app's buffer at the app's next block call. One ticket per app counts until
+`aar_block_collect` consumes it, finished or not; a second submission
+before that is `AAR_E_BUSY`. A stop ends a parked call with `AAR_E_IO`;
+after the stop request, a call that would park or start a transfer returns
+`AAR_E_IO` once its arguments pass the checks. If core 1 faults in a job,
+the request it ran ends with `AAR_E_IO`. When the app exits, stops or
+faults, the request in flight finishes, a job flushes and closes its
+stores, and only then is its claim's state `IDLE`.
+
 **Shared buffers.** `aar_shared_alloc` takes flags 0 and returns a block from
 the host-visible heap, rounded to the 4096-byte granule, with at most 64 live
 blocks per app and the `shared_limit` described under `LOAD_BEGIN`. The
@@ -971,7 +1110,11 @@ word is not zero is `AAR_E_INVAL`. `aar_get_info` reports `msg_capacity` 63
 (the inbox holds 63 messages), a 4096-byte `shared_granule`, `heap_granule` 1
 MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
 `max_files` 16, `max_sockets` 16, and the flags `AAR_INFOF_ISOLATED` and
-`AAR_INFOF_SHARED_COHERENT`.
+`AAR_INFOF_SHARED_COHERENT`. The minor 7 words: `code_limit` and `code_used`
+as described under [Code regions](#code-regions); `time_resolution_ns` 3,
+because `aar_time_us` reads the Cortex-A9 global timer, which counts at half
+the 666.67 MHz CPU clock; `time_call_ns` 600 (rounded from 597 ns per call
+measured by C-TIME.14 on the ZZ9000); `app_cores` 1.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
 returns the app's own copy of `aar_ext_zz9000`: `gl_bind_flags` (a veneer),
@@ -997,7 +1140,8 @@ messages) and everything the client sends (input events, messages, replies)
 travels in the rings.
 
 Integers in mailbox payloads are big-endian. A request is 48 payload bytes
-except `QUERY`, `CLAIM` and `LIST`, which take no handle. Every other
+except `QUERY`, `CLAIM`, `LIST` and the `BLOCK_*` operations, which take no
+handle. Every other
 operation names its claim by handle at byte 40 (bytes 44 to 47 are reserved
 and zero). A handle that is not the live one of a record that owns a pair
 (handle 0, generation 0, an index out of range, a free record, a generation
@@ -1016,7 +1160,19 @@ changes nothing.
 | `LIST` | `0x0c09` | Cursor at 0, no handle. The next live claim at or after the cursor index. |
 | `RELEASE` | `0x0c0a` | Ends the claim and returns the pair and every buffer. |
 | `KICK` | `0x0c0b` | The doorbell, flags at 0. A hint only. |
+| `BLOCK_LIST` | `0x0c0c` | No handle. Block-store administration for `zz9k-blockstore`. |
+| `BLOCK_CREATE` | `0x0c0d` | No handle. |
+| `BLOCK_CREATE_STATUS` | `0x0c0e` | No handle. |
+| `BLOCK_DELETE` | `0x0c0f` | No handle. |
+| `BLOCK_PROTECT` | `0x0c10` | No handle. |
 
+The `BLOCK_*` operations run on core 1 and complete through the mailbox
+after the job runs. They require a nonzero request ID. `BLOCK_CREATE`
+completes once the file is open; core 1 writes zeros in steps of up to
+256 KiB, and `BLOCK_CREATE_STATUS` reports progress between steps. A
+request that cannot be queued answers `BUSY`.
+Their payloads are in `block_store_admin.h` and
+[zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md).
 A request with an opcode in `0x0c00` to `0x0c1f` that the table does not list
 is unsupported. The client reads lifecycle state from the control block and
 binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
@@ -1024,7 +1180,8 @@ binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
 `QUERY` (no handle) fills 48 bytes: the ABI major and minor words (0 and 6),
 `EVENTS` at 8 (the board offset of the event block, described with the
 control block below; 0 when there is none), the capability word at 12
-(`Z3`, `DISPLAY`, `AUDIO`, `GL`, `CLUT8`, `NET`), `HOSTHEAP_LARGEST` at 16
+(`Z3` 1, `DISPLAY` 2, `AUDIO` 4, `GL` 8, `CLUT8` 0x10, `NET` 0x20, `CODEGEN`
+0x40, `BLOCK` 0x80), `HOSTHEAP_LARGEST` at 16
 (the largest free block of the
 host-visible heap), `QUEUE_DEPTH` at 20 (the depth of a new claim's queues,
 64), `COMMIT_FREE` at 24 and `COMMIT_TOTAL` at 28 (the bytes still admissible
