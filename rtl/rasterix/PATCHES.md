@@ -948,3 +948,16 @@ reordering, seeds 1-4).
   or `10`. Under `run_tp_scenes.py --expect refs/frames.sha256` the other 20 scenes with a digest render their
   frames unchanged. The
   `color_mask` capture scene replays within one RGB565 step of the CPU frame (see `test/rix_xsim/README.md`).
+- Cost: the timing sweep of `c4f42ed2` (Vivado 2018.3, stencil builds) passed for zorro3-aga (C28) on
+  `ExtraNetDelay_high` (`Default`, `Explore` and `ExtraTimingOpt` missed the pixel-clock floor) and for zorro3 (E7M)
+  on `Explore`. The blend-equation rows are the builds of the section above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 with blend equations (`Default`) | 33,983 | 46,352 | 12,939 (97.29%) | 87 | 79.5 | 0.100 ns | 0.177 ns | 0.100 ns |
+  | C28 with the colour mask (`ExtraNetDelay_high`) | 33,890 | 46,351 | 12,921 (97.15%) | 87 | 79.5 | 0.467 ns | 0.136 ns | 0.136 ns |
+  | E7M with blend equations (`Explore`) | 33,904 | 46,358 | 12,818 (96.38%) | 87 | 79.5 | 0.261 ns | 0.112 ns | 0.112 ns |
+  | E7M with the colour mask (`Explore`) | 33,856 | 46,356 | 12,801 (96.25%) | 87 | 79.5 | 0.292 ns | 0.158 ns | 0.158 ns |
+
+  The RasterIX instance is 12,550 LUTs and 13,751 registers in the C28 build (12,582 and 13,753 with blend
+  equations): the destination delay costs no measurable logic, and the totals move by placement noise.
