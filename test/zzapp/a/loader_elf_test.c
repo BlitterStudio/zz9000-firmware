@@ -1523,30 +1523,39 @@ static void test_phdrs_beyond_head(void)
 }
 
 /* Segments that cannot be placed (two PT_LOADs overlap) leave nothing in the
- * frames, yet the note inside a PT_LOAD is still read: a note error is
- * reported before the segment error, as the checks have always run. */
+ * frames, yet the note, inside a PT_LOAD and past the head buffer, is still
+ * read: a note error is reported before the segment error, as the checks
+ * have always run. */
 static void test_note_error_with_unplaceable_segments(void)
 {
-    uint8_t image[IMAGE_BYTES];
+    const uint32_t note_off = 0x18000U;
+    const uint32_t bytes = note_off + 0x1000U;
+    uint8_t *image = calloc(1U, bytes);
+    uint8_t *note = image + note_off;
     uint8_t *ph;
 
-    zzapp_boot_init();
+    assert(image != NULL);
     make_image(image);
-    load0_from_file_start(image, LOAD_OFF + 4U, LOAD_OFF + 8U);
+    memcpy(note, image + NOTE_OFF, TEST_NOTE_BYTES);
+    memset(image + NOTE_OFF, 0, TEST_NOTE_BYTES);
+    put32(image + PHOFF + 32U + 4U, note_off);
+    load0_from_file_start(image, bytes, bytes + 8U);
     ph = grow_phdrs(image, 0x120U) + 3U * 32U;
     put32(ph + 0U, 1U);                   /* PT_LOAD over the first one */
     put32(ph + 8U, 0x80U);
     put32(ph + 20U, 0x100U);
     put32(ph + 24U, 6U);
-    assert(stream_load(image, IMAGE_BYTES) == AAR_E_INVAL);
     zzapp_boot_init();
-    test_note_set(image + NOTE_OFF, TEST_NOTE_W_PROFILE, AAR_PROFILE_A64);
-    assert(stream_load(image, IMAGE_BYTES) == AAR_E_PROFILE);
+    assert(stream_load(image, bytes) == AAR_E_INVAL);
     zzapp_boot_init();
-    test_note_set(image + NOTE_OFF, TEST_NOTE_W_PROFILE, AAR_PROFILE_A32);
-    test_note_set(image + NOTE_OFF, TEST_NOTE_W_GROUPS_REQUIRED, 0x80000000U);
-    assert(stream_load(image, IMAGE_BYTES) == AAR_E_NOGROUP);
+    test_note_set(note, TEST_NOTE_W_PROFILE, AAR_PROFILE_A64);
+    assert(stream_load(image, bytes) == AAR_E_PROFILE);
+    zzapp_boot_init();
+    test_note_set(note, TEST_NOTE_W_PROFILE, AAR_PROFILE_A32);
+    test_note_set(note, TEST_NOTE_W_GROUPS_REQUIRED, 0x80000000U);
+    assert(stream_load(image, bytes) == AAR_E_NOGROUP);
     assert(zzapp_proc_slot(0U)->memory.committed == 0U);
+    free(image);
 }
 
 /* A 64 MiB stack loads; 16 bytes more is refused. The stack sits below the
