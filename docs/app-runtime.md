@@ -1589,17 +1589,26 @@ memory (`zzapp_loader_chunk`):
    in a side buffer of at most 16 KiB in all (`ZZAPP_LOAD_SIDE_BYTES`); more
    refuses the image with `AAR_E_INVAL`. When the segments cannot be placed
    or their frames cannot be had, nothing goes to frames, every `PT_NOTE` and
-   `PT_DYNAMIC` is kept that way, and the rest of the file is dropped.
+   `PT_DYNAMIC` is kept that way, and the rest of the file is dropped. If
+   the segments could be placed and only their memory is missing (the
+   private limit, the heap range or the pool), and the side buffer overflows
+   only for the contents inside them, the image is refused with
+   `AAR_E_NOMEM` and reason `MEMORY`.
 
 A refusal found while streaming is kept, and the later chunks are taken and
 dropped. `LOAD_END` then validates the image with the checks and in the
 order described under Image rules and Note v1, reading the file from the
 head buffer, the side buffer and the frames, so an image is refused with the
-code it always had. A valid image whose frames could not be had is refused
-with `AAR_E_NOMEM` and reason `MEMORY`, or with `AAR_E_VERSION` when its note
-names an API this firmware lacks (its relocation tables were not kept, so
-they are not checked then). `LOAD_END` then commits the stack and heap
-frames, all or nothing and before any zeroing (whether the pool or the
+code it always had. `LOAD_END` reads the dynamic section and the notes in
+one pass, so a `PT_DYNAMIC` above 4 KiB (`ZZAPP_LOAD_DYNAMIC_MAX`, 512
+entries) or `PT_NOTE` segments above 4 KiB in all (`ZZAPP_LOAD_NOTES_MAX`)
+are `AAR_E_INVAL`, checked where their file range is checked. The SDK linker
+scripts put only the 56-byte AAR note in `PT_NOTE`, and GNU ld writes a few
+hundred bytes of dynamic tags. A valid image whose frames could not be had
+is refused with `AAR_E_NOMEM` and reason `MEMORY`, or with `AAR_E_VERSION`
+when its note names an API this firmware lacks (its relocation tables were
+not kept, so they are not checked then). `LOAD_END` then commits the stack
+and heap frames, all or nothing and before any zeroing (whether the pool or the
 client's private limit refuses it, the reason is `MEMORY`), zeroes them and
 every image byte the file did not write (`.bss` tails, gaps between segments
 and the tail of the last frame), maps the image, applies the relocations and

@@ -164,6 +164,9 @@ struct loader_slot {
     uint8_t load_phase;
     /* The image frames are allocated and receive the PT_LOAD file bytes. */
     uint8_t frames_ok;
+    /* The segments can be placed (g_place holds them), whether or not the
+     * memory for their frames could be had. */
+    uint8_t placeable;
     uint8_t place_count;
     struct load_place place[ZZAPP_MAX_LOAD];
     /* Heap and stack frames to zero, and the progress through them. */
@@ -234,6 +237,7 @@ static struct loader_slot *loader_part(void)
 #define g_forced     (loader_part()->forced)
 #define g_load_phase (loader_part()->load_phase)
 #define g_frames_ok  (loader_part()->frames_ok)
+#define g_placeable  (loader_part()->placeable)
 #define g_place_count (loader_part()->place_count)
 #define g_place      (loader_part()->place)
 #define g_gap_cursor (loader_part()->gap_cursor)
@@ -1375,11 +1379,12 @@ static const uint8_t *phdr_at(const struct elf_hdr *h, uint32_t i)
     return g_head + h->phoff + i * h->phentsize;
 }
 
-/* Where the PT_LOAD file bytes go. The frames are allocated only when the
- * segments can be placed: at most ZZAPP_MAX_LOAD of them, memsz >= filesz,
- * inside the private window, no two overlapping, and the image frames
- * within the process limit. Otherwise nothing is placed and LOAD_END finds
- * the reason with the checks of parse_elf. */
+/* Where the PT_LOAD file bytes go. The segments can be placed when there
+ * are at most ZZAPP_MAX_LOAD of them, memsz >= filesz, inside the private
+ * window and no two overlapping. Their frames are allocated only when the
+ * image also ends below the alias range and its frames fit the process
+ * limit. Otherwise nothing goes to frames and LOAD_END finds the reason
+ * with the checks of parse_elf. */
 static void plan_places(const struct elf_hdr *h)
 {
     uint32_t end = 0U;
@@ -1388,6 +1393,7 @@ static void plan_places(const struct elf_hdr *h)
     uint32_t j;
 
     g_frames_ok = 0U;
+    g_placeable = 0U;
     g_place_count = 0U;
     g_image_span = 0U;
     for (i = 0U; i < h->phnum; i++) {
@@ -1421,6 +1427,8 @@ static void plan_places(const struct elf_hdr *h)
     }
     if (n == 0U)
         return;
+    g_place_count = (uint8_t)n;
+    g_placeable = 1U;
     end = (end + 31u) & ~31u;
 #if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
     if (end > ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE)
@@ -1430,17 +1438,16 @@ static void plan_places(const struct elf_hdr *h)
                    ~(ZZAPP_MEM_FRAME_BYTES - 1u);
     if (g_image_span > image_proc_limit())
         return;
-    g_place_count = (uint8_t)n;
     g_frames_ok = 1U;
 }
 
-/* The file range [off, off + bytes) lies inside the file bytes of one placed
- * PT_LOAD, so the frames hold it. */
+/* The file range [off, off + bytes) lies inside the file bytes of one
+ * placed PT_LOAD, so the frames would hold it. */
 static int in_placed_file(uint32_t off, uint32_t bytes)
 {
     uint32_t i;
 
-    for (i = 0U; g_frames_ok && i < g_place_count; i++)
+    for (i = 0U; i < g_place_count; i++)
         if (off >= g_place[i].off &&
             range_ok(off - g_place[i].off, bytes, g_place[i].filesz))
             return 1;
@@ -1453,12 +1460,14 @@ struct side_region {
     uint32_t at;     /* offset in the side buffer */
 };
 
-/* The PT_NOTE and PT_DYNAMIC contents the frames do not hold (all of them
- * when nothing is placed), in program header order, laid out back to back
- * in the side buffer. Returns their total size, or UINT32_MAX when it
- * exceeds ZZAPP_LOAD_SIDE_BYTES. A range outside the file limit is left
- * out: parse_elf refuses it from the file size alone. */
-static uint32_t side_regions(struct side_region *reg, uint32_t *count)
+/* The PT_NOTE and PT_DYNAMIC contents the frames do not hold, in program
+ * header order, laid out back to back in the side buffer: those outside
+ * every placed PT_LOAD, or all of them when `framed` is 0 (nothing goes to
+ * frames). Returns their total size, or UINT32_MAX when it exceeds
+ * ZZAPP_LOAD_SIDE_BYTES. A range outside the file limit is left out:
+ * parse_elf refuses it from the file size alone. */
+static uint32_t side_regions(struct side_region *reg, uint32_t *count,
+                             int framed)
 {
     struct elf_hdr h;
     uint32_t total = 0U;
@@ -1476,7 +1485,7 @@ static uint32_t side_regions(struct side_region *reg, uint32_t *count)
 
         if ((type != PT_NOTE && type != PT_DYNAMIC) || filesz == 0U ||
             !range_ok(off, filesz, ZZAPP_FILE_MAX) ||
-            in_placed_file(off, filesz))
+            (framed && in_placed_file(off, filesz)))
             continue;
         if (filesz > ZZAPP_LOAD_SIDE_BYTES - total)
             return UINT32_MAX;
@@ -1515,7 +1524,7 @@ static void route_bytes(uint32_t off, const uint8_t *src, uint32_t len)
     }
     if (!g_side)
         return;
-    (void)side_regions(reg, &count);
+    (void)side_regions(reg, &count, g_frames_ok);
     for (i = 0U; i < count; i++) {
         uint32_t lo = off > reg[i].off ? off : reg[i].off;
         uint32_t hi = off + len < reg[i].off + reg[i].bytes ? off + len :
@@ -1561,7 +1570,7 @@ static int file_read(uint32_t off, void *out, uint32_t len)
             struct side_region reg[ZZAPP_MAX_PHDR];
             uint32_t count;
 
-            (void)side_regions(reg, &count);
+            (void)side_regions(reg, &count, g_frames_ok);
             for (i = 0U; !n && i < count; i++) {
                 if (off < reg[i].off || off - reg[i].off >= reg[i].bytes)
                     continue;
@@ -1629,9 +1638,15 @@ static void alloc_places(void)
         else
             g_frames_ok = 0U;
     }
-    side = side_regions(reg, &count);
+    side = side_regions(reg, &count, g_frames_ok);
     if (side == UINT32_MAX) {
-        g_forced = AAR_E_INVAL;
+        /* Too much metadata outside the frames. When the segments could be
+         * placed and only their memory is missing (the process limit, the
+         * heap range, the pool), the metadata inside them would have fit:
+         * that image is refused for memory, as when it was staged. */
+        g_forced = g_placeable && !g_frames_ok &&
+                   side_regions(reg, &count, 1) != UINT32_MAX ?
+                   AAR_E_NOMEM : AAR_E_INVAL;
         g_load_phase = LOADER_LOAD_DROP;
         return;
     }
@@ -1863,6 +1878,7 @@ static int note_scan(uint32_t base, uint32_t nlen, struct load_image *img,
 static int find_note(struct load_image *img, const struct elf_hdr *h)
 {
     uint32_t found = 0u;
+    uint32_t notes = 0u;
     uint16_t i;
     int rc;
 
@@ -1876,6 +1892,10 @@ static int find_note(struct load_image *img, const struct elf_hdr *h)
             continue;
         if (!range_ok(off, filesz, g_file_end))
             return AAR_E_INVAL;
+        /* Bounds the work of the LOAD_END pass that walks the notes. */
+        if (filesz > ZZAPP_LOAD_NOTES_MAX - notes)
+            return AAR_E_INVAL;
+        notes += filesz;
         rc = note_scan(off, filesz, img, &found);
         if (rc != AAR_OK)
             return rc;
@@ -1933,7 +1953,8 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     uint32_t have_rel = 0U, have_rela = 0U;
     uint32_t i;
 
-    if (!range_ok(off, filesz, g_file_end) || (filesz & 7u) != 0u)
+    if (!range_ok(off, filesz, g_file_end) || (filesz & 7u) != 0u ||
+        filesz > ZZAPP_LOAD_DYNAMIC_MAX)
         return AAR_E_INVAL;
     for (i = 0; i + 8u <= filesz; i += 8u) {
         uint8_t entry[8];

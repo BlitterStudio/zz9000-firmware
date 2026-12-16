@@ -67,6 +67,14 @@ uint32_t zzapp_services_memory_limit(void)
     return launcher_memory_limit;
 }
 
+/* The refusal reason the loader noted last. */
+static uint32_t last_refusal;
+
+void zzapp_services_note_refusal(uint32_t reason)
+{
+    last_refusal = reason;
+}
+
 
 int zzapp_services_take_start(uint32_t *argc)
 {
@@ -1614,6 +1622,152 @@ static void test_large_stack_below_code_area(void)
     host_card_pool_reset(256U << 20);
 }
 
+/* An image whose one PT_LOAD maps the file from offset 0 and whose
+ * PT_DYNAMIC (DT_NULL first) is `dyn_bytes` long at `dyn_off`. */
+static uint8_t *make_dynamic_image(uint32_t bytes, uint32_t dyn_off,
+                                   uint32_t dyn_bytes, uint32_t memsz)
+{
+    uint8_t *image = calloc(1U, bytes);
+
+    assert(image != NULL);
+    make_image(image);
+    load0_from_file_start(image, bytes, memsz);
+    put_dynamic_header(image, dyn_off);
+    put32(image + PHOFF + 64U + 16U, dyn_bytes);
+    put32(image + PHOFF + 64U + 20U, dyn_bytes);
+    return image;
+}
+
+/* A side buffer overflow that comes only from frames the image cannot have
+ * is refused for memory, the code and reason of the loader that staged the
+ * file. Metadata too large outside every PT_LOAD stays AAR_E_INVAL. */
+static void test_side_overflow_for_lack_of_frames(void)
+{
+    const uint32_t bytes = 0x8000U;
+    const uint32_t dyn = ZZAPP_LOAD_SIDE_BYTES + 0x1000U;
+    uint8_t *image;
+
+    /* Inside the PT_LOAD, but its 3 MiB do not fit a 2 MiB limit. */
+    image = make_dynamic_image(bytes, 0x1000U, dyn, 3U << 20);
+    zzapp_boot_init();
+    launcher_memory_limit = 2U << 20;
+    last_refusal = 0U;
+    assert(stream_load(image, bytes) == AAR_E_NOMEM);
+    assert(last_refusal == AAR_REASON_MEMORY);
+    launcher_memory_limit = 0U;
+    free(image);
+    /* Outside every PT_LOAD. */
+    image = make_dynamic_image(bytes, 0x1000U, dyn, 3U << 20);
+    load0_from_file_start(image, 0x1000U, 3U << 20);
+    zzapp_boot_init();
+    last_refusal = 0U;
+    assert(stream_load(image, bytes) == AAR_E_INVAL);
+    assert(last_refusal == 0U);
+    free(image);
+}
+
+/* A PT_DYNAMIC above ZZAPP_LOAD_DYNAMIC_MAX, or PT_NOTE segments above
+ * ZZAPP_LOAD_NOTES_MAX in all, is refused even inside a PT_LOAD: LOAD_END
+ * reads them in one pass. */
+static void test_dynamic_and_note_caps(void)
+{
+    const uint32_t bytes = 0x8000U;
+    uint8_t *image;
+
+    image = make_dynamic_image(bytes, 0x1000U, ZZAPP_LOAD_DYNAMIC_MAX,
+                               bytes);
+    zzapp_boot_init();
+    assert(stream_load(image, bytes) == AAR_OK);
+    zzapp_loader_release();
+    free(image);
+    image = make_dynamic_image(bytes, 0x1000U, ZZAPP_LOAD_DYNAMIC_MAX + 8U,
+                               bytes);
+    zzapp_boot_init();
+    assert(stream_load(image, bytes) == AAR_E_INVAL);
+    free(image);
+
+    /* The AAR note followed by empty notes, up to the cap and past it. */
+    image = make_dynamic_image(bytes, DYN_OFF, DT_BYTES, bytes);
+    memcpy(image + 0x2000U, image + NOTE_OFF, TEST_NOTE_BYTES);
+    put32(image + PHOFF + 32U + 4U, 0x2000U);
+    put32(image + PHOFF + 32U + 16U, ZZAPP_LOAD_NOTES_MAX);
+    zzapp_boot_init();
+    assert(stream_load(image, bytes) == AAR_OK);
+    zzapp_loader_release();
+    put32(image + PHOFF + 32U + 16U, ZZAPP_LOAD_NOTES_MAX + 12U);
+    zzapp_boot_init();
+    assert(stream_load(image, bytes) == AAR_E_INVAL);
+    free(image);
+}
+
+/* The dynamic section straddles the boundary between the first two image
+ * frames and a RELA table the one between the second and third; both are
+ * read through it. */
+static void test_metadata_across_a_frame_boundary(void)
+{
+    const uint32_t edge = 1U << 20;
+    const uint32_t dyn_off = edge - 16U;
+    const uint32_t table = 2U * edge - 8U;  /* entry 0 straddles the edge */
+    const uint32_t entries = 4U;
+    const uint32_t bytes = 2U * edge + 0x1000U;
+    uint8_t *image = make_dynamic_image(bytes, dyn_off, 32U, bytes);
+    uint8_t small[IMAGE_BYTES];
+    uint32_t holders[5];
+    zzapp_proc_t *proc;
+    uint32_t card;
+    uint32_t i;
+
+    /* Five other records take one image frame each, and every other one
+     * gives it back: the ledger hands out the lowest free frames, so this
+     * image's three frames are then apart. */
+    zzapp_boot_init();
+    make_image(small);
+    for (i = 0U; i < 5U; i++) {
+        holders[i] = zzapp_test_admit();
+        selected_slot = holders[i];
+        assert(zzapp_loader_begin() == AAR_OK);
+        assert(test_loader_feed(small, IMAGE_BYTES) == AAR_OK);
+        assert(zzapp_proc_slot(holders[i])->memory.committed == edge);
+    }
+    for (i = 0U; i < 5U; i += 2U) {
+        selected_slot = holders[i];
+        assert(zzapp_loader_abort() == AAR_OK);
+    }
+    selected_slot = 0U;
+    for (i = 0U; i < entries; i++) {
+        uint8_t *rel = image + table + i * 12U;
+
+        put32(rel + 0U, LOAD_OFF + i * 4U);
+        put32(rel + 4U, 23U);
+        put32(rel + 8U, 0x40U * (i + 1U));
+    }
+    /* DT_RELA, DT_RELASZ, DT_RELAENT, DT_NULL. */
+    memset(image + dyn_off, 0, 32U);
+    put32(image + dyn_off + 0U, 7U);
+    put32(image + dyn_off + 4U, table);
+    put32(image + dyn_off + 8U, 8U);
+    put32(image + dyn_off + 12U, entries * 12U);
+    put32(image + dyn_off + 16U, 9U);
+    put32(image + dyn_off + 20U, 12U);
+    assert(stream_load(image, bytes) == AAR_OK);
+    proc = zzapp_proc_slot(0U);
+    /* The frames are apart, so a read that ran past a frame's end would
+     * read some other memory. */
+    assert(proc->image_frames[1] != proc->image_frames[0] + edge);
+    assert(proc->image_frames[2] != proc->image_frames[1] + edge);
+    card = zzapp_test_arena_card();
+    for (i = 0U; i < entries; i++)
+        assert(get32(app_memory(0U, LOAD_OFF + i * 4U)) ==
+               card + 0x40U * (i + 1U));
+    zzapp_loader_release();
+    for (i = 1U; i < 5U; i += 2U) {
+        selected_slot = holders[i];
+        assert(zzapp_loader_abort() == AAR_OK);
+    }
+    selected_slot = 0U;
+    free(image);
+}
+
 int main(void)
 {
     uint8_t image[IMAGE_BYTES];
@@ -1651,6 +1805,9 @@ int main(void)
     test_note_beyond_head_outside_loads();
     test_phdrs_beyond_head();
     test_note_error_with_unplaceable_segments();
+    test_side_overflow_for_lack_of_frames();
+    test_dynamic_and_note_caps();
+    test_metadata_across_a_frame_boundary();
     test_large_stack_below_code_area();
     zzapp_boot_init();
     make_image(image);

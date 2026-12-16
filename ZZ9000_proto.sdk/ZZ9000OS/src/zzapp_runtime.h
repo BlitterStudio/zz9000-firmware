@@ -78,6 +78,14 @@
  * frames are kept beside them, at most this many bytes in all; more refuses
  * the image (AAR_E_INVAL). */
 #define ZZAPP_LOAD_SIDE_BYTES  (16u << 10)
+/* The largest PT_DYNAMIC, and all PT_NOTE segments together, an image may
+ * have; more is AAR_E_INVAL. LOAD_END reads them in one pass, so the caps
+ * bound that pass: 512 dynamic entries, as many as one relocation
+ * extraction pass reads. The SDK linker scripts (libaar/a32/aar.ld,
+ * aar-cxx.ld) put only .note.aar (56 bytes) in PT_NOTE and GNU ld writes a
+ * few dozen .dynamic tags (a few hundred bytes), far below them. */
+#define ZZAPP_LOAD_DYNAMIC_MAX (4u << 10)
+#define ZZAPP_LOAD_NOTES_MAX   (4u << 10)
 #define ZZAPP_CANARY_BYTES     64u
 #define ZZAPP_IMAGE_SLACK      (64u << 10)
 #define ZZAPP_LOG_RING_PER_SEC 32u
