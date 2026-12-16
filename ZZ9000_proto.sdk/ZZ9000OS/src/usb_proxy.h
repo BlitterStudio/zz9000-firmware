@@ -423,6 +423,9 @@ static inline uint16_t zzusb_validate_command(
 uint32_t usb_proxy_get_controller_epoch(void);
 struct ehci_ctrl *usb_proxy_get_ehci_controller(void);
 int usb_proxy_can_stage_payload(void);
+/* Something wrote this many bytes from the start of the aperture; the next
+ * diagnostic publication rewrites the page if they reached it. */
+void usb_proxy_aperture_written(uint32_t length);
 void usb_proxy_advance_controller_epoch(void);
 void usb_proxy_periodic_pump(void);
 uint32_t usb_proxy_periodic_queue_state(void);

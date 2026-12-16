@@ -1666,6 +1666,12 @@ static uint16_t diag_complete_command(
     return result;
 }
 
+void usb_proxy_aperture_written(uint32_t length)
+{
+    if (length > ZZUSB_DIAG_OFFSET)
+        zzusb_diag_page_clobbered();
+}
+
 void usb_proxy_publish_diagnostics(volatile void *aperture,
                                    uint32_t queue_state)
 {
