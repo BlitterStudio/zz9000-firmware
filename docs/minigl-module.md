@@ -206,13 +206,20 @@ samples material state at `End` for the `Begin`/`End` block.
 
 ### RasterIX colour mask
 
-RasterIX applies the colour mask to whole bytes of its RGB565 pixels, and
-red, green and blue share those bytes. A draw or clear whose colour mask
-keeps some of red, green and blue but not all of them runs on the CPU,
-because with green masked RasterIX would leave red unwritten too. A draw
-with all three on or all three off, and a colour clear with all three on,
-run on RasterIX whatever the mask says for alpha, which RGB565 does not
-store.
+On an image that reports bit 6 (`COLOR_MASK`) of CSR `0x58`, a draw whose
+colour mask keeps some of red, green and blue runs on RasterIX: the fragment
+pipeline reads the destination, keeps its value in every masked component
+and writes the whole pixel. A colour clear with such a mask still runs on the
+CPU, because the clear does not go through the fragment pipeline.
+
+An older image applies the colour mask to whole bytes of its RGB565 pixels,
+and red, green and blue share those bytes. There a draw or clear whose colour
+mask keeps some of red, green and blue but not all of them runs on the CPU,
+because with green masked RasterIX would leave red unwritten too.
+
+On every image a draw with all three on or all three off, and a colour clear
+with all three on, run on RasterIX whatever the mask says for alpha, which
+RGB565 does not store.
 
 ### RasterIX blend equations
 

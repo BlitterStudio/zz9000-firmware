@@ -29,7 +29,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x4c` | `DBG_LAST_AR` | last renderer memory read address |
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
-| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Bit 5 `BLEND_EQUATION`: bits 11:9 of render-config register 0 (`FEATURE_ENABLE`) select the blend equation. The register is named after its first bits; bit 5 is not a texture capability. Images built before this register read 0. Writes are ignored. |
+| `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Bit 5 `BLEND_EQUATION`: bits 11:9 of render-config register 0 (`FEATURE_ENABLE`) select the blend equation. Bit 6 `COLOR_MASK`: the colour mask keeps red, green and blue one by one. The register is named after its first bits; bits 5 and 6 are not texture capabilities. Images built before this register read 0. Writes are ignored. |
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter
@@ -206,6 +206,18 @@ the smaller or the larger of `s` and `d` per channel and ignore the factors,
 as GL does. The field is zero after configuration, which is `ADD`. An image
 without the capability ignores the bits and always adds, so firmware MUST NOT
 set them unless CSR `0x58` bit 5 is set.
+
+With the `COLOR_MASK` capability (CSR `0x58` bit 6), a colour mask in the
+fragment pipeline register that enables some of red, green and blue but not
+all of them makes the render core read the destination, as for blending. The
+fragment pipeline then keeps the destination's value in every component the
+mask disables and the pixel is written whole. The alpha bit does not count,
+since RGB565 stores no alpha. A clear does not go through the fragment
+pipeline and writes its colour to the whole pixel whenever any of red, green
+and blue is enabled. An image without the capability writes the bytes of the
+RGB565 pixel whose strobe component is enabled (green for the high byte, blue
+for the low byte), which is exact only when red, green and blue are all on or
+all off.
 
 A build with the stencil option (`--rasterix-stencil`, see `BUILD.md`) also
 accepts a stencil target: one byte per pixel, `width` bytes per row, in the

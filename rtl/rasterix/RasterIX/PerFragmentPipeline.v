@@ -325,11 +325,50 @@ module PerFragmentPipeline
         .out(step1_writeFramebuffer)
     );
 
+    // ZZ9000 local patch: the destination colour beside the blended one, for
+    // the colour mask below.
+    wire [PIXEL_WIDTH - 1 : 0] step1_destColor;
+    ValueDelay #(
+        .VALUE_SIZE(PIXEL_WIDTH),
+        .DELAY(3)
+    ) step1_destColorDelay (
+        .clk(aclk),
+        .ce(ce),
+        .in(step0_destcolor),
+        .out(step1_destColor)
+    );
+
     ////////////////////////////////////////////////////////////////////////////
     // STEP 2
     // Write back
     // Clocks: 1 
     ////////////////////////////////////////////////////////////////////////////
+    // ZZ9000 local patch: a colour component the colour mask disables keeps
+    // the destination's value, so the framebuffer write can cover the whole
+    // pixel. RGB565 packs red, green and blue into two bytes, so byte strobes
+    // alone cannot keep one component (see the colour mask section of
+    // rtl/rasterix/PATCHES.md). The render core reads the destination
+    // whenever the mask keeps some components and writes others.
+    wire [NUMBER_OF_SUB_PIXELS - 1 : 0] confColorMask = {
+        conf[RENDER_CONFIG_FRAGMENT_COLOR_MASK_R_POS],
+        conf[RENDER_CONFIG_FRAGMENT_COLOR_MASK_G_POS],
+        conf[RENDER_CONFIG_FRAGMENT_COLOR_MASK_B_POS],
+        conf[RENDER_CONFIG_FRAGMENT_COLOR_MASK_A_POS]
+    };
+
+    function [PIXEL_WIDTH - 1 : 0] maskColor;
+        input [PIXEL_WIDTH - 1 : 0] color;
+        input [PIXEL_WIDTH - 1 : 0] dest;
+        input [NUMBER_OF_SUB_PIXELS - 1 : 0] mask;
+        integer component;
+        begin
+            for (component = 0; component < NUMBER_OF_SUB_PIXELS; component = component + 1)
+                maskColor[component * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH] = mask[component]
+                    ? color[component * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH]
+                    : dest[component * SUB_PIXEL_WIDTH +: SUB_PIXEL_WIDTH];
+        end
+    endfunction
+
     always @(posedge aclk)
     if (ce) begin
         if (step1_valid)
@@ -341,7 +380,8 @@ module PerFragmentPipeline
             m_frag_tscreenPosX <= step1_screenPosX;
             m_frag_tscreenPosY <= step1_screenPosY;
             m_frag_depth_tdata <= step1_depth;
-            m_frag_color_tdata <= (logicOpEnable) ? step1_colorLogicOp : step1_colorBlend;
+            m_frag_color_tdata <= maskColor((logicOpEnable) ? step1_colorLogicOp : step1_colorBlend,
+                                            step1_destColor, confColorMask);
             m_frag_stencil_tdata <= step1_stencil;
         end
         m_frag_tvalid <= step1_valid;

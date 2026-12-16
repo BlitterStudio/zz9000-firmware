@@ -1623,10 +1623,10 @@ module tb_zz9k_rasterix;
     reg [15:0] sample0, sample_mid, sample_out;
 
     // Byte-granular color write strobes: every 16-bit pixel lane whose two
-    // strobe bits are 01 or 10 (a partial RGB565 byte mask).  With the
-    // byte swap on, swap_rgb565_strobes must exchange exactly these pairs
-    // so the masked byte lands on the big-endian side; ef-mask draws with
-    // G-only (10) and B-only (01) masks, so both patterns must occur.
+    // strobe bits are 01 or 10.  A partial colour mask keeps the
+    // destination's components in the fragment pipeline and writes the
+    // pixel whole, so no write may have them; ef-mask draws with G-only and
+    // B-only masks, which before that wrote one byte of the pixel.
 `ifdef RASTERIX_VARIANT_EF
     integer asym_strobe_01;
     integer asym_strobe_10;
@@ -1781,10 +1781,10 @@ module tb_zz9k_rasterix;
         axi_read(16'h0004, status);
         if (status != 32'h00020004) $fatal(1, "unexpected RIX CSR version %08x", status);
         axi_read(16'h0058, status);
-        if (status !== 32'h0000003f) $fatal(1, "texture capability CSR=%08x expected=0000003f", status);
-        axi_write(16'h0058, 32'hffffffe0);
+        if (status !== 32'h0000007f) $fatal(1, "texture capability CSR=%08x expected=0000007f", status);
+        axi_write(16'h0058, 32'hffffff80);
         axi_read(16'h0058, status);
-        if (status !== 32'h0000003f) $fatal(1, "texture capability CSR changed on write: %08x", status);
+        if (status !== 32'h0000007f) $fatal(1, "texture capability CSR changed on write: %08x", status);
         if (stencil_mask_probe || scene == "ef-stencil-csr") begin
             axi_read(16'h0054, status);
             if (status !== STENCIL_CAPABILITY)
@@ -1979,9 +1979,9 @@ module tb_zz9k_rasterix;
 `ifdef RASTERIX_VARIANT_EF
         $display("ASYM_STROBES lane_pairs_01=%0d lane_pairs_10=%0d",
                  asym_strobe_01, asym_strobe_10);
-        if (scene == "ef-mask" && (asym_strobe_01 == 0 || asym_strobe_10 == 0))
-            $fatal(1, "ef-mask did not produce both byte-granular strobe patterns (01=%0d, 10=%0d)",
-                   asym_strobe_01, asym_strobe_10);
+        if (asym_strobe_01 != 0 || asym_strobe_10 != 0)
+            $fatal(1, "scene %0s wrote part of an RGB565 pixel (01=%0d, 10=%0d)",
+                   scene, asym_strobe_01, asym_strobe_10);
 `endif
         if (capture_mode != 0 || size_probe != 0) begin
             $display("PASS scene=%0s submissions=%0d", scene, submission_index);
