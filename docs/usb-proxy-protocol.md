@@ -242,9 +242,10 @@ reused.
 ## Diagnostic snapshot
 
 `ZZUSB_CAP_DIAGNOSTICS` exposes the final 4096 bytes of the aperture as a
-big-endian snapshot. Firmware publishes it when a v2 primary request arrives,
-after v2 command processing, and for `DIAG_SNAPSHOT`. Version 1 staging overlaps
-this page, so a legacy peer must not interpret it as diagnostics.
+big-endian snapshot. Firmware publishes it after it processes a v2 command,
+when a deferred v2 transfer completes, and for `DIAG_SNAPSHOT`. Version 1
+staging overlaps this page, so a legacy peer must not interpret it as
+diagnostics.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -267,8 +268,11 @@ this page, so a legacy peer must not interpret it as diagnostics.
 Events use physical ring slots. The next-slot field is the oldest retained slot
 after the 64-entry ring has wrapped. Each event sequence identifies its entry.
 Readers copy the page only when the generation is even and unchanged before and
-after the copy. Firmware writes an odd generation, flushes the page body, then
-writes and flushes the final even generation.
+after the copy. Firmware writes an odd generation, writes and flushes the cache
+lines of the body that changed since its last publication, then writes and
+flushes the final even generation. After something else wrote into the page
+(a version 1 request, or an SD or firmware-update block long enough to reach
+it), the next publication writes every line.
 
 Boot-time proxy initialization records one event of type `13`
 (`ZZUSB_DIAG_EVENT_BOOT_PORTSC`) without changing the page layout: `detail`

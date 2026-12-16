@@ -1666,24 +1666,29 @@ int main() {
 		if (usb_read_pending) {
 			usb_status = zz_usb_read_blocks(0, usb_storage_read_block, usb_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			usb_read_pending = 0;
+			usb_proxy_aperture_written(usb_read_write_num_blocks * 512U);
 		}
 		if (usb_write_pending) {
 			usb_status = zz_usb_write_blocks(0, usb_storage_write_block, usb_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			usb_write_pending = 0;
+			usb_proxy_aperture_written(usb_read_write_num_blocks * 512U);
 		}
 #endif
 
 		/* While a FWUP or block-store job runs on core 1 it owns FatFs
 		 * and the SD card; SD-drive requests wait (the Amiga keeps
 		 * reading BUSY). A block-store job is one bounded unit, and no
-		 * new one starts while a request waits here. */
+		 * new one starts while a request waits here. Their blocks
+		 * share the USB aperture. */
 		if (sd_read_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_read_blocks(sd_storage_read_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_read_pending = 0;
+			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
 		if (sd_write_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_write_blocks(sd_storage_write_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_write_pending = 0;
+			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
 		if (sd_boot_pending || config_file_pending)
 			sd_aux_poll();
@@ -2449,9 +2454,6 @@ int main() {
 					usb_proxy_pending_v2 =
 						(zdata & ZZUSB_DOORBELL_V2) ? 1 : 0;
 					usb_proxy_pending = 1;
-					if (usb_proxy_pending_v2)
-						usb_proxy_publish_diagnostics(
-							(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 1U);
 					break;
 				}
 				case REG_ZZ_SDBLK_TX_HI: {
@@ -2510,6 +2512,8 @@ int main() {
 					 * the Zorro request can be ack'd promptly; the
 					 * driver polls REG_ZZ_FWUP_STATUS for completion. */
 					fwup_pending_cmd = zdata & 0xFFFF;
+					/* Its chunk was staged in the USB aperture. */
+					usb_proxy_aperture_written(ZZUSB_APERTURE_SIZE);
 					/* The CRC armed for this command goes with it and is
 					 * disarmed, so a later command never inherits it. */
 					fwup_pending_has_crc = fw_update_crc_take(&fwup_pending_crc);
@@ -3094,7 +3098,6 @@ int main() {
 						(USB_BLOCK_STORAGE_ADDRESS + ZZUSB_CMD_SIZE);
 				uint8_t *proxy_data =
 					(uint8_t *)USB_BLOCK_STORAGE_ADDRESS + ZZUSB_DATA_OFFSET;
-				u32 proxy_buf_size = ZZUSB_APERTURE_SIZE;
 				uint32_t data_length;
 				uint32_t request_id;
 				uint32_t request_epoch;
@@ -3106,7 +3109,11 @@ int main() {
 
 				usb_proxy_pending = 0;
 				usb_proxy_pending_v2 = 0;
-				Xil_DCacheInvalidateRange((u32)proxy_cmd, proxy_buf_size);
+				/* The header now, the payload once its length is
+				 * checked: invalidating the whole 24 KiB aperture
+				 * through L1 and L2 cost about 70 us a request. */
+				Xil_DCacheInvalidateRange((u32)proxy_cmd,
+				                          ZZUSB_V2_HEADER_SIZE);
 				__asm__ __volatile__("dsb" ::: "memory");
 
 				memcpy(&usb_proxy_cmd_snapshot, (const void *)proxy_cmd,
@@ -3123,6 +3130,8 @@ int main() {
 					       sizeof(usb_proxy_ext_snapshot));
 					request_id = 0;
 					request_epoch = 0;
+					/* Version 1 payloads reach the diagnostic page. */
+					usb_proxy_aperture_written(ZZUSB_APERTURE_SIZE);
 				}
 
 				result = zzusb_validate_command(
@@ -3135,6 +3144,9 @@ int main() {
 				    usb_proxy_can_stage_payload() && data_length != 0 &&
 				    (direction == 0 ||
 				     command == ZZUSB_CMD_ISO_QUEUE)) {
+					Xil_DCacheInvalidateRange((u32)proxy_data,
+					                          data_length);
+					__asm__ __volatile__("dsb" ::: "memory");
 					memcpy(usb_proxy_data_snapshot, proxy_data, data_length);
 				}
 
