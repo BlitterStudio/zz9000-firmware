@@ -1,9 +1,12 @@
 /*
  * AAR block stores across the two cores (spec 8.11, AAR_GROUP_BLOCK). An
- * app's call runs here as core 1, validates, copies through its request
- * channel and parks; core 0's main-loop poll (zzapp_services_block_poll)
- * does the work in block_store.c over the firmware's FatFs, with a RAM disk
- * in place of the SD card. The suite's yield hook is core 0's pass.
+ * app's call runs here in its thread, validates, copies through its request
+ * channel and parks. Core 0's main-loop poll (block_store_jobs_poll) only
+ * queues a job; the core-1 task worker runs it in block_store.c over the
+ * firmware's FatFs, with a RAM disk in place of the SD card, and core 0
+ * harvests it. The suite's yield hook is one core-0 pass, then the worker.
+ * The RAM disk counts every access by the core that issued it; core 0 must
+ * issue none.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -14,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "block_store_job.h"
 #include "ramdisk.h"
 
 static int checks;
@@ -36,17 +40,77 @@ static unsigned core0_passes;
 static int core0_enabled;
 static void (*on_yield)(unsigned n);
 
-/* Core 0's main loop, as main.c runs it between its other work. */
-static void core0_pass(void)
+/* The suite's task queue. Core 0 queues one internal job at a time, so one
+ * entry is enough; it sits in task slot JOB_SLOT. */
+#define JOB_SLOT 3
+static struct block_store_job queued_job;
+static int job_queued;
+static int jobs_run;
+
+int fw_update_busy(void)
+{
+	return 0;
+}
+
+int block_store_job_submit(const struct block_store_job *job)
+{
+	if (job_queued)
+		return -1;
+	queued_job = *job;
+	job_queued = 1;
+	return JOB_SLOT;
+}
+
+/* Core 0's main loop, as main.c runs it between its other work: it only
+ * queues the next job. */
+static void core0_post(void)
 {
 	struct svc_ctx saved;
 
 	zzapp_services_test_set_core(0);
 	saved = ctx_save();
-	zzapp_services_block_poll();
+	ramdisk_core = 0;
+	block_store_jobs_poll();
+	ramdisk_core = -1;
 	ctx_restore(saved);
 	zzapp_services_test_set_core(1);
+}
+
+/* The core-1 task worker runs the queued job; core 0 then harvests it. */
+static void core1_worker(void)
+{
+	struct svc_ctx saved;
+	uint8_t result[48];
+	uint32_t len = 0U;
+
+	if (!job_queued)
+		return;
+	saved = ctx_save();
+	ramdisk_core = 1;
+	(void)block_store_job_run(&queued_job, result, &len);
+	ramdisk_core = -1;
+	ctx_restore(saved);
+	job_queued = 0;
+	block_store_job_done(JOB_SLOT, 1);
+	jobs_run++;
+}
+
+static void core0_pass(void)
+{
+	core0_post();
+	core1_worker();
 	core0_passes++;
+}
+
+/* Passes until no job is left. */
+static void drain(void)
+{
+	int before;
+
+	do {
+		before = jobs_run;
+		core0_pass();
+	} while (jobs_run != before);
 }
 
 static void test_yield(void)
@@ -89,13 +153,15 @@ static void reset(unsigned apps)
 	core0_passes = 0U;
 	core0_enabled = 1;
 	on_yield = NULL;
+	job_queued = 0;
+	block_store_jobs_forget();
 
 	if (ramdisk_volume(0xA5u) != 0) {
 		fprintf(stderr, "cannot make the RAM volume\n");
 		exit(2);
 	}
-	/* The channels' bounce buffers are the SD DMA's: core 1's copies reach
-	 * the card only through core 0's maintenance around the DMA. */
+	/* The channels' bounce buffers are the SD DMA's: the app's copies
+	 * reach the card only through the job's maintenance around the DMA. */
 	ramdisk_cache_watch(bstore_buffers, sizeof(bstore_buffers));
 	make_store("0:/AAR/BLOCK/DISK.IMG", 64u, 0x11u);
 	make_store("0:/AAR/BLOCK/SPARE.IMG", 16u, 0x22u);
@@ -113,8 +179,11 @@ static void end_all(unsigned apps)
 		zzapp_services_on_app_end();
 		(void)zzapp_rec_retire(PID_OF(i));
 	}
-	core0_pass();
+	drain();
 	CHECK(block_store_open_count() == 0u);
+	CHECK(!sd_card_core1_owned());
+	/* Every access to the card came from a core-1 job. */
+	CHECK(ramdisk_stats.core0 == 0u);
 }
 
 static void test_group_declared(void)
@@ -410,6 +479,9 @@ static void test_teardown_closes_and_holds_shell(void)
 	CHECK(block_store_open_count() == 1u);
 
 	syncs = ramdisk_stats.syncs;
+	/* The transfer's job, then the release's. */
+	core0_pass();
+	CHECK(block_store_open_count() == 1u);
 	core0_pass();
 	CHECK(ramdisk_stats.syncs > syncs);
 	read_back("0:/AAR/BLOCK/DISK.IMG", 7u, back);
@@ -471,8 +543,54 @@ static void test_stop_while_parked(void)
 	core0_enabled = 1;
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(PID_OF(0U));
-	core0_pass();
+	drain();
 	CHECK(block_store_open_count() == 0u);
+	end_all(1U);
+}
+
+/* zzsd.device's gate: from core 0's enqueue until it harvested the job, the
+ * card is core 1's, and core 0 itself has not touched it. A job core 1
+ * faulted in ends the app's request with AAR_E_IO. */
+static void test_card_owned_while_job_queued(void)
+{
+	uint32_t t = 0u;
+	int32_t status = 1;
+	uint32_t writes;
+	int id;
+
+	reset(1U);
+	id = zzapp_svc_block_open("DISK.IMG", RW, NULL);
+	CHECK(id >= 0);
+	CHECK(!sd_card_core1_owned());
+	memset(data, 0x3Cu, 2u * 512u);
+	CHECK(zzapp_svc_block_write_async(id, 4u, 2u, data, &t) == AAR_OK);
+	writes = ramdisk_stats.writes;
+	core0_post();
+	CHECK(job_queued && queued_job.kind == BLOCK_JOB_CHANNEL);
+	CHECK(sd_card_core1_owned());
+	CHECK(ramdisk_stats.writes == writes && ramdisk_stats.core0 == 0u);
+	/* The card is taken: the next pass queues nothing and stays busy. */
+	core0_post();
+	CHECK(sd_card_core1_owned());
+	CHECK(zzapp_svc_block_collect(t, &status) == AAR_E_BUSY);
+	core1_worker();
+	CHECK(!sd_card_core1_owned());
+	CHECK(ramdisk_stats.writes > writes);
+	CHECK(zzapp_svc_block_collect(t, &status) == AAR_OK && status == AAR_OK);
+	read_back("0:/AAR/BLOCK/DISK.IMG", 5u, back);
+	CHECK(back[0] == 0x3Cu && back[511] == 0x3Cu);
+
+	/* Core 1 faulted in the job: the request ends, the card is free. */
+	writes = ramdisk_stats.writes;
+	CHECK(zzapp_svc_block_write_async(id, 6u, 1u, data, &t) == AAR_OK);
+	core0_post();
+	CHECK(job_queued && sd_card_core1_owned());
+	job_queued = 0;
+	block_store_job_done(JOB_SLOT, 0);
+	CHECK(!sd_card_core1_owned());
+	CHECK(zzapp_svc_block_collect(t, &status) == AAR_OK &&
+	      status == AAR_E_IO);
+	CHECK(ramdisk_stats.writes == writes);
 	end_all(1U);
 }
 
@@ -491,6 +609,7 @@ int main(void)
 	test_teardown_closes_and_holds_shell();
 	test_teardown_after_unseen_open();
 	test_stop_while_parked();
+	test_card_owned_while_job_queued();
 	printf("block_store_test: %d checks, %d failures\n", checks, failures);
 	return failures != 0;
 }

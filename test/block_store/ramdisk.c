@@ -22,6 +22,15 @@ void Xil_DCacheInvalidateRange(INTPTR adr, u32 len);
 uint8_t *ramdisk;
 struct ramdisk_stats ramdisk_stats;
 int ramdisk_fail_writes;
+int ramdisk_core = -1;
+
+static void count_core(void)
+{
+	if (ramdisk_core == 0)
+		ramdisk_stats.core0++;
+	else if (ramdisk_core == 1)
+		ramdisk_stats.core1++;
+}
 
 struct cache_watch {
 	uint8_t *cpu;
@@ -129,6 +138,7 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, DWORD sector, UINT count)
 
 	if (pdrv != 0u || (uint64_t)sector + count > RAMDISK_SECTORS)
 		return RES_PARERR;
+	count_core();
 	ramdisk_stats.reads++;
 	mem = cache_memory(buff, count * 512u);
 	memcpy(mem ? mem : buff, ramdisk + (size_t)sector * 512u,
@@ -142,6 +152,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, DWORD sector, UINT count)
 
 	if (pdrv != 0u || (uint64_t)sector + count > RAMDISK_SECTORS)
 		return RES_PARERR;
+	count_core();
 	if (ramdisk_fail_writes)
 		return RES_ERROR;
 	ramdisk_stats.writes++;
@@ -161,6 +172,7 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff)
 		return RES_PARERR;
 	switch (cmd) {
 	case CTRL_SYNC:
+		count_core();
 		ramdisk_stats.syncs++;
 		return RES_OK;
 	case GET_SECTOR_COUNT:

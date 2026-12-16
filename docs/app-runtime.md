@@ -1071,24 +1071,32 @@ limit is `AAR_E_NOMEM`. `aar_block_flush` and the flush in
 `aar_block_close` issue the SD card's `CTRL_SYNC`. A medium error is
 `AAR_E_IO`.
 
-FatFs and the SD controller belong to core 0, which also serves
-`zzsd.device`, the firmware update and `ZZ9000.CFG`. A call validates its
-arguments on core 1 in the order the standard gives the codes, copies the
-data through a 64 KiB bounce buffer of one of four request channels, and
-parks (`LIST` shows it as a file wait); core 0 does the work in its main
-loop, one request per pass and never while a firmware update owns the card,
-and wakes the app. An app holds a channel while it has a store open, a
-ticket outstanding or a call in progress, so at most four apps use block
-stores at once; a fifth gets `AAR_E_NOMEM` from `aar_block_open` or
-`aar_block_list`. The asynchronous calls return a ticket at once and the
-transfer runs on core 0; a read's data reaches the app's buffer at the
-app's next block call. One ticket per app counts until `aar_block_collect`
-consumes it, finished or not; a second submission before that is
-`AAR_E_BUSY`. A stop ends a parked call with `AAR_E_IO`; after the stop
-request, a call that would park or start a transfer returns `AAR_E_IO` once
-its arguments pass the checks. When the app exits, stops or faults, core 0
-finishes any request in flight, flushes and closes its stores, and only then
-is its claim's state `IDLE`.
+The SD card and FatFs are shared with `zzsd.device`, the firmware update and
+the `ZZ9000.CFG` saves, which core 0 serves. Core 0 also answers every
+Zorro register access of the Amiga, and the Amiga waits for that answer
+with no time limit, so core 0 never does block-store work on the card.
+The work runs on core 1 as jobs of the task queue, one bounded unit each:
+one app request, the closes of an ended app, one step of a create, or one
+`BLOCK_*` operation. From the moment core 0 queues a job until it has
+collected the job's completion, core 1 owns the card; `zzsd.device` then
+reads busy and waits, and core 0 queues the next job only after a waiting
+`zzsd.device` request, a firmware update command and a `ZZ9000.CFG` save
+had the card. A call validates its arguments in the order the standard
+gives the codes, copies the data through a 64 KiB bounce buffer of one of
+four request channels, and parks (`LIST` shows it as a file wait); the job
+does the transfer and wakes the app. An app holds a channel while it has a
+store open, a ticket outstanding or a call in progress, so at most four
+apps use block stores at once; a fifth gets `AAR_E_NOMEM` from
+`aar_block_open` or `aar_block_list`. The asynchronous calls return a
+ticket at once and the transfer runs in a job; a read's data reaches the
+app's buffer at the app's next block call. One ticket per app counts until
+`aar_block_collect` consumes it, finished or not; a second submission
+before that is `AAR_E_BUSY`. A stop ends a parked call with `AAR_E_IO`;
+after the stop request, a call that would park or start a transfer returns
+`AAR_E_IO` once its arguments pass the checks. If core 1 faults in a job,
+the request it ran ends with `AAR_E_IO`. When the app exits, stops or
+faults, the request in flight finishes, a job flushes and closes its
+stores, and only then is its claim's state `IDLE`.
 
 **Shared buffers.** `aar_shared_alloc` takes flags 0 and returns a block from
 the host-visible heap, rounded to the 4096-byte granule, with at most 64 live
@@ -1158,9 +1166,13 @@ changes nothing.
 | `BLOCK_DELETE` | `0x0c0f` | No handle. |
 | `BLOCK_PROTECT` | `0x0c10` | No handle. |
 
-The `BLOCK_*` operations run on core 0 beside the SD card's other users and
-answer `BUSY` while a firmware update owns the card. Their payloads are in
-`sdk_mailbox.h` and [zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md).
+The `BLOCK_*` operations run on core 1 and complete through the mailbox
+after the job runs. They require a nonzero request ID. `BLOCK_CREATE`
+completes once the file is open; core 1 writes zeros in steps of up to
+256 KiB, and `BLOCK_CREATE_STATUS` reports progress between steps. A
+request that cannot be queued answers `BUSY`.
+Their payloads are in `block_store_admin.h` and
+[zz9k-blockstore.md](../sdk/docs/zz9k-blockstore.md).
 A request with an opcode in `0x0c00` to `0x0c1f` that the table does not list
 is unsupported. The client reads lifecycle state from the control block and
 binds the display when it completes `AAR_OP_DISPLAY_OPEN`.

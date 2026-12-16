@@ -1,7 +1,7 @@
 /*
  * A RAM disk behind FatFs's diskio calls: the SD card of the block-store
  * host suites. It counts every access so a test can show what reached the
- * medium, and can fail the next write.
+ * medium, records which core issued it, and can fail the next write.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -18,11 +18,17 @@ struct ramdisk_stats {
 	uint32_t syncs;
 	uint32_t write_lo;  /* lowest sector written since the reset */
 	uint32_t write_hi;  /* highest sector written, inclusive */
+	uint32_t core0;     /* reads, writes and syncs issued as core 0 */
+	uint32_t core1;     /* the same, issued as core 1 */
 };
 
 extern uint8_t *ramdisk;
 extern struct ramdisk_stats ramdisk_stats;
 extern int ramdisk_fail_writes;
+/* The core the suite is running as: 0 for core 0's main loop, 1 for a
+ * core-1 job, -1 (the default) for the suite's own setup and checks. Every
+ * access counts in core0 or core1 by it. */
+extern int ramdisk_core;
 
 void ramdisk_init(uint8_t fill);
 

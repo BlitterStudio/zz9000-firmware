@@ -198,9 +198,18 @@ int zzapp_svc_block_write_async(int id, uint64_t sector, uint32_t count,
 int zzapp_svc_block_collect(uint32_t ticket, int32_t *status);
 /* 1 when the SD card holds a FAT volume the stores can live on. */
 int zzapp_services_block_available(void);
-/* Core 0's main loop, never while a firmware update owns the SD card: the
- * next block request, and the stores of ended apps closed. */
-void zzapp_services_block_poll(void);
+/* The block-store jobs (block_store_job.h). Core 0: the next channel that
+ * needs a job, *kind BLOCK_JOB_CHANNEL for a posted request or
+ * BLOCK_JOB_RELEASE for an ended app's stores; 0 when none does. Never
+ * touches the card. */
+int zzapp_services_block_next(uint32_t *kind, uint32_t *channel);
+/* Core 1, in the job: runs the channel's posted request and publishes the
+ * reply; closes (and flushes) an ended app's stores and frees its channel. */
+void zzapp_services_block_execute(uint32_t channel);
+void zzapp_services_block_release(uint32_t channel);
+/* Core 0: core 1 faulted in the channel's request job; the request ends
+ * with AAR_E_IO. */
+void zzapp_services_block_fail(uint32_t channel);
 
 /* API 0.6 file comments: parked requests like the above, the comment in the
  * native bytes (at most AAR_FILE_COMMENT_MAX, no NUL, no terminator written).

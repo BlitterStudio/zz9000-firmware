@@ -30,13 +30,16 @@ and `in use` while an app has it open for writing.
 `CREATE` makes a store of `SIZE` bytes filled with zeros. `K`, `M` and `G`
 mean KiB, MiB and GiB. The size must be whole 512-byte sectors
 and at most 4 GiB less one sector, the FAT file size limit. The first
-`CREATE` also makes the `AAR` and `AAR/BLOCK` folders. The card writes the
-zeros between its other work, so the Amiga stays responsive, and the tool
-shows the progress. A large store takes a while: about as long as copying a
-file of that size to the card. Ctrl-C stops the tool, not the card, which
-finishes the store on its own. A file whose chain the firmware cannot map
-(more than 512 separate runs of clusters) is deleted again and reported as
-too fragmented; that only happens on a nearly full or badly fragmented card.
+`CREATE` also makes the `AAR` and `AAR/BLOCK` folders. The card's second
+core writes the zeros in steps of 256 KiB, so the Amiga stays responsive,
+and the tool shows the progress. Between two steps `zzsd.device` and the
+firmware's other users of the SD card get their turn; while a step runs,
+`zzsd.device` waits for it. A large store takes a while: about as long as
+copying a file of that size to the card. Ctrl-C stops the tool, not the
+card, which finishes the store on its own. A file whose chain the firmware
+cannot map (more than 512 separate runs of clusters) is deleted again and
+reported as too fragmented; that only happens on a nearly full or badly
+fragmented card.
 
 `DELETE` removes a store. `PROTECT` sets the FAT read-only attribute and
 `UNPROTECT` clears it; apps can open a protected store for reading only.
@@ -63,7 +66,7 @@ a freshly formatted card keeps it in one piece.
 | Message | Meaning |
 | --- | --- |
 | `no such store (or no SD card)` | The name is not a store in `AAR/BLOCK`, or the card has no FAT volume. |
-| `in use` | An app has the store open, the card is still creating it, or a firmware update owns the card. Try again later. |
+| `in use` | An app has the store open, the card is still creating it, or the card's second core is not running or has no room for the operation. Try again later. |
 | `the store is protected` | `DELETE` of a read-only store; `UNPROTECT` it first. |
 | `a file of that name exists` | `CREATE` of a name that is taken. |
 | `the SD card is full` | `CREATE` ran out of space; the partial file was removed. |
@@ -73,8 +76,10 @@ a freshly formatted card keeps it in one piece.
 ## Mailbox operations
 
 The tool uses five operations of the app service, which take no claim
-handle and run inline on the card. Multi-byte fields are big-endian and a
-name is NUL-padded in 16 bytes. Every reply except `BLOCK_LIST`'s and
+handle. They run on core 1, which owns the SD card until core 0 collects
+the result. `zzsd.device` reads busy while it waits for the card. These
+operations require a nonzero request ID. Multi-byte fields are big-endian
+and names are NUL-padded to 16 bytes. Every reply except `BLOCK_LIST`'s and
 `BLOCK_CREATE_STATUS`'s is an `AAR_E_*` code as a 32-bit word at 0; the
 status is `OK`, `BAD_REQUEST` (`AAR_E_INVAL`), `NOT_FOUND` (`AAR_E_NOENT`),
 `BUSY` (`AAR_E_BUSY`) or `IO_ERROR`.
@@ -82,7 +87,7 @@ status is `OK`, `BAD_REQUEST` (`AAR_E_INVAL`), `NOT_FOUND` (`AAR_E_NOENT`),
 | Operation | Code | Request | Reply |
 | --- | --- | --- | --- |
 | `ZZ9K_OP_APP_BLOCK_LIST` | `0x0c0c` | index at 0 | total at 0, sectors at 4, `AAR_BLOCKF_*` flags at 8, sector size at 12, name at 16; `NOT_FOUND` with the total alone past the last store |
-| `ZZ9K_OP_APP_BLOCK_CREATE` | `0x0c0d` | sectors at 0, name at 4 | starts the create |
+| `ZZ9K_OP_APP_BLOCK_CREATE` | `0x0c0d` | sectors at 0, name at 4 | completes once the file is open; the zeros follow |
 | `ZZ9K_OP_APP_BLOCK_CREATE_STATUS` | `0x0c0e` | none | state at 0 (0 none since boot, 1 running, 2 finished), sectors written at 4, sectors in total at 8, result at 12, name at 16 |
 | `ZZ9K_OP_APP_BLOCK_DELETE` | `0x0c0f` | name at 0 | |
 | `ZZ9K_OP_APP_BLOCK_PROTECT` | `0x0c10` | 1 to set or 0 to clear at 0, name at 4 | |

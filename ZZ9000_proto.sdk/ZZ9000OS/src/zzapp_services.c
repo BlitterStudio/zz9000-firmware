@@ -20,6 +20,7 @@
 #include "aar/detail/present_feedback.h"
 #include "aar/transport.h"
 #include "block_store.h"
+#include "block_store_job.h"
 #include "zzapp_proto.h"
 #include "zzapp_runtime.h"
 #include "zzapp_rec.h"
@@ -3790,21 +3791,25 @@ int zzapp_svc_net_resolve(const char *host, uint32_t family, aar_sockaddr *out,
 
 /* ---- Block stores (spec 8.11, AAR_GROUP_BLOCK) ---------------------------------
  *
- * The stores live on the SD card, and FatFs and the SD controller belong to
- * core 0 (block_store.c). An app's call validates its arguments here, on
- * core 1, copies the data through the bounce buffer of a request channel,
- * and parks while core 0 does the work in its main loop
- * (zzapp_services_block_poll). A channel is bound to one app while it has
- * stores open, a ticket outstanding or a call in progress, and goes back to
- * the pool after that; there are fewer channels than apps can run.
+ * The stores live on the SD card, which core 1 owns while a block-store job
+ * runs (block_store_job.h). An app's call validates its arguments in the
+ * app's thread, copies the data through the bounce buffer of a request
+ * channel, posts the request and parks. Core 0 sees the posted channel
+ * (zzapp_services_block_next) and, once the card is free, queues a job;
+ * the core-1 task worker runs it (zzapp_services_block_execute) and
+ * publishes the reply. Core 0 never touches the card for a store. A channel
+ * is bound to one app while it has stores open, a ticket outstanding or a
+ * call in progress, and goes back to the pool after that; there are fewer
+ * channels than apps can run.
  *
- * Ownership: core 1 writes the request fields and publishes POSTED; core 0
- * writes the reply fields and the id table and publishes DONE; core 1 takes
- * the reply and sets IDLE. Only core 0 changes the id table, so an open
- * that completed is closed at teardown even when the app thread never ran
- * again to record it. Teardown sets `release`; core 0 then closes (and
- * flushes) every store of the channel once no request is in flight, frees
- * the channel and lets the record's shell go (block_handoff_pending).
+ * Ownership: the app writes the request fields and publishes POSTED; the
+ * job writes the reply fields and the id table and publishes DONE; the app
+ * takes the reply and sets IDLE. Only the jobs change the id table, so an
+ * open that completed is closed at teardown even when the app thread never
+ * ran again to record it. Teardown sets `release`; once no request is in
+ * flight, core 0 queues a release job, which closes (and flushes) every
+ * store of the channel, frees the channel and lets the record's shell go
+ * (block_handoff_pending).
  */
 
 #define ZZAPP_BSTORE_CHANNELS 4U
@@ -3868,10 +3873,10 @@ struct zzapp_bstore_channel {
 };
 
 static struct zzapp_bstore_channel bstore_channels[ZZAPP_BSTORE_CHANNELS];
-/* Core 0's SD DMA reads and writes these; cache-line aligned. The two cores
- * are coherent through the SCU and share the L2, so the CPU copies on either
- * side need only the release and acquire of the channel state; the cache
- * maintenance around the DMA is block_store.c's, on core 0. */
+/* The SD DMA of a block-store job reads and writes these; cache-line
+ * aligned. The two cores are coherent through the SCU and share the L2, so
+ * the CPU copies need only the release and acquire of the channel state;
+ * the cache maintenance around the DMA is block_store.c's, in the job. */
 static uint8_t bstore_buffers[ZZAPP_BSTORE_CHANNELS][ZZAPP_BSTORE_BUFFER_BYTES]
 	__attribute__((aligned(64)));
 static uint32_t bstore_poll_cursor;
@@ -3997,7 +4002,7 @@ static void bstore_settle_async(zzapp_rec_t *rec,
 	bstore_publish(ch, BSTORE_IDLE);
 }
 
-/* Parks until core 0 completed the channel's request. */
+/* Parks until a block-store job completed the channel's request. */
 static int bstore_wait_done(struct zzapp_bstore_channel *ch)
 {
 	int rc = AAR_OK;
@@ -4374,8 +4379,8 @@ int zzapp_svc_block_collect(uint32_t ticket, int32_t *status)
 	return AAR_OK;
 }
 
-/* Retire stage 3: the stores go back on core 0, which then frees the
- * channel and releases the shell. */
+/* Retire stage 3: a release job closes the stores, frees the channel and
+ * releases the shell. */
 static void block_teardown(zzapp_rec_t *rec)
 {
 	struct zzapp_bstore_channel *ch = bstore_bound(rec);
@@ -4384,7 +4389,7 @@ static void block_teardown(zzapp_rec_t *rec)
 		__atomic_store_n(&ch->release, 1U, __ATOMIC_RELEASE);
 }
 
-/* Core 0: one request of a channel. */
+/* Core 1, in a block-store job: one request of a channel. */
 static void bstore_execute(struct zzapp_bstore_channel *ch, uint8_t *buf)
 {
 	struct zzapp_bstore_id *entry = ch->op == BSTORE_OP_LIST ||
@@ -4438,8 +4443,8 @@ static void bstore_execute(struct zzapp_bstore_channel *ch, uint8_t *buf)
 	ch->result = rc;
 }
 
-/* Core 0: the stores of an ended app are flushed and closed, the channel
- * is freed, and the shell it held may go. */
+/* Core 1, in a block-store job: the stores of an ended app are flushed and
+ * closed, the channel is freed, and the shell it held may go. */
 static void bstore_release(struct zzapp_bstore_channel *ch)
 {
 	uint32_t pid = ch->pid;
@@ -4463,31 +4468,75 @@ static void bstore_release(struct zzapp_bstore_channel *ch)
 	slot_state_lock_release();
 }
 
-/* Core 0's main loop, never while a firmware update owns the card: at
- * most one transfer per pass, so zzsd and the Zorro registers keep their
- * turn, then the releases of ended apps. */
-void zzapp_services_block_poll(void)
+/* A channel whose app ended and that has no request in flight. */
+static int bstore_releasable(struct zzapp_bstore_channel *ch)
+{
+	uint32_t state = bstore_state(ch);
+
+	return state != BSTORE_FREE && state != BSTORE_POSTED &&
+	       __atomic_load_n(&ch->release, __ATOMIC_ACQUIRE);
+}
+
+/* Core 0: posted requests first, taken in turn so no channel waits behind
+ * another, then the releases of ended apps. */
+int zzapp_services_block_next(uint32_t *kind, uint32_t *channel)
 {
 	uint32_t n;
-	int moved = 0;
 
 	for (n = 0U; n < ZZAPP_BSTORE_CHANNELS; n++) {
 		uint32_t i = (bstore_poll_cursor + n) % ZZAPP_BSTORE_CHANNELS;
-		struct zzapp_bstore_channel *ch = &bstore_channels[i];
-		uint32_t state = bstore_state(ch);
 
-		if (state == BSTORE_POSTED && !moved) {
-			bstore_execute(ch, bstore_buffers[i]);
-			bstore_publish(ch, BSTORE_DONE);
-			ring_core1();
+		if (bstore_state(&bstore_channels[i]) == BSTORE_POSTED) {
 			bstore_poll_cursor = i + 1U;
-			moved = 1;
-			state = BSTORE_DONE;
+			*kind = BLOCK_JOB_CHANNEL;
+			*channel = i;
+			return 1;
 		}
-		if (state != BSTORE_FREE && state != BSTORE_POSTED &&
-		    __atomic_load_n(&ch->release, __ATOMIC_ACQUIRE))
-			bstore_release(ch);
 	}
+	for (n = 0U; n < ZZAPP_BSTORE_CHANNELS; n++) {
+		if (bstore_releasable(&bstore_channels[n])) {
+			*kind = BLOCK_JOB_RELEASE;
+			*channel = n;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+void zzapp_services_block_execute(uint32_t channel)
+{
+	struct zzapp_bstore_channel *ch;
+
+	if (channel >= ZZAPP_BSTORE_CHANNELS)
+		return;
+	ch = &bstore_channels[channel];
+	if (bstore_state(ch) != BSTORE_POSTED)
+		return;
+	bstore_execute(ch, bstore_buffers[channel]);
+	bstore_publish(ch, BSTORE_DONE);
+	ring_core1();
+}
+
+void zzapp_services_block_release(uint32_t channel)
+{
+	if (channel < ZZAPP_BSTORE_CHANNELS &&
+	    bstore_releasable(&bstore_channels[channel]))
+		bstore_release(&bstore_channels[channel]);
+}
+
+void zzapp_services_block_fail(uint32_t channel)
+{
+	struct zzapp_bstore_channel *ch;
+
+	if (channel >= ZZAPP_BSTORE_CHANNELS)
+		return;
+	ch = &bstore_channels[channel];
+	if (bstore_state(ch) != BSTORE_POSTED)
+		return;
+	ch->total = 0U;
+	ch->result = AAR_E_IO;
+	bstore_publish(ch, BSTORE_DONE);
+	ring_core1();
 }
 
 /* A record dropped by the services' rate limit counts with the ones the

@@ -23,8 +23,17 @@ void Xil_DCacheInvalidateRange(INTPTR adr, u32 len);
 /* Offset of the attribute byte in a FAT directory entry. */
 #define DIR_ENTRY_ATTR 11u
 #define FAT_WIN_SECTORS 32u
-/* A create writes zeros this many sectors per main-loop pass. */
-#define CREATE_STEP_SECTORS 128u
+/*
+ * A create writes this many sectors of zeros per core-1 job (256 KiB), from
+ * a 64 KiB buffer of zeros. A zzsd.device request waits for at most one
+ * step: at the 4 to 10 MB/s that SD speed classes 4 to 10 guarantee for
+ * writes, 26 to 66 ms. While apps run, core 1 runs one task per 5 ms app
+ * tick, so a step is also the time an app loses per tick while a create
+ * runs. Between steps core 0 only harvests one task and queues the next, in
+ * one main-loop pass, so larger steps would buy little.
+ */
+#define CREATE_STEP_SECTORS 512u
+#define CREATE_ZERO_SECTORS 128u
 
 struct block_slot {
 	uint8_t used;
@@ -42,19 +51,32 @@ static uint32_t hdf_cluster;
 static struct block_slot slots[BLOCK_STORE_SLOTS];
 static uint8_t fat_win[FAT_WIN_SECTORS * BLOCK_STORE_SECTOR_BYTES]
 	__attribute__((aligned(64)));
-static uint8_t zeros[CREATE_STEP_SECTORS * BLOCK_STORE_SECTOR_BYTES]
+static uint8_t zeros[CREATE_ZERO_SECTORS * BLOCK_STORE_SECTOR_BYTES]
 	__attribute__((aligned(64)));
 /* The chain check at the end of a create. */
 static struct fat_extent check_extents[BLOCK_STORE_EXTENTS];
 
+/* Core 1 owns the create. Core 0 reads `state` to queue the next step
+ * and sets `abort` when a step faults. */
 static struct {
 	uint32_t state;
 	uint32_t done;
 	uint32_t total;
 	int32_t result;
+	uint32_t abort;
 	char name[BLOCK_STORE_NAME_BYTES];
 	FIL file;
 } create;
+
+static uint32_t create_state(void)
+{
+	return __atomic_load_n(&create.state, __ATOMIC_ACQUIRE);
+}
+
+static void create_set_state(uint32_t state)
+{
+	__atomic_store_n(&create.state, state, __ATOMIC_RELEASE);
+}
 
 int block_store_name_fits(const char *name)
 {
@@ -376,12 +398,13 @@ static int transfer(int slot, uint32_t sector, uint32_t count, uint8_t *buf,
 
 		if (n == 0u)
 			return AAR_E_INVAL;
-		/* The SD controller DMAs `buf`, whole cache lines of it. Before a
+		/* The SD controller DMAs `buf`, whole cache lines of it, on the
+		 * core that runs this (core 1, in a block-store job). Before a
 		 * write to the card the CPU's data is cleaned to memory; before a
 		 * read nothing dirty may be left to be written back over the
 		 * DMA's data, and after it the stale lines go. The CPU copies
-		 * between the cores need no maintenance: the SCU keeps them
-		 * coherent. */
+		 * between the app and the bounce buffer need no maintenance: the
+		 * SCU keeps the cores coherent. */
 		Xil_DCacheFlushRange((INTPTR)buf, n * BLOCK_STORE_SECTOR_BYTES);
 		if (write) {
 			dr = disk_write(volume->pdrv, buf, lba, n);
@@ -429,7 +452,7 @@ int block_store_create_begin(const char *name, uint32_t sectors)
 		return AAR_E_INVAL;
 	if (!volume)
 		return AAR_E_NOENT;
-	if (create.state == 1u)
+	if (create_state() == 1u)
 		return AAR_E_BUSY;
 	if (ensure_dir("0:/AAR") != AAR_OK || ensure_dir(BLOCK_STORE_DIR) != AAR_OK)
 		return AAR_E_IO;
@@ -439,11 +462,12 @@ int block_store_create_begin(const char *name, uint32_t sectors)
 		return AAR_E_EXIST;
 	if (fr != FR_OK)
 		return AAR_E_IO;
-	create.state = 1u;
 	create.done = 0u;
 	create.total = sectors;
 	create.result = AAR_OK;
+	create.abort = 0u;
 	canonical(name, create.name);
+	create_set_state(1u);
 	return AAR_OK;
 }
 
@@ -467,42 +491,62 @@ static void create_finish(int32_t result)
 	if (result != AAR_OK)
 		(void)f_unlink(path);
 	create.result = result;
-	create.state = 2u;
+	create_set_state(2u);
 }
 
-int block_store_poll(void)
+int block_store_create_step(void)
 {
-	uint32_t n;
-	UINT written = 0u;
-	FRESULT fr;
+	uint32_t left;
 
-	if (create.state != 1u)
+	if (create_state() != 1u)
 		return 0;
-	n = create.total - create.done;
-	if (n > CREATE_STEP_SECTORS)
-		n = CREATE_STEP_SECTORS;
-	fr = f_write(&create.file, zeros, n * BLOCK_STORE_SECTOR_BYTES, &written);
-	if (fr != FR_OK) {
+	if (__atomic_load_n(&create.abort, __ATOMIC_ACQUIRE)) {
 		create_finish(AAR_E_IO);
 		return 0;
 	}
-	if (written != n * BLOCK_STORE_SECTOR_BYTES) {
-		/* The volume is full. */
-		create_finish(AAR_E_NOSPC);
-		return 0;
-	}
-	create.done += n;
-	if (create.done == create.total) {
-		create_finish(AAR_OK);
-		return 0;
+	for (left = CREATE_STEP_SECTORS; left != 0u;) {
+		uint32_t n = create.total - create.done;
+		UINT written = 0u;
+
+		if (n > CREATE_ZERO_SECTORS)
+			n = CREATE_ZERO_SECTORS;
+		if (n > left)
+			n = left;
+		if (f_write(&create.file, zeros, n * BLOCK_STORE_SECTOR_BYTES,
+			    &written) != FR_OK) {
+			create_finish(AAR_E_IO);
+			return 0;
+		}
+		if (written != n * BLOCK_STORE_SECTOR_BYTES) {
+			/* The volume is full. */
+			create_finish(AAR_E_NOSPC);
+			return 0;
+		}
+		create.done += n;
+		left -= n;
+		if (create.done == create.total) {
+			create_finish(AAR_OK);
+			return 0;
+		}
 	}
 	return 1;
+}
+
+int block_store_create_running(void)
+{
+	return create_state() == 1u;
+}
+
+void block_store_create_abort(void)
+{
+	if (create_state() == 1u)
+		__atomic_store_n(&create.abort, 1u, __ATOMIC_RELEASE);
 }
 
 void block_store_create_status(uint32_t *state, uint32_t *done,
 			       uint32_t *total, int32_t *result, char *name)
 {
-	*state = create.state;
+	*state = create_state();
 	*done = create.done;
 	*total = create.total;
 	*result = create.result;
@@ -520,7 +564,7 @@ static int admin_target(const char *name, char *path, FILINFO *fno)
 		return rc;
 	canonical(name, canon);
 	if (slot_named(canon) ||
-	    (create.state == 1u && strcmp(create.name, canon) == 0))
+	    (create_state() == 1u && strcmp(create.name, canon) == 0))
 		return AAR_E_BUSY;
 	return AAR_OK;
 }
@@ -628,8 +672,16 @@ static uint16_t admin_status(int rc)
 	}
 }
 
+uint16_t block_store_admin_busy(uint8_t *reply, uint16_t *reply_len)
+{
+	memset(reply, 0, BLOCK_ADMIN_REPLY_BYTES);
+	put_be32(reply, (uint32_t)AAR_E_BUSY);
+	*reply_len = 4u;
+	return admin_status(AAR_E_BUSY);
+}
+
 uint16_t block_store_admin(uint32_t op, const volatile uint8_t *req,
-			   uint16_t req_len, int card_busy, uint8_t *reply,
+			   uint16_t req_len, uint8_t *reply,
 			   uint16_t *reply_len)
 {
 	char name[BLOCK_ADMIN_NAME_BYTES];
@@ -637,9 +689,7 @@ uint16_t block_store_admin(uint32_t op, const volatile uint8_t *req,
 
 	memset(reply, 0, BLOCK_ADMIN_REPLY_BYTES);
 	*reply_len = 4u;
-	if (card_busy) {
-		rc = AAR_E_BUSY;
-	} else if (op == BLOCK_ADMIN_LIST) {
+	if (op == BLOCK_ADMIN_LIST) {
 		aar_block_info info;
 		uint32_t total = 0u;
 

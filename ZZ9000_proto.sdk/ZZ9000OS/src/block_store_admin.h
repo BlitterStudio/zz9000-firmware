@@ -1,8 +1,9 @@
 /*
  * The block-store administration of zz9k-blockstore on the mailbox: the
- * SDK_OP_APP_BLOCK_* ops (sdk_mailbox.h), served by block_store.c on core 0.
- * This header has no AAR or FatFs types, so the mailbox dispatcher and its
- * host suites include it alone.
+ * SDK_OP_APP_BLOCK_* ops (sdk_mailbox.h), served by block_store.c. Each op
+ * is deferred to core 1 as a block-store job (block_store_job.h) and
+ * completes when the job has run. CREATE_STATUS reads the create's state
+ * between jobs. This header has no AAR or FatFs types.
  *
  * Every multi-byte field is big-endian; a name is NUL-padded in
  * BLOCK_ADMIN_NAME_BYTES. Each reply but LIST's and CREATE_STATUS's is the
@@ -12,8 +13,9 @@
  *   LIST           req: index. reply: total, sector count, AAR_BLOCKF_*
  *                  flags, sector size, name at 16. NOT_FOUND with the
  *                  total alone once index >= total.
- *   CREATE         req: sectors, name at 4. Starts the create; the zeros
- *                  are written in core 0's main loop (block_store_poll).
+ *   CREATE         req: sectors, name at 4. Opens the file and starts the
+ *                  create; the zeros are written later, in steps of core-1
+ *                  jobs (block_store_create_step).
  *   CREATE_STATUS  reply: state (0 none, 1 running, 2 finished), sectors
  *                  done, sectors total, result, name at 16.
  *   DELETE         req: name.
@@ -39,12 +41,14 @@
 #define BLOCK_ADMIN_NAME_BYTES    16u
 #define BLOCK_ADMIN_REPLY_BYTES   48u
 
-/* One op on core 0: `req` holds `req_len` payload bytes, the reply goes to
- * `reply` (BLOCK_ADMIN_REPLY_BYTES) with its length in *reply_len. Returns
- * the SDK_STATUS_* of the completion. With `card_busy` (a firmware update
- * owns the SD card) nothing touches the card and the answer is BUSY. */
+/* One op: `req` holds `req_len` payload bytes, the reply goes to `reply`
+ * (BLOCK_ADMIN_REPLY_BYTES) with its length in *reply_len. Returns the
+ * SDK_STATUS_* of the completion. Runs in a core-1 job. */
 uint16_t block_store_admin(uint32_t op, const volatile uint8_t *req,
-			   uint16_t req_len, int card_busy, uint8_t *reply,
+			   uint16_t req_len, uint8_t *reply,
 			   uint16_t *reply_len);
+/* The reply of an op that could not be queued for core 1: BUSY with
+ * AAR_E_BUSY. */
+uint16_t block_store_admin_busy(uint8_t *reply, uint16_t *reply_len);
 
 #endif /* BLOCK_STORE_ADMIN_H */

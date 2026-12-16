@@ -1,6 +1,8 @@
 /*
- * AAR block stores on the SD card: block_store.c and fat_extent.c over the
- * firmware's FatFs, with a RAM disk where the SD card would be.
+ * AAR block stores on the SD card: block_store.c, block_store_job.c and
+ * fat_extent.c over the firmware's FatFs, with a RAM disk where the SD card
+ * would be. The task queue and the app channels are this suite's: core 0
+ * queues jobs into a list, and the suite runs them as core 1.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -12,6 +14,7 @@
 
 #include "block_store.h"
 #include "block_store_admin.h"
+#include "block_store_job.h"
 #include "zzapp_services.h"
 #include "fat_extent.h"
 #include "ramdisk.h"
@@ -449,7 +452,7 @@ static int run_create(void)
 {
 	int steps = 0;
 
-	while (block_store_poll())
+	while (block_store_create_step())
 		steps++;
 	return steps;
 }
@@ -467,18 +470,18 @@ static void test_create_delete(void)
 	fresh_volume();
 	/* The folder is made by the first create, not by mounting. */
 	CHECK(f_stat("0:/AAR", NULL) == FR_NO_FILE);
-	CHECK(block_store_create_begin("new.img", 300u) == AAR_OK);
+	CHECK(block_store_create_begin("new.img", 1200u) == AAR_OK);
 	CHECK(block_store_create_begin("two.img", 4u) == AAR_E_BUSY);
 	block_store_create_status(&state, &done, &total, &result, name);
-	CHECK(state == 1u && done == 0u && total == 300u &&
+	CHECK(state == 1u && done == 0u && total == 1200u &&
 	      strcmp(name, "NEW.IMG") == 0);
 	/* Not a store until it is complete. */
 	CHECK(block_store_open("NEW.IMG", AAR_BLOCK_READ, NULL) == AAR_E_NOENT);
 	CHECK(block_store_delete("NEW.IMG") == AAR_E_NOENT);
 	CHECK(run_create() >= 2);
 	block_store_create_status(&state, &done, &total, &result, name);
-	CHECK(state == 2u && done == 300u && result == AAR_OK);
-	CHECK(file_size("0:/AAR/BLOCK/NEW.IMG") == 300u * 512u);
+	CHECK(state == 2u && done == 1200u && result == AAR_OK);
+	CHECK(file_size("0:/AAR/BLOCK/NEW.IMG") == 1200u * 512u);
 	/* Zeros, where the medium held 0xA5. */
 	a = block_store_open("NEW.IMG", AAR_BLOCK_READ, NULL);
 	CHECK(a >= 0);
@@ -528,13 +531,13 @@ static uint32_t be32(const uint8_t *p)
 	       (uint32_t)p[2] << 8 | p[3];
 }
 
-static uint16_t admin(uint32_t op, uint32_t word, const char *name, int busy,
-		      uint8_t *reply, uint16_t *len)
+/* An administration request as the mailbox carries it. */
+static uint16_t admin_request(uint32_t op, uint32_t word, const char *name,
+			      uint8_t *req)
 {
-	uint8_t req[48];
 	uint16_t req_len = 0u;
 
-	memset(req, 0, sizeof(req));
+	memset(req, 0, 48u);
 	if (op != BLOCK_ADMIN_DELETE) {
 		req[0] = (uint8_t)(word >> 24);
 		req[1] = (uint8_t)(word >> 16);
@@ -546,7 +549,16 @@ static uint16_t admin(uint32_t op, uint32_t word, const char *name, int busy,
 		memcpy(req + req_len, name, strlen(name));
 		req_len = (uint16_t)(req_len + BLOCK_ADMIN_NAME_BYTES);
 	}
-	return block_store_admin(op, req, req_len, busy, reply, len);
+	return req_len;
+}
+
+static uint16_t admin(uint32_t op, uint32_t word, const char *name,
+		      uint8_t *reply, uint16_t *len)
+{
+	uint8_t req[48];
+	uint16_t req_len = admin_request(op, word, name, req);
+
+	return block_store_admin(op, req, req_len, reply, len);
 }
 
 /* The mailbox ops zz9k-blockstore sends, payloads as on the wire. */
@@ -556,53 +568,317 @@ static void test_admin_wire(void)
 	uint16_t len = 0u;
 
 	fresh_volume();
-	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, reply, &len) ==
 	      SDK_STATUS_NOT_FOUND && len == 4u && be32(reply) == 0u);
-	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "wire.img", reply, &len) ==
 	      SDK_STATUS_OK && be32(reply) == 0u);
-	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "two.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "two.img", reply, &len) ==
 	      SDK_STATUS_BUSY && (int32_t)be32(reply) == AAR_E_BUSY);
-	CHECK(admin(BLOCK_ADMIN_CREATE_STATUS, 0u, NULL, 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_CREATE_STATUS, 0u, NULL, reply, &len) ==
 	      SDK_STATUS_OK && len == 32u && be32(reply) == 1u &&
 	      be32(reply + 8) == 8u && strcmp((char *)reply + 16, "WIRE.IMG") == 0);
-	while (block_store_poll())
+	while (block_store_create_step())
 		;
-	CHECK(admin(BLOCK_ADMIN_CREATE_STATUS, 0u, NULL, 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_CREATE_STATUS, 0u, NULL, reply, &len) ==
 	      SDK_STATUS_OK && be32(reply) == 2u && be32(reply + 4) == 8u &&
 	      be32(reply + 12) == 0u);
-	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, 0, reply, &len) == SDK_STATUS_OK &&
+	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, reply, &len) == SDK_STATUS_OK &&
 	      len == 32u && be32(reply) == 1u && be32(reply + 4) == 8u &&
 	      be32(reply + 8) == 0u && be32(reply + 12) == 512u &&
 	      strcmp((char *)reply + 16, "WIRE.IMG") == 0);
-	CHECK(admin(BLOCK_ADMIN_LIST, 1u, NULL, 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_LIST, 1u, NULL, reply, &len) ==
 	      SDK_STATUS_NOT_FOUND && be32(reply) == 1u);
-	CHECK(admin(BLOCK_ADMIN_PROTECT, 1u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_PROTECT, 1u, "wire.img", reply, &len) ==
 	      SDK_STATUS_OK);
-	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, 0, reply, &len) == SDK_STATUS_OK &&
+	CHECK(admin(BLOCK_ADMIN_LIST, 0u, NULL, reply, &len) == SDK_STATUS_OK &&
 	      be32(reply + 8) == AAR_BLOCKF_READONLY);
-	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", reply, &len) ==
 	      SDK_STATUS_IO_ERROR && (int32_t)be32(reply) == AAR_E_ACCES);
-	CHECK(admin(BLOCK_ADMIN_PROTECT, 2u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_PROTECT, 2u, "wire.img", reply, &len) ==
 	      SDK_STATUS_BAD_REQUEST);
-	CHECK(admin(BLOCK_ADMIN_PROTECT, 0u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_PROTECT, 0u, "wire.img", reply, &len) ==
 	      SDK_STATUS_OK);
-	/* A firmware update owns the card: nothing reaches it. */
-	ramdisk_reset_stats();
-	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", 1, reply, &len) ==
-	      SDK_STATUS_BUSY && (int32_t)be32(reply) == AAR_E_BUSY);
-	CHECK(ramdisk_stats.reads == 0u && ramdisk_stats.writes == 0u);
-	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", reply, &len) ==
 	      SDK_STATUS_OK);
-	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "wire.img", reply, &len) ==
 	      SDK_STATUS_NOT_FOUND && (int32_t)be32(reply) == AAR_E_NOENT);
-	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "bad name", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_CREATE, 8u, "bad name", reply, &len) ==
 	      SDK_STATUS_BAD_REQUEST);
 	/* A name without its NUL inside the field. */
-	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "ABCDEFGHIJKLMNOPQ", 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_DELETE, 0u, "ABCDEFGHIJKLMNOPQ", reply, &len) ==
 	      SDK_STATUS_BAD_REQUEST);
-	CHECK(admin(BLOCK_ADMIN_OPS, 0u, NULL, 0, reply, &len) ==
+	CHECK(admin(BLOCK_ADMIN_OPS, 0u, NULL, reply, &len) ==
 	      SDK_STATUS_BAD_REQUEST);
+	/* The mailbox's answer when it cannot queue the op for core 1. */
+	CHECK(block_store_admin_busy(reply, &len) == SDK_STATUS_BUSY &&
+	      len == 4u && (int32_t)be32(reply) == AAR_E_BUSY);
 	printf("admin wire: ok\n");
+}
+
+/* ---- The two cores ------------------------------------------------------
+ *
+ * The suite's task queue: core 0 queues, the suite runs a job as core 1
+ * (ramdisk_core 1) and hands its completion back to core 0. The app
+ * channels are not linked here; their side is test/zzapp's block_store_test.
+ */
+#define JOBQ 16
+static struct {
+	int used;
+	int admin;          /* an administration op, else TASKQ_OP_BSTORE */
+	uint32_t op;
+	union {
+		struct block_store_job job;
+		struct block_store_admin_job admin;
+	} params;
+} jobq[JOBQ];
+static int fwup_busy;
+static int submit_fails;
+
+int fw_update_busy(void)
+{
+	return fwup_busy;
+}
+
+int block_store_job_submit(const struct block_store_job *job)
+{
+	int i;
+
+	if (submit_fails)
+		return -1;
+	for (i = 0; i < JOBQ && jobq[i].used; i++)
+		;
+	if (i == JOBQ)
+		return -1;
+	memset(&jobq[i], 0, sizeof(jobq[i]));
+	jobq[i].used = 1;
+	jobq[i].params.job = *job;
+	return i;
+}
+
+int zzapp_services_block_next(uint32_t *kind, uint32_t *channel)
+{
+	(void)kind;
+	(void)channel;
+	return 0;
+}
+
+void zzapp_services_block_execute(uint32_t channel)
+{
+	(void)channel;
+}
+
+void zzapp_services_block_release(uint32_t channel)
+{
+	(void)channel;
+}
+
+void zzapp_services_block_fail(uint32_t channel)
+{
+	(void)channel;
+}
+
+/* What the mailbox does for a deferred administration op: the request goes
+ * into the queue, and the card is core 1's from here. */
+static int queue_admin(uint32_t op, uint32_t word, const char *name)
+{
+	uint8_t req[48];
+	uint16_t req_len = admin_request(op, word, name, req);
+	int i;
+
+	for (i = 0; i < JOBQ && jobq[i].used; i++)
+		;
+	if (i == JOBQ)
+		return -1;
+	memset(&jobq[i], 0, sizeof(jobq[i]));
+	jobq[i].used = 1;
+	jobq[i].admin = 1;
+	jobq[i].op = op;
+	jobq[i].params.admin.len = req_len;
+	memcpy(jobq[i].params.admin.payload, req, req_len);
+	block_store_job_queued(i);
+	return i;
+}
+
+static int queued_jobs(void)
+{
+	int i;
+	int n = 0;
+
+	for (i = 0; i < JOBQ; i++)
+		n += jobq[i].used;
+	return n;
+}
+
+/* Core 1 runs job `i`; core 0 harvests it with `ok`. */
+static uint16_t run_job(int i, int ok, uint8_t *reply, uint32_t *len)
+{
+	uint16_t status;
+
+	ramdisk_core = 1;
+	if (jobq[i].admin)
+		status = block_store_job_admin_run(jobq[i].op,
+						   &jobq[i].params.admin,
+						   reply, len);
+	else
+		status = block_store_job_run(&jobq[i].params.job, reply, len);
+	ramdisk_core = 0;
+	jobq[i].used = 0;
+	block_store_job_done(i, ok);
+	ramdisk_core = -1;
+	return status;
+}
+
+/* One pass of core 0's main loop. */
+static void core0_poll(void)
+{
+	ramdisk_core = 0;
+	block_store_jobs_poll();
+	ramdisk_core = -1;
+}
+
+/* The first queued job, or -1. */
+static int first_job(void)
+{
+	int i;
+
+	for (i = 0; i < JOBQ; i++)
+		if (jobq[i].used)
+			return i;
+	return -1;
+}
+
+/*
+ * Core 0 only queues: a create, its steps and the other administration ops
+ * reach the card in core-1 jobs, one at a time, and while one is queued the
+ * card is core 1's (the zzsd gate). The A4000 reset when core 0 wrote a
+ * store of 1 MiB in its main loop; this is that size.
+ */
+static void test_core0_never_touches_card(void)
+{
+	uint8_t reply[48];
+	uint32_t len = 0u;
+	uint32_t state;
+	uint32_t done;
+	uint32_t total;
+	int32_t result;
+	char name[BLOCK_STORE_NAME_BYTES];
+	int steps = 0;
+	int i;
+
+	fresh_volume();
+	memset(jobq, 0, sizeof(jobq));
+	block_store_jobs_forget();
+	CHECK(!sd_card_core1_owned());
+
+	ramdisk_core = 0;
+	i = queue_admin(BLOCK_ADMIN_CREATE, 2048u, "big.img");
+	ramdisk_core = -1;
+	CHECK(i >= 0 && sd_card_core1_owned());
+	/* The card is taken: core 0 queues nothing more. */
+	core0_poll();
+	CHECK(queued_jobs() == 1);
+	CHECK(run_job(i, 1, reply, &len) == SDK_STATUS_OK && len == 4u &&
+	      be32(reply) == 0u);
+	CHECK(!sd_card_core1_owned());
+	/* CREATE returned with the file open and no zeros written yet. */
+	block_store_create_status(&state, &done, &total, &result, name);
+	CHECK(state == 1u && done == 0u && total == 2048u);
+
+	/* A firmware update job owns the card: no step is queued. */
+	fwup_busy = 1;
+	core0_poll();
+	CHECK(queued_jobs() == 0 && sd_card_core1_owned());
+	fwup_busy = 0;
+
+	for (;;) {
+		core0_poll();
+		i = first_job();
+		if (i < 0)
+			break;
+		CHECK(queued_jobs() == 1 && sd_card_core1_owned());
+		CHECK(jobq[i].params.job.kind == BLOCK_JOB_CREATE_STEP);
+		/* zzsd's turn between steps: the card is busy until the step
+		 * is harvested. */
+		core0_poll();
+		CHECK(queued_jobs() == 1);
+		CHECK(run_job(i, 1, reply, &len) == SDK_STATUS_OK && len == 0u);
+		CHECK(!sd_card_core1_owned());
+		steps++;
+	}
+	/* 1 MiB in steps of 256 KiB. */
+	CHECK(steps == 4);
+	block_store_create_status(&state, &done, &total, &result, name);
+	CHECK(state == 2u && done == 2048u && result == AAR_OK);
+	CHECK(file_size("0:/AAR/BLOCK/BIG.IMG") == 2048u * 512u);
+
+	ramdisk_core = 0;
+	i = queue_admin(BLOCK_ADMIN_DELETE, 0u, "big.img");
+	ramdisk_core = -1;
+	CHECK(run_job(i, 1, reply, &len) == SDK_STATUS_OK);
+	CHECK(file_size("0:/AAR/BLOCK/BIG.IMG") == (FSIZE_t)-1);
+
+	CHECK(ramdisk_stats.core0 == 0u);
+	CHECK(ramdisk_stats.core1 != 0u);
+	printf("core 0 never touches the card: ok\n");
+}
+
+/* A step that core 1 faulted in ends the create with AAR_E_IO, the file goes,
+ * and the card is free again; a slot is given back once. */
+static void test_faulted_step_ends_create(void)
+{
+	uint8_t reply[48];
+	uint32_t len = 0u;
+	uint32_t state;
+	uint32_t done;
+	uint32_t total;
+	int32_t result;
+	char name[BLOCK_STORE_NAME_BYTES];
+	int i;
+
+	fresh_volume();
+	memset(jobq, 0, sizeof(jobq));
+	block_store_jobs_forget();
+	i = queue_admin(BLOCK_ADMIN_CREATE, 1024u, "lost.img");
+	CHECK(run_job(i, 1, reply, &len) == SDK_STATUS_OK);
+	core0_poll();
+	i = first_job();
+	CHECK(i >= 0);
+	(void)run_job(i, 0, reply, &len);
+	/* A second harvest of the slot changes nothing. */
+	block_store_job_done(i, 0);
+	CHECK(!sd_card_core1_owned());
+	core0_poll();
+	i = first_job();
+	CHECK(i >= 0);
+	(void)run_job(i, 1, reply, &len);
+	block_store_create_status(&state, &done, &total, &result, name);
+	CHECK(state == 2u && result == AAR_E_IO);
+	CHECK(file_size("0:/AAR/BLOCK/LOST.IMG") == (FSIZE_t)-1);
+	core0_poll();
+	CHECK(queued_jobs() == 0 && !sd_card_core1_owned());
+
+	/* A full queue: nothing is held, and the next pass tries again. */
+	i = queue_admin(BLOCK_ADMIN_CREATE, 8u, "late.img");
+	CHECK(run_job(i, 1, reply, &len) == SDK_STATUS_OK);
+	submit_fails = 1;
+	core0_poll();
+	CHECK(queued_jobs() == 0 && !sd_card_core1_owned());
+	submit_fails = 0;
+	core0_poll();
+	CHECK(queued_jobs() == 1 && sd_card_core1_owned());
+	/* An Amiga reset dropped the queue: the card is free, and the create
+	 * goes on with the next pass. */
+	memset(jobq, 0, sizeof(jobq));
+	block_store_jobs_forget();
+	CHECK(!sd_card_core1_owned());
+	core0_poll();
+	i = first_job();
+	CHECK(i >= 0);
+	(void)run_job(i, 1, reply, &len);
+	block_store_create_status(&state, &done, &total, &result, name);
+	CHECK(state == 2u && result == AAR_OK);
+	CHECK(ramdisk_stats.core0 == 0u);
+	printf("faulted step and dropped queue: ok\n");
 }
 
 /* The cache maintenance around the SD DMA is block_store.c's: data the CPU
@@ -649,6 +925,8 @@ int main(void)
 	test_create_delete();
 	test_medium_error();
 	test_admin_wire();
+	test_core0_never_touches_card();
+	test_faulted_step_ends_create();
 	test_dma_cache();
 	if (failures) {
 		printf("block_store_test: %u failures\n", failures);

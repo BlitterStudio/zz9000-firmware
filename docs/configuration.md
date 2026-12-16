@@ -190,7 +190,9 @@ The same FAT partition can hold AAR block stores: image files in the folder
 `AAR/BLOCK` that ARM apps open as disks. `zzsd.device` serves only the HDF,
 and the HDF is never a block store. The firmware does the SD card work of
 both, and of firmware updates and `ZZ9000.CFG` saves, one after the other,
-so they never touch the card at once. Make stores with
+so they never touch the card at once. Raw configuration reads and SD boot
+commands also stay pending while a core-1 job owns the card. The Amiga can
+keep reading their status while it waits. Make stores with
 [`zz9k-blockstore`](../sdk/docs/zz9k-blockstore.md); the firmware does not
 create the folder on its own.
 
