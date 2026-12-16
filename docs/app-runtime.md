@@ -1084,9 +1084,13 @@ reads busy and waits, and core 0 queues the next job only after a waiting
 had the card. A call validates its arguments in the order the standard
 gives the codes, copies the data through a 64 KiB bounce buffer of one of
 four request channels, and parks (`LIST` shows it as a file wait); the job
-does the transfer and wakes the app. An app holds a channel while it has a
-store open, a ticket outstanding or a call in progress, so at most four
-apps use block stores at once; a fifth gets `AAR_E_NOMEM` from
+does the transfer and wakes the app. The transfer polls the SD card, so
+core 1 is busy for the whole of it, and the scheduler counts the job's time
+as run time of the app that asked (`zzapp_kernel_charge_work`). An app that
+loops on block calls therefore gets its share of the core, transfers
+included, and an app beside it keeps the rest. An app holds a channel
+while it has a store open, a ticket outstanding or a call in progress,
+so at most four apps use block stores at once; a fifth gets `AAR_E_NOMEM` from
 `aar_block_open` or `aar_block_list`. The asynchronous calls return a
 ticket at once and the transfer runs in a job; a read's data reaches the
 app's buffer at the app's next block call. One ticket per app counts until

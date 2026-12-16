@@ -550,6 +550,12 @@ int zzapp_kernel_current_thread(void);
 int zzapp_kernel_svc_can_return(void);
 void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
 		uint32_t elapsed_ms);
+/* Work the system thread did for app `pid` while the app was parked (a
+ * block-store transfer, which polls the SD card on core 1) counts as the
+ * app's own run time for its share: its virtual run time grows as if it had
+ * run `elapsed_us`. A stopped app or a pid that is not live is left alone. */
+void zzapp_kernel_charge_work(zzapp_kernel_t *kernel, uint32_t pid,
+		uint64_t elapsed_us);
 void zzapp_kernel_stack_paint(uint8_t *stack, uint32_t bytes);
 uint32_t zzapp_kernel_stack_used(const uint8_t *stack, uint32_t bytes);
 

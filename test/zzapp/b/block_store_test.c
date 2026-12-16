@@ -243,6 +243,36 @@ static void test_sync_io(void)
 	end_all(1U);
 }
 
+/* Each step of this clock is a millisecond. */
+static uint64_t charge_clock;
+
+static uint64_t charge_time(void)
+{
+	charge_clock += 1000U;
+	return charge_clock;
+}
+
+/* The job's time on the card is the run time of the app that asked
+ * (issue #464), not of the app that happens to share the channel pool. */
+static void test_job_time_charged_to_app(void)
+{
+	int id;
+
+	reset(2U);
+	zzapp_services_test_set_time(charge_time);
+	svc_select(1U);
+	id = zzapp_svc_block_open("disk.img", AAR_BLOCK_READ, NULL);
+	CHECK(id >= 0);
+	service_test_charged_pid = 0xffffffffU;
+	service_test_charged_us = 0U;
+	CHECK(zzapp_svc_block_read(id, 0u, 8u, back) == AAR_OK);
+	CHECK(service_test_charged_pid == PID_OF(1U));
+	CHECK(service_test_charged_us >= 1000U);
+	CHECK(zzapp_svc_block_close(id) == AAR_OK);
+	zzapp_services_test_set_time(NULL);
+	end_all(2U);
+}
+
 /* The checks the spec lists are made on core 1, before anything moves. */
 static void test_validation(void)
 {
@@ -599,6 +629,7 @@ int main(void)
 	svc_env_init(8U, 0U, NULL);
 	test_group_declared();
 	test_sync_io();
+	test_job_time_charged_to_app();
 	test_validation();
 	test_exclusive_across_apps();
 	test_readonly();

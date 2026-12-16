@@ -1967,6 +1967,21 @@ void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
 	thread->svc_ticks += elapsed_ms;
 }
 
+void zzapp_kernel_charge_work(zzapp_kernel_t *kernel, uint32_t pid,
+		uint64_t elapsed_us)
+{
+	zzapp_thread_t *thread = kernel_thread(kernel, pid);
+	uint32_t irq_state;
+
+	if (!thread || thread->state == ZZAPP_THREAD_STOPPED || elapsed_us == 0U)
+		return;
+	/* The worker runs with interrupts on; a pick in the timer vector must
+	 * not see half of the 64-bit value. */
+	irq_state = smp_local_irq_save();
+	charge_vruntime(thread, elapsed_us);
+	smp_local_irq_restore(irq_state);
+}
+
 static void wake_api_waiters(zzapp_kernel_t *kernel)
 {
 	uint32_t i;
