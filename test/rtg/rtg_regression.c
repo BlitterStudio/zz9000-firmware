@@ -198,9 +198,12 @@ static void ref_invert_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 	}
 }
 
-static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+/* Reads the whole source rectangle before writing, so the result is what an
+ * overlapping copy must produce. MINTERM_EOR xors the source into the
+ * destination; every other mode stores the source. */
+static void ref_copy_rect_op(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
 	uint16_t sx, uint16_t sy, uint32_t color_format,
-	uint32_t *src, uint32_t src_pitch)
+	uint32_t *src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	int bpp = bpp_for_format(color_format);
 	uint8_t *tmp = malloc((size_t)w * h * bpp);
@@ -220,11 +223,20 @@ static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
 		for (uint16_t xx = 0; xx < w; xx++) {
 			uint32_t pixel = 0;
 			memcpy(&pixel, tmp + (((size_t)yy * w + xx) * bpp), (size_t)bpp);
+			if (draw_mode == MINTERM_EOR)
+				pixel ^= get_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, color_format);
 			put_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, color_format, pixel);
 		}
 	}
 
 	free(tmp);
+}
+
+static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+	uint16_t sx, uint16_t sy, uint32_t color_format,
+	uint32_t *src, uint32_t src_pitch)
+{
+	ref_copy_rect_op(dx, dy, w, h, sx, sy, color_format, src, src_pitch, MINTERM_SRC);
 }
 
 static void ref_copy_rect_masked_8(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
@@ -734,6 +746,75 @@ static void test_copy(void)
 	ref_copy_rect_src(8, 7, 30, 17, 20, 19, MNTVA_COLOR_32BIT,
 		expected_fb, FB_PITCH_WORDS);
 	check_frame("copy_rect_nomask 32 reverse");
+
+	/* Up and right, then down and left: the two remaining directions. */
+	seed_frame(0x2006);
+	copy_rect_nomask(17, 5, 31, 14, 9, 11, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(17, 5, 31, 14, 9, 11, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 16 overlap up right");
+
+	seed_frame(0x2007);
+	copy_rect_nomask(4, 21, 33, 15, 13, 16, MNTVA_COLOR_8BIT,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(4, 21, 33, 15, 13, 16, MNTVA_COLOR_8BIT,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 8 overlap down left");
+
+	seed_frame(0x2008);
+	copy_rect_nomask(14, 12, 35, 16, 3, 4, MNTVA_COLOR_32BIT,
+		actual_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	ref_copy_rect_op(14, 12, 35, 16, 3, 4, MNTVA_COLOR_32BIT,
+		expected_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	check_frame("copy_rect_nomask 32 eor overlap down right");
+
+	/* The last source row is the first destination row, and the last
+	 * source pixel of a row is the first destination pixel: overlaps of
+	 * one row and of one pixel still take the overlapping order. */
+	seed_frame(0x2009);
+	copy_rect_nomask(10, 12, 40, 8, 10, 5, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(10, 12, 40, 8, 10, 5, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 16 one-row overlap");
+
+	seed_frame(0x200a);
+	copy_rect_nomask(36, 30, 30, 1, 7, 30, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	ref_copy_rect_op(36, 30, 30, 1, 7, 30, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	check_frame("copy_rect_nomask 16 eor one-pixel overlap");
+
+	/* A window present: a separate bitmap with its own pitch, copied from
+	 * near its top-left corner to lower and further right on screen. */
+	{
+		static const uint32_t formats[] = {
+			MNTVA_COLOR_8BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT,
+		};
+		static const uint8_t modes[] = { MINTERM_SRC, MINTERM_EOR };
+		static uint32_t src_bitmap[40 * 24];
+		char name[64];
+
+		for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+			for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+				uint32_t seed = 0x2100 + (uint32_t)(f * 2 + m);
+
+				rng_state = seed ^ 0x5a5a5a5au;
+				for (size_t i = 0; i < sizeof(src_bitmap) / sizeof(src_bitmap[0]); i++)
+					src_bitmap[i] = rng32();
+				seed_frame(seed);
+				copy_rect_nomask(23, 30, 29, 20, 2, 1, formats[f],
+					src_bitmap, 40, modes[m]);
+				ref_copy_rect_op(23, 30, 29, 20, 2, 1, formats[f],
+					src_bitmap, 40, modes[m]);
+				snprintf(name, sizeof(name), "copy_rect_nomask %d %s distinct bitmap",
+					bpp_for_format(formats[f]) * 8,
+					modes[m] == MINTERM_EOR ? "eor" : "src");
+				check_frame(name);
+			}
+		}
+	}
 
 	seed_frame(0x2004);
 	copy_rect(18, 11, 33, 15, 7, 3, MNTVA_COLOR_8BIT,
