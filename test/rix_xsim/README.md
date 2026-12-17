@@ -253,8 +253,8 @@ run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
 `secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
-`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation` and
-`color_mask` directories (only the named ones
+`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation`,
+`color_mask` and `wide_repeat` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -360,6 +360,18 @@ RGB565 step of the CPU frame: 9,461 pixels (3.1%) one step off in R5, 12,385
 mismatches; each is one step in a single channel that decides whether a
 pixel equals the clear colour, 560 of them green, mostly in the blended
 green-only strip where it covers the clear.
+
+`wide_repeat` is GLBench 1.0's lake: one receding quad (w from 1 near to 20
+far) whose texture repeats 24 times across and 40 times into the distance,
+more than the TMU can interpolate in one triangle. The texture is one period
+of a smooth pattern on both axes, filtered linearly, so a sample a little off
+its place changes the colour a little and a wrong repeat would show. The
+backend draws each triangle as several descriptors, each cut to a rectangle
+of its bounding box with the coordinates centred there; the capture asserts
+one RasterIX draw and no CPU draw. On the 2026-12-17 replay (`LATENCY=2`)
+every channel was within one RGB565 step of the CPU frame, with no coverage
+mismatch: 26,386 pixels (8.6%) one step off in R5, 32,640 (10.6%) in G6 and
+12,672 (4.1%) in B5, means 0.086, 0.106 and 0.041 steps.
 
 `secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
 flat quad drawn a second time where it already is, untextured. Every

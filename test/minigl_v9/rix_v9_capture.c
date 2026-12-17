@@ -2887,6 +2887,78 @@ static void submit_color_mask(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE wide_repeat: GLBench 1.0's lake, a receding quad whose texture
+ * repeats 24 times across and 40 times into the distance (w from 1 near to 20
+ * far), more than the TMU can interpolate in one triangle.  The texture is one
+ * period of a smooth pattern on both axes, filtered linearly, so a sample a
+ * little off its place changes the colour a little and a wrong repeat shows.
+ * The backend draws each triangle as several descriptors, each cut to a
+ * rectangle with its coordinates centred there; the capture asserts one
+ * RasterIX draw and no CPU draw.
+ */
+static void put_vertex_w(uint8_t **cursor, float x, float y, float w, float s, float t)
+{
+    uint8_t *q = *cursor;
+
+    put_vertex(cursor, x * w, y * w, 0.0f, 0.9f, 0.95f, 1.0f, 1.0f, s, t, 0.0f, 0.0f);
+    mw_put_bef(q + 12, w);
+}
+
+static void submit_wide_repeat(mw_ctx *c)
+{
+    enum { N = 16 };
+    static uint8_t upload[8 * 1024];
+    static uint8_t draw[4096];
+    static const float pattern[N] = {
+        0.50f, 0.69f, 0.85f, 0.96f, 1.00f, 0.96f, 0.85f, 0.69f,
+        0.50f, 0.31f, 0.15f, 0.04f, 0.00f, 0.04f, 0.15f, 0.31f
+    };
+    uint8_t texels[N * N * 4];
+    uint8_t *q = packet_init(upload, 5U);
+    unsigned x, y;
+
+    for (y = 0U; y < N; ++y)
+        for (x = 0U; x < N; ++x) {
+            uint8_t *p = texels + (y * N + x) * 4U;
+
+            p[0] = (uint8_t)(40.0f + 180.0f * pattern[x]);
+            p[1] = (uint8_t)(40.0f + 180.0f * pattern[y]);
+            p[2] = (uint8_t)(60.0f + 120.0f * pattern[(x + y) % N]);
+            p[3] = 255U;
+        }
+    put_texture_image(&q, 1U, N, N, texels);
+    put_texture_filter(&q, 1U, 0x2801U, 0x2601U);
+    put_texture_filter(&q, 1U, 0x2800U, 0x2601U);
+    put_texture_filter(&q, 1U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+    put_texture_filter(&q, 1U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 3U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 1U, 1U, 0x2100U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, -0.95f, -0.95f, 1.0f, -12.0f, 0.3f);
+    put_vertex_w(&q, 0.95f, -0.95f, 1.0f, 12.0f, 0.3f);
+    put_vertex_w(&q, 0.25f, 0.1f, 20.0f, 12.0f, 40.3f);
+    put_vertex_w(&q, -0.95f, -0.95f, 1.0f, -12.0f, 0.3f);
+    put_vertex_w(&q, 0.25f, 0.1f, 20.0f, 12.0f, 40.3f);
+    put_vertex_w(&q, -0.25f, 0.1f, 20.0f, -12.0f, 40.3f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2911,6 +2983,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "replace_rgb_border") == 0) submit_replace_rgb_border(c);
     else if (strcmp(name, "blend_equation") == 0) submit_blend_equation(c);
     else if (strcmp(name, "color_mask") == 0) submit_color_mask(c);
+    else if (strcmp(name, "wide_repeat") == 0) submit_wide_repeat(c);
     else assert(!"unknown scene");
 }
 
@@ -3069,6 +3142,11 @@ static void capture_scene(const char *directory, const char *name)
     if (strcmp(name, "color_mask") == 0) {
         /* Every quad is a RasterIX draw, none a CPU draw. */
         assert(minigl_raster_draws_hardware() == COLOR_MASK_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "wide_repeat") == 0) {
+        /* The lake is one RasterIX draw, not a CPU draw. */
+        assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 0U);
     }
     if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
@@ -3251,7 +3329,7 @@ int main(int argc, char **argv)
         "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
         "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
-        "blend_equation", "color_mask"
+        "blend_equation", "color_mask", "wide_repeat"
     };
     size_t index;
 

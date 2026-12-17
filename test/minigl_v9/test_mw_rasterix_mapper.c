@@ -104,13 +104,13 @@ static uint32_t s_ext_words[8];
 static unsigned s_descriptor_count;
 /* The largest plane magnitude and coordinate in repeats of each descriptor,
  * see mock_texture_plane_extents, and its Q. */
-static float s_descriptor_plane_extent[8];
-static float s_descriptor_repeat_extent[8];
-static float s_descriptor_plane_q[8];
-static float s_descriptor_step_s[8];
-static float s_descriptor_red[8];
-static uint32_t s_descriptor_color_gradient[8];
-static float s_descriptor_ratio[8][2];
+static float s_descriptor_plane_extent[256];
+static float s_descriptor_repeat_extent[256];
+static float s_descriptor_plane_q[256];
+static float s_descriptor_step_s[256];
+static float s_descriptor_red[256];
+static uint32_t s_descriptor_color_gradient[256];
+static float s_descriptor_ratio[256][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -4289,7 +4289,9 @@ static void test_rasterix_wrap_large_coordinates_second_pass(void)
  * perspective unit at 27.7 repeats for equal w: past either the texture jumps
  * by a fraction of a repeat and the mip level selection reads the step across
  * the jump at the pixel before it.  Spans the unit holds are centred and
- * scaled, the rest stay on the CPU. */
+ * scaled.  A wider triangle is drawn as several descriptors, each cut to a
+ * rectangle where its coordinates fit, centred there (hardware 2); one that
+ * needs more rectangles than the backend allows stays on the CPU. */
 static void test_rasterix_repeat_span_stays_in_range(void)
 {
     static const struct {
@@ -4299,7 +4301,7 @@ static void test_rasterix_repeat_span_stays_in_range(void)
         { { { 13.0f, 26.0f }, { 0.0f, 0.0f }, { 26.0f, 0.0f } }, 1 },
         { { { 0.0f, 0.0f }, { 52.0f, 0.0f }, { 52.0f, 52.0f } }, 1 },
         { { { -13.0f, 13.0f }, { 13.0f, 13.0f }, { 13.0f, -13.0f } }, 1 },
-        { { { 7.0f, 56.0f }, { 0.0f, 0.0f }, { 56.0f, 0.0f } }, 0 },
+        { { { 7.0f, 56.0f }, { 0.0f, 0.0f }, { 56.0f, 0.0f } }, 2 },
         { { { 1000.5f, 0.0f }, { 0.0f, 1000.5f }, { 500.25f, 500.25f } }, 0 },
     };
     static const float small[3][2] = { { 0.5f, 5.25f }, { 0.0f, 0.0f }, { 5.0f, 0.0f } };
@@ -4324,6 +4326,8 @@ static void test_rasterix_repeat_span_stays_in_range(void)
         }
         wrap_expect_hardware(&r, "repeat across many tiles");
         assert(s_descriptor_count != 0U);
+        assert(spans[index].hardware != 2 || s_descriptor_count > 1U);
+        assert(s_descriptor_count <= sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
         for (d = 0U; d < s_descriptor_count; ++d) {
             assert(s_descriptor_plane_extent[d] < 6.0f);
             assert(s_descriptor_repeat_extent[d] < 27.0f);

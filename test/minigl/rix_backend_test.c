@@ -1539,6 +1539,234 @@ static void test_wide_repeat_after_partial_submission(void)
     assert(minigl_rix_backend_drain(&backend));
 }
 
+#define SPLIT_TARGET 96
+
+/* A descriptor plane word at sample (x, y) of descriptor space (y up). */
+static float descriptor_plane(const RixTriangle *t, unsigned word, unsigned word_x,
+                              unsigned word_y, int x, int y)
+{
+    uint32_t start = t->words[RIX_WORD_BB_START];
+    float a, dx, dy;
+
+    memcpy(&a, &t->words[word], sizeof(a));
+    memcpy(&dx, &t->words[word_x], sizeof(dx));
+    memcpy(&dy, &t->words[word_y], sizeof(dy));
+    return a + (float)(x - (int)(start & 0xffffU)) * dx + (float)(y - (int)(start >> 16)) * dy;
+}
+
+/* Distance of two repeating texture coordinates, whole repeats apart or not. */
+static float repeat_distance(float a, float b)
+{
+    float d = fabsf(a - b);
+
+    d -= floorf(d);
+    return d > 0.5f ? 1.0f - d : d;
+}
+
+/* One wide triangle: the pieces the backend queues cover each sample at most
+ * once and exactly the samples of the whole triangle, and at every one of
+ * them the texture coordinates are the whole triangle's up to whole repeats
+ * and, centred, within `limit` (what the TMU's perspective unit holds).
+ * (Every piece is set up from the triangle's own vertices, so its colour and
+ * depth planes are the triangle's.) */
+static void check_split_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                 const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                                 float limit, unsigned *pieces)
+{
+    const MiniGLRixVertex *in[3] = { a, b, c };
+    RixVertex whole_v[3];
+    RixTriangle whole;
+    const RixTriangle *first;
+    size_t queued, index;
+    unsigned i;
+    int x, y;
+
+    for (i = 0U; i < 3U; ++i)
+        whole_v[i] = (RixVertex){ in[i]->x - 0.5f, (float)SPLIT_TARGET - 0.5f - in[i]->y,
+                                  in[i]->z, in[i]->reciprocal_w, in[i]->rgba,
+                                  in[i]->s, in[i]->t, in[i]->q };
+    *pieces = 0U;
+    if (!rix_setup_triangle(&whole, &whole_v[0], &whole_v[1], &whole_v[2], NULL))
+        return; /* empty on the 1/32-pixel grid */
+    assert(minigl_rix_backend_begin_draw(backend, SPLIT_TARGET, SPLIT_TARGET,
+                                         0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(backend, a, b, c));
+    queued = backend->triangle_count - backend->ops[backend->draw_first_op].first_triangle;
+    first = &backend->triangles[backend->triangle_count - queued];
+    *pieces = (unsigned)queued;
+    for (y = 0; y < SPLIT_TARGET; ++y)
+        for (x = 0; x < SPLIT_TARGET; ++x) {
+            int covered = 0, expected = descriptor_covers(&whole, x, y);
+
+            for (index = 0U; index < queued; ++index) {
+                const RixTriangle *piece = &first[index];
+                float s, t, q, ws, wt, wq;
+
+                if (!descriptor_covers(piece, x, y))
+                    continue;
+                ++covered;
+                q = descriptor_plane(piece, RIX_WORD_TEXTURE + 2U, RIX_WORD_TEXTURE_X + 2U,
+                                     RIX_WORD_TEXTURE_Y + 2U, x, y);
+                s = descriptor_plane(piece, RIX_WORD_TEXTURE, RIX_WORD_TEXTURE_X,
+                                     RIX_WORD_TEXTURE_Y, x, y) / q;
+                t = descriptor_plane(piece, RIX_WORD_TEXTURE + 1U, RIX_WORD_TEXTURE_X + 1U,
+                                     RIX_WORD_TEXTURE_Y + 1U, x, y) / q;
+                wq = descriptor_plane(&whole, RIX_WORD_TEXTURE + 2U, RIX_WORD_TEXTURE_X + 2U,
+                                      RIX_WORD_TEXTURE_Y + 2U, x, y);
+                ws = descriptor_plane(&whole, RIX_WORD_TEXTURE, RIX_WORD_TEXTURE_X,
+                                      RIX_WORD_TEXTURE_Y, x, y) / wq;
+                wt = descriptor_plane(&whole, RIX_WORD_TEXTURE + 1U, RIX_WORD_TEXTURE_X + 1U,
+                                      RIX_WORD_TEXTURE_Y + 1U, x, y) / wq;
+                if (repeat_distance(s, ws) > 2e-3f || repeat_distance(t, wt) > 2e-3f ||
+                    fabsf(s) > limit || fabsf(t) > limit) {
+                    fprintf(stderr, "split piece %u at %d,%d: s %f/%f t %f/%f\n",
+                            (unsigned)index, x, y, (double)s, (double)ws, (double)t,
+                            (double)wt);
+                    assert(0);
+                }
+            }
+            if (covered > 1 || covered != expected) {
+                fprintf(stderr, "split triangle: sample %d,%d covered %d times, whole %d\n",
+                        x, y, covered, expected);
+                assert(0);
+            }
+        }
+    minigl_rix_backend_abort_draw(backend);
+}
+
+/* A repeating triangle that spans more repeats than the TMU holds (GLBench
+ * 1.0's lake: 24 x 40 repeats on one quad) is drawn on RasterIX as several
+ * descriptors of itself, each cut to a rectangle where its coordinates fit,
+ * instead of going to the CPU. */
+static void test_wide_repeat_triangles_split(void)
+{
+    MiniGLRixBackend backend;
+    static struct model model;
+    static uint32_t source[64U * 64U];
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex v[4];
+    uint32_t seed = 0x5b1175U;
+    unsigned n, pieces, i;
+
+    init_backend(&backend, &model, MINIGL_RIX_TEXTURE_PAGES);
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, source, 64U,
+                                              64U, ZZ9K_MGL_TEX_INTERNAL_RGB));
+    minigl_rix_backend_tex_params(&backend, 1U, GL_NEAREST, GL_NEAREST,
+                                  0x2901U, 0x2901U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = 0x1e01U;
+    minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    minigl_rix_backend_set_state(&backend, &state);
+
+    /* The lake: a receding quad, 1/w from 1 near to 1/58 far. */
+    v[0] = vertex(2.0f, 94.0f, 0x1a283dffU);
+    v[1] = vertex(94.0f, 94.0f, 0x1a283dffU);
+    v[2] = vertex(60.0f, 40.0f, 0x1a283dffU);
+    v[3] = vertex(36.0f, 40.0f, 0x1a283dffU);
+    v[0].s = -12.0f; v[0].t = 0.3f; v[0].reciprocal_w = 1.0f;
+    v[1].s = 12.0f;  v[1].t = 0.3f; v[1].reciprocal_w = 1.0f;
+    v[2].s = 12.0f;  v[2].t = 40.3f; v[2].reciprocal_w = 1.0f / 58.0f;
+    v[3].s = -12.0f; v[3].t = 40.3f; v[3].reciprocal_w = 1.0f / 58.0f;
+    check_split_triangle(&backend, &v[0], &v[1], &v[2], 16.0f, &pieces);
+    assert(pieces > 1U);
+    check_split_triangle(&backend, &v[0], &v[2], &v[3], 16.0f, &pieces);
+    assert(pieces > 1U);
+    /* Equal w, 80 repeats: more than the 27 a flat triangle holds. */
+    v[0] = vertex(4.0f, 4.0f, 0xffffffffU);
+    v[1] = vertex(90.0f, 10.0f, 0x808080ffU);
+    v[2] = vertex(20.0f, 88.0f, 0x204060ffU);
+    v[1].s = 80.0f;
+    v[2].t = -80.0f;
+    check_split_triangle(&backend, &v[0], &v[1], &v[2], 28.0f, &pieces);
+    assert(pieces > 1U);
+    /* Random triangles, spans of up to 90 repeats, varying w. */
+    for (n = 0U; n < 60U; ++n) {
+        for (i = 0U; i < 3U; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            v[i] = vertex(2.0f + (float)((seed >> 8) % (92U * 32U)) / 32.0f,
+                          2.0f + (float)((seed >> 4) % (92U * 32U)) / 32.0f, 0xffffffffU);
+            seed = seed * 1664525U + 1013904223U;
+            v[i].s = (float)((int)((seed >> 8) % 91U) - 45) + 0.37f;
+            v[i].t = (float)((int)((seed >> 16) % 91U) - 45) + 0.61f;
+            v[i].reciprocal_w = 0.05f + (float)((seed >> 4) % 100U) / 100.0f;
+        }
+        if (fabsf((v[1].x - v[0].x) * (v[2].y - v[0].y) -
+                  (v[2].x - v[0].x) * (v[1].y - v[0].y)) < 64.0f)
+            continue;
+        check_split_triangle(&backend, &v[0], &v[1], &v[2], 16.0f, &pieces);
+    }
+    /* Vertices between the 1/32-pixel grid points, thin triangles among
+     * them: setup snaps the vertices, so the rectangles are fitted to the
+     * snapped triangle, whose samples and planes the descriptors take. */
+    for (n = 0U; n < 400U; ++n) {
+        for (i = 0U; i < 3U; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            v[i] = vertex(40.0f + (float)((seed >> 8) % 40000U) / 1000.0f,
+                          30.0f + (float)((seed >> 12) % 20000U) / 1000.0f, 0xffffffffU);
+            seed = seed * 1664525U + 1013904223U;
+            v[i].s = (float)((int)((seed >> 8) % 61U) - 30) + 0.37f;
+            v[i].t = (float)((int)((seed >> 16) % 81U) - 40) + 0.61f;
+            v[i].reciprocal_w = 0.05f + (float)((seed >> 4) % 100U) / 100.0f;
+        }
+        if (n % 2U == 1U) {
+            /* A sliver: the third vertex a fraction of a pixel off the
+             * line through the other two, where the snapped triangle
+             * reaches samples the exact one misses. */
+            float u = (float)((seed >> 20) % 1000U) / 1000.0f;
+            float off = 0.02f + (float)((seed >> 3) % 300U) / 1000.0f;
+
+            v[2].x = v[0].x + (v[1].x - v[0].x) * u + off;
+            v[2].y = v[0].y + (v[1].y - v[0].y) * u - off;
+        }
+        if (fabsf((v[1].x - v[0].x) * (v[2].y - v[0].y) -
+                  (v[2].x - v[0].x) * (v[1].y - v[0].y)) < 0.05f)
+            continue;
+        check_split_triangle(&backend, &v[0], &v[1], &v[2], 16.0f, &pieces);
+    }
+}
+
+/* A lightmap draw whose first texture clamps and whose second repeats too
+ * widely: only the second pass is split, the first keeps its coordinates. */
+static void test_wide_repeat_second_pass_split(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex a = vertex(4.0f, 4.0f, 0xffffffffU);
+    MiniGLRixVertex b = vertex(60.0f, 6.0f, 0xffffffffU);
+    MiniGLRixVertex c = vertex(8.0f, 58.0f, 0xffffffffU);
+    uint32_t diffuse[16] = { 0xff8040ffU };
+    uint32_t lightmap[16] = { 0x808080ffU };
+    size_t queued;
+
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, diffuse, 4U, 4U,
+                                              ZZ9K_MGL_TEX_INTERNAL_RGB));
+    assert(minigl_rix_backend_upload_texture(&backend, 2U, 0U, lightmap, 4U, 4U,
+                                              ZZ9K_MGL_TEX_INTERNAL_RGB));
+    minigl_rix_backend_tex_params(&backend, 1U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU);
+    minigl_rix_backend_tex_params(&backend, 2U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_bind_texture(&backend, 0U, 1U);
+    minigl_rix_backend_bind_texture(&backend, 1U, 2U);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                          ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
+    state.depth_func = ZZ9K_MGL_WIRE_LEQUAL;
+    state.tex_env_mode[0] = GL_REPLACE;
+    state.tex_env_mode[1] = GL_MODULATE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    b.s = 1.0f;
+    c.t = 1.0f;
+    b.s1 = 200.0f;
+    c.t1 = 3.0f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.ops[backend.draw_first_op].two_pass);
+    queued = backend.triangle_count - backend.ops[backend.draw_first_op].first_triangle;
+    assert(queued > 2U);
+    minigl_rix_backend_abort_draw(&backend);
+}
+
 /* Consecutive ops with identical state emit it once; a state change emits
  * again.  Counted by feature-enable writes: one per emitted state plus the
  * fence's. */
@@ -5474,6 +5702,8 @@ static void test_tex_env_ext_word(void)
 int main(void)
 {
     test_lines_cover_line_screen_pixels();
+    test_wide_repeat_triangles_split();
+    test_wide_repeat_second_pass_split();
     test_banded_target_replays_each_band();
     test_banded_target_splits_buffers_within_budget();
     test_probe_version_compatibility();
