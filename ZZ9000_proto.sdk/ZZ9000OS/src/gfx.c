@@ -566,6 +566,25 @@ void invert_rect(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uin
 	}
 }
 
+/* Whether the bytes of a w x h rectangle at (dx, dy) in dst and those of one
+ * at (sx, sy) in src share an address. Pitches are in 32-bit words. Each
+ * range runs from the first pixel of the top row to the end of the last
+ * pixel of the bottom row, so a gap between rows counts as covered. */
+static int copy_rects_overlap(const uint32_t* dst, uint32_t dst_pitch,
+	uint16_t dx, uint16_t dy, const uint32_t* src, uint32_t src_pitch,
+	uint16_t sx, uint16_t sy, uint16_t w, uint16_t h, uint32_t bpp)
+{
+	uintptr_t row_bytes = (uintptr_t)w * bpp;
+	uintptr_t d_lo = (uintptr_t)dst + (uintptr_t)dy * dst_pitch * sizeof(uint32_t)
+		+ (uintptr_t)dx * bpp;
+	uintptr_t s_lo = (uintptr_t)src + (uintptr_t)sy * src_pitch * sizeof(uint32_t)
+		+ (uintptr_t)sx * bpp;
+	uintptr_t d_hi = d_lo + (uintptr_t)(h - 1) * dst_pitch * sizeof(uint32_t) + row_bytes;
+	uintptr_t s_hi = s_lo + (uintptr_t)(h - 1) * src_pitch * sizeof(uint32_t) + row_bytes;
+
+	return d_lo < s_hi && s_lo < d_hi;
+}
+
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	if (w == 0 || h == 0)
@@ -589,15 +608,23 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 	int32_t line_step_d = fb_pitch, line_step_s = src_pitch;
 	int8_t x_reverse = 0;
 
-	if (rect_sy < rect_y1) {
-		line_step_d = -fb_pitch;
-		dp = fb + (rect_y2 * fb_pitch);
-		line_step_s = -src_pitch;
-		sp = sp_src + ((rect_sy + h - 1) * src_pitch);
-	}
+	/* Copies that do not overlap, which include every BlitRectNoMaskComplete
+	 * between two bitmaps (a window present from an off-screen bitmap), go
+	 * top-down and left to right, the order the output scans. Only an
+	 * overlapping copy within one bitmap needs the order its coordinates
+	 * give, so that no source pixel is overwritten before it is read. */
+	if (copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src, src_pitch,
+		rect_sx, rect_sy, w, h, bytes_per_pixel(color_format))) {
+		if (rect_sy < rect_y1) {
+			line_step_d = -fb_pitch;
+			dp = fb + (rect_y2 * fb_pitch);
+			line_step_s = -src_pitch;
+			sp = sp_src + ((rect_sy + h - 1) * src_pitch);
+		}
 
-	if (rect_sx < rect_x1) {
-		x_reverse = 1;
+		if (rect_sx < rect_x1) {
+			x_reverse = 1;
+		}
 	}
 
 	if (draw_mode == MINTERM_SRC) {
