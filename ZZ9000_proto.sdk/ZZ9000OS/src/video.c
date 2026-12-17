@@ -1018,10 +1018,18 @@ void isr_video(void *dummy) {
 			}
 		} else {
 			// if this is the vblank interrupt, set up the "normal" buffer in split mode
-			XTime blank_irq;
+			/* A split line left below the picture by a mode set
+			 * interrupts inside the blank and reads as vblank too, so
+			 * this time may not be the blank's. Unknown until the
+			 * frame work below takes the line out. */
+			if (vs.split_pos != 0 && vs.split_pos >= vs.vmode_vsize) {
+				scanout_blank.seen = 0;
+			} else {
+				XTime blank_irq;
 
-			XTime_GetTime(&blank_irq);
-			scanout_blank_seen(&scanout_blank, blank_irq);
+				XTime_GetTime(&blank_irq);
+				scanout_blank_seen(&scanout_blank, blank_irq);
+			}
 			scanout_blank_seq++;
 			if (vs.card_feature_enabled[CARD_FEATURE_SECONDARY_PALETTE]) {
 				video_formatter_write(0, MNTVF_OP_PALETTE_SEL);

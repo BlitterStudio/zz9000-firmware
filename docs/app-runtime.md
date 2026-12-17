@@ -958,9 +958,12 @@ Cortex-A9 global timer. A missed interrupt does not shift the count, since
 the output keeps its period. The lower word is `0xffff` while video
 capture owns the output, after a mode change until the first vblank
 interrupt of the new mode, when the last interrupt is four or more frames
-old, and for modes whose frame is longer than 65534 microseconds. Reading
-the register does not wait for anything. The arithmetic is in
-`scanout_blank.h`.
+old, and for modes whose frame is longer than 65534 microseconds. It is
+also `0xffff` while a screen split line set in a taller mode lies below the
+picture: its interrupt comes inside the blank and cannot be told from the
+vblank one. The next vblank interrupt takes the line out, and the one after
+that counts again. Reading the register does not wait for anything. The
+arithmetic is in `scanout_blank.h`.
 
 ### Direct presentation on the mailbox display
 

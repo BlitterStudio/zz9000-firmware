@@ -629,6 +629,10 @@ static void test_scanout_blank(void)
 	const double delay_us = ((double)(m->vstart - m->vres) * m->hmax +
 				 m->hres) * 1e6 / m->phz;
 	const XTime irq = 1000ULL * COUNTS_PER_SECOND;
+	const struct zz_video_mode *s = &preset_video_modes[ZZVMODE_640x480];
+	const double short_frame_us = (double)s->hmax * s->vmax * 1e6 / s->phz;
+	const double short_delay_us = ((double)(s->vstart - s->vres) * s->hmax +
+				       s->hres) * 1e6 / s->phz;
 
 	vs.split_request_pos = 0;
 	global_timer = irq;
@@ -660,9 +664,26 @@ static void test_scanout_blank(void)
 		    (frame_us - delay_us - 10000.0)) <= 1.0);
 	videocap_zstate = 1U << 21;
 
-	/* A new mode has a new phase: unknown until its first blank. */
+	/* A new mode has a new phase: unknown until its first blank. A split
+	 * line set in the taller mode is below the new picture: its interrupt
+	 * comes inside the blank and reads as vblank, so the value stays
+	 * unknown until the frame work takes the line out. */
+	vs.split_request_pos = 590;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
 	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
 	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND / 100U;
+	isr_video(NULL);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (short_frame_us - short_delay_us - 1000.0)) <= 1.0);
+	vs.split_request_pos = 0;
 }
 
 /* One output frame as the video interrupt sees it: the split-line
