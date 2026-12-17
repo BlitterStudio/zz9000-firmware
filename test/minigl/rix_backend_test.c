@@ -1785,6 +1785,10 @@ static uint8_t g_tile_pool[24U * 1024U * 1024U];
 static uint32_t g_tile_store[TILE_STORE_TEXELS];
 static const uint32_t *g_tile_image[MINIGL_RIX_TILED_LEVELS];
 static uint16_t g_tile_width[MINIGL_RIX_TILED_LEVELS], g_tile_height[MINIGL_RIX_TILED_LEVELS];
+/* Random triangles may take more rectangles than one command buffer holds,
+ * or sit on a level threshold throughout; those are counted, not checked. */
+static int g_tile_submitted_allowed;
+static unsigned g_tile_submitted;
 
 /* A distinct colour for every texel of every level. */
 static uint32_t tile_colour(unsigned level, unsigned x, unsigned y)
@@ -1831,6 +1835,7 @@ struct tile_case {
     unsigned width_log2, height_log2;
     uint16_t min_filter, mag_filter, wrap_s, wrap_t;
     float bias;
+    unsigned base_level;
 };
 
 /* Uploads texture 1 with its whole chain of distinct texels. */
@@ -1838,7 +1843,8 @@ static void tile_upload(MiniGLRixBackend *backend, const struct tile_case *test)
 {
     unsigned largest = test->width_log2 > test->height_log2 ? test->width_log2 :
                                                              test->height_log2;
-    MiniGLRixTextureLod lod = { -1000.0f, 1000.0f, 0U, (uint8_t)largest, 1U, 0U };
+    MiniGLRixTextureLod lod = { -1000.0f, 1000.0f, (uint8_t)test->base_level, (uint8_t)largest,
+                                1U, (uint8_t)(test->base_level != 0U) };
     size_t used = 0U;
     unsigned level, x, y;
 
@@ -2005,7 +2011,7 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
     RixVertex whole_v[3];
     RixTriangle whole;
     struct tile_planes planes;
-    unsigned compared = 0U, skipped = 0U, i;
+    unsigned compared = 0U, skipped = 0U, skipped_level = 0U, i;
     uint16_t seen[64];
     unsigned seen_count = 0U;
     int x, y;
@@ -2020,12 +2026,25 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
     tile_planes_of(whole_v, &planes);
     assert(minigl_rix_backend_begin_draw(backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
                                          0x03100000U));
-    assert(minigl_rix_backend_add_triangle(backend, a, b, c));
-    if (backend->draw_submitted)
-        fprintf(stderr, "tile draw %ux%u wrap %04x/%04x: submitted at %u ops, %u triangles\n",
-                1U << test->width_log2, 1U << test->height_log2, test->wrap_s, test->wrap_t,
-                (unsigned)backend->op_count, (unsigned)backend->triangle_count);
-    assert(!backend->draw_submitted);
+    if (!minigl_rix_backend_add_triangle(backend, a, b, c)) {
+        fprintf(stderr, "tile draw %ux%u filter %04x/%04x wrap %04x/%04x base %u bias %f "
+                "refused at stage %u: (%f,%f %f,%f %f) (%f,%f %f,%f %f) (%f,%f %f,%f %f)\n",
+                1U << test->width_log2, 1U << test->height_log2, test->min_filter,
+                test->mag_filter, test->wrap_s, test->wrap_t, test->base_level,
+                (double)test->bias, backend->reject_stage, (double)a->x, (double)a->y,
+                (double)a->s, (double)a->t, (double)(1.0f / a->reciprocal_w), (double)b->x,
+                (double)b->y, (double)b->s, (double)b->t, (double)(1.0f / b->reciprocal_w),
+                (double)c->x, (double)c->y, (double)c->s, (double)c->t,
+                (double)(1.0f / c->reciprocal_w));
+        assert(0);
+    }
+    if (backend->draw_submitted) {
+        /* Part of it left the buffer this checks. */
+        assert(g_tile_submitted_allowed);
+        ++g_tile_submitted;
+        minigl_rix_backend_abort_draw(backend);
+        return;
+    }
     for (y = 0; y < TILE_HEIGHT; ++y)
         for (x = 0; x < TILE_WIDTH; ++x) {
             int covered = 0, expected = descriptor_covers(&whole, x, y);
@@ -2053,9 +2072,15 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
                     /* The ideal TMU. */
                     tile_ideal(&planes, x, y, &s, &t);
                     tile_ideal(&planes, x + 1, y + 1, &s1, &t1);
+                    /* A neighbour beyond the horizon makes no texel step. */
+                    if (planes.q[0] * (x + 1) + planes.q[1] * (y + 1) + planes.q[2] <= 0.0) {
+                        ++skipped;
+                        continue;
+                    }
                     step = fmax(fabs(s - s1) * (1U << test->width_log2),
                                 fabs(t - t1) * (1U << test->height_log2)) * scale;
-                    ok = tile_select(step, mip, trilinear, 0, (int)largest, &want.level,
+                    ok = tile_select(step, mip, trilinear, (int)test->base_level,
+                                     mip ? (int)largest : (int)test->base_level, &want.level,
                                      &want.second);
                     /* The tile. */
                     q = tile_piece(piece, 2U, x, y);
@@ -2070,6 +2095,7 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
                                            &got.level, &got.second);
                     if (!ok) {
                         ++skipped;
+                        ++skipped_level;
                         continue;
                     }
                     got.level += tile->tile_level;
@@ -2142,11 +2168,15 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
                 assert(0);
             }
         }
-    if (!(compared > 0U && skipped * 20U <= compared + skipped))
-        fprintf(stderr, "tile draw %ux%u filter %04x: %u compared, %u skipped\n",
-                1U << test->width_log2, 1U << test->height_log2, test->min_filter, compared,
-                skipped);
-    assert(compared > 0U && skipped * 20U <= compared + skipped);
+    if (!(compared > 0U && skipped * 20U <= compared + skipped)) {
+        /* A random affine triangle can sit on a level threshold throughout. */
+        fprintf(stderr, "tile draw %ux%u filter %04x base %u: %u compared, %u skipped "
+                "(%u at a level threshold)\n", 1U << test->width_log2,
+                1U << test->height_log2, test->min_filter, test->base_level, compared, skipped,
+                skipped_level);
+        assert(g_tile_submitted_allowed);
+        ++g_tile_submitted;
+    }
     *pieces = (unsigned)(backend->triangle_count -
                          backend->ops[backend->draw_first_op].first_triangle);
     *tiles = seen_count;
@@ -2191,7 +2221,7 @@ static void test_wide_texture_drawn_one_to_one(void)
     unsigned log2, pieces, tiles;
 
     for (log2 = 10U; log2 <= 12U; ++log2) {
-        struct tile_case test = { log2, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f };
+        struct tile_case test = { log2, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f, 0U };
         float size = (float)(1U << log2);
 
         tile_backend(&backend, &model, 0U);
@@ -2223,8 +2253,8 @@ static void test_wide_texture_wraps(void)
 
     for (filter = 0U; filter < 2U; ++filter) {
         uint16_t f = filter != 0U ? GL_LINEAR : GL_NEAREST;
-        struct tile_case repeat = { 11U, 5U, f, f, GL_REPEAT, GL_REPEAT, 0.0f };
-        struct tile_case clamp = { 10U, 9U, f, f, 0x812fU, 0x2900U, 0.0f };
+        struct tile_case repeat = { 11U, 5U, f, f, GL_REPEAT, GL_REPEAT, 0.0f, 0U };
+        struct tile_case clamp = { 10U, 9U, f, f, 0x812fU, 0x2900U, 0.0f, 0U };
 
         tile_backend(&backend, &model, 0U);
         tile_upload(&backend, &repeat);
@@ -2269,7 +2299,7 @@ static void test_large_texture_perspective_mipmaps(void)
         for (f = 0U; f < 4U; ++f) {
             struct tile_case test = { sizes[z][0], sizes[z][1], filters[f][0], filters[f][1],
                                       GL_REPEAT, z == 1U ? 0x812fU : GL_REPEAT,
-                                      f == 1U ? 0.5f : 0.0f };
+                                      f == 1U ? 0.5f : 0.0f, 0U };
             /* A floor from the near plane to the horizon. */
             MiniGLRixVertex a = tile_vertex(-40.0f, 127.0f, 0.0f, 0.0f, 1.0f);
             MiniGLRixVertex b = tile_vertex(168.0f, 127.0f, 4.0f, 0.0f, 1.0f);
@@ -2306,25 +2336,30 @@ static void test_tiled_random_triangles(void)
         { GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST }, { GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR },
     };
     static const uint16_t wraps[] = { GL_REPEAT, 0x2900U, 0x812fU };
-    static const unsigned sizes[][2] = { { 9U, 6U }, { 10U, 3U }, { 6U, 10U }, { 11U, 2U } };
+    static const unsigned sizes[][2] = {
+        { 9U, 6U }, { 10U, 3U }, { 6U, 10U }, { 11U, 2U }, { 10U, 0U }, { 1U, 12U },
+    };
     static struct model model;
     MiniGLRixBackend backend;
     uint32_t seed = 0x7113d5U;
     unsigned n, i, pieces, tiles;
 
 #define TILE_RANDOM(range) tile_random(&seed, (range))
-    for (n = 0U; n < 48U; ++n) {
-        unsigned z = n % 4U, f = (n / 4U) % 6U;
+    g_tile_submitted_allowed = 1;
+    g_tile_submitted = 0U;
+    for (n = 0U; n < 72U; ++n) {
+        unsigned z = n % 6U, f = (n / 6U) % 6U;
         struct tile_case test = { sizes[z][0], sizes[z][1], filters[f][0], filters[f][1],
                                   wraps[n % 3U], wraps[(n / 3U) % 3U],
-                                  f >= 2U ? TILE_RANDOM(2.0f) - 1.0f : 0.0f };
+                                  f >= 2U ? TILE_RANDOM(2.0f) - 1.0f : 0.0f,
+                                  (n % 5U == 4U) ? 1U + n % 3U : 0U };
         MiniGLRixVertex v[3];
         /* Without mipmaps a minified triangle at an angle takes rectangles of
          * a few pixels, more than one test buffer holds: up to about 4
          * texels a pixel there. */
         float span = 0.5f + TILE_RANDOM(6.0f);
-        float span_s = f >= 2U ? span : span * 100.0f / (float)(1U << sizes[z][0]);
-        float span_t = f >= 2U ? span : span * 100.0f / (float)(1U << sizes[z][1]);
+        float span_s = f >= 2U ? span : fminf(span * 100.0f / (float)(1U << sizes[z][0]), 8.0f);
+        float span_t = f >= 2U ? span : fminf(span * 100.0f / (float)(1U << sizes[z][1]), 8.0f);
 
         tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR);
         tile_upload(&backend, &test);
@@ -2339,7 +2374,38 @@ static void test_tiled_random_triangles(void)
             continue;
         check_tile_triangle(&backend, &test, &v[0], &v[1], &v[2], &pieces, &tiles);
     }
+    g_tile_submitted_allowed = 0;
+    assert(g_tile_submitted <= 7U);
 #undef TILE_RANDOM
+}
+
+/* A base level above the first level of the whole-texture tile, without
+ * mipmaps: the tile starts at that level.  A texture one texel high from
+ * level 0 on, mipmapped and minified along t alone: the tiles from later
+ * levels are one texel high too, and the step along t must still count
+ * what it counts in the whole texture. */
+static void test_tiled_base_level_and_thin_texture(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    struct tile_case base = { 10U, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f, 3U };
+    struct tile_case thin = { 10U, 0U, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, GL_REPEAT,
+                              GL_REPEAT, 0.0f, 0U };
+    MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.3011f, 0.0f, 1.0f);
+    MiniGLRixVertex b = tile_vertex(120.0f, 0.0f, 0.3011f, 0.0f, 1.0f);
+    MiniGLRixVertex c = tile_vertex(60.0f, 128.0f, 0.3011f, 377.6f, 1.0f);
+    unsigned pieces, tiles;
+
+    tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD);
+    tile_upload(&backend, &base);
+    tile_state(&backend, &base);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    check_tile_quad(&backend, &base, 0.0f, 0.0f, 128.0f, 32.0f, 0.0013f, 0.0021f, 1.0013f,
+                    1.0021f, &pieces, &tiles);
+    tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD);
+    tile_upload(&backend, &thin);
+    tile_state(&backend, &thin);
+    check_tile_triangle(&backend, &thin, &a, &b, &c, &pieces, &tiles);
 }
 
 /* A pool with room for one tile: the draw needs a second one while the
@@ -2350,7 +2416,7 @@ static void test_tiled_draw_waits_for_a_full_pool(void)
     static struct model model;
     MiniGLRixBackend backend;
     MiniGLRixPlatform io;
-    struct tile_case test = { 10U, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f };
+    struct tile_case test = { 10U, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f, 0U };
     MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
     MiniGLRixVertex b = tile_vertex(512.0f, 0.0f, 0.5f, 0.0f, 1.0f);
     MiniGLRixVertex c = tile_vertex(512.0f, 64.0f, 0.5f, 0.25f, 1.0f);
@@ -2379,7 +2445,7 @@ static void test_tiles_follow_texture_changes(void)
 {
     static struct model model;
     MiniGLRixBackend backend;
-    struct tile_case test = { 10U, 4U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f };
+    struct tile_case test = { 10U, 4U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f, 0U };
     MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
     MiniGLRixVertex b = tile_vertex(100.0f, 0.0f, 1.0f, 0.0f, 1.0f);
     MiniGLRixVertex c = tile_vertex(0.0f, 50.0f, 0.0f, 1.0f, 1.0f);
@@ -6367,6 +6433,7 @@ int main(void)
     test_tiled_random_triangles();
     test_tiles_follow_texture_changes();
     test_tiled_draw_waits_for_a_full_pool();
+    test_tiled_base_level_and_thin_texture();
     test_banded_target_replays_each_band();
     test_banded_target_splits_buffers_within_budget();
     test_probe_version_compatibility();

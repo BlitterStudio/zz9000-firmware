@@ -1162,6 +1162,11 @@ static uint32_t backend_tile_plan(const MiniGLRixBackend *backend, const MiniGLR
     }
     if (last < first || last >= MINIGL_RIX_TILED_LEVELS)
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    /* A tile from a level where an axis is one texel scales its coordinate
+     * (backend_tile_axis), which moves where a border begins. */
+    if ((tex->wrap_s == GL_CLAMP_TO_BORDER && tex->width_log2 < high) ||
+        (tex->wrap_t == GL_CLAMP_TO_BORDER && tex->height_log2 < high))
+        return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     wanted = (uint16_t)(((1U << (last + 1U)) - 1U) & ~((1U << first) - 1U));
     if ((tex->levels & wanted) != wanted)
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
@@ -5379,8 +5384,11 @@ static int backend_tile_split_y(const BackendTilePlanes *planes, unsigned axis,
  * of opposite sign), over two positive affine factors.  The bounds take 5%
  * and 1/32 texel more on each side for the TMU's fixed-point arithmetic.
  * The rounded selection is the largest k with step >= 1.5 * 2^(k - 1); the
- * trilinear one floor(log2 step) and the level after it.  0 when a Q is not
- * positive. */
+ * trilinear one floor(log2 step) and the level after it.  Returns 1, or 2
+ * with every level of the draw when a Q is not positive: a neighbour beyond
+ * the plane's horizon, where the TMU divides by a Q of the wrong sign and
+ * the step it measures is no texel step at all, or 0 when a bound is not a
+ * number. */
 static int backend_tile_levels(const MiniGLRixBackend *backend, const BackendTilePlanes *planes,
                                const float *s, const float *t, const float *q, unsigned count,
                                uint8_t *first, uint8_t *last)
@@ -5401,8 +5409,11 @@ static int backend_tile_levels(const MiniGLRixBackend *backend, const BackendTil
         float ns = planes->dq * s[i] - planes->ds * q[i];
         float nt = planes->dq * t[i] - planes->dt * q[i];
 
-        if (!(q[i] > 0.0f) || !(r > 0.0f))
-            return 0;
+        if (!(q[i] > 0.0f) || !(r > 0.0f)) {
+            *first = draw->low;
+            *last = draw->high;
+            return 2;
+        }
         ns_min = fminf(ns_min, ns);
         ns_max = fmaxf(ns_max, ns);
         nt_min = fminf(nt_min, nt);
@@ -5462,8 +5473,15 @@ static int backend_tile_axis(unsigned size_log2, uint16_t wrap, float lo, float 
             *shift = roundf(0.5f * (lo + hi));
         else if (wrap == GL_MIRRORED_REPEAT)
             *shift = 2.0f * roundf(0.25f * (lo + hi));
-        near = lo - *shift;
-        far = hi - *shift;
+        /* An axis that is one texel from an earlier level on: the tile's is
+         * one texel too, but the TMU measures the step in it, where the
+         * whole texture's would count 2^-(base - size) of a texel.  Scaling
+         * the coordinate keeps the step; one texel reads alike at any
+         * coordinate (backend_tile_plan keeps clamp to border off it). */
+        if (size_log2 < base)
+            *scale = ldexpf(1.0f, (int)size_log2 - (int)base);
+        near = (lo - *shift) * *scale;
+        far = (hi - *shift) * *scale;
     } else {
         float size = (float)(1U << span);
         int windows = 1 << (span - 7U);
@@ -5542,6 +5560,7 @@ static int backend_tile_fit(const MiniGLRixBackend *backend, const RixVertex *v,
     unsigned largest = draw->width_log2 > draw->height_log2 ? draw->width_log2 :
                                                              draw->height_log2;
     unsigned top = largest > 8U ? largest - 8U : 0U;
+    int bounded;
 
     if (count == 0U)
         return 2;
@@ -5558,9 +5577,25 @@ static int backend_tile_fit(const MiniGLRixBackend *backend, const RixVertex *v,
         range[2] = fminf(range[2], t[i] / q[i]);
         range[3] = fmaxf(range[3], t[i] / q[i]);
     }
-    if (!backend_tile_levels(backend, planes, s, t, q, count, &fit->first, &fit->last))
+    bounded = backend_tile_levels(backend, planes, s, t, q, count, &fit->first, &fit->last);
+    if (bounded == 0)
         return -1;
-    fit->base = (uint8_t)(fit->first >= top ? top : fit->first);
+    /* Where the TMU's level is no measure of the footprint (above), the
+     * rectangle is halved down to single pixels, and a pixel that no window
+     * tile holds at every level is drawn from the tile of the whole texture:
+     * it may then read a level the TMU would not have picked there either. */
+    if (bounded == 2) {
+        if (x1 - x0 > 1 || y1 - y0 > 1) {
+            *split_y = backend_tile_split_y(planes, 2U, x0, y0, x1, y1);
+            return 0;
+        }
+        if (fit->first < top &&
+            (unsigned)(fit->last - fit->first) > BACKEND_TILE_WINDOW_LEVELS)
+            fit->first = (uint8_t)top;
+    }
+    /* Without mipmaps the TMU reads its level 0 (no LOD register), which
+     * must be the level the draw samples. */
+    fit->base = (uint8_t)(!draw->mip || fit->first < top ? fit->first : top);
     if (fit->base != top && (unsigned)(fit->last - fit->base) > BACKEND_TILE_WINDOW_LEVELS) {
         *split_y = backend_tile_split_y(planes, 2U, x0, y0, x1, y1);
         return 0;
