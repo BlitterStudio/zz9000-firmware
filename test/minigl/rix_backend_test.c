@@ -2342,6 +2342,36 @@ static void test_tiled_random_triangles(void)
 #undef TILE_RANDOM
 }
 
+/* A pool with room for one tile: the draw needs a second one while the
+ * first is pinned, so it submits what it has, waits for it to be drawn and
+ * goes on with the second, instead of failing part way through. */
+static void test_tiled_draw_waits_for_a_full_pool(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    struct tile_case test = { 10U, 8U, GL_NEAREST, GL_NEAREST, 0x2900U, 0x2900U, 0.0f };
+    MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    MiniGLRixVertex b = tile_vertex(512.0f, 0.0f, 0.5f, 0.0f, 1.0f);
+    MiniGLRixVertex c = tile_vertex(512.0f, 64.0f, 0.5f, 0.25f, 1.0f);
+
+    init_backend(&backend, &model, 64U);
+    io = platform(&model);
+    io.texture_bytes = 65U * MINIGL_RIX_TEXTURE_PAGE_BYTES;
+    io.level_source = tile_level_source;
+    minigl_rix_backend_init(&backend, &io);
+    assert(minigl_rix_backend_available(&backend));
+    tile_upload(&backend, &test);
+    tile_state(&backend, &test);
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.draw_submitted);
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    assert(model.triangles_parsed >= 3U);
+}
+
 /* Tiles are built from the image when a draw needs them and dropped when the
  * texture changes; one a recorded draw samples stays until it retires.  A
  * tiled texture on unit 1, or mirrored on its wide axis, goes to the CPU. */
@@ -6336,6 +6366,7 @@ int main(void)
     test_large_texture_perspective_mipmaps();
     test_tiled_random_triangles();
     test_tiles_follow_texture_changes();
+    test_tiled_draw_waits_for_a_full_pool();
     test_banded_target_replays_each_band();
     test_banded_target_splits_buffers_within_budget();
     test_probe_version_compatibility();

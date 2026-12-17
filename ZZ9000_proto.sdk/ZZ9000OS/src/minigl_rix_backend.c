@@ -5742,6 +5742,27 @@ static int backend_reopen_op(MiniGLRixBackend *backend, const MiniGLRixRecordedO
     return 1;
 }
 
+static int backend_wait_async(MiniGLRixBackend *backend, uintptr_t address);
+
+/* Waits until everything submitted has been drawn, in the middle of a draw:
+ * minigl_rix_backend_drain without ending the frame, which it refuses while a
+ * draw is collected. */
+static int backend_wait_submitted(MiniGLRixBackend *backend)
+{
+    uint8_t saved_reason = backend->wait_reason;
+    uint8_t index;
+    int ok = 1;
+
+    backend->wait_reason = (uint8_t)MGLP_FEED_WAIT_TEXTURE;
+    if (backend->platform.async_feed)
+        ok = backend_wait_async(backend, (uintptr_t)0U);
+    else
+        for (index = 0U; ok && index < backend_buffer_count(backend); ++index)
+            ok = backend_wait_buffer(backend, index);
+    backend->wait_reason = saved_reason;
+    return ok;
+}
+
 /* Points the draw at the tile of `fit` for the triangles that follow: the
  * open op when it has none yet or already samples that tile so, otherwise a
  * new op.  A tile that cannot be allocated while everything recorded pins the
@@ -5777,13 +5798,15 @@ static int backend_tile_target(MiniGLRixBackend *backend, const BackendTileFit *
     if (tile == NULL) {
         tile = backend_tile_alloc(backend, fit, cover);
         if (tile == NULL) {
+            /* The op that continues the draw samples the new tile, so it
+             * does not pin the one the submitted part sampled. */
             copy = backend->ops[backend->op_count - 1U];
+            copy.texture_slot = UINT16_MAX;
             if (!backend_flush(backend, 1))
                 return 0;
             backend->draw_submitted = 1U;
             minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
-            if (!backend_drain_for(backend, MGLP_FEED_WAIT_TEXTURE) ||
-                !backend_reopen_op(backend, &copy))
+            if (!backend_wait_submitted(backend) || !backend_reopen_op(backend, &copy))
                 return 0;
             tile = backend_tile_alloc(backend, fit, cover);
             if (tile == NULL)
