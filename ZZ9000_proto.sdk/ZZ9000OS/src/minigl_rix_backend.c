@@ -4891,13 +4891,20 @@ static unsigned backend_clip_side(const BackendClipVertex *in, unsigned count,
     return n;
 }
 
+/* rix_setup.c's rix_fixed_coordinate: RasterIX's 1/32-pixel vertex grid. */
+static int32_t backend_fixed_coordinate(float value)
+{
+    return (int32_t)(value * 32.0f + 0.5f);
+}
+
 /* The range of s / q and t / q the triangle `v` takes at the samples of the
  * pixel rectangle [x0, x1) x [y0, y1) (descriptor space, samples at the
- * integer positions): the triangle clipped to the samples' box in screen
- * space, and the projective coordinates at the corners of what remains,
- * where a ratio of two planes takes its extremes.  range[] is min s, max s,
- * min t, max t.  Returns 0 when nothing is left, -1 when a coordinate is not
- * finite there. */
+ * integer positions): the triangle as setup sees it, its vertices on the
+ * 1/32-pixel grid that both its edges and its planes come from, clipped to
+ * the samples' box, and the projective coordinates at the corners of what
+ * remains, where a ratio of two planes takes its extremes.  range[] is min s,
+ * max s, min t, max t.  Returns 0 when nothing is left, -1 when a coordinate
+ * is not finite there. */
 static int backend_region_range(const RixVertex *v, int x0, int y0, int x1, int y1,
                                 float range[4])
 {
@@ -4905,8 +4912,8 @@ static int backend_region_range(const RixVertex *v, int x0, int y0, int x1, int 
     unsigned count = 3U, i, k;
 
     for (i = 0U; i < 3U; ++i) {
-        poly[0][i].x = v[i].x;
-        poly[0][i].y = v[i].y;
+        poly[0][i].x = (float)backend_fixed_coordinate(v[i].x) * (1.0f / 32.0f);
+        poly[0][i].y = (float)backend_fixed_coordinate(v[i].y) * (1.0f / 32.0f);
         for (k = 0U; k < 3U; ++k)
             poly[0][i].b[k] = i == k ? 1.0f : 0.0f;
     }
@@ -4994,14 +5001,9 @@ static int backend_collect_regions(const RixVertex *v, const RixVertex *v1, int 
     }
 }
 
-/* rix_setup.c's rix_fixed_coordinate: RasterIX's 1/32-pixel vertex grid. */
-static int32_t backend_fixed_coordinate(float value)
-{
-    return (int32_t)(value * 32.0f + 0.5f);
-}
-
-/* Draws a/b/c, whose descriptor-space vertices are `v` (and `v1` for the
- * texture of a second pass), as one descriptor per rectangle of
+/* Draws a/b/c, whose descriptor-space vertices are `v` and `v1` (the
+ * repeating pass of the first and of the second texture; either may be NULL
+ * when that pass fits as it is), as one descriptor per rectangle of
  * backend_collect_regions over the pixels setup would visit: its bounding
  * box, cut to the op's scissor and the target.  Returns -1, with nothing
  * recorded, when the rectangles do not fit; otherwise what recording them
@@ -5012,12 +5014,14 @@ static int backend_split_regions(MiniGLRixBackend *backend, const MiniGLRixRecor
                                  const RixVertex *v1)
 {
     BackendRegion regions[BACKEND_REGIONS_MAX];
+    const RixVertex *position = v != NULL ? v : v1;
     int32_t min_x = INT32_MAX, min_y = INT32_MAX, max_x = INT32_MIN, max_y = INT32_MIN;
     int x0, y0, x1, y1;
     unsigned count = 0U, i;
 
     for (i = 0U; i < 3U; ++i) {
-        int32_t fx = backend_fixed_coordinate(v[i].x), fy = backend_fixed_coordinate(v[i].y);
+        int32_t fx = backend_fixed_coordinate(position[i].x);
+        int32_t fy = backend_fixed_coordinate(position[i].y);
 
         min_x = fx < min_x ? fx : min_x;
         min_y = fy < min_y ? fy : min_y;
