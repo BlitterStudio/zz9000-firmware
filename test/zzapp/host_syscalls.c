@@ -16,9 +16,15 @@
  * checks those arguments for NULL; a prototype renamed along with the
  * definition would carry that attribute onto it and -Werror=nonnull-compare
  * would reject the glue.
+ *
+ * The glue's directory streams are its own struct aar_dir, which libaar's
+ * <sys/dirent.h> names DIR for newlib. glibc's DIR is an opaque struct, so the
+ * glue sees DIR as struct aar_dir here; its struct dirent has the d_ino,
+ * d_type and 256-byte d_name the glue fills.
  */
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -57,5 +63,18 @@
 #define setenv aar_host_setenv
 #define unsetenv aar_host_unsetenv
 #define putenv aar_host_putenv
+#define chdir aar_host_chdir
+#define getcwd aar_host_getcwd
+#define lstat aar_host_lstat
+#define utimensat aar_host_utimensat
+#define futimes aar_host_futimes
+#define futimens aar_host_futimens
+#define opendir aar_host_opendir
+#define readdir aar_host_readdir
+#define rewinddir aar_host_rewinddir
+#define closedir aar_host_closedir
+#define clock_gettime aar_host_clock_gettime
+#define clock_getres aar_host_clock_getres
+#define DIR struct aar_dir
 
 #include "syscalls.c"
