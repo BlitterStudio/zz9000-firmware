@@ -1330,17 +1330,18 @@ static void test_files(void)
 	CHECK(zzapp_svc_file_read(fd, buf, 300U, &n) == AAR_OK && n == 50U);
 	CHECK(zzapp_svc_file_read(fd, buf, 300U, &n) == AAR_OK && n == 0U);
 
-	/* A big read goes in 256 KiB chunks through a grown data block. */
+	/* A big read starts with a 256 KiB chunk; the client answered it at
+	 * once, so the next chunk is twice as large and takes the rest. The
+	 * block grown past 256 KiB goes back when the call ends. */
 	before = cl.nreq[AAR_OP_FILE_READ];
 	cl.file_size = 600000U;
 	cl.file_pos = 0U;
 	big = malloc(600000U);
 	CHECK(zzapp_svc_file_read(fd, big, 600000U, &n) == AAR_OK && n == 600000U);
-	CHECK(cl.nreq[AAR_OP_FILE_READ] - before == 3U);
+	CHECK(cl.nreq[AAR_OP_FILE_READ] - before == 2U);
 	for (i = 0U; i < 600000U; i += 4099U)
 		CHECK(big[i] == (uint8_t)(i * 7U + 3U));
-	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &data) == 1);
-	CHECK(data.bytes == ZZAPP_XPORT_DATA_MAX);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &data) == 0);
 	free(big);
 
 	/* An id remembers how it was opened (spec 7.1): a write through an id

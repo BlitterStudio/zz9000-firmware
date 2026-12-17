@@ -247,6 +247,7 @@ struct zzapp_deferred {
 	uint8_t reply[16];
 	volatile uint32_t start_pending;
 	uint32_t start_argc;
+	uint32_t chunk_done;          /* LOAD_CHUNK: bytes placed by earlier passes */
 };
 
 /* Core 1 only. The service pass can retire a posted request, but only the
@@ -255,6 +256,7 @@ struct zzapp_file_io {
 	void *buf;
 	uint32_t ticket, serial;
 	uint32_t len, count, chunk;
+	uint32_t posted_us;           /* when the chunk's request went out */
 	int fd;
 	int32_t result;
 	uint16_t op;
@@ -273,6 +275,9 @@ struct zzapp_service_runtime {
 	 * opened without WRITE, is AAR_E_BADF (spec 7.1). A socket's id has
 	 * ZZAPP_ID_SOCKET and neither. */
 	uint8_t file_access[ZZAPP_ID_COUNT];
+	/* The chunk of an id's next file request: ZZAPP_XPORT_DATA_MAX shifted
+	 * left by this (file_chunk_note). */
+	uint8_t file_chunk_shift[ZZAPP_ID_COUNT];
 	struct zzapp_file_io file_io;
 	uint8_t list_open[ZZAPP_FD_COUNT];
 	volatile int display_bound;
@@ -2076,6 +2081,60 @@ static int file_request(uint32_t op, const uint32_t *args, uint32_t nargs,
 				buf, buf_len, c);
 }
 
+/*
+ * Reads and writes of an id start with ZZAPP_XPORT_DATA_MAX per request, as
+ * every chunk did before larger ones existed. A full request of the current
+ * size that ran fast enough to move twice as much within
+ * ZZAPP_FILE_CHUNK_TARGET_US doubles the next, up to
+ * ZZAPP_XPORT_FILE_DATA_MAX; one that ran slower halves it again. Large
+ * requests save request round trips, while a slow volume (a
+ * floppy moves about 11 KB/s) keeps requests that finish well inside the
+ * 30 s a request may wait. Small or short requests say nothing about the
+ * medium and are not counted.
+ */
+#define ZZAPP_FILE_CHUNK_TARGET_US 2000000ull
+#define ZZAPP_FILE_CHUNK_SHIFT_MAX 4U
+_Static_assert((ZZAPP_XPORT_DATA_MAX << ZZAPP_FILE_CHUNK_SHIFT_MAX) ==
+	       ZZAPP_XPORT_FILE_DATA_MAX, "file chunk steps");
+
+/* The data block a file call reserves: what is left of the call, up to
+ * ZZAPP_XPORT_FILE_DATA_MAX, at once rather than per chunk, so a call that
+ * doubles its chunks does not replace the block (a new allocation and a new
+ * client mapping) at each step. */
+static uint32_t file_block_want(uint32_t left)
+{
+	return left < ZZAPP_XPORT_FILE_DATA_MAX ? left : ZZAPP_XPORT_FILE_DATA_MAX;
+}
+
+static uint32_t file_chunk_of(const struct zzapp_service_runtime *state, int fd)
+{
+	int ix = id_index(fd, ZZAPP_ID_COUNT);
+
+	return ix < 0 ? ZZAPP_XPORT_DATA_MAX :
+	       ZZAPP_XPORT_DATA_MAX << state->file_chunk_shift[ix];
+}
+
+static void file_chunk_note(struct zzapp_service_runtime *state, int fd,
+			    uint32_t asked, uint32_t got, uint32_t elapsed_us)
+{
+	int ix = id_index(fd, ZZAPP_ID_COUNT);
+	uint8_t *shift;
+	uint32_t current;
+
+	if (ix < 0)
+		return;
+	shift = &state->file_chunk_shift[ix];
+	current = ZZAPP_XPORT_DATA_MAX << *shift;
+	if (asked != current || got != asked)
+		return;
+	if ((uint64_t)elapsed_us * 2U <= ZZAPP_FILE_CHUNK_TARGET_US) {
+		if (*shift < ZZAPP_FILE_CHUNK_SHIFT_MAX)
+			(*shift)++;
+	} else if ((uint64_t)elapsed_us > ZZAPP_FILE_CHUNK_TARGET_US && *shift) {
+		(*shift)--;
+	}
+}
+
 /* An ended ticket no longer owns app memory, but the DOS packet may still
  * own the native fd and transport block. */
 static int file_async_abandoned(zzapp_rec_t *rec)
@@ -2120,15 +2179,18 @@ static int file_async_post(zzapp_rec_t *rec, struct zzapp_file_io *io)
 
 	if (rc <= 0)
 		return rc < 0 ? rc : AAR_E_BUSY;
-	if (chunk > ZZAPP_XPORT_DATA_MAX)
-		chunk = ZZAPP_XPORT_DATA_MAX;
+	if (chunk > file_chunk_of(runtime_of(rec), io->fd))
+		chunk = file_chunk_of(runtime_of(rec), io->fd);
+	rc = zzapp_xport_data_reserve_upto(rec, file_block_want(io->len - io->count),
+					    &data);
+	if (rc != AAR_OK)
+		return rc;
+	if (chunk > data.bytes)
+		chunk = data.bytes;
 	if (io->op == AAR_OP_FILE_WRITE && io->count != 0U &&
 	    file_async_check_buffer(rec, (const uint8_t *)io->buf + io->count,
 				    chunk, 0) != AAR_OK)
 		return AAR_E_FAULT;
-	rc = zzapp_xport_data_reserve(rec, chunk, &data);
-	if (rc != AAR_OK)
-		return rc;
 	if (io->op == AAR_OP_FILE_WRITE)
 		memcpy(data.ptr, (const uint8_t *)io->buf + io->count, chunk);
 	req.op = io->op;
@@ -2142,6 +2204,7 @@ static int file_async_post(zzapp_rec_t *rec, struct zzapp_file_io *io)
 				      now_us() + ZZAPP_FILE_TIMEOUT_US, NULL);
 	if (rc == AAR_OK) {
 		io->chunk = chunk;
+		io->posted_us = (uint32_t)now_us();
 		slot_state_lock_acquire();
 		set_add(&set_svc, service_pid());
 		slot_state_lock_release();
@@ -2178,8 +2241,10 @@ static int file_async_begin(int fd, void *buf, uint32_t len, uint32_t *ticket,
 	next.finished = len == 0U;
 	if (len != 0U) {
 		rc = file_async_post(rec, &next);
-		if (rc != AAR_OK)
+		if (rc != AAR_OK) {
+			zzapp_xport_data_trim(rec);
 			return rc;
+		}
 	}
 	state->file_io = next;
 	*ticket = next.ticket;
@@ -2258,6 +2323,9 @@ int zzapp_svc_file_collect(uint32_t ticket, int32_t *status, uint32_t *out_n)
 			} else {
 				if (n && io->op == AAR_OP_FILE_READ)
 					memcpy((uint8_t *)io->buf + io->count, data.ptr, n);
+				if (c.result == AAR_OK)
+					file_chunk_note(runtime_of(rec), io->fd, io->chunk, n,
+							(uint32_t)now_us() - io->posted_us);
 				io->count += n;
 				io->result = c.result;
 				io->finished = c.result < 0 || n < io->chunk || io->count == io->len;
@@ -2279,6 +2347,7 @@ int zzapp_svc_file_collect(uint32_t ticket, int32_t *status, uint32_t *out_n)
 	*out_n = io->count;
 	io->buf = NULL;
 	io->ticket = 0U;
+	zzapp_xport_data_trim(rec);
 	return AAR_OK;
 }
 
@@ -2494,6 +2563,7 @@ int zzapp_svc_file_open(const char *path, uint32_t flags)
 		return AAR_E_NOMEM;
 	state->file_access[id_index(fd, ZZAPP_ID_COUNT)] =
 		(uint8_t)(flags & (AAR_FILE_READ | AAR_FILE_WRITE));
+	state->file_chunk_shift[fd - ZZAPP_FD_BASE] = 0U;
 	args[AAR_A_FILE_OPEN_FD] = (uint32_t)fd;
 	args[AAR_A_FILE_OPEN_FLAGS] = flags;
 	rc = file_request(AAR_OP_FILE_OPEN, args, 2U, &buf, len, NULL);
@@ -2520,14 +2590,97 @@ int zzapp_svc_file_close(int fd)
 }
 
 /* Reads and writes go through the data block, one request per chunk of up to
- * ZZAPP_XPORT_DATA_MAX bytes. The bytes the client wrote were stored through
- * the card's coherent port: no cache maintenance on this side. */
+ * ZZAPP_XPORT_FILE_DATA_MAX bytes. The bytes the client wrote were stored
+ * through the card's coherent port: no cache maintenance on this side. */
+static int file_read_chunks(zzapp_rec_t *rec, int fd, uint8_t *dst,
+			    uint32_t len, uint32_t *out_n)
+{
+	struct zzapp_service_runtime *state = runtime_of(rec);
+	uint32_t got = 0U;
+
+	while (got < len) {
+		zzapp_xport_buf_t data;
+		aar_completion c;
+		uint32_t args[2];
+		uint32_t chunk = len - got;
+		uint32_t n;
+		uint64_t started;
+		int rc;
+
+		if (chunk > file_chunk_of(state, fd))
+			chunk = file_chunk_of(state, fd);
+		rc = zzapp_xport_data_reserve_upto(rec, file_block_want(len - got), &data);
+		if (rc != AAR_OK)
+			return rc;
+		if (chunk > data.bytes)
+			chunk = data.bytes;
+		args[AAR_A_FILE_FD] = (uint32_t)fd;
+		args[AAR_A_FILE_LEN] = chunk;
+		started = now_us();
+		rc = file_request(AAR_OP_FILE_READ, args, 2U, &data, chunk, &c);
+		if (rc != AAR_OK)
+			return rc;
+		n = c.out[AAR_R_FILE_COUNT];
+		if (n > chunk)
+			n = chunk;
+		file_chunk_note(state, fd, chunk, n, (uint32_t)(now_us() - started));
+		if (n != 0U)
+			memcpy(dst + got, data.ptr, n);
+		got += n;
+		*out_n = got;
+		if (n < chunk)
+			break;
+	}
+	return AAR_OK;
+}
+
+static int file_write_chunks(zzapp_rec_t *rec, int fd, const uint8_t *src,
+			     uint32_t len, uint32_t *out_n)
+{
+	struct zzapp_service_runtime *state = runtime_of(rec);
+	uint32_t got = 0U;
+
+	while (got < len) {
+		zzapp_xport_buf_t data;
+		aar_completion c;
+		uint32_t args[2];
+		uint32_t chunk = len - got;
+		uint32_t n;
+		uint64_t started;
+		int rc;
+
+		if (chunk > file_chunk_of(state, fd))
+			chunk = file_chunk_of(state, fd);
+		rc = zzapp_xport_data_reserve_upto(rec, file_block_want(len - got), &data);
+		if (rc != AAR_OK)
+			return rc;
+		if (chunk > data.bytes)
+			chunk = data.bytes;
+		memcpy(data.ptr, src + got, chunk);
+		args[AAR_A_FILE_FD] = (uint32_t)fd;
+		args[AAR_A_FILE_LEN] = chunk;
+		started = now_us();
+		rc = file_request(AAR_OP_FILE_WRITE, args, 2U, &data, chunk, &c);
+		if (rc != AAR_OK)
+			return rc;
+		n = c.out[AAR_R_FILE_COUNT];
+		if (n > chunk)
+			n = chunk;
+		file_chunk_note(state, fd, chunk, n, (uint32_t)(now_us() - started));
+		got += n;
+		*out_n = got;
+		if (n < chunk)
+			break;
+	}
+	return AAR_OK;
+}
+
 int zzapp_svc_file_read(int fd, void *buf, uint32_t len, uint32_t *out_n)
 {
 	struct zzapp_service_runtime *state = current_runtime();
 	zzapp_rec_t *rec = service_rec();
 	uint8_t *dst = (uint8_t *)buf;
-	uint32_t got = 0U;
+	int rc;
 
 	if (!out_n)
 		return AAR_E_INVAL;
@@ -2539,35 +2692,9 @@ int zzapp_svc_file_read(int fd, void *buf, uint32_t len, uint32_t *out_n)
 		return AAR_E_BADF;
 	if (file_async_fd_busy(rec, fd))
 		return AAR_E_BUSY;
-	while (got < len) {
-		zzapp_xport_buf_t data;
-		aar_completion c;
-		uint32_t args[2];
-		uint32_t chunk = len - got;
-		uint32_t n;
-		int rc;
-
-		if (chunk > ZZAPP_XPORT_DATA_MAX)
-			chunk = ZZAPP_XPORT_DATA_MAX;
-		rc = zzapp_xport_data_reserve(rec, chunk, &data);
-		if (rc != AAR_OK)
-			return rc;
-		args[AAR_A_FILE_FD] = (uint32_t)fd;
-		args[AAR_A_FILE_LEN] = chunk;
-		rc = file_request(AAR_OP_FILE_READ, args, 2U, &data, chunk, &c);
-		if (rc != AAR_OK)
-			return rc;
-		n = c.out[AAR_R_FILE_COUNT];
-		if (n > chunk)
-			n = chunk;
-		if (n != 0U)
-			memcpy(dst + got, data.ptr, n);
-		got += n;
-		*out_n = got;
-		if (n < chunk)
-			break;
-	}
-	return AAR_OK;
+	rc = file_read_chunks(rec, fd, dst, len, out_n);
+	zzapp_xport_data_trim(rec);
+	return rc;
 }
 
 int zzapp_svc_file_write(int fd, const void *buf, uint32_t len, uint32_t *out_n)
@@ -2575,7 +2702,7 @@ int zzapp_svc_file_write(int fd, const void *buf, uint32_t len, uint32_t *out_n)
 	struct zzapp_service_runtime *state = current_runtime();
 	zzapp_rec_t *rec = service_rec();
 	const uint8_t *src = (const uint8_t *)buf;
-	uint32_t got = 0U;
+	int rc;
 
 	if (!out_n)
 		return AAR_E_INVAL;
@@ -2587,34 +2714,9 @@ int zzapp_svc_file_write(int fd, const void *buf, uint32_t len, uint32_t *out_n)
 		return AAR_E_BADF;
 	if (file_async_fd_busy(rec, fd))
 		return AAR_E_BUSY;
-	while (got < len) {
-		zzapp_xport_buf_t data;
-		aar_completion c;
-		uint32_t args[2];
-		uint32_t chunk = len - got;
-		uint32_t n;
-		int rc;
-
-		if (chunk > ZZAPP_XPORT_DATA_MAX)
-			chunk = ZZAPP_XPORT_DATA_MAX;
-		rc = zzapp_xport_data_reserve(rec, chunk, &data);
-		if (rc != AAR_OK)
-			return rc;
-		memcpy(data.ptr, src + got, chunk);
-		args[AAR_A_FILE_FD] = (uint32_t)fd;
-		args[AAR_A_FILE_LEN] = chunk;
-		rc = file_request(AAR_OP_FILE_WRITE, args, 2U, &data, chunk, &c);
-		if (rc != AAR_OK)
-			return rc;
-		n = c.out[AAR_R_FILE_COUNT];
-		if (n > chunk)
-			n = chunk;
-		got += n;
-		*out_n = got;
-		if (n < chunk)
-			break;
-	}
-	return AAR_OK;
+	rc = file_write_chunks(rec, fd, src, len, out_n);
+	zzapp_xport_data_trim(rec);
+	return rc;
 }
 
 int zzapp_svc_file_seek(int fd, int64_t off, int whence, int64_t *out_pos)
@@ -8138,21 +8240,24 @@ static void capture_start_name(zzapp_rec_t *rec, uint32_t argc)
 	uint8_t *name = runtime_of(rec)->name;
 	zzapp_xport_buf_t load;
 	const uint8_t *start;
+	uint32_t argv_at;
 	uint32_t off;
 	uint32_t end;
 	uint32_t i;
 	uint32_t length;
 
 	memset(name, 0, ZZAPP_LIST_NAME_BYTES);
-	if (argc == 0U || !zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load))
+	if (argc == 0U || !zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load) ||
+	    load.bytes < ZZAPP_LOAD_BUFFER_BYTES)
 		return;
-	off = zzapp_get_be32((const uint8_t *)load.ptr + ZZAPP_LOAD_ARGV_OFF +
+	argv_at = ZZAPP_LOAD_ARGV_OFF_OF(load.bytes);
+	off = zzapp_get_be32((const uint8_t *)load.ptr + argv_at +
 			     ZZAPP_ARGV_OFFS_OFF);
-	if (off < ZZAPP_LOAD_ARGV_OFF + ZZAPP_ARGV_STR_OFF ||
-	    off >= ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES)
+	if (off < argv_at + ZZAPP_ARGV_STR_OFF ||
+	    off >= argv_at + ZZAPP_LOAD_ARGV_BYTES)
 		return;
 	start = (const uint8_t *)load.ptr + off;
-	length = ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES - off;
+	length = argv_at + ZZAPP_LOAD_ARGV_BYTES - off;
 	if (length > ZZAPP_ARGV_STR_MAX)
 		length = ZZAPP_ARGV_STR_MAX;
 	end = 0U;
@@ -8381,9 +8486,17 @@ static void run_deferred(zzapp_rec_t *rec)
 		/* The load buffer (staging, then argv) lives until START has
 		 * read argv, or the claim ends. A refusal here or from the
 		 * loader leaves the claim CLAIMED and holding nothing for the
-		 * load: the client may try again or release it. */
-		rc = zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_LOAD,
-					     ZZAPP_LOAD_BUFFER_BYTES, &load);
+		 * load: the client may try again or release it. A client that
+		 * reads the large buffer gets the small one when the heap or
+		 * its shared limit has no room for the large one. */
+		rc = AAR_E_NOMEM;
+		if (rec->claim.client_caps & ZZAPP_CLIENT_LOAD_LARGE)
+			rc = zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_LOAD,
+						     ZZAPP_LOAD_LARGE_BUFFER_BYTES,
+						     &load);
+		if (rc == AAR_E_NOMEM)
+			rc = zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_LOAD,
+						     ZZAPP_LOAD_BUFFER_BYTES, &load);
 		if (rc != AAR_OK) {
 			if (rc == AAR_E_NOMEM)
 				rec->claim.refusal_reason = AAR_REASON_MEMORY;
@@ -8404,9 +8517,9 @@ static void run_deferred(zzapp_rec_t *rec)
 		zzapp_put_be32(defer->reply + ZZAPP_LOAD_REPLY_TOKEN, load.token);
 		zzapp_put_be32(defer->reply + ZZAPP_LOAD_REPLY_SIZE, load.bytes);
 		zzapp_put_be32(defer->reply + ZZAPP_LOAD_REPLY_CHUNK_MAX,
-			       ZZAPP_CHUNK_MAX);
+			       ZZAPP_LOAD_ARGV_OFF_OF(load.bytes));
 		zzapp_put_be32(defer->reply + ZZAPP_LOAD_REPLY_ARGV_OFF,
-			       ZZAPP_LOAD_ARGV_OFF);
+			       ZZAPP_LOAD_ARGV_OFF_OF(load.bytes));
 		defer->reply_len = ZZAPP_LOAD_BEGIN_REPLY_BYTES;
 		break;
 	}
@@ -8414,6 +8527,7 @@ static void run_deferred(zzapp_rec_t *rec)
 		zzapp_xport_buf_t load;
 		uint32_t off;
 		uint32_t n;
+		uint32_t slice;
 
 		if (len < ZZAPP_CHUNK_REQ_BYTES) {
 			reject_reason = "chunk payload is shorter than 8 bytes";
@@ -8422,25 +8536,38 @@ static void run_deferred(zzapp_rec_t *rec)
 		}
 		off = zzapp_get_be32(req + ZZAPP_CHUNK_FILE_OFF);
 		n = zzapp_get_be32(req + ZZAPP_CHUNK_LENGTH);
-		if (n < ZZAPP_CHUNK_MIN || n > ZZAPP_CHUNK_MAX) {
-			reject_reason = "chunk length is outside staging bounds";
-			rc = AAR_E_INVAL;
-			break;
-		}
 		if (rec->claim.state != ZZAPP_ST_LOADING ||
 		    !zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load)) {
 			reject_reason = "chunk received outside loading state";
 			rc = AAR_E_INVAL;
 			break;
 		}
-		rc = zzapp_loader_chunk(off, load.ptr, n);
+		if (n < ZZAPP_CHUNK_MIN || n > ZZAPP_LOAD_ARGV_OFF_OF(load.bytes) ||
+		    n > UINT32_MAX - off) {
+			reject_reason = "chunk length is outside staging bounds";
+			rc = AAR_E_INVAL;
+			break;
+		}
+		/* One pass places at most ZZAPP_CHUNK_MAX bytes, so a pass of
+		 * the system thread stays short whatever the chunk size. */
+		slice = n - defer->chunk_done;
+		if (slice > ZZAPP_CHUNK_MAX)
+			slice = ZZAPP_CHUNK_MAX;
+		rc = zzapp_loader_chunk(off + defer->chunk_done,
+					(const uint8_t *)load.ptr + defer->chunk_done,
+					slice);
 		if (rc == ZZAPP_LOADER_IN_PROGRESS) {
 			/* The loader took a step of its own (the image frames,
-			 * the head bytes); the chunk runs again next pass. */
+			 * the head bytes); the slice runs again next pass. */
 			note_load_step(rec);
 			return;
 		}
 		if (rc == AAR_OK) {
+			defer->chunk_done += slice;
+			if (defer->chunk_done < n) {
+				note_load_step(rec);
+				return;
+			}
 			slot_state_lock_acquire();
 			if (!defer_cancelled(defer) &&
 			    rec->claim.state == ZZAPP_ST_LOADING)
@@ -8662,6 +8789,7 @@ static int queue_deferred(zzapp_rec_t *rec, uint16_t opcode,
 	defer->request_id = request_id;
 	defer->cookie = user_cookie;
 	defer->reply_len = 0U;
+	defer->chunk_done = 0U;
 	/* The limits and the capabilities belong to the request that was
 	 * admitted: a LOAD_BEGIN refused above, or one the claim is no longer in
 	 * a state to start, leaves the first load's alone. */

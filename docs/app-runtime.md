@@ -251,8 +251,8 @@ The weight comes from the client: `AAR_CB_WEIGHT`, read at `LOAD_BEGIN`.
 
 A system-service pass runs to completion, and no app runs on core 1 meanwhile.
 A CPU-bound app therefore gets about one service turn per 5 ms timer quantum;
-there is no universal 1 ms guarantee. The app loader copies at most one
-64 KiB chunk per `LOAD_CHUNK` pass, and per `LOAD_END` pass zeroes at most
+there is no universal 1 ms guarantee. The app loader copies at most
+64 KiB of a chunk per `LOAD_CHUNK` pass, and per `LOAD_END` pass zeroes at most
 32 KiB, maps at most 96 KiB, extracts at most 512 relocation entries, or
 applies at most 256. Frame allocation takes a pass of its own, once for the
 image frames in `LOAD_CHUNK` and once for the heap and stack in `LOAD_END`.
@@ -1029,8 +1029,12 @@ combination with `AAR_E_INVAL` before it reaches the client: an unknown bit,
 neither `READ` nor `WRITE`, `CREATE` or `TRUNCATE` without `WRITE`, or `EXCL`
 without `CREATE`. Create-or-replace is `CREATE | TRUNCATE`. Paths and names
 travel as NUL-terminated bytes in the 1 KiB scratch area of the service block.
-Reads and writes move through the data block, one request per chunk of at
-most 256 KiB. The firmware keeps the `READ` and `WRITE` bits of each open
+Reads and writes move through the data block, one request per chunk. An id
+starts at 256 KiB per chunk; a full chunk that the client answered within 1 s
+doubles the next, up to 4 MiB, and one that took over 2 s halves it, so a slow
+volume stays well inside the 30 s a request waits. When the heap or the shared
+limit has no room for a large block, a smaller one down to 256 KiB is used, and
+a block above 256 KiB is returned when the call that grew it ends. The firmware keeps the `READ` and `WRITE` bits of each open
 (`file_access` in the services state, one byte per id). `aar_file_write`
 through an id opened without `WRITE` and `aar_file_read` through an id opened
 without `READ` return `AAR_E_BADF` before any request is posted, and the
@@ -1196,7 +1200,7 @@ changes nothing.
 | `QUERY` | `0x0c00` | No handle. 48-byte reply, below. |
 | `CLAIM` | `0x0c01` | No handle. Admits an app and returns the handle and the control block. |
 | `LOAD_BEGIN` | `0x0c02` | Reads the limits from the control block; request word 0 is the client capability word. Deferred. |
-| `LOAD_CHUNK` | `0x0c03` | File offset at 0, length at 4; the bytes are at the start of the load buffer. The chunks come in file order. Deferred; incremental steps advance the load progress. |
+| `LOAD_CHUNK` | `0x0c03` | File offset at 0, length at 4 (at most the staging size); the bytes are at the start of the load buffer. The chunks come in file order. Deferred; incremental steps advance the load progress. |
 | `LOAD_END` | `0x0c04` | Deferred; incremental steps advance the load progress (`AAR_CB_PROGRESS_HI`/`_LO`). |
 | `START` | `0x0c05` | `argc` at 0; the argv table and strings are in the load buffer. Deferred. |
 | `STOP` | `0x0c06` | An unconditional stop of the named claim. |
@@ -1285,9 +1289,9 @@ blocks of a claim are:
 | --- | --- | --- | --- |
 | pair | 16 KiB | `CLAIM` | `RELEASE` |
 | service | 48 KiB: 1 KiB scratch, 2 KiB palette (shadow and stage), 4 KiB console input, 8 KiB log, 32 KiB console output ring | first scratch, palette, console or log use | `RELEASE` |
-| data | 8 KiB steps up to 256 KiB | first file read or write | `RELEASE` (a growth replaces it, but not while a request still names it, below) |
+| data | 8 KiB steps up to 256 KiB; file reads and writes up to 4 MiB, returned at the end of the call | first file read or write | `RELEASE` (a growth replaces it, but not while a request still names it, below) |
 | audio ring | 40 KiB at 22,050 Hz (8,192 frames); 72 KiB at 44,100 or 48,000 Hz (16,384 frames). Each is `0x80 + frames * 4` bytes rounded to 8 KiB. | `aar_audio_open` | the audio close, once it is answered, and exit on the card route. On the AHI route the client maps the ring, so a close that was not posted, not answered or answered with an error, an exit without a close and a quarantined claim keep it until `RELEASE` |
-| load buffer | 72 KiB: 64 KiB for one `LOAD_CHUNK`, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, when the loader refuses `LOAD_BEGIN` (the claim stays), or at the end of the claim |
+| load buffer | 72 KiB: 64 KiB of staging, 4 KiB argv area, rounded; 4 MiB + 8 KiB for a client that sets `ZZAPP_CLIENT_LOAD_LARGE` (cap `ZZAPP_CAP_LOAD_LARGE`), falling back to 72 KiB without memory | `LOAD_BEGIN` | once `START` has copied argv, when the loader refuses `LOAD_BEGIN` (the claim stays), or at the end of the claim |
 
 A spin app with no services costs 16 KiB. A console app costs 64 KiB. A game
 that reads files costs up to 320 KiB before audio, or up to 360 KiB with a
@@ -1348,7 +1352,8 @@ buffer is input only. A successful completion has result `AAR_OK` and
 positive result or a success outside that range returns `AAR_E_IO`.
 
 Asynchronous file I/O has a separate request slot and uses the same data
-block. The ARM runtime posts one chunk of up to 256 KiB without parking.
+block. The ARM runtime posts one chunk, sized as for synchronous reads, without
+parking.
 `aar_file_collect` copies a completed read chunk in the calling app's
 address space and posts the next chunk if needed. The Amiga client handles
 flagged requests with a DOS reply port so the serving loop can process

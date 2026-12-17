@@ -2413,9 +2413,9 @@ static uint32_t lease_period_us(const zzapp_rec_t *rec)
            ZZAPP_LAUNCHER_LEASE_US : ZZAPP_LEASE_US;
 }
 
-/* Copies argc strings from the argv area of the load buffer (offsets from the
- * start of the buffer, ZZAPP_LOAD_ARGV_OFF) into the app's heap and builds its
- * argv table there. */
+/* Copies argc strings from the argv area of the load buffer (at
+ * ZZAPP_LOAD_ARGV_OFF_OF its size; offsets from the start of the buffer)
+ * into the app's heap and builds its argv table there. */
 static int copy_argv(uint32_t argc, char ***argv_out)
 {
     zzapp_rec_host_t *host = host_slot(current_slot());
@@ -2429,6 +2429,7 @@ static int copy_argv(uint32_t argc, char ***argv_out)
 #endif
     uint32_t total = (argc + 1u) * ptr_bytes;
     uint32_t argv_offset;
+    uint32_t argv_at = 0u;
     uint32_t string_at[ZZAPP_ARGV_MAX];
     uint32_t string_n[ZZAPP_ARGV_MAX];
 
@@ -2437,22 +2438,21 @@ static int copy_argv(uint32_t argc, char ***argv_out)
     if (argc) {
         if (!zzapp_xport_block_get(life_rec(), ZZAPP_XPORT_BLOCK_LOAD,
                                    &load) ||
-            load.bytes < ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES)
+            load.bytes < ZZAPP_LOAD_BUFFER_BYTES)
             return AAR_E_IO;
         area = (const uint8_t *)load.ptr;
+        argv_at = ZZAPP_LOAD_ARGV_OFF_OF(load.bytes);
     }
     for (i = 0; i < argc; i++) {
-        uint32_t off = zzapp_get_be32(area + ZZAPP_LOAD_ARGV_OFF +
+        uint32_t off = zzapp_get_be32(area + argv_at +
                                       ZZAPP_ARGV_OFFS_OFF + 4u * i);
         uint32_t n = 0;
 
-        if (off < ZZAPP_LOAD_ARGV_OFF ||
-            off >= ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES)
+        if (off < argv_at || off >= argv_at + ZZAPP_LOAD_ARGV_BYTES)
             return AAR_E_INVAL;
-        while (off + n < ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES &&
-               area[off + n])
+        while (off + n < argv_at + ZZAPP_LOAD_ARGV_BYTES && area[off + n])
             n++;
-        if (off + n >= ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES ||
+        if (off + n >= argv_at + ZZAPP_LOAD_ARGV_BYTES ||
             n >= ZZAPP_ARGV_STR_MAX)
             return AAR_E_INVAL;
         string_at[i] = off;
