@@ -2892,6 +2892,11 @@ int main() {
 						if (z3)
 							data = ZZ_AAR_WINDOW_COPY_MAGIC | aar_copy_status;
 						break;
+					case REG_ZZ_AAR_SCANOUT_BLANK:
+						if (z3)
+							data = ZZ_AAR_SCANOUT_BLANK_MAGIC |
+								video_scanout_blank_in_us(zstate_raw);
+						break;
 					case REG_ZZ_USB_STATUS:
 						data = usb_status << 16;
 						break;

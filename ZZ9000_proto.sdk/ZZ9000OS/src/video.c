@@ -15,6 +15,8 @@
 #include <sleep.h>
 #include "xil_cache_l.h"
 #include "xil_io.h"
+#include "xtime_l.h"
+#include "scanout_blank.h"
 #include "sdk_smp_lock.h"
 #include "surface_allocator.h"
 #include "zzapp_services.h"
@@ -60,6 +62,14 @@ static uint32_t output_viewport_size;
 static int output_viewport_explicit;
 static int videocap_rows_applied = -1;
 static int videocap_words_applied = -1;
+
+/* The RTG output's frame clock behind REG_ZZ_AAR_SCANOUT_BLANK. isr_video
+ * and the mode code write it, all on core 0, and bump the sequence after
+ * each change. The register read in core 0's main loop can be interrupted
+ * by isr_video, so it copies the clock until the sequence holds still. */
+static struct scanout_blank_clock scanout_blank;
+static volatile uint32_t scanout_blank_seq;
+
 void _update_hw_sprite_pos(int16_t x, int16_t y);
 void _clip_hw_sprite(int16_t offset_x, int16_t offset_y);
 static int video_mode_init_internal(int mode, int scalemode, int colormode,
@@ -921,6 +931,24 @@ static void restore_rtg_pan(void)
 	}
 }
 
+uint16_t video_scanout_blank_in_us(uint32_t zstate)
+{
+	struct scanout_blank_clock clock;
+	uint32_t seq;
+	XTime now;
+
+	do {
+		seq = scanout_blank_seq;
+		__asm__ volatile("" ::: "memory");
+		clock = scanout_blank;
+		__asm__ volatile("" ::: "memory");
+	} while (seq != scanout_blank_seq);
+	XTime_GetTime(&now);
+	return scanout_blank_in_us(&clock, !!(zstate & (1 << 23)),
+				   !!(zstate & (1 << 21)), now,
+				   COUNTS_PER_SECOND);
+}
+
 // interrupt service routine for IRQ_F2P[0:0]
 // vblank + raster position interrupt
 void isr_video(void *dummy) {
@@ -990,6 +1018,11 @@ void isr_video(void *dummy) {
 			}
 		} else {
 			// if this is the vblank interrupt, set up the "normal" buffer in split mode
+			XTime blank_irq;
+
+			XTime_GetTime(&blank_irq);
+			scanout_blank_seen(&scanout_blank, blank_irq);
+			scanout_blank_seq++;
 			if (vs.card_feature_enabled[CARD_FEATURE_SECONDARY_PALETTE]) {
 				video_formatter_write(0, MNTVF_OP_PALETTE_SEL);
 			}
@@ -1480,6 +1513,10 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	uint8_t prev_dpms = vs.card_feature_enabled[CARD_FEATURE_DPMS];
 	printf("video_mode_init: %d color: %d scale: %d\n", mode, colormode, scalemode);
 
+	/* The output's phase is unknown until the next vblank interrupt. */
+	scanout_blank.seen = 0;
+	scanout_blank_seq++;
+
 	// reset interlace tracking
 	vs.interlace_old = -1;
 	// remember mode
@@ -1672,6 +1709,11 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	}
 	output_colormode = colormode;
 	output_mode_valid = 1;
+	scanout_blank_set_timing(&scanout_blank, (uint32_t)vmode->hres,
+		(uint32_t)vmode->vres, (uint32_t)vmode->hmax,
+		(uint32_t)vmode->vstart, (uint32_t)vmode->vmax,
+		(uint32_t)vmode->phz, COUNTS_PER_SECOND);
+	scanout_blank_seq++;
 
 	vs.vmode_hsize = content_hres;
 	vs.vmode_vsize = content_vres;

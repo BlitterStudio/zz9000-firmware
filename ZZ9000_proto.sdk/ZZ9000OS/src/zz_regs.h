@@ -233,11 +233,19 @@ enum zz_reg_offsets {
   REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES = 0x128,
   REG_ZZ_AAR_WINDOW_COPY_ROWS      = 0x12A, /* commit */
   REG_ZZ_AAR_WINDOW_COPY_STATUS    = 0x12C, /* 32-bit read */
+  /* Private AAR window display pacing: 32-bit read, Z3 only. */
+  REG_ZZ_AAR_SCANOUT_BLANK         = 0x130,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
 #define ZZ_AAR_WINDOW_COPY_OK      0U
 #define ZZ_AAR_WINDOW_COPY_INVALID 1U
+
+/* REG_ZZ_AAR_SCANOUT_BLANK: the magic in the upper word; in the lower word
+ * 0 while the RTG output is in its vertical blank, else the microseconds
+ * until the next blank starts, or ZZ_AAR_SCANOUT_BLANK_UNKNOWN. */
+#define ZZ_AAR_SCANOUT_BLANK_MAGIC   0x56420000U
+#define ZZ_AAR_SCANOUT_BLANK_UNKNOWN 0xFFFFU
 
 /* Token written by the RTG driver to REG_ZZ_ALLOC_CLEAR_PROTOCOL at
  * init to activate the conditional ACC surface clear. */

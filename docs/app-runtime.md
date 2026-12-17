@@ -917,6 +917,7 @@ and mailbox ABI versions.
 | `0x128` | write 16-bit | Bytes to copy per row, 1 to 16384 |
 | `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
 | `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
+| `0x130` | read 32-bit | `0x5642` in the upper word; time to the next vertical blank in the lower word (below) |
 
 Both address fields use SDK board offsets: the ARM address is the offset
 plus `ADDR_ADJ`. Each pitch must be at least the copy width; the 16-bit
@@ -935,6 +936,31 @@ completion. Only the register packet and its completion read exclude Amiga
 task switches; the adapter does not take a mailbox lock or wait for a task
 during that interval. The firmware completes the copy before serving the
 status read, so there is no pending state to poll.
+
+The extension table's `scanout_blank_in` tells the client when the card's
+output next starts a vertical blank, so it can draw the window then.
+`WaitTOF` follows the Amiga's own display, which has no fixed phase to the
+card's HDMI output. The adapter qualifies the screen the same way as
+`surface_can_copy` and makes one aligned 32-bit read of `0x130`, without a
+lock. It returns `AAR_OK` with the lower word in microseconds: 0 while the
+output is in its vertical blank, else the time until the next blank starts,
+less than one frame. It returns `AAR_E_NOSYS` with zero microseconds for a
+screen on another card, an upper word other than `0x5642`, or a lower word
+of `0xffff`. Older firmware reads zero at `0x130`, and so does Zorro II;
+the library attaches only to the Zorro III card in any case.
+
+For the 0, the firmware reads the live vertical blank bit, the same one as
+`REG_ZZ_VBLANK_STATUS`. Otherwise it counts from the last vblank interrupt
+of the RTG output, which comes on the first vsync line, after the front
+porch. The timing of the mode last set (total pixels and lines, pixel
+clock) gives the start of that blank and the frame period, counted on the
+Cortex-A9 global timer. A missed interrupt does not shift the count, since
+the output keeps its period. The lower word is `0xffff` while video
+capture owns the output, after a mode change until the first vblank
+interrupt of the new mode, when the last interrupt is four or more frames
+old, and for modes whose frame is longer than 65534 microseconds. Reading
+the register does not wait for anything. The arithmetic is in
+`scanout_blank.h`.
 
 ### Direct presentation on the mailbox display
 

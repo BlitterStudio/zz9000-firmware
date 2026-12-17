@@ -850,6 +850,7 @@ static LONG ext_surface_free(ULONG handle)
 static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base);
 static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 			     ULONG dst_pitch, ULONG row_bytes, ULONG rows);
+static LONG ext_scanout_blank_in(const void *screen_board_mem_base, ULONG *us);
 #endif
 
 static aar_client_ext_zz9000 zz_ext = {
@@ -866,7 +867,9 @@ static aar_client_ext_zz9000 zz_ext = {
 #if AAR_ZZ9000_AMIGA
 	ext_surface_can_copy,
 	ext_surface_copy,
+	ext_scanout_blank_in,
 #else
+	NULL,
 	NULL,
 	NULL,
 #endif
@@ -1174,15 +1177,21 @@ static uint32_t amiga_window_copy_status(const zz_amiga *a)
 		(a->base + REG_ZZ_AAR_WINDOW_COPY_STATUS);
 }
 
+/* A Picasso96 screen shown by the attached card. board_attach found the
+ * Zorro III ConfigDev; P96 reports the start of its VRAM, not the
+ * AutoConfig base of the registers. */
+static int amiga_screen_on_card(const zz_amiga *a, const void *screen_board_mem_base)
+{
+	return zz.attached && a->size > ZZ9K_AMIGA_MEMORY_OFFSET &&
+		(uintptr_t)screen_board_mem_base == a->base + ZZ9K_AMIGA_MEMORY_OFFSET;
+}
+
 static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base)
 {
 	zz_amiga *a = zz.board.user;
 	uint32_t from;
 
-	/* board_attach found the Zorro III ConfigDev. P96 reports the
-	 * start of its VRAM, not the AutoConfig base of the registers. */
-	if (!zz.attached || a->size <= ZZ9K_AMIGA_MEMORY_OFFSET ||
-	    (uintptr_t)screen_board_mem_base != a->base + ZZ9K_AMIGA_MEMORY_OFFSET)
+	if (!amiga_screen_on_card(a, screen_board_mem_base))
 		return AAR_E_NOSYS;
 	if (amiga_token(a, src, 1u, &from) != AAR_OK ||
 	    from < ZZ9K_AMIGA_MEMORY_OFFSET)
@@ -1238,6 +1247,25 @@ static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 		return AAR_E_NOSYS;
 	return status == (ZZ_AAR_WINDOW_COPY_MAGIC | ZZ_AAR_WINDOW_COPY_OK) ?
 		AAR_OK : AAR_E_INVAL;
+}
+
+/* One aligned 32-bit read and no lock: the register only reports. A Zorro II
+ * card is never attached (board_attach looks for the Zorro III ConfigDev),
+ * and the firmware answers zero there, as older firmware does. */
+static LONG ext_scanout_blank_in(const void *screen_board_mem_base, ULONG *us)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t value;
+
+	*us = 0u;
+	if (!amiga_screen_on_card(a, screen_board_mem_base))
+		return AAR_E_NOSYS;
+	value = *(volatile uint32_t *)(uintptr_t)(a->base + REG_ZZ_AAR_SCANOUT_BLANK);
+	if ((value & 0xffff0000u) != ZZ_AAR_SCANOUT_BLANK_MAGIC ||
+	    (value & 0xffffu) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN)
+		return AAR_E_NOSYS;
+	*us = value & 0xffffu;
+	return AAR_OK;
 }
 
 /* One allocation of the card's shared heap (zz9k.library ZZ9KAllocShared, the
