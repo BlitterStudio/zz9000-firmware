@@ -5,7 +5,7 @@ set -e
 
 # GCC 16. The tag follows release candidates, so the digest pins the
 # compiler; card runs of it happen before releases.
-IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:3d5046d6a5b6aeee01b98aef797ab81c0b261c8401cfdf5d676891707a5ff7b2}"
+IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:9b33d2a53b2b31616c9bbf9c42f15a85a79a3b695310f449fe996cd02bbec477}"
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 # aar.library is built here from the aar checkout pinned in sdk/AAR_REF: the
