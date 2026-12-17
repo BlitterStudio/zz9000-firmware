@@ -254,7 +254,7 @@ run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
 `cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation`,
-`color_mask` and `wide_repeat` directories (only the named ones
+`color_mask`, `wide_repeat` and `wide_texture` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -372,6 +372,24 @@ one RasterIX draw and no CPU draw. On the 2026-12-17 replay (`LATENCY=2`)
 every channel was within one RGB565 step of the CPU frame, with no coverage
 mismatch: 26,386 pixels (8.6%) one step off in R5, 32,640 (10.6%) in G6 and
 12,672 (4.1%) in B5, means 0.086, 0.106 and 0.041 steps.
+
+`wide_texture` draws textures above 256 texels from tiles. A 1024 x 32 band of
+single texels (GLBench 1.0's `tex.wide`: yellow and blue alternating on both
+axes under a gradient that differs per column) is drawn 1:1 from texel 200 on,
+nearest and clamped. Three quads in one draw sample a 1024 x 32 texture with
+its whole chain, each level its own smooth pattern and blue tint,
+`GL_LINEAR_MIPMAP_NEAREST` with `GL_LINEAR`, repeating: magnified (level 0,
+from windows), at about 2.6 texels a pixel (level 1, from windows of the
+512-texel level) and at about 10 (level 3, from the tile of the whole texture
+at level 2). The quads are not in perspective: the CPU renderer takes the
+level from its texture gradient along the pixel axes and RasterIX from the step
+to the diagonal neighbour, and on a receding floor the two pick different
+levels in places, with tiles or without. The capture asserts two
+RasterIX draws and no CPU draw. On the 2026-12-17 replay (`LATENCY=2`) every
+channel was within one RGB565 step of the CPU frame, with no coverage mismatch
+and B5, which carries the level, exact everywhere: 53,280 pixels (17.3%) one
+step off in R5 and 73,232 (23.8%) in G6, from the linear filtering of the
+quads.
 
 `secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
 flat quad drawn a second time where it already is, untextured. Every

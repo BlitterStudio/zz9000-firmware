@@ -88,6 +88,14 @@ typedef void (*MiniGLRixFencePublishFn)(void *context, uintptr_t address,
 typedef uint32_t (*MiniGLRixOwnerForAddressFn)(void *context, uintptr_t address);
 typedef void (*MiniGLRixQuarantineOwnerFn)(void *context, uint32_t owner);
 
+/* The image of one level of a 2D texture as the CPU renderer keeps it: RGBA8
+ * texels (0xRRGGBBAA), rows of `width`.  0 when that level is not defined.
+ * The backend builds the tiles of a texture larger than 256 texels from it
+ * (see MINIGL_RIX_TEXTURE_TILE). */
+typedef int (*MiniGLRixLevelSourceFn)(void *context, uint32_t id, uint8_t level,
+                                      const uint32_t **rgba, uint16_t *width,
+                                      uint16_t *height);
+
 typedef int (*MiniGLRixTexturePoolGrowFn)(void *context, size_t minimum_bytes,
                                           uint8_t **memory,
                                           uintptr_t *address, size_t *bytes);
@@ -128,6 +136,7 @@ typedef struct MiniGLRixPlatform {
     uintptr_t texture_address;
     size_t texture_bytes;
     MiniGLRixTexturePoolGrowFn grow_texture_pool;
+    MiniGLRixLevelSourceFn level_source;
 } MiniGLRixPlatform;
 typedef struct MiniGLRixVertex {
     float x, y, z, reciprocal_w;
@@ -143,6 +152,11 @@ typedef struct MiniGLRixVertex {
 /* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
  * level 8. */
 #define MINIGL_RIX_MAX_LEVELS 9U
+/* Levels of the largest texture the CPU renderer takes (4096 a side). */
+#define MINIGL_RIX_TILED_LEVELS 13U
+/* MiniGLRixTexture.valid of a tile: a window of a texture whose side is above
+ * 256 texels, stored and sampled as a 2D texture of its own. */
+#define MINIGL_RIX_TEXTURE_TILE 8U
 
 /* The LOD controls of a texture as the CPU renderer reads them, copied by the
  * rasterizer whenever its texture state changes (minigl_rix_backend_tex_lod).
@@ -174,9 +188,21 @@ typedef struct MiniGLRixTexture {
     uint8_t height_log2;
     uint8_t format;
     /* 0 free; 1 a 2D texture; 2 + face (0..5: +X -X +Y -Y +Z -Z) a cube face,
-     * which is its own 2D residency entry.  A 2D lookup matches 1 only, so it
-     * never returns a face and costs no test beyond the one it always had. */
+     * which is its own 2D residency entry; MINIGL_RIX_TEXTURE_TILE a tile.  A
+     * 2D lookup matches 1 only, so it never returns a face or a tile and costs
+     * no test beyond the one it always had. */
     uint8_t valid;
+    /* A 2D texture whose level 0 is a power of two on both axes with a side
+     * above 256: width, height and their log2 are the application's, levels
+     * and required_levels count the application's levels, and the entry
+     * holds no image (one page).  Draws sample its tiles. */
+    uint8_t tiled;
+    /* A tile: its first level is application level tile_level, and on an
+     * axis of more than 256 texels at that level it holds the 256 texels
+     * from tile_x * 128 (tile_y * 128), wrapping at the end of the axis. */
+    uint8_t tile_level;
+    uint16_t tile_x;
+    uint16_t tile_y;
     uint8_t deleted;
     uint8_t pin_count;
     /* Sampler state RasterIX cannot express exactly (anisotropy, a cube map, a
@@ -193,7 +219,7 @@ typedef struct MiniGLRixTexture {
      * the stored format lost (RIX_COMBINE_*; the alpha bit also marks an
      * RGB565 level that dropped alpha). */
     uint16_t levels_resampled;
-    uint8_t level_input_loss[MINIGL_RIX_MAX_LEVELS];
+    uint8_t level_input_loss[MINIGL_RIX_TILED_LEVELS];
 } MiniGLRixTexture;
 
 typedef enum MiniGLRixRecordedOpType {
@@ -241,7 +267,24 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t scissor_empty;
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
+    uint8_t tiled;            /* unit 0 samples the tiles of a texture above 256 */
 } MiniGLRixRecordedOp;
+
+/* What a draw of a tiled texture samples, taken from the texture when the
+ * draw begins (backend_record_draw).  Levels are the application's. */
+typedef struct MiniGLRixTileDraw {
+    uint32_t id;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint8_t width_log2, height_log2;
+    uint8_t format, gl13_class;
+    /* Levels the CPU renderer can sample: low..high, as the LOD register
+     * would hold them (low == high without mipmapping). */
+    uint8_t low, high;
+    uint8_t mip, trilinear;
+    /* The unit's LOD bias (0 without mipmapping) and its register fields. */
+    float bias;
+    RixTextureLodState lod;
+} MiniGLRixTileDraw;
 
 
 typedef enum MiniGLRixRingState {
@@ -338,6 +381,10 @@ typedef struct MiniGLRixBackend {
     uint8_t wait_active;
     uint8_t wait_watchdog_reason;
     uint16_t draw_first_op;      /* first op of the draw being collected */
+    MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
+    /* Rectangles the tiled draw being collected has recorded; only bounded
+     * while nothing of it has reached the hardware. */
+    uint32_t tile_regions;
     uint64_t wait_started_us;
     uint64_t wait_last_dump_us;
 } MiniGLRixBackend;

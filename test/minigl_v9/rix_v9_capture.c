@@ -1399,6 +1399,8 @@ static uint32_t scene_texture_cap(const char *name)
         return RIX_DRV_TEXTURE_CAP_BLEND_EQUATION;
     if (strcmp(name, "color_mask") == 0)
         return RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    if (strcmp(name, "wide_texture") == 0)
+        return RIX_DRV_TEXTURE_CAP_LOD;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -2959,6 +2961,139 @@ static void submit_wide_repeat(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE wide_texture: textures above 256 texels, drawn from tiles.  Across
+ * the top, a 1024 x 32 band of single texels (GLBench 1.0's tex.wide: yellow
+ * and blue alternating on both axes, under a gradient that differs per
+ * column) drawn 1:1 from texel 200 on, nearest and clamped.  Below it, three
+ * quads in one draw under a 1024 x 32 texture with its whole chain, each level
+ * its own smooth pattern and tint, GL_LINEAR_MIPMAP_NEAREST with GL_LINEAR,
+ * repeating: magnified (level 0, from windows), at about 2.6 texels a pixel
+ * (level 1, from windows of the 512-texel level) and at about 10 (level 3,
+ * from the tile of the whole texture at level 2).  The quads are not in
+ * perspective: the CPU renderer takes the level from its texture gradient
+ * along the pixel axes and RasterIX from the step to the diagonal neighbour,
+ * and on a receding floor the two pick different levels in places, tiles or
+ * not.  (One wire packet holds 256 KiB, so no texture here is larger.)  The
+ * capture asserts two RasterIX draws and no CPU draw.
+ */
+static void put_texture_level(uint8_t **cursor, uint32_t name, unsigned level,
+                              unsigned width, unsigned height, const uint8_t *rgba)
+{
+    uint8_t *q = *cursor;
+
+    put_texture_image(cursor, name, width, height, rgba);
+    mw_put_be32(q + 12, level);
+}
+
+static void submit_wide_texture(mw_ctx *c)
+{
+    enum { BAND_W = 1024, BAND_H = 32, FLOOR_W = 1024, FLOOR_H = 32 };
+    static uint8_t texels[BAND_W * BAND_H * 4];
+    static uint8_t upload[BAND_W * BAND_H * 4 + 4096];
+    static uint8_t draw[4096];
+    uint8_t *q;
+    unsigned x, y, level;
+    float left = -1.0f, right = 1.0f;
+    float top = 1.0f - 2.0f * 8.0f / (float)HEIGHT, bottom = 1.0f - 2.0f * 40.0f / (float)HEIGHT;
+
+    for (y = 0U; y < BAND_H; ++y)
+        for (x = 0U; x < BAND_W; ++x) {
+            uint8_t *p = texels + (y * BAND_W + x) * 4U;
+            int yellow = ((x + y) & 1U) != 0U;
+
+            p[0] = (uint8_t)(yellow ? 255U : 0U);
+            p[1] = (uint8_t)(yellow ? 255U - x / 4U : x / 4U);
+            p[2] = (uint8_t)(yellow ? y * 2U : 255U);
+            p[3] = 255U;
+        }
+    q = packet_init(upload, 5U);
+    put_texture_image(&q, 2U, BAND_W, BAND_H, texels);
+    put_texture_filter(&q, 2U, 0x2801U, 0x2600U);
+    put_texture_filter(&q, 2U, 0x2800U, 0x2600U);
+    put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_S, 0x2900U);
+    put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_T, 0x2900U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    for (level = 0U; ((unsigned)FLOOR_W >> level) != 0U; ++level) {
+        unsigned width = (unsigned)FLOOR_W >> level;
+        unsigned height = (unsigned)FLOOR_H >> level;
+
+        height = height != 0U ? height : 1U;
+
+        for (y = 0U; y < height; ++y)
+            for (x = 0U; x < width; ++x) {
+                uint8_t *p = texels + (y * width + x) * 4U;
+                float u = (float)x / (float)width, v = (float)y / (float)height;
+
+                p[0] = (uint8_t)(60.0f + 150.0f * (0.5f + 0.5f * sinf(6.2832f * 3.0f * u)));
+                p[1] = (uint8_t)(60.0f + 150.0f * (0.5f + 0.5f * sinf(6.2832f * 5.0f * v)));
+                p[2] = (uint8_t)(20U * level + 40U);
+                p[3] = 255U;
+            }
+        q = packet_init(upload, level == 0U ? 5U : 1U);
+        put_texture_level(&q, 3U, level, width, height, texels);
+        if (level == 0U) {
+            put_texture_filter(&q, 3U, 0x2801U, 0x2701U);
+            put_texture_filter(&q, 3U, 0x2800U, 0x2601U);
+            put_texture_filter(&q, 3U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+            put_texture_filter(&q, 3U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+        }
+        packet_finish(upload, q);
+        assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    }
+
+    q = packet_init(draw, 5U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 2U, 1U, 0x1e01U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, left, bottom, 1.0f, 200.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, bottom, 1.0f, 840.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, top, 1.0f, 840.0f / BAND_W, 0.0f);
+    put_vertex_w(&q, left, bottom, 1.0f, 200.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, top, 1.0f, 840.0f / BAND_W, 0.0f);
+    put_vertex_w(&q, left, top, 1.0f, 200.0f / BAND_W, 0.0f);
+    put_texture_stage(&q, 0U, 3U, 1U, 0x2100U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 18U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 18U);
+    q += 16;
+    {
+        /* Rows (pixels from the top) and coordinates of the three quads. */
+        static const float quads[3][6] = {
+            { 60.0f, 180.0f, 0.1037f, 0.0213f, 0.4129f, 1.6031f },
+            { 190.0f, 310.0f, 0.0119f, 0.0071f, 1.6337f, 7.5013f },
+            { 320.0f, 440.0f, 0.0311f, 0.0157f, 6.2273f, 30.0117f },
+        };
+        unsigned i;
+
+        for (i = 0U; i < 3U; ++i) {
+            float y0 = 1.0f - 2.0f * quads[i][0] / (float)HEIGHT;
+            float y1 = 1.0f - 2.0f * quads[i][1] / (float)HEIGHT;
+
+            put_vertex_w(&q, -1.0f, y1, 1.0f, quads[i][2], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y1, 1.0f, quads[i][4], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y0, 1.0f, quads[i][4], quads[i][3]);
+            put_vertex_w(&q, -1.0f, y1, 1.0f, quads[i][2], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y0, 1.0f, quads[i][4], quads[i][3]);
+            put_vertex_w(&q, -1.0f, y0, 1.0f, quads[i][2], quads[i][3]);
+        }
+    }
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2984,6 +3119,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "blend_equation") == 0) submit_blend_equation(c);
     else if (strcmp(name, "color_mask") == 0) submit_color_mask(c);
     else if (strcmp(name, "wide_repeat") == 0) submit_wide_repeat(c);
+    else if (strcmp(name, "wide_texture") == 0) submit_wide_texture(c);
     else assert(!"unknown scene");
 }
 
@@ -3147,6 +3283,11 @@ static void capture_scene(const char *directory, const char *name)
     if (strcmp(name, "wide_repeat") == 0) {
         /* The lake is one RasterIX draw, not a CPU draw. */
         assert(minigl_raster_draws_hardware() == 1U);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "wide_texture") == 0) {
+        /* The band and the floor are RasterIX draws, not CPU draws. */
+        assert(minigl_raster_draws_hardware() == 2U);
         assert(minigl_raster_draws_software() == 0U);
     }
     if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
@@ -3329,7 +3470,7 @@ int main(int argc, char **argv)
         "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
         "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
-        "blend_equation", "color_mask", "wide_repeat"
+        "blend_equation", "color_mask", "wide_repeat", "wide_texture"
     };
     size_t index;
 
