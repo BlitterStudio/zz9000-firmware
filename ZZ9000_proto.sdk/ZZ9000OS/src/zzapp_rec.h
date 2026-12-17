@@ -76,7 +76,7 @@ typedef enum {
 	/* 1: state RETIRING, thread off the run list. */
 	ZZAPP_RETIRE_DETACHED,
 	/* 2-3: address space switched away, pointers detached, host-visible
-	 * blocks, display, audio, GL, sessions and staging returned. */
+	 * blocks, display, audio, GL, sessions and loader buffers returned. */
 	ZZAPP_RETIRE_RESOURCES,
 	/* 4: alias extents, L2 list, L2 reserve, L1, ASID returned
 	 * (zzapp_rec_retire_tables). */

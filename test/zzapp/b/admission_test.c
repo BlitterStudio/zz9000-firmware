@@ -6,7 +6,7 @@
  * and the control block and queue pair from the host-visible heap (HOSTHEAP),
  * and publishes nothing until all three are held. Each refusal reason is
  * driven here with the resource it names exhausted, and must leave every
- * counter and the handle table as it was. Load-time refusals (staging,
+ * counter and the handle table as it was. Load-time refusals (memory,
  * tables) end the claim; the shell holds the pair until the client releases
  * it, and then everything is back. There is no ceiling of launcher windows
  * any more: many apps are live at once and every stop, exit, reset and
@@ -506,8 +506,8 @@ static void load_again_and_release(uint32_t handle, const struct before *b)
 	CHECK(resources_equal(&b->res, &res));
 }
 
-/* The loader cannot get its staging block: the reply names the reason and
- * the code, and the claim stays. */
+/* The loader cannot get its memory at LOAD_BEGIN: the reply names the reason
+ * and the code, and the claim stays. */
 static void test_load_memory_refusal(void)
 {
 	struct before b;

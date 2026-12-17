@@ -251,11 +251,14 @@ The weight comes from the client: `AAR_CB_WEIGHT`, read at `LOAD_BEGIN`.
 
 A system-service pass runs to completion, and no app runs on core 1 meanwhile.
 A CPU-bound app therefore gets about one service turn per 5 ms timer quantum;
-there is no universal 1 ms guarantee. The app loader zeroes at most 32 KiB,
-maps at most 96 KiB, copies at most 48 KiB, extracts at most 512 relocation
-entries, or applies at most 256 per pass. Loading swquake on the card, the
+there is no universal 1 ms guarantee. The app loader copies at most one
+64 KiB chunk per `LOAD_CHUNK` pass, and per `LOAD_END` pass zeroes at most
+32 KiB, maps at most 96 KiB, extracts at most 512 relocation entries, or
+applies at most 256. Frame allocation takes a pass of its own, once for the
+image frames in `LOAD_CHUNK` and once for the heap and stack in `LOAD_END`.
+Loading swquake on the card with the loader that staged the file, the
 longest pass of each kind measured, in XTime ticks at 333 MHz: zero 138667
-(0.42 ms), copy 59571 (0.18 ms), map 159258 (0.48 ms), relocation
+(0.42 ms), copy of 48 KiB 59571 (0.18 ms), map 159258 (0.48 ms), relocation
 extraction 295814 (0.89 ms), relocation application 110622 (0.33 ms),
 allocation 13392 (0.04 ms), other worker work 227020 (0.68 ms). The
 progressive-JPEG coefficient step is bounded to about 1 ms.
@@ -504,6 +507,23 @@ The app sees only its private pages plus grants for its
 host-visible blocks and owned display surfaces. The rest of DDR,
 firmware, devices, and other apps remain privileged-only.
 
+The window has two layouts, chosen by the stack size of the note
+(`zzapp_stack_top` and `zzapp_heap_limit` in `zzapp_runtime.h`). Both start
+with the image at `0xC0000000` and the heap after it, and both keep the code
+areas at `0xD4000000`–`0xDBFFFFFF` (writable view, then executable view) and
+the alias range for host-visible blocks at `0xDC000000`–`0xDFDFFFFF`.
+
+| Stack | Heap range ends | Unmapped guard | Stack |
+| --- | --- | --- | --- |
+| up to 1 MiB | `0xDC000000` (the alias range) | `0xDFE00000`–`0xDFEFFFFF` | `0xDFF00000`–`0xDFFFFFFF` |
+| above 1 MiB (up to 64 MiB) | the guard, `0xD4000000` less the stack less 1 MiB | the 1 MiB below the stack | the stack's frames ending at `0xD4000000` |
+
+A 64 MiB stack therefore takes `0xD0000000`–`0xD3FFFFFF`, its guard is
+`0xCFF00000`–`0xCFFFFFFF`, and the image and heap share `0xC0000000`–
+`0xCFEFFFFF`. The heap never grows into the guard (`aar_heap_grow` answers
+`AAR_E_NOMEM` there), and the first code region still ends the heap range at
+the code areas when that is lower.
+
 **L2 tables.** One pool of L2 tables serves every address space and the kernel
 template. Admission reserves 16 tables for each record: image sections that
 mix permissions, the first alias section, and slack (`ZZAPP_AS_L2_RESERVE`). A
@@ -611,9 +631,11 @@ limit. An app commits its image, its stack, and the `min_heap_mib` its note
 asks for; there is no fixed per-app memory block. `heap_grow` and
 `heap_shrink` add or return whole frames while keeping the heap VA range
 fixed, apart from the first code region, which ends the range below the code
-area. The commit is taken at the first `LOAD_END` step, all or nothing and
-before any zeroing, because the image size is not known earlier
-(`map_loaded_image` in `zzapp_loader.c`).
+area. The image frames are committed by the `LOAD_CHUNK` that completes the
+program headers, in a step of their own and unzeroed, because the image
+size is not known earlier (`alloc_image_frames` in `zzapp_loader.c`). The
+stack and heap frames are committed at `LOAD_END`, all or nothing, in a step
+of their own before any zeroing (`map_loaded_image`).
 
 All terminal paths end in one idempotent retire function, `zzapp_rec_retire`,
 the only place the resources of an app are returned. Callers that end a
@@ -623,7 +645,8 @@ hand off or unbind display, detach audio, release GL and decoder sessions.
 The retire then runs in stages and records the last completed one in the
 record, so a restarted core 1 resumes after it (`zzapp_host.c`,
 `zzapp_rec.h`): detach the thread from the scheduler, return the
-host-visible blocks, grants, staging, and back buffer, destroy the address
+host-visible blocks, grants, the loader's head and side buffers, and the
+back buffer, destroy the address
 space (alias extents, L2 tables, L1, ASID) and return the L2 reserve, return
 the frames to the commit ledger, and finally publish the end reason in the
 control block. The record then becomes `RECLAIMED` and keeps its
@@ -955,8 +978,8 @@ applied. The target of each entry (`r_offset`) must be a whole, 4-byte aligned
 word inside the memory of one `PT_LOAD` segment (`p_vaddr` up to `p_vaddr +
 p_memsz`); a target in a gap between segments, past the last segment's end, or
 straddling it is `AAR_E_INVAL`, and the check runs while the tables are
-extracted, before any byte is copied. `e_entry` must be even and inside a
-`PF_X` segment (`AAR_E_INVAL`).
+extracted, before any relocation is applied. `e_entry` must be even and
+inside a `PF_X` segment (`AAR_E_INVAL`).
 
 **Note v1.** An image must carry exactly one AAR note (owner `AAR`, type 1, a
 40-byte descriptor of ten little-endian words), found in a `PT_NOTE` segment.
@@ -964,8 +987,12 @@ A note that only a section header names is not found. No note, a second AAR
 note, or a descriptor of the wrong size returns `AAR_E_INVAL`. The descriptor
 must have magic `0x4E524141`, format version 1, and a zero reserved word.
 `stack_bytes` must be 0 for the default 1 MiB, or a multiple of 16 from
-64 KiB to 1 MiB. Violating any of those rules returns `AAR_E_INVAL`. A
-profile other than A32 returns `AAR_E_PROFILE`.
+64 KiB to 64 MiB (`ZZAPP_STACK_MAX`). Violating any of those rules returns
+`AAR_E_INVAL`. A stack above 1 MiB sits below the code areas (see
+[Address spaces and SVC](#address-spaces-and-svc)), and an image that ends
+above the guard below such a stack is `AAR_E_INVAL`. The stack counts in
+the commit with the image and the minimum heap. A profile other than A32
+returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
@@ -1169,7 +1196,7 @@ changes nothing.
 | `QUERY` | `0x0c00` | No handle. 48-byte reply, below. |
 | `CLAIM` | `0x0c01` | No handle. Admits an app and returns the handle and the control block. |
 | `LOAD_BEGIN` | `0x0c02` | Reads the limits from the control block; request word 0 is the client capability word. Deferred. |
-| `LOAD_CHUNK` | `0x0c03` | File offset at 0, length at 4; the bytes are at the start of the load buffer. Deferred. |
+| `LOAD_CHUNK` | `0x0c03` | File offset at 0, length at 4; the bytes are at the start of the load buffer. The chunks come in file order. Deferred; incremental steps advance the load progress. |
 | `LOAD_END` | `0x0c04` | Deferred; incremental steps advance the load progress (`AAR_CB_PROGRESS_HI`/`_LO`). |
 | `START` | `0x0c05` | `argc` at 0; the argv table and strings are in the load buffer. Deferred. |
 | `STOP` | `0x0c06` | An unconditional stop of the named claim. |
@@ -1197,7 +1224,9 @@ binds the display when it completes `AAR_OP_DISPLAY_OPEN`.
 `EVENTS` at 8 (the board offset of the event block, described with the
 control block below; 0 when there is none), the capability word at 12
 (`Z3` 1, `DISPLAY` 2, `AUDIO` 4, `GL` 8, `CLUT8` 0x10, `NET` 0x20, `CODEGEN`
-0x40, `BLOCK` 0x80), `HOSTHEAP_LARGEST` at 16
+0x40, `BLOCK` 0x80, `STREAM_LOAD` 0x100: the card streams an image of up to
+1 GiB, `ZZAPP_IMAGE_MAX_BYTES`, into the app's memory; without it a card
+takes 16 MiB), `HOSTHEAP_LARGEST` at 16
 (the largest free block of the
 host-visible heap), `QUEUE_DEPTH` at 20 (the depth of a new claim's queues,
 64), `COMMIT_FREE` at 24 and `COMMIT_TOTAL` at 28 (the bytes still admissible
@@ -1258,7 +1287,7 @@ blocks of a claim are:
 | service | 48 KiB: 1 KiB scratch, 2 KiB palette (shadow and stage), 4 KiB console input, 8 KiB log, 32 KiB console output ring | first scratch, palette, console or log use | `RELEASE` |
 | data | 8 KiB steps up to 256 KiB | first file read or write | `RELEASE` (a growth replaces it, but not while a request still names it, below) |
 | audio ring | 40 KiB at 22,050 Hz (8,192 frames); 72 KiB at 44,100 or 48,000 Hz (16,384 frames). Each is `0x80 + frames * 4` bytes rounded to 8 KiB. | `aar_audio_open` | the audio close, once it is answered, and exit on the card route. On the AHI route the client maps the ring, so a close that was not posted, not answered or answered with an error, an exit without a close and a quarantined claim keep it until `RELEASE` |
-| load buffer | 72 KiB: 64 KiB staging, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, when the loader refuses `LOAD_BEGIN` (the claim stays), or at the end of the claim |
+| load buffer | 72 KiB: 64 KiB for one `LOAD_CHUNK`, 4 KiB argv area, rounded | `LOAD_BEGIN` | once `START` has copied argv, when the loader refuses `LOAD_BEGIN` (the claim stays), or at the end of the claim |
 
 A spin app with no services costs 16 KiB. A console app costs 64 KiB. A game
 that reads files costs up to 320 KiB before audio, or up to 360 KiB with a
@@ -1526,24 +1555,67 @@ claim of the record starts from 1.
 `LOAD_BEGIN` then allocates the load buffer and the deferred reply (16 bytes)
 names it: the buffer token at 0, its size at 4 (72 KiB), the largest
 `LOAD_CHUNK` at 8 (64 KiB) and the offset of the argv area at 12 (64 KiB). It
-also takes a 16 MiB staging block of class `APP` (`ZZAPP_FILE_MAX`), subject
-to the [card-pool class cap](memory-map.md#adding-a-fixed-range).
-When the pool cannot give the block and another claim still holds its staging,
-`LOAD_BEGIN` answers `SDK_STATUS_BUSY` and the claim stays `CLAIMED`: the
-client asks again once a load has finished. When no other claim holds staging,
-or the host-visible heap cannot give the load buffer, `LOAD_BEGIN` is refused
-with reason `MEMORY` and the claim also stays `CLAIMED`, holding nothing for
-the load: the client may send `LOAD_BEGIN` again or release the claim. Each
-`LOAD_BEGIN` starts without a reason, so a later refusal of the same claim
-does not report the reason of an earlier one. `LOAD_CHUNK` places
-`length` bytes from offset 0 of the load buffer at `file_off` of the image;
-nothing is invalidated, because the buffer is cacheable memory. `LOAD_END`
-commits the image on its first step, all or nothing and before any zeroing
-(whether the pool or the client's private limit refuses it, the reason is
-`MEMORY`), and releases the staging block when it completes. Mapping the image
-takes tables from the record's reserve; an image that needs more than 16
-gives `TABLES`. A failed `LOAD_END` ends the claim: the frames, tables and
-staging go back and the state reads `IDLE`. The reply of a refused
+also takes the loader's 64 KiB head buffer (`ZZAPP_LOAD_HEAD_BYTES`). When
+the host-visible heap cannot give the load buffer, or the head buffer cannot
+be had, `LOAD_BEGIN` is refused with reason `MEMORY` and the claim stays
+`CLAIMED`, holding nothing for the load: the client may send `LOAD_BEGIN`
+again or release the claim. Each `LOAD_BEGIN` starts without a reason, so a
+later refusal of the same claim does not report the reason of an earlier
+one.
+
+`LOAD_CHUNK` takes `length` bytes from offset 0 of the load buffer as the
+file bytes at `file_off`; nothing is invalidated, because the buffer is
+cacheable memory. The chunks come in file order: `file_off` must be the
+number of bytes sent before, and any other offset is `AAR_E_INVAL`.
+`aar.library` sends them that way (`aar_core_load_memory` and the
+`AARLoadFile` path of the aar commit in `sdk/AAR_REF`). A file may be up to
+1 GiB (`ZZAPP_IMAGE_MAX_BYTES`); what is loaded is limited by the private
+window and the private limit. The loader streams the file into the app's
+memory (`zzapp_loader_chunk`):
+
+1. The head buffer keeps the first bytes until the ELF header and all of the
+   program header table are in. A table that ends beyond the first 64 KiB
+   refuses the image with `AAR_E_INVAL`.
+2. With the program headers in, the `PT_LOAD` segments are placed if they
+   can be: at most four, `p_memsz` not below `p_filesz`, inside the window,
+   no two overlapping, and the image frames within the private limit. The
+   next pass allocates the image frames, unzeroed, as a step of its own.
+   When earlier chunks brought head bytes, the pass after it copies them to
+   their places. The services run the same `LOAD_CHUNK` again after each of
+   these steps.
+3. Each chunk's bytes inside a `PT_LOAD` file range go straight to the
+   image frames. Bytes outside every `PT_LOAD` are dropped, except the
+   contents of a `PT_NOTE` or `PT_DYNAMIC` no `PT_LOAD` holds, which are kept
+   in a side buffer of at most 16 KiB in all (`ZZAPP_LOAD_SIDE_BYTES`); more
+   refuses the image with `AAR_E_INVAL`. When the segments cannot be placed
+   or their frames cannot be had, nothing goes to frames, every `PT_NOTE` and
+   `PT_DYNAMIC` is kept that way, and the rest of the file is dropped. If
+   the segments could be placed and only their memory is missing (the
+   private limit, the heap range or the pool), and the side buffer overflows
+   only for the contents inside them, the image is refused with
+   `AAR_E_NOMEM` and reason `MEMORY`.
+
+A refusal found while streaming is kept, and the later chunks are taken and
+dropped. `LOAD_END` then validates the image with the checks and in the
+order described under Image rules and Note v1, reading the file from the
+head buffer, the side buffer and the frames, so an image is refused with the
+code it always had. `LOAD_END` reads the dynamic section and the notes in
+one pass, so a `PT_DYNAMIC` above 4 KiB (`ZZAPP_LOAD_DYNAMIC_MAX`, 512
+entries) or `PT_NOTE` segments above 4 KiB in all (`ZZAPP_LOAD_NOTES_MAX`)
+are `AAR_E_INVAL`, checked where their file range is checked. The SDK linker
+scripts put only the 56-byte AAR note in `PT_NOTE`, and GNU ld writes a few
+hundred bytes of dynamic tags. A valid image whose frames could not be had
+is refused with `AAR_E_NOMEM` and reason `MEMORY`, or with `AAR_E_VERSION`
+when its note names an API this firmware lacks (its relocation tables were
+not kept, so they are not checked then). `LOAD_END` then commits the stack
+and heap frames, all or nothing and before any zeroing (whether the pool or the
+client's private limit refuses it, the reason is `MEMORY`), zeroes them and
+every image byte the file did not write (`.bss` tails, gaps between segments
+and the tail of the last frame), maps the image, applies the relocations and
+frees the head and side buffers. Mapping the image takes tables from the
+record's reserve; an image that needs more than 16 gives `TABLES`. A failed
+`LOAD_END` ends the claim: the frames, tables and buffers go back and the
+state reads `IDLE`. The reply of a refused
 `LOAD_BEGIN` or `LOAD_END` holds the `AAR_REASON_*` word at 0 (`NONE` when no
 resource ran out) and, for `AAR_E_INVAL`, `AAR_E_NOMEM`, `AAR_E_PROFILE`,
 `AAR_E_NOGROUP` and `AAR_E_VERSION`, that code as a positive number at 4
@@ -1571,11 +1643,11 @@ back`. A request that fails the handle check prints nothing.
 ### Leases
 
 A `CLAIMED` or `LOADING` claim has a 30-second lease. `LOAD_BEGIN`, every
-completed `LOAD_CHUNK`, each incomplete `LOAD_END` step (it advances
-the load progress) and each change of the lease counter renew it. This permits
-slow Zorro transfers and long asynchronous file reads while reclaiming a
-client that has disappeared before or during a load. The client resets its
-own inactivity deadline whenever the load progress changes.
+completed `LOAD_CHUNK`, each incomplete `LOAD_CHUNK` or `LOAD_END` step (it
+advances the load progress) and each change of the lease counter renew it.
+This permits slow Zorro transfers and long asynchronous file reads while
+reclaiming a client that has disappeared before or during a load. The client
+resets its own inactivity deadline whenever the load progress changes.
 
 Once the app runs, the client must change `AAR_CB_LEASE_COUNTER` at least every
 two seconds. A client that announced `ZZAPP_CLIENT_LEASE_EXTENDED` gets ten
@@ -1701,8 +1773,9 @@ and cannot tell owners apart, so every resource it holds (host-visible blocks,
 transport blocks, the audio ring) is detached from its owner's record before
 it is freed. A halt between the two leaks the block until the allocator is
 reset, instead of freeing the block of whoever was given the address
-meanwhile. Loader staging and app memory are freed through the card pool,
-which checks the owner.
+meanwhile. App memory is freed through the commit ledger and the card pool,
+which check the owner. The loader's head and side buffers and its
+relocation table are detached from the record before they are freed.
 
 Before asserting core 1's reset, core 0 asks it to park. A responsive worker
 finishes its record and heap writes, cleans its own L1 data cache, completes a

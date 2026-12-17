@@ -475,10 +475,11 @@ static int fb_call(void *user, uint16_t op, const uint8_t *payload,
         uint32_t off = zzapp_get_be32(payload + ZZAPP_CHUNK_FILE_OFF);
         uint32_t n = zzapp_get_be32(payload + ZZAPP_CHUNK_LENGTH);
 
-        if (!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load) ||
-            off + n > sizeof(card.image))
+        if (!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load))
             return ZZ9K_STATUS_BAD_REQUEST;
-        memcpy(card.image + off, load.ptr, n);
+        /* Bytes past the buffer are counted, not kept. */
+        if (off + n <= sizeof(card.image))
+            memcpy(card.image + off, load.ptr, n);
         if (off + n > card.image_len)
             card.image_len = off + n;
         card.chunks++;
@@ -2538,6 +2539,61 @@ static void test_load_refused_and_unknown_caps(void)
     CHECK(CLOSE(h) == AAR_OK);
 }
 
+/* AARInfo reports the streaming file limit. A card without
+ * ZZAPP_CAP_STREAM_LOAD stages the file and takes 16 MiB, so the library
+ * refuses a chunk beyond that itself; a card with the bit gets chunks up to
+ * the full limit. The bit is read from the last QUERY. */
+static void test_stream_load_limit(void)
+{
+    const uint32_t staged = ZZAPP_IMAGE_MAX_STAGED_BYTES;
+    volatile uint8_t *staging;
+    uint32_t chunk_max;
+    struct aar_plat_load_opts opts;
+    uint32_t reason = 0U;
+    unsigned chunks;
+    AARHandle *h;
+    AARInfo info;
+
+    reset_all();
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    CHECK(aar_core_query(&core, &info) == AAR_OK);
+    CHECK(info.max_image_bytes == 0x40000000U);
+    memset(&opts, 0, sizeof(opts));
+
+    /* Older firmware: the chunk that ends at 16 MiB reaches the card, the
+     * next one does not. */
+    h = claim();
+    CHECK(ops()->load_begin(aar_plat_get(), &h->claim, &opts, &staging,
+                            &chunk_max, &reason) == AAR_OK);
+    chunks = card.chunks;
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged - 16U, 16U) ==
+          AAR_OK);
+    CHECK(card.chunks == chunks + 1U);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged, 16U) ==
+          AAR_E_INVAL);
+    CHECK(card.chunks == chunks + 1U);
+    CHECK(CLOSE(h) == AAR_OK);
+
+    /* A card that streams: a query reads the bit, and the next load may go
+     * past 16 MiB, up to the file limit. */
+    card.caps |= ZZAPP_CAP_STREAM_LOAD;
+    info.size = sizeof(info);
+    CHECK(aar_core_query(&core, &info) == AAR_OK);
+    h = claim();
+    CHECK(ops()->load_begin(aar_plat_get(), &h->claim, &opts, &staging,
+                            &chunk_max, &reason) == AAR_OK);
+    chunks = card.chunks;
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged, 16U) == AAR_OK);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim,
+                            ZZAPP_IMAGE_MAX_BYTES - 16U, 16U) == AAR_OK);
+    CHECK(card.chunks == chunks + 2U);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, ZZAPP_IMAGE_MAX_BYTES,
+                            16U) == AAR_E_INVAL);
+    CHECK(card.chunks == chunks + 2U);
+    CHECK(CLOSE(h) == AAR_OK);
+}
+
 /* The lease belongs to the vertical-blank interrupt: one store per claim about
  * every five ticks, only while the dispatcher is alive. */
 static void test_lease(void)
@@ -3570,6 +3626,7 @@ int main(void)
     test_load_refusal_codes();
     test_tags_reach_the_card();
     test_load_refused_and_unknown_caps();
+    test_stream_load_limit();
     test_lease();
     test_staleness_after_release();
     test_ownership();

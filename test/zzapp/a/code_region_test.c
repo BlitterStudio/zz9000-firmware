@@ -22,6 +22,7 @@
 #include "zzapp_as.h"
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
+#include "loader_feed.h"
 
 #define MIB (1u << 20)
 
@@ -167,7 +168,7 @@ static uint32_t load_app(void)
     selected = pid;
     make_image(image);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
     } while (rc == ZZAPP_LOADER_IN_PROGRESS);

@@ -1195,8 +1195,8 @@ int zzapp_loader_set_image(uint32_t entry, uint32_t image_end,
     proc->stack_bytes = stack_bytes;
 #ifdef ZZAPP_HOST_TEST
     proc->heap_base = image_bytes;
-    proc->stack_base = ZZAPP_MEM_PRIVATE_WINDOW_BYTES - stack_commit;
-    proc->heap_limit = ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE;
+    proc->stack_base = zzapp_stack_top(stack_commit) - stack_commit;
+    proc->heap_limit = zzapp_heap_limit(stack_commit);
     proc->heap_frame_count = min_heap_bytes / ZZAPP_MEM_FRAME_BYTES;
 #endif
     proc->memory.committed = commit;
@@ -1670,8 +1670,8 @@ unsigned zzapp_test_retire_halt_stage;
  * and marks its number (zzapp_retire_stage_t) in the record, so a core-1
  * restart that interrupted it replays the rest:
  *   DETACHED   state RETIRING, the thread leaves the run list for good
- *   RESOURCES  host-visible blocks, API resources, loader staging and back
- *              buffer (zzapp_loader_retire_resources)
+ *   RESOURCES  host-visible blocks, API resources, loader head and side
+ *              buffers and back buffer (zzapp_loader_retire_resources)
  *   TABLES     alias extents, L2 list, L2 reserve, L1, ASID (zzapp_rec.c)
  *   COMMIT     frames returned to the ledger, host and process state cleared
  *   WIRE       services publishes IDLE, then frees the record or holds the
@@ -2334,7 +2334,7 @@ static int commit_argv_frames(uint32_t end_offset)
     have = proc->heap_frame_count;
     if (need <= have)
         return AAR_OK;
-    if (need > ZZAPP_MEM_MAX_FRAMES)
+    if (need > ZZAPP_RANGE_FRAMES)
         return AAR_E_NOMEM;
 #ifndef ZZAPP_HOST_TEST
     if (zzapp_loader_heap_grow((need - have) * ZZAPP_MEM_FRAME_BYTES) != AAR_OK)

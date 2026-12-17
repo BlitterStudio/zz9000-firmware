@@ -186,6 +186,8 @@ The card pool has 17 classes including `NONE`. Capped classes are `FIRMWARE`
 `MINIGL_APP_CONTEXT`, and `MINIGL_RIX` 384 MiB each, and `APP_DISPLAY`
 32 MiB. `APP_FRAMES` and `APP_ARENA` have no class cap: for `APP_FRAMES`,
 commit admission, the system reserve, and the private-window bound limit it;
-`APP_ARENA` is one boot-time block sized by memory. Class `APP` holds only the
-16 MiB staging block of an app between `LOAD_BEGIN` and `LOAD_END`.
+`APP_ARENA` is one boot-time block sized by memory. Class `APP` holds no
+block: the app loader streams an image into the app's frames
+(`APP_FRAMES`) and keeps only a 64 KiB head buffer and a side buffer of at
+most 16 KiB on the firmware heap while it loads.
 

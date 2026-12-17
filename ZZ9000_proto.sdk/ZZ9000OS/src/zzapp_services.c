@@ -8322,6 +8322,20 @@ static int finish_deferred(zzapp_rec_t *rec, int rc, uint32_t publish_state)
 	return 1;
 }
 
+/* An incomplete LOAD_CHUNK or LOAD_END step: the load progress advances,
+ * which renews the load lease and tells the client the card is working. */
+static void note_load_step(zzapp_rec_t *rec)
+{
+	uint32_t step;
+
+	slot_state_lock_acquire();
+	runtime_of(rec)->load_progress = now_us();
+	step = ++rec->claim.load_step;
+	slot_state_lock_release();
+	zzapp_xport_cb_put(rec, AAR_CB_PROGRESS_LO, step);
+	zzapp_xport_cb_put(rec, AAR_CB_PROGRESS_HI, 0U);
+}
+
 static void run_deferred(zzapp_rec_t *rec)
 {
 	struct zzapp_service_runtime *state = runtime_of(rec);
@@ -8420,6 +8434,12 @@ static void run_deferred(zzapp_rec_t *rec)
 			break;
 		}
 		rc = zzapp_loader_chunk(off, load.ptr, n);
+		if (rc == ZZAPP_LOADER_IN_PROGRESS) {
+			/* The loader took a step of its own (the image frames,
+			 * the head bytes); the chunk runs again next pass. */
+			note_load_step(rec);
+			return;
+		}
 		if (rc == AAR_OK) {
 			slot_state_lock_acquire();
 			if (!defer_cancelled(defer) &&
@@ -8439,14 +8459,7 @@ static void run_deferred(zzapp_rec_t *rec)
 		}
 		rc = zzapp_loader_end();
 		if (rc == ZZAPP_LOADER_IN_PROGRESS) {
-			uint32_t step;
-
-			slot_state_lock_acquire();
-			state->load_progress = now_us();
-			step = ++rec->claim.load_step;
-			slot_state_lock_release();
-			zzapp_xport_cb_put(rec, AAR_CB_PROGRESS_LO, step);
-			zzapp_xport_cb_put(rec, AAR_CB_PROGRESS_HI, 0U);
+			note_load_step(rec);
 			return;
 		}
 		if (rc == AAR_E_PROFILE)
@@ -8461,7 +8474,7 @@ static void run_deferred(zzapp_rec_t *rec)
 			zzapp_xport_cb_put64(rec, AAR_CB_LOAD_BASE_HI,
 					     zzapp_loader_card());
 		/* A failed LOAD_END ends the claim: the loader dropped its
-		 * frames and staging, and the record goes through retire. */
+		 * frames and buffers, and the record goes through retire. */
 		if (rc != AAR_OK)
 			end_claim = 1;
 		break;
@@ -8525,7 +8538,8 @@ static zzapp_rec_t *pick_deferred(void)
 		defer = &runtime_of(rec)->defer;
 		if (defer->state == DEFER_POSTED ||
 		    (defer->state == DEFER_RUNNING &&
-		     defer->opcode == ZZAPP_OP_LOAD_END)) {
+		     (defer->opcode == ZZAPP_OP_LOAD_CHUNK ||
+		      defer->opcode == ZZAPP_OP_LOAD_END))) {
 			defer->state = DEFER_RUNNING;
 			deferred_poll_cursor = idx + 1U;
 			found = rec;
