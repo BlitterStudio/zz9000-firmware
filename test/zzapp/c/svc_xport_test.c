@@ -1891,6 +1891,64 @@ static void test_async_file_tickets(void)
 	(void)rec;
 }
 
+/* A file call whose data block fell back to a smaller one under the shared
+ * limit keeps that block for all of its chunks: one allocation per call, for
+ * synchronous reads and writes and for an asynchronous read. */
+static void test_file_fallback_block_is_kept(void)
+{
+	const uint32_t chunks = 6U;
+	const uint32_t len = chunks * ZZAPP_XPORT_DATA_MAX;
+	client_t c;
+	zzapp_rec_t *rec;
+	aar_request req;
+	uint32_t handle, n, allocs, reads, ticket = 0U, i;
+	int32_t status = 0;
+	uint8_t *big = malloc(len);
+	int fd;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	CHECK(big != NULL);
+	if (!big)
+		return;
+	cl.file_size = len;
+	fd = zzapp_svc_file_open("Work:a", AAR_FILE_READ | AAR_FILE_WRITE);
+	CHECK(fd == ZZAPP_FD_BASE);
+	/* Room for one 256 KiB block and no larger one. */
+	zzapp_xport_set_shared_limit(rec, zzapp_xport_shared_used(rec) +
+				     ZZAPP_XPORT_DATA_MAX);
+
+	allocs = heap.allocs;
+	reads = cl.nreq[AAR_OP_FILE_READ];
+	CHECK(zzapp_svc_file_read(fd, big, len, &n) == AAR_OK && n == len);
+	CHECK(cl.nreq[AAR_OP_FILE_READ] - reads == chunks);
+	CHECK(heap.allocs - allocs == 1U);
+	for (i = 0U; i < len; i += 4099U)
+		CHECK(big[i] == (uint8_t)(i * 7U + 3U));
+
+	allocs = heap.allocs;
+	CHECK(zzapp_svc_file_write(fd, big, len, &n) == AAR_OK && n == len);
+	CHECK(heap.allocs - allocs == 1U);
+
+	cl.file_pos = 0U;
+	allocs = heap.allocs;
+	CHECK(zzapp_svc_file_read_async(fd, big, len, &ticket) == AAR_OK);
+	for (i = 0U; i < chunks; i++) {
+		CHECK(take_file_request(&c, &req) &&
+		      req.buf_len == ZZAPP_XPORT_DATA_MAX);
+		client_handle(&c, &req);
+		CHECK(zzapp_svc_file_collect(ticket, &status, &n) ==
+		      (i + 1U < chunks ? AAR_E_BUSY : AAR_OK));
+	}
+	CHECK(status == AAR_OK && n == len);
+	CHECK(heap.allocs - allocs == 1U);
+
+	zzapp_xport_set_shared_limit(rec, 0U);
+	free(big);
+	CHECK(zzapp_svc_file_close(fd) == AAR_OK);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
 static void test_async_file_abandon(void)
 {
 	for (int stop = 0; stop <= 1; stop++) {
@@ -6653,6 +6711,7 @@ int main(void)
 	test_message_requester_stop();
 	test_file_timeout();
 	test_async_file_tickets();
+	test_file_fallback_block_is_kept();
 	test_async_file_abandon();
 	test_sq_full();
 	test_console();

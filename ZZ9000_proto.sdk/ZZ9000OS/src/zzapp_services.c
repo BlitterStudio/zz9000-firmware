@@ -257,6 +257,7 @@ struct zzapp_file_io {
 	uint32_t ticket, serial;
 	uint32_t len, count, chunk;
 	uint32_t posted_us;           /* when the chunk's request went out */
+	uint32_t cap;                 /* the data block the call got first */
 	int fd;
 	int32_t result;
 	uint16_t op;
@@ -2106,6 +2107,17 @@ static uint32_t file_block_want(uint32_t left)
 	return left < ZZAPP_XPORT_FILE_DATA_MAX ? left : ZZAPP_XPORT_FILE_DATA_MAX;
 }
 
+/* As file_block_want, but never more than `cap`, the block the call already
+ * got (0 before its first chunk): a call that fell back to a smaller block
+ * keeps it, instead of failing the larger allocation and allocating the
+ * fallback again for every chunk. */
+static uint32_t file_block_cap(uint32_t left, uint32_t cap)
+{
+	uint32_t want = file_block_want(left);
+
+	return cap != 0U && want > cap ? cap : want;
+}
+
 static uint32_t file_chunk_of(const struct zzapp_service_runtime *state, int fd)
 {
 	int ix = id_index(fd, ZZAPP_ID_COUNT);
@@ -2181,10 +2193,12 @@ static int file_async_post(zzapp_rec_t *rec, struct zzapp_file_io *io)
 		return rc < 0 ? rc : AAR_E_BUSY;
 	if (chunk > file_chunk_of(runtime_of(rec), io->fd))
 		chunk = file_chunk_of(runtime_of(rec), io->fd);
-	rc = zzapp_xport_data_reserve_upto(rec, file_block_want(io->len - io->count),
+	rc = zzapp_xport_data_reserve_upto(rec,
+					    file_block_cap(io->len - io->count, io->cap),
 					    &data);
 	if (rc != AAR_OK)
 		return rc;
+	io->cap = data.bytes;
 	if (chunk > data.bytes)
 		chunk = data.bytes;
 	if (io->op == AAR_OP_FILE_WRITE && io->count != 0U &&
@@ -2597,6 +2611,7 @@ static int file_read_chunks(zzapp_rec_t *rec, int fd, uint8_t *dst,
 {
 	struct zzapp_service_runtime *state = runtime_of(rec);
 	uint32_t got = 0U;
+	uint32_t cap = 0U;
 
 	while (got < len) {
 		zzapp_xport_buf_t data;
@@ -2609,9 +2624,11 @@ static int file_read_chunks(zzapp_rec_t *rec, int fd, uint8_t *dst,
 
 		if (chunk > file_chunk_of(state, fd))
 			chunk = file_chunk_of(state, fd);
-		rc = zzapp_xport_data_reserve_upto(rec, file_block_want(len - got), &data);
+		rc = zzapp_xport_data_reserve_upto(rec, file_block_cap(len - got, cap),
+						    &data);
 		if (rc != AAR_OK)
 			return rc;
+		cap = data.bytes;
 		if (chunk > data.bytes)
 			chunk = data.bytes;
 		args[AAR_A_FILE_FD] = (uint32_t)fd;
@@ -2639,6 +2656,7 @@ static int file_write_chunks(zzapp_rec_t *rec, int fd, const uint8_t *src,
 {
 	struct zzapp_service_runtime *state = runtime_of(rec);
 	uint32_t got = 0U;
+	uint32_t cap = 0U;
 
 	while (got < len) {
 		zzapp_xport_buf_t data;
@@ -2651,9 +2669,11 @@ static int file_write_chunks(zzapp_rec_t *rec, int fd, const uint8_t *src,
 
 		if (chunk > file_chunk_of(state, fd))
 			chunk = file_chunk_of(state, fd);
-		rc = zzapp_xport_data_reserve_upto(rec, file_block_want(len - got), &data);
+		rc = zzapp_xport_data_reserve_upto(rec, file_block_cap(len - got, cap),
+						    &data);
 		if (rc != AAR_OK)
 			return rc;
+		cap = data.bytes;
 		if (chunk > data.bytes)
 			chunk = data.bytes;
 		memcpy(data.ptr, src + got, chunk);
