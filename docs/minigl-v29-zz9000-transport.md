@@ -721,7 +721,10 @@ dot3 ignores both the RGB and alpha scales. Cube lookups use
 the face table of GL 1.3 with clamp-to-edge inside a face (`WRAP_R` is
 stored and has no effect). Anisotropic filtering takes up to
 `ceil(rho_max / rho_min)` samples along the major axis, capped by the texture
-limit, and picks the level from `rho_max` divided by the sample count.
+limit, and picks the level from `rho_max` divided by the sample count. A
+ratio less than 1/4096 of itself above a whole number counts as that number:
+the two axes of a footprint the texture covers evenly come out of the planes
+a rounding error apart, and one sample more would read a level finer.
 Mirrored repeat mirrors the coordinate and then clamps the texel index to the
 edge. Lines and points use a one texel footprint.
 

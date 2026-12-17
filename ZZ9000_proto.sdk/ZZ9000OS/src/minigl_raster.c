@@ -3540,9 +3540,15 @@ static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, u
         float rho2 = rmax2;
 
         if (eu->max_aniso > 1.0f && rmax2 > 1.0f) {
+            /* The axes of an even footprint come out of the planes a
+             * rounding error apart (a ratio of 1 + 2^-23): a ratio less than
+             * 1/4096 of itself above a whole number counts as that number,
+             * or such a square would take two samples and read a level
+             * finer. */
             float ratio = rmin2 > 0.0f ? sqrtf(rmax2 / rmin2) : 1.0e6f;
             unsigned limit = (unsigned)eu->max_aniso;
-            unsigned n = ratio > (float)limit ? limit : (unsigned)ceilf(ratio);
+            unsigned n = ratio > (float)limit ? limit :
+                         (unsigned)ceilf(ratio * (1.0f - 1.0f / 4096.0f));
 
             if (n > 1U) {
                 samples = n;
