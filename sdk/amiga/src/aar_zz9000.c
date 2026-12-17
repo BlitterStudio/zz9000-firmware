@@ -460,7 +460,7 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	struct zz_claim *zc = claim_of(c);
 	uint8_t req[ZZAPP_MAILBOX_PAYLOAD_BYTES];
 	aar_zz_reply reply;
-	uint32_t token, size;
+	uint32_t token, size, caps, most;
 	volatile uint8_t *ptr;
 	int rc;
 
@@ -471,8 +471,16 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	if (opts && (opts->client_caps & ~AAR_CCAP_KNOWN))
 		return AAR_E_INVAL;
 	*reason = AAR_REASON_NONE;
+	/* The large load buffer lets AARLoadFile pass the image in 4 MiB
+	 * chunks, one LOAD_CHUNK call each. Older firmware refuses the bit,
+	 * so it goes only to a card that offers the buffer. */
+	caps = client_caps_of(opts);
+	if (s->caps & ZZAPP_CAP_LOAD_LARGE)
+		caps |= ZZAPP_CLIENT_LOAD_LARGE;
+	most = (caps & ZZAPP_CLIENT_LOAD_LARGE) ? ZZAPP_CHUNK_MAX_LARGE :
+						  ZZAPP_CHUNK_MAX;
 	memset(req, 0, sizeof(req));
-	zzapp_build_load_begin_request(req, c->handle, client_caps_of(opts));
+	zzapp_build_load_begin_request(req, c->handle, caps);
 	rc = claim_call(s, c, ZZAPP_OP_LOAD_BEGIN, req, sizeof(req), 1, &reply);
 	if (rc != AAR_OK)
 		return refusal(rc, &reply, reason);
@@ -482,7 +490,7 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	size = be32(reply.payload + ZZAPP_LOAD_REPLY_SIZE);
 	zc->chunk_max = be32(reply.payload + ZZAPP_LOAD_REPLY_CHUNK_MAX);
 	zc->argv_off = be32(reply.payload + ZZAPP_LOAD_REPLY_ARGV_OFF);
-	if (zc->chunk_max == 0u || zc->chunk_max > ZZAPP_CHUNK_MAX ||
+	if (zc->chunk_max == 0u || zc->chunk_max > most ||
 	    zc->chunk_max > zc->argv_off ||
 	    zc->argv_off > size || size - zc->argv_off < ZZAPP_LOAD_ARGV_BYTES)
 		return AAR_E_IO;
