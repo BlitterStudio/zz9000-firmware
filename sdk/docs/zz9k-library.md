@@ -344,7 +344,7 @@ What a caller has to know:
   does bookkeeping: the pages stay cache-inhibited, because restoring them
   costs about 0.7 s per range.
 - The ZZ9000 extension table, `AARExt(AAR_PLATFORM_ZZ9000,
-  AAR_EXT_ZZ9000_CLIENT)`, ends with `surface_alloc(bytes, &handle, &ptr)` and
+  AAR_EXT_ZZ9000_CLIENT)`, has `surface_alloc(bytes, &handle, &ptr)` and
   `surface_free(handle)`. They return a stable, host-visible, cache-inhibited
   block of the card's shared heap (`ZZ9KAllocShared` of the `zz9k.library` the
   platform layer already holds) for a window or scaling surface. Its address
@@ -353,7 +353,10 @@ What a caller has to know:
   is granule-aligned and the contents are cleared, so an alias of it exposes
   nothing else. The card does not know about aliases a caller makes: free the
   handle after releasing them. A handle left open is reclaimed when the
-  library closes `zz9k.library`.
+  library closes `zz9k.library`. The table ends with `surface_can_copy`,
+  `surface_copy` and `scanout_blank_in`, which `aar-run` uses to show a
+  window frame; see
+  [Card-local window copies](../../docs/app-runtime.md#card-local-window-copies).
 - `AARInfo.groups` follows the capability word of the card's `QUERY`, so it
   equals what `aar_get_info` reports to an app on that card, including
   `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's

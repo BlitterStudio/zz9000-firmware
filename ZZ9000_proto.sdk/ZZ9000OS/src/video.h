@@ -254,6 +254,9 @@ uint16_t video_scanout_format_query(uint16_t *present);
 /* Runtime RTG scanout-geometry diagnostics (config keys 21-25):
  * value of a diagnostic key from the last video_mode_init snapshot. */
 uint16_t video_rtg_diag_value(uint16_t key, uint16_t *present);
+/* Low word of REG_ZZ_AAR_SCANOUT_BLANK for a zstate sampled in core 0's
+ * main loop (scanout_blank.h). Call only from core 0. */
+uint16_t video_scanout_blank_in_us(uint32_t zstate);
 void isr_video(void *dummy);
 void video_mode_init(int mode, int scalemode, int colormode);
 void video_set_dpms(uint8_t level);

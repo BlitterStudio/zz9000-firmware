@@ -10,6 +10,7 @@
  * lock replays the previous output, and retries succeed.
  */
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #include "xparameters.h"
 #include "xil_printf.h"
@@ -100,6 +101,8 @@ void zzapp_services_display_vblank(uint32_t scanout_address)
 	(void)scanout_address;
 }
 void amiga_interrupt_set(uint32_t bit) { (void)bit; }
+static XTime global_timer;
+void XTime_GetTime(XTime *time) { *time = global_timer; }
 
 void test_xil_out32(uintptr_t address, uint32_t value)
 {
@@ -613,6 +616,74 @@ static void test_rtg_handoff_and_sprite_requests(void)
 	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((36U << 16) | 63U));
 	for (uint32_t i = 0; i < page_size; ++i)
 		assert(page[i] == 0x6cU);
+}
+
+/* REG_ZZ_AAR_SCANOUT_BLANK times the next blank from the RTG vblank
+ * interrupt of the mode the driver set. That interrupt comes after the
+ * front porch and the visible part of the vsync line; the split-line
+ * interrupt, inside the picture, does not move the blank. */
+static void test_scanout_blank(void)
+{
+	const struct zz_video_mode *m = &preset_video_modes[ZZVMODE_800x600];
+	const double frame_us = (double)m->hmax * m->vmax * 1e6 / m->phz;
+	const double delay_us = ((double)(m->vstart - m->vres) * m->hmax +
+				 m->hres) * 1e6 / m->phz;
+	const XTime irq = 1000ULL * COUNTS_PER_SECOND;
+	const struct zz_video_mode *s = &preset_video_modes[ZZVMODE_640x480];
+	const double short_frame_us = (double)s->hmax * s->vmax * 1e6 / s->phz;
+	const double short_delay_us = ((double)(s->vstart - s->vres) * s->hmax +
+				       s->hres) * 1e6 / s->phz;
+
+	vs.split_request_pos = 0;
+	global_timer = irq;
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	assert(video_scanout_blank_in_us(1U << 21) == 0);
+
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+	global_timer = irq + COUNTS_PER_SECOND / 1000U;
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (frame_us - delay_us - 1000.0)) <= 1.0);
+	assert(video_scanout_blank_in_us(1U << 21) == 0);
+	assert(video_scanout_blank_in_us(1U << 23) ==
+	       ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+
+	/* The next vblank programs a split line; its interrupt comes 10 ms
+	 * into the following frame and takes the line out again. */
+	vs.split_request_pos = 300;
+	global_timer = irq + (XTime)(frame_us * COUNTS_PER_SECOND / 1e6);
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 300U);
+	vs.split_request_pos = 0;
+	videocap_zstate = 0;
+	global_timer += COUNTS_PER_SECOND / 100U;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0);
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (frame_us - delay_us - 10000.0)) <= 1.0);
+	videocap_zstate = 1U << 21;
+
+	/* A new mode has a new phase: unknown until its first blank. A split
+	 * line set in the taller mode is below the new picture: its interrupt
+	 * comes inside the blank and reads as vblank, so the value stays
+	 * unknown until the frame work takes the line out. */
+	vs.split_request_pos = 590;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND / 100U;
+	isr_video(NULL);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (short_frame_us - short_delay_us - 1000.0)) <= 1.0);
+	vs.split_request_pos = 0;
 }
 
 /* One output frame as the video interrupt sees it: the split-line
@@ -1499,6 +1570,7 @@ int main(void)
 	test_scanout_format();
 	test_rtg_handoff_and_sprite_requests();
 	test_split_line_frame_work();
+	test_scanout_blank();
 	test_gamma_boot();
 
 	puts("video mode switch: PASS");
