@@ -4667,7 +4667,8 @@ static void backend_polygon_offset(const MiniGLRixBackend *backend,
  * `may_reject` is set.  Once a continuing flush has submitted part of the
  * draw, a CPU redraw would draw that part twice, so such a triangle then
  * keeps what the draw did before backend_tile_texcoords existed: the legacy
- * adjustment, or the scaling of a GL_COMBINE draw. */
+ * adjustment, or the scaling of a GL_COMBINE draw.  backend_add_triangle
+ * first tries such a triangle in rectangles (backend_split_regions). */
 static int backend_prepare_texcoords(uint16_t wrap_s, uint16_t wrap_t, int combine,
                                      int may_reject, RixVertex *v, unsigned count)
 {
@@ -4825,11 +4826,260 @@ static void backend_apply_edge_rules(RixTriangle *triangle, uint8_t rules)
     }
 }
 
+/* A repeating triangle with unit Q that spans more repeats than the TMU holds
+ * is drawn as the same triangle several times, each descriptor's bounding box
+ * cut to one rectangle of its own and the texture coordinates moved by whole
+ * repeats for that rectangle (backend_split_regions).  The edges stay those of
+ * the whole triangle and the rectangles partition its bounding box, so every
+ * sample is covered exactly as before, once.  At most this many rectangles. */
+#define BACKEND_REGIONS_MAX 64U
+
+typedef struct BackendRegion {
+    RixScissor rect;
+    float shift_s, shift_t, shift_s1, shift_t1;
+} BackendRegion;
+
+static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                                const BackendRegion *region);
+
+/* A pass that repeats on both axes with unit Q at every vertex. */
+static int backend_unit_repeat(uint16_t wrap_s, uint16_t wrap_t, const RixVertex *v)
+{
+    return wrap_s == GL_REPEAT && wrap_t == GL_REPEAT &&
+           v[0].q == 1.0f && v[1].q == 1.0f && v[2].q == 1.0f;
+}
+
+/* Centres such a pass as backend_tile_texcoords does and returns 0, or
+ * returns 1 with `v` unchanged when the pass spans more repeats than that can
+ * centre (backend_prepare_texcoords would refuse it or leave it to the legacy
+ * adjustment).  Centring twice changes nothing, so prepare may follow. */
+static int backend_repeat_too_wide(uint16_t wrap_s, uint16_t wrap_t, RixVertex *v)
+{
+    return backend_unit_repeat(wrap_s, wrap_t, v) && !backend_tile_texcoords(wrap_s, wrap_t, v, 3U);
+}
+
+typedef struct BackendClipVertex {
+    float x, y, b[3];
+} BackendClipVertex;
+
+/* Sutherland-Hodgman against one side: keep where sign * (coordinate - at)
+ * >= 0 on axis 0 (x) or 1 (y). */
+static unsigned backend_clip_side(const BackendClipVertex *in, unsigned count,
+                                  BackendClipVertex *out, unsigned axis, float at, float sign)
+{
+    unsigned i, n = 0U;
+
+    for (i = 0U; i < count; ++i) {
+        const BackendClipVertex *p = &in[i], *q = &in[(i + 1U) % count];
+        float dp = sign * ((axis == 0U ? p->x : p->y) - at);
+        float dq = sign * ((axis == 0U ? q->x : q->y) - at);
+
+        if (dp >= 0.0f)
+            out[n++] = *p;
+        if ((dp >= 0.0f) != (dq >= 0.0f)) {
+            float f = dp / (dp - dq);
+            unsigned k;
+
+            out[n].x = p->x + (q->x - p->x) * f;
+            out[n].y = p->y + (q->y - p->y) * f;
+            for (k = 0U; k < 3U; ++k)
+                out[n].b[k] = p->b[k] + (q->b[k] - p->b[k]) * f;
+            ++n;
+        }
+    }
+    return n;
+}
+
+/* The range of s / q and t / q the triangle `v` takes at the samples of the
+ * pixel rectangle [x0, x1) x [y0, y1) (descriptor space, samples at the
+ * integer positions): the triangle clipped to the samples' box in screen
+ * space, and the projective coordinates at the corners of what remains,
+ * where a ratio of two planes takes its extremes.  range[] is min s, max s,
+ * min t, max t.  Returns 0 when nothing is left, -1 when a coordinate is not
+ * finite there. */
+static int backend_region_range(const RixVertex *v, int x0, int y0, int x1, int y1,
+                                float range[4])
+{
+    BackendClipVertex poly[2][10];
+    unsigned count = 3U, i, k;
+
+    for (i = 0U; i < 3U; ++i) {
+        poly[0][i].x = v[i].x;
+        poly[0][i].y = v[i].y;
+        for (k = 0U; k < 3U; ++k)
+            poly[0][i].b[k] = i == k ? 1.0f : 0.0f;
+    }
+    count = backend_clip_side(poly[0], count, poly[1], 0U, (float)x0, 1.0f);
+    count = count != 0U ? backend_clip_side(poly[1], count, poly[0], 0U, (float)(x1 - 1), -1.0f) : 0U;
+    count = count != 0U ? backend_clip_side(poly[0], count, poly[1], 1U, (float)y0, 1.0f) : 0U;
+    count = count != 0U ? backend_clip_side(poly[1], count, poly[0], 1U, (float)(y1 - 1), -1.0f) : 0U;
+    if (count == 0U)
+        return 0;
+    range[0] = range[2] = INFINITY;
+    range[1] = range[3] = -INFINITY;
+    for (i = 0U; i < count; ++i) {
+        const float *b = poly[0][i].b;
+        float q = b[0] * v[0].q * v[0].w + b[1] * v[1].q * v[1].w + b[2] * v[2].q * v[2].w;
+        float s = (b[0] * v[0].s * v[0].w + b[1] * v[1].s * v[1].w + b[2] * v[2].s * v[2].w) / q;
+        float t = (b[0] * v[0].t * v[0].w + b[1] * v[1].t * v[1].w + b[2] * v[2].t * v[2].w) / q;
+
+        if (!isfinite(s) || !isfinite(t))
+            return -1;
+        range[0] = fminf(range[0], s);
+        range[1] = fmaxf(range[1], s);
+        range[2] = fminf(range[2], t);
+        range[3] = fmaxf(range[3], t);
+    }
+    return 1;
+}
+
+/* Whether one pass of the triangle fits the TMU in the rectangle, centred:
+ * half its span of s / q and t / q within what backend_tile_texcoords
+ * allows.  The whole repeats to subtract go to shift[]. */
+static int backend_region_pass_fits(const RixVertex *v, int x0, int y0, int x1, int y1,
+                                    float shift[2])
+{
+    float range[4];
+    float limit = v[0].w == v[1].w && v[1].w == v[2].w ? BACKEND_TEXCOORD_REPEAT_FLAT :
+                                                         BACKEND_TEXCOORD_REPEAT;
+    int covered = backend_region_range(v, x0, y0, x1, y1, range);
+
+    shift[0] = shift[1] = 0.0f;
+    if (covered <= 0)
+        return covered == 0;
+    if (!(range[1] - range[0] <= 2.0f * limit) || !(range[3] - range[2] <= 2.0f * limit))
+        return 0;
+    shift[0] = roundf(0.5f * (range[0] + range[1]));
+    shift[1] = roundf(0.5f * (range[2] + range[3]));
+    return 1;
+}
+
+/* The rectangles of backend_split_regions: [x0, x1) x [y0, y1) when both
+ * repeating passes fit there, else its halves across its longer side.
+ * Returns 0 when a rectangle of one sample does not fit or there would be
+ * more than BACKEND_REGIONS_MAX of them. */
+static int backend_collect_regions(const RixVertex *v, const RixVertex *v1, int x0, int y0,
+                                   int x1, int y1, BackendRegion *regions, unsigned *count)
+{
+    float shift[2] = { 0.0f, 0.0f }, shift1[2] = { 0.0f, 0.0f };
+
+    if ((v == NULL || backend_region_pass_fits(v, x0, y0, x1, y1, shift)) &&
+        (v1 == NULL || backend_region_pass_fits(v1, x0, y0, x1, y1, shift1))) {
+        BackendRegion *region;
+
+        if (*count == BACKEND_REGIONS_MAX)
+            return 0;
+        region = &regions[(*count)++];
+        region->rect = (RixScissor){ (uint16_t)x0, (uint16_t)y0, (uint16_t)x1, (uint16_t)y1, 1U };
+        region->shift_s = shift[0];
+        region->shift_t = shift[1];
+        region->shift_s1 = shift1[0];
+        region->shift_t1 = shift1[1];
+        return 1;
+    }
+    if (x1 - x0 <= 1 && y1 - y0 <= 1)
+        return 0;
+    if (x1 - x0 >= y1 - y0) {
+        int mid = x0 + (x1 - x0) / 2;
+
+        return backend_collect_regions(v, v1, x0, y0, mid, y1, regions, count) &&
+               backend_collect_regions(v, v1, mid, y0, x1, y1, regions, count);
+    }
+    {
+        int mid = y0 + (y1 - y0) / 2;
+
+        return backend_collect_regions(v, v1, x0, y0, x1, mid, regions, count) &&
+               backend_collect_regions(v, v1, x0, mid, x1, y1, regions, count);
+    }
+}
+
+/* rix_setup.c's rix_fixed_coordinate: RasterIX's 1/32-pixel vertex grid. */
+static int32_t backend_fixed_coordinate(float value)
+{
+    return (int32_t)(value * 32.0f + 0.5f);
+}
+
+/* Draws a/b/c, whose descriptor-space vertices are `v` (and `v1` for the
+ * texture of a second pass), as one descriptor per rectangle of
+ * backend_collect_regions over the pixels setup would visit: its bounding
+ * box, cut to the op's scissor and the target.  Returns -1, with nothing
+ * recorded, when the rectangles do not fit; otherwise what recording them
+ * returned. */
+static int backend_split_regions(MiniGLRixBackend *backend, const MiniGLRixRecordedOp *op,
+                                 const MiniGLRixVertex *a, const MiniGLRixVertex *b,
+                                 const MiniGLRixVertex *c, const RixVertex *v,
+                                 const RixVertex *v1)
+{
+    BackendRegion regions[BACKEND_REGIONS_MAX];
+    int32_t min_x = INT32_MAX, min_y = INT32_MAX, max_x = INT32_MIN, max_y = INT32_MIN;
+    int x0, y0, x1, y1;
+    unsigned count = 0U, i;
+
+    for (i = 0U; i < 3U; ++i) {
+        int32_t fx = backend_fixed_coordinate(v[i].x), fy = backend_fixed_coordinate(v[i].y);
+
+        min_x = fx < min_x ? fx : min_x;
+        min_y = fy < min_y ? fy : min_y;
+        max_x = fx > max_x ? fx : max_x;
+        max_y = fy > max_y ? fy : max_y;
+    }
+    x0 = (min_x + 16) >> 5;
+    y0 = (min_y + 16) >> 5;
+    x1 = (max_x + 48) >> 5;
+    y1 = (max_y + 48) >> 5;
+    if (op->scissor.enabled) {
+        x0 = x0 > op->scissor.start_x ? x0 : op->scissor.start_x;
+        y0 = y0 > op->scissor.start_y ? y0 : op->scissor.start_y;
+        x1 = x1 < op->scissor.end_x ? x1 : op->scissor.end_x;
+        y1 = y1 < op->scissor.end_y ? y1 : op->scissor.end_y;
+    }
+    x0 = x0 > 0 ? x0 : 0;
+    y0 = y0 > 0 ? y0 : 0;
+    x1 = x1 < (int)backend->width ? x1 : (int)backend->width;
+    y1 = y1 < (int)backend->height ? y1 : (int)backend->height;
+    if (x0 >= x1 || y0 >= y1) {
+        minigl_profile_count(MGLP_N_CULLED, 1U);
+        return 1;
+    }
+    if (!backend_collect_regions(v, v1, x0, y0, x1, y1, regions, &count))
+        return -1;
+    for (i = 0U; i < count; ++i)
+        if (!backend_add_triangle(backend, a, b, c, &regions[i]))
+            return 0;
+    return 1;
+}
+
+/* A pass drawn in one rectangle of backend_split_regions: the whole repeats
+ * of the rectangle subtracted, then s, t and q scaled by a power of two when
+ * the vertices still reach beyond 4, as backend_tile_texcoords does. */
+static void backend_region_texcoords(RixVertex *v, float shift_s, float shift_t)
+{
+    float extent = 0.0f;
+    unsigned i;
+
+    for (i = 0U; i < 3U; ++i) {
+        v[i].s -= shift_s;
+        v[i].t -= shift_t;
+        extent = fmaxf(extent, fmaxf(fabsf(v[i].s), fabsf(v[i].t)));
+    }
+    if (extent > 4.0f)
+        backend_scale_texcoords(v, 3U, extent);
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
                                     const MiniGLRixVertex *c)
 {
+    return backend_add_triangle(backend, a, b, c, NULL);
+}
+
+static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                                const BackendRegion *region)
+{
+    int texture1_pass;
     uint32_t c_setup;
     RixVertex vertices[3];
     RixVertex texture1_vertices[3];
@@ -4875,13 +5125,6 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         vertices[2] = (RixVertex){c->x - 0.5f, top - c->y, zc, c->reciprocal_w * op->fog_w_scale,
                                   c->rgba, c->s, c->t, c->q};
         backend_polygon_offset(backend, &op->state, vertices);
-        if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
-                                       op->state.rix_combine_inputs != 0U,
-                                       !backend->draw_submitted, vertices, 3U) ||
-            (__builtin_expect(op->cube != 0U, 0) && !backend_scale_cube_coords(vertices, 3U))) {
-            backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
-            return 0;
-        }
     }
     if (passes == 2U) {
         texture1_vertices[0] = vertices[0];
@@ -4904,11 +5147,53 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
             texture1_vertices[2].s = c->s1;
             texture1_vertices[2].t = c->t1;
             texture1_vertices[2].q = c->q1;
-            if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
-                                           !backend->draw_submitted, texture1_vertices, 3U)) {
-                backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
-                return 0;
-            }
+        }
+    }
+    texture1_pass = passes == 2U && !op->secondary;
+    if (region == NULL && backend->edge_rules == 0U &&
+        (backend_repeat_too_wide(op->wrap_s, op->wrap_t, vertices) ||
+         (texture1_pass && backend_repeat_too_wide(op->texture1_wrap_s, op->texture1_wrap_t,
+                                                   texture1_vertices)))) {
+        /* The rectangles are fitted to the coordinates as the application
+         * gave them: one pass may already be centred above. */
+        RixVertex raw[3], raw1[3];
+        const MiniGLRixVertex *in[3] = { a, b, c };
+        unsigned i;
+        int split;
+
+        for (i = 0U; i < 3U; ++i) {
+            raw[i] = raw1[i] = vertices[i];
+            raw[i].s = in[i]->s;
+            raw[i].t = in[i]->t;
+            raw[i].q = in[i]->q;
+            raw1[i].s = in[i]->s1;
+            raw1[i].t = in[i]->t1;
+            raw1[i].q = in[i]->q1;
+        }
+        split = backend_split_regions(
+            backend, op, a, b, c, backend_unit_repeat(op->wrap_s, op->wrap_t, raw) ? raw : NULL,
+            texture1_pass && backend_unit_repeat(op->texture1_wrap_s, op->texture1_wrap_t, raw1) ?
+                raw1 : NULL);
+        if (split >= 0)
+            return split;
+    }
+    if (region != NULL && backend_unit_repeat(op->wrap_s, op->wrap_t, vertices))
+        backend_region_texcoords(vertices, region->shift_s, region->shift_t);
+    else if (!backend_prepare_texcoords(op->wrap_s, op->wrap_t,
+                                        op->state.rix_combine_inputs != 0U,
+                                        !backend->draw_submitted, vertices, 3U) ||
+             (__builtin_expect(op->cube != 0U, 0) && !backend_scale_cube_coords(vertices, 3U))) {
+        backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+        return 0;
+    }
+    if (texture1_pass) {
+        if (region != NULL &&
+            backend_unit_repeat(op->texture1_wrap_s, op->texture1_wrap_t, texture1_vertices))
+            backend_region_texcoords(texture1_vertices, region->shift_s1, region->shift_t1);
+        else if (!backend_prepare_texcoords(op->texture1_wrap_s, op->texture1_wrap_t, 0,
+                                            !backend->draw_submitted, texture1_vertices, 3U)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_TEXTURE1;
+            return 0;
         }
     }
     /* The triangle words are known before setup runs; when the current
@@ -4939,7 +5224,7 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
         in_place = 0;
     }
     if (!rix_setup_triangle(triangle, &vertices[0], &vertices[1], &vertices[2],
-                            &op->scissor)) {
+                            region != NULL ? &region->rect : &op->scissor)) {
         minigl_profile_geom_add_cycles(MGLP_GEOM_SETUP, c_setup);
         /* Zero area at RasterIX's 1/32-pixel precision, or no pixel inside
          * the scissor: the engine would draw nothing. Failing here aborted

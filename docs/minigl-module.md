@@ -610,12 +610,24 @@ one row and one column of pixels. When the whole-tile subtraction of setup
 would leave a coordinate above 6 in magnitude, the firmware subtracts the
 whole repeats of the triangle's centre instead and scales S, T and Q together
 by a power of two. A triangle that still reaches more than 27 repeats from its
-centre (15 when w differs between its vertices) sends its draw to the CPU. A
-draw too large for one command buffer is submitted in parts while it is
-recorded, and the CPU cannot redraw only the rest of it. When such a triangle
-comes after the first part has gone to RasterIX, it is drawn there with the
-whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q scaled by a
-power of two), and its texture can jump where the planes wrap.
+centre (15 when w differs between its vertices) is drawn as several
+descriptors of the same triangle, each with its bounding box cut to one
+rectangle and its coordinates centred on the repeats the triangle takes there.
+The rectangles halve the triangle's bounding box (cut to the scissor and the
+target) across its longer side until the coordinates at the corners of the
+triangle's part in each rectangle fit. The edges stay the triangle's and the
+rectangles do not overlap, so every pixel is covered as before, once, with the
+same colour, depth and texture coordinate up to whole repeats. GLBench 1.0's
+lake, one quad repeating 24 times across and 40 times into the distance, is
+drawn this way. Both passes of a lightmap draw use the same rectangles, each
+centred on its own coordinates.
+
+A triangle that would need more than 64 rectangles sends its draw to the
+CPU. A draw too large for one command buffer is submitted in parts while it
+is recorded, and the CPU cannot redraw only the rest of it. When such a
+triangle comes after the first part has gone to RasterIX, it is drawn there
+with the whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q
+scaled by a power of two), and its texture can jump where the planes wrap.
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
