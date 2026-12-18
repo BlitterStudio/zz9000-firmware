@@ -4961,7 +4961,8 @@ static void test_display_card_scaled(void)
 	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
 
 	/* A blocking VSYNC flip starts at a blank of the named screen, unless
-	 * the app has just waited for one; an async flip does not wait. */
+	 * the app has just waited for one, and that blank serves one flip
+	 * only; an async flip does not wait. */
 	CHECK(zzapp_services_scale_target(&t) == 1);
 	cl.open_caps = AAR_DISPCAP_SCALED | AAR_DISP_REPLY_SCANOUT;
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE |
@@ -4973,13 +4974,26 @@ static void test_display_card_scaled(void)
 	yields = cl.yields;
 	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
 	CHECK(cl.yields >= yields + 3U && zzapp_test_scaled_count == drawn + 1U);
+	/* Two fast flips wait for two blanks: the one the first flip waited
+	 * for is not a blank the app waited for. */
+	cl.blank_at_yield = cl.yields + 2U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 2U);
 	cl.blank_at_yield = 0U;
 	CHECK(wait_blank_at(SCREEN, 50000U) == AAR_OK);
 	yields = cl.yields;
 	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
-	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 2U);
-	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
 	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 3U);
+	/* The app's blank is used up: the next flip waits again. */
+	cl.blank_at_yield = cl.yields + 2U;
+	cl.blank_addr = SCREEN;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 4U);
+	cl.blank_at_yield = 0U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 5U);
 	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
 
 	/* An Amiga reset forgets every named target. */

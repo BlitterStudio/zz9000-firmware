@@ -340,8 +340,9 @@ struct zzapp_service_runtime {
 	 * draws). Taken from the client's scale target at bind, written only by
 	 * the record's own context. */
 	struct aar_scale_target display_scale;
-	/* When the last native blank wait of this display ended, for a card-drawn
-	 * VSYNC flip that follows it at once. */
+	/* When the app's own last native blank wait (aar_display_wait_vblank)
+	 * ended, 0 once a card-drawn flip has used it: the first VSYNC flip
+	 * that follows at once draws in that blank without waiting again. */
 	uint64_t display_blank_us;
 	/* The native vertical-blank wait of a direct-scanout display: the count
 	 * of blanks the card has seen on this record's screen (written under
@@ -6668,15 +6669,19 @@ static int display_scaled_flip(struct zzapp_service_runtime *state,
 {
 	const struct aar_scale_target *t = &state->display_scale;
 	uint32_t bpp = format_bpp(state->display_format);
+	uint64_t app_blank_us = state->display_blank_us;
 	uint32_t gen;
 
 	if ((frame_id || nonblocking) && zzapp_services_stop_requested())
 		return AAR_E_IO;
+	/* One blank the app waited for serves one flip only. */
+	state->display_blank_us = 0U;
 	if ((state->display_flags & (AAR_DISPLAY_VSYNC | AAR_DISPLAY_LATEST)) ==
 		    AAR_DISPLAY_VSYNC &&
 	    (flags & AAR_FLIPF_ASYNC) == 0U && !nonblocking &&
 	    state->display_source != 0U &&
-	    now_us() - state->display_blank_us > SCALED_BLANK_FRESH_US) {
+	    (app_blank_us == 0U ||
+	     now_us() - app_blank_us > SCALED_BLANK_FRESH_US)) {
 		int rc = display_native_vblank(state, 50000U);
 
 		if (rc == AAR_E_IO)
@@ -7356,8 +7361,6 @@ static int display_native_vblank(struct zzapp_service_runtime *state,
 	__atomic_store_n(&state->vblank_waiting, 0U, __ATOMIC_RELEASE);
 	slot_state_lock_release();
 	wait_end();
-	if (rc == AAR_OK)
-		state->display_blank_us = now_us();
 	return rc;
 }
 
@@ -7368,8 +7371,14 @@ int zzapp_svc_display_wait_vblank(uint32_t timeout_us)
 
 	if (timeout_us == 0U || !state || !state->display_bound)
 		return AAR_E_INVAL;
-	if (!display_client_owned(state) || state->display_source != 0U)
-		return display_native_vblank(state, timeout_us);
+	if (!display_client_owned(state) || state->display_source != 0U) {
+		int rc = display_native_vblank(state, timeout_us);
+
+		/* The app's own wait, for the card-drawn flip that may follow. */
+		if (rc == AAR_OK)
+			state->display_blank_us = now_us();
+		return rc;
+	}
 	args[AAR_A_DISPLAY_ID] = state->display_client_id;
 	args[AAR_A_DISPLAY_VBLANK_TIMEOUT_US] = timeout_us;
 	return blocking_request(AAR_OP_DISPLAY_VBLANK, ZZAPP_WAIT_DISPLAY_OPEN,
