@@ -262,7 +262,14 @@ longest pass of each kind measured, in XTime ticks at 333 MHz: zero 138667
 extraction 295814 (0.89 ms), relocation application 110622 (0.33 ms),
 allocation 13392 (0.04 ms), other worker work 227020 (0.68 ms). The
 relocation passes now read the tables in the image frames instead of a
-copy (see Image rules).
+copy (see Image rules). Loading the full FBNeo image on the card (52 MB,
+1,027,150 relocations), the longest validation pass took 194 us and the
+longest application pass 147 us; the validation took 306 ms and the
+application 372 ms in all, and `LOAD_END` 1.59 s in 11832 passes.
+After each load the UART shows one line from the card clock:
+`[app] loaded <KiB> KiB, <n> relocations: <ms> ms from LOAD_BEGIN, LOAD_END
+<ms> ms in <n> passes (relocation checks <ms> ms, longest pass <us> us;
+applied in <ms> ms, longest pass <us> us)`.
 The progressive-JPEG coefficient step is bounded to about 1 ms.
 An on-demand module load (v2 or v3) reads and hashes at most 12 KiB, then
 zeroes, flushes, invalidates, or failure-poisons at most 64 KiB. A FLAC,
