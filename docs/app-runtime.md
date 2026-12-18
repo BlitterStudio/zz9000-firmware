@@ -1,6 +1,6 @@
 # ZZ9000 app runtime
 
-The ZZ9000 app kernel implements AAR API 0.7. The normative standard is
+The ZZ9000 app kernel implements AAR API 0.8. The normative standard is
 [aar spec/aar.md](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md).
 The [app call reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
 and [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
@@ -267,7 +267,8 @@ copy (see Image rules). Loading the full FBNeo image on the card (52 MB,
 longest application pass 147 us; the validation took 306 ms and the
 application 372 ms in all, and `LOAD_END` 1.59 s in 11832 passes.
 After each load the UART shows one line from the card clock:
-`[app] loaded <KiB> KiB, <n> relocations: <ms> ms from LOAD_BEGIN, LOAD_END
+`[app] loaded <KiB> KiB, <n> relocations (<n> from a RELR table of <bytes>
+bytes): <ms> ms from LOAD_BEGIN, LOAD_END
 <ms> ms in <n> passes (relocation checks <ms> ms, longest pass <us> us;
 applied in <ms> ms, longest pass <us> us)`.
 The progressive-JPEG coefficient step is bounded to about 1 ms.
@@ -745,17 +746,22 @@ through the executable view a permission fault on a read-only one.
 
 ## App interface
 
-The firmware implements the AAR 0.7 app table (`aar_api`, `aar/app.h`), the GL
+The firmware implements the AAR 0.8 app table (`aar_api`, `aar/app.h`), the GL
 table (`aar_gl`, `aar/gl.h`) and the ZZ9000 extension table
 (`aar_ext_zz9000`, `aar/ext_zz9000.h`) on the process records and the
 transport described below. Calls are `aar_*`, constants `AAR_*`, status
 codes `AAR_E_*`. The firmware's hardware names (`ZZ_*` audio, Ethernet,
-RasterIX and MiniGL registers) are unchanged. `QUERY` reports 0.7 in its ABI
-major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
+RasterIX and MiniGL registers) are unchanged. `QUERY` reports the API in its
+ABI major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
 platform adapter claims a card that reports major 0 and a minor from 6
-(`AAR_API_MINOR_OLDEST`) to its own, because minor 7 only appended slots; it
-rejects any other version before claiming a slot. `AARInfo.api_minor` is the
-lower of the card's minor and the library's, so an app on a minor-6 card
+(`AAR_API_MINOR_OLDEST`) to its own, because minors 7 and 8 only appended; it
+rejects any other version before claiming a slot. A library of minor 8 or
+later names its own minor in the `QUERY` request (`ZZAPP_QUERY_REQ_MINOR`)
+and the card reports the lower of the two; a request without it, from a
+library of minor 7, gets minor 7 (`ZZAPP_ABI_MINOR_UNNAMED`), so that library
+still claims this firmware. Minor 8 adds only the `RELR` table of the image
+rules, which such a library's probe refuses anyway. `AARInfo.api_minor` is
+the lower of the card's minor and the library's, so an app on a minor-6 card
 sees 6. A library of the 0.6 SDK accepts only minor 6, so it does not claim
 this firmware.
 
@@ -1075,24 +1081,33 @@ the app as retired. Recovery may require a coordinated Amiga and card reset.
 **Image rules.** The loader reads an ELF32 ARM `ET_DYN` image. `e_flags` must
 say EABI version 5 and hard float, and must not say soft float; any other
 value is `AAR_E_INVAL`. The image has exactly one `PT_DYNAMIC`, even when it
-has no relocations; without one, or with two, the load is `AAR_E_INVAL`. A
-dynamic section that names `DT_RELR`, `DT_RELRSZ` or `DT_RELRENT` is
-`AAR_E_INVAL`: only `R_ARM_RELATIVE` entries from `DT_REL` and `DT_RELA` are
-applied. The target of each entry (`r_offset`) must be a whole, 4-byte aligned
+has no relocations; without one, or with two, the load is `AAR_E_INVAL`.
+Relocations are `R_ARM_RELATIVE` entries from `DT_REL` and `DT_RELA`, and,
+in an image whose note declares minor 8 or later, the words of a `DT_RELR`
+table. A `RELR` table needs all three of `DT_RELR`, `DT_RELRSZ` and
+`DT_RELRENT`, an entry size of 4, and a size and an address that are
+multiples of 4; a word with bit 0 clear relocates the word at that address,
+and bits 1 to 31 of a word with bit 0 set relocate the 31 words after the
+next address, as spec 2.2 rule 5 describes. The first word must be an
+address. A `RELR` table in an image of a lower minor is `AAR_E_INVAL`, not
+`AAR_E_VERSION`, as is any broken tag set. The target of each relocation
+(`r_offset`, or a word a `RELR` table names) must be a whole, 4-byte aligned
 word inside the memory of one `PT_LOAD` segment (`p_vaddr` up to `p_vaddr +
 p_memsz`); a target in a gap between segments, past the last segment's end, or
 straddling it is `AAR_E_INVAL`, and the check runs over the whole tables
-before any relocation is applied. `DT_REL` and `DT_RELA` name virtual
-addresses, so a table must lie inside the file bytes of one `PT_LOAD`
+before any relocation is applied. `DT_REL`, `DT_RELA` and `DT_RELR` name
+virtual addresses, so a table must lie inside the file bytes of one `PT_LOAD`
 segment (`p_vaddr` up to `p_vaddr + p_filesz`), where the SDK linker
 scripts put `.rel.dyn`; a table anywhere else is `AAR_E_INVAL`. The loader
-reads the tables in the app's memory at the virtual addresses `DT_REL` and
-`DT_RELA` name (not by file offset: two `PT_LOAD` segments may map the same
-file bytes), once to check every entry and once to apply them, and copies
-nothing out, so the number of
-relocations is limited only by the image (the full FBNeo image has about a
-million). Because a table is applied in place, a relocation whose target is
-a word of a relocation table is `AAR_E_INVAL`; linkers do not write one.
+reads the tables in the app's memory at the virtual addresses the tags name
+(not by file offset: two `PT_LOAD` segments may map the same file bytes),
+once to check every relocation and once to apply them, `REL`, then `RELA`,
+then `RELR`, and copies nothing out, so the number of relocations is limited
+only by the image (the full FBNeo image has about a million). A pass checks
+at most 512 relocations or applies at most 256; a `RELR` word counts the
+relocations it names, and at least 1. Because a table is applied in place, a
+relocation whose target is a word of any of the three tables is
+`AAR_E_INVAL`; linkers do not write one.
 `e_entry` must be even and inside a `PF_X` segment (`AAR_E_INVAL`).
 
 **Note v1.** An image must carry exactly one AAR note (owner `AAR`, type 1, a
@@ -1110,7 +1125,7 @@ returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
-`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 and 0.7.
+`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 to 0.8.
 Each `groups_required` bit must be present in the runtime mask
 (`AAR_E_NOGROUP`), and `min_heap_mib` must fit within the 512 MiB private
 window (`AAR_E_NOMEM`).

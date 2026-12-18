@@ -320,6 +320,7 @@ static struct {
     int bad_cb_token;               /* CLAIM names memory the board lacks */
     uint32_t abi_major;             /* what QUERY reports */
     uint32_t abi_minor;
+    uint32_t query_minor;           /* the minor the last QUERY named */
     uint32_t caps;                  /* what QUERY reports */
     int no_mmu;                     /* the board cannot map (mmu.library missing) */
     int events;                     /* QUERY names the firmware's event block */
@@ -403,6 +404,8 @@ static int fb_call(void *user, uint16_t op, const uint8_t *payload,
     }
     switch (op) {
     case ZZAPP_OP_QUERY:
+        card.query_minor = len >= ZZAPP_QUERY_REQ_BYTES ?
+            zzapp_get_be32(payload + ZZAPP_QUERY_REQ_MINOR) : 0U;
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_ABI_MAJOR, card.abi_major);
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_ABI_MINOR, card.abi_minor);
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_CAPS, card.caps);
@@ -1070,6 +1073,8 @@ static void test_query_and_extension(void)
      * library's groups equal what aar_get_info reports on the card. */
     CHECK((info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == 0U);
     CHECK(info.api_minor == ZZAPP_ABI_MINOR);
+    /* The library names its minor, so a later card reports this one. */
+    CHECK(card.query_minor == ZZAPP_ABI_MINOR);
     card.caps |= ZZAPP_CAP_CODEGEN;
     CHECK(aar_core_query(&core, &info) == AAR_OK &&
           (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == AAR_GROUP_CODEGEN);

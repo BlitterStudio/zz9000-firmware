@@ -237,10 +237,14 @@ static int query_raw(struct zz_state *s, struct zz_query *qi)
 {
 	aar_zz_reply reply;
 	const uint8_t *p = reply.payload;
+	uint8_t req[ZZAPP_QUERY_REQ_BYTES];
 	int rc;
 
 	memset(qi, 0, sizeof(*qi));
-	rc = board_call(s, ZZAPP_OP_QUERY, NULL, 0u, 0, &reply);
+	/* Our minor, so a card of a later one reports ours (a card before minor
+	 * 8 ignores the payload). */
+	put32(req + ZZAPP_QUERY_REQ_MINOR, ZZAPP_ABI_MINOR);
+	rc = board_call(s, ZZAPP_OP_QUERY, req, sizeof(req), 0, &reply);
 	if (rc != AAR_OK)
 		return rc;
 	if (reply.len < ZZAPP_MAILBOX_PAYLOAD_BYTES)

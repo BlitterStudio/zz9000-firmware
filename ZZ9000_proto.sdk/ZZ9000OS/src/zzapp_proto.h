@@ -24,9 +24,15 @@
 #include <stdint.h>
 
 /* The QUERY reply's ABI words report the AAR API this firmware implements
- * (AAR_API_MAJOR, AAR_API_MINOR in aar/app.h). */
+ * (AAR_API_MAJOR, AAR_API_MINOR in aar/app.h), as far as the client can take
+ * it. A library refuses a card whose minor is above its own, and one of
+ * minor 7 or older sends QUERY without a payload: it is told
+ * ZZAPP_ABI_MINOR_UNNAMED, which it accepts, since minor 8 changed nothing it
+ * uses. A library of minor 8 or later names its minor in the request
+ * (ZZAPP_QUERY_REQ_MINOR) and is told the lower of the two. */
 #define ZZAPP_ABI_MAJOR            0u
-#define ZZAPP_ABI_MINOR            7u
+#define ZZAPP_ABI_MINOR            8u
+#define ZZAPP_ABI_MINOR_UNNAMED    7u
 
 /* ---- Operations --------------------------------------------------------- */
 
@@ -105,6 +111,10 @@
  * (zzapp_xport.h), 0 when there is none; it is the word that held the state,
  * which was always IDLE (0) and that nothing read, so a firmware without the
  * block also reports 0. */
+/* The request payload, which older libraries leave empty: the client's own
+ * minor, a big-endian word. */
+#define ZZAPP_QUERY_REQ_MINOR      0u
+#define ZZAPP_QUERY_REQ_BYTES      4u
 #define ZZAPP_QUERY_ABI_MAJOR      0u
 #define ZZAPP_QUERY_ABI_MINOR      4u
 #define ZZAPP_QUERY_EVENTS         8u

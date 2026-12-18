@@ -8,9 +8,11 @@
  * Relocations come from PT_DYNAMIC, so an image without section headers
  * loads: DT_REL/DT_RELSZ/DT_RELENT (8-byte entries, the addend is the word at
  * the target) and DT_RELA/DT_RELASZ/DT_RELAENT (12-byte entries, the addend is
- * in the entry), R_ARM_RELATIVE only. The relocated word is addend +
- * load_bias. DT_NEEDED, a PLT relocation table and any other relocation type
- * are refused.
+ * in the entry), R_ARM_RELATIVE only, and from API minor 8
+ * DT_RELR/DT_RELRSZ/DT_RELRENT (a packed table of 4-byte address and bitmap
+ * words, the addend is the word at the target). The relocated word is addend
+ * + load_bias. DT_NEEDED, a PLT relocation table and any other relocation
+ * type are refused.
  *
  * The tables lie in the file bytes of a PT_LOAD segment, so they are in the
  * image frames once the file is in. LOAD_END walks them there twice, in
@@ -64,6 +66,14 @@
 #define LOADER_RELA_BYTES      12u
 #define LOADER_RELOC_REL       1u
 #define LOADER_RELOC_RELA      2u
+#define LOADER_RELOC_RELR      3u
+#define LOADER_RELR_BYTES      4u
+/* A RELR bitmap word covers this many words past the next address. */
+#define LOADER_RELR_SPAN       31u
+/* The first API minor whose image rules allow a RELR table (spec 2.2 rule 5). */
+#define LOADER_RELR_MINOR      8u
+/* Relocation tables in walking and applying order: REL, RELA, RELR. */
+#define LOADER_RELOC_TABLES    3u
 /* Entries read from the frames at a time: 768 bytes of system stack. */
 #define LOADER_RELOC_BATCH     64u
 #define ELF_NOTE_ALIGN         4u
@@ -87,12 +97,18 @@ struct load_image {
     uint32_t image_end;
     uint32_t nseg;
     int unsupported_api;
+    /* The note's api_minor_required. */
+    uint32_t api_minor;
     /* Relocation tables found in PT_DYNAMIC, as virtual addresses inside the
      * file bytes of a PT_LOAD (0 bytes: none). */
     uint32_t rel_va;
     uint32_t rel_bytes;
     uint32_t rela_va;
     uint32_t rela_bytes;
+    uint32_t relr_va;
+    uint32_t relr_bytes;
+    /* The relocations the RELR table holds, counted by the check pass. */
+    uint32_t relr_relocs;
     struct load_seg seg[ZZAPP_MAX_LOAD];
 };
 
@@ -189,13 +205,21 @@ struct loader_slot {
     uint32_t map_tail;
     uint8_t map_phase;
     struct load_image image;
-    /* Validation: table (0 DT_REL, 1 DT_RELA, 2 done) and entry in it. */
+    /* Validation: table (0 DT_REL, 1 DT_RELA, 2 DT_RELR, 3 done) and entry
+     * in it. */
     uint32_t reloc_entry;
     uint16_t reloc_section;
     uint8_t reloc_prepare_started;
     /* Application, the same way. */
     uint8_t reloc_apply_section;
     uint32_t reloc_apply;
+    /* The RELR walks: the next address of the check and of the application,
+     * whether the check has seen an address and whether its next address is
+     * still inside the 32-bit space. */
+    uint32_t relr_where;
+    uint32_t relr_apply_where;
+    uint8_t relr_have;
+    uint8_t relr_where_ok;
     int image_prepared;
     /* Card clock for the load line: LOAD_BEGIN, the first LOAD_END pass,
      * the time in relocation passes and the LOAD_END passes. */
@@ -278,6 +302,10 @@ static struct loader_slot *loader_part(void)
 #define g_reloc_apply_section (loader_part()->reloc_apply_section)
 #define g_reloc_section (loader_part()->reloc_section)
 #define g_reloc_prepare_started (loader_part()->reloc_prepare_started)
+#define g_relr_where (loader_part()->relr_where)
+#define g_relr_apply_where (loader_part()->relr_apply_where)
+#define g_relr_have  (loader_part()->relr_have)
+#define g_relr_where_ok (loader_part()->relr_where_ok)
 #define g_begin_us   (loader_part()->begin_us)
 #define g_end_us     (loader_part()->end_us)
 #define g_check_us   (loader_part()->check_us)
@@ -1159,6 +1187,10 @@ static void reset_relocs(void)
     g_reloc_prepare_started = 0U;
     g_reloc_apply = 0U;
     g_reloc_apply_section = 0U;
+    g_relr_where = 0U;
+    g_relr_apply_where = 0U;
+    g_relr_have = 0U;
+    g_relr_where_ok = 0U;
 }
 
 /* The head and side buffers are detached before they are freed, so a replay
@@ -1840,6 +1872,7 @@ static int note_descriptor_ok(const uint8_t *desc, struct load_image *img)
     if (reserved != 0u)
         return AAR_E_INVAL;
     img->stack_bytes = stack_bytes;
+    img->api_minor = api_minor;
     if (api_major != AAR_API_MAJOR || api_minor < AAR_API_MINOR_OLDEST ||
         api_minor > AAR_API_MINOR) {
         img->unsupported_api = 1;
@@ -1985,7 +2018,8 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
 {
     uint32_t rel = 0U, relsz = 0U, relent = 0U;
     uint32_t rela = 0U, relasz = 0U, relaent = 0U;
-    uint32_t have_rel = 0U, have_rela = 0U;
+    uint32_t relr = 0U, relrsz = 0U, relrent = 0U;
+    uint32_t have_rel = 0U, have_rela = 0U, have_relr = 0U;
     uint32_t table_off;
     uint32_t i;
 
@@ -2031,10 +2065,17 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
             relaent = value;
             break;
         case DT_RELR:
+            relr = value;
+            have_relr |= 1U;
+            break;
         case DT_RELRSZ:
+            relrsz = value;
+            have_relr |= 2U;
+            break;
         case DT_RELRENT:
-            /* Spec 2.2.5: packed relative relocations are refused in v1. */
-            return AAR_E_INVAL;
+            relrent = value;
+            have_relr |= 4U;
+            break;
         default:
             break;
         }
@@ -2058,6 +2099,21 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
             return AAR_E_INVAL;
         img->rela_va = rela;
         img->rela_bytes = relasz;
+    }
+    /* Spec 2.2 rules 4 and 5: all three RELR tags or none, 4-byte entries,
+     * the table aligned to them in the file bytes of a PT_LOAD, and a note
+     * that declares minor 8. That last rule is structural, so it comes
+     * before the API test: a RELR image of a lower minor is AAR_E_INVAL
+     * whatever this firmware's minor. */
+    if (have_relr != 0U) {
+        if (have_relr != 7U || relrent != LOADER_RELR_BYTES ||
+            (relr % LOADER_RELR_BYTES) != 0U ||
+            (relrsz % LOADER_RELR_BYTES) != 0U ||
+            !vaddr_to_file(img, relr, relrsz, &table_off) ||
+            img->api_minor < LOADER_RELR_MINOR)
+            return AAR_E_INVAL;
+        img->relr_va = relr;
+        img->relr_bytes = relrsz;
     }
     return AAR_OK;
 }
@@ -2202,7 +2258,8 @@ static int parse_elf(struct load_image *img)
     return AAR_OK;
 }
 
-/* One relocation table: 0 is DT_REL, 1 is DT_RELA. */
+/* One relocation table: 0 is DT_REL, 1 is DT_RELA, 2 is DT_RELR (its entries
+ * are its words). */
 struct reloc_table {
     uint32_t kind;
     uint32_t stride;
@@ -2213,11 +2270,25 @@ struct reloc_table {
 static void reloc_table_of(const struct load_image *img, uint32_t section,
                            struct reloc_table *t)
 {
-    t->kind = section == 0u ? LOADER_RELOC_REL : LOADER_RELOC_RELA;
-    t->stride = section == 0u ? LOADER_REL_BYTES : LOADER_RELA_BYTES;
-    t->va = section == 0u ? img->rel_va : img->rela_va;
-    t->entries = (section == 0u ? img->rel_bytes : img->rela_bytes) /
-                 t->stride;
+    uint32_t bytes;
+
+    if (section == 0u) {
+        t->kind = LOADER_RELOC_REL;
+        t->stride = LOADER_REL_BYTES;
+        t->va = img->rel_va;
+        bytes = img->rel_bytes;
+    } else if (section == 1u) {
+        t->kind = LOADER_RELOC_RELA;
+        t->stride = LOADER_RELA_BYTES;
+        t->va = img->rela_va;
+        bytes = img->rela_bytes;
+    } else {
+        t->kind = LOADER_RELOC_RELR;
+        t->stride = LOADER_RELR_BYTES;
+        t->va = img->relr_va;
+        bytes = img->relr_bytes;
+    }
+    t->entries = bytes / t->stride;
 }
 
 /* Up to `limit` entries of table `t` from entry `at` into `buf`
@@ -2254,19 +2325,76 @@ static int overlaps(uint32_t a, uint32_t a_bytes, uint32_t b, uint32_t b_bytes)
     return b_bytes != 0U && a < b + b_bytes && b < a + a_bytes;
 }
 
-/* Spec 2.2 rule 5: R_ARM_RELATIVE with symbol 0, an aligned whole word in
- * the memory of one PT_LOAD. The tables are applied where they lie, so a
- * relocation of a word of a table would change entries yet to be applied:
- * such a target is refused too (no linker writes one). */
+/* Spec 2.2 rule 5: a target is an aligned whole word in the memory of one
+ * PT_LOAD. The tables are applied where they lie, so a relocation of a word
+ * of a table would change entries yet to be applied: a target in any of the
+ * three tables is refused too (no linker writes one). */
+static int reloc_target_ok(const struct load_image *img, uint32_t r)
+{
+    return (r & 3u) == 0u && in_load_memory(img, r, 4u) &&
+           !overlaps(r, 4u, img->rel_va, img->rel_bytes) &&
+           !overlaps(r, 4u, img->rela_va, img->rela_bytes) &&
+           !overlaps(r, 4u, img->relr_va, img->relr_bytes);
+}
+
+/* A REL or RELA entry: R_ARM_RELATIVE with symbol 0 and a good target. */
 static int reloc_entry_ok(const struct load_image *img, const uint8_t *rel)
 {
-    uint32_t roff = rd32(rel);
     uint32_t info = rd32(rel + 4u);
 
     return (info & 0xffu) == R_ARM_RELATIVE && (info >> 8) == 0u &&
-           (roff & 3u) == 0u && in_load_memory(img, roff, 4u) &&
-           !overlaps(roff, 4u, img->rel_va, img->rel_bytes) &&
-           !overlaps(roff, 4u, img->rela_va, img->rela_bytes);
+           reloc_target_ok(img, rd32(rel));
+}
+
+/* The relocations one RELR word names: 1 for an address, the set bits 1 to
+ * 31 of a bitmap. */
+static uint32_t relr_word_relocs(uint32_t e)
+{
+    return (e & 1u) ? (uint32_t)__builtin_popcount(e >> 1) : 1u;
+}
+
+/* What a RELR word counts against a pass: its relocations, and 1 for a
+ * bitmap without any, so a pass also reads a bounded number of words. */
+static uint32_t relr_word_cost(uint32_t e)
+{
+    uint32_t n = relr_word_relocs(e);
+
+    return n ? n : 1u;
+}
+
+/* One RELR word of the check pass (spec 2.2 rule 5). An address relocates
+ * the word there, and the next address is the word after it; bit i of a
+ * bitmap relocates the word i - 1 words past the next address, which then
+ * moves on by 31 words. The first word is an address. The next address may
+ * run past the 32-bit space only where no bit is set. */
+static int relr_check_word(const struct load_image *img, uint32_t e)
+{
+    uint32_t at;
+    int ok;
+
+    if (!(e & 1u)) {
+        if (!reloc_target_ok(img, e))
+            return 0;
+        g_relr_have = 1U;
+        g_relr_where_ok = e <= UINT32_MAX - 4u;
+        g_relr_where = e + 4u;
+        return 1;
+    }
+    if (!g_relr_have)
+        return 0;
+    for (at = g_relr_where, ok = g_relr_where_ok, e >>= 1; e != 0u; e >>= 1) {
+        if ((e & 1u) && (!ok || !reloc_target_ok(img, at)))
+            return 0;
+        if (at > UINT32_MAX - 4u)
+            ok = 0;
+        else
+            at += 4u;
+    }
+    if (g_relr_where > UINT32_MAX - LOADER_RELR_SPAN * 4u)
+        g_relr_where_ok = 0U;
+    else
+        g_relr_where += LOADER_RELR_SPAN * 4u;
+    return 1;
 }
 
 static int prepare_loaded_image(void)
@@ -2298,8 +2426,11 @@ static int prepare_loaded_image(void)
         g_reloc_prepare_started = 1U;
     }
 
-    /* Unsupported images are validated too. */
-    while (g_reloc_section < 2u &&
+    /* Unsupported images are validated too. A pass checks at most
+     * ZZAPP_LOADER_RELOC_CHUNK_ENTRIES relocations; a RELR word counts the
+     * relocations it names, and one that does not fit waits for the next
+     * pass. */
+    while (g_reloc_section < LOADER_RELOC_TABLES &&
            processed < ZZAPP_LOADER_RELOC_CHUNK_ENTRIES) {
         struct reloc_table t;
 
@@ -2311,20 +2442,38 @@ static int prepare_loaded_image(void)
                                          processed, buf);
             uint32_t i;
 
-            for (i = 0U; i < n; i++)
-                if (!reloc_entry_ok(&g_image, buf + i * t.stride))
-                    return AAR_E_INVAL;
-            g_reloc_entry += n;
-            processed += n;
-            read_bytes += n * t.stride;
+            for (i = 0U; i < n; i++) {
+                const uint8_t *entry = buf + i * t.stride;
+
+                if (t.kind == LOADER_RELOC_RELR) {
+                    uint32_t e = rd32(entry);
+                    uint32_t cost = relr_word_cost(e);
+
+                    if (processed != 0U &&
+                        processed + cost > ZZAPP_LOADER_RELOC_CHUNK_ENTRIES)
+                        break;
+                    if (!relr_check_word(&g_image, e))
+                        return AAR_E_INVAL;
+                    g_image.relr_relocs += relr_word_relocs(e);
+                    processed += cost;
+                } else {
+                    if (!reloc_entry_ok(&g_image, entry))
+                        return AAR_E_INVAL;
+                    processed++;
+                }
+            }
+            g_reloc_entry += i;
+            read_bytes += i * t.stride;
+            if (i < n)
+                break;
         }
-        if (g_reloc_entry == t.entries) {
-            g_reloc_section++;
-            g_reloc_entry = 0U;
-        }
+        if (g_reloc_entry < t.entries)
+            break;
+        g_reloc_section++;
+        g_reloc_entry = 0U;
     }
     loader_note_work(read_bytes, ZZAPP_LOADER_WORK_RELOC);
-    if (g_reloc_section != 2u)
+    if (g_reloc_section != LOADER_RELOC_TABLES)
         return ZZAPP_LOADER_IN_PROGRESS;
     if (g_image.unsupported_api)
         return AAR_E_VERSION;
@@ -2333,20 +2482,90 @@ static int prepare_loaded_image(void)
     return ZZAPP_LOADER_IN_PROGRESS;
 }
 
-/* The validated tables, read again from the frames (the targets are in no
- * table, so applying never changes an entry yet to be read). */
+/* Where one application pass writes: the flat host window, or the image
+ * frames and the span of words written but not yet flushed. */
+struct apply_ctx {
+#if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
+    zzapp_proc_t *proc;
+    uintptr_t span_lo;
+    uintptr_t span_hi;
+#endif
+    uint32_t relocs;
+};
+
+/* The word at image offset `roff` becomes its addend plus the load bias: the
+ * word itself (REL, RELR) or `addend` (RELA, `in_entry` set). */
+static int relocate_word(struct apply_ctx *c, uint32_t roff, int in_entry,
+                         uint32_t addend)
+{
+#if defined(ZZAPP_HOST_TEST) && !defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
+    uint32_t place = (in_entry ? addend : rd32(g_mem + roff)) + g_card;
+
+    memcpy(g_mem + roff, &place, sizeof(place));
+#else
+    uint8_t *target = c->proc ? image_frame_ptr(c->proc, roff) : NULL;
+    uint32_t place;
+
+    if (!target)
+        return 0;
+    place = (in_entry ? addend : rd32(target)) + g_card;
+    memcpy(target, &place, sizeof(place));
+    /* One flush per contiguous span replaces one flush per word. Each word
+     * is flushed after its write and before this pass returns, so the point
+     * of coherency is reached exactly as before; words farther apart than a
+     * cache line never merge into an over-wide range flush. */
+    if (c->span_lo &&
+        ((uintptr_t)target > c->span_hi + ZZAPP_LOADER_CACHE_LINE_BYTES ||
+         (uintptr_t)target + sizeof(place) + ZZAPP_LOADER_CACHE_LINE_BYTES <
+             c->span_lo)) {
+        Xil_L1DCacheFlushRange((INTPTR)c->span_lo,
+                               (uint32_t)(c->span_hi - c->span_lo));
+        c->span_lo = (uintptr_t)target;
+        c->span_hi = c->span_lo + sizeof(place);
+    } else {
+        if (c->span_lo == 0U || (uintptr_t)target < c->span_lo)
+            c->span_lo = (uintptr_t)target;
+        if ((uintptr_t)target + sizeof(place) > c->span_hi)
+            c->span_hi = (uintptr_t)target + sizeof(place);
+    }
+#endif
+    c->relocs++;
+    return 1;
+}
+
+/* One checked RELR word: an address, or the set bits of a bitmap from the
+ * next address, which then moves on by 31 words. */
+static int relr_apply_word(struct apply_ctx *c, uint32_t e)
+{
+    uint32_t at;
+
+    if (!(e & 1u)) {
+        g_relr_apply_where = e + 4u;
+        return relocate_word(c, e, 0, 0U);
+    }
+    for (at = g_relr_apply_where, e >>= 1; e != 0u; e >>= 1, at += 4u)
+        if ((e & 1u) && !relocate_word(c, at, 0, 0U))
+            return 0;
+    g_relr_apply_where += LOADER_RELR_SPAN * 4u;
+    return 1;
+}
+
+/* The checked tables, read again from the frames (the targets are in no
+ * table, so applying never changes an entry yet to be read): REL, RELA, then
+ * RELR, at most ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES relocations a pass,
+ * counted as in the check pass. */
 static int apply_loaded_relocations(void)
 {
     uint8_t buf[LOADER_RELOC_BATCH * LOADER_RELA_BYTES];
     uint32_t applied = 0U;
     uint32_t read_bytes = 0U;
-#if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
-    zzapp_proc_t *proc = zzapp_proc_slot(loader_pid());
-    uintptr_t span_lo = 0U;
-    uintptr_t span_hi = 0U;
-#endif
+    struct apply_ctx c;
 
-    while (g_reloc_apply_section < 2u &&
+    memset(&c, 0, sizeof(c));
+#if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
+    c.proc = zzapp_proc_slot(loader_pid());
+#endif
+    while (g_reloc_apply_section < LOADER_RELOC_TABLES &&
            applied < ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES) {
         struct reloc_table t;
 
@@ -2360,62 +2579,46 @@ static int apply_loaded_relocations(void)
 
             for (i = 0U; i < n; i++) {
                 const uint8_t *rel = buf + i * t.stride;
-                uint32_t roff = rd32(rel);
-#if defined(ZZAPP_HOST_TEST) && !defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
-                uint32_t addend = t.kind == LOADER_RELOC_REL ?
-                                  rd32(g_mem + roff) : rd32(rel + 8u);
-                uint32_t place = addend + g_card;
+                int ok;
 
-                memcpy(g_mem + roff, &place, sizeof(place));
-#else
-                uint8_t *target = proc ? image_frame_ptr(proc, roff) : NULL;
-                uint32_t addend;
-                uint32_t place;
+                if (t.kind == LOADER_RELOC_RELR) {
+                    uint32_t e = rd32(rel);
+                    uint32_t cost = relr_word_cost(e);
 
-                if (!target)
-                    return AAR_E_INVAL;
-                addend = t.kind == LOADER_RELOC_REL ? rd32(target) :
-                                                      rd32(rel + 8u);
-                place = addend + g_card;
-                memcpy(target, &place, sizeof(place));
-                /* One flush per contiguous span replaces one flush per
-                 * word. Each word is flushed after its write and before
-                 * this pass returns, so the point of coherency is reached
-                 * exactly as before; words farther apart than a cache line
-                 * never merge into an over-wide range flush. */
-                if (span_lo &&
-                    ((uintptr_t)target > span_hi +
-                             ZZAPP_LOADER_CACHE_LINE_BYTES ||
-                     (uintptr_t)target + sizeof(place) +
-                             ZZAPP_LOADER_CACHE_LINE_BYTES < span_lo)) {
-                    Xil_L1DCacheFlushRange((INTPTR)span_lo,
-                                           (uint32_t)(span_hi - span_lo));
-                    span_lo = (uintptr_t)target;
-                    span_hi = span_lo + sizeof(place);
+                    if (applied != 0U &&
+                        applied + cost > ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES)
+                        break;
+                    ok = relr_apply_word(&c, e);
+                    applied += cost;
                 } else {
-                    if (span_lo == 0U || (uintptr_t)target < span_lo)
-                        span_lo = (uintptr_t)target;
-                    if ((uintptr_t)target + sizeof(place) > span_hi)
-                        span_hi = (uintptr_t)target + sizeof(place);
+                    ok = relocate_word(&c, rd32(rel),
+                                       t.kind == LOADER_RELOC_RELA,
+                                       t.kind == LOADER_RELOC_RELA ?
+                                           rd32(rel + 8u) : 0U);
+                    applied++;
                 }
-#endif
+                if (!ok)
+                    return AAR_E_INVAL;
             }
-            g_reloc_apply += n;
-            applied += n;
-            read_bytes += n * t.stride;
+            g_reloc_apply += i;
+            read_bytes += i * t.stride;
+            if (i < n)
+                break;
         }
-        if (g_reloc_apply == t.entries) {
-            g_reloc_apply_section++;
-            g_reloc_apply = 0U;
-        }
+        if (g_reloc_apply < t.entries)
+            break;
+        g_reloc_apply_section++;
+        g_reloc_apply = 0U;
     }
 #if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
-    if (span_lo)
-        Xil_L1DCacheFlushRange((INTPTR)span_lo, (uint32_t)(span_hi - span_lo));
+    if (c.span_lo)
+        Xil_L1DCacheFlushRange((INTPTR)c.span_lo,
+                               (uint32_t)(c.span_hi - c.span_lo));
 #endif
-    loader_note_relocs(applied);
+    loader_note_relocs(c.relocs);
     loader_note_work(read_bytes, ZZAPP_LOADER_WORK_APPLY);
-    return g_reloc_apply_section == 2u ? AAR_OK : ZZAPP_LOADER_IN_PROGRESS;
+    return g_reloc_apply_section == LOADER_RELOC_TABLES ?
+        AAR_OK : ZZAPP_LOADER_IN_PROGRESS;
 }
 
 /* Adds the pass that began at `started` to a total and a longest pass. */
@@ -2436,12 +2639,16 @@ static void loader_report(void)
 #ifndef ZZAPP_HOST_TEST
     uint64_t now = loader_now_us();
 
-    printf("[app] loaded %lu KiB, %lu relocations: %lu ms from LOAD_BEGIN, "
+    printf("[app] loaded %lu KiB, %lu relocations (%lu from a RELR table of "
+           "%lu bytes): %lu ms from LOAD_BEGIN, "
            "LOAD_END %lu ms in %lu passes (relocation checks %lu ms, "
            "longest pass %lu us; applied in %lu ms, longest pass %lu us)\r\n",
            (unsigned long)(g_file_end >> 10),
            (unsigned long)(g_image.rel_bytes / LOADER_REL_BYTES +
-                           g_image.rela_bytes / LOADER_RELA_BYTES),
+                           g_image.rela_bytes / LOADER_RELA_BYTES +
+                           g_image.relr_relocs),
+           (unsigned long)g_image.relr_relocs,
+           (unsigned long)g_image.relr_bytes,
            (unsigned long)((now - g_begin_us) / 1000U),
            (unsigned long)((now - g_end_us) / 1000U),
            (unsigned long)g_end_passes,

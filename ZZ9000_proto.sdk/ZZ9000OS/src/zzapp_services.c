@@ -9113,7 +9113,26 @@ static void hostheap_stats(uint32_t *free_total, uint32_t *largest)
 #endif
 }
 
-static void put_query(uint8_t *reply, uint16_t *reply_len, uint32_t caps)
+/* The QUERY firmware is built from the aar headers of its API. */
+_Static_assert(ZZAPP_ABI_MAJOR == AAR_API_MAJOR &&
+	       ZZAPP_ABI_MINOR == AAR_API_MINOR,
+	       "QUERY reports another AAR API than the firmware implements");
+
+/* The minor QUERY reports to a client: see ZZAPP_ABI_MINOR. */
+static uint32_t query_minor(const uint8_t *req, uint16_t req_len)
+{
+	uint32_t client;
+
+	if (!req || req_len < ZZAPP_QUERY_REQ_BYTES)
+		return ZZAPP_ABI_MINOR_UNNAMED;
+	client = zzapp_get_be32(req + ZZAPP_QUERY_REQ_MINOR);
+	if (client < ZZAPP_ABI_MINOR_UNNAMED)
+		return ZZAPP_ABI_MINOR_UNNAMED;
+	return client < ZZAPP_ABI_MINOR ? client : ZZAPP_ABI_MINOR;
+}
+
+static void put_query(uint8_t *reply, uint16_t *reply_len, uint32_t caps,
+		      uint32_t minor)
 {
 	uint32_t committed = committed_bytes();
 	uint32_t commit_free;
@@ -9124,7 +9143,7 @@ static void put_query(uint8_t *reply, uint16_t *reply_len, uint32_t caps)
 
 	memset(reply, 0, ZZAPP_MAILBOX_PAYLOAD_BYTES);
 	zzapp_put_be32(reply + ZZAPP_QUERY_ABI_MAJOR, ZZAPP_ABI_MAJOR);
-	zzapp_put_be32(reply + ZZAPP_QUERY_ABI_MINOR, ZZAPP_ABI_MINOR);
+	zzapp_put_be32(reply + ZZAPP_QUERY_ABI_MINOR, minor);
 	zzapp_put_be32(reply + ZZAPP_QUERY_CAPS, caps);
 	*reply_len = ZZAPP_MAILBOX_PAYLOAD_BYTES;
 	if (caps == 0U)
@@ -9457,14 +9476,16 @@ uint16_t zzapp_mailbox_dispatch(uint16_t opcode, const uint8_t *req,
 		return SDK_STATUS_UNSUPPORTED;
 	if (!z3) {
 		if (opcode == ZZAPP_OP_QUERY)
-			put_query(reply, reply_len, 0U);
+			put_query(reply, reply_len, 0U,
+				  query_minor(req, req_len));
 		return SDK_STATUS_UNSUPPORTED;
 	}
 	if (opcode == ZZAPP_OP_QUERY) {
 		put_query(reply, reply_len,
 			  ZZAPP_CAPS_Z3_RUNTIME |
 			  (zzapp_services_block_available() ? ZZAPP_CAP_BLOCK :
-							      0U));
+							      0U),
+			  query_minor(req, req_len));
 		return SDK_STATUS_OK;
 	}
 	if (opcode == ZZAPP_OP_CLAIM) {

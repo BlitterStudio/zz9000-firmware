@@ -1167,6 +1167,328 @@ static void test_relocation_table_of_a_second_mapping(void)
     free(image);
 }
 
+/* ---- RELR tables (API minor 8) ------------------------------------------- */
+
+/* One PT_LOAD from file offset 0, PF_X, over RELR_BYTES of file and a page
+ * more of memory. The dynamic section sits at RELR_DYN with room for eight
+ * tags, a REL or RELA table at RELR_REL, the RELR table at RELR_TAB and the
+ * relocated words from RELR_DATA; each holds its own offset, the addend. */
+#define RELR_BYTES 0x4000U
+#define RELR_MEM (RELR_BYTES + 0x1000U)
+#define RELR_DYN 0x400U
+#define RELR_REL 0x480U
+#define RELR_TAB 0x500U
+#define RELR_DATA 0x1000U
+
+/* What sits beside the RELR table: nothing, one REL or one RELA entry that
+ * relocates RELR_DATA + 0x800. */
+enum relr_beside { RELR_ALONE, RELR_AFTER_REL, RELR_AFTER_RELA };
+
+struct relr_case {
+    const uint32_t *words;
+    uint32_t nwords;
+    enum relr_beside beside;
+    uint32_t table_va;      /* DT_RELR, RELR_TAB unless a case moves it */
+    uint32_t table_bytes;   /* DT_RELRSZ, 4 * nwords unless a case sets it */
+    uint32_t entsize;       /* DT_RELRENT, 4 unless a case sets it */
+    uint32_t tags;          /* RELR tags present: bit 0 DT_RELR, 1 SZ, 2 ENT */
+    uint32_t minor;         /* the note's api_minor_required */
+    uint32_t rel_target;    /* the REL/RELA entry's target */
+};
+
+static void relr_case_init(struct relr_case *c, const uint32_t *words,
+                           uint32_t nwords)
+{
+    memset(c, 0, sizeof(*c));
+    c->words = words;
+    c->nwords = nwords;
+    c->table_va = RELR_TAB;
+    c->table_bytes = nwords * 4U;
+    c->entsize = 4U;
+    c->tags = 7U;
+    c->minor = 8U;
+    c->rel_target = RELR_DATA + 0x800U;
+}
+
+static uint8_t *make_relr_image(const struct relr_case *c)
+{
+    uint8_t *image = calloc(1U, RELR_BYTES);
+    uint8_t *dyn;
+    uint8_t *ph;
+    uint32_t n = 0U;
+    uint32_t i;
+
+    assert(image != NULL);
+    ph = image + PHOFF + 64U;
+    make_image(image);
+    load0_from_file_start(image, RELR_BYTES, RELR_MEM);
+    test_note_set(image + NOTE_OFF, TEST_NOTE_W_API_MINOR, c->minor);
+    for (i = RELR_DATA; i < RELR_BYTES; i += 4U)
+        put32(image + i, i);
+    for (i = 0U; i < c->nwords; i++)
+        put32(image + RELR_TAB + i * 4U, c->words[i]);
+    dyn = image + RELR_DYN;
+    if (c->beside != RELR_ALONE) {
+        int rela = c->beside == RELR_AFTER_RELA;
+
+        put32(image + RELR_REL, c->rel_target);
+        put32(image + RELR_REL + 4U, 23U);
+        put32(image + RELR_REL + 8U, c->rel_target);   /* RELA addend */
+        put32(dyn + 8U * n, rela ? 7U : 17U);
+        put32(dyn + 8U * n++ + 4U, RELR_REL);
+        put32(dyn + 8U * n, rela ? 8U : 18U);
+        put32(dyn + 8U * n++ + 4U, rela ? 12U : 8U);
+        put32(dyn + 8U * n, rela ? 9U : 19U);
+        put32(dyn + 8U * n++ + 4U, rela ? 12U : 8U);
+    }
+    if (c->tags & 1U) {
+        put32(dyn + 8U * n, 36U);                /* DT_RELR */
+        put32(dyn + 8U * n++ + 4U, c->table_va);
+    }
+    if (c->tags & 2U) {
+        put32(dyn + 8U * n, 35U);                /* DT_RELRSZ */
+        put32(dyn + 8U * n++ + 4U, c->table_bytes);
+    }
+    if (c->tags & 4U) {
+        put32(dyn + 8U * n, 37U);                /* DT_RELRENT */
+        put32(dyn + 8U * n++ + 4U, c->entsize);
+    }
+    n++;                                         /* DT_NULL */
+    put32(ph + 0, 2);                            /* PT_DYNAMIC */
+    put32(ph + 4, RELR_DYN);
+    put32(ph + 8, RELR_DYN);
+    put32(ph + 16, 8U * n);
+    put32(ph + 20, 8U * n);
+    put32(ph + 24, 4);
+    return image;
+}
+
+static int relr_load(const struct relr_case *c)
+{
+    uint8_t *image = make_relr_image(c);
+    int rc;
+
+    zzapp_boot_init();
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_feed(image, RELR_BYTES) == AAR_OK);
+    do {
+        rc = zzapp_loader_end();
+        if (rc == ZZAPP_LOADER_IN_PROGRESS)
+            assert_pass_work_bounded();
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    if (rc != AAR_OK) {
+        assert(zzapp_test_arena_mem() == NULL);
+        assert(zzapp_loader_state() == ZZAPP_ST_IDLE);
+        assert(zzapp_proc_slot(0)->memory.committed == 0U);
+    }
+    free(image);
+    return rc;
+}
+
+/* The word at `off` was relocated exactly when `relocated`. */
+static void expect_relr_word(uint32_t off, int relocated)
+{
+    uint32_t want = off + (relocated ? zzapp_test_arena_card() : 0U);
+
+    assert(get32(app_memory(0U, off)) == want);
+}
+
+/* C-ELF.45: an address and a bitmap, alone and after the REL or RELA table.
+ * The address relocates RELR_DATA; bits 1, 2 and 4 of the bitmap the words
+ * 0, 1 and 3 after it, and bit 31 the word 30 after it. */
+static void test_relr_tables_load(void)
+{
+    static const uint32_t words[] = {
+        RELR_DATA, (1U << 31) | (1U << 4) | (1U << 2) | (1U << 1) | 1U,
+    };
+    static const uint32_t bitmap_words[] = { 0U, 1U, 3U, 30U };
+    enum relr_beside beside;
+
+    for (beside = RELR_ALONE; beside <= RELR_AFTER_RELA; beside++) {
+        struct relr_case c;
+        uint32_t i;
+        uint32_t w;
+
+        relr_case_init(&c, words, 2U);
+        c.beside = beside;
+        assert(relr_load(&c) == AAR_OK);
+        expect_relr_word(RELR_DATA, 1);
+        for (w = 0U; w < 31U; w++) {
+            int set = 0;
+
+            for (i = 0U; i < 4U; i++)
+                set |= bitmap_words[i] == w;
+            expect_relr_word(RELR_DATA + 4U + w * 4U, set);
+        }
+        expect_relr_word(RELR_DATA + 4U + 31U * 4U, 0);
+        expect_relr_word(RELR_DATA + 0x800U, beside != RELR_ALONE);
+        zzapp_loader_release();
+    }
+}
+
+/* C-ELF.46 and C-ELF.20: every refusal is AAR_E_INVAL, and a minor above
+ * this firmware's is AAR_E_VERSION after the table is checked. */
+static void test_relr_tables_refused(void)
+{
+    static const uint32_t bitmap_first[] = { 3U, RELR_DATA };
+    static const uint32_t misaligned[] = { RELR_DATA + 2U };
+    static const uint32_t outside[] = { RELR_MEM + 0x10000U };
+    static const uint32_t bitmap_outside[] = { RELR_MEM - 8U, 1U << 3 | 1U };
+    static const uint32_t in_own_table[] = { RELR_TAB + 4U, RELR_DATA };
+    static const uint32_t in_rel_table[] = { RELR_REL + 4U };
+    static const uint32_t good[] = { RELR_DATA, RELR_DATA + 8U };
+    struct relr_case c;
+
+    relr_case_init(&c, bitmap_first, 2U);
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, misaligned, 1U);
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, outside, 1U);
+    assert(relr_load(&c) == AAR_E_INVAL);
+    /* A word near the end of memory by its address, then by bit 3 the
+     * word past the end. */
+    relr_case_init(&c, bitmap_outside, 2U);
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, in_own_table, 2U);
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, in_rel_table, 1U);
+    c.beside = RELR_AFTER_REL;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    /* A REL or RELA entry whose target is a word of the RELR table. */
+    relr_case_init(&c, good, 2U);
+    c.beside = RELR_AFTER_RELA;
+    c.rel_target = RELR_TAB + 4U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    /* The tags. */
+    relr_case_init(&c, good, 2U);
+    c.entsize = 8U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, good, 2U);
+    c.table_bytes = 6U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, good, 2U);
+    c.table_va = RELR_TAB + 2U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, good, 2U);
+    c.table_va = RELR_BYTES;                     /* past the file bytes */
+    c.table_bytes = 4U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, good, 2U);
+    c.tags = 3U;                                 /* no DT_RELRENT */
+    assert(relr_load(&c) == AAR_E_INVAL);
+    relr_case_init(&c, good, 2U);
+    c.tags = 4U;                                 /* DT_RELRENT alone */
+    assert(relr_load(&c) == AAR_E_INVAL);
+    /* C-ELF.20: a RELR table needs minor 8, whatever the runtime's minor. */
+    relr_case_init(&c, good, 2U);
+    c.minor = 7U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    c.minor = 6U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+    /* A good table in an image for a later minor: the API refuses it. */
+    c.minor = AAR_API_MINOR + 1U;
+    assert(relr_load(&c) == AAR_E_VERSION);
+    relr_case_init(&c, bitmap_first, 2U);
+    c.minor = AAR_API_MINOR + 1U;
+    assert(relr_load(&c) == AAR_E_INVAL);
+}
+
+/* A RELR table of more than 600000 relocations, with a stretch of bitmaps
+ * that relocate nothing: every pass checks or applies a bounded number of
+ * relocations and reads a bounded number of words. */
+#define HUGE_RELR_BITMAPS 19400U
+#define HUGE_RELR_EMPTY 70000U
+#define HUGE_RELR_WORDS (1U + HUGE_RELR_BITMAPS + HUGE_RELR_EMPTY + 1U)
+#define HUGE_RELR_TAB 0x1000U
+#define HUGE_RELR_DATA ((HUGE_RELR_TAB + HUGE_RELR_WORDS * 4U + 0xfffU) & \
+                        ~0xfffU)
+#define HUGE_RELR_TARGETS (1U + HUGE_RELR_BITMAPS * 31U)
+#define HUGE_RELR_LAST (HUGE_RELR_DATA + HUGE_RELR_TARGETS * 4U)
+#define HUGE_RELR_BYTES (HUGE_RELR_LAST + 4U)
+
+static void test_huge_relr_table_is_sliced(void)
+{
+    uint8_t *image = calloc(1U, HUGE_RELR_BYTES);
+    uint8_t *dyn;
+    uint8_t *ph;
+    uint32_t card;
+    uint32_t passes = 0U;
+    uint32_t check_passes = 0U;
+    uint32_t apply_passes = 0U;
+    uint32_t applied = 0U;
+    uint32_t i;
+    uint32_t w = 0U;
+    int rc;
+
+    assert(image != NULL);
+    make_image(image);
+    load0_from_file_start(image, HUGE_RELR_BYTES, HUGE_RELR_BYTES);
+    for (i = HUGE_RELR_DATA; i < HUGE_RELR_BYTES; i += 4U)
+        put32(image + i, i);
+    put32(image + HUGE_RELR_TAB + 4U * w++, HUGE_RELR_DATA);
+    for (i = 0U; i < HUGE_RELR_BITMAPS; i++)
+        put32(image + HUGE_RELR_TAB + 4U * w++, 0xffffffffU);
+    for (i = 0U; i < HUGE_RELR_EMPTY; i++)
+        put32(image + HUGE_RELR_TAB + 4U * w++, 1U);
+    put32(image + HUGE_RELR_TAB + 4U * w++, HUGE_RELR_LAST);
+    assert(w == HUGE_RELR_WORDS);
+    dyn = image + RELR_DYN;
+    put32(dyn + 0U, 36U);
+    put32(dyn + 4U, HUGE_RELR_TAB);
+    put32(dyn + 8U, 35U);
+    put32(dyn + 12U, HUGE_RELR_WORDS * 4U);
+    put32(dyn + 16U, 37U);
+    put32(dyn + 20U, 4U);
+    ph = image + PHOFF + 64U;
+    put32(ph + 0, 2);
+    put32(ph + 4, RELR_DYN);
+    put32(ph + 8, RELR_DYN);
+    put32(ph + 16, 32U);
+    put32(ph + 20, 32U);
+    put32(ph + 24, 4);
+
+    zzapp_boot_init();
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_feed(image, HUGE_RELR_BYTES) == AAR_OK);
+    do {
+        uint32_t kind;
+        uint32_t work;
+
+        rc = zzapp_loader_end();
+        passes++;
+        if (rc != ZZAPP_LOADER_IN_PROGRESS && rc != AAR_OK)
+            break;
+        assert_pass_work_bounded();
+        kind = zzapp_test_loader_work_last_kind();
+        work = zzapp_test_loader_work_last_bytes();
+        if (kind == TEST_WORK_KIND_RELOC) {
+            assert(work <= LOADER_RELOC_PREPARE_ENTRIES * 4U);
+            check_passes++;
+        } else if (kind == TEST_WORK_KIND_APPLY && work != 0U) {
+            assert(work <= LOADER_RELOC_APPLY_ENTRIES * 4U);
+            applied += zzapp_test_loader_reloc_entries_last();
+            apply_passes++;
+        }
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    assert(rc == AAR_OK);
+    assert(applied == HUGE_RELR_TARGETS + 1U);
+    /* The empty bitmaps cost a pass slot each, so the check pass count is
+     * at least the relocations and the empty words over the slice. */
+    assert(check_passes >= (HUGE_RELR_TARGETS + HUGE_RELR_EMPTY) /
+                               LOADER_RELOC_PREPARE_ENTRIES);
+    assert(apply_passes >= (HUGE_RELR_TARGETS + HUGE_RELR_EMPTY) /
+                               LOADER_RELOC_APPLY_ENTRIES);
+    card = zzapp_test_arena_card();
+    for (i = 0U; i < HUGE_RELR_TARGETS; i++)
+        assert(get32(app_memory(0U, HUGE_RELR_DATA + i * 4U)) ==
+               card + HUGE_RELR_DATA + i * 4U);
+    assert(get32(app_memory(0U, HUGE_RELR_LAST)) == card + HUGE_RELR_LAST);
+    printf("huge RELR table: %u words, %u relocations, %u LOAD_END passes\n",
+           HUGE_RELR_WORDS, HUGE_RELR_TARGETS + 1U, passes);
+    zzapp_loader_release();
+    free(image);
+}
+
 /* One descriptor word changed in an otherwise valid image. */
 static void expect_note_word(uint32_t word, uint32_t value, int expected)
 {
@@ -2045,6 +2367,9 @@ int main(void)
     test_bad_relocation_in_huge_table();
     test_abort_while_applying_huge_table();
     test_relocation_table_of_a_second_mapping();
+    test_relr_tables_load();
+    test_relr_tables_refused();
+    test_huge_relr_table_is_sliced();
     test_elf_header_dynamic_and_entry_rules();
     test_dynamic_presence_and_relocation_targets();
     test_note_v1_load_rules();
