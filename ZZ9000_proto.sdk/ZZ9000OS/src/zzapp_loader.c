@@ -87,12 +87,10 @@ struct load_image {
     uint32_t image_end;
     uint32_t nseg;
     int unsupported_api;
-    /* Relocation tables found in PT_DYNAMIC, as file offsets and virtual
-     * addresses (0 bytes: none). */
-    uint32_t rel_off;
+    /* Relocation tables found in PT_DYNAMIC, as virtual addresses inside the
+     * file bytes of a PT_LOAD (0 bytes: none). */
     uint32_t rel_va;
     uint32_t rel_bytes;
-    uint32_t rela_off;
     uint32_t rela_va;
     uint32_t rela_bytes;
     struct load_seg seg[ZZAPP_MAX_LOAD];
@@ -1988,6 +1986,7 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     uint32_t rel = 0U, relsz = 0U, relent = 0U;
     uint32_t rela = 0U, relasz = 0U, relaent = 0U;
     uint32_t have_rel = 0U, have_rela = 0U;
+    uint32_t table_off;
     uint32_t i;
 
     if (!range_ok(off, filesz, g_file_end) || (filesz & 7u) != 0u ||
@@ -2047,7 +2046,7 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     if (relsz != 0U) {
         if (!have_rel || relent != LOADER_REL_BYTES ||
             (relsz % LOADER_REL_BYTES) != 0U ||
-            !vaddr_to_file(img, rel, relsz, &img->rel_off))
+            !vaddr_to_file(img, rel, relsz, &table_off))
             return AAR_E_INVAL;
         img->rel_va = rel;
         img->rel_bytes = relsz;
@@ -2055,7 +2054,7 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     if (relasz != 0U) {
         if (!have_rela || relaent != LOADER_RELA_BYTES ||
             (relasz % LOADER_RELA_BYTES) != 0U ||
-            !vaddr_to_file(img, rela, relasz, &img->rela_off))
+            !vaddr_to_file(img, rela, relasz, &table_off))
             return AAR_E_INVAL;
         img->rela_va = rela;
         img->rela_bytes = relasz;
@@ -2207,7 +2206,7 @@ static int parse_elf(struct load_image *img)
 struct reloc_table {
     uint32_t kind;
     uint32_t stride;
-    uint32_t off;
+    uint32_t va;
     uint32_t entries;
 };
 
@@ -2216,24 +2215,38 @@ static void reloc_table_of(const struct load_image *img, uint32_t section,
 {
     t->kind = section == 0u ? LOADER_RELOC_REL : LOADER_RELOC_RELA;
     t->stride = section == 0u ? LOADER_REL_BYTES : LOADER_RELA_BYTES;
-    t->off = section == 0u ? img->rel_off : img->rela_off;
+    t->va = section == 0u ? img->rel_va : img->rela_va;
     t->entries = (section == 0u ? img->rel_bytes : img->rela_bytes) /
                  t->stride;
 }
 
-/* Up to `limit` entries of table `t` from entry `at`, read from the frames
- * into `buf` (LOADER_RELOC_BATCH entries). Returns the count, 0 when the
- * bytes are not there. */
+/* Up to `limit` entries of table `t` from entry `at` into `buf`
+ * (LOADER_RELOC_BATCH entries), returning the count. They are read from the
+ * frames at the table's virtual address, the copy reloc_entry_ok protects:
+ * two PT_LOADs may map the same file bytes at different addresses, and a
+ * relocation may change the other copy. */
 static uint32_t reloc_batch(const struct reloc_table *t, uint32_t at,
                             uint32_t limit, uint8_t *buf)
 {
     uint32_t n = t->entries - at;
+    uint32_t va = t->va + at * t->stride;
+    uint32_t left;
 
     if (n > limit)
         n = limit;
     if (n > LOADER_RELOC_BATCH)
         n = LOADER_RELOC_BATCH;
-    return file_read(t->off + at * t->stride, buf, n * t->stride) ? n : 0U;
+    for (left = n * t->stride; left;) {
+        uint32_t room;
+        const uint8_t *src = image_dst(va, &room);
+        uint32_t part = left < room ? left : room;
+
+        memcpy(buf, src, part);
+        buf += part;
+        va += part;
+        left -= part;
+    }
+    return n;
 }
 
 static int overlaps(uint32_t a, uint32_t a_bytes, uint32_t b, uint32_t b_bytes)
@@ -2298,8 +2311,6 @@ static int prepare_loaded_image(void)
                                          processed, buf);
             uint32_t i;
 
-            if (n == 0U)
-                return AAR_E_INVAL;
             for (i = 0U; i < n; i++)
                 if (!reloc_entry_ok(&g_image, buf + i * t.stride))
                     return AAR_E_INVAL;
@@ -2347,8 +2358,6 @@ static int apply_loaded_relocations(void)
                                          applied, buf);
             uint32_t i;
 
-            if (n == 0U)
-                return AAR_E_INVAL;
             for (i = 0U; i < n; i++) {
                 const uint8_t *rel = buf + i * t.stride;
                 uint32_t roff = rd32(rel);

@@ -1020,8 +1020,10 @@ before any relocation is applied. `DT_REL` and `DT_RELA` name virtual
 addresses, so a table must lie inside the file bytes of one `PT_LOAD`
 segment (`p_vaddr` up to `p_vaddr + p_filesz`), where the SDK linker
 scripts put `.rel.dyn`; a table anywhere else is `AAR_E_INVAL`. The loader
-reads the tables where they lie in the app's memory, once to check every
-entry and once to apply them, and copies nothing out, so the number of
+reads the tables in the app's memory at the virtual addresses `DT_REL` and
+`DT_RELA` name (not by file offset: two `PT_LOAD` segments may map the same
+file bytes), once to check every entry and once to apply them, and copies
+nothing out, so the number of
 relocations is limited only by the image (the full FBNeo image has about a
 million). Because a table is applied in place, a relocation whose target is
 a word of a relocation table is `AAR_E_INVAL`; linkers do not write one.

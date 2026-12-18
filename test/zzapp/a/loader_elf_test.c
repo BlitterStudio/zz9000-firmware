@@ -1100,6 +1100,73 @@ static void test_abort_while_applying_huge_table(void)
     free(image);
 }
 
+/* Two PT_LOADs map the same file bytes, the first at 0 and the second at
+ * 1 MiB, and DT_REL names the table in the second copy, past the head
+ * buffer. Relocation 0 targets the first copy's word of entry 150 (a word
+ * of a PT_LOAD, outside the table DT_REL names), so it is applied; entry
+ * 150 is read later, from the second copy, and keeps its own target. */
+#define DUP_BYTES 0x20000U
+#define DUP_VA 0x100000U
+#define DUP_TABLE 0x10000U
+#define DUP_RELOCS 200U
+#define DUP_DATA 0x18000U
+
+static void test_relocation_table_of_a_second_mapping(void)
+{
+    uint8_t *image = calloc(1U, DUP_BYTES);
+    uint8_t *load;
+    uint32_t card;
+    uint32_t i;
+    int rc;
+
+    assert(image != NULL);
+    zzapp_boot_init();
+    make_image(image);
+    load = grow_phdrs(image, 0x400U);
+    put32(load + 4U, 0U);
+    put32(load + 8U, 0U);
+    put32(load + 16U, DUP_BYTES);
+    put32(load + 20U, DUP_BYTES);
+    put32(load + 24U, 5U);                /* PF_R | PF_X */
+    load += 3U * 32U;
+    put32(load + 0U, 1U);                 /* PT_LOAD */
+    put32(load + 4U, 0U);
+    put32(load + 8U, DUP_VA);
+    put32(load + 16U, DUP_BYTES);
+    put32(load + 20U, DUP_BYTES);
+    put32(load + 24U, 4U);                /* PF_R */
+    for (i = 0U; i < DUP_RELOCS; i++) {
+        uint8_t *rel = image + DUP_TABLE + i * 8U;
+        uint32_t target = i == 0U ? DUP_TABLE + 150U * 8U :
+                                    DUP_DATA + i * 4U;
+
+        put32(rel + 0U, target);
+        put32(rel + 4U, 23U);
+        if (i != 0U)
+            put32(image + target, target);
+    }
+    add_dynamic(image, DYN_OFF, DUP_VA + DUP_TABLE, DUP_RELOCS * 8U, 0);
+
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_feed(image, DUP_BYTES) == AAR_OK);
+    do {
+        rc = zzapp_loader_end();
+        if (rc == ZZAPP_LOADER_IN_PROGRESS)
+            assert_pass_work_bounded();
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    assert(rc == AAR_OK);
+    card = zzapp_test_arena_card();
+    assert(get32(app_memory(0U, DUP_TABLE + 150U * 8U)) ==
+           card + DUP_DATA + 150U * 4U);
+    for (i = 1U; i < DUP_RELOCS; i++)
+        assert(get32(app_memory(0U, DUP_DATA + i * 4U)) ==
+               card + DUP_DATA + i * 4U);
+    assert(get32(app_memory(0U, DUP_VA + DUP_TABLE + 150U * 8U)) ==
+           DUP_DATA + 150U * 4U);
+    zzapp_loader_release();
+    free(image);
+}
+
 /* One descriptor word changed in an otherwise valid image. */
 static void expect_note_word(uint32_t word, uint32_t value, int expected)
 {
@@ -1977,6 +2044,7 @@ int main(void)
     test_huge_relocation_table_loads();
     test_bad_relocation_in_huge_table();
     test_abort_while_applying_huge_table();
+    test_relocation_table_of_a_second_mapping();
     test_elf_header_dynamic_and_entry_rules();
     test_dynamic_presence_and_relocation_targets();
     test_note_v1_load_rules();
