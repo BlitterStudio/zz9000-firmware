@@ -3870,6 +3870,47 @@ static void test_display_window_flip(void)
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
 }
 
+/* An unscaled window's flip cleans nothing: no scanout reads the buffer the
+ * client draws it from. A scaled window and a screen keep the clean of the
+ * presented range. */
+static void test_window_flip_skips_present_clean(void)
+{
+	static const struct {
+		uint32_t flags, caps;
+		unsigned cleans;
+	} cases[] = {
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_SCALE,
+		  AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED, 1U },
+		{ 0U, 0U, 1U },
+	};
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+	unsigned i;
+
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		reset_all();
+		rec = claim(&c, &handle);
+		give_space(rec);
+		st = runtime_of(rec);
+		cl.open_caps = cases[i].caps;
+		CHECK(zzapp_svc_display_open(64U, 32U, AAR_FMT_RGB565, cases[i].flags,
+					     &s) == AAR_OK);
+		CHECK((st->display_caps & (AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED)) ==
+		      cases[i].caps);
+		zzapp_test_present_flush_count = 0U;
+		CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+		CHECK(zzapp_test_present_flush_count == cases[i].cleans);
+		CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+		zzapp_services_on_app_end();
+		(void)zzapp_rec_retire(rec->hdr.pid);
+		(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+	}
+}
+
 /* aar_display_last_present_us: 0 until a frame is known to be shown, then the
  * time that was learnt; a submission, a timeout and an error are not it. */
 static void test_display_present_time(void)
@@ -6881,6 +6922,7 @@ int main(void)
 	test_display_caps_v06();
 	test_display_window_flip();
 	test_display_card_scaled();
+	test_window_flip_skips_present_clean();
 	test_display_present_time();
 	test_tracked_strict_present();
 	test_tracked_client_reply_timeout();

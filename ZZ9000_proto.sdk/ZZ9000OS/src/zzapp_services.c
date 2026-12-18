@@ -6593,7 +6593,15 @@ static int flip_prepare(void *context)
 	if (state->display_back_owned)
 		memcpy((void *)(uintptr_t)buffer->front,
 		       (const void *)(uintptr_t)buffer->back, state->display_bytes);
-	flush_presented(buffer->present, state->display_bytes);
+	/* An unscaled window is drawn by the client from the presented buffer
+	 * through the coherent ports (the card's window copy on core 0, or
+	 * Zorro reads through the ACP); no scanout DMA reads it, so it needs
+	 * no clean (one by address took 10.3 ms per flip for 1258 x 999 pixels
+	 * on an A4000 card). A scaled display the 68k draws, on a screen with
+	 * no scale target, is client-composed as well but keeps the clean. */
+	if ((state->display_caps & (AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED)) !=
+	    AAR_DISPCAP_WINDOW)
+		flush_presented(buffer->present, state->display_bytes);
 	if (!state->display_back_owned && state->display_spare != 0U) {
 		state->display_queued = buffer->back;
 		state->display_back = state->display_spare;
