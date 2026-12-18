@@ -1019,9 +1019,11 @@ request to the client. A blocking flip of a display opened with
 of the screen that `aar-run` named with `AAR_DISP_REPLY_SCANOUT` (at most
 50 ms), unless the app's own `aar_display_wait_vblank` returned less than
 2 ms before. The drawing runs from the top down faster than the beam, so it
-stays ahead of it. Asynchronous flips and LATEST displays draw at once. A
-LATEST request is granted, since no frame is ever pending, and
-`aar_display_latest_dropped` stays 0. A palette change is not held for
+stays ahead of it. Asynchronous flips and LATEST displays draw at once,
+into the rectangle the beam is scanning, so their frames can tear. A scaled
+display that must not tear is opened with `AAR_DISPLAY_VSYNC` and presents
+with blocking flips. A LATEST request is granted, since no frame is ever
+pending, and `aar_display_latest_dropped` stays 0. A palette change is not held for
 the next frame: `AAR_DISPCAP_PALETTE_SYNC` is not granted, as on the
 mailbox display.
 
