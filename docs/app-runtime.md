@@ -253,7 +253,7 @@ A system-service pass runs to completion, and no app runs on core 1 meanwhile.
 A CPU-bound app therefore gets about one service turn per 5 ms timer quantum;
 there is no universal 1 ms guarantee. The app loader copies at most
 64 KiB of a chunk per `LOAD_CHUNK` pass, and per `LOAD_END` pass zeroes at most
-32 KiB, maps at most 96 KiB, extracts at most 512 relocation entries, or
+32 KiB, maps at most 96 KiB, validates at most 512 relocation entries, or
 applies at most 256. Frame allocation takes a pass of its own, once for the
 image frames in `LOAD_CHUNK` and once for the heap and stack in `LOAD_END`.
 Loading swquake on the card with the loader that staged the file, the
@@ -261,7 +261,16 @@ longest pass of each kind measured, in XTime ticks at 333 MHz: zero 138667
 (0.42 ms), copy of 48 KiB 59571 (0.18 ms), map 159258 (0.48 ms), relocation
 extraction 295814 (0.89 ms), relocation application 110622 (0.33 ms),
 allocation 13392 (0.04 ms), other worker work 227020 (0.68 ms). The
-progressive-JPEG coefficient step is bounded to about 1 ms.
+relocation passes now read the tables in the image frames instead of a
+copy (see Image rules). Loading the full FBNeo image on the card (52 MB,
+1,027,150 relocations), the longest validation pass took 194 us and the
+longest application pass 147 us; the validation took 306 ms and the
+application 372 ms in all, and `LOAD_END` 1.59 s in 11832 passes.
+After each load the UART shows one line from the card clock:
+`[app] loaded <KiB> KiB, <n> relocations: <ms> ms from LOAD_BEGIN, LOAD_END
+<ms> ms in <n> passes (relocation checks <ms> ms, longest pass <us> us;
+applied in <ms> ms, longest pass <us> us)`.
+The progressive-JPEG coefficient step is bounded to about 1 ms.
 An on-demand module load (v2 or v3) reads and hashes at most 12 KiB, then
 zeroes, flushes, invalidates, or failure-poisons at most 64 KiB. A FLAC,
 Vorbis, or MP3 decode pass produces at most 24 KiB of PCM plus one frame. A
@@ -1006,9 +1015,19 @@ dynamic section that names `DT_RELR`, `DT_RELRSZ` or `DT_RELRENT` is
 applied. The target of each entry (`r_offset`) must be a whole, 4-byte aligned
 word inside the memory of one `PT_LOAD` segment (`p_vaddr` up to `p_vaddr +
 p_memsz`); a target in a gap between segments, past the last segment's end, or
-straddling it is `AAR_E_INVAL`, and the check runs while the tables are
-extracted, before any relocation is applied. `e_entry` must be even and
-inside a `PF_X` segment (`AAR_E_INVAL`).
+straddling it is `AAR_E_INVAL`, and the check runs over the whole tables
+before any relocation is applied. `DT_REL` and `DT_RELA` name virtual
+addresses, so a table must lie inside the file bytes of one `PT_LOAD`
+segment (`p_vaddr` up to `p_vaddr + p_filesz`), where the SDK linker
+scripts put `.rel.dyn`; a table anywhere else is `AAR_E_INVAL`. The loader
+reads the tables in the app's memory at the virtual addresses `DT_REL` and
+`DT_RELA` name (not by file offset: two `PT_LOAD` segments may map the same
+file bytes), once to check every entry and once to apply them, and copies
+nothing out, so the number of
+relocations is limited only by the image (the full FBNeo image has about a
+million). Because a table is applied in place, a relocation whose target is
+a word of a relocation table is `AAR_E_INVAL`; linkers do not write one.
+`e_entry` must be even and inside a `PF_X` segment (`AAR_E_INVAL`).
 
 **Note v1.** An image must carry exactly one AAR note (owner `AAR`, type 1, a
 40-byte descriptor of ten little-endian words), found in a `PT_NOTE` segment.
@@ -1640,9 +1659,10 @@ are `AAR_E_INVAL`, checked where their file range is checked. The SDK linker
 scripts put only the 56-byte AAR note in `PT_NOTE`, and GNU ld writes a few
 hundred bytes of dynamic tags. A valid image whose frames could not be had
 is refused with `AAR_E_NOMEM` and reason `MEMORY`, or with `AAR_E_VERSION`
-when its note names an API this firmware lacks (its relocation tables were
-not kept, so they are not checked then). `LOAD_END` then commits the stack
-and heap frames, all or nothing and before any zeroing (whether the pool or the
+when its note names an API this firmware lacks (its relocation tables are in
+the frames it did not get, so they are not checked then). `LOAD_END` then
+commits the stack and heap frames, all or nothing and before any zeroing
+(whether the pool or the
 client's private limit refuses it, the reason is `MEMORY`), zeroes them and
 every image byte the file did not write (`.bss` tails, gaps between segments
 and the tail of the last frame), maps the image, applies the relocations and
@@ -1808,8 +1828,8 @@ transport blocks, the audio ring) is detached from its owner's record before
 it is freed. A halt between the two leaks the block until the allocator is
 reset, instead of freeing the block of whoever was given the address
 meanwhile. App memory is freed through the commit ledger and the card pool,
-which check the owner. The loader's head and side buffers and its
-relocation table are detached from the record before they are freed.
+which check the owner. The loader's head and side buffers are detached from
+the record before they are freed.
 
 Before asserting core 1's reset, core 0 asks it to park. A responsive worker
 finishes its record and heap writes, cleans its own L1 data cache, completes a

@@ -11,11 +11,18 @@
  * in the entry), R_ARM_RELATIVE only. The relocated word is addend +
  * load_bias. DT_NEEDED, a PLT relocation table and any other relocation type
  * are refused.
+ *
+ * The tables lie in the file bytes of a PT_LOAD segment, so they are in the
+ * image frames once the file is in. LOAD_END walks them there twice, in
+ * bounded slices: once to validate every entry, once (after the frames are
+ * mapped) to apply them. Nothing is copied out, so the number of
+ * relocations is bounded by the image alone.
  */
 #if defined(ZZAPP_HOST_TEST) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -55,9 +62,10 @@
 #define DT_RELRENT             37
 #define LOADER_REL_BYTES       8u
 #define LOADER_RELA_BYTES      12u
-/* Kind of a saved relocation, stored with it. */
 #define LOADER_RELOC_REL       1u
 #define LOADER_RELOC_RELA      2u
+/* Entries read from the frames at a time: 768 bytes of system stack. */
+#define LOADER_RELOC_BATCH     64u
 #define ELF_NOTE_ALIGN         4u
 #define ZZAPP_MAX_PHDR         32u
 #define ZZAPP_MAX_SHDR         64u
@@ -79,10 +87,11 @@ struct load_image {
     uint32_t image_end;
     uint32_t nseg;
     int unsupported_api;
-    /* Relocation tables found in PT_DYNAMIC, as file offsets (0 bytes: none). */
-    uint32_t rel_off;
+    /* Relocation tables found in PT_DYNAMIC, as virtual addresses inside the
+     * file bytes of a PT_LOAD (0 bytes: none). */
+    uint32_t rel_va;
     uint32_t rel_bytes;
-    uint32_t rela_off;
+    uint32_t rela_va;
     uint32_t rela_bytes;
     struct load_seg seg[ZZAPP_MAX_LOAD];
 };
@@ -180,14 +189,23 @@ struct loader_slot {
     uint32_t map_tail;
     uint8_t map_phase;
     struct load_image image;
-    uint8_t *relocs;
-    uint32_t relocs_bytes;
+    /* Validation: table (0 DT_REL, 1 DT_RELA, 2 done) and entry in it. */
     uint32_t reloc_entry;
-    uint32_t reloc_written;
-    uint32_t reloc_apply;
     uint16_t reloc_section;
     uint8_t reloc_prepare_started;
+    /* Application, the same way. */
+    uint8_t reloc_apply_section;
+    uint32_t reloc_apply;
     int image_prepared;
+    /* Card clock for the load line: LOAD_BEGIN, the first LOAD_END pass,
+     * the time in relocation passes and the LOAD_END passes. */
+    uint64_t begin_us;
+    uint64_t end_us;
+    uint32_t check_us;
+    uint32_t apply_us;
+    uint32_t check_max_us;
+    uint32_t apply_max_us;
+    uint32_t end_passes;
 };
 
 /* The loader's state is the record's loader part: one per process record,
@@ -196,6 +214,16 @@ _Static_assert(sizeof(struct loader_slot) <= ZZAPP_REC_LOADER_BYTES,
                "loader state exceeds its block of the process record");
 _Static_assert(_Alignof(struct loader_slot) <= 8u,
                "loader state alignment");
+
+/* The card's clock in microseconds; the host harness has no use for it. */
+static uint64_t loader_now_us(void)
+{
+#ifdef ZZAPP_HOST_TEST
+    return 0U;
+#else
+    return zzapp_host_time_us();
+#endif
+}
 
 static void loader_hard_fail(void)
 {
@@ -245,13 +273,18 @@ static struct loader_slot *loader_part(void)
 #define g_zero_frames (loader_part()->zero_frames)
 #define g_zeroed_frames (loader_part()->zeroed_frames)
 #define g_image      (loader_part()->image)
-#define g_relocs     (loader_part()->relocs)
-#define g_relocs_bytes (loader_part()->relocs_bytes)
 #define g_reloc_entry (loader_part()->reloc_entry)
-#define g_reloc_written (loader_part()->reloc_written)
 #define g_reloc_apply (loader_part()->reloc_apply)
+#define g_reloc_apply_section (loader_part()->reloc_apply_section)
 #define g_reloc_section (loader_part()->reloc_section)
 #define g_reloc_prepare_started (loader_part()->reloc_prepare_started)
+#define g_begin_us   (loader_part()->begin_us)
+#define g_end_us     (loader_part()->end_us)
+#define g_check_us   (loader_part()->check_us)
+#define g_apply_us   (loader_part()->apply_us)
+#define g_check_max_us (loader_part()->check_max_us)
+#define g_apply_max_us (loader_part()->apply_max_us)
+#define g_end_passes (loader_part()->end_passes)
 #define g_image_prepared (loader_part()->image_prepared)
 #define g_back_owner (loader_part()->back_owner)
 #define g_generation (loader_part()->generation)
@@ -372,7 +405,7 @@ uint32_t zzapp_loader_page_flags(const uint32_t (*segs)[3], uint32_t nseg,
 /* Cortex-A9 L1 line: relocations within this distance share a flush. */
 #define ZZAPP_LOADER_CACHE_LINE_BYTES 32u
 
-/* LOAD_END after the image is validated and its relocations saved. */
+/* LOAD_END after the image and its relocations are validated. */
 enum loader_map_phase {
     LOADER_MAP_ALLOC = 0,  /* heap and stack frames, a pass of its own */
     LOADER_MAP_ZERO,       /* the heap and stack frames */
@@ -623,7 +656,7 @@ static uint32_t heap_stack_frame(const zzapp_proc_t *proc, uint32_t index)
            proc->stack_frames[index - proc->heap_frame_count];
 }
 
-/* LOAD_END after the relocations are saved: the heap and stack frames (a
+/* LOAD_END after the relocations are validated: the heap and stack frames (a
  * pass of their own), zeroing of those and of the image bytes no PT_LOAD
  * wrote, then the address space. The image frames hold the file bytes
  * already. */
@@ -1119,18 +1152,13 @@ void zzapp_loader_memory_init(void)
     loader_host_reset();
 }
 #endif
-static void free_relocs(void)
+static void reset_relocs(void)
 {
-    uint8_t *relocs = g_relocs;
-
-    g_relocs = NULL;
-    g_relocs_bytes = 0U;
     g_reloc_entry = 0U;
-    g_reloc_written = 0U;
-    g_reloc_apply = 0U;
     g_reloc_section = 0U;
     g_reloc_prepare_started = 0U;
-    free(relocs);
+    g_reloc_apply = 0U;
+    g_reloc_apply_section = 0U;
 }
 
 /* The head and side buffers are detached before they are freed, so a replay
@@ -1176,7 +1204,7 @@ void zzapp_loader_retire_resources(void)
     g_back_owner = 0;
     g_mem = NULL;
     free_load_buffers();
-    free_relocs();
+    reset_relocs();
 }
 
 /*
@@ -1294,6 +1322,13 @@ int zzapp_loader_begin(void)
     g_head_len = 0U;
     g_file_end = 0;
     g_load_phase = LOADER_LOAD_HEAD;
+    g_begin_us = loader_now_us();
+    g_end_us = 0U;
+    g_check_us = 0U;
+    g_apply_us = 0U;
+    g_check_max_us = 0U;
+    g_apply_max_us = 0U;
+    g_end_passes = 0U;
     g_forced = 0;
     g_frames_ok = 0U;
     g_place_count = 0U;
@@ -1951,6 +1986,7 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     uint32_t rel = 0U, relsz = 0U, relent = 0U;
     uint32_t rela = 0U, relasz = 0U, relaent = 0U;
     uint32_t have_rel = 0U, have_rela = 0U;
+    uint32_t table_off;
     uint32_t i;
 
     if (!range_ok(off, filesz, g_file_end) || (filesz & 7u) != 0u ||
@@ -2010,15 +2046,17 @@ static int parse_dynamic(struct load_image *img, uint32_t off, uint32_t filesz)
     if (relsz != 0U) {
         if (!have_rel || relent != LOADER_REL_BYTES ||
             (relsz % LOADER_REL_BYTES) != 0U ||
-            !vaddr_to_file(img, rel, relsz, &img->rel_off))
+            !vaddr_to_file(img, rel, relsz, &table_off))
             return AAR_E_INVAL;
+        img->rel_va = rel;
         img->rel_bytes = relsz;
     }
     if (relasz != 0U) {
         if (!have_rela || relaent != LOADER_RELA_BYTES ||
             (relasz % LOADER_RELA_BYTES) != 0U ||
-            !vaddr_to_file(img, rela, relasz, &img->rela_off))
+            !vaddr_to_file(img, rela, relasz, &table_off))
             return AAR_E_INVAL;
+        img->rela_va = rela;
         img->rela_bytes = relasz;
     }
     return AAR_OK;
@@ -2164,10 +2202,78 @@ static int parse_elf(struct load_image *img)
     return AAR_OK;
 }
 
+/* One relocation table: 0 is DT_REL, 1 is DT_RELA. */
+struct reloc_table {
+    uint32_t kind;
+    uint32_t stride;
+    uint32_t va;
+    uint32_t entries;
+};
+
+static void reloc_table_of(const struct load_image *img, uint32_t section,
+                           struct reloc_table *t)
+{
+    t->kind = section == 0u ? LOADER_RELOC_REL : LOADER_RELOC_RELA;
+    t->stride = section == 0u ? LOADER_REL_BYTES : LOADER_RELA_BYTES;
+    t->va = section == 0u ? img->rel_va : img->rela_va;
+    t->entries = (section == 0u ? img->rel_bytes : img->rela_bytes) /
+                 t->stride;
+}
+
+/* Up to `limit` entries of table `t` from entry `at` into `buf`
+ * (LOADER_RELOC_BATCH entries), returning the count. They are read from the
+ * frames at the table's virtual address, the copy reloc_entry_ok protects:
+ * two PT_LOADs may map the same file bytes at different addresses, and a
+ * relocation may change the other copy. */
+static uint32_t reloc_batch(const struct reloc_table *t, uint32_t at,
+                            uint32_t limit, uint8_t *buf)
+{
+    uint32_t n = t->entries - at;
+    uint32_t va = t->va + at * t->stride;
+    uint32_t left;
+
+    if (n > limit)
+        n = limit;
+    if (n > LOADER_RELOC_BATCH)
+        n = LOADER_RELOC_BATCH;
+    for (left = n * t->stride; left;) {
+        uint32_t room;
+        const uint8_t *src = image_dst(va, &room);
+        uint32_t part = left < room ? left : room;
+
+        memcpy(buf, src, part);
+        buf += part;
+        va += part;
+        left -= part;
+    }
+    return n;
+}
+
+static int overlaps(uint32_t a, uint32_t a_bytes, uint32_t b, uint32_t b_bytes)
+{
+    return b_bytes != 0U && a < b + b_bytes && b < a + a_bytes;
+}
+
+/* Spec 2.2 rule 5: R_ARM_RELATIVE with symbol 0, an aligned whole word in
+ * the memory of one PT_LOAD. The tables are applied where they lie, so a
+ * relocation of a word of a table would change entries yet to be applied:
+ * such a target is refused too (no linker writes one). */
+static int reloc_entry_ok(const struct load_image *img, const uint8_t *rel)
+{
+    uint32_t roff = rd32(rel);
+    uint32_t info = rd32(rel + 4u);
+
+    return (info & 0xffu) == R_ARM_RELATIVE && (info >> 8) == 0u &&
+           (roff & 3u) == 0u && in_load_memory(img, roff, 4u) &&
+           !overlaps(roff, 4u, img->rel_va, img->rel_bytes) &&
+           !overlaps(roff, 4u, img->rela_va, img->rela_bytes);
+}
+
 static int prepare_loaded_image(void)
 {
-    uint8_t *saved;
+    uint8_t buf[LOADER_RELOC_BATCH * LOADER_RELA_BYTES];
     uint32_t processed = 0U;
+    uint32_t read_bytes = 0U;
 
     if (!g_reloc_prepare_started) {
         int rc = parse_elf(&g_image);
@@ -2184,75 +2290,40 @@ static int prepare_loaded_image(void)
             zzapp_services_note_refusal(AAR_REASON_MEMORY);
             return AAR_E_NOMEM;
         }
-        if (!g_image.unsupported_api) {
-            uint32_t entries = g_image.rel_bytes / LOADER_REL_BYTES +
-                               g_image.rela_bytes / LOADER_RELA_BYTES;
-            uint32_t saved_n;
-
-            if (!image_commit_fits_limit(&g_image)) {
-                zzapp_services_note_refusal(AAR_REASON_MEMORY);
-                return AAR_E_NOMEM;
-            }
-            if (entries > UINT32_MAX / 16u)
-                return AAR_E_NOMEM;
-            saved_n = entries * 16u;
-            g_relocs = saved_n ? (uint8_t *)malloc(saved_n) : NULL;
-            if (saved_n && !g_relocs)
-                return AAR_E_NOMEM;
-            g_relocs_bytes = saved_n;
+        if (!g_image.unsupported_api &&
+            !image_commit_fits_limit(&g_image)) {
+            zzapp_services_note_refusal(AAR_REASON_MEMORY);
+            return AAR_E_NOMEM;
         }
         g_reloc_prepare_started = 1U;
     }
 
-    /* Validate unsupported images too, but without saving relocations. */
-    saved = g_relocs;
-    /* Table 0 is DT_REL, table 1 is DT_RELA; g_reloc_section counts them. */
+    /* Unsupported images are validated too. */
     while (g_reloc_section < 2u &&
            processed < ZZAPP_LOADER_RELOC_CHUNK_ENTRIES) {
-        uint32_t kind = g_reloc_section == 0u ? LOADER_RELOC_REL :
-                                                LOADER_RELOC_RELA;
-        uint32_t stride = kind == LOADER_RELOC_REL ? LOADER_REL_BYTES :
-                                                     LOADER_RELA_BYTES;
-        uint32_t table = kind == LOADER_RELOC_REL ? g_image.rel_off :
-                                                    g_image.rela_off;
-        uint32_t entries = (kind == LOADER_RELOC_REL ? g_image.rel_bytes :
-                                                       g_image.rela_bytes) /
-                           stride;
+        struct reloc_table t;
 
-        while (g_reloc_entry < entries &&
+        reloc_table_of(&g_image, g_reloc_section, &t);
+        while (g_reloc_entry < t.entries &&
                processed < ZZAPP_LOADER_RELOC_CHUNK_ENTRIES) {
-            uint8_t rel[LOADER_RELA_BYTES];
-            uint32_t roff;
-            uint32_t info;
+            uint32_t n = reloc_batch(&t, g_reloc_entry,
+                                     ZZAPP_LOADER_RELOC_CHUNK_ENTRIES -
+                                         processed, buf);
+            uint32_t i;
 
-            if (!file_read(table + g_reloc_entry * stride, rel, stride))
-                return AAR_E_INVAL;
-            roff = rd32(rel);
-            info = rd32(rel + 4u);
-            if ((info & 0xffu) != R_ARM_RELATIVE || (info >> 8) != 0u ||
-                (roff & 3u) != 0u ||
-                !in_load_memory(&g_image, roff, 4u))
-                return AAR_E_INVAL;
-            if (saved) {
-                uint8_t *entry = saved + g_reloc_written;
-
-                memcpy(entry, rel, 8u);
-                memcpy(entry + 8u, &kind, 4u);
-                if (kind == LOADER_RELOC_RELA)
-                    memcpy(entry + 12u, rel + 8u, 4u);
-                else
-                    memset(entry + 12u, 0, 4u);
-                g_reloc_written += 16u;
-            }
-            g_reloc_entry++;
-            processed++;
+            for (i = 0U; i < n; i++)
+                if (!reloc_entry_ok(&g_image, buf + i * t.stride))
+                    return AAR_E_INVAL;
+            g_reloc_entry += n;
+            processed += n;
+            read_bytes += n * t.stride;
         }
-        if (g_reloc_entry == entries) {
+        if (g_reloc_entry == t.entries) {
             g_reloc_section++;
             g_reloc_entry = 0U;
         }
     }
-    loader_note_work(processed * 16U, ZZAPP_LOADER_WORK_RELOC);
+    loader_note_work(read_bytes, ZZAPP_LOADER_WORK_RELOC);
     if (g_reloc_section != 2u)
         return ZZAPP_LOADER_IN_PROGRESS;
     if (g_image.unsupported_api)
@@ -2262,72 +2333,128 @@ static int prepare_loaded_image(void)
     return ZZAPP_LOADER_IN_PROGRESS;
 }
 
+/* The validated tables, read again from the frames (the targets are in no
+ * table, so applying never changes an entry yet to be read). */
 static int apply_loaded_relocations(void)
 {
+    uint8_t buf[LOADER_RELOC_BATCH * LOADER_RELA_BYTES];
     uint32_t applied = 0U;
+    uint32_t read_bytes = 0U;
 #if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
+    zzapp_proc_t *proc = zzapp_proc_slot(loader_pid());
     uintptr_t span_lo = 0U;
     uintptr_t span_hi = 0U;
 #endif
 
-    while (g_reloc_apply < g_relocs_bytes &&
+    while (g_reloc_apply_section < 2u &&
            applied < ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES) {
-        uint32_t at = g_reloc_apply;
-        uint32_t roff = rd32(g_relocs + at);
-        uint32_t type = rd32(g_relocs + at + 8u);
+        struct reloc_table t;
+
+        reloc_table_of(&g_image, g_reloc_apply_section, &t);
+        while (g_reloc_apply < t.entries &&
+               applied < ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES) {
+            uint32_t n = reloc_batch(&t, g_reloc_apply,
+                                     ZZAPP_LOADER_RELOC_APPLY_CHUNK_ENTRIES -
+                                         applied, buf);
+            uint32_t i;
+
+            for (i = 0U; i < n; i++) {
+                const uint8_t *rel = buf + i * t.stride;
+                uint32_t roff = rd32(rel);
 #if defined(ZZAPP_HOST_TEST) && !defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
-        uint32_t addend = type == LOADER_RELOC_REL ? rd32(g_mem + roff) :
-                                             rd32(g_relocs + at + 12u);
-        uint32_t place = addend + g_card;
+                uint32_t addend = t.kind == LOADER_RELOC_REL ?
+                                  rd32(g_mem + roff) : rd32(rel + 8u);
+                uint32_t place = addend + g_card;
 
-        memcpy(g_mem + roff, &place, sizeof(place));
+                memcpy(g_mem + roff, &place, sizeof(place));
 #else
-        zzapp_proc_t *proc = zzapp_proc_slot(loader_pid());
-        uint8_t *target = proc ? image_frame_ptr(proc, roff) : NULL;
-        uint32_t addend;
-        uint32_t place;
+                uint8_t *target = proc ? image_frame_ptr(proc, roff) : NULL;
+                uint32_t addend;
+                uint32_t place;
 
-        if (!target)
-            return AAR_E_INVAL;
-        addend = type == LOADER_RELOC_REL ? rd32(target) :
-                                            rd32(g_relocs + at + 12u);
-        place = addend + g_card;
-        memcpy(target, &place, sizeof(place));
-        /* One flush per contiguous span replaces one flush per word.
-         * Each word is flushed after its write and before this pass
-         * returns, so the point of coherency is reached exactly as
-         * before; words farther apart than a cache line never merge
-         * into an over-wide range flush. */
-        if (span_lo &&
-            ((uintptr_t)target > span_hi + ZZAPP_LOADER_CACHE_LINE_BYTES ||
-             (uintptr_t)target + sizeof(place) +
-                     ZZAPP_LOADER_CACHE_LINE_BYTES < span_lo)) {
-            Xil_L1DCacheFlushRange((INTPTR)span_lo,
-                                   (uint32_t)(span_hi - span_lo));
-            span_lo = (uintptr_t)target;
-            span_hi = span_lo + sizeof(place);
-        } else {
-            if (span_lo == 0U || (uintptr_t)target < span_lo)
-                span_lo = (uintptr_t)target;
-            if ((uintptr_t)target + sizeof(place) > span_hi)
-                span_hi = (uintptr_t)target + sizeof(place);
-        }
+                if (!target)
+                    return AAR_E_INVAL;
+                addend = t.kind == LOADER_RELOC_REL ? rd32(target) :
+                                                      rd32(rel + 8u);
+                place = addend + g_card;
+                memcpy(target, &place, sizeof(place));
+                /* One flush per contiguous span replaces one flush per
+                 * word. Each word is flushed after its write and before
+                 * this pass returns, so the point of coherency is reached
+                 * exactly as before; words farther apart than a cache line
+                 * never merge into an over-wide range flush. */
+                if (span_lo &&
+                    ((uintptr_t)target > span_hi +
+                             ZZAPP_LOADER_CACHE_LINE_BYTES ||
+                     (uintptr_t)target + sizeof(place) +
+                             ZZAPP_LOADER_CACHE_LINE_BYTES < span_lo)) {
+                    Xil_L1DCacheFlushRange((INTPTR)span_lo,
+                                           (uint32_t)(span_hi - span_lo));
+                    span_lo = (uintptr_t)target;
+                    span_hi = span_lo + sizeof(place);
+                } else {
+                    if (span_lo == 0U || (uintptr_t)target < span_lo)
+                        span_lo = (uintptr_t)target;
+                    if ((uintptr_t)target + sizeof(place) > span_hi)
+                        span_hi = (uintptr_t)target + sizeof(place);
+                }
 #endif
-        g_reloc_apply += 16u;
-        applied++;
+            }
+            g_reloc_apply += n;
+            applied += n;
+            read_bytes += n * t.stride;
+        }
+        if (g_reloc_apply == t.entries) {
+            g_reloc_apply_section++;
+            g_reloc_apply = 0U;
+        }
     }
 #if !defined(ZZAPP_HOST_TEST) || defined(ZZAPP_LOADER_INCREMENTAL_HOST_TEST)
     if (span_lo)
         Xil_L1DCacheFlushRange((INTPTR)span_lo, (uint32_t)(span_hi - span_lo));
 #endif
     loader_note_relocs(applied);
-    loader_note_work(applied * 16U, ZZAPP_LOADER_WORK_APPLY);
-    return g_reloc_apply == g_relocs_bytes ? AAR_OK :
-        ZZAPP_LOADER_IN_PROGRESS;
+    loader_note_work(read_bytes, ZZAPP_LOADER_WORK_APPLY);
+    return g_reloc_apply_section == 2u ? AAR_OK : ZZAPP_LOADER_IN_PROGRESS;
+}
+
+/* Adds the pass that began at `started` to a total and a longest pass. */
+static void loader_note_time(uint32_t *total, uint32_t *longest,
+                             uint64_t started)
+{
+    uint32_t us = (uint32_t)(loader_now_us() - started);
+
+    *total += us;
+    if (us > *longest)
+        *longest = us;
+}
+
+/* One line per loaded image, from the card's clock: the whole load from
+ * LOAD_BEGIN, LOAD_END from its first pass, and the relocation passes. */
+static void loader_report(void)
+{
+#ifndef ZZAPP_HOST_TEST
+    uint64_t now = loader_now_us();
+
+    printf("[app] loaded %lu KiB, %lu relocations: %lu ms from LOAD_BEGIN, "
+           "LOAD_END %lu ms in %lu passes (relocation checks %lu ms, "
+           "longest pass %lu us; applied in %lu ms, longest pass %lu us)\r\n",
+           (unsigned long)(g_file_end >> 10),
+           (unsigned long)(g_image.rel_bytes / LOADER_REL_BYTES +
+                           g_image.rela_bytes / LOADER_RELA_BYTES),
+           (unsigned long)((now - g_begin_us) / 1000U),
+           (unsigned long)((now - g_end_us) / 1000U),
+           (unsigned long)g_end_passes,
+           (unsigned long)(g_check_us / 1000U),
+           (unsigned long)g_check_max_us,
+           (unsigned long)(g_apply_us / 1000U),
+           (unsigned long)g_apply_max_us);
+#endif
 }
 
 int zzapp_loader_end(void)
 {
+    uint64_t started;
     int rc;
 
     if (zzapp_loader_state() != ZZAPP_ST_LOADING || !g_head)
@@ -2335,8 +2462,12 @@ int zzapp_loader_end(void)
     /* A LOAD_CHUNK still takes its passes. */
     if (g_load_phase == LOADER_LOAD_ALLOC || g_load_phase == LOADER_LOAD_FLUSH)
         return AAR_E_INVAL;
+    started = loader_now_us();
+    if (g_end_passes++ == 0U)
+        g_end_us = started;
     if (!g_image_prepared) {
         rc = g_forced ? g_forced : prepare_loaded_image();
+        loader_note_time(&g_check_us, &g_check_max_us, started);
         if (rc == AAR_E_NOMEM && g_forced)
             zzapp_services_note_refusal(AAR_REASON_MEMORY);
         if (rc == ZZAPP_LOADER_IN_PROGRESS)
@@ -2357,12 +2488,14 @@ int zzapp_loader_end(void)
         return rc;
     if (rc != AAR_OK)
         goto failed;
+    started = loader_now_us();
     rc = apply_loaded_relocations();
+    loader_note_time(&g_apply_us, &g_apply_max_us, started);
     if (rc == ZZAPP_LOADER_IN_PROGRESS)
         return rc;
     if (rc != AAR_OK)
         goto failed;
-    free_relocs();
+    reset_relocs();
     rc = zzapp_loader_set_image(g_image.entry, g_image.image_end,
                                 g_image.stack_bytes, g_image.note_flags,
                                 g_image.min_heap_bytes);
@@ -2371,6 +2504,7 @@ int zzapp_loader_end(void)
         goto failed;
     }
     g_ready = 1;
+    loader_report();
     /* Nothing reads the uploaded file again. */
     free_load_buffers();
     return AAR_OK;

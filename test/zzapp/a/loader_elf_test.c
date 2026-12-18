@@ -21,6 +21,24 @@ static void boot_with_record(void)
     assert(zzapp_test_admit() == 0U);
 }
 #define zzapp_boot_init() boot_with_record()
+
+/* The firmware's newlib heap is about 7.9 MB for all of the firmware, so a
+ * loader allocation that grows with the image cannot come from it. The test
+ * links with --wrap=malloc: while `heap_capped` is set, one malloc above
+ * 1 MiB fails, as a copy of a large relocation table does on the card. */
+void *__real_malloc(size_t bytes);
+void *__wrap_malloc(size_t bytes);
+static int heap_capped;
+static uint32_t heap_refused;
+
+void *__wrap_malloc(size_t bytes)
+{
+    if (heap_capped && bytes > (1U << 20)) {
+        heap_refused++;
+        return NULL;
+    }
+    return __real_malloc(bytes);
+}
 int zzapp_loader_have_image(void);
 uint32_t zzapp_test_loader_flush_count(void);
 int zzapp_test_loader_flush_range(uint32_t index, uintptr_t *addr,
@@ -644,6 +662,8 @@ static void test_page_mapped_flush_work_is_bounded(void)
     free(image);
 }
 
+/* Every relocation targets the word after the dynamic section, outside the
+ * table. */
 static void make_relocation_stress_image(uint8_t *image, uint32_t bytes,
                                          uint32_t relocation_count)
 {
@@ -658,7 +678,7 @@ static void make_relocation_stress_image(uint8_t *image, uint32_t bytes,
     for (i = 0U; i < relocation_count; i++) {
         uint8_t *rel = image + RELA_OFF + i * 12U;
 
-        put32(rel + 0U, LOAD_OFF);
+        put32(rel + 0U, dyn_off + DT_BYTES);
         put32(rel + 4U, 23U);
         put32(rel + 8U, LOAD_OFF);
     }
@@ -695,7 +715,7 @@ static void test_relocation_allocation_and_zero_use_separate_passes(void)
         rc = zzapp_loader_end();
         assert(rc == ZZAPP_LOADER_IN_PROGRESS);
         assert(zzapp_test_loader_work_last_kind() == TEST_WORK_KIND_RELOC);
-        assert(zzapp_test_loader_work_last_bytes() == entries * 16U);
+        assert(zzapp_test_loader_work_last_bytes() == entries * 12U);
         assert(zzapp_test_loader_zero_last_bytes() == 0U);
     }
 
@@ -808,10 +828,12 @@ static void test_relocation_validation_is_sliced(void)
 #define SPAN_STRIDED_RELOCS 448U
 #define SPAN_RELOC_COUNT (SPAN_PACKED_RELOCS + SPAN_STRIDED_RELOCS)
 
+/* Packed words past the table (which ends below 0x6100), strided ones from
+ * 1 MiB. */
 static uint32_t span_reloc_offset(uint32_t i)
 {
     if (i < SPAN_PACKED_RELOCS)
-        return LOAD_OFF + i * 8U;
+        return 0x8000U + i * 8U;
     return (1U << 20) + (i - SPAN_PACKED_RELOCS) * 0x1000U;
 }
 
@@ -916,6 +938,231 @@ static void test_relocation_passes_are_bounded_and_flushed(void)
     printf("span relocs: %u entries, %u flushes, max span %u bytes, "
            "max entries/pass %u\n",
            SPAN_RELOC_COUNT, apply_flushes, max_span, max_entries);
+    zzapp_loader_release();
+    free(image);
+}
+
+/* ---- Relocation tables of any size --------------------------------------- */
+
+/* More relocations than a copy of the table would fit in the firmware heap
+ * (16 bytes each, about 480000 at most): a REL table of 4.8 MB, as GNU ld
+ * writes for A32, followed by the dynamic section and the relocated words.
+ * Word i holds its own offset as the addend. */
+#define BIG_RELOCS 600000U
+#define BIG_DYN_OFF (RELA_OFF + BIG_RELOCS * 8U)
+#define BIG_DATA_OFF ((BIG_DYN_OFF + DT_BYTES + 0xfffU) & ~0xfffU)
+#define BIG_BYTES (BIG_DATA_OFF + BIG_RELOCS * 4U)
+
+static uint32_t big_target(uint32_t i)
+{
+    return BIG_DATA_OFF + i * 4U;
+}
+
+static uint8_t *make_big_relocation_image(void)
+{
+    uint8_t *image = malloc(BIG_BYTES);
+    uint32_t i;
+
+    assert(image != NULL);
+    memset(image, 0, BIG_BYTES);
+    make_image(image);
+    load0_from_file_start(image, BIG_BYTES, BIG_BYTES + (1U << 20));
+    for (i = 0U; i < BIG_RELOCS; i++) {
+        uint8_t *rel = image + RELA_OFF + i * 8U;
+
+        put32(rel + 0U, big_target(i));
+        put32(rel + 4U, 23U);
+        put32(image + big_target(i), big_target(i));
+    }
+    add_dynamic(image, BIG_DYN_OFF, RELA_OFF, BIG_RELOCS * 8U, 0);
+    return image;
+}
+
+/* LOAD_BEGIN and the file, then LOAD_END with the heap capped, each pass
+ * bounded. With `abort_at_apply` nonzero, aborts in that relocation
+ * application pass instead and returns ZZAPP_LOADER_IN_PROGRESS. */
+static int big_load(const uint8_t *image, uint32_t abort_at_apply,
+                    uint32_t *passes)
+{
+    uint32_t apply_passes = 0U;
+    int rc;
+
+    *passes = 0U;
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_feed(image, BIG_BYTES) == AAR_OK);
+    heap_capped = 1;
+    do {
+        rc = zzapp_loader_end();
+        (*passes)++;
+        if (rc != ZZAPP_LOADER_IN_PROGRESS)
+            break;
+        assert_pass_work_bounded();
+        if (zzapp_test_loader_work_last_kind() == TEST_WORK_KIND_APPLY &&
+            ++apply_passes == abort_at_apply) {
+            assert(zzapp_test_loader_reloc_entries_last() ==
+                   LOADER_RELOC_APPLY_ENTRIES);
+            assert(zzapp_loader_abort() == AAR_OK);
+            break;
+        }
+    } while (1);
+    heap_capped = 0;
+    return rc;
+}
+
+static void test_huge_relocation_table_loads(void)
+{
+    uint8_t *image = make_big_relocation_image();
+    uint32_t card;
+    uint32_t passes;
+    uint32_t i;
+
+    zzapp_boot_init();
+    heap_refused = 0U;
+    assert(big_load(image, 0U, &passes) == AAR_OK);
+    assert(heap_refused == 0U);
+    card = zzapp_test_arena_card();
+    for (i = 0U; i < BIG_RELOCS; i++)
+        assert(get32(app_memory(0U, big_target(i))) == card + big_target(i));
+    /* The table is applied where it lies and is left as it was. */
+    assert(get32(app_memory(0U, RELA_OFF + (BIG_RELOCS - 1U) * 8U)) ==
+           big_target(BIG_RELOCS - 1U));
+    printf("big relocation table: %u entries in %u LOAD_END passes\n",
+           BIG_RELOCS, passes);
+    zzapp_loader_release();
+    free(image);
+}
+
+/* A bad entry first, in the middle or last of the table is refused before
+ * any relocation is applied, and the load leaves nothing behind. */
+static void test_bad_relocation_in_huge_table(void)
+{
+    static const uint32_t at[3] = { 0U, BIG_RELOCS / 2U + 1U,
+                                    BIG_RELOCS - 1U };
+    uint8_t *image = make_big_relocation_image();
+    uint32_t p;
+    uint32_t kind;
+
+    for (p = 0U; p < 3U; p++) {
+        for (kind = 0U; kind < 5U; kind++) {
+            uint8_t *rel = image + RELA_OFF + at[p] * 8U;
+            uint32_t roff = get32(rel);
+            uint32_t info = get32(rel + 4U);
+            uint32_t passes;
+
+            switch (kind) {
+            case 0:  /* R_ARM_JUMP24 */
+                put32(rel + 4U, 29U);
+                break;
+            case 1:  /* a symbol */
+                put32(rel + 4U, (1U << 8) | 23U);
+                break;
+            case 2:  /* unaligned */
+                put32(rel, roff + 2U);
+                break;
+            case 3:  /* the word past the segment's memory */
+                put32(rel, BIG_BYTES + (1U << 20));
+                break;
+            default: /* a word of the table */
+                put32(rel, RELA_OFF + (BIG_RELOCS - 1U) * 8U);
+                break;
+            }
+            zzapp_boot_init();
+            assert(big_load(image, 0U, &passes) == AAR_E_INVAL);
+            assert(zzapp_test_arena_mem() == NULL);
+            assert(zzapp_loader_state() == ZZAPP_ST_IDLE);
+            assert(zzapp_proc_slot(0)->memory.committed == 0U);
+            put32(rel, roff);
+            put32(rel + 4U, info);
+        }
+    }
+    free(image);
+}
+
+/* An abort while the relocations are applied gives everything back, and
+ * the next load of the image starts its tables from the first entry. */
+static void test_abort_while_applying_huge_table(void)
+{
+    uint8_t *image = make_big_relocation_image();
+    uint32_t card;
+    uint32_t passes;
+
+    zzapp_boot_init();
+    assert(big_load(image, 100U, &passes) == ZZAPP_LOADER_IN_PROGRESS);
+    assert(zzapp_test_arena_mem() == NULL);
+    assert(zzapp_loader_state() == ZZAPP_ST_IDLE);
+    assert(zzapp_proc_slot(0)->memory.committed == 0U);
+    assert(big_load(image, 0U, &passes) == AAR_OK);
+    card = zzapp_test_arena_card();
+    assert(get32(app_memory(0U, big_target(0U))) == card + big_target(0U));
+    assert(get32(app_memory(0U, big_target(BIG_RELOCS - 1U))) ==
+           card + big_target(BIG_RELOCS - 1U));
+    zzapp_loader_release();
+    free(image);
+}
+
+/* Two PT_LOADs map the same file bytes, the first at 0 and the second at
+ * 1 MiB, and DT_REL names the table in the second copy, past the head
+ * buffer. Relocation 0 targets the first copy's word of entry 150 (a word
+ * of a PT_LOAD, outside the table DT_REL names), so it is applied; entry
+ * 150 is read later, from the second copy, and keeps its own target. */
+#define DUP_BYTES 0x20000U
+#define DUP_VA 0x100000U
+#define DUP_TABLE 0x10000U
+#define DUP_RELOCS 200U
+#define DUP_DATA 0x18000U
+
+static void test_relocation_table_of_a_second_mapping(void)
+{
+    uint8_t *image = calloc(1U, DUP_BYTES);
+    uint8_t *load;
+    uint32_t card;
+    uint32_t i;
+    int rc;
+
+    assert(image != NULL);
+    zzapp_boot_init();
+    make_image(image);
+    load = grow_phdrs(image, 0x400U);
+    put32(load + 4U, 0U);
+    put32(load + 8U, 0U);
+    put32(load + 16U, DUP_BYTES);
+    put32(load + 20U, DUP_BYTES);
+    put32(load + 24U, 5U);                /* PF_R | PF_X */
+    load += 3U * 32U;
+    put32(load + 0U, 1U);                 /* PT_LOAD */
+    put32(load + 4U, 0U);
+    put32(load + 8U, DUP_VA);
+    put32(load + 16U, DUP_BYTES);
+    put32(load + 20U, DUP_BYTES);
+    put32(load + 24U, 4U);                /* PF_R */
+    for (i = 0U; i < DUP_RELOCS; i++) {
+        uint8_t *rel = image + DUP_TABLE + i * 8U;
+        uint32_t target = i == 0U ? DUP_TABLE + 150U * 8U :
+                                    DUP_DATA + i * 4U;
+
+        put32(rel + 0U, target);
+        put32(rel + 4U, 23U);
+        if (i != 0U)
+            put32(image + target, target);
+    }
+    add_dynamic(image, DYN_OFF, DUP_VA + DUP_TABLE, DUP_RELOCS * 8U, 0);
+
+    assert(zzapp_loader_begin() == AAR_OK);
+    assert(test_loader_feed(image, DUP_BYTES) == AAR_OK);
+    do {
+        rc = zzapp_loader_end();
+        if (rc == ZZAPP_LOADER_IN_PROGRESS)
+            assert_pass_work_bounded();
+    } while (rc == ZZAPP_LOADER_IN_PROGRESS);
+    assert(rc == AAR_OK);
+    card = zzapp_test_arena_card();
+    assert(get32(app_memory(0U, DUP_TABLE + 150U * 8U)) ==
+           card + DUP_DATA + 150U * 4U);
+    for (i = 1U; i < DUP_RELOCS; i++)
+        assert(get32(app_memory(0U, DUP_DATA + i * 4U)) ==
+               card + DUP_DATA + i * 4U);
+    assert(get32(app_memory(0U, DUP_VA + DUP_TABLE + 150U * 8U)) ==
+           DUP_DATA + 150U * 4U);
     zzapp_loader_release();
     free(image);
 }
@@ -1794,6 +2041,10 @@ int main(void)
     test_relocation_validation_is_sliced();
     test_relocation_allocation_and_zero_use_separate_passes();
     test_relocation_passes_are_bounded_and_flushed();
+    test_huge_relocation_table_loads();
+    test_bad_relocation_in_huge_table();
+    test_abort_while_applying_huge_table();
+    test_relocation_table_of_a_second_mapping();
     test_elf_header_dynamic_and_entry_rules();
     test_dynamic_presence_and_relocation_targets();
     test_note_v1_load_rules();
