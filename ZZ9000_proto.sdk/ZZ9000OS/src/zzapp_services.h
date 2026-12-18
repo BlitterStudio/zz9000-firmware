@@ -300,6 +300,9 @@ int zzapp_svc_display_present_poll(struct aar_present_result *out);
 int zzapp_svc_event_poll(struct aar_event *out, uint32_t max, uint32_t *out_n);
 int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, struct aar_audio *out);
 int zzapp_svc_audio_close(void);
+/* aar_audio_get_stats: the ring's underrun word (spec 8.4). */
+struct aar_audio_stats;
+int zzapp_svc_audio_stats(struct aar_audio_stats *out);
 /* Console output is appended to a firmware ring and goes out as one
  * outstanding AAR_OP_CONSOLE_WRITE at a time; input is an AAR_OP_CONSOLE_READ
  * request. */

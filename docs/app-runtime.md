@@ -771,10 +771,11 @@ block stores. The mask is authoritative in both
 directions (spec 3.3 rule 2):
 every slot of a group whose bit is clear is `NULL` in the table the app gets,
 and `zzapp_api_table()` builds that table from the runtime mask. `INPUT` has
-no slots. `audio_stats` is `NULL`. On the card route the runtime counts
-played underruns in the ring header (`AAR_AUDIO_RING_UNDERRUNS`, a
-little-endian word beside `read_frame`), where the app and the client read
-them; on the AHI route the client consumes the ring and the word stays 0.
+no slots. On the card route the runtime counts played underruns in the
+ring header (`AAR_AUDIO_RING_UNDERRUNS`, a little-endian word beside
+`read_frame`), where the app and the client read them; on the AHI route the
+client counts them there. `audio_stats` returns that word (`AAR_E_INVAL`
+without an open stream).
 
 **Audio routes.** `aar_audio_open` grants the requested stereo S16LE rate
 at 22,050, 44,100 or 48,000 Hz on either route. Other rates or channel

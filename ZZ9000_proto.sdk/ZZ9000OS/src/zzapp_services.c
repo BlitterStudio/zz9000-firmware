@@ -8026,6 +8026,30 @@ int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, aar_audio *out)
 	return AAR_OK;
 }
 
+/* The same count as the ring's underrun word (spec 8.4): the runtime's on
+ * the card route, the client's on the AHI route. `size` bytes are written,
+ * at most the record; AAR_E_INVAL without an open stream. */
+int zzapp_svc_audio_stats(aar_audio_stats *out)
+{
+	struct zzapp_service_runtime *state = current_runtime();
+	aar_audio_stats stats;
+	uint32_t size;
+
+	if (!out)
+		return AAR_E_INVAL;
+	size = out->size;
+	if (size < sizeof(out->size) || !state->audio_open ||
+	    !state->audio_read_frame)
+		return AAR_E_INVAL;
+	if (size > sizeof(stats))
+		size = sizeof(stats);
+	memset(&stats, 0, sizeof(stats));
+	stats.size = out->size;
+	stats.underruns = state->audio_read_frame[1];
+	memcpy(out, &stats, size);
+	return AAR_OK;
+}
+
 int zzapp_svc_audio_close(void)
 {
 	struct zzapp_service_runtime *state = current_runtime();

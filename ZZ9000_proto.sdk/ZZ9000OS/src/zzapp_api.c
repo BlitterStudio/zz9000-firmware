@@ -98,6 +98,7 @@ WEAK int zzapp_svc_display_close(uint32_t id) { (void)id; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_event_poll(aar_event *o,uint32_t n,uint32_t *out) { (void)o;(void)n; if(out)*out=0; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_audio_open(uint32_t r,uint32_t c,aar_audio *o) { (void)r;(void)c;(void)o; return AAR_E_NOSYS; }
 WEAK int zzapp_svc_audio_close(void) { return AAR_E_NOSYS; }
+WEAK int zzapp_svc_audio_stats(aar_audio_stats *out) { (void)out; return AAR_E_NOSYS; }
 #ifdef ZZAPP_HOST_TEST
 WEAK int zzapp_svc_file_read_async(int fd, void *p, uint32_t n, uint32_t *t)
 { (void)fd; (void)p; (void)n; (void)t; return AAR_E_NOSYS; }
@@ -1329,6 +1330,7 @@ static int api_list_next(int l,aar_dirent*out){zzapp_api_enter();int r=zzapp_svc
 static int api_display_open(uint32_t w,uint32_t h,uint32_t f,uint32_t fl,aar_surface*out){zzapp_api_enter();int r=zzapp_svc_display_open(w,h,f,fl,out);zzapp_api_leave();return r;}
 static int api_event_poll(aar_event*out,uint32_t n,uint32_t*got){zzapp_api_enter();int r=zzapp_svc_event_poll(out,n,got);zzapp_api_leave();return r;}
 static int api_audio_open(uint32_t r,uint32_t c,aar_audio*out){zzapp_api_enter();int x=zzapp_svc_audio_open(r,c,out);zzapp_api_leave();return x;}
+static int api_audio_stats(aar_audio_stats*out){zzapp_api_enter();int x=zzapp_svc_audio_stats(out);zzapp_api_leave();return x;}
 static int api_console_write(const void *p,uint32_t n,uint32_t *out){zzapp_api_enter();int r=zzapp_svc_console_write(p,n,out);zzapp_api_leave();return r;}
 static int api_console_read(void *p,uint32_t n,uint32_t *out){zzapp_api_enter();int r=zzapp_svc_console_read(p,n,out);zzapp_api_leave();return r;}
 static int api_msg_send(const void *p){zzapp_api_enter();int r=zzapp_svc_msg_send(p);zzapp_api_leave();return r;}
@@ -1785,9 +1787,7 @@ static const void *api_ext(uint32_t platform_id, uint32_t ext_id)
     return &g_ext;
 }
 
-/* Slot order is aar_api's. audio_stats is NULL (the runtime keeps no
- * underrun count): the standard allows it, and the app then sees a NULL
- * slot. This is the table with every group filled in; zzapp_api_table()
+/* Slot order is aar_api's. This is the table with every group filled in; zzapp_api_table()
  * hands out a copy in which the slots of the groups the runtime does not
  * declare are NULL (spec 3.3 rule 2). */
 static const aar_api g_api_full = {
@@ -1835,6 +1835,7 @@ static const aar_api g_api_full = {
     .display_present_poll = api_display_present_poll,
     /* audio */
     .audio_open = api_audio_open, .audio_close = api_audio_close,
+    .audio_stats = api_audio_stats,
     /* GL */
     .gl_bind = api_gl_bind, .gl_swap = api_gl_swap, .gl_unbind = api_gl_unbind,
     /* services */
