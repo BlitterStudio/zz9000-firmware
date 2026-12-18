@@ -205,6 +205,8 @@ struct loader_slot {
     uint64_t end_us;
     uint32_t check_us;
     uint32_t apply_us;
+    uint32_t check_max_us;
+    uint32_t apply_max_us;
     uint32_t end_passes;
 };
 
@@ -282,6 +284,8 @@ static struct loader_slot *loader_part(void)
 #define g_end_us     (loader_part()->end_us)
 #define g_check_us   (loader_part()->check_us)
 #define g_apply_us   (loader_part()->apply_us)
+#define g_check_max_us (loader_part()->check_max_us)
+#define g_apply_max_us (loader_part()->apply_max_us)
 #define g_end_passes (loader_part()->end_passes)
 #define g_image_prepared (loader_part()->image_prepared)
 #define g_back_owner (loader_part()->back_owner)
@@ -1324,6 +1328,8 @@ int zzapp_loader_begin(void)
     g_end_us = 0U;
     g_check_us = 0U;
     g_apply_us = 0U;
+    g_check_max_us = 0U;
+    g_apply_max_us = 0U;
     g_end_passes = 0U;
     g_forced = 0;
     g_frames_ok = 0U;
@@ -2403,6 +2409,17 @@ static int apply_loaded_relocations(void)
     return g_reloc_apply_section == 2u ? AAR_OK : ZZAPP_LOADER_IN_PROGRESS;
 }
 
+/* Adds the pass that began at `started` to a total and a longest pass. */
+static void loader_note_time(uint32_t *total, uint32_t *longest,
+                             uint64_t started)
+{
+    uint32_t us = (uint32_t)(loader_now_us() - started);
+
+    *total += us;
+    if (us > *longest)
+        *longest = us;
+}
+
 /* One line per loaded image, from the card's clock: the whole load from
  * LOAD_BEGIN, LOAD_END from its first pass, and the relocation passes. */
 static void loader_report(void)
@@ -2412,7 +2429,7 @@ static void loader_report(void)
 
     printf("[app] loaded %lu KiB, %lu relocations: %lu ms from LOAD_BEGIN, "
            "LOAD_END %lu ms in %lu passes (relocation checks %lu ms, "
-           "applied in %lu ms)\r\n",
+           "longest pass %lu us; applied in %lu ms, longest pass %lu us)\r\n",
            (unsigned long)(g_file_end >> 10),
            (unsigned long)(g_image.rel_bytes / LOADER_REL_BYTES +
                            g_image.rela_bytes / LOADER_RELA_BYTES),
@@ -2420,7 +2437,9 @@ static void loader_report(void)
            (unsigned long)((now - g_end_us) / 1000U),
            (unsigned long)g_end_passes,
            (unsigned long)(g_check_us / 1000U),
-           (unsigned long)(g_apply_us / 1000U));
+           (unsigned long)g_check_max_us,
+           (unsigned long)(g_apply_us / 1000U),
+           (unsigned long)g_apply_max_us);
 #endif
 }
 
@@ -2439,7 +2458,7 @@ int zzapp_loader_end(void)
         g_end_us = started;
     if (!g_image_prepared) {
         rc = g_forced ? g_forced : prepare_loaded_image();
-        g_check_us += (uint32_t)(loader_now_us() - started);
+        loader_note_time(&g_check_us, &g_check_max_us, started);
         if (rc == AAR_E_NOMEM && g_forced)
             zzapp_services_note_refusal(AAR_REASON_MEMORY);
         if (rc == ZZAPP_LOADER_IN_PROGRESS)
@@ -2462,7 +2481,7 @@ int zzapp_loader_end(void)
         goto failed;
     started = loader_now_us();
     rc = apply_loaded_relocations();
-    g_apply_us += (uint32_t)(loader_now_us() - started);
+    loader_note_time(&g_apply_us, &g_apply_max_us, started);
     if (rc == ZZAPP_LOADER_IN_PROGRESS)
         return rc;
     if (rc != AAR_OK)
