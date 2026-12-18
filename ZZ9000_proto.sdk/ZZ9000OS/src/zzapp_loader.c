@@ -22,6 +22,7 @@
 #define _GNU_SOURCE
 #endif
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -198,6 +199,13 @@ struct loader_slot {
     uint8_t reloc_apply_section;
     uint32_t reloc_apply;
     int image_prepared;
+    /* Card clock for the load line: LOAD_BEGIN, the first LOAD_END pass,
+     * the time in relocation passes and the LOAD_END passes. */
+    uint64_t begin_us;
+    uint64_t end_us;
+    uint32_t check_us;
+    uint32_t apply_us;
+    uint32_t end_passes;
 };
 
 /* The loader's state is the record's loader part: one per process record,
@@ -206,6 +214,16 @@ _Static_assert(sizeof(struct loader_slot) <= ZZAPP_REC_LOADER_BYTES,
                "loader state exceeds its block of the process record");
 _Static_assert(_Alignof(struct loader_slot) <= 8u,
                "loader state alignment");
+
+/* The card's clock in microseconds; the host harness has no use for it. */
+static uint64_t loader_now_us(void)
+{
+#ifdef ZZAPP_HOST_TEST
+    return 0U;
+#else
+    return zzapp_host_time_us();
+#endif
+}
 
 static void loader_hard_fail(void)
 {
@@ -260,6 +278,11 @@ static struct loader_slot *loader_part(void)
 #define g_reloc_apply_section (loader_part()->reloc_apply_section)
 #define g_reloc_section (loader_part()->reloc_section)
 #define g_reloc_prepare_started (loader_part()->reloc_prepare_started)
+#define g_begin_us   (loader_part()->begin_us)
+#define g_end_us     (loader_part()->end_us)
+#define g_check_us   (loader_part()->check_us)
+#define g_apply_us   (loader_part()->apply_us)
+#define g_end_passes (loader_part()->end_passes)
 #define g_image_prepared (loader_part()->image_prepared)
 #define g_back_owner (loader_part()->back_owner)
 #define g_generation (loader_part()->generation)
@@ -1297,6 +1320,11 @@ int zzapp_loader_begin(void)
     g_head_len = 0U;
     g_file_end = 0;
     g_load_phase = LOADER_LOAD_HEAD;
+    g_begin_us = loader_now_us();
+    g_end_us = 0U;
+    g_check_us = 0U;
+    g_apply_us = 0U;
+    g_end_passes = 0U;
     g_forced = 0;
     g_frames_ok = 0U;
     g_place_count = 0U;
@@ -2375,8 +2403,30 @@ static int apply_loaded_relocations(void)
     return g_reloc_apply_section == 2u ? AAR_OK : ZZAPP_LOADER_IN_PROGRESS;
 }
 
+/* One line per loaded image, from the card's clock: the whole load from
+ * LOAD_BEGIN, LOAD_END from its first pass, and the relocation passes. */
+static void loader_report(void)
+{
+#ifndef ZZAPP_HOST_TEST
+    uint64_t now = loader_now_us();
+
+    printf("[app] loaded %lu KiB, %lu relocations: %lu ms from LOAD_BEGIN, "
+           "LOAD_END %lu ms in %lu passes (relocation checks %lu ms, "
+           "applied in %lu ms)\r\n",
+           (unsigned long)(g_file_end >> 10),
+           (unsigned long)(g_image.rel_bytes / LOADER_REL_BYTES +
+                           g_image.rela_bytes / LOADER_RELA_BYTES),
+           (unsigned long)((now - g_begin_us) / 1000U),
+           (unsigned long)((now - g_end_us) / 1000U),
+           (unsigned long)g_end_passes,
+           (unsigned long)(g_check_us / 1000U),
+           (unsigned long)(g_apply_us / 1000U));
+#endif
+}
+
 int zzapp_loader_end(void)
 {
+    uint64_t started;
     int rc;
 
     if (zzapp_loader_state() != ZZAPP_ST_LOADING || !g_head)
@@ -2384,8 +2434,12 @@ int zzapp_loader_end(void)
     /* A LOAD_CHUNK still takes its passes. */
     if (g_load_phase == LOADER_LOAD_ALLOC || g_load_phase == LOADER_LOAD_FLUSH)
         return AAR_E_INVAL;
+    started = loader_now_us();
+    if (g_end_passes++ == 0U)
+        g_end_us = started;
     if (!g_image_prepared) {
         rc = g_forced ? g_forced : prepare_loaded_image();
+        g_check_us += (uint32_t)(loader_now_us() - started);
         if (rc == AAR_E_NOMEM && g_forced)
             zzapp_services_note_refusal(AAR_REASON_MEMORY);
         if (rc == ZZAPP_LOADER_IN_PROGRESS)
@@ -2406,7 +2460,9 @@ int zzapp_loader_end(void)
         return rc;
     if (rc != AAR_OK)
         goto failed;
+    started = loader_now_us();
     rc = apply_loaded_relocations();
+    g_apply_us += (uint32_t)(loader_now_us() - started);
     if (rc == ZZAPP_LOADER_IN_PROGRESS)
         return rc;
     if (rc != AAR_OK)
@@ -2420,6 +2476,7 @@ int zzapp_loader_end(void)
         goto failed;
     }
     g_ready = 1;
+    loader_report();
     /* Nothing reads the uploaded file again. */
     free_load_buffers();
     return AAR_OK;
