@@ -3345,6 +3345,15 @@ int main() {
 				enum zorro_reset_event reset_event =
 					zorro_reset_watch_step(&reset_watch, zstate);
 
+				/* On the card the 90 s line below came at once after
+				 * boot and after each reset: this pass's timer read
+				 * can be lower than one taken before (a core 1 start
+				 * is the suspect). Such a read restarts the session
+				 * clock instead of counting as a huge interval. */
+				if (module_now < session_start)
+					session_start = module_now;
+				if (module_now < watch_last)
+					watch_last = 0;
 				if (watch_last != 0U && module_now - watch_last > watch_gap_max)
 					watch_gap_max = module_now - watch_last;
 				watch_last = module_now;
