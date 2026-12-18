@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "aar_card_scale.h"
 #include "memorymap.h"
 #include "surface_allocator.h"
 
@@ -61,6 +62,42 @@ static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
 			memcpy(dst_ptr + row * args->dst_pitch,
 			       src_ptr + row * args->src_pitch, args->row_bytes);
 	}
+	return 1;
+}
+
+/*
+ * The scale target command (REG_ZZ_AAR_SCALE_TARGET) reuses the copy's
+ * source, destination, destination pitch and row bytes; `rows` is the
+ * rectangle's height. The source must start a live host-heap allocation (the
+ * runtime checks at bind that it is the display's surface); the rectangle
+ * must lie in Picasso96 VRAM, the screen's bitmap. Rows 0 names no rectangle:
+ * it drops whatever is recorded for the source, live or already freed.
+ */
+static inline int aar_scale_target_from_args(const struct aar_window_copy_args *args,
+					     uint16_t rows,
+					     struct aar_scale_target *out)
+{
+	uint64_t src = (uint64_t)args->src_offset + ADDR_ADJ;
+	uint64_t dst = (uint64_t)args->dst_offset + ADDR_ADJ;
+	uint64_t dst_end;
+
+	if (rows > 4096 || src > UINT32_MAX)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	out->src = (uint32_t)src;
+	if (rows == 0)
+		return 1;
+	if (!aar_window_copy_heap_owns(src, src + 1U) ||
+	    args->row_bytes == 0 || args->row_bytes > 16384 ||
+	    args->dst_pitch < args->row_bytes)
+		return 0;
+	dst_end = dst + (uint64_t)(rows - 1U) * args->dst_pitch + args->row_bytes;
+	if (dst < Z3_P96_VRAM_ADDRESS || dst_end > Z3_P96_VRAM_END)
+		return 0;
+	out->dst = (uint32_t)dst;
+	out->dst_pitch = args->dst_pitch;
+	out->row_bytes = args->row_bytes;
+	out->rows = rows;
 	return 1;
 }
 

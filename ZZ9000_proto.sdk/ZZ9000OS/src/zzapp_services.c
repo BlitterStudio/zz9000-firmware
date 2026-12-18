@@ -19,6 +19,7 @@
 #include "aar/app.h"
 #include "aar/detail/present_feedback.h"
 #include "aar/transport.h"
+#include "aar_card_scale.h"
 #include "block_store.h"
 #include "block_store_job.h"
 #include "zzapp_proto.h"
@@ -72,6 +73,11 @@ struct zzapp_present_flush_record zzapp_test_present_flushes[32];
 unsigned zzapp_test_present_flush_count;
 int zzapp_test_display_dma_busy;
 unsigned zzapp_test_display_invalidate_count;
+/* Host recorder for card-drawn scaled presents: the target and the buffer
+ * drawn from, without touching memory. */
+struct aar_scale_target zzapp_test_scaled_target;
+uint32_t zzapp_test_scaled_from;
+unsigned zzapp_test_scaled_count;
 uint32_t zzapp_test_display_invalidate_last_address;
 uint32_t zzapp_test_display_invalidate_last_bytes;
 __attribute__((weak)) int scheduler_core1_available(void) { return 1; }
@@ -328,6 +334,14 @@ struct zzapp_service_runtime {
 	 * leased, mapped or published as an app surface. Written under
 	 * g_slot_state_lock. */
 	uint32_t display_source;
+	/* A SCALED screen display the card draws itself: the rectangle of the
+	 * client's screen bitmap each frame is scaled into (rows 0: the client
+	 * draws). Taken from the client's scale target at bind, written only by
+	 * the record's own context. */
+	struct aar_scale_target display_scale;
+	/* When the last native blank wait of this display ended, for a card-drawn
+	 * VSYNC flip that follows it at once. */
+	uint64_t display_blank_us;
 	/* The native vertical-blank wait of a direct-scanout display: the count
 	 * of blanks the card has seen on this record's screen (written under
 	 * g_slot_state_lock by core 0's blank callbacks, only while a waiter
@@ -5621,7 +5635,11 @@ static int fill_surface(aar_surface *out)
 		return AAR_E_INVAL;
 	front_alias = display_alias(front);
 	back_alias = display_alias(back);
-	if (display_mailbox_enabled())
+	/* A card-drawn scaled display never has a frame pending: LATEST holds
+	 * as asked. */
+	if (display_mailbox_enabled() ||
+	    (current_runtime()->display_scale.rows != 0U &&
+	     (current_runtime()->display_flags & AAR_DISPLAY_LATEST) != 0U))
 		caps |= AAR_DISPCAP_LATEST;
 	if (service_rec()->claim.client_caps & ZZAPP_CLIENT_CLUT8)
 		caps |= AAR_DISPCAP_CLUT8;
@@ -5806,6 +5824,72 @@ static uint32_t display_feature_caps(uint32_t flags_req, uint32_t reply)
 }
 
 /*
+ * Scale targets the clients named (REG_ZZ_AAR_SCALE_TARGET, core 0) and no
+ * display has taken yet, by the client's surface. aar-run names one just
+ * before it answers DISPLAY_OPEN, so the bind of that open takes it; one
+ * left over by an open that failed on the Amiga is dropped when the client
+ * names the source again with no rows, replaced by the next one for that
+ * source, or pushed out by newer ones. Under g_slot_state_lock.
+ */
+#define SCALE_TARGETS 4U
+static struct aar_scale_target scale_targets[SCALE_TARGETS];
+static uint32_t scale_target_next;
+
+int zzapp_services_scale_target(const struct aar_scale_target *target)
+{
+	uint32_t i;
+	uint32_t slot = SCALE_TARGETS;
+
+	slot_state_lock_acquire();
+	for (i = 0U; i < SCALE_TARGETS; i++) {
+		if (scale_targets[i].rows != 0U &&
+		    scale_targets[i].src == target->src) {
+			scale_targets[i].rows = 0U;
+			slot = i;
+		}
+	}
+	if (target->rows != 0U) {
+		if (slot == SCALE_TARGETS) {
+			slot = scale_target_next;
+			scale_target_next = (scale_target_next + 1U) % SCALE_TARGETS;
+		}
+		scale_targets[slot] = *target;
+	}
+	slot_state_lock_release();
+	return 1;
+}
+
+void zzapp_services_scale_targets_drop(void)
+{
+	slot_state_lock_acquire();
+	memset(scale_targets, 0, sizeof(scale_targets));
+	slot_state_lock_release();
+}
+
+/* Takes the scale target named for the surface at `front`, if any, and
+ * reports it usable for `bpp` bytes per pixel: whole pixels, one rectangle
+ * of at most 4096 x 4096. */
+static int scale_target_take(uint32_t front, uint32_t bpp,
+			     struct aar_scale_target *out)
+{
+	uint32_t i;
+	int found = 0;
+
+	memset(out, 0, sizeof(*out));
+	slot_state_lock_acquire();
+	for (i = 0U; i < SCALE_TARGETS; i++) {
+		if (scale_targets[i].rows != 0U && scale_targets[i].src == front) {
+			*out = scale_targets[i];
+			scale_targets[i].rows = 0U;
+			found = 1;
+		}
+	}
+	slot_state_lock_release();
+	return found && bpp != 0U && out->row_bytes % bpp == 0U &&
+	       out->row_bytes / bpp <= 4096U && out->rows <= 4096U;
+}
+
+/*
  * The completion of AAR_OP_DISPLAY_OPEN: the client opened its screen and
  * names its bitmaps. Validate them, map them into the app, lease the range
  * from the kernel and publish the surface (the old display bind, now run by
@@ -5827,6 +5911,7 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	uint32_t bytes;
 	uint32_t caps;
 	uint32_t source = 0U;
+	struct aar_scale_target scale;
 	int client_owned;
 	int mailbox;
 	int rc;
@@ -5883,6 +5968,15 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 		  !state->display_back_owned && spare != 0U;
 	if (mailbox)
 		caps &= ~AAR_DISPCAP_PALETTE_SYNC;
+	/* A SCALED screen (no window) whose client named the rectangle of its
+	 * screen bitmap for this surface is drawn by the card at each flip,
+	 * without a flip request: like the mailbox, it does not get
+	 * AAR_DISPCAP_PALETTE_SYNC. A resize is a window's and keeps none. */
+	if (!scale_target_take(front, bpp, &scale) || resize ||
+	    (caps & AAR_DISPCAP_SCALED) == 0U || (caps & AAR_DISPCAP_WINDOW) != 0U)
+		scale.rows = 0U;
+	if (scale.rows != 0U)
+		caps &= ~AAR_DISPCAP_PALETTE_SYNC;
 	const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS] = { front, back, spare };
 
 	if (zzapp_kernel_surface_bind(zzapp_runtime_kernel(), service_pid(),
@@ -5922,6 +6016,8 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	state->display_flags = flags_req;
 	state->display_caps = caps;
 	state->display_source = source;
+	state->display_scale = scale;
+	state->display_blank_us = 0U;
 	if (!resize)
 		memset(state->palette_set, 0, sizeof(state->palette_set));
 	state->display_id = 1U;
@@ -6530,6 +6626,68 @@ static int flip_post(zzapp_rec_t *rec, struct flip_buffer *buffer, uint32_t flag
 	return AAR_OK;
 }
 
+static int display_native_vblank(struct zzapp_service_runtime *state,
+				 uint32_t timeout_us);
+
+/* A card-drawn VSYNC flip starts this soon after the end of a blank wait
+ * without waiting for another blank: the app has just waited for one. */
+#define SCALED_BLANK_FRESH_US 2000U
+
+/*
+ * The flip of a card-drawn scaled display (display_scale): the frame in the
+ * app's back buffer is scaled into the client's screen bitmap on this core,
+ * cleaned out to DDR, and the flip is complete, with no request to the
+ * client. A blocking flip of a VSYNC display (not LATEST) on a screen the
+ * client named starts at a blank of that screen, so the drawing, which runs
+ * top down faster than the beam, stays ahead of it.
+ */
+static int display_scaled_flip(struct zzapp_service_runtime *state,
+			       uint32_t flags, uint64_t frame_id,
+			       int nonblocking)
+{
+	const struct aar_scale_target *t = &state->display_scale;
+	uint32_t bpp = format_bpp(state->display_format);
+	uint32_t gen;
+
+	if ((frame_id || nonblocking) && zzapp_services_stop_requested())
+		return AAR_E_IO;
+	if ((state->display_flags & (AAR_DISPLAY_VSYNC | AAR_DISPLAY_LATEST)) ==
+		    AAR_DISPLAY_VSYNC &&
+	    (flags & AAR_FLIPF_ASYNC) == 0U && !nonblocking &&
+	    state->display_source != 0U &&
+	    now_us() - state->display_blank_us > SCALED_BLANK_FRESH_US) {
+		int rc = display_native_vblank(state, 50000U);
+
+		if (rc == AAR_E_IO)
+			return rc;
+	}
+#ifdef ZZAPP_HOST_TEST
+	zzapp_test_scaled_target = *t;
+	zzapp_test_scaled_from = state->display_back;
+	zzapp_test_scaled_count++;
+#else
+	aar_card_scale((const uint8_t *)(uintptr_t)state->display_back,
+		       state->display_pitch, state->display_width,
+		       state->display_height, (uint8_t *)(uintptr_t)t->dst,
+		       t->dst_pitch, t->row_bytes / bpp, t->rows, bpp);
+	/* The screen bitmap is scanned out from DDR: this core wrote the
+	 * rectangle, so its L1 and the L2 are cleaned (by way above 128 KiB). */
+	l2_maint_dcache_clean_written_range((intptr_t)t->dst,
+		(uint32_t)(t->rows - 1U) * t->dst_pitch + t->row_bytes);
+#endif
+	(void)bpp;
+	slot_state_lock_acquire();
+	gen = state->display_flip_gen + 1U;
+	if (gen == 0U)
+		gen = 1U;
+	state->display_flip_gen = gen;
+	state->display_flip_ack = gen;
+	state->display_ack_seen = gen;
+	(void)display_note_present_locked(state, frame_id);
+	slot_state_lock_release();
+	return AAR_OK;
+}
+
 static int display_flip(uint32_t surface_id, uint32_t flags, uint64_t frame_id,
 			int nonblocking)
 {
@@ -6549,6 +6707,8 @@ static int display_flip(uint32_t surface_id, uint32_t flags, uint64_t frame_id,
 	buffer.nonblocking = nonblocking;
 	buffer.front = state->display_front;
 	buffer.back = state->display_back;
+	if (state->display_scale.rows != 0U)
+		return display_scaled_flip(state, flags, frame_id, nonblocking);
 	if (display_mailbox_enabled()) {
 		if (state->display_mailbox_gl)
 			return AAR_E_BUSY;
@@ -6655,6 +6815,7 @@ static void display_unbind(zzapp_rec_t *rec)
 	memset(state->palette_set, 0, sizeof(state->palette_set));
 	state->display_flip_address = 0U;
 	state->display_source = 0U;
+	memset(&state->display_scale, 0, sizeof(state->display_scale));
 	set_del(&set_display, rec->hdr.pid);
 	slot_state_lock_release();
 }
@@ -7163,6 +7324,8 @@ static int display_native_vblank(struct zzapp_service_runtime *state,
 	__atomic_store_n(&state->vblank_waiting, 0U, __ATOMIC_RELEASE);
 	slot_state_lock_release();
 	wait_end();
+	if (rc == AAR_OK)
+		state->display_blank_us = now_us();
 	return rc;
 }
 

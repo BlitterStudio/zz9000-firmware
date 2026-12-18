@@ -787,7 +787,9 @@ and can open if a card stream slot is free.
 
 The card route pulls an app ring in whole periods of `rate / 50` frames (882
 at 44,100 Hz) and counts a period it had to leave silent as a played
-underrun. When a tail shorter than a period is still queued and the write
+underrun: one the output reached unfilled, and one another fabric producer
+(the AHI driver, another app) filled while the ring held less than a
+period. When a tail shorter than a period is still queued and the write
 cursor is unchanged across two consecutive audio interrupts, the fabric
 plays the tail zero-padded without counting an underrun for that period.
 The startup check before the first interrupt does not start that timer.
@@ -816,10 +818,13 @@ not serve either request answers `AAR_E_NOSYS`.
 
 **Display.** A WINDOW or SCALED grant names off-screen buffers. Firmware
 does not point scanout at them, and records presentation when the client
-acknowledges a completed flip. Direct scanout records it when the new
-address is latched. Each display leases the pages of its front, back and
-optional spare buffers separately. Apps can open windows at the same time
-when those pages are disjoint, even if a window's front and back are in
+acknowledges a completed flip, or, for a scaled screen the card draws
+itself, when it has drawn the frame (see
+[Card-drawn scaled displays](#card-drawn-scaled-displays)). Direct scanout
+records it when the new address is latched. Each display leases the pages
+of its front, back and optional spare buffers separately. Apps can open
+windows at the same time when those pages are disjoint, even if a window's
+front and back are in
 different memory pools. An open that would share buffer pages with another
 app returns `AAR_E_BUSY`.
 
@@ -927,6 +932,8 @@ and mailbox ABI versions.
 | `0x12a` | write 16-bit | Row count, 1 to 4096; commits the copy |
 | `0x12c` | read 32-bit | `0x41520000` on success; `0x41520001` before the first copy or after refusal |
 | `0x130` | read 32-bit | `0x5642` in the upper word; time to the next vertical blank in the lower word (below) |
+| `0x134` | write 16-bit | Scale target rows, 0 to 4096; commits a scale target (see [Card-drawn scaled displays](#card-drawn-scaled-displays)) |
+| `0x134` | read 32-bit | `0x53540000` after an accepted scale target; `0x53540001` before the first or after a refusal |
 
 Both address fields use SDK board offsets: the ARM address is the offset
 plus `ADDR_ADJ`. Each pitch must be at least the copy width; the 16-bit
@@ -973,6 +980,55 @@ picture: its interrupt comes inside the blank and cannot be told from the
 vblank one. The next vblank interrupt takes the line out, and the one after
 that counts again. Reading the register does not wait for anything. The
 arithmetic is in `scanout_blank.h`.
+
+### Card-drawn scaled displays
+
+A display opened with `AAR_DISPLAY_SCALE` and no window gets a Picasso96
+screen of its own at the Workbench size, and its frames are scaled to fit it
+with the aspect ratio kept. Drawn by `aar-run` on the 68k, a 384x224 frame
+scaled to 1920x1080 took about two seconds. On the same Zorro III card the
+runtime draws them itself on core 1, straight into the screen's bitmap.
+
+Before `aar-run` answers `DISPLAY_OPEN`, it calls the extension table's
+`surface_scale_target` with the surface, the first byte of the rectangle of
+the screen bitmap that the frame fills, the bitmap's pitch, and the
+rectangle's width in bytes and height. It clears the rest of the screen.
+The adapter checks the spans against the card aperture and writes the
+window copy registers: the source (`0x11c`, `0x11e`), the rectangle's first
+byte (`0x120`, `0x122`), the destination pitch (`0x126`) and the width in
+bytes (`0x128`). The row count written to `0x134` commits it, and the status
+at `0x134` says whether the firmware took it. Older firmware reads zero
+there, and the adapter answers `AAR_E_NOSYS` without writing anything. The
+firmware takes a target only for a live host-heap allocation as source and
+a rectangle inside Picasso96 VRAM, at most 4096 rows of at most 16384
+bytes. It keeps four targets that no display has taken yet; a fifth pushes
+out the oldest, and an Amiga reset drops them all. Rows 0 drops the target
+named for that source; `aar-run` sends it when it frees the surface.
+
+The open's bind takes the target named for its front buffer, if the display
+is SCALED without WINDOW and the width is whole pixels of the surface
+format. Each flip then scales the app's back buffer into the rectangle on
+the app's core: nearest neighbour, the source pixel under each destination
+pixel's centre, the same pixels `aar-run` picks, so its pointer positions
+match the picture. The core cleans the rectangle out of its caches, and the
+flip is complete: `aar_display_flip` returns, `aar_display_flip_idle`
+answers 1, and a tracked frame is `AAR_PRESENT_ACKNOWLEDGED`, without a
+request to the client. A blocking flip of a display opened with
+`AAR_DISPLAY_VSYNC` and not `AAR_DISPLAY_LATEST` first waits for a blank
+of the screen that `aar-run` named with `AAR_DISP_REPLY_SCANOUT` (at most
+50 ms), unless the app's own `aar_display_wait_vblank` returned less than
+2 ms before. The drawing runs from the top down faster than the beam, so it
+stays ahead of it. Asynchronous flips and LATEST displays draw at once. A
+LATEST request is granted, since no frame is ever pending, and
+`aar_display_latest_dropped` stays 0. A palette change is not held for
+the next frame: `AAR_DISPCAP_PALETTE_SYNC` is not granted, as on the
+mailbox display.
+
+The runtime writes the screen's bitmap while the app's display is open,
+as an app on a whole-mode screen writes its pages: `aar-run` keeps the
+screen open until the app's display is closed or the app has ended. A
+display without a target, a scaled window, or a client without the
+extension field keeps the client's drawing.
 
 ### Direct presentation on the mailbox display
 

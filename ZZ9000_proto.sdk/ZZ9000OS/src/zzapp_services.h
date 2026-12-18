@@ -324,6 +324,15 @@ int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 void zzapp_services_display_mailbox_end(int latched);
 /* Strict-presentation acknowledgement after core 0 re-points VDMA. */
 void zzapp_services_display_vblank(uint32_t scanout_address);
+/* Core 0, REG_ZZ_AAR_SCALE_TARGET: records the rectangle of a Picasso96
+ * screen bitmap into which the card draws each frame of the scaled display
+ * whose client surface starts at target->src (aar_card_scale.h). Rows 0
+ * drops the one recorded for that source. The bind of the next display on
+ * that surface takes it. Returns 1. */
+struct aar_scale_target;
+int zzapp_services_scale_target(const struct aar_scale_target *target);
+/* Core 0, at an Amiga reset: no client names anything any more. */
+void zzapp_services_scale_targets_drop(void);
 /* Core 0 calls this only while core 1 is halted in cold reset. */
 void zzapp_services_reset_core1_lock(void);
 

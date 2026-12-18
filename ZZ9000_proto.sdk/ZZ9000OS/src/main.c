@@ -1595,6 +1595,7 @@ int main() {
 	int16_t blitter_user3 = 0;	// line Bresenham work-variable seed
 	struct aar_window_copy_args aar_copy = {0};
 	uint32_t aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+	uint32_t aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
 	// REG_ZZ_VCAP_GEOMETRY_WIDTH, consumed by the next COMMIT
 	struct vcap_geometry_reg vcap_geometry_reg = { 0, 0 };
 
@@ -1608,6 +1609,20 @@ int main() {
 	u32 zstate_raw = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 	struct zorro_reset_watch reset_watch;
 	zorro_reset_watch_init(&reset_watch, zstate_raw);
+	/* Evidence for an Amiga session that never shows its RTG screen (seen
+	 * once after a card restart): when the session began (boot, or the
+	 * reset that started it), the longest stretch between two reset-watch
+	 * samples in it, the host's register writes in it and whether one of
+	 * them set a video mode (REG_ZZ_MODE, which the RTG driver writes when
+	 * it shows a screen). */
+	XTime session_start;
+	XTime_GetTime(&session_start);
+	XTime watch_last = 0;
+	XTime watch_gap_max = 0;
+	XTime session_last_write = 0;
+	uint32_t session_writes = 0U;
+	int session_mode_set = 0;
+	int session_reported = 0;
 	int need_req_ack = 0;
 	int videocap_backing_arm_pending = 1;
 
@@ -1831,6 +1846,8 @@ int main() {
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
 				sdk_diag_last_reg_write_addr = zaddr;
+				session_writes++;
+				session_last_write = module_now;
 				sdk_diag_last_reg_write_raw_addr = raw_zaddr;
 				sdk_diag_last_reg_write_data = zdata & 0xffff;
 				sdk_diag_last_reg_write_ds =
@@ -1926,6 +1943,7 @@ int main() {
 					int colormode = (zdata & 0xf00) >> 8;
 					int scalemode = (zdata & 0xf000) >> 12;
 
+					session_mode_set = 1;
 					video_mode_init(mode, scalemode, colormode);
 
 					// FIXME
@@ -2626,6 +2644,17 @@ int main() {
 						}
 					}
 					break;
+				case REG_ZZ_AAR_SCALE_TARGET:
+					if (z3) {
+						struct aar_scale_target target;
+
+						aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
+						if (aar_scale_target_from_args(&aar_copy, (uint16_t)zdata,
+									       &target) &&
+						    zzapp_services_scale_target(&target))
+							aar_scale_status = ZZ_AAR_SCALE_TARGET_OK;
+					}
+					break;
 				case REG_ZZ_SDK_DOORBELL:
 					sdk_mailbox_register_events |= SDK_MAILBOX_EVENT_DOORBELL;
 					sdk_diag_doorbell_count++;
@@ -2891,6 +2920,10 @@ int main() {
 					case REG_ZZ_AAR_WINDOW_COPY_STATUS:
 						if (z3)
 							data = ZZ_AAR_WINDOW_COPY_MAGIC | aar_copy_status;
+						break;
+					case REG_ZZ_AAR_SCALE_TARGET:
+						if (z3)
+							data = ZZ_AAR_SCALE_TARGET_MAGIC | aar_scale_status;
 						break;
 					case REG_ZZ_AAR_SCANOUT_BLANK:
 						if (z3)
@@ -3312,13 +3345,53 @@ int main() {
 				enum zorro_reset_event reset_event =
 					zorro_reset_watch_step(&reset_watch, zstate);
 
-				if (reset_event != ZORRO_RESET_NONE) {
+				if (watch_last != 0U && module_now - watch_last > watch_gap_max)
+					watch_gap_max = module_now - watch_last;
+				watch_last = module_now;
+				if (reset_event == ZORRO_RESET_CONFIGURED_UNSEEN) {
+					/* The boot pass already reset the services; this
+					 * only records that a pulse went unseen. */
+					printf("[reset] Amiga configured the card %lu ms into "
+					       "this session, no reset sampled (longest watch "
+					       "gap %lu us)\r\n",
+					       (unsigned long)((module_now - session_start) /
+							       (COUNTS_PER_SECOND / 1000U)),
+					       (unsigned long)(watch_gap_max /
+							       (COUNTS_PER_SECOND / 1000000U)));
+					session_start = module_now;
+					session_writes = 0U;
+					session_mode_set = 0;
+					session_reported = 0;
+					watch_gap_max = 0;
+				} else if (reset_event != ZORRO_RESET_NONE) {
 					if (reset_event == ZORRO_RESET_INFERRED)
 						printf("[reset] pulse not sampled; card is unconfigured again\r\n");
+					session_start = module_now;
+					session_writes = 0U;
+					session_mode_set = 0;
+					session_reported = 0;
+					watch_gap_max = 0;
 					minigl_begin_amiga_reset();
 					aar_copy = (struct aar_window_copy_args){0};
 					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+					aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
+					zzapp_services_scale_targets_drop();
 					videocap_backing_arm_pending = 1;
+				}
+				/* Once per session: 90 s without a mode set. Says
+				 * whether the Amiga still talked to the card, and what
+				 * it wrote last. */
+				if (!session_mode_set && !session_reported &&
+				    module_now - session_start > (XTime)90U * COUNTS_PER_SECOND) {
+					printf("[reset] no RTG mode set 90 s into this Amiga "
+					       "session: %lu register writes, the last at "
+					       "0x%03lx %lu ms ago\r\n",
+					       (unsigned long)session_writes,
+					       (unsigned long)sdk_diag_last_reg_write_addr,
+					       session_writes == 0U ? 0UL :
+					       (unsigned long)((module_now - session_last_write) /
+							       (COUNTS_PER_SECOND / 1000U)));
+					session_reported = 1;
 				}
 			}
 			if ((zstate & 0xff) != ZORRO_STATE_RESET &&

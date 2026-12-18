@@ -235,11 +235,21 @@ enum zz_reg_offsets {
   REG_ZZ_AAR_WINDOW_COPY_STATUS    = 0x12C, /* 32-bit read */
   /* Private AAR window display pacing: 32-bit read, Z3 only. */
   REG_ZZ_AAR_SCANOUT_BLANK         = 0x130,
+  /* Private AAR scaled display: write 16-bit (the rectangle's rows; takes
+   * the other fields from the window copy registers), read 32-bit status.
+   * Z3 only. */
+  REG_ZZ_AAR_SCALE_TARGET          = 0x134,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
 #define ZZ_AAR_WINDOW_COPY_OK      0U
 #define ZZ_AAR_WINDOW_COPY_INVALID 1U
+
+/* REG_ZZ_AAR_SCALE_TARGET read: the magic in the upper word, the result of
+ * the last scale target command in the lower word. */
+#define ZZ_AAR_SCALE_TARGET_MAGIC   0x53540000U
+#define ZZ_AAR_SCALE_TARGET_OK      0U
+#define ZZ_AAR_SCALE_TARGET_INVALID 1U
 
 /* REG_ZZ_AAR_SCANOUT_BLANK: the magic in the upper word; in the lower word
  * 0 while the RTG output is in its vertical blank, else the microseconds

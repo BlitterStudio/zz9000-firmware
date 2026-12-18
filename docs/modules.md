@@ -226,6 +226,20 @@ the FPGA does not answer Zorro until the Amiga resets and autoconfigures
 the card again. `ZZCardReboot` waits using the native video beam counter,
 then cold-reboots the Amiga.
 
+After a restart the card waits for autoconfig while the Amiga still runs,
+so the service loop normally prints `[reset] Amiga reset` when the Amiga's
+reset follows. That pulse is short and can fall inside a long service
+pass, such as the video mode change the Amiga's own reset causes. The card
+was never configured before it, so the loop cannot infer it either. The
+UART then shows `[reset] Amiga configured the card N ms into this session,
+no reset sampled (longest watch gap M us)` instead. The boot already reset
+the card's services, so nothing else happens. If no video mode is set in
+the 90 s after a session starts (at boot, at a reset, or at that line),
+the UART shows `[reset] no RTG mode set 90 s into this Amiga session` with
+the number of register writes in that session and the last one, so a
+missing RTG screen can be told apart from an Amiga that stopped talking
+to the card.
+
 ## Reading the firmware build id
 
 Two images of one firmware version can differ. The build id tells them
