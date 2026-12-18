@@ -948,7 +948,33 @@ static void test_claim_release(void)
 	CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, NULL, 0U, reply, &len, 1, 0U,
 				     0U) == SDK_STATUS_OK);
 	CHECK(len == ZZAPP_MAILBOX_PAYLOAD_BYTES);
-	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) == ZZAPP_ABI_MINOR);
+	/* A library of minor 7 names no minor and refuses one above its own. */
+	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) ==
+	      ZZAPP_ABI_MINOR_UNNAMED);
+	{
+		static const struct {
+			uint32_t client, reported;
+		} named[] = {
+			{ 6U, ZZAPP_ABI_MINOR_UNNAMED },
+			{ 7U, 7U },
+			{ 8U, 8U },
+			{ 9U, ZZAPP_ABI_MINOR },
+		};
+		uint8_t req[ZZAPP_QUERY_REQ_BYTES];
+		uint16_t named_len;
+		unsigned k;
+
+		for (k = 0U; k < sizeof(named) / sizeof(named[0]); k++) {
+			zzapp_put_be32(req + ZZAPP_QUERY_REQ_MINOR,
+				       named[k].client);
+			CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, req,
+						     sizeof(req), reply,
+						     &named_len, 1, 0U, 0U) ==
+			      SDK_STATUS_OK);
+			CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) ==
+			      named[k].reported);
+		}
+	}
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_QUEUE_DEPTH) == 64U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_HOSTHEAP_FREE) == 0x100000U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_HOSTHEAP_LARGEST) == 0x80000U);
