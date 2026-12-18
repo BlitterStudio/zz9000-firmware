@@ -25,7 +25,7 @@ hands out comes from the host-visible heap above it.
 | `0x08200000`–`0x08600000` | 4 MiB | Firmware image and static data. App translation tables and process records live in the record arena in the card pool (see below). |
 | `0x08600000`–`0x08700000` | 1 MiB | Coherent dual-core task queue and shared session tables. |
 | `0x08700000`–`0x08800000` | 1 MiB | Full-descending core-1 stack. |
-| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap, 128 KiB core-0 system stack, and 6 KiB of ARM exception stacks. |
+| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap, 128 KiB core-0 system stack, and 13 KiB of ARM exception stacks (8 KiB of them IRQ). |
 | `0x09000000`–`0x0B000000` | 32 MiB | Fixed-slot firmware-module arena (`FIRMWARE_MODULE_ARENA_*` in `memorymap.h`). |
 | `0x0B000000`–`0x2FE00000` | 590 MiB | Permanent prefix of the card pool. The record arena is taken from it at boot, before any app extent. |
 | `0x2FE00000`–`0x3FE00000` | 256 MiB | Fast-RAM landing window when advertised; otherwise contiguous revocable card-pool tail. |
