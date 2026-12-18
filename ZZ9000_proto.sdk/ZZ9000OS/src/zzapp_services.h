@@ -336,6 +336,9 @@ struct aar_scale_target;
 int zzapp_services_scale_target(const struct aar_scale_target *target);
 /* Core 0, at an Amiga reset: no client names anything any more. */
 void zzapp_services_scale_targets_drop(void);
+/* Core 0 at boot, before core 1 starts: P96 VRAM is mapped non-cacheable at
+ * P96_VRAM_NC_ALIAS (memorymap.h); card-drawn scaled presents write there. */
+void zzapp_services_vram_nc_alias_ready(void);
 /* Core 0 calls this only while core 1 is halted in cold reset. */
 void zzapp_services_reset_core1_lock(void);
 

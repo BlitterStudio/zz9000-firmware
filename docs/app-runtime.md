@@ -1011,7 +1011,13 @@ is SCALED without WINDOW and the width is whole pixels of the surface
 format. Each flip then scales the app's back buffer into the rectangle on
 the app's core: nearest neighbour, the source pixel under each destination
 pixel's centre, the same pixels `aar-run` picks, so its pointer positions
-match the picture. The core cleans the rectangle out of its caches, and the
+match the picture. Each source row is scaled once into a line buffer and
+copied to the destination rows that repeat it. The core writes the
+rectangle through a second, non-cacheable mapping of P96 VRAM
+(`P96_VRAM_NC_ALIAS` in `memorymap.h`), so the rows reach DDR in order as
+they are drawn; through the caches, rows the L2 kept until the clean after
+the frame were scanned out stale in the top and middle of the screen. The
+bind first writes back and drops any cached line of the rectangle. Then the
 flip is complete: `aar_display_flip` returns, `aar_display_flip_idle`
 answers 1, and a tracked frame is `AAR_PRESENT_ACKNOWLEDGED`, without a
 request to the client. A blocking flip of a display opened with

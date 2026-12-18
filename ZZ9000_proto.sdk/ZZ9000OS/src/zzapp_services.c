@@ -107,6 +107,7 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
 #include "sdk_smp_lock.h"
 #include "surface_allocator.h"
 #include "xil_cache.h"
+#include "xpseudo_asm.h"
 #include "zzm_minigl_host.h"
 #endif
 
@@ -5859,6 +5860,15 @@ int zzapp_services_scale_target(const struct aar_scale_target *target)
 	return 1;
 }
 
+/* P96 VRAM is mapped a second time, non-cacheable (memorymap.h,
+ * P96_VRAM_NC_ALIAS): set once by core 0 at boot, before core 1 starts. */
+static int vram_nc_alias;
+
+void zzapp_services_vram_nc_alias_ready(void)
+{
+	vram_nc_alias = 1;
+}
+
 void zzapp_services_scale_targets_drop(void)
 {
 	slot_state_lock_acquire();
@@ -6017,6 +6027,14 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 	state->display_caps = caps;
 	state->display_source = source;
 	state->display_scale = scale;
+#ifndef ZZAPP_HOST_TEST
+	/* The flips write the rectangle through the non-cacheable alias. A
+	 * dirty line of it left in the caches through the ordinary mapping
+	 * would be written back later over a frame. */
+	if (scale.rows != 0U && vram_nc_alias)
+		l2_maint_dcache_flush_range((intptr_t)scale.dst,
+			(uint32_t)(scale.rows - 1U) * scale.dst_pitch + scale.row_bytes);
+#endif
 	state->display_blank_us = 0U;
 	if (!resize)
 		memset(state->palette_set, 0, sizeof(state->palette_set));
@@ -6636,10 +6654,13 @@ static int display_native_vblank(struct zzapp_service_runtime *state,
 /*
  * The flip of a card-drawn scaled display (display_scale): the frame in the
  * app's back buffer is scaled into the client's screen bitmap on this core,
- * cleaned out to DDR, and the flip is complete, with no request to the
- * client. A blocking flip of a VSYNC display (not LATEST) on a screen the
- * client named starts at a blank of that screen, so the drawing, which runs
- * top down faster than the beam, stays ahead of it.
+ * through the non-cacheable VRAM alias, and the flip is complete, with no
+ * request to the client. A blocking flip of a VSYNC display (not LATEST) on
+ * a screen the client named starts at a blank of that screen, so the
+ * drawing, which runs top down faster than the beam and reaches DDR as it
+ * goes, stays ahead of it. Through the caches instead, a line reaches DDR
+ * only when the PL310 picks it for replacement or at the clean after the
+ * frame, and many top and middle rows got there after the beam had passed.
  */
 static int display_scaled_flip(struct zzapp_service_runtime *state,
 			       uint32_t flags, uint64_t frame_id,
@@ -6666,14 +6687,25 @@ static int display_scaled_flip(struct zzapp_service_runtime *state,
 	zzapp_test_scaled_from = state->display_back;
 	zzapp_test_scaled_count++;
 #else
-	aar_card_scale((const uint8_t *)(uintptr_t)state->display_back,
-		       state->display_pitch, state->display_width,
-		       state->display_height, (uint8_t *)(uintptr_t)t->dst,
-		       t->dst_pitch, t->row_bytes / bpp, t->rows, bpp);
-	/* The screen bitmap is scanned out from DDR: this core wrote the
-	 * rectangle, so its L1 and the L2 are cleaned (by way above 128 KiB). */
-	l2_maint_dcache_clean_written_range((intptr_t)t->dst,
-		(uint32_t)(t->rows - 1U) * t->dst_pitch + t->row_bytes);
+	if (vram_nc_alias) {
+		/* Non-cacheable stores reach DDR in program order, top row
+		 * first, while the beam is still behind them. */
+		aar_card_scale_frame((const uint8_t *)(uintptr_t)state->display_back,
+				     state->display_pitch, state->display_width,
+				     state->display_height,
+				     (uint8_t *)(uintptr_t)P96_VRAM_NC_ALIAS(t->dst),
+				     t->dst_pitch, t->row_bytes / bpp, t->rows, bpp);
+		dsb();
+	} else {
+		aar_card_scale_frame((const uint8_t *)(uintptr_t)state->display_back,
+				     state->display_pitch, state->display_width,
+				     state->display_height, (uint8_t *)(uintptr_t)t->dst,
+				     t->dst_pitch, t->row_bytes / bpp, t->rows, bpp);
+		/* This core wrote the rectangle through the caches: its L1
+		 * and the L2 are cleaned (by way above 128 KiB). */
+		l2_maint_dcache_clean_written_range((intptr_t)t->dst,
+			(uint32_t)(t->rows - 1U) * t->dst_pitch + t->row_bytes);
+	}
 #endif
 	(void)bpp;
 	slot_state_lock_acquire();

@@ -133,12 +133,13 @@ static void test_scale_case(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, 
 	const uint32_t src_pitch = sw * bpp + 12u, dst_pitch = dw * bpp + 20u;
 	uint8_t *src = malloc((size_t)src_pitch * sh);
 	uint8_t *dst = malloc((size_t)dst_pitch * dh);
+	uint8_t *line = malloc((size_t)dw * bpp);
 
-	CHECK(src && dst);
+	CHECK(src && dst && line);
 	for (size_t i = 0; i < (size_t)src_pitch * sh; ++i)
 		src[i] = (uint8_t)(i * 2654435761u >> 13);
 	memset(dst, GUARD, (size_t)dst_pitch * dh);
-	aar_card_scale(src, src_pitch, sw, sh, dst, dst_pitch, dw, dh, bpp);
+	aar_card_scale(src, src_pitch, sw, sh, dst, dst_pitch, dw, dh, bpp, line);
 	for (uint32_t y = 0; y < dh; ++y) {
 		for (uint32_t x = 0; x < dw; ++x) {
 			uint32_t v = 0;
@@ -151,6 +152,7 @@ static void test_scale_case(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, 
 	}
 	free(src);
 	free(dst);
+	free(line);
 }
 
 static void test_scale(void)

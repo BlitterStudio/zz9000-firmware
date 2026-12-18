@@ -297,6 +297,41 @@ static void test_outer_nc_section(void)
 	mmu_page_set_change_hook(NULL);
 }
 
+static void test_nc_alias(void)
+{
+	const uint32_t va = 0x60000000U, pa = 0x00200000U;
+	const uint32_t want = pa | BSP_NONCACHE;
+
+	mmu_page_set_change_hook(record_hook);
+	hook_calls = 0U;
+	mmu_page_test_l1[va >> 20] = va | BSP_STRONG;
+	set_section(pa >> 20, BSP_DDR_WB);
+	CHECK(mmu_section_alias_ddr_noncacheable(va, pa));
+	CHECK(mmu_page_test_l1[va >> 20] == want);
+	CHECK(mmu_page_test_l1[pa >> 20] == (pa | BSP_DDR_WB)); /* identity kept */
+	CHECK(hook_calls == 1U && hook_section == (va >> 20) && hook_descriptor == want &&
+	      hook_pages == NULL);
+	/* again: already there, nothing to do */
+	hook_calls = 0U;
+	CHECK(mmu_section_alias_ddr_noncacheable(va, pa));
+	CHECK(hook_calls == 0U);
+
+	/* refused, nothing changes: a VA section in use, a PA section that is
+	 * not the BSP's write-back mapping, unaligned addresses */
+	mmu_page_test_l1[(va >> 20) + 1U] = (va + 0x100000U) | BSP_DDR_WB;
+	set_section((pa >> 20) + 1U, BSP_DDR_WB);
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x100000U, pa + 0x100000U));
+	CHECK(mmu_page_test_l1[(va >> 20) + 1U] == ((va + 0x100000U) | BSP_DDR_WB));
+	mmu_page_test_l1[(va >> 20) + 2U] = (va + 0x200000U) | BSP_STRONG;
+	set_section((pa >> 20) + 2U, BSP_NONCACHE);
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x200000U, pa + 0x200000U));
+	CHECK(mmu_page_test_l1[(va >> 20) + 2U] == ((va + 0x200000U) | BSP_STRONG));
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x1000U, pa));
+	CHECK(!mmu_section_alias_ddr_noncacheable(va, pa + 0x1000U));
+	CHECK(hook_calls == 0U);
+	mmu_page_set_change_hook(NULL);
+}
+
 static void test_outer_nc_section_refusals(void)
 {
 	static const struct { uint32_t section; uint32_t entry; const char *what; } cases[] = {
@@ -423,6 +458,7 @@ int main(void)
 	test_pool_holds_one_split_only();
 	test_outer_nc_section();
 	test_outer_nc_section_refusals();
+	test_nc_alias();
 	test_normal_nc_section();
 	test_normal_nc_section_refusals();
 	printf("%d checks, %d failures\n", checks, failures);

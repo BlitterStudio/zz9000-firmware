@@ -52,6 +52,15 @@ is not an identity mapping. The low identity
 map is privileged-only except for user grants to that app's host-visible
 blocks and display surfaces.
 
+P96 VRAM is also mapped at `0x60000000` (`P96_VRAM_NC_ALIAS_ADDRESS`), in
+whole 1 MiB sections from `0x00200000` up to the section that holds
+`0x033F0000`, as Normal non-cacheable (privileged-only in the apps' tables,
+like every global section). The virtual range
+is part of the PL GP0 window, where no PL slave answers (the design's slaves
+are at `0x43C00000`). Core 0 maps it at boot, before core 1 starts. Only the
+card-drawn scaled present writes through it
+([app-runtime.md](app-runtime.md#card-drawn-scaled-displays)).
+
 App transport memory is not a fixed range. Each claim takes one 16 KiB, 8 KiB
 aligned pair block (control block, submission and completion queues) from the
 host-visible heap at `CLAIM`, and later up to four more blocks (service, data,
