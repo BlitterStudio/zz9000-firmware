@@ -1259,6 +1259,7 @@ static void audio_fabric_compositor_fill(void)
 	while (guard--) {
 		uint32_t index;
 		uint32_t committed = 0U;   /* slots that staged this period */
+		uint32_t starved = 0U;     /* owing slots silent in it */
 		uint32_t next_fill;
 
 		ahead = audio_playback_ring_distance(
@@ -1316,12 +1317,29 @@ static void audio_fabric_compositor_fill(void)
 					available > UINT32_MAX
 					? UINT32_MAX : (uint32_t)available;
 #endif
-				if (!s->priming)
+				if (!s->priming) {
 					s->underruns =
 						fabric_underrun_bump(s->underruns);
+					starved |= 1U << i;
+				}
 #if ZZAPP_PERF_COUNTERS
 				audio_fabric_starvation_event(i);
 #endif
+			}
+		}
+		/* Another slot committed this period, so the frontier moves
+		 * past it and it plays with each starved slot silent: a
+		 * played underrun for that slot. With nothing committed the
+		 * frontier stays, and the DMA reaching it is the rebase's
+		 * underrun above. */
+		if (committed != 0U) {
+			for (i = 0U; i < AUDIO_FABRIC_SLOT_COUNT; i++) {
+				const struct audio_fabric_slot *s =
+					&g_audio_fabric.slot[i];
+
+				if ((starved & (1U << i)) != 0U &&
+				    s->ops->underrun)
+					s->ops->underrun();
 			}
 		}
 #ifdef AUDIO_FABRIC_BENCH

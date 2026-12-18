@@ -593,7 +593,7 @@ static unsigned group_failures;
     } while (0)
 
 /* Spec 3.3 rule 2: `groups` is authoritative in both directions. A call of a
- * group whose bit is set is present (audio_stats is optional), and every
+ * group whose bit is set is present, and every
  * slot of a group whose bit is clear is NULL. */
 static void expect_group_slots(const aar_api *t, uint32_t groups)
 {
@@ -619,7 +619,7 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
            (display && (groups & AAR_GROUP_INPUT) != 0u));
     GCHECK((t->audio_open != NULL) == audio);
     GCHECK((t->audio_close != NULL) == audio);
-    GCHECK(t->audio_stats == NULL);
+    GCHECK((t->audio_stats != NULL) == audio);
     GCHECK((t->gl_bind != NULL) == gl);
     GCHECK((t->gl_swap != NULL) == gl);
     GCHECK((t->gl_unbind != NULL) == gl);

@@ -27,7 +27,11 @@ static enum zorro_reset_event step(struct zorro_reset_watch *watch,
 	return zorro_reset_watch_step(watch, FLAGS | state);
 }
 
-/* Runs both autoconfig boards of a Zorro III card up to the idle state. */
+static int last_unseen;
+
+/* Runs both autoconfig boards of a Zorro III card up to the idle state and
+ * counts the resets reported; last_unseen says whether the idle state was
+ * reported as a configuration with no reset seen. */
 static int configure_z3(struct zorro_reset_watch *watch)
 {
 	static const uint32_t states[] = {
@@ -39,8 +43,15 @@ static int configure_z3(struct zorro_reset_watch *watch)
 	unsigned i;
 	int events = 0;
 
-	for (i = 0; i < sizeof(states) / sizeof(states[0]); i++)
-		events += step(watch, states[i]) != ZORRO_RESET_NONE;
+	last_unseen = 0;
+	for (i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+		enum zorro_reset_event e = step(watch, states[i]);
+
+		if (e == ZORRO_RESET_CONFIGURED_UNSEEN)
+			last_unseen++;
+		else
+			events += e != ZORRO_RESET_NONE;
+	}
 	return events;
 }
 
@@ -51,12 +62,41 @@ static void power_on_autoconfig_is_not_a_reset(void)
 	zorro_reset_watch_init(&watch, FLAGS | ZORRO_STATE_Z3_CONFIGURING);
 	CHECK(configure_z3(&watch) == 0,
 	      "the first autoconfig after card boot reports no reset");
+	CHECK(last_unseen == 1,
+	      "it is reported once as a configuration with no reset seen");
+	CHECK(step(&watch, ZORRO_STATE_Z3_CONFIGURING) == ZORRO_RESET_INFERRED,
+	      "the next missed pulse is inferred as before");
+	CHECK(configure_z3(&watch) == 0 && last_unseen == 0,
+	      "and its autoconfig is no unseen configuration");
 
 	zorro_reset_watch_init(&watch, FLAGS | ZORRO_STATE_RESET);
 	CHECK(step(&watch, ZORRO_STATE_RESET) == ZORRO_RESET_NONE,
 	      "a reset level present at card boot is not reported");
-	CHECK(configure_z3(&watch) == 0,
-	      "autoconfig after that level reports no reset");
+	CHECK(configure_z3(&watch) == 0 && last_unseen == 0,
+	      "autoconfig after that level reports nothing");
+
+	zorro_reset_watch_init(&watch, FLAGS | ZORRO_STATE_Z3_IDLE);
+	CHECK(step(&watch, ZORRO_STATE_Z3_IDLE) == ZORRO_RESET_NONE,
+	      "a card configured when the watch starts reports nothing");
+}
+
+/* After a card restart the card waits for autoconfig while the Amiga still
+ * runs; its reset pulse can fall into a long service pass. */
+static void card_restart_reset(void)
+{
+	struct zorro_reset_watch watch;
+
+	zorro_reset_watch_init(&watch, FLAGS | ZORRO_STATE_Z3_CONFIGURING);
+	CHECK(step(&watch, ZORRO_STATE_RESET) == ZORRO_RESET_SAMPLED,
+	      "a sampled pulse after a card restart is a reset");
+	CHECK(configure_z3(&watch) == 0 && last_unseen == 0,
+	      "its autoconfig is not reported again");
+
+	zorro_reset_watch_init(&watch, FLAGS | ZORRO_STATE_Z3_CONFIGURING);
+	CHECK(step(&watch, ZORRO_STATE_Z3_CONFIGURING) == ZORRO_RESET_NONE,
+	      "waiting for the Amiga's reset reports nothing");
+	CHECK(configure_z3(&watch) == 0 && last_unseen == 1,
+	      "a missed pulse shows as a configuration with no reset seen");
 }
 
 static void sampled_reset_is_reported_once(void)
@@ -132,8 +172,8 @@ static void zorro2_card_is_covered(void)
 	      "a Zorro II card waiting at power-on reports nothing");
 	CHECK(step(&watch, ZORRO_STATE_Z2_CONFIGURING) == ZORRO_RESET_NONE,
 	      "its first autoconfig reports nothing");
-	CHECK(step(&watch, ZORRO_STATE_Z2_IDLE) == ZORRO_RESET_NONE,
-	      "reaching idle reports nothing");
+	CHECK(step(&watch, ZORRO_STATE_Z2_IDLE) == ZORRO_RESET_CONFIGURED_UNSEEN,
+	      "reaching idle reports no reset, only that none was seen");
 	CHECK(step(&watch, ZORRO_STATE_DECIDE_Z2_Z3) == ZORRO_RESET_INFERRED,
 	      "a configured Zorro II card back at the decide state was reset");
 	CHECK(step(&watch, ZORRO_STATE_Z2_CONFIGURING) == ZORRO_RESET_NONE,
@@ -143,6 +183,7 @@ static void zorro2_card_is_covered(void)
 int main(void)
 {
 	power_on_autoconfig_is_not_a_reset();
+	card_restart_reset();
 	sampled_reset_is_reported_once();
 	missed_pulse_is_inferred_once();
 	bus_cycles_keep_the_configured_state();

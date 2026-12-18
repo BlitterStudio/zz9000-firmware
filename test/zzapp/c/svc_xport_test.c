@@ -4861,6 +4861,151 @@ static void test_display_native_vblank(void)
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
 }
 
+/* A SCALED screen whose client named a scale target for its surface
+ * (REG_ZZ_AAR_SCALE_TARGET) is drawn by the card: each flip scales the app's
+ * back buffer into the named rectangle and completes at once, with no flip
+ * request. The bind takes the target; a window, another surface or no target
+ * leaves the flips with the client. */
+static int wait_blank_at(uint32_t addr, uint32_t timeout_us);
+
+static void test_display_card_scaled(void)
+{
+	enum { SCREEN = 0x00900000 };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+	struct aar_scale_target t;
+	aar_present_result r;
+	uint64_t id;
+	unsigned flips;
+	unsigned drawn;
+	unsigned yields;
+	unsigned i;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	st = runtime_of(rec);
+	cl.clock_step = 1000U;
+	memset(&t, 0, sizeof(t));
+	t.src = cl.open_front;
+	t.dst = SCREEN + 60U * 3840U + 2U * 160U;
+	t.dst_pitch = 3840U;
+	t.row_bytes = 2U * 1600U;
+	t.rows = 960U;
+
+	/* Named: card-drawn. LATEST holds as asked, PALETTE_SYNC does not. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_SCALED | AAR_DISPCAP_PALETTE_SYNC | AAR_DISP_REPLY_SCANOUT;
+	cl.open_spare = SCREEN;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE |
+				     AAR_DISPLAY_LATEST | AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 960U && st->display_scale.dst == t.dst);
+	CHECK((s.caps & AAR_DISPCAP_LATEST) != 0U);
+	CHECK((s.caps & AAR_DISPCAP_PALETTE_SYNC) == 0U);
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);	/* taken */
+	flips = cl.nreq[AAR_OP_DISPLAY_FLIP];
+	drawn = zzapp_test_scaled_count;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips);
+	CHECK(zzapp_test_scaled_count == drawn + 1U);
+	CHECK(zzapp_test_scaled_from == st->display_back);
+	CHECK(zzapp_test_scaled_target.dst == t.dst && zzapp_test_scaled_target.rows == 960U);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_svc_display_last_present_us() != 0U);
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 1 && zzapp_svc_display_refresh(&s) == AAR_OK);
+	/* A tracked frame is acknowledged by the drawing. */
+	CHECK(zzapp_svc_display_present(s.id, AAR_PRESENT_ASYNC, &id) == AAR_OK && id != 0U);
+	CHECK(zzapp_svc_display_present_poll(&r) == 1);
+	CHECK(r.frame_id == id && r.outcome == AAR_PRESENT_ACKNOWLEDGED);
+	CHECK(zzapp_svc_display_present(s.id, 0U, &id) == AAR_OK && id != 0U);
+	CHECK(zzapp_svc_display_present_poll(&r) == 1);
+	CHECK(r.frame_id == id && r.outcome == AAR_PRESENT_ACKNOWLEDGED);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips);
+	CHECK(zzapp_test_scaled_count == drawn + 4U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+
+	/* No target named: the client draws, as before. */
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	flips = cl.nreq[AAR_OP_DISPLAY_FLIP];
+	drawn = zzapp_test_scaled_count;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips + 1U && zzapp_test_scaled_count == drawn);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* Another surface's target is not taken; rows 0 drops it. */
+	t.src = cl.open_front + 0x1000U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	t.rows = 0U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);
+
+	/* A scaled window stays the client's. */
+	t.src = cl.open_front;
+	t.rows = 960U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_WINDOW |
+				     AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* A blocking VSYNC flip starts at a blank of the named screen, unless
+	 * the app has just waited for one, and that blank serves one flip
+	 * only; an async flip does not wait. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_SCALED | AAR_DISP_REPLY_SCANOUT;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE |
+				     AAR_DISPLAY_VSYNC, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 960U && st->display_source == SCREEN);
+	drawn = zzapp_test_scaled_count;
+	cl.blank_at_yield = cl.yields + 3U;
+	cl.blank_addr = SCREEN;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 3U && zzapp_test_scaled_count == drawn + 1U);
+	/* Two fast flips wait for two blanks: the one the first flip waited
+	 * for is not a blank the app waited for. */
+	cl.blank_at_yield = cl.yields + 2U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 2U);
+	cl.blank_at_yield = 0U;
+	CHECK(wait_blank_at(SCREEN, 50000U) == AAR_OK);
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 3U);
+	/* The app's blank is used up: the next flip waits again. */
+	cl.blank_at_yield = cl.yields + 2U;
+	cl.blank_addr = SCREEN;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 4U);
+	cl.blank_at_yield = 0U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 5U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* An Amiga reset forgets every named target. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	zzapp_services_scale_targets_drop();
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
 /* One native-wait attempt with the card's blank at `addr` on the first yield. */
 static int wait_blank_at(uint32_t addr, uint32_t timeout_us)
 {
@@ -6735,6 +6880,7 @@ int main(void)
 	test_clipboard();
 	test_display_caps_v06();
 	test_display_window_flip();
+	test_display_card_scaled();
 	test_display_present_time();
 	test_tracked_strict_present();
 	test_tracked_client_reply_timeout();

@@ -353,10 +353,13 @@ What a caller has to know:
   is granule-aligned and the contents are cleared, so an alias of it exposes
   nothing else. The card does not know about aliases a caller makes: free the
   handle after releasing them. A handle left open is reclaimed when the
-  library closes `zz9k.library`. The table ends with `surface_can_copy`,
+  library closes `zz9k.library`. The table goes on with `surface_can_copy`,
   `surface_copy` and `scanout_blank_in`, which `aar-run` uses to show a
-  window frame; see
-  [Card-local window copies](../../docs/app-runtime.md#card-local-window-copies).
+  window frame (see
+  [Card-local window copies](../../docs/app-runtime.md#card-local-window-copies)),
+  and ends with `surface_scale_target`, which hands the drawing of a scaled
+  screen to the card (see
+  [Card-drawn scaled displays](../../docs/app-runtime.md#card-drawn-scaled-displays)).
 - `AARInfo.groups` follows the capability word of the card's `QUERY`, so it
   equals what `aar_get_info` reports to an app on that card, including
   `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's

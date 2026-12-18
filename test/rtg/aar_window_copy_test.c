@@ -116,6 +116,93 @@ static void test_refusals(uint32_t src, uint32_t dst, uint32_t freed, uint32_t l
 	}
 }
 
+/* The pixel aar-run's scaler and the card both take for (x, y). */
+static uint32_t ref_pixel(const uint8_t *src, uint32_t pitch, uint32_t sw, uint32_t sh,
+			  uint32_t dw, uint32_t dh, uint32_t bpp, uint32_t x, uint32_t y)
+{
+	uint32_t sx = (uint32_t)(((2ull * x + 1u) * sw) / (2ull * dw));
+	uint32_t sy = (uint32_t)(((2ull * y + 1u) * sh) / (2ull * dh));
+	uint32_t v = 0;
+
+	memcpy(&v, src + sy * pitch + sx * bpp, bpp);
+	return v;
+}
+
+static void test_scale_case(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, uint32_t bpp)
+{
+	const uint32_t src_pitch = sw * bpp + 12u, dst_pitch = dw * bpp + 20u;
+	uint8_t *src = malloc((size_t)src_pitch * sh);
+	uint8_t *dst = malloc((size_t)dst_pitch * dh);
+	uint8_t *line = malloc((size_t)dw * bpp);
+
+	CHECK(src && dst && line);
+	for (size_t i = 0; i < (size_t)src_pitch * sh; ++i)
+		src[i] = (uint8_t)(i * 2654435761u >> 13);
+	memset(dst, GUARD, (size_t)dst_pitch * dh);
+	aar_card_scale(src, src_pitch, sw, sh, dst, dst_pitch, dw, dh, bpp, line);
+	for (uint32_t y = 0; y < dh; ++y) {
+		for (uint32_t x = 0; x < dw; ++x) {
+			uint32_t v = 0;
+
+			memcpy(&v, dst + y * dst_pitch + x * bpp, bpp);
+			CHECK(v == ref_pixel(src, src_pitch, sw, sh, dw, dh, bpp, x, y));
+		}
+		for (uint32_t x = dw * bpp; x < dst_pitch; ++x)
+			CHECK(dst[y * dst_pitch + x] == GUARD);	/* padding untouched */
+	}
+	free(src);
+	free(dst);
+	free(line);
+}
+
+static void test_scale(void)
+{
+	test_scale_case(384, 224, 1851, 1080, 2);	/* FBNeo into 1080p */
+	test_scale_case(640, 480, 1440, 1080, 2);
+	test_scale_case(320, 240, 333, 251, 4);
+	test_scale_case(320, 200, 640, 400, 1);
+	test_scale_case(640, 480, 300, 200, 2);	/* down */
+	test_scale_case(1, 1, 7, 5, 4);
+	test_scale_case(17, 9, 17, 9, 2);		/* same size: a copy */
+}
+
+static void test_scale_target(uint32_t src, uint32_t freed)
+{
+	const uint32_t s = BOARD(src), f = BOARD(freed);
+	const uint32_t v = BOARD(VRAM_BASE), c = BOARD(Z3_SCRATCH_ADDR);
+	struct aar_scale_target t;
+	const struct {
+		const char *name;
+		struct aar_window_copy_args args;
+		uint16_t rows;
+	} refused[] = {
+		{ "zero row bytes",    { s, v, 0, 64, 0 }, 1 },
+		{ "row too wide",      { s, v, 0, 16385, 16385 }, 1 },
+		{ "short dest pitch",  { s, v, 0, 63, 64 }, 2 },
+		{ "too many rows",     { s, v, 0, 64, 64 }, 4097 },
+		{ "dest past VRAM",    { s, BOARD(Z3_P96_VRAM_END - 64), 0, 64, 64 }, 2 },
+		{ "dest in the heap",  { s, s, 0, 64, 64 }, 1 },
+		{ "dest control",      { s, c, 0, 64, 64 }, 1 },
+		{ "source in VRAM",    { v, v, 0, 64, 64 }, 1 },
+		{ "source freed",      { f, v, 0, 64, 64 }, 1 },
+		{ "source interior",   { s + 4, v, 0, 64, 64 }, 1 },
+	};
+
+	CHECK(aar_scale_target_from_args(&(struct aar_window_copy_args){ s, v, 0, 64, 48 },
+					 4, &t));
+	CHECK(t.src == src && t.dst == VRAM_BASE && t.dst_pitch == 64 &&
+	      t.row_bytes == 48 && t.rows == 4);
+	/* No rows: a drop, for a source live or freed. */
+	CHECK(aar_scale_target_from_args(&(struct aar_window_copy_args){ f, 0, 0, 0, 0 }, 0, &t));
+	CHECK(t.src == freed && t.rows == 0);
+	for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+		if (aar_scale_target_from_args(&refused[i].args, refused[i].rows, &t)) {
+			fprintf(stderr, "invalid scale target accepted: %s\n", refused[i].name);
+			exit(EXIT_FAILURE);
+		}
+	}
+}
+
 int main(void)
 {
 	surface_allocator_init(HOST_VISIBLE_HEAP_ADDRESS, HOST_VISIBLE_HEAP_SIZE);
@@ -138,6 +225,8 @@ int main(void)
 	test_pitched_to_vram(src);
 	test_contiguous_to_heap(src, dst);
 	test_refusals(src, dst, freed, large);
+	test_scale();
+	test_scale_target(src, freed);
 	puts("aar_window_copy_test: ok");
 	return 0;
 }

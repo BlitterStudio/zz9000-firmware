@@ -742,6 +742,67 @@ static void scenario_underrun_isolation(void)
 	          audio_fabric_slot_underruns(AUDIO_FABRIC_SLOT_PUMP)));
 }
 
+/* A slot that holds less than a period while another slot feeds plays a
+ * silent period each time the other slot's period is committed: each of
+ * those is a played underrun for it, reported through its callback (the
+ * app ring's underrun word), not only in the slot counter. A slot that
+ * catches up reports none. */
+static void scenario_starved_beside_peer(void)
+{
+	uint64_t staged_before;
+	uint32_t periods;
+	uint32_t calls;
+	int tick;
+
+	fabric_reset_state();
+	model_init(&g_model_b, 48000U, 2U, SDK_AUDIO_SAMPLE_FORMAT_S16LE);
+	model_init(&g_model_c, 48000U, 2U, SDK_AUDIO_SAMPLE_FORMAT_S16LE);
+	g_dma_count = 0;
+	fabric_pump_start();
+	(void)audio_fabric_producer_attach(AUDIO_FABRIC_SLOT_MAILBOX,
+	                                   &g_ops_c);
+	audio_fabric_producer_go_live(AUDIO_FABRIC_SLOT_MAILBOX);
+	model_publish(&g_model_b, 8 * TICK_BYTES);
+	/* Less than one period: never pulled, owed every period. */
+	model_publish(&g_model_c, TICK_BYTES / 2U);
+	staged_before = g_model_b.staged;
+	for (tick = 0; tick < 6; tick++) {
+		dma_tick(1);
+		audio_fabric_isr();
+		model_publish(&g_model_b, TICK_BYTES);
+		/* A write each period keeps the short tail from being
+		 * handed over as the end of a sound. */
+		model_publish(&g_model_c, 4U);
+	}
+	periods = (uint32_t)((g_model_b.staged - staged_before) / TICK_BYTES);
+	check(periods > 1U, "starved beside peer: the peer committed periods",
+	      fmt("periods=%u", periods));
+	check(g_model_c.staged == 0U,
+	      "starved beside peer: the short slot was never pulled", "");
+	/* A rebase (the start's) is reported to every live slot; the fed slot
+	 * reports nothing else. */
+	check(g_model_c.underrun_calls == periods + g_model_b.underrun_calls,
+	      "starved beside peer: one reported underrun per played period",
+	      fmt("calls=%u periods=%u rebases=%u", g_model_c.underrun_calls,
+	          periods, g_model_b.underrun_calls));
+	check(g_model_b.underrun_calls <= 1U,
+	      "starved beside peer: the feeding slot reports only the start",
+	      fmt("calls=%u", g_model_b.underrun_calls));
+
+	/* Fed a period per tick from here on: no more underruns. */
+	model_publish(&g_model_c, 8 * TICK_BYTES);
+	calls = g_model_c.underrun_calls;
+	for (tick = 0; tick < 4; tick++) {
+		dma_tick(1);
+		audio_fabric_isr();
+		model_publish(&g_model_b, TICK_BYTES);
+		model_publish(&g_model_c, TICK_BYTES);
+	}
+	check(g_model_c.underrun_calls == calls,
+	      "starved beside peer: a fed slot reports no underrun",
+	      fmt("before=%u after=%u", calls, g_model_c.underrun_calls));
+}
+
 /* ---- scenario 6: formatter ownership across transitions ---- */
 
 static void scenario_formatter(void)
@@ -1578,6 +1639,7 @@ int main(int argc, char **argv)
 	scenario_gate();
 	scenario_silence_policy();
 	scenario_underrun_isolation();
+	scenario_starved_beside_peer();
 	scenario_formatter();
 	scenario_terminal_fault_tail();
 	scenario_excluded_underrun();

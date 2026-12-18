@@ -300,6 +300,9 @@ int zzapp_svc_display_present_poll(struct aar_present_result *out);
 int zzapp_svc_event_poll(struct aar_event *out, uint32_t max, uint32_t *out_n);
 int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, struct aar_audio *out);
 int zzapp_svc_audio_close(void);
+/* aar_audio_get_stats: the ring's underrun word (spec 8.4). */
+struct aar_audio_stats;
+int zzapp_svc_audio_stats(struct aar_audio_stats *out);
 /* Console output is appended to a firmware ring and goes out as one
  * outstanding AAR_OP_CONSOLE_WRITE at a time; input is an AAR_OP_CONSOLE_READ
  * request. */
@@ -324,6 +327,18 @@ int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 void zzapp_services_display_mailbox_end(int latched);
 /* Strict-presentation acknowledgement after core 0 re-points VDMA. */
 void zzapp_services_display_vblank(uint32_t scanout_address);
+/* Core 0, REG_ZZ_AAR_SCALE_TARGET: records the rectangle of a Picasso96
+ * screen bitmap into which the card draws each frame of the scaled display
+ * whose client surface starts at target->src (aar_card_scale.h). Rows 0
+ * drops the one recorded for that source. The bind of the next display on
+ * that surface takes it. Returns 1. */
+struct aar_scale_target;
+int zzapp_services_scale_target(const struct aar_scale_target *target);
+/* Core 0, at an Amiga reset: no client names anything any more. */
+void zzapp_services_scale_targets_drop(void);
+/* Core 0 at boot, before core 1 starts: P96 VRAM is mapped non-cacheable at
+ * P96_VRAM_NC_ALIAS (memorymap.h); card-drawn scaled presents write there. */
+void zzapp_services_vram_nc_alias_ready(void);
 /* Core 0 calls this only while core 1 is halted in cold reset. */
 void zzapp_services_reset_core1_lock(void);
 

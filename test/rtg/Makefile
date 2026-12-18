@@ -7,7 +7,7 @@ BUILD_DIR := build
 TARGET := $(BUILD_DIR)/rtg_regression
 WINDOW_COPY_TARGET := $(BUILD_DIR)/aar_window_copy_test
 WINDOW_COPY_SRCS := aar_window_copy_test.c $(SRC_DIR)/surface_allocator.c $(SRC_DIR)/sdk_smp_lock.c
-WINDOW_COPY_HEADERS := aar_window_copy.h memorymap.h surface_allocator.h sdk_smp_lock.h
+WINDOW_COPY_HEADERS := aar_window_copy.h aar_card_scale.h memorymap.h surface_allocator.h sdk_smp_lock.h
 SCANOUT_BLANK_TARGET := $(BUILD_DIR)/scanout_blank_test
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -I$(SRC_DIR)

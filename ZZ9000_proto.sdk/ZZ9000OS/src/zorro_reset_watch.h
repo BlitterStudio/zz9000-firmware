@@ -30,7 +30,18 @@ enum zorro_reset_event {
 	/* The state read RESET and this level has not been reported yet. */
 	ZORRO_RESET_SAMPLED,
 	/* The pulse was not sampled: a configured card is unconfigured again. */
-	ZORRO_RESET_INFERRED
+	ZORRO_RESET_INFERRED,
+	/*
+	 * Not a reset to handle, a fact to log: the card waited for autoconfig
+	 * when the watch started and is now configured, and no reset was
+	 * reported in between. After a card restart (ZZCardReboot) the Amiga
+	 * resets only once the card is running, so this is a reset pulse the
+	 * service loop missed; the configured-to-unconfigured inference cannot
+	 * see it, because the card was never configured before it. At power-on
+	 * it can also be the Amiga's own reset ending before the watch started.
+	 * The boot pass already reset the card's services either way.
+	 */
+	ZORRO_RESET_CONFIGURED_UNSEEN
 };
 
 struct zorro_reset_watch {
@@ -38,13 +49,21 @@ struct zorro_reset_watch {
 	uint8_t in_reset;
 	/* An idle state was read since the last reported reset. */
 	uint8_t configured;
+	/* The watch started with the card waiting for autoconfig and has not
+	 * reported anything since. */
+	uint8_t boot_unconfigured;
 };
 
 static inline void zorro_reset_watch_init(struct zorro_reset_watch *watch,
                                           uint32_t zstate)
 {
-	watch->in_reset = (zstate & 0xffU) == ZORRO_STATE_RESET;
+	uint32_t state = zstate & 0xffU;
+
+	watch->in_reset = state == ZORRO_STATE_RESET;
 	watch->configured = 0U;
+	watch->boot_unconfigured = state == ZORRO_STATE_Z2_CONFIGURING ||
+				   state == ZORRO_STATE_DECIDE_Z2_Z3 ||
+				   state == ZORRO_STATE_Z3_CONFIGURING;
 }
 
 /* One service-loop pass. The idle states are reached only after autoconfig
@@ -61,12 +80,17 @@ static inline enum zorro_reset_event zorro_reset_watch_step(
 		if (watch->in_reset)
 			return ZORRO_RESET_NONE;
 		watch->in_reset = 1U;
+		watch->boot_unconfigured = 0U;
 		return ZORRO_RESET_SAMPLED;
 	}
 	watch->in_reset = 0U;
 
 	if (state == ZORRO_STATE_Z2_IDLE || state == ZORRO_STATE_Z3_IDLE) {
 		watch->configured = 1U;
+		if (watch->boot_unconfigured) {
+			watch->boot_unconfigured = 0U;
+			return ZORRO_RESET_CONFIGURED_UNSEEN;
+		}
 		return ZORRO_RESET_NONE;
 	}
 	if ((state == ZORRO_STATE_Z2_CONFIGURING ||

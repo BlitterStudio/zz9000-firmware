@@ -859,6 +859,8 @@ static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_b
 static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 			     ULONG dst_pitch, ULONG row_bytes, ULONG rows);
 static LONG ext_scanout_blank_in(const void *screen_board_mem_base, ULONG *us);
+static LONG ext_surface_scale_target(const void *src, void *dst, ULONG dst_pitch,
+				     ULONG row_bytes, ULONG rows);
 #endif
 
 static aar_client_ext_zz9000 zz_ext = {
@@ -876,7 +878,9 @@ static aar_client_ext_zz9000 zz_ext = {
 	ext_surface_can_copy,
 	ext_surface_copy,
 	ext_scanout_blank_in,
+	ext_surface_scale_target,
 #else
+	NULL,
 	NULL,
 	NULL,
 	NULL,
@@ -1254,6 +1258,48 @@ static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 	if ((status & 0xffff0000u) != ZZ_AAR_WINDOW_COPY_MAGIC)
 		return AAR_E_NOSYS;
 	return status == (ZZ_AAR_WINDOW_COPY_MAGIC | ZZ_AAR_WINDOW_COPY_OK) ?
+		AAR_OK : AAR_E_INVAL;
+}
+
+/* The scale target command: the copy registers carry the source, the
+ * rectangle's first byte, its pitch and its width in bytes; the row count,
+ * written to its own register, commits it. Firmware without the command
+ * reads zero at that register. */
+static LONG ext_surface_scale_target(const void *src, void *dst, ULONG dst_pitch,
+				     ULONG row_bytes, ULONG rows)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t from, to = 0u, status;
+	uintptr_t base;
+
+	if (!zz.attached)
+		return AAR_E_NOSYS;
+	if (rows > 4096u || (rows != 0u && (row_bytes == 0u || row_bytes > 16384u ||
+					    dst_pitch < row_bytes ||
+					    dst_pitch > UINT16_MAX)))
+		return AAR_E_INVAL;
+	if (amiga_token(a, src, 1u, &from) != AAR_OK || from < ZZ9K_AMIGA_MEMORY_OFFSET ||
+	    (rows != 0u &&
+	     (amiga_token(a, dst, (rows - 1u) * dst_pitch + row_bytes, &to) != AAR_OK ||
+	      to < ZZ9K_AMIGA_MEMORY_OFFSET)))
+		return AAR_E_INVAL;
+	base = a->base;
+	Forbid();
+	status = *(volatile uint32_t *)(uintptr_t)(base + REG_ZZ_AAR_SCALE_TARGET);
+	if ((status & 0xffff0000u) == ZZ_AAR_SCALE_TARGET_MAGIC) {
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_HI, (uint16_t)(from >> 16));
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_LO, (uint16_t)from);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_HI, (uint16_t)(to >> 16));
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_LO, (uint16_t)to);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_PITCH, (uint16_t)dst_pitch);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES, (uint16_t)row_bytes);
+		amiga_window_copy_word(base, REG_ZZ_AAR_SCALE_TARGET, (uint16_t)rows);
+		status = *(volatile uint32_t *)(uintptr_t)(base + REG_ZZ_AAR_SCALE_TARGET);
+	}
+	Permit();
+	if ((status & 0xffff0000u) != ZZ_AAR_SCALE_TARGET_MAGIC)
+		return AAR_E_NOSYS;
+	return status == (ZZ_AAR_SCALE_TARGET_MAGIC | ZZ_AAR_SCALE_TARGET_OK) ?
 		AAR_OK : AAR_E_INVAL;
 }
 
