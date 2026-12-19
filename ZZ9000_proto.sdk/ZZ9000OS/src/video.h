@@ -257,6 +257,8 @@ uint16_t video_rtg_diag_value(uint16_t key, uint16_t *present);
 /* Low word of REG_ZZ_AAR_SCANOUT_BLANK for a zstate sampled in core 0's
  * main loop (scanout_blank.h). Call only from core 0. */
 uint16_t video_scanout_blank_in_us(uint32_t zstate);
+/* Last VDMA span including stride gaps, and the other origin when split. */
+void video_get_scanout_span(uint32_t *address, uint32_t *bytes, uint32_t *split_address);
 void isr_video(void *dummy);
 void video_mode_init(int mode, int scalemode, int colormode);
 void video_set_dpms(uint8_t level);

@@ -26,8 +26,10 @@ int smp_raw_spin_try_lock(volatile uint32_t *word)
 }
 void smp_raw_spin_unlock(volatile uint32_t *word) { *word = 0; }
 
-enum { BLOCK_BYTES = 256, LARGE_BYTES = 65 * BLOCK_BYTES, GUARD = 0xa5 };
-static uint8_t vram[LARGE_BYTES];
+enum { BLOCK_BYTES = 256, LARGE_BYTES = 27 * 5120, LINE = 32, GUARD = 0xa5 };
+static uint8_t vram[LARGE_BYTES], valid[LARGE_BYTES / LINE];
+static uint8_t ddr[LARGE_BYTES], posted[LARGE_BYTES];
+static const uint8_t blank[LARGE_BYTES];
 static uint8_t heap[BLOCK_BYTES * 3 + LARGE_BYTES];
 static uint8_t control[BLOCK_BYTES];
 static uint32_t heap_base;
@@ -35,39 +37,151 @@ static uint32_t heap_base;
 #define VRAM_BASE (Z3_P96_VRAM_END - sizeof(vram))
 #define BOARD(addr) ((uint32_t)(addr) - ADDR_ADJ)
 
+/* Start with dirty cached neighbours. The display sees DDR, not the
+ * cache or the NC writes still in the write buffer. */
+static void reset_vram(void)
+{
+	memset(vram, GUARD, sizeof(vram));
+	memset(valid, 1, sizeof(valid));
+	memset(ddr, 0, sizeof(ddr));
+	memset(posted, 0, sizeof(posted));
+}
+
+static void write_back(intptr_t address, uint32_t length, int invalidate)
+{
+	size_t start = address - VRAM_BASE;
+	CHECK(start < sizeof(vram) && length <= sizeof(vram) - start);
+	for (size_t i = start / LINE * LINE; i < start + length; i += LINE) {
+		if (!valid[i / LINE])
+			continue;
+		memcpy(ddr + i, vram + i, LINE);
+		memcpy(posted + i, vram + i, LINE);
+		valid[i / LINE] = !invalidate;
+	}
+}
+
+void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length)
+{
+	write_back(address, length, 0);
+}
+
+void l2_maint_dcache_prepare_nc_range(intptr_t address, uint32_t length)
+{
+	write_back(address, length, 1);
+}
+
+void l2_maint_dcache_publish_nc_range(intptr_t address, uint32_t length)
+{
+	size_t start = address - P96_VRAM_NC_ALIAS(VRAM_BASE);
+	CHECK(start < sizeof(ddr) && length <= sizeof(ddr) - start);
+	memcpy(ddr + start, posted + start, length);
+}
+
 static uint8_t *card_ptr(uint32_t address)
 {
-	if (address >= VRAM_BASE && address < Z3_P96_VRAM_END)
+	if (address >= P96_VRAM_NC_ALIAS(VRAM_BASE) && address < P96_VRAM_NC_ALIAS(Z3_P96_VRAM_END))
+		return posted + (address - P96_VRAM_NC_ALIAS(VRAM_BASE));
+	if (address >= VRAM_BASE && address < Z3_P96_VRAM_END) {
+		/* A returned pointer can span multiple lines. Refill any misses. */
+		for (size_t i = 0; i < sizeof(vram); i += LINE) {
+			if (!valid[i / LINE]) {
+				memcpy(vram + i, ddr + i, LINE);
+				valid[i / LINE] = 1;
+			}
+		}
 		return vram + (address - VRAM_BASE);
+	}
 	if (address >= heap_base && address - heap_base < sizeof(heap))
 		return heap + (address - heap_base);
 	CHECK(address == Z3_SCRATCH_ADDR);
 	return control;
 }
 
-static void test_pitched_to_vram(uint32_t src)
+static void test_vram(uint32_t src)
 {
-	const struct aar_window_copy_args args = {
-		BOARD(src), BOARD(Z3_P96_VRAM_END - 44), 11, 13, 5,
+	const uint32_t dst = Z3_P96_VRAM_END - 44;
+	const size_t offset = dst - VRAM_BASE, first = sizeof(vram) - 2 * LINE;
+	const struct {
+		uint16_t src_pitch, dst_pitch, width;
+		struct aar_window_scanout scanout;
+		int visible;
+	} cases[] = {
+		/* Only the final byte of the last pitched row is on screen. */
+		{ 11, 13, 5, { dst + 43, 1, 0, 1 }, 1 },
+		{ 11, 13, 5, { dst + 5, 8, 0, 1 }, 1 }, /* inside the pitch gap */
+		{ 10, 10, 10, { dst - 32, 64, 0, 1 }, 1 },
+		{ 11, 13, 5, { dst, 44, 0, 0 }, 1 },
+		{ 11, 13, 5, { VRAM_BASE, 44, dst, 1 }, 1 }, /* other split screen */
+		/* Adjacent and empty scanouts leave staging writes cached. */
+		{ 11, 13, 5, { dst - 32, 32, 0, 1 }, 0 },
+		{ 10, 10, 10, { dst + 40, 4, VRAM_BASE, 1 }, 0 },
+		{ 11, 13, 5, { dst + 1, 0, 0, 1 }, 0 },
 	};
 	uint8_t expected[sizeof(vram)];
-	memset(vram, GUARD, sizeof(vram));
-	memset(expected, GUARD, sizeof(expected));
-	for (size_t row = 0; row < 4; ++row)
-		for (size_t col = 0; col < 5; ++col)
-			expected[sizeof(vram) - 44 + row * 13 + col] = heap[row * 11 + col];
 
-	CHECK(aar_window_copy_rows(&args, 4, card_ptr));
-	CHECK(memcmp(vram, expected, sizeof(vram)) == 0);
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		const struct aar_window_copy_args args = {
+			BOARD(src), BOARD(dst), cases[i].src_pitch, cases[i].dst_pitch, cases[i].width,
+		};
+		reset_vram();
+		memset(expected, GUARD, sizeof(expected));
+		for (size_t row = 0; row < 4; ++row)
+			memcpy(expected + offset + row * args.dst_pitch,
+			       heap + row * args.src_pitch, args.row_bytes);
+
+		CHECK(aar_window_copy_rows(&args, 4, &cases[i].scanout, card_ptr));
+		if (!cases[i].visible) {
+			CHECK(memcmp(vram, expected, sizeof(vram)) == 0);
+			CHECK(memcmp(ddr, blank, sizeof(ddr)) == 0);
+			continue;
+		}
+		CHECK(memcmp(ddr + first, expected + first, 2 * LINE) == 0);
+		if (cases[i].scanout.nc_alias) {
+			/* Another writer changes a neighbour in DDR. A cached store
+			 * on that line must not resurrect stale pixels or neighbours. */
+			ddr[offset - 2] = expected[offset - 2] = 0x37;
+			*card_ptr(dst - 1) = expected[offset - 1] = 0x48;
+			l2_maint_dcache_clean_written_range(dst - 1, 1);
+			CHECK(memcmp(ddr + first, expected + first, 2 * LINE) == 0);
+		}
+		CHECK(memcmp(vram, expected, sizeof(vram)) == 0);
+	}
+}
+
+/* Cross the whole-cache threshold with the pitches of a 1258-pixel
+ * window on a 1280-pixel BGRA screen. Both edges share dirty lines. */
+static void test_large_window(uint32_t src)
+{
+	const struct aar_window_scanout scanout = { VRAM_BASE, sizeof(vram), 0, 1 };
+	const struct aar_window_copy_args args = {
+		BOARD(src), BOARD(VRAM_BASE + 16), 5040, 5120, 5032,
+	};
+	uint8_t *pixels = card_ptr(src);
+
+	reset_vram();
+	for (unsigned frame = 1; frame <= 2; ++frame) {
+		*card_ptr(VRAM_BASE + 15) = (uint8_t)frame;
+		for (unsigned y = 0; y < 27; ++y)
+			memset(pixels + y * args.src_pitch, frame + y, args.row_bytes);
+		CHECK(aar_window_copy_rows(&args, 27, &scanout, card_ptr));
+		for (unsigned y = 0; y < 27; ++y) {
+			const uint8_t *line = ddr + y * args.dst_pitch + 16;
+			CHECK(!memcmp(line, pixels + y * args.src_pitch, args.row_bytes));
+			CHECK(line[-1] == (y ? GUARD : frame) && line[args.row_bytes] == GUARD);
+		}
+	}
 }
 
 static void test_contiguous_to_heap(uint32_t src, uint32_t dst)
 {
 	const struct aar_window_copy_args args = { BOARD(src), BOARD(dst), 16, 16, 16 };
+	const struct aar_window_scanout scanout = { dst, BLOCK_BYTES, 0, 1 };
 	uint8_t *dest = card_ptr(dst);
+	reset_vram();
 	memset(dest, GUARD, BLOCK_BYTES);
-	CHECK(aar_window_copy_rows(&args, 16, card_ptr));
+	CHECK(aar_window_copy_rows(&args, 16, &scanout, card_ptr));
 	CHECK(memcmp(dest, card_ptr(src), BLOCK_BYTES) == 0);
+	CHECK(memcmp(ddr, blank, sizeof(ddr)) == 0);
 }
 
 static void test_refusals(uint32_t src, uint32_t dst, uint32_t freed, uint32_t large)
@@ -100,13 +214,16 @@ static void test_refusals(uint32_t src, uint32_t dst, uint32_t freed, uint32_t l
 		{ "source address wrap",  { UINT32_MAX, v, 4, 4, 4 }, 1 },
 		{ "dest address wrap",    { s, UINT32_MAX, 4, 4, 4 }, 1 },
 	};
+	const struct aar_window_scanout scanout = { VRAM_BASE, sizeof(vram), 0, 1 };
 	uint8_t before_vram[sizeof(vram)], before_heap[sizeof(heap)], before_control[sizeof(control)];
+	reset_vram();
 	memcpy(before_vram, vram, sizeof(vram));
 	memcpy(before_heap, heap, sizeof(heap));
 	memcpy(before_control, control, sizeof(control));
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-		if (aar_window_copy_rows(&cases[i].args, cases[i].rows, card_ptr) ||
+		if (aar_window_copy_rows(&cases[i].args, cases[i].rows, &scanout, card_ptr) ||
+		    memcmp(ddr, blank, sizeof(ddr)) || memcmp(posted, blank, sizeof(posted)) ||
 		    memcmp(vram, before_vram, sizeof(vram)) ||
 		    memcmp(heap, before_heap, sizeof(heap)) ||
 		    memcmp(control, before_control, sizeof(control))) {
@@ -222,7 +339,8 @@ int main(void)
 		heap[i] = (uint8_t)i;
 	memset(control, GUARD, sizeof(control));
 
-	test_pitched_to_vram(src);
+	test_vram(src);
+	test_large_window(large);
 	test_contiguous_to_heap(src, dst);
 	test_refusals(src, dst, freed, large);
 	test_scale();

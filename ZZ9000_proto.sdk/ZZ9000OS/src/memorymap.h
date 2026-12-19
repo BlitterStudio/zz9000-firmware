@@ -100,9 +100,8 @@
 // PL GP0 window that no PL slave decodes (the design's slaves sit at
 // 0x43C00000). Whole 1 MB sections from Z3_P96_VRAM_ADDRESS up to the one
 // holding Z3_P96_VRAM_END, mapped at boot by mmu_section_alias_ddr_noncacheable.
-// The card-drawn scaled present writes through it: its stores reach DDR in
-// program order instead of waiting in the L2 for an eviction, so the rows
-// are there before the beam reads them (docs/app-runtime.md).
+// Scaled presents and window copies into scanout use this alias so stores
+// reach DDR without waiting for L2 eviction (docs/app-runtime.md).
 #define P96_VRAM_NC_ALIAS_ADDRESS   0x60000000
 #define P96_VRAM_NC_ALIAS_BYTES \
     (((Z3_P96_VRAM_END - Z3_P96_VRAM_ADDRESS) + 0x000FFFFF) & ~0x000FFFFF)

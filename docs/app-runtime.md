@@ -919,6 +919,17 @@ to the locked screen bitmap when one visible clip rectangle covers the
 drawing area. It checks visibility again under the window layer lock after
 waiting for the beam and holds that lock until the copy finishes.
 
+The firmware checks whether the destination in Picasso96 VRAM overlaps
+the region the display DMA reads. During screen dragging it checks both
+screens. For visible copies it writes rows through a non-cacheable
+mapping so the display can read them from DDR without
+waiting for a cache eviction or the next vertical blank. Before each copy
+it writes back and invalidates cached data, including any pixels that share
+a cache line with the window edges. It drains pending writes before replying.
+If the mapping was unavailable at boot, the firmware writes through the
+caches and cleans the destination on completion. Off-screen staging buffers
+and the app's source buffer keep their normal cached mappings.
+
 If part of the picture is hidden, the direct copy fails or only one shared
 buffer is available, `aar-run` copies into a locked staging bitmap instead.
 It unlocks the bitmap before calling `BltBitMapRastPort` so Picasso96 can
