@@ -317,6 +317,14 @@ and `BLEND` multiply the fragment alpha by the texture alpha, and `DECAL`
 keeps the fragment alpha. An RGB texture reads alpha 1, which gives the same
 result as the CPU in all four, so they need no change.
 
+A draw that textures unit 1 with unit 0 off samples unit 1's texture into
+the primary colour, which is what unit 0 does alone. RasterIX draws it on
+TMU0 with unit 1's texture, environment, environment colour, LOD bias and
+texture coordinates, under the same rules as a unit 0 draw. With `GL_COMBINE`
+or a cube map on unit 1 the draw stays on the CPU with the reason
+`gl13 texturing`, because the module maps the combiner and selects cube faces
+for unit 0 only.
+
 ### RasterIX polygon offset
 
 `GL_POLYGON_OFFSET_FILL` draws on RasterIX. The backend adds GL's bias,
@@ -393,15 +401,15 @@ The table is an approximation of the fog function:
   resolves is accurate to about `d / (n * 2^13)` of itself, and from
   `n * 2^13` on the value reads zero, which fogs fully.
 
-The draw stays on the CPU, with the fog reason, for an orthographic
-projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
-third row has x or y terms, for a modelview that changes w, for a fog mode GL
-does not have, for a second pass (unit 1 or a secondary colour would fog its
-terms separately), and when the fog factor is above 1/64 anywhere from
-`n * 2^13` to the far plane (to infinity without one). The factor is
-monotone in the distance in every mode but does not always fall, as with
-linear fog whose start is above its end, so the two ends of that range are
-checked. Clears are not fogged and do not depend on any of this.
+The draw stays on the CPU, with the fog reason, for an orthographic projection
+and any projection whose fourth row is not (0, 0, -s, 0) or whose third row has
+x or y terms, for a modelview that changes w, for a fog mode GL does not have,
+for a second pass (the lightmap path's unit 1 or a secondary colour would fog
+its terms separately), and when the fog factor is above 1/64 anywhere from `n *
+2^13` to the far plane (to infinity without one). The factor is monotone in the
+distance in every mode but does not always fall, as with linear fog whose start
+is above its end, so the two ends of that range are checked. Clears are not
+fogged and do not depend on any of this.
 
 With the affine modelview the backend requires, an object w other than 1
 breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
@@ -676,15 +684,15 @@ minified many times takes rectangles of a few pixels where its axes run at an
 angle to the screen. A draw that needs more than 4096 rectangles before any of
 it has gone to RasterIX goes to the CPU with the reason `draw rejected`.
 
-A tiled texture draws on unit 0 alone. On unit 1, or with the second pass of
-the lightmap path or of the secondary colour, its draw stays on the CPU, with
-the reason `multitexture` or `gl13 texturing`. An axis above 256 texels repeats
-or clamps; a mirrored repeat or clamp to border there sends the draw to the CPU
-(`gl13 texturing`), and so does clamp to border on an axis that is one texel at
-a level the draw can read. The other sampler rules are those of a 2D texture,
-with the levels running to the end of the application's chain. A texture that
-is not a power of two keeps its level 0 rounded up to a power of two and
-averaged down to 256 texels on a longer side.
+A tiled texture draws on one unit alone (unit 0, or unit 1 with unit 0 off).
+With both units enabled, or with the second pass of the secondary colour, its
+draw stays on the CPU, with the reason `multitexture` or `gl13 texturing`. An
+axis above 256 texels repeats or clamps; a mirrored repeat or clamp to border
+there sends the draw to the CPU (`gl13 texturing`), and so does clamp to border
+on an axis that is one texel at a level the draw can read. The other sampler
+rules are those of a 2D texture, with the levels running to the end of the
+application's chain. A texture that is not a power of two keeps its level 0
+rounded up to a power of two and averaged down to 256 texels on a longer side.
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An

@@ -510,6 +510,7 @@ static void test_state_mapper_fallback_rules(void)
     MiniGLRixBackend backend;
     MiniGLRixPlatform platform;
     ZZ9KMiniGLPacketSetState state;
+    uint32_t unit0_reason;
 
     setup_mock_platform(&s_mock, &platform);
     minigl_rix_backend_init(&backend, &platform);
@@ -575,10 +576,18 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
         state.fog_mode = 0x0800U;
-        /* Fog with a second texture unit is two passes: the CPU. */
-        state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        /* Fog on the lightmap path is two passes: the CPU.  Unit 1 alone is
+         * one pass on TMU0, judged as unit 0 alone. */
+        state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        minigl_rix_backend_set_state(&backend, &state);
+        unit0_reason = minigl_rix_backend_eval_fallback(&backend);
+        assert(unit0_reason != ZZ9K_MGL_FALLBACK_FOG);
+        state.enabled_flags ^= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == unit0_reason);
         state.enabled_flags &= ~(ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_TEXTURE_2D_1);
         minigl_rix_backend_set_projection(&backend, modelview, ortho);
         minigl_rix_backend_set_state(&backend, &state);
@@ -586,10 +595,18 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_projection(&backend, NULL, NULL);
     }
 
-    /* 1d. Multitexture */
-    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    /* 1d. Multitexture: both units need the lightmap path's depth test;
+     * unit 1 alone draws on TMU0. */
+    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    minigl_rix_backend_set_state(&backend, &state);
+    unit0_reason = minigl_rix_backend_eval_fallback(&backend);
+    assert(unit0_reason != ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    state.enabled_flags ^= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == unit0_reason);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
 
     /* 1e. Polygon offset: filled triangles take the bias on RasterIX, and
@@ -692,7 +709,9 @@ static void test_state_mapper_fallback_rules(void)
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_BLEND, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_ALPHA_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_STENCIL_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            /* The lightmap path's second pass; unit 1 alone has none. */
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U,
+              ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, 0U, ZZ9K_MGL_FALLBACK_FOG },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL,
               0U, ZZ9K_MGL_FALLBACK_NONE },
