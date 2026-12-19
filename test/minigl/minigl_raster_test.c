@@ -588,7 +588,7 @@ static void assert_texture_compaction(void)
 {
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, 128U, W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, 128U, W, H, 0U, 0U, 0U, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     unsigned id;
@@ -631,7 +631,7 @@ static void assert_fragmented_pool_growth(void)
 {
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), fragmented_pool, sizeof(fragmented_pool), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), fragmented_pool, sizeof(fragmented_pool), W, H, 0U, 0U, 0U, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     uint32_t id;
@@ -1027,7 +1027,7 @@ static void assert_rix_ownership_transitions(void)
          * the next back buffer, bind one before using the raster again. */
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
     }
@@ -1273,7 +1273,7 @@ static void assert_rix_cpu_depth_not_written_back_over_clear(int expect_replace)
     MiniGLRixPlatform platform;
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     unsigned index;
@@ -1328,7 +1328,7 @@ static void assert_rix_cpu_dirty_lifetime(void)
     MiniGLRixPlatform platform;
     MiniGLRasterBuffers full = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
     };
     MiniGLRasterBuffers half = full;
     ZZ9KMiniGLPacketSetState s = state();
@@ -1391,7 +1391,7 @@ static void assert_rix_cpu_dirty_overflow_is_safe(void)
         MiniGLRasterBuffers buffers = {
             extra_color[index], sizeof(extra_color[index]), extra_depth[index],
             sizeof(extra_depth[index]), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
         minigl_raster_init();
@@ -1414,7 +1414,7 @@ int main(void)
     {
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
     }
@@ -1811,7 +1811,7 @@ int main(void)
     {
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
         minigl_raster_init();

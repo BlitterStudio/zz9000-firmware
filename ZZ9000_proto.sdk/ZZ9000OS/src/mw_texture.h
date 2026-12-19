@@ -40,11 +40,13 @@ typedef struct mw_texture {
     uint8_t  target;
     uint8_t  face;
     uint16_t wrap_r;
+    uint8_t  border_nonzero;
     uint32_t base_level;
     uint32_t max_level_param; /* GL_TEXTURE_MAX_LEVEL */
     float    min_lod;
     float    max_lod;
     float    max_anisotropy;
+    uint32_t border_color;
     uint8_t  klass[MW_MAX_MIP_LEVELS]; /* ZZ9K_MGL_TEXCLASS_* of the internal format */
 
     uint32_t widths[MW_MAX_MIP_LEVELS];
@@ -124,6 +126,8 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
 uint8_t mw_texmgr_internal_class(uint32_t internal_format);
 uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
+/* Convert a rendered RGBA8 colour to the texture's internal representation. */
+uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t texel);
 
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
@@ -157,6 +161,7 @@ int mw_texmgr_sub_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t 
                          const uint8_t palette[256][4], uint32_t palette_width);
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue);
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t);
+int mw_texmgr_generate_mips_from_zero(mw_texture_manager *tm, mw_texture *t);
 /* The level GL_GENERATE_MIPMAP builds from (GL_TEXTURE_BASE_LEVEL clamped to
  * the levels held) and whether an image written to `level` regenerates the
  * chain. */

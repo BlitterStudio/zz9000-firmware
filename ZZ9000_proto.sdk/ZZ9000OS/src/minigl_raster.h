@@ -25,6 +25,7 @@ typedef struct MiniGLRasterBuffers {
     uint16_t width;
     uint16_t height;
     uint8_t mailbox_color;
+    uint8_t cpu_only;
     uint32_t stencil_address, stencil_bytes;
     /* The wire context's 8-bit stencil buffer, width x height bytes with rows
      * top-down; NULL until the context needs one.  Only the CPU reads it. */
@@ -130,6 +131,9 @@ int minigl_raster_retire_submitted(void);
 int minigl_raster_set_color_byte_swap(int enabled);
 void minigl_raster_target_discard(int rgb565);
 void minigl_raster_target_rotate(void);
+/* Leave a direct colour target in RGB565 while returning its depth storage
+ * to CPU order. The caller has drained the pipeline and saves the layout. */
+int minigl_raster_suspend_direct_target(void);
 void minigl_raster_target_retire(void);
 int minigl_raster_buffer_to_rgba(uint32_t *rgba, size_t pixels);
 /* Retires all queued engine work before its card-pool buffers are released. */
@@ -233,6 +237,8 @@ typedef struct MiniGLRasterSampler {
     uint16_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r;
     uint32_t base_level, max_level;
     float min_lod, max_lod, max_anisotropy;
+    uint32_t border_color;
+    uint8_t border_nonzero; /* Before quantizing to eight bits per channel. */
 } MiniGLRasterSampler;
 int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                                uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
@@ -258,6 +264,13 @@ void minigl_raster_set_wire_extra_units(const float *extra);
 void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
                                 uint32_t count, uint32_t flags,
                                 const uint32_t *edge_mask);
+struct mw_blend_state;
+/* Weight/index words are read from the validated wire vertices, in parallel
+ * with the decoded object vertices. */
+void minigl_raster_draw_wire_blended(uint16_t mode, const float *object_vertices,
+                                     uint32_t count, uint32_t flags, const uint32_t *edge_mask,
+                                     const struct mw_blend_state *blend,
+                                     const uint8_t *weights, uint32_t stride);
 struct mw_packed_indexed;
 /* Draw a validated packed XYZ triangle list, keeping the indices for assembly. */
 void minigl_raster_draw_wire_v9_indexed(const struct mw_packed_indexed *draw);

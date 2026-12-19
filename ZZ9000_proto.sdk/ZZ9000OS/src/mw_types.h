@@ -80,6 +80,59 @@
 #define MW_DRAW_IMAGE_RGBA8         0UL
 #define MW_DRAW_IMAGE_BITMAP        1UL
 #define MW_DRAW_IMAGE_DEPTH         2UL
+
+/* --- 31.0 feature opcodes, each sent only after its MW_FEATURE_* bit. --- */
+/* TEXTURE_BORDER_COLOR (BORDER_COLOR): the texture's border colour, default
+ * (0,0,0,0), used by GL_CLAMP_TO_BORDER. The guest clamps each component to
+ * 0..1 before sending. */
+#define MW_TEXTURE_BORDER_COLOR 64UL /* BORDER_COLOR: name, f32 R,G,B,A (each 0..1) */
+/* RENDERBUFFER (FRAMEBUFFER): name is a nonzero renderbuffer name (its own
+ * namespace, not texture names). internal 0 deletes the renderbuffer;
+ * otherwise 0x81A5 GL_DEPTH_COMPONENT16, 0x81A6 GL_DEPTH_COMPONENT24 or
+ * 0x8058 GL_RGBA8. width and height 1..MW_MAX_DIMENSION. Each definition gives
+ * new storage with undefined contents. A peer may keep a DEPTH24
+ * renderbuffer at its own depth precision. */
+#define MW_RENDERBUFFER         65UL /* FRAMEBUFFER: name, internal, width, height */
+/* FRAMEBUFFER (FRAMEBUFFER): 7 words. colour kind 0 = the window (all other
+ * words 0), 1 = texture image, 2 = colour renderbuffer; colour name = texture
+ * or renderbuffer name; level = 0 (reserved, peers reject nonzero); face = 0
+ * for GL_TEXTURE_2D (1..6 for cube faces +X,-X,+Y,-Y,+Z,-Z are reserved,
+ * peers reject nonzero); depth name = depth renderbuffer name or 0; width,
+ * height = the framebuffer size. The guest sends it only for a complete
+ * framebuffer, sends kind 0 when the window becomes the target again, and
+ * sends kind 0 before it deletes or redefines an image the current target
+ * uses, so a peer never sees a target whose images are missing or of another
+ * size. Until the next FRAMEBUFFER: MW_CLEAR, every MW_DRAW_* opcode,
+ * MW_DRAW_IMAGE and MW_DRAW_BLENDED draw into the target; MW_READ_PIXELS,
+ * MW_TEXTURE_COPY and MW_TEXTURE_CUBE_COPY read from it. Window (0,0) is
+ * texel (0,0) of the attached image, lower left, no flip. Without a depth
+ * attachment the depth test passes and nothing writes depth; the target has
+ * no stencil or accumulation, so the stencil test passes. MW_PRESENT,
+ * MW_PRESENT_SPAN, MW_BLIT and MW_CAPTURE always act on the window's buffers.
+ * Rendered texels become the texture's content, seen by sampling from the
+ * first draw after the next FRAMEBUFFER; the texture keeps its own internal
+ * format. */
+#define MW_FRAMEBUFFER          66UL /* FRAMEBUFFER: colour kind, colour name, level, face, depth name, width, height */
+/* GENERATE_MIPMAP (FRAMEBUFFER): target 0x0DE1 GL_TEXTURE_2D or 0x8513
+ * GL_TEXTURE_CUBE_MAP. The peer rebuilds levels 1..log2(max(w,h)) from
+ * level 0 (each cube face from its own level 0) with a 2x2 box filter, after
+ * any rendering into level 0 has landed. */
+#define MW_GENERATE_MIPMAP      67UL /* FRAMEBUFFER: name, target */
+/* DRAW_BLENDED (VERTEX_BLEND): three header words, mode, count and flags (as
+ * MW_DRAW_LOWERED's, which has a group word that this opcode does not), so the
+ * vertices start at payload byte 12. Then count vertices: the MW_DRAW_LOWERED
+ * vertex (19 words, 35 with
+ * MW_LOWERED_UNITS) followed by 4 f32 weights and 1 word of matrix indices
+ * (unit i's index in byte i, unit 0 in the most significant byte), then the
+ * edge mask if flagged. Positions and normals are in OBJECT space. The guest
+ * resolves GL_WEIGHT_SUM_UNITY_ARB and sends 0 for units beyond the active
+ * count. Eye position = sum over active units of w_i * M_i * v; eye normal =
+ * sum of w_i * (M_i^-1)^T * n (upper 3x3), then normalize/rescale as usual.
+ * M_i = palette matrix index_i with palette set, else MODELVIEW_i (i = 0 is
+ * MW_MODELVIEW, 1..3 are MW_BLEND_MODELVIEW). The rest of the pipeline runs
+ * in eye space as for any draw; object-linear texgen uses the object
+ * position. */
+#define MW_DRAW_BLENDED         68UL /* VERTEX_BLEND: mode, count, flags, blended vertices, optional edge mask */
 /* Capability-gated direct-card presentation. Its payload is an MW_BLIT
  * request followed by the board-relative destination offset and span bytes,
  * so old v9 implementations reject it and the library keeps BRIDGE_BLIT. */
@@ -237,6 +290,12 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_POLYGON_STIPPLE 64UL   /* 33 words: enabled 0/1, then 32 pattern rows (STIPPLE) */
 #define MW_ACCUM_CLEAR 65UL       /* 4 words: f32 RGBA clear value (ACCUM) */
 #define MW_SHARED_PALETTE 66UL    /* 1 word: GL_SHARED_TEXTURE_PALETTE_EXT enabled 0/1 (PALETTED) */
+/* --- 31.0 feature keys, each sent only after its MW_FEATURE_* bit. --- */
+/* They apply to MW_DRAW_BLENDED only. Defaults: units 1, palette 0, identity
+ * matrices. The guest sends a matrix only when it changes. */
+#define MW_VERTEX_BLEND     67UL /* VERTEX_BLEND: 2 words: active units 1..4, palette 0/1 */
+#define MW_BLEND_MODELVIEW  68UL /* VERTEX_BLEND: 17 words: index 1..3, 16 f32 column-major */
+#define MW_PALETTE_MATRIX   69UL /* VERTEX_BLEND: 17 words: index 0..MW_PALETTE_MATRICES-1, 16 f32 column-major */
 
 /* Synchronous requests */
 #define MW_READ_PIXELS              1UL
@@ -258,6 +317,11 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_FEATURE_TEXTURE_3D       (1UL << 6)
 #define MW_FEATURE_DRAW_IMAGE       (1UL << 7)
 #define MW_FEATURE_PALETTED         (1UL << 8)
+#define MW_FEATURE_BORDER_COLOR  (1UL << 9)
+#define MW_FEATURE_VERTEX_BLEND  (1UL << 10)
+#define MW_FEATURE_FRAMEBUFFER   (1UL << 11)
+#define MW_VERTEX_UNITS          4UL   /* GL_MAX_VERTEX_UNITS_ARB with VERTEX_BLEND */
+#define MW_PALETTE_MATRICES      32UL  /* GL_MAX_PALETTE_MATRICES_ARB with VERTEX_BLEND */
 /* LIMITS request is the id alone; the reply is four big-endian words: stencil
  * bits (0, 4 or 8; nonzero exactly when MW_FEATURE_STENCIL is set), user clip
  * planes (0 or 6; 6 exactly when MW_FEATURE_CLIP_PLANES is set), maximum 3D

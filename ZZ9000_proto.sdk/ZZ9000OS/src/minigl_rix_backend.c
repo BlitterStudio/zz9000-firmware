@@ -7649,6 +7649,7 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
     case ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE: return "polygon stipple";
     case ZZ9K_MGL_FALLBACK_TEXTURE_3D: return "3D texture";
     case ZZ9K_MGL_FALLBACK_DRAW_IMAGE: return "raster image";
+    case ZZ9K_MGL_FALLBACK_BORDER_COLOR: return "texture border colour";
     default: return "unknown";
     }
 }

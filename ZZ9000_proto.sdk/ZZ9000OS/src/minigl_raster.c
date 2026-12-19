@@ -134,18 +134,20 @@ typedef struct Texture {
     uint8_t face;
     uint8_t cube;
     uint8_t volume;
+    uint8_t border_nonzero;
     uint32_t base_level;
     uint32_t max_level;
     float min_lod;
     float max_lod;
     float max_aniso;
+    uint32_t border_color;
 } Texture;
 
 typedef struct Vertex {
-    float x;
-    float y;
-    float z;
-    float w;
+    union {
+        struct { float x, y, z, w; };
+        float clip[4];
+    };
     /* Pre-projection scratch.  project() writes inv_w/sx/sy/sz from the clip
      * coordinates; until then no stage reads them.  A wire-v9 draw with user
      * clip planes enabled (g_user_clip_mask != 0) parks the homogeneous eye
@@ -276,6 +278,9 @@ static struct {
  * texture coordinates. */
 static const float *g_wire_extra;
 static const float *g_wire_base;
+static const mw_blend_state *g_wire_blend;
+static const uint8_t *g_wire_weights;
+static uint32_t g_wire_blend_stride;
 static uint32_t g_flat_spec_front, g_flat_spec_back;
 
 /* Charges the clip stage once per primitive_triangle start.  Points and
@@ -622,7 +627,7 @@ static void rix_cpu_dirty_note(const void *buffer, size_t bytes)
 
 static void rix_cpu_dirty_note_current(void)
 {
-    if (!minigl_rix_backend_available(&g_rix))
+    if (g_buffers.cpu_only || !minigl_rix_backend_available(&g_rix))
         return;
     if (g_buffers.stencil_address == 0U || !target_is_rgb565_only(&g_buffers))
         rix_cpu_dirty_note(g_buffers.color, pixels() * 2U);
@@ -1022,6 +1027,15 @@ void minigl_raster_target_rotate(void)
     g_buffers.color = NULL;
 }
 
+int minigl_raster_suspend_direct_target(void)
+{
+    if (!rix_make_cpu_depth_visible())
+        return 0;
+    rix_cpu_dirty_note(g_buffers.depth, pixels() * 2U);
+    minigl_raster_target_rotate();
+    return 1;
+}
+
 void minigl_raster_target_retire(void)
 {
     minigl_raster_target_rotate();
@@ -1037,7 +1051,13 @@ int minigl_raster_buffer_to_rgba(uint32_t *rgba, size_t pixels)
 {
     if (!ready() || rgba == NULL)
         return 0;
-    if (!minigl_rix_backend_make_cpu_visible(&g_rix, rgba, pixels))
+    /* The caller tracks this inactive buffer's layout independently of the
+     * rasterizer's current surface. Convert it without changing that surface. */
+    int surface_rgb565 = minigl_rix_backend_surface_is_rgb565(&g_rix);
+    minigl_rix_backend_discard_target(&g_rix, 1);
+    int ok = minigl_rix_backend_make_cpu_visible(&g_rix, rgba, pixels);
+    minigl_rix_backend_discard_target(&g_rix, surface_rgb565);
+    if (!ok)
         return 0;
     rix_cpu_dirty_note(rgba, pixels * 2U);
     return 1;
@@ -1174,7 +1194,7 @@ int minigl_raster_take_dirty_region(MiniGLRasterDirtyRegion *region)
 
 static int ready(void)
 {
-    return g_buffers.color && g_buffers.depth && g_buffers.vertices &&
+    return g_buffers.color && (g_buffers.depth || g_buffers.cpu_only) && g_buffers.vertices &&
            g_buffers.texture_staging && g_buffers.texture_pool &&
            g_buffers.width && g_buffers.height;
 }
@@ -1183,9 +1203,12 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
 {
     uint32_t count;
 
-    if (!buffers || !buffers->color || !buffers->depth || !buffers->vertices ||
-        !buffers->texture_staging || !buffers->texture_pool ||
-        !minigl_target_size_valid(buffers->width, buffers->height)) {
+    if (!buffers || !buffers->color || (!buffers->depth && !buffers->cpu_only) ||
+        !buffers->vertices || !buffers->texture_staging || !buffers->texture_pool ||
+        (buffers->cpu_only ?
+         (!buffers->width || !buffers->height || buffers->width > MW_MAX_DIMENSION ||
+          buffers->height > MW_MAX_DIMENSION) :
+         !minigl_target_size_valid(buffers->width, buffers->height))) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
@@ -1207,7 +1230,8 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
          (count > buffers->color_bytes / 2U ||
           g_rix_cpu_fallback_target_handler == NULL) :
          count > buffers->color_bytes / sizeof(*buffers->color)) ||
-        count > buffers->depth_bytes / 3U || !buffers->vertices_bytes ||
+        (buffers->depth && count > buffers->depth_bytes / (buffers->cpu_only ? 2U : 3U)) ||
+        !buffers->vertices_bytes ||
         !buffers->texture_staging_bytes || !buffers->texture_pool_bytes) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
@@ -1427,6 +1451,8 @@ static Texture *texture_create_face(uint32_t id, uint32_t face)
                 g_textures[index].wrap_s = first->wrap_s;
                 g_textures[index].wrap_t = first->wrap_t;
                 g_textures[index].wrap_r = first->wrap_r;
+                g_textures[index].border_color = first->border_color;
+                g_textures[index].border_nonzero = first->border_nonzero;
                 g_textures[index].base_level = first->base_level;
                 g_textures[index].max_level = first->max_level;
                 g_textures[index].min_lod = first->min_lod;
@@ -1603,6 +1629,9 @@ static inline uint32_t mix_texel(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
 
 typedef struct TextureGradient { float dudx, dvdx, dudy, dvdy; } TextureGradient;
 
+static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t filter,
+                                 uint16_t wrap_s, uint16_t wrap_t, float s, float t);
+
 static uint32_t sample_level(const Texture *texture_info, unsigned level, uint16_t filter, float u, float v)
 {
     const TextureLevel *image = &texture_info->levels[level];
@@ -1612,6 +1641,9 @@ static uint32_t sample_level(const Texture *texture_info, unsigned level, uint16
     int x;
     int y;
     uint32_t x0, x1, y0, y1;
+    if (texture_info->wrap_s == MW_GL_CLAMP_TO_BORDER || texture_info->wrap_t == MW_GL_CLAMP_TO_BORDER)
+        return ext_level_sample(texture_info, level, filter, texture_info->wrap_s,
+                                 texture_info->wrap_t, u, v);
     if (texture_info->wrap_s == GL_REPEAT) u -= fast_floorf(u); else u = clamp01(u);
     if (texture_info->wrap_t == GL_REPEAT) v -= fast_floorf(v); else v = clamp01(v);
     if (filter != GL_LINEAR)
@@ -2635,7 +2667,7 @@ static inline void transform_xyzw(const float *v, float *clip_out)
 
 static inline void transform_vertex(const float *v, Vertex *out)
 {
-    transform_xyzw(v, &out->x);
+    transform_xyzw(v, out->clip);
 }
 
 /* rgba((uint8_t)(clamp01(c[0]) * 255.0f + 0.5f), ...) for four floats.  The
@@ -3242,6 +3274,23 @@ static int ext_sampler_requested(int rix_wrap, int rix_lod)
     return 0;
 }
 
+/* RasterIX's border tap is fixed at zero. Cube sampling already clamps
+ * within a face, so its wrap parameters do not produce border taps. */
+static int border_color_blocks_rix(void)
+{
+    unsigned u;
+
+    for (u = 0U; u < LEGACY_TMU; ++u) {
+        const Texture *t = g_bound_texture_info[u];
+        uint32_t enable = u ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0;
+
+        if ((g_state.enabled_flags & enable) && t != NULL && !t->cube && t->border_nonzero &&
+            (t->wrap_s == GL_CLAMP_TO_BORDER || t->wrap_t == GL_CLAMP_TO_BORDER))
+            return 1;
+    }
+    return 0;
+}
+
 /* The extended sampler state RasterIX cannot draw for this draw. */
 static int ext_sampler_blocks_rix(void)
 {
@@ -3456,7 +3505,7 @@ static inline int ext_texel_index(int i, int n, uint16_t wrap, int *border)
     return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
-/* One level at one filter.  The border colour is (0, 0, 0, 0). */
+/* One level at one filter, including its border taps. */
 static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t filter,
                                  uint16_t wrap_s, uint16_t wrap_t, float s, float t)
 {
@@ -3475,7 +3524,7 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
         iy = ext_floor_to_int(vt * (float)h);
         x0 = ext_texel_index(ix, w, wrap_s, &bx0);
         y0 = ext_texel_index(iy, h, wrap_t, &by0);
-        return (bx0 || by0) ? 0U : texels[x0 + y0 * w];
+        return (bx0 || by0) ? tex->border_color : texels[x0 + y0 * w];
     }
     sx = us * (float)w - 0.5f;
     sy = vt * (float)h - 0.5f;
@@ -3485,15 +3534,15 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     x1 = ext_texel_index(ix + 1, w, wrap_s, &bx1);
     y0 = ext_texel_index(iy, h, wrap_t, &by0);
     y1 = ext_texel_index(iy + 1, h, wrap_t, &by1);
-    t00 = (bx0 || by0) ? 0U : texels[x0 + y0 * w];
-    t10 = (bx1 || by0) ? 0U : texels[x1 + y0 * w];
-    t01 = (bx0 || by1) ? 0U : texels[x0 + y1 * w];
-    t11 = (bx1 || by1) ? 0U : texels[x1 + y1 * w];
+    t00 = (bx0 || by0) ? tex->border_color : texels[x0 + y0 * w];
+    t10 = (bx1 || by0) ? tex->border_color : texels[x1 + y0 * w];
+    t01 = (bx0 || by1) ? tex->border_color : texels[x0 + y1 * w];
+    t11 = (bx1 || by1) ? tex->border_color : texels[x1 + y1 * w];
     return mix_texel(t00, t10, t01, t11, sx - (float)ix, sy - (float)iy);
 }
 
 /* One level of a 3D texture at one filter: nearest, or the trilinear mix of
- * the eight texels around (s, t, r).  The border colour is (0, 0, 0, 0). */
+ * the eight texels around (s, t, r). */
 static uint32_t ext_level_sample_volume(const ExtUnit *eu, const Texture *tex, unsigned level,
                                         uint16_t filter, const float str[3])
 {
@@ -3520,7 +3569,7 @@ static uint32_t ext_level_sample_volume(const ExtUnit *eu, const Texture *tex, u
     for (k = 0U; k < (filter == GL_LINEAR ? 8U : 1U); ++k) {
         unsigned x = k & 1U, y = (k >> 1) & 1U, z = k >> 2;
 
-        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? 0U :
+        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? tex->border_color :
                     texels[((size_t)index[2][z] * size[1] + (size_t)index[1][y]) * size[0] +
                            (size_t)index[0][x]];
     }
@@ -6246,14 +6295,15 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (minigl_rix_backend_available(&g_rix) && rix_clear_replaces_targets(clear_mask) &&
+    if (!g_buffers.cpu_only && minigl_rix_backend_available(&g_rix) &&
+        rix_clear_replaces_targets(clear_mask) &&
         (g_state.color_mask & 7U) == 7U) {
         /* RasterIX rewrites both targets in full (RGB565 keeps no alpha):
          * drop CPU-format copies. */
         rix_cpu_dirty_release(g_buffers.color, 1);
         rix_cpu_dirty_release(g_buffers.depth, 1);
     }
-    if (minigl_rix_backend_available(&g_rix) &&
+    if (!g_buffers.cpu_only && minigl_rix_backend_available(&g_rix) &&
         (rix_clear_replaces_targets(clear_mask) || rix_prepare_target()) &&
         minigl_rix_backend_clear(&g_rix, g_buffers.width, g_buffers.height,
                                  (uintptr_t)g_buffers.color, (uintptr_t)g_buffers.depth,
@@ -6334,7 +6384,7 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         if (g_depth_bits == 16U) {
             for (y = y0; y <= y1; ++y) {
                 uint32_t *row = &g_buffers.color[(uint32_t)y * g_buffers.width];
-                uint8_t *drow = g_buffers.depth + (size_t)y * g_buffers.width * 2U;
+                uint8_t *drow = write_depth ? g_buffers.depth + (size_t)y * g_buffers.width * 2U : NULL;
                 for (x = x0; x <= x1; ++x) {
                     if (write_color)
                         row[x] = cmask == 0xfU ? color : mask_color(row[x], color);
@@ -6347,7 +6397,7 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         } else {
             for (y = y0; y <= y1; ++y) {
                 uint32_t *row = &g_buffers.color[(uint32_t)y * g_buffers.width];
-                uint8_t *drow = g_buffers.depth + (size_t)y * g_buffers.width * 3U;
+                uint8_t *drow = write_depth ? g_buffers.depth + (size_t)y * g_buffers.width * 3U : NULL;
                 for (x = x0; x <= x1; ++x) {
                     if (write_color)
                         row[x] = cmask == 0xfU ? color : mask_color(row[x], color);
@@ -6389,7 +6439,7 @@ void minigl_raster_set_state(const ZZ9KMiniGLPacketSetState *state)
     }
     g_polygon_offset_units = g_state.polygon_offset_units / (float)depth_max();
     g_polygon_depth_scale = ((float)g_state.depth_far - (float)g_state.depth_near) / 16777215.0f;
-    if (pixels() > g_buffers.depth_bytes / depth_bytes_per_pixel())
+    if (g_buffers.depth && pixels() > g_buffers.depth_bytes / depth_bytes_per_pixel())
         g_error |= RASTER_ERR_MEMORY;
     /* State is sent before selecting the CPU representation: RasterIX accepts
      * 24/32 requests as Z16, while a forced CPU context remains unchanged. */
@@ -6776,6 +6826,8 @@ void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler)
         texture_info->wrap_s = sampler->wrap_s;
         texture_info->wrap_t = sampler->wrap_t;
         texture_info->wrap_r = sampler->wrap_r;
+        texture_info->border_color = sampler->border_color;
+        texture_info->border_nonzero = sampler->border_nonzero;
         texture_info->base_level = sampler->base_level;
         texture_info->max_level = sampler->max_level;
         texture_info->min_lod = sampler->min_lod;
@@ -6967,6 +7019,8 @@ static uint32_t rix_fallback_reason(uint32_t reason)
 {
     if ((g_state.reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U)
         return ZZ9K_MGL_FALLBACK_FORCED_CPU;
+    if (border_color_blocks_rix())
+        return ZZ9K_MGL_FALLBACK_BORDER_COLOR;
     if (reason == ZZ9K_MGL_FALLBACK_NONE && g_rix_cpu_frame &&
         g_rix_cpu_reason != ZZ9K_MGL_FALLBACK_NONE)
         return g_rix_cpu_reason;
@@ -6977,6 +7031,8 @@ static uint32_t rix_fallback_reason(uint32_t reason)
 }
 static int rix_begin_draw(void)
 {
+    if (g_buffers.cpu_only || border_color_blocks_rix())
+        return 0;
     if (!minigl_rix_backend_begin_draw(&g_rix, g_buffers.width, g_buffers.height,
                                        (uintptr_t)g_buffers.color,
                                        (uintptr_t)g_buffers.depth))
@@ -7465,7 +7521,7 @@ static void conv_prepare(void)
 {
     g_need_eye = vert_needs_eye();
     g_need_normal = vert_needs_normal();
-    g_conv.plain = !g_user_clip_mask && !g_need_eye && !g_need_normal &&
+    g_conv.plain = !g_wire_blend && !g_user_clip_mask && !g_need_eye && !g_need_normal &&
                    !(g_mw_state != NULL &&
                      (g_mw_state->lighting_enabled ||
                       g_mw_state->texgen[0].s_enabled || g_mw_state->texgen[0].t_enabled ||
@@ -7552,6 +7608,47 @@ static const float *ext_gen_plane(const mw_texgen_state *gen, unsigned component
  * (S, T, R, Q) from the vertex or the current coordinate, texgen (including
  * R, Q, normal map and reflection map) and its texture matrix, and lighting
  * may split off the specular term. */
+/* Keep v in object space for object-linear texgen. Only the modelview
+ * position and normal feeding the rest of the pipeline are replaced. */
+static void v9_blend_transform(const float *v, float clip[4], float eye[4],
+                               float normal[3], int need_normal)
+{
+    const mw_blend_state *blend = g_wire_blend;
+    const uint8_t *weights = g_wire_weights +
+                            ((size_t)(v - g_wire_base) / MW_OBJECT_WORDS) * g_wire_blend_stride;
+    unsigned units = blend->units ? blend->units : 1U;
+
+    memset(eye, 0, 4U * sizeof(float));
+    memset(normal, 0, 3U * sizeof(float));
+    for (unsigned u = 0U; u < units; ++u) {
+        float w = mw_bef(weights + u * 4U);
+        const float *m = NULL, *nm = NULL;
+
+        if (w == 0.0f)
+            continue;
+        if (blend->use_palette || u != 0U) {
+            const mw_blend_matrix *unit = blend->use_palette ?
+                &blend->palette[weights[4U * MW_VERTEX_UNITS + u]] : &blend->modelview[u - 1U];
+
+            if (unit->defined) {
+                m = unit->eye;
+                nm = unit->normal;
+            }
+        } else {
+            m = g_matrix[0];
+            nm = g_mw_state->normal_matrix;
+        }
+        for (unsigned k = 0U; k < 4U; ++k)
+            eye[k] += w * (m ? v[0] * m[k] + v[1] * m[k + 4U] +
+                              v[2] * m[k + 8U] + v[3] * m[k + 12U] : v[k]);
+        if (need_normal)
+            for (unsigned k = 0U; k < 3U; ++k)
+                normal[k] += w * (nm ? v[16] * nm[k] + v[17] * nm[k + 3U] +
+                                       v[18] * nm[k + 6U] : v[16U + k]);
+    }
+    transform_mvp(g_matrix[1], eye[0], eye[1], eye[2], eye[3], clip);
+}
+
 static void v9_vert_convert_ext(const float *v, Vertex *out)
 {
     const mw_state *s = g_mw_state;
@@ -7563,25 +7660,27 @@ static void v9_vert_convert_ext(const float *v, Vertex *out)
     int need_direction = 0, need_sphere = 0;
     unsigned unit, component;
 
-    transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
-    out->x = clip[0];
-    out->y = clip[1];
-    out->z = clip[2];
-    out->w = clip[3];
-    eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
-    eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
-    eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
-    eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
-    out->fog_coord = eye[3] != 0.0f ? fabsf(eye[2] / eye[3]) : 0.0f;
-    if (g_user_clip_mask)
-        memcpy(out->eye, eye, sizeof(out->eye));
-    {
+    if (g_wire_blend) {
+        v9_blend_transform(v, clip, eye, normal_eye, 1);
+    } else {
         const float *nm = s->normal_matrix;
 
+        transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
+        eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
+        eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
+        eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
+        eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
         normal_eye[0] = nm[0] * v[16] + nm[3] * v[17] + nm[6] * v[18];
         normal_eye[1] = nm[1] * v[16] + nm[4] * v[17] + nm[7] * v[18];
         normal_eye[2] = nm[2] * v[16] + nm[5] * v[17] + nm[8] * v[18];
     }
+    out->x = clip[0];
+    out->y = clip[1];
+    out->z = clip[2];
+    out->w = clip[3];
+    out->fog_coord = eye[3] != 0.0f ? fabsf(eye[2] / eye[3]) : 0.0f;
+    if (g_user_clip_mask)
+        memcpy(out->eye, eye, sizeof(out->eye));
     if (s->lighting_enabled) {
         minigl_lighting_shade_wire_v9_separate(eye, normal_eye, &v[4], &out->front_color,
                                                &out->back_color, &front_spec, &back_spec);
@@ -7714,28 +7813,29 @@ static void v9_vert_convert(const float *v, Vertex *out)
         minigl_profile_geom_add_cycles(MGLP_GEOM_CONV, c_conv);
         return;
     }
-    transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
+    float eye[4] = {0};
+    float normal_eye[3] = {0};
+    if (g_wire_blend)
+        v9_blend_transform(v, clip, eye, normal_eye, g_need_normal);
+    else
+        transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
     out->x = clip[0];
     out->y = clip[1];
     out->z = clip[2];
     out->w = clip[3];
 
-    float eye[4] = {0};
-    if (g_need_eye || g_user_clip_mask) {
+    if (!g_wire_blend && (g_need_eye || g_user_clip_mask)) {
         const float *mv = g_matrix[0];
         eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
         eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
         eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
         eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
-        out->fog_coord = (g_need_eye && eye[3] != 0.0f) ? fabsf(eye[2] / eye[3]) : 0.0f;
-        if (g_user_clip_mask)
-            memcpy(out->eye, eye, sizeof(out->eye));
-    } else {
-        out->fog_coord = 0.0f;
     }
+    out->fog_coord = (g_need_eye && eye[3] != 0.0f) ? fabsf(eye[2] / eye[3]) : 0.0f;
+    if (g_user_clip_mask)
+        memcpy(out->eye, eye, sizeof(out->eye));
 
-    float normal_eye[3] = {0};
-    if (g_need_normal) {
+    if (!g_wire_blend && g_need_normal) {
         if (g_mw_state) {
             const float *nm = g_mw_state->normal_matrix;
             normal_eye[0] = nm[0] * v[16] + nm[3] * v[17] + nm[6] * v[18];
@@ -7953,7 +8053,7 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
     Vertex a, b;
     TriVertex slot[4];
 
-    if (g_user_clip_mask && (flags & V9_POLYGON_STYLE_MASK) && mode >= GL_TRIANGLES) {
+    if ((g_user_clip_mask || g_wire_blend) && (flags & V9_POLYGON_STYLE_MASK) && mode >= GL_TRIANGLES) {
         v9_clipped_lowered(mode, object_vertices, count, flags, edge_mask);
         return;
     }
@@ -8476,12 +8576,12 @@ static void draw_wire_v9(uint16_t mode, const float *object_vertices,
         minigl_rix_backend_log_context_backend(&g_rix);
     }
 
-    if (g_mw_state && g_mw_state->user_clip_mask && (flags & V9_POLYGON_STYLE_MASK) &&
+    if ((g_wire_blend || (g_mw_state && g_mw_state->user_clip_mask)) && (flags & V9_POLYGON_STYLE_MASK) &&
         mode >= GL_TRIANGLES) {
         /* Select front/back mode after clipping. A mixed-mode draw may
          * contain outlines, which RasterIX cannot render as polygons. */
         style = 1U;
-    } else if (flags != 0 && count >= 3 && mode >= GL_TRIANGLES) {
+    } else if ((flags & V9_POLYGON_STYLE_MASK) && count >= 3 && mode >= GL_TRIANGLES) {
         float area = mw_clipped_area(g_mvp, (float)g_state.viewport_w, (float)g_state.viewport_h,
                                      object_vertices, object_vertices + MW_OBJECT_WORDS,
                                      object_vertices + 2 * MW_OBJECT_WORDS);
@@ -8491,9 +8591,12 @@ static void draw_wire_v9(uint16_t mode, const float *object_vertices,
     }
 
     /* The indexed entry only accepts XYZ, whose object w is always 1. */
-    int fog_w = !packed && wire_fog_w_not_one(object_vertices, count);
+    int fog_w = !packed && (g_wire_blend ?
+        (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U :
+        wire_fog_w_not_one(object_vertices, count));
 
-    if (!g_rix_cpu_frame && style == 0U && !fog_w && minigl_rix_backend_available(&g_rix) &&
+    if (!g_buffers.cpu_only && !border_color_blocks_rix() &&
+        !g_rix_cpu_frame && style == 0U && !fog_w && minigl_rix_backend_available(&g_rix) &&
         (!ext_sampler_blocks_rix() || cube_rix_routable()) &&
         ((g_state.gl13_flags == 0U && g_state.feature_flags == 0U) ||
          minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
@@ -8545,6 +8648,18 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     draw_wire_v9(mode, object_vertices, count, flags, edge_mask, NULL);
 }
 
+void minigl_raster_draw_wire_blended(uint16_t mode, const float *object_vertices,
+                                     uint32_t count, uint32_t flags, const uint32_t *edge_mask,
+                                     const mw_blend_state *blend,
+                                     const uint8_t *weights, uint32_t stride)
+{
+    g_wire_blend = blend;
+    g_wire_weights = weights;
+    g_wire_blend_stride = stride;
+    draw_wire_v9(mode, object_vertices, count, flags, edge_mask, NULL);
+    g_wire_blend = NULL;
+}
+
 void minigl_raster_draw_wire_v9_indexed(const mw_packed_indexed *draw)
 {
     draw_wire_v9(GL_TRIANGLES, NULL, draw->count, 0, NULL, draw);
@@ -8558,7 +8673,10 @@ void minigl_raster_draw_wire_v9_indexed(const mw_packed_indexed *draw)
  * clipping stays the general path. */
 #define FAST_MAX 2048U
 typedef struct FastVert {
-    float x, y, z, w;
+    union {
+        struct { float x, y, z, w; };
+        float clip[4];
+    };
     MiniGLRixVertex rix;
     unsigned outcode;
     int screen; /* -1: unprojectable; otherwise four screen edge bits. */
@@ -8573,14 +8691,15 @@ static int packed_fast_needs_ext(void)
 
     if (minigl_rix_backend_lod_capable(&g_rix))
         flags &= ~ZZ9K_MGL_GL13_LOD_BIAS;
-    return g_mw_state != NULL && (flags != 0U || ext_sampler_blocks_rix());
+    return border_color_blocks_rix() ||
+           (g_mw_state != NULL && (flags != 0U || ext_sampler_blocks_rix()));
 }
 
 static int packed_fast_eligible(void)
 {
     uint16_t polygon_mode = g_state.polygon_mode ? g_state.polygon_mode : GL_FILL;
 
-    if (!ready() || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) ||
+    if (!ready() || g_buffers.cpu_only || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) ||
         g_state.feature_flags != 0U || packed_fast_needs_ext())
         return 0;
     if (polygon_mode == GL_POINT || polygon_mode == GL_LINE)
@@ -8781,7 +8900,7 @@ static const uint8_t *fast_load(const uint8_t *q, FastVert *fv,
     pos[3] = position == 4U ? bef(q) : 1.0f;
     if (position == 4U)
         q += 4;
-    transform_xyzw(pos, &fv->x);
+    transform_xyzw(pos, fv->clip);
     fv->outcode = fast_outcode(fv->x, fv->y, fv->z, fv->w);
     fast_project(fv, fv->x, fv->y, fv->z, fv->w);
     if (color_mode == 1U) {
@@ -8939,7 +9058,7 @@ fast_load_xyz_st_neon(const uint8_t *wire, unsigned count, unsigned color_mode,
         /* The fourth object coordinate is exactly +1, so the last
          * unfused multiply-accumulate reduces to this same add. */
         clip = vaddq_f32(clip, m3);
-        vst1q_f32(&f->x, clip);
+        vst1q_f32(f->clip, clip);
         f->outcode = neon_outcode(clip);
         if (!f->outcode) {
             float w = vgetq_lane_f32(clip, 3);

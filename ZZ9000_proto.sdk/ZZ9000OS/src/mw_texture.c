@@ -632,6 +632,8 @@ mw_texture *mw_texmgr_get_or_create_target(mw_texture_manager *tm, uint32_t id,
         t->wrap_s = master->wrap_s;
         t->wrap_t = master->wrap_t;
         t->wrap_r = master->wrap_r;
+        t->border_color = master->border_color;
+        t->border_nonzero = master->border_nonzero;
         t->base_level = master->base_level;
         t->max_level_param = master->max_level_param;
         t->min_lod = master->min_lod;
@@ -700,6 +702,45 @@ uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
     default:
         return texel;
     }
+}
+
+uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t texel)
+{
+    uint32_t bits;
+    unsigned shift;
+
+    if (t->internal_rgb[level])
+        texel |= 0xffU;
+    texel = mw_texmgr_apply_class(texel, t->klass[level]);
+    /* One nibble per component, in RGBA order. Storage is RGBA8 even for
+     * sized internal formats; round through the requested channel widths. */
+    switch (t->internal_format[level]) {
+    case 0x2a10: bits = 0x3328; break; /* R3_G3_B2 */
+    case 0x804f: bits = 0x4448; break; /* RGB4 */
+    case 0x8050: bits = 0x5558; break; /* RGB5 */
+    case 0x8055: bits = 0x2222; break; /* RGBA2 */
+    case 0x8056: bits = 0x4444; break; /* RGBA4 */
+    case 0x8057: bits = 0x5551; break; /* RGB5_A1 */
+    case 0x8059: bits = 0xaaa2; break; /* RGB10_A2 */
+    case 0x803b: bits = 0x8884; break; /* ALPHA4 */
+    case 0x803f: bits = 0x4448; break; /* LUMINANCE4 */
+    case 0x8043: bits = 0x4444; break; /* LUMINANCE4_ALPHA4 */
+    case 0x8044: bits = 0x6662; break; /* LUMINANCE6_ALPHA2 */
+    case 0x8046: bits = 0xaaa4; break; /* LUMINANCE12_ALPHA4 */
+    case 0x804a: bits = 0x4444; break; /* INTENSITY4 */
+    default: return texel;
+    }
+    for (shift = 0U; shift < 32U; shift += 8U, bits >>= 4) {
+        uint32_t n = bits & 15U;
+        if (n < 8U) {
+            uint32_t max = (1U << n) - 1U;
+            uint32_t c = (texel >> shift) & 0xffU;
+            c = (c * max + 127U) / 255U;
+            c = (c * 255U + max / 2U) / max;
+            texel = (texel & ~(0xffU << shift)) | (c << shift);
+        }
+    }
+    return texel;
 }
 
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format)
@@ -910,16 +951,13 @@ int mw_texmgr_generates(const mw_texture *t, uint32_t level)
  * level from the base level, and frees the levels above that.  Levels below
  * the base stay as defined.  An undefined base level leaves nothing to
  * generate, except that level 0 keeps reporting it. */
-int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
+static int mw_texmgr_build_mips(mw_texture_manager *tm, mw_texture *t,
+                                uint32_t base, uint32_t limit)
 {
-    uint32_t base, limit, lvl;
+    uint32_t lvl;
 
-    if (!t)
-        return 0;
-    base = mw_texmgr_base_level(t);
     if (!t->pixels[base] || !t->widths[base] || !t->heights[base])
         return base != 0U;
-    limit = mw_texmgr_chain_limit(t, base);
     t->stale = 1U;
     for (lvl = base + 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
         uint32_t pw = t->widths[lvl - 1U];
@@ -953,6 +991,19 @@ int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
     }
     t->stale = 0U;
     return 1;
+}
+
+int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t)
+{
+    if (!t)
+        return 0;
+    uint32_t base = mw_texmgr_base_level(t);
+    return mw_texmgr_build_mips(tm, t, base, mw_texmgr_chain_limit(t, base));
+}
+
+int mw_texmgr_generate_mips_from_zero(mw_texture_manager *tm, mw_texture *t)
+{
+    return mw_texmgr_build_mips(tm, t, 0U, MW_MAX_MIP_LEVELS - 1U);
 }
 
 /* Regenerates the chain of a texture with GL_GENERATE_MIPMAP after its base or

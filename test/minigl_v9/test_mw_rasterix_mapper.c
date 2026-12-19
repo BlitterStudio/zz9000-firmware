@@ -3331,6 +3331,33 @@ static const struct wrap_kind s_wrap_kinds_la88[] = {
     { "ALPHA opaque w LA", 0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
 };
 
+static void test_rasterix_border_color(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    uint8_t payload[20] = {0};
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "zero border");
+    mw_put_be32(payload, 1);
+    mw_put_bef(payload + 4, 1.0f);
+    assert(submit_single_command(c, MW_TEXTURE_BORDER_COLOR, payload, sizeof(payload)) == MW_STATUS_OK);
+    for (s_wrap_packed = 0; s_wrap_packed < 2; ++s_wrap_packed) {
+        r = wrap_run(c);
+        assert(r.hardware == 0U && r.software == 1U && r.words == 0U);
+        assert(r.reason == ZZ9K_MGL_FALLBACK_BORDER_COLOR);
+    }
+    s_wrap_packed = 0;
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "nonzero border with edge clamp");
+    wrap_close(c);
+    printf("PASS: test_rasterix_border_color\n");
+}
+
 static void test_rasterix_border_class_and_format(void)
 {
     border_class_run(RIX_DRV_TEXTURE_CAP_WRAP, s_wrap_kinds,
@@ -7968,6 +7995,7 @@ int main(void)
     test_rasterix_wrap_texture_word();
     test_rasterix_wrap_mixed_axes();
     test_rasterix_border_class_and_format();
+    test_rasterix_border_color();
     test_rasterix_intensity_from_luminance_source();
     test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
     test_rasterix_wrap_resampled_base_stays_on_cpu();

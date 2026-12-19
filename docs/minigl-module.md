@@ -1008,6 +1008,44 @@ per-texture palette expands the texture's colour-index images; changing it,
 the shared palette, or the shared palette enable expands the affected
 textures again.
 
+### MiniGL 31 texture borders, vertex blending and framebuffers
+
+The module reports support for texture border colour, vertex blending and
+matrix palettes, and framebuffer objects through `MW_FEATURES`. These
+features use the same wire version as earlier libraries. A library that does
+not use them can still draw to the window.
+
+Each texture has a border colour, initially transparent black. The CPU
+samplers use it for `GL_CLAMP_TO_BORDER` taps, including the border taps of
+linear filters. RasterIX has a fixed border colour. When a draw uses a 2D
+texture with a nonzero border colour and a border wrap, it goes to the CPU
+with reason `texture border colour` (19). `GL_CLAMP` continues to sample
+the edge texel on the card.
+
+Blended draws carry four weights and four palette indices per vertex. The
+card transforms up to four weighted positions and normals into eye space,
+using modelview matrices 0 through 3 or a palette of 32 matrices. It keeps
+the object position for object-linear texture generation. Lighting, fog,
+clipping and the other texture coordinate modes run after the blend.
+
+A framebuffer has one colour attachment: level zero of a 2D texture or an
+RGBA8 renderbuffer. An optional depth renderbuffer has 16 or 24 bits. The
+target has no stencil or accumulation storage. Without a depth attachment
+all fragments pass the depth test and no depth is written. Cube faces, 3D
+texture slices and higher mip levels cannot be attached.
+
+Framebuffer operations render on the card's CPU. RasterIX writes RGB565
+colour, which cannot preserve an RGBA8 attachment's alpha or colour
+precision. Switching targets drains pending rendering. While a framebuffer
+is bound, clears and draws, including raster images, write into its
+attachments; pixel reads and texture copies read from it. Window swaps,
+blits and captures still use the window buffers. A texture attachment keeps
+its format and its lower-left origin. Its rendered content is visible to
+sampling after the next framebuffer bind or unbind. Explicit mipmap
+generation uses the current level zero, including any framebuffer rendering,
+and builds the smaller levels with a 2x2 box filter. For cube maps it builds
+each face's chain from that face's level zero.
+
 ### CPU draws in a RasterIX frame
 
 RasterIX draws into an RGB565 colour target and a Z16 depth target, and the
