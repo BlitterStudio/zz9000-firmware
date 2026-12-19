@@ -986,8 +986,17 @@ status read, so there is no pending state to poll.
 The extension table's `scanout_blank_in` tells the client when the card's
 output next starts a vertical blank. For `AAR_DISPLAY_VSYNC`, the client
 uses this timing and the duration of recent copies to start the visible
-copy behind the beam. A change of size or a switch between direct and
-staged copies resets the timing samples.
+copy behind the beam. For direct copies, `aar-run` estimates how long the
+card spends preparing the destination from the bitmap pitch, row width
+and height. It allows for that delay before the first row and uses the
+total copy time for the last row. After sleeping, it checks the beam
+again before locking the window.
+
+A change of size or a switch between direct and staged copies resets the
+timing samples. Until it has a sample, `aar-run` estimates the duration of
+a direct copy from the number of pixel bytes. The first staged copy waits
+for the blank.
+
 `WaitTOF` follows the Amiga's own display, which has no fixed phase to the
 card's HDMI output. The adapter qualifies the screen the same way as
 `surface_can_copy` and makes one aligned 32-bit read of `0x130`, without a
