@@ -493,7 +493,8 @@ pages and no DDR. The cache-line and address-width figures are in
 `rtl/rasterix/PATCHES.md`.
 
 Sampled textures must fit without resizing and use the same nearest or
-linear filter for minification and magnification. Mip selection on textures
+linear filter for minification and magnification, or have their draw split
+by filter as described under "Split filters" below. Mip selection on textures
 larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
 Draws fall back when the sampled format cannot preserve a required component
 or when repeated operands or scaling would amplify source quantization
@@ -850,9 +851,9 @@ bit (bit 3) of the TEXTURE register. `GL_LINEAR_MIPMAP_LINEAR` with
 `GL_LINEAR` magnification and `GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST`
 magnification are card draws then. The TMU has one filter bit for every level
 and for magnification, so a combination whose magnification filter differs
-from its level filter stays on the CPU, and that includes the GL default of
-`GL_NEAREST_MIPMAP_LINEAR` with `GL_LINEAR`. Without the bit every
-`*_MIPMAP_LINEAR` filter stays on the CPU.
+from its level filter, including the GL default of `GL_NEAREST_MIPMAP_LINEAR`
+with `GL_LINEAR`, is drawn split by filter (see "Split filters"). Without the
+bit every `*_MIPMAP_LINEAR` filter stays on the CPU.
 
 A trilinear texture always writes register 19 with the enable bit and bit 30
 set, for the levels from its base level to the last level of its chain, so
@@ -935,6 +936,54 @@ rarely does this: a base level above 0 normally comes with a chain defined
 from level 0, and the conformance run builds the case on purpose.
 `residency exhausted` means the CPU store holds level 0 and the card does
 not, because the pool had no room for it. The numbers are 13 and 8.
+
+### Split filters
+
+A texture whose magnification filter differs from the filter its
+minification takes from a level (`GL_NEAREST` with `GL_LINEAR`, or
+`GL_LINEAR_MIPMAP_NEAREST` with `GL_NEAREST`, for example) is drawn on
+RasterIX in rectangles. In each rectangle the CPU renderer takes one of the
+two filters at every pixel. Where it magnifies, the rectangle samples the base
+level with the magnification filter and without register 19. Where it
+minifies, the rectangle samples the texture with the minification filter
+under the rules of any other draw, so the mip levels, the trilinear
+capability and the LOD register work as described above.
+
+The CPU renderer chooses per pixel from the squared texel step rho² at level
+0. Its classic sampler takes the analytic gradient and magnifies when rho² is
+at most 1, or 2 for a `GL_LINEAR` magnification over a `GL_NEAREST_MIPMAP_*`
+minification (GL's crossover at a LOD of 0.5). It takes this footprint only
+for a texture whose whole chain is there in level 0's format. Its extended
+sampler takes the differences to the pixel on the right and the pixel below
+and magnifies when 0.5 log2 rho² plus the LOD bias is at most that
+crossover. A draw uses the extended sampler when it has any GL 1.3 state,
+including a LOD bias, or a mirrored or border wrap. The backend bounds rho²
+over each rectangle from the planes of S, T and Q, the same way, and keeps a
+rectangle whole when the bound clears the limit by 1/4096. Otherwise it cuts
+the rectangle where the side changes along its middle line, or, when both
+ends of that line take one side, an eighth of the way in from the end nearer
+the limit, where the bound is too loose to clear it. A single pixel,
+and a rectangle whose bounds lie within 2^-20 of each other (an affine
+triangle has the same rho² everywhere), takes the side of its rho², counting
+up to 2^-20 above the limit as magnified. The CPU's float rounding decides
+there, a texture drawn at exactly one texel a pixel is magnified on the CPU,
+and a step that varies changes far more than that from one pixel to the next,
+so such pixels are rare. The rectangles of one side are drawn before those
+of the other, so a triangle adds at most two ops.
+
+Where the pixel to the right or below has Q 0, the extended sampler takes no
+gradient, so the LOD is the bias alone; the backend gives such a pixel the
+same side. Once part of a split draw has been submitted it is not handed to
+the CPU, which would draw that part a second time. A pixel where Q is 0, or whose
+texture coordinates are not numbers, is then left out, and a triangle whose
+planes are not numbers is drawn with the filter its op has. Before that,
+these cases keep the whole draw on the CPU.
+
+Split draws need the chain complete for both samplers and no LOD controls
+(base or max level, min or max LOD), and are limited to unit 0, one pass and
+2D textures. Points and lines with split filters, a second texture or pass, a
+cube map, and a texture above 256 texels stay on the CPU with the reason
+`texture filter` or the reason of the other state.
 
 ### Wire features drawn on the CPU
 

@@ -6478,6 +6478,7 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
     lod->min_lod = t->min_lod;
     lod->max_lod = t->max_lod;
     lod->controlled = (uint8_t)texture_lod_controlled(t);
+    lod->chain = t->complete;
     if (t->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || t->base_level > t->max_level)
         return 0;
     ext_mip_range(t, &first, &last, &complete);

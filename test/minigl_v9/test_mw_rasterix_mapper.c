@@ -4065,11 +4065,15 @@ static void test_rasterix_trilinear_routing(void)
           1000U, -1000.0f, 2.5f, 0.0f, 0, 0, 0U, 0U, filter },
         { "small fractional lods", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U,
           1000U, 0.25f, 0.75f, 0.0f, 0, 0, 0U, 0U, filter },
-        /* The TMU's filter bit is shared by both levels and magnification. */
+        /* The TMU's filter bit is shared by both levels and magnification.
+         * This triangle is minified throughout, so it is drawn with the
+         * minification filter alone (MiniGLRixFilterSplit). */
         { "linear mip with nearest magnification", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR,
-          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD,
+          0xc0008040U, 0U },
         { "nearest mip with linear magnification", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR,
-          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_NN_TEXTURE_WORD,
+          0xc0008040U, 0U },
         { "level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U, 0U, 1000U,
           -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
         { "max level 2, level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U,

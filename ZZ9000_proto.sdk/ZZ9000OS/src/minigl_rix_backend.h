@@ -171,6 +171,9 @@ typedef struct MiniGLRixVertex {
 typedef struct MiniGLRixTextureLod {
     float min_lod, max_lod;
     uint8_t base_level, last_level, complete, controlled;
+    /* Every level from 0 to 1x1 is there in level 0's storage format: the
+     * classic CPU sampler takes the footprint only then (Texture.complete). */
+    uint8_t chain;
 } MiniGLRixTextureLod;
 
 typedef struct MiniGLRixTexture {
@@ -275,7 +278,35 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
     uint8_t tiled;            /* unit 0 samples the tiles of a texture above 256 */
+    /* 0, or 1 + the side of MiniGLRixFilterSplit the op samples. */
+    uint8_t filter_split;
 } MiniGLRixRecordedOp;
+
+/* A draw whose unit 0 texture magnifies with another filter than the one it
+ * minifies with (backend_filter_split_plan).  RasterIX applies one filter to
+ * every sample, so the draw is cut into rectangles where the CPU renderer
+ * magnifies throughout (side 0) or minifies throughout (side 1), and each
+ * side samples the texture with its own filters, LOD register and levels. */
+typedef struct MiniGLRixFilterSplit {
+    uint16_t min_filter[2], mag_filter[2];
+    uint16_t levels_needed[2];
+    RixTextureLodState lod[2];
+    /* Level 0's size, and the largest squared texel step (rho^2) the CPU
+     * renderer magnifies at: the classic sampler with its analytic gradient
+     * (legacy, used when `legacy` is set) and the extended one with its
+     * differences to the next pixel (ext). */
+    float width, height, legacy_limit, ext_limit;
+    uint8_t legacy;
+} MiniGLRixFilterSplit;
+
+/* A rectangle of a split-filter triangle, x1 and y1 exclusive, and the whole
+ * repeats its coordinates are centred by. */
+typedef struct MiniGLRixFilterRect {
+    uint16_t x0, y0, x1, y1;
+    float shift_s, shift_t;
+} MiniGLRixFilterRect;
+
+#define MINIGL_RIX_FILTER_DEFERRED 128U
 
 /* What a draw of a tiled texture samples, taken from the texture when the
  * draw begins (backend_record_draw).  Levels are the application's. */
@@ -395,6 +426,10 @@ typedef struct MiniGLRixBackend {
     uint8_t wait_watchdog_reason;
     uint16_t draw_first_op;      /* first op of the draw being collected */
     MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
+    MiniGLRixFilterSplit filter_split; /* the split filters of the draw being collected */
+    /* Rectangles of the side a split-filter triangle draws second. */
+    MiniGLRixFilterRect filter_deferred[MINIGL_RIX_FILTER_DEFERRED];
+    uint16_t filter_deferred_count;
     /* Rectangles the tiled draw being collected has recorded; only bounded
      * while nothing of it has reached the hardware. */
     uint32_t tile_regions;
