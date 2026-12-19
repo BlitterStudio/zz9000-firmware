@@ -254,7 +254,7 @@ run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
 `cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation`,
-`color_mask`, `wide_repeat` and `wide_texture` directories (only the named ones
+`color_mask`, `wide_repeat`, `wide_texture` and `filter_split` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -390,6 +390,24 @@ channel was within one RGB565 step of the CPU frame, with no coverage mismatch
 and B5, which carries the level, exact everywhere: 53,280 pixels (17.3%) one
 step off in R5 and 73,232 (23.8%) in G6, from the linear filtering of the
 quads.
+
+`filter_split` is GLBench's `tex.filter.nearest` floor: a 64 x 64 texture
+with its whole chain, every texel of level 0 its own colour on a checkerboard
+of blue, `GL_NEAREST` minification and `GL_LINEAR` magnification, repeating,
+on a quad that fills the target with w 1 at the bottom and 8 at the top. The
+CPU renderer magnifies over most of it and minifies near the top, so RasterIX
+draws it in rectangles of either filter. The capture asserts one RasterIX draw
+and no CPU draw. The 2026-12-19 replay (`LATENCY=2`) was compared with the
+same floor drawn with `GL_LINEAR` alone and with `GL_NEAREST` alone, both
+replayed that day. In the CPU frame, 303,398 pixels are those of the
+`GL_LINEAR` floor and the other 3,802, the minified rows, those of the
+`GL_NEAREST` floor. The differences between the RasterIX and CPU frames are
+those of the single-filter floors: 3,700 pixels two RGB565 steps off from
+bilinear weights on the blue checkerboard (3,692 on the `GL_LINEAR` floor),
+and 63 pixels in the minified rows where RasterIX took the neighbouring texel
+at a texel edge (63 in those rows on the `GL_NEAREST` floor, 54 of them the
+same pixels). The script's coverage count does not apply, since the floor
+covers the target.
 
 `secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
 flat quad drawn a second time where it already is, untextured. Every

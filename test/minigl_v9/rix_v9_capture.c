@@ -3095,6 +3095,73 @@ static void submit_wide_texture(mw_ctx *c)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE filter_split: GLBench's tex.filter.nearest floor.  A 64 x 64 texture
+ * with its whole chain, each texel of level 0 its own colour, GL_NEAREST for
+ * minification and GL_LINEAR for magnification, repeating, on a quad that
+ * fills the target with w 1 at the bottom and 8 at the top and the texture
+ * once across it.  The CPU renderer magnifies over most of it and minifies
+ * in the rows near the top, so RasterIX draws it in rectangles of either
+ * filter (MiniGLRixFilterSplit).  The capture asserts one RasterIX draw and no
+ * CPU draw.
+ */
+static void submit_filter_split(mw_ctx *c)
+{
+    enum { SIZE = 64 };
+    static uint8_t texels[SIZE * SIZE * 4];
+    static uint8_t upload[SIZE * SIZE * 4 + 4096];
+    static uint8_t draw[4096];
+    uint8_t *q;
+    unsigned x, y, level;
+
+    for (level = 0U; ((unsigned)SIZE >> level) != 0U; ++level) {
+        unsigned size = (unsigned)SIZE >> level;
+
+        for (y = 0U; y < size; ++y)
+            for (x = 0U; x < size; ++x) {
+                uint8_t *p = texels + (y * size + x) * 4U;
+
+                p[0] = (uint8_t)(x * 4U);
+                p[1] = (uint8_t)(y * 4U);
+                p[2] = (uint8_t)(((x ^ y) & 1U) != 0U ? 255U - 30U * level : 40U * level);
+                p[3] = 255U;
+            }
+        q = packet_init(upload, level == 0U ? 5U : 1U);
+        put_texture_level(&q, 2U, level, size, size, texels);
+        if (level == 0U) {
+            put_texture_filter(&q, 2U, 0x2801U, 0x2600U);
+            put_texture_filter(&q, 2U, 0x2800U, 0x2601U);
+            put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+            put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+        }
+        packet_finish(upload, q);
+        assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    }
+
+    q = packet_init(draw, 3U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 2U, 1U, 0x1e01U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, -1.0f, -1.0f, 1.0f, 0.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, -1.0f, 1.0f, 1.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, 1.0f, 8.0f, 1.0f, 1.0f);
+    put_vertex_w(&q, -1.0f, -1.0f, 1.0f, 0.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, 1.0f, 8.0f, 1.0f, 1.0f);
+    put_vertex_w(&q, -1.0f, 1.0f, 8.0f, 0.0f, 1.0f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -3121,6 +3188,7 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "color_mask") == 0) submit_color_mask(c);
     else if (strcmp(name, "wide_repeat") == 0) submit_wide_repeat(c);
     else if (strcmp(name, "wide_texture") == 0) submit_wide_texture(c);
+    else if (strcmp(name, "filter_split") == 0) submit_filter_split(c);
     else assert(!"unknown scene");
 }
 
@@ -3289,6 +3357,11 @@ static void capture_scene(const char *directory, const char *name)
     if (strcmp(name, "wide_texture") == 0) {
         /* The band and the floor are RasterIX draws, not CPU draws. */
         assert(minigl_raster_draws_hardware() == 2U);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "filter_split") == 0) {
+        /* The floor is one RasterIX draw, not a CPU draw. */
+        assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 0U);
     }
     if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
@@ -3471,7 +3544,7 @@ int main(int argc, char **argv)
         "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
         "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
-        "blend_equation", "color_mask", "wide_repeat", "wide_texture"
+        "blend_equation", "color_mask", "wide_repeat", "wide_texture", "filter_split"
     };
     size_t index;
 

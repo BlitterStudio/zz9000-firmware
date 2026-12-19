@@ -1844,7 +1844,7 @@ static void tile_upload(MiniGLRixBackend *backend, const struct tile_case *test)
     unsigned largest = test->width_log2 > test->height_log2 ? test->width_log2 :
                                                              test->height_log2;
     MiniGLRixTextureLod lod = { -1000.0f, 1000.0f, (uint8_t)test->base_level, (uint8_t)largest,
-                                1U, (uint8_t)(test->base_level != 0U) };
+                                1U, (uint8_t)(test->base_level != 0U), 1U };
     size_t used = 0U;
     unsigned level, x, y;
 
@@ -2486,6 +2486,277 @@ static void test_tiles_follow_texture_changes(void)
     minigl_rix_backend_bind_texture(&backend, 1U, 1U);
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    assert(!minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                          0x03100000U));
+}
+
+/* The side of split filters (MiniGLRixFilterSplit) the CPU renderer takes at
+ * descriptor sample (x, y) of the triangle `v`, from planes through its
+ * vertices where the CPU has them: 0 magnified, 1 minified, -1 within 1/256
+ * of the limit.  Without a bias (and so without GL 1.3 state) the classic
+ * sampler draws, with the analytic gradient against rho^2 1 (2 for a LINEAR
+ * magnification over a NEAREST_MIPMAP minification); with one the extended
+ * sampler, with the step to the next pixel against 2^(2 (crossover - bias)). */
+static int split_expected(const RixVertex *v, const struct tile_case *test, int x, int y)
+{
+    double px[3], py[3], a[3][3], p[3][3], at[3], dx[2], dy[2], fx[2], fy[2];
+    double crossover = test->mag_filter == GL_LINEAR &&
+                       (test->min_filter == GL_NEAREST_MIPMAP_NEAREST ||
+                        test->min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 0.5 : 0.0;
+    double size[2] = { (double)(1U << test->width_log2), (double)(1U << test->height_log2) };
+    double rho, limit, ratio;
+    unsigned i, k;
+
+    for (i = 0U; i < 3U; ++i) {
+        px[i] = v[i].x;
+        py[i] = v[i].y;
+        a[0][i] = (double)v[i].s * v[i].w;
+        a[1][i] = (double)v[i].t * v[i].w;
+        a[2][i] = (double)v[i].q * v[i].w;
+    }
+    for (k = 0U; k < 3U; ++k) {
+        tile_plane(px, py, a[k], p[k]);
+        at[k] = p[k][0] * x + p[k][1] * y + p[k][2];
+    }
+    if (!(at[2] > 0.0) || !(at[2] + p[2][0] > 0.0) || !(at[2] + p[2][1] > 0.0))
+        return -1;
+    for (k = 0U; k < 2U; ++k) {
+        dx[k] = (p[k][0] * at[2] - at[k] * p[2][0]) / (at[2] * at[2]) * size[k];
+        dy[k] = (p[k][1] * at[2] - at[k] * p[2][1]) / (at[2] * at[2]) * size[k];
+        fx[k] = ((at[k] + p[k][0]) / (at[2] + p[2][0]) - at[k] / at[2]) * size[k];
+        fy[k] = ((at[k] + p[k][1]) / (at[2] + p[2][1]) - at[k] / at[2]) * size[k];
+    }
+    if (test->bias == 0.0f) {
+        rho = fmax(dx[0] * dx[0] + dx[1] * dx[1], dy[0] * dy[0] + dy[1] * dy[1]);
+        limit = crossover == 0.0 ? 1.0 : 2.0;
+    } else {
+        rho = fmax(fx[0] * fx[0] + fx[1] * fx[1], fy[0] * fy[0] + fy[1] * fy[1]);
+        limit = pow(2.0, 2.0 * (crossover - (double)test->bias));
+    }
+    ratio = rho / limit;
+    if (fabs(ratio - 1.0) < 1.0 / 256.0)
+        return -1;
+    return ratio > 1.0;
+}
+
+/* tile_state, with the GL 1.3 flag a LOD bias sets. */
+static void split_state(MiniGLRixBackend *backend, const struct tile_case *test)
+{
+    ZZ9KMiniGLPacketSetState state = state16();
+
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[0] = GL_REPLACE;
+    state.lod_bias[0] = test->bias;
+    state.gl13_flags = test->bias != 0.0f ? ZZ9K_MGL_GL13_LOD_BIAS : 0U;
+    minigl_rix_backend_set_state(backend, &state);
+}
+
+/* Draws one triangle of texture 1, whose filters split, and checks every
+ * sample: covered once, by an op that samples one side of the split with
+ * that side's filters, the side the CPU renderer takes there.  Returns 0
+ * when the backend refused the triangle and 2 when part of it was submitted
+ * (both only allowed with `may_refuse`), 1 when it was checked. */
+static int check_filter_triangle(MiniGLRixBackend *backend, const struct tile_case *test,
+                                 const MiniGLRixVertex *a, const MiniGLRixVertex *b,
+                                 const MiniGLRixVertex *c, int may_refuse,
+                                 unsigned *compared, unsigned *sides)
+{
+    const MiniGLRixVertex *in[3] = { a, b, c };
+    const RixScissor target = { 0U, 0U, TILE_WIDTH, TILE_HEIGHT, 1U };
+    uint16_t level_filter = test->min_filter == GL_LINEAR ||
+                            test->min_filter == GL_LINEAR_MIPMAP_NEAREST ||
+                            test->min_filter == GL_LINEAR_MIPMAP_LINEAR ? GL_LINEAR : GL_NEAREST;
+    RixVertex whole_v[3];
+    RixTriangle whole;
+    unsigned i;
+    int x, y;
+
+    for (i = 0U; i < 3U; ++i)
+        whole_v[i] = (RixVertex){ in[i]->x - 0.5f, (float)TILE_HEIGHT - 0.5f - in[i]->y,
+                                  in[i]->z, in[i]->reciprocal_w, in[i]->rgba,
+                                  in[i]->s, in[i]->t, in[i]->q };
+    if (!rix_setup_triangle(&whole, &whole_v[0], &whole_v[1], &whole_v[2], &target))
+        return 1;
+    assert(minigl_rix_backend_begin_draw(backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    if (!minigl_rix_backend_add_triangle(backend, a, b, c)) {
+        if (!may_refuse)
+            fprintf(stderr, "split draw filter %04x/%04x bias %f refused at stage %u\n",
+                    test->min_filter, test->mag_filter, (double)test->bias,
+                    backend->reject_stage);
+        assert(may_refuse);
+        minigl_rix_backend_abort_draw(backend);
+        return 0;
+    }
+    if (backend->draw_submitted) {
+        /* Part of it left the buffer this checks. */
+        if (!may_refuse)
+            fprintf(stderr, "split draw filter %04x/%04x bias %f submitted part: %u ops, "
+                    "%u triangles\n", test->min_filter, test->mag_filter, (double)test->bias,
+                    (unsigned)backend->op_count, (unsigned)backend->triangle_count);
+        assert(may_refuse);
+        minigl_rix_backend_abort_draw(backend);
+        return 2;
+    }
+    /* Each side's rectangles in one op. */
+    assert(backend->op_count - backend->draw_first_op <= 2U);
+    for (y = 0; y < TILE_HEIGHT; ++y)
+        for (x = 0; x < TILE_WIDTH; ++x) {
+            int covered = 0, side = -1, want;
+            size_t op_index, index;
+
+            for (op_index = backend->draw_first_op; op_index < backend->op_count; ++op_index) {
+                const MiniGLRixRecordedOp *op = &backend->ops[op_index];
+
+                for (index = 0U; index < op->triangle_count; ++index) {
+                    if (!descriptor_covers(&backend->triangles[op->first_triangle + index], x,
+                                           y))
+                        continue;
+                    ++covered;
+                    assert(op->filter_split == 1U || op->filter_split == 2U);
+                    side = op->filter_split - 1;
+                    if (side == 0)
+                        assert(op->min_filter == test->mag_filter &&
+                               op->mag_filter == test->mag_filter && !op->lod[0].enable);
+                    else
+                        assert(op->min_filter == test->min_filter &&
+                               op->mag_filter == level_filter);
+                }
+            }
+            assert(covered == descriptor_covers(&whole, x, y));
+            if (covered == 0)
+                continue;
+            want = split_expected(whole_v, test, x, y);
+            if (want < 0)
+                continue;
+            if (side != want) {
+                fprintf(stderr, "split sample %d,%d filter %04x/%04x bias %f: side %d, CPU %d\n",
+                        x, y, test->min_filter, test->mag_filter, (double)test->bias, side,
+                        want);
+                for (i = 0U; i < 3U; ++i)
+                    fprintf(stderr, "  v %.9g %.9g s %.9g t %.9g w %.9g\n", (double)whole_v[i].x,
+                            (double)whole_v[i].y, (double)whole_v[i].s, (double)whole_v[i].t,
+                            (double)whole_v[i].w);
+                assert(0);
+            }
+            ++*compared;
+            *sides |= 1U << side;
+        }
+    minigl_rix_backend_abort_draw(backend);
+    return 1;
+}
+
+/* A texture that magnifies with another filter than it minifies with is
+ * drawn in rectangles, each with the filter the CPU renderer takes for all
+ * of its samples: GLBench's tex.filter floor (64 texels over the width, w 1
+ * at the bottom and 8 at the top), and random perspective triangles. */
+static void test_split_filters_follow_the_cpu(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    const struct tile_case cases[] = {
+        { 6U, 6U, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_NEAREST_MIPMAP_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_LINEAR, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_LINEAR_MIPMAP_LINEAR, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f, 0U },
+        { 6U, 6U, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.5f, 0U },
+        { 6U, 5U, GL_NEAREST, GL_LINEAR, 0x812FU, GL_REPEAT, 0.0f, 0U },
+    };
+    uint32_t seed = 0x5eed1234U;
+    unsigned n, compared, sides, checked = 0U, refused = 0U;
+
+    tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR);
+    for (n = 0U; n < sizeof(cases) / sizeof(cases[0]); ++n) {
+        const struct tile_case *test = &cases[n];
+        MiniGLRixVertex bl = tile_vertex(0.0f, (float)TILE_HEIGHT, 0.0f, 0.0f, 1.0f);
+        MiniGLRixVertex br = tile_vertex((float)TILE_WIDTH, (float)TILE_HEIGHT, 1.0f, 0.0f, 1.0f);
+        MiniGLRixVertex tr = tile_vertex((float)TILE_WIDTH, 0.0f, 1.0f, 1.0f, 8.0f);
+        MiniGLRixVertex tl = tile_vertex(0.0f, 0.0f, 0.0f, 1.0f, 8.0f);
+
+        tile_upload(&backend, test);
+        split_state(&backend, test);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        compared = sides = 0U;
+        assert(check_filter_triangle(&backend, test, &bl, &br, &tr, 0, &compared, &sides));
+        assert(check_filter_triangle(&backend, test, &bl, &tr, &tl, 0, &compared, &sides));
+        if (compared < TILE_WIDTH * TILE_HEIGHT / 2U || sides != 3U) {
+            fprintf(stderr, "split floor filter %04x/%04x: %u compared, sides %u\n",
+                    test->min_filter, test->mag_filter, compared, sides);
+            assert(0);
+        }
+    }
+    for (n = 0U; n < 96U; ++n) {
+        const struct tile_case *test = &cases[n % (sizeof(cases) / sizeof(cases[0]))];
+        MiniGLRixVertex v[3];
+        unsigned i;
+
+        tile_upload(&backend, test);
+        split_state(&backend, test);
+        for (i = 0U; i < 3U; ++i)
+            v[i] = tile_vertex(fabsf(tile_random(&seed, (float)TILE_WIDTH)),
+                               fabsf(tile_random(&seed, (float)TILE_HEIGHT)),
+                               tile_random(&seed, 4.0f), tile_random(&seed, 4.0f),
+                               1.0f + fabsf(tile_random(&seed, 7.0f)));
+        compared = sides = 0U;
+        switch (check_filter_triangle(&backend, test, &v[0], &v[1], &v[2], 1, &compared,
+                                      &sides)) {
+        case 0: ++refused; break;
+        case 1: ++checked; break;
+        default: break;
+        }
+    }
+    if (refused * 8U > n || checked * 2U < n) {
+        fprintf(stderr, "split random: %u checked, %u refused of %u\n", checked, refused, n);
+        assert(0);
+    }
+}
+
+/* What a split-filter draw does not take: points and lines, whose footprint
+ * the CPU renderer takes otherwise, LOD controls, a chain the classic CPU
+ * sampler does not see whole, and a second texture. */
+static void test_split_filters_refused(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    const struct tile_case test = { 6U, 6U, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT,
+                                    0.0f, 0U };
+    MiniGLRixTextureLod lod = { -1000.0f, 1000.0f, 0U, 6U, 1U, 0U, 1U };
+    MiniGLRixVertex p = tile_vertex(20.0f, 20.0f, 0.5f, 0.5f, 1.0f);
+    MiniGLRixVertex q = tile_vertex(80.0f, 30.0f, 0.7f, 0.5f, 1.0f);
+    ZZ9KMiniGLPacketSetState state = state16();
+
+    tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR);
+    tile_upload(&backend, &test);
+    split_state(&backend, &test);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    assert(!minigl_rix_backend_add_point_square(&backend, 20, 20, 21, 21, &p));
+    minigl_rix_backend_abort_draw(&backend);
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    assert(!minigl_rix_backend_add_line(&backend, &p, &q));
+    minigl_rix_backend_abort_draw(&backend);
+
+    lod.chain = 0U;
+    minigl_rix_backend_tex_lod(&backend, 1U, &lod);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    lod.chain = 1U;
+    lod.controlled = 1U;
+    minigl_rix_backend_tex_lod(&backend, 1U, &lod);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_TEXTURE_FILTER);
+    lod.controlled = 0U;
+    minigl_rix_backend_tex_lod(&backend, 1U, &lod);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                          ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
+    state.tex_env_mode[0] = GL_REPLACE;
+    state.tex_env_mode[1] = GL_MODULATE;
+    minigl_rix_backend_bind_texture(&backend, 1U, 1U);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) != ZZ9K_MGL_FALLBACK_NONE);
     assert(!minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
                                           0x03100000U));
 }
@@ -6113,7 +6384,7 @@ static void scan_lod_stream(const struct model *model, struct lod_stream *scan,
 #define LOD_TRI_NEAREST GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST
 #define LOD_ALL_LEVELS 0x7eU
 /* min LOD, max LOD, base level, last level, complete, controlled */
-#define LOD_DEFAULT { -1000.0f, 1000.0f, 0U, 6U, 1U, 0U }
+#define LOD_DEFAULT { -1000.0f, 1000.0f, 0U, 6U, 1U, 0U, 1U }
 
 struct lod_backend_case {
     const char *name;
@@ -6501,7 +6772,7 @@ static void test_lod_lightmap_passes_use_their_unit(void)
     MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
     const MiniGLRixTextureLod chain = LOD_DEFAULT;
-    const MiniGLRixTextureLod unit1_lod = { -1000.0f, 2.0f, 0U, 6U, 1U, 1U };
+    const MiniGLRixTextureLod unit1_lod = { -1000.0f, 2.0f, 0U, 6U, 1U, 1U, 1U };
     struct lod_stream scan;
 
     init_backend(&backend, &model, 64U);
@@ -6561,7 +6832,7 @@ static void test_lod_recorded_op_keeps_its_sampler(void)
     MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
-    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U };
+    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U, 1U };
     const MiniGLRixTextureLod fresh = LOD_DEFAULT;
     struct lod_stream scan;
 
@@ -6601,8 +6872,8 @@ static void test_lod_change_between_draws_is_not_inherited(void)
     MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex b = vertex(60.0f, 10.0f, 0xffffffffU);
     MiniGLRixVertex c = vertex(10.0f, 60.0f, 0xffffffffU);
-    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U };
-    const MiniGLRixTextureLod base3 = { -1000.0f, 1000.0f, 3U, 3U, 1U, 1U };
+    const MiniGLRixTextureLod base2 = { -1000.0f, 1000.0f, 2U, 2U, 1U, 1U, 1U };
+    const MiniGLRixTextureLod base3 = { -1000.0f, 1000.0f, 3U, 3U, 1U, 1U, 1U };
     struct lod_stream scan;
     unsigned draw;
 
@@ -6698,6 +6969,8 @@ int main(void)
     test_tiles_follow_texture_changes();
     test_tiled_draw_waits_for_a_full_pool();
     test_tiled_base_level_and_thin_texture();
+    test_split_filters_follow_the_cpu();
+    test_split_filters_refused();
     test_banded_target_replays_each_band();
     test_banded_target_splits_buffers_within_budget();
     test_probe_version_compatibility();

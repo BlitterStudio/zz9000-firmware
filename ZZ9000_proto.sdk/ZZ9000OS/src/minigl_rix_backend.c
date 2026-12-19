@@ -1262,6 +1262,83 @@ static uint32_t backend_texture_sampler_fallback(const MiniGLRixBackend *backend
            ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
 }
 
+/* The filter of each level of a minification filter. */
+static uint16_t backend_level_filter(uint16_t min_filter)
+{
+    return min_filter == GL_LINEAR || min_filter == GL_LINEAR_MIPMAP_NEAREST ||
+           min_filter == GL_LINEAR_MIPMAP_LINEAR ? GL_LINEAR : GL_NEAREST;
+}
+
+/* Whether unit 0 of the current state can draw `tex`, whose magnification
+ * filter is not the filter its minification takes from a level, as a
+ * MiniGLRixFilterSplit, and in `split` what each side samples.  Side 0 is
+ * the magnification filter at the base level without the LOD register;
+ * side 1 the minification filter with its own magnification filter, under
+ * the rules of any other draw (texture_lod_plan).  Both CPU samplers choose
+ * between the two per pixel from the squared texel step rho^2 at level 0:
+ * the classic one (sample) magnifies when rho^2 <= 1, or 2 where GL puts the
+ * crossover at lambda 0.5 (a LINEAR magnification over a NEAREST_MIPMAP
+ * minification), but only for a texture whose whole chain is there
+ * (TextureLod.chain; otherwise it takes no footprint); the extended one
+ * (ext_filter) when 0.5 log2 rho^2 + bias <= that crossover.  The CPU
+ * renderer takes the extended sampler for a draw with any GL 1.3 state
+ * (ext_build: gl13_flags, which a LOD bias sets too) or a mirrored or border
+ * wrap; base or max level, LOD limits and anisotropy would take it as well,
+ * but those textures (LOD controlled, gl13_sampler) are not split, nor are a
+ * second texture or pass and a cube map. */
+static int backend_filter_split_plan(const MiniGLRixBackend *backend, const MiniGLRixTexture *tex,
+                                     MiniGLRixFilterSplit *split)
+{
+    const ZZ9KMiniGLPacketSetState *state = &backend->state;
+    uint16_t level = backend_level_filter(tex->min_filter);
+    float bias = state->lod_bias[0];
+    float crossover = tex->mag_filter == GL_LINEAR &&
+                      (tex->min_filter == GL_NEAREST_MIPMAP_NEAREST ||
+                       tex->min_filter == GL_NEAREST_MIPMAP_LINEAR) ? 0.5f : 0.0f;
+    MiniGLRixTexture side;
+    unsigned i;
+
+    if (tex->tiled || tex->valid != 1U || level == tex->mag_filter ||
+        (tex->mag_filter != GL_NEAREST && tex->mag_filter != GL_LINEAR) ||
+        (state->enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U ||
+        (state->gl13_flags & (ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE)) != 0U ||
+        tex->lod.controlled || !tex->lod.complete || !tex->lod.chain ||
+        texture_level_resampled(tex, 0U) || tex->width == 0U || tex->height == 0U)
+        return 0;
+    memset(split, 0, sizeof(*split));
+    for (i = 0U; i < 2U; ++i) {
+        side = *tex;
+        if (i == 0U)
+            side.min_filter = tex->mag_filter;
+        else
+            side.mag_filter = level;
+        if (!texture_filter_supported(backend, &side) ||
+            !texture_lod_plan(backend, &side, bias, &split->lod[i], &split->levels_needed[i]))
+            return 0;
+        split->min_filter[i] = side.min_filter;
+        split->mag_filter[i] = side.mag_filter;
+    }
+    split->width = (float)tex->width;
+    split->height = (float)tex->height;
+    /* The backend's gl13_flags lack ZZ9K_MGL_GL13_LOD_BIAS (set_state). */
+    split->legacy = state->gl13_flags == 0U && bias == 0.0f && !wrap_extended(tex->wrap_s) &&
+                    !wrap_extended(tex->wrap_t);
+    split->legacy_limit = crossover == 0.0f ? 1.0f : 2.0f;
+    split->ext_limit = exp2f(2.0f * (crossover - bias));
+    return isfinite(split->ext_limit);
+}
+
+/* Points an op at side `side` of a split-filter draw. */
+static void backend_filter_apply(MiniGLRixRecordedOp *op, const MiniGLRixFilterSplit *split,
+                                 unsigned side)
+{
+    op->min_filter = split->min_filter[side];
+    op->mag_filter = split->mag_filter[side];
+    op->lod[0] = split->lod[side];
+    op->levels_needed[0] = split->levels_needed[side];
+    op->filter_split = (uint8_t)(1U + side);
+}
+
 static uint32_t backend_texture_lod_fallback(const MiniGLRixBackend *backend,
                                              const MiniGLRixTexture *tex)
 {
@@ -1273,9 +1350,15 @@ static uint32_t backend_texture_lod_fallback(const MiniGLRixBackend *backend,
 
         return backend_tile_plan(backend, tex, &plan);
     }
-    return texture_filter_supported(backend, tex) &&
-           texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed) ?
-           ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    if (texture_filter_supported(backend, tex))
+        return texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed) ?
+               ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    {
+        MiniGLRixFilterSplit split;
+
+        return backend_filter_split_plan(backend, tex, &split) ?
+               ZZ9K_MGL_FALLBACK_NONE : ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+    }
 }
 
 /* The hardware chooses mips from the largest coordinate delta in half
@@ -4349,6 +4432,7 @@ static int backend_op_inherits_state(const MiniGLRixBackend *backend, int two_pa
         return 0;
     previous = &backend->ops[backend->op_count - 1U];
     if (previous->type != MINIGL_RIX_OP_DRAW || previous->two_pass || previous->tiled ||
+        previous->filter_split ||
         words_differ(&previous->state, &backend->state, sizeof(backend->state)))
         return 0;
     if (previous->fog_near != ((backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U ?
@@ -4471,10 +4555,11 @@ static void backend_direct_op(MiniGLRixBackend *backend)
     size_t mark;
     int ok;
 
-    /* Cube and tiled ops change their texture after they are recorded, and an
-     * orthographic fog op learns its table from its first primitive
-     * (backend_fog_distance). */
-    if (op->cube || op->tiled || op->two_pass || backend->packet_ops != index ||
+    /* Cube, tiled and split-filter ops change their texture or sampler after
+     * they are recorded, and an orthographic fog op learns its table from its
+     * first primitive (backend_fog_distance). */
+    if (op->cube || op->tiled || op->filter_split || op->two_pass ||
+        backend->packet_ops != index ||
         (op->type == MINIGL_RIX_OP_DRAW &&
          (op->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U && op->fog_near == 0.0f))
         return;
@@ -4516,6 +4601,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     int batched = lightmap && backend_two_pass_batchable(&backend->state);
     int inherits;
     int tiled = 0;
+    int split = 0;
     size_t stencil_words =
         (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) ? 2U : 0U;
 
@@ -4538,12 +4624,21 @@ static int backend_record_draw(MiniGLRixBackend *backend)
             backend_touch_texture(backend, texture0);
             tiled = 1;
             texture0 = NULL;
-        } else if (texture0 == NULL || !texture_filter_supported(backend, texture0) ||
-            !texture_border_exact(texture0, backend->state.tex_env_mode[0],
-                                  backend->state.enabled_flags) ||
-            !texture_lod_plan(backend, texture0, backend->state.lod_bias[0], &lod[0],
-                              &needed[0]))
+        } else if (texture0 == NULL ||
+                   !texture_border_exact(texture0, backend->state.tex_env_mode[0],
+                                         backend->state.enabled_flags)) {
             return 0;
+        } else if (texture_filter_supported(backend, texture0)) {
+            if (!texture_lod_plan(backend, texture0, backend->state.lod_bias[0], &lod[0],
+                                  &needed[0]))
+                return 0;
+        } else if (two_pass ||
+                   !backend_filter_split_plan(backend, texture0, &backend->filter_split)) {
+            return 0;
+        } else {
+            /* The op takes a side with its first rectangle (backend_filter_target). */
+            split = 1;
+        }
     }
     if (lightmap) {
         texture1 = backend_texture(backend, backend->bound_texture1);
@@ -4553,7 +4648,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
                               &needed[1]))
             return 0;
     }
-    inherits = !tiled && backend_op_inherits_state(backend, two_pass, texture0, &lod[0]);
+    inherits = !tiled && !split &&
+               backend_op_inherits_state(backend, two_pass, texture0, &lod[0]);
     state_words = inherits ? 0U :
         batched ? backend_batched_state_words(backend, &backend->state, texture0, texture1) :
         two_pass ? 0U : 33U + backend_capability_words(backend) + stencil_words +
@@ -4614,6 +4710,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         op->mag_filter = texture0->mag_filter;
         op->wrap_s = texture0->wrap_s;
         op->wrap_t = texture0->wrap_t;
+        if (split)
+            backend_filter_apply(op, &backend->filter_split, 0U);
         if (backend->recorded_pins[op->texture_slot] == 0U) {
             backend->recorded_pins[op->texture_slot] = 1U;
             ++texture0->pin_count;
@@ -5403,15 +5501,17 @@ typedef struct BackendTilePlanes {
 } BackendTilePlanes;
 
 /* 1, or 0 for a triangle of no area on the 1/32-pixel grid (setup draws
- * nothing), -1 when a plane is not finite. */
-static int backend_tile_planes(const RixVertex *v, BackendTilePlanes *planes)
+ * nothing), -1 when a plane is not finite.  `exact` takes the vertices
+ * where the CPU renderer has them instead of on that grid, for planes of
+ * the coordinates it interpolates. */
+static int backend_tile_planes(const RixVertex *v, BackendTilePlanes *planes, int exact)
 {
     float x[3], y[3], a[3][3], det;
     unsigned i, k;
 
     for (i = 0U; i < 3U; ++i) {
-        x[i] = (float)backend_fixed_coordinate(v[i].x) * (1.0f / 32.0f);
-        y[i] = (float)backend_fixed_coordinate(v[i].y) * (1.0f / 32.0f);
+        x[i] = exact ? v[i].x : (float)backend_fixed_coordinate(v[i].x) * (1.0f / 32.0f);
+        y[i] = exact ? v[i].y : (float)backend_fixed_coordinate(v[i].y) * (1.0f / 32.0f);
         a[0][i] = v[i].s * v[i].w;
         a[1][i] = v[i].t * v[i].w;
         a[2][i] = v[i].q * v[i].w;
@@ -6102,6 +6202,257 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
     }
 }
 
+/* The side of the split filters (MiniGLRixFilterSplit) the CPU renderer
+ * takes at every sample of the triangle `planes` (exact, backend_tile_planes)
+ * in the rectangle [x0, x1) x [y0, y1), whose samples lie in `poly`
+ * (backend_region_polygon): 0 magnified, 1 minified, -1 neither or not
+ * known.  With `guess` it names the side of the middle of the bounds instead
+ * of -1, unless they are not numbers (for one point, its own side).
+ * Per pixel, s = S / Q of planes S, T, Q.  The classic sampler takes the
+ * analytic gradient, ds/dx = (Sx Q - S Qx) / Q^2; the extended one the change
+ * to the next pixel, (Sx Q - S Qx) / (Q (Q + Qx)), and likewise for t and for
+ * y.  Each numerator is affine, so its magnitude is largest at a corner of the
+ * polygon and smallest there too unless it changes sign; Q, and for the
+ * extended sampler Q + Qx and Q + Qy, are affine and must be positive.  rho^2
+ * is the larger of the x and the y footprint, (width ds)^2 + (height dt)^2.
+ * The bounds of a rectangle must clear the limit by 1/4096 of it, beyond the
+ * rounding of either side.  A sample nearer than that takes the side of its
+ * own rho^2: the CPU's rounding decides there, and the texel step changes by
+ * far more than that from one sample to the next, so few samples ever are. */
+static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
+                               const BackendClipVertex *poly, unsigned count, int guess)
+{
+    /* Numerators sx, tx, sy, ty: min, max. */
+    float n_lo[4] = { INFINITY, INFINITY, INFINITY, INFINITY };
+    float n_hi[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+    float q_lo = INFINITY, q_hi = 0.0f, qx_lo = INFINITY, qx_hi = 0.0f;
+    float qy_lo = INFINITY, qy_hi = 0.0f;
+    float big[4], small[4], hi, lo, limit, margin = 1.0f / 4096.0f;
+    float w = split->width, h = split->height;
+    unsigned i, k;
+
+    for (i = 0U; i < count; ++i) {
+        float x = poly[i].x, y = poly[i].y;
+        float s = p->origin[0] + p->per_x[0] * x + p->per_y[0] * y;
+        float t = p->origin[1] + p->per_x[1] * x + p->per_y[1] * y;
+        float q = p->origin[2] + p->per_x[2] * x + p->per_y[2] * y;
+        float n[4];
+
+        n[0] = p->per_x[0] * q - s * p->per_x[2];
+        n[1] = p->per_x[1] * q - t * p->per_x[2];
+        n[2] = p->per_y[0] * q - s * p->per_y[2];
+        n[3] = p->per_y[1] * q - t * p->per_y[2];
+        if (!(q > 0.0f) ||
+            (!split->legacy && (!(q + p->per_x[2] > 0.0f) || !(q + p->per_y[2] > 0.0f))))
+            return -1;
+        for (k = 0U; k < 4U; ++k) {
+            n_lo[k] = fminf(n_lo[k], n[k]);
+            n_hi[k] = fmaxf(n_hi[k], n[k]);
+        }
+        q_lo = fminf(q_lo, q);
+        q_hi = fmaxf(q_hi, q);
+        qx_lo = fminf(qx_lo, q + p->per_x[2]);
+        qx_hi = fmaxf(qx_hi, q + p->per_x[2]);
+        qy_lo = fminf(qy_lo, q + p->per_y[2]);
+        qy_hi = fmaxf(qy_hi, q + p->per_y[2]);
+    }
+    for (k = 0U; k < 4U; ++k) {
+        float scale = (k & 1U) != 0U ? h : w;
+
+        big[k] = fmaxf(fabsf(n_lo[k]), fabsf(n_hi[k])) * scale;
+        small[k] = n_lo[k] <= 0.0f && n_hi[k] >= 0.0f ? 0.0f :
+                   fminf(fabsf(n_lo[k]), fabsf(n_hi[k])) * scale;
+    }
+    if (split->legacy) {
+        float q4_lo = (q_lo * q_lo) * (q_lo * q_lo), q4_hi = (q_hi * q_hi) * (q_hi * q_hi);
+
+        hi = fmaxf(big[0] * big[0] + big[1] * big[1], big[2] * big[2] + big[3] * big[3]) / q4_lo;
+        lo = fmaxf(small[0] * small[0] + small[1] * small[1],
+                   small[2] * small[2] + small[3] * small[3]) / q4_hi;
+        limit = split->legacy_limit;
+    } else {
+        /* Q (Q + Qx) under the x step, Q (Q + Qy) under the y step. */
+        hi = fmaxf((big[0] * big[0] + big[1] * big[1]) / ((q_lo * qx_lo) * (q_lo * qx_lo)),
+                   (big[2] * big[2] + big[3] * big[3]) / ((q_lo * qy_lo) * (q_lo * qy_lo)));
+        lo = fmaxf((small[0] * small[0] + small[1] * small[1]) /
+                       ((q_hi * qx_hi) * (q_hi * qx_hi)),
+                   (small[2] * small[2] + small[3] * small[3]) /
+                       ((q_hi * qy_hi) * (q_hi * qy_hi)));
+        limit = split->ext_limit;
+    }
+    if (hi <= limit * (1.0f - margin))
+        return 0;
+    if (lo > limit * (1.0f + margin))
+        return 1;
+    if (guess && hi == hi && lo == lo)
+        return 0.5f * (hi + lo) > limit;
+    return -1;
+}
+
+/* Points the draw at side `side` of its split filters for the triangles that
+ * follow: the open op when it has none yet or samples that side, otherwise
+ * a new op. */
+static int backend_filter_target(MiniGLRixBackend *backend, unsigned side)
+{
+    MiniGLRixRecordedOp *op = &backend->ops[backend->op_count - 1U], copy;
+    size_t words;
+
+    if (op->filter_split == 1U + side)
+        return 1;
+    if (op->triangle_count != 0U) {
+        copy = *op;
+        backend_filter_apply(&copy, &backend->filter_split, side);
+        /* backend_draw_state_words of the op `copy` becomes. */
+        words = 33U + backend_capability_words(backend) +
+                ((copy.state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ? 2U : 0U) +
+                (copy.texture_slot < MINIGL_RIX_MAX_TEXTURES ?
+                     backend->textures[copy.texture_slot].page_count : 0U) +
+                backend_fog_words(backend, backend->op_count, &copy.state, copy.fog_near,
+                                  copy.fog_distance);
+        if (backend->op_count == MINIGL_RIX_MAX_OPS ||
+            backend->command_words_estimate + words > backend_word_budget(backend)) {
+            if (!backend_flush(backend, 1))
+                return 0;
+            backend->draw_submitted = 1U;
+        }
+        return backend_reopen_op(backend, &copy);
+    }
+    words = backend_draw_state_words(backend, op, 0U);
+    backend_filter_apply(op, &backend->filter_split, side);
+    backend->command_words_estimate += backend_draw_state_words(backend, op, 0U) - words;
+    return 1;
+}
+
+/* The side of the split filters the CPU renderer takes at the sample (x, y)
+ * of `planes` by its own rho^2 (backend_filter_side), or -1. */
+static int backend_filter_point(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
+                                float x, float y)
+{
+    BackendClipVertex point;
+
+    point.x = x;
+    point.y = y;
+    point.b[0] = point.b[1] = point.b[2] = 0.0f;
+    return backend_filter_side(split, p, &point, 1U, 1);
+}
+
+/* Where to cut a rectangle whose sides are mixed along x (`along_y` clear)
+ * or y: between the two samples of its middle line across which the side
+ * changes, found by halving between its ends, or at its middle when the ends
+ * take one side.  The cut is strictly inside the rectangle. */
+static int backend_filter_cut(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
+                              int x0, int y0, int x1, int y1, int along_y)
+{
+    int lo = along_y ? y0 : x0, hi = (along_y ? y1 : x1) - 1;
+    float across = 0.5f * (float)((along_y ? x0 + x1 : y0 + y1) - 1);
+    int side_lo, side_hi;
+
+#define BACKEND_FILTER_AT(c) (along_y ? backend_filter_point(split, p, across, (float)(c)) : \
+                                        backend_filter_point(split, p, (float)(c), across))
+    side_lo = BACKEND_FILTER_AT(lo);
+    side_hi = BACKEND_FILTER_AT(hi);
+    if (side_lo < 0 || side_hi < 0 || side_lo == side_hi)
+        return lo + (hi + 1 - lo) / 2;
+    /* side(lo) != side(hi): the change lies between lo and hi. */
+    while (hi - lo > 1) {
+        int mid = lo + (hi - lo) / 2;
+        int side = BACKEND_FILTER_AT(mid);
+
+        if (side < 0)
+            break;
+        if (side == side_lo)
+            lo = mid;
+        else
+            hi = mid;
+    }
+#undef BACKEND_FILTER_AT
+    return hi;
+}
+
+/* backend_filter_side for the samples of the rectangle [x0, x1) x [y0, y1)
+ * of the triangle `v`, or -2 when setup draws none there.  Every sample setup
+ * draws in the rectangle lies in the triangle on the 1/32-pixel grid and in
+ * the box of the samples.  Clipping to that box can round a sample on its
+ * edge away, and a box of one row or column collapses, so the box grown by
+ * 1/64 bounds them.  With `one` (a rectangle of one sample) the side is the
+ * sample's own (backend_filter_point).  Not inlined: the polygon stays off
+ * the stack of backend_filter_regions, which recurses. */
+static __attribute__((noinline)) int backend_filter_rect(const MiniGLRixBackend *backend,
+                                                         const RixVertex *v,
+                                                         const BackendTilePlanes *planes,
+                                                         int x0, int y0, int x1, int y1,
+                                                         int one)
+{
+    BackendClipVertex poly[2][10];
+    unsigned count = backend_region_polygon(v, x0, y0, x1, y1, 1.0f / 64.0f, poly);
+
+    if (count == 0U)
+        return -2;
+    return one ? backend_filter_point(&backend->filter_split, planes, (float)x0, (float)y0) :
+                 backend_filter_side(&backend->filter_split, planes, poly[0], count, 0);
+}
+
+/* Draws the rectangle [x0, x1) x [y0, y1) of a triangle of a split-filter
+ * draw in rectangles where one side of the filters holds every sample
+ * (backend_filter_side) and, for a pass that repeats with unit Q, the
+ * coordinates fit the TMU centred (backend_region_pass_fits).  A rectangle
+ * whose sides are mixed is halved across the side along which Q, and with it
+ * the texel step, changes more; others across their longer side.  A sample
+ * with no side (a Q that is not positive) or whose coordinates do not fit
+ * sends the draw to the CPU.  Only the rectangles of side `want` are drawn:
+ * the rectangles are disjoint, so the caller draws one side and then the
+ * other, and a triangle takes at most one op per side. */
+static int backend_filter_regions(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                  const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                                  const RixVertex *v, const BackendTilePlanes *planes,
+                                  int x0, int y0, int x1, int y1, unsigned want)
+{
+    const MiniGLRixRecordedOp *op = &backend->ops[backend->op_count - 1U];
+    float shift[2] = { 0.0f, 0.0f };
+    int one = x1 - x0 <= 1 && y1 - y0 <= 1;
+    int side = backend_filter_rect(backend, v, planes, x0, y0, x1, y1, one);
+    int fits, split_y;
+
+    if (side == -2)
+        return 1;
+    fits = !backend_unit_repeat(op->wrap_s, op->wrap_t, v) ||
+           backend_region_pass_fits(v, x0, y0, x1, y1, shift);
+    if (side >= 0 && fits) {
+        BackendRegion region;
+
+        if ((unsigned)side != want)
+            return 1;
+        if (!backend->draw_submitted && ++backend->tile_regions > BACKEND_TILE_REGIONS_MAX)
+            return 0;
+        memset(&region, 0, sizeof(region));
+        region.rect = (RixScissor){ (uint16_t)x0, (uint16_t)y0, (uint16_t)x1, (uint16_t)y1, 1U };
+        region.shift_s = shift[0];
+        region.shift_t = shift[1];
+        return backend_filter_target(backend, (unsigned)side) &&
+               backend_add_triangle(backend, a, b, c, &region);
+    }
+    if (one)
+        return 0;
+    split_y = side < 0 ? backend_tile_split_y(planes, 2U, x0, y0, x1, y1) :
+              y1 - y0 > x1 - x0;
+    if (!split_y) {
+        int mid = side < 0 ? backend_filter_cut(&backend->filter_split, planes, x0, y0, x1, y1,
+                                                0) :
+                             x0 + (x1 - x0) / 2;
+
+        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, mid, y1, want) &&
+               backend_filter_regions(backend, a, b, c, v, planes, mid, y0, x1, y1, want);
+    }
+    {
+        int mid = side < 0 ? backend_filter_cut(&backend->filter_split, planes, x0, y0, x1, y1,
+                                                1) :
+                             y0 + (y1 - y0) / 2;
+
+        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, x1, mid, want) &&
+               backend_filter_regions(backend, a, b, c, v, planes, x0, mid, x1, y1, want);
+    }
+}
+
 int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *a,
                                     const MiniGLRixVertex *b,
@@ -6201,7 +6552,7 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
     if (__builtin_expect(op->tiled, 0) && region == NULL) {
         BackendTilePlanes planes;
         int box[4];
-        int area = backend_tile_planes(vertices, &planes);
+        int area = backend_tile_planes(vertices, &planes, 0);
 
         if (area == 0 || (area > 0 && !backend_region_box(backend, op, vertices, box))) {
             minigl_profile_count(MGLP_N_CULLED, 1U);
@@ -6213,6 +6564,30 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
             return 0;
         }
         return 1;
+    }
+    if (__builtin_expect(op->filter_split != 0U, 0) && region == NULL) {
+        /* Points and lines: the CPU renderer takes their footprint otherwise
+         * (none, or along the line), which these planes do not give. */
+        BackendTilePlanes planes;
+        int box[4];
+        int area = backend->primitive_triangles ? -1 : backend_tile_planes(vertices, &planes, 1);
+
+        if (area == 0 || (area > 0 && !backend_region_box(backend, op, vertices, box))) {
+            minigl_profile_count(MGLP_N_CULLED, 1U);
+            return 1;
+        }
+        if (area > 0) {
+            /* The side the op samples first, so the triangle switches once. */
+            unsigned first = op->filter_split - 1U;
+
+            if (backend_filter_regions(backend, a, b, c, vertices, &planes, box[0], box[1],
+                                       box[2], box[3], first) &&
+                backend_filter_regions(backend, a, b, c, vertices, &planes, box[0], box[1],
+                                       box[2], box[3], first ^ 1U))
+                return 1;
+        }
+        backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+        return 0;
     }
     if (region == NULL && backend->edge_rules == 0U &&
         (backend_repeat_too_wide(op->wrap_s, op->wrap_t, vertices) ||
@@ -6333,11 +6708,12 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
             }
             MiniGLRixRecordedOp reopened = *op;
 
-            /* A tiled op samples the tile of the rectangle being added,
-             * which recording the draw again would not choose. */
+            /* A tiled op samples the tile of the rectangle being added, and
+             * a split-filter op the side of it, which recording the draw
+             * again would not choose. */
             if (!backend_flush(backend, 1) ||
-                !(reopened.tiled ? backend_reopen_op(backend, &reopened) :
-                                   backend_record_draw(backend))) {
+                !(reopened.tiled || reopened.filter_split ?
+                      backend_reopen_op(backend, &reopened) : backend_record_draw(backend))) {
                 minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
                 return 0;
             }
@@ -6443,7 +6819,8 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     if (!backend_fog_distance(backend, &vertex->fog, 1U))
         return 0;
     op = &backend->ops[backend->op_count - 1U];
-    if (op->two_pass || op->tiled || x_first < -MINIGL_RIX_POINT_COORD_LIMIT ||
+    if (op->two_pass || op->tiled || op->filter_split ||
+        x_first < -MINIGL_RIX_POINT_COORD_LIMIT ||
         y_first < -MINIGL_RIX_POINT_COORD_LIMIT || x_last > MINIGL_RIX_POINT_COORD_LIMIT ||
         y_last > MINIGL_RIX_POINT_COORD_LIMIT || x_last < x_first || y_last < y_first ||
         backend->height > MINIGL_RIX_POINT_COORD_LIMIT ||
