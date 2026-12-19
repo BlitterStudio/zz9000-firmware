@@ -6215,7 +6215,10 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
  * the polygon and smallest there too unless it changes sign.  Q, and for the
  * extended sampler Q + Qx and Q - Qy, are affine too: each must keep one
  * sign over the polygon, and its magnitude then has its extremes at the
- * corners.  rho^2 is the larger of the x and the y footprint,
+ * corners.  At a single sample whose neighbour has Q 0 the extended sampler
+ * takes no gradient (ext_texture_source), so its LOD is the bias alone and it
+ * magnifies when the bias is at most the crossover (ext_limit at least 1).
+ * rho^2 is the larger of the x and the y footprint,
  * (width ds)^2 + (height dt)^2.
  * The bounds must clear the limit by 1/4096 of it, beyond the rounding of
  * either side.  Bounds closer together than 2^-20 of the limit (one point,
@@ -6262,6 +6265,11 @@ static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendT
     for (k = 0U; k < factors; ++k) {
         float a = lo_of[4U + k], b = hi_of[4U + k];
 
+        if (count == 1U && k != 0U && a == 0.0f && lo_of[4] != 0.0f) {
+            if (ratio != NULL)
+                *ratio = 1.0f / split->ext_limit;
+            return split->ext_limit >= 1.0f ? 0 : 1;
+        }
         if (!(a > 0.0f || b < 0.0f))
             return -1;
         mag_lo[k] = fminf(fabsf(a), fabsf(b));

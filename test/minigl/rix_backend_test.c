@@ -2520,7 +2520,11 @@ static int split_expected(const RixVertex *v, const struct tile_case *test, int 
         tile_plane(px, py, a[k], p[k]);
         at[k] = p[k][0] * x + p[k][1] * y + p[k][2];
     }
-    if (at[2] == 0.0 || at[2] + p[2][0] == 0.0 || at[2] - p[2][1] == 0.0)
+    if (at[2] == 0.0)
+        return -1;
+    if (test->bias != 0.0f && (at[2] + p[2][0] == 0.0 || at[2] - p[2][1] == 0.0))
+        return test->bias > crossover; /* no gradient: the LOD is the bias */
+    if (at[2] + p[2][0] == 0.0 || at[2] - p[2][1] == 0.0)
         return -1;
     for (k = 0U; k < 2U; ++k) {
         dx[k] = (p[k][0] * at[2] - at[k] * p[2][0]) / (at[2] * at[2]) * size[k];
@@ -2763,6 +2767,38 @@ static void test_split_filters_edge_footprints(void)
     }
     assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
     minigl_rix_backend_abort_draw(&backend);
+
+    /* With a LOD bias (the extended sampler) and part of the draw submitted:
+     * Q = 8 - x in descriptor space, so at x = 7 Q is 1 and the pixel to the
+     * right has Q 0.  The CPU samples that pixel with no gradient, so it is
+     * drawn too. */
+    {
+        const struct tile_case biased = { 6U, 6U, GL_LINEAR_MIPMAP_NEAREST, GL_NEAREST,
+                                          GL_REPEAT, GL_REPEAT, 0.5f, 0U };
+        MiniGLRixVertex p = tile_vertex(0.5f, 0.0f, 0.0f, 0.0f, 1.0f);
+        MiniGLRixVertex r = tile_vertex(7.75f, 0.0f, 0.5f, 0.0f, 1.0f);
+        MiniGLRixVertex s = tile_vertex(7.75f, 12.0f, 0.5f, 0.5f, 1.0f);
+        const int x = 7, y = (int)(TILE_HEIGHT - 0.5f - 1.5f);
+        size_t first, k;
+        int covered = 0;
+
+        p.q = 8.0f;
+        r.q = s.q = 0.75f;
+        tile_upload(&backend, &biased);
+        split_state(&backend, &biased);
+        assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                             0x03100000U));
+        for (n = 0U; n < 64U && !backend.draw_submitted; ++n)
+            assert(minigl_rix_backend_add_triangle(&backend, &bl, &br, &tr) &&
+                   minigl_rix_backend_add_triangle(&backend, &bl, &tr, &tl));
+        assert(backend.draw_submitted);
+        first = backend.triangle_count;
+        assert(minigl_rix_backend_add_triangle(&backend, &p, &r, &s));
+        for (k = first; k < backend.triangle_count; ++k)
+            covered += descriptor_covers(&backend.triangles[k], x, y);
+        assert(covered == 1);
+        minigl_rix_backend_abort_draw(&backend);
+    }
 }
 
 /* What a split-filter draw does not take: points and lines, whose footprint

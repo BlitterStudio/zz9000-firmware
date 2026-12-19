@@ -968,8 +968,10 @@ and a step that varies changes far more than that from one pixel to the next,
 so such pixels are rare. The rectangles of one side are drawn before those
 of the other, so a triangle adds at most two ops.
 
-Once part of a split draw has been submitted it is not handed to the CPU,
-which would draw that part a second time. A pixel where Q is 0, or whose
+Where the pixel to the right or below has Q 0, the extended sampler takes no
+gradient, so the LOD is the bias alone; the backend gives such a pixel the
+same side. Once part of a split draw has been submitted it is not handed to
+the CPU, which would draw that part a second time. A pixel where Q is 0, or whose
 texture coordinates are not numbers, is then left out, and a triangle whose
 planes are not numbers is drawn with the filter its op has. Before that,
 these cases keep the whole draw on the CPU.
