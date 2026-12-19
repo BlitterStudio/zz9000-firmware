@@ -2496,7 +2496,9 @@ static void test_tiles_follow_texture_changes(void)
  * of the limit.  Without a bias (and so without GL 1.3 state) the classic
  * sampler draws, with the analytic gradient against rho^2 1 (2 for a LINEAR
  * magnification over a NEAREST_MIPMAP minification); with one the extended
- * sampler, with the step to the next pixel against 2^(2 (crossover - bias)). */
+ * sampler, with the step to the pixel to the right and to the one below
+ * (descriptor y - 1, since descriptor y grows up the screen) against
+ * 2^(2 (crossover - bias)). */
 static int split_expected(const RixVertex *v, const struct tile_case *test, int x, int y)
 {
     double px[3], py[3], a[3][3], p[3][3], at[3], dx[2], dy[2], fx[2], fy[2];
@@ -2518,13 +2520,13 @@ static int split_expected(const RixVertex *v, const struct tile_case *test, int 
         tile_plane(px, py, a[k], p[k]);
         at[k] = p[k][0] * x + p[k][1] * y + p[k][2];
     }
-    if (!(at[2] > 0.0) || !(at[2] + p[2][0] > 0.0) || !(at[2] + p[2][1] > 0.0))
+    if (at[2] == 0.0 || at[2] + p[2][0] == 0.0 || at[2] - p[2][1] == 0.0)
         return -1;
     for (k = 0U; k < 2U; ++k) {
         dx[k] = (p[k][0] * at[2] - at[k] * p[2][0]) / (at[2] * at[2]) * size[k];
         dy[k] = (p[k][1] * at[2] - at[k] * p[2][1]) / (at[2] * at[2]) * size[k];
         fx[k] = ((at[k] + p[k][0]) / (at[2] + p[2][0]) - at[k] / at[2]) * size[k];
-        fy[k] = ((at[k] + p[k][1]) / (at[2] + p[2][1]) - at[k] / at[2]) * size[k];
+        fy[k] = ((at[k] - p[k][1]) / (at[2] - p[2][1]) - at[k] / at[2]) * size[k];
     }
     if (test->bias == 0.0f) {
         rho = fmax(dx[0] * dx[0] + dx[1] * dx[1], dy[0] * dy[0] + dy[1] * dy[1]);
@@ -2711,6 +2713,56 @@ static void test_split_filters_follow_the_cpu(void)
         fprintf(stderr, "split random: %u checked, %u refused of %u\n", checked, refused, n);
         assert(0);
     }
+}
+
+/* A footprint that is the same everywhere and exactly on the limit (an affine
+ * triangle at one texel a pixel) is one rectangle, magnified as on the CPU,
+ * not a rectangle per pixel.  Once part of a draw is submitted, a triangle
+ * whose Q is negative everywhere is still drawn, and so is one whose planes
+ * give no side: the CPU renderer would draw the submitted part again. */
+static void test_split_filters_edge_footprints(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    const struct tile_case test = { 6U, 6U, GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT,
+                                    0.0f, 0U };
+    MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    MiniGLRixVertex b = tile_vertex(512.0f, 0.0f, 8.0f, 0.0f, 1.0f);
+    MiniGLRixVertex c = tile_vertex(0.0f, 128.0f, 0.0f, 2.0f, 1.0f);
+    MiniGLRixVertex bl = tile_vertex(0.0f, (float)TILE_HEIGHT, 0.0f, 0.0f, 1.0f);
+    MiniGLRixVertex br = tile_vertex((float)TILE_WIDTH, (float)TILE_HEIGHT, 1.0f, 0.0f, 1.0f);
+    MiniGLRixVertex tr = tile_vertex((float)TILE_WIDTH, 0.0f, 1.0f, 1.0f, 8.0f);
+    MiniGLRixVertex tl = tile_vertex(0.0f, 0.0f, 0.0f, 1.0f, 8.0f);
+    unsigned n, compared = 0U, sides = 0U, i;
+
+    tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR);
+    tile_upload(&backend, &test);
+    split_state(&backend, &test);
+    assert(check_filter_triangle(&backend, &test, &a, &b, &c, 0, &compared, &sides) == 1);
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.op_count - backend.draw_first_op == 1U &&
+           backend.ops[backend.draw_first_op].filter_split == 1U);
+    assert(backend.triangle_count - backend.ops[backend.draw_first_op].first_triangle <= 2U);
+    minigl_rix_backend_abort_draw(&backend);
+
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    for (n = 0U; n < 64U && !backend.draw_submitted; ++n)
+        assert(minigl_rix_backend_add_triangle(&backend, &bl, &br, &tr) &&
+               minigl_rix_backend_add_triangle(&backend, &bl, &tr, &tl));
+    assert(backend.draw_submitted);
+    a.q = b.q = c.q = -1.0f;
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    for (i = 0U; i < 3U; ++i) {
+        MiniGLRixVertex *v = i == 0U ? &a : i == 1U ? &b : &c;
+
+        v->q = 1.0f;
+        v->s = INFINITY;
+    }
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    minigl_rix_backend_abort_draw(&backend);
 }
 
 /* What a split-filter draw does not take: points and lines, whose footprint
@@ -6970,6 +7022,7 @@ int main(void)
     test_tiled_draw_waits_for_a_full_pool();
     test_tiled_base_level_and_thin_texture();
     test_split_filters_follow_the_cpu();
+    test_split_filters_edge_footprints();
     test_split_filters_refused();
     test_banded_target_replays_each_band();
     test_banded_target_splits_buffers_within_budget();

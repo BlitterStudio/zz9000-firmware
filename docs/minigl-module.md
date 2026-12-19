@@ -951,17 +951,26 @@ The CPU renderer chooses per pixel from the squared texel step rho² at level
 at most 1, or 2 for a `GL_LINEAR` magnification over a `GL_NEAREST_MIPMAP_*`
 minification (GL's crossover at a LOD of 0.5). It takes this footprint only
 for a texture whose whole chain is there in level 0's format. Its extended
-sampler takes the difference to the next pixel and magnifies when
-0.5 log2 rho² plus the LOD bias is at most that crossover. A draw uses the
-extended sampler when it has any GL 1.3 state, including a LOD bias, or a
-mirrored or border wrap. The backend bounds rho² over each rectangle from
-the planes of S, T and Q, the same way, and keeps a rectangle whole when the
-bound clears the limit by 1/4096. Otherwise it cuts the rectangle where the
-side changes along its middle line. A single pixel takes the side of its own
-rho². There the CPU's float rounding can choose either side, and the step
-changes far more than that from one pixel to the next, so such pixels are
-rare. The rectangles of one side are drawn before those of the other, so a
-triangle adds at most two ops.
+sampler takes the differences to the pixel on the right and the pixel below
+and magnifies when 0.5 log2 rho² plus the LOD bias is at most that
+crossover. A draw uses the extended sampler when it has any GL 1.3 state,
+including a LOD bias, or a mirrored or border wrap. The backend bounds rho²
+over each rectangle from the planes of S, T and Q, the same way, and keeps a
+rectangle whole when the bound clears the limit by 1/4096. Otherwise it cuts
+the rectangle where the side changes along its middle line. A single pixel,
+and a rectangle whose bounds lie within 2^-20 of each other (an affine
+triangle has the same rho² everywhere), takes the side of its rho², counting
+up to 2^-20 above the limit as magnified. The CPU's float rounding decides
+there, a texture drawn at exactly one texel a pixel is magnified on the CPU,
+and a step that varies changes far more than that from one pixel to the next,
+so such pixels are rare. The rectangles of one side are drawn before those
+of the other, so a triangle adds at most two ops.
+
+Once part of a split draw has been submitted it is not handed to the CPU,
+which would draw that part a second time. A pixel where Q is 0, or whose
+texture coordinates are not numbers, is then left out, and a triangle whose
+planes are not numbers is drawn with the filter its op has. Before that,
+these cases keep the whole draw on the CPU.
 
 Split draws need the chain complete for both samplers and no LOD controls
 (base or max level, min or max LOD), and are limited to unit 0, one pass and

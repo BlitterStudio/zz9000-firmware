@@ -6204,88 +6204,98 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
 
 /* The side of the split filters (MiniGLRixFilterSplit) the CPU renderer
  * takes at every sample of the triangle `planes` (exact, backend_tile_planes)
- * in the rectangle [x0, x1) x [y0, y1), whose samples lie in `poly`
- * (backend_region_polygon): 0 magnified, 1 minified, -1 neither or not
- * known.  With `guess` it names the side of the middle of the bounds instead
- * of -1, unless they are not numbers (for one point, its own side).
+ * whose samples lie in `poly` (backend_region_polygon, or one point): 0
+ * magnified, 1 minified, -1 not known.
  * Per pixel, s = S / Q of planes S, T, Q.  The classic sampler takes the
  * analytic gradient, ds/dx = (Sx Q - S Qx) / Q^2; the extended one the change
- * to the next pixel, (Sx Q - S Qx) / (Q (Q + Qx)), and likewise for t and for
- * y.  Each numerator is affine, so its magnitude is largest at a corner of the
- * polygon and smallest there too unless it changes sign; Q, and for the
- * extended sampler Q + Qx and Q + Qy, are affine and must be positive.  rho^2
- * is the larger of the x and the y footprint, (width ds)^2 + (height dt)^2.
- * The bounds of a rectangle must clear the limit by 1/4096 of it, beyond the
- * rounding of either side.  A sample nearer than that takes the side of its
- * own rho^2: the CPU's rounding decides there, and the texel step changes by
- * far more than that from one sample to the next, so few samples ever are. */
+ * to the next pixel to the right and the one below.  Descriptor y grows up
+ * the screen (backend_add_triangle), so the pixel below is y - 1:
+ * (Sx Q - S Qx) / (Q (Q + Qx)) and (S Qy - Sy Q) / (Q (Q - Qy)), and likewise
+ * for t.  Each numerator is affine, so its magnitude is largest at a corner of
+ * the polygon and smallest there too unless it changes sign.  Q, and for the
+ * extended sampler Q + Qx and Q - Qy, are affine too: each must keep one
+ * sign over the polygon, and its magnitude then has its extremes at the
+ * corners.  rho^2 is the larger of the x and the y footprint,
+ * (width ds)^2 + (height dt)^2.
+ * The bounds must clear the limit by 1/4096 of it, beyond the rounding of
+ * either side.  Bounds closer together than 2^-20 of the limit (one point,
+ * or a footprint that is the same everywhere, as on an affine triangle) take
+ * the side of their middle instead, which counts as magnified up to 2^-20
+ * above the limit: the CPU's rounding decides there, an exact limit (a texel
+ * a pixel) magnifies on the CPU, and a step that varies changes by far more
+ * than that from one sample to the next, so few samples ever are that near. */
 static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
-                               const BackendClipVertex *poly, unsigned count, int guess)
+                               const BackendClipVertex *poly, unsigned count)
 {
-    /* Numerators sx, tx, sy, ty: min, max. */
-    float n_lo[4] = { INFINITY, INFINITY, INFINITY, INFINITY };
-    float n_hi[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-    float q_lo = INFINITY, q_hi = 0.0f, qx_lo = INFINITY, qx_hi = 0.0f;
-    float qy_lo = INFINITY, qy_hi = 0.0f;
+    /* Numerators sx, tx, sy, ty, then the denominator factors Q, Q + Qx and
+     * Q - Qy: min and max of each. */
+    float lo_of[7], hi_of[7], mag_lo[3], mag_hi[3];
     float big[4], small[4], hi, lo, limit, margin = 1.0f / 4096.0f;
     float w = split->width, h = split->height;
-    unsigned i, k;
+    unsigned i, k, factors = split->legacy ? 1U : 3U;
 
+    for (k = 0U; k < 7U; ++k) {
+        lo_of[k] = INFINITY;
+        hi_of[k] = -INFINITY;
+    }
     for (i = 0U; i < count; ++i) {
         float x = poly[i].x, y = poly[i].y;
         float s = p->origin[0] + p->per_x[0] * x + p->per_y[0] * y;
         float t = p->origin[1] + p->per_x[1] * x + p->per_y[1] * y;
         float q = p->origin[2] + p->per_x[2] * x + p->per_y[2] * y;
-        float n[4];
+        float v[7];
 
-        n[0] = p->per_x[0] * q - s * p->per_x[2];
-        n[1] = p->per_x[1] * q - t * p->per_x[2];
-        n[2] = p->per_y[0] * q - s * p->per_y[2];
-        n[3] = p->per_y[1] * q - t * p->per_y[2];
-        if (!(q > 0.0f) ||
-            (!split->legacy && (!(q + p->per_x[2] > 0.0f) || !(q + p->per_y[2] > 0.0f))))
-            return -1;
-        for (k = 0U; k < 4U; ++k) {
-            n_lo[k] = fminf(n_lo[k], n[k]);
-            n_hi[k] = fmaxf(n_hi[k], n[k]);
+        v[0] = p->per_x[0] * q - s * p->per_x[2];
+        v[1] = p->per_x[1] * q - t * p->per_x[2];
+        v[2] = p->per_y[0] * q - s * p->per_y[2];
+        v[3] = p->per_y[1] * q - t * p->per_y[2];
+        v[4] = q;
+        v[5] = q + p->per_x[2];
+        v[6] = q - p->per_y[2];
+        for (k = 0U; k < 7U; ++k) {
+            lo_of[k] = fminf(lo_of[k], v[k]);
+            hi_of[k] = fmaxf(hi_of[k], v[k]);
         }
-        q_lo = fminf(q_lo, q);
-        q_hi = fmaxf(q_hi, q);
-        qx_lo = fminf(qx_lo, q + p->per_x[2]);
-        qx_hi = fmaxf(qx_hi, q + p->per_x[2]);
-        qy_lo = fminf(qy_lo, q + p->per_y[2]);
-        qy_hi = fmaxf(qy_hi, q + p->per_y[2]);
+    }
+    for (k = 0U; k < factors; ++k) {
+        float a = lo_of[4U + k], b = hi_of[4U + k];
+
+        if (!(a > 0.0f || b < 0.0f))
+            return -1;
+        mag_lo[k] = fminf(fabsf(a), fabsf(b));
+        mag_hi[k] = fmaxf(fabsf(a), fabsf(b));
     }
     for (k = 0U; k < 4U; ++k) {
         float scale = (k & 1U) != 0U ? h : w;
 
-        big[k] = fmaxf(fabsf(n_lo[k]), fabsf(n_hi[k])) * scale;
-        small[k] = n_lo[k] <= 0.0f && n_hi[k] >= 0.0f ? 0.0f :
-                   fminf(fabsf(n_lo[k]), fabsf(n_hi[k])) * scale;
+        big[k] = fmaxf(fabsf(lo_of[k]), fabsf(hi_of[k])) * scale;
+        small[k] = lo_of[k] <= 0.0f && hi_of[k] >= 0.0f ? 0.0f :
+                   fminf(fabsf(lo_of[k]), fabsf(hi_of[k])) * scale;
     }
     if (split->legacy) {
-        float q4_lo = (q_lo * q_lo) * (q_lo * q_lo), q4_hi = (q_hi * q_hi) * (q_hi * q_hi);
+        float q4_lo = (mag_lo[0] * mag_lo[0]) * (mag_lo[0] * mag_lo[0]);
+        float q4_hi = (mag_hi[0] * mag_hi[0]) * (mag_hi[0] * mag_hi[0]);
 
         hi = fmaxf(big[0] * big[0] + big[1] * big[1], big[2] * big[2] + big[3] * big[3]) / q4_lo;
         lo = fmaxf(small[0] * small[0] + small[1] * small[1],
                    small[2] * small[2] + small[3] * small[3]) / q4_hi;
         limit = split->legacy_limit;
     } else {
-        /* Q (Q + Qx) under the x step, Q (Q + Qy) under the y step. */
-        hi = fmaxf((big[0] * big[0] + big[1] * big[1]) / ((q_lo * qx_lo) * (q_lo * qx_lo)),
-                   (big[2] * big[2] + big[3] * big[3]) / ((q_lo * qy_lo) * (q_lo * qy_lo)));
-        lo = fmaxf((small[0] * small[0] + small[1] * small[1]) /
-                       ((q_hi * qx_hi) * (q_hi * qx_hi)),
-                   (small[2] * small[2] + small[3] * small[3]) /
-                       ((q_hi * qy_hi) * (q_hi * qy_hi)));
+        float dx_lo = mag_lo[0] * mag_lo[1], dx_hi = mag_hi[0] * mag_hi[1];
+        float dy_lo = mag_lo[0] * mag_lo[2], dy_hi = mag_hi[0] * mag_hi[2];
+
+        hi = fmaxf((big[0] * big[0] + big[1] * big[1]) / (dx_lo * dx_lo),
+                   (big[2] * big[2] + big[3] * big[3]) / (dy_lo * dy_lo));
+        lo = fmaxf((small[0] * small[0] + small[1] * small[1]) / (dx_hi * dx_hi),
+                   (small[2] * small[2] + small[3] * small[3]) / (dy_hi * dy_hi));
         limit = split->ext_limit;
     }
     if (hi <= limit * (1.0f - margin))
         return 0;
     if (lo > limit * (1.0f + margin))
         return 1;
-    if (guess && hi == hi && lo == lo)
-        return 0.5f * (hi + lo) > limit;
+    if (hi - lo <= limit * (1.0f / 1048576.0f))
+        return 0.5f * (hi + lo) > limit * (1.0f + 1.0f / 1048576.0f);
     return -1;
 }
 
@@ -6333,7 +6343,7 @@ static int backend_filter_point(const MiniGLRixFilterSplit *split, const Backend
     point.x = x;
     point.y = y;
     point.b[0] = point.b[1] = point.b[2] = 0.0f;
-    return backend_filter_side(split, p, &point, 1U, 1);
+    return backend_filter_side(split, p, &point, 1U);
 }
 
 /* Where to cut a rectangle whose sides are mixed along x (`along_y` clear)
@@ -6389,7 +6399,7 @@ static __attribute__((noinline)) int backend_filter_rect(const MiniGLRixBackend 
     if (count == 0U)
         return -2;
     return one ? backend_filter_point(&backend->filter_split, planes, (float)x0, (float)y0) :
-                 backend_filter_side(&backend->filter_split, planes, poly[0], count, 0);
+                 backend_filter_side(&backend->filter_split, planes, poly[0], count);
 }
 
 /* Draws the rectangle [x0, x1) x [y0, y1) of a triangle of a split-filter
@@ -6398,10 +6408,12 @@ static __attribute__((noinline)) int backend_filter_rect(const MiniGLRixBackend 
  * coordinates fit the TMU centred (backend_region_pass_fits).  A rectangle
  * whose sides are mixed is halved across the side along which Q, and with it
  * the texel step, changes more; others across their longer side.  A sample
- * with no side (a Q that is not positive) or whose coordinates do not fit
- * sends the draw to the CPU.  Only the rectangles of side `want` are drawn:
- * the rectangles are disjoint, so the caller draws one side and then the
- * other, and a triangle takes at most one op per side. */
+ * with no side (Q is 0 there) or whose coordinates do not fit (are not
+ * numbers) sends the draw to the CPU while none of it is submitted, and is
+ * left out after that: the part already submitted cannot be taken back, and
+ * the CPU renderer would draw it again.  Only the rectangles of side `want`
+ * are drawn: the rectangles are disjoint, so the caller draws one side and
+ * then the other, and a triangle takes at most one op per side. */
 static int backend_filter_regions(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
                                   const MiniGLRixVertex *b, const MiniGLRixVertex *c,
                                   const RixVertex *v, const BackendTilePlanes *planes,
@@ -6432,7 +6444,7 @@ static int backend_filter_regions(MiniGLRixBackend *backend, const MiniGLRixVert
                backend_add_triangle(backend, a, b, c, &region);
     }
     if (one)
-        return 0;
+        return backend->draw_submitted;
     split_y = side < 0 ? backend_tile_split_y(planes, 2U, x0, y0, x1, y1) :
               y1 - y0 > x1 - x0;
     if (!split_y) {
@@ -6585,6 +6597,18 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
                 backend_filter_regions(backend, a, b, c, vertices, &planes, box[0], box[1],
                                        box[2], box[3], first ^ 1U))
                 return 1;
+        } else if (!backend->primitive_triangles && backend->draw_submitted &&
+                   backend_region_box(backend, op, vertices, box)) {
+            /* Planes that are not numbers give no side.  Part of the draw
+             * is submitted, so the triangle is drawn whole with the side the
+             * op samples rather than handed to the CPU (see
+             * backend_filter_regions). */
+            BackendRegion region;
+
+            memset(&region, 0, sizeof(region));
+            region.rect = (RixScissor){ (uint16_t)box[0], (uint16_t)box[1], (uint16_t)box[2],
+                                        (uint16_t)box[3], 1U };
+            return backend_add_triangle(backend, a, b, c, &region);
         }
         backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
         return 0;
