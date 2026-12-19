@@ -606,7 +606,7 @@ static ZZ9KMiniGLPacketSetState state16(void)
 static MiniGLRixVertex vertex(float x, float y, uint32_t color)
 {
     MiniGLRixVertex value = { x, y, 0.5f, 1.0f, color,
-                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0U };
+                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0U, 0.0f };
     return value;
 }
 
@@ -2793,9 +2793,9 @@ struct fog_scan {
     unsigned colors_before[FOG_SCAN_TRIANGLES], luts_before[FOG_SCAN_TRIANGLES];
 };
 
-static void fog_scan_stream(const struct model *model, struct fog_scan *scan)
+static void fog_scan_buffer(const struct model *model, unsigned buffer, struct fog_scan *scan)
 {
-    const uint32_t *command = (const uint32_t *)model->command[0];
+    const uint32_t *command = (const uint32_t *)model->command[buffer];
     size_t word;
 
     memset(scan, 0, sizeof(*scan));
@@ -2831,6 +2831,11 @@ static void fog_scan_stream(const struct model *model, struct fog_scan *scan)
                 op == RIX_OP_FOG_LUT_STREAM ? 65U :
                 op == RIX_OP_TEXTURE_STREAM ? 1U + (command[word] & 0x7ffffU) : 1U;
     }
+}
+
+static void fog_scan_stream(const struct model *model, struct fog_scan *scan)
+{
+    fog_scan_buffer(model, 0U, scan);
 }
 
 static float fog_float(uint32_t bits)
@@ -3120,10 +3125,12 @@ static void test_fog_cpu_cases(void)
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
     assert(fog_float(scan.w[0][0]) == 0.25f * fog_plane_factor(infinite));
 
-    /* Projections that are not that perspective, or a modelview that
-     * changes w. */
-    assert(fog_run(&state, modelview, ortho, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
-    assert(fog_run(&state, modelview, modelview, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    /* Orthographic projections (an identity one too) take each vertex's
+     * distance (test_fog_orthographic_distances).  Other projections, or a
+     * modelview that changes w, stay on the CPU. */
+    assert(fog_run(&state, modelview, ortho, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_run(&state, modelview, modelview, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(fog_run(&state, bent, ortho, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     assert(fog_run(&state, modelview, oblique, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     assert(fog_run(&state, modelview, backwards, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     assert(fog_run(&state, bent, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
@@ -3181,6 +3188,171 @@ static void test_fog_cpu_cases(void)
     assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
 }
 
+/* Under an orthographic projection each triangle is fogged at the distance of
+ * its vertices: the plane is the constant 1/4 and the op's table holds the
+ * CPU's factor of that distance at every point.  A triangle at another
+ * distance continues the draw in an op with its own table, a later draw at the
+ * same distance keeps the table, and a triangle whose vertices lie at
+ * different distances sends the draw to the CPU until part of it has been
+ * submitted. */
+static void test_fog_orthographic_distances(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP2, 0.0f, 0.0f, 1.6651f);
+    float modelview[16], ortho[16];
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xff0000ffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0x00ff00ffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0x0000ffffU);
+    MiniGLRixVertex d = vertex(60.0f, 60.0f, 0xffffffffU);
+    struct fog_scan scan;
+    float expected;
+    unsigned t, i;
+
+    fog_identity(modelview);
+    fog_identity(ortho);
+    ortho[10] = -0.02f;
+    ortho[14] = -1.0f;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, ortho);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    a.fog = b.fog = c.fog = d.fog = 0.5f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_add_triangle(&backend, &b, &d, &c));
+    a.fog = b.fog = c.fog = d.fog = 1.5f;
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    /* A second draw at 1.5 keeps the table it finds. */
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_point_square(&backend, 20, 20, 23, 23, &d));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.triangles >= 4U && scan.luts == 2U);
+    for (t = 0U; t < 4U; ++t) {
+        assert(fog_float(scan.w[t][0]) == 0.25f);
+        assert(fog_float(scan.w[t][1]) == 0.0f && fog_float(scan.w[t][2]) == 0.0f);
+        assert(scan.luts_before[t] == (t < 2U ? 1U : 2U));
+        assert((scan.features_before[t] & RIX_FEATURE_FOG) != 0U);
+    }
+    /* The last table, at 1.5: the factor in each of its 32 entries, with no
+     * slope, which the unit reads at the plane's 1/4. */
+    expected = fog_expected(FOG_EXP2, 0.0f, 0.0f, 1.6651f, 1.5f);
+    for (i = 0U; i < 32U; ++i) {
+        assert(scan.lut[2U * i] == 0U);
+        assert(fabsf((float)(int32_t)scan.lut[2U * i + 1U] / 1073741824.0f - expected) < 1e-5f);
+    }
+    assert(fabsf(fog_unit_factor(scan.lut, 0.25f) - expected) < 2e-3f);
+
+    /* Vertices at two distances, or at one distance on both sides of the eye
+     * (the CPU interpolates the signed coordinate through 0): the CPU, with
+     * the fog reason's stage. */
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, ortho);
+    minigl_rix_backend_set_state(&backend, &state);
+    a.fog = 0.5f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(!minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.reject_stage == MINIGL_RIX_REJECT_FOG);
+    assert(!minigl_rix_backend_add_line(&backend, &a, &b));
+    a.fog = -1.5f;
+    assert(!minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.reject_stage == MINIGL_RIX_REJECT_FOG);
+    minigl_rix_backend_abort_draw(&backend);
+    /* All on the other side: fogged by the magnitude. */
+    a.fog = b.fog = c.fog = -1.5f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.luts == 1U &&
+           fabsf((float)(int32_t)scan.lut[1] / 1073741824.0f - expected) < 1e-5f);
+    /* Once part of the draw is submitted, such a triangle takes the distance
+     * of its first vertex rather than drawing the submitted part twice. */
+    a.fog = 0.5f;
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    backend.draw_submitted = 1U;
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.ops[backend.op_count - 1U].fog_distance == 0.5f);
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+}
+
+/* Orthographic fog at 0.5 under EXP2 0.5: the factor a table of `scan` must
+ * hold in every entry. */
+static int fog_ortho_table_is(const struct fog_scan *scan, float distance)
+{
+    float expected = fog_expected(FOG_EXP2, 0.0f, 0.0f, 1.6651f, distance);
+    unsigned i;
+
+    for (i = 0U; i < 32U; ++i)
+        if (scan->lut[2U * i] != 0U ||
+            fabsf((float)(int32_t)scan->lut[2U * i + 1U] / 1073741824.0f - expected) >= 1e-5f)
+            return 0;
+    return 1;
+}
+
+/* An orthographic fog draw longer than one command buffer continues in the
+ * next with the table of its distance, and with asynchronous feeding, which
+ * writes a recorded op straight into the packet, the op is written only once
+ * its first primitive has given the table. */
+static void test_fog_orthographic_continues(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    MiniGLRixPlatform io;
+    ZZ9KMiniGLPacketSetState state = fog_state(FOG_EXP2, 0.0f, 0.0f, 1.6651f);
+    float modelview[16], ortho[16];
+    MiniGLRixVertex a = vertex(10.0f, 10.0f, 0xff0000ffU);
+    MiniGLRixVertex b = vertex(60.0f, 10.0f, 0x00ff00ffU);
+    MiniGLRixVertex c = vertex(10.0f, 60.0f, 0x0000ffffU);
+    struct fog_scan first, second;
+    unsigned i;
+
+    fog_identity(modelview);
+    fog_identity(ortho);
+    ortho[10] = -0.02f;
+    ortho[14] = -1.0f;
+    a.fog = b.fog = c.fog = 0.5f;
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, ortho);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    for (i = 0U; i < 800U && !backend.draw_submitted; ++i)
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(backend.draw_submitted);
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_buffer(&model, 0U, &first);
+    fog_scan_buffer(&model, 1U, &second);
+    assert(first.luts == 1U && fog_ortho_table_is(&first, 0.5f));
+    assert(second.luts == 1U && second.triangles >= 1U && fog_ortho_table_is(&second, 0.5f));
+
+    memset(&model, 0, sizeof(model));
+    model.texture_bytes = sizeof(model.textures);
+    model.csr[RIX_DRV_CSR_IDENTITY / 4U] = RIX_DRV_IDENTITY_VALUE;
+    model.csr[RIX_DRV_CSR_VERSION / 4U] = RIX_DRV_VERSION_VALUE;
+    model.csr[RIX_DRV_CSR_STATUS / 4U] = RIX_DRV_STATUS_IDLE;
+    model.fifo_vacancy = FIFO_CAPACITY;
+    model.complete_packets = 1U;
+    io = platform(&model);
+    io.async_feed = 1U;
+    io.command_buffer_count = 2U;
+    minigl_rix_backend_init(&backend, &io);
+    minigl_rix_backend_set_projection(&backend, modelview, ortho);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_buffer(&model, 0U, &first);
+    assert(first.luts == 1U && first.triangles == 1U && fog_ortho_table_is(&first, 0.5f));
+}
+
 /* A clear is not fogged and does not depend on the projection. */
 static void test_fog_does_not_hold_back_clears(void)
 {
@@ -3190,7 +3362,9 @@ static void test_fog_does_not_hold_back_clears(void)
     float modelview[16], ortho[16];
     struct fog_scan scan;
 
+    /* A modelview that changes w keeps fog on the CPU. */
     fog_identity(modelview);
+    modelview[3] = 0.1f;
     fog_identity(ortho);
     ortho[10] = -0.02f;
     init_backend(&backend, &model, TEXTURE_SLOTS);
@@ -6711,6 +6885,8 @@ int main(void)
     test_fog_unit_reads_the_plane_the_backend_writes();
     test_fog_off_draws_unchanged();
     test_fog_cpu_cases();
+    test_fog_orthographic_distances();
+    test_fog_orthographic_continues();
     test_fog_does_not_hold_back_clears();
     test_fog_registers_follow_changes();
     test_partial_rgb_mask_stays_on_cpu();

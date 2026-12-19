@@ -4290,15 +4290,15 @@ static int cube_emit(const CubeVert *a, const CubeVert *b, const CubeVert *c, in
     if (!cube_project(face, a->d, &s, &t, &q))
         return 0;
     va = (MiniGLRixVertex){ a->v.sx, a->v.sy, a->v.sz, a->v.inv_w, a->v.color,
-                            s, t, q, a->v.u1, a->v.v1, a->v.q1, 0U };
+                            s, t, q, a->v.u1, a->v.v1, a->v.q1, 0U, a->v.fog_coord };
     if (!cube_project(face, b->d, &s, &t, &q))
         return 0;
     vb = (MiniGLRixVertex){ b->v.sx, b->v.sy, b->v.sz, b->v.inv_w, b->v.color,
-                            s, t, q, b->v.u1, b->v.v1, b->v.q1, 0U };
+                            s, t, q, b->v.u1, b->v.v1, b->v.q1, 0U, b->v.fog_coord };
     if (!cube_project(face, c->d, &s, &t, &q))
         return 0;
     vc = (MiniGLRixVertex){ c->v.sx, c->v.sy, c->v.sz, c->v.inv_w, c->v.color,
-                            s, t, q, c->v.u1, c->v.v1, c->v.q1, 0U };
+                            s, t, q, c->v.u1, c->v.v1, c->v.q1, 0U, c->v.fog_coord };
     return minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc);
 }
 
@@ -4430,14 +4430,14 @@ static int cube_split_emit(const CubePoly *start)
 
                 va = (MiniGLRixVertex){ poly->v[0].v.sx, poly->v[0].v.sy, poly->v[0].v.sz,
                     poly->v[0].v.inv_w, poly->v[0].v.color, 0.5f, 0.5f, 1.0f,
-                    poly->v[0].v.u1, poly->v[0].v.v1, poly->v[0].v.q1, 0U };
+                    poly->v[0].v.u1, poly->v[0].v.v1, poly->v[0].v.q1, 0U, poly->v[0].v.fog_coord };
                 vb = (MiniGLRixVertex){ poly->v[v].v.sx, poly->v[v].v.sy, poly->v[v].v.sz,
                     poly->v[v].v.inv_w, poly->v[v].v.color, 0.5f, 0.5f, 1.0f,
-                    poly->v[v].v.u1, poly->v[v].v.v1, poly->v[v].v.q1, 0U };
+                    poly->v[v].v.u1, poly->v[v].v.v1, poly->v[v].v.q1, 0U, poly->v[v].v.fog_coord };
                 vc = (MiniGLRixVertex){ poly->v[v + 1U].v.sx, poly->v[v + 1U].v.sy,
                     poly->v[v + 1U].v.sz, poly->v[v + 1U].v.inv_w, poly->v[v + 1U].v.color,
                     0.5f, 0.5f, 1.0f, poly->v[v + 1U].v.u1, poly->v[v + 1U].v.v1,
-                    poly->v[v + 1U].v.q1, 0U };
+                    poly->v[v + 1U].v.q1, 0U, poly->v[v + 1U].v.fog_coord };
                 if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
                     return 0;
             }
@@ -4636,11 +4636,14 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                     g_rix_collecting = -1;
             } else {
                 MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, v0->color,
-                                       v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
+                                       v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U,
+                                       v0->fog_coord };
                 MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, v1->color,
-                                       v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
+                                       v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U,
+                                       v1->fog_coord };
                 MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
-                                       v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+                                       v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U,
+                                       v2->fog_coord };
 
                 if (g_state.shade_model == GL_FLAT) {
                     /* The flat colour render_clipped_polygon and the point
@@ -5035,9 +5038,9 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
 static void rix_line(const Vertex *a, const Vertex *b, int width)
 {
     MiniGLRixVertex va = { a->sx, a->sy, a->sz, a->inv_w, a->color,
-                           a->u0, a->v0, a->q0, a->u1, a->v1, a->q1, 0U };
+                           a->u0, a->v0, a->q0, a->u1, a->v1, a->q1, 0U, a->fog_coord };
     MiniGLRixVertex vb = { b->sx, b->sy, b->sz, b->inv_w, b->color,
-                           b->u0, b->v0, b->q0, b->u1, b->v1, b->q1, 0U };
+                           b->u0, b->v0, b->q0, b->u1, b->v1, b->q1, 0U, b->fog_coord };
     int ok;
 
     clip_charge();
@@ -5271,7 +5274,8 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
                 {
                     MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
                                             ps, pt, pq, vertex->u1, vertex->v1, vertex->q1,
-                                            g_rix_secondary ? vertex->spec : 0U };
+                                            g_rix_secondary ? vertex->spec : 0U,
+                                            vertex->fog_coord };
 
                     if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
                                                              y_last, &rix))
@@ -5613,11 +5617,11 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
         triangle_unclipped_cube(v0, v1, v2, c0, c1, c2, provoking->color);
     } else {
         MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, c0,
-                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
+                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U, v0->fog_coord };
         MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, c1,
-                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
+                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U, v1->fog_coord };
         MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, c2,
-                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U, v2->fog_coord };
 
         if (g_state.shade_model == GL_FLAT) {
             /* The CPU path's flat colour is the provoking vertex's colour,
@@ -6965,8 +6969,10 @@ static uint32_t rix_fallback_reason(uint32_t reason)
     if (reason == ZZ9K_MGL_FALLBACK_NONE && g_rix_cpu_frame &&
         g_rix_cpu_reason != ZZ9K_MGL_FALLBACK_NONE)
         return g_rix_cpu_reason;
-    return reason == ZZ9K_MGL_FALLBACK_NONE ?
-        ZZ9K_MGL_FALLBACK_DRAW_REJECTED : rix_texture_reason(reason);
+    if (reason == ZZ9K_MGL_FALLBACK_NONE)
+        return g_rix.reject_stage == MINIGL_RIX_REJECT_FOG ? ZZ9K_MGL_FALLBACK_FOG :
+                                                             ZZ9K_MGL_FALLBACK_DRAW_REJECTED;
+    return rix_texture_reason(reason);
 }
 static int rix_begin_draw(void)
 {
@@ -9018,8 +9024,10 @@ int minigl_raster_draw_packed_fast(const uint8_t *payload, uint32_t bytes,
     position = ((format >> 0) & 3U) + 2U;
     /* The fog plane carries |eye z| and the CPU fogs |eye z / eye w|: a packed
      * position with a w is left to the general path, which checks each w
-     * (wire_fog_w_not_one). */
-    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U && position == 4U)
+     * (wire_fog_w_not_one).  Orthographic fog needs each vertex's distance
+     * (MiniGLRixVertex.fog), which this path does not compute. */
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U &&
+        (position == 4U || g_rix.fog_ortho))
         return 0;
     color_mode = (format >> 2) & 3U;
     tex0 = (format >> 4) & 3U;

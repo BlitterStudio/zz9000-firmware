@@ -415,7 +415,9 @@ pixels here. That is why the firmware uses this order only for `LESS`,
 an opaque alias model with polygon offset, alpha-blended particles with
 depth writes off, and an alpha-tested HUD.  The alias fallback holds the rest
 of the frame on the CPU.  The capture asserts one RasterIX submission, one
-hardware and three software draws, with polygon offset as the first reason.
+hardware and three software draws, with fog as the first reason: the scene
+loads no projection, which is orthographic, and the model's centre lies at
+another eye distance than its rim.
 The EF replay ends at the CPU hand-off, so compare `frame.ppm` with
 `cpu_world.ppm`.  Then run `rix_v9_capture --compose OUT/glquake_like`: it
 loads the replayed `frame.ppm` into the live RGB565 target and finishes the

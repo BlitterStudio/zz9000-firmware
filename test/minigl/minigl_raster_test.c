@@ -1145,6 +1145,27 @@ static void assert_rix_fog_w_stays_on_cpu(void)
             assert(minigl_raster_finish());
         }
     }
+    /* An orthographic projection (here the identity): a triangle at one eye z
+     * draws on RasterIX.  One whose eye z is 0.5 at a vertex and -0.5 at the
+     * others is at one distance everywhere but stays on the CPU, which
+     * interpolates the signed coordinate through 0. */
+    memset(projection, 0, sizeof(projection));
+    projection[0] = projection[5] = projection[10] = projection[15] = 1.0f;
+    minigl_raster_load_matrix(1U, projection);
+    for (pass = 0U; pass < 2U; ++pass) {
+        for (v = 0U; v < 3U; ++v) {
+            vertex(v, xy[v][0], xy[v][1], pass && v == 0U ? 0.5f : -0.5f, 0xff0000ffU, 0.0f,
+                   0.0f);
+            putfloat(vertices + v * VSTRIDE + 44U, 1.0f);
+        }
+        minigl_raster_reset_frame_counters();
+        minigl_raster_draw_arrays(GL_TRIANGLES, 0U, VSTRIDE, 0U, 3U, 0U);
+        assert(minigl_raster_draws_hardware() == (pass ? 0U : 1U));
+        assert(minigl_raster_draws_software() == (pass ? 1U : 0U));
+        if (pass)
+            assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
+        assert(minigl_raster_finish());
+    }
     minigl_raster_set_rix_platform(NULL);
 }
 

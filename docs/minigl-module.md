@@ -369,7 +369,8 @@ cube map bound, run on the CPU with the reason `draw rejected`.
 ### RasterIX fog
 
 `GL_FOG` with `GL_LINEAR`, `GL_EXP` or `GL_EXP2` draws on RasterIX under a
-perspective projection. The fog unit mixes the RGB of each fragment toward
+perspective projection, and under an orthographic one where each primitive
+lies at one eye distance (below). The fog unit mixes the RGB of each fragment toward
 the fog colour and leaves alpha alone, as GL does, by a factor it reads from
 a table of 33 points. The backend sets the fog feature bit, writes the fog
 colour when it changes and the table when the mode, its start and end or
@@ -401,15 +402,30 @@ The table is an approximation of the fog function:
   resolves is accurate to about `d / (n * 2^13)` of itself, and from
   `n * 2^13` on the value reads zero, which fogs fully.
 
-The draw stays on the CPU, with the fog reason, for an orthographic projection
-and any projection whose fourth row is not (0, 0, -s, 0) or whose third row has
-x or y terms, for a modelview that changes w, for a fog mode GL does not have,
-for a second pass (the lightmap path's unit 1 or a secondary colour would fog
-its terms separately), and when the fog factor is above 1/64 anywhere from `n *
-2^13` to the far plane (to infinity without one). The factor is monotone in the
-distance in every mode but does not always fall, as with linear fog whose start
-is above its end, so the two ends of that range are checked. Clears are not
-fogged and do not depend on any of this.
+Under an orthographic projection, whose fourth row is (0, 0, 0, 1), the clip w
+is 1 and says nothing about the distance. Each vertex brings the fog coordinate
+the CPU rasterizer interpolates instead, and the CPU fogs by its magnitude. A
+triangle, line or point whose vertices have one coordinate `c` (one eye
+distance, on one side of the eye) is fogged by `f(|c|)` all over: its draw
+writes a table that holds `f(|c|)` at every point and a constant value of 0.25,
+which reads it. The next primitive with another coordinate continues the draw
+with its own table. A primitive whose vertices have different coordinates would
+need a factor that varies across it; the draw then stays on the CPU with the
+fog reason. If part of the draw has already gone to RasterIX (a draw longer
+than one command buffer), a CPU redraw would draw that part twice, so such a
+primitive takes the coordinate of its first vertex. The packed fast path
+computes no fog coordinates, so packed draws under such fog take the general
+path.
+
+The draw stays on the CPU, with the fog reason, for any other projection whose
+fourth row is not (0, 0, -s, 0) or whose third row has x or y terms, for a
+modelview that changes w, for a fog mode GL does not have, for a second pass
+(the lightmap path's unit 1 or a secondary colour would fog its terms
+separately), and when the fog factor is above 1/64 anywhere from `n * 2^13` to
+the far plane (to infinity without one). The factor is monotone in the distance
+in every mode but does not always fall, as with linear fog whose start is above
+its end, so the two ends of that range are checked. Clears are not fogged and
+do not depend on any of this.
 
 With the affine modelview the backend requires, an object w other than 1
 breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane

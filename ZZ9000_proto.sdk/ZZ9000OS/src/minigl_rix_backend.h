@@ -147,6 +147,10 @@ typedef struct MiniGLRixVertex {
      * ZZ9K_MGL_GL13_SECONDARY; its second pass draws it as the vertex
      * colour.  Read only for such a draw. */
     uint32_t spec;
+    /* The fog coordinate the CPU interpolates for this vertex; it fogs by the
+     * magnitude.  Read only for a fogged draw under an orthographic
+     * projection. */
+    float fog;
 } MiniGLRixVertex;
 
 /* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
@@ -254,9 +258,12 @@ typedef struct MiniGLRixRecordedOp {
     float depth_base;
     /* The fog the draw was recorded with (see minigl_rix_backend_set_projection):
      * the near distance its LUT is built from, and the factor applied to every
-     * vertex's reciprocal w.  0 and 1 when fog is off. */
+     * vertex's reciprocal w.  0 and 1 when fog is off.  Under an orthographic
+     * projection fog_near is 0 and every triangle of the op has the fog
+     * coordinate fog_distance (NaN until its first triangle). */
     float fog_near;
     float fog_w_scale;
+    float fog_distance;
     float depth_scale;
     uint8_t two_pass;
     uint8_t type;
@@ -326,8 +333,10 @@ typedef struct MiniGLRixBackend {
     /* What the current projection allows for fog, set by
      * minigl_rix_backend_set_projection: the near and far eye distances (far 0
      * is unbounded) and the factor from the reciprocal clip w to the fog
-     * plane.  fog_near 0 means the projection cannot carry fog. */
+     * plane.  fog_near 0 means the projection cannot carry fog, unless
+     * fog_ortho says it is orthographic. */
     float fog_near, fog_far, fog_w_scale;
+    uint8_t fog_ortho;
     uint8_t frame_active;
     uint8_t needs_color_read;
     uint8_t needs_depth_read;
@@ -592,7 +601,9 @@ size_t minigl_rix_backend_test_command_words(const MiniGLRixBackend *backend);
 #define MINIGL_RIX_REJECT_BUDGET       11U
 #define MINIGL_RIX_REJECT_END_TARGET   12U
 #define MINIGL_RIX_REJECT_PREPARE_TARGET 13U
-#define MINIGL_RIX_REJECT_STAGES       14U
+/* An orthographic fog triangle whose vertices lie at different distances. */
+#define MINIGL_RIX_REJECT_FOG          14U
+#define MINIGL_RIX_REJECT_STAGES       15U
 /* One line per stage per context: the stage and the draw state. */
 void minigl_rix_backend_log_reject(const MiniGLRixBackend *backend, uint16_t mode);
 
