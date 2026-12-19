@@ -361,8 +361,12 @@ typedef struct MiniGLRixBackend {
     struct rix_drv_feed feed;
     MiniGLRixTexture textures[MINIGL_RIX_MAX_TEXTURES];
     uint16_t texture_hint[MINIGL_RIX_TEXTURE_HINTS];
+    /* The textures TMU0 and the lightmap pass sample.  While unit1_alone is
+     * set (unit 1 textured with unit 0 off, minigl_rix_backend_set_state),
+     * bound_texture holds unit 1's binding and bound_texture1 unit 0's. */
     uint32_t bound_texture;
     uint32_t bound_texture1;
+    uint8_t unit1_alone;
     uint32_t lru_clock;
     uint32_t texture_incarnation_clock;
     size_t triangle_count;

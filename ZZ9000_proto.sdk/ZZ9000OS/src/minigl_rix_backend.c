@@ -1800,7 +1800,7 @@ void minigl_rix_backend_bind_texture(MiniGLRixBackend *backend, uint16_t unit, u
 {
     if (backend == NULL || unit > 1U)
         return;
-    if (unit == 0U)
+    if ((unit == 0U) != (backend->unit1_alone != 0U))
         backend->bound_texture = id;
     else
         backend->bound_texture1 = id;
@@ -3613,12 +3613,57 @@ int minigl_rix_backend_available(const MiniGLRixBackend *backend)
     return backend != NULL && backend->available && !backend->error && !backend->force_cpu;
 }
 
+/* Unit 1 textured with unit 0 off samples its texture into the primary
+ * colour, as unit 0 does alone: TMU0 draws it with unit 1's environment,
+ * bias and coordinates (backend_unit_vertex).  The state the backend judges
+ * then names unit 0, and the two bindings trade places.  A GL_COMBINE or cube
+ * map on unit 1 keeps the multitexture fallback: the wire maps a combiner
+ * and selects cube faces for unit 0 only. */
+static void backend_select_units(MiniGLRixBackend *backend)
+{
+    ZZ9KMiniGLPacketSetState *state = &backend->state;
+    uint8_t alone = (state->enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 |
+                                              ZZ9K_MGL_STATE_TEXTURE_2D_1)) ==
+                        ZZ9K_MGL_STATE_TEXTURE_2D_1 &&
+                    (state->gl13_flags & (ZZ9K_MGL_GL13_COMBINE | ZZ9K_MGL_GL13_CUBE)) == 0U;
+
+    if (alone != backend->unit1_alone) {
+        uint32_t id = backend->bound_texture;
+
+        backend->bound_texture = backend->bound_texture1;
+        backend->bound_texture1 = id;
+        backend->unit1_alone = alone;
+    }
+    if (!alone)
+        return;
+    state->enabled_flags ^= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    state->tex_env_mode[0] = state->tex_env_mode[1];
+    state->tex_env_color[0] = state->tex_env_color[1];
+    state->lod_bias[0] = state->lod_bias[1];
+    state->lod_bias[1] = 0.0f;
+}
+
+/* A vertex as TMU0 reads it: unit 1's coordinates while unit 1 draws alone. */
+static const MiniGLRixVertex *backend_unit_vertex(const MiniGLRixBackend *backend,
+                                                  const MiniGLRixVertex *vertex,
+                                                  MiniGLRixVertex *copy)
+{
+    if (!backend->unit1_alone)
+        return vertex;
+    *copy = *vertex;
+    copy->s = vertex->s1;
+    copy->t = vertex->t1;
+    copy->q = vertex->q1;
+    return copy;
+}
+
 void minigl_rix_backend_set_state(MiniGLRixBackend *backend,
                                   const ZZ9KMiniGLPacketSetState *state)
 {
     if (backend == NULL || state == NULL)
         return;
     backend->state = *state;
+    backend_select_units(backend);
     /* With the LOD capability a bias is drawn (lod_bias), so the flag that
      * kept it on the CPU is not part of the state the backend judges. */
     if (backend_lod_capable(backend))
@@ -5968,7 +6013,13 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                     const MiniGLRixVertex *b,
                                     const MiniGLRixVertex *c)
 {
-    return backend_add_triangle(backend, a, b, c, NULL);
+    MiniGLRixVertex copies[3];
+
+    if (backend == NULL || a == NULL || b == NULL || c == NULL)
+        return 0;
+    return backend_add_triangle(backend, backend_unit_vertex(backend, a, &copies[0]),
+                                backend_unit_vertex(backend, b, &copies[1]),
+                                backend_unit_vertex(backend, c, &copies[2]), NULL);
 }
 
 static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
@@ -6275,9 +6326,11 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     RixTriangle *out0;
     RixTriangle *out1;
     uint8_t *slot = NULL;
+    MiniGLRixVertex copy;
 
     if (backend == NULL || !backend->collecting || vertex == NULL)
         return 0;
+    vertex = backend_unit_vertex(backend, vertex, &copy);
     op = &backend->ops[backend->op_count - 1U];
     if (op->scissor_empty) {
         minigl_profile_count(MGLP_N_CULLED, 2U);
@@ -6378,12 +6431,14 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
 int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
                                 const MiniGLRixVertex *b)
 {
-    MiniGLRixVertex a_lo, a_hi, b_lo, b_hi;
+    MiniGLRixVertex a_lo, a_hi, b_lo, b_hi, a_copy, b_copy;
     uint8_t first, second;
     int x_major, ok;
 
     if (backend == NULL || !backend->collecting || a == NULL || b == NULL)
         return 0;
+    a = backend_unit_vertex(backend, a, &a_copy);
+    b = backend_unit_vertex(backend, b, &b_copy);
     x_major = fabsf(b->x - a->x) >= fabsf(b->y - a->y);
     a_lo = a_hi = *a;
     b_lo = b_hi = *b;

@@ -3282,10 +3282,11 @@ static void test_fallback_reasons_and_logging(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_FOG;
 
-    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    /* Both units without the depth test the lightmap path needs. */
+    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
-    state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    state.enabled_flags &= ~(ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1);
 
     state.polygon_mode = 0x1b01U;
     minigl_rix_backend_set_state(&backend, &state);
@@ -3739,6 +3740,95 @@ static void test_two_texture_multipass_recording(void)
     state.tex_env_mode[1] = GL_DECAL;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+}
+
+/* Draws a textured quad as one draw: unit 0 alone, or unit 1 alone with unit
+ * 0 bound to another texture and its coordinates and environment set to
+ * values that must not be read. */
+static void unit_draw(MiniGLRixBackend *backend, struct model *model, int unit1)
+{
+    ZZ9KMiniGLPacketSetState state = state16();
+    MiniGLRixVertex v[4] = {
+        vertex(10.0f, 10.0f, 0xc08040ffU), vertex(60.0f, 10.0f, 0x40c080ffU),
+        vertex(10.0f, 60.0f, 0x8040c0ffU), vertex(60.0f, 60.0f, 0xffffffffU),
+    };
+    uint32_t first[16], second[16];
+    unsigned i;
+
+    for (i = 0U; i < 16U; ++i) {
+        first[i] = 0x10203040U * (i + 1U) | 0xffU;
+        second[i] = 0x0a141e28U * (i + 3U) | 0xffU;
+    }
+    init_backend(backend, model, TEXTURE_SLOTS);
+    assert(minigl_rix_backend_upload_texture(backend, 1U, 0U, first, 4U, 4U,
+                                              ZZ9K_MGL_TEX_INTERNAL_RGB));
+    assert(minigl_rix_backend_upload_texture(backend, 2U, 0U, second, 4U, 4U,
+                                              ZZ9K_MGL_TEX_INTERNAL_RGB));
+    minigl_rix_backend_tex_params(backend, 1U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+    minigl_rix_backend_tex_params(backend, 2U, GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+    for (i = 0U; i < 4U; ++i) {
+        float s = (float)(i & 1U) * 1.5f - 0.25f, t = (float)(i >> 1) * 0.75f;
+
+        v[i].s = unit1 ? 7.0f : s;
+        v[i].t = unit1 ? -3.0f : t;
+        v[i].q = unit1 ? 0.5f : 1.0f;
+        v[i].s1 = unit1 ? s : 5.0f;
+        v[i].t1 = unit1 ? t : 9.0f;
+        v[i].q1 = unit1 ? 1.0f : 0.25f;
+    }
+    state.enabled_flags = unit1 ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    state.tex_env_mode[unit1] = GL_DECAL;
+    state.tex_env_color[unit1] = 0x336699ccU;
+    state.tex_env_mode[!unit1] = GL_REPLACE;
+    state.tex_env_color[!unit1] = 0xff00ffffU;
+    if (unit1) {
+        /* Unit 1 is bound before and after the state that makes it the
+         * only one; unit 0 keeps a texture that must not be drawn. */
+        minigl_rix_backend_bind_texture(backend, 1U, 1U);
+        minigl_rix_backend_set_state(backend, &state);
+        minigl_rix_backend_bind_texture(backend, 1U, 2U);
+        minigl_rix_backend_bind_texture(backend, 0U, 1U);
+    } else {
+        minigl_rix_backend_bind_texture(backend, 0U, 2U);
+        minigl_rix_backend_bind_texture(backend, 1U, 1U);
+        minigl_rix_backend_set_state(backend, &state);
+    }
+    assert(minigl_rix_backend_eval_fallback(backend) == ZZ9K_MGL_FALLBACK_NONE);
+    assert(minigl_rix_backend_begin_draw(backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(backend, &v[0], &v[1], &v[2]));
+    assert(minigl_rix_backend_add_line(backend, &v[1], &v[3]));
+    assert(minigl_rix_backend_add_point_square(backend, 30, 30, 33, 33, &v[3]));
+    assert(!backend->ops[0].two_pass);
+    assert(minigl_rix_backend_end_draw(backend, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_drain(backend));
+}
+
+/* Unit 1 with unit 0 off draws on TMU0 exactly as the same texture,
+ * environment and coordinates on unit 0 do; GL_COMBINE or a cube map on unit
+ * 1 still stays on the CPU, and enabling both units again restores the
+ * bindings. */
+static void test_unit1_alone_draws_as_unit0(void)
+{
+    static struct model unit0_model, unit1_model;
+    MiniGLRixBackend unit0, unit1;
+    ZZ9KMiniGLPacketSetState state = state16();
+
+    unit_draw(&unit0, &unit0_model, 0);
+    unit_draw(&unit1, &unit1_model, 1);
+    assert(memcmp(unit0_model.command[0], unit1_model.command[0],
+                  COMMAND_WORDS * sizeof(uint32_t)) == 0);
+
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    state.gl13_flags = ZZ9K_MGL_GL13_COMBINE;
+    minigl_rix_backend_set_state(&unit1, &state);
+    assert(minigl_rix_backend_eval_fallback(&unit1) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    state.gl13_flags = ZZ9K_MGL_GL13_CUBE;
+    minigl_rix_backend_set_state(&unit1, &state);
+    assert(minigl_rix_backend_eval_fallback(&unit1) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    state.gl13_flags = 0U;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    minigl_rix_backend_set_state(&unit1, &state);
+    assert(unit1.bound_texture == 1U && unit1.bound_texture1 == 2U);
 }
 
 /* A triangle RasterIX setup finds empty (collinear at 1/32 px) draws
@@ -6631,6 +6721,7 @@ int main(void)
     test_surface_handoff_and_recorded_texture_state();
     test_disabled_backend_is_one_shot();
     test_two_texture_multipass_recording();
+    test_unit1_alone_draws_as_unit0();
     test_texture_wrap_capability_and_border_exactness();
     test_lod_register_words();
     test_lod_default_sampler_stream();
