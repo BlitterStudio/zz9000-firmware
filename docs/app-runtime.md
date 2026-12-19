@@ -900,22 +900,34 @@ stencil attachment. See the [MiniGL module's stencil limits](minigl-module.md#ap
 
 ### Card-local window copies
 
-On a Picasso96 screen on the same Zorro III ZZ9000, `aar-run` can copy an
-unscaled window frame from its shared surface to a staging bitmap on the
-card, without reading the pixels over Zorro. The source and bitmap must have
-the same pixel format. The app sees only its shared surface, which stays its
-stable display buffer. The client checks that the installed `aar.library`
-extension table covers `surface_can_copy` and `surface_copy` before calling
-them. The adapter checks the screen's board memory base against the
-attached card and probes the firmware's copy status. An older library or
-firmware, a screen on another card, an unsuitable format or staging bitmap,
-or a refused or failed copy leaves presentation on the CPU pixel-array path.
+For an unscaled window on the same Zorro III ZZ9000, `aar-run` can copy
+frames on the card without reading pixels over Zorro. The app's pixel
+format must match the Picasso96 screen. The client checks that the installed
+`aar.library` extension table covers `surface_can_copy` and `surface_copy`.
+The adapter checks the screen's board memory base against the attached card
+and probes the firmware's copy status.
 
-The client holds the source live and the staging bitmap locked while
-`surface_copy` runs. After completion it unlocks the staging bitmap and uses
-Picasso96 `BltBitMapRastPort` to draw into the window, so normal layer
-clipping and refresh apply. The firmware copy does not convert pixels,
-manage layers, or acknowledge the app's flip. `surface_copy` returns `AAR_OK`
+When it can stage a frame on the card, `aar-run` tries to allocate two
+stable shared buffers at open and resize. The app draws into the back
+buffer and the two trade places on flip completion. Call `aar_display_refresh`
+before drawing again and use the updated `back` pointer. If the second
+allocation fails or the launcher uses `DISPLAY=SINGLE`, the runtime copies
+each frame from a private back buffer into one shared buffer.
+
+With two shared buffers, `aar-run` can copy the submitted frame straight
+to the locked screen bitmap when one visible clip rectangle covers the
+drawing area. It checks visibility again under the window layer lock after
+waiting for the beam and holds that lock until the copy finishes.
+
+If part of the picture is hidden, the direct copy fails or only one shared
+buffer is available, `aar-run` copies into a locked staging bitmap instead.
+It unlocks the bitmap before calling `BltBitMapRastPort` so Picasso96 can
+clip the frame and restore hidden pixels when the window is uncovered.
+If the card cannot stage the frame, the client uses `p96WritePixelArray`.
+
+The client keeps the source live and the destination bitmap locked while
+`surface_copy` runs. The firmware copy does not convert pixels, manage
+layers, or acknowledge the app's flip. `surface_copy` returns `AAR_OK`
 after the card finishes writing the destination, `AAR_E_NOSYS` if the copy
 facility is unavailable, or `AAR_E_INVAL` for an invalid span or copy
 geometry.
@@ -961,7 +973,10 @@ during that interval. The firmware completes the copy before serving the
 status read, so there is no pending state to poll.
 
 The extension table's `scanout_blank_in` tells the client when the card's
-output next starts a vertical blank, so it can draw the window then.
+output next starts a vertical blank. For `AAR_DISPLAY_VSYNC`, the client
+uses this timing and the duration of recent copies to start the visible
+copy behind the beam. A change of size or a switch between direct and
+staged copies resets the timing samples.
 `WaitTOF` follows the Amiga's own display, which has no fixed phase to the
 card's HDMI output. The adapter qualifies the screen the same way as
 `surface_can_copy` and makes one aligned 32-bit read of `0x130`, without a
