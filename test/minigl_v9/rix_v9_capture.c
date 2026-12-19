@@ -1924,9 +1924,9 @@ static void submit_glquake_alias(mw_ctx *c)
     put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
     put_texture_stage(&q, 0U, GLQUAKE_ALIAS_TEXTURE, 1U, 0x2100U);
     /* Polygon offset draws on RasterIX. Fog does not here: this scene loads
-     * no projection, so the clip w is not an eye distance and fog (density 0
-     * changes no colour) hands this draw and the rest of the frame to the
-     * CPU. */
+     * no projection, which is orthographic, and the model's centre lies at
+     * another eye distance than its rim, so fog (density 0 changes no colour)
+     * hands this draw and the rest of the frame to the CPU. */
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
     put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
@@ -1942,7 +1942,8 @@ static void submit_glquake_alias(mw_ctx *c)
     mw_put_be32(q + 12, 12U);
     q += 16;
 #define ALIAS_VERTEX(px, py, s, t, r, g, b) \
-    put_vertex(&q, px, py, -0.4f, r, g, b, 1.0f, s, t, 0.0f, 0.0f)
+    put_vertex(&q, px, py, (px) == 0.0f && (py) == 0.0f ? -0.45f : -0.4f, r, g, b, 1.0f, s, t, \
+               0.0f, 0.0f)
     ALIAS_VERTEX(0.0f, 0.55f, 0.5f, 0.0625f, 1.0f, 0.9f, 0.8f);
     ALIAS_VERTEX(-0.34f, -0.2f, 0.0625f, 0.9375f, 0.7f, 0.8f, 1.0f);
     ALIAS_VERTEX(0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f, 1.0f);
@@ -3252,9 +3253,9 @@ static void capture_scene(const char *directory, const char *name)
     assert(snprintf(path, sizeof(path), "%s/ddr.hex", directory) > 0);
     write_ddr(path, &model);
     if (strcmp(name, "glquake_like") == 0) {
-        /* One accelerated world draw, then fog without a perspective
-         * projection hands the alias model and everything after it to the
-         * CPU for the frame. */
+        /* One accelerated world draw, then fog across eye distances under
+         * an orthographic projection hands the alias model and everything
+         * after it to the CPU for the frame. */
         assert(model.submitted_count == 1U);
         assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 3U);

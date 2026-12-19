@@ -545,9 +545,9 @@ static void test_state_mapper_fallback_rules(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
-    /* 1c. Fog: RasterIX fogs a perspective projection with a mode GL has, and
-     * only that.  Without a projection the backend knows of (as after a
-     * reset), or with an orthographic one, the CPU keeps the draw. */
+    /* 1c. Fog: RasterIX fogs a perspective or orthographic projection with a
+     * mode GL has.  Without a projection the backend knows of (as after a
+     * reset) the CPU keeps the draw. */
     {
         float modelview[16] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
                                 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
@@ -564,7 +564,7 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
         minigl_rix_backend_set_projection(&backend, modelview, ortho);
-        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
         minigl_rix_backend_set_projection(&backend, modelview, perspective);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
         state.fog_mode = 0x2601U; /* GL_LINEAR */
@@ -883,8 +883,10 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     mw_put_be32(packet + 28, 3);  /* count 3 */
 
     uint8_t *q = packet + 32;
-    /* Vert 0: (0, 0.8, 0, 1), white */
-    mw_put_bef(q, 0.0f); mw_put_bef(q + 4, 0.8f); mw_put_bef(q + 8, 0.0f); mw_put_bef(q + 12, 1.0f);
+    /* Vert 0: (0, 0.8, 0.5, 1), white.  Its eye distance differs from the
+     * other two, so under the identity (orthographic) projection a fogged
+     * draw of the triangle stays on the CPU. */
+    mw_put_bef(q, 0.0f); mw_put_bef(q + 4, 0.8f); mw_put_bef(q + 8, 0.5f); mw_put_bef(q + 12, 1.0f);
     mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f); mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
     q += 76;
     /* Vert 1: (-0.8, -0.8, 0, 1), white */
@@ -1038,8 +1040,9 @@ static void fog_wire_state(mw_ctx *c, int ortho)
 static const float s_fog_wire_xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
 
 /* One triangle at eye distance 5 whose vertices are (x, y, -5) scaled by w:
- * the same point as w = 1, with an object w of w. */
-static void fog_wire_object(mw_ctx *c, float w)
+ * the same point as w = 1, with an object w of w.  A tilt moves vertex v to
+ * the distance 5 + v * tilt. */
+static void fog_wire_object(mw_ctx *c, float w, float tilt)
 {
     uint8_t packet[320];
     uint8_t *q = packet + 32;
@@ -1055,7 +1058,7 @@ static void fog_wire_object(mw_ctx *c, float w)
     mw_put_be32(packet + 28, 3U);
     for (v = 0U; v < 3U; ++v, q += 76) {
         mw_put_bef(q, s_fog_wire_xy[v][0] * w); mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
-        mw_put_bef(q + 8, -5.0f * w); mw_put_bef(q + 12, w);
+        mw_put_bef(q + 8, -(5.0f + (float)v * tilt) * w); mw_put_bef(q + 12, w);
         mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f);
         mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
     }
@@ -1119,21 +1122,23 @@ static void fog_wire_present(mw_ctx *c)
 
 /* Fog follows the projection through the whole stack: the wire state loads
  * the matrix into the raster, which tells the backend.  A frustum draws the
- * fogged triangle on RasterIX; an orthographic matrix leaves it on the CPU
- * with the fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so
- * a vertex whose w is not 1 keeps the draw on the CPU too, as object
- * vertices and as a packed position with a w; a packed xyz position and an
- * xyzw one with w of 1 draw on RasterIX. */
+ * fogged triangle on RasterIX, and so does an orthographic matrix while the
+ * triangle lies at one eye distance; a tilted one stays on the CPU with the
+ * fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so a vertex
+ * whose w is not 1 keeps the draw on the CPU too, as object vertices and as a
+ * packed position with a w; a packed xyz position and an xyzw one with w of
+ * 1 draw on RasterIX. */
 static void test_wire_v9_fog_follows_projection(void)
 {
     static const struct {
         int ortho;
         int packed;      /* 0: object vertices; 3 or 4: packed position size */
-        float w;
+        float w, tilt;
         int hardware;
     } cases[] = {
-        { 0, 0, 1.0f, 1 }, { 0, 0, 2.0f, 0 }, { 0, 3, 1.0f, 1 }, { 0, 4, 1.0f, 1 },
-        { 0, 4, 2.0f, 0 }, { 1, 0, 1.0f, 0 }, { 1, 3, 1.0f, 0 },
+        { 0, 0, 1.0f, 0.0f, 1 }, { 0, 0, 2.0f, 0.0f, 0 }, { 0, 3, 1.0f, 0.0f, 1 },
+        { 0, 4, 1.0f, 0.0f, 1 }, { 0, 4, 2.0f, 0.0f, 0 }, { 1, 0, 1.0f, 0.0f, 1 },
+        { 1, 3, 1.0f, 0.0f, 1 }, { 1, 0, 1.0f, 0.5f, 0 }, { 1, 0, 2.0f, 0.0f, 0 },
     };
     MiniGLRixPlatform platform;
     mw_ctx *c;
@@ -1155,7 +1160,7 @@ static void test_wire_v9_fog_follows_projection(void)
         if (cases[k].packed != 0)
             fog_wire_packed(c, (unsigned)cases[k].packed, cases[k].w);
         else
-            fog_wire_object(c, cases[k].w);
+            fog_wire_object(c, cases[k].w, cases[k].tilt);
         if (cases[k].hardware) {
             assert(minigl_raster_draws_hardware() > hw_before);
             assert(minigl_raster_draws_software() == sw_before);
