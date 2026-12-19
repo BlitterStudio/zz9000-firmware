@@ -2508,7 +2508,10 @@ static void test_gl13_combine_precision(void)
     minigl_rix_backend_bind_texture(&backend, 0, 1);
     state.depth_bits = 24;
     state.blend_equation = 0x8006;
-    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    /* The blend reads the fragment alpha, so the alpha function's inputs count. */
+    state.blend_src = state.blend_src_alpha = ZZ9K_MGL_WIRE_SRC_ALPHA;
+    state.blend_dst = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE_MINUS_SRC_ALPHA;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
     state.gl13_flags = ZZ9K_MGL_GL13_COMBINE;
     stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
     stage.combine_alpha = MW_GL_REPLACE;
@@ -2552,9 +2555,49 @@ static void test_gl13_combine_precision(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
+    /* The texel's RGB lost bits in RGB565.  An alpha function that reads the
+     * texture twice and scales it amplifies only the alpha result, so the
+     * lost RGB bits count as amplified only when the alpha is read. */
+    stage.combine_alpha = MW_GL_ADD;
+    stage.src_alpha[1] = MW_GL_TEXTURE0;
+    stage.operand_alpha[1] = MW_GL_SRC_ALPHA;
+    stage.alpha_scale = 4.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
+    stage.combine_alpha = MW_GL_REPLACE;
+    stage.src_alpha[1] = 0U;
+    stage.operand_alpha[1] = 0U;
+    stage.alpha_scale = 1.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+
     pixels[0] &= ~0xffU; /* a subimage can invalidate an opaque RGBA image's alpha */
     assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, pixels, 1, 1));
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    /* The RGB565 store dropped that alpha.  Only the alpha function reads it,
+     * so it matters exactly when a blend or the alpha test reads the result. */
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_ALPHA_TEST;
+    state.alpha_func = ZZ9K_MGL_WIRE_GREATER;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    /* An RGB argument that reads the texture alpha needs it with no blend. */
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    stage.operand_rgb[0] = MW_GL_SRC_ALPHA;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    stage.operand_rgb[0] = MW_GL_SRC_COLOR;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
     minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_RGB);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_ALPHA);
@@ -7025,7 +7068,10 @@ static void test_rasterix_cube_combine_checks_every_face(void)
     cube_opaque_backend(&backend, &platform, 1U, 0x2600U);
     state.depth_bits = 24U;
     state.blend_equation = 0x8006U;
-    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    /* The blend reads the alpha the combine's alpha function takes from the face. */
+    state.blend_src = state.blend_src_alpha = ZZ9K_MGL_WIRE_SRC_ALPHA;
+    state.blend_dst = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE_MINUS_SRC_ALPHA;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
     state.gl13_flags = ZZ9K_MGL_GL13_CUBE | ZZ9K_MGL_GL13_COMBINE;
     stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
     stage.combine_rgb = stage.combine_alpha = MW_GL_REPLACE;

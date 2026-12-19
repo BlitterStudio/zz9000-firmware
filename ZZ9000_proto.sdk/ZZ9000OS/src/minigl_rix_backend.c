@@ -179,6 +179,12 @@ static int map_blend(uint16_t value, uint8_t *out)
 #define RIX_COMBINE_SWIZZLE_ALPHA 16U
 /* The mapping needs TEX_ENV_EXT or the DOT3 rounding of the COMBINE capability. */
 #define RIX_COMBINE_EXTENDED 32U
+/* RIX_COMBINE_ALPHA and RIX_COMBINE_AMPLIFY of the alpha function alone.  Its
+ * result is the fragment alpha, which only the blend and the alpha test read:
+ * RasterIX draws into RGB565, which keeps no alpha.  Without those the alpha
+ * function's inputs cannot change a pixel (backend_combine_inputs). */
+#define RIX_COMBINE_ALPHA_OUT 64U
+#define RIX_COMBINE_AMPLIFY_ALPHA_OUT 128U
 
 /* Arguments the function reads, 0 for one RasterIX cannot run.  DOT3 is an RGB
  * function only; it and the ATI combine3 functions need the COMBINE capability. */
@@ -316,16 +322,17 @@ void minigl_rix_backend_map_combine(ZZ9KMiniGLPacketSetState *state, const mw_st
                          &constants, &inputs))
             return;
         if (env.src_alpha[i] == RIX_TEXSRC_TEXTURE) {
-            inputs |= RIX_COMBINE_ALPHA;
+            inputs |= RIX_COMBINE_ALPHA_OUT;
             ++alpha_reads;
         }
     }
     if (constants == 2U)
         state->tex_env_color[0] = 0U;
     /* DOT3 multiplies by four on its own. */
-    if ((rgb_reads && (rgb_reads > 1U || env.shift_rgb || dot3)) ||
-        (alpha_reads && (alpha_reads > 1U || env.shift_alpha)))
+    if (rgb_reads && (rgb_reads > 1U || env.shift_rgb || dot3))
         inputs |= RIX_COMBINE_AMPLIFY;
+    if (alpha_reads && (alpha_reads > 1U || env.shift_alpha))
+        inputs |= RIX_COMBINE_AMPLIFY_ALPHA_OUT;
     state->rix_combine_inputs = inputs;
     state->rix_combine_word = RIX_COMBINE_VALID | rix_tex_env_word(&env);
     state->rix_combine_ext = rix_tex_env_ext_word(&env);
@@ -977,18 +984,49 @@ static uint8_t texture_level_loss(const MiniGLRixTexture *texture, uint8_t level
     return level < MINIGL_RIX_MAX_LEVELS ? texture->level_input_loss[level] : 0xffU;
 }
 
+/* The texture components a combine draw's pixels depend on, as
+ * RIX_COMBINE_RGB, _ALPHA and _AMPLIFY bits.  The alpha function's own reads
+ * count only when a blend or the alpha test reads the fragment alpha. */
+static uint32_t backend_combine_inputs(const ZZ9KMiniGLPacketSetState *state)
+{
+    uint32_t inputs = state->rix_combine_inputs;
+
+    if ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) != 0U) {
+        if ((inputs & RIX_COMBINE_ALPHA_OUT) != 0U)
+            inputs |= RIX_COMBINE_ALPHA;
+        if ((inputs & RIX_COMBINE_AMPLIFY_ALPHA_OUT) != 0U)
+            inputs |= RIX_COMBINE_AMPLIFY;
+    }
+    return inputs & ~(RIX_COMBINE_EXTENDED | RIX_COMBINE_ALPHA_OUT |
+                      RIX_COMBINE_AMPLIFY_ALPHA_OUT);
+}
+
+/* Whether a pixel of the draw can depend on the texture alpha.  Only a
+ * mapped GL_COMBINE on unit 0, the one enabled texture then, says which
+ * components it reads; every other environment counts as reading it. */
+static int backend_texture_alpha_read(const ZZ9KMiniGLPacketSetState *state)
+{
+    return (state->gl13_flags & ZZ9K_MGL_GL13_COMBINE) == 0U ||
+           (state->rix_combine_word & RIX_COMBINE_VALID) == 0U ||
+           (backend_combine_inputs(state) & RIX_COMBINE_ALPHA) != 0U;
+}
+
 /* RGB565 holds no alpha.  A texture is stored in it only because the base
  * image was opaque (or its class has no alpha to read); an update, or a level
  * of the application's chain, that carries alpha leaves RIX_COMBINE_ALPHA in
  * its level's loss, and the sample reads 1 where the CPU reads that alpha.
  * Whether the alpha is observed (blend, alpha test, GL_DECAL, a texture
  * environment that outputs it) depends on the draw, so a level in the range a
- * draw can sample that lost alpha keeps the draw on the CPU.  Classes with no
- * alpha to read never record the loss. */
-static int texture_alpha_lost(const MiniGLRixTexture *texture, unsigned low, unsigned high)
+ * draw can sample that lost alpha keeps the draw on the CPU, unless the draw
+ * is a combine that reads no texture alpha (backend_texture_alpha_read).
+ * Classes with no alpha to read never record the loss. */
+static int texture_alpha_lost(const MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
+                              unsigned low, unsigned high)
 {
     unsigned level;
 
+    if (!backend_texture_alpha_read(&backend->state))
+        return 0;
     if (texture->format != RIX_TEXTURE_RGB565 || texture->gl13_class == ZZ9K_MGL_TEXCLASS_RGB ||
         texture->gl13_class == ZZ9K_MGL_TEXCLASS_LUMINANCE)
         return 0;
@@ -1080,7 +1118,7 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     if (!mip) {
         bias = 0.0f;
         if (first == 0U)
-            return !texture_alpha_lost(texture, 0U, 0U);
+            return !texture_alpha_lost(backend, texture, 0U, 0U);
     } else if (!trilinear && !control->controlled && bias == 0.0f) {
         /* The CPU renderer samples only the base image of an incomplete
          * chain.  A mirrored or border wrap is new to this path, so it
@@ -1091,7 +1129,7 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
             return 0;
         *needed = texture->required_levels;
         return (texture->levels & *needed) == *needed &&
-               !texture_alpha_lost(texture, 0U, MINIGL_RIX_MAX_LEVELS - 1U);
+               !texture_alpha_lost(backend, texture, 0U, MINIGL_RIX_MAX_LEVELS - 1U);
     }
     if (!backend_lod_capable(backend))
         return 0;
@@ -1126,7 +1164,7 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
     }
     /* The clamps can select any level from low to high, not just the base
      * level. */
-    if (texture_alpha_lost(texture, low, high))
+    if (texture_alpha_lost(backend, texture, low, high))
         return 0;
     lod->enable = 1U;
     lod->min_level = (uint8_t)low;
@@ -1200,7 +1238,8 @@ static uint32_t backend_tile_plan(const MiniGLRixBackend *backend, const MiniGLR
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     /* RGB565 keeps no alpha (texture_alpha_lost). */
     if (tex->format == RIX_TEXTURE_RGB565 && tex->gl13_class != ZZ9K_MGL_TEXCLASS_RGB &&
-        tex->gl13_class != ZZ9K_MGL_TEXCLASS_LUMINANCE)
+        tex->gl13_class != ZZ9K_MGL_TEXCLASS_LUMINANCE &&
+        backend_texture_alpha_read(&backend->state))
         for (level = low; level <= high; ++level)
             if ((tex->level_input_loss[level] & RIX_COMBINE_ALPHA) != 0U)
                 return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
@@ -1284,7 +1323,7 @@ static uint32_t backend_texture_lod_fallback(const MiniGLRixBackend *backend,
 static uint32_t backend_texture_combine_fallback(const MiniGLRixBackend *backend,
                                                  const MiniGLRixTexture *tex)
 {
-    uint32_t inputs = backend->state.rix_combine_inputs & ~RIX_COMBINE_EXTENDED;
+    uint32_t inputs = backend_combine_inputs(&backend->state);
     unsigned first;
     uint8_t loss;
     int one_texel;
