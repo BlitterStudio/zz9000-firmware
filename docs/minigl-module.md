@@ -402,19 +402,20 @@ The table is an approximation of the fog function:
   resolves is accurate to about `d / (n * 2^13)` of itself, and from
   `n * 2^13` on the value reads zero, which fogs fully.
 
-Under an orthographic projection, whose fourth row is (0, 0, 0, 1), the clip
-w is 1 and says nothing about the distance. Each vertex brings the eye
-distance the CPU rasterizer fogs it at instead. A triangle, line or point
-whose vertices lie at one distance `d` is fogged by `f(d)` all over: its draw
-writes a table that holds `f(d)` at every point and a constant value of 0.25,
-which reads it. The next primitive at another distance continues the draw
-with its own table. A primitive whose vertices lie at different distances
-would need a factor that varies across it; the draw then stays on the CPU
-with the fog reason. If part of the draw has already gone to RasterIX (a
-draw longer than one command buffer), a CPU redraw would draw that part
-twice, so such a primitive takes the distance of its first vertex. The packed
-fast path computes no eye distances, so packed draws under such fog take the
-general path.
+Under an orthographic projection, whose fourth row is (0, 0, 0, 1), the clip w
+is 1 and says nothing about the distance. Each vertex brings the fog coordinate
+the CPU rasterizer interpolates instead, and the CPU fogs by its magnitude. A
+triangle, line or point whose vertices have one coordinate `c` (one eye
+distance, on one side of the eye) is fogged by `f(|c|)` all over: its draw
+writes a table that holds `f(|c|)` at every point and a constant value of 0.25,
+which reads it. The next primitive with another coordinate continues the draw
+with its own table. A primitive whose vertices have different coordinates would
+need a factor that varies across it; the draw then stays on the CPU with the
+fog reason. If part of the draw has already gone to RasterIX (a draw longer
+than one command buffer), a CPU redraw would draw that part twice, so such a
+primitive takes the coordinate of its first vertex. The packed fast path
+computes no fog coordinates, so packed draws under such fog take the general
+path.
 
 The draw stays on the CPU, with the fog reason, for any other projection whose
 fourth row is not (0, 0, -s, 0) or whose third row has x or y terms, for a

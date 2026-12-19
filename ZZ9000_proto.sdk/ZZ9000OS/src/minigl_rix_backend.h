@@ -147,8 +147,9 @@ typedef struct MiniGLRixVertex {
      * ZZ9K_MGL_GL13_SECONDARY; its second pass draws it as the vertex
      * colour.  Read only for such a draw. */
     uint32_t spec;
-    /* The eye distance the CPU fogs this vertex at (|fog coordinate|).  Read
-     * only for a fogged draw under an orthographic projection. */
+    /* The fog coordinate the CPU interpolates for this vertex; it fogs by the
+     * magnitude.  Read only for a fogged draw under an orthographic
+     * projection. */
     float fog;
 } MiniGLRixVertex;
 
@@ -258,8 +259,8 @@ typedef struct MiniGLRixRecordedOp {
     /* The fog the draw was recorded with (see minigl_rix_backend_set_projection):
      * the near distance its LUT is built from, and the factor applied to every
      * vertex's reciprocal w.  0 and 1 when fog is off.  Under an orthographic
-     * projection fog_near is 0 and every triangle of the op lies at the eye
-     * distance fog_distance (negative until its first triangle). */
+     * projection fog_near is 0 and every triangle of the op has the fog
+     * coordinate fog_distance (NaN until its first triangle). */
     float fog_near;
     float fog_w_scale;
     float fog_distance;
