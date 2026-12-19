@@ -557,6 +557,9 @@ static struct { uintptr_t address; size_t bytes; } g_rix_cpu_dirty[RIX_CPU_DIRTY
  * can discard; replacing clears are disabled so every handoff cleans. */
 static int g_rix_cpu_dirty_overflow;
 
+static int rix_level_source(void *context, uint32_t id, uint8_t level, const uint32_t **rgba,
+                            uint16_t *width, uint16_t *height);
+
 void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
 {
     if (platform == NULL) {
@@ -574,6 +577,7 @@ void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
         return;
     }
     g_rix_platform = *platform;
+    g_rix_platform.level_source = rix_level_source;
     g_rix_platform_set = 1;
     /* A new platform is a new backend: an earlier abandon must not let its
      * teardown skip waiting for work submitted from now on. */
@@ -1345,6 +1349,26 @@ static Texture *texture(uint32_t id)
 {
     if (!id) return &g_default_texture;
     return texture_face(id, 0U);
+}
+
+/* MiniGLRixLevelSourceFn: the backend builds the tiles of a 2D texture above
+ * 256 texels from the levels kept here, which hold RGBA8 texels as uploaded. */
+static int rix_level_source(void *context, uint32_t id, uint8_t level, const uint32_t **rgba,
+                            uint16_t *width, uint16_t *height)
+{
+    const Texture *info = texture(id);
+    const TextureLevel *image;
+
+    (void)context;
+    if (info == NULL || info->cube || info->volume || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS)
+        return 0;
+    image = &info->levels[level];
+    if (image->size == 0U)
+        return 0;
+    *rgba = (const uint32_t *)(g_buffers.texture_pool + image->offset);
+    *width = image->width;
+    *height = image->height;
+    return 1;
 }
 
 static void texture_index(uint32_t id, uint32_t face, uint16_t entry)

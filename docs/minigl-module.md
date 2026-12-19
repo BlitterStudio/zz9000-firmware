@@ -629,6 +629,63 @@ triangle comes after the first part has gone to RasterIX, it is drawn there
 with the whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q
 scaled by a power of two), and its texture can jump where the planes wrap.
 
+The TMU holds a texture of at most 256 texels a side. A 2D texture whose level
+0 is a power of two on both axes, with a side above 256 and none above 4096,
+is drawn from tiles. The firmware stores no RasterIX image for it; it builds
+a tile from the CPU renderer's copy of the texture when a draw first needs it.
+A tile is an ordinary RasterIX texture holding the levels from one level of
+the application's chain on. On an axis of at most 256 texels at that level it
+holds the whole axis and samples it with the texture's wrap. On a longer axis
+it holds a window of 256 texels that starts at a multiple of 128 (wrapping
+round the end of a repeating axis), clamped at its edges, and at each later
+level the same window, up to six levels further. The tile of the whole
+texture at its first level of at most 256 texels a side holds every level from
+there to the end of the chain.
+
+Each triangle is drawn as descriptors of itself cut to rectangles, as for wide
+repeats above. A rectangle is drawn from the tile that holds every texel the
+TMU can read there. That covers the levels its texel step can select, and one
+texel more on each side of the coordinates of its samples. The step is bounded
+from the change of S, T and Q to the diagonal neighbour at the corners of the
+triangle's part in the rectangle, with 5% and 1/32 texel to spare. Where no
+tile holds a rectangle, it is halved across the side along which the coordinate
+that did not fit (or, for the levels, Q) changes most. The tile coordinates are
+the application's scaled by a power of two and shifted, so every sample reads
+the same texels at the same levels as a TMU holding the whole texture would. A
+rectangle of one sample always fits. The LOD register limits each tile to the
+levels the rectangle reads, so a mipmapped tiled texture needs the LOD
+capability. Without mipmaps the tile starts at the base level, which is the
+level the TMU reads. A stretch of a clamped axis that lies wholly beyond one
+edge reads only that edge, and its coordinates are moved to two units beyond
+it, inside what the TMU interpolates. An axis that is already one texel at the
+tile's first level (a texture far longer than it is wide, or a base level past
+the end of its short axis) keeps its coordinate scaled down, so that the TMU
+counts the step along it as it would in the whole texture. Where a pixel's
+diagonal neighbour lies beyond the horizon of the triangle's plane, the TMU
+divides by a Q of the wrong sign and its step measures nothing. Such pixels are
+drawn in rectangles of one pixel, and one that no window tile holds at every
+level of the draw is drawn from the tile of the whole texture.
+
+The tiles stay cached. An upload, a sub-image or a delete of the texture drops
+them, and a tile that a recorded draw samples stays until that draw retires.
+Every op lists every page of its texture, so a tile of a texture without
+mipmaps has pages for level 0 only. Each rectangle that changes tile starts an
+op with its own texture state. A texture drawn 1:1, such as a HUD or GLBench
+1.0's `tex.wide` bands, splits where its windows end. Without mipmaps, a texture
+minified many times takes rectangles of a few pixels where its axes run at an
+angle to the screen. A draw that needs more than 4096 rectangles before any of
+it has gone to RasterIX goes to the CPU with the reason `draw rejected`.
+
+A tiled texture draws on unit 0 alone. On unit 1, or with the second pass of
+the lightmap path or of the secondary colour, its draw stays on the CPU, with
+the reason `multitexture` or `gl13 texturing`. An axis above 256 texels repeats
+or clamps; a mirrored repeat or clamp to border there sends the draw to the CPU
+(`gl13 texturing`), and so does clamp to border on an axis that is one texel at
+a level the draw can read. The other sampler rules are those of a 2D texture,
+with the levels running to the end of the application's chain. A texture that
+is not a power of two keeps its level 0 rounded up to a power of two and
+averaged down to 256 texels on a longer side.
+
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
 image without it has the render-config registers 0 to 18 only. The firmware
