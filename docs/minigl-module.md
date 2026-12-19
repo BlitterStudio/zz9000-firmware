@@ -497,7 +497,10 @@ linear filter for minification and magnification. Mip selection on textures
 larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
 Draws fall back when the sampled format cannot preserve a required component
 or when repeated operands or scaling would amplify source quantization
-beyond RasterIX's RGB565 precision. DOT3 counts as scaling, since it
+beyond RasterIX's RGB565 precision. The alpha function's texture arguments
+count only when a blend or the alpha test is enabled: its result is the
+fragment alpha, and RasterIX draws into RGB565, which keeps none. An RGB
+argument that reads the texture alpha always counts. DOT3 counts as scaling, since it
 multiplies by four, so its texture arguments must be stored without loss and
 sampled with nearest filtering unless the image is a single texel. Crossbar
 reads from another unit and `GL_COMBINE` with multiple enabled units stay on
