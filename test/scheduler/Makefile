@@ -34,7 +34,7 @@ SMP_LOCK_LDLIBS := -lpthread
 L2_MAINT_TARGET := $(BUILD_DIR)/l2_maint_test
 L2_MAINT_CPPFLAGS := -DL2_MAINT_HOST_TEST -DSMP_LOCK_HOST_TEST -I$(SRC_DIR)
 L2_MAINT_SOURCES := l2_maint_test.c $(SRC_DIR)/l2_maint.c $(SRC_DIR)/sdk_smp_lock.c
-L2_MAINT_DEPS := $(SRC_DIR)/l2_maint.h $(SRC_DIR)/sdk_smp_lock.h
+L2_MAINT_DEPS := $(SRC_DIR)/l2_maint.h $(SRC_DIR)/sdk_smp_lock.h $(SRC_DIR)/scheduler.h
 
 OFFLOAD_PARAMS_TARGET := $(BUILD_DIR)/offload_params_test
 OFFLOAD_PARAMS_CPPFLAGS := -DTASKQ_HOST_TEST -I$(SRC_DIR)

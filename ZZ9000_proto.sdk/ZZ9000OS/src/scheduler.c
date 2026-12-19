@@ -166,14 +166,17 @@ void scheduler_core1_service_clean_request_with(
     taskq_shared_t *shared, scheduler_core1_clean_cache_fn clean_cache,
     scheduler_core1_clean_publish_fn publish, void *context)
 {
+	uint32_t request;
+
 	if (!shared || !clean_cache || !publish ||
-	    shared->core1_current_slot >= 0 || shared->core1_restart_request ||
-	    !shared->core1_clean_request)
+	    shared->core1_current_slot >= 0 || shared->core1_restart_request)
 		return;
-	shared->core1_clean_request = 0U;
+	request = __atomic_load_n(&shared->core1_clean_request, __ATOMIC_RELAXED);
+	if (request == shared->core1_clean_done)
+		return;
+	taskq_acquire_barrier();
 	clean_cache(context);
-	publish(context);
-	shared->core1_clean_done = 1U;
+	taskq_store_release(&shared->core1_clean_done, request);
 	publish(context);
 }
 
@@ -183,24 +186,38 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_clean_wait_fn wait,
 				      void *context, uint32_t spins)
 {
-	uint32_t spin;
+	uint32_t request;
 
 	if (!shared || !available || !publish || !wait || !available(context) ||
-	    !shared->core1_alive)
-		return 0;
-	if (shared->core1_current_slot >= 0 || shared->core1_restart_request)
+	    !shared->core1_alive || shared->core1_current_slot >= 0 ||
+	    shared->core1_restart_request || shared->core1_park_request)
 		return -1;
-	shared->core1_clean_done = 0U;
-	shared->core1_clean_request = 1U;
-	publish(context);
-	for (spin = 0U; spin < spins && !shared->core1_clean_done; spin++)
+
+	/* Do not cancel a request the worker may already be servicing.
+	 * Drain a late reply within the same budget, then require a fresh
+	 * round trip. At most one outstanding request, even at wraparound. */
+	request = shared->core1_clean_request;
+	for (; spins; --spins) {
+		if (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) == request)
+			break;
 		wait(context, SCHED_CORE1_CLEAN_POLL_US);
-	if (shared->core1_clean_done)
-		return 0;
-	shared->core1_clean_request = 0U;
+	}
+	if (!spins)
+		return -1;
+
+	++request;
+	taskq_store_release(&shared->core1_clean_request, request);
 	publish(context);
-	return -1;
+	for (;;) {
+		if (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) == request)
+			return 0;
+		if (!spins)
+			return -1;
+		--spins;
+		wait(context, SCHED_CORE1_CLEAN_POLL_US);
+	}
 }
+
 int scheduler_core1_service_park_request_with(
     taskq_shared_t *shared, scheduler_core1_clean_cache_fn clean_cache,
     scheduler_core1_clean_publish_fn publish, void *context)

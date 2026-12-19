@@ -159,10 +159,9 @@ typedef struct {                /* coherent control block at the queue region */
    * sets reclaim_done. Only a faulted or stuck worker is cold-restarted. */
   volatile uint32_t core1_reclaim_request;
   volatile uint32_t core1_reclaim_done;
-  /* Cache clean without a CPU reset: core 0 sets clean_request on an idle,
-   * healthy core 1, which writes back and invalidates its L1 D-cache and
-   * sets clean_done. Set/way maintenance is per core, so core 0 cannot do
-   * this for it. */
+  /* Core 0 advances the request number. Core 1 echoes it only after
+   * cleaning and invalidating its private L1. A timed-out scanout
+   * request may finish late, even during the next request. */
   volatile uint32_t core1_clean_request;
   volatile uint32_t core1_clean_done;
   /* MiniGL dual-core coordination */
@@ -363,6 +362,10 @@ void scheduler_core1_publish_work(taskq_shared_t *shared,
 				  scheduler_core1_wake_fn wake);
 #define SCHED_CORE1_CLEAN_WAIT_US 150000U
 #define SCHED_CORE1_CLEAN_POLL_US 10U
+#define SCHED_SCANOUT_CLEAN_WAIT_US 100U
+/* Core 0, before taking the PL310 lock. Only an acknowledged flush
+ * returns 1. Otherwise use broadcast maintenance by address. */
+int scheduler_core1_try_clean_dcache(void);
 
 typedef int (*scheduler_core1_available_fn)(void *context);
 typedef void (*scheduler_core1_clean_publish_fn)(void *context);

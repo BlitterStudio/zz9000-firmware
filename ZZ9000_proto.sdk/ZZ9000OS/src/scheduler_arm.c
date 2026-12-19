@@ -72,12 +72,8 @@ static void scheduler_clean_host_wait(void *unused, uint32_t usecs)
 {
   (void)unused;
   clean_elapsed_us += usecs;
-  if (clean_acknowledge && clean_elapsed_us >= clean_delay_us &&
-      clean_shared->core1_current_slot < 0 &&
-      clean_shared->core1_clean_request) {
-    clean_shared->core1_clean_request = 0U;
-    clean_shared->core1_clean_done = 1U;
-  }
+  if (clean_acknowledge && clean_elapsed_us >= clean_delay_us)
+    scheduler_core1_service_clean_request();
 }
 
 void scheduler_core1_clean_host_test_bind(taskq_shared_t *shared,
@@ -100,12 +96,18 @@ void scheduler_core1_service_clean_request(void)
       clean_shared, scheduler_clean_host_cache, scheduler_clean_host_publish, 0);
 }
 
-int scheduler_core1_clean_dcache(void)
+static int scheduler_clean_wait_us(uint32_t budget)
 {
   return scheduler_core1_clean_dcache_wait(
       clean_shared, scheduler_clean_host_available, scheduler_clean_host_publish,
-      scheduler_clean_host_wait, 0,
-      SCHED_CORE1_CLEAN_WAIT_US / SCHED_CORE1_CLEAN_POLL_US);
+      scheduler_clean_host_wait, 0, budget / SCHED_CORE1_CLEAN_POLL_US);
+}
+
+int scheduler_core1_clean_dcache(void)
+{
+  if (!clean_shared || !clean_shared->core1_alive)
+    return 0;
+  return scheduler_clean_wait_us(SCHED_CORE1_CLEAN_WAIT_US);
 }
 #endif
 
@@ -1007,12 +1009,18 @@ static void scheduler_clean_wait(void *unused, uint32_t usecs)
   usleep(usecs);
 }
 
+static int scheduler_clean_wait_us(uint32_t budget)
+{
+  return scheduler_core1_clean_dcache_wait(
+      scheduler_shared(), scheduler_clean_available, scheduler_clean_publish,
+      scheduler_clean_wait, NULL, budget / SCHED_CORE1_CLEAN_POLL_US);
+}
+
 int scheduler_core1_clean_dcache(void)
 {
-  int result = scheduler_core1_clean_dcache_wait(
-      scheduler_shared(), scheduler_clean_available, scheduler_clean_publish,
-      scheduler_clean_wait, NULL,
-      SCHED_CORE1_CLEAN_WAIT_US / SCHED_CORE1_CLEAN_POLL_US);
+  if (!scheduler_core1_available() || !scheduler_shared()->core1_alive)
+    return 0;
+  int result = scheduler_clean_wait_us(SCHED_CORE1_CLEAN_WAIT_US);
 
   if (result != 0)
     printf("[sched] core 1 did not clean its cache; cold restart\n");
@@ -1223,3 +1231,10 @@ void scheduler_quiesce_for_reset(void)
 }
 
 #endif /* TASKQ_HOST_TEST */
+
+#if !defined(TASKQ_HOST_TEST) || defined(SCHEDULER_CLEAN_HOST_TEST)
+int scheduler_core1_try_clean_dcache(void)
+{
+  return scheduler_clean_wait_us(SCHED_SCANOUT_CLEAN_WAIT_US) == 0;
+}
+#endif
