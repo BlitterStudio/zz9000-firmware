@@ -402,10 +402,10 @@ same floor drawn with `GL_LINEAR` alone and with `GL_NEAREST` alone, both
 replayed that day. In the CPU frame, 303,398 pixels are those of the
 `GL_LINEAR` floor and the other 3,802, the minified rows, those of the
 `GL_NEAREST` floor. The differences between the RasterIX and CPU frames are
-those of the single-filter floors: 3,700 pixels two RGB565 steps off from
+those of the single-filter floors: 3,703 pixels two RGB565 steps off from
 bilinear weights on the blue checkerboard (3,692 on the `GL_LINEAR` floor),
-and 63 pixels in the minified rows where RasterIX took the neighbouring texel
-at a texel edge (63 in those rows on the `GL_NEAREST` floor, 54 of them the
+and 61 pixels in the minified rows where RasterIX took the neighbouring texel
+at a texel edge (63 in those rows on the `GL_NEAREST` floor, 50 of them the
 same pixels). The script's coverage count does not apply, since the floor
 covers the target.
 

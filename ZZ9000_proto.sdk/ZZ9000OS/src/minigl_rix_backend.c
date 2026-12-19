@@ -6225,7 +6225,7 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
  * a pixel) magnifies on the CPU, and a step that varies changes by far more
  * than that from one sample to the next, so few samples ever are that near. */
 static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
-                               const BackendClipVertex *poly, unsigned count)
+                               const BackendClipVertex *poly, unsigned count, float *ratio)
 {
     /* Numerators sx, tx, sy, ty, then the denominator factors Q, Q + Qx and
      * Q - Qy: min and max of each. */
@@ -6257,6 +6257,8 @@ static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendT
             hi_of[k] = fmaxf(hi_of[k], v[k]);
         }
     }
+    if (ratio != NULL)
+        *ratio = NAN;
     for (k = 0U; k < factors; ++k) {
         float a = lo_of[4U + k], b = hi_of[4U + k];
 
@@ -6290,6 +6292,8 @@ static int backend_filter_side(const MiniGLRixFilterSplit *split, const BackendT
                    (small[2] * small[2] + small[3] * small[3]) / (dy_hi * dy_hi));
         limit = split->ext_limit;
     }
+    if (ratio != NULL)
+        *ratio = 0.5f * (hi + lo) / limit;
     if (hi <= limit * (1.0f - margin))
         return 0;
     if (lo > limit * (1.0f + margin))
@@ -6334,36 +6338,63 @@ static int backend_filter_target(MiniGLRixBackend *backend, unsigned side)
 }
 
 /* The side of the split filters the CPU renderer takes at the sample (x, y)
- * of `planes` by its own rho^2 (backend_filter_side), or -1. */
+ * of `planes` by its own rho^2 (backend_filter_side), or -1, and in `ratio`,
+ * when not NULL, rho^2 over the limit. */
 static int backend_filter_point(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
-                                float x, float y)
+                                float x, float y, float *ratio)
 {
     BackendClipVertex point;
 
     point.x = x;
     point.y = y;
     point.b[0] = point.b[1] = point.b[2] = 0.0f;
-    return backend_filter_side(split, p, &point, 1U);
+    return backend_filter_side(split, p, &point, 1U, ratio);
 }
 
-/* Where to cut a rectangle whose sides are mixed along x (`along_y` clear)
- * or y: between the two samples of its middle line across which the side
- * changes, found by halving between its ends, or at its middle when the ends
- * take one side.  The cut is strictly inside the rectangle. */
-static int backend_filter_cut(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
-                              int x0, int y0, int x1, int y1, int along_y)
+/* Where to cut the line of samples lo .. hi (a column when `along_y` is set,
+ * else a row) at `across` when its ends take one side but the rectangle's
+ * bounds do not clear the limit: an eighth of the way in from the end whose
+ * rho^2 lies nearer the limit.  The bounds are loose by far less than the
+ * texel step changes along the line, so the part away from that end clears
+ * them, and the cuts close in on that end in fewer steps than halving.  The
+ * result lies in lo + 1 .. hi. */
+static int backend_filter_near_cut(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
+                                   int lo, int hi, int along_y, int across)
 {
-    int lo = along_y ? y0 : x0, hi = (along_y ? y1 : x1) - 1;
-    float across = 0.5f * (float)((along_y ? x0 + x1 : y0 + y1) - 1);
+    float r0, r1;
+    int step = (hi + 1 - lo) / 8;
+
+    step = step > 0 ? step : 1;
+    if (along_y) {
+        (void)backend_filter_point(split, p, (float)across, (float)lo, &r0);
+        (void)backend_filter_point(split, p, (float)across, (float)hi, &r1);
+    } else {
+        (void)backend_filter_point(split, p, (float)lo, (float)across, &r0);
+        (void)backend_filter_point(split, p, (float)hi, (float)across, &r1);
+    }
+    if (!(r0 == r0) || !(r1 == r1))
+        return lo + (hi + 1 - lo) / 2;
+    return fabsf(r0 - 1.0f) <= fabsf(r1 - 1.0f) ? lo + step : hi + 1 - step;
+}
+
+/* On the line of samples `across` (a column when `along_y` is set, else a
+ * row), from sample lo to sample hi: the first sample past one where the side
+ * changes, found by halving, or -1 when both ends take one side or have none.
+ * The result lies in lo + 1 .. hi. */
+static int backend_filter_crossing(const MiniGLRixFilterSplit *split, const BackendTilePlanes *p,
+                                   int lo, int hi, int along_y, int across)
+{
     int side_lo, side_hi;
 
-#define BACKEND_FILTER_AT(c) (along_y ? backend_filter_point(split, p, across, (float)(c)) : \
-                                        backend_filter_point(split, p, (float)(c), across))
+#define BACKEND_FILTER_AT(c) (along_y ? \
+    backend_filter_point(split, p, (float)across, (float)(c), NULL) : \
+    backend_filter_point(split, p, (float)(c), (float)across, NULL))
+    if (hi <= lo)
+        return -1;
     side_lo = BACKEND_FILTER_AT(lo);
     side_hi = BACKEND_FILTER_AT(hi);
     if (side_lo < 0 || side_hi < 0 || side_lo == side_hi)
-        return lo + (hi + 1 - lo) / 2;
-    /* side(lo) != side(hi): the change lies between lo and hi. */
+        return -1;
     while (hi - lo > 1) {
         int mid = lo + (hi - lo) / 2;
         int side = BACKEND_FILTER_AT(mid);
@@ -6398,8 +6429,41 @@ static __attribute__((noinline)) int backend_filter_rect(const MiniGLRixBackend 
 
     if (count == 0U)
         return -2;
-    return one ? backend_filter_point(&backend->filter_split, planes, (float)x0, (float)y0) :
-                 backend_filter_side(&backend->filter_split, planes, poly[0], count);
+    return one ? backend_filter_point(&backend->filter_split, planes, (float)x0, (float)y0,
+                                      NULL) :
+                 backend_filter_side(&backend->filter_split, planes, poly[0], count, NULL);
+}
+
+/* Records rectangle `r` of the triangle a, b, c with side `side`. */
+static int backend_filter_emit(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                               const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                               const MiniGLRixFilterRect *r, unsigned side)
+{
+    BackendRegion region;
+
+    if (!backend->draw_submitted && ++backend->tile_regions > BACKEND_TILE_REGIONS_MAX)
+        return 0;
+    memset(&region, 0, sizeof(region));
+    region.rect = (RixScissor){ r->x0, r->y0, r->x1, r->y1, 1U };
+    region.shift_s = r->shift_s;
+    region.shift_t = r->shift_t;
+    return backend_filter_target(backend, side) &&
+           backend_add_triangle(backend, a, b, c, &region);
+}
+
+/* Records the deferred rectangles of the triangle a, b, c, which have side
+ * `side`. */
+static int backend_filter_flush_deferred(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                         const MiniGLRixVertex *b, const MiniGLRixVertex *c,
+                                         unsigned side)
+{
+    unsigned i, count = backend->filter_deferred_count;
+
+    backend->filter_deferred_count = 0U;
+    for (i = 0U; i < count; ++i)
+        if (!backend_filter_emit(backend, a, b, c, &backend->filter_deferred[i], side))
+            return 0;
+    return 1;
 }
 
 /* Draws the rectangle [x0, x1) x [y0, y1) of a triangle of a split-filter
@@ -6411,57 +6475,66 @@ static __attribute__((noinline)) int backend_filter_rect(const MiniGLRixBackend 
  * with no side (Q is 0 there) or whose coordinates do not fit (are not
  * numbers) sends the draw to the CPU while none of it is submitted, and is
  * left out after that: the part already submitted cannot be taken back, and
- * the CPU renderer would draw it again.  Only the rectangles of side `want`
- * are drawn: the rectangles are disjoint, so the caller draws one side and
- * then the other, and a triangle takes at most one op per side. */
+ * the CPU renderer would draw it again.  The rectangles of side `first` are
+ * drawn at once, those of the other side are deferred (filter_deferred) and
+ * drawn after them by the caller, or earlier when the list is full: the
+ * rectangles are disjoint, so the order does not matter, and a triangle
+ * takes one op per side. */
 static int backend_filter_regions(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
                                   const MiniGLRixVertex *b, const MiniGLRixVertex *c,
                                   const RixVertex *v, const BackendTilePlanes *planes,
-                                  int x0, int y0, int x1, int y1, unsigned want)
+                                  int x0, int y0, int x1, int y1, unsigned first)
 {
     const MiniGLRixRecordedOp *op = &backend->ops[backend->op_count - 1U];
     float shift[2] = { 0.0f, 0.0f };
     int one = x1 - x0 <= 1 && y1 - y0 <= 1;
     int side = backend_filter_rect(backend, v, planes, x0, y0, x1, y1, one);
-    int fits, split_y;
+    int fits = 0, split_y;
 
     if (side == -2)
         return 1;
-    fits = !backend_unit_repeat(op->wrap_s, op->wrap_t, v) ||
-           backend_region_pass_fits(v, x0, y0, x1, y1, shift);
-    if (side >= 0 && fits) {
-        BackendRegion region;
+    if (side >= 0)
+        fits = !backend_unit_repeat(op->wrap_s, op->wrap_t, v) ||
+               backend_region_pass_fits(v, x0, y0, x1, y1, shift);
+    if (fits) {
+        MiniGLRixFilterRect rect = { (uint16_t)x0, (uint16_t)y0, (uint16_t)x1, (uint16_t)y1,
+                                     shift[0], shift[1] };
 
-        if ((unsigned)side != want)
-            return 1;
-        if (!backend->draw_submitted && ++backend->tile_regions > BACKEND_TILE_REGIONS_MAX)
+        if ((unsigned)side == first)
+            return backend_filter_emit(backend, a, b, c, &rect, first);
+        if (backend->filter_deferred_count == MINIGL_RIX_FILTER_DEFERRED &&
+            !backend_filter_flush_deferred(backend, a, b, c, (unsigned)side))
             return 0;
-        memset(&region, 0, sizeof(region));
-        region.rect = (RixScissor){ (uint16_t)x0, (uint16_t)y0, (uint16_t)x1, (uint16_t)y1, 1U };
-        region.shift_s = shift[0];
-        region.shift_t = shift[1];
-        return backend_filter_target(backend, (unsigned)side) &&
-               backend_add_triangle(backend, a, b, c, &region);
+        backend->filter_deferred[backend->filter_deferred_count++] = rect;
+        return 1;
     }
     if (one)
         return backend->draw_submitted;
     split_y = side < 0 ? backend_tile_split_y(planes, 2U, x0, y0, x1, y1) :
               y1 - y0 > x1 - x0;
     if (!split_y) {
-        int mid = side < 0 ? backend_filter_cut(&backend->filter_split, planes, x0, y0, x1, y1,
-                                                0) :
-                             x0 + (x1 - x0) / 2;
+        int line = (y0 + y1 - 1) / 2;
+        int mid = side < 0 ? backend_filter_crossing(&backend->filter_split, planes, x0, x1 - 1,
+                                                     0, line) : -1;
 
-        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, mid, y1, want) &&
-               backend_filter_regions(backend, a, b, c, v, planes, mid, y0, x1, y1, want);
+        if (mid <= x0)
+            mid = side < 0 ? backend_filter_near_cut(&backend->filter_split, planes, x0, x1 - 1,
+                                                     0, line) :
+                             x0 + (x1 - x0) / 2;
+        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, mid, y1, first) &&
+               backend_filter_regions(backend, a, b, c, v, planes, mid, y0, x1, y1, first);
     }
     {
-        int mid = side < 0 ? backend_filter_cut(&backend->filter_split, planes, x0, y0, x1, y1,
-                                                1) :
-                             y0 + (y1 - y0) / 2;
+        int line = (x0 + x1 - 1) / 2;
+        int mid = side < 0 ? backend_filter_crossing(&backend->filter_split, planes, y0, y1 - 1,
+                                                     1, line) : -1;
 
-        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, x1, mid, want) &&
-               backend_filter_regions(backend, a, b, c, v, planes, x0, mid, x1, y1, want);
+        if (mid <= y0)
+            mid = side < 0 ? backend_filter_near_cut(&backend->filter_split, planes, y0, y1 - 1,
+                                                     1, line) :
+                             y0 + (y1 - y0) / 2;
+        return backend_filter_regions(backend, a, b, c, v, planes, x0, y0, x1, mid, first) &&
+               backend_filter_regions(backend, a, b, c, v, planes, x0, mid, x1, y1, first);
     }
 }
 
@@ -6592,10 +6665,10 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
             /* The side the op samples first, so the triangle switches once. */
             unsigned first = op->filter_split - 1U;
 
+            backend->filter_deferred_count = 0U;
             if (backend_filter_regions(backend, a, b, c, vertices, &planes, box[0], box[1],
                                        box[2], box[3], first) &&
-                backend_filter_regions(backend, a, b, c, vertices, &planes, box[0], box[1],
-                                       box[2], box[3], first ^ 1U))
+                backend_filter_flush_deferred(backend, a, b, c, first ^ 1U))
                 return 1;
         } else if (!backend->primitive_triangles && backend->draw_submitted &&
                    backend_region_box(backend, op, vertices, box)) {

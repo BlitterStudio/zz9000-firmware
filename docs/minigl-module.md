@@ -957,7 +957,9 @@ crossover. A draw uses the extended sampler when it has any GL 1.3 state,
 including a LOD bias, or a mirrored or border wrap. The backend bounds rho²
 over each rectangle from the planes of S, T and Q, the same way, and keeps a
 rectangle whole when the bound clears the limit by 1/4096. Otherwise it cuts
-the rectangle where the side changes along its middle line. A single pixel,
+the rectangle where the side changes along its middle line, or, when both
+ends of that line take one side, an eighth of the way in from the end nearer
+the limit, where the bound is too loose to clear it. A single pixel,
 and a rectangle whose bounds lie within 2^-20 of each other (an affine
 triangle has the same rho² everywhere), takes the side of its rho², counting
 up to 2^-20 above the limit as magnified. The CPU's float rounding decides

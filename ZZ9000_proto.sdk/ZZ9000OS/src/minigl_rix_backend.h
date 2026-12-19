@@ -299,6 +299,15 @@ typedef struct MiniGLRixFilterSplit {
     uint8_t legacy;
 } MiniGLRixFilterSplit;
 
+/* A rectangle of a split-filter triangle, x1 and y1 exclusive, and the whole
+ * repeats its coordinates are centred by. */
+typedef struct MiniGLRixFilterRect {
+    uint16_t x0, y0, x1, y1;
+    float shift_s, shift_t;
+} MiniGLRixFilterRect;
+
+#define MINIGL_RIX_FILTER_DEFERRED 128U
+
 /* What a draw of a tiled texture samples, taken from the texture when the
  * draw begins (backend_record_draw).  Levels are the application's. */
 typedef struct MiniGLRixTileDraw {
@@ -418,6 +427,9 @@ typedef struct MiniGLRixBackend {
     uint16_t draw_first_op;      /* first op of the draw being collected */
     MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
     MiniGLRixFilterSplit filter_split; /* the split filters of the draw being collected */
+    /* Rectangles of the side a split-filter triangle draws second. */
+    MiniGLRixFilterRect filter_deferred[MINIGL_RIX_FILTER_DEFERRED];
+    uint16_t filter_deferred_count;
     /* Rectangles the tiled draw being collected has recorded; only bounded
      * while nothing of it has reached the hardware. */
     uint32_t tile_regions;
