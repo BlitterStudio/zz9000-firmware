@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "aar_card_scale.h"
+#include "l2_maint.h"
 #include "memorymap.h"
 #include "surface_allocator.h"
 
@@ -15,6 +16,13 @@ struct aar_window_copy_args {
 	uint16_t src_pitch;
 	uint16_t dst_pitch;
 	uint16_t row_bytes;
+};
+
+struct aar_window_scanout {
+	uint32_t address;
+	uint32_t bytes;
+	uint32_t split_address;
+	int nc_alias;
 };
 
 static inline int aar_window_copy_heap_owns(uint64_t start, uint64_t end)
@@ -32,10 +40,12 @@ static inline int aar_window_copy_heap_owns(uint64_t start, uint64_t end)
 	return surface_allocator_owns((uint32_t)start, (uint32_t)(end - start));
 }
 
-/* The caller keeps both buffers live through the synchronous copy.
- * card_ptr maps a physical address only after both spans are validated. */
+/* The caller keeps both buffers live and the destination bitmap locked
+ * through the synchronous copy. Validate physical spans before translating
+ * either one to a CPU address. */
 static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
-				       uint16_t rows, uint8_t *(*card_ptr)(uint32_t))
+				       uint16_t rows, const struct aar_window_scanout *scanout,
+				       uint8_t *(*card_ptr)(uint32_t))
 {
 	if (rows == 0 || rows > 4096 || args->row_bytes == 0 ||
 	    args->row_bytes > 16384 || args->src_pitch < args->row_bytes ||
@@ -46,21 +56,41 @@ static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
 	uint64_t dst = (uint64_t)args->dst_offset + ADDR_ADJ;
 	uint64_t src_end = src + (uint64_t)(rows - 1U) * args->src_pitch + args->row_bytes;
 	uint64_t dst_end = dst + (uint64_t)(rows - 1U) * args->dst_pitch + args->row_bytes;
+	int vram = dst >= Z3_P96_VRAM_ADDRESS && dst_end <= Z3_P96_VRAM_END;
 
 	if ((src < dst_end && dst < src_end) ||
 	    !aar_window_copy_heap_owns(src, src_end) ||
-	    (!(dst >= Z3_P96_VRAM_ADDRESS && dst_end <= Z3_P96_VRAM_END) &&
-	     !aar_window_copy_heap_owns(dst, dst_end)))
+	    (!vram && !aar_window_copy_heap_owns(dst, dst_end)))
 		return 0;
 
+	/* Staging bitmaps can also be in P96 VRAM. Keep them cached for
+	 * the blitter; only the VDMA reads pixels directly from DDR. */
+	int visible = vram && scanout->bytes &&
+		((dst_end > scanout->address && dst < (uint64_t)scanout->address + scanout->bytes) ||
+		 (scanout->split_address && dst_end > scanout->split_address &&
+		  dst < (uint64_t)scanout->split_address + scanout->bytes));
+	uint32_t address = (uint32_t)dst;
+	uint32_t bytes = (uint32_t)(dst_end - dst);
+	if (visible && scanout->nc_alias) {
+		/* P96 can redraw between any two copies. */
+		l2_maint_dcache_prepare_nc_range(address, bytes);
+		address = P96_VRAM_NC_ALIAS(address);
+	}
+
 	const uint8_t *src_ptr = card_ptr((uint32_t)src);
-	uint8_t *dst_ptr = card_ptr((uint32_t)dst);
+	uint8_t *dst_ptr = card_ptr(address);
 	if (args->src_pitch == args->row_bytes && args->dst_pitch == args->row_bytes) {
 		memcpy(dst_ptr, src_ptr, (size_t)(src_end - src));
 	} else {
 		for (uint32_t row = 0; row < rows; ++row)
 			memcpy(dst_ptr + row * args->dst_pitch,
 			       src_ptr + row * args->src_pitch, args->row_bytes);
+	}
+	if (visible) {
+		if (scanout->nc_alias)
+			l2_maint_dcache_publish_nc_range(address, bytes);
+		else
+			l2_maint_dcache_clean_written_range(address, bytes);
 	}
 	return 1;
 }

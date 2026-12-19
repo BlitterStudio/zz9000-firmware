@@ -634,6 +634,28 @@ static void test_flush_reaches_ddr(void)
     assert(irq_masked == 0U);
 }
 
+static void test_nc_handoff_preserves_neighbours(void)
+{
+    const u32 buf = BASE + 13U;
+    const u32 lengths[] = { 41U, L2_MAINT_WAY_CLEAN_MIN_BYTES + 2U };
+
+    test_cpu = 0;
+    for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        u32 end = buf + lengths[i];
+
+        reset_model();
+        for (u32 a = buf - 1U; a <= end; ++a)
+            cpu_store(a, 0x71U);
+        l2_maint_dcache_prepare_nc_range((INTPTR)buf, lengths[i]);
+        assert(ddr[buf - 1U - BASE] == 0x71U && ddr[end - BASE] == 0x71U);
+        memset(ddr + buf - BASE, 0x35, lengths[i]);
+        for (u32 a = buf; a < end; ++a)
+            assert(cpu_load(a) == 0x35U);
+        assert(l2_ops_unlocked == 0U && irq_masked == 0U);
+    }
+    test_cpu = 1;
+}
+
 static void test_whole_cache_flush(void)
 {
     reset_model();
@@ -975,6 +997,7 @@ int main(void)
     test_written_range_cleans_by_way();
     test_written_range_small_uses_lines();
     test_flush_reaches_ddr();
+    test_nc_handoff_preserves_neighbours();
     test_whole_cache_flush();
     test_loader_code_visible();
     test_outer_nc_publish_partial_lines();

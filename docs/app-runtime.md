@@ -919,6 +919,17 @@ to the locked screen bitmap when one visible clip rectangle covers the
 drawing area. It checks visibility again under the window layer lock after
 waiting for the beam and holds that lock until the copy finishes.
 
+The firmware checks whether the destination in Picasso96 VRAM overlaps
+the region the display DMA reads. During screen dragging it checks both
+screens. For visible copies it writes rows through a non-cacheable
+mapping so the display can read them from DDR without
+waiting for a cache eviction or the next vertical blank. Before each copy
+it writes back and invalidates cached data, including any pixels that share
+a cache line with the window edges. It drains pending writes before replying.
+If the mapping was unavailable at boot, the firmware writes through the
+caches and cleans the destination on completion. Off-screen staging buffers
+and the app's source buffer keep their normal cached mappings.
+
 If part of the picture is hidden, the direct copy fails or only one shared
 buffer is available, `aar-run` copies into a locked staging bitmap instead.
 It unlocks the bitmap before calling `BltBitMapRastPort` so Picasso96 can
@@ -975,8 +986,17 @@ status read, so there is no pending state to poll.
 The extension table's `scanout_blank_in` tells the client when the card's
 output next starts a vertical blank. For `AAR_DISPLAY_VSYNC`, the client
 uses this timing and the duration of recent copies to start the visible
-copy behind the beam. A change of size or a switch between direct and
-staged copies resets the timing samples.
+copy behind the beam. For direct copies, `aar-run` estimates how long the
+card spends preparing the destination from the bitmap pitch, row width
+and height. It allows for that delay before the first row and uses the
+total copy time for the last row. After sleeping, it checks the beam
+again before locking the window.
+
+A change of size or a switch between direct and staged copies resets the
+timing samples. Until it has a sample, `aar-run` estimates the duration of
+a direct copy from the number of pixel bytes. The first staged copy waits
+for the blank.
+
 `WaitTOF` follows the Amiga's own display, which has no fixed phase to the
 card's HDMI output. The adapter qualifies the screen the same way as
 `surface_can_copy` and makes one aligned 32-bit read of `0x130`, without a

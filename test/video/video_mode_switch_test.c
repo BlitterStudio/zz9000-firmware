@@ -584,6 +584,12 @@ static void test_rtg_handoff_and_sprite_requests(void)
 	       (UINTPTR)((uint32_t)(uintptr_t)vs.framebuffer + host_pan));
 	assert(dma_setup.HoriSizeInput == 800U && dma_setup.Stride == host_width &&
 	       dma_setup.VertSizeInput == 600U);
+	/* Window copies must see the panned RTG surface, including the
+	 * stride gaps but not padding after the last visible pixel. */
+	uint32_t address, bytes, other;
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == dma_buffer_address && bytes == 599U * host_width + 800U);
+	assert(other == 0U);
 
 	/* Enable and position can arrive before the same sprite service IRQ. */
 	vs.sprite_x_offset = 0;
@@ -721,6 +727,18 @@ static void test_split_line_frame_work(void)
 	split_test_frame(600);
 	split_test_frame(600);
 	assert(l2_flushes == 2);
+
+	uint32_t address, bytes, other;
+	uint32_t front = dma_buffer_address;
+	uint32_t back = (uint32_t)(uintptr_t)vs.framebuffer + vs.bgbuf_offset;
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == front && other == back && front != back);
+	videocap_zstate = 0;
+	isr_video(NULL);
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == back && other == front);
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
 
 	/* A lower mode has no line 590. The next vblank still flushes,
 	 * serves the pointer and takes the line out of the formatter. */

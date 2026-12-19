@@ -1503,24 +1503,22 @@ int main() {
 		       (unsigned)ring_base);
 	}
 #endif
-	/* P96 VRAM a second time, non-cacheable, for the card-drawn scaled
-	 * present (memorymap.h). Before core 1 starts and before the
-	 * translation table template is copied, like the ring window. */
-	{
-		uint32_t offset;
-		int alias_ok = 1;
-
-		for (offset = 0U; alias_ok && offset < P96_VRAM_NC_ALIAS_BYTES;
-		     offset += 0x00100000U)
-			alias_ok = mmu_section_alias_ddr_noncacheable(
-				(uintptr_t)(P96_VRAM_NC_ALIAS_ADDRESS + offset),
-				(uintptr_t)(Z3_P96_VRAM_ADDRESS + offset));
-		if (alias_ok)
-			zzapp_services_vram_nc_alias_ready();
-		else
-			printf("[video] no non-cacheable P96 VRAM alias: scaled "
-			       "presents write through the caches\r\n");
+	/* Map the window and scaled present alias before core 1 starts
+	 * and before the translation table template is copied. */
+	struct aar_window_scanout scanout = { .nc_alias = 1 };
+	for (uint32_t offset = 0U; offset < P96_VRAM_NC_ALIAS_BYTES; offset += 0x00100000U) {
+		if (!mmu_section_alias_ddr_noncacheable(
+			    (uintptr_t)(P96_VRAM_NC_ALIAS_ADDRESS + offset),
+			    (uintptr_t)(Z3_P96_VRAM_ADDRESS + offset))) {
+			scanout.nc_alias = 0;
+			break;
+		}
 	}
+	if (scanout.nc_alias)
+		zzapp_services_vram_nc_alias_ready();
+	else
+		printf("[video] no non-cacheable P96 VRAM alias: window and "
+		       "scaled presents write through the caches\r\n");
 #if ZZ9000_SKIP_INITIAL_MEDIA_INIT
 	handle_amiga_reset(AMIGA_RESET_FAST);
 #else
@@ -2653,10 +2651,11 @@ int main() {
 				case REG_ZZ_AAR_WINDOW_COPY_ROWS:
 					if (z3) {
 						aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+						video_get_scanout_span(&scanout.address, &scanout.bytes,
+								       &scanout.split_address);
 						if (aar_window_copy_rows(&aar_copy, (uint16_t)zdata,
-									 aar_window_copy_card_ptr)) {
-							/* Complete the DDR stores before the
-							 * Zorro write ACK lets the host proceed. */
+									 &scanout, aar_window_copy_card_ptr)) {
+							/* Order cached staging stores before the Zorro ACK too. */
 							__asm__ volatile("dsb st" ::: "memory");
 							aar_copy_status = ZZ_AAR_WINDOW_COPY_OK;
 						}

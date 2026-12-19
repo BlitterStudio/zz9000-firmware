@@ -188,6 +188,25 @@ static uint32_t videocap_scan_pitch;
 static uint32_t videocap_tail_rows_seen[VIDEO_VIDEOCAP_TAIL_SAMPLES];
 static uint32_t videocap_tail_rows_next;
 
+void video_get_scanout_span(uint32_t *address, uint32_t *bytes, uint32_t *split_address)
+{
+	/* A vblank can program a different base and stride. */
+	uint32_t irq_state = smp_local_irq_save();
+
+	*address = vdma_scanout_address;
+	*bytes = vdma_scanout_bytes;
+	*split_address = 0U;
+	if (vs.split_pos != 0U) {
+		/* During screen dragging the same VDMA geometry alternates
+		 * between the normal pan at vblank and the background at split. */
+		uint32_t base = (uint32_t)(uintptr_t)vs.framebuffer;
+		uint32_t background = base + vs.bgbuf_offset;
+		*split_address = *address == background ?
+			base + vs.framebuffer_pan_offset : background;
+	}
+	smp_local_irq_restore(irq_state);
+}
+
 static void vdma_scanout_clear(void)
 {
 	if (vdma_scanout_bytes != 0U)
