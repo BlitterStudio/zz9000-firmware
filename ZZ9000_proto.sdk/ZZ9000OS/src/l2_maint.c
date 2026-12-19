@@ -1,4 +1,5 @@
 #include "l2_maint.h"
+#include "scheduler.h"
 #include "sdk_smp_lock.h"
 
 #ifdef L2_MAINT_HOST_TEST
@@ -314,8 +315,15 @@ void l2_maint_dcache_prepare_nc_range(INTPTR address, u32 length)
     if (length == 0U)
         return;
 
-    /* Only maintenance by address reaches the other A9's L1. The BSP
-     * masks IRQs during a range flush, so limit each call to 4 KiB. */
+    /* Set/way does not broadcast. Wait outside the PL310 lock for the
+     * worker's L1, then retire our own L1 and finally the shared L2. */
+    if (length >= L2_MAINT_WAY_CLEAN_MIN_BYTES && scheduler_core1_try_clean_dcache()) {
+        l2_maint_dcache_flush();
+        return;
+    }
+
+    /* A busy worker need not stop. Maintenance by address reaches both
+     * L1s. The BSP masks IRQs during a range flush, so limit it to 4 KiB. */
     INTPTR line = address & ~(INTPTR)(L2_MAINT_LINE_BYTES - 1U);
     INTPTR end = address + (INTPTR)length;
     while (line < end) {

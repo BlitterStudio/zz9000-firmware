@@ -925,7 +925,10 @@ screens. For visible copies it writes rows through a non-cacheable
 mapping so the display can read them from DDR without
 waiting for a cache eviction or the next vertical blank. Before each copy
 it writes back and invalidates cached data, including any pixels that share
-a cache line with the window edges. It drains pending writes before replying.
+a cache line with the window edges. For large copies, each ARM core flushes
+its own L1 cache before the firmware flushes the shared L2. If the second
+core is busy or misses the deadline, the firmware flushes the destination
+by address on both cores instead. It drains pending writes before replying.
 If the mapping was unavailable at boot, the firmware writes through the
 caches and cleans the destination on completion. Off-screen staging buffers
 and the app's source buffer keep their normal cached mappings.
