@@ -1360,6 +1360,54 @@ static void test_framebuffers(void)
     printf("PASS: test_framebuffers\n");
 }
 
+static void test_rgb8_renderbuffer(void)
+{
+    static const uint32_t target[7] = {2, 1, 0, 0, 0, 2, 2};
+    static const uint32_t window[7] = {0};
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+
+    assert(c);
+    pk_init(&p);
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, 0, 0, F(1), 0, F(1)}, 6);
+    pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){1, 0x8051, 2, 2}, 4);
+    pk_words(&p, MW_FRAMEBUFFER, target, 7);
+    pk_box(&p, MW_VIEWPORT, 0, 0, 2, 2);
+    submit(c, &p);
+    /* Unwritten RGB is undefined; the missing alpha channel is still one. */
+    assert((read_pixel(c, 0x1908, 0, 0) & 0xffU) == 0xffU);
+
+    pk_init(&p);
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, F(1), 0, 0, 0, F(1)}, 6);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0xff0000ffU);
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 1);
+    /* GL_DST_ALPHA, GL_ZERO for RGB; zero the alpha result. */
+    pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){0x0304, 0, 0, 0});
+    pk_full(&p, 0, GREEN);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0x00ff00ffU);
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1503}); /* GL_COPY */
+    pk_full(&p, 0, (float[]){0, 0, 1, 0});
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 0, 0, 0});
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, F(1), 0, 0, 0, F(1)}, 6);
+    pk_words(&p, MW_FRAMEBUFFER, window, 7);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0x0000ff00U);
+
+    pk_init(&p);
+    pk_words(&p, MW_FRAMEBUFFER, target, 7);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0xff00ffffU);
+    mw_host_destroy(c);
+    printf("PASS: test_rgb8_renderbuffer\n");
+}
+
 static void test_framebuffer_textured_alpha(void)
 {
     const uint32_t alpha_func[] = { 0x0204, F(0.5f) }; /* GL_GREATER */
@@ -1658,6 +1706,7 @@ int main(void)
     test_validate_v31();
     test_border_color();
     test_framebuffers();
+    test_rgb8_renderbuffer();
     test_framebuffer_textured_alpha();
     test_framebuffer_store_formats();
     test_framebuffer_logic_precision();

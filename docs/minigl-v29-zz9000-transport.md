@@ -655,8 +655,8 @@ that buffer after completion; there is no fixed reply address.
 `MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
 the feature bits, the maximum texture units, the maximum cube-map size, the
 maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
-sets `MW_FEATURE_GL13` (bit 0) and the eight feature bits listed under
-"30.6 feature words" below, and reports 6 units, 256, 16.0 and 8.0. A reply
+sets `MW_FEATURE_GL13` (bit 0) and the feature bits listed below, and reports
+6 units, 256, 16.0 and 8.0. A reply
 shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
 never asks, or a peer that does not know id 5, stays on the two-unit protocol:
 every word below is emitted only after the peer has granted the bit, and the
@@ -791,6 +791,25 @@ accepts `GL_STENCIL_INDEX`.
 
 The [MiniGL module documentation](minigl-module.md#wire-features-drawn-on-the-cpu)
 describes which of these draws RasterIX takes.
+
+#### 31.0 feature words
+
+Bits 9 to 11 of `MW_FEATURES` are texture border colour, vertex blending and
+framebuffers. Bit 12 (`MW_FEATURE_RGB_RENDERBUFFER`) adds `GL_RGB8` to the
+renderbuffer formats. Send this format only if the peer reports both
+framebuffer bits.
+
+`MW_RENDERBUFFER` (opcode 65) takes four words: a nonzero name, the internal
+format, width and height. Internal format 0 deletes the renderbuffer. The base
+framebuffer feature accepts `GL_RGBA8` (`0x8058`), `GL_DEPTH_COMPONENT16`
+(`0x81A5`) and `GL_DEPTH_COMPONENT24` (`0x81A6`). With bit 12 it also accepts
+`GL_RGB8` (`0x8051`). Width and height for new storage are 1 to
+`MW_MAX_DIMENSION`. RGB8 has undefined colour contents on allocation, but
+in-bounds reads and destination-alpha blending see alpha as one.
+
+`MW_FRAMEBUFFER` (opcode 66) uses the same attachment layout with either
+colour format. See the [MiniGL module documentation](minigl-module.md#minigl-31-texture-borders-vertex-blending-and-framebuffers)
+for attachment limits.
 
 ### 5.4 Latest-frame readback (`BRIDGE_READBACK` / Op 3)
 

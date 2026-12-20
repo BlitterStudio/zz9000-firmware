@@ -791,7 +791,8 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
             return 0;
         internal = mw_be32(p + 4);
         return internal == 0U ||
-               ((internal == 0x81a5U || internal == 0x81a6U || internal == 0x8058U) &&
+               ((internal == 0x81a5U || internal == 0x81a6U ||
+                 internal == 0x8058U || internal == 0x8051U) &&
                 mw_framebuffer_size(p + 8));
     }
 

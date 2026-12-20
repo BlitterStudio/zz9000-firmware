@@ -88,10 +88,11 @@
 #define MW_TEXTURE_BORDER_COLOR 64UL /* BORDER_COLOR: name, f32 R,G,B,A (each 0..1) */
 /* RENDERBUFFER (FRAMEBUFFER): name is a nonzero renderbuffer name (its own
  * namespace, not texture names). internal 0 deletes the renderbuffer;
- * otherwise 0x81A5 GL_DEPTH_COMPONENT16, 0x81A6 GL_DEPTH_COMPONENT24 or
- * 0x8058 GL_RGBA8. width and height 1..MW_MAX_DIMENSION. Each definition gives
- * new storage with undefined contents. A peer may keep a DEPTH24
- * renderbuffer at its own depth precision. */
+ * otherwise 0x81A5 GL_DEPTH_COMPONENT16, 0x81A6 GL_DEPTH_COMPONENT24,
+ * 0x8058 GL_RGBA8 or, with RGB_RENDERBUFFER also granted, 0x8051 GL_RGB8.
+ * width and height 1..MW_MAX_DIMENSION. Each definition gives new storage
+ * with undefined contents; GL_RGB8 always reads alpha as one. A peer may
+ * keep a DEPTH24 renderbuffer at its own depth precision. */
 #define MW_RENDERBUFFER         65UL /* FRAMEBUFFER: name, internal, width, height */
 /* FRAMEBUFFER (FRAMEBUFFER): 7 words. colour kind 0 = the window (all other
  * words 0), 1 = texture image, 2 = colour renderbuffer; colour name = texture
@@ -320,6 +321,7 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_FEATURE_BORDER_COLOR  (1UL << 9)
 #define MW_FEATURE_VERTEX_BLEND  (1UL << 10)
 #define MW_FEATURE_FRAMEBUFFER   (1UL << 11)
+#define MW_FEATURE_RGB_RENDERBUFFER (1UL << 12)
 #define MW_VERTEX_UNITS          4UL   /* GL_MAX_VERTEX_UNITS_ARB with VERTEX_BLEND */
 #define MW_PALETTE_MATRICES      32UL  /* GL_MAX_PALETTE_MATRICES_ARB with VERTEX_BLEND */
 /* LIMITS request is the id alone; the reply is four big-endian words: stencil

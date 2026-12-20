@@ -1032,14 +1032,17 @@ Positional lighting uses the Cartesian eye position, even when the weights
 produce a homogeneous coordinate other than one.
 
 A framebuffer has one colour attachment: level zero of a 2D texture or an
-RGBA8 renderbuffer. An optional depth renderbuffer has 16 or 24 bits. The
-target has no stencil or accumulation storage. Without a depth attachment
-all fragments pass the depth test and no depth is written. Cube faces, 3D
-texture slices and higher mip levels cannot be attached.
+RGBA8 or RGB8 renderbuffer. RGB8 requires the `MW_FEATURE_RGB_RENDERBUFFER`
+wire flag. It has no alpha channel: colour reads and destination-alpha
+blending see alpha as one, even before the first clear. An optional depth
+renderbuffer has 16 or 24 bits. The target has no stencil or accumulation
+storage. Without a depth attachment all fragments pass the depth test and
+no depth is written. Cube faces, 3D texture slices and higher mip levels
+cannot be attached.
 
 Framebuffer operations render on the card's CPU. RasterIX writes RGB565
-colour, which cannot preserve an RGBA8 attachment's alpha or colour
-precision. Switching targets drains pending rendering. While a framebuffer
+colour, which cannot preserve the colour precision of RGB8 and RGBA8 or the
+alpha of RGBA8. Switching targets drains pending rendering. While a framebuffer
 is bound, clears and draws, including raster images, write into its
 attachments; pixel reads and texture copies read from it. Window swaps,
 blits and captures still use the window buffers. A texture attachment keeps
