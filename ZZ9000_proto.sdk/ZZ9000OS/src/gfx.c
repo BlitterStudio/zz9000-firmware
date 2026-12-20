@@ -585,6 +585,49 @@ static int copy_rects_overlap(const uint32_t* dst, uint32_t dst_pitch,
 	return d_lo < s_hi && s_lo < d_hi;
 }
 
+/* One row of a minterm blit, dst = f(src, dst) on every byte. The minterm
+ * is Picasso96's: bit 3 = src & dst, bit 2 = src & ~dst, bit 1 = ~src & dst,
+ * bit 0 = ~src & ~dst. Right to left when the rows overlap that way. */
+static void minterm_row(uint8_t *d, const uint8_t *s, int32_t n,
+	uint8_t minterm, int reverse)
+{
+#define MINTERM_ROW(expr) \
+	if (reverse) { \
+		for (int32_t i = n - 1; i >= 0; i--) { \
+			uint8_t sv = s[i], dv = d[i]; \
+			(void)sv; (void)dv; \
+			d[i] = (uint8_t)(expr); \
+		} \
+	} else { \
+		for (int32_t i = 0; i < n; i++) { \
+			uint8_t sv = s[i], dv = d[i]; \
+			(void)sv; (void)dv; \
+			d[i] = (uint8_t)(expr); \
+		} \
+	} \
+	break;
+
+	switch (minterm) {
+	case MINTERM_FALSE:      MINTERM_ROW(0)
+	case MINTERM_NOR:        MINTERM_ROW(~(sv | dv))
+	case MINTERM_ONLYDST:    MINTERM_ROW(~sv & dv)
+	case MINTERM_NOTSRC:     MINTERM_ROW(~sv)
+	case MINTERM_ONLYSRC:    MINTERM_ROW(sv & ~dv)
+	case MINTERM_INVERT:     MINTERM_ROW(~dv)
+	case MINTERM_EOR:        MINTERM_ROW(sv ^ dv)
+	case MINTERM_NAND:       MINTERM_ROW(~(sv & dv))
+	case MINTERM_AND:        MINTERM_ROW(sv & dv)
+	case MINTERM_NEOR:       MINTERM_ROW(~(sv ^ dv))
+	case MINTERM_DST:        break;
+	case MINTERM_NOTONLYSRC: MINTERM_ROW(~sv | dv)
+	case MINTERM_SRC:        MINTERM_ROW(sv)
+	case MINTERM_NOTONLYDST: MINTERM_ROW(sv | ~dv)
+	case MINTERM_OR:         MINTERM_ROW(sv | dv)
+	case MINTERM_TRUE:       MINTERM_ROW(0xFF)
+	}
+#undef MINTERM_ROW
+}
+
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	if (w == 0 || h == 0)
@@ -599,11 +642,6 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 	uint32_t* dp = fb + (rect_y1 * fb_pitch);
 	uint32_t* sp = sp_src + (rect_sy * src_pitch);
 	uint16_t rect_y2 = rect_y1 + h - 1;
-	uint8_t mask = 0xFF; // Perform mask handling, just in case we get a FillRectComplete at some point.
-	uint32_t color_mask = 0x00FFFFFF;
-
-	uint8_t u8_fg = 0;
-	uint32_t fg_color = 0;
 
 	int32_t line_step_d = fb_pitch, line_step_s = src_pitch;
 	int8_t x_reverse = 0;
@@ -655,43 +693,14 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 		}
 	}
 	else {
+		/* Every minterm is bitwise, so the rows are combined as bytes
+		 * whatever the pixel size. */
+		uint32_t bpp = bytes_per_pixel(color_format);
+
 		for (uint16_t y_line = 0; y_line < h; y_line++) {
-			if (x_reverse) {
-				for (int32_t x = (int32_t)w - 1; x >= 0; x--) {
-					if (color_format == MNTVA_COLOR_8BIT) {
-						u8_fg = ((uint8_t *)sp)[rect_sx + x];
-						HANDLE_MINTERM_PIXEL_8(u8_fg, ((uint8_t *)dp)[rect_x1 + x]);
-					}
-					else if (color_format == MNTVA_COLOR_16BIT565 || color_format == MNTVA_COLOR_15BIT) {
-						fg_color = ((uint16_t *)sp)[rect_sx + x];
-						uint16_t* dpx1 = (uint16_t*)dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-					else {
-						fg_color = sp[rect_sx + x];
-						uint32_t* dpx1 = dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-				}
-			}
-			else {
-				for (int32_t x = 0; x < w; x++) {
-					if (color_format == MNTVA_COLOR_8BIT) {
-						u8_fg = ((uint8_t *)sp)[rect_sx + x];
-						HANDLE_MINTERM_PIXEL_8(u8_fg, ((uint8_t *)dp)[rect_x1 + x]);
-					}
-					else if (color_format == MNTVA_COLOR_16BIT565 || color_format == MNTVA_COLOR_15BIT) {
-						fg_color = ((uint16_t *)sp)[rect_sx + x];
-						uint16_t* dpx1 = (uint16_t*)dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-					else {
-						fg_color = sp[rect_sx + x];
-						uint32_t* dpx1 = dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-				}
-			}
+			minterm_row((uint8_t *)dp + rect_x1 * bpp,
+				(const uint8_t *)sp + rect_sx * bpp,
+				(int32_t)(w * bpp), draw_mode, x_reverse);
 			dp += line_step_d;
 			sp += line_step_s;
 		}
