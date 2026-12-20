@@ -923,8 +923,10 @@ The firmware checks whether the destination in Picasso96 VRAM overlaps
 the region the display DMA reads. During screen dragging it checks both
 screens. For visible copies it writes rows through a non-cacheable
 mapping so the display can read them from DDR without
-waiting for a cache eviction or the next vertical blank. Before each copy
-it writes back and invalidates cached data, including any pixels that share
+waiting for a cache eviction or the next vertical blank. For wide windows
+with gaps between rows, the firmware prefetches source pixels while it
+copies each row. It leaves the gaps untouched. Before each copy it writes
+back and invalidates cached data, including any pixels that share
 a cache line with the window edges. For large copies, each ARM core flushes
 its own L1 cache before the firmware flushes the shared L2. If the second
 core is busy or misses the deadline, the firmware flushes the destination
