@@ -127,8 +127,10 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
 uint8_t mw_texmgr_internal_class(uint32_t internal_format);
 uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
-/* Convert a rendered RGBA8 colour to the texture's internal representation. */
-uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t texel);
+/* A render format key of zero stores RGBA8 unchanged. */
+uint32_t mw_texmgr_render_format(const mw_texture *t, uint32_t level);
+uint32_t mw_texmgr_render_texel(uint32_t format, uint32_t texel);
+uint32_t mw_texmgr_render_mask(uint32_t format, uint32_t mask);
 
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,

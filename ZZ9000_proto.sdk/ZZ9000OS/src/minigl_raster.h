@@ -30,6 +30,9 @@ typedef struct MiniGLRasterBuffers {
     /* The wire context's 8-bit stencil buffer, width x height bytes with rows
      * top-down; NULL until the context needs one.  Only the CPU reads it. */
     uint8_t *stencil8;
+    /* Optional conversion before CPU colour stores to a texture attachment. */
+    uint32_t color_format;
+    uint32_t (*convert_color)(uint32_t format, uint32_t color);
 } MiniGLRasterBuffers;
 typedef int (*MiniGLRasterFailStopTargetFn)(void *context,
                                             MiniGLRasterBuffers *replacement);

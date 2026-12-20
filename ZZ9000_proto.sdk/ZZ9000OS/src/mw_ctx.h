@@ -97,6 +97,7 @@ typedef struct mw_framebuffer {
     uint32_t *color;
     const mw_renderbuffer *depth;
     uint32_t kind, name, width, height;
+    uint32_t color_format;
     uint8_t dirty;
 } mw_framebuffer;
 

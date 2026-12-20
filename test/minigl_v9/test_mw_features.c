@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "minigl_raster.h"
 #include "mw_parse.h"
 #include "mw_ctx.h"
 #include "mw_host.h"
@@ -1328,6 +1329,82 @@ static void test_framebuffers(void)
     printf("PASS: test_framebuffers\n");
 }
 
+static void test_framebuffer_store_formats(void)
+{
+    static const float transparent_red[4] = { 1, 0, 0, 0 };
+    static const float small_red[4] = { 0.012f, 0, 0, 0 }; /* 3/255 */
+    static const uint8_t pixel[4] = { 3, 0, 0, 0 };
+    static const uint8_t bitmap[1] = { 0x80 };
+    MiniGLRasterPixels native = {
+        .source = pixel, .x = 4, .y = 0, .z = 0.5,
+        .width = 1, .height = 1, .stride = 4, .kind = MINIGL_PIXELS_RGBA8
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+    uint8_t *vertices;
+
+    assert(c);
+    for (unsigned rgb5 = 0; rgb5 <= 1; ++rgb5) {
+        uint32_t name = 7 + rgb5;
+
+        pk_init(&p);
+        pk_tex2d(&p, name, rgb5 ? 0x8050 : 0x8058, SIZE, SIZE, 0); /* RGB5 / RGBA8 */
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, name, 0, 0, 0, SIZE, SIZE}, 7);
+        pk_box(&p, MW_VIEWPORT, 0, 0, SIZE, SIZE);
+        pk_state1(&p, MW_BLEND, 0);
+        pk_full(&p, 0, transparent_red);
+        pk_state1(&p, MW_BLEND, 1);
+        /* GL_DST_ALPHA, GL_ZERO for RGB; GL_ONE, GL_ZERO for alpha. */
+        pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){0x0304, 0, 1, 0});
+        pk_full(&p, 0, GREEN);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 3, 2) == (rgb5 ? 0x00ff00ffU : 0x000000ffU));
+    }
+
+    /* Write red byte 3 via clear, wire images, and native images. Green
+     * stays masked off. Each RGB5 store must round red back to zero. */
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 0, 1, 0});
+    pk_clear(&p, 1, small_red[0], 0, 0);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2, 0, 0.5f, 1, 1, 1, 1, WHITE, 4),
+                0x03000000);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_BITMAP, 3, 0, 0.5f, 1, 1, 1, 1, small_red, 4),
+                0x80000000);
+    submit(c, &p);
+    assert(mw_ctx_draw_pixels_native(c, &native));
+    native.source = bitmap;
+    native.x = 5;
+    native.stride = 1;
+    native.color = 0x03000000;
+    native.kind = MINIGL_PIXELS_BITMAP;
+    assert(mw_ctx_draw_pixels_native(c, &native));
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 1);
+    pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){1, 1, 1, 0}); /* RGB: add */
+    vertices = p.b + p.len + 16; /* opcode header, primitive and count */
+    pk_full(&p, 0, (float[]){small_red[0], 0, 0.032f, 0}); /* blue byte 8 */
+    /* Two overlapping triangles in one draw. If conversion waits until
+     * the end of the draw, the two red increments add up to a nonzero
+     * RGB5 value. Blue advances one RGB5 step per fragment. */
+    memcpy(vertices + 3 * MW_OBJECT_BYTES, vertices, 3 * MW_OBJECT_BYTES);
+    submit(c, &p);
+    for (unsigned x = 1; x <= 5; ++x)
+        assert(read_pixel(c, 0x1908, x, 0) == 0x00ff10ff);
+
+    pk_init(&p);
+    pk_words(&p, MW_FRAMEBUFFER, (uint32_t[7]){0}, 7);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 1, 1, 1});
+    pk_full(&p, 0, small_red);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 3, 2) == 0x03000000);
+
+    mw_host_destroy(c);
+    printf("PASS: test_framebuffer_store_formats\n");
+}
+
 static void pk_blended_point(pk *p, int palette, float w0, float w1)
 {
     uint8_t *v = pk_begin(p, MW_DRAW_BLENDED, 12U + 4U * (MW_OBJECT_WORDS + 5U));
@@ -1441,6 +1518,7 @@ int main(void)
     test_validate_v31();
     test_border_color();
     test_framebuffers();
+    test_framebuffer_store_formats();
     test_blended_draw();
     printf("All MiniGL feature tests PASSED!\n");
     return 0;

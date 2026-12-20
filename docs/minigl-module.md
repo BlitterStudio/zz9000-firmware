@@ -1042,10 +1042,13 @@ precision. Switching targets drains pending rendering. While a framebuffer
 is bound, clears and draws, including raster images, write into its
 attachments; pixel reads and texture copies read from it. Window swaps,
 blits and captures still use the window buffers. A texture attachment keeps
-its format and its lower-left origin. Its rendered content is visible to
-sampling after the next framebuffer bind or unbind. A draw samples the
-framebuffer texture on the CPU if RasterIX would lose precision from the
-attachment's stored colours. The fallback reason is `framebuffer texture
+its lower-left origin and applies its channel layout and any reduced
+precision to each write. Later blending and logic operations read those
+stored values. An RGB5 attachment, for example, has 5 bits per colour
+channel and reads alpha as one. Rendered content is visible to sampling
+after the next framebuffer bind or unbind. A draw samples the framebuffer
+texture on the CPU if RasterIX would lose precision from the attachment's
+stored colours. The fallback reason is `framebuffer texture
 precision` (20). Explicit mipmap generation uses the current level zero,
 including any framebuffer rendering, and builds the smaller levels with a
 2x2 box filter. For cube maps it builds each face's chain from that face's

@@ -2112,23 +2112,34 @@ static int fragment_tests(uint32_t index, uint32_t depth_value, uint32_t color)
            fragment_stencil(index, depth_value);
 }
 
+static inline uint32_t target_color(uint32_t color)
+{
+    return g_buffers.convert_color ? g_buffers.convert_color(g_buffers.color_format, color) : color;
+}
+
+static inline void store_color(uint32_t *dst, uint32_t color, uint32_t mask)
+{
+    color = target_color(color);
+    *dst = mask == 0xfU ? color : mask_color(*dst, color);
+}
+
 /* Depth write, then blend or logic op and colour write. */
 static void fragment_store(uint32_t index, uint32_t depth_value, uint32_t color)
 {
+    uint32_t mask = g_state.color_mask & 0xfU;
+    uint32_t *dst = g_buffers.color + index;
+
     if ((g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
         (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE))
         depth_put(index, depth_value);
     /* Masking color output must not bypass alpha rejection or depth writes. */
-    if ((g_state.color_mask & 0xfU) == 0U)
+    if (mask == 0U)
         return;
     if (g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP)
-        color = logic_op(g_mw_state->logic_op, color, g_buffers.color[index]);
+        color = logic_op(g_mw_state->logic_op, color, *dst);
     else if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
-        color = blend(color, g_buffers.color[index]);
-    if ((g_state.color_mask & 0xfU) == 0xfU)
-        g_buffers.color[index] = color;
-    else
-        g_buffers.color[index] = mask_color(g_buffers.color[index], color);
+        color = blend(color, *dst);
+    store_color(dst, color, mask);
 }
 
 /* Alpha test, stencil, fog, depth write, blend and colour write of a textured
@@ -2341,10 +2352,11 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
                             color = blend(color, pixel_color565_get(out));
                         pixel_color565_put(out, color);
                     } else {
+                        uint32_t *out = g_buffers.color + index;
+
                         if (flags & ZZ9K_MGL_STATE_BLEND)
-                            color = blend(color, g_buffers.color[index]);
-                        g_buffers.color[index] = mask == 0xfU ? color :
-                            mask_color(g_buffers.color[index], color);
+                            color = blend(color, *out);
+                        store_color(out, color, mask);
                     }
                 }
             }
@@ -4893,7 +4905,8 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
     }
 
-    if (is_fast_world || is_fast_lm_mt || is_fast_lm_blend || is_fast_alias || is_fast_hud) {
+    if (!g_buffers.convert_color &&
+        (is_fast_world || is_fast_lm_mt || is_fast_lm_blend || is_fast_alias || is_fast_hud)) {
         RastPoint pa = rast_to_fixed(a.sx, a.sy);
         RastPoint pb = rast_to_fixed(b.sx, b.sy);
         RastPoint pc = rast_to_fixed(c.sx, c.sy);
@@ -6340,8 +6353,10 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         int write_depth = (((clear_mask & GL_DEPTH_BUFFER_BIT) != 0U) || ((clear_mask & 2U) != 0U));
         if (!write_color && !write_depth)
             return;
-        if (write_color)
+        if (write_color) {
+            color = target_color(color);
             mark_dirty(x0, y0, x1, y1);
+        }
         uint32_t total_pix = (uint32_t)g_buffers.width * g_buffers.height;
         if (x0 == 0 && y0 == 0 && x1 == (int)g_buffers.width - 1 && y1 == (int)g_buffers.height - 1) {
             if (write_color) {

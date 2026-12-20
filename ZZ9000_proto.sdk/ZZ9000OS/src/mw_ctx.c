@@ -1413,6 +1413,10 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
     if (fb->color) {
         buffers.color = fb->color;
         buffers.color_bytes = fb->width * fb->height * sizeof(*buffers.color);
+        if (fb->color_format) {
+            buffers.color_format = fb->color_format;
+            buffers.convert_color = mw_texmgr_render_texel;
+        }
         if (fb->depth) {
             buffers.depth = fb->depth->data;
             buffers.depth_bytes = fb->width * fb->height * (fb->depth->depth_bits / 8U);
@@ -1810,6 +1814,8 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
                         (s->color_mask[1] ? 2U : 0U) |
                         (s->color_mask[2] ? 4U : 0U) |
                         (s->color_mask[3] ? 8U : 0U);
+    if (offscreen && c->framebuffer.color_format)
+        rstate.color_mask = (uint16_t)mw_texmgr_render_mask(c->framebuffer.color_format, rstate.color_mask);
     rstate.shade_model = (uint16_t)s->shade_model;
     rstate.polygon_offset_factor = s->polygon_offset_factor;
     rstate.polygon_offset_units = s->polygon_offset_units;
@@ -2777,12 +2783,10 @@ static int mw_is_color_attachment(const mw_ctx *c, uint32_t name)
 
 static void mw_copy_to_texture(mw_texture *t, uint32_t level, uint32_t xoffset, uint32_t yoffset,
                                int32_t x, int32_t y, uint32_t w, uint32_t h,
-                               const uint32_t *source, uint32_t sw, uint32_t sh,
-                               const mw_texture *source_texture)
+                               const uint32_t *source, uint32_t sw, uint32_t sh)
 {
-    uint16_t format = t->internal_format[level];
-    int row_copy = !source_texture && (format == 4U || format == 0x1908U || format == 0x8058U) &&
-                   x >= 0 && (uint64_t)x + w <= sw;
+    uint32_t format = mw_texmgr_render_format(t, level);
+    int row_copy = !format && x >= 0 && (uint64_t)x + w <= sw;
 
     for (uint32_t r = 0; r < h; ++r) {
         int64_t sy = (int64_t)sh - 1 - ((int64_t)y + r);
@@ -2796,12 +2800,9 @@ static void mw_copy_to_texture(mw_texture *t, uint32_t level, uint32_t xoffset, 
             int64_t sx = (int64_t)x + col;
             uint32_t px = 0;
 
-            if (sy >= 0 && sy < sh && sx >= 0 && sx < sw) {
+            if (sy >= 0 && sy < sh && sx >= 0 && sx < sw)
                 px = source[(size_t)sy * sw + (size_t)sx];
-                if (source_texture && source_texture != t)
-                    px = mw_texmgr_render_texel(source_texture, 0U, px);
-            }
-            dst[col] = mw_texmgr_render_texel(t, level, px);
+            dst[col] = format ? mw_texmgr_render_texel(format, px) : px;
         }
     }
 }
@@ -2816,8 +2817,10 @@ static uint32_t mw_flush_framebuffer_texture(mw_ctx *c)
     if (fb->kind != 1U || !fb->dirty)
         return 0U;
     t = mw_texmgr_find(&c->texmgr, fb->name);
-    mw_copy_to_texture(t, 0U, 0U, 0U, 0, 0, fb->width, fb->height,
-                       fb->color, fb->width, fb->height, NULL);
+    for (uint32_t row = 0; row < fb->height; ++row)
+        memcpy(t->pixels[0] + (size_t)row * fb->width,
+               fb->color + (size_t)(fb->height - 1U - row) * fb->width,
+               (size_t)fb->width * sizeof(*fb->color));
     t->framebuffer_levels |= 1U;
     t->stale = 1U;
     if (!mw_raster_upload_level(t, 0U))
@@ -2883,10 +2886,18 @@ static int mw_ctx_leave_window(mw_ctx *c, uint32_t *offscreen)
 static void mw_load_framebuffer_texture(const mw_framebuffer *fb, const mw_texture *t,
                                         uint32_t x, uint32_t y, uint32_t width, uint32_t height)
 {
-    for (uint32_t row = y; row < y + height; ++row)
-        memcpy(fb->color + (size_t)(fb->height - 1U - row) * fb->width + x,
-               t->pixels[0] + (size_t)row * fb->width + x,
-               (size_t)width * sizeof(*fb->color));
+    /* Uploads may hold texels at higher precision than the render target. */
+    for (uint32_t row = y; row < y + height; ++row) {
+        uint32_t *dst = fb->color + (size_t)(fb->height - 1U - row) * fb->width + x;
+        const uint32_t *src = t->pixels[0] + (size_t)row * fb->width + x;
+
+        if (fb->color_format) {
+            for (uint32_t col = 0; col < width; ++col)
+                dst[col] = mw_texmgr_render_texel(fb->color_format, src[col]);
+        } else {
+            memcpy(dst, src, (size_t)width * sizeof(*dst));
+        }
+    }
 }
 
 static uint32_t mw_bind_framebuffer(mw_ctx *c, const uint8_t *p)
@@ -2935,6 +2946,7 @@ static uint32_t mw_bind_framebuffer(mw_ctx *c, const uint8_t *p)
             new_scratch = 1;
         }
         fb.color = scratch;
+        fb.color_format = mw_texmgr_render_format(t, 0U);
     }
 
     previous = c->framebuffer;
@@ -3750,8 +3762,7 @@ target_allocation_failed:
             goto command_complete;
         }
         mw_copy_to_texture(t, level, xoffset, yoffset, x, y, w, h, src_buf,
-                           mw_target_width(c), mw_target_height(c),
-                           c->framebuffer.kind == 1U ? mw_texmgr_find(&c->texmgr, c->framebuffer.name) : NULL);
+                           mw_target_width(c), mw_target_height(c));
         if (c->framebuffer.color)
             t->framebuffer_levels |= (uint16_t)(1U << level);
         if (!mw_raster_upload_level(t, level)) {
@@ -5873,7 +5884,6 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
         int32_t x, y;
         uint64_t req_bytes;
         const uint32_t *color_buffer = NULL;
-        const mw_texture *color_texture = NULL;
         const uint8_t *depth, *stencil;
         uint32_t row, tw = mw_target_width(c), th = mw_target_height(c);
         unsigned depth_bytes;
@@ -5903,8 +5913,6 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
 
         if (c->framebuffer.color) {
             color_buffer = c->framebuffer.color;
-            if (c->framebuffer.kind == 1U)
-                color_texture = mw_texmgr_find(&c->texmgr, c->framebuffer.name);
             depth = c->framebuffer.depth ? c->framebuffer.depth->data : NULL;
             stencil = NULL;
         } else {
@@ -5941,8 +5949,6 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
                     if (format == 0x1908) { /* GL_RGBA */
                         if (color_buffer) {
                             uint32_t pix = color_buffer[pixel];
-                            if (color_texture)
-                                pix = mw_texmgr_render_texel(color_texture, 0U, pix);
                             dst_row[col * 4]     = (uint8_t)(pix >> 24);
                             dst_row[col * 4 + 1] = (uint8_t)(pix >> 16);
                             dst_row[col * 4 + 2] = (uint8_t)(pix >> 8);

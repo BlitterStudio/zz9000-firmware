@@ -705,16 +705,13 @@ uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
     }
 }
 
-uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t texel)
+uint32_t mw_texmgr_render_format(const mw_texture *t, uint32_t level)
 {
     uint32_t bits;
-    unsigned shift;
+    uint32_t klass = t->internal_rgb[level] ? ZZ9K_MGL_TEXCLASS_RGB : t->klass[level];
 
-    if (t->internal_rgb[level])
-        texel |= 0xffU;
-    texel = mw_texmgr_apply_class(texel, t->klass[level]);
-    /* One nibble per component, in RGBA order. Storage is RGBA8 even for
-     * sized internal formats; round through the requested channel widths. */
+    /* The low half of the key holds one nibble per channel in RGBA order.
+     * Zero means no precision reduction. The upper half is the class. */
     switch (t->internal_format[level]) {
     case 0x2a10: bits = 0x3328; break; /* R3_G3_B2 */
     case 0x804f: bits = 0x4448; break; /* RGB4 */
@@ -729,9 +726,22 @@ uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t te
     case 0x8044: bits = 0x6662; break; /* LUMINANCE6_ALPHA2 */
     case 0x8046: bits = 0xaaa4; break; /* LUMINANCE12_ALPHA4 */
     case 0x804a: bits = 0x4444; break; /* INTENSITY4 */
-    default: return texel;
+    default: bits = 0U; break;
     }
-    for (shift = 0U; shift < 32U; shift += 8U, bits >>= 4) {
+    return (klass << 16U) | bits;
+}
+
+uint32_t mw_texmgr_render_texel(uint32_t format, uint32_t texel)
+{
+    uint32_t bits = format & 0xffffU;
+    uint32_t klass = format >> 16U;
+
+    if (klass == ZZ9K_MGL_TEXCLASS_RGB)
+        texel |= 0xffU;
+    else if (klass != ZZ9K_MGL_TEXCLASS_RGBA)
+        texel = mw_texmgr_apply_class(texel, (uint8_t)klass);
+    /* Keep normalized bytes for the next fragment's destination reads. */
+    for (unsigned shift = 0U; bits; shift += 8U, bits >>= 4) {
         uint32_t n = bits & 15U;
         if (n < 8U) {
             uint32_t max = (1U << n) - 1U;
@@ -742,6 +752,21 @@ uint32_t mw_texmgr_render_texel(const mw_texture *t, uint32_t level, uint32_t te
         }
     }
     return texel;
+}
+
+uint32_t mw_texmgr_render_mask(uint32_t format, uint32_t mask)
+{
+    /* A stored luminance or intensity is controlled by the red mask.
+     * Keep all of its expanded copies together during a masked store. */
+    switch (format >> 16U) {
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        return (mask & 1U ? 7U : 0U) | (mask & 8U);
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        return mask & 1U ? 0xfU : 0U;
+    default:
+        return mask;
+    }
 }
 
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format)
