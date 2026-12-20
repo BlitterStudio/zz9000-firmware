@@ -226,6 +226,7 @@ typedef struct MiniGLRixTexture {
      * the stored format lost (RIX_COMBINE_*; the alpha bit also marks an
      * RGB565 level that dropped alpha). */
     uint16_t levels_resampled;
+    uint16_t framebuffer_levels;
     uint8_t level_input_loss[MINIGL_RIX_TILED_LEVELS];
 } MiniGLRixTexture;
 
@@ -487,7 +488,8 @@ void minigl_rix_backend_bind_texture(MiniGLRixBackend *backend, uint16_t unit, u
  * frame is band-replayed and submitted at drain or the next required hand-off. */
 /* RasterIX addresses a 256 KiB virtual texture: level 0 begins at zero and
  * later mip levels occupy the sparse page layout used by TextureSampler. */
-/* The format word may also carry a ZZ9K_MGL_TEXCLASS_* in bits 12..14. */
+/* Additional format bits: framebuffer colour data and its texture class. */
+#define MINIGL_RIX_TEXTURE_FRAMEBUFFER (1U << 11U)
 #define MINIGL_RIX_TEXTURE_CLASS_SHIFT 12U
 
 int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,

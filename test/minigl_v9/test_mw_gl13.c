@@ -414,7 +414,8 @@ static void test_features_request(void)
     assert(mw_be32(reply) == (MW_FEATURE_GL13 | MW_FEATURE_CLIP_PLANES | MW_FEATURE_STENCIL |
                               MW_FEATURE_LOGIC_OP | MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
                               MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
-                              MW_FEATURE_PALETTED));
+                              MW_FEATURE_PALETTED | MW_FEATURE_BORDER_COLOR |
+                              MW_FEATURE_VERTEX_BLEND | MW_FEATURE_FRAMEBUFFER));
     assert(mw_be32(reply + 4) == 6);
     assert(mw_be32(reply + 8) == 256);
     assert(mw_bef(reply + 12) == 16.0f);

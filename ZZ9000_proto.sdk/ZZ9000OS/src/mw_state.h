@@ -101,6 +101,19 @@ typedef struct mw_stencil_state {
     uint8_t enabled;
 } mw_stencil_state;
 
+typedef struct mw_blend_matrix {
+    float eye[16];
+    float normal[9];
+    uint8_t defined;
+} mw_blend_matrix;
+
+typedef struct mw_blend_state {
+    mw_blend_matrix modelview[MW_VERTEX_UNITS - 1U];
+    mw_blend_matrix palette[MW_PALETTE_MATRICES];
+    uint8_t units; /* zero-initialized state means one unit */
+    uint8_t use_palette;
+} mw_blend_state;
+
 typedef struct mw_state {
     mw_target_state target;
 
@@ -256,13 +269,13 @@ static inline void mw_matrix_multiply(float out[16], const float a[16], const fl
         }
     }
 }
-static inline void mw_state_update_normal_matrix(mw_state *s)
+static inline void mw_matrix_normal(float normal[9], const float modelview[16])
 {
     float a[4][8];
     unsigned row, col, k, pivot;
     for (row = 0; row < 4; ++row) {
         for (col = 0; col < 8; ++col) {
-            a[row][col] = (col < 4) ? s->modelview[col * 4 + row] : ((col - 4 == row) ? 1.0f : 0.0f);
+            a[row][col] = (col < 4) ? modelview[col * 4 + row] : ((col - 4 == row) ? 1.0f : 0.0f);
         }
     }
     for (col = 0; col < 4; ++col) {
@@ -276,8 +289,8 @@ static inline void mw_state_update_normal_matrix(mw_state *s)
             }
         }
         if (greatest < 1e-30f) {
-            memset(s->normal_matrix, 0, sizeof(s->normal_matrix));
-            s->normal_matrix[0] = s->normal_matrix[4] = s->normal_matrix[8] = 1.0f;
+            memset(normal, 0, 9U * sizeof(*normal));
+            normal[0] = normal[4] = normal[8] = 1.0f;
             return;
         }
         if (pivot != col) {
@@ -300,11 +313,16 @@ static inline void mw_state_update_normal_matrix(mw_state *s)
     }
     for (col = 0; col < 3; ++col) {
         for (row = 0; row < 3; ++row) {
-            s->normal_matrix[col * 3 + row] = a[col][row + 4];
+            normal[col * 3 + row] = a[col][row + 4];
         }
     }
 }
 
+
+static inline void mw_state_update_normal_matrix(mw_state *s)
+{
+    mw_matrix_normal(s->normal_matrix, s->modelview);
+}
 
 static inline void mw_state_init(mw_state *s, uint32_t width, uint32_t height)
 {

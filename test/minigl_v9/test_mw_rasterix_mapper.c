@@ -3331,6 +3331,93 @@ static const struct wrap_kind s_wrap_kinds_la88[] = {
     { "ALPHA opaque w LA", 0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
 };
 
+static void test_rasterix_border_color(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    uint8_t payload[20] = {0};
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "zero border");
+    mw_put_be32(payload, 1);
+    mw_put_bef(payload + 4, 1.0f);
+    assert(submit_single_command(c, MW_TEXTURE_BORDER_COLOR, payload, sizeof(payload)) == MW_STATUS_OK);
+    for (s_wrap_packed = 0; s_wrap_packed < 2; ++s_wrap_packed) {
+        r = wrap_run(c);
+        assert(r.hardware == 0U && r.software == 1U && r.words == 0U);
+        assert(r.reason == ZZ9K_MGL_FALLBACK_BORDER_COLOR);
+    }
+    s_wrap_packed = 0;
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "nonzero border with edge clamp");
+    wrap_close(c);
+    printf("PASS: test_rasterix_border_color\n");
+}
+
+static void test_rasterix_framebuffer_texture_precision(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD);
+    uint8_t target[28] = {0}, window_target[28] = {0}, clear[24] = {0}, mipmap[8];
+    uint8_t window[WIDTH * HEIGHT * 4U];
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x8058, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_CLAMP);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "uploaded RGBA8 before framebuffer rendering");
+
+    mw_put_be32(target, 1U);
+    mw_put_be32(target + 4, 1U);
+    mw_put_be32(target + 20, 4U);
+    mw_put_be32(target + 24, 4U);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, target, sizeof(target)) == MW_STATUS_OK);
+    mw_put_be32(clear, 1U);
+    mw_put_bef(clear + 4, 200.25f / 255.0f);
+    mw_put_bef(clear + 8, 100.25f / 255.0f);
+    mw_put_bef(clear + 12, 240.25f / 255.0f);
+    mw_put_bef(clear + 16, 16.25f / 255.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, window_target, sizeof(window_target)) == MW_STATUS_OK);
+    for (s_wrap_packed = 0; s_wrap_packed < 2; ++s_wrap_packed) {
+        r = wrap_run(c);
+        assert(r.hardware == 0U && r.software == 1U);
+        assert(r.reason == ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE);
+        assert(mw_host_readback_rgba8(c, window, sizeof(window)) == MW_STATUS_OK);
+        assert(mw_be32(window + ((HEIGHT / 2U) * WIDTH + WIDTH / 2U) * 4U) == 0xc864f010U);
+    }
+    s_wrap_packed = 0;
+    mw_put_be32(mipmap, 1);
+    mw_put_be32(mipmap + 4, MW_GL_TEXTURE_2D);
+    assert(submit_single_command(c, MW_GENERATE_MIPMAP, mipmap, sizeof(mipmap)) == MW_STATUS_OK);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+    r = wrap_run(c);
+    assert(r.reason == ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 0U);
+
+    wrap_upload(c, 1, 0x8058, 136U, 0);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "texture redefined by a regular upload");
+
+    /* Framebuffer provenance alone does not force the CPU: this colour
+     * fits RGBA4444 without losing any input bits. */
+    assert(submit_single_command(c, MW_FRAMEBUFFER, target, sizeof(target)) == MW_STATUS_OK);
+    mw_put_bef(clear + 4, 1.0f);
+    mw_put_bef(clear + 8, 0.0f);
+    mw_put_bef(clear + 12, 1.0f);
+    mw_put_bef(clear + 16, 136.25f / 255.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, window_target, sizeof(window_target)) == MW_STATUS_OK);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "framebuffer texture exact in RGBA4444");
+    wrap_close(c);
+    printf("PASS: test_rasterix_framebuffer_texture_precision\n");
+}
+
 static void test_rasterix_border_class_and_format(void)
 {
     border_class_run(RIX_DRV_TEXTURE_CAP_WRAP, s_wrap_kinds,
@@ -7968,6 +8055,8 @@ int main(void)
     test_rasterix_wrap_texture_word();
     test_rasterix_wrap_mixed_axes();
     test_rasterix_border_class_and_format();
+    test_rasterix_border_color();
+    test_rasterix_framebuffer_texture_precision();
     test_rasterix_intensity_from_luminance_source();
     test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
     test_rasterix_wrap_resampled_base_stays_on_cpu();

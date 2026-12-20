@@ -683,8 +683,10 @@ map; Q eye or object. `MW_TEXTURE_PARAM` adds wrap modes `GL_CLAMP_TO_EDGE`,
 max level (up to 1000), and f32 bit patterns for min LOD, max LOD and max
 anisotropy. Min and max LOD accept any finite value. Max anisotropy is 1.0 to
 16.0, and the firmware samples with up to that many taps along the major
-axis (on the CPU, as RasterIX has no anisotropic filter). Border colour is
-always (0, 0, 0, 0).
+axis (on the CPU, as RasterIX has no anisotropic filter). The default border
+colour is (0, 0, 0, 0).
+[MiniGL 31 texture borders](minigl-module.md#minigl-31-texture-borders-vertex-blending-and-framebuffers)
+describes how the samplers use it.
 
 Opcodes 56, 57 and 58 (`MW_TEXTURE_CUBE_IMAGE_RAW`, `_SUB_RAW`, `_COPY`) are
 the 2D records with a face word (0..5: +X, -X, +Y, -Y, +Z, -Z) after the
