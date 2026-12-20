@@ -1011,6 +1011,39 @@ static int backend_texture_alpha_read(const ZZ9KMiniGLPacketSetState *state)
            (backend_combine_inputs(state) & RIX_COMBINE_ALPHA) != 0U;
 }
 
+/* A framebuffer level already has the attachment's format. Keep any draw
+ * that would lose more information at the texture sampler on the CPU. */
+static int framebuffer_texture_loss(const ZZ9KMiniGLPacketSetState *state,
+                                    const MiniGLRixTexture *tex, unsigned unit)
+{
+    unsigned level, last;
+    uint32_t inputs;
+
+    if (!tex->framebuffer_levels)
+        return 0;
+    if (unit == 0U && (state->gl13_flags & ZZ9K_MGL_GL13_COMBINE) != 0U)
+        inputs = backend_combine_inputs(state) & (RIX_COMBINE_RGB | RIX_COMBINE_ALPHA);
+    else {
+        inputs = RIX_COMBINE_RGB;
+        if ((state->enabled_flags & (ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_ALPHA_TEST)) != 0U ||
+            state->tex_env_mode[unit] == GL_DECAL)
+            inputs |= RIX_COMBINE_ALPHA;
+    }
+    if (!inputs)
+        return 0;
+    level = tex->lod.base_level;
+    last = mip_filter(tex->min_filter) && tex->lod.complete ? tex->lod.last_level : level;
+    for (; level <= last && level < MINIGL_RIX_TILED_LEVELS; ++level) {
+        uint32_t bit = 1U << level;
+
+        if ((tex->framebuffer_levels & bit) != 0U &&
+            ((tex->levels_resampled & bit) != 0U ||
+             (tex->level_input_loss[level] & inputs) != 0U))
+            return 1;
+    }
+    return 0;
+}
+
 /* RGB565 holds no alpha.  A texture is stored in it only because the base
  * image was opaque (or its class has no alpha to read); an update, or a level
  * of the application's chain, that carries alpha leaves RIX_COMBINE_ALPHA in
@@ -1295,6 +1328,8 @@ static int backend_secondary_first(const ZZ9KMiniGLPacketSetState *state)
 static uint32_t backend_texture_sampler_fallback(const MiniGLRixBackend *backend,
                                                  const MiniGLRixTexture *tex)
 {
+    if (framebuffer_texture_loss(&backend->state, tex, 0U))
+        return ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE;
     return texture_sampler_supported(backend, tex) &&
            texture_border_exact(tex, backend->state.tex_env_mode[0],
                                 backend->state.enabled_flags) ?
@@ -2188,6 +2223,9 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             return 1;
         }
         texture->levels |= bit;
+        texture->framebuffer_levels &= (uint16_t)~bit;
+        if (format & MINIGL_RIX_TEXTURE_FRAMEBUFFER)
+            texture->framebuffer_levels |= bit;
         texture->level_input_loss[level] =
             texture_input_loss(texture, rgba, (size_t)width * height,
                                texture_level_check(texture, (uint8_t)level), 0U);
@@ -2204,6 +2242,9 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     {
         uint16_t bit = (uint16_t)(1U << level);
 
+        texture->framebuffer_levels &= (uint16_t)~bit;
+        if (format & MINIGL_RIX_TEXTURE_FRAMEBUFFER)
+            texture->framebuffer_levels |= bit;
         texture->level_input_loss[level] = 0U;
         if (width != out_width || height != out_height) {
             texture->levels_resampled |= bit;
@@ -2246,6 +2287,9 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                 return 0;
             texture->levels |= (uint16_t)(1U << next);
             texture->levels_resampled |= (uint16_t)(1U << next);
+            texture->framebuffer_levels &= (uint16_t)~(1U << next);
+            if (format & MINIGL_RIX_TEXTURE_FRAMEBUFFER)
+                texture->framebuffer_levels |= (uint16_t)(1U << next);
             texture->level_input_loss[next] = texture->level_input_loss[level];
         }
     }
@@ -4651,6 +4695,8 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         texture0 = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
             backend_texture_face(backend, backend->bound_texture, backend->cube_face) :
             backend_texture(backend, backend->bound_texture);
+        if (texture0 != NULL && framebuffer_texture_loss(&backend->state, texture0, 0U))
+            return 0;
         if (texture0 != NULL && texture0->tiled) {
             /* The op samples no texture until its first rectangle picks a
              * tile (backend_tile_target). */
@@ -4682,6 +4728,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     if (lightmap) {
         texture1 = backend_texture(backend, backend->bound_texture1);
         if (texture1 == NULL || texture1->tiled || !texture_filter_supported(backend, texture1) ||
+            framebuffer_texture_loss(&backend->state, texture1, 1U) ||
             !texture_border_exact(texture1, GL_MODULATE, backend->state.enabled_flags) ||
             !texture_lod_plan(backend, texture1, backend->state.lod_bias[1], &lod[1],
                               &needed[1]))
@@ -7650,6 +7697,7 @@ const char *minigl_rix_backend_fallback_name(uint32_t reason)
     case ZZ9K_MGL_FALLBACK_TEXTURE_3D: return "3D texture";
     case ZZ9K_MGL_FALLBACK_DRAW_IMAGE: return "raster image";
     case ZZ9K_MGL_FALLBACK_BORDER_COLOR: return "texture border colour";
+    case ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE: return "framebuffer texture precision";
     default: return "unknown";
     }
 }
@@ -7692,6 +7740,8 @@ uint32_t minigl_rix_backend_eval_fallback(const MiniGLRixBackend *backend)
     if ((backend->state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) != 0U) {
         const MiniGLRixTexture *tex = backend_texture((MiniGLRixBackend *)backend, backend->bound_texture1);
 
+        if (tex != NULL && framebuffer_texture_loss(&backend->state, tex, 1U))
+            return ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE;
         if (tex != NULL && tex->tiled)
             return ZZ9K_MGL_FALLBACK_MULTITEXTURE;
         if (tex != NULL &&

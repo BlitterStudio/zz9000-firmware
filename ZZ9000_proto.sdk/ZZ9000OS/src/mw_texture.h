@@ -47,6 +47,7 @@ typedef struct mw_texture {
     float    max_lod;
     float    max_anisotropy;
     uint32_t border_color;
+    uint16_t framebuffer_levels; /* Levels with framebuffer colour data. */
     uint8_t  klass[MW_MAX_MIP_LEVELS]; /* ZZ9K_MGL_TEXCLASS_* of the internal format */
 
     uint32_t widths[MW_MAX_MIP_LEVELS];

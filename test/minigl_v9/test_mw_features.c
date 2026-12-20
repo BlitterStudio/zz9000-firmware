@@ -1328,7 +1328,7 @@ static void test_framebuffers(void)
     printf("PASS: test_framebuffers\n");
 }
 
-static void pk_blended_point(pk *p, int palette)
+static void pk_blended_point(pk *p, int palette, float w0, float w1)
 {
     uint8_t *v = pk_begin(p, MW_DRAW_BLENDED, 12U + 4U * (MW_OBJECT_WORDS + 5U));
     mw_put_be32(v + 4, 1);
@@ -1341,8 +1341,8 @@ static void pk_blended_point(pk *p, int palette)
     mw_put_bef(v + 44, 1.0f);
     mw_put_bef(v + 60, 1.0f);
     mw_put_bef(v + 72, 1.0f);
-    mw_put_bef(v + 76, 0.25f);
-    mw_put_bef(v + 80, 0.75f);
+    mw_put_bef(v + 76, w0);
+    mw_put_bef(v + 80, w1);
     if (palette)
         mw_put_be32(v + 92, 0x1f030000);
 }
@@ -1383,7 +1383,7 @@ static void test_blended_draw(void)
     pk_state(&p, MW_BLEND_MODELVIEW, 17, second);
     pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 0});
     pk_clear(&p, 1, 0, 0, 0);
-    pk_blended_point(&p, 0);
+    pk_blended_point(&p, 0, 0.25f, 0.75f);
     run(c, &p, out);
     int gray = (int)(0.8f * expected * 255.0f + 0.5f);
     expect_px(out, 6, 4, gray, gray, gray, 1, "two modelview matrices");
@@ -1396,9 +1396,31 @@ static void test_blended_draw(void)
     pk_state(&p, MW_PALETTE_MATRIX, 17, second);
     pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 1});
     pk_clear(&p, 1, 0, 0, 0);
-    pk_blended_point(&p, 1);
+    pk_blended_point(&p, 1, 0.25f, 0.75f);
     run(c, &p, out);
     expect_px(out, 6, 4, gray, gray, gray, 1, "two palette indices in wire byte order");
+
+    /* Two identity modelviews and two unit weights give (-1, -.5, 0, 2).
+     * The same Cartesian point is at the centre of a 15-degree spot.
+     * Using the undivided eye coordinates puts it outside the cone. */
+    memset(first, 0, sizeof(first));
+    first[0] = 1;
+    first[1] = first[6] = first[11] = first[16] = F(1);
+    light[14] = F(-0.5f);
+    light[15] = F(-0.25f);
+    light[17] = F(1.0f);
+    light[20] = F(-1.0f);
+    light[22] = F(15.0f);
+    pk_init(&p);
+    pk_state(&p, MW_LIGHT, 26, light);
+    pk_state(&p, MW_MODELVIEW, 16, first + 1);
+    pk_state(&p, MW_BLEND_MODELVIEW, 17, first);
+    pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 0});
+    pk_state1(&p, MW_NORMALIZE, 1);
+    pk_clear(&p, 1, 0, 0, 0);
+    pk_blended_point(&p, 0, 1.0f, 1.0f);
+    run(c, &p, out);
+    expect_px(out, 1, 3, 204, 204, 204, 1, "spotlight uses Cartesian blended position");
     mw_host_destroy(c);
     printf("PASS: test_blended_draw\n");
 }

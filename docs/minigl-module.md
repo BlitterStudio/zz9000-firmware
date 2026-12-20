@@ -1027,6 +1027,8 @@ card transforms up to four weighted positions and normals into eye space,
 using modelview matrices 0 through 3 or a palette of 32 matrices. It keeps
 the object position for object-linear texture generation. Lighting, fog,
 clipping and the other texture coordinate modes run after the blend.
+Positional lighting uses the Cartesian eye position, even when the weights
+produce a homogeneous coordinate other than one.
 
 A framebuffer has one colour attachment: level zero of a 2D texture or an
 RGBA8 renderbuffer. An optional depth renderbuffer has 16 or 24 bits. The
@@ -1041,10 +1043,13 @@ is bound, clears and draws, including raster images, write into its
 attachments; pixel reads and texture copies read from it. Window swaps,
 blits and captures still use the window buffers. A texture attachment keeps
 its format and its lower-left origin. Its rendered content is visible to
-sampling after the next framebuffer bind or unbind. Explicit mipmap
-generation uses the current level zero, including any framebuffer rendering,
-and builds the smaller levels with a 2x2 box filter. For cube maps it builds
-each face's chain from that face's level zero.
+sampling after the next framebuffer bind or unbind. A draw samples the
+framebuffer texture on the CPU if RasterIX would lose precision from the
+attachment's stored colours. The fallback reason is `framebuffer texture
+precision` (20). Explicit mipmap generation uses the current level zero,
+including any framebuffer rendering, and builds the smaller levels with a
+2x2 box filter. For cube maps it builds each face's chain from that face's
+level zero.
 
 ### CPU draws in a RasterIX frame
 

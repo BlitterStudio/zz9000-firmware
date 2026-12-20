@@ -242,7 +242,7 @@ typedef struct MiniGLRasterSampler {
 } MiniGLRasterSampler;
 int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                                uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                               uint8_t klass, uint16_t internal_format);
+                               uint8_t klass, uint16_t internal_format, uint8_t framebuffer);
 int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
                                  uint16_t yoffset, uint16_t width, uint16_t height,
                                  const uint32_t *rgba_pixels, int internal_rgb);

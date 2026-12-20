@@ -2295,7 +2295,8 @@ static int mw_raster_upload_level(const mw_texture *t, uint32_t level)
                                       (uint16_t)t->widths[level],
                                       (uint16_t)t->heights[level],
                                       t->pixels[level], t->internal_rgb[level],
-                                      t->klass[level], t->internal_format[level]);
+                                      t->klass[level], t->internal_format[level],
+                                      (t->framebuffer_levels >> level) & 1U);
 }
 
 /* Sampler state of a name; the rasterizer applies it to every face. */
@@ -2817,6 +2818,7 @@ static uint32_t mw_flush_framebuffer_texture(mw_ctx *c)
     t = mw_texmgr_find(&c->texmgr, fb->name);
     mw_copy_to_texture(t, 0U, 0U, 0U, 0, 0, fb->width, fb->height,
                        fb->color, fb->width, fb->height, NULL);
+    t->framebuffer_levels |= 1U;
     t->stale = 1U;
     if (!mw_raster_upload_level(t, 0U))
         return MW_GL_OUT_OF_MEMORY;
@@ -3750,6 +3752,8 @@ target_allocation_failed:
         mw_copy_to_texture(t, level, xoffset, yoffset, x, y, w, h, src_buf,
                            mw_target_width(c), mw_target_height(c),
                            c->framebuffer.kind == 1U ? mw_texmgr_find(&c->texmgr, c->framebuffer.name) : NULL);
+        if (c->framebuffer.color)
+            t->framebuffer_levels |= (uint16_t)(1U << level);
         if (!mw_raster_upload_level(t, level)) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;

@@ -485,6 +485,7 @@ static void mw_texmgr_free_level(mw_texture_manager *tm, mw_texture *t,
     t->widths[level] = 0U;
     t->heights[level] = 0U;
     t->depths[level] = 0U;
+    t->framebuffer_levels &= (uint16_t)~(1U << level);
 }
 
 /* Every level and the own palette of one entry. */
@@ -837,7 +838,10 @@ static int mw_texmgr_allocate_volume(mw_texture_manager *tm, mw_texture *t, uint
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
                              uint32_t level, uint32_t width, uint32_t height)
 {
-    return mw_texmgr_allocate_volume(tm, t, level, width, height, 1U);
+    if (!mw_texmgr_allocate_volume(tm, t, level, width, height, 1U))
+        return 0;
+    t->framebuffer_levels &= (uint16_t)~(1U << level);
+    return 1;
 }
 
 static int mw_texmgr_allocate_indices(mw_texture_manager *tm, mw_texture *t,
@@ -983,6 +987,8 @@ static int mw_texmgr_build_mips(mw_texture_manager *tm, mw_texture *t,
         t->internal_rgb[lvl] = t->internal_rgb[base];
         t->klass[lvl] = t->klass[base];
         t->internal_format[lvl] = t->internal_format[base];
+        t->framebuffer_levels &= (uint16_t)~(1U << lvl);
+        t->framebuffer_levels |= (uint16_t)(((t->framebuffer_levels >> base) & 1U) << lvl);
         if (t->target == MW_TEXTURE_TARGET_3D)
             mw_mip_fill_volume(t->pixels[lvl], w, h, d, t->pixels[lvl - 1U], pw, ph, pd);
         else

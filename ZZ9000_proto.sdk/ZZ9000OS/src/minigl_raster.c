@@ -113,6 +113,7 @@ typedef struct TextureLevel {
     uint16_t internal_format;
     uint8_t internal_rgb;
     uint8_t klass; /* ZZ9K_MGL_TEXCLASS_* */
+    uint8_t framebuffer;
     struct TextureLevel *next;
 } TextureLevel;
 
@@ -6511,7 +6512,8 @@ int minigl_raster_pop_matrix(uint16_t mode)
 
 static uint16_t texture_gpu_format(const TextureLevel *image)
 {
-    return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT) |
+           (image->framebuffer ? MINIGL_RIX_TEXTURE_FRAMEBUFFER : 0U);
 }
 
 /* The LOD controls of a texture as the backend takes them.  Zero when the
@@ -6704,6 +6706,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
     image->format = format & ZZ9K_MGL_TEX_INTERNAL_RGB;
     image->internal_rgb = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U;
     image->klass = image->internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA;
+    image->framebuffer = 0U;
     texture_complete(texture_info);
     if (image->internal_rgb)
         for (index = 0U; index < (uint32_t)texels; ++index)
@@ -7289,7 +7292,7 @@ void minigl_raster_reset_frame_counters(void)
 static inline __attribute__((always_inline)) int
 raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                     uint16_t height, uint16_t depth, const uint32_t *rgba_pixels,
-                    int internal_rgb, uint8_t klass, uint16_t internal_format)
+                    int internal_rgb, uint8_t klass, uint16_t internal_format, uint8_t framebuffer)
 {
     Texture *texture_info;
     TextureLevel *image;
@@ -7347,6 +7350,7 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     image->internal_rgb = (uint8_t)(internal_rgb ? 1U : 0U);
     image->klass = klass;
     image->internal_format = internal_format;
+    image->framebuffer = framebuffer;
     texture_complete(texture_info);
     if (!cube || face == 0U) {
         unsigned unit;
@@ -7374,10 +7378,10 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
 
 int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                                uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                               uint8_t klass, uint16_t internal_format)
+                               uint8_t klass, uint16_t internal_format, uint8_t framebuffer)
 {
     return raster_upload_level(id, face, level, width, height, 1U, rgba_pixels, internal_rgb,
-                               klass, internal_format);
+                               klass, internal_format, framebuffer);
 }
 
 int minigl_raster_upload_volume(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
@@ -7385,7 +7389,7 @@ int minigl_raster_upload_volume(uint32_t id, uint16_t level, uint16_t width, uin
                                 uint8_t klass, uint16_t internal_format)
 {
     return raster_upload_level(id, MINIGL_RASTER_FACE_3D, level, width, height, depth,
-                               rgba_pixels, internal_rgb, klass, internal_format);
+                               rgba_pixels, internal_rgb, klass, internal_format, 0U);
 }
 
 int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
@@ -7394,7 +7398,7 @@ int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint
     return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height, 1U,
                                rgba_pixels, internal_rgb,
                                internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
-                               internal_rgb ? 0x1907U : 0x1908U);
+                               internal_rgb ? 0x1907U : 0x1908U, 0U);
 }
 
 int minigl_raster_subimage_volume(uint32_t id, uint16_t level, const uint32_t origin[3],
