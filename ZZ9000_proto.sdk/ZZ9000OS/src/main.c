@@ -3158,10 +3158,11 @@ int main() {
 				usb_proxy_poll_deferred_command();
 			/* Sideband ISO/QUERY_CAPS commands also run while a control or
 			 * bulk transfer is in flight, as realtime audio needs them. */
-			if ((!usb_proxy_pending &&
-			     usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
-			    usb_proxy_deferred_command ==
-				USB_PROXY_DEFERRED_ASYNC_XFER)
+			if (hk_due &&
+			    ((!usb_proxy_pending &&
+			      usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
+			     usb_proxy_deferred_command ==
+				USB_PROXY_DEFERRED_ASYNC_XFER))
 				usb_proxy_poll_maintenance();
 			if (usb_proxy_pending &&
 			    usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) {
@@ -3284,6 +3285,10 @@ int main() {
 						(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 0U);
 			}
 
+			/* Background work of an idle pass, on the housekeeping timer
+			 * too: an idle pass that only looks for events is over before
+			 * the next Zorro request has to wait for it. */
+			if (hk_due) {
 			{
 				// service the ethernet state machine every 10 ms; the old
 				// idle-iteration counter left it starved for seconds
@@ -3307,6 +3312,7 @@ int main() {
 			// render the wavetable voice engine into its fabric slot
 			// and drain its command ring; no-op without a session
 			audio_voice_session_poll();
+			} /* hk_due */
 
 			if (sdk_mailbox_register_events) {
 				uint32_t events = sdk_mailbox_register_events;
