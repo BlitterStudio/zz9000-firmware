@@ -923,8 +923,10 @@ The firmware checks whether the destination in Picasso96 VRAM overlaps
 the region the display DMA reads. During screen dragging it checks both
 screens. For visible copies it writes rows through a non-cacheable
 mapping so the display can read them from DDR without
-waiting for a cache eviction or the next vertical blank. Before each copy
-it writes back and invalidates cached data, including any pixels that share
+waiting for a cache eviction or the next vertical blank. For wide windows
+with gaps between rows, the firmware prefetches source pixels while it
+copies each row. It leaves the gaps untouched. Before each copy it writes
+back and invalidates cached data, including any pixels that share
 a cache line with the window edges. For large copies, each ARM core flushes
 its own L1 cache before the firmware flushes the shared L2. If the second
 core is busy or misses the deadline, the firmware flushes the destination
@@ -991,9 +993,11 @@ output next starts a vertical blank. For `AAR_DISPLAY_VSYNC`, the client
 uses this timing and the duration of recent copies to start the visible
 copy behind the beam. For direct copies, `aar-run` estimates how long the
 card spends preparing the destination from the bitmap pitch, row width
-and height. It allows for that delay before the first row and uses the
-total copy time for the last row. After sleeping, it checks the beam
-again before locking the window.
+and height. It can shorten that estimate when even the longest recent
+copy leaves less time for preparation after transferring the pixels.
+It still uses the full copy time to predict when the last row will finish.
+After a late wake or a missed timing sample followed by a successful
+blank wait, `aar-run` checks the beam again before locking the window.
 
 A change of size or a switch between direct and staged copies resets the
 timing samples. Until it has a sample, `aar-run` estimates the duration of

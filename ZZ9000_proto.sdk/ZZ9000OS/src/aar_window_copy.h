@@ -4,6 +4,9 @@
 
 #include <stdint.h>
 #include <string.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "aar_card_scale.h"
 #include "l2_maint.h"
@@ -40,6 +43,37 @@ static inline int aar_window_copy_heap_owns(uint64_t start, uint64_t end)
 	return surface_allocator_owns((uint32_t)start, (uint32_t)(end - start));
 }
 
+static inline void aar_window_copy_row(uint8_t *dst, const uint8_t *src, size_t bytes,
+				       int noncacheable)
+{
+#ifdef __ARM_NEON
+	/* The A9 needs both 32-byte source lines in flight for each burst.
+	 * Leave short rows and cached blitter sources to memcpy. */
+	if (noncacheable && bytes >= 1024U) {
+		while (bytes >= 64U) {
+			if (bytes > 544U) {
+				__builtin_prefetch(src + 512);
+				__builtin_prefetch(src + 544);
+			}
+			uint8x16_t v0 = vld1q_u8(src);
+			uint8x16_t v1 = vld1q_u8(src + 16);
+			uint8x16_t v2 = vld1q_u8(src + 32);
+			uint8x16_t v3 = vld1q_u8(src + 48);
+			vst1q_u8(dst, v0);
+			vst1q_u8(dst + 16, v1);
+			vst1q_u8(dst + 32, v2);
+			vst1q_u8(dst + 48, v3);
+			dst += 64;
+			src += 64;
+			bytes -= 64;
+		}
+	}
+#else
+	(void)noncacheable;
+#endif
+	memcpy(dst, src, bytes);
+}
+
 /* The caller keeps both buffers live and the destination bitmap locked
  * through the synchronous copy. Validate physical spans before translating
  * either one to a CPU address. */
@@ -71,7 +105,8 @@ static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
 		  dst < (uint64_t)scanout->split_address + scanout->bytes));
 	uint32_t address = (uint32_t)dst;
 	uint32_t bytes = (uint32_t)(dst_end - dst);
-	if (visible && scanout->nc_alias) {
+	int noncacheable = visible && scanout->nc_alias;
+	if (noncacheable) {
 		/* P96 can redraw between any two copies. */
 		l2_maint_dcache_prepare_nc_range(address, bytes);
 		address = P96_VRAM_NC_ALIAS(address);
@@ -83,8 +118,9 @@ static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
 		memcpy(dst_ptr, src_ptr, (size_t)(src_end - src));
 	} else {
 		for (uint32_t row = 0; row < rows; ++row)
-			memcpy(dst_ptr + row * args->dst_pitch,
-			       src_ptr + row * args->src_pitch, args->row_bytes);
+			aar_window_copy_row(dst_ptr + row * args->dst_pitch,
+					    src_ptr + row * args->src_pitch,
+					    args->row_bytes, noncacheable);
 	}
 	if (visible) {
 		if (scanout->nc_alias)

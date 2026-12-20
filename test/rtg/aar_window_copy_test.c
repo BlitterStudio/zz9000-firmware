@@ -28,9 +28,10 @@ void smp_raw_spin_unlock(volatile uint32_t *word) { *word = 0; }
 
 enum { BLOCK_BYTES = 256, LARGE_BYTES = 27 * 5120, LINE = 32, GUARD = 0xa5 };
 static uint8_t vram[LARGE_BYTES], valid[LARGE_BYTES / LINE];
-static uint8_t ddr[LARGE_BYTES], posted[LARGE_BYTES];
+static uint8_t ddr[LARGE_BYTES];
+static _Alignas(LINE) uint8_t posted[LARGE_BYTES];
 static const uint8_t blank[LARGE_BYTES];
-static uint8_t heap[BLOCK_BYTES * 3 + LARGE_BYTES];
+static _Alignas(LINE) uint8_t heap[BLOCK_BYTES * 3 + LARGE_BYTES];
 static uint8_t control[BLOCK_BYTES];
 static uint32_t heap_base;
 
@@ -145,6 +146,47 @@ static void test_vram(uint32_t src)
 			CHECK(memcmp(ddr + first, expected + first, 2 * LINE) == 0);
 		}
 		CHECK(memcmp(vram, expected, sizeof(vram)) == 0);
+	}
+}
+
+static void test_nc_row_edges(uint32_t src)
+{
+	enum { ROWS = 16 };
+	const struct aar_window_scanout scanout = { VRAM_BASE, sizeof(vram), 0, 1 };
+	const struct {
+		uint16_t width, src_pitch, dst_pitch, offset;
+	} cases[] = {
+		/* Odd pitches visit every byte alignment within a vector. */
+		{ 1023, 1025, 1029, 7 }, { 1024, 1027, 1031, 0 },
+		{ 1025, 1029, 1035, 15 }, { 1056, 1059, 1061, 3 },
+		{ 1057, 1061, 1063, 1 }, { 1087, 1089, 1093, 7 },
+		{ 5032, 5040, 5120, 16 },
+		{ 8192, 8192, 8192, 3 },
+	};
+	uint8_t *pixels = card_ptr(src);
+	uint8_t expected[sizeof(vram)];
+
+	reset_vram();
+	for (size_t i = 0; i < LARGE_BYTES; ++i)
+		pixels[i] = (uint8_t)(i * 2654435761u >> 13) & 0x7f; /* never GUARD */
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		const size_t offset = LINE + cases[i].offset;
+		const struct aar_window_copy_args args = {
+			BOARD(src), BOARD(VRAM_BASE + offset), cases[i].src_pitch,
+			cases[i].dst_pitch, cases[i].width,
+		};
+		memset(ddr, GUARD, sizeof(ddr));
+		memset(posted, GUARD, sizeof(posted));
+		memset(expected, GUARD, sizeof(expected));
+		for (size_t row = 0; row < ROWS; ++row)
+			memcpy(expected + offset + row * args.dst_pitch,
+			       pixels + row * args.src_pitch, args.row_bytes);
+
+		CHECK(aar_window_copy_rows(&args, ROWS, &scanout, card_ptr));
+		CHECK(memcmp(ddr, expected, sizeof(ddr)) == 0);
+		/* Publication copies only the span, hiding stray stores beyond it. */
+		CHECK(memcmp(posted, expected, sizeof(posted)) == 0);
 	}
 }
 
@@ -340,6 +382,7 @@ int main(void)
 	memset(control, GUARD, sizeof(control));
 
 	test_vram(src);
+	test_nc_row_edges(large);
 	test_large_window(large);
 	test_contiguous_to_heap(src, dst);
 	test_refusals(src, dst, freed, large);
