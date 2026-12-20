@@ -90,7 +90,8 @@ typedef struct mw_renderbuffer {
     struct mw_renderbuffer *next;
     void *data;
     uint32_t name, width, height, address;
-    uint8_t depth_bits; /* zero for RGBA8 */
+    uint8_t depth_bits; /* zero for colour renderbuffers */
+    uint8_t rgb_only;
 } mw_renderbuffer;
 
 typedef struct mw_framebuffer {

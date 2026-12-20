@@ -2735,7 +2735,7 @@ static uint32_t mw_define_renderbuffer(mw_ctx *c, const uint8_t *p)
     mw_renderbuffer *rb = *slot;
     uint32_t address = 0U;
     void *data;
-    uint8_t depth_bits;
+    uint8_t depth_bits, rgb_only;
     uint32_t width, height;
 
     if (rb && (rb == c->framebuffer.depth ||
@@ -2752,7 +2752,8 @@ static uint32_t mw_define_renderbuffer(mw_ctx *c, const uint8_t *p)
 
     width = mw_be32(p + 8);
     height = mw_be32(p + 12);
-    depth_bits = internal == 0x8058U ? 0U : internal == 0x81a5U ? 16U : 24U;
+    rgb_only = internal == 0x8051U;
+    depth_bits = internal == 0x81a5U ? 16U : internal == 0x81a6U ? 24U : 0U;
     data = mw_context_alloc_uninitialized(c, width * height * (depth_bits ? depth_bits / 8U : 4U),
                                            &address);
     if (!data)
@@ -2770,7 +2771,16 @@ static uint32_t mw_define_renderbuffer(mw_ctx *c, const uint8_t *p)
     rb->name = name;
     rb->width = width;
     rb->height = height;
+    if (rgb_only) {
+        uint32_t *pixels = data;
+        const uint32_t opaque_black = mw_texmgr_apply_class(0U, ZZ9K_MGL_TEXCLASS_RGB);
+
+        /* The first destination read must see alpha one, even before a clear. */
+        for (uint32_t i = 0, count = width * height; i < count; ++i)
+            pixels[i] = opaque_black;
+    }
     rb->depth_bits = depth_bits;
+    rb->rgb_only = rgb_only;
     rb->data = data;
     rb->address = address;
     return 0U;
@@ -2929,6 +2939,8 @@ static uint32_t mw_bind_framebuffer(mw_ctx *c, const uint8_t *p)
         if (!rb || rb->depth_bits || rb->width != fb.width || rb->height != fb.height)
             return MW_GL_INVALID_OPERATION;
         fb.color = rb->data;
+        if (rb->rgb_only)
+            fb.color_format = (uint32_t)ZZ9K_MGL_TEXCLASS_RGB << 16U;
     }
 
     if (c->framebuffer.color && !minigl_raster_drain())
@@ -5816,7 +5828,8 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
                                       MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
                                       MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
                                       MW_FEATURE_PALETTED | MW_FEATURE_BORDER_COLOR |
-                                      MW_FEATURE_VERTEX_BLEND | MW_FEATURE_FRAMEBUFFER));
+                                      MW_FEATURE_VERTEX_BLEND | MW_FEATURE_FRAMEBUFFER |
+                                      MW_FEATURE_RGB_RENDERBUFFER));
         mw_put_be32(reply + 4, (uint32_t)MW_GL13_MAX_UNITS);
         mw_put_be32(reply + 8, (uint32_t)MW_GL13_MAX_CUBE_SIZE);
         mw_put_bef(reply + 12, MW_GL13_MAX_ANISOTROPY);
