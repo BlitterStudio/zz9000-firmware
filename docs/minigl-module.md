@@ -1016,11 +1016,12 @@ features use the same wire version as earlier libraries. A library that does
 not use them can still draw to the window.
 
 Each texture has a border colour, initially transparent black. The CPU
-samplers use it for `GL_CLAMP_TO_BORDER` taps, including the border taps of
-linear filters. RasterIX has a fixed border colour. When a draw uses a 2D
-texture with a nonzero border colour and a border wrap, it goes to the CPU
-with reason `texture border colour` (19). `GL_CLAMP` continues to sample
-the edge texel on the card.
+samplers use it for `GL_CLAMP_TO_BORDER` taps in 2D and 3D. They apply the
+sampled texture's channel layout before filtering. For example, a luminance
+border takes its luminance from red. RasterIX has a fixed border colour.
+A draw that uses a 2D texture with a nonzero border colour and a border wrap
+goes to the CPU with reason `texture border colour` (19). `GL_CLAMP` continues
+to sample the edge texel.
 
 Blended draws carry four weights and four palette indices per vertex. The
 card transforms up to four weighted positions and normals into eye space,
@@ -1043,10 +1044,12 @@ is bound, clears and draws, including raster images, write into its
 attachments; pixel reads and texture copies read from it. Window swaps,
 blits and captures still use the window buffers. A texture attachment keeps
 its lower-left origin and applies its channel layout and any reduced
-precision to each write. Later blending and logic operations read those
-stored values. An RGB5 attachment, for example, has 5 bits per colour
-channel and reads alpha as one. Rendered content is visible to sampling
-after the next framebuffer bind or unbind. A draw samples the framebuffer
+precision to each write. Blending reads those stored values. Logic operations
+convert the source to the attachment's channel widths and work on the stored
+integers, including for `glDrawPixels` and `glBitmap`. An RGB5 attachment, for
+example, has 5 bits per colour channel and reads alpha as one. Rendered
+content is visible to sampling after the next framebuffer bind or unbind.
+A draw samples the framebuffer
 texture on the CPU if RasterIX would lose precision from the attachment's
 stored colours. The fallback reason is `framebuffer texture
 precision` (20). Explicit mipmap generation uses the current level zero,

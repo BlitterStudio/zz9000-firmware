@@ -6,6 +6,7 @@
 #include "mw_types.h"
 #include "mw_state.h"
 #include "mw_draw.h"
+#include "mw_texture.h"
 #include "minigl_profile.h"
 #include "rix_cmd.h"
 
@@ -2123,6 +2124,55 @@ static inline void store_color(uint32_t *dst, uint32_t color, uint32_t mask)
     *dst = mask == 0xfU ? color : mask_color(*dst, color);
 }
 
+/* Put each attachment integer in its byte lane for the bitwise operation,
+ * then expand the result for storage. Expanded destination bytes already
+ * hold the attachment integer in their high bits. */
+static uint32_t target_logic_color(uint32_t op, uint32_t source, uint32_t dest)
+{
+    uint32_t format = g_buffers.color_format;
+    uint32_t widths = format & 0xffffU;
+    uint32_t result, bits;
+    unsigned shift;
+
+    for (bits = widths, shift = 0U; bits; bits >>= 4U, shift += 8U) {
+        uint32_t n = bits & 15U;
+
+        if (n < 8U) {
+            uint32_t lane = 0xffU << shift;
+            uint32_t max = (1U << n) - 1U;
+
+            source = (source & ~lane) | (mw_color_quantize(channel(source, shift), max) << shift);
+            dest = (dest & ~lane) | ((uint32_t)(channel(dest, shift) >> (8U - n)) << shift);
+        }
+    }
+    result = logic_op(op, source, dest);
+    for (bits = widths, shift = 0U; bits; bits >>= 4U, shift += 8U) {
+        uint32_t n = bits & 15U;
+
+        if (n < 8U) {
+            uint32_t max = (1U << n) - 1U;
+            uint32_t expanded = mw_color_expand((result >> shift) & max, max);
+
+            result = (result & ~(0xffU << shift)) | (expanded << shift);
+        }
+    }
+    return mw_texmgr_apply_class(result, (uint8_t)(format >> 16U));
+}
+
+static inline void store_shaded_color(uint32_t *dst, uint32_t color, uint32_t mask, int logic)
+{
+    if (logic) {
+        uint32_t op = g_mw_state->logic_op;
+
+        color = g_buffers.convert_color ? target_logic_color(op, color, *dst) : logic_op(op, color, *dst);
+        *dst = mask == 0xfU ? color : mask_color(*dst, color);
+    } else {
+        if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
+            color = blend(color, *dst);
+        store_color(dst, color, mask);
+    }
+}
+
 /* Depth write, then blend or logic op and colour write. */
 static void fragment_store(uint32_t index, uint32_t depth_value, uint32_t color)
 {
@@ -2135,11 +2185,7 @@ static void fragment_store(uint32_t index, uint32_t depth_value, uint32_t color)
     /* Masking color output must not bypass alpha rejection or depth writes. */
     if (mask == 0U)
         return;
-    if (g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP)
-        color = logic_op(g_mw_state->logic_op, color, *dst);
-    else if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
-        color = blend(color, *dst);
-    store_color(dst, color, mask);
+    store_shaded_color(dst, color, mask, g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP);
 }
 
 /* Alpha test, stencil, fog, depth write, blend and colour write of a textured
@@ -2224,6 +2270,8 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
     const int test_depth = (flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U;
     const int write_depth = test_depth && (flags & ZZ9K_MGL_STATE_DEPTH_WRITE);
     const int color565 = rix_target_is_rgb565() || target_is_rgb565_only(&g_buffers);
+    /* The window's native image path retains its existing blend-only behaviour. */
+    const int logic = g_buffers.cpu_only && (g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP);
     const int write_color = !upload_depth && (color565 ? (mask & 7U) : mask);
     const int write_color_dma = write_color && color565;
     const int write_depth_dma = write_depth && g_rix_depth_z16;
@@ -2280,7 +2328,7 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
         uint32_t index = screen_y * g_buffers.width + (uint32_t)x0;
         const uint8_t *src = p->source + (size_t)source_y * p->stride;
         uint16_t *target565 = (uint16_t *)(void *)g_buffers.color + index;
-        uint8_t *target_depth = g_buffers.depth + index * 2U;
+        uint8_t *target_depth = g_rix_depth_z16 ? g_buffers.depth + index * 2U : NULL;
 
         uintptr_t color_cache = (uintptr_t)target565, depth_cache = (uintptr_t)target_depth;
         size_t color_cache_bytes = row_bytes, depth_cache_bytes = row_bytes;
@@ -2352,11 +2400,7 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
                             color = blend(color, pixel_color565_get(out));
                         pixel_color565_put(out, color);
                     } else {
-                        uint32_t *out = g_buffers.color + index;
-
-                        if (flags & ZZ9K_MGL_STATE_BLEND)
-                            color = blend(color, *out);
-                        store_color(out, color, mask);
+                        store_shaded_color(g_buffers.color + index, color, mask, logic);
                     }
                 }
             }
@@ -3530,14 +3574,15 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     int bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
     int ix, iy, x0, x1, y0, y1;
     float sx, sy;
-    uint32_t t00, t10, t01, t11;
+    uint32_t border, t00, t10, t01, t11;
 
     if (filter != GL_LINEAR) {
         ix = ext_floor_to_int(us * (float)w);
         iy = ext_floor_to_int(vt * (float)h);
         x0 = ext_texel_index(ix, w, wrap_s, &bx0);
         y0 = ext_texel_index(iy, h, wrap_t, &by0);
-        return (bx0 || by0) ? tex->border_color : texels[x0 + y0 * w];
+        return (bx0 || by0) ? mw_texmgr_apply_class(tex->border_color, image->klass) :
+                             texels[x0 + y0 * w];
     }
     sx = us * (float)w - 0.5f;
     sy = vt * (float)h - 0.5f;
@@ -3547,10 +3592,11 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     x1 = ext_texel_index(ix + 1, w, wrap_s, &bx1);
     y0 = ext_texel_index(iy, h, wrap_t, &by0);
     y1 = ext_texel_index(iy + 1, h, wrap_t, &by1);
-    t00 = (bx0 || by0) ? tex->border_color : texels[x0 + y0 * w];
-    t10 = (bx1 || by0) ? tex->border_color : texels[x1 + y0 * w];
-    t01 = (bx0 || by1) ? tex->border_color : texels[x0 + y1 * w];
-    t11 = (bx1 || by1) ? tex->border_color : texels[x1 + y1 * w];
+    border = (bx0 || bx1 || by0 || by1) ? mw_texmgr_apply_class(tex->border_color, image->klass) : 0U;
+    t00 = (bx0 || by0) ? border : texels[x0 + y0 * w];
+    t10 = (bx1 || by0) ? border : texels[x1 + y0 * w];
+    t01 = (bx0 || by1) ? border : texels[x0 + y1 * w];
+    t11 = (bx1 || by1) ? border : texels[x1 + y1 * w];
     return mix_texel(t00, t10, t01, t11, sx - (float)ix, sy - (float)iy);
 }
 
@@ -3564,29 +3610,35 @@ static uint32_t ext_level_sample_volume(const ExtUnit *eu, const Texture *tex, u
     const int size[3] = { image->width, image->height, image->depth };
     const uint16_t wrap[3] = { eu->wrap_s, eu->wrap_t, eu->wrap_r };
     int index[3][2], border[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    const int linear = filter == GL_LINEAR;
+    int has_border = 0;
     float frac[3];
-    uint32_t corner[8];
+    uint32_t border_color, corner[8];
     unsigned axis, k;
 
     for (axis = 0U; axis < 3U; ++axis) {
         float u = ext_wrap_coord(str[axis], wrap[axis]) * (float)size[axis];
         int i;
 
-        if (filter == GL_LINEAR)
+        if (linear)
             u -= 0.5f;
         i = ext_floor_to_int(u);
-        frac[axis] = u - (float)i;
         index[axis][0] = ext_texel_index(i, size[axis], wrap[axis], &border[axis][0]);
-        index[axis][1] = ext_texel_index(i + 1, size[axis], wrap[axis], &border[axis][1]);
+        if (linear) {
+            frac[axis] = u - (float)i;
+            index[axis][1] = ext_texel_index(i + 1, size[axis], wrap[axis], &border[axis][1]);
+        }
+        has_border |= border[axis][0] | border[axis][1];
     }
-    for (k = 0U; k < (filter == GL_LINEAR ? 8U : 1U); ++k) {
+    border_color = has_border ? mw_texmgr_apply_class(tex->border_color, image->klass) : 0U;
+    for (k = 0U; k < (linear ? 8U : 1U); ++k) {
         unsigned x = k & 1U, y = (k >> 1) & 1U, z = k >> 2;
 
-        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? tex->border_color :
+        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? border_color :
                     texels[((size_t)index[2][z] * size[1] + (size_t)index[1][y]) * size[0] +
                            (size_t)index[0][x]];
     }
-    if (filter != GL_LINEAR)
+    if (!linear)
         return corner[0];
     {
         uint32_t near_slice = mix_texel(corner[0], corner[1], corner[2], corner[3],
@@ -4771,7 +4823,10 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     int t0_keep_alpha = 0;
     int is_fast_hud = 0;
     uint8_t alpha_ref_byte = (uint8_t)(g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref);
-    int base_depth_ok = (g_depth_bits == 24U) &&
+    /* Every branch of the specialized loop reads a three-byte depth value,
+     * even if its own pixel write does not use depth. */
+    int fast_target = !g_buffers.convert_color && g_buffers.depth && g_depth_bits == 24U;
+    int base_depth_ok = fast_target &&
         (g_state.depth_func == GL_LEQUAL || g_state.depth_func == GL_LESS) &&
         (g_state.depth_near == 0U && g_state.depth_far == 0x00ffffffU) &&
         (g_state.depth_offset == 0.0f && polygon_offset == 0.0f) &&
@@ -4882,7 +4937,8 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         mask_y0 = t0->levels[0].height - 1U;
         shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
     }
-    else if (!(g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST)) &&
+    else if (fast_target &&
+        !(g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST)) &&
         !(g_state.feature_flags & FRAGMENT_FEATURES) &&
         (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
         (g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
@@ -4905,8 +4961,7 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
     }
 
-    if (!g_buffers.convert_color &&
-        (is_fast_world || is_fast_lm_mt || is_fast_lm_blend || is_fast_alias || is_fast_hud)) {
+    if (is_fast_world || is_fast_lm_mt || is_fast_lm_blend || is_fast_alias || is_fast_hud) {
         RastPoint pa = rast_to_fixed(a.sx, a.sy);
         RastPoint pb = rast_to_fixed(b.sx, b.sy);
         RastPoint pc = rast_to_fixed(c.sx, c.sy);

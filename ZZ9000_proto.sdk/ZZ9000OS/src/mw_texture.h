@@ -126,7 +126,40 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
 /* Internal format properties: GL_RGB-like formats have no alpha channel. */
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
 uint8_t mw_texmgr_internal_class(uint32_t internal_format);
-uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
+
+/* Expand a border or stored texel to the class's RGBA layout. ALPHA keeps
+ * white RGB here for the classic texture environments; GL_COMBINE reads
+ * that class with black RGB. */
+static inline uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
+{
+    uint32_t luminance = texel >> 24;
+
+    switch (klass) {
+    case ZZ9K_MGL_TEXCLASS_RGB:
+        return texel | 0xffU;
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+        return luminance * 0x01010100U | 0xffU;
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        return luminance * 0x01010100U | (texel & 0xffU);
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        return luminance * 0x01010101U;
+    case ZZ9K_MGL_TEXCLASS_ALPHA:
+        return 0xffffff00U | (texel & 0xffU);
+    default:
+        return texel;
+    }
+}
+
+static inline uint32_t mw_color_quantize(uint32_t channel, uint32_t max)
+{
+    return (channel * max + 127U) / 255U;
+}
+
+static inline uint32_t mw_color_expand(uint32_t channel, uint32_t max)
+{
+    return (channel * 255U + max / 2U) / max;
+}
+
 /* A render format key of zero stores RGBA8 unchanged. */
 uint32_t mw_texmgr_render_format(const mw_texture *t, uint32_t level);
 uint32_t mw_texmgr_render_texel(uint32_t format, uint32_t texel);
