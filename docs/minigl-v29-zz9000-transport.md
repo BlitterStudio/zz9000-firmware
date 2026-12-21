@@ -152,6 +152,9 @@ Probe the SDK registers before acquiring the module:
    - Bit 26 (`MW_CAP_DRAW_RESIDENT_NORMALS`) enables the two normal-bearing
      layouts below. The library must observe bits 21 and 24 as well,
      and bit 25 when using opcode 55. The wire version stays at 9.
+   - Bit 27 (`MW_CAP_SLOT_HANDLES`) allows each queued packet to name its
+     own context and physical slot. This bit belongs to MiniGL status,
+     not the global SDK capabilities. See sections 4.2 and 6.3.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -242,11 +245,12 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_done_seq;        /* Echoed op_seq indicating completion */
     uint32_t op_reply_handle;    /* Context handle returned by CREATE */
     uint32_t work_progress;      /* Counts up while the card works (section 8.3) */
-    uint8_t  firmware_reserved[16];
+    uint32_t slot_status[2];    /* Bit 27: result for each logical entry */
+    uint8_t  firmware_reserved[8];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     uint32_t producer_seq;       /* Submitted packet sequence */
-    uint32_t active_slot;        /* Index of slot being submitted */
+    uint32_t active_slot;        /* Last physical slot, bit 31 selects mapped entries */
     uint32_t host_generation;    /* Current host session generation */
     uint32_t op_code;            /* 0=none/submit, 1=create, 3=latest rows, 4=destroy, 5=request, 6=blit */
     uint32_t op_handle;          /* Context handle */
@@ -254,7 +258,9 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_arg2;            /* Height / card offset / Op 3 row count */
     uint32_t op_arg3;            /* Reply capacity / span total */
     uint32_t op_seq;             /* Sequence counter incremented on each synchronous op */
-    uint8_t  host_reserved[28];
+    uint32_t slot_handle[2];    /* Bit 27: context per logical entry */
+    uint32_t slot_index[2];     /* Bit 27: physical slot per logical entry */
+    uint8_t  host_reserved[12];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlock;
 ```
 
@@ -358,23 +364,31 @@ fill one while the ARM consumes the other:
 
 1. Producer (68k):
    - Starts at `producer_seq`.
-   - Selects slot `slot_idx = producer_seq % slot_count`.
+   - Selects logical entry `i = producer_seq % slot_count`. Without slot
+     mapping, the physical slot `slot_idx` is `i`. With mapping, the host
+     picks a free physical slot, excluding any unpublished direct claim.
    - Checks flow control:
      $$\text{producer\_seq} - \text{consumer\_seq} < \text{slot\_count}$$
    - If both slots are occupied, polls `consumer_seq` for a bounded time
      (see section 4.4).
    - Writes the packet into slot `slot_idx`.
    - Clears the 68k data cache for that slot.
-   - Sets `g_ctrl->producer_seq = ++producer_seq`.
+   - For mapped packets, writes `slot_handle[i]` and `slot_index[i]` and
+     sets `active_slot = 0x80000000 | slot_idx`. Keeps bit 31 set across
+     synchronous operations. The mapping mode may change only on an empty ring.
+   - Increments `producer_seq` and flushes the host block.
    - Pulses the doorbell register.
 2. Consumer (ARM core 1):
    - Reads `g_ctrl->producer_seq` in its worker loop (woken by the doorbell
      flag).
-   - While `consumer_seq < producer_seq`:
-     - Reads slot `consumer_seq % slot_count`.
+   - While `consumer_seq != producer_seq`:
+     - Computes `i = consumer_seq % slot_count`. With bit 31 set, reads
+       `slot_index[i]` and `slot_handle[i]`. Otherwise reads slot `i` and
+       uses the legacy `op_handle`.
      - Validates framing (see section 4.4).
      - Executes the commands (transform, RasterIX rendering, state updates).
-     - Sets `g_ctrl->consumer_seq = ++consumer_seq`.
+     - Writes `slot_status[i]` before incrementing `consumer_seq`. The
+       host collects the result for that handle before reusing the entry.
      - Updates `g_ctrl->completion_fence`.
 
    The window is a raw host-visible heap allocation, so its control memory
@@ -932,12 +946,31 @@ rendering without a full colour clear.
 
 ### 6.3 Multiple contexts
 
-The firmware keeps up to eight contexts at once, for example for several 3D
-applications or test tools. Each context owns its GL state, render targets
-and textures. A ring packet runs on the context named by `op_handle` in the
-host block; when `op_handle` is 0 it runs on the most recently created
-context. A packet whose handle names no live context is rejected with
-`CONTEXT_LOST`.
+The 68k library keeps one context per Exec task. When several clients are
+drawing, each builds packets in its own buffer, preferably in Fast RAM.
+A semaphore protects the shared ring and synchronous reply window. It does
+not cover GL calls that only build a packet. With one client and two mapped
+slots the library can build directly in a card slot. A second client can
+use the other slot even if the first task stopped midway through a packet.
+
+With bit 27, two successive packets can target different contexts. A zero
+or stale mapped handle returns `CONTEXT_LOST` without drawing. An older
+library leaves bit 31 of `active_slot` clear. Its packets use `op_handle`,
+or the most recently created context if the handle is zero and that context
+is still open. On older modules the new library builds in RAM and drains
+the ring before changing `op_handle`. Older modules do not bind the target
+on Op 3, so the library sends `MW_SYNC` before reading a target that might
+no longer be current, for example after another program closes.
+
+Up to eight wire contexts can be open, subject to card memory. Each keeps
+its GL state, targets, command buffers, CPU textures and RasterIX texture
+pages. If the previous context has work in flight, the worker leaves the
+next client's packet in the ring and checks the fences on subsequent passes.
+Before switching, the module submits any remaining recorded commands and
+waits for their device fences. It restores the incoming state
+from the context, without uploading textures again. Consecutive packets
+from the same context can still overlap RasterIX execution. Closing either
+context leaves the other's resources intact.
 
 ### 6.4 Reset and `CONTEXT_LOST`
 

@@ -87,12 +87,16 @@ int minigl_raster_take_dirty_region(MiniGLRasterDirtyRegion *region);
 int minigl_raster_configure(uint32_t width, uint32_t height);
 void minigl_raster_reset(void);
 
-void minigl_raster_init(void);
+ void minigl_raster_init(void);
+/* The caller retires the outgoing ring before selecting a different context.
+ * NULL selects the standalone rasterizer, with no wire or app owner. */
+typedef struct MiniGLRasterContext MiniGLRasterContext;
+MiniGLRasterContext *minigl_raster_create_context(void);
+int minigl_raster_select_context(MiniGLRasterContext *context);
 /* The context-owned pool can relocate only between commands; the callback
  * grows it before an upload while all residency is represented by offsets. */
-void minigl_raster_set_texture_pool(uint8_t *pool, uint32_t bytes,
-                                    MiniGLRasterTexturePoolGrowFn grow,
-                                    void *grow_context);
+void minigl_raster_set_texture_grow_handler(MiniGLRasterTexturePoolGrowFn grow,
+                                            void *grow_context);
 /* Called by the core-1 service before initialization; it is safe to omit on
  * old bitstreams and host tests, which leaves RasterIX unavailable. */
 void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform);
@@ -144,8 +148,6 @@ int minigl_raster_quiesce(void);
 /* Engines have been stopped from outside. The next quiesce must not wait
  * for a fence that will never arrive. */
 void minigl_raster_abandon(void);
-/* Discards the active context's CPU and RasterIX texture tables. */
-void minigl_raster_reset_textures(void);
 /* Replaces a target after a RasterIX fail-stop without reusing memory that
  * may still be subject to an unbounded DMA write. */
 void minigl_raster_set_fail_stop_target_handler(MiniGLRasterFailStopTargetFn handler,

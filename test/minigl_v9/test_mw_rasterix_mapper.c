@@ -1789,6 +1789,21 @@ static void test_second_context_keeps_first_frame(void)
     assert(submit_single_command(first, MW_SYNC, sync_payload, 4U) == MW_STATUS_OK);
     assert_blit_pixels(first, expected);
 
+    /* Unlike creation, an ordinary switch leaves the old target in 565.
+     * A sliced read must activate that target before expanding it. */
+    minigl_raster_clear(0x4000U, 0U, 0U);
+    assert(minigl_raster_present_is_rgb565());
+    surface[0] = 0xf800U;
+    surface[1] = 0x07e0U;
+    assert(submit_single_command(second, MW_SYNC, sync_payload, 4U) == MW_STATUS_OK);
+    assert(surface[0] == 0xf800U && surface[1] == 0x07e0U);
+    {
+        uint8_t row[8];
+
+        assert(mw_host_readback_latest_rows(first, row, sizeof(row), 0U, 1U) == MW_STATUS_OK);
+        assert(memcmp(row, expected, sizeof(row)) == 0);
+    }
+
     mw_host_destroy(second);
     mw_host_destroy(first);
     minigl_raster_set_rix_platform(NULL);
@@ -2222,48 +2237,6 @@ static void test_rasterix_z16_depth_readback(void)
 
 extern int minigl_raster_test_level_size(uint32_t id, uint16_t level,
                                          uint16_t *width, uint16_t *height);
-
-static void test_context_texture_restore(void)
-{
-    MiniGLRixPlatform platform;
-    mw_ctx *first;
-    mw_ctx *second;
-    mw_texture *texture;
-    uint8_t sync[4] = { 0 };
-    uint16_t width;
-    uint16_t height;
-
-    setup_mock_platform(&s_mock, &platform);
-    minigl_raster_set_rix_platform(&platform);
-    first = mw_host_create(2U, 2U);
-    assert(first != NULL);
-    texture = mw_texmgr_get_or_create(&first->texmgr, 7U);
-    assert(texture != NULL);
-    assert(mw_texmgr_allocate_level(&first->texmgr, texture, 0U, 1U, 1U));
-    texture->pixels[0][0] = 0xff0000ffU;
-    assert(submit_single_command(first, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    second = mw_host_create(2U, 2U);
-    assert(second != NULL);
-    texture = mw_texmgr_get_or_create(&second->texmgr, 7U);
-    assert(texture != NULL);
-    assert(mw_texmgr_allocate_level(&second->texmgr, texture, 0U, 1U, 1U));
-    texture->pixels[0][0] = 0x0000ffffU;
-    assert(submit_single_command(second, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    mw_texmgr_delete(&first->texmgr, 7U);
-    assert(submit_single_command(first, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
-    assert(submit_single_command(second, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    mw_host_destroy(second);
-    mw_host_destroy(first);
-    minigl_raster_set_rix_platform(NULL);
-    printf("PASS: test_context_texture_restore\n");
-}
 
 static void test_rasterix_large_texture_coords(void)
 {
@@ -2765,8 +2738,7 @@ static void run_mip_script(int force_full, uint64_t *trace, unsigned *cleans)
             wire_random(palette, sizeof(palette));
             wire_color_table(c, palette, 200U);
         } else if (step == 45U || step == 90U) {
-            /* the rasterizer's store now belongs to another context; the
-             * next command reloads this context's textures from the manager */
+            /* Switch away and back between updates of a generated chain. */
             wire_param(other, 9U, 0x2801U, 0x2601U);
         } else if (step == 60U) {
             wire_random(data, 16U * 16U * 4U);
@@ -3130,6 +3102,53 @@ static void wrap_expect_cpu(const struct wrap_result *r, const char *what)
                (unsigned)r->reason, r->words);
         assert(0);
     }
+}
+
+/* Mirror T without the hardware capability to sample on the CPU. At
+ * S = 1.25, repeat selects the first texel and mirror selects the second.
+ * Neither the image nor the sampler is sent again on a context switch. */
+static void test_context_texture_restore(void)
+{
+    static const float st[3][2] = { {1.25f, 0.5f}, {1.25f, 0.5f}, {1.25f, 0.5f} };
+    static const uint8_t images[2][8] = {
+        { 255, 0, 0, 255, 0, 255, 0, 255 },
+        { 255, 255, 0, 255, 0, 0, 255, 255 }
+    };
+    mw_ctx *client[2];
+    uint8_t name[4], sync[4] = { 0 };
+    uint16_t width, height;
+    unsigned i;
+
+    client[0] = wrap_open(0U);
+    client[1] = mw_host_create(WIDTH, HEIGHT);
+    assert(client[1] != NULL);
+    for (i = 0U; i < 2U; ++i) {
+        wire_image(client[i], 7U, 0U, 4U, 2U, 1U, 0x1908U, images[i], sizeof(images[i]));
+        wrap_params(client[i], 7U, 0x2600U, i ? MW_GL_MIRRORED_REPEAT : MW_GL_REPEAT,
+                    MW_GL_MIRRORED_REPEAT);
+        wrap_stage(client[i], 0U, 7U, 1U, MW_GL_REPLACE);
+    }
+    s_wrap_st = st;
+    for (i = 0U; i < 4U; ++i) {
+        mw_ctx *c = client[i % 2U];
+        struct wrap_result r = wrap_run(c);
+        const uint32_t *surface = c->color_buffers[c->state.target.latest];
+
+        wrap_expect_cpu(&r, "switched texture");
+        assert(surface[HEIGHT / 2U * WIDTH + WIDTH / 2U] ==
+               (i % 2U ? 0x0000ffffU : 0xff0000ffU));
+    }
+    s_wrap_st = NULL;
+    mw_put_be32(name, 7U);
+    assert(submit_single_command(client[0], MW_TEXTURE_DELETE, name, sizeof(name)) == MW_STATUS_OK);
+    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
+    assert(submit_single_command(client[1], MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
+    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
+    assert(submit_single_command(client[0], MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
+    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
+    mw_host_destroy(client[1]);
+    wrap_close(client[0]);
+    printf("PASS: test_context_texture_restore\n");
 }
 
 static uint32_t wrap_bits(uint32_t wrap, uint32_t clamp, uint32_t mirror, uint32_t border)
