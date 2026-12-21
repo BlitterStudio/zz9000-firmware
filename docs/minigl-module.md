@@ -96,6 +96,13 @@ On RasterIX firmware, command buffers request the
 [dedicated command window](memory-map.md#minigl-command-ring-window).
 Older firmware or an unavailable window uses the ordinary heap.
 
+Up to eight 68k contexts can share one RasterIX engine, subject to available
+card memory. Each keeps its own targets, texture pages, sampler settings
+and command buffers. Two programs can use the same texture number without
+sharing an image. The module waits for pending work when the engine changes
+hands, not after every packet. Closing one program leaves the others able
+to use RasterIX. See [multiple contexts](minigl-v29-zz9000-transport.md#63-multiple-contexts).
+
 The runtime admits one app GL binding at a time. The
 [app runtime contract](app-runtime.md#address-spaces-and-svc) describes its
 display-id checks. The runtime acquires the module, validates its registration and binds the

@@ -114,6 +114,7 @@ struct mw_ctx {
     /* First asynchronous command error; packet transport remains healthy. */
     uint32_t error;
     mw_texture_manager texmgr;
+    struct MiniGLRasterContext *raster;
     uint8_t  palette[256][4];
     uint32_t palette_width;
     uint32_t *color_buffers[3];

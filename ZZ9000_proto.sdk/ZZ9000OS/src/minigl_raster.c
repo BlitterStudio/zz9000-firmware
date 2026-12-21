@@ -12,6 +12,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -211,21 +212,56 @@ static int g_cube_rix;
 /* Set while a cube draw is only checked: nothing is recorded (cube_draw_dry). */
 static int g_cube_dry;
 
-static MiniGLRasterBuffers g_buffers;
+/* TextureLevel links and the bound sampler pointers point into this object.
+ * Switch the pointer, never copy or rebuild the tables. The backend owns the
+ * page map, ring, fences and the target's current hardware representation. */
+struct MiniGLRasterContext {
+    MiniGLRixBackend rix;
+    MiniGLRixPlatform platform;
+    int platform_set;
+    MiniGLRasterBuffers buffers;
+    Texture textures[MAX_TEXTURES];
+    Texture default_texture;
+    TextureLevel *allocations;
+    uint32_t used;
+    uint16_t lookup[MAX_TEXTURES * 2U];
+    uint32_t bound[MAX_TMU];
+    Texture *bound_info[MAX_TMU];
+    uint32_t *surface;
+    int rgb565, z16, abandoned;
+    uint32_t error;
+    MiniGLRasterDirtyRegion dirty;
+    int dirty_valid;
+    uint32_t cpu_round_trips, cpu_reason;
+    int cpu_frame;
+    uint32_t draws_hardware, draws_software, fallback_reason;
+    uint32_t last_hardware, last_software, last_fallback;
+    MiniGLRasterRixDiagnostics diagnostics;
+};
+
+static MiniGLRasterContext g_standalone;
+static MiniGLRasterContext *g_raster = &g_standalone;
+#define g_buffers            (g_raster->buffers)
+#define g_rix                (g_raster->rix)
+#define g_textures           (g_raster->textures)
+#define g_default_texture    (g_raster->default_texture)
+#define g_texture_allocations (g_raster->allocations)
+#define g_texture_used       (g_raster->used)
+#define g_texture_lookup     (g_raster->lookup)
+#define g_bound_texture      (g_raster->bound)
+#define g_bound_texture_info (g_raster->bound_info)
+#define g_error              (g_raster->error)
+#define g_dirty              (g_raster->dirty)
+#define g_dirty_valid        (g_raster->dirty_valid)
+
+/* Transforms and assembly scratch are shared, rebuilt by the wire state sync. */
 static ZZ9KMiniGLPacketSetState g_state;
 static uint8_t g_state_valid;
-static Texture g_textures[MAX_TEXTURES];
-static Texture g_default_texture;
-static TextureLevel *g_texture_allocations;
-static uint32_t g_texture_used;
-static uint16_t g_texture_lookup[MAX_TEXTURES * 2U];
 static Vertex g_vertex_cache[VERTEX_CACHE_SIZE];
 static uint32_t g_vertex_cache_index[VERTEX_CACHE_SIZE];
 static uint32_t g_vertex_cache_epoch[VERTEX_CACHE_SIZE];
 static uint32_t g_draw_epoch;
 static uint16_t g_draw_attr_code;
-static uint32_t g_bound_texture[MAX_TMU];
-static Texture *g_bound_texture_info[MAX_TMU];
 static float g_matrix[4][16];
 static uint8_t g_matrix_valid[4];
 static float g_mvp[16];
@@ -338,19 +374,13 @@ void minigl_raster_set_wire_v9_state(const struct mw_state *state)
     g_mw_state = state;
 }
 
-static uint32_t g_error;
-static MiniGLRasterDirtyRegion g_dirty;
-static int g_dirty_valid;
 static MiniGLRasterTraceHook g_trace_hook;
 static MiniGLRasterFailStopTargetFn g_rix_fail_stop_target_handler;
 static void *g_rix_fail_stop_target_context;
 static MiniGLRasterCpuFallbackTargetFn g_rix_cpu_fallback_target_handler;
 static void *g_rix_cpu_fallback_target_context;
-static MiniGLRixBackend g_rix;
-static MiniGLRixPlatform g_rix_platform;
-static int g_rix_platform_set;
-static uint8_t *g_private_texture_pool;
-static uint32_t g_private_texture_pool_bytes;
+#define g_rix_platform (g_raster->platform)
+#define g_rix_platform_set (g_raster->platform_set)
 static MiniGLRasterTexturePoolGrowFn g_texture_pool_grow;
 static void *g_texture_pool_grow_context;
 /* Positive while assemble emits setup triangles, negative on capacity failure. */
@@ -360,22 +390,22 @@ static int g_rix_collecting;
  * CPU path computes only for the extended draw (g_ext.active), and
  * flat shading takes both colours from the provoking vertex. */
 static int g_rix_secondary;
-static uint32_t g_frame_draws_hardware = 0U;
-static uint32_t g_frame_draws_software = 0U;
-static uint32_t g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
-static uint32_t g_last_frame_draws_hardware = 0U;
-static uint32_t g_last_frame_draws_software = 0U;
-static uint32_t g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
+#define g_frame_draws_hardware      (g_raster->draws_hardware)
+#define g_frame_draws_software      (g_raster->draws_software)
+#define g_frame_fallback_reason     (g_raster->fallback_reason)
+#define g_last_frame_draws_hardware (g_raster->last_hardware)
+#define g_last_frame_draws_software (g_raster->last_software)
+#define g_last_frame_fallback_reason (g_raster->last_fallback)
 static uint32_t g_logged_fallback_mask = 0U;
 static uint32_t g_rix_logged_rejects;
 static int g_context_backend_logged = 0;
 
 /* These track ownership independently of backend fail-stop, which clears its
  * own surface flag before the CPU can safely recover the target. */
-static uint32_t *g_rix_surface;
-static int g_rix_surface_rgb565;
-static int g_rix_depth_z16;
-static MiniGLRasterRixDiagnostics g_rix_diagnostics;
+#define g_rix_surface (g_raster->surface)
+#define g_rix_surface_rgb565 (g_raster->rgb565)
+#define g_rix_depth_z16 (g_raster->z16)
+#define g_rix_diagnostics (g_raster->diagnostics)
 
 /* A CPU draw while RasterIX owns the target drains it and converts the
  * whole target to the CPU's format, and the next RasterIX draw converts it
@@ -385,9 +415,9 @@ static MiniGLRasterRixDiagnostics g_rix_diagnostics;
  * CPU after this many round trips, which bounds what the conversions can
  * cost it. */
 #define MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME 8U
-static uint32_t g_rix_cpu_round_trips;
-static uint32_t g_rix_cpu_reason;
-static int g_rix_cpu_frame;
+#define g_rix_cpu_round_trips (g_raster->cpu_round_trips)
+#define g_rix_cpu_reason (g_raster->cpu_reason)
+#define g_rix_cpu_frame (g_raster->cpu_frame)
 
 /* Bitwise equality of two 4-byte-aligned blocks whose size is a multiple of
  * four: the per-draw state sync compares ~120 and ~64 bytes several times
@@ -541,19 +571,50 @@ static int target_is_rgb565_only(const MiniGLRasterBuffers *buffers)
 static uint32_t depth_bytes_per_pixel(void) { return g_depth_bits == 16U ? 2U : 3U; }
 static uint32_t depth_max(void) { return g_depth_bits == 16U ? 0xffffU : 0xffffffU; }
 static int ready(void);
-void minigl_raster_set_texture_pool(uint8_t *pool, uint32_t bytes,
-                                    MiniGLRasterTexturePoolGrowFn grow,
-                                    void *grow_context)
+void minigl_raster_set_texture_grow_handler(MiniGLRasterTexturePoolGrowFn grow,
+                                            void *grow_context)
 {
-    g_private_texture_pool = pool;
-    g_private_texture_pool_bytes = bytes;
     g_texture_pool_grow = grow;
     g_texture_pool_grow_context = grow_context;
 }
 
 /* Set when the engines were stopped from outside; applies to the backend
  * state of that moment only. */
-static int g_rix_abandoned;
+#define g_rix_abandoned (g_raster->abandoned)
+
+MiniGLRasterContext *minigl_raster_create_context(void)
+{
+    MiniGLRasterContext *context = calloc(1, sizeof(*context));
+
+    /* Standalone callers can supply a platform before creating a context.
+     * The card installs each owner's platform and storage during creation. */
+    if (context && g_standalone.platform_set) {
+        context->platform = g_standalone.platform;
+        context->platform_set = 1;
+    }
+    return context;
+}
+
+int minigl_raster_select_context(MiniGLRasterContext *context)
+{
+    if (context && context->rix.available && !context->rix.error) {
+        struct rix_drv *driver = &context->rix.driver;
+
+        /* Fences are retired, but the other owner changed the FIFO's free
+         * space and possibly the display byte order. The next command list
+         * starts with a fresh target and state header. */
+        driver->fifo_vacancy_estimate = 0U;
+        if (context->rix.platform.dma_ready)
+            (void)minigl_platform_dma_claim();
+        if (!rix_drv_set_color_byte_swap(driver, driver->color_byte_swap))
+            return 0;
+    }
+    g_raster = context ? context : &g_standalone;
+    g_mw_state = NULL;
+    g_state_valid = 0U;
+    memset(g_matrix_valid, 0, sizeof(g_matrix_valid));
+    return 1;
+}
 
 /* 8 contexts x (3 colour + 1 depth buffer) plus quarantined targets. Entries
  * leave through a RasterIX handoff, a replacing clear or the buffer's free
@@ -1490,8 +1551,6 @@ static int texture_pool_ensure(uint32_t minimum_bytes, uint32_t used_bytes)
                              used_bytes, &g_buffers.texture_pool,
                              &g_buffers.texture_pool_bytes))
         return 0;
-    g_private_texture_pool = g_buffers.texture_pool;
-    g_private_texture_pool_bytes = g_buffers.texture_pool_bytes;
     return minimum_bytes <= g_buffers.texture_pool_bytes;
 }
 
@@ -6283,23 +6342,6 @@ void minigl_raster_init(void)
     g_state.tex_env_mode[1] = GL_MODULATE;
     minigl_lighting_reset();
     minigl_lighting_modelview(g_matrix[0]);
-}
-
-void minigl_raster_reset_textures(void)
-{
-    unsigned index;
-
-    for (index = 0U; index < MAX_TEXTURES; ++index)
-        if (g_textures[index].valid)
-            minigl_rix_backend_delete_texture(&g_rix, g_textures[index].id);
-    memset(g_textures, 0, sizeof(g_textures));
-    texture_initialize(&g_default_texture, 0U);
-    g_texture_allocations = NULL;
-    g_texture_used = 0U;
-    memset(g_texture_lookup, 0, sizeof(g_texture_lookup));
-    memset(g_bound_texture, 0, sizeof(g_bound_texture));
-    for (index = 0U; index < MAX_TMU; ++index)
-        g_bound_texture_info[index] = &g_default_texture;
 }
 
 static void rix_clear_stencil_target(uint32_t mask, uint32_t color, uint32_t depth)

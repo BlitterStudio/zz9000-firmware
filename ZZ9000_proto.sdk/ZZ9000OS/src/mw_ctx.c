@@ -398,17 +398,13 @@ static uint32_t mw_palette_get(uint32_t index)
 
 int mw_rix_abort_engines(void);
 static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address);
-static mw_ctx *g_raster_texture_context;
-#if MW_LAZY_TARGET
-static mw_ctx *g_target_deferred_ctx;
-static int mw_ctx_owns_current_target(const mw_ctx *c);
-static void mw_ctx_release_deferred_raster(const mw_ctx *other);
-#endif
-/* The context whose command buffers and targets the RasterIX backend uses. */
-static mw_ctx *g_rix_platform_ctx;
+/* Only this context may have recorded or submitted RasterIX work. */
+static mw_ctx *g_raster_context;
 static mw_ctx *g_active_contexts;
 static void mw_rix_quarantine(mw_ctx *c);
-static int mw_ctx_restore_textures(mw_ctx *c);
+static int mw_ctx_replace_rix_target(void *context, MiniGLRasterBuffers *replacement);
+static int mw_ctx_cpu_fallback_target(void *context, const MiniGLRasterBuffers *source,
+                                      MiniGLRasterBuffers *replacement);
 static void mw_ctx_free_cpu_attachments(mw_ctx *c);
 #if defined(MINIGL_MODULE)
 static void mw_context_select_allocation_owner(const mw_ctx *c)
@@ -926,8 +922,6 @@ static void mw_ctx_release_rix(mw_ctx *c)
         c->rix_texture_pool_bytes = 0U;
     }
     c->rix_enabled = 0U;
-    if (g_rix_platform_ctx == c)
-        g_rix_platform_ctx = NULL;
 }
 
 static int mw_ctx_configure_rix(mw_ctx *c)
@@ -984,7 +978,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     platform.grow_texture_pool = mw_ctx_grow_rix_texture_pool;
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
-    g_rix_platform_ctx = c;
     return 1;
 
 unavailable:
@@ -1154,8 +1147,6 @@ static void mw_ctx_release_rix(mw_ctx *c)
         c->rix_texture_pool_bytes = 0U;
     }
     c->rix_enabled = 0U;
-    if (g_rix_platform_ctx == c)
-        g_rix_platform_ctx = NULL;
 }
 
 static int mw_ctx_configure_rix(mw_ctx *c)
@@ -1165,17 +1156,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
 
     if (!minigl_platform_has_rasterix())
         return 1;
-    /* Rebinding resets RasterIX. Finish the previous context's recorded
-     * frame first so its target returns to CPU-readable RGBA, then retire
-     * every submission before backend owner/fence bookkeeping is replaced. */
-#if MW_LAZY_TARGET
-    mw_ctx_release_deferred_raster(c);
-#endif
-    if (g_rix_platform_ctx != NULL && g_rix_platform_ctx != c) {
-        if ((!minigl_raster_finish() || !minigl_raster_retire_submitted()) &&
-            !mw_rix_abort_engines() && g_rix_platform_ctx->stencil != NULL)
-            return 0;
-    }
     memset(&platform, 0, sizeof(platform));
     platform.context = c;
     platform.csr_read = mw_rix_csr_read;
@@ -1233,7 +1213,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     platform.grow_texture_pool = mw_ctx_grow_rix_texture_pool;
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
-    g_rix_platform_ctx = c;
     return 1;
 
 unavailable:
@@ -1326,7 +1305,7 @@ int mw_rix_abort_engines(void)
 #endif
     if (!finished) {
         minigl_raster_quarantine_outstanding();
-        mw_rix_quarantine(g_rix_platform_ctx);
+        mw_rix_quarantine(g_raster_context);
     }
     if (!stopped)
         return 0;
@@ -1371,26 +1350,56 @@ static int mw_ctx_owns_current_target(const mw_ctx *c)
 }
 
 #if MW_LAZY_TARGET
-/* g_target_deferred_ctx: the one context whose swap returned without a next
- * target (the direct mailbox has a single ARM owner).  A second context that
- * takes the global rasterizer must find the outgoing target already released,
- * as after an eager swap: the rebind would otherwise "finish" (convert in
- * place) a frame that is queued for or already handed to the display. */
-static void mw_ctx_release_deferred_raster(const mw_ctx *other)
+/* A deferred mailbox frame may already belong to the display. Release it
+ * while its owner is current, before any finish can convert it in place. */
+static void mw_ctx_release_deferred_raster(mw_ctx *previous)
 {
-    mw_ctx *deferred = g_target_deferred_ctx;
-
-    if (deferred == NULL || deferred == other)
+    if (!previous->target_deferred)
         return;
-    /* The eager swap presented its frame before this point.  Do that now,
-     * while the deferred owner still holds the rasterizer (its fence and
-     * present need it), then release the target. */
-    if (deferred->present_flush != NULL)
-        deferred->present_flush(deferred);
-    if (mw_ctx_owns_current_target(deferred))
+    if (previous->present_flush != NULL)
+        previous->present_flush(previous);
+    if (mw_ctx_owns_current_target(previous))
         minigl_raster_target_rotate();
 }
 #endif
+
+/* A wire completion fence only retires the packet. Finish the outgoing
+ * command list and its device fences here, without expanding RGB565 or Z16
+ * on ordinary switches. A new platform probe can reset the engine, so
+ * first return an existing private target to CPU order in that case. */
+static int mw_ctx_activate(mw_ctx *c, int creating)
+{
+    mw_ctx *previous = g_raster_context;
+
+    if (previous == c)
+        return 1;
+    if (previous) {
+        int ok = 1;
+
+        mw_context_select_allocation_owner(previous);
+#if MW_LAZY_TARGET
+        mw_ctx_release_deferred_raster(previous);
+#endif
+        if (creating && mw_ctx_owns_current_target(previous) &&
+            !previous->color_direct[mw_active_color_index(previous)])
+            ok = minigl_raster_finish();
+        if (!ok || !minigl_raster_retire_submitted()) {
+            previous->present_lost = 1U;
+            if (!mw_rix_abort_engines()) {
+                mw_context_select_allocation_owner(c);
+                return 0;
+            }
+        }
+    }
+    mw_context_select_allocation_owner(c);
+    if (!minigl_raster_select_context(c->raster))
+        return 0;
+    g_raster_context = c;
+    minigl_raster_set_texture_grow_handler(mw_ctx_grow_texture_pool, c);
+    minigl_raster_set_fail_stop_target_handler(mw_ctx_replace_rix_target, c);
+    minigl_raster_set_cpu_fallback_target_handler(mw_ctx_cpu_fallback_target, c);
+    return 1;
+}
 
 static int mw_ctx_bind_buffers(mw_ctx *c)
 {
@@ -1399,14 +1408,9 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
     int draw_front;
     const mw_framebuffer *fb = &c->framebuffer;
 
-#if MW_LAZY_TARGET
-    mw_ctx_release_deferred_raster(c);
-#endif
-    if (c->present_lost || (c->stencil != NULL && c->rix_memory_quarantined))
+    if (c->present_lost || c->rix_memory_quarantined || !mw_ctx_activate(c, 0))
         return 0;
     memset(&buffers, 0, sizeof(buffers));
-    minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
-                                   mw_ctx_grow_texture_pool, c);
     draw_front = (c->state.draw_buffer == 0x404 || c->state.draw_buffer == 0x400) &&
                  c->state.target.buffer_count > 1U;
     index = draw_front ? c->state.target.front : c->state.target.back;
@@ -1452,11 +1456,6 @@ static int mw_ctx_bind_buffers(mw_ctx *c)
         return 0;
     if (!fb->color && c->color_direct[index])
         minigl_raster_target_discard(1);
-    if (g_raster_texture_context == c)
-        return 1;
-    if (!mw_ctx_restore_textures(c))
-        return 0;
-    g_raster_texture_context = c;
     return 1;
 }
 
@@ -1474,20 +1473,14 @@ int mw_ctx_ensure_target(mw_ctx *c)
     outgoing = c->deferred_outgoing;
     if (c->present_lost || c->present_select_resume == NULL) {
         c->target_deferred = 0U;
-        if (g_target_deferred_ctx == c)
-            g_target_deferred_ctx = NULL;
         goto lost;
     }
     if (!mw_ctx_rebind_deferred(c)) {
         c->target_deferred = 0U;
-        if (g_target_deferred_ctx == c)
-            g_target_deferred_ctx = NULL;
         goto lost;
     }
     next = c->present_select_resume(c, outgoing);
     c->target_deferred = 0U;
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     if (next >= c->state.target.buffer_count)
         goto lost;
     c->state.target.back = next;
@@ -1510,7 +1503,7 @@ lost:
 int mw_ctx_rebind_deferred(mw_ctx *c)
 {
     if (c == NULL || !c->target_deferred ||
-        (mw_ctx_owns_current_target(c) && g_raster_texture_context == c))
+        (mw_ctx_owns_current_target(c) && g_raster_context == c))
         return 1;
     return mw_ctx_bind_buffers(c);
 }
@@ -1520,8 +1513,6 @@ void mw_ctx_target_lost(mw_ctx *c)
     if (c == NULL)
         return;
     c->target_deferred = 0U;
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     c->present_lost = 1U;
     mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
 }
@@ -1918,7 +1909,7 @@ int mw_ctx_draw_pixels_native(mw_ctx *c, const MiniGLRasterPixels *pixels)
 
 const mw_ctx *mw_host_rix_platform_context(void)
 {
-    return g_rix_platform_ctx;
+    return g_raster_context && g_raster_context->rix_enabled ? g_raster_context : NULL;
 }
 
 mw_ctx *mw_host_create(uint32_t width, uint32_t height)
@@ -1995,20 +1986,13 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     c->handle = g_next_handle++;
     c->next_active = g_active_contexts;
     g_active_contexts = c;
-    if (!mw_ctx_configure_rix(c)) {
-        mw_host_destroy(c);
-        return NULL;
-    }
-    minigl_raster_set_fail_stop_target_handler(mw_ctx_replace_rix_target, c);
-    minigl_raster_set_cpu_fallback_target_handler(mw_ctx_cpu_fallback_target, c);
-    minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
-                                   mw_ctx_grow_texture_pool, c);
-    if (!mw_ctx_bind_buffers(c)) {
+    c->raster = minigl_raster_create_context();
+    if (!c->raster || !mw_ctx_activate(c, 1) || !mw_ctx_configure_rix(c) ||
+        !mw_ctx_bind_buffers(c)) {
         mw_host_destroy(c);
         return NULL;
     }
     minigl_raster_init();
-    g_raster_texture_context = NULL;
     mw_ctx_sync_to_raster(c);
 
     return c;
@@ -2034,6 +2018,11 @@ int mw_host_bind_direct_rgb565(mw_ctx *c, uint32_t front, uint32_t back,
         if (addresses[i] == 0U ||
             (addresses[i] & (alignment - 1U)) != 0U)
             return 0;
+    }
+    if (g_raster_context != c) {
+        if (!mw_ctx_bind_buffers(c))
+            return 0;
+        mw_ctx_sync_to_raster(c);
     }
     if (!minigl_raster_finish())
         return 0;
@@ -2131,17 +2120,14 @@ static size_t mw_resident_alloc_bytes(uint32_t format, uint32_t vertices)
 void mw_host_destroy(mw_ctx *c)
 {
     int i;
-    int platform_elsewhere;
+    int active;
 
     if (!c)
         return;
 #if MW_LAZY_TARGET
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     c->target_deferred = 0U;
 #endif
-    if (g_raster_texture_context == c)
-        g_raster_texture_context = NULL;
+    active = g_raster_context == c;
     mw_context_select_allocation_owner(c);
     /* CPU-only geometry: RasterIX owns generated commands, not this cache. */
     free(c->draw_cache);
@@ -2155,22 +2141,18 @@ void mw_host_destroy(mw_ctx *c)
             free(c->draw_index_resident->slot[i]);
         free(c->draw_index_resident);
     }
-    /* The RasterIX platform and the target handlers belong to the context
-     * that registered them last: a 68k context closed after an ARM app
-     * bound must leave the app both, and only finishes the work it may have
-     * queued on the app's ring. */
-    platform_elsewhere = g_rix_platform_ctx != NULL && g_rix_platform_ctx != c;
-    if (platform_elsewhere && !minigl_raster_retire_submitted()) {
+    /* Inactive rings have already retired. A separately bound target may
+     * still belong to the closing context even when its ring is idle. */
+    if (!active && mw_ctx_owns_current_target(c) && !minigl_raster_retire_submitted()) {
         /* Backend retirement is independent of a currently bound target. A
          * stopped engine cannot retain this context's freed memory; if it
          * cannot be stopped, quarantine both owners instead. */
         if (!mw_rix_abort_engines()) {
             minigl_raster_quarantine_outstanding();
             mw_rix_quarantine(c);
-            if (g_rix_platform_ctx != NULL)
-                mw_rix_quarantine(g_rix_platform_ctx);
+            mw_rix_quarantine(g_raster_context);
         }
-    } else if (!platform_elsewhere && !minigl_raster_quiesce() && c->rix_enabled) {
+    } else if (active && !minigl_raster_quiesce() && c->rix_enabled) {
         MiniGLRasterRixDiagnostics rix;
 
         memset(&rix, 0, sizeof(rix));
@@ -2187,17 +2169,17 @@ void mw_host_destroy(mw_ctx *c)
      * RasterIX platform. Detach it before either context's buffers free. */
     if (mw_ctx_owns_current_target(c))
         minigl_raster_target_retire();
-    if (!platform_elsewhere) {
+    if (active) {
         minigl_raster_set_fail_stop_target_handler(NULL, NULL);
         minigl_raster_set_cpu_fallback_target_handler(NULL, NULL);
+        minigl_raster_set_texture_grow_handler(NULL, NULL);
+        (void)minigl_raster_select_context(NULL);
+        g_raster_context = NULL;
     }
+    free(c->raster);
     if (c->rix_memory_quarantined) {
         /* The card pool holds every affected block permanently, so ordinary
          * owner-close paths may discard this context bookkeeping. */
-        if (g_rix_platform_ctx == c) {
-            g_rix_platform_ctx = NULL;
-            minigl_raster_set_rix_platform(NULL);
-        }
         mw_ctx_unlink_active(c);
         free(c);
         return;
@@ -2490,29 +2472,6 @@ static void mw_ctx_scissor_rows(const mw_ctx *c, uint32_t box[4])
     box[1] = c->height - (uint32_t)y - h;
     box[2] = (uint32_t)x + w;
     box[3] = c->height - (uint32_t)y;
-}
-
-static int mw_ctx_restore_textures(mw_ctx *c)
-{
-    uint32_t index;
-
-    minigl_raster_reset_textures();
-    /* The rasterizer's store no longer mirrors any context until every
-     * texture below is back. */
-    g_raster_texture_context = NULL;
-    for (index = 0U; index < c->texmgr.capacity; ++index) {
-        const mw_texture *t = &c->texmgr.textures[index];
-        uint32_t level;
-
-        if (!t->valid)
-            continue;
-        for (level = 0U; level < MW_MAX_MIP_LEVELS; ++level) {
-            if (t->pixels[level] && !mw_raster_upload_level(t, level))
-                return 0;
-        }
-        mw_raster_sampler(t);
-    }
-    return 1;
 }
 
 /* Index of the colour buffer the rasterizer currently draws into; mirrors
@@ -4059,7 +4018,6 @@ target_allocation_failed:
                     c->state.target.latest = c->state.target.front;
                     c->deferred_outgoing = (uint8_t)outgoing;
                     c->target_deferred = 1U;
-                    g_target_deferred_ctx = c;
                     break;
                 }
             } else
@@ -4697,7 +4655,7 @@ static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
      * another context took the rasterizer or its textures; then complete the
      * swap now, as the eager one would have. */
     if (c->target_deferred) {
-        if ((!mw_ctx_owns_current_target(c) || g_raster_texture_context != c) &&
+        if ((!mw_ctx_owns_current_target(c) || g_raster_context != c) &&
             !mw_ctx_ensure_target(c)) {
             if (!trusted)
                 mw_ctx_retire_wire_draws(c);
@@ -5692,6 +5650,11 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
     if (!mw_ctx_ensure_target(c))
         return MW_STATUS_FAILED;
 #endif
+    if (g_raster_context != c) {
+        if (!mw_ctx_bind_buffers(c))
+            return MW_STATUS_FAILED;
+        mw_ctx_sync_to_raster(c);
+    }
     request_bytes = bytes - 8U;
     card_offset = mw_be32(payload + request_bytes);
     span_bytes = mw_be32(payload + request_bytes + 4U);
@@ -6017,6 +5980,9 @@ uint32_t mw_host_readback_latest_rows(mw_ctx *c, uint8_t *out,
     if (!mw_ctx_ensure_target(c))
         return MW_STATUS_FAILED;
 #endif
+    if (!mw_ctx_bind_buffers(c))
+        return MW_STATUS_FAILED;
+    mw_ctx_sync_to_raster(c);
     mw_sync_active_format(c);
     if (!mw_finish_color_read(c))
         return MW_STATUS_FAILED;

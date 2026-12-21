@@ -30,6 +30,7 @@ int zzapp_gl_has_present_work(void);
 int zzapp_gl_poll_present(void);
 void zzapp_gl_unbind(void);
 void zzapp_gl_reclaim(void);
+mw_ctx *amiberry_transport_inproc_ctx(void);
 
 typedef struct minigl_module_context {
     const zzm_host_window_service_t *host_window;
@@ -320,8 +321,12 @@ static void minigl_app_unbind(void *context)
 
 static void minigl_app_reclaim(void *context, uint32_t generation)
 {
+    const mw_ctx *owner = mw_host_rix_platform_context();
+
     (void)generation;
-    if (mw_rix_abort_engines())
+    /* A parked app may have handed RasterIX to a wire client. In that case
+     * the app is already idle and aborting would discard the client's work. */
+    if ((owner && owner != amiberry_transport_inproc_ctx()) || mw_rix_abort_engines())
         minigl_release_app(context);
 }
 

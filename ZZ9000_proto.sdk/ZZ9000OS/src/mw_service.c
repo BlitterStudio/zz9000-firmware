@@ -346,6 +346,8 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->slot_count, MW_DEFAULT_SLOT_COUNT_Z3);
     mw_wire_st32(&g_ctrl->firmware_heartbeat, 0);
     mw_wire_st32(&g_ctrl->work_progress, 0);
+    mw_wire_st32(&g_ctrl->slot_status[0], MW_STATUS_OK);
+    mw_wire_st32(&g_ctrl->slot_status[1], MW_STATUS_OK);
     minigl_raster_set_progress_hook(mw_note_progress);
     mw_wire_st32(&g_ctrl->op_reply_bytes, 0);
     mw_wire_st32(&g_ctrl->op_reply_handle, 0);
@@ -372,7 +374,8 @@ void mw_service_init(void)
                      MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
                      MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED |
                      MW_CAP_DRAW_CACHE_INDEXED | MW_CAP_DRAW_RESIDENT_INDEXED |
-                     MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS);
+                     MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS |
+                     MW_CAP_SLOT_HANDLES);
     }
     g_doorbell_pending = 0;
     MW_DIAG("[MGL9] publish magic=%08lx wire=%u transport=%u slot_bytes=%lu slots=%lu caps=%08lx\n",
@@ -513,7 +516,7 @@ int mw_service_has_work(void)
         return 0;
 
     return g_doorbell_pending ||
-           (mw_wire_ld32(&g_ctrl->producer_seq) > mw_wire_ld32(&g_ctrl->consumer_seq)) ||
+           (mw_wire_ld32(&g_ctrl->producer_seq) != mw_wire_ld32(&g_ctrl->consumer_seq)) ||
            (mw_wire_ld32(&g_ctrl->op_seq) != mw_wire_ld32(&g_ctrl->op_done_seq));
 }
 
@@ -718,27 +721,12 @@ int mw_service_poll(void)
     if (!g_ctrl)
         return 0;
 
-    /* Packets wait until the ring of another context (an ARM app's) has
-     * retired: dispatching them switches the shared backend to a wire
-     * context.  Waiting work is a demand, so this step polls fences.  A
-     * fence that never lands must not defer wire-v9 forever: the wait shares
-     * the feed watchdog, and on expiry the backend is disabled and
-     * outstanding owners are quarantined.  Work a wire context queued itself
-     * needs no such wait; its next packet continues behind it in the ring. */
-    if (minigl_raster_work_outstanding()) {
-        const mw_ctx *platform = mw_host_rix_platform_context();
-        uint32_t slot;
-        int own = 0;
-
-        for (slot = 0; platform != NULL && slot < MW_MAX_CONTEXTS; ++slot)
-            if (g_contexts[slot] == platform)
-                own = 1;
+    /* Make progress even if the next packet belongs to another client.
+     * Only that handoff waits. The worker cannot park inside a fence wait. */
+    if (minigl_raster_work_outstanding())
         (void)minigl_raster_try_feed(RIX_DRV_FEED_SOURCE_PARKED);
-        if (!own && minigl_raster_service_wait_blocks())
-            return 1;
-    } else if (minigl_raster_service_wait_blocks()) {
-        return 1;
-    }
+    else
+        (void)minigl_raster_service_wait_blocks();
 
     g_doorbell_pending = 0;
     mw_wire_st32(&g_ctrl->firmware_heartbeat, mw_wire_ld32(&g_ctrl->firmware_heartbeat) + 1U);
@@ -778,51 +766,60 @@ int mw_service_poll(void)
         batch = (outstanding < MW_POLL_MAX_RING_BATCH) ? outstanding
                                                        : MW_POLL_MAX_RING_BATCH;
         while (batch--) {
-            uint32_t slot_idx = mw_wire_ld32(&g_ctrl->consumer_seq) % mw_wire_ld32(&g_ctrl->slot_count);
-            const uint8_t *slot_buf = g_slot_ptrs[slot_idx];
+            uint32_t seq = mw_wire_ld32(&g_ctrl->consumer_seq);
+            uint32_t slots = mw_wire_ld32(&g_ctrl->slot_count);
+            uint32_t entry = seq % slots;
+            uint32_t mapped = mw_wire_ld32(&g_ctrl->active_slot) & MW_ACTIVE_SLOT_MAPPED;
+            uint32_t index = mapped ? mw_wire_ld32(&g_ctrl->slot_index[entry]) : entry;
+            uint32_t handle = mapped ? mw_wire_ld32(&g_ctrl->slot_handle[entry])
+                                     : mw_wire_ld32(&g_ctrl->op_handle);
+            const uint8_t *packet = index < slots ? g_slot_ptrs[index] : NULL;
+            uint32_t bytes = packet ? mw_be32(packet + 8) : 0U;
+            uint32_t opcode = 0U;
+            uint32_t status;
+            mw_ctx *c = mw_service_find_context(!mapped && !handle ? g_active_handle : handle);
 
-            if (slot_buf) {
-                uint32_t packet_bytes = mw_be32(slot_buf + 8);
-                uint32_t ctrl_op_handle = mw_wire_ld32(&g_ctrl->op_handle);
-                uint32_t target_handle = ctrl_op_handle ? ctrl_op_handle : g_active_handle;
-                mw_ctx *c = mw_service_find_context(target_handle);
-
-                if (c && packet_bytes >= 16 && packet_bytes <= mw_wire_ld32(&g_ctrl->slot_capacity)) {
-                    uint32_t opcode = 0U;
-                    uint32_t status;
-
-                    minigl_profile_packet_begin();
-                    status = mw_host_submit_report(c, slot_buf, packet_bytes, &opcode);
-                    minigl_profile_packet_end(packet_bytes, mw_be32(slot_buf + 12U));
-                    mw_wire_st32(&g_ctrl->op_status, status);
-                    if (status != MW_STATUS_OK)
-                        mw_ring_reject(status, opcode);
-                } else if (!c) {
-                    mw_wire_st32(&g_ctrl->op_status, MW_STATUS_CONTEXT_LOST);
-                    mw_ring_reject(MW_STATUS_CONTEXT_LOST,
-                                   mw_packet_first_opcode(slot_buf, packet_bytes));
-                } else {
-                    mw_wire_st32(&g_ctrl->op_status, MW_STATUS_INVALID);
-                    mw_ctx_retire_wire_draws(c);
-                    mw_ring_reject(MW_STATUS_INVALID,
-                                   mw_packet_first_opcode(slot_buf, packet_bytes));
-                }
-                mw_diag_record(mw_wire_ld32(&g_ctrl->consumer_seq), slot_buf,
-                               packet_bytes, mw_wire_ld32(&g_ctrl->op_status));
+            /* A previous entry in this very batch may have started a frame.
+             * Leave the new entry published, including its handle and result
+             * slot, until the prior owner's fence lands or its watchdog fires. */
+            if (c != mw_host_rix_platform_context() && minigl_raster_service_wait_blocks())
+                return 1;
+            if (!c) {
+                status = MW_STATUS_CONTEXT_LOST;
+                opcode = mw_packet_first_opcode(packet, bytes);
+            } else if (bytes < 16U || bytes > mw_wire_ld32(&g_ctrl->slot_capacity)) {
+                status = MW_STATUS_INVALID;
+                mw_ctx_retire_wire_draws(c);
+                opcode = mw_packet_first_opcode(packet, bytes);
+            } else {
+                minigl_profile_packet_begin();
+                status = mw_host_submit_report(c, packet, bytes, &opcode);
+                minigl_profile_packet_end(bytes, mw_be32(packet + 12U));
             }
-
-            mw_wire_st32(&g_ctrl->consumer_seq, mw_wire_ld32(&g_ctrl->consumer_seq) + 1U);
-            mw_wire_st32(&g_ctrl->completion_fence, mw_wire_ld32(&g_ctrl->consumer_seq));
+            if (status != MW_STATUS_OK)
+                mw_ring_reject(status, opcode);
+            mw_diag_record(seq, packet, bytes, status);
+            mw_wire_st32(&g_ctrl->op_status, status);
+            mw_wire_st32(&g_ctrl->slot_status[entry], status);
+            mw_wire_st32(&g_ctrl->consumer_seq, seq + 1U);
+            mw_wire_st32(&g_ctrl->completion_fence, seq + 1U);
             mw_note_progress();
             work_done++;
         }
     }
 
     /* 2. Process synchronous bridge operations (op_code != 0) */
-    if (mw_wire_ld32(&g_ctrl->op_seq) != mw_wire_ld32(&g_ctrl->op_done_seq)) {
+    uint32_t op_seq = mw_wire_ld32(&g_ctrl->op_seq);
+    if (op_seq != mw_wire_ld32(&g_ctrl->op_done_seq)) {
         uint32_t op = mw_wire_ld32(&g_ctrl->op_code);
         uint32_t handle = mw_wire_ld32(&g_ctrl->op_handle);
 
+        /* CREATE installs a new platform. DESTROY retires only its own ring
+         * and must remain available for recovery after a timed-out frame. */
+        if (op != 4U && (op == 1U || mw_service_find_context(handle) !=
+                                       mw_host_rix_platform_context()) &&
+            minigl_raster_service_wait_blocks())
+            return 1;
         minigl_profile_push(op == 6U ? MGLP_PRESENT : MGLP_OP);
         minigl_profile_count(MGLP_N_OPS, 1U);
         switch (op) {
@@ -953,7 +950,7 @@ int mw_service_poll(void)
         }
 
         minigl_profile_pop();
-        mw_wire_st32(&g_ctrl->op_done_seq, mw_wire_ld32(&g_ctrl->op_seq)); /* Publish completion in firmware block */
+        mw_wire_st32(&g_ctrl->op_done_seq, op_seq);
         g_ops_processed++;
         g_last_op_code = op;
         g_last_op_ms = mw_diag_now_ms();

@@ -641,8 +641,7 @@ static void assert_fragmented_pool_growth(void)
     grow_minimum = 0U;
     grow_live_bytes = 0U;
     assert(minigl_raster_configure_buffers(&buffers));
-    minigl_raster_set_texture_pool(fragmented_pool, sizeof(fragmented_pool),
-                                   grow_fragmented_pool, NULL);
+    minigl_raster_set_texture_grow_handler(grow_fragmented_pool, NULL);
     minigl_raster_reset();
     for (id = 1U; id <= 4U; ++id)
         mip_level(id, 0U, 2U, 1U, (id << 24) | 0xffU);
@@ -660,7 +659,7 @@ static void assert_fragmented_pool_growth(void)
     minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
     assert(pixel(31U, 23U) == 0x040000ffU);
 
-    minigl_raster_set_texture_pool(textures, sizeof(textures), NULL, NULL);
+    minigl_raster_set_texture_grow_handler(NULL, NULL);
     buffers.texture_pool = textures;
     buffers.texture_pool_bytes = sizeof(textures);
     assert(minigl_raster_configure_buffers(&buffers));
