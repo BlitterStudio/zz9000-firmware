@@ -184,9 +184,11 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_available_fn available,
 				      scheduler_core1_clean_publish_fn publish,
 				      scheduler_core1_clean_wait_fn wait,
-				      void *context, uint32_t spins)
+				      void *context, int scanout)
 {
 	uint32_t request;
+	uint32_t spins = (scanout ? SCHED_SCANOUT_CLEAN_WAIT_US :
+			  SCHED_CORE1_CLEAN_WAIT_US) / SCHED_CORE1_CLEAN_POLL_US;
 
 	if (!shared || !available || !publish || !wait || !available(context) ||
 	    !shared->core1_alive || shared->core1_current_slot >= 0 ||
@@ -205,17 +207,22 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 	if (!spins)
 		return -1;
 
+	const uint32_t halfway = spins / 2U;
 	++request;
 	taskq_store_release(&shared->core1_clean_request, request);
 	publish(context);
-	for (;;) {
-		if (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) == request)
-			return 0;
+	while (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) != request) {
 		if (!spins)
 			return -1;
+		/* An SGI arriving after the worker's clean check can resume
+		 * that same pass, which then yields to the app. Wake it once
+		 * more for the same ticket, within the original deadline. */
+		if (scanout && spins == halfway)
+			publish(context);
 		--spins;
 		wait(context, SCHED_CORE1_CLEAN_POLL_US);
 	}
+	return 0;
 }
 
 int scheduler_core1_service_park_request_with(
