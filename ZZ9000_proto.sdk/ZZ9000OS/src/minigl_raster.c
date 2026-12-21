@@ -1833,19 +1833,14 @@ static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, ui
     }
 }
 
-static uint32_t apply_textures(float u0, float v0, float u1, float v1, uint32_t color,
-                               const TextureGradient *gradients)
+static inline uint32_t apply_texture(unsigned unit, float u, float v, uint32_t color,
+                                     const TextureGradient *gradient)
 {
-    Texture *texture_info;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-        texture_info = g_bound_texture_info[0];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[0], color, sample(texture_info, u0, v0, gradients ? &gradients[0] : NULL), g_state.tex_env_color[0], &texture_info->levels[0]);
-    }
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
-        texture_info = g_bound_texture_info[1];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[1], color, sample(texture_info, u1, v1, gradients ? &gradients[1] : NULL), g_state.tex_env_color[1], &texture_info->levels[0]);
+    if (g_state.enabled_flags & (unit ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0)) {
+        const Texture *tex = g_bound_texture_info[unit];
+        if (tex && tex->levels[0].size)
+            color = texture_env(g_state.tex_env_mode[unit], color, sample(tex, u, v, gradient),
+                                g_state.tex_env_color[unit], &tex->levels[0]);
     }
     return color;
 }
@@ -2267,7 +2262,8 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
 
     if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
         return;
-    color = apply_textures(u0, v0, u1, v1, color, gradients);
+    color = apply_texture(0U, u0, v0, color, gradients);
+    color = apply_texture(1U, u1, v1, color, gradients ? &gradients[1] : NULL);
     fragment_output(index, depth_value, color, fog_coord);
 }
 
@@ -5168,6 +5164,16 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     uint32_t solid_color;
     int solid = solid_triangle_color(&a, &b, &c, &solid_color);
     int weightless = solid && solid_depth_free(&a, &b, &c, area, endpoint_depth);
+    /* MODULATE cannot raise alpha above unit 1's texel alpha, even with
+     * NEON rounding. Keep invalid unit 0 modes on the path that reports them. */
+    const uint16_t mode0 = g_state.tex_env_mode[0];
+    const int early_alpha = (g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+        (g_state.alpha_func == GL_GREATER || g_state.alpha_func == GL_GEQUAL) &&
+        g_state.tex_env_mode[1] == GL_MODULATE && t1 && t1->levels[0].size &&
+        t0 && t0->levels[0].size &&
+        (mode0 == GL_MODULATE || mode0 == GL_REPLACE || mode0 == GL_DECAL ||
+         mode0 == GL_TEXTURE_ENV_BLEND || mode0 == GL_ADD);
+    const unsigned min_alpha = alpha_ref_byte + (g_state.alpha_func == GL_GREATER);
     for (y = y0; y <= y1; ++y) {
         float py = y + 0.5f;
         float wa;
@@ -5215,30 +5221,42 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
             float q1;
             float fog_coord;
 
-            TextureGradient pixel_gradients[MAX_TMU];
+            uint32_t index, depth_value, color;
+            uint32_t texel1 = 0U;
+            TextureGradient grad0, grad1;
+            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
+            if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
+                continue;
             denominator = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
             if (denominator == 0.0f)
                 continue;
-            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
-            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
-                if (q0 == 0.0f) continue;
-                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
-                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
-                if (units & 1U) pixel_gradients[0] = texture_gradient(&slopes[0], u0, v0, q0);
-            } else { u0 = 0.0f; v0 = 0.0f; }
             if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
                 q1 = wa * a.q1 * a.inv_w + wb * b.q1 * b.inv_w + wc * c.q1 * c.inv_w;
                 if (q1 == 0.0f) continue;
                 u1 = (wa * a.u1 * a.inv_w + wb * b.u1 * b.inv_w + wc * c.u1 * c.inv_w) / q1;
                 v1 = (wa * a.v1 * a.inv_w + wb * b.v1 * b.inv_w + wc * c.v1 * c.inv_w) / q1;
-                if (units & 2U) pixel_gradients[1] = texture_gradient(&slopes[1], u1, v1, q1);
+                if (units & 2U) grad1 = texture_gradient(&slopes[1], u1, v1, q1);
             } else { u1 = 0.0f; v1 = 0.0f; }
+            if (early_alpha) {
+                texel1 = sample(t1, u1, v1, (units & 2U) ? &grad1 : NULL);
+                if (channel(texel1, 0U) < min_alpha)
+                    continue;
+            }
+            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
+                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
+                if (q0 == 0.0f) continue;
+                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
+                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
+                if (units & 1U) grad0 = texture_gradient(&slopes[0], u0, v0, q0);
+            } else { u0 = 0.0f; v0 = 0.0f; }
 
             fog_coord = (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) ?
                 (wa * a.fog_coord * a.inv_w + wb * b.fog_coord * b.inv_w + wc * c.fog_coord * c.inv_w) / denominator : 0.0f;
-            fragment(x, y, z, u0, v0, u1, v1, fog_coord,
-                     interp_color(&a, &b, &c, wa, wb, wc, denominator), units ? pixel_gradients : NULL, polygon_offset);
+            color = interp_color(&a, &b, &c, wa, wb, wc, denominator);
+            color = apply_texture(0U, u0, v0, color, (units & 1U) ? &grad0 : NULL);
+            color = early_alpha ? modulate(color, texel1) :
+                apply_texture(1U, u1, v1, color, (units & 2U) ? &grad1 : NULL);
+            fragment_output(index, depth_value, color, fog_coord);
         }
     }
 }

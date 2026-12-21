@@ -20,6 +20,7 @@
 #define GL_LEQUAL 0x0203U
 #define GL_ALWAYS 0x0207U
 #define GL_GREATER 0x0204U
+#define GL_GEQUAL 0x0206U
 #define GL_NEVER 0x0200U
 #define GL_LINEAR 0x2601U
 #define GL_NEAREST 0x2600U
@@ -293,6 +294,43 @@ static void mip_quad(float extent, float repeat)
     vertex(3U, -extent, extent, 0, 0xffffffffU, 0, 0);
     minigl_raster_clear(0x4000U, 0U, 0U);
     minigl_raster_draw_arrays(GL_QUADS, 0, VSTRIDE, 0, 4, 0);
+}
+
+static void assert_dual_texture_alpha(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                      ZZ9K_MGL_STATE_ALPHA_TEST;
+    s.tex_env_mode[0] = GL_REPLACE;
+    mip_level(1U, 0U, 1U, 1U, 0x804020ffU);
+    mip_level(2U, 0U, 1U, 1U, 0x80808080U);
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+    minigl_raster_bind_texture(1U, GL_TEXTURE_2D, 2U);
+
+    /* Equality must pass GEQUAL even at the upper bound from unit 1. */
+    s.alpha_ref = 0x8000U;
+    s.alpha_func = GL_GEQUAL;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0x40201080U);
+    s.alpha_func = GL_GREATER;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0U);
+
+    /* Unit 1 passes alone, but the product is only 64. LESS must
+     * accept that product even though it rejects the unit 1 alpha. */
+    mip_level(1U, 0U, 1U, 1U, 0x80402080U);
+    s.alpha_ref = 96U;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0U);
+    s.alpha_func = GL_LESS;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0x40201040U);
 }
 
 static void assert_mipmaps(void)
@@ -1791,6 +1829,7 @@ int main(void)
     assert_large_lowered_outline();
     assert_fragment_extensions();
     assert_mipmaps();
+    assert_dual_texture_alpha();
     assert_quake_charset_incomplete_mipmaps();
     assert_default_texture();
     assert_sampler_defaults();
