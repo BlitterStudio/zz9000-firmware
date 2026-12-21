@@ -1,6 +1,6 @@
 # ZZ9000 app runtime
 
-The ZZ9000 app kernel implements AAR API 0.8. The normative standard is
+The ZZ9000 app kernel implements AAR API 0.9. The normative standard is
 [aar spec/aar.md](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md).
 The [app call reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
 and [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
@@ -395,12 +395,21 @@ and counted in the record's own `events_dropped`, and the client counts events
 it could not post in `AAR_CB_EVENTS_DROPPED`. The runtime keeps at least 64
 events.
 
-Core 0 does not wait for core 1. It publishes work and raises doorbell SGI 15
+For queued work, core 0 publishes without waiting and raises doorbell SGI 15
 only when `service_pending` changes from zero to one. Core 1 drains a bounded
 batch, rechecks the word before clearing it, and therefore cannot lose a wake
 or require one SGI per task. Timer IRQ, doorbell SGI, and SVC handoff save the
 current frame, choose the next thread, switch the address space when needed,
 and return through that frame.
+
+Before a large window copy through the uncached scanout mapping, core 0
+requests a private L1 flush from core 1. Each new request rings SGI 15
+independently of queued work so it can interrupt an app drawing the next
+frame. The worker flushes at a safe point outside the interrupt handler.
+Core 0 allows 200 µs of polling, including time spent waiting for a late
+reply to the previous request. It rings again if the new request is still
+pending halfway through the remaining budget. If core 1 is unavailable or
+the budget expires, core 0 flushes the destination by address instead.
 
 ### Performance counters and probes
 
@@ -746,7 +755,7 @@ through the executable view a permission fault on a read-only one.
 
 ## App interface
 
-The firmware implements the AAR 0.8 app table (`aar_api`, `aar/app.h`), the GL
+The firmware implements the AAR app table (`aar_api`, `aar/app.h`), the GL
 table (`aar_gl`, `aar/gl.h`) and the ZZ9000 extension table
 (`aar_ext_zz9000`, `aar/ext_zz9000.h`) on the process records and the
 transport described below. Calls are `aar_*`, constants `AAR_*`, status
@@ -754,13 +763,14 @@ codes `AAR_E_*`. The firmware's hardware names (`ZZ_*` audio, Ethernet,
 RasterIX and MiniGL registers) are unchanged. `QUERY` reports the API in its
 ABI major and minor words (`ZZAPP_ABI_MAJOR`, `ZZAPP_ABI_MINOR`). The Amiga
 platform adapter claims a card that reports major 0 and a minor from 6
-(`AAR_API_MINOR_OLDEST`) to its own, because minors 7 and 8 only appended; it
-rejects any other version before claiming a slot. A library of minor 8 or
-later names its own minor in the `QUERY` request (`ZZAPP_QUERY_REQ_MINOR`)
+(`AAR_API_MINOR_OLDEST`) to its own. It rejects any other version before
+claiming a slot. A library of minor 8 or later names its own minor in the
+`QUERY` request (`ZZAPP_QUERY_REQ_MINOR`)
 and the card reports the lower of the two; a request without it, from a
 library of minor 7, gets minor 7 (`ZZAPP_ABI_MINOR_UNNAMED`), so that library
-still claims this firmware. Minor 8 adds only the `RELR` table of the image
-rules, which such a library's probe refuses anyway. `AARInfo.api_minor` is
+still claims this firmware. Minor 8 adds `RELR` support to the image rules.
+Minor 9 adds the optional `AAR_DISPCAP_RENDER_AHEAD` window capability.
+Neither changes the app table layout. `AARInfo.api_minor` is
 the lower of the card's minor and the library's, so an app on a minor-6 card
 sees 6. A library of the 0.6 SDK accepts only minor 6, so it does not claim
 this firmware.
@@ -909,10 +919,24 @@ and probes the firmware's copy status.
 
 When it can stage a frame on the card, `aar-run` tries to allocate two
 stable shared buffers at open and resize. The app draws into the back
-buffer and the two trade places on flip completion. Call `aar_display_refresh`
-before drawing again and use the updated `back` pointer. If the second
+buffer and the two trade places on successful flip completion. If the second
 allocation fails or the launcher uses `DISPLAY=SINGLE`, the runtime copies
 each frame from a private back buffer into one shared buffer.
+
+Check `surface.caps` after each open or resize. Firmware passes on
+`AAR_DISPCAP_RENDER_AHEAD` only when the client grants it for an unscaled
+window with two non-overlapping shared buffers and the app did not request
+`AAR_DISPLAY_LATEST`. A screen address in `SPARE` for `AAR_DISP_REPLY_SCANOUT`
+does not count as a third buffer.
+
+With this capability, once `aar_display_flip_async` or an `AAR_PRESENT_ASYNC`
+present succeeds, the app may draw the next frame into the old `front` with
+the same pitch and layout. Leave the submitted `back` untouched. Wait for
+`aar_display_flip_idle` before refreshing, resizing or submitting again.
+After a successful copy, `aar_display_refresh` returns the old `front` as
+`back`, with the new drawing intact. If the copy failed and `back` points
+elsewhere, redraw there. Without the capability, wait for idle and refresh
+before drawing again. This permission does not apply to GL swaps.
 
 With two shared buffers, `aar-run` can copy the submitted frame straight
 to the locked screen bitmap when one visible clip rectangle covers the
@@ -996,8 +1020,14 @@ card spends preparing the destination from the bitmap pitch, row width
 and height. It can shorten that estimate when even the longest recent
 copy leaves less time for preparation after transferring the pixels.
 It still uses the full copy time to predict when the last row will finish.
+To avoid catching up with the beam, it also allows for a fast pixel
+transfer even when the last few copies were slow.
+
 After a late wake or a missed timing sample followed by a successful
 blank wait, `aar-run` checks the beam again before locking the window.
+If taking the layer and bitmap locks leaves too little time to start
+the copy, `aar-run` releases both locks and schedules the copy again.
+If it misses the second interval, it uses the staging bitmap.
 
 A change of size or a switch between direct and staged copies resets the
 timing samples. Until it has a sample, `aar-run` estimates the duration of
@@ -1167,7 +1197,7 @@ returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
-`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 to 0.8.
+`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 to 0.9.
 Each `groups_required` bit must be present in the runtime mask
 (`AAR_E_NOGROUP`), and `min_heap_mib` must fit within the 512 MiB private
 window (`AAR_E_NOMEM`).

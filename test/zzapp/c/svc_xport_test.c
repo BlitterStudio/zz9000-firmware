@@ -958,7 +958,8 @@ static void test_claim_release(void)
 			{ 6U, ZZAPP_ABI_MINOR_UNNAMED },
 			{ 7U, 7U },
 			{ 8U, 8U },
-			{ 9U, ZZAPP_ABI_MINOR },
+			{ AAR_API_MINOR, AAR_API_MINOR },
+			{ AAR_API_MINOR + 1U, AAR_API_MINOR },
 		};
 		uint8_t req[ZZAPP_QUERY_REQ_BYTES];
 		uint16_t named_len;
@@ -4316,12 +4317,147 @@ static int seal_tracked_gl(uint32_t surface_id, uint64_t frame_id)
 	return AAR_OK;
 }
 
-static void test_tracked_copy_precommit(void)
+/* Two writable pages in the card's P96 range for pixel ownership tests. */
+enum { DISPLAY_PAGE = 4096 };
+
+static uint8_t *map_display_pages(void)
 {
 	const uintptr_t front = 0x02000000U;
-	enum { PAGE = 4096, FRAME_BYTES = 512 };
-	uint8_t *pages = mmap((void *)front, 2U * PAGE, PROT_READ | PROT_WRITE,
+	uint8_t *pages = mmap((void *)front, 2U * DISPLAY_PAGE, PROT_READ | PROT_WRITE,
 			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	CHECK((uintptr_t)pages == front);
+	if ((uintptr_t)pages == front)
+		return pages;
+	if (pages != MAP_FAILED)
+		munmap(pages, 2U * DISPLAY_PAGE);
+	return NULL;
+}
+
+static void test_display_render_ahead(void)
+{
+	const uint32_t window = AAR_DISPCAP_WINDOW | AAR_DISPCAP_RESIZE;
+	const uint32_t flags = AAR_DISPLAY_WINDOW | AAR_DISPLAY_RESIZABLE;
+	uint8_t *pages = map_display_pages();
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	uint64_t id;
+	aar_surface s, next;
+
+	if (!pages)
+		return;
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_SCANOUT_ACK;
+	cl.open_front = (uint32_t)(uintptr_t)pages;
+	cl.open_back = cl.open_front + DISPLAY_PAGE;
+	cl.open_pitch = 128U;
+	/* SPARE names the screen here, not a third drawing buffer. */
+	cl.open_spare = 0x00600000U;
+	cl.open_caps = window | AAR_DISPCAP_RENDER_AHEAD | AAR_DISP_REPLY_SCANOUT;
+	CHECK(zzapp_svc_display_open(64U, 32U, AAR_FMT_RGB565, flags, &s) == AAR_OK);
+	CHECK((s.caps & (AAR_DISPCAP_ASYNC | AAR_DISPCAP_RENDER_AHEAD)) ==
+	      (AAR_DISPCAP_ASYNC | AAR_DISPCAP_RENDER_AHEAD));
+	CHECK(zzapp_as_alias_phys(&rec->proc.as, (uint32_t)(uintptr_t)s.front) == cl.open_front);
+	CHECK(zzapp_as_alias_phys(&rec->proc.as, (uint32_t)(uintptr_t)s.back) == cl.open_back);
+	pages[DISPLAY_PAGE] = 0x11U;
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	/* Draw into the old front while the client still owns the submitted back. */
+	pages[0] = 0x22U;
+	next = s;
+	CHECK(zzapp_display_flip_idle() == 0);
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_E_BUSY);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_E_BUSY);
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 16U, &next) == AAR_E_BUSY);
+	client_service(&c);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.back && next.back == s.front);
+	CHECK(next.pitch == s.pitch && next.layout == s.layout && next.caps == s.caps);
+	CHECK(pages[DISPLAY_PAGE] == 0x11U && pages[0] == 0x22U);
+
+	/* The tracked form releases the other page on the next frame. */
+	CHECK(zzapp_svc_display_present(next.id, AAR_PRESENT_ASYNC, &id) == AAR_OK);
+	pages[DISPLAY_PAGE] = 0x33U;
+	CHECK(zzapp_display_flip_idle() == 0);
+	client_service(&c);
+	CHECK(zzapp_display_flip_idle() == 1);
+	check_present(id, AAR_PRESENT_ACKNOWLEDGED, AAR_PRESENT_REASON_NONE);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.front && next.back == s.back);
+	CHECK(pages[0] == 0x22U && pages[DISPLAY_PAGE] == 0x33U);
+
+	/* A failed tracked copy leaves the submitted page as the back. */
+	CHECK(zzapp_svc_display_present(next.id, AAR_PRESENT_ASYNC, &id) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 0);
+	cl.result = AAR_E_IO;
+	client_service(&c);
+	cl.result = AAR_OK;
+	CHECK(zzapp_display_flip_idle() == 1);
+	check_present(id, AAR_PRESENT_UNCONFIRMED, AAR_PRESENT_REASON_BACKEND);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.front && next.back == s.back);
+
+	/* Each new pair needs its own grant, in either address order. */
+	cl.resize_front = cl.open_back;
+	cl.resize_back = cl.open_front;
+	cl.resize_pitch = 64U;
+	cl.open_caps = window;
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 16U, &next) == AAR_OK);
+	CHECK(!(next.caps & AAR_DISPCAP_RENDER_AHEAD));
+	cl.open_caps |= AAR_DISPCAP_RENDER_AHEAD;
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 32U, &next) == AAR_OK);
+	CHECK(next.caps & AAR_DISPCAP_RENDER_AHEAD);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+	CHECK(munmap(pages, 2U * DISPLAY_PAGE) == 0);
+}
+
+static void test_display_render_ahead_refused(void)
+{
+	static const struct {
+		uint32_t flags, caps, back, spare;
+	} cases[] = {
+		{ 0U, AAR_DISPCAP_WINDOW, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW, 0U, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_LATEST, AAR_DISPCAP_WINDOW, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_SCALE,
+		  AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00500000U, 0x00600000U },
+		/* The front is at 0x00400000. Distinct starts can still overlap. */
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00400000U, 0U },
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00480000U, 0U },
+	};
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	unsigned i;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		cl.open_caps = cases[i].caps | AAR_DISPCAP_RENDER_AHEAD;
+		cl.open_back = cases[i].back;
+		cl.open_spare = cases[i].spare;
+		CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, cases[i].flags, &s) == AAR_OK);
+		CHECK(!(s.caps & AAR_DISPCAP_RENDER_AHEAD));
+		CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	}
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+static void test_tracked_copy_precommit(void)
+{
+	enum { FRAME_BYTES = 512 };
+	uint8_t *pages = map_display_pages();
 	client_t c;
 	zzapp_rec_t *rec;
 	struct zzapp_service_runtime *state;
@@ -4330,24 +4466,20 @@ static void test_tracked_copy_precommit(void)
 	aar_surface s;
 	aar_present_result result;
 
-	CHECK((uintptr_t)pages == front);
-	if ((uintptr_t)pages != front) {
-		if (pages != MAP_FAILED)
-			munmap(pages, 2U * PAGE);
+	if (!pages)
 		return;
-	}
 	reset_all();
 	rec = claim(&c, &handle);
 	give_space(rec);
 	state = runtime_of(rec);
-	cl.open_front = (uint32_t)front;
-	cl.open_back = (uint32_t)front + PAGE;
+	cl.open_front = (uint32_t)(uintptr_t)pages;
+	cl.open_back = cl.open_front + DISPLAY_PAGE;
 	cl.open_pitch = 32U;
 	CHECK(zzapp_svc_display_open(16U, 16U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
 	/* Use the mapped test page as the firmware-owned drawing buffer. */
 	state->display_back_owned = 1;
 	memset(pages, 0x11, FRAME_BYTES);
-	memset(pages + PAGE, 0x22, FRAME_BYTES);
+	memset(pages + DISPLAY_PAGE, 0x22, FRAME_BYTES);
 	next_req = rec->xport.next_id;
 	rec->xport.next_id = 0U;
 	CHECK(zzapp_svc_display_present(s.id, 0U, &id) == AAR_E_NOSPC);
@@ -4373,7 +4505,7 @@ static void test_tracked_copy_precommit(void)
 	aar_put_be32(c.sq.tail, sq_tail);
 	CHECK(zzapp_display_flip_tracked(s.id, id) == AAR_OK);
 	CHECK(state->wait_kind == ZZAPP_WAIT_FILE && state->wait_value == 0xffffU);
-	CHECK(memcmp(pages, pages + PAGE, FRAME_BYTES) == 0);
+	CHECK(memcmp(pages, pages + DISPLAY_PAGE, FRAME_BYTES) == 0);
 	CHECK(zzapp_test_present_flush_count == 1U);
 	client_service(&c);
 	zzapp_services_poll();
@@ -4389,7 +4521,7 @@ static void test_tracked_copy_precommit(void)
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
-	CHECK(munmap(pages, 2U * PAGE) == 0);
+	CHECK(munmap(pages, 2U * DISPLAY_PAGE) == 0);
 }
 
 static void test_display_info_modes(void)
@@ -6947,6 +7079,8 @@ int main(void)
 	test_clipboard();
 	test_display_caps_v06();
 	test_display_window_flip();
+	test_display_render_ahead();
+	test_display_render_ahead_refused();
 	test_display_card_scaled();
 	test_window_flip_skips_present_clean();
 	test_display_present_time();

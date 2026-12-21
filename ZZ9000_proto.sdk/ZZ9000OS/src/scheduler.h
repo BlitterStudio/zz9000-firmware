@@ -362,7 +362,7 @@ void scheduler_core1_publish_work(taskq_shared_t *shared,
 				  scheduler_core1_wake_fn wake);
 #define SCHED_CORE1_CLEAN_WAIT_US 150000U
 #define SCHED_CORE1_CLEAN_POLL_US 10U
-#define SCHED_SCANOUT_CLEAN_WAIT_US 100U
+#define SCHED_SCANOUT_CLEAN_WAIT_US 200U
 /* Core 0, before taking the PL310 lock. Only an acknowledged flush
  * returns 1. Otherwise use broadcast maintenance by address. */
 int scheduler_core1_try_clean_dcache(void);
@@ -378,7 +378,7 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_available_fn available,
 				      scheduler_core1_clean_publish_fn publish,
 				      scheduler_core1_clean_wait_fn wait,
-				      void *context, uint32_t spins);
+				      void *context, int scanout);
 /* Core 1's last record/heap writes precede this handshake. clean_cache must
  * complete a local L1 writeback (including DSB) before returning. On success
  * the caller must park without touching record or heap state again. */

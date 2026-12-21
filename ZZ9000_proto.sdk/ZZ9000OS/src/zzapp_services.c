@@ -325,8 +325,8 @@ struct zzapp_service_runtime {
 	 * shown, 0 before the first. Written and read under g_slot_state_lock
 	 * (a 64-bit word is not atomic on this core). */
 	uint64_t display_present_us;
-	/* AAR_DISPLAY_* the display was opened with, and the feature caps the
-	 * client granted (AAR_DISPCAP_WINDOW .. SCALED, bits 3 to 8). */
+	/* AAR_DISPLAY_* the display was opened with and the client capabilities
+	 * accepted at the most recent open or resize. */
 	uint32_t display_flags;
 	uint32_t display_caps;
 	/* The P96 screen a WINDOW or SCALED display's client named at open
@@ -5793,9 +5793,8 @@ static uint32_t token_address(uint32_t token)
 	return token != 0U ? token + zzapp_xport_env()->token_adjust : 0U;
 }
 
-/* The feature caps (AAR_DISPCAP_WINDOW .. SCALED) of a reply: only what the
- * open asked for and the client says it did. A resizable window and its close
- * gadget belong to a window, so they need the window to be granted. */
+/* Only features the app requested and the client granted. Resize and the
+ * close gadget require a window. */
 static uint32_t display_feature_caps(uint32_t flags_req, uint32_t reply)
 {
 	uint32_t caps = 0U;
@@ -5967,6 +5966,15 @@ static int display_bind(zzapp_rec_t *rec, uint32_t flags_req,
 		return AAR_E_INVAL;
 	} else {
 		state->display_back_owned = 0;
+		/* Only a two-buffer window can promise the old front as the
+		 * next back. Compare the validated card spans, not user aliases.
+		 * A scanout name in SPARE has already been taken out above. */
+		if ((c->flags & AAR_DISPCAP_RENDER_AHEAD) != 0U &&
+		    (caps & AAR_DISPCAP_WINDOW) != 0U &&
+		    (c->flags & AAR_DISPCAP_SCALED) == 0U &&
+		    (flags_req & AAR_DISPLAY_LATEST) == 0U && spare == 0U &&
+		    (front + bytes <= back || back + bytes <= front))
+			caps |= AAR_DISPCAP_RENDER_AHEAD;
 	}
 	if (source == front || source == back)
 		source = 0U;

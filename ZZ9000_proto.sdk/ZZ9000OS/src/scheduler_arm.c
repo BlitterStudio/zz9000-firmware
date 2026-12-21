@@ -18,7 +18,7 @@
 static taskq_shared_t *publish_shared;
 static uint32_t publish_doorbells;
 
-static void scheduler_publish_host_doorbell(void *unused)
+static void scheduler_send_doorbell(void *unused)
 {
   (void)unused;
   publish_doorbells++;
@@ -39,7 +39,7 @@ static void scheduler_core1_wake(taskq_shared_t *shared)
 {
   if (shared)
     (void)taskq_doorbell_request(&shared->service_pending,
-                                 scheduler_publish_host_doorbell, 0);
+                                 scheduler_send_doorbell, 0);
 }
 
 void scheduler_core1_publish(void)
@@ -96,18 +96,19 @@ void scheduler_core1_service_clean_request(void)
       clean_shared, scheduler_clean_host_cache, scheduler_clean_host_publish, 0);
 }
 
-static int scheduler_clean_wait_us(uint32_t budget)
+static int scheduler_clean_wait_for_worker(int scanout)
 {
   return scheduler_core1_clean_dcache_wait(
-      clean_shared, scheduler_clean_host_available, scheduler_clean_host_publish,
-      scheduler_clean_host_wait, 0, budget / SCHED_CORE1_CLEAN_POLL_US);
+      clean_shared, scheduler_clean_host_available,
+      scanout ? scheduler_send_doorbell : scheduler_clean_host_publish,
+      scheduler_clean_host_wait, 0, scanout);
 }
 
 int scheduler_core1_clean_dcache(void)
 {
   if (!clean_shared || !clean_shared->core1_alive)
     return 0;
-  return scheduler_clean_wait_us(SCHED_CORE1_CLEAN_WAIT_US);
+  return scheduler_clean_wait_for_worker(0);
 }
 #endif
 
@@ -1009,18 +1010,19 @@ static void scheduler_clean_wait(void *unused, uint32_t usecs)
   usleep(usecs);
 }
 
-static int scheduler_clean_wait_us(uint32_t budget)
+static int scheduler_clean_wait_for_worker(int scanout)
 {
   return scheduler_core1_clean_dcache_wait(
-      scheduler_shared(), scheduler_clean_available, scheduler_clean_publish,
-      scheduler_clean_wait, NULL, budget / SCHED_CORE1_CLEAN_POLL_US);
+      scheduler_shared(), scheduler_clean_available,
+      scanout ? scheduler_send_doorbell : scheduler_clean_publish,
+      scheduler_clean_wait, NULL, scanout);
 }
 
 int scheduler_core1_clean_dcache(void)
 {
   if (!scheduler_core1_available() || !scheduler_shared()->core1_alive)
     return 0;
-  int result = scheduler_clean_wait_us(SCHED_CORE1_CLEAN_WAIT_US);
+  int result = scheduler_clean_wait_for_worker(0);
 
   if (result != 0)
     printf("[sched] core 1 did not clean its cache; cold restart\n");
@@ -1235,6 +1237,9 @@ void scheduler_quiesce_for_reset(void)
 #if !defined(TASKQ_HOST_TEST) || defined(SCHEDULER_CLEAN_HOST_TEST)
 int scheduler_core1_try_clean_dcache(void)
 {
-  return scheduler_clean_wait_us(SCHED_SCANOUT_CLEAN_WAIT_US) == 0;
+  /* SEV alone cannot interrupt an app drawing the next frame. Ring SGI 15
+   * after publishing the ticket, independently of queued work. The worker
+   * still flushes at its normal safe point, never in the IRQ handler. */
+  return scheduler_clean_wait_for_worker(1) == 0;
 }
 #endif
