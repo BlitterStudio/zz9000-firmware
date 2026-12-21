@@ -1019,9 +1019,14 @@ copy behind the beam. For direct copies, `aar-run` estimates how long the
 card spends preparing the destination from the bitmap pitch, row width
 and height. It can shorten that estimate when even the longest recent
 copy leaves less time for preparation after transferring the pixels.
-It still uses the full copy time to predict when the last row will finish.
-To avoid catching up with the beam, it also allows for a fast pixel
-transfer even when the last few copies were slow.
+
+For large windows that fill most of each bitmap row, a slowdown while
+writing pixels can otherwise cost a refresh. If all eight recent direct
+copies were too quick to suggest a full cache walk, `aar-run` estimates
+the delay before the first write from the shortest copy, with extra time
+for jitter. It still uses the longest copy to predict when the last row
+will finish. To avoid catching up with the beam, it also allows for a
+fast pixel transfer even when the last few copies were slow.
 
 When an app requests a flip every other refresh (30 fps at 60 Hz), a
 direct copy can start a refresh early once a slow copy drops out of the
