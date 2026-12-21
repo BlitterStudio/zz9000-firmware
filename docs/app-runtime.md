@@ -1023,6 +1023,14 @@ It still uses the full copy time to predict when the last row will finish.
 To avoid catching up with the beam, it also allows for a fast pixel
 transfer even when the last few copies were slow.
 
+When an app requests a flip every other refresh (30 fps at 60 Hz), a
+direct copy can start a refresh early once a slow copy drops out of the
+timing samples. That can leave one frame on screen for one refresh and
+the next for three. After two consecutive intervals at this rate,
+`aar-run` normally defers an early copy by one refresh. It occasionally
+tries the earlier start so an app that waits for each flip can speed up.
+Moving the window vertically resets this pacing.
+
 After a late wake or a missed timing sample followed by a successful
 blank wait, `aar-run` checks the beam again before locking the window.
 If taking the layer and bitmap locks leaves too little time to start
