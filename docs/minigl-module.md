@@ -228,6 +228,13 @@ On every image a draw with all three on or all three off, and a colour clear
 with all three on, run on RasterIX whatever the mask says for alpha, which
 RGB565 does not store.
 
+### RasterIX depth writes
+
+A draw writes depth only when `GL_DEPTH_TEST` is enabled and the depth
+mask allows writes. A background drawn with the test disabled leaves the
+depth buffer intact. `glClear(GL_DEPTH_BUFFER_BIT)` still clears depth
+with the test disabled, unless `glDepthMask(GL_FALSE)` blocks the clear.
+
 ### RasterIX blend equations
 
 `GL_FUNC_ADD` blends on every RasterIX image. `GL_FUNC_SUBTRACT`,
