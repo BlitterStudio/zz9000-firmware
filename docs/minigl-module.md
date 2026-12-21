@@ -244,6 +244,11 @@ It still combines the textures in unit order and tests the resulting alpha
 before writing a pixel. This saves work on transparent layers such as fur
 without changing which draws run on RasterIX.
 
+The ARM reuses the same wrapped coordinates for both mip levels. For
+`GL_LUMINANCE_ALPHA`, it filters luminance once for red, green and blue
+and filters alpha separately. It still rounds each mip level before
+blending the two.
+
 ### RasterIX blend equations
 
 `GL_FUNC_ADD` blends on every RasterIX image. `GL_FUNC_SUBTRACT`,

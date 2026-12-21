@@ -333,6 +333,59 @@ static void assert_dual_texture_alpha(void)
     assert(pixel(32U, 24U) == 0x40201040U);
 }
 
+static void assert_luminance_alpha_mips(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+    const uint32_t base[] = {0x101010e0U, 0x90909060U, 0x505050a0U, 0xd0d0d020U};
+    const uint32_t grey = 0xc8c8c828U, colour = 0xc8287828U;
+
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    s.tex_env_mode[0] = GL_REPLACE;
+    minigl_raster_set_state(&s);
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 0U, 2U, 2U, base,
+                                      0, ZZ9K_MGL_TEXCLASS_LUM_ALPHA, 0x190aU, 0U));
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 1U, 1U, 1U, &grey,
+                                      0, ZZ9K_MGL_TEXCLASS_LUM_ALPHA, 0x190aU, 0U));
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+    minigl_raster_tex_params(1U, 0x2703U, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+
+    /* 18 repeats in 32 columns at v=0: mix (L=56, A=184)
+     * towards (L=200, A=40) with weight log2(1.125). */
+    mip_quad(0.5f, 18.0f);
+    assert(pixel(32U, 24U) == 0x505050a0U);
+
+    /* A differently classified next level must retain its green and blue. */
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 1U, 1U, 1U, &colour,
+                                      0, ZZ9K_MGL_TEXCLASS_RGBA, 0x1908U, 0U));
+    mip_quad(0.5f, 18.0f);
+    assert(pixel(32U, 24U) == 0x503543a0U);
+}
+
+static void assert_repeat_seam(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    s.tex_env_mode[0] = GL_REPLACE;
+    minigl_raster_set_state(&s);
+    put32(staging, 0xff0000ffU);
+    put32(staging + 4U, 0x00ff00ffU);
+    put32(staging + 8U, 0x0000ffffU);
+    minigl_raster_upload_texture(1U, 0U, 3U, 1U, ZZ9K_MGL_TEXFMT_RGBA8888, 0U, 12U);
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+
+    /* A small negative repeat rounds to 1.0. Nearest wraps to the first
+     * texel, while linear straddles the last and first texels. */
+    vertex(0U, 0, 0, 0, 0xffffffffU, -0x1p-30f, 0);
+    minigl_raster_tex_params(1U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0xff0000ffU);
+    minigl_raster_tex_params(1U, GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0x800080ffU);
+}
+
 static void assert_mipmaps(void)
 {
     ZZ9KMiniGLPacketSetState s = state();
@@ -1830,6 +1883,8 @@ int main(void)
     assert_fragment_extensions();
     assert_mipmaps();
     assert_dual_texture_alpha();
+    assert_luminance_alpha_mips();
+    assert_repeat_seam();
     assert_quake_charset_incomplete_mipmaps();
     assert_default_texture();
     assert_sampler_defaults();
