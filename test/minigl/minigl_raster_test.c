@@ -1600,6 +1600,13 @@ int main(void)
     minigl_raster_draw_arrays(GL_TRIANGLES, 0, VSTRIDE, 0, 3, 0);
     assert((pixel(W / 2U, H / 2U) & 0xff00ff00U) != 0U);
 
+    /* Each source-over product rounds independently. For green, rounding
+     * only after the sum would give 1 instead of round(128/255) + round(254/255). */
+    minigl_raster_clear(0x4000U, 0xff028001U, 0U);
+    vertex(0U, 0, 0, 0, 0xff017f80U, 0, 0);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0xff028040U);
+
     /* A depth-only draw still honors alpha rejection when every color channel is masked. */
     for (x = 0; x < 2U; ++x) {
         s = state();

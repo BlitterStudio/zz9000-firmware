@@ -1930,6 +1930,14 @@ static inline uint32_t factor4(uint16_t function, uint32_t source, uint32_t dest
     }
 }
 
+/* Apply mul8 independently to bytes 0 and 2, using two 16-bit products. */
+static inline uint32_t mul8_pair(uint32_t color, uint32_t factor)
+{
+    uint32_t p = (color & 0x00ff00ffU) * factor + 0x00800080U;
+    p += (p >> 8) & 0x00ff00ffU;
+    return (p >> 8) & 0x00ff00ffU;
+}
+
 /* Runs `expr` on each channel: s and d are the source and destination
  * bytes, sf and df their factors. */
 #define BLEND_BYTES(expr) \
@@ -1952,6 +1960,15 @@ static uint32_t blend(uint32_t source, uint32_t destination)
     uint32_t source_factor = 0U, destination_factor = 0U, out = 0U;
     uint16_t equation = g_state.blend_equation;
 
+    if (equation == GL_FUNC_ADD &&
+        g_state.blend_src == GL_SRC_ALPHA && g_state.blend_src_alpha == GL_SRC_ALPHA &&
+        g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA && g_state.blend_dst_alpha == GL_ONE_MINUS_SRC_ALPHA) {
+        uint32_t alpha = source & 0xffU, inverse = 255U - alpha;
+        /* Each rounded product is at most its factor, so the sums fit in bytes. */
+        uint32_t even = mul8_pair(source, alpha) + mul8_pair(destination, inverse);
+        uint32_t odd = mul8_pair(source >> 8, alpha) + mul8_pair(destination >> 8, inverse);
+        return even | (odd << 8);
+    }
     if (equation != GL_MIN && equation != GL_MAX) {
         source_factor = (factor4(g_state.blend_src, source, destination) & 0xffffff00U) |
             (g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 0xffU :
@@ -2006,9 +2023,7 @@ static uint32_t apply_fog(uint32_t color, float eye_distance)
     float r = (float)channel(fog_color, 24U) + ((float)channel(color, 24U) - (float)channel(fog_color, 24U)) * factor_value;
     float g = (float)channel(fog_color, 16U) + ((float)channel(color, 16U) - (float)channel(fog_color, 16U)) * factor_value;
     float b = (float)channel(fog_color, 8U) + ((float)channel(color, 8U) - (float)channel(fog_color, 8U)) * factor_value;
-    return rgba((uint8_t)(clamp01(r / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(g / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(b / 255.0f) * 255.0f + 0.5f),
+    return rgba((uint8_t)(r + 0.5f), (uint8_t)(g + 0.5f), (uint8_t)(b + 0.5f),
                 channel(color, 0U));
 }
 
@@ -2947,6 +2962,15 @@ static int fetch(uint16_t stride, uint32_t base, uint32_t index, Vertex *out)
     return 1;
 }
 
+static inline uint8_t round_byte(float value)
+{
+    if (!(value > 0.0f))
+        return 0U; /* Includes NaN. */
+    if (value >= 255.0f)
+        return 255U;
+    return (uint8_t)(value + 0.5f);
+}
+
 static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
                              float wa, float wb, float wc, float denominator)
 {
@@ -2960,7 +2984,7 @@ static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
         float value = (channel(a->color, shifts[index]) * wa * a->inv_w +
                        channel(b->color, shifts[index]) * wb * b->inv_w +
                        channel(c->color, shifts[index]) * wc * c->inv_w) / denominator;
-        out[index] = (uint8_t)(clamp01(value / 255.0f) * 255.0f + 0.5f);
+        out[index] = round_byte(value);
     }
     return rgba(out[0], out[1], out[2], out[3]);
 }
