@@ -665,6 +665,48 @@ static void test_polygon_stipple(void)
     printf("PASS: test_polygon_stipple\n");
 }
 
+/* Large enough for depth-free spans and a wrap in each stipple axis. */
+static void test_solid_spans(void)
+{
+    enum { side = 64 };
+    mw_ctx *c = mw_host_create(side, side);
+    uint8_t out[side * side * 4];
+    uint32_t stipple[33] = { 1 };
+    pk p;
+
+    /* Only the marked pixels may receive the subsequent masked XOR. */
+    for (int i = 0; i < 32; ++i)
+        stipple[i + 1] = (i == 3) ? 0x80000001U : 0U;
+    pk_init(&p);
+    pk_clear(&p, 1 | 2 | 4, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_SCISSOR, 1);
+    pk_box(&p, MW_SCISSOR_BOX, 1, 0, side - 2, side);
+    pk_state(&p, MW_POLYGON_STIPPLE, 33, stipple);
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x207, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_INCR);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){0, 0, 0, 0});
+    pk_full(&p, 0.0f, WHITE);
+    pk_state1(&p, MW_SCISSOR, 0);
+    stipple[0] = 0;
+    pk_state(&p, MW_POLYGON_STIPPLE, 33, stipple);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x202, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_KEEP);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 1, 0, 0});
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1506});
+    pk_full(&p, 0.0f, WHITE);
+    pk_begin(&p, MW_PRESENT, 0);
+    submit(c, &p);
+    assert(mw_host_readback_rgba8(c, out, sizeof(out)) == MW_STATUS_OK);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const uint8_t *px = out + ((side - 1 - y) * side + x) * 4;
+            int marked = (x == 31 || x == 32) && (y == 3 || y == 35);
+            assert(px[0] == (marked ? 255 : 0) && px[1] == (marked ? 0 : 255) && px[2] == 0);
+        }
+    mw_host_destroy(c);
+}
+
 static void test_accumulation(void)
 {
     const uint32_t accum_clear[4] = { F(0.25f), F(0.5f), F(0.75f), F(1.0f) };
@@ -1699,6 +1741,7 @@ int main(void)
     test_stencil();
     test_logic_op();
     test_polygon_stipple();
+    test_solid_spans();
     test_accumulation();
     test_texture_3d();
     test_draw_image();

@@ -2968,15 +2968,18 @@ static int backend_emit_state(MiniGLRixBackend *backend, RixCmdWriter *writer,
         state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_0;
     if (!backend_maps_state(&state, &fragment, &environment, &features))
         return 0;
-    /* A clear writes its colour straight to the buffer; fog belongs to draws. */
-    if (op->type != MINIGL_RIX_OP_DRAW)
+    /* RasterIX gates depth writes separately from the comparison. GL draws
+     * need both enabled, but a depth clear uses the write mask alone. */
+    if (op->type == MINIGL_RIX_OP_DRAW) {
+        if ((features & RIX_FEATURE_DEPTH) == 0U)
+            fragment.depth_mask = 0U;
+    } else {
         features &= ~RIX_FEATURE_FOG;
+    }
     if (backend->stencil_address != 0U) {
         /* The target has no alpha channel; an alpha-only mask must not
          * turn either RGB565 byte strobe on. */
         fragment.color_mask_a = (state.color_mask & 7U) != 0U;
-        if ((state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) == 0U)
-            fragment.depth_mask = 0U;
     }
     memset(&texture, 0, sizeof(texture));
     memset(&lod, 0, sizeof(lod));

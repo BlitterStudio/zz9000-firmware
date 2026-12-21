@@ -4708,11 +4708,11 @@ static uint32_t sec_bits(float value)
     return bits;
 }
 
-/* Each triangle with the register state in force when it was sent. */
-static void sec_decode(void)
+/* Decode each triangle's register state and count unmasked depth clears. */
+static unsigned sec_decode(void)
 {
     uint32_t reg[32];
-    unsigned i = 0U;
+    unsigned i = 0U, depth_clears = 0U;
 
     memset(reg, 0, sizeof(reg));
     s_sec_tri_count = 0U;
@@ -4748,9 +4748,14 @@ static void sec_decode(void)
         } else if (op == RIX_OP_TEXTURE_STREAM) {
             i += 1U + (command & 0x7ffffU);
         } else {
-            ++i; /* a framebuffer command or parser padding */
+            const uint32_t clear = RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_DEPTH;
+            if (op == RIX_OP_FRAMEBUFFER && (command & clear) == clear &&
+                (reg[RIX_REG_FRAGMENT_PIPELINE] & (1U << 14)) != 0U)
+                ++depth_clears;
+            ++i;
         }
     }
+    return depth_clears;
 }
 
 static void sec_state(mw_ctx *c, uint32_t key, const uint32_t *words, unsigned count)
@@ -4872,7 +4877,7 @@ static const struct sec_vertex s_sec_quad[6] = {
 };
 
 struct sec_result {
-    unsigned hardware, software;
+    unsigned hardware, software, depth_clears;
     uint32_t reason;
 };
 
@@ -4892,7 +4897,7 @@ static struct sec_result sec_capture_end(mw_ctx *c)
     result.hardware = minigl_raster_draws_hardware();
     result.software = minigl_raster_draws_software();
     result.reason = minigl_raster_first_fallback_reason();
-    sec_decode();
+    result.depth_clears = sec_decode();
     assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
     return result;
 }
@@ -5034,6 +5039,35 @@ static void sec_depth_setup(mw_ctx *c, int depth_test, uint32_t func, int mask)
     wrap_state(c, MW_DEPTH_MASK, (uint32_t)mask);
 }
 
+/* Trio clears depth and paints a background with the test off. Only the
+ * clear and the subsequent depth-tested geometry may write Z. */
+static void test_rasterix_background_preserves_depth(void)
+{
+    mw_ctx *c = wrap_open(0U);
+    uint8_t clear[24] = {0};
+    struct sec_result r;
+
+    sec_depth_setup(c, 0, 0x0203U /* GL_LEQUAL */, 1);
+    sec_capture_begin();
+    mw_put_be32(clear, 2U);
+    mw_put_bef(clear + 20, 1.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    sec_draw(c, s_sec_quad, 3U);
+    wrap_state(c, MW_DEPTH_TEST, 1U);
+    sec_draw(c, s_sec_quad, 3U);
+    r = sec_capture_end(c);
+
+    sec_expect_hardware(&r, 2U, "background then geometry");
+    assert(r.depth_clears == 1U);
+    assert(s_sec_tri_count == 2U);
+    assert((s_sec_tri[0].feature & RIX_FEATURE_DEPTH) == 0U);
+    assert(sec_depth_mask(&s_sec_tri[0]) == 0U);
+    assert(sec_writes_depth(&s_sec_tri[1]));
+    assert(sec_depth_func(&s_sec_tri[1]) == RIX_FUNC_LEQUAL);
+    wrap_close(c);
+    printf("PASS: test_rasterix_background_preserves_depth\n");
+}
+
 /* Pass order and pass state for every depth function, with and without
  * depth writes. A secondary draw always alternates A and B. With depth
  * writes, LEQUAL, GEQUAL, EQUAL and ALWAYS run A, then B with EQUAL. LESS,
@@ -5081,9 +5115,9 @@ static void test_rasterix_secondary_two_passes(void)
         sec_expect_hardware(&r, 1U, cases[index].name);
         sec_expect_order(cases[index].name, cases[index].b_first ? "BABA" : "ABAB");
         a = &s_sec_tri[cases[index].b_first ? 1U : 0U];
-        if (cases[index].depth_test &&
-            (sec_depth_func(a) != cases[index].rix_func ||
-             sec_depth_mask(a) != (unsigned)cases[index].mask)) {
+        if (((a->feature & RIX_FEATURE_DEPTH) != 0U) != cases[index].depth_test ||
+            (cases[index].depth_test && sec_depth_func(a) != cases[index].rix_func) ||
+            sec_depth_mask(a) != (unsigned)(cases[index].depth_test && cases[index].mask)) {
             fprintf(stderr, "FAIL %s: pass A fragment=%08x\n", cases[index].name,
                     (unsigned)a->fragment);
             assert(0);
@@ -8097,6 +8131,7 @@ int main(void)
     test_rasterix_lod_level_redefinition();
     test_rasterix_wrap_incomplete_chain();
     test_rasterix_lod_alpha_loss_in_selected_level();
+    test_rasterix_background_preserves_depth();
     test_rasterix_secondary_two_passes();
     test_rasterix_secondary_single_colour_is_one_pass();
     test_rasterix_secondary_textured_and_combine();

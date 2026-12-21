@@ -2027,10 +2027,13 @@ static const uint32_t *fill_stipple(void)
 }
 
 /* Window row y counts from the bottom; the target's rows from the top. */
-static inline int stipple_keeps(int x, int y)
+static inline uint32_t stipple_row(int y)
 {
-    uint32_t row = g_stipple[((uint32_t)g_buffers.height - 1U - (uint32_t)y) & 31U];
+    return g_stipple[((uint32_t)g_buffers.height - 1U - (uint32_t)y) & 31U];
+}
 
+static inline int stipple_keeps(int x, uint32_t row)
+{
     return (int)((row >> (31U - ((uint32_t)x & 31U))) & 1U);
 }
 
@@ -2136,7 +2139,7 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
 
     if (x < 0 || y < 0 || x >= g_buffers.width || y >= g_buffers.height ||
         z < 0.0f || z > 1.0f || !fragment_in_scissor(x, y) ||
-        (g_stipple && !stipple_keeps(x, y)))
+        (g_stipple && !stipple_keeps(x, stipple_row(y))))
         return 0;
     index = (uint32_t)y * g_buffers.width + (uint32_t)x;
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) {
@@ -4702,7 +4705,10 @@ static int solid_triangle_color(const Vertex *a, const Vertex *b, const Vertex *
  * the whole row, the stipple, stencil and colour write per pixel. */
 static void solid_span(int y, int left, int right, uint32_t color)
 {
-    uint32_t index;
+    const uint32_t mask = g_state.color_mask & 0xfU;
+    const int stencil = g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL;
+    const int logic = g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP;
+    uint32_t index, row;
     int x;
 
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
@@ -4720,13 +4726,41 @@ static void solid_span(int y, int left, int right, uint32_t color)
         !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
                  g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
         return;
+    if (left > right || (!mask && !stencil))
+        return;
+    row = g_stipple ? stipple_row(y) : UINT32_MAX;
+    if (!row)
+        return;
+
+    /* With a fixed source, each bit of a logic op is a function of one
+     * destination bit. Its outputs for 0 and 1 give (dst & change) ^ base.
+     * Converted attachments need the operation at their own bit widths. */
+    const int direct = !g_buffers.convert_color &&
+                       (logic || !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND));
+    uint32_t *target = g_buffers.color;
+    uint32_t base = color, change = 0U;
+    if (direct && mask) {
+        uint32_t ones = color;
+        if (logic) {
+            base = logic_op(g_mw_state->logic_op, color, 0U);
+            ones = logic_op(g_mw_state->logic_op, color, UINT32_MAX);
+        }
+        base = mask_color(0U, base);
+        change = mask_color(UINT32_MAX, ones) ^ base;
+    }
+
     index = (uint32_t)y * g_buffers.width + (uint32_t)left;
     for (x = left; x <= right; ++x, ++index) {
-        if (g_stipple && !stipple_keeps(x, y))
+        if (!stipple_keeps(x, row))
             continue;
-        if ((g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL) && !fragment_stencil(index, 0U))
+        if (stencil && !fragment_stencil(index, 0U))
             continue;
-        fragment_store(index, 0U, color);
+        if (!mask)
+            continue;
+        if (direct)
+            target[index] = change ? (target[index] & change) ^ base : base;
+        else
+            store_shaded_color(target + index, color, mask, logic);
     }
 }
 
