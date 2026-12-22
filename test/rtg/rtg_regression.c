@@ -1177,6 +1177,71 @@ static void test_p2d(void)
 	check_frame("p2d_rect invert native");
 }
 
+/* All sixteen minterms of a planar blit to a 15-, 16- or 32-bit bitmap. The
+ * source and destination combine as palette indexes of the source's depth;
+ * INVERT works on the pixel value and DST draws nothing. The destination
+ * holds palette colours, so each pixel has one index. */
+static void test_p2d_minterms(void)
+{
+	enum {
+		N_W = 37,
+		N_H = 12,
+		N_PITCH = 8,
+		N_X = 9,
+		N_Y = 5,
+		N_BYTES = 256 * 4 + 8 * N_PITCH * N_H,
+	};
+	static const uint32_t formats[] = { MNTVA_COLOR_16BIT565,
+		MNTVA_COLOR_15BIT, MNTVA_COLOR_32BIT };
+	static const uint8_t depths[] = { 1, 4, 8 };
+	static uint32_t data[N_BYTES / 4];
+	uint32_t *pal = data;
+	uint8_t *planes = (uint8_t *)data + 256 * 4;
+
+	for (unsigned f = 0; f < 3; f++) {
+		uint32_t fmt = formats[f];
+		uint32_t color_mask = fmt == MNTVA_COLOR_32BIT ? 0x00ffffffu : 0xffffu;
+
+		/* At 15 and 16 bits only the low half of an entry is defined. */
+		for (uint32_t i = 0; i < 256; i++)
+			pal[i] = fmt == MNTVA_COLOR_32BIT ? 0xff000000u | i * 0x00010307u :
+				(0xa5c3u ^ i) << 16 | (0x1000u + i * 37u);
+
+		for (unsigned p = 0; p < sizeof(depths); p++) {
+			uint8_t depth = depths[p];
+			uint8_t index_mask = (uint8_t)((1u << depth) - 1u);
+
+			make_planar(planes, depth, N_PITCH, N_H, 0x5200 + f * 8 + p);
+			for (unsigned op = 0; op < 16; op++) {
+				char name[80];
+
+				seed_frame(0x5300 + op);
+				for (int y = N_Y; y < N_Y + N_H; y++) {
+					for (int x = N_X; x < N_X + N_W; x++) {
+						uint8_t dst = (uint8_t)(x * 7 + y * 3) & index_mask;
+						uint8_t src = ref_planar_pixel(planes, depth, 0xff,
+							N_PITCH, N_H, 3, 0, x - N_X, y - N_Y, 0);
+						uint32_t px = pal[dst];
+
+						put_pixel(actual_fb, FB_PITCH_WORDS, x, y, fmt, px);
+						if (op == MINTERM_INVERT)
+							px ^= color_mask;
+						else if (op != MINTERM_DST)
+							px = pal[ref_minterm_byte((uint8_t)op, src, dst) &
+								index_mask];
+						put_pixel(expected_fb, FB_PITCH_WORDS, x, y, fmt, px);
+					}
+				}
+				p2d_rect(3, 0, N_X, N_Y, N_W, N_H, (uint8_t)op, depth, 0xff,
+					0xff, color_mask, N_PITCH, (uint8_t *)data, fmt);
+				snprintf(name, sizeof(name), "p2d_rect minterm %u, format %u, %u planes",
+					op, (unsigned)fmt, depth);
+				check_frame(name);
+			}
+		}
+	}
+}
+
 /* The bit of the OP_P2D_MASK mask plane for destination pixel (x, y) of a
  * blit from sx: the plane after min(planes, 8) source planes, addressed
  * like them. */
@@ -2516,6 +2581,7 @@ static void run_tests(void)
 	test_lines_pattern();
 	test_planar();
 	test_p2d();
+	test_p2d_minterms();
 	test_p2d_mask();
 	test_template();
 	test_pattern();
