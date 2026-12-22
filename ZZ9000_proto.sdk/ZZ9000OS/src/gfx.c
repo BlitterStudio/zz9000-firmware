@@ -585,6 +585,50 @@ static int copy_rects_overlap(const uint32_t* dst, uint32_t dst_pitch,
 	return d_lo < s_hi && s_lo < d_hi;
 }
 
+#ifdef __ARM_NEON__
+/* Load the entire burst before writing any of it: the shift can be one byte. */
+static inline void move_burst(uint8_t *dst, const uint8_t *src)
+{
+	uint8x16_t a = vld1q_u8(src);
+	uint8x16_t b = vld1q_u8(src + 16);
+	uint8x16_t c = vld1q_u8(src + 32);
+	uint8x16_t d = vld1q_u8(src + 48);
+	vst1q_u8(dst, a);
+	vst1q_u8(dst + 16, b);
+	vst1q_u8(dst + 32, c);
+	vst1q_u8(dst + 48, d);
+}
+#endif
+
+static inline void move_pixels(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+#ifdef __ARM_NEON__
+	if ((uintptr_t)dst - (uintptr_t)src < bytes) {
+		while (bytes >= 64) {
+			bytes -= 64;
+			if (bytes >= 128) {
+				__builtin_prefetch(src + bytes - 128);
+				__builtin_prefetch(src + bytes - 96);
+			}
+			move_burst(dst + bytes, src + bytes);
+		}
+	} else {
+		while (bytes >= 64) {
+			if (bytes > 160) {
+				__builtin_prefetch(src + 128);
+				__builtin_prefetch(src + 160);
+			}
+			move_burst(dst, src);
+			dst += 64;
+			src += 64;
+			bytes -= 64;
+		}
+	}
+#endif
+	if (bytes)
+		memmove(dst, src, bytes);
+}
+
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	if (w == 0 || h == 0)
@@ -592,13 +636,12 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 
 	if (!clamp_rect_to_fb_bounds(rect_x1, &w, rect_y1, &h, color_format))
 		return;
-	if (!copy_src_ok(sp_src, src_pitch, rect_sx, rect_sy, w, h,
-		bytes_per_pixel(color_format)))
+	uint32_t bpp = bytes_per_pixel(color_format);
+	if (!copy_src_ok(sp_src, src_pitch, rect_sx, rect_sy, w, h, bpp))
 		return;
 
 	uint32_t* dp = fb + (rect_y1 * fb_pitch);
 	uint32_t* sp = sp_src + (rect_sy * src_pitch);
-	uint16_t rect_y2 = rect_y1 + h - 1;
 	uint8_t mask = 0xFF; // Perform mask handling, just in case we get a FillRectComplete at some point.
 	uint32_t color_mask = 0x00FFFFFF;
 
@@ -606,55 +649,47 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 	uint32_t fg_color = 0;
 
 	int32_t line_step_d = fb_pitch, line_step_s = src_pitch;
-	int8_t x_reverse = 0;
 
-	/* Copies that do not overlap, which include every BlitRectNoMaskComplete
-	 * between two bitmaps (a window present from an off-screen bitmap), go
-	 * top-down and left to right, the order the output scans. Only an
-	 * overlapping copy within one bitmap needs the order its coordinates
-	 * give, so that no source pixel is overwritten before it is read. */
-	if (copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src, src_pitch,
-		rect_sx, rect_sy, w, h, bytes_per_pixel(color_format))) {
-		if (rect_sy < rect_y1) {
-			line_step_d = -fb_pitch;
-			dp = fb + (rect_y2 * fb_pitch);
-			line_step_s = -src_pitch;
-			sp = sp_src + ((rect_sy + h - 1) * src_pitch);
+	/* Keep disjoint bitmap presents in scan order. Packed scrolls are
+	 * one contiguous move; never include padding in that move. */
+	int overlap = copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src,
+		src_pitch, rect_sx, rect_sy, w, h, bpp);
+	size_t bytes = w * bpp;
+	if (overlap && draw_mode == MINTERM_SRC && fb_pitch == src_pitch) {
+		uint8_t *dst = (uint8_t *)dp + rect_x1 * bpp;
+		const uint8_t *src = (uint8_t *)sp + rect_sx * bpp;
+		if (dst == src)
+			return;
+		if (bytes == framebuffer_row_bytes()) {
+			move_pixels(dst, src, bytes * h);
+			return;
 		}
+	}
 
-		if (rect_sx < rect_x1) {
-			x_reverse = 1;
-		}
+	if (overlap && rect_sy < rect_y1) {
+		line_step_d = -line_step_d;
+		dp += (h - 1) * fb_pitch;
+		line_step_s = -line_step_s;
+		sp += (h - 1) * src_pitch;
 	}
 
 	if (draw_mode == MINTERM_SRC) {
-		for (uint16_t y_line = 0; y_line < h; y_line++) {
-			switch(color_format) {
-				case MNTVA_COLOR_8BIT:
-					if (!x_reverse)
-						memcpy((uint8_t *)dp + rect_x1, (uint8_t *)sp + rect_sx, w);
-					else
-						memmove((uint8_t *)dp + rect_x1, (uint8_t *)sp + rect_sx, w);
-					break;
-				case MNTVA_COLOR_16BIT565:
-				case MNTVA_COLOR_15BIT:
-					if (!x_reverse)
-						memcpy((uint16_t *)dp + rect_x1, (uint16_t *)sp + rect_sx, w * 2);
-					else
-						memmove((uint16_t *)dp + rect_x1, (uint16_t *)sp + rect_sx, w * 2);
-					break;
-				case MNTVA_COLOR_32BIT:
-					if (!x_reverse)
-						memcpy(dp + rect_x1, sp + rect_sx, w * 4);
-					else
-						memmove(dp + rect_x1, sp + rect_sx, w * 4);
-					break;
-			}
+		/* Rows run bottom-up for downward scrolls, but a burst only
+		 * has to run backwards if the two spans in this row overlap. */
+		for (;;) {
+			uint8_t *dst = (uint8_t *)dp + rect_x1 * bpp;
+			const uint8_t *src = (uint8_t *)sp + rect_sx * bpp;
+			if (overlap)
+				move_pixels(dst, src, bytes);
+			else
+				memcpy(dst, src, bytes);
+			if (--h == 0)
+				break;
 			dp += line_step_d;
 			sp += line_step_s;
 		}
-	}
-	else {
+	} else {
+		int x_reverse = overlap && rect_sx < rect_x1;
 		for (uint16_t y_line = 0; y_line < h; y_line++) {
 			if (x_reverse) {
 				for (int32_t x = (int32_t)w - 1; x >= 0; x--) {
