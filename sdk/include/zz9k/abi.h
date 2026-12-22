@@ -109,6 +109,14 @@ typedef struct ZZ9KMediaClock {
 #define ZZ9K_CFG_KEY_BUILD_ID_LO    44U
 #define ZZ9K_CFG_KEY_BUILD_DIRTY    45U
 
+/*
+ * Scroll copy profile, query only: how the firmware moves overlapping plain
+ * blits. ZZ9K_SCROLL_COPY_PROFILE_BURST means 64-byte NEON bursts. Firmware
+ * without the key reports it absent.
+ */
+#define ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE 46U
+#define ZZ9K_SCROLL_COPY_PROFILE_BURST   1U
+
 #define ZZ9K_INTERRUPT_ETH          0x0001U
 #define ZZ9K_INTERRUPT_AUDIO        0x0002U
 #define ZZ9K_INTERRUPT_VBLANK       0x0004U

@@ -2999,6 +2999,11 @@ int main() {
 						/* OP_P2D_MASK is in this image. */
 						value = ZZ_P2D_MASK_ABI;
 						present = 1;
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE) {
+						/* gfx.c in this image has the burst scroll copy */
+						value = ZZ_SCROLL_COPY_PROFILE;
+						present = 1;
 					} else if (config_query_key >=
 					           ZZ_CONFIG_KEY_VCAP_GEOMETRY_REQUEST_WIDTH &&
 					           config_query_key <=
