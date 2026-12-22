@@ -1148,6 +1148,41 @@ static void test_fastram_colon_key_with_equals_poison(void) {
     CHECK(zz_config_fastram_enabled());
 }
 
+static void test_rasterix_clock_key(void) {
+    char buf[256];
+
+    /* absent: the hardware default (auto) is left alone */
+    zz_config_reset();
+    CHECK(!zz_config_get()->rasterix_clock_present);
+    CHECK(zz_config_get()->rasterix_clock == 0);
+
+    CHECK(parse_str("RasterIX_Clock = ON\n") == 1);
+    CHECK(zz_config_get()->rasterix_clock_present &&
+          zz_config_get()->rasterix_clock == 1);
+    CHECK(parse_str("rasterix_clock = auto\n") == 1);
+    CHECK(zz_config_get()->rasterix_clock_present &&
+          zz_config_get()->rasterix_clock == 0);
+
+    /* only auto and on: a rejected value leaves the key absent, or keeps
+     * the earlier line */
+    zz_config_reset();
+    CHECK(parse_str("rasterix_clock = off\nrasterix_clock = 1\n") == 0);
+    CHECK(!zz_config_get()->rasterix_clock_present);
+    CHECK(parse_str("rasterix_clock = on\nrasterix_clock = gated\n") == 1);
+    CHECK(zz_config_get()->rasterix_clock == 1);
+
+    /* the audio save's regenerated file keeps both settings */
+    for (int on = 0; on <= 1; on++) {
+        zz_config_reset();
+        parse_str(on ? "rasterix_clock = on\n" : "rasterix_clock = auto\n");
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        zz_config_reset();
+        CHECK(zz_config_parse(buf, (unsigned)strlen(buf)) == 1);
+        CHECK(zz_config_get()->rasterix_clock_present &&
+              zz_config_get()->rasterix_clock == on);
+    }
+}
+
 static void test_sample_file_under_budget(void) {
     /* the shipped sample must fit the 4 KiB parse budget and ships
      * fast_ram commented out (fail-closed default) */
@@ -1199,6 +1234,7 @@ int main(void) {
     test_fastram_bak_recovery();
     test_fastram_query_and_outcome();
     test_fastram_emit_round_trip();
+    test_rasterix_clock_key();
     test_sample_file_under_budget();
 
     if (failures) {

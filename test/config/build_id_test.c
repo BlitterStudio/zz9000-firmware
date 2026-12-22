@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "build_id.h"
 #include "zz_config.h"
+#include "zz_regs.h"
 #include "../../sdk/include/zz9k/abi.h"
 
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_HI == 42, "build id high word key");
@@ -20,6 +21,11 @@ _Static_assert(ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE == 46,
 _Static_assert(ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE ==
                ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE,
                "SDK and firmware scroll copy profile keys differ");
+_Static_assert(ZZ_CONFIG_KEY_RASTERIX_CLOCK == 47, "RasterIX clock key");
+_Static_assert(ZZ9K_CFG_KEY_RASTERIX_CLOCK == ZZ_CONFIG_KEY_RASTERIX_CLOCK,
+               "SDK and firmware RasterIX clock keys differ");
+_Static_assert(ZZ9K_REG_RASTERIX_CLOCK == REG_ZZ_RASTERIX_CLOCK,
+               "SDK and firmware RasterIX clock registers differ");
 
 static int failures = 0;
 static int checks = 0;

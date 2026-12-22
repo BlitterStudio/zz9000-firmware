@@ -289,6 +289,22 @@ minterms. It carries no timing data. Older firmware reports it as absent
 (value 0, flag 0), including builds that have the burst copy but predate the
 key.
 
+## Reading and changing the RasterIX clock
+
+Write key 47 (`ZZ9K_CFG_KEY_RASTERIX_CLOCK`) to 0xE8, then read the value
+at 0xE8 and the presence flag at 0xEA. Use 16-bit accesses and keep the
+three accesses together under `Forbid()` and `Permit()`. A zero flag means
+the firmware or FPGA lacks clock control. Do not write the clock register
+in that case.
+
+Bit 0 of the value is 1 for Always on and 0 for Auto. Bit 1 is 1 while
+the renderer sleeps. Bits 15:2 count wakes modulo 16384 since FPGA reset.
+Reading status does not wake the renderer.
+
+Write a 16-bit 0 (Auto) or 1 (Always on) at board offset 0x138
+(`ZZ9K_REG_RASTERIX_CLOCK`) to switch modes without interrupting rendering.
+This does not change the [saved setting](configuration.md).
+
 ## Fixed arena and codec slots
 
 The [memory map](memory-map.md) reserves the module image arena separately

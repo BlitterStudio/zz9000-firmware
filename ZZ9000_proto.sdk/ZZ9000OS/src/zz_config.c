@@ -438,6 +438,13 @@ static int apply_key(const char *key, const char *value) {
 		cfg.video_overlay_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "rasterix_clock")) {
+		if (token_eq(value, "auto")) cfg.rasterix_clock = 0;
+		else if (token_eq(value, "on")) cfg.rasterix_clock = 1;
+		else return -1;
+		cfg.rasterix_clock_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "fast_ram")) {
 		int v = parse_onoff(value);
 		if (v < 0) {
@@ -1308,6 +1315,9 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			cfg.offscreen_bitmaps ? "on" : "off");
 	if (cfg.video_overlay_present)
 		EMIT("video_overlay = %s\n", cfg.video_overlay ? "on" : "off");
+	if (cfg.rasterix_clock_present)
+		EMIT("rasterix_clock = %s\n",
+			cfg.rasterix_clock ? "on" : "auto");
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");
 	if (cfg.mac_present)

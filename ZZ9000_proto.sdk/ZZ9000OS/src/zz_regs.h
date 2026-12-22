@@ -239,6 +239,10 @@ enum zz_reg_offsets {
    * the other fields from the window copy registers), read 32-bit status.
    * Z3 only. */
   REG_ZZ_AAR_SCALE_TARGET          = 0x134,
+  /* RasterIX clock policy, write 16-bit: 0 = auto (the renderer clock stops
+   * while idle), 1 = always on; other values are ignored. Z3 only. Check
+   * ZZ_CONFIG_KEY_RASTERIX_CLOCK first; it also reads the state back. */
+  REG_ZZ_RASTERIX_CLOCK            = 0x138,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U

@@ -1336,6 +1336,17 @@ int main() {
 	zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_STANDARD);
 #endif
 
+	if (zz_config_get()->rasterix_clock_present) {
+		// After the boot caps probe, which tells whether the bitstream
+		// has the clock control; without it nothing is written.
+		const struct zz_config *cfg = zz_config_get();
+
+		printf("[CFG] rasterix clock: %s%s\n",
+		       cfg->rasterix_clock ? "on" : "auto",
+		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
+		       "" : " unsupported by bitstream");
+	}
+
 	video_state = video_init();
 
 	if (zz_config_get()->scanline_mode_present ||
@@ -2661,6 +2672,13 @@ int main() {
 						}
 					}
 					break;
+				case REG_ZZ_RASTERIX_CLOCK:
+					/* Live clock policy, read back through
+					 * ZZ_CONFIG_KEY_RASTERIX_CLOCK. */
+					if (z3)
+						(void)zzm_minigl_rasterix_clock_set(zdata);
+					break;
+
 				case REG_ZZ_AAR_SCALE_TARGET:
 					if (z3) {
 						struct aar_scale_target target;
@@ -2994,6 +3012,13 @@ int main() {
 						/* The gamma an Amiga reset restores, same
 						 * 0 = no LUT stage convention as key 35. */
 						value = video_gamma_boot_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
+						/* live CSR state, Zorro III only */
+						value = 0;
+						if (z3)
+							value = zzm_minigl_rasterix_clock_query(
+								&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_P2D_MASK) {
 						/* OP_P2D_MASK is in this image. */

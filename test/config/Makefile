@@ -25,6 +25,7 @@ $(BUILD_DIR)/boot_order_test: boot_order_test.c
 
 $(BUILD_DIR)/build_id_test: build_id_test.c $(SRC_DIR)/build_id.c \
 		$(SRC_DIR)/build_id.h $(SRC_DIR)/zz_config.h \
+		$(SRC_DIR)/zz_regs.h $(SRC_DIR)/zz_custom_mode.h \
 		../../sdk/include/zz9k/abi.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ build_id_test.c $(SRC_DIR)/build_id.c
