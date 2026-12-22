@@ -79,17 +79,18 @@ a bug and stops the core on an undefined instruction. The record's bytes stay
 readable after the free, so a record freed after a successful select is
 harmless to the rest of that visit.
 
-The core 0 poll runs on every main-loop pass, so with no app on the card its
-cost is the cost of the empty sweep. It finds the next record that is not
-`FREE` with `zzapp_rec_next_allocated`: one byte load for each `FREE` record,
-and one acquire barrier for the record it returns, so what the walk then reads
-of that record is ordered as after `zzapp_rec_state`. The poll visits every
-allocated record on every pass, whatever its state (`CLAIMED`, `LIVE`,
-`RETIRING`, `RECLAIMED`), and expires claims and ages the core 1 heartbeat
-even with no app running. On one card with 231 records and no app (one bench
-build, a 30 s ZZPlay clip, default task priorities, no audio underruns), the
-idle poll took 3.3 us per pass, the scheduler section 4.0 us and the
-main-loop pass 8.0 us.
+The core 0 poll runs from the main loop's housekeeping timer, every 50 us
+(`ZORRO_HK_US` in `main.c`) or on the first pass after that, so with no app on
+the card its cost is the cost of the empty sweep. It finds the next record that
+is not `FREE` with `zzapp_rec_next_allocated`: one byte load for each `FREE`
+record, and one acquire barrier for the record it returns, so what the walk
+then reads of that record is ordered as after `zzapp_rec_state`. The poll
+visits every allocated record each time it runs, whatever its state (`CLAIMED`,
+`LIVE`, `RETIRING`, `RECLAIMED`), and expires claims and ages the core 1
+heartbeat even with no app running. On one card with 231 records and no app
+(one bench build from before the timer, a 30 s ZZPlay clip, default task
+priorities, no audio underruns), the idle poll took 3.3 us per pass, the
+scheduler section 4.0 us and the main-loop pass 8.0 us.
 
 The core 0 main loop scans the mailbox request ring on a register event (IRQ
 acknowledge, doorbell and so on), on every 256th idle pass, and on an idle

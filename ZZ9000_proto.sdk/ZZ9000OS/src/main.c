@@ -1672,6 +1672,10 @@ int main() {
 	 * between only read the Zorro state and serve the request. */
 	XTime hk_last_run = 0;
 	int hk_saw_request = 0;
+	/* Set by a timed pass and cleared by the idle pass that has run the
+	 * background work: a timed pass that serves a request leaves it to the
+	 * next idle pass, not to the next timed one. */
+	int bg_due = 0;
 
 	while (1) {
 		/* Timer read of this pass, taken once at the top; the module
@@ -1683,6 +1687,7 @@ int main() {
 		XTime_GetTime(&module_now);
 		hk_due = (module_now - hk_last_run) >= ZORRO_HK_TICKS;
 		if (hk_due) {
+		bg_due = 1;
 		hk_last_run = module_now;
 		watchdog_kick();
 		core1_console_drain();
@@ -3158,7 +3163,7 @@ int main() {
 				usb_proxy_poll_deferred_command();
 			/* Sideband ISO/QUERY_CAPS commands also run while a control or
 			 * bulk transfer is in flight, as realtime audio needs them. */
-			if (hk_due &&
+			if (bg_due &&
 			    ((!usb_proxy_pending &&
 			      usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
 			     usb_proxy_deferred_command ==
@@ -3285,10 +3290,11 @@ int main() {
 						(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 0U);
 			}
 
-			/* Background work of an idle pass, on the housekeeping timer
-			 * too: an idle pass that only looks for events is over before
-			 * the next Zorro request has to wait for it. */
-			if (hk_due) {
+			/* Background work of an idle pass, once per run of the
+			 * housekeeping timer: an idle pass that only looks for events
+			 * is over before the next Zorro request has to wait for it. */
+			if (bg_due) {
+			bg_due = 0;
 			{
 				// service the ethernet state machine every 10 ms; the old
 				// idle-iteration counter left it starved for seconds
@@ -3312,7 +3318,7 @@ int main() {
 			// render the wavetable voice engine into its fabric slot
 			// and drain its command ring; no-op without a session
 			audio_voice_session_poll();
-			} /* hk_due */
+			} /* bg_due */
 
 			if (sdk_mailbox_register_events) {
 				uint32_t events = sdk_mailbox_register_events;
@@ -3500,7 +3506,8 @@ int main() {
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post
-		 * their deferred completions EVERY iteration -- so results reach the
+		 * their deferred completions on the housekeeping timer (ZORRO_HK_US),
+		 * whether or not the pass served a request -- so results reach the
 		 * Amiga promptly even while display-load Zorro traffic keeps core 0 in
 		 * the write/read branches (exactly the contention case we offload for).
 		 * The queue is opcode-agnostic; Phase 1 feeds it the crypto service,
@@ -3511,7 +3518,7 @@ int main() {
 		if (writereq || readreq)
 			hk_saw_request = 1;
 		if (hk_due) {
-		scheduler_core0_poll(hk_saw_request, 0);
+		scheduler_core0_poll((writereq || readreq) ? 1 : 0, 0);
 		/* The voice poll only runs when no request was pending (see
 		 * above): under steady Zorro traffic it polls here, rate
 		 * limited to once per 2 ms. */
