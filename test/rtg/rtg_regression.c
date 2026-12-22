@@ -893,6 +893,45 @@ static void test_copy(void)
 	check_frame("copy_rect masked 8 same-row overlap");
 }
 
+/* Scrolls at every row width up to 330 bytes, at each alignment of the row
+ * start and by small distances either way: the copy handles the ends of a
+ * row, its middle and rows that overlap themselves in separate steps. */
+static void test_copy_row_shapes(void)
+{
+	static uint32_t before[FB_WORDS];
+	static const int8_t shifts[][2] = { { 0, 1 }, { 0, -1 }, { 1, 0 }, { -1, 0 },
+		{ 4, 0 }, { -4, 0 }, { 15, 0 }, { -15, 0 }, { 16, 0 }, { 63, 0 },
+		{ -63, 0 }, { 65, 0 }, { 3, 1 }, { -3, 1 }, { 7, -1 } };
+	const uint8_t *from = (const uint8_t *)before;
+	const size_t pitch = FB_PITCH_WORDS * sizeof(uint32_t);
+	unsigned cases = 0;
+
+	for (unsigned s = 0; s < sizeof(shifts) / sizeof(shifts[0]); s++) {
+		for (uint16_t x = 64; x < 80; x++) {
+			for (uint16_t w = 1; w <= 330; w++) {
+				uint16_t dx = (uint16_t)(x + shifts[s][0]);
+				uint16_t dy = (uint16_t)(5 + shifts[s][1]);
+
+				if (cases++ % 64 == 0)
+					seed_frame(0x2300 + cases);
+				memcpy(before, expected_fb, sizeof(before));
+				copy_rect_nomask(dx, dy, w, 3, x, 5, MNTVA_COLOR_8BIT,
+					actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+				for (int y = 0; y < 3; y++)
+					memcpy((uint8_t *)expected_fb + (dy + y) * pitch + dx,
+						from + (5 + y) * pitch + x, w);
+				if (memcmp(actual_fb, expected_fb, sizeof(before)) != 0) {
+					printf("row shape x %u, width %u, shift %d,%d\n",
+						x, w, shifts[s][0], shifts[s][1]);
+					check_frame("copy_rect_nomask row shapes");
+					return;
+				}
+			}
+		}
+	}
+	check_frame("copy_rect_nomask row shapes");
+}
+
 static void test_lines(void)
 {
 	seed_frame(0x3001);
@@ -2574,6 +2613,7 @@ static void run_tests(void)
 	test_copy();
 	test_copy_src();
 	test_copy_minterms();
+	test_copy_row_shapes();
 	test_lines();
 	test_line_dispatch();
 	test_lines_clipped();
