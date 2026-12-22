@@ -9,11 +9,17 @@
 #include <stdio.h>
 #include "build_id.h"
 #include "zz_config.h"
+#include "../../sdk/include/zz9k/abi.h"
 
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_HI == 42, "build id high word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_MID == 43, "build id middle word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_LO == 44, "build id low word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_DIRTY == 45, "build dirty key");
+_Static_assert(ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE == 46,
+               "scroll copy profile key");
+_Static_assert(ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE ==
+               ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE,
+               "SDK and firmware scroll copy profile keys differ");
 
 static int failures = 0;
 static int checks = 0;

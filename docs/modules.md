@@ -272,6 +272,23 @@ otherwise. Older firmware reports all four keys as absent.
 45 is present and reads 1. It prints no build line when any of keys 42 to
 44 is absent.
 
+## Detecting the burst scroll copy
+
+An RTG driver can ask whether the firmware moves overlapping blits, such as
+window scrolls, in 64-byte NEON bursts. Git build ids have no order, so they
+cannot answer this. Write key 46 (`ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE`) as a
+16-bit word to `REG_ZZ_CONFIG_KEY` (0xE8), then read the value at 0xE8 and the
+presence flag at 0xEA.
+
+A present key with value 1 (`ZZ_SCROLL_COPY_PROFILE`) means that overlapping
+`BlitRect` and `BlitRectNoMaskComplete` operations with the plain source
+minterm use the burst copy, including the faster row ends and short rows of
+[PR #511](https://github.com/BlitterStudio/ZZ9000-firmware/pull/511). The key
+says nothing about 8-bit blits with a partial write mask or about other
+minterms. It carries no timing data. Older firmware reports it as absent
+(value 0, flag 0), including builds that have the burst copy but predate the
+key.
+
 ## Fixed arena and codec slots
 
 The [memory map](memory-map.md) reserves the module image arena separately

@@ -139,6 +139,12 @@ enum zz_config_key {
 	 * Absent when the build did not record either, and on older
 	 * firmware. */
 	ZZ_CONFIG_KEY_BUILD_DIRTY = 45,
+	/* Runtime capability, query only: present when overlapping plain
+	 * copies (scrolls) are moved in 64-byte NEON bursts that include
+	 * the faster row ends and short rows of PR #511, with value
+	 * ZZ_SCROLL_COPY_PROFILE (gfx.h, docs/modules.md). Absent on
+	 * older firmware. */
+	ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE = 46,
 	ZZ_CONFIG_KEY_NUM
 };
 
