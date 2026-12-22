@@ -1604,14 +1604,16 @@ static inline void rl_cache_invalidate(void) {
 	memset(rl_cache_valid, 0, sizeof(rl_cache_valid));
 }
 
-static inline uint8_t reverse_lookup(uint32_t *bmp_pal, uint8_t planes, uint32_t fg_color) {
+/* The palette index of a destination pixel. color_bits covers the bits of a
+ * palette entry that hold the pixel: only the low half at 15 and 16 bits. */
+static inline uint8_t reverse_lookup(uint32_t *bmp_pal, uint8_t planes, uint32_t fg_color, uint32_t color_bits) {
 	uint8_t slot = (fg_color ^ (fg_color >> 8)) & RL_CACHE_MASK;
 	if (rl_cache_valid[slot] && rl_cache_keys[slot] == fg_color)
 		return rl_cache_vals[slot];
 
 	uint16_t num_colors = planes >= 8 ? 256 : (uint16_t)(1u << planes);
 	for (uint16_t i = 0; i < num_colors; i++) {
-		if (bmp_pal[i] == fg_color) {
+		if ((bmp_pal[i] & color_bits) == fg_color) {
 			rl_cache_keys[slot] = fg_color;
 			rl_cache_vals[slot] = (uint8_t)i;
 			rl_cache_valid[slot] = 1;
@@ -1711,6 +1713,9 @@ static void p2d_rect_common(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int1
 	uint16_t cur_byte = 0;
 	uint8_t direct_copy = (draw_mode == MINTERM_SRC || draw_mode == MINTERM_NOTSRC);
 	uint8_t invert_planar = draw_mode & 0x01;
+	int dst16 = color_format != MNTVA_COLOR_32BIT;
+	uint32_t color_bits = dst16 ? 0xFFFF : 0xFFFFFFFF;
+	uint8_t index_mask = planes >= 8 ? 0xFF : (uint8_t)((1U << planes) - 1U);
 
 	if (!planar_src_ok(bmp_data_src, 256 * 4, planes, src_line_pitch, h))
 		return;
@@ -1785,72 +1790,76 @@ static void p2d_rect_common(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int1
 				uint8_t b=0,nb=0,c,d=0;
 				if (mp && !(mp[cur_byte] & cur_bit))
 					goto next_pixel;
+				uint32_t dst = dst16 ? ((uint16_t *)dp)[x] : dp[x];
 				switch(draw_mode) {
 					case MINTERM_FALSE:
 						d = 0;
 					break;
 					case MINTERM_NOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c | b);
 					break;
 					case MINTERM_ONLYDST:
 						DECODE_INVERTED_PLANAR_PIXEL(nb);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c & nb;
 					break;
 					case MINTERM_ONLYSRC:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = (~c) & b;
 					break;
 					case MINTERM_INVERT:
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~c;
 					break;
 					case MINTERM_EOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c ^ b;
 					break;
 					case MINTERM_NAND:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c & b);
 					break;
 					case MINTERM_AND:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c & b;
 					break;
 					case MINTERM_NEOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c ^ b);
 					break;
 					case MINTERM_DST:
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c;
 					break;
 					case MINTERM_NOTONLYSRC:
 						DECODE_INVERTED_PLANAR_PIXEL(nb);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c | nb;
 					break;
 					case MINTERM_NOTONLYDST:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = (~c) | b;
 					break;
 					case MINTERM_OR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c | b;
 					break;
 					case MINTERM_TRUE:
-						d = (1<<planes) - 1;
+						d = 0xFF;
 					break;
 				}
+				/* The inverting minterms set the bits above the source's
+				 * depth too. */
+				d &= index_mask;
 
 				switch (color_format) {
 					case MNTVA_COLOR_16BIT565:
@@ -1897,72 +1906,6 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 void p2d_rect_masked(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
 	p2d_rect_common(sx, sy, dx, dy, w, h, draw_mode, planes, mask, layer_mask,
 		color_mask, src_line_pitch, bmp_data_src, color_format, 1);
-}
-
-void orig_p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
-	uint32_t *dp = fb + (dy * fb_pitch);
-
-	uint8_t cur_bit, base_bit, base_byte;
-	uint16_t cur_byte = 0, cur_pixel = 0;
-	uint32_t fg_color = 0;
-
-	uint32_t plane_size = src_line_pitch * h;
-	uint32_t *bmp_pal = (uint32_t *)bmp_data_src;
-	uint8_t *bmp_data = bmp_data_src + (256 * 4);
-
-	uint8_t *pp[8];
-	for (int i = 0; i < planes && i < 8; i++)
-		pp[i] = bmp_data + (plane_size * i);
-
-	cur_bit = base_bit = (0x80 >> (sx % 8));
-	cur_byte = base_byte = ((sx / 8) % src_line_pitch);
-
-	for (int16_t line_y = 0; line_y < h; line_y++) {
-		for (int16_t x = dx; x < dx + w; x++) {
-			cur_pixel = 0;
-			if (draw_mode & 0x01)
-				DECODE_INVERTED_PLANAR_PIXEL(cur_pixel)
-			else
-				DECODE_PLANAR_PIXEL(cur_pixel)
-			fg_color = bmp_pal[cur_pixel];
-
-			if (mask == 0xFF && (draw_mode == 0x0C || draw_mode == 0x03)) {
-				switch (color_format) {
-					case MNTVA_COLOR_16BIT565:
-					case MNTVA_COLOR_15BIT:
-						((uint16_t *)dp)[x] = fg_color;
-						break;
-					case MNTVA_COLOR_32BIT:
-						dp[x] = fg_color;
-						break;
-				}
-				goto skip;
-			}
-
-			HANDLE_MINTERM_PIXEL_16_32(fg_color, dp);
-
-			skip:;
-			if ((cur_bit >>= 1) == 0) {
-				cur_bit = 0x80;
-				cur_byte++;
-				if (cur_byte >= src_line_pitch) cur_byte = 0;
-			}
-
-		}
-		dp += fb_pitch;
-		if ((line_y + sy + 1) % h) {
-			bmp_data += src_line_pitch;
-			for (int i = 0; i < planes && i < 8; i++)
-				pp[i] += src_line_pitch;
-		}
-		else {
-			bmp_data = bmp_data_src + (256 * 4);
-			for (int i = 0; i < planes && i < 8; i++)
-				pp[i] = bmp_data + (plane_size * i);
-		}
-		cur_bit = base_bit;
-		cur_byte = base_byte;
-	}
 }
 
 #define PATTERN_FILLRECT_LOOPX \
