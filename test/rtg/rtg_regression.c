@@ -1473,6 +1473,67 @@ static void check_guard(const char *name)
 	printf("ok   %s\n", name);
 }
 
+/* Reuse the frame as nine 4 KiB rows so a packed scroll can end at the guard. */
+enum { COPY_PITCH_WORDS = FB_WORDS / 9 };
+
+static void copy_src_case(uint32_t fmt, int sx, int sy, int dx, int dy,
+	int w, int h, uint32_t *src, int src_pitch)
+{
+	int bpp = bpp_for_format(fmt);
+
+	seed_frame(0x2200);
+	set_fb_words(actual_fb, COPY_PITCH_WORDS);
+	/* Read the untouched frame into a separate destination before the blit.
+	 * Even overlapping rows need no traversal order in this oracle. */
+	for (int y = 0; y < h; y++)
+		memcpy(row8(expected_fb, COPY_PITCH_WORDS, dy + y) + dx * bpp,
+			row8(src, src_pitch, sy + y) + sx * bpp, w * bpp);
+
+	copy_rect_nomask(dx, dy, w, h, sx, sy, fmt, src, src_pitch, MINTERM_SRC);
+	if (frames_differ()) {
+		printf("FAIL copy_rect_nomask src fmt=%u (%d,%d)->(%d,%d) %dx%d pitch=%d->%d\n",
+			fmt, sx, sy, dx, dy, w, h, src_pitch, COPY_PITCH_WORDS);
+		failures++;
+	}
+}
+
+static void test_copy_src(void)
+{
+	static const uint32_t formats[] = {
+		MNTVA_COLOR_8BIT, MNTVA_COLOR_15BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT,
+	};
+	const int pitch = COPY_PITCH_WORDS;
+
+	memset(actual_buf.guard, 0x5c, sizeof(actual_buf.guard));
+	for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		uint32_t fmt = formats[f];
+		int bpp = bpp_for_format(fmt);
+		int full = pitch * sizeof(uint32_t) / bpp;
+		const int widths[] = {
+			64 / bpp - 1, 64 / bpp, 64 / bpp + 1,
+			128 / bpp - 1, 128 / bpp, 128 / bpp + 1, full - 6,
+		};
+
+		for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+			int w = widths[i];
+			copy_src_case(fmt, 1, 2, 2, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 2, 2, 1, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 1, 2, 6, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 6, 2, 1, 2, w, 7, actual_fb, pitch);
+		}
+		copy_src_case(fmt, 3, 2, 3, 2, full - 3, 7, actual_fb, pitch);
+		copy_src_case(fmt, 1, 2, 6, 1, full - 6, 7, actual_fb, pitch);
+		copy_src_case(fmt, 6, 1, 1, 2, full - 6, 7, actual_fb, pitch);
+		copy_src_case(fmt, 0, 2, 0, 1, full, 7, actual_fb, pitch);
+		copy_src_case(fmt, 0, 1, 0, 2, full, 7, actual_fb, pitch);
+
+		/* Keep the off-screen bitmap in the compared region too. */
+		copy_src_case(fmt, 1, 1, 3, 1, full - 7, 3, actual_fb + FB_WORDS / 2, pitch + 3);
+	}
+	set_fb_words(actual_fb, FB_PITCH_WORDS);
+	check_guard("copy_rect_nomask src guard");
+}
+
 /* Independent YUV 4:2:2 reference: the layouts are expressed as
  * byte-position -> component, the opposite direction from the production
  * table, and pixels are composed byte-by-byte in surface memory order.
@@ -2446,6 +2507,7 @@ static void run_tests(void)
 {
 	test_fill_and_invert();
 	test_copy();
+	test_copy_src();
 	test_copy_minterms();
 	test_lines();
 	test_line_dispatch();
