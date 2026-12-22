@@ -724,6 +724,66 @@ static void test_fill_and_invert(void)
 	check_frame("invert_rect 32");
 }
 
+/* A minterm as Picasso96 numbers it: bit 3 = src & dst, bit 2 = src & ~dst,
+ * bit 1 = ~src & dst, bit 0 = ~src & ~dst. */
+static uint8_t ref_minterm_byte(uint8_t op, uint8_t sv, uint8_t dv)
+{
+	uint8_t r = 0;
+
+	if (op & 8) r |= sv & dv;
+	if (op & 4) r |= sv & (uint8_t)~dv;
+	if (op & 2) r |= (uint8_t)~sv & dv;
+	if (op & 1) r |= (uint8_t)~sv & (uint8_t)~dv;
+	return r;
+}
+
+static void ref_copy_rect_minterm(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+	uint16_t sx, uint16_t sy, uint32_t color_format, uint8_t op)
+{
+	static uint32_t before[FB_WORDS];
+	uint32_t bpp = color_format == MNTVA_COLOR_8BIT ? 1 :
+		color_format == MNTVA_COLOR_32BIT ? 4 : 2;
+	const uint8_t *sb = (const uint8_t *)before;
+	uint8_t *db = (uint8_t *)expected_fb;
+
+	memcpy(before, expected_fb, sizeof(before));
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t i = 0; i < (uint32_t)w * bpp; i++) {
+			uint32_t so = (sy + y) * FB_PITCH_WORDS * 4 + sx * bpp + i;
+			uint32_t dof = (dy + y) * FB_PITCH_WORDS * 4 + dx * bpp + i;
+
+			db[dof] = ref_minterm_byte(op, sb[so], sb[dof]);
+		}
+	}
+}
+
+static void test_copy_minterms(void)
+{
+	static const uint32_t formats[] = { MNTVA_COLOR_8BIT,
+		MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT };
+	char name[64];
+
+	for (unsigned f = 0; f < 3; f++) {
+		for (unsigned op = 0; op < 16; op++) {
+			/* forward, then a copy to the right in the same rows
+			 * (the right-to-left loop); neither overlaps */
+			seed_frame(0x2100 + f * 16 + op);
+			copy_rect_nomask(13, 3, 9, 5, 2, 12, formats[f],
+				actual_fb, FB_PITCH_WORDS, (uint8_t)op);
+			ref_copy_rect_minterm(13, 3, 9, 5, 2, 12, formats[f], (uint8_t)op);
+			snprintf(name, sizeof(name), "copy_rect_nomask minterm %u, format %u", op, f);
+			check_frame(name);
+
+			seed_frame(0x2200 + f * 16 + op);
+			copy_rect_nomask(15, 6, 7, 4, 3, 6, formats[f],
+				actual_fb, FB_PITCH_WORDS, (uint8_t)op);
+			ref_copy_rect_minterm(15, 6, 7, 4, 3, 6, formats[f], (uint8_t)op);
+			snprintf(name, sizeof(name), "copy_rect_nomask minterm %u, format %u, reverse", op, f);
+			check_frame(name);
+		}
+	}
+}
+
 static void test_copy(void)
 {
 	seed_frame(0x2001);
@@ -2448,6 +2508,7 @@ static void run_tests(void)
 	test_fill_and_invert();
 	test_copy();
 	test_copy_src();
+	test_copy_minterms();
 	test_lines();
 	test_line_dispatch();
 	test_lines_clipped();
