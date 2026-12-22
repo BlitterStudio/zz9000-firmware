@@ -1658,34 +1658,41 @@ static uint32_t unpack_texel(uint16_t format, const uint8_t *data, uint32_t inde
     }
 }
 
-static int wrap_coord(int value, uint16_t length, uint16_t wrap)
+static inline float sample_coord(float value, uint16_t wrap)
 {
-    if (wrap == GL_REPEAT) {
-        if ((length & (length - 1U)) == 0U) return (int)((unsigned)value & (length - 1U));
-        value %= (int)length;
-        return value < 0 ? value + length : value;
-    }
-    return value < 0 ? 0 : value >= (int)length ? (int)length - 1 : value;
+    if (wrap != GL_REPEAT) return clamp01(value);
+    /* At 2^23 and above a float has no fractional bits. Keep the integer
+     * conversion in fast_floorf in range even for large projected UVs. */
+    return fabsf(value) < 8388608.0f ? value - fast_floorf(value) : 0.0f;
+}
+
+static inline uint32_t upper_tap(uint32_t i, uint16_t size, uint16_t wrap)
+{
+    return i == size ? (wrap == GL_REPEAT ? 0U : size - 1U) : i;
+}
+
+static inline uint32_t mix_texel_channel(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                                         float x, float y, unsigned shift)
+{
+    float left = channel(a, shift), right = channel(b, shift);
+    float lower_left = channel(c, shift), lower_right = channel(d, shift);
+    float top = left + (right - left) * x;
+    float bot = lower_left + (lower_right - lower_left) * x;
+    return (uint32_t)(top + (bot - top) * y + 0.5f);
 }
 
 static inline uint32_t mix_texel(uint32_t a, uint32_t b, uint32_t c, uint32_t d, float x, float y)
 {
-    float ra = (float)(a >> 24), ga = (float)((a >> 16) & 0xffU), ba = (float)((a >> 8) & 0xffU), aa = (float)(a & 0xffU);
-    float rb = (float)(b >> 24), gb = (float)((b >> 16) & 0xffU), bb = (float)((b >> 8) & 0xffU), ab = (float)(b & 0xffU);
-    float rc = (float)(c >> 24), gc = (float)((c >> 16) & 0xffU), bc = (float)((c >> 8) & 0xffU), ac = (float)(c & 0xffU);
-    float rd = (float)(d >> 24), gd = (float)((d >> 16) & 0xffU), bd = (float)((d >> 8) & 0xffU), ad = (float)(d & 0xffU);
+    return (mix_texel_channel(a, b, c, d, x, y, 24U) << 24) |
+           (mix_texel_channel(a, b, c, d, x, y, 16U) << 16) |
+           (mix_texel_channel(a, b, c, d, x, y, 8U) << 8) |
+           mix_texel_channel(a, b, c, d, x, y, 0U);
+}
 
-    float r_top = ra + (rb - ra) * x, r_bot = rc + (rd - rc) * x;
-    float g_top = ga + (gb - ga) * x, g_bot = gc + (gd - gc) * x;
-    float b_top = ba + (bb - ba) * x, b_bot = bc + (bd - bc) * x;
-    float a_top = aa + (ab - aa) * x, a_bot = ac + (ad - ac) * x;
-
-    uint32_t r = (uint32_t)(r_top + (r_bot - r_top) * y + 0.5f);
-    uint32_t g = (uint32_t)(g_top + (g_bot - g_top) * y + 0.5f);
-    uint32_t bl = (uint32_t)(b_top + (b_bot - b_top) * y + 0.5f);
-    uint32_t al = (uint32_t)(a_top + (a_bot - a_top) * y + 0.5f);
-
-    return (r << 24) | (g << 16) | (bl << 8) | al;
+static inline uint32_t mix_lum_alpha(uint32_t a, uint32_t b, uint32_t c, uint32_t d, float x, float y)
+{
+    return mix_texel_channel(a, b, c, d, x, y, 24U) * 0x01010100U |
+           mix_texel_channel(a, b, c, d, x, y, 0U);
 }
 
 typedef struct TextureGradient { float dudx, dvdx, dudy, dvdy; } TextureGradient;
@@ -1705,21 +1712,27 @@ static uint32_t sample_level(const Texture *texture_info, unsigned level, uint16
     if (texture_info->wrap_s == MW_GL_CLAMP_TO_BORDER || texture_info->wrap_t == MW_GL_CLAMP_TO_BORDER)
         return ext_level_sample(texture_info, level, filter, texture_info->wrap_s,
                                  texture_info->wrap_t, u, v);
-    if (texture_info->wrap_s == GL_REPEAT) u -= fast_floorf(u); else u = clamp01(u);
-    if (texture_info->wrap_t == GL_REPEAT) v -= fast_floorf(v); else v = clamp01(v);
+    /* Normalized coordinates include 1 even for repeat after rounding. */
     if (filter != GL_LINEAR)
-        return texels[(uint32_t)wrap_coord((int)(u * image->width), image->width, texture_info->wrap_s) +
-                      (uint32_t)wrap_coord((int)(v * image->height), image->height, texture_info->wrap_t) * image->width];
+        return texels[upper_tap((uint32_t)(u * image->width), image->width, texture_info->wrap_s) +
+                      upper_tap((uint32_t)(v * image->height), image->height, texture_info->wrap_t) * image->width];
     sample_x = u * image->width - 0.5f;
     sample_y = v * image->height - 0.5f;
-    x = (int)fast_floorf(sample_x);
-    y = (int)fast_floorf(sample_y);
-    x0 = (uint32_t)wrap_coord(x, image->width, texture_info->wrap_s);
-    x1 = (uint32_t)wrap_coord(x + 1, image->width, texture_info->wrap_s);
-    y0 = (uint32_t)wrap_coord(y, image->height, texture_info->wrap_t) * image->width;
-    y1 = (uint32_t)wrap_coord(y + 1, image->height, texture_info->wrap_t) * image->width;
+    x = sample_x < 0.0f ? -1 : (int)sample_x;
+    y = sample_y < 0.0f ? -1 : (int)sample_y;
+    x0 = x < 0 ? (texture_info->wrap_s == GL_REPEAT ? image->width - 1U : 0U) : (uint32_t)x;
+    x1 = upper_tap((uint32_t)(x + 1), image->width, texture_info->wrap_s);
+    y0 = y < 0 ? (texture_info->wrap_t == GL_REPEAT ? image->height - 1U : 0U) : (uint32_t)y;
+    y1 = upper_tap((uint32_t)(y + 1), image->height, texture_info->wrap_t);
+    y0 *= image->width;
+    y1 *= image->width;
+    sample_x -= (float)x;
+    sample_y -= (float)y;
+    if (image->klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA)
+        return mix_lum_alpha(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
+                             sample_x, sample_y);
     return mix_texel(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
-                     sample_x - (float)x, sample_y - (float)y);
+                     sample_x, sample_y);
 }
 static inline uint16_t base_min_filter(uint16_t filter)
 {
@@ -1736,6 +1749,10 @@ static uint32_t sample(const Texture *texture_info, float u, float v, const Text
     float threshold;
     unsigned level;
     uint16_t filter;
+    if (texture_info->wrap_s != MW_GL_CLAMP_TO_BORDER && texture_info->wrap_t != MW_GL_CLAMP_TO_BORDER) {
+        u = sample_coord(u, texture_info->wrap_s);
+        v = sample_coord(v, texture_info->wrap_t);
+    }
     if (!mip_filter(min_filter) && min_filter == mag_filter)
         return sample_level(texture_info, 0U, min_filter, u, v);
     if (!gradient) {
@@ -1772,6 +1789,9 @@ static uint32_t sample(const Texture *texture_info, float u, float v, const Text
         unsigned next = level < texture_info->last_level ? level + 1U : level;
         uint32_t a = sample_level(texture_info, level, filter, u, v);
         uint32_t b = sample_level(texture_info, next, filter, u, v);
+        if (texture_info->levels[level].klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA &&
+            texture_info->levels[next].klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA)
+            return mix_lum_alpha(a, b, a, b, lambda - level, 0.0f);
         return mix_texel(a, b, a, b, lambda - level, 0.0f);
     }
 }
@@ -1833,19 +1853,14 @@ static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, ui
     }
 }
 
-static uint32_t apply_textures(float u0, float v0, float u1, float v1, uint32_t color,
-                               const TextureGradient *gradients)
+static inline uint32_t apply_texture(unsigned unit, float u, float v, uint32_t color,
+                                     const TextureGradient *gradient)
 {
-    Texture *texture_info;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-        texture_info = g_bound_texture_info[0];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[0], color, sample(texture_info, u0, v0, gradients ? &gradients[0] : NULL), g_state.tex_env_color[0], &texture_info->levels[0]);
-    }
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
-        texture_info = g_bound_texture_info[1];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[1], color, sample(texture_info, u1, v1, gradients ? &gradients[1] : NULL), g_state.tex_env_color[1], &texture_info->levels[0]);
+    if (g_state.enabled_flags & (unit ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0)) {
+        const Texture *tex = g_bound_texture_info[unit];
+        if (tex && tex->levels[0].size)
+            color = texture_env(g_state.tex_env_mode[unit], color, sample(tex, u, v, gradient),
+                                g_state.tex_env_color[unit], &tex->levels[0]);
     }
     return color;
 }
@@ -1915,6 +1930,14 @@ static inline uint32_t factor4(uint16_t function, uint32_t source, uint32_t dest
     }
 }
 
+/* Apply mul8 independently to bytes 0 and 2, using two 16-bit products. */
+static inline uint32_t mul8_pair(uint32_t color, uint32_t factor)
+{
+    uint32_t p = (color & 0x00ff00ffU) * factor + 0x00800080U;
+    p += (p >> 8) & 0x00ff00ffU;
+    return (p >> 8) & 0x00ff00ffU;
+}
+
 /* Runs `expr` on each channel: s and d are the source and destination
  * bytes, sf and df their factors. */
 #define BLEND_BYTES(expr) \
@@ -1937,6 +1960,15 @@ static uint32_t blend(uint32_t source, uint32_t destination)
     uint32_t source_factor = 0U, destination_factor = 0U, out = 0U;
     uint16_t equation = g_state.blend_equation;
 
+    if (equation == GL_FUNC_ADD &&
+        g_state.blend_src == GL_SRC_ALPHA && g_state.blend_src_alpha == GL_SRC_ALPHA &&
+        g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA && g_state.blend_dst_alpha == GL_ONE_MINUS_SRC_ALPHA) {
+        uint32_t alpha = source & 0xffU, inverse = 255U - alpha;
+        /* Each rounded product is at most its factor, so the sums fit in bytes. */
+        uint32_t even = mul8_pair(source, alpha) + mul8_pair(destination, inverse);
+        uint32_t odd = mul8_pair(source >> 8, alpha) + mul8_pair(destination >> 8, inverse);
+        return even | (odd << 8);
+    }
     if (equation != GL_MIN && equation != GL_MAX) {
         source_factor = (factor4(g_state.blend_src, source, destination) & 0xffffff00U) |
             (g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 0xffU :
@@ -1991,9 +2023,7 @@ static uint32_t apply_fog(uint32_t color, float eye_distance)
     float r = (float)channel(fog_color, 24U) + ((float)channel(color, 24U) - (float)channel(fog_color, 24U)) * factor_value;
     float g = (float)channel(fog_color, 16U) + ((float)channel(color, 16U) - (float)channel(fog_color, 16U)) * factor_value;
     float b = (float)channel(fog_color, 8U) + ((float)channel(color, 8U) - (float)channel(fog_color, 8U)) * factor_value;
-    return rgba((uint8_t)(clamp01(r / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(g / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(b / 255.0f) * 255.0f + 0.5f),
+    return rgba((uint8_t)(r + 0.5f), (uint8_t)(g + 0.5f), (uint8_t)(b + 0.5f),
                 channel(color, 0U));
 }
 
@@ -2267,7 +2297,8 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
 
     if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
         return;
-    color = apply_textures(u0, v0, u1, v1, color, gradients);
+    color = apply_texture(0U, u0, v0, color, gradients);
+    color = apply_texture(1U, u1, v1, color, gradients ? &gradients[1] : NULL);
     fragment_output(index, depth_value, color, fog_coord);
 }
 
@@ -2931,6 +2962,15 @@ static int fetch(uint16_t stride, uint32_t base, uint32_t index, Vertex *out)
     return 1;
 }
 
+static inline uint8_t round_byte(float value)
+{
+    if (!(value > 0.0f))
+        return 0U; /* Includes NaN. */
+    if (value >= 255.0f)
+        return 255U;
+    return (uint8_t)(value + 0.5f);
+}
+
 static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
                              float wa, float wb, float wc, float denominator)
 {
@@ -2944,7 +2984,7 @@ static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
         float value = (channel(a->color, shifts[index]) * wa * a->inv_w +
                        channel(b->color, shifts[index]) * wb * b->inv_w +
                        channel(c->color, shifts[index]) * wc * c->inv_w) / denominator;
-        out[index] = (uint8_t)(clamp01(value / 255.0f) * 255.0f + 0.5f);
+        out[index] = round_byte(value);
     }
     return rgba(out[0], out[1], out[2], out[3]);
 }
@@ -5168,6 +5208,16 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
     uint32_t solid_color;
     int solid = solid_triangle_color(&a, &b, &c, &solid_color);
     int weightless = solid && solid_depth_free(&a, &b, &c, area, endpoint_depth);
+    /* MODULATE cannot raise alpha above unit 1's texel alpha, even with
+     * NEON rounding. Keep invalid unit 0 modes on the path that reports them. */
+    const uint16_t mode0 = g_state.tex_env_mode[0];
+    const int early_alpha = (g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+        (g_state.alpha_func == GL_GREATER || g_state.alpha_func == GL_GEQUAL) &&
+        g_state.tex_env_mode[1] == GL_MODULATE && t1 && t1->levels[0].size &&
+        t0 && t0->levels[0].size &&
+        (mode0 == GL_MODULATE || mode0 == GL_REPLACE || mode0 == GL_DECAL ||
+         mode0 == GL_TEXTURE_ENV_BLEND || mode0 == GL_ADD);
+    const unsigned min_alpha = alpha_ref_byte + (g_state.alpha_func == GL_GREATER);
     for (y = y0; y <= y1; ++y) {
         float py = y + 0.5f;
         float wa;
@@ -5215,30 +5265,42 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
             float q1;
             float fog_coord;
 
-            TextureGradient pixel_gradients[MAX_TMU];
+            uint32_t index, depth_value, color;
+            uint32_t texel1 = 0U;
+            TextureGradient grad0, grad1;
+            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
+            if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
+                continue;
             denominator = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
             if (denominator == 0.0f)
                 continue;
-            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
-            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
-                if (q0 == 0.0f) continue;
-                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
-                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
-                if (units & 1U) pixel_gradients[0] = texture_gradient(&slopes[0], u0, v0, q0);
-            } else { u0 = 0.0f; v0 = 0.0f; }
             if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
                 q1 = wa * a.q1 * a.inv_w + wb * b.q1 * b.inv_w + wc * c.q1 * c.inv_w;
                 if (q1 == 0.0f) continue;
                 u1 = (wa * a.u1 * a.inv_w + wb * b.u1 * b.inv_w + wc * c.u1 * c.inv_w) / q1;
                 v1 = (wa * a.v1 * a.inv_w + wb * b.v1 * b.inv_w + wc * c.v1 * c.inv_w) / q1;
-                if (units & 2U) pixel_gradients[1] = texture_gradient(&slopes[1], u1, v1, q1);
+                if (units & 2U) grad1 = texture_gradient(&slopes[1], u1, v1, q1);
             } else { u1 = 0.0f; v1 = 0.0f; }
+            if (early_alpha) {
+                texel1 = sample(t1, u1, v1, (units & 2U) ? &grad1 : NULL);
+                if (channel(texel1, 0U) < min_alpha)
+                    continue;
+            }
+            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
+                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
+                if (q0 == 0.0f) continue;
+                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
+                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
+                if (units & 1U) grad0 = texture_gradient(&slopes[0], u0, v0, q0);
+            } else { u0 = 0.0f; v0 = 0.0f; }
 
             fog_coord = (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) ?
                 (wa * a.fog_coord * a.inv_w + wb * b.fog_coord * b.inv_w + wc * c.fog_coord * c.inv_w) / denominator : 0.0f;
-            fragment(x, y, z, u0, v0, u1, v1, fog_coord,
-                     interp_color(&a, &b, &c, wa, wb, wc, denominator), units ? pixel_gradients : NULL, polygon_offset);
+            color = interp_color(&a, &b, &c, wa, wb, wc, denominator);
+            color = apply_texture(0U, u0, v0, color, (units & 1U) ? &grad0 : NULL);
+            color = early_alpha ? modulate(color, texel1) :
+                apply_texture(1U, u1, v1, color, (units & 2U) ? &grad1 : NULL);
+            fragment_output(index, depth_value, color, fog_coord);
         }
     }
 }

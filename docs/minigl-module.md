@@ -235,6 +235,20 @@ mask allows writes. A background drawn with the test disabled leaves the
 depth buffer intact. `glClear(GL_DEPTH_BUFFER_BIT)` still clears depth
 with the test disabled, unless `glDepthMask(GL_FALSE)` blocks the clear.
 
+### Alpha-tested triangles on the ARM
+
+For two 2D textures with `GL_MODULATE` on unit 1, the final alpha cannot
+exceed the alpha sampled from unit 1. With `GL_GREATER` or `GL_GEQUAL`,
+the CPU rasterizer can skip unit 0 when that upper bound fails the test.
+It still combines the textures in unit order and tests the resulting alpha
+before writing a pixel. This saves work on transparent layers such as fur
+without changing which draws run on RasterIX.
+
+The ARM reuses the same wrapped coordinates for both mip levels. For
+`GL_LUMINANCE_ALPHA`, it filters luminance once for red, green and blue
+and filters alpha separately. It still rounds each mip level before
+blending the two.
+
 ### RasterIX blend equations
 
 `GL_FUNC_ADD` blends on every RasterIX image. `GL_FUNC_SUBTRACT`,
