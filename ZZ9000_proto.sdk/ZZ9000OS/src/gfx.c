@@ -30,6 +30,26 @@ uint32_t* fb=0;
 /* Canonical destination stride in uint32_t words for every renderer. */
 uint32_t fb_pitch=0;
 
+/* A row of 8-bit pixels. The C library's memset is twice as slow per row
+ * when the row does not start on a 32-bit word: 100x100 at x = 10 took
+ * 41 us against 20 us at x = 0 (A4000/68060, 2026-12-19). Rows start at
+ * any x. */
+static inline void memset8(uint8_t *dst, uint8_t val, uint32_t count) {
+#ifdef __ARM_NEON__
+	uint8x16_t v = vdupq_n_u8(val);
+	while (count >= 16) {
+		vst1q_u8(dst, v);
+		dst += 16; count -= 16;
+	}
+#else
+	while (count >= 4) {
+		dst[0] = val; dst[1] = val; dst[2] = val; dst[3] = val;
+		dst += 4; count -= 4;
+	}
+#endif
+	while (count--) *dst++ = val;
+}
+
 static inline void memset16(uint16_t *dst, uint16_t val, uint32_t count) {
 #ifdef __ARM_NEON__
 	uint16x8_t v = vdupq_n_u16(val);
@@ -355,7 +375,7 @@ static inline void draw_horizontal_line_solid(uint32_t *dp, int32_t x,
 {
 	switch (color_format) {
 	case MNTVA_COLOR_8BIT:
-		memset((uint8_t *)dp + x, u8_fg, count);
+		memset8((uint8_t *)dp + x, u8_fg, count);
 		break;
 	case MNTVA_COLOR_16BIT565:
 	case MNTVA_COLOR_15BIT:
@@ -452,7 +472,7 @@ void fill_rect_solid(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 	for (uint16_t cur_y = rect_y1; cur_y < rect_y2; cur_y++) {
 		switch(color_format) {
 			case MNTVA_COLOR_8BIT:
-				memset((uint8_t *)p + rect_x1, (uint8_t)(rect_rgb >> 24), w);
+				memset8((uint8_t *)p + rect_x1, (uint8_t)(rect_rgb >> 24), w);
 				break;
 		case MNTVA_COLOR_16BIT565:
 		case MNTVA_COLOR_15BIT:
