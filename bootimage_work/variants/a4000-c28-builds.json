@@ -1,9 +1,9 @@
 {
-  "source_revision": "d2a8a42cce0dd258724285fb5bee62fedbfecb9f",
+  "source_revision": "ba6251ffdd74cdc133b4fe531366f9e072aa463f",
   "bitstreams": {
     "zorro3-aga": {
-      "sha256": "e753012275fa1a9b84147815bc991aecd77511e5434a0b9bbb74a455333b9352",
-      "diagnostic_build_id": "d2a8a42c",
+      "sha256": "a2e7981296d4c5623c1ad3aa87c0d75ad735f109259fd375eded64a41c9736bd",
+      "diagnostic_build_id": "ba6251ff",
       "variant_id": "0001018b"
     }
   }
