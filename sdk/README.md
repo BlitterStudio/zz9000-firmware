@@ -16,6 +16,7 @@ here.
 | Path | Contents |
 |---|---|
 | `include/zz9k/` | Public SDK v2 ABI and helper headers |
+| `common/` | Internal headers shared by Amiga programs and card firmware |
 | `host/` | Mailbox host implementation and request/reply headers |
 | `amiga/` | `zz9k.library`, `mpega.library`, DataTypes, AmiSSL provider code, Amiga headers and icons |
 | `tools/` | AmigaOS command-line tools, including the ARM app tests, and ZZPlay sources |

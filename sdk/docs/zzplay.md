@@ -49,6 +49,11 @@ video track. FLAC and Ogg Vorbis cannot be seeked. A chained or multiplexed
 Ogg Vorbis file stops with an error when the card reaches the part it does
 not support.
 
+Some FFmpeg M2TS files label MPEG-1 video and MP2 audio as private data.
+Use matching versions of ZZPlay and the card's `ZZ9K/MPEG2.ZZM` module
+for these files. They identify MPEG tracks by their headers in HDMV
+programs. A private label alone does not identify a playable track.
+
 ## Platform limits
 
 ZZPlay uses a supported ZZ9000 Zorro II or Zorro III aperture, the Picasso96

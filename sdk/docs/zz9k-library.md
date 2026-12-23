@@ -1282,13 +1282,21 @@ The input is 188-byte packets, or 192-byte M2TS packets (a 4-byte timestamp
 before each 188-byte packet). The firmware finds the packet size from the sync
 bytes and finds them again after damaged bytes. It follows the first program
 of the PAT, and in its PMT the first video stream of stream type 0x01 or 0x02
-and the first audio stream of type 0x03 or 0x04. Audio is
-`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
+and the first audio stream of type 0x03 or 0x04.
+
+FFmpeg can mark MPEG tracks as private data (0x06) in M2TS. For a program
+registered as HDMV, ZZPlay and `MPEG2.ZZM` can fill a missing track from
+a private entry, including one with a language tag. A matching PES start
+must carry the appropriate stream ID and an MPEG video sequence header or
+MPEG audio frame header in the same packet. Explicit MPEG types take
+priority. Ordinary 188-byte TS packets still require explicit types.
+
+Audio is `ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
 refuses AC-3 and LPCM with `ZZ9K_STATUS_UNSUPPORTED`. Other streams, packets
 with the transport error flag and packets without payload are skipped. A gap
 in the continuity counter of a followed stream drops the picture or audio
-packet being assembled. A stream with no PMT, or a PMT that names no MPEG
-video or audio stream, produces no pictures. No service flag names Transport
+packet being assembled. A stream with no PMT or no recognized MPEG video
+track produces no pictures. No service flag names Transport
 Stream support: firmware without it refuses container 3 at Begin with
 `ZZ9K_STATUS_UNSUPPORTED`. The flags that apply are those of a Program Stream
 (`ZZ9K_SERVICE_FLAG_VIDEO_MPEG_PS`, with `ZZ9K_SERVICE_FLAG_VIDEO_MPEG2` for

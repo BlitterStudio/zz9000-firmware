@@ -57,9 +57,8 @@ def mux(tmpdir, name, inputs, maps, codec, muxer, extra=()):
 
 def to_m2ts(ts):
     """M2TS: each 188-byte packet behind a 4-byte TP_extra_header (copy
-    permission 0, 30-bit arrival time stamp). ffmpeg's own M2TS mode types
-    MP2 audio as private data (stream_type 0x06), which no player of this
-    kind reads, so the prefix is added here to the Transport Stream."""
+    permission 0, 30-bit arrival time stamp). Keep the TS stream types for
+    this control. The HDMV tests cover FFmpeg's private MPEG tracks."""
     out = bytearray()
     for n in range(len(ts) // 188):
         out += (n * 0x1b0).to_bytes(4, "big")
