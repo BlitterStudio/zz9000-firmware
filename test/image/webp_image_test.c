@@ -48,8 +48,10 @@ static void begin_webp(struct SDKImageStreamBegin *begin, uint8_t *output,
   memset(begin, 0, sizeof(*begin));
   begin->codec = SDK_IMAGE_CODEC_WEBP;
   begin->output_mode = output_mode;
-  begin->dst_surface = output_mode == SDK_IMAGE_OUTPUT_FRAMEBUFFER ?
-      SDK_SURFACE_HANDLE_FRAMEBUFFER : 0U;
+  if (output_mode == SDK_IMAGE_OUTPUT_FRAMEBUFFER)
+    begin->dst_surface = SDK_SURFACE_HANDLE_FRAMEBUFFER;
+  else if (output_mode == SDK_IMAGE_OUTPUT_SURFACE)
+    begin->dst_surface = 0x80000001U;
   begin->dst_width = width;
   begin->dst_height = height;
   begin->output_format = SDK_SURFACE_FORMAT_BGRA8888;
@@ -62,7 +64,7 @@ static void begin_webp(struct SDKImageStreamBegin *begin, uint8_t *output,
   begin->dst_pitch = stride;
   begin->dst_length = stride * height;
   begin->core1_affine = 1U;
-  begin->direct_arm_local = output_mode == SDK_IMAGE_OUTPUT_FRAMEBUFFER;
+  begin->direct_arm_local = output_mode != SDK_IMAGE_OUTPUT_TILE_BUFFER;
 }
 
 #ifndef ZZ9K_WEBP_SMOKE
@@ -181,14 +183,13 @@ static int decode_fragmented(const uint8_t *source, size_t source_length,
                  "WebP wrote output before validated EOF");
   }
 
-  if (output_mode == SDK_IMAGE_OUTPUT_FRAMEBUFFER) {
+  if (output_mode != SDK_IMAGE_OUTPUT_TILE_BUFFER) {
     TEST_REQUIRE(result.state == SDK_IMAGE_SESSION_STATE_COMPLETE &&
-                 result.bytes_written == width * height * 4U &&
                  result.flush_address == (uintptr_t)output &&
                  result.flush_length == width * 4U + (height - 1U) * stride,
-                 "WebP framebuffer completion metadata is wrong");
+                 "WebP direct output flush range is wrong");
     TEST_REQUIRE(pixels_and_padding_match(output, width, height, stride, expected),
-                 "WebP framebuffer pixels differ from the golden image");
+                 "WebP direct output pixels differ from the golden image");
   } else {
     while (row < height) {
       TEST_REQUIRE(result.state == SDK_IMAGE_SESSION_STATE_TILE_READY &&
@@ -216,9 +217,12 @@ static int decode_fragmented(const uint8_t *source, size_t source_length,
     begin_feed(&feed, session, 0U, SDK_IMAGE_SESSION_FEED_EOF);
     TEST_REQUIRE(sdk_image_stream_feed(&feed, 0, &result) == SDK_STATUS_OK &&
                  result.state == SDK_IMAGE_SESSION_STATE_COMPLETE &&
-                 result.bytes_consumed == 0U,
+                 result.bytes_consumed == 0U && result.flush_length == 0U,
                  "WebP final tile retirement failed");
   }
+  TEST_REQUIRE(result.tile_width == width && result.tile_height == height &&
+               result.bytes_written == width * height * 4U,
+               "WebP completion did not report the decoded canvas");
 
   begin_feed(&feed, session, 0U, SDK_IMAGE_SESSION_FEED_EOF);
   TEST_REQUIRE(sdk_image_stream_feed(&feed, 0, &result) == SDK_STATUS_OK &&
@@ -234,6 +238,10 @@ static int decode_fragmented(const uint8_t *source, size_t source_length,
 
 static int test_webp_fixtures(void)
 {
+  TEST_REQUIRE(decode_fragmented(webp_lossy_3x5, sizeof(webp_lossy_3x5),
+                                 webp_lossy_3x5_bgra, 3U, 5U,
+                                 SDK_IMAGE_OUTPUT_SURFACE),
+               "Lossy WebP surface fixture failed");
   TEST_REQUIRE(decode_fragmented(webp_lossy_3x5, sizeof(webp_lossy_3x5),
                                  webp_lossy_3x5_bgra, 3U, 5U,
                                  SDK_IMAGE_OUTPUT_TILE_BUFFER),
