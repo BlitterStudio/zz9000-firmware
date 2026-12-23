@@ -445,6 +445,16 @@ static int apply_key(const char *key, const char *value) {
 		cfg.rasterix_clock_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "cpu_clock")) {
+		if (token_eq(value, "auto")) cfg.cpu_clock = CPU_CLOCK_AUTO;
+		else if (token_eq(value, "performance"))
+			cfg.cpu_clock = CPU_CLOCK_PERFORMANCE;
+		else if (token_eq(value, "powersave"))
+			cfg.cpu_clock = CPU_CLOCK_POWERSAVE;
+		else return -1;
+		cfg.cpu_clock_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "fast_ram")) {
 		int v = parse_onoff(value);
 		if (v < 0) {
@@ -1318,6 +1328,11 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 	if (cfg.rasterix_clock_present)
 		EMIT("rasterix_clock = %s\n",
 			cfg.rasterix_clock ? "on" : "auto");
+	if (cfg.cpu_clock_present)
+		EMIT("cpu_clock = %s\n",
+			cfg.cpu_clock == CPU_CLOCK_AUTO ? "auto" :
+			cfg.cpu_clock == CPU_CLOCK_POWERSAVE ? "powersave" :
+			"performance");
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");
 	if (cfg.mac_present)

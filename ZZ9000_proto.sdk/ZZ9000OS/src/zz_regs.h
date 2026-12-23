@@ -243,6 +243,11 @@ enum zz_reg_offsets {
    * while idle), 1 = always on; other values are ignored. Z3 only. Check
    * ZZ_CONFIG_KEY_RASTERIX_CLOCK first; it also reads the state back. */
   REG_ZZ_RASTERIX_CLOCK            = 0x138,
+  /* ARM CPU clock policy, write 16-bit: an enum cpu_clock_policy value
+   * (0 = auto, 1 = performance, 2 = power saving); other values are
+   * ignored. Check ZZ_CONFIG_KEY_CPU_CLOCK first; it also reads the state
+   * back. */
+  REG_ZZ_CPU_CLOCK                 = 0x13C,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U

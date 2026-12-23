@@ -9,7 +9,10 @@
 #ifndef WATCHDOG_H
 #define WATCHDOG_H
 
+#include <stdint.h>
+
 int watchdog_init(void);
+void watchdog_set_clock(uint32_t timer_hz);
 void watchdog_kick(void);
 
 #endif

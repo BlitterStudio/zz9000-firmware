@@ -163,7 +163,9 @@ for reset-time cache handling.
 
 ### Scheduling and doorbell
 
-The core-1 private timer gives apps a 5 ms quantum. The scheduler first runs
+The core-1 private timer gives apps a 5 ms quantum. On a live clock change,
+the current quantum can be shorter or longer. Core 1 adjusts its timer
+on the next tick or when it starts an app. The scheduler first runs
 due system work: SDK tasks, MiniGL service, launcher work, and audio feeding.
 It then selects the runnable app thread with the smallest virtual run time,
 described below. Block-store work for an app is the exception: it takes
@@ -419,7 +421,11 @@ The PMU runs only in privileged core-1 code:
 it supplies context-switch cycles and per-slot instruction/data TLB-refill
 counts, and is also initialized when `ZZAPP_SVC_PROBES=1` with counters off.
 The other scheduler latencies and every `*_span` are XTime global-timer ticks:
-`COUNTS_PER_SECOND` is CPU/2, or about 333 MHz on the 666 MHz CPU.
+`COUNTS_PER_SECOND` stays at 333,333,343 logical ticks per second. The
+hardware timer counts 250 million ticks per second at 500 MHz and 200
+million at 400 MHz. Firmware scales those intervals by 4/3 and 5/3
+respectively for both cores, including intervals that span a
+[CPU clock change](modules.md#reading-and-changing-the-arm-cpu-clock).
 
 While an app runs, periodic report requests are coalesced and emitted at most
 once every ten seconds across all slots; terminal paths record a `forced=1`
@@ -1373,9 +1379,10 @@ MiB, `stall_limit_ms` 30000, `stop_grace_ms` 500, `sleep_granule_us` 5000,
 `max_files` 16, `max_sockets` 16, and the flags `AAR_INFOF_ISOLATED` and
 `AAR_INFOF_SHARED_COHERENT`. The minor 7 words: `code_limit` and `code_used`
 as described under [Code regions](#code-regions); `time_resolution_ns` 3,
-because `aar_time_us` reads the Cortex-A9 global timer, which counts at half
-the 666.67 MHz CPU clock; `time_call_ns` 600 (rounded from 597 ns per call
-measured by C-TIME.14 on the ZZ9000); `app_cores` 1.
+in logical timer units (the physical tick is 4 ns at 500 MHz and 5 ns at
+400 MHz);
+`time_call_ns` 600 (rounded from 597 ns per call measured by C-TIME.14
+at 667 MHz); `app_cores` 1.
 
 **Extension table.** `aar_ext(AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_MAIN)`
 returns the app's own copy of `aar_ext_zz9000`: `gl_bind_flags` (a veneer),

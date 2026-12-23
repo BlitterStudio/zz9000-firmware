@@ -19,6 +19,7 @@
 #define ZZ_CONFIG_H
 
 #include <stdint.h>
+#include "cpu_clock_policy.h"
 
 #define ZZ_CONFIG_FILENAME  "ZZ9000.CFG"
 /* Doubled for the ZZTop scandoubler-calibration keys (width/height ride
@@ -151,6 +152,12 @@ enum zz_config_key {
 	 * can stop the idle renderer clock; REG_ZZ_RASTERIX_CLOCK changes the
 	 * policy and the file key rasterix_clock sets it at boot. */
 	ZZ_CONFIG_KEY_RASTERIX_CLOCK = 47,
+	/* Runtime ARM CPU clock state, query only. Bits 1:0 = enum
+	 * cpu_clock_policy, bit 2 (CPU_CLOCK_LOW) = 500 or 400 MHz,
+	 * bit 3 (CPU_CLOCK_DEEP) = 400 MHz. Bits 15:4 reserved. Present on
+	 * platforms with CPU clock control; REG_ZZ_CPU_CLOCK changes the
+	 * policy and the file key cpu_clock sets it at boot. */
+	ZZ_CONFIG_KEY_CPU_CLOCK = 48,
 	ZZ_CONFIG_KEY_NUM
 };
 
@@ -239,6 +246,9 @@ struct zz_config {
 
 	uint8_t rasterix_clock_present;
 	uint16_t rasterix_clock;        /* 0=auto 1=always on */
+
+	uint8_t cpu_clock_present;
+	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
 
 	uint8_t fast_ram_present;
 	uint16_t fast_ram;              /* 0-1; advertisement is fail-closed */

@@ -1183,6 +1183,62 @@ static void test_rasterix_clock_key(void) {
     }
 }
 
+static void test_cpu_clock_key(void) {
+    static const struct {
+        const char *line;
+        uint16_t policy;
+    } valid[] = {
+        { "cpu_clock = auto\n", CPU_CLOCK_AUTO },
+        { "cpu_clock = performance\n", CPU_CLOCK_PERFORMANCE },
+        { "cpu_clock = powersave\n", CPU_CLOCK_POWERSAVE },
+    };
+    char buf[256];
+
+    /* Reset must not carry a fixed clock into a boot without a policy. */
+    zz_config_reset();
+    CHECK(parse_str("cpu_clock = performance\n") == 1);
+    zz_config_reset();
+    CHECK(zz_config_get()->cpu_clock == CPU_CLOCK_AUTO);
+    CHECK(parse_str("int2 = on\ncpu_clock =\n") == 1);
+    CHECK(!zz_config_get()->cpu_clock_present);
+    CHECK(zz_config_get()->cpu_clock == CPU_CLOCK_AUTO);
+
+    zz_config_reset();
+    CHECK(parse_str("CPU_Clock = PowerSave\n") == 1);
+    CHECK(zz_config_get()->cpu_clock_present &&
+          zz_config_get()->cpu_clock == CPU_CLOCK_POWERSAVE);
+
+    /* invalid values leave the default */
+    zz_config_reset();
+    CHECK(parse_str("cpu_clock = 0\ncpu_clock = on\n"
+                    "cpu_clock = power_save\n") == 0);
+    CHECK(!zz_config_get()->cpu_clock_present);
+    CHECK(zz_config_get()->cpu_clock == CPU_CLOCK_AUTO);
+
+    /* repeated: the last valid line wins */
+    zz_config_reset();
+    CHECK(parse_str("cpu_clock = powersave\ncpu_clock = auto\n"
+                    "cpu_clock = eco\n") == 2);
+    CHECK(zz_config_get()->cpu_clock == CPU_CLOCK_AUTO);
+
+    /* the key is runtime state: the file query never answers it */
+    uint16_t present = 1;
+    CHECK(zz_config_query(ZZ_CONFIG_KEY_CPU_CLOCK, &present) == 0);
+    CHECK(present == 0);
+
+    /* the audio save's regenerated file keeps the setting */
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        zz_config_reset();
+        CHECK(parse_str(valid[i].line) == 1);
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, valid[i].line) == 0);
+        zz_config_reset();
+        CHECK(parse_str(buf) == 1);
+        CHECK(zz_config_get()->cpu_clock_present &&
+              zz_config_get()->cpu_clock == valid[i].policy);
+    }
+}
+
 static void test_sample_file_under_budget(void) {
     /* the shipped sample must fit the 4 KiB parse budget and ships
      * fast_ram commented out (fail-closed default) */
@@ -1235,6 +1291,7 @@ int main(void) {
     test_fastram_query_and_outcome();
     test_fastram_emit_round_trip();
     test_rasterix_clock_key();
+    test_cpu_clock_key();
     test_sample_file_under_budget();
 
     if (failures) {
