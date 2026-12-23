@@ -291,8 +291,7 @@ uint32_t scheduler_perf_stamp(void)
 {
   XTime stamp;
 
-  /* XTime is the PS global timer. COUNTS_PER_SECOND is CPU/2, so these
-   * report spans are 333 MHz global-timer ticks on the 666 MHz CPU. */
+  /* XTime reports the same logical ticks at either CPU speed. */
   XTime_GetTime(&stamp);
   return (uint32_t)stamp;
 }
@@ -589,6 +588,8 @@ static int scheduler_core1_minigl_poll(taskq_shared_t *sh)
   sh->minigl_in_flight = 1;
   dmb();
   worked = zzm_minigl_service_tick(0);
+  if (worked)
+    sh->minigl_packets_on_core1++;
   sh->minigl_in_flight = 0;
   dmb();
   if (contended && worked) {

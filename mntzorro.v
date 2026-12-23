@@ -2806,7 +2806,11 @@ module MNTZorro_v0_1_S00_AXI
             zorro_write_capture_bytes <= {~znUDS_sync[2],~znLDS_sync[2]}; // FIXME was 1
             zorro_write_capture_data <= zdata_in_sync;
 
-            if (last_addr<'h10000)
+            // Registers go to the ARM, and so do writes to the receive
+            // window and the boot ROM, which it drops. The transmit and
+            // SD/USB windows and the frame buffer are written to DDR here,
+            // as on Zorro III.
+            if (last_addr<'h8000)
               zorro_state <= WAIT_WRITE2;
             else
               zorro_state <= WAIT_WRITE_DMA_Z2;
@@ -2827,7 +2831,14 @@ module MNTZorro_v0_1_S00_AXI
             else
               m00_axi_wstrb_z3 <= {2'b0,zorro_write_capture_bytes[0],zorro_write_capture_bytes[1]};
 
-            m00_axi_awaddr_z3  <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
+            // same window mapping as the reads in WAIT_READ
+            if (last_addr>='ha000 && last_addr<'h10000)
+              m00_axi_awaddr_z3 <= (`USB_BLOCK_STORAGE_ADDRESS - 32'ha000) + {last_addr[23:2],2'b00};
+            else
+            if (last_addr>='h8000 && last_addr<'ha000)
+              m00_axi_awaddr_z3 <= (`TX_FRAME_ADDRESS - 32'h8000) + {last_addr[23:2],2'b00};
+            else
+              m00_axi_awaddr_z3 <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
             m00_axi_wdata_z3   <= {zorro_write_capture_data[7:0],zorro_write_capture_data[15:8],zorro_write_capture_data[7:0],zorro_write_capture_data[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;

@@ -1015,6 +1015,11 @@ container before any output.
   bytes are consumed, drain with empty EOF feeds, copy each `TILE_READY`
   result before the next feed, and continue until `COMPLETE`. Drains consume
   no input bytes.
+- For surface, framebuffer and tiled output, the first `COMPLETE` reply
+  reports the decoded canvas size in `tile_width` and `tile_height`.
+  `bytes_written` counts all pixel bytes in that canvas, excluding row
+  padding. For tiled output this is a total, not another tile to copy.
+  Further empty EOF feeds return `COMPLETE` with `bytes_written` set to zero.
 - The firmware limits are 8 MiB of compressed input, 8192 pixels per
   dimension and 6 MiPixels per canvas. One WebP session reserves the shared
   72 MiB decode-state budget, and the input, canvases, allocation headers and
@@ -1277,13 +1282,21 @@ The input is 188-byte packets, or 192-byte M2TS packets (a 4-byte timestamp
 before each 188-byte packet). The firmware finds the packet size from the sync
 bytes and finds them again after damaged bytes. It follows the first program
 of the PAT, and in its PMT the first video stream of stream type 0x01 or 0x02
-and the first audio stream of type 0x03 or 0x04. Audio is
-`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
+and the first audio stream of type 0x03 or 0x04.
+
+FFmpeg can mark MPEG tracks as private data (0x06) in M2TS. For a program
+registered as HDMV, ZZPlay and `MPEG2.ZZM` can fill a missing track from
+a private entry, including one with a language tag. A matching PES start
+must carry the appropriate stream ID and an MPEG video sequence header or
+MPEG audio frame header in the same packet. Explicit MPEG types take
+priority. Ordinary 188-byte TS packets still require explicit types.
+
+Audio is `ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
 refuses AC-3 and LPCM with `ZZ9K_STATUS_UNSUPPORTED`. Other streams, packets
 with the transport error flag and packets without payload are skipped. A gap
 in the continuity counter of a followed stream drops the picture or audio
-packet being assembled. A stream with no PMT, or a PMT that names no MPEG
-video or audio stream, produces no pictures. No service flag names Transport
+packet being assembled. A stream with no PMT or no recognized MPEG video
+track produces no pictures. No service flag names Transport
 Stream support: firmware without it refuses container 3 at Begin with
 `ZZ9K_STATUS_UNSUPPORTED`. The flags that apply are those of a Program Stream
 (`ZZ9K_SERVICE_FLAG_VIDEO_MPEG_PS`, with `ZZ9K_SERVICE_FLAG_VIDEO_MPEG2` for
@@ -1403,7 +1416,7 @@ MP3-only Begin.
 | End and drain | `ZZ9K_AUDIO_STREAM_FEED_EOF` finishes the stream and returns `ZZ9K_AUDIO_STREAM_RESULT_DONE` after the PCM is consumed. `ZZ9K_AUDIO_STREAM_FEED_DRAIN` requires `ZZ9K_CAP_AUDIO_STREAM_DRAIN` (and library revision 27, `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN`). It decodes complete frames, plays out queued PCM until `ZZ9K_AUDIO_STREAM_RESULT_DRAINED`, and keeps incomplete compressed input for a later feed. |
 | Cleanup | Close frees the decoder allocations and invalidates the session handle. A mailbox reset or firmware restart invalidates every active session. |
 
-#### Rate and channel reduction
+### Rate and channel reduction
 
 Firmware that reports `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE` (bit 27 of the
 audio service flags, printed as `stream-reduce` by `zz9k-services`) honours
@@ -1451,7 +1464,7 @@ reads. Each stage delays the PCM by 29 samples of its input rate (about 0.6
 ms at 48 kHz); the last few samples of a stream stay in the filter when the
 stream ends.
 
-#### FLAC sessions
+### FLAC sessions
 
 `ZZ9K_AUDIO_CODEC_FLAC` needs `ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` and
 `ZZ9K_CAP_AUDIO_FLAC`; firmware that does not advertise them refuses FLAC.
@@ -1488,7 +1501,7 @@ stream ends.
 - Gain, Stop, Play again, Feed EOF and drain, and the result fields behave as
   for an MP3 session.
 
-#### Ogg Vorbis sessions
+### Ogg Vorbis sessions
 
 `ZZ9K_AUDIO_CODEC_VORBIS` needs `ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM` and
 `ZZ9K_CAP_AUDIO_VORBIS`; firmware that does not advertise them refuses
@@ -1537,7 +1550,7 @@ When the decoder heap belongs to the second core, the firmware releases it
 there in the background and keeps the session slot reserved until that is
 done.
 
-#### Water marks and diagnostics
+### Water marks and diagnostics
 
 `ZZ9KAudioStreamBeginDesc.low_water_bytes` is the PCM-ring refill threshold:
 while a session is bound to the AX output, the firmware tops the decoded PCM
@@ -2395,6 +2408,17 @@ if (status == ZZ9K_STATUS_OK) {
 }
 zz9k_event_timer_close(&timer);
 ```
+
+Open the timer in the task that waits on it. Reuse it for successive waits,
+one at a time. Each wait that arms the timer clears its private signal first,
+so an earlier abort cannot shorten the new timeout. Rebuild clients that
+use `zz9k/event_wait.h` to pick up this change. Replacing `zz9k.library`
+alone does not update the inline helpers.
+
+A timeout or a break signal ends the wait, not the queued requests. Before
+deleting the reply port or reusing the request storage, cancel any outstanding
+requests with `ZZ9KCancelAsync()` and drain the port. A request that finished
+before cancellation may already have its normal reply on the port.
 
 `ZZ9KCallAsyncBatchMsg()` queues several requests to the same port. Use it
 for datatypes, archive workers, crypto batches, and scaler or decode pipelines

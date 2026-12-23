@@ -15,7 +15,7 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | Offset | Name | Description |
 | --- | --- | --- |
 | `0x00` | `IDENTITY` | `0x52495831` (`RIX1`) |
-| `0x04` | `VERSION` | `0x00020004` (EF FIFO transport). Minor 1 added `DBG_BUSY_CYCLES`, minor 2 `CONTROL.COLOR_SWAP`, minor 3 the `TEXTURE` capability, minor 4 its `COMBINE` bit. `TEXEL_LA` is bit 4 of the `TEXTURE` register, not of this word. |
+| `0x04` | `VERSION` | `0x00020005` (EF FIFO transport). Minor 1 added `DBG_BUSY_CYCLES`, minor 2 `CONTROL.COLOR_SWAP`, minor 3 the `TEXTURE` capability, minor 4 its `COMBINE` bit, minor 5 `CLOCK`. `TEXEL_LA` is bit 4 of the `TEXTURE` register, not of this word. |
 | `0x08` | `CONTROL` | bit 0 `ENABLE`; bit 1 W1P renderer soft reset; bit 2 `COLOR_SWAP`, swap the two bytes of every RGB565 colour-buffer access.  Reset discards in-flight renderer state; firmware MUST reset the FIFO separately before reuse. |
 | `0x0c` | `STATUS` | bit 0 enabled; bit 1 idle; bit 2 renderer busy; bit 3 triangle active; bit 4 rasterizer stall; bits 15:8 outstanding writes; bits 23:16 outstanding reads. |
 | `0x10` | `DBG_STREAM` | bit 0 command valid, bit 1 command ready, bit 2 RasterIX response valid, bit 3 response last. |
@@ -30,6 +30,23 @@ separate command-buffer descriptor engine, completion queue, or interrupt.
 | `0x50` | `DBG_LAST_ARID` | low 6 bits: last renderer memory read ID |
 | `0x54` | `STENCIL` | read-only capability: `0x53544e31` (`STN1`) in a build with the stencil option, 0 otherwise. Writes are ignored. |
 | `0x58` | `TEXTURE` | read-only capability bits. Bit 0 `WRAP`: the TMU texture configuration accepts mirrored repeat and clamp to border. Bit 1 `LOD`: render-config register 19 sets mip level clamps and an LOD bias. Bit 2 `COMBINE`: DOT3 rounds once, and render-config register 21 adds the combine3 functions and ZERO sources. Bit 3 `TRILINEAR`: bit 30 of register 19 selects trilinear sampling. Bit 4 `TEXEL_LA`: pixel format 3 is LA88 (luminance in the high byte, alpha in the low byte, unpacked to R=G=B=L). Bit 5 `BLEND_EQUATION`: bits 11:9 of render-config register 0 (`FEATURE_ENABLE`) select the blend equation. Bit 6 `COLOR_MASK`: the colour mask keeps red, green and blue one by one. The register is named after its first bits; bits 5 and 6 are not texture capabilities. Images built before this register read 0. Writes are ignored. |
+
+## Renderer clock
+
+CSR `CLOCK` at `0x5c` reads `0x5243` in bits 31:16. Bit 0 selects Auto
+(0, reset default) or Always on (1). Bit 1 reads 1 while the clock is
+stopped. Bits 15:2 count restarts modulo 16384, including restarts for
+soft reset and Always on. Only bit 0 is writable. Renderer soft reset
+preserves the policy and count. Older images lack this register.
+
+Auto stops the 100 MHz renderer clock after 65536 consecutive idle cycles
+(about 0.66 ms). The command processor, pixel pipeline and memory requests
+must all have drained. A command at the FIFO output restarts the clock
+before the FIFO releases its first word. The renderer retains its state.
+Reading the CSRs does not wake it. `CONTROL.ENABLE` still controls command
+intake independently of clock policy.
+
+## Completion
 
 `STATUS.IDLE` is a liveness/drain observation only.  It is not a frame fence:
 the command FIFO can contain a not-yet-started packet and neither a CSR counter

@@ -34,6 +34,41 @@ flags and run under `qemu-arm` in Docker:
 test/rtg/neon_run.sh
 ```
 
+## Native Picasso96 scroll benchmark
+
+Build from the repository root:
+
+```sh
+mkdir -p build
+docker run --rm -v "$PWD/test/rtg:/src:ro" -v "$PWD/build:/out" \
+  amigadev/crosstools:m68k-amigaos m68k-amigaos-gcc -m68030 -O2 -noixemul \
+  /src/scroll_amiga.c -o /out/scroll_amiga
+```
+
+Copy `build/scroll_amiga` to `RAM:` on a 68030 or newer Amiga with a
+Picasso96 Workbench and `Picasso96API.library` v2 or newer. Run in Shell:
+
+```text
+RAM:scroll_amiga >RAM:scroll.csv
+RAM:scroll_amiga 16 >RAM:scroll16.csv
+```
+
+Omit the depth to match Workbench, or request `8`, `15`, `16` or `32`.
+The test copies pixels in an offscreen bitmap. If Workbench cannot supply
+a matching bitmap, it opens a temporary screen in the requested format
+and closes it after the run. `depth` is the depth reported by Picasso96,
+which can be 24 for a 32-bit bitmap.
+It stops with return code 20 if the format cannot be allocated, the bitmap
+is off the card at verification, or a pixel check fails.
+
+Each CSV row times a batch of overlapping copies through `BltBitMap`,
+including the final `WaitBlit`. `pitch` is in bytes. `dx` and `dy` give
+the signed displacement in pixels. Divide `ticks` by `hz * reps` for
+seconds per copy. Before each batch, an untimed copy checks the first,
+middle and last destination rows and the surrounding borders. The
+1280-pixel-wide vertical moves also test contiguous rows when the pitch
+matches the row size.
+
 ## Benchmark limits
 
 Compare benchmark results only between firmware revisions on the same host.

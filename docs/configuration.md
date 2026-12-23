@@ -149,10 +149,22 @@ word halves, including the upper half used by Zorro II reads.
 | `int2` | `on`, `off`, `1`, `0` | Selects INT2 instead of INT6. |
 | `offscreen_bitmaps` | `on`, `off`, `1`, `0` | Enables or disables Picasso96 off-screen bitmaps. |
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
+| `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
+| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
 
 Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
 precedence over equivalent file settings; remove old overrides when migrating.
+
+The firmware applies `rasterix_clock` at boot. A client can also change the
+mode of the running card, which leaves the file as it is; see
+[Reading and changing the RasterIX clock](modules.md#reading-and-changing-the-rasterix-clock).
+
+The firmware applies `cpu_clock` at cold boot. If the file contains no
+valid setting, it uses `auto`. A client can change the policy of the running
+card and leave the file as it is; see
+[Reading and changing the ARM CPU clock](modules.md#reading-and-changing-the-arm-cpu-clock).
+The CPU and RasterIX clock settings are independent.
 
 The `gamma` value is the boot gamma. `REG_ZZ_GAMMA` (`0x64`) changes the output
 gamma live, in hundredths (`20`–`500`, `0` or `100` for identity), and the

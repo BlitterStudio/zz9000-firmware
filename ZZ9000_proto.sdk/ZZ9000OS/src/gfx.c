@@ -30,6 +30,26 @@ uint32_t* fb=0;
 /* Canonical destination stride in uint32_t words for every renderer. */
 uint32_t fb_pitch=0;
 
+/* A row of 8-bit pixels. The C library's memset is twice as slow per row
+ * when the row does not start on a 32-bit word: 100x100 at x = 10 took
+ * 41 us against 20 us at x = 0 (A4000/68060, 2026-12-19). Rows start at
+ * any x. */
+static inline void memset8(uint8_t *dst, uint8_t val, uint32_t count) {
+#ifdef __ARM_NEON__
+	uint8x16_t v = vdupq_n_u8(val);
+	while (count >= 16) {
+		vst1q_u8(dst, v);
+		dst += 16; count -= 16;
+	}
+#else
+	while (count >= 4) {
+		dst[0] = val; dst[1] = val; dst[2] = val; dst[3] = val;
+		dst += 4; count -= 4;
+	}
+#endif
+	while (count--) *dst++ = val;
+}
+
 static inline void memset16(uint16_t *dst, uint16_t val, uint32_t count) {
 #ifdef __ARM_NEON__
 	uint16x8_t v = vdupq_n_u16(val);
@@ -355,7 +375,7 @@ static inline void draw_horizontal_line_solid(uint32_t *dp, int32_t x,
 {
 	switch (color_format) {
 	case MNTVA_COLOR_8BIT:
-		memset((uint8_t *)dp + x, u8_fg, count);
+		memset8((uint8_t *)dp + x, u8_fg, count);
 		break;
 	case MNTVA_COLOR_16BIT565:
 	case MNTVA_COLOR_15BIT:
@@ -452,7 +472,7 @@ void fill_rect_solid(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 	for (uint16_t cur_y = rect_y1; cur_y < rect_y2; cur_y++) {
 		switch(color_format) {
 			case MNTVA_COLOR_8BIT:
-				memset((uint8_t *)p + rect_x1, (uint8_t)(rect_rgb >> 24), w);
+				memset8((uint8_t *)p + rect_x1, (uint8_t)(rect_rgb >> 24), w);
 				break;
 		case MNTVA_COLOR_16BIT565:
 		case MNTVA_COLOR_15BIT:
@@ -585,6 +605,145 @@ static int copy_rects_overlap(const uint32_t* dst, uint32_t dst_pitch,
 	return d_lo < s_hi && s_lo < d_hi;
 }
 
+/* One row of a minterm blit, dst = f(src, dst) on every byte. The minterm
+ * is Picasso96's: bit 3 = src & dst, bit 2 = src & ~dst, bit 1 = ~src & dst,
+ * bit 0 = ~src & ~dst. Right to left when the rows overlap that way. */
+static void minterm_row(uint8_t *d, const uint8_t *s, int32_t n,
+	uint8_t minterm, int reverse)
+{
+#define MINTERM_ROW(expr) \
+	if (reverse) { \
+		for (int32_t i = n - 1; i >= 0; i--) { \
+			uint8_t sv = s[i], dv = d[i]; \
+			(void)sv; (void)dv; \
+			d[i] = (uint8_t)(expr); \
+		} \
+	} else { \
+		for (int32_t i = 0; i < n; i++) { \
+			uint8_t sv = s[i], dv = d[i]; \
+			(void)sv; (void)dv; \
+			d[i] = (uint8_t)(expr); \
+		} \
+	} \
+	break;
+
+	switch (minterm) {
+	case MINTERM_FALSE:      MINTERM_ROW(0)
+	case MINTERM_NOR:        MINTERM_ROW(~(sv | dv))
+	case MINTERM_ONLYDST:    MINTERM_ROW(~sv & dv)
+	case MINTERM_NOTSRC:     MINTERM_ROW(~sv)
+	case MINTERM_ONLYSRC:    MINTERM_ROW(sv & ~dv)
+	case MINTERM_INVERT:     MINTERM_ROW(~dv)
+	case MINTERM_EOR:        MINTERM_ROW(sv ^ dv)
+	case MINTERM_NAND:       MINTERM_ROW(~(sv & dv))
+	case MINTERM_AND:        MINTERM_ROW(sv & dv)
+	case MINTERM_NEOR:       MINTERM_ROW(~(sv ^ dv))
+	case MINTERM_DST:        break;
+	case MINTERM_NOTONLYSRC: MINTERM_ROW(~sv | dv)
+	case MINTERM_SRC:        MINTERM_ROW(sv)
+	case MINTERM_NOTONLYDST: MINTERM_ROW(sv | ~dv)
+	case MINTERM_OR:         MINTERM_ROW(sv | dv)
+	case MINTERM_TRUE:       MINTERM_ROW(0xFF)
+	}
+#undef MINTERM_ROW
+}
+
+#ifdef __ARM_NEON__
+/* Load the entire burst before writing any of it: the shift can be one byte.
+ * In assembly because GCC reorders the loads of the intrinsics, which made
+ * wide scrolls to the right 13% slower on a card. */
+static inline void move_burst(uint8_t *dst, const uint8_t *src)
+{
+	__asm__ volatile(
+		"vld1.8 {d16-d19}, [%0]!\n\t"
+		"vld1.8 {d20-d23}, [%0]\n\t"
+		"vst1.8 {d16-d19}, [%1]!\n\t"
+		"vst1.8 {d20-d23}, [%1]"
+		: "+r"(src), "+r"(dst) :
+		: "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "memory");
+}
+#endif
+
+/* memmove for pixel rows. The C library's memmove copies byte by byte when
+ * a pointer is not word-aligned, so the ends of a row are done here too.
+ * Every step loads all it stores first, so the spans may overlap. */
+static inline void move_pixels(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+#ifdef __ARM_NEON__
+	uintptr_t ahead = (uintptr_t)dst - (uintptr_t)src;
+
+	/* Vertical scrolls: the two spans of a row do not overlap. Below this
+	 * width memcpy is faster than the bursts, up to twice as fast. */
+	if (bytes < 256 && ahead >= bytes && -ahead >= bytes) {
+		memcpy(dst, src, bytes);
+		return;
+	}
+	if (ahead < bytes) {
+		/* Aligning the stores here made a 32-bit scroll to the right
+		 * slower: it moves the loads off their 8-byte boundary. */
+		while (bytes >= 64) {
+			bytes -= 64;
+			if (bytes >= 128) {
+				__builtin_prefetch(src + bytes - 96);
+				__builtin_prefetch(src + bytes - 128);
+			}
+			move_burst(dst + bytes, src + bytes);
+		}
+		while (bytes >= 16) {
+			bytes -= 16;
+			vst1q_u8(dst + bytes, vld1q_u8(src + bytes));
+		}
+		if (bytes >= 8) {
+			bytes -= 8;
+			vst1_u8(dst + bytes, vld1_u8(src + bytes));
+		}
+		while (bytes--)
+			dst[bytes] = src[bytes];
+	} else {
+		if (bytes >= 64) {
+			/* 16-byte aligned stores: up to a quarter faster for a
+			 * row that starts at an odd x. */
+			size_t edge = -(uintptr_t)dst & 15;
+
+			bytes -= edge;
+			if (edge & 8) {
+				vst1_u8(dst, vld1_u8(src));
+				dst += 8;
+				src += 8;
+			}
+			for (edge &= 7; edge; edge--)
+				*dst++ = *src++;
+		}
+		while (bytes >= 64) {
+			if (bytes > 160) {
+				__builtin_prefetch(src + 128);
+				__builtin_prefetch(src + 160);
+			}
+			move_burst(dst, src);
+			dst += 64;
+			src += 64;
+			bytes -= 64;
+		}
+		while (bytes >= 16) {
+			vst1q_u8(dst, vld1q_u8(src));
+			dst += 16;
+			src += 16;
+			bytes -= 16;
+		}
+		if (bytes >= 8) {
+			vst1_u8(dst, vld1_u8(src));
+			dst += 8;
+			src += 8;
+			bytes -= 8;
+		}
+		while (bytes--)
+			*dst++ = *src++;
+	}
+#else
+	memmove(dst, src, bytes);
+#endif
+}
+
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	if (w == 0 || h == 0)
@@ -592,106 +751,61 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 
 	if (!clamp_rect_to_fb_bounds(rect_x1, &w, rect_y1, &h, color_format))
 		return;
-	if (!copy_src_ok(sp_src, src_pitch, rect_sx, rect_sy, w, h,
-		bytes_per_pixel(color_format)))
+	uint32_t bpp = bytes_per_pixel(color_format);
+	if (!copy_src_ok(sp_src, src_pitch, rect_sx, rect_sy, w, h, bpp))
 		return;
 
 	uint32_t* dp = fb + (rect_y1 * fb_pitch);
 	uint32_t* sp = sp_src + (rect_sy * src_pitch);
-	uint16_t rect_y2 = rect_y1 + h - 1;
-	uint8_t mask = 0xFF; // Perform mask handling, just in case we get a FillRectComplete at some point.
-	uint32_t color_mask = 0x00FFFFFF;
-
-	uint8_t u8_fg = 0;
-	uint32_t fg_color = 0;
 
 	int32_t line_step_d = fb_pitch, line_step_s = src_pitch;
-	int8_t x_reverse = 0;
 
-	/* Copies that do not overlap, which include every BlitRectNoMaskComplete
-	 * between two bitmaps (a window present from an off-screen bitmap), go
-	 * top-down and left to right, the order the output scans. Only an
-	 * overlapping copy within one bitmap needs the order its coordinates
-	 * give, so that no source pixel is overwritten before it is read. */
-	if (copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src, src_pitch,
-		rect_sx, rect_sy, w, h, bytes_per_pixel(color_format))) {
-		if (rect_sy < rect_y1) {
-			line_step_d = -fb_pitch;
-			dp = fb + (rect_y2 * fb_pitch);
-			line_step_s = -src_pitch;
-			sp = sp_src + ((rect_sy + h - 1) * src_pitch);
+	/* Keep disjoint bitmap presents in scan order. Packed scrolls are
+	 * one contiguous move; never include padding in that move. */
+	int overlap = copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src,
+		src_pitch, rect_sx, rect_sy, w, h, bpp);
+	size_t bytes = w * bpp;
+	if (overlap && draw_mode == MINTERM_SRC && fb_pitch == src_pitch) {
+		uint8_t *dst = (uint8_t *)dp + rect_x1 * bpp;
+		const uint8_t *src = (uint8_t *)sp + rect_sx * bpp;
+		if (dst == src)
+			return;
+		if (bytes == framebuffer_row_bytes()) {
+			move_pixels(dst, src, bytes * h);
+			return;
 		}
+	}
 
-		if (rect_sx < rect_x1) {
-			x_reverse = 1;
-		}
+	if (overlap && rect_sy < rect_y1) {
+		line_step_d = -line_step_d;
+		dp += (h - 1) * fb_pitch;
+		line_step_s = -line_step_s;
+		sp += (h - 1) * src_pitch;
 	}
 
 	if (draw_mode == MINTERM_SRC) {
-		for (uint16_t y_line = 0; y_line < h; y_line++) {
-			switch(color_format) {
-				case MNTVA_COLOR_8BIT:
-					if (!x_reverse)
-						memcpy((uint8_t *)dp + rect_x1, (uint8_t *)sp + rect_sx, w);
-					else
-						memmove((uint8_t *)dp + rect_x1, (uint8_t *)sp + rect_sx, w);
-					break;
-				case MNTVA_COLOR_16BIT565:
-				case MNTVA_COLOR_15BIT:
-					if (!x_reverse)
-						memcpy((uint16_t *)dp + rect_x1, (uint16_t *)sp + rect_sx, w * 2);
-					else
-						memmove((uint16_t *)dp + rect_x1, (uint16_t *)sp + rect_sx, w * 2);
-					break;
-				case MNTVA_COLOR_32BIT:
-					if (!x_reverse)
-						memcpy(dp + rect_x1, sp + rect_sx, w * 4);
-					else
-						memmove(dp + rect_x1, sp + rect_sx, w * 4);
-					break;
-			}
+		/* Rows run bottom-up for downward scrolls, but a burst only
+		 * has to run backwards if the two spans in this row overlap. */
+		for (;;) {
+			uint8_t *dst = (uint8_t *)dp + rect_x1 * bpp;
+			const uint8_t *src = (uint8_t *)sp + rect_sx * bpp;
+			if (overlap)
+				move_pixels(dst, src, bytes);
+			else
+				memcpy(dst, src, bytes);
+			if (--h == 0)
+				break;
 			dp += line_step_d;
 			sp += line_step_s;
 		}
-	}
-	else {
+	} else {
+		/* Every minterm is bitwise, so the rows are combined as bytes
+		 * whatever the pixel size. */
+		int x_reverse = overlap && rect_sx < rect_x1;
 		for (uint16_t y_line = 0; y_line < h; y_line++) {
-			if (x_reverse) {
-				for (int32_t x = (int32_t)w - 1; x >= 0; x--) {
-					if (color_format == MNTVA_COLOR_8BIT) {
-						u8_fg = ((uint8_t *)sp)[rect_sx + x];
-						HANDLE_MINTERM_PIXEL_8(u8_fg, ((uint8_t *)dp)[rect_x1 + x]);
-					}
-					else if (color_format == MNTVA_COLOR_16BIT565 || color_format == MNTVA_COLOR_15BIT) {
-						fg_color = ((uint16_t *)sp)[rect_sx + x];
-						uint16_t* dpx1 = (uint16_t*)dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-					else {
-						fg_color = sp[rect_sx + x];
-						uint32_t* dpx1 = dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-				}
-			}
-			else {
-				for (int32_t x = 0; x < w; x++) {
-					if (color_format == MNTVA_COLOR_8BIT) {
-						u8_fg = ((uint8_t *)sp)[rect_sx + x];
-						HANDLE_MINTERM_PIXEL_8(u8_fg, ((uint8_t *)dp)[rect_x1 + x]);
-					}
-					else if (color_format == MNTVA_COLOR_16BIT565 || color_format == MNTVA_COLOR_15BIT) {
-						fg_color = ((uint16_t *)sp)[rect_sx + x];
-						uint16_t* dpx1 = (uint16_t*)dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-					else {
-						fg_color = sp[rect_sx + x];
-						uint32_t* dpx1 = dp + rect_x1;
-						HANDLE_MINTERM_PIXEL_16_32(fg_color, dpx1);
-					}
-				}
-			}
+			minterm_row((uint8_t *)dp + rect_x1 * bpp,
+				(const uint8_t *)sp + rect_sx * bpp,
+				(int32_t)(w * bpp), draw_mode, x_reverse);
 			dp += line_step_d;
 			sp += line_step_s;
 		}
@@ -1542,14 +1656,16 @@ static inline void rl_cache_invalidate(void) {
 	memset(rl_cache_valid, 0, sizeof(rl_cache_valid));
 }
 
-static inline uint8_t reverse_lookup(uint32_t *bmp_pal, uint8_t planes, uint32_t fg_color) {
+/* The palette index of a destination pixel. color_bits covers the bits of a
+ * palette entry that hold the pixel: only the low half at 15 and 16 bits. */
+static inline uint8_t reverse_lookup(uint32_t *bmp_pal, uint8_t planes, uint32_t fg_color, uint32_t color_bits) {
 	uint8_t slot = (fg_color ^ (fg_color >> 8)) & RL_CACHE_MASK;
 	if (rl_cache_valid[slot] && rl_cache_keys[slot] == fg_color)
 		return rl_cache_vals[slot];
 
 	uint16_t num_colors = planes >= 8 ? 256 : (uint16_t)(1u << planes);
 	for (uint16_t i = 0; i < num_colors; i++) {
-		if (bmp_pal[i] == fg_color) {
+		if ((bmp_pal[i] & color_bits) == fg_color) {
 			rl_cache_keys[slot] = fg_color;
 			rl_cache_vals[slot] = (uint8_t)i;
 			rl_cache_valid[slot] = 1;
@@ -1649,6 +1765,9 @@ static void p2d_rect_common(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int1
 	uint16_t cur_byte = 0;
 	uint8_t direct_copy = (draw_mode == MINTERM_SRC || draw_mode == MINTERM_NOTSRC);
 	uint8_t invert_planar = draw_mode & 0x01;
+	int dst16 = color_format != MNTVA_COLOR_32BIT;
+	uint32_t color_bits = dst16 ? 0xFFFF : 0xFFFFFFFF;
+	uint8_t index_mask = planes >= 8 ? 0xFF : (uint8_t)((1U << planes) - 1U);
 
 	if (!planar_src_ok(bmp_data_src, 256 * 4, planes, src_line_pitch, h))
 		return;
@@ -1723,72 +1842,76 @@ static void p2d_rect_common(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int1
 				uint8_t b=0,nb=0,c,d=0;
 				if (mp && !(mp[cur_byte] & cur_bit))
 					goto next_pixel;
+				uint32_t dst = dst16 ? ((uint16_t *)dp)[x] : dp[x];
 				switch(draw_mode) {
 					case MINTERM_FALSE:
 						d = 0;
 					break;
 					case MINTERM_NOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c | b);
 					break;
 					case MINTERM_ONLYDST:
 						DECODE_INVERTED_PLANAR_PIXEL(nb);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c & nb;
 					break;
 					case MINTERM_ONLYSRC:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = (~c) & b;
 					break;
 					case MINTERM_INVERT:
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~c;
 					break;
 					case MINTERM_EOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c ^ b;
 					break;
 					case MINTERM_NAND:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c & b);
 					break;
 					case MINTERM_AND:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c & b;
 					break;
 					case MINTERM_NEOR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = ~(c ^ b);
 					break;
 					case MINTERM_DST:
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c;
 					break;
 					case MINTERM_NOTONLYSRC:
 						DECODE_INVERTED_PLANAR_PIXEL(nb);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c | nb;
 					break;
 					case MINTERM_NOTONLYDST:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = (~c) | b;
 					break;
 					case MINTERM_OR:
 						DECODE_PLANAR_PIXEL(b);
-						c = reverse_lookup(bmp_pal, planes, dp[x]);
+						c = reverse_lookup(bmp_pal, planes, dst, color_bits);
 						d = c | b;
 					break;
 					case MINTERM_TRUE:
-						d = (1<<planes) - 1;
+						d = 0xFF;
 					break;
 				}
+				/* The inverting minterms set the bits above the source's
+				 * depth too. */
+				d &= index_mask;
 
 				switch (color_format) {
 					case MNTVA_COLOR_16BIT565:
@@ -1835,72 +1958,6 @@ void p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t
 void p2d_rect_masked(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
 	p2d_rect_common(sx, sy, dx, dy, w, h, draw_mode, planes, mask, layer_mask,
 		color_mask, src_line_pitch, bmp_data_src, color_format, 1);
-}
-
-void orig_p2d_rect(int16_t sx, int16_t sy, int16_t dx, int16_t dy, int16_t w, int16_t h, uint8_t draw_mode, uint8_t planes, uint8_t mask, uint8_t layer_mask, uint32_t color_mask, uint16_t src_line_pitch, uint8_t *bmp_data_src, uint32_t color_format) {
-	uint32_t *dp = fb + (dy * fb_pitch);
-
-	uint8_t cur_bit, base_bit, base_byte;
-	uint16_t cur_byte = 0, cur_pixel = 0;
-	uint32_t fg_color = 0;
-
-	uint32_t plane_size = src_line_pitch * h;
-	uint32_t *bmp_pal = (uint32_t *)bmp_data_src;
-	uint8_t *bmp_data = bmp_data_src + (256 * 4);
-
-	uint8_t *pp[8];
-	for (int i = 0; i < planes && i < 8; i++)
-		pp[i] = bmp_data + (plane_size * i);
-
-	cur_bit = base_bit = (0x80 >> (sx % 8));
-	cur_byte = base_byte = ((sx / 8) % src_line_pitch);
-
-	for (int16_t line_y = 0; line_y < h; line_y++) {
-		for (int16_t x = dx; x < dx + w; x++) {
-			cur_pixel = 0;
-			if (draw_mode & 0x01)
-				DECODE_INVERTED_PLANAR_PIXEL(cur_pixel)
-			else
-				DECODE_PLANAR_PIXEL(cur_pixel)
-			fg_color = bmp_pal[cur_pixel];
-
-			if (mask == 0xFF && (draw_mode == 0x0C || draw_mode == 0x03)) {
-				switch (color_format) {
-					case MNTVA_COLOR_16BIT565:
-					case MNTVA_COLOR_15BIT:
-						((uint16_t *)dp)[x] = fg_color;
-						break;
-					case MNTVA_COLOR_32BIT:
-						dp[x] = fg_color;
-						break;
-				}
-				goto skip;
-			}
-
-			HANDLE_MINTERM_PIXEL_16_32(fg_color, dp);
-
-			skip:;
-			if ((cur_bit >>= 1) == 0) {
-				cur_bit = 0x80;
-				cur_byte++;
-				if (cur_byte >= src_line_pitch) cur_byte = 0;
-			}
-
-		}
-		dp += fb_pitch;
-		if ((line_y + sy + 1) % h) {
-			bmp_data += src_line_pitch;
-			for (int i = 0; i < planes && i < 8; i++)
-				pp[i] += src_line_pitch;
-		}
-		else {
-			bmp_data = bmp_data_src + (256 * 4);
-			for (int i = 0; i < planes && i < 8; i++)
-				pp[i] = bmp_data + (plane_size * i);
-		}
-		cur_bit = base_bit;
-		cur_byte = base_byte;
-	}
 }
 
 #define PATTERN_FILLRECT_LOOPX \

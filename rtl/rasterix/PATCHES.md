@@ -832,7 +832,7 @@ reordering, seeds 1-4).
   and the join instead of through the filter's own delay and a register stage behind the join: the same shift-register
   bits as before plus a few, where registers of the fragment's width would have cost hundreds of flip-flops.
   The TMU is eighteen cycles deep, twenty for a trilinear fragment. (5) The wrapper's CSR `0x58` reports bit 3
-  `TRILINEAR`; `VERSION` stays `0x00020004`, since the bit is read, not assumed.
+  `TRILINEAR`; clients check this bit independently of `VERSION`.
 - Default behaviour: bit 30 is clear after configuration, every level, texel and fragment is that of the tree before
   this patch, a few cycles later. Firmware sets the bit only when CSR `0x58` reports `TRILINEAR` and `LOD`.
 - Verification: `test/rasterix/run_lod_calculator_sim.sh` (Verilator) checks the level, the weight and the

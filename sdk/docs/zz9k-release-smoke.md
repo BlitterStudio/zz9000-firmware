@@ -234,7 +234,10 @@ are Zorro III diagnostics.
     Work:Video/test.ts` for an MPEG-2 or MPEG-1 video with MP2 audio. ZZPlay
     must not report that the firmware refused the stream. The overlay
     behaviour is the same as for the Program Stream and the audio is in sync.
-    An `.m2ts` file with 192-byte packets plays the same way.
+    Also remux an MPEG-1 video with MP2 audio using
+    `ffmpeg -i test.mpg -map 0 -c copy -f mpegts -mpegts_m2ts_mode 1 test.m2ts`.
+    Play `test.m2ts` with `ZZPlay --fps`. Check the frame count and audio
+    against `test.mpg` even if FFmpeg marks both tracks as private data.
 
 11. Check ZZPlay network playback. This needs a running TCP/IP stack;
     the `https://` part also needs AmiSSL 6.1 or later. Use an MP3 station that

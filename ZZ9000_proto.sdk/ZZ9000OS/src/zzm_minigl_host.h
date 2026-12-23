@@ -162,4 +162,11 @@ void zzm_minigl_boot_caps_init(uint32_t image_flavour);
 const zzm_minigl_boot_caps_t *zzm_minigl_boot_caps(void);
 const zzm_graphics_hw_t *zzm_minigl_graphics_hw(void);
 
+/* RasterIX idle clock control (CSR 0x5c, CSR ABI 2.5 and later 2.x). On a
+ * bitstream without it both return 0: set writes nothing and query leaves
+ * *present 0. Set takes 0 (auto) or 1 (always on) and ignores other values;
+ * query returns the CSR's low word. */
+int zzm_minigl_rasterix_clock_set(uint32_t always_on);
+uint16_t zzm_minigl_rasterix_clock_query(uint16_t *present);
+
 #endif /* ZZM_MINIGL_HOST_H */

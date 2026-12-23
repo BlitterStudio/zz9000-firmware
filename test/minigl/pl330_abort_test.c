@@ -12,6 +12,7 @@ extern const void *zzm_minigl_host_get_service(uint32_t id,
 
 #define RIX_CSR_BASE 0x83c60000U
 #define RIX_FIFO_BASE 0x83c70000U
+#define RIX_CSR_CLOCK (RIX_CSR_BASE + 0x5cU)
 #define DMAC_BASE 0xf8003000U
 #define SLCR_APER_CLK_CTRL 0xf800012cU
 #define SLCR_DMAC_RST_CTRL 0xf800020cU
@@ -31,6 +32,11 @@ static unsigned fifo_resets;
 static unsigned reporter_calls;
 static unsigned platform_sync_aborts;
 static unsigned platform_fifo_resets;
+static uint32_t csr_version = 0x00020000U;
+static uint32_t clock_csr;
+static unsigned clock_reads;
+static unsigned clock_writes;
+static uint32_t clock_written;
 
 int printf(const char *format, ...)
 {
@@ -54,7 +60,11 @@ uint32_t Xil_In32(uintptr_t address)
     if (address == RIX_CSR_BASE)
         return 0x52495831U;
     if (address == RIX_CSR_BASE + 4U)
-        return 0x00020000U;
+        return csr_version;
+    if (address == RIX_CSR_CLOCK) {
+        ++clock_reads;
+        return clock_csr;
+    }
     if (address == DMAC_BASE + DMAC_DBGSTATUS)
         return debug_busy;
     if (address == DMAC_BASE + DMAC_CSR(DMAC_CHANNEL))
@@ -69,6 +79,10 @@ void Xil_Out32(uintptr_t address, uint32_t value)
         ++kill_writes;
     if (address == RIX_FIFO_BASE + FIFO_TDFR && value == FIFO_RESET_KEY)
         ++fifo_resets;
+    if (address == RIX_CSR_CLOCK) {
+        ++clock_writes;
+        clock_written = value;
+    }
 }
 
 void Xil_DCacheFlushRange(uint32_t address, uint32_t length)
@@ -333,8 +347,56 @@ static void test_abort_error_recovers_for_next_owner(void)
     service->pl330_abort(channel);
 }
 
+static void assert_no_clock_control(void)
+{
+    uint16_t present = 1U;
+
+    assert(zzm_minigl_rasterix_clock_query(&present) == 0U && present == 0U);
+    assert(!zzm_minigl_rasterix_clock_set(1U));
+    assert(!zzm_minigl_rasterix_clock_set(0U));
+    assert(clock_writes == 0U);
+}
+
+/* The clock CSR shares this file's RasterIX register mock. */
+static void test_rasterix_clock_control(void)
+{
+    uint16_t present = 0U;
+
+    /* Images without RasterIX (Zorro II) and older CSR ABIs never touch
+     * the offset; another major ABI is not assumed to keep it. */
+    clock_csr = 0x52430000U;
+    csr_version = 0x00020005U;
+    zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_STANDARD);
+    assert_no_clock_control();
+    csr_version = 0x00020004U;
+    zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_RASTERIX_EF);
+    assert_no_clock_control();
+    csr_version = 0x00030005U;
+    zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_RASTERIX_EF);
+    assert_no_clock_control();
+    assert(clock_reads == 0U);
+
+    csr_version = 0x00020005U;
+    zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_RASTERIX_EF);
+    clock_csr = 0x00000001U; /* no magic */
+    assert_no_clock_control();
+
+    clock_csr = 0x5243fffeU; /* auto, asleep, wake count at its maximum */
+    assert(zzm_minigl_rasterix_clock_query(&present) == 0xfffeU &&
+           present == 1U);
+    assert(zzm_minigl_rasterix_clock_set(1U));
+    assert(clock_writes == 1U && clock_written == 1U);
+    assert(zzm_minigl_rasterix_clock_set(0U));
+    assert(clock_writes == 2U && clock_written == 0U);
+    assert(!zzm_minigl_rasterix_clock_set(2U));
+    assert(!zzm_minigl_rasterix_clock_set(0x10000U));
+    assert(clock_writes == 2U);
+    csr_version = 0x00020000U;
+}
+
 int main(void)
 {
+    test_rasterix_clock_control();
     zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_RASTERIX_EF);
     test_platform_abort_is_synchronous();
     test_nonblocking_abort_waits_for_debug_idle();

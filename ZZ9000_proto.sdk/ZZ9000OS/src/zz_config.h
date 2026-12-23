@@ -19,6 +19,7 @@
 #define ZZ_CONFIG_H
 
 #include <stdint.h>
+#include "cpu_clock_policy.h"
 
 #define ZZ_CONFIG_FILENAME  "ZZ9000.CFG"
 /* Doubled for the ZZTop scandoubler-calibration keys (width/height ride
@@ -139,6 +140,24 @@ enum zz_config_key {
 	 * Absent when the build did not record either, and on older
 	 * firmware. */
 	ZZ_CONFIG_KEY_BUILD_DIRTY = 45,
+	/* Runtime capability, query only: present when overlapping plain
+	 * copies (scrolls) are moved in 64-byte NEON bursts that include
+	 * the faster row ends and short rows of PR #511, with value
+	 * ZZ_SCROLL_COPY_PROFILE (gfx.h, docs/modules.md). Absent on
+	 * older firmware. */
+	ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE = 46,
+	/* Runtime RasterIX clock state, query only: the low word of the clock
+	 * CSR. Bit 0 = always on, bit 1 = asleep, bits 15:2 = wakes since the
+	 * FPGA was reset (wraps). Present on Zorro III with a bitstream that
+	 * can stop the idle renderer clock; REG_ZZ_RASTERIX_CLOCK changes the
+	 * policy and the file key rasterix_clock sets it at boot. */
+	ZZ_CONFIG_KEY_RASTERIX_CLOCK = 47,
+	/* Runtime ARM CPU clock state, query only. Bits 1:0 = enum
+	 * cpu_clock_policy, bit 2 (CPU_CLOCK_LOW) = 500 or 400 MHz,
+	 * bit 3 (CPU_CLOCK_DEEP) = 400 MHz. Bits 15:4 reserved. Present on
+	 * platforms with CPU clock control; REG_ZZ_CPU_CLOCK changes the
+	 * policy and the file key cpu_clock sets it at boot. */
+	ZZ_CONFIG_KEY_CPU_CLOCK = 48,
 	ZZ_CONFIG_KEY_NUM
 };
 
@@ -224,6 +243,12 @@ struct zz_config {
 
 	uint8_t video_overlay_present;
 	uint16_t video_overlay;         /* 0-1, informational (drivers query it) */
+
+	uint8_t rasterix_clock_present;
+	uint16_t rasterix_clock;        /* 0=auto 1=always on */
+
+	uint8_t cpu_clock_present;
+	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
 
 	uint8_t fast_ram_present;
 	uint16_t fast_ram;              /* 0-1; advertisement is fail-closed */

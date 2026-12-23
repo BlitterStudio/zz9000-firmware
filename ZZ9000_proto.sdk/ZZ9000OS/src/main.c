@@ -40,6 +40,7 @@ void Xil_AssertNonVoid() {}
 
 #include "memorymap.h"
 #include "cpu_tls.h"
+#include "cpu_clock.h"
 #include "mntzorro.h"
 #include "video.h"
 #include "gamma.h"
@@ -1266,6 +1267,30 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 }
 
 
+/* Core 0 samples these at most once per millisecond in Auto. Count actual
+ * work, not an installed MiniGL worker, empty scans or status reads. */
+int cpu_clock_services_busy(void)
+{
+	taskq_shared_t *sh = scheduler_shared();
+	static uint32_t previous_tasks, previous_gl, previous_requests;
+	static uint16_t previous_capture;
+	uint32_t tasks = sh->tasks_on_core1;
+	uint32_t gl = sh->minigl_packets_on_core1;
+	uint32_t requests = sdk_mailbox_request_count();
+	uint16_t capture = audio_get_rx_status();
+	int changed = tasks != previous_tasks || gl != previous_gl ||
+		requests != previous_requests || capture != previous_capture;
+
+	previous_tasks = tasks;
+	previous_gl = gl;
+	previous_requests = requests;
+	previous_capture = capture;
+	return changed || taskq_has_active(&sh->queue) ||
+		zzapp_rec_next_allocated(0U) < zzapp_rec_capacity() ||
+		audio_fabric_ownership() != AUDIO_FABRIC_IDLE ||
+		sd_card_core1_owned() || usb_proxy_async_xfer_pending();
+}
+
 int main() {
 	init_platform();
 	core1_console_init();
@@ -1341,6 +1366,17 @@ int main() {
 #else
 	zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_STANDARD);
 #endif
+
+	if (zz_config_get()->rasterix_clock_present) {
+		// After the boot caps probe, which tells whether the bitstream
+		// has the clock control; without it nothing is written.
+		const struct zz_config *cfg = zz_config_get();
+
+		printf("[CFG] rasterix clock: %s%s\n",
+		       cfg->rasterix_clock ? "on" : "auto",
+		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
+		       "" : " unsupported by bitstream");
+	}
 
 	video_state = video_init();
 
@@ -1639,6 +1675,7 @@ int main() {
 	 * it shows a screen). */
 	XTime session_start;
 	XTime_GetTime(&session_start);
+	cpu_clock_init(zz_config_get()->cpu_clock, session_start);
 	XTime watch_last = 0;
 	XTime watch_gap_max = 0;
 	XTime session_last_write = 0;
@@ -1682,6 +1719,7 @@ int main() {
 		 * loader and the mailbox poll deadline use it. */
 		XTime module_now;
 		int audio_scene_busy = 0;
+		int clock_work = 0;
 		int hk_due;
 
 		XTime_GetTime(&module_now);
@@ -1845,19 +1883,24 @@ int main() {
 				if (zaddr >= MNT_FB_BASE) {
 					ptr = ptr + zaddr - MNT_FB_BASE;
 				} else if (zaddr < MNT_REG_BASE + 0x8000) {
-					// NOP (RX frame is here)
+					// 0x2000 - 0x7fff RX frames and boot ROM: read-only
+					ptr = NULL;
 				} else if (zaddr < MNT_REG_BASE + 0xa000) {
-					// 0x8000 - 0x9fff ETH TX frame (Z2)
+					// 0x8000 - 0x9fff ETH TX frame. The FPGA writes this
+					// window and the next one to DDR itself; only a
+					// bitstream without that path sends them here.
 					ptr = (u8*)TX_FRAME_ADDRESS + zaddr - MNT_REG_BASE - 0x8000;
 				} else if (zaddr < MNT_REG_BASE + 0x10000) {
-					// 0xa000 - 0xffff USB block storage (Z2)
+					// 0xa000 - 0xffff USB block storage
 					ptr = (u8*)USB_BLOCK_STORAGE_ADDRESS + zaddr - MNT_REG_BASE - 0xa000;
 				}
 
 				// FIXME cache this
 				u32 z3 = (zstate_raw & (1 << 25));
 
-				if (z3) {
+				if (ptr == NULL) {
+					// read-only window: nothing to store
+				} else if (z3) {
 					if (ds3) ptr[0] = zdata >> 24;
 					if (ds2) ptr[1] = zdata >> 16;
 					if (ds1) ptr[2] = zdata >> 8;
@@ -1885,6 +1928,7 @@ int main() {
 					}
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
+				clock_work = cpu_clock_work_register(zaddr, module_now);
 				sdk_diag_last_reg_write_addr = zaddr;
 				session_writes++;
 				session_last_write = module_now;
@@ -2685,6 +2729,16 @@ int main() {
 						}
 					}
 					break;
+				case REG_ZZ_CPU_CLOCK:
+					cpu_clock_set(zdata, module_now);
+					break;
+				case REG_ZZ_RASTERIX_CLOCK:
+					/* Live clock policy, read back through
+					 * ZZ_CONFIG_KEY_RASTERIX_CLOCK. */
+					if (z3)
+						(void)zzm_minigl_rasterix_clock_set(zdata);
+					break;
+
 				case REG_ZZ_AAR_SCALE_TARGET:
 					if (z3) {
 						struct aar_scale_target target;
@@ -3018,10 +3072,24 @@ int main() {
 						/* The gamma an Amiga reset restores, same
 						 * 0 = no LUT stage convention as key 35. */
 						value = video_gamma_boot_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
+						value = cpu_clock_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
+						/* live CSR state, Zorro III only */
+						value = 0;
+						if (z3)
+							value = zzm_minigl_rasterix_clock_query(
+								&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_P2D_MASK) {
 						/* OP_P2D_MASK is in this image. */
 						value = ZZ_P2D_MASK_ABI;
+						present = 1;
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE) {
+						/* gfx.c in this image has the burst scroll copy */
+						value = ZZ_SCROLL_COPY_PROFILE;
 						present = 1;
 					} else if (config_query_key >=
 					           ZZ_CONFIG_KEY_VCAP_GEOMETRY_REQUEST_WIDTH &&
@@ -3220,6 +3288,11 @@ int main() {
 				data_length = be32(&usb_proxy_cmd_snapshot.data_length);
 				direction = be16(&usb_proxy_cmd_snapshot.direction);
 				command = be16(&usb_proxy_cmd_snapshot.cmd);
+				clock_work |= result == ZZUSB_STATUS_OK &&
+					(command == ZZUSB_CMD_CONTROL_XFER ||
+					 command == ZZUSB_CMD_BULK_XFER ||
+					 command == ZZUSB_CMD_ISO_XFER ||
+					 command == ZZUSB_CMD_ISO_QUEUE);
 				if (result == ZZUSB_STATUS_OK &&
 				    usb_proxy_can_stage_payload() && data_length != 0 &&
 				    (direction == 0 ||
@@ -3345,6 +3418,7 @@ int main() {
 				sdk_diag_task_count++;
 			}
 			if (zstate & MNTZORRO_STATUS_SDK_DOORBELL) {
+				clock_work = 1;
 				sdk_mailbox_doorbell();
 				zzm_minigl_doorbell();
 				mntzorro_pulse_control(MNTZORRO_CTRL_SDK_DOORBELL_CLEAR);
@@ -3419,6 +3493,7 @@ int main() {
 					session_mode_set = 0;
 					session_reported = 0;
 					watch_gap_max = 0;
+					clock_work = 1;
 					minigl_begin_amiga_reset();
 					aar_copy = (struct aar_window_copy_args){0};
 					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
@@ -3503,6 +3578,7 @@ int main() {
 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
 			need_req_ack = 0;
 		}
+		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post

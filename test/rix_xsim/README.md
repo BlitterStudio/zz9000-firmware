@@ -663,6 +663,31 @@ alone against a scoreboard: traversal patterns, random gaps, back pressure,
 AXI latency, page-table rewrites with new page permutations, cache sizes from
 256 bytes to 8 KiB. `--perf` prints cycles per fragment for ideal memory.
 
+## Clock gating proof
+
+`run_stencil_mask.py --root ROOT --out OUT --only clock` elaborates the stencil
+build of the wrapper and runs the `ef-stencil-mask` stream with `CLOCK_GATE=1`.
+It watches `dut.renderer_clk`, the output of the wrapper's `BUFGCE` (the unisim
+model), and CSR `0x5C`: magic `0x5243` in bits 31:16, bits 15:2 the wake count
+since hard reset, bit 1 asleep, bit 0 always on (the only writable bit). The
+run passes on `PASS clock gate` and fails if
+
+- the clock misses a cycle within 65536 cycles of the last command or memory
+  handshake, or a handshake happens while it is stopped;
+- an idle renderer is still clocked 65536 + 4096 cycles into a sleep wait, or a
+  stopped clock moves while the host reads the CSRs;
+- the first FIFO word does not wake a sleeping renderer exactly once, or any
+  replay of the stream leaves other bytes in DDR than the scene's literal ones;
+- the clock stops while a write response or read data is withheld for 69632
+  cycles;
+- a soft reset written while asleep is not clocked into the renderer, or clears
+  the wake count or the always-on setting;
+- the clock stops while always on is set, or does not stop again after it is
+  cleared.
+
+The run is about 600,000 simulated cycles, most of them idle. It does not cover
+the 14-bit wrap of the wake count.
+
 ## Stencil proof
 
 `run_stencil_mask.py --root ROOT --out OUT [--cc GCC] [--only off|on]` is the

@@ -9,11 +9,36 @@
 #include <stdio.h>
 #include "build_id.h"
 #include "zz_config.h"
+#include "zz_regs.h"
+#include "../../sdk/include/zz9k/abi.h"
 
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_HI == 42, "build id high word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_MID == 43, "build id middle word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_ID_LO == 44, "build id low word key");
 _Static_assert(ZZ_CONFIG_KEY_BUILD_DIRTY == 45, "build dirty key");
+_Static_assert(ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE == 46,
+               "scroll copy profile key");
+_Static_assert(ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE ==
+               ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE,
+               "SDK and firmware scroll copy profile keys differ");
+_Static_assert(ZZ_CONFIG_KEY_RASTERIX_CLOCK == 47, "RasterIX clock key");
+_Static_assert(ZZ9K_CFG_KEY_RASTERIX_CLOCK == ZZ_CONFIG_KEY_RASTERIX_CLOCK,
+               "SDK and firmware RasterIX clock keys differ");
+_Static_assert(ZZ9K_REG_RASTERIX_CLOCK == REG_ZZ_RASTERIX_CLOCK,
+               "SDK and firmware RasterIX clock registers differ");
+_Static_assert(ZZ_CONFIG_KEY_CPU_CLOCK == 48, "CPU clock key");
+_Static_assert(ZZ9K_CFG_KEY_CPU_CLOCK == ZZ_CONFIG_KEY_CPU_CLOCK,
+               "SDK and firmware CPU clock keys differ");
+_Static_assert(REG_ZZ_CPU_CLOCK == 0x13c, "CPU clock register");
+_Static_assert(ZZ9K_REG_CPU_CLOCK == REG_ZZ_CPU_CLOCK,
+               "SDK and firmware CPU clock registers differ");
+_Static_assert(ZZ9K_CPU_CLOCK_AUTO == CPU_CLOCK_AUTO &&
+               ZZ9K_CPU_CLOCK_PERFORMANCE == CPU_CLOCK_PERFORMANCE &&
+               ZZ9K_CPU_CLOCK_POWERSAVE == CPU_CLOCK_POWERSAVE,
+               "SDK and firmware CPU clock policies differ");
+_Static_assert(ZZ9K_CPU_CLOCK_LOW == CPU_CLOCK_LOW &&
+               ZZ9K_CPU_CLOCK_DEEP == CPU_CLOCK_DEEP,
+               "SDK and firmware CPU clock state bits differ");
 
 static int failures = 0;
 static int checks = 0;

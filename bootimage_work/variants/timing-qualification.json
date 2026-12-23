@@ -51,17 +51,17 @@
     },
     "zorro2": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-zorro2.bit",
-      "sha256": "332c0b8627f99e5f16be26f154c834aca87a3f3e23348bb747db07136cb57c1b",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "0c5e7b0b614ea812ac0e02736d273d71a6436882cd4abe433f6bb4f2b9ae0fba",
+      "source_revision": "f5a6e8ea7f553d53ca55b46aeed1eba5ea67e951",
+      "build_id": "f5a6e8ea",
       "placement_directive": "Default",
       "pixel_slack_ns": {
-        "setup": 0.252,
-        "hold": 0.008
+        "setup": 0.342,
+        "hold": 0.015
       },
       "overall_slack_ns": {
-        "setup": 0.252,
-        "hold": 0.008
+        "setup": 0.342,
+        "hold": 0.015
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -74,17 +74,17 @@
     },
     "zorro2-2mb": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-zorro2-2mb.bit",
-      "sha256": "a18d3bf13b86b63eb2cfeb95903c4a37d9b88be1879b0fd3ca4015f45fba3271",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "81934f94cf01b2d63ebc36c44bc29e52c18351567a6ce62b08cd25582fa17993",
+      "source_revision": "9b066aaa6dec0a45008dae7440afebea5c6b7ffa",
+      "build_id": "9b066aaa",
       "placement_directive": "Default",
       "pixel_slack_ns": {
         "setup": 0.175,
-        "hold": 0.009
+        "hold": 0.051
       },
       "overall_slack_ns": {
         "setup": 0.175,
-        "hold": 0.009
+        "hold": 0.051
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -97,17 +97,17 @@
     },
     "a500": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-a500.bit",
-      "sha256": "a86121105b45e5575e5ebe97b71721b0a9698d5af94698d777b1a111d0e8a318",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "ba2b0cabbda430d5e510951b82b6bd54b620ff2af7c572fd3857f0281f121f0e",
+      "source_revision": "9b066aaa6dec0a45008dae7440afebea5c6b7ffa",
+      "build_id": "9b066aaa",
       "placement_directive": "Default",
       "pixel_slack_ns": {
-        "setup": 0.152,
-        "hold": 0.018
+        "setup": 0.354,
+        "hold": 0.011
       },
       "overall_slack_ns": {
-        "setup": 0.152,
-        "hold": 0.017
+        "setup": 0.354,
+        "hold": 0.011
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -120,17 +120,17 @@
     },
     "a500-2mb": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-a500-2mb.bit",
-      "sha256": "9244db4cf0993ac775e98407aca434f7ef0e3255d99b585ac5de53abd232248b",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "3c45726bb3329d9da1f376be86e45bdc91df267c0c3324f5125405f74db5bf80",
+      "source_revision": "9b066aaa6dec0a45008dae7440afebea5c6b7ffa",
+      "build_id": "9b066aaa",
       "placement_directive": "Default",
       "pixel_slack_ns": {
-        "setup": 0.414,
-        "hold": 0.021
+        "setup": 0.134,
+        "hold": 0.008
       },
       "overall_slack_ns": {
-        "setup": 0.338,
-        "hold": 0.017
+        "setup": 0.134,
+        "hold": 0.008
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -143,17 +143,17 @@
     },
     "a500plus": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-a500plus.bit",
-      "sha256": "b3abef86c3a0d297d9f82ad13120854fb73e0858c3e3d40c62ce6c851de9ee93",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "0145a873a14ae476e2427ad271a9dece76408fe3bd044d1e85a5790f386f14c4",
+      "source_revision": "9b066aaa6dec0a45008dae7440afebea5c6b7ffa",
+      "build_id": "9b066aaa",
       "placement_directive": "Default",
       "pixel_slack_ns": {
-        "setup": 0.152,
-        "hold": 0.018
+        "setup": 0.354,
+        "hold": 0.011
       },
       "overall_slack_ns": {
-        "setup": 0.152,
-        "hold": 0.017
+        "setup": 0.354,
+        "hold": 0.011
       },
       "i2s_slack_ns": {
         "setup": 1.099

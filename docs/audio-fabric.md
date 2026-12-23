@@ -478,8 +478,8 @@ make -C ZZ9000_proto.sdk/ZZ9000OS EXTRA_CFLAGS='-DAUDIO_FABRIC_BENCH'
 
 `audio_fabric_bench_poll()` runs from the main loop and prints one aggregate
 block per second. The ISR does not print. The report uses ARM global-timer
-ticks. `COUNTS_PER_SECOND` is half the 666.67 MHz core clock, so two ticks
-equal one CPU cycle.
+ticks. `COUNTS_PER_SECOND` stays at 333,333,343 logical ticks per second
+at every CPU speed. At 667 MHz one tick spans two CPU cycles.
 
 | Report row | Measured region |
 | --- | --- |
