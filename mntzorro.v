@@ -2261,6 +2261,12 @@ module MNTZorro_v0_1_S00_AXI
     videocap_control_live_event <= 1'b0;
     videocap_control_zorro_event <= 1'b0;
     video_control_axi_strobe_d <= axi_reg2[31];
+`ifdef ZORRO3
+    // A read the master abandons must not leave the drivers on: DOE of a
+    // later cycle, possibly another card's, would put them on the bus.
+    if (z3_fcs_state == 1)
+      dataout_z3 <= 0;
+`endif
     if (z_reset) begin
       zorro_state <= RESET;
     end
@@ -2974,8 +2980,12 @@ module MNTZorro_v0_1_S00_AXI
               zorro_state <= Z3_WRITE_PRE;
             end else if (z3addr_in_ram && zorro_read) begin
               // read from memory
+              // Turn the drivers on here, ahead of the data: the bus
+              // transceivers take longer to change direction than to pass
+              // data, and DTACK follows the data by only one clock.
               data_z3_hi16  <= default_data;
               data_z3_low16 <= default_data;
+              dataout_z3 <= 1;
               slaven <= 1;
 
 `ifndef VARIANT_FW20
@@ -3022,7 +3032,6 @@ module MNTZorro_v0_1_S00_AXI
             zorro_state <= Z3_READ_DELAY1;
             last_z3addr <= z3_mapped_addr;
             zorro_ram_read_request <= 1;
-            dataout_z3 <= 1;
           end
         end
 
@@ -3136,7 +3145,6 @@ module MNTZorro_v0_1_S00_AXI
           if (rxpf_got > {1'b0, rxpf_idx}) begin
             data_z3_hi16  <= {rxpf_buf[rxpf_idx][7:0],   rxpf_buf[rxpf_idx][15:8]};
             data_z3_low16 <= {rxpf_buf[rxpf_idx][23:16], rxpf_buf[rxpf_idx][31:24]};
-            dataout_z3 <= 1; // enable data output
             rxpf_last <= z3_mapped_addr;
             zorro_state <= Z3_RD_DTACK;
           end else if (!rxpf_valid || (!rd_out && !m00_axi_arvalid)) begin
@@ -3154,7 +3162,6 @@ module MNTZorro_v0_1_S00_AXI
             zorro_state <= Z3_RD_DTACK;
             data_z3_hi16 <= {m00_axi_rdata[7:0], m00_axi_rdata[15:8]};
             data_z3_low16 <= {m00_axi_rdata[23:16], m00_axi_rdata[31:24]};
-            dataout_z3 <= 1; // enable data output
           end
         end
 

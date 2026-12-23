@@ -2,7 +2,9 @@
 # Production mntzorro.v on the Zorro pins:
 #   axi_order_tb         read-after-write ordering through m00
 #   dtack_order_tb       DTACK must not lead the read data (AXI, receive
-#                        window, register and ARM-answered reads)
+#                        window, register and ARM-answered reads), the bus
+#                        drivers turn on ahead of it, and an abandoned read
+#                        leaves them off in the next card's cycle
 #   command_publication_tb  a register request or SDK doorbell the ARM
 #                        consumes waits for earlier m00 write responses
 #   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
