@@ -1408,7 +1408,7 @@ MP3-only Begin.
 | End and drain | `ZZ9K_AUDIO_STREAM_FEED_EOF` finishes the stream and returns `ZZ9K_AUDIO_STREAM_RESULT_DONE` after the PCM is consumed. `ZZ9K_AUDIO_STREAM_FEED_DRAIN` requires `ZZ9K_CAP_AUDIO_STREAM_DRAIN` (and library revision 27, `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN`). It decodes complete frames, plays out queued PCM until `ZZ9K_AUDIO_STREAM_RESULT_DRAINED`, and keeps incomplete compressed input for a later feed. |
 | Cleanup | Close frees the decoder allocations and invalidates the session handle. A mailbox reset or firmware restart invalidates every active session. |
 
-#### Rate and channel reduction
+### Rate and channel reduction
 
 Firmware that reports `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE` (bit 27 of the
 audio service flags, printed as `stream-reduce` by `zz9k-services`) honours
@@ -1456,7 +1456,7 @@ reads. Each stage delays the PCM by 29 samples of its input rate (about 0.6
 ms at 48 kHz); the last few samples of a stream stay in the filter when the
 stream ends.
 
-#### FLAC sessions
+### FLAC sessions
 
 `ZZ9K_AUDIO_CODEC_FLAC` needs `ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` and
 `ZZ9K_CAP_AUDIO_FLAC`; firmware that does not advertise them refuses FLAC.
@@ -1493,7 +1493,7 @@ stream ends.
 - Gain, Stop, Play again, Feed EOF and drain, and the result fields behave as
   for an MP3 session.
 
-#### Ogg Vorbis sessions
+### Ogg Vorbis sessions
 
 `ZZ9K_AUDIO_CODEC_VORBIS` needs `ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM` and
 `ZZ9K_CAP_AUDIO_VORBIS`; firmware that does not advertise them refuses
@@ -1542,7 +1542,7 @@ When the decoder heap belongs to the second core, the firmware releases it
 there in the background and keeps the session slot reserved until that is
 done.
 
-#### Water marks and diagnostics
+### Water marks and diagnostics
 
 `ZZ9KAudioStreamBeginDesc.low_water_bytes` is the PCM-ring refill threshold:
 while a session is bound to the AX output, the firmware tops the decoded PCM
