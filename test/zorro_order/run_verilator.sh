@@ -5,6 +5,8 @@
 #                        window, register and ARM-answered reads)
 #   command_publication_tb  a register request or SDK doorbell the ARM
 #                        consumes waits for earlier m00 write responses
+#   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
+#                        windows go to DDR through m00, ahead of the command
 # ZORRO_RTL names another copy of mntzorro.v, to check a test against the
 # RTL it is meant to fail on.  VARIANTS limits the publication test to z3
 # or z2, one RTL copy at a time.
@@ -56,20 +58,31 @@ grep '^RESULT PASS z3 read DTACK after data ' "$BUILD/$top/green.log"
 
 # Z3 is the committed define block.  Z2 is the same RTL with the ZORRO2
 # switch selected, the way build_variant_bitstreams.sh writes it.
+z2_rtl() {
+    mkdir -p "$(dirname "$1")"
+    sed -E -e 's|^//`define ZORRO2|`define ZORRO2|' \
+           -e 's|^`define ZORRO3|//`define ZORRO3|' \
+           -e 's|^`define VARIANT_SUPERDENISE|//`define VARIANT_SUPERDENISE|' \
+           "$RTL" > "$1"
+}
+
 top=command_publication_tb
 for variant in ${VARIANTS:-z3 z2}; do
     dir="$BUILD/${top}_$variant"
     rtl="$RTL"
     if [ "$variant" = z2 ]; then
         rtl="$dir/mntzorro_z2.v"
-        mkdir -p "$dir"
-        sed -E -e 's|^//`define ZORRO2|`define ZORRO2|' \
-               -e 's|^`define ZORRO3|//`define ZORRO3|' \
-               -e 's|^`define VARIANT_SUPERDENISE|//`define VARIANT_SUPERDENISE|' \
-               "$RTL" > "$rtl"
+        z2_rtl "$rtl"
     fi
     build "$top" "$dir" "$rtl" "$ROOT/test/zorro_order/$top.sv"
     run "$dir" "$dir/$variant.log" "$top"
     grep "^RESULT PASS Z$([ "$variant" = z3 ] && echo 3 || echo 2) command, read and doorbell follow DDR write responses$" \
         "$dir/$variant.log"
 done
+
+top=z2_window_write_tb
+z2_rtl "$BUILD/$top/mntzorro_z2.v"
+build "$top" "$BUILD/$top" "$BUILD/$top/mntzorro_z2.v" "$ROOT/test/zorro_order/$top.sv"
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
+grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the command$' \
+    "$BUILD/$top/green.log"
