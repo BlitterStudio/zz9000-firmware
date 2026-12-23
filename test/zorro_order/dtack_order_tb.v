@@ -20,8 +20,7 @@
  *
  * Last, a read is abandoned (/FCS rises before the data is there) and another
  * card's cycle follows: the drivers must stay off in it, before and after the
- * late data arrives. DTACK is not checked in that cycle: the FSM still
- * answers the abandoned read when its data comes.
+ * late data arrives. abandoned_cycle_tb covers the other abandoned cycles.
  *
  * The AXI slave and the ARM handshake flag are modelled here; the register
  * file and AXI-Lite side are not involved.

@@ -5,6 +5,8 @@
 #                        window, register and ARM-answered reads), the bus
 #                        drivers turn on ahead of it, and an abandoned read
 #                        leaves them off in the next card's cycle
+#   abandoned_cycle_tb   a Zorro III cycle the master gives up on gets no
+#                        DTACK, drivers or writes in the cycle after it
 #   command_publication_tb  a register request or SDK doorbell the ARM
 #                        consumes waits for earlier m00 write responses
 #   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
@@ -57,6 +59,11 @@ top=dtack_order_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.v"
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
 grep '^RESULT PASS z3 read DTACK after data ' "$BUILD/$top/green.log"
+
+top=abandoned_cycle_tb
+build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
+grep '^RESULT PASS z3 abandoned cycles ' "$BUILD/$top/green.log"
 
 # Z3 is the committed define block.  Z2 is the same RTL with the ZORRO2
 # switch selected, the way build_variant_bitstreams.sh writes it.
