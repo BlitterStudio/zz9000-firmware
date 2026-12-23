@@ -157,6 +157,11 @@ a time for a large range the calling core has written, while vblank's way
 flush takes priority after the current chunk or way. Modules request cache
 work through the cache service rather than calling the BSP.
 
+At the start of `main()` the firmware turns on PL310 double linefill with a
+prefetch offset of 7 lines, which shortens large copies in the framebuffer.
+The prefetch control register is only written while L2 is off, so do not
+change it once core 1, interrupts or DMA are running.
+
 ### MiniGL command-ring window
 
 RasterIX firmware reserves a 2 MiB command window at the top of the
