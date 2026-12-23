@@ -51,17 +51,17 @@
     },
     "zorro2": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-zorro2.bit",
-      "sha256": "332c0b8627f99e5f16be26f154c834aca87a3f3e23348bb747db07136cb57c1b",
-      "source_revision": "045e1ebcfebf17a06b8f47e628ea6a0f655beaed",
-      "build_id": "045e1ebc",
+      "sha256": "0c5e7b0b614ea812ac0e02736d273d71a6436882cd4abe433f6bb4f2b9ae0fba",
+      "source_revision": "f5a6e8ea7f553d53ca55b46aeed1eba5ea67e951",
+      "build_id": "f5a6e8ea",
       "placement_directive": "Default",
       "pixel_slack_ns": {
-        "setup": 0.252,
-        "hold": 0.008
+        "setup": 0.342,
+        "hold": 0.015
       },
       "overall_slack_ns": {
-        "setup": 0.252,
-        "hold": 0.008
+        "setup": 0.342,
+        "hold": 0.015
       },
       "i2s_slack_ns": {
         "setup": 1.099
