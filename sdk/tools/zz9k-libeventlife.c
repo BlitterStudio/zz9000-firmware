@@ -8,6 +8,7 @@
 #include "zz9k/event_wait.h"
 #include "zz9k/sdk.h"
 #include <proto/exec.h>
+#include <proto/timer.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -15,6 +16,42 @@
 #define ZZ9K_LIFE_TIMEOUT_SECS 2UL
 
 struct Library *ZZ9KBase;
+struct Device *TimerBase;
+
+/* An early wake aborts the first timer. Reusing it on an empty port must
+ * still wait for the next deadline, even if the abort left a signal set. */
+static int check_timer_reuse(ZZ9KEventTimer *timer, struct MsgPort *port)
+{
+  struct EClockVal start, end;
+  ULONG wake = 1UL << port->mp_SigBit;
+  ULONG hz;
+  ULONG signals;
+  uint32_t drained;
+  int status;
+
+  SetSignal(wake, wake);
+  status = zz9k_event_wait_signal(timer, wake, ZZ9K_LIFE_TIMEOUT_SECS,
+                                  0, &signals);
+  if (status != ZZ9K_STATUS_OK) {
+    printf("timer reuse: initial wake failed (%d)\n", status);
+    return 0;
+  }
+
+  TimerBase = timer->request->tr_node.io_Device;
+  hz = ReadEClock(&start);
+  status = zz9k_event_wait_async_port(timer, port, 1, SIGBREAKF_CTRL_C,
+                                      0, 0, &drained, &signals);
+  ReadEClock(&end);
+  TimerBase = 0;
+  /* Allow for timer granularity. A busy system can delay the wake. */
+  if (status != ZZ9K_STATUS_TIMEOUT || drained != 0U ||
+      end.ev_lo - start.ev_lo < hz - hz / 10UL) {
+    printf("timer reuse: status=%d elapsed=%lu ticks at %lu Hz\n",
+           status, end.ev_lo - start.ev_lo, hz);
+    return 0;
+  }
+  return 1;
+}
 
 static void build_ping_request(ZZ9KRequest *request, uint32_t round)
 {
@@ -83,6 +120,11 @@ static int run_round(uint32_t round)
     return 20;
   }
 
+  result = 10;
+  if (round == 0U && !check_timer_reuse(&timer, port)) {
+    goto out;
+  }
+
   build_ping_request(&request, round);
   memset(&async, 0, sizeof(async));
   printf("round %lu: queueing async ping\n", (unsigned long)round + 1UL);
@@ -90,14 +132,8 @@ static int run_round(uint32_t round)
   if (status != ZZ9K_STATUS_QUEUED) {
     printf("round %lu: async queue failed: %s (%d)\n",
            (unsigned long)round + 1UL, zz9k_status_text(status), status);
-    zz9k_event_timer_close(&timer);
-    DeleteMsgPort(port);
-    CloseLibrary(ZZ9KBase);
-    ZZ9KBase = 0;
-    return 10;
+    goto out;
   }
-
-  result = 10;
   status = zz9k_event_wait_msg(&timer, port, &async,
                                ZZ9K_LIFE_TIMEOUT_SECS,
                                SIGBREAKF_CTRL_C, &signals);
@@ -122,6 +158,12 @@ static int run_round(uint32_t round)
     result = 0;
   }
 
+  if (result != 0) {
+    (void)ZZ9KCancelAsync(&async);
+    (void)GetMsg(port);
+  }
+
+out:
   zz9k_event_timer_close(&timer);
   DeleteMsgPort(port);
   CloseLibrary(ZZ9KBase);

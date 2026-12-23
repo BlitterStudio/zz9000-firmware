@@ -2401,6 +2401,17 @@ if (status == ZZ9K_STATUS_OK) {
 zz9k_event_timer_close(&timer);
 ```
 
+Open the timer in the task that waits on it. Reuse it for successive waits,
+one at a time. Each wait that arms the timer clears its private signal first,
+so an earlier abort cannot shorten the new timeout. Rebuild clients that
+use `zz9k/event_wait.h` to pick up this change. Replacing `zz9k.library`
+alone does not update the inline helpers.
+
+A timeout or a break signal ends the wait, not the queued requests. Before
+deleting the reply port or reusing the request storage, cancel any outstanding
+requests with `ZZ9KCancelAsync()` and drain the port. A request that finished
+before cancellation may already have its normal reply on the port.
+
 `ZZ9KCallAsyncBatchMsg()` queues several requests to the same port. Use it
 for datatypes, archive workers, crypto batches, and scaler or decode pipelines
 that keep several jobs in flight. `zz9k_event_wait_async_port()` waits for one
