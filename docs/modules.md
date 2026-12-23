@@ -7,7 +7,8 @@ core-1 host described in [minigl-module.md](minigl-module.md).
 
 The slot manifest in `ZZ9000_proto.sdk/ZZ9000OS/src/zzm_manifest.c` is shared
 by the packer and loader. It assigns module ids, names, addresses and sizes.
-Modules use runtime service tables rather than importing firmware ELF symbols.
+Modules use runtime service tables rather than importing firmware ELF symbols,
+so a module works with any firmware that accepts its ABI and module version.
 This runtime is separate from the public mailbox service catalog and the
 [SDK manifest helpers](../sdk/docs/zz9k-modules.md).
 
@@ -22,9 +23,15 @@ A v2 image has a 256-byte `ZZM2` header containing:
 
 `zzm_format.h` defines the layout. A v2 header has one memory quota; the v3
 header has separate resident and per-context quotas. The loader checks
-header shape, ABI, exact file size, manifest slot, required services and
-available quota, then verifies the image hash. A failure leaves the module
+header shape, ABI, the slot's minimum module version, exact file size, manifest
+slot, required services and available quota, then verifies the image hash. A failure leaves the module
 unavailable.
+
+WebM needs module version 2 or later. Version 1 called fixed addresses in the
+firmware build it was linked with, and with any other build it crashed core 1.
+The firmware now reports such a file as `[ZZM] WEBM incompatible: ABI` on the
+UART and does not run it: install the `WEBM.ZZM` from the firmware package. A
+version 2 module also runs on earlier firmware with module ABI 2.
 
 The packer reads little-endian ELF32 input. It rejects `SHT_REL`, `SHT_RELA`
 and `SHT_RELR` sections and allocated sections outside the assigned slot.
@@ -47,7 +54,8 @@ make -C ZZ9000_proto.sdk/ZZ9000OS modules
 ```
 
 `util/check_zzm_conformance.sh` checks a linked module's entry, slot,
-relocations and runtime symbols. See [BUILD.md](../BUILD.md) for the toolchain
+relocations and runtime symbols, and rejects any symbol taken from the
+firmware ELF. See [BUILD.md](../BUILD.md) for the toolchain
 and dependencies.
 
 ## Allocation and C runtime

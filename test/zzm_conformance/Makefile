@@ -18,7 +18,8 @@ COMMON_FLAGS := -mcpu=cortex-a9 -marm -ffreestanding -fno-builtin -fno-pic \
 FIXTURES := $(BUILD_DIR)/valid.elf $(BUILD_DIR)/local_heap.elf \
 	$(BUILD_DIR)/stub_syscall.elf $(BUILD_DIR)/unresolved_allocator.elf \
 	$(BUILD_DIR)/undefined_symbol.elf $(BUILD_DIR)/unwind_throw.elf \
-	$(BUILD_DIR)/outside_slot.elf $(BUILD_DIR)/bad_header.elf
+	$(BUILD_DIR)/outside_slot.elf $(BUILD_DIR)/bad_header.elf \
+	$(BUILD_DIR)/firmware_symbol.elf
 
 .PHONY: test clean
 
@@ -55,6 +56,11 @@ $(BUILD_DIR)/outside_slot.elf: $(FIXTURE) $(LINKER)
 	@mkdir -p $(BUILD_DIR)
 	$(ARM_CC) $(COMMON_FLAGS) -DOUTSIDE_SLOT \
 		-Wl,--section-start,.outside=0x08000000 -o $@ $(FIXTURE)
+
+$(BUILD_DIR)/firmware_symbol.elf: $(FIXTURE) $(LINKER)
+	@mkdir -p $(BUILD_DIR)
+	$(ARM_CC) $(COMMON_FLAGS) -DUNDEFINED_SYMBOL \
+		-Wl,--defsym,fixture_undefined_symbol=0x08200000 -o $@ $(FIXTURE)
 
 $(BUILD_DIR)/bad_header.elf: $(BUILD_DIR)/valid.elf
 	cp $< $@
