@@ -289,6 +289,70 @@ minterms. It carries no timing data. Older firmware reports it as absent
 (value 0, flag 0), including builds that have the burst copy but predate the
 key.
 
+## Reading and changing the RasterIX clock
+
+Write key 47 (`ZZ9K_CFG_KEY_RASTERIX_CLOCK`) to 0xE8, then read the value
+at 0xE8 and the presence flag at 0xEA. Use 16-bit accesses and keep the
+three accesses together under `Forbid()` and `Permit()`. A zero flag means
+the firmware or FPGA lacks clock control. Do not write the clock register
+in that case.
+
+Bit 0 of the value is 1 for Always on and 0 for Auto. Bit 1 is 1 while
+the renderer sleeps. Bits 15:2 count wakes modulo 16384 since FPGA reset.
+Reading status does not wake the renderer.
+
+Write a 16-bit 0 (Auto) or 1 (Always on) at board offset 0x138
+(`ZZ9K_REG_RASTERIX_CLOCK`) to switch modes without interrupting rendering.
+This does not change the [saved setting](configuration.md).
+
+## Reading and changing the ARM CPU clock
+
+The card's ARM CPU uses Auto unless `ZZ9000.CFG` selects a fixed speed.
+Write key 48 (`ZZ9K_CFG_KEY_CPU_CLOCK`) to 0xE8, then read the value at
+0xE8 and the presence flag at 0xEA. Use 16-bit accesses and keep the three
+accesses together under `Forbid()` and `Permit()`. A zero flag means the
+firmware or platform lacks CPU clock control. Do not write the clock
+register in that case.
+
+The key reports the running card, with or without a `cpu_clock` line in
+`ZZ9000.CFG`. Read it at every status refresh. Status polling does not count
+as activity, so it does not keep Auto at the higher speed.
+
+| Bits | Meaning |
+|---|---|
+| 1:0 | Policy: 0 Auto, 1 Performance, 2 Power saving |
+| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at 667 MHz |
+| 3 | 1 while the CPU runs at 400 MHz |
+| 15:4 | Reserved; ignore them |
+
+Auto runs at 667 MHz while the card is working. It drops to 500 MHz after a
+500 ms quiet period, and to 400 MHz once the card has been quiet for 5
+seconds in total. Work brings the CPU back to 667 MHz; from 400 MHz it goes
+by way of 500 MHz. Performance stays at 667 MHz and Power saving at
+500 MHz.
+
+The 400 MHz step needs a compatible clock setup on the board. Without one,
+Auto uses 667 and 500 MHz only. If the PLL fails to lock while the firmware
+is changing its frequency, the CPU stays at 500 MHz from the I/O PLL and
+clock control is unavailable until the card restarts.
+
+Graphics commands and SDK doorbells wake the CPU after the bus
+acknowledgement. In Auto the firmware also checks the worker queue,
+MiniGL progress, app allocations, audio, storage and USB activity
+at millisecond intervals. An open ARM app keeps the CPU at full speed.
+A burst of eight Ethernet frames sent or consumed in a 50 ms window
+counts as work. Occasional packets can pass at the idle speed.
+A change of the CPU clock source waits for both I²C buses to be idle.
+
+Write a 16-bit 0 (`ZZ9K_CPU_CLOCK_AUTO`), 1 (`ZZ9K_CPU_CLOCK_PERFORMANCE`)
+or 2 (`ZZ9K_CPU_CLOCK_POWERSAVE`) at board offset 0x13c
+(`ZZ9K_REG_CPU_CLOCK`). The speed can take a moment to settle after a
+write, so compare only bits 1:0 to confirm the change. A write does not
+change the [saved setting](configuration.md) or the RasterIX clock.
+
+The firmware's logical timer stays continuous through speed changes, so
+elapsed times and timeouts do not depend on the current CPU speed.
+
 ## Fixed arena and codec slots
 
 The [memory map](memory-map.md) reserves the module image arena separately

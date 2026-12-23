@@ -10105,6 +10105,11 @@ int sdk_mailbox_post_deferred(int slot, uint32_t request_id,
 	return 1;
 }
 
+uint32_t sdk_mailbox_request_count(void)
+{
+	return timing_requests_timed;
+}
+
 uint16_t sdk_mailbox_status(void)
 {
 	return sdk_status;

@@ -36,6 +36,7 @@
 #include "xparameters_ps.h"
 #include "xparameters.h"
 #include "xscutimer_hw.h"
+#include "cpu_clock.h"
 #include "card_pool.h"
 #include "surface_allocator.h"
 #include "core2.h"
@@ -1858,6 +1859,16 @@ static void check_stack_canary(void);
 
 
 #ifndef ZZAPP_HOST_TEST
+/* The private timer is banked: only core 1 can update its reload. Avoid
+ * restarting the quantum when another app starts at the same frequency. */
+static void zzapp_private_timer_sync(void)
+{
+    uint32_t reload = cpu_clock_timer_hz() / ZZAPP_TICK_HZ;
+
+    if (Xil_In32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET) != reload)
+        Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET, reload);
+}
+
 static void zzapp_private_timer_irq(void *unused)
 {
     uint64_t now;
@@ -1865,6 +1876,7 @@ static void zzapp_private_timer_irq(void *unused)
     (void)unused;
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
+    zzapp_private_timer_sync();
     now = now_ticks();
     service_tick_irq(now);
 }
@@ -1883,6 +1895,7 @@ static void zzapp_private_timer_enable(void)
         return;
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
+    zzapp_private_timer_sync();
     XScuGic_Enable(interrupt_get_intc(), XPAR_PS7_SCUTIMER_0_INTR);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_CONTROL_OFFSET,
               XSCUTIMER_CONTROL_IRQ_ENABLE_MASK |
@@ -1896,7 +1909,7 @@ void zzapp_private_timer_init_core1(void)
 
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_CONTROL_OFFSET, 0u);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET,
-              (uint32_t)(COUNTS_PER_SECOND / (1000000u / ZZAPP_TICK_US)));
+              cpu_clock_timer_hz() / ZZAPP_TICK_HZ);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
     if (XScuGic_Connect(intc, XPAR_PS7_SCUTIMER_0_INTR,

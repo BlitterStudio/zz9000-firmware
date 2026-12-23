@@ -1710,6 +1710,7 @@ void sdk_mailbox_irq_enable(void);
 void sdk_mailbox_irq_disable(void);
 void sdk_mailbox_task(void);
 uint16_t sdk_mailbox_status(void);
+uint32_t sdk_mailbox_request_count(void);
 /* ARM address of the live mailbox, 0 while none is published. */
 uint32_t sdk_mailbox_address(void);
 /* After a core-1 fault: mark core-1-affine audio streams faulted so their

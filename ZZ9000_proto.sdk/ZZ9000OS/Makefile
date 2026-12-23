@@ -201,6 +201,8 @@ LDFLAGS += -Wl,--wrap=Xil_ICacheInvalidateRange
 # Section attribute changes also reach the core-1 template and app tables
 # (src/zzapp_as.c).
 LDFLAGS += -Wl,--wrap=Xil_SetTlbAttributes
+# Keep firmware, modules and the BSP's sleep routines in one time domain.
+LDFLAGS += -Wl,--wrap=XTime_GetTime
 
 # Libraries (order matters for --start-group)
 LIBS = $(LIBFLAC_LIB) $(LIBVORBIS_LIB) $(LIBPNG_LIB) $(ZLIB_LIB) $(LIBJPEG_TURBO_LIB) -lm -Wl,--start-group,-lxil,-lxilffs,-lgcc,-lc,--end-group
@@ -208,6 +210,7 @@ LIBS = $(LIBFLAC_LIB) $(LIBVORBIS_LIB) $(LIBPNG_LIB) $(ZLIB_LIB) $(LIBJPEG_TURBO
 # Source files
 C_SRCS = \
 	$(SRC_DIR)/main.c \
+	$(SRC_DIR)/cpu_clock.c \
 	$(SRC_DIR)/gfx.c \
 	$(SRC_DIR)/video.c \
 	$(SRC_DIR)/gamma.c \

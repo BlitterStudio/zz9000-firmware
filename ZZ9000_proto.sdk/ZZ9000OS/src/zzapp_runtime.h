@@ -92,8 +92,8 @@
 #define ZZAPP_LOG_UART_PER_SEC 8u
 #define ZZAPP_ENTRY_FPSCR      0u
 
-/* aar_time_us reads the Cortex-A9 global timer at CPU/2 (333.33 MHz).
- * C-TIME.14 measured 597 ns per call on the ZZ9000; round to 600 ns.
+/* aar_time_us uses XTime's 333.33 MHz logical timebase at either speed.
+ * C-TIME.14 measured 597 ns per call at 667 MHz; round to 600 ns.
  * Apps run on core 1 only. */
 #define ZZAPP_TIME_RESOLUTION_NS 3u
 #define ZZAPP_TIME_CALL_NS     600u
