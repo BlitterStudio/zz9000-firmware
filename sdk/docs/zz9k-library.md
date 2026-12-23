@@ -1015,6 +1015,11 @@ container before any output.
   bytes are consumed, drain with empty EOF feeds, copy each `TILE_READY`
   result before the next feed, and continue until `COMPLETE`. Drains consume
   no input bytes.
+- For surface, framebuffer and tiled output, the first `COMPLETE` reply
+  reports the decoded canvas size in `tile_width` and `tile_height`.
+  `bytes_written` counts all pixel bytes in that canvas, excluding row
+  padding. For tiled output this is a total, not another tile to copy.
+  Further empty EOF feeds return `COMPLETE` with `bytes_written` set to zero.
 - The firmware limits are 8 MiB of compressed input, 8192 pixels per
   dimension and 6 MiPixels per canvas. One WebP session reserves the shared
   72 MiB decode-state budget, and the input, canvases, allocation headers and
