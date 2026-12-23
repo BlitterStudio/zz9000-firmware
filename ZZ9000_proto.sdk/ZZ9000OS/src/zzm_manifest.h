@@ -18,6 +18,7 @@ typedef struct zzm_slot {
     const char *name;
     uint32_t address;
     uint32_t size;
+    uint32_t min_version; /* oldest module version the loader accepts */
 } zzm_slot_t;
 
 extern const zzm_slot_t zzm_slots[];

@@ -293,6 +293,12 @@ void *memalign(size_t alignment, size_t bytes)
     return zzm_rt_memalign_attr(alignment, bytes, ZZM_MEMORY_ATTR_NONE);
 }
 
+/* libc's setjmp carries unwind tables that name this routine. The module linker
+ * script discards the tables, so nothing calls it; without it libgcc's
+ * unwinder would be linked in. */
+void __aeabi_unwind_cpp_pr0(void);
+void __aeabi_unwind_cpp_pr0(void) { }
+
 void *malloc(size_t bytes) { return memalign(sizeof(void *), bytes); }
 
 void free(void *pointer)
