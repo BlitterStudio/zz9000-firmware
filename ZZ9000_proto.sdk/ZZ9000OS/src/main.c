@@ -1859,19 +1859,24 @@ int main() {
 				if (zaddr >= MNT_FB_BASE) {
 					ptr = ptr + zaddr - MNT_FB_BASE;
 				} else if (zaddr < MNT_REG_BASE + 0x8000) {
-					// NOP (RX frame is here)
+					// 0x2000 - 0x7fff RX frames and boot ROM: read-only
+					ptr = NULL;
 				} else if (zaddr < MNT_REG_BASE + 0xa000) {
-					// 0x8000 - 0x9fff ETH TX frame (Z2)
+					// 0x8000 - 0x9fff ETH TX frame. The FPGA writes this
+					// window and the next one to DDR itself; only a
+					// bitstream without that path sends them here.
 					ptr = (u8*)TX_FRAME_ADDRESS + zaddr - MNT_REG_BASE - 0x8000;
 				} else if (zaddr < MNT_REG_BASE + 0x10000) {
-					// 0xa000 - 0xffff USB block storage (Z2)
+					// 0xa000 - 0xffff USB block storage
 					ptr = (u8*)USB_BLOCK_STORAGE_ADDRESS + zaddr - MNT_REG_BASE - 0xa000;
 				}
 
 				// FIXME cache this
 				u32 z3 = (zstate_raw & (1 << 25));
 
-				if (z3) {
+				if (ptr == NULL) {
+					// read-only window: nothing to store
+				} else if (z3) {
 					if (ds3) ptr[0] = zdata >> 24;
 					if (ds2) ptr[1] = zdata >> 16;
 					if (ds1) ptr[2] = zdata >> 8;
