@@ -66,6 +66,9 @@ void fill_rect_solid(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 
 void copy_rect(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t mask);
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode);
+/* Source pixels equal to key are not copied (OP_COPYRECT_TRANSPARENT,
+ * docs/transparent-blit.md). */
+void copy_rect_transparent(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint32_t key);
 
 /* Value of ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE: how copy_rect_nomask moves
  * overlapping MINTERM_SRC copies. Change it when the speed of that path
@@ -542,11 +545,17 @@ enum gfx_dma_op {
    * Clients check ZZ_CONFIG_KEY_P2D_MASK first: older firmware ignores
    * the opcode and draws nothing. */
   OP_P2D_MASK,
+  /* OP_COPYRECT_NOMASK that skips source pixels of one colour
+   * (docs/transparent-blit.md). Clients check
+   * ZZ_CONFIG_KEY_TRANSPARENT_BLIT first. */
+  OP_COPYRECT_TRANSPARENT,
   OP_NUM,
 };
 
 /* Value of ZZ_CONFIG_KEY_P2D_MASK: the OP_P2D_MASK layout revision. */
 #define ZZ_P2D_MASK_ABI 1U
+/* Value of ZZ_CONFIG_KEY_TRANSPARENT_BLIT. */
+#define ZZ_TRANSPARENT_BLIT_ABI 1U
 
 enum gfx_acc_op {
   ACC_OP_NONE,

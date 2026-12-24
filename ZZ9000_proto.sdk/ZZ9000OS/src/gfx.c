@@ -812,6 +812,88 @@ void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h
 	}
 }
 
+/* One row of a transparent blit: source pixels equal to the key leave the
+ * destination alone. key fills all 32 bits. Right to left when reverse is
+ * set. Every block is loaded before it is stored, so a row may overlap
+ * itself in the direction it runs. */
+static void transparent_row(uint8_t *d, const uint8_t *s, uint32_t bytes,
+	uint32_t bpp, uint32_t key, int reverse)
+{
+	uint32_t at = reverse ? bytes : 0;
+
+#ifdef __ARM_NEON__
+	uint32x4_t k = vdupq_n_u32(key);
+
+	for (; bytes >= 16; bytes -= 16) {
+		uint8x16_t sv, skip;
+
+		if (reverse)
+			at -= 16;
+		sv = vld1q_u8(s + at);
+		if (bpp == 1)
+			skip = vceqq_u8(sv, vreinterpretq_u8_u32(k));
+		else if (bpp == 2)
+			skip = vreinterpretq_u8_u16(vceqq_u16(vreinterpretq_u16_u8(sv),
+				vreinterpretq_u16_u32(k)));
+		else
+			skip = vreinterpretq_u8_u32(vceqq_u32(vreinterpretq_u32_u8(sv), k));
+		vst1q_u8(d + at, vbslq_u8(skip, vld1q_u8(d + at), sv));
+		if (!reverse)
+			at += 16;
+	}
+#endif
+	for (; bytes; bytes -= bpp) {
+		if (reverse)
+			at -= bpp;
+		if (memcmp(s + at, &key, bpp) != 0)
+			memmove(d + at, s + at, bpp);
+		if (!reverse)
+			at += bpp;
+	}
+}
+
+/* Copy the source pixels that differ from key, a pixel value in the pen
+ * layout of fill_rect_solid(). */
+void copy_rect_transparent(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
+	uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src,
+	uint32_t src_pitch, uint32_t key)
+{
+	uint32_t bpp = bytes_per_pixel(color_format);
+	int32_t step_d = fb_pitch, step_s = src_pitch;
+	uint32_t *dp, *sp;
+	int overlap;
+
+	if (w == 0 || h == 0)
+		return;
+	if (!clamp_rect_to_fb_bounds(rect_x1, &w, rect_y1, &h, color_format))
+		return;
+	if (!copy_src_ok(sp_src, src_pitch, rect_sx, rect_sy, w, h, bpp))
+		return;
+
+	if (bpp == 1)
+		key = (key >> 24) * 0x01010101U;
+	else if (bpp == 2)
+		key = (key & 0xFFFFU) * 0x00010001U;
+
+	dp = fb + rect_y1 * fb_pitch;
+	sp = sp_src + rect_sy * src_pitch;
+	overlap = copy_rects_overlap(fb, fb_pitch, rect_x1, rect_y1, sp_src,
+		src_pitch, rect_sx, rect_sy, w, h, bpp);
+	if (overlap && rect_sy < rect_y1) {
+		dp += (h - 1) * fb_pitch;
+		sp += (h - 1) * src_pitch;
+		step_d = -step_d;
+		step_s = -step_s;
+	}
+	while (h--) {
+		transparent_row((uint8_t *)dp + rect_x1 * bpp,
+			(const uint8_t *)sp + rect_sx * bpp, w * bpp, bpp, key,
+			overlap && rect_sx < rect_x1);
+		dp += step_d;
+		sp += step_s;
+	}
+}
+
 void copy_rect(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t mask)
 {
 	if (w == 0 || h == 0)

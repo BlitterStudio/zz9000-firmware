@@ -158,6 +158,11 @@ enum zz_config_key {
 	 * platforms with CPU clock control; REG_ZZ_CPU_CLOCK changes the
 	 * policy and the file key cpu_clock sets it at boot. */
 	ZZ_CONFIG_KEY_CPU_CLOCK = 48,
+	/* Runtime capability, query only: present when the firmware has the
+	 * GFXData op OP_COPYRECT_TRANSPARENT, with value
+	 * ZZ_TRANSPARENT_BLIT_ABI (gfx.h, docs/transparent-blit.md). Absent
+	 * on older firmware, which ignores the opcode. */
+	ZZ_CONFIG_KEY_TRANSPARENT_BLIT = 49,
 	ZZ_CONFIG_KEY_NUM
 };
 

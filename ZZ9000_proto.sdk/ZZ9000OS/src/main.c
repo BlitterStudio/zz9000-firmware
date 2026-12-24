@@ -3120,6 +3120,10 @@ int main() {
 						value = ZZ_P2D_MASK_ABI;
 						present = 1;
 					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_TRANSPARENT_BLIT) {
+						value = ZZ_TRANSPARENT_BLIT_ABI;
+						present = 1;
+					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE) {
 						/* gfx.c in this image has the burst scroll copy */
 						value = ZZ_SCROLL_COPY_PROFILE;
