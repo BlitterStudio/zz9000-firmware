@@ -608,6 +608,18 @@ static void ref_template_fill_rect(uint32_t color_format, uint16_t x, uint16_t y
 			uint8_t bit = (uint8_t)(0x80 >> (bit_pos & 7));
 			int set = ((invert ? (byte ^ 0xff) : byte) & bit) != 0;
 
+			if (mode == COMPLEMENT) {
+				if (!set)
+					continue;
+				if (color_format == MNTVA_COLOR_8BIT)
+					row8(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= mask;
+				else if (color_format == MNTVA_COLOR_32BIT)
+					row32(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= 0xFFFFFFFFu;
+				else
+					row16(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= 0xFFFFu;
+				continue;
+			}
+
 			if (mode == JAM1 && !set)
 				continue;
 
@@ -1446,6 +1458,32 @@ static void test_template(void)
 	ref_template_fill_rect(MNTVA_COLOR_32BIT, 4, 7, T_W, T_H, JAM1, 0xff,
 		0xff112233, 0xff556677, 5, tmpl, T_PITCH);
 	check_frame("template_fill_rect jam1 32");
+
+	/* Glyph-sized templates: every width around the eight-pixel fast path,
+	 * at the left edge and further in, in each mode and format. */
+	static const uint32_t formats[] = {
+		MNTVA_COLOR_8BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT };
+	static const uint8_t modes[] = { JAM1, JAM2, COMPLEMENT,
+		JAM1 | INVERSVID, JAM2 | INVERSVID, COMPLEMENT | INVERSVID };
+
+	for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+	for (size_t m = 0; m < sizeof(modes); m++)
+	for (uint16_t w = 1; w <= 17; w++)
+	for (uint16_t off = 0; off < 8; off += 3)
+	for (uint16_t x = 0; x <= 13; x += 13) {
+		char name[80];
+
+		snprintf(name, sizeof(name), "template format %u mode %u w %u off %u x %u",
+			(unsigned)formats[f], modes[m], w, off, x);
+		seed_frame(0x6100 + w);
+		set_fb_bytes(actual_fb, FB_PITCH_WORDS * sizeof(uint32_t));
+		template_fill_rect(formats[f], x, 5, w, T_H, modes[m], 0xff,
+			0xa5112233, 0x5a556677, off, 0, tmpl, T_PITCH);
+		set_fb_words(actual_fb, FB_PITCH_WORDS);
+		ref_template_fill_rect(formats[f], x, 5, w, T_H, modes[m], 0xff,
+			0xa5112233, 0x5a556677, off, tmpl, T_PITCH);
+		check_frame(name);
+	}
 }
 
 static void test_pattern(void)
