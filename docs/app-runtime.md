@@ -978,6 +978,12 @@ after the card finishes writing the destination, `AAR_E_NOSYS` if the copy
 facility is unavailable, or `AAR_E_INVAL` for an invalid span or copy
 geometry.
 
+The source may start anywhere inside a live allocation in the host-visible
+heap: a buffer from `surface_alloc` or a block the app got from
+`aar_shared_alloc`. The rows have to end inside the same allocation. The same
+goes for a destination bitmap in that heap. Firmware up to 3.0.0-rc2 only takes
+the first byte of an allocation and answers `AAR_E_INVAL` for anything else.
+
 The private register block starts at `cd_BoardAddr + 0x11c`, in the
 firmware-serviced register page, not the direct FPGA register page. The
 offsets below are relative to `cd_BoardAddr`. The client checks support with

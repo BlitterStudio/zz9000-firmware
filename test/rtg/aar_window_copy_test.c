@@ -226,6 +226,35 @@ static void test_contiguous_to_heap(uint32_t src, uint32_t dst)
 	CHECK(memcmp(ddr, blank, sizeof(ddr)) == 0);
 }
 
+/* Pixels can lie behind an app's own data in the same block, and a rectangle
+ * of a surface starts wherever its corner is. */
+static void test_interior(uint32_t src, uint32_t dst)
+{
+	const struct aar_window_scanout scanout = { 0 };
+	const struct aar_window_copy_args to_vram = {
+		BOARD(src + 37), BOARD(VRAM_BASE + 5), 64, 48, 20
+	};
+	const struct aar_window_copy_args to_heap = {
+		BOARD(src + 37), BOARD(dst + 3), 64, 48, 20
+	};
+	const struct aar_window_copy_args to_end = {
+		BOARD(src + BLOCK_BYTES - 4), BOARD(dst + BLOCK_BYTES - 4), 4, 4, 4
+	};
+	uint8_t *dest = card_ptr(dst);
+
+	reset_vram();
+	memset(dest, GUARD, BLOCK_BYTES);
+	CHECK(aar_window_copy_rows(&to_vram, 4, &scanout, card_ptr));
+	CHECK(aar_window_copy_rows(&to_heap, 4, &scanout, card_ptr));
+	for (uint32_t i = 0; i < BLOCK_BYTES; ++i) {
+		uint32_t v = i - 5, h = i - 3;
+		CHECK(vram[i] == (v < 4 * 48 && v % 48 < 20 ? 37 + v / 48 * 64 + v % 48 : GUARD));
+		CHECK(dest[i] == (h < 4 * 48 && h % 48 < 20 ? 37 + h / 48 * 64 + h % 48 : GUARD));
+	}
+	CHECK(aar_window_copy_rows(&to_end, 1, &scanout, card_ptr));
+	CHECK(memcmp(dest + BLOCK_BYTES - 4, card_ptr(src) + BLOCK_BYTES - 4, 4) == 0);
+}
+
 static void test_refusals(uint32_t src, uint32_t dst, uint32_t freed, uint32_t large)
 {
 	const uint32_t s = BOARD(src), d = BOARD(dst), f = BOARD(freed);
@@ -244,15 +273,18 @@ static void test_refusals(uint32_t src, uint32_t dst, uint32_t freed, uint32_t l
 		{ "short dest pitch",     { s, v, 4, 3, 4 }, 2 },
 		{ "aliased spans",        { s, s, 4, 5, 4 }, 2 },
 		{ "source in P96 VRAM",   { v, d, 4, 4, 4 }, 1 },
-		{ "source interior",      { s + 1, v, 4, 4, 4 }, 1 },
-		{ "dest interior",        { s, d + 1, 4, 4, 4 }, 1 },
 		{ "source freed",         { f, v, 4, 4, 4 }, 1 },
 		{ "dest freed",           { s, f, 4, 4, 4 }, 1 },
+		{ "source freed inside",  { f + 8, v, 4, 4, 4 }, 1 },
 		{ "source crosses block", { s, v, 255, 4, 4 }, 2 },
 		{ "dest crosses block",   { s, d, 4, 255, 4 }, 2 },
+		{ "source past its end",  { s + BLOCK_BYTES - 3, v, 4, 4, 4 }, 1 },
+		{ "dest past its end",    { s, d + BLOCK_BYTES - 3, 4, 4, 4 }, 1 },
 		{ "dest crosses VRAM",    { s, BOARD(Z3_P96_VRAM_END - 4), 4, 4, 4 }, 2 },
 		{ "source control range", { c, v, 4, 4, 4 }, 1 },
 		{ "dest control range",   { s, c, 4, 4, 4 }, 1 },
+		{ "source inside control", { c + 64, v, 4, 4, 4 }, 1 },
+		{ "dest inside control",  { s, c + 64, 4, 4, 4 }, 1 },
 		{ "source address wrap",  { UINT32_MAX, v, 4, 4, 4 }, 1 },
 		{ "dest address wrap",    { s, UINT32_MAX, 4, 4, 4 }, 1 },
 	};
@@ -385,6 +417,7 @@ int main(void)
 	test_nc_row_edges(large);
 	test_large_window(large);
 	test_contiguous_to_heap(src, dst);
+	test_interior(src, dst);
 	test_refusals(src, dst, freed, large);
 	test_scale();
 	test_scale_target(src, freed);
