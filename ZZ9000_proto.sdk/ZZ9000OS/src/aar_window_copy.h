@@ -28,6 +28,8 @@ struct aar_window_scanout {
 	int nc_alias;
 };
 
+/* Whether one client allocation holds [start, end). The span may begin
+ * anywhere inside it. */
 static inline int aar_window_copy_heap_owns(uint64_t start, uint64_t end)
 {
 	if (start < HOST_VISIBLE_HEAP_ADDRESS || end > HOST_VISIBLE_HEAP_END)
@@ -35,12 +37,12 @@ static inline int aar_window_copy_heap_owns(uint64_t start, uint64_t end)
 
 	/* The allocator tracks fixed reservations as blocks too. They are
 	 * not client allocations and must not be used by this command. */
-#define IS_CONTROL_BASE(address, size) || start == (address)
-	if (0 Z3_HOST_CONTROL_RANGES(IS_CONTROL_BASE))
+#define OVERLAPS_CONTROL(address, size) || (start < (uint64_t)(address) + (size) && end > (address))
+	if (0 Z3_HOST_CONTROL_RANGES(OVERLAPS_CONTROL))
 		return 0;
-#undef IS_CONTROL_BASE
+#undef OVERLAPS_CONTROL
 
-	return surface_allocator_owns((uint32_t)start, (uint32_t)(end - start));
+	return surface_allocator_contains((uint32_t)start, (uint32_t)(end - start));
 }
 
 static inline void aar_window_copy_row(uint8_t *dst, const uint8_t *src, size_t bytes,
@@ -154,6 +156,7 @@ static inline int aar_scale_target_from_args(const struct aar_window_copy_args *
 	if (rows == 0)
 		return 1;
 	if (!aar_window_copy_heap_owns(src, src + 1U) ||
+	    !surface_allocator_owns((uint32_t)src, 1U) ||
 	    args->row_bytes == 0 || args->row_bytes > 16384 ||
 	    args->dst_pitch < args->row_bytes)
 		return 0;

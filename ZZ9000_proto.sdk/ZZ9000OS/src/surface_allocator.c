@@ -257,6 +257,31 @@ int surface_allocator_owns(uint32_t addr, uint32_t length) {
     return owns;
 }
 
+int surface_allocator_contains(uint32_t addr, uint32_t length) {
+    uint32_t lo = 0, hi;
+    int contains = 0;
+
+    if (!length)
+        return 0;
+    sdk_smp_lock_acquire(&sa_lock);
+    /* The last block that starts at or below addr is the only candidate. */
+    hi = sa_count;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        if (sa_blocks[mid].addr <= addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo > 0) {
+        const struct sa_block *block = &sa_blocks[lo - 1];
+        uint32_t offset = addr - block->addr;
+        contains = offset < block->size && length <= block->size - offset;
+    }
+    sdk_smp_lock_release(&sa_lock);
+    return contains;
+}
+
 uint32_t surface_allocator_used_bytes(void) {
     uint32_t used;
 
