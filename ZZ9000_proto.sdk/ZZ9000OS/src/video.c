@@ -17,6 +17,7 @@
 #include "xil_io.h"
 #include "xtime_l.h"
 #include "scanout_blank.h"
+#include "native_present.h"
 #include "sdk_smp_lock.h"
 #include "surface_allocator.h"
 #include "zzapp_services.h"
@@ -367,6 +368,7 @@ void video_reset() {
 	vs.host_pan_width = 0;
 	vs.host_pan_offset = 0;
 	vs.split_request_pos = 0;
+	native_present_reset();
 
 	vs.sprite_colors[0] = 0x00ff00ff;
 	vs.sprite_colors[1] = 0x00000000;
@@ -561,6 +563,7 @@ int init_vdma(int hsize, int source_rows, int hdiv, u32 bufpos) {
 		return status;
 	}
 	vdma_scanout_address = bufpos;
+	native_present_scanning(bufpos);
 	vdma_scanout_bytes = source_rows > 0 ?
 		(u32)(source_rows - 1) * stride + line_bytes : 0U;
 	vdma_scanout_stride = stride;
@@ -968,6 +971,18 @@ uint16_t video_scanout_blank_in_us(uint32_t zstate)
 				   COUNTS_PER_SECOND);
 }
 
+int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows)
+{
+	if (vs.videocap_enabled_old || vs.split_pos != 0U ||
+	    vs.vmode_hsize == 0U || vs.vmode_vdma_rows == 0U || vs.vmode_hdiv == 0U)
+		return 0;
+	*address = (uint32_t)(uintptr_t)vs.framebuffer + vs.framebuffer_pan_offset;
+	*pitch = video_vdma_stride_bytes(vs.vmode_hsize, vs.vmode_hdiv,
+					 vs.framebuffer_pan_width, stride_div);
+	*rows = vs.vmode_vdma_rows;
+	return 1;
+}
+
 // interrupt service routine for IRQ_F2P[0:0]
 // vblank + raster position interrupt
 void isr_video(void *dummy) {
@@ -978,6 +993,8 @@ void isr_video(void *dummy) {
 	uint32_t videocap_live_words = 0U;
 	uint32_t scanout_address;
 	int mailbox_scanout;
+	int native_scanout;
+	int latched;
 
 	if ((live_raw & MNTZORRO_REG2_LIVE_GEOMETRY_MASK) ==
 	    MNTZORRO_REG2_LIVE_GEOMETRY_MAGIC) {
@@ -1060,15 +1077,17 @@ void isr_video(void *dummy) {
 			mailbox_scanout =
 				zzapp_services_display_mailbox_begin(scanout_address,
 								     &scanout_address);
-			if (init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows, vs.vmode_hdiv,
-				      scanout_address) == XST_SUCCESS) {
-				if (mailbox_scanout)
-					zzapp_services_display_mailbox_end(1);
-				else
-					zzapp_services_display_vblank(scanout_address);
-			} else if (mailbox_scanout) {
-				zzapp_services_display_mailbox_end(0);
-			}
+			native_scanout = native_present_blank_begin(
+				mailbox_scanout ? 0U : scanout_address,
+				&scanout_address);
+			latched = init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows,
+					    vs.vmode_hdiv, scanout_address) ==
+				  XST_SUCCESS;
+			native_present_blank_end(native_scanout);
+			if (mailbox_scanout)
+				zzapp_services_display_mailbox_end(latched);
+			else if (latched && !native_scanout)
+				zzapp_services_display_vblank(scanout_address);
 		}
 		vs.videocap_enabled_old = 0;
 		videocap_scan_end = 0U;

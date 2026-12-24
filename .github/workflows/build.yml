@@ -150,6 +150,8 @@ jobs:
         run: make -C test/usb test
       - name: RTG regression suite
         run: make -C test/rtg test
+      - name: Native MiniGL page flipping tests
+        run: make -C test/native_present test
       - name: MiniGL raster behavioral suite
         run: make -C test/minigl test
       # Compares rix_cmd.c/rix_setup.c/rix_texture.c with RasterIX sources

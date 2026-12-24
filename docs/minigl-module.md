@@ -48,6 +48,7 @@ The MiniGL resource tables are declared in
 | 9 | profile | 3.0 | counter registration, time samples and snapshots |
 | 10 | transport | 3.0 | descriptor, doorbell and capability publication |
 | 11 | graphics hardware | 3.0 | capability record, CSR/FIFO access, PL330 and fence publication |
+| 12 | native present | 3.0, optional | [page flipping](minigl-v29-zz9000-transport.md#page-flipping-on-a-picasso96-screen) for full-screen 68k contexts |
 
 Service 5 (`jobs`) has no callable implementation. Worker registration is
 part of the MiniGL registration envelope, `zzm_minigl_registration_v1_t`,

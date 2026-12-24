@@ -83,6 +83,15 @@ int overlay_scanout_active(void) { return 0; }
 void overlay_scanout_released(void) {}
 void overlay_vblank_rearm(void) {}
 void overlay_vblank_cache_flushed(void) {}
+void native_present_reset(void) {}
+int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
+{
+	(void)normal_scanout;
+	(void)scanout;
+	return 0;
+}
+void native_present_blank_end(int ours) { (void)ours; }
+void native_present_scanning(uint32_t address) { (void)address; }
 int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 					 uint32_t *scanout)
 {

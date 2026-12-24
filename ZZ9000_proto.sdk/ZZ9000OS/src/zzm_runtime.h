@@ -23,6 +23,8 @@ enum zzm_service_id {
     ZZM_SERVICE_TRANSPORT = 10U,
     /* Provider implementation is the scheduler/hardware host. */
     ZZM_SERVICE_GRAPHICS_HW = 11U,
+    /* Optional: tear-free full-screen presents of 68k MiniGL. */
+    ZZM_SERVICE_NATIVE_PRESENT = 12U,
 };
 
 #define ZZM_SERVICE_VERSION(major, minor) \
@@ -55,6 +57,7 @@ enum zzm_service_id {
 #define ZZM_SERVICE_PROFILE_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_TRANSPORT_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_GRAPHICS_HW_V3 ZZM_SERVICE_VERSION(3U, 0U)
+#define ZZM_SERVICE_NATIVE_PRESENT_V3 ZZM_SERVICE_VERSION(3U, 0U)
 
 enum zzm_memory_class {
     ZZM_MEMORY_CLASS_MEDIA = 1U,
@@ -313,6 +316,19 @@ typedef struct zzm_graphics_hw_service {
     /* Core 1 publishes a committed RasterIX fence for core-0 reset safety. */
     void (*publish_fence)(uint32_t address, uint32_t sequence);
 } zzm_graphics_hw_service_t;
+
+/* Core 1 only; see native_present.h. begin returns the page to draw the next
+ * frame of the visible bitmap `front` into, or 0 for the bitmap itself; the
+ * frame must write all of it. submit shows a finished page. settle comes before
+ * any other access to a range of card memory, end when a context closes. */
+typedef struct zzm_native_present_service {
+    uint32_t version;
+    uint32_t size;
+    uint32_t (*begin)(uint32_t front, uint32_t pitch, uint32_t rows);
+    void (*submit)(uint32_t page);
+    void (*settle)(uint32_t address, uint32_t bytes);
+    void (*end)(void);
+} zzm_native_present_service_t;
 typedef const void *(*zzm_get_service_fn)(uint32_t id, uint32_t min_version);
 
 typedef struct zzm_services {

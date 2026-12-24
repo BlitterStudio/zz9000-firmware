@@ -53,6 +53,36 @@ int minigl_platform_set_graphics(const zzm_graphics_hw_service_t *graphics,
     return 1;
 }
 
+static const zzm_native_present_service_t *g_native_present;
+
+void minigl_platform_set_native_present(const zzm_native_present_service_t *service)
+{
+    g_native_present = service && service->size >= sizeof(*service) ? service : 0;
+}
+
+uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t pitch, uint32_t rows)
+{
+    return g_native_present ? g_native_present->begin(front, pitch, rows) : 0U;
+}
+
+void minigl_platform_flip_submit(uint32_t page)
+{
+    if (g_native_present)
+        g_native_present->submit(page);
+}
+
+void minigl_platform_flip_settle(uint32_t address, uint32_t bytes)
+{
+    if (g_native_present)
+        g_native_present->settle(address, bytes);
+}
+
+void minigl_platform_flip_end(void)
+{
+    if (g_native_present)
+        g_native_present->end();
+}
+
 int minigl_platform_dma_claim(void)
 {
 #if defined(MINIGL_MODULE)

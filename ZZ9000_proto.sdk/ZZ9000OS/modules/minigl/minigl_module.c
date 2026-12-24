@@ -418,6 +418,8 @@ int zzm_module_init(const zzm_services_t *services)
         transport->publish_capabilities(ZZM_MODULE_MINIGL,
                                         graphics_caps.has_rasterix_ef ?
                                         ZZM_MINIGL_CAP_RASTERIX : 0U);
+    minigl_platform_set_native_present(
+        zzm_rt_get_service(ZZM_SERVICE_NATIVE_PRESENT, ZZM_SERVICE_NATIVE_PRESENT_V3));
     mw_service_init();
     if (!services->register_ops ||
         !services->register_ops(ZZM_MODULE_MINIGL, &g_registration,
