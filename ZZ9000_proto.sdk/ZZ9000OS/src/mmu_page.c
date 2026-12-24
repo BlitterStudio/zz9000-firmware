@@ -276,6 +276,41 @@ int mmu_section_set_ddr_outer_noncacheable(uintptr_t section_addr)
 	return 1;
 }
 
+int mmu_section_alias_ddr_noncacheable(uintptr_t va, uintptr_t pa)
+{
+	uint32_t *l1 = l1_table();
+	uint32_t va_section;
+	uint32_t pa_section;
+	uint32_t wanted;
+
+	if (((va | pa) & (MMU_SECTION_BYTES - 1U)) != 0U ||
+	    (va >> MMU_SECTION_SHIFT) >= MMU_SECTION_COUNT ||
+	    (pa >> MMU_SECTION_SHIFT) >= MMU_SECTION_COUNT)
+		return 0;
+	va_section = (uint32_t)(va >> MMU_SECTION_SHIFT);
+	pa_section = (uint32_t)(pa >> MMU_SECTION_SHIFT);
+	wanted = (uint32_t)pa | MMU_SECTION_NONCACHE;
+	if (l1[va_section] == wanted)
+		return 1;
+	/* The alias takes a PL section the BSP left strongly ordered, and
+	 * names a DDR section the BSP still maps itself, write-back. */
+	if (l1[va_section] != ((uint32_t)va | MMU_SECTION_STRONG) ||
+	    l1[pa_section] != ((uint32_t)pa | MMU_SECTION_DDR_WB))
+		return 0;
+
+	/* Break before make: the memory type changes. Nothing has used the
+	 * strongly ordered section, so no line of it is cached. */
+	l1[va_section] = 0U;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[va_section], sizeof(l1[va_section]));
+	sync_translation();
+	l1[va_section] = wanted;
+	Xil_DCacheFlushRange((INTPTR)(uintptr_t)&l1[va_section], sizeof(l1[va_section]));
+	sync_translation();
+	if (page_change_hook)
+		page_change_hook(va_section, l1[va_section], 0);
+	return 1;
+}
+
 #if defined(MMU_PAGE_HOST_TEST) || ZZ9000_MINIGL_RING_WINDOW_INNER_NC
 int mmu_section_set_ddr_normal_noncacheable(uintptr_t section_addr)
 {

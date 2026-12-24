@@ -198,9 +198,12 @@ static void ref_invert_rect(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 	}
 }
 
-static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+/* Reads the whole source rectangle before writing, so the result is what an
+ * overlapping copy must produce. MINTERM_EOR xors the source into the
+ * destination; every other mode stores the source. */
+static void ref_copy_rect_op(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
 	uint16_t sx, uint16_t sy, uint32_t color_format,
-	uint32_t *src, uint32_t src_pitch)
+	uint32_t *src, uint32_t src_pitch, uint8_t draw_mode)
 {
 	int bpp = bpp_for_format(color_format);
 	uint8_t *tmp = malloc((size_t)w * h * bpp);
@@ -220,11 +223,20 @@ static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
 		for (uint16_t xx = 0; xx < w; xx++) {
 			uint32_t pixel = 0;
 			memcpy(&pixel, tmp + (((size_t)yy * w + xx) * bpp), (size_t)bpp);
+			if (draw_mode == MINTERM_EOR)
+				pixel ^= get_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, color_format);
 			put_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, color_format, pixel);
 		}
 	}
 
 	free(tmp);
+}
+
+static void ref_copy_rect_src(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+	uint16_t sx, uint16_t sy, uint32_t color_format,
+	uint32_t *src, uint32_t src_pitch)
+{
+	ref_copy_rect_op(dx, dy, w, h, sx, sy, color_format, src, src_pitch, MINTERM_SRC);
 }
 
 static void ref_copy_rect_masked_8(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
@@ -596,6 +608,18 @@ static void ref_template_fill_rect(uint32_t color_format, uint16_t x, uint16_t y
 			uint8_t bit = (uint8_t)(0x80 >> (bit_pos & 7));
 			int set = ((invert ? (byte ^ 0xff) : byte) & bit) != 0;
 
+			if (mode == COMPLEMENT) {
+				if (!set)
+					continue;
+				if (color_format == MNTVA_COLOR_8BIT)
+					row8(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= mask;
+				else if (color_format == MNTVA_COLOR_32BIT)
+					row32(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= 0xFFFFFFFFu;
+				else
+					row16(expected_fb, FB_PITCH_WORDS, y + yy)[x + xx] ^= 0xFFFFu;
+				continue;
+			}
+
 			if (mode == JAM1 && !set)
 				continue;
 
@@ -712,6 +736,66 @@ static void test_fill_and_invert(void)
 	check_frame("invert_rect 32");
 }
 
+/* A minterm as Picasso96 numbers it: bit 3 = src & dst, bit 2 = src & ~dst,
+ * bit 1 = ~src & dst, bit 0 = ~src & ~dst. */
+static uint8_t ref_minterm_byte(uint8_t op, uint8_t sv, uint8_t dv)
+{
+	uint8_t r = 0;
+
+	if (op & 8) r |= sv & dv;
+	if (op & 4) r |= sv & (uint8_t)~dv;
+	if (op & 2) r |= (uint8_t)~sv & dv;
+	if (op & 1) r |= (uint8_t)~sv & (uint8_t)~dv;
+	return r;
+}
+
+static void ref_copy_rect_minterm(uint16_t dx, uint16_t dy, uint16_t w, uint16_t h,
+	uint16_t sx, uint16_t sy, uint32_t color_format, uint8_t op)
+{
+	static uint32_t before[FB_WORDS];
+	uint32_t bpp = color_format == MNTVA_COLOR_8BIT ? 1 :
+		color_format == MNTVA_COLOR_32BIT ? 4 : 2;
+	const uint8_t *sb = (const uint8_t *)before;
+	uint8_t *db = (uint8_t *)expected_fb;
+
+	memcpy(before, expected_fb, sizeof(before));
+	for (uint32_t y = 0; y < h; y++) {
+		for (uint32_t i = 0; i < (uint32_t)w * bpp; i++) {
+			uint32_t so = (sy + y) * FB_PITCH_WORDS * 4 + sx * bpp + i;
+			uint32_t dof = (dy + y) * FB_PITCH_WORDS * 4 + dx * bpp + i;
+
+			db[dof] = ref_minterm_byte(op, sb[so], sb[dof]);
+		}
+	}
+}
+
+static void test_copy_minterms(void)
+{
+	static const uint32_t formats[] = { MNTVA_COLOR_8BIT,
+		MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT };
+	char name[64];
+
+	for (unsigned f = 0; f < 3; f++) {
+		for (unsigned op = 0; op < 16; op++) {
+			/* forward, then a copy to the right in the same rows
+			 * (the right-to-left loop); neither overlaps */
+			seed_frame(0x2100 + f * 16 + op);
+			copy_rect_nomask(13, 3, 9, 5, 2, 12, formats[f],
+				actual_fb, FB_PITCH_WORDS, (uint8_t)op);
+			ref_copy_rect_minterm(13, 3, 9, 5, 2, 12, formats[f], (uint8_t)op);
+			snprintf(name, sizeof(name), "copy_rect_nomask minterm %u, format %u", op, f);
+			check_frame(name);
+
+			seed_frame(0x2200 + f * 16 + op);
+			copy_rect_nomask(15, 6, 7, 4, 3, 6, formats[f],
+				actual_fb, FB_PITCH_WORDS, (uint8_t)op);
+			ref_copy_rect_minterm(15, 6, 7, 4, 3, 6, formats[f], (uint8_t)op);
+			snprintf(name, sizeof(name), "copy_rect_nomask minterm %u, format %u, reverse", op, f);
+			check_frame(name);
+		}
+	}
+}
+
 static void test_copy(void)
 {
 	seed_frame(0x2001);
@@ -735,6 +819,75 @@ static void test_copy(void)
 		expected_fb, FB_PITCH_WORDS);
 	check_frame("copy_rect_nomask 32 reverse");
 
+	/* Up and right, then down and left: the two remaining directions. */
+	seed_frame(0x2006);
+	copy_rect_nomask(17, 5, 31, 14, 9, 11, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(17, 5, 31, 14, 9, 11, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 16 overlap up right");
+
+	seed_frame(0x2007);
+	copy_rect_nomask(4, 21, 33, 15, 13, 16, MNTVA_COLOR_8BIT,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(4, 21, 33, 15, 13, 16, MNTVA_COLOR_8BIT,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 8 overlap down left");
+
+	seed_frame(0x2008);
+	copy_rect_nomask(14, 12, 35, 16, 3, 4, MNTVA_COLOR_32BIT,
+		actual_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	ref_copy_rect_op(14, 12, 35, 16, 3, 4, MNTVA_COLOR_32BIT,
+		expected_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	check_frame("copy_rect_nomask 32 eor overlap down right");
+
+	/* The last source row is the first destination row, and the last
+	 * source pixel of a row is the first destination pixel: overlaps of
+	 * one row and of one pixel still take the overlapping order. */
+	seed_frame(0x2009);
+	copy_rect_nomask(10, 12, 40, 8, 10, 5, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+	ref_copy_rect_src(10, 12, 40, 8, 10, 5, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS);
+	check_frame("copy_rect_nomask 16 one-row overlap");
+
+	seed_frame(0x200a);
+	copy_rect_nomask(36, 30, 30, 1, 7, 30, MNTVA_COLOR_16BIT565,
+		actual_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	ref_copy_rect_op(36, 30, 30, 1, 7, 30, MNTVA_COLOR_16BIT565,
+		expected_fb, FB_PITCH_WORDS, MINTERM_EOR);
+	check_frame("copy_rect_nomask 16 eor one-pixel overlap");
+
+	/* A window present: a separate bitmap with its own pitch, copied from
+	 * near its top-left corner to lower and further right on screen. */
+	{
+		static const uint32_t formats[] = {
+			MNTVA_COLOR_8BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT,
+		};
+		static const uint8_t modes[] = { MINTERM_SRC, MINTERM_EOR };
+		static uint32_t src_bitmap[40 * 24];
+		char name[64];
+
+		for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+			for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+				uint32_t seed = 0x2100 + (uint32_t)(f * 2 + m);
+
+				rng_state = seed ^ 0x5a5a5a5au;
+				for (size_t i = 0; i < sizeof(src_bitmap) / sizeof(src_bitmap[0]); i++)
+					src_bitmap[i] = rng32();
+				seed_frame(seed);
+				copy_rect_nomask(23, 30, 29, 20, 2, 1, formats[f],
+					src_bitmap, 40, modes[m]);
+				ref_copy_rect_op(23, 30, 29, 20, 2, 1, formats[f],
+					src_bitmap, 40, modes[m]);
+				snprintf(name, sizeof(name), "copy_rect_nomask %d %s distinct bitmap",
+					bpp_for_format(formats[f]) * 8,
+					modes[m] == MINTERM_EOR ? "eor" : "src");
+				check_frame(name);
+			}
+		}
+	}
+
 	seed_frame(0x2004);
 	copy_rect(18, 11, 33, 15, 7, 3, MNTVA_COLOR_8BIT,
 		actual_fb, FB_PITCH_WORDS, 0x5a);
@@ -750,6 +903,45 @@ static void test_copy(void)
 	ref_copy_rect_masked_8(12, 20, 40, 6, 7, 20,
 		expected_fb, FB_PITCH_WORDS, 0x5a);
 	check_frame("copy_rect masked 8 same-row overlap");
+}
+
+/* Scrolls at every row width up to 330 bytes, at each alignment of the row
+ * start and by small distances either way: the copy handles the ends of a
+ * row, its middle and rows that overlap themselves in separate steps. */
+static void test_copy_row_shapes(void)
+{
+	static uint32_t before[FB_WORDS];
+	static const int8_t shifts[][2] = { { 0, 1 }, { 0, -1 }, { 1, 0 }, { -1, 0 },
+		{ 4, 0 }, { -4, 0 }, { 15, 0 }, { -15, 0 }, { 16, 0 }, { 63, 0 },
+		{ -63, 0 }, { 65, 0 }, { 3, 1 }, { -3, 1 }, { 7, -1 } };
+	const uint8_t *from = (const uint8_t *)before;
+	const size_t pitch = FB_PITCH_WORDS * sizeof(uint32_t);
+	unsigned cases = 0;
+
+	for (unsigned s = 0; s < sizeof(shifts) / sizeof(shifts[0]); s++) {
+		for (uint16_t x = 64; x < 80; x++) {
+			for (uint16_t w = 1; w <= 330; w++) {
+				uint16_t dx = (uint16_t)(x + shifts[s][0]);
+				uint16_t dy = (uint16_t)(5 + shifts[s][1]);
+
+				if (cases++ % 64 == 0)
+					seed_frame(0x2300 + cases);
+				memcpy(before, expected_fb, sizeof(before));
+				copy_rect_nomask(dx, dy, w, 3, x, 5, MNTVA_COLOR_8BIT,
+					actual_fb, FB_PITCH_WORDS, MINTERM_SRC);
+				for (int y = 0; y < 3; y++)
+					memcpy((uint8_t *)expected_fb + (dy + y) * pitch + dx,
+						from + (5 + y) * pitch + x, w);
+				if (memcmp(actual_fb, expected_fb, sizeof(before)) != 0) {
+					printf("row shape x %u, width %u, shift %d,%d\n",
+						x, w, shifts[s][0], shifts[s][1]);
+					check_frame("copy_rect_nomask row shapes");
+					return;
+				}
+			}
+		}
+	}
+	check_frame("copy_rect_nomask row shapes");
 }
 
 static void test_lines(void)
@@ -1036,6 +1228,71 @@ static void test_p2d(void)
 	check_frame("p2d_rect invert native");
 }
 
+/* All sixteen minterms of a planar blit to a 15-, 16- or 32-bit bitmap. The
+ * source and destination combine as palette indexes of the source's depth;
+ * INVERT works on the pixel value and DST draws nothing. The destination
+ * holds palette colours, so each pixel has one index. */
+static void test_p2d_minterms(void)
+{
+	enum {
+		N_W = 37,
+		N_H = 12,
+		N_PITCH = 8,
+		N_X = 9,
+		N_Y = 5,
+		N_BYTES = 256 * 4 + 8 * N_PITCH * N_H,
+	};
+	static const uint32_t formats[] = { MNTVA_COLOR_16BIT565,
+		MNTVA_COLOR_15BIT, MNTVA_COLOR_32BIT };
+	static const uint8_t depths[] = { 1, 4, 8 };
+	static uint32_t data[N_BYTES / 4];
+	uint32_t *pal = data;
+	uint8_t *planes = (uint8_t *)data + 256 * 4;
+
+	for (unsigned f = 0; f < 3; f++) {
+		uint32_t fmt = formats[f];
+		uint32_t color_mask = fmt == MNTVA_COLOR_32BIT ? 0x00ffffffu : 0xffffu;
+
+		/* At 15 and 16 bits only the low half of an entry is defined. */
+		for (uint32_t i = 0; i < 256; i++)
+			pal[i] = fmt == MNTVA_COLOR_32BIT ? 0xff000000u | i * 0x00010307u :
+				(0xa5c3u ^ i) << 16 | (0x1000u + i * 37u);
+
+		for (unsigned p = 0; p < sizeof(depths); p++) {
+			uint8_t depth = depths[p];
+			uint8_t index_mask = (uint8_t)((1u << depth) - 1u);
+
+			make_planar(planes, depth, N_PITCH, N_H, 0x5200 + f * 8 + p);
+			for (unsigned op = 0; op < 16; op++) {
+				char name[80];
+
+				seed_frame(0x5300 + op);
+				for (int y = N_Y; y < N_Y + N_H; y++) {
+					for (int x = N_X; x < N_X + N_W; x++) {
+						uint8_t dst = (uint8_t)(x * 7 + y * 3) & index_mask;
+						uint8_t src = ref_planar_pixel(planes, depth, 0xff,
+							N_PITCH, N_H, 3, 0, x - N_X, y - N_Y, 0);
+						uint32_t px = pal[dst];
+
+						put_pixel(actual_fb, FB_PITCH_WORDS, x, y, fmt, px);
+						if (op == MINTERM_INVERT)
+							px ^= color_mask;
+						else if (op != MINTERM_DST)
+							px = pal[ref_minterm_byte((uint8_t)op, src, dst) &
+								index_mask];
+						put_pixel(expected_fb, FB_PITCH_WORDS, x, y, fmt, px);
+					}
+				}
+				p2d_rect(3, 0, N_X, N_Y, N_W, N_H, (uint8_t)op, depth, 0xff,
+					0xff, color_mask, N_PITCH, (uint8_t *)data, fmt);
+				snprintf(name, sizeof(name), "p2d_rect minterm %u, format %u, %u planes",
+					op, (unsigned)fmt, depth);
+				check_frame(name);
+			}
+		}
+	}
+}
+
 /* The bit of the OP_P2D_MASK mask plane for destination pixel (x, y) of a
  * blit from sx: the plane after min(planes, 8) source planes, addressed
  * like them. */
@@ -1201,6 +1458,32 @@ static void test_template(void)
 	ref_template_fill_rect(MNTVA_COLOR_32BIT, 4, 7, T_W, T_H, JAM1, 0xff,
 		0xff112233, 0xff556677, 5, tmpl, T_PITCH);
 	check_frame("template_fill_rect jam1 32");
+
+	/* Glyph-sized templates: every width around the eight-pixel fast path,
+	 * at the left edge and further in, in each mode and format. */
+	static const uint32_t formats[] = {
+		MNTVA_COLOR_8BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT };
+	static const uint8_t modes[] = { JAM1, JAM2, COMPLEMENT,
+		JAM1 | INVERSVID, JAM2 | INVERSVID, COMPLEMENT | INVERSVID };
+
+	for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+	for (size_t m = 0; m < sizeof(modes); m++)
+	for (uint16_t w = 1; w <= 17; w++)
+	for (uint16_t off = 0; off < 8; off += 3)
+	for (uint16_t x = 0; x <= 13; x += 13) {
+		char name[80];
+
+		snprintf(name, sizeof(name), "template format %u mode %u w %u off %u x %u",
+			(unsigned)formats[f], modes[m], w, off, x);
+		seed_frame(0x6100 + w);
+		set_fb_bytes(actual_fb, FB_PITCH_WORDS * sizeof(uint32_t));
+		template_fill_rect(formats[f], x, 5, w, T_H, modes[m], 0xff,
+			0xa5112233, 0x5a556677, off, 0, tmpl, T_PITCH);
+		set_fb_words(actual_fb, FB_PITCH_WORDS);
+		ref_template_fill_rect(formats[f], x, 5, w, T_H, modes[m], 0xff,
+			0xa5112233, 0x5a556677, off, tmpl, T_PITCH);
+		check_frame(name);
+	}
 }
 
 static void test_pattern(void)
@@ -1330,6 +1613,67 @@ static void check_guard(const char *name)
 		}
 	}
 	printf("ok   %s\n", name);
+}
+
+/* Reuse the frame as nine 4 KiB rows so a packed scroll can end at the guard. */
+enum { COPY_PITCH_WORDS = FB_WORDS / 9 };
+
+static void copy_src_case(uint32_t fmt, int sx, int sy, int dx, int dy,
+	int w, int h, uint32_t *src, int src_pitch)
+{
+	int bpp = bpp_for_format(fmt);
+
+	seed_frame(0x2200);
+	set_fb_words(actual_fb, COPY_PITCH_WORDS);
+	/* Read the untouched frame into a separate destination before the blit.
+	 * Even overlapping rows need no traversal order in this oracle. */
+	for (int y = 0; y < h; y++)
+		memcpy(row8(expected_fb, COPY_PITCH_WORDS, dy + y) + dx * bpp,
+			row8(src, src_pitch, sy + y) + sx * bpp, w * bpp);
+
+	copy_rect_nomask(dx, dy, w, h, sx, sy, fmt, src, src_pitch, MINTERM_SRC);
+	if (frames_differ()) {
+		printf("FAIL copy_rect_nomask src fmt=%u (%d,%d)->(%d,%d) %dx%d pitch=%d->%d\n",
+			fmt, sx, sy, dx, dy, w, h, src_pitch, COPY_PITCH_WORDS);
+		failures++;
+	}
+}
+
+static void test_copy_src(void)
+{
+	static const uint32_t formats[] = {
+		MNTVA_COLOR_8BIT, MNTVA_COLOR_15BIT, MNTVA_COLOR_16BIT565, MNTVA_COLOR_32BIT,
+	};
+	const int pitch = COPY_PITCH_WORDS;
+
+	memset(actual_buf.guard, 0x5c, sizeof(actual_buf.guard));
+	for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		uint32_t fmt = formats[f];
+		int bpp = bpp_for_format(fmt);
+		int full = pitch * sizeof(uint32_t) / bpp;
+		const int widths[] = {
+			64 / bpp - 1, 64 / bpp, 64 / bpp + 1,
+			128 / bpp - 1, 128 / bpp, 128 / bpp + 1, full - 6,
+		};
+
+		for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+			int w = widths[i];
+			copy_src_case(fmt, 1, 2, 2, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 2, 2, 1, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 1, 2, 6, 2, w, 7, actual_fb, pitch);
+			copy_src_case(fmt, 6, 2, 1, 2, w, 7, actual_fb, pitch);
+		}
+		copy_src_case(fmt, 3, 2, 3, 2, full - 3, 7, actual_fb, pitch);
+		copy_src_case(fmt, 1, 2, 6, 1, full - 6, 7, actual_fb, pitch);
+		copy_src_case(fmt, 6, 1, 1, 2, full - 6, 7, actual_fb, pitch);
+		copy_src_case(fmt, 0, 2, 0, 1, full, 7, actual_fb, pitch);
+		copy_src_case(fmt, 0, 1, 0, 2, full, 7, actual_fb, pitch);
+
+		/* Keep the off-screen bitmap in the compared region too. */
+		copy_src_case(fmt, 1, 1, 3, 1, full - 7, 3, actual_fb + FB_WORDS / 2, pitch + 3);
+	}
+	set_fb_words(actual_fb, FB_PITCH_WORDS);
+	check_guard("copy_rect_nomask src guard");
 }
 
 /* Independent YUV 4:2:2 reference: the layouts are expressed as
@@ -2305,6 +2649,9 @@ static void run_tests(void)
 {
 	test_fill_and_invert();
 	test_copy();
+	test_copy_src();
+	test_copy_minterms();
+	test_copy_row_shapes();
 	test_lines();
 	test_line_dispatch();
 	test_lines_clipped();
@@ -2312,6 +2659,7 @@ static void run_tests(void)
 	test_lines_pattern();
 	test_planar();
 	test_p2d();
+	test_p2d_minterms();
 	test_p2d_mask();
 	test_template();
 	test_pattern();

@@ -20,6 +20,7 @@
 #define GL_LEQUAL 0x0203U
 #define GL_ALWAYS 0x0207U
 #define GL_GREATER 0x0204U
+#define GL_GEQUAL 0x0206U
 #define GL_NEVER 0x0200U
 #define GL_LINEAR 0x2601U
 #define GL_NEAREST 0x2600U
@@ -293,6 +294,96 @@ static void mip_quad(float extent, float repeat)
     vertex(3U, -extent, extent, 0, 0xffffffffU, 0, 0);
     minigl_raster_clear(0x4000U, 0U, 0U);
     minigl_raster_draw_arrays(GL_QUADS, 0, VSTRIDE, 0, 4, 0);
+}
+
+static void assert_dual_texture_alpha(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                      ZZ9K_MGL_STATE_ALPHA_TEST;
+    s.tex_env_mode[0] = GL_REPLACE;
+    mip_level(1U, 0U, 1U, 1U, 0x804020ffU);
+    mip_level(2U, 0U, 1U, 1U, 0x80808080U);
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+    minigl_raster_bind_texture(1U, GL_TEXTURE_2D, 2U);
+
+    /* Equality must pass GEQUAL even at the upper bound from unit 1. */
+    s.alpha_ref = 0x8000U;
+    s.alpha_func = GL_GEQUAL;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0x40201080U);
+    s.alpha_func = GL_GREATER;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0U);
+
+    /* Unit 1 passes alone, but the product is only 64. LESS must
+     * accept that product even though it rejects the unit 1 alpha. */
+    mip_level(1U, 0U, 1U, 1U, 0x80402080U);
+    s.alpha_ref = 96U;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0U);
+    s.alpha_func = GL_LESS;
+    minigl_raster_set_state(&s);
+    mip_quad(0.5f, 1.0f);
+    assert(pixel(32U, 24U) == 0x40201040U);
+}
+
+static void assert_luminance_alpha_mips(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+    const uint32_t base[] = {0x101010e0U, 0x90909060U, 0x505050a0U, 0xd0d0d020U};
+    const uint32_t grey = 0xc8c8c828U, colour = 0xc8287828U;
+
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    s.tex_env_mode[0] = GL_REPLACE;
+    minigl_raster_set_state(&s);
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 0U, 2U, 2U, base,
+                                      0, ZZ9K_MGL_TEXCLASS_LUM_ALPHA, 0x190aU, 0U));
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 1U, 1U, 1U, &grey,
+                                      0, ZZ9K_MGL_TEXCLASS_LUM_ALPHA, 0x190aU, 0U));
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+    minigl_raster_tex_params(1U, 0x2703U, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+
+    /* 18 repeats in 32 columns at v=0: mix (L=56, A=184)
+     * towards (L=200, A=40) with weight log2(1.125). */
+    mip_quad(0.5f, 18.0f);
+    assert(pixel(32U, 24U) == 0x505050a0U);
+
+    /* A differently classified next level must retain its green and blue. */
+    assert(minigl_raster_upload_level(1U, MINIGL_RASTER_FACE_2D, 1U, 1U, 1U, &colour,
+                                      0, ZZ9K_MGL_TEXCLASS_RGBA, 0x1908U, 0U));
+    mip_quad(0.5f, 18.0f);
+    assert(pixel(32U, 24U) == 0x503543a0U);
+}
+
+static void assert_repeat_seam(void)
+{
+    ZZ9KMiniGLPacketSetState s = state();
+    minigl_raster_reset();
+    s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    s.tex_env_mode[0] = GL_REPLACE;
+    minigl_raster_set_state(&s);
+    put32(staging, 0xff0000ffU);
+    put32(staging + 4U, 0x00ff00ffU);
+    put32(staging + 8U, 0x0000ffffU);
+    minigl_raster_upload_texture(1U, 0U, 3U, 1U, ZZ9K_MGL_TEXFMT_RGBA8888, 0U, 12U);
+    minigl_raster_bind_texture(0U, GL_TEXTURE_2D, 1U);
+
+    /* A small negative repeat rounds to 1.0. Nearest wraps to the first
+     * texel, while linear straddles the last and first texels. */
+    vertex(0U, 0, 0, 0, 0xffffffffU, -0x1p-30f, 0);
+    minigl_raster_tex_params(1U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0xff0000ffU);
+    minigl_raster_tex_params(1U, GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0x800080ffU);
 }
 
 static void assert_mipmaps(void)
@@ -588,7 +679,7 @@ static void assert_texture_compaction(void)
 {
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, 128U, W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, 128U, W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     unsigned id;
@@ -631,7 +722,7 @@ static void assert_fragmented_pool_growth(void)
 {
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), fragmented_pool, sizeof(fragmented_pool), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), fragmented_pool, sizeof(fragmented_pool), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     uint32_t id;
@@ -641,8 +732,7 @@ static void assert_fragmented_pool_growth(void)
     grow_minimum = 0U;
     grow_live_bytes = 0U;
     assert(minigl_raster_configure_buffers(&buffers));
-    minigl_raster_set_texture_pool(fragmented_pool, sizeof(fragmented_pool),
-                                   grow_fragmented_pool, NULL);
+    minigl_raster_set_texture_grow_handler(grow_fragmented_pool, NULL);
     minigl_raster_reset();
     for (id = 1U; id <= 4U; ++id)
         mip_level(id, 0U, 2U, 1U, (id << 24) | 0xffU);
@@ -660,7 +750,7 @@ static void assert_fragmented_pool_growth(void)
     minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
     assert(pixel(31U, 23U) == 0x040000ffU);
 
-    minigl_raster_set_texture_pool(textures, sizeof(textures), NULL, NULL);
+    minigl_raster_set_texture_grow_handler(NULL, NULL);
     buffers.texture_pool = textures;
     buffers.texture_pool_bytes = sizeof(textures);
     assert(minigl_raster_configure_buffers(&buffers));
@@ -712,7 +802,58 @@ static void assert_fragment_extensions(void)
         minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
         draw_point(0x90501040U);
         assert(pixel(W / 2U - 1U, H / 2U - 1U) == equations[index].expected);
+        /* A one-colour triangle with the depth test off takes the solid
+         * span path: the same result in every covered pixel. */
+        minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+        draw_depth_triangle(0x90501040U, 0.5f);
+        assert(pixel(W / 2U, H / 2U) == equations[index].expected);
+        assert(pixel(W / 2U - 6U, H / 2U + 6U) == equations[index].expected);
+        assert(pixel(1U, 1U) == 0x20406080U);
     }
+
+    /* Solid spans: the scissor clips the row, the alpha test decides for the
+     * whole triangle, and a partial colour mask keeps the masked bytes. */
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    s.enabled_flags = ZZ9K_MGL_STATE_SCISSOR_TEST;
+    s.scissor_x = 0; s.scissor_y = 0; s.scissor_w = W / 2U; s.scissor_h = H;
+    minigl_raster_set_state(&s);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U - 4U, H / 2U) == 0x90501040U);
+    assert(pixel(W / 2U - 1U, H / 2U) == 0x90501040U);
+    assert(pixel(W / 2U, H / 2U) == 0x20406080U);
+    assert(pixel(W / 2U + 4U, H / 2U) == 0x20406080U);
+    s = state();
+    s.enabled_flags = ZZ9K_MGL_STATE_ALPHA_TEST;
+    s.alpha_func = GL_GREATER; s.alpha_ref = 0x80U;
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x20406080U);
+    draw_depth_triangle(0x905010c0U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x905010c0U);
+    /* A covered pixel whose interpolated depth leaves [0, 1] stays empty on
+     * the solid span too.  This sliver near the far plane covers pixel
+     * (0, 20) only after the vertices snap to 1/256 pixel; its weights,
+     * from the unsnapped vertices with the negative one clamped to zero,
+     * sum to about 1.006, so its depth comes to about 1.004. */
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    vertex(0U, -1.0f, 1.0f - 20.5019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    vertex(1U, 1.0f, 1.0f - 20.5019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    vertex(2U, -1.0f, 1.0f - 20.8019f / 24.0f, 0.996f, 0x90501040U, 0.0f, 0.0f);
+    minigl_raster_draw_arrays(GL_TRIANGLES, 0U, VSTRIDE, 0U, 3U, 0U);
+    assert(pixel(0U, 20U) == 0x20406080U);
+
+    s = state();
+    minigl_raster_set_state(&s);
+    minigl_raster_clear(0x4000U, 0x20406080U, 0x00ffffffU);
+    s.color_mask = 0xdU; /* green off */
+    minigl_raster_set_state(&s);
+    draw_depth_triangle(0x90501040U, 0.5f);
+    assert(pixel(W / 2U, H / 2U) == 0x90401040U);
 
     s = state(); s.enabled_flags = ZZ9K_MGL_STATE_BLEND;
     s.blend_src = GL_SRC_ALPHA; s.blend_dst = GL_ONE_MINUS_SRC_ALPHA;
@@ -976,7 +1117,7 @@ static void assert_rix_ownership_transitions(void)
          * the next back buffer, bind one before using the raster again. */
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
     }
@@ -1094,6 +1235,27 @@ static void assert_rix_fog_w_stays_on_cpu(void)
             assert(minigl_raster_finish());
         }
     }
+    /* An orthographic projection (here the identity): a triangle at one eye z
+     * draws on RasterIX.  One whose eye z is 0.5 at a vertex and -0.5 at the
+     * others is at one distance everywhere but stays on the CPU, which
+     * interpolates the signed coordinate through 0. */
+    memset(projection, 0, sizeof(projection));
+    projection[0] = projection[5] = projection[10] = projection[15] = 1.0f;
+    minigl_raster_load_matrix(1U, projection);
+    for (pass = 0U; pass < 2U; ++pass) {
+        for (v = 0U; v < 3U; ++v) {
+            vertex(v, xy[v][0], xy[v][1], pass && v == 0U ? 0.5f : -0.5f, 0xff0000ffU, 0.0f,
+                   0.0f);
+            putfloat(vertices + v * VSTRIDE + 44U, 1.0f);
+        }
+        minigl_raster_reset_frame_counters();
+        minigl_raster_draw_arrays(GL_TRIANGLES, 0U, VSTRIDE, 0U, 3U, 0U);
+        assert(minigl_raster_draws_hardware() == (pass ? 0U : 1U));
+        assert(minigl_raster_draws_software() == (pass ? 1U : 0U));
+        if (pass)
+            assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
+        assert(minigl_raster_finish());
+    }
     minigl_raster_set_rix_platform(NULL);
 }
 
@@ -1201,7 +1363,7 @@ static void assert_rix_cpu_depth_not_written_back_over_clear(int expect_replace)
     MiniGLRixPlatform platform;
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
     };
     ZZ9KMiniGLPacketSetState s = state();
     unsigned index;
@@ -1256,7 +1418,7 @@ static void assert_rix_cpu_dirty_lifetime(void)
     MiniGLRixPlatform platform;
     MiniGLRasterBuffers full = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+        staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
     };
     MiniGLRasterBuffers half = full;
     ZZ9KMiniGLPacketSetState s = state();
@@ -1319,7 +1481,7 @@ static void assert_rix_cpu_dirty_overflow_is_safe(void)
         MiniGLRasterBuffers buffers = {
             extra_color[index], sizeof(extra_color[index]), extra_depth[index],
             sizeof(extra_depth[index]), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
         minigl_raster_init();
@@ -1342,7 +1504,7 @@ int main(void)
     {
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
     }
@@ -1437,6 +1599,13 @@ int main(void)
     vertex(0, -0.8f, -0.8f, 0, 0xff000080U, 0, 0); vertex(1, 0.8f, -0.8f, 0, 0xff000080U, 0, 0); vertex(2, 0, 0.8f, 0, 0xff000080U, 0, 0);
     minigl_raster_draw_arrays(GL_TRIANGLES, 0, VSTRIDE, 0, 3, 0);
     assert((pixel(W / 2U, H / 2U) & 0xff00ff00U) != 0U);
+
+    /* Each source-over product rounds independently. For green, rounding
+     * only after the sum would give 1 instead of round(128/255) + round(254/255). */
+    minigl_raster_clear(0x4000U, 0xff028001U, 0U);
+    vertex(0U, 0, 0, 0, 0xff017f80U, 0, 0);
+    minigl_raster_draw_arrays(GL_POINTS, 0U, VSTRIDE, 0U, 1U, 0U);
+    assert(pixel(31U, 23U) == 0xff028040U);
 
     /* A depth-only draw still honors alpha rejection when every color channel is masked. */
     for (x = 0; x < 2U; ++x) {
@@ -1720,6 +1889,9 @@ int main(void)
     assert_large_lowered_outline();
     assert_fragment_extensions();
     assert_mipmaps();
+    assert_dual_texture_alpha();
+    assert_luminance_alpha_mips();
+    assert_repeat_seam();
     assert_quake_charset_incomplete_mipmaps();
     assert_default_texture();
     assert_sampler_defaults();
@@ -1739,7 +1911,7 @@ int main(void)
     {
         MiniGLRasterBuffers buffers = {
             color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
-            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, NULL
+            staging, sizeof(staging), textures, sizeof(textures), W, H, 0U, 0U, 0U, 0U, NULL, 0U, NULL
         };
         assert(minigl_raster_configure_buffers(&buffers));
         minigl_raster_init();

@@ -49,6 +49,19 @@ struct ehci_ctrl;
 #define ZZUSB_CMD_ISO_QUEUE       0x14
 #define ZZUSB_CMD_ISO_REAP        0x15
 #define ZZUSB_CMD_ISO_STOP        0x16
+#define ZZUSB_CMD_PERIODIC_READY  0x17
+
+/*
+ * PERIODIC_READY reply: a u16 count and a reserved u16, then one entry per
+ * queued periodic completion, oldest first: u8 device address, u8 endpoint
+ * address (number, 0x80 for IN), u16 device generation. Big-endian.
+ */
+#define ZZUSB_READY_HEADER_SIZE  4
+#define ZZUSB_READY_ENTRY_SIZE   4
+#define ZZUSB_READY_MAX_ENTRIES  16
+#define ZZUSB_READY_SIZE         (ZZUSB_READY_HEADER_SIZE + \
+                                  ZZUSB_READY_MAX_ENTRIES * \
+                                  ZZUSB_READY_ENTRY_SIZE)
 
 #define ZZUSB_STATUS_OK         0x00
 #define ZZUSB_STATUS_PENDING    0x01
@@ -79,6 +92,9 @@ struct ehci_ctrl;
 #define ZZUSB_FLAG_BULK_IN_POLL 0x0008
 #define ZZUSB_FLAG_TT_THINK_SHIFT 4
 #define ZZUSB_FLAG_TT_THINK_MASK  0x0030
+/* v2 only: raise AMIGA_INTERRUPT_USB_DONE when this primary request
+ * completes. Firmware without ZZUSB_CAP_DONE_IRQ ignores the bit. */
+#define ZZUSB_FLAG_DONE_IRQ       0x0040
 
 #define ZZUSB_XFER_CONTROL      0
 #define ZZUSB_XFER_BULK         1
@@ -112,12 +128,15 @@ struct ehci_ctrl;
 #define ZZUSB_CAP_EVENT_IRQ        (1U << 8)
 #define ZZUSB_CAP_PRECISE_ERRORS   (1U << 9)
 #define ZZUSB_CAP_MAINTENANCE      (1U << 10)
+#define ZZUSB_CAP_DONE_IRQ         (1U << 11)
+#define ZZUSB_CAP_PERIODIC_READY   (1U << 12)
 #define ZZUSB_CAP_BASE (ZZUSB_CAP_PROTOCOL_V2 | ZZUSB_CAP_REQUEST_ID | \
                         ZZUSB_CAP_CONTROLLER_EPOCH | ZZUSB_CAP_VALIDATION | \
                         ZZUSB_CAP_DIAGNOSTICS | ZZUSB_CAP_PERIODIC | \
                         ZZUSB_CAP_ISO_SIMPLE | ZZUSB_CAP_ISO_REALTIME | \
                         ZZUSB_CAP_EVENT_IRQ | ZZUSB_CAP_PRECISE_ERRORS | \
-                        ZZUSB_CAP_MAINTENANCE)
+                        ZZUSB_CAP_MAINTENANCE | ZZUSB_CAP_DONE_IRQ | \
+                        ZZUSB_CAP_PERIODIC_READY)
 
 struct ZZUSBCommand {
     uint16_t cmd;
@@ -190,6 +209,44 @@ static inline void put_be32(volatile void *p, uint32_t v) {
     b[1] = (v >> 16) & 0xff;
     b[2] = (v >> 8) & 0xff;
     b[3] = v & 0xff;
+}
+
+/* Whether the completion of this primary request raises
+ * AMIGA_INTERRUPT_USB_DONE: a v2 request that set ZZUSB_FLAG_DONE_IRQ. A
+ * legacy peer never asked for it and might not acknowledge it. */
+static inline int zzusb_wants_done_irq(const volatile struct ZZUSBCommand *cmd,
+                                       int is_v2) {
+    return is_v2 && (be16(&cmd->flags) & ZZUSB_FLAG_DONE_IRQ) != 0;
+}
+
+/* One PERIODIC_READY entry. */
+static inline void zzusb_ready_put_entry(uint8_t *entry, uint16_t address,
+                                         uint16_t endpoint,
+                                         uint16_t direction,
+                                         uint16_t generation) {
+    entry[0] = (uint8_t)address;
+    entry[1] = (uint8_t)((endpoint & 0x0f) | (direction & 0x80));
+    put_be16(&entry[2], generation);
+}
+
+/*
+ * The endpoints whose data toggle a successful standard control request
+ * returns to DATA0 on the device, one bit per endpoint number, for OUT
+ * (reset[0]) and IN (reset[1]). CLEAR_FEATURE(ENDPOINT_HALT) resets the
+ * endpoint it names (USB 2.0 9.4.5); SET_CONFIGURATION resets every endpoint
+ * of the device (9.4.7). SET_INTERFACE resets only the endpoints of that
+ * interface, which firmware cannot tell from the request, so it resets
+ * nothing here. SET_ADDRESS moves the device and is handled on its own.
+ */
+static inline void zzusb_toggles_reset_by(uint8_t requesttype,
+                                          uint8_t request, uint16_t value,
+                                          uint16_t index, uint32_t reset[2]) {
+    reset[0] = 0;
+    reset[1] = 0;
+    if (requesttype == 0x02 && request == 0x01 && value == 0x0000)
+        reset[(index & 0x80) ? 1 : 0] = 1U << (index & 0x0f);
+    else if (requesttype == 0x00 && request == 0x09)
+        reset[0] = reset[1] = 0xffffU;
 }
 
 static inline int zzusb_command_is_transfer(uint16_t command) {
@@ -328,6 +385,12 @@ static inline uint16_t zzusb_validate_command(
         if (xfer_type != ZZUSB_XFER_INTERRUPT || endpoint == 0)
             return ZZUSB_STATUS_BADPARAM;
         break;
+    case ZZUSB_CMD_PERIODIC_READY:
+        if (!is_v2 || xfer_type != ZZUSB_XFER_INTERRUPT ||
+            direction != 0x80 || be32(&cmd->dev_addr) != 0 ||
+            endpoint != 0 || data_length < ZZUSB_READY_SIZE)
+            return ZZUSB_STATUS_BADPARAM;
+        break;
     case ZZUSB_CMD_ISO_QUEUE:
     case ZZUSB_CMD_ISO_REAP:
         if (!is_v2 || xfer_type != ZZUSB_XFER_ISO ||
@@ -360,6 +423,9 @@ static inline uint16_t zzusb_validate_command(
 uint32_t usb_proxy_get_controller_epoch(void);
 struct ehci_ctrl *usb_proxy_get_ehci_controller(void);
 int usb_proxy_can_stage_payload(void);
+/* Something wrote this many bytes from the start of the aperture; the next
+ * diagnostic publication rewrites the page if they reached it. */
+void usb_proxy_aperture_written(uint32_t length);
 void usb_proxy_advance_controller_epoch(void);
 void usb_proxy_periodic_pump(void);
 uint32_t usb_proxy_periodic_queue_state(void);

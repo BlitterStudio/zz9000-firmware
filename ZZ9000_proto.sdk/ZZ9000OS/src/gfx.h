@@ -67,6 +67,11 @@ void fill_rect_solid(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 void copy_rect(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t mask);
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode);
 
+/* Value of ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE: how copy_rect_nomask moves
+ * overlapping MINTERM_SRC copies. Change it when the speed of that path
+ * changes enough for an RTG driver to choose differently. */
+#define ZZ_SCROLL_COPY_PROFILE 1U
+
 void template_fill_rect(uint32_t color_format, uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 	uint8_t draw_mode, uint8_t mask, uint32_t fg_color, uint32_t bg_color,
 	uint16_t x_offset, uint16_t y_offset,
@@ -167,10 +172,6 @@ enum gfx_minterm_modes {
 	((uint16_t *)dp)[x + a] = (((uint16_t *)dp)[x + a] & (uint16_t)~color_mask) | (fg_color & color_mask);
 #define SET_FG_PIXEL32_MASK(a) \
 	dp[x + a] = (dp[x + a] & ~color_mask) | (fg_color & color_mask);
-#define SET_PIXEL16_MASKED(d, v) \
-	((uint16_t *)(d))[x] = (((uint16_t *)(d))[x] & (uint16_t)~color_mask) | ((uint16_t)(v) & (uint16_t)color_mask);
-#define SET_PIXEL32_MASKED(d, v) \
-	((uint32_t *)(d))[x] = (((uint32_t *)(d))[x] & ~color_mask) | ((uint32_t)(v) & color_mask);
 
 #define SET_FG_PIXEL \
 	switch (color_format) { \
@@ -492,119 +493,6 @@ enum gfx_minterm_modes {
 			SET_FG_PIXEL8_MASK(0); break; \
 		case MINTERM_OR: \
 			d |= (s & mask); break; \
-	}
-
-#define HANDLE_MINTERM_PIXEL_16_32(s, d) \
-	switch (draw_mode) { \
-		case MINTERM_NOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= ~(((uint16_t *)d)[x]); \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= ~(((uint32_t *)d)[x]); \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_ONLYDST: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] = ((uint16_t *)d)[x] & ~(s); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] = ((uint32_t *)d)[x] & ~(s); break; \
-			} break; \
-		case MINTERM_ONLYSRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= (((uint16_t *)d)[x] ^ 0xFFFF); \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= (((uint32_t *)d)[x] ^ 0x00FFFFFF); \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_INVERT: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= 0xFFFF; break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= 0x00FFFFFF; break; \
-			} break; \
-		case MINTERM_EOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= s; break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= s; break; \
-			} break; \
-		case MINTERM_NAND: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s = ~(((uint16_t *)d)[x] | ~(s)) & color_mask; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s = ~(((uint32_t *)d)[x] | ~(s)) & color_mask; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_AND: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= ((uint16_t *)d)[x]; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= ((uint32_t *)d)[x]; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_NEOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= (~s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= (~s & color_mask); break; \
-			} break; \
-		case MINTERM_DST: /* This one does nothing. */ \
-			return; break; \
-		case MINTERM_NOTONLYSRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] |= (s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] |= (s & color_mask); break; \
-			} break; \
-		case MINTERM_NOTSRC: \
-		case MINTERM_SRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_NOTONLYDST: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s = ~(((uint16_t *)d)[x] & s) & color_mask; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s = ~(((uint32_t *)d)[x] & s) & color_mask; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_OR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] |= (s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] |= (s & color_mask); break; \
-			} break; \
 	}
 
 /* pack scoped to this struct only: the old bare #pragma pack(4) leaked

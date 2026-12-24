@@ -320,6 +320,7 @@ static struct {
     int bad_cb_token;               /* CLAIM names memory the board lacks */
     uint32_t abi_major;             /* what QUERY reports */
     uint32_t abi_minor;
+    uint32_t query_minor;           /* the minor the last QUERY named */
     uint32_t caps;                  /* what QUERY reports */
     int no_mmu;                     /* the board cannot map (mmu.library missing) */
     int events;                     /* QUERY names the firmware's event block */
@@ -403,6 +404,8 @@ static int fb_call(void *user, uint16_t op, const uint8_t *payload,
     }
     switch (op) {
     case ZZAPP_OP_QUERY:
+        card.query_minor = len >= ZZAPP_QUERY_REQ_BYTES ?
+            zzapp_get_be32(payload + ZZAPP_QUERY_REQ_MINOR) : 0U;
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_ABI_MAJOR, card.abi_major);
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_ABI_MINOR, card.abi_minor);
         zzapp_put_be32(reply->payload + ZZAPP_QUERY_CAPS, card.caps);
@@ -475,10 +478,11 @@ static int fb_call(void *user, uint16_t op, const uint8_t *payload,
         uint32_t off = zzapp_get_be32(payload + ZZAPP_CHUNK_FILE_OFF);
         uint32_t n = zzapp_get_be32(payload + ZZAPP_CHUNK_LENGTH);
 
-        if (!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load) ||
-            off + n > sizeof(card.image))
+        if (!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, &load))
             return ZZ9K_STATUS_BAD_REQUEST;
-        memcpy(card.image + off, load.ptr, n);
+        /* Bytes past the buffer are counted, not kept. */
+        if (off + n <= sizeof(card.image))
+            memcpy(card.image + off, load.ptr, n);
         if (off + n > card.image_len)
             card.image_len = off + n;
         card.chunks++;
@@ -935,10 +939,14 @@ static void test_abi_and_capability_checks(void)
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
     card.abi_major = ZZAPP_ABI_MAJOR;
-    card.abi_minor = ZZAPP_ABI_MINOR - 1U;
+    /* A minor before the oldest table layout, or after this library's. */
+    card.abi_minor = AAR_API_MINOR_OLDEST - 1U;
     CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
     CHECK(card.claims == 0U && h == NULL);
+    card.abi_minor = ZZAPP_ABI_MINOR + 1U;
+    CHECK(aar_core_query(&core, &info) == AAR_E_NOSYS);
+    CHECK(card.claims == 0U);
     card.abi_minor = ZZAPP_ABI_MINOR;
     card.caps = ZZAPP_CAP_DISPLAY;                 /* no Z3 */
     CHECK(aar_core_open(&core, 0U, NULL, NULL, &h, &reason) == AAR_E_NOSYS);
@@ -947,6 +955,11 @@ static void test_abi_and_capability_checks(void)
     card.caps = ZZAPP_CAP_Z3;
     h = claim();
     CHECK(CLOSE(h) == AAR_OK);
+    /* A 0.6 card serves this library: minor 7 only appended. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    h = claim();
+    CHECK(CLOSE(h) == AAR_OK);
+    card.abi_minor = ZZAPP_ABI_MINOR;
 
     /* mmu.library missing: the query works, the claim is refused before it
      * reaches the card. */
@@ -1056,6 +1069,24 @@ static void test_query_and_extension(void)
     CHECK(card.calls == 1U && card.claims == 0U);
     card.caps |= ZZAPP_CAP_NET;
     CHECK(aar_core_query(&core, &info) == AAR_OK && (info.groups & AAR_GROUP_NET) != 0U);
+    /* The runtime-only groups of minor 7 come from the caps too, so the
+     * library's groups equal what aar_get_info reports on the card. */
+    CHECK((info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == 0U);
+    CHECK(info.api_minor == ZZAPP_ABI_MINOR);
+    /* The library names its minor, so a later card reports this one. */
+    CHECK(card.query_minor == ZZAPP_ABI_MINOR);
+    card.caps |= ZZAPP_CAP_CODEGEN;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) == AAR_GROUP_CODEGEN);
+    card.caps |= ZZAPP_CAP_BLOCK;
+    CHECK(aar_core_query(&core, &info) == AAR_OK &&
+          (info.groups & (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK)) ==
+              (AAR_GROUP_CODEGEN | AAR_GROUP_BLOCK));
+    /* A minor-6 card: the library reports the card's minor, not its own. */
+    card.abi_minor = AAR_API_MINOR_OLDEST;
+    CHECK(aar_core_query(&core, &info) == AAR_OK && info.api_minor == 6U);
+    card.abi_minor = ZZAPP_ABI_MINOR;
+    card.caps &= ~(ZZAPP_CAP_CODEGEN | ZZAPP_CAP_BLOCK);
 
     ext = aar_core_ext(&core, AAR_PLATFORM_ZZ9000, AAR_EXT_ZZ9000_CLIENT);
     CHECK(ext != NULL && AAR_CLIENT_EXT_ZZ9000_COVERS(ext, surface_free));
@@ -2513,6 +2544,61 @@ static void test_load_refused_and_unknown_caps(void)
     CHECK(CLOSE(h) == AAR_OK);
 }
 
+/* AARInfo reports the streaming file limit. A card without
+ * ZZAPP_CAP_STREAM_LOAD stages the file and takes 16 MiB, so the library
+ * refuses a chunk beyond that itself; a card with the bit gets chunks up to
+ * the full limit. The bit is read from the last QUERY. */
+static void test_stream_load_limit(void)
+{
+    const uint32_t staged = ZZAPP_IMAGE_MAX_STAGED_BYTES;
+    volatile uint8_t *staging;
+    uint32_t chunk_max;
+    struct aar_plat_load_opts opts;
+    uint32_t reason = 0U;
+    unsigned chunks;
+    AARHandle *h;
+    AARInfo info;
+
+    reset_all();
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    CHECK(aar_core_query(&core, &info) == AAR_OK);
+    CHECK(info.max_image_bytes == 0x40000000U);
+    memset(&opts, 0, sizeof(opts));
+
+    /* Older firmware: the chunk that ends at 16 MiB reaches the card, the
+     * next one does not. */
+    h = claim();
+    CHECK(ops()->load_begin(aar_plat_get(), &h->claim, &opts, &staging,
+                            &chunk_max, &reason) == AAR_OK);
+    chunks = card.chunks;
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged - 16U, 16U) ==
+          AAR_OK);
+    CHECK(card.chunks == chunks + 1U);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged, 16U) ==
+          AAR_E_INVAL);
+    CHECK(card.chunks == chunks + 1U);
+    CHECK(CLOSE(h) == AAR_OK);
+
+    /* A card that streams: a query reads the bit, and the next load may go
+     * past 16 MiB, up to the file limit. */
+    card.caps |= ZZAPP_CAP_STREAM_LOAD;
+    info.size = sizeof(info);
+    CHECK(aar_core_query(&core, &info) == AAR_OK);
+    h = claim();
+    CHECK(ops()->load_begin(aar_plat_get(), &h->claim, &opts, &staging,
+                            &chunk_max, &reason) == AAR_OK);
+    chunks = card.chunks;
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, staged, 16U) == AAR_OK);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim,
+                            ZZAPP_IMAGE_MAX_BYTES - 16U, 16U) == AAR_OK);
+    CHECK(card.chunks == chunks + 2U);
+    CHECK(ops()->load_chunk(aar_plat_get(), &h->claim, ZZAPP_IMAGE_MAX_BYTES,
+                            16U) == AAR_E_INVAL);
+    CHECK(card.chunks == chunks + 2U);
+    CHECK(CLOSE(h) == AAR_OK);
+}
+
 /* The lease belongs to the vertical-blank interrupt: one store per claim about
  * every five ticks, only while the dispatcher is alive. */
 static void test_lease(void)
@@ -3545,6 +3631,7 @@ int main(void)
     test_load_refusal_codes();
     test_tags_reach_the_card();
     test_load_refused_and_unknown_caps();
+    test_stream_load_limit();
     test_lease();
     test_staleness_after_release();
     test_ownership();

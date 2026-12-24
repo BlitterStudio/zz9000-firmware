@@ -483,7 +483,8 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
         16, 16, 0, 16, 16, 20, 20, 0, /* key 38 and key 43 retired */
         1, 26, 6, 18, 3, 1, 5,
         17, 2, 17, 41, 1, 5, /* keys 51..56 */
-        6, 1, 3, 3, 1, 1, 2, 33, 4, 1 /* keys 57..66 */
+        6, 1, 3, 3, 1, 1, 2, 33, 4, 1, /* keys 57..66 */
+        2, 17, 17 /* keys 67..69 */
     };
     uint32_t key, n;
     const uint8_t *v;
@@ -628,6 +629,12 @@ static int mw_valid_state(const uint8_t *p, size_t bytes)
                mw_be32(v + 4) <= MW_GL_LOGIC_SET;
     case MW_ACCUM_CLEAR:
         return mw_finite(v, 4);
+    case MW_VERTEX_BLEND:
+        return mw_be32(v) >= 1U && mw_be32(v) <= MW_VERTEX_UNITS && mw_be32(v + 4) <= 1U;
+    case MW_BLEND_MODELVIEW:
+        return mw_be32(v) >= 1U && mw_be32(v) < MW_VERTEX_UNITS && mw_finite(v + 4, 16);
+    case MW_PALETTE_MATRIX:
+        return mw_be32(v) < MW_PALETTE_MATRICES && mw_finite(v + 4, 16);
     default:
         return 0;
     }
@@ -721,6 +728,40 @@ static int mw_valid_resident_indexed(const uint8_t *p, size_t bytes, int both)
     return !(count & 1U) || !mw_be16(p + count * 2U);
 }
 
+static int mw_framebuffer_size(const uint8_t *p)
+{
+    uint32_t w = mw_be32(p), h = mw_be32(p + 4);
+    return w > 0U && h > 0U && w <= MW_MAX_DIMENSION && h <= MW_MAX_DIMENSION;
+}
+
+static int mw_valid_draw_blended(const uint8_t *p, size_t bytes)
+{
+    uint32_t count, flags, words, i, u;
+
+    if (bytes < 12U)
+        return 0;
+    count = mw_be32(p + 4);
+    flags = mw_be32(p + 8);
+    words = MW_OBJECT_WORDS + ((flags & MW_LOWERED_UNITS) ? MW_OBJECT_VERTEX_UNITS_WORDS : 0U);
+    if (mw_be32(p) > 9U || !count || count > MW_MAX_VERTICES ||
+        (flags & ~0xfdU) ||
+        ((flags >> MW_LOWERED_FRONT_SHIFT) & 3U) > 2U ||
+        ((flags >> MW_LOWERED_BACK_SHIFT) & 3U) > 2U ||
+        bytes != 12U + 4U * count * (words + MW_VERTEX_UNITS + 1U) +
+                 ((flags & MW_LOWERED_EDGE_MASK) ? 4U * ((count + 31U) / 32U) : 0U))
+        return 0;
+    p += 12U;
+    for (i = 0U; i < count; ++i, p += 4U * (words + MW_VERTEX_UNITS + 1U)) {
+        const uint8_t *indices = p + 4U * (words + MW_VERTEX_UNITS);
+        if (!mw_finite(p, words + MW_VERTEX_UNITS))
+            return 0;
+        for (u = 0U; u < MW_VERTEX_UNITS; ++u)
+            if (indices[u] >= MW_PALETTE_MATRICES)
+                return 0;
+    }
+    return 1;
+}
+
 static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
 {
     switch (opcode) {
@@ -737,6 +778,37 @@ static int mw_valid_command(uint32_t opcode, const uint8_t *p, size_t bytes)
 
     case MW_DRAW_IMAGE:
         return mw_draw_image(p, bytes);
+
+    case MW_TEXTURE_BORDER_COLOR:
+        return bytes == 20U && mw_float_bits(p + 4, 0.0f, 1.0f) &&
+               mw_float_bits(p + 8, 0.0f, 1.0f) &&
+               mw_float_bits(p + 12, 0.0f, 1.0f) &&
+               mw_float_bits(p + 16, 0.0f, 1.0f);
+
+    case MW_RENDERBUFFER: {
+        uint32_t internal;
+        if (bytes != 16U || !mw_be32(p))
+            return 0;
+        internal = mw_be32(p + 4);
+        return internal == 0U ||
+               ((internal == 0x81a5U || internal == 0x81a6U ||
+                 internal == 0x8058U || internal == 0x8051U) &&
+                mw_framebuffer_size(p + 8));
+    }
+
+    case MW_FRAMEBUFFER:
+        if (bytes != 28U || mw_be32(p + 8) || mw_be32(p + 12))
+            return 0;
+        if (mw_be32(p) == 0U)
+            return !mw_be32(p + 4) && !mw_be32(p + 16) && !mw_be32(p + 20) && !mw_be32(p + 24);
+        return mw_be32(p) <= 2U && mw_be32(p + 4) && mw_framebuffer_size(p + 20);
+
+    case MW_GENERATE_MIPMAP:
+        return bytes == 8U &&
+               (mw_be32(p + 4) == MW_GL_TEXTURE_2D || mw_be32(p + 4) == MW_GL_TEXTURE_CUBE_MAP);
+
+    case MW_DRAW_BLENDED:
+        return mw_valid_draw_blended(p, bytes);
 
     case MW_DRAW_CACHE_INDEXED:
     case MW_DRAW_PACKED_INDEXED:

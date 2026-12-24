@@ -233,11 +233,38 @@ enum zz_reg_offsets {
   REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES = 0x128,
   REG_ZZ_AAR_WINDOW_COPY_ROWS      = 0x12A, /* commit */
   REG_ZZ_AAR_WINDOW_COPY_STATUS    = 0x12C, /* 32-bit read */
+  /* Private AAR window display pacing: 32-bit read, Z3 only. */
+  REG_ZZ_AAR_SCANOUT_BLANK         = 0x130,
+  /* Private AAR scaled display: write 16-bit (the rectangle's rows; takes
+   * the other fields from the window copy registers), read 32-bit status.
+   * Z3 only. */
+  REG_ZZ_AAR_SCALE_TARGET          = 0x134,
+  /* RasterIX clock policy, write 16-bit: 0 = auto (the renderer clock stops
+   * while idle), 1 = always on; other values are ignored. Z3 only. Check
+   * ZZ_CONFIG_KEY_RASTERIX_CLOCK first; it also reads the state back. */
+  REG_ZZ_RASTERIX_CLOCK            = 0x138,
+  /* ARM CPU clock policy, write 16-bit: an enum cpu_clock_policy value
+   * (0 = auto, 1 = performance, 2 = power saving); other values are
+   * ignored. Check ZZ_CONFIG_KEY_CPU_CLOCK first; it also reads the state
+   * back. */
+  REG_ZZ_CPU_CLOCK                 = 0x13C,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
 #define ZZ_AAR_WINDOW_COPY_OK      0U
 #define ZZ_AAR_WINDOW_COPY_INVALID 1U
+
+/* REG_ZZ_AAR_SCALE_TARGET read: the magic in the upper word, the result of
+ * the last scale target command in the lower word. */
+#define ZZ_AAR_SCALE_TARGET_MAGIC   0x53540000U
+#define ZZ_AAR_SCALE_TARGET_OK      0U
+#define ZZ_AAR_SCALE_TARGET_INVALID 1U
+
+/* REG_ZZ_AAR_SCANOUT_BLANK: the magic in the upper word; in the lower word
+ * 0 while the RTG output is in its vertical blank, else the microseconds
+ * until the next blank starts, or ZZ_AAR_SCANOUT_BLANK_UNKNOWN. */
+#define ZZ_AAR_SCANOUT_BLANK_MAGIC   0x56420000U
+#define ZZ_AAR_SCANOUT_BLANK_UNKNOWN 0xFFFFU
 
 /* Token written by the RTG driver to REG_ZZ_ALLOC_CLEAR_PROTOCOL at
  * init to activate the conditional ACC surface clear. */

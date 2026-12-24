@@ -104,13 +104,13 @@ static uint32_t s_ext_words[8];
 static unsigned s_descriptor_count;
 /* The largest plane magnitude and coordinate in repeats of each descriptor,
  * see mock_texture_plane_extents, and its Q. */
-static float s_descriptor_plane_extent[8];
-static float s_descriptor_repeat_extent[8];
-static float s_descriptor_plane_q[8];
-static float s_descriptor_step_s[8];
-static float s_descriptor_red[8];
-static uint32_t s_descriptor_color_gradient[8];
-static float s_descriptor_ratio[8][2];
+static float s_descriptor_plane_extent[256];
+static float s_descriptor_repeat_extent[256];
+static float s_descriptor_plane_q[256];
+static float s_descriptor_step_s[256];
+static float s_descriptor_red[256];
+static uint32_t s_descriptor_color_gradient[256];
+static float s_descriptor_ratio[256][2];
 static uint8_t s_coverage[HEIGHT][WIDTH];
 
 static void mock_cover_triangle(const uint32_t *words)
@@ -510,6 +510,7 @@ static void test_state_mapper_fallback_rules(void)
     MiniGLRixBackend backend;
     MiniGLRixPlatform platform;
     ZZ9KMiniGLPacketSetState state;
+    uint32_t unit0_reason;
 
     setup_mock_platform(&s_mock, &platform);
     minigl_rix_backend_init(&backend, &platform);
@@ -544,9 +545,9 @@ static void test_state_mapper_fallback_rules(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
-    /* 1c. Fog: RasterIX fogs a perspective projection with a mode GL has, and
-     * only that.  Without a projection the backend knows of (as after a
-     * reset), or with an orthographic one, the CPU keeps the draw. */
+    /* 1c. Fog: RasterIX fogs a perspective or orthographic projection with a
+     * mode GL has.  Without a projection the backend knows of (as after a
+     * reset) the CPU keeps the draw. */
     {
         float modelview[16] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
                                 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f };
@@ -563,7 +564,7 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
         minigl_rix_backend_set_projection(&backend, modelview, ortho);
-        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
         minigl_rix_backend_set_projection(&backend, modelview, perspective);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
         state.fog_mode = 0x2601U; /* GL_LINEAR */
@@ -575,10 +576,18 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
         state.fog_mode = 0x0800U;
-        /* Fog with a second texture unit is two passes: the CPU. */
-        state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        /* Fog on the lightmap path is two passes: the CPU.  Unit 1 alone is
+         * one pass on TMU0, judged as unit 0 alone. */
+        state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
         minigl_rix_backend_set_state(&backend, &state);
         assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+        state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        minigl_rix_backend_set_state(&backend, &state);
+        unit0_reason = minigl_rix_backend_eval_fallback(&backend);
+        assert(unit0_reason != ZZ9K_MGL_FALLBACK_FOG);
+        state.enabled_flags ^= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+        minigl_rix_backend_set_state(&backend, &state);
+        assert(minigl_rix_backend_eval_fallback(&backend) == unit0_reason);
         state.enabled_flags &= ~(ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_TEXTURE_2D_1);
         minigl_rix_backend_set_projection(&backend, modelview, ortho);
         minigl_rix_backend_set_state(&backend, &state);
@@ -586,10 +595,18 @@ static void test_state_mapper_fallback_rules(void)
         minigl_rix_backend_set_projection(&backend, NULL, NULL);
     }
 
-    /* 1d. Multitexture */
-    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    /* 1d. Multitexture: both units need the lightmap path's depth test;
+     * unit 1 alone draws on TMU0. */
+    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    minigl_rix_backend_set_state(&backend, &state);
+    unit0_reason = minigl_rix_backend_eval_fallback(&backend);
+    assert(unit0_reason != ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    state.enabled_flags ^= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == unit0_reason);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_TEXTURE_2D_1;
 
     /* 1e. Polygon offset: filled triangles take the bias on RasterIX, and
@@ -611,10 +628,15 @@ static void test_state_mapper_fallback_rules(void)
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_POLYGON_MODE);
     state.polygon_mode = 0U;
 
-    /* 1g. Blend equation */
-    state.blend_equation = 0x8007U; /* GL_FUNC_SUBTRACT */
+    /* 1g. Blend equation: GL_MIN while blending, on an image without the
+     * BLEND_EQUATION capability; without blending it does not apply. */
+    state.blend_equation = 0x8007U; /* GL_MIN */
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags |= ZZ9K_MGL_STATE_BLEND;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_BLEND_EQUATION);
+    state.enabled_flags &= ~ZZ9K_MGL_STATE_BLEND;
     state.blend_equation = 0x8006U; /* GL_FUNC_ADD */
 
     /* 1h. Verify all fallback strings */
@@ -662,7 +684,8 @@ static void test_state_mapper_fallback_rules(void)
             uint32_t reason;
         } cases[] = {
             { ZZ9K_MGL_GL13_SECONDARY, 0U, 0U, ZZ9K_MGL_FALLBACK_NONE },
-            /* Writes on: EQUAL covers pass A only for these four. */
+            /* Every depth function, with writes on or off: both passes test
+             * the same stored depth. */
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
               0x0203U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
@@ -672,14 +695,13 @@ static void test_state_mapper_fallback_rules(void)
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
               0x0207U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0201U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0201U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0204U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0204U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0205U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+              0x0205U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE,
-              0x0200U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            /* Writes off: pass B repeats the function, so LESS stays. */
+              0x0200U, ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST, 0x0201U,
               ZZ9K_MGL_FALLBACK_NONE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_CULL_FACE,
@@ -687,7 +709,9 @@ static void test_state_mapper_fallback_rules(void)
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_BLEND, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_ALPHA_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_STENCIL_TEST, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
-            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U, ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
+            /* The lightmap path's second pass; unit 1 alone has none. */
+            { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1, 0U,
+              ZZ9K_MGL_FALLBACK_GL13_TEXTURE },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_FOG, 0U, ZZ9K_MGL_FALLBACK_FOG },
             { ZZ9K_MGL_GL13_SECONDARY, ZZ9K_MGL_STATE_POLYGON_OFFSET_FILL,
               0U, ZZ9K_MGL_FALLBACK_NONE },
@@ -793,6 +817,16 @@ static void test_texture_env_modes(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
     state.enabled_flags &= ~ZZ9K_MGL_STATE_BLEND;
+    /* Green masked: both passes keep it on an image with COLOR_MASK; an
+     * older image masks whole bytes, so the draw stays on the CPU. */
+    state.color_mask = 0xdU;
+    backend.driver.texture_cap &= ~RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
+    backend.driver.texture_cap |= RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.color_mask = 7U;
     state.tex_env_mode[1] = 0x2101U;
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_MULTITEXTURE);
@@ -849,8 +883,10 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     mw_put_be32(packet + 28, 3);  /* count 3 */
 
     uint8_t *q = packet + 32;
-    /* Vert 0: (0, 0.8, 0, 1), white */
-    mw_put_bef(q, 0.0f); mw_put_bef(q + 4, 0.8f); mw_put_bef(q + 8, 0.0f); mw_put_bef(q + 12, 1.0f);
+    /* Vert 0: (0, 0.8, 0.5, 1), white.  Its eye distance differs from the
+     * other two, so under the identity (orthographic) projection a fogged
+     * draw of the triangle stays on the CPU. */
+    mw_put_bef(q, 0.0f); mw_put_bef(q + 4, 0.8f); mw_put_bef(q + 8, 0.5f); mw_put_bef(q + 12, 1.0f);
     mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f); mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
     q += 76;
     /* Vert 1: (-0.8, -0.8, 0, 1), white */
@@ -893,13 +929,42 @@ static void test_wire_v9_draw_routing_and_fallback(void)
     assert(minigl_raster_first_fallback_reason() == ZZ9K_MGL_FALLBACK_FOG);
     minigl_raster_reset_frame_counters();
 
-    /* A CPU fallback holds the hardware path until the actual wire frame
-     * boundary, not merely until the unsupported state is removed. */
-    mw_put_be32(fog_packet + 32, 0);
-    assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
-    sw_before = minigl_raster_draws_software();
-    assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
-    assert(minigl_raster_draws_software() > sw_before);
+    /* After a CPU fallback the next draw RasterIX can take goes back to
+     * RasterIX.  Each fallback from a RasterIX target is a round trip; after
+     * eight in one frame the frame stays on the CPU until the wire frame
+     * boundary, even once the unsupported state is removed. */
+    {
+        uint8_t present_packet[24] = { 0 };
+        unsigned trip;
+        uint32_t hw_before;
+
+        mw_put_be32(present_packet, MW_MAGIC);
+        mw_put_be32(present_packet + 4, MW_VERSION);
+        mw_put_be32(present_packet + 8, sizeof(present_packet));
+        mw_put_be32(present_packet + 12, 1);
+        mw_put_be32(present_packet + 16, MW_PRESENT);
+        assert(mw_host_submit(c, present_packet, sizeof(present_packet)) == MW_STATUS_OK);
+        for (trip = 1U; trip <= 8U; ++trip) {
+            mw_put_be32(fog_packet + 32, 0);
+            assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+            hw_before = minigl_raster_draws_hardware();
+            sw_before = minigl_raster_draws_software();
+            assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+            assert(minigl_raster_draws_hardware() == hw_before + 1U);
+            assert(minigl_raster_draws_software() == sw_before);
+            mw_put_be32(fog_packet + 32, 1);
+            assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+            assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+            assert(minigl_raster_draws_software() == sw_before + 1U);
+        }
+        mw_put_be32(fog_packet + 32, 0);
+        assert(mw_host_submit(c, fog_packet, fog_bytes) == MW_STATUS_OK);
+        hw_before = minigl_raster_draws_hardware();
+        sw_before = minigl_raster_draws_software();
+        assert(mw_host_submit(c, packet, packet_bytes) == MW_STATUS_OK);
+        assert(minigl_raster_draws_software() == sw_before + 1U);
+        assert(minigl_raster_draws_hardware() == hw_before);
+    }
     {
         uint8_t present_packet[24];
         memset(present_packet, 0, sizeof(present_packet));
@@ -975,8 +1040,9 @@ static void fog_wire_state(mw_ctx *c, int ortho)
 static const float s_fog_wire_xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
 
 /* One triangle at eye distance 5 whose vertices are (x, y, -5) scaled by w:
- * the same point as w = 1, with an object w of w. */
-static void fog_wire_object(mw_ctx *c, float w)
+ * the same point as w = 1, with an object w of w.  A tilt moves vertex v to
+ * the distance 5 + v * tilt. */
+static void fog_wire_object(mw_ctx *c, float w, float tilt)
 {
     uint8_t packet[320];
     uint8_t *q = packet + 32;
@@ -992,7 +1058,7 @@ static void fog_wire_object(mw_ctx *c, float w)
     mw_put_be32(packet + 28, 3U);
     for (v = 0U; v < 3U; ++v, q += 76) {
         mw_put_bef(q, s_fog_wire_xy[v][0] * w); mw_put_bef(q + 4, s_fog_wire_xy[v][1] * w);
-        mw_put_bef(q + 8, -5.0f * w); mw_put_bef(q + 12, w);
+        mw_put_bef(q + 8, -(5.0f + (float)v * tilt) * w); mw_put_bef(q + 12, w);
         mw_put_bef(q + 16, 1.0f); mw_put_bef(q + 20, 1.0f);
         mw_put_bef(q + 24, 1.0f); mw_put_bef(q + 28, 1.0f);
     }
@@ -1056,21 +1122,23 @@ static void fog_wire_present(mw_ctx *c)
 
 /* Fog follows the projection through the whole stack: the wire state loads
  * the matrix into the raster, which tells the backend.  A frustum draws the
- * fogged triangle on RasterIX; an orthographic matrix leaves it on the CPU
- * with the fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so
- * a vertex whose w is not 1 keeps the draw on the CPU too, as object
- * vertices and as a packed position with a w; a packed xyz position and an
- * xyzw one with w of 1 draw on RasterIX. */
+ * fogged triangle on RasterIX, and so does an orthographic matrix while the
+ * triangle lies at one eye distance; a tilted one stays on the CPU with the
+ * fog reason.  The CPU fogs |eye z / eye w| and RasterIX |eye z|, so a vertex
+ * whose w is not 1 keeps the draw on the CPU too, as object vertices and as a
+ * packed position with a w; a packed xyz position and an xyzw one with w of
+ * 1 draw on RasterIX. */
 static void test_wire_v9_fog_follows_projection(void)
 {
     static const struct {
         int ortho;
         int packed;      /* 0: object vertices; 3 or 4: packed position size */
-        float w;
+        float w, tilt;
         int hardware;
     } cases[] = {
-        { 0, 0, 1.0f, 1 }, { 0, 0, 2.0f, 0 }, { 0, 3, 1.0f, 1 }, { 0, 4, 1.0f, 1 },
-        { 0, 4, 2.0f, 0 }, { 1, 0, 1.0f, 0 }, { 1, 3, 1.0f, 0 },
+        { 0, 0, 1.0f, 0.0f, 1 }, { 0, 0, 2.0f, 0.0f, 0 }, { 0, 3, 1.0f, 0.0f, 1 },
+        { 0, 4, 1.0f, 0.0f, 1 }, { 0, 4, 2.0f, 0.0f, 0 }, { 1, 0, 1.0f, 0.0f, 1 },
+        { 1, 3, 1.0f, 0.0f, 1 }, { 1, 0, 1.0f, 0.5f, 0 }, { 1, 0, 2.0f, 0.0f, 0 },
     };
     MiniGLRixPlatform platform;
     mw_ctx *c;
@@ -1092,7 +1160,7 @@ static void test_wire_v9_fog_follows_projection(void)
         if (cases[k].packed != 0)
             fog_wire_packed(c, (unsigned)cases[k].packed, cases[k].w);
         else
-            fog_wire_object(c, cases[k].w);
+            fog_wire_object(c, cases[k].w, cases[k].tilt);
         if (cases[k].hardware) {
             assert(minigl_raster_draws_hardware() > hw_before);
             assert(minigl_raster_draws_software() == sw_before);
@@ -1450,9 +1518,11 @@ static void submit_vertices(mw_ctx *c, uint32_t mode, const float (*window)[2],
 }
 
 /* Draws the same vertices on RasterIX (coverage from the descriptors it is
- * sent) and on the CPU rasterizer, and requires the same pixels. */
-static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
-                                        const float (*window)[2], uint32_t count)
+ * sent) and on the CPU rasterizer, and requires the same pixels, each
+ * covered once, or at least once when `overlap` allows primitives of the
+ * draw to share pixels (the joints of a line strip). */
+static void assert_rasterix_covers_cpu(mw_ctx *c, uint32_t mode, const float (*window)[2],
+                                       uint32_t count, int overlap)
 {
     uint32_t hw_before, sw_before;
     const uint32_t *cpu;
@@ -1476,11 +1546,25 @@ static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
     submit_vertices(c, mode, window, count);
     cpu = c->color_buffers[c->state.target.back];
     for (y = 0U; y < HEIGHT; ++y)
-        for (x = 0U; x < WIDTH; ++x)
-            assert(s_coverage[y][x] == (cpu[y * WIDTH + x] != 0U ? 1U : 0U));
+        for (x = 0U; x < WIDTH; ++x) {
+            unsigned covered = overlap && s_coverage[y][x] > 1U ? 1U : s_coverage[y][x];
+
+            if (covered != (cpu[y * WIDTH + x] != 0U ? 1U : 0U)) {
+                fprintf(stderr, "FAIL mode %u: pixel %u,%u covered %u times, CPU %s\n",
+                        (unsigned)mode, x, y, (unsigned)s_coverage[y][x],
+                        cpu[y * WIDTH + x] != 0U ? "drew it" : "did not");
+                assert(0);
+            }
+        }
     /* The forced CPU draw latched this frame to the CPU. */
     minigl_raster_frame_boundary();
     c->state.force_cpu = 0;
+}
+
+static void assert_rasterix_matches_cpu(mw_ctx *c, uint32_t mode,
+                                        const float (*window)[2], uint32_t count)
+{
+    assert_rasterix_covers_cpu(c, mode, window, count, 0);
 }
 
 /* GL_POINTS (particles) stay on RasterIX instead of latching the frame to
@@ -1506,6 +1590,42 @@ static void test_points_render_on_rasterix(void)
     mw_host_destroy(c);
     minigl_raster_set_rix_platform(NULL);
     printf("PASS: test_points_render_on_rasterix\n");
+}
+
+/* Width-1 lines stay on RasterIX and cover the pixels the CPU rasterizer's
+ * line_screen covers: segments through pixel centres and corners (every
+ * fill-rule tie), steep, shallow and diagonal, both directions, as lists,
+ * strips and loops.  The endpoints lie on RasterIX's 1/32-pixel grid; off
+ * it, RasterIX rounds them and a near tie can land on the other pixel. */
+static void test_lines_render_on_rasterix(void)
+{
+    static const float lists[][8][2] = {
+        { { 4.0f, 10.0f }, { 40.0f, 10.0f }, { 4.5f, 20.5f }, { 40.5f, 20.5f },
+          { 10.0f, 4.0f }, { 10.0f, 44.0f }, { 20.5f, 44.5f }, { 20.5f, 4.5f } },
+        { { 5.5f, 5.5f }, { 45.5f, 45.5f }, { 50.0f, 6.0f }, { 10.0f, 46.0f },
+          { 3.25f, 30.75f }, { 60.75f, 33.25f }, { 30.125f, 2.25f }, { 33.75f, 46.875f } }
+    };
+    static const float strip[6][2] = {
+        { 2.5f, 2.5f }, { 61.5f, 7.0f }, { 55.25f, 44.75f }, { 8.0f, 42.5f },
+        { 32.0f, 32.0f }, { 33.0f, 2.0f }
+    };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+    unsigned l, s;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    /* One segment a draw: crossing segments would share pixels. */
+    for (l = 0U; l < sizeof(lists) / sizeof(lists[0]); ++l)
+        for (s = 0U; s < 8U; s += 2U)
+            assert_rasterix_matches_cpu(c, 1U /* GL_LINES */, &lists[l][s], 2U);
+    assert_rasterix_covers_cpu(c, 3U /* GL_LINE_STRIP */, strip, 6U, 1);
+    assert_rasterix_covers_cpu(c, 2U /* GL_LINE_LOOP */, strip, 6U, 1);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_lines_render_on_rasterix\n");
 }
 
 /* RasterIX samples where OpenGL does (pixel centres): triangles whose edges
@@ -1668,6 +1788,21 @@ static void test_second_context_keeps_first_frame(void)
     assert(submit_single_command(second, MW_SYNC, sync_payload, 4U) == MW_STATUS_OK);
     assert(submit_single_command(first, MW_SYNC, sync_payload, 4U) == MW_STATUS_OK);
     assert_blit_pixels(first, expected);
+
+    /* Unlike creation, an ordinary switch leaves the old target in 565.
+     * A sliced read must activate that target before expanding it. */
+    minigl_raster_clear(0x4000U, 0U, 0U);
+    assert(minigl_raster_present_is_rgb565());
+    surface[0] = 0xf800U;
+    surface[1] = 0x07e0U;
+    assert(submit_single_command(second, MW_SYNC, sync_payload, 4U) == MW_STATUS_OK);
+    assert(surface[0] == 0xf800U && surface[1] == 0x07e0U);
+    {
+        uint8_t row[8];
+
+        assert(mw_host_readback_latest_rows(first, row, sizeof(row), 0U, 1U) == MW_STATUS_OK);
+        assert(memcmp(row, expected, sizeof(row)) == 0);
+    }
 
     mw_host_destroy(second);
     mw_host_destroy(first);
@@ -2103,48 +2238,6 @@ static void test_rasterix_z16_depth_readback(void)
 extern int minigl_raster_test_level_size(uint32_t id, uint16_t level,
                                          uint16_t *width, uint16_t *height);
 
-static void test_context_texture_restore(void)
-{
-    MiniGLRixPlatform platform;
-    mw_ctx *first;
-    mw_ctx *second;
-    mw_texture *texture;
-    uint8_t sync[4] = { 0 };
-    uint16_t width;
-    uint16_t height;
-
-    setup_mock_platform(&s_mock, &platform);
-    minigl_raster_set_rix_platform(&platform);
-    first = mw_host_create(2U, 2U);
-    assert(first != NULL);
-    texture = mw_texmgr_get_or_create(&first->texmgr, 7U);
-    assert(texture != NULL);
-    assert(mw_texmgr_allocate_level(&first->texmgr, texture, 0U, 1U, 1U));
-    texture->pixels[0][0] = 0xff0000ffU;
-    assert(submit_single_command(first, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    second = mw_host_create(2U, 2U);
-    assert(second != NULL);
-    texture = mw_texmgr_get_or_create(&second->texmgr, 7U);
-    assert(texture != NULL);
-    assert(mw_texmgr_allocate_level(&second->texmgr, texture, 0U, 1U, 1U));
-    texture->pixels[0][0] = 0x0000ffffU;
-    assert(submit_single_command(second, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    mw_texmgr_delete(&first->texmgr, 7U);
-    assert(submit_single_command(first, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
-    assert(submit_single_command(second, MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
-    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
-
-    mw_host_destroy(second);
-    mw_host_destroy(first);
-    minigl_raster_set_rix_platform(NULL);
-    printf("PASS: test_context_texture_restore\n");
-}
-
 static void test_rasterix_large_texture_coords(void)
 {
     MiniGLRixPlatform platform;
@@ -2388,7 +2481,10 @@ static void test_gl13_combine_precision(void)
     minigl_rix_backend_bind_texture(&backend, 0, 1);
     state.depth_bits = 24;
     state.blend_equation = 0x8006;
-    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    /* The blend reads the fragment alpha, so the alpha function's inputs count. */
+    state.blend_src = state.blend_src_alpha = ZZ9K_MGL_WIRE_SRC_ALPHA;
+    state.blend_dst = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE_MINUS_SRC_ALPHA;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
     state.gl13_flags = ZZ9K_MGL_GL13_COMBINE;
     stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
     stage.combine_alpha = MW_GL_REPLACE;
@@ -2432,9 +2528,49 @@ static void test_gl13_combine_precision(void)
     minigl_rix_backend_set_state(&backend, &state);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
 
+    /* The texel's RGB lost bits in RGB565.  An alpha function that reads the
+     * texture twice and scales it amplifies only the alpha result, so the
+     * lost RGB bits count as amplified only when the alpha is read. */
+    stage.combine_alpha = MW_GL_ADD;
+    stage.src_alpha[1] = MW_GL_TEXTURE0;
+    stage.operand_alpha[1] = MW_GL_SRC_ALPHA;
+    stage.alpha_scale = 4.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
+    stage.combine_alpha = MW_GL_REPLACE;
+    stage.src_alpha[1] = 0U;
+    stage.operand_alpha[1] = 0U;
+    stage.alpha_scale = 1.0f;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+
     pixels[0] &= ~0xffU; /* a subimage can invalidate an opaque RGBA image's alpha */
     assert(minigl_rix_backend_subimage_texture(&backend, 1, 0, 0, 0, 1, 1, pixels, 1, 1));
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    /* The RGB565 store dropped that alpha.  Only the alpha function reads it,
+     * so it matters exactly when a blend or the alpha test reads the result. */
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_ALPHA_TEST;
+    state.alpha_func = ZZ9K_MGL_WIRE_GREATER;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    /* An RGB argument that reads the texture alpha needs it with no blend. */
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    stage.operand_rgb[0] = MW_GL_SRC_ALPHA;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_GL13_TEXTURE);
+    stage.operand_rgb[0] = MW_GL_SRC_COLOR;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
+    minigl_rix_backend_map_combine(&state, &stage);
+    minigl_rix_backend_set_state(&backend, &state);
     minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_RGB);
     assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
     minigl_rix_backend_tex_gl13(&backend, 1, 0, ZZ9K_MGL_TEXCLASS_ALPHA);
@@ -2602,8 +2738,7 @@ static void run_mip_script(int force_full, uint64_t *trace, unsigned *cleans)
             wire_random(palette, sizeof(palette));
             wire_color_table(c, palette, 200U);
         } else if (step == 45U || step == 90U) {
-            /* the rasterizer's store now belongs to another context; the
-             * next command reloads this context's textures from the manager */
+            /* Switch away and back between updates of a generated chain. */
             wire_param(other, 9U, 0x2801U, 0x2601U);
         } else if (step == 60U) {
             wire_random(data, 16U * 16U * 4U);
@@ -2969,6 +3104,53 @@ static void wrap_expect_cpu(const struct wrap_result *r, const char *what)
     }
 }
 
+/* Mirror T without the hardware capability to sample on the CPU. At
+ * S = 1.25, repeat selects the first texel and mirror selects the second.
+ * Neither the image nor the sampler is sent again on a context switch. */
+static void test_context_texture_restore(void)
+{
+    static const float st[3][2] = { {1.25f, 0.5f}, {1.25f, 0.5f}, {1.25f, 0.5f} };
+    static const uint8_t images[2][8] = {
+        { 255, 0, 0, 255, 0, 255, 0, 255 },
+        { 255, 255, 0, 255, 0, 0, 255, 255 }
+    };
+    mw_ctx *client[2];
+    uint8_t name[4], sync[4] = { 0 };
+    uint16_t width, height;
+    unsigned i;
+
+    client[0] = wrap_open(0U);
+    client[1] = mw_host_create(WIDTH, HEIGHT);
+    assert(client[1] != NULL);
+    for (i = 0U; i < 2U; ++i) {
+        wire_image(client[i], 7U, 0U, 4U, 2U, 1U, 0x1908U, images[i], sizeof(images[i]));
+        wrap_params(client[i], 7U, 0x2600U, i ? MW_GL_MIRRORED_REPEAT : MW_GL_REPEAT,
+                    MW_GL_MIRRORED_REPEAT);
+        wrap_stage(client[i], 0U, 7U, 1U, MW_GL_REPLACE);
+    }
+    s_wrap_st = st;
+    for (i = 0U; i < 4U; ++i) {
+        mw_ctx *c = client[i % 2U];
+        struct wrap_result r = wrap_run(c);
+        const uint32_t *surface = c->color_buffers[c->state.target.latest];
+
+        wrap_expect_cpu(&r, "switched texture");
+        assert(surface[HEIGHT / 2U * WIDTH + WIDTH / 2U] ==
+               (i % 2U ? 0x0000ffffU : 0xff0000ffU));
+    }
+    s_wrap_st = NULL;
+    mw_put_be32(name, 7U);
+    assert(submit_single_command(client[0], MW_TEXTURE_DELETE, name, sizeof(name)) == MW_STATUS_OK);
+    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
+    assert(submit_single_command(client[1], MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
+    assert(minigl_raster_test_level_size(7U, 0U, &width, &height));
+    assert(submit_single_command(client[0], MW_SYNC, sync, sizeof(sync)) == MW_STATUS_OK);
+    assert(!minigl_raster_test_level_size(7U, 0U, &width, &height));
+    mw_host_destroy(client[1]);
+    wrap_close(client[0]);
+    printf("PASS: test_context_texture_restore\n");
+}
+
 static uint32_t wrap_bits(uint32_t wrap, uint32_t clamp, uint32_t mirror, uint32_t border)
 {
     switch (wrap) {
@@ -3167,6 +3349,93 @@ static const struct wrap_kind s_wrap_kinds_la88[] = {
     { "ALPHA with LA",     0x1906, 136U, 0, { 1, 1, 1, 1, 1, 0 } },
     { "ALPHA opaque w LA", 0x1906, 255U, 0, { 1, 1, 0, 0, 0, 0 } },
 };
+
+static void test_rasterix_border_color(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP);
+    uint8_t payload[20] = {0};
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x1908, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP_TO_BORDER, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "zero border");
+    mw_put_be32(payload, 1);
+    mw_put_bef(payload + 4, 1.0f);
+    assert(submit_single_command(c, MW_TEXTURE_BORDER_COLOR, payload, sizeof(payload)) == MW_STATUS_OK);
+    for (s_wrap_packed = 0; s_wrap_packed < 2; ++s_wrap_packed) {
+        r = wrap_run(c);
+        assert(r.hardware == 0U && r.software == 1U && r.words == 0U);
+        assert(r.reason == ZZ9K_MGL_FALLBACK_BORDER_COLOR);
+    }
+    s_wrap_packed = 0;
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_REPEAT);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "nonzero border with edge clamp");
+    wrap_close(c);
+    printf("PASS: test_rasterix_border_color\n");
+}
+
+static void test_rasterix_framebuffer_texture_precision(void)
+{
+    mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD);
+    uint8_t target[28] = {0}, window_target[28] = {0}, clear[24] = {0}, mipmap[8];
+    uint8_t window[WIDTH * HEIGHT * 4U];
+    struct wrap_result r;
+
+    wrap_upload(c, 1, 0x8058, 136U, 0);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    wrap_params(c, 1, 0x2600U, MW_GL_CLAMP, MW_GL_CLAMP);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "uploaded RGBA8 before framebuffer rendering");
+
+    mw_put_be32(target, 1U);
+    mw_put_be32(target + 4, 1U);
+    mw_put_be32(target + 20, 4U);
+    mw_put_be32(target + 24, 4U);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, target, sizeof(target)) == MW_STATUS_OK);
+    mw_put_be32(clear, 1U);
+    mw_put_bef(clear + 4, 200.25f / 255.0f);
+    mw_put_bef(clear + 8, 100.25f / 255.0f);
+    mw_put_bef(clear + 12, 240.25f / 255.0f);
+    mw_put_bef(clear + 16, 16.25f / 255.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, window_target, sizeof(window_target)) == MW_STATUS_OK);
+    for (s_wrap_packed = 0; s_wrap_packed < 2; ++s_wrap_packed) {
+        r = wrap_run(c);
+        assert(r.hardware == 0U && r.software == 1U);
+        assert(r.reason == ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE);
+        assert(mw_host_readback_rgba8(c, window, sizeof(window)) == MW_STATUS_OK);
+        assert(mw_be32(window + ((HEIGHT / 2U) * WIDTH + WIDTH / 2U) * 4U) == 0xc864f010U);
+    }
+    s_wrap_packed = 0;
+    mw_put_be32(mipmap, 1);
+    mw_put_be32(mipmap + 4, MW_GL_TEXTURE_2D);
+    assert(submit_single_command(c, MW_GENERATE_MIPMAP, mipmap, sizeof(mipmap)) == MW_STATUS_OK);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 1U);
+    r = wrap_run(c);
+    assert(r.reason == ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE);
+    wire_param(c, 1, MW_GL_TEXTURE_BASE_LEVEL, 0U);
+
+    wrap_upload(c, 1, 0x8058, 136U, 0);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "texture redefined by a regular upload");
+
+    /* Framebuffer provenance alone does not force the CPU: this colour
+     * fits RGBA4444 without losing any input bits. */
+    assert(submit_single_command(c, MW_FRAMEBUFFER, target, sizeof(target)) == MW_STATUS_OK);
+    mw_put_bef(clear + 4, 1.0f);
+    mw_put_bef(clear + 8, 0.0f);
+    mw_put_bef(clear + 12, 1.0f);
+    mw_put_bef(clear + 16, 136.25f / 255.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    assert(submit_single_command(c, MW_FRAMEBUFFER, window_target, sizeof(window_target)) == MW_STATUS_OK);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "framebuffer texture exact in RGBA4444");
+    wrap_close(c);
+    printf("PASS: test_rasterix_framebuffer_texture_precision\n");
+}
 
 static void test_rasterix_border_class_and_format(void)
 {
@@ -3902,11 +4171,15 @@ static void test_rasterix_trilinear_routing(void)
           1000U, -1000.0f, 2.5f, 0.0f, 0, 0, 0U, 0U, filter },
         { "small fractional lods", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, LOD_ALL, 0U,
           1000U, 0.25f, 0.75f, 0.0f, 0, 0, 0U, 0U, filter },
-        /* The TMU's filter bit is shared by both levels and magnification. */
+        /* The TMU's filter bit is shared by both levels and magnification.
+         * This triangle is minified throughout, so it is drawn with the
+         * minification filter alone (MiniGLRixFilterSplit). */
         { "linear mip with nearest magnification", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR,
-          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+          LOD_NEAREST, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_LL_TEXTURE_WORD,
+          0xc0008040U, 0U },
         { "nearest mip with linear magnification", TRI_CAP, TRI_NEAREST_MIPMAP_LINEAR,
-          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
+          TRI_LINEAR, LOD_ALL, 0U, 1000U, -1000.0f, 1000.0f, 0.0f, 0, 1, TRI_NN_TEXTURE_WORD,
+          0xc0008040U, 0U },
         { "level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U, 0U, 1000U,
           -1000.0f, 1000.0f, 0.0f, 0, 0, 0U, 0U, filter },
         { "max level 2, level 3 missing", TRI_CAP, TRI_LINEAR_MIPMAP_LINEAR, TRI_LINEAR, 0x17U,
@@ -4193,7 +4466,9 @@ static void test_rasterix_wrap_large_coordinates_second_pass(void)
  * perspective unit at 27.7 repeats for equal w: past either the texture jumps
  * by a fraction of a repeat and the mip level selection reads the step across
  * the jump at the pixel before it.  Spans the unit holds are centred and
- * scaled, the rest stay on the CPU. */
+ * scaled.  A wider triangle is drawn as several descriptors, each cut to a
+ * rectangle where its coordinates fit, centred there (hardware 2); one that
+ * needs more rectangles than the backend allows stays on the CPU. */
 static void test_rasterix_repeat_span_stays_in_range(void)
 {
     static const struct {
@@ -4203,7 +4478,7 @@ static void test_rasterix_repeat_span_stays_in_range(void)
         { { { 13.0f, 26.0f }, { 0.0f, 0.0f }, { 26.0f, 0.0f } }, 1 },
         { { { 0.0f, 0.0f }, { 52.0f, 0.0f }, { 52.0f, 52.0f } }, 1 },
         { { { -13.0f, 13.0f }, { 13.0f, 13.0f }, { 13.0f, -13.0f } }, 1 },
-        { { { 7.0f, 56.0f }, { 0.0f, 0.0f }, { 56.0f, 0.0f } }, 0 },
+        { { { 7.0f, 56.0f }, { 0.0f, 0.0f }, { 56.0f, 0.0f } }, 2 },
         { { { 1000.5f, 0.0f }, { 0.0f, 1000.5f }, { 500.25f, 500.25f } }, 0 },
     };
     static const float small[3][2] = { { 0.5f, 5.25f }, { 0.0f, 0.0f }, { 5.0f, 0.0f } };
@@ -4228,6 +4503,8 @@ static void test_rasterix_repeat_span_stays_in_range(void)
         }
         wrap_expect_hardware(&r, "repeat across many tiles");
         assert(s_descriptor_count != 0U);
+        assert(spans[index].hardware != 2 || s_descriptor_count > 1U);
+        assert(s_descriptor_count <= sizeof(s_descriptor_ratio) / sizeof(s_descriptor_ratio[0]));
         for (d = 0U; d < s_descriptor_count; ++d) {
             assert(s_descriptor_plane_extent[d] < 6.0f);
             assert(s_descriptor_repeat_extent[d] < 27.0f);
@@ -4383,10 +4660,13 @@ static void test_rasterix_lod_alpha_loss_in_selected_level(void)
 
 /* ---- GL_SEPARATE_SPECULAR_COLOR on RasterIX ----
  *
- * A lit draw with the separate specular colour is drawn in two passes: the
- * draw with its primary colour and texture environment, then the same
- * triangles with the secondary colour as the vertex colour, no texture,
- * ONE, ONE blending and the depth rule of the draw.  The tests read every
+ * A lit draw with the separate specular colour is drawn in two passes per
+ * triangle: pass A, the draw with its primary colour and texture environment,
+ * and pass B, the same triangle with the secondary colour as the vertex
+ * colour, no texture and no depth write.  Usually A runs first and B adds
+ * with ONE, ONE and the depth rule of the draw.  A draw that writes depth
+ * with LESS, GREATER, NOTEQUAL or NEVER runs B first, unblended, and A adds
+ * with ONE, ONE, both with the draw's depth function.  The tests read every
  * command the draw sent: register states and the colour planes of each
  * triangle descriptor. */
 
@@ -4428,11 +4708,11 @@ static uint32_t sec_bits(float value)
     return bits;
 }
 
-/* Each triangle with the register state in force when it was sent. */
-static void sec_decode(void)
+/* Decode each triangle's register state and count unmasked depth clears. */
+static unsigned sec_decode(void)
 {
     uint32_t reg[32];
-    unsigned i = 0U;
+    unsigned i = 0U, depth_clears = 0U;
 
     memset(reg, 0, sizeof(reg));
     s_sec_tri_count = 0U;
@@ -4468,9 +4748,14 @@ static void sec_decode(void)
         } else if (op == RIX_OP_TEXTURE_STREAM) {
             i += 1U + (command & 0x7ffffU);
         } else {
-            ++i; /* a framebuffer command or parser padding */
+            const uint32_t clear = RIX_FRAMEBUFFER_MEMSET | RIX_FRAMEBUFFER_DEPTH;
+            if (op == RIX_OP_FRAMEBUFFER && (command & clear) == clear &&
+                (reg[RIX_REG_FRAGMENT_PIPELINE] & (1U << 14)) != 0U)
+                ++depth_clears;
+            ++i;
         }
     }
+    return depth_clears;
 }
 
 static void sec_state(mw_ctx *c, uint32_t key, const uint32_t *words, unsigned count)
@@ -4538,8 +4823,9 @@ struct sec_vertex {
     float x, y, nx, ny, nz;
 };
 
-/* GL_TRIANGLES; texture coordinates follow the position. */
-static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+/* Texture coordinates follow the position. */
+static void sec_draw_mode(mw_ctx *c, uint32_t mode, const struct sec_vertex *v,
+                          unsigned count)
 {
     static uint8_t packet[24 + 8 + 12 * 76];
     uint32_t payload = 8U + count * 76U;
@@ -4554,7 +4840,7 @@ static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
     mw_put_be32(packet + 12, 1U);
     mw_put_be32(packet + 16, MW_DRAW_OBJECT);
     mw_put_be32(packet + 20, payload);
-    mw_put_be32(packet + 24, 4U);
+    mw_put_be32(packet + 24, mode);
     mw_put_be32(packet + 28, count);
     for (i = 0U; i < count; ++i, q += 76) {
         mw_put_bef(q, v[i].x);
@@ -4577,6 +4863,11 @@ static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
     assert(mw_host_submit(c, packet, 24U + payload) == MW_STATUS_OK);
 }
 
+static void sec_draw(mw_ctx *c, const struct sec_vertex *v, unsigned count)
+{
+    sec_draw_mode(c, 4U /* GL_TRIANGLES */, v, count);
+}
+
 /* Two front-facing triangles with the front-lit normal. */
 static const struct sec_vertex s_sec_quad[6] = {
     { -0.8f, -0.8f, 0.0f, 0.0f, 1.0f }, { 0.8f, -0.8f, 0.0f, 0.0f, 1.0f },
@@ -4586,7 +4877,7 @@ static const struct sec_vertex s_sec_quad[6] = {
 };
 
 struct sec_result {
-    unsigned hardware, software;
+    unsigned hardware, software, depth_clears;
     uint32_t reason;
 };
 
@@ -4606,7 +4897,7 @@ static struct sec_result sec_capture_end(mw_ctx *c)
     result.hardware = minigl_raster_draws_hardware();
     result.software = minigl_raster_draws_software();
     result.reason = minigl_raster_first_fallback_reason();
-    sec_decode();
+    result.depth_clears = sec_decode();
     assert(submit_single_command(c, MW_PRESENT, NULL, 0U) == MW_STATUS_OK);
     return result;
 }
@@ -4618,7 +4909,8 @@ static struct sec_result sec_run(mw_ctx *c, const struct sec_vertex *v, unsigned
     return sec_capture_end(c);
 }
 
-static int sec_is_pass_b(const struct sec_tri *t)
+/* The second pass of a pair: blended with ONE, ONE. */
+static int sec_adds(const struct sec_tri *t)
 {
     return (t->feature & RIX_FEATURE_BLEND) != 0U &&
            ((t->fragment >> 19) & 15U) == RIX_BLEND_ONE &&
@@ -4633,6 +4925,24 @@ static unsigned sec_depth_func(const struct sec_tri *t)
 static unsigned sec_depth_mask(const struct sec_tri *t)
 {
     return (t->fragment >> 14) & 1U;
+}
+
+static int sec_writes_depth(const struct sec_tri *t)
+{
+    return (t->feature & RIX_FEATURE_DEPTH) != 0U && sec_depth_mask(t) != 0U;
+}
+
+/* Pass B never writes depth. Added second it is the adding triangle; run
+ * first it is the unblended triangle before an adding one that writes depth
+ * (pass A of a draw that writes depth). */
+static int sec_is_pass_b(const struct sec_tri *t)
+{
+    unsigned index = (unsigned)(t - s_sec_tri);
+
+    if (sec_adds(t))
+        return !sec_writes_depth(t);
+    return index + 1U < s_sec_tri_count && sec_adds(&s_sec_tri[index + 1U]) &&
+           sec_writes_depth(&s_sec_tri[index + 1U]);
 }
 
 static unsigned sec_color_mask(const struct sec_tri *t)
@@ -4671,20 +4981,24 @@ static uint32_t sec_white_texture_word(void)
     return 3U | (3U << 4) | WRAP_CLAMP_S | WRAP_CLAMP_T | ((uint32_t)RIX_TEXTURE_RGB565 << 12);
 }
 
-/* Every pass B triangle after `a`: no texture, ONE, ONE, no depth write, the
- * colour mask of pass A and the depth rule of the draw. */
+/* A pass B triangle `b` of the draw whose pass A is `a`: no texture, no
+ * depth write and the colour mask of pass A. Added second, with ONE, ONE, it
+ * tests EQUAL after an A that writes depth and A's function otherwise; run
+ * first, unblended, it tests A's function and A adds with ONE, ONE. */
 static void sec_expect_pass_b(const struct sec_tri *a, const struct sec_tri *b, const char *what)
 {
     int a_depth = (a->feature & RIX_FEATURE_DEPTH) != 0U;
-    int a_writes = a_depth && sec_depth_mask(a);
+    int b_second = sec_adds(b);
+    unsigned func = b_second && sec_writes_depth(a) ? (unsigned)RIX_FUNC_EQUAL :
+                                                      sec_depth_func(a);
 
-    if ((b->feature & (RIX_FEATURE_ALPHA | RIX_FEATURE_STENCIL)) != 0U ||
+    if ((b_second ? (a->feature & RIX_FEATURE_BLEND) != 0U : !sec_adds(a)) ||
+        (b->feature & (RIX_FEATURE_ALPHA | RIX_FEATURE_STENCIL)) != 0U ||
         (b->feature & RIX_FEATURE_TMU0) == 0U ||
         b->texture != sec_white_texture_word() ||
         sec_depth_mask(b) != 0U || sec_color_mask(b) != sec_color_mask(a) ||
         ((b->feature & RIX_FEATURE_DEPTH) != 0U) != a_depth ||
-        (a_depth && sec_depth_func(b) != (a_writes ? (unsigned)RIX_FUNC_EQUAL :
-                                                     sec_depth_func(a)))) {
+        (a_depth && sec_depth_func(b) != func)) {
         fprintf(stderr, "FAIL %s: pass B feature=%03x fragment=%08x texture=%08x\n", what,
                 (unsigned)b->feature, (unsigned)b->fragment, (unsigned)b->texture);
         assert(0);
@@ -4725,34 +5039,67 @@ static void sec_depth_setup(mw_ctx *c, int depth_test, uint32_t func, int mask)
     wrap_state(c, MW_DEPTH_MASK, (uint32_t)mask);
 }
 
-/* Pass order and pass B state. A secondary draw always alternates A and B.
- * With depth writes, only LEQUAL, GEQUAL, EQUAL and ALWAYS run on RasterIX,
- * and pass B is EQUAL; LESS, GREATER, NOTEQUAL and NEVER stay on the CPU.
- * Without writes pass B repeats the draw's function, and without a depth
- * test neither pass has one. */
+/* Trio clears depth and paints a background with the test off. Only the
+ * clear and the subsequent depth-tested geometry may write Z. */
+static void test_rasterix_background_preserves_depth(void)
+{
+    mw_ctx *c = wrap_open(0U);
+    uint8_t clear[24] = {0};
+    struct sec_result r;
+
+    sec_depth_setup(c, 0, 0x0203U /* GL_LEQUAL */, 1);
+    sec_capture_begin();
+    mw_put_be32(clear, 2U);
+    mw_put_bef(clear + 20, 1.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    sec_draw(c, s_sec_quad, 3U);
+    wrap_state(c, MW_DEPTH_TEST, 1U);
+    sec_draw(c, s_sec_quad, 3U);
+    r = sec_capture_end(c);
+
+    sec_expect_hardware(&r, 2U, "background then geometry");
+    assert(r.depth_clears == 1U);
+    assert(s_sec_tri_count == 2U);
+    assert((s_sec_tri[0].feature & RIX_FEATURE_DEPTH) == 0U);
+    assert(sec_depth_mask(&s_sec_tri[0]) == 0U);
+    assert(sec_writes_depth(&s_sec_tri[1]));
+    assert(sec_depth_func(&s_sec_tri[1]) == RIX_FUNC_LEQUAL);
+    wrap_close(c);
+    printf("PASS: test_rasterix_background_preserves_depth\n");
+}
+
+/* Pass order and pass state for every depth function, with and without
+ * depth writes. A secondary draw always alternates A and B. With depth
+ * writes, LEQUAL, GEQUAL, EQUAL and ALWAYS run A, then B with EQUAL. LESS,
+ * GREATER, NOTEQUAL and NEVER, for which EQUAL would also pass a fragment
+ * that failed A on a tie, run B first with the draw's function and no depth
+ * write, then A adding with ONE, ONE and writing depth. Without writes B
+ * repeats the draw's function after A, and without a depth test neither pass
+ * has one. */
 static void test_rasterix_secondary_two_passes(void)
 {
     static const struct {
         const char *name;
         int depth_test;
         uint32_t func;
+        unsigned rix_func;
         int mask;
-        int cpu;
+        int b_first;
     } cases[] = {
-        { "lequal with writes", 1, 0x0203U, 1, 0 },
-        { "gequal with writes", 1, 0x0206U, 1, 0 },
-        { "equal with writes", 1, 0x0202U, 1, 0 },
-        { "always with writes", 1, 0x0207U, 1, 0 },
-        { "less without writes", 1, 0x0201U, 0, 0 },
-        { "greater without writes", 1, 0x0204U, 0, 0 },
-        { "notequal without writes", 1, 0x0205U, 0, 0 },
-        { "never without writes", 1, 0x0200U, 0, 0 },
-        { "always without writes", 1, 0x0207U, 0, 0 },
-        { "no depth test", 0, 0x0201U, 1, 0 },
-        { "less with writes", 1, 0x0201U, 1, 1 },
-        { "greater with writes", 1, 0x0204U, 1, 1 },
-        { "notequal with writes", 1, 0x0205U, 1, 1 },
-        { "never with writes", 1, 0x0200U, 1, 1 },
+        { "lequal with writes", 1, 0x0203U, RIX_FUNC_LEQUAL, 1, 0 },
+        { "gequal with writes", 1, 0x0206U, RIX_FUNC_GEQUAL, 1, 0 },
+        { "equal with writes", 1, 0x0202U, RIX_FUNC_EQUAL, 1, 0 },
+        { "always with writes", 1, 0x0207U, RIX_FUNC_ALWAYS, 1, 0 },
+        { "less with writes", 1, 0x0201U, RIX_FUNC_LESS, 1, 1 },
+        { "greater with writes", 1, 0x0204U, RIX_FUNC_GREATER, 1, 1 },
+        { "notequal with writes", 1, 0x0205U, RIX_FUNC_NOTEQUAL, 1, 1 },
+        { "never with writes", 1, 0x0200U, RIX_FUNC_NEVER, 1, 1 },
+        { "less without writes", 1, 0x0201U, RIX_FUNC_LESS, 0, 0 },
+        { "greater without writes", 1, 0x0204U, RIX_FUNC_GREATER, 0, 0 },
+        { "notequal without writes", 1, 0x0205U, RIX_FUNC_NOTEQUAL, 0, 0 },
+        { "never without writes", 1, 0x0200U, RIX_FUNC_NEVER, 0, 0 },
+        { "always without writes", 1, 0x0207U, RIX_FUNC_ALWAYS, 0, 0 },
+        { "no depth test", 0, 0x0201U, RIX_FUNC_LESS, 1, 0 },
     };
     unsigned index;
 
@@ -4765,20 +5112,16 @@ static void test_rasterix_secondary_two_passes(void)
         sec_lighting(c, 1, 0);
         sec_depth_setup(c, cases[index].depth_test, cases[index].func, cases[index].mask);
         r = sec_run(c, s_sec_quad, 6U);
-        if (cases[index].cpu) {
-            if (r.hardware != 0U || r.software != 1U ||
-                r.reason != ZZ9K_MGL_FALLBACK_GL13_TEXTURE || s_sec_tri_count != 0U) {
-                fprintf(stderr, "FAIL %s: hw=%u sw=%u reason=%u triangles=%u\n",
-                        cases[index].name, r.hardware, r.software, (unsigned)r.reason,
-                        s_sec_tri_count);
-                assert(0);
-            }
-            wrap_close(c);
-            continue;
-        }
         sec_expect_hardware(&r, 1U, cases[index].name);
-        sec_expect_order(cases[index].name, "ABAB");
-        a = &s_sec_tri[0];
+        sec_expect_order(cases[index].name, cases[index].b_first ? "BABA" : "ABAB");
+        a = &s_sec_tri[cases[index].b_first ? 1U : 0U];
+        if (((a->feature & RIX_FEATURE_DEPTH) != 0U) != cases[index].depth_test ||
+            (cases[index].depth_test && sec_depth_func(a) != cases[index].rix_func) ||
+            sec_depth_mask(a) != (unsigned)(cases[index].depth_test && cases[index].mask)) {
+            fprintf(stderr, "FAIL %s: pass A fragment=%08x\n", cases[index].name,
+                    (unsigned)a->fragment);
+            assert(0);
+        }
         for (i = 0U; i < s_sec_tri_count; ++i) {
             const struct sec_tri *t = &s_sec_tri[i];
 
@@ -4788,12 +5131,10 @@ static void test_rasterix_secondary_two_passes(void)
                 assert(t->color[3] == 0.0f);
             } else {
                 assert(t->feature == a->feature && t->fragment == a->fragment);
-                assert((t->feature & RIX_FEATURE_BLEND) == 0U);
+                assert(cases[index].b_first ? sec_adds(t) : (t->feature & RIX_FEATURE_BLEND) == 0U);
                 sec_expect_color(t, 128, 64, 32, cases[index].name);
             }
         }
-        if (cases[index].depth_test && cases[index].mask)
-            assert(sec_depth_func(&s_sec_tri[1]) == RIX_FUNC_EQUAL);
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_two_passes\n");
@@ -4943,6 +5284,37 @@ static void test_rasterix_secondary_shade_model(void)
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_shade_model\n");
+}
+
+/* A flat-shaded line takes both colours from its provoking (second) vertex
+ * on RasterIX as on the CPU: each of the two triangles of the line, in both
+ * passes, carries the lit second vertex's colours. */
+static void test_rasterix_secondary_flat_line(void)
+{
+    static const struct sec_vertex dark_then_lit[2] = {
+        { -0.8f, -0.4f, 0.0f, 0.0f, -1.0f }, { 0.8f, 0.4f, 0.0f, 0.0f, 1.0f }
+    };
+    mw_ctx *c = wrap_open(0U);
+    struct sec_result r;
+    unsigned i;
+
+    sec_lighting(c, 1, 0);
+    sec_depth_setup(c, 0, 0x0201U, 1);
+    wrap_state(c, MW_SHADE_MODEL, 0x1d00U);
+    sec_capture_begin();
+    sec_draw_mode(c, 1U /* GL_LINES */, dark_then_lit, 2U);
+    r = sec_capture_end(c);
+    sec_expect_hardware(&r, 1U, "flat line");
+    sec_expect_order("flat line", "ABAB");
+    for (i = 0U; i < s_sec_tri_count; ++i) {
+        if (sec_is_pass_b(&s_sec_tri[i]))
+            sec_expect_color(&s_sec_tri[i], 64, 128, 191, "flat line secondary");
+        else
+            sec_expect_color(&s_sec_tri[i], 128, 64, 32, "flat line primary");
+        assert(sec_gradient_is_zero(&s_sec_tri[i]));
+    }
+    wrap_close(c);
+    printf("PASS: test_rasterix_secondary_flat_line\n");
 }
 
 /* ---- GL_FLAT and the REPLACE alpha of an RGB texture on RasterIX ----
@@ -5723,6 +6095,149 @@ static void test_rasterix_secondary_cpu_cases(void)
         wrap_close(c);
     }
     printf("PASS: test_rasterix_secondary_cpu_cases\n");
+}
+
+/* Blend equations go to RasterIX in bits 11:9 of the feature register on an
+ * image that reports BLEND_EQUATION; without it every equation but ADD stays
+ * on the CPU. The equation does not matter without blending, and a pass the
+ * backend blends itself (the secondary colour) always adds. */
+static void test_rasterix_blend_equations(void)
+{
+    static const struct {
+        uint32_t gl;
+        unsigned rix;
+    } equations[] = {
+        { 0x8006U, RIX_BLEND_EQUATION_ADD },
+        { 0x800aU, RIX_BLEND_EQUATION_SUBTRACT },
+        { 0x800bU, RIX_BLEND_EQUATION_REVERSE_SUBTRACT },
+        { 0x8007U, RIX_BLEND_EQUATION_MIN },
+        { 0x8008U, RIX_BLEND_EQUATION_MAX },
+    };
+    static const uint32_t factors[4] = { 0x0302U, 1U, 0x0302U, 1U };
+    unsigned cap, index, i;
+
+    for (cap = 0U; cap < 2U; ++cap) {
+        for (index = 0U; index < sizeof(equations) / sizeof(equations[0]); ++index) {
+            mw_ctx *c = wrap_open(cap ? RIX_DRV_TEXTURE_CAP_BLEND_EQUATION : 0U);
+            struct sec_result r;
+            int hardware = cap || equations[index].rix == RIX_BLEND_EQUATION_ADD;
+
+            wrap_state(c, MW_BLEND, 1U);
+            sec_state(c, MW_BLEND_FACTORS, factors, 4U);
+            wrap_state(c, MW_BLEND_EQUATION, equations[index].gl);
+            r = sec_run(c, s_sec_quad, 6U);
+            if (!hardware) {
+                if (r.hardware != 0U || r.software != 1U ||
+                    r.reason != ZZ9K_MGL_FALLBACK_BLEND_EQUATION || s_sec_tri_count != 0U) {
+                    fprintf(stderr, "FAIL equation %04x without the capability: hw=%u sw=%u "
+                            "reason=%u\n", (unsigned)equations[index].gl, r.hardware,
+                            r.software, (unsigned)r.reason);
+                    assert(0);
+                }
+                wrap_close(c);
+                continue;
+            }
+            sec_expect_hardware(&r, 1U, "blend equation");
+            assert(s_sec_tri_count == 2U);
+            for (i = 0U; i < s_sec_tri_count; ++i) {
+                const struct sec_tri *t = &s_sec_tri[i];
+
+                if ((t->feature & RIX_FEATURE_BLEND) == 0U ||
+                    ((t->feature & RIX_FEATURE_BLEND_EQUATION_MASK) >>
+                     RIX_FEATURE_BLEND_EQUATION_SHIFT) != equations[index].rix) {
+                    fprintf(stderr, "FAIL equation %04x: feature=%08x\n",
+                            (unsigned)equations[index].gl, (unsigned)t->feature);
+                    assert(0);
+                }
+            }
+            wrap_close(c);
+        }
+    }
+
+    /* GL_MAX left set with blending off: an ordinary draw, on any image. */
+    {
+        mw_ctx *c = wrap_open(0U);
+        struct sec_result r;
+
+        wrap_state(c, MW_BLEND_EQUATION, 0x8008U);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, "equation without blending");
+        for (i = 0U; i < s_sec_tri_count; ++i)
+            assert((s_sec_tri[i].feature &
+                    (RIX_FEATURE_BLEND | RIX_FEATURE_BLEND_EQUATION_MASK)) == 0U);
+        wrap_close(c);
+    }
+
+    /* A secondary-colour draw does not blend, so GL_MAX left set must not
+     * reach the pass that adds, in either pass order (LEQUAL and LESS). */
+    for (index = 0U; index < 2U; ++index) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_BLEND_EQUATION);
+        struct sec_result r;
+        unsigned adding = 0U;
+
+        sec_lighting(c, 1, 0);
+        sec_depth_setup(c, 1, index ? 0x0201U : 0x0203U, 1);
+        wrap_state(c, MW_BLEND_EQUATION, 0x8008U);
+        r = sec_run(c, s_sec_quad, 6U);
+        sec_expect_hardware(&r, 1U, "secondary with a stale equation");
+        for (i = 0U; i < s_sec_tri_count; ++i) {
+            assert((s_sec_tri[i].feature & RIX_FEATURE_BLEND_EQUATION_MASK) == 0U);
+            adding += sec_adds(&s_sec_tri[i]) ? 1U : 0U;
+        }
+        assert(adding == 2U);
+        wrap_close(c);
+    }
+    printf("PASS: test_rasterix_blend_equations\n");
+}
+
+/* A colour mask that keeps some of red, green and blue goes to RasterIX on an
+ * image that reports COLOR_MASK, with the mask bits as GL gave them; an older
+ * image masks whole bytes of the RGB565 pixel, so such a draw stays on the
+ * CPU. All of red, green and blue, or none of them, is exact on any image. */
+static void test_rasterix_color_mask(void)
+{
+    static const uint32_t masks[][4] = {
+        { 1U, 0U, 1U, 1U }, { 1U, 0U, 0U, 1U }, { 0U, 1U, 0U, 0U },
+        { 0U, 1U, 1U, 1U }, { 1U, 1U, 0U, 0U }, { 0U, 0U, 1U, 1U },
+        { 1U, 1U, 1U, 0U }, { 0U, 0U, 0U, 1U },
+    };
+    unsigned cap, index, i;
+
+    for (cap = 0U; cap < 2U; ++cap) {
+        for (index = 0U; index < sizeof(masks) / sizeof(masks[0]); ++index) {
+            const uint32_t *m = masks[index];
+            unsigned rgb = (m[0] << 2) | (m[1] << 1) | m[2];
+            unsigned want = (m[0] << 3) | (m[1] << 2) | (m[2] << 1) | m[3];
+            int hardware = cap || rgb == 0U || rgb == 7U;
+            mw_ctx *c = wrap_open(cap ? RIX_DRV_TEXTURE_CAP_COLOR_MASK : 0U);
+            struct sec_result r;
+
+            sec_state(c, MW_COLOR_MASK, m, 4U);
+            r = sec_run(c, s_sec_quad, 6U);
+            if (!hardware) {
+                if (r.hardware != 0U || r.software != 1U || s_sec_tri_count != 0U) {
+                    fprintf(stderr, "FAIL mask %u%u%u%u without the capability: hw=%u sw=%u\n",
+                            (unsigned)m[0], (unsigned)m[1], (unsigned)m[2], (unsigned)m[3],
+                            r.hardware, r.software);
+                    assert(0);
+                }
+                wrap_close(c);
+                continue;
+            }
+            sec_expect_hardware(&r, 1U, "colour mask");
+            assert(s_sec_tri_count == 2U);
+            for (i = 0U; i < s_sec_tri_count; ++i) {
+                if (sec_color_mask(&s_sec_tri[i]) != want) {
+                    fprintf(stderr, "FAIL mask %u%u%u%u: fragment=%08x\n",
+                            (unsigned)m[0], (unsigned)m[1], (unsigned)m[2], (unsigned)m[3],
+                            (unsigned)s_sec_tri[i].fragment);
+                    assert(0);
+                }
+            }
+            wrap_close(c);
+        }
+    }
+    printf("PASS: test_rasterix_color_mask\n");
 }
 
 /* A frame of many alternating two-pass draws, textured and not, plus plain
@@ -6697,7 +7212,10 @@ static void test_rasterix_cube_combine_checks_every_face(void)
     cube_opaque_backend(&backend, &platform, 1U, 0x2600U);
     state.depth_bits = 24U;
     state.blend_equation = 0x8006U;
-    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
+    /* The blend reads the alpha the combine's alpha function takes from the face. */
+    state.blend_src = state.blend_src_alpha = ZZ9K_MGL_WIRE_SRC_ALPHA;
+    state.blend_dst = state.blend_dst_alpha = ZZ9K_MGL_WIRE_ONE_MINUS_SRC_ALPHA;
+    state.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_BLEND;
     state.gl13_flags = ZZ9K_MGL_GL13_CUBE | ZZ9K_MGL_GL13_COMBINE;
     stage.environment = state.tex_env_mode[0] = MW_GL_COMBINE;
     stage.combine_rgb = stage.combine_alpha = MW_GL_REPLACE;
@@ -7573,6 +8091,7 @@ int main(void)
     test_rasterix_rgb565_present_formats();
     test_second_context_keeps_first_frame();
     test_points_render_on_rasterix();
+    test_lines_render_on_rasterix();
     test_closing_nonowning_context_retires_its_target();
     test_triangles_sample_pixel_centres();
     test_backend_disable_cpu_rerender_present();
@@ -7589,6 +8108,8 @@ int main(void)
     test_rasterix_wrap_texture_word();
     test_rasterix_wrap_mixed_axes();
     test_rasterix_border_class_and_format();
+    test_rasterix_border_color();
+    test_rasterix_framebuffer_texture_precision();
     test_rasterix_intensity_from_luminance_source();
     test_rasterix_wrap_capability_keeps_lod_and_cube_on_cpu();
     test_rasterix_wrap_resampled_base_stays_on_cpu();
@@ -7610,11 +8131,13 @@ int main(void)
     test_rasterix_lod_level_redefinition();
     test_rasterix_wrap_incomplete_chain();
     test_rasterix_lod_alpha_loss_in_selected_level();
+    test_rasterix_background_preserves_depth();
     test_rasterix_secondary_two_passes();
     test_rasterix_secondary_single_colour_is_one_pass();
     test_rasterix_secondary_textured_and_combine();
     test_rasterix_secondary_back_face();
     test_rasterix_secondary_shade_model();
+    test_rasterix_secondary_flat_line();
     test_rasterix_flat_shading_primitives();
     test_rasterix_flat_shading_clipped();
     test_wire_v9_packed_indexed_geometry();
@@ -7627,6 +8150,8 @@ int main(void)
     test_rasterix_secondary_point();
     test_rasterix_secondary_cpu_cases();
     test_rasterix_secondary_command_budget();
+    test_rasterix_blend_equations();
+    test_rasterix_color_mask();
     test_rasterix_combine_extension();
     test_rasterix_cube_faces();
     test_rasterix_cube_review_findings();

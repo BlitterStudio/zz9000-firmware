@@ -109,6 +109,40 @@ typedef struct ZZ9KMediaClock {
 #define ZZ9K_CFG_KEY_BUILD_ID_LO    44U
 #define ZZ9K_CFG_KEY_BUILD_DIRTY    45U
 
+/*
+ * Scroll copy profile, query only: how the firmware moves overlapping plain
+ * blits. ZZ9K_SCROLL_COPY_PROFILE_BURST means 64-byte NEON bursts. Firmware
+ * without the key reports it absent.
+ */
+#define ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE 46U
+#define ZZ9K_SCROLL_COPY_PROFILE_BURST   1U
+
+/* Live RasterIX clock state. Only when the query reports present, write
+ * AUTO or ON as a 16-bit word to the low board offset below. */
+#define ZZ9K_CFG_KEY_RASTERIX_CLOCK       47U
+#define ZZ9K_REG_RASTERIX_CLOCK           0x0138U
+#define ZZ9K_RASTERIX_CLOCK_AUTO          0U
+#define ZZ9K_RASTERIX_CLOCK_ON            1U
+#define ZZ9K_RASTERIX_CLOCK_ASLEEP        2U
+#define ZZ9K_RASTERIX_CLOCK_WAKES_SHIFT   2U
+
+/*
+ * Live ARM CPU clock state. Only when the query reports present, write
+ * AUTO, PERFORMANCE or POWERSAVE as a 16-bit word to the low board offset
+ * below. In the value, POLICY_MASK selects the policy. LOW is set while the
+ * ARM runs at 500 or 400 MHz (clear at 667 MHz) and DEEP is also set at
+ * 400 MHz; ignore the other bits. LOW and DEEP can settle after a write, so
+ * confirm a write by the policy bits.
+ */
+#define ZZ9K_CFG_KEY_CPU_CLOCK            48U
+#define ZZ9K_REG_CPU_CLOCK                0x013cU
+#define ZZ9K_CPU_CLOCK_AUTO               0U
+#define ZZ9K_CPU_CLOCK_PERFORMANCE        1U
+#define ZZ9K_CPU_CLOCK_POWERSAVE          2U
+#define ZZ9K_CPU_CLOCK_POLICY_MASK        3U
+#define ZZ9K_CPU_CLOCK_LOW                4U
+#define ZZ9K_CPU_CLOCK_DEEP               8U
+
 #define ZZ9K_INTERRUPT_ETH          0x0001U
 #define ZZ9K_INTERRUPT_AUDIO        0x0002U
 #define ZZ9K_INTERRUPT_VBLANK       0x0004U
@@ -298,6 +332,12 @@ enum ZZ9KOpcode {
   ZZ9K_OP_APP_LIST = ZZ9K_SERVICE_APP + 0x09,
   ZZ9K_OP_APP_RELEASE = ZZ9K_SERVICE_APP + 0x0a,
   ZZ9K_OP_APP_KICK = ZZ9K_SERVICE_APP + 0x0b,
+  /* AAR block-store administration (zz9k-blockstore): no claim handle. */
+  ZZ9K_OP_APP_BLOCK_LIST = ZZ9K_SERVICE_APP + 0x0c,
+  ZZ9K_OP_APP_BLOCK_CREATE = ZZ9K_SERVICE_APP + 0x0d,
+  ZZ9K_OP_APP_BLOCK_CREATE_STATUS = ZZ9K_SERVICE_APP + 0x0e,
+  ZZ9K_OP_APP_BLOCK_DELETE = ZZ9K_SERVICE_APP + 0x0f,
+  ZZ9K_OP_APP_BLOCK_PROTECT = ZZ9K_SERVICE_APP + 0x10,
   ZZ9K_OP_DIAG_READ = ZZ9K_SERVICE_DIAG + 0x00,
   ZZ9K_OP_DIAG_TIMING = ZZ9K_SERVICE_DIAG + 0x01,
   ZZ9K_OP_DIAG_SCHED = ZZ9K_SERVICE_DIAG + 0x02,

@@ -524,6 +524,68 @@ int main(void)
     size = pb_finish(&b);
     write_to_both("seed_frame_sequence.bin", b.buf, size);
 
+    /* Draw into a texture-backed framebuffer, then build its mip chain. */
+    pb_init(&b, 16, 16);
+    memset(payload, 0, 56);
+    mw_put_be32(payload, 1);
+    mw_put_be32(payload + 8, 0x8058);
+    mw_put_be32(payload + 12, 4);
+    mw_put_be32(payload + 16, 4);
+    mw_put_be32(payload + 20, 0x1908);
+    mw_put_be32(payload + 24, 0x1401);
+    mw_put_be32(payload + 28, 4);
+    pb_add_cmd(&b, MW_TEXTURE_IMAGE_RAW, payload, 56);
+    memset(payload, 0, 20);
+    mw_put_be32(payload, 1);
+    mw_put_bef(payload + 4, 1.0f);
+    pb_add_cmd(&b, MW_TEXTURE_BORDER_COLOR, payload, 20);
+    mw_put_be32(payload + 4, 0x81a5);
+    mw_put_be32(payload + 8, 4);
+    mw_put_be32(payload + 12, 4);
+    pb_add_cmd(&b, MW_RENDERBUFFER, payload, 16);
+    memset(payload, 0, 28);
+    mw_put_be32(payload, 1);
+    mw_put_be32(payload + 4, 1);
+    mw_put_be32(payload + 16, 1);
+    mw_put_be32(payload + 20, 4);
+    mw_put_be32(payload + 24, 4);
+    pb_add_cmd(&b, MW_FRAMEBUFFER, payload, 28);
+    memset(payload, 0, 24);
+    mw_put_be32(payload, 3);
+    mw_put_bef(payload + 20, 1.0f);
+    pb_add_cmd(&b, MW_CLEAR, payload, 24);
+    mw_put_be32(payload, MW_VERTEX_BLEND);
+    mw_put_be32(payload + 4, 2);
+    mw_put_be32(payload + 8, 2);
+    mw_put_be32(payload + 12, 1);
+    pb_add_cmd(&b, MW_STATE, payload, 16);
+    memset(payload, 0, 76);
+    mw_put_be32(payload, MW_BLEND_MODELVIEW);
+    mw_put_be32(payload + 4, 17);
+    mw_put_be32(payload + 8, 1);
+    for (unsigned i = 0; i < 4; ++i)
+        mw_put_bef(payload + 12 + i * 20U, 1.0f);
+    pb_add_cmd(&b, MW_STATE, payload, 76);
+    mw_put_be32(payload, MW_PALETTE_MATRIX);
+    pb_add_cmd(&b, MW_STATE, payload, 76);
+    memset(payload, 0, 108);
+    mw_put_be32(payload + 4, 1);
+    mw_put_bef(payload + 24, 1.0f);
+    mw_put_bef(payload + 28, 1.0f);
+    mw_put_bef(payload + 40, 1.0f);
+    mw_put_bef(payload + 88, 0.25f);
+    mw_put_bef(payload + 92, 0.75f);
+    mw_put_be32(payload + 104, 0x01000000);
+    pb_add_cmd(&b, MW_DRAW_BLENDED, payload, 108);
+    mw_put_be32(payload, 1);
+    mw_put_be32(payload + 4, MW_GL_TEXTURE_2D);
+    pb_add_cmd(&b, MW_GENERATE_MIPMAP, payload, 8);
+    memset(payload, 0, 28);
+    pb_add_cmd(&b, MW_FRAMEBUFFER, payload, 28);
+    pb_add_cmd(&b, MW_PRESENT, NULL, 0);
+    size = pb_finish(&b);
+    write_to_both("seed_framebuffer_blend.bin", b.buf, size);
+
     /* Requests corpus */
     /* Helper to build a request seed: [w, h, submit_len, submit_packet..., request_bytes...] */
     uint8_t req_buf[4096];

@@ -51,6 +51,14 @@ int watchdog_init(void)
 	return XST_SUCCESS;
 }
 
+/* Preserve the boot timeout at 3/4 and 3/5 of the boot timer rate. */
+void watchdog_set_clock(uint32_t timer_hz)
+{
+	if (wdt_ready)
+		XScuWdt_LoadWdt(&wdt, timer_hz == 200000000U ? 0x99999999U :
+		               timer_hz == 250000000U ? 0xC0000000U : 0xFFFFFFFFU);
+}
+
 void watchdog_kick(void)
 {
 	if (wdt_ready)

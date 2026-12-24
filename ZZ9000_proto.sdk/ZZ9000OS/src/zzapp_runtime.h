@@ -48,19 +48,101 @@
 #endif
 #endif
 
-/* zzapp_loader_end() keeps the deferred LOAD_END request running while it
- * zeroes a private frame batch; this never crosses the mailbox ABI. */
+/* zzapp_loader_chunk() and zzapp_loader_end() keep the deferred LOAD_CHUNK
+ * or LOAD_END request running while they take a bounded step (allocating
+ * the image frames, zeroing a batch); this never crosses the mailbox ABI. */
 #define ZZAPP_LOADER_IN_PROGRESS 1
 #define ZZAPP_STACK_DEFAULT    (1u << 20)
 /* Largest stack a note may ask for on this platform (spec 2.3). */
-#define ZZAPP_STACK_MAX        (1u << 20)
+#define ZZAPP_STACK_MAX        (64u << 20)
 #define ZZAPP_STACK_MIN        (64u << 10)
+/* Stacks up to this size sit at the top of the private window, above the
+ * 1 MiB guard below the window's top frame. A larger stack sits directly
+ * below the code areas with a 1 MiB unmapped guard below it, which ends the
+ * heap range (zzapp_stack_top, zzapp_heap_limit). */
+#define ZZAPP_STACK_HIGH_MAX   (1u << 20)
+#define ZZAPP_STACK_GUARD_BYTES (1u << 20)
+#define ZZAPP_STACK_MAX_FRAMES (ZZAPP_STACK_MAX / ZZAPP_MEM_FRAME_BYTES)
+/* Frames of the window below the alias range, where the image and the heap
+ * live: neither can have more. */
+#define ZZAPP_RANGE_FRAMES \
+    ((ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE) / ZZAPP_MEM_FRAME_BYTES)
+/* The file limit of an uploaded image. The loaded content is limited by the
+ * private window and the process memory limit instead. */
 #define ZZAPP_FILE_MAX         ZZAPP_IMAGE_MAX_BYTES
+/* The loader keeps the first bytes of the file until the ELF header and the
+ * whole program header table are in; a table that ends beyond it refuses the
+ * image (AAR_E_INVAL). */
+#define ZZAPP_LOAD_HEAD_BYTES  (64u << 10)
+/* PT_NOTE and PT_DYNAMIC contents the loader cannot read from the image
+ * frames are kept beside them, at most this many bytes in all; more refuses
+ * the image (AAR_E_INVAL). */
+#define ZZAPP_LOAD_SIDE_BYTES  (16u << 10)
+/* The largest PT_DYNAMIC, and all PT_NOTE segments together, an image may
+ * have; more is AAR_E_INVAL. LOAD_END reads them in one pass, so the caps
+ * bound that pass: 512 dynamic entries, as many as one relocation
+ * extraction pass reads. The SDK linker scripts (libaar/a32/aar.ld,
+ * aar-cxx.ld) put only .note.aar (56 bytes) in PT_NOTE and GNU ld writes a
+ * few dozen .dynamic tags (a few hundred bytes), far below them. */
+#define ZZAPP_LOAD_DYNAMIC_MAX (4u << 10)
+#define ZZAPP_LOAD_NOTES_MAX   (4u << 10)
 #define ZZAPP_CANARY_BYTES     64u
 #define ZZAPP_IMAGE_SLACK      (64u << 10)
 #define ZZAPP_LOG_RING_PER_SEC 32u
 #define ZZAPP_LOG_UART_PER_SEC 8u
 #define ZZAPP_ENTRY_FPSCR      0u
+
+/* aar_time_us uses XTime's 333.33 MHz logical timebase at either speed.
+ * C-TIME.14 measured 597 ns per call at 667 MHz; round to 600 ns.
+ * Apps run on core 1 only. */
+#define ZZAPP_TIME_RESOLUTION_NS 3u
+#define ZZAPP_TIME_CALL_NS     600u
+#define ZZAPP_APP_CORES        1u
+
+/*
+ * Code regions (AAR_GROUP_CODEGEN). Regions are whole 1 MiB frames from the
+ * commit ledger, placed in code slots: slot n is the frame at
+ * ZZAPP_CODE_RW_OFFSET + n MiB for the writable view and at
+ * ZZAPP_CODE_RX_OFFSET + n MiB for the executable view (offsets in the
+ * private window). An AAR_CODE_RWX region has one view, at the RX place.
+ * The two areas sit just below the alias window. The heap may not grow into
+ * them once the app has allocated its first region.
+ */
+#define ZZAPP_CODE_REGIONS     8u
+#define ZZAPP_CODE_LIMIT_BYTES (64u << 20)
+#define ZZAPP_CODE_SLOTS       (ZZAPP_CODE_LIMIT_BYTES / ZZAPP_MEM_FRAME_BYTES)
+#define ZZAPP_CODE_RX_OFFSET \
+    (ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE - ZZAPP_CODE_LIMIT_BYTES)
+#define ZZAPP_CODE_RW_OFFSET   (ZZAPP_CODE_RX_OFFSET - ZZAPP_CODE_LIMIT_BYTES)
+
+/* The window offset where the stack of `stack_commit` bytes (whole frames)
+ * ends. */
+static inline uint32_t zzapp_stack_top(uint32_t stack_commit)
+{
+    return stack_commit <= ZZAPP_STACK_HIGH_MAX ?
+           ZZAPP_MEM_PRIVATE_WINDOW_BYTES : ZZAPP_CODE_RW_OFFSET;
+}
+
+/* The window offset where the heap range ends for that stack: the alias
+ * window above a small stack, the guard below a large one. */
+static inline uint32_t zzapp_heap_limit(uint32_t stack_commit)
+{
+    return stack_commit <= ZZAPP_STACK_HIGH_MAX ?
+           ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE :
+           ZZAPP_CODE_RW_OFFSET - stack_commit - ZZAPP_STACK_GUARD_BYTES;
+}
+/* zzapp_proc_t.code[]: one live region per nonzero entry. */
+#define ZZAPP_CODE_LIVE        0x8000u
+#define ZZAPP_CODE_RWX_BIT     0x1000u
+#define ZZAPP_CODE_FIRST(e)    ((uint32_t)(e) & 0x3fu)
+#define ZZAPP_CODE_FRAMES(e)   ((((uint32_t)(e) >> 6) & 0x3fu) + 1u)
+#define ZZAPP_CODE_ENTRY(first, frames, rwx) \
+    ((uint16_t)(ZZAPP_CODE_LIVE | ((rwx) ? ZZAPP_CODE_RWX_BIT : 0u) | \
+                ((((uint32_t)(frames) - 1u) & 0x3fu) << 6) | \
+                ((uint32_t)(first) & 0x3fu)))
+_Static_assert(AAR_MIN_CODE_REGIONS <= ZZAPP_CODE_REGIONS,
+               "the platform grants the minimum number of code regions");
+_Static_assert(ZZAPP_CODE_SLOTS == 64u, "a code slot index fits six bits");
 
 typedef struct zzapp_proc {
     zzapp_mem_proc_t memory;
@@ -69,17 +151,17 @@ typedef struct zzapp_proc {
     uint32_t generation;
     uint32_t image_entry;
     uint32_t image_end;
-    uint32_t image_frames[ZZAPP_MEM_MAX_FRAMES];
+    uint32_t image_frames[ZZAPP_RANGE_FRAMES];
     uint32_t image_frame_count;
     uint32_t heap_base;
     uint32_t heap_start;
     uint32_t heap_break;
     uint32_t heap_limit;
-    uint32_t heap_frames[ZZAPP_MEM_MAX_FRAMES];
+    uint32_t heap_frames[ZZAPP_RANGE_FRAMES];
     uint32_t heap_frame_count;
     uint32_t stack_base;
     uint32_t stack_top;
-    uint32_t stack_frames[1];
+    uint32_t stack_frames[ZZAPP_STACK_MAX_FRAMES];
     uint32_t stack_frame_count;
     uint32_t stack_bytes;
     uint32_t host_visible_used;
@@ -89,6 +171,9 @@ typedef struct zzapp_proc {
     uint32_t audio_direct;
     uint32_t image_sessions;
     uint32_t audio_sessions;
+    /* Live code regions (ZZAPP_CODE_ENTRY), 0 for a free entry. Their
+     * frames are found through the address space. */
+    uint16_t code[ZZAPP_CODE_REGIONS];
     void *coherent;
     uint64_t watchdog_stamp;
     uint64_t lease_stamp;
@@ -121,14 +206,15 @@ void zzapp_host_yield_wait(void);
 void zzapp_host_sleep(uint32_t us);
 uint64_t zzapp_host_time_us(void);
 uint64_t zzapp_ticks_to_us(uint64_t ticks);
-/* Release every resource the loader holds for the selected record (staging,
- * frames, address space, commit) without ending the claim: the record, its
- * L2 reserve and its handle stay. */
+/* Release every resource the loader holds for the selected record (head and
+ * side buffers, frames, address space, commit) without ending the claim:
+ * the record, its L2 reserve and its handle stay. */
 void zzapp_loader_release(void);
 /* Retire stages the loader owns, called in this order by zzapp_rec_retire()
  * (and together by zzapp_loader_release()) for the selected record:
- * stage 3 returns host-visible blocks, API resources, staging and the back
- * buffer; stage 5 returns frames and clears the process and loader state.
+ * stage 3 returns host-visible blocks, API resources, the loader's head and
+ * side buffers, the relocation table and the back buffer; stage 5 returns
+ * frames and clears the process and loader state.
  * Between them the caller destroys the address space (stage 4). */
 void zzapp_loader_retire_resources(void);
 void zzapp_loader_retire_commit(void);
@@ -237,9 +323,31 @@ int zzapp_proc_heap_grow(uint32_t bytes, void **old_break);
 int zzapp_proc_heap_shrink(uint32_t bytes, void **new_break);
 int zzapp_proc_heap_info(uint32_t *committed, uint32_t *limit,
                          uint32_t *pool_free);
+/* Code regions of the current app (spec 8.10). */
+struct aar_code_region;
+int zzapp_proc_code_alloc(uint64_t bytes, uint32_t flags,
+                          struct aar_code_region *out);
+int zzapp_proc_code_sync(const void *rx, uint64_t bytes);
+int zzapp_proc_code_sync_all(const struct aar_code_region *region);
+int zzapp_proc_code_free(struct aar_code_region *region);
+/* Bytes of code regions the current app may hold and holds now. */
+uint32_t zzapp_proc_code_limit(void);
+uint32_t zzapp_proc_code_used(void);
 void zzapp_loader_memory_init(void);
 int zzapp_loader_heap_grow(uint32_t bytes);
 int zzapp_loader_heap_shrink(uint32_t bytes);
+/* The selected record's code slots [first, first + frames): commit zeroed
+ * frames, map them (rw and rx views, or one writable and executable view
+ * for rwx) and make them safe to fetch from. AAR_OK or AAR_E_NOMEM. Unmap
+ * gives the frames back. */
+int zzapp_loader_code_map(uint32_t first, uint32_t frames, int rwx);
+void zzapp_loader_code_unmap(uint32_t first, uint32_t frames, int rwx);
+/* Where the app sees code slot `first` through the executable view (rx 1)
+ * or the writable one (rx 0). */
+uintptr_t zzapp_loader_code_view(uint32_t first, int rx);
+/* Make [address, address + bytes) of the current app's executable view
+ * visible to instruction fetch on this core. */
+void zzapp_loader_code_sync(uintptr_t address, uint32_t bytes);
 zzapp_kernel_t *zzapp_runtime_kernel(void);
 uint32_t zzapp_loader_pool_free(void);
 

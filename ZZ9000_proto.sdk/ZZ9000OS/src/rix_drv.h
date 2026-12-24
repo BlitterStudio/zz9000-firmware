@@ -43,13 +43,21 @@
  * says bit 30 of register 19 samples two mip levels and mixes them by the
  * fraction of the level; an image without it chooses one level.  Bit 4
  * (TEXEL_LA) says pixel format 3 is LA88 (luminance in the high byte, alpha
- * in the low byte). */
+ * in the low byte).  Bit 5 (BLEND_EQUATION) is not a texture capability: it
+ * says bits 11:9 of the FEATURE_ENABLE register select the blend equation
+ * (RIX_FEATURE_BLEND_EQUATION_*); an image without it always adds.  Bit 6
+ * (COLOR_MASK) says the colour mask keeps red, green and blue one by one:
+ * the fragment pipeline reads the destination and writes the whole pixel.
+ * An image without it masks whole bytes of the RGB565 pixel, which is exact
+ * only for all of red, green and blue or none of them. */
 #define RIX_DRV_CSR_TEXTURE_CAP  0x58U
 #define RIX_DRV_TEXTURE_CAP_WRAP 0x00000001U
 #define RIX_DRV_TEXTURE_CAP_LOD  0x00000002U
 #define RIX_DRV_TEXTURE_CAP_COMBINE 0x00000004U
 #define RIX_DRV_TEXTURE_CAP_TRILINEAR 0x00000008U
 #define RIX_DRV_TEXTURE_CAP_TEXEL_LA 0x00000010U
+#define RIX_DRV_TEXTURE_CAP_BLEND_EQUATION 0x00000020U
+#define RIX_DRV_TEXTURE_CAP_COLOR_MASK 0x00000040U
 
 /* FIFO offsets are relative to the AXI4-Lite register window (0x83c70000).
  * TDFD is on the core's AXI4 data interface (PG080 C_DATA_INTERFACE_TYPE=1:

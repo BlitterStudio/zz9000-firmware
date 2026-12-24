@@ -90,6 +90,30 @@ static void test_p96_sdk_interleaving(void) {
     CHECK(largest_free >= HEAP_SIZE - 4608);
 }
 
+static void test_contains(void) {
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+
+    surface_allocator_init(HEAP_BASE, HEAP_SIZE);
+    CHECK(!surface_allocator_contains(HEAP_BASE, 1));
+    a = surface_allocator_alloc(2 * ALIGN);
+    b = surface_allocator_alloc(ALIGN);
+    c = surface_allocator_alloc(ALIGN);
+    CHECK(surface_allocator_contains(a, 2 * ALIGN));
+    CHECK(surface_allocator_contains(a + 7, 2 * ALIGN - 7));
+    CHECK(surface_allocator_contains(c + ALIGN - 1, 1));
+    CHECK(!surface_allocator_contains(a, 0));
+    CHECK(!surface_allocator_contains(a - 1, 1));
+    CHECK(!surface_allocator_contains(c + ALIGN, 1));
+    /* Neighbouring blocks are separate. */
+    CHECK(!surface_allocator_contains(a + 7, 2 * ALIGN));
+    CHECK(!surface_allocator_contains(a + 1, 0xffffffffu));
+    CHECK(surface_allocator_free(b) == 0);
+    CHECK(!surface_allocator_contains(b + 7, 1));
+    CHECK(surface_allocator_contains(c + 7, 1));
+}
+
 static void test_zero_size(void) {
     surface_allocator_init(HEAP_BASE, HEAP_SIZE);
     CHECK(surface_allocator_alloc(0) == 0);
@@ -412,6 +436,7 @@ static void test_aligned_alloc_skips_gap_past_next_block(void)
 
 int main(void) {
     test_basic_alloc();
+    test_contains();
     test_zero_size();
     test_whole_heap();
     test_free_realloc_reuse();

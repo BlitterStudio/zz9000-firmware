@@ -165,7 +165,7 @@ localparam OP_FENCE = 6;
 
 // OP_RENDER_CONFIG_FEATURE_ENABLE
 //  +---------------------------------------------------------------------------------------------------------------------------------------------------------------+
-//  | 24'hx reserved | 1'hx Logic op | 1'hx TMU1 | 1'hx TMU0 | 1'hx Scissor test | 1'hx Stencil test | 1'hx Alpha test | 1'hx Depth test | 1'hx Blending | 1'hx Fog |
+//  | 21'hx reserved | 3'hx Blend equation | 1'hx Logic op | 1'hx TMU1 | 1'hx TMU0 | 1'hx Scissor test | 1'hx Stencil test | 1'hx Alpha test | 1'hx Depth test | 1'hx Blending | 1'hx Fog |
 //  +---------------------------------------------------------------------------------------------------------------------------------------------------------------+
 localparam RENDER_CONFIG_FEATURE_ENABLE_FOG_POS = 0;
 localparam RENDER_CONFIG_FEATURE_ENABLE_FOG_SIZE = 1;
@@ -185,6 +185,15 @@ localparam RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS = RENDER_CONFIG_FEATURE_ENABLE_
 localparam RENDER_CONFIG_FEATURE_ENABLE_TMU1_SIZE = 1;
 localparam RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_POS = RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS + RENDER_CONFIG_FEATURE_ENABLE_TMU1_SIZE;
 localparam RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_SIZE = 1;
+// ZZ9000: the blend equation (BLEND_EQUATION_* below). Zero is ADD, the only
+// equation before; an image reports the field in CSR 0x58 bit 5.
+localparam RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_POS = RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_POS + RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_SIZE;
+localparam RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_SIZE = 3;
+localparam BLEND_EQUATION_ADD = 0;
+localparam BLEND_EQUATION_SUBTRACT = 1;
+localparam BLEND_EQUATION_REVERSE_SUBTRACT = 2;
+localparam BLEND_EQUATION_MIN = 3;
+localparam BLEND_EQUATION_MAX = 4;
 
 // OP_RENDER_CONFIG_FRAGMENT_PIPELINE
 //  +------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

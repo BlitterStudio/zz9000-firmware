@@ -94,6 +94,11 @@
 /* Internal on-demand module image load.  It is a LONG task so FatFs runs on
  * core 1 with FWUP and never in a core-0 mailbox handler. */
 #define TASKQ_OP_ZZM_LOAD            0x0c01u
+/* Internal opcode: one AAR block-store job (block_store_job.h), the SD and
+ * FatFs work of the block stores, on core 1 like FWUP. Its slot gives the
+ * card back when core 0 harvests it (block_store_job_done). TASK_LONG via
+ * the default case. */
+#define TASKQ_OP_BSTORE              0x0c02u
 
 typedef enum {
   TASK_FREE    = 0,
@@ -154,10 +159,9 @@ typedef struct {                /* coherent control block at the queue region */
    * sets reclaim_done. Only a faulted or stuck worker is cold-restarted. */
   volatile uint32_t core1_reclaim_request;
   volatile uint32_t core1_reclaim_done;
-  /* Cache clean without a CPU reset: core 0 sets clean_request on an idle,
-   * healthy core 1, which writes back and invalidates its L1 D-cache and
-   * sets clean_done. Set/way maintenance is per core, so core 0 cannot do
-   * this for it. */
+  /* Core 0 advances the request number. Core 1 echoes it only after
+   * cleaning and invalidating its private L1. A timed-out scanout
+   * request may finish late, even during the next request. */
   volatile uint32_t core1_clean_request;
   volatile uint32_t core1_clean_done;
   /* MiniGL dual-core coordination */
@@ -358,6 +362,10 @@ void scheduler_core1_publish_work(taskq_shared_t *shared,
 				  scheduler_core1_wake_fn wake);
 #define SCHED_CORE1_CLEAN_WAIT_US 150000U
 #define SCHED_CORE1_CLEAN_POLL_US 10U
+#define SCHED_SCANOUT_CLEAN_WAIT_US 200U
+/* Core 0, before taking the PL310 lock. Only an acknowledged flush
+ * returns 1. Otherwise use broadcast maintenance by address. */
+int scheduler_core1_try_clean_dcache(void);
 
 typedef int (*scheduler_core1_available_fn)(void *context);
 typedef void (*scheduler_core1_clean_publish_fn)(void *context);
@@ -370,7 +378,7 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_available_fn available,
 				      scheduler_core1_clean_publish_fn publish,
 				      scheduler_core1_clean_wait_fn wait,
-				      void *context, uint32_t spins);
+				      void *context, int scanout);
 /* Core 1's last record/heap writes precede this handshake. clean_cache must
  * complete a local L1 writeback (including DSB) before returning. On success
  * the caller must park without touching record or heap state again. */

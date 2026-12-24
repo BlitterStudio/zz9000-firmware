@@ -86,13 +86,35 @@ typedef struct mw_frame_diag {
     uint8_t bucket_count;
     mw_diag_bucket buckets[MW_DIAG_BUCKETS];
 } mw_frame_diag;
+typedef struct mw_renderbuffer {
+    struct mw_renderbuffer *next;
+    void *data;
+    uint32_t name, width, height, address;
+    uint8_t depth_bits; /* zero for colour renderbuffers */
+    uint8_t rgb_only;
+} mw_renderbuffer;
+
+typedef struct mw_framebuffer {
+    uint32_t *color;
+    const mw_renderbuffer *depth;
+    uint32_t kind, name, width, height;
+    uint32_t color_format;
+    uint8_t dirty;
+} mw_framebuffer;
+
 struct mw_ctx {
     uint32_t width;
     uint32_t height;
     mw_state state;
+    mw_blend_state blend;
+    mw_renderbuffer *renderbuffers;
+    mw_framebuffer framebuffer;
+    uint32_t *framebuffer_scratch;
+    uint32_t framebuffer_scratch_address, framebuffer_scratch_bytes;
     /* First asynchronous command error; packet transport remains healthy. */
     uint32_t error;
     mw_texture_manager texmgr;
+    struct MiniGLRasterContext *raster;
     uint8_t  palette[256][4];
     uint32_t palette_width;
     uint32_t *color_buffers[3];

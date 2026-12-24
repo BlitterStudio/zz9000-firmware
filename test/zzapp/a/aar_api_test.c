@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * The app table (AAR API 0.6) as zzapp_api.c builds it: header, aar_info and
+ * The app table (AAR API 0.7) as zzapp_api.c builds it: header, aar_info and
  * its size-first fill rule, heap_info, shared buffers (granule rounding, the
  * board-relative token, the live-block and limit rules), publish and acquire
  * range checks, the ZZ9000 extension table, and the 64-bit counts that do not
@@ -163,6 +163,11 @@ static void test_header(void)
                api->image_decode && api->image_close &&
                api->audio_decode_open && api->audio_decode &&
                api->audio_decode_close);
+    /* Code regions are served; block stores are not, on this branch. */
+    assert(api->groups & AAR_GROUP_CODEGEN);
+    assert(api->code_alloc && api->code_sync && api->code_sync_all &&
+           api->code_free);
+    assert((api->groups & AAR_GROUP_BLOCK) == 0u);
 }
 
 static void test_info_values(void)
@@ -171,6 +176,7 @@ static void test_info_values(void)
     unsigned i;
 
     reset();
+    zzapp_proc_slot(0)->memory.limit = 512u * MIB;
     memset(&info, 0xa5, sizeof(info));
     info.size = sizeof(info);
     assert(api->info(&info) == AAR_OK);
@@ -197,6 +203,15 @@ static void test_info_values(void)
     assert(info.max_files >= AAR_MIN_FILES);
     assert((info.groups & AAR_GROUP_NET) != 0u);
     assert(info.max_sockets >= AAR_MIN_SOCKETS);
+    /* Minor 7: code regions up to 64 MiB (the private limit is larger), none
+     * held; the global timer's 3 ns tick; one app core. */
+    assert(info.code_limit == 64u * MIB);
+    zzapp_proc_slot(0)->memory.limit = 48u * MIB;
+    assert(api->info(&info) == AAR_OK && info.code_limit == 48u * MIB);
+    assert(info.code_used == 0u);
+    assert(info.time_resolution_ns == 3u);
+    assert(info.time_call_ns == ZZAPP_TIME_CALL_NS);
+    assert(info.app_cores == 1u);
     for (i = 0u; i < sizeof(info.reserved) / sizeof(info.reserved[0]); i++)
         assert(info.reserved[i] == 0u);
     assert(api->info(NULL) == AAR_E_INVAL);
@@ -578,7 +593,7 @@ static unsigned group_failures;
     } while (0)
 
 /* Spec 3.3 rule 2: `groups` is authoritative in both directions. A call of a
- * group whose bit is set is present (audio_stats is optional), and every
+ * group whose bit is set is present, and every
  * slot of a group whose bit is clear is NULL. */
 static void expect_group_slots(const aar_api *t, uint32_t groups)
 {
@@ -587,6 +602,8 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     int gl = (groups & AAR_GROUP_GL) != 0u;
     int services = (groups & AAR_GROUP_SERVICES) != 0u;
     int net = (groups & AAR_GROUP_NET) != 0u;
+    int codegen = (groups & AAR_GROUP_CODEGEN) != 0u;
+    int block = (groups & AAR_GROUP_BLOCK) != 0u;
 
     GCHECK(t->groups == groups);
     GCHECK((t->display_open != NULL) == display);
@@ -602,7 +619,7 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
            (display && (groups & AAR_GROUP_INPUT) != 0u));
     GCHECK((t->audio_open != NULL) == audio);
     GCHECK((t->audio_close != NULL) == audio);
-    GCHECK(t->audio_stats == NULL);
+    GCHECK((t->audio_stats != NULL) == audio);
     GCHECK((t->gl_bind != NULL) == gl);
     GCHECK((t->gl_swap != NULL) == gl);
     GCHECK((t->gl_unbind != NULL) == gl);
@@ -615,6 +632,15 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     GCHECK((t->audio_decode != NULL) == services);
     GCHECK((t->audio_decode_close != NULL) == services);
     GCHECK((t->net_socket != NULL) == net);
+    GCHECK((t->block_list != NULL) == block);
+    GCHECK((t->block_open != NULL) == block);
+    GCHECK((t->block_close != NULL) == block);
+    GCHECK((t->block_read != NULL) == block);
+    GCHECK((t->block_write != NULL) == block);
+    GCHECK((t->block_flush != NULL) == block);
+    GCHECK((t->block_read_async != NULL) == block);
+    GCHECK((t->block_write_async != NULL) == block);
+    GCHECK((t->block_collect != NULL) == block);
     GCHECK((t->net_close != NULL) == net);
     GCHECK((t->net_connect != NULL) == net);
     GCHECK((t->net_bind != NULL) == net);
@@ -628,6 +654,15 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
     GCHECK((t->net_get_option != NULL) == net);
     GCHECK((t->net_poll != NULL) == net);
     GCHECK((t->net_resolve != NULL) == net);
+    GCHECK((t->code_alloc != NULL) == codegen);
+    GCHECK((t->code_sync != NULL) == codegen);
+    GCHECK((t->code_sync_all != NULL) == codegen);
+    GCHECK((t->code_free != NULL) == codegen);
+    /* No block store slot exists on this runtime. */
+    GCHECK(!t->block_list && !t->block_open && !t->block_close &&
+           !t->block_read && !t->block_write && !t->block_flush &&
+           !t->block_read_async && !t->block_write_async &&
+           !t->block_collect);
     /* The core slots never depend on a group. */
     GCHECK(t->exit && t->yield && t->should_stop && t->time_us &&
            t->sleep_us && t->info && t->heap_range && t->shared_alloc &&
@@ -641,7 +676,10 @@ static void test_undeclared_group_slots(void)
     uint32_t mask;
 
     reset();
+    /* AAR_GROUP_BLOCK is not served here, so no mask sets it. */
     for (mask = 0u; mask <= AAR_GROUPS_DEFINED; mask++) {
+        if (mask & AAR_GROUP_BLOCK)
+            continue;
         zzapp_test_set_groups(mask, 1);
         api = zzapp_api_table();
         expect_group_slots(api, mask);
@@ -650,9 +688,9 @@ static void test_undeclared_group_slots(void)
     zzapp_test_set_groups(AAR_GROUP_SERVICES, 1);
     api = zzapp_api_table();
     expect_group_slots(api, AAR_GROUP_SERVICES);
-    zzapp_test_set_groups(AAR_GROUPS_DEFINED, 1);
+    zzapp_test_set_groups(AAR_GROUPS_DEFINED & ~AAR_GROUP_BLOCK, 1);
     api = zzapp_api_table();
-    expect_group_slots(api, AAR_GROUPS_DEFINED);
+    expect_group_slots(api, AAR_GROUPS_DEFINED & ~AAR_GROUP_BLOCK);
     zzapp_test_set_groups(0u, 0);
     api = zzapp_api_table();
     expect_group_slots(api, zzapp_runtime_groups());

@@ -152,6 +152,9 @@ Probe the SDK registers before acquiring the module:
    - Bit 26 (`MW_CAP_DRAW_RESIDENT_NORMALS`) enables the two normal-bearing
      layouts below. The library must observe bits 21 and 24 as well,
      and bit 25 when using opcode 55. The wire version stays at 9.
+   - Bit 27 (`MW_CAP_SLOT_HANDLES`) allows each queued packet to name its
+     own context and physical slot. This bit belongs to MiniGL status,
+     not the global SDK capabilities. See sections 4.2 and 6.3.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -241,11 +244,13 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_reply_bytes;     /* Actual reply bytes written */
     uint32_t op_done_seq;        /* Echoed op_seq indicating completion */
     uint32_t op_reply_handle;    /* Context handle returned by CREATE */
-    uint8_t  firmware_reserved[20];
+    uint32_t work_progress;      /* Counts up while the card works (section 8.3) */
+    uint32_t slot_status[2];    /* Bit 27: result for each logical entry */
+    uint8_t  firmware_reserved[8];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     uint32_t producer_seq;       /* Submitted packet sequence */
-    uint32_t active_slot;        /* Index of slot being submitted */
+    uint32_t active_slot;        /* Last physical slot, bit 31 selects mapped entries */
     uint32_t host_generation;    /* Current host session generation */
     uint32_t op_code;            /* 0=none/submit, 1=create, 3=latest rows, 4=destroy, 5=request, 6=blit */
     uint32_t op_handle;          /* Context handle */
@@ -253,7 +258,9 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_arg2;            /* Height / card offset / Op 3 row count */
     uint32_t op_arg3;            /* Reply capacity / span total */
     uint32_t op_seq;             /* Sequence counter incremented on each synchronous op */
-    uint8_t  host_reserved[28];
+    uint32_t slot_handle[2];    /* Bit 27: context per logical entry */
+    uint32_t slot_index[2];     /* Bit 27: physical slot per logical entry */
+    uint8_t  host_reserved[12];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlock;
 ```
 
@@ -357,23 +364,31 @@ fill one while the ARM consumes the other:
 
 1. Producer (68k):
    - Starts at `producer_seq`.
-   - Selects slot `slot_idx = producer_seq % slot_count`.
+   - Selects logical entry `i = producer_seq % slot_count`. Without slot
+     mapping, the physical slot `slot_idx` is `i`. With mapping, the host
+     picks a free physical slot, excluding any unpublished direct claim.
    - Checks flow control:
      $$\text{producer\_seq} - \text{consumer\_seq} < \text{slot\_count}$$
    - If both slots are occupied, polls `consumer_seq` for a bounded time
      (see section 4.4).
    - Writes the packet into slot `slot_idx`.
    - Clears the 68k data cache for that slot.
-   - Sets `g_ctrl->producer_seq = ++producer_seq`.
+   - For mapped packets, writes `slot_handle[i]` and `slot_index[i]` and
+     sets `active_slot = 0x80000000 | slot_idx`. Keeps bit 31 set across
+     synchronous operations. The mapping mode may change only on an empty ring.
+   - Increments `producer_seq` and flushes the host block.
    - Pulses the doorbell register.
 2. Consumer (ARM core 1):
    - Reads `g_ctrl->producer_seq` in its worker loop (woken by the doorbell
      flag).
-   - While `consumer_seq < producer_seq`:
-     - Reads slot `consumer_seq % slot_count`.
+   - While `consumer_seq != producer_seq`:
+     - Computes `i = consumer_seq % slot_count`. With bit 31 set, reads
+       `slot_index[i]` and `slot_handle[i]`. Otherwise reads slot `i` and
+       uses the legacy `op_handle`.
      - Validates framing (see section 4.4).
      - Executes the commands (transform, RasterIX rendering, state updates).
-     - Sets `g_ctrl->consumer_seq = ++consumer_seq`.
+     - Writes `slot_status[i]` before incrementing `consumer_seq`. The
+       host collects the result for that handle before reusing the entry.
      - Updates `g_ctrl->completion_fence`.
 
    The window is a raw host-visible heap allocation, so its control memory
@@ -654,8 +669,8 @@ that buffer after completion; there is no fixed reply address.
 `MW_FEATURES` (request id 5, the id word alone) returns five big-endian words:
 the feature bits, the maximum texture units, the maximum cube-map size, the
 maximum anisotropy as an f32 and the maximum LOD bias as an f32. This firmware
-sets `MW_FEATURE_GL13` (bit 0) and the eight feature bits listed under
-"30.6 feature words" below, and reports 6 units, 256, 16.0 and 8.0. A reply
+sets `MW_FEATURE_GL13` (bit 0) and the feature bits listed below, and reports
+6 units, 256, 16.0 and 8.0. A reply
 shorter than 20 bytes of capacity returns `MW_STATUS_CAPACITY`. A client that
 never asks, or a peer that does not know id 5, stays on the two-unit protocol:
 every word below is emitted only after the peer has granted the bit, and the
@@ -682,8 +697,10 @@ map; Q eye or object. `MW_TEXTURE_PARAM` adds wrap modes `GL_CLAMP_TO_EDGE`,
 max level (up to 1000), and f32 bit patterns for min LOD, max LOD and max
 anisotropy. Min and max LOD accept any finite value. Max anisotropy is 1.0 to
 16.0, and the firmware samples with up to that many taps along the major
-axis (on the CPU, as RasterIX has no anisotropic filter). Border colour is
-always (0, 0, 0, 0).
+axis (on the CPU, as RasterIX has no anisotropic filter). The default border
+colour is (0, 0, 0, 0).
+[MiniGL 31 texture borders](minigl-module.md#minigl-31-texture-borders-vertex-blending-and-framebuffers)
+describes how the samplers use it.
 
 Opcodes 56, 57 and 58 (`MW_TEXTURE_CUBE_IMAGE_RAW`, `_SUB_RAW`, `_COPY`) are
 the 2D records with a face word (0..5: +X, -X, +Y, -Y, +Z, -Z) after the
@@ -720,7 +737,10 @@ dot3 ignores both the RGB and alpha scales. Cube lookups use
 the face table of GL 1.3 with clamp-to-edge inside a face (`WRAP_R` is
 stored and has no effect). Anisotropic filtering takes up to
 `ceil(rho_max / rho_min)` samples along the major axis, capped by the texture
-limit, and picks the level from `rho_max` divided by the sample count.
+limit, and picks the level from `rho_max` divided by the sample count. A
+ratio less than 1/4096 of itself above a whole number counts as that number:
+the two axes of a footprint the texture covers evenly come out of the planes
+a rounding error apart, and one sample more would read a level finer.
 Mirrored repeat mirrors the coordinate and then clamps the texel index to the
 edge. Lines and points use a one texel footprint.
 
@@ -785,6 +805,25 @@ accepts `GL_STENCIL_INDEX`.
 
 The [MiniGL module documentation](minigl-module.md#wire-features-drawn-on-the-cpu)
 describes which of these draws RasterIX takes.
+
+#### 31.0 feature words
+
+Bits 9 to 11 of `MW_FEATURES` are texture border colour, vertex blending and
+framebuffers. Bit 12 (`MW_FEATURE_RGB_RENDERBUFFER`) adds `GL_RGB8` to the
+renderbuffer formats. Send this format only if the peer reports both
+framebuffer bits.
+
+`MW_RENDERBUFFER` (opcode 65) takes four words: a nonzero name, the internal
+format, width and height. Internal format 0 deletes the renderbuffer. The base
+framebuffer feature accepts `GL_RGBA8` (`0x8058`), `GL_DEPTH_COMPONENT16`
+(`0x81A5`) and `GL_DEPTH_COMPONENT24` (`0x81A6`). With bit 12 it also accepts
+`GL_RGB8` (`0x8051`). Width and height for new storage are 1 to
+`MW_MAX_DIMENSION`. RGB8 has undefined colour contents on allocation, but
+in-bounds reads and destination-alpha blending see alpha as one.
+
+`MW_FRAMEBUFFER` (opcode 66) uses the same attachment layout with either
+colour format. See the [MiniGL module documentation](minigl-module.md#minigl-31-texture-borders-vertex-blending-and-framebuffers)
+for attachment limits.
 
 ### 5.4 Latest-frame readback (`BRIDGE_READBACK` / Op 3)
 
@@ -860,14 +899,32 @@ rendering without a full colour clear.
 
 `bridge_call(BRIDGE_TRAP, BRIDGE_CREATE, width, height)`:
 
-1. Core 1 checks the size against what RasterIX can draw into: width and
-   height from 1 to 2047 and at most 1048575 (`0xfffff`) pixels, from the
-   11-bit resolution registers and the 20-bit framebuffer index
-   (`minigl_target_size_valid()` in `minigl_renderer.h`). 1280x720 and
-   1280x800 fit; 1024x1024, 1280x1024 and 1920x1080 do not. A refused size
-   returns `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
+1. Core 1 checks the size against what RasterIX can draw into
+   (`minigl_target_size_valid()` in `minigl_renderer.h`):
+   - Width and height are 1 to 2047, from the 11-bit resolution registers.
+   - (width+4) x (height+4) is at most 2097152, so the 32-bit edge
+     functions of a triangle descriptor cannot overflow.
+   - A target of more than 1048575 (`0xfffff`) pixels, the 20-bit
+     framebuffer index, is drawn in horizontal bands of at most that many
+     pixels. Every band starts on a 2 KiB boundary of the colour, depth and
+     one-byte stencil buffers, so the width must allow such a split. The
+     bands have the same height except the last: 1280x1024 draws as
+     2 x 512 rows, 1920x1080 as 544 and 536 rows.
+
+   640x480 to 1280x800 draw in one band, 1024x1024, 1280x1024, 1600x1200
+   and 1920x1080 in two, 1680x1050 in three. 1920x1200 and 2047x2047 are
+   refused for the edge functions. 1281x1000 and 1366x768 are refused
+   because no band split keeps the 2 KiB alignment. A refused size returns
+   `MINIGL_BRIDGE_ERROR_INVALID`, the firmware logs
    `[MGL9] context WxH refused`, and `mglCreateContext()` returns NULL for
    screen and window contexts alike.
+
+   The renderer records a frame's commands once for the whole target. For a
+   banded target it sends them once per band, with the band's resolution
+   and buffer addresses, and moves each triangle into every band its
+   bounding box reaches. A triangle that crosses a band edge is sent to both
+   bands, so a banded frame costs more command words and RasterIX setup
+   than the same scene in one band.
 2. Core 1 takes one of eight wire-context entries.
 3. It builds a 32-bit handle from a context serial number, which starts at 1
    and increases with every created context, and the entry index:
@@ -889,12 +946,31 @@ rendering without a full colour clear.
 
 ### 6.3 Multiple contexts
 
-The firmware keeps up to eight contexts at once, for example for several 3D
-applications or test tools. Each context owns its GL state, render targets
-and textures. A ring packet runs on the context named by `op_handle` in the
-host block; when `op_handle` is 0 it runs on the most recently created
-context. A packet whose handle names no live context is rejected with
-`CONTEXT_LOST`.
+The 68k library keeps one context per Exec task. When several clients are
+drawing, each builds packets in its own buffer, preferably in Fast RAM.
+A semaphore protects the shared ring and synchronous reply window. It does
+not cover GL calls that only build a packet. With one client and two mapped
+slots the library can build directly in a card slot. A second client can
+use the other slot even if the first task stopped midway through a packet.
+
+With bit 27, two successive packets can target different contexts. A zero
+or stale mapped handle returns `CONTEXT_LOST` without drawing. An older
+library leaves bit 31 of `active_slot` clear. Its packets use `op_handle`,
+or the most recently created context if the handle is zero and that context
+is still open. On older modules the new library builds in RAM and drains
+the ring before changing `op_handle`. Older modules do not bind the target
+on Op 3, so the library sends `MW_SYNC` before reading a target that might
+no longer be current, for example after another program closes.
+
+Up to eight wire contexts can be open, subject to card memory. Each keeps
+its GL state, targets, command buffers, CPU textures and RasterIX texture
+pages. If the previous context has work in flight, the worker leaves the
+next client's packet in the ring and checks the fences on subsequent passes.
+Before switching, the module submits any remaining recorded commands and
+waits for their device fences. It restores the incoming state
+from the context, without uploading textures again. Consecutive packets
+from the same context can still overlap RasterIX execution. Closing either
+context leaves the other's resources intact.
 
 ### 6.4 Reset and `CONTEXT_LOST`
 
@@ -968,6 +1044,14 @@ waits in these places:
   case described in section 4.4) is already in flight.
 - `glFinish`, `glReadPixels` and a back-buffer lock: the 68k waits for the
   core 1 fence, including any presentation still in flight.
+
+Each wait, and the wait for a synchronous operation, gives up after about
+2 s (100 vertical blanks) in which the card shows no progress. Core 1 counts
+`work_progress` in the control block up after each packet it retires and
+every 16384 pixels the CPU rasterizer draws, so a frame the CPU draws for
+longer than 2 s is waited for, and a card that has stopped is not. A
+library that does not read `work_progress` gives up 2 s after the wait
+began, however busy the card is.
 
 ### 8.4 Pipeline profiling (`[MGLP]`)
 

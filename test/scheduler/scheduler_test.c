@@ -139,6 +139,78 @@ static void test_cache_clean_handshake(void)
 
 
 
+/* An app rendering the next page won't reach WFE. Even with a normal
+ * work notification pending, each new ticket needs its own interrupt. */
+static void test_scanout_wakes_rendering_app(void)
+{
+  taskq_shared_t sh;
+
+  taskq_shared_boot_init(&sh);
+  sh.core1_alive = 1U;
+  scheduler_core1_publish_host_test_bind(&sh);
+  scheduler_core1_clean_host_test_bind(&sh, 10U, 1);
+  sh.service_pending = 1U;
+  expect_int("scanout_during_render", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("scanout_interrupt", scheduler_core1_publish_host_test_doorbells(), 1U);
+  expect_u32("queued_work_preserved", sh.service_pending, 1U);
+  sh.service_pending = 0U;
+  expect_int("next_render", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("fresh_interrupt", scheduler_core1_publish_host_test_doorbells(), 2U);
+  expect_u32("no_spurious_work", sh.service_pending, 0U);
+
+  /* The first interrupt can land after the worker checked the ticket.
+   * Waking it again must not advance the ticket or extend the deadline. */
+  scheduler_core1_clean_host_test_bind(&sh, 150U, 1);
+  expect_int("late_worker", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("second_wake", scheduler_core1_publish_host_test_doorbells(), 4U);
+  expect_u32("same_ticket", sh.core1_clean_done, 3U);
+  expect_int("reset_clean", scheduler_core1_clean_dcache(), 0);
+  expect_u32("reset_no_interrupt", scheduler_core1_publish_host_test_doorbells(), 4U);
+}
+
+static void test_scanout_clean_handshake(void)
+{
+  taskq_shared_t sh;
+
+  taskq_shared_boot_init(&sh);
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 1);
+  expect_int("absent_worker_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  expect_int("absent_worker_needs_no_reset", scheduler_core1_clean_dcache(), 0);
+  sh.core1_alive = 1U;
+  sh.core1_current_slot = 0;
+  expect_int("task_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_current_slot = -1;
+  sh.core1_restart_request = 1U;
+  expect_int("restart_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_restart_request = 0U;
+  sh.core1_park_request = 1U;
+  expect_int("park_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_park_request = 0U;
+  expect_u32("busy_worker_no_wait", scheduler_core1_clean_host_test_elapsed(), 0U);
+
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 0);
+  expect_int("no_reply_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  expect_u32("scanout_wait_bounded", scheduler_core1_clean_host_test_elapsed(),
+             SCHED_SCANOUT_CLEAN_WAIT_US);
+  /* The first reply arrives on the last poll of the second frame. It
+   * cannot cover dirty data written between the two frames. */
+  scheduler_core1_clean_host_test_bind(&sh, SCHED_SCANOUT_CLEAN_WAIT_US, 1);
+  expect_int("late_reply_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  scheduler_core1_clean_host_test_bind(&sh, SCHED_SCANOUT_CLEAN_WAIT_US, 1);
+  expect_int("fresh_reply_at_deadline", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("two_flushes", sh.core1_clean_done, 2U);
+
+  sh.core1_clean_request = sh.core1_clean_done = UINT32_MAX;
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 1);
+  expect_int("ticket_wrap", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("wrapped_reply", sh.core1_clean_done, 0U);
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 0);
+  expect_int("late_before_reset", scheduler_core1_try_clean_dcache(), 0);
+  scheduler_core1_clean_host_test_bind(&sh, 20U, 1);
+  expect_int("reset_needs_fresh_flush", scheduler_core1_clean_dcache(), 0);
+  expect_u32("reset_acknowledged", sh.core1_clean_done, 2U);
+}
+
 static void test_enqueue_fills_and_queues(void)
 {
   taskq_t q;
@@ -837,6 +909,8 @@ int main(void)
   test_mixed_publications_coalesce_doorbells();
 #endif
   test_cache_clean_handshake();
+  test_scanout_clean_handshake();
+  test_scanout_wakes_rendering_app();
   test_enqueue_fills_and_queues();
   test_enqueue_full_returns_minus1();
   test_enqueue_copies_op_params();

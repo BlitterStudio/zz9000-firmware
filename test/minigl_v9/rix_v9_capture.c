@@ -1395,6 +1395,12 @@ static uint32_t scene_texture_cap(const char *name)
                RIX_DRV_TEXTURE_CAP_COMBINE | RIX_DRV_TEXTURE_CAP_TRILINEAR;
     if (strcmp(name, "texel_la") == 0)
         return RIX_DRV_TEXTURE_CAP_TEXEL_LA;
+    if (strcmp(name, "blend_equation") == 0)
+        return RIX_DRV_TEXTURE_CAP_BLEND_EQUATION;
+    if (strcmp(name, "color_mask") == 0)
+        return RIX_DRV_TEXTURE_CAP_COLOR_MASK;
+    if (strcmp(name, "wide_texture") == 0)
+        return RIX_DRV_TEXTURE_CAP_LOD;
     if (scene_reports_lod(name))
         return RIX_DRV_TEXTURE_CAP_WRAP | RIX_DRV_TEXTURE_CAP_LOD;
     return scene_reports_wrap(name) ? RIX_DRV_TEXTURE_CAP_WRAP : 0U;
@@ -1918,9 +1924,9 @@ static void submit_glquake_alias(mw_ctx *c)
     put_texture_stage(&q, 1U, 0U, 0U, 0x1e01U);
     put_texture_stage(&q, 0U, GLQUAKE_ALIAS_TEXTURE, 1U, 0x2100U);
     /* Polygon offset draws on RasterIX. Fog does not here: this scene loads
-     * no projection, so the clip w is not an eye distance and fog (density 0
-     * changes no colour) hands this draw and the rest of the frame to the
-     * CPU. */
+     * no projection, which is orthographic, and the model's centre lies at
+     * another eye distance than its rim, so fog (density 0 changes no colour)
+     * hands this draw and the rest of the frame to the CPU. */
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
     put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
@@ -1936,7 +1942,8 @@ static void submit_glquake_alias(mw_ctx *c)
     mw_put_be32(q + 12, 12U);
     q += 16;
 #define ALIAS_VERTEX(px, py, s, t, r, g, b) \
-    put_vertex(&q, px, py, -0.4f, r, g, b, 1.0f, s, t, 0.0f, 0.0f)
+    put_vertex(&q, px, py, (px) == 0.0f && (py) == 0.0f ? -0.45f : -0.4f, r, g, b, 1.0f, s, t, \
+               0.0f, 0.0f)
     ALIAS_VERTEX(0.0f, 0.55f, 0.5f, 0.0625f, 1.0f, 0.9f, 0.8f);
     ALIAS_VERTEX(-0.34f, -0.2f, 0.0625f, 0.9375f, 0.7f, 0.8f, 1.0f);
     ALIAS_VERTEX(0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 1.0f, 1.0f);
@@ -2044,6 +2051,14 @@ static void submit_glquake_like(mw_ctx *c)
  * without flat shading (RasterIX draws a draw without the secondary colour
  * smooth whatever the shade model).  It shows the difference between the CPU
  * and RasterIX frames that the second pass does not cause.
+ *
+ * SCENE secondary_less: secondary_light with LESS, which RasterIX draws the
+ * other way round: per triangle the secondary colour first, with no depth
+ * write, then the quad added with ONE, ONE, both with LESS against the same
+ * stored depth.  The flat quad is then drawn once more where it is,
+ * untextured: every fragment ties with the stored depth and fails LESS, so
+ * the frame must not change.  An EQUAL second pass would have added its
+ * secondary colour there.
  */
 #define SECONDARY_TEXTURE 1U
 #define SECONDARY_DRAWS 3U
@@ -2128,7 +2143,7 @@ static void put_lit_quad(uint8_t **cursor, float x0, float y0, float x1, float y
     *cursor = q;
 }
 
-static void submit_secondary_light(mw_ctx *c, int separate)
+static void submit_secondary_light(mw_ctx *c, int separate, int less)
 {
     static uint8_t upload[32 * 1024];
     static uint8_t draw[8192];
@@ -2150,7 +2165,7 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     packet_finish(upload, q);
     assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
 
-    q = packet_init(draw, 17);
+    q = packet_init(draw, less ? 20U : 17U);
     mw_put_be32(q, MW_CLEAR);
     mw_put_be32(q + 4, 24U);
     mw_put_be32(q + 8, 3U);
@@ -2161,7 +2176,7 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     mw_put_bef(q + 28, 1.0f);
     q += 32;
     put_state_u32(&q, MW_DEPTH_TEST, 1U);
-    put_state_u32(&q, MW_DEPTH_FUNC, 0x0203U);
+    put_state_u32(&q, MW_DEPTH_FUNC, less ? 0x0201U : 0x0203U);
     put_state_u32(&q, MW_DEPTH_MASK, 1U);
     put_secondary_lighting(&q, separate);
     /* Smooth, far. */
@@ -2175,6 +2190,12 @@ static void submit_secondary_light(mw_ctx *c, int separate)
     put_state_u32(&q, MW_SHADE_MODEL, 0x1d01U);
     put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 1U, 0x2100U);
     put_lit_quad(&q, 0.35f, -0.7f, 0.9f, 0.5f, 0.0f);
+    if (less) {
+        /* The flat quad again, untextured: every fragment ties and fails. */
+        put_state_u32(&q, MW_SHADE_MODEL, 0x1d00U);
+        put_texture_stage(&q, 0U, SECONDARY_TEXTURE, 0U, 0x2100U);
+        put_lit_quad(&q, -0.5f, -0.3f, 0.3f, 0.8f, -0.2f);
+    }
     packet_finish(draw, q);
     assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
     (void)minigl_raster_finish();
@@ -2717,6 +2738,430 @@ static void submit_trilinear(mw_ctx *c, int baseline)
     (void)minigl_raster_finish();
 }
 
+/*
+ * SCENE blend_equation: the five blend equations over a varied destination.
+ * A smooth opaque quad covers the middle of a coloured clear, then five
+ * vertical strips blend over it with GL_FUNC_ADD (SRC_ALPHA,
+ * ONE_MINUS_SRC_ALPHA), GL_FUNC_SUBTRACT (SRC_ALPHA, ONE), GL_FUNC_REVERSE_SUBTRACT
+ * (ONE, ONE, as the Demo Party's dark glass), GL_MIN and GL_MAX (ONE, ONE, as
+ * its copper bars). Every corner of a strip has its own colour and alpha. A
+ * last quad is drawn with blending off and GL_MAX still set: the equation
+ * does not apply to it. The image reports BLEND_EQUATION, so every draw is a
+ * RasterIX draw.
+ */
+#define BLEND_EQUATION_DRAWS 7U
+
+static void put_colour_quad(uint8_t **cursor, float x0, float y0, float x1, float y1,
+                            const float (*rgba)[4])
+{
+    static const unsigned corner[6] = { 0U, 1U, 2U, 0U, 2U, 3U };
+    const float x[4] = { x0, x1, x1, x0 };
+    const float y[4] = { y0, y0, y1, y1 };
+    unsigned i;
+
+    put_object_header(cursor, 4U, 6U);
+    for (i = 0U; i < 6U; ++i) {
+        const unsigned k = corner[i];
+
+        put_vertex(cursor, x[k], y[k], 0.0f, rgba[k][0], rgba[k][1], rgba[k][2], rgba[k][3],
+                   0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+static void submit_blend_equation(mw_ctx *c)
+{
+    static uint8_t packet[16384];
+    static const float base[4][4] = {
+        { 0.9f, 0.1f, 0.3f, 1.0f }, { 0.2f, 0.8f, 0.1f, 1.0f },
+        { 0.1f, 0.3f, 0.95f, 1.0f }, { 0.6f, 0.6f, 0.6f, 1.0f }
+    };
+    static const float strip[4][4] = {
+        { 0.7f, 0.2f, 0.5f, 0.25f }, { 0.1f, 0.9f, 0.4f, 0.9f },
+        { 0.5f, 0.5f, 0.05f, 0.6f }, { 0.95f, 0.35f, 0.8f, 0.1f }
+    };
+    static const float plain[4][4] = {
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f },
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f }
+    };
+    static const struct {
+        uint32_t equation, source, destination;
+    } strips[5] = {
+        { 0x8006U, 0x0302U, 0x0303U },
+        { 0x800aU, 0x0302U, 1U },
+        { 0x800bU, 1U, 1U },
+        { 0x8007U, 1U, 1U },
+        { 0x8008U, 1U, 1U },
+    };
+    uint8_t *q = packet_init(packet, 3U + 3U * 5U + 2U);
+    unsigned index;
+
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.15f);
+    mw_put_bef(q + 16, 0.45f);
+    mw_put_bef(q + 20, 0.7f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_colour_quad(&q, -0.95f, -0.7f, 0.95f, 0.7f, base);
+    put_state_u32(&q, MW_BLEND, 1U);
+    for (index = 0U; index < 5U; ++index) {
+        const float x0 = -0.9f + 0.36f * (float)index;
+
+        put_blend_factors(&q, strips[index].source, strips[index].destination);
+        put_state_u32(&q, MW_BLEND_EQUATION, strips[index].equation);
+        put_colour_quad(&q, x0, -0.9f, x0 + 0.3f, 0.9f, strip);
+    }
+    put_state_u32(&q, MW_BLEND, 0U);
+    put_colour_quad(&q, -0.2f, -0.15f, 0.2f, 0.15f, plain);
+    assert((size_t)(q - packet) <= sizeof(packet));
+    packet_finish(packet, q);
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/*
+ * SCENE color_mask: colour masks that keep some of red, green and blue. A
+ * smooth opaque quad covers the middle of a coloured clear, then eight
+ * vertical strips with their own colour and alpha at every corner are drawn
+ * over it, each with a colour mask: red, green or blue alone, red and green,
+ * green and blue, red and blue (no blending), and red and blue and green alone
+ * with SRC_ALPHA, ONE_MINUS_SRC_ALPHA blending. A last quad is drawn with the
+ * full mask and blending off. The image reports COLOR_MASK, so every draw is
+ * a RasterIX draw. A masked component keeps the destination's RGB565 value,
+ * so the unblended strips match the CPU frame exactly where the colour
+ * interpolation does.
+ */
+#define COLOR_MASK_DRAWS 10U
+
+static void submit_color_mask(mw_ctx *c)
+{
+    static uint8_t packet[16384];
+    static const float base[4][4] = {
+        { 0.9f, 0.1f, 0.3f, 1.0f }, { 0.2f, 0.8f, 0.1f, 1.0f },
+        { 0.1f, 0.3f, 0.95f, 1.0f }, { 0.6f, 0.6f, 0.6f, 1.0f }
+    };
+    static const float strip[4][4] = {
+        { 0.7f, 0.2f, 0.5f, 0.25f }, { 0.1f, 0.9f, 0.4f, 0.9f },
+        { 0.5f, 0.5f, 0.05f, 0.6f }, { 0.95f, 0.35f, 0.8f, 0.1f }
+    };
+    static const float plain[4][4] = {
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f },
+        { 0.3f, 0.3f, 0.3f, 1.0f }, { 0.3f, 0.3f, 0.3f, 1.0f }
+    };
+    static const struct {
+        uint32_t mask[4];
+        uint32_t blend;
+    } strips[8] = {
+        { { 1U, 0U, 0U, 1U }, 0U }, { { 0U, 1U, 0U, 1U }, 0U },
+        { { 0U, 0U, 1U, 1U }, 0U }, { { 1U, 1U, 0U, 1U }, 0U },
+        { { 0U, 1U, 1U, 1U }, 0U }, { { 1U, 0U, 1U, 1U }, 0U },
+        { { 1U, 0U, 1U, 1U }, 1U }, { { 0U, 1U, 0U, 0U }, 1U },
+    };
+    static const uint32_t full[4] = { 1U, 1U, 1U, 1U };
+    uint8_t *q = packet_init(packet, 2U + 4U * 8U + 3U);
+    unsigned index;
+
+    mw_put_be32(q, MW_CLEAR);
+    mw_put_be32(q + 4, 24U);
+    mw_put_be32(q + 8, 3U);
+    mw_put_bef(q + 12, 0.15f);
+    mw_put_bef(q + 16, 0.45f);
+    mw_put_bef(q + 20, 0.7f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_colour_quad(&q, -0.95f, -0.7f, 0.95f, 0.7f, base);
+    for (index = 0U; index < 8U; ++index) {
+        const float x0 = -0.9f + 0.225f * (float)index;
+
+        put_state_u32(&q, MW_BLEND, strips[index].blend);
+        put_blend_factors(&q, 0x0302U, 0x0303U);
+        put_state_words(&q, MW_COLOR_MASK, strips[index].mask, 4U);
+        put_colour_quad(&q, x0, -0.9f, x0 + 0.2f, 0.9f, strip);
+    }
+    put_state_words(&q, MW_COLOR_MASK, full, 4U);
+    put_state_u32(&q, MW_BLEND, 0U);
+    put_colour_quad(&q, -0.2f, -0.15f, 0.2f, 0.15f, plain);
+    assert((size_t)(q - packet) <= sizeof(packet));
+    packet_finish(packet, q);
+    assert(mw_host_submit(c, packet, (uint32_t)(q - packet)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/*
+ * SCENE wide_repeat: GLBench 1.0's lake, a receding quad whose texture
+ * repeats 24 times across and 40 times into the distance (w from 1 near to 20
+ * far), more than the TMU can interpolate in one triangle.  The texture is one
+ * period of a smooth pattern on both axes, filtered linearly, so a sample a
+ * little off its place changes the colour a little and a wrong repeat shows.
+ * The backend draws each triangle as several descriptors, each cut to a
+ * rectangle with its coordinates centred there; the capture asserts one
+ * RasterIX draw and no CPU draw.
+ */
+static void put_vertex_w(uint8_t **cursor, float x, float y, float w, float s, float t)
+{
+    uint8_t *q = *cursor;
+
+    put_vertex(cursor, x * w, y * w, 0.0f, 0.9f, 0.95f, 1.0f, 1.0f, s, t, 0.0f, 0.0f);
+    mw_put_bef(q + 12, w);
+}
+
+static void submit_wide_repeat(mw_ctx *c)
+{
+    enum { N = 16 };
+    static uint8_t upload[8 * 1024];
+    static uint8_t draw[4096];
+    static const float pattern[N] = {
+        0.50f, 0.69f, 0.85f, 0.96f, 1.00f, 0.96f, 0.85f, 0.69f,
+        0.50f, 0.31f, 0.15f, 0.04f, 0.00f, 0.04f, 0.15f, 0.31f
+    };
+    uint8_t texels[N * N * 4];
+    uint8_t *q = packet_init(upload, 5U);
+    unsigned x, y;
+
+    for (y = 0U; y < N; ++y)
+        for (x = 0U; x < N; ++x) {
+            uint8_t *p = texels + (y * N + x) * 4U;
+
+            p[0] = (uint8_t)(40.0f + 180.0f * pattern[x]);
+            p[1] = (uint8_t)(40.0f + 180.0f * pattern[y]);
+            p[2] = (uint8_t)(60.0f + 120.0f * pattern[(x + y) % N]);
+            p[3] = 255U;
+        }
+    put_texture_image(&q, 1U, N, N, texels);
+    put_texture_filter(&q, 1U, 0x2801U, 0x2601U);
+    put_texture_filter(&q, 1U, 0x2800U, 0x2601U);
+    put_texture_filter(&q, 1U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+    put_texture_filter(&q, 1U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+
+    q = packet_init(draw, 3U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 1U, 1U, 0x2100U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, -0.95f, -0.95f, 1.0f, -12.0f, 0.3f);
+    put_vertex_w(&q, 0.95f, -0.95f, 1.0f, 12.0f, 0.3f);
+    put_vertex_w(&q, 0.25f, 0.1f, 20.0f, 12.0f, 40.3f);
+    put_vertex_w(&q, -0.95f, -0.95f, 1.0f, -12.0f, 0.3f);
+    put_vertex_w(&q, 0.25f, 0.1f, 20.0f, 12.0f, 40.3f);
+    put_vertex_w(&q, -0.25f, 0.1f, 20.0f, -12.0f, 40.3f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/*
+ * SCENE wide_texture: textures above 256 texels, drawn from tiles.  Across
+ * the top, a 1024 x 32 band of single texels (GLBench 1.0's tex.wide: yellow
+ * and blue alternating on both axes, under a gradient that differs per
+ * column) drawn 1:1 from texel 200 on, nearest and clamped.  Below it, three
+ * quads in one draw under a 1024 x 32 texture with its whole chain, each level
+ * its own smooth pattern and tint, GL_LINEAR_MIPMAP_NEAREST with GL_LINEAR,
+ * repeating: magnified (level 0, from windows), at about 2.6 texels a pixel
+ * (level 1, from windows of the 512-texel level) and at about 10 (level 3,
+ * from the tile of the whole texture at level 2).  The quads are not in
+ * perspective: the CPU renderer takes the level from its texture gradient
+ * along the pixel axes and RasterIX from the step to the diagonal neighbour,
+ * and on a receding floor the two pick different levels in places, tiles or
+ * not.  (One wire packet holds 256 KiB, so no texture here is larger.)  The
+ * capture asserts two RasterIX draws and no CPU draw.
+ */
+static void put_texture_level(uint8_t **cursor, uint32_t name, unsigned level,
+                              unsigned width, unsigned height, const uint8_t *rgba)
+{
+    uint8_t *q = *cursor;
+
+    put_texture_image(cursor, name, width, height, rgba);
+    mw_put_be32(q + 12, level);
+}
+
+static void submit_wide_texture(mw_ctx *c)
+{
+    enum { BAND_W = 1024, BAND_H = 32, FLOOR_W = 1024, FLOOR_H = 32 };
+    static uint8_t texels[BAND_W * BAND_H * 4];
+    static uint8_t upload[BAND_W * BAND_H * 4 + 4096];
+    static uint8_t draw[4096];
+    uint8_t *q;
+    unsigned x, y, level;
+    float left = -1.0f, right = 1.0f;
+    float top = 1.0f - 2.0f * 8.0f / (float)HEIGHT, bottom = 1.0f - 2.0f * 40.0f / (float)HEIGHT;
+
+    for (y = 0U; y < BAND_H; ++y)
+        for (x = 0U; x < BAND_W; ++x) {
+            uint8_t *p = texels + (y * BAND_W + x) * 4U;
+            int yellow = ((x + y) & 1U) != 0U;
+
+            p[0] = (uint8_t)(yellow ? 255U : 0U);
+            p[1] = (uint8_t)(yellow ? 255U - x / 4U : x / 4U);
+            p[2] = (uint8_t)(yellow ? y * 2U : 255U);
+            p[3] = 255U;
+        }
+    q = packet_init(upload, 5U);
+    put_texture_image(&q, 2U, BAND_W, BAND_H, texels);
+    put_texture_filter(&q, 2U, 0x2801U, 0x2600U);
+    put_texture_filter(&q, 2U, 0x2800U, 0x2600U);
+    put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_S, 0x2900U);
+    put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_T, 0x2900U);
+    packet_finish(upload, q);
+    assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    for (level = 0U; ((unsigned)FLOOR_W >> level) != 0U; ++level) {
+        unsigned width = (unsigned)FLOOR_W >> level;
+        unsigned height = (unsigned)FLOOR_H >> level;
+
+        height = height != 0U ? height : 1U;
+
+        for (y = 0U; y < height; ++y)
+            for (x = 0U; x < width; ++x) {
+                uint8_t *p = texels + (y * width + x) * 4U;
+                float u = (float)x / (float)width, v = (float)y / (float)height;
+
+                p[0] = (uint8_t)(60.0f + 150.0f * (0.5f + 0.5f * sinf(6.2832f * 3.0f * u)));
+                p[1] = (uint8_t)(60.0f + 150.0f * (0.5f + 0.5f * sinf(6.2832f * 5.0f * v)));
+                p[2] = (uint8_t)(20U * level + 40U);
+                p[3] = 255U;
+            }
+        q = packet_init(upload, level == 0U ? 5U : 1U);
+        put_texture_level(&q, 3U, level, width, height, texels);
+        if (level == 0U) {
+            put_texture_filter(&q, 3U, 0x2801U, 0x2701U);
+            put_texture_filter(&q, 3U, 0x2800U, 0x2601U);
+            put_texture_filter(&q, 3U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+            put_texture_filter(&q, 3U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+        }
+        packet_finish(upload, q);
+        assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    }
+
+    q = packet_init(draw, 5U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 2U, 1U, 0x1e01U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, left, bottom, 1.0f, 200.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, bottom, 1.0f, 840.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, top, 1.0f, 840.0f / BAND_W, 0.0f);
+    put_vertex_w(&q, left, bottom, 1.0f, 200.0f / BAND_W, 1.0f);
+    put_vertex_w(&q, right, top, 1.0f, 840.0f / BAND_W, 0.0f);
+    put_vertex_w(&q, left, top, 1.0f, 200.0f / BAND_W, 0.0f);
+    put_texture_stage(&q, 0U, 3U, 1U, 0x2100U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 18U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 18U);
+    q += 16;
+    {
+        /* Rows (pixels from the top) and coordinates of the three quads. */
+        static const float quads[3][6] = {
+            { 60.0f, 180.0f, 0.1037f, 0.0213f, 0.4129f, 1.6031f },
+            { 190.0f, 310.0f, 0.0119f, 0.0071f, 1.6337f, 7.5013f },
+            { 320.0f, 440.0f, 0.0311f, 0.0157f, 6.2273f, 30.0117f },
+        };
+        unsigned i;
+
+        for (i = 0U; i < 3U; ++i) {
+            float y0 = 1.0f - 2.0f * quads[i][0] / (float)HEIGHT;
+            float y1 = 1.0f - 2.0f * quads[i][1] / (float)HEIGHT;
+
+            put_vertex_w(&q, -1.0f, y1, 1.0f, quads[i][2], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y1, 1.0f, quads[i][4], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y0, 1.0f, quads[i][4], quads[i][3]);
+            put_vertex_w(&q, -1.0f, y1, 1.0f, quads[i][2], quads[i][5]);
+            put_vertex_w(&q, 1.0f, y0, 1.0f, quads[i][4], quads[i][3]);
+            put_vertex_w(&q, -1.0f, y0, 1.0f, quads[i][2], quads[i][3]);
+        }
+    }
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
+/*
+ * SCENE filter_split: GLBench's tex.filter.nearest floor.  A 64 x 64 texture
+ * with its whole chain, each texel of level 0 its own colour, GL_NEAREST for
+ * minification and GL_LINEAR for magnification, repeating, on a quad that
+ * fills the target with w 1 at the bottom and 8 at the top and the texture
+ * once across it.  The CPU renderer magnifies over most of it and minifies
+ * in the rows near the top, so RasterIX draws it in rectangles of either
+ * filter (MiniGLRixFilterSplit).  The capture asserts one RasterIX draw and no
+ * CPU draw.
+ */
+static void submit_filter_split(mw_ctx *c)
+{
+    enum { SIZE = 64 };
+    static uint8_t texels[SIZE * SIZE * 4];
+    static uint8_t upload[SIZE * SIZE * 4 + 4096];
+    static uint8_t draw[4096];
+    uint8_t *q;
+    unsigned x, y, level;
+
+    for (level = 0U; ((unsigned)SIZE >> level) != 0U; ++level) {
+        unsigned size = (unsigned)SIZE >> level;
+
+        for (y = 0U; y < size; ++y)
+            for (x = 0U; x < size; ++x) {
+                uint8_t *p = texels + (y * size + x) * 4U;
+
+                p[0] = (uint8_t)(x * 4U);
+                p[1] = (uint8_t)(y * 4U);
+                p[2] = (uint8_t)(((x ^ y) & 1U) != 0U ? 255U - 30U * level : 40U * level);
+                p[3] = 255U;
+            }
+        q = packet_init(upload, level == 0U ? 5U : 1U);
+        put_texture_level(&q, 2U, level, size, size, texels);
+        if (level == 0U) {
+            put_texture_filter(&q, 2U, 0x2801U, 0x2600U);
+            put_texture_filter(&q, 2U, 0x2800U, 0x2601U);
+            put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_S, 0x2901U);
+            put_texture_filter(&q, 2U, MW_GL_TEXTURE_WRAP_T, 0x2901U);
+        }
+        packet_finish(upload, q);
+        assert(mw_host_submit(c, upload, (uint32_t)(q - upload)) == MW_STATUS_OK);
+    }
+
+    q = packet_init(draw, 3U);
+    mw_put_be32(q, MW_CLEAR); mw_put_be32(q + 4, 24);
+    mw_put_be32(q + 8, 3);
+    mw_put_bef(q + 12, 0.08f); mw_put_bef(q + 16, 0.07f); mw_put_bef(q + 20, 0.15f);
+    mw_put_bef(q + 24, 1.0f);
+    mw_put_bef(q + 28, 1.0f);
+    q += 32;
+    put_texture_stage(&q, 0U, 2U, 1U, 0x1e01U);
+    mw_put_be32(q, MW_DRAW_OBJECT);
+    mw_put_be32(q + 4, 8U + 6U * 76U);
+    mw_put_be32(q + 8, 4U);
+    mw_put_be32(q + 12, 6U);
+    q += 16;
+    put_vertex_w(&q, -1.0f, -1.0f, 1.0f, 0.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, -1.0f, 1.0f, 1.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, 1.0f, 8.0f, 1.0f, 1.0f);
+    put_vertex_w(&q, -1.0f, -1.0f, 1.0f, 0.0f, 0.0f);
+    put_vertex_w(&q, 1.0f, 1.0f, 8.0f, 1.0f, 1.0f);
+    put_vertex_w(&q, -1.0f, 1.0f, 8.0f, 0.0f, 1.0f);
+    packet_finish(draw, q);
+    assert(mw_host_submit(c, draw, (uint32_t)(q - draw)) == MW_STATUS_OK);
+    (void)minigl_raster_finish();
+}
+
 static void run_scene(const char *name, mw_ctx *c)
 {
     if (strcmp(name, "blended_quad") == 0) submit_blended_quad(c);
@@ -2730,14 +3175,20 @@ static void run_scene(const char *name, mw_ctx *c)
     else if (strcmp(name, "combine_ext") == 0) submit_combine_ext(c);
     else if (strcmp(name, "texel_la") == 0) submit_texel_la(c);
     else if (strcmp(name, "glquake_like") == 0) submit_glquake_like(c);
-    else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1);
-    else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0);
+    else if (strcmp(name, "secondary_light") == 0) submit_secondary_light(c, 1, 0);
+    else if (strcmp(name, "secondary_light_single") == 0) submit_secondary_light(c, 0, 0);
+    else if (strcmp(name, "secondary_less") == 0) submit_secondary_light(c, 1, 1);
     else if (strcmp(name, "trilinear") == 0) submit_trilinear(c, 0);
     else if (strcmp(name, "trilinear_base") == 0) submit_trilinear(c, 1);
     else if (strcmp(name, "cube_faces") == 0) submit_cube_faces(c);
     else if (strcmp(name, "flat_shading") == 0) submit_flat_shading(c);
     else if (strcmp(name, "replace_rgb_alpha") == 0) submit_replace_rgb_alpha(c);
     else if (strcmp(name, "replace_rgb_border") == 0) submit_replace_rgb_border(c);
+    else if (strcmp(name, "blend_equation") == 0) submit_blend_equation(c);
+    else if (strcmp(name, "color_mask") == 0) submit_color_mask(c);
+    else if (strcmp(name, "wide_repeat") == 0) submit_wide_repeat(c);
+    else if (strcmp(name, "wide_texture") == 0) submit_wide_texture(c);
+    else if (strcmp(name, "filter_split") == 0) submit_filter_split(c);
     else assert(!"unknown scene");
 }
 
@@ -2870,9 +3321,9 @@ static void capture_scene(const char *directory, const char *name)
     assert(snprintf(path, sizeof(path), "%s/ddr.hex", directory) > 0);
     write_ddr(path, &model);
     if (strcmp(name, "glquake_like") == 0) {
-        /* One accelerated world draw, then fog without a perspective
-         * projection hands the alias model and everything after it to the
-         * CPU for the frame. */
+        /* One accelerated world draw, then fog across eye distances under
+         * an orthographic projection hands the alias model and everything
+         * after it to the CPU for the frame. */
         assert(model.submitted_count == 1U);
         assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_raster_draws_software() == 3U);
@@ -2888,9 +3339,36 @@ static void capture_scene(const char *directory, const char *name)
         assert(minigl_raster_draws_software() == 0U);
         assert(count_wrap_texture_words(&model) == quads);
     }
-    if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0) {
+    if (strcmp(name, "blend_equation") == 0) {
         /* Every quad is a RasterIX draw, none a CPU draw. */
-        assert(minigl_raster_draws_hardware() == SECONDARY_DRAWS);
+        assert(minigl_raster_draws_hardware() == BLEND_EQUATION_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "color_mask") == 0) {
+        /* Every quad is a RasterIX draw, none a CPU draw. */
+        assert(minigl_raster_draws_hardware() == COLOR_MASK_DRAWS);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "wide_repeat") == 0) {
+        /* The lake is one RasterIX draw, not a CPU draw. */
+        assert(minigl_raster_draws_hardware() == 1U);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "wide_texture") == 0) {
+        /* The band and the floor are RasterIX draws, not CPU draws. */
+        assert(minigl_raster_draws_hardware() == 2U);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "filter_split") == 0) {
+        /* The floor is one RasterIX draw, not a CPU draw. */
+        assert(minigl_raster_draws_hardware() == 1U);
+        assert(minigl_raster_draws_software() == 0U);
+    }
+    if (strcmp(name, "secondary_light") == 0 || strcmp(name, "secondary_light_single") == 0 ||
+        strcmp(name, "secondary_less") == 0) {
+        /* Every quad is a RasterIX draw, none a CPU draw. */
+        assert(minigl_raster_draws_hardware() ==
+               SECONDARY_DRAWS + (strcmp(name, "secondary_less") == 0 ? 1U : 0U));
         assert(minigl_raster_draws_software() == 0U);
     }
     if (scene_reports_lod(name)) {
@@ -3062,9 +3540,11 @@ int main(int argc, char **argv)
 {
     static const char *const scenes[] = {
         "blended_quad", "gears", "textured_lightmap", "plain_textured", "secondary_light",
-        "secondary_light_single", "wrap_mirror", "wrap_border", "glquake_like", "lod_levels",
+        "secondary_light_single", "secondary_less", "wrap_mirror", "wrap_border",
+        "glquake_like", "lod_levels",
         "mip_levels", "combine_ext", "texel_la", "trilinear", "trilinear_base",
-        "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border"
+        "cube_faces", "flat_shading", "replace_rgb_alpha", "replace_rgb_border",
+        "blend_equation", "color_mask", "wide_repeat", "wide_texture", "filter_split"
     };
     size_t index;
 

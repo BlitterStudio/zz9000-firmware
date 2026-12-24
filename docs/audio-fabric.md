@@ -28,7 +28,11 @@ a bounded period for each live slot, accumulates samples in `int32_t`, clamps
 the mix once to S16, flushes the completed TX period, and tracks each slot's
 retirement and underrun state. A late, paused, absent, or malformed source
 contributes silence for that period. Its underrun counter changes without
-blocking the other slots.
+blocking the other slots. When another slot fills that period, it plays,
+and a source that was owed audio but held less than a period (neither done
+nor faulted) also gets its `underrun` callback for it: an AAR app ring
+counts it in its underrun word. When no slot fills the period, the frontier
+stays where it is and the callback comes from the frontier restart below.
 
 `audio_fabric_isr_seq()` returns a nonzero period ID during the interrupt
 and zero during main-loop priming. Catch-up snapshots within an interrupt
@@ -474,8 +478,8 @@ make -C ZZ9000_proto.sdk/ZZ9000OS EXTRA_CFLAGS='-DAUDIO_FABRIC_BENCH'
 
 `audio_fabric_bench_poll()` runs from the main loop and prints one aggregate
 block per second. The ISR does not print. The report uses ARM global-timer
-ticks. `COUNTS_PER_SECOND` is half the 666.67 MHz core clock, so two ticks
-equal one CPU cycle.
+ticks. `COUNTS_PER_SECOND` stays at 333,333,343 logical ticks per second
+at every CPU speed. At 667 MHz one tick spans two CPU cycles.
 
 | Report row | Measured region |
 | --- | --- |

@@ -22,6 +22,7 @@
 #if defined(MINIGL_MODULE)
 #include "zzm_runtime.h"
 #endif
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -397,17 +398,13 @@ static uint32_t mw_palette_get(uint32_t index)
 
 int mw_rix_abort_engines(void);
 static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address);
-static mw_ctx *g_raster_texture_context;
-#if MW_LAZY_TARGET
-static mw_ctx *g_target_deferred_ctx;
-static int mw_ctx_owns_current_target(const mw_ctx *c);
-static void mw_ctx_release_deferred_raster(const mw_ctx *other);
-#endif
-/* The context whose command buffers and targets the RasterIX backend uses. */
-static mw_ctx *g_rix_platform_ctx;
+/* Only this context may have recorded or submitted RasterIX work. */
+static mw_ctx *g_raster_context;
 static mw_ctx *g_active_contexts;
 static void mw_rix_quarantine(mw_ctx *c);
-static int mw_ctx_restore_textures(mw_ctx *c);
+static int mw_ctx_replace_rix_target(void *context, MiniGLRasterBuffers *replacement);
+static int mw_ctx_cpu_fallback_target(void *context, const MiniGLRasterBuffers *source,
+                                      MiniGLRasterBuffers *replacement);
 static void mw_ctx_free_cpu_attachments(mw_ctx *c);
 #if defined(MINIGL_MODULE)
 static void mw_context_select_allocation_owner(const mw_ctx *c)
@@ -429,7 +426,7 @@ static uintptr_t mw_stencil_address(const mw_ctx *c)
     return c->stencil != NULL ? (uintptr_t)c->stencil + MW_RIX_TARGET_ALIGNMENT : 0U;
 }
 
-#if MW_CONTEXT_CARD_POOL || defined(MINIGL_MODULE)
+#if defined(MINIGL_RASTERIX) && defined(MINIGL_MODULE)
 static uint32_t mw_rix_owner_for_address(void *context, uintptr_t address)
 {
     mw_ctx *c;
@@ -529,7 +526,7 @@ static void *mw_context_alloc_uninitialized(mw_ctx *c, uint32_t bytes,
 #endif
 }
 
-#if defined(MINIGL_MODULE)
+#if defined(MINIGL_RASTERIX) && defined(MINIGL_MODULE)
 /* RasterIX command buffers: CPU-written, read only by the device. Take them
  * from the firmware's outer non-cacheable ring window when it has room, and
  * from the ordinary heap otherwise (no window, a full one, older firmware).
@@ -579,6 +576,25 @@ static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address)
         free(((void **)memory)[-1]);
 #endif
 }
+
+/* Off-screen attachments never go to RasterIX, but their pool pages can be
+ * returned to an allocation which does. Discard dirty CPU lines on release. */
+static void mw_context_free_image(mw_ctx *c, void *memory, uint32_t *address, uint32_t bytes)
+{
+#if MW_CONTEXT_CARD_POOL || (defined(__arm__) && defined(MINIGL_MODULE))
+    if (memory)
+        minigl_platform_cache_invalidate(NULL, (uintptr_t)memory, bytes);
+#else
+    (void)bytes;
+#endif
+    mw_context_free(c, memory, address);
+}
+
+static uint32_t mw_renderbuffer_bytes(const mw_renderbuffer *rb)
+{
+    return rb->width * rb->height * (rb->depth_bits ? rb->depth_bits / 8U : 4U);
+}
+
 int mw_ctx_attach_stencil(mw_ctx *c)
 {
     uint32_t address = 0U;
@@ -906,8 +922,6 @@ static void mw_ctx_release_rix(mw_ctx *c)
         c->rix_texture_pool_bytes = 0U;
     }
     c->rix_enabled = 0U;
-    if (g_rix_platform_ctx == c)
-        g_rix_platform_ctx = NULL;
 }
 
 static int mw_ctx_configure_rix(mw_ctx *c)
@@ -964,7 +978,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     platform.grow_texture_pool = mw_ctx_grow_rix_texture_pool;
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
-    g_rix_platform_ctx = c;
     return 1;
 
 unavailable:
@@ -1134,8 +1147,6 @@ static void mw_ctx_release_rix(mw_ctx *c)
         c->rix_texture_pool_bytes = 0U;
     }
     c->rix_enabled = 0U;
-    if (g_rix_platform_ctx == c)
-        g_rix_platform_ctx = NULL;
 }
 
 static int mw_ctx_configure_rix(mw_ctx *c)
@@ -1145,17 +1156,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
 
     if (!minigl_platform_has_rasterix())
         return 1;
-    /* Rebinding resets RasterIX. Finish the previous context's recorded
-     * frame first so its target returns to CPU-readable RGBA, then retire
-     * every submission before backend owner/fence bookkeeping is replaced. */
-#if MW_LAZY_TARGET
-    mw_ctx_release_deferred_raster(c);
-#endif
-    if (g_rix_platform_ctx != NULL && g_rix_platform_ctx != c) {
-        if ((!minigl_raster_finish() || !minigl_raster_retire_submitted()) &&
-            !mw_rix_abort_engines() && g_rix_platform_ctx->stencil != NULL)
-            return 0;
-    }
     memset(&platform, 0, sizeof(platform));
     platform.context = c;
     platform.csr_read = mw_rix_csr_read;
@@ -1188,10 +1188,8 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     platform.cache_clean = mw_rix_cache_clean;
     platform.cache_invalidate = mw_rix_cache_invalidate;
     platform.publish_fence = mw_rix_publish_fence;
-#if MW_CONTEXT_CARD_POOL || defined(MINIGL_MODULE)
     platform.owner_for_address = mw_rix_owner_for_address;
     platform.quarantine_owner = mw_rix_quarantine_owner;
-#endif
     if (!minigl_rix_backend_probe_platform(&platform)) {
         minigl_raster_set_rix_platform(NULL);
         return 1;
@@ -1215,7 +1213,6 @@ static int mw_ctx_configure_rix(mw_ctx *c)
     platform.grow_texture_pool = mw_ctx_grow_rix_texture_pool;
     minigl_raster_set_rix_platform(&platform);
     c->rix_enabled = 1U;
-    g_rix_platform_ctx = c;
     return 1;
 
 unavailable:
@@ -1308,7 +1305,7 @@ int mw_rix_abort_engines(void)
 #endif
     if (!finished) {
         minigl_raster_quarantine_outstanding();
-        mw_rix_quarantine(g_rix_platform_ctx);
+        mw_rix_quarantine(g_raster_context);
     }
     if (!stopped)
         return 0;
@@ -1318,6 +1315,13 @@ int mw_rix_abort_engines(void)
 
 static inline void mw_ctx_update_latest(mw_ctx *c)
 {
+    if (c->framebuffer.color) {
+        if (c->framebuffer.kind == 1U &&
+            (c->state.color_mask[0] || c->state.color_mask[1] ||
+             c->state.color_mask[2] || c->state.color_mask[3]))
+            c->framebuffer.dirty = 1U;
+        return;
+    }
     if (c->state.draw_buffer == 0) return; /* GL_NONE */
     int front = (c->state.draw_buffer == 0x404 || c->state.draw_buffer == 0x400);
     c->state.target.latest = front ? c->state.target.front : c->state.target.back;
@@ -1333,6 +1337,10 @@ static int mw_ctx_owns_current_target(const mw_ctx *c)
     if (!c)
         return 0;
     target = minigl_raster_color_buffer();
+    if (target == NULL)
+        return 0;
+    if (target == c->framebuffer.color)
+        return 1;
     for (index = 0U; index < 3U; ++index) {
         if (target == c->color_buffers[index] ||
             target == (const uint32_t *)(const void *)c->direct_color_buffers[index])
@@ -1342,73 +1350,112 @@ static int mw_ctx_owns_current_target(const mw_ctx *c)
 }
 
 #if MW_LAZY_TARGET
-/* g_target_deferred_ctx: the one context whose swap returned without a next
- * target (the direct mailbox has a single ARM owner).  A second context that
- * takes the global rasterizer must find the outgoing target already released,
- * as after an eager swap: the rebind would otherwise "finish" (convert in
- * place) a frame that is queued for or already handed to the display. */
-static void mw_ctx_release_deferred_raster(const mw_ctx *other)
+/* A deferred mailbox frame may already belong to the display. Release it
+ * while its owner is current, before any finish can convert it in place. */
+static void mw_ctx_release_deferred_raster(mw_ctx *previous)
 {
-    mw_ctx *deferred = g_target_deferred_ctx;
-
-    if (deferred == NULL || deferred == other)
+    if (!previous->target_deferred)
         return;
-    /* The eager swap presented its frame before this point.  Do that now,
-     * while the deferred owner still holds the rasterizer (its fence and
-     * present need it), then release the target. */
-    if (deferred->present_flush != NULL)
-        deferred->present_flush(deferred);
-    if (mw_ctx_owns_current_target(deferred))
+    if (previous->present_flush != NULL)
+        previous->present_flush(previous);
+    if (mw_ctx_owns_current_target(previous))
         minigl_raster_target_rotate();
 }
 #endif
+
+/* A wire completion fence only retires the packet. Finish the outgoing
+ * command list and its device fences here, without expanding RGB565 or Z16
+ * on ordinary switches. A new platform probe can reset the engine, so
+ * first return an existing private target to CPU order in that case. */
+static int mw_ctx_activate(mw_ctx *c, int creating)
+{
+    mw_ctx *previous = g_raster_context;
+
+    if (previous == c)
+        return 1;
+    if (previous) {
+        int ok = 1;
+
+        mw_context_select_allocation_owner(previous);
+#if MW_LAZY_TARGET
+        mw_ctx_release_deferred_raster(previous);
+#endif
+        if (creating && mw_ctx_owns_current_target(previous) &&
+            !previous->color_direct[mw_active_color_index(previous)])
+            ok = minigl_raster_finish();
+        if (!ok || !minigl_raster_retire_submitted()) {
+            previous->present_lost = 1U;
+            if (!mw_rix_abort_engines()) {
+                mw_context_select_allocation_owner(c);
+                return 0;
+            }
+        }
+    }
+    mw_context_select_allocation_owner(c);
+    if (!minigl_raster_select_context(c->raster))
+        return 0;
+    g_raster_context = c;
+    minigl_raster_set_texture_grow_handler(mw_ctx_grow_texture_pool, c);
+    minigl_raster_set_fail_stop_target_handler(mw_ctx_replace_rix_target, c);
+    minigl_raster_set_cpu_fallback_target_handler(mw_ctx_cpu_fallback_target, c);
+    return 1;
+}
 
 static int mw_ctx_bind_buffers(mw_ctx *c)
 {
     MiniGLRasterBuffers buffers;
     uint32_t index;
     int draw_front;
+    const mw_framebuffer *fb = &c->framebuffer;
 
-#if MW_LAZY_TARGET
-    mw_ctx_release_deferred_raster(c);
-#endif
-    if (c->present_lost || (c->stencil != NULL && c->rix_memory_quarantined))
+    if (c->present_lost || c->rix_memory_quarantined || !mw_ctx_activate(c, 0))
         return 0;
     memset(&buffers, 0, sizeof(buffers));
-    minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
-                                   mw_ctx_grow_texture_pool, c);
     draw_front = (c->state.draw_buffer == 0x404 || c->state.draw_buffer == 0x400) &&
                  c->state.target.buffer_count > 1U;
     index = draw_front ? c->state.target.front : c->state.target.back;
-    buffers.color = c->color_direct[index] ?
-        (uint32_t *)(void *)c->direct_color_buffers[index] : c->color_buffers[index];
-    buffers.color_bytes = c->width * c->height *
-        (c->color_direct[index] ? 2U : sizeof(*buffers.color));
-    buffers.mailbox_color = c->color_direct[index] && c->direct_color_buffers[2] != NULL;
-    buffers.depth = c->depth_buffer;
-    buffers.depth_bytes = c->width * c->height * 4U;
-    if (c->stencil != NULL) {
-        buffers.stencil_address = (uint32_t)mw_stencil_address(c);
-        buffers.stencil_bytes = c->width * c->height;
+    if (fb->color) {
+        buffers.color = fb->color;
+        buffers.color_bytes = fb->width * fb->height * sizeof(*buffers.color);
+        if (fb->color_format) {
+            buffers.color_format = fb->color_format;
+            buffers.convert_color = mw_texmgr_render_texel;
+        }
+        if (fb->depth) {
+            buffers.depth = fb->depth->data;
+            buffers.depth_bytes = fb->width * fb->height * (fb->depth->depth_bits / 8U);
+        }
+        buffers.width = (uint16_t)fb->width;
+        buffers.height = (uint16_t)fb->height;
+        buffers.cpu_only = 1U;
+    } else {
+        buffers.color = c->color_direct[index] ?
+            (uint32_t *)(void *)c->direct_color_buffers[index] : c->color_buffers[index];
+        buffers.color_bytes = c->width * c->height *
+            (c->color_direct[index] ? 2U : sizeof(*buffers.color));
+        buffers.mailbox_color = c->color_direct[index] && c->direct_color_buffers[2] != NULL;
+        buffers.depth = c->depth_buffer;
+        buffers.depth_bytes = c->width * c->height * 4U;
+        if (c->stencil != NULL) {
+            buffers.stencil_address = (uint32_t)mw_stencil_address(c);
+            buffers.stencil_bytes = c->width * c->height;
+        }
+        buffers.stencil8 = c->cpu_stencil;
+        buffers.width = (uint16_t)c->width;
+        buffers.height = (uint16_t)c->height;
     }
-    buffers.stencil8 = c->cpu_stencil;
     buffers.vertices = g_dummy_vertices;
     buffers.vertices_bytes = sizeof(g_dummy_vertices);
     buffers.texture_staging = g_dummy_staging;
     buffers.texture_staging_bytes = sizeof(g_dummy_staging);
     buffers.texture_pool = c->texture_pool;
     buffers.texture_pool_bytes = c->texture_pool_bytes;
-    buffers.width = (uint16_t)c->width;
-    buffers.height = (uint16_t)c->height;
     if (!minigl_raster_configure_buffers(&buffers))
         return 0;
-    if (!minigl_raster_set_color_byte_swap(c->direct_color_be && c->color_direct[index]))
+    if (!minigl_raster_set_color_byte_swap(!fb->color && c->direct_color_be && c->color_direct[index]))
         return 0;
-    if (g_raster_texture_context == c)
-        return 1;
-    if (!mw_ctx_restore_textures(c))
-        return 0;
-    g_raster_texture_context = c;
+    if (!fb->color && c->color_direct[index])
+        minigl_raster_target_discard(1);
     return 1;
 }
 
@@ -1426,20 +1473,14 @@ int mw_ctx_ensure_target(mw_ctx *c)
     outgoing = c->deferred_outgoing;
     if (c->present_lost || c->present_select_resume == NULL) {
         c->target_deferred = 0U;
-        if (g_target_deferred_ctx == c)
-            g_target_deferred_ctx = NULL;
         goto lost;
     }
     if (!mw_ctx_rebind_deferred(c)) {
         c->target_deferred = 0U;
-        if (g_target_deferred_ctx == c)
-            g_target_deferred_ctx = NULL;
         goto lost;
     }
     next = c->present_select_resume(c, outgoing);
     c->target_deferred = 0U;
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     if (next >= c->state.target.buffer_count)
         goto lost;
     c->state.target.back = next;
@@ -1462,7 +1503,7 @@ lost:
 int mw_ctx_rebind_deferred(mw_ctx *c)
 {
     if (c == NULL || !c->target_deferred ||
-        (mw_ctx_owns_current_target(c) && g_raster_texture_context == c))
+        (mw_ctx_owns_current_target(c) && g_raster_context == c))
         return 1;
     return mw_ctx_bind_buffers(c);
 }
@@ -1472,8 +1513,6 @@ void mw_ctx_target_lost(mw_ctx *c)
     if (c == NULL)
         return;
     c->target_deferred = 0U;
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     c->present_lost = 1U;
     mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
 }
@@ -1616,6 +1655,16 @@ allocation_failed:
     return 0;
 }
 
+static uint32_t mw_target_width(const mw_ctx *c)
+{
+    return c->framebuffer.color ? c->framebuffer.width : c->width;
+}
+
+static uint32_t mw_target_height(const mw_ctx *c)
+{
+    return c->framebuffer.color ? c->framebuffer.height : c->height;
+}
+
 static void mw_clip_raster_rect(const mw_ctx *c, int32_t x, int32_t y,
                                 uint32_t width, uint32_t height,
                                 int16_t *clipped_x, int16_t *clipped_y,
@@ -1625,15 +1674,16 @@ static void mw_clip_raster_rect(const mw_ctx *c, int32_t x, int32_t y,
     int64_t y0 = y;
     int64_t x1 = x0 + width;
     int64_t y1 = y0 + height;
+    int64_t target_w = mw_target_width(c), target_h = mw_target_height(c);
 
     if (x0 < 0) x0 = 0;
-    else if (x0 > (int64_t)c->width) x0 = c->width;
+    else if (x0 > target_w) x0 = target_w;
     if (y0 < 0) y0 = 0;
-    else if (y0 > (int64_t)c->height) y0 = c->height;
+    else if (y0 > target_h) y0 = target_h;
     if (x1 < 0) x1 = 0;
-    else if (x1 > (int64_t)c->width) x1 = c->width;
+    else if (x1 > target_w) x1 = target_w;
     if (y1 < 0) y1 = 0;
-    else if (y1 > (int64_t)c->height) y1 = c->height;
+    else if (y1 > target_h) y1 = target_h;
 
     *clipped_x = (int16_t)x0;
     *clipped_y = (int16_t)y0;
@@ -1682,12 +1732,16 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     uint32_t flags = 0;
     mw_state *s = &c->state;
     uint32_t unit;
+    int offscreen = c->framebuffer.color != NULL;
+    const mw_renderbuffer *depth = c->framebuffer.depth;
 
     memset(&rstate, 0, sizeof(rstate));
-    rstate.depth_bits = (uint16_t)s->target.depth_bits;
-    if (s->force_cpu) rstate.reserved |= ZZ9K_MGL_STATE_FLAG_FORCE_CPU;
-    if (s->depth_test) flags |= ZZ9K_MGL_STATE_DEPTH_TEST;
-    if (s->depth_mask) flags |= ZZ9K_MGL_STATE_DEPTH_WRITE;
+    rstate.depth_bits = (uint16_t)(offscreen && depth ? depth->depth_bits : s->target.depth_bits);
+    if (s->force_cpu || offscreen) rstate.reserved |= ZZ9K_MGL_STATE_FLAG_FORCE_CPU;
+    if (!offscreen || depth) {
+        if (s->depth_test) flags |= ZZ9K_MGL_STATE_DEPTH_TEST;
+        if (s->depth_mask) flags |= ZZ9K_MGL_STATE_DEPTH_WRITE;
+    }
     if (s->blend_enabled) flags |= ZZ9K_MGL_STATE_BLEND;
     if (s->alpha_test) flags |= ZZ9K_MGL_STATE_ALPHA_TEST;
     if (s->cull_enabled) flags |= ZZ9K_MGL_STATE_CULL_FACE;
@@ -1698,7 +1752,7 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     if (s->stages[0].enabled) flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0;
     if (s->stages[1].enabled) flags |= ZZ9K_MGL_STATE_TEXTURE_2D_1;
     if (s->fog_enabled) flags |= ZZ9K_MGL_STATE_FOG;
-    if (c->stencil != NULL) {
+    if (!offscreen && c->stencil != NULL) {
         rstate.stencil = c->stencil->value;
         if (c->stencil->enabled)
             flags |= ZZ9K_MGL_STATE_STENCIL_TEST;
@@ -1706,7 +1760,7 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     rstate.enabled_flags = flags;
     /* Wire state only the CPU renders.  The stencil test needs its buffer,
      * which the draw commands allocate before they sync. */
-    if (s->stencil_test && c->cpu_stencil != NULL)
+    if (!offscreen && s->stencil_test && c->cpu_stencil != NULL)
         rstate.feature_flags |= ZZ9K_MGL_FEATURE_STENCIL;
     if (s->logic_op_enabled)
         rstate.feature_flags |= ZZ9K_MGL_FEATURE_LOGIC_OP;
@@ -1715,10 +1769,21 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     for (unit = 0U; unit < MW_TEXTURE_UNITS; ++unit)
         if (s->stages[unit].enabled == 3U)
             rstate.feature_flags |= ZZ9K_MGL_FEATURE_TEXTURE_3D;
-    mw_clip_raster_rect(c, s->viewport_x, s->viewport_y,
-                        s->viewport_w, s->viewport_h,
-                        &rstate.viewport_x, &rstate.viewport_y,
-                        &rstate.viewport_w, &rstate.viewport_h);
+    if (offscreen) {
+        /* Binding an attachment does not resize the viewport. Raster
+         * coverage clips to its bounds after mapping the vertices. */
+        rstate.viewport_x = (int16_t)(s->viewport_x < INT16_MIN ? INT16_MIN :
+                                    s->viewport_x > INT16_MAX ? INT16_MAX : s->viewport_x);
+        rstate.viewport_y = (int16_t)(s->viewport_y < INT16_MIN ? INT16_MIN :
+                                    s->viewport_y > INT16_MAX ? INT16_MAX : s->viewport_y);
+        rstate.viewport_w = (uint16_t)(s->viewport_w > UINT16_MAX ? UINT16_MAX : s->viewport_w);
+        rstate.viewport_h = (uint16_t)(s->viewport_h > UINT16_MAX ? UINT16_MAX : s->viewport_h);
+    } else {
+        mw_clip_raster_rect(c, s->viewport_x, s->viewport_y,
+                            s->viewport_w, s->viewport_h,
+                            &rstate.viewport_x, &rstate.viewport_y,
+                            &rstate.viewport_w, &rstate.viewport_h);
+    }
     mw_clip_raster_rect(c, s->scissor_x, s->scissor_y,
                         s->scissor_w, s->scissor_h,
                         &rstate.scissor_x, &rstate.scissor_y,
@@ -1735,11 +1800,13 @@ static void mw_ctx_sync_to_raster(mw_ctx *c)
     rstate.alpha_ref = (uint16_t)(s->alpha_ref * 255.0f);
     rstate.cull_face_mode = (uint16_t)s->cull_face;
     rstate.front_face = (uint16_t)s->front_face;
-    rstate.color_mask = s->draw_buffer == 0U ? 0U :
+    rstate.color_mask = !offscreen && s->draw_buffer == 0U ? 0U :
                         (s->color_mask[0] ? 1U : 0U) |
                         (s->color_mask[1] ? 2U : 0U) |
                         (s->color_mask[2] ? 4U : 0U) |
                         (s->color_mask[3] ? 8U : 0U);
+    if (offscreen && c->framebuffer.color_format)
+        rstate.color_mask = (uint16_t)mw_texmgr_render_mask(c->framebuffer.color_format, rstate.color_mask);
     rstate.shade_model = (uint16_t)s->shade_model;
     rstate.polygon_offset_factor = s->polygon_offset_factor;
     rstate.polygon_offset_units = s->polygon_offset_units;
@@ -1842,7 +1909,7 @@ int mw_ctx_draw_pixels_native(mw_ctx *c, const MiniGLRasterPixels *pixels)
 
 const mw_ctx *mw_host_rix_platform_context(void)
 {
-    return g_rix_platform_ctx;
+    return g_raster_context && g_raster_context->rix_enabled ? g_raster_context : NULL;
 }
 
 mw_ctx *mw_host_create(uint32_t width, uint32_t height)
@@ -1919,20 +1986,13 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     c->handle = g_next_handle++;
     c->next_active = g_active_contexts;
     g_active_contexts = c;
-    if (!mw_ctx_configure_rix(c)) {
-        mw_host_destroy(c);
-        return NULL;
-    }
-    minigl_raster_set_fail_stop_target_handler(mw_ctx_replace_rix_target, c);
-    minigl_raster_set_cpu_fallback_target_handler(mw_ctx_cpu_fallback_target, c);
-    minigl_raster_set_texture_pool(c->texture_pool, c->texture_pool_bytes,
-                                   mw_ctx_grow_texture_pool, c);
-    if (!mw_ctx_bind_buffers(c)) {
+    c->raster = minigl_raster_create_context();
+    if (!c->raster || !mw_ctx_activate(c, 1) || !mw_ctx_configure_rix(c) ||
+        !mw_ctx_bind_buffers(c)) {
         mw_host_destroy(c);
         return NULL;
     }
     minigl_raster_init();
-    g_raster_texture_context = NULL;
     mw_ctx_sync_to_raster(c);
 
     return c;
@@ -1958,6 +2018,11 @@ int mw_host_bind_direct_rgb565(mw_ctx *c, uint32_t front, uint32_t back,
         if (addresses[i] == 0U ||
             (addresses[i] & (alignment - 1U)) != 0U)
             return 0;
+    }
+    if (g_raster_context != c) {
+        if (!mw_ctx_bind_buffers(c))
+            return 0;
+        mw_ctx_sync_to_raster(c);
     }
     if (!minigl_raster_finish())
         return 0;
@@ -2055,17 +2120,14 @@ static size_t mw_resident_alloc_bytes(uint32_t format, uint32_t vertices)
 void mw_host_destroy(mw_ctx *c)
 {
     int i;
-    int platform_elsewhere;
+    int active;
 
     if (!c)
         return;
 #if MW_LAZY_TARGET
-    if (g_target_deferred_ctx == c)
-        g_target_deferred_ctx = NULL;
     c->target_deferred = 0U;
 #endif
-    if (g_raster_texture_context == c)
-        g_raster_texture_context = NULL;
+    active = g_raster_context == c;
     mw_context_select_allocation_owner(c);
     /* CPU-only geometry: RasterIX owns generated commands, not this cache. */
     free(c->draw_cache);
@@ -2079,22 +2141,18 @@ void mw_host_destroy(mw_ctx *c)
             free(c->draw_index_resident->slot[i]);
         free(c->draw_index_resident);
     }
-    /* The RasterIX platform and the target handlers belong to the context
-     * that registered them last: a 68k context closed after an ARM app
-     * bound must leave the app both, and only finishes the work it may have
-     * queued on the app's ring. */
-    platform_elsewhere = g_rix_platform_ctx != NULL && g_rix_platform_ctx != c;
-    if (platform_elsewhere && !minigl_raster_retire_submitted()) {
+    /* Inactive rings have already retired. A separately bound target may
+     * still belong to the closing context even when its ring is idle. */
+    if (!active && mw_ctx_owns_current_target(c) && !minigl_raster_retire_submitted()) {
         /* Backend retirement is independent of a currently bound target. A
          * stopped engine cannot retain this context's freed memory; if it
          * cannot be stopped, quarantine both owners instead. */
         if (!mw_rix_abort_engines()) {
             minigl_raster_quarantine_outstanding();
             mw_rix_quarantine(c);
-            if (g_rix_platform_ctx != NULL)
-                mw_rix_quarantine(g_rix_platform_ctx);
+            mw_rix_quarantine(g_raster_context);
         }
-    } else if (!platform_elsewhere && !minigl_raster_quiesce() && c->rix_enabled) {
+    } else if (active && !minigl_raster_quiesce() && c->rix_enabled) {
         MiniGLRasterRixDiagnostics rix;
 
         memset(&rix, 0, sizeof(rix));
@@ -2111,17 +2169,17 @@ void mw_host_destroy(mw_ctx *c)
      * RasterIX platform. Detach it before either context's buffers free. */
     if (mw_ctx_owns_current_target(c))
         minigl_raster_target_retire();
-    if (!platform_elsewhere) {
+    if (active) {
         minigl_raster_set_fail_stop_target_handler(NULL, NULL);
         minigl_raster_set_cpu_fallback_target_handler(NULL, NULL);
+        minigl_raster_set_texture_grow_handler(NULL, NULL);
+        (void)minigl_raster_select_context(NULL);
+        g_raster_context = NULL;
     }
+    free(c->raster);
     if (c->rix_memory_quarantined) {
         /* The card pool holds every affected block permanently, so ordinary
          * owner-close paths may discard this context bookkeeping. */
-        if (g_rix_platform_ctx == c) {
-            g_rix_platform_ctx = NULL;
-            minigl_raster_set_rix_platform(NULL);
-        }
         mw_ctx_unlink_active(c);
         free(c);
         return;
@@ -2168,6 +2226,14 @@ void mw_host_destroy(mw_ctx *c)
         mw_context_free(c, c->vertex_scratch, &c->vertex_scratch_address);
         c->vertex_scratch = NULL;
     }
+    while (c->renderbuffers) {
+        mw_renderbuffer *rb = c->renderbuffers;
+        c->renderbuffers = rb->next;
+        mw_context_free_image(c, rb->data, &rb->address, mw_renderbuffer_bytes(rb));
+        free(rb);
+    }
+    mw_context_free_image(c, c->framebuffer_scratch, &c->framebuffer_scratch_address,
+                          c->framebuffer_scratch_bytes);
     mw_texmgr_destroy(&c->texmgr);
 #if MW_CONTEXT_CARD_POOL
     /* Catch every card-pool block belonging to this context, including one
@@ -2217,7 +2283,8 @@ static int mw_raster_upload_level(const mw_texture *t, uint32_t level)
                                       (uint16_t)t->widths[level],
                                       (uint16_t)t->heights[level],
                                       t->pixels[level], t->internal_rgb[level],
-                                      t->klass[level], t->internal_format[level]);
+                                      t->klass[level], t->internal_format[level],
+                                      (t->framebuffer_levels >> level) & 1U);
 }
 
 /* Sampler state of a name; the rasterizer applies it to every face. */
@@ -2235,6 +2302,8 @@ static void mw_raster_sampler(const mw_texture *t)
     sampler.min_lod = t->min_lod;
     sampler.max_lod = t->max_lod;
     sampler.max_anisotropy = t->max_anisotropy;
+    sampler.border_color = t->border_color;
+    sampler.border_nonzero = t->border_nonzero;
     minigl_raster_tex_sampler(t->id, &sampler);
 }
 
@@ -2244,14 +2313,9 @@ static void mw_raster_sampler(const mw_texture *t)
  * on the GPU the same way. Level 0 is uploaded by the image commands.
  * A failed upload leaves the rasterizer's copy unknown, so the chain is
  * marked stale and the next sub-image refreshes it whole. */
-static int mw_upload_generated_mips(mw_ctx *c, mw_texture *t)
+static int mw_upload_mips(mw_texture *t, uint32_t lvl)
 {
-    uint32_t lvl;
-
-    (void)c;
-    if (!t)
-        return 0;
-    for (lvl = t->generate_mipmap ? mw_texmgr_base_level(t) + 1U : 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
+    for (; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
         if (t->pixels[lvl] && t->widths[lvl] && t->heights[lvl] &&
             !mw_raster_upload_level(t, lvl)) {
             t->stale = 1U;
@@ -2259,6 +2323,12 @@ static int mw_upload_generated_mips(mw_ctx *c, mw_texture *t)
         }
     }
     return 1;
+}
+
+static int mw_upload_generated_mips(mw_ctx *c, mw_texture *t)
+{
+    (void)c;
+    return t && mw_upload_mips(t, t->generate_mipmap ? mw_texmgr_base_level(t) + 1U : 1U);
 }
 
 /* The same refresh for a chain that stayed the regeneration of level 0: only
@@ -2404,29 +2474,6 @@ static void mw_ctx_scissor_rows(const mw_ctx *c, uint32_t box[4])
     box[3] = c->height - (uint32_t)y;
 }
 
-static int mw_ctx_restore_textures(mw_ctx *c)
-{
-    uint32_t index;
-
-    minigl_raster_reset_textures();
-    /* The rasterizer's store no longer mirrors any context until every
-     * texture below is back. */
-    g_raster_texture_context = NULL;
-    for (index = 0U; index < c->texmgr.capacity; ++index) {
-        const mw_texture *t = &c->texmgr.textures[index];
-        uint32_t level;
-
-        if (!t->valid)
-            continue;
-        for (level = 0U; level < MW_MAX_MIP_LEVELS; ++level) {
-            if (t->pixels[level] && !mw_raster_upload_level(t, level))
-                return 0;
-        }
-        mw_raster_sampler(t);
-    }
-    return 1;
-}
-
 /* Index of the colour buffer the rasterizer currently draws into; mirrors
  * the choice mw_ctx_bind_buffers makes. */
 static uint32_t mw_active_color_index(const mw_ctx *c)
@@ -2473,6 +2520,8 @@ static void mw_sync_active_format(mw_ctx *c)
     uint32_t index = mw_active_color_index(c);
     uint8_t before = c->color_rgb565[index];
 
+    if (c->framebuffer.color)
+        return;
     c->color_rgb565[index] = minigl_raster_present_is_rgb565() ? 1U : 0U;
     if (before != c->color_rgb565[index])
         mw_present_layout_note(c, index, before, "sync");
@@ -2485,7 +2534,7 @@ static int mw_finish_color_read(mw_ctx *c)
 {
     /* Colour reads need completed writes, not a CPU drawable target.
      * Keep the direct target installed and read into the private shadow. */
-    return (c->present_select || c->stencil != NULL) &&
+    return !c->framebuffer.color && (c->present_select || c->stencil != NULL) &&
            c->color_direct[mw_active_color_index(c)] ?
         minigl_raster_drain() : minigl_raster_finish();
 }
@@ -2526,7 +2575,7 @@ static int mw_buffer_cpu_visible(mw_ctx *c, uint32_t index)
         }
         return 1;
     }
-    if (index == mw_active_color_index(c)) {
+    if (!c->framebuffer.color && index == mw_active_color_index(c)) {
         c->color_rgb565[index] = 0U;
         if (before != 0U)
             mw_present_layout_note(c, index, before, "finish");
@@ -2628,6 +2677,304 @@ static void mw_ctx_accum(mw_ctx *c, uint32_t op, float value)
             }
         }
     }
+}
+
+static mw_renderbuffer **mw_renderbuffer_slot(mw_ctx *c, uint32_t name)
+{
+    mw_renderbuffer **slot = &c->renderbuffers;
+    while (*slot && (*slot)->name != name)
+        slot = &(*slot)->next;
+    return slot;
+}
+
+static uint32_t mw_define_renderbuffer(mw_ctx *c, const uint8_t *p)
+{
+    uint32_t name = mw_be32(p), internal = mw_be32(p + 4);
+    mw_renderbuffer **slot = mw_renderbuffer_slot(c, name);
+    mw_renderbuffer *rb = *slot;
+    uint32_t address = 0U;
+    void *data;
+    uint8_t depth_bits, rgb_only;
+    uint32_t width, height;
+
+    if (rb && (rb == c->framebuffer.depth ||
+               (c->framebuffer.kind == 2U && name == c->framebuffer.name)))
+        return MW_GL_INVALID_OPERATION;
+    if (internal == 0U) {
+        if (rb) {
+            *slot = rb->next;
+            mw_context_free_image(c, rb->data, &rb->address, mw_renderbuffer_bytes(rb));
+            free(rb);
+        }
+        return 0U;
+    }
+
+    width = mw_be32(p + 8);
+    height = mw_be32(p + 12);
+    rgb_only = internal == 0x8051U;
+    depth_bits = internal == 0x81a5U ? 16U : internal == 0x81a6U ? 24U : 0U;
+    data = mw_context_alloc_uninitialized(c, width * height * (depth_bits ? depth_bits / 8U : 4U),
+                                           &address);
+    if (!data)
+        return MW_GL_OUT_OF_MEMORY;
+    if (rb) {
+        mw_context_free_image(c, rb->data, &rb->address, mw_renderbuffer_bytes(rb));
+    } else {
+        rb = calloc(1, sizeof(*rb));
+        if (!rb) {
+            mw_context_free(c, data, &address);
+            return MW_GL_OUT_OF_MEMORY;
+        }
+        *slot = rb;
+    }
+    rb->name = name;
+    rb->width = width;
+    rb->height = height;
+    if (rgb_only) {
+        uint32_t *pixels = data;
+        const uint32_t opaque_black = mw_texmgr_apply_class(0U, ZZ9K_MGL_TEXCLASS_RGB);
+
+        /* The first destination read must see alpha one, even before a clear. */
+        for (uint32_t i = 0, count = width * height; i < count; ++i)
+            pixels[i] = opaque_black;
+    }
+    rb->depth_bits = depth_bits;
+    rb->rgb_only = rgb_only;
+    rb->data = data;
+    rb->address = address;
+    return 0U;
+}
+
+static int mw_is_color_attachment(const mw_ctx *c, uint32_t name)
+{
+    return c->framebuffer.kind == 1U && c->framebuffer.name == name;
+}
+
+static void mw_copy_to_texture(mw_texture *t, uint32_t level, uint32_t xoffset, uint32_t yoffset,
+                               int32_t x, int32_t y, uint32_t w, uint32_t h,
+                               const uint32_t *source, uint32_t sw, uint32_t sh)
+{
+    uint32_t format = mw_texmgr_render_format(t, level);
+    int row_copy = !format && x >= 0 && (uint64_t)x + w <= sw;
+
+    for (uint32_t r = 0; r < h; ++r) {
+        int64_t sy = (int64_t)sh - 1 - ((int64_t)y + r);
+        uint32_t *dst = t->pixels[level] + (size_t)(yoffset + r) * t->widths[level] + xoffset;
+
+        if (row_copy && sy >= 0 && sy < sh) {
+            memcpy(dst, source + (size_t)sy * sw + (size_t)x, w * sizeof(*dst));
+            continue;
+        }
+        for (uint32_t col = 0; col < w; ++col) {
+            int64_t sx = (int64_t)x + col;
+            uint32_t px = 0;
+
+            if (sy >= 0 && sy < sh && sx >= 0 && sx < sw)
+                px = source[(size_t)sy * sw + (size_t)sx];
+            dst[col] = format ? mw_texmgr_render_texel(format, px) : px;
+        }
+    }
+}
+
+/* Make the completed image visible to both samplers before the next draw.
+ * The CPU target has top-down rows; level zero has GL's bottom row first. */
+static uint32_t mw_flush_framebuffer_texture(mw_ctx *c)
+{
+    mw_framebuffer *fb = &c->framebuffer;
+    mw_texture *t;
+
+    if (fb->kind != 1U || !fb->dirty)
+        return 0U;
+    t = mw_texmgr_find(&c->texmgr, fb->name);
+    for (uint32_t row = 0; row < fb->height; ++row)
+        memcpy(t->pixels[0] + (size_t)row * fb->width,
+               fb->color + (size_t)(fb->height - 1U - row) * fb->width,
+               (size_t)fb->width * sizeof(*fb->color));
+    t->framebuffer_levels |= 1U;
+    t->stale = 1U;
+    if (!mw_raster_upload_level(t, 0U))
+        return MW_GL_OUT_OF_MEMORY;
+    fb->dirty = 0U;
+    return 0U;
+}
+
+/* Keep a window colour page leased for direct presentation in its original
+ * layout. The depth buffer must be CPU-order before its address changes. */
+static int mw_ctx_suspend_window(mw_ctx *c)
+{
+    if (!minigl_raster_drain())
+        return 0;
+    if (c->color_direct[mw_active_color_index(c)]) {
+        mw_sync_active_format(c);
+        return minigl_raster_suspend_direct_target();
+    }
+    if (!minigl_raster_finish())
+        return 0;
+    mw_sync_active_format(c);
+    return 1;
+}
+
+static void mw_ctx_restore_window_layout(mw_ctx *c)
+{
+    uint32_t index = mw_active_color_index(c);
+    minigl_raster_target_discard(c->color_direct[index] || c->color_rgb565[index]);
+}
+
+/* Presentation and capture work on the window without committing or
+ * replacing the framebuffer's attachments. */
+static int mw_ctx_enter_window(mw_ctx *c, uint32_t **offscreen)
+{
+    *offscreen = c->framebuffer.color;
+    if (!*offscreen)
+        return 1;
+    c->framebuffer.color = NULL;
+    if (!mw_ctx_bind_buffers(c)) {
+        c->framebuffer.color = *offscreen;
+        return 0;
+    }
+    mw_ctx_restore_window_layout(c);
+    mw_ctx_sync_to_raster(c);
+    return 1;
+}
+
+static int mw_ctx_leave_window(mw_ctx *c, uint32_t *offscreen)
+{
+    int ok;
+
+    if (!offscreen)
+        return 1;
+    ok = mw_ctx_suspend_window(c);
+    c->framebuffer.color = offscreen;
+    if (!ok || !mw_ctx_bind_buffers(c))
+        return 0;
+    mw_ctx_sync_to_raster(c);
+    return 1;
+}
+
+/* Copy a texture rectangle to the top-down CPU attachment. */
+static void mw_load_framebuffer_texture(const mw_framebuffer *fb, const mw_texture *t,
+                                        uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    /* Uploads may hold texels at higher precision than the render target. */
+    for (uint32_t row = y; row < y + height; ++row) {
+        uint32_t *dst = fb->color + (size_t)(fb->height - 1U - row) * fb->width + x;
+        const uint32_t *src = t->pixels[0] + (size_t)row * fb->width + x;
+
+        if (fb->color_format) {
+            for (uint32_t col = 0; col < width; ++col)
+                dst[col] = mw_texmgr_render_texel(fb->color_format, src[col]);
+        } else {
+            memcpy(dst, src, (size_t)width * sizeof(*dst));
+        }
+    }
+}
+
+static uint32_t mw_bind_framebuffer(mw_ctx *c, const uint8_t *p)
+{
+    mw_framebuffer fb = {0}, previous;
+    mw_texture *t = NULL;
+    uint32_t depth_name = mw_be32(p + 16), address = 0U, size = 0U, error;
+    uint32_t *scratch = c->framebuffer_scratch;
+    int new_scratch = 0;
+
+    fb.kind = mw_be32(p);
+    fb.name = mw_be32(p + 4);
+    fb.width = mw_be32(p + 20);
+    fb.height = mw_be32(p + 24);
+
+    if (depth_name) {
+        fb.depth = *mw_renderbuffer_slot(c, depth_name);
+        if (!fb.depth || !fb.depth->depth_bits ||
+            fb.depth->width != fb.width || fb.depth->height != fb.height)
+            return MW_GL_INVALID_OPERATION;
+    }
+    if (fb.kind == 1U) {
+        t = mw_texmgr_find(&c->texmgr, fb.name);
+        if (!t || t->target != MW_TEXTURE_TARGET_2D || !t->pixels[0] ||
+            t->widths[0] != fb.width || t->heights[0] != fb.height)
+            return MW_GL_INVALID_OPERATION;
+    } else if (fb.kind == 2U) {
+        const mw_renderbuffer *rb = *mw_renderbuffer_slot(c, fb.name);
+        if (!rb || rb->depth_bits || rb->width != fb.width || rb->height != fb.height)
+            return MW_GL_INVALID_OPERATION;
+        fb.color = rb->data;
+        if (rb->rgb_only)
+            fb.color_format = (uint32_t)ZZ9K_MGL_TEXCLASS_RGB << 16U;
+    }
+
+    if (c->framebuffer.color && !minigl_raster_drain())
+        return MW_GL_INVALID_OPERATION;
+    error = mw_flush_framebuffer_texture(c);
+    if (error)
+        return error;
+
+    if (t) {
+        size = fb.width * fb.height * sizeof(*scratch);
+        if (size > c->framebuffer_scratch_bytes) {
+            scratch = mw_context_alloc_uninitialized(c, size, &address);
+            if (!scratch)
+                return MW_GL_OUT_OF_MEMORY;
+            new_scratch = 1;
+        }
+        fb.color = scratch;
+        fb.color_format = mw_texmgr_render_format(t, 0U);
+    }
+
+    previous = c->framebuffer;
+    if (!previous.color && fb.color && !mw_ctx_suspend_window(c)) {
+        if (new_scratch)
+            mw_context_free(c, scratch, &address);
+        return MW_GL_INVALID_OPERATION;
+    }
+    c->framebuffer = fb;
+    if (!mw_ctx_bind_buffers(c)) {
+        c->framebuffer = previous;
+        if (mw_ctx_bind_buffers(c) && !previous.color)
+            mw_ctx_restore_window_layout(c);
+        if (new_scratch)
+            mw_context_free(c, scratch, &address);
+        return MW_GL_INVALID_OPERATION;
+    }
+    if (new_scratch) {
+        mw_context_free_image(c, c->framebuffer_scratch, &c->framebuffer_scratch_address,
+                              c->framebuffer_scratch_bytes);
+        c->framebuffer_scratch = scratch;
+        c->framebuffer_scratch_address = address;
+        c->framebuffer_scratch_bytes = size;
+    }
+    if (t) {
+        mw_load_framebuffer_texture(&fb, t, 0U, 0U, fb.width, fb.height);
+    } else if (previous.color && !fb.color) {
+        mw_ctx_restore_window_layout(c);
+    }
+    mw_ctx_sync_to_raster(c);
+    return 0U;
+}
+
+static uint32_t mw_generate_mipmap(mw_ctx *c, uint32_t name, uint32_t target)
+{
+    int cube = target == MW_GL_TEXTURE_CUBE_MAP;
+    uint32_t error;
+
+    for (unsigned face = 0; face < (cube ? MW_CUBE_FACES : 1U); ++face) {
+        const mw_texture *t = mw_texmgr_find_face(&c->texmgr, name, face);
+        if (!t || t->target != (cube ? MW_TEXTURE_TARGET_CUBE : MW_TEXTURE_TARGET_2D) || !t->pixels[0])
+            return MW_GL_INVALID_OPERATION;
+    }
+    if (mw_is_color_attachment(c, name)) {
+        error = mw_flush_framebuffer_texture(c);
+        if (error)
+            return error;
+    }
+    for (unsigned face = 0; face < (cube ? MW_CUBE_FACES : 1U); ++face) {
+        mw_texture *t = mw_texmgr_find_face(&c->texmgr, name, face);
+        if (!mw_texmgr_generate_mips_from_zero(&c->texmgr, t))
+            return MW_GL_OUT_OF_MEMORY;
+        minigl_raster_drop_mip_levels_face(name, mw_raster_face(t), 0U);
+        if (!mw_upload_mips(t, 1U))
+            return MW_GL_OUT_OF_MEMORY;
+    }
+    return 0U;
 }
 
 static int mw_execute_command_body(void *user, const mw_command *cmd, int wire_validated)
@@ -2778,7 +3125,7 @@ target_allocation_failed:
         c->state.clear_color[3] = a;
         c->state.clear_depth = depth_f;
 
-        if (!mw_ctx_bind_buffers(c) && c->stencil != NULL) {
+        if (!mw_ctx_bind_buffers(c) && (c->framebuffer.color || c->stencil != NULL)) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
@@ -2788,11 +3135,14 @@ target_allocation_failed:
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
-        mw_ctx_update_latest(c);
-        if ((mask & 4U) && !mw_ctx_clear_stencil(c))
-            goto command_complete;
-        if ((mask & 8U) && !mw_ctx_clear_accum(c))
-            goto command_complete;
+        if (!c->framebuffer.color || (mask & 1U))
+            mw_ctx_update_latest(c);
+        if (!c->framebuffer.color) {
+            if ((mask & 4U) && !mw_ctx_clear_stencil(c))
+                goto command_complete;
+            if ((mask & 8U) && !mw_ctx_clear_accum(c))
+                goto command_complete;
+        }
         break;
     }
 
@@ -2862,6 +3212,10 @@ target_allocation_failed:
 
             if (draw_buffer == old_draw_buffer)
                 break;
+            if (c->framebuffer.color) {
+                s->draw_buffer = draw_buffer;
+                break;
+            }
             if (!minigl_raster_finish()) {
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 goto command_complete;
@@ -2889,6 +3243,22 @@ target_allocation_failed:
             int k; for (k = 0; k < 16; ++k) s->modelview[k] = mw_bef(v + k * 4);
             mw_state_update_normal_matrix(s);
             mw_state_update_mvp(s);
+            break;
+        }
+        case MW_VERTEX_BLEND:
+            c->blend.units = (uint8_t)mw_be32(v);
+            c->blend.use_palette = (uint8_t)mw_be32(v + 4);
+            break;
+        case MW_BLEND_MODELVIEW:
+        case MW_PALETTE_MATRIX: {
+            uint32_t index = mw_be32(v);
+            mw_blend_matrix *matrix = key == MW_PALETTE_MATRIX ?
+                &c->blend.palette[index] : &c->blend.modelview[index - 1U];
+
+            for (unsigned i = 0; i < 16U; ++i)
+                matrix->eye[i] = mw_bef(v + 4U + i * 4U);
+            mw_matrix_normal(matrix->normal, matrix->eye);
+            matrix->defined = 1U;
             break;
         }
         case MW_TEXGEN0:
@@ -3104,6 +3474,45 @@ target_allocation_failed:
         break;
     }
 
+    case MW_RENDERBUFFER:
+        mw_ctx_set_error(c, mw_define_renderbuffer(c, p));
+        break;
+    case MW_FRAMEBUFFER:
+        mw_ctx_set_error(c, mw_bind_framebuffer(c, p));
+        break;
+    case MW_GENERATE_MIPMAP:
+        mw_ctx_set_error(c, mw_generate_mipmap(c, mw_be32(p), mw_be32(p + 4)));
+        break;
+    case MW_TEXTURE_BORDER_COLOR: {
+        uint32_t name = mw_be32(p);
+        mw_texture *t = mw_texmgr_get_or_create(&c->texmgr, name);
+        uint32_t border = 0U;
+        uint8_t nonzero = 0U;
+
+        if (!t) {
+            mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
+            goto command_complete;
+        }
+        for (unsigned u = 0; u < 4U; ++u) {
+            float value = mw_bef(p + 4U + u * 4U);
+            border = (border << 8U) | (uint32_t)(value * 255.0f + 0.5f);
+            nonzero |= (uint8_t)(value != 0.0f);
+        }
+        t->border_color = border;
+        t->border_nonzero = nonzero;
+        if (t->target == MW_TEXTURE_TARGET_CUBE) {
+            for (unsigned face = 1U; face < MW_CUBE_FACES; ++face) {
+                mw_texture *image = mw_texmgr_find_face(&c->texmgr, name, face);
+                if (image) {
+                    image->border_color = border;
+                    image->border_nonzero = nonzero;
+                }
+            }
+        }
+        mw_raster_sampler(t);
+        break;
+    }
+
     case MW_TEXTURE_IMAGE_RAW:
     case MW_TEXTURE_CUBE_IMAGE_RAW: {
         /* The cube form is the 2D record with its name followed by a face. */
@@ -3118,6 +3527,10 @@ target_allocation_failed:
         const uint8_t (*palette)[4] = mw_ctx_palette_for(c, name, &palette_width);
         mw_texture *t;
 
+        if (level == 0U && mw_is_color_attachment(c, name)) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         if (!(cube ? mw_texmgr_cube_image_raw(&c->texmgr, p, cmd->bytes, palette, palette_width)
                    : mw_texmgr_image_raw(&c->texmgr, p, cmd->bytes, palette, palette_width))) {
             mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
@@ -3159,7 +3572,15 @@ target_allocation_failed:
         const uint8_t (*palette)[4] = mw_ctx_palette_for(c, name, &palette_width);
         mw_texture *t;
         mw_mip_update update;
+        int attached = !cube && level == 0U && mw_is_color_attachment(c, name);
 
+        if (attached) {
+            uint32_t error = mw_flush_framebuffer_texture(c);
+            if (error) {
+                mw_ctx_set_error(c, error);
+                goto command_complete;
+            }
+        }
         if (!(cube ? mw_texmgr_cube_sub_raw(&c->texmgr, p, cmd->bytes, palette, palette_width,
                                             &update)
                    : mw_texmgr_sub_raw(&c->texmgr, p, cmd->bytes, palette, palette_width,
@@ -3175,6 +3596,8 @@ target_allocation_failed:
             uint32_t width = mw_be32(r + 16);
             uint32_t height = mw_be32(r + 20);
 
+            if (attached)
+                mw_load_framebuffer_texture(&c->framebuffer, t, xoffset, yoffset, width, height);
             if (!t || !t->pixels[level] ||
                 !minigl_raster_subimage_level(name, cube ? face : MINIGL_RASTER_FACE_2D, (uint16_t)level,
                                               (uint16_t)xoffset, (uint16_t)yoffset,
@@ -3235,6 +3658,10 @@ target_allocation_failed:
         uint32_t name = mw_be32(p);
         /* The default texture, with its cube faces, is never deleted; the
          * rasterizer keeps it, so the manager must too. */
+        if (mw_is_color_attachment(c, name)) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
+        }
         if (name != 0U) {
             mw_texmgr_delete(&c->texmgr, name);
             minigl_raster_delete_texture(name);
@@ -3259,7 +3686,8 @@ target_allocation_failed:
         mw_texture *t;
 
         if (level >= MW_MAX_MIP_LEVELS || !w || !h ||
-            w > MW_MAX_DIMENSION || h > MW_MAX_DIMENSION) {
+            w > MW_MAX_DIMENSION || h > MW_MAX_DIMENSION ||
+            (level == 0U && mw_is_color_attachment(c, name))) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
@@ -3276,16 +3704,15 @@ target_allocation_failed:
         }
         t->stale = 1U;
 
-        uint32_t read_idx = (c->state.read_buffer == 0x404 || c->state.read_buffer == 0x400) ?
-                            c->state.target.front : c->state.target.back;
-        if (!mw_buffer_cpu_visible(c, read_idx)) {
-            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
-            goto command_complete;
-        }
-        const uint32_t *src_buf = c->color_buffers[read_idx];
+        const uint32_t *src_buf = c->framebuffer.color;
         if (!src_buf) {
-            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
-            goto command_complete;
+            uint32_t read_idx = (c->state.read_buffer == 0x404 || c->state.read_buffer == 0x400) ?
+                                c->state.target.front : c->state.target.back;
+            if (!mw_buffer_cpu_visible(c, read_idx)) {
+                mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+                goto command_complete;
+            }
+            src_buf = c->color_buffers[read_idx];
         }
 
         if (define) {
@@ -3298,45 +3725,17 @@ target_allocation_failed:
             t->internal_rgb[level] = mw_texmgr_internal_rgb(internal_format);
             t->klass[level] = mw_texmgr_internal_class(internal_format);
             t->internal_format[level] = (uint16_t)internal_format;
-            uint32_t r, col;
-            for (r = 0; r < h; ++r) {
-                int64_t src_y = (int64_t)c->height - 1 - ((int64_t)y + r);
-                for (col = 0; col < w; ++col) {
-                    int64_t src_x = (int64_t)x + col;
-                    uint32_t px = 0;
-                    if (src_x >= 0 && src_x < (int64_t)c->width &&
-                        src_y >= 0 && src_y < (int64_t)c->height)
-                        px = src_buf[(size_t)src_y * c->width + (size_t)src_x];
-                    if (t->internal_rgb[level])
-                        px |= 0xffU;
-                    px = mw_texmgr_apply_class(px, t->klass[level]);
-                    t->pixels[level][r * w + col] = px;
-                }
-            }
-        } else {
-            uint32_t r, col;
-            if (!t->pixels[level] || xoffset > t->widths[level] ||
-                w > t->widths[level] - xoffset ||
-                yoffset > t->heights[level] || h > t->heights[level] - yoffset) {
-                mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
-                goto command_complete;
-            }
-            for (r = 0; r < h; ++r) {
-                int64_t src_y = (int64_t)c->height - 1 - ((int64_t)y + r);
-                for (col = 0; col < w; ++col) {
-                    int64_t src_x = (int64_t)x + col;
-                    uint32_t px = 0;
-                    if (src_x >= 0 && src_x < (int64_t)c->width &&
-                        src_y >= 0 && src_y < (int64_t)c->height)
-                        px = src_buf[(size_t)src_y * c->width + (size_t)src_x];
-                    if (t->internal_rgb[level])
-                        px |= 0xffU;
-                    px = mw_texmgr_apply_class(px, t->klass[level]);
-                    t->pixels[level][(yoffset + r) * t->widths[level] +
-                                      (xoffset + col)] = px;
-                }
-            }
+            xoffset = yoffset = 0U;
+        } else if (!t->pixels[level] || xoffset > t->widths[level] ||
+                   w > t->widths[level] - xoffset ||
+                   yoffset > t->heights[level] || h > t->heights[level] - yoffset) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            goto command_complete;
         }
+        mw_copy_to_texture(t, level, xoffset, yoffset, x, y, w, h, src_buf,
+                           mw_target_width(c), mw_target_height(c));
+        if (c->framebuffer.color)
+            t->framebuffer_levels |= (uint16_t)(1U << level);
         if (!mw_raster_upload_level(t, level)) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
@@ -3388,16 +3787,18 @@ target_allocation_failed:
     case MW_DRAW_PACKED_INDEXED:
     case MW_DRAW_OBJECT:
     case MW_DRAW_LOWERED:
+    case MW_DRAW_BLENDED:
     case MW_DRAW_ARRAY_RAW: {
         uint32_t mode = 0, count = 0, flags = 0;
-        const uint8_t *edge_mask = NULL;
+        const uint8_t *edge_mask = NULL, *weights = NULL;
+        uint32_t blend_stride = 0U;
         float *extra = NULL; /* S,T,R,Q of units 2..5 per vertex, or NULL */
         mw_packed_indexed indexed;
         const mw_packed_indexed *packed = NULL;
         int ok = 0;
 
         /* The stencil test needs its buffer before the draw state is synced. */
-        if (c->state.stencil_test && !mw_ctx_alloc_cpu_stencil(c))
+        if (!c->framebuffer.color && c->state.stencil_test && !mw_ctx_alloc_cpu_stencil(c))
             goto command_complete;
 
         if ((cmd->opcode == MW_DRAW_PACKED || cmd->opcode == MW_DRAW_PACKED_INDEXED) &&
@@ -3505,6 +3906,33 @@ target_allocation_failed:
                 extra = c->vertex_scratch + (size_t)count * MW_OBJECT_WORDS;
             ok = mw_decode_draw_lowered_ex(p, cmd->bytes, c->vertex_scratch, extra, &mode,
                                            &count, &flags, &edge_mask);
+        } else if (cmd->opcode == MW_DRAW_BLENDED) {
+            const uint8_t *v = p + 12U;
+            uint32_t words;
+
+            mode = mw_be32(p);
+            count = mw_be32(p + 4);
+            flags = mw_be32(p + 8);
+            words = MW_OBJECT_WORDS + ((flags & MW_LOWERED_UNITS) ? MW_OBJECT_VERTEX_UNITS_WORDS : 0U);
+            blend_stride = 4U * (words + MW_VERTEX_UNITS + 1U);
+            if (!mw_ensure_scratch(c, count * words)) {
+                mw_ctx_set_error(c, MW_GL_OUT_OF_MEMORY);
+                goto command_complete;
+            }
+            if (flags & MW_LOWERED_UNITS)
+                extra = c->vertex_scratch + (size_t)count * MW_OBJECT_WORDS;
+            weights = v + 4U * words;
+            for (uint32_t i = 0; i < count; ++i, v += blend_stride) {
+                for (unsigned w = 0; w < MW_OBJECT_WORDS; ++w)
+                    c->vertex_scratch[(size_t)i * MW_OBJECT_WORDS + w] = mw_bef(v + w * 4U);
+                if (extra)
+                    for (unsigned w = 0; w < MW_OBJECT_VERTEX_UNITS_WORDS; ++w)
+                        extra[(size_t)i * MW_OBJECT_VERTEX_UNITS_WORDS + w] =
+                            mw_bef(v + (MW_OBJECT_WORDS + w) * 4U);
+            }
+            if (flags & MW_LOWERED_EDGE_MASK)
+                edge_mask = v;
+            ok = 1;
         } else if (cmd->opcode == MW_DRAW_ARRAY_RAW) {
             count = mw_be32(p + 4);
             if (!mw_ensure_scratch(c, count * MW_OBJECT_WORDS)) {
@@ -3537,7 +3965,12 @@ target_allocation_failed:
         } else {
             flags &= ~(uint32_t)MW_LOWERED_UNITS;
             minigl_raster_set_wire_extra_units(extra);
-            minigl_raster_draw_wire_v9((uint16_t)mode, c->vertex_scratch, count, flags, (const uint32_t *)edge_mask);
+            if (weights)
+                minigl_raster_draw_wire_blended((uint16_t)mode, c->vertex_scratch, count, flags,
+                                                 (const uint32_t *)edge_mask, &c->blend, weights, blend_stride);
+            else
+                minigl_raster_draw_wire_v9((uint16_t)mode, c->vertex_scratch, count, flags,
+                                           (const uint32_t *)edge_mask);
             minigl_raster_set_wire_extra_units(NULL);
         }
         minigl_profile_pop();
@@ -3575,7 +4008,7 @@ target_allocation_failed:
             c->color_rgb565[outgoing] = gpu_format ? 1U : 0U;
             mw_ctx_diag_snapshot(c, outgoing);
 #if MW_LAZY_TARGET
-            if (retire && c->present_select_nowait != NULL && c->stencil == NULL &&
+            if (retire && c->framebuffer.kind == 0U && c->present_select_nowait != NULL && c->stencil == NULL &&
                 c->present_select_resume != NULL) {
                 next = c->present_select_nowait(c, outgoing);
                 if (next == MW_PRESENT_SELECT_DEFER) {
@@ -3585,7 +4018,6 @@ target_allocation_failed:
                     c->state.target.latest = c->state.target.front;
                     c->deferred_outgoing = (uint8_t)outgoing;
                     c->target_deferred = 1U;
-                    g_target_deferred_ctx = c;
                     break;
                 }
             } else
@@ -3662,7 +4094,7 @@ target_allocation_failed:
     }
 
     case MW_ACCUM:
-        if (!wire_validated && cmd->bytes < 8U) {
+        if (c->framebuffer.color || (!wire_validated && cmd->bytes < 8U)) {
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
@@ -3725,7 +4157,7 @@ target_allocation_failed:
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
             goto command_complete;
         }
-        if (c->state.stencil_test && !mw_ctx_alloc_cpu_stencil(c))
+        if (!c->framebuffer.color && c->state.stencil_test && !mw_ctx_alloc_cpu_stencil(c))
             goto command_complete;
         image.kind = mw_be32(p);
         image.x = mw_bef(p + 4);
@@ -3811,11 +4243,23 @@ static int mw_execute_command(void *user, const mw_command *cmd, int wire_valida
                   cmd->opcode == MW_TEXTURE_3D_IMAGE_RAW ||
                   cmd->opcode == MW_TEXTURE_3D_SUB_RAW ||
                   cmd->opcode == MW_TEXTURE_COPY ||
+                  cmd->opcode == MW_GENERATE_MIPMAP ||
                   cmd->opcode == MW_COLOR_TABLE;
+    mw_ctx *c = user;
+    uint32_t *offscreen = NULL;
     int result;
 
-    if (((mw_ctx *)user)->present_lost)
+    if (c->present_lost)
         return 0;
+    /* In-process submissions skip validation of older hot-path records, but
+     * the new commands share the wire decoder's size, enum and index checks. */
+    if (!wire_validated &&
+        ((cmd->opcode >= MW_TEXTURE_BORDER_COLOR && cmd->opcode <= MW_DRAW_BLENDED) ||
+         (cmd->opcode == MW_STATE && cmd->bytes >= 4U && mw_be32(cmd->payload) >= MW_VERTEX_BLEND)) &&
+        !mw_command_valid(cmd->opcode, cmd->payload, cmd->bytes)) {
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+        return 1;
+    }
 #if MW_LAZY_TARGET
     if (((mw_ctx *)user)->target_deferred) {
         /* While deferred, active_format would read the stale back index. */
@@ -3839,16 +4283,25 @@ static int mw_execute_command(void *user, const mw_command *cmd, int wire_valida
             vertices = mw_be32(p + 4);
             layout = mw_be32(p + 12);
         } else if ((cmd->opcode == MW_DRAW_OBJECT || cmd->opcode == MW_DRAW_LOWERED ||
-                    cmd->opcode == MW_DRAW_ARRAY_RAW) && cmd->bytes >= 8U) {
+                    cmd->opcode == MW_DRAW_ARRAY_RAW || cmd->opcode == MW_DRAW_BLENDED) && cmd->bytes >= 8U) {
             vertices = mw_be32(p + 4);
         }
         minigl_profile_command(cmd->opcode, cmd->bytes, layout, vertices);
+    }
+    if ((cmd->opcode == MW_PRESENT || cmd->opcode == MW_UPLOAD) &&
+        !mw_ctx_enter_window(c, &offscreen)) {
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+        return 0;
     }
     if (texture) {
         minigl_profile_push(MGLP_TEX);
         minigl_profile_count(MGLP_N_TEX_UPLOADS, 1U);
     }
     result = mw_execute_command_body(user, cmd, wire_validated);
+    if (offscreen && !mw_ctx_leave_window(c, offscreen)) {
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+        result = 0;
+    }
     if (texture)
         minigl_profile_pop();
     return result;
@@ -4202,7 +4655,7 @@ static uint32_t mw_host_submit_impl(mw_ctx *c, const uint8_t *packet,
      * another context took the rasterizer or its textures; then complete the
      * swap now, as the eager one would have. */
     if (c->target_deferred) {
-        if ((!mw_ctx_owns_current_target(c) || g_raster_texture_context != c) &&
+        if ((!mw_ctx_owns_current_target(c) || g_raster_context != c) &&
             !mw_ctx_ensure_target(c)) {
             if (!trusted)
                 mw_ctx_retire_wire_draws(c);
@@ -5022,10 +5475,23 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     mw_sync_active_format(c);
     if (!minigl_raster_prepare_present())
         return MW_STATUS_FAILED;
+    uint32_t latest = c->state.target.latest;
+    if (c->framebuffer.color && c->color_rgb565[latest]) {
+        if (c->color_direct[latest]) {
+            if (!mw_buffer_cpu_visible(c, latest))
+                return MW_STATUS_FAILED;
+        } else {
+            uintptr_t address = (uintptr_t)c->color_buffers[latest];
+            if (!minigl_raster_wait_target(address))
+                return MW_STATUS_FAILED;
+            minigl_platform_cache_invalidate(NULL, address, (size_t)c->width * c->height * 2U);
+        }
+    }
     /* The latest buffer may keep the GPU layout while the active one was
      * already converted (or vice versa); follow the buffer, not the live
      * raster target. */
-    source_rgb565 = c->color_rgb565[c->state.target.latest] != 0U;
+    source_rgb565 = c->color_rgb565[latest] != 0U &&
+                    !(c->framebuffer.color && c->color_direct[latest]);
     /* The RGB565 layout shares its row order with the RGBA view converted
      * in place (hardware-confirmed unflipped through app-runtime-25), so no
      * row flip here either; the flip the 68k span path historically applied
@@ -5184,6 +5650,11 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
     if (!mw_ctx_ensure_target(c))
         return MW_STATUS_FAILED;
 #endif
+    if (g_raster_context != c) {
+        if (!mw_ctx_bind_buffers(c))
+            return MW_STATUS_FAILED;
+        mw_ctx_sync_to_raster(c);
+    }
     request_bytes = bytes - 8U;
     card_offset = mw_be32(payload + request_bytes);
     span_bytes = mw_be32(payload + request_bytes + 4U);
@@ -5306,10 +5777,8 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
         return MW_STATUS_OK;
     }
 
-    /* The GL 1.3 texturing words are always accepted by the decoder, and the
-     * CPU rasterizer renders all of them, so the full set is granted, with
-     * every 30.6 feature (RasterIX hands the draws it cannot render to the
-     * CPU). The request is the id alone. */
+    /* This decoder always grants these features. RasterIX hands draws it
+     * cannot render to the CPU. The request is the id alone. */
     if (id == MW_FEATURES) {
         if (bytes != 4U)
             return MW_STATUS_INVALID;
@@ -5321,7 +5790,9 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
                                       MW_FEATURE_STENCIL | MW_FEATURE_LOGIC_OP |
                                       MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
                                       MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
-                                      MW_FEATURE_PALETTED));
+                                      MW_FEATURE_PALETTED | MW_FEATURE_BORDER_COLOR |
+                                      MW_FEATURE_VERTEX_BLEND | MW_FEATURE_FRAMEBUFFER |
+                                      MW_FEATURE_RGB_RENDERBUFFER));
         mw_put_be32(reply + 4, (uint32_t)MW_GL13_MAX_UNITS);
         mw_put_be32(reply + 8, (uint32_t)MW_GL13_MAX_CUBE_SIZE);
         mw_put_bef(reply + 12, MW_GL13_MAX_ANISOTROPY);
@@ -5369,7 +5840,14 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
     }
 
     if (id == MW_CAPTURE) {
-        uint32_t status = mw_capture(c, request, bytes, reply, reply_capacity);
+        uint32_t *offscreen;
+        uint32_t status;
+
+        if (!mw_ctx_enter_window(c, &offscreen))
+            return MW_STATUS_FAILED;
+        status = mw_capture(c, request, bytes, reply, reply_capacity);
+        if (!mw_ctx_leave_window(c, offscreen))
+            return MW_STATUS_FAILED;
         if (status == MW_STATUS_OK && reply_bytes)
             *reply_bytes = 0;
         return status;
@@ -5381,9 +5859,10 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
         uint32_t format, w, h;
         int32_t x, y;
         uint64_t req_bytes;
-        uint32_t *color_buffer;
-        uint32_t row;
-        int read_idx;
+        const uint32_t *color_buffer = NULL;
+        const uint8_t *depth, *stencil;
+        uint32_t row, tw = mw_target_width(c), th = mw_target_height(c);
+        unsigned depth_bytes;
 
         if (bytes != 24)
             return MW_STATUS_INVALID;
@@ -5408,42 +5887,44 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
             return MW_STATUS_OK;
         }
 
-        mw_sync_active_format(c);
-        if (format == MW_GL_STENCIL_INDEX ? !mw_ctx_alloc_cpu_stencil(c) :
-            !(format == 0x1908 ? mw_finish_color_read(c) : minigl_raster_finish()))
-            return MW_STATUS_FAILED;
+        if (c->framebuffer.color) {
+            color_buffer = c->framebuffer.color;
+            depth = c->framebuffer.depth ? c->framebuffer.depth->data : NULL;
+            stencil = NULL;
+        } else {
+            mw_sync_active_format(c);
+            if (format == MW_GL_STENCIL_INDEX ? !mw_ctx_alloc_cpu_stencil(c) :
+                !(format == 0x1908 ? mw_finish_color_read(c) : minigl_raster_finish()))
+                return MW_STATUS_FAILED;
 
-        read_idx = c->state.target.back;
-        /* GL semantics: a GL_FRONT read answers the front buffer -- the
-         * last presented frame -- whatever the buffer count. A single-
-         * buffered context presents by swapping front to the initial back
-         * (1), so falling through to the post-swap back would answer a
-         * buffer nothing was drawn into: the first frame of every
-         * single-buffered context read back black. */
-        if (c->state.read_buffer == 0x404 || c->state.read_buffer == 0x400) {
-            read_idx = c->state.target.front;
-        } else if (c->state.read_buffer == 0) {
-            read_idx = -1;
+            /* GL_FRONT refers to the last presented frame even when there
+             * is only one window colour buffer. */
+            if (format == 0x1908 && c->state.read_buffer != 0U) {
+                uint32_t read_idx = (c->state.read_buffer == 0x404 || c->state.read_buffer == 0x400) ?
+                    c->state.target.front : c->state.target.back;
+                if (!mw_buffer_cpu_visible(c, read_idx))
+                    return MW_STATUS_FAILED;
+                color_buffer = c->color_buffers[read_idx];
+            }
+            depth = c->depth_buffer;
+            stencil = c->cpu_stencil;
         }
-        if (read_idx >= 0 && !mw_buffer_cpu_visible(c, (uint32_t)read_idx))
-            return MW_STATUS_FAILED;
-        color_buffer = (read_idx >= 0 && read_idx < 3) ? c->color_buffers[read_idx] : NULL;
+        depth_bytes = minigl_raster_depth_bits() / 8U;
 
         /* GL glReadPixels produces bottom-row-first reply */
         for (row = 0; row < h; ++row) {
             int64_t gl_row = (int64_t)y + row;
-            int64_t rast_row = (int64_t)c->height - 1 - gl_row;
+            int64_t rast_row = (int64_t)th - 1 - gl_row;
             uint8_t *dst_row = reply + (size_t)row * w * 4;
             uint32_t col;
 
             for (col = 0; col < w; ++col) {
                 int64_t gl_col = (int64_t)x + col;
-                if (rast_row >= 0 && rast_row < (int64_t)c->height &&
-                    gl_col >= 0 && gl_col < (int64_t)c->width) {
+                if (rast_row >= 0 && rast_row < th && gl_col >= 0 && gl_col < tw) {
+                    size_t pixel = (size_t)rast_row * tw + (size_t)gl_col;
                     if (format == 0x1908) { /* GL_RGBA */
                         if (color_buffer) {
-                            uint32_t pix = color_buffer[(size_t)rast_row * c->width +
-                                                        (size_t)gl_col];
+                            uint32_t pix = color_buffer[pixel];
                             dst_row[col * 4]     = (uint8_t)(pix >> 24);
                             dst_row[col * 4 + 1] = (uint8_t)(pix >> 16);
                             dst_row[col * 4 + 2] = (uint8_t)(pix >> 8);
@@ -5452,23 +5933,18 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
                             memset(dst_row + col * 4, 0, 4);
                         }
                     } else if (format == MW_GL_STENCIL_INDEX) {
-                        mw_put_be32(dst_row + col * 4,
-                                    c->cpu_stencil[(size_t)rast_row * c->width + (size_t)gl_col]);
-                    } else { /* GL_DEPTH_COMPONENT */
-                        uint32_t dval = 0;
-                        float df;
-                        if (minigl_raster_depth_bits() == 16U) {
-                            const uint8_t *dp = c->depth_buffer +
-                                ((size_t)rast_row * c->width + (size_t)gl_col) * 2;
-                            dval = ((uint32_t)dp[0] << 8) | dp[1];
-                            df = (float)dval / 65535.0f;
-                        } else {
-                            const uint8_t *dp = c->depth_buffer +
-                                ((size_t)rast_row * c->width + (size_t)gl_col) * 3;
-                            dval = ((uint32_t)dp[0] << 16) | ((uint32_t)dp[1] << 8) | dp[2];
-                            df = (float)dval / 16777215.0f;
+                        mw_put_be32(dst_row + col * 4, stencil ? stencil[pixel] : 0U);
+                    } else if (depth) { /* GL_DEPTH_COMPONENT */
+                        const uint8_t *dp = depth + pixel * depth_bytes;
+                        uint32_t dval = mw_be16(dp);
+                        float max = 65535.0f;
+                        if (depth_bytes == 3U) {
+                            dval = (dval << 8U) | dp[2];
+                            max = 16777215.0f;
                         }
-                        mw_put_bef(dst_row + col * 4, df);
+                        mw_put_bef(dst_row + col * 4, (float)dval / max);
+                    } else {
+                        mw_put_be32(dst_row + col * 4, 0U);
                     }
                 } else {
                     memset(dst_row + col * 4, 0, 4);
@@ -5504,6 +5980,9 @@ uint32_t mw_host_readback_latest_rows(mw_ctx *c, uint8_t *out,
     if (!mw_ctx_ensure_target(c))
         return MW_STATUS_FAILED;
 #endif
+    if (!mw_ctx_bind_buffers(c))
+        return MW_STATUS_FAILED;
+    mw_ctx_sync_to_raster(c);
     mw_sync_active_format(c);
     if (!mw_finish_color_read(c))
         return MW_STATUS_FAILED;

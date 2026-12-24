@@ -130,7 +130,7 @@ run_fifo_scene() {
   fi
 }
 
-SCENES="ef-s1 ef-s2 ef-s3 ef-s4 ef-probe ef-lm ef-stress ef-texenv ef-mask ef-blendbe ef-logicbe"
+SCENES="ef-s1 ef-s2 ef-s3 ef-s4 ef-probe ef-lm ef-stress ef-texenv ef-mask ef-blendbe ef-logicbe ef-band"
 if [ "$MATRIX" != fifo ]; then
   for scene in $SCENES; do
     run_scene "$scene" "$OUT" mmio
@@ -158,10 +158,10 @@ if [ "$MATRIX" != fifo ]; then
   # COLOR_BYTE_SWAP preserves the renderer's logical RGB565 values while
   # storing every pixel in display (big-endian) byte order. ef-lm covers a
   # blend read/modify/write against the byte-order-invariant white base;
-  # ef-mask (G-only and B-only color masks = byte-granular strobes 10 and
-  # 01), ef-blendbe (ZERO,SRC_COLOR blend against the non-symmetric 0x8410
-  # base) and ef-logicbe (XOR fragment logic op against the same base) are
-  # the directed regressions for the WSTRB pair swap and the read unswap:
+  # ef-mask (G-only and B-only colour masks, which read the destination and
+  # write whole pixels), ef-blendbe (ZERO,SRC_COLOR blend against the
+  # non-symmetric 0x8410 base) and ef-logicbe (XOR fragment logic op against
+  # the same base) are the directed regressions for the read unswap:
   # with the swap on each must still match its analytic reference and be
   # byte-identical to its swap-off frame (dump_ppm un-swaps on read).
   for scene in ef-lm ef-mask ef-blendbe ef-logicbe; do

@@ -178,7 +178,7 @@ void minigl_profile_packet_begin(void);
 void minigl_profile_packet_end(uint32_t bytes, uint32_t commands);
 /* One executed wire command: payload bytes, and for draws the vertex layout
  * word and vertex count (0 for other commands). */
-#define MGLP_OPCODES 64U
+#define MGLP_OPCODES 69U
 #define MGLP_LAYOUTS 12U
 void minigl_profile_command(uint32_t opcode, uint32_t bytes, uint32_t layout,
                             uint32_t vertices);

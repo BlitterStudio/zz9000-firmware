@@ -7,7 +7,8 @@ core-1 host described in [minigl-module.md](minigl-module.md).
 
 The slot manifest in `ZZ9000_proto.sdk/ZZ9000OS/src/zzm_manifest.c` is shared
 by the packer and loader. It assigns module ids, names, addresses and sizes.
-Modules use runtime service tables rather than importing firmware ELF symbols.
+Modules use runtime service tables rather than importing firmware ELF symbols,
+so a module works with any firmware that accepts its ABI and module version.
 This runtime is separate from the public mailbox service catalog and the
 [SDK manifest helpers](../sdk/docs/zz9k-modules.md).
 
@@ -22,9 +23,15 @@ A v2 image has a 256-byte `ZZM2` header containing:
 
 `zzm_format.h` defines the layout. A v2 header has one memory quota; the v3
 header has separate resident and per-context quotas. The loader checks
-header shape, ABI, exact file size, manifest slot, required services and
-available quota, then verifies the image hash. A failure leaves the module
+header shape, ABI, the slot's minimum module version, exact file size, manifest
+slot, required services and available quota, then verifies the image hash. A failure leaves the module
 unavailable.
+
+WebM needs module version 2 or later. Version 1 called fixed addresses in the
+firmware build it was linked with, and with any other build it crashed core 1.
+The firmware now reports such a file as `[ZZM] WEBM incompatible: ABI` on the
+UART and does not run it: install the `WEBM.ZZM` from the firmware package. A
+version 2 module also runs on earlier firmware with module ABI 2.
 
 The packer reads little-endian ELF32 input. It rejects `SHT_REL`, `SHT_RELA`
 and `SHT_RELR` sections and allocated sections outside the assigned slot.
@@ -47,7 +54,8 @@ make -C ZZ9000_proto.sdk/ZZ9000OS modules
 ```
 
 `util/check_zzm_conformance.sh` checks a linked module's entry, slot,
-relocations and runtime symbols. See [BUILD.md](../BUILD.md) for the toolchain
+relocations and runtime symbols, and rejects any symbol taken from the
+firmware ELF. See [BUILD.md](../BUILD.md) for the toolchain
 and dependencies.
 
 ## Allocation and C runtime
@@ -226,6 +234,20 @@ the FPGA does not answer Zorro until the Amiga resets and autoconfigures
 the card again. `ZZCardReboot` waits using the native video beam counter,
 then cold-reboots the Amiga.
 
+After a restart the card waits for autoconfig while the Amiga still runs,
+so the service loop normally prints `[reset] Amiga reset` when the Amiga's
+reset follows. That pulse is short and can fall inside a long service
+pass, such as the video mode change the Amiga's own reset causes. The card
+was never configured before it, so the loop cannot infer it either. The
+UART then shows `[reset] Amiga configured the card N ms into this session,
+no reset sampled (longest watch gap M us)` instead. The boot already reset
+the card's services, so nothing else happens. If no video mode is set in
+the 90 s after a session starts (at boot, at a reset, or at that line),
+the UART shows `[reset] no RTG mode set 90 s into this Amiga session` with
+the number of register writes in that session and the last one, so a
+missing RTG screen can be told apart from an Amiga that stopped talking
+to the card.
+
 ## Reading the firmware build id
 
 Two images of one firmware version can differ. The build id tells them
@@ -257,6 +279,87 @@ otherwise. Older firmware reports all four keys as absent.
 `Firmware build:       e584154ba767`, with ` (modified)` appended when key
 45 is present and reads 1. It prints no build line when any of keys 42 to
 44 is absent.
+
+## Detecting the burst scroll copy
+
+An RTG driver can ask whether the firmware moves overlapping blits, such as
+window scrolls, in 64-byte NEON bursts. Git build ids have no order, so they
+cannot answer this. Write key 46 (`ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE`) as a
+16-bit word to `REG_ZZ_CONFIG_KEY` (0xE8), then read the value at 0xE8 and the
+presence flag at 0xEA.
+
+A present key with value 1 (`ZZ_SCROLL_COPY_PROFILE`) means that overlapping
+`BlitRect` and `BlitRectNoMaskComplete` operations with the plain source
+minterm use the burst copy, including the faster row ends and short rows of
+[PR #511](https://github.com/BlitterStudio/ZZ9000-firmware/pull/511). The key
+says nothing about 8-bit blits with a partial write mask or about other
+minterms. It carries no timing data. Older firmware reports it as absent
+(value 0, flag 0), including builds that have the burst copy but predate the
+key.
+
+## Reading and changing the RasterIX clock
+
+Write key 47 (`ZZ9K_CFG_KEY_RASTERIX_CLOCK`) to 0xE8, then read the value
+at 0xE8 and the presence flag at 0xEA. Use 16-bit accesses and keep the
+three accesses together under `Forbid()` and `Permit()`. A zero flag means
+the firmware or FPGA lacks clock control. Do not write the clock register
+in that case.
+
+Bit 0 of the value is 1 for Always on and 0 for Auto. Bit 1 is 1 while
+the renderer sleeps. Bits 15:2 count wakes modulo 16384 since FPGA reset.
+Reading status does not wake the renderer.
+
+Write a 16-bit 0 (Auto) or 1 (Always on) at board offset 0x138
+(`ZZ9K_REG_RASTERIX_CLOCK`) to switch modes without interrupting rendering.
+This does not change the [saved setting](configuration.md).
+
+## Reading and changing the ARM CPU clock
+
+The card's ARM CPU uses Auto unless `ZZ9000.CFG` selects a fixed speed.
+Write key 48 (`ZZ9K_CFG_KEY_CPU_CLOCK`) to 0xE8, then read the value at
+0xE8 and the presence flag at 0xEA. Use 16-bit accesses and keep the three
+accesses together under `Forbid()` and `Permit()`. A zero flag means the
+firmware or platform lacks CPU clock control. Do not write the clock
+register in that case.
+
+The key reports the running card, with or without a `cpu_clock` line in
+`ZZ9000.CFG`. Read it at every status refresh. Status polling does not count
+as activity, so it does not keep Auto at the higher speed.
+
+| Bits | Meaning |
+|---|---|
+| 1:0 | Policy: 0 Auto, 1 Performance, 2 Power saving |
+| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at 667 MHz |
+| 3 | 1 while the CPU runs at 400 MHz |
+| 15:4 | Reserved; ignore them |
+
+Auto runs at 667 MHz while the card is working. It drops to 500 MHz after a
+500 ms quiet period, and to 400 MHz once the card has been quiet for 5
+seconds in total. Work brings the CPU back to 667 MHz; from 400 MHz it goes
+by way of 500 MHz. Performance stays at 667 MHz and Power saving at
+500 MHz.
+
+The 400 MHz step needs a compatible clock setup on the board. Without one,
+Auto uses 667 and 500 MHz only. If the PLL fails to lock while the firmware
+is changing its frequency, the CPU stays at 500 MHz from the I/O PLL and
+clock control is unavailable until the card restarts.
+
+Graphics commands and SDK doorbells wake the CPU after the bus
+acknowledgement. In Auto the firmware also checks the worker queue,
+MiniGL progress, app allocations, audio, storage and USB activity
+at millisecond intervals. An open ARM app keeps the CPU at full speed.
+A burst of eight Ethernet frames sent or consumed in a 50 ms window
+counts as work. Occasional packets can pass at the idle speed.
+A change of the CPU clock source waits for both I²C buses to be idle.
+
+Write a 16-bit 0 (`ZZ9K_CPU_CLOCK_AUTO`), 1 (`ZZ9K_CPU_CLOCK_PERFORMANCE`)
+or 2 (`ZZ9K_CPU_CLOCK_POWERSAVE`) at board offset 0x13c
+(`ZZ9K_REG_CPU_CLOCK`). The speed can take a moment to settle after a
+write, so compare only bits 1:0 to confirm the change. A write does not
+change the [saved setting](configuration.md) or the RasterIX clock.
+
+The firmware's logical timer stays continuous through speed changes, so
+elapsed times and timeouts do not depend on the current CPU speed.
 
 ## Fixed arena and codec slots
 

@@ -130,6 +130,86 @@ int main(void)
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_EVENT_IRQ) != 0);
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_ISO_SIMPLE) != 0);
     CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_ISO_REALTIME) != 0);
+    CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_DONE_IRQ) != 0);
+
+    /* The completion interrupt is a v2 opt-in that validation accepts on
+     * a direct and on a split request. */
+    make_valid_control(&cmd, &ext);
+    CHECK(!zzusb_wants_done_irq(&cmd, 1));
+    put_be16(&cmd.flags, ZZUSB_FLAG_DONE_IRQ);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) == ZZUSB_STATUS_OK);
+    CHECK(zzusb_wants_done_irq(&cmd, 1));
+    CHECK(!zzusb_wants_done_irq(&cmd, 0));
+    put_be16(&cmd.speed, ZZUSB_SPEED_FULL);
+    put_be16(&cmd.split_hub_addr, 2);
+    put_be16(&cmd.split_hub_port, 3);
+    put_be16(&cmd.flags, ZZUSB_FLAG_DONE_IRQ | ZZUSB_FLAG_SPLIT);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) == ZZUSB_STATUS_OK);
+    CHECK(zzusb_wants_done_irq(&cmd, 1));
+
+    /* PERIODIC_READY: a v2 IN request for the whole list, no endpoint. */
+    CHECK((ZZUSB_CAP_BASE & ZZUSB_CAP_PERIODIC_READY) != 0);
+    CHECK(ZZUSB_READY_SIZE == 68u);
+    make_valid_control(&cmd, &ext); /* for its v2 extension */
+    memset(&cmd, 0, sizeof(cmd));
+    put_be16(&cmd.cmd, ZZUSB_CMD_PERIODIC_READY);
+    put_be16(&cmd.direction, 0x80);
+    put_be16(&cmd.xfer_type, ZZUSB_XFER_INTERRUPT);
+    put_be32(&cmd.data_length, ZZUSB_READY_SIZE);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) == ZZUSB_STATUS_OK);
+    CHECK(zzusb_validate_command(&cmd, &ext, 0, 7) ==
+          ZZUSB_STATUS_BADPARAM);
+    put_be32(&cmd.data_length, ZZUSB_READY_SIZE - 1);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
+          ZZUSB_STATUS_BADPARAM);
+    put_be32(&cmd.data_length, ZZUSB_READY_SIZE);
+    put_be16(&cmd.direction, 0);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
+          ZZUSB_STATUS_BADPARAM);
+    put_be16(&cmd.direction, 0x80);
+    put_be16(&cmd.endpoint, 1);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
+          ZZUSB_STATUS_BADPARAM);
+    put_be16(&cmd.endpoint, 0);
+    put_be32(&cmd.dev_addr, 3);
+    CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==
+          ZZUSB_STATUS_BADPARAM);
+    {
+        uint8_t entry[ZZUSB_READY_ENTRY_SIZE];
+
+        zzusb_ready_put_entry(entry, 5, 2, 0x80, 0x1234);
+        CHECK(entry[0] == 5 && entry[1] == 0x82 &&
+              entry[2] == 0x12 && entry[3] == 0x34);
+        zzusb_ready_put_entry(entry, 127, 15, 0, 0);
+        CHECK(entry[0] == 127 && entry[1] == 0x0f &&
+              entry[2] == 0 && entry[3] == 0);
+    }
+
+    {
+        uint32_t reset[2];
+
+        /* Clear-halt resets the one endpoint it names. */
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0000, 0x0082, reset);
+        CHECK(reset[0] == 0 && reset[1] == (1U << 2));
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0000, 0x0001, reset);
+        CHECK(reset[0] == (1U << 1) && reset[1] == 0);
+        /* Clearing another feature resets nothing. */
+        zzusb_toggles_reset_by(0x02, 0x01, 0x0001, 0x0082, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        /* SET_CONFIGURATION resets every endpoint, also for config 0. */
+        zzusb_toggles_reset_by(0x00, 0x09, 0x0001, 0, reset);
+        CHECK(reset[0] == 0xffffU && reset[1] == 0xffffU);
+        zzusb_toggles_reset_by(0x00, 0x09, 0x0000, 0, reset);
+        CHECK(reset[0] == 0xffffU && reset[1] == 0xffffU);
+        /* SET_INTERFACE, a class request with bRequest 9 and
+         * GET_CONFIGURATION reset nothing. */
+        zzusb_toggles_reset_by(0x01, 0x0b, 0x0001, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        zzusb_toggles_reset_by(0x21, 0x09, 0x0200, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+        zzusb_toggles_reset_by(0x80, 0x08, 0x0000, 0x0000, reset);
+        CHECK(reset[0] == 0 && reset[1] == 0);
+    }
 
     make_valid_control(&cmd, &ext);
     CHECK(zzusb_validate_command(&cmd, &ext, 1, 7) ==

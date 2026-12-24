@@ -30,8 +30,9 @@ sets it from `--rasterix-stencil`. The renderer changes behind it are
 
 `RasterIX_EF` has an `idle` output (command stream executed, no AXI
 transaction outstanding), and its command stream has a `FENCE` operation that
-waits for the same condition. The wrapper leaves `idle` unconnected:
-`STATUS.IDLE` keeps its own definition and the colour swap is not delayed. A
+waits for the same condition. The wrapper uses `idle` for [clock
+gating](README.md#renderer-clock). `STATUS.IDLE` keeps its own definition
+and the colour swap is not delayed. A
 driver that wants a frame fence can send `FENCE` before the swap command, or
 the wrapper can gate `swap_fb` on `idle`. Either change alters swap timing on
 the card. The firmware sends no `FENCE` command.

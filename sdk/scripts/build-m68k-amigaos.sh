@@ -5,7 +5,7 @@ set -e
 
 # GCC 16. The tag follows release candidates, so the digest pins the
 # compiler; card runs of it happen before releases.
-IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:586fbfba0f14f175a4338ea29b51cc00a0a49d5363d3be9b41ccc874c344f742}"
+IMAGE="${IMAGE:-amigadev/crosstools:m68k-amigaos@sha256:0ac98dbb3ee4dc94290590f322cd4a9b60dca56ffc3329693ab68806b19b4861}"
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 # aar.library is built here from the aar checkout pinned in sdk/AAR_REF: the
@@ -205,6 +205,7 @@ m68k-amigaos-gcc -noixemul -nostartfiles -nostdlib -Os -s -fomit-frame-pointer \
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-smoke.c -o build/zz9k-smoke
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-surface-info.c -o build/zz9k-surface-info
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-palette.c -o build/zz9k-palette
+m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-blockstore.c -o build/zz9k-blockstore
 m68k-amigaos-gcc $CFLAGS -Itools build/m68k/zz9k_host.o build/m68k/zz9k-fb-common.o \
   tools/zz9k-fbtest.c -o build/zz9k-fbtest
 m68k-amigaos-gcc $CFLAGS -Itools build/m68k/zz9k_host.o build/m68k/zz9k-fb-common.o \

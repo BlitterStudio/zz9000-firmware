@@ -299,6 +299,8 @@ static enum zzm_state verify_header_shape(const zzm_header_t *header,
                                 header->fini_entry >= slot->address + header->image_size)) ||
         header->image_size > UINT32_MAX - ZZM_HEADER_SIZE)
         return ZZM_STATE_REJECTED_SLOT;
+    if (header->module_version < slot->min_version)
+        return ZZM_STATE_REJECTED_ABI;
     expected_size = ZZM_HEADER_SIZE + header->image_size;
     return file_size == expected_size ? ZZM_STATE_AVAILABLE : ZZM_STATE_REJECTED_SLOT;
 }

@@ -73,8 +73,8 @@ $(BUILD)/a/loader_smoke: a/loader_smoke.c $(A_RUNTIME_OBJS) | $(BUILD)
 $(BUILD)/a/runtime_host_test: a/runtime_host_test.c $(A_RUNTIME_OBJS) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -o $@ $< $(A_RUNTIME_OBJS)
-# Suites that need the real card pool and commit ledger: the loader's staging
-# block is a class APP pool block, as on the card.
+# Suites that need the real card pool and commit ledger: the loader streams
+# the image into real frames of the commit ledger, as on the card.
 LOADER_INCREMENTAL_HOST_OBJS := $(BUILD)/a/zzapp_loader_incremental.o \
 	$(BUILD)/a/zzapp_host.o $(BUILD)/a/zzapp_api.o $(BUILD)/a/zzapp_kernel.o \
 	$(A_REC_OBJS)
@@ -93,12 +93,26 @@ $(BUILD)/a/retire_test: a/retire_test.c $(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REA
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -DSMP_LOCK_HOST_TEST -DMMU_PAGE_HOST_TEST \
 		-I../card_pool -I../mmu/mock -o $@ $< \
 		$(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REAL_AS_HOST_SOURCES)
+# Code regions on the real commit ledger and address space: descriptors,
+# accounting, synchronisation and teardown.
+ZZAPP_TESTS += $(BUILD)/a/code_region_test $(BUILD)/a/code_host_test
+$(BUILD)/a/code_region_test: a/code_region_test.c $(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REAL_AS_HOST_SOURCES) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(ZZAPP_HARNESS_CFLAGS) -DSMP_LOCK_HOST_TEST -DMMU_PAGE_HOST_TEST \
+		-I../card_pool -I../mmu/mock -o $@ $< \
+		$(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REAL_AS_HOST_SOURCES)
+# The same calls in the host harness, where apps run natively.
+$(BUILD)/a/code_host_test: a/code_host_test.c $(A_RUNTIME_OBJS) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(ZZAPP_HARNESS_CFLAGS) -o $@ $< $(A_RUNTIME_OBJS)
 $(BUILD)/a/loader_dynamic_test: a/loader_dynamic_test.c $(A_RUNTIME_OBJS) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -o $@ $< $(A_RUNTIME_OBJS)
+# --wrap=malloc: the test caps the heap while LOAD_END runs.
 $(BUILD)/a/loader_elf_test: a/loader_elf_test.c $(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REAL_AS_HOST_SOURCES) | $(BUILD)
 	@mkdir -p $(dir $@)
 	$(CC) $(ZZAPP_HARNESS_CFLAGS) -DSMP_LOCK_HOST_TEST -DMMU_PAGE_HOST_TEST \
+		-Wl,--wrap=malloc \
 		-I../card_pool -I../mmu/mock -o $@ $< \
 		$(LOADER_REAL_AS_HOST_OBJS) $(LOADER_REAL_AS_HOST_SOURCES)
 $(BUILD)/a/display_fallback_test: a/display_fallback_test.c $(A_RUNTIME_OBJS) $(BUILD)/a/zzapp_services.o | $(BUILD)

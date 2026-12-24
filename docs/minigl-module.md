@@ -96,6 +96,13 @@ On RasterIX firmware, command buffers request the
 [dedicated command window](memory-map.md#minigl-command-ring-window).
 Older firmware or an unavailable window uses the ordinary heap.
 
+Up to eight 68k contexts can share one RasterIX engine, subject to available
+card memory. Each keeps its own targets, texture pages, sampler settings
+and command buffers. Two programs can use the same texture number without
+sharing an image. The module waits for pending work when the engine changes
+hands, not after every packet. Closing one program leaves the others able
+to use RasterIX. See [multiple contexts](minigl-v29-zz9000-transport.md#63-multiple-contexts).
+
 The runtime admits one app GL binding at a time. The
 [app runtime contract](app-runtime.md#address-spaces-and-svc) describes its
 display-id checks. The runtime acquires the module, validates its registration and binds the
@@ -206,13 +213,65 @@ samples material state at `End` for the `Begin`/`End` block.
 
 ### RasterIX colour mask
 
-RasterIX applies the colour mask to whole bytes of its RGB565 pixels, and
-red, green and blue share those bytes. A draw or clear whose colour mask
-keeps some of red, green and blue but not all of them runs on the CPU,
-because with green masked RasterIX would leave red unwritten too. A draw
-with all three on or all three off, and a colour clear with all three on,
-run on RasterIX whatever the mask says for alpha, which RGB565 does not
-store.
+On an image that reports bit 6 (`COLOR_MASK`) of CSR `0x58`, a draw whose
+colour mask keeps some of red, green and blue runs on RasterIX: the fragment
+pipeline reads the destination, keeps its value in every masked component
+and writes the whole pixel. A colour clear with such a mask still runs on the
+CPU, because the clear does not go through the fragment pipeline.
+
+An older image applies the colour mask to whole bytes of its RGB565 pixels,
+and red, green and blue share those bytes. There a draw or clear whose colour
+mask keeps some of red, green and blue but not all of them runs on the CPU,
+because with green masked RasterIX would leave red unwritten too.
+
+On every image a draw with all three on or all three off, and a colour clear
+with all three on, run on RasterIX whatever the mask says for alpha, which
+RGB565 does not store.
+
+### RasterIX depth writes
+
+A draw writes depth only when `GL_DEPTH_TEST` is enabled and the depth
+mask allows writes. A background drawn with the test disabled leaves the
+depth buffer intact. `glClear(GL_DEPTH_BUFFER_BIT)` still clears depth
+with the test disabled, unless `glDepthMask(GL_FALSE)` blocks the clear.
+
+### Alpha-tested triangles on the ARM
+
+For two 2D textures with `GL_MODULATE` on unit 1, the final alpha cannot
+exceed the alpha sampled from unit 1. With `GL_GREATER` or `GL_GEQUAL`,
+the CPU rasterizer can skip unit 0 when that upper bound fails the test.
+It still combines the textures in unit order and tests the resulting alpha
+before writing a pixel. This saves work on transparent layers such as fur
+without changing which draws run on RasterIX.
+
+The ARM reuses the same wrapped coordinates for both mip levels. For
+`GL_LUMINANCE_ALPHA`, it filters luminance once for red, green and blue
+and filters alpha separately. It still rounds each mip level before
+blending the two.
+
+### RasterIX blend equations
+
+`GL_FUNC_ADD` blends on every RasterIX image. `GL_FUNC_SUBTRACT`,
+`GL_FUNC_REVERSE_SUBTRACT`, `GL_MIN` and `GL_MAX` blend on RasterIX when the
+image reports bit 5 (`BLEND_EQUATION`) of CSR `0x58`; the firmware then
+writes the equation into bits 11:9 of the feature register (see
+`rtl/zz9k_rix/README.md`). On an older image a draw that blends with one of
+them runs on the CPU with the fallback reason `blend equation`. The equation
+applies only while blending is enabled: a draw with blending off runs on
+RasterIX whatever equation the application left set, and the passes the
+module blends itself (the lightmap and secondary-colour passes) always add.
+
+RasterIX computes a subtraction from the two blend products and rounds once,
+where the CPU rasterizer rounds each product to 8 bits first, so a channel
+can differ by one 8-bit step before the RGB565 store, as it already can for
+`GL_FUNC_ADD` with factors other than `ZERO` and `ONE`. `GL_MIN` and
+`GL_MAX` ignore the factors and are exact. A blend also reads the
+destination back from RGB565, where the CPU rasterizer keeps 8 bits, and a
+subtraction passes that difference on. In the xsim replay of the
+`blend_equation` capture scene (see `test/rix_xsim/README.md`) every pixel
+of the five strips is within one RGB565 step of the CPU frame except 4 of
+307,200 pixels, which are two green steps off in the `GL_FUNC_SUBTRACT`
+strip; `blended_quad` still matches the CPU frame exactly.
 
 ### RasterIX flat shading and REPLACE alpha
 
@@ -251,9 +310,9 @@ vertex's transformed data wherever the same index appears in the draw. This
 also works with lighting and texture coordinate generation. Clipping and
 flat shading follow the same rules as for triangle lists sent without indices.
 
-Both passes of the lightmap path carry the flat colour. The first pass of a
-secondary-colour draw carries the flat primary colour and the second the flat
-secondary colour. The packed draw fast path applies the rule too. The older
+Both passes of the lightmap path carry the flat colour. The draw's own pass
+of a secondary-colour draw carries the flat primary colour and its secondary
+pass the flat secondary colour. The packed draw fast path applies the rule too. The older
 array-draw entry gives a quad its last vertex and a polygon its first, and
 RasterIX follows it there.
 
@@ -286,6 +345,14 @@ and `BLEND` multiply the fragment alpha by the texture alpha, and `DECAL`
 keeps the fragment alpha. An RGB texture reads alpha 1, which gives the same
 result as the CPU in all four, so they need no change.
 
+A draw that textures unit 1 with unit 0 off samples unit 1's texture into
+the primary colour, which is what unit 0 does alone. RasterIX draws it on
+TMU0 with unit 1's texture, environment, environment colour, LOD bias and
+texture coordinates, under the same rules as a unit 0 draw. With `GL_COMBINE`
+or a cube map on unit 1 the draw stays on the CPU with the reason
+`gl13 texturing`, because the module maps the combiner and selects cube faces
+for unit 0 only.
+
 ### RasterIX polygon offset
 
 `GL_POLYGON_OFFSET_FILL` draws on RasterIX. The backend adds GL's bias,
@@ -301,14 +368,37 @@ vertices keep the unclamped plane. A bias of -1 or less, or 1 or more, takes
 every fragment to 0 or 1, and the triangle is drawn at that depth; this
 keeps the vertices inside the range RasterIX's depth interpolation holds.
 `GL_POLYGON_OFFSET_LINE` and `GL_POLYGON_OFFSET_POINT` affect only polygons
-drawn in line or point mode, and those stay on the CPU. The squares RasterIX
-draws for points primitives take no offset. Offset values set while no
-offset is enabled do not affect a draw.
+drawn in line or point mode, and those stay on the CPU. The triangles RasterIX
+draws for points and lines primitives take no offset. Offset values set while
+no offset is enabled do not affect a draw.
+
+### RasterIX lines
+
+`GL_LINES`, `GL_LINE_STRIP` and `GL_LINE_LOOP` of width 1 draw on RasterIX.
+The backend queues each segment as a parallelogram one pixel across, split
+into two triangles, and sets the tie rule of each edge so that the triangles
+cover the pixels the CPU rasterizer draws:
+
+- along the major axis, every pixel whose centre lies between the endpoints,
+  both ends included;
+- across it, the one pixel whose centre lies in `[c - 1/2, c + 1/2)` of the
+  point `c` where the line crosses that column or row.
+
+A pixel on the diagonal the two triangles share is drawn once. RasterIX holds
+vertex positions to 1/32 pixel, so an endpoint off that grid is rounded, and
+where the line passes within that rounding of a pixel boundary the pixel next
+to the CPU's can be drawn, as with triangles.
+
+Colour, depth and texture coordinates vary along the line as on the CPU. Flat
+shading takes both colours of the segment's second vertex, and a segment of
+zero length draws the CPU's one-pixel square. Wider lines, and lines with a
+cube map bound, run on the CPU with the reason `draw rejected`.
 
 ### RasterIX fog
 
 `GL_FOG` with `GL_LINEAR`, `GL_EXP` or `GL_EXP2` draws on RasterIX under a
-perspective projection. The fog unit mixes the RGB of each fragment toward
+perspective projection, and under an orthographic one where each primitive
+lies at one eye distance (below). The fog unit mixes the RGB of each fragment toward
 the fog colour and leaves alpha alone, as GL does, by a factor it reads from
 a table of 33 points. The backend sets the fog feature bit, writes the fog
 colour when it changes and the table when the mode, its start and end or
@@ -340,15 +430,30 @@ The table is an approximation of the fog function:
   resolves is accurate to about `d / (n * 2^13)` of itself, and from
   `n * 2^13` on the value reads zero, which fogs fully.
 
-The draw stays on the CPU, with the fog reason, for an orthographic
-projection and any projection whose fourth row is not (0, 0, -s, 0) or whose
-third row has x or y terms, for a modelview that changes w, for a fog mode GL
-does not have, for a second pass (unit 1 or a secondary colour would fog its
-terms separately), and when the fog factor is above 1/64 anywhere from
-`n * 2^13` to the far plane (to infinity without one). The factor is
-monotone in the distance in every mode but does not always fall, as with
-linear fog whose start is above its end, so the two ends of that range are
-checked. Clears are not fogged and do not depend on any of this.
+Under an orthographic projection, whose fourth row is (0, 0, 0, 1), the clip w
+is 1 and says nothing about the distance. Each vertex brings the fog coordinate
+the CPU rasterizer interpolates instead, and the CPU fogs by its magnitude. A
+triangle, line or point whose vertices have one coordinate `c` (one eye
+distance, on one side of the eye) is fogged by `f(|c|)` all over: its draw
+writes a table that holds `f(|c|)` at every point and a constant value of 0.25,
+which reads it. The next primitive with another coordinate continues the draw
+with its own table. A primitive whose vertices have different coordinates would
+need a factor that varies across it; the draw then stays on the CPU with the
+fog reason. If part of the draw has already gone to RasterIX (a draw longer
+than one command buffer), a CPU redraw would draw that part twice, so such a
+primitive takes the coordinate of its first vertex. The packed fast path
+computes no fog coordinates, so packed draws under such fog take the general
+path.
+
+The draw stays on the CPU, with the fog reason, for any other projection whose
+fourth row is not (0, 0, -s, 0) or whose third row has x or y terms, for a
+modelview that changes w, for a fog mode GL does not have, for a second pass
+(the lightmap path's unit 1 or a secondary colour would fog its terms
+separately), and when the fog factor is above 1/64 anywhere from `n * 2^13` to
+the far plane (to infinity without one). The factor is monotone in the distance
+in every mode but does not always fall, as with linear fog whose start is above
+its end, so the two ends of that range are checked. Clears are not fogged and
+do not depend on any of this.
 
 With the affine modelview the backend requires, an object w other than 1
 breaks two things. Wire draws fog `|eye z / eye w|` on the CPU while the plane
@@ -416,49 +521,73 @@ pages and no DDR. The cache-line and address-width figures are in
 `rtl/rasterix/PATCHES.md`.
 
 Sampled textures must fit without resizing and use the same nearest or
-linear filter for minification and magnification. Mip selection on textures
+linear filter for minification and magnification, or have their draw split
+by filter as described under "Split filters" below. Mip selection on textures
 larger than 1×1 stays on the CPU because RasterIX uses a different footprint.
 Draws fall back when the sampled format cannot preserve a required component
 or when repeated operands or scaling would amplify source quantization
-beyond RasterIX's RGB565 precision. DOT3 counts as scaling, since it
+beyond RasterIX's RGB565 precision. The alpha function's texture arguments
+count only when a blend or the alpha test is enabled: its result is the
+fragment alpha, and RasterIX draws into RGB565, which keeps none. An RGB
+argument that reads the texture alpha always counts. DOT3 counts as scaling, since it
 multiplies by four, so its texture arguments must be stored without loss and
 sampled with nearest filtering unless the image is a single texel. Crossbar
 reads from another unit and `GL_COMBINE` with multiple enabled units stay on
 the CPU. The classic two-pass lightmap path is unchanged.
 
-A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes,
-as the lightmap path does. The first pass is the draw without the secondary
-colour: the lit primary colour, which leaves the specular term out, and the
-texture environment of unit 0. The second pass draws the same triangles with
-the secondary colour as the vertex colour and the texture off. It blends with
-`ONE, ONE`, which the blender saturates, and keeps the colour mask of the draw.
-A draw that writes depth runs the second pass with `GL_EQUAL` and no depth
-writes only when that covers exactly the fragments the first pass wrote.
-`LEQUAL`, `GEQUAL`, `EQUAL` and `ALWAYS` do: a fragment that passes leaves
-the stored depth equal to its own, and one that fails leaves it different.
+A lit draw with `GL_SEPARATE_SPECULAR_COLOR` runs on RasterIX in two passes
+per triangle. One pass is the draw without the secondary colour: the lit
+primary colour, which leaves the specular term out, and the texture
+environment of unit 0. The other draws the same triangle with the secondary
+colour as the vertex colour, the texture off and no depth writes, and keeps
+the colour mask of the draw. Whichever runs second blends with `ONE, ONE`,
+which the blender saturates. The two passes must meet the same fragments.
+
+Usually the draw's own pass runs first and the secondary colour is added
+after it. A draw that writes depth then runs the secondary pass with
+`GL_EQUAL`. That covers exactly the fragments the first pass wrote for
+`LEQUAL`, `GEQUAL`, `EQUAL` and `ALWAYS`: a fragment that passes leaves the
+stored depth equal to its own, and one that fails leaves it different. A
+draw that writes no depth repeats its own depth function in both passes, and
+a draw without a depth test has none in either.
+
 `LESS`, `GREATER` and `NOTEQUAL` can fail a fragment whose depth already
-equals the stored one, and `NEVER` writes nothing, so a draw that writes
-depth with one of those stays on the CPU. A draw that writes no depth
-repeats its own depth function, still without writes, and a draw without a
-depth test has none in either pass. The secondary colour of a vertex is the
-specular term that lighting computes for
-the face being drawn, so a back face under two-sided lighting uses the back
-material. Smooth shading interpolates it. Flat shading takes both colours
-from the provoking vertex, the last vertex of the triangle, as the CPU
-rasterizer does.
+equals the stored one, which `GL_EQUAL` would then pass, and `NEVER` writes
+nothing. A draw that writes depth with one of those runs the passes the other
+way round: the secondary colour first, unblended, with the draw's depth
+function and no depth writes, then the draw's own pass added with
+`ONE, ONE`, with the same function and the draw's depth writes. Only the
+second pass writes depth, so both test against the same stored depth and
+pass for the same fragments. Before December 2026 these draws stayed on the
+CPU. The other order would cover every function, but it rounds the secondary
+colour to RGB565 first. In the xsim replays that left RasterIX's frame lower
+than the CPU's more often (see the `secondary_less` scene in
+`test/rix_xsim/README.md`), so it is used only where the usual order cannot
+be.
+
+The secondary colour of a vertex is the specular term that lighting computes
+for the face being drawn, so a back face under two-sided lighting uses the
+back material. Smooth shading interpolates it. Flat shading takes both
+colours from the provoking vertex, the last vertex of the triangle, as the
+CPU rasterizer does.
 
 The passes always alternate, one triangle at a time. Two coplanar triangles
 of one draw can both pass the first pass, and running every first pass before
-every second pass would then add the secondary colour twice. The lightmap
-path keeps its own batching.
+every second pass would then add the secondary colour twice. A secondary pass
+that runs first writes no depth, so batched it would test each triangle
+against the depth from before the draw. The lightmap path keeps its own
+batching.
 
 The CPU rasterizer adds the secondary colour to the result of the texture
 environments and rounds once. RasterIX stores the first pass as RGB565 before
 the second pass adds to it, so the two frames are not bit-exact. In the xsim
 replay of the `secondary_light` scene (see `test/rix_xsim/README.md`) every
-channel is within one RGB565 step of the CPU frame. On a card, a lit quad
-pair with `LEQUAL` and depth writes differed from the CPU frame by one step in
-167 of 256 sampled pixels and by two steps in the blue channel of one pixel.
+channel is within one RGB565 step of the CPU frame. In `secondary_less`,
+which runs the passes the other way round, 35 of 307,200 pixels are two
+steps off and most others that differ are one step low. On a card, a lit
+quad pair with `LEQUAL` and depth writes
+differed from the CPU frame by one step in 167 of 256 sampled pixels and by
+two steps in the blue channel of one pixel.
 Both quads have the same w at every vertex. RasterIX interpolates vertex
 colours linearly in screen space: the perspective correction of colours in
 upstream `AttributeInterpolator.v` is left out, for the primary colour of
@@ -467,8 +596,7 @@ both for perspective, so on a triangle whose w varies strongly a highlight
 can differ by far more than one step.
 
 The draw stays on the CPU when blending, the alpha test or the stencil test
-is enabled, when it writes depth with `LESS`, `GREATER`, `NOTEQUAL` or
-`NEVER`, when unit 1 is also enabled (the second pass belongs to the
+is enabled, when unit 1 is also enabled (the second pass belongs to the
 lightmap there), or when other GL 1.3 state applies: a third or later unit, a
 cube map, R or Q texture coordinate generation, normal map or reflection map
 generation, or a LOD bias on an image without the LOD capability. Fog with a
@@ -538,12 +666,81 @@ one row and one column of pixels. When the whole-tile subtraction of setup
 would leave a coordinate above 6 in magnitude, the firmware subtracts the
 whole repeats of the triangle's centre instead and scales S, T and Q together
 by a power of two. A triangle that still reaches more than 27 repeats from its
-centre (15 when w differs between its vertices) sends its draw to the CPU. A
-draw too large for one command buffer is submitted in parts while it is
-recorded, and the CPU cannot redraw only the rest of it. When such a triangle
-comes after the first part has gone to RasterIX, it is drawn there with the
-whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q scaled by a
-power of two), and its texture can jump where the planes wrap.
+centre (15 when w differs between its vertices) is drawn as several
+descriptors of the same triangle, each with its bounding box cut to one
+rectangle and its coordinates centred on the repeats the triangle takes there.
+The rectangles halve the triangle's bounding box (cut to the scissor and the
+target) across its longer side until the coordinates at the corners of the
+triangle's part in each rectangle fit. The edges stay the triangle's and the
+rectangles do not overlap, so every pixel is covered as before, once, with the
+same colour, depth and texture coordinate up to whole repeats. GLBench 1.0's
+lake, one quad repeating 24 times across and 40 times into the distance, is
+drawn this way. Both passes of a lightmap draw use the same rectangles, each
+centred on its own coordinates.
+
+A triangle that would need more than 64 rectangles sends its draw to the
+CPU. A draw too large for one command buffer is submitted in parts while it
+is recorded, and the CPU cannot redraw only the rest of it. When such a
+triangle comes after the first part has gone to RasterIX, it is drawn there
+with the whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q
+scaled by a power of two), and its texture can jump where the planes wrap.
+
+The TMU holds a texture of at most 256 texels a side. A 2D texture whose level
+0 is a power of two on both axes, with a side above 256 and none above 4096,
+is drawn from tiles. The firmware stores no RasterIX image for it; it builds
+a tile from the CPU renderer's copy of the texture when a draw first needs it.
+A tile is an ordinary RasterIX texture holding the levels from one level of
+the application's chain on. On an axis of at most 256 texels at that level it
+holds the whole axis and samples it with the texture's wrap. On a longer axis
+it holds a window of 256 texels that starts at a multiple of 128 (wrapping
+round the end of a repeating axis), clamped at its edges, and at each later
+level the same window, up to six levels further. The tile of the whole
+texture at its first level of at most 256 texels a side holds every level from
+there to the end of the chain.
+
+Each triangle is drawn as descriptors of itself cut to rectangles, as for wide
+repeats above. A rectangle is drawn from the tile that holds every texel the
+TMU can read there. That covers the levels its texel step can select, and one
+texel more on each side of the coordinates of its samples. The step is bounded
+from the change of S, T and Q to the diagonal neighbour at the corners of the
+triangle's part in the rectangle, with 5% and 1/32 texel to spare. Where no
+tile holds a rectangle, it is halved across the side along which the coordinate
+that did not fit (or, for the levels, Q) changes most. The tile coordinates are
+the application's scaled by a power of two and shifted, so every sample reads
+the same texels at the same levels as a TMU holding the whole texture would. A
+rectangle of one sample always fits. The LOD register limits each tile to the
+levels the rectangle reads, so a mipmapped tiled texture needs the LOD
+capability. Without mipmaps the tile starts at the base level, which is the
+level the TMU reads. A stretch of a clamped axis that lies wholly beyond one
+edge reads only that edge, and its coordinates are moved to two units beyond
+it, inside what the TMU interpolates. An axis that is already one texel at the
+tile's first level (a texture far longer than it is wide, or a base level past
+the end of its short axis) keeps its coordinate scaled down, so that the TMU
+counts the step along it as it would in the whole texture. Where a pixel's
+diagonal neighbour lies beyond the horizon of the triangle's plane, the TMU
+divides by a Q of the wrong sign and its step measures nothing. Such pixels are
+drawn in rectangles of one pixel, and one that no window tile holds at every
+level of the draw is drawn from the tile of the whole texture.
+
+The tiles stay cached. An upload, a sub-image or a delete of the texture drops
+them, and a tile that a recorded draw samples stays until that draw retires.
+Every op lists every page of its texture, so a tile of a texture without
+mipmaps has pages for level 0 only. Each rectangle that changes tile starts an
+op with its own texture state. A texture drawn 1:1, such as a HUD or GLBench
+1.0's `tex.wide` bands, splits where its windows end. Without mipmaps, a texture
+minified many times takes rectangles of a few pixels where its axes run at an
+angle to the screen. A draw that needs more than 4096 rectangles before any of
+it has gone to RasterIX goes to the CPU with the reason `draw rejected`.
+
+A tiled texture draws on one unit alone (unit 0, or unit 1 with unit 0 off).
+With both units enabled, or with the second pass of the secondary colour, its
+draw stays on the CPU, with the reason `multitexture` or `gl13 texturing`. An
+axis above 256 texels repeats or clamps; a mirrored repeat or clamp to border
+there sends the draw to the CPU (`gl13 texturing`), and so does clamp to border
+on an axis that is one texel at a level the draw can read. The other sampler
+rules are those of a 2D texture, with the levels running to the end of the
+application's chain. A texture that is not a power of two keeps its level 0
+rounded up to a power of two and averaged down to 256 texels on a longer side.
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
@@ -682,9 +879,9 @@ bit (bit 3) of the TEXTURE register. `GL_LINEAR_MIPMAP_LINEAR` with
 `GL_LINEAR` magnification and `GL_NEAREST_MIPMAP_LINEAR` with `GL_NEAREST`
 magnification are card draws then. The TMU has one filter bit for every level
 and for magnification, so a combination whose magnification filter differs
-from its level filter stays on the CPU, and that includes the GL default of
-`GL_NEAREST_MIPMAP_LINEAR` with `GL_LINEAR`. Without the bit every
-`*_MIPMAP_LINEAR` filter stays on the CPU.
+from its level filter, including the GL default of `GL_NEAREST_MIPMAP_LINEAR`
+with `GL_LINEAR`, is drawn split by filter (see "Split filters"). Without the
+bit every `*_MIPMAP_LINEAR` filter stays on the CPU.
 
 A trilinear texture always writes register 19 with the enable bit and bit 30
 set, for the levels from its base level to the last level of its chain, so
@@ -752,10 +949,10 @@ levels it would sample are missing.
 The fallback reason for unsupported GL 1.3 operations is `gl13 texturing`
 in the log and `[MGLP]` counters. It also names a mirrored or border wrap
 the card cannot draw, and LOD controls it cannot draw. As with other fallback
-reasons, the first CPU draw holds the frame on the CPU. A secondary-colour
+reasons, the frame goes back to RasterIX after the CPU draw (see CPU draws in
+a RasterIX frame). A secondary-colour
 draw that stays on the CPU because of blending, the alpha test, the stencil
-test, a second unit, or depth writes with `LESS`, `GREATER`, `NOTEQUAL` or
-`NEVER` records `gl13 texturing` as well.
+test or a second unit records `gl13 texturing` as well.
 
 Two reasons concern the texture pool. `texture without level 0` means the
 bound texture, or a face of a bound cube map, has no level 0 image in the
@@ -768,6 +965,54 @@ from level 0, and the conformance run builds the case on purpose.
 `residency exhausted` means the CPU store holds level 0 and the card does
 not, because the pool had no room for it. The numbers are 13 and 8.
 
+### Split filters
+
+A texture whose magnification filter differs from the filter its
+minification takes from a level (`GL_NEAREST` with `GL_LINEAR`, or
+`GL_LINEAR_MIPMAP_NEAREST` with `GL_NEAREST`, for example) is drawn on
+RasterIX in rectangles. In each rectangle the CPU renderer takes one of the
+two filters at every pixel. Where it magnifies, the rectangle samples the base
+level with the magnification filter and without register 19. Where it
+minifies, the rectangle samples the texture with the minification filter
+under the rules of any other draw, so the mip levels, the trilinear
+capability and the LOD register work as described above.
+
+The CPU renderer chooses per pixel from the squared texel step rho² at level
+0. Its classic sampler takes the analytic gradient and magnifies when rho² is
+at most 1, or 2 for a `GL_LINEAR` magnification over a `GL_NEAREST_MIPMAP_*`
+minification (GL's crossover at a LOD of 0.5). It takes this footprint only
+for a texture whose whole chain is there in level 0's format. Its extended
+sampler takes the differences to the pixel on the right and the pixel below
+and magnifies when 0.5 log2 rho² plus the LOD bias is at most that
+crossover. A draw uses the extended sampler when it has any GL 1.3 state,
+including a LOD bias, or a mirrored or border wrap. The backend bounds rho²
+over each rectangle from the planes of S, T and Q, the same way, and keeps a
+rectangle whole when the bound clears the limit by 1/4096. Otherwise it cuts
+the rectangle where the side changes along its middle line, or, when both
+ends of that line take one side, an eighth of the way in from the end nearer
+the limit, where the bound is too loose to clear it. A single pixel,
+and a rectangle whose bounds lie within 2^-20 of each other (an affine
+triangle has the same rho² everywhere), takes the side of its rho², counting
+up to 2^-20 above the limit as magnified. The CPU's float rounding decides
+there, a texture drawn at exactly one texel a pixel is magnified on the CPU,
+and a step that varies changes far more than that from one pixel to the next,
+so such pixels are rare. The rectangles of one side are drawn before those
+of the other, so a triangle adds at most two ops.
+
+Where the pixel to the right or below has Q 0, the extended sampler takes no
+gradient, so the LOD is the bias alone; the backend gives such a pixel the
+same side. Once part of a split draw has been submitted it is not handed to
+the CPU, which would draw that part a second time. A pixel where Q is 0, or whose
+texture coordinates are not numbers, is then left out, and a triangle whose
+planes are not numbers is drawn with the filter its op has. Before that,
+these cases keep the whole draw on the CPU.
+
+Split draws need the chain complete for both samplers and no LOD controls
+(base or max level, min or max LOD), and are limited to unit 0, one pass and
+2D textures. Points and lines with split filters, a second texture or pass, a
+cube map, and a texture above 256 texels stay on the CPU with the reason
+`texture filter` or the reason of the other state.
+
 ### Wire features drawn on the CPU
 
 User clip planes cut the geometry in eye space before rasterisation, so a
@@ -776,7 +1021,7 @@ polygon stipple or a 3D texture stage enabled runs on the CPU rasterizer,
 lines and points included, with the fallback reason `stencil`, `logic op`,
 `polygon stipple` or `3D texture` (numbers 14 to 17). `MW_DRAW_IMAGE` always
 draws on the CPU and counts as a CPU draw with reason `raster image` (18). As
-with other reasons, the first CPU draw holds the frame on the CPU.
+with other reasons, the frame goes back to RasterIX after the CPU draw.
 
 The wire stencil buffer has eight bits in one byte per pixel and is allocated,
 cleared to zero, on the first draw, clear or read that needs it; it does not
@@ -790,6 +1035,71 @@ A linear filter on a 3D texture also interpolates between slices, and
 per-texture palette expands the texture's colour-index images; changing it,
 the shared palette, or the shared palette enable expands the affected
 textures again.
+
+### MiniGL 31 texture borders, vertex blending and framebuffers
+
+The module reports support for texture border colour, vertex blending and
+matrix palettes, and framebuffer objects through `MW_FEATURES`. These
+features use the same wire version as earlier libraries. A library that does
+not use them can still draw to the window.
+
+Each texture has a border colour, initially transparent black. The CPU
+samplers use it for `GL_CLAMP_TO_BORDER` taps in 2D and 3D. They apply the
+sampled texture's channel layout before filtering. For example, a luminance
+border takes its luminance from red. RasterIX has a fixed border colour.
+A draw that uses a 2D texture with a nonzero border colour and a border wrap
+goes to the CPU with reason `texture border colour` (19). `GL_CLAMP` continues
+to sample the edge texel.
+
+Blended draws carry four weights and four palette indices per vertex. The
+card transforms up to four weighted positions and normals into eye space,
+using modelview matrices 0 through 3 or a palette of 32 matrices. It keeps
+the object position for object-linear texture generation. Lighting, fog,
+clipping and the other texture coordinate modes run after the blend.
+Positional lighting uses the Cartesian eye position, even when the weights
+produce a homogeneous coordinate other than one.
+
+A framebuffer has one colour attachment: level zero of a 2D texture or an
+RGBA8 or RGB8 renderbuffer. RGB8 requires the `MW_FEATURE_RGB_RENDERBUFFER`
+wire flag. It has no alpha channel: colour reads and destination-alpha
+blending see alpha as one, even before the first clear. An optional depth
+renderbuffer has 16 or 24 bits. The target has no stencil or accumulation
+storage. Without a depth attachment all fragments pass the depth test and
+no depth is written. Cube faces, 3D texture slices and higher mip levels
+cannot be attached.
+
+Framebuffer operations render on the card's CPU. RasterIX writes RGB565
+colour, which cannot preserve the colour precision of RGB8 and RGBA8 or the
+alpha of RGBA8. Switching targets drains pending rendering. While a framebuffer
+is bound, clears and draws, including raster images, write into its
+attachments; pixel reads and texture copies read from it. Window swaps,
+blits and captures still use the window buffers. A texture attachment keeps
+its lower-left origin and applies its channel layout and any reduced
+precision to each write. Blending reads those stored values. Logic operations
+convert the source to the attachment's channel widths and work on the stored
+integers, including for `glDrawPixels` and `glBitmap`. An RGB5 attachment, for
+example, has 5 bits per colour channel and reads alpha as one. Rendered
+content is visible to sampling after the next framebuffer bind or unbind.
+A draw samples the framebuffer
+texture on the CPU if RasterIX would lose precision from the attachment's
+stored colours. The fallback reason is `framebuffer texture
+precision` (20). Explicit mipmap generation uses the current level zero,
+including any framebuffer rendering, and builds the smaller levels with a
+2x2 box filter. For cube maps it builds each face's chain from that face's
+level zero.
+
+### CPU draws in a RasterIX frame
+
+RasterIX draws into an RGB565 colour target and a Z16 depth target, and the
+CPU rasterizer into RGBA8 and Z24 (or its own Z16) in the same buffers. A CPU
+draw while RasterIX owns the target waits for RasterIX, then converts the
+whole colour and depth target to the CPU's formats; the next draw RasterIX
+takes converts them back. In `[MGLP]` the conversions are the `tgt` stage.
+One such round trip moves the target through memory twice, which is cheaper
+than drawing the rest of the frame on the CPU, so each CPU draw is followed
+by RasterIX again. After eight round trips in one frame the frame stays on
+the CPU until `MW_PRESENT`, which bounds the conversion cost of a frame that
+keeps switching.
 
 ### App raster pixels
 
@@ -841,9 +1151,10 @@ neither RasterIX nor stencil. To use stencil, install the matching
 
 The module returns `AAR_E_NOSYS` if the renderer cannot provide stencil,
 `AAR_E_NOMEM` if it cannot allocate the attachment,
-and `AAR_E_INVAL` for a display that is 0 or more than 2047 pixels wide or
-high, or has more than 1048575 pixels (the same
-[limit as a wire context](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create)).
+and `AAR_E_INVAL` for a display size that a wire context would refuse (see
+[context creation](minigl-v29-zz9000-transport.md#61-context-creation-bridge_create)):
+0 or more than 2047 pixels wide or high, (width+4) x (height+4) above
+2097152, or more than 1048575 pixels without a 2 KiB-aligned band split.
 The AAR bind wrapper returns NULL on failure. Bindings without
 the flag report zero for `GL_STENCIL_BITS` and leave the four stencil
 function slots NULL. The 68k wire-v9 stencil is a separate CPU buffer,

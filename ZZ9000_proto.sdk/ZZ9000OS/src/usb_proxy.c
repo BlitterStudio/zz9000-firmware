@@ -63,7 +63,7 @@ static struct zzusb_set_address_recovery set_address_recovery;
 
 /*
  * One control, bulk or CLEAR_STALL transfer is in flight at a time (the
- * async schedule holds one QH). The command returns PENDING and finishes
+ * EHCI layer runs one async transfer). The command returns PENDING and finishes
  * on a later main-loop pass, so the core-0 loop keeps answering Zorro
  * register reads while a device NAKs; the device, setup packet and
  * completion context therefore outlive the handler.
@@ -808,6 +808,33 @@ static uint16_t handle_periodic_reap(volatile struct ZZUSBCommand *cmd,
     return ZZUSB_STATUS_NAK;
 }
 
+/*
+ * Which endpoints have a completion queued, without taking any: a host
+ * then reaps only those instead of asking every armed endpoint, which
+ * answers NAK when it has nothing.
+ */
+static uint16_t handle_periodic_ready(volatile struct ZZUSBCommand *cmd,
+                                      uint8_t *data_buf)
+{
+    unsigned position;
+
+    for (position = 0; position < periodic_ready_count; position++) {
+        const struct periodic_key *key = &periodic_endpoints[
+            periodic_ready[(periodic_ready_head + position) %
+                           ZZUSB_PERIODIC_ENDPOINTS]].key;
+
+        zzusb_ready_put_entry(data_buf + ZZUSB_READY_HEADER_SIZE +
+                              position * ZZUSB_READY_ENTRY_SIZE,
+                              key->address, key->endpoint, key->direction,
+                              key->generation);
+    }
+    put_be16(&data_buf[0], (uint16_t)periodic_ready_count);
+    put_be16(&data_buf[2], 0);
+    put_be32(&cmd->actual_length, ZZUSB_READY_HEADER_SIZE +
+             periodic_ready_count * ZZUSB_READY_ENTRY_SIZE);
+    return ZZUSB_STATUS_OK;
+}
+
 static uint16_t handle_periodic_stop(volatile struct ZZUSBCommand *cmd)
 {
     unsigned index;
@@ -1068,24 +1095,20 @@ static uint16_t control_xfer_complete(volatile struct ZZUSBCommand *cmd,
         }
 
         /*
-         * CLEAR_FEATURE(ENDPOINT_HALT): bmRequestType=0x02 (standard,
-         * endpoint recipient, host-to-device), bRequest=0x01,
-         * wValue=0x0000 (ENDPOINT_HALT), wIndex encodes endpoint
-         * number in bits 0-3 and direction (IN=1) in bit 7.
-         *
-         * The device resets its toggle to DATA0 on a successful
-         * clear-halt. If we don't mirror that in our per-address
-         * toggle cache, the next bulk/interrupt transfer on the
-         * endpoint will use the stale toggle value — which looks
-         * like a DATA0/DATA1 mismatch and fails. Mass-storage
-         * STALL recovery stops working after the first halt.
+         * A clear-halt or a SET_CONFIGURATION returns device toggles to
+         * DATA0. If the per-address cache does not follow, the next bulk
+         * transfer on the endpoint uses the stale toggle, which looks like
+         * a DATA0/DATA1 mismatch and fails. Mass-storage STALL recovery
+         * stopped working after the first halt for this reason, and a
+         * device configured again without a new address would hit it too.
          */
-        if (setup->requesttype == 0x02 && setup->request == 0x01 &&
-            setup->value == 0x0000 &&
-            dev_addr >= 0 && dev_addr < 128) {
-            int clr_ep  = setup->index & 0x0f;
-            int clr_dir = (setup->index & 0x80) ? 1 : 0;
-            toggle_bits[dev_addr][clr_dir] &= ~(1U << clr_ep);
+        if (dev_addr >= 0 && dev_addr < 128) {
+            uint32_t reset[2];
+
+            zzusb_toggles_reset_by(setup->requesttype, setup->request,
+                                   setup->value, setup->index, reset);
+            toggle_bits[dev_addr][0] &= ~reset[0];
+            toggle_bits[dev_addr][1] &= ~reset[1];
         }
         return ZZUSB_STATUS_OK;
     }
@@ -1643,6 +1666,12 @@ static uint16_t diag_complete_command(
     return result;
 }
 
+void usb_proxy_aperture_written(uint32_t length)
+{
+    if (length > ZZUSB_DIAG_OFFSET)
+        zzusb_diag_page_clobbered();
+}
+
 void usb_proxy_publish_diagnostics(volatile void *aperture,
                                    uint32_t queue_state)
 {
@@ -1794,6 +1823,9 @@ uint16_t usb_proxy_handle_command(volatile struct ZZUSBCommand *cmd,
             break;
         case ZZUSB_CMD_PERIODIC_STOP:
             result = handle_periodic_stop(cmd);
+            break;
+        case ZZUSB_CMD_PERIODIC_READY:
+            result = handle_periodic_ready(cmd, data_buf);
             break;
         case ZZUSB_CMD_ISO_QUEUE:
             result = usb_proxy_iso_handle_queue(cmd, data_buf);

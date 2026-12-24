@@ -111,11 +111,12 @@ static unsigned int comparison_case;
  *    defines.  Unscissored triangles that start at a negative coordinate wrap
  *    the origin and are counted as wrapped.  The shipped renderer scissors to
  *    the render target (minigl_rix_backend.c, op->scissor), clips to the
- *    frustum, and caps the target at 0xfffff pixels (minigl_target_size_valid
- *    in minigl_renderer.h).  A triangle inside the target covers less than
- *    2^19 square pixels, so its edge functions in 1/32 pixel units stay below
- *    2^30 and its descriptors never wrap; the scissored random set therefore
- *    must contain no wrapped descriptor, which main() asserts.  For ordinary
+ *    frustum, and keeps (W+4)*(H+4) of the target at most 2^21
+ *    (minigl_target_size_valid in minigl_renderer.h).  A triangle inside the
+ *    target covers at most W*H/2 square pixels, so its edge functions in
+ *    1/32 pixel units stay below 2^31 and its descriptors never wrap; the
+ *    scissored random set therefore must contain no wrapped descriptor,
+ *    which main() asserts.  For ordinary
  *    descriptors the two planes must agree within the bound, which is asserted.
  *  - The explicit oversized triangle is a separate case
  *    (compare_oversized_triangle): its integer words are compared exactly,
@@ -533,6 +534,7 @@ static void test_triangles(void)
     {
         const RixScissor hd { 0U, 0U, 1280U, 720U, 1U };
         const RixScissor wide { 0U, 0U, 2047U, 512U, 1U };
+        const RixScissor full_hd { 0U, 0U, 1920U, 1080U, 1U };
 
         assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
                                  make_vertex(1280.0f, 0.0f, 1.0f, 1.0f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
@@ -543,6 +545,13 @@ static void test_triangles(void)
         assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
                                  make_vertex(2047.0f, 0.0f, 1.0f, 1.0f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
                                  make_vertex(2047.0f, 512.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f), &wide));
+        /* The largest banded target (issue #449). */
+        assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                 make_vertex(1920.0f, 0.0f, 1.0f, 1.0f, 0x00ff00ffU, 1.0f, 0.0f, 1.0f),
+                                 make_vertex(1920.0f, 1080.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f), &full_hd));
+        assert(!compare_triangle(make_vertex(0.0f, 0.0f, 0.0f, 1.0f, 0xff0000ffU, 0.0f, 0.0f, 1.0f),
+                                 make_vertex(1920.0f, 1080.0f, 0.5f, 1.0f, 0x0000ffffU, 1.0f, 1.0f, 1.0f),
+                                 make_vertex(0.0f, 1080.0f, 1.0f, 1.0f, 0x00ff00ffU, 0.0f, 1.0f, 1.0f), &full_hd));
     }
     compare_triangle_all_scissors(make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
                                   make_vertex(20.0f, 20.0f, 0.0f, 1.0f, 0xffffffffU, 0.0f, 0.0f, 1.0f),
@@ -711,8 +720,18 @@ static void test_render_registers(void)
         features.setEnableLogicOp((value & RIX_FEATURE_LOGIC) != 0U);
         rix_cmd_init(&ours, bytes, sizeof(bytes));
         assert(rix_cmd_feature_enable(&ours, value));
-        /* Upstream leaves FeatureEnableReg's reserved high bits unspecified. */
-        compare_masked_register(ours, features, 0x17fU);
+        /* Upstream leaves FeatureEnableReg's reserved high bits unspecified.
+         * Bits 11:9 are the ZZ9000 blend equation, which upstream does not
+         * have: the rest of the word must match upstream, and those bits
+         * must pass through unchanged. */
+        {
+            rr::WriteRegisterCmd upstream { rr::RegisterVariant { features } };
+            const uint32_t word = le_word(ours.bytes, 1U);
+            assert(ours.length == 8U);
+            assert(le_word(ours.bytes, 0U) == upstream.command());
+            assert((word & ~RIX_FEATURE_BLEND_EQUATION_MASK) == (upstream.payload()[0] & 0x17fU));
+            assert((word & RIX_FEATURE_BLEND_EQUATION_MASK) == (value & RIX_FEATURE_BLEND_EQUATION_MASK));
+        }
 
         fragment.depth_func = static_cast<uint8_t>(next_random(random) & 7U);
         fragment.alpha_func = static_cast<uint8_t>(next_random(random) & 7U);

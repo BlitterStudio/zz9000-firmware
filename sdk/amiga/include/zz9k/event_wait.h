@@ -64,6 +64,9 @@ static inline void zz9k_event_timer_start(ZZ9KEventTimer *timer,
   timer->request->tr_node.io_Command = TR_ADDREQUEST;
   timer->request->tr_time.tv_secs = seconds;
   timer->request->tr_time.tv_micro = 0;
+  /* WaitIO can remove an abort reply without clearing its port signal.
+   * Clear only our private bit before the new request can signal. */
+  (void)SetSignal(0, timer->signal_mask);
   SendIO((struct IORequest *)timer->request);
 }
 

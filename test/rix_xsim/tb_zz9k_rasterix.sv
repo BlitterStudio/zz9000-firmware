@@ -42,6 +42,12 @@ module tb_zz9k_rasterix;
     reg stencil_mask_probe;
     integer stencil_ar_count = 0, stencil_aw_count = 0;
 
+    // CLOCK_GATE=1 runs clock_gate_test.  While mem_freeze is set the DDR
+    // model accepts nothing and shows the DUT no response, so the requests
+    // already accepted stay outstanding.
+    reg clock_gate_probe;
+    reg mem_freeze = 0;
+
     reg clk;
     reg resetn;
     always #5 clk = ~clk;
@@ -134,6 +140,8 @@ module tb_zz9k_rasterix;
     reg m_axi_rlast;
     reg m_axi_rvalid;
     wire m_axi_rready;
+    wire dut_rvalid = m_axi_rvalid && !mem_freeze;
+    wire dut_bvalid = m_axi_bvalid && !mem_freeze;
 
     wire [3:0] m_cmd_axi_arid;
     wire [31:0] m_cmd_axi_araddr;
@@ -190,13 +198,13 @@ module tb_zz9k_rasterix;
         .m_axi_awcache(m_axi_awcache), .m_axi_awprot(m_axi_awprot), .m_axi_awvalid(m_axi_awvalid),
         .m_axi_awready(m_axi_awready), .m_axi_wdata(m_axi_wdata), .m_axi_wstrb(m_axi_wstrb),
         .m_axi_wlast(m_axi_wlast), .m_axi_wvalid(m_axi_wvalid), .m_axi_wready(m_axi_wready),
-        .m_axi_bid(m_axi_bid), .m_axi_bresp(m_axi_bresp), .m_axi_bvalid(m_axi_bvalid),
+        .m_axi_bid(m_axi_bid), .m_axi_bresp(m_axi_bresp), .m_axi_bvalid(dut_bvalid),
         .m_axi_bready(m_axi_bready), .m_axi_arid(m_axi_arid), .m_axi_araddr(m_axi_araddr),
         .m_axi_arlen(m_axi_arlen), .m_axi_arsize(m_axi_arsize), .m_axi_arburst(m_axi_arburst),
         .m_axi_arlock(m_axi_arlock), .m_axi_arcache(m_axi_arcache), .m_axi_arprot(m_axi_arprot),
         .m_axi_arvalid(m_axi_arvalid), .m_axi_arready(m_axi_arready), .m_axi_rid(m_axi_rid),
         .m_axi_rdata(m_axi_rdata), .m_axi_rresp(m_axi_rresp), .m_axi_rlast(m_axi_rlast),
-        .m_axi_rvalid(m_axi_rvalid), .m_axi_rready(m_axi_rready)
+        .m_axi_rvalid(dut_rvalid), .m_axi_rready(m_axi_rready)
     );
 
 `ifdef FIFO_PATH
@@ -936,6 +944,11 @@ module tb_zz9k_rasterix;
         m_axi_awready = !write_active && !m_axi_bvalid && ((cycle_count % 6) != 0);
         m_axi_wready = write_active && ((cycle_count % 4) != 0) &&
             (write_stall_cycles == 0 || (cycle_count % (write_stall_cycles + 16)) >= write_stall_cycles);
+        if (mem_freeze) begin
+            m_axi_arready = 0;
+            m_axi_awready = 0;
+            m_axi_wready = 0;
+        end
     end
 
     always @(posedge clk) begin
@@ -1104,7 +1117,7 @@ module tb_zz9k_rasterix;
                 m_axi_rlast <= (render_read_left == 1);
             end
         end
-        if (m_axi_rvalid && m_axi_rready) begin
+        if (dut_rvalid && m_axi_rready) begin
             if (trace_pipeline && (m_axi_rlast || render_read_left == 1))
                 $display("RENDER_R_LAST cycle=%0d addr=%08x left=%0d id=%0d resp=%0d last=%b",
                          cycle_count, render_read_addr, render_read_left, m_axi_rid,
@@ -1171,7 +1184,7 @@ module tb_zz9k_rasterix;
             end
             shared_q_count <= shared_q_count - shared_pop + ((m_axi_arvalid && m_axi_arready) ? 1 : 0);
 
-            if (m_axi_rvalid && m_axi_rready) begin
+            if (dut_rvalid && m_axi_rready) begin
                 m_axi_rvalid <= 0;
                 shared_addr <= shared_addr + (1 << shared_size);
                 shared_left <= shared_left - 1;
@@ -1223,7 +1236,7 @@ module tb_zz9k_rasterix;
                 m_axi_bresp <= (write_error || !write_word_mapped(write_addr, m_axi_wstrb[3:0]) || !write_word_mapped(write_addr + 4, m_axi_wstrb[7:4])) ? 2 : 0;
             end
         end
-        if (m_axi_bvalid && m_axi_bready) m_axi_bvalid <= 0;
+        if (dut_bvalid && m_axi_bready) m_axi_bvalid <= 0;
     end
 
 `ifdef RASTERIX_VARIANT_EF
@@ -1322,7 +1335,7 @@ module tb_zz9k_rasterix;
                   m_axi_awvalid, m_axi_awready, m_axi_wvalid, m_axi_wready,
                   m_axi_bvalid, m_axi_bready} === 1'bx)
                 $fatal(1, "unknown renderer AXI handshake at cycle %0d", cycle_count);
-            if (memory_progress || !dut.renderer.perfBusy) idle_cycles <= 0;
+            if (memory_progress || mem_freeze || !dut.renderer.perfBusy) idle_cycles <= 0;
             else idle_cycles <= idle_cycles + 1;
             if (memfetch && m_axi_arvalid && m_axi_arready &&
                 m_axi_arid[5:3] == 3'd0) begin
@@ -1623,10 +1636,10 @@ module tb_zz9k_rasterix;
     reg [15:0] sample0, sample_mid, sample_out;
 
     // Byte-granular color write strobes: every 16-bit pixel lane whose two
-    // strobe bits are 01 or 10 (a partial RGB565 byte mask).  With the
-    // byte swap on, swap_rgb565_strobes must exchange exactly these pairs
-    // so the masked byte lands on the big-endian side; ef-mask draws with
-    // G-only (10) and B-only (01) masks, so both patterns must occur.
+    // strobe bits are 01 or 10.  A partial colour mask keeps the
+    // destination's components in the fragment pipeline and writes the
+    // pixel whole, so no write may have them; ef-mask draws with G-only and
+    // B-only masks, which before that wrote one byte of the pixel.
 `ifdef RASTERIX_VARIANT_EF
     integer asym_strobe_01;
     integer asym_strobe_10;
@@ -1643,6 +1656,217 @@ module tb_zz9k_rasterix;
         end
     end
 `endif
+`ifdef RASTERIX_VARIANT_EF
+    wire ef_parser_drained =
+        (dut.renderer.rixef.graphicCore.commandParser.fbControlState == 0) &&
+        (dut.renderer.rixef.graphicCore.commandParser.fbControlClearState == 0) &&
+        (dut.renderer.rixef.graphicCore.commandParser.state == 1) &&
+        !dut.renderer.rixef.graphicCore.rasterizerRunning &&
+        !dut.renderer.rixef.graphicCore.pixelInPipeline &&
+        !dut.renderer.rixef.graphicCore.dataInTriangleInterpolator;
+
+`ifndef FIFO_PATH
+    // Automatic idle clock gating (CSR 0x5C), on the DUT's own BUFGCE output
+    // dut.renderer_clk, driven by the ef-stencil-mask stream.  clk is the
+    // 100 MHz renderer clock, so GATE_IDLE_CYCLES is the required idle time.
+    localparam [15:0] CSR_CLOCK = 16'h005c;
+    localparam integer GATE_IDLE_CYCLES = 65536;
+    localparam integer GATE_SLACK_CYCLES = 4096;
+    localparam integer GATE_HOLD_CYCLES = GATE_IDLE_CYCLES + 4096;
+    integer gate_renderer_edges = 0;
+    integer gate_reset_edges = 0;
+    integer gate_last_edge_cycle = 0;
+    integer gate_last_activity_cycle = 0;
+    reg gate_expect_running = 0;
+
+    always @(posedge dut.renderer_clk) gate_renderer_edges = gate_renderer_edges + 1;
+    always @(posedge dut.renderer.aclk)
+        if (!dut.renderer.resetn) gate_reset_edges = gate_reset_edges + 1;
+
+    // Sampled 2 ns after each edge, while clk is high: the gated clock is high
+    // then exactly when the renderer received that edge.
+    always @(posedge clk) begin : gate_monitor
+        reg activity;
+        activity = (s_cmd_axis_tvalid && s_cmd_axis_tready) ||
+                   (m_axi_arvalid && m_axi_arready) || (dut_rvalid && m_axi_rready) ||
+                   (m_axi_awvalid && m_axi_awready) || (m_axi_wvalid && m_axi_wready) ||
+                   (dut_bvalid && m_axi_bready);
+        #2;
+        if (clock_gate_probe && resetn) begin
+            if (dut.renderer_clk === 1'b1) begin
+                gate_last_edge_cycle = cycle_count;
+                if (activity) gate_last_activity_cycle = cycle_count;
+            end else begin
+                if (dut.renderer_clk !== 1'b0)
+                    $fatal(1, "renderer clock unknown at cycle %0d", cycle_count);
+                if (activity)
+                    $fatal(1, "handshake at cycle %0d with the renderer clock stopped: lost", cycle_count);
+                if (gate_expect_running)
+                    $fatal(1, "renderer clock stopped at cycle %0d with work outstanding or forced on",
+                           cycle_count);
+                if (cycle_count - gate_last_activity_cycle < GATE_IDLE_CYCLES)
+                    $fatal(1, "renderer clock stopped after only %0d idle cycles",
+                           cycle_count - gate_last_activity_cycle);
+            end
+        end
+    end
+
+    task gate_check_csr(input reg force_on, input reg asleep, input integer wakes);
+        reg [31:0] csr, expected;
+        begin
+            expected = {16'h5243, wakes[13:0], asleep, force_on};
+            axi_read(CSR_CLOCK, csr);
+            if (csr !== expected)
+                $fatal(1, "cycle %0d: clock CSR=%08x expected=%08x", cycle_count, csr, expected);
+        end
+    endtask
+
+    // Waits for the clock to stop, then requires it to stay stopped while the
+    // host reads the policy and status registers.
+    task gate_wait_sleep(input integer wakes);
+        integer guard, edges;
+        reg [31:0] state;
+        begin
+            guard = 0;
+            while (cycle_count - gate_last_edge_cycle < 16) begin
+                @(posedge clk);
+                guard = guard + 1;
+                if (guard > GATE_IDLE_CYCLES + GATE_SLACK_CYCLES)
+                    $fatal(1, "renderer clock still running after %0d idle cycles", guard);
+            end
+            edges = gate_renderer_edges;
+            gate_check_csr(0, 1, wakes);
+            axi_read(16'h000c, state);
+            if (state[2:1] !== 2'b01)
+                $fatal(1, "sleeping renderer is not reported idle: STATUS=%08x", state);
+            repeat (1000) @(posedge clk);
+            gate_check_csr(0, 1, wakes);
+            if (gate_renderer_edges != edges || dut.renderer_clk !== 1'b0)
+                $fatal(1, "renderer clock moved while asleep: %0d edges", gate_renderer_edges - edges);
+            $display("CLOCK_GATE asleep cycle=%0d idle_before_stop=%0d wakes=%0d", cycle_count,
+                     gate_last_edge_cycle - gate_last_activity_cycle, wakes);
+        end
+    endtask
+
+    task gate_drain;
+        integer guard;
+        reg [31:0] state;
+        begin
+            guard = 0;
+            state = 0;
+            while (!(state[1] && ef_parser_drained && dut.renderer.idle)) begin
+                repeat (16) @(posedge clk);
+                axi_read(16'h000c, state);
+                guard = guard + 16;
+                if (guard > poll_limit) $fatal(1, "completion timeout, STATUS=%08x", state);
+            end
+            repeat (64) @(posedge clk);
+        end
+    endtask
+
+    task gate_run_scene;
+        begin
+            seed_stencil_mask_scene;
+            fifo_submit(0, cmd_count);
+            gate_drain;
+            check_stencil_mask_scene;
+        end
+    endtask
+
+    // Freezes the DDR model at the next accepted read address, or at the next
+    // last write beat (its response is then withheld), for longer than the
+    // idle time.
+    task gate_freeze_memory(input reg on_read);
+        reg hit;
+        integer guard;
+        reg [31:0] state;
+        reg [7:0] pending;
+        begin
+            hit = 0;
+            guard = 0;
+            while (!hit) begin
+                @(posedge clk);
+                hit = (on_read ? (m_axi_arvalid && m_axi_arready)
+                               : (m_axi_wvalid && m_axi_wready && m_axi_wlast)) &&
+                      !(m_axi_rvalid && !m_axi_rready) && !(m_axi_bvalid && !m_axi_bready);
+                guard = guard + 1;
+                if (guard > poll_limit)
+                    $fatal(1, "no memory request to hold (read=%b)", on_read);
+            end
+            mem_freeze <= 1;
+            gate_expect_running = 1;
+            repeat (GATE_HOLD_CYCLES) @(posedge clk);
+            axi_read(16'h000c, state);
+            pending = on_read ? state[23:16] : state[15:8];
+            if (pending == 0 || state[1] !== 1'b0)
+                $fatal(1, "held memory request is not reported outstanding: STATUS=%08x", state);
+            axi_read(CSR_CLOCK, state);
+            if (state[1:0] !== 2'b00)
+                $fatal(1, "asleep or forced with work outstanding: clock CSR=%08x", state);
+            gate_expect_running = 0;
+            mem_freeze <= 0;
+            $display("CLOCK_GATE held %0s outstanding=%0d for %0d cycles without gating",
+                     on_read ? "read" : "write", pending, GATE_HOLD_CYCLES);
+        end
+    endtask
+
+    task clock_gate_test;
+        begin
+            gate_check_csr(0, 0, 0); // hard reset: Auto, awake, no wake yet
+            axi_write(16'h0008, 32'h1);
+            gate_run_scene;
+            gate_check_csr(0, 0, 0);
+            gate_wait_sleep(0);
+
+            // The first FIFO word wakes the renderer; the stream and the
+            // literal DDR check show that nothing was lost.  Meanwhile each
+            // kind of memory request is held beyond the idle time.
+            seed_stencil_mask_scene;
+            fork
+                fifo_submit(0, cmd_count);
+                begin
+                    gate_freeze_memory(0);
+                    gate_freeze_memory(1);
+                end
+            join
+            gate_drain;
+            check_stencil_mask_scene;
+            gate_check_csr(0, 0, 1);
+            gate_wait_sleep(1);
+            gate_run_scene;
+            gate_check_csr(0, 0, 2);
+            gate_wait_sleep(2);
+
+            // Soft reset while asleep has to be clocked into the renderer.
+            gate_reset_edges = 0;
+            axi_write(16'h0008, 32'h3);
+            repeat (64) @(posedge clk);
+            if (gate_reset_edges == 0)
+                $fatal(1, "soft reset while asleep never reached the renderer");
+            gate_check_csr(0, 0, 3);
+            gate_wait_sleep(3);
+
+            // Always on: written while asleep, only bit 0 is writable.
+            axi_write(CSR_CLOCK, 32'hffff_ffff);
+            repeat (16) @(posedge clk);
+            gate_check_csr(1, 0, 4);
+            gate_expect_running = 1;
+            repeat (GATE_HOLD_CYCLES) @(posedge clk);
+            gate_check_csr(1, 0, 4);
+            axi_write(16'h0008, 32'h3);
+            repeat (64) @(posedge clk);
+            gate_check_csr(1, 0, 4);
+            gate_run_scene;
+            gate_check_csr(1, 0, 4);
+            gate_expect_running = 0;
+            axi_write(CSR_CLOCK, 32'hffff_fffe);
+            gate_wait_sleep(4);
+            $display("PASS clock gate");
+        end
+    endtask
+`endif
+`endif
+
     initial begin
         clk = 0; resetn = 0; cycle_count = 0; latency = 2;
 `ifdef FIFO_PATH
@@ -1706,6 +1930,9 @@ module tb_zz9k_rasterix;
         if (stencil_mask_probe &&
             (STENCIL_CAPABILITY == 0 || multi_command || capture_mode || memfetch))
             $fatal(1, "ef-stencil-mask requires the enabled DUT and one inline CMD submission");
+        clock_gate_probe = $test$plusargs("CLOCK_GATE");
+        if (clock_gate_probe && !stencil_mask_probe)
+            $fatal(1, "CLOCK_GATE requires SCENE=ef-stencil-mask");
         if ($value$plusargs("LATENCY=%d", latency)) ;
         trace_pipeline = 0;
         color_byte_swap = $test$plusargs("COLOR_BYTE_SWAP");
@@ -1779,12 +2006,12 @@ module tb_zz9k_rasterix;
         axi_read(16'h0000, status);
         if (status != 32'h52495831) $fatal(1, "bad RIX identity %08x", status);
         axi_read(16'h0004, status);
-        if (status != 32'h00020004) $fatal(1, "unexpected RIX CSR version %08x", status);
+        if (status != 32'h00020005) $fatal(1, "unexpected RIX CSR version %08x", status);
         axi_read(16'h0058, status);
-        if (status !== 32'h0000001f) $fatal(1, "texture capability CSR=%08x expected=0000001f", status);
-        axi_write(16'h0058, 32'hffffffe0);
+        if (status !== 32'h0000007f) $fatal(1, "texture capability CSR=%08x expected=0000007f", status);
+        axi_write(16'h0058, 32'hffffff80);
         axi_read(16'h0058, status);
-        if (status !== 32'h0000001f) $fatal(1, "texture capability CSR changed on write: %08x", status);
+        if (status !== 32'h0000007f) $fatal(1, "texture capability CSR changed on write: %08x", status);
         if (stencil_mask_probe || scene == "ef-stencil-csr") begin
             axi_read(16'h0054, status);
             if (status !== STENCIL_CAPABILITY)
@@ -1799,6 +2026,11 @@ module tb_zz9k_rasterix;
 `ifdef FIFO_PATH
         fifo_enable;
         if (fifo_irq_mode) fifo_irq_check;
+`elsif RASTERIX_VARIANT_EF
+        if (clock_gate_probe) begin
+            clock_gate_test;
+            $finish;
+        end
 `endif
         axi_write(16'h0008, color_byte_swap ? 3'b101 : 3'b001);
         axi_read(16'h0008, status);
@@ -1859,13 +2091,7 @@ module tb_zz9k_rasterix;
                         repeat (16) @(posedge clk);
                         timeout = timeout + 16;
                         axi_read(16'h000c, status);
-                        if (status[1] &&
-                            (dut.renderer.rixef.graphicCore.commandParser.fbControlState == 0) &&
-                            (dut.renderer.rixef.graphicCore.commandParser.fbControlClearState == 0) &&
-                            (dut.renderer.rixef.graphicCore.commandParser.state == 1) &&
-                            !dut.renderer.rixef.graphicCore.rasterizerRunning &&
-                            !dut.renderer.rixef.graphicCore.pixelInPipeline &&
-                            !dut.renderer.rixef.graphicCore.dataInTriangleInterpolator)
+                        if (status[1] && ef_parser_drained)
                             command_complete = 1;
                     end
 `else
@@ -1979,9 +2205,9 @@ module tb_zz9k_rasterix;
 `ifdef RASTERIX_VARIANT_EF
         $display("ASYM_STROBES lane_pairs_01=%0d lane_pairs_10=%0d",
                  asym_strobe_01, asym_strobe_10);
-        if (scene == "ef-mask" && (asym_strobe_01 == 0 || asym_strobe_10 == 0))
-            $fatal(1, "ef-mask did not produce both byte-granular strobe patterns (01=%0d, 10=%0d)",
-                   asym_strobe_01, asym_strobe_10);
+        if (asym_strobe_01 != 0 || asym_strobe_10 != 0)
+            $fatal(1, "scene %0s wrote part of an RGB565 pixel (01=%0d, 10=%0d)",
+                   scene, asym_strobe_01, asym_strobe_10);
 `endif
         if (capture_mode != 0 || size_probe != 0) begin
             $display("PASS scene=%0s submissions=%0d", scene, submission_index);

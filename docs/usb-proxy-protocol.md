@@ -33,6 +33,16 @@ only when the shared header still describes the same request. The v2 check also
 matches the request ID and controller epoch. A mismatch records a late
 completion and advances the controller epoch.
 
+The host learns of the completion by reading the status field, or from an
+interrupt. A v2 request that sets `ZZUSB_FLAG_DONE_IRQ` (`0x0040`) in its
+flags makes firmware raise `AMIGA_INTERRUPT_USB_DONE` once the final status
+and any IN payload are in the aperture. A request that firmware leaves
+`PENDING` raises it when it completes later. Firmware with
+`ZZUSB_CAP_DONE_IRQ` honours the flag; older firmware ignores it, so a host
+sets it only when that bit was negotiated and its interrupt server is
+installed. A request without the flag, and every version 1 request, raises
+nothing.
+
 The maintenance mailbox is polled when no primary request is pending. It
 accepts `QUERY_CAPS`, `ISO_QUEUE`, `ISO_REAP`, and `ISO_STOP`; other validated
 commands return `UNSUPPORTED`. It does not use the primary doorbell.
@@ -93,11 +103,13 @@ recovery reset, or a rejected late completion advances that epoch.
 | 8 | `ZZUSB_CAP_EVENT_IRQ` |
 | 9 | `ZZUSB_CAP_PRECISE_ERRORS` |
 | 10 | `ZZUSB_CAP_MAINTENANCE` |
+| 11 | `ZZUSB_CAP_DONE_IRQ` |
+| 12 | `ZZUSB_CAP_PERIODIC_READY` |
 
 ## Commands, statuses, and validation
 
 Legacy command IDs use the range `0x01–0x0c`. Version 2 additions use
-`0x0d–0x16`.
+`0x0d–0x17`.
 
 | Command | Value | Firmware action |
 |---|---:|---|
@@ -117,6 +129,7 @@ Legacy command IDs use the range `0x01–0x0c`. Version 2 additions use
 | `DIAG_SNAPSHOT` | `0x10` | Publish the diagnostic page |
 | `PERIODIC_ARM`, `PERIODIC_REAP`, `PERIODIC_STOP` | `0x11–0x13` | Persistent interrupt queue operations |
 | `ISO_QUEUE`, `ISO_REAP`, `ISO_STOP` | `0x14–0x16` | ISO batch operations |
+| `PERIODIC_READY` | `0x17` | List the endpoints with a queued completion |
 
 | Status | Value |
 |---|---:|
@@ -145,6 +158,17 @@ periodic commands and ISO commands use normalized powers-of-two intervals throug
 ISO accepts high-speed endpoints or full-speed split endpoints. Low-speed ISO is
 invalid.
 
+Firmware keeps the data toggle of control and bulk endpoints per device
+address and endpoint, and follows the standard requests that reset it on the
+device. After a successful `SET_ADDRESS` both the old and the new address start
+at DATA0, after `CLEAR_FEATURE(ENDPOINT_HALT)` the named endpoint does, and
+after `SET_CONFIGURATION` every endpoint of the device does. `SET_INTERFACE`
+resets only the endpoints of that interface, which firmware cannot tell from
+the request, so it leaves the toggles alone. A host that selects an alternate
+setting with bulk endpoints it has used before sends `RETIRE_EP` for each of
+them. A root port reset, a detach and a controller recovery clear every
+toggle.
+
 ## Persistent interrupt queues and event source
 
 `PERIODIC_ARM` creates or reuses an endpoint keyed by epoch, device generation,
@@ -152,6 +176,14 @@ address, endpoint, direction, speed, packet size, interval, and split topology.
 Firmware retains at most 16 endpoints and one unread completion per endpoint.
 It pauses an endpoint with an unread completion. `PERIODIC_REAP` returns the
 matching completion, and an IN endpoint rearms after a successful reap.
+
+`PERIODIC_READY` lists the queued completions without taking them, so a host
+can send `PERIODIC_REAP` only to those endpoints instead of to every armed one.
+It is a v2 IN request with interrupt transfer type, address and endpoint
+zero, and a data length of at least `ZZUSB_READY_SIZE` (68 bytes). The reply
+holds a `u16` count and a reserved `u16`, then one 4-byte entry per
+completion, oldest first: `u8` device address, `u8` endpoint address (number,
+`0x80` for IN), and `u16` device generation.
 
 A zero-length IN result and `NAK` do not queue a completion. For split IN
 endpoints, firmware defers the first `STALL` for 50 ms before reporting it. A
@@ -161,6 +193,12 @@ terminal error or available data queues a completion.
 asserts it while a periodic completion is ready or an ISO batch is ready, then
 clears it when neither condition remains. `ZZUSB_EVENT_ACK_GATE` (`1 << 3`) and
 `ZZUSB_EVENT_ACK_USB` (`1 << 8`) acknowledge that source together.
+
+`AMIGA_INTERRUPT_USB_DONE` is bit 5 of the same mask. Firmware asserts it when
+a primary request that set `ZZUSB_FLAG_DONE_IRQ` completes, and keeps it
+asserted until the host acknowledges it with `ZZUSB_EVENT_ACK_GATE` and
+`ZZUSB_EVENT_ACK_DONE` (`1 << 9`). One register write may acknowledge both USB
+sources. The host reads the mask in the upper word of `REG_ZZ_CONFIG`.
 
 ## ISO batches
 
@@ -204,9 +242,10 @@ reused.
 ## Diagnostic snapshot
 
 `ZZUSB_CAP_DIAGNOSTICS` exposes the final 4096 bytes of the aperture as a
-big-endian snapshot. Firmware publishes it when a v2 primary request arrives,
-after v2 command processing, and for `DIAG_SNAPSHOT`. Version 1 staging overlaps
-this page, so a legacy peer must not interpret it as diagnostics.
+big-endian snapshot. Firmware publishes it after it processes a v2 command,
+when a deferred v2 transfer completes, and for `DIAG_SNAPSHOT`. Version 1
+staging overlaps this page, so a legacy peer must not interpret it as
+diagnostics.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -229,8 +268,11 @@ this page, so a legacy peer must not interpret it as diagnostics.
 Events use physical ring slots. The next-slot field is the oldest retained slot
 after the 64-entry ring has wrapped. Each event sequence identifies its entry.
 Readers copy the page only when the generation is even and unchanged before and
-after the copy. Firmware writes an odd generation, flushes the page body, then
-writes and flushes the final even generation.
+after the copy. Firmware writes an odd generation, writes and flushes the cache
+lines of the body that changed since its last publication, then writes and
+flushes the final even generation. After something else wrote into the page
+(a version 1 request, or an SD or firmware-update block long enough to reach
+it), the next publication writes every line.
 
 Boot-time proxy initialization records one event of type `13`
 (`ZZUSB_DIAG_EVENT_BOOT_PORTSC`) without changing the page layout: `detail`

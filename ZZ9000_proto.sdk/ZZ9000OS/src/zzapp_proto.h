@@ -24,9 +24,14 @@
 #include <stdint.h>
 
 /* The QUERY reply's ABI words report the AAR API this firmware implements
- * (AAR_API_MAJOR, AAR_API_MINOR in aar/app.h). */
+ * (AAR_API_MAJOR, AAR_API_MINOR in aar/app.h), as far as the client can take
+ * it. A library refuses a card whose minor is above its own. A library of
+ * minor 7 or older sends QUERY without a payload and gets
+ * ZZAPP_ABI_MINOR_UNNAMED. A library of minor 8 or later names its minor
+ * in the request (ZZAPP_QUERY_REQ_MINOR) and gets the lower of the two. */
 #define ZZAPP_ABI_MAJOR            0u
-#define ZZAPP_ABI_MINOR            6u
+#define ZZAPP_ABI_MINOR            9u
+#define ZZAPP_ABI_MINOR_UNNAMED    7u
 
 /* ---- Operations --------------------------------------------------------- */
 
@@ -60,6 +65,25 @@
 #define ZZAPP_CAP_GL               (1u << 3)
 #define ZZAPP_CAP_CLUT8            (1u << 4)
 #define ZZAPP_CAP_NET              (1u << 5)
+/* API 0.7 groups the runtime serves alone; the client reports them in
+ * AARInfo.groups. CODEGEN is always there, BLOCK while the SD card holds a
+ * FAT volume for the block stores. */
+#define ZZAPP_CAP_CODEGEN          (1u << 6)
+#define ZZAPP_CAP_BLOCK            (1u << 7)
+/* LOAD_CHUNK streams the image into the app's memory: a file may be up to
+ * ZZAPP_IMAGE_MAX_BYTES. Without this bit the card stages the file and takes
+ * at most ZZAPP_IMAGE_MAX_STAGED_BYTES. */
+#define ZZAPP_CAP_STREAM_LOAD      (1u << 8)
+/* LOAD_BEGIN gives a client that asks with ZZAPP_CLIENT_LOAD_LARGE a load
+ * buffer of ZZAPP_LOAD_LARGE_STAGING_BYTES of staging when it can, and
+ * LOAD_CHUNK takes chunks of that size. */
+#define ZZAPP_CAP_LOAD_LARGE       (1u << 9)
+/* The caps every Zorro III runtime of this firmware reports; ZZAPP_CAP_BLOCK
+ * is added while the block stores are available. */
+#define ZZAPP_CAPS_Z3_RUNTIME \
+	(ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO | ZZAPP_CAP_GL | \
+	 ZZAPP_CAP_CLUT8 | ZZAPP_CAP_NET | ZZAPP_CAP_CODEGEN | \
+	 ZZAPP_CAP_STREAM_LOAD | ZZAPP_CAP_LOAD_LARGE)
 
 /* Status of a request whose handle is not the live one. Matches
  * SDK_STATUS_BAD_HANDLE. */
@@ -86,6 +110,10 @@
  * (zzapp_xport.h), 0 when there is none; it is the word that held the state,
  * which was always IDLE (0) and that nothing read, so a firmware without the
  * block also reports 0. */
+/* The request payload, which older libraries leave empty: the client's own
+ * minor, a big-endian word. */
+#define ZZAPP_QUERY_REQ_MINOR      0u
+#define ZZAPP_QUERY_REQ_BYTES      4u
 #define ZZAPP_QUERY_ABI_MAJOR      0u
 #define ZZAPP_QUERY_ABI_MINOR      4u
 #define ZZAPP_QUERY_EVENTS         8u
@@ -160,21 +188,42 @@
 #define ZZAPP_CLIENT_CLUT8          (1u << 2) /* can serve 8-bit CLUT screens */
 #define ZZAPP_CLIENT_SCANOUT_ACK    (1u << 3) /* acknowledges pan flips */
 #define ZZAPP_CLIENT_LATEST         (1u << 4) /* accepts card-owned flips */
-#define ZZAPP_CLIENT_KNOWN          0x1fu
+/* reads the large load buffer (ZZAPP_CAP_LOAD_LARGE); sent only to a card
+ * that reports the cap, as older firmware refuses unknown bits */
+#define ZZAPP_CLIENT_LOAD_LARGE     (1u << 5)
+#define ZZAPP_CLIENT_KNOWN          0x3fu
 
+/* The load buffer is the staging area at offset 0, then the argv area in the
+ * last ZZAPP_LOAD_TAIL_BYTES. The reply's ARGV_OFF and CHUNK_MAX both equal
+ * the staging size. A client that asked for the large buffer gets the small
+ * one when the card has no memory for the large one, and reads which it got
+ * from the reply. */
 #define ZZAPP_LOAD_STAGING_BYTES   0x00010000u /* 64 KiB, at buffer offset 0 */
 #define ZZAPP_LOAD_ARGV_OFF        ZZAPP_LOAD_STAGING_BYTES
 #define ZZAPP_LOAD_ARGV_BYTES      4096u
+#define ZZAPP_LOAD_TAIL_BYTES      0x00002000u /* the argv area's 8 KiB step */
 #define ZZAPP_LOAD_BUFFER_BYTES    0x00012000u /* 72 KiB */
+#define ZZAPP_LOAD_LARGE_STAGING_BYTES 0x00400000u /* 4 MiB */
+#define ZZAPP_LOAD_LARGE_BUFFER_BYTES \
+	(ZZAPP_LOAD_LARGE_STAGING_BYTES + ZZAPP_LOAD_TAIL_BYTES)
+
+/* The argv offset (and the staging size) of a load buffer of `bytes`. */
+#define ZZAPP_LOAD_ARGV_OFF_OF(bytes) ((bytes) - ZZAPP_LOAD_TAIL_BYTES)
 
 /* LOAD_CHUNK: the firmware reads `length` bytes at offset 0 of the load
- * buffer and places them at `file_off` of the image. */
+ * buffer and places them at `file_off` of the image. The chunks of a load
+ * arrive in file order: each `file_off` is the number of bytes sent before
+ * it. `length` is at most the staging size; the firmware takes a long chunk
+ * in passes of ZZAPP_CHUNK_MAX bytes and replies after the last. */
 #define ZZAPP_CHUNK_FILE_OFF       0u
 #define ZZAPP_CHUNK_LENGTH         4u
 #define ZZAPP_CHUNK_REQ_BYTES      8u
 #define ZZAPP_CHUNK_MIN            1u
 #define ZZAPP_CHUNK_MAX            ZZAPP_LOAD_STAGING_BYTES
-#define ZZAPP_IMAGE_MAX_BYTES      0x01000000u
+#define ZZAPP_CHUNK_MAX_LARGE      ZZAPP_LOAD_LARGE_STAGING_BYTES
+#define ZZAPP_IMAGE_MAX_BYTES      0x40000000u
+/* The file limit of firmware without ZZAPP_CAP_STREAM_LOAD. */
+#define ZZAPP_IMAGE_MAX_STAGED_BYTES 0x01000000u
 
 /* LOAD_END replies with the status, and on a refusal the reason alone. */
 
@@ -284,6 +333,11 @@ _Static_assert(ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES <=
                ZZAPP_LOAD_BUFFER_BYTES, "load buffer layout");
 _Static_assert((ZZAPP_LOAD_BUFFER_BYTES & 0x1fffu) == 0u,
                "load buffer is a multiple of 8 KiB");
+_Static_assert(ZZAPP_LOAD_ARGV_OFF_OF(ZZAPP_LOAD_BUFFER_BYTES) ==
+               ZZAPP_LOAD_ARGV_OFF, "small load buffer tail");
+_Static_assert(ZZAPP_LOAD_ARGV_BYTES <= ZZAPP_LOAD_TAIL_BYTES, "argv in the tail");
+_Static_assert((ZZAPP_LOAD_LARGE_BUFFER_BYTES & 0x1fffu) == 0u,
+               "large load buffer is a multiple of 8 KiB");
 _Static_assert(ZZAPP_ARGV_STR_OFF < ZZAPP_LOAD_ARGV_BYTES, "argv header");
 _Static_assert(ZZAPP_ARGV_STR_OFF + ZZAPP_ARGV_STR_MAX <= ZZAPP_LOAD_ARGV_BYTES,
                "one max argv string");

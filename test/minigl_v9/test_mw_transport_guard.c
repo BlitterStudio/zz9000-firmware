@@ -18,6 +18,7 @@
 #include <string.h>
 #include "mw_types.h"
 #include "mw_service.h"
+#include "mw_host.h"
 
 static uint8_t g_window[MW_WINDOW_SIZE_Z3];
 
@@ -40,7 +41,8 @@ static void test_bind_zeroes_control_memory(void)
     static const uint32_t z2_sizes[] = { MW_WINDOW_SIZE_Z2_1SLOT, MW_WINDOW_SIZE_Z2_2SLOT };
     const uint32_t capabilities = MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
         MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED | MW_CAP_DRAW_CACHE_INDEXED |
-        MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH | (1U << 26);
+        MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH |
+        MW_CAP_DRAW_RESIDENT_NORMALS | MW_CAP_SLOT_HANDLES;
     unsigned i;
     volatile ZZ9KMiniGLStatusV9 *status =
         (volatile ZZ9KMiniGLStatusV9 *)(void *)(g_window + MW_WINDOW_STATUS_OFFSET);
@@ -188,7 +190,7 @@ static void test_ring_reject_survives_next_success_and_reopen(void)
     uint8_t *packet = g_window + MW_WINDOW_SLOT0_OFFSET + MW_WINDOW_SLOT_STRIDE_Z3;
     uint32_t first, reopened;
 
-    assert((uint32_t)mw_service_open(1280, 1024, 1, &first) == MW_STATUS_INVALID && first == 0U);
+    assert((uint32_t)mw_service_open(1920, 1200, 1, &first) == MW_STATUS_INVALID && first == 0U);
     assert(mw_service_open(8, 8, 1, &first) == MW_STATUS_OK);
     set_host_u32(&ctrl->op_handle, first);
     set_host_u32(&ctrl->producer_seq, 1U); /* slot 0 has no packet */
@@ -215,6 +217,131 @@ static void test_ring_reject_survives_next_success_and_reopen(void)
     printf("PASS: sticky wire rejection and fresh handle on reopen\n");
 }
 
+static void clear_packet(uint8_t *packet, unsigned component)
+{
+    memset(packet, 0, 56);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 56U);
+    mw_put_be32(packet + 12, 2U);
+    mw_put_be32(packet + 16, MW_CLEAR);
+    mw_put_be32(packet + 20, 24U);
+    mw_put_be32(packet + 24, 3U);
+    mw_put_bef(packet + 28 + component * 4U, 1.0f);
+    mw_put_bef(packet + 40, 1.0f);
+    mw_put_bef(packet + 44, 1.0f);
+    mw_put_be32(packet + 48, MW_PRESENT);
+}
+
+static void check_clear(uint32_t handle, unsigned component)
+{
+    uint8_t pixels[8 * 8 * 4];
+    assert(mw_host_readback_rgba8(mw_service_test_context(handle),
+                                  pixels, sizeof(pixels)) == MW_STATUS_OK);
+    for (unsigned i = 0; i < 3U; ++i)
+        assert(pixels[i] == (i == component ? 255U : 0U));
+}
+
+static void test_mapped_slot_ownership(void)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    uint8_t *slot0 = g_window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *slot1 = slot0 + MW_WINDOW_SLOT_STRIDE_Z3;
+    uint32_t first, second, replacement;
+
+    assert(mw_service_open(8, 8, 1, &first) == MW_STATUS_OK);
+    assert(mw_service_open(8, 8, 1, &second) == MW_STATUS_OK);
+    /* First claimed slot 0 before second arrived. Second publishes first. */
+    clear_packet(slot0, 0);
+    clear_packet(slot1, 1);
+    set_host_u32(&ctrl->slot_handle[0], second);
+    set_host_u32(&ctrl->slot_index[0], 1U);
+    set_host_u32(&ctrl->slot_handle[1], first);
+    set_host_u32(&ctrl->slot_index[1], 0U);
+    set_host_u32(&ctrl->op_handle, second);
+    set_host_u32(&ctrl->active_slot, MW_ACTIVE_SLOT_MAPPED);
+    set_host_u32(&ctrl->producer_seq, 2U);
+    assert(mw_service_poll() == 2);
+    check_clear(first, 0);
+    check_clear(second, 1);
+
+    /* A stale descriptor cannot target the new occupant of the same slot.
+     * Its error remains readable after the next entry succeeds. */
+    assert(mw_service_close(second) == MW_STATUS_OK);
+    assert(mw_service_open(8, 8, 1, &replacement) == MW_STATUS_OK);
+    set_host_u32(&ctrl->op_handle, replacement);
+    clear_packet(slot0, 2);
+    set_host_u32(&ctrl->producer_seq, 4U);
+    assert(mw_service_poll() == 2);
+    assert(mw_wire_ld32(&ctrl->slot_status[0]) == MW_STATUS_CONTEXT_LOST);
+    assert(mw_wire_ld32(&ctrl->slot_status[1]) == MW_STATUS_OK);
+    check_clear(first, 2);
+
+    set_host_u32(&ctrl->slot_handle[0], 0U);
+    set_host_u32(&ctrl->slot_index[1], UINT32_MAX);
+    set_host_u32(&ctrl->producer_seq, 6U);
+    assert(mw_service_poll() == 2);
+    assert(mw_wire_ld32(&ctrl->slot_status[0]) == MW_STATUS_CONTEXT_LOST);
+    assert(mw_wire_ld32(&ctrl->slot_status[1]) == MW_STATUS_INVALID);
+
+    /* An older host writes active_slot without the marker. Reserved words
+     * from the previous host must not affect its handle or slot. */
+    set_host_u32(&ctrl->active_slot, 0U);
+    set_host_u32(&ctrl->producer_seq, 7U);
+    assert(mw_service_poll() == 1);
+    check_clear(replacement, 2);
+    set_host_u32(&ctrl->op_handle, 0U);
+    set_host_u32(&ctrl->active_slot, 1U);
+    set_host_u32(&ctrl->producer_seq, 8U);
+    assert(mw_service_poll() == 1);
+    check_clear(replacement, 1);
+    assert(mw_service_close(first) == MW_STATUS_OK);
+    assert(mw_service_close(replacement) == MW_STATUS_OK);
+    printf("PASS: mapped slots keep handles, results and legacy fallback separate\n");
+}
+
+/* A packet the CPU draws for a long time shows progress while it draws, not
+ * only once it is retired: one triangle covering a 256x256 target is 65536
+ * CPU pixels, at least four runs of the rasterizer's progress hook. */
+static void test_cpu_draw_counts_work_progress(void)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    static const float corners[3][2] = { { -1.0f, -1.0f }, { 3.0f, -1.0f }, { -1.0f, 3.0f } };
+    uint8_t *packet = g_window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *q = packet + 32;
+    uint32_t payload = 8U + 3U * 76U;
+    uint32_t handle, before;
+    unsigned i;
+
+    assert(mw_service_open(256, 256, 1, &handle) == MW_STATUS_OK);
+    memset(packet, 0, 24U + payload);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 24U + payload);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U; i < 3U; ++i, q += 76) {
+        mw_put_bef(q, corners[i][0]);
+        mw_put_bef(q + 4, corners[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+    }
+    before = mw_wire_ld32(&ctrl->work_progress);
+    set_host_u32(&ctrl->op_handle, handle);
+    set_host_u32(&ctrl->producer_seq, mw_wire_ld32(&ctrl->consumer_seq) + 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_OK);
+    assert(mw_wire_ld32(&ctrl->work_progress) - before >= 1U + 4U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_cpu_draw_counts_work_progress\n");
+}
+
 int main(void)
 {
     printf("Starting ZZ9000 MiniGL Wire-v9 Transport Guard Tests...\n");
@@ -225,6 +352,8 @@ int main(void)
     test_reject_log_is_throttled();
     test_packet_diagnostics_ring();
     test_ring_reject_survives_next_success_and_reopen();
+    test_mapped_slot_ownership();
+    test_cpu_draw_counts_work_progress();
     printf("All transport guard tests passed.\n");
     return 0;
 }

@@ -458,7 +458,7 @@ void minigl_lighting_shade(const float eye_position[4], const float object_norma
 /* `spec_result`, when not NULL, receives the specular term separately (clamped)
  * and `result` then holds the rest; with NULL the specular term is part of
  * the primary colour. */
-static void lit_color_eval(const LightingState *s, const float eye[4], const float normal[3],
+static void lit_color_eval(const LightingState *s, const float eye[3], const float normal[3],
                            const float vtx_color[4], int back, float result[4],
                            float spec_result[3])
 {
@@ -651,18 +651,27 @@ void minigl_lighting_shade_wire_v9_separate(const float eye_position[4], const f
                                             uint32_t *front_specular, uint32_t *back_specular)
 {
     float normal[3] = { normal_eye[0], normal_eye[1], normal_eye[2] };
+    float cartesian[3];
+    const float *eye = eye_position;
     int separate = (g_lighting.flags & ZZ9K_MGL_LIGHTING_SEPARATE_SPECULAR) != 0U &&
                    front_specular != NULL;
     float front_spec[3] = { 0.0f, 0.0f, 0.0f }, back_spec[3] = { 0.0f, 0.0f, 0.0f };
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_NORMALIZE) {
         normalize3(normal);
     }
+    /* Positional lights and the local viewer use Cartesian distances.
+     * Projection and texgen still receive the original homogeneous vertex. */
+    if (eye_position[3] != 1.0f && eye_position[3] != 0.0f) {
+        for (unsigned i = 0; i < 3U; ++i)
+            cartesian[i] = eye_position[i] / eye_position[3];
+        eye = cartesian;
+    }
     float front_res[4], back_res[4];
-    lit_color_eval(&g_lighting, eye_position, normal, color, 0, front_res,
+    lit_color_eval(&g_lighting, eye, normal, color, 0, front_res,
                    separate ? front_spec : NULL);
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_TWO_SIDE) {
         float back_normal[3] = { -normal[0], -normal[1], -normal[2] };
-        lit_color_eval(&g_lighting, eye_position, back_normal, color, 1, back_res,
+        lit_color_eval(&g_lighting, eye, back_normal, color, 1, back_res,
                        separate ? back_spec : NULL);
     } else {
         memcpy(back_res, front_res, sizeof(back_res));

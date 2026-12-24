@@ -307,8 +307,19 @@ static uint32_t quad_format(const utc *u)
 
 /* Two triangles covering the target at depth z with a constant colour and
  * normal. */
+static void pk_quad_rgba_at(pk *p, const utc *u, float z, const float normal[3],
+                            const float rgba[4], const float xy[4][2]);
+
 static void pk_quad_rgba(pk *p, const utc *u, float z, const float normal[3],
                          const float rgba[4])
+{
+    pk_quad_rgba_at(p, u, z, normal, rgba, corner_xy);
+}
+
+/* The same quad with its corners at xy (normalised device coordinates, in
+ * corner_xy's order). */
+static void pk_quad_rgba_at(pk *p, const utc *u, float z, const float normal[3],
+                            const float rgba[4], const float xy[4][2])
 {
     uint32_t format = quad_format(u);
     uint32_t consts = 4 + (u[0].fmt ? 0 : 4) + (u[1].fmt ? 0 : 4) + 3;
@@ -336,8 +347,8 @@ static void pk_quad_rgba(pk *p, const utc *u, float z, const float normal[3],
     for (k = 0; k < 6; ++k) {
         int corner = tri_corner[k];
 
-        mw_put_bef(q, corner_xy[corner][0]);
-        mw_put_bef(q + 4, corner_xy[corner][1]);
+        mw_put_bef(q, xy[corner][0]);
+        mw_put_bef(q + 4, xy[corner][1]);
         mw_put_bef(q + 8, z);
         q += 12;
         for (unit = 0; unit < 6; ++unit) {
@@ -403,7 +414,9 @@ static void test_features_request(void)
     assert(mw_be32(reply) == (MW_FEATURE_GL13 | MW_FEATURE_CLIP_PLANES | MW_FEATURE_STENCIL |
                               MW_FEATURE_LOGIC_OP | MW_FEATURE_STIPPLE | MW_FEATURE_ACCUM |
                               MW_FEATURE_TEXTURE_3D | MW_FEATURE_DRAW_IMAGE |
-                              MW_FEATURE_PALETTED));
+                              MW_FEATURE_PALETTED | MW_FEATURE_BORDER_COLOR |
+                              MW_FEATURE_VERTEX_BLEND | MW_FEATURE_FRAMEBUFFER |
+                              MW_FEATURE_RGB_RENDERBUFFER));
     assert(mw_be32(reply + 4) == 6);
     assert(mw_be32(reply + 8) == 256);
     assert(mw_bef(reply + 12) == 16.0f);
@@ -1668,6 +1681,84 @@ static void test_anisotropy(void)
     printf("PASS: test_anisotropy\n");
 }
 
+/* A square the texture covers evenly needs one sample whatever the maximum
+ * anisotropy: its footprint's axes are equally long.  Placed off the pixel
+ * grid, its two axes come out of setup a rounding error apart; that must not
+ * count as a second sample and read a level finer (GLBench 1.0's
+ * tex.aniso.*: a 64-texel texture on 25.6 pixels read level 0.32 instead
+ * of 1.32). */
+static void test_anisotropy_isotropic_square(void)
+{
+    enum { W = 32 };
+    static const uint8_t colour[5][3] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 }, { 255, 255, 0 }
+    };
+    static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static const float limits[] = { 2.0f, 16.0f };
+    mw_ctx *c = mw_host_create(W, W);
+    static pk p;
+    static uint8_t out[W * W * 4];
+    unsigned li, step;
+
+    assert(c != NULL);
+    scene_begin(&p);
+    upload_chain(&p, 41, 5); /* 16x16 red, then green, blue, white, yellow */
+    pk_param(&p, 41, 0x2801, 0x2703); /* LINEAR_MIPMAP_LINEAR */
+    pk_param(&p, 41, 0x2800, 0x2601);
+    pk_stage(&p, 0, 41, 1, MW_GL_REPLACE);
+    pk_begin(&p, MW_PRESENT, 0);
+    assert(mw_host_submit(c, p.b, pk_end(&p)) == MW_STATUS_OK);
+    for (li = 0U; li < sizeof(limits) / sizeof(limits[0]); ++li) {
+        pk_init(&p);
+        pk_param(&p, 41, MW_GL_TEXTURE_MAX_ANISOTROPY, F(limits[li]));
+        pk_begin(&p, MW_PRESENT, 0);
+        assert(mw_host_submit(c, p.b, pk_end(&p)) == MW_STATUS_OK);
+        for (step = 0U; step < 40U; ++step) {
+            /* 16 texels on 5 to 10 pixels: lambda 0.68 to 1.68. */
+            float size = 5.0f + 0.125f * (float)step;
+            float x0 = 2.0f + 0.37f * (float)(step % 7U);
+            float y0 = 16.0f - 0.5f * size;
+            float xy[4][2], lambda, frac, expected[3];
+            unsigned level, k;
+            utc u[6];
+            const uint8_t *px;
+            int cx = (int)(x0 + 0.5f * size), cy = W / 2;
+
+            xy[0][0] = xy[3][0] = 2.0f * x0 / (float)W - 1.0f;
+            xy[1][0] = xy[2][0] = 2.0f * (x0 + size) / (float)W - 1.0f;
+            xy[0][1] = xy[1][1] = 2.0f * y0 / (float)W - 1.0f;
+            xy[2][1] = xy[3][1] = 2.0f * (y0 + size) / (float)W - 1.0f;
+            scene_begin(&p);
+            tc_all(u, 0.0f, 0.0f);
+            utc_ramp(&u[0], 0.0f, 1.0f, 0.0f, 1.0f);
+            pk_quad_rgba_at(&p, u, 0.0f, normal_z, white, (const float (*)[2])xy);
+            pk_begin(&p, MW_PRESENT, 0);
+            assert(mw_host_submit(c, p.b, pk_end(&p)) == MW_STATUS_OK);
+            assert(mw_host_readback_rgba8(c, out, sizeof(out)) == MW_STATUS_OK);
+            lambda = log2f(16.0f / size);
+            level = (unsigned)lambda;
+            frac = lambda - (float)level;
+            for (k = 0U; k < 3U; ++k)
+                expected[k] = (float)colour[level][k] +
+                              frac * ((float)colour[level + 1U][k] - (float)colour[level][k]);
+            px = out + ((size_t)cy * W + (size_t)cx) * 4U;
+            for (k = 0U; k < 3U; ++k) {
+                if (fabsf((float)px[k] - expected[k]) > 4.0f) {
+                    fprintf(stderr,
+                            "isotropic anisotropy %g, square %g at %g: pixel (%d,%d) is "
+                            "(%d,%d,%d), expected (%.0f,%.0f,%.0f) for lambda %.3f\n",
+                            (double)limits[li], (double)size, (double)x0, cx, cy, px[0],
+                            px[1], px[2], (double)expected[0], (double)expected[1],
+                            (double)expected[2], (double)lambda);
+                    abort();
+                }
+            }
+        }
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_anisotropy_isotropic_square\n");
+}
+
 /* A black texture modulated by a lit surface: the specular term survives
  * only with the separate specular colour. */
 static void test_separate_specular(void)
@@ -2300,6 +2391,7 @@ int main(void)
     test_lod_controls();
     test_level1_only_texture();
     test_anisotropy();
+    test_anisotropy_isotropic_square();
     test_separate_specular();
     test_defaults_unchanged();
     test_crossbar_unusable_unit();

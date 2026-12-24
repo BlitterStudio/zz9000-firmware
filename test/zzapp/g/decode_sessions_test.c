@@ -120,6 +120,27 @@ int zzapp_proc_heap_info(uint32_t *committed, uint32_t *limit,
     (void)committed; (void)limit; (void)pool_free;
     return AAR_E_NOSYS;
 }
+int zzapp_proc_code_alloc(uint64_t bytes, uint32_t flags,
+                          struct aar_code_region *out)
+{
+    (void)bytes; (void)flags; (void)out;
+    return AAR_E_NOSYS;
+}
+int zzapp_proc_code_sync(const void *rx, uint64_t bytes)
+{
+    (void)rx; (void)bytes;
+    return AAR_E_NOSYS;
+}
+int zzapp_proc_code_sync_all(const struct aar_code_region *region)
+{
+    (void)region;
+    return AAR_E_NOSYS;
+}
+int zzapp_proc_code_free(struct aar_code_region *region)
+{
+    (void)region;
+    return AAR_E_NOSYS;
+}
 
 /* The decode heap: plain blocks, counted, with the owner they were asked
  * for. */

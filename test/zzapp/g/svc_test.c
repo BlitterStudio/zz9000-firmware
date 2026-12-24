@@ -1774,6 +1774,125 @@ static void test_gl_lock_calls_stay_kernel_side(void)
 
 
 
+/* The runtime's code_free and display_resize: they take mappings away before
+ * the dispatch writes the caller's record back. */
+#define CODE_RW_VA (WINDOW + ZZAPP_CODE_RW_OFFSET)
+#define CODE_RX_VA (WINDOW + ZZAPP_CODE_RX_OFFSET)
+static unsigned code_free_calls;
+static unsigned display_resize_calls;
+
+/* Like the runtime: a live region (the one at CODE_RX_VA) loses both views,
+ * anything else is AAR_E_INVAL. */
+static int mock_code_free(aar_code_region *region)
+{
+    ++code_free_calls;
+    if (region->rx != (void *)(uintptr_t)CODE_RX_VA)
+        return AAR_E_INVAL;
+    munmap((void *)(uintptr_t)CODE_RW_VA, 4096U);
+    munmap((void *)(uintptr_t)CODE_RX_VA, 4096U);
+    memset(region, 0, sizeof(*region));
+    return AAR_OK;
+}
+
+static int mock_display_resize(uint32_t id, uint32_t w, uint32_t h,
+                               aar_surface *out)
+{
+    (void)id;
+    ++display_resize_calls;
+    memset(out, 0, sizeof(*out));
+    out->width = w;
+    out->height = h;
+    return AAR_OK;
+}
+
+/* A surface mapping of the app, as the services layer reports it. */
+#define SURFACE_OFFSET 0x600U
+int zzapp_svc_display_grant_overlaps(uint32_t address, uint32_t bytes)
+{
+    return address < user_va + SURFACE_OFFSET + 0x100U &&
+           user_va + SURFACE_OFFSET < address + bytes;
+}
+
+static void place_region(uint32_t at, uint32_t rx)
+{
+    aar_code_region r;
+
+    memset(&r, 0, sizeof(r));
+    r.bytes = 1U << 20;
+    r.flags = AAR_CODE_DUAL;
+    r.rw = (void *)(uintptr_t)CODE_RW_VA;
+    r.rx = (void *)(uintptr_t)rx;
+    memcpy((void *)(uintptr_t)at, &r, sizeof(r));
+}
+
+static void test_records_outside_released_memory(void)
+{
+    zzapp_svc_frame_t frame;
+    uint32_t code_frame = 0x03000000U;
+    aar_code_region back;
+    void *rw;
+    void *rx;
+
+    setup_dispatch();
+    if (!user_page) {
+        teardown_dispatch();
+        return;
+    }
+    rw = mmap((void *)(uintptr_t)CODE_RW_VA, 4096U, PROT_READ | PROT_WRITE,
+              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    rx = mmap((void *)(uintptr_t)CODE_RX_VA, 4096U, PROT_READ | PROT_WRITE,
+              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    CHECK(rw != MAP_FAILED && rx != MAP_FAILED);
+    CHECK(zzapp_as_map_code(&proc.as, CODE_RW_VA, &code_frame, 1U,
+                            ZZAPP_AS_CODE_RW) == 0);
+    CHECK(zzapp_as_map_code(&proc.as, CODE_RX_VA, &code_frame, 1U,
+                            ZZAPP_AS_CODE_RX) == 0);
+    proc.code[0] = ZZAPP_CODE_ENTRY(0U, 1U, 0);
+    api.code_free = mock_code_free;
+    api.display_resize = mock_display_resize;
+    code_free_calls = 0U;
+    display_resize_calls = 0U;
+
+    /* A descriptor in either view of the region it names: refused before
+     * the call, the read-only rx view included. */
+    place_region(CODE_RX_VA + 0x40U, CODE_RX_VA);
+    dispatch(api_slot(offsetof(aar_api, code_free)), &frame,
+             (uint32_t[9]){ CODE_RX_VA + 0x40U });
+    CHECK(frame.r[0] == (uint32_t)AAR_E_INVAL);
+    place_region(CODE_RW_VA + 0x40U, CODE_RX_VA);
+    dispatch(api_slot(offsetof(aar_api, code_free)), &frame,
+             (uint32_t[9]){ CODE_RW_VA + 0x40U });
+    CHECK(frame.r[0] == (uint32_t)AAR_E_INVAL);
+    CHECK(code_free_calls == 0U);
+    /* In the rw view, naming something else: the rule does not apply, and
+     * the call decides (here: not a live region). */
+    place_region(CODE_RW_VA + 0x40U, CODE_RX_VA + (1U << 20));
+    dispatch(api_slot(offsetof(aar_api, code_free)), &frame,
+             (uint32_t[9]){ CODE_RW_VA + 0x40U });
+    CHECK(frame.r[0] == (uint32_t)AAR_E_INVAL && code_free_calls == 1U);
+    /* Elsewhere it is freed and zeroed. The mock unmaps both views. */
+    place_region(user_va + 0x100U, CODE_RX_VA);
+    dispatch(api_slot(offsetof(aar_api, code_free)), &frame,
+             (uint32_t[9]){ user_va + 0x100U });
+    CHECK(frame.r[0] == (uint32_t)AAR_OK && code_free_calls == 2U);
+    memcpy(&back, user_page + 0x100U, sizeof(back));
+    CHECK(back.rx == NULL && back.bytes == 0U);
+
+    /* display_resize's record may not lie in a surface mapping. */
+    dispatch(api_slot(offsetof(aar_api, display_resize)), &frame,
+             (uint32_t[9]){ 1U, 320U, 200U, user_va + SURFACE_OFFSET + 0x80U });
+    CHECK(frame.r[0] == (uint32_t)AAR_E_INVAL && display_resize_calls == 0U);
+    dispatch(api_slot(offsetof(aar_api, display_resize)), &frame,
+             (uint32_t[9]){ 1U, 320U, 200U,
+                            user_va + SURFACE_OFFSET - sizeof(aar_surface) + 4U });
+    CHECK(frame.r[0] == (uint32_t)AAR_E_INVAL && display_resize_calls == 0U);
+    dispatch(api_slot(offsetof(aar_api, display_resize)), &frame,
+             (uint32_t[9]){ 1U, 320U, 200U, user_va + 0x200U });
+    CHECK(frame.r[0] == (uint32_t)AAR_OK && display_resize_calls == 1U);
+    proc.code[0] = 0U;
+    teardown_dispatch();
+}
+
 static void test_copy_out_and_pixel_argument_positions(void)
 {
     zzapp_svc_frame_t frame;
@@ -2536,7 +2655,7 @@ static void test_size_first_info_extent(void)
     CHECK(info_calls == 1U);
     CHECK(user_page[0x43fU] == 0xccU && user_page[0x440U] == 0xccU);
 
-    size = 100U;
+    size = (uint32_t)sizeof(aar_info) + 12U;
     memset(user_page + 0x400U, 0xcc, 160U);
     memcpy(user_page + 0x400U, &size, sizeof(size));
     dispatch(api_slot(offsetof(aar_api, info)), &frame,
@@ -2544,8 +2663,8 @@ static void test_size_first_info_extent(void)
     CHECK(frame.r[0] == (uint32_t)AAR_OK);
     CHECK(user_page[0x400U + sizeof(aar_info) - 1U] == 0xccU);
     CHECK(user_page[0x400U + sizeof(aar_info)] == 0U &&
-          user_page[0x400U + 99U] == 0U);
-    CHECK(user_page[0x400U + 100U] == 0xccU);
+          user_page[0x400U + size - 1U] == 0U);
+    CHECK(user_page[0x400U + size] == 0xccU);
 
     /* A size that runs off the mapped page is a bad pointer. */
     size = 0x1000U;
@@ -3083,6 +3202,7 @@ int main(void)
     test_table_copy_uses_only_veneers();
     test_gl_table_copy_preserves_missing_calls();
     test_pointer_checks();
+    run_on_low_stack(test_records_outside_released_memory);
     test_file_request_pointers();
     run_on_low_stack(test_requester_pointers);
     run_on_low_stack(test_net_accept_pointer);

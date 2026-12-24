@@ -13,10 +13,12 @@
  */
 
 #include "sdk_vorbis_alloc.h"
+#include "sdk_smp_lock.h"
+#ifndef SDK_VIDEO_WEBM_MODULE
 #include "sdk_compression.h"
 #include "sdk_decode_reclaim.h"
-#include "sdk_smp_lock.h"
 #include "card_pool.h"
+#endif
 
 #define BLK_HDR  8U
 #define BLK_USED 1U
@@ -74,11 +76,13 @@ static void region_drop(struct sdk_vorbis_heap *h, unsigned r)
 		(void)h->region_free(h->region_context,
 				     (uint32_t)(uintptr_t)h->region[r],
 				     h->pool_owner);
+#ifndef SDK_VIDEO_WEBM_MODULE /* a module always sets region ops */
 	} else if (h->pool_owner) {
 		card_pool_free(&card_pool, (uint32_t)(uintptr_t)h->region[r],
 		               h->pool_owner);
 	} else {
 		sdk_decode_heap_free(h->region[r]);
+#endif
 	}
 	h->used -= h->region_bytes[r];
 	h->region[r] = 0;
@@ -114,6 +118,10 @@ static int region_add(struct sdk_vorbis_heap *h, uint32_t need)
 	if (h->region_alloc) {
 		base = (uint8_t *)(uintptr_t)h->region_alloc(h->region_context,
 							 bytes, h->pool_owner);
+#ifdef SDK_VIDEO_WEBM_MODULE
+	} else {
+		return -1;
+#else
 	} else if (h->pool_owner) {
 		base = (uint8_t *)(uintptr_t)card_pool_alloc(&card_pool, bytes,
 		                                             h->pool_owner);
@@ -122,6 +130,7 @@ static int region_add(struct sdk_vorbis_heap *h, uint32_t need)
 		    sdk_decode_tracked_count() >= SDK_DECODE_MAX_TRACKED)
 			return -1;
 		base = (uint8_t *)sdk_decode_heap_alloc(bytes);
+#endif
 	}
 	if (!base)
 		return -1;

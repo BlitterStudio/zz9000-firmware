@@ -84,19 +84,6 @@ static void result_fill(const struct zzm_webp_session *session, uint32_t state,
 	result->bytes_consumed = consumed;
 }
 
-static void result_direct(const struct zzm_webp_session *session,
-			  uint32_t width, uint32_t height,
-			  struct SDKImageStreamResult *result)
-{
-	uint32_t bpp = bytes_per_pixel(session->output_format);
-
-	result->flush_address = session->dst_address +
-		((uintptr_t)session->dst_y * session->dst_pitch) +
-		((uintptr_t)session->dst_x * bpp);
-	result->flush_length = (height - 1U) * session->dst_pitch + width * bpp;
-	result->bytes_written = width * height * bpp;
-}
-
 static int output_valid(const struct zzm_webp_session *session,
 			uint32_t width, uint32_t height, uint32_t bpp)
 {
@@ -282,8 +269,28 @@ static int emit_tile(struct zzm_webp_session *session, uint32_t consumed,
 	return 1;
 }
 
-static int write_canvas(struct zzm_webp_session *session,
-			const uint8_t *rgba, struct SDKImageStreamResult *result)
+static void finish_output(struct zzm_webp_session *session, uint32_t consumed,
+			  struct SDKImageStreamResult *result)
+{
+	uint32_t bpp = bytes_per_pixel(session->output_format);
+	uint32_t row_bytes = session->image_width * bpp;
+
+	result_fill(session, SDK_IMAGE_SESSION_STATE_COMPLETE, consumed, result);
+	result->tile_width = session->image_width;
+	result->tile_height = session->image_height;
+	result->bytes_written = row_bytes * session->image_height;
+	/* TILE_READY already flushed each tile before its buffer was reused. */
+	if (session->output_mode != SDK_IMAGE_OUTPUT_TILE_BUFFER) {
+		result->flush_address = session->dst_address +
+			((uintptr_t)session->dst_y * session->dst_pitch) +
+			((uintptr_t)session->dst_x * bpp);
+		result->flush_length = (session->image_height - 1U) * session->dst_pitch + row_bytes;
+	}
+	release_decode(session);
+	session->output_complete = 1U;
+}
+
+static int write_canvas(struct zzm_webp_session *session, const uint8_t *rgba)
 {
 	uint32_t bpp = bytes_per_pixel(session->output_format);
 	uint32_t y;
@@ -300,7 +307,6 @@ static int write_canvas(struct zzm_webp_session *session,
 			(session->dst_y + y) * session->dst_pitch + session->dst_x * bpp),
 			rgba + y * session->image_width * 4U, session->image_width,
 			session->output_format);
-	result_direct(session, session->image_width, session->image_height, result);
 	return 1;
 }
 
@@ -410,11 +416,9 @@ static uint16_t decode(struct zzm_webp_session *session, uint32_t consumed,
 			return fail(session, SDK_STATUS_BAD_REQUEST, consumed, result);
 		return SDK_STATUS_OK;
 	}
-	result_fill(session, SDK_IMAGE_SESSION_STATE_COMPLETE, consumed, result);
-	if (!write_canvas(session, (const uint8_t *)session->canvas, result))
+	if (!write_canvas(session, (const uint8_t *)session->canvas))
 		return fail(session, SDK_STATUS_BAD_REQUEST, consumed, result);
-	release_decode(session);
-	session->output_complete = 1U;
+	finish_output(session, consumed, result);
 	return SDK_STATUS_OK;
 }
 
@@ -445,9 +449,7 @@ static uint16_t module_feed(struct zzm_webp_session *session, const uint8_t *src
 		if (session->tile_next_y < session->image_height)
 			return emit_tile(session, 0U, result) ? SDK_STATUS_OK :
 				fail(session, SDK_STATUS_BAD_REQUEST, 0U, result);
-		result_fill(session, SDK_IMAGE_SESSION_STATE_COMPLETE, 0U, result);
-		release_decode(session);
-		session->output_complete = 1U;
+		finish_output(session, 0U, result);
 		return SDK_STATUS_OK;
 	}
 	appended = append_input(session, src, length);

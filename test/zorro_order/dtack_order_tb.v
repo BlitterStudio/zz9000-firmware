@@ -14,6 +14,14 @@
  *   reg   register read
  *   arm   read answered by the ARM, with a slow acknowledge and with the
  *         shortest one the handshake allows (the flag high for one clock)
+ * On every path the bus drivers must also be on at least 20 ns before DTACK,
+ * one clock ahead of the data, so the transceivers have turned around when
+ * the data arrives.
+ *
+ * Last, a read is abandoned (/FCS rises before the data is there) and another
+ * card's cycle follows: the drivers must stay off in it, before and after the
+ * late data arrives. abandoned_cycle_tb covers the other abandoned cycles.
+ *
  * The AXI slave and the ARM handshake flag are modelled here; the register
  * file and AXI-Lite side are not involved.
  */
@@ -30,7 +38,7 @@ module dtack_order_tb;
   reg ZORRO_READ = 1, ZORRO_NUDS = 1, ZORRO_NLDS = 1;
   reg ZORRO_NDS1 = 1, ZORRO_NDS0 = 1, ZORRO_NCCS = 1, ZORRO_NFCS = 1;
   reg ZORRO_DOE = 0, ZORRO_NIORST = 1, ZORRO_NCFGIN = 1;
-  wire ZORRO_NDTACK;
+  wire ZORRO_NDTACK, ZORRO_DATADIR, ZORRO_ADDRDIR;
 
   wire [31:0] araddr; wire [3:0] arlen; wire arvalid;
   reg arready = 1;
@@ -51,6 +59,7 @@ module dtack_order_tb;
     .VCAP_R0(1'b0), .VCAP_R1(1'b0), .VCAP_R2(1'b0), .VCAP_R3(1'b0),
     .VCAP_R4(1'b0), .VCAP_R5(1'b0), .VCAP_R6(1'b0), .VCAP_R7(1'b0),
     .ZORRO_NDTACK(ZORRO_NDTACK),
+    .ZORRO_DATADIR(ZORRO_DATADIR), .ZORRO_ADDRDIR(ZORRO_ADDRDIR),
     .m00_axi_aclk(clk), .m00_axi_aresetn(1'b1),
     .m00_axi_awready(1'b1), .m00_axi_wready(1'b1),
     .m00_axi_bresp(2'b00), .m00_axi_bvalid(1'b0),
@@ -156,6 +165,17 @@ module dtack_order_tb;
     pins_prev = pins_now;
   end
 
+  // -- bus driver monitor -------------------------------------------------------
+  wire     drivers_on = ZORRO_DATADIR && ZORRO_ADDRDIR;
+  realtime drive_t = 0, drive_lead = 0;
+  always @(posedge drivers_on) drive_t = $realtime;
+  always @(posedge ZORRO_NDTACK) drive_lead = drivers_on ? $realtime - drive_t : 0;
+
+  reg     foreign = 0;       // another card's cycle is on the bus
+  integer foreign_driven = 0;
+  always @(posedge clk)
+    if (foreign && (ZORRO_DATADIR || ZORRO_ADDRDIR)) foreign_driven = foreign_driven + 1;
+
   integer errors = 0, checks = 0, lead_min = 99, lead_max = -99;
   integer n_axi = 0, n_rxpf = 0, n_reg = 0, n_arm = 0;
 
@@ -188,12 +208,63 @@ module dtack_order_tb;
           $display("FAIL %0s read %h: pins %h at the DTACK edge, want %h", what, a, assert_pins, want);
           errors = errors + 1;
         end
+        if (drive_lead < 20) begin
+          $display("FAIL %0s read %h: drivers on %0.0f ns before DTACK, want 20", what, a, drive_lead);
+          errors = errors + 1;
+        end
         if (late !== want) begin
           $display("FAIL %0s read %h: pins %h 20 ns after DTACK, want %h", what, a, late, want);
           errors = errors + 1;
         end
       end
       ZORRO_NUDS = 1; ZORRO_NLDS = 1; ZORRO_NDS1 = 1; ZORRO_NDS0 = 1;
+      ZORRO_DOE = 0;
+      #10 ZORRO_NFCS = 1;
+      #120;
+    end
+  endtask
+
+  // start a cycle at address a and release the address phase
+  task z3_address(input [31:0] a);
+    begin
+      za_drv = {a[23:2], 1'b0};
+      zd_drv = {a[31:24], 8'h00};
+      za_oe = 1; zd_oe = 1; ZORRO_READ = 1;
+      #30 ZORRO_NFCS = 0;
+      #30 begin za_oe = 0; zd_oe = 0; end
+    end
+  endtask
+
+  // card memory read abandoned while m00 is stalled, then a cycle at an
+  // address the card does not own; the data arrives during that cycle
+  task abandoned_read;
+    begin
+      arready = 0;
+      z3_address(BOARD + 32'h30000);
+      #70 ZORRO_NFCS = 1;
+      #60;
+      if (!arvalid) begin
+        $display("FAIL abandoned read: no read pending on m00"); errors = errors + 1;
+      end
+      z3_address(32'h10030000);
+      #10 ZORRO_DOE = 1;
+      foreign = 1;
+      #100;
+      if (foreign_driven != 0) begin
+        $display("FAIL abandoned read: drivers on in another card's cycle before the data");
+        errors = errors + 1;
+      end
+      foreign_driven = 0;
+      arready = 1;
+      #200;
+      if (arvalid || r_busy) begin
+        $display("FAIL abandoned read: its data did not arrive in time"); errors = errors + 1;
+      end
+      if (foreign_driven != 0) begin
+        $display("FAIL abandoned read: drivers on in another card's cycle after the data");
+        errors = errors + 1;
+      end
+      foreign = 0;
       ZORRO_DOE = 0;
       #10 ZORRO_NFCS = 1;
       #120;
@@ -258,6 +329,11 @@ module dtack_order_tb;
     for (i = 0; i < 4; i = i + 1) arm_read(32'h0080 + i * 4, 32'h3c5a0000 ^ (i * 32'h02020202) ^ 32'h0f0f4321);
     arm_pulse = 1; arm_lat = 20;
     for (i = 0; i < 2; i = i + 1) arm_read(32'h00c0 + i * 4, 32'h96000000 ^ (i * 32'h03030303) ^ 32'h00aa55c3);
+
+    // an abandoned read, then a normal one: the card must answer again
+    abandoned_read;
+    z3_read(BOARD + 32'h30104, swapped(mem(`ARM_MEMORY_START + 32'h30104)), "axi");
+    n_axi = n_axi + 1;
 
     repeat (20) @(posedge clk);
     if (checks != n_axi + n_rxpf + n_reg + n_arm) begin

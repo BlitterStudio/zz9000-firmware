@@ -40,14 +40,17 @@ indication.
 | `ef-lm` | Two-pass lightmap: white textured base, then `ZERO,SRC_COLOR` with the uniform `0x8410` lightmap page | 8x8 white page, then the 8x8 lightmap page. |
 | `ef-stress` | Read-channel stress: 40 large overlapping triangles in shuffled depth order (`LESS`, depth writes), then six disjoint `ZERO,SRC_COLOR` lightmap triangles with the depth test still on | 256x256 RGB565 texture of uniform 64x64 blocks (zero/full channels, UVs 4 texels inside each block) so the texture cache keeps missing; then the 8x8 lightmap page. |
 | `ef-texenv` | TexEnv operand timing: one triangle with `MODULATE` (gradient texel x interpolated primary colour) under a second `INTERPOLATE` triangle using the constant env colour. | 64x64 RGB565 per-texel gradient page; reference frame is the committed RTL-derived baseline `refs/ef-texenv_ref.ppm.gz` (perspective texture-coordinate interpolation is not bit-exactly reproducible in C). |
-| `ef-mask` | Directed partial byte-mask writes: a G-only color mask (RGB565 high byte, strobes `10`) and a B-only mask (low byte, `01`) over the byte-asymmetric red clear; the regression for the WSTRB pair swap of `swap_rgb565_strobes`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
+| `ef-mask` | Directed partial colour masks: a G-only and a B-only colour mask over the byte-asymmetric red clear. The fragment pipeline keeps red and the other component from the destination and the pixel is written whole (strobes `11`); with the byte swap on it also covers the read unswap. Every scene fails if any write has the byte-granular strobes `01` or `10`. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-blendbe` | Directed non-symmetric blend destination: flat `0x8410` base pass, then the `ZERO,SRC_COLOR` lightmap multiply against it; the regression for the read unswap (`color_axi_rdata`). | 8x8 white page for the base pass, then the 8x8 lightmap page. |
 | `ef-logicbe` | Directed fragment logic op: flat `0x8410` base pass, then an XOR logic op (feature bit `RIX_FEATURE_LOGIC`, op 10) against it; also depends on the read unswap. | 8x8 white texture; texenv uses primary colour. |
+| `ef-band` | The `ef-probe` and `ef-s4` geometry over two flat triangles that cover the target right of x = 16, sent the way the firmware sends a target above 0xfffff pixels: three 640x160 bands, each with its own resolution, colour and depth addresses and `MEMSET`, and every triangle moved into the bands it reaches by `rix_band_triangle()`. The frame must equal the analytic reference of the whole-target triangles. | Enabled with the 8x8 white texture; texenv uses primary colour. |
 | `ef-lm-tmu2` | `ef-lm` for a two-TMU build (`RASTERIX_TMU_COUNT=2`): both passes enable TMU0 and TMU1 and send two-TMU triangles | Base pass: the 8x8 white page on TMU0 and TMU1; lightmap pass: the 8x8 lightmap page on both. |
 
 Each scene sets the 640×480 RGB565 color target and Z16 depth target, then
 performs a single full-target color/depth `MEMSET` and renders directly to
-DDR.  No scene emits IF bands, offsets, `READ`, segment `MEMSET`, or `COMMIT`.
+DDR.  `ef-band` instead sets a 640x160 target and `MEMSET` per band at the
+band's address offset.  No scene emits IF bands, Y offsets, `READ`, or
+`COMMIT`.
 The testbench submits each DSE packet through the FIFO TX stream model; the
 `DMA_BURST` plusarg uses the same committed packet boundaries as a PL330
 producer.
@@ -248,10 +251,10 @@ full matrix, the stream-level MMIO frame) byte for byte.
 Build real wire-v9 captures with `make -C test/minigl_v9 rix_v9_capture`, then
 run `test/minigl_v9/rix_v9_capture OUT [SCENE...]`. It emits `blended_quad`,
 `gears`, `textured_lightmap`, `plain_textured`, `secondary_light`,
-`secondary_light_single`, `glquake_like`, `wrap_mirror`, `wrap_border`,
+`secondary_light_single`, `secondary_less`, `glquake_like`, `wrap_mirror`, `wrap_border`,
 `lod_levels`, `mip_levels`, `combine_ext`, `texel_la`, `trilinear`, `trilinear_base`,
-`cube_faces`, `flat_shading`, `replace_rgb_alpha` and `replace_rgb_border`
-directories (only the named ones
+`cube_faces`, `flat_shading`, `replace_rgb_alpha`, `replace_rgb_border`, `blend_equation`,
+`color_mask`, `wide_repeat`, `wide_texture` and `filter_split` directories (only the named ones
 when scene names follow the output directory) containing `commands.hex`,
 `ddr.hex`, and `cpu.ppm`; replay each directory with
 `run_xsim.bat ROOT OUT SCENE LATENCY`.
@@ -302,8 +305,9 @@ side, and a smooth quad under a `MODULATE` texture. Every corner has its own
 normal, so the primary and the secondary colour both vary. The texel is one
 value that RGB565 stores exactly. RasterIX draws each quad in two passes,
 alternating per triangle, the quad and then its secondary colour with
-`ONE, ONE` and `GL_EQUAL`. `LESS` with depth writes stays on the CPU, so this
-scene uses `LEQUAL`. The CPU adds the colour once and rounds once. The capture
+`ONE, ONE` and `GL_EQUAL`. `LESS` with depth writes runs the passes the
+other way round, which `secondary_less` covers. The CPU adds the colour once
+and rounds once. The capture
 asserts three RasterIX draws and no CPU draw. The first pass reaches RGB565
 before the second adds to it, so the frames are not bit-exact.
 On the 2026-12-04 replay (`LATENCY=2`) every channel was within one RGB565 step of the CPU frame with
@@ -321,12 +325,117 @@ step, 3,041 pixels (1.0%) off by one in R5, 7,348 (2.4%) in G6 and 3,457
 (1.1%) in B5, with means of 0.010, 0.024 and 0.011 steps. The mean limit of
 `compare_frames.py` is 0.02, so its pass flag is false for G6 here and for
 all three channels of `secondary_light`; the maximum stays at one step.
+The 2026-12-16 replay of `secondary_light` gave the same counts.
+
+`blend_equation` runs under an image that reports `BLEND_EQUATION` (CSR
+`0x58` bit 5). A smooth opaque quad covers the middle of a coloured clear,
+then five vertical strips with their own colour and alpha at every corner
+blend over it: `GL_FUNC_ADD` (`SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA`),
+`GL_FUNC_SUBTRACT` (`SRC_ALPHA`, `ONE`), `GL_FUNC_REVERSE_SUBTRACT`,
+`GL_MIN` and `GL_MAX` (all three `ONE`, `ONE`). A last quad is drawn with
+blending off and `GL_MAX` still set. The capture asserts seven RasterIX draws
+and no CPU draw. On the 2026-12-16 replay (`LATENCY=2`) every channel was
+within one RGB565 step of the CPU frame except in 4 pixels (0.0013%), two G6
+steps off in the subtract strip: the strip subtracts the destination, which
+RasterIX reads back as RGB565 and the CPU keeps at 8 bits. One-step
+differences: 19,030 pixels (6.2%) in R5, 18,774 (6.1%) in G6 and 17,836
+(5.8%) in B5, means 0.062, 0.061 and 0.058 steps; 1,059, 1,625 and 839 of
+them lie outside the strips, in the unblended base quad, where only colour
+interpolation differs. `compare_frames.py` also counts 6 coverage
+mismatches; they are pixels at the right edge of the base quad whose colour
+is one step from the clear colour, not missing or extra pixels.
+`blended_quad` on the same RTL is still bit-exact.
+
+`color_mask` runs under an image that reports `COLOR_MASK` (CSR `0x58` bit
+6). A smooth opaque quad covers the middle of a coloured clear, then eight
+vertical strips with their own colour and alpha at every corner are drawn
+over it, each with a colour mask: red, green or blue alone, red and green,
+green and blue, red and blue without blending, then red and blue, and green
+alone, with `SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA` blending. A last quad is
+drawn with the full mask. The capture asserts ten RasterIX draws and no CPU
+draw. On the 2026-12-16 replay (`LATENCY=2`) every channel was within one
+RGB565 step of the CPU frame: 9,461 pixels (3.1%) one step off in R5, 12,385
+(4.0%) in G6 and 8,573 (2.8%) in B5, means 0.031, 0.040 and 0.028 steps.
+`compare_frames.py` counts 581 coverage
+mismatches; each is one step in a single channel that decides whether a
+pixel equals the clear colour, 560 of them green, mostly in the blended
+green-only strip where it covers the clear.
+
+`wide_repeat` is GLBench 1.0's lake: one receding quad (w from 1 near to 20
+far) whose texture repeats 24 times across and 40 times into the distance,
+more than the TMU can interpolate in one triangle. The texture is one period
+of a smooth pattern on both axes, filtered linearly, so a sample a little off
+its place changes the colour a little and a wrong repeat would show. The
+backend draws each triangle as several descriptors, each cut to a rectangle
+of its bounding box with the coordinates centred there; the capture asserts
+one RasterIX draw and no CPU draw. On the 2026-12-17 replay (`LATENCY=2`)
+every channel was within one RGB565 step of the CPU frame, with no coverage
+mismatch: 26,386 pixels (8.6%) one step off in R5, 32,640 (10.6%) in G6 and
+12,672 (4.1%) in B5, means 0.086, 0.106 and 0.041 steps.
+
+`wide_texture` draws textures above 256 texels from tiles. A 1024 x 32 band of
+single texels (GLBench 1.0's `tex.wide`: yellow and blue alternating on both
+axes under a gradient that differs per column) is drawn 1:1 from texel 200 on,
+nearest and clamped. Three quads in one draw sample a 1024 x 32 texture with
+its whole chain, each level its own smooth pattern and blue tint,
+`GL_LINEAR_MIPMAP_NEAREST` with `GL_LINEAR`, repeating: magnified (level 0,
+from windows), at about 2.6 texels a pixel (level 1, from windows of the
+512-texel level) and at about 10 (level 3, from the tile of the whole texture
+at level 2). The quads are not in perspective: the CPU renderer takes the
+level from its texture gradient along the pixel axes and RasterIX from the step
+to the diagonal neighbour, and on a receding floor the two pick different
+levels in places, with tiles or without. The capture asserts two
+RasterIX draws and no CPU draw. On the 2026-12-17 replay (`LATENCY=2`) every
+channel was within one RGB565 step of the CPU frame, with no coverage mismatch
+and B5, which carries the level, exact everywhere: 53,280 pixels (17.3%) one
+step off in R5 and 73,232 (23.8%) in G6, from the linear filtering of the
+quads.
+
+`filter_split` is GLBench's `tex.filter.nearest` floor: a 64 x 64 texture
+with its whole chain, every texel of level 0 its own colour on a checkerboard
+of blue, `GL_NEAREST` minification and `GL_LINEAR` magnification, repeating,
+on a quad that fills the target with w 1 at the bottom and 8 at the top. The
+CPU renderer magnifies over most of it and minifies near the top, so RasterIX
+draws it in rectangles of either filter. The capture asserts one RasterIX draw
+and no CPU draw. The 2026-12-19 replay (`LATENCY=2`) was compared with the
+same floor drawn with `GL_LINEAR` alone and with `GL_NEAREST` alone, both
+replayed that day. In the CPU frame, 303,398 pixels are those of the
+`GL_LINEAR` floor and the other 3,802, the minified rows, those of the
+`GL_NEAREST` floor. The differences between the RasterIX and CPU frames are
+those of the single-filter floors: 3,703 pixels two RGB565 steps off from
+bilinear weights on the blue checkerboard (3,692 on the `GL_LINEAR` floor),
+and 61 pixels in the minified rows where RasterIX took the neighbouring texel
+at a texel edge (63 in those rows on the `GL_NEAREST` floor, 50 of them the
+same pixels). The script's coverage count does not apply, since the floor
+covers the target.
+
+`secondary_less` is `secondary_light` with `LESS` and depth writes, plus the
+flat quad drawn a second time where it already is, untextured. Every
+fragment of that draw ties with the stored depth and fails `LESS`, so it must
+leave the frame unchanged. A second pass with `GL_EQUAL` would pass those
+fragments and add the secondary colour, which is why such draws stayed on the
+CPU before. RasterIX now draws each triangle's secondary colour first,
+unblended and without depth writes, and then the quad added with
+`ONE, ONE`, both with `LESS` against the same stored depth. The capture
+asserts four RasterIX draws and no CPU draw. On the 2026-12-16 replay
+(`LATENCY=2`) no pixel's coverage differed from the CPU frame, so the tied
+draw changed nothing. 62,893 pixels (20.5%) differed by one step in R5,
+99,509 (32.4%) in G6 and 63,152 (20.6%) in B5, and 35 pixels (0.011%) by two
+steps (2 in R5, 25 in G6, 8 in B5), with means of 0.205, 0.324 and 0.206
+steps. Almost all of the errors are below the CPU value (in G6, 98,408
+pixels one step below and 1,101 above): this order rounds the secondary
+colour to RGB565 before the primary colour is added. The flat quad, which
+matches exactly in `secondary_light`, is one step low in part of its
+pixels here. That is why the firmware uses this order only for `LESS`,
+`GREATER`, `NOTEQUAL` and `NEVER` with depth writes.
 
 `glquake_like` is one frame: an accelerated two-pass lightmapped world, then
 an opaque alias model with polygon offset, alpha-blended particles with
 depth writes off, and an alpha-tested HUD.  The alias fallback holds the rest
 of the frame on the CPU.  The capture asserts one RasterIX submission, one
-hardware and three software draws, with polygon offset as the first reason.
+hardware and three software draws, with fog as the first reason: the scene
+loads no projection, which is orthographic, and the model's centre lies at
+another eye distance than its rim.
 The EF replay ends at the CPU hand-off, so compare `frame.ppm` with
 `cpu_world.ppm`.  Then run `rix_v9_capture --compose OUT/glquake_like`: it
 loads the replayed `frame.ppm` into the live RGB565 target and finishes the
@@ -511,8 +620,11 @@ three regressions are covered by the real service streams.
 TMU0 `REPLACE`, so the frame shows exactly which texel reached the filter. They
 have no analytic reference. `refs/frames.sha256` holds the SHA-256 of the
 frame of every `tp-*` scene and every `ef-*` scene except `ef-lm-tmu2`, as
-rendered by the RTL before the texture reader lane forwarding;
-`run_tp_scenes.py --expect refs/frames.sha256` requires byte-identical frames.
+rendered by the RTL before the texture reader lane forwarding, except
+`ef-mask`: since the colour mask keeps the destination's components (see
+`rtl/rasterix/PATCHES.md`), its digest is the frame that equals its analytic
+reference; `run_tp_scenes.py --expect refs/frames.sha256` requires
+byte-identical frames.
 
 | Scene | Workload |
 | --- | --- |
@@ -550,6 +662,31 @@ for every scene.
 alone against a scoreboard: traversal patterns, random gaps, back pressure,
 AXI latency, page-table rewrites with new page permutations, cache sizes from
 256 bytes to 8 KiB. `--perf` prints cycles per fragment for ideal memory.
+
+## Clock gating proof
+
+`run_stencil_mask.py --root ROOT --out OUT --only clock` elaborates the stencil
+build of the wrapper and runs the `ef-stencil-mask` stream with `CLOCK_GATE=1`.
+It watches `dut.renderer_clk`, the output of the wrapper's `BUFGCE` (the unisim
+model), and CSR `0x5C`: magic `0x5243` in bits 31:16, bits 15:2 the wake count
+since hard reset, bit 1 asleep, bit 0 always on (the only writable bit). The
+run passes on `PASS clock gate` and fails if
+
+- the clock misses a cycle within 65536 cycles of the last command or memory
+  handshake, or a handshake happens while it is stopped;
+- an idle renderer is still clocked 65536 + 4096 cycles into a sleep wait, or a
+  stopped clock moves while the host reads the CSRs;
+- the first FIFO word does not wake a sleeping renderer exactly once, or any
+  replay of the stream leaves other bytes in DDR than the scene's literal ones;
+- the clock stops while a write response or read data is withheld for 69632
+  cycles;
+- a soft reset written while asleep is not clocked into the renderer, or clears
+  the wake count or the always-on setting;
+- the clock stops while always on is set, or does not stop again after it is
+  cleared.
+
+The run is about 600,000 simulated cycles, most of them idle. It does not cover
+the 14-bit wrap of the wake count.
 
 ## Stencil proof
 

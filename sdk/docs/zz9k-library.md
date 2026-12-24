@@ -353,7 +353,7 @@ What a caller has to know:
   does bookkeeping: the pages stay cache-inhibited, because restoring them
   costs about 0.7 s per range.
 - The ZZ9000 extension table, `AARExt(AAR_PLATFORM_ZZ9000,
-  AAR_EXT_ZZ9000_CLIENT)`, ends with `surface_alloc(bytes, &handle, &ptr)` and
+  AAR_EXT_ZZ9000_CLIENT)`, has `surface_alloc(bytes, &handle, &ptr)` and
   `surface_free(handle)`. They return a stable, host-visible, cache-inhibited
   block of the card's shared heap (`ZZ9KAllocShared` of the `zz9k.library` the
   platform layer already holds) for a window or scaling surface. Its address
@@ -362,7 +362,28 @@ What a caller has to know:
   is granule-aligned and the contents are cleared, so an alias of it exposes
   nothing else. The card does not know about aliases a caller makes: free the
   handle after releasing them. A handle left open is reclaimed when the
-  library closes `zz9k.library`.
+  library closes `zz9k.library`. The table goes on with `surface_can_copy`,
+  `surface_copy` and `scanout_blank_in`, which `aar-run` uses to show a
+  window frame (see
+  [Card-local window copies](../../docs/app-runtime.md#card-local-window-copies)),
+  and ends with `surface_scale_target`, which hands the drawing of a scaled
+  screen to the card (see
+  [Card-drawn scaled displays](../../docs/app-runtime.md#card-drawn-scaled-displays)).
+- `AARInfo.groups` follows the capability word of the card's `QUERY`, so it
+  equals what `aar_get_info` reports to an app on that card, including
+  `AAR_GROUP_CODEGEN` and `AAR_GROUP_BLOCK` (block stores need the SD card's
+  FAT volume). `AARInfo.api_minor` is the lower of the card's API minor and
+  the library's own.
+- `AARInfo.max_image_bytes` is 1 GiB (`ZZAPP_IMAGE_MAX_BYTES`), the largest
+  file a card that streams images into the app's memory takes. The library
+  reports it whatever the card, including older firmware that stages the
+  file and takes 16 MiB. The library reads the card's `STREAM_LOAD`
+  capability (0x100 in `AAR_ZZ9000_INFO_CAPS`) from the last `QUERY` it
+  sent (an `AARQuery`, or the first claim after it attached the card) when
+  a load begins. On a card without it the library refuses a `LOAD_CHUNK`
+  that ends past 16 MiB with `AAR_E_INVAL` before it reaches the card, so a
+  larger `AARLoadFile` or `AARLoadMemory` fails there. See
+  [Load, start and stop](../../docs/app-runtime.md#load-start-and-stop).
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
   `AARSetTags` with `AAR_TAG_SHARED_MIB` above it returns `AAR_E_INVAL`.
@@ -462,7 +483,7 @@ All multi-byte mailbox fields use the byte order defined by `zz9k/abi.h`. The se
 | Diagnostics | `0x0900` | `ZZ9K_CAP_DIAGNOSTICS` | `ZZ9KDiag*Payload` |
 | Module | `0x0a00` | `ZZ9K_CAP_MODULES` | `ZZ9KModuleStatus*Payload` |
 | Video | `0x0b00` | `ZZ9K_CAP_VIDEO_DECODE` | `ZZ9KMediaSession*Desc` |
-| App | `0x0c00` | None | Private to `aar.library` ([ARM app client](#arm-app-client)) |
+| App | `0x0c00` | None | Private to `aar.library` ([ARM app client](#arm-app-client)); the block-store operations take inline payloads ([zz9k-blockstore.md](zz9k-blockstore.md)) |
 | Console | `0x8200` | None | `ZZ9KConsoleEncodePayload` |
 
 The module service has no descriptor: `ZZ9KQueryService()` answers
@@ -484,7 +505,7 @@ AmiNetXDuo; `zz9k/abi.h` documents its request.
 | Diagnostics | `0x0900` DIAG_READ, `0x0901` DIAG_TIMING, `0x0902` DIAG_SCHED, `0x0903` DIAG_MEMORY |
 | Module | `0x0a00` MODULE_STATUS, `0x0a01` MINIGL_MODULE_ACQUIRE, `0x0a02` MINIGL_MODULE_RELEASE ([MiniGL module](../../docs/minigl-module.md)) |
 | Video | `0x0b00`–`0x0b03` reserved (retired video-session ops, answered `ZZ9K_STATUS_UNSUPPORTED`); `0x0b04`–`0x0b10` media-session begin/write/decode/audio-read/present/discard/status/audio-bind/audio-unbind/close/output-config/subpicture/refresh |
-| App | `0x0c00` QUERY, `0x0c01` CLAIM, `0x0c02` LOAD_BEGIN, `0x0c03` LOAD_CHUNK, `0x0c04` LOAD_END, `0x0c05` START, `0x0c06` STOP, `0x0c09` LIST, `0x0c0a` RELEASE, `0x0c0b` KICK |
+| App | `0x0c00` QUERY, `0x0c01` CLAIM, `0x0c02` LOAD_BEGIN, `0x0c03` LOAD_CHUNK, `0x0c04` LOAD_END, `0x0c05` START, `0x0c06` STOP, `0x0c09` LIST, `0x0c0a` RELEASE, `0x0c0b` KICK; block-store administration for `zz9k-blockstore` ([zz9k-blockstore.md](zz9k-blockstore.md)): `0x0c0c` BLOCK_LIST, `0x0c0d` BLOCK_CREATE, `0x0c0e` BLOCK_CREATE_STATUS, `0x0c0f` BLOCK_DELETE, `0x0c10` BLOCK_PROTECT |
 | Console | `0x8200` CONSOLE_ENCODE |
 
 Firmware answers an opcode it does not implement with
@@ -1005,6 +1026,11 @@ container before any output.
   bytes are consumed, drain with empty EOF feeds, copy each `TILE_READY`
   result before the next feed, and continue until `COMPLETE`. Drains consume
   no input bytes.
+- For surface, framebuffer and tiled output, the first `COMPLETE` reply
+  reports the decoded canvas size in `tile_width` and `tile_height`.
+  `bytes_written` counts all pixel bytes in that canvas, excluding row
+  padding. For tiled output this is a total, not another tile to copy.
+  Further empty EOF feeds return `COMPLETE` with `bytes_written` set to zero.
 - The firmware limits are 8 MiB of compressed input, 8192 pixels per
   dimension and 6 MiPixels per canvas. One WebP session reserves the shared
   72 MiB decode-state budget, and the input, canvases, allocation headers and
@@ -1267,13 +1293,21 @@ The input is 188-byte packets, or 192-byte M2TS packets (a 4-byte timestamp
 before each 188-byte packet). The firmware finds the packet size from the sync
 bytes and finds them again after damaged bytes. It follows the first program
 of the PAT, and in its PMT the first video stream of stream type 0x01 or 0x02
-and the first audio stream of type 0x03 or 0x04. Audio is
-`ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
+and the first audio stream of type 0x03 or 0x04.
+
+FFmpeg can mark MPEG tracks as private data (0x06) in M2TS. For a program
+registered as HDMV, ZZPlay and `MPEG2.ZZM` can fill a missing track from
+a private entry, including one with a language tag. A matching PES start
+must carry the appropriate stream ID and an MPEG video sequence header or
+MPEG audio frame header in the same packet. Explicit MPEG types take
+priority. Ordinary 188-byte TS packets still require explicit types.
+
+Audio is `ZZ9K_MEDIA_AUDIO_NONE` or `ZZ9K_MEDIA_AUDIO_MP2` for both codecs; Begin
 refuses AC-3 and LPCM with `ZZ9K_STATUS_UNSUPPORTED`. Other streams, packets
 with the transport error flag and packets without payload are skipped. A gap
 in the continuity counter of a followed stream drops the picture or audio
-packet being assembled. A stream with no PMT, or a PMT that names no MPEG
-video or audio stream, produces no pictures. No service flag names Transport
+packet being assembled. A stream with no PMT or no recognized MPEG video
+track produces no pictures. No service flag names Transport
 Stream support: firmware without it refuses container 3 at Begin with
 `ZZ9K_STATUS_UNSUPPORTED`. The flags that apply are those of a Program Stream
 (`ZZ9K_SERVICE_FLAG_VIDEO_MPEG_PS`, with `ZZ9K_SERVICE_FLAG_VIDEO_MPEG2` for
@@ -1393,7 +1427,7 @@ MP3-only Begin.
 | End and drain | `ZZ9K_AUDIO_STREAM_FEED_EOF` finishes the stream and returns `ZZ9K_AUDIO_STREAM_RESULT_DONE` after the PCM is consumed. `ZZ9K_AUDIO_STREAM_FEED_DRAIN` requires `ZZ9K_CAP_AUDIO_STREAM_DRAIN` (and library revision 27, `ZZ9K_LIBRARY_MIN_REVISION_AUDIO_STREAM_DRAIN`). It decodes complete frames, plays out queued PCM until `ZZ9K_AUDIO_STREAM_RESULT_DRAINED`, and keeps incomplete compressed input for a later feed. |
 | Cleanup | Close frees the decoder allocations and invalidates the session handle. A mailbox reset or firmware restart invalidates every active session. |
 
-#### Rate and channel reduction
+### Rate and channel reduction
 
 Firmware that reports `ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE` (bit 27 of the
 audio service flags, printed as `stream-reduce` by `zz9k-services`) honours
@@ -1441,7 +1475,7 @@ reads. Each stage delays the PCM by 29 samples of its input rate (about 0.6
 ms at 48 kHz); the last few samples of a stream stay in the filter when the
 stream ends.
 
-#### FLAC sessions
+### FLAC sessions
 
 `ZZ9K_AUDIO_CODEC_FLAC` needs `ZZ9K_SERVICE_FLAG_AUDIO_FLAC_STREAM` and
 `ZZ9K_CAP_AUDIO_FLAC`; firmware that does not advertise them refuses FLAC.
@@ -1478,7 +1512,7 @@ stream ends.
 - Gain, Stop, Play again, Feed EOF and drain, and the result fields behave as
   for an MP3 session.
 
-#### Ogg Vorbis sessions
+### Ogg Vorbis sessions
 
 `ZZ9K_AUDIO_CODEC_VORBIS` needs `ZZ9K_SERVICE_FLAG_AUDIO_VORBIS_STREAM` and
 `ZZ9K_CAP_AUDIO_VORBIS`; firmware that does not advertise them refuses
@@ -1527,7 +1561,7 @@ When the decoder heap belongs to the second core, the firmware releases it
 there in the background and keeps the session slot reserved until that is
 done.
 
-#### Water marks and diagnostics
+### Water marks and diagnostics
 
 `ZZ9KAudioStreamBeginDesc.low_water_bytes` is the PCM-ring refill threshold:
 while a session is bound to the AX output, the firmware tops the decoded PCM
@@ -2385,6 +2419,17 @@ if (status == ZZ9K_STATUS_OK) {
 }
 zz9k_event_timer_close(&timer);
 ```
+
+Open the timer in the task that waits on it. Reuse it for successive waits,
+one at a time. Each wait that arms the timer clears its private signal first,
+so an earlier abort cannot shorten the new timeout. Rebuild clients that
+use `zz9k/event_wait.h` to pick up this change. Replacing `zz9k.library`
+alone does not update the inline helpers.
+
+A timeout or a break signal ends the wait, not the queued requests. Before
+deleting the reply port or reusing the request storage, cancel any outstanding
+requests with `ZZ9KCancelAsync()` and drain the port. A request that finished
+before cancellation may already have its normal reply on the port.
 
 `ZZ9KCallAsyncBatchMsg()` queues several requests to the same port. Use it
 for datatypes, archive workers, crypto batches, and scaler or decode pipelines

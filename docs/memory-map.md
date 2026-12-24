@@ -25,7 +25,7 @@ hands out comes from the host-visible heap above it.
 | `0x08200000`–`0x08600000` | 4 MiB | Firmware image and static data. App translation tables and process records live in the record arena in the card pool (see below). |
 | `0x08600000`–`0x08700000` | 1 MiB | Coherent dual-core task queue and shared session tables. |
 | `0x08700000`–`0x08800000` | 1 MiB | Full-descending core-1 stack. |
-| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap, 128 KiB core-0 system stack, and 6 KiB of ARM exception stacks. |
+| `0x08800000`–`0x09000000` | 8 MiB region | Newlib heap, 128 KiB core-0 system stack, and 13 KiB of ARM exception stacks (8 KiB of them IRQ). |
 | `0x09000000`–`0x0B000000` | 32 MiB | Fixed-slot firmware-module arena (`FIRMWARE_MODULE_ARENA_*` in `memorymap.h`). |
 | `0x0B000000`–`0x2FE00000` | 590 MiB | Permanent prefix of the card pool. The record arena is taken from it at boot, before any app extent. |
 | `0x2FE00000`–`0x3FE00000` | 256 MiB | Fast-RAM landing window when advertised; otherwise contiguous revocable card-pool tail. |
@@ -44,11 +44,22 @@ card-pool block of class `CARD_POOL_CLASS_APP_ARENA`. Its sizing, board record
 capacity, L2 reserve, cache attributes and recovery limits are described in
 [app-runtime.md](app-runtime.md#record-arena).
 
-Each app maps its private image, heap, and stack at
-`0xC0000000`–`0xDFFFFFFF`. This 512 MiB virtual range is non-global and
-private to the record's ASID; it is not an identity mapping. The low identity
+Each app maps its private image, heap, stack and code regions at
+`0xC0000000`–`0xDFFFFFFF`; the code regions use `0xD4000000`–`0xDBFFFFFF`,
+below the alias range (see [app-runtime.md](app-runtime.md#code-regions)).
+This 512 MiB virtual range is non-global and private to the record's ASID; it
+is not an identity mapping. The low identity
 map is privileged-only except for user grants to that app's host-visible
 blocks and display surfaces.
+
+P96 VRAM is also mapped at `0x60000000` (`P96_VRAM_NC_ALIAS_ADDRESS`), in
+whole 1 MiB sections from `0x00200000` up to the section that holds
+`0x033F0000`, as Normal non-cacheable (privileged-only in the apps' tables,
+like every global section). The virtual range
+is part of the PL GP0 window, where no PL slave answers (the design's slaves
+are at `0x43C00000`). Core 0 maps it at boot, before core 1 starts. Only the
+card-drawn scaled present writes through it
+([app-runtime.md](app-runtime.md#card-drawn-scaled-displays)).
 
 App transport memory is not a fixed range. Each claim takes one 16 KiB, 8 KiB
 aligned pair block (control block, submission and completion queues) from the
@@ -146,6 +157,11 @@ a time for a large range the calling core has written, while vblank's way
 flush takes priority after the current chunk or way. Modules request cache
 work through the cache service rather than calling the BSP.
 
+At the start of `main()` the firmware turns on PL310 double linefill with a
+prefetch offset of 7 lines, which shortens large copies in the framebuffer.
+The prefetch control register is only written while L2 is off, so do not
+change it once core 1, interrupts or DMA are running.
+
 ### MiniGL command-ring window
 
 RasterIX firmware reserves a 2 MiB command window at the top of the
@@ -184,6 +200,8 @@ The card pool has 17 classes including `NONE`. Capped classes are `FIRMWARE`
 `MINIGL_APP_CONTEXT`, and `MINIGL_RIX` 384 MiB each, and `APP_DISPLAY`
 32 MiB. `APP_FRAMES` and `APP_ARENA` have no class cap: for `APP_FRAMES`,
 commit admission, the system reserve, and the private-window bound limit it;
-`APP_ARENA` is one boot-time block sized by memory. Class `APP` holds only the
-16 MiB staging block of an app between `LOAD_BEGIN` and `LOAD_END`.
+`APP_ARENA` is one boot-time block sized by memory. Class `APP` holds no
+block: the app loader streams an image into the app's frames
+(`APP_FRAMES`) and keeps only a 64 KiB head buffer and a side buffer of at
+most 16 KiB on the firmware heap while it loads.
 

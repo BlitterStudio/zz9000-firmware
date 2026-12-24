@@ -29,6 +29,10 @@ extern "C" {
 #define MW_CAP_DRAW_RESIDENT_INDEXED (1U << 24)
 #define MW_CAP_DRAW_RESIDENT_BOTH    (1U << 25)
 #define MW_CAP_DRAW_RESIDENT_NORMALS (1U << 26)
+/* The guest sets bit 31 of active_slot only after negotiating this bit
+ * in the MiniGL status block. Unmarked publications use legacy op_handle. */
+#define MW_CAP_SLOT_HANDLES          (1U << 27)
+#define MW_ACTIVE_SLOT_MAPPED        (1U << 31)
 
 #define MW_DEFAULT_SLOT_CAPACITY_Z3 (256U * 1024U)
 #define MW_DEFAULT_SLOT_COUNT_Z3    2U
@@ -107,7 +111,9 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
     uint32_t op_reply_bytes;     /* bytes written to reply */
     uint32_t op_done_seq;        /* echoed op_seq on completion */
     uint32_t op_reply_handle;    /* context handle returned on create */
-    uint8_t  firmware_reserved[20];
+    uint32_t work_progress;      /* counts up while packets and CPU draws run */
+    uint32_t slot_status[2];     /* logical ring results before consumer_seq */
+    uint8_t  firmware_reserved[8];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     const uint32_t producer_seq;
@@ -119,7 +125,11 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
     const uint32_t op_arg2;      /* create: height; latest readback: row count; req/blit: desc[0] */
     const uint32_t op_arg3;      /* req/blit: desc[1] (reply cap / span bytes) */
     const uint32_t op_seq;       /* incremented by 68k for each synchronous op */
-    const uint8_t  host_reserved[28];
+    /* Indexed by producer_seq % slot_count BEFORE incrementing producer_seq.
+     * A physical slot can stay reserved for an unpublished direct packet. */
+    const uint32_t slot_handle[2];
+    const uint32_t slot_index[2];
+    const uint8_t  host_reserved[12];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlockV9;
 
 /* Status Block: Exactly 128 bytes, 64-byte ownership partition. All

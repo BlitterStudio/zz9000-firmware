@@ -40,11 +40,14 @@ typedef struct mw_texture {
     uint8_t  target;
     uint8_t  face;
     uint16_t wrap_r;
+    uint8_t  border_nonzero;
     uint32_t base_level;
     uint32_t max_level_param; /* GL_TEXTURE_MAX_LEVEL */
     float    min_lod;
     float    max_lod;
     float    max_anisotropy;
+    uint32_t border_color;
+    uint16_t framebuffer_levels; /* Levels with framebuffer colour data. */
     uint8_t  klass[MW_MAX_MIP_LEVELS]; /* ZZ9K_MGL_TEXCLASS_* of the internal format */
 
     uint32_t widths[MW_MAX_MIP_LEVELS];
@@ -123,7 +126,44 @@ void mw_texmgr_discard_indices(mw_texture_manager *tm, mw_texture *t);
 /* Internal format properties: GL_RGB-like formats have no alpha channel. */
 uint8_t mw_texmgr_internal_rgb(uint32_t internal_format);
 uint8_t mw_texmgr_internal_class(uint32_t internal_format);
-uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass);
+
+/* Expand a border or stored texel to the class's RGBA layout. ALPHA keeps
+ * white RGB here for the classic texture environments; GL_COMBINE reads
+ * that class with black RGB. */
+static inline uint32_t mw_texmgr_apply_class(uint32_t texel, uint8_t klass)
+{
+    uint32_t luminance = texel >> 24;
+
+    switch (klass) {
+    case ZZ9K_MGL_TEXCLASS_RGB:
+        return texel | 0xffU;
+    case ZZ9K_MGL_TEXCLASS_LUMINANCE:
+        return luminance * 0x01010100U | 0xffU;
+    case ZZ9K_MGL_TEXCLASS_LUM_ALPHA:
+        return luminance * 0x01010100U | (texel & 0xffU);
+    case ZZ9K_MGL_TEXCLASS_INTENSITY:
+        return luminance * 0x01010101U;
+    case ZZ9K_MGL_TEXCLASS_ALPHA:
+        return 0xffffff00U | (texel & 0xffU);
+    default:
+        return texel;
+    }
+}
+
+static inline uint32_t mw_color_quantize(uint32_t channel, uint32_t max)
+{
+    return (channel * max + 127U) / 255U;
+}
+
+static inline uint32_t mw_color_expand(uint32_t channel, uint32_t max)
+{
+    return (channel * 255U + max / 2U) / max;
+}
+
+/* A render format key of zero stores RGBA8 unchanged. */
+uint32_t mw_texmgr_render_format(const mw_texture *t, uint32_t level);
+uint32_t mw_texmgr_render_texel(uint32_t format, uint32_t texel);
+uint32_t mw_texmgr_render_mask(uint32_t format, uint32_t mask);
 
 
 int mw_texmgr_allocate_level(mw_texture_manager *tm, mw_texture *t,
@@ -157,6 +197,7 @@ int mw_texmgr_sub_3d_raw(mw_texture_manager *tm, const uint8_t *payload, size_t 
                          const uint8_t palette[256][4], uint32_t palette_width);
 int mw_texmgr_param(mw_texture_manager *tm, uint32_t id, uint32_t pname, uint32_t value, float fvalue);
 int mw_texmgr_generate_mips(mw_texture_manager *tm, mw_texture *t);
+int mw_texmgr_generate_mips_from_zero(mw_texture_manager *tm, mw_texture *t);
 /* The level GL_GENERATE_MIPMAP builds from (GL_TEXTURE_BASE_LEVEL clamped to
  * the levels held) and whether an image written to `level` regenerates the
  * chain. */

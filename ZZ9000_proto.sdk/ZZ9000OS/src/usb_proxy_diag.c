@@ -14,6 +14,19 @@ struct zzusb_diag_state {
 
 static struct zzusb_diag_state diag;
 
+/*
+ * What the page held after the last publication. Publishing writes only the
+ * cache lines that differ from it: flushing the whole page through L1 and
+ * L2 took about 150 us, which every USB request paid two or three times.
+ * The copy is trusted only while nothing else has written the page.
+ */
+static struct {
+    volatile void *page;
+    int valid;
+    uint8_t image[ZZUSB_DIAG_PAGE_SIZE];
+    uint8_t next[ZZUSB_DIAG_PAGE_SIZE];
+} published;
+
 _Static_assert(sizeof(struct zzusb_diag_event) == ZZUSB_DIAG_EVENT_SIZE,
                "diagnostic event wire size changed");
 _Static_assert(ZZUSB_DIAG_OFF_EVENTS +
@@ -24,6 +37,12 @@ _Static_assert(ZZUSB_DIAG_OFF_EVENTS +
 void zzusb_diag_reset(void)
 {
     memset(&diag, 0, sizeof(diag));
+    published.valid = 0;
+}
+
+void zzusb_diag_page_clobbered(void)
+{
+    published.valid = 0;
 }
 
 void zzusb_diag_count(enum zzusb_diag_counter counter)
@@ -98,14 +117,17 @@ void zzusb_diag_publish(volatile void *page, size_t page_size,
                         uint32_t schedule_bits, zzusb_diag_flush_fn flush)
 {
     volatile uint8_t *wire = (volatile uint8_t *)page;
+    uint8_t *image = published.next;
     uint32_t next_sequence;
     uint32_t next_index;
     uint32_t count;
     uint32_t first;
     uint32_t generation;
+    int full;
 
     if (!page || page_size < ZZUSB_DIAG_PAGE_SIZE)
         return;
+    full = !published.valid || published.page != page;
 
     generation = (diag.generation + 2U) & ~1U;
     if (generation == 0U)
@@ -124,27 +146,26 @@ void zzusb_diag_publish(volatile void *page, size_t page_size,
     first = count ? next_sequence - count + 1U : 0U;
     next_index = next_sequence % ZZUSB_DIAG_EVENT_COUNT;
 
-    put_be32(wire + ZZUSB_DIAG_OFF_MAGIC, ZZUSB_DIAG_MAGIC);
-    put_be16(wire + ZZUSB_DIAG_OFF_VERSION, ZZUSB_DIAG_VERSION);
-    put_be16(wire + ZZUSB_DIAG_OFF_HEADER_SIZE, ZZUSB_DIAG_OFF_EVENTS);
-    put_be32(wire + ZZUSB_DIAG_OFF_TOTAL_SIZE, ZZUSB_DIAG_PAGE_SIZE);
-    put_be32(wire + ZZUSB_DIAG_OFF_CAPABILITIES, capabilities);
-    put_be32(wire + ZZUSB_DIAG_OFF_EPOCH, epoch);
-    put_be32(wire + ZZUSB_DIAG_OFF_LAST_ID, last_request_id);
-    put_be32(wire + ZZUSB_DIAG_OFF_EVENT_NEXT, next_index);
-    put_be32(wire + ZZUSB_DIAG_OFF_LOST_EVENTS,
+    memset(image, 0, ZZUSB_DIAG_PAGE_SIZE);
+    put_be32(image + ZZUSB_DIAG_OFF_MAGIC, ZZUSB_DIAG_MAGIC);
+    put_be32(image + ZZUSB_DIAG_OFF_GENERATION, generation);
+    put_be16(image + ZZUSB_DIAG_OFF_VERSION, ZZUSB_DIAG_VERSION);
+    put_be16(image + ZZUSB_DIAG_OFF_HEADER_SIZE, ZZUSB_DIAG_OFF_EVENTS);
+    put_be32(image + ZZUSB_DIAG_OFF_TOTAL_SIZE, ZZUSB_DIAG_PAGE_SIZE);
+    put_be32(image + ZZUSB_DIAG_OFF_CAPABILITIES, capabilities);
+    put_be32(image + ZZUSB_DIAG_OFF_EPOCH, epoch);
+    put_be32(image + ZZUSB_DIAG_OFF_LAST_ID, last_request_id);
+    put_be32(image + ZZUSB_DIAG_OFF_EVENT_NEXT, next_index);
+    put_be32(image + ZZUSB_DIAG_OFF_LOST_EVENTS,
              __atomic_load_n(&diag.lost_events, __ATOMIC_RELAXED));
-    put_be32(wire + ZZUSB_DIAG_OFF_QUEUE_STATE, queue_state);
-    put_be32(wire + ZZUSB_DIAG_OFF_SCHEDULE_BITS, schedule_bits);
+    put_be32(image + ZZUSB_DIAG_OFF_QUEUE_STATE, queue_state);
+    put_be32(image + ZZUSB_DIAG_OFF_SCHEDULE_BITS, schedule_bits);
 
     for (uint32_t i = 0; i < ZZUSB_DIAG_COUNTER_COUNT; i++) {
-        put_be32(wire + ZZUSB_DIAG_OFF_COUNTERS + i * 4U,
+        put_be32(image + ZZUSB_DIAG_OFF_COUNTERS + i * 4U,
                  __atomic_load_n(&diag.counters[i], __ATOMIC_RELAXED));
     }
 
-    for (uint32_t i = 0; i < ZZUSB_DIAG_EVENT_COUNT; i++)
-        put_be32(wire + ZZUSB_DIAG_OFF_EVENTS +
-                 i * ZZUSB_DIAG_EVENT_SIZE, 0U);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t sequence = first + i;
         uint32_t physical = (sequence - 1U) % ZZUSB_DIAG_EVENT_COUNT;
@@ -154,14 +175,38 @@ void zzusb_diag_publish(volatile void *page, size_t page_size,
 
         if (committed != sequence)
             continue;
-        encode_event(wire + ZZUSB_DIAG_OFF_EVENTS +
+        encode_event(image + ZZUSB_DIAG_OFF_EVENTS +
                      physical * ZZUSB_DIAG_EVENT_SIZE, event, sequence);
     }
-    put_be32(wire + ZZUSB_DIAG_OFF_EVENT_COUNT, count);
+    put_be32(image + ZZUSB_DIAG_OFF_EVENT_COUNT, count);
 
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    if (flush)
-        flush(wire, ZZUSB_DIAG_PAGE_SIZE);
+    /* The generation word goes last; its line is compared without it. */
+    put_be32(published.image + ZZUSB_DIAG_OFF_GENERATION, generation);
+    for (uint32_t line = 0; line < ZZUSB_DIAG_PAGE_SIZE;) {
+        uint32_t end = line;
+
+        while (end < ZZUSB_DIAG_PAGE_SIZE &&
+               (full || memcmp(image + end, published.image + end,
+                               ZZUSB_DIAG_LINE_SIZE) != 0))
+            end += ZZUSB_DIAG_LINE_SIZE;
+        if (end == line) {
+            line += ZZUSB_DIAG_LINE_SIZE;
+            continue;
+        }
+        for (uint32_t i = line; i < end; i++) {
+            if (i < ZZUSB_DIAG_OFF_GENERATION ||
+                i >= ZZUSB_DIAG_OFF_GENERATION + 4U)
+                wire[i] = image[i];
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (flush)
+            flush(wire + line, end - line);
+        line = end;
+    }
+    memcpy(published.image, image, ZZUSB_DIAG_PAGE_SIZE);
+    published.page = page;
+    published.valid = 1;
+
     put_be32(wire + ZZUSB_DIAG_OFF_GENERATION, generation);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     if (flush)

@@ -88,6 +88,14 @@ typedef void (*MiniGLRixFencePublishFn)(void *context, uintptr_t address,
 typedef uint32_t (*MiniGLRixOwnerForAddressFn)(void *context, uintptr_t address);
 typedef void (*MiniGLRixQuarantineOwnerFn)(void *context, uint32_t owner);
 
+/* The image of one level of a 2D texture as the CPU renderer keeps it: RGBA8
+ * texels (0xRRGGBBAA), rows of `width`.  0 when that level is not defined.
+ * The backend builds the tiles of a texture larger than 256 texels from it
+ * (see MINIGL_RIX_TEXTURE_TILE). */
+typedef int (*MiniGLRixLevelSourceFn)(void *context, uint32_t id, uint8_t level,
+                                      const uint32_t **rgba, uint16_t *width,
+                                      uint16_t *height);
+
 typedef int (*MiniGLRixTexturePoolGrowFn)(void *context, size_t minimum_bytes,
                                           uint8_t **memory,
                                           uintptr_t *address, size_t *bytes);
@@ -128,6 +136,7 @@ typedef struct MiniGLRixPlatform {
     uintptr_t texture_address;
     size_t texture_bytes;
     MiniGLRixTexturePoolGrowFn grow_texture_pool;
+    MiniGLRixLevelSourceFn level_source;
 } MiniGLRixPlatform;
 typedef struct MiniGLRixVertex {
     float x, y, z, reciprocal_w;
@@ -138,11 +147,20 @@ typedef struct MiniGLRixVertex {
      * ZZ9K_MGL_GL13_SECONDARY; its second pass draws it as the vertex
      * colour.  Read only for such a draw. */
     uint32_t spec;
+    /* The fog coordinate the CPU interpolates for this vertex; it fogs by the
+     * magnitude.  Read only for a fogged draw under an orthographic
+     * projection. */
+    float fog;
 } MiniGLRixVertex;
 
 /* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
  * level 8. */
 #define MINIGL_RIX_MAX_LEVELS 9U
+/* Levels of the largest texture the CPU renderer takes (4096 a side). */
+#define MINIGL_RIX_TILED_LEVELS 13U
+/* MiniGLRixTexture.valid of a tile: a window of a texture whose side is above
+ * 256 texels, stored and sampled as a 2D texture of its own. */
+#define MINIGL_RIX_TEXTURE_TILE 8U
 
 /* The LOD controls of a texture as the CPU renderer reads them, copied by the
  * rasterizer whenever its texture state changes (minigl_rix_backend_tex_lod).
@@ -153,6 +171,9 @@ typedef struct MiniGLRixVertex {
 typedef struct MiniGLRixTextureLod {
     float min_lod, max_lod;
     uint8_t base_level, last_level, complete, controlled;
+    /* Every level from 0 to 1x1 is there in level 0's storage format: the
+     * classic CPU sampler takes the footprint only then (Texture.complete). */
+    uint8_t chain;
 } MiniGLRixTextureLod;
 
 typedef struct MiniGLRixTexture {
@@ -174,9 +195,21 @@ typedef struct MiniGLRixTexture {
     uint8_t height_log2;
     uint8_t format;
     /* 0 free; 1 a 2D texture; 2 + face (0..5: +X -X +Y -Y +Z -Z) a cube face,
-     * which is its own 2D residency entry.  A 2D lookup matches 1 only, so it
-     * never returns a face and costs no test beyond the one it always had. */
+     * which is its own 2D residency entry; MINIGL_RIX_TEXTURE_TILE a tile.  A
+     * 2D lookup matches 1 only, so it never returns a face or a tile and costs
+     * no test beyond the one it always had. */
     uint8_t valid;
+    /* A 2D texture whose level 0 is a power of two on both axes with a side
+     * above 256: width, height and their log2 are the application's, levels
+     * and required_levels count the application's levels, and the entry
+     * holds no image (one page).  Draws sample its tiles. */
+    uint8_t tiled;
+    /* A tile: its first level is application level tile_level, and on an
+     * axis of more than 256 texels at that level it holds the 256 texels
+     * from tile_x * 128 (tile_y * 128), wrapping at the end of the axis. */
+    uint8_t tile_level;
+    uint16_t tile_x;
+    uint16_t tile_y;
     uint8_t deleted;
     uint8_t pin_count;
     /* Sampler state RasterIX cannot express exactly (anisotropy, a cube map, a
@@ -193,7 +226,8 @@ typedef struct MiniGLRixTexture {
      * the stored format lost (RIX_COMBINE_*; the alpha bit also marks an
      * RGB565 level that dropped alpha). */
     uint16_t levels_resampled;
-    uint8_t level_input_loss[MINIGL_RIX_MAX_LEVELS];
+    uint16_t framebuffer_levels;
+    uint8_t level_input_loss[MINIGL_RIX_TILED_LEVELS];
 } MiniGLRixTexture;
 
 typedef enum MiniGLRixRecordedOpType {
@@ -228,19 +262,68 @@ typedef struct MiniGLRixRecordedOp {
     float depth_base;
     /* The fog the draw was recorded with (see minigl_rix_backend_set_projection):
      * the near distance its LUT is built from, and the factor applied to every
-     * vertex's reciprocal w.  0 and 1 when fog is off. */
+     * vertex's reciprocal w.  0 and 1 when fog is off.  Under an orthographic
+     * projection fog_near is 0 and every triangle of the op has the fog
+     * coordinate fog_distance (NaN until its first triangle). */
     float fog_near;
     float fog_w_scale;
+    float fog_distance;
     float depth_scale;
     uint8_t two_pass;
     uint8_t type;
     uint8_t inherits_state;   /* same state as the previous op: emit none */
     uint8_t batched;          /* two-pass: every pass-0 triangle, then every pass 1 */
-    uint8_t secondary;        /* two-pass: pass 1 adds the secondary colour, no texture */
+    uint8_t secondary;        /* two-pass: pass 1 is the secondary colour, no texture */
+    uint8_t secondary_first;  /* secondary: pass 1 runs first, pass 0 adds (backend_emit_state) */
     uint8_t scissor_empty;
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
+    uint8_t tiled;            /* unit 0 samples the tiles of a texture above 256 */
+    /* 0, or 1 + the side of MiniGLRixFilterSplit the op samples. */
+    uint8_t filter_split;
 } MiniGLRixRecordedOp;
+
+/* A draw whose unit 0 texture magnifies with another filter than the one it
+ * minifies with (backend_filter_split_plan).  RasterIX applies one filter to
+ * every sample, so the draw is cut into rectangles where the CPU renderer
+ * magnifies throughout (side 0) or minifies throughout (side 1), and each
+ * side samples the texture with its own filters, LOD register and levels. */
+typedef struct MiniGLRixFilterSplit {
+    uint16_t min_filter[2], mag_filter[2];
+    uint16_t levels_needed[2];
+    RixTextureLodState lod[2];
+    /* Level 0's size, and the largest squared texel step (rho^2) the CPU
+     * renderer magnifies at: the classic sampler with its analytic gradient
+     * (legacy, used when `legacy` is set) and the extended one with its
+     * differences to the next pixel (ext). */
+    float width, height, legacy_limit, ext_limit;
+    uint8_t legacy;
+} MiniGLRixFilterSplit;
+
+/* A rectangle of a split-filter triangle, x1 and y1 exclusive, and the whole
+ * repeats its coordinates are centred by. */
+typedef struct MiniGLRixFilterRect {
+    uint16_t x0, y0, x1, y1;
+    float shift_s, shift_t;
+} MiniGLRixFilterRect;
+
+#define MINIGL_RIX_FILTER_DEFERRED 128U
+
+/* What a draw of a tiled texture samples, taken from the texture when the
+ * draw begins (backend_record_draw).  Levels are the application's. */
+typedef struct MiniGLRixTileDraw {
+    uint32_t id;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint8_t width_log2, height_log2;
+    uint8_t format, gl13_class;
+    /* Levels the CPU renderer can sample: low..high, as the LOD register
+     * would hold them (low == high without mipmapping). */
+    uint8_t low, high;
+    uint8_t mip, trilinear;
+    /* The unit's LOD bias (0 without mipmapping) and its register fields. */
+    float bias;
+    RixTextureLodState lod;
+} MiniGLRixTileDraw;
 
 
 typedef enum MiniGLRixRingState {
@@ -262,6 +345,9 @@ typedef struct MiniGLRixBackend {
     uint32_t stencil_address, stencil_target_address;
     uint32_t mailbox_color_address;
     uint16_t width, height;
+    /* Rows per band (minigl_target_band_rows); below height, flush sends
+     * the recorded ops once per band. */
+    uint16_t band_rows;
     uint8_t current_buffer;
     uint8_t next_buffer;
     uint8_t available;
@@ -269,14 +355,20 @@ typedef struct MiniGLRixBackend {
     uint8_t collecting;
     /* A continuing flush has submitted part of the draw being recorded. */
     uint8_t draw_submitted;
-    /* The triangles being added draw a point's square: polygon offset,
-     * which GL applies to polygons only, leaves them alone. */
-    uint8_t point_triangles;
+    /* The triangles being added draw a point's square or a line: polygon
+     * offset, which GL applies to polygons only, leaves them alone. */
+    uint8_t primitive_triangles;
+    /* Tie rules for the edges of the triangle being added, set by
+     * minigl_rix_backend_add_line (BACKEND_EDGES in the .c); 0 keeps
+     * RasterIX's own rule. */
+    uint8_t edge_rules;
     /* What the current projection allows for fog, set by
      * minigl_rix_backend_set_projection: the near and far eye distances (far 0
      * is unbounded) and the factor from the reciprocal clip w to the fog
-     * plane.  fog_near 0 means the projection cannot carry fog. */
+     * plane.  fog_near 0 means the projection cannot carry fog, unless
+     * fog_ortho says it is orthographic. */
     float fog_near, fog_far, fog_w_scale;
+    uint8_t fog_ortho;
     uint8_t frame_active;
     uint8_t needs_color_read;
     uint8_t needs_depth_read;
@@ -310,8 +402,12 @@ typedef struct MiniGLRixBackend {
     struct rix_drv_feed feed;
     MiniGLRixTexture textures[MINIGL_RIX_MAX_TEXTURES];
     uint16_t texture_hint[MINIGL_RIX_TEXTURE_HINTS];
+    /* The textures TMU0 and the lightmap pass sample.  While unit1_alone is
+     * set (unit 1 textured with unit 0 off, minigl_rix_backend_set_state),
+     * bound_texture holds unit 1's binding and bound_texture1 unit 0's. */
     uint32_t bound_texture;
     uint32_t bound_texture1;
+    uint8_t unit1_alone;
     uint32_t lru_clock;
     uint32_t texture_incarnation_clock;
     size_t triangle_count;
@@ -330,6 +426,14 @@ typedef struct MiniGLRixBackend {
     uint8_t wait_active;
     uint8_t wait_watchdog_reason;
     uint16_t draw_first_op;      /* first op of the draw being collected */
+    MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
+    MiniGLRixFilterSplit filter_split; /* the split filters of the draw being collected */
+    /* Rectangles of the side a split-filter triangle draws second. */
+    MiniGLRixFilterRect filter_deferred[MINIGL_RIX_FILTER_DEFERRED];
+    uint16_t filter_deferred_count;
+    /* Rectangles the tiled draw being collected has recorded; only bounded
+     * while nothing of it has reached the hardware. */
+    uint32_t tile_regions;
     uint64_t wait_started_us;
     uint64_t wait_last_dump_us;
 } MiniGLRixBackend;
@@ -384,7 +488,8 @@ void minigl_rix_backend_bind_texture(MiniGLRixBackend *backend, uint16_t unit, u
  * frame is band-replayed and submitted at drain or the next required hand-off. */
 /* RasterIX addresses a 256 KiB virtual texture: level 0 begins at zero and
  * later mip levels occupy the sparse page layout used by TextureSampler. */
-/* The format word may also carry a ZZ9K_MGL_TEXCLASS_* in bits 12..14. */
+/* Additional format bits: framebuffer colour data and its texture class. */
+#define MINIGL_RIX_TEXTURE_FRAMEBUFFER (1U << 11U)
 #define MINIGL_RIX_TEXTURE_CLASS_SHIFT 12U
 
 int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
@@ -461,6 +566,16 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
 int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
                                         int y_first, int x_last, int y_last,
                                         const MiniGLRixVertex *vertex);
+/* Queues a width-1 line from `a` to `b` (screen pixels, rows top-down, the
+ * endpoints not equal) as two triangles that cover the pixels the CPU's
+ * line_screen covers: along the major axis every pixel whose centre lies
+ * between the endpoints, ends included, and in each such column (row) the
+ * one pixel whose centre lies in [c - 1/2, c + 1/2) of the line's crossing
+ * c.  RasterIX rounds the endpoints to 1/32 pixel first, as it does a
+ * triangle's vertices.  Attributes vary along the line as the CPU
+ * interpolates them.  Same return convention as add_triangle. */
+int minigl_rix_backend_add_line(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
+                                const MiniGLRixVertex *b);
 int minigl_rix_backend_end_draw(MiniGLRixBackend *backend, uint32_t color_address,
                                 uint32_t depth_address);
 void minigl_rix_backend_abort_draw(MiniGLRixBackend *backend);
@@ -523,7 +638,9 @@ size_t minigl_rix_backend_test_command_words(const MiniGLRixBackend *backend);
 #define MINIGL_RIX_REJECT_BUDGET       11U
 #define MINIGL_RIX_REJECT_END_TARGET   12U
 #define MINIGL_RIX_REJECT_PREPARE_TARGET 13U
-#define MINIGL_RIX_REJECT_STAGES       14U
+/* An orthographic fog triangle whose vertices lie at different distances. */
+#define MINIGL_RIX_REJECT_FOG          14U
+#define MINIGL_RIX_REJECT_STAGES       15U
 /* One line per stage per context: the stage and the draw state. */
 void minigl_rix_backend_log_reject(const MiniGLRixBackend *backend, uint16_t mode);
 

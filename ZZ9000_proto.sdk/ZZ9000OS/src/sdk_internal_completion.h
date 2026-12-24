@@ -80,6 +80,8 @@ static inline void sdk_internal_completion_dispatch(
 			hooks->fw_update_retire_failed();
 	} else if (opcode == (uint16_t)TASKQ_OP_ZZM_LOAD) {
 		hooks->zzm_load_finished(status == SDK_STATUS_OK);
+	} else if (opcode == (uint16_t)TASKQ_OP_BSTORE) {
+		/* Retired by its slot (block_store_job_done), before this. */
 	} else if (opcode == (uint16_t)SDK_OP_AUDIO_STREAM_CLOSE) {
 		/* Background close: the audio-stream reap clears the slot. */
 	} else if (opcode == (uint16_t)SDK_OP_IMAGE_SESSION_CLOSE) {

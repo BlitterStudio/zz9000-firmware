@@ -1,8 +1,5 @@
 /*
- * The 30.6 wire features: the MW_LIMITS request, validation of the new state
- * keys and opcodes, and CPU renderer pixels for user clip planes, stencil,
- * logic op, polygon stipple, the accumulation buffer, 3D textures, raster
- * images and per-texture palettes.
+ * Feature negotiation, wire validation and CPU renderer pixel tests.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -12,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "minigl_raster.h"
 #include "mw_parse.h"
 #include "mw_ctx.h"
 #include "mw_host.h"
@@ -667,6 +665,48 @@ static void test_polygon_stipple(void)
     printf("PASS: test_polygon_stipple\n");
 }
 
+/* Large enough for depth-free spans and a wrap in each stipple axis. */
+static void test_solid_spans(void)
+{
+    enum { side = 64 };
+    mw_ctx *c = mw_host_create(side, side);
+    uint8_t out[side * side * 4];
+    uint32_t stipple[33] = { 1 };
+    pk p;
+
+    /* Only the marked pixels may receive the subsequent masked XOR. */
+    for (int i = 0; i < 32; ++i)
+        stipple[i + 1] = (i == 3) ? 0x80000001U : 0U;
+    pk_init(&p);
+    pk_clear(&p, 1 | 2 | 4, 0.0f, 1.0f, 0.0f);
+    pk_state1(&p, MW_SCISSOR, 1);
+    pk_box(&p, MW_SCISSOR_BOX, 1, 0, side - 2, side);
+    pk_state(&p, MW_POLYGON_STIPPLE, 33, stipple);
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x207, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_INCR);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){0, 0, 0, 0});
+    pk_full(&p, 0.0f, WHITE);
+    pk_state1(&p, MW_SCISSOR, 0);
+    stipple[0] = 0;
+    pk_state(&p, MW_POLYGON_STIPPLE, 33, stipple);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x202, 1, 0xff);
+    pk_state3(&p, MW_STENCIL_OP, MW_GL_KEEP, MW_GL_KEEP, MW_GL_KEEP);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 1, 0, 0});
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1506});
+    pk_full(&p, 0.0f, WHITE);
+    pk_begin(&p, MW_PRESENT, 0);
+    submit(c, &p);
+    assert(mw_host_readback_rgba8(c, out, sizeof(out)) == MW_STATUS_OK);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x) {
+            const uint8_t *px = out + ((side - 1 - y) * side + x) * 4;
+            int marked = (x == 31 || x == 32) && (y == 3 || y == 35);
+            assert(px[0] == (marked ? 255 : 0) && px[1] == (marked ? 0 : 255) && px[2] == 0);
+        }
+    mw_host_destroy(c);
+}
+
 static void test_accumulation(void)
 {
     const uint32_t accum_clear[4] = { F(0.25f), F(0.5f), F(0.75f), F(1.0f) };
@@ -1086,6 +1126,612 @@ static void test_paletted_textures(void)
     printf("PASS: test_paletted_textures\n");
 }
 
+static void pk_words(pk *p, uint32_t op, const uint32_t *words, uint32_t count)
+{
+    uint8_t *q = pk_begin(p, op, 4U * count);
+    for (uint32_t i = 0; i < count; ++i)
+        mw_put_be32(q + 4U * i, words[i]);
+}
+
+static void test_validate_v31(void)
+{
+    uint8_t b[12 + 4 * (MW_OBJECT_WORDS + MW_OBJECT_VERTEX_UNITS_WORDS + MW_VERTEX_UNITS + 1) + 4] = {0};
+    uint32_t matrix[17] = {0};
+
+    assert(state_ok(MW_VERTEX_BLEND, 2, (uint32_t[]){4, 1}));
+    assert(!state_ok(MW_VERTEX_BLEND, 2, (uint32_t[]){0, 0}));
+    assert(!state_ok(MW_VERTEX_BLEND, 2, (uint32_t[]){1, 2}));
+    assert(!state_ok(MW_BLEND_MODELVIEW, 17, matrix));
+    matrix[0] = 3;
+    assert(state_ok(MW_BLEND_MODELVIEW, 17, matrix));
+    matrix[0] = MW_PALETTE_MATRICES - 1;
+    assert(state_ok(MW_PALETTE_MATRIX, 17, matrix));
+    matrix[0]++;
+    assert(!state_ok(MW_PALETTE_MATRIX, 17, matrix));
+    matrix[0] = 1;
+    matrix[16] = F(INFINITY);
+    assert(!state_ok(MW_BLEND_MODELVIEW, 17, matrix));
+
+    assert(command_ok(MW_TEXTURE_BORDER_COLOR, b, 20));
+    mw_put_bef(b + 16, -0.25f);
+    assert(!command_ok(MW_TEXTURE_BORDER_COLOR, b, 20));
+    memset(b, 0, sizeof(b));
+    assert(command_ok(MW_FRAMEBUFFER, b, 28));
+    mw_put_be32(b + 16, 1);
+    assert(!command_ok(MW_FRAMEBUFFER, b, 28)); /* window with a depth attachment */
+    memset(b, 0, sizeof(b));
+    mw_put_be32(b, 1);
+    assert(command_ok(MW_RENDERBUFFER, b, 16)); /* delete */
+    mw_put_be32(b + 4, 0x81a5);
+    mw_put_be32(b + 8, 2);
+    assert(!command_ok(MW_RENDERBUFFER, b, 16)); /* zero height */
+    mw_put_be32(b + 12, 4);
+    assert(command_ok(MW_RENDERBUFFER, b, 16));
+    memset(b, 0, sizeof(b));
+    mw_put_be32(b, 1);
+    mw_put_be32(b + 4, 9);
+    mw_put_be32(b + 20, 2);
+    mw_put_be32(b + 24, 4);
+    assert(command_ok(MW_FRAMEBUFFER, b, 28));
+    mw_put_be32(b + 8, 1);
+    assert(!command_ok(MW_FRAMEBUFFER, b, 28)); /* nonzero level */
+    mw_put_be32(b + 8, 0);
+    mw_put_be32(b + 12, 1);
+    assert(!command_ok(MW_FRAMEBUFFER, b, 28)); /* cube face */
+    mw_put_be32(b + 4, MW_GL_TEXTURE_CUBE_MAP);
+    assert(command_ok(MW_GENERATE_MIPMAP, b, 8));
+    mw_put_be32(b + 4, MW_GL_TEXTURE_3D);
+    assert(!command_ok(MW_GENERATE_MIPMAP, b, 8));
+
+    memset(b, 0, sizeof(b));
+    mw_put_be32(b + 4, 1);
+    mw_put_be32(b + 8, MW_LOWERED_UNITS | MW_LOWERED_EDGE_MASK);
+    assert(command_ok(MW_DRAW_BLENDED, b, sizeof(b)));
+    assert(!command_ok(MW_DRAW_BLENDED, b, sizeof(b) - 4U));
+    b[sizeof(b) - 8U] = MW_PALETTE_MATRICES;
+    assert(!command_ok(MW_DRAW_BLENDED, b, sizeof(b)));
+    b[sizeof(b) - 8U] = 0;
+    mw_put_bef(b + sizeof(b) - 12U, NAN);
+    assert(!command_ok(MW_DRAW_BLENDED, b, sizeof(b)));
+    printf("PASS: test_validate_v31\n");
+}
+
+static void pk_tex2d(pk *p, uint32_t name, uint32_t internal, uint32_t w, uint32_t h,
+                     uint32_t color)
+{
+    uint8_t *q = pk_begin(p, MW_TEXTURE_IMAGE_RAW, 56 + w * h * 4U);
+
+    mw_put_be32(q, name);
+    mw_put_be32(q + 8, internal);
+    mw_put_be32(q + 12, w);
+    mw_put_be32(q + 16, h);
+    mw_put_be32(q + 20, 0x1908);
+    mw_put_be32(q + 24, 0x1401);
+    mw_put_be32(q + 28, 4);
+    mw_put_be32(q + 52, w * h * 4U);
+    for (uint32_t i = 0; i < w * h; ++i)
+        mw_put_be32(q + 56 + i * 4U, color);
+}
+
+static uint32_t read_pixel(mw_ctx *c, uint32_t format, uint32_t x, uint32_t y)
+{
+    uint8_t q[24], reply[4];
+    uint32_t words[] = { MW_READ_PIXELS, format, x, y, 1, 1 }, bytes = 0;
+
+    for (unsigned i = 0; i < 6; ++i)
+        mw_put_be32(q + 4U * i, words[i]);
+    assert(mw_host_request(c, q, sizeof(q), reply, sizeof(reply), &bytes) == MW_STATUS_OK);
+    assert(bytes == sizeof(reply));
+    return mw_be32(reply);
+}
+
+static void test_border_color(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+    float tc[4][4];
+
+    assert(c);
+    pk_init(&p);
+    pk_tex2d(&p, 1, 0x8058, 1, 1, 0xff0000ff);
+    pk_filter(&p, 1, 0x2601, 0x2601);
+    pk_param(&p, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP_TO_BORDER);
+    pk_words(&p, MW_TEXTURE_BORDER_COLOR, (uint32_t[]){1, 0, 0, F(1), F(0.5f)}, 5);
+    pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+    tc_const(tc, -1.0f, 0.5f, 0, 1);
+    pk_quad(&p, -1, -1, 0, 1, 0, WHITE, tc);
+    tc_const(tc, 0.0f, 0.5f, 0, 1);
+    pk_quad(&p, 0, -1, 1, 1, 0, WHITE, tc);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0x0000ff80);
+    assert(read_pixel(c, 0x1908, 6, 1) == 0x800080c0);
+
+    pk_init(&p);
+    pk_param(&p, 1, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP);
+    tc_const(tc, -1.0f, 0.5f, 0, 1);
+    pk_quad(&p, -1, -1, 1, 1, 0, WHITE, tc);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0xff0000ff);
+
+    /* A red border supplies luminance, not chroma. Test both a full border
+     * fetch and a half border, half black texel at the linear filter edge. */
+    pk_init(&p);
+    pk_tex2d(&p, 2, 0x1909, 1, 1, 0x000000ff); /* GL_LUMINANCE */
+    pk_filter(&p, 2, 0x2600, 0x2600);
+    pk_param(&p, 2, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP_TO_BORDER);
+    pk_words(&p, MW_TEXTURE_BORDER_COLOR, (uint32_t[]){2, F(1), 0, 0, F(0.25f)}, 5);
+    pk_stage(&p, 0, 2, 1, MW_GL_REPLACE);
+    tc_const(tc, -1, 0.5f, 0, 1);
+    pk_quad(&p, -1, -1, 0, 1, 0, WHITE, tc);
+    pk_filter(&p, 2, 0x2601, 0x2601);
+    tc_const(tc, 0, 0.5f, 0, 1);
+    pk_quad(&p, 0, -1, 1, 1, 0, WHITE, tc);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0xffffffffU);
+    assert(read_pixel(c, 0x1908, 6, 1) == 0x808080ffU);
+
+    /* The 3D linear filter mixes across R. An intensity border supplies
+     * both luminance and alpha from red before mixing with its black slice. */
+    pk_init(&p);
+    pk_words(&p, MW_TEXTURE_3D_IMAGE_RAW,
+             (uint32_t[]){3, 0, 0x8049, 1, 1, 1, 0x1908, 0x1401, 4, 0x000000ff}, 10);
+    pk_filter(&p, 3, 0x2601, 0x2601);
+    pk_param(&p, 3, MW_GL_TEXTURE_WRAP_R, MW_GL_CLAMP_TO_BORDER);
+    pk_words(&p, MW_TEXTURE_BORDER_COLOR, (uint32_t[]){3, F(1), 0, 0, F(0.25f)}, 5);
+    pk_stage(&p, 0, 3, 3, MW_GL_REPLACE);
+    tc_const(tc, 0.5f, 0.5f, 0, 1);
+    pk_quad(&p, -1, -1, 1, 1, 0, WHITE, tc);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0x80808080U);
+    mw_host_destroy(c);
+    printf("PASS: test_border_color\n");
+}
+
+static void test_framebuffers(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+    float tc[4][4];
+    uint8_t out[SIZE * SIZE * 4];
+    static const uint32_t window[7] = {0};
+
+    assert(c);
+    pk_init(&p);
+    pk_clear(&p, 1, 1, 1, 0);
+    pk_tex2d(&p, 7, 0x8058, 2, 2, 0);
+    pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, 7, 0, 0, 0, 2, 2}, 7);
+    pk_box(&p, MW_VIEWPORT, 0, 0, 2, 2);
+    pk_state1(&p, MW_DEPTH_TEST, 1);
+    pk_state1(&p, MW_DEPTH_FUNC, 0x0200); /* GL_NEVER: no depth attachment */
+    pk_state1(&p, MW_STENCIL_TEST, 1);
+    pk_state3(&p, MW_STENCIL_FUNC, 0x0200, 0, 0xff);
+    pk_clear(&p, 1, 0, 0, 1);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_RGBA8, 0, 0, 0.5f, 1, 1, 1, 1, WHITE, 4),
+                0xff0000ff);
+    pk_words(&p, MW_TEXTURE_COPY, (uint32_t[]){8, 0, 0x8058, 0, 0, 0, 0, 2, 2, 1}, 10);
+    run(c, &p, out);
+    expect_px(out, 1, 1, 255, 255, 0, 0, "present uses the window while FBO is bound");
+    assert(read_pixel(c, 0x1908, 0, 0) == 0xff0000ff);
+    assert(read_pixel(c, 0x1908, 0, 1) == 0x0000ffff);
+    assert(read_pixel(c, 0x1908, 2, 0) == 0);
+    {
+        uint8_t q[40], span[4];
+        uint32_t words[] = { MW_BLIT, 8, 4, 0, 0, 1, 0, 0, 1, 1 }, bytes;
+
+        for (unsigned i = 0; i < 10; ++i)
+            mw_put_be32(q + 4U * i, words[i]);
+        assert(mw_host_request(c, q, sizeof(q), span, sizeof(span), &bytes) == MW_STATUS_OK);
+        assert(mw_be32(span) == 0xffff00ff);
+        mw_put_be32(q, MW_CAPTURE);
+        mw_put_be32(span, 0x00ff00ff);
+        assert(mw_host_request(c, q, sizeof(q), span, sizeof(span), &bytes) == MW_STATUS_OK);
+        assert(read_pixel(c, 0x1908, 0, 0) == 0xff0000ff);
+        mw_put_be32(q, MW_BLIT);
+        memset(span, 0, sizeof(span));
+        assert(mw_host_request(c, q, sizeof(q), span, sizeof(span), &bytes) == MW_STATUS_OK);
+        assert(mw_be32(span) == 0x00ff00ff);
+    }
+
+    pk_init(&p);
+    pk_words(&p, MW_GENERATE_MIPMAP, (uint32_t[]){7, MW_GL_TEXTURE_2D}, 2);
+    pk_words(&p, MW_FRAMEBUFFER, window, 7);
+    pk_box(&p, MW_VIEWPORT, 0, 0, SIZE, SIZE);
+    pk_state1(&p, MW_DEPTH_TEST, 0);
+    pk_state1(&p, MW_STENCIL_TEST, 0);
+    pk_filter(&p, 7, 0x2600, 0x2600);
+    pk_filter(&p, 8, 0x2600, 0x2600);
+    pk_stage(&p, 0, 7, 1, MW_GL_REPLACE);
+    tc_const(tc, 0.25f, 0.25f, 0, 1);
+    pk_quad(&p, -1, -1, 0, 0, 0, WHITE, tc);
+    tc_const(tc, 0.25f, 0.75f, 0, 1);
+    pk_quad(&p, -1, 0, 0, 1, 0, WHITE, tc);
+    pk_param(&p, 7, MW_GL_TEXTURE_BASE_LEVEL, 1);
+    pk_quad(&p, 0, -1, 1, 0, 0, WHITE, tc);
+    pk_stage(&p, 0, 8, 1, MW_GL_REPLACE);
+    tc_const(tc, 0.25f, 0.25f, 0, 1);
+    pk_quad(&p, 0, 0, 1, 1, 0, WHITE, tc);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0xff0000ff);
+    assert(read_pixel(c, 0x1908, 1, 6) == 0x0000ffff);
+    assert(read_pixel(c, 0x1908, 6, 1) == 0x4000bfff);
+    assert(read_pixel(c, 0x1908, 6, 6) == 0xff0000ff);
+
+    for (unsigned bits = 16; bits <= 24; bits += 8) {
+        pk_init(&p);
+        pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){7, 0x8058, 2, 2}, 4);
+        pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){9, bits == 16 ? 0x81a5U : 0x81a6U, 2, 2}, 4);
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){2, 7, 0, 0, 9, 2, 2}, 7);
+        pk_box(&p, MW_VIEWPORT, 0, 0, 2, 2);
+        pk_stage(&p, 0, 0, 0, MW_GL_REPLACE);
+        pk_state1(&p, MW_DEPTH_TEST, 1);
+        pk_state1(&p, MW_DEPTH_FUNC, 0x0201);
+        pk_clear(&p, 3, 0, 0, 1);
+        pk_full(&p, -0.5f, GREEN);
+        pk_full(&p, 0.5f, RED);
+        pk_words(&p, MW_FRAMEBUFFER, window, 7);
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){2, 7, 0, 0, 9, 2, 2}, 7);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 0, 0) == 0x00ff00ff);
+        assert(read_pixel(c, 0x1902, 0, 0) == F(bits == 16 ? 16384.0f / 65535.0f :
+                                                             4194304.0f / 16777215.0f));
+
+        pk_init(&p);
+        pk_words(&p, MW_FRAMEBUFFER, window, 7);
+        pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){9, 0, 0, 0}, 4);
+        submit(c, &p);
+    }
+    /* The window's GL_NONE and larger viewport do not replace FBO state.
+     * A subimage edit while the attachment stays bound preserves the
+     * rasterized neighbours and updates only its rectangle. */
+    pk_init(&p);
+    pk_state1(&p, MW_DRAW_BUFFER, 0);
+    pk_state1(&p, MW_DEPTH_TEST, 0);
+    pk_box(&p, MW_VIEWPORT, 0, 0, SIZE, SIZE);
+    pk_tex2d(&p, 17, 0x8050, 2, 2, 0);
+    pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, 17, 0, 0, 0, 2, 2}, 7);
+    pk_clear(&p, 1, 0.5f, 0, 0);
+    pk_quad(&p, -1, -1, -0.75f, -0.75f, 0, BLUE, NULL);
+    pk_words(&p, MW_TEXTURE_SUB_RAW,
+             (uint32_t[]){17, 0, 1, 1, 1, 1, 0x1908, 0x1401, 4, 0, 0, 0, 0, 0, 4, 0x00ff00ff},
+             16);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0x0000ffff);
+    assert(read_pixel(c, 0x1908, 1, 0) == 0x7b0000ff);
+    assert(read_pixel(c, 0x1908, 1, 1) == 0x00ff00ff);
+    mw_host_destroy(c);
+    printf("PASS: test_framebuffers\n");
+}
+
+static void test_rgb8_renderbuffer(void)
+{
+    static const uint32_t target[7] = {2, 1, 0, 0, 0, 2, 2};
+    static const uint32_t window[7] = {0};
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+
+    assert(c);
+    pk_init(&p);
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, 0, 0, F(1), 0, F(1)}, 6);
+    pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){1, 0x8051, 2, 2}, 4);
+    pk_words(&p, MW_FRAMEBUFFER, target, 7);
+    pk_box(&p, MW_VIEWPORT, 0, 0, 2, 2);
+    submit(c, &p);
+    /* Unwritten RGB is undefined; the missing alpha channel is still one. */
+    assert((read_pixel(c, 0x1908, 0, 0) & 0xffU) == 0xffU);
+
+    pk_init(&p);
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, F(1), 0, 0, 0, F(1)}, 6);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0xff0000ffU);
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 1);
+    /* GL_DST_ALPHA, GL_ZERO for RGB; zero the alpha result. */
+    pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){0x0304, 0, 0, 0});
+    pk_full(&p, 0, GREEN);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0x00ff00ffU);
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1503}); /* GL_COPY */
+    pk_full(&p, 0, (float[]){0, 0, 1, 0});
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 0, 0, 0});
+    pk_words(&p, MW_CLEAR, (uint32_t[]){1, F(1), 0, 0, 0, F(1)}, 6);
+    pk_words(&p, MW_FRAMEBUFFER, window, 7);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0x0000ff00U);
+
+    pk_init(&p);
+    pk_words(&p, MW_FRAMEBUFFER, target, 7);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 0, 0) == 0xff00ffffU);
+    mw_host_destroy(c);
+    printf("PASS: test_rgb8_renderbuffer\n");
+}
+
+static void test_framebuffer_textured_alpha(void)
+{
+    const uint32_t alpha_func[] = { 0x0204, F(0.5f) }; /* GL_GREATER */
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+    float tc[4][4];
+
+    assert(c);
+    pk_init(&p);
+    pk_tex2d(&p, 1, 0x8058, SIZE, SIZE, 0);
+    pk_tex2d(&p, 2, 0x8058, 1, 1, 0xff0000ff);
+    pk_tex2d(&p, 3, 0x8058, 1, 1, 0x00ff0000);
+    pk_words(&p, MW_RENDERBUFFER, (uint32_t[]){1, 0x8058, SIZE, SIZE}, 4);
+    for (uint32_t tex = 2; tex <= 3; ++tex) {
+        pk_filter(&p, tex, 0x2600, 0x2600);
+        pk_param(&p, tex, MW_GL_TEXTURE_WRAP_S, MW_GL_CLAMP);
+        pk_param(&p, tex, MW_GL_TEXTURE_WRAP_T, MW_GL_CLAMP);
+    }
+    pk_state1(&p, MW_ALPHA_TEST, 1);
+    pk_state(&p, MW_ALPHA_FUNC, 2, alpha_func);
+    tc_const(tc, -0.5f, 1.5f, 0, 1);
+    submit(c, &p);
+
+    /* Neither the RGBA8 texture nor the RGBA8 renderbuffer has depth. */
+    for (uint32_t kind = 1; kind <= 2; ++kind) {
+        pk_init(&p);
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){kind, 1, 0, 0, 0, SIZE, SIZE}, 7);
+        pk_clear(&p, 1, 0, 0, 1);
+        pk_stage(&p, 0, 2, 1, MW_GL_REPLACE);
+        pk_quad(&p, -1, -1, 0, 1, 0, WHITE, tc);
+        pk_stage(&p, 0, 3, 1, MW_GL_REPLACE);
+        pk_quad(&p, 0, -1, 1, 1, 0, WHITE, tc);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 1, 1) == 0xff0000ffU);
+        assert(read_pixel(c, 0x1908, 6, 1) == 0x0000ffffU);
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_framebuffer_textured_alpha\n");
+}
+
+static void test_framebuffer_store_formats(void)
+{
+    static const float transparent_red[4] = { 1, 0, 0, 0 };
+    static const float small_red[4] = { 0.012f, 0, 0, 0 }; /* 3/255 */
+    static const uint8_t pixel[4] = { 3, 0, 0, 0 };
+    static const uint8_t bitmap[1] = { 0x80 };
+    MiniGLRasterPixels native = {
+        .source = pixel, .x = 4, .y = 0, .z = 0.5,
+        .width = 1, .height = 1, .stride = 4, .kind = MINIGL_PIXELS_RGBA8
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+    uint8_t *vertices;
+
+    assert(c);
+    for (unsigned rgb5 = 0; rgb5 <= 1; ++rgb5) {
+        uint32_t name = 7 + rgb5;
+
+        pk_init(&p);
+        pk_tex2d(&p, name, rgb5 ? 0x8050 : 0x8058, SIZE, SIZE, 0); /* RGB5 / RGBA8 */
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, name, 0, 0, 0, SIZE, SIZE}, 7);
+        pk_box(&p, MW_VIEWPORT, 0, 0, SIZE, SIZE);
+        pk_state1(&p, MW_BLEND, 0);
+        pk_full(&p, 0, transparent_red);
+        pk_state1(&p, MW_BLEND, 1);
+        /* GL_DST_ALPHA, GL_ZERO for RGB; GL_ONE, GL_ZERO for alpha. */
+        pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){0x0304, 0, 1, 0});
+        pk_full(&p, 0, GREEN);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 3, 2) == (rgb5 ? 0x00ff00ffU : 0x000000ffU));
+    }
+
+    /* Write red byte 3 via clear, wire images, and native images. Green
+     * stays masked off. Each RGB5 store must round red back to zero. */
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 0, 1, 0});
+    pk_clear(&p, 1, small_red[0], 0, 0);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2, 0, 0.5f, 1, 1, 1, 1, WHITE, 4),
+                0x03000000);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_BITMAP, 3, 0, 0.5f, 1, 1, 1, 1, small_red, 4),
+                0x80000000);
+    submit(c, &p);
+    assert(mw_ctx_draw_pixels_native(c, &native));
+    native.source = bitmap;
+    native.x = 5;
+    native.stride = 1;
+    native.color = 0x03000000;
+    native.kind = MINIGL_PIXELS_BITMAP;
+    assert(mw_ctx_draw_pixels_native(c, &native));
+
+    pk_init(&p);
+    pk_state1(&p, MW_BLEND, 1);
+    pk_state(&p, MW_BLEND_FACTORS, 4, (uint32_t[]){1, 1, 1, 0}); /* RGB: add */
+    vertices = p.b + p.len + 16; /* opcode header, primitive and count */
+    pk_full(&p, 0, (float[]){small_red[0], 0, 0.032f, 0}); /* blue byte 8 */
+    /* Two overlapping triangles in one draw. If conversion waits until
+     * the end of the draw, the two red increments add up to a nonzero
+     * RGB5 value. Blue advances one RGB5 step per fragment. */
+    memcpy(vertices + 3 * MW_OBJECT_BYTES, vertices, 3 * MW_OBJECT_BYTES);
+    submit(c, &p);
+    for (unsigned x = 1; x <= 5; ++x)
+        assert(read_pixel(c, 0x1908, x, 0) == 0x00ff10ff);
+
+    pk_init(&p);
+    pk_words(&p, MW_FRAMEBUFFER, (uint32_t[7]){0}, 7);
+    pk_state1(&p, MW_BLEND, 0);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 1, 1, 1});
+    pk_full(&p, 0, small_red);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 3, 2) == 0x03000000);
+
+    mw_host_destroy(c);
+    printf("PASS: test_framebuffer_store_formats\n");
+}
+
+static void test_framebuffer_logic_precision(void)
+{
+    static const float source_color[4] = { 5.25f / 255.0f, 128.25f / 255.0f, 0, 0 };
+    static const uint8_t pixel[] = { 5, 128, 0, 0 };
+    static const uint8_t bitmap[] = { 0x80 };
+    MiniGLRasterPixels native = {
+        .source = pixel, .x = 4, .y = 0, .z = 0.5,
+        .width = 1, .height = 1, .stride = 4, .kind = MINIGL_PIXELS_RGBA8
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    pk p;
+
+    assert(c);
+    pk_init(&p);
+    pk_tex2d(&p, 1, 0x8050, SIZE, SIZE, 0); /* GL_RGB5 */
+    pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, 1, 0, 0, 0, SIZE, SIZE}, 7);
+    pk_clear(&p, 1, 0, 1, 0);
+    pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 0, 1, 1});
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, MW_GL_LOGIC_COPY});
+    pk_full(&p, 0, source_color);
+    submit(c, &p);
+    assert(read_pixel(c, 0x1908, 1, 0) == 0x08ff00ffU);
+
+    /* At each written pixel, XOR the same source red. Green is masked
+     * and stays set; the untouched pixels still have the copied red. */
+    pk_init(&p);
+    pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1506}); /* GL_XOR */
+    pk_quad(&p, -1, -1, -0.5f, 1, 0, source_color, NULL);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_RGBA8, 2, 0, 0.5f, 1, 1, 1, 1, WHITE, 4),
+                0x05800000);
+    mw_put_be32(pk_image(&p, MW_DRAW_IMAGE_BITMAP, 3, 0, 0.5f, 1, 1, 1, 1, source_color, 4),
+                0x80000000);
+    submit(c, &p);
+    assert(mw_ctx_draw_pixels_native(c, &native));
+    native.source = bitmap;
+    native.x = 5;
+    native.stride = 1;
+    native.color = 0x05800000;
+    native.kind = MINIGL_PIXELS_BITMAP;
+    assert(mw_ctx_draw_pixels_native(c, &native));
+    for (unsigned x = 0; x <= 5; ++x)
+        assert(read_pixel(c, 0x1908, x, 0) == 0x00ff00ffU);
+    assert(read_pixel(c, 0x1908, 6, 0) == 0x08ff00ffU);
+
+    /* Mixed-width luminance and alpha use independent integers. ALPHA4
+     * also keeps its implicit white RGB through the logic operation. */
+    for (unsigned alpha_only = 0; alpha_only <= 1; ++alpha_only) {
+        const float color[] = { 3.25f / 255.0f, 1, 0, (alpha_only ? 9.25f : 50.25f) / 255.0f };
+        uint32_t name = 2 + alpha_only;
+
+        pk_init(&p);
+        pk_tex2d(&p, name, alpha_only ? 0x803b : 0x8044, SIZE, SIZE, 0);
+        pk_words(&p, MW_FRAMEBUFFER, (uint32_t[]){1, name, 0, 0, 0, SIZE, SIZE}, 7);
+        pk_state(&p, MW_COLOR_MASK, 4, (uint32_t[]){1, 1, 1, 1});
+        pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, MW_GL_LOGIC_COPY});
+        pk_full(&p, 0, color);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 1, 1) == (alpha_only ? 0xffffff11U : 0x04040455U));
+
+        pk_init(&p);
+        pk_state(&p, MW_LOGIC_OP, 2, (uint32_t[]){1, 0x1506});
+        pk_full(&p, 0, color);
+        submit(c, &p);
+        assert(read_pixel(c, 0x1908, 1, 1) == (alpha_only ? 0xffffff00U : 0x00000000U));
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_framebuffer_logic_precision\n");
+}
+
+static void pk_blended_point(pk *p, int palette, float w0, float w1)
+{
+    uint8_t *v = pk_begin(p, MW_DRAW_BLENDED, 12U + 4U * (MW_OBJECT_WORDS + 5U));
+    mw_put_be32(v + 4, 1);
+    v += 12;
+    mw_put_bef(v + 0, -0.5f);
+    mw_put_bef(v + 4, -0.25f);
+    mw_put_bef(v + 12, 1.0f);
+    for (unsigned i = 4U; i < 8U; ++i)
+        mw_put_bef(v + 4U * i, 1.0f);
+    mw_put_bef(v + 44, 1.0f);
+    mw_put_bef(v + 60, 1.0f);
+    mw_put_bef(v + 72, 1.0f);
+    mw_put_bef(v + 76, w0);
+    mw_put_bef(v + 80, w1);
+    if (palette)
+        mw_put_be32(v + 92, 0x1f030000);
+}
+
+static void test_blended_draw(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    uint8_t out[SIZE * SIZE * 4];
+    pk p;
+    uint32_t first[17] = {0}, second[17] = {0}, light[26] = {0};
+    float expected = 0.25f * 0.5f + 0.75f * 0.25f;
+
+    assert(c);
+    /* Unit 0 translates X by 0.5 and scales Z by 2; unit 1 translates
+     * X by 1.25, Y by 0.5 and scales Z by 4. The blended (X,Y) is (0.5625,
+     * 0.125), so the point lands at (6,4). Diffuse lighting sees a normal
+     * with Z = .25/2 + .75/4, not the position's weighted Z scale. */
+    first[1] = first[6] = first[16] = F(1);
+    first[11] = F(2);
+    first[13] = F(0.5f);
+    second[1] = second[6] = second[16] = F(1);
+    second[11] = F(4);
+    second[13] = F(1.25f);
+    second[14] = F(0.5f);
+    light[1] = 1;
+    light[6] = light[7] = light[8] = light[9] = F(1);
+    light[16] = F(1);
+    light[22] = F(180);
+    light[23] = F(1);
+    pk_init(&p);
+    pk_state(&p, MW_LIGHT, 26, light);
+    pk_state(&p, MW_LIGHT_MODEL, 6, (uint32_t[]){0, 0, 0, 0, 0, 0});
+    pk_state(&p, MW_MATERIAL, 18, (uint32_t[]){0, 0, 0, 0, 0, F(0.8f), F(0.8f), F(0.8f), F(1),
+                                              0, 0, 0, 0, 0, 0, 0, 0, 0});
+    pk_state1(&p, MW_LIGHTING, 1);
+    pk_state(&p, MW_MODELVIEW, 16, first + 1);
+    second[0] = 1;
+    pk_state(&p, MW_BLEND_MODELVIEW, 17, second);
+    pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 0});
+    pk_clear(&p, 1, 0, 0, 0);
+    pk_blended_point(&p, 0, 0.25f, 0.75f);
+    run(c, &p, out);
+    int gray = (int)(0.8f * expected * 255.0f + 0.5f);
+    expect_px(out, 6, 4, gray, gray, gray, 1, "two modelview matrices");
+    expect_px(out, 4, 3, 0, 0, 0, 0, "unblended point location");
+
+    pk_init(&p);
+    first[0] = 31;
+    second[0] = 3;
+    pk_state(&p, MW_PALETTE_MATRIX, 17, first);
+    pk_state(&p, MW_PALETTE_MATRIX, 17, second);
+    pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 1});
+    pk_clear(&p, 1, 0, 0, 0);
+    pk_blended_point(&p, 1, 0.25f, 0.75f);
+    run(c, &p, out);
+    expect_px(out, 6, 4, gray, gray, gray, 1, "two palette indices in wire byte order");
+
+    /* Two identity modelviews and two unit weights give (-1, -.5, 0, 2).
+     * The same Cartesian point is at the centre of a 15-degree spot.
+     * Using the undivided eye coordinates puts it outside the cone. */
+    memset(first, 0, sizeof(first));
+    first[0] = 1;
+    first[1] = first[6] = first[11] = first[16] = F(1);
+    light[14] = F(-0.5f);
+    light[15] = F(-0.25f);
+    light[17] = F(1.0f);
+    light[20] = F(-1.0f);
+    light[22] = F(15.0f);
+    pk_init(&p);
+    pk_state(&p, MW_LIGHT, 26, light);
+    pk_state(&p, MW_MODELVIEW, 16, first + 1);
+    pk_state(&p, MW_BLEND_MODELVIEW, 17, first);
+    pk_state(&p, MW_VERTEX_BLEND, 2, (uint32_t[]){2, 0});
+    pk_state1(&p, MW_NORMALIZE, 1);
+    pk_clear(&p, 1, 0, 0, 0);
+    pk_blended_point(&p, 0, 1.0f, 1.0f);
+    run(c, &p, out);
+    expect_px(out, 1, 3, 204, 204, 204, 1, "spotlight uses Cartesian blended position");
+    mw_host_destroy(c);
+    printf("PASS: test_blended_draw\n");
+}
+
 int main(void)
 {
     test_limits_request();
@@ -1095,10 +1741,19 @@ int main(void)
     test_stencil();
     test_logic_op();
     test_polygon_stipple();
+    test_solid_spans();
     test_accumulation();
     test_texture_3d();
     test_draw_image();
     test_paletted_textures();
-    printf("All 30.6 feature tests PASSED!\n");
+    test_validate_v31();
+    test_border_color();
+    test_framebuffers();
+    test_rgb8_renderbuffer();
+    test_framebuffer_textured_alpha();
+    test_framebuffer_store_formats();
+    test_framebuffer_logic_precision();
+    test_blended_draw();
+    printf("All MiniGL feature tests PASSED!\n");
     return 0;
 }

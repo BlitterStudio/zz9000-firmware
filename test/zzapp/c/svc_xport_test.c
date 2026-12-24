@@ -259,6 +259,8 @@ static struct {
 	uint8_t msgs[16][AAR_MSG_BYTES];
 	unsigned msg_count;
 	uint32_t palette[256];
+	/* The client's palette when it handled the latest flip request. */
+	uint32_t palette_at_flip[256];
 	char names[4][24];
 	unsigned name_next;
 	unsigned wake_on_yield;
@@ -468,6 +470,7 @@ static void client_handle(client_t *c, const aar_request *r)
 		d.out[AAR_R_DISPLAY_OPEN_SPARE] = cl.open_spare;
 		break;
 	case AAR_OP_DISPLAY_FLIP:
+		memcpy(cl.palette_at_flip, cl.palette, sizeof(cl.palette));
 		d.flags = (uint16_t)cl.flip_flags;
 		d.out[AAR_R_DISPLAY_FLIP_FRONT] = cl.flip_front;
 		if ((cl.flip_flags & ZZAPP_FLIPF_SUBMITTED) != 0U && !cl.no_vblank)
@@ -945,13 +948,44 @@ static void test_claim_release(void)
 	CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, NULL, 0U, reply, &len, 1, 0U,
 				     0U) == SDK_STATUS_OK);
 	CHECK(len == ZZAPP_MAILBOX_PAYLOAD_BYTES);
-	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) == ZZAPP_ABI_MINOR);
+	/* A library of minor 7 names no minor and refuses one above its own. */
+	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) ==
+	      ZZAPP_ABI_MINOR_UNNAMED);
+	{
+		static const struct {
+			uint32_t client, reported;
+		} named[] = {
+			{ 6U, ZZAPP_ABI_MINOR_UNNAMED },
+			{ 7U, 7U },
+			{ 8U, 8U },
+			{ AAR_API_MINOR, AAR_API_MINOR },
+			{ AAR_API_MINOR + 1U, AAR_API_MINOR },
+		};
+		uint8_t req[ZZAPP_QUERY_REQ_BYTES];
+		uint16_t named_len;
+		unsigned k;
+
+		for (k = 0U; k < sizeof(named) / sizeof(named[0]); k++) {
+			zzapp_put_be32(req + ZZAPP_QUERY_REQ_MINOR,
+				       named[k].client);
+			CHECK(zzapp_mailbox_dispatch(ZZAPP_OP_QUERY, req,
+						     sizeof(req), reply,
+						     &named_len, 1, 0U, 0U) ==
+			      SDK_STATUS_OK);
+			CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_ABI_MINOR) ==
+			      named[k].reported);
+		}
+	}
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_QUEUE_DEPTH) == 64U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_HOSTHEAP_FREE) == 0x100000U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_HOSTHEAP_LARGEST) == 0x80000U);
 	CHECK(zzapp_get_be32(reply + ZZAPP_QUERY_RECORDS_FREE) == before.free);
 	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_Z3) != 0U);
 	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_NET) != 0U);
+	/* Code regions always; block stores only with the SD card's volume,
+	 * which this build has none of. */
+	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_CODEGEN) != 0U);
+	CHECK((zzapp_get_be32(reply + ZZAPP_QUERY_CAPS) & ZZAPP_CAP_BLOCK) == 0U);
 
 	rec = claim(&c, &handle);
 	CHECK(rec && zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_LIVE);
@@ -1227,19 +1261,24 @@ static void test_load_refused(void)
 	reset_all();
 	service_test_loader_begin_hook = begin_hook;
 	rec = claim(&c, &handle);
-	/* The load buffer cannot be had: LOAD_BEGIN is refused with the reason,
-	 * the claim ends, and the shell stays for the client to release. */
+	/* The load buffer cannot be had: LOAD_BEGIN is refused with the reason
+	 * and the claim stays CLAIMED, holding only its pair, for the client to
+	 * load again or release. */
 	heap.fail_after = 0;
 	CHECK(deferred(ZZAPP_OP_LOAD_BEGIN, handle, 0U, 0U, reply, &len) ==
 	      SDK_STATUS_NO_MEMORY);
 	CHECK(len == ZZAPP_REFUSAL_CODE_REPLY_BYTES);
 	CHECK(zzapp_get_be32(reply + ZZAPP_REFUSAL_REASON) == AAR_REASON_MEMORY);
 	CHECK(zzapp_get_be32(reply + ZZAPP_REFUSAL_CODE) == (uint32_t)-AAR_E_NOMEM);
-	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_RECLAIMED);
-	CHECK(word(&c, AAR_CB_STATE) == AAR_STATE_IDLE);
+	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_LIVE);
+	CHECK(word(&c, AAR_CB_STATE) == AAR_STATE_CLAIMED);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, NULL) == 0);
 	CHECK(heap.live == 1U);
 	heap.fail_after = -1;
+	/* A claim that never loaded releases at once (a reload on the same claim
+	 * is covered by admission_test). */
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_FREE);
 	CHECK(heap.live == 0U);
 }
 
@@ -1318,17 +1357,18 @@ static void test_files(void)
 	CHECK(zzapp_svc_file_read(fd, buf, 300U, &n) == AAR_OK && n == 50U);
 	CHECK(zzapp_svc_file_read(fd, buf, 300U, &n) == AAR_OK && n == 0U);
 
-	/* A big read goes in 256 KiB chunks through a grown data block. */
+	/* A big read starts with a 256 KiB chunk; the client answered it at
+	 * once, so the next chunk is twice as large and takes the rest. The
+	 * block grown past 256 KiB goes back when the call ends. */
 	before = cl.nreq[AAR_OP_FILE_READ];
 	cl.file_size = 600000U;
 	cl.file_pos = 0U;
 	big = malloc(600000U);
 	CHECK(zzapp_svc_file_read(fd, big, 600000U, &n) == AAR_OK && n == 600000U);
-	CHECK(cl.nreq[AAR_OP_FILE_READ] - before == 3U);
+	CHECK(cl.nreq[AAR_OP_FILE_READ] - before == 2U);
 	for (i = 0U; i < 600000U; i += 4099U)
 		CHECK(big[i] == (uint8_t)(i * 7U + 3U));
-	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &data) == 1);
-	CHECK(data.bytes == ZZAPP_XPORT_DATA_MAX);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &data) == 0);
 	free(big);
 
 	/* An id remembers how it was opened (spec 7.1): a write through an id
@@ -1876,6 +1916,64 @@ static void test_async_file_tickets(void)
 	CHECK(zzapp_svc_file_close(write_fd) == AAR_OK);
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
 	(void)rec;
+}
+
+/* A file call whose data block fell back to a smaller one under the shared
+ * limit keeps that block for all of its chunks: one allocation per call, for
+ * synchronous reads and writes and for an asynchronous read. */
+static void test_file_fallback_block_is_kept(void)
+{
+	const uint32_t chunks = 6U;
+	const uint32_t len = chunks * ZZAPP_XPORT_DATA_MAX;
+	client_t c;
+	zzapp_rec_t *rec;
+	aar_request req;
+	uint32_t handle, n, allocs, reads, ticket = 0U, i;
+	int32_t status = 0;
+	uint8_t *big = malloc(len);
+	int fd;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	CHECK(big != NULL);
+	if (!big)
+		return;
+	cl.file_size = len;
+	fd = zzapp_svc_file_open("Work:a", AAR_FILE_READ | AAR_FILE_WRITE);
+	CHECK(fd == ZZAPP_FD_BASE);
+	/* Room for one 256 KiB block and no larger one. */
+	zzapp_xport_set_shared_limit(rec, zzapp_xport_shared_used(rec) +
+				     ZZAPP_XPORT_DATA_MAX);
+
+	allocs = heap.allocs;
+	reads = cl.nreq[AAR_OP_FILE_READ];
+	CHECK(zzapp_svc_file_read(fd, big, len, &n) == AAR_OK && n == len);
+	CHECK(cl.nreq[AAR_OP_FILE_READ] - reads == chunks);
+	CHECK(heap.allocs - allocs == 1U);
+	for (i = 0U; i < len; i += 4099U)
+		CHECK(big[i] == (uint8_t)(i * 7U + 3U));
+
+	allocs = heap.allocs;
+	CHECK(zzapp_svc_file_write(fd, big, len, &n) == AAR_OK && n == len);
+	CHECK(heap.allocs - allocs == 1U);
+
+	cl.file_pos = 0U;
+	allocs = heap.allocs;
+	CHECK(zzapp_svc_file_read_async(fd, big, len, &ticket) == AAR_OK);
+	for (i = 0U; i < chunks; i++) {
+		CHECK(take_file_request(&c, &req) &&
+		      req.buf_len == ZZAPP_XPORT_DATA_MAX);
+		client_handle(&c, &req);
+		CHECK(zzapp_svc_file_collect(ticket, &status, &n) ==
+		      (i + 1U < chunks ? AAR_E_BUSY : AAR_OK));
+	}
+	CHECK(status == AAR_OK && n == len);
+	CHECK(heap.allocs - allocs == 1U);
+
+	zzapp_xport_set_shared_limit(rec, 0U);
+	free(big);
+	CHECK(zzapp_svc_file_close(fd) == AAR_OK);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
 }
 
 static void test_async_file_abandon(void)
@@ -2558,7 +2656,7 @@ static void test_display_pan(void)
 	st = runtime_of(rec);
 
 	CHECK(zzapp_svc_display_open(0U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_E_INVAL);
-	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x100U, &s) == AAR_E_INVAL);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x200U, &s) == AAR_E_INVAL);
 	CHECK(cl.nreq[AAR_OP_DISPLAY_OPEN] == 0U);
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
 	CHECK(cl.last[AAR_OP_DISPLAY_OPEN].arg[AAR_A_DISPLAY_OPEN_W] == 640U);
@@ -2838,6 +2936,179 @@ static void test_display_latest(void)
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_LATEST, &s) ==
 	      AAR_OK);
 	CHECK(!(s.caps & AAR_DISPCAP_LATEST));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* AAR_DISPCAP_PALETTE_SYNC: palette changes made before a flip reach the
+ * client ahead of that flip's request, although only one palette request is
+ * in flight at a time. Without the cap the flip may overtake them, as
+ * before. A LATEST display, whose frames the card shows without the client,
+ * is not granted the cap. */
+static void test_display_palette_sync(void)
+{
+	static const uint32_t pal_a[2] = { 0x00102030U, 0x00405060U };
+	static const uint32_t pal_b[2] = { 0x00708090U, 0x00a0b0c0U };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	int synced;
+
+	for (synced = 1; synced >= 0; synced--) {
+		reset_all();
+		rec = claim(&c, &handle);
+		give_space(rec);
+		rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+		cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+		cl.open_pitch = 320U;
+		cl.open_layout = AAR_LAYOUT_CLUT8;
+		cl.flip_flags = 0U;
+		CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+					     synced ? AAR_DISPLAY_PALETTE_SYNC : 0U,
+					     &s) == AAR_OK);
+		/* Granted only on request. */
+		CHECK(((s.caps & AAR_DISPCAP_PALETTE_SYNC) != 0U) == synced);
+		/* The first run goes out at once; the second waits for its
+		 * answer, which the client has not given yet. */
+		CHECK(zzapp_svc_display_set_palette(1U, 0U, 2U, pal_a) == AAR_OK);
+		CHECK(zzapp_svc_display_set_palette(1U, 10U, 2U, pal_b) == AAR_OK);
+		CHECK(cl.nreq[AAR_OP_DISPLAY_PALETTE] == 0U);
+		CHECK(zzapp_svc_display_flip(1U) == AAR_OK);
+		CHECK(cl.palette_at_flip[0] == pal_a[0] &&
+		      cl.palette_at_flip[1] == pal_a[1]);
+		if (synced)
+			CHECK(cl.palette_at_flip[10] == pal_b[0] &&
+			      cl.palette_at_flip[11] == pal_b[1]);
+		else
+			CHECK(cl.palette_at_flip[10] == 0U);
+		/* Either way the second run goes out after the first answer. */
+		zzapp_services_poll();
+		client_service(&c);
+		zzapp_services_poll();
+		client_service(&c);
+		CHECK(cl.nreq[AAR_OP_DISPLAY_PALETTE] == 2U);
+		CHECK(cl.palette[10] == pal_b[0] && cl.palette[11] == pal_b[1]);
+		zzapp_services_on_app_end();
+		(void)zzapp_rec_retire(rec->hdr.pid);
+		(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+	}
+
+	/* The client that does not offer it does not grant it. */
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(!(s.caps & AAR_DISPCAP_PALETTE_SYNC));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+
+	/* LATEST on the card's mailbox: the client never sees these frames. */
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8 | ZZAPP_CLIENT_LATEST;
+	cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	cl.open_spare = 0x00600000U;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_LATEST | AAR_DISPLAY_PALETTE_SYNC,
+				     &s) == AAR_OK);
+	CHECK(s.caps & AAR_DISPCAP_LATEST);
+	CHECK(!(s.caps & AAR_DISPCAP_PALETTE_SYNC));
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* What display_resize revokes, as the SVC layer asks before the call: the
+ * app's mappings of the surface's buffers, and nothing else. */
+static void test_display_grant_overlaps(void)
+{
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	uint32_t front;
+	uint32_t back;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
+	front = (uint32_t)(uintptr_t)s.front;
+	back = (uint32_t)(uintptr_t)s.back;
+	CHECK(front != 0U && back != 0U);
+	CHECK(zzapp_svc_display_grant_overlaps(front, sizeof(aar_surface)) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(back + 1280U * 479U, 16U) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(front - 8U, 16U) == 1);
+	CHECK(zzapp_svc_display_grant_overlaps(0x00001000U, 64U) == 0);
+	CHECK(zzapp_svc_display_close(1U) == AAR_OK);
+	CHECK(zzapp_svc_display_grant_overlaps(front, sizeof(aar_surface)) == 0);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* The GL system worker presents in the service context of an app that is
+ * parked in a wait of its own (here a file request). With
+ * AAR_DISPCAP_PALETTE_SYNC the worker's flip must leave that wait as it
+ * found it, with no palette run waiting and with one: the app's completion
+ * still has to satisfy the wake test. */
+static void test_display_palette_sync_worker(void)
+{
+	static const uint32_t pal[2] = { 0x00102030U, 0x00405060U };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	st = runtime_of(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_CLUT8;
+	cl.open_caps = AAR_DISPCAP_PALETTE_SYNC;
+	cl.open_pitch = 320U;
+	cl.open_layout = AAR_LAYOUT_CLUT8;
+	cl.flip_flags = 0U;
+	CHECK(zzapp_svc_display_open(320U, 200U, AAR_FMT_CLUT8,
+				     AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(s.caps & AAR_DISPCAP_PALETTE_SYNC);
+
+	/* The app is parked in a file call. */
+	st->wait_kind = ZZAPP_WAIT_FILE;
+	st->wait_value = 1234U;
+	st->wait_deadline = 5678U;
+	/* Nothing dirty: the worker's flip goes out at once. */
+	CHECK(zzapp_kernel_current_thread() < 0);
+	CHECK(zzapp_display_flip_tracked(1U, 0U) == AAR_OK);
+	CHECK(st->wait_kind == ZZAPP_WAIT_FILE && st->wait_value == 1234U &&
+	      st->wait_deadline == 5678U);
+	client_service(&c);
+	zzapp_services_poll();
+
+	/* Two runs, the second behind the first's answer: the worker cannot
+	 * park, so it is told to come back, and the app's wait stays. */
+	CHECK(zzapp_svc_display_set_palette(1U, 0U, 2U, pal) == AAR_OK);
+	CHECK(zzapp_svc_display_set_palette(1U, 10U, 2U, pal) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_display_flip_tracked(1U, 0U) == AAR_E_BUSY);
+	CHECK(st->wait_kind == ZZAPP_WAIT_FILE && st->wait_value == 1234U &&
+	      st->wait_deadline == 5678U);
+
+	st->wait_kind = ZZAPP_WAIT_NONE;
+	st->wait_value = 0U;
+	st->wait_deadline = 0U;
+	client_service(&c);
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
@@ -3522,8 +3793,8 @@ static void test_display_caps_v06(void)
 	st = runtime_of(rec);
 	cl.open_spare = 0x00600000U;
 
-	/* An unknown flag bit is refused; the eight known ones are not. */
-	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x100U, &s) == AAR_E_INVAL);
+	/* An unknown flag bit is refused; the nine known ones are not. */
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x200U, &s) == AAR_E_INVAL);
 	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, 0x80000000U, &s) == AAR_E_INVAL);
 	CHECK(cl.nreq[AAR_OP_DISPLAY_OPEN] == 0U);
 
@@ -3624,6 +3895,47 @@ static void test_display_window_flip(void)
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* An unscaled window's flip cleans nothing: no scanout reads the buffer the
+ * client draws it from. A scaled window and a screen keep the clean of the
+ * presented range. */
+static void test_window_flip_skips_present_clean(void)
+{
+	static const struct {
+		uint32_t flags, caps;
+		unsigned cleans;
+	} cases[] = {
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_SCALE,
+		  AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED, 1U },
+		{ 0U, 0U, 1U },
+	};
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+	unsigned i;
+
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		reset_all();
+		rec = claim(&c, &handle);
+		give_space(rec);
+		st = runtime_of(rec);
+		cl.open_caps = cases[i].caps;
+		CHECK(zzapp_svc_display_open(64U, 32U, AAR_FMT_RGB565, cases[i].flags,
+					     &s) == AAR_OK);
+		CHECK((st->display_caps & (AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED)) ==
+		      cases[i].caps);
+		zzapp_test_present_flush_count = 0U;
+		CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+		CHECK(zzapp_test_present_flush_count == cases[i].cleans);
+		CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+		zzapp_services_on_app_end();
+		(void)zzapp_rec_retire(rec->hdr.pid);
+		(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+	}
 }
 
 /* aar_display_last_present_us: 0 until a frame is known to be shown, then the
@@ -4005,12 +4317,147 @@ static int seal_tracked_gl(uint32_t surface_id, uint64_t frame_id)
 	return AAR_OK;
 }
 
-static void test_tracked_copy_precommit(void)
+/* Two writable pages in the card's P96 range for pixel ownership tests. */
+enum { DISPLAY_PAGE = 4096 };
+
+static uint8_t *map_display_pages(void)
 {
 	const uintptr_t front = 0x02000000U;
-	enum { PAGE = 4096, FRAME_BYTES = 512 };
-	uint8_t *pages = mmap((void *)front, 2U * PAGE, PROT_READ | PROT_WRITE,
+	uint8_t *pages = mmap((void *)front, 2U * DISPLAY_PAGE, PROT_READ | PROT_WRITE,
 			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	CHECK((uintptr_t)pages == front);
+	if ((uintptr_t)pages == front)
+		return pages;
+	if (pages != MAP_FAILED)
+		munmap(pages, 2U * DISPLAY_PAGE);
+	return NULL;
+}
+
+static void test_display_render_ahead(void)
+{
+	const uint32_t window = AAR_DISPCAP_WINDOW | AAR_DISPCAP_RESIZE;
+	const uint32_t flags = AAR_DISPLAY_WINDOW | AAR_DISPLAY_RESIZABLE;
+	uint8_t *pages = map_display_pages();
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	uint64_t id;
+	aar_surface s, next;
+
+	if (!pages)
+		return;
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	rec->claim.client_caps = ZZAPP_CLIENT_SCANOUT_ACK;
+	cl.open_front = (uint32_t)(uintptr_t)pages;
+	cl.open_back = cl.open_front + DISPLAY_PAGE;
+	cl.open_pitch = 128U;
+	/* SPARE names the screen here, not a third drawing buffer. */
+	cl.open_spare = 0x00600000U;
+	cl.open_caps = window | AAR_DISPCAP_RENDER_AHEAD | AAR_DISP_REPLY_SCANOUT;
+	CHECK(zzapp_svc_display_open(64U, 32U, AAR_FMT_RGB565, flags, &s) == AAR_OK);
+	CHECK((s.caps & (AAR_DISPCAP_ASYNC | AAR_DISPCAP_RENDER_AHEAD)) ==
+	      (AAR_DISPCAP_ASYNC | AAR_DISPCAP_RENDER_AHEAD));
+	CHECK(zzapp_as_alias_phys(&rec->proc.as, (uint32_t)(uintptr_t)s.front) == cl.open_front);
+	CHECK(zzapp_as_alias_phys(&rec->proc.as, (uint32_t)(uintptr_t)s.back) == cl.open_back);
+	pages[DISPLAY_PAGE] = 0x11U;
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	/* Draw into the old front while the client still owns the submitted back. */
+	pages[0] = 0x22U;
+	next = s;
+	CHECK(zzapp_display_flip_idle() == 0);
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_E_BUSY);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_E_BUSY);
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 16U, &next) == AAR_E_BUSY);
+	client_service(&c);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.back && next.back == s.front);
+	CHECK(next.pitch == s.pitch && next.layout == s.layout && next.caps == s.caps);
+	CHECK(pages[DISPLAY_PAGE] == 0x11U && pages[0] == 0x22U);
+
+	/* The tracked form releases the other page on the next frame. */
+	CHECK(zzapp_svc_display_present(next.id, AAR_PRESENT_ASYNC, &id) == AAR_OK);
+	pages[DISPLAY_PAGE] = 0x33U;
+	CHECK(zzapp_display_flip_idle() == 0);
+	client_service(&c);
+	CHECK(zzapp_display_flip_idle() == 1);
+	check_present(id, AAR_PRESENT_ACKNOWLEDGED, AAR_PRESENT_REASON_NONE);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.front && next.back == s.back);
+	CHECK(pages[0] == 0x22U && pages[DISPLAY_PAGE] == 0x33U);
+
+	/* A failed tracked copy leaves the submitted page as the back. */
+	CHECK(zzapp_svc_display_present(next.id, AAR_PRESENT_ASYNC, &id) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 0);
+	cl.result = AAR_E_IO;
+	client_service(&c);
+	cl.result = AAR_OK;
+	CHECK(zzapp_display_flip_idle() == 1);
+	check_present(id, AAR_PRESENT_UNCONFIRMED, AAR_PRESENT_REASON_BACKEND);
+	CHECK(zzapp_svc_display_refresh(&next) == AAR_OK);
+	CHECK(next.front == s.front && next.back == s.back);
+
+	/* Each new pair needs its own grant, in either address order. */
+	cl.resize_front = cl.open_back;
+	cl.resize_back = cl.open_front;
+	cl.resize_pitch = 64U;
+	cl.open_caps = window;
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 16U, &next) == AAR_OK);
+	CHECK(!(next.caps & AAR_DISPCAP_RENDER_AHEAD));
+	cl.open_caps |= AAR_DISPCAP_RENDER_AHEAD;
+	CHECK(zzapp_svc_display_resize(s.id, 32U, 32U, &next) == AAR_OK);
+	CHECK(next.caps & AAR_DISPCAP_RENDER_AHEAD);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+	CHECK(munmap(pages, 2U * DISPLAY_PAGE) == 0);
+}
+
+static void test_display_render_ahead_refused(void)
+{
+	static const struct {
+		uint32_t flags, caps, back, spare;
+	} cases[] = {
+		{ 0U, AAR_DISPCAP_WINDOW, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW, 0U, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_LATEST, AAR_DISPCAP_WINDOW, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW | AAR_DISPLAY_SCALE,
+		  AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED, 0x00500000U, 0U },
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00500000U, 0x00600000U },
+		/* The front is at 0x00400000. Distinct starts can still overlap. */
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00400000U, 0U },
+		{ AAR_DISPLAY_WINDOW, AAR_DISPCAP_WINDOW, 0x00480000U, 0U },
+	};
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	unsigned i;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		cl.open_caps = cases[i].caps | AAR_DISPCAP_RENDER_AHEAD;
+		cl.open_back = cases[i].back;
+		cl.open_spare = cases[i].spare;
+		CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, cases[i].flags, &s) == AAR_OK);
+		CHECK(!(s.caps & AAR_DISPCAP_RENDER_AHEAD));
+		CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	}
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
+}
+
+static void test_tracked_copy_precommit(void)
+{
+	enum { FRAME_BYTES = 512 };
+	uint8_t *pages = map_display_pages();
 	client_t c;
 	zzapp_rec_t *rec;
 	struct zzapp_service_runtime *state;
@@ -4019,24 +4466,20 @@ static void test_tracked_copy_precommit(void)
 	aar_surface s;
 	aar_present_result result;
 
-	CHECK((uintptr_t)pages == front);
-	if ((uintptr_t)pages != front) {
-		if (pages != MAP_FAILED)
-			munmap(pages, 2U * PAGE);
+	if (!pages)
 		return;
-	}
 	reset_all();
 	rec = claim(&c, &handle);
 	give_space(rec);
 	state = runtime_of(rec);
-	cl.open_front = (uint32_t)front;
-	cl.open_back = (uint32_t)front + PAGE;
+	cl.open_front = (uint32_t)(uintptr_t)pages;
+	cl.open_back = cl.open_front + DISPLAY_PAGE;
 	cl.open_pitch = 32U;
 	CHECK(zzapp_svc_display_open(16U, 16U, AAR_FMT_RGB565, 0U, &s) == AAR_OK);
 	/* Use the mapped test page as the firmware-owned drawing buffer. */
 	state->display_back_owned = 1;
 	memset(pages, 0x11, FRAME_BYTES);
-	memset(pages + PAGE, 0x22, FRAME_BYTES);
+	memset(pages + DISPLAY_PAGE, 0x22, FRAME_BYTES);
 	next_req = rec->xport.next_id;
 	rec->xport.next_id = 0U;
 	CHECK(zzapp_svc_display_present(s.id, 0U, &id) == AAR_E_NOSPC);
@@ -4062,7 +4505,7 @@ static void test_tracked_copy_precommit(void)
 	aar_put_be32(c.sq.tail, sq_tail);
 	CHECK(zzapp_display_flip_tracked(s.id, id) == AAR_OK);
 	CHECK(state->wait_kind == ZZAPP_WAIT_FILE && state->wait_value == 0xffffU);
-	CHECK(memcmp(pages, pages + PAGE, FRAME_BYTES) == 0);
+	CHECK(memcmp(pages, pages + DISPLAY_PAGE, FRAME_BYTES) == 0);
 	CHECK(zzapp_test_present_flush_count == 1U);
 	client_service(&c);
 	zzapp_services_poll();
@@ -4078,7 +4521,7 @@ static void test_tracked_copy_precommit(void)
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	CHECK(mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL) == SDK_STATUS_OK);
-	CHECK(munmap(pages, 2U * PAGE) == 0);
+	CHECK(munmap(pages, 2U * DISPLAY_PAGE) == 0);
 }
 
 static void test_display_info_modes(void)
@@ -4612,6 +5055,151 @@ static void test_display_native_vblank(void)
 	cl.blank_at_yield = cl.yields + 1U;
 	CHECK(zzapp_svc_display_wait_vblank(50000U) == AAR_OK);
 	CHECK(st->vblank_seq == 2U && zzapp_svc_display_last_present_us() != 0U);
+	zzapp_services_on_app_end();
+	(void)zzapp_rec_retire(rec->hdr.pid);
+	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
+}
+
+/* A SCALED screen whose client named a scale target for its surface
+ * (REG_ZZ_AAR_SCALE_TARGET) is drawn by the card: each flip scales the app's
+ * back buffer into the named rectangle and completes at once, with no flip
+ * request. The bind takes the target; a window, another surface or no target
+ * leaves the flips with the client. */
+static int wait_blank_at(uint32_t addr, uint32_t timeout_us);
+
+static void test_display_card_scaled(void)
+{
+	enum { SCREEN = 0x00900000 };
+	client_t c;
+	zzapp_rec_t *rec;
+	uint32_t handle;
+	aar_surface s;
+	struct zzapp_service_runtime *st;
+	struct aar_scale_target t;
+	aar_present_result r;
+	uint64_t id;
+	unsigned flips;
+	unsigned drawn;
+	unsigned yields;
+	unsigned i;
+
+	reset_all();
+	rec = claim(&c, &handle);
+	give_space(rec);
+	st = runtime_of(rec);
+	cl.clock_step = 1000U;
+	memset(&t, 0, sizeof(t));
+	t.src = cl.open_front;
+	t.dst = SCREEN + 60U * 3840U + 2U * 160U;
+	t.dst_pitch = 3840U;
+	t.row_bytes = 2U * 1600U;
+	t.rows = 960U;
+
+	/* Named: card-drawn. LATEST holds as asked, PALETTE_SYNC does not. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_SCALED | AAR_DISPCAP_PALETTE_SYNC | AAR_DISP_REPLY_SCANOUT;
+	cl.open_spare = SCREEN;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE |
+				     AAR_DISPLAY_LATEST | AAR_DISPLAY_PALETTE_SYNC, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 960U && st->display_scale.dst == t.dst);
+	CHECK((s.caps & AAR_DISPCAP_LATEST) != 0U);
+	CHECK((s.caps & AAR_DISPCAP_PALETTE_SYNC) == 0U);
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);	/* taken */
+	flips = cl.nreq[AAR_OP_DISPLAY_FLIP];
+	drawn = zzapp_test_scaled_count;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips);
+	CHECK(zzapp_test_scaled_count == drawn + 1U);
+	CHECK(zzapp_test_scaled_from == st->display_back);
+	CHECK(zzapp_test_scaled_target.dst == t.dst && zzapp_test_scaled_target.rows == 960U);
+	CHECK(zzapp_display_flip_idle() == 1);
+	CHECK(zzapp_svc_display_last_present_us() != 0U);
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	CHECK(zzapp_display_flip_idle() == 1 && zzapp_svc_display_refresh(&s) == AAR_OK);
+	/* A tracked frame is acknowledged by the drawing. */
+	CHECK(zzapp_svc_display_present(s.id, AAR_PRESENT_ASYNC, &id) == AAR_OK && id != 0U);
+	CHECK(zzapp_svc_display_present_poll(&r) == 1);
+	CHECK(r.frame_id == id && r.outcome == AAR_PRESENT_ACKNOWLEDGED);
+	CHECK(zzapp_svc_display_present(s.id, 0U, &id) == AAR_OK && id != 0U);
+	CHECK(zzapp_svc_display_present_poll(&r) == 1);
+	CHECK(r.frame_id == id && r.outcome == AAR_PRESENT_ACKNOWLEDGED);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips);
+	CHECK(zzapp_test_scaled_count == drawn + 4U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+
+	/* No target named: the client draws, as before. */
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	flips = cl.nreq[AAR_OP_DISPLAY_FLIP];
+	drawn = zzapp_test_scaled_count;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.nreq[AAR_OP_DISPLAY_FLIP] == flips + 1U && zzapp_test_scaled_count == drawn);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* Another surface's target is not taken; rows 0 drops it. */
+	t.src = cl.open_front + 0x1000U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+	t.rows = 0U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);
+
+	/* A scaled window stays the client's. */
+	t.src = cl.open_front;
+	t.rows = 960U;
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_WINDOW | AAR_DISPCAP_SCALED;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_WINDOW |
+				     AAR_DISPLAY_SCALE, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 0U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* A blocking VSYNC flip starts at a blank of the named screen, unless
+	 * the app has just waited for one, and that blank serves one flip
+	 * only; an async flip does not wait. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	cl.open_caps = AAR_DISPCAP_SCALED | AAR_DISP_REPLY_SCANOUT;
+	CHECK(zzapp_svc_display_open(640U, 480U, AAR_FMT_RGB565, AAR_DISPLAY_SCALE |
+				     AAR_DISPLAY_VSYNC, &s) == AAR_OK);
+	CHECK(st->display_scale.rows == 960U && st->display_source == SCREEN);
+	drawn = zzapp_test_scaled_count;
+	cl.blank_at_yield = cl.yields + 3U;
+	cl.blank_addr = SCREEN;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 3U && zzapp_test_scaled_count == drawn + 1U);
+	/* Two fast flips wait for two blanks: the one the first flip waited
+	 * for is not a blank the app waited for. */
+	cl.blank_at_yield = cl.yields + 2U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 2U);
+	cl.blank_at_yield = 0U;
+	CHECK(wait_blank_at(SCREEN, 50000U) == AAR_OK);
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 3U);
+	/* The app's blank is used up: the next flip waits again. */
+	cl.blank_at_yield = cl.yields + 2U;
+	cl.blank_addr = SCREEN;
+	CHECK(zzapp_svc_display_flip(s.id) == AAR_OK);
+	CHECK(cl.yields >= yields + 2U && zzapp_test_scaled_count == drawn + 4U);
+	cl.blank_at_yield = 0U;
+	yields = cl.yields;
+	CHECK(zzapp_svc_display_flip_async(s.id) == AAR_OK);
+	CHECK(cl.yields == yields && zzapp_test_scaled_count == drawn + 5U);
+	CHECK(zzapp_svc_display_close(s.id) == AAR_OK);
+
+	/* An Amiga reset forgets every named target. */
+	CHECK(zzapp_services_scale_target(&t) == 1);
+	zzapp_services_scale_targets_drop();
+	for (i = 0U; i < SCALE_TARGETS; i++)
+		CHECK(scale_targets[i].rows == 0U);
 	zzapp_services_on_app_end();
 	(void)zzapp_rec_retire(rec->hdr.pid);
 	(void)mbox(ZZAPP_OP_RELEASE, handle, 0U, 0U, NULL, NULL);
@@ -6467,6 +7055,7 @@ int main(void)
 	test_message_requester_stop();
 	test_file_timeout();
 	test_async_file_tickets();
+	test_file_fallback_block_is_kept();
 	test_async_file_abandon();
 	test_sq_full();
 	test_console();
@@ -6480,6 +7069,9 @@ int main(void)
 	test_display_vblank();
 	test_display_flip_front_and_timeout();
 	test_display_latest();
+	test_display_palette_sync();
+	test_display_palette_sync_worker();
+	test_display_grant_overlaps();
 	test_display_bad_tokens();
 	test_files_v06();
 	test_file_comments();
@@ -6487,6 +7079,10 @@ int main(void)
 	test_clipboard();
 	test_display_caps_v06();
 	test_display_window_flip();
+	test_display_render_ahead();
+	test_display_render_ahead_refused();
+	test_display_card_scaled();
+	test_window_flip_skips_present_clean();
 	test_display_present_time();
 	test_tracked_strict_present();
 	test_tracked_client_reply_timeout();

@@ -692,6 +692,7 @@ static void kernel_attach(zzapp_kernel_t *kernel, void *threads,
 	kernel->api_lock_owner = -1;
 	kernel->api_handoff = ZZAPP_PID_NONE;
 	kernel->yielder = ZZAPP_PID_NONE;
+	kernel->work_owner = ZZAPP_PID_NONE;
 	kernel->gl_owner = -1;
 #if ZZAPP_PERF_COUNTERS
 	kernel->perf.tlb_pid = ZZAPP_PID_NONE;
@@ -1221,8 +1222,11 @@ static void clamp_wake_vruntime(zzapp_kernel_t *kernel, zzapp_thread_t *thread)
 	}
 }
 
-int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
-		zzapp_wake_reason_t reason)
+/* `clamp` is 0 only for a thread that waited for the API lock: it wanted the
+ * core all along and was kept off it by the holder, so the run time it is
+ * owed stays. */
+static int kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
+		       zzapp_wake_reason_t reason, int clamp)
 {
 	zzapp_thread_t *thread = kernel_thread(kernel, pid);
 	zzapp_rec_kernel_t *words = kernel_words(kernel, pid);
@@ -1235,7 +1239,8 @@ int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
 	/* A thread that was parked comes back no further behind than
 	 * ZZAPP_KERNEL_WAKE_CREDIT below the floor, so it cannot bank the time
 	 * it was away and then take the core from the others. */
-	clamp_wake_vruntime(kernel, thread);
+	if (clamp)
+		clamp_wake_vruntime(kernel, thread);
 	thread->state = ZZAPP_THREAD_RUNNABLE;
 	ACCT_WOKEN(kernel, thread, pid);
 	thread->wake_reason = reason;
@@ -1254,6 +1259,12 @@ int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
 	kernel->wake_log_count++;
 	kernel_wake_event();
 	return 0;
+}
+
+int zzapp_kernel_wake(zzapp_kernel_t *kernel, uint32_t pid,
+		zzapp_wake_reason_t reason)
+{
+	return kernel_wake(kernel, pid, reason, 1);
 }
 
 int zzapp_kernel_debug_hold(zzapp_kernel_t *kernel, uint32_t pid)
@@ -1630,6 +1641,31 @@ static void charge_vruntime(zzapp_thread_t *thread, uint64_t elapsed_us)
 	thread->vruntime += vruntime_charge(thread, elapsed_us);
 }
 
+/* The system thread ran from `slice_us` to `now_us`; the part after the
+ * work began is the work owner's. Interrupts are off. */
+static void charge_work_slice(zzapp_kernel_t *kernel, uint64_t slice_us,
+			      uint64_t now_us)
+{
+	zzapp_thread_t *owner = kernel_thread(kernel, kernel->work_owner);
+	uint64_t from = slice_us > kernel->work_from_us ? slice_us :
+							   kernel->work_from_us;
+
+	if (owner && owner->state != ZZAPP_THREAD_STOPPED && now_us > from)
+		charge_vruntime(owner, now_us - from);
+	kernel->work_from_us = now_us;
+}
+
+/* The system thread is in work for an app, and a runnable app lags that app
+ * by more than the wake granularity: the work waits its turn, as the owner's
+ * own run would. */
+static int work_gives_way(const zzapp_kernel_t *kernel)
+{
+	const zzapp_thread_t *owner = kernel_thread(kernel, kernel->work_owner);
+
+	return owner && owner->state != ZZAPP_THREAD_STOPPED &&
+	       active_is_lagged(kernel, owner);
+}
+
 /* Charge `pid` for a slice of up to `elapsed_ms` (`elapsed_us` of virtual
  * run time); an exhausted quantum lets the next pick rotate to another
  * runnable app. Privileged time is the API body, recorded separately from
@@ -1710,6 +1746,10 @@ int zzapp_kernel_schedule(zzapp_kernel_t *kernel, uint32_t elapsed_ms)
 		PICK_REASON(kernel, ZZAPP_PICK_OWNER);
 		goto charge_app;
 	}
+	/* The next tick asks again; the work cannot serve anything else
+	 * before it ends. */
+	if (kernel->service_due && runnable && work_gives_way(kernel))
+		kernel->service_due = 0;
 	if (kernel->service_due &&
 	    (!runnable || kernel->service_in_window + elapsed_ms <=
 	     ZZAPP_KERNEL_SERVICE_LIMIT_MS)) {
@@ -1915,6 +1955,10 @@ zzapp_arm_frame_t *zzapp_kernel_switch_frame(zzapp_kernel_t *kernel,
 			else {
 				kernel->service_ticks += elapsed;
 				kernel->service_in_window += elapsed;
+				if (kernel->work_owner != ZZAPP_PID_NONE)
+					charge_work_slice(kernel,
+							  now_us - elapsed_us,
+							  now_us);
 			}
 		}
 	}
@@ -1967,6 +2011,35 @@ void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
 	thread->svc_ticks += elapsed_ms;
 }
 
+void zzapp_kernel_work_begin(zzapp_kernel_t *kernel, uint32_t owner)
+{
+	uint32_t irq_state;
+
+	if (!kernel)
+		return;
+	irq_state = smp_local_irq_save();
+	kernel->work_owner = owner;
+	kernel->work_from_us = zzapp_kernel_now_us();
+	smp_local_irq_restore(irq_state);
+}
+
+void zzapp_kernel_work_end(zzapp_kernel_t *kernel)
+{
+	uint32_t irq_state;
+
+	if (!kernel)
+		return;
+	irq_state = smp_local_irq_save();
+	/* The system thread holds the core: the stretch since the last switch
+	 * is not charged yet. */
+	if (kernel->work_owner != ZZAPP_PID_NONE && kernel->slice_valid &&
+	    !kernel->idle)
+		charge_work_slice(kernel, kernel->slice_started_us,
+				  zzapp_kernel_now_us());
+	kernel->work_owner = ZZAPP_PID_NONE;
+	smp_local_irq_restore(irq_state);
+}
+
 static void wake_api_waiters(zzapp_kernel_t *kernel)
 {
 	uint32_t i;
@@ -1974,13 +2047,14 @@ static void wake_api_waiters(zzapp_kernel_t *kernel)
 	for (i = 0U; i < kernel->run_count; i++) {
 		uint32_t pid = kernel->run[i];
 		zzapp_rec_kernel_t *words = kernel_words(kernel, pid);
+		int lock_wait = words->api_waiting != 0U;
 
-		if (!words->api_waiting && !words->api_resume_waiting)
+		if (!lock_wait && !words->api_resume_waiting)
 			continue;
 		words->api_waiting = 0U;
 		words->api_resume_waiting = 0U;
 		words->api_wait_sequence = 0U;
-		(void)zzapp_kernel_wake(kernel, pid, ZZAPP_WAKE_READY);
+		(void)kernel_wake(kernel, pid, ZZAPP_WAKE_READY, !lock_wait);
 	}
 }
 
@@ -2007,7 +2081,7 @@ static void handoff_api_lock(zzapp_kernel_t *kernel)
 	kernel_words(kernel, next)->api_waiting = 0U;
 	kernel_words(kernel, next)->api_wait_sequence = 0U;
 	kernel->api_handoff = next;
-	(void)zzapp_kernel_wake(kernel, next, ZZAPP_WAKE_READY);
+	(void)kernel_wake(kernel, next, ZZAPP_WAKE_READY, 0);
 }
 
 static void release_api_lock(zzapp_kernel_t *kernel)

@@ -179,6 +179,8 @@ jobs:
           bash test/rasterix/run_texenv_modulate_sim.sh
           bash test/rasterix/run_texenv_combine_sim.sh
           bash test/rasterix/run_texel_unpack_sim.sh
+          bash test/rasterix/run_color_blender_sim.sh
+          bash test/rasterix/run_per_fragment_mask_sim.sh
           bash test/rasterix/run_texture_sampler_wrap_sim.sh
           bash test/rasterix/run_lod_calculator_sim.sh
           bash test/rasterix/run_texture_trilinear_join_sim.sh
@@ -205,6 +207,8 @@ jobs:
         run: make -C test/sd_activity_led test
       - name: SD boot metadata suite
         run: make -C test/sd_boot test
+      - name: AAR block stores and FAT extent maps suite
+        run: make -C test/block_store test
       - name: Release variant builder selection
         run: bash test/release/variant_builder_test.sh
       - name: Scheduler host tests

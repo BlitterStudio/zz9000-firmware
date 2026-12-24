@@ -444,7 +444,7 @@ index 1762a567..5c449df9 100644
  
                  .m_tr_valid(m_tr1_valid),
 diff --git a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
-index 43d99e63..99744c1f 100644
+index 43d99e63..cbbcb24d 100644
 --- a/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 +++ b/rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh
 @@ -70,7 +70,13 @@ localparam OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG = 15 * OP_RENDER_CONFIG_REG_WIDT
@@ -462,7 +462,32 @@ index 43d99e63..99744c1f 100644
  
  
  
-@@ -284,10 +290,13 @@ localparam RENDER_CONFIG_TMU_TEX_ENV_SHIFT_ALPHA_SIZE = 2;
+@@ -159,7 +165,7 @@ localparam OP_FENCE = 6;
+ 
+ // OP_RENDER_CONFIG_FEATURE_ENABLE
+ //  +---------------------------------------------------------------------------------------------------------------------------------------------------------------+
+-//  | 24'hx reserved | 1'hx Logic op | 1'hx TMU1 | 1'hx TMU0 | 1'hx Scissor test | 1'hx Stencil test | 1'hx Alpha test | 1'hx Depth test | 1'hx Blending | 1'hx Fog |
++//  | 21'hx reserved | 3'hx Blend equation | 1'hx Logic op | 1'hx TMU1 | 1'hx TMU0 | 1'hx Scissor test | 1'hx Stencil test | 1'hx Alpha test | 1'hx Depth test | 1'hx Blending | 1'hx Fog |
+ //  +---------------------------------------------------------------------------------------------------------------------------------------------------------------+
+ localparam RENDER_CONFIG_FEATURE_ENABLE_FOG_POS = 0;
+ localparam RENDER_CONFIG_FEATURE_ENABLE_FOG_SIZE = 1;
+@@ -179,6 +185,15 @@ localparam RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS = RENDER_CONFIG_FEATURE_ENABLE_
+ localparam RENDER_CONFIG_FEATURE_ENABLE_TMU1_SIZE = 1;
+ localparam RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_POS = RENDER_CONFIG_FEATURE_ENABLE_TMU1_POS + RENDER_CONFIG_FEATURE_ENABLE_TMU1_SIZE;
+ localparam RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_SIZE = 1;
++// ZZ9000: the blend equation (BLEND_EQUATION_* below). Zero is ADD, the only
++// equation before; an image reports the field in CSR 0x58 bit 5.
++localparam RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_POS = RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_POS + RENDER_CONFIG_FEATURE_ENABLE_LOGIC_OP_SIZE;
++localparam RENDER_CONFIG_FEATURE_ENABLE_BLEND_EQUATION_SIZE = 3;
++localparam BLEND_EQUATION_ADD = 0;
++localparam BLEND_EQUATION_SUBTRACT = 1;
++localparam BLEND_EQUATION_REVERSE_SUBTRACT = 2;
++localparam BLEND_EQUATION_MIN = 3;
++localparam BLEND_EQUATION_MAX = 4;
+ 
+ // OP_RENDER_CONFIG_FRAGMENT_PIPELINE
+ //  +------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+@@ -284,10 +299,13 @@ localparam RENDER_CONFIG_TMU_TEX_ENV_SHIFT_ALPHA_SIZE = 2;
  
  // OP_RENDER_CONFIG_TMU0_TEXTURE_CONFIG
  // OP_RENDER_CONFIG_TMU1_TEXTURE_CONFIG
@@ -479,7 +504,7 @@ index 43d99e63..99744c1f 100644
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS = 0;
  localparam RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE = 4;
  localparam RENDER_CONFIG_TMU_TEXTURE_HEIGHT_POS = RENDER_CONFIG_TMU_TEXTURE_WIDTH_POS + RENDER_CONFIG_TMU_TEXTURE_WIDTH_SIZE;
-@@ -302,10 +311,70 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
+@@ -302,10 +320,70 @@ localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS = RENDER_CONFIG_TMU_TEXTURE_
  localparam RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE = 1;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_POS = RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_POS + RENDER_CONFIG_TMU_TEXTURE_MIN_FILTER_SIZE;
  localparam RENDER_CONFIG_TMU_TEXTURE_PIXEL_FORMAT_SIZE = 4;

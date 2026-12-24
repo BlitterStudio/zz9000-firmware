@@ -31,6 +31,10 @@
 #define ZZM_RIX_AFI_WR_CTRL 0x14U
 #define ZZM_RIX_CSR_IDENTITY 0x00U
 #define ZZM_RIX_CSR_VERSION 0x04U
+/* Upper half reads the magic. Bit 0 keeps the renderer clock running and is
+ * the only writable bit. */
+#define ZZM_RIX_CSR_CLOCK 0x5cU
+#define ZZM_RIX_CLOCK_MAGIC 0x5243U
 
 /* UG585: the PL330 has a secure (0xf8003000) and a non-secure (0xf8004000)
  * APB view.  The DMAC ignores debug instructions from the view that does not
@@ -77,6 +81,7 @@
 #define ZZM_MINIGL_DESCRIPTOR_WIRE_BYTES 84U
 #define ZZM_RIX_IDENTITY 0x52495831U
 #define ZZM_RIX_CSR_ABI_V2 0x00020000U
+#define ZZM_RIX_CSR_ABI_CLOCK 0x00020005U
 #define ZZM_RIX_PL330_ABORT_OBSERVATION_LIMIT 32U
 
 static const zzm_minigl_ops_v1_t *g_ops;
@@ -1206,4 +1211,41 @@ const zzm_minigl_boot_caps_t *zzm_minigl_boot_caps(void)
 const zzm_graphics_hw_t *zzm_minigl_graphics_hw(void)
 {
     return g_caps.has_rasterix_ef ? &g_graphics_hw : 0;
+}
+
+/* Older CSR ABIs do not map the clock offset, so the version is checked
+ * before the read. */
+static int rasterix_clock_read(uint32_t *csr)
+{
+#if !defined(TASKQ_HOST_TEST)
+    if (!g_caps.has_rasterix_ef ||
+        g_caps.rasterix_csr_abi < ZZM_RIX_CSR_ABI_CLOCK ||
+        (g_caps.rasterix_csr_abi >> 16U) != (ZZM_RIX_CSR_ABI_V2 >> 16U))
+        return 0;
+    *csr = graphics_csr_read(0, ZZM_RIX_CSR_CLOCK);
+    return (*csr >> 16U) == ZZM_RIX_CLOCK_MAGIC;
+#else
+    (void)csr;
+    return 0;
+#endif
+}
+
+int zzm_minigl_rasterix_clock_set(uint32_t always_on)
+{
+    uint32_t csr;
+
+    if (always_on > 1U || !rasterix_clock_read(&csr))
+        return 0;
+#if !defined(TASKQ_HOST_TEST)
+    graphics_csr_write(0, ZZM_RIX_CSR_CLOCK, always_on);
+#endif
+    return 1;
+}
+
+uint16_t zzm_minigl_rasterix_clock_query(uint16_t *present)
+{
+    uint32_t csr = 0U;
+
+    *present = (uint16_t)rasterix_clock_read(&csr);
+    return *present ? (uint16_t)csr : 0U;
 }

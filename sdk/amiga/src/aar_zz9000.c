@@ -38,6 +38,8 @@ static const struct aar_plat_info zz_info = {
 	AAR_GROUP_INPUT | AAR_GROUP_SERVICES,
 	AAR_INFOF_ISOLATED | AAR_INFOF_SHARED_COHERENT,
 	0u,                       /* max_apps: limited by resources */
+	/* Firmware without ZZAPP_CAP_STREAM_LOAD takes at most
+	 * ZZAPP_IMAGE_MAX_STAGED_BYTES; zz_load_chunk refuses more there. */
 	ZZAPP_IMAGE_MAX_BYTES,
 	ZZAPP_ARGV_MAX,
 	ZZAPP_ARGV_STR_MAX,
@@ -70,6 +72,7 @@ struct zz_state {
 	aar_zz_board board;
 	int attached;
 	int abi_ok;                 /* QUERY said: ABI and Z3 as required */
+	uint32_t caps;              /* the capability word of the last QUERY */
 	aar_barrier_fn acquire, release;
 	uint32_t events_token;      /* QUERY: the event block, 0: none */
 	volatile uint8_t *events;   /* its mapping; set last, NULL: no events */
@@ -84,6 +87,7 @@ static struct zz_state zz;
 struct zz_claim {
 	volatile uint8_t *load;     /* the load buffer, NULL once gone */
 	uint32_t chunk_max, argv_off;
+	uint32_t image_max;         /* the file limit of the card, at load begin */
 	uint8_t load_begun, started;
 	uint8_t news_asked;         /* claim_news answered 1 once */
 	uint32_t news_seen;         /* the count that answer saw */
@@ -233,10 +237,14 @@ static int query_raw(struct zz_state *s, struct zz_query *qi)
 {
 	aar_zz_reply reply;
 	const uint8_t *p = reply.payload;
+	uint8_t req[ZZAPP_QUERY_REQ_BYTES];
 	int rc;
 
 	memset(qi, 0, sizeof(*qi));
-	rc = board_call(s, ZZAPP_OP_QUERY, NULL, 0u, 0, &reply);
+	/* Our minor, so a card of a later one reports ours (a card before minor
+	 * 8 ignores the payload). */
+	put32(req + ZZAPP_QUERY_REQ_MINOR, ZZAPP_ABI_MINOR);
+	rc = board_call(s, ZZAPP_OP_QUERY, req, sizeof(req), 0, &reply);
 	if (rc != AAR_OK)
 		return rc;
 	if (reply.len < ZZAPP_MAILBOX_PAYLOAD_BYTES)
@@ -253,10 +261,13 @@ static int query_raw(struct zz_state *s, struct zz_query *qi)
 	qi->tables_free = be32(p + ZZAPP_QUERY_TABLES_FREE);
 	qi->tables_total = be32(p + ZZAPP_QUERY_TABLES_TOTAL);
 	qi->hostheap_free = be32(p + ZZAPP_QUERY_HOSTHEAP_FREE);
-	/* The 0.6 app table has a different slot layout; do not claim an older
-	 * card or negotiate a newer private mailbox layout here. */
-	if (qi->abi_major != ZZAPP_ABI_MAJOR || qi->abi_minor != ZZAPP_ABI_MINOR ||
-	    !(qi->caps & ZZAPP_CAP_Z3)) {
+	s->caps = qi->caps;
+	/* Cards before 0.6 have a different app table slot layout; minor 7 only
+	 * appended to it. Do not claim an older card, nor negotiate a newer
+	 * private mailbox layout here. */
+	if (qi->abi_major != ZZAPP_ABI_MAJOR ||
+	    qi->abi_minor < AAR_API_MINOR_OLDEST ||
+	    qi->abi_minor > ZZAPP_ABI_MINOR || !(qi->caps & ZZAPP_CAP_Z3)) {
 		s->abi_ok = 0;
 		return AAR_E_NOSYS;
 	}
@@ -285,6 +296,12 @@ static int zz_query(struct aar_plat *p, struct aar_plat_query *q)
 		q->groups |= AAR_GROUP_GL;
 	if (qi.caps & ZZAPP_CAP_NET)
 		q->groups |= AAR_GROUP_NET;
+	if (qi.caps & ZZAPP_CAP_CODEGEN)
+		q->groups |= AAR_GROUP_CODEGEN;
+	if (qi.caps & ZZAPP_CAP_BLOCK)
+		q->groups |= AAR_GROUP_BLOCK;
+	/* A minor-6 card has no minor-7 slots; the library reports the lower. */
+	q->api_minor = qi.abi_minor;
 	q->queue_depth = qi.queue_depth;
 	q->platform[AAR_ZZ9000_INFO_RECORDS_FREE] = qi.records_free;
 	q->platform[AAR_ZZ9000_INFO_TABLES_FREE] = qi.tables_free;
@@ -447,7 +464,7 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	struct zz_claim *zc = claim_of(c);
 	uint8_t req[ZZAPP_MAILBOX_PAYLOAD_BYTES];
 	aar_zz_reply reply;
-	uint32_t token, size;
+	uint32_t token, size, caps, most;
 	volatile uint8_t *ptr;
 	int rc;
 
@@ -458,8 +475,16 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	if (opts && (opts->client_caps & ~AAR_CCAP_KNOWN))
 		return AAR_E_INVAL;
 	*reason = AAR_REASON_NONE;
+	/* The large load buffer lets AARLoadFile pass the image in 4 MiB
+	 * chunks, one LOAD_CHUNK call each. Older firmware refuses the bit,
+	 * so it goes only to a card that offers the buffer. */
+	caps = client_caps_of(opts);
+	if (s->caps & ZZAPP_CAP_LOAD_LARGE)
+		caps |= ZZAPP_CLIENT_LOAD_LARGE;
+	most = (caps & ZZAPP_CLIENT_LOAD_LARGE) ? ZZAPP_CHUNK_MAX_LARGE :
+						  ZZAPP_CHUNK_MAX;
 	memset(req, 0, sizeof(req));
-	zzapp_build_load_begin_request(req, c->handle, client_caps_of(opts));
+	zzapp_build_load_begin_request(req, c->handle, caps);
 	rc = claim_call(s, c, ZZAPP_OP_LOAD_BEGIN, req, sizeof(req), 1, &reply);
 	if (rc != AAR_OK)
 		return refusal(rc, &reply, reason);
@@ -469,7 +494,7 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	size = be32(reply.payload + ZZAPP_LOAD_REPLY_SIZE);
 	zc->chunk_max = be32(reply.payload + ZZAPP_LOAD_REPLY_CHUNK_MAX);
 	zc->argv_off = be32(reply.payload + ZZAPP_LOAD_REPLY_ARGV_OFF);
-	if (zc->chunk_max == 0u || zc->chunk_max > ZZAPP_CHUNK_MAX ||
+	if (zc->chunk_max == 0u || zc->chunk_max > most ||
 	    zc->chunk_max > zc->argv_off ||
 	    zc->argv_off > size || size - zc->argv_off < ZZAPP_LOAD_ARGV_BYTES)
 		return AAR_E_IO;
@@ -478,6 +503,10 @@ static int zz_load_begin(struct aar_plat *p, struct aar_plat_claim *c,
 	rc = s->board.map(s->board.user, token, size, &ptr);
 	if (rc != AAR_OK || !ptr)
 		return AAR_E_IO;
+	/* A card that stages the file takes 16 MiB; one that streams it into
+	 * the app's memory takes the full limit. */
+	zc->image_max = (s->caps & ZZAPP_CAP_STREAM_LOAD) ?
+			ZZAPP_IMAGE_MAX_BYTES : ZZAPP_IMAGE_MAX_STAGED_BYTES;
 	zc->load = ptr;
 	zc->load_begun = 1u;
 	*staging = ptr;
@@ -496,7 +525,7 @@ static int zz_load_chunk(struct aar_plat *p, struct aar_plat_claim *c,
 	if (!zc->load_begun || zc->started)
 		return AAR_E_INVAL;
 	if (len < ZZAPP_CHUNK_MIN || len > zc->chunk_max ||
-	    file_off > ZZAPP_IMAGE_MAX_BYTES - len)
+	    file_off > zc->image_max - len)
 		return AAR_E_INVAL;
 	memset(req, 0, sizeof(req));
 	zzapp_build_load_chunk_request(req, c->handle, file_off, len);
@@ -833,6 +862,9 @@ static LONG ext_surface_free(ULONG handle)
 static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base);
 static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 			     ULONG dst_pitch, ULONG row_bytes, ULONG rows);
+static LONG ext_scanout_blank_in(const void *screen_board_mem_base, ULONG *us);
+static LONG ext_surface_scale_target(const void *src, void *dst, ULONG dst_pitch,
+				     ULONG row_bytes, ULONG rows);
 #endif
 
 static aar_client_ext_zz9000 zz_ext = {
@@ -849,7 +881,11 @@ static aar_client_ext_zz9000 zz_ext = {
 #if AAR_ZZ9000_AMIGA
 	ext_surface_can_copy,
 	ext_surface_copy,
+	ext_scanout_blank_in,
+	ext_surface_scale_target,
 #else
+	NULL,
+	NULL,
 	NULL,
 	NULL,
 #endif
@@ -1157,15 +1193,21 @@ static uint32_t amiga_window_copy_status(const zz_amiga *a)
 		(a->base + REG_ZZ_AAR_WINDOW_COPY_STATUS);
 }
 
+/* A Picasso96 screen shown by the attached card. board_attach found the
+ * Zorro III ConfigDev; P96 reports the start of its VRAM, not the
+ * AutoConfig base of the registers. */
+static int amiga_screen_on_card(const zz_amiga *a, const void *screen_board_mem_base)
+{
+	return zz.attached && a->size > ZZ9K_AMIGA_MEMORY_OFFSET &&
+		(uintptr_t)screen_board_mem_base == a->base + ZZ9K_AMIGA_MEMORY_OFFSET;
+}
+
 static LONG ext_surface_can_copy(const void *src, const void *screen_board_mem_base)
 {
 	zz_amiga *a = zz.board.user;
 	uint32_t from;
 
-	/* board_attach found the Zorro III ConfigDev. P96 reports the
-	 * start of its VRAM, not the AutoConfig base of the registers. */
-	if (!zz.attached || a->size <= ZZ9K_AMIGA_MEMORY_OFFSET ||
-	    (uintptr_t)screen_board_mem_base != a->base + ZZ9K_AMIGA_MEMORY_OFFSET)
+	if (!amiga_screen_on_card(a, screen_board_mem_base))
 		return AAR_E_NOSYS;
 	if (amiga_token(a, src, 1u, &from) != AAR_OK ||
 	    from < ZZ9K_AMIGA_MEMORY_OFFSET)
@@ -1221,6 +1263,67 @@ static LONG ext_surface_copy(const void *src, ULONG src_pitch, void *dst,
 		return AAR_E_NOSYS;
 	return status == (ZZ_AAR_WINDOW_COPY_MAGIC | ZZ_AAR_WINDOW_COPY_OK) ?
 		AAR_OK : AAR_E_INVAL;
+}
+
+/* The scale target command: the copy registers carry the source, the
+ * rectangle's first byte, its pitch and its width in bytes; the row count,
+ * written to its own register, commits it. Firmware without the command
+ * reads zero at that register. */
+static LONG ext_surface_scale_target(const void *src, void *dst, ULONG dst_pitch,
+				     ULONG row_bytes, ULONG rows)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t from, to = 0u, status;
+	uintptr_t base;
+
+	if (!zz.attached)
+		return AAR_E_NOSYS;
+	if (rows > 4096u || (rows != 0u && (row_bytes == 0u || row_bytes > 16384u ||
+					    dst_pitch < row_bytes ||
+					    dst_pitch > UINT16_MAX)))
+		return AAR_E_INVAL;
+	if (amiga_token(a, src, 1u, &from) != AAR_OK || from < ZZ9K_AMIGA_MEMORY_OFFSET ||
+	    (rows != 0u &&
+	     (amiga_token(a, dst, (rows - 1u) * dst_pitch + row_bytes, &to) != AAR_OK ||
+	      to < ZZ9K_AMIGA_MEMORY_OFFSET)))
+		return AAR_E_INVAL;
+	base = a->base;
+	Forbid();
+	status = *(volatile uint32_t *)(uintptr_t)(base + REG_ZZ_AAR_SCALE_TARGET);
+	if ((status & 0xffff0000u) == ZZ_AAR_SCALE_TARGET_MAGIC) {
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_HI, (uint16_t)(from >> 16));
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_SRC_LO, (uint16_t)from);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_HI, (uint16_t)(to >> 16));
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_LO, (uint16_t)to);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_DST_PITCH, (uint16_t)dst_pitch);
+		amiga_window_copy_word(base, REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES, (uint16_t)row_bytes);
+		amiga_window_copy_word(base, REG_ZZ_AAR_SCALE_TARGET, (uint16_t)rows);
+		status = *(volatile uint32_t *)(uintptr_t)(base + REG_ZZ_AAR_SCALE_TARGET);
+	}
+	Permit();
+	if ((status & 0xffff0000u) != ZZ_AAR_SCALE_TARGET_MAGIC)
+		return AAR_E_NOSYS;
+	return status == (ZZ_AAR_SCALE_TARGET_MAGIC | ZZ_AAR_SCALE_TARGET_OK) ?
+		AAR_OK : AAR_E_INVAL;
+}
+
+/* One aligned 32-bit read and no lock: the register only reports. A Zorro II
+ * card is never attached (board_attach looks for the Zorro III ConfigDev),
+ * and the firmware answers zero there, as older firmware does. */
+static LONG ext_scanout_blank_in(const void *screen_board_mem_base, ULONG *us)
+{
+	zz_amiga *a = zz.board.user;
+	uint32_t value;
+
+	*us = 0u;
+	if (!amiga_screen_on_card(a, screen_board_mem_base))
+		return AAR_E_NOSYS;
+	value = *(volatile uint32_t *)(uintptr_t)(a->base + REG_ZZ_AAR_SCANOUT_BLANK);
+	if ((value & 0xffff0000u) != ZZ_AAR_SCANOUT_BLANK_MAGIC ||
+	    (value & 0xffffu) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN)
+		return AAR_E_NOSYS;
+	*us = value & 0xffffu;
+	return AAR_OK;
 }
 
 /* One allocation of the card's shared heap (zz9k.library ZZ9KAllocShared, the

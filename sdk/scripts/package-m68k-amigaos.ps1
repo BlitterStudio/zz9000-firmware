@@ -149,6 +149,7 @@ Get-ChildItem -LiteralPath $DescriptorDirectory -Filter *.dtid -File |
 Copy-One "build/zz9k-smoke" "C/zz9k-smoke"
 Copy-One "build/zz9k-surface-info" "C/zz9k-surface-info"
 Copy-One "build/zz9k-palette" "C/zz9k-palette"
+Copy-One "build/zz9k-blockstore" "C/zz9k-blockstore"
 Copy-One "build/zz9k-fbtest" "C/zz9k-fbtest"
 Copy-One "build/zz9k-scaletest" "C/zz9k-scaletest"
 Copy-One "build/zz9k-mediaout" "C/zz9k-mediaout"
@@ -214,6 +215,7 @@ $GuideSpecs = @(
   "docs/zz9k-library.md:zz9k-library",
   "docs/zz9k-zorro2-services.md:zz9k-zorro2-services",
   "docs/zz9k-voice.md:zz9k-voice",
+  "docs/zz9k-blockstore.md:zz9k-blockstore",
   "docs/zz9k-media-output.md:zz9k-media-output",
   "docs/zz9k-media-subpicture.md:zz9k-media-subpicture",
   "docs/zz9k-picture-datatype.md:zz9k-picture-datatype",

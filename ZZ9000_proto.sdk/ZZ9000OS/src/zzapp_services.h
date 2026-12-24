@@ -25,6 +25,7 @@ struct aar_menu_entry;
 struct aar_present_result;
 struct aar_sockaddr;
 struct aar_pollfd;
+struct aar_block_info;
 struct zzapp_rec;
 
 /* SDK status numbers. Match sdk_mailbox.h; guarded so either include order works. */
@@ -177,6 +178,41 @@ int zzapp_svc_net_poll(struct aar_pollfd *fds, uint32_t n, uint32_t timeout_us,
 int zzapp_svc_net_resolve(const char *host, uint32_t family,
 			  struct aar_sockaddr *out, uint32_t max,
 			  uint32_t *out_n);
+/* AAR_GROUP_BLOCK (spec 8.11): the stores are on core 0's SD card
+ * (block_store.h). Each call is one request on the app's channel, parked
+ * until core 0 completed it; a stop ends the wait with AAR_E_IO. The async
+ * calls return at once with the ticket, and the transfer runs on core 0. */
+int zzapp_svc_block_list(struct aar_block_info *out, uint32_t max,
+			 uint32_t *out_n);
+int zzapp_svc_block_open(const char *name, uint32_t mode,
+			 struct aar_block_info *info);
+int zzapp_svc_block_close(int id);
+int zzapp_svc_block_read(int id, uint64_t sector, uint32_t count, void *buf);
+int zzapp_svc_block_write(int id, uint64_t sector, uint32_t count,
+			  const void *buf);
+int zzapp_svc_block_flush(int id);
+int zzapp_svc_block_read_async(int id, uint64_t sector, uint32_t count,
+			       void *buf, uint32_t *ticket);
+int zzapp_svc_block_write_async(int id, uint64_t sector, uint32_t count,
+				const void *buf, uint32_t *ticket);
+int zzapp_svc_block_collect(uint32_t ticket, int32_t *status);
+/* 1 when the SD card holds a FAT volume the stores can live on. */
+int zzapp_services_block_available(void);
+/* The block-store jobs (block_store_job.h). Core 0: the next channel that
+ * needs a job, *kind BLOCK_JOB_CHANNEL for a posted request or
+ * BLOCK_JOB_RELEASE for an ended app's stores; 0 when none does. Never
+ * touches the card. */
+int zzapp_services_block_next(uint32_t *kind, uint32_t *channel);
+/* The app whose request is posted on `channel`, or ZZAPP_PID_NONE. */
+uint32_t zzapp_services_block_owner(uint32_t channel);
+/* Core 1, in the job: runs the channel's posted request and publishes the
+ * reply; closes (and flushes) an ended app's stores and frees its channel. */
+void zzapp_services_block_execute(uint32_t channel);
+void zzapp_services_block_release(uint32_t channel);
+/* Core 0: core 1 faulted in the channel's request job; the request ends
+ * with AAR_E_IO. */
+void zzapp_services_block_fail(uint32_t channel);
+
 /* API 0.6 file comments: parked requests like the above, the comment in the
  * native bytes (at most AAR_FILE_COMMENT_MAX, no NUL, no terminator written).
  * get_comment copies min(bytes, length), sets *out_n to the full length and
@@ -247,6 +283,9 @@ int zzapp_svc_display_modes(struct aar_display_mode *out, uint32_t max,
 			    uint32_t *out_n);
 int zzapp_svc_display_resize(uint32_t surface_id, uint32_t w, uint32_t h,
 			     struct aar_surface *out);
+/* 1 when [address, address + bytes) of the current app touches a mapping of
+ * its display's buffers, which display_resize revokes. */
+int zzapp_svc_display_grant_overlaps(uint32_t address, uint32_t bytes);
 int zzapp_svc_display_set_title(uint32_t surface_id, const char *title);
 int zzapp_svc_display_set_menu(uint32_t surface_id,
 			       const struct aar_menu_entry *entries,
@@ -261,6 +300,9 @@ int zzapp_svc_display_present_poll(struct aar_present_result *out);
 int zzapp_svc_event_poll(struct aar_event *out, uint32_t max, uint32_t *out_n);
 int zzapp_svc_audio_open(uint32_t rate, uint32_t channels, struct aar_audio *out);
 int zzapp_svc_audio_close(void);
+/* aar_audio_get_stats: the ring's underrun word (spec 8.4). */
+struct aar_audio_stats;
+int zzapp_svc_audio_stats(struct aar_audio_stats *out);
 /* Console output is appended to a firmware ring and goes out as one
  * outstanding AAR_OP_CONSOLE_WRITE at a time; input is an AAR_OP_CONSOLE_READ
  * request. */
@@ -285,6 +327,18 @@ int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 void zzapp_services_display_mailbox_end(int latched);
 /* Strict-presentation acknowledgement after core 0 re-points VDMA. */
 void zzapp_services_display_vblank(uint32_t scanout_address);
+/* Core 0, REG_ZZ_AAR_SCALE_TARGET: records the rectangle of a Picasso96
+ * screen bitmap into which the card draws each frame of the scaled display
+ * whose client surface starts at target->src (aar_card_scale.h). Rows 0
+ * drops the one recorded for that source. The bind of the next display on
+ * that surface takes it. Returns 1. */
+struct aar_scale_target;
+int zzapp_services_scale_target(const struct aar_scale_target *target);
+/* Core 0, at an Amiga reset: no client names anything any more. */
+void zzapp_services_scale_targets_drop(void);
+/* Core 0 at boot, before core 1 starts: P96 VRAM is mapped non-cacheable at
+ * P96_VRAM_NC_ALIAS (memorymap.h); card-drawn scaled presents write there. */
+void zzapp_services_vram_nc_alias_ready(void);
 /* Core 0 calls this only while core 1 is halted in cold reset. */
 void zzapp_services_reset_core1_lock(void);
 

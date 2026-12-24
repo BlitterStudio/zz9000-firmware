@@ -96,6 +96,18 @@
 #define HOST_VISIBLE_HEAP_SIZE \
     (HOST_VISIBLE_HEAP_END - HOST_VISIBLE_HEAP_ADDRESS)
 
+// P96 VRAM a second time, Normal non-cacheable, at virtual addresses in the
+// PL GP0 window that no PL slave decodes (the design's slaves sit at
+// 0x43C00000). Whole 1 MB sections from Z3_P96_VRAM_ADDRESS up to the one
+// holding Z3_P96_VRAM_END, mapped at boot by mmu_section_alias_ddr_noncacheable.
+// Scaled presents and window copies into scanout use this alias so stores
+// reach DDR without waiting for L2 eviction (docs/app-runtime.md).
+#define P96_VRAM_NC_ALIAS_ADDRESS   0x60000000
+#define P96_VRAM_NC_ALIAS_BYTES \
+    (((Z3_P96_VRAM_END - Z3_P96_VRAM_ADDRESS) + 0x000FFFFF) & ~0x000FFFFF)
+#define P96_VRAM_NC_ALIAS(arm_address) \
+    ((arm_address) - Z3_P96_VRAM_ADDRESS + P96_VRAM_NC_ALIAS_ADDRESS)
+
 #if Z3_P96_VRAM_END != HOST_VISIBLE_HEAP_ADDRESS || \
     HOST_VISIBLE_HEAP_END != 0x08200000
 #error "P96 VRAM and the host-visible heap must tile the aperture below the firmware image"

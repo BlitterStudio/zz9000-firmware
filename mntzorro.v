@@ -738,6 +738,10 @@ module MNTZorro_v0_1_S00_AXI
   reg [31:0] z3_read_addr;
   reg [15:0] z3_read_data;
   reg z3_fcs_state;
+  // The cycle the FSM is working on has ended on the bus: /FCS is high, or
+  // was high since the FSM left idle and another cycle has begun since.
+  reg z3_cycle_lost = 0;
+  wire z3_cycle_over = z3_fcs_state || z3_cycle_lost;
   reg z3_end_cycle;
 
   reg z3addr_in_ram;
@@ -2261,6 +2265,23 @@ module MNTZorro_v0_1_S00_AXI
     videocap_control_live_event <= 1'b0;
     videocap_control_zorro_event <= 1'b0;
     video_control_axi_strobe_d <= axi_reg2[31];
+`ifdef ZORRO3
+    // A master can abandon a cycle: /FCS rises before DTACK. The bus may
+    // carry the next cycle, possibly another card's, before the FSM is back
+    // in idle, so the drivers go off here and DTACK is held off after the
+    // case. A state that has not issued its access yet drops it, because
+    // address, data and strobes now belong to the next cycle. An access
+    // already handed to m00 or the ARM runs to its end first.
+    // z3_fcs_state is one clock behind the data registers, so a write issued
+    // in the very clock before it changes can carry data from after /FCS
+    // rose, at the abandoned address. Delaying the data as well would cost
+    // every write a clock of data setup, so that clock stays open.
+    // Z3_IDLE and Z3_CONFIGURING clear z3_cycle_lost.
+    if (z3_fcs_state == 1)
+      z3_cycle_lost <= 1;
+    if (z3_cycle_over)
+      dataout_z3 <= 0;
+`endif
     if (z_reset) begin
       zorro_state <= RESET;
     end
@@ -2459,7 +2480,9 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_AUTOCONF_WRITE: begin
-          if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_CONFIGURING;
+          end else if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
             dtack <= 1;
             zorro_state <= Z3_DTACK;
             casex (z3addr[15:0])
@@ -2482,6 +2505,7 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_CONFIGURING: begin
+          z3_cycle_lost <= 0;
           if (z_cfgin && z3addr_autoconfig) begin
             if (zorro_read) begin
               // autoconfig ROM
@@ -2507,7 +2531,7 @@ module MNTZorro_v0_1_S00_AXI
             dtack <= 0;
           end
 
-          if (z3_fcs_state == 1) begin
+          if (z3_cycle_over) begin
             dtack <= 0;
             dataout_z3 <= 0;
             slaven <= 0;
@@ -2806,7 +2830,11 @@ module MNTZorro_v0_1_S00_AXI
             zorro_write_capture_bytes <= {~znUDS_sync[2],~znLDS_sync[2]}; // FIXME was 1
             zorro_write_capture_data <= zdata_in_sync;
 
-            if (last_addr<'h10000)
+            // Registers go to the ARM, and so do writes to the receive
+            // window and the boot ROM, which it drops. The transmit and
+            // SD/USB windows and the frame buffer are written to DDR here,
+            // as on Zorro III.
+            if (last_addr<'h8000)
               zorro_state <= WAIT_WRITE2;
             else
               zorro_state <= WAIT_WRITE_DMA_Z2;
@@ -2827,7 +2855,14 @@ module MNTZorro_v0_1_S00_AXI
             else
               m00_axi_wstrb_z3 <= {2'b0,zorro_write_capture_bytes[0],zorro_write_capture_bytes[1]};
 
-            m00_axi_awaddr_z3  <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
+            // same window mapping as the reads in WAIT_READ
+            if (last_addr>='ha000 && last_addr<'h10000)
+              m00_axi_awaddr_z3 <= (`USB_BLOCK_STORAGE_ADDRESS - 32'ha000) + {last_addr[23:2],2'b00};
+            else
+            if (last_addr>='h8000 && last_addr<'ha000)
+              m00_axi_awaddr_z3 <= (`TX_FRAME_ADDRESS - 32'h8000) + {last_addr[23:2],2'b00};
+            else
+              m00_axi_awaddr_z3 <= (last_addr+`ARM_MEMORY_START)&'hfffffc;
             m00_axi_wdata_z3   <= {zorro_write_capture_data[7:0],zorro_write_capture_data[15:8],zorro_write_capture_data[7:0],zorro_write_capture_data[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;
@@ -2903,7 +2938,9 @@ module MNTZorro_v0_1_S00_AXI
         // =========================================================================
 
         Z3_REGWRITE_PRE: begin
-          if (z3_ds1) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (z3_ds1) begin
             regdata_in <= z3_din_low_s2;
             z3addr_regpart <= (z3addr[15:0])|16'h2;
             zorro_state <= Z3_REGWRITE;
@@ -2922,6 +2959,7 @@ module MNTZorro_v0_1_S00_AXI
 
         Z3_IDLE: begin
           dtack_counter <= 0;
+          z3_cycle_lost <= 0;
 
           if (z3_fcs_state==0) begin
             // falling edge of /FCS
@@ -2963,8 +3001,12 @@ module MNTZorro_v0_1_S00_AXI
               zorro_state <= Z3_WRITE_PRE;
             end else if (z3addr_in_ram && zorro_read) begin
               // read from memory
+              // Turn the drivers on here, ahead of the data: the bus
+              // transceivers take longer to change direction than to pass
+              // data, and DTACK follows the data by only one clock.
               data_z3_hi16  <= default_data;
               data_z3_low16 <= default_data;
+              dataout_z3 <= 1;
               slaven <= 1;
 
 `ifndef VARIANT_FW20
@@ -3007,11 +3049,12 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_READ_UPPER: begin
-          if (m00_writes_drained && !z_reset) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (m00_writes_drained && !z_reset) begin
             zorro_state <= Z3_READ_DELAY1;
             last_z3addr <= z3_mapped_addr;
             zorro_ram_read_request <= 1;
-            dataout_z3 <= 1;
           end
         end
 
@@ -3036,7 +3079,9 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_WRITE_PRE: begin
-          if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
             zorro_state <= Z3_WRITE_PRE2;
           end
         end
@@ -3054,7 +3099,9 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_WRITE_UPPER: begin
-          if (m00_writes_drained && !z_reset) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (m00_writes_drained && !z_reset) begin
             last_z3addr <= z3_mapped_addr;
             zorro_ram_write_bytes <= {z3_ds3,z3_ds2,z3_ds1,z3_ds0};
             zorro_ram_write_data  <= {z3_din_high_s2,z3_din_low_s2};
@@ -3079,7 +3126,9 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         WAIT_READ_DMA_Z3: begin
-          if (z3_mapped_addr>='h2000 && z3_mapped_addr<'h6000) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (z3_mapped_addr>='h2000 && z3_mapped_addr<'h6000) begin
             // receive window: answer from the read-ahead line, or fill it
             if (rxpf_valid && rxpf_select == eth_rx_frame_select &&
                 z3_mapped_addr > rxpf_last &&
@@ -3122,10 +3171,12 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_RXPF_SERVE: begin
-          if (rxpf_got > {1'b0, rxpf_idx}) begin
+          if (z3_cycle_over) begin
+            // the line keeps filling on its own and can answer later reads
+            zorro_state <= Z3_IDLE;
+          end else if (rxpf_got > {1'b0, rxpf_idx}) begin
             data_z3_hi16  <= {rxpf_buf[rxpf_idx][7:0],   rxpf_buf[rxpf_idx][15:8]};
             data_z3_low16 <= {rxpf_buf[rxpf_idx][23:16], rxpf_buf[rxpf_idx][31:24]};
-            dataout_z3 <= 1; // enable data output
             rxpf_last <= z3_mapped_addr;
             zorro_state <= Z3_RD_DTACK;
           end else if (!rxpf_valid || (!rd_out && !m00_axi_arvalid)) begin
@@ -3143,12 +3194,13 @@ module MNTZorro_v0_1_S00_AXI
             zorro_state <= Z3_RD_DTACK;
             data_z3_hi16 <= {m00_axi_rdata[7:0], m00_axi_rdata[15:8]};
             data_z3_low16 <= {m00_axi_rdata[23:16], m00_axi_rdata[31:24]};
-            dataout_z3 <= 1; // enable data output
           end
         end
 
         WAIT_WRITE_DMA_Z3: begin
-          if (m00_write_can_post && !z_reset) begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (m00_write_can_post && !z_reset) begin
             m00_axi_wstrb_z3 <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
             if (z3_mapped_addr >= 'hA000 && z3_mapped_addr < 'h10000)
               m00_axi_awaddr_z3 <= (`USB_BLOCK_STORAGE_ADDRESS - 32'hA000) + z3_mapped_addr;
@@ -3200,7 +3252,7 @@ module MNTZorro_v0_1_S00_AXI
             dtack <= 0;
           end
 
-          if (z3_fcs_state==1) begin
+          if (z3_cycle_over) begin
             dtack <= 0;
             slaven <= 0;
             dataout_z3 <= 0;
@@ -3553,6 +3605,12 @@ module MNTZorro_v0_1_S00_AXI
           sdk_last_regwrite_strobes <= {z3_ds3, z3_ds2, z3_ds1, z3_ds0};
         end
       endcase
+
+`ifdef ZORRO3
+    // no DTACK for a cycle that is over, whatever state answers it
+    if (z3_cycle_over)
+      dtack <= 0;
+`endif
 
     /* Resets have the last word.  They are applied again here, after the
      * case, so that no state's assignment in the same cycle -- a transition

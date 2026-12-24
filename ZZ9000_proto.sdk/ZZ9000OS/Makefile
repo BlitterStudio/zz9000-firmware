@@ -167,7 +167,8 @@ SIZE_OBJS = adc.o bootrom.o build_id.o fw_update.o gamma.o host_reboot.o newlib_
 # LZH, the Amiga mailbox handler, surface/card allocators): Thumb-2 at -O2.
 # No loss against ARM on the card; network downloads were faster.
 THUMB_OBJS = usb/ehci-hcd.o usb/usb.o usb/usb_storage.o usb/ehci-zynq.o \
-	bsp/xsdps.o bsp/xsdps_options.o bsp/diskio.o sd_storage.o ethernet.o \
+	bsp/xsdps.o bsp/xsdps_options.o bsp/diskio.o fat_extent.o sd_storage.o \
+	block_store.o block_store_job.o ethernet.o \
 	ethernet_mcast.o sdk_crypto.o sdk_mailbox.o card_pool.o \
 	surface_allocator.o sdk_surface.o sdk_media_profile.o zzm_minigl_host.o \
 	zzm_runtime.o
@@ -200,6 +201,8 @@ LDFLAGS += -Wl,--wrap=Xil_ICacheInvalidateRange
 # Section attribute changes also reach the core-1 template and app tables
 # (src/zzapp_as.c).
 LDFLAGS += -Wl,--wrap=Xil_SetTlbAttributes
+# Keep firmware, modules and the BSP's sleep routines in one time domain.
+LDFLAGS += -Wl,--wrap=XTime_GetTime
 
 # Libraries (order matters for --start-group)
 LIBS = $(LIBFLAC_LIB) $(LIBVORBIS_LIB) $(LIBPNG_LIB) $(ZLIB_LIB) $(LIBJPEG_TURBO_LIB) -lm -Wl,--start-group,-lxil,-lxilffs,-lgcc,-lc,--end-group
@@ -207,6 +210,7 @@ LIBS = $(LIBFLAC_LIB) $(LIBVORBIS_LIB) $(LIBPNG_LIB) $(ZLIB_LIB) $(LIBJPEG_TURBO
 # Source files
 C_SRCS = \
 	$(SRC_DIR)/main.c \
+	$(SRC_DIR)/cpu_clock.c \
 	$(SRC_DIR)/gfx.c \
 	$(SRC_DIR)/video.c \
 	$(SRC_DIR)/gamma.c \
@@ -272,7 +276,10 @@ C_SRCS = \
 	$(SRC_DIR)/usb/usb_storage.c \
 	$(SRC_DIR)/usb/usb.c \
 	$(SRC_DIR)/sd_activity_led.c \
+	$(SRC_DIR)/fat_extent.c \
 	$(SRC_DIR)/sd_storage.c \
+	$(SRC_DIR)/block_store.c \
+	$(SRC_DIR)/block_store_job.c \
 	$(SRC_DIR)/sd_boot.c \
 	$(SRC_DIR)/zz_config.c \
 	$(SRC_DIR)/fw_update.c \
@@ -364,6 +371,7 @@ C_SRCS = \
 	$(SRC_DIR)/sdk_minigl_acquire.c \
 	$(SRC_DIR)/sdk_mailbox.c \
 	$(SRC_DIR)/zzapp_services.c \
+	$(SRC_DIR)/aar_card_scale.c \
 	$(SRC_DIR)/sdk_console_encode.c \
 	$(SRC_DIR)/rfb/rfb_encode.c \
 	$(SRC_DIR)/rfb/rfb_words.c \

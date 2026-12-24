@@ -14,20 +14,20 @@ that live only in the tree.
 | `Float/rtl/float/FloatToInt.v` | `f9cb6366` | `523b3b5f` |
 | `RasterIX/CoalesceAddrGen.v` | `dd50ac29` | `1c6c4f17` |
 | `RasterIX/CoalesceFiFo.v` | `d0edf59f` | `3ca9d08d` |
-| `RasterIX/ColorBlender.v` | `4d72c911` | `1d78b4c2` |
+| `RasterIX/ColorBlender.v` | `4d72c911` | `b81d30f1` |
 | `RasterIX/ColorMixerSigned.v` | `c0d932e6` | `dcb169a4` |
 | `RasterIX/CommandParser.v` | `939e2779` | `412a2c11` |
 | `RasterIX/FramebufferClear.v` | `5f189720` | `cff4d84c` |
 | `RasterIX/InternalFramebufferCommandHandler.v` | `a65aa6d8` | `158a2588` |
 | `RasterIX/LodCalculator.v` | `044708b6` | `dba8994f` |
-| `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `121f3a55` |
+| `RasterIX/PerFragmentPipeline.v` | `c97d4567` | `bc1cb09c` |
 | `RasterIX/PixelPipeline.v` | `1762a567` | `5c449df9` |
 | `RasterIX/RasterIXCoreEF.v` | `39e661ff` | `61e12742` |
 | `RasterIX/RasterIXCoreIF.v` | `7577ff5d` | `6bdfd23c` |
 | `RasterIX/RasterIXRenderCore.v` | `90d769cf` | `75aa633d` |
 | `RasterIX/RasterIX_EF.v` | `262c31ce` | `4132273f` |
 | `RasterIX/Rasterizer.v` | `e4b674ec` | `2c2c667e` |
-| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `99744c1f` |
+| `RasterIX/RegisterAndDescriptorDefines.vh` | `43d99e63` | `cbbcb24d` |
 | `RasterIX/RegisterBank.v` | `80adf2e8` | `abb13ab7` |
 | `RasterIX/StencilClearMerge.v` | `none` | `0a1b37f8` |
 | `RasterIX/StencilOp.v` | `8ca44eb2` | `765f50b0` |
@@ -155,7 +155,8 @@ counterpart.
 ## ColorBlender select stage is nonblocking
 
 - File: `RasterIX/ColorBlender.v`
-- Patch: `patches/0009-colorblender-nonblocking-select-stage.patch`
+- Patch: the whole diff of `ColorBlender.v` is in `patches/0020-blend-equations.patch` (formerly patch 0009). Since
+  that patch the mix stage is inlined in `ColorBlender`; it samples `v00..v33` as `ColorMixer` did.
 - Evidence: the `ef-stress` xsim scene (overlapping depth-tested block-
   textured triangles, then a `ZERO,SRC_COLOR` lightmap pass) rendered 1,756
   pixels with the destination colour of the pixel to their right, all along
@@ -470,8 +471,9 @@ reordering, seeds 1-4).
   bytes whose components were enabled.
 - Change: the EF core drives the write strobes from the reduced per-component strobe, G for the high byte and B
   for the low byte, as the EF did before. A mask without R, G and B still writes nothing.
-- Verification: the `ef-mask` scene (G-only and B-only masks) renders its reference frame again; with the
-  upstream `&` it rendered only the clear colour.
+- Since the colour mask change below, the render core sets every component's strobe when any of red, green and
+  blue is enabled, so the two byte strobes of a pixel are always equal and a partial mask no longer writes one
+  byte. The EF core's wiring is unchanged.
 
 ## Upstream changes of 3e2ee5a that replace local changes
 
@@ -830,7 +832,7 @@ reordering, seeds 1-4).
   and the join instead of through the filter's own delay and a register stage behind the join: the same shift-register
   bits as before plus a few, where registers of the fragment's width would have cost hundreds of flip-flops.
   The TMU is eighteen cycles deep, twenty for a trilinear fragment. (5) The wrapper's CSR `0x58` reports bit 3
-  `TRILINEAR`; `VERSION` stays `0x00020004`, since the bit is read, not assumed.
+  `TRILINEAR`; clients check this bit independently of `VERSION`.
 - Default behaviour: bit 30 is clear after configuration, every level, texel and fragment is that of the tree before
   this patch, a few cycles later. Firmware sets the bit only when CSR `0x58` reports `TRILINEAR` and `LOD`.
 - Verification: `test/rasterix/run_lod_calculator_sim.sh` (Verilator) checks the level, the weight and the
@@ -868,3 +870,94 @@ reordering, seeds 1-4).
   `LINEAR_MIPMAP_LINEAR` and eight with `NEAREST_MIPMAP_LINEAR`, matched the CPU frame within one RGB565 step in
   all 256 samples (see `docs/minigl-module.md`).
 
+## Blend equations
+
+- Files: `RasterIX/ColorBlender.v`, `PerFragmentPipeline.v`, `RegisterAndDescriptorDefines.vh`.
+- Patch: `patches/0020-blend-equations.patch` (the whole diff of `ColorBlender.v`, which also holds the nonblocking
+  select stage of the former patch 0009). `PerFragmentPipeline.v` is in patch 0012 and
+  `RegisterAndDescriptorDefines.vh` in patch 0016, which hold their whole file diffs.
+- Hazard: upstream blends only with `GL_FUNC_ADD`. GL 1.4 (and `EXT_blend_minmax`, `EXT_blend_subtract`) adds
+  `GL_FUNC_SUBTRACT`, `GL_FUNC_REVERSE_SUBTRACT`, `GL_MIN` and `GL_MAX`, so every draw that blends with one of them
+  ran on the CPU. GLBench's Demo Party draws seven such quads a frame (copper bars with `GL_MAX`, dark glass with
+  `GL_FUNC_REVERSE_SUBTRACT`), and they cost most of its card CPU time at 1920x1080.
+- Change: (1) Bits 11:9 of the `FEATURE_ENABLE` render config are the equation (`BLEND_EQUATION_*`: 0 `ADD`, 1
+  `SUBTRACT`, 2 `REVERSE_SUBTRACT`, 3 `MIN`, 4 `MAX`; 5 to 7 add). The register already reaches the fragment
+  pipeline, so no register or command word is added. (2) `ColorBlender` inlines the two stages of `ColorMixer`
+  (products, then the sum) and keeps its formula for the sum, `(A * B + C * D + 255) >> 8` saturated at 255.
+  `SUBTRACT` takes `(A * B - C * D + 255) >> 8`, or 0 when `C * D > A * B`, and `REVERSE_SUBTRACT` exchanges the
+  two products; the operation travels with the fragment through the product stage. (3) For `MIN` and `MAX` the
+  select stage sets A to 1.0, B to the smaller or larger of source and destination per channel and C to zero, so
+  the sum gives that value exactly; the factors are not used, as in GL. The module stays three cycles deep and
+  `ColorMixer` is unchanged (`ColorInterpolator` still uses it).
+- Default behaviour: the bits are zero after configuration, which is `ADD`, and `ADD` computes what it did before:
+  `test/rasterix/run_color_blender_sim.sh` run against the previous `ColorBlender` (with an unused equation port
+  added) finds no difference in any `ADD` case. The wrapper reports bit 5 (`BLEND_EQUATION`) of CSR `0x58`; firmware
+  sets the bits only then, and only while blending is enabled.
+- Verification: `test/rasterix/run_color_blender_sim.sh` (Verilator) streams 39,680 fragments with random
+  clock-enable gaps through every valid factor pair under `ADD`, `SUBTRACT` and `REVERSE_SUBTRACT`, through `MIN`,
+  `MAX`, the unused codes 5 to 7 and blending off, against an integer model. Mutations that compute
+  `REVERSE_SUBTRACT` as `SUBTRACT`, swap `MIN` for `MAX`, drop the clamp at zero or drop the rounding constant of a
+  difference each fail it. The `blend_equation` capture scene replays in xsim within one RGB565 step of the CPU frame
+  except 4 pixels (see `test/rix_xsim/README.md`), and `blended_quad` stays bit-exact. `run_tp_scenes.py --expect
+  refs/frames.sha256` (latency 2) passes all 22 scenes; the 21 with a digest render exactly that frame.
+- Cost: the timing sweep of `5e064172` (Vivado 2018.3, stencil builds) passed for zorro3-aga (C28) on `Default`
+  and for zorro3 (E7M) on `Explore` (`Default` missed the pixel-clock floor at -0.071 ns there). The trilinear rows
+  are the E7M and C28 builds of the section above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 with trilinear (`ExtraTimingOpt`) | 33,750 | 46,320 | 12,663 (95.21%) | 87 | 79.5 | 0.265 ns | | 0.208 ns |
+  | C28 with blend equations (`Default`) | 33,983 | 46,352 | 12,939 (97.29%) | 87 | 79.5 | 0.100 ns | 0.177 ns | 0.100 ns |
+  | E7M with trilinear | 33,809 | 46,318 | 12,927 (97.20%) | 87 | 79.5 | 0.322 ns | | 0.157 ns |
+  | E7M with blend equations (`Explore`) | 33,904 | 46,358 | 12,818 (96.38%) | 87 | 79.5 | 0.261 ns | 0.112 ns | 0.112 ns |
+
+  `ColorBlender` is 212 LUTs, 60 registers and 6 DSPs in both builds, and the RasterIX instance is 12,582 LUTs and
+  13,753 registers (C28; 12,485 and 13,719 in the E7M trilinear build). The worst `clk_fpga_0` path of the C28
+  build lies in the AXI protocol converter between `S_AXI_HP3` and the interconnect (`axi_interconnect_4`), not
+  in RasterIX; the blender's longest path ends at its select-stage registers and comes from the fragment FIFO's
+  ready logic, as before.
+
+
+## Colour mask per component
+
+- Files: `RasterIX/PerFragmentPipeline.v`, `RasterIX/RasterIXRenderCore.v`.
+- Patch: `patches/0012-ef-stencil-write-mask.patch`, which holds the whole diffs of both files.
+- Hazard: the render core turned the colour mask into one write strobe per component, and the EF core writes the
+  RGB565 pixel with two byte strobes: green's for the high byte and blue's for the low byte (see "EF colour writes
+  keep byte strobes"). Red, green and blue share those bytes, so a mask that keeps some of them and writes others
+  is not exact: with green masked, red was not written either, and with only red enabled nothing was. MiniGL kept
+  every draw with such a mask on the CPU; GLBench's `fill.colormask` (green off) and the red/cyan glasses of its
+  swarm scene are such draws.
+- Change: (1) The per-fragment pipeline keeps the destination colour beside the blend (a three-cycle delay of
+  the colour the pipeline already reads) and, in its write-back stage, takes each component the mask disables from
+  the destination and each one it enables from the blended or logic-op result. (2) The render core reads the
+  destination when blending is on, as before, or when the mask enables some of red, green and blue but not all of
+  them. (3) Every component's write strobe is set when any of red, green and blue is enabled, so the pixel is
+  written whole or not at all. The alpha bit does not count: RGB565 stores no alpha. RGB565 expands to the
+  pipeline's 8 bits by repeating the high bits and narrows by truncation, so a kept component returns to the
+  framebuffer unchanged.
+- Default behaviour: a mask with red, green and blue all on or all off writes what it did before, and reads the
+  destination only when blending is on. Clears do not go through the per-fragment pipeline: one with a partial
+  mask now writes the whole pixel instead of the strobe bytes, and MiniGL keeps such clears on the CPU as before.
+  The wrapper reports bit 6 (`COLOR_MASK`) of CSR `0x58`; MiniGL sends a partial mask only then.
+- Verification: `test/rasterix/run_per_fragment_mask_sim.sh` (Verilator) streams 6,144 fragments with random
+  clock-enable gaps through all sixteen masks under blending off, `ONE, ZERO` and `ONE, ONE` adds, `MIN`, `MAX`
+  and the `XOR` logic op, against an integer model; the previous `PerFragmentPipeline.v` fails 3,484 of them. The
+  `ef-mask` scene (green alone and blue alone over the byte-asymmetric clear) matches its analytic reference, now
+  written for kept components, in every pixel, and every scene fails if a colour write has the byte strobes `01`
+  or `10`. Under `run_tp_scenes.py --expect refs/frames.sha256` the other 20 scenes with a digest render their
+  frames unchanged. The
+  `color_mask` capture scene replays within one RGB565 step of the CPU frame (see `test/rix_xsim/README.md`).
+- Cost: the timing sweep of `c4f42ed2` (Vivado 2018.3, stencil builds) passed for zorro3-aga (C28) on
+  `ExtraNetDelay_high` (`Default`, `Explore` and `ExtraTimingOpt` missed the pixel-clock floor) and for zorro3 (E7M)
+  on `Explore`. The blend-equation rows are the builds of the section above:
+
+  | Build | LUTs | Registers | Slices | DSPs | Block RAM | `clk_fpga_0` setup | Pixel setup | Overall setup |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | C28 with blend equations (`Default`) | 33,983 | 46,352 | 12,939 (97.29%) | 87 | 79.5 | 0.100 ns | 0.177 ns | 0.100 ns |
+  | C28 with the colour mask (`ExtraNetDelay_high`) | 33,890 | 46,351 | 12,921 (97.15%) | 87 | 79.5 | 0.467 ns | 0.136 ns | 0.136 ns |
+  | E7M with blend equations (`Explore`) | 33,904 | 46,358 | 12,818 (96.38%) | 87 | 79.5 | 0.261 ns | 0.112 ns | 0.112 ns |
+  | E7M with the colour mask (`Explore`) | 33,856 | 46,356 | 12,801 (96.25%) | 87 | 79.5 | 0.292 ns | 0.158 ns | 0.158 ns |
+
+  The RasterIX instance is 12,550 LUTs and 13,751 registers in the C28 build (12,582 and 13,753 with blend
+  equations): the destination delay costs no measurable logic, and the totals move by placement noise.

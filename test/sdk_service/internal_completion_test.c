@@ -180,6 +180,12 @@ static void test_other_internal_producers_keep_their_routes(void)
 	CHECK(rec.fw_failed == 1 && rec.ax_refill == 0);
 	dispatch((uint16_t)TASKQ_OP_ZZM_LOAD, SDK_STATUS_OK, 0, 0);
 	CHECK(rec.zzm_load == 1 && rec.ax_refill == 0);
+	/* A block-store job gives the SD card back by its slot; it is not
+	 * the AX refill. */
+	dispatch((uint16_t)TASKQ_OP_BSTORE, SDK_STATUS_OK, 0, 0);
+	CHECK(rec.ax_refill == 0 && rec.fw_retire == 0 && rec.zzm_load == 0);
+	dispatch((uint16_t)TASKQ_OP_BSTORE, SDK_STATUS_INTERNAL_ERROR, 0, 0);
+	CHECK(rec.ax_refill == 0 && rec.fw_failed == 0);
 }
 
 int main(void)

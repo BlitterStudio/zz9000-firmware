@@ -59,6 +59,7 @@ struct SDKDVDTSDemux {
 	/* Its continuity counter was already checked. */
 	uint8_t cc_done;
 	uint8_t have_pmt;
+	uint16_t private_count; /* Candidate PIDs retained in section. */
 	uint16_t pmt_pid;
 	uint16_t program;
 	uint8_t section_open;
