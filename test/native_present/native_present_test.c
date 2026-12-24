@@ -95,6 +95,8 @@ static void blank_with(int vdma_ok)
 	uint32_t address = visible;
 	int ours = native_present_blank_begin(visible, &address);
 
+	/* Core 1 must not start flipping before the outcome is known. */
+	CHECK(locked);
 	if (vdma_ok)
 		scanned = address;
 	native_present_blank_end(ours, vdma_ok);
@@ -335,6 +337,21 @@ static void test_larger_pages_wait_for_the_display(void)
 	finish();
 }
 
+static void test_mode_change_at_the_same_address(void)
+{
+	start();
+	draw(95);
+	blank();
+	CHECK(scanned != FRONT);
+	visible_pitch = PITCH * 2U;
+	visible_rows = ROWS / 2U;
+	blank();
+	CHECK(scanned == FRONT);
+	visible_pitch = PITCH;
+	visible_rows = ROWS;
+	finish();
+}
+
 static void test_random_everything(void)
 {
 	int i;
@@ -428,6 +445,7 @@ int main(void)
 	test_present_right_after_a_settle();
 	test_pages_stay_until_the_display_left();
 	test_larger_pages_wait_for_the_display();
+	test_mode_change_at_the_same_address();
 	test_random_everything();
 	test_refusals();
 	test_reset();

@@ -200,13 +200,14 @@ void native_present_service(void)
 
 int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
 {
-    if (!present.active)
-        return 0;
+    uint32_t visible, pitch, rows;
+
     sdk_smp_lock_acquire(&present.lock);
-    if (!present.active || normal_scanout != present.page[0]) {
-        sdk_smp_lock_release(&present.lock);
+    if (!present.active || normal_scanout != present.page[0] ||
+        !video_native_front(&visible, &pitch, &rows) ||
+        visible != present.page[0] || pitch != present.pitch ||
+        pitch * rows != present.bytes)
         return 0;
-    }
     *scanout = present.pending ? present.pending : present.shown;
     return 1;
 }
@@ -218,9 +219,11 @@ void native_present_blank_end(int ours, int latched)
     if (!ours) {
         if (latched && present.scanned) {
             present.scanned = 0U;
-            if (present.release)
-                present_wake_core1();
+            wake = present.release != 0U;
         }
+        sdk_smp_lock_release(&present.lock);
+        if (wake)
+            present_wake_core1();
         return;
     }
     if (latched) {

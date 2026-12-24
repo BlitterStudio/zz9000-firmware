@@ -33,9 +33,9 @@ void native_present_end(void);
 void native_present_service(void);
 
 /* Vblank interrupt. begin returns 1 with the address to scan when the pages
- * own the display. end must follow every blank that programs the VDMA: `ours`
- * is what begin returned, or 0, and `latched` whether the VDMA took the
- * address, which may be another display's. */
+ * own the display. Both belong around every programming of the VDMA, also for
+ * another display (`normal_scanout` 0): core 1 is locked out in between. `ours`
+ * is what begin returned and `latched` whether the VDMA took the address. */
 int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout);
 void native_present_blank_end(int ours, int latched);
 /* Amiga reset: the display goes back to P96's bitmap at once. */

@@ -992,7 +992,7 @@ void isr_video(void *dummy) {
 	uint32_t videocap_live_words = 0U;
 	uint32_t scanout_address;
 	int mailbox_scanout;
-	int native_scanout = 0;
+	int native_scanout;
 	int latched;
 
 	if ((live_raw & MNTZORRO_REG2_LIVE_GEOMETRY_MASK) ==
@@ -1076,9 +1076,9 @@ void isr_video(void *dummy) {
 			mailbox_scanout =
 				zzapp_services_display_mailbox_begin(scanout_address,
 								     &scanout_address);
-			native_scanout = !mailbox_scanout &&
-				native_present_blank_begin(scanout_address,
-							   &scanout_address);
+			native_scanout = native_present_blank_begin(
+				mailbox_scanout ? 0U : scanout_address,
+				&scanout_address);
 			latched = init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows,
 					    vs.vmode_hdiv, scanout_address) ==
 				  XST_SUCCESS;
