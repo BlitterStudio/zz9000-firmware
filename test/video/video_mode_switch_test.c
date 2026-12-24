@@ -90,11 +90,8 @@ int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
 	(void)scanout;
 	return 0;
 }
-void native_present_blank_end(int ours, int latched)
-{
-	(void)ours;
-	(void)latched;
-}
+void native_present_blank_end(int ours) { (void)ours; }
+void native_present_scanning(uint32_t address) { (void)address; }
 int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 					 uint32_t *scanout)
 {

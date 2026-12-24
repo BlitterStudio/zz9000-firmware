@@ -86,9 +86,16 @@ int card_pool_block_owned(card_pool_t *pool, uint32_t addr, uint32_t length,
 	return 0;
 }
 
-void sdk_smp_lock_acquire(sdk_smp_lock_t *l) { (void)l; CHECK(!locked); locked = 1; }
-void sdk_smp_lock_release(sdk_smp_lock_t *l) { (void)l; CHECK(locked); locked = 0; }
+void sdk_smp_lock_acquire(sdk_smp_lock_t *l) { (void)l; locked++; }
+void sdk_smp_lock_release(sdk_smp_lock_t *l) { (void)l; CHECK(locked > 0); locked--; }
 void sdk_smp_lock_reset(sdk_smp_lock_t *l) { (void)l; locked = 0; }
+
+/* init_vdma() */
+static void vdma(uint32_t address)
+{
+	scanned = address;
+	native_present_scanning(address);
+}
 
 static void blank_with(int vdma_ok)
 {
@@ -98,8 +105,9 @@ static void blank_with(int vdma_ok)
 	/* Core 1 must not start flipping before the outcome is known. */
 	CHECK(locked);
 	if (vdma_ok)
-		scanned = address;
-	native_present_blank_end(ours, vdma_ok);
+		vdma(address);
+	CHECK(locked);
+	native_present_blank_end(ours);
 	CHECK(!locked);
 }
 static void blank(void) { blank_with(1); }
@@ -352,6 +360,28 @@ static void test_mode_change_at_the_same_address(void)
 	finish();
 }
 
+/* Setting a mode programs the bitmap at once, between two blanks. */
+static void test_mode_set_between_blanks(void)
+{
+	int i;
+
+	start();
+	draw(96);
+	blank();
+	vdma(FRONT);
+	for (i = 0; i < 4; ++i)
+		CHECK(draw((uint8_t)(97 + i)) != FRONT);
+	blank();
+	CHECK(pixel(scanned) == 100);
+	/* Without another frame, the newest one comes back. */
+	vdma(FRONT);
+	blank();
+	CHECK(scanned != FRONT && pixel(scanned) == 100);
+	vdma(FRONT);
+	finish();
+	CHECK(pixel(FRONT) == 100);
+}
+
 static void test_random_everything(void)
 {
 	int i;
@@ -374,6 +404,9 @@ static void test_random_everything(void)
 			break;
 		case 4:
 			pool_full = !pool_full;
+			break;
+		case 5:
+			vdma(visible);
 			break;
 		default:
 			if (visible == OTHER && rand() % 4 == 0)
@@ -446,6 +479,7 @@ int main(void)
 	test_pages_stay_until_the_display_left();
 	test_larger_pages_wait_for_the_display();
 	test_mode_change_at_the_same_address();
+	test_mode_set_between_blanks();
 	test_random_everything();
 	test_refusals();
 	test_reset();

@@ -45,8 +45,8 @@ static struct {
     uint32_t hidden_bytes;        /* size of the two allocated pages */
     uint32_t shown;
     uint32_t pending;
-    /* The hidden page the VDMA reads, or 0. Only a blank that confirms a new
-     * address changes it, so it outlives `active`. */
+    /* The hidden page the VDMA reads, or 0. Only programming the VDMA changes
+     * it, so it outlives `active`. */
     volatile uint32_t scanned;
     volatile uint32_t release;    /* free the pages once none is scanned */
     uint32_t idle_blanks;
@@ -212,31 +212,38 @@ int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
     return 1;
 }
 
-void native_present_blank_end(int ours, int latched)
+void native_present_blank_end(int ours)
 {
     int wake = 0;
 
-    if (!ours) {
-        if (latched && present.scanned) {
-            present.scanned = 0U;
-            wake = present.release != 0U;
-        }
-        sdk_smp_lock_release(&present.lock);
-        if (wake)
-            present_wake_core1();
-        return;
-    }
-    if (latched) {
-        if (present.pending) {
-            present.shown = present.pending;
-            present.pending = 0U;
-        }
-        present.scanned = present.shown != present.page[0] ? present.shown : 0U;
-    }
-    if (++present.idle_blanks == PRESENT_IDLE_BLANKS) {
+    if (ours && ++present.idle_blanks == PRESENT_IDLE_BLANKS) {
         present.settle_request = 1U;
         wake = 1;
     }
+    sdk_smp_lock_release(&present.lock);
+    if (wake)
+        present_wake_core1();
+}
+
+void native_present_scanning(uint32_t address)
+{
+    int wake;
+
+    sdk_smp_lock_acquire(&present.lock);
+    present.scanned = address != 0U && (address == present.page[1] ||
+                                        address == present.page[2]) ? address : 0U;
+    if (present.active) {
+        if (address == present.pending) {
+            present.shown = address;
+            present.pending = 0U;
+        } else if (address == present.page[0] && present.shown != address) {
+            /* A mode set went back to the bitmap. The hidden page is newer. */
+            if (!present.pending)
+                present.pending = present.shown;
+            present.shown = address;
+        }
+    }
+    wake = present.release && !present.scanned;
     sdk_smp_lock_release(&present.lock);
     if (wake)
         present_wake_core1();

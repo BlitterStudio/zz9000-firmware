@@ -563,6 +563,7 @@ int init_vdma(int hsize, int source_rows, int hdiv, u32 bufpos) {
 		return status;
 	}
 	vdma_scanout_address = bufpos;
+	native_present_scanning(bufpos);
 	vdma_scanout_bytes = source_rows > 0 ?
 		(u32)(source_rows - 1) * stride + line_bytes : 0U;
 	vdma_scanout_stride = stride;
@@ -1082,7 +1083,7 @@ void isr_video(void *dummy) {
 			latched = init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows,
 					    vs.vmode_hdiv, scanout_address) ==
 				  XST_SUCCESS;
-			native_present_blank_end(native_scanout, latched);
+			native_present_blank_end(native_scanout);
 			if (mailbox_scanout)
 				zzapp_services_display_mailbox_end(latched);
 			else if (latched && !native_scanout)
