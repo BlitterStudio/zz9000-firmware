@@ -2247,8 +2247,8 @@ void template_fill_rect(uint32_t color_format, uint16_t rect_x1, uint16_t rect_y
 
 			cur_byte = (inversion) ? tmpl_data[tmpl_x] ^ 0xFF : tmpl_data[tmpl_x];
 
-			while (w >= 8 && x < rect_x2) {
-				if (cur_bit == 0x80 && x < rect_x2 - 8) {
+			while (x < rect_x2) {
+				if (w >= 8 && cur_bit == 0x80 && x < rect_x2 - 8) {
 					INVERT_PIXELS;
 					x += 8;
 				}
