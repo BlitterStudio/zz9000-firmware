@@ -45,6 +45,13 @@ int minigl_platform_dma_abort(void *context);
 /* Stops the DMAC channel and RasterIX and releases the channel.  Nonzero
  * once both are stopped; it does not depend on claiming the channel again. */
 int minigl_platform_abort_graphics(void);
+/* Tear-free presents (zzm_native_present_service_t). Without the service,
+ * begin returns 0 and the rest does nothing. */
+void minigl_platform_set_native_present(const zzm_native_present_service_t *service);
+uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t bytes);
+void minigl_platform_flip_submit(uint32_t page);
+void minigl_platform_flip_settle(uint32_t address, uint32_t bytes);
+void minigl_platform_flip_end(void);
 uint64_t minigl_platform_time_us(void);
 void minigl_platform_log(const char *message);
 void minigl_platform_logf(const char *format, ...);

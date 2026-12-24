@@ -2124,6 +2124,7 @@ void mw_host_destroy(mw_ctx *c)
 
     if (!c)
         return;
+    minigl_platform_flip_end();
 #if MW_LAZY_TARGET
     c->target_deferred = 0U;
 #endif
@@ -5473,10 +5474,14 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
 
     /* Host requests bypass the per-command format sync. */
     mw_sync_active_format(c);
-    if (!minigl_raster_prepare_present())
-        return MW_STATUS_FAILED;
     uint32_t latest = c->state.target.latest;
-    if (c->framebuffer.color && c->color_rgb565[latest]) {
+    /* RasterIX wrote this frame past the caches, and reading the end of the
+     * buffer before it can have prefetched its first lines. Invalidate the
+     * presented buffer, which MW_PRESENT has already unbound. */
+    if (!c->color_rgb565[latest]) {
+        if (!minigl_raster_prepare_present())
+            return MW_STATUS_FAILED;
+    } else {
         if (c->color_direct[latest]) {
             if (!mw_buffer_cpu_visible(c, latest))
                 return MW_STATUS_FAILED;
@@ -5635,8 +5640,26 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         *written_bytes = clean_bytes;
     return MW_STATUS_OK;
 }
+
+/* Whether a present request covers a complete bitmap of `span_bytes` from its
+ * first pixel, for a program that asked for more than one buffer. */
+static int mw_present_covers_screen(const mw_ctx *c, const uint8_t *p,
+                                    uint32_t span_bytes)
+{
+    uint32_t pitch = mw_be32(p + 8);
+    uint32_t height = c->state.target.present_height;
+
+    return c->state.target.buffer_count > 1U && mw_be32(p + 20) == 1U &&
+           mw_be32(p + 12) == 0U && mw_be32(p + 16) == 0U &&
+           mw_be32(p + 24) == 0U && mw_be32(p + 28) == 0U &&
+           mw_be32(p + 32) == c->state.target.present_width &&
+           mw_be32(p + 36) == height && height != 0U &&
+           (uint64_t)pitch * height == span_bytes;
+}
+
 uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
 {
+    uint32_t page = 0U;
     uint32_t request_bytes;
     uint32_t card_offset;
     uint32_t span_bytes;
@@ -5668,9 +5691,19 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
     {
         size_t written_offset = 0U, written_bytes = 0U;
 
+        if (request_bytes >= 40U &&
+            mw_present_covers_screen(c, payload, span_bytes))
+            page = minigl_platform_flip_begin(arm, span_bytes);
+        else
+            minigl_platform_flip_settle(arm, span_bytes);
+        if (page != 0U)
+            span = (uint8_t *)(uintptr_t)page;
         status = mw_blit(c, payload, request_bytes, span, span_bytes,
                          &written_offset, &written_bytes);
-        if (status == MW_STATUS_OK && written_bytes != 0U) {
+        if (page != 0U) {
+            if (status == MW_STATUS_OK)
+                minigl_platform_flip_submit(page);
+        } else if (status == MW_STATUS_OK && written_bytes != 0U) {
             minigl_platform_cache_clean(NULL, (uintptr_t)span + written_offset,
                                         written_bytes);
             minigl_platform_barrier(NULL);
@@ -5831,6 +5864,9 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
         return MW_STATUS_FAILED;
     mw_ctx_sync_to_raster(c);
 
+    /* These read or write a bitmap directly, perhaps the one on display. */
+    if (id == MW_BLIT || id == MW_CAPTURE)
+        minigl_platform_flip_settle((uint32_t)(uintptr_t)reply, reply_capacity);
     if (id == MW_BLIT) {
         uint32_t status = mw_blit(c, request, bytes, reply, reply_capacity,
                                   NULL, NULL);

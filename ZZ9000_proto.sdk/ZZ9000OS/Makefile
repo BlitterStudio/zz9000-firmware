@@ -241,6 +241,7 @@ C_SRCS = \
 	$(SRC_DIR)/scheduler.c \
 	$(SRC_DIR)/scheduler_arm.c \
 	$(SRC_DIR)/zzm_minigl_host.c \
+	$(SRC_DIR)/native_present.c \
 	$(SRC_DIR)/scheduler_stress.c \
 	$(SRC_DIR)/sdk_smp_lock.c \
 	$(SRC_DIR)/sdk_smp_lock_arm.c \
