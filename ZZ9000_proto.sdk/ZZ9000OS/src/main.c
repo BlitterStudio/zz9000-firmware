@@ -1289,11 +1289,15 @@ int cpu_clock_services_busy(void)
 {
 	taskq_shared_t *sh = scheduler_shared();
 	static uint32_t previous_tasks, previous_gl, previous_requests;
+	static uint32_t previous_gl_poll;
 	static uint16_t previous_capture;
 	uint32_t tasks = sh->tasks_on_core1;
 	uint32_t gl = sh->minigl_packets_on_core1;
 	uint32_t requests = sdk_mailbox_request_count();
 	uint16_t capture = audio_get_rx_status();
+	/* A packet drawn on the ARM can outlast the quiet period, and the packet
+	 * count only moves when it ends. */
+	int gl_running = scheduler_minigl_running(sh, &previous_gl_poll);
 	int changed = tasks != previous_tasks || gl != previous_gl ||
 		requests != previous_requests || capture != previous_capture;
 
@@ -1301,7 +1305,7 @@ int cpu_clock_services_busy(void)
 	previous_gl = gl;
 	previous_requests = requests;
 	previous_capture = capture;
-	return changed || taskq_has_active(&sh->queue) ||
+	return changed || gl_running || taskq_has_active(&sh->queue) ||
 		zzapp_rec_next_allocated(0U) < zzapp_rec_capacity() ||
 		audio_fabric_ownership() != AUDIO_FABRIC_IDLE ||
 		sd_card_core1_owned() || usb_proxy_async_xfer_pending();
