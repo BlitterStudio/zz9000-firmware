@@ -2925,7 +2925,7 @@ void zzapp_core0_poll(void)
     uint64_t core_tick_age = core1_stamp_age_us(g_core_heartbeat);
 
     /* Only allocated records are visited: an idle card has none, and this
-     * runs on every main-loop pass. A `continue` goes on to the next one. */
+     * runs every ZORRO_HK_US (50 us). A `continue` goes on to the next one. */
     for (slot = zzapp_rec_next_allocated(0U); slot < capacity;
          slot = zzapp_rec_next_allocated(slot + 1U)) {
         zzapp_rec_host_t *host;

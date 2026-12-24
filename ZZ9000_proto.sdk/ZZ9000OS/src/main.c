@@ -472,6 +472,12 @@ static volatile uint32_t sdk_mailbox_register_events = 0;
  * (-DMAILBOX_POLL_DEADLINE_US=0) to drop the deadline scan and keep only the
  * events and the every-256th-idle-pass scan.
  */
+/* How often the service loop's housekeeping runs (see hk_last_run). */
+#ifndef ZORRO_HK_US
+#define ZORRO_HK_US 50
+#endif
+#define ZORRO_HK_TICKS (((uint64_t)ZORRO_HK_US * COUNTS_PER_SECOND) / 1000000U)
+
 #ifndef MAILBOX_POLL_DEADLINE_US
 #define MAILBOX_POLL_DEADLINE_US 250
 #endif
@@ -1729,6 +1735,17 @@ int main() {
 #endif
 	uint8_t aperture_ack_poll_divider = 0;
 	uint32_t core1_fault_reported = CORE_FAULT_NONE;
+	/* The housekeeping at the top and bottom of a pass runs on a timer, not
+	 * on every pass. A Zorro register access waits for the pass it lands in,
+	 * and with the housekeeping in every pass that was 6.7 us for a plain
+	 * register read on an A4000/68060 (2.5 us on firmware 2.9.1). Passes in
+	 * between only read the Zorro state and serve the request. */
+	XTime hk_last_run = 0;
+	int hk_saw_request = 0;
+	/* Set by a timed pass and cleared by the idle pass that has run the
+	 * background work: a timed pass that serves a request leaves it to the
+	 * next idle pass, not to the next timed one. */
+	int bg_due = 0;
 
 	while (1) {
 		/* Timer read of this pass, taken once at the top; the module
@@ -1736,7 +1753,13 @@ int main() {
 		XTime module_now;
 		int audio_scene_busy = 0;
 		int clock_work = 0;
+		int hk_due;
 
+		XTime_GetTime(&module_now);
+		hk_due = (module_now - hk_last_run) >= ZORRO_HK_TICKS;
+		if (hk_due) {
+		bg_due = 1;
+		hk_last_run = module_now;
 		watchdog_kick();
 		core1_console_drain();
 		sd_activity_led_poll();
@@ -1853,6 +1876,7 @@ int main() {
 		if (!sd_read_pending && !sd_write_pending && !fwup_pending &&
 		    host_reboot_request.phase == HOST_REBOOT_IDLE)
 			block_store_jobs_poll();
+		} /* hk_due */
 		/* MiniGL packet polling is core-1-only. */
 		u32 zstate = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 		u32 aperture_flags = sdk_aperture_runtime_flags();
@@ -3240,10 +3264,11 @@ int main() {
 				usb_proxy_poll_deferred_command();
 			/* Sideband ISO/QUERY_CAPS commands also run while a control or
 			 * bulk transfer is in flight, as realtime audio needs them. */
-			if ((!usb_proxy_pending &&
-			     usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
-			    usb_proxy_deferred_command ==
-				USB_PROXY_DEFERRED_ASYNC_XFER)
+			if (bg_due &&
+			    ((!usb_proxy_pending &&
+			      usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
+			     usb_proxy_deferred_command ==
+				USB_PROXY_DEFERRED_ASYNC_XFER))
 				usb_proxy_poll_maintenance();
 			if (usb_proxy_pending &&
 			    usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) {
@@ -3371,6 +3396,11 @@ int main() {
 						(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 0U);
 			}
 
+			/* Background work of an idle pass, once per run of the
+			 * housekeeping timer: an idle pass that only looks for events
+			 * is over before the next Zorro request has to wait for it. */
+			if (bg_due) {
+			bg_due = 0;
 			{
 				// service the ethernet state machine every 10 ms; the old
 				// idle-iteration counter left it starved for seconds
@@ -3394,6 +3424,7 @@ int main() {
 			// render the wavetable voice engine into its fabric slot
 			// and drain its command ring; no-op without a session
 			audio_voice_session_poll();
+			} /* bg_due */
 
 			if (sdk_mailbox_register_events) {
 				uint32_t events = sdk_mailbox_register_events;
@@ -3584,7 +3615,8 @@ int main() {
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post
-		 * their deferred completions EVERY iteration -- so results reach the
+		 * their deferred completions on the housekeeping timer (ZORRO_HK_US),
+		 * whether or not the pass served a request -- so results reach the
 		 * Amiga promptly even while display-load Zorro traffic keeps core 0 in
 		 * the write/read branches (exactly the contention case we offload for).
 		 * The queue is opcode-agnostic; Phase 1 feeds it the crypto service,
@@ -3592,11 +3624,14 @@ int main() {
 		 * SHORT-drain is gated on no Zorro request having been serviced this
 		 * iteration. Dormant (a cheap empty-queue scan) until core 1 is enabled.
 		 */
+		if (writereq || readreq)
+			hk_saw_request = 1;
+		if (hk_due) {
 		scheduler_core0_poll((writereq || readreq) ? 1 : 0, 0);
 		/* The voice poll only runs when no request was pending (see
 		 * above): under steady Zorro traffic it polls here, rate
 		 * limited to once per 2 ms. */
-		if (writereq || readreq) {
+		if (hk_saw_request) {
 			audio_fabric_lease_poll_busy();
 			audio_voice_session_poll_busy();
 		}
@@ -3605,6 +3640,8 @@ int main() {
 		 * (the ISR itself must not touch the single-producer queue)
 		 * and service deferred shadow frees. */
 		overlay_main_poll(video_state);
+		hk_saw_request = 0;
+		} /* hk_due */
 	}
 
 	cleanup_platform();
