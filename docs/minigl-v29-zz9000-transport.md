@@ -155,6 +155,8 @@ Probe the SDK registers before acquiring the module:
    - Bit 27 (`MW_CAP_SLOT_HANDLES`) allows each queued packet to name its
      own context and physical slot. This bit belongs to MiniGL status,
      not the global SDK capabilities. See sections 4.2 and 6.3.
+   - Bit 28 (`MW_CAP_PRESENT_SYNC`) allows `MW_PRESENT_SPAN_SYNC` in
+     `MW_PRESENT_SPAN`, see [Vertical sync](#vertical-sync).
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -538,8 +540,8 @@ firmware (`native_present.c`) gives the module a page that the display is
 not scanning, and points the VDMA at the newest finished page in the
 vertical blank. There are three pages: the Picasso96 bitmap and two the
 firmware allocates. A frame that is replaced before the next blank is never
-shown. Rendering is not limited to the refresh rate, and the wire protocol
-and the 68k library are not involved.
+shown. Rendering is not limited to the refresh rate, unless the program asks
+for [vertical sync](#vertical-sync).
 
 This needs a context with two or more buffers and a present that writes every
 byte of the visible bitmap, so a narrower frame or a bitmap with padded rows
@@ -552,8 +554,23 @@ While pages are flipping, the bitmap can be a few frames old. The newest
 frame is copied into it, and the display returns to it, after 40 blanks
 without a present, before an `MW_BLIT` or `MW_CAPTURE` that touches it, and
 when a context closes. A page is reused or freed only after a blank has
-confirmed that the VDMA reads another address. If the two pages can't be allocated, frames are
-written to the visible bitmap.
+confirmed that the VDMA reads another address. If the two pages can't be
+allocated, frames are written to the visible bitmap.
+
+#### Vertical sync
+
+With `MGLEnableSync`, the library sets bit 31 (`MW_PRESENT_SPAN_SYNC`) in the
+first payload word of `MW_PRESENT_SPAN`. While pages are flipping, core 1
+then waits before it submits a finished frame until the previous one is on
+display. Every frame is shown for at least one refresh, so a program that
+renders faster runs at the refresh rate, and a slower one isn't held back.
+The 68k waits only for its usual limit on presents in flight. The wait ends
+after 50 ms if the display has stopped showing the pages.
+
+The library sets the flag only for a context with two or more buffers and
+when capability bit 28 is present, because older firmware rejects it.
+Otherwise, and for windows and bitmaps, `MGLEnableSync` makes
+`MGLSwitchDisplay` call `glFinish`, as before.
 
 #### Indexed geometry cache (`MW_DRAW_CACHE_INDEXED`, opcode 52)
 

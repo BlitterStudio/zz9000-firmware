@@ -328,6 +328,9 @@ typedef struct zzm_native_present_service {
     void (*submit)(uint32_t page);
     void (*settle)(uint32_t address, uint32_t bytes);
     void (*end)(void);
+    /* Added later; check size. Before submit, waits until the previous frame
+     * is on display. */
+    void (*wait_shown)(void);
 } zzm_native_present_service_t;
 typedef const void *(*zzm_get_service_fn)(uint32_t id, uint32_t min_version);
 

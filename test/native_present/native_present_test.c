@@ -35,7 +35,15 @@ static uint32_t scanned = FRONT;
 static uint32_t pool_block[4];
 static int pool_full, locked;
 
-uint64_t native_present_test_time_us(void) { return clock_us += 1000U; }
+static void blank(void);
+static int blank_every_ms, ms;
+
+uint64_t native_present_test_time_us(void)
+{
+	if (blank_every_ms && ++ms % blank_every_ms == 0)
+		blank();
+	return clock_us += 1000U;
+}
 
 int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows)
 {
@@ -382,6 +390,43 @@ static void test_mode_set_between_blanks(void)
 	CHECK(pixel(FRONT) == 100);
 }
 
+/* With vertical sync every frame is shown, in order. Frames come faster and
+ * slower than the display. */
+static void test_sync_shows_every_frame(void)
+{
+	int next = 1, last = 0, i, k;
+
+	start();
+	blank_every_ms = 16;
+	for (i = 0; i < 400; ++i) {
+		uint32_t page = native_present_begin(FRONT, PITCH, ROWS);
+
+		CHECK(page != 0U && page != scanned);
+		memset((void *)(uintptr_t)page, next, BYTES);
+		for (k = i % 50; k > 0; --k)
+			(void)native_present_test_time_us();
+		native_present_wait_shown();
+		CHECK(pixel(scanned) == (uint8_t)last || last == 0);
+		native_present_submit(page);
+		last = next;
+		next = next % 250 + 1;
+	}
+	blank();
+	CHECK(pixel(scanned) == last);
+	/* Another screen in front: the wait gives up. */
+	blank_every_ms = 0;
+	draw(1);
+	clock_us = 1000000000U;
+	native_present_wait_shown();
+	CHECK(clock_us > 1000040000U && clock_us < 1000060000U);
+	/* No flipping, no wait. */
+	native_present_settle(FRONT, BYTES);
+	clock_us = 2000000000U;
+	native_present_wait_shown();
+	CHECK(clock_us < 2000003000U);
+	finish();
+}
+
 static void test_random_everything(void)
 {
 	int i;
@@ -480,6 +525,7 @@ int main(void)
 	test_larger_pages_wait_for_the_display();
 	test_mode_change_at_the_same_address();
 	test_mode_set_between_blanks();
+	test_sync_shows_every_frame();
 	test_random_everything();
 	test_refusals();
 	test_reset();

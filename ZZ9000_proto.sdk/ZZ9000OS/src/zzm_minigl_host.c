@@ -901,7 +901,7 @@ static const zzm_transport_service_t transport_service = {
 static const zzm_native_present_service_t native_present_service_table = {
     ZZM_SERVICE_NATIVE_PRESENT_V3, sizeof(native_present_service_table),
     native_present_begin, native_present_submit, native_present_settle,
-    native_present_end
+    native_present_end, native_present_wait_shown
 };
 #endif
 const void *zzm_minigl_host_get_service(uint32_t id, uint32_t min_version)

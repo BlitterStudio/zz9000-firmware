@@ -32,6 +32,8 @@ extern "C" {
 /* The guest sets bit 31 of active_slot only after negotiating this bit
  * in the MiniGL status block. Unmarked publications use legacy op_handle. */
 #define MW_CAP_SLOT_HANDLES          (1U << 27)
+/* MW_PRESENT_SPAN honours MW_PRESENT_SPAN_SYNC. */
+#define MW_CAP_PRESENT_SYNC          (1U << 28)
 #define MW_ACTIVE_SLOT_MAPPED        (1U << 31)
 
 #define MW_DEFAULT_SLOT_CAPACITY_Z3 (256U * 1024U)

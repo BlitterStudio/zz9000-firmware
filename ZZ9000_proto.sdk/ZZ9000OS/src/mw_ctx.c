@@ -5710,8 +5710,11 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
         status = mw_blit(c, payload, request_bytes, span, span_bytes,
                          &written_offset, &written_bytes);
         if (page != 0U) {
-            if (status == MW_STATUS_OK)
+            if (status == MW_STATUS_OK) {
+                if (mw_be32(payload) & MW_PRESENT_SPAN_SYNC)
+                    minigl_platform_flip_wait_shown();
                 minigl_platform_flip_submit(page);
+            }
         } else if (status == MW_STATUS_OK && written_bytes != 0U) {
             minigl_platform_cache_clean(NULL, (uintptr_t)span + written_offset,
                                         written_bytes);
