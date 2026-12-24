@@ -3623,10 +3623,10 @@ int main() {
 		 * their deferred completions on every pass, whether or not the pass
 		 * served a request -- so results reach the Amiga promptly even while
 		 * display-load Zorro traffic keeps core 0 in the write/read branches
-		 * (exactly the contention case we offload for). An SDK client waits
-		 * for each of these, and aar-run makes several such calls for one
-		 * frame of an app: on the housekeeping timer they cost an app's flip
-		 * 0.2 ms.
+		 * (exactly the contention case we offload for). Clients wait for
+		 * these: on the housekeeping timer the display flip of a full-screen
+		 * AAR app took 2.00 ms against 1.79 ms (FBNeo at 640x480 on an
+		 * A4000/68060).
 		 * The queue is opcode-agnostic; Phase 1 feeds it the crypto service,
 		 * later phases add image/compression and MP3. The opportunistic inline
 		 * SHORT-drain is gated on no Zorro request having been serviced this
