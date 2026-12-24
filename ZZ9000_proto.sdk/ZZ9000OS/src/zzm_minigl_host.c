@@ -16,6 +16,7 @@
 #include "xil_io.h"
 #include "xil_mmu.h"
 #include "l2_maint.h"
+#include "native_present.h"
 #endif
 
 #if defined(MINIGL_HOST_TEST)
@@ -896,8 +897,20 @@ static const zzm_transport_service_t transport_service = {
     transport_install_doorbell, transport_remove_doorbell,
     transport_publish_capabilities
 };
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+static const zzm_native_present_service_t native_present_service_table = {
+    ZZM_SERVICE_NATIVE_PRESENT_V3, sizeof(native_present_service_table),
+    native_present_begin, native_present_submit, native_present_settle,
+    native_present_end
+};
+#endif
 const void *zzm_minigl_host_get_service(uint32_t id, uint32_t min_version)
 {
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+    if (id == ZZM_SERVICE_NATIVE_PRESENT &&
+        min_version <= ZZM_SERVICE_NATIVE_PRESENT_V3)
+        return &native_present_service_table;
+#endif
     if (id == ZZM_SERVICE_GRAPHICS_HW &&
         min_version <= ZZM_SERVICE_GRAPHICS_HW_V3)
         return &graphics_hw_service;
@@ -1027,6 +1040,10 @@ int zzm_minigl_service_tick(int in_api)
 {
     int worked;
 
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+    if (!in_api && !g_poll_active)
+        native_present_service();
+#endif
     if (in_api || !g_worker || g_poll_active || !g_worker->has_work(g_context))
         return 0;
     g_poll_active = 1;

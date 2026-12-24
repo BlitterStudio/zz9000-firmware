@@ -136,6 +136,7 @@ void scheduler_core1_host_test_init(taskq_shared_t *sh)
 #include "sdk_smp_lock.h"
 #include "card_pool.h"
 #include "l2_maint.h"
+#include "native_present.h"
 #include "surface_allocator.h"
 #include "zzm_loader.h"
 #include "zzm_minigl_host.h"
@@ -238,6 +239,7 @@ void zzapp_recover_external_locks(void)
    * fallback, always before context retirement and teardown. */
   card_pool_reset_lock(&card_pool);
   l2_maint_reset_core1_lock();
+  native_present_reset_core1_lock();
   zzapp_services_reset_core1_lock();
   sdk_smp_lock_reset_malloc();
   sdk_image_stream_reset_locks();
