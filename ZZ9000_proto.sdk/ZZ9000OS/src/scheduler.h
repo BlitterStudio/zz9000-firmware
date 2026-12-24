@@ -168,7 +168,7 @@ typedef struct {                /* coherent control block at the queue region */
   volatile uint32_t minigl_doorbell;        /* core 0 sets 1 on doorbell; core 1 clears 0 */
   volatile uint32_t minigl_reset_request;   /* core 0 sets 1 on Amiga reset; core 1 clears 0 */
   volatile uint32_t minigl_reset_ack;       /* core 1 sets SCHED_MINIGL_RESET_ACK_* */
-  volatile uint32_t minigl_in_flight;       /* core 1 sets 1 while executing MiniGL packet */
+  volatile uint32_t minigl_in_flight;       /* nonzero while core 1 polls or runs MiniGL, new for each poll */
   /* Core 0 closes admission before reset reclamation. Core 1 acknowledges
    * only after its final submission check, so a selected-but-not-yet-running
    * packet cannot appear after the fence snapshot. */
@@ -234,6 +234,10 @@ uint32_t taskq_doorbell_drain(volatile uint32_t *pending,
 			      taskq_doorbell_drain_fn drain,
 			      taskq_doorbell_more_fn more, void *context,
 			      uint32_t batch);
+/* Core 0 samples this at least 1 ms apart. The same poll in two samples is a
+ * packet that runs for long, such as one drawn on the ARM. An empty poll is
+ * over by then, so a waiting worker does not count. */
+int  scheduler_minigl_running(const taskq_shared_t *shared, uint32_t *previous);
 int  taskq_has_active(taskq_t *q);         /* any slot still QUEUED or CLAIMED */
 
 /* ---- dispatch policy (portable) ---- */

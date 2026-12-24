@@ -347,7 +347,8 @@ clock control is unavailable until the card restarts.
 Graphics commands and SDK doorbells wake the CPU after the bus
 acknowledgement. In Auto the firmware also checks the worker queue,
 MiniGL progress, app allocations, audio, storage and USB activity
-at millisecond intervals. An open ARM app keeps the CPU at full speed.
+at millisecond intervals. A MiniGL packet counts as work until it ends,
+however long the ARM draws it. An open ARM app keeps the CPU at full speed.
 A burst of eight Ethernet frames sent or consumed in a 50 ms window
 counts as work. Occasional packets can pass at the idle speed.
 A change of the CPU clock source waits for both I²C buses to be idle.

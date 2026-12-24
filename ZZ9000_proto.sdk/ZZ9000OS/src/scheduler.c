@@ -602,6 +602,15 @@ sched_worker_action_t scheduler_minigl_submission_action(
   return action;
 }
 
+int scheduler_minigl_running(const taskq_shared_t *shared, uint32_t *previous)
+{
+  uint32_t poll = shared->minigl_in_flight;
+  int running = poll != 0U && poll == *previous;
+
+  *previous = poll;
+  return running;
+}
+
 int scheduler_minigl_quiesce_done(taskq_shared_t *shared)
 {
   return shared->minigl_submission_ack == shared->minigl_submission_generation &&

@@ -570,6 +570,7 @@ static zzapp_perf_service_t scheduler_perf_class(const taskq_desc_t *desc)
 
 /* Accessed only by the core-1 system thread, with the kernel lock held. */
 static uint64_t core1_minigl_resume;
+static uint32_t core1_minigl_poll;
 
 static int scheduler_core1_minigl_poll(taskq_shared_t *sh)
 {
@@ -587,7 +588,9 @@ static int scheduler_core1_minigl_poll(taskq_shared_t *sh)
   zzapp_kernel_perf_service_begin(zzapp_runtime_kernel(),
                                   ZZAPP_PERF_SERVICE_MINIGL, stamp);
 #endif
-  sh->minigl_in_flight = 1;
+  if (++core1_minigl_poll == 0U)
+    core1_minigl_poll = 1U;
+  sh->minigl_in_flight = core1_minigl_poll;
   dmb();
   worked = zzm_minigl_service_tick(0);
   if (worked)

@@ -770,6 +770,24 @@ static void test_minigl_reset_phase_keeps_inflight_buffers(void)
   expect_int("phase_idle", sched_minigl_reset_phase(1, 0, 0, 0, 50),
              SCHED_MINIGL_RESET_IDLE);
 }
+static void test_minigl_running_needs_the_same_poll_twice(void)
+{
+  taskq_shared_t shared = { 0 };
+  uint32_t previous = 0U;
+
+  expect_int("no_poll", scheduler_minigl_running(&shared, &previous), 0);
+  expect_int("still_no_poll", scheduler_minigl_running(&shared, &previous), 0);
+  /* Samples that hit two different empty polls do not keep the card awake. */
+  shared.minigl_in_flight = 7U;
+  expect_int("first_poll", scheduler_minigl_running(&shared, &previous), 0);
+  shared.minigl_in_flight = 8U;
+  expect_int("another_poll", scheduler_minigl_running(&shared, &previous), 0);
+  expect_int("long_packet", scheduler_minigl_running(&shared, &previous), 1);
+  expect_int("long_packet_goes_on", scheduler_minigl_running(&shared, &previous), 1);
+  shared.minigl_in_flight = 0U;
+  expect_int("packet_done", scheduler_minigl_running(&shared, &previous), 0);
+}
+
 static void test_minigl_reset_quiesce_allows_120ms_drain(void)
 {
   taskq_shared_t shared = { 0 };
@@ -945,6 +963,7 @@ int main(void)
   test_minigl_reset_handshake_flow();
   test_minigl_reset_phase_keeps_inflight_buffers();
   test_minigl_reset_quiesce_allows_120ms_drain();
+  test_minigl_running_needs_the_same_poll_twice();
   test_worker_idles_only_on_a_stalled_minigl_step();
   test_doorbell_coalesces_and_drains();
   test_doorbell_clears_after_exact_final_batch();
