@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "minigl_platform.h"
+#include <stddef.h>
 #include "rix_drv.h"
 
 
@@ -57,12 +58,26 @@ static const zzm_native_present_service_t *g_native_present;
 
 void minigl_platform_set_native_present(const zzm_native_present_service_t *service)
 {
-    g_native_present = service && service->size >= sizeof(*service) ? service : 0;
+    g_native_present = service &&
+        service->size >= offsetof(zzm_native_present_service_t, wait_shown) ? service : 0;
 }
 
 uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t pitch, uint32_t rows)
 {
     return g_native_present ? g_native_present->begin(front, pitch, rows) : 0U;
+}
+
+int minigl_platform_flip_can_sync(void)
+{
+    return g_native_present && g_native_present->size >=
+        offsetof(zzm_native_present_service_t, wait_shown) +
+        sizeof(g_native_present->wait_shown);
+}
+
+void minigl_platform_flip_wait_shown(void)
+{
+    if (minigl_platform_flip_can_sync())
+        g_native_present->wait_shown();
 }
 
 void minigl_platform_flip_submit(uint32_t page)

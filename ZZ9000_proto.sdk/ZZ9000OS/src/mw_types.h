@@ -138,6 +138,9 @@
  * request followed by the board-relative destination offset and span bytes,
  * so old v9 implementations reject it and the library keeps BRIDGE_BLIT. */
 #define MW_PRESENT_SPAN             51UL
+/* In the first payload word, with MW_CAP_PRESENT_SYNC: show the frame for at
+ * least one refresh. */
+#define MW_PRESENT_SPAN_SYNC        (1UL << 31)
 /* Context handle, slot, incarnation, then an indexed packed draw. A replay
  * carries only its current header and constants, a store also its geometry. */
 #define MW_DRAW_CACHE_INDEXED       52UL

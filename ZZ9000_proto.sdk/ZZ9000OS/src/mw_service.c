@@ -375,7 +375,8 @@ void mw_service_init(void)
                      MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED |
                      MW_CAP_DRAW_CACHE_INDEXED | MW_CAP_DRAW_RESIDENT_INDEXED |
                      MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS |
-                     MW_CAP_SLOT_HANDLES);
+                     MW_CAP_SLOT_HANDLES |
+                     (minigl_platform_flip_can_sync() ? MW_CAP_PRESENT_SYNC : 0U));
     }
     g_doorbell_pending = 0;
     MW_DIAG("[MGL9] publish magic=%08lx wire=%u transport=%u slot_bytes=%lu slots=%lu caps=%08lx\n",

@@ -23,6 +23,9 @@
 uint32_t native_present_begin(uint32_t front, uint32_t pitch, uint32_t rows);
 /* The frame in the page that native_present_begin() returned is complete. */
 void native_present_submit(uint32_t page);
+/* Vertical sync: call before submit. Returns once the previously submitted
+ * frame is on display, so that it isn't replaced unseen. */
+void native_present_wait_shown(void);
 /* Before other accesses to [address, address + bytes): if that touches the
  * P96 bitmap, put the newest frame into it and show it again. */
 void native_present_settle(uint32_t address, uint32_t bytes);

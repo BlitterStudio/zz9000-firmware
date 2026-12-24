@@ -49,6 +49,8 @@ int minigl_platform_abort_graphics(void);
  * begin returns 0 and the rest does nothing. */
 void minigl_platform_set_native_present(const zzm_native_present_service_t *service);
 uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t pitch, uint32_t rows);
+int minigl_platform_flip_can_sync(void);
+void minigl_platform_flip_wait_shown(void);
 void minigl_platform_flip_submit(uint32_t page);
 void minigl_platform_flip_settle(uint32_t address, uint32_t bytes);
 void minigl_platform_flip_end(void);

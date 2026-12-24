@@ -35,6 +35,8 @@ static uint64_t present_time_us(void)
 /* Vertical blanks without a new frame before the P96 bitmap is updated. At
  * 60 Hz this is longer than PRESENT_STREAM_US, so slow games keep flipping. */
 #define PRESENT_IDLE_BLANKS 40U
+/* Longer than any refresh: the display may stop showing the pages meanwhile. */
+#define PRESENT_SYNC_WAIT_US 50000U
 
 static struct {
     sdk_smp_lock_t lock;
@@ -44,7 +46,7 @@ static struct {
     uint32_t bytes;
     uint32_t hidden_bytes;        /* size of the two allocated pages */
     uint32_t shown;
-    uint32_t pending;
+    volatile uint32_t pending;
     /* The hidden page the VDMA reads, or 0. Only programming the VDMA changes
      * it, so it outlives `active`. */
     volatile uint32_t scanned;
@@ -133,6 +135,14 @@ uint32_t native_present_begin(uint32_t front, uint32_t pitch, uint32_t rows)
             page = present.page[i];
     sdk_smp_lock_release(&present.lock);
     return page;
+}
+
+void native_present_wait_shown(void)
+{
+    uint64_t started = present_time_us();
+
+    while (present.active && present.pending &&
+           present_time_us() - started < PRESENT_SYNC_WAIT_US) { }
 }
 
 void native_present_submit(uint32_t page)
