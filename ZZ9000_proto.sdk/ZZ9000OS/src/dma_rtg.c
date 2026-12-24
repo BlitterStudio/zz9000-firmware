@@ -68,6 +68,7 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
 
         case OP_COPYRECT:
         case OP_COPYRECT_NOMASK:
+        case OP_COPYRECT_TRANSPARENT:
             SWAP16(data->x[0]);		SWAP16(data->x[1]);		SWAP16(data->x[2]);
             SWAP16(data->y[0]);		SWAP16(data->y[1]);		SWAP16(data->y[2]);
 
@@ -95,6 +96,13 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
                                 data->y[2], data->u8_user[GFXDATA_U8_COLORMODE],
                                 (uint32_t*) ((u32)vs->framebuffer + data->offset[1]),
                                 data->pitch[1], data->minterm);
+                break;
+            case OP_COPYRECT_TRANSPARENT:
+                /* rgb[0] is a pen like OP_FILLRECT's, so not swapped. */
+                copy_rect_transparent(data->x[0], data->y[0], data->x[1], data->y[1], data->x[2],
+                                data->y[2], data->u8_user[GFXDATA_U8_COLORMODE],
+                                (uint32_t*) ((u32)vs->framebuffer + data->offset[1]),
+                                data->pitch[1], data->rgb[0]);
                 break;
             }
             break;

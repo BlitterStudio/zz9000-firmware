@@ -944,6 +944,55 @@ static void test_copy_row_shapes(void)
 	check_frame("copy_rect_nomask row shapes");
 }
 
+/* Every format, row width, alignment and overlap direction against a copy
+ * that reads the whole source first. A third of the source has the key. */
+static void test_copy_transparent(void)
+{
+	static const struct { uint32_t format, pen; } f[] = {
+		{ MNTVA_COLOR_8BIT, 0x5a123456 }, { MNTVA_COLOR_16BIT565, 0xffff1234 },
+		{ MNTVA_COLOR_15BIT, 0x00004321 }, { MNTVA_COLOR_32BIT, 0x80112233 },
+	};
+	static const int8_t shifts[][2] = { { 0, 6 }, { 0, 1 }, { 0, -1 }, { 1, 0 },
+		{ -1, 0 }, { 5, 0 }, { -5, 0 }, { 17, 0 }, { -17, 0 }, { 3, 1 }, { -3, -1 } };
+	static uint32_t before[FB_WORDS];
+	unsigned cases = 0;
+
+	for (unsigned k = 0; k < sizeof(f) / sizeof(f[0]); k++) {
+		uint32_t fmt = f[k].format, key = color_to_pixel(fmt, f[k].pen);
+
+		for (unsigned s = 0; s < sizeof(shifts) / sizeof(shifts[0]); s++)
+		for (uint16_t x = 18; x < 27; x++)
+		for (uint16_t w = 1; w <= 50; w++) {
+			uint16_t dx = (uint16_t)(x + shifts[s][0]), dy = (uint16_t)(9 + shifts[s][1]);
+
+			seed_frame(0x7300 + cases++);
+			for (int yy = 9; yy < 12; yy++)
+				for (int xx = 0; xx < 90; xx++)
+					if ((xx * 7 + yy * 5 + (int)cases) % 3 == 0) {
+						put_pixel(actual_fb, FB_PITCH_WORDS, xx, yy, fmt, key);
+						put_pixel(expected_fb, FB_PITCH_WORDS, xx, yy, fmt, key);
+					}
+			memcpy(before, expected_fb, sizeof(before));
+			for (int yy = 0; yy < 3; yy++)
+				for (int xx = 0; xx < w; xx++) {
+					uint32_t v = get_pixel(before, FB_PITCH_WORDS, x + xx, 9 + yy, fmt);
+
+					if (v != key)
+						put_pixel(expected_fb, FB_PITCH_WORDS, dx + xx, dy + yy, fmt, v);
+				}
+			copy_rect_transparent(dx, dy, w, 3, x, 9, fmt, actual_fb,
+				FB_PITCH_WORDS, f[k].pen);
+			if (memcmp(actual_fb, expected_fb, sizeof(before)) != 0) {
+				printf("format %u, x %u, width %u, shift %d,%d\n", fmt, x, w,
+					shifts[s][0], shifts[s][1]);
+				check_frame("copy_rect_transparent");
+				return;
+			}
+		}
+	}
+	check_frame("copy_rect_transparent");
+}
+
 static void test_lines(void)
 {
 	seed_frame(0x3001);
@@ -2652,6 +2701,7 @@ static void run_tests(void)
 	test_copy_src();
 	test_copy_minterms();
 	test_copy_row_shapes();
+	test_copy_transparent();
 	test_lines();
 	test_line_dispatch();
 	test_lines_clipped();
