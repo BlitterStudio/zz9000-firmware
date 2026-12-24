@@ -634,6 +634,7 @@ static int sd_card_wait_idle(void) {
 	     spins++) {
 		/* Harvests the finished job, which retires it. */
 		scheduler_core0_poll(1, 1);
+		zzapp_core0_poll();
 		if (sd_card_core1_owned())
 			usleep(100);
 	}
@@ -3619,19 +3620,25 @@ int main() {
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post
-		 * their deferred completions on the housekeeping timer (ZORRO_HK_US),
-		 * whether or not the pass served a request -- so results reach the
-		 * Amiga promptly even while display-load Zorro traffic keeps core 0 in
-		 * the write/read branches (exactly the contention case we offload for).
+		 * their deferred completions on every pass, whether or not the pass
+		 * served a request -- so results reach the Amiga promptly even while
+		 * display-load Zorro traffic keeps core 0 in the write/read branches
+		 * (exactly the contention case we offload for). An SDK client waits
+		 * for each of these, and aar-run makes several such calls for one
+		 * frame of an app: on the housekeeping timer they cost an app's flip
+		 * 0.2 ms.
 		 * The queue is opcode-agnostic; Phase 1 feeds it the crypto service,
 		 * later phases add image/compression and MP3. The opportunistic inline
 		 * SHORT-drain is gated on no Zorro request having been serviced this
 		 * iteration. Dormant (a cheap empty-queue scan) until core 1 is enabled.
 		 */
+		scheduler_core0_poll((writereq || readreq) ? 1 : 0, 0);
 		if (writereq || readreq)
 			hk_saw_request = 1;
 		if (hk_due) {
-		scheduler_core0_poll((writereq || readreq) ? 1 : 0, 0);
+		/* The app records' leases and watchdog: 3.3 us with no app on
+		 * the card, so on the timer. */
+		zzapp_core0_poll();
 		/* The voice poll only runs when no request was pending (see
 		 * above): under steady Zorro traffic it polls here, rate
 		 * limited to once per 2 ms. */

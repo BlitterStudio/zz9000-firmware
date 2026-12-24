@@ -1100,7 +1100,6 @@ void scheduler_core0_poll(int zorro_pending, int display_pending)
   int slot;
 
   scheduler_post_task_completions();
-  zzapp_core0_poll();
 
   if (sh->core1_restart_request) {
     sh->core1_restart_request = 0;
