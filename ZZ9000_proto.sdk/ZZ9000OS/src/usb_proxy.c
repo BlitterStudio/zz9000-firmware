@@ -318,7 +318,6 @@ static uint16_t usb_status_to_zz(unsigned long status, int direction_in)
 }
 
 #define ZZUSB_PERIODIC_ENDPOINTS ZZUSB_PERIODIC_RING_CAPACITY
-#define ZZUSB_PERIODIC_PUMP_BUDGET 4U
 #define ZZUSB_PERIODIC_STALL_GRACE_TICKS (COUNTS_PER_SECOND / 20U)
 
 struct periodic_key {
@@ -365,7 +364,6 @@ static struct periodic_endpoint periodic_endpoints[ZZUSB_PERIODIC_ENDPOINTS]
 static uint8_t periodic_ready[ZZUSB_PERIODIC_ENDPOINTS];
 static uint8_t periodic_ready_head;
 static uint8_t periodic_ready_count;
-static uint8_t periodic_pump_cursor;
 
 static int periodic_identity_matches(
     const struct periodic_endpoint *endpoint,
@@ -447,7 +445,6 @@ static void periodic_after_controller_reset(void)
     memset(periodic_ready, 0, sizeof(periodic_ready));
     periodic_ready_head = 0;
     periodic_ready_count = 0;
-    periodic_pump_cursor = 0;
     amiga_interrupt_clear(AMIGA_INTERRUPT_USB);
 }
 
@@ -505,20 +502,22 @@ static uint64_t periodic_now(void)
     return (uint64_t)now;
 }
 
+/*
+ * One call looks at every endpoint. The service loop calls this on its
+ * housekeeping timer (ZORRO_HK_US in main.c), not on every pass, so a call
+ * that looked at only some of the slots would come back to an endpoint later
+ * than a 125 us interrupt interval allows.
+ */
 void usb_proxy_periodic_pump(void)
 {
     uint64_t now = periodic_now();
-    unsigned visited;
+    unsigned index;
 
-    for (visited = 0; visited < ZZUSB_PERIODIC_PUMP_BUDGET; visited++) {
-        unsigned index = periodic_pump_cursor;
+    for (index = 0; index < ZZUSB_PERIODIC_ENDPOINTS; index++) {
         struct periodic_endpoint *endpoint = &periodic_endpoints[index];
         void *completed;
         uint16_t completion_status;
 
-        periodic_pump_cursor =
-            (uint8_t)((periodic_pump_cursor + 1U) %
-                      ZZUSB_PERIODIC_ENDPOINTS);
         if (!endpoint->used || endpoint->completion_pending)
             continue;
         if (endpoint->needs_rearm) {
