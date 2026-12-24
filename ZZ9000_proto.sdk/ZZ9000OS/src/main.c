@@ -1021,7 +1021,9 @@ static uint32_t adau_watch_interval_s = 1U;
 /* Once a second, check that the ADAU1701 still runs its program. A glitch
  * on its RESET line (e.g. hot-plugging an audio jack) leaves it at
  * power-on defaults with every output silent; reload it then instead of
- * waiting for an Amiga reset. Runs only while no scene commit, save or
+ * waiting for an Amiga reset. The reset before the reload silences a
+ * running chip too, so a check that fails is repeated once and only two
+ * failures in a row count. Runs only while no scene commit, save or
  * bench session is in flight, so the reapply starts from a settled state.
  * The reload reprograms the DSP only: the FPGA formatters and every
  * client-visible audio state keep running. */
@@ -1041,6 +1043,11 @@ static void audio_dsp_watch(void)
 	if (!adau_recovery_pending) {
 		if (audio_adau_core_running())
 			return;
+		if (audio_adau_core_running()) {
+			printf("[audio] DSP check failed once; "
+			       "the program is running\n");
+			return;
+		}
 		printf("[audio] DSP lost its program: reloading\n");
 		adau_recovery_pending = 1;
 	}
