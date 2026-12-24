@@ -692,44 +692,48 @@ static int test_status_and_service_helpers_are_stable(void)
 
 static int test_alloc_shared_builds_request_and_maps_reply(void)
 {
-  struct TestMailbox mailbox;
-  ZZ9KContext *ctx;
-  ZZ9KBoard board;
-  ZZ9KSharedBuffer buffer;
-  uintptr_t expected_ptr;
+  struct TestMailbox mailbox[2];
+  ZZ9KContext *ctx[2];
+  const uint32_t addresses[2] = {0x40000000UL, 0x48000000UL};
+  unsigned i;
 
-  init_mailbox(&mailbox);
-  memset(&board, 0, sizeof(board));
-  board.board_addr = 0x10000000UL;
-  prepare_completion(&mailbox, 1, ZZ9K_OP_ALLOC_SHARED, ZZ9K_STATUS_OK, 16);
-  zz9k_put_be32(&mailbox.completion_ring[0].payload[0], 7);
-  zz9k_put_be32(&mailbox.completion_ring[0].payload[4],
-                ZZ9K_ARM_MEMORY_START + 0x2000);
-  zz9k_put_be32(&mailbox.completion_ring[0].payload[8], 4096);
-  zz9k_put_be32(&mailbox.completion_ring[0].payload[12], 0);
+  for (i = 0; i < 2; ++i) {
+    ZZ9KBoard board = {addresses[i], 0x08000000UL, ZZ9K_PRODUCT_Z3, 3U, 0U};
 
-  if (zz9k_attach_mailbox(&ctx, &board, &mailbox.descriptor, 0, 0) !=
-      ZZ9K_STATUS_OK) {
-    return 1;
+    init_mailbox(&mailbox[i]);
+    prepare_completion(&mailbox[i], 1, ZZ9K_OP_ALLOC_SHARED, ZZ9K_STATUS_OK, 16);
+    zz9k_put_be32(&mailbox[i].completion_ring[0].payload[0], 7);
+    zz9k_put_be32(&mailbox[i].completion_ring[0].payload[4],
+                  ZZ9K_ARM_MEMORY_START + 0x2000);
+    zz9k_put_be32(&mailbox[i].completion_ring[0].payload[8], 4096);
+    zz9k_put_be32(&mailbox[i].completion_ring[0].payload[12], 0);
+    if (zz9k_attach_mailbox(&ctx[i], &board, &mailbox[i].descriptor, 0, 0) !=
+        ZZ9K_STATUS_OK) {
+      return 1;
+    }
   }
 
-  memset(&buffer, 0, sizeof(buffer));
-  if (zz9k_alloc_shared(ctx, 4096, 64, 0, &buffer) != ZZ9K_STATUS_OK) {
-    return 2;
-  }
-  if (zz9k_get_be16(mailbox.request_ring[0].opcode) != ZZ9K_OP_ALLOC_SHARED) {
-    return 3;
-  }
-  if (zz9k_get_be32(&mailbox.request_ring[0].payload[0]) != 4096) return 4;
-  if (zz9k_get_be32(&mailbox.request_ring[0].payload[4]) != 64) return 5;
-  if (buffer.handle != 7) return 6;
-  if (buffer.length != 4096) return 7;
+  /* An identical allocation reply on both cards maps into each card's
+   * own aperture, even though neither the handle nor the ARM address differs. */
+  for (i = 0; i < 2; ++i) {
+    ZZ9KSharedBuffer buffer;
+    uintptr_t expected_ptr = (uintptr_t)addresses[i] + ZZ9K_AMIGA_MEMORY_OFFSET +
+                             0x2000;
 
-  expected_ptr = (uintptr_t)board.board_addr + ZZ9K_AMIGA_MEMORY_OFFSET +
-                 0x2000;
-  if ((uintptr_t)buffer.data != expected_ptr) return 8;
-
-  zz9k_close(ctx);
+    if (zz9k_alloc_shared(ctx[i], 4096, 64, 0, &buffer) != ZZ9K_STATUS_OK) {
+      return 2;
+    }
+    if (zz9k_get_be16(mailbox[i].request_ring[0].opcode) != ZZ9K_OP_ALLOC_SHARED) {
+      return 3;
+    }
+    if (zz9k_get_be32(&mailbox[i].request_ring[0].payload[0]) != 4096) return 4;
+    if (zz9k_get_be32(&mailbox[i].request_ring[0].payload[4]) != 64) return 5;
+    if (buffer.handle != 7) return 6;
+    if (buffer.length != 4096) return 7;
+    if ((uintptr_t)buffer.data != expected_ptr) return 8;
+  }
+  zz9k_close(ctx[0]);
+  zz9k_close(ctx[1]);
   return 0;
 }
 

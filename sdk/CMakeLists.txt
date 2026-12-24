@@ -114,6 +114,10 @@ target_include_directories(host_mailbox_test
 target_link_libraries(host_mailbox_test PRIVATE zz9k_host)
 add_test(NAME host_mailbox_test COMMAND host_mailbox_test)
 
+add_executable(board_probe_test tests/board_probe_test.c)
+target_link_libraries(board_probe_test PRIVATE zz9k_host)
+add_test(NAME board_probe_test COMMAND board_probe_test)
+
 add_executable(aperture_layout_test
   tests/aperture_layout_test.c
 )

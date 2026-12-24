@@ -22,6 +22,7 @@
 #define ZZ9K_LIBRARY_OWNER_REAP_H
 
 #include <stdint.h>
+#include "zz9k/abi.h"
 
 #if !defined(ZZ9K_LIB_REAP_TASK_LOOKUP) || \
     !defined(ZZ9K_LIB_REAP_CLOCK) || \
@@ -37,11 +38,41 @@
     !defined(ZZ9K_LIB_REAP_UNLOCK) || \
     !defined(ZZ9K_LIB_REAP_BACKOFF) || \
     !defined(ZZ9K_LIB_REAP_STOP_DISPATCHER) || \
-    !defined(ZZ9K_LIB_REAP_RELEASE_OPENER)
+    !defined(ZZ9K_LIB_REAP_RELEASE_OPENER) || \
+    !defined(ZZ9K_LIB_REAP_FORGET_OPENER) || \
+    !defined(ZZ9K_LIB_REAP_OPENER_CARD_REFS) || \
+    !defined(ZZ9K_LIB_REAP_PRIVATE_TOTAL) || \
+    !defined(ZZ9K_LIB_REAP_RETIRE_CARD)
 #error "owner reap bindings are required"
 #endif
 
 #include "zz9k_library_task_stamp.h"
+
+/* Commit an explicit close or a reap only after release proceeds. A null
+ * total denotes the public/default base: its count belongs only to Exec. */
+static inline int zz9k_lib_card_drop_counts(uint32_t *references,
+                                            uint16_t *private_total,
+                                            uint32_t count, int status)
+{
+  if (status != ZZ9K_STATUS_OK) return 0;
+  *references -= count;
+  if (!private_total) return 0;
+  *private_total -= (uint16_t)count;
+  return *private_total == 0U;
+}
+
+static inline int zz9k_lib_reap_one(void *base, void *opener)
+{
+  uint32_t *references = &ZZ9K_LIB_REAP_OPENER_CARD_REFS(opener);
+
+  if (!ZZ9K_LIB_REAP_RELEASE_OPENER(base, opener)) return 0;
+  if (zz9k_lib_card_drop_counts(references, ZZ9K_LIB_REAP_PRIVATE_TOTAL(base),
+                               *references, ZZ9K_STATUS_OK)) {
+    ZZ9K_LIB_REAP_RETIRE_CARD(base);
+  }
+  ZZ9K_LIB_REAP_FORGET_OPENER(base, opener);
+  return 1;
+}
 
 static inline int zz9k_lib_reap_owner_gone(void *base,
                                            const ZZ9KTaskStamp *owner)
@@ -95,7 +126,7 @@ static inline void zz9k_lib_reap_release(void *base)
     /* An opener in CloseLibrary belongs to that call, which frees it. */
     if (zz9k_lib_opener_reapable(ZZ9K_LIB_REAP_OPENER_DEAD(opener),
                                  ZZ9K_LIB_REAP_OPENER_CLOSING(opener))) {
-      (void)ZZ9K_LIB_REAP_RELEASE_OPENER(base, opener);
+      (void)zz9k_lib_reap_one(base, opener);
     }
   }
 }
@@ -128,7 +159,7 @@ static inline void zz9k_lib_reap_finish_openers(void *base)
       next = ZZ9K_LIB_REAP_OPENER_NEXT(opener);
       if (ZZ9K_LIB_REAP_OPENER_DEAD(opener) &&
           ZZ9K_LIB_REAP_OPENER_CLOSING(opener) &&
-          !ZZ9K_LIB_REAP_RELEASE_OPENER(base, opener)) {
+          !zz9k_lib_reap_one(base, opener)) {
         pending = 1;
       }
     }

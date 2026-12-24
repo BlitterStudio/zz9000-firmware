@@ -1213,6 +1213,36 @@ static __inline int __ZZ9KCryptoModPowInline(
 #define ZZ9KCryptoModPow(desc, result) \
   __ZZ9KCryptoModPowInline((desc), (result))
 
+/* Use the public OpenLibrary() base for open and close, not the selected
+ * card base. Keep that library open until all card references are closed. */
+static __inline int ZZ9KOpenBoardAtBase(struct Library *base, uint32_t address,
+                                        struct Library **card)
+{
+  register uint32_t zz9k_d0 __asm("d0") = address;
+  register struct Library **zz9k_a0 __asm("a0") = card;
+  register struct Library *zz9k_a6 __asm("a6") = base;
+  __asm volatile("jsr -396(a6)"
+                 : "+r"(zz9k_d0), "+r"(zz9k_a0)
+                 : "r"(zz9k_a6)
+                 : ZZ9K_INLINE_CLOBBERS_A0);
+  return (int)zz9k_d0;
+}
+#define ZZ9KOpenBoard(address, card) ZZ9KOpenBoardAtBase(ZZ9KBase, (address), (card))
+
+static __inline int ZZ9KCloseBoardAtBase(struct Library *base,
+                                         struct Library *card)
+{
+  register int zz9k_d0 __asm("d0");
+  register struct Library *zz9k_a0 __asm("a0") = card;
+  register struct Library *zz9k_a6 __asm("a6") = base;
+  __asm volatile("jsr -402(a6)"
+                 : "=r"(zz9k_d0), "+r"(zz9k_a0)
+                 : "r"(zz9k_a6)
+                 : ZZ9K_INLINE_CLOBBERS_A0);
+  return zz9k_d0;
+}
+#define ZZ9KCloseBoard(card) ZZ9KCloseBoardAtBase(ZZ9KBase, (card))
+
 
 
 #endif
