@@ -4956,6 +4956,13 @@ typedef struct {
     uint32_t rects[MW_BLIT_MAX_RECTS * 4];
 } mw_span_request;
 
+static uint32_t mw_span_pixel_bytes(uint32_t format)
+{
+    return format == 1U ? 1U :
+           format <= 3U ? 3U :
+           (format >= 6U && format <= 9U) ? 4U : 2U;
+}
+
 static uint32_t mw_parse_span(const uint8_t *p, uint32_t bytes,
                              const uint8_t *span, uint32_t span_bytes,
                              mw_span_request *r)
@@ -4968,9 +4975,7 @@ static uint32_t mw_parse_span(const uint8_t *p, uint32_t bytes,
     if (r->format < 1 || r->format > 13)
         return MW_STATUS_INVALID;
 
-    r->bytes_per_pixel = r->format == 1 ? 1U :
-                         (r->format <= 3) ? 3U :
-                         (r->format >= 6 && r->format <= 9) ? 4U : 2U;
+    r->bytes_per_pixel = mw_span_pixel_bytes(r->format);
     r->pitch = mw_be32(p + 8);
     if (!r->pitch || r->pitch < r->bytes_per_pixel)
         return MW_STATUS_INVALID;
@@ -5641,8 +5646,9 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     return MW_STATUS_OK;
 }
 
-/* Whether a present request covers a complete bitmap of `span_bytes` from its
- * first pixel, for a program that asked for more than one buffer. */
+/* Whether a present request writes every byte of a bitmap of `span_bytes`, for
+ * a program that asked for more than one buffer. A flipped page holds an older
+ * picture, so a narrower present or a padded row can't use one. */
 static int mw_present_covers_screen(const mw_ctx *c, const uint8_t *p,
                                     uint32_t span_bytes)
 {
@@ -5654,6 +5660,8 @@ static int mw_present_covers_screen(const mw_ctx *c, const uint8_t *p,
            mw_be32(p + 24) == 0U && mw_be32(p + 28) == 0U &&
            mw_be32(p + 32) == c->state.target.present_width &&
            mw_be32(p + 36) == height && height != 0U &&
+           (uint64_t)c->state.target.present_width *
+               mw_span_pixel_bytes(mw_be32(p + 4)) == pitch &&
            (uint64_t)pitch * height == span_bytes;
 }
 
@@ -5693,7 +5701,8 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
 
         if (request_bytes >= 40U &&
             mw_present_covers_screen(c, payload, span_bytes))
-            page = minigl_platform_flip_begin(arm, span_bytes);
+            page = minigl_platform_flip_begin(arm, mw_be32(payload + 8),
+                                              c->state.target.present_height);
         else
             minigl_platform_flip_settle(arm, span_bytes);
         if (page != 0U)

@@ -541,8 +541,9 @@ firmware allocates. A frame that is replaced before the next blank is never
 shown. Rendering is not limited to the refresh rate, and the wire protocol
 and the 68k library are not involved.
 
-This needs a context with two or more buffers and a present that covers the
-complete visible bitmap, with no split screen or video capture. Picasso96's
+This needs a context with two or more buffers and a present that writes every
+byte of the visible bitmap, so a narrower frame or a bitmap with padded rows
+does not flip. A split screen or video capture turns it off. Picasso96's
 pan state is not changed. The pages are shown only while the display would
 scan that bitmap, so another screen appears as usual, and the game draws
 into its own bitmap until it is in front again.
@@ -550,7 +551,8 @@ into its own bitmap until it is in front again.
 While pages are flipping, the bitmap can be a few frames old. The newest
 frame is copied into it, and the display returns to it, after 40 blanks
 without a present, before an `MW_BLIT` or `MW_CAPTURE` that touches it, and
-when a context closes. If the two pages can't be allocated, frames are
+when a context closes. A page is reused or freed only after a blank has
+confirmed that the VDMA reads another address. If the two pages can't be allocated, frames are
 written to the visible bitmap.
 
 #### Indexed geometry cache (`MW_DRAW_CACHE_INDEXED`, opcode 52)

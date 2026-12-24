@@ -60,9 +60,9 @@ void minigl_platform_set_native_present(const zzm_native_present_service_t *serv
     g_native_present = service && service->size >= sizeof(*service) ? service : 0;
 }
 
-uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t bytes)
+uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t pitch, uint32_t rows)
 {
-    return g_native_present ? g_native_present->begin(front, bytes) : 0U;
+    return g_native_present ? g_native_present->begin(front, pitch, rows) : 0U;
 }
 
 void minigl_platform_flip_submit(uint32_t page)

@@ -18,23 +18,26 @@
  */
 
 /* A page to draw the next frame of `front` into, or 0 to draw into the
- * visible bitmap. `front` and `bytes` are the ARM address and size of the
- * complete visible bitmap. */
-uint32_t native_present_begin(uint32_t front, uint32_t bytes);
+ * visible bitmap. The arguments describe the complete visible bitmap, and the
+ * frame must write every byte of it: a page holds an older picture. */
+uint32_t native_present_begin(uint32_t front, uint32_t pitch, uint32_t rows);
 /* The frame in the page that native_present_begin() returned is complete. */
 void native_present_submit(uint32_t page);
 /* Before other accesses to [address, address + bytes): if that touches the
  * P96 bitmap, put the newest frame into it and show it again. */
 void native_present_settle(uint32_t address, uint32_t bytes);
-/* The same unconditionally, then free the pages. */
+/* The same unconditionally. The pages are freed once the display left them. */
 void native_present_end(void);
-/* Core 1, between module polls: settles when no frame came for a while. */
+/* Core 1, between module polls: settles when no frame came for a while and frees
+ * the pages of a closed context. */
 void native_present_service(void);
 
 /* Vblank interrupt. begin returns 1 with the address to scan when the pages
- * own the display; end must follow and says whether the VDMA took it. */
+ * own the display. end must follow every blank that programs the VDMA: `ours`
+ * is what begin returned, or 0, and `latched` whether the VDMA took the
+ * address, which may be another display's. */
 int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout);
-void native_present_blank_end(int latched);
+void native_present_blank_end(int ours, int latched);
 /* Amiga reset: the display goes back to P96's bitmap at once. */
 void native_present_reset(void);
 /* Core 1 was halted or restarted and may have held the lock. */
@@ -42,6 +45,6 @@ void native_present_reset_core1_lock(void);
 
 /* Provided by video.c: the visible bitmap when the RTG screen fills the
  * display from its first row, without split screen or capture. */
-int video_native_front(uint32_t *address, uint32_t *bytes);
+int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows);
 
 #endif

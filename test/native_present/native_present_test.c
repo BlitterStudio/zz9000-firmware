@@ -11,7 +11,9 @@
 #include "native_present.h"
 #include "sdk_smp_lock.h"
 
-#define BYTES 4096U
+#define PITCH 64U
+#define ROWS 64U
+#define BYTES (PITCH * ROWS)
 #define BASE 0x20000000U
 #define FRONT BASE
 #define OTHER (BASE + 8U * BYTES)
@@ -28,24 +30,18 @@ static int failures, checks;
 /* --- model of the rest of the firmware --- */
 card_pool_t card_pool;
 static uint64_t clock_us;
-static uint32_t visible = FRONT, visible_bytes = BYTES, scanned = FRONT;
+static uint32_t visible = FRONT, visible_pitch = PITCH, visible_rows = ROWS;
+static uint32_t scanned = FRONT;
 static uint32_t pool_block[4];
-static int pool_full, locked, blank_on_clock;
+static int pool_full, locked;
 
-static void blank(void);
+uint64_t native_present_test_time_us(void) { return clock_us += 1000U; }
 
-uint64_t native_present_test_time_us(void)
-{
-	/* Waiting for a blank must see one. */
-	if (blank_on_clock)
-		blank();
-	return clock_us += 1000U;
-}
-
-int video_native_front(uint32_t *address, uint32_t *bytes)
+int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows)
 {
 	*address = visible;
-	*bytes = visible_bytes;
+	*pitch = visible_pitch;
+	*rows = visible_rows;
 	return visible != 0U;
 }
 
@@ -101,8 +97,7 @@ static void blank_with(int vdma_ok)
 
 	if (vdma_ok)
 		scanned = address;
-	if (ours)
-		native_present_blank_end(vdma_ok);
+	native_present_blank_end(ours, vdma_ok);
 	CHECK(!locked);
 }
 static void blank(void) { blank_with(1); }
@@ -112,7 +107,7 @@ static int blank_while_drawing;
 
 static uint32_t draw(uint8_t colour)
 {
-	uint32_t page = native_present_begin(FRONT, BYTES);
+	uint32_t page = native_present_begin(FRONT, PITCH, ROWS);
 
 	if (blank_while_drawing)
 		blank();
@@ -140,10 +135,9 @@ static void start(void)
 
 static void finish(void)
 {
-	blank_on_clock = 1;
 	native_present_end();
-	blank_on_clock = 0;
 	blank();
+	native_present_service();
 	CHECK(scanned == visible);
 	CHECK(!pool_block[0] && !pool_block[1]);
 }
@@ -261,15 +255,136 @@ static void test_other_accesses(void)
 	finish();
 }
 
+/* The display reads a hidden page until a later blank, not until the settle. */
+static void test_present_right_after_a_settle(void)
+{
+	uint32_t old;
+
+	start();
+	old = draw(70);
+	blank();
+	CHECK(scanned == old);
+	native_present_settle(FRONT, BYTES);
+	/* Something else wrote the bitmap: that is newer than the old page. */
+	memset((void *)(uintptr_t)FRONT, 71, BYTES);
+	blank_with(0);
+	CHECK(scanned == old);
+	CHECK(native_present_begin(FRONT, PITCH, ROWS) != old);
+	blank();
+	CHECK(pixel(scanned) == 71);
+	draw(72);
+	blank();
+	CHECK(pixel(scanned) == 72);
+	finish();
+}
+
+/* The pool fails the test when a page is freed that the display reads. */
+static void test_pages_stay_until_the_display_left(void)
+{
+	int i;
+
+	start();
+	draw(80);
+	blank();
+	native_present_end();
+	for (i = 0; i < 5; ++i) {
+		native_present_service();
+		blank_with(0);
+	}
+	CHECK(pool_block[0] && pool_block[1]);
+	CHECK(pixel(scanned) == 80);
+	blank();
+	native_present_service();
+	CHECK(scanned == FRONT && !pool_block[0] && !pool_block[1]);
+	/* A new context that starts first keeps the pages. */
+	start();
+	draw(81);
+	blank();
+	native_present_end();
+	start();
+	CHECK(draw(82) != 0U);
+	blank();
+	native_present_service();
+	CHECK(pool_block[0] && pool_block[1]);
+	CHECK(pixel(scanned) == 82);
+	finish();
+}
+
+static void test_larger_pages_wait_for_the_display(void)
+{
+	uint32_t page = 0U;
+	int i;
+
+	clock_us += 1000000U;
+	visible_rows = ROWS / 2U;
+	for (i = 0; i < 6; ++i) {
+		page = native_present_begin(FRONT, PITCH, ROWS / 2U);
+		if (page)
+			native_present_submit(page);
+	}
+	blank();
+	CHECK(page != 0U && scanned == page);
+	visible_rows = ROWS;
+	for (i = 0; i < 10; ++i) {
+		CHECK(draw(90) == 0U);
+		blank_with(0);
+	}
+	CHECK(scanned == page);
+	blank();
+	CHECK(draw(91) != 0U);
+	finish();
+}
+
+static void test_random_everything(void)
+{
+	int i;
+
+	srand(2);
+	for (i = 0; i < 60000; ++i) {
+		blank_while_drawing = rand() % 4 == 0;
+		switch (rand() % 40) {
+		case 0:
+			native_present_settle(FRONT, BYTES);
+			break;
+		case 1:
+			native_present_end();
+			break;
+		case 2:
+			visible = visible == FRONT ? OTHER : FRONT;
+			break;
+		case 3:
+			clock_us += 600000U;
+			break;
+		case 4:
+			pool_full = !pool_full;
+			break;
+		default:
+			if (visible == OTHER && rand() % 4 == 0)
+				visible = FRONT;
+			if (rand() % 2)
+				draw((uint8_t)i);
+			else
+				blank_with(rand() % 5 != 0);
+		}
+		native_present_service();
+	}
+	blank_while_drawing = 0;
+	pool_full = 0;
+	visible = FRONT;
+	finish();
+}
+
 static void test_refusals(void)
 {
 	int i;
 
 	/* A window, or a bitmap that is not the visible one. */
 	for (i = 0; i < 8; ++i)
-		CHECK(native_present_begin(FRONT, BYTES / 2U) == 0U);
+		CHECK(native_present_begin(FRONT, PITCH / 2U, ROWS) == 0U);
 	for (i = 0; i < 8; ++i)
-		CHECK(native_present_begin(OTHER, BYTES) == 0U);
+		CHECK(native_present_begin(FRONT, PITCH * 2U, ROWS / 2U) == 0U);
+	for (i = 0; i < 8; ++i)
+		CHECK(native_present_begin(OTHER, PITCH, ROWS) == 0U);
 	pool_full = 1;
 	for (i = 0; i < 8; ++i)
 		CHECK(draw(50) == 0U);
@@ -310,6 +425,10 @@ int main(void)
 	test_screen_switch();
 	test_idle_settles();
 	test_other_accesses();
+	test_present_right_after_a_settle();
+	test_pages_stay_until_the_display_left();
+	test_larger_pages_wait_for_the_display();
+	test_random_everything();
 	test_refusals();
 	test_reset();
 	if (failures) {

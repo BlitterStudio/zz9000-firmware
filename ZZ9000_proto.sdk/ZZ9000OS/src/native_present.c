@@ -35,17 +35,20 @@ static uint64_t present_time_us(void)
 /* Vertical blanks without a new frame before the P96 bitmap is updated. At
  * 60 Hz this is longer than PRESENT_STREAM_US, so slow games keep flipping. */
 #define PRESENT_IDLE_BLANKS 40U
-#define PRESENT_DETACH_WAIT_US 50000U
 
 static struct {
     sdk_smp_lock_t lock;
     volatile uint32_t active;
     uint32_t page[PRESENT_PAGES]; /* page[0] is the P96 bitmap */
+    uint32_t pitch;
     uint32_t bytes;
     uint32_t hidden_bytes;        /* size of the two allocated pages */
     uint32_t shown;
     uint32_t pending;
-    volatile uint32_t blanks;
+    /* The hidden page the VDMA reads, or 0. Only a blank that confirms a new
+     * address changes it, so it outlives `active`. */
+    volatile uint32_t scanned;
+    volatile uint32_t release;    /* free the pages once none is scanned */
     uint32_t idle_blanks;
     volatile uint32_t settle_request;
     /* Core 1 only */
@@ -62,6 +65,7 @@ static void present_free_pages(void)
         present.page[i] = 0U;
     }
     present.hidden_bytes = 0U;
+    present.release = 0U;
 }
 
 static int present_have_pages(uint32_t bytes)
@@ -73,6 +77,8 @@ static int present_have_pages(uint32_t bytes)
         card_pool_block_owned(&card_pool, present.page[1], bytes, PRESENT_OWNER) &&
         card_pool_block_owned(&card_pool, present.page[2], bytes, PRESENT_OWNER))
         return 1;
+    if (present.scanned)
+        return 0;
     present_free_pages();
     for (i = 1U; i < PRESENT_PAGES; ++i) {
         present.page[i] = card_pool_alloc(&card_pool, bytes, PRESENT_OWNER);
@@ -87,17 +93,19 @@ static int present_have_pages(uint32_t bytes)
 
 static void present_settle(void);
 
-uint32_t native_present_begin(uint32_t front, uint32_t bytes)
+uint32_t native_present_begin(uint32_t front, uint32_t pitch, uint32_t rows)
 {
     uint64_t now = present_time_us();
-    uint32_t visible, visible_bytes, page = 0U, i;
+    uint32_t visible, visible_pitch, visible_rows, page = 0U, i;
+    uint32_t bytes = pitch * rows;
 
     if (now - present.last_us > PRESENT_STREAM_US)
         present.streak = 0U;
     present.last_us = now;
-    if (!video_native_front(&visible, &visible_bytes) || visible != front ||
-        visible_bytes != bytes ||
-        (present.active && (present.page[0] != front || present.bytes != bytes))) {
+    if (!video_native_front(&visible, &visible_pitch, &visible_rows) ||
+        visible != front || visible_pitch != pitch || visible_rows != rows ||
+        (present.active && (present.page[0] != front || present.pitch != pitch ||
+                            present.bytes != bytes))) {
         present_settle();
         present.streak = 0U;
         return 0U;
@@ -106,10 +114,14 @@ uint32_t native_present_begin(uint32_t front, uint32_t bytes)
         if (++present.streak <= PRESENT_STREAM_FRAMES || !present_have_pages(bytes))
             return 0U;
         present.page[0] = front;
+        present.pitch = pitch;
         present.bytes = bytes;
         sdk_smp_lock_acquire(&present.lock);
-        present.shown = front;
-        present.pending = 0U;
+        /* The display may not have left a hidden page since the last settle.
+         * The bitmap is newer and goes next. */
+        present.shown = present.scanned ? present.scanned : front;
+        present.pending = present.scanned ? front : 0U;
+        present.release = 0U;
         present.idle_blanks = 0U;
         present.settle_request = 0U;
         present.active = 1U;
@@ -168,18 +180,12 @@ void native_present_settle(uint32_t address, uint32_t bytes)
 
 void native_present_end(void)
 {
-    uint32_t blank = present.blanks;
-    uint64_t started;
-
     present_settle();
-    if (!present.hidden_bytes)
-        return;
-    /* The VDMA scans the old page until the next blank. */
-    started = present_time_us();
-    while (present.blanks == blank &&
-           present_time_us() - started < PRESENT_DETACH_WAIT_US) { }
-    present_free_pages();
     present.streak = 0U;
+    if (present.hidden_bytes) {
+        present.release = 1U;
+        native_present_service();
+    }
 }
 
 void native_present_service(void)
@@ -188,11 +194,12 @@ void native_present_service(void)
         present_settle();
         present.streak = 0U;
     }
+    if (present.release && !present.scanned)
+        present_free_pages();
 }
 
 int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
 {
-    present.blanks++;
     if (!present.active)
         return 0;
     sdk_smp_lock_acquire(&present.lock);
@@ -204,13 +211,24 @@ int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
     return 1;
 }
 
-void native_present_blank_end(int latched)
+void native_present_blank_end(int ours, int latched)
 {
     int wake = 0;
 
-    if (latched && present.pending) {
-        present.shown = present.pending;
-        present.pending = 0U;
+    if (!ours) {
+        if (latched && present.scanned) {
+            present.scanned = 0U;
+            if (present.release)
+                present_wake_core1();
+        }
+        return;
+    }
+    if (latched) {
+        if (present.pending) {
+            present.shown = present.pending;
+            present.pending = 0U;
+        }
+        present.scanned = present.shown != present.page[0] ? present.shown : 0U;
     }
     if (++present.idle_blanks == PRESENT_IDLE_BLANKS) {
         present.settle_request = 1U;

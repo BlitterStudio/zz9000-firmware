@@ -970,15 +970,15 @@ uint16_t video_scanout_blank_in_us(uint32_t zstate)
 				   COUNTS_PER_SECOND);
 }
 
-int video_native_front(uint32_t *address, uint32_t *bytes)
+int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows)
 {
 	if (vs.videocap_enabled_old || vs.split_pos != 0U ||
 	    vs.vmode_hsize == 0U || vs.vmode_vdma_rows == 0U || vs.vmode_hdiv == 0U)
 		return 0;
 	*address = (uint32_t)(uintptr_t)vs.framebuffer + vs.framebuffer_pan_offset;
-	*bytes = video_vdma_stride_bytes(vs.vmode_hsize, vs.vmode_hdiv,
-					 vs.framebuffer_pan_width, stride_div) *
-		 vs.vmode_vdma_rows;
+	*pitch = video_vdma_stride_bytes(vs.vmode_hsize, vs.vmode_hdiv,
+					 vs.framebuffer_pan_width, stride_div);
+	*rows = vs.vmode_vdma_rows;
 	return 1;
 }
 
@@ -993,6 +993,7 @@ void isr_video(void *dummy) {
 	uint32_t scanout_address;
 	int mailbox_scanout;
 	int native_scanout = 0;
+	int latched;
 
 	if ((live_raw & MNTZORRO_REG2_LIVE_GEOMETRY_MASK) ==
 	    MNTZORRO_REG2_LIVE_GEOMETRY_MAGIC) {
@@ -1078,19 +1079,14 @@ void isr_video(void *dummy) {
 			native_scanout = !mailbox_scanout &&
 				native_present_blank_begin(scanout_address,
 							   &scanout_address);
-			if (init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows, vs.vmode_hdiv,
-				      scanout_address) == XST_SUCCESS) {
-				if (mailbox_scanout)
-					zzapp_services_display_mailbox_end(1);
-				else if (native_scanout)
-					native_present_blank_end(1);
-				else
-					zzapp_services_display_vblank(scanout_address);
-			} else if (mailbox_scanout) {
-				zzapp_services_display_mailbox_end(0);
-			} else if (native_scanout) {
-				native_present_blank_end(0);
-			}
+			latched = init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows,
+					    vs.vmode_hdiv, scanout_address) ==
+				  XST_SUCCESS;
+			native_present_blank_end(native_scanout, latched);
+			if (mailbox_scanout)
+				zzapp_services_display_mailbox_end(latched);
+			else if (latched && !native_scanout)
+				zzapp_services_display_vblank(scanout_address);
 		}
 		vs.videocap_enabled_old = 0;
 		videocap_scan_end = 0U;
