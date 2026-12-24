@@ -1236,6 +1236,13 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 			printf("[scene] post-reset apply failed; DSP holds defaults\n");
 			audio_scene_apply_after_dsp_init();
 		}
+	} else {
+		/* The DSP is kept, but the formatters still have to follow the
+		 * buffer pointers this pass moved back to the standard rings. A
+		 * register-fed AHI session leaves their DMA on its own buffers,
+		 * and audio_set_rx_buffer() holds capture off until they
+		 * restart. */
+		audio_init_i2s();
 	}
 	/* This pass reloaded the DSP or verified it running. */
 	adau_recovery_pending = 0;
