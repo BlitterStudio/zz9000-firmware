@@ -171,7 +171,10 @@ static void report(void)
         printf("cycle: %lu.%lu ns, at four bytes a cycle %lu KB/s\n", (ULONG) (cycle_ps / 1000),
                (ULONG) (cycle_ps % 1000 / 100), (ULONG) (4000000000ULL / cycle_ps));
     }
-    printf("At the pins DTACK comes about 15 ns later than the card sees it here.\n");
+    if (c & BP_EARLY)
+        printf("With the early path DTACK follows DOE at the pin: its figures are exact to 10 ns.\n");
+    else
+        printf("At the pins DTACK comes about 15 ns later than the card sees it here.\n");
     histogram("/FCS low", 0);
     histogram("/FCS to DTACK", 64);
     histogram("DTACK to the end", 128);

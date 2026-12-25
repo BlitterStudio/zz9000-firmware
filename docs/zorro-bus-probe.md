@@ -76,6 +76,10 @@ Times between two bus inputs are therefore exact to one clock: the strobe
 time, /FCS low and the gap. /FCS to DTACK reads about 15 ns shorter than at
 the pins, and DTACK to the end of the cycle about 15 ns longer.
 
+The `early` write path is the exception. Its DTACK register is set before
+DOE rises, so DTACK at the pin follows DOE, and the probe sees DOE two clocks
+late like /FCS. Both DTACK figures are then exact to one clock.
+
 ## Experimental write paths
 
 The stock path for a write to card memory waits for a data strobe, waits two
