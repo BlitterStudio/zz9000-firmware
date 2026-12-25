@@ -289,6 +289,8 @@ struct mw_state;
 void minigl_raster_set_wire_v9_state(const struct mw_state *state);
 #ifdef MINIGL_HOST_TEST
 void minigl_raster_test_retire_fences(void);
+/* Nonzero: triangles take the scalar loops, not the batched renderer. */
+void minigl_raster_test_scalar_only(int on);
 uint8_t minigl_raster_test_command_buffer_count(void);
 void minigl_raster_test_drop_gpu_texture(uint32_t texture_id);
 #endif

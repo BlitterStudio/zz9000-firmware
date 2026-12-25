@@ -882,7 +882,8 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
             depth_value = g_depth_bits == 24U ? endpoint :
                 (uint32_t)((double)endpoint * 65535.0 / 16777215.0 + 0.5);
         } else {
-            ranged_depth = ((float)g_state.depth_near + z * ((float)g_state.depth_far - g_state.depth_near)) / 16777215.0f;
+            ranged_depth = (float)g_state.depth_near / 16777215.0f +
+                           z * (((float)g_state.depth_far - g_state.depth_near) / 16777215.0f);
             ranged_depth = clamp01(ranged_depth + g_state.depth_offset + polygon_offset);
             depth_value = (uint32_t)(ranged_depth * depth_max() + 0.5f);
             if (depth_value > depth_max()) depth_value = depth_max();
@@ -1390,9 +1391,9 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         edge_span(&c, &a, py, area, &left, &right);
         edge_span(&a, &b, py, area, &left, &right);
         for (x = left; x <= right; ++x) {
-            wa = edge(&b, &c, x + 0.5f, py) / area;
-            wb = edge(&c, &a, x + 0.5f, py) / area;
-            wc = edge(&a, &b, x + 0.5f, py) / area;
+            wa = edge(&b, &c, x + 0.5f, py) * (1.0f / area);
+            wb = edge(&c, &a, x + 0.5f, py) * (1.0f / area);
+            wc = edge(&a, &b, x + 0.5f, py) * (1.0f / area);
             float denominator;
             float z;
             float u0;
