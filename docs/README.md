@@ -60,5 +60,6 @@ and programs that use the card.
 | [usb-proxy-protocol.md](usb-proxy-protocol.md) | The USB proxy protocol, version 2. |
 | [minigl-module.md](minigl-module.md) | `MINIGL.ZZM`: v3 module format, resource services, app GL, transport acquisition and recovery. |
 | [minigl-v29-zz9000-transport.md](minigl-v29-zz9000-transport.md) | The MiniGL wire-v9 transport. |
+| [zorro-bus-probe.md](zorro-bus-probe.md) | The optional Zorro III bus probe: cycle timing counters and histograms, the experimental write paths, and `zz9k-busprobe`. |
 | [testing/pixel-retiming.md](testing/pixel-retiming.md) | FPGA timing evidence for the pixel-domain paths. |
 | [testing/zz9000ax-dig0-feasibility.md](testing/zz9000ax-dig0-feasibility.md) | Why `DIG0` alone cannot carry lossless stereo capture. |
