@@ -874,7 +874,16 @@ module MNTZorro_v0_1_S00_AXI
   assign ZORRO_NCINH = z_ovr?1'b1:1'b0; // inverse
   assign ZORRO_NSLAVE = (ZORRO_DOE & slaven)?1'b0:1'b1; // cannot gate by FCS for Z2
 `endif
+`ifdef ZORRO_BUS_PROBE
+  // bus probe experiment: DTACK straight from the data strobe pins while the
+  // state machine has a memory write armed
+  reg bp_gate_armed = 0;
+  wire bp_gate_dtack = bp_gate_armed &&
+                       !(ZORRO_NUDS && ZORRO_NLDS && ZORRO_NDS1 && ZORRO_NDS0);
+  assign ZORRO_NDTACK = (ZORRO_DOE & (dtack | bp_gate_dtack)) ?1'b1:1'b0;
+`else
   assign ZORRO_NDTACK = (ZORRO_DOE & dtack) ?1'b1:1'b0; // inverse, pull-down transistor on output
+`endif
   wire [22:0] z3_addr_out = {data_z3_low16, 7'bZZZ_ZZZZ}; // FIXME this creates tri-cell warning?
   //wire [22:0] z3_addr_out = {data_z3_low16, 7'b111_1111}; // FIXME this creates tri-cell warning?
 
@@ -1249,7 +1258,6 @@ module MNTZorro_v0_1_S00_AXI
   localparam Z3_REGWRITE_PRE = 49;
   localparam Z3_REGREAD_PRE = 50;
   localparam Z3_WRITE_PRE2 = 51;
-  localparam WAIT_WRITE_DMA_Z3_FINALIZE = 52;
   localparam WAIT_READ_DMA_Z3 = 54;
   localparam WAIT_READ_DMA_Z3B = 55;
   localparam WAIT_READ_DMA_Z3C = 56;
@@ -1264,6 +1272,7 @@ module MNTZorro_v0_1_S00_AXI
 `ifdef ZORRO_BUS_PROBE
   localparam Z3_WRITE_EARLY = 68;   // bus probe: DTACK is out, wait for the strobes
   localparam Z3_WRITE_EARLY2 = 69;  // bus probe: post the write
+  localparam Z3_WRITE_DELAY = 70;   // bus probe: DTACK later than the post
 `endif
   localparam Z2_WRITE_FINALIZE2 = 61;
 
@@ -1344,7 +1353,15 @@ module MNTZorro_v0_1_S00_AXI
   // Do not publish a subsequent request to ARM or issue m00 AR until all
   // previous writes have completed. AW/W can still be pending across reset.
   reg [3:0]  m00_write_outstanding = 0;
-  wire m00_write_slot_idle = m00_axi_aresetn &&
+  // A Zorro III memory write gets its DTACK when it is posted. If the fabric
+  // reset takes the posted write before its handshake, it is posted again
+  // when the reset ends; the Zorro cycle may be long over by then.
+`ifdef ZORRO3
+  reg m00_write_lost = 0;
+`else
+  wire m00_write_lost = 1'b0;
+`endif
+  wire m00_write_slot_idle = m00_axi_aresetn && !m00_write_lost &&
                              !m00_axi_awvalid_z3 && !m00_axi_wvalid_z3;
   wire m00_writes_drained = m00_write_slot_idle && !m00_write_outstanding;
   // Reserve count capacity before posting so the counter cannot wrap.
@@ -1370,7 +1387,9 @@ module MNTZorro_v0_1_S00_AXI
    * A cycle is counted when /FCS rises and takes the gap up to the next
    * /FCS with it, so the last cycle of a run is counted by whatever cycle
    * follows. BUS_PROBE_CONTROL also selects experimental changes to the
-   * memory write path; an Amiga reset clears them. */
+   * memory write path; an Amiga reset clears them. On the gate and early
+   * paths DTACK at the pin follows a bus input, and its figures are exact
+   * to a clock as well. */
   localparam [15:0] BUS_PROBE_CAPABILITY = 16'h0500;
   localparam [15:0] BUS_PROBE_CONTROL    = 16'h0504;
   localparam [15:0] BUS_PROBE_CYCLES     = 16'h0508;
@@ -1392,14 +1411,13 @@ module MNTZorro_v0_1_S00_AXI
   reg [3:0]  bp_early_strobes = 0;
   wire       bp_run         = bp_control[0];
   wire [1:0] bp_class       = bp_control[3:2];
-  wire       bp_skip_pre2   = bp_control[4];
-  wire       bp_ack_at_post = bp_control[5];
+  wire       bp_gate        = bp_control[4];
   wire       bp_early_ack   = bp_control[6];
   wire [3:0] bp_delay       = bp_control[11:8];
 
   (* ASYNC_REG = "TRUE" *) reg [1:0] bp_doe_sync = 0;
   wire bp_strobe = !(znDS0_sync[1] && znDS1_sync[1] && znLDS_sync[1] && znUDS_sync[1]);
-  wire bp_dtack  = dtack && bp_doe_sync[1];
+  wire bp_dtack  = (dtack || (bp_gate_armed && bp_strobe)) && bp_doe_sync[1];
   wire bp_memory = |z3_mapped_addr[31:16];
   wire bp_class_hit =
       (bp_class == 2'd0) ? (bp_memory && (zorro_state == Z3_WRITE_PRE ||
@@ -3242,12 +3260,15 @@ module MNTZorro_v0_1_S00_AXI
               slaven <= 1;
 
 `ifdef ZORRO_BUS_PROBE
-              bp_delay_count <= 0;
-              // experiment: DTACK at once when the write can be posted the
-              // moment its strobes arrive; DOE gates it at the pin
-              if (bp_early_ack && bp_memory && m00_write_can_post && !z_reset) begin
+              // experiments, when the write can be posted the moment its
+              // strobes arrive: DTACK at once (DOE gates it at the pin), or
+              // DTACK from the strobe pins
+              if ((bp_early_ack || bp_gate) && bp_memory && m00_write_can_post && !z_reset) begin
                 bp_early_addr <= `ARM_MEMORY_START + z3_mapped_addr;
-                dtack <= 1;
+                if (bp_early_ack)
+                  dtack <= 1;
+                else
+                  bp_gate_armed <= 1;
                 zorro_state <= Z3_WRITE_EARLY;
               end else
 `endif
@@ -3335,9 +3356,12 @@ module MNTZorro_v0_1_S00_AXI
           if (z3_cycle_over) begin
             zorro_state <= Z3_IDLE;
           end else if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
-`ifdef ZORRO_BUS_PROBE
-            // experiment: one clock for the strobes to settle instead of two
-            if (bp_skip_pre2 && z3_mapped_addr >= 'h2000)
+            // Each strobe has its own synchroniser, and two of them can
+            // resolve a clock apart. The state that reads all four comes at
+            // least one clock after the first is seen.
+            // FIXME DMA temporarily disabled for FW2.0
+`ifndef VARIANT_FW20
+            if (z3_mapped_addr >= 'h2000)
               zorro_state <= WAIT_WRITE_DMA_Z3;
             else
 `endif
@@ -3346,10 +3370,11 @@ module MNTZorro_v0_1_S00_AXI
         end
 
 `ifdef ZORRO_BUS_PROBE
-        // The master may end the cycle as soon as it has its DTACK, so the
-        // data is taken at the first strobe and posted one clock later, when
-        // every strobe's synchroniser has settled, whether or not /FCS is
-        // still low. Without a strobe there was no write.
+        // On these paths the master has its DTACK before the card has seen
+        // the strobes and may end the cycle at once, so the data is taken at
+        // the first strobe and posted one clock later, when every strobe's
+        // synchroniser has settled, whether or not /FCS is still low.
+        // Without a strobe there was no write.
         Z3_WRITE_EARLY: begin
           if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
             bp_early_data <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
@@ -3372,15 +3397,7 @@ module MNTZorro_v0_1_S00_AXI
 `endif
 
         Z3_WRITE_PRE2: begin
-          // FIXME DMA temporarily disabled for FW2.0
-`ifdef VARIANT_FW20
           zorro_state <= Z3_WRITE_UPPER;
-`else
-          if (z3_mapped_addr<'h2000)
-            zorro_state <= Z3_WRITE_UPPER;
-          else
-            zorro_state <= WAIT_WRITE_DMA_Z3;
-`endif
         end
 
         Z3_WRITE_UPPER: begin
@@ -3498,26 +3515,17 @@ module MNTZorro_v0_1_S00_AXI
             m00_axi_wdata_z3 <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;
-`ifdef ZORRO_BUS_PROBE
-            // experiment: DTACK with the post, not after its handshake
-            if (bp_ack_at_post) begin
-              dtack <= 1;
-              zorro_state <= Z3_ENDCYCLE;
-            end else
-`endif
-            zorro_state <= WAIT_WRITE_DMA_Z3_FINALIZE;
-          end
-        end
-
-        WAIT_WRITE_DMA_Z3_FINALIZE: begin
-          if (!m00_axi_aresetn)
-            zorro_state <= WAIT_WRITE_DMA_Z3;
-          else if (m00_write_transfer_done) begin
+            // DTACK goes out with the post and does not wait for the AXI
+            // handshake: the write is in the m00 registers, and
+            // m00_write_can_post holds the next one back until AXI has
+            // taken it. The bus master samples DTACK every 40 ns (A4000),
+            // and waiting for the handshake cost a whole step.
 `ifdef ZORRO_BUS_PROBE
             // experiment: DTACK later by bp_delay clocks
-            if (bp_delay_count != bp_delay)
-              bp_delay_count <= bp_delay_count + 1'b1;
-            else
+            if (bp_delay != 0) begin
+              bp_delay_count <= 0;
+              zorro_state <= Z3_WRITE_DELAY;
+            end else
 `endif
             begin
               dtack <= 1;
@@ -3525,6 +3533,16 @@ module MNTZorro_v0_1_S00_AXI
             end
           end
         end
+
+`ifdef ZORRO_BUS_PROBE
+        Z3_WRITE_DELAY: begin
+          bp_delay_count <= bp_delay_count + 1'b1;
+          if (bp_delay_count + 1'b1 == bp_delay) begin
+            dtack <= 1;
+            zorro_state <= Z3_ENDCYCLE;
+          end
+        end
+`endif
 
         // Zorro III read answer, shared by the AXI, receive-window and
         // register reads. data_z3_* drives the data pins directly, so the
@@ -3937,6 +3955,12 @@ module MNTZorro_v0_1_S00_AXI
     // no DTACK for a cycle that is over, whatever state answers it
     if (z3_cycle_over)
       dtack <= 0;
+`ifdef ZORRO_BUS_PROBE
+    // the strobe-gated DTACK ends with the registered one
+    if (z3_cycle_over ||
+        (zorro_state == Z3_ENDCYCLE && dtack_counter >= dtack_timeout))
+      bp_gate_armed <= 0;
+`endif
 `endif
 
     /* Resets have the last word.  They are applied again here, after the
@@ -3948,8 +3972,20 @@ module MNTZorro_v0_1_S00_AXI
     if (z_reset)
       zorro_state <= RESET;
 `ifdef ZORRO_BUS_PROBE
-    if (z_reset)
+    if (z_reset) begin
       bp_control <= 0;
+      bp_gate_armed <= 0;
+    end
+`endif
+`ifdef ZORRO3
+    if (!m00_axi_aresetn) begin
+      if (m00_axi_awvalid_z3 || m00_axi_wvalid_z3)
+        m00_write_lost <= 1;
+    end else if (m00_write_lost) begin
+      m00_axi_awvalid_z3 <= 1;
+      m00_axi_wvalid_z3  <= 1;
+      m00_write_lost <= 0;
+    end
 `endif
     if (!m00_axi_aresetn) begin
       m00_axi_awvalid_z3 <= 0;

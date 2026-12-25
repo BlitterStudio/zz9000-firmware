@@ -6,10 +6,13 @@
  *     bench takes at the pins, for memory writes, memory reads and every
  *     answered cycle;
  *   - a clear, and an Amiga reset clearing the control word;
- *   - each experimental write path: every write reaches DDR once with its
- *     own address, data and strobes, also when the master ends the cycle as
- *     early as it may, and DTACK comes earlier than on the stock path;
- *   - the DTACK delay adds exactly its clocks.
+ *   - the stock write path and each experimental one: every write reaches
+ *     DDR once with its own address, data and strobes, also when the master
+ *     ends the cycle as early as it may; the gated path asserts DTACK with
+ *     the strobes and not before, the early path before them;
+ *   - the DTACK delay adds exactly its clocks;
+ *   - a posted write that the fabric reset takes before its handshake, after
+ *     the bus cycle had its DTACK, reaches DDR once when the reset ends.
  * The result line prints /FCS to DTACK at the pins for each write path.
  */
 module bus_probe_tb;
@@ -19,8 +22,8 @@ module bus_probe_tb;
     SUM_STROBE = 32'h510, SUM_DTACK = 32'h514, SUM_LOW = 32'h518, SUM_GAP = 32'h51c,
     MIN = 32'h520, MAX = 32'h524, HIST = 32'h800;
   localparam [15:0] RUN = 16'h0001, CLEAR = 16'h0002, CLASS_WR = 16'h0000,
-    CLASS_RD = 16'h0004, CLASS_ANY = 16'h0008, SKIP_PRE2 = 16'h0010,
-    ACK_AT_POST = 16'h0020, EARLY_ACK = 16'h0040;
+    CLASS_RD = 16'h0004, CLASS_ANY = 16'h0008, GATE = 16'h0010,
+    EARLY_ACK = 16'h0040;
   localparam integer CLK = 10;
 
   reg clk = 0;
@@ -38,6 +41,8 @@ module bus_probe_tb;
   wire arvalid, awvalid, wvalid, bready;
   reg [31:0] rdata = 0;
   reg rvalid = 0, rlast = 0, bvalid = 0;
+  reg aresetn = 1;              // the fabric reset
+  reg hold = 0;                 // stall the m00 write address and data channels
 
   MNTZorro_v0_1_S00_AXI dut (
     .ZORRO_ADDR(zaddr), .ZORRO_DATA(zdata), .ZORRO_NBGN(1'b1), .ZORRO_READ(zread),
@@ -46,9 +51,9 @@ module bus_probe_tb;
     .ZORRO_NIORST(niorst), .ZORRO_NCFGIN(1'b1), .ZORRO_E7M(1'b0),
     .ZORRO_C28D(1'b0), .ZORRO_NDTACK(dtack),
     .ZORRO_DATADIR(datadir), .ZORRO_ADDRDIR(addrdir),
-    .m00_axi_aclk(clk), .m00_axi_aresetn(1'b1),
-    .m00_axi_awready(1'b1), .m00_axi_awvalid(awvalid), .m00_axi_awaddr(awaddr),
-    .m00_axi_wready(1'b1), .m00_axi_wvalid(wvalid), .m00_axi_wdata(wdata), .m00_axi_wstrb(wstrb),
+    .m00_axi_aclk(clk), .m00_axi_aresetn(aresetn),
+    .m00_axi_awready(!hold), .m00_axi_awvalid(awvalid), .m00_axi_awaddr(awaddr),
+    .m00_axi_wready(!hold), .m00_axi_wvalid(wvalid), .m00_axi_wdata(wdata), .m00_axi_wstrb(wstrb),
     .m00_axi_bresp(2'b00), .m00_axi_bvalid(bvalid), .m00_axi_bready(bready),
     .m00_axi_arready(1'b1), .m00_axi_araddr(araddr), .m00_axi_arlen(arlen), .m00_axi_arvalid(arvalid),
     .m00_axi_rdata(rdata), .m00_axi_rresp(2'b00), .m00_axi_rlast(rlast), .m00_axi_rvalid(rvalid),
@@ -95,7 +100,7 @@ module bus_probe_tb;
   always @(posedge clk) begin
     bvalid <= 0;
     if (w_owed > 0 && !bvalid) begin bvalid <= 1; w_owed = w_owed - 1; end
-    if (awvalid) begin
+    if (awvalid && !hold && aresetn) begin
       w_count = w_count + 1; w_owed = w_owed + 1;
       w_addr = awaddr; w_data = wdata; w_strb = wstrb;
     end
@@ -104,6 +109,7 @@ module bus_probe_tb;
   // -- the bus, as this bench drives it ---------------------------------------------
   // times of the last cycle at the pins, in ns
   integer c_dtack = 0, c_low = 0, c_strobe = 0;
+  reg c_dtack_first = 0;        // DTACK was there before the strobes
   time t_fall = 0, t_rise = 0;
   reg [31:0] pins = 0;
   integer phase = 0;
@@ -123,7 +129,7 @@ module bus_probe_tb;
       #30 begin za_oe = 0; zd_oe = 0; end
       if (!rd) begin za = {value[15:0], 7'b0}; zd = value[31:16]; za_oe = 1; zd_oe = 1; end
       #10 doe = 1;
-      #5 begin nds_hi = !strobes[1]; nds_lo = !strobes[0]; end
+      #5 begin c_dtack_first = dtack; nds_hi = !strobes[1]; nds_lo = !strobes[0]; end
       t_ds = $time;
       c_strobe = t_ds - t_fall;
       for (t = 0; t < 4000 && !dtack; t = t + 1) #1;
@@ -253,15 +259,17 @@ module bus_probe_tb;
   endtask
 
   // sixteen longwords, three partial writes and four that end as early as
-  // the bus allows; the mean /FCS to DTACK of the longwords, in ns
-  task write_path(input [15:0] bits, input string what, output integer dtack_ns);
+  // the bus allows; the mean /FCS to DTACK of the longwords, in ns, and how
+  // many of them had DTACK before their strobes
+  task write_path(input [15:0] bits, input string what, output integer dtack_ns, output integer first);
     integer i, sum;
     begin
       control(bits);
-      sum = 0;
+      sum = 0; first = 0;
       for (i = 0; i < 16; i = i + 1) begin
         write_checked(MEM + i * 4, 32'h13570000 + i * 32'h01010101 + bits, 2'b11, 15, 50, what);
         sum = sum + c_dtack;
+        if (c_dtack_first) first = first + 1;
       end
       write_checked(MEM + 32'h100, 32'hcafe0000, 2'b10, 15, 50, {what, ", upper word"});
       write_checked(MEM + 32'h104, 32'h0000f00d, 2'b01, 15, 50, {what, ", lower word"});
@@ -273,7 +281,7 @@ module bus_probe_tb;
     end
   endtask
 
-  integer i, d_stock, d_skip, d_post, d_early, d_delay;
+  integer i, d_stock, d_gate, d_early, d_delay, f_stock, f_gate, f_early, f_delay;
   reg [31:0] v;
   initial begin
     dut.slv_reg0 = 0;
@@ -334,19 +342,37 @@ module bus_probe_tb;
     expect_reg(MAX, 32'h00000000, "maxima after a clear");
 
     // the write paths
-    write_path(16'h0000, "stock path", d_stock);
-    write_path(SKIP_PRE2, "one settle clock", d_skip);
-    write_path(SKIP_PRE2 | ACK_AT_POST, "DTACK with the post", d_post);
-    write_path(EARLY_ACK, "early DTACK", d_early);
-    write_path(16'h0500, "five clocks later", d_delay);
-    if (!(d_stock > d_skip && d_skip > d_post && d_post > d_early))
-      fail($sformatf("DTACK not earlier: stock %0d, one settle clock %0d, with the post %0d, early %0d ns",
-                     d_stock, d_skip, d_post, d_early));
+    write_path(16'h0000, "stock path", d_stock, f_stock);
+    write_path(GATE, "DTACK from the strobes", d_gate, f_gate);
+    write_path(EARLY_ACK, "early DTACK", d_early, f_early);
+    write_path(16'h0500, "five clocks later", d_delay, f_delay);
+    if (!(d_stock > d_gate && d_gate >= d_early))
+      fail($sformatf("DTACK not earlier: stock %0d, from the strobes %0d, early %0d ns", d_stock, d_gate, d_early));
+    if (f_stock != 0 || f_gate != 0 || f_early != 16)
+      fail($sformatf("DTACK before the strobes in %0d stock, %0d gated and %0d early writes of 16", f_stock, f_gate, f_early));
     if (d_delay != d_stock + 5 * CLK)
       fail($sformatf("delay of five clocks: %0d ns against %0d ns stock", d_delay, d_stock));
 
+    // The fabric reset takes a posted write that AXI has not accepted. The
+    // bus cycle had its DTACK and is over; the write still reaches DDR, once.
+    control(16'h0000);
+    hold = 1;
+    writes_seen = w_count;
+    cycle(BOARD + MEM + 32'h300, 0, 32'hfab01234, 2'b11, 15, 50);
+    if (w_count != writes_seen) fail("a stalled write reached DDR");
+    @(posedge clk) aresetn = 0;
+    repeat (3) @(posedge clk);
+    aresetn = 1;
+    repeat (3) @(posedge clk);
+    hold = 0;
+    #100;
+    if (w_count != writes_seen + 1) fail($sformatf("after a fabric reset %0d writes reached DDR", w_count - writes_seen));
+    else if (w_addr !== `ARM_MEMORY_START + MEM + 32'h300 || w_data !== swapped(32'hfab01234) || w_strb !== 4'hf)
+      fail("the write posted again after a fabric reset is not the one that was lost");
+    write_checked(MEM + 32'h304, 32'h0badf00d, 2'b11, 15, 50, "write after a fabric reset");
+
     // an Amiga reset puts the stock path back
-    control(EARLY_ACK | SKIP_PRE2 | RUN);
+    control(EARLY_ACK | GATE | RUN);
     niorst = 0; #300 niorst = 1; #300;
     dut.z3_ram_low = BOARD;
     dut.z3_confdone = 1;
@@ -358,8 +384,8 @@ module bus_probe_tb;
       $display("RESULT FAIL z3 bus probe: %0d error(s)", errors);
       $fatal(1, "bus probe test failed");
     end
-    $display("RESULT PASS z3 bus probe, /FCS to DTACK ns: stock %0d, one settle clock %0d, with the post %0d, early %0d",
-             d_stock, d_skip, d_post, d_early);
+    $display("RESULT PASS z3 bus probe, /FCS to DTACK ns: stock %0d, from the strobes %0d, early %0d",
+             d_stock, d_gate, d_early);
     $finish;
   end
 

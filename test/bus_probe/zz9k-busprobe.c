@@ -8,8 +8,8 @@
  *   zz9k-busprobe path [path...]       stop counting and set the write path
  *   zz9k-busprobe report               stop counting and print the figures
  *
- * path words select the experimental write paths: skip, post, early and
- * delay=N (0 to 15 clocks). Without one the card uses its stock path.
+ * path words select the experimental write paths: gate, early and delay=N
+ * (0 to 15 clocks). Without one the card uses its stock path.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *
@@ -44,11 +44,10 @@
 #define BP_RUN 0x0001
 #define BP_CLEAR 0x0002
 #define BP_CLASS_SHIFT 2
-#define BP_SKIP 0x0010
-#define BP_POST 0x0020
+#define BP_GATE 0x0010
 #define BP_EARLY 0x0040
 #define BP_DELAY_SHIFT 8
-#define BP_PATH 0x0f70
+#define BP_PATH 0x0f50
 
 #define CLOCK_NS 10
 
@@ -71,8 +70,7 @@ static void print_control(ULONG c)
 {
     printf("counting: %s%s, class: %s\n", (c & BP_RUN) ? "yes" : "no", (c & 0x10000) ? " (clearing)" : "",
            class_names[(c >> BP_CLASS_SHIFT) & 3]);
-    printf("write path:%s%s%s", (c & BP_SKIP) ? " skip" : "", (c & BP_POST) ? " post" : "",
-           (c & BP_EARLY) ? " early" : "");
+    printf("write path:%s%s", (c & BP_GATE) ? " gate" : "", (c & BP_EARLY) ? " early" : "");
     if ((c >> BP_DELAY_SHIFT) & 15)
         printf(" delay=%lu", (c >> BP_DELAY_SHIFT) & 15);
     if (!(c & BP_PATH))
@@ -87,10 +85,8 @@ static int path_words(int argc, char **argv, int first, UWORD *bits)
     *bits = 0;
     for (i = first; i < argc; i++)
     {
-        if (!strcmp(argv[i], "skip"))
-            *bits |= BP_SKIP;
-        else if (!strcmp(argv[i], "post"))
-            *bits |= BP_POST;
+        if (!strcmp(argv[i], "gate"))
+            *bits |= BP_GATE;
         else if (!strcmp(argv[i], "early"))
             *bits |= BP_EARLY;
         else if (!strncmp(argv[i], "delay=", 6) && atoi(argv[i] + 6) >= 0 && atoi(argv[i] + 6) <= 15)
@@ -171,8 +167,8 @@ static void report(void)
         printf("cycle: %lu.%lu ns, at four bytes a cycle %lu KB/s\n", (ULONG) (cycle_ps / 1000),
                (ULONG) (cycle_ps % 1000 / 100), (ULONG) (4000000000ULL / cycle_ps));
     }
-    if (c & BP_EARLY)
-        printf("With the early path DTACK follows DOE at the pin: its figures are exact to 10 ns.\n");
+    if (c & (BP_EARLY | BP_GATE))
+        printf("On this path DTACK follows DOE or the strobes at the pin: its figures are exact to 10 ns.\n");
     else
         printf("At the pins DTACK comes about 15 ns later than the card sees it here.\n");
     histogram("/FCS low", 0);
@@ -226,7 +222,7 @@ int main(int argc, char **argv)
     else
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report]\n"
-               "path: skip post early delay=0..15\n");
+               "path: gate early delay=0..15\n");
         rc = 10;
     }
     return rc;

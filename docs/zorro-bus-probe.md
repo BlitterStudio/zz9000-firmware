@@ -50,8 +50,7 @@ Write the control word as 16 bits at offset 0x504:
 | 0 | run | Count cycles |
 | 1 | clear | Zero the counters and histograms. Reads back as 0. |
 | 3 to 2 | class | 0 counts memory writes, 1 memory reads, 2 every cycle the card answers |
-| 4 | skip | Write path: one clock for the strobes to settle |
-| 5 | post | Write path: DTACK with the AXI request |
+| 4 | gate | Write path: DTACK from the strobe pins |
 | 6 | early | Write path: DTACK before the strobes |
 | 11 to 8 | delay | Write path: DTACK later by this many clocks |
 
@@ -76,30 +75,33 @@ Times between two bus inputs are therefore exact to one clock: the strobe
 time, /FCS low and the gap. /FCS to DTACK reads about 15 ns shorter than at
 the pins, and DTACK to the end of the cycle about 15 ns longer.
 
-The `early` write path is the exception. Its DTACK register is set before
-DOE rises, so DTACK at the pin follows DOE, and the probe sees DOE two clocks
-late like /FCS. Both DTACK figures are then exact to one clock.
+The `gate` and `early` write paths are the exception. Their DTACK at the pin
+follows a bus input: the strobes on `gate`, DOE on `early`, because the DTACK
+register is set before DOE rises. The probe sees both two clocks late like
+/FCS, so both DTACK figures are then exact to one clock.
 
 ## Experimental write paths
 
-The stock path for a write to card memory waits for a data strobe, waits two
-more clocks, hands the write to the AXI port, and asserts DTACK when the port
-has accepted it. The bench `test/zorro_order/bus_probe_tb.sv` measures 110 ns
-from /FCS to DTACK at the pins for that path, with a master that asserts its
-strobes 45 ns after /FCS and an AXI port that accepts at once.
+The stock path for a write to card memory waits for a data strobe and one
+more clock, hands the write to the AXI port, and asserts DTACK in that same
+clock. The bench `test/zorro_order/bus_probe_tb.sv` measures 90 ns from /FCS
+to DTACK at the pins for it, with a master that asserts DOE 40 ns and its
+strobes 45 ns after /FCS.
 
-The control word can shorten that path for measurements:
+The control word can change that path for measurements:
 
-- `skip` waits one clock after the first strobe instead of two (100 ns in the
-  bench).
-- `post` asserts DTACK in the clock that hands the write to the AXI port
-  (about 90 ns with `skip`). A fabric reset in that clock loses the write.
+- `gate` drives DTACK at the pin straight from the data strobe pins, without
+  a clock, once the address is decoded and the AXI port can take a write. In
+  the bench DTACK comes with the strobes.
 - `early` asserts DTACK as soon as the address is decoded, when the AXI port
-  can take a write. The card then takes the data at the first strobe and
-  posts it one clock later, even if the master has ended the cycle by then.
-  In the bench DTACK follows DOE by 5 ns.
+  can take a write. DOE gates it at the pin, so the master has it before its
+  strobes.
 - `delay` holds DTACK back on the stock path. A sweep over it shows the step
   at which the Amiga samples DTACK.
+
+On `gate` and `early` the master can end the cycle before the card has seen
+the strobes. The card then takes the data at the first strobe and posts it
+one clock later, even if /FCS is high again by then.
 
 These paths are for measurement on one machine. They have not been tested
 against other bus controllers. An Amiga reset clears the control word, which
@@ -120,7 +122,7 @@ zz9k-busprobe report           ; stop counting and print
 ```
 
 `arm` takes `w`, `r` or `a` for the class, followed by any of the path words
-`skip`, `post`, `early` and `delay=N`. `path` sets the write path without
+`gate`, `early` and `delay=N`. `path` sets the write path without
 counting, and `zz9k-busprobe path` alone puts the stock path back. `report`
 prints the mean, minimum and maximum of each time in nanoseconds, the mean
 cycle with the transfer rate it gives at four bytes a cycle, and the bins of
@@ -132,4 +134,6 @@ each histogram that are not empty.
 compares every counter and histogram with the times it takes at the pins,
 checks that each write path delivers every write once with its address, data
 and strobes, also when the master ends the cycle after the shortest strobe,
-and that an Amiga reset clears the control word.
+and that an Amiga reset clears the control word. It also checks the stock
+path's fabric reset rule: a write that the reset takes after its DTACK and
+before its AXI handshake is posted again when the reset ends.
