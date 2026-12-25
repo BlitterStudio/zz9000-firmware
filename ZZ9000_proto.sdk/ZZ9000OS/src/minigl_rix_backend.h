@@ -260,12 +260,12 @@ typedef struct MiniGLRixRecordedOp {
     uint16_t levels_needed[2];
     RixScissor scissor;          /* translated once for every triangle in this draw */
     float depth_base;
-    /* The fog the draw was recorded with (see minigl_rix_backend_set_projection):
-     * the near distance its LUT is built from, and the factor applied to every
+    /* The fog the draw was recorded with (see backend_fog_base): the base
+     * distance its LUT is built from, and the factor applied to every
      * vertex's reciprocal w.  0 and 1 when fog is off.  Under an orthographic
-     * projection fog_near is 0 and every triangle of the op has the fog
+     * projection fog_base is 0 and every triangle of the op has the fog
      * coordinate fog_distance (NaN until its first triangle). */
-    float fog_near;
+    float fog_base;
     float fog_w_scale;
     float fog_distance;
     float depth_scale;
@@ -273,6 +273,7 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t type;
     uint8_t inherits_state;   /* same state as the previous op: emit none */
     uint8_t batched;          /* two-pass: every pass-0 triangle, then every pass 1 */
+    uint8_t fogged;           /* batched: a third pass adds the fog colour's share */
     uint8_t secondary;        /* two-pass: pass 1 is the secondary colour, no texture */
     uint8_t secondary_first;  /* secondary: pass 1 runs first, pass 0 adds (backend_emit_state) */
     uint8_t scissor_empty;
@@ -364,10 +365,9 @@ typedef struct MiniGLRixBackend {
     uint8_t edge_rules;
     /* What the current projection allows for fog, set by
      * minigl_rix_backend_set_projection: the near and far eye distances (far 0
-     * is unbounded) and the factor from the reciprocal clip w to the fog
-     * plane.  fog_near 0 means the projection cannot carry fog, unless
+     * is unbounded) and the clip w per unit of eye distance.  fog_near 0 means the projection cannot carry fog, unless
      * fog_ortho says it is orthographic. */
-    float fog_near, fog_far, fog_w_scale;
+    float fog_near, fog_far, fog_clip_scale;
     uint8_t fog_ortho;
     uint8_t frame_active;
     uint8_t needs_color_read;

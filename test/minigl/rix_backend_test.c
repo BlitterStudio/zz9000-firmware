@@ -3112,6 +3112,19 @@ static float fog_plane_factor(const float projection[16])
     return fog_near_of(projection) * 0.25f;
 }
 
+/* The fog base distance b the backend picks (p = b / d): a quarter of the
+ * near distance n, or for a linear fog that is 1 up to its start, half the
+ * start but no more than n. */
+static float fog_base_of(const float projection[16], uint32_t mode, float start, float end)
+{
+    float near_distance = fog_near_of(projection);
+    float base = near_distance * 0.25f;
+
+    if (mode == GL_LINEAR && start < end && start * 0.5f > base)
+        base = start * 0.5f < near_distance ? start * 0.5f : near_distance;
+    return base;
+}
+
 /* The CPU rasterizer's fog factor (apply_fog in minigl_raster.c). */
 static float fog_expected(uint32_t mode, float start, float end, float density, float distance)
 {
@@ -3150,6 +3163,9 @@ struct fog_scan {
     uint32_t w[FOG_SCAN_TRIANGLES][3];
     uint32_t features_before[FOG_SCAN_TRIANGLES];
     unsigned colors_before[FOG_SCAN_TRIANGLES], luts_before[FOG_SCAN_TRIANGLES];
+    uint32_t color_before[FOG_SCAN_TRIANGLES], fragment_before[FOG_SCAN_TRIANGLES];
+    uint32_t environment_before[FOG_SCAN_TRIANGLES], fragment, environment;
+    uint32_t words[FOG_SCAN_TRIANGLES][RIX_TRIANGLE_WORDS];
 };
 
 static void fog_scan_buffer(const struct model *model, unsigned buffer, struct fog_scan *scan)
@@ -3169,6 +3185,10 @@ static void fog_scan_buffer(const struct model *model, unsigned buffer, struct f
         } else if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_FOG_COLOR)) {
             scan->color = command[word + 1U];
             ++scan->colors;
+        } else if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_FRAGMENT_PIPELINE)) {
+            scan->fragment = command[word + 1U];
+        } else if (command[word] == (RIX_OP_RENDER_CONFIG | RIX_REG_TMU0_TEX_ENV)) {
+            scan->environment = command[word + 1U];
         } else if (op == RIX_OP_FOG_LUT_STREAM) {
             memcpy(scan->lut, &command[word + 1U], sizeof(scan->lut));
             ++scan->luts;
@@ -3182,6 +3202,10 @@ static void fog_scan_buffer(const struct model *model, unsigned buffer, struct f
                 scan->features_before[t] = scan->features;
                 scan->colors_before[t] = scan->colors;
                 scan->luts_before[t] = scan->luts;
+                scan->color_before[t] = scan->color;
+                scan->fragment_before[t] = scan->fragment;
+                scan->environment_before[t] = scan->environment;
+                memcpy(scan->words[t], &command[word + 1U], sizeof(scan->words[t]));
             }
             ++scan->triangles;
         }
@@ -3246,7 +3270,8 @@ static uint32_t fog_run(const ZZ9KMiniGLPacketSetState *state, const float *mode
 /* GL fog on a perspective projection draws on RasterIX: the fog feature bit,
  * the fog colour, and a table of the CPU's factor at the distances the plane
  * stands for.  Point i of the table is W = 2^i, which is the eye distance
- * n * 2^(i - 2). */
+ * b * 2^i for the fog base b (n / 4 for exponential fog; for the linear fog
+ * here, which starts at 4, the near distance). */
 static void test_fog_draws_on_rasterix(void)
 {
     static const struct { uint32_t mode; float start, end, density; } fogs[] = {
@@ -3267,7 +3292,8 @@ static void test_fog_draws_on_rasterix(void)
             ZZ9KMiniGLPacketSetState state = fog_state(fogs[fog].mode, fogs[fog].start,
                                                        fogs[fog].end, fogs[fog].density);
             struct fog_scan scan;
-            float near_distance = fog_near_of(projection);
+            float base = fog_base_of(projection, fogs[fog].mode, fogs[fog].start,
+                                     fogs[fog].end);
             unsigned i;
 
             assert(fog_run(&state, modelview, projection, constant_w, &scan) ==
@@ -3277,15 +3303,13 @@ static void test_fog_draws_on_rasterix(void)
             assert(scan.luts == 1U && scan.triangles == 1U);
             for (i = 0U; i < 33U; ++i) {
                 float expected = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
-                                              fogs[fog].density,
-                                              ldexpf(near_distance * 0.25f, (int)i));
+                                              fogs[fog].density, ldexpf(base, (int)i));
                 float value = (float)(int32_t)scan.lut[2U * i + 1U] / 1073741824.0f;
 
                 assert(fabsf(value - expected) < 1e-5f);
                 if (i < 32U) {
                     float next = fog_expected(fogs[fog].mode, fogs[fog].start, fogs[fog].end,
-                                              fogs[fog].density,
-                                              ldexpf(near_distance * 0.25f, (int)i + 1));
+                                              fogs[fog].density, ldexpf(base, (int)i + 1));
 
                     assert(fabsf((float)(int32_t)scan.lut[2U * i] / 4194304.0f -
                                  (next - expected)) < 1e-5f);
@@ -3293,6 +3317,79 @@ static void test_fog_draws_on_rasterix(void)
             }
         }
     }
+}
+
+/* A fogged lightmap draw takes three passes over all its triangles: unit 0
+ * fogged toward black, unit 1 multiplied in without fog, and black fogged
+ * toward the fog colour added from the first pass's triangles. */
+static void test_fogged_lightmap_adds_the_fog_last(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    ZZ9KMiniGLPacketSetState state = fog_state(GL_LINEAR, 4.0f, 40.0f, 0.0f);
+    MiniGLRixVertex v[4] = {
+        vertex(10.0f, 10.0f, 0xff8040ffU), vertex(60.0f, 10.0f, 0xff8040ffU),
+        vertex(10.0f, 60.0f, 0xff8040ffU), vertex(60.0f, 60.0f, 0xff8040ffU)
+    };
+    static const uint32_t texels[16] = { 0x808080ffU };
+    float modelview[16], projection[16];
+    struct fog_scan scan;
+    size_t estimate;
+    unsigned i;
+
+    fog_identity(modelview);
+    fog_frustum(projection, 1.0f, 64.0f);
+    init_backend(&backend, &model, TEXTURE_SLOTS);
+    minigl_rix_backend_set_projection(&backend, modelview, projection);
+    for (i = 1U; i <= 2U; ++i) {
+        assert(minigl_rix_backend_upload_texture(&backend, i, 0U, texels, 4U, 4U,
+                                                 ZZ9K_MGL_TEX_INTERNAL_RGB));
+        minigl_rix_backend_tex_params(&backend, i, GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+        minigl_rix_backend_bind_texture(&backend, i - 1U, i);
+    }
+    state.enabled_flags |= ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                           ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
+    state.depth_func = ZZ9K_MGL_WIRE_LEQUAL;
+    state.tex_env_mode[0] = state.tex_env_mode[1] = GL_MODULATE;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+    for (i = 0U; i < 4U; ++i) {
+        v[i].reciprocal_w = 0.1f + 0.05f * (float)i;
+        v[i].s1 = 0.25f * (float)i;
+    }
+    assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(&backend, &v[0], &v[1], &v[2]));
+    assert(minigl_rix_backend_add_triangle(&backend, &v[2], &v[1], &v[3]));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U));
+    estimate = backend.command_words_estimate;
+    assert(minigl_rix_backend_drain(&backend));
+    fog_scan_stream(&model, &scan);
+    assert(scan.triangles == 6U && scan.luts == 1U && scan.colors == 2U);
+    for (i = 0U; i < 6U; ++i) {
+        const unsigned pass = i / 2U;
+
+        assert(scan.luts_before[i] == 1U);
+        assert(((scan.features_before[i] & RIX_FEATURE_FOG) != 0U) == (pass != 1U));
+        assert(((scan.features_before[i] & RIX_FEATURE_BLEND) != 0U) == (pass != 0U));
+        assert(scan.color_before[i] == (pass == 2U ? FOG_COLOR : (FOG_COLOR & 0xffU)));
+        assert(scan.fragment_before[i] == scan.fragment_before[pass * 2U]);
+    }
+    assert(scan.fragment_before[0] != scan.fragment_before[2] &&
+           scan.fragment_before[2] != scan.fragment_before[4]);
+    assert(scan.environment_before[4] != scan.environment_before[0]);
+    assert(memcmp(scan.words[4], scan.words[0], 2U * sizeof(scan.words[0])) == 0);
+    assert(memcmp(scan.words[2], scan.words[0], sizeof(scan.words[0])) != 0);
+    assert(backend.submitted_command_words[0] <= estimate + 64U);
+
+    /* Without a batched first pass, and under a projection whose distance each
+     * primitive brings, the terms cannot be separated. */
+    state.depth_func = ZZ9K_MGL_WIRE_GEQUAL;
+    minigl_rix_backend_set_state(&backend, &state);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
+    state.depth_func = ZZ9K_MGL_WIRE_LEQUAL;
+    minigl_rix_backend_set_state(&backend, &state);
+    minigl_rix_backend_set_projection(&backend, modelview, modelview);
+    assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_FOG);
 }
 
 /* The w plane carries reciprocal w times s * n / 4, so the plane is 0.25 at the
@@ -3401,6 +3498,101 @@ static void test_fog_unit_reads_the_plane_the_backend_writes(void)
 }
 
 
+/* The largest difference between the unit's factor and the CPU's over eye
+ * distances from `from` to `to` (geometric steps), for a draw whose plane is
+ * `near_plane` at the distance `near_distance`. */
+static float fog_unit_error(const struct fog_scan *scan, float near_plane, float near_distance,
+                            float start, float end, float from, float to)
+{
+    float worst = 0.0f;
+    unsigned k;
+
+    for (k = 0U; k <= 4096U; ++k) {
+        float distance = from * powf(to / from, (float)k / 4096.0f);
+        float got = fog_unit_factor(scan->lut, near_plane * near_distance / distance);
+        float error = fabsf(got - fog_expected(GL_LINEAR, start, end, 0.0f, distance));
+
+        if (error > worst)
+            worst = error;
+    }
+    return worst;
+}
+
+/* Linear fog is 1 up to its start, so one that starts at twice the near
+ * distance n or later puts b = n in the plane instead of n / 4: the plane is
+ * n / d, 1 on the near plane, the table points are n * 2^i and the plane
+ * reads zero from n * 2^15 instead of n * 2^13.  A fog from 0.3 to 1 times a
+ * far plane at 10000 n, past the old reach, draws on RasterIX; through the
+ * unit model it matches the CPU at the table points and stays within the
+ * octave interpolation and the S1.15 step of the plane everywhere else.  A far
+ * plane at 50000 n is past the new reach and stays on the CPU. */
+static void test_fog_linear_base(void)
+{
+    float modelview[16], projection[16];
+    struct fog_scan scan;
+    ZZ9KMiniGLPacketSetState state;
+    unsigned i;
+
+    fog_identity(modelview);
+    fog_frustum(projection, 0.1f, 1000.0f);
+    state = fog_state(GL_LINEAR, 300.0f, 1000.0f, 0.0f);
+    {
+        /* Every vertex on the near plane: reciprocal clip w 1 / n. */
+        const float at_near[3] = { 10.0f, 10.0f, 10.0f };
+
+        assert(fog_run(&state, modelview, projection, at_near, &scan) ==
+               ZZ9K_MGL_FALLBACK_NONE);
+    }
+    assert(fabsf(fog_float(scan.w[0][0]) - 1.0f) < 1e-6f);
+    for (i = 0U; i < 33U; ++i) {
+        float expected = fog_expected(GL_LINEAR, 300.0f, 1000.0f, 0.0f, ldexpf(0.1f, (int)i));
+
+        assert(fabsf((float)(int32_t)scan.lut[2U * i + 1U] / 1073741824.0f - expected) < 1e-5f);
+        if (i >= 12U && i <= 13U) {
+            /* Distances 409.6 and 819.2, inside the fog: the plane steps
+             * there are exact powers of two. */
+            assert(fabsf(fog_unit_factor(scan.lut, ldexpf(1.0f, -(int)i)) - expected) < 1e-3f);
+        }
+    }
+    assert(fog_unit_error(&scan, fog_float(scan.w[0][0]), 0.1f, 300.0f, 1000.0f,
+                          0.1f, 1000.0f) < 0.25f);
+
+    /* The same fog shape at far / n = 100 has 128 times the plane steps
+     * across its band: what remains is the table's octave interpolation. */
+    fog_frustum(projection, 1.0f, 100.0f);
+    state = fog_state(GL_LINEAR, 30.0f, 100.0f, 0.0f);
+    {
+        const float at_near[3] = { 1.0f, 1.0f, 1.0f };
+
+        assert(fog_run(&state, modelview, projection, at_near, &scan) ==
+               ZZ9K_MGL_FALLBACK_NONE);
+    }
+    assert(fabsf(fog_float(scan.w[0][0]) - 1.0f) < 1e-6f);
+    assert(fog_unit_error(&scan, 1.0f, 1.0f, 30.0f, 100.0f, 1.0f, 100.0f) < 0.15f);
+
+    /* A start below 2 n takes half the start: the plane reads 0.5, which is
+     * no fog, exactly at the start. */
+    state = fog_state(GL_LINEAR, 1.0f, 50.0f, 0.0f);
+    {
+        const float at_near[3] = { 1.0f, 1.0f, 1.0f };
+
+        assert(fog_run(&state, modelview, projection, at_near, &scan) ==
+               ZZ9K_MGL_FALLBACK_NONE);
+    }
+    assert(fog_float(scan.w[0][0]) == 0.5f);
+    assert(fog_unit_factor(scan.lut, 0.5f) == 1.0f);
+
+    /* Past n * 2^15 the plane reads zero while the CPU still lets light
+     * through. */
+    fog_frustum(projection, 0.1f, 5000.0f);
+    state = fog_state(GL_LINEAR, 1500.0f, 5000.0f, 0.0f);
+    {
+        const float w[3] = { 1.0f, 1.0f, 1.0f };
+
+        assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    }
+}
+
 /* A draw without fog is what it was: no fog bit, colour or table, and the
  * reciprocal w untouched, with or without a perspective projection and after
  * fog was on. */
@@ -3501,9 +3693,10 @@ static void test_fog_cpu_cases(void)
     assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     state.fog_mode = FOG_EXP;
 
-    /* Past n * 2^13 the plane reads zero, which fogs fully.  An unbounded far
-     * plane lets a draw get there, so a fog that is still visible stays on the
-     * CPU; the bounded frustum never gets there. */
+    /* Past b * 2^15 the plane reads zero, which fogs fully: n * 2^13 for
+     * exponential fog.  An unbounded far plane lets a draw get there, so a fog
+     * that is still visible stays on the CPU; the bounded frustum never gets
+     * there. */
     state.fog_density = 1e-5f;
     assert(fog_run(&state, modelview, projection, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
@@ -3514,7 +3707,13 @@ static void test_fog_cpu_cases(void)
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     state.fog_density = 3e-4f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
-    state = fog_state(GL_LINEAR, 100.0f, 20000.0f, 0.0f);
+    /* Linear fog from 100 takes the base n = 1, so its reach is 32768. */
+    state = fog_state(GL_LINEAR, 100.0f, 40000.0f, 0.0f);
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
+    state.fog_end = 32000.0f;
+    assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
+    /* From 0.25 it takes n / 4 again, and its reach is 8192. */
+    state = fog_state(GL_LINEAR, 0.25f, 20000.0f, 0.0f);
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_FOG);
     state.fog_end = 8000.0f;
     assert(fog_run(&state, modelview, infinite, w, &scan) == ZZ9K_MGL_FALLBACK_NONE);
@@ -7244,7 +7443,9 @@ int main(void)
     test_polygon_offset_biases_fill_depth();
     test_fog_draws_on_rasterix();
     test_fog_plane_is_scaled_reciprocal_w();
+    test_fogged_lightmap_adds_the_fog_last();
     test_fog_unit_reads_the_plane_the_backend_writes();
+    test_fog_linear_base();
     test_fog_off_draws_unchanged();
     test_fog_cpu_cases();
     test_fog_orthographic_distances();

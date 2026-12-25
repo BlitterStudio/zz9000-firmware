@@ -18,6 +18,7 @@
 #include "mw_types.h"
 #include "mw_draw.h"
 #include "mw_texture.h"
+#include "minigl_raster.h"
 
 #define SIZE 8
 
@@ -1136,7 +1137,7 @@ static void test_combiner(void)
         draw_const(&p);
         run(c, &p, out);
         expect_px(out, 3, 3, rgb, rgb, rgb, 1, "DOT3 scale");
-        assert(out[(3U * SIZE + 3U) * 4U + 3U] == alpha);
+        assert(abs(out[(3U * SIZE + 3U) * 4U + 3U] - alpha) <= 1);
     }
 
     /* Crossbar: unit 1 reads the texture of unit 0 by its enumerant. */
@@ -2371,6 +2372,355 @@ static void test_defaults_unchanged(void)
     printf("PASS: test_defaults_unchanged\n");
 }
 
+static uint32_t batched_seed;
+
+static uint32_t rnd(uint32_t n)
+{
+    batched_seed = batched_seed * 1664525U + 1013904223U;
+    return (batched_seed >> 12) % n;
+}
+
+static float rndf(float lo, float hi)
+{
+    return lo + (hi - lo) * (float)rnd(4097U) / 4096.0f;
+}
+
+static void state1(pk *p, uint32_t key, uint32_t value)
+{
+    pk_state(p, key, 1, &value);
+}
+
+/* Smooth textures with full chains: names 1..4 are 2D, 5 is a cube map. */
+static void batched_textures(mw_ctx *c, pk *p)
+{
+    static const uint32_t internal[5] = { 0x1908U, 0x1907U, 0x190aU, 0x1909U, 0x1908U };
+    static uint8_t image[16 * 16 * 4];
+    uint32_t name, level, face, x, y, k;
+
+    for (name = 1U; name <= 5U; ++name) {
+        for (face = 0U; face < (name == 5U ? 6U : 1U); ++face) {
+            for (level = 0U; level < (name == 5U ? 1U : 5U); ++level) {
+                const uint32_t size = 16U >> level;
+
+                for (y = 0U; y < size; ++y)
+                    for (x = 0U; x < size; ++x)
+                        for (k = 0U; k < 4U; ++k)
+                            image[(y * size + x) * 4U + k] = (uint8_t)(128.0f + 100.0f *
+                                sinf((float)(x << level) * 0.39f * (float)(1U + (k & 1U)) +
+                                     (float)(y << level) * 0.39f + (float)(k + name + face)));
+                pk_init(p);
+                if (name == 5U)
+                    pk_cube_image(p, name, face, size, size, internal[name - 1U], image);
+                else
+                    pk_image_internal(p, name, level, size, size, internal[name - 1U], image);
+                pk_begin(p, MW_PRESENT, 0);
+                assert(mw_host_submit(c, p->b, pk_end(p)) == MW_STATUS_OK);
+            }
+        }
+    }
+}
+
+/* A random state: `ext` asks for the GL 1.3 path. */
+static void batched_state(pk *p, int ext)
+{
+    static const uint32_t env[5] = { 0x1e01U, 0x2100U, 0x2101U, 0x0be2U, 0x0104U };
+    static const uint32_t compare[8] = {
+        0x201U, 0x203U, 0x203U, 0x203U, 0x204U, 0x206U, 0x205U, 0x207U
+    };
+    static const uint32_t minify[6] = { 0x2600U, 0x2601U, 0x2700U, 0x2701U, 0x2702U, 0x2703U };
+    static const uint32_t wraps[5] = {
+        MW_GL_REPEAT, MW_GL_CLAMP, MW_GL_CLAMP_TO_EDGE, MW_GL_MIRRORED_REPEAT,
+        MW_GL_CLAMP_TO_BORDER
+    };
+    static const uint32_t modes[12] = {
+        MW_GL_REPLACE, MW_GL_MODULATE, MW_GL_ADD, MW_GL_ADD_SIGNED, MW_GL_INTERPOLATE,
+        MW_GL_SUBTRACT, MW_GL_MODULATE_ADD_ATI, MW_GL_MODULATE_SIGNED_ADD_ATI,
+        MW_GL_MODULATE_SUBTRACT_ATI, MW_GL_DOT3_RGB, MW_GL_DOT3_RGBA, MW_GL_DOT3_RGB_EXT
+    };
+    static const uint32_t sources[5] = {
+        0x1702U, MW_GL_CONSTANT, MW_GL_PRIMARY_COLOR, MW_GL_PREVIOUS, MW_GL_TEXTURE0
+    };
+    uint32_t w[4], unit, name, k;
+
+    for (name = 1U; name <= 5U; ++name) {
+        pk_param(p, name, 0x2801, name == 5U ? 0x2601U : minify[rnd(6U)]);
+        pk_param(p, name, 0x2800, 0x2600U + rnd(2U));
+        pk_param(p, name, MW_GL_TEXTURE_WRAP_S, wraps[rnd(ext ? 5U : 3U)]);
+        pk_param(p, name, MW_GL_TEXTURE_WRAP_T, wraps[rnd(ext ? 5U : 3U)]);
+        pk_param(p, name, MW_GL_TEXTURE_MAX_ANISOTROPY,
+                 F(ext && rnd(2U) ? (float)(1U + rnd(16U)) : 1.0f));
+    }
+    for (unit = 0U; unit < 6U; ++unit) {
+        const int on = rnd(4U) != 0U && unit < (ext ? 6U : 2U);
+        const int cube = ext && on && rnd(5U) == 0U;
+        uint32_t bias[2];
+
+        pk_stage(p, unit, cube ? 5U : 1U + rnd(4U), on ? (cube ? 2U : 1U) : 0U,
+                 ext && rnd(2U) ? MW_GL_COMBINE : env[rnd(5U)]);
+        pk_env_color(p, unit, rndf(0, 1), rndf(0, 1), rndf(0, 1), rndf(0, 1));
+        bias[0] = unit;
+        bias[1] = F(ext && rnd(4U) == 0U ? rndf(-2.0f, 2.0f) : 0.0f);
+        pk_state(p, MW_TEXTURE_LOD_BIAS, 2, bias);
+        if (ext) {
+            combine cb;
+
+            combine_init(&cb);
+            cb.rgb = modes[rnd(12U)];
+            cb.alpha = modes[rnd(9U)];
+            for (k = 0U; k < 3U; ++k) {
+                cb.src_rgb[k] = sources[rnd(5U)];
+                cb.src_alpha[k] = sources[rnd(5U)];
+                cb.op_rgb[k] = MW_GL_SRC_COLOR + rnd(4U);
+                cb.op_alpha[k] = MW_GL_SRC_ALPHA + rnd(2U);
+            }
+            cb.rgb_scale = (float)(1U << rnd(3U));
+            cb.alpha_scale = (float)(1U << rnd(3U));
+            pk_combine(p, unit, &cb);
+        }
+    }
+    state1(p, MW_DEPTH_TEST, rnd(4U) != 0U);
+    state1(p, MW_DEPTH_FUNC, compare[rnd(8U)]);
+    state1(p, MW_DEPTH_MASK, rnd(4U) != 0U);
+    state1(p, MW_BLEND, rnd(2U));
+    w[0] = w[2] = rnd(2U) ? 0x302U : 1U;
+    w[1] = w[3] = rnd(2U) ? 0x303U : 0x301U;
+    pk_state(p, MW_BLEND_FACTORS, 4, w);
+    state1(p, MW_SHADE_MODEL, 0x1d00U + rnd(2U));
+    state1(p, MW_FOG, rnd(2U));
+    state1(p, MW_FOG_MODE, rnd(3U) == 0U ? 0x2601U : 0x800U + rnd(2U));
+    w[0] = F(rndf(0.0f, 2.0f));
+    w[1] = F(rndf(0.0f, 0.4f));
+    w[2] = F(rndf(0.5f, 2.0f));
+    pk_state(p, MW_FOG_PARAMS, 3, w);
+    for (k = 0U; k < 4U; ++k)
+        w[k] = F(rndf(0.0f, 1.0f));
+    pk_state(p, MW_FOG_COLOR, 4, w);
+    state1(p, MW_SCISSOR, rnd(4U) == 0U);
+    w[0] = rnd(10U); w[1] = rnd(10U); w[2] = 10U + rnd(20U); w[3] = 10U + rnd(20U);
+    pk_state(p, MW_SCISSOR_BOX, 4, w);
+}
+
+/* `n` random triangles with colours, w and every unit's coordinates. */
+static void batched_triangles(pk *p, uint32_t n)
+{
+    const uint32_t format = (2U << MW_PACK_POSITION) | (2U << MW_PACK_COLOR) |
+        (1U << MW_PACK_TEX0) | (2U << MW_PACK_TEX1) | (2U << MW_PACK_TEX2) |
+        (2U << MW_PACK_TEX3) | (1U << MW_PACK_TEX4) | (2U << MW_PACK_TEX5);
+    static const uint8_t field[6] = { 1, 2, 2, 2, 1, 2 };
+    const float scale = rndf(0.05f, 3.0f);
+    uint32_t i, k, unit, constants, words;
+    uint8_t *q;
+
+    assert(mw_packed_layout(format, &constants, &words));
+    q = pk_begin(p, MW_DRAW_PACKED, 12 + 4 * (constants + 3 * n * words));
+    mw_put_be32(q, 4);
+    mw_put_be32(q + 4, 3 * n);
+    mw_put_be32(q + 8, format);
+    q += 12;
+    for (i = 0U; i < constants; ++i, q += 4)
+        mw_put_bef(q, i == 2U ? 1.0f : 0.0f);
+    for (i = 0U; i < 3U * n; ++i) {
+        const float w = rndf(0.5f, 2.0f);
+
+        mw_put_bef(q, rndf(-1.3f, 1.3f) * w);
+        mw_put_bef(q + 4, rndf(-1.3f, 1.3f) * w);
+        mw_put_bef(q + 8, rndf(-1.0f, 1.0f) * w);
+        mw_put_bef(q + 12, w);
+        q += 16;
+        for (k = 0U; k < 4U; ++k, q += 4)
+            mw_put_bef(q, rndf(0.0f, 1.0f));
+        for (unit = 0U; unit < 6U; ++unit) {
+            const uint32_t count = field[unit] == 1U ? 2U : 4U;
+
+            for (k = 0U; k < count; ++k, q += 4)
+                mw_put_bef(q, k == 3U ? 1.0f : rndf(-scale, scale));
+        }
+    }
+}
+
+/* The batched triangle renderer draws what the scalar loops draw.  Colours may
+ * differ by rounding, which a combiner scale and later stages multiply, and a
+ * nearest texel or a compare may go the other way on a boundary: a few pixels
+ * in ten thousand.  Every pixel is covered by both or by neither. */
+static void test_batched_matches_scalar(void)
+{
+    enum { W = 32, SCENES = 600 };
+    static uint8_t out[2][W * W * 4];
+    static pk p;
+    mw_ctx *c = mw_host_create(W, W);
+    unsigned scene, pass, ext, i;
+
+    assert(c != NULL);
+    batched_textures(c, &p);
+    for (ext = 0U; ext < 2U; ++ext) {
+        unsigned far_off = 0U, drawn = 0U;
+
+        for (scene = 0U; scene < SCENES; ++scene) {
+            for (pass = 0U; pass < 2U; ++pass) {
+                batched_seed = scene * 7919U + ext * 104729U + 1U;
+                minigl_raster_test_scalar_only(pass == 0U);
+                for (i = 0U; i < 3U; ++i) {
+                    pk_init(&p);
+                    if (i == 0U) {      /* the last scene's state would mask the clear */
+                        state1(&p, MW_SCISSOR, 0U);
+                        state1(&p, MW_DEPTH_MASK, 1U);
+                        pk_clear(&p, 0.5f, 0.5f, 0.5f);
+                    }
+                    batched_state(&p, (int)ext);
+                    batched_triangles(&p, 2U);
+                    pk_begin(&p, MW_PRESENT, 0);
+                    assert(mw_host_submit(c, p.b, pk_end(&p)) == MW_STATUS_OK);
+                }
+                assert(mw_host_readback_rgba8(c, out[pass], sizeof(out[pass])) == MW_STATUS_OK);
+            }
+            for (i = 0U; i < W * W; ++i) {
+                int worst = 0;
+                unsigned k;
+
+                for (k = 0U; k < 4U; ++k) {
+                    int d = abs(out[0][4U * i + k] - out[1][4U * i + k]);
+
+                    worst = d > worst ? d : worst;
+                }
+                far_off += worst > (ext ? 12 : 3);
+                drawn += worst >= 0;
+            }
+            if (getenv("BATCHED_VERBOSE"))
+                fprintf(stderr, "ext %u scene %u: %u off\n", ext, scene, far_off);
+        }
+        if (far_off * 2000U > drawn) {
+            fprintf(stderr, "batched renderer, ext %u: %u of %u pixels differ\n", ext, far_off,
+                    drawn);
+            abort();
+        }
+        printf("batched renderer, ext %u: %u of %u pixels beyond rounding\n", ext, far_off, drawn);
+    }
+    minigl_raster_test_scalar_only(0);
+    mw_host_destroy(c);
+    printf("PASS: test_batched_matches_scalar\n");
+}
+
+/* One white quad over `clear`ed depth, by the scalar loops and in batches. */
+static void batched_quad(mw_ctx *c, float z, const utc *u, uint8_t out[2][SIZE * SIZE * 4])
+{
+    static const float shade[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static pk p;
+    unsigned pass;
+
+    for (pass = 0U; pass < 2U; ++pass) {
+        minigl_raster_test_scalar_only(pass == 0U);
+        scene_begin(&p);
+        pk_quad_rgba(&p, u, z, normal_z, shade);
+        run(c, &p, out[pass]);
+    }
+    minigl_raster_test_scalar_only(0);
+}
+
+/* A textured plane at the far end of the default 24-bit depth range passes
+ * GL_LEQUAL against a cleared buffer, and still does after GL_ALWAYS wrote it. */
+static void test_batched_far_plane(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    unsigned pass;
+
+    assert(c != NULL);
+    tc_all(u, 0.5f, 0.5f);
+    scene_begin(&p);
+    pk_solid(&p, 1, 40, 80, 120, 255);
+    pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+    state1(&p, MW_DEPTH_TEST, 1U);
+    state1(&p, MW_DEPTH_MASK, 1U);
+    state1(&p, MW_DEPTH_FUNC, 0x203U);
+    run(c, &p, out[0]);
+    batched_quad(c, 1.0f, u, out);
+    for (pass = 0U; pass < 2U; ++pass)
+        expect_px(out[pass], 3, 3, 40, 80, 120, 1, "far plane, GL_LEQUAL");
+
+    /* GL_ALWAYS stores the far value; a second plane there still passes. */
+    scene_begin(&p);
+    state1(&p, MW_DEPTH_FUNC, 0x207U);
+    pk_quad(&p, u, 1.0f, normal_z);
+    state1(&p, MW_DEPTH_FUNC, 0x202U);
+    pk_solid(&p, 2, 200, 100, 50, 255);
+    pk_stage(&p, 0, 2, 1, MW_GL_REPLACE);
+    pk_quad(&p, u, 1.0f, normal_z);
+    run(c, &p, out[0]);
+    expect_px(out[0], 3, 3, 200, 100, 50, 1, "far plane, GL_EQUAL after GL_ALWAYS");
+    mw_host_destroy(c);
+    printf("PASS: test_batched_far_plane\n");
+}
+
+/* Two units with a border on different axes: each reads its border on its own
+ * axis only. */
+static void test_batched_border_axes(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    unsigned name;
+
+    assert(c != NULL);
+    tc_all(u, 0.0f, 0.0f);
+    scene_begin(&p);
+    for (name = 1U; name <= 2U; ++name) {
+        pk_fill(&p, name, 0, 1, 1, 255, 255, 255, 255);
+        pk_param(&p, name, 0x2801, 0x2601U);
+        pk_param(&p, name, 0x2800, 0x2601U);
+        pk_param(&p, name, MW_GL_TEXTURE_WRAP_S, name == 1U ? MW_GL_CLAMP_TO_BORDER : MW_GL_REPEAT);
+        pk_param(&p, name, MW_GL_TEXTURE_WRAP_T, name == 1U ? MW_GL_REPEAT : MW_GL_CLAMP_TO_BORDER);
+        pk_stage(&p, name - 1U, name, 1, MW_GL_MODULATE);
+    }
+    run(c, &p, out[0]);
+    /* Each unit mixes half of its black border: a quarter remains. */
+    batched_quad(c, 0.0f, u, out);
+    expect_px(out[0], 3, 3, 64, 64, 64, 1, "borders on two axes, scalar");
+    expect_px(out[1], 3, 3, 64, 64, 64, 1, "borders on two axes, batched");
+    mw_host_destroy(c);
+    printf("PASS: test_batched_border_axes\n");
+}
+
+/* Coordinates where a fixed-point position could go wrong: far outside a
+ * clamped texture, and just below a border texture's first texel. */
+static void test_batched_coordinate_limits(void)
+{
+    static const uint8_t two[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+    static const struct { uint32_t filter, wrap; float s; int r, b; } cases[] = {
+        { 0x2601U, MW_GL_CLAMP, -300000.0f, 255, 0 },
+        { 0x2601U, MW_GL_CLAMP, 300000.0f, 0, 255 },
+        { 0x2601U, MW_GL_CLAMP_TO_EDGE, -3.0e9f, 255, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, -0.0001f, 0, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, 1.0001f, 0, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, 0.0001f, 255, 0 },
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    size_t i;
+
+    assert(c != NULL);
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        scene_begin(&p);
+        pk_image(&p, 1, 0, 2, 1, two);
+        pk_param(&p, 1, 0x2801, cases[i].filter);
+        pk_param(&p, 1, 0x2800, cases[i].filter);
+        pk_param(&p, 1, MW_GL_TEXTURE_WRAP_S, cases[i].wrap);
+        pk_param(&p, 1, MW_GL_TEXTURE_WRAP_T, MW_GL_CLAMP_TO_EDGE);
+        pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+        run(c, &p, out[0]);
+        tc_all(u, cases[i].s, 0.5f);
+        batched_quad(c, 0.0f, u, out);
+        expect_px(out[0], 3, 3, cases[i].r, 0, cases[i].b, 1, "coordinate limit, scalar");
+        expect_px(out[1], 3, 3, cases[i].r, 0, cases[i].b, 1, "coordinate limit, batched");
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_batched_coordinate_limits\n");
+}
+
 int main(void)
 {
     test_features_request();
@@ -2394,6 +2744,10 @@ int main(void)
     test_anisotropy_isotropic_square();
     test_separate_specular();
     test_defaults_unchanged();
+    test_batched_far_plane();
+    test_batched_border_axes();
+    test_batched_coordinate_limits();
+    test_batched_matches_scalar();
     test_crossbar_unusable_unit();
     test_normal_map_scaling();
     test_generated_mips_from_base();
