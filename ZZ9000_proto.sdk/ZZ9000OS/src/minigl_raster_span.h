@@ -564,9 +564,10 @@ static __attribute__((noinline)) void span_choose_path(SpanTriangle *tri, unsign
     for (k = 0U; k < 2U; ++k) {
         if (su->wrap[k] == GL_MIRRORED_REPEAT || su->wrap[k] == GL_CLAMP_TO_BORDER)
             return;
-        /* A repeated coordinate wraps as an integer, so it has to fit one. */
+        /* The coordinate is wrapped or clamped as an integer, so it has to
+         * fit one. */
         most = max_f(fabsf(p[0][k]), max_f(fabsf(p[1][k]), fabsf(p[2][k])));
-        if (su->wrap[k] == GL_REPEAT && !(most * su->size[k] * 4096.0f < least * 1073741824.0f))
+        if (!(most * su->size[k] * 4096.0f < least * 1073741824.0f))
             return;
     }
     tri->path[u] = SPAN_PATH_EXACT;
@@ -722,12 +723,20 @@ static inline void span_position(int32_t *out, const SpanLevel *level, const flo
 {
 #if defined(__ARM_NEON)
     float32x2_t p = vmul_f32(vld1_f32(uv), vld1_f32(level->size256));
-    int32x2_t at = vcvt_s32_f32(linear ? vadd_f32(p, vdup_n_f32(0.5f)) : p);
+    int32x2_t at;
 
+    /* Rounded down: just below zero is outside a border texture. */
+    if (linear)
+        p = vadd_f32(p, vdup_n_f32(0.5f));
+    at = vcvt_s32_f32(p);
+    at = vadd_s32(at, vshr_n_s32(vreinterpret_s32_f32(vsub_f32(p, vcvt_f32_s32(at))), 31));
     vst1_s32(out, linear ? vsub_s32(at, vdup_n_s32(128)) : at);
 #else
-    out[0] = vec_int(uv[0] * level->size256[0] + (linear ? 0.5f : 0.0f)) - (linear ? 128 : 0);
-    out[1] = vec_int(uv[1] * level->size256[1] + (linear ? 0.5f : 0.0f)) - (linear ? 128 : 0);
+    unsigned k;
+
+    for (k = 0U; k < 2U; ++k)
+        out[k] = vec_int(floorf(uv[k] * level->size256[k] + (linear ? 0.5f : 0.0f))) -
+                 (linear ? 128 : 0);
 #endif
 }
 

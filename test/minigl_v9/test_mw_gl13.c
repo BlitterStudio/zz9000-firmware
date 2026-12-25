@@ -2683,6 +2683,44 @@ static void test_batched_border_axes(void)
     printf("PASS: test_batched_border_axes\n");
 }
 
+/* Coordinates where a fixed-point position could go wrong: far outside a
+ * clamped texture, and just below a border texture's first texel. */
+static void test_batched_coordinate_limits(void)
+{
+    static const uint8_t two[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+    static const struct { uint32_t filter, wrap; float s; int r, b; } cases[] = {
+        { 0x2601U, MW_GL_CLAMP, -300000.0f, 255, 0 },
+        { 0x2601U, MW_GL_CLAMP, 300000.0f, 0, 255 },
+        { 0x2601U, MW_GL_CLAMP_TO_EDGE, -3.0e9f, 255, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, -0.0001f, 0, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, 1.0001f, 0, 0 },
+        { 0x2600U, MW_GL_CLAMP_TO_BORDER, 0.0001f, 255, 0 },
+    };
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    size_t i;
+
+    assert(c != NULL);
+    for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        scene_begin(&p);
+        pk_image(&p, 1, 0, 2, 1, two);
+        pk_param(&p, 1, 0x2801, cases[i].filter);
+        pk_param(&p, 1, 0x2800, cases[i].filter);
+        pk_param(&p, 1, MW_GL_TEXTURE_WRAP_S, cases[i].wrap);
+        pk_param(&p, 1, MW_GL_TEXTURE_WRAP_T, MW_GL_CLAMP_TO_EDGE);
+        pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+        run(c, &p, out[0]);
+        tc_all(u, cases[i].s, 0.5f);
+        batched_quad(c, 0.0f, u, out);
+        expect_px(out[0], 3, 3, cases[i].r, 0, cases[i].b, 1, "coordinate limit, scalar");
+        expect_px(out[1], 3, 3, cases[i].r, 0, cases[i].b, 1, "coordinate limit, batched");
+    }
+    mw_host_destroy(c);
+    printf("PASS: test_batched_coordinate_limits\n");
+}
+
 int main(void)
 {
     test_features_request();
@@ -2708,6 +2746,7 @@ int main(void)
     test_defaults_unchanged();
     test_batched_far_plane();
     test_batched_border_axes();
+    test_batched_coordinate_limits();
     test_batched_matches_scalar();
     test_crossbar_unusable_unit();
     test_normal_map_scaling();
