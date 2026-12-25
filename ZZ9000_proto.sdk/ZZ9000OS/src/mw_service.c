@@ -375,7 +375,7 @@ void mw_service_init(void)
                      MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED |
                      MW_CAP_DRAW_CACHE_INDEXED | MW_CAP_DRAW_RESIDENT_INDEXED |
                      MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS |
-                     MW_CAP_SLOT_HANDLES |
+                     MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES |
                      (minigl_platform_flip_can_sync() ? MW_CAP_PRESENT_SYNC : 0U));
     }
     g_doorbell_pending = 0;

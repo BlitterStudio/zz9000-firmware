@@ -161,6 +161,8 @@
 /* Additional layouts negotiated via MW_CAP_DRAW_RESIDENT_NORMALS. */
 #define MW_DRAW_RESIDENT_XYZ_N      0x101UL
 #define MW_DRAW_RESIDENT_XYZ_ST_N   0x111UL
+/* Negotiated via MW_CAP_DRAW_RESIDENT_COLORS: XYZ and four f32 of colour. */
+#define MW_DRAW_RESIDENT_XYZ_RGBAF  0x009UL
 #define MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES 196592UL
 
 /* Opcode 54's six words followed by independent index slot, incarnation,
@@ -183,6 +185,9 @@ static inline int mw_resident_layout(uint32_t format, uint32_t *prefix, uint32_t
     case MW_DRAW_RESIDENT_XYZ_RGBA_ST:
         *prefix = 44U; *stride = 24U;
         return 1;
+    case MW_DRAW_RESIDENT_XYZ_RGBAF:
+        *prefix = 60U; *stride = 28U;
+        return 1;
     case MW_DRAW_RESIDENT_XYZ_N:
         *prefix = 64U; *stride = 24U;
         return 1;
@@ -196,7 +201,8 @@ static inline int mw_resident_layout(uint32_t format, uint32_t *prefix, uint32_t
 
 static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 {
-    return (format == MW_DRAW_RESIDENT_XYZ_N || format == MW_DRAW_RESIDENT_XYZ_ST_N) ?
+    return (format == MW_DRAW_RESIDENT_XYZ_N || format == MW_DRAW_RESIDENT_XYZ_ST_N ||
+            format == MW_DRAW_RESIDENT_XYZ_RGBAF) ?
            MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES : MW_DRAW_RESIDENT_SLOT_BYTES;
 }
 /* Custom raw texture format tokens */
