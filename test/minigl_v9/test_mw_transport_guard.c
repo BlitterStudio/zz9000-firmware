@@ -42,7 +42,7 @@ static void test_bind_zeroes_control_memory(void)
     const uint32_t capabilities = MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
         MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED | MW_CAP_DRAW_CACHE_INDEXED |
         MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH |
-        MW_CAP_DRAW_RESIDENT_NORMALS | MW_CAP_SLOT_HANDLES;
+        MW_CAP_DRAW_RESIDENT_NORMALS | MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES;
     unsigned i;
     volatile ZZ9KMiniGLStatusV9 *status =
         (volatile ZZ9KMiniGLStatusV9 *)(void *)(g_window + MW_WINDOW_STATUS_OFFSET);

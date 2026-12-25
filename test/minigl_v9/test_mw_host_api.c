@@ -1720,7 +1720,7 @@ static void test_resident_both_oracle(void)
 static void test_resident_normal_oracle(void)
 {
     static const struct { uint32_t format, prefix, stride, reuse_count; } layouts[] = {
-        {0x101U, 64U, 24U, 8190U}, {0x111U, 48U, 32U, 3231U}
+        {0x101U, 64U, 24U, 8190U}, {0x111U, 48U, 32U, 3231U}, {0x009U, 60U, 28U, 8190U}
     };
     static const float xy[3][2] = {{-0.75f, -0.75f}, {0.75f, -0.75f}, {0.0f, 0.75f}};
     const uint32_t vertices = 5940U;
@@ -1757,6 +1757,13 @@ static void test_resident_normal_oracle(void)
             mw_put_bef(v, xy[i % 3U][0]);
             mw_put_bef(v + 4U, xy[i % 3U][1]);
             mw_put_bef(v + 8U, i < vertices - 3U ? -0.25f : 0.25f);
+            if (stride == 28U) {
+                mw_put_bef(v + 12U, (i % 3U) * 0.25f);
+                mw_put_bef(v + 16U, i < vertices - 3U ? 1.0f : 0.5f);
+                mw_put_bef(v + 20U, 0.75f);
+                mw_put_bef(v + 24U, 1.0f);
+                continue;
+            }
             if (stride == 32U) {
                 mw_put_bef(v + 12U, 0.25f);
                 mw_put_bef(v + 16U, -0.5f);
@@ -1814,13 +1821,13 @@ static void test_resident_normal_oracle(void)
         }
     }
     bytes = resident_fixture(wire, MW_DRAW_RESIDENT_INDEXED, MW_DRAW_RESIDENT_STORE,
-                             a->handle, 7U, 4U, 9U, 0U, 0U);
+                             a->handle, 7U, 5U, 9U, 0U, 0U);
     assert(mw_host_submit(a, wire, bytes) == MW_STATUS_OK);
     free(ordinary);
     free(wire);
     mw_host_destroy(b);
     mw_host_destroy(a);
-    printf("PASS: large normal-bearing resident STORE and REUSE match ordinary packed draws\n");
+    printf("PASS: large resident STORE and REUSE match ordinary packed draws\n");
 }
 
 int main(int argc, char **argv)

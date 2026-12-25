@@ -386,7 +386,8 @@ static void test_resident_indexed_capacity(void)
         {MW_DRAW_RESIDENT_XYZ_ST_ST, 44U, 28U, 1024U, 1890U},
         {MW_DRAW_RESIDENT_XYZ_RGBA_ST, 44U, 24U, 1024U, 3936U},
         {0x101U, 64U, 24U, 7688U, 6006U},
-        {0x111U, 48U, 32U, 5940U, 3231U}
+        {0x111U, 48U, 32U, 5940U, 3231U},
+        {0x009U, 60U, 28U, 6800U, 3066U}
     };
     uint8_t *packet = calloc(1, 24U + MW_DRAW_RESIDENT_HEADER +
                                 MW_DRAW_RESIDENT_NORMAL_SLOT_BYTES + 16U);

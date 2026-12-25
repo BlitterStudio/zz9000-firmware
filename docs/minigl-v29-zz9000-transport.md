@@ -157,6 +157,9 @@ Probe the SDK registers before acquiring the module:
      not the global SDK capabilities. See sections 4.2 and 6.3.
    - Bit 28 (`MW_CAP_PRESENT_SYNC`) allows `MW_PRESENT_SPAN_SYNC` in
      `MW_PRESENT_SPAN`, see [Vertical sync](#vertical-sync).
+   - Bit 29 (`MW_CAP_DRAW_RESIDENT_COLORS`) enables the layout with a float
+     colour per vertex below. The library must observe bits 21, 24 and 25
+     as well.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -619,9 +622,10 @@ These commands accept triangle lists and packed layouts `0x011` (XYZ/ST0),
 accept `0x101` (XYZ/normal, 64-byte packed prefix, 24-byte vertex) and
 `0x111` (XYZ/ST0/normal, 48-byte packed prefix, 32-byte vertex). The vertices
 use the ordinary packed order: XYZ, ST0 if present, then the three normal
-components. The reconstructed draw, including the packed prefix and padded
-index tail, may not exceed 32,496 bytes for the first three layouts or
-196,592 bytes for the two normal-bearing layouts.
+components. With bit 29 they also accept `0x009` (XYZ, then RGBA as four
+floats, 60-byte packed prefix, 28-byte vertex). The reconstructed draw,
+including the packed prefix and padded index tail, may not exceed 32,496 bytes
+for the first three layouts or 196,592 bytes for the layouts of bits 26 and 29.
 
 Counts and indices obey the ordinary indexed draw limits. The lock span must
 fit the U16 source index range. Before running the packet, the card checks its
@@ -637,7 +641,7 @@ without growing the slot. Packed decoding and triangle setup consume geometry
 before returning; RasterIX keeps its own recorded triangles and state.
 
 Legacy slots charge at most 2 MiB per context, or 2 MiB plus 32 KiB while a
-replacement and its old slot coexist. With normal-bearing layouts the upper
+replacement and its old slot coexist. With the layouts of bits 26 and 29 the upper
 bound is 16 MiB plus 257 KiB, including a replacement. These bounds cover
 live vertex slot allocations and allocator overhead. Large allocations
 round up to 64 KiB card pages. The separate index cache has its own limit
