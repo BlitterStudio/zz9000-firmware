@@ -181,7 +181,6 @@ static void span_level_range(SpanUnit *su, const Texture *tex, unsigned first, u
         su->log2_size[0] = __builtin_ctz(base->width);
         su->log2_size[1] = __builtin_ctz(base->height);
     }
-    memset(g_batch.outside, 0, sizeof(g_batch.outside));
 }
 
 /* One of the two classic units, as sample() and texture_env() treat it. */
@@ -888,6 +887,12 @@ static void span_filter_taps(const SpanUnit *su, unsigned n)
     int deeper;
     unsigned i;
 
+    /* span_border_mix() reads both axes, span_texels() writes those with a
+     * border: the other one must not keep an earlier unit's flags. */
+    if (su->border)
+        for (i = 0U; i < 2U; ++i)
+            if (su->wrap[i] != GL_CLAMP_TO_BORDER)
+                memset(g_batch.outside[i], 0, n * sizeof(int32_t));
     for (deeper = 0; deeper < 2; ++deeper) {
         if (deeper) {
             if (su->mip != SPAN_MIP_LINEAR)
@@ -1658,9 +1663,10 @@ static inline vi span_depth_value(const SpanDepth *d, vf z)
     vf ranged = vf_add(d->base, vf_mul(z, d->range));
     vi value;
 
-    /* A failing z outside 0 .. 1 may give any value. */
+    /* A failing z outside 0 .. 1 may give any value.  At 1 the half rounds the
+     * 24-bit sum up to 2^24. */
     if (d->plain)
-        return vf_trunc(vf_add(vf_mul(z, d->scale), vf_dup(0.5f)));
+        return vi_min(vf_trunc(vf_add(vf_mul(z, d->scale), vf_dup(0.5f))), d->max);
     ranged = vf_add(vf_add(ranged, d->offset), d->polygon_offset);
     ranged = vf_max(vf_min(ranged, one), zero);
     value = vi_min(vf_trunc(vf_add(vf_mul(ranged, d->scale), vf_dup(0.5f))), d->max);

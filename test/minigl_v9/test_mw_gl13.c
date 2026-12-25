@@ -2600,6 +2600,89 @@ static void test_batched_matches_scalar(void)
     printf("PASS: test_batched_matches_scalar\n");
 }
 
+/* One white quad over `clear`ed depth, by the scalar loops and in batches. */
+static void batched_quad(mw_ctx *c, float z, const utc *u, uint8_t out[2][SIZE * SIZE * 4])
+{
+    static const float shade[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static pk p;
+    unsigned pass;
+
+    for (pass = 0U; pass < 2U; ++pass) {
+        minigl_raster_test_scalar_only(pass == 0U);
+        scene_begin(&p);
+        pk_quad_rgba(&p, u, z, normal_z, shade);
+        run(c, &p, out[pass]);
+    }
+    minigl_raster_test_scalar_only(0);
+}
+
+/* A textured plane at the far end of the default 24-bit depth range passes
+ * GL_LEQUAL against a cleared buffer, and still does after GL_ALWAYS wrote it. */
+static void test_batched_far_plane(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    unsigned pass;
+
+    assert(c != NULL);
+    tc_all(u, 0.5f, 0.5f);
+    scene_begin(&p);
+    pk_solid(&p, 1, 40, 80, 120, 255);
+    pk_stage(&p, 0, 1, 1, MW_GL_REPLACE);
+    state1(&p, MW_DEPTH_TEST, 1U);
+    state1(&p, MW_DEPTH_MASK, 1U);
+    state1(&p, MW_DEPTH_FUNC, 0x203U);
+    run(c, &p, out[0]);
+    batched_quad(c, 1.0f, u, out);
+    for (pass = 0U; pass < 2U; ++pass)
+        expect_px(out[pass], 3, 3, 40, 80, 120, 1, "far plane, GL_LEQUAL");
+
+    /* GL_ALWAYS stores the far value; a second plane there still passes. */
+    scene_begin(&p);
+    state1(&p, MW_DEPTH_FUNC, 0x207U);
+    pk_quad(&p, u, 1.0f, normal_z);
+    state1(&p, MW_DEPTH_FUNC, 0x202U);
+    pk_solid(&p, 2, 200, 100, 50, 255);
+    pk_stage(&p, 0, 2, 1, MW_GL_REPLACE);
+    pk_quad(&p, u, 1.0f, normal_z);
+    run(c, &p, out[0]);
+    expect_px(out[0], 3, 3, 200, 100, 50, 1, "far plane, GL_EQUAL after GL_ALWAYS");
+    mw_host_destroy(c);
+    printf("PASS: test_batched_far_plane\n");
+}
+
+/* Two units with a border on different axes: each reads its border on its own
+ * axis only. */
+static void test_batched_border_axes(void)
+{
+    mw_ctx *c = mw_host_create(SIZE, SIZE);
+    static pk p;
+    uint8_t out[2][SIZE * SIZE * 4];
+    utc u[6];
+    unsigned name;
+
+    assert(c != NULL);
+    tc_all(u, 0.0f, 0.0f);
+    scene_begin(&p);
+    for (name = 1U; name <= 2U; ++name) {
+        pk_fill(&p, name, 0, 1, 1, 255, 255, 255, 255);
+        pk_param(&p, name, 0x2801, 0x2601U);
+        pk_param(&p, name, 0x2800, 0x2601U);
+        pk_param(&p, name, MW_GL_TEXTURE_WRAP_S, name == 1U ? MW_GL_CLAMP_TO_BORDER : MW_GL_REPEAT);
+        pk_param(&p, name, MW_GL_TEXTURE_WRAP_T, name == 1U ? MW_GL_REPEAT : MW_GL_CLAMP_TO_BORDER);
+        pk_stage(&p, name - 1U, name, 1, MW_GL_MODULATE);
+    }
+    run(c, &p, out[0]);
+    /* Each unit mixes half of its black border: a quarter remains. */
+    batched_quad(c, 0.0f, u, out);
+    expect_px(out[0], 3, 3, 64, 64, 64, 1, "borders on two axes, scalar");
+    expect_px(out[1], 3, 3, 64, 64, 64, 1, "borders on two axes, batched");
+    mw_host_destroy(c);
+    printf("PASS: test_batched_border_axes\n");
+}
+
 int main(void)
 {
     test_features_request();
@@ -2623,6 +2706,8 @@ int main(void)
     test_anisotropy_isotropic_square();
     test_separate_specular();
     test_defaults_unchanged();
+    test_batched_far_plane();
+    test_batched_border_axes();
     test_batched_matches_scalar();
     test_crossbar_unusable_unit();
     test_normal_map_scaling();
