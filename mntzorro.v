@@ -41,6 +41,12 @@
 `define VCAP_DIAG_BUILD_ID 32'h00000000
 `endif
 
+// ZORRO_BUS_PROBE (ZZ9000_BUS_PROBE=1 at build time) adds the Zorro III bus
+// probe of docs/zorro-bus-probe.md. Release images are built without it.
+`ifndef ZORRO3
+`undef ZORRO_BUS_PROBE
+`endif
+
 // Videocap sampler variant selection. This block must stay below the AXI
 // width definitions: build_variant_bitstreams.sh replaces everything from
 // the variant switch through C_S_AXI_DATA_WIDTH for each board target.
@@ -1255,6 +1261,10 @@ module MNTZorro_v0_1_S00_AXI
   localparam Z2_REGREAD_DTACK = 62;
   localparam Z3_RXPF_SERVE = 64;  // receive-window read-ahead: answer from the line
   localparam Z3_RD_DTACK = 66;    // Z3 read data is on the pins: assert DTACK
+`ifdef ZORRO_BUS_PROBE
+  localparam Z3_WRITE_EARLY = 68;   // bus probe: DTACK is out, wait for the strobes
+  localparam Z3_WRITE_EARLY2 = 69;  // bus probe: post the write
+`endif
   localparam Z2_WRITE_FINALIZE2 = 61;
 
   reg [7:0] zorro_state = COLD;
@@ -1344,6 +1354,236 @@ module MNTZorro_v0_1_S00_AXI
   // ARVALID powers up low (synthesis takes this as the flop's INIT value).
   initial m00_axi_arvalid = 1'b0;
   wire rd_idle = m00_writes_drained && !m00_axi_arvalid && !rd_out;
+
+`ifdef ZORRO_BUS_PROBE
+  /* Zorro III bus probe, for diagnostic builds (docs/zorro-bus-probe.md).
+   * It times the cycles the card answers in S_AXI_ACLK clocks, as this
+   * logic sees the signals:
+   *   /FCS, the strobes, DOE   two clocks after the pin (synchronisers);
+   *   DTACK                    one clock after the dtack register that
+   *                            drives the pin, and only while DOE is up.
+   * A figure from /FCS to DTACK therefore reads about 1.5 clocks shorter
+   * than at the pins, and one from DTACK to the end of the cycle about 1.5
+   * clocks longer. Figures from one /FCS edge to another are exact to a
+   * clock.
+   *
+   * A cycle is counted when /FCS rises and takes the gap up to the next
+   * /FCS with it, so the last cycle of a run is counted by whatever cycle
+   * follows. BUS_PROBE_CONTROL also selects experimental changes to the
+   * memory write path; an Amiga reset clears them. */
+  localparam [15:0] BUS_PROBE_CAPABILITY = 16'h0500;
+  localparam [15:0] BUS_PROBE_CONTROL    = 16'h0504;
+  localparam [15:0] BUS_PROBE_CYCLES     = 16'h0508;
+  localparam [15:0] BUS_PROBE_GAPS       = 16'h050c;
+  localparam [15:0] BUS_PROBE_SUM_STROBE = 16'h0510;
+  localparam [15:0] BUS_PROBE_SUM_DTACK  = 16'h0514;
+  localparam [15:0] BUS_PROBE_SUM_LOW    = 16'h0518;
+  localparam [15:0] BUS_PROBE_SUM_GAP    = 16'h051c;
+  localparam [15:0] BUS_PROBE_MIN        = 16'h0520;
+  localparam [15:0] BUS_PROBE_MAX        = 16'h0524;
+  localparam [15:0] BUS_PROBE_HIST_BASE  = 16'h0800;  // 256 longwords
+  localparam [31:0] BUS_PROBE_CAPABILITY_VALUE = 32'h5a425001;  // "ZBP", version 1
+
+  reg [15:0] bp_control = 0;
+  reg        bp_clear = 0;
+  reg [3:0]  bp_delay_count = 0;
+  reg [31:0] bp_early_addr = 0;
+  reg [31:0] bp_early_data = 0;
+  reg [3:0]  bp_early_strobes = 0;
+  wire       bp_run         = bp_control[0];
+  wire [1:0] bp_class       = bp_control[3:2];
+  wire       bp_skip_pre2   = bp_control[4];
+  wire       bp_ack_at_post = bp_control[5];
+  wire       bp_early_ack   = bp_control[6];
+  wire [3:0] bp_delay       = bp_control[11:8];
+
+  (* ASYNC_REG = "TRUE" *) reg [1:0] bp_doe_sync = 0;
+  wire bp_strobe = !(znDS0_sync[1] && znDS1_sync[1] && znLDS_sync[1] && znUDS_sync[1]);
+  wire bp_dtack  = dtack && bp_doe_sync[1];
+  wire bp_memory = |z3_mapped_addr[31:16];
+  wire bp_class_hit =
+      (bp_class == 2'd0) ? (bp_memory && (zorro_state == Z3_WRITE_PRE ||
+                                          zorro_state == Z3_WRITE_EARLY)) :
+      (bp_class == 2'd1) ? (bp_memory && zorro_state == WAIT_READ_DMA_Z3) :
+                           slaven;
+
+  reg        bp_fcs_d = 1;
+  reg [7:0]  bp_t = 0;          // clocks since /FCS fell
+  reg [7:0]  bp_gap = 8'hff;    // clocks since /FCS rose; 255: too long ago
+  reg [7:0]  bp_t_strobe = 0;
+  reg [7:0]  bp_t_dtack = 0;
+  reg        bp_seen_strobe = 0;
+  reg        bp_seen_dtack = 0;
+  reg        bp_seen_class = 0;
+  reg        bp_void = 0;       // the cycle that cleared the probe is not counted
+  reg        bp_pend = 0;       // a finished cycle waits for its gap
+  reg [7:0]  bp_p_strobe = 0;
+  reg [7:0]  bp_p_dtack = 0;
+  reg [7:0]  bp_p_low = 0;
+  reg        bp_commit = 0;
+  reg        bp_c_gap_valid = 0;
+  reg [7:0]  bp_c_strobe = 0;
+  reg [7:0]  bp_c_dtack = 0;
+  reg [7:0]  bp_c_low = 0;
+  reg [7:0]  bp_c_gap = 0;
+  reg [24:0] bp_cycles = 0;     // stops at 2^24, so the sums cannot wrap
+  reg [24:0] bp_gaps = 0;
+  reg [31:0] bp_sum_strobe = 0;
+  reg [31:0] bp_sum_dtack = 0;
+  reg [31:0] bp_sum_low = 0;
+  reg [31:0] bp_sum_gap = 0;
+  reg [7:0]  bp_min_strobe = 8'hff;
+  reg [7:0]  bp_min_dtack = 8'hff;
+  reg [7:0]  bp_min_low = 8'hff;
+  reg [7:0]  bp_min_gap = 8'hff;
+  reg [7:0]  bp_max_strobe = 0;
+  reg [7:0]  bp_max_dtack = 0;
+  reg [7:0]  bp_max_low = 0;
+  reg [7:0]  bp_max_gap = 0;
+
+  /* Four histograms of 64 one-clock bins, the last bin taking everything
+   * longer: /FCS low, /FCS to DTACK, DTACK to the end of the cycle, and
+   * the gap. One memory, read and written at one address: a counted cycle
+   * walks its four bins (read, then write back plus one), a clear wipes
+   * it, and otherwise the address is the register read's. */
+  (* ram_style = "block" *) reg [31:0] bp_hist [0:255];
+  reg [31:0] bp_hist_q = 0;
+  reg [8:0]  bp_wipe = 0;       // bit 8: wiping, [7:0] the address
+  reg [3:0]  bp_h_step = 0;     // 1,3,5,7 read a bin; 2,4,6,8 write it
+  reg [5:0]  bp_h_low = 0;
+  reg [5:0]  bp_h_dtack = 0;
+  reg [5:0]  bp_h_react = 0;
+  reg [5:0]  bp_h_gap = 0;
+  reg        bp_h_gap_valid = 0;
+  wire       bp_wiping = bp_wipe[8];
+  wire [3:0] bp_h_step_m1 = bp_h_step - 4'd1;
+  wire [1:0] bp_h_sel = bp_h_step_m1[2:1];
+  wire [5:0] bp_h_bin = (bp_h_sel == 2'd0) ? bp_h_low :
+                        (bp_h_sel == 2'd1) ? bp_h_dtack :
+                        (bp_h_sel == 2'd2) ? bp_h_react : bp_h_gap;
+  wire [7:0] bp_hist_addr = bp_wiping ? bp_wipe[7:0] :
+                            (bp_h_step != 0) ? {bp_h_sel, bp_h_bin} :
+                            z3addr_regpart[9:2];
+  wire       bp_hist_we = bp_wiping ||
+                          (bp_h_step != 0 && !bp_h_step[0] &&
+                           (bp_h_sel != 2'd3 || bp_h_gap_valid));
+  wire [31:0] bp_hist_wdata = bp_wiping ? 32'd0 : bp_hist_q + 1'b1;
+
+  function [5:0] bp_bin(input [7:0] clocks);
+    bp_bin = (clocks > 8'd63) ? 6'd63 : clocks[5:0];
+  endfunction
+
+  integer bp_i;
+  initial for (bp_i = 0; bp_i < 256; bp_i = bp_i + 1) bp_hist[bp_i] = 0;
+
+  always @(posedge S_AXI_ACLK) begin
+    if (bp_hist_we)
+      bp_hist[bp_hist_addr] <= bp_hist_wdata;
+    bp_hist_q <= bp_hist[bp_hist_addr];
+  end
+
+  always @(posedge S_AXI_ACLK) begin
+    bp_doe_sync <= {bp_doe_sync[0], ZORRO_DOE};
+    bp_fcs_d <= z3_fcs_state;
+    bp_commit <= 0;
+
+    if (bp_fcs_d && !z3_fcs_state) begin
+      // /FCS fell: the cycle before it has its gap now
+      if (bp_pend && bp_run && !bp_wiping) begin
+        bp_commit <= 1;
+        bp_c_strobe <= bp_p_strobe;
+        bp_c_dtack <= bp_p_dtack;
+        bp_c_low <= bp_p_low;
+        bp_c_gap <= bp_gap;
+        bp_c_gap_valid <= (bp_gap != 8'hff);
+      end
+      bp_pend <= 0;
+      bp_t <= 8'd1;
+      bp_seen_strobe <= bp_strobe;
+      bp_t_strobe <= 0;
+      bp_seen_dtack <= 0;
+      bp_t_dtack <= 0;
+      bp_seen_class <= 0;
+      bp_void <= 0;
+    end else if (!z3_fcs_state) begin
+      if (bp_t != 8'hff)
+        bp_t <= bp_t + 1'b1;
+      if (!bp_seen_strobe && bp_strobe) begin
+        bp_seen_strobe <= 1;
+        bp_t_strobe <= bp_t;
+      end
+      if (!bp_seen_dtack && bp_dtack) begin
+        bp_seen_dtack <= 1;
+        bp_t_dtack <= bp_t;
+      end
+      if (bp_class_hit)
+        bp_seen_class <= 1;
+    end
+
+    if (!bp_fcs_d && z3_fcs_state) begin
+      // /FCS rose
+      bp_gap <= 8'd1;
+      if (bp_seen_class && bp_seen_strobe && bp_seen_dtack && !bp_void) begin
+        bp_pend <= 1;
+        bp_p_strobe <= bp_t_strobe;
+        bp_p_dtack <= bp_t_dtack;
+        bp_p_low <= bp_t;
+      end
+    end else if (z3_fcs_state && bp_gap != 8'hff)
+      bp_gap <= bp_gap + 1'b1;
+
+    if (bp_commit && !bp_cycles[24]) begin
+      bp_cycles <= bp_cycles + 1'b1;
+      bp_sum_strobe <= bp_sum_strobe + bp_c_strobe;
+      bp_sum_dtack <= bp_sum_dtack + bp_c_dtack;
+      bp_sum_low <= bp_sum_low + bp_c_low;
+      if (bp_c_strobe < bp_min_strobe) bp_min_strobe <= bp_c_strobe;
+      if (bp_c_strobe > bp_max_strobe) bp_max_strobe <= bp_c_strobe;
+      if (bp_c_dtack < bp_min_dtack) bp_min_dtack <= bp_c_dtack;
+      if (bp_c_dtack > bp_max_dtack) bp_max_dtack <= bp_c_dtack;
+      if (bp_c_low < bp_min_low) bp_min_low <= bp_c_low;
+      if (bp_c_low > bp_max_low) bp_max_low <= bp_c_low;
+      if (bp_c_gap_valid) begin
+        bp_gaps <= bp_gaps + 1'b1;
+        bp_sum_gap <= bp_sum_gap + bp_c_gap;
+        if (bp_c_gap < bp_min_gap) bp_min_gap <= bp_c_gap;
+        if (bp_c_gap > bp_max_gap) bp_max_gap <= bp_c_gap;
+      end
+      bp_h_low <= bp_bin(bp_c_low);
+      bp_h_dtack <= bp_bin(bp_c_dtack);
+      bp_h_react <= bp_bin(bp_c_low - bp_c_dtack);
+      bp_h_gap <= bp_bin(bp_c_gap);
+      bp_h_gap_valid <= bp_c_gap_valid;
+      bp_h_step <= 4'd1;
+    end else if (bp_h_step != 0)
+      bp_h_step <= (bp_h_step == 4'd8) ? 4'd0 : bp_h_step + 1'b1;
+
+    if (bp_wiping)
+      bp_wipe <= (bp_wipe[7:0] == 8'hff) ? 9'd0 : bp_wipe + 1'b1;
+
+    if (bp_clear) begin
+      bp_void <= 1;
+      bp_wipe <= 9'h100;
+      bp_h_step <= 0;
+      bp_pend <= 0;
+      bp_commit <= 0;
+      bp_cycles <= 0;
+      bp_gaps <= 0;
+      bp_sum_strobe <= 0;
+      bp_sum_dtack <= 0;
+      bp_sum_low <= 0;
+      bp_sum_gap <= 0;
+      bp_min_strobe <= 8'hff;
+      bp_min_dtack <= 8'hff;
+      bp_min_low <= 8'hff;
+      bp_min_gap <= 8'hff;
+      bp_max_strobe <= 0;
+      bp_max_dtack <= 0;
+      bp_max_low <= 0;
+      bp_max_gap <= 0;
+    end
+  end
+`endif
   reg sdk_doorbell_pending;
   reg sdk_irq_ack_pending;
   reg sdk_aperture_layout_ack;
@@ -2328,6 +2568,9 @@ module MNTZorro_v0_1_S00_AXI
     if ((axi_reg0 & SDK_CTRL_IRQ_ACK_CLEAR) != 0)
       sdk_irq_ack_pending <= 0;
     
+`ifdef ZORRO_BUS_PROBE
+      bp_clear <= 0;
+`endif
       case (zorro_state)
 
         COLD: begin
@@ -2998,6 +3241,16 @@ module MNTZorro_v0_1_S00_AXI
               // write to memory
               slaven <= 1;
 
+`ifdef ZORRO_BUS_PROBE
+              bp_delay_count <= 0;
+              // experiment: DTACK at once when the write can be posted the
+              // moment its strobes arrive; DOE gates it at the pin
+              if (bp_early_ack && bp_memory && m00_write_can_post && !z_reset) begin
+                bp_early_addr <= `ARM_MEMORY_START + z3_mapped_addr;
+                dtack <= 1;
+                zorro_state <= Z3_WRITE_EARLY;
+              end else
+`endif
               zorro_state <= Z3_WRITE_PRE;
             end else if (z3addr_in_ram && zorro_read) begin
               // read from memory
@@ -3082,9 +3335,41 @@ module MNTZorro_v0_1_S00_AXI
           if (z3_cycle_over) begin
             zorro_state <= Z3_IDLE;
           end else if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
+`ifdef ZORRO_BUS_PROBE
+            // experiment: one clock for the strobes to settle instead of two
+            if (bp_skip_pre2 && z3_mapped_addr >= 'h2000)
+              zorro_state <= WAIT_WRITE_DMA_Z3;
+            else
+`endif
             zorro_state <= Z3_WRITE_PRE2;
           end
         end
+
+`ifdef ZORRO_BUS_PROBE
+        // The master may end the cycle as soon as it has its DTACK, so the
+        // data is taken at the first strobe and posted one clock later, when
+        // every strobe's synchroniser has settled, whether or not /FCS is
+        // still low. Without a strobe there was no write.
+        Z3_WRITE_EARLY: begin
+          if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
+            bp_early_data <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
+            bp_early_strobes <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+            zorro_state <= Z3_WRITE_EARLY2;
+          end else if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end
+        end
+
+        Z3_WRITE_EARLY2: begin
+          m00_axi_wstrb_z3 <= bp_early_strobes | {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+          m00_axi_awaddr_z3 <= bp_early_addr;
+          m00_axi_wdata_z3 <= bp_early_data;
+          m00_axi_awvalid_z3 <= 1;
+          m00_axi_wvalid_z3 <= 1;
+          dtack <= 1;
+          zorro_state <= Z3_ENDCYCLE;
+        end
+`endif
 
         Z3_WRITE_PRE2: begin
           // FIXME DMA temporarily disabled for FW2.0
@@ -3213,6 +3498,13 @@ module MNTZorro_v0_1_S00_AXI
             m00_axi_wdata_z3 <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;
+`ifdef ZORRO_BUS_PROBE
+            // experiment: DTACK with the post, not after its handshake
+            if (bp_ack_at_post) begin
+              dtack <= 1;
+              zorro_state <= Z3_ENDCYCLE;
+            end else
+`endif
             zorro_state <= WAIT_WRITE_DMA_Z3_FINALIZE;
           end
         end
@@ -3221,8 +3513,16 @@ module MNTZorro_v0_1_S00_AXI
           if (!m00_axi_aresetn)
             zorro_state <= WAIT_WRITE_DMA_Z3;
           else if (m00_write_transfer_done) begin
-            dtack <= 1;
-            zorro_state <= Z3_ENDCYCLE;
+`ifdef ZORRO_BUS_PROBE
+            // experiment: DTACK later by bp_delay clocks
+            if (bp_delay_count != bp_delay)
+              bp_delay_count <= bp_delay_count + 1'b1;
+            else
+`endif
+            begin
+              dtack <= 1;
+              zorro_state <= Z3_ENDCYCLE;
+            end
           end
         end
 
@@ -3309,6 +3609,18 @@ module MNTZorro_v0_1_S00_AXI
             SDK_REG_APERTURE_INFO_LO: begin
               rr_data <= SDK_APERTURE_INFO_VALUE;
             end
+`ifdef ZORRO_BUS_PROBE
+            BUS_PROBE_CAPABILITY: rr_data <= BUS_PROBE_CAPABILITY_VALUE;
+            BUS_PROBE_CONTROL:    rr_data <= {15'h0000, bp_wiping, bp_control};
+            BUS_PROBE_CYCLES:     rr_data <= {7'h00, bp_cycles};
+            BUS_PROBE_GAPS:       rr_data <= {7'h00, bp_gaps};
+            BUS_PROBE_SUM_STROBE: rr_data <= bp_sum_strobe;
+            BUS_PROBE_SUM_DTACK:  rr_data <= bp_sum_dtack;
+            BUS_PROBE_SUM_LOW:    rr_data <= bp_sum_low;
+            BUS_PROBE_SUM_GAP:    rr_data <= bp_sum_gap;
+            BUS_PROBE_MIN:        rr_data <= {bp_min_strobe, bp_min_dtack, bp_min_low, bp_min_gap};
+            BUS_PROBE_MAX:        rr_data <= {bp_max_strobe, bp_max_dtack, bp_max_low, bp_max_gap};
+`endif
             VCAP_LIVE_CAPABILITY,
             VCAP_LIVE_CAPABILITY_LO: begin
               rr_data <= VCAP_LIVE_CAPABILITY_VALUE;
@@ -3449,6 +3761,14 @@ module MNTZorro_v0_1_S00_AXI
               rr_data <= vcap_sampler_probe_config;
             end
             default: begin
+`ifdef ZORRO_BUS_PROBE
+              if ((regread_addr & SDK_REG_OFFSET_MASK) >= BUS_PROBE_HIST_BASE &&
+                  (regread_addr & SDK_REG_OFFSET_MASK) <
+                      BUS_PROBE_HIST_BASE + 16'h0400) begin
+                // read two states ago, at z3addr_regpart
+                rr_data <= bp_hist_q;
+              end else
+`endif
               if ((regread_addr & SDK_REG_OFFSET_MASK) >=
                       VCAP_PROBE_DATA_BASE &&
                   (regread_addr & SDK_REG_OFFSET_MASK) <
@@ -3566,6 +3886,13 @@ module MNTZorro_v0_1_S00_AXI
             VCAP_PROBE_CONTROL,
             VCAP_PROBE_CONTROL_LO:
               vcap_probe_arm_toggle <= ~vcap_probe_arm_toggle;
+`ifdef ZORRO_BUS_PROBE
+            BUS_PROBE_CONTROL: begin
+              bp_control <= {regdata_in[15:2], 1'b0, regdata_in[0]};
+              if (regdata_in[1])
+                bp_clear <= 1;
+            end
+`endif
             default: begin
               // Wrong-direction or reserved live-control accesses are no-ops
               // and must not fall through to the legacy low-byte aliases.
@@ -3620,6 +3947,10 @@ module MNTZorro_v0_1_S00_AXI
      * marked for discard. */
     if (z_reset)
       zorro_state <= RESET;
+`ifdef ZORRO_BUS_PROBE
+    if (z_reset)
+      bp_control <= 0;
+`endif
     if (!m00_axi_aresetn) begin
       m00_axi_awvalid_z3 <= 0;
       m00_axi_wvalid_z3  <= 0;

@@ -11,6 +11,9 @@
 #                        consumes waits for earlier m00 write responses
 #   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
 #                        windows go to DDR through m00, ahead of the command
+#   bus_probe_tb         the Zorro III bus probe of a ZORRO_BUS_PROBE build:
+#                        its figures against the pins, and its experimental
+#                        write paths
 # ZORRO_RTL names another copy of mntzorro.v, to check a test against the
 # RTL it is meant to fail on.  VARIANTS limits the publication test to z3
 # or z2, one RTL copy at a time.
@@ -95,3 +98,8 @@ build "$top" "$BUILD/$top" "$BUILD/$top/mntzorro_z2.v" "$ROOT/test/zorro_order/$
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
 grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the command$' \
     "$BUILD/$top/green.log"
+
+top=bus_probe_tb
+build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv" +define+ZORRO_BUS_PROBE
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
+grep '^RESULT PASS z3 bus probe' "$BUILD/$top/green.log"
