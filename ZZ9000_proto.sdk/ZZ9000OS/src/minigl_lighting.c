@@ -94,6 +94,7 @@ static inline v4f v4_mul(v4f a, v4f b) { return vmulq_f32(a, b); }
 static inline v4f v4_mla(v4f a, v4f b, v4f c) { return vmlaq_f32(a, b, c); }
 static inline v4f v4_mls(v4f a, v4f b, v4f c) { return vmlsq_f32(a, b, c); }
 static inline v4f v4_max(v4f a, v4f b) { return vmaxq_f32(a, b); }
+static inline v4f v4_min(v4f a, v4f b) { return vminq_f32(a, b); }
 /* GCC compares vcgtq_f32 lanes one by one in the VFP without unsafe math
  * flags, and the transfers stall the Cortex-A9. The sign of a difference
  * stays in the NEON unit. */
@@ -150,6 +151,7 @@ static inline v4f v4_mul(v4f a, v4f b) { V4_EACH(v4f, a.f[k] * b.f[k]); }
 static inline v4f v4_mla(v4f a, v4f b, v4f c) { V4_EACH(v4f, a.f[k] + b.f[k] * c.f[k]); }
 static inline v4f v4_mls(v4f a, v4f b, v4f c) { V4_EACH(v4f, a.f[k] - b.f[k] * c.f[k]); }
 static inline v4f v4_max(v4f a, v4f b) { V4_EACH(v4f, a.f[k] > b.f[k] ? a.f[k] : b.f[k]); }
+static inline v4f v4_min(v4f a, v4f b) { V4_EACH(v4f, a.f[k] < b.f[k] ? a.f[k] : b.f[k]); }
 static inline v4f v4_select(v4m m, v4f a, v4f b) { V4_EACH(v4f, m.m[k] ? a.f[k] : b.f[k]); }
 static inline v4f v4_recip(v4f a) { V4_EACH(v4f, 1.0f / a.f[k]); }
 static inline v4f v4_rsqrt(v4f a) { V4_EACH(v4f, 1.0f / sqrtf(a.f[k])); }
@@ -742,6 +744,9 @@ static uint32_t lit_color_eval(const LightingState *s, const float eye[3], const
             shine = v4_mul(v4_mla(v4_mla(v4_mul(nx, hx), ny, hy), nz, hz), inverse);
             shine = mat->shininess <= 0.0f ? v4_dup(1.0f) :
                     v4_pow(v4_max(shine, zero), mat->shininess, g_whole_shininess[back ? 1 : 0]);
+            /* A normal longer than 1 can overflow the power. Infinity times
+             * the black of an unused lane would spoil the other lights. */
+            shine = v4_min(shine, v4_dup(1e15f));
             shine = v4_select(lit, v4_mul(scale, shine), zero);
             specular = v4_accumulate(specular, (const float (*)[4])batch->specular, shine);
         }

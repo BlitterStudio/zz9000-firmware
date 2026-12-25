@@ -360,7 +360,7 @@ static void reference_lighting(const mw_state *s, const float eye[3], const floa
             length = sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
             highlight = (normal[0] * half[0] + normal[1] * half[1] + normal[2] * half[2]) / length;
             highlight = m->shininess <= 0.0f ? 1.0f :
-                        highlight > 0.0f ? powf(highlight, m->shininess) : 0.0f;
+                        highlight > 0.0f ? fminf(powf(highlight, m->shininess), 1e15f) : 0.0f;
         } else {
             facing = 0.0f;
         }
@@ -420,7 +420,7 @@ static void test_wire_lighting_matches_the_equation(void)
 
         memset(&s, 0, sizeof(s));
         s.lighting_enabled = 1U;
-        s.normalize_enabled = 1U;
+        s.normalize_enabled = (uint8_t)one_in(2U);
         s.light_model_local_viewer = (uint8_t)one_in(2U);
         s.light_model_two_side = (uint8_t)one_in(2U);
         s.separate_specular = (uint8_t)one_in(2U);
@@ -460,8 +460,11 @@ static void test_wire_lighting_matches_the_equation(void)
             length += normal[k] * normal[k];
         }
         eye[3] = 1.0f;
+        length = sqrtf(length);
+        if (!s.normalize_enabled)
+            length /= random_float(0.2f, 2.5f); /* used as it is */
         for (k = 0U; k < 3U; ++k)
-            normal[k] /= sqrtf(length);
+            normal[k] /= length;
         random_color(vertex_color, 1.0f);
 
         minigl_lighting_configure_wire_v9(&s);
