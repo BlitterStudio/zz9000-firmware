@@ -311,6 +311,12 @@ vertex's transformed data wherever the same index appears in the draw. This
 also works with lighting and texture coordinate generation. Clipping and
 flat shading follow the same rules as for triangle lists sent without indices.
 
+With lighting and culling enabled, such a draw computes only the clip
+positions at first. A vertex is lit when the first triangle that survives
+clipping and culling uses it. Lights are evaluated four at a time, and a
+highlight is skipped when the lights or the material have no specular colour in
+common.
+
 Both passes of the lightmap path carry the flat colour. The draw's own pass
 of a secondary-colour draw carries the flat primary colour and its secondary
 pass the flat secondary colour. The packed draw fast path applies the rule too. The older

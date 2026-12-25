@@ -5571,6 +5571,8 @@ static void test_rasterix_flat_shading_clipped(void)
 /* Vertices 0 and 512 collide in the transformed cache. The first triangle
  * also crosses the right clip plane, and the next triangle shares two of
  * its vertices but has a different provoking vertex. */
+static unsigned s_indexed_order;
+
 static uint32_t indexed_scene(mw_ctx *c, int indexed, int extra, int bad_index)
 {
     enum { VERTICES = 513, COUNT = 6 };
@@ -5578,8 +5580,19 @@ static uint32_t indexed_scene(mw_ctx *c, int indexed, int extra, int bad_index)
         { -0.75f, -0.75f }, { 1.25f, -0.75f }, { 0.75f, 0.75f }, { -0.75f, 0.75f }
     };
     static const uint32_t rgba[4] = { 0x00ff00ffU, 0xffff00ffU, 0x0000ffffU, 0xff0000ffU };
-    static const unsigned index_order[COUNT] = { 0U, 512U, 1U, 0U, 1U, 2U };
-    static const unsigned vertex_order[COUNT] = { 0U, 1U, 2U, 0U, 2U, 3U };
+    /* Both triangles counter-clockwise, then with the clipped or the other
+     * one turned round, also in front of the triangle it shares vertices
+     * with. */
+    static const unsigned index_orders[4][COUNT] = {
+        { 0U, 512U, 1U, 0U, 1U, 2U }, { 512U, 0U, 1U, 0U, 1U, 2U },
+        { 0U, 512U, 1U, 1U, 0U, 2U }, { 1U, 0U, 2U, 0U, 512U, 1U }
+    };
+    static const unsigned vertex_orders[4][COUNT] = {
+        { 0U, 1U, 2U, 0U, 2U, 3U }, { 1U, 0U, 2U, 0U, 2U, 3U },
+        { 0U, 1U, 2U, 2U, 0U, 3U }, { 2U, 0U, 3U, 0U, 1U, 2U }
+    };
+    const unsigned *index_order = index_orders[s_indexed_order];
+    const unsigned *vertex_order = vertex_orders[s_indexed_order];
     static uint8_t packet[24U + 16U + 16U + VERTICES * 44U + COUNT * 2U];
     const unsigned stride = extra ? 44U : 36U;
     const unsigned header = indexed ? 16U : 12U;
@@ -5660,6 +5673,33 @@ static void test_wire_v9_packed_indexed_geometry(void)
             }
         }
     }
+    /* With culling, lighting waits until a triangle is known to be visible.
+     * Every triangle must still arrive as in the plain draw. */
+    wrap_state(c, MW_CULL, 1U);
+    for (unsigned variant = 0U; variant < 16U; ++variant) {
+        static const unsigned drawn[2][4] = { { 3U, 1U, 2U, 2U }, { 0U, 2U, 1U, 1U } };
+        unsigned count = 0U;
+
+        s_indexed_order = variant & 3U;
+        wrap_state(c, MW_CULL_FACE, variant & 4U ? 0x0404U : 0x0405U);
+        wrap_state(c, MW_SHADE_MODEL, variant & 8U ? 0x1d00U : 0x1d01U);
+        for (unsigned indexed = 0U; indexed < 2U; ++indexed) {
+            sec_capture_begin();
+            assert(indexed_scene(c, indexed, 0, 0) == MW_STATUS_OK);
+            (void)sec_capture_end(c);
+            assert(!indexed || s_sec_tri_count == count);
+            count = s_sec_tri_count;
+            for (unsigned i = 0U; i < count; ++i) {
+                if (indexed)
+                    assert(memcmp(reference[i], s_sec_tri[i].descriptor, sizeof(reference[i])) == 0);
+                else
+                    memcpy(reference[i], s_sec_tri[i].descriptor, sizeof(reference[i]));
+            }
+        }
+        assert(count == drawn[(variant >> 2U) & 1U][s_indexed_order]);
+    }
+    s_indexed_order = 0U;
+    wrap_state(c, MW_CULL, 0U);
     sec_capture_begin();
     assert(indexed_scene(c, 1, 0, 1) == MW_STATUS_INVALID);
     {

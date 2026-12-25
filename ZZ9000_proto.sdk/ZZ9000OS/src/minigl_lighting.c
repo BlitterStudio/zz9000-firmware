@@ -5,6 +5,9 @@
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #define GL_FRONT 0x0404U
 #define GL_BACK 0x0405U
@@ -79,6 +82,108 @@ typedef struct LightCache {
 static LightCache g_light_cache[LIGHT_COUNT];
 static uint8_t g_light_specular_mask;
 
+/* Wire v9 lights are evaluated four at a time. The host tests run the same
+ * code on plain floats. */
+#if defined(__ARM_NEON)
+typedef float32x4_t v4f;
+typedef uint32x4_t v4m;
+static inline v4f v4_load(const float *p) { return vld1q_f32(p); }
+static inline v4f v4_dup(float a) { return vdupq_n_f32(a); }
+static inline v4f v4_add(v4f a, v4f b) { return vaddq_f32(a, b); }
+static inline v4f v4_mul(v4f a, v4f b) { return vmulq_f32(a, b); }
+static inline v4f v4_mla(v4f a, v4f b, v4f c) { return vmlaq_f32(a, b, c); }
+static inline v4f v4_mls(v4f a, v4f b, v4f c) { return vmlsq_f32(a, b, c); }
+static inline v4f v4_max(v4f a, v4f b) { return vmaxq_f32(a, b); }
+/* GCC compares vcgtq_f32 lanes one by one in the VFP without unsafe math
+ * flags, and the transfers stall the Cortex-A9. The sign of a difference
+ * stays in the NEON unit. */
+static inline v4m v4_gt(v4f a, v4f b)
+{
+    return vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(vsubq_f32(b, a)), 31));
+}
+static inline v4m v4_ge(v4f a, v4f b) { return vmvnq_u32(v4_gt(b, a)); }
+static inline v4f v4_select(v4m m, v4f a, v4f b) { return vbslq_f32(m, a, b); }
+static inline v4f v4_recip(v4f a)
+{
+    v4f e = vrecpeq_f32(a);
+
+    e = vmulq_f32(e, vrecpsq_f32(a, e));
+    return vmulq_f32(e, vrecpsq_f32(a, e));
+}
+static inline v4f v4_rsqrt(v4f a)
+{
+    v4f e = vrsqrteq_f32(a);
+
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(a, e), e));
+    return vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(a, e), e));
+}
+/* a + the four vectors at p, each times its lane of k. */
+static inline v4f v4_accumulate(v4f a, const float p[4][4], v4f k)
+{
+    a = vmlaq_lane_f32(a, vld1q_f32(p[0]), vget_low_f32(k), 0);
+    a = vmlaq_lane_f32(a, vld1q_f32(p[1]), vget_low_f32(k), 1);
+    a = vmlaq_lane_f32(a, vld1q_f32(p[2]), vget_high_f32(k), 0);
+    return vmlaq_lane_f32(a, vld1q_f32(p[3]), vget_high_f32(k), 1);
+}
+static inline v4f v4_with_alpha(v4f rgb, const float *alpha) { return vld1q_lane_f32(alpha, rgb, 3); }
+/* Clamped to [0, 1] and packed with the first lane in the top byte. */
+static inline uint32_t v4_rgba(v4f a)
+{
+    v4f clamped = vminq_f32(vmaxq_f32(a, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
+    uint32x4_t whole = vcvtq_u32_f32(vmlaq_f32(vdupq_n_f32(0.5f), clamped, vdupq_n_f32(255.0f)));
+    uint16x4_t half = vmovn_u32(whole);
+
+    return vget_lane_u32(vreinterpret_u32_u8(vrev32_u8(vmovn_u16(vcombine_u16(half, half)))), 0);
+}
+static inline void v4_store(float *p, v4f a) { vst1q_f32(p, a); }
+#else
+static uint32_t rgba(float red, float green, float blue, float alpha);
+typedef struct { float f[4]; } v4f;
+typedef struct { int m[4]; } v4m;
+#define V4_EACH(type, expr) \
+    do { type r_; for (int k = 0; k < 4; ++k) r_.V4_FIELD[k] = (expr); return r_; } while (0)
+#define V4_FIELD f
+static inline v4f v4_load(const float *p) { V4_EACH(v4f, p[k]); }
+static inline v4f v4_dup(float a) { V4_EACH(v4f, a); }
+static inline v4f v4_add(v4f a, v4f b) { V4_EACH(v4f, a.f[k] + b.f[k]); }
+static inline v4f v4_mul(v4f a, v4f b) { V4_EACH(v4f, a.f[k] * b.f[k]); }
+static inline v4f v4_mla(v4f a, v4f b, v4f c) { V4_EACH(v4f, a.f[k] + b.f[k] * c.f[k]); }
+static inline v4f v4_mls(v4f a, v4f b, v4f c) { V4_EACH(v4f, a.f[k] - b.f[k] * c.f[k]); }
+static inline v4f v4_max(v4f a, v4f b) { V4_EACH(v4f, a.f[k] > b.f[k] ? a.f[k] : b.f[k]); }
+static inline v4f v4_select(v4m m, v4f a, v4f b) { V4_EACH(v4f, m.m[k] ? a.f[k] : b.f[k]); }
+static inline v4f v4_recip(v4f a) { V4_EACH(v4f, 1.0f / a.f[k]); }
+static inline v4f v4_rsqrt(v4f a) { V4_EACH(v4f, 1.0f / sqrtf(a.f[k])); }
+#undef V4_FIELD
+#define V4_FIELD m
+static inline v4m v4_gt(v4f a, v4f b) { V4_EACH(v4m, a.f[k] > b.f[k]); }
+static inline v4m v4_ge(v4f a, v4f b) { V4_EACH(v4m, a.f[k] >= b.f[k]); }
+#undef V4_FIELD
+#undef V4_EACH
+static inline v4f v4_accumulate(v4f a, const float p[4][4], v4f k)
+{
+    for (int lane = 0; lane < 4; ++lane)
+        a = v4_mla(a, v4_load(p[lane]), v4_dup(k.f[lane]));
+    return a;
+}
+static inline v4f v4_with_alpha(v4f rgb, const float *alpha) { rgb.f[3] = *alpha; return rgb; }
+static inline uint32_t v4_rgba(v4f a) { return rgba(a.f[0], a.f[1], a.f[2], a.f[3]); }
+static inline void v4_store(float *p, v4f a) { memcpy(p, a.f, sizeof(a.f)); }
+#endif
+
+/* The enabled lights, packed. A directional light has `positional` 0 and
+ * attenuation 1, and an unused lane is a directional light without colour.
+ * A light without a spot cone has a cosine that every direction passes. */
+typedef struct LightBatch {
+    float position[3][4], positional[4];
+    float attenuation[3][4];
+    float ambient[4][4], diffuse[4][4], specular[4][4]; /* RGB of each light */
+    float spot_direction[3][4], spot_cosine[4], spot_exponent[4];
+    uint8_t has_ambient, has_spot, has_spot_exponent, specular_mask;
+} LightBatch;
+static LightBatch g_light_batch[LIGHT_COUNT / 4U];
+static unsigned g_light_batches;
+static unsigned g_whole_shininess[2]; /* 0: not a whole number up to 128 */
+
 static float clamp01(float value)
 {
     if (isnan(value) || value <= 0.0f)
@@ -123,8 +228,69 @@ static int normalize3(float value[3])
 
 static uint8_t rgb_support(const float color[4])
 {
-    return (uint8_t)((color[0] != 0.0f) | ((color[1] != 0.0f) << 1) |
-                     ((color[2] != 0.0f) << 2));
+    uint32_t bits[3];
+
+    memcpy(bits, color, sizeof(bits));
+    return (uint8_t)(((bits[0] << 1) != 0U) | (((bits[1] << 1) != 0U) << 1) |
+                     (((bits[2] << 1) != 0U) << 2));
+}
+
+/* Packs what the per-vertex evaluation needs from the enabled lights. */
+static void batch_lights(void)
+{
+    unsigned index, lane, n = 0U;
+
+    for (index = 0U; index < LIGHT_COUNT; ++index) {
+        const Light *light = &g_lighting.light[index];
+        LightBatch *batch;
+        unsigned k;
+
+        if (!light->enabled) continue;
+        batch = &g_light_batch[n / 4U];
+        lane = n++ & 3U;
+        if (lane == 0U) {
+            memset(batch, 0, sizeof(*batch));
+            for (k = 0U; k < 4U; ++k) {
+                batch->position[2][k] = 1.0f;
+                batch->attenuation[0][k] = 1.0f;
+                batch->spot_cosine[k] = -2.0f;
+            }
+        }
+        for (k = 0U; k < 3U; ++k) {
+            batch->position[k][lane] = light->position[k];
+            batch->ambient[lane][k] = light->ambient[k];
+            batch->diffuse[lane][k] = light->diffuse[k];
+            batch->specular[lane][k] = light->specular[k];
+        }
+        batch->has_ambient |= rgb_support(light->ambient);
+        batch->specular_mask |= rgb_support(light->specular);
+        if (fabsf(light->position[3]) < 1e-30f)
+            continue;
+        batch->positional[lane] = 1.0f;
+        for (k = 0U; k < 3U; ++k)
+            batch->attenuation[k][lane] = light->attenuation[k];
+        if (light->spot_cutoff < 180.0f) {
+            float direction[3] = { light->spot_direction[0], light->spot_direction[1],
+                                   light->spot_direction[2] };
+
+            (void)normalize3(direction);
+            for (k = 0U; k < 3U; ++k)
+                batch->spot_direction[k][lane] = direction[k];
+            batch->spot_cosine[lane] = cosf(light->spot_cutoff * 3.14159265358979323846f / 180.0f);
+            batch->has_spot = 1U;
+            if (light->spot_exponent > 0.0f) {
+                batch->spot_exponent[lane] = light->spot_exponent;
+                batch->has_spot_exponent = 1U;
+            }
+        }
+    }
+    g_light_batches = (n + 3U) / 4U;
+    for (index = 0U; index < 2U; ++index) {
+        const float shininess = g_lighting.material[index].shininess;
+
+        g_whole_shininess[index] = shininess > 0.0f && shininess <= 128.0f &&
+                                   shininess == (float)(unsigned)shininess ? (unsigned)shininess : 0U;
+    }
 }
 
 static void cache_lights(void)
@@ -154,6 +320,7 @@ static void cache_lights(void)
             }
         }
     }
+    batch_lights();
 }
 
 static void identity_normal_matrix(void)
@@ -455,143 +622,140 @@ void minigl_lighting_shade(const float eye_position[4], const float object_norma
         *back = rgba(back_result[0], back_result[1], back_result[2], back_result[3]);
 }
 
-/* `spec_result`, when not NULL, receives the specular term separately (clamped)
- * and `result` then holds the rest; with NULL the specular term is part of
- * the primary colour. */
-static void lit_color_eval(const LightingState *s, const float eye[3], const float normal[3],
-                           const float vtx_color[4], int back, float result[4],
-                           float spec_result[3])
+/* base ^ exponent for bases in [0, 1]. A whole exponent, the usual case,
+ * takes at most 14 multiplications instead of four powf calls. */
+static inline v4f v4_pow(v4f base, float exponent, unsigned n)
 {
-    float m_ambient[4], m_diffuse[4], m_specular[4], m_emission[4];
-    float shininess;
-    const Material *mat = back ? &s->material[1] : &s->material[0];
-    unsigned i;
+    float lane[4];
 
-    memcpy(m_ambient, mat->ambient, sizeof(m_ambient));
-    memcpy(m_diffuse, mat->diffuse, sizeof(m_diffuse));
-    memcpy(m_specular, mat->specular, sizeof(m_specular));
-    memcpy(m_emission, mat->emission, sizeof(m_emission));
-    shininess = mat->shininess;
+    if (n) {
+        v4f result;
 
-    if (s->flags & ZZ9K_MGL_LIGHTING_COLOR_MATERIAL) {
-        int tracked = back ? (s->color_material_face == GL_BACK || s->color_material_face == GL_FRONT_AND_BACK)
-                           : (s->color_material_face == GL_FRONT || s->color_material_face == GL_FRONT_AND_BACK);
-        if (tracked) {
-            uint16_t mode = s->color_material_mode;
-            if (mode == GL_AMBIENT) {
-                memcpy(m_ambient, vtx_color, 4 * sizeof(float));
-            } else if (mode == GL_DIFFUSE) {
-                memcpy(m_diffuse, vtx_color, 4 * sizeof(float));
-            } else if (mode == GL_SPECULAR) {
-                memcpy(m_specular, vtx_color, 4 * sizeof(float));
-            } else if (mode == GL_EMISSION) {
-                memcpy(m_emission, vtx_color, 4 * sizeof(float));
-            } else { /* GL_AMBIENT_AND_DIFFUSE */
-                memcpy(m_ambient, vtx_color, 4 * sizeof(float));
-                memcpy(m_diffuse, vtx_color, 4 * sizeof(float));
+        for (; !(n & 1U); n >>= 1U)
+            base = v4_mul(base, base);
+        result = base;
+        while (n >>= 1U) {
+            base = v4_mul(base, base);
+            if (n & 1U) result = v4_mul(result, base);
+        }
+        return result;
+    }
+    v4_store(lane, base);
+    for (unsigned k = 0U; k < 4U; ++k)
+        lane[k] = lane[k] > 0.0f ? powf(lane[k], exponent) : 0.0f;
+    return v4_load(lane);
+}
+
+/* The packed colour of one face. `separate`, when not NULL, receives the
+ * highlights, which are otherwise part of the colour. */
+static uint32_t lit_color_eval(const LightingState *s, const float eye[3], const float normal[3],
+                               const float vtx_color[4], int back, uint32_t *separate)
+{
+    const Material *mat = &s->material[back ? 1 : 0];
+    const float *m_ambient = mat->ambient, *m_diffuse = mat->diffuse;
+    const float *m_specular = mat->specular, *m_emission = mat->emission;
+    const v4f zero = v4_dup(0.0f), tiny = v4_dup(1e-36f);
+    const v4f nx = v4_dup(normal[0]), ny = v4_dup(normal[1]), nz = v4_dup(normal[2]);
+    const v4f ex = v4_dup(eye[0]), ey = v4_dup(eye[1]), ez = v4_dup(eye[2]);
+    v4f ambient = v4_load(s->global_ambient), diffuse = zero, specular = zero, color;
+    float viewer[3] = { 0.0f, 0.0f, 1.0f };
+    static const float no_alpha = 0.0f;
+    uint8_t specular_mask;
+    unsigned i, k;
+
+    if ((s->flags & ZZ9K_MGL_LIGHTING_COLOR_MATERIAL) &&
+        (s->color_material_face == GL_FRONT_AND_BACK ||
+         s->color_material_face == (back ? GL_BACK : GL_FRONT))) {
+        switch (s->color_material_mode) {
+        case GL_AMBIENT: m_ambient = vtx_color; break;
+        case GL_DIFFUSE: m_diffuse = vtx_color; break;
+        case GL_SPECULAR: m_specular = vtx_color; break;
+        case GL_EMISSION: m_emission = vtx_color; break;
+        default: m_ambient = m_diffuse = vtx_color; break; /* GL_AMBIENT_AND_DIFFUSE */
+        }
+    }
+
+    specular_mask = rgb_support(m_specular) & g_light_specular_mask;
+    if (specular_mask && (s->flags & ZZ9K_MGL_LIGHTING_LOCAL_VIEWER)) {
+        float length = sqrtf(dot3(eye, eye));
+
+        if (length > 1e-20f) {
+            float inverse = -1.0f / length;
+
+            viewer[0] = eye[0] * inverse;
+            viewer[1] = eye[1] * inverse;
+            viewer[2] = eye[2] * inverse;
+        }
+    }
+
+    for (i = 0U; i < g_light_batches; ++i) {
+        const LightBatch *batch = &g_light_batch[i];
+        const v4f positional = v4_load(batch->positional);
+        v4f lx = v4_mls(v4_load(batch->position[0]), positional, ex);
+        v4f ly = v4_mls(v4_load(batch->position[1]), positional, ey);
+        v4f lz = v4_mls(v4_load(batch->position[2]), positional, ez);
+        v4f square = v4_mla(v4_mla(v4_mul(lx, lx), ly, ly), lz, lz);
+        const v4m apart = v4_gt(square, tiny);
+        v4f inverse = v4_select(apart, v4_rsqrt(square), zero);
+        const v4f distance = v4_mul(square, inverse);
+        v4f scale, facing;
+
+        lx = v4_mul(lx, inverse);
+        ly = v4_mul(ly, inverse);
+        lz = v4_select(apart, v4_mul(lz, inverse), v4_dup(1.0f));
+        scale = v4_mla(v4_load(batch->attenuation[1]), distance, v4_load(batch->attenuation[2]));
+        scale = v4_mla(v4_load(batch->attenuation[0]), distance, scale);
+        scale = v4_recip(v4_max(scale, v4_dup(1e-20f)));
+        if (batch->has_spot) {
+            v4f cone = v4_mls(zero, lx, v4_load(batch->spot_direction[0]));
+
+            cone = v4_mls(cone, ly, v4_load(batch->spot_direction[1]));
+            cone = v4_mls(cone, lz, v4_load(batch->spot_direction[2]));
+            scale = v4_select(v4_ge(cone, v4_load(batch->spot_cosine)), scale, zero);
+            if (batch->has_spot_exponent) {
+                float lane[4], factor[4];
+
+                v4_store(lane, cone);
+                for (k = 0U; k < 4U; ++k)
+                    factor[k] = batch->spot_exponent[k] <= 0.0f ? 1.0f :
+                                lane[k] > 0.0f ? powf(lane[k], batch->spot_exponent[k]) : 0.0f;
+                scale = v4_mul(scale, v4_load(factor));
             }
         }
-    }
+        if (batch->has_ambient)
+            ambient = v4_accumulate(ambient, (const float (*)[4])batch->ambient, scale);
 
-    float color[3];
-    float separate[3] = { 0.0f, 0.0f, 0.0f };
-    float *spec_sum = spec_result ? separate : color;
-    color[0] = m_emission[0] + s->global_ambient[0] * m_ambient[0];
-    color[1] = m_emission[1] + s->global_ambient[1] * m_ambient[1];
-    color[2] = m_emission[2] + s->global_ambient[2] * m_ambient[2];
+        facing = v4_max(v4_mla(v4_mla(v4_mul(nx, lx), ny, ly), nz, lz), zero);
+        diffuse = v4_accumulate(diffuse, (const float (*)[4])batch->diffuse, v4_mul(scale, facing));
 
-    float viewer[3];
-    if (s->flags & ZZ9K_MGL_LIGHTING_LOCAL_VIEWER) {
-        float elen = sqrtf(eye[0]*eye[0] + eye[1]*eye[1] + eye[2]*eye[2]);
-        if (elen > 1e-20f) {
-            viewer[0] = -eye[0] / elen;
-            viewer[1] = -eye[1] / elen;
-            viewer[2] = -eye[2] / elen;
-        } else {
-            viewer[0] = 0.0f; viewer[1] = 0.0f; viewer[2] = 1.0f;
-        }
-    } else {
-        viewer[0] = 0.0f; viewer[1] = 0.0f; viewer[2] = 1.0f;
-    }
+        /* A highlight in a channel that the light or the material lacks
+         * adds nothing. */
+        if (specular_mask & batch->specular_mask) {
+            const v4f hx = v4_add(lx, v4_dup(viewer[0]));
+            const v4f hy = v4_add(ly, v4_dup(viewer[1]));
+            const v4f hz = v4_add(lz, v4_dup(viewer[2]));
+            const v4m lit = v4_gt(facing, zero);
+            v4f shine;
 
-    for (i = 0; i < LIGHT_COUNT; ++i) {
-        const Light *light = &s->light[i];
-        if (!light->enabled) continue;
-
-        float to_light[3];
-        if (fabsf(light->position[3]) < 1e-30f) {
-            to_light[0] = light->position[0];
-            to_light[1] = light->position[1];
-            to_light[2] = light->position[2];
-        } else {
-            to_light[0] = light->position[0] - eye[0];
-            to_light[1] = light->position[1] - eye[1];
-            to_light[2] = light->position[2] - eye[2];
-        }
-
-        float dist = sqrtf(to_light[0]*to_light[0] + to_light[1]*to_light[1] + to_light[2]*to_light[2]);
-        float l[3];
-        if (dist > 1e-20f) {
-            float inv_dist = 1.0f / dist;
-            l[0] = to_light[0] * inv_dist;
-            l[1] = to_light[1] * inv_dist;
-            l[2] = to_light[2] * inv_dist;
-        } else {
-            l[0] = 0.0f; l[1] = 0.0f; l[2] = 1.0f;
-        }
-
-        float scale = 1.0f;
-        if (fabsf(light->position[3]) >= 1e-30f) {
-            float att = light->attenuation[0] + dist * light->attenuation[1] + dist * dist * light->attenuation[2];
-            if (att < 1e-20f) att = 1e-20f;
-            scale = 1.0f / att;
-
-            if (light->spot_cutoff < 180.0f) {
-                float sd[3] = { light->spot_direction[0], light->spot_direction[1], light->spot_direction[2] };
-                float sd_len = sqrtf(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]);
-                if (sd_len > 1e-20f) {
-                    sd[0] /= sd_len; sd[1] /= sd_len; sd[2] /= sd_len;
-                }
-                float spot_cos_cutoff = cosf(light->spot_cutoff * 3.14159265358979323846f / 180.0f);
-                float cone = -(l[0]*sd[0] + l[1]*sd[1] + l[2]*sd[2]);
-                if (cone < spot_cos_cutoff) continue;
-                if (light->spot_exponent > 0.0f) {
-                    scale *= powf(cone, light->spot_exponent);
-                }
-            }
-        }
-
-        float diffuse = normal[0]*l[0] + normal[1]*l[1] + normal[2]*l[2];
-        if (diffuse < 0.0f) diffuse = 0.0f;
-
-        color[0] += scale * (light->ambient[0] * m_ambient[0] + diffuse * light->diffuse[0] * m_diffuse[0]);
-        color[1] += scale * (light->ambient[1] * m_ambient[1] + diffuse * light->diffuse[1] * m_diffuse[1]);
-        color[2] += scale * (light->ambient[2] * m_ambient[2] + diffuse * light->diffuse[2] * m_diffuse[2]);
-
-        if (diffuse > 0.0f) {
-            float h[3] = { l[0] + viewer[0], l[1] + viewer[1], l[2] + viewer[2] };
-            float h_len = sqrtf(h[0]*h[0] + h[1]*h[1] + h[2]*h[2]);
-            if (h_len > 1e-20f) {
-                h[0] /= h_len; h[1] /= h_len; h[2] /= h_len;
-            }
-            float shine = normal[0]*h[0] + normal[1]*h[1] + normal[2]*h[2];
-            if (shine < 0.0f) shine = 0.0f;
-            float spec_factor = (shininess <= 0.0f) ? 1.0f : powf(shine, shininess);
-            spec_sum[0] += scale * spec_factor * light->specular[0] * m_specular[0];
-            spec_sum[1] += scale * spec_factor * light->specular[1] * m_specular[1];
-            spec_sum[2] += scale * spec_factor * light->specular[2] * m_specular[2];
+            square = v4_mla(v4_mla(v4_mul(hx, hx), hy, hy), hz, hz);
+            inverse = v4_select(v4_gt(square, tiny), v4_rsqrt(square), zero);
+            shine = v4_mul(v4_mla(v4_mla(v4_mul(nx, hx), ny, hy), nz, hz), inverse);
+            shine = mat->shininess <= 0.0f ? v4_dup(1.0f) :
+                    v4_pow(v4_max(shine, zero), mat->shininess, g_whole_shininess[back ? 1 : 0]);
+            shine = v4_select(lit, v4_mul(scale, shine), zero);
+            specular = v4_accumulate(specular, (const float (*)[4])batch->specular, shine);
         }
     }
 
-    result[0] = clamp01(color[0]);
-    result[1] = clamp01(color[1]);
-    result[2] = clamp01(color[2]);
-    result[3] = clamp01(m_diffuse[3]);
-    if (spec_result) {
-        spec_result[0] = clamp01(separate[0]);
-        spec_result[1] = clamp01(separate[1]);
-        spec_result[2] = clamp01(separate[2]);
-    }
+    color = v4_mla(v4_load(m_emission), ambient, v4_load(m_ambient));
+    color = v4_mla(color, diffuse, v4_load(m_diffuse));
+    if (specular_mask)
+        specular = v4_mul(specular, v4_load(m_specular));
+    if (separate)
+        *separate = v4_rgba(v4_with_alpha(specular, &no_alpha));
+    else
+        color = v4_add(color, specular);
+    return v4_rgba(v4_with_alpha(color, &m_diffuse[3]));
 }
 
 void minigl_lighting_configure_wire_v9(const struct mw_state *s)
@@ -655,7 +819,7 @@ void minigl_lighting_shade_wire_v9_separate(const float eye_position[4], const f
     const float *eye = eye_position;
     int separate = (g_lighting.flags & ZZ9K_MGL_LIGHTING_SEPARATE_SPECULAR) != 0U &&
                    front_specular != NULL;
-    float front_spec[3] = { 0.0f, 0.0f, 0.0f }, back_spec[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t front_color, back_color, front_spec = 0U, back_spec = 0U;
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_NORMALIZE) {
         normalize3(normal);
     }
@@ -666,23 +830,21 @@ void minigl_lighting_shade_wire_v9_separate(const float eye_position[4], const f
             cartesian[i] = eye_position[i] / eye_position[3];
         eye = cartesian;
     }
-    float front_res[4], back_res[4];
-    lit_color_eval(&g_lighting, eye, normal, color, 0, front_res,
-                   separate ? front_spec : NULL);
+    front_color = lit_color_eval(&g_lighting, eye, normal, color, 0, separate ? &front_spec : NULL);
     if (g_lighting.flags & ZZ9K_MGL_LIGHTING_TWO_SIDE) {
         float back_normal[3] = { -normal[0], -normal[1], -normal[2] };
-        lit_color_eval(&g_lighting, eye, back_normal, color, 1, back_res,
-                       separate ? back_spec : NULL);
+        back_color = lit_color_eval(&g_lighting, eye, back_normal, color, 1,
+                                    separate ? &back_spec : NULL);
     } else {
-        memcpy(back_res, front_res, sizeof(back_res));
-        memcpy(back_spec, front_spec, sizeof(back_spec));
+        back_color = front_color;
+        back_spec = front_spec;
     }
-    if (front) *front = rgba(front_res[0], front_res[1], front_res[2], front_res[3]);
-    if (back)  *back  = rgba(back_res[0], back_res[1], back_res[2], back_res[3]);
+    if (front) *front = front_color;
+    if (back)  *back  = back_color;
     if (front_specular)
-        *front_specular = rgba(front_spec[0], front_spec[1], front_spec[2], 0.0f);
+        *front_specular = front_spec;
     if (back_specular)
-        *back_specular = rgba(back_spec[0], back_spec[1], back_spec[2], 0.0f);
+        *back_specular = back_spec;
 }
 
 void minigl_lighting_shade_wire_v9(const float eye_position[4], const float normal_eye[3],
