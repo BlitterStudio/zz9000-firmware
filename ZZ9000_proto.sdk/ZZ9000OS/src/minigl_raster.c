@@ -8578,6 +8578,75 @@ static __attribute__((noinline)) void assemble_wire_indexed(const mw_packed_inde
     g_wire_base = saved_base;
 }
 
+/* Lighting costs far more than the clip position, and culling drops about
+ * half of a closed object, so this assembly lights a vertex when the first
+ * triangle that survives needs it. Without lighting, reading the vertex twice
+ * costs more than that saves. */
+static __attribute__((noinline)) void assemble_wire_indexed_lit(const mw_packed_indexed *draw)
+{
+    uint16_t keys[WIRE_TRI_CACHE_SIZE];
+    uint8_t lit[WIRE_TRI_CACHE_SIZE + 2U];
+    TriVertex spill[2];
+    float vertex[MW_OBJECT_WORDS];
+
+    memset(keys, 0xff, sizeof(keys));
+    mw_packed_indexed_vertex_init(draw, vertex, NULL, NULL);
+    for (uint32_t i = 0; i < draw->count; i += 3U) {
+        TriVertex *corner[3];
+        uint8_t *corner_lit[3];
+        uint16_t index[3];
+        unsigned any, all;
+
+        for (unsigned j = 0; j < 3U; ++j) {
+            unsigned slot;
+            TriVertex *t;
+
+            index[j] = mw_be16(draw->indices + (i + j) * 2U);
+            slot = index[j] & (WIRE_TRI_CACHE_SIZE - 1U);
+            t = &g_wire_tri_cache[slot];
+            corner_lit[j] = &lit[slot];
+            if (keys[slot] != index[j]) {
+                /* As in assemble_wire_indexed. */
+                if ((j >= 1U && t == corner[0]) || (j == 2U && t == corner[1])) {
+                    t = &spill[j - 1U];
+                    corner_lit[j] = &lit[WIRE_TRI_CACHE_SIZE + j - 1U];
+                } else {
+                    keys[slot] = index[j];
+                }
+                mw_packed_indexed_vertex_load(draw, index[j], vertex, NULL);
+                transform_mvp(g_mvp, vertex[0], vertex[1], vertex[2], vertex[3], t->v.clip);
+                t->outcode = vertex_outcode(&t->v);
+                t->projected = 0;
+                *corner_lit[j] = 0U;
+            }
+            corner[j] = t;
+        }
+        any = corner[0]->outcode | corner[1]->outcode | corner[2]->outcode;
+        all = corner[0]->outcode & corner[1]->outcode & corner[2]->outcode;
+        if (all)
+            continue;
+        if (!any) {
+            float area;
+
+            if (!project_tv(corner[0]) || !project_tv(corner[1]) || !project_tv(corner[2]))
+                continue;
+            /* The culling test of triangle_unclipped. */
+            area = edge(&corner[0]->v, &corner[1]->v, corner[2]->v.sx, corner[2]->v.sy);
+            if ((g_tri.front_is_negative ? area < 0.0f : area > 0.0f) ? g_tri.cull_front :
+                                                                       g_tri.cull_back)
+                continue;
+        }
+        for (unsigned j = 0; j < 3U; ++j) {
+            if (*corner_lit[j])
+                continue;
+            mw_packed_indexed_vertex_load(draw, index[j], vertex, NULL);
+            v9_vert_convert(vertex, &corner[j]->v);
+            *corner_lit[j] = 1U;
+        }
+        primitive_triangle_tv(corner[0], corner[1], corner[2], corner[2]);
+    }
+}
+
 /* RasterIX collection and CPU fallback both go through this assembly. */
 static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
                              uint32_t count, uint32_t flags,
@@ -8592,7 +8661,10 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
                  cube_rix_routable();
     conv_prepare();
     tri_prepare();
-    if (packed) {
+    if (packed && g_tri.fast && g_tri.cull_enabled && !g_wire_blend && !g_cube_rix &&
+        g_mw_state && g_mw_state->lighting_enabled) {
+        assemble_wire_indexed_lit(packed);
+    } else if (packed) {
         assemble_wire_indexed(packed);
     } else {
         g_wire_base = object_vertices;
