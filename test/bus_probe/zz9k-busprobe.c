@@ -7,6 +7,9 @@
  *                                      memory reads or every answered cycle
  *   zz9k-busprobe path [path...]       stop counting and set the write path
  *   zz9k-busprobe report               stop counting and print the figures
+ *   zz9k-busprobe verify               write bytes, words and longwords, at
+ *                                      every alignment, into a bitmap on the
+ *                                      card and read them back
  *
  * path words select the experimental write paths: gate, early and delay=N
  * (0 to 15 clocks). Without one the card uses its stock path.
@@ -16,9 +19,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include <exec/types.h>
+#include <intuition/screens.h>
+#include <libraries/Picasso96.h>
 #include <libraries/configvars.h>
 #include <proto/exec.h>
 #include <proto/expansion.h>
+#include <proto/intuition.h>
+#include <proto/Picasso96.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +59,8 @@
 #define CLOCK_NS 10
 
 struct ExpansionBase *ExpansionBase;
+struct IntuitionBase *IntuitionBase;
+struct Library *P96Base;
 static volatile UBYTE *regs;
 
 static ULONG rd(ULONG off)
@@ -177,6 +186,139 @@ static void report(void)
     histogram("gap", 192);
 }
 
+/* what byte i of the test area holds after pass p */
+static UBYTE want(ULONG i, ULONG p)
+{
+    return (UBYTE) ((i * 167 + (i >> 8) * 59 + p * 101 + 29) ^ (i >> 3));
+}
+
+#define VERIFY_BYTES 0x10000UL
+
+static ULONG check(volatile UBYTE *m, ULONG p, const char *what)
+{
+    ULONG i;
+    ULONG bad = 0;
+    ULONG first = 0;
+
+    for (i = 0; i < VERIFY_BYTES; i++)
+        if (m[i] != want(i, p) && !bad++)
+            first = i;
+    if (bad)
+        printf("%-32s FAIL: %lu wrong bytes, the first at %lu (0x%02x, want 0x%02x)\n", what, bad, first,
+               (unsigned) m[first], (unsigned) want(first, p));
+    else
+        printf("%-32s ok\n", what);
+    return bad;
+}
+
+/* Every write is one or more bus cycles of its own: nothing here may be
+ * merged or reordered, so the pointers are volatile. Sizes 1, 2 and 4 at
+ * every start address modulo 4; a 68060 splits the unaligned ones. */
+static ULONG verify_area(volatile UBYTE *m)
+{
+    ULONG i;
+    ULONG p = 0;
+    ULONG bad = 0;
+    ULONG off;
+
+    for (i = 0; i < VERIFY_BYTES; i += 4)
+        *(volatile ULONG *) (m + i) = ((ULONG) want(i, p) << 24) | ((ULONG) want(i + 1, p) << 16) |
+                                      ((ULONG) want(i + 2, p) << 8) | want(i + 3, p);
+    bad += check(m, p, "longwords");
+    p++;
+    for (i = 0; i < VERIFY_BYTES; i++)
+        m[i] = want(i, p);
+    bad += check(m, p, "bytes, upwards");
+    p++;
+    for (i = VERIFY_BYTES; i-- > 0;)
+        m[i] = want(i, p);
+    bad += check(m, p, "bytes, downwards");
+    for (off = 0; off < 2; off++)
+    {
+        p++;
+        m[0] = want(0, p);
+        m[VERIFY_BYTES - 1] = want(VERIFY_BYTES - 1, p);
+        for (i = off; i + 2 <= VERIFY_BYTES; i += 2)
+            *(volatile UWORD *) (m + i) = (UWORD) ((want(i, p) << 8) | want(i + 1, p));
+        bad += check(m, p, off ? "words at odd addresses" : "words");
+    }
+    for (off = 1; off < 4; off++)
+    {
+        p++;
+        for (i = 0; i < 4; i++)
+        {
+            m[i] = want(i, p);
+            m[VERIFY_BYTES - 1 - i] = want(VERIFY_BYTES - 1 - i, p);
+        }
+        for (i = off; i + 4 <= VERIFY_BYTES; i += 4)
+            *(volatile ULONG *) (m + i) = ((ULONG) want(i, p) << 24) | ((ULONG) want(i + 1, p) << 16) |
+                                          ((ULONG) want(i + 2, p) << 8) | want(i + 3, p);
+        bad += check(m, p, off == 1 ? "longwords at address 1 mod 4" :
+                           off == 2 ? "longwords at address 2 mod 4" : "longwords at address 3 mod 4");
+    }
+    p++;
+    /* a byte, a word and a longword in turn, 7 bytes a round */
+    for (i = 0; i + 7 <= VERIFY_BYTES; i += 7)
+    {
+        m[i] = want(i, p);
+        *(volatile UWORD *) (m + i + 1) = (UWORD) ((want(i + 1, p) << 8) | want(i + 2, p));
+        *(volatile ULONG *) (m + i + 3) = ((ULONG) want(i + 3, p) << 24) | ((ULONG) want(i + 4, p) << 16) |
+                                          ((ULONG) want(i + 5, p) << 8) | want(i + 6, p);
+    }
+    for (; i < VERIFY_BYTES; i++)
+        m[i] = want(i, p);
+    bad += check(m, p, "byte, word, longword in turn");
+    return bad;
+}
+
+/* an off-screen bitmap on the board, as GLBench's card tests allocate one */
+static int verify(void)
+{
+    struct Screen *scr;
+    struct BitMap *bm;
+    struct RenderInfo ri;
+    volatile UBYTE *m;
+    LONG lock;
+    ULONG bpr;
+    ULONG bad = 0;
+    int rc = 10;
+
+    IntuitionBase = (struct IntuitionBase *) OpenLibrary((CONST_STRPTR) "intuition.library", 39);
+    P96Base = OpenLibrary((CONST_STRPTR) "Picasso96API.library", 2);
+    scr = (IntuitionBase && P96Base) ? LockPubScreen(NULL) : NULL;
+    if (!scr || !p96GetBitMapAttr(scr->RastPort.BitMap, P96BMA_ISP96))
+        printf("zz9k-busprobe: the default public screen is no Picasso96 screen\n");
+    else if ((bm = p96AllocBitMap(1024, 128, p96GetBitMapAttr(scr->RastPort.BitMap, P96BMA_DEPTH), 0,
+                                  scr->RastPort.BitMap,
+                                  (RGBFTYPE) p96GetBitMapAttr(scr->RastPort.BitMap, P96BMA_RGBFORMAT))) == NULL)
+        printf("zz9k-busprobe: Picasso96 gave no bitmap\n");
+    else
+    {
+        lock = p96LockBitMap(bm, (UBYTE *) &ri, sizeof(ri));
+        m = (volatile UBYTE *) p96GetBitMapAttr(bm, P96BMA_MEMORY);
+        bpr = p96GetBitMapAttr(bm, P96BMA_BYTESPERROW);
+        if (!lock || !m || !p96GetBitMapAttr(bm, P96BMA_ISONBOARD) || bpr * 128 < VERIFY_BYTES)
+            printf("zz9k-busprobe: the bitmap is not on the board\n");
+        else
+        {
+            printf("64 KB at 0x%08lx\n", (ULONG) m);
+            bad = verify_area(m);
+            printf(bad ? "verify: FAILED\n" : "verify: every write read back\n");
+            rc = bad ? 5 : 0;
+        }
+        if (lock)
+            p96UnlockBitMap(bm, lock);
+        p96FreeBitMap(bm);
+    }
+    if (scr)
+        UnlockPubScreen(NULL, scr);
+    if (P96Base)
+        CloseLibrary(P96Base);
+    if (IntuitionBase)
+        CloseLibrary((struct Library *) IntuitionBase);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     struct ConfigDev *cd;
@@ -219,9 +361,11 @@ int main(int argc, char **argv)
     }
     else if (!strcmp(argv[1], "report"))
         report();
+    else if (!strcmp(argv[1], "verify"))
+        rc = verify();
     else
     {
-        printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report]\n"
+        printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify]\n"
                "path: gate early delay=0..15\n");
         rc = 10;
     }

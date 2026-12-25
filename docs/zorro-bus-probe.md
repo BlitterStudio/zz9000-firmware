@@ -128,6 +128,13 @@ prints the mean, minimum and maximum of each time in nanoseconds, the mean
 cycle with the transfer rate it gives at four bytes a cycle, and the bins of
 each histogram that are not empty.
 
+`zz9k-busprobe verify` checks a write path for lost or misplaced data. It
+allocates an off-screen Picasso96 bitmap on the card, writes 64 KB as
+longwords, as bytes in both directions, as words at even and odd addresses,
+as longwords at every address modulo 4 and as a byte, a word and a longword
+in turn, and reads every byte back after each pass. Set the path first, with
+`arm` or `path`. It needs a Picasso96 Workbench.
+
 ## Bench
 
 `test/zorro_order/run_verilator.sh` builds `bus_probe_tb` with the define. It
