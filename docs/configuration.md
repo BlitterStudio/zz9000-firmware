@@ -151,6 +151,7 @@ word halves, including the upper half used by Zorro II reads.
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
 | `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
+| `zorro3_write` | `fast`, `safe` | When the card answers a Zorro III write to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. Any other value selects `safe`. Ignored by bitstreams with one write path. |
 
 Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
@@ -186,6 +187,45 @@ Scandoubler save writes the displayed native settings.
 
 See the driver's [Output/Refresh profile table](https://github.com/BlitterStudio/zz9000-drivers#scandoubler-output-and-refresh)
 for supported selector combinations.
+
+## Zorro III write path
+
+On Zorro III the card can answer a write to its memory at two points:
+
+- `fast` answers when the write is handed to the card's memory port.
+- `safe` reads the bus one clock later and answers after the memory port has
+  taken the write. This is the timing of firmware without the `zorro3_write`
+  key.
+
+Reads, register accesses and Zorro II are the same with either. On an A4000
+with a 68060 at 50 MHz, `fast` shortens a longword write from 404 ns to
+364 ns.
+
+`fast` is the default. If the picture shows wrong pixels, or file transfers
+and firmware updates fail their checks, switch to `safe`:
+
+- On ZZTop's System page, set `Zorro III writes` to `Safe` and save. The
+  choice applies as soon as it is made, so the save already runs on the safe
+  path.
+- Or add `zorro3_write = safe` to `ZZ9000.CFG` with the SD card in another
+  computer, and switch the Amiga off and on.
+
+The firmware applies the key at cold boot. The bitstream starts on the safe
+path, and the firmware leaves it there when a `zorro3_write` line holds any
+other value, or when it could not read the SD card or the file at boot. An
+Amiga reset keeps the path in use.
+
+A program can read and change the path of the running card. Write key 50
+(`ZZ9K_CFG_KEY_Z3_WRITE`) as a 16-bit word to board offset `0xE8` and read
+the 32-bit group back. The lower half is 1 when the bitstream has both paths,
+and bit 0 of the upper half is then the path in use: 1
+(`ZZ9K_Z3_WRITE_FAST`) or 0 (`ZZ9K_Z3_WRITE_SAFE`). To change it, write one
+of the two values as a 16-bit word to board offset `0x140`
+(`ZZ9K_REG_Z3_WRITE`). The change applies from the next bus cycle and leaves
+the file as it is. From a shell, `zz9k-busprobe mode` shows and sets the
+path, and `zz9k-busprobe verify` writes to the card and reads back on the
+path in use; see
+[Zorro III bus probe](zorro-bus-probe.md#use-it-from-the-amiga).
 
 ## Fast RAM, network, and SD boot
 

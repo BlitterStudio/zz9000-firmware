@@ -494,7 +494,8 @@ copy's `video_formatter.v`:
 
 The Zorro III bus bench runs in Verilator and the workflow runs it. It checks
 read-after-write ordering through the AXI port, that DTACK never leads the
-read data, and the bus probe of a `ZORRO_BUS_PROBE` build:
+read data, the two Zorro III memory write paths, and the bus probe of a
+`ZORRO_BUS_PROBE` build:
 
 ```bash
 bash test/zorro_order/run_verilator.sh

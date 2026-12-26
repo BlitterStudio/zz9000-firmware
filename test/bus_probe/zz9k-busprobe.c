@@ -10,9 +10,12 @@
  *   zz9k-busprobe verify               write bytes, words and longwords, at
  *                                      every alignment, into a bitmap on the
  *                                      card and read them back
+ *   zz9k-busprobe mode [fast|safe]     show or set the firmware's write path
+ *                                      (docs/configuration.md)
  *
- * path words select the experimental write paths: gate, early and delay=N
- * (0 to 15 clocks). Without one the card uses its stock path.
+ * verify and mode need no probe. path words select the experimental write
+ * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
+ * the path that mode shows.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *
@@ -58,10 +61,59 @@
 
 #define CLOCK_NS 10
 
+/* firmware registers, at the start of the board */
+#define REG_CONFIG_KEY 0xe8     /* write a key; read its value and present flag */
+#define REG_Z3_WRITE 0x140
+#define KEY_Z3_WRITE 50
+
 struct ExpansionBase *ExpansionBase;
 struct IntuitionBase *IntuitionBase;
 struct Library *P96Base;
+static volatile UBYTE *board;
 static volatile UBYTE *regs;
+
+/* The write path the firmware reports: 1 fast, 0 safe, -1 when the card has
+ * one path only. */
+static int write_mode(void)
+{
+    ULONG v;
+
+    Forbid();
+    *(volatile UWORD *) (board + REG_CONFIG_KEY) = KEY_Z3_WRITE;
+    v = *(volatile ULONG *) (board + REG_CONFIG_KEY);
+    Permit();
+    return (v & 0xffff) == 1 ? (int) ((v >> 16) & 1) : -1;
+}
+
+static int mode(const char *want)
+{
+    int now = write_mode();
+    int fast;
+
+    if (now < 0)
+    {
+        printf("zz9k-busprobe: this firmware has one write path\n");
+        return 10;
+    }
+    if (want)
+    {
+        fast = !strcmp(want, "fast");
+        if (!fast && strcmp(want, "safe"))
+        {
+            printf("usage: zz9k-busprobe mode [fast|safe]\n");
+            return 10;
+        }
+        *(volatile UWORD *) (board + REG_Z3_WRITE) = (UWORD) fast;
+        now = write_mode();
+        if (now != fast)
+        {
+            printf("zz9k-busprobe: the card kept its write path\n");
+            return 5;
+        }
+    }
+    printf("write path: %s\n", now ? "fast" : "safe");
+    return 0;
+}
 
 static ULONG rd(ULONG off)
 {
@@ -301,6 +353,8 @@ static int verify(void)
             printf("zz9k-busprobe: the bitmap is not on the board\n");
         else
         {
+            if (write_mode() >= 0)
+                printf("write path: %s\n", write_mode() ? "fast" : "safe");
             printf("64 KB at 0x%08lx\n", (ULONG) m);
             bad = verify_area(m);
             printf(bad ? "verify: FAILED\n" : "verify: every write read back\n");
@@ -335,9 +389,12 @@ int main(int argc, char **argv)
         printf("zz9k-busprobe: no ZZ9000 on Zorro III\n");
         return 10;
     }
-    regs = (volatile UBYTE *) cd->cd_BoardAddr + HDL_REGISTERS;
+    board = (volatile UBYTE *) cd->cd_BoardAddr;
+    regs = board + HDL_REGISTERS;
     if (argc >= 2 && !strcmp(argv[1], "verify"))
         return verify();            /* any bitstream: it tests the path in use */
+    if (argc >= 2 && !strcmp(argv[1], "mode"))
+        return mode(argc >= 3 ? argv[2] : NULL);
     if (rd(BP_CAPABILITY) != BP_MAGIC)
     {
         printf("zz9k-busprobe: this bitstream has no bus probe (0x%08lx)\n", rd(BP_CAPABILITY));
@@ -365,7 +422,8 @@ int main(int argc, char **argv)
         report();
     else
     {
-        printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify]\n"
+        printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify |\n"
+               "       mode [fast|safe]]\n"
                "path: gate early delay=0..15\n");
         rc = 10;
     }

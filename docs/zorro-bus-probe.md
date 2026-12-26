@@ -82,13 +82,18 @@ register is set before DOE rises. The probe sees both two clocks late like
 
 ## Experimental write paths
 
-The stock path for a write to card memory waits for a data strobe and one
-more clock, hands the write to the AXI port, and asserts DTACK in that same
-clock. The bench `test/zorro_order/bus_probe_tb.sv` measures 90 ns from /FCS
-to DTACK at the pins for it, with a master that asserts DOE 40 ns and its
-strobes 45 ns after /FCS.
+A bitstream has two paths for a write to card memory, and the firmware
+selects one of them; see
+[Zorro III write path](configuration.md#zorro-iii-write-path). The fast path
+waits for a data strobe and one more clock, hands the write to the AXI port,
+and asserts DTACK in that same clock. The safe path waits one clock more
+before it reads the strobes, and asserts DTACK when the AXI port has taken
+the write. The bench `test/zorro_order/write_path_tb.sv` measures a mean of
+89 ns from /FCS to DTACK at the pins on the fast path and 109 ns on the safe
+path, with a master that asserts DOE 40 ns and its strobes 45 ns after /FCS
+and an AXI port that takes a write at once.
 
-The control word can change that path for measurements:
+The control word can change the path for measurements:
 
 - `gate` drives DTACK at the pin straight from the data strobe pins, without
   a clock, once the address is decoded and the AXI port can take a write. In
@@ -96,16 +101,17 @@ The control word can change that path for measurements:
 - `early` asserts DTACK as soon as the address is decoded, when the AXI port
   can take a write. DOE gates it at the pin, so the master has it before its
   strobes.
-- `delay` holds DTACK back on the stock path. A sweep over it shows the step
-  at which the Amiga samples DTACK.
+- `delay` holds DTACK back on the fast path. A sweep over it shows the step
+  at which the Amiga samples DTACK. It does nothing on the safe path.
 
 On `gate` and `early` the master can end the cycle before the card has seen
 the strobes. The card then takes the data at the first strobe and posts it
 one clock later, even if /FCS is high again by then.
 
-These paths are for measurement on one machine. They have not been tested
-against other bus controllers. An Amiga reset clears the control word, which
-puts the stock path back.
+`gate` and `early` replace whichever path the firmware selected. These paths
+are for measurement on one machine. They have not been tested against other
+bus controllers. An Amiga reset clears the control word, which puts the
+firmware's path back.
 
 ## Use it from the Amiga
 
@@ -123,7 +129,7 @@ zz9k-busprobe report           ; stop counting and print
 
 `arm` takes `w`, `r` or `a` for the class, followed by any of the path words
 `gate`, `early` and `delay=N`. `path` sets the write path without
-counting, and `zz9k-busprobe path` alone puts the stock path back. `report`
+counting, and `zz9k-busprobe path` alone puts the firmware's path back. `report`
 prints the mean, minimum and maximum of each time in nanoseconds, the mean
 cycle with the transfer rate it gives at four bytes a cycle, and the bins of
 each histogram that are not empty.
@@ -133,8 +139,21 @@ allocates an off-screen Picasso96 bitmap on the card, writes 64 KB as
 longwords, as bytes in both directions, as words at even and odd addresses,
 as longwords at every address modulo 4 and as a byte, a word and a longword
 in turn, and reads every byte back after each pass. Set the path first, with
-`arm` or `path`. It needs a Picasso96 Workbench, and it also runs on a
-bitstream without the probe, where it checks the stock path.
+`arm` or `path`. It needs a Picasso96 Workbench. It needs no probe: on a
+release bitstream it checks the path the firmware selected, and prints which
+one that is.
+
+`zz9k-busprobe mode` prints the firmware's write path, and
+`zz9k-busprobe mode fast` or `mode safe` sets it until the next cold boot. It
+needs no probe either. With both, the two paths can be compared on one
+machine without a restart:
+
+```text
+zz9k-busprobe mode safe
+zz9k-busprobe verify
+zz9k-busprobe mode fast
+zz9k-busprobe verify
+```
 
 ## Bench
 
@@ -142,6 +161,15 @@ bitstream without the probe, where it checks the stock path.
 compares every counter and histogram with the times it takes at the pins,
 checks that each write path delivers every write once with its address, data
 and strobes, also when the master ends the cycle after the shortest strobe,
-and that an Amiga reset clears the control word. It also checks the stock
+and that an Amiga reset clears the control word. It also checks the fast
 path's fabric reset rule: a write that the reset takes after its DTACK and
 before its AXI handshake is posted again when the reset ends.
+
+`write_path_tb` covers the two paths of a release build, without the define.
+On either path every write must reach DDR once and in order. A safe write
+must not get its DTACK before the AXI port has taken it, and a fast write
+must not wait for that. The bench also stalls the AXI port, resets the fabric
+with a write pending, and changes the path at random under a stream of
+writes. With `REFERENCE_RTL` set to a copy of `mntzorro.v` from before the
+fast path, the script runs the safe part against that copy as well and
+compares when each write got its DTACK and when DDR took it.
