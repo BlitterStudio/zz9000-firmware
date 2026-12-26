@@ -255,6 +255,10 @@ module command_publication_tb;
   initial begin
     clocks(6); resetn = 1;
     clocks(18); configure();
+    // REG7 bit 28 tells the firmware that the bitstream has both Zorro III
+    // memory write paths; a Zorro II bitstream has one.
+    arm_read(5'h1c, got);
+    if (got[28] !== Z3) $fatal(1, "Z%0d REG7 bit 28 reads %b", Z3 ? 3 : 2, got[28]);
     // +Z3_WRITE_FAST: select the fast path as the firmware does, REG6 bit 1
     if (Z3 && $test$plusargs("Z3_WRITE_FAST")) begin
       fast = 1;
