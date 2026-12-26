@@ -210,6 +210,7 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
             SWAP16(data->pitch[1]);
             SWAP16(data->user[0]);
             SWAP32(data->offset[1]);
+            SWAP32(data->u32_user[2]);	SWAP32(data->u32_user[3]);
             /* u32_user[1] (color key) deliberately NOT swapped: it uses
              * the pen convention, see overlay_handle_op */
 

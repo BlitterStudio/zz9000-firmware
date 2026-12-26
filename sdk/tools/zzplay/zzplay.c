@@ -230,6 +230,7 @@ struct ZZPlayRuntime {
   uint8_t trace_anchored;
   ZZ9KMediaSessionAudioResult audio_result;
   ZZPlaySyncPolicy sync_policy;
+  ZZPlayFramePacer pacer;
   ZZPlayAudioBackend audio_backend;
   /* The requested backend was an explicit choice that must not silently
    * fall back (zzplay_prefs_requested_backend). */
@@ -2490,7 +2491,6 @@ static int zzplay_retire_held_frame(
     struct ZZPlayRuntime *runtime,
     ZZ9KMediaSessionMainResult *result,
     uint32_t frame_period_us,
-    uint32_t decode_us,
     int input_ended,
     int *retired)
 {
@@ -2498,6 +2498,7 @@ static int zzplay_retire_held_frame(
   int64_t drift = 0;
   int audio_was_started = runtime->audio_started;
   int pending_start;
+  int paced = 0;
   int status;
 
   *retired = 0;
@@ -2548,8 +2549,9 @@ static int zzplay_retire_held_frame(
     runtime->trace_decision = 'N';
     zzplay_wait_us(
         &runtime->timer,
-        zzplay_pacing_wait_us(
-            frame_period_us, decode_us, 0));
+        zzplay_pacer_wait_us(
+            &runtime->pacer, zzplay_now_us(), frame_period_us));
+    paced = 1;
   }
 
   if (decision != ZZPLAY_SYNC_DISCARD &&
@@ -2588,6 +2590,9 @@ static int zzplay_retire_held_frame(
         decision == ZZPLAY_SYNC_DISCARD ? 'D' : 'P';
     runtime->discard_run =
         decision == ZZPLAY_SYNC_DISCARD ? runtime->discard_run + 1U : 0U;
+    if (paced) {
+      zzplay_pacer_shown(&runtime->pacer, frame_period_us);
+    }
     zzplay_stats_record_sync(
         &runtime->stats.core, decision, drift);
   }
@@ -4651,7 +4656,7 @@ playback_session:
       int retired;
 
       cleanup_status = zzplay_retire_held_frame(
-          &runtime, &result, frame_period_us, held_decode_us,
+          &runtime, &result, frame_period_us,
           transport.eof_sent, &retired);
       if (cleanup_status != ZZ9K_STATUS_OK) {
         if (runtime.pip_open_failed) {

@@ -5,6 +5,9 @@
 
 #include <stdint.h>
 
+#define OVERLAY_MAX_SOURCE_WIDTH 2560U
+#define OVERLAY_MAX_SOURCE_HEIGHT 4095U
+
 int overlay_hw_supported(void);
 /* 1 on the current-bitstream image, 0 on the legacy-bitstream ELF.
  * REG_ZZ_VIDEOCAP_STATS exists only in RTL paired with the current image. */

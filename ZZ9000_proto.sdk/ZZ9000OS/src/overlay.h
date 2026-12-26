@@ -6,7 +6,8 @@
  * The ZZ9000.card driver configures the overlay through OP_VIDEO_OVERLAY;
  * Visible packed-YUV sources use scanout-time composition with bilinear
  * scaling and clipping; unsupported geometry retains the
- * RGB shadow compositor. Legacy sources refresh every vblank; SDK video
+ * RGB shadow compositor. Planar 4:2:0 sources are packed into a staging
+ * buffer for the same plane. Legacy sources refresh every vblank; SDK video
  * sources notify on decoded frames.
  *
  * Copyright (C) 2026, Dimitris Panokostas <midwan@gmail.com>
@@ -99,9 +100,9 @@ int overlay_image_frame_present(uint32_t session);
 int overlay_scanout_active(void);
 void overlay_scanout_released(void);
 
-/* Vblank ISR hooks. Rearm the last clean scan buffer before the mandatory
- * global cache flush can delay scanout. After that flush, queue a newly
- * composed packed-YUV buffer for the following vblank's early rearm. */
+/* Vblank ISR hooks, after overlay_present_bufpos(). Rearm the newest clean
+ * scan buffer before the mandatory global cache flush can delay scanout. A
+ * P96 source written by the host is rearmed after that flush. */
 void overlay_vblank_rearm(void);
 void overlay_vblank_cache_flushed(void);
 
