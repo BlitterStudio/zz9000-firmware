@@ -55,6 +55,8 @@ static unsigned released_count;
 static uint32_t mock_closed_session;
 static unsigned enqueued;
 static uint32_t next_surface = 0x10000000U;
+static int real_surfaces;
+static void *map32(size_t bytes);
 
 /* What the session stubs saw: how often the overlay dropped a frame or
  * committed a layer snapshot, and in which order the hand-off calls came. */
@@ -138,6 +140,8 @@ uint32_t surface_allocator_alloc(uint32_t size)
 {
 	uint32_t addr = next_surface;
 
+	if (real_surfaces)
+		return (uint32_t)(uintptr_t)map32(size);
 	next_surface += (size + 0xfffU) & ~0xfffU;
 	return addr;
 }
@@ -1313,6 +1317,175 @@ static void reset(void)
 	mock_direct_frame_valid = 0;
 }
 
+/* ---- P96 planar 4:2:0 source --------------------------------------------- */
+
+#define PLANAR_W 64U
+#define PLANAR_H 32U
+#define PLANAR_PITCH 80U
+
+/* One vblank as the ISR and the main loop run it; core 1 runs what it queues. */
+static void planar_vblank(void)
+{
+	unsigned before = enqueued;
+
+	overlay_vblank_rearm();
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	overlay_main_poll(&vs);
+	if (enqueued != before)
+		complete_compose(overlay_run_compose(&last_compose));
+}
+
+static uint32_t set_planar(uint32_t y, uint32_t cb, uint32_t cr, uint16_t w,
+                           uint16_t h, uint16_t pitch, uint16_t dst_w,
+                           uint16_t dst_h)
+{
+	struct GFXData data;
+
+	memset(&data, 0, sizeof(data));
+	data.offset[1] = y;
+	data.u32_user[2] = cb;
+	data.u32_user[3] = cr;
+	data.pitch[1] = pitch;
+	data.x[1] = dst_w;
+	data.y[1] = dst_h;
+	data.x[2] = w;
+	data.y[2] = h;
+	data.user[0] = 2U;
+	data.u8_user[GFXDATA_U8_YUV_VARIANT] = OVERLAY_SOURCE_YUV420P;
+	overlay_handle_op(&vs, &data);
+	return data.u32_user[0];
+}
+
+/* The scanned YUY2 pixel holds the picture's luma and chroma: planes with
+ * separate addresses and a padded pitch, and values that differ per sample. */
+static int planar_matches(uint8_t seed)
+{
+	const uint8_t *scan = (const uint8_t *)(uintptr_t)hw_addr;
+	unsigned x, y;
+
+	for (y = 0U; y < PLANAR_H; y++)
+		for (x = 0U; x < PLANAR_W; x++) {
+			const uint8_t *p = scan + y * hw_pitch + 4U * (x / 2U);
+
+			if (p[2U * (x & 1U)] != (uint8_t)(seed + 3U * x + 7U * y) ||
+			    p[1] != (uint8_t)(seed + 5U * (x / 2U) + 11U * (y / 2U)) ||
+			    p[3] != (uint8_t)(seed + 13U * (x / 2U) + 2U * (y / 2U)))
+				return 0;
+		}
+	return 1;
+}
+
+static void planar_fill(uint8_t *vram, uint32_t cb, uint32_t cr, uint8_t seed)
+{
+	unsigned x, y;
+
+	memset(vram, 0xee, 16384U);
+	for (y = 0U; y < PLANAR_H; y++)
+		for (x = 0U; x < PLANAR_W; x++) {
+			vram[y * PLANAR_PITCH + x] = (uint8_t)(seed + 3U * x + 7U * y);
+			vram[cb + y / 2U * (PLANAR_PITCH / 2U) + x / 2U] =
+				(uint8_t)(seed + 5U * (x / 2U) + 11U * (y / 2U));
+			vram[cr + y / 2U * (PLANAR_PITCH / 2U) + x / 2U] =
+				(uint8_t)(seed + 13U * (x / 2U) + 2U * (y / 2U));
+		}
+}
+
+static void test_planar_source(void)
+{
+	/* P96 aligns each chroma plane, so there is a gap before it. */
+	const uint32_t cb = PLANAR_PITCH * PLANAR_H + 16U;
+	const uint32_t cr = cb + PLANAR_PITCH / 2U * (PLANAR_H / 2U) + 16U;
+	uint8_t *vram = mmap((void *)(uintptr_t)(FRAMEBUFFER_ADDRESS + 0x1000000U),
+	                     16384U, PROT_READ | PROT_WRITE,
+	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+	                     -1, 0);
+	const uint32_t base = 0x1000000U;
+	const uint32_t *black;
+	unsigned i;
+
+	check(vram != MAP_FAILED, "card memory for the planes is mapped");
+	if (vram == MAP_FAILED)
+		return;
+	reset();
+	real_surfaces = 1;
+	hw_present = 1;
+	planar_fill(vram, cb, cr, 1U);
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U,
+	      "a planar source is accepted");
+	black = (const uint32_t *)(uintptr_t)hw_addr;
+	check(hw_src_w == PLANAR_W && hw_src_h == PLANAR_H &&
+	      hw_pitch == 2U * PLANAR_W && black[0] == 0x80108010U &&
+	      black[PLANAR_W / 2U * PLANAR_H - 1U] == 0x80108010U,
+	      "the plane scans black until the first frame is packed");
+	for (i = 0U; i < 3U; i++)
+		planar_vblank();
+	check(planar_matches(1U), "the packed planes reach the plane");
+	check(commit_calls == 0U && released_count == 0U && dropped_count == 0U,
+	      "a planar source involves no media session");
+
+	/* The application draws the next picture without telling the card. */
+	planar_fill(vram, cb, cr, 90U);
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(planar_matches(90U), "a new picture is packed and shown");
+
+	/* Moving the window keeps the picture instead of blanking it. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 2U * PLANAR_W, 2U * PLANAR_H) == 0U &&
+	      hw_dst_w == 2 * (int)PLANAR_W && planar_matches(90U),
+	      "a resized window keeps showing the picture");
+
+	/* A media session takes over and hands the window back. */
+	mock_direct_frame_valid = 0;
+	present_frame(17U);
+	check(last_compose.src_addr == 17U, "a media session's frame is packed");
+	overlay_video_session_closed(17U);
+	planar_fill(vram, cb, cr, 40U);
+	for (i = 0U; i < 6U; i++)
+		planar_vblank();
+	check(last_compose.src_addr == 0U && planar_matches(40U),
+	      "the P96 planes return after the session closes");
+
+	/* A small window gets the half-size pack, a smaller one the software
+	 * compositor. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 30U, 16U) == 0U, "small window accepted");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(last_compose.variant == 0xfdU && hw_src_w == PLANAR_W / 2U &&
+	      hw_src_h == PLANAR_H / 2U,
+	      "a small window scans the half-size pack");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 16U, 8U) == 0U, "tiny window accepted");
+	planar_vblank();
+	check(last_compose.variant == 0xffU && last_compose.src_addr == 0U,
+	      "a tiny window is composited in software");
+	stop_overlay();
+
+	/* Refusals: odd size, a luma pitch below the width, a chroma plane that
+	 * ends outside card memory, and a layout this firmware does not know. */
+	reset();
+	check(set_planar(base, base + cb, base + cr, PLANAR_W - 1U, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H - 1U,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_W - 2U, 64U, 32U) != 0U,
+	      "a bad planar geometry is refused");
+	i = HOST_VISIBLE_HEAP_END - FRAMEBUFFER_ADDRESS;
+	check(set_planar(base, i - 8U, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, i - 8U, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, 0xfffffff0U, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U,
+	      "a chroma plane outside card memory is refused");
+	real_surfaces = 0;
+	hw_present = 0;
+}
+
 int main(void)
 {
 	/* The normal path: the poll queues the compose, then releases. */
@@ -1372,6 +1545,7 @@ int main(void)
 	test_layer_capture_and_recompose();
 	test_layer_held_source();
 	test_layer_decode_cache();
+	test_planar_source();
 
 	if (failures) {
 		fprintf(stderr, "overlay_present_test: %d failure(s)\n", failures);

@@ -6,7 +6,8 @@
  * The ZZ9000.card driver configures the overlay through OP_VIDEO_OVERLAY;
  * Visible packed-YUV sources use scanout-time composition with bilinear
  * scaling and clipping; unsupported geometry retains the
- * RGB shadow compositor. Legacy sources refresh every vblank; SDK video
+ * RGB shadow compositor. Planar 4:2:0 sources are packed into a staging
+ * buffer for the same plane. Legacy sources refresh every vblank; SDK video
  * sources notify on decoded frames.
  *
  * Copyright (C) 2026, Dimitris Panokostas <midwan@gmail.com>

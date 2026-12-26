@@ -61,6 +61,13 @@ static struct {
 	int16_t dst_x, dst_y, dst_w, dst_h;
 	uint32_t key_native;
 
+	/* P96 source in YUV420P: src_addr is its Y plane. The PL plane only
+	 * reads packed YUV, so core 1 packs the planes into staging like an
+	 * SDK session's frames, and src_pitch is the staging pitch. */
+	uint8_t planar;
+	uint16_t luma_pitch;
+	uint32_t cb_addr, cr_addr;
+
 	uint32_t shadow[2];
 	uint8_t shadow_div[2];      /* size divisor of the frame packed in each */
 	uint32_t shadow_size;
@@ -90,6 +97,11 @@ static struct {
 
 extern uint8_t stride_div;
 static int overlay_copy_image_canvas(uint32_t session);
+
+/* The P96 YUV420P picture the queued compose reads. Core 0 writes it right
+ * before the enqueue, and only one compose is in flight, so core 1 never
+ * sees it change. */
+static struct SDKVideoDecodedFrame ov_host_frame;
 
 /* Divisor of the frame held at `addr`: what was packed into that staging
  * buffer, recorded when its compose was queued. It must not be derived
@@ -144,6 +156,22 @@ static int overlay_hw_program(uint32_t addr)
 	ov.hw_scan_addr = addr;
 	ov.hw_scan_div = div;
 	return 1;
+}
+
+/* A planar source has no packed frame until its first compose. Fills the
+ * staging buffer that is not on show with black, for the plane to scan until
+ * then, and returns its index. */
+static int8_t overlay_blank_staging(uint8_t div)
+{
+	int8_t index = ov.front == 0 ? 1 : 0;
+	uint32_t bytes = (uint32_t)ov.src_pitch * (ov.src_h / div);
+	uint32_t *dst = (uint32_t *)(uintptr_t)ov.shadow[index];
+
+	for (uint32_t i = 0U; i < bytes / 4U; i++)
+		dst[i] = 0x80108010U; /* Y 16, Cb 128, Y 16, Cr 128 */
+	Xil_DCacheFlushRange((INTPTR)dst, bytes);
+	ov.shadow_div[index] = div;
+	return index;
 }
 
 static void overlay_free_shadows(void)
@@ -232,6 +260,26 @@ static void overlay_stop(void)
 		ov.free_pending = 1;
 }
 
+/* Source bitmaps are at most this large in the driver; the bound also keeps
+ * the packed pitch of a planar one inside 16 bits. */
+#define OVERLAY_PLANAR_MAX_DIM 4096U
+
+/* A plane of `rows` rows lies inside the VRAM the host can allocate. The
+ * product fits (65535 * 65535 < 2^32); `addr` itself can have wrapped below
+ * the window, and addr + span could wrap past its end. */
+static int overlay_plane_in_vram(uint32_t addr, uint32_t pitch, uint32_t rows)
+{
+	return addr >= (uint32_t)FRAMEBUFFER_ADDRESS &&
+	       addr < (uint32_t)HOST_VISIBLE_HEAP_END &&
+	       pitch * rows <= (uint32_t)HOST_VISIBLE_HEAP_END - addr;
+}
+
+/* The native plane scans frames core 1 packed, not the P96 bitmap. */
+static int overlay_staged(void)
+{
+	return ov.planar || ov.direct_session != 0U;
+}
+
 void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 {
 	uint32_t status = OVERLAY_STATUS_OK;
@@ -254,9 +302,17 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	uint16_t flags = data->user[0];
 	uint8_t variant = data->u8_user[GFXDATA_U8_YUV_VARIANT];
 
+	int planar = variant == OVERLAY_SOURCE_YUV420P;
+	uint32_t cb_addr = 0U, cr_addr = 0U;
+
 	uint32_t rows = vs->vmode_vdma_rows;
 	uint32_t stride = video_vdma_stride_bytes(vs->vmode_hsize,
 			vs->vmode_hdiv, vs->framebuffer_pan_width, stride_div);
+
+	if (planar) {
+		cb_addr = (uint32_t)vs->framebuffer + data->u32_user[2];
+		cr_addr = (uint32_t)vs->framebuffer + data->u32_user[3];
+	}
 
 	/* scalemode folds a scan-double divide into hdiv/vdiv; the
 	 * compositor only understands plain progressive RTG modes. The
@@ -271,24 +327,24 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	int activating = (flags & 2) != 0;
 	if (!src_w || !src_h ||
 	    (activating && (dst_w < 1 || dst_h < 1)) ||
-	    variant >= YUV422_VARIANT_NUM ||
+	    (!planar && variant >= YUV422_VARIANT_NUM) ||
 	    vs->scalemode != 0 ||
 	    (vs->colormode != MNTVA_COLOR_32BIT &&
 	     vs->colormode != MNTVA_COLOR_16BIT565 &&
 	     vs->colormode != MNTVA_COLOR_15BIT) ||
 	    !rows || !stride ||
-	    src_pitch < (((uint32_t)src_w + 1) / 2) * 4 ||
-	    /* non-wrapping bounds: the product fits (65535*65535 < 2^32)
-	     * but src_addr + span could wrap past the heap-end test, and
-	     * offset[1] can wrap src_addr itself below the window. The
-	     * range spans all card VRAM the driver can hand out: the
+	    (!planar && src_pitch < (((uint32_t)src_w + 1) / 2) * 4) ||
+	    /* the range spans all card VRAM the driver can hand out: the
 	     * source comes from P96's own pool (the board window, low)
 	     * when rtg.library's constructor made it, or from the legacy
 	     * surface heap (high) via the ZZ AllocBitMap hook. */
-	    src_addr < (uint32_t)FRAMEBUFFER_ADDRESS ||
-	    src_addr >= HOST_VISIBLE_HEAP_END ||
-	    (uint32_t)src_pitch * src_h >
-	    (uint32_t)HOST_VISIBLE_HEAP_END - src_addr) {
+	    !overlay_plane_in_vram(src_addr, src_pitch, src_h) ||
+	    /* P96 only makes 4:2:0 bitmaps of even width and height */
+	    (planar &&
+	     (((src_w | src_h | src_pitch) & 1U) != 0U || src_pitch < src_w ||
+	      src_w > OVERLAY_PLANAR_MAX_DIM || src_h > OVERLAY_PLANAR_MAX_DIM ||
+	      !overlay_plane_in_vram(cb_addr, src_pitch / 2U, src_h / 2U) ||
+	      !overlay_plane_in_vram(cr_addr, src_pitch / 2U, src_h / 2U)))) {
 		printf("[overlay] SET rejected: src %ux%u pitch %u dst %dx%d "
 		       "act %d variant %u scale %d cm %d rows %lu stride %lu\n",
 		       src_w, src_h, src_pitch, dst_w, dst_h, activating,
@@ -296,6 +352,12 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		       (unsigned long)rows, (unsigned long)stride);
 		status = OVERLAY_STATUS_BAD_PARAMS;
 		goto out;
+	}
+
+	uint16_t luma_pitch = src_pitch;
+	if (planar) {
+		src_pitch = (uint16_t)(((src_w + 15U) & ~15U) * 2U);
+		variant = YUV422_VARIANT_CGX;
 	}
 
 	uint32_t need = overlay_buffer_bytes(stride, rows, src_pitch, src_h);
@@ -350,6 +412,10 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	ov.dst_w = dst_w;
 	ov.dst_h = dst_h;
 	ov.variant = variant;
+	ov.planar = planar ? 1U : 0U;
+	ov.luma_pitch = luma_pitch;
+	ov.cb_addr = cb_addr;
+	ov.cr_addr = cr_addr;
 	ov.key_enabled = (flags & 1) ? 1 : 0;
 
 	/* The key arrives via the pen convention (unswapped): the raw
@@ -382,11 +448,13 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	 * still goes native into that window (overlay_session_divisor). A session
 	 * binds to the overlay at its first frame, after this SET, but players
 	 * begin it first, so an open session means staging frames will be
-	 * scanned. */
+	 * scanned. A planar P96 source is staged the same way. */
 	uint8_t was_hw_active = ov.hw_active;
 	uint32_t hw_src_addr = ov.src_addr;
+	int8_t blank = -1;
 	uint8_t scan_div =
-		(ov.direct_session != 0U || sdk_video_stream_active_count() != 0U)
+		(planar || ov.direct_session != 0U ||
+		 sdk_video_stream_active_count() != 0U)
 			? overlay_session_divisor(src_w, src_h, dst_w, dst_h)
 			: 1U;
 	int32_t dst_right = (int32_t)dst_x + dst_w;
@@ -394,7 +462,9 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 
 	if (ov.compose_in_flight)
 		ov.discard_stale = 1;
-	if (was_hw_active && ov.direct_session != 0U && ov.front >= 0)
+	int staged = was_hw_active && ov.front >= 0 &&
+		(planar || ov.direct_session != 0U);
+	if (staged)
 		hw_src_addr = ov.shadow[ov.front];
 	ov.hw_restore_pending = 0;
 	ov.hw_handoff_addr = 0U;
@@ -405,6 +475,10 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	    dst_right > 0 && dst_bottom > 0 &&
 	    dst_x < (int32_t)vs->vmode_hsize &&
 	    dst_y < (int32_t)rows) {
+		if (planar && !staged) {
+			blank = overlay_blank_staging(scan_div);
+			hw_src_addr = ov.shadow[blank];
+		}
 		ov.hw_active = overlay_hw_program(hw_src_addr) ? 1U : 0U;
 	}
 	if (was_hw_active && !ov.hw_active) {
@@ -422,7 +496,10 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		ov.hw_restore_pending = 0;
 		ov.hw_handoff_addr = 0U;
 	}
-	ov.compose_request = (ov.hw_active && ov.direct_session == 0U) ? 0U : 1U;
+	/* The black buffer is on show: compose into the other one. */
+	if (ov.hw_active && blank >= 0)
+		ov.front = blank;
+	ov.compose_request = (ov.hw_active && !overlay_staged()) ? 0U : 1U;
 	/* A reopened PIP has a fresh bitmap: repaint the animation frame
 	 * that is still on show instead of leaving it blank until the next
 	 * frame (or for good, when paused or ended). */
@@ -531,6 +608,10 @@ uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *vs)
 			ov.ready_idx = -1;
 			ov.hw_flip_pending = 1;
 		}
+		/* The application writes a planar bitmap without telling anyone,
+		 * so keep packing it. */
+		if (ov.planar && overlay_schedule_refresh_driven(&ov.schedule))
+			ov.compose_request = 1;
 		ov.presenting = 0;
 		return normal;
 	}
@@ -580,7 +661,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 
 	if (!ov.configured || !ov.active)
 		return;
-	if (ov.hw_active && ov.direct_session == 0U)
+	if (ov.hw_active && !overlay_staged())
 		return;
 	if (!ov.compose_request || ov.compose_in_flight)
 		return;
@@ -624,8 +705,18 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	p.target_idx = target;
 	p.layer = 0U;
 	p.reserved = 0U;
-	if (session != 0U) {
+	if (session != 0U || ov.planar) {
+		/* No session (0) names the P96 planes in ov_host_frame. */
 		p.src_addr = session;
+		if (session == 0U) {
+			ov_host_frame.width = ov.src_w;
+			ov_host_frame.height = ov.src_h;
+			ov_host_frame.y_pitch = ov.luma_pitch;
+			ov_host_frame.chroma_pitch = ov.luma_pitch / 2U;
+			ov_host_frame.y = (const uint8_t *)(uintptr_t)ov.src_addr;
+			ov_host_frame.cb = (const uint8_t *)(uintptr_t)ov.cb_addr;
+			ov_host_frame.cr = (const uint8_t *)(uintptr_t)ov.cr_addr;
+		}
 		if (ov.hw_active) {
 			struct SDKVideoDecodedFrame frame;
 			int interlaced = 0;
@@ -647,7 +738,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 			p.dst_addr = ov.shadow[target];
 			p.dst_pitch = overlay_staging_pitch(ov.src_w, ov.src_pitch);
 			p.scr_h = (uint16_t)(ov.src_h / packed_div);
-			if (packed_div != 2U &&
+			if (packed_div != 2U && session != 0U &&
 			    sdk_video_stream_get_direct_frame(session, &frame) &&
 			    (frame.picture_flags &
 			     SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE) == 0U &&
@@ -701,19 +792,23 @@ static const struct SDKMediaLayerSnapshot *overlay_layer_snapshot(uint32_t sessi
 	const struct SDKMediaLayerSnapshot *snap =
 		sdk_media_session_layer_snapshot();
 
-	if ((snap->flags & SDK_MEDIA_LAYER_SNAP_VALID) == 0U ||
+	if (session == 0U || (snap->flags & SDK_MEDIA_LAYER_SNAP_VALID) == 0U ||
 	    sdk_media_session_core1(session) < 0)
 		return NULL;
 	return snap;
 }
 
-/* The picture this compose packs: the held copy when the job says so, else
- * the decoder's frame. Fails when the picture does not have the source size
- * the window was set with. */
+/* The picture this compose packs: the P96 planes without a session, the held
+ * copy when the job says so, else the decoder's frame. Fails when the picture
+ * does not have the source size the window was set with. */
 static int overlay_compose_frame(const struct overlay_compose_params *p,
 	                             const struct SDKMediaLayerSnapshot *snap,
 	                             struct SDKVideoDecodedFrame *frame)
 {
+	if (p->src_addr == 0U) {
+		*frame = ov_host_frame;
+		return frame->width == p->src_w && frame->height == p->src_h;
+	}
 	if (p->layer != 0U && !snap)
 		return 0;
 	if ((p->layer & SDK_MEDIA_LAYER_SNAP_HELD_SOURCE) != 0U)
@@ -924,7 +1019,11 @@ void overlay_video_session_closed(uint32_t session)
 		ov.direct_session = 0U;
 		if (ov.compose_in_flight)
 			ov.discard_stale = 1;
-		if (ov.hw_active) {
+		if (ov.hw_active && ov.planar) {
+			/* The P96 planes are staged as well: the last session frame
+			 * stays on show until they are packed. */
+			ov.compose_request = 1;
+		} else if (ov.hw_active) {
 			/* Return ownership to the live P96 bitmap at the next flushed
 			 * vblank; the VDMA may currently point at an SDK staging shadow. */
 			ov.front = -1;
@@ -958,7 +1057,7 @@ static int overlay_copy_image_canvas(uint32_t session)
 	 * snapshot may describe a reallocated bitmap, and a bound SDK video
 	 * session scans its own staging instead. */
 	if (!ov.configured || ov.mode_stale || ov.direct_session != 0U ||
-	    ov.variant != YUV422_VARIANT_CGX || ov.src_addr == 0U)
+	    ov.planar || ov.variant != YUV422_VARIANT_CGX || ov.src_addr == 0U)
 		return 0;
 	if (!sdk_image_stream_presented_canvas(session, &address, &pitch,
 	                                       &width, &height) ||
