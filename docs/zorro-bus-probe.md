@@ -88,7 +88,10 @@ selects one of them; see
 waits for a data strobe and one more clock, hands the write to the AXI port,
 and asserts DTACK in that same clock. The safe path waits one clock more
 before it reads the strobes, and asserts DTACK when the AXI port has taken
-the write. The bench `test/zorro_order/write_path_tb.sv` measures a mean of
+the write. A longword's two strobe pairs may therefore arrive up to one
+clock apart on the fast path and up to two on the safe path; further apart,
+the later pair's bytes are not written. The bench
+`test/zorro_order/write_path_tb.sv` measures a mean of
 89 ns from /FCS to DTACK at the pins on the fast path and 109 ns on the safe
 path, with a master that asserts DOE 40 ns and its strobes 45 ns after /FCS
 and an AXI port that takes a write at once.
@@ -141,7 +144,9 @@ as longwords at every address modulo 4 and as a byte, a word and a longword
 in turn, and reads every byte back after each pass. Set the path first, with
 `arm` or `path`. It needs a Picasso96 Workbench. It needs no probe: on a
 release bitstream it checks the path the firmware selected, and prints which
-one that is.
+one that is. On a probe bitstream it also prints a `gate`, `early` or `delay`
+setting that is in effect, because those replace or delay the firmware's
+path; clear them with `zz9k-busprobe path` before comparing safe and fast.
 
 `zz9k-busprobe mode` prints the firmware's write path, and
 `zz9k-busprobe mode fast` or `mode safe` sets it until the next cold boot. It
@@ -168,8 +173,10 @@ before its AXI handshake is posted again when the reset ends.
 `write_path_tb` covers the two paths of a release build, without the define.
 On either path every write must reach DDR once and in order. A safe write
 must not get its DTACK before the AXI port has taken it, and a fast write
-must not wait for that. The bench also stalls the AXI port, resets the fabric
-with a write pending, and changes the path at random under a stream of
-writes. With `REFERENCE_RTL` set to a copy of `mntzorro.v` from before the
-fast path, the script runs the safe part against that copy as well and
-compares when each write got its DTACK and when DDR took it.
+must not wait for that. The bench also stalls the two AXI write channels,
+together and one at a time, resets the fabric with a write pending or half
+taken, drives the strobe pairs apart, changes the path around a cycle, and
+changes all of it at random under a stream of writes. With `REFERENCE_RTL`
+set to a copy of `mntzorro.v` from before the fast path, the script runs the
+safe part against that copy as well and compares when each write got its
+DTACK and when DDR took it.

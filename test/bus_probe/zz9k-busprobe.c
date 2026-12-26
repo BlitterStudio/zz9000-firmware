@@ -115,6 +115,9 @@ static int mode(const char *want)
     return 0;
 }
 
+static ULONG rd(ULONG off);
+static void print_control(ULONG c);
+
 static ULONG rd(ULONG off)
 {
     return *(volatile ULONG *) (regs + off);
@@ -355,6 +358,9 @@ static int verify(void)
         {
             if (write_mode() >= 0)
                 printf("write path: %s\n", write_mode() ? "fast" : "safe");
+            /* a probe experiment replaces or delays that path */
+            if (rd(BP_CAPABILITY) == BP_MAGIC && (rd(BP_CONTROL) & BP_PATH))
+                print_control(rd(BP_CONTROL));
             printf("64 KB at 0x%08lx\n", (ULONG) m);
             bad = verify_area(m);
             printf(bad ? "verify: FAILED\n" : "verify: every write read back\n");

@@ -151,7 +151,7 @@ word halves, including the upper half used by Zorro II reads.
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
 | `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
-| `zorro3_write` | `fast`, `safe` | When the card answers a Zorro III write to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. Any other value selects `safe`. Ignored by bitstreams with one write path. |
+| `zorro3_write` | `fast`, `safe` | When the card answers a Zorro III write to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 
 Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
@@ -211,9 +211,9 @@ and firmware updates fail their checks, switch to `safe`:
   computer, and switch the Amiga off and on.
 
 The firmware applies the key at cold boot. The bitstream starts on the safe
-path, and the firmware leaves it there when a `zorro3_write` line holds any
-other value, or when it could not read the SD card or the file at boot. An
-Amiga reset keeps the path in use.
+path, and the firmware leaves it there when a `zorro3_write` line holds
+anything but `fast` or `safe`, or when it could not read the SD card or the
+file at boot. An Amiga reset keeps the path in use.
 
 A program can read and change the path of the running card. Write key 50
 (`ZZ9K_CFG_KEY_Z3_WRITE`) as a 16-bit word to board offset `0xE8` and read
