@@ -684,6 +684,10 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 		return;
 	if (ov.hw_active && !overlay_staged())
 		return;
+	/* The planes and the desktop pitch may be gone; a fresh SET asks again.
+	 * A media session's frame still has to be queued to be released. */
+	if (ov.mode_stale && ov.direct_session == 0U)
+		return;
 	if (!ov.compose_request || ov.compose_in_flight)
 		return;
 	/* a completed frame is waiting for the flip: with two buffers both
@@ -1211,6 +1215,9 @@ void overlay_compose_retired(int ok)
 		uint32_t irq_state = smp_local_irq_save();
 		if (ov.discard_stale)
 			ov.discard_stale = 0;
+		else if (ov.compose_packed && !ov.hw_active)
+			ov.compose_request = ov.configured && ov.active &&
+				!ov.mode_stale;
 		else if (ok && ov.compose_packed == ov.hw_active)
 			ov.ready_idx = (int8_t)ov.compose_target;
 		smp_local_irq_restore(irq_state);

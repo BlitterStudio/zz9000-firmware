@@ -124,6 +124,9 @@ void sdk_media_session_layer_shown(uint32_t flags, uint64_t unit_pts,
 }
 
 static struct overlay_compose_params last_compose;
+static struct ZZ_VIDEO_STATE vs;
+/* A screen split begins, seen by a vblank, while the job is being queued. */
+static int split_in_enqueue;
 
 int sdk_mailbox_enqueue_internal(uint32_t op, const void *payload,
                                  uint32_t length)
@@ -133,6 +136,11 @@ int sdk_mailbox_enqueue_internal(uint32_t op, const void *payload,
 		memcpy(&last_compose, payload, sizeof(last_compose));
 	enqueued++;
 	enqueue_seq = ++seq;
+	if (split_in_enqueue) {
+		split_in_enqueue = 0;
+		vs.split_pos = 100;
+		(void)overlay_present_bufpos(&vs);
+	}
 	return enqueue_ok;
 }
 
@@ -158,7 +166,6 @@ void surface_allocator_free(uint32_t addr)
 
 static int core1_available = 1;
 static int irq_masked;
-static struct ZZ_VIDEO_STATE vs;
 
 int scheduler_core1_available(void) { return core1_available; }
 
@@ -1550,6 +1557,42 @@ static void test_planar_source(void)
 	check(enqueued == i + 1U && last_compose.variant == 0xffU &&
 	      last_compose.src_addr == 18U, "the paused picture is composed again");
 	complete_compose(SDK_STATUS_OK);
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* The same when the split begins while the pack is being queued. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	check(overlay_video_frame_ready(19U) == 1, "frame accepted");
+	split_in_enqueue = 1;
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfeU, "the pack was queued");
+	complete_compose(SDK_STATUS_OK);
+	vs.split_pos = 0;
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xffU && last_compose.src_addr == 19U,
+	      "the refused pack is replaced by a software compose");
+	complete_compose(SDK_STATUS_OK);
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* A new desktop pitch without a SET: nothing reads the old layout. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 4U; i++)
+		planar_vblank();
+	(void)overlay_present_bufpos(&vs);
+	vs.framebuffer_pan_width = 1024U;
+	(void)overlay_present_bufpos(&vs);
+	i = enqueued;
+	overlay_main_poll(&vs);
+	check(enqueued == i, "a stale mode composes nothing");
+	vs.framebuffer_pan_width = 0U;
 	stop_overlay();
 	overlay_main_poll(&vs);
 	(void)overlay_present_bufpos(&vs);
