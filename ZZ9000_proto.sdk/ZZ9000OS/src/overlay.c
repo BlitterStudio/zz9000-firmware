@@ -1215,10 +1215,10 @@ void overlay_compose_retired(int ok)
 		uint32_t irq_state = smp_local_irq_save();
 		if (ov.discard_stale)
 			ov.discard_stale = 0;
-		else if (ov.compose_packed && !ov.hw_active)
-			ov.compose_request = ov.configured && ov.active &&
-				!ov.mode_stale;
-		else if (ok && ov.compose_packed == ov.hw_active)
+		else if (ov.compose_packed && !ov.hw_active) {
+			if (ov.configured && ov.active && !ov.mode_stale)
+				ov.compose_request = 1;
+		} else if (ok && ov.compose_packed == ov.hw_active)
 			ov.ready_idx = (int8_t)ov.compose_target;
 		smp_local_irq_restore(irq_state);
 	}

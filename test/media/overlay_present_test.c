@@ -1593,6 +1593,27 @@ static void test_planar_source(void)
 	overlay_main_poll(&vs);
 	check(enqueued == i, "a stale mode composes nothing");
 	vs.framebuffer_pan_width = 0U;
+
+	/* A media session's frame that arrives while the planes are packed is
+	 * still queued, and so released, when the mode goes stale meanwhile. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	overlay_vblank_rearm();
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.src_addr == 0U && last_compose.variant == 0xfeU,
+	      "a pack of the planes is running");
+	i = enqueued;
+	released_count = 0U;
+	check(overlay_video_frame_ready(20U) == 1, "frame accepted");
+	vs.framebuffer_pan_width = 1024U;
+	(void)overlay_present_bufpos(&vs);
+	complete_compose(SDK_STATUS_OK);
+	overlay_main_poll(&vs);
+	check(enqueued == i + 1U && released_count == 1U,
+	      "the session's frame is released");
+	complete_compose(SDK_STATUS_OK);
+	vs.framebuffer_pan_width = 0U;
 	stop_overlay();
 	overlay_main_poll(&vs);
 	(void)overlay_present_bufpos(&vs);
