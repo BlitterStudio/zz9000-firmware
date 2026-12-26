@@ -133,7 +133,8 @@ allocates an off-screen Picasso96 bitmap on the card, writes 64 KB as
 longwords, as bytes in both directions, as words at even and odd addresses,
 as longwords at every address modulo 4 and as a byte, a word and a longword
 in turn, and reads every byte back after each pass. Set the path first, with
-`arm` or `path`. It needs a Picasso96 Workbench.
+`arm` or `path`. It needs a Picasso96 Workbench, and it also runs on a
+bitstream without the probe, where it checks the stock path.
 
 ## Bench
 

@@ -336,6 +336,8 @@ int main(int argc, char **argv)
         return 10;
     }
     regs = (volatile UBYTE *) cd->cd_BoardAddr + HDL_REGISTERS;
+    if (argc >= 2 && !strcmp(argv[1], "verify"))
+        return verify();            /* any bitstream: it tests the path in use */
     if (rd(BP_CAPABILITY) != BP_MAGIC)
     {
         printf("zz9k-busprobe: this bitstream has no bus probe (0x%08lx)\n", rd(BP_CAPABILITY));
@@ -361,8 +363,6 @@ int main(int argc, char **argv)
     }
     else if (!strcmp(argv[1], "report"))
         report();
-    else if (!strcmp(argv[1], "verify"))
-        rc = verify();
     else
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify]\n"
