@@ -18,9 +18,24 @@ typedef struct ZZPlaySyncPolicy {
 } ZZPlaySyncPolicy;
 
 uint32_t zzplay_frame_period_us(uint32_t frame_rate_milli);
-uint32_t zzplay_pacing_wait_us(uint32_t frame_period_us,
-                               uint32_t elapsed_us,
-                               int uncapped);
+
+/* Paces video that has no audio clock to follow. Each frame is due one
+ * period after the previous one was due, not after it was shown, so the time
+ * spent feeding, decoding and presenting does not add to the period. Zero
+ * initialized before use. */
+typedef struct ZZPlayFramePacer {
+  uint64_t due_us;
+} ZZPlayFramePacer;
+
+/* Returns how long to wait before showing the next frame. A frame at most
+ * this late catches up; after a longer gap (a pause, a stalled disk) pacing
+ * starts again from now. */
+#define ZZPLAY_PACER_MAX_LAG_US 100000U
+uint32_t zzplay_pacer_wait_us(ZZPlayFramePacer *pacer, uint64_t now_us,
+                              uint32_t frame_period_us);
+/* The frame was shown: the one after it is due a period later. A frame the
+ * card refused as busy is waited for again without this. */
+void zzplay_pacer_shown(ZZPlayFramePacer *pacer, uint32_t frame_period_us);
 uint64_t zzplay_frame_period_pts(uint32_t frame_rate_num,
                                  uint32_t frame_rate_den);
 void zzplay_sync_policy_init(ZZPlaySyncPolicy *policy,

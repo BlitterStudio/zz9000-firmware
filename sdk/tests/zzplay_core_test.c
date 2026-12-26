@@ -202,6 +202,15 @@ static int check_extended_lifecycle(void)
   return 1;
 }
 
+static uint32_t pace(ZZPlayFramePacer *pacer, uint64_t now_us,
+                     uint32_t period_us)
+{
+  uint32_t wait_us = zzplay_pacer_wait_us(pacer, now_us, period_us);
+
+  zzplay_pacer_shown(pacer, period_us);
+  return wait_us;
+}
+
 static int check_controls_and_sync(void)
 {
   if (zzplay_control_action(0, 0, 0) != ZZPLAY_CONTROL_NONE ||
@@ -221,11 +230,53 @@ static int check_controls_and_sync(void)
     return 0;
   }
   if (zzplay_frame_period_us(25000U) != 40000U ||
-      zzplay_frame_period_us(0U) != 0U ||
-      zzplay_pacing_wait_us(40000U, 10000U, 0) != 30000U ||
-      zzplay_pacing_wait_us(40000U, 50000U, 0) != 0U ||
-      zzplay_pacing_wait_us(40000U, 10000U, 1) != 0U) {
+      zzplay_frame_period_us(0U) != 0U) {
     return 0;
+  }
+  {
+    ZZPlayFramePacer pacer = {0};
+    const uint64_t start = UINT64_C(5000000000);
+    uint64_t now = start;
+    uint32_t i;
+
+    /* 12 ms of work per frame: 25 fps still takes 40 ms a frame. */
+    for (i = 0U; i <= 300U; i++) {
+      now += zzplay_pacer_wait_us(&pacer, now, 40000U);
+      if (now != start + (uint64_t)i * 40000U) {
+        return 0;
+      }
+      /* The card is busy: the same frame is tried again 2 ms later. */
+      now += 2000U;
+      if (zzplay_pacer_wait_us(&pacer, now, 40000U) != 0U) {
+        return 0;
+      }
+      zzplay_pacer_shown(&pacer, 40000U);
+      now += 10000U;
+    }
+    /* One slow frame catches up instead of delaying all the later ones. */
+    now += 60000U;
+    if (pace(&pacer, now, 40000U) != 0U ||
+        pace(&pacer, now, 40000U) != 8000U) {
+      return 0;
+    }
+    /* A pause starts again from now: no burst of late frames. */
+    now += 5000000U;
+    if (pace(&pacer, now, 40000U) != 0U ||
+        pace(&pacer, now, 40000U) != 40000U) {
+      return 0;
+    }
+    /* The system clock set back an hour must not stop playback. */
+    now -= UINT64_C(3600000000);
+    if (pace(&pacer, now, 40000U) != 0U ||
+        pace(&pacer, now, 40000U) != 40000U) {
+      return 0;
+    }
+    /* No frame rate: no waiting. */
+    pacer.due_us = 0U;
+    if (pace(&pacer, now, 0U) != 0U ||
+        pace(&pacer, now + 5000U, 0U) != 0U) {
+      return 0;
+    }
   }
   return 1;
 }
