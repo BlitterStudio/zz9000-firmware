@@ -26,6 +26,7 @@
 #include "sdk_media_profile.h"
 #include "sdk_media_layer.h"
 #include "sdk_media_session.h"
+#include "sdk_smp_lock.h"
 #include "sdk_image_stream.h"
 #include "sdk_video_stream.h"
 #include "sdk_video_yuy2.h"
@@ -83,12 +84,14 @@ static struct {
 	                                     * reallocates bitmaps across
 	                                     * mode switches) */
 	uint8_t compose_target;
+	uint8_t compose_packed;    /* the queued job packs YUV for the plane */
 	uint32_t compose_session;  /* direct session of the queued job, or zero */
 	uint32_t direct_session;
 	uint32_t image_session;     /* last SDK animation presented to the PIP */
 	uint32_t hw_generation;
 	uint32_t hw_scan_addr;
-	uint8_t hw_scan_div;        /* divisor the VDMA geometry was set for */
+	uint8_t hw_scan_div;        /* divisor the VDMA geometry was set for;
+	                             * 0: the plane waits for its first frame */
 	volatile uint8_t hw_flip_pending;
 	volatile uint8_t hw_restore_pending;
 	uint32_t hw_handoff_addr;
@@ -158,22 +161,6 @@ static int overlay_hw_program(uint32_t addr)
 	return 1;
 }
 
-/* A planar source has no packed frame until its first compose. Fills the
- * staging buffer that is not on show with black, for the plane to scan until
- * then, and returns its index. */
-static int8_t overlay_blank_staging(uint8_t div)
-{
-	int8_t index = ov.front == 0 ? 1 : 0;
-	uint32_t bytes = (uint32_t)ov.src_pitch * (ov.src_h / div);
-	uint32_t *dst = (uint32_t *)(uintptr_t)ov.shadow[index];
-
-	for (uint32_t i = 0U; i < bytes / 4U; i++)
-		dst[i] = 0x80108010U; /* Y 16, Cb 128, Y 16, Cr 128 */
-	Xil_DCacheFlushRange((INTPTR)dst, bytes);
-	ov.shadow_div[index] = div;
-	return index;
-}
-
 static void overlay_free_shadows(void)
 {
 	for (int i = 0; i < 2; i++) {
@@ -193,10 +180,10 @@ static void overlay_free_shadows(void)
  * seconds later (driver boot), long after it retires. */
 void overlay_amiga_reset(struct ZZ_VIDEO_STATE *vs)
 {
+	ov.configured = 0;
+	ov.hw_active = 0;
 	overlay_hw_stop();
 	ov.active = 0;
-	ov.hw_active = 0;
-	ov.configured = 0;
 	ov.compose_request = 0;
 	ov.free_pending = 0;
 	ov.front = -1;
@@ -238,12 +225,15 @@ static void overlay_release_direct_present(void)
 static void overlay_stop(void)
 {
 	overlay_release_direct_present();
+	/* Before the hardware stops: a vblank between the two would take a
+	 * pending hand-off and start the plane again on a buffer about to be
+	 * freed. */
+	ov.configured = 0;
+	ov.hw_active = 0;
 	overlay_hw_stop();
 	if (ov.compose_in_flight)
 		ov.discard_stale = 1;
 	ov.active = 0;
-	ov.hw_active = 0;
-	ov.configured = 0;
 	ov.compose_request = 0;
 	ov.front = -1;
 	ov.ready_idx = -1;
@@ -341,7 +331,8 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	    !overlay_plane_in_vram(src_addr, src_pitch, src_h) ||
 	    /* P96 only makes 4:2:0 bitmaps of even width and height */
 	    (planar &&
-	     (((src_w | src_h | src_pitch) & 1U) != 0U || src_pitch < src_w ||
+	     (!scheduler_core1_available() || /* nothing would pack it */
+	      ((src_w | src_h | src_pitch) & 1U) != 0U || src_pitch < src_w ||
 	      src_w > OVERLAY_PLANAR_MAX_DIM || src_h > OVERLAY_PLANAR_MAX_DIM ||
 	      !overlay_plane_in_vram(cb_addr, src_pitch / 2U, src_h / 2U) ||
 	      !overlay_plane_in_vram(cr_addr, src_pitch / 2U, src_h / 2U)))) {
@@ -449,9 +440,7 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	 * binds to the overlay at its first frame, after this SET, but players
 	 * begin it first, so an open session means staging frames will be
 	 * scanned. A planar P96 source is staged the same way. */
-	uint8_t was_hw_active = ov.hw_active;
 	uint32_t hw_src_addr = ov.src_addr;
-	int8_t blank = -1;
 	uint8_t scan_div =
 		(planar || ov.direct_session != 0U ||
 		 sdk_video_stream_active_count() != 0U)
@@ -462,6 +451,10 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 
 	if (ov.compose_in_flight)
 		ov.discard_stale = 1;
+	/* One step for the vblank ISR: with hw_active clear and a packed frame
+	 * still in front, it would show that frame as an RGB screen. */
+	uint32_t irq_state = smp_local_irq_save();
+	uint8_t was_hw_active = ov.hw_active;
 	int staged = was_hw_active && ov.front >= 0 &&
 		(planar || ov.direct_session != 0U);
 	if (staged)
@@ -476,10 +469,18 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	    dst_x < (int32_t)vs->vmode_hsize &&
 	    dst_y < (int32_t)rows) {
 		if (planar && !staged) {
-			blank = overlay_blank_staging(scan_div);
-			hw_src_addr = ov.shadow[blank];
+			/* Nothing is packed yet. The first frame's hand-off starts
+			 * the plane; until then the window shows its key colour. */
+			if (was_hw_active)
+				overlay_hw_stop();
+			ov.hw_scan_addr = 0U;
+			ov.hw_scan_div = 0U;
+			ov.hw_active =
+				src_w / scan_div <= OVERLAY_MAX_SOURCE_WIDTH &&
+				src_h / scan_div <= OVERLAY_MAX_SOURCE_HEIGHT;
+		} else {
+			ov.hw_active = overlay_hw_program(hw_src_addr) ? 1U : 0U;
 		}
-		ov.hw_active = overlay_hw_program(hw_src_addr) ? 1U : 0U;
 	}
 	if (was_hw_active && !ov.hw_active) {
 		overlay_hw_stop();
@@ -496,10 +497,8 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		ov.hw_restore_pending = 0;
 		ov.hw_handoff_addr = 0U;
 	}
-	/* The black buffer is on show: compose into the other one. */
-	if (ov.hw_active && blank >= 0)
-		ov.front = blank;
 	ov.compose_request = (ov.hw_active && !overlay_staged()) ? 0U : 1U;
+	smp_local_irq_restore(irq_state);
 	/* A reopened PIP has a fresh bitmap: repaint the animation frame
 	 * that is still on show instead of leaving it blank until the next
 	 * frame (or for good, when paused or ended). */
@@ -598,6 +597,14 @@ uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *vs)
 		if (ov.hw_active) {
 			overlay_hw_stop();
 			ov.hw_active = 0;
+			/* An overlay that comes back without a SET (a removed screen
+			 * split) runs on the software path, which must not show the
+			 * packed frames. */
+			ov.front = -1;
+			ov.ready_idx = -1;
+			ov.hw_flip_pending = 0;
+			ov.hw_handoff_addr = 0U;
+			ov.hw_scan_addr = 0U;
 		}
 		ov.presenting = 0;
 		return normal;
@@ -670,8 +677,10 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	 * overwrite the buffer the next vblank presents */
 	if (ov.ready_idx >= 0)
 		return;
+	/* After a switch from the software path the desktop still scans a shadow
+	 * until the next vblank. */
 	if (ov.hw_active &&
-	    (ov.hw_flip_pending || ov.hw_handoff_addr != 0U))
+	    (ov.hw_flip_pending || ov.hw_handoff_addr != 0U || ov.presenting))
 		return;
 	if (!scheduler_core1_available())
 		return;
@@ -776,6 +785,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 		ov.compose_request = 0;
 		ov.compose_in_flight = 1;
 		ov.compose_session = session;
+		ov.compose_packed = p.variant >= 0xfcU && p.variant <= 0xfeU;
 		ov.compose_target = target;
 		ov.shadow_div[target] = packed_div;
 		if (session != 0U)
@@ -1180,9 +1190,11 @@ void overlay_compose_retired(int ok)
 		if (ov.compose_session != 0U)
 			sdk_media_session_layer_retired(ov.compose_session, ok);
 		ov.compose_session = 0U;
+		/* A packed frame is no RGB screen: drop it when the vblank ISR
+		 * left the native plane meanwhile. */
 		if (ov.discard_stale)
 			ov.discard_stale = 0;
-		else if (ok)
+		else if (ok && ov.compose_packed == ov.hw_active)
 			ov.ready_idx = (int8_t)ov.compose_target;
 	}
 	ov.compose_in_flight = 0;

@@ -151,7 +151,21 @@ void surface_allocator_free(uint32_t addr)
 	(void)addr;
 }
 
-int scheduler_core1_available(void) { return 1; }
+static int core1_available = 1;
+static int irq_masked;
+static struct ZZ_VIDEO_STATE vs;
+
+int scheduler_core1_available(void) { return core1_available; }
+
+uint32_t smp_local_irq_save(void)
+{
+	uint32_t before = (uint32_t)irq_masked;
+
+	irq_masked = 1;
+	return before;
+}
+
+void smp_local_irq_restore(uint32_t state) { irq_masked = (int)state; }
 static int hw_present;
 static unsigned hw_starts;
 static uint32_t open_video_sessions;
@@ -164,7 +178,22 @@ static int16_t hw_dst_w;
 static int16_t hw_dst_h;
 
 int overlay_hw_supported(void) { return hw_present; }
-void overlay_hw_stop(void) {}
+
+/* `vblank_in_stop` lets a vblank arrive right after the channel stopped. */
+static int vblank_in_stop;
+static int hw_running;
+static uint32_t vblank_scanout;
+
+void overlay_hw_stop(void)
+{
+	hw_running = 0;
+	if (vblank_in_stop && !irq_masked) {
+		vblank_in_stop = 0;
+		overlay_vblank_rearm();
+		vblank_scanout = overlay_present_bufpos(&vs);
+		overlay_vblank_cache_flushed();
+	}
+}
 void overlay_hw_set_buffer(uint32_t addr, uint32_t generation)
 {
 	(void)generation;
@@ -183,6 +212,7 @@ int overlay_hw_start_scaled(uint32_t src, uint32_t pitch, uint16_t src_w,
 	if (!hw_present)
 		return 0;
 	hw_starts++;
+	hw_running = 1;
 	hw_addr = src;
 	hw_pitch = pitch;
 	hw_src_w = src_w;
@@ -340,8 +370,6 @@ static void check(int cond, const char *what)
 		failures++;
 	}
 }
-
-static struct ZZ_VIDEO_STATE vs;
 
 static void set_overlay(int active)
 {
@@ -1401,8 +1429,8 @@ static void test_planar_source(void)
 	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
 	                     -1, 0);
 	const uint32_t base = 0x1000000U;
-	const uint32_t *black;
-	unsigned i;
+	const uint32_t normal = FRAMEBUFFER_ADDRESS;
+	unsigned i, starts;
 
 	check(vram != MAP_FAILED, "card memory for the planes is mapped");
 	if (vram == MAP_FAILED)
@@ -1411,17 +1439,16 @@ static void test_planar_source(void)
 	real_surfaces = 1;
 	hw_present = 1;
 	planar_fill(vram, cb, cr, 1U);
+	starts = hw_starts;
 	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
 	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U,
 	      "a planar source is accepted");
-	black = (const uint32_t *)(uintptr_t)hw_addr;
-	check(hw_src_w == PLANAR_W && hw_src_h == PLANAR_H &&
-	      hw_pitch == 2U * PLANAR_W && black[0] == 0x80108010U &&
-	      black[PLANAR_W / 2U * PLANAR_H - 1U] == 0x80108010U,
-	      "the plane scans black until the first frame is packed");
+	check(hw_starts == starts, "the plane waits for the first packed frame");
 	for (i = 0U; i < 3U; i++)
 		planar_vblank();
-	check(planar_matches(1U), "the packed planes reach the plane");
+	check(hw_starts == starts + 1U && hw_src_w == PLANAR_W &&
+	      hw_src_h == PLANAR_H && hw_pitch == 2U * PLANAR_W &&
+	      planar_matches(1U), "the packed planes start the plane");
 	check(commit_calls == 0U && released_count == 0U && dropped_count == 0U,
 	      "a planar source involves no media session");
 
@@ -1462,7 +1489,66 @@ static void test_planar_source(void)
 	planar_vblank();
 	check(last_compose.variant == 0xffU && last_compose.src_addr == 0U,
 	      "a tiny window is composited in software");
+
+	/* Back to the native plane while the desktop scans one RGB shadow: no
+	 * pack until the vblank that moves it off. */
+	(void)overlay_present_bufpos(&vs);
+	check(overlay_scanout_active(), "the software path is on show");
+	i = enqueued;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "enlarged");
+	overlay_main_poll(&vs);
+	check(enqueued == i, "no pack into a shadow the desktop still scans");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(planar_matches(40U), "the native plane takes over again");
+
+	/* A screen split hides the overlay and goes away without a SET. The
+	 * software path must not show a packed frame as an RGB screen. */
+	planar_vblank();
+	planar_vblank();
+	vs.split_pos = 100;
+	check(overlay_present_bufpos(&vs) == normal, "hidden while split");
+	vs.split_pos = 0;
+	check(overlay_present_bufpos(&vs) == normal,
+	      "no packed frame is shown as an RGB screen");
+	/* The same with the pack still running on core 1. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfeU, "a pack is running");
+	vs.split_pos = 100;
+	(void)overlay_present_bufpos(&vs);
+	vs.split_pos = 0;
+	complete_compose(SDK_STATUS_OK);
+	check(overlay_present_bufpos(&vs) == normal,
+	      "a pack that finished late is dropped");
+
+	/* OFF while a half-size frame waits for its hand-off, with a vblank
+	 * arriving in the middle: the plane stays off. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 30U, 16U) == 0U, "small window");
+	overlay_main_poll(&vs);
+	complete_compose(overlay_run_compose(&last_compose));
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	vblank_in_stop = 1;
+	vblank_scanout = 0U;
 	stop_overlay();
+	check(vblank_scanout == normal && !hw_running,
+	      "a vblank during OFF does not start the plane again");
+
+	/* Nothing packs the planes without core 1. */
+	core1_available = 0;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) != 0U,
+	      "a planar source is refused without core 1");
+	core1_available = 1;
 
 	/* Refusals: odd size, a luma pitch below the width, a chroma plane that
 	 * ends outside card memory, and a layout this firmware does not know. */

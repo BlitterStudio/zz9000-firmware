@@ -60,8 +60,9 @@ The plane in the PL reads packed YUV only, so core 1 packs the three planes
 into one of the staging buffers described below. The application does not say
 when a picture is complete. The firmware therefore packs the source again and
 again, once every two display refreshes on the native plane: 30 times a second
-on a 60 Hz screen. The plane shows black from the moment the window opens until
-the first pack is done.
+on a 60 Hz screen. The plane starts with the first packed picture; until then,
+for a few refreshes, the window shows its key colour. A card that runs without
+its second ARM core refuses the format.
 
 A program opens the PIP with `P96PIP_SourceFormat, RGBFB_YUV420P` and gets the
 planes by passing an array of three `RenderInfo` structures to
