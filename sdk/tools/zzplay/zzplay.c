@@ -2498,6 +2498,7 @@ static int zzplay_retire_held_frame(
   int64_t drift = 0;
   int audio_was_started = runtime->audio_started;
   int pending_start;
+  int paced = 0;
   int status;
 
   *retired = 0;
@@ -2550,6 +2551,7 @@ static int zzplay_retire_held_frame(
         &runtime->timer,
         zzplay_pacer_wait_us(
             &runtime->pacer, zzplay_now_us(), frame_period_us));
+    paced = 1;
   }
 
   if (decision != ZZPLAY_SYNC_DISCARD &&
@@ -2588,6 +2590,9 @@ static int zzplay_retire_held_frame(
         decision == ZZPLAY_SYNC_DISCARD ? 'D' : 'P';
     runtime->discard_run =
         decision == ZZPLAY_SYNC_DISCARD ? runtime->discard_run + 1U : 0U;
+    if (paced) {
+      zzplay_pacer_shown(&runtime->pacer, frame_period_us);
+    }
     zzplay_stats_record_sync(
         &runtime->stats.core, decision, drift);
   }

@@ -21,16 +21,18 @@ uint32_t zzplay_pacer_wait_us(ZZPlayFramePacer *pacer, uint64_t now_us,
   uint32_t max_lag_us = frame_period_us > ZZPLAY_PACER_MAX_LAG_US
                             ? frame_period_us
                             : ZZPLAY_PACER_MAX_LAG_US;
-  uint32_t wait_us;
 
   /* More than a period ahead means the system clock was set back. */
   if (now_us > pacer->due_us + max_lag_us ||
       pacer->due_us > now_us + frame_period_us) {
     pacer->due_us = now_us;
   }
-  wait_us = pacer->due_us > now_us ? (uint32_t)(pacer->due_us - now_us) : 0U;
+  return pacer->due_us > now_us ? (uint32_t)(pacer->due_us - now_us) : 0U;
+}
+
+void zzplay_pacer_shown(ZZPlayFramePacer *pacer, uint32_t frame_period_us)
+{
   pacer->due_us += frame_period_us;
-  return wait_us;
 }
 
 uint64_t zzplay_frame_period_pts(uint32_t frame_rate_num,
