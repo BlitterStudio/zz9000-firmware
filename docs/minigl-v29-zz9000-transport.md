@@ -1073,10 +1073,10 @@ for wire v9:
 | State updates | 124-byte snapshot per change | 8-byte key/value pair (changes only) | over 90% less |
 | Frame geometry traffic | ~140 KiB per frame | ~48 KiB per frame | 65.7% less |
 | Total Zorro bytes per frame | ~180 KiB | ~55 KiB | 69.4% less |
-| Z3 bus transfer time | ~24 ms (at 7.75 MB/s) | ~7 ms (at 7.75 MB/s) | ~17 ms less per frame |
+| Z3 bus transfer time | ~22 ms (at 8.25 MB/s) | ~7 ms (at 8.25 MB/s) | ~15 ms less per frame |
 | Presentation bus copy | ~600 KiB (with a CPU blit) | 0 bytes (direct ARM VRAM blit) | ~600 KiB less |
 
-The transfer times use 7.75 MB/s. That is what GLBench 1.1 measures with
+The transfer times use 8.25 MB/s. That is what GLBench 1.1 measures with
 `mem.card.copy`, a longword copy from Fast RAM into card memory, on an A4000
 with a 50 MHz 68060.
 
