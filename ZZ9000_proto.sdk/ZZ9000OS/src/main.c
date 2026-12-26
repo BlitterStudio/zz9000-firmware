@@ -1458,7 +1458,8 @@ int main() {
 		z3_write_set(mode);
 		printf("[CFG] Zorro III memory writes: %s%s\n",
 		       mode == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
-		       cfg->z3_write_present && !cfg->z3_write_invalid ? "" :
+		       mode == cfg->z3_write && cfg->z3_write_present &&
+		       !cfg->z3_write_invalid ? "" :
 		       mode == ZZ_Z3_WRITE_FAST ? " (default)" :
 		       " (no valid setting read)");
 	}

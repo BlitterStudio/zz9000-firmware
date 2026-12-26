@@ -1357,6 +1357,24 @@ static void test_z3_write_key(void) {
     mock_set_mount_result(FR_OK);
     mock_set_fire_on_mount(0);
 
+    /* A file at the read limit may say safe in the part that was not read,
+     * even after a fast line that was. */
+    {
+        static char big[ZZ_CONFIG_MAX_SIZE];
+
+        memset(big, '#', sizeof(big) - 1);
+        big[sizeof(big) - 1] = 0;
+        mock_set_file(big);
+        CHECK(zz_config_load_fastram(1000, 1) == 0);
+        CHECK(zz_config_get()->truncated);
+        CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+        memcpy(big, "zorro3_write = fast\n", 20);
+        CHECK(zz_config_load_fastram(1000, 1) == 0);
+        CHECK(zz_config_get()->truncated && zz_config_get()->z3_write_present);
+        CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+        mock_set_file(NULL);
+    }
+
     /* The decision is the cold boot's: the warm reload for Fast RAM at an
      * Amiga reset does not change it, whichever of the two loads failed. */
     mock_set_mount_result(FR_NOT_READY);

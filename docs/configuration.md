@@ -212,8 +212,9 @@ and firmware updates fail their checks, switch to `safe`:
 
 The firmware applies the key at cold boot. The bitstream starts on the safe
 path, and the firmware leaves it there when a `zorro3_write` line holds
-anything but `fast` or `safe`, or when it could not read the SD card or the
-file at boot. An Amiga reset keeps the path in use.
+anything but `fast` or `safe`, when the file is longer than the 8 KiB the
+firmware reads, or when it could not read the SD card or the file at boot.
+An Amiga reset keeps the path in use.
 
 A program can read and change the path of the running card. Write key 50
 (`ZZ9K_CFG_KEY_Z3_WRITE`) as a 16-bit word to board offset `0xE8` and read

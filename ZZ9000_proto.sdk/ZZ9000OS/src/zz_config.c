@@ -993,7 +993,9 @@ int zz_config_load_fastram(uint32_t deadline_ms, int mount_volume) {
 }
 
 uint16_t zz_config_z3_write_boot(void) {
-	if (cfg.z3_write_invalid)
+	/* A file longer than the loader reads may say safe in the part
+	 * that was not read, whatever a line before it says. */
+	if (cfg.z3_write_invalid || cfg.truncated)
 		return ZZ_Z3_WRITE_SAFE;
 	if (cfg.z3_write_present)
 		return cfg.z3_write;

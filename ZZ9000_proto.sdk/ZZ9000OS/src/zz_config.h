@@ -409,8 +409,9 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off);
 
 /* The Zorro III memory write path to start with (enum zz_z3_write): the
  * file's zorro3_write, else fast. Safe when a zorro3_write line could not
- * be used (another value, none, or cut off), and when the load could not
- * read a file that may hold the key (media error or boot deadline). */
+ * be used (another value, none, or cut off), when the file is longer than
+ * the loader reads, and when the load could not read a file that may hold
+ * the key (media error or boot deadline). */
 uint16_t zz_config_z3_write_boot(void);
 
 
