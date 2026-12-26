@@ -178,6 +178,14 @@ uint32_t smp_local_irq_save(void)
 }
 
 void smp_local_irq_restore(uint32_t state) { irq_masked = (int)state; }
+
+static uint32_t cleaned_addr, cleaned_bytes;
+
+void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length)
+{
+	cleaned_addr = (uint32_t)address;
+	cleaned_bytes = length;
+}
 static int hw_present;
 static unsigned hw_starts;
 static uint32_t open_video_sessions;
@@ -1709,6 +1717,44 @@ static void test_planar_source(void)
 	hw_present = 0;
 }
 
+/* Every refresh can show a new picture, and each is in DDR before the plane
+ * scans it. The packed buffer is never the one on show. */
+static void test_full_rate(void)
+{
+	unsigned i, swaps, late = 0U, dirty = 0U, reused = 0U;
+
+	reset();
+	real_surfaces = 1;
+	hw_present = 1;
+	set_overlay_rect(720U, 576U, 1440U, 0, 0, 720U, 576U);
+	make_frame(720U, 576U, 0, SDK_VIDEO_PICTURE_FLAG_PROGRESSIVE);
+	present_frame(51U);
+	swaps = hw_buffer_swaps;
+	for (i = 0U; i < 10U; i++) {
+		check(overlay_video_frame_ready(51U) == 1, "frame accepted");
+		overlay_main_poll(&vs);
+		if (last_compose.dst_addr == hw_addr)
+			reused++;
+		cleaned_addr = 0U;
+		complete_compose(overlay_run_compose(&last_compose));
+		if (cleaned_addr != last_compose.dst_addr ||
+		    cleaned_bytes != 1440U * 576U)
+			dirty++;
+		(void)overlay_present_bufpos(&vs);
+		overlay_vblank_rearm();
+		overlay_vblank_cache_flushed();
+		if (hw_addr != last_compose.dst_addr)
+			late++;
+	}
+	check(hw_buffer_swaps == swaps + 10U && late == 0U,
+	      "each refresh shows the picture packed before it");
+	check(dirty == 0U, "a packed picture is written back before it is shown");
+	check(reused == 0U, "the buffer on show is never packed into");
+	stop_overlay();
+	real_surfaces = 0;
+	hw_present = 0;
+}
+
 int main(void)
 {
 	/* The normal path: the poll queues the compose, then releases. */
@@ -1769,6 +1815,7 @@ int main(void)
 	test_layer_held_source();
 	test_layer_decode_cache();
 	test_planar_source();
+	test_full_rate();
 
 	if (failures) {
 		fprintf(stderr, "overlay_present_test: %d failure(s)\n", failures);

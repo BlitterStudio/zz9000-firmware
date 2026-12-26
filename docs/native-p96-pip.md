@@ -77,8 +77,9 @@ SDK video sessions with overlay output come from ZZPlay and other
 `zz9k.library` players. A session with shared-buffer output never reaches the
 plane (see [zz9k-media-output.md](../sdk/docs/zz9k-media-output.md)). The
 decoder outputs planar 4:2:0. Core 1 packs each frame into one of two
-packed-YUV422 staging buffers that are not being scanned. At vblank, core 0
-flushes the caches and points the VDMA at the new buffer. Frames larger than
+packed-YUV422 staging buffers that are not being scanned and writes it back to
+DDR. At the next vblank, core 0 points the VDMA at the new buffer, so the plane
+can show a new picture at every refresh. Frames larger than
 1280x720 are packed at half size, and the plane scales them back up. This lets
 a 1080p stream play natively in a 1280x720 window.
 
@@ -169,7 +170,9 @@ The VDMA address, pitch, HSIZE and VSIZE are AXI-Lite registers, written by
 
 The handoff runs in this order:
 
-1. At vblank, the ARM does the full L1+L2 cache flush first.
+1. The picture is in DDR first. Core 1 writes a staged picture back when it has
+   packed it. A packed P96 source, which the host writes, waits for the full
+   L1+L2 cache flush of the vblank.
 2. It resets the overlay VDMA, which stops the stream, and reprograms it,
    writing `START_ADDR` first and `VSIZE` last. A running AXI VDMA only uses
    a new start address after `VSIZE` is written (AMD PG020).

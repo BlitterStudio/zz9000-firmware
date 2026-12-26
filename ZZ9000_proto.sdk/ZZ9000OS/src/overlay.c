@@ -20,6 +20,7 @@
 #include "overlay_color.h"
 #include "overlay_hw.h"
 #include "overlay_schedule.h"
+#include "l2_maint.h"
 #include "memorymap.h"
 #include "surface_allocator.h"
 #include "sdk_mailbox.h"
@@ -92,7 +93,6 @@ static struct {
 	uint32_t hw_scan_addr;
 	uint8_t hw_scan_div;        /* divisor the VDMA geometry was set for;
 	                             * 0: the plane waits for its first frame */
-	volatile uint8_t hw_flip_pending;
 	volatile uint8_t hw_restore_pending;
 	uint32_t hw_handoff_addr;
 	struct overlay_schedule_state schedule;
@@ -200,7 +200,6 @@ void overlay_amiga_reset(struct ZZ_VIDEO_STATE *vs)
 	ov.compose_session = 0U;
 	ov.presenting = 0; /* the reset path reprograms the scanout */
 	ov.mode_stale = 0;
-	ov.hw_flip_pending = 0;
 	ov.hw_restore_pending = 0;
 	ov.hw_handoff_addr = 0U;
 	overlay_schedule_reset(&ov.schedule);
@@ -240,7 +239,6 @@ static void overlay_stop(void)
 	overlay_schedule_reset(&ov.schedule);
 	ov.direct_session = 0U;
 	ov.hw_scan_addr = 0U;
-	ov.hw_flip_pending = 0;
 	ov.hw_restore_pending = 0;
 	ov.hw_handoff_addr = 0U;
 	/* always deferred: core 1 may still be composing into a shadow,
@@ -389,7 +387,6 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		}
 		ov.front = -1;
 		ov.ready_idx = -1;
-		ov.hw_flip_pending = 0;
 		ov.hw_restore_pending = 0;
 		ov.hw_handoff_addr = 0U;
 		overlay_free_shadows();
@@ -504,7 +501,6 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		 * full RGB screen. Never let either path present the other's content. */
 		ov.front = -1;
 		ov.ready_idx = -1;
-		ov.hw_flip_pending = 0;
 		ov.hw_restore_pending = 0;
 		ov.hw_handoff_addr = 0U;
 	}
@@ -613,7 +609,6 @@ uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *vs)
 			 * packed frames. */
 			ov.front = -1;
 			ov.ready_idx = -1;
-			ov.hw_flip_pending = 0;
 			ov.hw_handoff_addr = 0U;
 			ov.hw_scan_addr = 0U;
 			/* A paused media session sends no frame to replace them. */
@@ -625,14 +620,18 @@ uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *vs)
 	}
 	if (ov.hw_active) {
 		if (ov.ready_idx >= 0) {
+			/* The compose wrote it back to DDR, so this vblank's rearm
+			 * can already scan it. */
 			ov.front = ov.ready_idx;
 			ov.ready_idx = -1;
-			ov.hw_flip_pending = 1;
-		}
-		/* The application writes a planar bitmap without telling anyone,
-		 * so keep packing it. */
-		if (ov.planar && overlay_schedule_refresh_driven(&ov.schedule))
+			ov.hw_handoff_addr = ov.shadow[ov.front];
+		} else if (ov.planar &&
+		           overlay_schedule_refresh_driven(&ov.schedule)) {
+			/* The application writes a planar bitmap without telling
+			 * anyone, so keep packing it. Every second refresh leaves
+			 * core 1 time for other work. */
 			ov.compose_request = 1;
+		}
 		ov.presenting = 0;
 		return normal;
 	}
@@ -695,8 +694,7 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	 * overwrite the buffer the next vblank presents */
 	if (ov.ready_idx >= 0)
 		return;
-	if (ov.hw_active &&
-	    (ov.hw_flip_pending || ov.hw_handoff_addr != 0U))
+	if (ov.hw_active && ov.hw_handoff_addr != 0U)
 		return;
 	/* A path change forgot `front` while the desktop still scans that
 	 * shadow: wait for the vblank that moves it off. */
@@ -996,12 +994,19 @@ uint16_t overlay_run_compose(const struct overlay_compose_params *p)
 				p->key_native, p->key_enabled);
 	}
 
-	/* L1-only deliberately: this scanout destination is covered by the
-	 * mandatory vblank L2 way flush before VDMA selects it.  Avoiding a
-	 * second multi-megabyte L2 walk keeps the producer off the vblank
-	 * deadline; all other L2 maintenance uses l2_maint_*. */
-	Xil_L1DCacheFlushRange((INTPTR)p->dst_addr,
+	if (p->variant >= 0xfcU && p->variant <= 0xfeU) {
+		/* The plane may scan this frame from the next vblank entry on,
+		 * before the flush of that vblank. */
+		l2_maint_dcache_clean_written_range((INTPTR)p->dst_addr,
+			p->dst_pitch * p->scr_h);
+	} else {
+		/* L1-only deliberately: an RGB shadow is covered by the mandatory
+		 * vblank L2 way flush before VDMA selects it.  Avoiding a second
+		 * multi-megabyte L2 walk keeps the producer off the vblank
+		 * deadline. */
+		Xil_L1DCacheFlushRange((INTPTR)p->dst_addr,
 			(INTPTR)p->dst_pitch * p->scr_h);
+	}
 
 	if (snap)
 		sdk_media_session_layer_shown(
@@ -1058,7 +1063,6 @@ void overlay_video_session_closed(uint32_t session)
 			 * vblank; the VDMA may currently point at an SDK staging shadow. */
 			ov.front = -1;
 			ov.ready_idx = -1;
-			ov.hw_flip_pending = 0;
 			ov.hw_handoff_addr = 0U;
 			ov.hw_restore_pending = 1;
 		}
@@ -1165,11 +1169,11 @@ void overlay_vblank_rearm(void)
 	 * overlay_vblank_cache_flushed). */
 	if (ov.direct_session == 0U && ov.hw_scan_addr == ov.src_addr)
 		return;
-	/* The currently scanned staging buffer was flushed before it was first
-	 * published and is immutable while scanned. Restart it at vblank entry,
-	 * before unrelated dirty cache lines can delay the mandatory global
-	 * flush and leave the native-overlay VDMA stalled on a black frame. A
-	 * newly composed buffer becomes eligible one vblank after that flush.
+	/* A staging buffer was written back to DDR before it was published and
+	 * is immutable while scanned. Restart it, or the frame composed since
+	 * the last vblank, at vblank entry, before unrelated dirty cache lines
+	 * can delay the mandatory global flush and leave the native-overlay VDMA
+	 * stalled on a black frame.
 	 * The restart is also the overlay stream's phase lock to the raster:
 	 * the VDMA and the display both restart at row zero together, which
 	 * is what keeps the free-running line fetcher on the right source
@@ -1184,14 +1188,11 @@ void overlay_vblank_cache_flushed(void)
 	if (!ov.hw_active)
 		return;
 	/* Do not reset the VDMA a second time in the same vblank. Remember the
-	 * freshly flushed handoff for the next vblank's early rearm; main-poll
+	 * freshly flushed P96 source for the next vblank's early rearm; main-poll
 	 * composition stays blocked until that handoff has been consumed. */
 	if (ov.hw_restore_pending) {
 		ov.hw_restore_pending = 0;
 		ov.hw_handoff_addr = ov.src_addr;
-	} else if (ov.hw_flip_pending && ov.front >= 0) {
-		ov.hw_flip_pending = 0;
-		ov.hw_handoff_addr = ov.shadow[ov.front];
 	}
 
 	/* Legacy direct sources skipped the early rearm: their scan address
