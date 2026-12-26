@@ -146,9 +146,14 @@ uint32_t surface_allocator_alloc(uint32_t size)
 	return addr;
 }
 
+static int hw_running;
+static int freed_while_running;
+
 void surface_allocator_free(uint32_t addr)
 {
 	(void)addr;
+	if (hw_running)
+		freed_while_running = 1;
 }
 
 static int core1_available = 1;
@@ -181,7 +186,6 @@ int overlay_hw_supported(void) { return hw_present; }
 
 /* `vblank_in_stop` lets a vblank arrive right after the channel stopped. */
 static int vblank_in_stop;
-static int hw_running;
 static uint32_t vblank_scanout;
 
 void overlay_hw_stop(void)
@@ -1499,6 +1503,12 @@ static void test_planar_source(void)
 	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "enlarged");
 	overlay_main_poll(&vs);
 	check(enqueued == i, "no pack into a shadow the desktop still scans");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 16U, 8U) == 0U, "shrunk again at once");
+	overlay_main_poll(&vs);
+	check(enqueued == i, "nor a software compose into it");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "enlarged");
 	for (i = 0U; i < 5U; i++)
 		planar_vblank();
 	check(planar_matches(40U), "the native plane takes over again");
@@ -1525,6 +1535,61 @@ static void test_planar_source(void)
 	check(overlay_present_bufpos(&vs) == normal,
 	      "a pack that finished late is dropped");
 
+	/* A paused media session gets a software compose after the split. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	present_frame(18U);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	i = enqueued;
+	vs.split_pos = 100;
+	(void)overlay_present_bufpos(&vs);
+	vs.split_pos = 0;
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == i + 1U && last_compose.variant == 0xffU &&
+	      last_compose.src_addr == 18U, "the paused picture is composed again");
+	complete_compose(SDK_STATUS_OK);
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* A new desktop pitch changes the staging size: the plane stops before
+	 * its buffers are freed. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(hw_running, "the plane runs");
+	overlay_vblank_rearm();
+	freed_while_running = 0;
+	vs.framebuffer_pan_width = 1024U;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "new pitch");
+	check(!freed_while_running, "no buffer is freed under the plane");
+	vs.framebuffer_pan_width = 0U;
+	stop_overlay();
+	overlay_main_poll(&vs);
+
+	/* A source too wide for the plane at full size runs at half size, and
+	 * leaves the plane when its window grows to need the full size. */
+	check(set_planar(base, base + 0x200000U, base + 0x280000U, 2592U, 240U,
+	                 2592U, 1296U, 120U) == 0U, "wide source, small window");
+	for (i = 0U; i < 3U; i++)
+		overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfdU, "packed at half size");
+	complete_compose(SDK_STATUS_OK);
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	overlay_vblank_rearm();
+	check(hw_running && hw_src_w == 1296U, "scanned at half size");
+	check(set_planar(base, base + 0x200000U, base + 0x280000U, 2592U, 240U,
+	                 2592U, 1800U, 240U) == 0U && !hw_running,
+	      "too wide at full size: the software compositor takes it");
+	stop_overlay();
+	overlay_main_poll(&vs);
+
 	/* OFF while a half-size frame waits for its hand-off, with a vblank
 	 * arriving in the middle: the plane stays off. */
 	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
@@ -1533,7 +1598,15 @@ static void test_planar_source(void)
 		planar_vblank();
 	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
 	                 PLANAR_PITCH, 30U, 16U) == 0U, "small window");
-	overlay_main_poll(&vs);
+	for (i = 0U; i < 8U && last_compose.variant != 0xfdU; i++) {
+		overlay_vblank_rearm();
+		(void)overlay_present_bufpos(&vs);
+		overlay_vblank_cache_flushed();
+		overlay_main_poll(&vs);
+		if (last_compose.variant != 0xfdU)
+			complete_compose(SDK_STATUS_OK);
+	}
+	check(last_compose.variant == 0xfdU, "a half-size pack is queued");
 	complete_compose(overlay_run_compose(&last_compose));
 	(void)overlay_present_bufpos(&vs);
 	overlay_vblank_cache_flushed();

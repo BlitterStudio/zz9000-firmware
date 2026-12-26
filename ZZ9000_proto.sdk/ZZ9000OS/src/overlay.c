@@ -381,8 +381,17 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 		 * mid-surgery vblank can present a just-freed buffer;
 		 * configured is restored below once the state is coherent */
 		ov.configured = 0;
+		if (ov.hw_active) {
+			/* the native plane may be scanning one of them */
+			ov.hw_active = 0;
+			overlay_hw_stop();
+			ov.hw_scan_addr = 0U;
+		}
 		ov.front = -1;
 		ov.ready_idx = -1;
+		ov.hw_flip_pending = 0;
+		ov.hw_restore_pending = 0;
+		ov.hw_handoff_addr = 0U;
 		overlay_free_shadows();
 		ov.shadow[0] = surface_allocator_alloc(need);
 		ov.shadow[1] = surface_allocator_alloc(need);
@@ -462,7 +471,11 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 	ov.hw_restore_pending = 0;
 	ov.hw_handoff_addr = 0U;
 	ov.hw_active = 0;
+	/* The size limits hold for the frames to come, not only for the one a
+	 * staged window still shows. */
 	if (overlay_hw_supported() && ov.active &&
+	    src_w / scan_div <= OVERLAY_MAX_SOURCE_WIDTH &&
+	    src_h / scan_div <= OVERLAY_MAX_SOURCE_HEIGHT &&
 	    overlay_native_fits(src_w / scan_div, src_h / scan_div,
 	                        dst_w, dst_h) &&
 	    dst_right > 0 && dst_bottom > 0 &&
@@ -475,9 +488,7 @@ void overlay_handle_op(struct ZZ_VIDEO_STATE *vs, struct GFXData *data)
 				overlay_hw_stop();
 			ov.hw_scan_addr = 0U;
 			ov.hw_scan_div = 0U;
-			ov.hw_active =
-				src_w / scan_div <= OVERLAY_MAX_SOURCE_WIDTH &&
-				src_h / scan_div <= OVERLAY_MAX_SOURCE_HEIGHT;
+			ov.hw_active = 1;
 		} else {
 			ov.hw_active = overlay_hw_program(hw_src_addr) ? 1U : 0U;
 		}
@@ -605,6 +616,9 @@ uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *vs)
 			ov.hw_flip_pending = 0;
 			ov.hw_handoff_addr = 0U;
 			ov.hw_scan_addr = 0U;
+			/* A paused media session sends no frame to replace them. */
+			if (!ov.mode_stale)
+				ov.compose_request = 1;
 		}
 		ov.presenting = 0;
 		return normal;
@@ -677,10 +691,12 @@ void overlay_main_poll(struct ZZ_VIDEO_STATE *vs)
 	 * overwrite the buffer the next vblank presents */
 	if (ov.ready_idx >= 0)
 		return;
-	/* After a switch from the software path the desktop still scans a shadow
-	 * until the next vblank. */
 	if (ov.hw_active &&
-	    (ov.hw_flip_pending || ov.hw_handoff_addr != 0U || ov.presenting))
+	    (ov.hw_flip_pending || ov.hw_handoff_addr != 0U))
+		return;
+	/* A path change forgot `front` while the desktop still scans that
+	 * shadow: wait for the vblank that moves it off. */
+	if (ov.presenting && ov.front < 0)
 		return;
 	if (!scheduler_core1_available())
 		return;
@@ -1192,10 +1208,12 @@ void overlay_compose_retired(int ok)
 		ov.compose_session = 0U;
 		/* A packed frame is no RGB screen: drop it when the vblank ISR
 		 * left the native plane meanwhile. */
+		uint32_t irq_state = smp_local_irq_save();
 		if (ov.discard_stale)
 			ov.discard_stale = 0;
 		else if (ok && ov.compose_packed == ov.hw_active)
 			ov.ready_idx = (int8_t)ov.compose_target;
+		smp_local_irq_restore(irq_state);
 	}
 	ov.compose_in_flight = 0;
 }
