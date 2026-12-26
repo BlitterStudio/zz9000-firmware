@@ -1265,15 +1265,38 @@ static void test_z3_write_key(void) {
     CHECK(parse_str("zorro3_write = safe\nzorro3_write = fast\n") == 2);
     CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FAST);
 
-    /* a value that is neither selects the safe path, wherever it stands */
-    zz_config_reset();
-    CHECK(parse_str("zorro3_write = slow\n") == 0);
-    CHECK(!zz_config_get()->z3_write_present);
-    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+    /* a line that cannot be used selects the safe path, wherever it
+     * stands: another value, no value, no `=`, more than `fast`, or a
+     * line cut off at the buffer's end */
+    static const char *const unusable[] = {
+        "zorro3_write = slow\n",
+        "zorro3_write =\n",
+        "zorro3_write\n",
+        "zorro3_write fast\n",
+        "zorro3_write = fast now\n",
+        "zorro3_write:fast = on\n",
+        "zorro3_write =                                                  "
+        "                                                                "
+        " fast\n",
+    };
+    for (unsigned i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
+        zz_config_reset();
+        CHECK(parse_str(unusable[i]) == 0);
+        CHECK(!zz_config_get()->z3_write_present);
+        CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+        /* and a file regenerated from it boots the same way */
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, "zorro3_write = safe\n") == 0);
+    }
     zz_config_reset();
     CHECK(parse_str("zorro3_write = off\nzorro3_write = fast\n") == 1);
     CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+    CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+    CHECK(strcmp(buf, "zorro3_write = safe\n") == 0);
     zz_config_reset();
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FAST);
+    /* a comment after the value is no part of it */
+    CHECK(parse_str("zorro3_write = fast # as shipped\n") == 1);
     CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FAST);
 
     /* the key is runtime state: the file query never answers it */
@@ -1333,6 +1356,22 @@ static void test_z3_write_key(void) {
     CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
     mock_set_mount_result(FR_OK);
     mock_set_fire_on_mount(0);
+
+    /* The decision is the cold boot's: the warm reload for Fast RAM at an
+     * Amiga reset does not change it, whichever of the two loads failed. */
+    mock_set_mount_result(FR_NOT_READY);
+    CHECK(zz_config_load_fastram(1000, 1) == -1);
+    mock_set_mount_result(FR_OK);
+    mock_set_file("zorro3_write = fast\n");
+    CHECK(zz_config_fastram_reload_warm(1000) == 0);
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+    mock_set_file(NULL);
+    CHECK(zz_config_load_fastram(1000, 1) == -1);
+    mock_set_open_result(FR_DISK_ERR);
+    mock_set_file("zorro3_write = safe\n");
+    CHECK(zz_config_fastram_reload_warm(1000) == -1);
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FAST);
+    mock_set_open_result(FR_OK);
     mock_set_file(NULL);
 }
 

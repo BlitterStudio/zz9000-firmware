@@ -214,6 +214,8 @@ enum zz_videocap_output_profile {
 
 struct zz_config {
 	uint8_t loaded;                 /* file found and parsed */
+	uint8_t load_unreadable;        /* the card or file could not be read, or
+	                                 * not in time: it may exist all the same */
 	uint8_t videocap_output_profile; /* enum zz_videocap_output_profile */
 
 	uint8_t videocap_mode_present;
@@ -270,7 +272,7 @@ struct zz_config {
 	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
 
 	uint8_t z3_write_present;
-	uint8_t z3_write_invalid;       /* a zorro3_write line had another value */
+	uint8_t z3_write_invalid;       /* a zorro3_write line could not be used */
 	uint16_t z3_write;              /* enum zz_z3_write; zz_config_z3_write_boot() decides */
 
 	uint8_t fast_ram_present;
@@ -406,9 +408,9 @@ int zz_config_fastram_enabled(void);
 int zz_config_emit_present_keys(char *buf, unsigned size, int off);
 
 /* The Zorro III memory write path to start with (enum zz_z3_write): the
- * file's zorro3_write, else fast. Safe when a zorro3_write line had a value
- * that is neither, and when the boot load could not read a file that may
- * hold the key (media error or boot deadline). */
+ * file's zorro3_write, else fast. Safe when a zorro3_write line could not
+ * be used (another value, none, or cut off), and when the load could not
+ * read a file that may hold the key (media error or boot deadline). */
 uint16_t zz_config_z3_write_boot(void);
 
 
