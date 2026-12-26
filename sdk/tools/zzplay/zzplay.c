@@ -230,6 +230,7 @@ struct ZZPlayRuntime {
   uint8_t trace_anchored;
   ZZ9KMediaSessionAudioResult audio_result;
   ZZPlaySyncPolicy sync_policy;
+  ZZPlayFramePacer pacer;
   ZZPlayAudioBackend audio_backend;
   /* The requested backend was an explicit choice that must not silently
    * fall back (zzplay_prefs_requested_backend). */
@@ -2490,7 +2491,6 @@ static int zzplay_retire_held_frame(
     struct ZZPlayRuntime *runtime,
     ZZ9KMediaSessionMainResult *result,
     uint32_t frame_period_us,
-    uint32_t decode_us,
     int input_ended,
     int *retired)
 {
@@ -2548,8 +2548,8 @@ static int zzplay_retire_held_frame(
     runtime->trace_decision = 'N';
     zzplay_wait_us(
         &runtime->timer,
-        zzplay_pacing_wait_us(
-            frame_period_us, decode_us, 0));
+        zzplay_pacer_wait_us(
+            &runtime->pacer, zzplay_now_us(), frame_period_us));
   }
 
   if (decision != ZZPLAY_SYNC_DISCARD &&
@@ -4651,7 +4651,7 @@ playback_session:
       int retired;
 
       cleanup_status = zzplay_retire_held_frame(
-          &runtime, &result, frame_period_us, held_decode_us,
+          &runtime, &result, frame_period_us,
           transport.eof_sent, &retired);
       if (cleanup_status != ZZ9K_STATUS_OK) {
         if (runtime.pip_open_failed) {
