@@ -606,4 +606,10 @@ enum yuv422_variant {
   YUV422_VARIANT_NUM,
 };
 
+/* OP_VIDEO_OVERLAY source layout for RGBFB_YUV420P: three byte planes.
+ * offset[1] and pitch[1] describe the Y plane, u32_user[2] and u32_user[3]
+ * are the offsets of the U and V planes, whose pitch is half of pitch[1].
+ * Kept apart from yuv422_variant: the formatter never sees this value. */
+#define OVERLAY_SOURCE_YUV420P 8
+
 #endif /* ZZ_GFX_H */

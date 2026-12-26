@@ -15,7 +15,8 @@ and programs that go through cgxvideo, use the same driver path.
 flowchart LR
   App["App / cgxvideo"] -->|p96PIP_*| Card["ZZ9000.card"]
   Card -->|OP_VIDEO_OVERLAY| FW["ARM firmware<br/>overlay.c"]
-  FW -->|eligible| HW["overlay_hw.c<br/>VDMA + formatter ops"]
+  FW -->|eligible, packed 4:2:2| HW["overlay_hw.c<br/>VDMA + formatter ops"]
+  FW -->|eligible, planar 4:2:0| PACK["Core 1 packs into staging"] --> HW
   FW -->|not eligible| SW["ARM compositor<br/>RGB shadow buffers"]
   HW --> VDMA["Overlay MM2S VDMA"] --> LB["Line buffer"] --> PX["YUV→RGB, colour key"] --> OUT["video_formatter scanout"]
   SW --> OUT
@@ -24,7 +25,8 @@ flowchart LR
 The driver sends `OP_VIDEO_OVERLAY` with:
 
 - the P96-managed source bitmap and its actual pitch
-- the YUV422 layout
+- the source layout: one of the YUV422 orders, or planar 4:2:0 with the
+  addresses of all three planes
 - the destination rectangle
 - the active flag and the colour key
 
@@ -35,6 +37,41 @@ rescans that bitmap every frame, so a new picture written by the application
 appears without any work from the ARM. `ZZ9000.card` sizes that bitmap from
 the friend bitmap's bytes per pixel and reserves a complete final YUV pair for
 odd widths, so the packed-YUV pitch is right at every screen depth.
+
+### Planar 4:2:0 sources
+
+Picasso96 3.7 added `RGBFB_YUV420P`: a full-size Y plane and quarter-size U
+and V planes. A picture is 12 bits per pixel instead of 16, so a program sends
+a quarter less data over the Zorro bus. On an A4000 with a 68060, copying
+frames from Fast RAM into the PIP bitmap ran at these rates:
+
+| Source | YUV422 | YUV420P |
+| --- | ---: | ---: |
+| 320x240 | 48.9 fps | 63.6 fps |
+| 640x480 | 11.6 fps | 16.0 fps |
+| 720x576 | 8.6 fps | 11.9 fps |
+
+It needs a Zorro III card, Picasso96 3.7 or newer, and a firmware and
+`ZZ9000.card` that both know the format. Older firmware refuses the window,
+and `p96PIP_OpenTags()` returns an error. The width and height of the source
+must be even.
+
+The plane in the PL reads packed YUV only, so core 1 packs the three planes
+into one of the staging buffers described below. The application does not say
+when a picture is complete. The firmware therefore packs the source again and
+again, once every two display refreshes on the native plane: 30 times a second
+on a 60 Hz screen. The plane starts with the first packed picture; until then,
+for a few refreshes, the window shows its key colour. A card that runs without
+its second ARM core refuses the format.
+
+A program opens the PIP with `P96PIP_SourceFormat, RGBFB_YUV420P` and gets the
+planes by passing an array of three `RenderInfo` structures to
+`p96LockBitMap()`. Use the `BytesPerRow` of each one: rows can be padded. Do
+not ask `p96GetBitMapAttr()` for `P96BMA_WIDTH` of such a bitmap. In
+Picasso96 3.7.0 (`Picasso96API.library` 3.10) that call divides by zero and
+crashes the Amiga.
+
+### Media sessions
 
 SDK video sessions with overlay output come from ZZPlay and other
 `zz9k.library` players. A session with shared-buffer output never reaches the
@@ -59,10 +96,13 @@ The native plane is used when all of these are true:
 - The window is active, has a positive size, and at least part of it is on
   screen. The window may extend past any screen edge; the PL clips it.
 - The scanned source is at most 1.5 times the window size in each direction.
-  A P96 source is scanned at full size. An SDK frame is scanned at half size
+  A packed P96 source is scanned at full size. An SDK frame is scanned at half size
   when it is over 1280x720, or when its window is too small for the
   full-size frame but not for the half-size one.
 - The source is no larger than 2560x4095.
+
+A planar 4:2:0 source follows the SDK rule: it is packed at half size when it
+is over 1280x720 or when only the half-size picture fits the window.
 
 Everything else goes to the ARM compositor: in practice, a window less than
 two thirds of its scanned source in width or height.
@@ -178,6 +218,11 @@ ARM compositor.
   that changing the control doesn't disturb the PIP. It doesn't show visible
   shading drawn together with the PIP, because high-resolution RTG suppresses
   shading and P96 modes scaled down to low resolution can't show an overlay.
+- Planar 4:2:0 PIPs were checked on an A4000 (`zorro3-aga`) on a 1920x1080
+  32-bit screen by reading the staging buffers back over the bus. Every byte
+  was correct for 320x240 enlarged to 640x480, 640x480 and 720x576 at exact
+  size, 642x362 (a padded pitch) enlarged to 960x540, and 1280x720 and 720x576
+  packed at half size for small windows.
 - After closing, core 1 stays online, there are no failed requests and no live
   buffers or surfaces, and all 4,128,768 bytes of the shared heap are free.
 
@@ -244,8 +289,10 @@ and the two runs looked the same.
 
 - Colour-key occlusion is opportunistic: other windows on top of the PIP hide
   it only where the colour key matches.
-- SDK frames need a pack step. Core 1 converts each planar 4:2:0 frame to
-  packed YUV422 before the plane can read it. A planar 4:2:0 fetch would
+- Planar 4:2:0 PIPs are not offered on Zorro II.
+- SDK frames and planar P96 sources need a pack step. Core 1 converts each
+  planar 4:2:0 frame to packed YUV422 before the plane can read it. A planar
+  4:2:0 fetch would
   remove that step: the plane would read Y, Cb and Cr directly, with explicit
   fences between the display and decode buffers, so the decoder could not
   reuse a displayed frame until the PL had passed its last visible overlay

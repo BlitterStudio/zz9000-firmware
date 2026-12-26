@@ -55,6 +55,8 @@ static unsigned released_count;
 static uint32_t mock_closed_session;
 static unsigned enqueued;
 static uint32_t next_surface = 0x10000000U;
+static int real_surfaces;
+static void *map32(size_t bytes);
 
 /* What the session stubs saw: how often the overlay dropped a frame or
  * committed a layer snapshot, and in which order the hand-off calls came. */
@@ -122,6 +124,9 @@ void sdk_media_session_layer_shown(uint32_t flags, uint64_t unit_pts,
 }
 
 static struct overlay_compose_params last_compose;
+static struct ZZ_VIDEO_STATE vs;
+/* A screen split begins, seen by a vblank, while the job is being queued. */
+static int split_in_enqueue;
 
 int sdk_mailbox_enqueue_internal(uint32_t op, const void *payload,
                                  uint32_t length)
@@ -131,6 +136,11 @@ int sdk_mailbox_enqueue_internal(uint32_t op, const void *payload,
 		memcpy(&last_compose, payload, sizeof(last_compose));
 	enqueued++;
 	enqueue_seq = ++seq;
+	if (split_in_enqueue) {
+		split_in_enqueue = 0;
+		vs.split_pos = 100;
+		(void)overlay_present_bufpos(&vs);
+	}
 	return enqueue_ok;
 }
 
@@ -138,16 +148,36 @@ uint32_t surface_allocator_alloc(uint32_t size)
 {
 	uint32_t addr = next_surface;
 
+	if (real_surfaces)
+		return (uint32_t)(uintptr_t)map32(size);
 	next_surface += (size + 0xfffU) & ~0xfffU;
 	return addr;
 }
 
+static int hw_running;
+static int freed_while_running;
+
 void surface_allocator_free(uint32_t addr)
 {
 	(void)addr;
+	if (hw_running)
+		freed_while_running = 1;
 }
 
-int scheduler_core1_available(void) { return 1; }
+static int core1_available = 1;
+static int irq_masked;
+
+int scheduler_core1_available(void) { return core1_available; }
+
+uint32_t smp_local_irq_save(void)
+{
+	uint32_t before = (uint32_t)irq_masked;
+
+	irq_masked = 1;
+	return before;
+}
+
+void smp_local_irq_restore(uint32_t state) { irq_masked = (int)state; }
 static int hw_present;
 static unsigned hw_starts;
 static uint32_t open_video_sessions;
@@ -160,7 +190,21 @@ static int16_t hw_dst_w;
 static int16_t hw_dst_h;
 
 int overlay_hw_supported(void) { return hw_present; }
-void overlay_hw_stop(void) {}
+
+/* `vblank_in_stop` lets a vblank arrive right after the channel stopped. */
+static int vblank_in_stop;
+static uint32_t vblank_scanout;
+
+void overlay_hw_stop(void)
+{
+	hw_running = 0;
+	if (vblank_in_stop && !irq_masked) {
+		vblank_in_stop = 0;
+		overlay_vblank_rearm();
+		vblank_scanout = overlay_present_bufpos(&vs);
+		overlay_vblank_cache_flushed();
+	}
+}
 void overlay_hw_set_buffer(uint32_t addr, uint32_t generation)
 {
 	(void)generation;
@@ -179,6 +223,7 @@ int overlay_hw_start_scaled(uint32_t src, uint32_t pitch, uint16_t src_w,
 	if (!hw_present)
 		return 0;
 	hw_starts++;
+	hw_running = 1;
 	hw_addr = src;
 	hw_pitch = pitch;
 	hw_src_w = src_w;
@@ -336,8 +381,6 @@ static void check(int cond, const char *what)
 		failures++;
 	}
 }
-
-static struct ZZ_VIDEO_STATE vs;
 
 static void set_overlay(int active)
 {
@@ -1313,6 +1356,359 @@ static void reset(void)
 	mock_direct_frame_valid = 0;
 }
 
+/* ---- P96 planar 4:2:0 source --------------------------------------------- */
+
+#define PLANAR_W 64U
+#define PLANAR_H 32U
+#define PLANAR_PITCH 80U
+
+/* One vblank as the ISR and the main loop run it; core 1 runs what it queues. */
+static void planar_vblank(void)
+{
+	unsigned before = enqueued;
+
+	overlay_vblank_rearm();
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	overlay_main_poll(&vs);
+	if (enqueued != before)
+		complete_compose(overlay_run_compose(&last_compose));
+}
+
+static uint32_t set_planar(uint32_t y, uint32_t cb, uint32_t cr, uint16_t w,
+                           uint16_t h, uint16_t pitch, uint16_t dst_w,
+                           uint16_t dst_h)
+{
+	struct GFXData data;
+
+	memset(&data, 0, sizeof(data));
+	data.offset[1] = y;
+	data.u32_user[2] = cb;
+	data.u32_user[3] = cr;
+	data.pitch[1] = pitch;
+	data.x[1] = dst_w;
+	data.y[1] = dst_h;
+	data.x[2] = w;
+	data.y[2] = h;
+	data.user[0] = 2U;
+	data.u8_user[GFXDATA_U8_YUV_VARIANT] = OVERLAY_SOURCE_YUV420P;
+	overlay_handle_op(&vs, &data);
+	return data.u32_user[0];
+}
+
+/* The scanned YUY2 pixel holds the picture's luma and chroma: planes with
+ * separate addresses and a padded pitch, and values that differ per sample. */
+static int planar_matches(uint8_t seed)
+{
+	const uint8_t *scan = (const uint8_t *)(uintptr_t)hw_addr;
+	unsigned x, y;
+
+	for (y = 0U; y < PLANAR_H; y++)
+		for (x = 0U; x < PLANAR_W; x++) {
+			const uint8_t *p = scan + y * hw_pitch + 4U * (x / 2U);
+
+			if (p[2U * (x & 1U)] != (uint8_t)(seed + 3U * x + 7U * y) ||
+			    p[1] != (uint8_t)(seed + 5U * (x / 2U) + 11U * (y / 2U)) ||
+			    p[3] != (uint8_t)(seed + 13U * (x / 2U) + 2U * (y / 2U)))
+				return 0;
+		}
+	return 1;
+}
+
+static void planar_fill(uint8_t *vram, uint32_t cb, uint32_t cr, uint8_t seed)
+{
+	unsigned x, y;
+
+	memset(vram, 0xee, 16384U);
+	for (y = 0U; y < PLANAR_H; y++)
+		for (x = 0U; x < PLANAR_W; x++) {
+			vram[y * PLANAR_PITCH + x] = (uint8_t)(seed + 3U * x + 7U * y);
+			vram[cb + y / 2U * (PLANAR_PITCH / 2U) + x / 2U] =
+				(uint8_t)(seed + 5U * (x / 2U) + 11U * (y / 2U));
+			vram[cr + y / 2U * (PLANAR_PITCH / 2U) + x / 2U] =
+				(uint8_t)(seed + 13U * (x / 2U) + 2U * (y / 2U));
+		}
+}
+
+static void test_planar_source(void)
+{
+	/* P96 aligns each chroma plane, so there is a gap before it. */
+	const uint32_t cb = PLANAR_PITCH * PLANAR_H + 16U;
+	const uint32_t cr = cb + PLANAR_PITCH / 2U * (PLANAR_H / 2U) + 16U;
+	uint8_t *vram = mmap((void *)(uintptr_t)(FRAMEBUFFER_ADDRESS + 0x1000000U),
+	                     16384U, PROT_READ | PROT_WRITE,
+	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+	                     -1, 0);
+	const uint32_t base = 0x1000000U;
+	const uint32_t normal = FRAMEBUFFER_ADDRESS;
+	unsigned i, starts;
+
+	check(vram != MAP_FAILED, "card memory for the planes is mapped");
+	if (vram == MAP_FAILED)
+		return;
+	reset();
+	real_surfaces = 1;
+	hw_present = 1;
+	planar_fill(vram, cb, cr, 1U);
+	starts = hw_starts;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U,
+	      "a planar source is accepted");
+	check(hw_starts == starts, "the plane waits for the first packed frame");
+	for (i = 0U; i < 3U; i++)
+		planar_vblank();
+	check(hw_starts == starts + 1U && hw_src_w == PLANAR_W &&
+	      hw_src_h == PLANAR_H && hw_pitch == 2U * PLANAR_W &&
+	      planar_matches(1U), "the packed planes start the plane");
+	check(commit_calls == 0U && released_count == 0U && dropped_count == 0U,
+	      "a planar source involves no media session");
+
+	/* The application draws the next picture without telling the card. */
+	planar_fill(vram, cb, cr, 90U);
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(planar_matches(90U), "a new picture is packed and shown");
+
+	/* Moving the window keeps the picture instead of blanking it. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 2U * PLANAR_W, 2U * PLANAR_H) == 0U &&
+	      hw_dst_w == 2 * (int)PLANAR_W && planar_matches(90U),
+	      "a resized window keeps showing the picture");
+
+	/* A media session takes over and hands the window back. */
+	mock_direct_frame_valid = 0;
+	present_frame(17U);
+	check(last_compose.src_addr == 17U, "a media session's frame is packed");
+	overlay_video_session_closed(17U);
+	planar_fill(vram, cb, cr, 40U);
+	for (i = 0U; i < 6U; i++)
+		planar_vblank();
+	check(last_compose.src_addr == 0U && planar_matches(40U),
+	      "the P96 planes return after the session closes");
+
+	/* A small window gets the half-size pack, a smaller one the software
+	 * compositor. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 30U, 16U) == 0U, "small window accepted");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(last_compose.variant == 0xfdU && hw_src_w == PLANAR_W / 2U &&
+	      hw_src_h == PLANAR_H / 2U,
+	      "a small window scans the half-size pack");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 16U, 8U) == 0U, "tiny window accepted");
+	planar_vblank();
+	check(last_compose.variant == 0xffU && last_compose.src_addr == 0U,
+	      "a tiny window is composited in software");
+
+	/* Back to the native plane while the desktop scans one RGB shadow: no
+	 * pack until the vblank that moves it off. */
+	(void)overlay_present_bufpos(&vs);
+	check(overlay_scanout_active(), "the software path is on show");
+	i = enqueued;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "enlarged");
+	overlay_main_poll(&vs);
+	check(enqueued == i, "no pack into a shadow the desktop still scans");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 16U, 8U) == 0U, "shrunk again at once");
+	overlay_main_poll(&vs);
+	check(enqueued == i, "nor a software compose into it");
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "enlarged");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(planar_matches(40U), "the native plane takes over again");
+
+	/* A screen split hides the overlay and goes away without a SET. The
+	 * software path must not show a packed frame as an RGB screen. */
+	planar_vblank();
+	planar_vblank();
+	vs.split_pos = 100;
+	check(overlay_present_bufpos(&vs) == normal, "hidden while split");
+	vs.split_pos = 0;
+	check(overlay_present_bufpos(&vs) == normal,
+	      "no packed frame is shown as an RGB screen");
+	/* The same with the pack still running on core 1. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfeU, "a pack is running");
+	vs.split_pos = 100;
+	(void)overlay_present_bufpos(&vs);
+	vs.split_pos = 0;
+	complete_compose(SDK_STATUS_OK);
+	check(overlay_present_bufpos(&vs) == normal,
+	      "a pack that finished late is dropped");
+
+	/* A paused media session gets a software compose after the split. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	present_frame(18U);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	i = enqueued;
+	vs.split_pos = 100;
+	(void)overlay_present_bufpos(&vs);
+	vs.split_pos = 0;
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(enqueued == i + 1U && last_compose.variant == 0xffU &&
+	      last_compose.src_addr == 18U, "the paused picture is composed again");
+	complete_compose(SDK_STATUS_OK);
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* The same when the split begins while the pack is being queued. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	check(overlay_video_frame_ready(19U) == 1, "frame accepted");
+	split_in_enqueue = 1;
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfeU, "the pack was queued");
+	complete_compose(SDK_STATUS_OK);
+	vs.split_pos = 0;
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.variant == 0xffU && last_compose.src_addr == 19U,
+	      "the refused pack is replaced by a software compose");
+	complete_compose(SDK_STATUS_OK);
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* A new desktop pitch without a SET: nothing reads the old layout. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 4U; i++)
+		planar_vblank();
+	(void)overlay_present_bufpos(&vs);
+	vs.framebuffer_pan_width = 1024U;
+	(void)overlay_present_bufpos(&vs);
+	i = enqueued;
+	overlay_main_poll(&vs);
+	check(enqueued == i, "a stale mode composes nothing");
+	vs.framebuffer_pan_width = 0U;
+
+	/* A media session's frame that arrives while the planes are packed is
+	 * still queued, and so released, when the mode goes stale meanwhile. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	overlay_vblank_rearm();
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+	check(last_compose.src_addr == 0U && last_compose.variant == 0xfeU,
+	      "a pack of the planes is running");
+	i = enqueued;
+	released_count = 0U;
+	check(overlay_video_frame_ready(20U) == 1, "frame accepted");
+	vs.framebuffer_pan_width = 1024U;
+	(void)overlay_present_bufpos(&vs);
+	complete_compose(SDK_STATUS_OK);
+	overlay_main_poll(&vs);
+	check(enqueued == i + 1U && released_count == 1U,
+	      "the session's frame is released");
+	complete_compose(SDK_STATUS_OK);
+	vs.framebuffer_pan_width = 0U;
+	stop_overlay();
+	overlay_main_poll(&vs);
+	(void)overlay_present_bufpos(&vs);
+	overlay_main_poll(&vs);
+
+	/* A new desktop pitch changes the staging size: the plane stops before
+	 * its buffers are freed. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(hw_running, "the plane runs");
+	overlay_vblank_rearm();
+	freed_while_running = 0;
+	vs.framebuffer_pan_width = 1024U;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "new pitch");
+	check(!freed_while_running, "no buffer is freed under the plane");
+	vs.framebuffer_pan_width = 0U;
+	stop_overlay();
+	overlay_main_poll(&vs);
+
+	/* A source too wide for the plane at full size runs at half size, and
+	 * leaves the plane when its window grows to need the full size. */
+	check(set_planar(base, base + 0x200000U, base + 0x280000U, 2592U, 240U,
+	                 2592U, 1296U, 120U) == 0U, "wide source, small window");
+	for (i = 0U; i < 3U; i++)
+		overlay_main_poll(&vs);
+	check(last_compose.variant == 0xfdU, "packed at half size");
+	complete_compose(SDK_STATUS_OK);
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	overlay_vblank_rearm();
+	check(hw_running && hw_src_w == 1296U, "scanned at half size");
+	check(set_planar(base, base + 0x200000U, base + 0x280000U, 2592U, 240U,
+	                 2592U, 1800U, 240U) == 0U && !hw_running,
+	      "too wide at full size: the software compositor takes it");
+	stop_overlay();
+	overlay_main_poll(&vs);
+
+	/* OFF while a half-size frame waits for its hand-off, with a vblank
+	 * arriving in the middle: the plane stays off. */
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) == 0U, "set again");
+	for (i = 0U; i < 5U; i++)
+		planar_vblank();
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 30U, 16U) == 0U, "small window");
+	for (i = 0U; i < 8U && last_compose.variant != 0xfdU; i++) {
+		overlay_vblank_rearm();
+		(void)overlay_present_bufpos(&vs);
+		overlay_vblank_cache_flushed();
+		overlay_main_poll(&vs);
+		if (last_compose.variant != 0xfdU)
+			complete_compose(SDK_STATUS_OK);
+	}
+	check(last_compose.variant == 0xfdU, "a half-size pack is queued");
+	complete_compose(overlay_run_compose(&last_compose));
+	(void)overlay_present_bufpos(&vs);
+	overlay_vblank_cache_flushed();
+	vblank_in_stop = 1;
+	vblank_scanout = 0U;
+	stop_overlay();
+	check(vblank_scanout == normal && !hw_running,
+	      "a vblank during OFF does not start the plane again");
+
+	/* Nothing packs the planes without core 1. */
+	core1_available = 0;
+	check(set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, PLANAR_W, PLANAR_H) != 0U,
+	      "a planar source is refused without core 1");
+	core1_available = 1;
+
+	/* Refusals: odd size, a luma pitch below the width, a chroma plane that
+	 * ends outside card memory, and a layout this firmware does not know. */
+	reset();
+	check(set_planar(base, base + cb, base + cr, PLANAR_W - 1U, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H - 1U,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_W - 2U, 64U, 32U) != 0U,
+	      "a bad planar geometry is refused");
+	i = HOST_VISIBLE_HEAP_END - FRAMEBUFFER_ADDRESS;
+	check(set_planar(base, i - 8U, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, base + cb, i - 8U, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U &&
+	      set_planar(base, 0xfffffff0U, base + cr, PLANAR_W, PLANAR_H,
+	                 PLANAR_PITCH, 64U, 32U) != 0U,
+	      "a chroma plane outside card memory is refused");
+	real_surfaces = 0;
+	hw_present = 0;
+}
+
 int main(void)
 {
 	/* The normal path: the poll queues the compose, then releases. */
@@ -1372,6 +1768,7 @@ int main(void)
 	test_layer_capture_and_recompose();
 	test_layer_held_source();
 	test_layer_decode_cache();
+	test_planar_source();
 
 	if (failures) {
 		fprintf(stderr, "overlay_present_test: %d failure(s)\n", failures);
