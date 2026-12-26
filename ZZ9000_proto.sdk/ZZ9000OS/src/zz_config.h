@@ -163,7 +163,21 @@ enum zz_config_key {
 	 * ZZ_TRANSPARENT_BLIT_ABI (gfx.h, docs/transparent-blit.md). Absent
 	 * on older firmware, which ignores the opcode. */
 	ZZ_CONFIG_KEY_TRANSPARENT_BLIT = 49,
+	/* Runtime Zorro III memory write path, query only. Bit 0 = enum
+	 * zz_z3_write, the path in use. Bits 15:1 reserved. Present on a
+	 * Zorro III bitstream that has both paths
+	 * (MNTZORRO_CAP_Z3_WRITE_PATHS); REG_ZZ_Z3_WRITE changes the path
+	 * and the file key zorro3_write sets it at boot. */
+	ZZ_CONFIG_KEY_Z3_WRITE = 50,
 	ZZ_CONFIG_KEY_NUM
+};
+
+/* Values of the ZZ9000.CFG key zorro3_write, of REG_ZZ_Z3_WRITE writes and
+ * of bit 0 of ZZ_CONFIG_KEY_Z3_WRITE: when the card answers a Zorro III
+ * write to its memory. */
+enum zz_z3_write {
+	ZZ_Z3_WRITE_SAFE = 0, /* after the memory port has taken the write */
+	ZZ_Z3_WRITE_FAST = 1, /* when the write is handed to the memory port */
 };
 
 /* Effective boot decision for the Z3 Fast-RAM advertisement, set by
@@ -254,6 +268,10 @@ struct zz_config {
 
 	uint8_t cpu_clock_present;
 	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
+
+	uint8_t z3_write_present;
+	uint8_t z3_write_invalid;       /* a zorro3_write line had another value */
+	uint16_t z3_write;              /* enum zz_z3_write; zz_config_z3_write_boot() decides */
 
 	uint8_t fast_ram_present;
 	uint16_t fast_ram;              /* 0-1; advertisement is fail-closed */
@@ -386,6 +404,12 @@ int zz_config_fastram_enabled(void);
  * NUL-terminated text at buf[off] and returns the new length, or -1
  * when it does not fit. */
 int zz_config_emit_present_keys(char *buf, unsigned size, int off);
+
+/* The Zorro III memory write path to start with (enum zz_z3_write): the
+ * file's zorro3_write, else fast. Safe when a zorro3_write line had a value
+ * that is neither, and when the boot load could not read a file that may
+ * hold the key (media error or boot deadline). */
+uint16_t zz_config_z3_write_boot(void);
 
 
 /* ---- resumable reader steps (the audio-save live-file splice) ---- */

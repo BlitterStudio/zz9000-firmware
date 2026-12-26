@@ -455,6 +455,18 @@ static int apply_key(const char *key, const char *value) {
 		cfg.cpu_clock_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "zorro3_write")) {
+		if (token_eq(value, "fast")) cfg.z3_write = ZZ_Z3_WRITE_FAST;
+		else if (token_eq(value, "safe")) cfg.z3_write = ZZ_Z3_WRITE_SAFE;
+		else {
+			/* A line that asks for anything else must not leave
+			 * the card on the fast path. */
+			cfg.z3_write_invalid = 1;
+			return -1;
+		}
+		cfg.z3_write_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "fast_ram")) {
 		int v = parse_onoff(value);
 		if (v < 0) {
@@ -960,6 +972,20 @@ int zz_config_load_fastram(uint32_t deadline_ms, int mount_volume) {
 	return st == ZZ_CFG_LOAD_OK ? 0 : -1;
 }
 
+uint16_t zz_config_z3_write_boot(void) {
+	if (cfg.z3_write_invalid)
+		return ZZ_Z3_WRITE_SAFE;
+	if (cfg.z3_write_present)
+		return cfg.z3_write;
+	/* Nothing was parsed because the card or the file could not be
+	 * read in time: a `safe` line may be in it. */
+	if (!cfg.loaded &&
+	    (cfg.fastram_outcome == ZZ_FASTRAM_OUTCOME_MEDIA_ERR ||
+	     cfg.fastram_outcome == ZZ_FASTRAM_OUTCOME_TIMEOUT))
+		return ZZ_Z3_WRITE_SAFE;
+	return ZZ_Z3_WRITE_FAST;
+}
+
 int zz_config_fastram_reload_warm(uint32_t deadline_ms) {
 	static struct zz_config saved;
 	uint8_t fr_present, fr_invalid, fr_outcome;
@@ -1333,6 +1359,9 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			cfg.cpu_clock == CPU_CLOCK_AUTO ? "auto" :
 			cfg.cpu_clock == CPU_CLOCK_POWERSAVE ? "powersave" :
 			"performance");
+	if (cfg.z3_write_present)
+		EMIT("zorro3_write = %s\n",
+			cfg.z3_write == ZZ_Z3_WRITE_FAST ? "fast" : "safe");
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");
 	if (cfg.mac_present)

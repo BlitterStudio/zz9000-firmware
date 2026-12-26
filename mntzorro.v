@@ -734,6 +734,14 @@ module MNTZorro_v0_1_S00_AXI
   // issue #25: registered copy of slv_reg6[0]. The PS sets it once the Zynq is
   // up and the Z3 fast-RAM DDR window is ready, gating the fast-RAM autoconfig PIC.
   reg fastram_ready = 0;
+  // Zorro III memory writes have two paths, chosen by the PS in slv_reg6[1].
+  // 1 (fast): the strobes are read one clock after the first is seen, and
+  // DTACK goes out in the clock that posts the write to AXI. 0 (safe): the
+  // strobes are read a clock later and DTACK waits for the AXI handshake, as
+  // in every bitstream before this bit existed. The bit powers up as 0. A
+  // cycle keeps the path it found when it left Z3_IDLE.
+  reg z3_write_fast_req = 0;
+  reg z3_write_fast = 0;
 
   reg [15:0] z3_din_high_s2;
   reg [15:0] z3_din_low_s2;
@@ -1132,9 +1140,16 @@ module MNTZorro_v0_1_S00_AXI
   // older bitstreams read zero there and firmware must keep gamma off.
   // Bit 29 marks the formatter's scan-out format override (OP_COLORMODE
   // value 4, big-endian RGB 4-4-4-4); firmware must not send it without.
+  // Bit 28: slv_reg6[1] selects the Zorro III memory write path (see
+  // z3_write_fast). A bitstream without it has one path and ignores the bit.
+`ifdef ZORRO3
+  localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h10000000;
+`else
+  localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h00000000;
+`endif
   localparam [31:0] MNTZORRO_CAPABILITY_VALUE =
       (VCAP_DIAG_VARIANT_FASTRAM_2FE_BASE ? 32'h80000000 : 32'h00000000) |
-      32'h40000000 | 32'h20000000;
+      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS;
   // Raw sampler words immediately before the configured horizontal crop.
   // Host-visible direct-register offsets are 0x12e0 and 0x1300..0x13ff.
   localparam [15:0] VCAP_PRE_CROP_PROBE_META = 16'h02e0;
@@ -1258,6 +1273,7 @@ module MNTZorro_v0_1_S00_AXI
   localparam Z3_REGWRITE_PRE = 49;
   localparam Z3_REGREAD_PRE = 50;
   localparam Z3_WRITE_PRE2 = 51;
+  localparam WAIT_WRITE_DMA_Z3_FINALIZE = 52;
   localparam WAIT_READ_DMA_Z3 = 54;
   localparam WAIT_READ_DMA_Z3B = 55;
   localparam WAIT_READ_DMA_Z3C = 56;
@@ -1353,9 +1369,11 @@ module MNTZorro_v0_1_S00_AXI
   // Do not publish a subsequent request to ARM or issue m00 AR until all
   // previous writes have completed. AW/W can still be pending across reset.
   reg [3:0]  m00_write_outstanding = 0;
-  // A Zorro III memory write gets its DTACK when it is posted. If the fabric
-  // reset takes the posted write before its handshake, it is posted again
-  // when the reset ends; the Zorro cycle may be long over by then.
+  // On the fast path a Zorro III memory write gets its DTACK when it is
+  // posted. If the fabric reset takes the posted write before its handshake,
+  // it is posted again when the reset ends; the Zorro cycle may be long over
+  // by then. On the safe path the cycle is still waiting for the handshake
+  // and posts the write again itself.
 `ifdef ZORRO3
   reg m00_write_lost = 0;
 `else
@@ -3258,6 +3276,7 @@ module MNTZorro_v0_1_S00_AXI
             end else if (z3addr_in_ram && zorro_write) begin
               // write to memory
               slaven <= 1;
+              z3_write_fast <= z3_write_fast_req;
 
 `ifdef ZORRO_BUS_PROBE
               // experiments, when the write can be posted the moment its
@@ -3358,10 +3377,11 @@ module MNTZorro_v0_1_S00_AXI
           end else if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
             // Each strobe has its own synchroniser, and two of them can
             // resolve a clock apart. The state that reads all four comes at
-            // least one clock after the first is seen.
+            // least one clock after the first is seen: at once on the fast
+            // path, after Z3_WRITE_PRE2 on the safe one.
             // FIXME DMA temporarily disabled for FW2.0
 `ifndef VARIANT_FW20
-            if (z3_mapped_addr >= 'h2000)
+            if (z3_mapped_addr >= 'h2000 && z3_write_fast)
               zorro_state <= WAIT_WRITE_DMA_Z3;
             else
 `endif
@@ -3397,7 +3417,15 @@ module MNTZorro_v0_1_S00_AXI
 `endif
 
         Z3_WRITE_PRE2: begin
+          // FIXME DMA temporarily disabled for FW2.0
+`ifdef VARIANT_FW20
           zorro_state <= Z3_WRITE_UPPER;
+`else
+          if (z3_mapped_addr<'h2000)
+            zorro_state <= Z3_WRITE_UPPER;
+          else
+            zorro_state <= WAIT_WRITE_DMA_Z3;
+`endif
         end
 
         Z3_WRITE_UPPER: begin
@@ -3515,11 +3543,15 @@ module MNTZorro_v0_1_S00_AXI
             m00_axi_wdata_z3 <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;
-            // DTACK goes out with the post and does not wait for the AXI
-            // handshake: the write is in the m00 registers, and
+            // Fast path: DTACK goes out with the post and does not wait for
+            // the AXI handshake: the write is in the m00 registers, and
             // m00_write_can_post holds the next one back until AXI has
             // taken it. The bus master samples DTACK every 40 ns (A4000),
-            // and waiting for the handshake cost a whole step.
+            // and waiting for the handshake cost a whole step. The safe
+            // path waits for it.
+            if (!z3_write_fast)
+              zorro_state <= WAIT_WRITE_DMA_Z3_FINALIZE;
+            else
 `ifdef ZORRO_BUS_PROBE
             // experiment: DTACK later by bp_delay clocks
             if (bp_delay != 0) begin
@@ -3531,6 +3563,15 @@ module MNTZorro_v0_1_S00_AXI
               dtack <= 1;
               zorro_state <= Z3_ENDCYCLE;
             end
+          end
+        end
+
+        WAIT_WRITE_DMA_Z3_FINALIZE: begin
+          if (!m00_axi_aresetn)
+            zorro_state <= WAIT_WRITE_DMA_Z3;
+          else if (m00_write_transfer_done) begin
+            dtack <= 1;
+            zorro_state <= Z3_ENDCYCLE;
           end
         end
 
@@ -3979,7 +4020,10 @@ module MNTZorro_v0_1_S00_AXI
 `endif
 `ifdef ZORRO3
     if (!m00_axi_aresetn) begin
-      if (m00_axi_awvalid_z3 || m00_axi_wvalid_z3)
+      // not the write of a cycle that still waits for its handshake: that
+      // cycle returns to WAIT_WRITE_DMA_Z3 and posts it again
+      if ((m00_axi_awvalid_z3 || m00_axi_wvalid_z3) &&
+          zorro_state != WAIT_WRITE_DMA_Z3_FINALIZE)
         m00_write_lost <= 1;
     end else if (m00_write_lost) begin
       m00_axi_awvalid_z3 <= 1;
@@ -4036,6 +4080,7 @@ module MNTZorro_v0_1_S00_AXI
     eth_rx_frame_select <= slv_reg4;
     axi_reg5 <= slv_reg5[3:0]; // Amiga IRQ (bits 3:0 only are consumed)
     fastram_ready <= slv_reg6[0]; // issue #25: gate Z3 fast-RAM PIC on firmware readiness
+    z3_write_fast_req <= slv_reg6[1]; // Zorro III memory write path, 1 = fast
 
     if (video_control_axi) begin
       video_control_data <= video_control_data_axi;

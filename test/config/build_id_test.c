@@ -39,6 +39,15 @@ _Static_assert(ZZ9K_CPU_CLOCK_AUTO == CPU_CLOCK_AUTO &&
 _Static_assert(ZZ9K_CPU_CLOCK_LOW == CPU_CLOCK_LOW &&
                ZZ9K_CPU_CLOCK_DEEP == CPU_CLOCK_DEEP,
                "SDK and firmware CPU clock state bits differ");
+_Static_assert(ZZ_CONFIG_KEY_Z3_WRITE == 50, "Zorro III write path key");
+_Static_assert(ZZ9K_CFG_KEY_Z3_WRITE == ZZ_CONFIG_KEY_Z3_WRITE,
+               "SDK and firmware Zorro III write path keys differ");
+_Static_assert(REG_ZZ_Z3_WRITE == 0x140, "Zorro III write path register");
+_Static_assert(ZZ9K_REG_Z3_WRITE == REG_ZZ_Z3_WRITE,
+               "SDK and firmware Zorro III write path registers differ");
+_Static_assert(ZZ9K_Z3_WRITE_SAFE == ZZ_Z3_WRITE_SAFE &&
+               ZZ9K_Z3_WRITE_FAST == ZZ_Z3_WRITE_FAST,
+               "SDK and firmware Zorro III write paths differ");
 
 static int failures = 0;
 static int checks = 0;

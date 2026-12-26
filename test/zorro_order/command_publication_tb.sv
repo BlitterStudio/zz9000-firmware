@@ -251,9 +251,15 @@ module command_publication_tb;
   endtask
 
   reg [31:0] got;
+  bit fast = 0;                 // Zorro III memory writes take the fast path
   initial begin
     clocks(6); resetn = 1;
     clocks(18); configure();
+    // +Z3_WRITE_FAST: select the fast path as the firmware does, REG6 bit 1
+    if (Z3 && $test$plusargs("Z3_WRITE_FAST")) begin
+      fast = 1;
+      arm_write(5'h18, 32'h2);
+    end
 
     $display("Z%0d: command and doorbell with no write pending", Z3 ? 3 : 2);
     fork
@@ -317,11 +323,13 @@ module command_publication_tb;
 
     $display("Z%0d: warm reset between AW and W, then a command behind that write", Z3 ? 3 : 2);
     m_wready = 0;
-    // The reset ends this bus cycle. On Zorro II it never gets a DTACK of
-    // its own; a Zorro III write has its DTACK from the moment it is posted.
+    // The reset ends this bus cycle. On Zorro II and on the safe Zorro III
+    // path it never gets a DTACK of its own; a fast Zorro III write has its
+    // DTACK from the moment it is posted.
     z_start(DESC, 16'hfeed);
     wait (aws == 6); clocks(6);
-    if (!Z3 && dtack) $fatal(1, "Z2 DTACK while W is backpressured");
+    if (dtack != fast)
+      $fatal(1, "Z%0d %s while W is backpressured", Z3 ? 3 : 2, fast ? "no DTACK on the fast path" : "DTACK");
     niorst = 0; ncfgin = 0;
     z_release();
     m_wready = 1;

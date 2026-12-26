@@ -35,6 +35,14 @@
 /* Read direction of REG6: generation-2 host aperture acknowledgement. */
 #define MNTZORRO_APERTURE_ACK_STATUS 0xa5020001UL
 
+/* Write direction of REG6. The PS cannot read it back (the read direction
+ * is the acknowledgement above), so the firmware keeps what it wrote.
+ * Bit 0: the Zorro III Fast RAM DDR window is ready. Bit 1: Zorro III
+ * memory writes take the fast path, DTACK with the AXI post; clear, they
+ * wait for the AXI handshake. Bit 1 needs MNTZORRO_CAP_Z3_WRITE_PATHS. */
+#define MNTZORRO_CTRL6_FASTRAM_READY (1UL << 0)
+#define MNTZORRO_CTRL6_Z3_WRITE_FAST (1UL << 1)
+
 /* Read direction of REG7: low bits retain the Z2 aperture byte count; the
  * high bits are capability flags. Bit 31 is set only by a Z3 Fast-RAM image
  * whose host PIC lands at DDR 0x2fe00000. Old bitstreams return zero on Z3;
@@ -53,11 +61,18 @@
  * keeps ZZ_CONFIG_KEY_SCANOUT_FORMAT absent. */
 #define MNTZORRO_CAP_SCANOUT_FORMAT 0x20000000UL
 
+/* REG7 bit 28: the bitstream has both Zorro III memory write paths and
+ * REG6 bit 1 (MNTZORRO_CTRL6_Z3_WRITE_FAST) selects one. Zorro III variants
+ * set it. Zorro II variants and older bitstreams read zero here, have one
+ * write path and ignore the bit; firmware keeps ZZ_CONFIG_KEY_Z3_WRITE
+ * absent. */
+#define MNTZORRO_CAP_Z3_WRITE_PATHS 0x10000000UL
+
 /* Every REG7 capability bit. Add new REG7 capabilities here so they never
  * leak into the aperture size. */
 #define MNTZORRO_REG7_CAPABILITY_MASK \
 	(MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT | \
-	 MNTZORRO_CAP_SCANOUT_FORMAT)
+	 MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z3_WRITE_PATHS)
 
 /* The Z2 aperture byte count carried in a REG7 read (zero on Z3 and on
  * pre-generation-2 Z2 bitstreams). */

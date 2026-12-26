@@ -248,6 +248,11 @@ enum zz_reg_offsets {
    * ignored. Check ZZ_CONFIG_KEY_CPU_CLOCK first; it also reads the state
    * back. */
   REG_ZZ_CPU_CLOCK                 = 0x13C,
+  /* Zorro III memory write path, write 16-bit: an enum zz_z3_write value
+   * (0 = safe, 1 = fast); other values are ignored. It applies from the
+   * next bus cycle and is not stored. Check ZZ_CONFIG_KEY_Z3_WRITE first;
+   * it also reads the state back. */
+  REG_ZZ_Z3_WRITE                  = 0x140,
 };
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U

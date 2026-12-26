@@ -6,7 +6,9 @@
  *     bench takes at the pins, for memory writes, memory reads and every
  *     answered cycle;
  *   - a clear, and an Amiga reset clearing the control word;
- *   - the stock write path and each experimental one: every write reaches
+ *   - the probe counts cycles on the safe write path like any other;
+ *   - the stock write path, which is the fast path the firmware selects with
+ *     slv_reg6[1], and each experimental one: every write reaches
  *     DDR once with its own address, data and strobes, also when the master
  *     ends the cycle as early as it may; the gated path asserts DTACK with
  *     the strobes and not before, the early path before them;
@@ -286,6 +288,7 @@ module bus_probe_tb;
   initial begin
     dut.slv_reg0 = 0;
     dut.slv_reg4 = 3;
+    dut.slv_reg6 = 0;           // the safe write path, as at power-up
     repeat (20) @(posedge clk);
     dut.z3_ram_low = BOARD;
     dut.z3_confdone = 1;
@@ -294,6 +297,21 @@ module bus_probe_tb;
 
     expect_reg(CAP, 32'h5a425001, "capability");
     expect_reg(CTRL, 32'h00000000, "control after power-up");
+
+    // memory writes on the safe path
+    arm(CLASS_WR);
+    for (i = 0; i < 12; i = i + 1) begin
+      cycle(BOARD + MEM + i * 4, 0, 32'h5afe0000 + i, 2'b11, 10 + (i % 4) * 20, 40 + (i % 5) * 30);
+      note;
+    end
+    cycle(BOARD + MEM, 0, 32'h5afe2222, 2'b11, 10, 3000);   // its gap is too long to count
+    note;
+    control(CLASS_WR);
+    compare("memory writes, safe path");
+
+    // the rest runs on the fast path, the probe's stock path
+    dut.slv_reg6 = 2;
+    repeat (4) @(posedge clk);
 
     // memory writes, with reads and register cycles in between that the
     // class leaves out
