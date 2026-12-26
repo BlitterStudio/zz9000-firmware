@@ -179,6 +179,9 @@ environment variables change the implementation run:
 
 None of them bypasses the placement, CDC or timing checks.
 
+`ZZ9000_BUS_PROBE=1` adds the [Zorro III bus probe](docs/zorro-bus-probe.md)
+to a Zorro III bitstream. Such an image is for measurements, not for release.
+
 `build_bitstream.ps1 -AllowMarginalTiming` lowers the release slack floors to
 zero for a diagnostic bitstream; every path must still close. It requires
 `-OutputBitstream` outside `bootimage_work/`.
@@ -490,8 +493,8 @@ copy's `video_formatter.v`:
 ```
 
 The Zorro III bus bench runs in Verilator and the workflow runs it. It checks
-read-after-write ordering through the AXI port and that DTACK never leads the
-read data:
+read-after-write ordering through the AXI port, that DTACK never leads the
+read data, and the bus probe of a `ZORRO_BUS_PROBE` build:
 
 ```bash
 bash test/zorro_order/run_verilator.sh

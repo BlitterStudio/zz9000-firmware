@@ -1,0 +1,147 @@
+# Zorro III bus probe
+
+The bus probe is an optional part of the Zorro III fabric that times the bus
+cycles the card answers. It shows how much of a cycle the card takes and how
+much the Amiga takes, without a logic analyser. Release bitstreams do not
+contain it.
+
+## Build a bitstream with the probe
+
+Set `ZZ9000_BUS_PROBE=1` in the environment of `build_bitstream.ps1`,
+`build_bitstream.sh` or `build_timing_sweep.ps1`. `zz9000_project.tcl` then
+defines `ZORRO_BUS_PROBE` for `mntzorro.v` and prints
+`INFO: ZORRO_BUS_PROBE set`. The define has no effect in a Zorro II build.
+
+```powershell
+$env:ZZ9000_BUS_PROBE = '1'
+.\build_timing_sweep.ps1 -Variant zorro3-aga
+```
+
+A passing sweep updates `bootimage_work/variants/timing-qualification.json`.
+Do not commit that record or the bitstream of a probe build.
+
+## Registers
+
+The registers are in the fabric's register window, which starts 0x1000 into
+the board. All are 32 bits wide and read-only, except the control word.
+
+| Offset | Name | Contents |
+|---|---|---|
+| 0x500 | capability | `0x5a425001` when the probe is present |
+| 0x504 | control | Bits 15 to 0 are the control word. Bit 16 is set while a clear is running. |
+| 0x508 | cycles | Cycles counted. Counting stops at 16,777,216. |
+| 0x50c | gaps | Counted cycles that had the next cycle start less than 255 clocks after them |
+| 0x510 | strobe sum | Clocks from /FCS to the first data strobe, summed over the counted cycles |
+| 0x514 | DTACK sum | Clocks from /FCS to DTACK |
+| 0x518 | low sum | Clocks /FCS was low |
+| 0x51c | gap sum | Clocks from the end of a cycle to the next /FCS, over the cycles counted in `gaps` |
+| 0x520 | minima | One byte each, from the top: strobe, DTACK, low, gap. 0xff before the first cycle. |
+| 0x524 | maxima | The same four bytes |
+| 0x800 to 0xbfc | histograms | Four histograms of 64 longwords |
+
+A clock is 10 ns. The histograms are, in this order: /FCS low, /FCS to DTACK,
+DTACK to the end of the cycle, and the gap. Bin `n` counts the cycles that
+took `n` clocks, and bin 63 also takes every longer one.
+
+Write the control word as 16 bits at offset 0x504:
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0 | run | Count cycles |
+| 1 | clear | Zero the counters and histograms. Reads back as 0. |
+| 3 to 2 | class | 0 counts memory writes, 1 memory reads, 2 every cycle the card answers |
+| 4 | gate | Write path: DTACK from the strobe pins |
+| 6 | early | Write path: DTACK before the strobes |
+| 11 to 8 | delay | Write path: DTACK later by this many clocks |
+
+Memory means the board from offset 0x10000 up, and the Fast RAM board. The
+registers and the Ethernet, USB and boot ROM windows below that are only
+counted in class 2.
+
+A cycle is counted when the next cycle starts, because its gap is part of the
+record. The write that stops the probe therefore counts the last cycle of a
+run. A clear takes 256 clocks, and the write that clears the probe is never
+counted. Cycles that end while a clear is running are not counted either.
+
+## How the times relate to the pins
+
+The probe uses the signals as the bus state machine sees them. /FCS, the data
+strobes and DOE pass two synchroniser stages, so they arrive two clocks after
+the pin. DTACK is taken from the register that drives the pin, one clock
+after it changes, and only while DOE is high, because DOE gates DTACK at the
+pin.
+
+Times between two bus inputs are therefore exact to one clock: the strobe
+time, /FCS low and the gap. /FCS to DTACK reads about 15 ns shorter than at
+the pins, and DTACK to the end of the cycle about 15 ns longer.
+
+The `gate` and `early` write paths are the exception. Their DTACK at the pin
+follows a bus input: the strobes on `gate`, DOE on `early`, because the DTACK
+register is set before DOE rises. The probe sees both two clocks late like
+/FCS, so both DTACK figures are then exact to one clock.
+
+## Experimental write paths
+
+The stock path for a write to card memory waits for a data strobe and one
+more clock, hands the write to the AXI port, and asserts DTACK in that same
+clock. The bench `test/zorro_order/bus_probe_tb.sv` measures 90 ns from /FCS
+to DTACK at the pins for it, with a master that asserts DOE 40 ns and its
+strobes 45 ns after /FCS.
+
+The control word can change that path for measurements:
+
+- `gate` drives DTACK at the pin straight from the data strobe pins, without
+  a clock, once the address is decoded and the AXI port can take a write. In
+  the bench DTACK comes with the strobes.
+- `early` asserts DTACK as soon as the address is decoded, when the AXI port
+  can take a write. DOE gates it at the pin, so the master has it before its
+  strobes.
+- `delay` holds DTACK back on the stock path. A sweep over it shows the step
+  at which the Amiga samples DTACK.
+
+On `gate` and `early` the master can end the cycle before the card has seen
+the strobes. The card then takes the data at the first strobe and posts it
+one clock later, even if /FCS is high again by then.
+
+These paths are for measurement on one machine. They have not been tested
+against other bus controllers. An Amiga reset clears the control word, which
+puts the stock path back.
+
+## Use it from the Amiga
+
+`test/bus_probe/zz9k-busprobe.c` controls the probe and prints its figures:
+
+```sh
+m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe test/bus_probe/zz9k-busprobe.c
+```
+
+```text
+zz9k-busprobe arm w            ; clear, then count memory writes
+GLBench TEST=mem.card.write    ; or any other program that writes to the card
+zz9k-busprobe report           ; stop counting and print
+```
+
+`arm` takes `w`, `r` or `a` for the class, followed by any of the path words
+`gate`, `early` and `delay=N`. `path` sets the write path without
+counting, and `zz9k-busprobe path` alone puts the stock path back. `report`
+prints the mean, minimum and maximum of each time in nanoseconds, the mean
+cycle with the transfer rate it gives at four bytes a cycle, and the bins of
+each histogram that are not empty.
+
+`zz9k-busprobe verify` checks a write path for lost or misplaced data. It
+allocates an off-screen Picasso96 bitmap on the card, writes 64 KB as
+longwords, as bytes in both directions, as words at even and odd addresses,
+as longwords at every address modulo 4 and as a byte, a word and a longword
+in turn, and reads every byte back after each pass. Set the path first, with
+`arm` or `path`. It needs a Picasso96 Workbench, and it also runs on a
+bitstream without the probe, where it checks the stock path.
+
+## Bench
+
+`test/zorro_order/run_verilator.sh` builds `bus_probe_tb` with the define. It
+compares every counter and histogram with the times it takes at the pins,
+checks that each write path delivers every write once with its address, data
+and strobes, also when the master ends the cycle after the shortest strobe,
+and that an Amiga reset clears the control word. It also checks the stock
+path's fabric reset rule: a write that the reset takes after its DTACK and
+before its AXI handshake is posted again when the reset ends.

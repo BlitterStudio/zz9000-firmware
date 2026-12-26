@@ -317,10 +317,11 @@ module command_publication_tb;
 
     $display("Z%0d: warm reset between AW and W, then a command behind that write", Z3 ? 3 : 2);
     m_wready = 0;
-    // The reset ends this bus cycle; it never gets a DTACK of its own.
+    // The reset ends this bus cycle. On Zorro II it never gets a DTACK of
+    // its own; a Zorro III write has its DTACK from the moment it is posted.
     z_start(DESC, 16'hfeed);
     wait (aws == 6); clocks(6);
-    if (dtack) $fatal(1, "Z%0d DTACK while W is backpressured", Z3 ? 3 : 2);
+    if (!Z3 && dtack) $fatal(1, "Z2 DTACK while W is backpressured");
     niorst = 0; ncfgin = 0;
     z_release();
     m_wready = 1;
