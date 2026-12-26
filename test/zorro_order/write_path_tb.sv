@@ -12,15 +12,22 @@
  *     arrives when AXI takes it, and the next write waits for that;
  *   - with an AXI port that takes a write at once, the fast path answers
  *     exactly two clocks earlier;
- *   - a cycle that started on the safe path stays on it when the path
- *     changes under it;
- *   - a fabric reset that takes a write before its handshake: on the safe
- *     path the waiting cycle posts it again and only then gets its DTACK, on
- *     the fast path it is posted again after the cycle. Once either way;
+ *   - the two strobe pairs of a longword need not arrive together: the fast
+ *     path takes all four when they are less than one clock apart, the safe
+ *     path when they are less than two;
+ *   - a change of path applies to a cycle the fabric has not taken up yet,
+ *     in either direction, and leaves alone a cycle that waits for its
+ *     strobes or for AXI;
+ *   - a fabric reset that takes a write before its handshake, or between
+ *     its address and its data handshake: on the safe path the waiting
+ *     cycle posts it again and only then gets its DTACK, on the fast path
+ *     it is posted again after the cycle. Once either way;
  *   - an Amiga reset leaves the path as it is;
- *   - with the path, AXI backpressure and fabric resets all changing at
- *     random under a stream of writes, no write is lost, doubled or
- *     reordered, and no safe cycle gets its DTACK before its handshake.
+ *   - with the path, the backpressure on either AXI channel and fabric
+ *     resets all changing at random under a stream of writes, no write is
+ *     lost, doubled or reordered, and every cycle is one of the two paths.
+ * The bench tells the paths apart by what it sees: when a cycle gets its
+ * DTACK, DDR has the write (safe) or all but that one (fast).
  * The result line prints /FCS to DTACK at the pins for both paths.
  *
  * +TRACE prints when each safe write got its DTACK and when DDR took it.
@@ -51,7 +58,9 @@ module write_path_tb;
   reg rvalid = 0, rlast = 0, bvalid = 0;
   reg aresetn = 1;              // the fabric reset
   reg hold = 0;                 // stall the m00 write address and data channels
-  wire wr_ready = !hold && aresetn;
+  reg hold_aw = 0, hold_w = 0;  // or one of them
+  wire aw_ready = !hold && !hold_aw && aresetn;
+  wire w_ready = !hold && !hold_w && aresetn;
 
   MNTZorro_v0_1_S00_AXI dut (
     .ZORRO_ADDR(zaddr), .ZORRO_DATA(zdata), .ZORRO_NBGN(1'b1), .ZORRO_READ(zread),
@@ -61,8 +70,8 @@ module write_path_tb;
     .ZORRO_C28D(1'b0), .ZORRO_NDTACK(dtack),
     .ZORRO_DATADIR(datadir), .ZORRO_ADDRDIR(addrdir),
     .m00_axi_aclk(clk), .m00_axi_aresetn(aresetn),
-    .m00_axi_awready(wr_ready), .m00_axi_awvalid(awvalid), .m00_axi_awaddr(awaddr),
-    .m00_axi_wready(wr_ready), .m00_axi_wvalid(wvalid), .m00_axi_wdata(wdata), .m00_axi_wstrb(wstrb),
+    .m00_axi_awready(aw_ready), .m00_axi_awvalid(awvalid), .m00_axi_awaddr(awaddr),
+    .m00_axi_wready(w_ready), .m00_axi_wvalid(wvalid), .m00_axi_wdata(wdata), .m00_axi_wstrb(wstrb),
     .m00_axi_bresp(2'b00), .m00_axi_bvalid(bvalid), .m00_axi_bready(bready),
     .m00_axi_arready(1'b1), .m00_axi_araddr(araddr), .m00_axi_arlen(arlen), .m00_axi_arvalid(arvalid),
     .m00_axi_rdata(rdata), .m00_axi_rresp(2'b00), .m00_axi_rlast(rlast), .m00_axi_rvalid(rvalid),
@@ -109,22 +118,38 @@ module write_path_tb;
   end
 
   // -- m00 write slave: every write it takes, in order -------------------------
-  // A fabric reset drops the responses it still owed, as the interconnect does.
+  // The address and the data channel are taken on their own; a write is in
+  // DDR when it has both. A fabric reset drops half a write and the
+  // responses still owed, as the interconnect does.
   localparam integer LOG = 4096;
   integer w_count = 0, w_owed = 0;
   reg [31:0] log_addr [0:LOG-1], log_data [0:LOG-1];
   reg [3:0] log_strb [0:LOG-1];
   reg trace = 0;
   time t_fall = 0;
+  reg aw_got = 0, w_got = 0;
+  reg [31:0] got_addr = 0, got_data = 0;
+  reg [3:0] got_strb = 0;
   always @(posedge clk) begin
     bvalid <= 0;
-    if (!aresetn) w_owed = 0;
-    else if (w_owed > 0 && !bvalid) begin bvalid <= 1; w_owed = w_owed - 1; end
-    if (awvalid && wr_ready) begin
-      if (!wvalid) fail("AW without W");
-      log_addr[w_count % LOG] = awaddr; log_data[w_count % LOG] = wdata; log_strb[w_count % LOG] = wstrb;
-      if (trace) $display("T ddr %0d %0d", w_count, $time - t_fall);
-      w_count = w_count + 1; w_owed = w_owed + 1;
+    if (!aresetn) begin
+      w_owed = 0; aw_got = 0; w_got = 0;
+    end else begin
+      if (w_owed > 0 && !bvalid) begin bvalid <= 1; w_owed = w_owed - 1; end
+      if (awvalid && aw_ready) begin
+        if (aw_got) fail("a second address before the data of the write ahead of it");
+        aw_got = 1; got_addr = awaddr;
+      end
+      if (wvalid && w_ready) begin
+        if (w_got) fail("a second data beat before the address of the write ahead of it");
+        w_got = 1; got_data = wdata; got_strb = wstrb;
+      end
+      if (aw_got && w_got) begin
+        log_addr[w_count % LOG] = got_addr; log_data[w_count % LOG] = got_data; log_strb[w_count % LOG] = got_strb;
+        if (trace) $display("T ddr %0d %0d", w_count, $time - t_fall);
+        w_count = w_count + 1; w_owed = w_owed + 1;
+        aw_got = 0; w_got = 0;
+      end
     end
   end
 
@@ -132,15 +157,18 @@ module write_path_tb;
   integer c_dtack = 0;          // /FCS to DTACK of the last cycle at the pins, ns
   reg [31:0] pins = 0;
   integer phase = 0;
+  integer skew = 0;             // ns the lower strobes come after the upper ones
+  integer ds_late = 0;          // ns the strobes come later than usual
 
   // One cycle. strobes: 2'b11 a longword, 2'b10 the upper word, 2'b01 the
   // lower. The master ends the cycle react ns after DTACK, but holds its
   // strobes 40 ns at least, and starts the next address phase gap ns later.
   task cycle(input [31:0] a, input rd, input [31:0] value, input [1:0] strobes,
              input integer react, input integer gap);
-    integer t;
+    integer t, lag;
     time t_ds;
     begin
+      lag = (skew < 0) ? -skew : skew;
       phase = (phase + 3) % 10;
       #(phase);
       za = {a[23:2], 1'b0}; zd = {a[31:24], 8'h00}; za_oe = 1; zd_oe = 1; zread = rd;
@@ -148,8 +176,15 @@ module write_path_tb;
       #30 begin za_oe = 0; zd_oe = 0; end
       if (!rd) begin za = {value[15:0], 7'b0}; zd = value[31:16]; za_oe = 1; zd_oe = 1; end
       #10 doe = 1;
-      #5 begin nds_hi = !strobes[1]; nds_lo = !strobes[0]; end
+      #(5 + ds_late);
       t_ds = $time;
+      if (skew >= 0) begin
+        nds_hi = !strobes[1];
+        #(lag) nds_lo = !strobes[0];
+      end else begin
+        nds_lo = !strobes[0];
+        #(lag) nds_hi = !strobes[1];
+      end
       for (t = 0; t < 4000 && !dtack; t = t + 1) #1;
       if (!dtack) fail("no DTACK");
       c_dtack = $time - t_fall;
@@ -165,21 +200,20 @@ module write_path_tb;
   integer sent = 0, checked = 0;
   reg [31:0] exp_addr [0:LOG-1], exp_data [0:LOG-1];
   reg [3:0] exp_strb [0:LOG-1];
-  // While a memory write is on the bus: the writes DDR must hold by the time
-  // a safe cycle gets its DTACK. The cycle's own path is the fabric's latch.
-`ifdef WRITE_PATH_REFERENCE
-  wire cycle_fast = 0;
-`else
-  wire cycle_fast = dut.z3_write_fast;
-`endif
+  // While a memory write is on the bus, want_count is the number of writes
+  // driven so far, this one included. At its DTACK a safe cycle has its
+  // write in DDR. A fast cycle has not, because DTACK goes out in the clock
+  // that posts the write, but it has every write before it. Anything else
+  // is neither path.
   integer want_count = -1, safe_seen = 0, fast_seen = 0;
+  reg last_fast = 0;            // the path the last write was seen on
   always @(posedge dtack) if (want_count >= 0) begin
-    if (cycle_fast) fast_seen = fast_seen + 1;
-    else begin
-      safe_seen = safe_seen + 1;
-      if (w_count != want_count)
-        fail($sformatf("safe write %0d has its DTACK with %0d writes in DDR", want_count - 1, w_count));
-    end
+    if (w_count == want_count) begin
+      safe_seen = safe_seen + 1; last_fast = 0;
+    end else if (w_count == want_count - 1) begin
+      fast_seen = fast_seen + 1; last_fast = 1;
+    end else
+      fail($sformatf("write %0d has its DTACK with %0d writes in DDR", want_count - 1, w_count));
   end
 
   task write_to(input [31:0] off, input [31:0] phys, input [31:0] value, input [1:0] strobes,
@@ -244,6 +278,7 @@ module write_path_tb;
       for (i = 0; i < 16; i = i + 1) begin
         write(MEM + i * 4, 32'h13570000 + i * 32'h01010101 + bits, 2'b11, 15, 50);
         sum = sum + c_dtack;
+        if (last_fast != (bits == FAST)) fail({what, ": the write took the other path"});
       end
       write(MEM + 32'h100, 32'hcafe0000, 2'b10, 15, 50);
       write(MEM + 32'h104, 32'h0000f00d, 2'b01, 15, 50);
@@ -258,6 +293,97 @@ module write_path_tb;
     end
   endtask
 
+  // Longwords whose strobe pairs arrive up to limit ns apart, either pair
+  // first, ten of each so that every phase against the clock comes up.
+  task skewed_writes(input integer limit, input string what);
+    integer s, i;
+    begin
+      for (s = -limit; s <= limit; s = s + 1) begin
+        skew = s;
+        for (i = 0; i < 10; i = i + 1)
+          write(MEM + 32'h400 + i * 4, 32'h5ce70000 + (s + 32) * 32'h00000101 + i * 32'h01000000,
+                2'b11, 15, 50);
+      end
+      skew = 0;
+      settle(what);
+    end
+  endtask
+
+  // A fabric reset after one of the two channels has taken its half of a
+  // write and before the other has. aw_first: the address went first.
+  integer had;
+  task reset_between_channels(input aw_first, input [31:0] off, input [31:0] value, input string what);
+    begin
+      had = w_count;
+      if (aw_first) hold_w = 1; else hold_aw = 1;
+      fork
+        write(off, value, 2'b11, 15, 50);
+        begin
+          wait (aw_first ? aw_got : w_got);
+          repeat (3) @(posedge clk);
+          @(negedge clk) aresetn = 0;
+          repeat (3) @(negedge clk);
+          aresetn = 1;
+          repeat (6) @(negedge clk);
+          if (w_count != had) fail({what, ": half a write reached DDR"});
+          hold_aw = 0; hold_w = 0;
+        end
+      join
+      settle(what);
+    end
+  endtask
+
+  // The path changes from one to the other around a cycle, at every phase
+  // against the clock. A change before /FCS falls, or 5 ns after, reaches
+  // the fabric before it takes the cycle up, and the cycle uses the new
+  // path. With strobes that come 100 ns late, a change 100 ns after /FCS
+  // finds the cycle waiting for them, and it stays on the old path: it is
+  // seen on that path, and over the ten phases it gets its DTACK exactly
+  // when ten such cycles without a change do.
+  task switch_checks(input [31:0] from, input [31:0] to, input string what);
+    integer i, late_plain, late_changed;
+    begin
+      late_plain = 0; late_changed = 0;
+      ds_late = 100;
+      for (i = 0; i < 10; i = i + 1) begin
+        set_path(from);
+        write(MEM + 32'h5c0 + i * 4, 32'h5c070000 + i, 2'b11, 15, 50);
+        late_plain = late_plain + c_dtack;
+      end
+      ds_late = 0;
+      for (i = 0; i < 10; i = i + 1) begin
+        set_path(from);
+        dut.slv_reg6 = to;
+        write(MEM + 32'h500 + i * 4, 32'h5c170000 + i, 2'b11, 15, 50);
+        if (last_fast != (to == FAST))
+          fail({what, ": a change before /FCS did not reach the cycle"});
+
+        set_path(from);
+        fork
+          write(MEM + 32'h540 + i * 4, 32'h5c270000 + i, 2'b11, 15, 50);
+          begin @(negedge nfcs); #5 dut.slv_reg6 = to; end
+        join
+        if (last_fast != (to == FAST))
+          fail({what, ": a change 5 ns after /FCS did not reach the cycle"});
+
+        set_path(from);
+        ds_late = 100;
+        fork
+          write(MEM + 32'h580 + i * 4, 32'h5c370000 + i, 2'b11, 15, 50);
+          begin @(negedge nfcs); #100 dut.slv_reg6 = to; end
+        join
+        ds_late = 0;
+        late_changed = late_changed + c_dtack;
+        if (last_fast != (from == FAST))
+          fail({what, ": a change moved a cycle that was waiting for its strobes"});
+      end
+      if (late_changed != late_plain)
+        fail($sformatf("%s: ten cycles that waited for their strobes took %0d ns to DTACK with a change, %0d without",
+                       what, late_changed, late_plain));
+      settle(what);
+    end
+  endtask
+
   // -- random load -------------------------------------------------------------------
   reg storm = 0, storm_resets = 0;
   reg [31:0] r_hold = 32'h2026c0de, r_path = 32'h0badcafe, r_reset = 32'h5eed1234, r_main = 32'h13572468;
@@ -265,15 +391,20 @@ module write_path_tb;
     wait (storm);
     r_hold = xs(r_hold);
     repeat (1 + r_hold[7:4] % 10) @(negedge clk);
-    hold = 1;
+    case (r_hold[9:8])
+      2'd0: hold = 1;
+      2'd1: hold_aw = 1;
+      2'd2: hold_w = 1;
+      default: begin hold_aw = 1; @(negedge clk); hold_w = 1; end
+    endcase
     repeat (r_hold[2:0]) @(negedge clk);
-    hold = 0;
+    hold = 0; hold_aw = 0; hold_w = 0;
   end
   always begin
     wait (storm);
     r_path = xs(r_path);
     #(30 + r_path[12:4] % 370);
-    dut.slv_reg6 = dut.slv_reg6 ^ FAST;
+    @(negedge clk) dut.slv_reg6 = dut.slv_reg6 ^ FAST;
   end
   always begin
     wait (storm_resets);
@@ -302,7 +433,7 @@ module write_path_tb;
     end
   endtask
 
-  integer d_safe, d_fast, had;
+  integer d_safe, d_fast;
   initial begin
     dut.slv_reg0 = 0;
     dut.slv_reg4 = 3;
@@ -358,6 +489,9 @@ module write_path_tb;
     settle("safe path, fabric reset");
     write(MEM + 32'h314, 32'h0badf00d, 2'b11, 15, 50);
     settle("safe path, write after a fabric reset");
+    reset_between_channels(1, MEM + 32'h318, 32'h5afea001, "safe path, fabric reset after the address");
+    reset_between_channels(0, MEM + 32'h31c, 32'h5afed001, "safe path, fabric reset after the data");
+    skewed_writes(2 * CLK - 1, "safe path, strobes up to 19 ns apart");
     trace = 0;
 `ifdef WRITE_PATH_REFERENCE
     if (errors != 0) $fatal(1, "the reference RTL fails the safe path checks");
@@ -369,6 +503,7 @@ module write_path_tb;
     path_writes(FAST, "fast path", d_fast);
     if (d_safe != d_fast + 2 * CLK)
       fail($sformatf("/FCS to DTACK: safe %0d ns, fast %0d ns, want two clocks between them", d_safe, d_fast));
+    skewed_writes(CLK - 1, "fast path, strobes up to 9 ns apart");
 
     hold = 1;
     had = w_count;
@@ -400,6 +535,12 @@ module write_path_tb;
     settle("fast path, fabric reset");
     write(MEM + 32'h324, 32'h0badf00d, 2'b11, 15, 50);
     settle("fast path, write after a fabric reset");
+    reset_between_channels(1, MEM + 32'h328, 32'hfa57a001, "fast path, fabric reset after the address");
+    reset_between_channels(0, MEM + 32'h32c, 32'hfa57d001, "fast path, fabric reset after the data");
+
+    switch_checks(SAFE, FAST, "safe to fast");
+    switch_checks(FAST, SAFE, "fast to safe");
+    set_path(FAST);
 
     // an Amiga reset leaves the path as it is
     niorst = 0; #300 niorst = 1; #300;
@@ -418,7 +559,7 @@ module write_path_tb;
     random_writes(600, 1, "random path and backpressure");
     storm = 0;
     repeat (40) @(negedge clk);
-    hold = 0;
+    hold = 0; hold_aw = 0; hold_w = 0;
     settle("random path and backpressure");
 
     // and so does the fabric reset
@@ -426,7 +567,7 @@ module write_path_tb;
     random_writes(1200, 0, "random path, backpressure and fabric resets");
     storm = 0; storm_resets = 0;
     repeat (500) @(negedge clk);
-    hold = 0; aresetn = 1;
+    hold = 0; hold_aw = 0; hold_w = 0; aresetn = 1;
     settle("random path, backpressure and fabric resets");
 
     if (errors != 0) begin
