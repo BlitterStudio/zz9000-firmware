@@ -98,36 +98,76 @@ static void m_fill(ULONG x, ULONG y, ULONG w, ULONG h, UBYTE pen, int invert)
             model[j * CW + i] = invert ? (UBYTE) ~model[j * CW + i] : pen;
 }
 
-/* One random drawing call, on the screen and in the model. */
-static void check_op(void)
+/* The corners of the rectangle the last call drew: where a call that is
+ * still being drawn is most likely to show. */
+static ULONG last_x0, last_y0, last_x1, last_y1;
+static UBYTE got0, got1, put0, put1;
+
+/* What the 68k does with the two corners as soon as the drawing call has
+ * returned, before the model is brought up to date (that takes milliseconds
+ * and would hide a late drawing): 1 reads them through graphics.library, 2
+ * writes them with the bitmap locked. */
+static void after_draw(int what)
+{
+    struct RenderInfo ri;
+    LONG lock;
+
+    if (what == 1)
+    {
+        got1 = (UBYTE) ReadPixel(rp, last_x1, last_y1);
+        got0 = (UBYTE) ReadPixel(rp, last_x0, last_y0);
+    }
+    else if (what == 2 && (lock = p96LockBitMap(rp->BitMap, (UBYTE *) &ri, sizeof(ri))))
+    {
+        ((UBYTE *) ri.Memory)[last_y1 * ri.BytesPerRow + last_x1] = put1;
+        ((UBYTE *) ri.Memory)[last_y0 * ri.BytesPerRow + last_x0] = put0;
+        p96UnlockBitMap(rp->BitMap, lock);
+    }
+}
+
+/* One random drawing call, on the screen and in the model. last: a fill,
+ * invert or copy of nearly the full screen, the kind that takes the card
+ * longest, followed at once by after_draw(last). */
+static void check_op(int last)
 {
     ULONG w, h, x, y, dx, dy, i, j;
     UBYTE pen = (UBYTE) (rnd(255) + 1);
-    int big = rnd(4) == 0;
+    int big = last || rnd(4) == 0;
 
-    w = big ? 200 + rnd(440) : 1 + rnd(64);
-    h = big ? 150 + rnd(330) : 1 + rnd(48);
+    w = last ? 500 + rnd(141) : big ? 200 + rnd(440) : 1 + rnd(64);
+    h = last ? 380 + rnd(101) : big ? 150 + rnd(330) : 1 + rnd(48);
     x = rnd(CW - w + 1);
     y = rnd(CH - h + 1);
-    switch (rnd(6))
+    last_x0 = x;
+    last_y0 = y;
+    last_x1 = x + w - 1;
+    last_y1 = y + h - 1;
+    switch (last ? rnd(4) : rnd(6))
     {
     case 0:
     case 1:
         SetDrMd(rp, JAM1);
         SetAPen(rp, pen);
         RectFill(rp, x, y, x + w - 1, y + h - 1);
+        after_draw(last);
         m_fill(x, y, w, h, pen, 0);
         break;
     case 2:
         SetDrMd(rp, COMPLEMENT);
         RectFill(rp, x, y, x + w - 1, y + h - 1);
+        after_draw(last);
         SetDrMd(rp, JAM1);
         m_fill(x, y, w, h, 0, 1);
         break;
     case 3:
         dx = rnd(CW - w + 1);
         dy = rnd(CH - h + 1);
+        last_x0 = dx;
+        last_y0 = dy;
+        last_x1 = dx + w - 1;
+        last_y1 = dy + h - 1;
         ClipBlit(rp, x, y, rp, dx, dy, w, h, 0xc0);
+        after_draw(last);
         for (j = 0; j < h; j++)
             memcpy(copy_tmp + j * w, model + (y + j) * CW + x, w);
         for (j = 0; j < h; j++)
@@ -195,10 +235,20 @@ static int check(ULONG rounds)
     SetRast(rp, 0);
     for (round = 0; round < rounds && bad < 8; round++)
     {
-        for (n = 1 + rnd(12); n; n--)
-            check_op();
-        /* single pixels through graphics.library, at once */
-        for (i = 0; i < 16 && bad < 8; i++)
+        for (n = rnd(12); n; n--)
+            check_op(0);
+        /* a large call whose corners are read the moment it returns */
+        check_op(1);
+        pixels += 2;
+        if (got1 != model[last_y1 * CW + last_x1] || got0 != model[last_y0 * CW + last_x0])
+        {
+            printf("round %lu: read at once, corners (%lu,%lu) and (%lu,%lu) are %lu and %lu, expected %lu and %lu\n", round,
+                   last_x0, last_y0, last_x1, last_y1, (ULONG) got0, (ULONG) got1,
+                   (ULONG) model[last_y0 * CW + last_x0], (ULONG) model[last_y1 * CW + last_x1]);
+            bad++;
+        }
+        /* single pixels through graphics.library, anywhere */
+        for (i = 0; i < 14 && bad < 8; i++)
         {
             x = rnd(CW);
             y = rnd(CH);
@@ -210,9 +260,15 @@ static int check(ULONG rounds)
                 bad++;
             }
         }
-        check_op();
-        /* then the bitmap itself: write a few pixels as an application with
-         * the bitmap locked would, and compare everything every 8th round */
+        /* a large call whose corners the 68k writes the moment it returns,
+         * as an application with the bitmap locked would: a fill that
+         * arrives afterwards covers them */
+        put0 = (UBYTE) (round + 101);
+        put1 = (UBYTE) (round + 102);
+        check_op(2);
+        model[last_y0 * CW + last_x0] = put0;
+        model[last_y1 * CW + last_x1] = put1;
+        /* then a few more pixels, and everything compared every 8th round */
         lock = p96LockBitMap(rp->BitMap, (UBYTE *) &ri, sizeof(ri));
         if (!lock)
         {
