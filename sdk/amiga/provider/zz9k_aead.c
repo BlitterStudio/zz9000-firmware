@@ -3,18 +3,18 @@
  * ChaCha20-Poly1305).
  *
  * These wrap the SDK's one-shot AEAD primitives behind OpenSSL's streaming
- * cipher interface. Because AEAD ciphers report a block size of 1, EVP gives
- * the data update() a full-size output buffer but the final() a zero-size one
- * (see crypto/evp/evp_enc.c), so the whole record is processed in the data
- * update() and final() only completes the tag. AAD arrives in update() calls
- * with out == NULL and is accumulated; the data arrives in a single update()
- * with out != NULL (the TLS record pattern). For decryption the tag must be
- * set (via set_ctx_params) before the data update, which is how the TLS
- * receive path drives an AEAD cipher.
+ * cipher interface. AAD arrives in update() calls with out == NULL and is
+ * accumulated. A caller does not say whether a data update() is the whole
+ * message, so the first one is tried as a whole message on the card, when it
+ * is large enough and, for decryption, the tag is already set. TLS records and
+ * whole SSH packets take that path. Everything else runs as a stream in a
+ * default-provider context: small first updates, a tag set after the data, a
+ * first update whose tag does not match (it may be only part of the message),
+ * and an encryption that turns out to continue after the first update, which
+ * is replayed from the saved plaintext.
  *
- * zz9k_prov_aead() is the single offload hook: on the Amiga it will route to
- * zz9k_crypto_aead / zz9k_crypto_aead_batch; here and on the host it uses the
- * SDK software reference.
+ * zz9k_aead_accelerated() is the single offload hook. The host build has no
+ * card and uses the SDK software reference in its place.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -42,6 +42,14 @@ enum {
   ZZ9K_AEAD_AES128_GCM = 0,
   ZZ9K_AEAD_AES256_GCM,
   ZZ9K_AEAD_CHACHA20_POLY1305
+};
+
+/* Where the current message is. */
+enum {
+  ZZ9K_AEAD_PHASE_AAD = 0,  /* no data yet */
+  ZZ9K_AEAD_PHASE_WHOLE,    /* the first data update ran as a whole message */
+  ZZ9K_AEAD_PHASE_STREAM,   /* the data goes through ctx->soft */
+  ZZ9K_AEAD_PHASE_FINAL     /* finished; the next message needs a new IV */
 };
 
 #define ZZ9K_AEAD_IVLEN  12
@@ -76,10 +84,18 @@ typedef struct {
   int have_key;
   int have_iv;
   int tag_set;
-  int done;             /* the single data update has been processed */
+  int phase;
   unsigned char *aad;
   size_t aadlen;
   size_t aadcap;
+  /* Plaintext of the first update of an encryption that ran as a whole
+   * message, kept in case more data follows. */
+  unsigned char *saved;
+  size_t savedlen;
+  size_t savedcap;
+  EVP_CIPHER_CTX *soft; /* default-provider context, kept across messages */
+  int soft_keyed;       /* soft holds the current key for soft_enc */
+  int soft_enc;
   /* TLS 1.2 record-layer state, driven by libssl through
    * EVP_CTRL_AEAD_SET_IV_FIXED / EVP_CTRL_AEAD_TLS1_AAD. For GCM `tls_iv` is
    * the working 12-byte nonce (4-byte salt + 8-byte invocation field,
@@ -93,7 +109,6 @@ typedef struct {
   int tls_aad_set;
 } ZZ9K_AEAD_CTX;
 
-#ifdef ZZ9K_PROVIDER_OFFLOAD
 /* EVP algorithm name for a zz9k AEAD id, used to fetch the software cipher. */
 static const char *zz9k_aead_evp_name(int alg)
 {
@@ -105,6 +120,7 @@ static const char *zz9k_aead_evp_name(int alg)
   }
 }
 
+#ifdef ZZ9K_PROVIDER_OFFLOAD
 /* The record-size offload threshold, read once from ENV:ZZ9K_AEAD_OFFLOAD_MIN
  * (bytes) so the crossover can be retuned on hardware without a rebuild;
  * defaults to the measured ZZ9K_AEAD_OFFLOAD_MIN_BYTES. getenv on AmigaOS hits
@@ -120,6 +136,7 @@ static size_t zz9k_aead_offload_min(void)
   }
   return (size_t)cached;
 }
+#endif /* ZZ9K_PROVIDER_OFFLOAD */
 
 /* One-shot AEAD through the default (AmiSSL software) provider, pinned with
  * "provider=default" so the fetch cannot bridge back into this provider. This
@@ -183,16 +200,34 @@ done:
   EVP_CIPHER_free(cipher);
   return ok;
 }
-#endif /* ZZ9K_PROVIDER_OFFLOAD */
 
-/* One-shot AEAD over a whole record. `tag` is an output for encrypt and an
- * input for decrypt. Returns 1 on success (decrypt: tag valid), 0 otherwise. */
-static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
-                          size_t keylen, const unsigned char *iv,
-                          const unsigned char *aad, size_t aadlen,
-                          const unsigned char *in, size_t inlen,
-                          unsigned char *out, unsigned char *tag,
-                          ZZ9K_PROV_CTX *provctx)
+/* Whether a message of `inlen` bytes should go to the card. */
+static int zz9k_aead_can_accelerate(int alg, size_t inlen,
+                                    ZZ9K_PROV_CTX *provctx)
+{
+#ifdef ZZ9K_PROVIDER_OFFLOAD
+  return inlen >= zz9k_aead_offload_min() &&
+         ZZ9K_PROV_CAN_OFFLOAD_SERVICE(provctx) &&
+         (alg == ZZ9K_AEAD_CHACHA20_POLY1305 ||
+          ZZ9K_PROV_CAN_OFFLOAD(provctx, ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM));
+#else
+  (void)alg;
+  (void)inlen;
+  (void)provctx;
+  return 1;
+#endif
+}
+
+/* One-shot AEAD over a whole message on the card (host build: the software
+ * reference). `tag` is an output for encrypt and an input for decrypt. Returns
+ * 1 on success (decrypt: tag valid). On 0 `out` is untouched, so the caller
+ * can run the same input again in software even when it works in place. */
+static int zz9k_aead_accelerated(int alg, int enc, const unsigned char *key,
+                                 size_t keylen, const unsigned char *iv,
+                                 const unsigned char *aad, size_t aadlen,
+                                 const unsigned char *in, size_t inlen,
+                                 unsigned char *out, unsigned char *tag,
+                                 ZZ9K_PROV_CTX *provctx)
 {
 #ifdef ZZ9K_PROVIDER_OFFLOAD
   /* On the Amiga the AEAD ciphers are only advertised when the board's crypto
@@ -210,8 +245,8 @@ static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
    * in the default provider's software (no mailbox, correct crypto).
    *
    * A failed offload (allocation/mailbox error/timeout, or a decrypt whose tag
-   * the board rejected — all return non-positive) also falls back to the
-   * default provider rather than failing the record: for a valid record this
+   * the board rejected — all return non-positive) makes the callers use the
+   * default provider rather than fail the record: for a valid record this
    * recovers it, so a display-load stall no longer kills the connection; for a
    * genuinely bad decrypt tag the software path rejects it too, so
    * authentication is preserved. The fallback is the default provider, NOT the
@@ -220,28 +255,13 @@ static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
    * standalone build (root cause undetermined). The host build (no
    * ZZ9K_PROVIDER_OFFLOAD) runs the software reference below, which the parity
    * tests cover. */
-  {
-    int aes = (alg != ZZ9K_AEAD_CHACHA20_POLY1305);
-    int r;
-    if (inlen < zz9k_aead_offload_min() ||
-        (aes && !ZZ9K_PROV_CAN_OFFLOAD(provctx,
-                                       ZZ9K_SERVICE_FLAG_CRYPTO_AES_GCM)) ||
-        !ZZ9K_PROV_CAN_OFFLOAD_SERVICE(provctx)) {
-      return zz9k_aead_default_oneshot(alg, enc, key, keylen, iv, aad, aadlen,
-                                       in, inlen, out, tag, provctx);
-    }
-    r = zz9k_offload_aead(provctx->sdk_ctx, aes, (unsigned int)keylen, !enc,
-                          key, iv, aad, (unsigned int)aadlen, in,
-                          (unsigned int)inlen, out, tag);
-    if (r > 0) {
-      return 1;
-    }
-    return zz9k_aead_default_oneshot(alg, enc, key, keylen, iv, aad, aadlen,
-                                     in, inlen, out, tag, provctx);
-  }
+  return zz9k_offload_aead(provctx->sdk_ctx,
+                           alg != ZZ9K_AEAD_CHACHA20_POLY1305,
+                           (unsigned int)keylen, !enc, key, iv, aad,
+                           (unsigned int)aadlen, in, (unsigned int)inlen, out,
+                           tag) > 0;
 #else
   (void)provctx;
-#endif
   switch (alg) {
   case ZZ9K_AEAD_AES128_GCM:
   case ZZ9K_AEAD_AES256_GCM:
@@ -250,9 +270,19 @@ static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
                                        (uint32_t)aadlen, key, (uint32_t)keylen,
                                        iv);
     }
-    return zz9k_soft_aes_gcm_decrypt(out, in, (uint32_t)inlen, aad,
-                                     (uint32_t)aadlen, tag, key,
-                                     (uint32_t)keylen, iv);
+    {
+      /* The reference clears its output on a bad tag; keep that off `out`. */
+      unsigned char *tmp = OPENSSL_malloc(inlen + 1);
+      int ok = tmp != NULL &&
+               zz9k_soft_aes_gcm_decrypt(tmp, in, (uint32_t)inlen, aad,
+                                         (uint32_t)aadlen, tag, key,
+                                         (uint32_t)keylen, iv);
+      if (ok) {
+        memcpy(out, tmp, inlen);
+      }
+      OPENSSL_clear_free(tmp, inlen + 1);
+      return ok;
+    }
   case ZZ9K_AEAD_CHACHA20_POLY1305:
     if (enc) {
       zz9k_soft_chacha20_poly1305_encrypt(out, tag, in, (uint32_t)inlen, aad,
@@ -264,6 +294,25 @@ static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
   default:
     return 0;
   }
+#endif
+}
+
+/* One whole record: the card when it pays, else the default provider. Same
+ * contract as zz9k_aead_default_oneshot. */
+static int zz9k_prov_aead(int alg, int enc, const unsigned char *key,
+                          size_t keylen, const unsigned char *iv,
+                          const unsigned char *aad, size_t aadlen,
+                          const unsigned char *in, size_t inlen,
+                          unsigned char *out, unsigned char *tag,
+                          ZZ9K_PROV_CTX *provctx)
+{
+  if (zz9k_aead_can_accelerate(alg, inlen, provctx) &&
+      zz9k_aead_accelerated(alg, enc, key, keylen, iv, aad, aadlen, in, inlen,
+                            out, tag, provctx)) {
+    return 1;
+  }
+  return zz9k_aead_default_oneshot(alg, enc, key, keylen, iv, aad, aadlen, in,
+                                   inlen, out, tag, provctx);
 }
 
 /* Increment the 64-bit big-endian invocation field of a GCM TLS nonce. */
@@ -400,6 +449,8 @@ static void zz9k_aead_freectx(void *vctx)
 {
   ZZ9K_AEAD_CTX *ctx = vctx;
   if (ctx != NULL) {
+    EVP_CIPHER_CTX_free(ctx->soft);
+    OPENSSL_clear_free(ctx->saved, ctx->savedcap);
     OPENSSL_clear_free(ctx->aad, ctx->aadcap);
     OPENSSL_cleanse(ctx, sizeof(*ctx));
     OPENSSL_free(ctx);
@@ -409,6 +460,13 @@ static void zz9k_aead_freectx(void *vctx)
 /* ---- parameters ---- */
 
 static int zz9k_aead_set_ctx_params(void *vctx, const OSSL_PARAM params[]);
+
+static void zz9k_aead_new_message(ZZ9K_AEAD_CTX *ctx)
+{
+  ctx->phase = ZZ9K_AEAD_PHASE_AAD;
+  ctx->aadlen = 0;
+  ctx->tls_aad_set = 0;
+}
 
 static int zz9k_aead_init(void *vctx, const unsigned char *key, size_t keylen,
                           const unsigned char *iv, size_t ivlen,
@@ -420,9 +478,7 @@ static int zz9k_aead_init(void *vctx, const unsigned char *key, size_t keylen,
     return 0;
   }
   ctx->enc = enc;
-  ctx->done = 0;
-  ctx->aadlen = 0;
-  ctx->tls_aad_set = 0;
+  zz9k_aead_new_message(ctx);
   if (iv != NULL) {
     if (ivlen != ctx->ivlen) {
       return 0;
@@ -436,6 +492,7 @@ static int zz9k_aead_init(void *vctx, const unsigned char *key, size_t keylen,
     }
     memcpy(ctx->key, key, keylen);
     ctx->have_key = 1;
+    ctx->soft_keyed = 0;
   }
   return zz9k_aead_set_ctx_params(ctx, params);
 }
@@ -454,6 +511,90 @@ static int zz9k_aead_decrypt_init(void *vctx, const unsigned char *key,
   return zz9k_aead_init(vctx, key, keylen, iv, ivlen, params, 0);
 }
 
+static int zz9k_aead_stream_update(ZZ9K_AEAD_CTX *ctx, unsigned char *out,
+                                   const unsigned char *in, size_t inl)
+{
+  int n = 0;
+
+  return EVP_CipherUpdate(ctx->soft, out, &n, in, (int)inl) > 0 &&
+         (size_t)n == inl;
+}
+
+/* Start the current message, with its AAD, in the default-provider context. */
+static int zz9k_aead_stream_start(ZZ9K_AEAD_CTX *ctx)
+{
+  const unsigned char *key;
+
+  if (ctx->soft == NULL) {
+    EVP_CIPHER *cipher = EVP_CIPHER_fetch(
+        ctx->provctx != NULL ? ctx->provctx->libctx : NULL,
+        zz9k_aead_evp_name(ctx->alg), "provider=default");
+    EVP_CIPHER_CTX *soft = EVP_CIPHER_CTX_new();
+
+    if (cipher == NULL || soft == NULL ||
+        EVP_CipherInit_ex2(soft, cipher, NULL, NULL, ctx->enc, NULL) <= 0) {
+      EVP_CIPHER_CTX_free(soft);
+      EVP_CIPHER_free(cipher);
+      return 0;
+    }
+    EVP_CIPHER_free(cipher);         /* soft holds its own reference */
+    ctx->soft = soft;
+    ctx->soft_keyed = 0;
+  }
+  key = (ctx->soft_keyed && ctx->soft_enc == ctx->enc) ? NULL : ctx->key;
+  ctx->soft_keyed = 0;
+  if (EVP_CipherInit_ex2(ctx->soft, NULL, key, ctx->iv, ctx->enc, NULL) <= 0) {
+    return 0;
+  }
+  ctx->soft_keyed = 1;
+  ctx->soft_enc = ctx->enc;
+  if (ctx->aadlen > 0 &&
+      !zz9k_aead_stream_update(ctx, NULL, ctx->aad, ctx->aadlen)) {
+    return 0;
+  }
+  ctx->phase = ZZ9K_AEAD_PHASE_STREAM;
+  return 1;
+}
+
+static int zz9k_aead_save(ZZ9K_AEAD_CTX *ctx, const unsigned char *in,
+                          size_t inl)
+{
+  if (inl > ctx->savedcap) {
+    unsigned char *buf = OPENSSL_malloc(inl);
+    if (buf == NULL) {
+      return 0;
+    }
+    OPENSSL_clear_free(ctx->saved, ctx->savedcap);
+    ctx->saved = buf;
+    ctx->savedcap = inl;
+  }
+  memcpy(ctx->saved, in, inl);
+  ctx->savedlen = inl;
+  return 1;
+}
+
+/* The first data update, tried as the whole message. Returns 0 when it has to
+ * be streamed instead. */
+static int zz9k_aead_whole_message(ZZ9K_AEAD_CTX *ctx, unsigned char *out,
+                                   const unsigned char *in, size_t inl)
+{
+  if (!zz9k_aead_can_accelerate(ctx->alg, inl, ctx->provctx)) {
+    return 0;
+  }
+  /* The input may be overwritten in place, so save it first. */
+  if (ctx->enc ? !zz9k_aead_save(ctx, in, inl)
+               : (!ctx->tag_set || ctx->taglen != ZZ9K_AEAD_TAGLEN)) {
+    return 0;
+  }
+  if (!zz9k_aead_accelerated(ctx->alg, ctx->enc, ctx->key, ctx->keylen,
+                             ctx->iv, ctx->aad, ctx->aadlen, in, inl, out,
+                             ctx->tag, ctx->provctx)) {
+    return 0;
+  }
+  ctx->phase = ZZ9K_AEAD_PHASE_WHOLE;
+  return 1;
+}
+
 static int zz9k_aead_update(void *vctx, unsigned char *out, size_t *outl,
                             size_t outsize, const unsigned char *in,
                             size_t inl)
@@ -464,6 +605,9 @@ static int zz9k_aead_update(void *vctx, unsigned char *out, size_t *outl,
     return 0;
   }
   if (out == NULL) {                 /* AAD */
+    if (ctx->phase != ZZ9K_AEAD_PHASE_AAD) {
+      return 0;
+    }
     if (inl > 0) {
       if (ctx->aadlen + inl > ctx->aadcap) {
         size_t ncap = ctx->aadlen + inl;
@@ -485,51 +629,98 @@ static int zz9k_aead_update(void *vctx, unsigned char *out, size_t *outl,
   if (ctx->tls_aad_set) {
     return zz9k_aead_tls_record(ctx, out, outl, outsize, in, inl);
   }
-  /* Record data: processed in a single one-shot call. */
-  if (ctx->done || !ctx->have_key || !ctx->have_iv || outsize < inl) {
+  if (!ctx->have_key || !ctx->have_iv || outsize < inl) {
     return 0;
   }
-  if (!ctx->enc && !ctx->tag_set) {  /* decrypt needs the tag up front */
-    return 0;
-  }
-  if (!zz9k_prov_aead(ctx->alg, ctx->enc, ctx->key, ctx->keylen, ctx->iv,
-                      ctx->aad, ctx->aadlen, in, inl, out, ctx->tag,
-                      ctx->provctx)) {
-    return 0;
-  }
-  ctx->done = 1;
   *outl = inl;
-  return 1;
+  if (inl == 0) {
+    return 1;
+  }
+  switch (ctx->phase) {
+  case ZZ9K_AEAD_PHASE_AAD:
+    if (zz9k_aead_whole_message(ctx, out, in, inl)) {
+      return 1;
+    }
+    if (!zz9k_aead_stream_start(ctx)) {
+      return 0;
+    }
+    break;
+  case ZZ9K_AEAD_PHASE_WHOLE:
+    /* The tag already matched without this data, so the message is forged. */
+    if (!ctx->enc) {
+      return 0;
+    }
+    if (!zz9k_aead_stream_start(ctx) ||
+        !zz9k_aead_stream_update(ctx, ctx->saved, ctx->saved,
+                                 ctx->savedlen)) {
+      return 0;
+    }
+    break;
+  case ZZ9K_AEAD_PHASE_STREAM:
+    break;
+  default:
+    return 0;
+  }
+  return zz9k_aead_stream_update(ctx, out, in, inl);
 }
 
 static int zz9k_aead_final(void *vctx, unsigned char *out, size_t *outl,
                            size_t outsize)
 {
   ZZ9K_AEAD_CTX *ctx = vctx;
+  unsigned char none[ZZ9K_AEAD_TAGLEN];   /* neither cipher writes here */
+  int phase;
+  int n = 0;
 
   (void)out;
   (void)outsize;
-  if (ctx == NULL) {
+  if (ctx == NULL || !ctx->have_key || !ctx->have_iv) {
     return 0;
   }
   /* Empty-message AEAD: no data update happened, still authenticate. */
-  if (!ctx->done) {
-    unsigned char dummy[1] = { 0 };
-    if (!ctx->have_key || !ctx->have_iv) {
+  if (ctx->phase == ZZ9K_AEAD_PHASE_AAD && !zz9k_aead_stream_start(ctx)) {
+    return 0;
+  }
+  phase = ctx->phase;
+  ctx->phase = ZZ9K_AEAD_PHASE_FINAL;
+  if (phase == ZZ9K_AEAD_PHASE_STREAM) {
+    if (!ctx->enc &&
+        (!ctx->tag_set ||
+         EVP_CIPHER_CTX_ctrl(ctx->soft, EVP_CTRL_AEAD_SET_TAG,
+                             (int)ctx->taglen, ctx->tag) <= 0)) {
       return 0;
     }
-    if (!ctx->enc && !ctx->tag_set) {
+    /* Decryption verifies the tag here. */
+    if (EVP_CipherFinal_ex(ctx->soft, none, &n) <= 0) {
       return 0;
     }
-    if (!zz9k_prov_aead(ctx->alg, ctx->enc, ctx->key, ctx->keylen, ctx->iv,
-                        ctx->aad, ctx->aadlen, dummy, 0, dummy, ctx->tag,
-                        ctx->provctx)) {
+    if (ctx->enc &&
+        EVP_CIPHER_CTX_ctrl(ctx->soft, EVP_CTRL_AEAD_GET_TAG,
+                            ZZ9K_AEAD_TAGLEN, ctx->tag) <= 0) {
       return 0;
     }
-    ctx->done = 1;
+  } else if (phase != ZZ9K_AEAD_PHASE_WHOLE) {
+    return 0;
+  }
+  if (!ctx->enc) {
+    ctx->tag_set = 0;                /* the next message brings its own */
   }
   *outl = 0;
   return 1;
+}
+
+/* EVP_Cipher() entry. Without it EVP_Cipher() hands back the update and final
+ * results, where a failure is 0, but callers such as libssh2 test for the -1
+ * that EVP_Cipher() returns when this function fails. They would take a bad
+ * tag for a good one. */
+static int zz9k_aead_cipher(void *vctx, unsigned char *out, size_t *outl,
+                            size_t outsize, const unsigned char *in,
+                            size_t inl)
+{
+  if (in == NULL) {
+    return zz9k_aead_final(vctx, out, outl, outsize);
+  }
+  return zz9k_aead_update(vctx, out, outl, outsize, in, inl);
 }
 
 static int zz9k_aead_get_ctx_params(void *vctx, OSSL_PARAM params[])
@@ -563,6 +754,25 @@ static int zz9k_aead_get_ctx_params(void *vctx, OSSL_PARAM params[])
   p = OSSL_PARAM_locate(params, OSSL_CIPHER_PARAM_AEAD_TLS1_AAD_PAD);
   if (p != NULL && !OSSL_PARAM_set_size_t(p, ZZ9K_TLS_TAG_LEN)) {
     return 0;
+  }
+  /* EVP_CTRL_GCM_IV_GEN: start a message with the working nonce, return its
+   * last bytes and step the invocation field for the message after it. */
+  p = OSSL_PARAM_locate(params, OSSL_CIPHER_PARAM_AEAD_TLS1_GET_IV_GEN);
+  if (p != NULL) {
+    size_t n = p->data_size;
+    if (ctx->alg == ZZ9K_AEAD_CHACHA20_POLY1305 || !ctx->tls_iv_set ||
+        !ctx->have_key || p->data == NULL ||
+        p->data_type != OSSL_PARAM_OCTET_STRING) {
+      return 0;
+    }
+    if (n == 0 || n > ZZ9K_AEAD_IVLEN) {
+      n = ZZ9K_AEAD_IVLEN;
+    }
+    memcpy(ctx->iv, ctx->tls_iv, ZZ9K_AEAD_IVLEN);
+    ctx->have_iv = 1;
+    zz9k_aead_new_message(ctx);
+    memcpy(p->data, ctx->iv + ZZ9K_AEAD_IVLEN - n, n);
+    zz9k_ctr64_inc(ctx->tls_iv + 4);
   }
   return 1;
 }
@@ -641,6 +851,9 @@ static int zz9k_aead_set_ctx_params(void *vctx, const OSSL_PARAM params[])
         return 0;
       }
       memcpy(ctx->tls_iv, p->data, ZZ9K_AEAD_IVLEN);
+    } else if (p->data_size == (size_t)-1) {
+      /* Length -1: the caller supplies the whole nonce (SSH). */
+      memcpy(ctx->tls_iv, p->data, ZZ9K_AEAD_IVLEN);
     } else {
       if (p->data_size != 4) {
         return 0;
@@ -664,6 +877,7 @@ static const OSSL_PARAM *zz9k_aead_gettable_ctx_params(void *cctx,
     OSSL_PARAM_size_t(OSSL_CIPHER_PARAM_AEAD_TAGLEN, NULL),
     OSSL_PARAM_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, NULL, 0),
     OSSL_PARAM_size_t(OSSL_CIPHER_PARAM_AEAD_TLS1_AAD_PAD, NULL),
+    OSSL_PARAM_octet_string(OSSL_CIPHER_PARAM_AEAD_TLS1_GET_IV_GEN, NULL, 0),
     OSSL_PARAM_END
   };
   (void)cctx;
@@ -754,6 +968,7 @@ static const OSSL_PARAM *zz9k_aead_gettable_params(void *provctx)
   { OSSL_FUNC_CIPHER_DECRYPT_INIT, (void (*)(void))zz9k_aead_decrypt_init }, \
   { OSSL_FUNC_CIPHER_UPDATE, (void (*)(void))zz9k_aead_update }, \
   { OSSL_FUNC_CIPHER_FINAL, (void (*)(void))zz9k_aead_final }, \
+  { OSSL_FUNC_CIPHER_CIPHER, (void (*)(void))zz9k_aead_cipher }, \
   { OSSL_FUNC_CIPHER_FREECTX, (void (*)(void))zz9k_aead_freectx }, \
   { OSSL_FUNC_CIPHER_GET_CTX_PARAMS, \
     (void (*)(void))zz9k_aead_get_ctx_params }, \
