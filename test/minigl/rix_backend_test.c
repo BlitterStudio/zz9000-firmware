@@ -3043,11 +3043,17 @@ static void test_tiled_random_triangles(void)
         tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_TRILINEAR);
         tile_upload(&backend, &test);
         tile_state(&backend, &test);
-        for (i = 0U; i < 3U; ++i)
-            v[i] = tile_vertex(TILE_RANDOM(160.0f) - 16.0f, TILE_RANDOM(160.0f) - 16.0f,
-                               TILE_RANDOM(span_s) - 0.5f * span_s + 0.5f,
-                               TILE_RANDOM(span_t) - 0.5f * span_t + 0.5f,
-                               (n & 1U) != 0U ? 1.0f + TILE_RANDOM(12.0f) : 1.0f);
+        /* One draw a statement: C leaves the order of a call's arguments to
+         * the compiler, and ARM GCC made other triangles than x86. */
+        for (i = 0U; i < 3U; ++i) {
+            const float w = (n & 1U) != 0U ? 1.0f + TILE_RANDOM(12.0f) : 1.0f;
+            const float t = TILE_RANDOM(span_t) - 0.5f * span_t + 0.5f;
+            const float s = TILE_RANDOM(span_s) - 0.5f * span_s + 0.5f;
+            const float y = TILE_RANDOM(160.0f) - 16.0f;
+            const float x = TILE_RANDOM(160.0f) - 16.0f;
+
+            v[i] = tile_vertex(x, y, s, t, w);
+        }
         if (fabsf((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y)) <
             20.0f)
             continue;
@@ -3379,11 +3385,16 @@ static void test_split_filters_follow_the_cpu(void)
 
         tile_upload(&backend, test);
         split_state(&backend, test);
-        for (i = 0U; i < 3U; ++i)
-            v[i] = tile_vertex(fabsf(tile_random(&seed, (float)TILE_WIDTH)),
-                               fabsf(tile_random(&seed, (float)TILE_HEIGHT)),
-                               tile_random(&seed, 4.0f), tile_random(&seed, 4.0f),
-                               1.0f + fabsf(tile_random(&seed, 7.0f)));
+        /* One draw a statement, in the order x86-64 GCC took them. */
+        for (i = 0U; i < 3U; ++i) {
+            const float w = 1.0f + fabsf(tile_random(&seed, 7.0f));
+            const float t = tile_random(&seed, 4.0f);
+            const float s = tile_random(&seed, 4.0f);
+            const float y = fabsf(tile_random(&seed, (float)TILE_HEIGHT));
+            const float x = fabsf(tile_random(&seed, (float)TILE_WIDTH));
+
+            v[i] = tile_vertex(x, y, s, t, w);
+        }
         compared = sides = 0U;
         switch (check_filter_triangle(&backend, test, &v[0], &v[1], &v[2], 1, &compared,
                                       &sides)) {
