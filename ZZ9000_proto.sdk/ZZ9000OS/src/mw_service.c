@@ -8,6 +8,7 @@
 #include "mw_host.h"
 #include "mw_parse.h"
 #include "minigl_platform.h"
+#include "rix_drv.h"
 
 #include "memorymap.h"
 #include "card_pool.h"
@@ -316,12 +317,17 @@ int mw_service_is_bound(void)
     return g_is_bound || (g_ctrl != NULL && g_status != NULL);
 }
 
-/* work_progress counts up after each packet and while the CPU rasterizer
- * draws, so the host can tell a long CPU frame from a card that stopped. */
+/* The liveness value (MW_CAP_LIVENESS): one step before each wire command,
+ * after each packet, before each synchronous op, about every
+ * MW_PROGRESS_TEXELS of texture work, every 16384 pixels the CPU rasterizer
+ * draws and with every list or envelope RasterIX accepts. The host waits
+ * while it moves and gives the card up when it stands still. */
+static uint32_t g_work_progress;
+
 static void mw_note_progress(void)
 {
     if (g_ctrl)
-        mw_wire_st32(&g_ctrl->work_progress, mw_wire_ld32(&g_ctrl->work_progress) + 1U);
+        mw_wire_st32(&g_ctrl->work_progress, ++g_work_progress);
 }
 
 void mw_service_init(void)
@@ -348,9 +354,14 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->slot_count, MW_DEFAULT_SLOT_COUNT_Z3);
     mw_wire_st32(&g_ctrl->firmware_heartbeat, 0);
     mw_wire_st32(&g_ctrl->work_progress, 0);
+    g_work_progress = 0;
+    mw_wire_st32(&g_ctrl->op_claim, 0);
+    mw_wire_st32(&g_ctrl->op_claim_check, 0);
     mw_wire_st32(&g_ctrl->slot_status[0], MW_STATUS_OK);
     mw_wire_st32(&g_ctrl->slot_status[1], MW_STATUS_OK);
     minigl_raster_set_progress_hook(mw_note_progress);
+    mw_progress_set_hook(mw_note_progress);
+    rix_drv_set_progress_hook(mw_note_progress);
     mw_wire_st32(&g_ctrl->op_reply_bytes, 0);
     mw_wire_st32(&g_ctrl->op_reply_handle, 0);
     /* Same for a synchronous op left pending by a previous worker life:
@@ -378,6 +389,7 @@ void mw_service_init(void)
                      MW_CAP_DRAW_CACHE_INDEXED | MW_CAP_DRAW_RESIDENT_INDEXED |
                      MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS |
                      MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES |
+                     MW_CAP_LIVENESS |
                      (minigl_platform_flip_can_sync() ? MW_CAP_PRESENT_SYNC : 0U));
     }
     g_doorbell_pending = 0;
@@ -836,6 +848,7 @@ int mw_service_poll(void)
             return 1;
         minigl_profile_push(op == 6U ? MGLP_PRESENT : MGLP_OP);
         minigl_profile_count(MGLP_N_OPS, 1U);
+        mw_note_progress();
         switch (op) {
         case 1: { /* CREATE: width = op_arg1, height = op_arg2 */
             uint32_t new_handle = 0;
@@ -901,7 +914,19 @@ int mw_service_poll(void)
 
         case 6: { /* BLIT / CAPTURE / TEXTURE_SPAN: a request with a span of card memory */
             mw_ctx *c = mw_service_find_context(handle);
-            if (!c || !g_reply_ptr || !g_reply_capacity) {
+            int withdrawn;
+
+            /* The request lends this op memory. Claim it, then look for a
+             * withdrawal. The host writes its withdrawal, then reads the
+             * claim, so either this op is skipped or the host sees the claim
+             * and keeps the memory until the op is done. The barrier keeps
+             * the stores ahead of the load for the 68k's side of the bus. */
+            mw_wire_st32(&g_ctrl->op_claim, op_seq);
+            mw_wire_st32(&g_ctrl->op_claim_check, ~op_seq);
+            minigl_platform_barrier(NULL);
+            withdrawn = mw_wire_ld32(&g_ctrl->op_withdraw) == op_seq &&
+                        mw_wire_ld32(&g_ctrl->op_withdraw_check) == ~op_seq;
+            if (withdrawn || !c || !g_reply_ptr || !g_reply_capacity) {
                 mw_wire_st32(&g_ctrl->op_status, MW_STATUS_UNAVAILABLE);
             } else {
                 uint32_t req_bytes = mw_wire_ld32(&g_ctrl->op_arg1);
@@ -968,6 +993,12 @@ int mw_service_poll(void)
 
         minigl_profile_pop();
         mw_wire_st32(&g_ctrl->op_done_seq, op_seq);
+        if (op == 6U) {
+            /* After the completion: a host that reads no claim reads the
+             * op done. */
+            mw_wire_st32(&g_ctrl->op_claim, 0U);
+            mw_wire_st32(&g_ctrl->op_claim_check, 0U);
+        }
         g_ops_processed++;
         g_last_op_code = op;
         g_last_op_ms = mw_diag_now_ms();

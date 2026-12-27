@@ -2438,8 +2438,12 @@ static int mw_ctx_reexpand(mw_ctx *c, uint32_t mode, const uint32_t *name)
             if (!t->indices[lvl] || !t->pixels[lvl])
                 continue;
             total = mw_texmgr_level_texels(t, lvl);
-            for (k = 0; k < total; ++k)
+            for (k = 0; k < total; ++k) {
+                if (k % MW_PROGRESS_TEXELS == 0U)
+                    mw_progress_texels(total - k < MW_PROGRESS_TEXELS ? total - k :
+                                                                        MW_PROGRESS_TEXELS);
                 t->pixels[lvl][k] = mw_texmgr_palette_texel(palette, width, t->indices[lvl][k]);
+            }
             if (!mw_raster_upload_level(t, lvl)) {
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 return 0;
@@ -4121,11 +4125,17 @@ target_allocation_failed:
 
     case MW_SYNC: {
         uint64_t started = minigl_platform_time_us();
+        const int drained = minigl_raster_drain();
 
-        if (!minigl_raster_drain())
-            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         c->diag_frame.sync_wait_us +=
             (uint32_t)(minigl_platform_time_us() - started);
+        if (!drained) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            /* A finish must not look done: the host reads the packet's
+             * status, not this context's GL error. */
+            if (mw_be32(p) != 0U)
+                return 0;
+        }
         break;
     }
 
@@ -4597,6 +4607,7 @@ static int mw_execute_wire_command(void *user, const mw_command *cmd)
     uint32_t slot, serial, constants, words, prefix, bytes;
     mw_command draw;
 
+    mw_progress_step();
     if (cmd->opcode == MW_DRAW_RESIDENT_INDEXED || cmd->opcode == MW_DRAW_RESIDENT_BOTH)
         return mw_execute_resident_draw(c, cmd);
     if (cmd->opcode != MW_DRAW_CACHE_INDEXED)
