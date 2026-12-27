@@ -29,11 +29,25 @@
  *     also read DDR again: a write cycle to the card, a read of the card
  *     below board offset 0x10000 (registers and every window), a change of
  *     the interrupt line, a Zorro or fabric reset, the read-ahead being
- *     turned off.
+ *     turned off. For the last two of these the limit is the clock edge: the
+ *     change acts on the second edge from the bench's write of the card's
+ *     register, and an answer the line gives on that edge or a later one is
+ *     wrong.
  * An answer without a DDR read of its own is, in addition, above the last
  * address the line answered, inside the line, and no older than
  * MPF_MAX_AGE. Data is on the pins a clock before the dtack register rises.
  * The early path takes data strobes of EARLY_STROBE_NS.
+ * At the pins: every read that gets DTACK has had the data drivers on, with
+ * the data it ends with, for a clock at least; a write gets DTACK when both
+ * DOE is up and the dtack register is set, with no delay of its own. With
+ * DOE anywhere from 10 to 100 ns after /FCS, DTACK then stays at the pin for
+ * HOLD_NS at least.
+ * Two limits are recorded so that a change shows: an Amiga reset between an
+ * early DTACK and the post of that write takes the whole write, and a write
+ * that finds the port busy is a fast write, with the fast path's tolerance
+ * for strobe pairs that arrive apart.
+ * +ONLY=pins, rxwrite, retire, reset or busy runs that case alone, for
+ * instance against a copy of mntzorro.v it should fail on.
  */
 module bus_speed_tb;
   localparam [31:0] BOARD = 32'h48000000;
@@ -44,11 +58,11 @@ module bus_speed_tb;
   localparam integer MAX_AGE = 1600;            // MPF_MAX_AGE, clocks
   localparam integer MARGIN = 30;               // ns from an event to the retired line
   localparam integer EARLY_STROBE_NS = 30;      // the shortest strobes the early path takes
+  localparam integer HOLD_NS = 60;              // DTACK at the pin: longer than the A4000's 40 ns samples
 
   reg clk = 0;
   always #5 clk = ~clk;
-  integer edges = 0;
-  always @(posedge clk) edges = edges + 1;
+  integer edges = 0;                             // clock edges so far
 
   reg [22:0] za = 0; reg za_oe = 0;
   reg [15:0] zd = 0; reg zd_oe = 0;
@@ -139,8 +153,9 @@ module bus_speed_tb;
   function in_region(input [31:0] a);
     in_region = a >= DBASE && a < DBASE + 4 * WORDS;
   endfunction
+  reg [31:0] ovr_a = 0, ovr_d = 0;               // one longword outside it, rewritten
   function [31:0] ddr_rd(input [31:0] a);
-    ddr_rd = in_region(a) ? cur[(a - DBASE) >> 2] : mem(a);
+    ddr_rd = in_region(a) ? cur[(a - DBASE) >> 2] : (ovr_a != 0 && a == ovr_a) ? ovr_d : mem(a);
   endfunction
   task automatic ddr_wr(input [31:0] a, input [31:0] d, input [3:0] strb);
     integer w, h;
@@ -212,12 +227,45 @@ module bus_speed_tb;
   always @(negedge aresetn) event_now;
   always @(negedge niorst) event_now;
 
+  // An interrupt change and the read-ahead being turned off act on an exact
+  // edge: the card takes the bench's register on one and acts on the next.
+  integer rev_edge [0:EVS-1];                    // that edge,
+  real rev_t [0:EVS-1];                          // and its time
+  integer rev_n = 0;
+  reg ra_seen = 0;
+  reg [1:0] irq_seen = 0;
+  always @(posedge clk) begin
+    edges = edges + 1;
+    if ((ra_seen && !dut.slv_reg6[3]) ||
+        (irq_seen[1] && dut.slv_reg5[1] && dut.slv_reg5[0] != irq_seen[0])) begin
+      rev_edge[rev_n % EVS] = edges + 1;
+      rev_t[rev_n % EVS] = $realtime + CLK;
+      rev_n = rev_n + 1;
+    end
+    ra_seen = dut.slv_reg6[3];
+    irq_seen = dut.slv_reg5[1:0];
+  end
+  // whether the latest such edge up to edge h came after time since
+  function bit retired_since(input integer h, input real since);
+    integer k;
+    reg done;
+    begin
+      retired_since = 0; done = 0;
+      for (k = 1; k <= rev_n && k <= EVS && !done; k = k + 1)
+        if (rev_edge[(rev_n - k) % EVS] <= h) begin
+          retired_since = rev_t[(rev_n - k) % EVS] > since;
+          done = 1;
+        end
+    end
+  endfunction
+
   // -- m00 read slave: bursts, a latency to the first beat and gaps after it ---
   integer r_lat = 6, r_gap = 0;                  // clocks
   reg r_rand = 0;                                // latency and gaps at random
   reg [31:0] r_addr = 0, r_seed = 32'h600df00d;
   integer r_left = 0, r_cnt = 0;
   integer mem_ars = 0;                           // reads of card memory taken
+  integer all_ars = 0;                           // and all reads
   real fill_t = 0;                               // the last one: when,
   reg [31:0] fill_a = 0;                         // from where,
   integer fill_n = 0;                            // how many longwords,
@@ -228,6 +276,7 @@ module bus_speed_tb;
       r_busy <= 0;
     end else if (arvalid && ar_ready) begin
       r_busy <= 1; r_addr <= araddr; r_left <= arlen;
+      all_ars = all_ars + 1;
       r_seed = xs(r_seed);
       r_cnt <= r_rand ? r_seed[4:0] : r_lat;
       if (araddr[11:0] + 4 * (arlen + 1) > 4096) fail($sformatf("a burst across 4 KB at %h, %0d beats", araddr, arlen + 1));
@@ -329,6 +378,83 @@ module bus_speed_tb;
   localparam integer K_SAFE = 0, K_FAST = 1, K_EARLY = 2;
   reg [31:0] pins = 0;
 
+  integer doe_at = 40;                           // ns from /FCS to DOE
+  integer d_edge = 0;                            // the edge the dtack register first rose on in a cycle
+  real t_reg = 0;                                // and when
+
+  // -- DTACK and the data drivers at the pins -------------------------------------
+  // Since when the card has driven the data it drives now. The pins change on
+  // clock edges and with DOE only.
+  reg drv_on = 0;
+  reg [31:0] drv_val = 0;
+  real drv_since = 0;
+  task automatic drv_sample(input real at);
+    begin
+      if (!(datadir && addrdir)) drv_on = 0;
+      else if (!drv_on || {zdata, zaddr[22:7]} !== drv_val) begin
+        drv_on = 1; drv_val = {zdata, zaddr[22:7]}; drv_since = at;
+      end
+    end
+  endtask
+  always @(posedge clk) begin : drv_edge
+    real t;
+    t = $realtime;
+    #0.2;
+    drv_sample(t);
+  end
+  always @(doe) begin : drv_doe
+    real t;
+    t = $realtime;
+    #0.2;
+    drv_sample(t);
+  end
+  localparam integer P_ANY = 0, P_WANT = 1, P_ARM = 2;
+  integer pin_mode = P_ANY;                      // a read's data, when a case knows it
+  reg [31:0] pin_want = 0;
+  integer n_pin_reads = 0, n_pin_held = 0, n_pin_writes = 0;
+  real pin_lead = 1000000.0;                     // shortest data to DTACK at the pins, ns
+  always @(posedge dut.dtack) begin
+    // the first rise: the card raises it again 256 clocks later for a master
+    // that was not looking
+    if (d_edge <= e_fcs) d_edge = edges;
+    t_reg = $realtime;
+  end
+  // how long DTACK is at the pin, for a master that holds its cycle past it
+  reg hold_check = 0;
+  real t_pin = 0, pin_hold = 1000000.0;
+  integer n_holds = 0;
+  always @(negedge dtack) if (hold_check) begin
+    n_holds = n_holds + 1;
+    if ($realtime - t_pin < pin_hold) pin_hold = $realtime - t_pin;
+    if ($realtime - t_pin < HOLD_NS - 0.01)
+      fail($sformatf("%s: DTACK at the pin for %0.1f ns, want %0d", phase_name, $realtime - t_pin, HOLD_NS));
+  end
+  always @(posedge dtack) begin : pin_dtack
+    real t, due;
+    t = $realtime;
+    t_pin = t;
+    #0.3;
+    if (zread) begin
+      n_pin_reads = n_pin_reads + 1;
+      if (t_reg < t_doe) n_pin_held = n_pin_held + 1;
+      if (!drv_on)
+        fail({phase_name, ": DTACK at the pin for a read with the data drivers off"});
+      else begin
+        if (t - drv_since < pin_lead) pin_lead = t - drv_since;
+        if (t - drv_since < CLK - 0.01)
+          fail($sformatf("%s: DTACK at the pin %0.1f ns after the data, want %0d", phase_name, t - drv_since, CLK));
+        if (pin_mode != P_ANY && drv_val !== (pin_mode == P_ARM ? arm_data : pin_want))
+          fail($sformatf("%s: DTACK at the pin with %h driven, want %h", phase_name, drv_val,
+                         pin_mode == P_ARM ? arm_data : pin_want));
+      end
+    end else begin
+      n_pin_writes = n_pin_writes + 1;
+      due = t_reg > t_doe ? t_reg : t_doe;
+      if (t - due > 0.01 || due - t > 0.01)
+        fail($sformatf("%s: write DTACK at the pin at %0.1f, register %0.1f, DOE %0.1f", phase_name, t, t_reg, t_doe));
+    end
+  end
+
   // The data pins in the middle of every clock: the registers that drive them
   // change on clock edges only. (Verilator raises no event on a driven inout.)
   reg [31:0] pins_mid = 0;
@@ -394,7 +520,7 @@ module bus_speed_tb;
   // react ns after DTACK, but holds each of its strobes strobe_min ns at least.
   integer strobe_min = 40;
   task bus(input [31:0] a, input rd, input [31:0] value, input [3:0] s);
-    integer t, lag;
+    integer t, lag, rel;
     real t_ds;
     reg [31:0] seen;
     begin
@@ -403,9 +529,11 @@ module bus_speed_tb;
       if (rd && probe) begin
         #8 za_oe = 0; zd_oe = 0; doe = 1; t_doe = $realtime;
       end else begin
-        #30 za_oe = 0; zd_oe = 0;
+        rel = doe_at < 30 ? doe_at : 30;         // the address goes, then DOE
+        #(rel) za_oe = 0; zd_oe = 0;
         if (!rd) begin za = {value[15:0], 7'b0}; zd = value[31:16]; za_oe = 1; zd_oe = 1; end
-        #10 doe = 1; t_doe = $realtime;
+        pause(doe_at - rel);
+        doe = 1; t_doe = $realtime;
       end
       #(5 + ds_late);
       t_ds = $realtime; strobes_on = 1;
@@ -536,6 +664,9 @@ module bus_speed_tb;
           fail($sformatf("%s: %h answered from the line at or below %h", phase_name, a, line_last));
         if (fill_t < le)
           fail($sformatf("%s: %h answered from a line read at %0.1f, retired at %0.1f", phase_name, a, fill_t, le));
+        // DTACK follows the hit by one edge
+        if (retired_since(d_edge - 1, fill_t))
+          fail($sformatf("%s: %h answered from the line on or after the edge that retires it", phase_name, a));
         if (start - fill_t > MAX_AGE * CLK)
           fail($sformatf("%s: %h answered from a line %0.1f ns old", phase_name, a, start - fill_t));
       end
@@ -578,7 +709,8 @@ module bus_speed_tb;
       bus(BOARD + off, 1, 0, s);
       in_read = 0;
       event_now;
-      if (pins !== swapped(mem(a))) fail($sformatf("%s: window read at %h gave %h, want %h", phase_name, off, pins, swapped(mem(a))));
+      if (pins !== swapped(ddr_rd(a)))
+        fail($sformatf("%s: window read at %h gave %h, want %h", phase_name, off, pins, swapped(ddr_rd(a))));
     end
   endtask
   // a window below 0x2000 the ARM answers
@@ -673,6 +805,7 @@ module bus_speed_tb;
     wait (storm_paths);
     s_path = xs(s_path);
     #(30 + s_path[14:4] % 900);
+    @(negedge clk);
     if (storm_paths) begin : flip
       reg [31:0] bit_;
       case (s_path[17:16])
@@ -702,6 +835,7 @@ module bus_speed_tb;
     wait (storm_int);
     s_int = xs(s_int);
     #(500 + s_int[15:4]);
+    @(negedge clk);                              // clear of the edge that takes it
     if (storm_int) begin
       int_level = !int_level;
       dut.slv_reg5 = {30'b0, 1'b1, int_level};
@@ -1606,7 +1740,381 @@ module bus_speed_tb;
     end
   endtask
 
+  // -- one case each for DTACK at the pins and the lines ---------------------------------
+
+  task case_passed(input integer before_, input string line);
+    begin
+      if (errors == before_) $display("RESULT PASS %s", line);
+    end
+  endtask
+
+  // the next cycle: DOE at `at` ns after /FCS, at a random phase, its data known
+  reg [31:0] r_pin = 32'h9d2c5680;
+  task shot(input integer at, input integer mode, input [31:0] want);
+    begin
+      r_pin = xs(r_pin);
+      phase = r_pin[15:8] % 10;
+      doe_at = at; pin_mode = mode; pin_want = want;
+      react = 100; hold_check = 1;               // the master outlasts DTACK
+    end
+  endtask
+  task shot_done;
+    begin
+      doe_at = 40; pin_mode = P_ANY;
+      react = 10; hold_check = 0;
+    end
+  endtask
+  task expect_edges(input integer want_edges, input string what);
+    begin
+      if (dtack_edges != want_edges)
+        fail($sformatf("%s, %s: the dtack register rose %0d edges after /FCS, want %0d", phase_name, what,
+                       dtack_edges, want_edges));
+    end
+  endtask
+
+  // DOE from 10 to 100 ns after /FCS, for every kind of answer
+  task pin_times(input [31:0] bits);
+    integer d, rep, reads, held, writes, holds, before_, ars0;
+    reg [31:0] a, off;
+    begin
+      before_ = errors;
+      reads = n_pin_reads; held = n_pin_held; writes = n_pin_writes; holds = n_holds;
+      set_path(bits);
+      for (d = 10; d <= 100; d = d + 5)
+        for (rep = 0; rep < 4; rep = rep + 1) begin
+          phase_name = $sformatf("DTACK at the pins, DOE %0d ns", d);
+          a = next_line(0);
+          arm_lines(a);
+          shot(d, P_WANT, swapped(ddr_rd(`ARM_MEMORY_START + a)));
+          rd_from(a, 0, "a miss");
+          shot_done;
+          #400;                                  // the whole line lands
+          shot(d, P_WANT, swapped(ddr_rd(`ARM_MEMORY_START + a + 4)));
+          rd_from(a + 4, 1, "the longword kept ready");
+          expect_edges(3, "the longword kept ready");
+          shot(d, P_WANT, swapped(ddr_rd(`ARM_MEMORY_START + a + 12)));
+          rd_from(a + 12, 1, "further up the line");
+          expect_edges(5, "further up the line");
+          shot_done;
+
+          set_path(bits & ~AHEAD);
+          shot(d, P_WANT, swapped(ddr_rd(`ARM_MEMORY_START + a + 16)));
+          rd_from(a + 16, 0, "read-ahead off");
+          shot_done;
+          set_path(bits);
+
+          off = 32'h6000 + rep * 4;
+          shot(d, P_WANT, swapped(mem((`BOOT_ROM_ADDRESS - 32'h6000) + off)));
+          rd_window(off, 4'hf);
+
+          // below the last receive read it misses; the next longword is in the line
+          off = 32'h2000 + rep * 4;
+          ars0 = all_ars;
+          shot(d, P_WANT, swapped(mem((`RX_BACKLOG_ADDRESS - 32'h2000) + off + 32'h1800)));
+          rd_window(off, 4'hf);
+          if (all_ars != ars0 + 1) fail({phase_name, ": the receive window read did not miss"});
+          off = off + 4;
+          shot(d, P_WANT, swapped(mem((`RX_BACKLOG_ADDRESS - 32'h2000) + off + 32'h1800)));
+          rd_window(off, 4'hf);
+          if (all_ars != ars0 + 1) fail({phase_name, ": the receive window read did not hit"});
+
+          shot(d, P_WANT, 32'h5a390200);         // the SDK magic and version
+          reg_read(32'h100);
+          shot(d, P_ARM, 0);
+          rd_arm(32'h0100);
+
+          // an early write: the register is set before DOE or after it, and
+          // the pin must follow whichever comes last
+          shot(d, P_ANY, 0);
+          ds_late = 100 - d;                     // strobes at 105 ns
+          wr(a + 32, 4'hf);
+          expect_kind(K_EARLY, "DOE sweep");
+          ds_late = 0;
+          shot_done;
+          settle(phase_name);
+        end
+      reads = n_pin_reads - reads; held = n_pin_held - held; writes = n_pin_writes - writes;
+      holds = n_holds - holds;
+      if (held < reads / 8)
+        fail($sformatf("DTACK at the pins: only %0d of %0d reads had their register set before DOE", held, reads));
+      case_passed(before_, $sformatf(
+        "z3 DTACK at the pins: %0d reads (%0d with the register set before DOE) and %0d writes with DOE 10..100 ns after /FCS, read data driven %0.1f ns or more before DTACK",
+        reads, held, writes, pin_lead));
+      case_passed(before_, $sformatf(
+        "z3 DTACK stays at the pin for %0d cycles with DOE 10..100 ns after /FCS: %0.1f ns or more", holds, pin_hold));
+    end
+  endtask
+
+  // an early write to card memory retires the Ethernet receive line
+  task rx_after_early_write(input [31:0] bits);
+    integer i, ars0, before_;
+    reg early;
+    reg [31:0] a0, a1, want;
+    begin
+      before_ = errors;
+      phase_name = $sformatf("receive line and early writes, slv_reg6 %0h", bits);
+      set_path(bits);
+      a0 = (`RX_BACKLOG_ADDRESS - 32'h2000) + 32'h2100 + 32'h1800;
+      a1 = a0 + 4;
+      for (i = 0; i < 16; i = i + 1) begin
+        early = i[0];                            // without a write: the line answers
+        ovr_a = 0;
+        rd_window(32'h2000, 4'hf);               // below the last read: a new line
+        rd_window(32'h2100, 4'hf);
+        if (early) begin
+          wr(MEM + 32'he00 + i * 4, 4'hf);
+          expect_kind(K_EARLY, "before the receive read");
+          settle(phase_name);
+        end
+        ovr_a = a1; ovr_d = uniq(0);             // the next word, the slot as it was
+        ars0 = all_ars;
+        in_read = 1;
+        bus(BOARD + 32'h2104, 1, 0, 4'hf);
+        in_read = 0;
+        event_now;
+        want = swapped(early ? ovr_d : mem(a1));
+        if (pins !== want || all_ars - ars0 != early)
+          fail($sformatf("%s: receive word after %s early write: %h with %0d DDR reads, want %h with %0d",
+                         phase_name, early ? "an" : "no", pins, all_ars - ars0, want, early));
+      end
+      ovr_a = 0;
+      rd_window(32'h2000, 4'hf);
+      case_passed(before_, $sformatf("z3 an early write retires the receive line, slv_reg6 %0h", bits));
+    end
+  endtask
+
+  // The interrupt line changing, or the read-ahead being turned off, around the
+  // edge on which the line answers: from that edge on the answer comes from
+  // DDR. The card takes the longword kept ready on the second edge after /FCS
+  // falls and one further up the line on the fourth; the change acts on the
+  // second edge after the bench's write.
+  task retire_on_hit(input [31:0] bits);
+    integer what, further, rel, n, p, e_want, h, at, ars0, before_, races;
+    reg [31:0] target, old_v, new_v;
+    begin
+      before_ = errors;
+      races = 0;
+      set_path(bits);
+      for (what = 0; what < 2; what = what + 1)
+        for (further = 0; further < 2; further = further + 1)
+          for (rel = -3; rel <= 3; rel = rel + 1)
+            for (n = 0; n < 4; n = n + 1) begin
+              phase_name = $sformatf("%s %0d edges from a hit %s, slv_reg6 %0h",
+                                     what ? "read-ahead off" : "an interrupt change", rel,
+                                     further ? "further up" : "on the longword kept ready", bits);
+              target = next_line(0);
+              arm_lines(target);
+              rd_from(target, 0, "first of the line");
+              #2000;                             // the whole line lands
+              target = target + (further ? 12 : 4);
+              old_v = ddr_rd(`ARM_MEMORY_START + target);
+              arm_write(target);                 // the line now holds old data
+              new_v = ddr_rd(`ARM_MEMORY_START + target);
+              @(negedge clk);
+              p = (phase + 3) % 10;              // as address_phase will set it,
+              e_want = edges + 1 + (p >= 5 ? 4 : 3);   // and the edges before its /FCS
+              h = further ? 4 : 2;
+              at = e_want + h + rel - 2;         // the write that acts h + rel edges on
+              fork
+                rd(target);
+                begin
+                  while (edges < at) @(negedge clk);
+                  if (what == 0) begin
+                    int_level = !int_level;
+                    dut.slv_reg5 = {30'b0, 1'b1, int_level};
+                  end else begin
+                    event_now;
+                    dut.slv_reg6 = bits & ~AHEAD;
+                  end
+                end
+              join
+              if (e_fcs != e_want) fail($sformatf("%s: /FCS after edge %0d, aimed at %0d", phase_name, e_fcs, e_want));
+              if (rel <= 0) begin
+                if (last_hit || swapped(pins) !== new_v)
+                  fail($sformatf("%s: answered %h %s, DDR holds %h", phase_name, swapped(pins),
+                                 last_hit ? "from the line" : "from DDR", new_v));
+              end else begin
+                // the answer was given before the change: it shows the edge
+                // the sweep passed over is the one that takes it
+                if (!last_hit || swapped(pins) !== old_v)
+                  fail($sformatf("%s: the line should still have answered", phase_name));
+                expect_edges(h + 1, "a hit before the change");
+              end
+              races = races + 1;
+              set_path(bits);
+              repeat (4) @(posedge clk);
+            end
+      case_passed(before_, $sformatf(
+        "z3 retire beats a hit on the same edge: %0d reads with an interrupt change or read-ahead off 3 edges before to 3 after it, slv_reg6 %0h",
+        races, bits));
+    end
+  endtask
+
+  // -- the two limits --------------------------------------------------------------------
+
+  integer aw_edge = 0;                           // the edge that last raised AWVALID
+  always @(posedge awvalid) aw_edge = edges;
+
+  // a longword write with fixed timing: an Amiga reset may take its DTACK
+  task blind_write(input [31:0] off);
+    reg [31:0] v;
+    begin
+      v = uniq(0);
+      exp_addr[sent % LOG] = phys(off); exp_data[sent % LOG] = swapped(v); exp_strb[sent % LOG] = 4'hf;
+      sent = sent + 1;
+      address_phase(BOARD + off, 0);
+      #30 za_oe = 0; zd_oe = 0;
+      za = {v[15:0], 7'b0}; zd = v[31:16]; za_oe = 1; zd_oe = 1;
+      #10 doe = 1; t_doe = $realtime;
+      #5 strobes_on = 1; nuds = 0; nlds = 0; nds1 = 0; nds0 = 0;
+      #150 end_cycle;
+      pause(gap);
+    end
+  endtask
+
+  // An Amiga reset at every edge from the early DTACK to past the post of the
+  // write. how: 0 nothing else, 1 a fabric reset holds the post back, 2 AXI
+  // does not take the posted write until after the reset. The write is taken
+  // whole by the reset if that acts before the edge that posts it, and reaches
+  // DDR once otherwise.
+  task reset_after_dtack(input [31:0] bits);
+    integer how, p, k, last, post, e_want, at, before_, posted, taken, i;
+    reg [31:0] off;
+    begin
+      before_ = errors;
+      posted = 0; taken = 0;
+      set_path(bits);
+      for (how = 0; how < 3; how = how + 1)
+        for (p = 0; p < 10; p = p + 1) begin
+          // without a reset: the edge after /FCS on which the write is posted
+          phase_name = $sformatf("early write and Amiga reset, case %0d phase %0d, slv_reg6 %0h", how, p, bits);
+          off = MEM + 32'hf00 + (p * 3 + how) * 4;
+          post = 0;
+          last = 0;
+          for (k = 3; k <= (post == 0 ? 3 : last); k = k + 1) begin
+            // k == 3 is the calibration, without the reset
+            phase = (p + 7) % 10;                // address_phase adds 3
+            @(negedge clk);
+            e_want = edges + 1 + (p >= 5 ? 4 : 3);
+            d_edge = 0;
+            // z_reset reaches the state machine on the fifth edge after
+            // /IORST falls
+            at = e_want + k + 1 - 5;
+            hold = (how == 2);
+            fork
+              blind_write(off);
+              if (k > 3) begin
+                while (edges < at) @(negedge clk);
+                niorst = 0;
+                #300 niorst = 1;
+              end
+              if (how == 1) begin
+                while (edges < e_want + 3) @(negedge clk);
+                aresetn = 0;
+                while (edges < e_want + 20) @(negedge clk);
+                aresetn = 1;
+              end
+            join
+            if (e_fcs != e_want) fail($sformatf("%s: /FCS after edge %0d, aimed at %0d", phase_name, e_fcs, e_want));
+            if (d_edge != e_fcs + 3) fail($sformatf("%s: no early DTACK (register at edge %0d after /FCS)", phase_name, d_edge - e_fcs));
+            #400;
+            if (k > 3) configure;
+            hold = 0;
+            for (i = 0; i < 400 && w_count != sent; i = i + 1) @(posedge clk);
+            repeat (40) @(posedge clk);
+            if (k == 3) begin
+              post = aw_edge - e_fcs;
+              last = post + 3;                   // the reset acts up to two edges past it
+              if (w_count != sent || post < 4 || (how == 1 && post < 20))
+                fail($sformatf("%s: undisturbed write posted %0d edges after /FCS, %0d of %0d in DDR", phase_name, post, w_count, sent));
+            end else begin
+              // the reset acts on edge k + 1 after /FCS
+              if (w_count == sent) posted = posted + 1;
+              else if (w_count == sent - 1) begin taken = taken + 1; sent = w_count; end
+              else begin
+                fail($sformatf("%s: %0d writes in DDR, %0d driven", phase_name, w_count, sent));
+                sent = w_count;
+              end
+              if ((aw_edge - e_fcs == post) != (k + 1 >= post))
+                fail($sformatf("%s: reset on edge %0d, post edge %0d: the write was %s", phase_name, k + 1, post,
+                               (aw_edge - e_fcs == post) ? "posted" : "taken"));
+            end
+            if (awvalid || wvalid || aw_got || w_got)
+              fail($sformatf("%s: left behind: awvalid %b wvalid %b, half a write %b", phase_name, awvalid, wvalid, aw_got || w_got));
+            // the card works afterwards
+            wr(off + 32'h100, 4'hf);
+            expect_kind(K_EARLY, "the write after the reset");
+            rd(off + 32'h100);
+            rd(off);
+            settle(phase_name);
+          end
+        end
+      if (posted == 0 || taken == 0)
+        fail($sformatf("early write and Amiga reset: the sweep saw %0d posted and %0d taken", posted, taken));
+      case_passed(before_, $sformatf(
+        "z3 Amiga reset after an early DTACK: %0d resets, %0d writes posted once, %0d taken whole (the reset acted before the post edge)",
+        posted + taken, posted, taken));
+    end
+  endtask
+
+  // On the fastest level a write that finds the port busy at /FCS is a fast
+  // write, with the fast path's strobe timing. The write ahead of it stalls and
+  // is let go before and after the edge that reads the strobes.
+  task busy_port(input [31:0] bits);
+    integer s, dir, rel, ph, t0, tol, before_, n;
+    reg bad;
+    begin
+      before_ = errors;
+      set_path(bits);
+      tol = -1; bad = 0; n = 0;
+      for (s = 0; s <= 20; s = s + 1) begin
+        t0 = wrong;
+        measuring = 1;
+        for (dir = 0; dir < 2; dir = dir + 1)
+          for (rel = 35; rel <= 95; rel = rel + 5)
+          for (ph = 0; ph < 10; ph = ph + 1) begin
+            phase_name = $sformatf("busy port, pairs %0d ns apart, released %0d ns after /FCS, phase %0d, slv_reg6 %0h",
+                                   s, rel, ph, bits);
+            hold = 1;
+            wr(MEM + 32'hf80, 4'hf);
+            expect_kind(K_EARLY, "the write ahead");
+            skew = dir ? -s : s;
+            phase = (ph + 7) % 10;               // address_phase adds 3
+            fork
+              wr(MEM + 32'hf84 + (n % 8) * 4, 4'hf);
+              begin @(negedge nfcs); #(rel) hold = 0; end
+            join
+            expect_kind(K_FAST, "the write behind a stalled one");
+            skew = 0;
+            settle(phase_name);
+            n = n + 1;
+          end
+        measuring = 0;
+        if (wrong == t0 && !bad) tol = s;
+        if (wrong != t0 && !bad) begin
+          $display("INFO busy port, strobe pairs %0d ns apart: %0d of %0d writes not whole", s, wrong - t0, 260);
+          bad = 1;
+        end
+      end
+      if (tol < CLK - 1)
+        fail($sformatf("busy port: strobe pairs only %0d ns apart are written whole, want %0d", tol, CLK - 1));
+      case_passed(before_, $sformatf(
+        "z3 write behind a busy port on the fastest level: fast path, strobe pairs up to %0d ns apart written whole (%0d writes)",
+        tol, n));
+    end
+  endtask
+
+  task finish_run;
+    begin
+      if (errors != 0) begin
+        $display("RESULT FAIL z3 early write path and read-ahead: %0d error(s)", errors);
+        $fatal(1, "bus speed test failed");
+      end
+    end
+  endtask
+
   integer i;
+  string only;
   initial begin
     for (i = 0; i < WORDS; i = i + 1) begin
       cur[i] = mem(DBASE + 4 * i); born[i] = 0; h_n[i] = 0;
@@ -1618,6 +2126,22 @@ module bus_speed_tb;
     dut.slv_reg6 = SAFE;
     repeat (20) @(posedge clk);
     configure;
+
+    if ($value$plusargs("ONLY=%s", only)) begin
+      set_path(AHEAD | FAST);
+      dut.slv_reg5 = 32'h2;
+      repeat (8) @(posedge clk);
+      case (only)
+        "pins": pin_times(AHEAD | FAST | EARLY);
+        "rxwrite": rx_after_early_write(EARLY | FAST);
+        "retire": retire_on_hit(AHEAD | FAST);
+        "reset": reset_after_dtack(EARLY | FAST);
+        "busy": busy_port(AHEAD | EARLY | FAST);
+        default: fail({"no case named ", only});
+      endcase
+      finish_run;
+      $finish;
+    end
 
     // -- the early write path, without and with the read-ahead line -----------
     measure_skew;
@@ -1633,6 +2157,9 @@ module bus_speed_tb;
     early_abandoned(FAST);
     early_abandoned(SAFE);
     path_changes;
+    reset_after_dtack(EARLY | FAST);
+    reset_after_dtack(AHEAD | EARLY | SAFE);
+    busy_port(AHEAD | EARLY | FAST);
     write_storm(1500, 9, FAST | EARLY, "write storm over all paths");
     write_storm(900, 19, EARLY, "write storm, safe and early, pairs up to 19 ns apart");
     if (errors == 0)
@@ -1643,6 +2170,11 @@ module bus_speed_tb;
     set_path(AHEAD | FAST);
     dut.slv_reg5 = 32'h2;                        // the ARM owns the interrupt line, low
     repeat (8) @(posedge clk);
+    pin_times(AHEAD | FAST | EARLY);
+    rx_after_early_write(EARLY | FAST);
+    rx_after_early_write(AHEAD | EARLY | SAFE);
+    retire_on_hit(AHEAD | FAST);
+    retire_on_hit(AHEAD | FAST | EARLY);
     streams(AHEAD | FAST);
     streams(AHEAD | SAFE);
     streams(AHEAD | FAST | EARLY);
@@ -1661,10 +2193,7 @@ module bus_speed_tb;
     copies(AHEAD | SAFE | EARLY);
     read_storm(6000);
 
-    if (errors != 0) begin
-      $display("RESULT FAIL z3 early write path and read-ahead: %0d error(s)", errors);
-      $fatal(1, "bus speed test failed");
-    end
+    finish_run;
     if (n_data_first < n_reads / 4)
       fail($sformatf("only %0d of %0d reads had their data on the pins to check against DTACK", n_data_first, n_reads));
     if (errors != 0) $fatal(1, "bus speed test failed");
@@ -1673,5 +2202,5 @@ module bus_speed_tb;
     $finish;
   end
 
-  initial begin #200000000 $display("RESULT FAIL timeout"); $fatal(1, "timeout"); end
+  initial begin #400000000 $display("RESULT FAIL timeout"); $fatal(1, "timeout"); end
 endmodule

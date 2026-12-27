@@ -13,6 +13,9 @@
  *     ends the cycle as early as it may; the gated path asserts DTACK with
  *     the strobes and not before, the early path before them;
  *   - the DTACK delay adds exactly its clocks;
+ *   - with the firmware's early write selected as well (slv_reg6[2], the
+ *     level fastest), gate, early and delay still decide the timing of a
+ *     write with the port free, as they do without it;
  *   - a posted write that the fabric reset takes before its handshake, after
  *     the bus cycle had its DTACK, reaches DDR once when the reset ends.
  * The result line prints /FCS to DTACK at the pins for each write path.
@@ -450,6 +453,7 @@ module bus_probe_tb;
 
   integer i, d_stock, d_gate, d_early, d_delay, f_stock, f_gate, f_early, f_delay;
   integer d_early1, f_early1, r_early, r_early1;
+  integer d_gate2, d_early2, d_delay2, f_gate2, f_early2, f_delay2, r_early2;
   integer hit0, miss0, hit1;
   reg [31:0] v;
   initial begin
@@ -553,6 +557,27 @@ module bus_probe_tb;
     if (d_delay != d_stock + 5 * CLK)
       fail($sformatf("delay of five clocks: %0d ns against %0d ns stock", d_delay, d_stock));
 
+    // the same three paths with the release early write selected: the probe's
+    // figures from above are what they must measure (a nanosecond or two of
+    // phase either way)
+    dut.slv_reg6 = R6_FAST | R6_EARLY | R6_AHEAD;
+    repeat (4) @(posedge clk);
+    write_path(GATE, "DTACK from the strobes, early write selected", d_gate2, f_gate2);
+    write_path(EARLY_ACK, "early DTACK, early write selected", d_early2, f_early2);
+    r_early2 = reg_ns;
+    write_path(16'h0500, "five clocks later, early write selected", d_delay2, f_delay2);
+    dut.slv_reg6 = R6_FAST;
+    repeat (4) @(posedge clk);
+    if (f_gate2 != f_gate || d_gate2 > d_gate + 2 || d_gate2 < d_gate - 2)
+      fail($sformatf("gate with the early write selected: %0d ns and %0d writes with DTACK before the strobes, want %0d and %0d",
+                     d_gate2, f_gate2, d_gate, f_gate));
+    if (f_early2 != f_early || r_early2 > r_early + 2 || r_early2 < r_early - 2)
+      fail($sformatf("early with the early write selected: dtack register %0d ns, %0d writes with DTACK before the strobes, want %0d and %0d",
+                     r_early2, f_early2, r_early, f_early));
+    if (f_delay2 != f_delay || d_delay2 > d_delay + 2 || d_delay2 < d_delay - 2)
+      fail($sformatf("delay with the early write selected: %0d ns and %0d writes with DTACK before the strobes, want %0d and %0d",
+                     d_delay2, f_delay2, d_delay, f_delay));
+
     // the read-ahead line, with each write path
     read_ahead(R6_FAST | R6_AHEAD, "read-ahead");
     hit0 = hit_ns; miss0 = miss_ns;
@@ -600,6 +625,8 @@ module bus_probe_tb;
     end
     $display("RESULT PASS z3 bus probe, /FCS to DTACK ns: stock %0d, from the strobes %0d, early %0d",
              d_stock, d_gate, d_early);
+    $display("RESULT PASS z3 bus probe paths decide with the release early write selected, ns: from the strobes %0d, early %0d (register), five clocks later %0d",
+             d_gate2, r_early2, d_delay2);
     $display("INFO the dtack register for early writes: %0d ns after /FCS on the probe's path, %0d on the release one; reads from DDR %0d ns, from the line %0d and %0d ns",
              r_early, r_early1, miss0, hit0, hit1);
     $finish;

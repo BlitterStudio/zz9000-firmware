@@ -3878,7 +3878,13 @@ module MNTZorro_v0_1_S00_AXI
           // into the next amiga zorro cycle.
           // this is because we have a long rise time on our DTACK
           // output/1k pullup.
-          dtack_counter <= dtack_counter + 1'b1;
+          //
+          // The time counts from the moment DTACK can be at the pin. A read
+          // answered from the read-ahead line has its register set before
+          // DOE is up; counted from the register, a master with a late DOE
+          // would see a short DTACK or none.
+          if (zDOE_sync[1])
+            dtack_counter <= dtack_counter + 1'b1;
           if (dtack_counter >= dtack_timeout) begin
             dtack <= 0;
           end

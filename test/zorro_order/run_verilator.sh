@@ -19,10 +19,14 @@
 #                        release build: each write once and in order, early
 #                        DTACK only with the write port free, no read
 #                        answered with data older than the line's contract
-#                        allows, both under random storms
+#                        allows, both under random storms; read data driven
+#                        a clock before DTACK at the pins with any DOE
+#                        timing; an Amiga reset around an early write, and
+#                        strobe pairs behind a busy port
 #   bus_probe_tb         the Zorro III bus probe of a ZORRO_BUS_PROBE build:
 #                        its figures against the pins, and its experimental
-#                        write paths
+#                        write paths, also with the release early write
+#                        selected
 # The Zorro III benches run on both write paths; +Z3_WRITE_FAST selects the
 # fast one.  write_path_tb and bus_speed_tb switch the paths themselves.
 # ZORRO_RTL names another copy of mntzorro.v, to check a test against the
@@ -150,8 +154,14 @@ build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
 grep '^RESULT PASS z3 early write path' "$BUILD/$top/green.log"
 grep '^RESULT PASS z3 read-ahead line' "$BUILD/$top/green.log"
+for line in 'z3 Amiga reset after an early DTACK' 'z3 write behind a busy port' \
+    'z3 DTACK at the pins' 'z3 DTACK stays at the pin' 'z3 an early write retires the receive line' \
+    'z3 retire beats a hit on the same edge'; do
+    grep "^RESULT PASS $line" "$BUILD/$top/green.log"
+done
 
 top=bus_probe_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv" +define+ZORRO_BUS_PROBE
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS z3 bus probe' "$BUILD/$top/green.log"
+grep '^RESULT PASS z3 bus probe,' "$BUILD/$top/green.log"
+grep '^RESULT PASS z3 bus probe paths decide' "$BUILD/$top/green.log"

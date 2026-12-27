@@ -206,12 +206,15 @@ A4000 with a 68060 at 50 MHz measures, in millions of bytes per second:
 | Longword access | `safe` | `fast` | `fastest` |
 |---|---:|---:|---:|
 | Writes | 9.9 | 11.0 | 14.1 |
-| Reads | 6.3 | 6.3 | 9.0 |
+| Reads | 6.3 | 6.3 | 8.3 |
 
 `fastest` needs a bitstream with the early write. With another one a request
 for it selects `fast`. With the early write the card has already answered when
-the strobes arrive, so each data strobe has to last at least 30 ns, and the
-two strobe pairs of a longword have to arrive within 20 ns of each other.
+the strobes arrive, so each data strobe of such a write has to last at least
+30 ns; for the two strobe pairs of a longword `fastest` asks what `fast` asks,
+that they arrive within 9 ns of each other, because a write that finds the
+card's write port busy is a `fast` write. On every level read data is driven
+for at least 10 ns before DTACK.
 
 `fast` is the default. If the picture shows wrong pixels, or file transfers
 and firmware updates fail their checks, go back one level: from `fastest` to

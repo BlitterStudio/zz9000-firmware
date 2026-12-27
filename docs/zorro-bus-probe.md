@@ -213,7 +213,10 @@ before its AXI handshake is posted again when the reset ends.
 build. Every write must reach DDR once and in order, the early DTACK must come
 only while the write port is free, the shortest data strobes it takes are
 30 ns, and no read may be answered with data older than the read-ahead line
-allows.
+allows. At the pins, with DOE 10 to 100 ns after /FCS, read data must be driven
+for 10 ns or more before DTACK and DTACK must then last 60 ns or more; the
+bench also records that an Amiga reset which acts after an early DTACK and
+before that write is posted drops the whole write, never a part of it.
 
 `write_path_tb` covers the two paths of a release build, without the define.
 On either path every write must reach DDR once and in order. A safe write
