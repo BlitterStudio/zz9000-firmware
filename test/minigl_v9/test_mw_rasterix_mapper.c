@@ -8744,7 +8744,10 @@ static void test_many_updates_then_one_draw(void)
         assert(minigl_rix_work.texels_resampled == 0U);
         memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
         minigl_raster_reset_frame_counters();
-        span_draw(c);
+        if (w > 256U)
+            span_draw_texels(c, w, h, 0U, 0U); /* 1:1: from tiles */
+        else
+            span_draw(c);
         span_submit(c, MW_PRESENT, 0U);
         assert(minigl_raster_draws_hardware() == 1U);
         assert(minigl_rix_work.texels_examined == 0U);
@@ -8753,6 +8756,56 @@ static void test_many_updates_then_one_draw(void)
         minigl_raster_set_rix_platform(NULL);
     }
     printf("PASS: test_many_updates_then_one_draw\n");
+}
+
+/* A non-power-of-two texture whose mipmaps the card generates: an update in
+ * the last columns or rows, which the deeper levels drop, sends only the
+ * levels it changed.  Nothing is reduced again, no tile is dropped, and a
+ * draw 1:1 after it fills nothing. */
+static void test_npot_generated_chain_updates(void)
+{
+    static const uint32_t sizes[][2] = { { 640U, 480U }, { 1024U, 960U } };
+
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        const uint32_t w = sizes[i][0], h = sizes[i][1];
+        const struct span_case corners[] = {
+            { 0x8057U, 0, 0, 0U, 0U, 32U, 32U, 0 }, /* down to 1x1 */
+            { 0x8057U, 0, 0, w - 32U, 40U, 32U, 32U, 0 },
+            { 0x8057U, 0, 0, 70U, h - 32U, 32U, 32U, 0 },
+            { 0x8057U, 0, 0, w - 32U, h - 32U, 32U, 32U, 0 },
+        };
+        MiniGLRixPlatform platform;
+        mw_ctx *c;
+
+        setup_mock_platform(&s_mock, &platform);
+        minigl_raster_set_rix_platform(&platform);
+        c = mw_host_create(WIDTH, HEIGHT);
+        assert(c != NULL);
+        span_define_empty(c, 0x8057U, w, h);
+        span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+        span_define_empty(c, 0x8057U, w, h);
+        span_draw(c); /* sets the unit's state */
+        span_submit(c, MW_PRESENT, 0U);
+        span_draw_texels(c, w, h, 0U, 0U);
+        span_submit(c, MW_PRESENT, 0U);
+        for (unsigned n = 0; n < sizeof(corners) / sizeof(corners[0]); ++n) {
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            span_apply(c, &corners[n], 0);
+            assert(minigl_rix_work.texels_examined <= 2U * 32U * 32U);
+            assert(minigl_rix_work.texels_resampled == 0U);
+            assert(minigl_rix_work.tiles_dropped == 0U);
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            minigl_raster_reset_frame_counters();
+            span_draw_texels(c, w, h, 0U, 0U);
+            span_submit(c, MW_PRESENT, 0U);
+            assert(minigl_raster_draws_hardware() == 1U);
+            assert(minigl_rix_work.texels_resampled == 0U);
+            assert(minigl_rix_work.tile_levels_filled == 0U);
+        }
+        mw_host_destroy(c);
+        minigl_raster_set_rix_platform(NULL);
+    }
+    printf("PASS: test_npot_generated_chain_updates\n");
 }
 
 /* Issue 556: a 640x480 one-texel checkerboard drawn 1:1.  RasterIX draws it
@@ -8822,6 +8875,7 @@ int main(void)
     test_update_work_follows_rectangle();
     test_large_texture_update_work();
     test_many_updates_then_one_draw();
+    test_npot_generated_chain_updates();
     test_npot_checkerboard_one_to_one();
     test_eval_fallback_is_silent();
     test_fifo_depth_packet_boundaries();

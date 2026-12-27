@@ -1788,6 +1788,10 @@ static uint16_t g_tile_width[MINIGL_RIX_TILED_LEVELS], g_tile_height[MINIGL_RIX_
 /* Random triangles may take more rectangles than one command buffer holds,
  * or sit on a level threshold throughout; those are counted, not checked. */
 static int g_tile_submitted_allowed;
+/* A draw minified enough for the reduced image (backend_draw_reduced) is
+ * then left unchecked and counted. */
+static int g_tile_reduced_allowed;
+static unsigned g_tile_reduced;
 static unsigned g_tile_submitted;
 
 /* A distinct colour for every texel of every level. */
@@ -2061,6 +2065,11 @@ static void check_tile_triangle(MiniGLRixBackend *backend, const struct tile_cas
                 (double)c->x, (double)c->y, (double)c->s, (double)c->t,
                 (double)(1.0f / c->reciprocal_w));
         assert(0);
+    }
+    if (g_tile_reduced_allowed && !backend->ops[backend->draw_first_op].tiled) {
+        ++g_tile_reduced;
+        minigl_rix_backend_abort_draw(backend);
+        return;
     }
     if (backend->draw_submitted) {
         /* Part of it left the buffer this checks. */
@@ -2356,11 +2365,6 @@ static void test_npot_textures_read_texel_for_texel(void)
             check_tile_quad(&backend, &test, 0.0f, 0.0f, 96.0f, 96.0f, (fw - 50.3f) / fw,
                             (fh - 40.7f) / fh, (fw + 45.7f) / fw, (fh + 55.3f) / fh, &pieces,
                             &tiles);
-            /* The whole texture minified, and many times over. */
-            check_tile_quad(&backend, &test, 0.0f, 0.0f, 128.0f, 64.0f, 0.0013f, 0.0021f,
-                            1.0013f, 1.0021f, &pieces, &tiles);
-            check_tile_quad(&backend, &test, 0.0f, 0.0f, 128.0f, 64.0f, -40.0137f, 7.0173f,
-                            -38.0041f, 8.0091f, &pieces, &tiles);
         }
 }
 
@@ -2379,14 +2383,16 @@ static void test_npot_random_triangles(void)
 
     g_tile_submitted_allowed = 1;
     g_tile_submitted = 0U;
+    g_tile_reduced_allowed = 1;
+    g_tile_reduced = 0U;
     for (n = 0U; n < 48U; ++n) {
         const unsigned z = n % 4U, w = sizes[z][0], h = sizes[z][1];
         const uint16_t filter = (n / 4U) % 2U != 0U ? GL_LINEAR : GL_NEAREST;
         struct tile_case test = { 0U, 0U, filter, filter, wraps[n % 3U], wraps[(n / 3U) % 3U],
                                   0.0f, n % 8U == 7U ? 1U : 0U, w, h };
         MiniGLRixVertex v[3];
-        const float span_s = fminf(400.0f / (float)w, 3.0f);
-        const float span_t = fminf(400.0f / (float)h, 3.0f);
+        const float span_s = fminf(160.0f / (float)w, 3.0f);
+        const float span_t = fminf(160.0f / (float)h, 3.0f);
 
         while ((1U << test.width_log2) < w)
             ++test.width_log2;
@@ -2407,7 +2413,9 @@ static void test_npot_random_triangles(void)
         check_tile_triangle(&backend, &test, &v[0], &v[1], &v[2], &pieces, &tiles);
     }
     g_tile_submitted_allowed = 0;
+    g_tile_reduced_allowed = 0;
     assert(g_tile_submitted <= 5U);
+    assert(g_tile_reduced <= 24U);
 }
 
 /* New texels for [x, x + w) x [y, y + h) of level `level` of the image of the
@@ -2785,6 +2793,120 @@ static void test_alpha_updates_move_draws(void)
 /* Where a 640x480 texture is not drawn from tiles it is drawn as before:
  * mipmapped or on unit 1 from its reduced image; mirrored or clamped to the
  * border on the CPU. */
+/* Draws the quad (x0, y0)-(x1, y1) with s 0..s1 by t 0..t1 on a 640x480
+ * target and returns whether it took tiles; both its triangles must take the
+ * same side. */
+static int choose_quad(MiniGLRixBackend *backend, float x1, float y1, float s1, float t1,
+                       const float w[4])
+{
+    const float x[4] = { 0.0f, x1, x1, 0.0f }, y[4] = { 0.0f, 0.0f, y1, y1 };
+    const float s[4] = { 0.0f, s1, s1, 0.0f }, t[4] = { 0.0f, 0.0f, t1, t1 };
+    MiniGLRixVertex v[4];
+    unsigned i;
+    int tiled;
+
+    for (i = 0U; i < 4U; ++i) {
+        const float wi = w != NULL ? w[i] : 1.0f;
+
+        v[i] = tile_vertex(x[i], y[i], s[i] * wi, t[i] * wi, wi);
+    }
+    assert(minigl_rix_backend_begin_draw(backend, 640U, 480U, 0x03000000U, 0x03100000U));
+    assert(minigl_rix_backend_add_triangle(backend, &v[0], &v[1], &v[2]));
+    tiled = backend->ops[backend->op_count - 1U].tiled;
+    assert(minigl_rix_backend_add_triangle(backend, &v[0], &v[2], &v[3]));
+    assert(backend->ops[backend->op_count - 1U].tiled == tiled);
+    return tiled;
+}
+
+static unsigned tile_count(const MiniGLRixBackend *backend)
+{
+    unsigned i, count = 0U;
+
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i)
+        count += backend->textures[i].valid == MINIGL_RIX_TEXTURE_TILE;
+    return count;
+}
+
+/* A large non-power-of-two texture takes tiles where a draw shows it at about
+ * its own size or larger, and its reduced image where it is shrunk past what
+ * that image holds; neither way does a draw fall to the CPU.  A whole-level
+ * update drops the stale tiles without writing them, and the reduced image is
+ * reduced only for a draw that takes it. */
+static void test_npot_draws_choose_their_image(void)
+{
+    static const struct {
+        float x, y, repeat;
+        int tiled;
+        unsigned rectangles, tiles;
+    } cases[] = {
+        { 640.0f, 480.0f, 1.0f, 1, 16U, 12U },
+        { 320.0f, 240.0f, 1.0f, 1, 16U, 12U },
+        { 64.0f, 48.0f, 1.0f, 0, 0U, 0U },
+        { 640.0f, 480.0f, 8.0f, 0, 0U, 0U },
+    };
+    static struct model model;
+    MiniGLRixBackend backend;
+    struct tile_case test = { 10U, 9U, GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT, 0.0f, 0U,
+                              640U, 480U };
+    uint32_t seed = 0x5eed1234U;
+    unsigned n;
+
+    for (n = 0U; n < sizeof(cases) / sizeof(cases[0]); ++n) {
+        tile_backend(&backend, &model, 0U);
+        test.wrap_s = test.wrap_t = cases[n].repeat > 1.0f ? GL_REPEAT : 0x812fU;
+        tile_upload(&backend, &test);
+        tile_state(&backend, &test);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(choose_quad(&backend, cases[n].x, cases[n].y, cases[n].repeat, cases[n].repeat,
+                           NULL) == cases[n].tiled);
+        assert(!backend.draw_submitted);
+        assert(backend.tile_regions == cases[n].rectangles);
+        assert(tile_count(&backend) == cases[n].tiles);
+        minigl_rix_backend_abort_draw(&backend);
+    }
+    /* Flat quads in perspective: its two triangles agree (choose_quad). */
+    for (n = 0U; n < 64U; ++n) {
+        const float g = tile_random(&seed, 0.02f) - 0.008f, h = tile_random(&seed, 0.02f) - 0.008f;
+        const float x1 = 40.0f + tile_random(&seed, 500.0f);
+        const float y1 = 40.0f + tile_random(&seed, 400.0f);
+        const float repeat = 0.25f + tile_random(&seed, 4.0f);
+        const float q[4] = { 1.0f, 1.0f + g * x1, 1.0f + g * x1 + h * y1, 1.0f + h * y1 };
+        float w[4];
+        unsigned i;
+
+        if (q[1] < 0.1f || q[2] < 0.1f || q[3] < 0.1f)
+            continue;
+        for (i = 0U; i < 4U; ++i)
+            w[i] = 1.0f / q[i];
+        tile_backend(&backend, &model, 0U);
+        tile_upload(&backend, &test);
+        tile_state(&backend, &test);
+        (void)choose_quad(&backend, x1, y1, repeat, repeat, w);
+        minigl_rix_backend_abort_draw(&backend);
+    }
+    /* A video frame: the whole level replaced, drawn 1:1, then shrunk. */
+    test.wrap_s = test.wrap_t = 0x812fU;
+    tile_backend(&backend, &model, 0U);
+    tile_upload(&backend, &test);
+    tile_state(&backend, &test);
+    assert(choose_quad(&backend, 640.0f, 480.0f, 1.0f, 1.0f, NULL));
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U) &&
+           minigl_rix_backend_drain(&backend));
+    memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+    tile_update(&backend, 0U, 0U, 0U, 640U, 480U, 7U);
+    assert(minigl_rix_work.bytes_written == 0U && minigl_rix_work.texels_resampled == 0U);
+    assert(choose_quad(&backend, 640.0f, 480.0f, 1.0f, 1.0f, NULL));
+    assert(minigl_rix_work.texels_resampled == 0U);
+    assert(minigl_rix_work.tile_levels_filled == 12U);
+    assert(minigl_rix_backend_end_draw(&backend, 0x03000000U, 0x03100000U) &&
+           minigl_rix_backend_drain(&backend));
+    memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+    assert(!choose_quad(&backend, 64.0f, 48.0f, 1.0f, 1.0f, NULL));
+    assert(minigl_rix_work.texels_resampled == 640U * 480U &&
+           minigl_rix_work.tile_levels_filled == 0U);
+    minigl_rix_backend_abort_draw(&backend);
+}
+
 static void test_npot_states_without_tiles(void)
 {
     static struct model model;
@@ -2794,8 +2916,8 @@ static void test_npot_states_without_tiles(void)
     MiniGLRixTextureLod lod = { -1000.0f, 1000.0f, 0U, 9U, 1U, 0U, 1U };
     ZZ9KMiniGLPacketSetState state = state16();
     MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
-    MiniGLRixVertex b = tile_vertex(60.0f, 0.0f, 1.0f, 0.0f, 1.0f);
-    MiniGLRixVertex c = tile_vertex(0.0f, 60.0f, 0.0f, 1.0f, 1.0f);
+    MiniGLRixVertex b = tile_vertex(60.0f, 0.0f, 60.0f / 640.0f, 0.0f, 1.0f);
+    MiniGLRixVertex c = tile_vertex(0.0f, 60.0f, 0.0f, 60.0f / 480.0f, 1.0f);
 
     tile_backend(&backend, &model, RIX_DRV_TEXTURE_CAP_LOD | RIX_DRV_TEXTURE_CAP_WRAP);
     tile_upload(&backend, &test);
@@ -7813,6 +7935,7 @@ int main(void)
     test_reduced_images_catch_up();
     test_reduced_image_keeps_queued_draws();
     test_alpha_updates_move_draws();
+    test_npot_draws_choose_their_image();
     test_npot_states_without_tiles();
     test_tiles_follow_texture_changes();
     test_tiled_draw_waits_for_a_full_pool();

@@ -550,7 +550,9 @@ four times. A grid of textures whose sides are powers of two up to 256, drawn
 The work of `glTexSubImage2D` follows its rectangle:
 
 - The CPU renderer's copy gets the rectangle (and, with `GL_GENERATE_MIPMAP`,
-  the texels generated from it).
+  the texels generated from it). RasterIX's copy of each generated level gets
+  only those texels too, at any size: an update that falls in the last column
+  or row of an odd level, which the next level leaves out, stops there.
 - RasterIX's copy of a texture stored at its own size gets the rectangle.
 - [Tiles](#textures-above-256-texels) get the rectangle.
 - A texture stored at another size than defined (a size above 256 or not a
@@ -829,8 +831,9 @@ divides by a Q of the wrong sign and its step measures nothing. Such pixels are
 drawn in rectangles of one pixel, and one that no window tile holds at every
 level of the draw is drawn from the tile of the whole texture.
 
-The tiles stay cached. An upload or a delete of the texture drops them. A
-sub-image rewrites the changed texels in the tiles that hold them, in a copy of
+The tiles stay cached. An upload of level 0 or a delete of the texture drops
+them, and an upload of another level drops that level from them. A sub-image
+rewrites the changed texels in the tiles that hold them, in a copy of
 a tile that a recorded draw still samples (the tile it was recorded with stays
 until that draw retires), so the next draw builds nothing again. A tile level
 the sub-image covers whole is dropped instead and filled when next drawn.
@@ -853,8 +856,8 @@ application's chain.
 
 A texture that is not a power of two, with a side above 256, keeps a reduced
 image (each side rounded up to a power of two and averaged down to at most
-256) and is drawn either from tiles or from that image. It is drawn at full
-detail, from tiles, when all of these hold:
+256) and is drawn either from tiles or from that image. Tiles can draw it when
+all of these hold:
 
 - unit 0 draws it alone: one texture unit enabled, and no secondary colour;
 - the minification filter is `GL_NEAREST` or `GL_LINEAR` (no mipmaps) and is
@@ -867,16 +870,40 @@ past the image. Otherwise it is drawn as before: from the reduced image with
 mipmap filters (a level of such a chain does not halve exactly, while the TMU
 halves the coordinate), with both units or the secondary colour, and on the
 CPU with mirrored repeat or clamp to border or with filters that differ.
+
+Where the state also lets the reduced image draw it (it did before tiles),
+each triangle takes one of the two. It takes the reduced image when
+
+- its most magnified point still steps at least 1.5 texels a pixel along S
+  and along T, and at least as many as the reduced image is smaller than the
+  level (640 / 256 = 2.5 texels for a 640x480 texture's S, 480 / 256 = 1.9
+  for its T), so the reduced image loses nothing a pixel shows; or
+- its texture coordinates on the whole target span more than 320 tile windows
+  (40 MiB), or its perspective plane reaches the horizon there.
+
+Otherwise it takes tiles. The rule looks at the triangle's texture plane over
+the whole render target and never at its corners, so the two triangles of a
+flat quad, and every triangle of a flat polygon or mesh with one mapping, take
+the same image, and no seam runs inside a primitive. Both use the texture's
+filter and wraps. A picture that shrinks past the threshold from one frame to
+the next goes from point or bilinear samples of the level to samples of its
+average, which shows on a very fine pattern (a one-texel checkerboard turns
+from aliased to grey) and hardly on a photograph or a video frame. A 640x480
+texture on a 640x480 target is drawn from tiles at 640x480 and at 320x240
+(16 rectangles, 12 tiles), and from the reduced image at 64x48 or repeated 8 x 8
+times. A draw that took tiles this way and needs more than 4096 rectangles
+submits what it has and goes on; it does not go to the CPU.
+
 A clamped axis of at most 256 texels is held whole in a tile of the next power
 of two, its last row or column repeated to the end. Any other axis is cut into
 windows of 256 texels at multiples of 128, the image continued past its ends
 as the wrap continues it, with one window from -128 across the seam of a
 repeat. A tile is 128 KiB at most. A 640x480 texture drawn whole takes up to
-12 of them (1.5 MiB), a 1024x960 one up to 49 (6.1 MiB), beside the reduced
-image of up to 175 KiB; the pool grows and evicts as for any other texture.
-Drawn far smaller than its size, or repeated many times over a triangle, such a
-texture needs many rectangles, and a draw that needs more than 4096 of them
-goes to the CPU.
+12 of them (1.5 MiB) clamped and 25 (3.1 MiB) repeating, a 1024x960 one up to
+49 (6.1 MiB) clamped, beside the reduced image of up to 175 KiB; the pool grows
+and evicts as for any other texture. A sub-image of the whole level (a video
+frame) writes no tile: the tiles it replaces are dropped and filled when next
+drawn, and the reduced image is reduced again only when a draw takes it.
 
 ### Base level, LOD limits and LOD bias
 

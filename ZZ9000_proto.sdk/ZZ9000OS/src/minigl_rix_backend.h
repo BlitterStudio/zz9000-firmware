@@ -317,6 +317,9 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
     uint8_t tiled;            /* unit 0 samples the tiles of a texture above 256 */
+    /* A draw that takes tiles or the reduced image of a tileable texture per
+     * triangle (MiniGLRixChoose); tiled says which this op samples. */
+    uint8_t choose;
     /* 0, or 1 + the side of MiniGLRixFilterSplit the op samples. */
     uint8_t filter_split;
 } MiniGLRixRecordedOp;
@@ -346,6 +349,18 @@ typedef struct MiniGLRixFilterRect {
 } MiniGLRixFilterRect;
 
 #define MINIGL_RIX_FILTER_DEFERRED 128U
+
+/* A draw of a tileable texture that may sample its reduced image: that
+ * image's sampler, the texels of the level the tiles would sample, and the
+ * texels a pixel from which the reduced image loses nothing (both axes). */
+typedef struct MiniGLRixChoose {
+    uint32_t id;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint16_t needed;
+    RixTextureLodState lod;
+    float texels_s, texels_t;
+    float least_s, least_t;
+} MiniGLRixChoose;
 
 /* What a draw of a tiled texture samples, taken from the texture when the
  * draw begins (backend_record_draw).  Levels are the application's. */
@@ -468,6 +483,7 @@ typedef struct MiniGLRixBackend {
     uint16_t draw_first_op;      /* first op of the draw being collected */
     MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
     MiniGLRixFilterSplit filter_split; /* the split filters of the draw being collected */
+    MiniGLRixChoose choose;      /* the choose draw being collected */
     /* Rectangles of the side a split-filter triangle draws second. */
     MiniGLRixFilterRect filter_deferred[MINIGL_RIX_FILTER_DEFERRED];
     uint16_t filter_deferred_count;
