@@ -1819,6 +1819,10 @@ static void backend_tile_map(uint16_t *map, unsigned count, int origin, unsigned
     }
 }
 
+/* Where a level is reduced before it is written: by an upload, or by a draw
+ * catching a reduced image up, never both at once. */
+static uint32_t g_reduced[256U * 256U];
+
 static uint8_t texture_log2(uint16_t value)
 {
     uint8_t result = 0U;
@@ -2254,7 +2258,6 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                                   const uint32_t *rgba, uint16_t width,
                                   uint16_t height, uint16_t format)
 {
-    static uint32_t scaled[256U * 256U];
     MiniGLRixTexture *texture;
     uint16_t out_width;
     uint16_t out_height;
@@ -2382,14 +2385,14 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     /* A level stored at its own size needs no resampled copy: the resampler
      * divides per texel, in software on the Cortex-A9. */
     if (width != out_width || height != out_height)
-        texture_resample(scaled, out_width, out_height, rgba, width, height, 0U, 0U, out_width,
-                         out_height);
+        texture_resample(g_reduced, out_width, out_height, rgba, width, height, 0U, 0U,
+                         out_width, out_height);
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                     (uint8_t)level);
     bytes = (uint32_t)out_width * out_height * 2U;
     if (offset == UINT32_MAX || bytes / 2U > UINT32_MAX - offset ||
         !backend_write_texture(backend, texture, offset,
-                               width != out_width || height != out_height ? scaled : rgba,
+                               width != out_width || height != out_height ? g_reduced : rgba,
                                bytes / 2U))
         return 0;
     {
@@ -2436,11 +2439,11 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             if (next_height == 0U) next_height = 1U;
             texels = next_width * next_height;
             for (index = 0U; index < texels; ++index)
-                scaled[index] = rgba[0];
+                g_reduced[index] = rgba[0];
             offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                             (uint8_t)next);
             if (offset == UINT32_MAX ||
-                !backend_write_texture(backend, texture, offset, scaled, texels))
+                !backend_write_texture(backend, texture, offset, g_reduced, texels))
                 return 0;
             texture->levels |= (uint16_t)(1U << next);
             texture->levels_resampled |= (uint16_t)(1U << next);
@@ -5040,7 +5043,6 @@ static int backend_wait_submitted(MiniGLRixBackend *backend);
  * when no pages hold a copy.  0 when it cannot. */
 static int backend_refresh_reduced(MiniGLRixBackend *backend, MiniGLRixTexture **texture)
 {
-    static uint32_t rect[256U * 256U];
     MiniGLRixTexture *t = *texture;
     unsigned level;
 
@@ -5098,11 +5100,11 @@ static int backend_refresh_reduced(MiniGLRixBackend *backend, MiniGLRixTexture *
                 bottom = ((cy + 1U) * height + 7U) / 8U;
                 if (left >= right || top >= bottom)
                     continue;
-                texture_resample(rect, (uint16_t)width, (uint16_t)height, rgba, source_width,
+                texture_resample(g_reduced, (uint16_t)width, (uint16_t)height, rgba, source_width,
                                  source_height, left, top, right, bottom);
                 for (y = top; y < bottom; ++y)
                     if (!backend_write_texture(backend, t, offset + y * width + left,
-                                               rect + (size_t)(y - top) * (right - left),
+                                               g_reduced + (size_t)(y - top) * (right - left),
                                                right - left))
                         return 0;
                 minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES,
