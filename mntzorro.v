@@ -693,6 +693,7 @@ module MNTZorro_v0_1_S00_AXI
   (* ASYNC_REG = "TRUE" *) reg [2:0] zREAD_sync;
 
   (* ASYNC_REG = "TRUE" *) reg [1:0] znFCS_sync;
+  (* ASYNC_REG = "TRUE" *) reg [1:0] zDOE_sync = 0;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znDS1_sync;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znDS0_sync;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znRST_sync;
@@ -911,15 +912,27 @@ module MNTZorro_v0_1_S00_AXI
   assign ZORRO_NCINH = z_ovr?1'b1:1'b0; // inverse
   assign ZORRO_NSLAVE = (ZORRO_DOE & slaven)?1'b0:1'b1; // cannot gate by FCS for Z2
 `endif
+`ifdef ZORRO3
+  // DOE turns the data drivers and DTACK on at the pins. A read that the
+  // card can answer before DOE (the read-ahead line) would otherwise get
+  // both at the same instant, and the bus transceivers take longer to turn
+  // round than the DTACK transistor does to pull. While the card drives
+  // data, DTACK therefore waits until DOE has been seen up for a clock
+  // (zDOE_sync[1]): the drivers have been on for 10 to 20 ns by then.
+  // Writes do not drive data and keep DTACK from the DOE pin.
+  wire dtack_pin = dtack & (zDOE_sync[1] | ~(dataout_enable | dataout_z3));
+`else
+  wire dtack_pin = dtack;
+`endif
 `ifdef ZORRO_BUS_PROBE
   // bus probe experiment: DTACK straight from the data strobe pins while the
   // state machine has a memory write armed
   reg bp_gate_armed = 0;
   wire bp_gate_dtack = bp_gate_armed &&
                        !(ZORRO_NUDS && ZORRO_NLDS && ZORRO_NDS1 && ZORRO_NDS0);
-  assign ZORRO_NDTACK = (ZORRO_DOE & (dtack | bp_gate_dtack)) ?1'b1:1'b0;
+  assign ZORRO_NDTACK = (ZORRO_DOE & (dtack_pin | bp_gate_dtack)) ?1'b1:1'b0;
 `else
-  assign ZORRO_NDTACK = (ZORRO_DOE & dtack) ?1'b1:1'b0; // inverse, pull-down transistor on output
+  assign ZORRO_NDTACK = (ZORRO_DOE & dtack_pin) ?1'b1:1'b0; // inverse, pull-down transistor on output
 `endif
   wire [22:0] z3_addr_out = {data_z3_low16, 7'bZZZ_ZZZZ}; // FIXME this creates tri-cell warning?
   //wire [22:0] z3_addr_out = {data_z3_low16, 7'b111_1111}; // FIXME this creates tri-cell warning?
@@ -965,6 +978,7 @@ module MNTZorro_v0_1_S00_AXI
     znDS1_sync  <= {znDS1_sync[0],ZORRO_NDS1};
     znDS0_sync  <= {znDS0_sync[0],ZORRO_NDS0};
     znFCS_sync  <= {znFCS_sync[0],ZORRO_NFCS};
+    zDOE_sync   <= {zDOE_sync[0],ZORRO_DOE};
     znCFGIN_sync<= {znCFGIN_sync[1:0],ZORRO_NCFGIN};
 
     znRST_sync  <= {znRST_sync[0],ZORRO_NIORST};
@@ -1430,6 +1444,10 @@ module MNTZorro_v0_1_S00_AXI
   // /FCS falls on this edge for a read of the longword that is kept ready
   wire       mpf_next_now = z3pre_mem_now && zREAD_sync[0] && mpf_next_ok && mpf_valid &&
                             (z3addr2 == mpf_next_addr);
+  // What retires the line on this very edge without a state of its own: a
+  // hit on the same edge must not use what the registers still hold.
+  wire       mpf_retire_now = (axi_reg5[1] && zorro_interrupt_pulse != axi_reg5[0]) ||
+                              !z3_read_ahead;
   reg        rd_fill_mem = 0;      // the read-ahead fill in flight is a memory line
   reg        rd_req_fill_mem = 0;
 
@@ -2705,7 +2723,7 @@ module MNTZorro_v0_1_S00_AXI
     if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_WRITE_EARLY ||
         zorro_state == Z3_WRITE_EARLY_B ||
         zorro_state == Z3_REGWRITE_PRE || zorro_state == Z3_REGREAD_PRE ||
-        (axi_reg5[1] && zorro_interrupt_pulse != axi_reg5[0]) || !z3_read_ahead) begin
+        mpf_retire_now) begin
       mpf_valid <= 0;
       mpf_next_ok <= 0;
     end
@@ -2717,7 +2735,9 @@ module MNTZorro_v0_1_S00_AXI
     if (m00_axi_wvalid_z3 && m00_axi_wready)
       m00_axi_wvalid_z3 <= 0;
 
-    if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_REGWRITE_PRE ||
+    // any Zorro write retires the receive line, an early one included
+    if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_WRITE_EARLY_B ||
+        zorro_state == Z3_REGWRITE_PRE ||
         rxpf_select != eth_rx_frame_select)
       rxpf_valid <= 0;
 
@@ -3374,7 +3394,14 @@ module MNTZorro_v0_1_S00_AXI
             // z3addr_in_ram and z3_mapped_addr are not there yet, z3pre_mem
             // is. DTACK goes out now; DOE holds it back at the pin until data
             // time, and the master samples it only after its strobes.
-            if (z3_write_early && z3pre_mem && zorro_write && m00_write_can_post && !z_reset) begin
+            // A write that finds the port busy takes the fast path below,
+            // with the fast path's strobe timing.
+            if (z3_write_early && z3pre_mem && zorro_write && m00_write_can_post && !z_reset
+`ifdef ZORRO_BUS_PROBE
+                // the probe's own paths replace the firmware's
+                && !bp_early_ack && !bp_gate && bp_delay == 0
+`endif
+               ) begin
               slaven <= 1;
               dtack <= 1;
               zorro_state <= Z3_WRITE_EARLY_B;
@@ -3459,7 +3486,7 @@ module MNTZorro_v0_1_S00_AXI
 `endif
               // the read-ahead line holds this address, further up than the
               // longword it keeps ready
-              if (mpf_hit && mpf_valid && |z3_mapped_addr[31:16]) begin
+              if (mpf_hit && mpf_valid && !mpf_retire_now && |z3_mapped_addr[31:16]) begin
                 data_z3_hi16  <= {mpf_buf[mpf_hit_idx][7:0],   mpf_buf[mpf_hit_idx][15:8]};
                 data_z3_low16 <= {mpf_buf[mpf_hit_idx][23:16], mpf_buf[mpf_hit_idx][31:24]};
                 mpf_zlast <= z3addr;
@@ -3480,7 +3507,7 @@ module MNTZorro_v0_1_S00_AXI
             // ... unless /FCS falls on this edge for the longword the
             // read-ahead line keeps ready: its data goes on the pins now and
             // Z3_RD_DTACK sets DTACK on the next edge.
-            if (mpf_next_now && !z_reset) begin
+            if (mpf_next_now && !mpf_retire_now && !z_reset) begin
               data_z3_hi16  <= {mpf_next_data[7:0],   mpf_next_data[15:8]};
               data_z3_low16 <= {mpf_next_data[23:16], mpf_next_data[31:24]};
               dataout_z3 <= 1;
@@ -3603,6 +3630,11 @@ module MNTZorro_v0_1_S00_AXI
         // taken up while the port was free; only a fabric reset in between
         // makes this state wait. Z3_ENDCYCLE then finds the cycle over, or
         // holds DTACK as for any other.
+        //
+        // An Amiga reset that arrives between the DTACK and this post takes
+        // the write with it. No cycle can come in between (the state machine
+        // answers none before the post), so the card is left as if the reset
+        // had come one write sooner.
         Z3_WRITE_EARLY_POST: begin
           if (m00_write_can_post) begin
             m00_axi_wstrb_z3 <= z3_early_strobes;
