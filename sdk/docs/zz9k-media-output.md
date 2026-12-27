@@ -187,8 +187,8 @@ code with a plain scalar reference. In order:
 ## Cost
 
 Measured with `build/media_output_test --bench` on a PC (x86-64, `-O2`, one
-picture, best of 20). The card figures further down are estimates, not
-measurements.
+picture, best of 20). The PC build has no NEON, so this is the scalar code. The
+table says nothing about the card.
 
 | Picture | PC |
 | --- | ---: |
@@ -198,18 +198,77 @@ measurements.
 | 640x480 to 640x480, RGB565 or 8 planes | 1.1 to 1.3 ms |
 | 640x480 to 320x240, 8 planes, box average | 0.62 ms |
 
-The loop is scalar C compiled for the Cortex-A9 with `-O2`; there is no NEON
-kernel. [INFERENCE] At 50 to 80 cycles a pixel and 666 MHz that
-is about 6 to 9 ms for 320x240 and 25 to 35 ms for 640x480, on core 1 next to
-the decoder. 25 fps leaves 40 ms a picture, so 320x240 output leaves room for
-the decode and 640x480 does not. `value[2]` of status page 6 and `zz9k-mediaout`
-give the real figure. The first picture with a 256-colour host palette also pays
-for building its colour table. The conversion tables are static data on core 1:
-about 107 KB of BSS (`sdk_media_output.o`).
+On the card, parts of the loop are NEON, bit-exact with the scalar code:
+
+| Step | NEON | Scalar |
+| --- | --- | --- |
+| RGB565 and RGB555 colour matrix and quantiser, with and without dither | 8 pixels at a time | the last `width % 8` pixels of a row |
+| Vertical blend of two source rows, any format | 8 pixels at a time | the last pixels of a row |
+| Horizontal two-tap pass, any format: every bilinear case (1:1 chroma, enlarging, shrinking by less than two) and point sampling that shrinks by less than about two | 8 pixels at a time | the last pixels of a row, source planes narrower than 16 pixels, stronger point-sampled shrinks |
+| Box average (an axis that shrinks by two or more) | no | all of it |
+| INDEX8 and bitplane quantiser, subpicture blend | no | all of it |
+
+I have not timed the NEON code on a card. `value[2]` of status page 6 and
+`zz9k-mediaout` give the real figure. The older estimates were for the scalar
+code: about 6 to 9 ms for 320x240 and 25 to 35 ms for 640x480 on core 1, and
+issue 548 reports about 28 ms for a 640x360 RGB565 picture. [INFERENCE] INDEX8
+and bitplane output spend most of their time in the scalar quantiser, so those
+estimates still apply to them: at 25 fps (40 ms a picture) 320x240 output leaves
+room for the decode and 640x480 does not.
+
+The first picture with a 256-colour host palette also pays for building its
+colour table. The conversion tables are static data on core 1: about 107 KB of
+BSS (`sdk_media_output.o`).
 
 A subpicture layer adds the time to blend it, and the time to copy the picture
 when `HOLD_LAST` is set, to `value[2]` of page 6
 ([zz9k-media-subpicture.md](zz9k-media-subpicture.md)).
+
+## The picture as a MiniGL texture
+
+A program can put the video under its own MiniGL graphics without the pixels
+crossing the Zorro bus. This depends on the MiniGL library and module parts of
+issue 548. Without them the calls below are ordinary texture uploads.
+
+Use `ZZ9K_SURFACE_FORMAT_RGB565` output with two slots on Zorro III. PRESENT N
+answers OK only after picture N-1 has been written, so after that reply the
+other slot holds picture N-1 complete. "The other slot" is the one the reply
+does not name: PRESENT N goes to slot 1 when the reply has
+`ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_SLOT1`. The first PRESENT after a
+configuration has no earlier picture. The complete slot stays as it is until the
+next PRESENT or REFRESH.
+
+Pass a pointer into that slot to `glTexSubImage2D` with `GL_RGB` and
+`GL_UNSIGNED_SHORT_5_6_5`; the big-endian words of the slot are what these
+arguments describe. With a MiniGL library and module that support card-memory
+texture sources, the library sends the card a reference and the card reads its
+own memory. Otherwise the pixels are copied as before. Either way the call is
+done with the slot when it returns.
+
+On the RasterIX renderer a texture side is at most 256 texels, so a 640x360
+picture is drawn from a grid of six textures: columns 256, 256 and 128 wide,
+rows 256 and 128 high, with 104 rows of the lower ones used. With the output
+configured at 640x360 and a pitch of 1280 bytes:
+
+```c
+static const int tile_x[3] = { 0, 256, 512 }, tile_w[3] = { 256, 256, 128 };
+static const int tile_y[2] = { 0, 256 }, tile_h[2] = { 256, 104 };
+
+glPixelStorei(GL_UNPACK_ROW_LENGTH, 640);
+for (row = 0; row < 2; row++) {
+    for (col = 0; col < 3; col++) {
+        glBindTexture(GL_TEXTURE_2D, texture[row][col]);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, tile_x[col]);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, tile_y[row]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, tile_w[col], tile_h[row],
+                        GL_RGB, GL_UNSIGNED_SHORT_5_6_5, slot);
+    }
+}
+```
+
+Create the textures once, with `GL_NEAREST` for both filters, and draw each
+tile 1:1: the lower row uses texture coordinates up to 104/128. Reset the three
+unpack values afterwards if other uploads depend on them.
 
 ## Testing
 
@@ -218,6 +277,11 @@ from 1:1 to 1x1, every depth, both planar layouts, odd widths, host palettes),
 the slot, pending and BUSY state machine, and the firmware and SDK mirrors.
 `sdk/tests/media_output_abi_test.c` and `sdk/tests/mediaout_logic_test.c` cover
 the request builder, the reply decoders and the tool logic.
+
+`test/media_neon/run.sh` needs Docker. It builds the converter for ARM twice,
+with and without the NEON kernels, compares the two under qemu-arm and runs
+`media_output_test` against the NEON build. The times it prints are of emulated
+code and do not describe the card.
 
 ### Card test with zz9k-mediaout
 
@@ -244,5 +308,6 @@ window still has room for. Options: `-f rgb565|rgb555|index8|planar`, `-s WxH`,
 
 ## Not implemented
 
-Error-diffusion dither, HAM output, an adaptive palette per picture, a NEON
-conversion kernel and audio in `zz9k-mediaout`.
+Error-diffusion dither, HAM output, an adaptive palette per picture, NEON
+kernels for the INDEX8 and bitplane quantiser and the box average, and audio in
+`zz9k-mediaout`.

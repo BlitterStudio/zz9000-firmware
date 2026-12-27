@@ -8,6 +8,12 @@
  * Bayer threshold per channel. Tables are cached across pictures keyed by the
  * geometry and format, so a picture costs the per-pixel work only.
  *
+ * On ARM with NEON the two-tap passes of the scaler and the RGB565/RGB555
+ * row conversion use NEON kernels, bit-exact with the scalar loops, which
+ * stay as the tail handling, as the path for everything the kernels do not
+ * cover and as the only path in builds without NEON (the host tests).
+ * test/media_neon/run.sh compares both builds under qemu-arm.
+ *
  * Core 1 is the only caller at run time, so the scratch below is static and
  * unlocked. The host tests call it from one thread.
  *
@@ -17,6 +23,14 @@
 #include "sdk_media_output.h"
 
 #include <string.h>
+
+/* SDK_MEDIA_OUTPUT_NO_NEON builds the scalar reference on ARM, for the
+ * comparison test. */
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && \
+	!defined(SDK_MEDIA_OUTPUT_NO_NEON)
+#include <arm_neon.h>
+#define OUTPUT_NEON 1
+#endif
 
 #define MAX_W SDK_MEDIA_OUTPUT_MAX_WIDTH
 #define MAX_CHROMA_W ((SDK_MEDIA_OUTPUT_MAX_SOURCE_WIDTH + 1U) / 2U)
@@ -360,6 +374,68 @@ static void ensure_plan(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh,
 	plan.valid = 1U;
 }
 
+#ifdef OUTPUT_NEON
+/* The blend of two source rows, eight pixels at a time, for w in 1..255.
+ * Returns the number of pixels written; the caller finishes the rest. */
+static uint32_t blend_rows_neon(uint8_t *dst, const uint8_t *a,
+	                            const uint8_t *b, uint32_t w, uint32_t n)
+{
+	const uint8x8_t wa = vdup_n_u8((uint8_t)(256U - w));
+	const uint8x8_t wb = vdup_n_u8((uint8_t)w);
+	uint32_t x;
+
+	for (x = 0U; x + 8U <= n; x += 8U) {
+		uint16x8_t sum = vmull_u8(vld1_u8(a + x), wa);
+
+		sum = vmlal_u8(sum, vld1_u8(b + x), wb);
+		vst1_u8(dst + x, vrshrn_n_u16(sum, 8));
+	}
+	return x;
+}
+
+/* The two-tap horizontal pass, eight output pixels at a time. The taps of a
+ * block are gathered from a 16-byte window of the source row, which covers
+ * every bilinear ratio (an axis that shrinks by two or more takes the area
+ * path instead). The window never leaves the `size` pixels of the row.
+ * Returns the number of pixels written: it stops at the first block whose
+ * taps do not fit a window (point sampling of a strong shrink) and writes
+ * nothing for a row narrower than the window. */
+static uint32_t horizontal_taps_neon(const struct tap2 *tap,
+	                                 const uint8_t *src, uint32_t size,
+	                                 uint8_t *dst, uint32_t dw)
+{
+	uint32_t x;
+
+	if (size < 16U)
+		return 0U;
+	for (x = 0U; x + 8U <= dw; x += 8U) {
+		uint32_t base = tap[x].i0;
+		uint16x8x4_t t; /* i0, i1, w, pad */
+		uint16x8_t first, sum;
+		uint8x8x2_t window;
+		uint8x8_t a, b, w;
+
+		if (base > size - 16U)
+			base = size - 16U;
+		if ((uint32_t)tap[x + 7U].i1 - base > 15U)
+			break;
+		t = vld4q_u16(&tap[x].i0);
+		first = vdupq_n_u16((uint16_t)base);
+		window.val[0] = vld1_u8(src + base);
+		window.val[1] = vld1_u8(src + base + 8U);
+		a = vtbl2_u8(window, vmovn_u16(vsubq_u16(t.val[0], first)));
+		b = vtbl2_u8(window, vmovn_u16(vsubq_u16(t.val[1], first)));
+		w = vmovn_u16(t.val[2]);
+		/* a * (256 - w) + b * w; the steps may wrap, the result fits */
+		sum = vshll_n_u8(a, 8);
+		sum = vmlsl_u8(sum, a, w);
+		sum = vmlal_u8(sum, b, w);
+		vst1_u8(dst + x, vrshrn_n_u16(sum, 8));
+	}
+	return x;
+}
+#endif
+
 /* The row of a plane that output row y reads: a source row when it needs no
  * blending, else `tmp` holding the vertical pass. */
 static const uint8_t *vertical_row(const uint8_t *src, uint32_t pitch,
@@ -403,14 +479,19 @@ static const uint8_t *vertical_row(const uint8_t *src, uint32_t pitch,
 		if (t.w == 0U)
 			return a;
 		b = src + (size_t)t.i1 * pitch;
-		for (x = 0U; x < width; x++)
+		x = 0U;
+#ifdef OUTPUT_NEON
+		x = blend_rows_neon(tmp, a, b, t.w, width);
+#endif
+		for (; x < width; x++)
 			tmp[x] = (uint8_t)((a[x] * (256U - t.w) + b[x] * t.w + 128U) >> 8);
 		return tmp;
 	}
 }
 
+/* `size` is the number of pixels in the source row. */
 static void horizontal_row(const struct hplan *p, const uint8_t *src,
-	                       uint8_t *dst, uint32_t dw)
+	                       uint32_t size, uint8_t *dst, uint32_t dw)
 {
 	uint32_t x;
 
@@ -430,7 +511,13 @@ static void horizontal_row(const struct hplan *p, const uint8_t *src,
 		}
 		return;
 	}
-	for (x = 0U; x < dw; x++) {
+	x = 0U;
+#ifdef OUTPUT_NEON
+	x = horizontal_taps_neon(p->u.tap, src, size, dst, dw);
+#else
+	(void)size;
+#endif
+	for (; x < dw; x++) {
 		const struct tap2 *t = &p->u.tap[x];
 		uint32_t a = src[t->i0];
 		uint32_t b = src[t->i1];
@@ -572,7 +659,7 @@ static int32_t clamp8(int32_t v)
 	} while (0)
 
 #define ROW_LOOP(STORE) \
-	for (x = 0U; x < w; x++) { \
+	for (; x < w; x++) { \
 		uint32_t k_ = x & 3U; \
 		int32_t r_, g_, b_; \
 		YUV_TO_RGB(yl[x], cbl[x], crl[x], r_, g_, b_); \
@@ -585,6 +672,84 @@ enum row_kind {
 	ROW_HOST,
 	ROW_RGB,
 };
+
+#ifdef OUTPUT_NEON
+/* level_for() of eight values. `top` is levels - 1 and `bias` is
+ * floor(threshold * 255 / 32), so the level is floor(m / 255) of
+ * m = v * top + bias, which is (m + (m >> 8) + 1) >> 8 for m below 65535
+ * and never exceeds `top`. */
+static inline uint8x8_t level_neon(uint8x8_t v, uint8x8_t top, uint16x8_t bias)
+{
+	uint16x8_t m = vmlal_u8(bias, v, top);
+
+	return vaddhn_u16(vsraq_n_u16(m, m, 8), vdupq_n_u16(1U));
+}
+
+/* (lo, hi) + 128 >> 8, clamped to 0..255. */
+static inline uint8x8_t channel_neon(int32x4_t lo, int32x4_t hi)
+{
+	return vqmovn_u16(vcombine_u16(vqrshrun_n_s32(lo, 8),
+	                               vqrshrun_n_s32(hi, 8)));
+}
+
+/* YUV_TO_RGB and the RGB565/RGB555 quantiser, eight pixels at a time, to
+ * big-endian words. Returns the number of pixels written, a multiple of
+ * eight; the caller finishes the row, with the same dither phase. */
+static uint32_t rgb_row_neon(uint32_t format, int dither, uint32_t y,
+	                         uint32_t w, const uint8_t *yl,
+	                         const uint8_t *cbl, const uint8_t *crl,
+	                         uint8_t *out)
+{
+	static const int16_t matrix[4] = { 298, 409, 100, 208 };
+	const int rgb565 = format == SDK_SURFACE_FORMAT_RGB565;
+	const int16x4_t coef = vld1_s16(matrix);
+	const int16x4_t coef_b = vdup_n_s16(516);
+	const uint8x8_t top = vdup_n_u8(31U);
+	const uint8x8_t top_g = vdup_n_u8(rgb565 ? 63U : 31U);
+	/* red's position in the high byte */
+	const int8x8_t r_shift = vdup_n_s8(rgb565 ? 3 : 2);
+	uint16_t phase[8];
+	uint16x8_t bias;
+	uint32_t k, x;
+
+	for (k = 0U; k < 8U; k++) {
+		uint32_t thr = dither ? 2U * bayer4[y & 3U][k & 3U] + 1U : 16U;
+
+		phase[k] = (uint16_t)(thr * 255U / 32U);
+	}
+	bias = vld1q_u16(phase);
+	for (x = 0U; x + 8U <= w; x += 8U) {
+		int16x8_t luma = vreinterpretq_s16_u16(
+			vsubl_u8(vld1_u8(yl + x), vdup_n_u8(16U)));
+		int16x8_t cb = vreinterpretq_s16_u16(
+			vsubl_u8(vld1_u8(cbl + x), vdup_n_u8(128U)));
+		int16x8_t cr = vreinterpretq_s16_u16(
+			vsubl_u8(vld1_u8(crl + x), vdup_n_u8(128U)));
+		int32x4_t lo = vmull_lane_s16(vget_low_s16(luma), coef, 0);
+		int32x4_t hi = vmull_lane_s16(vget_high_s16(luma), coef, 0);
+		uint8x8_t r, g, b;
+		uint8x8x2_t word; /* high byte, low byte */
+
+		r = channel_neon(vmlal_lane_s16(lo, vget_low_s16(cr), coef, 1),
+		                 vmlal_lane_s16(hi, vget_high_s16(cr), coef, 1));
+		g = channel_neon(
+			vmlsl_lane_s16(vmlsl_lane_s16(lo, vget_low_s16(cb), coef, 2),
+			               vget_low_s16(cr), coef, 3),
+			vmlsl_lane_s16(vmlsl_lane_s16(hi, vget_high_s16(cb), coef, 2),
+			               vget_high_s16(cr), coef, 3));
+		b = channel_neon(vmlal_lane_s16(lo, vget_low_s16(cb), coef_b, 0),
+		                 vmlal_lane_s16(hi, vget_high_s16(cb), coef_b, 0));
+		r = level_neon(r, top, bias);
+		g = level_neon(g, top_g, bias);
+		b = level_neon(b, top, bias);
+		word.val[0] = vorr_u8(vshl_u8(r, r_shift), vshr_n_u8(g, 3));
+		word.val[1] = vorr_u8(vshl_n_u8(g, 5), b);
+		/* byte stores: the pitch need not be even */
+		vst2_u8(out + 2U * x, word);
+	}
+	return x;
+}
+#endif
 
 static void convert_row(enum row_kind kind, int dither, uint32_t y,
 	                    uint32_t w, const uint8_t *yl, const uint8_t *cbl,
@@ -602,6 +767,7 @@ static void convert_row(enum row_kind kind, int dither, uint32_t y,
 		tg[k] = quant.table[1][t];
 		tb[k] = quant.table[2][t];
 	}
+	x = 0U;
 	switch (kind) {
 	case ROW_CUBE:
 		ROW_LOOP(out[x] = (uint8_t)(tr[k_][r_] + tg[k_][g_] + tb[k_][b_]));
@@ -613,6 +779,9 @@ static void convert_row(enum row_kind kind, int dither, uint32_t y,
 		ROW_LOOP(out[x] = inverse.lut[tr[k_][r_] + tg[k_][g_] + tb[k_][b_]]);
 		break;
 	default:
+#ifdef OUTPUT_NEON
+		x = rgb_row_neon(quant.format, dither, y, w, yl, cbl, crl, out);
+#endif
 		ROW_LOOP({
 			uint32_t v_ = (uint32_t)(tr[k_][r_] + tg[k_][g_] + tb[k_][b_]);
 
@@ -734,11 +903,11 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 		uint8_t *out;
 
 		if (!plan.luma.identity) {
-			horizontal_row(&plan.luma, vy, row.hy, dw);
+			horizontal_row(&plan.luma, vy, sw, row.hy, dw);
 			yl = row.hy;
 		}
-		horizontal_row(&plan.chroma, vcb, row.hcb, dw);
-		horizontal_row(&plan.chroma, vcr, row.hcr, dw);
+		horizontal_row(&plan.chroma, vcb, cw, row.hcb, dw);
+		horizontal_row(&plan.chroma, vcr, cw, row.hcr, dw);
 		if (y >= blend_first && y < blend_end) {
 			uint32_t t0 = layer->now_us ? layer->now_us() : 0U;
 

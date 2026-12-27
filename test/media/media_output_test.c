@@ -22,6 +22,12 @@
 #include "sdk_media_output.h"
 #include "zz9k/media_output.h"
 
+/* The ARM build of test/media_neon/run.sh is 32-bit: every mapping is
+ * already reachable by a job's 32-bit address. */
+#if !defined(MAP_32BIT) && UINTPTR_MAX == 0xffffffffU
+#define MAP_32BIT 0
+#endif
+
 static int checks;
 static int failures;
 

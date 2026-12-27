@@ -231,6 +231,10 @@ jobs:
         run: make -C test/mmu test
       - name: Media session suite
         run: make -C test/media test
+      # The NEON converter only exists on ARM: built for armhf and run under
+      # qemu-arm in a container.
+      - name: Media output NEON exactness
+        run: bash test/media_neon/run.sh
       - name: WebM demux suite
         run: make -C test/webm test
       - name: Palette shadow suite
