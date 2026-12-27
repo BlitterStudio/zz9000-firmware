@@ -331,6 +331,32 @@ static inline uint32_t mw_resident_slot_bytes(uint32_t format)
 #define MW_FEATURE_VERTEX_BLEND  (1UL << 10)
 #define MW_FEATURE_FRAMEBUFFER   (1UL << 11)
 #define MW_FEATURE_RGB_RENDERBUFFER (1UL << 12)
+/* Granted when the card can read texture data from card memory: the library
+ * may then send MW_TEXTURE_SPAN. */
+#define MW_FEATURE_CARD_TEXTURE (1UL << 13)
+/* TEXTURE_SPAN: a synchronous request, sent like MW_CAPTURE. It replaces a
+ * rectangle of level 0 of a 2D texture with pixels that are already in card
+ * memory, as glTexSubImage2D with GL_RGB / GL_UNSIGNED_SHORT_5_6_5 would. The
+ * source span's board offset and length travel in op_arg2 and op_arg3. */
+#define MW_TEXTURE_SPAN             7UL
+
+/* The library's minigl_wire.h declares the same struct under the same guard. */
+#ifndef MW_TEXTURE_SPAN_REQUEST_DEFINED
+#define MW_TEXTURE_SPAN_REQUEST_DEFINED
+typedef struct MWTextureSpanRequest {        /* 44 bytes, big-endian words */
+    uint8_t id[4];       /* MW_TEXTURE_SPAN */
+    uint8_t format[4];   /* RGBFTYPE; 10 (R5G6B5, big-endian words) only */
+    uint8_t pitch[4];    /* source bytes per row */
+    uint8_t src_x[4];    /* first source pixel within a row */
+    uint8_t src_y[4];    /* first source row */
+    uint8_t name[4];     /* wire texture name */
+    uint8_t level[4];    /* 0 */
+    uint8_t xoffset[4];
+    uint8_t yoffset[4];
+    uint8_t width[4];
+    uint8_t height[4];
+} MWTextureSpanRequest;
+#endif
 #define MW_VERTEX_UNITS          4UL   /* GL_MAX_VERTEX_UNITS_ARB with VERTEX_BLEND */
 #define MW_PALETTE_MATRICES      32UL  /* GL_MAX_PALETTE_MATRICES_ARB with VERTEX_BLEND */
 /* LIMITS request is the id alone; the reply is four big-endian words: stencil

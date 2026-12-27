@@ -744,6 +744,11 @@ int mw_service_poll(void)
         mw_wire_st32(&g_status->trace_fallback_reason, minigl_raster_first_fallback_reason());
     }
 
+    /* Read the operation sequence before the ring's producer sequence. The host
+     * publishes its packets before an operation, so every packet sent before
+     * the operation seen here is part of the drain below and runs first. */
+    uint32_t op_seq = mw_wire_ld32(&g_ctrl->op_seq);
+
     /* 1. Process asynchronous command packets from slot ring.
      * Guard rails: a gap no compliant host can produce means uninitialized
      * or destroyed control memory -- resynchronize once instead of
@@ -810,7 +815,6 @@ int mw_service_poll(void)
     }
 
     /* 2. Process synchronous bridge operations (op_code != 0) */
-    uint32_t op_seq = mw_wire_ld32(&g_ctrl->op_seq);
     if (op_seq != mw_wire_ld32(&g_ctrl->op_done_seq)) {
         uint32_t op = mw_wire_ld32(&g_ctrl->op_code);
         uint32_t handle = mw_wire_ld32(&g_ctrl->op_handle);
@@ -886,7 +890,7 @@ int mw_service_poll(void)
             break;
         }
 
-        case 6: { /* BLIT / CAPTURE: Direct VRAM presentation / capture */
+        case 6: { /* BLIT / CAPTURE / TEXTURE_SPAN: a request with a span of card memory */
             mw_ctx *c = mw_service_find_context(handle);
             if (!c || !g_reply_ptr || !g_reply_capacity) {
                 mw_wire_st32(&g_ctrl->op_status, MW_STATUS_UNAVAILABLE);
@@ -912,7 +916,8 @@ int mw_service_poll(void)
                     Xil_DCacheInvalidateRange((INTPTR)g_reply_ptr, req_bytes);
 #endif
                     uint32_t req_id = mw_be32(g_reply_ptr);
-                    if (req_id != MW_BLIT && req_id != MW_CAPTURE) {
+                    if (req_id != MW_BLIT && req_id != MW_CAPTURE &&
+                        req_id != MW_TEXTURE_SPAN) {
                         mw_wire_st32(&g_ctrl->op_status, MW_STATUS_INVALID);
                     } else {
 #if defined(MINIGL_HOST_TEST)
