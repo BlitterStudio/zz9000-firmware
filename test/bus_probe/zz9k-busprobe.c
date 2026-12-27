@@ -13,9 +13,10 @@
  *   zz9k-busprobe mode [fast|safe]     show or set the firmware's write path
  *                                      (docs/configuration.md)
  *
- * verify and mode need no probe. path words select the experimental write
- * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
- * the path that mode shows.
+ * verify and mode need no probe. path words select the experimental paths:
+ * gate, early, early1, early2 and delay=N (0 to 15 clocks) for writes, ahead
+ * and ahead1 for reads. Without a write word the card uses the path that
+ * mode shows.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *
@@ -57,7 +58,11 @@
 #define BP_GATE 0x0010
 #define BP_EARLY 0x0040
 #define BP_DELAY_SHIFT 8
-#define BP_PATH 0x0f50
+#define BP_EARLY1 0x1000
+#define BP_EARLY2 0x2000
+#define BP_AHEAD 0x4000
+#define BP_AHEAD1 0x8000
+#define BP_PATH 0xff50
 
 #define CLOCK_NS 10
 
@@ -134,12 +139,13 @@ static void print_control(ULONG c)
 {
     printf("counting: %s%s, class: %s\n", (c & BP_RUN) ? "yes" : "no", (c & 0x10000) ? " (clearing)" : "",
            class_names[(c >> BP_CLASS_SHIFT) & 3]);
-    printf("write path:%s%s", (c & BP_GATE) ? " gate" : "", (c & BP_EARLY) ? " early" : "");
+    printf("write path:%s%s%s%s", (c & BP_GATE) ? " gate" : "", (c & BP_EARLY) ? " early" : "",
+           (c & BP_EARLY1) ? " early1" : "", (c & BP_EARLY2) ? " early2" : "");
     if ((c >> BP_DELAY_SHIFT) & 15)
         printf(" delay=%lu", (c >> BP_DELAY_SHIFT) & 15);
-    if (!(c & BP_PATH))
+    if (!(c & (BP_PATH & ~(BP_AHEAD | BP_AHEAD1))))
         printf(" stock");
-    printf("\n");
+    printf("\nread path:%s\n", (c & BP_AHEAD1) ? " ahead1" : (c & BP_AHEAD) ? " ahead" : " stock");
 }
 
 static int path_words(int argc, char **argv, int first, UWORD *bits)
@@ -153,6 +159,14 @@ static int path_words(int argc, char **argv, int first, UWORD *bits)
             *bits |= BP_GATE;
         else if (!strcmp(argv[i], "early"))
             *bits |= BP_EARLY;
+        else if (!strcmp(argv[i], "early1"))
+            *bits |= BP_EARLY | BP_EARLY1;
+        else if (!strcmp(argv[i], "early2"))
+            *bits |= BP_EARLY | BP_EARLY1 | BP_EARLY2;
+        else if (!strcmp(argv[i], "ahead"))
+            *bits |= BP_AHEAD;
+        else if (!strcmp(argv[i], "ahead1"))
+            *bits |= BP_AHEAD | BP_AHEAD1;
         else if (!strncmp(argv[i], "delay=", 6) && atoi(argv[i] + 6) >= 0 && atoi(argv[i] + 6) <= 15)
             *bits |= (UWORD) (atoi(argv[i] + 6) << BP_DELAY_SHIFT);
         else
@@ -430,7 +444,7 @@ int main(int argc, char **argv)
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify |\n"
                "       mode [fast|safe]]\n"
-               "path: gate early delay=0..15\n");
+               "path: gate early early1 early2 delay=0..15 ahead ahead1\n");
         rc = 10;
     }
     return rc;
