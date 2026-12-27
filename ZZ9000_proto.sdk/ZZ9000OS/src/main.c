@@ -84,6 +84,7 @@ void Xil_AssertNonVoid() {}
 #include "zz_config.h"
 #include "usb_proxy.h"
 #include "zorro_reset_watch.h"
+#include "blitter_regs.h"
 #include "sdk_mailbox.h"
 #include "sdk_aperture_layout.h"
 #include "sdk_palette.h"
@@ -175,10 +176,6 @@ void disable_reset_out() {
 
 	print("[gpio] ADAU reset done.\r\n");
 }
-
-u32 blitter_colormode = MNTVA_COLOR_32BIT;
-static u32 blitter_dst_offset = 0;
-static u32 blitter_src_offset = 0;
 
 struct ZZ_VIDEO_STATE* video_state;
 
@@ -843,9 +840,92 @@ static int fastram_can_advertise(void)
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
 }
 
+/* The card's status word and whether the Amiga is waiting for an answer, for
+ * the blit queue (blit_queue.h). */
+static uint32_t zorro_status_read(void)
+{
+	return mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
+}
+
+static int zorro_request_pending(void)
+{
+	return (zorro_status_read() & ((1U << 31) | (1U << 30))) != 0U;
+}
+
+/* An image animation PRESENT that core 1 has or had: posting its completion
+ * copies the frame into the P96 PIP source bitmap (sdk_mailbox.c). */
+static int pip_present_task_queued(void)
+{
+	const taskq_t *q = &scheduler_shared()->queue;
+
+	for (unsigned slot = 0; slot < TASKQ_CAPACITY; slot++) {
+		if (q->descs[slot].state != TASK_FREE &&
+		    q->descs[slot].opcode ==
+		    SDK_OP_IMAGE_ANIMATION_FRAME_PRESENT)
+			return 1;
+	}
+	return 0;
+}
+
+/* What the PS last wrote to REG6, which it cannot read back. */
+static uint32_t mntzorro_ctrl6;
+
+static void mntzorro_ctrl6_set(uint32_t bit, int on)
+{
+	if (on)
+		mntzorro_ctrl6 |= bit;
+	else
+		mntzorro_ctrl6 &= ~bit;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+}
+
+/* Zorro III bus level (enum zz_z3_write). The bitstream starts on the safe
+ * path; without both write paths the bits and the key stay off. */
+static uint16_t z3_write_level = ZZ_Z3_WRITE_SAFE;
+
+static int z3_write_supported(void)
+{
+	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+	        MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U;
+}
+
+/* A REG_ZZ_Z3_WRITE value: a level, or the diagnostic form that sets the
+ * fabric's three bits one by one (docs/zorro-bus-probe.md). */
+static void z3_write_set(uint16_t value)
+{
+	uint32_t reg7 = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7);
+	uint32_t bits = 0U;
+	uint8_t path;
+	uint16_t level;
+
+	if (!zz_z3_write_select(value,
+				(reg7 & MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U,
+				(reg7 & MNTZORRO_CAP_Z3_EARLY) != 0U,
+				&path, &level))
+		return;
+	if ((path & ZZ_Z3_PATH_FAST) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_FAST;
+	if ((path & ZZ_Z3_PATH_EARLY) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_EARLY;
+	if ((path & ZZ_Z3_PATH_READ_AHEAD) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_READ_AHEAD;
+	/* One write, so the fabric never sees a mix of two levels. */
+	mntzorro_ctrl6 = (mntzorro_ctrl6 &
+		~(MNTZORRO_CTRL6_Z3_WRITE_FAST | MNTZORRO_CTRL6_Z3_WRITE_EARLY |
+		  MNTZORRO_CTRL6_Z3_READ_AHEAD)) | bits;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+	z3_write_level = level;
+}
+
+static uint16_t z3_write_query(uint16_t *present)
+{
+	*present = z3_write_supported() ? 1U : 0U;
+	return z3_write_level;
+}
+
 static void fastram_set_advertisement(int enabled)
 {
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, enabled);
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_FASTRAM_READY, enabled);
 	/* REG6 reads the aperture ACK, not the gate. A Zorro III bitstream
 	 * without the current Fast RAM capability cannot prove that it
 	 * withheld the Fast RAM PIC. Do not enable software reboot on it. */
@@ -1077,6 +1157,10 @@ static void audio_dsp_watch(void)
 void handle_amiga_reset(enum amiga_reset_mode mode) {
 	/* amiga_boot_reset_pass is consumed by the Fast-RAM step below. */
 	const int boot_pass = amiga_boot_reset_pass;
+	/* Drawing after the acknowledge is off until the next driver asks for
+	 * it. The service loop empties the queue before it looks for a reset,
+	 * so nothing is left that could be drawn into released memory. */
+	blitter_async_reset();
 	sdk_mailbox_begin_amiga_reset();
 
 	/* A FWUP or block-store job on core 1 may still own FatFs and the SD
@@ -1416,6 +1500,22 @@ int main() {
 		       "" : " unsupported by bitstream");
 	}
 
+	if (z3_write_supported()) {
+		const struct zz_config *cfg = zz_config_get();
+		uint16_t mode = zz_config_z3_write_boot();
+
+		z3_write_set(mode);
+		printf("[CFG] Zorro III memory writes: %s%s\n",
+		       z3_write_level == ZZ_Z3_WRITE_FASTEST ? "fastest" :
+		       z3_write_level == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
+		       mode != z3_write_level ?
+		       " (fastest asked for, this bitstream lacks it)" :
+		       mode == cfg->z3_write && cfg->z3_write_present &&
+		       !cfg->z3_write_invalid ? "" :
+		       mode == ZZ_Z3_WRITE_FAST ? " (default)" :
+		       " (no valid setting read)");
+	}
+
 	video_state = video_init();
 
 	if (zz_config_get()->scanline_mode_present ||
@@ -1672,23 +1772,9 @@ int main() {
 #endif
 	volatile struct ZZ9K_ENV* arm_run_env = arm_app_get_run_env();
 
-	// graphics temporary registers
-	uint32_t reg_pan_hi = 0;
-	uint16_t rect_x1 = 0;
-	uint16_t rect_x2 = 0;
-	uint16_t rect_x3 = 0;
-	uint16_t rect_y1 = 0;
-	uint16_t rect_y2 = 0;
-	uint16_t rect_y3 = 0;
-	uint16_t blitter_dst_pitch = 0;
-	uint32_t rect_rgb = 0;
-	uint32_t rect_rgb2 = 0;
-	uint32_t blitter_colormode = MNTVA_COLOR_32BIT;
-	uint32_t blitter_colormode_hibyte = 0;
-	uint16_t blitter_src_pitch = 0;
-	uint16_t blitter_user1 = 0;
-	uint16_t blitter_user2 = 0;
-	int16_t blitter_user3 = 0;	// line Bresenham work-variable seed
+	// graphics temporary registers, started over on an Amiga reset
+	struct blitter_regs blit_regs;
+	blitter_regs_init(&blit_regs);
 	struct aar_window_copy_args aar_copy = {0};
 	uint32_t aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 	uint32_t aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
@@ -1900,6 +1986,21 @@ int main() {
 		u32 writereq = (zstate & (1 << 31));
 		u32 readreq = (zstate & (1 << 30));
 
+		/* Operations queued for drawing after their acknowledge
+		 * (REG_ZZ_BLITTER_ASYNC) are drawn before the ARM does anything
+		 * else the Amiga asks for: here for reads and for everything an
+		 * idle pass serves (mailbox, doorbells, the reset watch), and
+		 * in the write branch for every write that is not itself
+		 * queued. A read is answered with the status sampled after the
+		 * drawing. */
+		if (!writereq) {
+			uint32_t status = zstate_raw;
+
+			clock_work |= blitter_queue_drain_status(video_state,
+					&status, zorro_status_read);
+			zstate_raw = status;
+		}
+
 		if (writereq) {
 			u32 zaddr = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG0);
 			u32 zdata = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG1);
@@ -1936,6 +2037,7 @@ int main() {
 				// FIXME cache this
 				u32 z3 = (zstate_raw & (1 << 25));
 
+				clock_work |= blitter_queue_drain(video_state);
 				if (ptr == NULL) {
 					// read-only window: nothing to store
 				} else if (z3) {
@@ -1966,7 +2068,10 @@ int main() {
 					}
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
-				clock_work = cpu_clock_work_register(zaddr, module_now);
+				/* REG_ZZ_BLITTER_DMA_OP decides for itself below. */
+				if (zaddr != REG_ZZ_BLITTER_DMA_OP)
+					clock_work |= blitter_queue_drain(video_state);
+				clock_work |= cpu_clock_work_register(zaddr, module_now);
 				sdk_diag_last_reg_write_addr = zaddr;
 				session_writes++;
 				session_last_write = module_now;
@@ -1978,10 +2083,10 @@ int main() {
 				switch (zaddr) {
 				// Various blitter/video registers
 				case REG_ZZ_PAN_HI:
-					reg_pan_hi = zdata << 16;
+					blit_regs.pan_hi = zdata << 16;
 					break;
 				case REG_ZZ_PAN_LO: {
-					u32 raw_pan = reg_pan_hi | zdata;
+					u32 raw_pan = blit_regs.pan_hi | zdata;
 
 					/* The native-display switch names the old fixed
 					 * capture area; capture derives its own origin, and
@@ -1991,39 +2096,37 @@ int main() {
 						break;
 
 					// cursor offset support for p96 panning
-					video_state->sprite_x_offset = rect_x1;
-					video_state->sprite_y_offset = rect_y1;
+					video_state->sprite_x_offset = blit_regs.x1;
+					video_state->sprite_y_offset = blit_regs.y1;
 
-					// FIXME: document/comment this. rect_x1/x2/y1 are used for panning inside of a screen
-					// together with blitter_colormode
+					// FIXME: document/comment this. x1/x2/y1 are used for panning inside of a screen
+					// together with the colour mode
 					// TODO: rework to dedicated registers because this makes it hard to debug
 
-					video_state->framebuffer_pan_width = rect_x2;
-					u32 framebuffer_color_format = blitter_colormode;
-					video_state->framebuffer_pan_offset = raw_pan;
-					video_state->framebuffer_pan_offset += (rect_x1 << blitter_colormode);
-					video_state->framebuffer_pan_offset += (rect_y1 * (video_state->framebuffer_pan_width << framebuffer_color_format));
+					video_state->framebuffer_pan_width = blit_regs.x2;
+					video_state->framebuffer_pan_offset =
+							blitter_regs_pan_offset(&blit_regs, raw_pan);
 					video_state->host_pan_offset = video_state->framebuffer_pan_offset;
 					video_state->host_pan_width = video_state->framebuffer_pan_width;
 					break;
 				}
 
 				case REG_ZZ_BLIT_SRC_HI:
-					blitter_src_offset = zdata << 16;
+					blit_regs.src_offset = zdata << 16;
 					break;
 				case REG_ZZ_BLIT_SRC_LO:
-					blitter_src_offset |= zdata;
+					blit_regs.src_offset |= zdata;
 					break;
 				case REG_ZZ_BLIT_DST_HI:
-					blitter_dst_offset = zdata << 16;
+					blit_regs.dst_offset = zdata << 16;
 					break;
 				case REG_ZZ_BLIT_DST_LO:
-					blitter_dst_offset |= zdata;
+					blit_regs.dst_offset |= zdata;
 					break;
 
 				case REG_ZZ_COLORMODE:
-					blitter_colormode = zdata & 0x0f;
-					blitter_colormode_hibyte = zdata >> 8;
+					blit_regs.colormode = zdata & 0x0f;
+					blit_regs.colormode_hibyte = zdata >> 8;
 					break;
 			case REG_ZZ_CONFIG:
 				// enable/disable INT6 for ethernet, audio, and vblank
@@ -2085,8 +2188,8 @@ int main() {
 					break;
 				//case REG_ZZ_SPRITE_X:
 				case REG_ZZ_SPRITE_Y:
-					video_state->sprite_x_base = (int16_t)rect_x1;
-					video_state->sprite_y_base = (int16_t)rect_y1;
+					video_state->sprite_x_base = (int16_t)blit_regs.x1;
+					video_state->sprite_y_base = (int16_t)blit_regs.y1;
 					update_hw_sprite_pos();
 
 					break;
@@ -2101,16 +2204,16 @@ int main() {
 					}
 
 					uint8_t* bmp_data = (uint8_t*) ((u32) video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					video_state->sprite_x_offset = rect_x1;
-					video_state->sprite_y_offset = rect_y1;
+					video_state->sprite_x_offset = blit_regs.x1;
+					video_state->sprite_y_offset = blit_regs.y1;
 
-					int double_sprite = (rect_x2 >> 8) & 1;
-					int hires_sprite = (rect_y2 >> 8) & 1;
+					int double_sprite = (blit_regs.x2 >> 8) & 1;
+					int hires_sprite = (blit_regs.y2 >> 8) & 1;
 
-					video_state->sprite_width  = rect_x2;
-					video_state->sprite_height = rect_y2;
+					video_state->sprite_width  = blit_regs.x2;
+					video_state->sprite_height = blit_regs.y2;
 
 					clear_hw_sprite();
 					update_hw_sprite(bmp_data, double_sprite, hires_sprite);
@@ -2118,65 +2221,65 @@ int main() {
 					break;
 				}
 				case REG_ZZ_SPRITE_COLORS: {
-					video_state->sprite_colors[zdata] = (blitter_user1 << 16) | blitter_user2;
+					video_state->sprite_colors[zdata] = (blit_regs.user1 << 16) | blit_regs.user2;
 					if (zdata != 0 && video_state->sprite_colors[zdata] == 0xff00ff)
 						video_state->sprite_colors[zdata] = 0xfe00fe;
 					break;
 				}
 				case REG_ZZ_SRC_PITCH:
-					blitter_src_pitch = zdata;
+					blit_regs.src_pitch = zdata;
 					break;
 
 				case REG_ZZ_X1:
-					rect_x1 = zdata;
+					blit_regs.x1 = zdata;
 					break;
 				case REG_ZZ_Y1:
-					rect_y1 = zdata;
+					blit_regs.y1 = zdata;
 					break;
 				case REG_ZZ_X2:
-					rect_x2 = zdata;
+					blit_regs.x2 = zdata;
 					break;
 				case REG_ZZ_Y2:
-					rect_y2 = zdata;
+					blit_regs.y2 = zdata;
 					break;
 				case REG_ZZ_ROW_PITCH:
-					blitter_dst_pitch = zdata;
+					blit_regs.dst_pitch = zdata;
 					break;
 				case REG_ZZ_X3:
-					rect_x3 = zdata;
+					blit_regs.x3 = zdata;
 					break;
 				case REG_ZZ_Y3:
-					rect_y3 = zdata;
+					blit_regs.y3 = zdata;
 					break;
 
 				case REG_ZZ_USER1:
-					blitter_user1 = zdata;
+					blit_regs.user1 = zdata;
 					break;
 				case REG_ZZ_USER2:
-					blitter_user2 = zdata;
+					blit_regs.user2 = zdata;
 					break;
 				case REG_ZZ_USER3:
-					blitter_user3 = (int16_t)zdata;
+					blit_regs.user3 = (int16_t)zdata;
 					break;
 				case REG_ZZ_USER4:
 					// FIXME unused
 					break;
 
 				case REG_ZZ_RGB_HI:
-					rect_rgb &= 0xffff0000;
-					rect_rgb |= (((zdata & 0xff) << 8) | zdata >> 8);
+					blit_regs.rgb &= 0xffff0000;
+					blit_regs.rgb |= (((zdata & 0xff) << 8) | zdata >> 8);
 					break;
 				case REG_ZZ_RGB_LO:
-					rect_rgb &= 0x0000ffff;
-					rect_rgb |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
+					blit_regs.rgb &= 0x0000ffff;
+					blit_regs.rgb |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
 					break;
 				case REG_ZZ_RGB2_HI:
-					rect_rgb2 &= 0xffff0000;
-					rect_rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8);
+					blit_regs.rgb2 &= 0xffff0000;
+					blit_regs.rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8);
 					break;
 				case REG_ZZ_RGB2_LO:
-					rect_rgb2 &= 0x0000ffff;
-					rect_rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
+					blit_regs.rgb2 &= 0x0000ffff;
+					blit_regs.rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
 					break;
 
 				// Generic acceleration ops
@@ -2189,50 +2292,55 @@ int main() {
 				// DMA RTG rendering
 				case REG_ZZ_BLITTER_DMA_OP: {
 					activate_aperture_layout_if_acknowledged();
-					handle_blitter_dma_op(video_state, zdata);
+					if (!blitter_queue_submit(video_state, zdata))
+						handle_blitter_dma_op(video_state, zdata);
 					break;
 				}
 
+				case REG_ZZ_BLITTER_ASYNC:
+					blitter_async_write(video_state, (uint16_t)zdata);
+					break;
+
 				// RTG rendering
 				case REG_ZZ_FILLRECT:
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 					uint8_t mask = zdata;
 
 					if (mask == 0xFF)
-						fill_rect_solid(rect_x1, rect_y1, rect_x2, rect_y2,
-								rect_rgb, blitter_colormode);
+						fill_rect_solid(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.rgb, blit_regs.colormode);
 					else
-						fill_rect(rect_x1, rect_y1, rect_x2, rect_y2, rect_rgb,
-								blitter_colormode, mask);
+						fill_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.rgb,
+								blit_regs.colormode, mask);
 					break;
 
 				case REG_ZZ_COPYRECT: {
-					mask = blitter_colormode_hibyte;
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					mask = blit_regs.colormode_hibyte;
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
 					switch (zdata) {
 					case 1: // Regular BlitRect
-						if (mask == 0xFF || (mask != 0xFF && (blitter_colormode != MNTVA_COLOR_8BIT)))
-							copy_rect_nomask(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-											rect_y3, blitter_colormode,
+						if (mask == 0xFF || (mask != 0xFF && (blit_regs.colormode != MNTVA_COLOR_8BIT)))
+							copy_rect_nomask(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+											blit_regs.y3, blit_regs.colormode,
 											(uint32_t*) ((u32)video_state->framebuffer
-													+ blitter_dst_offset),
-											blitter_dst_pitch, MINTERM_SRC);
+													+ blit_regs.dst_offset),
+											blit_regs.dst_pitch, MINTERM_SRC);
 						else
-							copy_rect(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-									rect_y3, blitter_colormode,
+							copy_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+									blit_regs.y3, blit_regs.colormode,
 									(uint32_t*) ((u32)video_state->framebuffer
-											+ blitter_dst_offset),
-									blitter_dst_pitch, mask);
+											+ blit_regs.dst_offset),
+									blit_regs.dst_pitch, mask);
 						break;
 					case 2: // BlitRectNoMaskComplete
-						copy_rect_nomask(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-										rect_y3, blitter_colormode,
+						copy_rect_nomask(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+										blit_regs.y3, blit_regs.colormode,
 										(uint32_t*) ((u32)video_state->framebuffer
-												+ blitter_src_offset),
-										blitter_src_pitch, mask); // Mask in this case is minterm/opcode.
+												+ blit_regs.src_offset),
+										blit_regs.src_pitch, mask); // Mask in this case is minterm/opcode.
 						break;
 					}
 
@@ -2240,13 +2348,13 @@ int main() {
 				}
 
 				case REG_ZZ_FILLTEMPLATE: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t* tmpl_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
-					set_fb_bytes((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+							+ blit_regs.src_offset);
+					set_fb_bytes((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					uint8_t bpp = 2 * blitter_colormode;
+					uint8_t bpp = 2 * blit_regs.colormode;
 					if (bpp == 0)
 						bpp = 1;
 					uint16_t loop_rows = 0;
@@ -2255,18 +2363,18 @@ int main() {
 					if (zdata & 0x8000) {
 						// pattern mode
 						loop_rows = zdata & 0xff;
-						mask = blitter_user1;
-						blitter_src_pitch = 16;
-						pattern_fill_rect(blitter_colormode, rect_x1,
-								rect_y1, rect_x2, rect_y2, draw_mode, mask,
-								rect_rgb, rect_rgb2, rect_x3, rect_y3, tmpl_data,
-								blitter_src_pitch, loop_rows);
+						mask = blit_regs.user1;
+						blit_regs.src_pitch = 16;
+						pattern_fill_rect(blit_regs.colormode, blit_regs.x1,
+								blit_regs.y1, blit_regs.x2, blit_regs.y2, draw_mode, mask,
+								blit_regs.rgb, blit_regs.rgb2, blit_regs.x3, blit_regs.y3, tmpl_data,
+								blit_regs.src_pitch, loop_rows);
 					}
 					else {
-						template_fill_rect(blitter_colormode, rect_x1,
-								rect_y1, rect_x2, rect_y2, draw_mode, mask,
-								rect_rgb, rect_rgb2, rect_x3, rect_y3, tmpl_data,
-								blitter_src_pitch);
+						template_fill_rect(blit_regs.colormode, blit_regs.x1,
+								blit_regs.y1, blit_regs.x2, blit_regs.y2, draw_mode, mask,
+								blit_regs.rgb, blit_regs.rgb2, blit_regs.x3, blit_regs.y3, tmpl_data,
+								blit_regs.src_pitch);
 					}
 
 					break;
@@ -2274,10 +2382,10 @@ int main() {
 
 				case REG_ZZ_SCRATCH_COPY: { // Copy from scratch area
 					// FIXME for what?
-					for (int i = 0; i < rect_y1; i++) {
-						memcpy	((uint32_t*) ((u32)video_state->framebuffer + video_state->framebuffer_pan_offset + (i * rect_x1)),
-								 (uint32_t*) ((u32)Z3_SCRATCH_ADDR + (i * rect_x1)),
-								 rect_x1);
+					for (int i = 0; i < blit_regs.y1; i++) {
+						memcpy	((uint32_t*) ((u32)video_state->framebuffer + video_state->framebuffer_pan_offset + (i * blit_regs.x1)),
+								 (uint32_t*) ((u32)Z3_SCRATCH_ADDR + (i * blit_regs.x1)),
+								 blit_regs.x1);
 					}
 					break;
 				}
@@ -2336,7 +2444,7 @@ int main() {
 					break;
 
 				case REG_ZZ_SET_FEATURE:
-					switch (blitter_user1) {
+					switch (blit_regs.user1) {
 						case CARD_FEATURE_SECONDARY_PALETTE:
 							printf("[feature] SECONDARY_PALETTE: %lu\n",zdata);
 							// Enables/disables the secondary palette on screen split with P96 3.10+
@@ -2364,7 +2472,7 @@ int main() {
 							 * width, this write carries the height.
 							 * Kept for old clients; it leaves the RTG
 							 * driver's USER1/USER2 cache stale. */
-							set_videocap_geometry(blitter_user2,
+							set_videocap_geometry(blit_regs.user2,
 								(uint16_t)zdata);
 							break;
 						default:
@@ -2413,67 +2521,67 @@ int main() {
 					break;
 
 				case REG_ZZ_P2C: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t planes = (zdata & 0xFF00) >> 8;
 					uint8_t mask = (zdata & 0xFF);
-					uint8_t layer_mask = blitter_user2;
+					uint8_t layer_mask = blit_regs.user2;
 					uint8_t* bmp_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					p2c_rect(rect_x1, 0, rect_x2, rect_y2, rect_x3,
-							rect_y3, draw_mode, planes, mask,
-							layer_mask, blitter_src_pitch, bmp_data);
+					p2c_rect(blit_regs.x1, 0, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+							blit_regs.y3, draw_mode, planes, mask,
+							layer_mask, blit_regs.src_pitch, bmp_data);
 					break;
 				}
 
 				case REG_ZZ_P2D: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t planes = (zdata & 0xFF00) >> 8;
 					uint8_t mask = (zdata & 0xFF);
-					uint8_t layer_mask = blitter_user2;
+					uint8_t layer_mask = blit_regs.user2;
 					uint8_t* bmp_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
-					p2d_rect(rect_x1, 0, rect_x2, rect_y2, rect_x3,
-							rect_y3, draw_mode, planes, mask, layer_mask, rect_rgb,
-							blitter_src_pitch, bmp_data, blitter_colormode);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
+					p2d_rect(blit_regs.x1, 0, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+							blit_regs.y3, draw_mode, planes, mask, layer_mask, blit_regs.rgb,
+							blit_regs.src_pitch, bmp_data, blit_regs.colormode);
 					break;
 				}
 
 				case REG_ZZ_DRAWLINE: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					// rect_x3 contains the pattern. if all bits are set for both the mask and the pattern,
+					// blit_regs.x3 contains the pattern. if all bits are set for both the mask and the pattern,
 					// there's no point in passing non-essential data to the pattern/mask aware function.
 
-					if (line_uses_solid_path(rect_x3, zdata, draw_mode))
-						draw_line_solid(rect_x1, rect_y1, rect_x2, rect_y2,
-								blitter_user1, blitter_user3, rect_rgb,
-								blitter_colormode);
+					if (line_uses_solid_path(blit_regs.x3, zdata, draw_mode))
+						draw_line_solid(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.user1, blit_regs.user3, blit_regs.rgb,
+								blit_regs.colormode);
 					else
-						draw_line(rect_x1, rect_y1, rect_x2, rect_y2,
-								blitter_user1, blitter_user3, rect_x3, rect_y3, rect_rgb,
-								rect_rgb2, blitter_colormode, zdata,
+						draw_line(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.user1, blit_regs.user3, blit_regs.x3, blit_regs.y3, blit_regs.rgb,
+								blit_regs.rgb2, blit_regs.colormode, zdata,
 								draw_mode);
 					break;
 				}
 
 				case REG_ZZ_INVERTRECT:
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
-					invert_rect(rect_x1, rect_y1, rect_x2, rect_y2,
-							zdata & 0xFF, blitter_colormode);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
+					invert_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+							zdata & 0xFF, blit_regs.colormode);
 					break;
 
 				case REG_ZZ_SET_SPLIT_POS:
-					video_state->bgbuf_offset = blitter_src_offset;
+					video_state->bgbuf_offset = blit_regs.src_offset;
 					video_state->split_request_pos = zdata;
 					break;
 
@@ -2682,7 +2790,8 @@ int main() {
 					break;
 				}
 				case REG_ZZ_DEBUG_TIMER: {
-					audio_debug_timer(zdata);
+					if (!blitter_stats_control(zdata))
+						audio_debug_timer(zdata);
 					break;
 				}
 				case REG_ZZ_PRINT_CHR: {
@@ -2769,6 +2878,11 @@ int main() {
 					break;
 				case REG_ZZ_CPU_CLOCK:
 					cpu_clock_set(zdata, module_now);
+					break;
+				case REG_ZZ_Z3_WRITE:
+					/* Live bus level, read back through
+					 * ZZ_CONFIG_KEY_Z3_WRITE. */
+					z3_write_set((uint16_t)zdata);
 					break;
 				case REG_ZZ_RASTERIX_CLOCK:
 					/* Live clock policy, read back through
@@ -2988,6 +3102,11 @@ int main() {
 					case REG_ZZ_VBLANK_STATUS:
 						data = (zstate_raw & (1 << 21));
 						break;
+					case REG_ZZ_BLITTER_ASYNC:
+						/* the driver's WaitBlitter: the queue
+						 * is empty by now */
+						data = blitter_async_read(video_state);
+						break;
 					case REG_ZZ_ARM_EV_SERIAL:
 						data = arm_app_output_event();
 						break;
@@ -3112,6 +3231,8 @@ int main() {
 						value = video_gamma_boot_query(&present);
 					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
 						value = cpu_clock_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
+						value = z3_write_query(&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
 						/* live CSR state, Zorro III only */
@@ -3541,6 +3662,7 @@ int main() {
 					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
 					aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
 					zzapp_services_scale_targets_drop();
+					blitter_regs_init(&blit_regs);
 					videocap_backing_arm_pending = 1;
 				}
 				/* Once per session: 90 s without a mode set. Says
@@ -3620,6 +3742,16 @@ int main() {
 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
 			need_req_ack = 0;
 		}
+		/* The Amiga has its acknowledge: draw what is queued, oldest
+		 * first, until it asks for something again. The rest of this
+		 * pass may touch a bitmap on its own account (the overlay poll
+		 * of a housekeeping pass hands the desktop to core 1, and
+		 * posting a PRESENT completion writes the PIP source); then
+		 * everything queued is drawn here first. */
+		if (blitter_queue_pending())
+			clock_work |= blitter_queue_run_after_ack(video_state,
+					hk_due || pip_present_task_queued(),
+					zorro_request_pending);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*

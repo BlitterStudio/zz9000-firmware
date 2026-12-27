@@ -165,6 +165,8 @@ module axi_order_tb;
     dut.z3_ram_high = BOARD + 32'h04000000;
     dut.z3_confdone = 1;
     dut.slv_reg4 = 0;
+    // the Zorro III memory write path: safe, or fast with +Z3_WRITE_FAST
+    dut.slv_reg6 = $test$plusargs("Z3_WRITE_FAST") ? 2 : 0;
     dut.zorro_state = 9;
     repeat (4) @(posedge clk);
     dut.zorro_state = 12;

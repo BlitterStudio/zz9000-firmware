@@ -321,6 +321,24 @@ if(OpenSSL_FOUND)
   target_link_libraries(provider_x25519_fallback_test PRIVATE OpenSSL::Crypto)
   add_test(NAME provider_x25519_fallback_test
            COMMAND provider_x25519_fallback_test)
+  # Multi-part AEAD messages, as the host provider and with the offload path
+  # and a stand-in card.
+  foreach(streamtest provider_aead_stream_test provider_aead_stream_card_test)
+    add_executable(${streamtest}
+      tests/provider_aead_stream_test.c
+      ${ZZ9K_PROVIDER_SOURCES}
+    )
+    target_include_directories(${streamtest}
+      PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/amiga/provider
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(${streamtest} PRIVATE OpenSSL::Crypto)
+    add_test(NAME ${streamtest} COMMAND ${streamtest})
+  endforeach()
+  target_compile_definitions(provider_aead_stream_card_test
+    PRIVATE ZZ9K_PROVIDER_OFFLOAD)
   # The full TLS handshake test additionally needs libssl.
   if(TARGET OpenSSL::SSL)
     add_executable(provider_tls_handshake_test
