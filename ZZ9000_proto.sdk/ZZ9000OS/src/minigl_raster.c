@@ -628,8 +628,8 @@ static struct { uintptr_t address; size_t bytes; } g_rix_cpu_dirty[RIX_CPU_DIRTY
  * can discard; replacing clears are disabled so every handoff cleans. */
 static int g_rix_cpu_dirty_overflow;
 
-static int rix_level_source(void *context, uint32_t id, uint8_t level, const uint32_t **rgba,
-                            uint16_t *width, uint16_t *height);
+static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
+                            const uint32_t **rgba, uint16_t *width, uint16_t *height);
 
 void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
 {
@@ -1441,16 +1441,19 @@ static Texture *texture(uint32_t id)
     return texture_face(id, 0U);
 }
 
-/* MiniGLRixLevelSourceFn: the backend builds the tiles of a 2D texture above
- * 256 texels from the levels kept here, which hold RGBA8 texels as uploaded. */
-static int rix_level_source(void *context, uint32_t id, uint8_t level, const uint32_t **rgba,
-                            uint16_t *width, uint16_t *height)
+/* MiniGLRixLevelSourceFn: the backend builds tiles and reduced images from the
+ * levels kept here, which hold RGBA8 texels as uploaded. */
+static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
+                            const uint32_t **rgba, uint16_t *width, uint16_t *height)
 {
-    const Texture *info = texture(id);
+    int cube = face != MINIGL_RIX_FACE_2D;
+    const Texture *info = cube ? texture_face(id, face) : texture(id);
     const TextureLevel *image;
 
     (void)context;
-    if (info == NULL || info->cube || info->volume || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS)
+    /* A cube map's first face is found under its name alone too. */
+    if (info == NULL || info->volume || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+        (!cube && info->cube))
         return 0;
     image = &info->levels[level];
     if (image->size == 0U)
@@ -7406,7 +7409,7 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                            texture_gpu_format(image)))
             texture_sync_gpu(id, face, texture_info);
     } else if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
-                                             width, height, rgba_pixels,
+                                             width, height, dest,
                                              image->width, image->height) &&
         minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
                                           image->width, image->height,
@@ -7414,6 +7417,13 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
         texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     return 1;
 }
+
+#if defined(MINIGL_HOST_TEST)
+void minigl_raster_test_refresh_textures(void)
+{
+    minigl_rix_backend_test_refresh(&g_rix);
+}
+#endif
 
 int minigl_raster_has_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                             uint16_t height)

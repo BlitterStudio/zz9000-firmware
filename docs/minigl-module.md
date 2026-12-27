@@ -530,10 +530,11 @@ A program can rely on this:
   pixels over the bus as before.
 
 For video, the RasterIX texture unit's limit of 256 texels a side decides the
-layout. A larger texture is drawn from tiles that are rebuilt after every
-update when its sides are powers of two, and is stored smaller, losing detail,
-when they are not. Use a grid of textures whose sides are powers of two up to
-256, and draw the grid 1:1:
+layout. A larger texture is drawn from
+[tiles](#textures-above-256-texels), which a picture that changes whole has to
+fill again where they are drawn, and windows that overlap hold a texel up to
+four times. A grid of textures whose sides are powers of two up to 256, drawn
+1:1, writes each picture once:
 
 - Give them the `GL_RGB` internal format. RasterIX then stores the source's
   RGB565 bits, and an update writes only the rectangle that changed. An
@@ -543,6 +544,28 @@ when they are not. Use a grid of textures whose sides are powers of two up to
 - A 640x360 picture fits three columns (256, 256 and 128 texels) by two rows
   (256 and 104 of them). Update each texture from its part of the picture with
   `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS` and `GL_UNPACK_SKIP_ROWS`.
+
+### Sub-images
+
+The work of `glTexSubImage2D` follows its rectangle:
+
+- The CPU renderer's copy gets the rectangle (and, with `GL_GENERATE_MIPMAP`,
+  the texels generated from it).
+- RasterIX's copy of a texture stored at its own size gets the rectangle.
+- [Tiles](#textures-above-256-texels) get the rectangle.
+- A texture stored at another size than defined (a size above 256 or not a
+  power of two, a cube face included) is only marked. The next draw that reads
+  that image reduces the marked cells of an 8 x 8 grid over each level again,
+  once, however many sub-images came before.
+
+What the card stores may drop alpha or colour bits (RGB565, RGBA4444), and a
+draw that would show the loss goes to the CPU. A sub-image adds what its
+texels lose to what the level had. It does not look at the rest of the level,
+so a loss that a later sub-image overwrites still counts until the whole level
+is written again. Such a draw then runs on the CPU although the card could
+draw it, and never the other way round.
+
+`glCopyTexSubImage2D` and render-to-texture still write the whole level.
 
 ### GL 1.3 texturing
 
@@ -765,10 +788,14 @@ triangle comes after the first part has gone to RasterIX, it is drawn there
 with the whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q
 scaled by a power of two), and its texture can jump where the planes wrap.
 
+### Textures above 256 texels
+
 The TMU holds a texture of at most 256 texels a side. A 2D texture whose level
 0 is a power of two on both axes, with a side above 256 and none above 4096,
 is drawn from tiles. The firmware stores no RasterIX image for it; it builds
 a tile from the CPU renderer's copy of the texture when a draw first needs it.
+A 2D texture above 256 texels of any other size (below, up to 4096 a side) is
+drawn from tiles too where the state allows it.
 A tile is an ordinary RasterIX texture holding the levels from one level of
 the application's chain on. On an axis of at most 256 texels at that level it
 holds the whole axis and samples it with the texture's wrap. On a longer axis
@@ -802,8 +829,11 @@ divides by a Q of the wrong sign and its step measures nothing. Such pixels are
 drawn in rectangles of one pixel, and one that no window tile holds at every
 level of the draw is drawn from the tile of the whole texture.
 
-The tiles stay cached. An upload, a sub-image or a delete of the texture drops
-them, and a tile that a recorded draw samples stays until that draw retires.
+The tiles stay cached. An upload or a delete of the texture drops them. A
+sub-image rewrites the changed texels in the tiles that hold them, in a copy of
+a tile that a recorded draw still samples (the tile it was recorded with stays
+until that draw retires), so the next draw builds nothing again. A tile level
+the sub-image covers whole is dropped instead and filled when next drawn.
 Every op lists every page of its texture, so a tile of a texture without
 mipmaps has pages for level 0 only. Each rectangle that changes tile starts an
 op with its own texture state. A texture drawn 1:1, such as a HUD or GLBench
@@ -819,8 +849,36 @@ axis above 256 texels repeats or clamps; a mirrored repeat or clamp to border
 there sends the draw to the CPU (`gl13 texturing`), and so does clamp to border
 on an axis that is one texel at a level the draw can read. The other sampler
 rules are those of a 2D texture, with the levels running to the end of the
-application's chain. A texture that is not a power of two keeps its level 0
-rounded up to a power of two and averaged down to 256 texels on a longer side.
+application's chain.
+
+A texture that is not a power of two, with a side above 256, keeps a reduced
+image (each side rounded up to a power of two and averaged down to at most
+256) and is drawn either from tiles or from that image. It is drawn at full
+detail, from tiles, when all of these hold:
+
+- unit 0 draws it alone: one texture unit enabled, and no secondary colour;
+- the minification filter is `GL_NEAREST` or `GL_LINEAR` (no mipmaps) and is
+  the same as the magnification filter;
+- the wraps on S and T are `GL_REPEAT`, `GL_CLAMP` or `GL_CLAMP_TO_EDGE`.
+
+Then a texel drawn one to a pixel with `GL_NEAREST` is the texel defined, at
+every position including the last row and column, and `GL_LINEAR` never reads
+past the image. Otherwise it is drawn as before: from the reduced image with
+mipmap filters (a level of such a chain does not halve exactly, while the TMU
+halves the coordinate), with both units or the secondary colour, and on the
+CPU with mirrored repeat or clamp to border or with filters that differ.
+A clamped axis of at most 256 texels is held whole in a tile of the next power
+of two, its last row or column repeated to the end. Any other axis is cut into
+windows of 256 texels at multiples of 128, the image continued past its ends
+as the wrap continues it, with one window from -128 across the seam of a
+repeat. A tile is 128 KiB at most. A 640x480 texture drawn whole takes up to
+12 of them (1.5 MiB), a 1024x960 one up to 49 (6.1 MiB), beside the reduced
+image of up to 175 KiB; the pool grows and evicts as for any other texture.
+Drawn far smaller than its size, or repeated many times over a triangle, such a
+texture needs many rectangles, and a draw that needs more than 4096 of them
+goes to the CPU.
+
+### Base level, LOD limits and LOD bias
 
 A base level, a max level, min and max LOD limits and a LOD bias run on
 RasterIX when the image reports the LOD bit of the same TEXTURE register. An
@@ -902,7 +960,8 @@ copy-on-write: a sub-image of any level, and a full upload of any level above
 0 (level 0 already replaced the texture). This holds for a 2D texture and for
 a face alike. The texture is copied before it is written, or the queue is
 drained when no spare pages hold a copy, and that draw keeps the image it was
-recorded with.
+recorded with. A reduced image is written, and so copied, when a draw catches
+it up.
 
 A cube map follows the `GL_REPLACE` rule for RGB textures described under
 RasterIX flat shading and REPLACE alpha: the CPU keeps the fragment alpha for
@@ -1009,7 +1068,8 @@ chain. Levels outside that range may be undefined. A mipmapped texture with
 default controls and no bias still needs every level of its chain, and with
 a mirrored or border wrap that chain must also be complete: the CPU renderer
 samples only the base image of an incomplete chain. A base level above
-0 also needs the base image stored at the size the application defined, not
+0 also needs the base image stored at the size the application defined (or
+[drawn from tiles](#textures-above-256-texels), which hold it so), not
 resampled to a power of two, so that the step the TMU measures in level 0
 texels matches the CPU renderer's. An opaque RGB565 image must not have
 dropped alpha from any level a draw can sample: the range the clamps allow
