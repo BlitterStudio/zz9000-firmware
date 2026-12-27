@@ -30,6 +30,12 @@
  * DTACK, DDR has the write (safe) or all but that one (fast).
  * The result line prints /FCS to DTACK at the pins for both paths.
  *
+ * All of it runs on the main board alone and again on the second board of a
+ * release build, Zorro III Fast RAM, with both boards configured through
+ * autoconfig on the pins. Then, on either path, the two together: writes
+ * that alternate between them, the first and last longword of the Fast RAM
+ * window and the last of the main one, and cycles for other cards.
+ *
  * +TRACE prints when each safe write got its DTACK and when DDR took it.
  * Built with WRITE_PATH_REFERENCE against an RTL copy from before the fast
  * path, the bench stops after the safe part, so that run_verilator.sh can
@@ -37,9 +43,26 @@
  */
 module write_path_tb;
   localparam [31:0] BOARD = 32'h48000000;
-  localparam [31:0] MEM = 32'h51000;      // offset in the board
+  localparam [31:0] MEM = 32'h51000;      // offset in each board
   localparam [31:0] SAFE = 32'h0, FAST = 32'h2;   // slv_reg6
   localparam integer CLK = 10;
+  // Zorro III Fast RAM, which autoconfig offers once the firmware has set
+  // slv_reg6[0]. An offset with FRAM set is an offset into that board. Its
+  // DDR is where the firmware keeps it (Z3_FASTRAM_DDR_ADDRESS in memorymap.h).
+  localparam [31:0] FRAM = 32'h80000000;
+  localparam [31:0] FRAM_BASE = 32'h50000000;
+  localparam [31:0] FRAM_DDR = 32'h2fe00000;
+  localparam [31:0] FRAM_SIZE = 32'h10000000;
+  localparam [31:0] MAIN_SIZE = 32'h08000000;
+  reg [31:0] ready = 0;                   // slv_reg6[0]
+  reg [31:0] area = MEM;                  // the test region the cases run in
+  string board = "";                      // "Fast RAM " in that part, for the RESULT lines
+  function [31:0] bus_addr(input [31:0] off);
+    bus_addr = off[31] ? FRAM_BASE + off[30:0] : BOARD + off;
+  endfunction
+  function [31:0] phys(input [31:0] off);   // of card memory
+    phys = off[31] ? FRAM_DDR + off[30:0] : `ARM_MEMORY_START + off;
+  endfunction
 
   reg clk = 0;
   always #5 clk = ~clk;
@@ -49,6 +72,7 @@ module write_path_tb;
   wire [22:0] zaddr = za_oe ? za : 23'bz;
   wire [15:0] zdata = zd_oe ? zd : 16'bz;
   reg zread = 1, nfcs = 1, doe = 0, nds_hi = 1, nds_lo = 1, niorst = 1;
+  reg ncfgin = 1;               // low: the card may answer autoconfig
   wire dtack, datadir, addrdir;
 
   wire [31:0] araddr, awaddr, wdata;
@@ -66,7 +90,7 @@ module write_path_tb;
     .ZORRO_ADDR(zaddr), .ZORRO_DATA(zdata), .ZORRO_NBGN(1'b1), .ZORRO_READ(zread),
     .ZORRO_NUDS(nds_hi), .ZORRO_NLDS(nds_hi), .ZORRO_NDS1(nds_lo), .ZORRO_NDS0(nds_lo),
     .ZORRO_NCCS(1'b1), .ZORRO_NFCS(nfcs), .ZORRO_DOE(doe),
-    .ZORRO_NIORST(niorst), .ZORRO_NCFGIN(1'b1), .ZORRO_E7M(1'b0),
+    .ZORRO_NIORST(niorst), .ZORRO_NCFGIN(ncfgin), .ZORRO_E7M(1'b0),
     .ZORRO_C28D(1'b0), .ZORRO_NDTACK(dtack),
     .ZORRO_DATADIR(datadir), .ZORRO_ADDRDIR(addrdir),
     .m00_axi_aclk(clk), .m00_axi_aresetn(aresetn),
@@ -107,10 +131,12 @@ module write_path_tb;
 
   // -- m00 read slave: one beat, six clocks later -----------------------------
   reg r_busy = 0; reg [31:0] r_addr = 0; integer r_wait = 0;
+  integer n_reads_ddr = 0;
   always @(posedge clk) begin
     rvalid <= 0; rlast <= 0;
     if (arvalid && !r_busy) begin
       r_busy <= 1; r_addr <= araddr; r_wait <= 6;
+      n_reads_ddr = n_reads_ddr + 1;
     end else if (r_busy) begin
       if (r_wait > 0) r_wait <= r_wait - 1;
       else begin rvalid <= 1; rlast <= 1; rdata <= mem(r_addr); r_busy <= 0; end
@@ -126,6 +152,7 @@ module write_path_tb;
   reg [31:0] log_addr [0:LOG-1], log_data [0:LOG-1];
   reg [3:0] log_strb [0:LOG-1];
   reg trace = 0;
+  integer trace_base = 0;       // writes before the part being traced
   time t_fall = 0;
   reg aw_got = 0, w_got = 0;
   reg [31:0] got_addr = 0, got_data = 0;
@@ -146,7 +173,7 @@ module write_path_tb;
       end
       if (aw_got && w_got) begin
         log_addr[w_count % LOG] = got_addr; log_data[w_count % LOG] = got_data; log_strb[w_count % LOG] = got_strb;
-        if (trace) $display("T ddr %0d %0d", w_count, $time - t_fall);
+        if (trace) $display("T ddr %0d %0d", w_count - trace_base, $time - t_fall);
         w_count = w_count + 1; w_owed = w_owed + 1;
         aw_got = 0; w_got = 0;
       end
@@ -223,15 +250,15 @@ module write_path_tb;
       exp_strb[sent % LOG] = {strobes[0], strobes[0], strobes[1], strobes[1]};
       sent = sent + 1;
       want_count = sent;
-      cycle(BOARD + off, 0, value, strobes, react, gap);
+      cycle(bus_addr(off), 0, value, strobes, react, gap);
       want_count = -1;
-      if (trace) $display("T dtack %0d %0d", sent - 1, c_dtack);
+      if (trace) $display("T dtack %0d %0d", sent - 1 - trace_base, c_dtack);
     end
   endtask
   task write(input [31:0] off, input [31:0] value, input [1:0] strobes,
              input integer react, input integer gap);
     begin
-      write_to(off, `ARM_MEMORY_START + off, value, strobes, react, gap);
+      write_to(off, phys(off), value, strobes, react, gap);
     end
   endtask
 
@@ -253,16 +280,51 @@ module write_path_tb;
 
   task read_checked(input [31:0] off, input string what);
     begin
-      cycle(BOARD + off, 1, 0, 2'b11, 10, 60);
-      if (pins !== swapped(mem(`ARM_MEMORY_START + off)))
-        fail($sformatf("%s: read %h, want %h", what, pins, swapped(mem(`ARM_MEMORY_START + off))));
+      cycle(bus_addr(off), 1, 0, 2'b11, 10, 60);
+      if (pins !== swapped(mem(phys(off))))
+        fail($sformatf("%s: read %h, want %h", what, pins, swapped(mem(phys(off)))));
     end
   endtask
 
   task set_path(input [31:0] bits);
     begin
-      @(negedge clk) dut.slv_reg6 = bits;
+      @(negedge clk) dut.slv_reg6 = bits | ready;
       repeat (3) @(posedge clk);
+    end
+  endtask
+
+  // One board through autoconfig on the pins: the card says what it is (its
+  // type byte and its size byte), then takes the upper half of its address.
+  task autoconfig(input [31:0] base, input [15:0] type_byte, input [15:0] size_byte);
+    begin
+      skew = 0; ds_late = 0;
+      cycle(32'hff000000, 1, 0, 2'b11, 10, 60);
+      if (pins[31:16] !== type_byte) fail($sformatf("autoconfig: type %h, want %h", pins[31:16], type_byte));
+      cycle(32'hff000100, 1, 0, 2'b11, 10, 60);
+      if (pins[31:16] !== size_byte) fail($sformatf("autoconfig: size %h, want %h", pins[31:16], size_byte));
+      cycle(32'hff000044, 0, {base[31:16], 16'h0}, 2'b11, 10, 60);
+    end
+  endtask
+  // Without the ready bit the bench sets the main board's address itself and
+  // there is no second board. With it, both go through autoconfig: the main
+  // board (128 MB, linked to the next), then Fast RAM (256 MB).
+  task configure;
+    begin
+      if (!ready[0]) begin
+        dut.z3_ram_low = BOARD;
+        dut.z3_confdone = 1;
+        dut.zorro_state = 9;    // CONFIGURED: derives the window bounds
+      end else begin
+        autoconfig(BOARD, 16'h9fff, 16'hbfff);
+        autoconfig(FRAM_BASE, 16'hafff, 16'h4fff);
+      end
+      repeat (20) @(posedge clk);
+    end
+  endtask
+  task zorro_reset;
+    begin
+      niorst = 0; #300 niorst = 1; #300;
+      configure;
     end
   endtask
 
@@ -276,18 +338,18 @@ module write_path_tb;
       @(posedge clk);
       sum = 0;
       for (i = 0; i < 16; i = i + 1) begin
-        write(MEM + i * 4, 32'h13570000 + i * 32'h01010101 + bits, 2'b11, 15, 50);
+        write(area + i * 4, 32'h13570000 + i * 32'h01010101 + bits, 2'b11, 15, 50);
         sum = sum + c_dtack;
         if (last_fast != (bits == FAST)) fail({what, ": the write took the other path"});
       end
-      write(MEM + 32'h100, 32'hcafe0000, 2'b10, 15, 50);
-      write(MEM + 32'h104, 32'h0000f00d, 2'b01, 15, 50);
+      write(area + 32'h100, 32'hcafe0000, 2'b10, 15, 50);
+      write(area + 32'h104, 32'h0000f00d, 2'b01, 15, 50);
       write_to(32'h2040, (`RX_FRAME_ADDRESS - 32'h2000) + 32'h2040, 32'h0e7e0001, 2'b11, 15, 50);
       write_to(32'h8040, (`TX_FRAME_ADDRESS - 32'h8000) + 32'h8040, 32'h0e7e0002, 2'b11, 15, 50);
       write_to(32'ha040, (`USB_BLOCK_STORAGE_ADDRESS - 32'ha000) + 32'ha040, 32'h05b00003, 2'b11, 15, 50);
       for (i = 0; i < 4; i = i + 1)
-        write(MEM + 32'h200 + i * 4, 32'h600dd00d ^ (i * 32'h11111111), 2'b11, 0, 20);
-      read_checked(MEM + 32'h20c, {what, ": read afterwards"});
+        write(area + 32'h200 + i * 4, 32'h600dd00d ^ (i * 32'h11111111), 2'b11, 0, 20);
+      read_checked(area + 32'h20c, {what, ": read afterwards"});
       settle(what);
       dtack_ns = sum / 16;
     end
@@ -301,7 +363,7 @@ module write_path_tb;
       for (s = -limit; s <= limit; s = s + 1) begin
         skew = s;
         for (i = 0; i < 10; i = i + 1)
-          write(MEM + 32'h400 + i * 4, 32'h5ce70000 + (s + 32) * 32'h00000101 + i * 32'h01000000,
+          write(area + 32'h400 + i * 4, 32'h5ce70000 + (s + 32) * 32'h00000101 + i * 32'h01000000,
                 2'b11, 15, 50);
       end
       skew = 0;
@@ -347,21 +409,21 @@ module write_path_tb;
       ds_late = 100;
       for (i = 0; i < 10; i = i + 1) begin
         set_path(from);
-        write(MEM + 32'h5c0 + i * 4, 32'h5c070000 + i, 2'b11, 15, 50);
+        write(area + 32'h5c0 + i * 4, 32'h5c070000 + i, 2'b11, 15, 50);
         late_plain = late_plain + c_dtack;
       end
       ds_late = 0;
       for (i = 0; i < 10; i = i + 1) begin
         set_path(from);
-        dut.slv_reg6 = to;
-        write(MEM + 32'h500 + i * 4, 32'h5c170000 + i, 2'b11, 15, 50);
+        dut.slv_reg6 = to | ready;
+        write(area + 32'h500 + i * 4, 32'h5c170000 + i, 2'b11, 15, 50);
         if (last_fast != (to == FAST))
           fail({what, ": a change before /FCS did not reach the cycle"});
 
         set_path(from);
         fork
-          write(MEM + 32'h540 + i * 4, 32'h5c270000 + i, 2'b11, 15, 50);
-          begin @(negedge nfcs); #5 dut.slv_reg6 = to; end
+          write(area + 32'h540 + i * 4, 32'h5c270000 + i, 2'b11, 15, 50);
+          begin @(negedge nfcs); #5 dut.slv_reg6 = to | ready; end
         join
         if (last_fast != (to == FAST))
           fail({what, ": a change 5 ns after /FCS did not reach the cycle"});
@@ -369,8 +431,8 @@ module write_path_tb;
         set_path(from);
         ds_late = 100;
         fork
-          write(MEM + 32'h580 + i * 4, 32'h5c370000 + i, 2'b11, 15, 50);
-          begin @(negedge nfcs); #100 dut.slv_reg6 = to; end
+          write(area + 32'h580 + i * 4, 32'h5c370000 + i, 2'b11, 15, 50);
+          begin @(negedge nfcs); #100 dut.slv_reg6 = to | ready; end
         join
         ds_late = 0;
         late_changed = late_changed + c_dtack;
@@ -415,36 +477,136 @@ module write_path_tb;
     aresetn = 1;
   end
 
-  task random_writes(input integer count, input bit reads, input string what);
+  // mix: each write goes to either board at random
+  task random_writes(input integer count, input bit reads, input bit mix, input string what);
     integer i;
     reg [1:0] strobes;
+    reg [31:0] a;
     begin
       safe_seen = 0; fast_seen = 0;
       for (i = 0; i < count; i = i + 1) begin
         r_main = xs(r_main);
         strobes = (r_main[3:0] == 0) ? 2'b10 : (r_main[3:0] == 1) ? 2'b01 : 2'b11;
-        write(MEM + 32'h1000 + (r_main[15:6] << 2), xs(r_main ^ i), strobes,
+        a = area + 32'h1000 + (r_main[15:6] << 2);
+        if (mix && r_main[27]) a = a ^ FRAM;
+        write(a, xs(r_main ^ i), strobes,
               (r_main[19:16] == 0) ? 0 : 5 + r_main[18:16] * 5, 20 + r_main[23:20] * 8);
         if (reads && i % 16 == 15)
-          read_checked(MEM + 32'h1000 + (r_main[15:6] << 2), {what, ": read between writes"});
+          read_checked(a, {what, ": read between writes"});
       end
       if (safe_seen < count / 8 || fast_seen < count / 8)
         fail($sformatf("%s: %0d safe and %0d fast cycles of %0d", what, safe_seen, fast_seen, count));
     end
   endtask
 
-  integer d_safe, d_fast;
-  initial begin
-    dut.slv_reg0 = 0;
-    dut.slv_reg4 = 3;
-    dut.slv_reg6 = SAFE;
-    repeat (20) @(posedge clk);
-    dut.z3_ram_low = BOARD;
-    dut.z3_confdone = 1;
-    dut.zorro_state = 9;        // CONFIGURED: derives the window bounds
-    repeat (20) @(posedge clk);
+  // -- the two boards together -----------------------------------------------------------
+  integer n_others = 0;
+  // a cycle for an address of neither board: no DTACK, and nothing read or
+  // written
+  task other_card(input [31:0] a, input rd, input string what);
+    integer t, ars0;
+    begin
+      settle(what);
+      ars0 = n_reads_ddr;
+      za = {a[23:2], 1'b0}; zd = {a[31:24], 8'h00}; za_oe = 1; zd_oe = 1; zread = rd;
+      #30 nfcs = 0;
+      #30 begin za_oe = 0; zd_oe = 0; end
+      if (!rd) begin za = {16'hbeef, 7'b0}; zd = 16'hdead; za_oe = 1; zd_oe = 1; end
+      #10 doe = 1;
+      #5 nds_hi = 0; nds_lo = 0;
+      for (t = 0; t < 80; t = t + 1) begin
+        #10;
+        if (dtack || dut.dtack) begin fail($sformatf("%s: DTACK for %h, another card's", what, a)); t = 80; end
+        else if (datadir) begin fail($sformatf("%s: data driven for %h, another card's", what, a)); t = 80; end
+      end
+      nds_hi = 1; nds_lo = 1; doe = 0; nfcs = 1; za_oe = 0; zd_oe = 0;
+      #100;
+      settle(what);
+      if (n_reads_ddr != ars0) fail($sformatf("%s: a DDR read for %h, another card's", what, a));
+      n_others = n_others + 1;
+    end
+  endtask
 
-    // -- the safe path -----------------------------------------------------------
+  task two_boards(input [31:0] bits, input string what);
+    integer i, c;
+    reg [31:0] a, b;
+    reg [31:0] ends [0:2];
+    begin
+      set_path(bits);
+      // the same offset on both boards, turn and turn about, as fast as the
+      // bus goes
+      for (i = 0; i < 32; i = i + 1) begin
+        a = (area & ~FRAM) + 32'h700 + i * 4;
+        b = a | FRAM;
+        write(a, 32'ha1000000 + i * 32'h00010101, 2'b11, 0, 20);
+        write(b, 32'hfa000000 + i * 32'h00010101, (i % 5 == 4) ? 2'b10 : 2'b11, 0, 20);
+        if (i % 8 == 7) begin
+          read_checked(b, {what, ": Fast RAM between main writes"});
+          read_checked(a, {what, ": main between Fast RAM writes"});
+        end
+      end
+      // one board's write behind the other's stalled one
+      for (i = 0; i < 6; i = i + 1) begin
+        a = ((area & ~FRAM) + 32'h800 + i * 4) | (i[0] ? FRAM : 32'h0);
+        hold = (i % 3 == 0); hold_aw = (i % 3 == 1); hold_w = (i % 3 == 2);
+        fork
+          begin
+            write(a, 32'h57a11000 + i, 2'b11, 15, 50);
+            write(a ^ FRAM, 32'h57a12000 + i, 2'b11, 15, 50);
+          end
+          begin #600; hold = 0; hold_aw = 0; hold_w = 0; end
+        join
+        settle(what);
+      end
+      // a fabric reset over a stalled write of one board, the other's behind it
+      for (i = 0; i < 2; i = i + 1) begin
+        a = ((area & ~FRAM) + 32'h840 + i * 4) | (i[0] ? FRAM : 32'h0);
+        had = w_count;
+        hold = 1;
+        fork
+          begin
+            write(a, 32'h4e5e7000 + i, 2'b11, 15, 50);
+            write(a ^ FRAM, 32'h4e5e8000 + i, 2'b11, 15, 50);
+          end
+          begin
+            wait (awvalid);
+            repeat (4) @(posedge clk);
+            @(negedge clk) aresetn = 0;
+            repeat (3) @(negedge clk);
+            aresetn = 1;
+            repeat (20) @(negedge clk);
+            if (w_count != had) fail({what, ": a write reached DDR through a stalled port"});
+            hold = 0;
+          end
+        join
+        settle(what);
+      end
+      // the ends of the windows
+      ends[0] = FRAM;                           // first of Fast RAM
+      ends[1] = FRAM | (FRAM_SIZE - 4);         // its last
+      ends[2] = MAIN_SIZE - 4;                  // the last of the main board
+      for (i = 0; i < 3; i = i + 1)
+        for (c = 1; c < 4; c = c + 1) begin
+          write(ends[i], 32'he4d50000 + i * 16 + c, c[1:0], 15, 50);
+          read_checked(ends[i], {what, ": at the end of a window"});
+        end
+      settle(what);
+      for (i = 0; i < 2; i = i + 1) begin
+        other_card(FRAM_BASE + FRAM_SIZE, i[0], what);
+        other_card(BOARD - 4, i[0], what);
+      end
+      write(ends[0], 32'h0f0f0001, 2'b11, 15, 50);
+      settle(what);
+    end
+  endtask
+
+  // -- the safe path, on the board `area` is in ------------------------------------
+  integer d_safe, d_fast;
+  task safe_part;
+    begin
+    trace_base = sent;
+    @(posedge clk);
+    phase = 0;
     trace = $test$plusargs("TRACE");
     path_writes(SAFE, "safe path", d_safe);
 
@@ -452,13 +614,13 @@ module write_path_tb;
     hold = 1;
     had = w_count;
     fork
-      write(MEM + 32'h300, 32'h5afe0001, 2'b11, 15, 50);
+      write(area + 32'h300, 32'h5afe0001, 2'b11, 15, 50);
       begin
         #400;
         if (dtack) fail("safe path: DTACK while AXI has not taken the write");
         if (w_count != had) fail("a stalled write reached DDR");
         // the path changes under the waiting cycle, which stays on its own
-        dut.slv_reg6 = FAST;
+        dut.slv_reg6 = FAST | ready;
         #100;
         if (dtack) fail("a safe cycle took the fast path when the path changed under it");
         @(negedge clk) hold = 0;
@@ -473,7 +635,7 @@ module write_path_tb;
     hold = 1;
     had = w_count;
     fork
-      write(MEM + 32'h310, 32'h5afe1234, 2'b11, 15, 50);
+      write(area + 32'h310, 32'h5afe1234, 2'b11, 15, 50);
       begin
         wait (awvalid);
         repeat (4) @(posedge clk);
@@ -487,19 +649,18 @@ module write_path_tb;
       end
     join
     settle("safe path, fabric reset");
-    write(MEM + 32'h314, 32'h0badf00d, 2'b11, 15, 50);
+    write(area + 32'h314, 32'h0badf00d, 2'b11, 15, 50);
     settle("safe path, write after a fabric reset");
-    reset_between_channels(1, MEM + 32'h318, 32'h5afea001, "safe path, fabric reset after the address");
-    reset_between_channels(0, MEM + 32'h31c, 32'h5afed001, "safe path, fabric reset after the data");
+    reset_between_channels(1, area + 32'h318, 32'h5afea001, "safe path, fabric reset after the address");
+    reset_between_channels(0, area + 32'h31c, 32'h5afed001, "safe path, fabric reset after the data");
     skewed_writes(2 * CLK - 1, "safe path, strobes up to 19 ns apart");
     trace = 0;
-`ifdef WRITE_PATH_REFERENCE
-    if (errors != 0) $fatal(1, "the reference RTL fails the safe path checks");
-    $display("RESULT REFERENCE safe path, /FCS to DTACK ns: %0d", d_safe);
-    $finish;
-`endif
+    end
+  endtask
 
-    // -- the fast path -----------------------------------------------------------
+  // -- the fast path and the path changing -------------------------------------------
+  task fast_part;
+    begin
     path_writes(FAST, "fast path", d_fast);
     if (d_safe != d_fast + 2 * CLK)
       fail($sformatf("/FCS to DTACK: safe %0d ns, fast %0d ns, want two clocks between them", d_safe, d_fast));
@@ -507,11 +668,11 @@ module write_path_tb;
 
     hold = 1;
     had = w_count;
-    write(MEM + 32'h304, 32'hfa570002, 2'b11, 15, 50);
+    write(area + 32'h304, 32'hfa570002, 2'b11, 15, 50);
     if (c_dtack > d_fast + CLK) fail($sformatf("fast path: DTACK %0d ns after /FCS under a stall", c_dtack));
     if (w_count != had) fail("a stalled write reached DDR");
     fork
-      write(MEM + 32'h308, 32'hfa570003, 2'b11, 15, 50);   // waits for the one ahead of it
+      write(area + 32'h308, 32'hfa570003, 2'b11, 15, 50);   // waits for the one ahead of it
       begin
         #300;
         if (dtack) fail("fast path: DTACK for a write while the one ahead of it is not in DDR");
@@ -525,7 +686,7 @@ module write_path_tb;
     // its DTACK and is over; the write still reaches DDR, once.
     hold = 1;
     had = w_count;
-    write(MEM + 32'h320, 32'hfab01234, 2'b11, 15, 50);
+    write(area + 32'h320, 32'hfab01234, 2'b11, 15, 50);
     if (w_count != had) fail("a stalled write reached DDR");
     @(negedge clk) aresetn = 0;
     repeat (3) @(negedge clk);
@@ -533,30 +694,26 @@ module write_path_tb;
     repeat (3) @(negedge clk);
     hold = 0;
     settle("fast path, fabric reset");
-    write(MEM + 32'h324, 32'h0badf00d, 2'b11, 15, 50);
+    write(area + 32'h324, 32'h0badf00d, 2'b11, 15, 50);
     settle("fast path, write after a fabric reset");
-    reset_between_channels(1, MEM + 32'h328, 32'hfa57a001, "fast path, fabric reset after the address");
-    reset_between_channels(0, MEM + 32'h32c, 32'hfa57d001, "fast path, fabric reset after the data");
+    reset_between_channels(1, area + 32'h328, 32'hfa57a001, "fast path, fabric reset after the address");
+    reset_between_channels(0, area + 32'h32c, 32'hfa57d001, "fast path, fabric reset after the data");
 
     switch_checks(SAFE, FAST, "safe to fast");
     switch_checks(FAST, SAFE, "fast to safe");
     set_path(FAST);
 
     // an Amiga reset leaves the path as it is
-    niorst = 0; #300 niorst = 1; #300;
-    dut.z3_ram_low = BOARD;
-    dut.z3_confdone = 1;
-    dut.zorro_state = 9;
-    repeat (20) @(posedge clk);
+    zorro_reset;
     hold = 1;
-    write(MEM + 32'h330, 32'hfa57a51a, 2'b11, 15, 50);
+    write(area + 32'h330, 32'hfa57a51a, 2'b11, 15, 50);
     if (c_dtack > d_fast + CLK) fail("the fast path was gone after an Amiga reset");
     @(negedge clk) hold = 0;
     settle("after an Amiga reset");
 
     // the path and the AXI backpressure change at random
     storm = 1;
-    random_writes(600, 1, "random path and backpressure");
+    random_writes(600, 1, 0, "random path and backpressure");
     storm = 0;
     repeat (40) @(negedge clk);
     hold = 0; hold_aw = 0; hold_w = 0;
@@ -564,19 +721,81 @@ module write_path_tb;
 
     // and so does the fabric reset
     storm = 1; storm_resets = 1;
-    random_writes(1200, 0, "random path, backpressure and fabric resets");
+    random_writes(1200, 0, 0, "random path, backpressure and fabric resets");
     storm = 0; storm_resets = 0;
     repeat (500) @(negedge clk);
     hold = 0; hold_aw = 0; hold_w = 0; aresetn = 1;
     settle("random path, backpressure and fabric resets");
-
-    if (errors != 0) begin
-      $display("RESULT FAIL z3 write paths: %0d error(s)", errors);
-      $fatal(1, "write path test failed");
     end
+  endtask
+
+  // from here on both boards, configured through autoconfig
+  task add_fast_ram;
+    begin
+      ready = 1;
+      ncfgin = 0;
+      set_path(SAFE);
+      zorro_reset;
+      area = FRAM | MEM;
+      board = "Fast RAM ";
+    end
+  endtask
+
+  task check_errors;
+    begin
+      if (errors != 0) begin
+        $display("RESULT FAIL z3 %swrite paths: %0d error(s)", board, errors);
+        $fatal(1, "write path test failed");
+      end
+    end
+  endtask
+
+  integer writes0;
+  initial begin
+    dut.slv_reg0 = 0;
+    dut.slv_reg4 = 3;
+    dut.slv_reg6 = SAFE;
+    repeat (20) @(posedge clk);
+    configure;
+
+    safe_part;
+`ifdef WRITE_PATH_REFERENCE
+    add_fast_ram;
+    safe_part;
+    if (errors != 0) $fatal(1, "the reference RTL fails the safe path checks");
+    $display("RESULT REFERENCE safe path, /FCS to DTACK ns: %0d", d_safe);
+    $finish;
+`endif
+    fast_part;
+    check_errors;
     $display("RESULT PASS z3 write paths, /FCS to DTACK ns: safe %0d, fast %0d", d_safe, d_fast);
+
+    add_fast_ram;
+    safe_part;
+    fast_part;
+    check_errors;
+    $display("RESULT PASS z3 Fast RAM write paths, /FCS to DTACK ns: safe %0d, fast %0d", d_safe, d_fast);
+
+    writes0 = sent;
+    two_boards(SAFE, "both boards, safe path");
+    two_boards(FAST, "both boards, fast path");
+    storm = 1;
+    random_writes(600, 1, 1, "both boards, random path and backpressure");
+    storm = 0;
+    repeat (40) @(negedge clk);
+    hold = 0; hold_aw = 0; hold_w = 0;
+    settle("both boards, random path and backpressure");
+    storm = 1; storm_resets = 1;
+    random_writes(1200, 0, 1, "both boards, random path, backpressure and fabric resets");
+    storm = 0; storm_resets = 0;
+    repeat (500) @(negedge clk);
+    hold = 0; hold_aw = 0; hold_w = 0; aresetn = 1;
+    settle("both boards, random path, backpressure and fabric resets");
+    check_errors;
+    $display("RESULT PASS z3 write paths with both boards: %0d writes, alternating and at random, the first and last longwords, %0d cycles of other cards left alone",
+             sent - writes0, n_others);
     $finish;
   end
 
-  initial begin #60000000 $display("RESULT FAIL timeout"); $fatal(1, "timeout"); end
+  initial begin #200000000 $display("RESULT FAIL timeout"); $fatal(1, "timeout"); end
 endmodule
