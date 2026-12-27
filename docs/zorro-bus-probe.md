@@ -178,6 +178,27 @@ bitstreams ignore it, as they ignore a value with any other bit set.
 The level query (`ZZ_CONFIG_KEY_Z3_WRITE`) then reports 1 when bit 1 is set
 and 0 otherwise. A write of a level, or a cold boot, replaces the setting.
 
+`zz9k-busprobe poke offset value` writes a 16-bit word to a board register,
+both numbers in hexadecimal. The fast path with the read-ahead line and
+without the early write:
+
+```text
+zz9k-busprobe poke 140 8005
+```
+
+## Time a register access
+
+`zz9k-busprobe latency [n [max_gap_us [r]]]` times how long the firmware takes
+to answer a register access, which is part of every accelerated Picasso96
+call. It makes `n` accesses (2000 without the argument) under `Forbid()`, each
+after a random pause of up to `max_gap_us` microseconds (300), and prints the
+mean, the shortest and the longest time and a histogram, in microseconds. An
+access is a 16-bit write of 0 to board offset `0xFC`, or with `r` a 16-bit
+read of offset `0xC0`. It needs no probe.
+
+`test/bus_probe/zz9k-gfxbench.c` times whole graphics.library calls; see
+[Check and measure](async-blit.md#check-and-measure).
+
 ## Bench
 
 `test/zorro_order/run_verilator.sh` builds `bus_probe_tb` with the define. It

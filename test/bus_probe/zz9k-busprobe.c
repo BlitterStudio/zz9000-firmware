@@ -13,10 +13,17 @@
  *   zz9k-busprobe mode [safe|fast|fastest]
  *                                      show or set the firmware's Zorro III
  *                                      level (docs/configuration.md)
+ *   zz9k-busprobe latency [n [max_gap_us [r]]]
+ *                                      time n register accesses (2000), each
+ *                                      after a random pause of up to
+ *                                      max_gap_us (300): writes, or with r
+ *                                      reads
+ *   zz9k-busprobe poke offset value    write a 16-bit word to a board
+ *                                      register, both in hexadecimal
  *
- * verify and mode need no probe. path words select the experimental write
- * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
- * the path that mode shows.
+ * verify, mode, latency and poke need no probe. path words select the
+ * experimental write paths: gate, early and delay=N (0 to 15 clocks). Without
+ * one the card uses the path that mode shows.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *

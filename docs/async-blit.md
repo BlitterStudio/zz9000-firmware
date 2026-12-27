@@ -61,3 +61,49 @@ accesses. While the setting is on, read `0x144` before the 68k reads or writes
 bitmap memory itself, or gives that memory another use. In a Picasso96 driver
 this read belongs in `WaitBlitter`. The same holds for anything else that
 accesses a bitmap without asking the firmware.
+
+## Check and measure
+
+`test/bus_probe/zz9k-gfxbench.c` is the Amiga tool for both:
+
+```sh
+m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-gfxbench test/bus_probe/zz9k-gfxbench.c
+```
+
+`zz9k-gfxbench check [rounds]` opens a 640x480 screen in 8 bit and draws
+fills, inverts, copies, lines and templates in random bursts (400 rounds
+without the argument). The moment a large call returns it reads the corners of
+what the call drew, or writes them with the bitmap locked, and it compares the
+whole screen with what the calls must have drawn every few rounds. A pixel
+read before the card has drawn it, or a pixel the 68k wrote that a late fill
+then covers, is a difference; the tool prints it and returns 5.
+
+A check like this has to be seen failing once on the machine it runs on. Turn
+the setting on under a driver that does not wait, and the first round reports
+differences:
+
+```text
+zz9k-busprobe poke 144 1
+zz9k-gfxbench check
+zz9k-busprobe poke 144 0
+```
+
+`zz9k-gfxbench [depth] [test...]` prints the time of single calls in
+microseconds, at 8 (the default), 16 or 32 bit. The tests are `rect1`,
+`rectn`, `rect100`, `rect400`, `hline`, `text1`, `text`, `text60`, `tmpl`,
+`blt64`, `scroll` and `chunky`; without a name it runs all of them.
+
+The firmware can report how much of that time the ARM spent drawing. A 16-bit
+write of `0x5354` to board offset `0xFE` (`REG_ZZ_DEBUG_TIMER`) clears and
+starts counters for every blitter operation, and `0x5355` stops them and
+prints one line per operation on the serial console: the calls, the mean and
+the longest time in microseconds, and the mean rectangle size.
+
+```text
+zz9k-busprobe poke fe 5354
+zz9k-gfxbench rect100
+zz9k-busprobe poke fe 5355
+```
+
+Text recorders and other programs that patch graphics.library add their own
+time to every call. Measure without them.
