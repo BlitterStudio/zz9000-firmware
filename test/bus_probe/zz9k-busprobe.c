@@ -415,6 +415,12 @@ int main(int argc, char **argv)
         return verify();            /* any bitstream: it tests the path in use */
     if (argc >= 2 && !strcmp(argv[1], "mode"))
         return mode(argc >= 3 ? argv[2] : NULL);
+    if (argc == 4 && !strcmp(argv[1], "poke"))
+    {
+        /* a 16-bit write to a card register, for firmware diagnostics */
+        *(volatile UWORD *) (board + strtoul(argv[2], NULL, 16)) = (UWORD) strtoul(argv[3], NULL, 16);
+        return 0;
+    }
     if (rd(BP_CAPABILITY) != BP_MAGIC)
     {
         printf("zz9k-busprobe: this bitstream has no bus probe (0x%08lx)\n", rd(BP_CAPABILITY));

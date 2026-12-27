@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include <xil_types.h>
 #include "memorymap.h"
 #include "zz_video_modes.h"
@@ -8,8 +9,81 @@
 #include "sdk_palette.h"
 #include "sdk_aperture_layout.h"
 #include "xil_printf.h"
+#include "xtime_l.h"
+
+/* Time the ARM spends in each blitter operation, for measurements.
+ * blitter_stats_control(0x5354) clears the counters and starts them,
+ * 0x5355 prints them on the UART and stops them. */
+static struct {
+    uint32_t count;
+    uint32_t max_ticks;
+    uint64_t ticks;
+    uint64_t area;      /* width times height, where the operation has them */
+} blit_stats[OP_NUM];
+static int blit_stats_on;
+static XTime blit_stats_since;
+
+static void blitter_dma_op_run(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+
+int blitter_stats_control(uint16_t zdata)
+{
+    XTime now;
+    unsigned op;
+    uint64_t total = 0;
+
+    if (zdata != 0x5354 && zdata != 0x5355)
+        return 0;
+    XTime_GetTime(&now);
+    if (zdata == 0x5355 && blit_stats_on) {
+        for (op = 0; op < OP_NUM; op++) {
+            uint64_t tenths;
+
+            if (!blit_stats[op].count)
+                continue;
+            total += blit_stats[op].ticks;
+            tenths = blit_stats[op].ticks * 10U / (COUNTS_PER_SECOND / 1000000U) / blit_stats[op].count;
+            printf("[blit] op=%u n=%lu mean_us=%lu.%lu max_us=%lu mean_px=%lu\n", op,
+                   (unsigned long)blit_stats[op].count, (unsigned long)(tenths / 10U),
+                   (unsigned long)(tenths % 10U),
+                   (unsigned long)(blit_stats[op].max_ticks / (COUNTS_PER_SECOND / 1000000U)),
+                   (unsigned long)(blit_stats[op].area / blit_stats[op].count));
+        }
+        printf("[blit] wall_us=%lu arm_us=%lu\n",
+               (unsigned long)((now - blit_stats_since) / (COUNTS_PER_SECOND / 1000000U)),
+               (unsigned long)(total / (COUNTS_PER_SECOND / 1000000U)));
+    }
+    memset(blit_stats, 0, sizeof(blit_stats));
+    blit_stats_since = now;
+    blit_stats_on = (zdata == 0x5354);
+    return 1;
+}
 
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+{
+    XTime t0, t1;
+    uint32_t ticks;
+    struct GFXData *data;
+
+    if (!blit_stats_on || zdata >= OP_NUM) {
+        blitter_dma_op_run(vs, zdata);
+        return;
+    }
+    XTime_GetTime(&t0);
+    blitter_dma_op_run(vs, zdata);
+    XTime_GetTime(&t1);
+    ticks = (uint32_t)(t1 - t0);
+    blit_stats[zdata].count++;
+    blit_stats[zdata].ticks += ticks;
+    if (ticks > blit_stats[zdata].max_ticks)
+        blit_stats[zdata].max_ticks = ticks;
+    data = (struct GFXData *)sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
+    if (data && (zdata == OP_FILLRECT || zdata == OP_COPYRECT || zdata == OP_COPYRECT_NOMASK ||
+                 zdata == OP_RECT_TEMPLATE || zdata == OP_RECT_PATTERN || zdata == OP_INVERTRECT ||
+                 zdata == OP_P2C || zdata == OP_P2D))
+        blit_stats[zdata].area += (uint32_t)data->x[1] * data->y[1];
+}
+
+static void blitter_dma_op_run(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
 {
     u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
     struct GFXData *data;

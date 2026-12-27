@@ -2730,7 +2730,8 @@ int main() {
 					break;
 				}
 				case REG_ZZ_DEBUG_TIMER: {
-					audio_debug_timer(zdata);
+					if (!blitter_stats_control(zdata))
+						audio_debug_timer(zdata);
 					break;
 				}
 				case REG_ZZ_PRINT_CHR: {
