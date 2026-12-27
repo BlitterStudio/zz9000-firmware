@@ -1402,10 +1402,11 @@ module MNTZorro_v0_1_S00_AXI
    *   - only addresses above the last one it answered. Reading an address
    *     again, as a poll does, always goes to DDR, and the answers of a line
    *     never come from an older moment than an answer before them;
-   *   - nothing after a write cycle to the card, an access to a register or
-   *     to the windows below card memory, or a change of the card's interrupt
-   *     line: those are the ways the Amiga tells the ARM to change memory or
-   *     learns that it has;
+   *   - nothing after any write cycle to the card (card memory, window or
+   *     register), after any read of the card below board offset 0x10000
+   *     (registers and windows, whether the ARM or DDR answers it), or after
+   *     a change of the card's interrupt line: those are the ways the Amiga
+   *     tells the ARM to change memory or learns that it has;
    *   - nothing MPF_MAX_AGE clocks after the line was asked for;
    *   - nothing after a Zorro or fabric reset. */
   localparam [11:0] MPF_MAX_AGE = 12'd1600;   // 16 us
@@ -2697,13 +2698,13 @@ module MNTZorro_v0_1_S00_AXI
     // below; both settle long before the next /FCS.
     mpf_next_data <= mpf_buf[mpf_next_idx[3:0]];
     mpf_next_ok <= mpf_fresh && !mpf_next_idx[4] && (mpf_next_idx < mpf_got);
-    // What retires the line: a write cycle to the card, an access the ARM or
-    // the register file answers, a change of the interrupt line (the test
-    // that updates it further down), and the read-ahead being turned off.
+    // What retires the line: a write cycle to the card, a register read, a
+    // change of the interrupt line (the test that updates it further down),
+    // and the read-ahead being turned off. Z3_IDLE retires it as well, where
+    // it recognises a register write or a read below card memory.
     if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_WRITE_EARLY ||
         zorro_state == Z3_WRITE_EARLY_B ||
         zorro_state == Z3_REGWRITE_PRE || zorro_state == Z3_REGREAD_PRE ||
-        zorro_state == Z3_READ_UPPER ||
         (axi_reg5[1] && zorro_interrupt_pulse != axi_reg5[0]) || !z3_read_ahead) begin
       mpf_valid <= 0;
       mpf_next_ok <= 0;
@@ -3382,6 +3383,11 @@ module MNTZorro_v0_1_S00_AXI
               // FIXME doesn't support 32 bit access
               // write to register
               sdk_last_z3addr <= z3addr;
+              // every register write retires the read-ahead line; the
+              // doorbell and the interrupt acknowledge are answered here and
+              // never reach Z3_REGWRITE_PRE
+              mpf_valid <= 0;
+              mpf_next_ok <= 0;
               case (z3addr[15:0] & SDK_REG_OFFSET_MASK)
                 SDK_REG_DOORBELL: begin
                   if (m00_writes_drained && !z_reset) begin
@@ -3436,6 +3442,12 @@ module MNTZorro_v0_1_S00_AXI
               data_z3_low16 <= default_data;
               dataout_z3 <= 1;
               slaven <= 1;
+              // every read below card memory retires the read-ahead line,
+              // those DDR answers included
+              if (!(|z3_mapped_addr[31:16])) begin
+                mpf_valid <= 0;
+                mpf_next_ok <= 0;
+              end
 
 `ifndef VARIANT_FW20
               if (z3_mapped_addr<'h2000)
