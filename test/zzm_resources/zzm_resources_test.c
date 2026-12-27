@@ -10,6 +10,7 @@
 #include "sdk_palette.h"
 #include "surface_allocator.h"
 #include "memorymap.h"
+#include "xil_cache_l.h"
 #include "zzm_format.h"
 #include "zzm_runtime.h"
 #include "zzapp_kernel.h"
@@ -58,11 +59,19 @@ int smp_raw_spin_try_lock(volatile uint32_t *word)
 void smp_raw_spin_unlock(volatile uint32_t *word) { *word = 0U; }
 
 void XTime_GetTime(uint64_t *time) { *time = now_us; }
+static struct { uint32_t address, length; unsigned calls; } flushed, l1_flushed;
 void Xil_DCacheFlushRange(uint32_t address, uint32_t length)
 {
-    (void)address;
-    (void)length;
     ++cache_clean_calls;
+    flushed.address = address;
+    flushed.length = length;
+    ++flushed.calls;
+}
+void Xil_L1DCacheFlushRange(INTPTR address, u32 length)
+{
+    l1_flushed.address = (uint32_t)address;
+    l1_flushed.length = length;
+    ++l1_flushed.calls;
 }
 void Xil_DCacheInvalidateRange(uint32_t address, uint32_t length)
 {
@@ -608,8 +617,48 @@ static void test_ring_window_service(void)
     CHECK(card_pool_range_free_bytes(&card_pool, (uint32_t)range) == 0x00200000U);
 }
 
+/* dcache_flush takes any range of board DDR, owned or not: the MiniGL module
+ * reads P96 bitmaps and shared buffers it does not own. */
+static void test_flush_of_unowned_memory(void)
+{
+    static const uint32_t ranges[][2] = {
+        { 0x00200000U, 2U },           /* first byte of P96 VRAM */
+        { 0x01234560U, 1280U },        /* P96 bitmap */
+        { 0x04000000U, 460800U },      /* shared heap */
+        { 0x081ffffeU, 2U },           /* last bytes of board DDR */
+    };
+    static const uint32_t refused[][2] = {
+        { 0x001fffffU, 2U }, { 0x08200000U, 2U }, { 0x081ffffeU, 4U },
+        { 0x04000000U, 0U }, { 0x04000000U, 0xfffffff0U },
+    };
+    const zzm_services_t *services = zzm_runtime_services_v3();
+    const zzm_cache_service_t *cache =
+        services->get_service(ZZM_SERVICE_CACHE, ZZM_SERVICE_CACHE_V3_1);
+    unsigned i;
+
+    CHECK(cache);
+    CHECK(cache->size >= offsetof(zzm_cache_service_t, dcache_flush) +
+                             sizeof(cache->dcache_flush));
+    /* A module built before the service grew still gets it. */
+    CHECK(services->get_service(ZZM_SERVICE_CACHE, ZZM_SERVICE_CACHE_V3) == cache);
+    CHECK(services->get_service(ZZM_SERVICE_CACHE, ZZM_SERVICE_CACHE_V1) == cache);
+    for (i = 0U; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+        flushed.calls = l1_flushed.calls = 0U;
+        CHECK(cache->dcache_flush(ranges[i][0], ranges[i][1]) == 1);
+        CHECK(flushed.calls == 1U && flushed.address == ranges[i][0] &&
+              flushed.length == ranges[i][1]);
+        CHECK(l1_flushed.calls == 1U && l1_flushed.address == ranges[i][0] &&
+              l1_flushed.length == ranges[i][1]);
+    }
+    flushed.calls = l1_flushed.calls = 0U;
+    for (i = 0U; i < sizeof(refused) / sizeof(refused[0]); ++i)
+        CHECK(cache->dcache_flush(refused[i][0], refused[i][1]) == 0);
+    CHECK(flushed.calls == 0U && l1_flushed.calls == 0U);
+}
+
 int main(void)
 {
+    test_flush_of_unowned_memory();
     test_typed_owner_quota_and_reclaim();
     test_ring_window_service();
     test_small_allocations_share_chunks();

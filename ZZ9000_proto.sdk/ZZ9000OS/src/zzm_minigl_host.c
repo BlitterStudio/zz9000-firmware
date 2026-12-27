@@ -1011,8 +1011,13 @@ int zzm_minigl_has_work(void)
 
 void zzm_minigl_doorbell(void)
 {
-    if (g_doorbell_installed && g_ops && g_ops->doorbell)
+    if (g_doorbell_installed && g_ops && g_ops->doorbell) {
         g_ops->doorbell(g_context);
+#if defined(__arm__) && !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+        /* The MiniGL worker may be in WFE after a step that had to wait. */
+        __asm__ __volatile__("dsb\n\tsev" ::: "memory");
+#endif
+    }
 }
 
 int zzm_minigl_transport_acquire(uint32_t *generation)

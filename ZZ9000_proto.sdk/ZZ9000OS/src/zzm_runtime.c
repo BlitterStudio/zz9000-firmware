@@ -2,9 +2,7 @@
 #include <string.h>
 #include "aar/app.h"
 #include "xil_cache.h"
-#ifndef MINIGL_HOST_TEST
 #include "xil_cache_l.h"
-#endif
 #include "l2_maint.h"
 #include "xtime_l.h"
 #include "card_pool.h"
@@ -685,14 +683,12 @@ static uint32_t module_owner_refcount(uint32_t owner)
     return record ? record->refs : 0U;
 }
 
-#if !defined(MINIGL_HOST_TEST)
 static int module_p96_span(uint32_t address, uint32_t length)
 {
     return address >= Z3_P96_VRAM_ADDRESS &&
            address < Z3_P96_VRAM_END &&
            length <= Z3_P96_VRAM_END - address;
 }
-#endif
 
 /* Ranges at least this long inside the dedicated ring window are published with
  * the outer-NC path. Anything shorter (the 2-byte fence clear) keeps the
@@ -704,6 +700,7 @@ static int module_p96_span(uint32_t address, uint32_t length)
 unsigned zzm_runtime_test_ring_cleans;
 uint32_t zzm_runtime_test_ring_address;
 uint32_t zzm_runtime_test_ring_length;
+unsigned zzm_runtime_test_p96_cleans;
 #endif
 
 static int module_ring_fast_clean(uint32_t address, uint32_t length)
@@ -727,16 +724,19 @@ static void module_dcache_clean(uint32_t address, uint32_t length)
 {
     if (module_ring_fast_clean(address, length))
         return;
-#if !defined(MINIGL_HOST_TEST)
     /* Scanout reads DDR. Core 0's vblank way flush comes too late: the
      * refresh in progress would show the lines still dirty in L2. Module
      * code writes P96 spans (a MiniGL present) on the core that then asks
-     * for this clean, so the written-range clean applies. */
+     * for this clean, so the written-range clean applies. It leaves the lines
+     * valid: a reader wants module_dcache_flush. */
     if (module_p96_span(address, length)) {
+#if defined(MINIGL_HOST_TEST)
+        ++zzm_runtime_test_p96_cleans;
+#else
         l2_maint_dcache_clean_written_range((intptr_t)address, length);
+#endif
         return;
     }
-#endif
     Xil_DCacheFlushRange(address, length);
 }
 
@@ -864,6 +864,23 @@ static int module_instruction_sync_owned(uint32_t owner, uint32_t address,
         return 0;
     Xil_DCacheFlushRange(address, length);
     Xil_ICacheInvalidateRange(address, length);
+    return 1;
+}
+
+/* A range another writer may have changed behind the caches, about to be read:
+ * typically one the MiniGL transport checked and the module does not own.
+ * Core 1 broadcasts its operations by address, and the wrapped BSP flush
+ * takes the L2 lock. */
+static int module_dcache_flush(uint32_t address, uint32_t length)
+{
+    if (length == 0U || address < FRAMEBUFFER_ADDRESS ||
+        address >= HOST_VISIBLE_HEAP_END ||
+        length > HOST_VISIBLE_HEAP_END - address)
+        return 0;
+    Xil_DCacheFlushRange(address, length);
+    /* L1 again: a line refilled from the old L2 line between the two levels
+     * of the flush goes too. */
+    Xil_L1DCacheFlushRange(address, length);
     return 1;
 }
 
@@ -1234,9 +1251,10 @@ static const zzm_memory_service_t memory_service = {
     module_quota_used, module_card_alloc_attr
 };
 static const zzm_cache_service_t cache_service = {
-    ZZM_SERVICE_CACHE_V3, sizeof(cache_service), module_dcache_clean,
+    ZZM_SERVICE_CACHE_V3_1, sizeof(cache_service), module_dcache_clean,
     module_icache_invalidate, module_dcache_clean_owned,
-    module_dcache_invalidate_owned, module_instruction_sync_owned
+    module_dcache_invalidate_owned, module_instruction_sync_owned,
+    module_dcache_flush
 };
 static const zzm_reclaim_service_t reclaim_service = {
     ZZM_SERVICE_RECLAIM_V3, sizeof(reclaim_service), module_release_owner,

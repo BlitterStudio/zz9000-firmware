@@ -24,6 +24,16 @@ void minigl_platform_fifo_write(void *context, uint32_t offset, uint32_t value);
 void minigl_platform_fifo_write_words(void *context, const uint32_t *words,
                                       uint32_t count);
 void minigl_platform_cache_clean(void *context, uintptr_t address, size_t bytes);
+/* Before this core reads card memory it does not own and another writer may
+ * have changed: write back and drop the cached lines of these bytes, in the L1
+ * caches and the L2.  Returns 0 if that cannot be done (P96 VRAM under a BOOT
+ * without the dcache_flush service); the memory must not be read then. */
+int minigl_platform_cache_refresh(uintptr_t address, size_t bytes);
+#if defined(MINIGL_HOST_TEST)
+/* Stands in for minigl_platform_cache_refresh outside the module (NULL:
+ * nothing to observe, it succeeds). */
+void minigl_platform_test_set_refresh_hook(int (*hook)(uintptr_t address, size_t bytes));
+#endif
 void minigl_platform_cache_invalidate(void *context, uintptr_t address,
                                       size_t bytes);
 

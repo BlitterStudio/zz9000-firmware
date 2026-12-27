@@ -532,6 +532,10 @@ void minigl_rix_backend_delete_face(MiniGLRixBackend *backend, uint32_t id,
 void minigl_rix_backend_delete_faces(MiniGLRixBackend *backend, uint32_t id);
 int minigl_rix_backend_face_resident(const MiniGLRixBackend *backend,
                                      uint32_t id, uint8_t face);
+/* 0 when the backend's image of the name (or cube face) lacks `level`: an
+ * image that was replaced whole starts again with the levels sent since. */
+int minigl_rix_backend_holds_level(const MiniGLRixBackend *backend, uint32_t id, int cube,
+                                   uint8_t face, uint16_t level);
 /* Sampler state of one face.  Wrap is forced to clamp-to-edge, matching the
  * CPU cube sampler. */
 void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id,

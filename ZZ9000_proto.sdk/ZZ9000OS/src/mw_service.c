@@ -175,7 +175,9 @@ static void mw_service_cache_maintain_span(uint32_t arm_base, const uint8_t *req
                                             (uint64_t)rx0 * bpp);
             if (is_flush)
                 minigl_platform_cache_clean(NULL, address, row_bytes);
-            else
+            else if (!minigl_platform_cache_refresh(address, row_bytes))
+                /* A BOOT without the flush service: only memory the module
+                 * owns and bound app displays can be invalidated. */
                 minigl_platform_cache_invalidate(NULL, address, row_bytes);
         }
     }
@@ -729,7 +731,14 @@ int mw_service_poll(void)
     else
         (void)minigl_raster_service_wait_blocks();
 
-    g_doorbell_pending = 0;
+    /* The doorbell can arrive after the worker has already taken the operation
+     * it announced. Taking the doorbell is still a step: a poll without
+     * progress parks the worker in WFE, and the host's next request would wait
+     * until something else wakes it. */
+    if (g_doorbell_pending) {
+        g_doorbell_pending = 0;
+        work_done = 1;
+    }
     mw_wire_st32(&g_ctrl->firmware_heartbeat, mw_wire_ld32(&g_ctrl->firmware_heartbeat) + 1U);
 #if defined(ZZM_MINIGL_DRAW_CACHE_PROFILE)
     minigl_profile_set_enabled(g_status != NULL);
@@ -743,6 +752,11 @@ int mw_service_poll(void)
         mw_wire_st32(&g_status->trace_draws_software, minigl_raster_draws_software());
         mw_wire_st32(&g_status->trace_fallback_reason, minigl_raster_first_fallback_reason());
     }
+
+    /* Read the operation sequence before the ring's producer sequence. The host
+     * publishes its packets before an operation, so every packet sent before
+     * the operation seen here is part of the drain below and runs first. */
+    uint32_t op_seq = mw_wire_ld32(&g_ctrl->op_seq);
 
     /* 1. Process asynchronous command packets from slot ring.
      * Guard rails: a gap no compliant host can produce means uninitialized
@@ -810,7 +824,6 @@ int mw_service_poll(void)
     }
 
     /* 2. Process synchronous bridge operations (op_code != 0) */
-    uint32_t op_seq = mw_wire_ld32(&g_ctrl->op_seq);
     if (op_seq != mw_wire_ld32(&g_ctrl->op_done_seq)) {
         uint32_t op = mw_wire_ld32(&g_ctrl->op_code);
         uint32_t handle = mw_wire_ld32(&g_ctrl->op_handle);
@@ -886,7 +899,7 @@ int mw_service_poll(void)
             break;
         }
 
-        case 6: { /* BLIT / CAPTURE: Direct VRAM presentation / capture */
+        case 6: { /* BLIT / CAPTURE / TEXTURE_SPAN: a request with a span of card memory */
             mw_ctx *c = mw_service_find_context(handle);
             if (!c || !g_reply_ptr || !g_reply_capacity) {
                 mw_wire_st32(&g_ctrl->op_status, MW_STATUS_UNAVAILABLE);
@@ -912,7 +925,8 @@ int mw_service_poll(void)
                     Xil_DCacheInvalidateRange((INTPTR)g_reply_ptr, req_bytes);
 #endif
                     uint32_t req_id = mw_be32(g_reply_ptr);
-                    if (req_id != MW_BLIT && req_id != MW_CAPTURE) {
+                    if (req_id != MW_BLIT && req_id != MW_CAPTURE &&
+                        req_id != MW_TEXTURE_SPAN) {
                         mw_wire_st32(&g_ctrl->op_status, MW_STATUS_INVALID);
                     } else {
 #if defined(MINIGL_HOST_TEST)
@@ -928,8 +942,10 @@ int mw_service_poll(void)
                                                            req_bytes, 0);
 #endif
                         uint32_t reply_written = 0;
-                        uint32_t status = mw_host_request(c, g_reply_ptr, req_bytes,
-                                                          span, span_total, &reply_written);
+                        uint32_t status = req_id == MW_TEXTURE_SPAN ?
+                            mw_host_texture_span(c, g_reply_ptr, req_bytes, span, span_total) :
+                            mw_host_request(c, g_reply_ptr, req_bytes, span, span_total,
+                                            &reply_written);
                         mw_wire_st32(&g_ctrl->op_status, status);
                         mw_wire_st32(&g_ctrl->op_reply_bytes, reply_written);
 

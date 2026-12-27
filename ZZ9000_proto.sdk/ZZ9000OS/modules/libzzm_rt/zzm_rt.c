@@ -206,6 +206,16 @@ void zzm_rt_dcache_invalidate(uint32_t address, uint32_t length)
         (void)cache->dcache_invalidate_owned(zzm_rt_card_owner(), address,
                                              length);
 }
+int zzm_rt_dcache_flush(uint32_t address, uint32_t length)
+{
+    if (cache && cache->size >=
+            offsetof(zzm_cache_service_t, dcache_flush) +
+            sizeof(cache->dcache_flush) &&
+        cache->dcache_flush)
+        return cache->dcache_flush(address, length);
+    return 0;
+}
+
 int zzm_rt_dcache_clean_owned(uint32_t owner, uint32_t address, uint32_t length)
 {
     if (cache && cache->size >=

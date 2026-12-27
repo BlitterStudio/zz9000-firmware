@@ -40,7 +40,7 @@ The MiniGL resource tables are declared in
 | ---: | --- | --- | --- |
 | 1 | core | 3.0 | logging, monotonic time and fault reporting |
 | 2 | memory | 3.0 | owner-tagged allocation, reallocation and quota use; optional allocation attributes when the table includes `alloc_attr` |
-| 3 | cache | 3.0 | owned-range data-cache and instruction synchronization |
+| 3 | cache | 3.0, optional 3.1 | owned-range data-cache and instruction synchronization; 3.1 adds `dcache_flush`, a clean and invalidate of any range of board DDR, used to [read memory the module does not own](minigl-v29-zz9000-transport.md#35-cache-rules-and-coherence) |
 | 4 | reclaim | 3.0 | typed owner creation, close, reclaim and quarantine |
 | 6 | host window | 3.0 | allocate/free a Z3 host-visible non-cacheable block |
 | 7 | palette | 3.0 | generation, CLUT snapshot and indexed lookup |
@@ -504,6 +504,45 @@ read the unit's no-fog cutoff. A fogged draw with any vertex whose w is not 1
 therefore stays on the CPU with the fog reason, on the wire path, for packed
 draws (one whose position carries w takes the general path so that every w
 is checked) and for the array draws of the older vertex layout.
+
+### Textures from card memory
+
+A picture that is already in ZZ9000 card memory, such as the RGB565 shared
+buffer output of a media session, can become a texture without crossing the
+Zorro bus. With a `minigl.library` that supports it, a program calls
+`glTexSubImage2D` on level 0 of a `GL_TEXTURE_2D` with `GL_RGB` /
+`GL_UNSIGNED_SHORT_5_6_5` and a pixel pointer into card memory. The library
+then sends the card a reference
+([`MW_TEXTURE_SPAN`](minigl-v29-zz9000-transport.md#57-texture-sub-image-from-card-memory-mw_texture_span))
+and the card reads the pixels from its own memory. There is no new call. Only
+`glTexSubImage2D` on a level that is already defined does this:
+`glTexImage2D` always copies the pixels over the bus, so define the textures
+once and update them after that.
+
+A program can rely on this:
+
+- The texture holds the same texels, and draws the same, as if the pixels had
+  been sent over the bus, including `GL_GENERATE_MIPMAP` and the errors for an
+  unknown texture or a rectangle outside the level.
+- The card has finished reading when the call returns, so the buffer can then
+  be reused for the next picture.
+- With a library or a module that lacks the feature, the same call copies the
+  pixels over the bus as before.
+
+For video, the RasterIX texture unit's limit of 256 texels a side decides the
+layout. A larger texture is drawn from tiles that are rebuilt after every
+update when its sides are powers of two, and is stored smaller, losing detail,
+when they are not. Use a grid of textures whose sides are powers of two up to
+256, and draw the grid 1:1:
+
+- Give them the `GL_RGB` internal format. RasterIX then stores the source's
+  RGB565 bits, and an update writes only the rectangle that changed. An
+  `GL_RGBA` texture defined without data is stored as RGBA4444.
+- Set both filters to `GL_NEAREST` and the wraps to `GL_CLAMP_TO_EDGE`, and
+  leave `GL_GENERATE_MIPMAP` off.
+- A 640x360 picture fits three columns (256, 256 and 128 texels) by two rows
+  (256 and 104 of them). Update each texture from its part of the picture with
+  `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS` and `GL_UNPACK_SKIP_ROWS`.
 
 ### GL 1.3 texturing
 

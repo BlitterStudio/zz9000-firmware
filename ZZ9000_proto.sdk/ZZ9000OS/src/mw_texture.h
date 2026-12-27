@@ -32,6 +32,7 @@ typedef struct mw_texture {
     uint16_t wrap_t;
     uint8_t  generate_mipmap;
     uint8_t  stale; /* 1: levels above the base are not known to be the regeneration of the base level held by the rasterizer */
+    uint8_t  upload_lost; /* 1: an upload failed; the rasterizer's levels may hold old texels */
     uint8_t  valid;
     uint8_t  max_level;
     /* GL 1.3 targets and sampler state.  A cube map is six entries with the
@@ -181,6 +182,12 @@ int mw_texmgr_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t b
 int mw_texmgr_sub_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,
                       const uint8_t palette[256][4], uint32_t palette_width,
                       mw_mip_update *update);
+/* mw_texmgr_sub_raw of level 0 with GL_RGB / GL_UNSIGNED_SHORT_5_6_5 pixels
+ * in place (MW_TEXTURE_SPAN): `t` is a 2D texture with a level 0, `src` its
+ * first big-endian source word and `pitch` the bytes between rows. */
+int mw_texmgr_sub_rgb565(mw_texture_manager *tm, mw_texture *t, uint32_t xoffset,
+                         uint32_t yoffset, uint32_t width, uint32_t height,
+                         const uint8_t *src, size_t pitch, mw_mip_update *update);
 /* Cube-map forms: the payload starts with the name and the face, followed by the
  * words of the 2D record after its name. */
 int mw_texmgr_cube_image_raw(mw_texture_manager *tm, const uint8_t *payload, size_t bytes,

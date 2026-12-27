@@ -17,6 +17,7 @@
 #include "minigl_rix_backend.h"
 #include "rix_cmd.h"
 #include "rix_texture.h"
+#include "minigl_platform.h"
 extern void (*g_rix_test_log)(const char *fmt, ...);
 #include <stdarg.h>
 static void test_log_wrapper(const char *fmt, ...)
@@ -8263,11 +8264,347 @@ static void test_rasterix_game_nearest_fog(void)
     printf("PASS: test_rasterix_game_nearest_fog\n");
 }
 
+/* MW_TEXTURE_SPAN leaves RasterIX's texture memory as the same pixels sent
+ * over the wire do. */
+#define SPAN_TEX 9U
+
+static uint8_t s_span_packet[288U * 1024U];
+static uint8_t s_span_source[300U * 1024U];
+
+static void span_submit(mw_ctx *c, uint32_t opcode, uint32_t payload)
+{
+    uint32_t bytes = 24U + payload;
+
+    mw_put_be32(s_span_packet, MW_MAGIC);
+    mw_put_be32(s_span_packet + 4, MW_VERSION);
+    mw_put_be32(s_span_packet + 8, bytes);
+    mw_put_be32(s_span_packet + 12, 1U);
+    mw_put_be32(s_span_packet + 16, opcode);
+    mw_put_be32(s_span_packet + 20, payload);
+    assert(mw_host_submit(c, s_span_packet, bytes) == MW_STATUS_OK);
+    assert(c->error == 0U);
+}
+
+static uint16_t span_pixel(uint32_t seed, uint32_t x, uint32_t y)
+{
+    return (uint16_t)((x + 1U) * 0x9e37U ^ (y + seed) * 0x6d2bU);
+}
+
+/* The payload of an image or sub-image record, cleared; pixels from `at`. */
+static uint8_t *span_record(uint32_t header, uint32_t width, uint32_t height, uint32_t seed)
+{
+    uint8_t *q = s_span_packet + 24;
+    uint8_t *at = q + header;
+
+    memset(q, 0, header + width * height * 2U + 4U);
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0; x < width; ++x, at += 2) {
+            at[0] = (uint8_t)(span_pixel(seed, x, y) >> 8);
+            at[1] = (uint8_t)span_pixel(seed, x, y);
+        }
+    return q;
+}
+
+static void span_define(mw_ctx *c, uint32_t internal, uint32_t w, uint32_t h)
+{
+    uint8_t *q = span_record(56U, w, h, 1U);
+
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 8, internal);
+    mw_put_be32(q + 12, w);
+    mw_put_be32(q + 16, h);
+    mw_put_be32(q + 20, 0x1907U);
+    mw_put_be32(q + 24, 0x8363U);
+    mw_put_be32(q + 28, 1U);
+    mw_put_be32(q + 52, w * h * 2U);
+    span_submit(c, MW_TEXTURE_IMAGE_RAW, 56U + ((w * h * 2U + 3U) & ~3U));
+    for (uint32_t pname = 0x2800U; pname <= 0x2801U; ++pname) { /* nearest */
+        q = s_span_packet + 24;
+        mw_put_be32(q, SPAN_TEX);
+        mw_put_be32(q + 4, pname);
+        mw_put_be32(q + 8, 0x2600U);
+        span_submit(c, MW_TEXTURE_PARAM, 12U);
+    }
+}
+
+/* A draw with the texture, recorded and not yet presented. */
+static void span_draw(mw_ctx *c)
+{
+    static const float xy[3][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+    uint8_t *q = s_span_packet + 24;
+
+    memset(q, 0, 16U);
+    mw_put_be32(q, MW_TEXTURE_STAGE);
+    mw_put_be32(q + 4, 4U);
+    memset(q + 8, 0, 16U);
+    mw_put_be32(q + 12, SPAN_TEX);
+    mw_put_be32(q + 16, 1U);
+    mw_put_be32(q + 20, MW_GL_REPLACE);
+    span_submit(c, MW_STATE, 24U);
+    memset(q, 0, 8U + 3U * MW_OBJECT_BYTES);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    q += 8;
+    for (int v = 0; v < 3; ++v, q += MW_OBJECT_BYTES) {
+        mw_put_bef(q, xy[v][0]);
+        mw_put_bef(q + 4, xy[v][1]);
+        mw_put_bef(q + 12, 1.0f);
+        for (int k = 0; k < 4; ++k)
+            mw_put_bef(q + 16 + 4 * k, 1.0f);
+        mw_put_bef(q + 32, (xy[v][0] + 1.0f) * 0.5f);
+        mw_put_bef(q + 36, (xy[v][1] + 1.0f) * 0.5f);
+        mw_put_bef(q + 44, 1.0f);
+        mw_put_bef(q + 60, 1.0f);
+        mw_put_bef(q + 72, 1.0f);
+    }
+    span_submit(c, MW_DRAW_OBJECT, 8U + 3U * MW_OBJECT_BYTES);
+}
+
+struct span_case {
+    uint32_t internal, width, height;
+    uint32_t x, y, w, h;
+    int drawn_first; /* a recorded draw samples the texture at the update */
+};
+
+static void span_apply(mw_ctx *c, const struct span_case *k, int by_span)
+{
+    if (by_span) {
+        const uint32_t src_x = 3U, src_y = 2U, pitch = 2U * (src_x + k->w) + 6U;
+        MWTextureSpanRequest r;
+
+        for (uint32_t y = 0; y < k->h; ++y)
+            for (uint32_t x = 0; x < k->w; ++x) {
+                uint8_t *at = s_span_source + (size_t)(src_y + y) * pitch + (src_x + x) * 2U;
+
+                at[0] = (uint8_t)(span_pixel(2U, x, y) >> 8);
+                at[1] = (uint8_t)span_pixel(2U, x, y);
+            }
+        mw_put_be32(r.id, MW_TEXTURE_SPAN);
+        mw_put_be32(r.format, 10U);
+        mw_put_be32(r.pitch, pitch);
+        mw_put_be32(r.src_x, src_x);
+        mw_put_be32(r.src_y, src_y);
+        mw_put_be32(r.name, SPAN_TEX);
+        mw_put_be32(r.level, 0U);
+        mw_put_be32(r.xoffset, k->x);
+        mw_put_be32(r.yoffset, k->y);
+        mw_put_be32(r.width, k->w);
+        mw_put_be32(r.height, k->h);
+        assert(mw_host_texture_span(c, r.id, sizeof(r), s_span_source,
+                                    sizeof(s_span_source)) == MW_STATUS_OK);
+        assert(c->error == 0U);
+    } else {
+        uint8_t *q = span_record(60U, k->w, k->h, 2U);
+
+        mw_put_be32(q, SPAN_TEX);
+        mw_put_be32(q + 8, k->x);
+        mw_put_be32(q + 12, k->y);
+        mw_put_be32(q + 16, k->w);
+        mw_put_be32(q + 20, k->h);
+        mw_put_be32(q + 24, 0x1907U);
+        mw_put_be32(q + 28, 0x8363U);
+        mw_put_be32(q + 32, 1U);
+        mw_put_be32(q + 56, k->w * k->h * 2U);
+        span_submit(c, MW_TEXTURE_SUB_RAW, 60U + ((k->w * k->h * 2U + 3U) & ~3U));
+    }
+}
+
+/* RasterIX's texture memory after the update and a draw with the result. */
+static void span_run(const struct span_case *k, int by_span)
+{
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    minigl_raster_reset_frame_counters();
+    span_define(c, k->internal, k->width, k->height);
+    if (k->drawn_first) {
+        span_draw(c);
+        assert(minigl_raster_draws_hardware() == 1U);
+    }
+    span_apply(c, k, by_span);
+    span_draw(c);
+    span_submit(c, MW_PRESENT, 0U);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+}
+
+static void test_card_texture_span_rasterix_copy(void)
+{
+    static const struct span_case cases[] = {
+        { 0x1907U, 256, 256, 0, 0, 256, 256, 0 },
+        { 0x1907U, 256, 256, 17, 9, 101, 33, 0 },
+        { 0x1908U, 64, 32, 5, 3, 19, 7, 0 },
+        { 0x1909U, 64, 32, 5, 3, 19, 7, 0 },
+        { 0x1907U, 40, 24, 1, 1, 13, 11, 0 },  /* stored resampled */
+        { 0x1907U, 512, 16, 250, 2, 20, 9, 0 }, /* sampled through tiles */
+        { 0x1907U, 256, 256, 0, 0, 256, 256, 1 },
+        { 0x1907U, 256, 256, 30, 40, 50, 60, 1 },
+    };
+    uint8_t *wire = malloc(sizeof(s_mock.tex_pool));
+
+    assert(wire != NULL);
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        span_run(&cases[i], 0);
+        memcpy(wire, s_mock.tex_pool, sizeof(s_mock.tex_pool));
+        span_run(&cases[i], 1);
+        if (memcmp(wire, s_mock.tex_pool, sizeof(s_mock.tex_pool)) != 0) {
+            fprintf(stderr, "card texture case %u: RasterIX texture memory differs\n", i);
+            abort();
+        }
+        if (i == 0U || i == 6U) {
+            /* The stored RGB565 words are the source words, little-endian.
+             * With a draw holding the old image, the new one is a copy after
+             * the 86 pages of the first (a 256 x 256 mip chain). */
+            const uint8_t *stored = s_mock.tex_pool +
+                                    (i == 6U ? 86U * MINIGL_RIX_TEXTURE_PAGE_BYTES : 0U);
+
+            for (uint32_t y = 0; y < 256U; ++y)
+                for (uint32_t x = 0; x < 256U; ++x, stored += 2)
+                    assert((uint16_t)(stored[0] | (stored[1] << 8)) == span_pixel(2U, x, y));
+            if (i == 6U)
+                assert((uint16_t)(s_mock.tex_pool[0] | (s_mock.tex_pool[1] << 8)) ==
+                       span_pixel(1U, 0U, 0U));
+        }
+    }
+    free(wire);
+    printf("PASS: test_card_texture_span_rasterix_copy\n");
+}
+
+static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
+{
+    uint8_t *q = s_span_packet + 24;
+
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 4, pname);
+    mw_put_be32(q + 8, value);
+    span_submit(c, MW_TEXTURE_PARAM, 12U);
+}
+
+/* A texture that once generated mipmaps keeps them. A later update sends the
+ * rasterizer what it wrote, and the other levels only when the image holding
+ * them was replaced. */
+static void test_texture_update_sends_no_unchanged_mips(void)
+{
+    static const struct span_case one_texel = { 0x1907U, 256, 256, 5, 5, 1, 1, 0 };
+    static const struct span_case resampled = { 0x1907U, 40, 24, 1, 1, 1, 1, 0 };
+
+    for (int by_span = 0; by_span < 2; ++by_span) {
+        for (int replaced = 0; replaced < 2; ++replaced) {
+            const struct span_case *k = replaced ? &resampled : &one_texel;
+            MiniGLRixPlatform platform;
+            mw_ctx *c;
+            unsigned cleaned;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_raster_set_rix_platform(&platform);
+            c = mw_host_create(WIDTH, HEIGHT);
+            assert(c != NULL);
+            span_define(c, k->internal, k->width, k->height);
+            span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+            span_param(c, 0x8191U, 0U);
+            /* Set before the update: a parameter command sends every level. */
+            span_param(c, 0x2801U, 0x2700U); /* GL_NEAREST_MIPMAP_NEAREST */
+            cleaned = s_mock.clean_bytes;
+            span_apply(c, k, by_span);
+            if (!replaced) {
+                /* One 16-bit texel, none of the 21845 below it. */
+                assert(s_mock.clean_bytes - cleaned == 2U);
+            } else {
+                /* Level 0 was stored anew: the chain must still be there for a
+                 * mipmapped draw to run on RasterIX. */
+                minigl_raster_reset_frame_counters();
+                span_draw(c);
+                assert(minigl_raster_draws_hardware() == 1U);
+            }
+            mw_host_destroy(c);
+            minigl_raster_set_rix_platform(NULL);
+        }
+    }
+    printf("PASS: test_texture_update_sends_no_unchanged_mips\n");
+}
+
+/* The work of one update is that of its rectangle: the source rows it reads
+ * are dropped from the cache once, and RasterIX's memory is written with the
+ * rectangle alone, or with the texels generated from it. */
+static unsigned s_refresh_calls;
+static size_t s_refresh_bytes;
+
+static int count_refresh(uintptr_t address, size_t bytes)
+{
+    (void)address;
+    ++s_refresh_calls;
+    s_refresh_bytes += bytes;
+    return 1;
+}
+
+static void test_update_work_follows_rectangle(void)
+{
+    static const struct {
+        struct span_case update;
+        int chain; /* 1: mipmaps generated once, 2: generation still on */
+        unsigned rix_cleans, rix_bytes;
+    } cases[] = {
+        /* A whole level: its 64 pages. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 64, 131072 },
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 64, 131072 },
+        /* and the 21845 texels below it, when they are generated anew. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 90, 131072 + 43690 },
+        /* 33 rows of 101 texels. */
+        { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 0, 33, 6666 },
+        { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 1, 33, 6666 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        for (int by_span = 0; by_span < 2; ++by_span) {
+            const struct span_case *k = &cases[i].update;
+            MiniGLRixPlatform platform;
+            unsigned cleans, bytes;
+            mw_ctx *c;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_raster_set_rix_platform(&platform);
+            c = mw_host_create(WIDTH, HEIGHT);
+            assert(c != NULL);
+            span_define(c, k->internal, k->width, k->height);
+            if (cases[i].chain)
+                span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+            if (cases[i].chain == 1)
+                span_param(c, 0x8191U, 0U);
+            cleans = s_mock.cache_cleans;
+            bytes = s_mock.clean_bytes;
+            s_refresh_calls = 0U;
+            s_refresh_bytes = 0U;
+            minigl_platform_test_set_refresh_hook(count_refresh);
+            span_apply(c, k, by_span);
+            minigl_platform_test_set_refresh_hook(NULL);
+            cleans = s_mock.cache_cleans - cleans;
+            bytes = s_mock.clean_bytes - bytes;
+            if (cleans != cases[i].rix_cleans || bytes != cases[i].rix_bytes ||
+                s_refresh_calls != (by_span ? k->h : 0U) ||
+                s_refresh_bytes != (by_span ? (size_t)k->w * k->h * 2U : 0U)) {
+                fprintf(stderr, "update work case %u %s: %u cleans of %u bytes, "
+                        "%u source reads of %u bytes\n", i, by_span ? "span" : "wire",
+                        cleans, bytes, s_refresh_calls, (unsigned)s_refresh_bytes);
+                abort();
+            }
+            mw_host_destroy(c);
+            minigl_raster_set_rix_platform(NULL);
+        }
+    printf("PASS: test_update_work_follows_rectangle\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
     printf("Starting Wire-v9 RasterIX Mapper Tests...\n");
     test_platform_probe_guard();
+    test_card_texture_span_rasterix_copy();
+    test_texture_update_sends_no_unchanged_mips();
+    test_update_work_follows_rectangle();
     test_eval_fallback_is_silent();
     test_fifo_depth_packet_boundaries();
     test_state_mapper_fallback_rules();

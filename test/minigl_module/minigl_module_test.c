@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +32,8 @@
 #include "rix_cmd.h"
 #include "mw_service.h"
 #include "minigl_raster.h"
+#include "xil_cache_l.h"
+extern unsigned zzm_runtime_test_p96_cleans;
 
 
 extern int zzm_module_entry(const zzm_services_t *services);
@@ -133,8 +136,33 @@ int smp_raw_spin_try_lock(volatile uint32_t *word)
 }
 void smp_raw_spin_unlock(volatile uint32_t *word) { *word = 0U; }
 
+/* Clean-and-invalidate calls by address inside a watched pixel source: through
+ * the BSP range flush (L1 and L2) and the second L1 pass. */
+#define TEST_SOURCE_BYTES 4096U
+static uint32_t g_source;
+static struct test_ranges {
+    uint32_t address[8], length[8];
+    unsigned count;
+} g_source_l2, g_source_l1;
+
+static void test_ranges_add(struct test_ranges *ranges, uint32_t address, uint32_t length)
+{
+    if (!g_source || address - g_source >= TEST_SOURCE_BYTES)
+        return;
+    assert(ranges->count < 8U);
+    ranges->address[ranges->count] = address;
+    ranges->length[ranges->count] = length;
+    ++ranges->count;
+}
+
+void Xil_L1DCacheFlushRange(INTPTR address, u32 length)
+{
+    test_ranges_add(&g_source_l1, (uint32_t)address, length);
+}
+
 void Xil_DCacheFlushRange(uint32_t address, uint32_t length)
 {
+    test_ranges_add(&g_source_l2, address, length);
     if (watched_texture_owner &&
         address - watched_texture_owner->rix_texture_pool_address <
             watched_texture_owner->rix_texture_pool_bytes)
@@ -3573,6 +3601,148 @@ static void test_wire_switch(const zzm_minigl_ops_v1_t *ops, void *context,
     assert(!test_card_pool_holds(page[survivor]));
 }
 
+/* A synchronous request with a span of card memory at `arm`. */
+static uint32_t wire_span_op(const ZZ9KMiniGLTransportDescriptor *desc, const mw_ctx *wire,
+                             const uint32_t *words, unsigned count, uint32_t arm,
+                             uint32_t span_bytes)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)(desc->window_address + desc->ctrl_offset);
+    uint8_t *request = (uint8_t *)(void *)desc->window_address + desc->reply_offset;
+    uint32_t sequence = mw_wire_ld32(&ctrl->op_seq) + 1U;
+    unsigned i;
+
+    for (i = 0U; i < count; ++i)
+        mw_put_be32(request + i * 4U, words[i]);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_code, 6U);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_handle, wire->handle);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_arg1, count * 4U);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_arg2, arm - 0x001F0000U);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_arg3, span_bytes);
+    mw_wire_st32((volatile uint32_t *)&ctrl->op_seq, sequence);
+    (void)zzm_minigl_service_tick(0);
+    assert(mw_wire_ld32(&ctrl->op_done_seq) == sequence);
+    return mw_wire_ld32(&ctrl->op_status);
+}
+
+/* The four source rows of the requests below, each cleaned and invalidated. */
+static void expect_source_rows(const struct test_ranges *ranges, uint32_t source)
+{
+    unsigned row;
+
+    assert(ranges->count == 4U);
+    for (row = 0U; row < 4U; ++row) {
+        assert(ranges->address[row] == source + (1U + row) * 32U + 4U);
+        assert(ranges->length[row] == 16U);
+    }
+}
+
+/* The card reads pixels the module does not own from memory on every request:
+ * a P96 bitmap and a shared buffer, on the first read and on the next one from
+ * the same address. */
+static void test_card_source_refresh(const zzm_minigl_ops_v1_t *ops, void *context,
+                                     const ZZ9KMiniGLTransportDescriptor *desc)
+{
+    static const uint32_t sources[] = {
+        0x02000000U, /* P96 VRAM */
+        0x04000000U  /* shared heap */
+    };
+    /* 16x8 pixels of 32-byte rows; 8x4 of them from (2,1). */
+    static const uint32_t upload[11] = {
+        MW_TEXTURE_SPAN, 10U, 32U, 2U, 1U, 7U, 0U, 3U, 2U, 8U, 4U
+    };
+    static const uint32_t capture[10] = {
+        MW_CAPTURE, 10U, 32U, 0U, 0U, 1U, 2U, 1U, 10U, 5U
+    };
+    static const uint32_t define[] = {
+        MW_MAGIC, MW_VERSION, 0U, 1U,
+        MW_TEXTURE_IMAGE_RAW, 56U + 256U, 7U, 0U, 3U, 16U, 8U, 0x1907U, 0x8363U, 4U,
+        0U, 0U, 0U, 0U, 0U, 256U
+    };
+    const zzm_minigl_wire_open_t small = { 64U, 48U, 0U };
+    uint8_t packet[sizeof(define) + 256U] = { 0 };
+    uint32_t handle = 0U;
+    mw_ctx *wire;
+    unsigned i;
+
+    assert(ops->open_68k(context, &small, &handle));
+    wire = mw_service_test_context(handle);
+    assert(wire != NULL);
+    for (i = 0U; i < sizeof(define) / sizeof(define[0]); ++i)
+        mw_put_be32(packet + i * 4U, define[i]);
+    mw_put_be32(packet + 8, sizeof(packet));
+    wire_slot(desc, wire, packet, sizeof(packet));
+
+    for (i = 0U; i < sizeof(sources) / sizeof(sources[0]); ++i) {
+        uint8_t *pixels = mmap((void *)(uintptr_t)sources[i], TEST_SOURCE_BYTES,
+                               PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        unsigned pass;
+
+        assert(pixels == (uint8_t *)(uintptr_t)sources[i]);
+        for (pass = 0U; pass < 2U; ++pass) {
+            unsigned pixel;
+
+            /* Red, then blue, big-endian RGB565. */
+            for (pixel = 0U; pixel < TEST_SOURCE_BYTES / 2U; ++pixel) {
+                pixels[pixel * 2U] = pass ? 0x00U : 0xf8U;
+                pixels[pixel * 2U + 1U] = pass ? 0x1fU : 0x00U;
+            }
+            g_source = sources[i];
+            g_source_l1.count = g_source_l2.count = 0U;
+            assert(wire_span_op(desc, wire, upload, 11U, sources[i], 160U) == MW_STATUS_OK);
+            expect_source_rows(&g_source_l2, sources[i]);
+            expect_source_rows(&g_source_l1, sources[i]);
+            assert(mw_texmgr_find(&wire->texmgr, 7U)->pixels[0][2U * 16U + 3U] ==
+                   (pass ? 0x0000ffffU : 0xff0000ffU));
+
+            g_source_l1.count = g_source_l2.count = 0U;
+            assert(wire_span_op(desc, wire, capture, 10U, sources[i], 160U) == MW_STATUS_OK);
+            expect_source_rows(&g_source_l2, sources[i]);
+            expect_source_rows(&g_source_l1, sources[i]);
+            g_source = 0U;
+        }
+        assert(munmap(pixels, TEST_SOURCE_BYTES) == 0);
+    }
+    assert(wire->error == 0U);
+    ops->close_68k(context, handle);
+}
+
+/* The module on a BOOT whose cache service ends before dcache_flush: its clean
+ * invalidates everywhere but P96 VRAM, so a P96 source is refused and the
+ * library sends the pixels.  Rebinds the runtime; run it last. */
+static zzm_cache_service_t g_old_cache;
+static const void *(*g_real_get_service)(uint32_t id, uint32_t min_version);
+static const void *old_get_service(uint32_t id, uint32_t min_version)
+{
+    return id == ZZM_SERVICE_CACHE ? (const void *)&g_old_cache :
+                                     g_real_get_service(id, min_version);
+}
+
+static void test_refresh_without_flush_service(void)
+{
+    static zzm_services_t old;
+    unsigned cleans = zzm_runtime_test_p96_cleans;
+
+    old = *zzm_runtime_services();
+    g_real_get_service = old.get_service;
+    old.get_service = old_get_service;
+    memcpy(&g_old_cache, g_real_get_service(ZZM_SERVICE_CACHE, ZZM_SERVICE_CACHE_V1),
+           sizeof(g_old_cache));
+    g_old_cache.size = offsetof(zzm_cache_service_t, dcache_flush);
+    assert(zzm_rt_bind(&old, ZZM_MODULE_MINIGL, ZZM_MEMORY_CLASS_MINIGL_MODULE, 0U));
+
+    g_source = 0x02000000U;
+    g_source_l1.count = g_source_l2.count = 0U;
+    assert(!minigl_platform_cache_refresh(g_source, 16U));
+    assert(g_source_l2.count == 0U && zzm_runtime_test_p96_cleans == cleans);
+    g_source = 0x04000000U;
+    assert(minigl_platform_cache_refresh(g_source, 16U));
+    assert(g_source_l2.count == 1U && g_source_l2.address[0] == g_source &&
+           g_source_l2.length[0] == 16U);
+    g_source = 0U;
+}
+
 int main(int argc, char **argv)
 {
     zzm_v3_capabilities_t caps;
@@ -4430,6 +4600,7 @@ int main(int argc, char **argv)
         test_wire_switch(ops, context, &desc, 0U);
         assert(ops->app_bind(context, 1U, &gl) == 0 && gl != NULL);
         test_wire_switch(ops, context, &desc, 1U);
+        test_card_source_refresh(ops, context, &desc);
     }
     {
         /* Worker context cannot park.  A wire present, span and sync still
@@ -5110,6 +5281,7 @@ int main(int argc, char **argv)
     test_reset_during_transport_acquire();
     test_reset_releases_public_acquire_reference();
     test_reset_cancels_resumable_load();
+    test_refresh_without_flush_service();
     puts("MiniGL real module loader/runtime integration passed");
     return 0;
 }

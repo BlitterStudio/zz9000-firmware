@@ -47,6 +47,11 @@ uint32_t mw_host_submit_report(mw_ctx *c, const uint8_t *packet, uint32_t bytes,
 /* Executes a synchronous request. */
 uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
                          uint8_t *reply, uint32_t reply_capacity, uint32_t *reply_bytes);
+/* Executes MW_TEXTURE_SPAN. `span` is the source, which the caller has checked
+ * against the card memory the transport may read; mw_host_request refuses the
+ * id, so no other buffer is ever taken for a source. */
+uint32_t mw_host_texture_span(mw_ctx *c, const uint8_t *request, uint32_t bytes,
+                              const uint8_t *span, uint32_t span_bytes);
 /* Configures the board-relative VRAM mapping used by MW_PRESENT_SPAN. On
  * hardware base is NULL and the fixed ARM mapping is used; host tests pass
  * their in-memory board aperture. */

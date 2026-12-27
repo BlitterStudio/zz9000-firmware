@@ -140,7 +140,7 @@ static const zzm_memory_service_t memory_service = {
     0, 0, 0, 0
 };
 static const zzm_cache_service_t cache_service = {
-    ZZM_SERVICE_CACHE_V1, sizeof(cache_service), 0, 0, 0, 0, 0
+    ZZM_SERVICE_CACHE_V1, sizeof(cache_service), 0, 0, 0, 0, 0, 0
 };
 
 static const void *mock_get_service(uint32_t id, uint32_t min_version)
@@ -436,9 +436,48 @@ static void test_alloc_with_attributes(void)
     CHECK(zzm_rt_memalign_attr(64U, 8192U, ZZM_MEMORY_ATTR_DEVICE_READ_RING) == 0);
 }
 
+static uint32_t flushed_address, flushed_length;
+static unsigned flush_calls;
+static int mock_dcache_flush(uint32_t address, uint32_t length)
+{
+    flushed_address = address;
+    flushed_length = length;
+    ++flush_calls;
+    return 1;
+}
+static zzm_cache_service_t flush_service = {
+    ZZM_SERVICE_CACHE_V3_1, sizeof(flush_service), 0, 0, 0, 0, 0, mock_dcache_flush
+};
+static const void *mock_get_service_flush(uint32_t id, uint32_t min_version)
+{
+    if (id == ZZM_SERVICE_CACHE && min_version == 1U)
+        return &flush_service;
+    return mock_get_service(id, min_version);
+}
+static const zzm_services_t services_flush = {
+    ZZM_MODULE_ABI_VERSION, sizeof(services_flush), mock_get_service_flush, 0, 0
+};
+
+/* dcache_flush is size-gated: a firmware whose cache service ends before it
+ * reports failure, so the caller can do something else. */
+static void test_dcache_flush_is_size_gated(void)
+{
+    CHECK(zzm_rt_bind(&services_flush, 0x66U, ZZM_MEMORY_CLASS_MINIGL_CONTEXT, 0U) == 1);
+    flush_calls = 0U;
+    CHECK(zzm_rt_dcache_flush(0x00400000U, 1280U) == 1);
+    CHECK(flush_calls == 1U && flushed_address == 0x00400000U && flushed_length == 1280U);
+    flush_service.size = offsetof(zzm_cache_service_t, dcache_flush);
+    CHECK(zzm_rt_dcache_flush(0x00400000U, 1280U) == 0);
+    CHECK(flush_calls == 1U);
+    flush_service.size = sizeof(flush_service);
+    flush_service.dcache_flush = 0;
+    CHECK(zzm_rt_dcache_flush(0x00400000U, 1280U) == 0);
+}
+
 int main(void)
 {
     test_v3_binding();
+    test_dcache_flush_is_size_gated();
     test_alloc_with_attributes();
     test_allocator_entry_points();
     test_calloc_and_realloc_failures();

@@ -3,6 +3,9 @@
  * Derived from RasterIX by ToNi3141; SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "rix_texture.h"
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 static uint16_t rix_texture_pixel(uint32_t rgba, enum RixTextureFormat format)
 {
@@ -41,7 +44,22 @@ int rix_texture_convert_rgba8_le(uint8_t *destination, size_t destination_size,
         format > RIX_TEXTURE_LA88) {
         return 0;
     }
-    for (i = 0U; i < texel_count; ++i) {
+    i = 0U;
+#if defined(__ARM_NEON)
+    /* RGB565 carries video frames, eight texels at a time. A source word is
+     * A, B, G, R in memory. */
+    if (format == RIX_TEXTURE_RGB565) {
+        for (; i + 8U <= texel_count; i += 8U) {
+            uint8x8x4_t texel = vld4_u8((const uint8_t *)(rgba + i));
+            uint16x8_t pixel = vshll_n_u8(texel.val[3], 8);
+
+            pixel = vsriq_n_u16(pixel, vshll_n_u8(texel.val[2], 8), 5);
+            pixel = vsriq_n_u16(pixel, vshll_n_u8(texel.val[1], 8), 11);
+            vst1q_u8(destination + i * 2U, vreinterpretq_u8_u16(pixel));
+        }
+    }
+#endif
+    for (; i < texel_count; ++i) {
         uint16_t pixel = rix_texture_pixel(rgba[i], format);
         destination[i * 2U] = (uint8_t)pixel;
         destination[i * 2U + 1U] = (uint8_t)(pixel >> 8);
