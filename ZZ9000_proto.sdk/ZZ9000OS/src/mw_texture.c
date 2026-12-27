@@ -919,7 +919,7 @@ void mw_progress_texels(uint32_t texels)
 {
     g_progress_texels += texels;
     if (g_progress_texels >= MW_PROGRESS_TEXELS) {
-        g_progress_texels = 0U;
+        g_progress_texels %= MW_PROGRESS_TEXELS;
         mw_progress_step();
     }
 }

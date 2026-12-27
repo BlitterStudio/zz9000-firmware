@@ -2438,8 +2438,12 @@ static int mw_ctx_reexpand(mw_ctx *c, uint32_t mode, const uint32_t *name)
             if (!t->indices[lvl] || !t->pixels[lvl])
                 continue;
             total = mw_texmgr_level_texels(t, lvl);
-            for (k = 0; k < total; ++k)
+            for (k = 0; k < total; ++k) {
+                if (k % MW_PROGRESS_TEXELS == 0U)
+                    mw_progress_texels(total - k < MW_PROGRESS_TEXELS ? total - k :
+                                                                        MW_PROGRESS_TEXELS);
                 t->pixels[lvl][k] = mw_texmgr_palette_texel(palette, width, t->indices[lvl][k]);
+            }
             if (!mw_raster_upload_level(t, lvl)) {
                 mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
                 return 0;

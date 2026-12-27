@@ -11,6 +11,19 @@
 #define RIX_DSE_STREAM 0x90000000U
 #define RIX_MEM_TO_ST1 RIX_DRV_MEMFETCH_ENVELOPE
 
+static void (*g_progress_hook)(void);
+
+void rix_drv_set_progress_hook(void (*hook)(void))
+{
+    g_progress_hook = hook;
+}
+
+void rix_drv_progress(void)
+{
+    if (g_progress_hook != NULL)
+        g_progress_hook();
+}
+
 static uint32_t rix_drv_read(struct rix_drv *driver, uint32_t offset)
 {
     ++driver->device_reads;
@@ -182,6 +195,7 @@ static int rix_drv_memfetch_commit(struct rix_drv *driver, uintptr_t address,
                            isr & RIX_DRV_FIFO_ISR_ERRORS);
         return RIX_DRV_ERROR;
     }
+    rix_drv_progress();
     return RIX_DRV_OK;
 }
 
@@ -230,6 +244,7 @@ static int rix_drv_feed_commit(struct rix_drv *driver, struct rix_drv_feed *feed
     feed->command_offset += payload_words;
     feed->staged_bytes = 0U;
     feed->pending_dma = 0;
+    rix_drv_progress();
     minigl_profile_feed_chunk(feed->source);
     if (feed->command_offset == feed->command_words) {
         feed->active = 0;
@@ -290,6 +305,7 @@ static int rix_drv_send_packet(struct rix_drv *driver, const uint32_t *commands,
             return RIX_DRV_ERROR;
         }
         driver->pending_dma = 1;
+        rix_drv_progress();
         return RIX_DRV_OK;
     }
     if (dma) {
@@ -319,6 +335,7 @@ static int rix_drv_send_packet(struct rix_drv *driver, const uint32_t *commands,
                                                 (uintptr_t)commands);
         return RIX_DRV_ERROR;
     }
+    rix_drv_progress();
     return RIX_DRV_OK;
 }
 

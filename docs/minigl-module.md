@@ -9,7 +9,7 @@ front-end objects. The build inventory is
 ELF with `util/check_no_resident_minigl.sh`.
 
 A 68k program's GL call that waits for the card keeps waiting while the card
-works, however long that takes, and gives up only when the card has stopped
+works and gives up only when the card has made no progress for 10 s
 ([busy or stopped](minigl-v29-zz9000-transport.md#84-busy-or-stopped)). That
 needs a `minigl.library` that reads the module's liveness bit.
 

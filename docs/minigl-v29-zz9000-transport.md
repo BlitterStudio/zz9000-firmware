@@ -160,8 +160,8 @@ Probe the SDK registers before acquiring the module:
    - Bit 29 (`MW_CAP_DRAW_RESIDENT_COLORS`) enables the layout with a float
      colour per vertex below. The library must observe bits 21, 24 and 25
      as well.
-   - Bit 30 (`MW_CAP_LIVENESS`): the card keeps the liveness contract of
-     [section 8.4](#84-busy-or-stopped), including `op_abandoned`.
+   - Bit 30 (`MW_CAP_LIVENESS`): the card advances the liveness value and
+     claims Op 6 as [section 8.4](#84-busy-or-stopped) says.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -253,7 +253,8 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_reply_handle;    /* Context handle returned by CREATE */
     uint32_t work_progress;      /* Liveness value (section 8.4) */
     uint32_t slot_status[2];    /* Bit 27: result for each logical entry */
-    uint8_t  firmware_reserved[8];
+    uint32_t op_claim;          /* Bit 30: ~op_seq of the last Op 6 taken */
+    uint8_t  firmware_reserved[4];
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     uint32_t producer_seq;       /* Submitted packet sequence */
@@ -267,8 +268,9 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_seq;             /* Sequence counter incremented on each synchronous op */
     uint32_t slot_handle[2];    /* Bit 27: context per logical entry */
     uint32_t slot_index[2];     /* Bit 27: physical slot per logical entry */
-    uint32_t op_abandoned;      /* Bit 30: op_seq of an Op 6 the host gave up on */
-    uint8_t  host_reserved[8];
+    uint32_t op_withdraw;       /* Bit 30: op_seq of a withdrawn Op 6, */
+    uint32_t op_withdraw_check; /* and its complement */
+    uint8_t  host_reserved[4];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlock;
 ```
 
@@ -1021,7 +1023,7 @@ after the checks, from an allocation or upload during the update, and as with
 
 | `op_status` | Cause |
 |---|---|
-| `UNAVAILABLE` | Unknown context, the span is not inside the card memory the transport may read (the `MW_CAPTURE` check), or the source is in P96 memory and `BOOT.bin` has no `dcache_flush` service ([cache rules](#35-cache-rules-and-coherence)), or the host had given up on the op ([section 8.4](#84-busy-or-stopped)) |
+| `UNAVAILABLE` | Unknown context, the span is not inside the card memory the transport may read (the `MW_CAPTURE` check), or the source is in P96 memory and `BOOT.bin` has no `dcache_flush` service ([cache rules](#35-cache-rules-and-coherence)), or the host had withdrawn the op ([section 8.4](#memory-lent-to-op-6)) |
 | `INVALID` | Request size, format or level; `pitch < 2 * (src_x + width)`; the source rectangle does not lie inside the span |
 | `INVALID` | No 2D texture of that name with a level 0, or the rectangle lies outside the level. The context also records `GL_INVALID_OPERATION`, as the wire command does |
 | `FAILED` | A copy could not be updated (allocation or RasterIX upload); the texture may be partly updated, and a redefinition or another update of it is needed |
@@ -1134,7 +1136,7 @@ The ZZ9000 transport returns the wire-v9 bridge status values, so the rest of
 | `0x00000000` | `0` | `SUCCESS` | Operation accepted or completed | Continues |
 | `0xffffffff` | `-1` | `MINIGL_BRIDGE_ERROR_UNAVAILABLE` | Direct VRAM blit not possible (window off-card) | Falls back to readback and P96 copy |
 | `0xfffffffe` | `-2` | `MINIGL_BRIDGE_ERROR_INVALID` | Malformed packet, illegal opcode, size overflow | Drops packet, flags resync, sets `GL_INVALID_OPERATION` |
-| `0xfffffffdu` | `-3` | `MINIGL_BRIDGE_ERROR_CAPACITY` | A free packet slot or a synchronous answer did not come and the card counts as stopped | The library drops the packet or fails the call, flags resync and sets `GL_INVALID_OPERATION`. A wait for a fence returns `FAILED` |
+| `0xfffffffdu` | `-3` | `MINIGL_BRIDGE_ERROR_CAPACITY` | A free packet slot or a synchronous answer did not come and the card counts as stopped | The call fails; [what the program sees](#what-a-give-up-reports) depends on the wait. A wait for a fence returns `FAILED` |
 | `0xfffffffcu` | `-4` | `MINIGL_BRIDGE_ERROR_CONTEXT_LOST` | Firmware reset, generation change | Drops packet, flags resync, sets `GL_OUT_OF_MEMORY` |
 | `0xfffffffbu` | `-5` | `MINIGL_BRIDGE_ERROR_FAILED` | Internal rendering or allocation failure | Drops packet, flags resync, sets `GL_INVALID_OPERATION` |
 
@@ -1189,61 +1191,92 @@ the card counts as stopped.
 ### 8.4 Busy or stopped
 
 `work_progress` in the firmware half of the control block is the liveness
-value. The 68k reads it directly. It only has to change; its size of step
+value. The 68k reads it directly. It only has to change; the size of a step
 means nothing.
 
-With capability bit 30 the card advances it at least every 4 s while the
-service works on anything the host may wait for:
+With capability bit 30 the card advances it as the service works:
 
 - before each command of a packet, and after each packet;
 - before each synchronous operation;
-- every 16384 texels that texture conversion and mipmap generation write;
-- every 16384 pixels the CPU rasterizer draws.
+- about every 16384 texels that texture conversion, palette expansion and
+  mipmap generation write;
+- every 16384 pixels the CPU rasterizer draws (estimated coverage);
+- with every command list or envelope that RasterIX accepts, so one large
+  draw advances it many times.
 
-Two steps between those can take longer than a few milliseconds. A wait for
-RasterIX holds the service for at most 3 s, after which the RasterIX
-watchdog disables the engine and the CPU takes over. One texture level
-upload in the RasterIX backend has no step inside it; the largest level is
-4096 x 4096, about 2 s at the rate measured for 1024 x 960 (an estimate).
-The service makes no step while it has nothing to do or is held by a fence,
-so polling alone does not count.
+No step comes while the service has nothing to do or waits for a fence, so
+polling alone does not count. I know of no command that runs for 10 s
+between two steps, but that is not proven for every command. The longest
+stretches I know of are a RasterIX wait, which its 3 s watchdog ends, and
+one texture level upload in the RasterIX backend, about 2 s for 4096 x 4096
+if it scales from the rate measured at 1024 x 960 (an estimate). PL330
+transfers are bounded by poll counts, not by time.
 
-The library gives the card up when the value has not changed for 10 s, by
-the E clock. Later waits then give up after 2 s without a change, until the
-value moves again, so a program on a dead card can still finish. A core 1
-task other than MiniGL that runs for longer than 10 s looks the same as a
-stopped card.
+The library gives the card up when the value has not changed for 10 s by the
+E clock, judged on a sample taken after those 10 s, once it has looked at the
+card again. Later waits then give up after 100 vertical blanks without a
+change (2 s at 50 Hz, 1.7 s at 60 Hz) until the value moves, so a program on
+a dead card can still finish. A core 1 task other than MiniGL that runs for
+longer than 10 s looks the same as a stopped card. Without an E clock the
+library counts 600 vertical blanks instead.
 
-Without bit 30 the library keeps the older bound: 100 vertical blanks, about
-2 s, without a change. Such firmware counts only after each packet and while
-it draws on the CPU.
+#### Memory lent to Op 6
+
+`MW_BLIT` writes a Picasso96 bitmap, `MW_CAPTURE` reads one and
+`MW_TEXTURE_SPAN` reads the program's texels. The call must not return while
+the card may still use that memory:
+
+1. Publishing an Op 6, the library writes 0 to `op_withdraw` and
+   `op_withdraw_check`.
+2. The service, about to run the op, writes `op_claim = ~op_seq`, issues a
+   full-system `dsb`, and then reads the withdrawal. It skips the op, with
+   `UNAVAILABLE`, when `op_withdraw == op_seq` and
+   `op_withdraw_check == ~op_seq`. A host that writes neither leaves zeros,
+   which match no sequence.
+3. A library that finds the card stopped writes the two words, rings the
+   doorbell (its acknowledgement follows the writes into memory), and then
+   reads `op_claim`. If it is not `~op_seq` and `op_done_seq` is not
+   `op_seq`, the card has not taken the op and will skip it: the call fails
+   and the memory is the program's again.
+4. Otherwise the card has the memory. The library waits until the op is done
+   or the session generation changes. A card that died between its claim and
+   the completion keeps the program in that call, because nothing can show
+   that it will never touch the memory.
+
+#### What a give-up reports
+
+| Wait | The program sees |
+|---|---|
+| Free slot, or a fence before a queued present | The packet is dropped, `GL_INVALID_OPERATION`, and `bridge submit failed` once on the serial debug output |
+| `glFinish` | `GL_INVALID_OPERATION`. It also reports a packet the card rejected |
+| Readback, request, texture span | `GL_INVALID_OPERATION` (a readback for `MGLLockBack` also returns `GL_FALSE`) |
+| Blit, capture | The library falls back to copying, which raises its own error if it fails |
+| Context creation | `mglCreateContext` returns NULL |
+| Context destruction | Nothing; the context is reclaimed by a later call |
+
+A session generation change reports `GL_OUT_OF_MEMORY` where the table says
+`GL_INVALID_OPERATION`. A dropped packet or a failed readback leaves the card
+answering only into the transport's own window, and the next operation waits
+for the late one before it reuses it. A queued `MW_PRESENT_SPAN` cannot be
+withdrawn and can still present after a give-up, as any queued packet can
+still run. Waits consume no signals: a Ctrl-C sent meanwhile is still pending
+when the GL call returns, and no wait can be interrupted. With two programs,
+one that waits holds the transport's semaphore and the other's calls queue
+behind it.
+
+#### Versions
+
+Without bit 30 the library keeps the older bound of 100 vertical blanks
+without a change. Each sleep is followed by a burst of polls, whose time adds
+to the bound, so it lasts longer than the blanks alone. Such firmware counts
+only after each packet and while it draws on the CPU.
 
 | `minigl.library` | `MINIGL.ZZM` | Behaviour |
 |---|---|---|
-| with bit 30 support | with bit 30 | The contract above |
-| with bit 30 support | older | 2 s without a change, as before. A texture span has no timeout |
-| older | with bit 30 | 2 s without a change. The extra steps keep it waiting while commands or texture rows move |
-| older | older | 2 s without a change |
-
-Sleeping does not consume signals. A program cannot interrupt a wait; a
-Ctrl-C sent meanwhile stays pending and the program sees it when the GL call
-returns. With two programs, one that waits holds the transport's semaphore,
-so the other's calls queue behind it.
-
-What a give-up leaves behind:
-
-- A dropped packet or a failed readback or request: the card answers into
-  the transport's own memory, and the next operation waits for the late one
-  before it reuses that memory.
-- `MW_BLIT` writes a Picasso96 bitmap and `MW_TEXTURE_SPAN` reads the
-  program's memory. On giving up either, the library writes its `op_seq` to
-  `op_abandoned`, and a card that comes back does not start it. An op that
-  the card had already started when it stalled can still finish.
-- A queued `MW_PRESENT_SPAN` cannot be withdrawn and can still present after
-  a give-up, as any queued packet can still run.
-
-A texture span given up on raises `GL_INVALID_OPERATION`. Without bit 30 it
-has no timeout, because the card may still be reading the source.
+| with bit 30 support | with bit 30 | As above |
+| with bit 30 support | older | 100 blanks without a change. A texture span waits until it is done or the session changes; a blit gives up and the card may still write the bitmap, as before |
+| older | with bit 30 | 100 blanks without a change, which the extra steps keep extending. A texture span waits as above; `glFinish` can return early without an error |
+| older | older | As the previous row without the extra steps |
 
 A core 1 fault writes nothing into the window, so a waiting library sees a
 stopped card rather than `CONTEXT_LOST`.

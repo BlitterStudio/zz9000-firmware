@@ -8,6 +8,7 @@
 #include "mw_host.h"
 #include "mw_parse.h"
 #include "minigl_platform.h"
+#include "rix_drv.h"
 
 #include "memorymap.h"
 #include "card_pool.h"
@@ -317,11 +318,10 @@ int mw_service_is_bound(void)
 }
 
 /* The liveness value (MW_CAP_LIVENESS): one step before each wire command,
- * after each packet, before each synchronous op, every MW_PROGRESS_TEXELS of
- * texture work and every 16384 pixels the CPU rasterizer draws. The host
- * waits while it moves and gives the card up when it stands still. A step
- * that can outlast that is a RasterIX wait, which the 3 s watchdog ends, or
- * one whole-level upload in the RasterIX backend. */
+ * after each packet, before each synchronous op, about every
+ * MW_PROGRESS_TEXELS of texture work, every 16384 pixels the CPU rasterizer
+ * draws and with every list or envelope RasterIX accepts. The host waits
+ * while it moves and gives the card up when it stands still. */
 static uint32_t g_work_progress;
 
 static void mw_note_progress(void)
@@ -359,6 +359,7 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->slot_status[1], MW_STATUS_OK);
     minigl_raster_set_progress_hook(mw_note_progress);
     mw_progress_set_hook(mw_note_progress);
+    rix_drv_set_progress_hook(mw_note_progress);
     mw_wire_st32(&g_ctrl->op_reply_bytes, 0);
     mw_wire_st32(&g_ctrl->op_reply_handle, 0);
     /* Same for a synchronous op left pending by a previous worker life:
@@ -911,9 +912,18 @@ int mw_service_poll(void)
 
         case 6: { /* BLIT / CAPTURE / TEXTURE_SPAN: a request with a span of card memory */
             mw_ctx *c = mw_service_find_context(handle);
-            /* The host gave up on this op and has the memory back. */
-            if (!c || !g_reply_ptr || !g_reply_capacity ||
-                mw_wire_ld32(&g_ctrl->op_abandoned) == op_seq) {
+            int withdrawn;
+
+            /* The request lends this op memory. Claim it, then look for a
+             * withdrawal. The host writes its withdrawal, then reads the
+             * claim, so either this op is skipped or the host sees the claim
+             * and keeps the memory until the op is done. The barrier keeps
+             * the store ahead of the load for the 68k's side of the bus. */
+            mw_wire_st32(&g_ctrl->op_claim, ~op_seq);
+            minigl_platform_barrier(NULL);
+            withdrawn = mw_wire_ld32(&g_ctrl->op_withdraw) == op_seq &&
+                        mw_wire_ld32(&g_ctrl->op_withdraw_check) == ~op_seq;
+            if (withdrawn || !c || !g_reply_ptr || !g_reply_capacity) {
                 mw_wire_st32(&g_ctrl->op_status, MW_STATUS_UNAVAILABLE);
             } else {
                 uint32_t req_bytes = mw_wire_ld32(&g_ctrl->op_arg1);

@@ -778,12 +778,24 @@ static void test_service_requests(void)
     assert(service_span(handle, &r, CARD_BYTES - span_bytes, span_bytes) == MW_STATUS_OK);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(4U, 0U, 0U)));
 
-    /* An op the host gave up on is not started. */
-    fill_span(g_card + CARD_OFFSET, &r, 6U);
-    set_host_u32(&g_ctrl->op_abandoned, g_op_seq + 1U);
-    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_UNAVAILABLE);
-    assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(4U, 0U, 0U)));
+    /* A host that never writes the words leaves them zero, which withdraws
+     * no sequence, sequence 0 after a wrap included. */
+    fill_span(g_card + CARD_OFFSET, &r, 7U);
+    g_op_seq = UINT32_MAX;
     assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
+    assert(g_op_seq == 0U);
+    assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(7U, 0U, 0U)));
+
+    /* An op the host withdrew is claimed and not started. */
+    fill_span(g_card + CARD_OFFSET, &r, 6U);
+    set_host_u32(&g_ctrl->op_withdraw, g_op_seq + 1U);
+    set_host_u32(&g_ctrl->op_withdraw_check, ~(g_op_seq + 1U));
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_UNAVAILABLE);
+    assert(mw_wire_ld32(&g_ctrl->op_claim) == ~g_op_seq);
+    assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(7U, 0U, 0U)));
+    /* The next op is not withdrawn, although the old words are still there. */
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
+    assert(mw_wire_ld32(&g_ctrl->op_claim) == ~g_op_seq);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(6U, 0U, 0U)));
 
     /* A destroyed context takes no request; the other one still does. */

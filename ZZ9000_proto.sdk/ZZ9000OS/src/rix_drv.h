@@ -286,6 +286,10 @@ int rix_drv_feed_abort(struct rix_drv *driver, struct rix_drv_feed *feed);
 /* Reset only after the caller has quiesced DMA and reset the FIFO hardware. */
 void rix_drv_feed_reset(struct rix_drv_feed *feed);
 /* Waits for the renderer to become idle after a pixel fence has passed. */
+/* Liveness: the hook runs for every list or envelope RasterIX accepts, and
+ * wherever a long loop of the backend calls rix_drv_progress(). */
+void rix_drv_set_progress_hook(void (*hook)(void));
+void rix_drv_progress(void);
 int rix_drv_poll(struct rix_drv *driver, uint32_t timeout);
 int rix_drv_recover(struct rix_drv *driver, uint32_t timeout, int soft_reset);
 int rix_drv_disable(struct rix_drv *driver, uint32_t timeout);

@@ -8687,12 +8687,67 @@ static void test_blocked_service_does_not_advance(void)
     printf("PASS: test_blocked_service_does_not_advance\n");
 }
 
+/* One command that RasterIX renders as many envelopes takes a step for each. */
+static void test_each_rasterix_envelope_is_a_step(void)
+{
+    static uint8_t window[MW_WINDOW_SIZE_Z3];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)window;
+    enum { TRIANGLES = 200 };
+    const uint32_t payload = 8U + TRIANGLES * 3U * 76U;
+    MiniGLRixPlatform platform;
+    uint32_t handle = 0U, before, i;
+    uint8_t *packet = window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *q;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    assert(mw_service_bind_region(window, sizeof(window)) == 1);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &handle) == MW_STATUS_OK);
+
+    memset(packet, 0, 16U + 8U + payload + 12U);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 16U + 8U + payload + 12U);
+    mw_put_be32(packet + 12, 2U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, TRIANGLES * 3U);
+    for (i = 0U, q = packet + 32; i < TRIANGLES * 3U; ++i, q += 76) {
+        static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+        mw_put_bef(q, xy[i % 3U][0]);
+        mw_put_bef(q + 4, xy[i % 3U][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+    }
+    mw_put_be32(q, MW_SYNC);
+    mw_put_be32(q + 4, 4U);
+    mw_put_be32(q + 8, 1U);
+    before = mw_wire_ld32(&ctrl->work_progress);
+    host_store(&ctrl->op_handle, handle);
+    host_store(&ctrl->producer_seq, 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_OK);
+    assert(s_mock.submissions >= 8U);
+    /* Two commands, the packet and every envelope RasterIX took. */
+    assert(mw_wire_ld32(&ctrl->work_progress) - before >= 3U + s_mock.submissions);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    mw_service_bind_region(NULL, 0U);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_each_rasterix_envelope_is_a_step (%u envelopes)\n", s_mock.submissions);
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
     printf("Starting Wire-v9 RasterIX Mapper Tests...\n");
     test_platform_probe_guard();
     test_blocked_service_does_not_advance();
+    test_each_rasterix_envelope_is_a_step();
     test_card_texture_span_rasterix_copy();
     test_texture_update_sends_no_unchanged_mips();
     test_update_work_follows_rectangle();
