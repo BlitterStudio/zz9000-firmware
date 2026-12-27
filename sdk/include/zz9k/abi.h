@@ -143,6 +143,20 @@ typedef struct ZZ9KMediaClock {
 #define ZZ9K_CPU_CLOCK_LOW                4U
 #define ZZ9K_CPU_CLOCK_DEEP               8U
 
+/*
+ * Zorro III memory write path. Only when the query reports present, bit 0
+ * of the value is the path in use; ignore the other bits. FAST answers a
+ * write to card memory when it is handed to the card's memory port, SAFE
+ * after the port has taken it, which is what firmware without this key
+ * does. Write SAFE or FAST as a 16-bit word to the low board offset below.
+ * It applies from the next bus cycle and is not stored; the ZZ9000.CFG key
+ * zorro3_write sets the path at boot.
+ */
+#define ZZ9K_CFG_KEY_Z3_WRITE             50U
+#define ZZ9K_REG_Z3_WRITE                 0x0140U
+#define ZZ9K_Z3_WRITE_SAFE                0U
+#define ZZ9K_Z3_WRITE_FAST                1U
+
 #define ZZ9K_INTERRUPT_ETH          0x0001U
 #define ZZ9K_INTERRUPT_AUDIO        0x0002U
 #define ZZ9K_INTERRUPT_VBLANK       0x0004U

@@ -291,6 +291,8 @@ module dtack_order_tb;
     force dut.axi_reg1 = arm_data;
     dut.slv_reg0 = 0;
     dut.slv_reg4 = 3;
+    // the Zorro III memory write path: safe, or fast with +Z3_WRITE_FAST
+    dut.slv_reg6 = $test$plusargs("Z3_WRITE_FAST") ? 2 : 0;
     repeat (20) @(posedge clk);
     dut.z3_ram_low = BOARD;
     dut.z3_confdone = 1;

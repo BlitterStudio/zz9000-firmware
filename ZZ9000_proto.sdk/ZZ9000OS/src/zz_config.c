@@ -455,6 +455,18 @@ static int apply_key(const char *key, const char *value) {
 		cfg.cpu_clock_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "zorro3_write")) {
+		if (token_eq(value, "fast")) cfg.z3_write = ZZ_Z3_WRITE_FAST;
+		else if (token_eq(value, "safe")) cfg.z3_write = ZZ_Z3_WRITE_SAFE;
+		else {
+			/* A line that asks for anything else must not leave
+			 * the card on the fast path. */
+			cfg.z3_write_invalid = 1;
+			return -1;
+		}
+		cfg.z3_write_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "fast_ram")) {
 		int v = parse_onoff(value);
 		if (v < 0) {
@@ -732,6 +744,13 @@ int zz_config_line_is_audio_key(const char *line, unsigned len) {
 		line[value] != '\n';
 }
 
+/* A zorro3_write line the parser cannot use still asked for something:
+ * it must not leave the card on the fast path. */
+static void z3_write_poison(const char *p) {
+	if (first_token_is(p, "zorro3_write"))
+		cfg.z3_write_invalid = 1;
+}
+
 int zz_config_parse(const char *text, unsigned len) {
 	int accepted = 0;
 	unsigned pos = 0;
@@ -769,11 +788,14 @@ int zz_config_parse(const char *text, unsigned len) {
 		 * so it poisons (fail closed) instead of parsing the prefix. */
 		if (dropped && first_token_is(p, "fast_ram"))
 			cfg.fast_ram_invalid = 1;
+		if (dropped)
+			z3_write_poison(p);
 
 		char *eq = strchr(p, '=');
 		if (!eq) {
 			if (first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
+			z3_write_poison(p);
 			cfg_diag("[CFG] line %d: not `key = value`, skipped\n", lineno);
 			continue;
 		}
@@ -789,6 +811,8 @@ int zz_config_parse(const char *text, unsigned len) {
 		if (!*p || !*value) {
 			if (*p && first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
+			if (*p)
+				z3_write_poison(p);
 			cfg_diag("[CFG] line %d: empty key or value, skipped\n", lineno);
 			continue;
 		}
@@ -803,6 +827,7 @@ int zz_config_parse(const char *text, unsigned len) {
 			 * poison rather than skip as a plain unknown key. */
 			if (first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
+			z3_write_poison(p);
 			cfg_diag("[CFG] line %d: unknown key '%s', skipped\n", lineno, p);
 		} else {
 			cfg_diag("[CFG] line %d: bad value '%s' for '%s', skipped\n",
@@ -849,6 +874,7 @@ static enum zz_config_load_status zz_config_load_core(int *bak_recovered,
 	if (fr != FR_OK) {
 		cfg_diag("[CFG] f_mount failed: %d (no card / not FAT?), using defaults\n",
 		       (int)fr);
+		cfg.load_unreadable = 1;
 		return ZZ_CFG_LOAD_MOUNT_FAIL;
 	}
 
@@ -872,6 +898,7 @@ static enum zz_config_load_status zz_config_load_core(int *bak_recovered,
 		/* A hard open error is media trouble, not a missing file:
 		 * report MEDIA_ERR through the outcome so tooling can tell
 		 * an absent config from an unreadable card. */
+		cfg.load_unreadable = 1;
 		return ZZ_CFG_LOAD_READ_FAIL;
 	}
 
@@ -882,6 +909,7 @@ static enum zz_config_load_status zz_config_load_core(int *bak_recovered,
 
 	if (fr != FR_OK) {
 		cfg_diag("[CFG] read of " ZZ_CONFIG_FILENAME " failed: %d\n", (int)fr);
+		cfg.load_unreadable = 1;
 		return ZZ_CFG_LOAD_READ_FAIL;
 	}
 	if (nread == sizeof(buf) - 1) {
@@ -957,7 +985,25 @@ int zz_config_load_fastram(uint32_t deadline_ms, int mount_volume) {
 		o = ZZ_FASTRAM_OUTCOME_TIMEOUT;
 
 	cfg.fastram_outcome = (uint8_t)o;
+	/* A load the deadline cut short did not prove the file absent. */
+	if (st != ZZ_CFG_LOAD_OK && deadline_ms != 0U &&
+			(sd_boot_deadline_fired != 0U || late))
+		cfg.load_unreadable = 1;
 	return st == ZZ_CFG_LOAD_OK ? 0 : -1;
+}
+
+uint16_t zz_config_z3_write_boot(void) {
+	/* A file longer than the loader reads may say safe in the part
+	 * that was not read, whatever a line before it says. */
+	if (cfg.z3_write_invalid || cfg.truncated)
+		return ZZ_Z3_WRITE_SAFE;
+	if (cfg.z3_write_present)
+		return cfg.z3_write;
+	/* Nothing was parsed because the card or the file could not be
+	 * read in time: a `safe` line may be in it. */
+	if (cfg.load_unreadable)
+		return ZZ_Z3_WRITE_SAFE;
+	return ZZ_Z3_WRITE_FAST;
 }
 
 int zz_config_fastram_reload_warm(uint32_t deadline_ms) {
@@ -1333,6 +1379,12 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			cfg.cpu_clock == CPU_CLOCK_AUTO ? "auto" :
 			cfg.cpu_clock == CPU_CLOCK_POWERSAVE ? "powersave" :
 			"performance");
+	/* A line that could not be used boots on the safe path; a
+	 * regenerated file must boot the same way. */
+	if (cfg.z3_write_present || cfg.z3_write_invalid)
+		EMIT("zorro3_write = %s\n",
+			!cfg.z3_write_invalid &&
+			cfg.z3_write == ZZ_Z3_WRITE_FAST ? "fast" : "safe");
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");
 	if (cfg.mac_present)

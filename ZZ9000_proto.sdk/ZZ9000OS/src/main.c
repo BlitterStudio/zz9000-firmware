@@ -843,9 +843,44 @@ static int fastram_can_advertise(void)
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
 }
 
+/* What the PS last wrote to REG6, which it cannot read back. */
+static uint32_t mntzorro_ctrl6;
+
+static void mntzorro_ctrl6_set(uint32_t bit, int on)
+{
+	if (on)
+		mntzorro_ctrl6 |= bit;
+	else
+		mntzorro_ctrl6 &= ~bit;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+}
+
+/* Zorro III memory write path (enum zz_z3_write). The bitstream starts on
+ * the safe path; without both paths the bit and the key stay off. */
+static int z3_write_supported(void)
+{
+	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+	        MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U;
+}
+
+static void z3_write_set(uint32_t mode)
+{
+	if (mode > ZZ_Z3_WRITE_FAST || !z3_write_supported())
+		return;
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_WRITE_FAST,
+		mode == ZZ_Z3_WRITE_FAST);
+}
+
+static uint16_t z3_write_query(uint16_t *present)
+{
+	*present = z3_write_supported() ? 1U : 0U;
+	return (mntzorro_ctrl6 & MNTZORRO_CTRL6_Z3_WRITE_FAST) ?
+		ZZ_Z3_WRITE_FAST : ZZ_Z3_WRITE_SAFE;
+}
+
 static void fastram_set_advertisement(int enabled)
 {
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, enabled);
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_FASTRAM_READY, enabled);
 	/* REG6 reads the aperture ACK, not the gate. A Zorro III bitstream
 	 * without the current Fast RAM capability cannot prove that it
 	 * withheld the Fast RAM PIC. Do not enable software reboot on it. */
@@ -1414,6 +1449,19 @@ int main() {
 		       cfg->rasterix_clock ? "on" : "auto",
 		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
 		       "" : " unsupported by bitstream");
+	}
+
+	if (z3_write_supported()) {
+		const struct zz_config *cfg = zz_config_get();
+		uint16_t mode = zz_config_z3_write_boot();
+
+		z3_write_set(mode);
+		printf("[CFG] Zorro III memory writes: %s%s\n",
+		       mode == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
+		       mode == cfg->z3_write && cfg->z3_write_present &&
+		       !cfg->z3_write_invalid ? "" :
+		       mode == ZZ_Z3_WRITE_FAST ? " (default)" :
+		       " (no valid setting read)");
 	}
 
 	video_state = video_init();
@@ -2770,6 +2818,11 @@ int main() {
 				case REG_ZZ_CPU_CLOCK:
 					cpu_clock_set(zdata, module_now);
 					break;
+				case REG_ZZ_Z3_WRITE:
+					/* Live write path, read back through
+					 * ZZ_CONFIG_KEY_Z3_WRITE. */
+					z3_write_set(zdata);
+					break;
 				case REG_ZZ_RASTERIX_CLOCK:
 					/* Live clock policy, read back through
 					 * ZZ_CONFIG_KEY_RASTERIX_CLOCK. */
@@ -3112,6 +3165,8 @@ int main() {
 						value = video_gamma_boot_query(&present);
 					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
 						value = cpu_clock_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
+						value = z3_write_query(&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
 						/* live CSR state, Zorro III only */
