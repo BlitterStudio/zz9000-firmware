@@ -257,7 +257,7 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t producer_seq;       /* Submitted packet sequence */
     uint32_t active_slot;        /* Last physical slot, bit 31 selects mapped entries */
     uint32_t host_generation;    /* Current host session generation */
-    uint32_t op_code;            /* 0=none/submit, 1=create, 3=latest rows, 4=destroy, 5=request, 6=blit */
+    uint32_t op_code;            /* 0=none/submit, 1=create, 3=latest rows, 4=destroy, 5=request, 6=request with card span */
     uint32_t op_handle;          /* Context handle */
     uint32_t op_arg1;            /* Width / request bytes / Op 3 first row */
     uint32_t op_arg2;            /* Height / card offset / Op 3 row count */
@@ -278,6 +278,8 @@ typedef struct ZZ9KMiniGLControlBlock {
 3. The firmware sees `op_seq != op_done_seq`, runs the operation, and
    publishes the results (`op_status`, `op_reply_bytes`, `op_reply_handle`,
    and `op_done_seq = op_seq`) only in the firmware block (bytes 0..63).
+   It reads `op_seq` before `producer_seq` in each poll, so every packet the
+   host published before the operation runs first.
 4. The host polls until `op_done_seq == op_seq`, invalidating only the
    64-byte firmware block on each retry.
 5. During operation the firmware writes only its own block. Initial binding
@@ -340,6 +342,10 @@ buffer, is Normal non-cacheable. The descriptor reports
 `MW_TRANSPORT_CACHE_ARM_NONCACHEABLE`; the ARM publishes cursor changes with
 memory barriers. The host-window service invalidates old PL310 lines when
 allocating the window.
+
+An `MW_TEXTURE_SPAN` source is cacheable card memory. Core 1 cleans and
+invalidates the rows it is about to read, so it sees what the other core or the
+host wrote.
 
 Render targets and texture/command buffers outside that window can be
 cacheable. Module code requests cache work through `libzzm_rt` and the
@@ -515,7 +521,7 @@ trap 120:
 | `3` | `BRIDGE_READBACK` | `handle`, `first_row`, `row_count` | Capability-gated latest-frame RGBA8 row slices |
 | `4` | `BRIDGE_DESTROY` | `handle` | Destroys context and releases card memory |
 | `5` | `BRIDGE_REQUEST` | `handle`, `req`, `req_b`, `desc` | Synchronous request with bounded reply |
-| `6` | `BRIDGE_BLIT` | `handle`, `req`, `req_b`, `desc` | In-place reply: presentation into P96 bitmap |
+| `6` | `BRIDGE_BLIT` | `handle`, `req`, `req_b`, `desc` | Request with a span of card memory: `MW_BLIT`, `MW_CAPTURE`, `MW_TEXTURE_SPAN` |
 
 A context whose `MW_TARGET` asks for one buffer has a single colour target.
 `MW_PRESENT` leaves front, back and latest on that target, so a
@@ -871,6 +877,15 @@ in-bounds reads and destination-alpha blending see alpha as one.
 colour format. See the [MiniGL module documentation](minigl-module.md#minigl-31-texture-borders-vertex-blending-and-framebuffers)
 for attachment limits.
 
+#### Card texture source
+
+Bit 13 of `MW_FEATURES` (`MW_FEATURE_CARD_TEXTURE`) means the card can read
+texture pixels from card memory, so the client may send
+[`MW_TEXTURE_SPAN`](#57-texture-sub-image-from-card-memory-mw_texture_span).
+The card grants it when the transport has a card memory limit to check a span
+against, which is what `MW_CAPTURE` needs. A client that did not see the bit
+never sends the request.
+
 ### 5.4 Latest-frame readback (`BRIDGE_READBACK` / Op 3)
 
 With capability bit 19, Op 3 reads `row_count` rows starting at `first_row`
@@ -938,6 +953,47 @@ rendering without a full colour clear.
   buffer.
 - Otherwise the library reads the background with `p96ReadPixelArray()` and
   sends it with `MW_UPLOAD`.
+
+### 5.7 Texture sub-image from card memory (`MW_TEXTURE_SPAN`)
+
+`MW_TEXTURE_SPAN` (request id 7) is `glTexSubImage2D` with `GL_RGB` /
+`GL_UNSIGNED_SHORT_5_6_5` pixels that are already in card memory, for example
+a video picture that a media session wrote to a shared buffer. The pixels do
+not cross the Zorro bus. It is sent with Op 6 like `MW_CAPTURE`: `op_arg1` is
+the request size, `op_arg2` the board offset of the source span and `op_arg3`
+the span length in bytes. The request is 11 big-endian words (44 bytes):
+
+| Word | Field | Value |
+|---|---|---|
+| 0 | `id` | 7 |
+| 1 | `format` | 10 (`RGBFB_R5G6B5`: big-endian words) |
+| 2 | `pitch` | Source bytes per row |
+| 3 | `src_x` | First source pixel within a row |
+| 4 | `src_y` | First source row |
+| 5 | `name` | Wire texture name |
+| 6 | `level` | 0 |
+| 7, 8 | `xoffset`, `yoffset` | Destination in the level |
+| 9, 10 | `width`, `height` | Rectangle size |
+
+The request is ordered after every command sent before it and has finished when
+it returns. The card updates level 0 of the named 2D texture of the calling
+context through the same path as `MW_TEXTURE_SUB_RAW`: the same class
+conversion for the internal format, mipmap regeneration when the texture asks
+for it, the same copies for the CPU renderer and RasterIX, and a texture that a
+recorded draw still samples is copied before it is written. The card reads the
+source only during the request and keeps no reference to it, so the client
+MUST leave the pixels unchanged until the request returns, and MUST push them
+out of the 68k data cache before sending it if the 68k wrote them. An empty
+rectangle (width or height 0) changes nothing.
+
+The card checks, and on failure leaves the texture unchanged:
+
+| `op_status` | Cause |
+|---|---|
+| `UNAVAILABLE` | Unknown context, or the span is not inside the card memory the transport may read (the `MW_CAPTURE` check) |
+| `INVALID` | Request size, format or level; `pitch < 2 * (src_x + width)`; the source rectangle does not lie inside the span |
+| `INVALID` | No 2D texture of that name with a level 0, or the rectangle lies outside the level. The context also records `GL_INVALID_OPERATION`, as the wire command does |
+| `FAILED` | A copy could not be updated (allocation or RasterIX upload) |
 
 ## 6. Context lifecycle and resource ownership
 

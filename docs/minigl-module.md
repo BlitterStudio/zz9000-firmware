@@ -505,6 +505,42 @@ therefore stays on the CPU with the fog reason, on the wire path, for packed
 draws (one whose position carries w takes the general path so that every w
 is checked) and for the array draws of the older vertex layout.
 
+### Textures from card memory
+
+A picture that is already in ZZ9000 card memory, such as the RGB565 shared
+buffer output of a media session, can become a texture without crossing the
+Zorro bus. With a `minigl.library` that supports it, a program calls
+`glTexSubImage2D` on level 0 of a `GL_TEXTURE_2D` with `GL_RGB` /
+`GL_UNSIGNED_SHORT_5_6_5` and a pixel pointer into card memory. The library
+then sends the card a reference
+([`MW_TEXTURE_SPAN`](minigl-v29-zz9000-transport.md#57-texture-sub-image-from-card-memory-mw_texture_span))
+and the card reads the pixels from its own memory. There is no new call.
+
+A program can rely on this:
+
+- The texture holds the same texels, and draws the same, as if the pixels had
+  been sent over the bus, including `GL_GENERATE_MIPMAP` and the errors for an
+  unknown texture or a rectangle outside the level.
+- The card has finished reading when the call returns, so the buffer can then
+  be reused for the next picture.
+- With a library or a module that lacks the feature, the same call copies the
+  pixels over the bus as before.
+
+For video, the RasterIX texture unit's limit of 256 texels a side decides the
+layout. A larger texture is drawn from tiles that are rebuilt after every
+update when its sides are powers of two, and is stored smaller, losing detail,
+when they are not. Use a grid of textures whose sides are powers of two up to
+256, and draw the grid 1:1:
+
+- Give them the `GL_RGB` internal format. RasterIX then stores the source's
+  RGB565 bits, and an update writes only the rectangle that changed. An
+  `GL_RGBA` texture defined without data is stored as RGBA4444.
+- Set both filters to `GL_NEAREST` and the wraps to `GL_CLAMP_TO_EDGE`, and
+  leave `GL_GENERATE_MIPMAP` off.
+- A 640x360 picture fits three columns (256, 256 and 128 texels) by two rows
+  (256 and 104 of them). Update each texture from its part of the picture with
+  `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS` and `GL_UNPACK_SKIP_ROWS`.
+
 ### GL 1.3 texturing
 
 The CPU rasterizer implements the wire-v9 GL 1.3 texturing capability
