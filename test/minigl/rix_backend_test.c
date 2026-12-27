@@ -2723,7 +2723,10 @@ static void test_reduced_image_keeps_queued_draws(void)
     bytes = (size_t)t->page_count * MINIGL_RIX_TEXTURE_PAGE_BYTES;
     assert(bytes <= sizeof(old_pages));
     memcpy(old_pages, entry_pages(&backend, t), bytes);
+    memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
     tile_update(&backend, 0U, 0U, 0U, 200U, 50U, 7U);
+    /* Only marked: the image the queued draw samples is not rewritten. */
+    assert(minigl_rix_work.texels_resampled == 0U);
     assert(minigl_rix_backend_begin_draw(&backend, 64U, 64U, 0x03000000U, 0x03100000U));
     assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
     second = &backend.ops[backend.op_count - 1U];
