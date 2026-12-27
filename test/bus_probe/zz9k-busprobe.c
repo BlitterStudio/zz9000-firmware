@@ -13,10 +13,9 @@
  *   zz9k-busprobe mode [fast|safe]     show or set the firmware's write path
  *                                      (docs/configuration.md)
  *
- * verify and mode need no probe. path words select the experimental paths:
- * gate, early, early1, early2 and delay=N (0 to 15 clocks) for writes, ahead
- * and ahead1 for reads. Without a write word the card uses the path that
- * mode shows.
+ * verify and mode need no probe. path words select the experimental write
+ * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
+ * the path that mode shows.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *
@@ -30,6 +29,8 @@
 #include <proto/expansion.h>
 #include <proto/intuition.h>
 #include <proto/Picasso96.h>
+#include <devices/timer.h>
+#include <proto/timer.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,11 +59,7 @@
 #define BP_GATE 0x0010
 #define BP_EARLY 0x0040
 #define BP_DELAY_SHIFT 8
-#define BP_EARLY1 0x1000
-#define BP_EARLY2 0x2000
-#define BP_AHEAD 0x4000
-#define BP_AHEAD1 0x8000
-#define BP_PATH 0xff50
+#define BP_PATH 0x0f50
 
 #define CLOCK_NS 10
 
@@ -133,19 +130,90 @@ static void control(UWORD value)
     *(volatile UWORD *) (regs + BP_CONTROL) = value;
 }
 
+struct Device *TimerBase;
+
+/* How long a register access that the ARM answers takes, n times with a
+ * pause of up to max_gap_us without bus traffic before each: a write to the
+ * debug register, which does nothing, or a read of the firmware version. */
+static int latency(ULONG n, ULONG max_gap_us, int read)
+{
+    static const ULONG edges[11] = { 3, 5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560 };
+    struct timerequest tr;
+    struct EClockVal a, b;
+    ULONG hist[12];
+    ULONG freq, i, k, us, gap, seed = 20261227, lo = ~0UL, hi = 0, calib = ~0UL;
+    unsigned long long sum = 0;
+    volatile UWORD sink;
+
+    if (OpenDevice((CONST_STRPTR) TIMERNAME, UNIT_ECLOCK, (struct IORequest *) &tr, 0))
+    {
+        printf("zz9k-busprobe: no timer.device\n");
+        return 10;
+    }
+    TimerBase = tr.tr_node.io_Device;
+    memset(hist, 0, sizeof(hist));
+    freq = ReadEClock(&a);
+    Forbid();
+    for (i = 0; i < 64; i++)
+    {
+        ReadEClock(&a);
+        ReadEClock(&b);
+        if (b.ev_lo - a.ev_lo < calib)
+            calib = b.ev_lo - a.ev_lo;
+    }
+    for (i = 0; i < n; i++)
+    {
+        seed = seed * 1103515245UL + 12345UL;
+        gap = (ULONG) ((unsigned long long) ((seed >> 8) % (max_gap_us + 1)) * freq / 1000000UL);
+        ReadEClock(&a);
+        do
+            ReadEClock(&b);
+        while (b.ev_lo - a.ev_lo < gap);
+        ReadEClock(&a);
+        if (read)
+            sink = *(volatile UWORD *) (board + 0xc0);
+        else
+            *(volatile UWORD *) (board + 0xfc) = 0;
+        ReadEClock(&b);
+        us = (ULONG) ((unsigned long long) (b.ev_lo - a.ev_lo - calib) * 1000000UL / freq);
+        sum += us;
+        if (us < lo)
+            lo = us;
+        if (us > hi)
+            hi = us;
+        for (k = 0; k < 11 && us >= edges[k]; k++)
+            ;
+        hist[k]++;
+    }
+    Permit();
+    (void) sink;
+    CloseDevice((struct IORequest *) &tr);
+    printf("%lu register %s, a pause of up to %lu us before each\n", n, read ? "reads" : "writes", max_gap_us);
+    printf("us: mean %lu, shortest %lu, longest %lu (timer step %lu ns)\n", n ? (ULONG) (sum / n) : 0, lo, hi,
+           1000000000UL / freq);
+    for (k = 0; k < 12; k++)
+        if (hist[k])
+        {
+            if (k < 11)
+                printf("  under %4lu us: %lu\n", edges[k], hist[k]);
+            else
+                printf("  longer:        %lu\n", hist[k]);
+        }
+    return 0;
+}
+
 static const char *const class_names[4] = { "memory writes", "memory reads", "every answered cycle", "reserved" };
 
 static void print_control(ULONG c)
 {
     printf("counting: %s%s, class: %s\n", (c & BP_RUN) ? "yes" : "no", (c & 0x10000) ? " (clearing)" : "",
            class_names[(c >> BP_CLASS_SHIFT) & 3]);
-    printf("write path:%s%s%s%s", (c & BP_GATE) ? " gate" : "", (c & BP_EARLY) ? " early" : "",
-           (c & BP_EARLY1) ? " early1" : "", (c & BP_EARLY2) ? " early2" : "");
+    printf("write path:%s%s", (c & BP_GATE) ? " gate" : "", (c & BP_EARLY) ? " early" : "");
     if ((c >> BP_DELAY_SHIFT) & 15)
         printf(" delay=%lu", (c >> BP_DELAY_SHIFT) & 15);
-    if (!(c & (BP_PATH & ~(BP_AHEAD | BP_AHEAD1))))
+    if (!(c & BP_PATH))
         printf(" stock");
-    printf("\nread path:%s\n", (c & BP_AHEAD1) ? " ahead1" : (c & BP_AHEAD) ? " ahead" : " stock");
+    printf("\n");
 }
 
 static int path_words(int argc, char **argv, int first, UWORD *bits)
@@ -159,14 +227,6 @@ static int path_words(int argc, char **argv, int first, UWORD *bits)
             *bits |= BP_GATE;
         else if (!strcmp(argv[i], "early"))
             *bits |= BP_EARLY;
-        else if (!strcmp(argv[i], "early1"))
-            *bits |= BP_EARLY | BP_EARLY1;
-        else if (!strcmp(argv[i], "early2"))
-            *bits |= BP_EARLY | BP_EARLY1 | BP_EARLY2;
-        else if (!strcmp(argv[i], "ahead"))
-            *bits |= BP_AHEAD;
-        else if (!strcmp(argv[i], "ahead1"))
-            *bits |= BP_AHEAD | BP_AHEAD1;
         else if (!strncmp(argv[i], "delay=", 6) && atoi(argv[i] + 6) >= 0 && atoi(argv[i] + 6) <= 15)
             *bits |= (UWORD) (atoi(argv[i] + 6) << BP_DELAY_SHIFT);
         else
@@ -415,6 +475,9 @@ int main(int argc, char **argv)
         return verify();            /* any bitstream: it tests the path in use */
     if (argc >= 2 && !strcmp(argv[1], "mode"))
         return mode(argc >= 3 ? argv[2] : NULL);
+    if (argc >= 2 && !strcmp(argv[1], "latency"))
+        return latency(argc >= 3 ? strtoul(argv[2], NULL, 10) : 2000, argc >= 4 ? strtoul(argv[3], NULL, 10) : 300,
+                       argc >= 5 && argv[4][0] == 'r');
     if (argc == 4 && !strcmp(argv[1], "poke"))
     {
         /* a 16-bit write to a card register, for firmware diagnostics */
@@ -450,7 +513,7 @@ int main(int argc, char **argv)
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify |\n"
                "       mode [fast|safe]]\n"
-               "path: gate early early1 early2 delay=0..15 ahead ahead1\n");
+               "path: gate early delay=0..15\n");
         rc = 10;
     }
     return rc;

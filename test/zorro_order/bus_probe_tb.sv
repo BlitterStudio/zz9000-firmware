@@ -25,8 +25,9 @@ module bus_probe_tb;
     MIN = 32'h520, MAX = 32'h524, HIST = 32'h800;
   localparam [15:0] RUN = 16'h0001, CLEAR = 16'h0002, CLASS_WR = 16'h0000,
     CLASS_RD = 16'h0004, CLASS_ANY = 16'h0008, GATE = 16'h0010,
-    EARLY_ACK = 16'h0040, EARLY1 = 16'h1000, EARLY2 = 16'h2000,
-    AHEAD = 16'h4000, AHEAD1 = 16'h8000;
+    EARLY_ACK = 16'h0040;
+  // slv_reg6: the firmware's choice of write path and read-ahead
+  localparam [31:0] R6_FAST = 32'h2, R6_EARLY = 32'h4, R6_AHEAD = 32'h8;
   localparam integer CLK = 10;
 
   reg clk = 0;
@@ -313,11 +314,13 @@ module bus_probe_tb;
   endtask
 
   integer hit_ns = 0, miss_ns = 0;
-  task read_ahead(input [15:0] bits, input string what);
+  task read_ahead(input [31:0] r6, input string what);
     integer i, n0, hits, misses, sum_hit, sum_miss;
     reg [31:0] a, old;
     begin
-      control(bits);
+      dut.slv_reg6 = r6;
+      repeat (4) @(posedge clk);
+      control(16'h0000);
       gen = gen + 1;
 
       // forty longwords going up: three lines of sixteen
@@ -375,7 +378,7 @@ module bus_probe_tb;
       gen = gen + 1;
       read_fresh(a + 4, 60, {what, ": after a register read"});
       read_fresh(a + 8, 60, {what, ": before a register write"});
-      control(bits);
+      control(16'h0000);
       gen = gen + 1;
       read_fresh(a + 12, 60, {what, ": after a register write"});
 
@@ -412,6 +415,14 @@ module bus_probe_tb;
       if (ar_count - n0 != 2)
         fail($sformatf("%s: %0d DDR reads across a 4 KB boundary, want 2", what, ar_count - n0));
 
+      // every other longword of a line is answered from it as well
+      a = MEM + 32'h7000;
+      n0 = ar_count;
+      for (i = 0; i < 8; i = i + 1)
+        read_fresh(a + i * 8, 60, {what, ": every other longword"});
+      if (ar_count - n0 != 1)
+        fail($sformatf("%s: %0d DDR reads for every other longword of a line, want 1", what, ar_count - n0));
+
       // words of one longword, then the next longword
       a = MEM + 32'h8000;
       cycle(BOARD + a, 1, 0, 2'b10, 10, 60);
@@ -438,7 +449,7 @@ module bus_probe_tb;
   endtask
 
   integer i, d_stock, d_gate, d_early, d_delay, f_stock, f_gate, f_early, f_delay;
-  integer d_early1, d_early2, f_early1, f_early2, r_early, r_early1, r_early2;
+  integer d_early1, f_early1, r_early, r_early1;
   integer hit0, miss0, hit1;
   reg [31:0] v;
   initial begin
@@ -520,18 +531,20 @@ module bus_probe_tb;
     write_path(GATE, "DTACK from the strobes", d_gate, f_gate);
     write_path(EARLY_ACK, "early DTACK", d_early, f_early);
     r_early = reg_ns;
-    write_path(EARLY_ACK | EARLY1, "early DTACK, a clock sooner", d_early1, f_early1);
+    // the release early path has DTACK a clock sooner than the probe's
+    dut.slv_reg6 = R6_FAST | R6_EARLY;
+    repeat (4) @(posedge clk);
+    write_path(16'h0000, "the early path", d_early1, f_early1);
     r_early1 = reg_ns;
-    write_path(EARLY_ACK | EARLY1 | EARLY2, "early DTACK, two clocks sooner", d_early2, f_early2);
-    r_early2 = reg_ns;
-    if (f_early1 != 16 || f_early2 != 16 || d_early1 > d_early || d_early2 > d_early1)
-      fail($sformatf("sooner DTACK: %0d and %0d of 16 before the strobes, %0d and %0d ns against %0d",
-                     f_early1, f_early2, d_early1, d_early2, d_early));
+    dut.slv_reg6 = R6_FAST;
+    repeat (4) @(posedge clk);
+    if (f_early1 != 16 || d_early1 > d_early)
+      fail($sformatf("the early path: %0d of 16 writes had DTACK before their strobes, %0d ns against %0d",
+                     f_early1, d_early1, d_early));
     // means over sixteen cycles of differing phase: a nanosecond either way
-    if (r_early - r_early1 < CLK - 1 || r_early - r_early1 > CLK + 1 ||
-        r_early1 - r_early2 < CLK - 1 || r_early1 - r_early2 > CLK + 1)
-      fail($sformatf("the dtack register: early %0d ns, a clock sooner %0d ns, two clocks sooner %0d ns",
-                     r_early, r_early1, r_early2));
+    if (r_early - r_early1 < CLK - 1 || r_early - r_early1 > CLK + 1)
+      fail($sformatf("the dtack register: the probe's early path %0d ns, the release one %0d ns",
+                     r_early, r_early1));
     write_path(16'h0500, "five clocks later", d_delay, f_delay);
     if (!(d_stock > d_gate && d_gate >= d_early))
       fail($sformatf("DTACK not earlier: stock %0d, from the strobes %0d, early %0d ns", d_stock, d_gate, d_early));
@@ -540,18 +553,19 @@ module bus_probe_tb;
     if (d_delay != d_stock + 5 * CLK)
       fail($sformatf("delay of five clocks: %0d ns against %0d ns stock", d_delay, d_stock));
 
-    // memory read-ahead, and its answers a clock sooner
-    read_ahead(AHEAD, "read-ahead");
+    // the read-ahead line, with each write path
+    read_ahead(R6_FAST | R6_AHEAD, "read-ahead");
     hit0 = hit_ns; miss0 = miss_ns;
-    read_ahead(AHEAD | AHEAD1, "read-ahead, a clock sooner");
+    read_ahead(R6_AHEAD, "read-ahead on the safe path");
+    read_ahead(R6_FAST | R6_EARLY | R6_AHEAD, "read-ahead with the early path");
     hit1 = hit_ns;
-    read_ahead(AHEAD | AHEAD1 | EARLY_ACK | EARLY1 | EARLY2, "read-ahead with the earliest DTACK for writes");
-    // without the control bit nothing is read ahead
-    control(16'h0000);
+    // without its bit nothing is read ahead
+    dut.slv_reg6 = R6_FAST;
+    repeat (4) @(posedge clk);
     i = ar_count;
     read_fresh(MEM + 32'ha000, 60, "no read-ahead");
     read_fresh(MEM + 32'ha004, 60, "no read-ahead");
-    if (ar_count - i != 2) fail("read-ahead without its control bit");
+    if (ar_count - i != 2) fail("read-ahead without its bit");
 
     // The fabric reset takes a posted write that AXI has not accepted. The
     // bus cycle had its DTACK and is over; the write still reaches DDR, once.
@@ -586,8 +600,8 @@ module bus_probe_tb;
     end
     $display("RESULT PASS z3 bus probe, /FCS to DTACK ns: stock %0d, from the strobes %0d, early %0d",
              d_stock, d_gate, d_early);
-    $display("INFO the dtack register for early writes: %0d, %0d and %0d ns after /FCS; reads from DDR %0d ns, from the line %0d and %0d ns",
-             r_early, r_early1, r_early2, miss0, hit0, hit1);
+    $display("INFO the dtack register for early writes: %0d ns after /FCS on the probe's path, %0d on the release one; reads from DDR %0d ns, from the line %0d and %0d ns",
+             r_early, r_early1, miss0, hit0, hit1);
     $finish;
   end
 

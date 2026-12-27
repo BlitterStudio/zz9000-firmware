@@ -865,8 +865,19 @@ static int z3_write_supported(void)
 
 static void z3_write_set(uint32_t mode)
 {
+	/* For measurements, until the setting has its final form: 0x8000 plus
+	 * 1 (fast), 2 (early) and 4 (read-ahead) sets the three bits as given. */
+	if ((mode & 0x8000U) != 0U && z3_write_supported() &&
+	    (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) & MNTZORRO_CAP_Z3_EARLY) != 0U) {
+		mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_WRITE_FAST, (mode & 1U) != 0U);
+		mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_WRITE_EARLY, (mode & 2U) != 0U);
+		mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_READ_AHEAD, (mode & 4U) != 0U);
+		return;
+	}
 	if (mode > ZZ_Z3_WRITE_FAST || !z3_write_supported())
 		return;
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_WRITE_EARLY, 0);
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_READ_AHEAD, 0);
 	mntzorro_ctrl6_set(MNTZORRO_CTRL6_Z3_WRITE_FAST,
 		mode == ZZ_Z3_WRITE_FAST);
 }
