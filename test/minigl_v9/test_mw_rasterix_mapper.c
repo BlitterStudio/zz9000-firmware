@@ -17,6 +17,7 @@
 #include "minigl_rix_backend.h"
 #include "rix_cmd.h"
 #include "rix_texture.h"
+#include "minigl_platform.h"
 extern void (*g_rix_test_log)(const char *fmt, ...);
 #include <stdarg.h>
 static void test_log_wrapper(const char *fmt, ...)
@@ -8526,6 +8527,75 @@ static void test_texture_update_sends_no_unchanged_mips(void)
     printf("PASS: test_texture_update_sends_no_unchanged_mips\n");
 }
 
+/* The work of one update is that of its rectangle: the source rows it reads
+ * are dropped from the cache once, and RasterIX's memory is written with the
+ * rectangle alone, or with the texels generated from it. */
+static unsigned s_refresh_calls;
+static size_t s_refresh_bytes;
+
+static void count_refresh(uintptr_t address, size_t bytes)
+{
+    (void)address;
+    ++s_refresh_calls;
+    s_refresh_bytes += bytes;
+}
+
+static void test_update_work_follows_rectangle(void)
+{
+    static const struct {
+        struct span_case update;
+        int chain; /* 1: mipmaps generated once, 2: generation still on */
+        unsigned rix_cleans, rix_bytes;
+    } cases[] = {
+        /* A whole level: its 64 pages. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 64, 131072 },
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 64, 131072 },
+        /* and the 21845 texels below it, when they are generated anew. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 90, 131072 + 43690 },
+        /* 33 rows of 101 texels. */
+        { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 0, 33, 6666 },
+        { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 1, 33, 6666 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        for (int by_span = 0; by_span < 2; ++by_span) {
+            const struct span_case *k = &cases[i].update;
+            MiniGLRixPlatform platform;
+            unsigned cleans, bytes;
+            mw_ctx *c;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_raster_set_rix_platform(&platform);
+            c = mw_host_create(WIDTH, HEIGHT);
+            assert(c != NULL);
+            span_define(c, k->internal, k->width, k->height);
+            if (cases[i].chain)
+                span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+            if (cases[i].chain == 1)
+                span_param(c, 0x8191U, 0U);
+            cleans = s_mock.cache_cleans;
+            bytes = s_mock.clean_bytes;
+            s_refresh_calls = 0U;
+            s_refresh_bytes = 0U;
+            minigl_platform_test_set_refresh_hook(count_refresh);
+            span_apply(c, k, by_span);
+            minigl_platform_test_set_refresh_hook(NULL);
+            cleans = s_mock.cache_cleans - cleans;
+            bytes = s_mock.clean_bytes - bytes;
+            if (cleans != cases[i].rix_cleans || bytes != cases[i].rix_bytes ||
+                s_refresh_calls != (by_span ? k->h : 0U) ||
+                s_refresh_bytes != (by_span ? (size_t)k->w * k->h * 2U : 0U)) {
+                fprintf(stderr, "update work case %u %s: %u cleans of %u bytes, "
+                        "%u source reads of %u bytes\n", i, by_span ? "span" : "wire",
+                        cleans, bytes, s_refresh_calls, (unsigned)s_refresh_bytes);
+                abort();
+            }
+            mw_host_destroy(c);
+            minigl_raster_set_rix_platform(NULL);
+        }
+    printf("PASS: test_update_work_follows_rectangle\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -8533,6 +8603,7 @@ int main(void)
     test_platform_probe_guard();
     test_card_texture_span_rasterix_copy();
     test_texture_update_sends_no_unchanged_mips();
+    test_update_work_follows_rectangle();
     test_eval_fallback_is_silent();
     test_fifo_depth_packet_boundaries();
     test_state_mapper_fallback_rules();
