@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <xil_types.h>
@@ -23,7 +24,17 @@ static struct {
 static int blit_stats_on;
 static XTime blit_stats_since;
 
-static void blitter_dma_op_run(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data);
+
+/* Experiment: fills, copies, inverts and lines are drawn after the Amiga's
+ * register write has been acknowledged, from a copy of their descriptor, so
+ * the 68k prepares its next call while the ARM draws. The next request to
+ * the ARM waits until the drawing is done, which keeps the order. The driver
+ * must then wait in WaitBlitter before the 68k touches a bitmap itself, so
+ * this is off unless blitter_stats_control(0x5356) turns it on (0x5357: off). */
+static int blit_async_on;
+static uint16_t blit_deferred_op;
+static struct GFXData blit_deferred_data;
 
 int blitter_stats_control(uint16_t zdata)
 {
@@ -31,6 +42,10 @@ int blitter_stats_control(uint16_t zdata)
     unsigned op;
     uint64_t total = 0;
 
+    if (zdata == 0x5356 || zdata == 0x5357) {
+        blit_async_on = (zdata == 0x5356);
+        return 1;
+    }
     if (zdata != 0x5354 && zdata != 0x5355)
         return 0;
     XTime_GetTime(&now);
@@ -58,39 +73,71 @@ int blitter_stats_control(uint16_t zdata)
     return 1;
 }
 
-void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+static void blitter_dma_op_timed(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)
 {
     XTime t0, t1;
     uint32_t ticks;
-    struct GFXData *data;
 
     if (!blit_stats_on || zdata >= OP_NUM) {
-        blitter_dma_op_run(vs, zdata);
+        blitter_dma_op_exec(vs, zdata, data);
         return;
     }
     XTime_GetTime(&t0);
-    blitter_dma_op_run(vs, zdata);
+    blitter_dma_op_exec(vs, zdata, data);
     XTime_GetTime(&t1);
     ticks = (uint32_t)(t1 - t0);
     blit_stats[zdata].count++;
     blit_stats[zdata].ticks += ticks;
     if (ticks > blit_stats[zdata].max_ticks)
         blit_stats[zdata].max_ticks = ticks;
-    data = (struct GFXData *)sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
-    if (data && (zdata == OP_FILLRECT || zdata == OP_COPYRECT || zdata == OP_COPYRECT_NOMASK ||
-                 zdata == OP_RECT_TEMPLATE || zdata == OP_RECT_PATTERN || zdata == OP_INVERTRECT ||
-                 zdata == OP_P2C || zdata == OP_P2D))
+    if (zdata == OP_FILLRECT || zdata == OP_COPYRECT || zdata == OP_COPYRECT_NOMASK ||
+        zdata == OP_RECT_TEMPLATE || zdata == OP_RECT_PATTERN || zdata == OP_INVERTRECT ||
+        zdata == OP_P2C || zdata == OP_P2D)
         blit_stats[zdata].area += (uint32_t)data->x[1] * data->y[1];
 }
 
-static void blitter_dma_op_run(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
 {
     u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
-    struct GFXData *data;
 
     if (gfxdata == 0U)
         return;
-    data = (struct GFXData *)gfxdata;
+    blitter_dma_op_timed(vs, zdata, (struct GFXData *)gfxdata);
+}
+
+/* Take the operation for blitter_dma_op_run_deferred(), if it is one that
+ * needs nothing but its descriptor. */
+int blitter_dma_op_defer(uint16_t zdata)
+{
+    u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
+
+    if (!blit_async_on || gfxdata == 0U || blit_deferred_op != OP_NONE)
+        return 0;
+    switch (zdata) {
+        case OP_FILLRECT:
+        case OP_COPYRECT:
+        case OP_COPYRECT_NOMASK:
+        case OP_INVERTRECT:
+        case OP_DRAWLINE:
+            break;
+        default:
+            return 0;
+    }
+    memcpy(&blit_deferred_data, (const void *)gfxdata, offsetof(struct GFXData, clut1));
+    blit_deferred_op = zdata;
+    return 1;
+}
+
+void blitter_dma_op_run_deferred(struct ZZ_VIDEO_STATE* vs)
+{
+    if (blit_deferred_op == OP_NONE)
+        return;
+    blitter_dma_op_timed(vs, blit_deferred_op, &blit_deferred_data);
+    blit_deferred_op = OP_NONE;
+}
+
+static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)
+{
     switch(zdata) {
         case OP_DRAWLINE:
             SWAP16(data->x[0]);		SWAP16(data->x[1]);

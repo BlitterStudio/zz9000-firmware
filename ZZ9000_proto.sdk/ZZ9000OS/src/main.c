@@ -2248,7 +2248,8 @@ int main() {
 				// DMA RTG rendering
 				case REG_ZZ_BLITTER_DMA_OP: {
 					activate_aperture_layout_if_acknowledged();
-					handle_blitter_dma_op(video_state, zdata);
+					if (!blitter_dma_op_defer(zdata))
+						handle_blitter_dma_op(video_state, zdata);
 					break;
 				}
 
@@ -3687,6 +3688,8 @@ int main() {
 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
 			need_req_ack = 0;
 		}
+		/* The Amiga has its acknowledge: draw what was taken for later. */
+		blitter_dma_op_run_deferred(video_state);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*

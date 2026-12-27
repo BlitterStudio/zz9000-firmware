@@ -41,6 +41,8 @@ typedef struct {
 void video_formatter_write(uint32_t data, uint16_t op);
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
 int blitter_stats_control(uint16_t zdata);
+int blitter_dma_op_defer(uint16_t zdata);
+void blitter_dma_op_run_deferred(struct ZZ_VIDEO_STATE* vs);
 void handle_acc_op(uint16_t zdata);
 /* Allocation-clear protocol latch (dma_acc.c): 1 after the driver
  * wrote REG_ZZ_ALLOC_CLEAR_PROTOCOL with the token, which is the only

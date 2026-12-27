@@ -1519,7 +1519,7 @@ module MNTZorro_v0_1_S00_AXI
       (bp_class == 2'd0) ? (bp_memory && (zorro_state == Z3_WRITE_PRE ||
                                           zorro_state == Z3_WRITE_EARLY)) :
       (bp_class == 2'd1) ? ((bp_memory && zorro_state == WAIT_READ_DMA_Z3) ||
-                            (zorro_state == Z3_RD_DTACK && mpf_served)) :
+                            (zorro_state == Z3_ENDCYCLE && mpf_served)) :
                            slaven;
 
   reg        bp_fcs_d = 1;
