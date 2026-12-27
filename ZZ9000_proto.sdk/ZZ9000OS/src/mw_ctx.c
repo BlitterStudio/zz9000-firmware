@@ -4597,6 +4597,7 @@ static int mw_execute_wire_command(void *user, const mw_command *cmd)
     uint32_t slot, serial, constants, words, prefix, bytes;
     mw_command draw;
 
+    mw_progress_step();
     if (cmd->opcode == MW_DRAW_RESIDENT_INDEXED || cmd->opcode == MW_DRAW_RESIDENT_BOTH)
         return mw_execute_resident_draw(c, cmd);
     if (cmd->opcode != MW_DRAW_CACHE_INDEXED)

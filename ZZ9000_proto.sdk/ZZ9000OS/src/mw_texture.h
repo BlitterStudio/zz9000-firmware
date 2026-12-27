@@ -17,6 +17,16 @@
 extern "C" {
 #endif
 
+/* Liveness (MW_CAP_LIVENESS). The service registers a hook that advances the
+ * control block's work_progress. The wire dispatcher calls
+ * mw_progress_step() before each command; texture conversion and mipmap
+ * loops count their texels and take a step every MW_PROGRESS_TEXELS. */
+#define MW_PROGRESS_TEXELS 16384U
+typedef void (*mw_progress_hook)(void);
+void mw_progress_set_hook(mw_progress_hook hook);
+void mw_progress_step(void);
+void mw_progress_texels(uint32_t texels);
+
 #define MW_MAX_MIP_LEVELS 16U
 #define MW_CUBE_FACES 6U
 #define MW_TEXTURE_TARGET_NONE 0U

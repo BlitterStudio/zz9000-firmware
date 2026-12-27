@@ -778,6 +778,14 @@ static void test_service_requests(void)
     assert(service_span(handle, &r, CARD_BYTES - span_bytes, span_bytes) == MW_STATUS_OK);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(4U, 0U, 0U)));
 
+    /* An op the host gave up on is not started. */
+    fill_span(g_card + CARD_OFFSET, &r, 6U);
+    set_host_u32(&g_ctrl->op_abandoned, g_op_seq + 1U);
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_UNAVAILABLE);
+    assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(4U, 0U, 0U)));
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
+    assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(6U, 0U, 0U)));
+
     /* A destroyed context takes no request; the other one still does. */
     post_op(4U, handle, 0U, 0U, 0U);
     assert(finish_op() == MW_STATUS_OK);

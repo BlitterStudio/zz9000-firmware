@@ -42,7 +42,8 @@ static void test_bind_zeroes_control_memory(void)
     const uint32_t capabilities = MW_CAP_WIRE_V9 | MW_CAP_LATEST_READBACK_ROWS |
         MW_CAP_ASYNC_PRESENT | MW_CAP_DRAW_PACKED_INDEXED | MW_CAP_DRAW_CACHE_INDEXED |
         MW_CAP_DRAW_RESIDENT_INDEXED | MW_CAP_DRAW_RESIDENT_BOTH |
-        MW_CAP_DRAW_RESIDENT_NORMALS | MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES;
+        MW_CAP_DRAW_RESIDENT_NORMALS | MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES |
+        MW_CAP_LIVENESS;
     unsigned i;
     volatile ZZ9KMiniGLStatusV9 *status =
         (volatile ZZ9KMiniGLStatusV9 *)(void *)(g_window + MW_WINDOW_STATUS_OFFSET);
@@ -342,6 +343,81 @@ static void test_cpu_draw_counts_work_progress(void)
     printf("PASS: test_cpu_draw_counts_work_progress\n");
 }
 
+/* Publishes `bytes` of packet in slot 0 and runs it. Returns the steps the
+ * liveness value took. */
+static uint32_t run_counting_steps(volatile ZZ9KMiniGLControlBlockV9 *ctrl,
+                                   uint32_t handle, uint32_t commands, uint32_t bytes)
+{
+    uint8_t *packet = g_window + MW_WINDOW_SLOT0_OFFSET;
+    const uint32_t before = mw_wire_ld32(&ctrl->work_progress);
+
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, bytes);
+    mw_put_be32(packet + 12, commands);
+    set_host_u32(&ctrl->op_handle, handle);
+    set_host_u32(&ctrl->active_slot, 0U);
+    /* slot_count is 2: an even sequence selects slot 0. */
+    set_host_u32(&ctrl->producer_seq, mw_wire_ld32(&ctrl->consumer_seq) + 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_OK);
+    return mw_wire_ld32(&ctrl->work_progress) - before;
+}
+
+/* The value advances before every command, not once a packet. */
+static void test_each_command_is_a_step(void)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    uint8_t *q = g_window + MW_WINDOW_SLOT0_OFFSET + 16;
+    uint32_t handle, i;
+
+    assert(mw_service_open(64, 64, 0, &handle) == MW_STATUS_OK);
+    for (i = 0U; i < 100U; ++i, q += 12) {
+        mw_put_be32(q, MW_SYNC);
+        mw_put_be32(q + 4, 4U);
+        mw_put_be32(q + 8, 1U);
+    }
+    /* 100 commands and the retired packet. */
+    assert(run_counting_steps(ctrl, handle, 100U, 16U + 100U * 12U) == 101U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_each_command_is_a_step\n");
+}
+
+/* One command that converts many texels and builds their mipmaps advances
+ * the value while it runs. */
+static void test_texture_work_counts_steps(void)
+{
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl = bind_all_ones();
+    uint8_t *q = g_window + MW_WINDOW_SLOT0_OFFSET + 16;
+    const uint32_t texels = 256U * 256U, bytes = texels * 2U;
+    uint32_t handle, steps;
+
+    assert(mw_service_open(64, 64, 0, &handle) == MW_STATUS_OK);
+    mw_put_be32(q, MW_TEXTURE_PARAM);
+    mw_put_be32(q + 4, 12U);
+    mw_put_be32(q + 8, 7U);         /* name */
+    mw_put_be32(q + 12, 0x8191U);   /* GL_GENERATE_MIPMAP */
+    mw_put_be32(q + 16, 1U);
+    q += 20;
+    memset(q, 0, 8U + 56U + bytes);
+    mw_put_be32(q, MW_TEXTURE_IMAGE_RAW);
+    mw_put_be32(q + 4, 56U + bytes);
+    mw_put_be32(q + 8, 7U);
+    mw_put_be32(q + 16, 0x1907U);   /* internal GL_RGB */
+    mw_put_be32(q + 20, 256U);
+    mw_put_be32(q + 24, 256U);
+    mw_put_be32(q + 28, 0x1907U);   /* GL_RGB */
+    mw_put_be32(q + 32, 0x8363U);   /* GL_UNSIGNED_SHORT_5_6_5 */
+    mw_put_be32(q + 36, 1U);        /* alignment */
+    mw_put_be32(q + 60, bytes);
+    steps = run_counting_steps(ctrl, handle, 2U, 16U + 20U + 8U + 56U + bytes);
+    /* Two commands, the packet, four steps of 16384 converted texels and at
+     * least one for the 21845 mipmap texels. */
+    assert(steps >= 2U + 1U + 4U + 1U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_texture_work_counts_steps\n");
+}
+
 int main(void)
 {
     printf("Starting ZZ9000 MiniGL Wire-v9 Transport Guard Tests...\n");
@@ -354,6 +430,8 @@ int main(void)
     test_ring_reject_survives_next_success_and_reopen();
     test_mapped_slot_ownership();
     test_cpu_draw_counts_work_progress();
+    test_each_command_is_a_step();
+    test_texture_work_counts_steps();
     printf("All transport guard tests passed.\n");
     return 0;
 }

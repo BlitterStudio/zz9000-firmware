@@ -8,6 +8,11 @@ front-end objects. The build inventory is
 `ZZ9000_proto.sdk/ZZ9000OS/modules/minigl/module.mk`; firmware CI checks its
 ELF with `util/check_no_resident_minigl.sh`.
 
+A 68k program's GL call that waits for the card keeps waiting while the card
+works, however long that takes, and gives up only when the card has stopped
+([busy or stopped](minigl-v29-zz9000-transport.md#84-busy-or-stopped)). That
+needs a `minigl.library` that reads the module's liveness bit.
+
 The [wire-v9 transport](minigl-v29-zz9000-transport.md) defines the 68k wire.
 [app-runtime.md](app-runtime.md#address-spaces-and-svc) describes the app's
 user-mode GL veneers and pointer checks.

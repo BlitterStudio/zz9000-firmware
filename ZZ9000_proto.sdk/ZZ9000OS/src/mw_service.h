@@ -35,6 +35,10 @@ extern "C" {
 /* MW_PRESENT_SPAN honours MW_PRESENT_SPAN_SYNC. */
 #define MW_CAP_PRESENT_SYNC          (1U << 28)
 #define MW_CAP_DRAW_RESIDENT_COLORS  (1U << 29)
+/* work_progress advances at least every 4 s while the service works on
+ * anything the host may wait for, and a BLIT whose op_seq the host wrote to
+ * op_abandoned is not started. */
+#define MW_CAP_LIVENESS              (1U << 30)
 #define MW_ACTIVE_SLOT_MAPPED        (1U << 31)
 
 #define MW_DEFAULT_SLOT_CAPACITY_Z3 (256U * 1024U)
@@ -114,7 +118,7 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
     uint32_t op_reply_bytes;     /* bytes written to reply */
     uint32_t op_done_seq;        /* echoed op_seq on completion */
     uint32_t op_reply_handle;    /* context handle returned on create */
-    uint32_t work_progress;      /* counts up while packets and CPU draws run */
+    uint32_t work_progress;      /* counts up while the service works */
     uint32_t slot_status[2];     /* logical ring results before consumer_seq */
     uint8_t  firmware_reserved[8];
 
@@ -132,7 +136,8 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
      * A physical slot can stay reserved for an unpublished direct packet. */
     const uint32_t slot_handle[2];
     const uint32_t slot_index[2];
-    const uint8_t  host_reserved[12];
+    const uint32_t op_abandoned; /* op_seq of a BLIT the host gave up on */
+    const uint8_t  host_reserved[8];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlockV9;
 
 /* Status Block: Exactly 128 bytes, 64-byte ownership partition. All
