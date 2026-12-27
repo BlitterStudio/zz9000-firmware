@@ -49,6 +49,19 @@ bytes; a negative value is treated as zero. The implementation uses the
 default provider after an allocation, mailbox, timeout, or authentication
 failure. A failed authentication tag therefore remains a failed decrypt.
 
+A message can be passed in one data update or in several. The board only takes
+whole messages: the first data update of a message is sent to it when that
+update reaches the threshold and, for decryption, the 16-byte tag was set
+before it. Later updates, and messages that start with a small update, run in
+the default provider. To use the board, set the tag first and pass the whole
+message in one update. When a message is decrypted in the default provider,
+its plaintext is returned before the tag is checked in the final call, so do
+not use the data until that call succeeds.
+
+For SSH, the AES-GCM ciphers also support `EVP_CTRL_AEAD_SET_IV_FIXED` with
+length -1, which sets all 12 nonce bytes, `EVP_CTRL_GCM_IV_GEN`, and
+`EVP_Cipher()`.
+
 ## Add it to an application
 
 Build these sources with the application:
