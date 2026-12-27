@@ -84,7 +84,9 @@ register is set before DOE rises. The probe sees both two clocks late like
 
 A bitstream has two paths for a write to card memory, and the firmware
 selects one of them; see
-[Zorro III write path](configuration.md#zorro-iii-write-path). The fast path
+[Zorro III write path](configuration.md#zorro-iii-write-path). The `fastest`
+level there adds the early write and the read-ahead line of a release build to
+the fast path. The fast path
 waits for a data strobe and one more clock, hands the write to the AXI port,
 and asserts DTACK in that same clock. The safe path waits one clock more
 before it reads the strobes, and asserts DTACK when the AXI port has taken
@@ -148,10 +150,10 @@ one that is. On a probe bitstream it also prints a `gate`, `early` or `delay`
 setting that is in effect, because those replace or delay the firmware's
 path; clear them with `zz9k-busprobe path` before comparing safe and fast.
 
-`zz9k-busprobe mode` prints the firmware's write path, and
-`zz9k-busprobe mode fast` or `mode safe` sets it until the next cold boot. It
-needs no probe either. With both, the two paths can be compared on one
-machine without a restart:
+`zz9k-busprobe mode` prints the firmware's level, and `zz9k-busprobe mode
+safe`, `mode fast` or `mode fastest` sets it until the next cold boot. It
+needs no probe either. With both, the levels can be compared on one machine
+without a restart:
 
 ```text
 zz9k-busprobe mode safe
@@ -159,6 +161,43 @@ zz9k-busprobe verify
 zz9k-busprobe mode fast
 zz9k-busprobe verify
 ```
+
+## Set the parts of a level one by one
+
+For measurements, a 16-bit write of `0x8000` plus the bits below to board
+offset `0x140` (`REG_ZZ_Z3_WRITE`) sets the three switches of the fabric as
+given. It needs no probe, but a bitstream with the early write; other
+bitstreams ignore it, as they ignore a value with any other bit set.
+
+| Bit | Switches on |
+|---|---|
+| 1 | the fast write path |
+| 2 | the early write: DTACK before the data strobes for card memory |
+| 4 | the read-ahead line for card memory |
+
+The level query (`ZZ_CONFIG_KEY_Z3_WRITE`) then reports 1 when bit 1 is set
+and 0 otherwise. A write of a level, or a cold boot, replaces the setting.
+
+`zz9k-busprobe poke offset value` writes a 16-bit word to a board register,
+both numbers in hexadecimal. The fast path with the read-ahead line and
+without the early write:
+
+```text
+zz9k-busprobe poke 140 8005
+```
+
+## Time a register access
+
+`zz9k-busprobe latency [n [max_gap_us [r]]]` times how long the firmware takes
+to answer a register access, which is part of every accelerated Picasso96
+call. It makes `n` accesses (2000 without the argument) under `Forbid()`, each
+after a random pause of up to `max_gap_us` microseconds (300), and prints the
+mean, the shortest and the longest time and a histogram, in microseconds. An
+access is a 16-bit write of 0 to board offset `0xFC`, or with `r` a 16-bit
+read of offset `0xC0`. It needs no probe.
+
+`test/bus_probe/zz9k-gfxbench.c` times whole graphics.library calls; see
+[Check and measure](async-blit.md#check-and-measure).
 
 ## Bench
 
@@ -169,6 +208,15 @@ and strobes, also when the master ends the cycle after the shortest strobe,
 and that an Amiga reset clears the control word. It also checks the fast
 path's fabric reset rule: a write that the reset takes after its DTACK and
 before its AXI handshake is posted again when the reset ends.
+
+`bus_speed_tb` covers the early write and the read-ahead line of a release
+build. Every write must reach DDR once and in order, the early DTACK must come
+only while the write port is free, the shortest data strobes it takes are
+30 ns, and no read may be answered with data older than the read-ahead line
+allows. At the pins, with DOE 10 to 100 ns after /FCS, read data must be driven
+for 10 ns or more before DTACK and DTACK must then last 60 ns or more; the
+bench also records that an Amiga reset which acts after an early DTACK and
+before that write is posted drops the whole write, never a part of it.
 
 `write_path_tb` covers the two paths of a release build, without the define.
 On either path every write must reach DDR once and in order. A safe write

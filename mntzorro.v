@@ -693,6 +693,7 @@ module MNTZorro_v0_1_S00_AXI
   (* ASYNC_REG = "TRUE" *) reg [2:0] zREAD_sync;
 
   (* ASYNC_REG = "TRUE" *) reg [1:0] znFCS_sync;
+  (* ASYNC_REG = "TRUE" *) reg [1:0] zDOE_sync = 0;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znDS1_sync;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znDS0_sync;
   (* ASYNC_REG = "TRUE" *) reg [1:0] znRST_sync;
@@ -742,6 +743,20 @@ module MNTZorro_v0_1_S00_AXI
   // cycle keeps the path it found when it left Z3_IDLE.
   reg z3_write_fast_req = 0;
   reg z3_write_fast = 0;
+  // slv_reg6[2] adds the early path for writes to card memory: DTACK goes out
+  // on the first edge that knows the address, before the master's data
+  // strobes. The Zorro III specification allows that ("the bus master
+  // doesn't sample /DTACK until after the data strobes are asserted, so a
+  // slave can actually assert /DTACK any time after /FCS"); the data is taken
+  // at the strobes and posted when all four have settled. A write that
+  // cannot be posted yet (the one before it still waits for AXI) takes the
+  // path of slv_reg6[1]. slv_reg6[3] turns on the read-ahead line for card
+  // memory (see mpf_buf). Both power up as 0.
+  reg z3_write_early = 0;
+  reg z3_read_ahead = 0;
+  reg [31:0] z3_early_addr = 0;
+  reg [31:0] z3_early_data = 0;
+  reg [3:0]  z3_early_strobes = 0;
 
   reg [15:0] z3_din_high_s2;
   reg [15:0] z3_din_low_s2;
@@ -761,6 +776,21 @@ module MNTZorro_v0_1_S00_AXI
   reg z3addr_in_ram;
   reg z3addr_in_reg;
   reg z3addr_autoconfig;
+  // The decode of a cycle ahead of z3addr_in_ram, for the early write path
+  // and the read-ahead line. z3addr2 is the address as sampled one clock
+  // ago, so on the edge that sees /FCS fall it already holds the address of
+  // the new cycle. Card memory is what lies above the small windows of the
+  // main board (offsets from 0x10000) and the fast RAM board.
+  reg [31:0] z3_mem_low = 0;   // first address past the small windows; 0: not configured
+  wire       z3pre_main = (z3_mem_low != 0) && (z3addr2 >= z3_mem_low) && (z3addr2 < z3_ram_high);
+`ifdef VARIANT_Z3_FASTRAM
+  wire       z3pre_fast = (z3addr2 >= z3_fast_low) && (z3addr2 < z3_fast_high);
+`else
+  wire       z3pre_fast = 1'b0;
+`endif
+  // /FCS falls on this edge, on an address in card memory
+  wire       z3pre_mem_now = (znFCS_sync[1:0] == 2'b10) && (z3pre_main || z3pre_fast);
+  reg        z3pre_mem = 0;    // ... fell on the edge before
 
 `ifdef ZORRO3
   reg ZORRO3 = 1;
@@ -882,15 +912,27 @@ module MNTZorro_v0_1_S00_AXI
   assign ZORRO_NCINH = z_ovr?1'b1:1'b0; // inverse
   assign ZORRO_NSLAVE = (ZORRO_DOE & slaven)?1'b0:1'b1; // cannot gate by FCS for Z2
 `endif
+`ifdef ZORRO3
+  // DOE turns the data drivers and DTACK on at the pins. A read that the
+  // card can answer before DOE (the read-ahead line) would otherwise get
+  // both at the same instant, and the bus transceivers take longer to turn
+  // round than the DTACK transistor does to pull. While the card drives
+  // data, DTACK therefore waits until DOE has been seen up for a clock
+  // (zDOE_sync[1]): the drivers have been on for 10 to 20 ns by then.
+  // Writes do not drive data and keep DTACK from the DOE pin.
+  wire dtack_pin = dtack & (zDOE_sync[1] | ~(dataout_enable | dataout_z3));
+`else
+  wire dtack_pin = dtack;
+`endif
 `ifdef ZORRO_BUS_PROBE
   // bus probe experiment: DTACK straight from the data strobe pins while the
   // state machine has a memory write armed
   reg bp_gate_armed = 0;
   wire bp_gate_dtack = bp_gate_armed &&
                        !(ZORRO_NUDS && ZORRO_NLDS && ZORRO_NDS1 && ZORRO_NDS0);
-  assign ZORRO_NDTACK = (ZORRO_DOE & (dtack | bp_gate_dtack)) ?1'b1:1'b0;
+  assign ZORRO_NDTACK = (ZORRO_DOE & (dtack_pin | bp_gate_dtack)) ?1'b1:1'b0;
 `else
-  assign ZORRO_NDTACK = (ZORRO_DOE & dtack) ?1'b1:1'b0; // inverse, pull-down transistor on output
+  assign ZORRO_NDTACK = (ZORRO_DOE & dtack_pin) ?1'b1:1'b0; // inverse, pull-down transistor on output
 `endif
   wire [22:0] z3_addr_out = {data_z3_low16, 7'bZZZ_ZZZZ}; // FIXME this creates tri-cell warning?
   //wire [22:0] z3_addr_out = {data_z3_low16, 7'b111_1111}; // FIXME this creates tri-cell warning?
@@ -936,6 +978,7 @@ module MNTZorro_v0_1_S00_AXI
     znDS1_sync  <= {znDS1_sync[0],ZORRO_NDS1};
     znDS0_sync  <= {znDS0_sync[0],ZORRO_NDS0};
     znFCS_sync  <= {znFCS_sync[0],ZORRO_NFCS};
+    zDOE_sync   <= {zDOE_sync[0],ZORRO_DOE};
     znCFGIN_sync<= {znCFGIN_sync[1:0],ZORRO_NCFGIN};
 
     znRST_sync  <= {znRST_sync[0],ZORRO_NIORST};
@@ -993,6 +1036,7 @@ module MNTZorro_v0_1_S00_AXI
     z3addr_in_ram <= (z3addr >= z3_ram_low) && (z3addr < z3_ram_high);
 `endif
     z3addr_in_reg <= (z3addr >= z3_reg_low) && (z3addr < z3_reg_high);
+    z3pre_mem <= z3pre_mem_now;
 
     z3_ds0 <= ~znDS0_sync[1];
     z3_ds1 <= ~znDS1_sync[1];
@@ -1142,14 +1186,18 @@ module MNTZorro_v0_1_S00_AXI
   // value 4, big-endian RGB 4-4-4-4); firmware must not send it without.
   // Bit 28: slv_reg6[1] selects the Zorro III memory write path (see
   // z3_write_fast). A bitstream without it has one path and ignores the bit.
+  // Bit 27: slv_reg6[2] and slv_reg6[3] select the early write path and the
+  // read-ahead line (see z3_write_early).
 `ifdef ZORRO3
   localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h10000000;
+  localparam [31:0] MNTZORRO_CAP_Z3_EARLY       = 32'h08000000;
 `else
   localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h00000000;
+  localparam [31:0] MNTZORRO_CAP_Z3_EARLY       = 32'h00000000;
 `endif
   localparam [31:0] MNTZORRO_CAPABILITY_VALUE =
       (VCAP_DIAG_VARIANT_FASTRAM_2FE_BASE ? 32'h80000000 : 32'h00000000) |
-      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS;
+      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS | MNTZORRO_CAP_Z3_EARLY;
   // Raw sampler words immediately before the configured horizontal crop.
   // Host-visible direct-register offsets are 0x12e0 and 0x1300..0x13ff.
   localparam [15:0] VCAP_PRE_CROP_PROBE_META = 16'h02e0;
@@ -1285,9 +1333,13 @@ module MNTZorro_v0_1_S00_AXI
   localparam Z2_REGREAD_DTACK = 62;
   localparam Z3_RXPF_SERVE = 64;  // receive-window read-ahead: answer from the line
   localparam Z3_RD_DTACK = 66;    // Z3 read data is on the pins: assert DTACK
+  localparam Z3_WRITE_EARLY = 68;   // early write: DTACK is out, wait for the strobes
+  localparam Z3_WRITE_EARLY2 = 69;  // ... the strobes settle
+  localparam Z3_WRITE_EARLY3 = 71;  // ... and have settled
+  localparam Z3_WRITE_EARLY_POST = 74; // ... post the write
+  localparam Z3_WRITE_EARLY_B = 72; // early write: DTACK is out, the address has arrived
+  localparam Z3_MPF_SERVE = 73;     // read-ahead: the miss waits for the first beat of its line
 `ifdef ZORRO_BUS_PROBE
-  localparam Z3_WRITE_EARLY = 68;   // bus probe: DTACK is out, wait for the strobes
-  localparam Z3_WRITE_EARLY2 = 69;  // bus probe: post the write
   localparam Z3_WRITE_DELAY = 70;   // bus probe: DTACK later than the post
 `endif
   localparam Z2_WRITE_FINALIZE2 = 61;
@@ -1350,6 +1402,54 @@ module MNTZorro_v0_1_S00_AXI
   reg [20:0] rxpf_select = 0;  // eth_rx_frame_select the line was filled for
   reg [31:0] rxpf_last = 0;    // last window offset the line answered
   reg [3:0]  rxpf_idx = 0;     // beat the current cycle wants
+
+  /* Read-ahead for card memory (z3_read_ahead). A read of card memory was a
+   * single-beat AXI read, and its DDR round trip is 180 ns of the 636 ns a
+   * longword read takes on an A4000/060. A miss now asks DDR for a line of
+   * up to 16 longwords and answers its own cycle with the first; reads
+   * further up the line are answered from it. The longword after the last
+   * one answered is kept ready: when /FCS falls on its address, the data
+   * goes on the pins on that edge and DTACK follows on the next.
+   *
+   * A line holds what DDR held when it was read, and the ARM writes card
+   * memory too. What a line may answer:
+   *   - only addresses above the last one it answered. Reading an address
+   *     again, as a poll does, always goes to DDR, and the answers of a line
+   *     never come from an older moment than an answer before them;
+   *   - nothing after any write cycle to the card (card memory, window or
+   *     register), after any read of the card below board offset 0x10000
+   *     (registers and windows, whether the ARM or DDR answers it), or after
+   *     a change of the card's interrupt line: those are the ways the Amiga
+   *     tells the ARM to change memory or learns that it has;
+   *   - nothing MPF_MAX_AGE clocks after the line was asked for;
+   *   - nothing after a Zorro or fabric reset. */
+  localparam [11:0] MPF_MAX_AGE = 12'd1600;   // 16 us
+  reg [31:0] mpf_zbase = 0;    // bus address of beat 0
+  reg [31:0] mpf_zlast = 0;    // last bus address the line answered
+  reg [31:0] mpf_buf [0:15];
+  reg [4:0]  mpf_got = 0;      // beats landed
+  reg        mpf_valid = 0;    // the line may answer reads
+  reg [11:0] mpf_age = 0;      // clocks since the line was asked for
+  reg        mpf_hit = 0;      // the address latched at /FCS is in the line
+  reg [3:0]  mpf_hit_idx = 0;
+  reg [31:0] mpf_next_addr = 0; // the bus address after the last one answered,
+  reg [4:0]  mpf_next_idx = 0;  // its beat,
+  reg [31:0] mpf_next_data = 0; // its data,
+  reg        mpf_next_ok = 0;   // and whether the line may answer it
+  reg        mpf_served = 0;   // this cycle was answered from the line
+  wire [31:0] mpf_off = z3addr - mpf_zbase;
+  wire [4:0]  mpf_beats = (z3_mapped_addr[11:0] > 12'hfc0) ?
+                            (5'd16 - z3_mapped_addr[5:2]) : 5'd16;
+  wire       mpf_fresh = mpf_valid && z3_read_ahead && (mpf_age < MPF_MAX_AGE);
+  // /FCS falls on this edge for a read of the longword that is kept ready
+  wire       mpf_next_now = z3pre_mem_now && zREAD_sync[0] && mpf_next_ok && mpf_valid &&
+                            (z3addr2 == mpf_next_addr);
+  // What retires the line on this very edge without a state of its own: a
+  // hit on the same edge must not use what the registers still hold.
+  wire       mpf_retire_now = (axi_reg5[1] && zorro_interrupt_pulse != axi_reg5[0]) ||
+                              !z3_read_ahead;
+  reg        rd_fill_mem = 0;      // the read-ahead fill in flight is a memory line
+  reg        rd_req_fill_mem = 0;
 
   /* The m00 read port carries at most one transaction at a time, and its
    * state lives here rather than in zorro_state, so that leaving a Zorro
@@ -1424,9 +1524,6 @@ module MNTZorro_v0_1_S00_AXI
   reg [15:0] bp_control = 0;
   reg        bp_clear = 0;
   reg [3:0]  bp_delay_count = 0;
-  reg [31:0] bp_early_addr = 0;
-  reg [31:0] bp_early_data = 0;
-  reg [3:0]  bp_early_strobes = 0;
   wire       bp_run         = bp_control[0];
   wire [1:0] bp_class       = bp_control[3:2];
   wire       bp_gate        = bp_control[4];
@@ -1440,7 +1537,8 @@ module MNTZorro_v0_1_S00_AXI
   wire bp_class_hit =
       (bp_class == 2'd0) ? (bp_memory && (zorro_state == Z3_WRITE_PRE ||
                                           zorro_state == Z3_WRITE_EARLY)) :
-      (bp_class == 2'd1) ? (bp_memory && zorro_state == WAIT_READ_DMA_Z3) :
+      (bp_class == 2'd1) ? ((bp_memory && zorro_state == WAIT_READ_DMA_Z3) ||
+                            (zorro_state == Z3_ENDCYCLE && mpf_served)) :
                            slaven;
 
   reg        bp_fcs_d = 1;
@@ -2573,21 +2671,63 @@ module MNTZorro_v0_1_S00_AXI
         m00_axi_arvalid <= 0;           // accepted on this edge: exactly one request
         rd_out  <= 1;
         rd_fill <= rd_req_fill;
+        rd_fill_mem <= rd_req_fill_mem;
       end
       if (rd_out && m00_axi_rvalid) begin
         if (rd_fill && !rd_discard) begin
-          rxpf_buf[rxpf_got[3:0]] <= m00_axi_rdata;
-          rxpf_got <= rxpf_got + 1'b1;
+          if (rd_fill_mem) begin
+            mpf_buf[mpf_got[3:0]] <= m00_axi_rdata;
+            mpf_got <= mpf_got + 1'b1;
+          end else begin
+            rxpf_buf[rxpf_got[3:0]] <= m00_axi_rdata;
+            rxpf_got <= rxpf_got + 1'b1;
+          end
         end
         if (m00_axi_rlast) begin
-          if (rd_fill && rd_discard)
-            rxpf_valid <= 0;            // its beats were dropped: the line is empty
+          if (rd_fill && rd_discard) begin
+            // its beats were dropped: the line is empty
+            if (rd_fill_mem)
+              mpf_valid <= 0;
+            else
+              rxpf_valid <= 0;
+          end
           rd_out     <= 0;
           rd_fill    <= 0;
           rd_discard <= 0;
+          rd_fill_mem <= 0;
         end
       end
     end
+    if (!m00_axi_aresetn) begin
+      rd_fill_mem <= 0;
+      mpf_valid <= 0;
+    end
+`ifdef ZORRO3
+    // -- the read-ahead line for card memory (see mpf_buf) --
+    if (mpf_age != 12'hfff)
+      mpf_age <= mpf_age + 1'b1;
+    // The decode of an address anywhere up the line runs every clock: z3addr
+    // is zero outside a cycle. Z3_IDLE reads it two edges after /FCS fell.
+    mpf_hit <= mpf_fresh && (mpf_off[31:6] == 0) &&
+               ({1'b0, mpf_off[5:2]} < mpf_got) && (z3addr > mpf_zlast);
+    mpf_hit_idx <= mpf_off[5:2];
+    // The longword after the last one answered, kept ready between cycles.
+    // A state that answers a read moves mpf_next_idx and clears mpf_next_ok
+    // below; both settle long before the next /FCS.
+    mpf_next_data <= mpf_buf[mpf_next_idx[3:0]];
+    mpf_next_ok <= mpf_fresh && !mpf_next_idx[4] && (mpf_next_idx < mpf_got);
+    // What retires the line: a write cycle to the card, a register read, a
+    // change of the interrupt line (the test that updates it further down),
+    // and the read-ahead being turned off. Z3_IDLE retires it as well, where
+    // it recognises a register write or a read below card memory.
+    if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_WRITE_EARLY ||
+        zorro_state == Z3_WRITE_EARLY_B ||
+        zorro_state == Z3_REGWRITE_PRE || zorro_state == Z3_REGREAD_PRE ||
+        mpf_retire_now) begin
+      mpf_valid <= 0;
+      mpf_next_ok <= 0;
+    end
+`endif
     // Once posted, AW and W each stay valid until their own handshake,
     // independent of the Zorro bus state (including an Amiga reset).
     if (m00_axi_awvalid_z3 && m00_axi_awready)
@@ -2595,7 +2735,9 @@ module MNTZorro_v0_1_S00_AXI
     if (m00_axi_wvalid_z3 && m00_axi_wready)
       m00_axi_wvalid_z3 <= 0;
 
-    if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_REGWRITE_PRE ||
+    // any Zorro write retires the receive line, an early one included
+    if (zorro_state == Z3_WRITE_PRE || zorro_state == Z3_WRITE_EARLY_B ||
+        zorro_state == Z3_REGWRITE_PRE ||
         rxpf_select != eth_rx_frame_select)
       rxpf_valid <= 0;
 
@@ -2625,6 +2767,9 @@ module MNTZorro_v0_1_S00_AXI
           zorro_ram_read_request <= 0;
           zorro_ram_write_request <= 0;
           rxpf_valid <= 0;
+          mpf_valid <= 0;
+          mpf_next_ok <= 0;
+          z3_mem_low <= 0;
           // a read requested or in flight is not ours any more: drain and drop it
           if (m00_axi_arvalid || (rd_out && !(m00_axi_rvalid && m00_axi_rlast)))
             rd_discard <= 1;
@@ -2834,6 +2979,7 @@ module MNTZorro_v0_1_S00_AXI
             z3_ram_high  <= z3_ram_low + `Z3_SIZE_128MB;
             z3_reg_low   <= z3_ram_low + 'h1000;
             z3_reg_high  <= z3_ram_low + 'h2000;
+            z3_mem_low   <= z3_ram_low + 32'h10000;
           end
 
 `ifdef VARIANT_Z3_FASTRAM
@@ -3239,14 +3385,36 @@ module MNTZorro_v0_1_S00_AXI
         Z3_IDLE: begin
           dtack_counter <= 0;
           z3_cycle_lost <= 0;
+          mpf_served <= 0;
 
           if (z3_fcs_state==0) begin
             // falling edge of /FCS
 
+            // The early write path, on the first edge of the cycle:
+            // z3addr_in_ram and z3_mapped_addr are not there yet, z3pre_mem
+            // is. DTACK goes out now; DOE holds it back at the pin until data
+            // time, and the master samples it only after its strobes.
+            // A write that finds the port busy takes the fast path below,
+            // with the fast path's strobe timing.
+            if (z3_write_early && z3pre_mem && zorro_write && m00_write_can_post && !z_reset
+`ifdef ZORRO_BUS_PROBE
+                // the probe's own paths replace the firmware's
+                && !bp_early_ack && !bp_gate && bp_delay == 0
+`endif
+               ) begin
+              slaven <= 1;
+              dtack <= 1;
+              zorro_state <= Z3_WRITE_EARLY_B;
+            end else
             if (zorro_write && z3addr_in_reg) begin
               // FIXME doesn't support 32 bit access
               // write to register
               sdk_last_z3addr <= z3addr;
+              // every register write retires the read-ahead line; the
+              // doorbell and the interrupt acknowledge are answered here and
+              // never reach Z3_REGWRITE_PRE
+              mpf_valid <= 0;
+              mpf_next_ok <= 0;
               case (z3addr[15:0] & SDK_REG_OFFSET_MASK)
                 SDK_REG_DOORBELL: begin
                   if (m00_writes_drained && !z_reset) begin
@@ -3280,10 +3448,10 @@ module MNTZorro_v0_1_S00_AXI
 
 `ifdef ZORRO_BUS_PROBE
               // experiments, when the write can be posted the moment its
-              // strobes arrive: DTACK at once (DOE gates it at the pin), or
-              // DTACK from the strobe pins
+              // strobes arrive: DTACK two edges later than the early path
+              // has it, or DTACK from the strobe pins
               if ((bp_early_ack || bp_gate) && bp_memory && m00_write_can_post && !z_reset) begin
-                bp_early_addr <= `ARM_MEMORY_START + z3_mapped_addr;
+                z3_early_addr <= `ARM_MEMORY_START + z3_mapped_addr;
                 if (bp_early_ack)
                   dtack <= 1;
                 else
@@ -3301,6 +3469,12 @@ module MNTZorro_v0_1_S00_AXI
               data_z3_low16 <= default_data;
               dataout_z3 <= 1;
               slaven <= 1;
+              // every read below card memory retires the read-ahead line,
+              // those DDR answers included
+              if (!(|z3_mapped_addr[31:16])) begin
+                mpf_valid <= 0;
+                mpf_next_ok <= 0;
+              end
 
 `ifndef VARIANT_FW20
               if (z3_mapped_addr<'h2000)
@@ -3310,6 +3484,18 @@ module MNTZorro_v0_1_S00_AXI
 `else
               zorro_state <= Z3_READ_UPPER;
 `endif
+              // the read-ahead line holds this address, further up than the
+              // longword it keeps ready
+              if (mpf_hit && mpf_valid && !mpf_retire_now && |z3_mapped_addr[31:16]) begin
+                data_z3_hi16  <= {mpf_buf[mpf_hit_idx][7:0],   mpf_buf[mpf_hit_idx][15:8]};
+                data_z3_low16 <= {mpf_buf[mpf_hit_idx][23:16], mpf_buf[mpf_hit_idx][31:24]};
+                mpf_zlast <= z3addr;
+                mpf_next_addr <= z3addr + 32'd4;
+                mpf_next_idx <= {1'b0, mpf_hit_idx} + 5'd1;
+                mpf_next_ok <= 0;
+                mpf_served <= 1;
+                zorro_state <= Z3_RD_DTACK;
+              end
             end else begin
               // address not recognized
               slaven <= 0;
@@ -3318,6 +3504,21 @@ module MNTZorro_v0_1_S00_AXI
           end else begin
             // not in a cycle
             slaven <= 0;
+            // ... unless /FCS falls on this edge for the longword the
+            // read-ahead line keeps ready: its data goes on the pins now and
+            // Z3_RD_DTACK sets DTACK on the next edge.
+            if (mpf_next_now && !mpf_retire_now && !z_reset) begin
+              data_z3_hi16  <= {mpf_next_data[7:0],   mpf_next_data[15:8]};
+              data_z3_low16 <= {mpf_next_data[23:16], mpf_next_data[31:24]};
+              dataout_z3 <= 1;
+              slaven <= 1;
+              mpf_zlast <= mpf_next_addr;
+              mpf_next_addr <= mpf_next_addr + 32'd4;
+              mpf_next_idx <= mpf_next_idx + 5'd1;
+              mpf_next_ok <= 0;
+              mpf_served <= 1;
+              zorro_state <= Z3_RD_DTACK;
+            end
           end
         end
 
@@ -3389,16 +3590,26 @@ module MNTZorro_v0_1_S00_AXI
           end
         end
 
-`ifdef ZORRO_BUS_PROBE
-        // On these paths the master has its DTACK before the card has seen
-        // the strobes and may end the cycle at once, so the data is taken at
-        // the first strobe and posted one clock later, when every strobe's
-        // synchroniser has settled, whether or not /FCS is still low.
-        // Without a strobe there was no write.
+        // The early write path. DTACK went out before z3_mapped_addr was
+        // there; this is the first edge that can read it.
+        Z3_WRITE_EARLY_B: begin
+          z3_early_addr <= `ARM_MEMORY_START + z3_mapped_addr;
+          if (z3_cycle_over)
+            zorro_state <= Z3_IDLE;
+          else
+            zorro_state <= Z3_WRITE_EARLY;
+        end
+
+        // The master has its DTACK before the card has seen the strobes and
+        // may end the cycle once it has asserted them, so the data is taken
+        // at the first strobe. The strobes are read for two more edges: each
+        // has its own synchroniser and the two pairs of a longword can
+        // arrive apart. Without a strobe there was no write.
         Z3_WRITE_EARLY: begin
           if (z3_ds0||z3_ds1||z3_ds2||z3_ds3) begin
-            bp_early_data <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
-            bp_early_strobes <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+            z3_early_data <= {z3_din_low_s2[7:0], z3_din_low_s2[15:8], z3_din_high_s2[7:0], z3_din_high_s2[15:8]};
+            z3_early_strobes <= {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+            dtack <= 1;         // the probe's strobe-gated DTACK has none yet
             zorro_state <= Z3_WRITE_EARLY2;
           end else if (z3_cycle_over) begin
             zorro_state <= Z3_IDLE;
@@ -3406,15 +3617,34 @@ module MNTZorro_v0_1_S00_AXI
         end
 
         Z3_WRITE_EARLY2: begin
-          m00_axi_wstrb_z3 <= bp_early_strobes | {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
-          m00_axi_awaddr_z3 <= bp_early_addr;
-          m00_axi_wdata_z3 <= bp_early_data;
-          m00_axi_awvalid_z3 <= 1;
-          m00_axi_wvalid_z3 <= 1;
-          dtack <= 1;
-          zorro_state <= Z3_ENDCYCLE;
+          z3_early_strobes <= z3_early_strobes | {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+          zorro_state <= Z3_WRITE_EARLY3;
         end
-`endif
+
+        Z3_WRITE_EARLY3: begin
+          z3_early_strobes <= z3_early_strobes | {z3_ds0, z3_ds1, z3_ds2, z3_ds3};
+          zorro_state <= Z3_WRITE_EARLY_POST;
+        end
+
+        // The write is in z3_early_*, whatever the bus does now. It was
+        // taken up while the port was free; only a fabric reset in between
+        // makes this state wait. Z3_ENDCYCLE then finds the cycle over, or
+        // holds DTACK as for any other.
+        //
+        // An Amiga reset that arrives between the DTACK and this post takes
+        // the write with it. No cycle can come in between (the state machine
+        // answers none before the post), so the card is left as if the reset
+        // had come one write sooner.
+        Z3_WRITE_EARLY_POST: begin
+          if (m00_write_can_post) begin
+            m00_axi_wstrb_z3 <= z3_early_strobes;
+            m00_axi_awaddr_z3 <= z3_early_addr;
+            m00_axi_wdata_z3 <= z3_early_data;
+            m00_axi_awvalid_z3 <= 1;
+            m00_axi_wvalid_z3 <= 1;
+            zorro_state <= Z3_ENDCYCLE;
+          end
+        end
 
         Z3_WRITE_PRE2: begin
           // FIXME DMA temporarily disabled for FW2.0
@@ -3472,6 +3702,7 @@ module MNTZorro_v0_1_S00_AXI
               m00_axi_arburst <= 'h1; // INCR
               m00_axi_arvalid <= 1;
               rd_req_fill <= 1;
+              rd_req_fill_mem <= 0;
               rxpf_base   <= rxpf_rx_addr;
               rxpf_total  <= rxpf_beats;
               rxpf_got    <= 0;
@@ -3480,9 +3711,29 @@ module MNTZorro_v0_1_S00_AXI
               rxpf_idx    <= 0;
               zorro_state <= Z3_RXPF_SERVE;
             end
+          end else if (z3_read_ahead && |z3_mapped_addr[31:16]) begin
+            // card memory, a miss of the read-ahead line: ask for a new one
+            if (rd_idle) begin
+              m00_axi_araddr  <= `ARM_MEMORY_START + z3_mapped_addr;
+              m00_axi_arlen   <= mpf_beats - 1'b1;
+              m00_axi_arburst <= 'h1; // INCR
+              m00_axi_arvalid <= 1;
+              rd_req_fill <= 1;
+              rd_req_fill_mem <= 1;
+              mpf_zbase <= z3addr;
+              mpf_zlast <= z3addr;
+              mpf_next_addr <= z3addr + 32'd4;
+              mpf_next_idx <= 5'd1;
+              mpf_next_ok <= 0;
+              mpf_got   <= 0;
+              mpf_valid <= 1;
+              mpf_age   <= 0;
+              zorro_state <= Z3_MPF_SERVE;
+            end
           end else if (rd_idle) begin
             m00_axi_arlen   <= 'h0;
             m00_axi_arburst <= 'h0;
+            rd_req_fill_mem <= 0;
             if (z3_mapped_addr>='ha000 && z3_mapped_addr<'h10000)
               m00_axi_araddr  <= (`USB_BLOCK_STORAGE_ADDRESS - 32'ha000) + z3_mapped_addr;
             else
@@ -3513,6 +3764,27 @@ module MNTZorro_v0_1_S00_AXI
             // the fill ended (or a reset took it) without this beat: retire
             // the line so the retry misses instead of hitting it again
             rxpf_valid <= 0;
+            zorro_state <= WAIT_READ_DMA_Z3;
+          end
+        end
+
+        // A miss of the read-ahead line is answered by the first beat of its
+        // new line, on the edge the beat lands, as a single read would be.
+        Z3_MPF_SERVE: begin
+          if (z3_cycle_over) begin
+            zorro_state <= Z3_IDLE;
+          end else if (rd_out && rd_fill && rd_fill_mem && !rd_discard &&
+                       m00_axi_rvalid && mpf_got == 0) begin
+            data_z3_hi16  <= {m00_axi_rdata[7:0], m00_axi_rdata[15:8]};
+            data_z3_low16 <= {m00_axi_rdata[23:16], m00_axi_rdata[31:24]};
+            zorro_state <= Z3_RD_DTACK;
+          end else if (mpf_got != 0) begin
+            data_z3_hi16  <= {mpf_buf[0][7:0],   mpf_buf[0][15:8]};
+            data_z3_low16 <= {mpf_buf[0][23:16], mpf_buf[0][31:24]};
+            zorro_state <= Z3_RD_DTACK;
+          end else if (!mpf_valid || (!rd_out && !m00_axi_arvalid)) begin
+            // retired, or a reset took the fill before its first beat
+            mpf_valid <= 0;
             zorro_state <= WAIT_READ_DMA_Z3;
           end
         end
@@ -3606,7 +3878,13 @@ module MNTZorro_v0_1_S00_AXI
           // into the next amiga zorro cycle.
           // this is because we have a long rise time on our DTACK
           // output/1k pullup.
-          dtack_counter <= dtack_counter + 1'b1;
+          //
+          // The time counts from the moment DTACK can be at the pin. A read
+          // answered from the read-ahead line has its register set before
+          // DOE is up; counted from the register, a master with a late DOE
+          // would see a short DTACK or none.
+          if (zDOE_sync[1])
+            dtack_counter <= dtack_counter + 1'b1;
           if (dtack_counter >= dtack_timeout) begin
             dtack <= 0;
           end
@@ -4081,6 +4359,8 @@ module MNTZorro_v0_1_S00_AXI
     axi_reg5 <= slv_reg5[3:0]; // Amiga IRQ (bits 3:0 only are consumed)
     fastram_ready <= slv_reg6[0]; // issue #25: gate Z3 fast-RAM PIC on firmware readiness
     z3_write_fast_req <= slv_reg6[1]; // Zorro III memory write path, 1 = fast
+    z3_write_early <= slv_reg6[2];    // ... and the early path for card memory
+    z3_read_ahead <= slv_reg6[3];     // read-ahead line for card memory
 
     if (video_control_axi) begin
       video_control_data <= video_control_data_axi;

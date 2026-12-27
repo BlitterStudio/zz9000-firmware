@@ -10,12 +10,20 @@
  *   zz9k-busprobe verify               write bytes, words and longwords, at
  *                                      every alignment, into a bitmap on the
  *                                      card and read them back
- *   zz9k-busprobe mode [fast|safe]     show or set the firmware's write path
- *                                      (docs/configuration.md)
+ *   zz9k-busprobe mode [safe|fast|fastest]
+ *                                      show or set the firmware's Zorro III
+ *                                      level (docs/configuration.md)
+ *   zz9k-busprobe latency [n [max_gap_us [r]]]
+ *                                      time n register accesses (2000), each
+ *                                      after a random pause of up to
+ *                                      max_gap_us (300): writes, or with r
+ *                                      reads
+ *   zz9k-busprobe poke offset value    write a 16-bit word to a board
+ *                                      register, both in hexadecimal
  *
- * verify and mode need no probe. path words select the experimental write
- * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
- * the path that mode shows.
+ * verify, mode, latency and poke need no probe. path words select the
+ * experimental write paths: gate, early and delay=N (0 to 15 clocks). Without
+ * one the card uses the path that mode shows.
  *
  * Build: m68k-amigaos-gcc -O2 -m68020 -noixemul -o zz9k-busprobe zz9k-busprobe.c
  *
@@ -29,6 +37,8 @@
 #include <proto/expansion.h>
 #include <proto/intuition.h>
 #include <proto/Picasso96.h>
+#include <devices/timer.h>
+#include <proto/timer.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,8 +82,13 @@ struct Library *P96Base;
 static volatile UBYTE *board;
 static volatile UBYTE *regs;
 
-/* The write path the firmware reports: 1 fast, 0 safe, -1 when the card has
- * one path only. */
+static const char *mode_name(int level)
+{
+    return level == 3 ? "fastest" : level ? "fast" : "safe";
+}
+
+/* The level the firmware reports: 0 safe, 1 fast, 3 fastest, or -1 when the
+ * card has one write path only. */
 static int write_mode(void)
 {
     ULONG v;
@@ -82,13 +97,13 @@ static int write_mode(void)
     *(volatile UWORD *) (board + REG_CONFIG_KEY) = KEY_Z3_WRITE;
     v = *(volatile ULONG *) (board + REG_CONFIG_KEY);
     Permit();
-    return (v & 0xffff) == 1 ? (int) ((v >> 16) & 1) : -1;
+    return (v & 0xffff) == 1 ? (int) ((v >> 16) & 3) : -1;
 }
 
 static int mode(const char *want)
 {
     int now = write_mode();
-    int fast;
+    int level;
 
     if (now < 0)
     {
@@ -97,21 +112,27 @@ static int mode(const char *want)
     }
     if (want)
     {
-        fast = !strcmp(want, "fast");
-        if (!fast && strcmp(want, "safe"))
+        if (!strcmp(want, "safe"))
+            level = 0;
+        else if (!strcmp(want, "fast"))
+            level = 1;
+        else if (!strcmp(want, "fastest"))
+            level = 3;
+        else
         {
-            printf("usage: zz9k-busprobe mode [fast|safe]\n");
+            printf("usage: zz9k-busprobe mode [safe|fast|fastest]\n");
             return 10;
         }
-        *(volatile UWORD *) (board + REG_Z3_WRITE) = (UWORD) fast;
+        *(volatile UWORD *) (board + REG_Z3_WRITE) = (UWORD) level;
         now = write_mode();
-        if (now != fast)
+        if (now != level)
         {
-            printf("zz9k-busprobe: the card kept its write path\n");
+            printf("zz9k-busprobe: the card is at %s, not %s\n",
+                   mode_name(now), want);
             return 5;
         }
     }
-    printf("write path: %s\n", now ? "fast" : "safe");
+    printf("write path: %s\n", mode_name(now));
     return 0;
 }
 
@@ -126,6 +147,78 @@ static ULONG rd(ULONG off)
 static void control(UWORD value)
 {
     *(volatile UWORD *) (regs + BP_CONTROL) = value;
+}
+
+struct Device *TimerBase;
+
+/* How long a register access that the ARM answers takes, n times with a
+ * pause of up to max_gap_us without bus traffic before each: a write to the
+ * debug register, which does nothing, or a read of the firmware version. */
+static int latency(ULONG n, ULONG max_gap_us, int read)
+{
+    static const ULONG edges[11] = { 3, 5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560 };
+    struct timerequest tr;
+    struct EClockVal a, b;
+    ULONG hist[12];
+    ULONG freq, i, k, us, gap, seed = 20261227, lo = ~0UL, hi = 0, calib = ~0UL;
+    unsigned long long sum = 0;
+    volatile UWORD sink;
+
+    if (OpenDevice((CONST_STRPTR) TIMERNAME, UNIT_ECLOCK, (struct IORequest *) &tr, 0))
+    {
+        printf("zz9k-busprobe: no timer.device\n");
+        return 10;
+    }
+    TimerBase = tr.tr_node.io_Device;
+    memset(hist, 0, sizeof(hist));
+    freq = ReadEClock(&a);
+    Forbid();
+    for (i = 0; i < 64; i++)
+    {
+        ReadEClock(&a);
+        ReadEClock(&b);
+        if (b.ev_lo - a.ev_lo < calib)
+            calib = b.ev_lo - a.ev_lo;
+    }
+    for (i = 0; i < n; i++)
+    {
+        seed = seed * 1103515245UL + 12345UL;
+        gap = (ULONG) ((unsigned long long) ((seed >> 8) % (max_gap_us + 1)) * freq / 1000000UL);
+        ReadEClock(&a);
+        do
+            ReadEClock(&b);
+        while (b.ev_lo - a.ev_lo < gap);
+        ReadEClock(&a);
+        if (read)
+            sink = *(volatile UWORD *) (board + 0xc0);
+        else
+            *(volatile UWORD *) (board + 0xfc) = 0;
+        ReadEClock(&b);
+        us = (ULONG) ((unsigned long long) (b.ev_lo - a.ev_lo - calib) * 1000000UL / freq);
+        sum += us;
+        if (us < lo)
+            lo = us;
+        if (us > hi)
+            hi = us;
+        for (k = 0; k < 11 && us >= edges[k]; k++)
+            ;
+        hist[k]++;
+    }
+    Permit();
+    (void) sink;
+    CloseDevice((struct IORequest *) &tr);
+    printf("%lu register %s, a pause of up to %lu us before each\n", n, read ? "reads" : "writes", max_gap_us);
+    printf("us: mean %lu, shortest %lu, longest %lu (timer step %lu ns)\n", n ? (ULONG) (sum / n) : 0, lo, hi,
+           1000000000UL / freq);
+    for (k = 0; k < 12; k++)
+        if (hist[k])
+        {
+            if (k < 11)
+                printf("  under %4lu us: %lu\n", edges[k], hist[k]);
+            else
+                printf("  longer:        %lu\n", hist[k]);
+        }
+    return 0;
 }
 
 static const char *const class_names[4] = { "memory writes", "memory reads", "every answered cycle", "reserved" };
@@ -357,7 +450,7 @@ static int verify(void)
         else
         {
             if (write_mode() >= 0)
-                printf("write path: %s\n", write_mode() ? "fast" : "safe");
+                printf("write path: %s\n", mode_name(write_mode()));
             /* a probe experiment replaces or delays that path */
             if (rd(BP_CAPABILITY) == BP_MAGIC && (rd(BP_CONTROL) & BP_PATH))
                 print_control(rd(BP_CONTROL));
@@ -401,6 +494,15 @@ int main(int argc, char **argv)
         return verify();            /* any bitstream: it tests the path in use */
     if (argc >= 2 && !strcmp(argv[1], "mode"))
         return mode(argc >= 3 ? argv[2] : NULL);
+    if (argc >= 2 && !strcmp(argv[1], "latency"))
+        return latency(argc >= 3 ? strtoul(argv[2], NULL, 10) : 2000, argc >= 4 ? strtoul(argv[3], NULL, 10) : 300,
+                       argc >= 5 && argv[4][0] == 'r');
+    if (argc == 4 && !strcmp(argv[1], "poke"))
+    {
+        /* a 16-bit write to a card register, for firmware diagnostics */
+        *(volatile UWORD *) (board + strtoul(argv[2], NULL, 16)) = (UWORD) strtoul(argv[3], NULL, 16);
+        return 0;
+    }
     if (rd(BP_CAPABILITY) != BP_MAGIC)
     {
         printf("zz9k-busprobe: this bitstream has no bus probe (0x%08lx)\n", rd(BP_CAPABILITY));
@@ -429,7 +531,7 @@ int main(int argc, char **argv)
     else
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify |\n"
-               "       mode [fast|safe]]\n"
+               "       mode [safe|fast|fastest]]\n"
                "path: gate early delay=0..15\n");
         rc = 10;
     }

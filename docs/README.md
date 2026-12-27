@@ -55,6 +55,7 @@ and programs that use the card.
 | [ahi-recording-protocol.md](ahi-recording-protocol.md) | The ZZ9000AX recording ring and its protocol. |
 | [native-p96-pip.md](native-p96-pip.md) | The Picasso96 PIP overlay plane. |
 | [scanout-format.md](scanout-format.md) | The scan-out format override: showing a 16-bit RTG screen as big-endian RGB 4-4-4-4 with `REG_ZZ_SCANOUT_FORMAT`. |
+| [async-blit.md](async-blit.md) | Drawing after the acknowledge with `REG_ZZ_BLITTER_ASYNC`: the queued blits, their order, and what a driver must do before the 68k touches a bitmap. |
 | [p2d-mask.md](p2d-mask.md) | The planar-to-direct blit ops `OP_P2D` and `OP_P2D_MASK`: GFXData fields, source layout and the mask plane. |
 | [transparent-blit.md](transparent-blit.md) | The rectangle copy `OP_COPYRECT_TRANSPARENT`, which skips the source pixels of one colour: detection and GFXData fields. |
 | [usb-proxy-protocol.md](usb-proxy-protocol.md) | The USB proxy protocol, version 2. |

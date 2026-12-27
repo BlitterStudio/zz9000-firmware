@@ -9,15 +9,16 @@ WINDOW_COPY_TARGET := $(BUILD_DIR)/aar_window_copy_test
 WINDOW_COPY_SRCS := aar_window_copy_test.c $(SRC_DIR)/surface_allocator.c $(SRC_DIR)/sdk_smp_lock.c
 WINDOW_COPY_HEADERS := aar_window_copy.h aar_card_scale.h l2_maint.h memorymap.h surface_allocator.h sdk_smp_lock.h
 SCANOUT_BLANK_TARGET := $(BUILD_DIR)/scanout_blank_test
+BLIT_QUEUE_TARGET := $(BUILD_DIR)/blit_queue_test
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -I$(SRC_DIR)
 WARNINGS := -Wall -Wextra -Wno-int-to-pointer-cast -Wno-unused-parameter
 WARNINGS += -Wno-implicit-fallthrough -Wno-type-limits -Wno-unused-but-set-variable
 LDLIBS := -lm
 
-.PHONY: test bench window-copy scanout-blank clean
+.PHONY: test bench window-copy scanout-blank blit-queue clean
 
-test: $(TARGET) window-copy scanout-blank
+test: $(TARGET) window-copy scanout-blank blit-queue
 	$(TARGET)
 	$(PYTHON) pitch_contract_test.py
 
@@ -41,6 +42,13 @@ scanout-blank: $(SCANOUT_BLANK_TARGET)
 $(SCANOUT_BLANK_TARGET): scanout_blank_test.c $(SRC_DIR)/scanout_blank.h $(SRC_DIR)/zz_regs.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -o $@ scanout_blank_test.c $(LDLIBS)
+
+blit-queue: $(BLIT_QUEUE_TARGET)
+	$(BLIT_QUEUE_TARGET)
+
+$(BLIT_QUEUE_TARGET): blit_queue_test.c $(SRC_DIR)/blit_queue.h $(SRC_DIR)/gfx.h $(SRC_DIR)/scanout_blank.h $(SRC_DIR)/zz_regs.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -o $@ blit_queue_test.c
 
 clean:
 	rm -rf $(BUILD_DIR)

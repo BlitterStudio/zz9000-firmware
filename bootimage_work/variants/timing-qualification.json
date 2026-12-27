@@ -3,18 +3,18 @@
   "variants": {
     "zorro3-aga": {
       "bitstream": "bootimage_work/variants/zz9000_ps_wrapper-zorro3-aga.bit",
-      "sha256": "c2063f4c4c30593fd89581501a3506cf5c85ca541373f5db4862cf3f09103834",
-      "source_revision": "d964d49dbf6d99a419e63eca5aa5f87bbc4720e8",
-      "build_id": "d964d49d",
+      "sha256": "fe3f85a429ba1675c59b5835aeb246aa39ccd80640b25a0700d5416561455d34",
+      "source_revision": "d0d4e203a8cc8a323ce54bc23b16cadc67bcbbd1",
+      "build_id": "d0d4e203",
       "placement_directive": "Default",
       "rasterix_stencil": true,
       "pixel_slack_ns": {
-        "setup": 0.207,
-        "hold": 0.013
+        "setup": 0.392,
+        "hold": 0.008
       },
       "overall_slack_ns": {
-        "setup": 0.207,
-        "hold": 0.013
+        "setup": 0.183,
+        "hold": 0.008
       },
       "i2s_slack_ns": {
         "setup": 1.099
@@ -27,18 +27,18 @@
     },
     "zorro3": {
       "bitstream": "bootimage_work/zz9000_ps_wrapper.bit",
-      "sha256": "7f5dc91dffee5aa2e39d8dd156e31e8fd3356c3e724c5d64e4f0dad3bcdd57d8",
-      "source_revision": "85f3890c0f38bbe97ae2d4ce5db9473d792ed430",
-      "build_id": "85f3890c",
-      "placement_directive": "Default",
+      "sha256": "433c3540422eea43a7d338baacb27f60a7582f2070298601eee6d0cab16f5158",
+      "source_revision": "d0d4e203a8cc8a323ce54bc23b16cadc67bcbbd1",
+      "build_id": "d0d4e203",
+      "placement_directive": "ExtraNetDelay_high",
       "rasterix_stencil": true,
       "pixel_slack_ns": {
-        "setup": 0.346,
-        "hold": 0.019
+        "setup": 0.214,
+        "hold": 0.014
       },
       "overall_slack_ns": {
-        "setup": 0.184,
-        "hold": 0.012
+        "setup": 0.191,
+        "hold": 0.014
       },
       "i2s_slack_ns": {
         "setup": 1.099
