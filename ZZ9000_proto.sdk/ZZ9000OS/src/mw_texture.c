@@ -913,7 +913,26 @@ static void mw_mip_fill(uint32_t *dst, uint32_t w, uint32_t x0, uint32_t y0,
     for (y = y0; y < y1; ++y) {
         uint32_t sy0 = y * 2U;
         uint32_t sy1 = sy0 + 1U < ph ? sy0 + 1U : sy0;
-        for (x = x0; x < x1; ++x) {
+        x = x0;
+#if defined(__ARM_NEON)
+        /* Eight texels from sixteen of each source row, (sum + 2) / 4 per
+         * channel.  A level of a source wider than one column has both
+         * columns of every texel inside the source. */
+        if (pw > 1U) {
+            for (; x + 8U <= x1; x += 8U) {
+                uint8x16x4_t upper = vld4q_u8((const uint8_t *)(src + (size_t)sy0 * pw + x * 2U));
+                uint8x16x4_t lower = vld4q_u8((const uint8_t *)(src + (size_t)sy1 * pw + x * 2U));
+                uint8x8x4_t out;
+                unsigned c;
+
+                for (c = 0U; c < 4U; ++c)
+                    out.val[c] = vrshrn_n_u16(vpadalq_u8(vpaddlq_u8(upper.val[c]),
+                                                         lower.val[c]), 2);
+                vst4_u8((uint8_t *)(dst + (size_t)y * w + x), out);
+            }
+        }
+#endif
+        for (; x < x1; ++x) {
             uint32_t sx0 = x * 2U;
             uint32_t sx1 = sx0 + 1U < pw ? sx0 + 1U : sx0;
             uint32_t p00 = src[sy0 * pw + sx0];

@@ -32,6 +32,7 @@ typedef struct mw_texture {
     uint16_t wrap_t;
     uint8_t  generate_mipmap;
     uint8_t  stale; /* 1: levels above the base are not known to be the regeneration of the base level held by the rasterizer */
+    uint8_t  upload_lost; /* 1: an upload failed; the rasterizer's levels may hold old texels */
     uint8_t  valid;
     uint8_t  max_level;
     /* GL 1.3 targets and sampler state.  A cube map is six entries with the

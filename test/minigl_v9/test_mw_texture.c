@@ -1132,8 +1132,78 @@ static void test_internal_format_class_store(void)
     printf("PASS: test_internal_format_class_store\n");
 }
 
+/* Every generated level is the 2 x 2 average, rounded to nearest, of the level
+ * above, an edge row or column repeating.  Checked against arithmetic of its
+ * own, so a vectorised filter is held to the same values. */
+static void assert_box_chain(const mw_texture *t)
+{
+    uint32_t level;
+
+    for (level = 1U; level < MW_MAX_MIP_LEVELS && t->pixels[level]; ++level) {
+        uint32_t pw = t->widths[level - 1U], ph = t->heights[level - 1U];
+        uint32_t w = t->widths[level], h = t->heights[level];
+        uint32_t x, y, shift;
+
+        assert(w == (pw > 1U ? pw / 2U : 1U) && h == (ph > 1U ? ph / 2U : 1U));
+        for (y = 0U; y < h; ++y)
+            for (x = 0U; x < w; ++x) {
+                uint32_t x1 = 2U * x + 1U < pw ? 2U * x + 1U : 2U * x;
+                uint32_t y1 = 2U * y + 1U < ph ? 2U * y + 1U : 2U * y;
+                const uint32_t *src = t->pixels[level - 1U];
+                uint32_t want = 0U;
+
+                for (shift = 0U; shift < 32U; shift += 8U) {
+                    uint32_t sum = ((src[2U * y * pw + 2U * x] >> shift) & 255U) +
+                                   ((src[2U * y * pw + x1] >> shift) & 255U) +
+                                   ((src[y1 * pw + 2U * x] >> shift) & 255U) +
+                                   ((src[y1 * pw + x1] >> shift) & 255U);
+
+                    want |= ((sum + 2U) / 4U) << shift;
+                }
+                assert(t->pixels[level][y * w + x] == want);
+            }
+    }
+    assert(t->widths[level - 1U] == 1U && t->heights[level - 1U] == 1U);
+}
+
+static void test_mipmap_box_filter(void)
+{
+    static const uint32_t sizes[][2] = {
+        { 64, 32 }, { 40, 24 }, { 33, 9 }, { 17, 17 }, { 1, 64 },
+        { 64, 1 }, { 48, 2 }, { 2, 48 }, { 19, 1 },
+    };
+    mw_texture_manager tm;
+    unsigned i, round;
+
+    mw_texmgr_init(&tm);
+    for (i = 0U; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        uint32_t name = 100U + i, w = sizes[i][0], h = sizes[i][1];
+        mw_texture *t;
+
+        random_bytes(g_data, w * h * 4U);
+        assert(mw_texmgr_param(&tm, name, 0x8191U, 1U, 0.0f));
+        put_image(&tm, name, 0U, 0x1908U, w, h, 0x1908U, g_data, w * h * 4U, NULL, 0U);
+        t = mw_texmgr_find(&tm, name);
+        assert_box_chain(t);
+        /* A rectangle refreshes just the texels that depend on it. */
+        for (round = 0U; round < 20U; ++round) {
+            uint32_t x = rnd() % w, y = rnd() % h;
+            uint32_t sw = 1U + rnd() % (w - x), sh = 1U + rnd() % (h - y);
+            mw_mip_update update;
+
+            random_bytes(g_data, sw * sh * 4U);
+            assert(put_sub(&tm, name, 0U, x, y, sw, sh, 0x1908U, g_data, sw * sh * 4U,
+                           NULL, 0U, &update));
+            assert_box_chain(t);
+        }
+    }
+    mw_texmgr_destroy(&tm);
+    printf("PASS: test_mipmap_box_filter\n");
+}
+
 int main(void)
 {
+    test_mipmap_box_filter();
     test_texture_image_raw_rgba8();
     test_luminance_ubyte_decode();
     test_internal_format_class_store();

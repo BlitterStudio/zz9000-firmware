@@ -514,7 +514,10 @@ Zorro bus. With a `minigl.library` that supports it, a program calls
 `GL_UNSIGNED_SHORT_5_6_5` and a pixel pointer into card memory. The library
 then sends the card a reference
 ([`MW_TEXTURE_SPAN`](minigl-v29-zz9000-transport.md#57-texture-sub-image-from-card-memory-mw_texture_span))
-and the card reads the pixels from its own memory. There is no new call.
+and the card reads the pixels from its own memory. There is no new call. Only
+`glTexSubImage2D` on a level that is already defined does this:
+`glTexImage2D` always copies the pixels over the bus, so define the textures
+once and update them after that.
 
 A program can rely on this:
 

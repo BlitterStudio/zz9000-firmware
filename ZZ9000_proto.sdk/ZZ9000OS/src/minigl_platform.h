@@ -24,6 +24,13 @@ void minigl_platform_fifo_write(void *context, uint32_t offset, uint32_t value);
 void minigl_platform_fifo_write_words(void *context, const uint32_t *words,
                                       uint32_t count);
 void minigl_platform_cache_clean(void *context, uintptr_t address, size_t bytes);
+/* Before this core reads card memory that the other core or the host wrote:
+ * write back and drop its cached lines of exactly these bytes. */
+void minigl_platform_cache_refresh(uintptr_t address, size_t bytes);
+#if defined(MINIGL_HOST_TEST)
+/* Observes minigl_platform_cache_refresh (NULL: nothing to observe). */
+void minigl_platform_test_set_refresh_hook(void (*hook)(uintptr_t address, size_t bytes));
+#endif
 void minigl_platform_cache_invalidate(void *context, uintptr_t address,
                                       size_t bytes);
 

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "minigl_platform.h"
 #include <stddef.h>
+#include "memorymap.h"
 #include "rix_drv.h"
 
 
@@ -202,6 +203,29 @@ void minigl_platform_cache_clean(void *context, uintptr_t address, size_t bytes)
 #else
     (void)address;
     (void)bytes;
+#endif
+}
+
+#if defined(MINIGL_HOST_TEST)
+static void (*g_refresh_hook)(uintptr_t address, size_t bytes);
+
+void minigl_platform_test_set_refresh_hook(void (*hook)(uintptr_t address, size_t bytes))
+{
+    g_refresh_hook = hook;
+}
+#endif
+
+void minigl_platform_cache_refresh(uintptr_t address, size_t bytes)
+{
+#if defined(MINIGL_HOST_TEST)
+    if (g_refresh_hook)
+        g_refresh_hook(address, bytes);
+#else
+    /* A clean also invalidates, except in the module for P96 VRAM, which
+     * it only writes back. */
+    minigl_platform_cache_clean(NULL, address, bytes);
+    if (address < Z3_P96_VRAM_END)
+        minigl_platform_cache_invalidate(NULL, address, bytes);
 #endif
 }
 

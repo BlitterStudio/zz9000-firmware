@@ -729,7 +729,14 @@ int mw_service_poll(void)
     else
         (void)minigl_raster_service_wait_blocks();
 
-    g_doorbell_pending = 0;
+    /* The doorbell can arrive after the worker has already taken the operation
+     * it announced. Taking the doorbell is still a step: a poll without
+     * progress parks the worker in WFE, and the host's next request would wait
+     * until something else wakes it. */
+    if (g_doorbell_pending) {
+        g_doorbell_pending = 0;
+        work_done = 1;
+    }
     mw_wire_st32(&g_ctrl->firmware_heartbeat, mw_wire_ld32(&g_ctrl->firmware_heartbeat) + 1U);
 #if defined(ZZM_MINIGL_DRAW_CACHE_PROFILE)
     minigl_profile_set_enabled(g_status != NULL);
@@ -933,8 +940,10 @@ int mw_service_poll(void)
                                                            req_bytes, 0);
 #endif
                         uint32_t reply_written = 0;
-                        uint32_t status = mw_host_request(c, g_reply_ptr, req_bytes,
-                                                          span, span_total, &reply_written);
+                        uint32_t status = req_id == MW_TEXTURE_SPAN ?
+                            mw_host_texture_span(c, g_reply_ptr, req_bytes, span, span_total) :
+                            mw_host_request(c, g_reply_ptr, req_bytes, span, span_total,
+                                            &reply_written);
                         mw_wire_st32(&g_ctrl->op_status, status);
                         mw_wire_st32(&g_ctrl->op_reply_bytes, reply_written);
 

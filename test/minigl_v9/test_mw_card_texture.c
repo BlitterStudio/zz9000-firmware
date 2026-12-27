@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "minigl_raster.h"
+#include "minigl_platform.h"
 #include "mw_ctx.h"
 #include "mw_host.h"
 #include "mw_service.h"
@@ -162,11 +163,7 @@ static void span_request(uint8_t request[44], uint32_t name, const struct rect *
 static uint32_t span_call(mw_ctx *c, uint8_t request[44], uint32_t bytes, uint8_t *span,
                           uint32_t span_bytes)
 {
-    uint32_t reply_bytes = 99U;
-    uint32_t status = mw_host_request(c, request, bytes, span, span_bytes, &reply_bytes);
-
-    assert(status != MW_STATUS_OK || reply_bytes == 0U);
-    return status;
+    return mw_host_texture_span(c, request, bytes, span, span_bytes);
 }
 
 static void span_update(mw_ctx *c, uint32_t name, const struct rect *r, uint32_t seed)
@@ -559,6 +556,52 @@ static void test_rejections_change_nothing(void)
     printf("PASS: test_rejections_change_nothing\n");
 }
 
+/* The cache lines the card drops before reading: the rows of the rectangle and
+ * nothing between or around them. */
+static struct {
+    uintptr_t address;
+    size_t bytes;
+} g_refreshed[32];
+static unsigned g_refresh_count;
+
+static void record_refresh(uintptr_t address, size_t bytes)
+{
+    assert(g_refresh_count < sizeof(g_refreshed) / sizeof(g_refreshed[0]));
+    g_refreshed[g_refresh_count].address = address;
+    g_refreshed[g_refresh_count].bytes = bytes;
+    ++g_refresh_count;
+}
+
+static void test_source_rows_are_read_fresh(void)
+{
+    static const struct rect part = { 4, 2, 7, 5, 3, 2, 40 };
+    static const struct rect rows = { 0, 1, 16, 6, 0, 1, 0 }; /* pitch is the row */
+    mw_ctx *c = mw_host_create(SCREEN, SCREEN);
+
+    assert(c);
+    define_texture(c, TEX, GL_RGB_, 16, 8, 0, 1);
+    minigl_platform_test_set_refresh_hook(record_refresh);
+
+    g_refresh_count = 0U;
+    span_update(c, TEX, &part, 2U);
+    assert(g_refresh_count == part.height);
+    for (unsigned row = 0U; row < part.height; ++row) {
+        assert(g_refreshed[row].address ==
+               (uintptr_t)(g_card + (part.src_y + row) * rect_pitch(&part) + part.src_x * 2U));
+        assert(g_refreshed[row].bytes == part.width * 2U);
+    }
+
+    g_refresh_count = 0U;
+    span_update(c, TEX, &rows, 2U);
+    assert(g_refresh_count == 1U);
+    assert(g_refreshed[0].address == (uintptr_t)(g_card + rect_pitch(&rows)));
+    assert(g_refreshed[0].bytes == (size_t)rows.height * rows.width * 2U);
+
+    minigl_platform_test_set_refresh_hook(NULL);
+    mw_host_destroy(c);
+    printf("PASS: test_source_rows_are_read_fresh\n");
+}
+
 /* The host's side of the transport. */
 static volatile ZZ9KMiniGLControlBlockV9 *g_ctrl;
 static uint32_t g_op_seq;
@@ -670,6 +713,31 @@ static void test_service_requests(void)
     assert(mw_texmgr_find(&d->texmgr, TEX)->pixels[0][1U * 16U + 2U] ==
            expand565(pattern(1U, 2U, 1U)));
 
+    /* Only the operation with a checked card span takes the request. Through the
+     * generic request operation, or the generic host entry, the request buffer
+     * would be taken for the source. */
+    {
+        static const struct rect texel = { 0, 0, 1, 1, 0, 0, 0 };
+        uint32_t before = mw_texmgr_find(&c->texmgr, TEX)->pixels[0][0];
+        uint32_t reply_bytes = 0U;
+
+        span_request(reply_area(), TEX, &texel);
+        post_op(5U, handle, 44U, 0U, 1024U);
+        assert(finish_op() == MW_STATUS_INVALID);
+        assert(mw_texmgr_find(&c->texmgr, TEX)->pixels[0][0] == before);
+        assert(mw_host_request(c, reply_area(), 44U, g_card, 2U, &reply_bytes) ==
+               MW_STATUS_INVALID);
+        assert(mw_texmgr_find(&c->texmgr, TEX)->pixels[0][0] == before);
+        assert(c->error == 0U);
+    }
+
+    /* The doorbell of an operation the worker has already taken is still a
+     * step, or the worker would wait in WFE for the next request. */
+    mw_service_doorbell();
+    assert(mw_service_poll() != 0);
+    assert(!mw_service_has_work());
+    assert(mw_service_poll() == 0);
+
     /* The card keeps no reference to the source. */
     memset(g_card + CARD_OFFSET, 0, span_bytes);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(2U, 0U, 0U)));
@@ -706,6 +774,7 @@ int main(void)
     test_matches_wire_on_attached_texture();
     test_rejections_change_nothing();
     test_feature_bit();
+    test_source_rows_are_read_fresh();
     test_service_requests();
     printf("All MiniGL card texture tests PASSED!\n");
     return 0;

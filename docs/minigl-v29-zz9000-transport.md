@@ -434,8 +434,12 @@ fill one while the ARM consumes the other:
 - With no outstanding writes, acknowledgement is immediate. It never waits
   for ARM polling, service or acknowledgement.
 - The FPGA sets `MNTZORRO_STATUS_SDK_DOORBELL` when it acknowledges the write.
-- Core 0 calls the module host doorbell and publishes work to core 1.
-- Core 1 runs the registered worker; packet parsing stays on core 1.
+- Core 0 calls the module host doorbell and publishes work to core 1. It then
+  sends an event, so a worker waiting in WFE looks at the ring at once.
+- Core 1 runs the registered worker; packet parsing stays on core 1. An idle
+  worker polls the ring without sleeping. It waits in WFE only after a step
+  that had to wait for RasterIX, and a doorbell for work it has already taken
+  does not count as such a step.
 
 ### 4.4 Accepted and retired packets
 
@@ -961,7 +965,8 @@ rendering without a full colour clear.
 a video picture that a media session wrote to a shared buffer. The pixels do
 not cross the Zorro bus. It is sent with Op 6 like `MW_CAPTURE`: `op_arg1` is
 the request size, `op_arg2` the board offset of the source span and `op_arg3`
-the span length in bytes. The request is 11 big-endian words (44 bytes):
+the span length in bytes. Op 6 is the only way in: it checks the span, and the
+card refuses the id on Op 5. The request is 11 big-endian words (44 bytes):
 
 | Word | Field | Value |
 |---|---|---|
@@ -986,14 +991,21 @@ MUST leave the pixels unchanged until the request returns, and MUST push them
 out of the 68k data cache before sending it if the 68k wrote them. An empty
 rectangle (width or height 0) changes nothing.
 
-The card checks, and on failure leaves the texture unchanged:
+The library sends the request only for `glTexSubImage2D` on a level that is
+already defined. `glTexImage2D` always copies the pixels in packets: defining
+and then updating by reference would not be one step.
+
+The card checks the request before it writes anything. A request that fails a
+check (`UNAVAILABLE` or `INVALID`) leaves the texture unchanged. `FAILED` comes
+after the checks, from an allocation or upload during the update, and as with
+`MW_TEXTURE_SUB_RAW` some copies may then hold the new texels:
 
 | `op_status` | Cause |
 |---|---|
 | `UNAVAILABLE` | Unknown context, or the span is not inside the card memory the transport may read (the `MW_CAPTURE` check) |
 | `INVALID` | Request size, format or level; `pitch < 2 * (src_x + width)`; the source rectangle does not lie inside the span |
 | `INVALID` | No 2D texture of that name with a level 0, or the rectangle lies outside the level. The context also records `GL_INVALID_OPERATION`, as the wire command does |
-| `FAILED` | A copy could not be updated (allocation or RasterIX upload) |
+| `FAILED` | A copy could not be updated (allocation or RasterIX upload); the texture may be partly updated, and a redefinition or another update of it is needed |
 
 ## 6. Context lifecycle and resource ownership
 

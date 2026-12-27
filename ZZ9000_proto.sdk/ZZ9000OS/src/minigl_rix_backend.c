@@ -2275,12 +2275,17 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         backend_touch_texture(backend, texture);
         return 1;
     }
-    texture_resample(scaled, out_width, out_height, rgba, width, height);
+    /* A level stored at its own size needs no resampled copy: the resampler
+     * divides per texel, in software on the Cortex-A9. */
+    if (width != out_width || height != out_height)
+        texture_resample(scaled, out_width, out_height, rgba, width, height);
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                     (uint8_t)level);
     bytes = (uint32_t)out_width * out_height * 2U;
     if (offset == UINT32_MAX || bytes / 2U > UINT32_MAX - offset ||
-        !backend_write_texture(backend, texture, offset, scaled, bytes / 2U))
+        !backend_write_texture(backend, texture, offset,
+                               width != out_width || height != out_height ? scaled : rgba,
+                               bytes / 2U))
         return 0;
     {
         uint16_t bit = (uint16_t)(1U << level);
@@ -2411,6 +2416,20 @@ void minigl_rix_backend_sync_face(MiniGLRixBackend *backend, uint32_t id, uint8_
     texture->gl13_sampler = unsupported ? 1U : 0U;
     texture->gl13_class = klass;
     texture->lod = *lod;
+}
+
+int minigl_rix_backend_holds_level(const MiniGLRixBackend *backend, uint32_t id, int cube,
+                                   uint8_t face, uint16_t level)
+{
+    const MiniGLRixTexture *texture =
+        backend == NULL ? NULL :
+        cube ? backend_texture_face((MiniGLRixBackend *)backend, id, face) :
+               backend_texture((MiniGLRixBackend *)backend, id);
+    uint16_t bit = level < 16U ? (uint16_t)(1U << level) : 0U;
+
+    /* A name without an image here is uploaded whole when a draw binds it. */
+    return texture == NULL || (texture->required_levels & bit) == 0U ||
+           (texture->levels & bit) != 0U;
 }
 
 static int backend_allocate_pages_without_drain(MiniGLRixBackend *backend,
@@ -2570,11 +2589,20 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
                                     (uint8_t)level);
     if (offset == UINT32_MAX)
         return 0;
-    for (row = 0U; row < height; ++row)
+    if (width == level_width) {
+        /* Whole rows follow each other in both images: one write, which
+         * cleans a page at a time. */
         if (!backend_write_texture(backend, texture,
-            offset + (uint32_t)(yoffset + row) * level_width + xoffset,
-            rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
+                offset + (uint32_t)yoffset * level_width,
+                rgba + (size_t)yoffset * source_width, (uint32_t)width * height))
             return 0;
+    } else {
+        for (row = 0U; row < height; ++row)
+            if (!backend_write_texture(backend, texture,
+                offset + (uint32_t)(yoffset + row) * level_width + xoffset,
+                rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
+                return 0;
+    }
     if (!texture_level_resampled(texture, (uint8_t)level)) {
         uint8_t loss = (width == level_width && height == level_height) ?
                        0U : texture->level_input_loss[level];

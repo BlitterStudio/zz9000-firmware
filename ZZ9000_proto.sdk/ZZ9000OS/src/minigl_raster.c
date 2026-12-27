@@ -7380,8 +7380,18 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
         const uint32_t *src_row = rgba_pixels +
             (size_t)(yoffset + y) * image->width + xoffset;
         if (internal_rgb) {
-            uint32_t x;
-            for (x = 0; x < width; ++x)
+            uint32_t x = 0U;
+#if defined(__ARM_NEON)
+            /* Video frames: the module builds at -O2, which leaves this
+             * loop scalar. */
+            for (; x + 8U <= width; x += 8U) {
+                uint32x4_t opaque = vdupq_n_u32(0xffU);
+
+                vst1q_u32(dst_row + x, vorrq_u32(vld1q_u32(src_row + x), opaque));
+                vst1q_u32(dst_row + x + 4U, vorrq_u32(vld1q_u32(src_row + x + 4U), opaque));
+            }
+#endif
+            for (; x < width; ++x)
                 dst_row[x] = src_row[x] | 0xffU;
         } else {
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
@@ -7403,6 +7413,19 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                           texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
     return 1;
+}
+
+int minigl_raster_has_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                            uint16_t height)
+{
+    int cube = face != MINIGL_RASTER_FACE_2D;
+    const Texture *texture_info = (cube && face > 5U) ? NULL : texture_face(id, cube ? face : 0U);
+
+    if (!texture_info || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+        !texture_info->levels[level].size || texture_info->levels[level].width != width ||
+        texture_info->levels[level].height != height)
+        return 0;
+    return minigl_rix_backend_holds_level(&g_rix, id, cube, (uint8_t)face, level);
 }
 
 int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,

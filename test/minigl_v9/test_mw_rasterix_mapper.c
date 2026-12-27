@@ -8370,7 +8370,6 @@ static void span_apply(mw_ctx *c, const struct span_case *k, int by_span)
     if (by_span) {
         const uint32_t src_x = 3U, src_y = 2U, pitch = 2U * (src_x + k->w) + 6U;
         MWTextureSpanRequest r;
-        uint32_t reply_bytes = 0U;
 
         for (uint32_t y = 0; y < k->h; ++y)
             for (uint32_t x = 0; x < k->w; ++x) {
@@ -8390,8 +8389,8 @@ static void span_apply(mw_ctx *c, const struct span_case *k, int by_span)
         mw_put_be32(r.yoffset, k->y);
         mw_put_be32(r.width, k->w);
         mw_put_be32(r.height, k->h);
-        assert(mw_host_request(c, r.id, sizeof(r), s_span_source, sizeof(s_span_source),
-                               &reply_bytes) == MW_STATUS_OK);
+        assert(mw_host_texture_span(c, r.id, sizeof(r), s_span_source,
+                                    sizeof(s_span_source)) == MW_STATUS_OK);
         assert(c->error == 0U);
     } else {
         uint8_t *q = span_record(60U, k->w, k->h, 2U);
@@ -8474,12 +8473,66 @@ static void test_card_texture_span_rasterix_copy(void)
     printf("PASS: test_card_texture_span_rasterix_copy\n");
 }
 
+static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
+{
+    uint8_t *q = s_span_packet + 24;
+
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 4, pname);
+    mw_put_be32(q + 8, value);
+    span_submit(c, MW_TEXTURE_PARAM, 12U);
+}
+
+/* A texture that once generated mipmaps keeps them. A later update sends the
+ * rasterizer what it wrote, and the other levels only when the image holding
+ * them was replaced. */
+static void test_texture_update_sends_no_unchanged_mips(void)
+{
+    static const struct span_case one_texel = { 0x1907U, 256, 256, 5, 5, 1, 1, 0 };
+    static const struct span_case resampled = { 0x1907U, 40, 24, 1, 1, 1, 1, 0 };
+
+    for (int by_span = 0; by_span < 2; ++by_span) {
+        for (int replaced = 0; replaced < 2; ++replaced) {
+            const struct span_case *k = replaced ? &resampled : &one_texel;
+            MiniGLRixPlatform platform;
+            mw_ctx *c;
+            unsigned cleaned;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_raster_set_rix_platform(&platform);
+            c = mw_host_create(WIDTH, HEIGHT);
+            assert(c != NULL);
+            span_define(c, k->internal, k->width, k->height);
+            span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+            span_param(c, 0x8191U, 0U);
+            /* Set before the update: a parameter command sends every level. */
+            span_param(c, 0x2801U, 0x2700U); /* GL_NEAREST_MIPMAP_NEAREST */
+            cleaned = s_mock.clean_bytes;
+            span_apply(c, k, by_span);
+            if (!replaced) {
+                /* One 16-bit texel, none of the 21845 below it. */
+                assert(s_mock.clean_bytes - cleaned == 2U);
+            } else {
+                /* Level 0 was stored anew: the chain must still be there for a
+                 * mipmapped draw to run on RasterIX. */
+                minigl_raster_reset_frame_counters();
+                span_draw(c);
+                assert(minigl_raster_draws_hardware() == 1U);
+            }
+            mw_host_destroy(c);
+            minigl_raster_set_rix_platform(NULL);
+        }
+    }
+    printf("PASS: test_texture_update_sends_no_unchanged_mips\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
     printf("Starting Wire-v9 RasterIX Mapper Tests...\n");
     test_platform_probe_guard();
     test_card_texture_span_rasterix_copy();
+    test_texture_update_sends_no_unchanged_mips();
     test_eval_fallback_is_silent();
     test_fifo_depth_packet_boundaries();
     test_state_mapper_fallback_rules();

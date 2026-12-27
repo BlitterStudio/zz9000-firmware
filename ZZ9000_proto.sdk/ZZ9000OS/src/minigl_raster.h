@@ -229,6 +229,10 @@ int minigl_raster_get_rix_diagnostics(MiniGLRasterRixDiagnostics *out);
 int minigl_raster_mem_counters(uint32_t *reads, uint32_t *writes);
 int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
                                const uint32_t *rgba_pixels, int internal_rgb);
+/* Whether both copies of a level of this size are still there, so a write to
+ * another level need not send it again. */
+int minigl_raster_has_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                            uint16_t height);
 int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,
                                  uint16_t width, uint16_t height, const uint32_t *rgba_pixels,
                                  int internal_rgb);

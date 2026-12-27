@@ -2272,20 +2272,24 @@ static uint32_t mw_raster_face(const mw_texture *t)
 
 /* One level of a texture entry (a 2D texture, one cube face or a 3D texture)
  * into the rasterizer. */
-static int mw_raster_upload_level(const mw_texture *t, uint32_t level)
+static int mw_raster_upload_level(mw_texture *t, uint32_t level)
 {
-    if (t->target == MW_TEXTURE_TARGET_3D)
-        return minigl_raster_upload_volume(t->id, (uint16_t)level, (uint16_t)t->widths[level],
-                                           (uint16_t)t->heights[level],
-                                           (uint16_t)t->depths[level], t->pixels[level],
-                                           t->internal_rgb[level], t->klass[level],
-                                           t->internal_format[level]);
-    return minigl_raster_upload_level(t->id, mw_raster_face(t), (uint16_t)level,
-                                      (uint16_t)t->widths[level],
-                                      (uint16_t)t->heights[level],
-                                      t->pixels[level], t->internal_rgb[level],
-                                      t->klass[level], t->internal_format[level],
-                                      (t->framebuffer_levels >> level) & 1U);
+    int ok = t->target == MW_TEXTURE_TARGET_3D ?
+        minigl_raster_upload_volume(t->id, (uint16_t)level, (uint16_t)t->widths[level],
+                                    (uint16_t)t->heights[level],
+                                    (uint16_t)t->depths[level], t->pixels[level],
+                                    t->internal_rgb[level], t->klass[level],
+                                    t->internal_format[level]) :
+        minigl_raster_upload_level(t->id, mw_raster_face(t), (uint16_t)level,
+                                   (uint16_t)t->widths[level],
+                                   (uint16_t)t->heights[level],
+                                   t->pixels[level], t->internal_rgb[level],
+                                   t->klass[level], t->internal_format[level],
+                                   (t->framebuffer_levels >> level) & 1U);
+
+    if (!ok)
+        t->upload_lost = 1U;
+    return ok;
 }
 
 /* Sampler state of a name; the rasterizer applies it to every face. */
@@ -2346,6 +2350,7 @@ static int mw_upload_mip_rects(mw_texture *t, const mw_mip_update *update)
                                           rect->width, rect->height,
                                           t->pixels[lvl], t->internal_rgb[lvl])) {
             t->stale = 1U;
+            t->upload_lost = 1U;
             return 0;
         }
     }
@@ -2353,18 +2358,39 @@ static int mw_upload_mip_rects(mw_texture *t, const mw_mip_update *update)
 }
 
 /* Hands the rasterizer a rectangle of `level` the texture manager has just
- * written and the levels regenerated from it.  Returns 0 when its copies
- * could not all be updated. */
+ * written and the levels regenerated from it.  A write that regenerated nothing
+ * sends only the levels the rasterizer does not hold.  Returns 0 when its
+ * copies could not all be updated. */
 static int mw_publish_subimage(mw_ctx *c, mw_texture *t, uint32_t face, uint32_t level,
                                uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                                const mw_mip_update *update)
 {
+    uint32_t lvl;
+
     if (!minigl_raster_subimage_level(t->id, face, (uint16_t)level, (uint16_t)x, (uint16_t)y,
                                       (uint16_t)width, (uint16_t)height, t->pixels[level],
-                                      t->internal_rgb[level]))
+                                      t->internal_rgb[level])) {
+        t->upload_lost = 1U;
         return 0;
-    return update->mode == MW_MIP_UPLOAD_RECT ? mw_upload_mip_rects(t, update) :
-                                                mw_upload_generated_mips(c, t);
+    }
+    if (update->mode == MW_MIP_UPLOAD_RECT)
+        return mw_upload_mip_rects(t, update);
+    if (mw_texmgr_generates(t, level) || t->upload_lost) {
+        if (!mw_upload_generated_mips(c, t))
+            return 0;
+        t->upload_lost = 0U;
+        return 1;
+    }
+    for (lvl = 1U; lvl < MW_MAX_MIP_LEVELS; ++lvl) {
+        if (lvl != level && t->pixels[lvl] && t->widths[lvl] && t->heights[lvl] &&
+            !minigl_raster_has_level(t->id, mw_raster_face(t), (uint16_t)lvl,
+                                     (uint16_t)t->widths[lvl], (uint16_t)t->heights[lvl]) &&
+            !mw_raster_upload_level(t, lvl)) {
+            t->stale = 1U;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* The palette index texels of a name expand with: its own palette while it
@@ -5864,13 +5890,15 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     }
 
     source = span + (size_t)src_y * pitch + (size_t)src_x * 2U;
-    {
-        size_t extent = (size_t)(height - 1U) * pitch + (size_t)width * 2U;
-
-        /* The media session (the other core) or the host wrote the pixels:
-         * read them from memory, not from lines this core still holds. */
-        minigl_platform_cache_clean(NULL, (uintptr_t)source, extent);
-        minigl_platform_cache_invalidate(NULL, (uintptr_t)source, extent);
+    /* The media session (the other core) or the host wrote the pixels: read
+     * them from memory, not from lines this core still holds.  Only the rows
+     * of the rectangle, as one range when they touch. */
+    if (pitch == width * 2U) {
+        minigl_platform_cache_refresh((uintptr_t)source, (size_t)height * pitch);
+    } else {
+        for (uint32_t row = 0U; row < height; ++row)
+            minigl_platform_cache_refresh((uintptr_t)(source + (size_t)row * pitch),
+                                          (size_t)width * 2U);
     }
     if (!mw_texmgr_sub_rgb565(&c->texmgr, t, xoffset, yoffset, width, height, source, pitch,
                               &update)) {
@@ -5886,6 +5914,33 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         return MW_STATUS_FAILED;
     }
     return MW_STATUS_OK;
+}
+
+/* Every request that touches the context's targets or textures goes through
+ * the single global rasterizer. With several live contexts that may currently
+ * hold another context's buffers and format, so activate this one first, as
+ * mw_host_submit does. */
+static int mw_ctx_begin_request(mw_ctx *c)
+{
+#if MW_LAZY_TARGET
+    if (!mw_ctx_ensure_target(c))
+        return 0;
+#endif
+    mw_context_select_allocation_owner(c);
+    if (!mw_ctx_bind_buffers(c))
+        return 0;
+    mw_ctx_sync_to_raster(c);
+    return 1;
+}
+
+uint32_t mw_host_texture_span(mw_ctx *c, const uint8_t *request, uint32_t bytes,
+                              const uint8_t *span, uint32_t span_bytes)
+{
+    if (!c || !request || bytes < 4U || mw_be32(request) != MW_TEXTURE_SPAN)
+        return MW_STATUS_INVALID;
+    if (!mw_ctx_begin_request(c))
+        return MW_STATUS_FAILED;
+    return mw_texture_span(c, request, bytes, span, span_bytes);
 }
 
 uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
@@ -5960,29 +6015,14 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
         return MW_STATUS_OK;
     }
 
-    /* Every request below reads this context's targets through the single
-     * global rasterizer. With several live contexts that may currently hold
-     * another context's buffers and format, so activate this one first, as
-     * mw_host_submit does. */
-#if MW_LAZY_TARGET
-    if (!mw_ctx_ensure_target(c))
+    /* MW_TEXTURE_SPAN is not served here: its source is a span of card memory
+     * that only the operation carrying one has checked (mw_host_texture_span). */
+    if (!mw_ctx_begin_request(c))
         return MW_STATUS_FAILED;
-#endif
-    mw_context_select_allocation_owner(c);
-    if (!mw_ctx_bind_buffers(c))
-        return MW_STATUS_FAILED;
-    mw_ctx_sync_to_raster(c);
 
     /* These read or write a bitmap directly, perhaps the one on display. */
     if (id == MW_BLIT || id == MW_CAPTURE)
         minigl_platform_flip_settle((uint32_t)(uintptr_t)reply, reply_capacity);
-    if (id == MW_TEXTURE_SPAN) {
-        uint32_t status = mw_texture_span(c, request, bytes, reply, reply_capacity);
-
-        if (status == MW_STATUS_OK && reply_bytes)
-            *reply_bytes = 0;
-        return status;
-    }
 
     if (id == MW_BLIT) {
         uint32_t status = mw_blit(c, request, bytes, reply, reply_capacity,
