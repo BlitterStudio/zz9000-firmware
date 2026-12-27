@@ -2719,6 +2719,8 @@ static void backend_patch_tiles(MiniGLRixBackend *backend, uint32_t id, unsigned
         tile_height = (unsigned)tile->height >> r;
         tile_width = tile_width != 0U ? tile_width : 1U;
         tile_height = tile_height != 0U ? tile_height : 1U;
+        /* A large texture can have hundreds of tiles resident. */
+        rix_drv_progress();
         backend_tile_map(map_s, tile_width,
                          (tile->tile_axes & MINIGL_RIX_TILE_WINDOW_S) != 0U ?
                          ((int)(int16_t)tile->tile_x * 128) / (1 << r) : 0,
