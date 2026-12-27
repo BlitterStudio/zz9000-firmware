@@ -1200,6 +1200,9 @@ With capability bit 30 the card advances it as the service works:
 - before each synchronous operation;
 - about every 16384 texels that texture conversion, palette expansion and
   mipmap generation write;
+- in the RasterIX backend, with every texture page it writes (1024 texels),
+  every row of a reduced image or a tile it builds, every 16384 texels of a
+  level it scans, and every rectangle it cuts a tiled triangle into;
 - every 16384 pixels of CPU triangles (estimated per row), lines and points
   (counted per row or column);
 - with every command list or envelope that RasterIX has taken (for DMA, when
@@ -1209,11 +1212,11 @@ No step comes while the service has nothing to do or waits for a fence, so
 polling alone does not count. I know of no command that runs for 10 s
 between two steps, but that is not proven for every command. CPU image draws
 and accumulation operations have no steps inside them; each is one pass over
-a surface. The longest stretches I know of are a RasterIX wait, which its 3 s
-watchdog ends, and one texture level upload in the RasterIX backend, about
-2 s for 4096 x 4096 if it scales from the rate measured at 1024 x 960 (an
-estimate). PL330 transfers and some RasterIX waits are bounded by poll
-counts, not by time.
+a surface. The longest stretch I know of is a RasterIX wait, which its 3 s
+watchdog ends. In the RasterIX backend's texture work it is one row of a
+4096 x 4096 level reduced to 256 x 256, which reads 65,536 texels (a few
+milliseconds by estimate). PL330 transfers and some RasterIX waits are
+bounded by poll counts, not by time.
 
 The library gives the card up when the value has not changed for 10 s by the
 E clock, judged on a sample of the value taken after those 10 s, once it has

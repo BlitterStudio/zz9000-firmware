@@ -3173,6 +3173,71 @@ static void test_cube_faces_survive_a_face_copy(void)
     minigl_rix_backend_abort_draw(&backend);
 }
 
+static unsigned g_steps;
+
+static void count_step(void)
+{
+    ++g_steps;
+}
+
+/* The card gives the worker up when its liveness value stands still
+ * (MW_CAP_LIVENESS), so a whole-level upload, a refill of several tiles and a
+ * reduced image caught up by a draw each take steps as they go. */
+static void test_long_texture_work_reports_progress(void)
+{
+    static struct model model;
+    MiniGLRixBackend backend;
+    struct tile_case pot = { 10U, 10U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU, 0.0f, 0U,
+                             0U, 0U };
+    struct tile_case npot = { 10U, 10U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU, 0.0f, 0U,
+                              1000U, 1000U };
+    MiniGLRixVertex a = tile_vertex(0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    MiniGLRixVertex b = tile_vertex(512.0f, 0.0f, 0.5f, 0.0f, 1.0f);
+    MiniGLRixVertex c = tile_vertex(512.0f, 128.0f, 0.5f, 0.125f, 1.0f);
+    uint32_t i;
+
+    for (i = 0U; i < 1024U * 1024U; ++i)
+        g_tile_store[i] = 0xffffffffU;
+    rix_drv_set_progress_hook(count_step);
+    /* A 1024x1024 level kept for tiles: the alpha scan and the loss scan,
+     * one step every 16384 texels. */
+    tile_backend(&backend, &model, 0U);
+    g_steps = 0U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, g_tile_store, 1024U, 1024U, 0U));
+    assert(g_steps >= 2U * 1024U * 1024U / 16384U);
+    /* A reduced level: a step for every row reduced and page written. */
+    g_steps = 0U;
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, g_tile_store, 1000U, 1000U,
+                                             ZZ9K_MGL_TEX_INTERNAL_RGB));
+    assert(g_steps >= 256U + 65536U / 1024U);
+    /* Several tiles filled by one draw: a step for every row of each. */
+    tile_upload(&backend, &pot);
+    tile_state(&backend, &pot);
+    memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    g_steps = 0U;
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(minigl_rix_work.tile_levels_filled >= 3U && !backend.draw_submitted);
+    assert(g_steps >= minigl_rix_work.tile_levels_filled * 256U);
+    minigl_rix_backend_abort_draw(&backend);
+    /* An updated level, reduced again by the first draw that shrinks it. */
+    tile_backend(&backend, &model, 0U);
+    tile_upload(&backend, &npot);
+    tile_state(&backend, &npot);
+    tile_update(&backend, 0U, 0U, 0U, 1000U, 1000U, 3U);
+    b = tile_vertex(32.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+    c = tile_vertex(32.0f, 32.0f, 1.0f, 1.0f, 1.0f);
+    assert(minigl_rix_backend_begin_draw(&backend, TILE_WIDTH, TILE_HEIGHT, 0x03000000U,
+                                         0x03100000U));
+    g_steps = 0U;
+    assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+    assert(!backend.ops[backend.op_count - 1U].tiled);
+    assert(g_steps >= 256U + 65536U / 1024U);
+    minigl_rix_backend_abort_draw(&backend);
+    rix_drv_set_progress_hook(NULL);
+}
+
 static void test_npot_states_without_tiles(void)
 {
     static struct model model;
@@ -8214,6 +8279,7 @@ int main(void)
     test_alpha_updates_move_draws();
     test_npot_draws_choose_their_image();
     test_npot_states_without_tiles();
+    test_long_texture_work_reports_progress();
     test_npot_parallelograms_take_one_image();
     test_reduced_side_survives_a_flush();
     test_exact_size_level_updates_reach_tiles();

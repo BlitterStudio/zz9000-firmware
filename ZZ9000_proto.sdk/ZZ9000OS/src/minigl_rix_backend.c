@@ -1670,6 +1670,9 @@ static uint8_t texture_input_loss(const MiniGLRixTexture *tex, const uint32_t *r
     for (i = 0U; i < count && (loss & check) != check; ++i) {
         uint32_t pixel = rgba[i];
 
+        /* One step a call and one every 16384 texels of a whole level. */
+        if ((i & 16383U) == 0U)
+            rix_drv_progress();
         MINIGL_RIX_WORK(texels_examined, 1U);
 
         if (tex->format == RIX_TEXTURE_RGB565) {
@@ -1758,6 +1761,7 @@ static void texture_resample(uint32_t *out, uint16_t out_width, uint16_t out_hei
         uint32_t y0 = y * height / out_height;
         uint32_t y1 = height > out_height ? (y + 1U) * height / out_height : y0 + 1U;
 
+        rix_drv_progress();
         for (x = left; x < right; ++x) {
             uint32_t *texel_out = &out[(y - top) * (right - left) + (x - left)];
             uint32_t x0 = x * width / out_width;
@@ -2081,6 +2085,7 @@ static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *te
         uint32_t chunk = (MINIGL_RIX_TEXTURE_PAGE_BYTES - page_offset) / 2U;
         uint8_t *destination;
 
+        rix_drv_progress();
         if (page >= texture->page_count)
             return 0;
         if (chunk > texels - written)
@@ -2348,9 +2353,12 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             if (texture->format == RIX_TEXTURE_RGBA4444) {
                 size_t texel;
 
-                for (texel = 0U; texel < (size_t)width * height; ++texel)
+                for (texel = 0U; texel < (size_t)width * height; ++texel) {
+                    if ((texel & 16383U) == 0U)
+                        rix_drv_progress();
                     if ((rgba[texel] & 0xffU) != 0xffU)
                         break;
+                }
                 MINIGL_RIX_WORK(texels_examined, texel);
                 if (texel == (size_t)width * height)
                     texture->format = RIX_TEXTURE_RGB565;
@@ -6906,6 +6914,7 @@ static int backend_tile_fill(MiniGLRixBackend *backend, MiniGLRixTexture *tile, 
         for (y = 0U; y < height; ++y) {
             const uint32_t *line = rgba + (size_t)map_t[y] * source_width;
 
+            rix_drv_progress();
             for (x = 0U; x < width; ++x)
                 row[x] = line[map_s[x]];
             if (!backend_write_texture(backend, tile, offset + y * width, row, width))
@@ -7157,8 +7166,12 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
 {
     BackendRegion region;
     int split_y = 0;
-    int fit = backend_tile_fit(backend, v, planes, x0, y0, x1, y1, &region.tile, &split_y);
+    int fit;
 
+    /* A triangle can take many rectangles, and some cover nothing and send
+     * nothing: each is a step. */
+    rix_drv_progress();
+    fit = backend_tile_fit(backend, v, planes, x0, y0, x1, y1, &region.tile, &split_y);
     if (fit < 0)
         return 0;
     if (fit == 2)
