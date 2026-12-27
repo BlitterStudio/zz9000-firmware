@@ -4293,11 +4293,13 @@ static void line_screen_ext(const Vertex *a, const Vertex *b, float polygon_offs
         int x, y;
 
         ext_segment_pixel(a, NULL, 0.0f, &px);
-        for (y = 0; y < width; ++y)
+        for (y = 0; y < width; ++y) {
+            raster_progress((uint32_t)width);
             for (x = 0; x < width; ++x)
                 ext_emit(x_start + x, y_start + y, a->sz, &px,
                          flat ? a->flat_color : a->color,
                          flat ? a->flat_spec : a->spec, 0.0f, polygon_offset);
+        }
         return;
     }
     mark_dirty((int)floorf(fminf(a->sx, b->sx)) - width / 2, (int)floorf(fminf(a->sy, b->sy)) - width / 2,
@@ -4311,6 +4313,7 @@ static void line_screen_ext(const Vertex *a, const Vertex *b, float polygon_offs
         uint32_t color, spec;
         int span_first, span_last, w;
 
+        raster_progress((uint32_t)width);
         if (denominator == 0.0f)
             continue;
         z = a->sz + (b->sz - a->sz) * amount;
@@ -4338,9 +4341,11 @@ static void point_pixels_ext(const Vertex *vertex, uint32_t color, int x_first, 
     int x, y;
 
     ext_segment_pixel(vertex, NULL, 0.0f, &px);
-    for (y = y_first; y <= y_last; ++y)
+    for (y = y_first; y <= y_last; ++y) {
+        raster_progress((uint32_t)(x_last - x_first + 1));
         for (x = x_first; x <= x_last; ++x)
             ext_emit(x, y, vertex->sz, &px, color, vertex->spec, vertex->fog_coord, polygon_offset);
+    }
 }
 
 /* GL 1.3 table 3.21, the same rule as ext_cube_face.  Ties take the first
@@ -5022,7 +5027,6 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
             rix_line(a, b, width);
         return;
     }
-    raster_progress((uint32_t)(fabsf(dx) + fabsf(dy) + 1.0f) * (uint32_t)width);
     if (g_ext.active) {
         line_screen_ext(a, b, polygon_offset);
         return;
@@ -5033,9 +5037,11 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int x_start = cx - width / 2;
         int y_start = cy - width / 2;
         int x, y;
-        for (y = 0; y < width; ++y)
+        for (y = 0; y < width; ++y) {
+            raster_progress((uint32_t)width);
             for (x = 0; x < width; ++x)
                 fragment(x_start + x, y_start + y, a->sz, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, a->color, NULL, polygon_offset);
+        }
         return;
     }
 
@@ -5058,6 +5064,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int end_x = (int)floorf(x_max - 0.5f);
 
         for (int x = start_x; x <= end_x; ++x) {
+            raster_progress((uint32_t)width);
             float px = (float)x + 0.5f;
             float amount = (px - a->sx) / dx;
             float py = a->sy + dy * amount;
@@ -5101,6 +5108,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int end_y = (int)floorf(y_max - 0.5f);
 
         for (int y = start_y; y <= end_y; ++y) {
+            raster_progress((uint32_t)width);
             float py = (float)y + 0.5f;
             float amount = (py - a->sy) / dy;
             float px = a->sx + dx * amount;
@@ -5244,12 +5252,12 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
-    raster_progress((uint32_t)size * (uint32_t)size);
     if (g_ext.active) {
         point_pixels_ext(vertex, color, x_first, x_last, y_first, y_last, polygon_offset);
         return;
     }
-    for (y = y_first; y <= y_last; ++y)
+    for (y = y_first; y <= y_last; ++y) {
+        raster_progress((uint32_t)(x_last - x_first + 1));
         for (x = x_first; x <= x_last; ++x)
             fragment(x, y, vertex->sz,
                      vertex->q0 != 0.0f ? vertex->u0 / vertex->q0 : 0.0f,
@@ -5257,6 +5265,7 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
                      vertex->q1 != 0.0f ? vertex->u1 / vertex->q1 : 0.0f,
                      vertex->q1 != 0.0f ? vertex->v1 / vertex->q1 : 0.0f,
                      vertex->fog_coord, color, NULL, polygon_offset);
+    }
 }
 
 /* Takes ownership of `verts` (callers pass their own clip output): the face

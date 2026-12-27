@@ -8741,6 +8741,47 @@ static void test_each_rasterix_envelope_is_a_step(void)
     printf("PASS: test_each_rasterix_envelope_is_a_step (%u envelopes)\n", s_mock.submissions);
 }
 
+/* A finish whose engine wait times out fails its packet, which is how the
+ * host learns of it. */
+static void test_failed_finish_fails_the_packet(void)
+{
+    static uint8_t window[MW_WINDOW_SIZE_Z3];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)window;
+    MiniGLRixPlatform platform;
+    uint32_t handle = 0U;
+    uint8_t *packet = window + MW_WINDOW_SLOT0_OFFSET;
+
+    setup_mock_platform(&s_mock, &platform);
+    s_mock.complete_submissions = 0;
+    minigl_raster_set_rix_platform(&platform);
+    assert(mw_service_bind_region(window, sizeof(window)) == 1);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &handle) == MW_STATUS_OK);
+
+    memset(packet, 0, 16U + 32U + 12U);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 16U + 32U + 12U);
+    mw_put_be32(packet + 12, 2U);
+    mw_put_be32(packet + 16, MW_CLEAR);
+    mw_put_be32(packet + 20, 24U);
+    mw_put_be32(packet + 24, 1U); /* colour */
+    mw_put_bef(packet + 28, 1.0f);
+    mw_put_be32(packet + 48, MW_SYNC);
+    mw_put_be32(packet + 52, 4U);
+    mw_put_be32(packet + 56, 1U); /* glFinish */
+    host_store(&ctrl->op_handle, handle);
+    host_store(&ctrl->producer_seq, 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->consumer_seq) == 1U);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_FAILED);
+    assert(mw_wire_ld32(&ctrl->slot_status[0]) == MW_STATUS_FAILED);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    mw_service_bind_region(NULL, 0U);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_failed_finish_fails_the_packet\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -8748,6 +8789,7 @@ int main(void)
     test_platform_probe_guard();
     test_blocked_service_does_not_advance();
     test_each_rasterix_envelope_is_a_step();
+    test_failed_finish_fails_the_packet();
     test_card_texture_span_rasterix_copy();
     test_texture_update_sends_no_unchanged_mips();
     test_update_work_follows_rectangle();

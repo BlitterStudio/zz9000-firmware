@@ -355,6 +355,8 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->firmware_heartbeat, 0);
     mw_wire_st32(&g_ctrl->work_progress, 0);
     g_work_progress = 0;
+    mw_wire_st32(&g_ctrl->op_claim, 0);
+    mw_wire_st32(&g_ctrl->op_claim_check, 0);
     mw_wire_st32(&g_ctrl->slot_status[0], MW_STATUS_OK);
     mw_wire_st32(&g_ctrl->slot_status[1], MW_STATUS_OK);
     minigl_raster_set_progress_hook(mw_note_progress);
@@ -918,8 +920,9 @@ int mw_service_poll(void)
              * withdrawal. The host writes its withdrawal, then reads the
              * claim, so either this op is skipped or the host sees the claim
              * and keeps the memory until the op is done. The barrier keeps
-             * the store ahead of the load for the 68k's side of the bus. */
-            mw_wire_st32(&g_ctrl->op_claim, ~op_seq);
+             * the stores ahead of the load for the 68k's side of the bus. */
+            mw_wire_st32(&g_ctrl->op_claim, op_seq);
+            mw_wire_st32(&g_ctrl->op_claim_check, ~op_seq);
             minigl_platform_barrier(NULL);
             withdrawn = mw_wire_ld32(&g_ctrl->op_withdraw) == op_seq &&
                         mw_wire_ld32(&g_ctrl->op_withdraw_check) == ~op_seq;
@@ -990,6 +993,12 @@ int mw_service_poll(void)
 
         minigl_profile_pop();
         mw_wire_st32(&g_ctrl->op_done_seq, op_seq);
+        if (op == 6U) {
+            /* After the completion: a host that reads no claim reads the
+             * op done. */
+            mw_wire_st32(&g_ctrl->op_claim, 0U);
+            mw_wire_st32(&g_ctrl->op_claim_check, 0U);
+        }
         g_ops_processed++;
         g_last_op_code = op;
         g_last_op_ms = mw_diag_now_ms();

@@ -9,9 +9,12 @@ front-end objects. The build inventory is
 ELF with `util/check_no_resident_minigl.sh`.
 
 A 68k program's GL call that waits for the card keeps waiting while the card
-works and gives up only when the card has made no progress for 10 s
-([busy or stopped](minigl-v29-zz9000-transport.md#84-busy-or-stopped)). That
-needs a `minigl.library` that reads the module's liveness bit.
+works. It gives up when the card has made no progress for 10 s, and for the
+waits after such a give-up already after 2 s until progress is seen again. A
+call that lends the card memory (a blit, a capture, a texture span) is not
+given up once the card has taken it
+([busy or stopped](minigl-v29-zz9000-transport.md#84-busy-or-stopped)). All of
+this needs a `minigl.library` that reads the module's liveness bit.
 
 The [wire-v9 transport](minigl-v29-zz9000-transport.md) defines the 68k wire.
 [app-runtime.md](app-runtime.md#address-spaces-and-svc) describes the app's

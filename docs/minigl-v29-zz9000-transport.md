@@ -253,8 +253,8 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t op_reply_handle;    /* Context handle returned by CREATE */
     uint32_t work_progress;      /* Liveness value (section 8.4) */
     uint32_t slot_status[2];    /* Bit 27: result for each logical entry */
-    uint32_t op_claim;          /* Bit 30: ~op_seq of the last Op 6 taken */
-    uint8_t  firmware_reserved[4];
+    uint32_t op_claim;          /* Bit 30: op_seq of the running Op 6, */
+    uint32_t op_claim_check;    /* with ~op_seq; zero between ops */
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     uint32_t producer_seq;       /* Submitted packet sequence */
@@ -1200,25 +1200,29 @@ With capability bit 30 the card advances it as the service works:
 - before each synchronous operation;
 - about every 16384 texels that texture conversion, palette expansion and
   mipmap generation write;
-- every 16384 pixels the CPU rasterizer draws (estimated coverage);
-- with every command list or envelope that RasterIX accepts, so one large
-  draw advances it many times.
+- every 16384 pixels of CPU triangles (estimated per row), lines and points
+  (counted per row or column);
+- with every command list or envelope that RasterIX has taken (for DMA, when
+  the transfer retires), so one large draw advances it many times.
 
 No step comes while the service has nothing to do or waits for a fence, so
 polling alone does not count. I know of no command that runs for 10 s
-between two steps, but that is not proven for every command. The longest
-stretches I know of are a RasterIX wait, which its 3 s watchdog ends, and
-one texture level upload in the RasterIX backend, about 2 s for 4096 x 4096
-if it scales from the rate measured at 1024 x 960 (an estimate). PL330
-transfers are bounded by poll counts, not by time.
+between two steps, but that is not proven for every command. CPU image draws
+and accumulation operations have no steps inside them; each is one pass over
+a surface. The longest stretches I know of are a RasterIX wait, which its 3 s
+watchdog ends, and one texture level upload in the RasterIX backend, about
+2 s for 4096 x 4096 if it scales from the rate measured at 1024 x 960 (an
+estimate). PL330 transfers and some RasterIX waits are bounded by poll
+counts, not by time.
 
 The library gives the card up when the value has not changed for 10 s by the
-E clock, judged on a sample taken after those 10 s, once it has looked at the
-card again. Later waits then give up after 100 vertical blanks without a
-change (2 s at 50 Hz, 1.7 s at 60 Hz) until the value moves, so a program on
-a dead card can still finish. A core 1 task other than MiniGL that runs for
-longer than 10 s looks the same as a stopped card. Without an E clock the
-library counts 600 vertical blanks instead.
+E clock, judged on a sample of the value taken after those 10 s, once it has
+looked at the card again. Later waits then give up after 100 vertical blanks
+without a change (2 s at 50 Hz, 1.7 s at 60 Hz) until the value moves, so a
+program on a dead card can still finish. The same holds for a card that was
+quiet for longer than 10 s and is alive: a core 1 task other than MiniGL
+that runs that long looks like a stopped card. Without an E clock the library
+counts 600 vertical blanks instead.
 
 #### Memory lent to Op 6
 
@@ -1228,16 +1232,17 @@ the card may still use that memory:
 
 1. Publishing an Op 6, the library writes 0 to `op_withdraw` and
    `op_withdraw_check`.
-2. The service, about to run the op, writes `op_claim = ~op_seq`, issues a
-   full-system `dsb`, and then reads the withdrawal. It skips the op, with
-   `UNAVAILABLE`, when `op_withdraw == op_seq` and
-   `op_withdraw_check == ~op_seq`. A host that writes neither leaves zeros,
-   which match no sequence.
-3. A library that finds the card stopped writes the two words, rings the
-   doorbell (its acknowledgement follows the writes into memory), and then
-   reads `op_claim`. If it is not `~op_seq` and `op_done_seq` is not
-   `op_seq`, the card has not taken the op and will skip it: the call fails
-   and the memory is the program's again.
+2. The service, about to run the op, writes `op_claim = op_seq` and
+   `op_claim_check = ~op_seq`, issues a full-system `dsb`, and then reads the
+   withdrawal. It skips the op, with `UNAVAILABLE`, when
+   `op_withdraw == op_seq` and `op_withdraw_check == ~op_seq`. A host that
+   writes neither leaves zeros, which match no sequence. After publishing the
+   completion the service writes both claim words back to zero.
+3. A library that finds the card stopped writes the withdrawal words, rings
+   the doorbell (its acknowledgement follows the writes into memory), and
+   then reads the claim. Unless both claim words match `op_seq`, or
+   `op_done_seq` is `op_seq`, the card has not taken the op and will skip it:
+   the call fails and the memory is the program's again.
 4. Otherwise the card has the memory. The library waits until the op is done
    or the session generation changes. A card that died between its claim and
    the completion keeps the program in that call, because nothing can show
@@ -1248,14 +1253,18 @@ the card may still use that memory:
 | Wait | The program sees |
 |---|---|
 | Free slot, or a fence before a queued present | The packet is dropped, `GL_INVALID_OPERATION`, and `bridge submit failed` once on the serial debug output |
-| `glFinish` | `GL_INVALID_OPERATION`. It also reports a packet the card rejected |
+| `glFinish` | `GL_INVALID_OPERATION`. It also reports a packet the card rejected, including its `MW_SYNC` when the engine did not finish in time |
 | Readback, request, texture span | `GL_INVALID_OPERATION` (a readback for `MGLLockBack` also returns `GL_FALSE`) |
 | Blit, capture | The library falls back to copying, which raises its own error if it fails |
 | Context creation | `mglCreateContext` returns NULL |
 | Context destruction | Nothing; the context is reclaimed by a later call |
+| Version, feature and limit requests while a context is set up | Nothing; the library goes on without what it could not ask about |
 
 A session generation change reports `GL_OUT_OF_MEMORY` where the table says
-`GL_INVALID_OPERATION`. A dropped packet or a failed readback leaves the card
+`GL_INVALID_OPERATION`, at every wait. `glFinish`, a readback and a request
+wait for the packets of every program on the card, so another program's stall
+can fail one of these calls although its own work is done. A dropped packet or
+a failed readback leaves the card
 answering only into the transport's own window, and the next operation waits
 for the late one before it reuses it. A queued `MW_PRESENT_SPAN` cannot be
 withdrawn and can still present after a give-up, as any queued packet can
@@ -1274,7 +1283,7 @@ only after each packet and while it draws on the CPU.
 | `minigl.library` | `MINIGL.ZZM` | Behaviour |
 |---|---|---|
 | with bit 30 support | with bit 30 | As above |
-| with bit 30 support | older | 100 blanks without a change. A texture span waits until it is done or the session changes; a blit gives up and the card may still write the bitmap, as before |
+| with bit 30 support | older | 100 blanks without a change. A blit, a capture and a texture span wait until the op is done or the session changes, because there is no claim to ask |
 | older | with bit 30 | 100 blanks without a change, which the extra steps keep extending. A texture span waits as above; `glFinish` can return early without an error |
 | older | older | As the previous row without the extra steps |
 

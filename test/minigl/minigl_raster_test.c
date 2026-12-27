@@ -1507,6 +1507,51 @@ static void assert_rix_cpu_dirty_overflow_is_safe(void)
 }
 #endif
 
+static unsigned g_progress_steps;
+static void count_progress_step(void) { ++g_progress_steps; }
+
+/* A wide line and a large point advance the liveness value while the CPU
+ * draws them, a step every 16384 pixels, not once before the loop. */
+static void assert_wide_primitives_take_steps(void)
+{
+    enum { SIDE = 512, SIZE = 1024 };
+    static uint32_t big_color[SIDE * SIDE];
+    static uint8_t big_depth[SIDE * SIDE * 3];
+    MiniGLRasterBuffers buffers = {
+        big_color, sizeof(big_color), big_depth, sizeof(big_depth), vertices, sizeof(vertices),
+        staging, sizeof(staging), textures, sizeof(textures), SIDE, SIDE, 0U, 0U, 0U, 0U, NULL, 0U, NULL
+    };
+    ZZ9KMiniGLPacketSetState s = state();
+
+    assert(minigl_raster_configure_buffers(&buffers));
+    s.viewport_w = SIDE; s.viewport_h = SIDE;
+    s.line_width = SIZE; s.point_size = SIZE;
+    minigl_raster_set_state(&s);
+    minigl_raster_set_progress_hook(count_progress_step);
+
+    /* A line with both ends on one point fills a width x width square. */
+    vertex(0, 0.0f, 0.0f, 0.0f, 0xff0000ffU, 0, 0);
+    vertex(1, 0.0f, 0.0f, 0.0f, 0xff0000ffU, 0, 0);
+    g_progress_steps = 0U;
+    minigl_raster_draw_arrays(GL_LINES, 0, VSTRIDE, 0, 2, 0);
+    assert(g_progress_steps >= SIZE * SIZE / 16384U);
+
+    /* A sloped line: a column of `width` pixels for each of its columns. */
+    vertex(0, -0.5f, -0.25f, 0.0f, 0xff0000ffU, 0, 0);
+    vertex(1, 0.5f, 0.25f, 0.0f, 0xff0000ffU, 0, 0);
+    g_progress_steps = 0U;
+    minigl_raster_draw_arrays(GL_LINES, 0, VSTRIDE, 0, 2, 0);
+    assert(g_progress_steps >= SIDE / 2U * SIZE / 16384U - 1U);
+
+    /* A point larger than the target covers it, clipped. */
+    vertex(0, 0.0f, 0.0f, 0.0f, 0x00ff00ffU, 0, 0);
+    g_progress_steps = 0U;
+    minigl_raster_draw_arrays(GL_POINTS, 0, VSTRIDE, 0, 1, 0);
+    assert(g_progress_steps >= SIDE * SIDE / 16384U - 1U);
+    assert(big_color[0] == 0x00ff00ffU);
+    minigl_raster_set_progress_hook(NULL);
+}
+
 int main(void)
 {
     ZZ9KMiniGLPacketSetState s;
@@ -1932,5 +1977,6 @@ int main(void)
 #endif
     }
     puts("MiniGL raster behavioral assertions passed");
+    assert_wide_primitives_take_steps();
     return 0;
 }

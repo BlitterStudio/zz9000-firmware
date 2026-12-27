@@ -564,6 +564,19 @@ static struct {
 } g_refreshed[32];
 static unsigned g_refresh_count;
 
+/* What the service claims while an op reads its source. */
+static volatile ZZ9KMiniGLControlBlockV9 *g_claim_ctrl;
+static uint32_t g_claim, g_claim_check;
+
+static int record_claim(uintptr_t address, size_t bytes)
+{
+    (void)address;
+    (void)bytes;
+    g_claim = mw_wire_ld32(&g_claim_ctrl->op_claim);
+    g_claim_check = mw_wire_ld32(&g_claim_ctrl->op_claim_check);
+    return 1;
+}
+
 static int record_refresh(uintptr_t address, size_t bytes)
 {
     assert(g_refresh_count < sizeof(g_refreshed) / sizeof(g_refreshed[0]));
@@ -786,16 +799,30 @@ static void test_service_requests(void)
     assert(g_op_seq == 0U);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(7U, 0U, 0U)));
 
-    /* An op the host withdrew is claimed and not started. */
+    /* While an op runs it is claimed by its sequence; afterwards the claim is
+     * gone, so it cannot stand for a later op. */
+    fill_span(g_card + CARD_OFFSET, &r, 7U);
+    g_claim_ctrl = g_ctrl;
+    g_claim = g_claim_check = 0U;
+    minigl_platform_test_set_refresh_hook(record_claim);
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
+    minigl_platform_test_set_refresh_hook(NULL);
+    assert(g_claim == g_op_seq && g_claim_check == ~g_op_seq);
+    assert(mw_wire_ld32(&g_ctrl->op_claim) == 0U);
+    assert(mw_wire_ld32(&g_ctrl->op_claim_check) == 0U);
+    /* Half a withdrawal is none. */
+    set_host_u32(&g_ctrl->op_withdraw, g_op_seq + 1U);
+    set_host_u32(&g_ctrl->op_withdraw_check, 0U);
+    assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
+
+    /* An op the host withdrew is not started. */
     fill_span(g_card + CARD_OFFSET, &r, 6U);
     set_host_u32(&g_ctrl->op_withdraw, g_op_seq + 1U);
     set_host_u32(&g_ctrl->op_withdraw_check, ~(g_op_seq + 1U));
     assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_UNAVAILABLE);
-    assert(mw_wire_ld32(&g_ctrl->op_claim) == ~g_op_seq);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(7U, 0U, 0U)));
     /* The next op is not withdrawn, although the old words are still there. */
     assert(service_span(handle, &r, CARD_OFFSET, span_bytes) == MW_STATUS_OK);
-    assert(mw_wire_ld32(&g_ctrl->op_claim) == ~g_op_seq);
     assert(t->pixels[0][1U * 16U + 2U] == expand565(pattern(6U, 0U, 0U)));
 
     /* A destroyed context takes no request; the other one still does. */

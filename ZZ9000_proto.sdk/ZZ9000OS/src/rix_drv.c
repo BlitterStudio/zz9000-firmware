@@ -222,6 +222,7 @@ static int rix_drv_flush_pending(struct rix_drv *driver)
         driver->last_error_status = isr;
         return RIX_DRV_ERROR;
     }
+    rix_drv_progress();
     return RIX_DRV_OK;
 }
 
@@ -305,7 +306,6 @@ static int rix_drv_send_packet(struct rix_drv *driver, const uint32_t *commands,
             return RIX_DRV_ERROR;
         }
         driver->pending_dma = 1;
-        rix_drv_progress();
         return RIX_DRV_OK;
     }
     if (dma) {

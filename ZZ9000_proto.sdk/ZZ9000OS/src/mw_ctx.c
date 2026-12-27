@@ -4125,11 +4125,17 @@ target_allocation_failed:
 
     case MW_SYNC: {
         uint64_t started = minigl_platform_time_us();
+        const int drained = minigl_raster_drain();
 
-        if (!minigl_raster_drain())
-            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         c->diag_frame.sync_wait_us +=
             (uint32_t)(minigl_platform_time_us() - started);
+        if (!drained) {
+            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+            /* A finish must not look done: the host reads the packet's
+             * status, not this context's GL error. */
+            if (mw_be32(p) != 0U)
+                return 0;
+        }
         break;
     }
 
