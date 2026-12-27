@@ -51,6 +51,16 @@ register write, an SDK mailbox request or doorbell, and an Amiga reset. A
 reset therefore draws into the bitmaps of the session that queued the
 operations, then turns the setting off.
 
+The firmware's own periodic work follows the same rule where it touches a
+bitmap. Before it hands the desktop to the video overlay compositor, and before
+it copies a finished animation frame into the overlay's source bitmap, it draws
+everything queued, even when the Amiga is already asking for the next thing.
+
+A register read is answered with the state after the drawing. When something
+had to be drawn first, the firmware samples the vertical blank bit again, so
+`REG_ZZ_VBLANK_STATUS` and `REG_ZZ_AAR_SCANOUT_BLANK` describe the moment of
+the answer.
+
 Core 1 can take MiniGL command packets from card memory without a register
 write. The firmware does not order those against the queue.
 

@@ -20,7 +20,7 @@ static struct {
     uint32_t count;
     uint32_t max_ticks;
     uint64_t ticks;
-    uint64_t area;      /* width times height, where the operation has them */
+    uint64_t area;      /* blitter_op_area */
 } blit_stats[OP_NUM];
 static int blit_stats_on;
 static XTime blit_stats_since;
@@ -81,10 +81,7 @@ static void blitter_dma_op_timed(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, stru
     blit_stats[zdata].ticks += ticks;
     if (ticks > blit_stats[zdata].max_ticks)
         blit_stats[zdata].max_ticks = ticks;
-    if (zdata == OP_FILLRECT || zdata == OP_COPYRECT || zdata == OP_COPYRECT_NOMASK ||
-        zdata == OP_RECT_TEMPLATE || zdata == OP_RECT_PATTERN || zdata == OP_INVERTRECT ||
-        zdata == OP_P2C || zdata == OP_P2D)
-        blit_stats[zdata].area += (uint32_t)data->x[1] * data->y[1];
+    blit_stats[zdata].area += blitter_op_area(zdata, data);
 }
 
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
@@ -118,14 +115,23 @@ int blitter_queue_pending(void)
     return !blit_queue_empty(&blit_queue);
 }
 
-int blitter_queue_run_one(struct ZZ_VIDEO_STATE* vs)
+int blitter_queue_run_after_ack(struct ZZ_VIDEO_STATE* vs, int bitmap_work,
+                                int (*request_pending)(void))
 {
-    return blit_queue_run_one(&blit_queue, blit_queue_draw, vs);
+    return blit_queue_run_after_ack(&blit_queue, bitmap_work, request_pending,
+                                    blit_queue_draw, vs);
 }
 
 int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs)
 {
     return blit_queue_drain(&blit_queue, blit_queue_draw, vs);
+}
+
+int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
+                               uint32_t (*sample)(void))
+{
+    return blit_queue_drain_status(&blit_queue, status, sample,
+                                   blit_queue_draw, vs);
 }
 
 void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)

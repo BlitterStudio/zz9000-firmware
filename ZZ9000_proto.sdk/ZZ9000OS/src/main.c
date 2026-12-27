@@ -843,6 +843,33 @@ static int fastram_can_advertise(void)
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
 }
 
+/* The card's status word and whether the Amiga is waiting for an answer, for
+ * the blit queue (blit_queue.h). */
+static uint32_t zorro_status_read(void)
+{
+	return mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
+}
+
+static int zorro_request_pending(void)
+{
+	return (zorro_status_read() & ((1U << 31) | (1U << 30))) != 0U;
+}
+
+/* An image animation PRESENT that core 1 has or had: posting its completion
+ * copies the frame into the P96 PIP source bitmap (sdk_mailbox.c). */
+static int pip_present_task_queued(void)
+{
+	const taskq_t *q = &scheduler_shared()->queue;
+
+	for (unsigned slot = 0; slot < TASKQ_CAPACITY; slot++) {
+		if (q->descs[slot].state != TASK_FREE &&
+		    q->descs[slot].opcode ==
+		    SDK_OP_IMAGE_ANIMATION_FRAME_PRESENT)
+			return 1;
+	}
+	return 0;
+}
+
 /* What the PS last wrote to REG6, which it cannot read back. */
 static uint32_t mntzorro_ctrl6;
 
@@ -1981,9 +2008,15 @@ int main() {
 		 * else the Amiga asks for: here for reads and for everything an
 		 * idle pass serves (mailbox, doorbells, the reset watch), and
 		 * in the write branch for every write that is not itself
-		 * queued. */
-		if (!writereq)
-			clock_work |= blitter_queue_drain(video_state);
+		 * queued. A read is answered with the status sampled after the
+		 * drawing. */
+		if (!writereq) {
+			uint32_t status = zstate_raw;
+
+			clock_work |= blitter_queue_drain_status(video_state,
+					&status, zorro_status_read);
+			zstate_raw = status;
+		}
 
 		if (writereq) {
 			u32 zaddr = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG0);
@@ -3728,13 +3761,15 @@ int main() {
 			need_req_ack = 0;
 		}
 		/* The Amiga has its acknowledge: draw what is queued, oldest
-		 * first, until it asks for something again. */
-		while (blitter_queue_pending() &&
-		       !(mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3) &
-			 ((1U << 31) | (1U << 30)))) {
-			(void)blitter_queue_run_one(video_state);
-			clock_work = 1;
-		}
+		 * first, until it asks for something again. The rest of this
+		 * pass may touch a bitmap on its own account (the overlay poll
+		 * of a housekeeping pass hands the desktop to core 1, and
+		 * posting a PRESENT completion writes the PIP source); then
+		 * everything queued is drawn here first. */
+		if (blitter_queue_pending())
+			clock_work |= blitter_queue_run_after_ack(video_state,
+					hk_due || pip_present_task_queued(),
+					zorro_request_pending);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*

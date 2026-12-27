@@ -7,7 +7,8 @@ AAR window copy (`aar_window_copy_test.c`, built with the firmware's
 `surface_allocator.c` and `sdk_smp_lock.c`), the time to the next
 vertical blank that the AAR window display reads (`scanout_blank_test.c`,
 for `scanout_blank.h`) and the queue of operations drawn after their
-acknowledge (`blit_queue_test.c`, for `blit_queue.h`).
+acknowledge, with the rectangle size its statistics count
+(`blit_queue_test.c`, for `blit_queue.h` and `blitter_op_area` in `gfx.h`).
 
 ## Run
 

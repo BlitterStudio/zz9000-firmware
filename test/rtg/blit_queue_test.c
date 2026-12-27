@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Host test of blit_queue.h: what is drawn, when and from which descriptor. */
+/* Host test of blit_queue.h: what is drawn, when and from which descriptor.
+ * Also the rectangle size the [blit] statistics count (gfx.h). */
 #include <stdio.h>
 #include <string.h>
 
 #include "blit_queue.h"
+#include "scanout_blank.h"
 
 static int failures;
 
@@ -198,6 +200,137 @@ static void test_reset(void)
 	CHECK(blit_queue_sync(&q, draw, &drawn) == 0x42410000U);
 }
 
+/* The Amiga asks for something again once `after` operations are drawn. */
+static unsigned request_after;
+
+static int request_pending(void)
+{
+	return drawn.n >= request_after;
+}
+
+/* Work of the service loop that reads a bitmap comes after the queue, even
+ * with the Amiga already asking for the next thing. */
+static void test_bitmap_work_waits_for_queue(void)
+{
+	static struct blit_queue q;
+
+	start(&q);
+	submit(&q, OP_FILLRECT, 1);
+	submit(&q, OP_COPYRECT, 2);
+	submit(&q, OP_FILLRECT, 3);
+	request_after = 0;
+	CHECK(blit_queue_run_after_ack(&q, 1, request_pending, draw, &drawn));
+	check_drawn(1, 3);
+	CHECK(blit_queue_empty(&q));
+}
+
+/* Without such work the request is served first. */
+static void test_request_stops_drawing(void)
+{
+	static struct blit_queue q;
+
+	start(&q);
+	submit(&q, OP_FILLRECT, 1);
+	submit(&q, OP_FILLRECT, 2);
+	submit(&q, OP_FILLRECT, 3);
+	request_after = 0;
+	CHECK(!blit_queue_run_after_ack(&q, 0, request_pending, draw, &drawn));
+	CHECK(drawn.n == 0);
+	request_after = 2;
+	CHECK(blit_queue_run_after_ack(&q, 0, request_pending, draw, &drawn));
+	check_drawn(1, 2);
+	CHECK(!blit_queue_empty(&q));
+	request_after = 100;
+	CHECK(blit_queue_run_after_ack(&q, 0, request_pending, draw, &drawn));
+	check_drawn(1, 3);
+	CHECK(!blit_queue_run_after_ack(&q, 1, request_pending, draw, &drawn));
+}
+
+/* A card whose vertical blank ends while it draws. The mode and timer are
+ * those of scanout_blank_test.c: a 25000 us frame, 5000 us of it blank. */
+#define STATUS_VBLANK (1U << 21)
+static const uint64_t blank_start = 1000000;
+static uint32_t card_status;
+static uint64_t card_now;
+static unsigned samples;
+
+static void slow_draw(void *ctx, uint16_t op, struct GFXData *data)
+{
+	draw(ctx, op, data);
+	card_now = blank_start + 6000;
+	card_status &= ~STATUS_VBLANK;
+}
+
+static uint32_t sample_status(void)
+{
+	samples++;
+	return card_status;
+}
+
+static void test_status_is_sampled_after_drawing(void)
+{
+	static struct blit_queue q;
+	struct scanout_blank_clock clock = {0};
+	uint32_t status;
+
+	scanout_blank_set_timing(&clock, 100, 100, 200, 110, 125, 1000000,
+				 1000000);
+	scanout_blank_seen(&clock, blank_start + 2100);
+	card_now = blank_start + 3000;
+	card_status = STATUS_VBLANK;
+	samples = 0;
+	start(&q);
+	submit(&q, OP_FILLRECT, 1);
+
+	/* the word read when the request arrived */
+	status = card_status;
+	CHECK(blit_queue_drain_status(&q, &status, sample_status, slow_draw,
+				      &drawn));
+	check_drawn(1, 1);
+	/* REG_ZZ_VBLANK_STATUS and REG_ZZ_AAR_SCANOUT_BLANK answer from it */
+	CHECK((status & STATUS_VBLANK) == 0U);
+	CHECK(scanout_blank_in_us(&clock, 0, (status & STATUS_VBLANK) != 0U,
+				  card_now, 1000000) == 19000);
+
+	/* nothing to draw: the first sample stands, the card is not read */
+	samples = 0;
+	status = STATUS_VBLANK;
+	CHECK(!blit_queue_drain_status(&q, &status, sample_status, slow_draw,
+				       &drawn));
+	CHECK(samples == 0 && status == STATUS_VBLANK);
+}
+
+/* Planar and YUV writes carry the size in x[2], y[2]; x[1], y[1] is where
+ * they draw, here the top left corner or elsewhere. */
+static void test_operation_area(void)
+{
+	struct GFXData d;
+
+	memset(&d, 0, sizeof(d));
+	d.x[2] = 640;
+	d.y[2] = 480;
+	CHECK(blitter_op_area(OP_P2C, &d) == 640U * 480U);
+	CHECK(blitter_op_area(OP_P2D, &d) == 640U * 480U);
+	CHECK(blitter_op_area(OP_P2D_MASK, &d) == 640U * 480U);
+	CHECK(blitter_op_area(OP_WRITE_YUV, &d) == 640U * 480U);
+	d.x[1] = 3;
+	d.y[1] = 5;
+	CHECK(blitter_op_area(OP_P2C, &d) == 640U * 480U);
+
+	/* the size of the others is x[1], y[1]; x[2], y[2] is a source */
+	CHECK(blitter_op_area(OP_FILLRECT, &d) == 15U);
+	CHECK(blitter_op_area(OP_INVERTRECT, &d) == 15U);
+	CHECK(blitter_op_area(OP_COPYRECT, &d) == 15U);
+	CHECK(blitter_op_area(OP_COPYRECT_NOMASK, &d) == 15U);
+	CHECK(blitter_op_area(OP_COPYRECT_TRANSPARENT, &d) == 15U);
+	CHECK(blitter_op_area(OP_RECT_TEMPLATE, &d) == 15U);
+	CHECK(blitter_op_area(OP_RECT_PATTERN, &d) == 15U);
+
+	/* no rectangle */
+	CHECK(blitter_op_area(OP_DRAWLINE, &d) == 0U);
+	CHECK(blitter_op_area(OP_SET_PALETTE, &d) == 0U);
+}
+
 int main(void)
 {
 	test_off_by_default();
@@ -207,6 +340,10 @@ int main(void)
 	test_wrap_around();
 	test_register();
 	test_reset();
+	test_bitmap_work_waits_for_queue();
+	test_request_stops_drawing();
+	test_status_is_sampled_after_drawing();
+	test_operation_area();
 	if (failures) {
 		printf("blit_queue_test: %d failure(s)\n", failures);
 		return 1;

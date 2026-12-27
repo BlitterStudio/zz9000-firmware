@@ -5,8 +5,8 @@
  * docs/async-blit.md). Each entry holds its own copy of the head of struct
  * GFXData, so the driver may write the next call's descriptor at once.
  *
- * No hardware dependencies: the caller passes the function that draws.
- * test/rtg/blit_queue_test.c runs it on the host.
+ * No hardware dependencies: the caller passes the functions that draw and
+ * that look at the card. test/rtg/blit_queue_test.c runs it on the host.
  */
 #ifndef ZZ_BLIT_QUEUE_H
 #define ZZ_BLIT_QUEUE_H
@@ -108,6 +108,40 @@ static inline int blit_queue_submit(struct blit_queue *q, uint16_t op,
 	e->op = op;
 	memcpy(e->head, gfxdata, BLIT_QUEUE_HEAD_BYTES);
 	q->count++;
+	return 1;
+}
+
+/* After the acknowledge: draw the oldest entries until the Amiga asks for
+ * something again. bitmap_work says that the rest of this pass of the service
+ * loop reads or writes a bitmap with no request behind it; everything queued
+ * comes before that, so it is all drawn then, whatever the Amiga asks for
+ * meanwhile. Returns 1 when something was drawn. */
+static inline int blit_queue_run_after_ack(struct blit_queue *q,
+					   int bitmap_work,
+					   int (*request_pending)(void),
+					   blit_queue_draw_fn draw, void *ctx)
+{
+	int drew = 0;
+
+	while (!blit_queue_empty(q) && (bitmap_work || !request_pending())) {
+		(void)blit_queue_run_one(q, draw, ctx);
+		drew = 1;
+	}
+	return drew;
+}
+
+/* Draw everything queued ahead of a request that may be answered from the
+ * card's status word. Drawing takes time and the word carries the vertical
+ * blank bit, so *status is sampled again when anything was drawn. Returns 0
+ * when there was nothing to draw. */
+static inline int blit_queue_drain_status(struct blit_queue *q,
+					  uint32_t *status,
+					  uint32_t (*sample)(void),
+					  blit_queue_draw_fn draw, void *ctx)
+{
+	if (!blit_queue_drain(q, draw, ctx))
+		return 0;
+	*status = sample();
 	return 1;
 }
 

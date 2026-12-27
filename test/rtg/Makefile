@@ -46,7 +46,7 @@ $(SCANOUT_BLANK_TARGET): scanout_blank_test.c $(SRC_DIR)/scanout_blank.h $(SRC_D
 blit-queue: $(BLIT_QUEUE_TARGET)
 	$(BLIT_QUEUE_TARGET)
 
-$(BLIT_QUEUE_TARGET): blit_queue_test.c $(SRC_DIR)/blit_queue.h $(SRC_DIR)/gfx.h $(SRC_DIR)/zz_regs.h
+$(BLIT_QUEUE_TARGET): blit_queue_test.c $(SRC_DIR)/blit_queue.h $(SRC_DIR)/gfx.h $(SRC_DIR)/scanout_blank.h $(SRC_DIR)/zz_regs.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) -o $@ blit_queue_test.c
 
