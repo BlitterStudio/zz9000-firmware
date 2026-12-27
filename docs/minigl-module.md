@@ -859,7 +859,8 @@ image (each side rounded up to a power of two and averaged down to at most
 256) and is drawn either from tiles or from that image. Tiles can draw it when
 all of these hold:
 
-- unit 0 draws it alone: one texture unit enabled, and no secondary colour;
+- one texture unit draws it alone (unit 0, or unit 1 with unit 0 off, which
+  the card draws on unit 0), and no secondary colour is added;
 - the minification filter is `GL_NEAREST` or `GL_LINEAR` (no mipmaps) and is
   the same as the magnification filter;
 - the wraps on S and T are `GL_REPEAT`, `GL_CLAMP` or `GL_CLAMP_TO_EDGE`.
@@ -872,7 +873,8 @@ halves the coordinate), with both units or the secondary colour, and on the
 CPU with mirrored repeat or clamp to border or with filters that differ.
 
 Where the state also lets the reduced image draw it (it did before tiles),
-each triangle takes one of the two. It takes the reduced image when
+each triangle takes one of the two. A triangle that maps the texture as the
+one before it did takes the same one; otherwise it takes the reduced image when
 
 - its most magnified point still steps at least 1.5 texels a pixel along S
   and along T, and at least as many as the reduced image is smaller than the
@@ -882,12 +884,13 @@ each triangle takes one of the two. It takes the reduced image when
   (40 MiB), or its perspective plane reaches the horizon there.
 
 Otherwise it takes tiles. The rule looks at the triangle's texture plane over
-the whole render target and never at its corners, so the two triangles of a
-flat quad, and every triangle of a flat polygon or mesh with one mapping, take
-the same image, and no seam runs inside a primitive. Both use the texture's
-filter and wraps. A picture that shrinks past the threshold from one frame to
-the next goes from point or bilinear samples of the level to samples of its
-average, which shows on a very fine pattern (a one-texel checkerboard turns
+the whole render target, computed from the vertices as given, and never at its
+corners. The two triangles of a flat quad, and the triangles of a flat polygon
+or mesh with one mapping drawn one after the other, therefore take the same
+image and no seam runs between them. Both use the texture's filter and wraps.
+A picture that shrinks past the threshold from one frame to the next goes from
+point or bilinear samples of the level to samples of its average, which shows
+on a very fine pattern (a one-texel checkerboard turns
 from aliased to grey) and hardly on a photograph or a video frame. A 640x480
 texture on a 640x480 target is drawn from tiles at 640x480 and at 320x240
 (16 rectangles, 12 tiles), and from the reduced image at 64x48 or repeated 8 x 8
@@ -900,10 +903,13 @@ windows of 256 texels at multiples of 128, the image continued past its ends
 as the wrap continues it, with one window from -128 across the seam of a
 repeat. A tile is 128 KiB at most. A 640x480 texture drawn whole takes up to
 12 of them (1.5 MiB) clamped and 25 (3.1 MiB) repeating, a 1024x960 one up to
-49 (6.1 MiB) clamped, beside the reduced image of up to 175 KiB; the pool grows
-and evicts as for any other texture. A sub-image of the whole level (a video
-frame) writes no tile: the tiles it replaces are dropped and filled when next
-drawn, and the reduced image is reduced again only when a draw takes it.
+49 (6.1 MiB) clamped, beside the reduced image (172 KiB with its mipmaps, 86
+pool pages). Allocating a tile does not grow the pool: it evicts the least
+recently used images, never the reduced image of the texture it is for, or
+waits for the card. The 320 windows are a limit on what a draw asks for, and
+reserve no memory. A sub-image of the whole level (a video frame) writes no
+tile: the tiles it replaces are dropped and filled when next drawn, and the
+reduced image is reduced again only when a draw takes it.
 
 ### Base level, LOD limits and LOD bias
 

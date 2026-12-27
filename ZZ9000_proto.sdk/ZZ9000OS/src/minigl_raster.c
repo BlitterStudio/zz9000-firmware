@@ -7423,6 +7423,11 @@ void minigl_raster_test_refresh_textures(void)
 {
     minigl_rix_backend_test_refresh(&g_rix);
 }
+
+const MiniGLRixBackend *minigl_raster_test_backend(void)
+{
+    return &g_rix;
+}
 #endif
 
 int minigl_raster_has_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,

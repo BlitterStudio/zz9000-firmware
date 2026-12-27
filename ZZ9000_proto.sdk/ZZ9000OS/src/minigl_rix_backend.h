@@ -360,6 +360,10 @@ typedef struct MiniGLRixChoose {
     RixTextureLodState lod;
     float texels_s, texels_t;
     float least_s, least_t;
+    /* The last triangle that decided: S/Q, T/Q and Q at the target's
+     * corners, and its side (-1: none yet). */
+    float at[4][3];
+    int8_t side;
 } MiniGLRixChoose;
 
 /* What a draw of a tiled texture samples, taken from the texture when the

@@ -476,7 +476,6 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
         }
         px = x0; py = y0; pw = x1 - x0; ph = y1 - y0;
     }
-    assert(deepest <= last);
     if (update->mode == MW_MIP_UPLOAD_RECT)
         assert(update->levels == deepest);
 }

@@ -8808,13 +8808,69 @@ static void test_npot_generated_chain_updates(void)
     printf("PASS: test_npot_generated_chain_updates\n");
 }
 
+extern const MiniGLRixBackend *minigl_raster_test_backend(void);
+
+/* Every texel of every tile of a 640x480 texture whose texel (x, y) is
+ * `pattern(x, y)`, each mapped to the image as its window and wrap say. */
+static unsigned check_resident_tiles(uint16_t (*pattern)(uint32_t, uint32_t))
+{
+    const MiniGLRixBackend *rix = minigl_raster_test_backend();
+    unsigned i, tiles = 0U;
+
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i) {
+        const MiniGLRixTexture *t = &rix->textures[i];
+        const uint8_t *texels;
+        uint32_t x, y, width, height;
+
+        if (t->valid != MINIGL_RIX_TEXTURE_TILE || t->deleted)
+            continue;
+        ++tiles;
+        assert(t->levels == 1U && t->format == RIX_TEXTURE_RGB565);
+        width = 1U << t->width_log2;
+        height = 1U << t->height_log2;
+        texels = rix->platform.texture_memory +
+                 (size_t)t->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES;
+        for (y = 0U; y < height; ++y)
+            for (x = 0U; x < width; ++x) {
+                int ax = (int)x, ay = (int)y;
+                const uint8_t *at = texels + ((size_t)y * width + x) * 2U;
+
+                if ((t->tile_axes & MINIGL_RIX_TILE_WINDOW_S) != 0U)
+                    ax += (int16_t)t->tile_x * 128;
+                if ((t->tile_axes & MINIGL_RIX_TILE_WINDOW_T) != 0U)
+                    ay += (int16_t)t->tile_y * 128;
+                ax = (t->tile_axes & MINIGL_RIX_TILE_CLAMP_S) != 0U ?
+                     (ax < 0 ? 0 : ax > 639 ? 639 : ax) : ((ax % 640) + 640) % 640;
+                ay = (t->tile_axes & MINIGL_RIX_TILE_CLAMP_T) != 0U ?
+                     (ay < 0 ? 0 : ay > 479 ? 479 : ay) : ((ay % 480) + 480) % 480;
+                assert((uint16_t)(at[0] | at[1] << 8) == pattern((uint32_t)ax, (uint32_t)ay));
+            }
+    }
+    return tiles;
+}
+
+static uint16_t checker_pattern(uint32_t x, uint32_t y)
+{
+    return ((x ^ y) & 1U) != 0U ? 0xffffU : 0U;
+}
+
+/* A different value at every position a shift could confuse. */
+static uint16_t position_pattern(uint32_t x, uint32_t y)
+{
+    return (uint16_t)(x * 13U + y * 641U);
+}
+
 /* Issue 556: a 640x480 one-texel checkerboard drawn 1:1.  RasterIX draws it
  * from tiles at its own size (the backend tests compare every texel read),
  * not from a 256x256 average, and the CPU rasterizer, the reference, shows
  * the checkerboard. */
 static void test_npot_checkerboard_one_to_one(void)
 {
-    for (int hardware = 0; hardware < 2; ++hardware) {
+    /* On the CPU the checkerboard; in hardware it and then a pattern that no
+     * shift of the tile's texels would keep. */
+    for (int pass = 0; pass < 3; ++pass) {
+        const int hardware = pass != 0;
+        uint16_t (*pattern)(uint32_t, uint32_t) = pass == 2 ? position_pattern : checker_pattern;
         MiniGLRixPlatform platform;
         mw_ctx *c;
         uint8_t *q, *at;
@@ -8838,8 +8894,10 @@ static void test_npot_checkerboard_one_to_one(void)
             mw_put_be32(q + 56, 640U * 80U * 2U);
             at = q + 60;
             for (uint32_t y = strip; y < strip + 80U; ++y)
-                for (uint32_t x = 0; x < 640U; ++x, at += 2)
-                    at[0] = at[1] = ((x ^ y) & 1U) != 0U ? 0xffU : 0U;
+                for (uint32_t x = 0; x < 640U; ++x, at += 2) {
+                    at[0] = (uint8_t)(pattern(x, y) >> 8);
+                    at[1] = (uint8_t)pattern(x, y);
+                }
             span_submit(c, MW_TEXTURE_SUB_RAW, 60U + 640U * 80U * 2U);
         }
         memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
@@ -8850,6 +8908,7 @@ static void test_npot_checkerboard_one_to_one(void)
             assert(minigl_raster_draws_hardware() == 1U);
             assert(minigl_rix_work.tile_levels_filled > 0U);
             assert(minigl_rix_work.texels_resampled == 0U);
+            assert(check_resident_tiles(pattern) > 0U);
         } else {
             const uint32_t *pixels = c->color_buffers[c->state.target.back];
 
