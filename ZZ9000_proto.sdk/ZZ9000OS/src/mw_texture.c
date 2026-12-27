@@ -1157,8 +1157,10 @@ static void mw_texmgr_regenerate_rect(mw_texture *t, uint32_t x, uint32_t y,
             x1 = w;
         if (y1 > h)
             y1 = h;
+        /* Only dropped columns or rows changed: nothing from here down does.
+         * The levels already refreshed are all the rasterizer lacks. */
         if (x0 >= x1 || y0 >= y1)
-            return; /* nothing deeper changes; the rasterizer still needs the whole chain */
+            break;
         mw_mip_fill(t->pixels[lvl], w, x0, y0, x1, y1, t->pixels[lvl - 1U],
                     t->widths[lvl - 1U], t->heights[lvl - 1U]);
         update->rect[lvl].x = (uint16_t)x0;

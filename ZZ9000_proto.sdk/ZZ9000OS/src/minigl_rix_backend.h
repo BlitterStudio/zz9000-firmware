@@ -88,11 +88,20 @@ typedef void (*MiniGLRixFencePublishFn)(void *context, uintptr_t address,
 typedef uint32_t (*MiniGLRixOwnerForAddressFn)(void *context, uintptr_t address);
 typedef void (*MiniGLRixQuarantineOwnerFn)(void *context, uint32_t owner);
 
-/* The image of one level of a 2D texture as the CPU renderer keeps it: RGBA8
- * texels (0xRRGGBBAA), rows of `width`.  0 when that level is not defined.
- * The backend builds the tiles of a texture larger than 256 texels from it
- * (see MINIGL_RIX_TEXTURE_TILE). */
-typedef int (*MiniGLRixLevelSourceFn)(void *context, uint32_t id, uint8_t level,
+/* MiniGLRixLevelSourceFn `face` of a 2D texture. */
+#define MINIGL_RIX_FACE_2D 0xffU
+/* MiniGLRixTexture.tile_axes.  WINDOW: the axis holds a window from
+ * tile_x * 128 (tile_y * 128) rather than the whole level.  CLAMP: past the
+ * end of the level its last texel is repeated; without it the level repeats. */
+#define MINIGL_RIX_TILE_WINDOW_S 1U
+#define MINIGL_RIX_TILE_WINDOW_T 2U
+#define MINIGL_RIX_TILE_CLAMP_S 4U
+#define MINIGL_RIX_TILE_CLAMP_T 8U
+/* The image of one level of a 2D texture, or of a cube face (0..5), as the
+ * CPU renderer keeps it: RGBA8 texels (0xRRGGBBAA), rows of `width`.  0 when
+ * that level is not defined.  The backend builds tiles (see
+ * MINIGL_RIX_TEXTURE_TILE) from it, and catches up reduced images. */
+typedef int (*MiniGLRixLevelSourceFn)(void *context, uint32_t id, uint8_t face, uint8_t level,
                                       const uint32_t **rgba, uint16_t *width,
                                       uint16_t *height);
 
@@ -153,6 +162,22 @@ typedef struct MiniGLRixVertex {
     float fog;
 } MiniGLRixVertex;
 
+#if defined(MINIGL_HOST_TEST)
+/* What texture updates, and the draws after them, cost.  Host tests reset and
+ * read these. */
+typedef struct MiniGLRixWork {
+    uint64_t texels_examined;  /* read to classify alpha and precision */
+    uint64_t texels_resampled; /* source texels read by the resampler */
+    uint64_t bytes_written;    /* to texture memory, copies included */
+    uint32_t tiles_dropped;
+    uint32_t tile_levels_filled;
+} MiniGLRixWork;
+extern MiniGLRixWork minigl_rix_work;
+#define MINIGL_RIX_WORK(field, amount) (minigl_rix_work.field += (amount))
+#else
+#define MINIGL_RIX_WORK(field, amount) ((void)0)
+#endif
+
 /* Levels a RasterIX texture can hold: 256 texels a side is level 0, 1x1 is
  * level 8. */
 #define MINIGL_RIX_MAX_LEVELS 9U
@@ -210,6 +235,18 @@ typedef struct MiniGLRixTexture {
     uint8_t tile_level;
     uint16_t tile_x;
     uint16_t tile_y;
+    /* A tile: MINIGL_RIX_TILE_* per axis. */
+    uint8_t tile_axes;
+    /* A 2D texture whose level 0 is not a power of two on both axes and has a
+     * side above 256 (and none above 4096).  Its pages hold the reduced
+     * image (width, height and the levels are that image's), and a draw of
+     * unit 0 alone samples tiles of its own size instead. */
+    uint8_t tileable;
+    /* Reduced levels behind the images they were reduced from, and per level
+     * the cells of an 8 x 8 grid over it that changed since: brought up to
+     * date when a draw next reads the pages. */
+    uint16_t dirty_levels;
+    uint64_t dirty_cells[MINIGL_RIX_MAX_LEVELS];
     uint8_t deleted;
     uint8_t pin_count;
     /* Sampler state RasterIX cannot express exactly (anisotropy, a cube map, a
@@ -280,6 +317,9 @@ typedef struct MiniGLRixRecordedOp {
     uint8_t depth_remap;
     uint8_t cube;             /* 0, or 1 + the face of a unit-0 cube draw (scale S,T,Q together) */
     uint8_t tiled;            /* unit 0 samples the tiles of a texture above 256 */
+    /* A draw that takes tiles or the reduced image of a tileable texture per
+     * triangle (MiniGLRixChoose); tiled says which this op samples. */
+    uint8_t choose;
     /* 0, or 1 + the side of MiniGLRixFilterSplit the op samples. */
     uint8_t filter_split;
 } MiniGLRixRecordedOp;
@@ -310,12 +350,31 @@ typedef struct MiniGLRixFilterRect {
 
 #define MINIGL_RIX_FILTER_DEFERRED 128U
 
+/* A draw of a tileable texture that may sample its reduced image: that
+ * image's sampler, the texels of the level the tiles would sample, and the
+ * texels a pixel from which the reduced image loses nothing (both axes). */
+typedef struct MiniGLRixChoose {
+    uint32_t id;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint16_t needed;
+    RixTextureLodState lod;
+    float texels_s, texels_t;
+    float least_s, least_t;
+    /* The last triangle that decided: S/Q, T/Q and Q at the target's
+     * corners, and its side (-1: none yet). */
+    float at[4][3];
+    int8_t side;
+} MiniGLRixChoose;
+
 /* What a draw of a tiled texture samples, taken from the texture when the
  * draw begins (backend_record_draw).  Levels are the application's. */
 typedef struct MiniGLRixTileDraw {
     uint32_t id;
     uint16_t min_filter, mag_filter, wrap_s, wrap_t;
     uint8_t width_log2, height_log2;
+    /* The texels of an axis of level `low` that is not a power of two (such a
+     * draw is not mipmapped), 0 for a power-of-two axis. */
+    uint16_t texels_s, texels_t;
     uint8_t format, gl13_class;
     /* Levels the CPU renderer can sample: low..high, as the LOD register
      * would hold them (low == high without mipmapping). */
@@ -428,6 +487,7 @@ typedef struct MiniGLRixBackend {
     uint16_t draw_first_op;      /* first op of the draw being collected */
     MiniGLRixTileDraw tile;      /* the tiled texture of the draw being collected */
     MiniGLRixFilterSplit filter_split; /* the split filters of the draw being collected */
+    MiniGLRixChoose choose;      /* the choose draw being collected */
     /* Rectangles of the side a split-filter triangle draws second. */
     MiniGLRixFilterRect filter_deferred[MINIGL_RIX_FILTER_DEFERRED];
     uint16_t filter_deferred_count;
@@ -623,6 +683,7 @@ void minigl_rix_backend_log_fallback(uint32_t reason);
 void minigl_rix_backend_log_context_backend(const MiniGLRixBackend *backend);
 #ifdef MINIGL_HOST_TEST
 void minigl_rix_backend_test_retire_fences(MiniGLRixBackend *backend);
+void minigl_rix_backend_test_refresh(MiniGLRixBackend *backend);
 uint8_t minigl_rix_backend_test_command_buffer_count(const MiniGLRixBackend *backend);
 size_t minigl_rix_backend_test_command_words(const MiniGLRixBackend *backend);
 #endif

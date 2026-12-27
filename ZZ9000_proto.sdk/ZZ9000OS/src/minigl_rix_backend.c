@@ -10,6 +10,9 @@
 
 #if defined(MINIGL_HOST_TEST) || defined(MINIGL_SERVICE_HOST_TEST)
 void (*g_rix_test_log)(const char *fmt, ...) = NULL;
+#if defined(MINIGL_HOST_TEST)
+MiniGLRixWork minigl_rix_work;
+#endif
 #define RIX_LOG(...) do { if (g_rix_test_log) g_rix_test_log(__VA_ARGS__); } while (0)
 #else
 #define RIX_LOG(...) minigl_platform_logf(__VA_ARGS__)
@@ -1261,7 +1264,11 @@ static int texture_lod_plan(const MiniGLRixBackend *backend, const MiniGLRixText
  * 0 is that level, so it needs no LOD register.  A mipmapped texture always
  * needs the register, which limits each tile to the levels it holds.  An axis
  * of more than 256 texels is cut into clamped windows, so it can repeat or
- * clamp but not mirror or clamp to the border. */
+ * clamp but not mirror or clamp to the border.  A tileable texture draws from
+ * tiles only without mipmapping (a level of its chain does not halve exactly,
+ * while the TMU halves the coordinate) and only with repeat or clamp. */
+static uint8_t texture_log2(uint16_t value);
+
 static uint32_t backend_tile_plan(const MiniGLRixBackend *backend, const MiniGLRixTexture *tex,
                                   MiniGLRixTileDraw *draw)
 {
@@ -1276,9 +1283,11 @@ static uint32_t backend_tile_plan(const MiniGLRixBackend *backend, const MiniGLR
         return ZZ9K_MGL_FALLBACK_MULTITEXTURE;
     if ((backend->state.gl13_flags & (ZZ9K_MGL_GL13_SECONDARY | ZZ9K_MGL_GL13_CUBE)) != 0U ||
         (tex->width_log2 > 8U && wrap_extended(tex->wrap_s)) ||
-        (tex->height_log2 > 8U && wrap_extended(tex->wrap_t)))
+        (tex->height_log2 > 8U && wrap_extended(tex->wrap_t)) ||
+        (tex->tileable && (wrap_extended(tex->wrap_s) || wrap_extended(tex->wrap_t))))
         return ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
-    if (backend->platform.level_source == NULL || !texture_filter_supported(backend, tex))
+    if (backend->platform.level_source == NULL || (tex->tileable && mip) ||
+        !texture_filter_supported(backend, tex))
         return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
     if (mip) {
         if (!control->complete || !backend_lod_capable(backend) ||
@@ -1327,6 +1336,23 @@ static uint32_t backend_tile_plan(const MiniGLRixBackend *backend, const MiniGLR
     draw->wrap_t = tex->wrap_t;
     draw->width_log2 = tex->width_log2;
     draw->height_log2 = tex->height_log2;
+    if (tex->tileable) {
+        const uint32_t *rgba;
+        uint16_t width, height;
+
+        if (!backend->platform.level_source(backend->platform.context, tex->id,
+                                            MINIGL_RIX_FACE_2D, (uint8_t)first, &rgba, &width,
+                                            &height) ||
+            rgba == NULL || width == 0U || height == 0U ||
+            width > (1U << (MINIGL_RIX_TILED_LEVELS - 1U)) ||
+            height > (1U << (MINIGL_RIX_TILED_LEVELS - 1U)))
+            return ZZ9K_MGL_FALLBACK_TEXTURE_FILTER;
+        /* The log2 sizes a tile's math takes are those of level 0. */
+        draw->texels_s = (width & (width - 1U)) != 0U ? width : 0U;
+        draw->texels_t = (height & (height - 1U)) != 0U ? height : 0U;
+        draw->width_log2 = (uint8_t)(texture_log2(width) + first);
+        draw->height_log2 = (uint8_t)(texture_log2(height) + first);
+    }
     draw->format = tex->format;
     draw->gl13_class = tex->gl13_class;
     draw->low = (uint8_t)low;
@@ -1368,9 +1394,16 @@ static int backend_secondary_first(const ZZ9KMiniGLPacketSetState *state)
  * draw can each reach, so each of its faces is judged with the same state
  * before a draw records anything.  A condition added to one of these helpers
  * therefore holds for faces too. */
+static int backend_tileable_draw(const MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
+                                 MiniGLRixTileDraw *draw);
+
 static uint32_t backend_texture_sampler_fallback(const MiniGLRixBackend *backend,
                                                  const MiniGLRixTexture *tex)
 {
+    MiniGLRixTileDraw plan;
+
+    if (backend_tileable_draw(backend, tex, &plan))
+        return ZZ9K_MGL_FALLBACK_NONE;
     if (framebuffer_texture_loss(&backend->state, tex, 0U))
         return ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE;
     return texture_sampler_supported(backend, tex) &&
@@ -1462,10 +1495,13 @@ static uint32_t backend_texture_lod_fallback(const MiniGLRixBackend *backend,
     RixTextureLodState lod;
     uint16_t needed;
 
-    if (tex->tiled) {
+    {
         MiniGLRixTileDraw plan;
 
-        return backend_tile_plan(backend, tex, &plan);
+        if (tex->tiled)
+            return backend_tile_plan(backend, tex, &plan);
+        if (backend_tileable_draw(backend, tex, &plan))
+            return ZZ9K_MGL_FALLBACK_NONE;
     }
     if (texture_filter_supported(backend, tex))
         return texture_lod_plan(backend, tex, backend->state.lod_bias[0], &lod, &needed) ?
@@ -1520,6 +1556,14 @@ static uint32_t backend_texture_fallback(const MiniGLRixBackend *backend,
 
     if (tex == NULL || (tex->levels & 1U) == 0U)
         return ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED;
+    {
+        MiniGLRixTileDraw plan;
+
+        /* The tiles hold the texture at its own size, so the rules for a
+         * reduced one do not apply to them. */
+        if (backend_tileable_draw(backend, tex, &plan))
+            return ZZ9K_MGL_FALLBACK_NONE;
+    }
     reason = backend_texture_sampler_fallback(backend, tex);
     if (reason == ZZ9K_MGL_FALLBACK_NONE && combine)
         reason = backend_texture_combine_fallback(backend, tex);
@@ -1626,6 +1670,11 @@ static uint8_t texture_input_loss(const MiniGLRixTexture *tex, const uint32_t *r
     for (i = 0U; i < count && (loss & check) != check; ++i) {
         uint32_t pixel = rgba[i];
 
+        /* One step a call and one every 16384 texels of a whole level. */
+        if ((i & 16383U) == 0U)
+            rix_drv_progress();
+        MINIGL_RIX_WORK(texels_examined, 1U);
+
         if (tex->format == RIX_TEXTURE_RGB565) {
             uint32_t low = ((pixel >> 5U) & 0x07000700U) | ((pixel >> 6U) & 0x00030000U);
 
@@ -1700,25 +1749,30 @@ static uint16_t texture_dimension(uint16_t value)
 
 /* One stored texel per output position: the nearest source texel when the
  * axis grows or keeps its size, the average of the source span when it
- * shrinks, so one-texel strokes fade instead of disappearing. */
+ * shrinks, so one-texel strokes fade instead of disappearing.  `out` receives
+ * the stored texels [left, right) x [top, bottom), row after row. */
 static void texture_resample(uint32_t *out, uint16_t out_width, uint16_t out_height,
-                             const uint32_t *rgba, uint16_t width, uint16_t height)
+                             const uint32_t *rgba, uint16_t width, uint16_t height,
+                             uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
 {
     uint32_t x, y;
 
-    for (y = 0U; y < out_height; ++y) {
+    for (y = top; y < bottom; ++y) {
         uint32_t y0 = y * height / out_height;
         uint32_t y1 = height > out_height ? (y + 1U) * height / out_height : y0 + 1U;
 
-        for (x = 0U; x < out_width; ++x) {
+        rix_drv_progress();
+        for (x = left; x < right; ++x) {
+            uint32_t *texel_out = &out[(y - top) * (right - left) + (x - left)];
             uint32_t x0 = x * width / out_width;
             uint32_t x1 = width > out_width ? (x + 1U) * width / out_width : x0 + 1U;
             uint32_t sum[4] = { 0U, 0U, 0U, 0U };
             uint32_t count = (x1 - x0) * (y1 - y0);
             uint32_t sx, sy, channel, texel = 0U;
 
+            MINIGL_RIX_WORK(texels_resampled, count);
             if (count == 1U) {
-                out[y * out_width + x] = rgba[y0 * width + x0];
+                *texel_out = rgba[y0 * width + x0];
                 continue;
             }
             for (sy = y0; sy < y1; ++sy)
@@ -1727,10 +1781,51 @@ static void texture_resample(uint32_t *out, uint16_t out_width, uint16_t out_hei
                         sum[channel] += (rgba[sy * width + sx] >> (channel * 8U)) & 0xffU;
             for (channel = 0U; channel < 4U; ++channel)
                 texel |= ((sum[channel] + count / 2U) / count) << (channel * 8U);
-            out[y * out_width + x] = texel;
+            *texel_out = texel;
         }
     }
 }
+
+/* texture_input_loss over a rectangle of an image `stride` texels wide. */
+static uint8_t texture_rect_loss(const MiniGLRixTexture *tex, const uint32_t *rgba,
+                                 uint32_t stride, uint32_t x, uint32_t y, uint32_t width,
+                                 uint32_t height, uint8_t check, uint8_t loss)
+{
+    uint32_t row;
+
+    for (row = 0U; row < height && (loss & check) != check; ++row)
+        loss = texture_input_loss(tex, rgba + (size_t)(y + row) * stride + x, width, check,
+                                  loss);
+    return loss;
+}
+
+/* Which level texel each of `count` tile texels from `origin` (which may be
+ * negative) holds, on a level of `source` texels. */
+static void backend_tile_map(uint16_t *map, unsigned count, int origin, unsigned source,
+                             int clamp)
+{
+    unsigned k;
+    int at = origin;
+
+    if (!clamp) {
+        at %= (int)source;
+        if (at < 0)
+            at += (int)source;
+    }
+    for (k = 0U; k < count; ++k, ++at) {
+        if (clamp) {
+            map[k] = (uint16_t)(at < 0 ? 0 : at >= (int)source ? (int)source - 1 : at);
+        } else {
+            if (at >= (int)source)
+                at = 0;
+            map[k] = (uint16_t)at;
+        }
+    }
+}
+
+/* Where a level is reduced before it is written: by an upload, or by a draw
+ * catching a reduced image up, never both at once. */
+static uint32_t g_reduced[256U * 256U];
 
 static uint8_t texture_log2(uint16_t value)
 {
@@ -1990,6 +2085,7 @@ static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *te
         uint32_t chunk = (MINIGL_RIX_TEXTURE_PAGE_BYTES - page_offset) / 2U;
         uint8_t *destination;
 
+        rix_drv_progress();
         if (page >= texture->page_count)
             return 0;
         if (chunk > texels - written)
@@ -1998,6 +2094,7 @@ static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *te
             (size_t)(texture->first_page + page) * MINIGL_RIX_TEXTURE_PAGE_BYTES + page_offset;
         if (!backend_convert_texels(destination, rgba + written, chunk, texture))
             return 0;
+        MINIGL_RIX_WORK(bytes_written, (size_t)chunk * 2U);
         if (backend->platform.cache_clean != NULL)
             backend->platform.cache_clean(backend->platform.context,
                                           (uintptr_t)destination, (size_t)chunk * 2U);
@@ -2130,9 +2227,26 @@ static int texture_tiled_size(uint16_t width, uint16_t height)
            height <= (1U << (MINIGL_RIX_TILED_LEVELS - 1U));
 }
 
-/* Tiles hold the image they were built from.  Any upload, sub-image or
- * delete of the texture drops them; one a recorded draw still samples stays
- * until that draw has retired. */
+/* A level 0 that keeps a reduced image and can also be drawn from tiles at its
+ * own size (MiniGLRixTexture.tileable): not a power of two on both axes, a
+ * side above 256 and none above 4096. */
+static int texture_tileable_size(uint16_t width, uint16_t height)
+{
+    return ((width & (width - 1U)) != 0U || (height & (height - 1U)) != 0U) &&
+           (width > 256U || height > 256U) &&
+           width <= (1U << (MINIGL_RIX_TILED_LEVELS - 1U)) &&
+           height <= (1U << (MINIGL_RIX_TILED_LEVELS - 1U));
+}
+
+static void backend_patch_tiles(MiniGLRixBackend *backend, uint32_t id, unsigned level,
+                                const uint32_t *rgba, uint32_t width, uint32_t height,
+                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+
+/* Tiles hold the image they were built from.  An upload of level 0 or a
+ * delete drops them, an upload of a deeper level drops that level from them,
+ * and a sub-image rewrites the texels it changed (backend_patch_tiles); a
+ * tile a recorded draw still samples stays as it is until that draw has
+ * retired. */
 static void backend_drop_tiles(MiniGLRixBackend *backend, uint32_t id)
 {
     size_t index;
@@ -2143,6 +2257,7 @@ static void backend_drop_tiles(MiniGLRixBackend *backend, uint32_t id)
         if (tile->valid != MINIGL_RIX_TEXTURE_TILE || tile->id != id || tile->deleted)
             continue;
         tile->deleted = 1U;
+        MINIGL_RIX_WORK(tiles_dropped, 1U);
         if (tile->pin_count == 0U)
             backend_release_texture(backend, tile);
     }
@@ -2153,7 +2268,6 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                                   const uint32_t *rgba, uint16_t width,
                                   uint16_t height, uint16_t format)
 {
-    static uint32_t scaled[256U * 256U];
     MiniGLRixTexture *texture;
     uint16_t out_width;
     uint16_t out_height;
@@ -2166,7 +2280,7 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     if (backend->platform.texture_memory == NULL &&
         !backend_grow_texture_pool(backend, MINIGL_RIX_TEXTURE_PAGE_BYTES))
         return 0;
-    if (!cube)
+    if (!cube && level == 0U)
         backend_drop_tiles(backend, id);
     texture = cube ? backend_texture_face(backend, id, face) : backend_texture(backend, id);
     if (level == 0U) {
@@ -2214,6 +2328,8 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         if (cube)
             texture->valid = (uint8_t)(2U + face);
         texture->tiled = (uint8_t)tiled;
+        texture->tileable = (uint8_t)(!cube && backend->platform.level_source != NULL &&
+                                      texture_tileable_size(width, height));
         texture->min_filter = min_filter;
         texture->mag_filter = mag_filter;
         texture->wrap_s = cube ? GL_CLAMP_TO_EDGE : wrap_s;
@@ -2237,23 +2353,35 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             if (texture->format == RIX_TEXTURE_RGBA4444) {
                 size_t texel;
 
-                for (texel = 0U; texel < (size_t)width * height; ++texel)
+                for (texel = 0U; texel < (size_t)width * height; ++texel) {
+                    if ((texel & 16383U) == 0U)
+                        rix_drv_progress();
                     if ((rgba[texel] & 0xffU) != 0xffU)
                         break;
+                }
+                MINIGL_RIX_WORK(texels_examined, texel);
                 if (texel == (size_t)width * height)
                     texture->format = RIX_TEXTURE_RGB565;
             }
         }
     } else {
-        if (texture == NULL || level >= 16U ||
-            (texture->required_levels & (uint16_t)(1U << level)) == 0U)
+        if (texture == NULL || level >= 16U)
             return 0;
+        /* A level past the stored chain: a reduced image's chain ends before
+         * the application's, and there is nothing to store. */
+        if ((texture->required_levels & (uint16_t)(1U << level)) == 0U)
+            return 1;
         out_width = texture->width >> level;
         out_height = texture->height >> level;
         if (out_width == 0U) out_width = 1U;
         if (out_height == 0U) out_height = 1U;
         if (!texture->tiled && !backend_writable_texture(backend, &texture))
             return 0;
+        /* A level of another size than the tiles were built from drops out
+         * of them whole, never written into them. */
+        if (!cube)
+            backend_patch_tiles(backend, id, level, rgba, width, height, 0U, 0U, width,
+                                height);
     }
     if (texture->tiled) {
         /* The tiles are built from the CPU renderer's image when a draw needs
@@ -2278,13 +2406,14 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
     /* A level stored at its own size needs no resampled copy: the resampler
      * divides per texel, in software on the Cortex-A9. */
     if (width != out_width || height != out_height)
-        texture_resample(scaled, out_width, out_height, rgba, width, height);
+        texture_resample(g_reduced, out_width, out_height, rgba, width, height, 0U, 0U,
+                         out_width, out_height);
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                     (uint8_t)level);
     bytes = (uint32_t)out_width * out_height * 2U;
     if (offset == UINT32_MAX || bytes / 2U > UINT32_MAX - offset ||
         !backend_write_texture(backend, texture, offset,
-                               width != out_width || height != out_height ? scaled : rgba,
+                               width != out_width || height != out_height ? g_reduced : rgba,
                                bytes / 2U))
         return 0;
     {
@@ -2298,10 +2427,13 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             texture->levels_resampled |= bit;
             /* Resampled levels route GL_COMBINE to the CPU, but the alpha the
              * RGB565 storage drops still has to be known to the classic
-             * environments. */
+             * environments.  A tileable texture is also drawn at its own size,
+             * where everything counts. */
             texture->level_input_loss[level] =
                 texture_input_loss(texture, rgba, (size_t)width * height,
-                                   RIX_COMBINE_ALPHA, 0U) & RIX_COMBINE_ALPHA;
+                                   texture->tileable ?
+                                   (uint8_t)(texture_level_check(texture, (uint8_t)level) |
+                                             RIX_COMBINE_ALPHA) : RIX_COMBINE_ALPHA, 0U);
         } else {
             texture->levels_resampled &= (uint16_t)~bit;
             texture->level_input_loss[level] =
@@ -2310,6 +2442,7 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         }
     }
     texture->levels |= (uint16_t)(1U << level);
+    texture->dirty_levels &= (uint16_t)~(1U << level);
     /* Rounding a dimension up can make the stored chain longer than the
      * app's: a chain the app ends at 1x1 repeats that texel down to the
      * stored 1x1, or the texture never becomes mip-complete. */
@@ -2327,11 +2460,11 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
             if (next_height == 0U) next_height = 1U;
             texels = next_width * next_height;
             for (index = 0U; index < texels; ++index)
-                scaled[index] = rgba[0];
+                g_reduced[index] = rgba[0];
             offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                             (uint8_t)next);
             if (offset == UINT32_MAX ||
-                !backend_write_texture(backend, texture, offset, scaled, texels))
+                !backend_write_texture(backend, texture, offset, g_reduced, texels))
                 return 0;
             texture->levels |= (uint16_t)(1U << next);
             texture->levels_resampled |= (uint16_t)(1U << next);
@@ -2522,6 +2655,7 @@ static MiniGLRixTexture *backend_clone_texture(MiniGLRixBackend *backend,
         return NULL;
     }
     bytes = (size_t)source->page_count * MINIGL_RIX_TEXTURE_PAGE_BYTES;
+    MINIGL_RIX_WORK(bytes_written, bytes);
     memcpy(backend->platform.texture_memory +
                (size_t)copy->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES,
            backend->platform.texture_memory +
@@ -2555,9 +2689,119 @@ static int backend_writable_texture(MiniGLRixBackend *backend, MiniGLRixTexture 
     return backend_drain_for(backend, MGLP_FEED_WAIT_TEXTURE);
 }
 
+/* A sub-image of application level `level` into the resident tiles of `id`:
+ * `rgba` is the whole level (`width` x `height`), of which [x0, x1) x [y0, y1)
+ * changed.  A tile holding some of those texels gets them rewritten, in a copy
+ * when a recorded draw samples it.  One whose level changed whole, or that
+ * cannot be copied, loses that image and is filled again when drawn. */
+static void backend_patch_tiles(MiniGLRixBackend *backend, uint32_t id, unsigned level,
+                                const uint32_t *rgba, uint32_t width, uint32_t height,
+                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    static uint16_t map_s[256U], map_t[256U];
+    static uint32_t row[256U];
+    const uint32_t before = backend->texture_incarnation_clock;
+    size_t index;
+
+    for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index) {
+        MiniGLRixTexture *tile = &backend->textures[index];
+        unsigned r, tile_width, tile_height, columns = 0U, rows = 0U, x, y;
+        uint32_t offset;
+
+        /* A copy made below already has the new texels. */
+        if (tile->valid != MINIGL_RIX_TEXTURE_TILE || tile->id != id || tile->deleted ||
+            level < tile->tile_level || (int32_t)(tile->incarnation - before) > 0)
+            continue;
+        r = level - tile->tile_level;
+        if (r >= MINIGL_RIX_MAX_LEVELS || (tile->levels & (1U << r)) == 0U)
+            continue;
+        tile_width = (unsigned)tile->width >> r;
+        tile_height = (unsigned)tile->height >> r;
+        tile_width = tile_width != 0U ? tile_width : 1U;
+        tile_height = tile_height != 0U ? tile_height : 1U;
+        /* A large texture can have hundreds of tiles resident. */
+        rix_drv_progress();
+        backend_tile_map(map_s, tile_width,
+                         (tile->tile_axes & MINIGL_RIX_TILE_WINDOW_S) != 0U ?
+                         ((int)(int16_t)tile->tile_x * 128) / (1 << r) : 0,
+                         width, (tile->tile_axes & MINIGL_RIX_TILE_CLAMP_S) != 0U);
+        backend_tile_map(map_t, tile_height,
+                         (tile->tile_axes & MINIGL_RIX_TILE_WINDOW_T) != 0U ?
+                         ((int)(int16_t)tile->tile_y * 128) / (1 << r) : 0,
+                         height, (tile->tile_axes & MINIGL_RIX_TILE_CLAMP_T) != 0U);
+        for (x = 0U; x < tile_width; ++x)
+            columns += map_s[x] >= x0 && map_s[x] < x1;
+        for (y = 0U; y < tile_height; ++y)
+            rows += map_t[y] >= y0 && map_t[y] < y1;
+        if (columns == 0U || rows == 0U)
+            continue;
+        if (columns == tile_width && rows == tile_height) {
+            MINIGL_RIX_WORK(tiles_dropped, 1U);
+            if (tile->pin_count != 0U)
+                tile->deleted = 1U;
+            else
+                tile->levels &= (uint16_t)~(1U << r);
+            continue;
+        }
+        if (tile->pin_count != 0U) {
+            MiniGLRixTexture *copy = backend_clone_texture(backend, tile);
+
+            if (copy == NULL) {
+                MINIGL_RIX_WORK(tiles_dropped, 1U);
+                tile->deleted = 1U;
+                continue;
+            }
+            tile = copy;
+        }
+        offset = rix_texture_mip_offset(tile->width_log2, tile->height_log2, (uint8_t)r);
+        for (y = 0U; y < tile_height; ++y) {
+            const uint32_t *line;
+
+            if (map_t[y] < y0 || map_t[y] >= y1)
+                continue;
+            line = rgba + (size_t)map_t[y] * width;
+            for (x = 0U; x < tile_width;) {
+                unsigned first = x, count = 0U;
+
+                while (x < tile_width && map_s[x] >= x0 && map_s[x] < x1)
+                    row[count++] = line[map_s[x++]];
+                if (count == 0U) {
+                    ++x;
+                    continue;
+                }
+                if (offset == UINT32_MAX ||
+                    !backend_write_texture(backend, tile, offset + y * tile_width + first, row,
+                                           count))
+                    tile->deleted = 1U;
+            }
+        }
+    }
+}
+
+/* The loss of `level` after a sub-image of it: what the new texels lose is
+ * added to what the level had, and a sub-image of the whole level replaces
+ * that.  A texel that lost something and was overwritten since keeps counting
+ * until then, which leaves such a draw on the CPU rather than drawing it
+ * wrong. */
+static void backend_subimage_loss(MiniGLRixTexture *texture, uint16_t level,
+                                  const uint32_t *rgba, uint16_t source_width,
+                                  uint16_t source_height, uint16_t xoffset, uint16_t yoffset,
+                                  uint16_t width, uint16_t height, uint8_t check)
+{
+    uint8_t loss = width == source_width && height == source_height ?
+                   0U : texture->level_input_loss[level];
+
+    texture->level_input_loss[level] =
+        texture_rect_loss(texture, rgba, source_width, xoffset, yoffset, width, height, check,
+                          loss);
+}
+
 /* Writes a rectangle of one level of `texture`.  A texture that a recorded
  * draw samples is cloned first (or the queue drained), so the draw keeps the
- * image it was recorded with.  Cube faces are textures of their own. */
+ * image it was recorded with.  A reduced image is only marked, to be brought
+ * up to date when a draw next reads it (backend_refresh_reduced), and tiles
+ * are rewritten where they hold the rectangle.  Cube faces are textures of
+ * their own. */
 static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
                             uint16_t level, uint16_t xoffset, uint16_t yoffset,
                             uint16_t width, uint16_t height, const uint32_t *rgba,
@@ -2571,17 +2815,69 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
     if (backend == NULL || rgba == NULL || width == 0U || height == 0U ||
         backend->error)
         return 0;
-    /* A tiled texture holds no image: the caller uploads the whole level,
-     * which drops the tiles built from the old one. */
-    if (texture == NULL || texture->tiled || level >= 16U ||
-        (texture->levels & (uint16_t)(1U << level)) == 0U)
+    if (texture == NULL || level >= 16U ||
+        (texture->levels & (uint16_t)(1U << level)) == 0U ||
+        width > source_width || height > source_height ||
+        xoffset > source_width - width || yoffset > source_height - height)
         return 0;
     level_width = texture->width >> level;
     level_height = texture->height >> level;
     if (level_width == 0U) level_width = 1U;
     if (level_height == 0U) level_height = 1U;
-    if (source_width != level_width || source_height != level_height ||
-        xoffset > level_width - width || yoffset > level_height - height)
+    if (texture->tiled) {
+        if (source_width != level_width || source_height != level_height)
+            return 0;
+        backend_subimage_loss(texture, level, rgba, source_width, source_height, xoffset,
+                              yoffset, width, height, texture_level_check(texture, 1U));
+        /* Pinned, so that copying a tile cannot evict the texture itself. */
+        ++texture->pin_count;
+        backend_patch_tiles(backend, texture->id, level, rgba, source_width, source_height,
+                            xoffset, yoffset, (uint32_t)xoffset + width,
+                            (uint32_t)yoffset + height);
+        --texture->pin_count;
+        backend_touch_texture(backend, texture);
+        return 1;
+    }
+    if (texture_level_resampled(texture, (uint8_t)level)) {
+        uint32_t left, top, right, bottom, cy;
+
+        /* The deeper stored levels repeat a 1x1 level: the upload writes them. */
+        if (level >= MINIGL_RIX_MAX_LEVELS || (source_width == 1U && source_height == 1U))
+            return 0;
+        backend_subimage_loss(texture, level, rgba, source_width, source_height, xoffset,
+                              yoffset, width, height,
+                              texture->tileable ?
+                              (uint8_t)(texture_level_check(texture, 1U) | RIX_COMBINE_ALPHA) :
+                              RIX_COMBINE_ALPHA);
+        if (texture->tileable) {
+            ++texture->pin_count;
+            backend_patch_tiles(backend, texture->id, level, rgba, source_width, source_height,
+                                xoffset, yoffset, (uint32_t)xoffset + width,
+                                (uint32_t)yoffset + height);
+            --texture->pin_count;
+        }
+        /* The stored texels that read any of the changed ones, then the cells
+         * of the stored level holding them: cell k holds the texels t with
+         * t * 8 / size == k. */
+        left = (uint32_t)xoffset * level_width / source_width;
+        right = (((uint32_t)xoffset + width) * level_width + source_width - 1U) / source_width;
+        top = (uint32_t)yoffset * level_height / source_height;
+        bottom = (((uint32_t)yoffset + height) * level_height + source_height - 1U) /
+                 source_height;
+        left = left * 8U / level_width;
+        right = (right - 1U) * 8U / level_width + 1U;
+        top = top * 8U / level_height;
+        bottom = (bottom - 1U) * 8U / level_height + 1U;
+        if ((texture->dirty_levels & (1U << level)) == 0U)
+            texture->dirty_cells[level] = 0U;
+        for (cy = top; cy < bottom; ++cy)
+            texture->dirty_cells[level] |=
+                (uint64_t)(((1U << right) - 1U) & ~((1U << left) - 1U)) << (cy * 8U);
+        texture->dirty_levels |= (uint16_t)(1U << level);
+        backend_touch_texture(backend, texture);
+        return 1;
+    }
+    if (source_width != level_width || source_height != level_height)
         return 0;
     if (!backend_writable_texture(backend, &texture))
         return 0;
@@ -2603,17 +2899,18 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
                 rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
                 return 0;
     }
-    if (!texture_level_resampled(texture, (uint8_t)level)) {
-        uint8_t loss = (width == level_width && height == level_height) ?
-                       0U : texture->level_input_loss[level];
-
-        /* Level 0 is judged like the others here: its RGB565 was chosen for
-         * the opaque image it had, and this update may carry alpha. */
-        uint8_t check = texture_level_check(texture, 1U);
-        for (row = 0U; row < height && (loss & check) != check; ++row)
-            loss = texture_input_loss(texture, rgba + (size_t)(yoffset + row) * source_width +
-                                      xoffset, width, check, loss);
-        texture->level_input_loss[level] = loss;
+    /* Level 0 is judged like the others here: its RGB565 was chosen for the
+     * opaque image it had, and this update may carry alpha. */
+    backend_subimage_loss(texture, level, rgba, source_width, source_height, xoffset, yoffset,
+                          width, height, texture_level_check(texture, 1U));
+    /* A level of a tileable texture whose stored size is its own (a base
+     * level of 257x128 is 128x64) is sampled from tiles too. */
+    if (texture->tileable) {
+        ++texture->pin_count;
+        backend_patch_tiles(backend, texture->id, level, rgba, source_width, source_height,
+                            xoffset, yoffset, (uint32_t)xoffset + width,
+                            (uint32_t)yoffset + height);
+        --texture->pin_count;
     }
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
     minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
@@ -4624,7 +4921,7 @@ static int backend_op_inherits_state(const MiniGLRixBackend *backend, int two_pa
         return 0;
     previous = &backend->ops[backend->op_count - 1U];
     if (previous->type != MINIGL_RIX_OP_DRAW || previous->two_pass || previous->tiled ||
-        previous->filter_split ||
+        previous->choose || previous->filter_split ||
         words_differ(&previous->state, &backend->state, sizeof(backend->state)))
         return 0;
     if (previous->fog_base != fog_base || previous->fog_w_scale != fog_w_scale)
@@ -4769,6 +5066,355 @@ static void backend_direct_op(MiniGLRixBackend *backend)
     backend->packet_ops = index + 1U;
 }
 
+static int backend_wait_submitted(MiniGLRixBackend *backend);
+
+/* Brings the reduced image of `*texture` up to date with the images it was
+ * reduced from before a draw reads it, once for every update since the last
+ * one, and only the cells they changed.  A texture a recorded draw samples is
+ * copied first, so that draw keeps the old image, or the queue is drained
+ * when no pages hold a copy.  0 when it cannot. */
+static int backend_refresh_reduced(MiniGLRixBackend *backend, MiniGLRixTexture **texture)
+{
+    MiniGLRixTexture *t = *texture;
+    unsigned level;
+
+    if (t->dirty_levels == 0U)
+        return 1;
+    if (t->pin_count != 0U) {
+        MiniGLRixTexture *held[6];
+        MiniGLRixTexture *copy;
+        unsigned face, count = 0U;
+
+        /* The copy of a cube face may not evict another face: the draw
+         * samples any of them, and the rasterizer draws a cube in hardware
+         * only while all six are resident. */
+        if (t->valid != 1U)
+            for (face = 0U; face < 6U; ++face) {
+                MiniGLRixTexture *other = backend_texture_face(backend, t->id, (uint8_t)face);
+
+                if (other != NULL && other != t) {
+                    ++other->pin_count;
+                    held[count++] = other;
+                }
+            }
+        copy = backend_clone_texture(backend, t);
+        while (count != 0U)
+            if (--held[--count]->pin_count == 0U && held[count]->deleted)
+                backend_release_texture(backend, held[count]);
+        if (copy != NULL) {
+            t = *texture = copy;
+        } else {
+            minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
+            if (!backend_flush(backend, 1))
+                return 0;
+            backend->draw_submitted = 1U;
+            if (!backend_wait_submitted(backend))
+                return 0;
+        }
+    }
+    for (level = 0U; level < MINIGL_RIX_MAX_LEVELS; ++level) {
+        const uint32_t *rgba;
+        uint16_t source_width, source_height;
+        uint32_t width = (uint32_t)t->width >> level, height = (uint32_t)t->height >> level;
+        uint32_t offset, cy;
+
+        if ((t->dirty_levels & (1U << level)) == 0U)
+            continue;
+        width = width != 0U ? width : 1U;
+        height = height != 0U ? height : 1U;
+        offset = rix_texture_mip_offset(t->width_log2, t->height_log2, (uint8_t)level);
+        if (offset == UINT32_MAX || backend->platform.level_source == NULL ||
+            !backend->platform.level_source(backend->platform.context, t->id,
+                                            t->valid == 1U ? MINIGL_RIX_FACE_2D :
+                                                             (uint8_t)(t->valid - 2U),
+                                            (uint8_t)level, &rgba, &source_width,
+                                            &source_height) ||
+            rgba == NULL)
+            return 0;
+        for (cy = 0U; cy < 8U; ++cy) {
+            unsigned cells = (unsigned)(t->dirty_cells[level] >> (cy * 8U)) & 0xffU;
+            unsigned cx = 0U;
+
+            while (cells != 0U) {
+                uint32_t left, top, right, bottom, y;
+                unsigned first;
+
+                while ((cells & (1U << cx)) == 0U)
+                    ++cx;
+                first = cx;
+                while ((cells & (1U << cx)) != 0U)
+                    cells &= ~(1U << cx++);
+                left = (first * width + 7U) / 8U;
+                right = (cx * width + 7U) / 8U;
+                top = (cy * height + 7U) / 8U;
+                bottom = ((cy + 1U) * height + 7U) / 8U;
+                if (left >= right || top >= bottom)
+                    continue;
+                texture_resample(g_reduced, (uint16_t)width, (uint16_t)height, rgba, source_width,
+                                 source_height, left, top, right, bottom);
+                for (y = top; y < bottom; ++y)
+                    if (!backend_write_texture(backend, t, offset + y * width + left,
+                                               g_reduced + (size_t)(y - top) * (right - left),
+                                               right - left))
+                        return 0;
+                minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES,
+                                     (right - left) * (bottom - top) * 2U);
+            }
+        }
+        t->dirty_levels &= (uint16_t)~(1U << level);
+        minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
+    }
+    return 1;
+}
+
+/* Whether unit 0 draws the tileable texture `texture` from tiles in the
+ * current state, and then in `draw` what they sample.  Where it does not, the
+ * reduced image is drawn. */
+static int backend_tileable_draw(const MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
+                                 MiniGLRixTileDraw *draw)
+{
+    MiniGLRixTexture full;
+
+    if (!texture->tileable)
+        return 0;
+    /* What the tiles hold is at the application's size. */
+    full = *texture;
+    full.levels_resampled = 0U;
+    if (framebuffer_texture_loss(&backend->state, &full, 0U) ||
+        !texture_border_exact(&full, backend->state.tex_env_mode[0],
+                              backend->state.enabled_flags) ||
+        backend_tile_plan(backend, &full, draw) != ZZ9K_MGL_FALLBACK_NONE)
+        return 0;
+    if ((backend->state.gl13_flags & ZZ9K_MGL_GL13_COMBINE) != 0U) {
+        const unsigned base = full.lod.base_level;
+
+        /* The one-texel rules judge the base level at its own size. */
+        full.width = (uint16_t)((draw->texels_s != 0U ? draw->texels_s :
+                                 1U << (draw->width_log2 - base)) << base);
+        full.height = (uint16_t)((draw->texels_t != 0U ? draw->texels_t :
+                                  1U << (draw->height_log2 - base)) << base);
+        if (backend_texture_combine_fallback(backend, &full) != ZZ9K_MGL_FALLBACK_NONE)
+            return 0;
+    }
+    return 1;
+}
+
+/* The homogeneous S, T and Q planes (index 0, 1, 2) of a triangle in
+ * descriptor space, value at the origin and change per x and per y, and their
+ * change from a sample to its diagonal neighbour (x + 1, y + 1), where
+ * LodCalculator.v takes the second coordinate it measures the texel step
+ * against. */
+typedef struct BackendTilePlanes {
+    float origin[3], per_x[3], per_y[3];
+    float ds, dt, dq;
+} BackendTilePlanes;
+
+static int backend_tile_planes(const RixVertex *v, BackendTilePlanes *planes, int exact);
+
+/* Tiles of a tileable texture have at most this many windows over the target
+ * for the triangle's plane: 40 MiB if all were distinct. */
+#define BACKEND_DRAW_WINDOWS 320U
+/* A tileable texture minified by less than this is drawn from tiles even
+ * where its reduced image is barely smaller: at about its own size the reduced
+ * image puts texels off by one. */
+#define BACKEND_DRAW_LEAST 1.5f
+
+/* Whether the old path draws `texture` (tileable) from its reduced image in
+ * the current state, and then its LOD state and levels. */
+static int backend_reduced_draws(const MiniGLRixBackend *backend,
+                                 const MiniGLRixTexture *texture, RixTextureLodState *lod,
+                                 uint16_t *needed)
+{
+    return !framebuffer_texture_loss(&backend->state, texture, 0U) &&
+           texture_border_exact(texture, backend->state.tex_env_mode[0],
+                                backend->state.enabled_flags) &&
+           texture_filter_supported(backend, texture) &&
+           ((backend->state.gl13_flags & ZZ9K_MGL_GL13_COMBINE) == 0U ||
+            backend_texture_combine_fallback(backend, texture) == ZZ9K_MGL_FALLBACK_NONE) &&
+           texture_lod_plan(backend, texture, backend->state.lod_bias[0], lod, needed);
+}
+
+/* What backend_draw_reduced needs of `texture` and of its tiles
+ * (backend->tile). */
+static void backend_choose_set(MiniGLRixBackend *backend, const MiniGLRixTexture *texture,
+                               const RixTextureLodState *lod, uint16_t needed)
+{
+    const MiniGLRixTileDraw *draw = &backend->tile;
+    MiniGLRixChoose *choose = &backend->choose;
+    uint32_t width = (uint32_t)texture->width >> draw->low;
+    uint32_t height = (uint32_t)texture->height >> draw->low;
+
+    choose->id = texture->id;
+    choose->side = -1;
+    choose->min_filter = texture->min_filter;
+    choose->mag_filter = texture->mag_filter;
+    choose->wrap_s = texture->wrap_s;
+    choose->wrap_t = texture->wrap_t;
+    choose->lod = *lod;
+    choose->needed = needed;
+    choose->texels_s = (float)(draw->texels_s != 0U ? draw->texels_s :
+                               1U << (draw->width_log2 - draw->low));
+    choose->texels_t = (float)(draw->texels_t != 0U ? draw->texels_t :
+                               1U << (draw->height_log2 - draw->low));
+    choose->least_s = fmaxf(BACKEND_DRAW_LEAST,
+                            choose->texels_s / (float)(width != 0U ? width : 1U));
+    choose->least_t = fmaxf(BACKEND_DRAW_LEAST,
+                            choose->texels_t / (float)(height != 0U ? height : 1U));
+}
+
+/* The side a choose draw takes for the triangle `v` (descriptor space): 1 the
+ * reduced image, 0 tiles, -1 either (it has no area).  The reduced image where
+ * even the most magnified point of the triangle's plane on the target steps at
+ * least least_s and least_t texels a pixel, or where the plane reaches its
+ * horizon or more than BACKEND_DRAW_WINDOWS windows on the target.  Only the
+ * plane and the target decide, never the triangle's corners, and the plane is
+ * that of the vertices as given, not of the 1/32-pixel grid.  A triangle that
+ * maps the texture as the last one decided did takes the same side, so that
+ * rounding cannot part the two triangles of a flat quad at the limit. */
+static int backend_draw_reduced(MiniGLRixBackend *backend, const RixVertex *v)
+{
+    MiniGLRixChoose *choose = &backend->choose;
+    BackendTilePlanes p;
+    float lo[6], hi[6], at[4][3], q_most = 0.0f, windows, step_s, step_t;
+    unsigned corner, k;
+    int area = backend_tile_planes(v, &p, 1);
+    int same = choose->side >= 0;
+
+    if (area == 0)
+        return -1;
+    if (area < 0)
+        return 1;
+    for (k = 0U; k < 6U; ++k) {
+        lo[k] = INFINITY;
+        hi[k] = -INFINITY;
+    }
+    for (corner = 0U; corner < 4U; ++corner) {
+        const float x = (corner & 1U) != 0U ? (float)backend->width : 0.0f;
+        const float y = (corner & 2U) != 0U ? (float)backend->height : 0.0f;
+        const float s = p.origin[0] + p.per_x[0] * x + p.per_y[0] * y;
+        const float t = p.origin[1] + p.per_x[1] * x + p.per_y[1] * y;
+        const float q = p.origin[2] + p.per_x[2] * x + p.per_y[2] * y;
+        float value[6];
+
+        if (!(q > 0.0f))
+            return 1;
+        value[0] = at[corner][0] = s / q;
+        value[1] = at[corner][1] = t / q;
+        at[corner][2] = q;
+        for (k = 0U; k < 3U; ++k) {
+            const float a = at[corner][k], b = choose->at[corner][k];
+
+            same = same && fabsf(a - b) <= 1.0e-3f * (fabsf(a) + fabsf(b)) + 1.0e-5f;
+        }
+        value[2] = p.per_x[0] * q - s * p.per_x[2];
+        value[3] = p.per_y[0] * q - s * p.per_y[2];
+        value[4] = p.per_x[1] * q - t * p.per_x[2];
+        value[5] = p.per_y[1] * q - t * p.per_y[2];
+        for (k = 0U; k < 6U; ++k) {
+            lo[k] = fminf(lo[k], value[k]);
+            hi[k] = fmaxf(hi[k], value[k]);
+        }
+        q_most = fmaxf(q_most, q);
+    }
+    if (same)
+        return choose->side;
+    windows = (floorf((hi[0] - lo[0]) * choose->texels_s * (1.0f / 128.0f)) + 1.0f) *
+              (floorf((hi[1] - lo[1]) * choose->texels_t * (1.0f / 128.0f)) + 1.0f);
+    /* The least magnitude of each numerator: 0 where its sign changes. */
+    for (k = 2U; k < 6U; ++k)
+        lo[k] = lo[k] > 0.0f ? lo[k] : hi[k] < 0.0f ? -hi[k] : 0.0f;
+    step_s = fmaxf(lo[2], lo[3]) / (q_most * q_most) * choose->texels_s;
+    step_t = fmaxf(lo[4], lo[5]) / (q_most * q_most) * choose->texels_t;
+    memcpy(choose->at, at, sizeof(at));
+    choose->side = !(windows <= (float)BACKEND_DRAW_WINDOWS) ||
+                   (step_s >= choose->least_s && step_t >= choose->least_t);
+    return choose->side;
+}
+
+static int backend_reopen_op(MiniGLRixBackend *backend, const MiniGLRixRecordedOp *copy);
+static void backend_unpin_unused(MiniGLRixBackend *backend, uint16_t slot);
+
+/* Makes `copy`, the current op with another texture side, the current op: in
+ * place while it has no triangles, else as a new op. */
+static int backend_switch_op(MiniGLRixBackend *backend, MiniGLRixRecordedOp *copy)
+{
+    MiniGLRixRecordedOp *op = backend->op_count != 0U ?
+                              &backend->ops[backend->op_count - 1U] : NULL;
+    size_t words;
+
+    if (op != NULL && op->triangle_count == 0U) {
+        uint16_t displaced = op->texture_slot;
+
+        words = backend_draw_state_words(backend, op, 0U);
+        copy->first_triangle = op->first_triangle;
+        copy->triangle_count = 0U;
+        copy->inherits_state = 0U;
+        *op = *copy;
+        if (op->texture_slot < MINIGL_RIX_MAX_TEXTURES &&
+            backend->recorded_pins[op->texture_slot] == 0U) {
+            backend->recorded_pins[op->texture_slot] = 1U;
+            ++backend->textures[op->texture_slot].pin_count;
+        }
+        backend->command_words_estimate += backend_draw_state_words(backend, op, 0U) - words;
+        if (displaced != op->texture_slot)
+            backend_unpin_unused(backend, displaced);
+        return 1;
+    }
+    words = 33U + backend_capability_words(backend) +
+            ((copy->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) != 0U ? 2U : 0U) +
+            (copy->texture_slot < MINIGL_RIX_MAX_TEXTURES ?
+                 backend->textures[copy->texture_slot].page_count : 0U) +
+            backend_fog_words(backend, backend->op_count, &copy->state, copy->fog_base,
+                              copy->fog_distance);
+    if (backend->op_count == MINIGL_RIX_MAX_OPS ||
+        backend->command_words_estimate + words > backend_word_budget(backend)) {
+        if (!backend_flush(backend, 1))
+            return 0;
+        backend->draw_submitted = 1U;
+    }
+    return backend_reopen_op(backend, copy);
+}
+
+/* Points the current op of a choose draw at the side of the triangle `v`.  The
+ * reduced image is brought up to date when it is first taken. */
+static int backend_choose_side(MiniGLRixBackend *backend, const RixVertex *v)
+{
+    const MiniGLRixChoose *choose = &backend->choose;
+    MiniGLRixRecordedOp copy = backend->ops[backend->op_count - 1U];
+    int reduced = backend_draw_reduced(backend, v);
+    MiniGLRixTexture *texture;
+
+    if (reduced < 0)
+        return 1;
+    if (!reduced) {
+        if (copy.tiled)
+            return 1;
+        /* backend_tile_target picks the tile. */
+        copy.tiled = 1U;
+        copy.texture_slot = UINT16_MAX;
+        return backend_switch_op(backend, &copy);
+    }
+    if (!copy.tiled)
+        return 1;
+    texture = backend_texture(backend, choose->id);
+    /* Evicted by tiles of this draw: the tiles stand. */
+    if (texture == NULL)
+        return 1;
+    if (texture->dirty_levels != 0U && !backend_refresh_reduced(backend, &texture))
+        return 0;
+    copy.tiled = 0U;
+    copy.texture_slot = (uint16_t)(texture - backend->textures);
+    copy.texture_incarnation = texture->incarnation;
+    copy.min_filter = choose->min_filter;
+    copy.mag_filter = choose->mag_filter;
+    copy.wrap_s = choose->wrap_s;
+    copy.wrap_t = choose->wrap_t;
+    copy.lod[0] = choose->lod;
+    copy.levels_needed[0] = choose->needed;
+    backend_touch_texture(backend, texture);
+    return backend_switch_op(backend, &copy);
+}
+
 static int backend_record_draw(MiniGLRixBackend *backend)
 {
     MiniGLRixRecordedOp *op;
@@ -4791,6 +5437,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     int inherits;
     int tiled = 0;
     int split = 0;
+    int choose = 0;
     size_t stencil_words =
         (backend->state.enabled_flags & ZZ9K_MGL_STATE_STENCIL_TEST) ? 2U : 0U;
     const int fog = (backend->state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U;
@@ -4804,9 +5451,24 @@ static int backend_record_draw(MiniGLRixBackend *backend)
         texture0 = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
             backend_texture_face(backend, backend->bound_texture, backend->cube_face) :
             backend_texture(backend, backend->bound_texture);
-        if (texture0 != NULL && framebuffer_texture_loss(&backend->state, texture0, 0U))
+        if (texture0 != NULL && backend_tileable_draw(backend, texture0, &backend->tile)) {
+            RixTextureLodState reduced_lod;
+            uint16_t reduced_needed;
+
+            /* Where the reduced image draws this state too, each triangle
+             * takes the one that suits it (backend_choose_side). */
+            if (backend_reduced_draws(backend, texture0, &reduced_lod, &reduced_needed)) {
+                backend_choose_set(backend, texture0, &reduced_lod, reduced_needed);
+                choose = 1;
+            }
+            /* Not pinned: its pages are not read. */
+            backend_touch_texture(backend, texture0);
+            tiled = 1;
+            texture0 = NULL;
+        } else if (texture0 != NULL &&
+                   framebuffer_texture_loss(&backend->state, texture0, 0U)) {
             return 0;
-        if (texture0 != NULL && texture0->tiled) {
+        } else if (texture0 != NULL && texture0->tiled) {
             /* The op samples no texture until its first rectangle picks a
              * tile (backend_tile_target). */
             if (backend_tile_plan(backend, texture0, &backend->tile) != ZZ9K_MGL_FALLBACK_NONE ||
@@ -4841,6 +5503,33 @@ static int backend_record_draw(MiniGLRixBackend *backend)
             !texture_border_exact(texture1, GL_MODULATE, backend->state.enabled_flags) ||
             !texture_lod_plan(backend, texture1, backend->state.lod_bias[1], &lod[1],
                               &needed[1]))
+            return 0;
+    }
+    /* The reduced images this draw reads; each stays pinned while the other
+     * is refreshed, so that copying one cannot evict it. */
+    if (texture0 != NULL && texture0->dirty_levels != 0U) {
+        int shared = texture1 == texture0;
+        int ok;
+
+        if (texture1 != NULL && !shared)
+            ++texture1->pin_count;
+        ok = backend_refresh_reduced(backend, &texture0);
+        if (texture1 != NULL && !shared)
+            --texture1->pin_count;
+        if (!ok)
+            return 0;
+        if (shared)
+            texture1 = texture0;
+    }
+    if (texture1 != NULL && texture1->dirty_levels != 0U) {
+        int ok;
+
+        if (texture0 != NULL)
+            ++texture0->pin_count;
+        ok = backend_refresh_reduced(backend, &texture1);
+        if (texture0 != NULL)
+            --texture0->pin_count;
+        if (!ok)
             return 0;
     }
     inherits = !tiled && !split &&
@@ -4894,6 +5583,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
     op->cube = (backend->state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U ?
                (uint8_t)(1U + backend->cube_face) : 0U;
     op->tiled = (uint8_t)tiled;
+    op->choose = (uint8_t)choose;
     memcpy(op->lod, lod, sizeof(lod));
     op->levels_needed[0] = needed[0];
     op->levels_needed[1] = needed[1];
@@ -5313,6 +6003,14 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
             ZZ9K_MGL_FALLBACK_NONE ||
         !texture_lod_plan(backend, texture, backend->state.lod_bias[0], &lod, &needed))
         return 0;
+    if (texture->dirty_levels != 0U) {
+        if (!backend_refresh_reduced(backend, &texture))
+            return 0;
+        /* It submitted what was recorded to get the pages back. */
+        if (backend->op_count == 0U)
+            return backend_record_draw(backend);
+        op = &backend->ops[backend->op_count - 1U];
+    }
     if (op->triangle_count == 0U) {
         uint16_t slot = (uint16_t)(texture - backend->textures);
         uint16_t displaced = op->texture_slot;
@@ -5396,6 +6094,8 @@ static void backend_apply_edge_rules(RixTriangle *triangle, uint8_t rules)
  * offset * q of the application's c (s or t). */
 typedef struct BackendTileFit {
     uint8_t base, first, last;
+    /* MINIGL_RIX_TILE_*, and the tile's log2 sides. */
+    uint8_t axes, side_s, side_t;
     uint16_t x, y;
     float scale_s, shift_s, offset_s;
     float scale_t, shift_t, offset_t;
@@ -5685,16 +6385,6 @@ static void backend_region_texcoords(RixVertex *v, float shift_s, float shift_t)
  * submitted it takes as many as it needs. */
 #define BACKEND_TILE_REGIONS_MAX 4096U
 
-/* The homogeneous S, T and Q planes (index 0, 1, 2) of a triangle in
- * descriptor space, value at the origin and change per x and per y, and their
- * change from a sample to its diagonal neighbour (x + 1, y + 1), where
- * LodCalculator.v takes the second coordinate it measures the texel step
- * against. */
-typedef struct BackendTilePlanes {
-    float origin[3], per_x[3], per_y[3];
-    float ds, dt, dq;
-} BackendTilePlanes;
-
 /* 1, or 0 for a triangle of no area on the 1/32-pixel grid (setup draws
  * nothing), -1 when a plane is not finite.  `exact` takes the vertices
  * where the CPU renderer has them instead of on that grid, for planes of
@@ -5832,6 +6522,76 @@ static int backend_tile_levels(const MiniGLRixBackend *backend, const BackendTil
     *first = (uint8_t)(low < (int)draw->low ? draw->low : low > (int)draw->high ? draw->high : low);
     *last = (uint8_t)(high < (int)draw->low ? draw->low : high > (int)draw->high ? draw->high : high);
     return 1;
+}
+
+static uint8_t backend_tile_side(uint8_t size_log2, uint8_t base);
+
+/* backend_tile_axis for an axis whose level has `texels` texels, not a power
+ * of two (no mipmapping, so there is one level).  A clamped level of at most
+ * 256 texels is held whole, its last texel repeated to the tile's end;
+ * otherwise the tile is 256 texels of the level from window * 128, the image
+ * continued past its ends as the wrap continues it (`axes` gets
+ * MINIGL_RIX_TILE_WINDOW_S and CLAMP_S, shifted by `bit` for t). */
+static int backend_tile_axis_texels(unsigned texels, uint16_t wrap, float lo, float hi,
+                                    float limit, unsigned bit, uint8_t *axes, uint8_t *side,
+                                    uint16_t *window, float *scale, float *shift, float *offset)
+{
+    const int repeat = wrap == GL_REPEAT;
+    float size = (float)texels;
+    float near, far, beyond = 0.0f;
+
+    *window = 0U;
+    *shift = 0.0f;
+    *offset = 0.0f;
+    if (!repeat)
+        *axes |= (uint8_t)(MINIGL_RIX_TILE_CLAMP_S << bit);
+    if (!repeat && texels <= 256U) {
+        *side = texture_log2(texture_dimension((uint16_t)texels));
+        *scale = size / (float)(1U << *side);
+    } else {
+        int index, last = (int)((texels + 127U) / 128U) - 2;
+        float from, to, start;
+
+        *side = 8U;
+        *axes |= (uint8_t)(MINIGL_RIX_TILE_WINDOW_S << bit);
+        if (last < 0)
+            last = 0;
+        if (repeat) {
+            *shift = floorf(0.5f * (lo + hi));
+            lo -= *shift;
+            hi -= *shift;
+            /* -1 is the window across the seam, from -128. */
+            index = (int)floorf(0.5f * (lo + hi) * size * (1.0f / 128.0f) - 0.5f);
+        } else {
+            if (lo < 0.0f && hi > 1.0f)
+                return 0;
+            index = lo < 0.0f ? 0 : hi > 1.0f ? last :
+                    (int)floorf(0.5f * (lo + hi) * size * (1.0f / 128.0f) - 0.5f);
+            index = index < 0 ? 0 : index > last ? last : index;
+        }
+        from = floorf(lo * size) - 1.0f;
+        to = floorf(hi * size) + 1.0f;
+        if (!repeat) {
+            from = fmaxf(from, 0.0f);
+            to = fminf(to, size - 1.0f);
+        }
+        start = 128.0f * (float)index;
+        if (!(from >= start && to < start + 256.0f))
+            return 0;
+        *window = (uint16_t)(int16_t)index;
+        *scale = size * (1.0f / 256.0f);
+        *offset = 0.5f * (float)index;
+    }
+    near = lo * *scale - *offset;
+    far = hi * *scale - *offset;
+    if (!repeat && !(near >= -limit && far <= limit)) {
+        if (near > 2.0f)
+            beyond = floorf(near) - 2.0f;
+        else if (far < -2.0f)
+            beyond = ceilf(far) + 2.0f;
+    }
+    *offset += beyond;
+    return near - beyond >= -limit && far - beyond <= limit;
 }
 
 /* One axis of a rectangle: the texture's log2 size on it, its wrap, the
@@ -5986,15 +6746,36 @@ static int backend_tile_fit(const MiniGLRixBackend *backend, const RixVertex *v,
         *split_y = backend_tile_split_y(planes, 2U, x0, y0, x1, y1);
         return 0;
     }
-    if (!backend_tile_axis(draw->width_log2, draw->wrap_s, range[0], range[1], fit->base,
-                           fit->first, fit->last, limit, &fit->x, &fit->scale_s,
-                           &fit->shift_s, &fit->offset_s)) {
+    fit->axes = 0U;
+    fit->side_s = backend_tile_side(draw->width_log2, fit->base);
+    fit->side_t = backend_tile_side(draw->height_log2, fit->base);
+    if (draw->texels_s != 0U) {
+        bounded = backend_tile_axis_texels(draw->texels_s, draw->wrap_s, range[0], range[1],
+                                           limit, 0U, &fit->axes, &fit->side_s, &fit->x,
+                                           &fit->scale_s, &fit->shift_s, &fit->offset_s);
+    } else {
+        if (draw->width_log2 > fit->base + 8U)
+            fit->axes |= MINIGL_RIX_TILE_WINDOW_S;
+        bounded = backend_tile_axis(draw->width_log2, draw->wrap_s, range[0], range[1],
+                                    fit->base, fit->first, fit->last, limit, &fit->x,
+                                    &fit->scale_s, &fit->shift_s, &fit->offset_s);
+    }
+    if (!bounded) {
         *split_y = backend_tile_split_y(planes, 0U, x0, y0, x1, y1);
         return 0;
     }
-    if (!backend_tile_axis(draw->height_log2, draw->wrap_t, range[2], range[3], fit->base,
-                           fit->first, fit->last, limit, &fit->y, &fit->scale_t,
-                           &fit->shift_t, &fit->offset_t)) {
+    if (draw->texels_t != 0U) {
+        bounded = backend_tile_axis_texels(draw->texels_t, draw->wrap_t, range[2], range[3],
+                                           limit, 1U, &fit->axes, &fit->side_t, &fit->y,
+                                           &fit->scale_t, &fit->shift_t, &fit->offset_t);
+    } else {
+        if (draw->height_log2 > fit->base + 8U)
+            fit->axes |= MINIGL_RIX_TILE_WINDOW_T;
+        bounded = backend_tile_axis(draw->height_log2, draw->wrap_t, range[2], range[3],
+                                    fit->base, fit->first, fit->last, limit, &fit->y,
+                                    &fit->scale_t, &fit->shift_t, &fit->offset_t);
+    }
+    if (!bounded) {
         *split_y = backend_tile_split_y(planes, 1U, x0, y0, x1, y1);
         return 0;
     }
@@ -6019,7 +6800,9 @@ static MiniGLRixTexture *backend_tile_find(MiniGLRixBackend *backend, const Back
 
 #define BACKEND_TILE_IS(t)                                                               \
     ((t)->valid == MINIGL_RIX_TEXTURE_TILE && !(t)->deleted && (t)->id == id &&           \
-     (t)->tile_level == fit->base && (t)->tile_x == fit->x && (t)->tile_y == fit->y)
+     (t)->tile_level == fit->base && (t)->tile_x == fit->x && (t)->tile_y == fit->y &&    \
+     (t)->tile_axes == fit->axes && (t)->width_log2 == fit->side_s &&                     \
+     (t)->height_log2 == fit->side_t)
     if (BACKEND_TILE_IS(&backend->textures[*hint]))
         return &backend->textures[*hint];
     for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index)
@@ -6039,8 +6822,8 @@ static MiniGLRixTexture *backend_tile_alloc(MiniGLRixBackend *backend, const Bac
                                             uint8_t last)
 {
     const MiniGLRixTileDraw *draw = &backend->tile;
-    uint8_t width_log2 = backend_tile_side(draw->width_log2, fit->base);
-    uint8_t height_log2 = backend_tile_side(draw->height_log2, fit->base);
+    uint8_t width_log2 = fit->side_s;
+    uint8_t height_log2 = fit->side_t;
     MiniGLRixTexture *tile = NULL;
     size_t index;
 
@@ -6062,6 +6845,7 @@ static MiniGLRixTexture *backend_tile_alloc(MiniGLRixBackend *backend, const Bac
     tile->tile_level = fit->base;
     tile->tile_x = fit->x;
     tile->tile_y = fit->y;
+    tile->tile_axes = fit->axes;
     ++backend->texture_incarnation_clock;
     if (backend->texture_incarnation_clock == 0U)
         ++backend->texture_incarnation_clock;
@@ -6092,44 +6876,54 @@ static MiniGLRixTexture *backend_tile_alloc(MiniGLRixBackend *backend, const Bac
 static int backend_tile_fill(MiniGLRixBackend *backend, MiniGLRixTexture *tile, uint16_t wanted)
 {
     static uint32_t row[256U];
+    static uint16_t map_s[256U], map_t[256U];
     const MiniGLRixTileDraw *draw = &backend->tile;
     unsigned r;
 
     for (r = 0U; r < MINIGL_RIX_MAX_LEVELS; ++r) {
         unsigned level = tile->tile_level + r;
         uint32_t width = (uint32_t)tile->width >> r, height = (uint32_t)tile->height >> r;
-        uint32_t from_x = 0U, from_y = 0U, x, y, offset;
+        uint32_t x, y, offset;
         uint16_t source_width, source_height;
         const uint32_t *rgba;
 
         if ((wanted & (1U << r)) == 0U || (tile->levels & (1U << r)) != 0U)
             continue;
         if ((tile->required_levels & (1U << r)) == 0U ||
-            !backend->platform.level_source(backend->platform.context, draw->id, (uint8_t)level,
-                                            &rgba, &source_width, &source_height) ||
+            !backend->platform.level_source(backend->platform.context, draw->id,
+                                            MINIGL_RIX_FACE_2D, (uint8_t)level, &rgba,
+                                            &source_width, &source_height) ||
             rgba == NULL ||
-            source_width != (draw->width_log2 >= level ? 1U << (draw->width_log2 - level) : 1U) ||
-            source_height != (draw->height_log2 >= level ? 1U << (draw->height_log2 - level) : 1U))
+            source_width != (draw->texels_s != 0U ? draw->texels_s :
+                             draw->width_log2 >= level ? 1U << (draw->width_log2 - level) : 1U) ||
+            source_height != (draw->texels_t != 0U ? draw->texels_t :
+                              draw->height_log2 >= level ? 1U << (draw->height_log2 - level) : 1U))
             return 0;
         width = width != 0U ? width : 1U;
         height = height != 0U ? height : 1U;
-        if (draw->width_log2 > tile->tile_level + 8U)
-            from_x = ((uint32_t)tile->tile_x * 128U) >> r;
-        if (draw->height_log2 > tile->tile_level + 8U)
-            from_y = ((uint32_t)tile->tile_y * 128U) >> r;
+        /* The window across the seam of a repeating axis starts at -128. */
+        backend_tile_map(map_s, width,
+                         (tile->tile_axes & MINIGL_RIX_TILE_WINDOW_S) != 0U ?
+                         ((int)(int16_t)tile->tile_x * 128) / (1 << r) : 0,
+                         source_width, (tile->tile_axes & MINIGL_RIX_TILE_CLAMP_S) != 0U);
+        backend_tile_map(map_t, height,
+                         (tile->tile_axes & MINIGL_RIX_TILE_WINDOW_T) != 0U ?
+                         ((int)(int16_t)tile->tile_y * 128) / (1 << r) : 0,
+                         source_height, (tile->tile_axes & MINIGL_RIX_TILE_CLAMP_T) != 0U);
         offset = rix_texture_mip_offset(tile->width_log2, tile->height_log2, (uint8_t)r);
         if (offset == UINT32_MAX)
             return 0;
         for (y = 0U; y < height; ++y) {
-            const uint32_t *line = rgba + (size_t)((from_y + y) & (source_height - 1U)) *
-                                          source_width;
+            const uint32_t *line = rgba + (size_t)map_t[y] * source_width;
 
+            rix_drv_progress();
             for (x = 0U; x < width; ++x)
-                row[x] = line[(from_x + x) & (source_width - 1U)];
+                row[x] = line[map_s[x]];
             if (!backend_write_texture(backend, tile, offset + y * width, row, width))
                 return 0;
         }
         tile->levels |= (uint16_t)(1U << r);
+        MINIGL_RIX_WORK(tile_levels_filled, 1U);
         minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
         minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, width * height * 2U);
     }
@@ -6264,27 +7058,34 @@ static int backend_tile_target(MiniGLRixBackend *backend, const BackendTileFit *
         tile = NULL;
     }
     if (tile == NULL) {
+        /* The entry of the texture itself stays: evicted, the next bind
+         * would upload every level of it again. */
+        MiniGLRixTexture *parent = backend_texture(backend, draw->id);
+
+        if (parent != NULL)
+            ++parent->pin_count;
         tile = backend_tile_alloc(backend, fit, cover);
         if (tile == NULL) {
             /* The op that continues the draw samples the new tile, so it
              * does not pin the one the submitted part sampled. */
             copy = backend->ops[backend->op_count - 1U];
             copy.texture_slot = UINT16_MAX;
-            if (!backend_flush(backend, 1))
-                return 0;
-            backend->draw_submitted = 1U;
-            minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
-            if (!backend_wait_submitted(backend) || !backend_reopen_op(backend, &copy))
-                return 0;
-            tile = backend_tile_alloc(backend, fit, cover);
-            if (tile == NULL)
-                return 0;
+            if (backend_flush(backend, 1)) {
+                backend->draw_submitted = 1U;
+                minigl_profile_count(MGLP_N_PIN_DRAINS, 1U);
+                if (backend_wait_submitted(backend) && backend_reopen_op(backend, &copy))
+                    tile = backend_tile_alloc(backend, fit, cover);
+            }
         }
+        if (parent != NULL && --parent->pin_count == 0U && parent->deleted)
+            backend_release_texture(backend, parent);
+        if (tile == NULL)
+            return 0;
     }
     if (!backend_tile_fill(backend, tile, needed))
         return 0;
-    wrap_s = draw->width_log2 > fit->base + 8U ? GL_CLAMP_TO_EDGE : draw->wrap_s;
-    wrap_t = draw->height_log2 > fit->base + 8U ? GL_CLAMP_TO_EDGE : draw->wrap_t;
+    wrap_s = (fit->axes & MINIGL_RIX_TILE_WINDOW_S) != 0U ? GL_CLAMP_TO_EDGE : draw->wrap_s;
+    wrap_t = (fit->axes & MINIGL_RIX_TILE_WINDOW_T) != 0U ? GL_CLAMP_TO_EDGE : draw->wrap_t;
     memset(&lod, 0, sizeof(lod));
     if (draw->mip) {
         lod = draw->lod;
@@ -6367,15 +7168,31 @@ static int backend_tile_regions(MiniGLRixBackend *backend, const MiniGLRixVertex
 {
     BackendRegion region;
     int split_y = 0;
-    int fit = backend_tile_fit(backend, v, planes, x0, y0, x1, y1, &region.tile, &split_y);
+    int fit;
 
+    /* A triangle can take many rectangles, and some cover nothing and send
+     * nothing: each is a step. */
+    rix_drv_progress();
+    fit = backend_tile_fit(backend, v, planes, x0, y0, x1, y1, &region.tile, &split_y);
     if (fit < 0)
         return 0;
     if (fit == 2)
         return 1;
     if (fit == 1) {
-        if (!backend->draw_submitted && ++backend->tile_regions > BACKEND_TILE_REGIONS_MAX)
-            return 0;
+        if (!backend->draw_submitted && ++backend->tile_regions > BACKEND_TILE_REGIONS_MAX) {
+            /* A choose draw had a hardware path before tiles: it submits
+             * what it has and goes on rather than going to the CPU. */
+            MiniGLRixRecordedOp copy = backend->ops[backend->op_count - 1U];
+
+            if (!copy.choose)
+                return 0;
+            copy.texture_slot = UINT16_MAX;
+            if (!backend_flush(backend, 1))
+                return 0;
+            backend->draw_submitted = 1U;
+            if (!backend_reopen_op(backend, &copy))
+                return 0;
+        }
         region.rect = (RixScissor){ (uint16_t)x0, (uint16_t)y0, (uint16_t)x1, (uint16_t)y1, 1U };
         region.shift_s = region.shift_t = region.shift_s1 = region.shift_t1 = 0.0f;
         return backend_tile_target(backend, &region.tile) &&
@@ -6837,6 +7654,13 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
         }
     }
     texture1_pass = passes == 2U && !op->secondary;
+    if (__builtin_expect(op->choose, 0) && region == NULL) {
+        if (!backend_choose_side(backend, vertices)) {
+            backend->reject_stage = MINIGL_RIX_REJECT_RECORD;
+            return 0;
+        }
+        op = &backend->ops[backend->op_count - 1U];
+    }
     if (__builtin_expect(op->tiled, 0) && region == NULL) {
         BackendTilePlanes planes;
         int box[4];
@@ -7008,11 +7832,12 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
             }
             MiniGLRixRecordedOp reopened = *op;
 
-            /* A tiled op samples the tile of the rectangle being added, and
-             * a split-filter op the side of it, which recording the draw
-             * again would not choose. */
+            /* A tiled op samples the tile of the rectangle being added, a
+             * split-filter op the side of it and a choose op the image its
+             * triangle took, which recording the draw again would not
+             * choose. */
             if (!backend_flush(backend, 1) ||
-                !(reopened.tiled || reopened.filter_split ?
+                !(reopened.tiled || reopened.filter_split || reopened.choose ?
                       backend_reopen_op(backend, &reopened) : backend_record_draw(backend))) {
                 minigl_profile_geom_add_cycles(MGLP_GEOM_REC, c_rec);
                 return 0;
@@ -7119,7 +7944,7 @@ int minigl_rix_backend_add_point_square(MiniGLRixBackend *backend, int x_first,
     if (!backend_fog_distance(backend, &vertex->fog, 1U))
         return 0;
     op = &backend->ops[backend->op_count - 1U];
-    if (op->two_pass || op->tiled || op->filter_split ||
+    if (op->two_pass || op->tiled || op->choose || op->filter_split ||
         x_first < -MINIGL_RIX_POINT_COORD_LIMIT ||
         y_first < -MINIGL_RIX_POINT_COORD_LIMIT || x_last > MINIGL_RIX_POINT_COORD_LIMIT ||
         y_last > MINIGL_RIX_POINT_COORD_LIMIT || x_last < x_first || y_last < y_first ||
@@ -7936,6 +8761,19 @@ void minigl_rix_backend_log_context_backend(const MiniGLRixBackend *backend)
     }
 }
 #ifdef MINIGL_HOST_TEST
+/* What a draw of every texture would do first. */
+void minigl_rix_backend_test_refresh(MiniGLRixBackend *backend)
+{
+    size_t index;
+
+    for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index) {
+        MiniGLRixTexture *texture = &backend->textures[index];
+
+        if (texture->valid && texture->valid != MINIGL_RIX_TEXTURE_TILE && !texture->deleted)
+            (void)backend_refresh_reduced(backend, &texture);
+    }
+}
+
 void minigl_rix_backend_test_retire_fences(MiniGLRixBackend *backend)
 {
     uint8_t index;

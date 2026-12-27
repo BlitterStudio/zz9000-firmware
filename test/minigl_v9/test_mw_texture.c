@@ -391,11 +391,6 @@ static int pixels_are_rgba(const uint32_t *pixels, const uint8_t *rgba, uint32_t
     return 1;
 }
 
-static int is_pow2(uint32_t v)
-{
-    return (v & (v - 1U)) == 0U;
-}
-
 static void assert_same_chain(const mw_texture *a, const mw_texture *b)
 {
     uint32_t lvl;
@@ -434,8 +429,7 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     uint32_t px = x, py = y, pw = w, ph = h;
-    uint32_t lvl, last = 0U, i, j;
-    int regular = 1;
+    uint32_t lvl, deepest = 0U, last = 0U, i, j;
 
     for (lvl = 0U; lvl < MW_MAX_MIP_LEVELS && t->pixels[lvl]; ++lvl)
         last = lvl;
@@ -450,32 +444,31 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
         uint32_t x0 = lw, y0 = lh, x1 = 0U, y1 = 0U;
         int any = 0;
 
-        if (regular) {
-            for (j = 0U; j < lh; ++j)
-                for (i = 0U; i < lw; ++i) {
-                    uint32_t cx0 = 2U * i, cx1 = cx0 + 1U < sw ? cx0 + 1U : cx0;
-                    uint32_t cy0 = 2U * j, cy1 = cy0 + 1U < sh ? cy0 + 1U : cy0;
-                    int hit = ((cx0 >= px && cx0 < px + pw) || (cx1 >= px && cx1 < px + pw)) &&
-                              ((cy0 >= py && cy0 < py + ph) || (cy1 >= py && cy1 < py + ph));
-                    if (hit) {
-                        any = 1;
-                        if (i < x0) x0 = i;
-                        if (j < y0) y0 = j;
-                        if (i + 1U > x1) x1 = i + 1U;
-                        if (j + 1U > y1) y1 = j + 1U;
-                    }
+        for (j = 0U; j < lh; ++j)
+            for (i = 0U; i < lw; ++i) {
+                uint32_t cx0 = 2U * i, cx1 = cx0 + 1U < sw ? cx0 + 1U : cx0;
+                uint32_t cy0 = 2U * j, cy1 = cy0 + 1U < sh ? cy0 + 1U : cy0;
+                int hit = ((cx0 >= px && cx0 < px + pw) || (cx1 >= px && cx1 < px + pw)) &&
+                          ((cy0 >= py && cy0 < py + ph) || (cy1 >= py && cy1 < py + ph));
+                if (hit) {
+                    any = 1;
+                    if (i < x0) x0 = i;
+                    if (j < y0) y0 = j;
+                    if (i + 1U > x1) x1 = i + 1U;
+                    if (j + 1U > y1) y1 = j + 1U;
                 }
-        }
+            }
         /* nothing outside the dependent rectangle may have changed */
         for (j = 0U; j < lh; ++j)
             for (i = 0U; i < lw; ++i)
                 if (!any || i < x0 || i >= x1 || j < y0 || j >= y1)
                     assert(g_before[lvl][j * lw + i] == t->pixels[lvl][j * lw + i]);
         if (!any) {
-            regular = 0;
-            assert(update->mode == MW_MIP_UPLOAD_ALL);
+            /* Only dropped columns or rows: nothing from here down. */
+            pw = ph = 0U;
             continue;
         }
+        deepest = lvl;
         if (update->mode == MW_MIP_UPLOAD_RECT) {
             assert(lvl <= update->levels);
             assert(update->rect[lvl].x == x0 && update->rect[lvl].y == y0 &&
@@ -484,7 +477,7 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
         px = x0; py = y0; pw = x1 - x0; ph = y1 - y0;
     }
     if (update->mode == MW_MIP_UPLOAD_RECT)
-        assert(regular && update->levels == last);
+        assert(update->levels == deepest);
 }
 
 static void make_pair(mw_texture_manager *tm, uint32_t w, uint32_t h, uint32_t internal,
@@ -555,8 +548,7 @@ static void test_incremental_sub_raw_matches_full(void)
             check_update(a, &ua, x, y, sw, sh);
             if (ua.mode == MW_MIP_UPLOAD_RECT)
                 ++rects;
-            if (is_pow2(w) && is_pow2(h))
-                assert(ua.mode == MW_MIP_UPLOAD_RECT);
+            assert(ua.mode == MW_MIP_UPLOAD_RECT);
         }
         assert(rects != 0U);
         mw_texmgr_destroy(&tm);
@@ -671,8 +663,7 @@ static void test_incremental_sub_raw_indexed(void)
             sub_both(&tm, a, b, x, y, sw, sh, 0x1900U, g_data, sw * sh, palette, 200U, &ua);
             check_update(a, &ua, x, y, sw, sh);
             assert(a->indices[0] != NULL && a->indices[1] == NULL);
-            if (is_pow2(w) && is_pow2(h))
-                assert(ua.mode == MW_MIP_UPLOAD_RECT);
+            assert(ua.mode == MW_MIP_UPLOAD_RECT);
         }
         /* A direct-colour sub-image drops the index copy of an indexed texture. */
         random_bytes(g_data, 4U);

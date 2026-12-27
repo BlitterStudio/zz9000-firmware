@@ -2297,6 +2297,8 @@ static void test_rasterix_large_texture_coords(void)
 
 extern int minigl_raster_test_level_pixel(uint32_t id, uint16_t level,
                                           uint16_t x, uint16_t y, uint32_t *pixel);
+/* Catches RasterIX's reduced images up, as a draw would. */
+extern void minigl_raster_test_refresh_textures(void);
 
 static uint8_t s_wire[16384];
 static uint32_t s_wire_rng;
@@ -2663,6 +2665,8 @@ static uint64_t mip_checkpoint(mw_ctx *c)
 {
     uint64_t h = 0xcbf29ce484222325ULL;
     uint32_t id, lvl;
+
+    minigl_raster_test_refresh_textures();
 
     for (id = 1U; id <= 4U; ++id) {
         const mw_texture *t = mw_texmgr_find(&c->texmgr, id);
@@ -8269,7 +8273,7 @@ static void test_rasterix_game_nearest_fog(void)
  * over the wire do. */
 #define SPAN_TEX 9U
 
-static uint8_t s_span_packet[288U * 1024U];
+static uint8_t s_span_packet[640U * 1024U];
 static uint8_t s_span_source[300U * 1024U];
 
 static void span_submit(mw_ctx *c, uint32_t opcode, uint32_t payload)
@@ -8511,6 +8515,7 @@ static void test_texture_update_sends_no_unchanged_mips(void)
             span_param(c, 0x2801U, 0x2700U); /* GL_NEAREST_MIPMAP_NEAREST */
             cleaned = s_mock.clean_bytes;
             span_apply(c, k, by_span);
+            minigl_raster_test_refresh_textures();
             if (!replaced) {
                 /* One 16-bit texel, none of the 21845 below it. */
                 assert(s_mock.clean_bytes - cleaned == 2U);
@@ -8596,6 +8601,328 @@ static void test_update_work_follows_rectangle(void)
             minigl_raster_set_rix_platform(NULL);
         }
     printf("PASS: test_update_work_follows_rectangle\n");
+}
+
+/* A draw of the WIDTH x HEIGHT texels of the w x h texture at (x, y), one
+ * texel a pixel. */
+static void span_draw_texels(mw_ctx *c, uint32_t w, uint32_t h, uint32_t x, uint32_t y)
+{
+    static const float xy[3][2] = { { -1, -1 }, { 3, -1 }, { -1, 3 } };
+    uint8_t *q = s_span_packet + 24;
+
+    memset(q, 0, 8U + 3U * MW_OBJECT_BYTES);
+    mw_put_be32(q, 4U);
+    mw_put_be32(q + 4, 3U);
+    q += 8;
+    for (int v = 0; v < 3; ++v, q += MW_OBJECT_BYTES) {
+        mw_put_bef(q, xy[v][0]);
+        mw_put_bef(q + 4, xy[v][1]);
+        mw_put_bef(q + 12, 1.0f);
+        for (int k = 0; k < 4; ++k)
+            mw_put_bef(q + 16 + 4 * k, 1.0f);
+        mw_put_bef(q + 32, ((float)x + (xy[v][0] + 1.0f) * 0.5f * WIDTH) / (float)w);
+        mw_put_bef(q + 36, ((float)y + (xy[v][1] + 1.0f) * 0.5f * HEIGHT) / (float)h);
+        mw_put_bef(q + 44, 1.0f);
+        mw_put_bef(q + 60, 1.0f);
+        mw_put_bef(q + 72, 1.0f);
+    }
+    span_submit(c, MW_DRAW_OBJECT, 8U + 3U * MW_OBJECT_BYTES);
+}
+
+/* An internal-format texture with no data (the tile engine's definition),
+ * sampled with GL_NEAREST. */
+static void span_define_empty(mw_ctx *c, uint32_t internal, uint32_t w, uint32_t h)
+{
+    uint8_t *q = s_span_packet + 24;
+
+    memset(q, 0, 56U);
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 8, internal);
+    mw_put_be32(q + 12, w);
+    mw_put_be32(q + 16, h);
+    mw_put_be32(q + 20, 0x1907U);
+    mw_put_be32(q + 24, 0x8363U);
+    mw_put_be32(q + 28, 1U);
+    span_submit(c, MW_TEXTURE_IMAGE_RAW, 56U);
+    for (uint32_t pname = 0x2800U; pname <= 0x2801U; ++pname)
+        span_param(c, pname, 0x2600U);
+}
+
+/* What a 32x32 update and the draw after it cost in textures of the sizes of
+ * issue 554. */
+static void test_large_texture_update_work(void)
+{
+    static const uint32_t sizes[][2] = {
+        { 256U, 256U }, { 512U, 512U }, { 1024U, 1024U }, { 640U, 480U }, { 1024U, 960U },
+    };
+    static const struct span_case update = { 0x8057U, 0, 0, 70, 40, 32, 32, 0 };
+
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i)
+        for (int queued = 0; queued < 2; ++queued) {
+            const uint32_t w = sizes[i][0], h = sizes[i][1];
+            MiniGLRixPlatform platform;
+            MiniGLRixWork after_update, after_draw;
+            mw_ctx *c;
+
+            setup_mock_platform(&s_mock, &platform);
+            minigl_raster_set_rix_platform(&platform);
+            c = mw_host_create(WIDTH, HEIGHT);
+            assert(c != NULL);
+            span_define_empty(c, 0x8057U, w, h); /* GL_RGB5_A1 */
+            span_param(c, 0x2802U, 0x812fU); /* GL_CLAMP_TO_EDGE */
+            span_param(c, 0x2803U, 0x812fU);
+            span_draw(c); /* sets the unit's state */
+            span_submit(c, MW_PRESENT, 0U);
+            span_draw_texels(c, w, h, 64U, 32U);
+            if (!queued)
+                span_submit(c, MW_PRESENT, 0U);
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            span_apply(c, &update, 0);
+            after_update = minigl_rix_work;
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            minigl_raster_reset_frame_counters();
+            span_draw_texels(c, w, h, 64U, 32U);
+            span_submit(c, MW_PRESENT, 0U);
+            assert(minigl_raster_draws_hardware() == 1U);
+            after_draw = minigl_rix_work;
+            /* The rectangle, and at most one copy of the tile (or of the
+             * 256 x 256 chain) that the draw before still holds. */
+            if (after_update.texels_examined != 32U * 32U || after_update.texels_resampled != 0U ||
+                after_update.tiles_dropped != 0U || after_update.tile_levels_filled != 0U ||
+                after_update.bytes_written > (w == 256U ? 87U * 2048U + 2048U : 65U * 2048U) ||
+                after_draw.texels_examined != 0U || after_draw.texels_resampled != 0U ||
+                after_draw.bytes_written != 0U || after_draw.tile_levels_filled != 0U) {
+                fprintf(stderr, "%ux%u %s update: %llu examined %llu resampled %llu bytes "
+                        "%u dropped %u filled | draw: %llu examined %llu resampled %llu bytes "
+                        "%u filled\n", w, h, queued ? "queued" : "idle",
+                        (unsigned long long)after_update.texels_examined,
+                        (unsigned long long)after_update.texels_resampled,
+                        (unsigned long long)after_update.bytes_written,
+                        after_update.tiles_dropped, after_update.tile_levels_filled,
+                        (unsigned long long)after_draw.texels_examined,
+                        (unsigned long long)after_draw.texels_resampled,
+                        (unsigned long long)after_draw.bytes_written,
+                        after_draw.tile_levels_filled);
+                abort();
+            }
+            mw_host_destroy(c);
+            minigl_raster_set_rix_platform(NULL);
+        }
+    printf("PASS: test_large_texture_update_work\n");
+}
+
+/* Many updates and then one draw (issue 554's tile engine) cost the updated
+ * texels once: nothing of the whole texture per update, and no reduced image
+ * for a texture drawn from tiles.  A reduced image (a size below 256 that is
+ * not a power of two) is brought up to date once, by the draw. */
+static void test_many_updates_then_one_draw(void)
+{
+    static const struct {
+        uint32_t width, height;
+        uint64_t resampled; /* by the one draw, at most */
+    } cases[] = { { 1024U, 960U, 0U }, { 200U, 100U, 256U * 128U } };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint32_t w = cases[i].width, h = cases[i].height;
+        MiniGLRixPlatform platform;
+        struct span_case update = { 0x8057U, 0, 0, 0, 0, 32, 32, 0 };
+        mw_ctx *c;
+
+        setup_mock_platform(&s_mock, &platform);
+        minigl_raster_set_rix_platform(&platform);
+        c = mw_host_create(WIDTH, HEIGHT);
+        assert(c != NULL);
+        span_define_empty(c, 0x8057U, w, h);
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+        for (unsigned n = 0; n < 300U; ++n) {
+            update.x = (n * 37U) % (w - 32U);
+            update.y = (n * 61U) % (h - 32U);
+            span_apply(c, &update, 0);
+        }
+        assert(minigl_rix_work.texels_examined <= 300U * 32U * 32U);
+        assert(minigl_rix_work.texels_resampled == 0U);
+        memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+        minigl_raster_reset_frame_counters();
+        if (w > 256U)
+            span_draw_texels(c, w, h, 0U, 0U); /* 1:1: from tiles */
+        else
+            span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        assert(minigl_raster_draws_hardware() == 1U);
+        assert(minigl_rix_work.texels_examined == 0U);
+        assert(minigl_rix_work.texels_resampled <= cases[i].resampled);
+        mw_host_destroy(c);
+        minigl_raster_set_rix_platform(NULL);
+    }
+    printf("PASS: test_many_updates_then_one_draw\n");
+}
+
+/* A non-power-of-two texture whose mipmaps the card generates: an update in
+ * the last columns or rows, which the deeper levels drop, sends only the
+ * levels it changed.  Nothing is reduced again, no tile is dropped, and a
+ * draw 1:1 after it fills nothing. */
+static void test_npot_generated_chain_updates(void)
+{
+    static const uint32_t sizes[][2] = { { 640U, 480U }, { 1024U, 960U } };
+
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        const uint32_t w = sizes[i][0], h = sizes[i][1];
+        const struct span_case corners[] = {
+            { 0x8057U, 0, 0, 0U, 0U, 32U, 32U, 0 }, /* down to 1x1 */
+            { 0x8057U, 0, 0, w - 32U, 40U, 32U, 32U, 0 },
+            { 0x8057U, 0, 0, 70U, h - 32U, 32U, 32U, 0 },
+            { 0x8057U, 0, 0, w - 32U, h - 32U, 32U, 32U, 0 },
+        };
+        MiniGLRixPlatform platform;
+        mw_ctx *c;
+
+        setup_mock_platform(&s_mock, &platform);
+        minigl_raster_set_rix_platform(&platform);
+        c = mw_host_create(WIDTH, HEIGHT);
+        assert(c != NULL);
+        span_define_empty(c, 0x8057U, w, h);
+        span_param(c, 0x8191U, 1U); /* GL_GENERATE_MIPMAP */
+        span_define_empty(c, 0x8057U, w, h);
+        span_draw(c); /* sets the unit's state */
+        span_submit(c, MW_PRESENT, 0U);
+        span_draw_texels(c, w, h, 0U, 0U);
+        span_submit(c, MW_PRESENT, 0U);
+        for (unsigned n = 0; n < sizeof(corners) / sizeof(corners[0]); ++n) {
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            span_apply(c, &corners[n], 0);
+            assert(minigl_rix_work.texels_examined <= 2U * 32U * 32U);
+            assert(minigl_rix_work.texels_resampled == 0U);
+            assert(minigl_rix_work.tiles_dropped == 0U);
+            memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+            minigl_raster_reset_frame_counters();
+            span_draw_texels(c, w, h, 0U, 0U);
+            span_submit(c, MW_PRESENT, 0U);
+            assert(minigl_raster_draws_hardware() == 1U);
+            assert(minigl_rix_work.texels_resampled == 0U);
+            assert(minigl_rix_work.tile_levels_filled == 0U);
+        }
+        mw_host_destroy(c);
+        minigl_raster_set_rix_platform(NULL);
+    }
+    printf("PASS: test_npot_generated_chain_updates\n");
+}
+
+extern const MiniGLRixBackend *minigl_raster_test_backend(void);
+
+/* Every texel of every tile of a 640x480 texture whose texel (x, y) is
+ * `pattern(x, y)`, each mapped to the image as its window and wrap say. */
+static unsigned check_resident_tiles(uint16_t (*pattern)(uint32_t, uint32_t))
+{
+    const MiniGLRixBackend *rix = minigl_raster_test_backend();
+    unsigned i, tiles = 0U;
+
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i) {
+        const MiniGLRixTexture *t = &rix->textures[i];
+        const uint8_t *texels;
+        uint32_t x, y, width, height;
+
+        if (t->valid != MINIGL_RIX_TEXTURE_TILE || t->deleted)
+            continue;
+        ++tiles;
+        assert(t->levels == 1U && t->format == RIX_TEXTURE_RGB565);
+        width = 1U << t->width_log2;
+        height = 1U << t->height_log2;
+        texels = rix->platform.texture_memory +
+                 (size_t)t->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES;
+        for (y = 0U; y < height; ++y)
+            for (x = 0U; x < width; ++x) {
+                int ax = (int)x, ay = (int)y;
+                const uint8_t *at = texels + ((size_t)y * width + x) * 2U;
+
+                if ((t->tile_axes & MINIGL_RIX_TILE_WINDOW_S) != 0U)
+                    ax += (int16_t)t->tile_x * 128;
+                if ((t->tile_axes & MINIGL_RIX_TILE_WINDOW_T) != 0U)
+                    ay += (int16_t)t->tile_y * 128;
+                ax = (t->tile_axes & MINIGL_RIX_TILE_CLAMP_S) != 0U ?
+                     (ax < 0 ? 0 : ax > 639 ? 639 : ax) : ((ax % 640) + 640) % 640;
+                ay = (t->tile_axes & MINIGL_RIX_TILE_CLAMP_T) != 0U ?
+                     (ay < 0 ? 0 : ay > 479 ? 479 : ay) : ((ay % 480) + 480) % 480;
+                assert((uint16_t)(at[0] | at[1] << 8) == pattern((uint32_t)ax, (uint32_t)ay));
+            }
+    }
+    return tiles;
+}
+
+static uint16_t checker_pattern(uint32_t x, uint32_t y)
+{
+    return ((x ^ y) & 1U) != 0U ? 0xffffU : 0U;
+}
+
+/* A different value at every position a shift could confuse. */
+static uint16_t position_pattern(uint32_t x, uint32_t y)
+{
+    return (uint16_t)(x * 13U + y * 641U);
+}
+
+/* Issue 556: a 640x480 one-texel checkerboard drawn 1:1.  RasterIX draws it
+ * from tiles at its own size (the backend tests compare every texel read),
+ * not from a 256x256 average, and the CPU rasterizer, the reference, shows
+ * the checkerboard. */
+static void test_npot_checkerboard_one_to_one(void)
+{
+    /* On the CPU the checkerboard; in hardware it and then a pattern that no
+     * shift of the tile's texels would keep. */
+    for (int pass = 0; pass < 3; ++pass) {
+        const int hardware = pass != 0;
+        uint16_t (*pattern)(uint32_t, uint32_t) = pass == 2 ? position_pattern : checker_pattern;
+        MiniGLRixPlatform platform;
+        mw_ctx *c;
+        uint8_t *q, *at;
+
+        setup_mock_platform(&s_mock, &platform);
+        minigl_raster_set_rix_platform(hardware ? &platform : NULL);
+        c = mw_host_create(640U, 480U);
+        assert(c != NULL);
+        span_define_empty(c, 0x1907U, 640U, 480U);
+        /* In strips of 80 rows, one packet each. */
+        for (uint32_t strip = 0; strip < 480U; strip += 80U) {
+            q = s_span_packet + 24;
+            memset(q, 0, 60U);
+            mw_put_be32(q, SPAN_TEX);
+            mw_put_be32(q + 12, strip);
+            mw_put_be32(q + 16, 640U);
+            mw_put_be32(q + 20, 80U);
+            mw_put_be32(q + 24, 0x1907U);
+            mw_put_be32(q + 28, 0x8363U);
+            mw_put_be32(q + 32, 1U);
+            mw_put_be32(q + 56, 640U * 80U * 2U);
+            at = q + 60;
+            for (uint32_t y = strip; y < strip + 80U; ++y)
+                for (uint32_t x = 0; x < 640U; ++x, at += 2) {
+                    at[0] = (uint8_t)(pattern(x, y) >> 8);
+                    at[1] = (uint8_t)pattern(x, y);
+                }
+            span_submit(c, MW_TEXTURE_SUB_RAW, 60U + 640U * 80U * 2U);
+        }
+        memset(&minigl_rix_work, 0, sizeof(minigl_rix_work));
+        minigl_raster_reset_frame_counters();
+        span_draw(c);
+        if (hardware) {
+            span_submit(c, MW_PRESENT, 0U);
+            assert(minigl_raster_draws_hardware() == 1U);
+            assert(minigl_rix_work.tile_levels_filled > 0U);
+            assert(minigl_rix_work.texels_resampled == 0U);
+            assert(check_resident_tiles(pattern) > 0U);
+        } else {
+            const uint32_t *pixels = c->color_buffers[c->state.target.back];
+
+            assert(minigl_raster_finish());
+            for (uint32_t y = 0; y < 480U; ++y)
+                for (uint32_t x = 0; x < 640U; ++x)
+                    assert((pixels[y * 640U + x] >> 8) ==
+                           ((pixels[0] >> 8) ^ (((x ^ y) & 1U) != 0U ? 0xffffffU : 0U)));
+        }
+        mw_host_destroy(c);
+        minigl_raster_set_rix_platform(NULL);
+    }
+    printf("PASS: test_npot_checkerboard_one_to_one\n");
 }
 
 static void host_store(const volatile uint32_t *field, uint32_t value)
@@ -8793,6 +9120,10 @@ int main(void)
     test_card_texture_span_rasterix_copy();
     test_texture_update_sends_no_unchanged_mips();
     test_update_work_follows_rectangle();
+    test_large_texture_update_work();
+    test_many_updates_then_one_draw();
+    test_npot_generated_chain_updates();
+    test_npot_checkerboard_one_to_one();
     test_eval_fallback_is_silent();
     test_fifo_depth_packet_boundaries();
     test_state_mapper_fallback_rules();
