@@ -205,7 +205,7 @@ A4000 with a 68060 at 50 MHz measures, in millions of bytes per second:
 
 | Longword access | `safe` | `fast` | `fastest` |
 |---|---:|---:|---:|
-| Writes | 9.9 | 11.0 | 14.2 |
+| Writes | 9.9 | 11.0 | 14.1 |
 | Reads | 6.3 | 6.3 | 9.0 |
 
 `fastest` needs a bitstream with the early write. With another one a request
