@@ -14,7 +14,8 @@
 #   write_path_tb        the two Zorro III memory write paths of a release
 #                        build, safe and fast: each write once and in order,
 #                        when DTACK may come, fabric resets, and the path
-#                        changing under load
+#                        changing under load; on the main board, on the Zorro
+#                        III Fast RAM board, and between the two
 #   bus_speed_tb         the early write path and the read-ahead line of a
 #                        release build: each write once and in order, early
 #                        DTACK only with the write port free, no read
@@ -22,7 +23,9 @@
 #                        allows, both under random storms; read data driven
 #                        a clock before DTACK at the pins with any DOE
 #                        timing; an Amiga reset around an early write, and
-#                        strobe pairs behind a busy port
+#                        strobe pairs behind a busy port.  Run three times:
+#                        on the main board, with +FRAM on the Zorro III Fast
+#                        RAM board, and with +BOARDS between the two
 #   bus_probe_tb         the Zorro III bus probe of a ZORRO_BUS_PROBE build:
 #                        its figures against the pins, and its experimental
 #                        write paths, also with the release early write
@@ -137,7 +140,9 @@ grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the com
 top=write_path_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top" +TRACE
-grep '^RESULT PASS z3 write paths' "$BUILD/$top/green.log"
+for line in 'z3 write paths,' 'z3 Fast RAM write paths,' 'z3 write paths with both boards'; do
+    grep "^RESULT PASS $line" "$BUILD/$top/green.log"
+done
 if [ -n "${REFERENCE_RTL:-}" ]; then
     build "$top" "$BUILD/${top}_reference" "$REFERENCE_RTL" "$ROOT/test/zorro_order/$top.sv" \
         +define+WRITE_PATH_REFERENCE
@@ -151,14 +156,21 @@ fi
 
 top=bus_speed_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
-run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS z3 early write path' "$BUILD/$top/green.log"
-grep '^RESULT PASS z3 read-ahead line' "$BUILD/$top/green.log"
-for line in 'z3 Amiga reset after an early DTACK' 'z3 write behind a busy port' \
-    'z3 DTACK at the pins' 'z3 DTACK stays at the pin' 'z3 an early write retires the receive line' \
-    'z3 retire beats a hit on the same edge'; do
-    grep "^RESULT PASS $line" "$BUILD/$top/green.log"
+# the main board, then the same cases on the Fast RAM board
+for part in main: fram:+FRAM; do
+    log="$BUILD/$top/${part%%:*}.log"
+    board=""
+    if [ -n "${part#*:}" ]; then board="Fast RAM "; fi
+    run "$BUILD/$top" "$log" "$top" ${part#*:}
+    for line in 'early write path' 'read-ahead line' 'Amiga reset after an early DTACK' \
+        'write behind a busy port' 'DTACK at the pins' 'DTACK stays at the pin' \
+        'an early write retires the receive line' 'retire beats a hit on the same edge'; do
+        grep "^RESULT PASS z3 $board$line" "$log"
+    done
 done
+run "$BUILD/$top" "$BUILD/$top/boards.log" "$top" +BOARDS
+grep '^RESULT PASS z3 both boards' "$BUILD/$top/boards.log"
+grep '^RESULT PASS z3 Fast RAM program traffic' "$BUILD/$top/boards.log"
 
 top=bus_probe_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv" +define+ZORRO_BUS_PROBE

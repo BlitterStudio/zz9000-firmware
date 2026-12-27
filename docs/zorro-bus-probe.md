@@ -228,3 +228,9 @@ changes all of it at random under a stream of writes. With `REFERENCE_RTL`
 set to a copy of `mntzorro.v` from before the fast path, the script runs the
 safe part against that copy as well and compares when each write got its
 DTACK and when DDR took it.
+
+`write_path_tb` and `bus_speed_tb` run their cases a second time on the Zorro
+III Fast RAM board, with both boards configured through autoconfig on the
+pins. They also alternate between the two boards, reach the ends of both
+windows, and run Fast RAM traffic made of 68040/68060 cache line fills, single
+writes and byte and word accesses.
