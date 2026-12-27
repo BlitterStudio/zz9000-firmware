@@ -40,6 +40,22 @@ typedef struct {
 
 void video_formatter_write(uint32_t data, uint16_t op);
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+int blitter_stats_control(uint16_t zdata);
+/* Operations queued for drawing after their acknowledge (blit_queue.h,
+ * REG_ZZ_BLITTER_ASYNC). submit takes a REG_ZZ_BLITTER_DMA_OP write: 1 when
+ * queued, 0 when the caller draws it now (the queue is empty by then).
+ * run_after_ack, drain and drain_status return 0 when nothing was drawn. */
+int blitter_queue_submit(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+int blitter_queue_pending(void);
+int blitter_queue_run_after_ack(struct ZZ_VIDEO_STATE* vs, int bitmap_work,
+		int (*request_pending)(void));
+int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs);
+int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
+		uint32_t (*sample)(void));
+void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs);
+/* Amiga reset: off again, queue emptied. */
+void blitter_async_reset(void);
 void handle_acc_op(uint16_t zdata);
 /* Allocation-clear protocol latch (dma_acc.c): 1 after the driver
  * wrote REG_ZZ_ALLOC_CLEAR_PROTOCOL with the token, which is the only
@@ -556,6 +572,31 @@ enum gfx_dma_op {
 #define ZZ_P2D_MASK_ABI 1U
 /* Value of ZZ_CONFIG_KEY_TRANSPARENT_BLIT. */
 #define ZZ_TRANSPARENT_BLIT_ABI 1U
+
+/* Pixels in the rectangle of one operation, for the [blit] statistics; 0 for
+ * operations without one. data is in ARM byte order, as the drawing code
+ * leaves it. Planar and YUV writes carry the destination in x[1], y[1] and
+ * the size in x[2], y[2]; the others carry the size in x[1], y[1]. */
+static inline uint32_t blitter_op_area(uint16_t op, const struct GFXData *data)
+{
+  switch (op) {
+  case OP_FILLRECT:
+  case OP_INVERTRECT:
+  case OP_COPYRECT:
+  case OP_COPYRECT_NOMASK:
+  case OP_COPYRECT_TRANSPARENT:
+  case OP_RECT_TEMPLATE:
+  case OP_RECT_PATTERN:
+    return (uint32_t)data->x[1] * data->y[1];
+  case OP_P2C:
+  case OP_P2D:
+  case OP_P2D_MASK:
+  case OP_WRITE_YUV:
+    return (uint32_t)data->x[2] * data->y[2];
+  default:
+    return 0;
+  }
+}
 
 enum gfx_acc_op {
   ACC_OP_NONE,

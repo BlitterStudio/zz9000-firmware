@@ -1,22 +1,156 @@
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include <xil_types.h>
 #include "memorymap.h"
 #include "zz_video_modes.h"
 #include "gfx.h"
+#include "blit_queue.h"
 #include "video.h"
 #include "overlay.h"
 #include "sdk_palette.h"
 #include "sdk_aperture_layout.h"
 #include "xil_printf.h"
+#include "xtime_l.h"
+
+/* Time the ARM spends in each blitter operation, for measurements.
+ * blitter_stats_control(0x5354) clears the counters and starts them,
+ * 0x5355 prints them on the UART and stops them. */
+static struct {
+    uint32_t count;
+    uint32_t max_ticks;
+    uint64_t ticks;
+    uint64_t area;      /* blitter_op_area */
+} blit_stats[OP_NUM];
+static int blit_stats_on;
+static XTime blit_stats_since;
+
+static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data);
+
+/* Operations drawn after their register write is acknowledged, see
+ * blit_queue.h. main.c decides when they are drawn. */
+static struct blit_queue blit_queue;
+
+int blitter_stats_control(uint16_t zdata)
+{
+    XTime now;
+    unsigned op;
+    uint64_t total = 0;
+
+    if (zdata != 0x5354 && zdata != 0x5355)
+        return 0;
+    XTime_GetTime(&now);
+    if (zdata == 0x5355 && blit_stats_on) {
+        for (op = 0; op < OP_NUM; op++) {
+            uint64_t tenths;
+
+            if (!blit_stats[op].count)
+                continue;
+            total += blit_stats[op].ticks;
+            tenths = blit_stats[op].ticks * 10U / (COUNTS_PER_SECOND / 1000000U) / blit_stats[op].count;
+            printf("[blit] op=%u n=%lu mean_us=%lu.%lu max_us=%lu mean_px=%lu\n", op,
+                   (unsigned long)blit_stats[op].count, (unsigned long)(tenths / 10U),
+                   (unsigned long)(tenths % 10U),
+                   (unsigned long)(blit_stats[op].max_ticks / (COUNTS_PER_SECOND / 1000000U)),
+                   (unsigned long)(blit_stats[op].area / blit_stats[op].count));
+        }
+        printf("[blit] wall_us=%lu arm_us=%lu\n",
+               (unsigned long)((now - blit_stats_since) / (COUNTS_PER_SECOND / 1000000U)),
+               (unsigned long)(total / (COUNTS_PER_SECOND / 1000000U)));
+    }
+    memset(blit_stats, 0, sizeof(blit_stats));
+    blit_stats_since = now;
+    blit_stats_on = (zdata == 0x5354);
+    return 1;
+}
+
+static void blitter_dma_op_timed(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)
+{
+    XTime t0, t1;
+    uint32_t ticks;
+
+    if (!blit_stats_on || zdata >= OP_NUM) {
+        blitter_dma_op_exec(vs, zdata, data);
+        return;
+    }
+    XTime_GetTime(&t0);
+    blitter_dma_op_exec(vs, zdata, data);
+    XTime_GetTime(&t1);
+    ticks = (uint32_t)(t1 - t0);
+    blit_stats[zdata].count++;
+    blit_stats[zdata].ticks += ticks;
+    if (ticks > blit_stats[zdata].max_ticks)
+        blit_stats[zdata].max_ticks = ticks;
+    blit_stats[zdata].area += blitter_op_area(zdata, data);
+}
 
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
 {
     u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
-    struct GFXData *data;
 
     if (gfxdata == 0U)
         return;
-    data = (struct GFXData *)gfxdata;
+    blitter_dma_op_timed(vs, zdata, (struct GFXData *)gfxdata);
+}
+
+static void blit_queue_draw(void *vs, uint16_t zdata, struct GFXData *data)
+{
+    blitter_dma_op_timed((struct ZZ_VIDEO_STATE *)vs, zdata, data);
+}
+
+int blitter_queue_submit(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+{
+    u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
+
+    if (gfxdata == 0U) {
+        (void)blitter_queue_drain(vs);
+        return 0;
+    }
+    return blit_queue_submit(&blit_queue, zdata, (const void *)gfxdata,
+                             blit_queue_draw, vs);
+}
+
+int blitter_queue_pending(void)
+{
+    return !blit_queue_empty(&blit_queue);
+}
+
+int blitter_queue_run_after_ack(struct ZZ_VIDEO_STATE* vs, int bitmap_work,
+                                int (*request_pending)(void))
+{
+    return blit_queue_run_after_ack(&blit_queue, bitmap_work, request_pending,
+                                    blit_queue_draw, vs);
+}
+
+int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_queue_drain(&blit_queue, blit_queue_draw, vs);
+}
+
+int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
+                               uint32_t (*sample)(void))
+{
+    return blit_queue_drain_status(&blit_queue, status, sample,
+                                   blit_queue_draw, vs);
+}
+
+void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+{
+    blit_queue_control(&blit_queue, zdata, blit_queue_draw, vs);
+}
+
+uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_queue_sync(&blit_queue, blit_queue_draw, vs);
+}
+
+void blitter_async_reset(void)
+{
+    blit_queue_reset(&blit_queue);
+}
+
+static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)
+{
     switch(zdata) {
         case OP_DRAWLINE:
             SWAP16(data->x[0]);		SWAP16(data->x[1]);

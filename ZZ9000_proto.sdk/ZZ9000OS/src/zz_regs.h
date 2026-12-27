@@ -248,7 +248,23 @@ enum zz_reg_offsets {
    * ignored. Check ZZ_CONFIG_KEY_CPU_CLOCK first; it also reads the state
    * back. */
   REG_ZZ_CPU_CLOCK                 = 0x13C,
+  /* Zorro III bus level for card memory, write 16-bit: an enum zz_z3_write
+   * value (0 = safe, 1 = fast, 3 = fastest; fastest selects fast on a
+   * fabric without it); other values are ignored, except the diagnostic
+   * form 0x8000 | bits (docs/zorro-bus-probe.md). It applies from the next
+   * bus cycle and is not stored. Check ZZ_CONFIG_KEY_Z3_WRITE first; it
+   * also reads the level back. */
+  REG_ZZ_Z3_WRITE                  = 0x140,
+  /* Drawing after the acknowledge (docs/async-blit.md). Write 16-bit:
+   * 1 = on, 0 = off, other values are ignored. While on, the fill, copy,
+   * invert and line ops of REG_ZZ_BLITTER_DMA_OP are queued and drawn after
+   * their write is acknowledged. Off after power-up and an Amiga reset.
+   * Read 32-bit: draws everything queued, then returns
+   * ZZ_BLITTER_ASYNC_MAGIC | 1 (on) or | 0 (off). */
+  REG_ZZ_BLITTER_ASYNC             = 0x144,
 };
+
+#define ZZ_BLITTER_ASYNC_MAGIC 0x42410000U
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
 #define ZZ_AAR_WINDOW_COPY_OK      0U

@@ -11,9 +11,30 @@
 #                        consumes waits for earlier m00 write responses
 #   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
 #                        windows go to DDR through m00, ahead of the command
+#   write_path_tb        the two Zorro III memory write paths of a release
+#                        build, safe and fast: each write once and in order,
+#                        when DTACK may come, fabric resets, and the path
+#                        changing under load
+#   bus_speed_tb         the early write path and the read-ahead line of a
+#                        release build: each write once and in order, early
+#                        DTACK only with the write port free, no read
+#                        answered with data older than the line's contract
+#                        allows, both under random storms; read data driven
+#                        a clock before DTACK at the pins with any DOE
+#                        timing; an Amiga reset around an early write, and
+#                        strobe pairs behind a busy port
+#   bus_probe_tb         the Zorro III bus probe of a ZORRO_BUS_PROBE build:
+#                        its figures against the pins, and its experimental
+#                        write paths, also with the release early write
+#                        selected
+# The Zorro III benches run on both write paths; +Z3_WRITE_FAST selects the
+# fast one.  write_path_tb and bus_speed_tb switch the paths themselves.
 # ZORRO_RTL names another copy of mntzorro.v, to check a test against the
 # RTL it is meant to fail on.  VARIANTS limits the publication test to z3
-# or z2, one RTL copy at a time.
+# or z2, one RTL copy at a time.  REFERENCE_RTL names a copy of mntzorro.v
+# from before the fast write path: write_path_tb then also runs against it
+# and the safe path must give every write its DTACK, and DDR every write, at
+# the same times.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -48,22 +69,34 @@ run() {
     }
 }
 
+# the Zorro III memory write paths, as a log name and its plusarg
+PATHS=(safe: fast:+Z3_WRITE_FAST)
+
 top=axi_order_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.v"
-run "$BUILD/$top" "$BUILD/$top/red.log" "$top" +BYPASS_ORDERING
-grep '^RESULT RED reproduced delayed-B stale read$' "$BUILD/$top/red.log"
-run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS m00 write/read ordering$' "$BUILD/$top/green.log"
+for path in "${PATHS[@]}"; do
+    name="${path%%:*}"; arg="${path#*:}"
+    run "$BUILD/$top" "$BUILD/$top/red_$name.log" "$top" +BYPASS_ORDERING $arg
+    grep '^RESULT RED reproduced delayed-B stale read$' "$BUILD/$top/red_$name.log"
+    run "$BUILD/$top" "$BUILD/$top/green_$name.log" "$top" $arg
+    grep '^RESULT PASS m00 write/read ordering$' "$BUILD/$top/green_$name.log"
+done
 
 top=dtack_order_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.v"
-run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS z3 read DTACK after data ' "$BUILD/$top/green.log"
+for path in "${PATHS[@]}"; do
+    name="${path%%:*}"; arg="${path#*:}"
+    run "$BUILD/$top" "$BUILD/$top/green_$name.log" "$top" $arg
+    grep '^RESULT PASS z3 read DTACK after data ' "$BUILD/$top/green_$name.log"
+done
 
 top=abandoned_cycle_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
-run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS z3 abandoned cycles ' "$BUILD/$top/green.log"
+for path in "${PATHS[@]}"; do
+    name="${path%%:*}"; arg="${path#*:}"
+    run "$BUILD/$top" "$BUILD/$top/green_$name.log" "$top" $arg
+    grep '^RESULT PASS z3 abandoned cycles ' "$BUILD/$top/green_$name.log"
+done
 
 # Z3 is the committed define block.  Z2 is the same RTL with the ZORRO2
 # switch selected, the way build_variant_bitstreams.sh writes it.
@@ -87,6 +120,11 @@ for variant in ${VARIANTS:-z3 z2}; do
     run "$dir" "$dir/$variant.log" "$top"
     grep "^RESULT PASS Z$([ "$variant" = z3 ] && echo 3 || echo 2) command, read and doorbell follow DDR write responses$" \
         "$dir/$variant.log"
+    if [ "$variant" = z3 ]; then
+        run "$dir" "$dir/${variant}_fast.log" "$top" +Z3_WRITE_FAST
+        grep '^RESULT PASS Z3 command, read and doorbell follow DDR write responses$' \
+            "$dir/${variant}_fast.log"
+    fi
 done
 
 top=z2_window_write_tb
@@ -95,3 +133,35 @@ build "$top" "$BUILD/$top" "$BUILD/$top/mntzorro_z2.v" "$ROOT/test/zorro_order/$
 run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
 grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the command$' \
     "$BUILD/$top/green.log"
+
+top=write_path_tb
+build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top" +TRACE
+grep '^RESULT PASS z3 write paths' "$BUILD/$top/green.log"
+if [ -n "${REFERENCE_RTL:-}" ]; then
+    build "$top" "$BUILD/${top}_reference" "$REFERENCE_RTL" "$ROOT/test/zorro_order/$top.sv" \
+        +define+WRITE_PATH_REFERENCE
+    run "$BUILD/${top}_reference" "$BUILD/${top}_reference/reference.log" "$top" +TRACE
+    grep '^RESULT REFERENCE safe path' "$BUILD/${top}_reference/reference.log"
+    grep '^T ' "$BUILD/$top/green.log" > "$BUILD/$top/trace.txt"
+    grep '^T ' "$BUILD/${top}_reference/reference.log" > "$BUILD/${top}_reference/trace.txt"
+    cmp "$BUILD/$top/trace.txt" "$BUILD/${top}_reference/trace.txt"
+    echo "RESULT PASS z3 safe write path matches the reference RTL in $(wc -l < "$BUILD/$top/trace.txt") trace lines"
+fi
+
+top=bus_speed_tb
+build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
+grep '^RESULT PASS z3 early write path' "$BUILD/$top/green.log"
+grep '^RESULT PASS z3 read-ahead line' "$BUILD/$top/green.log"
+for line in 'z3 Amiga reset after an early DTACK' 'z3 write behind a busy port' \
+    'z3 DTACK at the pins' 'z3 DTACK stays at the pin' 'z3 an early write retires the receive line' \
+    'z3 retire beats a hit on the same edge'; do
+    grep "^RESULT PASS $line" "$BUILD/$top/green.log"
+done
+
+top=bus_probe_tb
+build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv" +define+ZORRO_BUS_PROBE
+run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
+grep '^RESULT PASS z3 bus probe,' "$BUILD/$top/green.log"
+grep '^RESULT PASS z3 bus probe paths decide' "$BUILD/$top/green.log"

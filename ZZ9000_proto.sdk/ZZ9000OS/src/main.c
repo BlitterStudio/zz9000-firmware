@@ -840,9 +840,92 @@ static int fastram_can_advertise(void)
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
 }
 
+/* The card's status word and whether the Amiga is waiting for an answer, for
+ * the blit queue (blit_queue.h). */
+static uint32_t zorro_status_read(void)
+{
+	return mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
+}
+
+static int zorro_request_pending(void)
+{
+	return (zorro_status_read() & ((1U << 31) | (1U << 30))) != 0U;
+}
+
+/* An image animation PRESENT that core 1 has or had: posting its completion
+ * copies the frame into the P96 PIP source bitmap (sdk_mailbox.c). */
+static int pip_present_task_queued(void)
+{
+	const taskq_t *q = &scheduler_shared()->queue;
+
+	for (unsigned slot = 0; slot < TASKQ_CAPACITY; slot++) {
+		if (q->descs[slot].state != TASK_FREE &&
+		    q->descs[slot].opcode ==
+		    SDK_OP_IMAGE_ANIMATION_FRAME_PRESENT)
+			return 1;
+	}
+	return 0;
+}
+
+/* What the PS last wrote to REG6, which it cannot read back. */
+static uint32_t mntzorro_ctrl6;
+
+static void mntzorro_ctrl6_set(uint32_t bit, int on)
+{
+	if (on)
+		mntzorro_ctrl6 |= bit;
+	else
+		mntzorro_ctrl6 &= ~bit;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+}
+
+/* Zorro III bus level (enum zz_z3_write). The bitstream starts on the safe
+ * path; without both write paths the bits and the key stay off. */
+static uint16_t z3_write_level = ZZ_Z3_WRITE_SAFE;
+
+static int z3_write_supported(void)
+{
+	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+	        MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U;
+}
+
+/* A REG_ZZ_Z3_WRITE value: a level, or the diagnostic form that sets the
+ * fabric's three bits one by one (docs/zorro-bus-probe.md). */
+static void z3_write_set(uint16_t value)
+{
+	uint32_t reg7 = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7);
+	uint32_t bits = 0U;
+	uint8_t path;
+	uint16_t level;
+
+	if (!zz_z3_write_select(value,
+				(reg7 & MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U,
+				(reg7 & MNTZORRO_CAP_Z3_EARLY) != 0U,
+				&path, &level))
+		return;
+	if ((path & ZZ_Z3_PATH_FAST) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_FAST;
+	if ((path & ZZ_Z3_PATH_EARLY) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_EARLY;
+	if ((path & ZZ_Z3_PATH_READ_AHEAD) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_READ_AHEAD;
+	/* One write, so the fabric never sees a mix of two levels. */
+	mntzorro_ctrl6 = (mntzorro_ctrl6 &
+		~(MNTZORRO_CTRL6_Z3_WRITE_FAST | MNTZORRO_CTRL6_Z3_WRITE_EARLY |
+		  MNTZORRO_CTRL6_Z3_READ_AHEAD)) | bits;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+	z3_write_level = level;
+}
+
+static uint16_t z3_write_query(uint16_t *present)
+{
+	*present = z3_write_supported() ? 1U : 0U;
+	return z3_write_level;
+}
+
 static void fastram_set_advertisement(int enabled)
 {
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, enabled);
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_FASTRAM_READY, enabled);
 	/* REG6 reads the aperture ACK, not the gate. A Zorro III bitstream
 	 * without the current Fast RAM capability cannot prove that it
 	 * withheld the Fast RAM PIC. Do not enable software reboot on it. */
@@ -1074,6 +1157,10 @@ static void audio_dsp_watch(void)
 void handle_amiga_reset(enum amiga_reset_mode mode) {
 	/* amiga_boot_reset_pass is consumed by the Fast-RAM step below. */
 	const int boot_pass = amiga_boot_reset_pass;
+	/* Drawing after the acknowledge is off until the next driver asks for
+	 * it. The service loop empties the queue before it looks for a reset,
+	 * so nothing is left that could be drawn into released memory. */
+	blitter_async_reset();
 	sdk_mailbox_begin_amiga_reset();
 
 	/* A FWUP or block-store job on core 1 may still own FatFs and the SD
@@ -1411,6 +1498,22 @@ int main() {
 		       cfg->rasterix_clock ? "on" : "auto",
 		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
 		       "" : " unsupported by bitstream");
+	}
+
+	if (z3_write_supported()) {
+		const struct zz_config *cfg = zz_config_get();
+		uint16_t mode = zz_config_z3_write_boot();
+
+		z3_write_set(mode);
+		printf("[CFG] Zorro III memory writes: %s%s\n",
+		       z3_write_level == ZZ_Z3_WRITE_FASTEST ? "fastest" :
+		       z3_write_level == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
+		       mode != z3_write_level ?
+		       " (fastest asked for, this bitstream lacks it)" :
+		       mode == cfg->z3_write && cfg->z3_write_present &&
+		       !cfg->z3_write_invalid ? "" :
+		       mode == ZZ_Z3_WRITE_FAST ? " (default)" :
+		       " (no valid setting read)");
 	}
 
 	video_state = video_init();
@@ -1883,6 +1986,21 @@ int main() {
 		u32 writereq = (zstate & (1 << 31));
 		u32 readreq = (zstate & (1 << 30));
 
+		/* Operations queued for drawing after their acknowledge
+		 * (REG_ZZ_BLITTER_ASYNC) are drawn before the ARM does anything
+		 * else the Amiga asks for: here for reads and for everything an
+		 * idle pass serves (mailbox, doorbells, the reset watch), and
+		 * in the write branch for every write that is not itself
+		 * queued. A read is answered with the status sampled after the
+		 * drawing. */
+		if (!writereq) {
+			uint32_t status = zstate_raw;
+
+			clock_work |= blitter_queue_drain_status(video_state,
+					&status, zorro_status_read);
+			zstate_raw = status;
+		}
+
 		if (writereq) {
 			u32 zaddr = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG0);
 			u32 zdata = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG1);
@@ -1919,6 +2037,7 @@ int main() {
 				// FIXME cache this
 				u32 z3 = (zstate_raw & (1 << 25));
 
+				clock_work |= blitter_queue_drain(video_state);
 				if (ptr == NULL) {
 					// read-only window: nothing to store
 				} else if (z3) {
@@ -1949,7 +2068,10 @@ int main() {
 					}
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
-				clock_work = cpu_clock_work_register(zaddr, module_now);
+				/* REG_ZZ_BLITTER_DMA_OP decides for itself below. */
+				if (zaddr != REG_ZZ_BLITTER_DMA_OP)
+					clock_work |= blitter_queue_drain(video_state);
+				clock_work |= cpu_clock_work_register(zaddr, module_now);
 				sdk_diag_last_reg_write_addr = zaddr;
 				session_writes++;
 				session_last_write = module_now;
@@ -2170,9 +2292,14 @@ int main() {
 				// DMA RTG rendering
 				case REG_ZZ_BLITTER_DMA_OP: {
 					activate_aperture_layout_if_acknowledged();
-					handle_blitter_dma_op(video_state, zdata);
+					if (!blitter_queue_submit(video_state, zdata))
+						handle_blitter_dma_op(video_state, zdata);
 					break;
 				}
+
+				case REG_ZZ_BLITTER_ASYNC:
+					blitter_async_write(video_state, (uint16_t)zdata);
+					break;
 
 				// RTG rendering
 				case REG_ZZ_FILLRECT:
@@ -2663,7 +2790,8 @@ int main() {
 					break;
 				}
 				case REG_ZZ_DEBUG_TIMER: {
-					audio_debug_timer(zdata);
+					if (!blitter_stats_control(zdata))
+						audio_debug_timer(zdata);
 					break;
 				}
 				case REG_ZZ_PRINT_CHR: {
@@ -2750,6 +2878,11 @@ int main() {
 					break;
 				case REG_ZZ_CPU_CLOCK:
 					cpu_clock_set(zdata, module_now);
+					break;
+				case REG_ZZ_Z3_WRITE:
+					/* Live bus level, read back through
+					 * ZZ_CONFIG_KEY_Z3_WRITE. */
+					z3_write_set((uint16_t)zdata);
 					break;
 				case REG_ZZ_RASTERIX_CLOCK:
 					/* Live clock policy, read back through
@@ -2969,6 +3102,11 @@ int main() {
 					case REG_ZZ_VBLANK_STATUS:
 						data = (zstate_raw & (1 << 21));
 						break;
+					case REG_ZZ_BLITTER_ASYNC:
+						/* the driver's WaitBlitter: the queue
+						 * is empty by now */
+						data = blitter_async_read(video_state);
+						break;
 					case REG_ZZ_ARM_EV_SERIAL:
 						data = arm_app_output_event();
 						break;
@@ -3093,6 +3231,8 @@ int main() {
 						value = video_gamma_boot_query(&present);
 					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
 						value = cpu_clock_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
+						value = z3_write_query(&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
 						/* live CSR state, Zorro III only */
@@ -3602,6 +3742,16 @@ int main() {
 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
 			need_req_ack = 0;
 		}
+		/* The Amiga has its acknowledge: draw what is queued, oldest
+		 * first, until it asks for something again. The rest of this
+		 * pass may touch a bitmap on its own account (the overlay poll
+		 * of a housekeeping pass hands the desktop to core 1, and
+		 * posting a PRESENT completion writes the PIP source); then
+		 * everything queued is drawn here first. */
+		if (blitter_queue_pending())
+			clock_work |= blitter_queue_run_after_ack(video_state,
+					hk_due || pip_present_task_queued(),
+					zorro_request_pending);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*

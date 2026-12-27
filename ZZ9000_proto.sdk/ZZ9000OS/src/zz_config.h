@@ -163,8 +163,66 @@ enum zz_config_key {
 	 * ZZ_TRANSPARENT_BLIT_ABI (gfx.h, docs/transparent-blit.md). Absent
 	 * on older firmware, which ignores the opcode. */
 	ZZ_CONFIG_KEY_TRANSPARENT_BLIT = 49,
+	/* Runtime Zorro III bus level, query only: the enum zz_z3_write in
+	 * use (0, 1 or 3). Present on a Zorro III bitstream that has both
+	 * write paths (MNTZORRO_CAP_Z3_WRITE_PATHS); REG_ZZ_Z3_WRITE changes
+	 * the level and the file key zorro3_write sets it at boot. */
+	ZZ_CONFIG_KEY_Z3_WRITE = 50,
 	ZZ_CONFIG_KEY_NUM
 };
+
+/* Values of the ZZ9000.CFG key zorro3_write, of REG_ZZ_Z3_WRITE writes and
+ * of ZZ_CONFIG_KEY_Z3_WRITE: when the card answers a Zorro III write to its
+ * memory. Bit 0 is DTACK when the write is handed to the memory port, bit 1
+ * (only with bit 0) adds the early DTACK and the read-ahead line. */
+enum zz_z3_write {
+	ZZ_Z3_WRITE_SAFE = 0, /* after the memory port has taken the write */
+	ZZ_Z3_WRITE_FAST = 1, /* when the write is handed to the memory port */
+	/* as fast, and before the data strobes for card memory, with the
+	 * read-ahead line; needs MNTZORRO_CAP_Z3_EARLY */
+	ZZ_Z3_WRITE_FASTEST = 3,
+};
+
+/* What the fabric switches, and the bits of the diagnostic form of
+ * REG_ZZ_Z3_WRITE, ZZ_Z3_WRITE_DIAG | bits (docs/zorro-bus-probe.md). */
+#define ZZ_Z3_PATH_FAST       1U
+#define ZZ_Z3_PATH_EARLY      2U
+#define ZZ_Z3_PATH_READ_AHEAD 4U
+#define ZZ_Z3_PATH_ALL \
+	(ZZ_Z3_PATH_FAST | ZZ_Z3_PATH_EARLY | ZZ_Z3_PATH_READ_AHEAD)
+#define ZZ_Z3_WRITE_DIAG      0x8000U
+
+/* What a REG_ZZ_Z3_WRITE value selects on a fabric with or without the two
+ * write paths and the early write. Returns 0 when the value changes nothing.
+ * Otherwise *path gets the ZZ_Z3_PATH_* bits to set and *level what
+ * ZZ_CONFIG_KEY_Z3_WRITE reports from then on. */
+static inline int zz_z3_write_select(uint16_t value, int two_paths, int early,
+		uint8_t *path, uint16_t *level)
+{
+	if (!two_paths)
+		return 0;
+	if ((value & ZZ_Z3_WRITE_DIAG) != 0U) {
+		if (!early ||
+		    (value & ~(ZZ_Z3_WRITE_DIAG | ZZ_Z3_PATH_ALL)) != 0U)
+			return 0;
+		*path = (uint8_t)(value & ZZ_Z3_PATH_ALL);
+		*level = (value & ZZ_Z3_PATH_FAST) != 0U ?
+			ZZ_Z3_WRITE_FAST : ZZ_Z3_WRITE_SAFE;
+		return 1;
+	}
+	if (value == ZZ_Z3_WRITE_FASTEST && !early)
+		value = ZZ_Z3_WRITE_FAST;
+	if (value == ZZ_Z3_WRITE_SAFE)
+		*path = 0U;
+	else if (value == ZZ_Z3_WRITE_FAST)
+		*path = ZZ_Z3_PATH_FAST;
+	else if (value == ZZ_Z3_WRITE_FASTEST)
+		*path = ZZ_Z3_PATH_ALL;
+	else
+		return 0;
+	*level = value;
+	return 1;
+}
 
 /* Effective boot decision for the Z3 Fast-RAM advertisement, set by
  * the boot gate path after the bounded CFG load. PENDING means the
@@ -200,6 +258,8 @@ enum zz_videocap_output_profile {
 
 struct zz_config {
 	uint8_t loaded;                 /* file found and parsed */
+	uint8_t load_unreadable;        /* the card or file could not be read, or
+	                                 * not in time: it may exist all the same */
 	uint8_t videocap_output_profile; /* enum zz_videocap_output_profile */
 
 	uint8_t videocap_mode_present;
@@ -254,6 +314,10 @@ struct zz_config {
 
 	uint8_t cpu_clock_present;
 	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
+
+	uint8_t z3_write_present;
+	uint8_t z3_write_invalid;       /* a zorro3_write line could not be used */
+	uint16_t z3_write;              /* enum zz_z3_write; zz_config_z3_write_boot() decides */
 
 	uint8_t fast_ram_present;
 	uint16_t fast_ram;              /* 0-1; advertisement is fail-closed */
@@ -386,6 +450,13 @@ int zz_config_fastram_enabled(void);
  * NUL-terminated text at buf[off] and returns the new length, or -1
  * when it does not fit. */
 int zz_config_emit_present_keys(char *buf, unsigned size, int off);
+
+/* The Zorro III memory write path to start with (enum zz_z3_write): the
+ * file's zorro3_write, else fast. Safe when a zorro3_write line could not
+ * be used (another value, none, or cut off), when the file is longer than
+ * the loader reads, and when the load could not read a file that may hold
+ * the key (media error or boot deadline). */
+uint16_t zz_config_z3_write_boot(void);
 
 
 /* ---- resumable reader steps (the audio-save live-file splice) ---- */
