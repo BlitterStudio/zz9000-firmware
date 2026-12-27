@@ -84,7 +84,9 @@ register is set before DOE rises. The probe sees both two clocks late like
 
 A bitstream has two paths for a write to card memory, and the firmware
 selects one of them; see
-[Zorro III write path](configuration.md#zorro-iii-write-path). The fast path
+[Zorro III write path](configuration.md#zorro-iii-write-path). The `fastest`
+level there adds the early write and the read-ahead line of a release build to
+the fast path. The fast path
 waits for a data strobe and one more clock, hands the write to the AXI port,
 and asserts DTACK in that same clock. The safe path waits one clock more
 before it reads the strobes, and asserts DTACK when the AXI port has taken
@@ -148,10 +150,10 @@ one that is. On a probe bitstream it also prints a `gate`, `early` or `delay`
 setting that is in effect, because those replace or delay the firmware's
 path; clear them with `zz9k-busprobe path` before comparing safe and fast.
 
-`zz9k-busprobe mode` prints the firmware's write path, and
-`zz9k-busprobe mode fast` or `mode safe` sets it until the next cold boot. It
-needs no probe either. With both, the two paths can be compared on one
-machine without a restart:
+`zz9k-busprobe mode` prints the firmware's level, and `zz9k-busprobe mode
+safe`, `mode fast` or `mode fastest` sets it until the next cold boot. It
+needs no probe either. With both, the levels can be compared on one machine
+without a restart:
 
 ```text
 zz9k-busprobe mode safe
@@ -159,6 +161,22 @@ zz9k-busprobe verify
 zz9k-busprobe mode fast
 zz9k-busprobe verify
 ```
+
+## Set the parts of a level one by one
+
+For measurements, a 16-bit write of `0x8000` plus the bits below to board
+offset `0x140` (`REG_ZZ_Z3_WRITE`) sets the three switches of the fabric as
+given. It needs no probe, but a bitstream with the early write; other
+bitstreams ignore it, as they ignore a value with any other bit set.
+
+| Bit | Switches on |
+|---|---|
+| 1 | the fast write path |
+| 2 | the early write: DTACK before the data strobes for card memory |
+| 4 | the read-ahead line for card memory |
+
+The level query (`ZZ_CONFIG_KEY_Z3_WRITE`) then reports 1 when bit 1 is set
+and 0 otherwise. A write of a level, or a cold boot, replaces the setting.
 
 ## Bench
 
@@ -169,6 +187,12 @@ and strobes, also when the master ends the cycle after the shortest strobe,
 and that an Amiga reset clears the control word. It also checks the fast
 path's fabric reset rule: a write that the reset takes after its DTACK and
 before its AXI handshake is posted again when the reset ends.
+
+`bus_speed_tb` covers the early write and the read-ahead line of a release
+build. Every write must reach DDR once and in order, the early DTACK must come
+only while the write port is free, the shortest data strobes it takes are
+30 ns, and no read may be answered with data older than the read-ahead line
+allows.
 
 `write_path_tb` covers the two paths of a release build, without the define.
 On either path every write must reach DDR once and in order. A safe write

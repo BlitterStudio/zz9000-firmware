@@ -5,6 +5,7 @@
 #include "memorymap.h"
 #include "zz_video_modes.h"
 #include "gfx.h"
+#include "blit_queue.h"
 #include "video.h"
 #include "overlay.h"
 #include "sdk_palette.h"
@@ -26,15 +27,9 @@ static XTime blit_stats_since;
 
 static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data);
 
-/* Experiment: fills, copies, inverts and lines are drawn after the Amiga's
- * register write has been acknowledged, from a copy of their descriptor, so
- * the 68k prepares its next call while the ARM draws. The next request to
- * the ARM waits until the drawing is done, which keeps the order. The driver
- * must then wait in WaitBlitter before the 68k touches a bitmap itself, so
- * this is off unless blitter_stats_control(0x5356) turns it on (0x5357: off). */
-static int blit_async_on;
-static uint16_t blit_deferred_op;
-static struct GFXData blit_deferred_data;
+/* Operations drawn after their register write is acknowledged, see
+ * blit_queue.h. main.c decides when they are drawn. */
+static struct blit_queue blit_queue;
 
 int blitter_stats_control(uint16_t zdata)
 {
@@ -42,10 +37,6 @@ int blitter_stats_control(uint16_t zdata)
     unsigned op;
     uint64_t total = 0;
 
-    if (zdata == 0x5356 || zdata == 0x5357) {
-        blit_async_on = (zdata == 0x5356);
-        return 1;
-    }
     if (zdata != 0x5354 && zdata != 0x5355)
         return 0;
     XTime_GetTime(&now);
@@ -105,35 +96,51 @@ void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
     blitter_dma_op_timed(vs, zdata, (struct GFXData *)gfxdata);
 }
 
-/* Take the operation for blitter_dma_op_run_deferred(), if it is one that
- * needs nothing but its descriptor. */
-int blitter_dma_op_defer(uint16_t zdata)
+static void blit_queue_draw(void *vs, uint16_t zdata, struct GFXData *data)
+{
+    blitter_dma_op_timed((struct ZZ_VIDEO_STATE *)vs, zdata, data);
+}
+
+int blitter_queue_submit(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
 {
     u32 gfxdata = sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR);
 
-    if (!blit_async_on || gfxdata == 0U || blit_deferred_op != OP_NONE)
+    if (gfxdata == 0U) {
+        (void)blitter_queue_drain(vs);
         return 0;
-    switch (zdata) {
-        case OP_FILLRECT:
-        case OP_COPYRECT:
-        case OP_COPYRECT_NOMASK:
-        case OP_INVERTRECT:
-        case OP_DRAWLINE:
-            break;
-        default:
-            return 0;
     }
-    memcpy(&blit_deferred_data, (const void *)gfxdata, offsetof(struct GFXData, clut1));
-    blit_deferred_op = zdata;
-    return 1;
+    return blit_queue_submit(&blit_queue, zdata, (const void *)gfxdata,
+                             blit_queue_draw, vs);
 }
 
-void blitter_dma_op_run_deferred(struct ZZ_VIDEO_STATE* vs)
+int blitter_queue_pending(void)
 {
-    if (blit_deferred_op == OP_NONE)
-        return;
-    blitter_dma_op_timed(vs, blit_deferred_op, &blit_deferred_data);
-    blit_deferred_op = OP_NONE;
+    return !blit_queue_empty(&blit_queue);
+}
+
+int blitter_queue_run_one(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_queue_run_one(&blit_queue, blit_queue_draw, vs);
+}
+
+int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_queue_drain(&blit_queue, blit_queue_draw, vs);
+}
+
+void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata)
+{
+    blit_queue_control(&blit_queue, zdata, blit_queue_draw, vs);
+}
+
+uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_queue_sync(&blit_queue, blit_queue_draw, vs);
+}
+
+void blitter_async_reset(void)
+{
+    blit_queue_reset(&blit_queue);
 }
 
 static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)

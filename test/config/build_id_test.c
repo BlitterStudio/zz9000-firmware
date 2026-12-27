@@ -46,8 +46,14 @@ _Static_assert(REG_ZZ_Z3_WRITE == 0x140, "Zorro III write path register");
 _Static_assert(ZZ9K_REG_Z3_WRITE == REG_ZZ_Z3_WRITE,
                "SDK and firmware Zorro III write path registers differ");
 _Static_assert(ZZ9K_Z3_WRITE_SAFE == ZZ_Z3_WRITE_SAFE &&
-               ZZ9K_Z3_WRITE_FAST == ZZ_Z3_WRITE_FAST,
+               ZZ9K_Z3_WRITE_FAST == ZZ_Z3_WRITE_FAST &&
+               ZZ9K_Z3_WRITE_FASTEST == ZZ_Z3_WRITE_FASTEST,
                "SDK and firmware Zorro III write paths differ");
+/* The RTG driver carries these two without the firmware header. */
+_Static_assert(ZZ_Z3_WRITE_FASTEST == 3, "Zorro III fastest level");
+_Static_assert(REG_ZZ_BLITTER_ASYNC == 0x144 &&
+               ZZ_BLITTER_ASYNC_MAGIC == 0x42410000U,
+               "asynchronous blitter register");
 
 static int failures = 0;
 static int checks = 0;

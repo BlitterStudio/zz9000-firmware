@@ -10,8 +10,9 @@
  *   zz9k-busprobe verify               write bytes, words and longwords, at
  *                                      every alignment, into a bitmap on the
  *                                      card and read them back
- *   zz9k-busprobe mode [fast|safe]     show or set the firmware's write path
- *                                      (docs/configuration.md)
+ *   zz9k-busprobe mode [safe|fast|fastest]
+ *                                      show or set the firmware's Zorro III
+ *                                      level (docs/configuration.md)
  *
  * verify and mode need no probe. path words select the experimental write
  * paths: gate, early and delay=N (0 to 15 clocks). Without one the card uses
@@ -74,8 +75,13 @@ struct Library *P96Base;
 static volatile UBYTE *board;
 static volatile UBYTE *regs;
 
-/* The write path the firmware reports: 1 fast, 0 safe, -1 when the card has
- * one path only. */
+static const char *mode_name(int level)
+{
+    return level == 3 ? "fastest" : level ? "fast" : "safe";
+}
+
+/* The level the firmware reports: 0 safe, 1 fast, 3 fastest, or -1 when the
+ * card has one write path only. */
 static int write_mode(void)
 {
     ULONG v;
@@ -84,13 +90,13 @@ static int write_mode(void)
     *(volatile UWORD *) (board + REG_CONFIG_KEY) = KEY_Z3_WRITE;
     v = *(volatile ULONG *) (board + REG_CONFIG_KEY);
     Permit();
-    return (v & 0xffff) == 1 ? (int) ((v >> 16) & 1) : -1;
+    return (v & 0xffff) == 1 ? (int) ((v >> 16) & 3) : -1;
 }
 
 static int mode(const char *want)
 {
     int now = write_mode();
-    int fast;
+    int level;
 
     if (now < 0)
     {
@@ -99,21 +105,27 @@ static int mode(const char *want)
     }
     if (want)
     {
-        fast = !strcmp(want, "fast");
-        if (!fast && strcmp(want, "safe"))
+        if (!strcmp(want, "safe"))
+            level = 0;
+        else if (!strcmp(want, "fast"))
+            level = 1;
+        else if (!strcmp(want, "fastest"))
+            level = 3;
+        else
         {
-            printf("usage: zz9k-busprobe mode [fast|safe]\n");
+            printf("usage: zz9k-busprobe mode [safe|fast|fastest]\n");
             return 10;
         }
-        *(volatile UWORD *) (board + REG_Z3_WRITE) = (UWORD) fast;
+        *(volatile UWORD *) (board + REG_Z3_WRITE) = (UWORD) level;
         now = write_mode();
-        if (now != fast)
+        if (now != level)
         {
-            printf("zz9k-busprobe: the card kept its write path\n");
+            printf("zz9k-busprobe: the card is at %s, not %s\n",
+                   mode_name(now), want);
             return 5;
         }
     }
-    printf("write path: %s\n", now ? "fast" : "safe");
+    printf("write path: %s\n", mode_name(now));
     return 0;
 }
 
@@ -431,7 +443,7 @@ static int verify(void)
         else
         {
             if (write_mode() >= 0)
-                printf("write path: %s\n", write_mode() ? "fast" : "safe");
+                printf("write path: %s\n", mode_name(write_mode()));
             /* a probe experiment replaces or delays that path */
             if (rd(BP_CAPABILITY) == BP_MAGIC && (rd(BP_CONTROL) & BP_PATH))
                 print_control(rd(BP_CONTROL));
@@ -512,7 +524,7 @@ int main(int argc, char **argv)
     else
     {
         printf("usage: zz9k-busprobe [arm w|r|a [path...] | path [path...] | report | verify |\n"
-               "       mode [fast|safe]]\n"
+               "       mode [safe|fast|fastest]]\n"
                "path: gate early delay=0..15\n");
         rc = 10;
     }

@@ -226,7 +226,7 @@ static void check_reg7_z2_layout(uint32_t aperture)
 
 static void test_reg7_capability_bits(void)
 {
-	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xf0000000UL);
+	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xf8000000UL);
 	CHECK((SDK_APERTURE_BYTES_8M & MNTZORRO_REG7_CAPABILITY_MASK) == 0U);
 
 	check_reg7_z2_layout(SDK_APERTURE_BYTES_2M);
@@ -247,7 +247,8 @@ static void test_reg7_capability_bits(void)
 	/* zorro3-aga: every capability bit, no Z2 aperture. */
 	sdk_aperture_runtime_init(MNTZORRO_REG7_APERTURE_SIZE(
 		MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT |
-		MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z3_WRITE_PATHS), 1);
+		MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z3_WRITE_PATHS |
+		MNTZORRO_CAP_Z3_EARLY), 1);
 	CHECK(sdk_aperture_runtime_reported_size() == 0U);
 	CHECK(sdk_aperture_runtime_is_zorro3());
 	CHECK(!sdk_aperture_runtime_is_legacy());

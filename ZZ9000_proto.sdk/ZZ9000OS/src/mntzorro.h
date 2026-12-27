@@ -39,7 +39,8 @@
  * is the acknowledgement above), so the firmware keeps what it wrote.
  * Bit 0: the Zorro III Fast RAM DDR window is ready. Bit 1: Zorro III
  * memory writes take the fast path, DTACK with the AXI post; clear, they
- * wait for the AXI handshake. Bit 1 needs MNTZORRO_CAP_Z3_WRITE_PATHS. */
+ * wait for the AXI handshake. Bit 1 needs MNTZORRO_CAP_Z3_WRITE_PATHS,
+ * bits 2 and 3 MNTZORRO_CAP_Z3_EARLY. */
 #define MNTZORRO_CTRL6_FASTRAM_READY (1UL << 0)
 #define MNTZORRO_CTRL6_Z3_WRITE_FAST (1UL << 1)
 #define MNTZORRO_CTRL6_Z3_WRITE_EARLY (1UL << 2)

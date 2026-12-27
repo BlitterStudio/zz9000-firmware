@@ -5,6 +5,15 @@
  * or the bus probe and subtract.
  *
  *   zz9k-gfxbench [depth] [test...]    depth 8 (default), 16 or 32
+ *   zz9k-gfxbench check [rounds]       draw fills, inverts, copies, lines and
+ *                                      templates in random bursts on a
+ *                                      640x480x8 screen, read pixels back
+ *                                      right after each burst and compare
+ *                                      with what the calls must have drawn
+ *
+ * check is the test for drawing that the card finishes after the call has
+ * returned: a pixel read too early, or a pixel the 68k wrote that a late
+ * fill then covers, shows up as a difference. It returns 5 on one.
  *
  * Tests: rect1 rectn rect100 rect400 hline text1 text text60 tmpl blt64
  *        scroll chunky
@@ -74,6 +83,173 @@ static const struct
     { "blt64", t_blt64, 4000 },   { "scroll", t_scroll, 300 },    { "chunky", t_chunky, 40 },
 };
 
+#define CW 640
+#define CH 480
+
+static UBYTE *model;
+static UBYTE *copy_tmp;
+
+static void m_fill(ULONG x, ULONG y, ULONG w, ULONG h, UBYTE pen, int invert)
+{
+    ULONG i, j;
+
+    for (j = y; j < y + h; j++)
+        for (i = x; i < x + w; i++)
+            model[j * CW + i] = invert ? (UBYTE) ~model[j * CW + i] : pen;
+}
+
+/* One random drawing call, on the screen and in the model. */
+static void check_op(void)
+{
+    ULONG w, h, x, y, dx, dy, i, j;
+    UBYTE pen = (UBYTE) (rnd(255) + 1);
+    int big = rnd(4) == 0;
+
+    w = big ? 200 + rnd(440) : 1 + rnd(64);
+    h = big ? 150 + rnd(330) : 1 + rnd(48);
+    x = rnd(CW - w + 1);
+    y = rnd(CH - h + 1);
+    switch (rnd(6))
+    {
+    case 0:
+    case 1:
+        SetDrMd(rp, JAM1);
+        SetAPen(rp, pen);
+        RectFill(rp, x, y, x + w - 1, y + h - 1);
+        m_fill(x, y, w, h, pen, 0);
+        break;
+    case 2:
+        SetDrMd(rp, COMPLEMENT);
+        RectFill(rp, x, y, x + w - 1, y + h - 1);
+        SetDrMd(rp, JAM1);
+        m_fill(x, y, w, h, 0, 1);
+        break;
+    case 3:
+        dx = rnd(CW - w + 1);
+        dy = rnd(CH - h + 1);
+        ClipBlit(rp, x, y, rp, dx, dy, w, h, 0xc0);
+        for (j = 0; j < h; j++)
+            memcpy(copy_tmp + j * w, model + (y + j) * CW + x, w);
+        for (j = 0; j < h; j++)
+            memcpy(model + (dy + j) * CW + dx, copy_tmp + j * w, w);
+        break;
+    case 4:
+        SetDrMd(rp, JAM1);
+        SetAPen(rp, pen);
+        Move(rp, x, y);
+        if (rnd(2))
+        {
+            Draw(rp, x + w - 1, y);
+            m_fill(x, y, w, 1, pen, 0);
+        }
+        else
+        {
+            Draw(rp, x, y + h - 1);
+            m_fill(x, y, 1, h, pen, 0);
+        }
+        break;
+    default:
+        /* drawn before its call returns: everything queued must be on the
+         * screen first */
+        x = rnd(CW - 152 + 1);
+        y = rnd(CH - 8 + 1);
+        SetDrMd(rp, JAM1);
+        SetAPen(rp, pen);
+        BltTemplate((PLANEPTR) tmpl, 0, 20, rp, x, y, 152, 8);
+        for (j = 0; j < 8; j++)
+            for (i = 0; i < 152; i++)
+                if (tmpl[j * 20 + (i >> 3)] & (0x80 >> (i & 7)))
+                    model[(y + j) * CW + x + i] = pen;
+        break;
+    }
+}
+
+static int check(ULONG rounds)
+{
+    struct RenderInfo ri;
+    ULONG round, n, i, j, x, y, bad = 0, pixels = 0, compares = 0;
+    LONG lock;
+
+    model = AllocVec(CW * CH, MEMF_FAST | MEMF_CLEAR);
+    copy_tmp = AllocVec(CW * CH, MEMF_FAST);
+    if (!model || !copy_tmp)
+    {
+        printf("zz9k-gfxbench: no memory for the check\n");
+        FreeVec(model);
+        FreeVec(copy_tmp);
+        return 10;
+    }
+    SetRast(rp, 0);
+    seed = 7;
+    /* the plainest case first: the last pixel of a full-screen fill, read by
+     * the next call */
+    for (round = 0, n = 0; round < 200; round++)
+    {
+        SetAPen(rp, 1 + (round & 127));
+        RectFill(rp, 0, 0, CW - 1, CH - 1);
+        if (ReadPixel(rp, CW - 1, CH - 1) != 1 + (round & 127))
+            n++;
+    }
+    printf("full-screen fills not finished when the next call read their last pixel: %lu of 200\n", n);
+    bad += n ? 1 : 0;
+    SetRast(rp, 0);
+    for (round = 0; round < rounds && bad < 8; round++)
+    {
+        for (n = 1 + rnd(12); n; n--)
+            check_op();
+        /* single pixels through graphics.library, at once */
+        for (i = 0; i < 16 && bad < 8; i++)
+        {
+            x = rnd(CW);
+            y = rnd(CH);
+            pixels++;
+            if ((UBYTE) ReadPixel(rp, x, y) != model[y * CW + x])
+            {
+                printf("round %lu: ReadPixel(%lu,%lu) is %lu, expected %lu\n", round, x, y,
+                       (ULONG) (UBYTE) ReadPixel(rp, x, y), (ULONG) model[y * CW + x]);
+                bad++;
+            }
+        }
+        check_op();
+        /* then the bitmap itself: write a few pixels as an application with
+         * the bitmap locked would, and compare everything every 8th round */
+        lock = p96LockBitMap(rp->BitMap, (UBYTE *) &ri, sizeof(ri));
+        if (!lock)
+        {
+            printf("zz9k-gfxbench: cannot lock the screen's bitmap\n");
+            bad++;
+            break;
+        }
+        for (i = 0; i < 8; i++)
+        {
+            x = rnd(CW);
+            y = rnd(CH);
+            ((UBYTE *) ri.Memory)[y * ri.BytesPerRow + x] = (UBYTE) (round + i);
+            model[y * CW + x] = (UBYTE) (round + i);
+        }
+        if ((round & 7) == 7 || round + 1 == rounds)
+        {
+            compares++;
+            for (j = 0; j < CH && bad < 8; j++)
+                if (memcmp((UBYTE *) ri.Memory + j * ri.BytesPerRow, model + j * CW, CW))
+                    for (i = 0; i < CW; i++)
+                        if (((UBYTE *) ri.Memory)[j * ri.BytesPerRow + i] != model[j * CW + i])
+                        {
+                            printf("round %lu: pixel (%lu,%lu) is %lu, expected %lu\n", round, i, j,
+                                   (ULONG) ((UBYTE *) ri.Memory)[j * ri.BytesPerRow + i], (ULONG) model[j * CW + i]);
+                            bad++;
+                            break;
+                        }
+        }
+        p96UnlockBitMap(rp->BitMap, lock);
+    }
+    printf("check: %lu rounds, %lu single pixels, %lu whole-screen compares: %s\n", round, pixels, compares,
+           bad ? "DIFFERENCES" : "all as drawn");
+    FreeVec(model);
+    FreeVec(copy_tmp);
+    return bad ? 5 : 0;
+}
+
 static void run(unsigned i)
 {
     struct EClockVal a, b;
@@ -102,9 +278,10 @@ int main(int argc, char **argv)
     struct Screen *scr;
     ULONG depth = 8;
     unsigned i;
-    int first = 1, k, any = 0;
+    int first = 1, k, any = 0, rc = 0;
+    int checking = argc > 1 && !strcmp(argv[1], "check");
 
-    if (argc > 1 && atoi(argv[1]) > 0)
+    if (!checking && argc > 1 && atoi(argv[1]) > 0)
     {
         depth = (ULONG) atoi(argv[1]);
         first = 2;
@@ -140,7 +317,12 @@ int main(int argc, char **argv)
         printf("%lux480x%lu, %s\n", 640UL, depth,
                off64 && p96GetBitMapAttr(off64, P96BMA_ISONBOARD) ? "off-screen bitmap on the board"
                                                                  : "off-screen bitmap NOT on the board");
-        for (k = first; k < argc; k++)
+        if (checking)
+        {
+            rc = check(argc > 2 && atoi(argv[2]) > 0 ? (ULONG) atoi(argv[2]) : 400);
+            any = 1;
+        }
+        for (k = first; !checking && k < argc; k++)
             for (i = 0; i < sizeof(tests) / sizeof(tests[0]); i++)
                 if (!strcmp(argv[k], tests[i].name))
                 {
@@ -158,5 +340,5 @@ int main(int argc, char **argv)
     FreeVec(tmpl);
     FreeVec(chunky);
     CloseDevice((struct IORequest *) &tr);
-    return 0;
+    return rc;
 }

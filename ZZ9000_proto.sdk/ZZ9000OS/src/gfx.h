@@ -41,8 +41,18 @@ typedef struct {
 void video_formatter_write(uint32_t data, uint16_t op);
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
 int blitter_stats_control(uint16_t zdata);
-int blitter_dma_op_defer(uint16_t zdata);
-void blitter_dma_op_run_deferred(struct ZZ_VIDEO_STATE* vs);
+/* Operations queued for drawing after their acknowledge (blit_queue.h,
+ * REG_ZZ_BLITTER_ASYNC). submit takes a REG_ZZ_BLITTER_DMA_OP write: 1 when
+ * queued, 0 when the caller draws it now (the queue is empty by then).
+ * run_one and drain return 0 when there was nothing to draw. */
+int blitter_queue_submit(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+int blitter_queue_pending(void);
+int blitter_queue_run_one(struct ZZ_VIDEO_STATE* vs);
+int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs);
+void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs);
+/* Amiga reset: off again, queue emptied. */
+void blitter_async_reset(void);
 void handle_acc_op(uint16_t zdata);
 /* Allocation-clear protocol latch (dma_acc.c): 1 after the driver
  * wrote REG_ZZ_ALLOC_CLEAR_PROTOCOL with the token, which is the only

@@ -458,6 +458,8 @@ static int apply_key(const char *key, const char *value) {
 	if (token_eq(key, "zorro3_write")) {
 		if (token_eq(value, "fast")) cfg.z3_write = ZZ_Z3_WRITE_FAST;
 		else if (token_eq(value, "safe")) cfg.z3_write = ZZ_Z3_WRITE_SAFE;
+		else if (token_eq(value, "fastest"))
+			cfg.z3_write = ZZ_Z3_WRITE_FASTEST;
 		else {
 			/* A line that asks for anything else must not leave
 			 * the card on the fast path. */
@@ -1383,7 +1385,8 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 	 * regenerated file must boot the same way. */
 	if (cfg.z3_write_present || cfg.z3_write_invalid)
 		EMIT("zorro3_write = %s\n",
-			!cfg.z3_write_invalid &&
+			cfg.z3_write_invalid ? "safe" :
+			cfg.z3_write == ZZ_Z3_WRITE_FASTEST ? "fastest" :
 			cfg.z3_write == ZZ_Z3_WRITE_FAST ? "fast" : "safe");
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");

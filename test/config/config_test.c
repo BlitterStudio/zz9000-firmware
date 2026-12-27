@@ -1239,6 +1239,53 @@ static void test_cpu_clock_key(void) {
     }
 }
 
+/* What REG_ZZ_Z3_WRITE values select, per fabric. */
+static void test_z3_write_select(void) {
+    static const struct {
+        uint16_t value;
+        int two_paths, early;
+        int taken;
+        uint8_t path;
+        uint16_t level;
+    } cases[] = {
+        { ZZ_Z3_WRITE_SAFE, 1, 1, 1, 0, ZZ_Z3_WRITE_SAFE },
+        { ZZ_Z3_WRITE_FAST, 1, 1, 1, ZZ_Z3_PATH_FAST, ZZ_Z3_WRITE_FAST },
+        { ZZ_Z3_WRITE_FASTEST, 1, 1, 1, ZZ_Z3_PATH_ALL,
+          ZZ_Z3_WRITE_FASTEST },
+        /* no early write in the fabric: fastest means fast */
+        { ZZ_Z3_WRITE_FASTEST, 1, 0, 1, ZZ_Z3_PATH_FAST,
+          ZZ_Z3_WRITE_FAST },
+        /* one write path: nothing to select */
+        { ZZ_Z3_WRITE_FAST, 0, 0, 0, 0, 0 },
+        { ZZ_Z3_WRITE_FASTEST, 0, 0, 0, 0, 0 },
+        /* 2 and everything else is ignored */
+        { 2, 1, 1, 0, 0, 0 },
+        { 4, 1, 1, 0, 0, 0 },
+        { 7, 1, 1, 0, 0, 0 },
+        { 0x0101, 1, 1, 0, 0, 0 },
+        /* diagnostic form: the bits as given, the level is the fast bit */
+        { 0x8007, 1, 1, 1, ZZ_Z3_PATH_ALL, ZZ_Z3_WRITE_FAST },
+        { 0x8002, 1, 1, 1, ZZ_Z3_PATH_EARLY, ZZ_Z3_WRITE_SAFE },
+        { 0x8005, 1, 1, 1, ZZ_Z3_PATH_FAST | ZZ_Z3_PATH_READ_AHEAD,
+          ZZ_Z3_WRITE_FAST },
+        { 0x8008, 1, 1, 0, 0, 0 },
+        { 0x8001, 1, 0, 0, 0, 0 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t path = 0xaa;
+        uint16_t level = 0xaaaa;
+        int taken = zz_z3_write_select(cases[i].value, cases[i].two_paths,
+                cases[i].early, &path, &level);
+
+        CHECK(taken == cases[i].taken);
+        if (cases[i].taken) {
+            CHECK(path == cases[i].path);
+            CHECK(level == cases[i].level);
+        }
+    }
+}
+
 static void test_z3_write_key(void) {
     static const struct {
         const char *line;
@@ -1246,6 +1293,7 @@ static void test_z3_write_key(void) {
     } valid[] = {
         { "zorro3_write = fast\n", ZZ_Z3_WRITE_FAST },
         { "zorro3_write = safe\n", ZZ_Z3_WRITE_SAFE },
+        { "zorro3_write = fastest\n", ZZ_Z3_WRITE_FASTEST },
     };
     char buf[256];
 
@@ -1264,12 +1312,17 @@ static void test_z3_write_key(void) {
     zz_config_reset();
     CHECK(parse_str("zorro3_write = safe\nzorro3_write = fast\n") == 2);
     CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FAST);
+    zz_config_reset();
+    CHECK(parse_str("zorro3_write = fast\nZorro3_Write = Fastest\n") == 2);
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FASTEST);
 
     /* a line that cannot be used selects the safe path, wherever it
      * stands: another value, no value, no `=`, more than `fast`, or a
      * line cut off at the buffer's end */
     static const char *const unusable[] = {
         "zorro3_write = slow\n",
+        "zorro3_write = fastest now\n",
+        "zorro3_write = faster\n",
         "zorro3_write =\n",
         "zorro3_write\n",
         "zorro3_write fast\n",
@@ -1447,6 +1500,7 @@ int main(void) {
     test_rasterix_clock_key();
     test_cpu_clock_key();
     test_z3_write_key();
+    test_z3_write_select();
     test_sample_file_under_budget();
 
     if (failures) {
