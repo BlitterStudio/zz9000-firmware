@@ -8,7 +8,7 @@ and programs that use the card.
 
 | Document | Contents |
 | --- | --- |
-| [configuration.md](configuration.md) | `ZZ9000.CFG` settings: native video capture, scanlines, Fast RAM, network, SD boot, audio, the RasterIX and ARM CPU clocks, AGA video-slot capture, Picasso96 modelines, USB, and Amiga MMU and cache settings. |
+| [configuration.md](configuration.md) | `ZZ9000.CFG` settings: native video capture, scanlines, Fast RAM, network, SD boot, audio, the RasterIX and ARM CPU clocks, the Zorro III write path, AGA video-slot capture, Picasso96 modelines, USB, and Amiga MMU and cache settings. |
 
 ## Write Amiga programs that use card services
 
@@ -55,10 +55,12 @@ and programs that use the card.
 | [ahi-recording-protocol.md](ahi-recording-protocol.md) | The ZZ9000AX recording ring and its protocol. |
 | [native-p96-pip.md](native-p96-pip.md) | The Picasso96 PIP overlay plane. |
 | [scanout-format.md](scanout-format.md) | The scan-out format override: showing a 16-bit RTG screen as big-endian RGB 4-4-4-4 with `REG_ZZ_SCANOUT_FORMAT`. |
+| [async-blit.md](async-blit.md) | Drawing after the acknowledge with `REG_ZZ_BLITTER_ASYNC`: the queued blits, their order, and what a driver must do before the 68k touches a bitmap. |
 | [p2d-mask.md](p2d-mask.md) | The planar-to-direct blit ops `OP_P2D` and `OP_P2D_MASK`: GFXData fields, source layout and the mask plane. |
 | [transparent-blit.md](transparent-blit.md) | The rectangle copy `OP_COPYRECT_TRANSPARENT`, which skips the source pixels of one colour: detection and GFXData fields. |
 | [usb-proxy-protocol.md](usb-proxy-protocol.md) | The USB proxy protocol, version 2. |
 | [minigl-module.md](minigl-module.md) | `MINIGL.ZZM`: v3 module format, resource services, app GL, transport acquisition and recovery. |
 | [minigl-v29-zz9000-transport.md](minigl-v29-zz9000-transport.md) | The MiniGL wire-v9 transport. |
+| [zorro-bus-probe.md](zorro-bus-probe.md) | The optional Zorro III bus probe: cycle timing counters and histograms, the experimental write paths, and `zz9k-busprobe`. |
 | [testing/pixel-retiming.md](testing/pixel-retiming.md) | FPGA timing evidence for the pixel-domain paths. |
 | [testing/zz9000ax-dig0-feasibility.md](testing/zz9000ax-dig0-feasibility.md) | Why `DIG0` alone cannot carry lossless stereo capture. |

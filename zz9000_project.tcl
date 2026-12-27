@@ -234,6 +234,12 @@ if { $no_autoboot } {
   set_property verilog_define $verilog_defines $obj
   puts "INFO: VARIANT_DISABLE_AUTOBOOT set; Zorro autoboot ROM will not be advertised."
 }
+if {[info exists ::env(ZZ9000_BUS_PROBE)] && $::env(ZZ9000_BUS_PROBE) eq "1"} {
+  set verilog_defines [get_property verilog_define $obj]
+  lappend verilog_defines ZORRO_BUS_PROBE
+  set_property verilog_define $verilog_defines $obj
+  puts "INFO: ZORRO_BUS_PROBE set; Zorro III bus probe, not a release image."
+}
 if { $rasterix } {
   lappend verilog_defines \
     RASTERIX \

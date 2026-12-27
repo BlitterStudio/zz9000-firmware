@@ -119,6 +119,11 @@ is withheld, the revocable tail is opened immediately after the permanent
 prefix, forming one contiguous pool. Before re-advertising Fast RAM, firmware
 revokes that tail and flushes cached ownership.
 
+An Amiga reset also puts the blitter, pan and sprite operand registers back
+to their power-on values (`blitter_regs.h`), because a reloaded Zorro II
+driver skips writing a value it expects the card to hold already; this alone
+does not change what is on screen.
+
 Fast RAM is advertised only when `fast_ram=on` is valid and RTL capability
 bit `MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000` is present in `MNTZORRO_REG7`.
 This keeps current firmware from exposing Fast RAM on an old bitstream with a

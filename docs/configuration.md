@@ -151,6 +151,7 @@ word halves, including the upper half used by Zorro II reads.
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
 | `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
+| `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 
 Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
@@ -186,6 +187,65 @@ Scandoubler save writes the displayed native settings.
 
 See the driver's [Output/Refresh profile table](https://github.com/BlitterStudio/zz9000-drivers#scandoubler-output-and-refresh)
 for supported selector combinations.
+
+## Zorro III write path
+
+On Zorro III there are three levels:
+
+- `safe` reads the bus one clock later than `fast` and answers a write after
+  the card's memory port has taken it. This is the timing of firmware without
+  the `zorro3_write` key.
+- `fast` answers a write when it is handed to the memory port.
+- `fastest` is `fast` with two additions for card memory: the card answers a
+  write before the data strobes, and it reads ahead, so that the reads that
+  follow are answered sooner.
+
+Register accesses and Zorro II are the same at every level. BusSpeedTest on an
+A4000 with a 68060 at 50 MHz measures, in millions of bytes per second:
+
+| Longword access | `safe` | `fast` | `fastest` |
+|---|---:|---:|---:|
+| Writes | 9.9 | 11.0 | 14.1 |
+| Reads | 6.3 | 6.3 | 8.3 |
+
+`fastest` needs a bitstream with the early write. With another one a request
+for it selects `fast`. With the early write the card has already answered when
+the strobes arrive, so each data strobe of such a write has to last at least
+30 ns; for the two strobe pairs of a longword `fastest` asks what `fast` asks,
+that they arrive within 9 ns of each other, because a write that finds the
+card's write port busy is a `fast` write. On every level read data is driven
+for at least 10 ns before DTACK.
+
+`fast` is the default. If the picture shows wrong pixels, or file transfers
+and firmware updates fail their checks, go back one level: from `fastest` to
+`fast`, or from `fast` to `safe`.
+
+- On ZZTop's System page, choose the level in `Zorro III writes` and save. The
+  choice applies as soon as it is made, so the save already runs at the new
+  level.
+- Or set `zorro3_write` in `ZZ9000.CFG` with the SD card in another computer,
+  and switch the Amiga off and on.
+
+The firmware applies the key at cold boot. The bitstream starts at `safe`, and
+the firmware leaves it there when a `zorro3_write` line holds anything but
+`safe`, `fast` or `fastest`, when the file is longer than the 8 KiB the
+firmware reads, or when it could not read the SD card or the file at boot. The
+serial console line `[CFG] Zorro III memory writes:` names the level in use,
+and says when the file asked for `fastest` and the bitstream lacks it. An
+Amiga reset keeps the level in use.
+
+A program can read and change the level of the running card. Write key 50
+(`ZZ9K_CFG_KEY_Z3_WRITE`) as a 16-bit word to board offset `0xE8` and read
+the 32-bit group back. The lower half is 1 when the bitstream has two write
+paths, and the upper half is then the level in use: 0 (`ZZ9K_Z3_WRITE_SAFE`),
+1 (`ZZ9K_Z3_WRITE_FAST`) or 3 (`ZZ9K_Z3_WRITE_FASTEST`). To change it, write
+one of the three values as a 16-bit word to board offset `0x140`
+(`ZZ9K_REG_Z3_WRITE`); other values are ignored. The change applies from the
+next bus cycle and leaves the file as it is. Read the level back to see
+whether the card took `fastest`. From a shell, `zz9k-busprobe mode` shows and
+sets the level, and `zz9k-busprobe verify` writes to the card and reads back
+at the level in use; see
+[Zorro III bus probe](zorro-bus-probe.md#use-it-from-the-amiga).
 
 ## Fast RAM, network, and SD boot
 
