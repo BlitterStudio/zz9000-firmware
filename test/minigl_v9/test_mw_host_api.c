@@ -534,6 +534,55 @@ static void test_color_table_regenerates_indexed_mips(void)
     printf("PASS: test_color_table_regenerates_indexed_mips\n");
 }
 
+static unsigned g_steps;
+static void count_step(void) { ++g_steps; }
+
+/* A palette change expands every index of a texture again, in steps. */
+static void test_palette_expansion_takes_steps(void)
+{
+    static uint8_t packet[24U + 56U + 256U * 256U];
+    mw_ctx *c = mw_host_create(2U, 2U);
+    uint8_t *p = packet + 24U;
+    uint32_t bytes;
+
+    assert(c != NULL);
+    bytes = texture_packet(packet, MW_COLOR_TABLE, 32U);
+    mw_put_be32(p, 0x80d0U);
+    mw_put_be32(p + 12U, 1U);
+    mw_put_be32(p + 16U, 0x1908U);
+    mw_put_be32(p + 20U, 0x1401U);
+    mw_put_be32(p + 24U, 4U);
+    p[28] = 0xffU;
+    p[31] = 0xffU;
+    assert(mw_host_submit(c, packet, bytes) == MW_STATUS_OK);
+    bytes = texture_packet(packet, MW_TEXTURE_IMAGE_RAW, 56U + 256U * 256U);
+    mw_put_be32(p, 95U);
+    mw_put_be32(p + 8U, 4U);
+    mw_put_be32(p + 12U, 256U);
+    mw_put_be32(p + 16U, 256U);
+    mw_put_be32(p + 20U, 0x1900U);
+    mw_put_be32(p + 24U, 0x1401U);
+    mw_put_be32(p + 28U, 1U);
+    mw_put_be32(p + 52U, 256U * 256U);
+    assert(mw_host_submit(c, packet, bytes) == MW_STATUS_OK);
+
+    bytes = texture_packet(packet, MW_COLOR_TABLE, 32U);
+    mw_put_be32(p, 0x80d0U);
+    mw_put_be32(p + 12U, 1U);
+    mw_put_be32(p + 16U, 0x1908U);
+    mw_put_be32(p + 20U, 0x1401U);
+    mw_put_be32(p + 24U, 4U);
+    p[29] = 0xffU;
+    p[31] = 0xffU;
+    g_steps = 0U;
+    mw_progress_set_hook(count_step);
+    assert(mw_host_submit(c, packet, bytes) == MW_STATUS_OK);
+    mw_progress_set_hook(NULL);
+    assert(g_steps >= 4U);
+    mw_host_destroy(c);
+    printf("PASS: test_palette_expansion_takes_steps\n");
+}
+
 static uint32_t lightmap_subimage(uint8_t *packet, uint32_t name, uint8_t value)
 {
     uint32_t bytes = texture_packet(packet, MW_TEXTURE_SUB_RAW, 60U + 16U * 16U * 4U);
@@ -1849,6 +1898,7 @@ int main(int argc, char **argv)
     test_scissor_clips_before_raster_narrowing();
     test_wire_texture_bounds_and_indices();
     test_color_table_regenerates_indexed_mips();
+    test_palette_expansion_takes_steps();
     test_copy_texture_discards_index_storage();
     test_draw_buffer_none_preserves_color();
     test_glquake_texture_soak();

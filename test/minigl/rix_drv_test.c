@@ -498,6 +498,42 @@ static void test_async_defers_boundary_until_retire(void)
     assert(rix_drv_poll(&driver, 0U) == RIX_DRV_OK);
 }
 
+static unsigned g_steps;
+static void count_step(void) { ++g_steps; }
+static int dma_retire_fail(void *context)
+{
+    (void)context;
+    return 0;
+}
+
+/* The liveness value counts envelopes RasterIX took, not transfers started:
+ * a transfer that never retires is not one. */
+static void test_progress_counts_retired_transfers(void)
+{
+    struct model model;
+    struct rix_drv driver;
+    struct rix_drv_config io;
+    uint32_t commands[300];
+    unsigned fail;
+
+    memset(commands, 0, sizeof(commands));
+    rix_drv_set_progress_hook(count_step);
+    for (fail = 0U; fail < 2U; ++fail) {
+        memset(&model, 0, sizeof(model));
+        identify(&model);
+        io = config(&model, 1);
+        io.dma_start_async = dma_start_async;
+        io.dma_retire = fail ? dma_retire_fail : dma_retire;
+        assert(rix_drv_init(&driver, &io) == RIX_DRV_OK);
+        assert(rix_drv_enable(&driver) == RIX_DRV_OK);
+        g_steps = 0U;
+        assert((rix_drv_submit(&driver, commands, (uintptr_t)commands, 300U, 0U) ==
+                RIX_DRV_OK) == !fail);
+        assert(g_steps == (fail ? 0U : 2U));
+    }
+    rix_drv_set_progress_hook(NULL);
+}
+
 /* A TLF that disagrees with the staged byte count is dropped by the FIFO
  * (ISR.TSE); the driver must report it on that packet, and enable must clear
  * a previous context's sticky errors without touching other ISR bits. */
@@ -1131,6 +1167,7 @@ int main(void)
     test_cpu_packet_and_backpressure();
     test_dma_chunking();
     test_async_defers_boundary_until_retire();
+    test_progress_counts_retired_transfers();
     test_rejected_commit();
     test_fifo_depth_packet_boundaries();
     test_recovery_and_disable();

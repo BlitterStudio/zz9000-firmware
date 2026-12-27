@@ -12,6 +12,7 @@
 
 #include "mw_host.h"
 #include "mw_types.h"
+#include "mw_service.h"
 #include "mw_ctx.h"
 #include "minigl_raster.h"
 #include "minigl_rix_backend.h"
@@ -8924,11 +8925,198 @@ static void test_npot_checkerboard_one_to_one(void)
     printf("PASS: test_npot_checkerboard_one_to_one\n");
 }
 
+static void host_store(const volatile uint32_t *field, uint32_t value)
+{
+    mw_wire_st32((volatile uint32_t *)(void *)field, value);
+}
+
+/* A worker held up by a list RasterIX never finishes goes on polling, but the
+ * liveness value stands still; it moves again once the list lands. */
+static void test_blocked_service_does_not_advance(void)
+{
+    static uint8_t window[MW_WINDOW_SIZE_Z3];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)window;
+    MiniGLRixPlatform platform;
+    uint32_t owner = 0U, peer = 0U, progress, heartbeat, i;
+    uint8_t *packet = window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *q;
+
+    setup_mock_platform(&s_mock, &platform);
+    platform.async_feed = 1U;
+    s_mock.complete_submissions = 0;
+    minigl_raster_set_rix_platform(&platform);
+    assert(mw_service_bind_region(window, sizeof(window)) == 1);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &owner) == MW_STATUS_OK);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &peer) == MW_STATUS_OK);
+
+    /* The owner's packet: one triangle for RasterIX. */
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 24U + 8U + 3U * 76U);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, 8U + 3U * 76U);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, 3U);
+    for (i = 0U, q = packet + 32; i < 3U; ++i, q += 76) {
+        static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+        mw_put_bef(q, xy[i][0]);
+        mw_put_bef(q + 4, xy[i][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+    }
+    host_store(&ctrl->op_handle, owner);
+    host_store(&ctrl->producer_seq, 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->consumer_seq) == 1U);
+
+    /* The peer's packet waits for that list. */
+    packet = window + MW_WINDOW_SLOT0_OFFSET + MW_WINDOW_SLOT_STRIDE_Z3;
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 28U);
+    mw_put_be32(packet + 12, 1U);
+    mw_put_be32(packet + 16, MW_SYNC);
+    mw_put_be32(packet + 20, 4U);
+    mw_put_be32(packet + 24, 1U);
+    host_store(&ctrl->op_handle, peer);
+    host_store(&ctrl->producer_seq, 2U);
+    (void)mw_service_poll();
+    progress = mw_wire_ld32(&ctrl->work_progress);
+    heartbeat = mw_wire_ld32(&ctrl->firmware_heartbeat);
+    for (i = 0U; i < 1000U; ++i)
+        (void)mw_service_poll();
+    assert(mw_wire_ld32(&ctrl->consumer_seq) == 1U);
+    assert(mw_wire_ld32(&ctrl->firmware_heartbeat) == heartbeat + 1000U);
+    assert(mw_wire_ld32(&ctrl->work_progress) == progress);
+
+    /* The list lands. */
+    s_mock.complete_submissions = 1;
+    for (i = 0U; i < s_mock.submissions && i < 8U; ++i) {
+        memcpy(s_mock.packet, s_mock.committed[i],
+               s_mock.committed_words[i] * sizeof(s_mock.packet[0]));
+        s_mock.packet_words = s_mock.committed_words[i];
+        mock_render_packet(&s_mock);
+    }
+    for (i = 0U; i < 16U && mw_wire_ld32(&ctrl->consumer_seq) != 2U; ++i)
+        (void)mw_service_poll();
+    assert(mw_wire_ld32(&ctrl->consumer_seq) == 2U);
+    assert(mw_wire_ld32(&ctrl->work_progress) != progress);
+
+    assert(mw_service_close(owner) == MW_STATUS_OK);
+    assert(mw_service_close(peer) == MW_STATUS_OK);
+    mw_service_bind_region(NULL, 0U);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_blocked_service_does_not_advance\n");
+}
+
+/* One command that RasterIX renders as many envelopes takes a step for each. */
+static void test_each_rasterix_envelope_is_a_step(void)
+{
+    static uint8_t window[MW_WINDOW_SIZE_Z3];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)window;
+    enum { TRIANGLES = 200 };
+    const uint32_t payload = 8U + TRIANGLES * 3U * 76U;
+    MiniGLRixPlatform platform;
+    uint32_t handle = 0U, before, i;
+    uint8_t *packet = window + MW_WINDOW_SLOT0_OFFSET;
+    uint8_t *q;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    assert(mw_service_bind_region(window, sizeof(window)) == 1);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &handle) == MW_STATUS_OK);
+
+    memset(packet, 0, 16U + 8U + payload + 12U);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 16U + 8U + payload + 12U);
+    mw_put_be32(packet + 12, 2U);
+    mw_put_be32(packet + 16, MW_DRAW_OBJECT);
+    mw_put_be32(packet + 20, payload);
+    mw_put_be32(packet + 24, 4U); /* GL_TRIANGLES */
+    mw_put_be32(packet + 28, TRIANGLES * 3U);
+    for (i = 0U, q = packet + 32; i < TRIANGLES * 3U; ++i, q += 76) {
+        static const float xy[3][2] = { { 0.0f, 0.8f }, { -0.8f, -0.8f }, { 0.8f, -0.8f } };
+        mw_put_bef(q, xy[i % 3U][0]);
+        mw_put_bef(q + 4, xy[i % 3U][1]);
+        mw_put_bef(q + 12, 1.0f);
+        mw_put_bef(q + 16, 1.0f);
+        mw_put_bef(q + 20, 1.0f);
+        mw_put_bef(q + 24, 1.0f);
+        mw_put_bef(q + 28, 1.0f);
+    }
+    mw_put_be32(q, MW_SYNC);
+    mw_put_be32(q + 4, 4U);
+    mw_put_be32(q + 8, 1U);
+    before = mw_wire_ld32(&ctrl->work_progress);
+    host_store(&ctrl->op_handle, handle);
+    host_store(&ctrl->producer_seq, 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_OK);
+    assert(s_mock.submissions >= 8U);
+    /* Two commands, the packet and every envelope RasterIX took. */
+    assert(mw_wire_ld32(&ctrl->work_progress) - before >= 3U + s_mock.submissions);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    mw_service_bind_region(NULL, 0U);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_each_rasterix_envelope_is_a_step (%u envelopes)\n", s_mock.submissions);
+}
+
+/* A finish whose engine wait times out fails its packet, which is how the
+ * host learns of it. */
+static void test_failed_finish_fails_the_packet(void)
+{
+    static uint8_t window[MW_WINDOW_SIZE_Z3];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)window;
+    MiniGLRixPlatform platform;
+    uint32_t handle = 0U;
+    uint8_t *packet = window + MW_WINDOW_SLOT0_OFFSET;
+
+    setup_mock_platform(&s_mock, &platform);
+    s_mock.complete_submissions = 0;
+    minigl_raster_set_rix_platform(&platform);
+    assert(mw_service_bind_region(window, sizeof(window)) == 1);
+    assert(mw_service_open(WIDTH, HEIGHT, 0U, &handle) == MW_STATUS_OK);
+
+    memset(packet, 0, 16U + 32U + 12U);
+    mw_put_be32(packet, MW_MAGIC);
+    mw_put_be32(packet + 4, MW_VERSION);
+    mw_put_be32(packet + 8, 16U + 32U + 12U);
+    mw_put_be32(packet + 12, 2U);
+    mw_put_be32(packet + 16, MW_CLEAR);
+    mw_put_be32(packet + 20, 24U);
+    mw_put_be32(packet + 24, 1U); /* colour */
+    mw_put_bef(packet + 28, 1.0f);
+    mw_put_be32(packet + 48, MW_SYNC);
+    mw_put_be32(packet + 52, 4U);
+    mw_put_be32(packet + 56, 1U); /* glFinish */
+    host_store(&ctrl->op_handle, handle);
+    host_store(&ctrl->producer_seq, 1U);
+    assert(mw_service_poll() == 1);
+    assert(mw_wire_ld32(&ctrl->consumer_seq) == 1U);
+    assert(mw_wire_ld32(&ctrl->op_status) == MW_STATUS_FAILED);
+    assert(mw_wire_ld32(&ctrl->slot_status[0]) == MW_STATUS_FAILED);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    mw_service_bind_region(NULL, 0U);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_failed_finish_fails_the_packet\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
     printf("Starting Wire-v9 RasterIX Mapper Tests...\n");
     test_platform_probe_guard();
+    test_blocked_service_does_not_advance();
+    test_each_rasterix_envelope_is_a_step();
+    test_failed_finish_fails_the_packet();
     test_card_texture_span_rasterix_copy();
     test_texture_update_sends_no_unchanged_mips();
     test_update_work_follows_rectangle();

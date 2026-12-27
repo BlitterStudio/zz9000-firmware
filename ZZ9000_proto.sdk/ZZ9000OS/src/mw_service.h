@@ -35,6 +35,10 @@ extern "C" {
 /* MW_PRESENT_SPAN honours MW_PRESENT_SPAN_SYNC. */
 #define MW_CAP_PRESENT_SYNC          (1U << 28)
 #define MW_CAP_DRAW_RESIDENT_COLORS  (1U << 29)
+/* The service advances work_progress as it works, so a host can wait for as
+ * long as it moves, and it claims every Op 6 before it touches the memory the
+ * request names, unless the host has withdrawn the op. */
+#define MW_CAP_LIVENESS              (1U << 30)
 #define MW_ACTIVE_SLOT_MAPPED        (1U << 31)
 
 #define MW_DEFAULT_SLOT_CAPACITY_Z3 (256U * 1024U)
@@ -114,9 +118,12 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
     uint32_t op_reply_bytes;     /* bytes written to reply */
     uint32_t op_done_seq;        /* echoed op_seq on completion */
     uint32_t op_reply_handle;    /* context handle returned on create */
-    uint32_t work_progress;      /* counts up while packets and CPU draws run */
+    uint32_t work_progress;      /* counts up while the service works */
     uint32_t slot_status[2];     /* logical ring results before consumer_seq */
-    uint8_t  firmware_reserved[8];
+    /* The Op 6 the service is running: op_seq and ~op_seq, zero between
+     * ops, so no sequence can look claimed by chance. */
+    uint32_t op_claim;
+    uint32_t op_claim_check;
 
     /* Bytes 64..127: Host 68k Ownership (Host writes, firmware reads only) */
     const uint32_t producer_seq;
@@ -132,7 +139,11 @@ typedef struct ZZ9KMiniGLControlBlockV9 {
      * A physical slot can stay reserved for an unpublished direct packet. */
     const uint32_t slot_handle[2];
     const uint32_t slot_index[2];
-    const uint8_t  host_reserved[12];
+    /* An Op 6 is withdrawn when both match it: op_seq and ~op_seq. Zeros,
+     * as an older host leaves them, match no sequence. */
+    const uint32_t op_withdraw;
+    const uint32_t op_withdraw_check;
+    const uint8_t  host_reserved[4];
 } __attribute__((packed, aligned(64))) ZZ9KMiniGLControlBlockV9;
 
 /* Status Block: Exactly 128 bytes, 64-byte ownership partition. All

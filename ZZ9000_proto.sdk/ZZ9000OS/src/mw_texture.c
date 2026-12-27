@@ -901,6 +901,29 @@ static int mw_texmgr_allocate_indices(mw_texture_manager *tm, mw_texture *t,
     return 1;
 }
 
+static mw_progress_hook g_progress_hook;
+static uint32_t g_progress_texels;
+
+void mw_progress_set_hook(mw_progress_hook hook)
+{
+    g_progress_hook = hook;
+}
+
+void mw_progress_step(void)
+{
+    if (g_progress_hook)
+        g_progress_hook();
+}
+
+void mw_progress_texels(uint32_t texels)
+{
+    g_progress_texels += texels;
+    if (g_progress_texels >= MW_PROGRESS_TEXELS) {
+        g_progress_texels %= MW_PROGRESS_TEXELS;
+        mw_progress_step();
+    }
+}
+
 /* One level of the box filter: rebuild texels [x0,x1) x [y0,y1) of a w-wide
  * level from the pw x ph level above it.  A source row or column past the
  * edge repeats the last one, as the full generator always has. */
@@ -913,6 +936,7 @@ static void mw_mip_fill(uint32_t *dst, uint32_t w, uint32_t x0, uint32_t y0,
     for (y = y0; y < y1; ++y) {
         uint32_t sy0 = y * 2U;
         uint32_t sy1 = sy0 + 1U < ph ? sy0 + 1U : sy0;
+        mw_progress_texels(x1 - x0);
         x = x0;
 #if defined(__ARM_NEON)
         /* Eight texels from sixteen of each source row, (sum + 2) / 4 per
@@ -965,6 +989,7 @@ static void mw_mip_fill_volume(uint32_t *dst, uint32_t w, uint32_t h, uint32_t d
         for (y = 0U; y < h; ++y) {
             uint32_t sy[2] = { y * 2U, y * 2U + 1U < ph ? y * 2U + 1U : y * 2U };
 
+            mw_progress_texels(w);
             for (x = 0U; x < w; ++x) {
                 uint32_t sx[2] = { x * 2U, x * 2U + 1U < pw ? x * 2U + 1U : x * 2U };
                 uint32_t sum[4] = { 4U, 4U, 4U, 4U }, out = 0U;
@@ -1210,6 +1235,7 @@ static int mw_texmgr_image_raw_impl(mw_texture_manager *tm, const uint8_t *paylo
             const uint8_t *src_row = src + (size_t)y * row;
             uint32_t *dst_row = dst + (size_t)y * width;
             uint8_t *idx_row = t->indices[level] + (size_t)y * width;
+            mw_progress_texels(width);
             for (x = 0; x < width; ++x) {
                 uint32_t index = mw_tex_raw_word(src_row + (size_t)x * pixel, pixel, swap);
                 uint8_t idx = (uint8_t)index;
@@ -1233,6 +1259,7 @@ static int mw_texmgr_image_raw_impl(mw_texture_manager *tm, const uint8_t *paylo
         for (y = 0; y < height; ++y) {
             uint32_t *row_dst = dst + (size_t)y * width;
 
+            mw_progress_texels(width);
             mw_tex_raw_row(row_dst, src + (size_t)y * row, width, pixel, format, type, swap);
             mw_tex_apply_class_row(row_dst, width, format, t->klass[level]);
         }
@@ -1299,6 +1326,7 @@ static int mw_texmgr_sub_rows(mw_texture_manager *tm, mw_texture *t, uint32_t le
             const uint8_t *src_row = src + (size_t)y * row;
             uint32_t *dst_row = dst + (size_t)(yoffset + y) * t->widths[level] + xoffset;
             uint8_t *idx_row = t->indices[level] + (size_t)(yoffset + y) * t->widths[level] + xoffset;
+            mw_progress_texels(width);
             for (x = 0; x < width; ++x) {
                 uint32_t index = mw_tex_raw_word(src_row + (size_t)x * pixel, pixel, swap);
                 uint8_t idx = (uint8_t)index;
@@ -1311,6 +1339,7 @@ static int mw_texmgr_sub_rows(mw_texture_manager *tm, mw_texture *t, uint32_t le
         for (y = 0; y < height; ++y) {
             uint32_t *row_dst = dst + (size_t)(yoffset + y) * t->widths[level] + xoffset;
 
+            mw_progress_texels(width);
             mw_tex_raw_row(row_dst, src + (size_t)y * row, width, pixel, format, type, swap);
             mw_tex_apply_class_row(row_dst, width, format, t->klass[level]);
         }
@@ -1416,6 +1445,7 @@ static int mw_texmgr_write_box(mw_texture_manager *tm, mw_texture *t, uint32_t l
             size_t at = ((size_t)(origin[2] + z) * h + origin[1] + y) * w + origin[0];
             uint32_t *dst = t->pixels[level] + at;
 
+            mw_progress_texels(size[0]);
             if (indexed) {
                 for (x = 0U; x < size[0]; ++x) {
                     uint32_t index = mw_tex_raw_word(src + (size_t)x * pixel, pixel, 0);
