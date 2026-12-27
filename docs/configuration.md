@@ -203,11 +203,10 @@ On Zorro III there are three levels:
 Register accesses and Zorro II are the same at every level. BusSpeedTest on an
 A4000 with a 68060 at 50 MHz measures, in millions of bytes per second:
 
-| Level | Longword write | Longword read |
-|---|---:|---:|
-| `safe` | 9.9 | 6.3 |
-| `fast` | 11.0 | 6.3 |
-| `fastest` | 14.2 | 9.0 |
+| Longword access | `safe` | `fast` | `fastest` |
+|---|---:|---:|---:|
+| Writes | 9.9 | 11.0 | 14.2 |
+| Reads | 6.3 | 6.3 | 9.0 |
 
 `fastest` needs a bitstream with the early write. With another one a request
 for it selects `fast`. With the early write the card has already answered when
