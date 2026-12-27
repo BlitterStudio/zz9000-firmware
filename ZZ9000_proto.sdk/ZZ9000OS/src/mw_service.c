@@ -175,7 +175,9 @@ static void mw_service_cache_maintain_span(uint32_t arm_base, const uint8_t *req
                                             (uint64_t)rx0 * bpp);
             if (is_flush)
                 minigl_platform_cache_clean(NULL, address, row_bytes);
-            else
+            else if (!minigl_platform_cache_refresh(address, row_bytes))
+                /* A BOOT without the flush service: only memory the module
+                 * owns and bound app displays can be invalidated. */
                 minigl_platform_cache_invalidate(NULL, address, row_bytes);
         }
     }

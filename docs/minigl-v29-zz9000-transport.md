@@ -343,9 +343,24 @@ buffer, is Normal non-cacheable. The descriptor reports
 memory barriers. The host-window service invalidates old PL310 lines when
 allocating the window.
 
-An `MW_TEXTURE_SPAN` source is cacheable card memory. Core 1 cleans and
-invalidates the rows it is about to read, so it sees what the other core or the
-host wrote.
+The source of `MW_TEXTURE_SPAN` and `MW_CAPTURE` is cacheable card memory that
+the module does not own: a P96 bitmap, a shared buffer from `ZZ9KAllocShared`
+(a media session's output, for example) or a bound application display. Before
+core 1 reads it, it cleans and invalidates the rows of the rectangle by
+address, in both L1 caches and in the shared L2, so each request reads memory,
+also the second one from the same address. Cleaning first means no line that
+another writer left dirty is lost, including a line that the rectangle only
+partly covers.
+
+The firmware cache service does this through `dcache_flush` (version 3.1). The
+other operations of that service cannot: `dcache_clean` only writes P96 lines
+back and leaves them valid, and `dcache_invalidate_owned` rejects memory the
+module does not own, apart from bound displays. A `MINIGL.ZZM` with this change
+still loads on a `BOOT.bin` without `dcache_flush`. There, shared buffers are
+refreshed through `dcache_clean`, which also invalidates them; an
+`MW_TEXTURE_SPAN` with a source in P96 memory returns `UNAVAILABLE`, so the
+library sends the pixels instead; and `MW_CAPTURE` behaves as before. An older
+`MINIGL.ZZM` loads on a newer `BOOT.bin` and does not use `dcache_flush`.
 
 Render targets and texture/command buffers outside that window can be
 cacheable. Module code requests cache work through `libzzm_rt` and the
@@ -1002,7 +1017,7 @@ after the checks, from an allocation or upload during the update, and as with
 
 | `op_status` | Cause |
 |---|---|
-| `UNAVAILABLE` | Unknown context, or the span is not inside the card memory the transport may read (the `MW_CAPTURE` check) |
+| `UNAVAILABLE` | Unknown context, the span is not inside the card memory the transport may read (the `MW_CAPTURE` check), or the source is in P96 memory and `BOOT.bin` has no `dcache_flush` service ([cache rules](#35-cache-rules-and-coherence)) |
 | `INVALID` | Request size, format or level; `pitch < 2 * (src_x + width)`; the source rectangle does not lie inside the span |
 | `INVALID` | No 2D texture of that name with a level 0, or the rectangle lies outside the level. The context also records `GL_INVALID_OPERATION`, as the wire command does |
 | `FAILED` | A copy could not be updated (allocation or RasterIX upload); the texture may be partly updated, and a redefinition or another update of it is needed |

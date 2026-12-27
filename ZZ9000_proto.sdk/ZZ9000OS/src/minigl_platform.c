@@ -207,25 +207,31 @@ void minigl_platform_cache_clean(void *context, uintptr_t address, size_t bytes)
 }
 
 #if defined(MINIGL_HOST_TEST)
-static void (*g_refresh_hook)(uintptr_t address, size_t bytes);
+static int (*g_refresh_hook)(uintptr_t address, size_t bytes);
 
-void minigl_platform_test_set_refresh_hook(void (*hook)(uintptr_t address, size_t bytes))
+void minigl_platform_test_set_refresh_hook(int (*hook)(uintptr_t address, size_t bytes))
 {
     g_refresh_hook = hook;
 }
 #endif
 
-void minigl_platform_cache_refresh(uintptr_t address, size_t bytes)
+int minigl_platform_cache_refresh(uintptr_t address, size_t bytes)
 {
-#if defined(MINIGL_HOST_TEST)
-    if (g_refresh_hook)
-        g_refresh_hook(address, bytes);
-#else
-    /* A clean also invalidates, except in the module for P96 VRAM, which
-     * it only writes back. */
-    minigl_platform_cache_clean(NULL, address, bytes);
+#if defined(MINIGL_MODULE)
+    if (zzm_rt_dcache_flush((uint32_t)address, (uint32_t)bytes))
+        return 1;
+    /* A BOOT without that service.  Its dcache_clean also invalidates, except
+     * in P96 VRAM, which it only writes back, and its invalidate takes only
+     * ranges the module owns and bound app displays. */
     if (address < Z3_P96_VRAM_END)
-        minigl_platform_cache_invalidate(NULL, address, bytes);
+        return 0;
+    zzm_rt_dcache_clean((uint32_t)address, (uint32_t)bytes);
+    return 1;
+#elif defined(MINIGL_HOST_TEST)
+    return g_refresh_hook ? g_refresh_hook(address, bytes) : 1;
+#else
+    minigl_platform_cache_clean(NULL, address, bytes);
+    return 1;
 #endif
 }
 

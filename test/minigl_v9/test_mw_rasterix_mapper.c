@@ -8533,11 +8533,12 @@ static void test_texture_update_sends_no_unchanged_mips(void)
 static unsigned s_refresh_calls;
 static size_t s_refresh_bytes;
 
-static void count_refresh(uintptr_t address, size_t bytes)
+static int count_refresh(uintptr_t address, size_t bytes)
 {
     (void)address;
     ++s_refresh_calls;
     s_refresh_bytes += bytes;
+    return 1;
 }
 
 static void test_update_work_follows_rectangle(void)

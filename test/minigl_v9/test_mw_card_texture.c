@@ -564,12 +564,22 @@ static struct {
 } g_refreshed[32];
 static unsigned g_refresh_count;
 
-static void record_refresh(uintptr_t address, size_t bytes)
+static int record_refresh(uintptr_t address, size_t bytes)
 {
     assert(g_refresh_count < sizeof(g_refreshed) / sizeof(g_refreshed[0]));
     g_refreshed[g_refresh_count].address = address;
     g_refreshed[g_refresh_count].bytes = bytes;
     ++g_refresh_count;
+    return 1;
+}
+
+/* A source the platform cannot make fresh: P96 VRAM under a BOOT without the
+ * flush service. */
+static int refuse_refresh(uintptr_t address, size_t bytes)
+{
+    (void)address;
+    (void)bytes;
+    return 0;
 }
 
 static void test_source_rows_are_read_fresh(void)
@@ -596,6 +606,21 @@ static void test_source_rows_are_read_fresh(void)
     assert(g_refresh_count == 1U);
     assert(g_refreshed[0].address == (uintptr_t)(g_card + rect_pitch(&rows)));
     assert(g_refreshed[0].bytes == (size_t)rows.height * rows.width * 2U);
+
+    /* The request is refused, so the library sends the pixels instead. */
+    {
+        const mw_texture *t = mw_texmgr_find(&c->texmgr, TEX);
+        uint32_t before[16 * 8];
+        uint8_t request[44];
+
+        memcpy(before, t->pixels[0], sizeof(before));
+        minigl_platform_test_set_refresh_hook(refuse_refresh);
+        span_request(request, TEX, &part);
+        assert(span_call(c, request, sizeof(request), g_card, rect_span_bytes(&part)) ==
+               MW_STATUS_UNAVAILABLE);
+        assert(c->error == 0U);
+        assert(memcmp(before, t->pixels[0], sizeof(before)) == 0);
+    }
 
     minigl_platform_test_set_refresh_hook(NULL);
     mw_host_destroy(c);

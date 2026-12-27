@@ -43,6 +43,9 @@ enum zzm_service_id {
 #define ZZM_SERVICE_CORE_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_MEMORY_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_CACHE_V3 ZZM_SERVICE_VERSION(3U, 0U)
+/* V3.1 appends dcache_flush.  A module asks for V1 or V3 and checks the size
+ * before using it. */
+#define ZZM_SERVICE_CACHE_V3_1 ZZM_SERVICE_VERSION(3U, 1U)
 #define ZZM_SERVICE_RECLAIM_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_HOST_WINDOW_V3 ZZM_SERVICE_VERSION(3U, 0U)
 #define ZZM_SERVICE_PALETTE_V3 ZZM_SERVICE_VERSION(3U, 0U)
@@ -151,6 +154,11 @@ typedef struct zzm_cache_service {
                                    uint32_t length);
     int (*instruction_sync_owned)(uint32_t owner, uint32_t address,
                                   uint32_t length);
+    /* Appended (V3.1, size-gated): clean and invalidate any range of board
+     * DDR in every L1 and the shared L2, so the next read comes from memory.
+     * It needs no owner because nothing dirty is lost.  Returns 0 for a range
+     * outside board DDR. */
+    int (*dcache_flush)(uint32_t address, uint32_t length);
 } zzm_cache_service_t;
 
 typedef struct zzm_reclaim_service {
@@ -373,6 +381,9 @@ void zzm_rt_fault(const char *reason);
 void *zzm_rt_memalign_attr(size_t alignment, size_t bytes, uint32_t attributes);
 void zzm_rt_dcache_clean(uint32_t address, uint32_t length);
 void zzm_rt_dcache_invalidate(uint32_t address, uint32_t length);
+/* 0 when the firmware has no dcache_flush (cache service before V3.1) or
+ * refuses the range; nothing was done then. */
+int zzm_rt_dcache_flush(uint32_t address, uint32_t length);
 int zzm_rt_dcache_clean_owned(uint32_t owner, uint32_t address,
                                uint32_t length);
 void zzm_rt_barrier(void);

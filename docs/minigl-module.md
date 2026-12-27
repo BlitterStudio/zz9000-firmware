@@ -40,7 +40,7 @@ The MiniGL resource tables are declared in
 | ---: | --- | --- | --- |
 | 1 | core | 3.0 | logging, monotonic time and fault reporting |
 | 2 | memory | 3.0 | owner-tagged allocation, reallocation and quota use; optional allocation attributes when the table includes `alloc_attr` |
-| 3 | cache | 3.0 | owned-range data-cache and instruction synchronization |
+| 3 | cache | 3.0, optional 3.1 | owned-range data-cache and instruction synchronization; 3.1 adds `dcache_flush`, a clean and invalidate of any range of board DDR, used to [read memory the module does not own](minigl-v29-zz9000-transport.md#35-cache-rules-and-coherence) |
 | 4 | reclaim | 3.0 | typed owner creation, close, reclaim and quarantine |
 | 6 | host window | 3.0 | allocate/free a Z3 host-visible non-cacheable block |
 | 7 | palette | 3.0 | generation, CLUT snapshot and indexed lookup |

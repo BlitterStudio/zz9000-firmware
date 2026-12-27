@@ -5879,6 +5879,21 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     if (!width || !height)
         return MW_STATUS_OK;
 
+    source = span + (size_t)src_y * pitch + (size_t)src_x * 2U;
+    /* The media session, the host or a device wrote the pixels: read them
+     * from memory, not from lines a cache still holds.  Only the rows of the
+     * rectangle, as one range when they touch.  Before any write, so a source
+     * that cannot be read fresh changes nothing. */
+    if (pitch == width * 2U) {
+        if (!minigl_platform_cache_refresh((uintptr_t)source, (size_t)height * pitch))
+            return MW_STATUS_UNAVAILABLE;
+    } else {
+        for (uint32_t row = 0U; row < height; ++row)
+            if (!minigl_platform_cache_refresh((uintptr_t)(source + (size_t)row * pitch),
+                                               (size_t)width * 2U))
+                return MW_STATUS_UNAVAILABLE;
+    }
+
     attached = mw_is_color_attachment(c, name);
     if (attached) {
         uint32_t error = mw_flush_framebuffer_texture(c);
@@ -5889,17 +5904,6 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         }
     }
 
-    source = span + (size_t)src_y * pitch + (size_t)src_x * 2U;
-    /* The media session (the other core) or the host wrote the pixels: read
-     * them from memory, not from lines this core still holds.  Only the rows
-     * of the rectangle, as one range when they touch. */
-    if (pitch == width * 2U) {
-        minigl_platform_cache_refresh((uintptr_t)source, (size_t)height * pitch);
-    } else {
-        for (uint32_t row = 0U; row < height; ++row)
-            minigl_platform_cache_refresh((uintptr_t)(source + (size_t)row * pitch),
-                                          (size_t)width * 2U);
-    }
     if (!mw_texmgr_sub_rgb565(&c->texmgr, t, xoffset, yoffset, width, height, source, pitch,
                               &update)) {
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
