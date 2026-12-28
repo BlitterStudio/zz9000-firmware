@@ -235,6 +235,8 @@ jobs:
       # qemu-arm in a container.
       - name: Media output NEON exactness
         run: bash test/media_neon/run.sh
+      - name: MiniGL CPU modulate NEON exactness
+        run: bash test/minigl_neon/run.sh
       - name: WebM demux suite
         run: make -C test/webm test
       - name: Palette shadow suite

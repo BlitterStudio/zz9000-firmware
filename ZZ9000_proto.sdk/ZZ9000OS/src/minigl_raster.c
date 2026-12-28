@@ -1936,7 +1936,7 @@ static inline uint32_t modulate(uint32_t left, uint32_t right)
     uint8x8_t vl = vreinterpret_u8_u32(vdup_n_u32(left));
     uint8x8_t vr = vreinterpret_u8_u32(vdup_n_u32(right));
     uint16x8_t prod = vmull_u8(vl, vr);
-    uint8x8_t res = vrshrn_n_u16(prod, 8);
+    uint8x8_t res = vraddhn_u16(prod, vrshrq_n_u16(prod, 8));
     return vget_lane_u32(vreinterpret_u32_u8(res), 0);
 #else
     return rgba(mul8(channel(left, 24U), channel(right, 24U)),
@@ -1945,6 +1945,14 @@ static inline uint32_t modulate(uint32_t left, uint32_t right)
                 mul8(channel(left, 0U), channel(right, 0U)));
 #endif
 }
+
+#if defined(MINIGL_HOST_TEST)
+/* For test/minigl_neon, which runs the NEON branch. */
+uint32_t minigl_raster_test_modulate(uint32_t left, uint32_t right)
+{
+    return modulate(left, right);
+}
+#endif
 
 /* REPLACE takes the fragment alpha for textures whose stored alpha is the
  * class's 1, not data: RGB and LUMINANCE. */
