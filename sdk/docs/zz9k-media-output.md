@@ -266,9 +266,18 @@ for (row = 0; row < 2; row++) {
 }
 ```
 
-Create the textures once, with `GL_NEAREST` for both filters, and draw each
-tile 1:1: the lower row uses texture coordinates up to 104/128. Reset the three
-unpack values afterwards if other uploads depend on them.
+Create the textures once, with `GL_NEAREST` for both filters and
+`GL_GENERATE_MIPMAP` set to `GL_FALSE`, and draw each tile 1:1: the lower row
+uses texture coordinates up to 104/128. Reset the three unpack values
+afterwards if other uploads depend on them.
+
+The card has a direct path for a texture that is `GL_RGB`, has power-of-two
+sides up to 256, has level 0 only, has `GL_GENERATE_MIPMAP` off and is not a
+framebuffer attachment: it swaps the bytes of the slot straight into the
+texture memory the renderer reads. The six textures above qualify. MiniGL
+turns mipmap generation on for a new texture, so it has to be switched off
+explicitly. Any other texture still works, but the card then makes three passes
+over the pixels, and more with mipmaps to build.
 
 ## Testing
 
