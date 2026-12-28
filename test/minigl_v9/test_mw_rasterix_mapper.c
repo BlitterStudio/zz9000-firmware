@@ -8583,6 +8583,8 @@ enum card_reader {
     CARD_READ_CPU_DRAW,       /* a draw the CPU rasterizer renders */
     CARD_READ_FRAMEBUFFER,    /* attached as the colour buffer and read */
     CARD_READ_REDEFINE,       /* deleted, and the name defined again */
+    CARD_READ_COPY_INTO,      /* glCopyTexSubImage2D from the window into it */
+    CARD_READ_COPY_FROM,      /* attached, and copied into another texture */
     CARD_READERS
 };
 
@@ -8657,6 +8659,40 @@ static void card_reader_run(enum card_reader reader, const struct span_case *k, 
         span_submit(c, MW_PRESENT, 0U);
         assert(mw_host_readback_rgba8(c, seen->frame, sizeof(seen->frame)) == MW_STATUS_OK);
         break;
+    case CARD_READ_COPY_INTO: {
+        /* A CPU draw gives the window known pixels to copy. */
+        const uint32_t copy[10] = { SPAN_TEX, 0U, 0x1907U, 30U, 20U, 3U, 5U, 9U, 7U, 0U };
+
+        span_stipple(c);
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        span_apply(c, k, by_span); /* the draw read the copy: behind again */
+        q = s_span_packet + 24;
+        for (unsigned i = 0; i < 10U; ++i)
+            mw_put_be32(q + 4U * i, copy[i]);
+        span_submit(c, MW_TEXTURE_COPY, 40U);
+        break;
+    }
+    case CARD_READ_COPY_FROM: {
+        const uint32_t attach[7] = { 1U, SPAN_TEX, 0U, 0U, 0U, 64U, 64U };
+        /* A 64 x 64 level 0 of texture 10, defined by the copy. */
+        const uint32_t copy[10] = { 10U, 0U, 0x1907U, 0U, 0U, 0U, 0U, 64U, 64U, 1U };
+        const mw_texture *into;
+
+        q = s_span_packet + 24;
+        for (unsigned i = 0; i < 7U; ++i)
+            mw_put_be32(q + 4U * i, attach[i]);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        for (unsigned i = 0; i < 10U; ++i)
+            mw_put_be32(q + 4U * i, copy[i]);
+        span_submit(c, MW_TEXTURE_COPY, 40U);
+        memset(q, 0, 28U);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        into = mw_texmgr_find(&c->texmgr, 10U);
+        assert(into != NULL && into->widths[0] == 64U);
+        memcpy(seen->frame, into->pixels[0], sizeof(seen->frame));
+        break;
+    }
     case CARD_READ_FRAMEBUFFER: {
         const uint32_t attach[7] = { 1U, SPAN_TEX, 0U, 0U, 0U, 64U, 64U };
 
