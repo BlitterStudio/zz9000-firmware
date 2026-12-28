@@ -77,6 +77,9 @@ typedef struct mw_texture {
     uint8_t  (*palette)[4];
     uint32_t palette_width;
     uint32_t palette_address;
+    /* A rectangle of pixels[0] that is behind the card's texture pages, which
+     * alone hold what MW_TEXTURE_SPAN wrote there; card_w 0 when none. */
+    uint16_t card_x, card_y, card_w, card_h;
 } mw_texture;
 
 typedef struct mw_texmgr_arena_chunk {
@@ -96,6 +99,9 @@ typedef struct mw_texture_manager {
         MINIGL_TEXTURE_CPU_ARENA_MAX_BYTES / MINIGL_TEXTURE_ARENA_GROW_BYTES];
     uint32_t arena_chunk_count;
     uint32_t arena_bytes;
+    /* Brings a texture with a card rectangle up to date before it is handed
+     * out. */
+    void (*card_settle)(mw_texture *t);
 } mw_texture_manager;
 
 /* What a base level sub-image left for the rasterizer to refresh.
@@ -119,6 +125,9 @@ typedef struct mw_mip_update {
     mw_mip_rect rect[MW_MAX_MIP_LEVELS];
 } mw_mip_update;
 
+/* mw_texmgr_find without bringing pixels[0] up to date, for a caller that
+ * does not read it. */
+mw_texture *mw_texmgr_peek(mw_texture_manager *tm, uint32_t id);
 void mw_texmgr_init(mw_texture_manager *tm);
 void mw_texmgr_init_owned(mw_texture_manager *tm, uint32_t card_pool_owner);
 void mw_texmgr_destroy(mw_texture_manager *tm);

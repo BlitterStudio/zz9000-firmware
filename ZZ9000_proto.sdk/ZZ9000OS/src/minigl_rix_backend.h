@@ -496,7 +496,22 @@ typedef struct MiniGLRixBackend {
     uint32_t tile_regions;
     uint64_t wait_started_us;
     uint64_t wait_last_dump_us;
+    /* Called before the pages of 2D texture `id` are given up for another use,
+     * while they still hold its texels. */
+    void (*release_hook)(uint32_t id);
 } MiniGLRixBackend;
+
+/* Writes big-endian R5G6B5 words into level 0 of RGB565 texture `id`, whose
+ * only level it is.  0, with nothing written, when `id` is not such a
+ * texture. */
+int minigl_rix_backend_write_565(MiniGLRixBackend *backend, uint32_t id, uint16_t xoffset,
+                                 uint16_t yoffset, uint16_t width, uint16_t height,
+                                 const uint8_t *source, size_t pitch);
+/* A rectangle of level 0 of texture `id` back from its pages as RGBA8 texels,
+ * `stride` of them a row.  0 when the pages are gone. */
+int minigl_rix_backend_read_565(MiniGLRixBackend *backend, uint32_t id, uint16_t xoffset,
+                                uint16_t yoffset, uint16_t width, uint16_t height,
+                                uint32_t *rgba, size_t stride);
 /* Executes at most one FIFO feed/completion step. It never waits. Only a
  * PARKED step polls fences, so an idle feed step touches no hardware. */
 int minigl_rix_backend_try_feed(MiniGLRixBackend *backend, uint32_t source);

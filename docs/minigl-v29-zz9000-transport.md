@@ -1006,7 +1006,12 @@ it returns. The card updates level 0 of the named 2D texture of the calling
 context through the same path as `MW_TEXTURE_SUB_RAW`: the same class
 conversion for the internal format, mipmap regeneration when the texture asks
 for it, the same copies for the CPU renderer and RasterIX, and a texture that a
-recorded draw still samples is copied before it is written. The card reads the
+recorded draw still samples is copied before it is written. For a `GL_RGB`
+texture with power-of-two sides up to 256, level 0 alone, no mipmap generation
+and no framebuffer attachment, the card writes RasterIX's pages alone (the
+source words, byte swapped) and rebuilds its other copies from those pages
+before anything reads them: a later command on the texture, a draw on the CPU,
+or the pages being given to another texture. The card reads the
 source only during the request and keeps no reference to it, so the client
 MUST leave the pixels unchanged until the request returns, and MUST push them
 out of the 68k data cache before sending it if the 68k wrote them. An empty

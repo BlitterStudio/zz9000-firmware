@@ -13,6 +13,8 @@
 #endif
 #include <stdlib.h>
 #include <string.h>
+
+#include "rix_texture.h"
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -230,36 +232,19 @@ static uint32_t mw_tex_raw_pixel(const uint8_t *p, uint32_t format, uint32_t typ
 }
 
 /* GL_RGB / GL_UNSIGNED_SHORT_5_6_5 words stored big-endian (video frames): the
- * values mw_tex_packed_pixel gives, field * 255 / max rounded down, alpha 255.
- * In NEON, (v * 2106) >> 8 is v * 255 / 31 for every 5-bit v and
- * (v * 1036 + 12) >> 8 is v * 255 / 63 for every 6-bit v. */
+ * values mw_tex_packed_pixel gives. */
 static void mw_tex_rgb565_row(uint32_t *dst, const uint8_t *src, uint32_t width)
 {
     uint32_t x = 0U;
 
 #if defined(__ARM_NEON)
-    for (; x + 8U <= width; x += 8U) {
-        uint16x8_t v = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(src + (size_t)x * 2U)));
-        uint16x8_t r = vshrq_n_u16(v, 11);
-        uint16x8_t g = vandq_u16(vshrq_n_u16(v, 5), vdupq_n_u16(63U));
-        uint16x8_t b = vandq_u16(v, vdupq_n_u16(31U));
-        uint8x8x4_t out;
-
-        /* A texel word is 0xRRGGBBAA: A is its first byte in memory. */
-        out.val[0] = vdup_n_u8(255U);
-        out.val[1] = vshrn_n_u16(vmulq_n_u16(b, 2106U), 8);
-        out.val[2] = vshrn_n_u16(vmlaq_n_u16(vdupq_n_u16(12U), g, 1036U), 8);
-        out.val[3] = vshrn_n_u16(vmulq_n_u16(r, 2106U), 8);
-        vst4_u8((uint8_t *)(dst + x), out);
-    }
+    for (; x + 8U <= width; x += 8U)
+        rix_texture_expand_565x8(dst + x, vreinterpretq_u16_u8(
+                                     vrev16q_u8(vld1q_u8(src + (size_t)x * 2U))));
 #endif
-    for (; x < width; ++x) {
-        uint32_t v = ((uint32_t)src[(size_t)x * 2U] << 8) | src[(size_t)x * 2U + 1U];
-
-        dst[x] = (((v >> 11) * 255U / 31U) << 24) |
-                 ((((v >> 5) & 63U) * 255U / 63U) << 16) |
-                 (((v & 31U) * 255U / 31U) << 8) | 255U;
-    }
+    for (; x < width; ++x)
+        dst[x] = rix_texture_expand_565(((uint32_t)src[(size_t)x * 2U] << 8) |
+                                        src[(size_t)x * 2U + 1U]);
 }
 
 /* Decode one row of `width` texels.  GL_LUMINANCE of GL_UNSIGNED_BYTE (Quake's
@@ -527,6 +512,8 @@ static void mw_texmgr_free_level(mw_texture_manager *tm, mw_texture *t,
     t->heights[level] = 0U;
     t->depths[level] = 0U;
     t->framebuffer_levels &= (uint16_t)~(1U << level);
+    if (level == 0U)
+        t->card_w = 0U;
 }
 
 /* Every level and the own palette of one entry. */
@@ -569,7 +556,7 @@ void mw_texmgr_destroy(mw_texture_manager *tm)
 #endif
 }
 
-mw_texture *mw_texmgr_find_face(mw_texture_manager *tm, uint32_t id, uint32_t face)
+static mw_texture *mw_texmgr_lookup(mw_texture_manager *tm, uint32_t id, uint32_t face)
 {
     uint32_t i;
     if (!tm || !tm->textures)
@@ -582,9 +569,23 @@ mw_texture *mw_texmgr_find_face(mw_texture_manager *tm, uint32_t id, uint32_t fa
     return NULL;
 }
 
+mw_texture *mw_texmgr_find_face(mw_texture_manager *tm, uint32_t id, uint32_t face)
+{
+    mw_texture *t = mw_texmgr_lookup(tm, id, face);
+
+    if (t && t->card_w && tm->card_settle)
+        tm->card_settle(t);
+    return t;
+}
+
 mw_texture *mw_texmgr_find(mw_texture_manager *tm, uint32_t id)
 {
     return mw_texmgr_find_face(tm, id, 0U);
+}
+
+mw_texture *mw_texmgr_peek(mw_texture_manager *tm, uint32_t id)
+{
+    return mw_texmgr_lookup(tm, id, 0U);
 }
 
 static mw_texture *mw_texmgr_new_entry(mw_texture_manager *tm, uint32_t id, uint32_t face)
