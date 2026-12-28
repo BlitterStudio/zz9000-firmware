@@ -437,6 +437,7 @@ static void host_store(const volatile uint32_t *field, uint32_t value)
 
 static mw_ctx *g_context;
 static uint32_t g_source;  /* the buffer of the frame the present shows */
+static uint16_t g_pixel;   /* what the engine draws into it */
 static int g_rehold;       /* hold the engine again after a wait */
 static struct {
     unsigned waits;
@@ -455,6 +456,7 @@ static void host_setup_with(size_t texture_bytes)
     g_ticking = 0;
     g_rehold = 0;
     g_rasterix = 1;
+    g_pixel = FRAME_PIXEL;
     memset(&seen, 0, sizeof(seen));
     engine_install(texture_bytes);
     minigl_platform_set_native_present(&native_present);
@@ -553,7 +555,7 @@ static void observe_and_finish(void)
         seen.fence = fence();
         seen.op_done = mw_wire_ld32(&CTRL->op_done_seq);
         seen.untouched = vram_untouched();
-        paint(g_context, g_source, FRAME_PIXEL);
+        paint(g_context, g_source, g_pixel);
     }
     engine_land();
     engine.held = g_rehold;
@@ -582,7 +584,7 @@ static void note_copy(void)
  * poll of an idle worker finds it. */
 static void finish_frame_and_poll(void)
 {
-    paint(g_context, g_source, FRAME_PIXEL);
+    paint(g_context, g_source, g_pixel);
     engine_land();
     /* Later waits, a destroy's among them, are not this frame's. */
     g_on_wait = NULL;
@@ -595,6 +597,7 @@ static void send_held(uint32_t handle, mw_ctx *c)
     const uint32_t before = fence();
 
     g_context = c;
+    seen.waits = 0U;
     engine.held = 1;
     g_on_wait = observe_and_finish;
     send(handle);
@@ -825,8 +828,27 @@ static void test_streaming_does_not_trip_a_watchdog(void)
     printf("PASS: test_streaming_does_not_trip_a_watchdog\n");
 }
 
+/* A present elsewhere: two clip rectangles, so the request differs from a
+ * one-rectangle one in destination, clip list and length. */
+static void frame_in_two_rects(uint32_t card_offset)
+{
+    const uint32_t words[16] = {
+        MW_BLIT | MW_PRESENT_SPAN_DEFER, 4U, WIDTH * 2U, 0U, 0U, 2U,
+        0U, 0U, WIDTH, HEIGHT / 2U, 0U, HEIGHT / 2U, WIDTH, HEIGHT,
+        card_offset, SPAN_BYTES
+    };
+
+    packet_begin();
+    add_clear();
+    add_present();
+    packet_add(MW_PRESENT_SPAN, words, 16U);
+    packet_end();
+}
+
 /* Frame N+1 is built while N is still being drawn; its present, and only its
- * present, waits for N, and card memory sees N before N+1. */
+ * present, waits for N, and card memory sees N before N+1.  N's request was
+ * copied out of its slot: the third packet reuses that slot with another one
+ * before N is shown. */
 static void test_next_frame_runs_while_this_one_is_drawn(void)
 {
     uint32_t handle;
@@ -845,20 +867,106 @@ static void test_next_frame_runs_while_this_one_is_drawn(void)
     assert(consumed() == 2U && fence() == 0U && vram_untouched());
 
     g_rehold = 1;
-    frame(MW_PRESENT_SPAN_DEFER);
+    frame_in_two_rects(CARD_OFFSET_2);
     send(handle);
     assert(seen.waits != 0U && seen.untouched);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
+    assert(!vram_holds(CARD_OFFSET_2, FRAME_PIXEL));
     assert(mw_host_present_pending() && forced_only(MW_PRESENT_FORCED_BY_PRESENT));
     /* N is done; the third packet's own present holds the fence before it. */
     assert(consumed() == 3U && fence() == 2U);
     paint(c, c->state.target.front, NEXT_PIXEL);
     engine_land();
     (void)mw_service_poll();
-    assert(vram_holds(CARD_OFFSET, NEXT_PIXEL) && fence() == 3U);
-    assert(c->error == 0U);
+    assert(vram_holds(CARD_OFFSET_2, NEXT_PIXEL) && vram_holds(CARD_OFFSET, FRAME_PIXEL));
+    assert(fence() == 3U && c->error == 0U);
     assert(mw_service_close(handle) == MW_STATUS_OK);
     printf("PASS: test_next_frame_runs_while_this_one_is_drawn\n");
+}
+
+/* Three buffers: each present shows the buffer its frame was drawn into, and
+ * a change of the buffer count shows it before the buffers go. */
+static void test_three_buffers_and_a_buffer_count_change(void)
+{
+    uint32_t handle;
+    mw_ctx *c;
+    uint32_t previous = 3U;
+    uint16_t k;
+
+    host_setup();
+    c = open_context(0U, &handle);
+    g_context = c;
+    packet_begin();
+    add_target(3U);
+    packet_end();
+    send(handle);
+    assert(c->state.target.buffer_count == 3U);
+    g_rehold = 1;
+    g_on_wait = observe_and_finish;
+    engine.held = 1;
+    for (k = 0U; k < 5U; ++k) {
+        seen.waits = 0U;
+        g_pixel = (uint16_t)(FRAME_PIXEL + k - 1U);
+        frame(MW_PRESENT_SPAN_DEFER);
+        send(handle);
+        assert(mw_host_present_pending() && c->error == 0U);
+        if (k != 0U) {
+            assert(seen.waits != 0U);
+            assert(vram_holds(CARD_OFFSET, (uint16_t)(FRAME_PIXEL + k - 1U)));
+        }
+        g_source = c->state.target.front;
+        assert(g_source != previous && g_source != c->state.target.back);
+        previous = g_source;
+    }
+    assert(counted(MGLP_N_FORCED_PRESENT) == 4U);
+
+    seen.waits = 0U;
+    g_rehold = 0;
+    g_pixel = (uint16_t)(FRAME_PIXEL + 4U);
+    packet_begin();
+    add_target(2U);
+    packet_end();
+    send(handle);
+    assert(seen.waits != 0U && !mw_host_present_pending());
+    assert(counted(MGLP_N_FORCED_COMMAND) == 1U);
+    assert(vram_holds(CARD_OFFSET, (uint16_t)(FRAME_PIXEL + 4U)));
+    assert(c->state.target.buffer_count == 2U);
+
+    g_pixel = NEXT_PIXEL;
+    memset(vram, VRAM_FILL, sizeof(vram));
+    send_held_frame(handle, c);
+    finish_frame_and_poll();
+    assert(vram_holds(CARD_OFFSET, NEXT_PIXEL) && c->error == 0U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_three_buffers_and_a_buffer_count_change\n");
+}
+
+/* A CPU draw in frame N+1 whose drain fails makes the renderer replace the
+ * context's buffers: the pending frame goes with the old ones. */
+static void test_replaced_target_drops_the_present(void)
+{
+    uint32_t handle;
+    mw_ctx *c;
+
+    host_setup();
+    c = open_context(0U, &handle);
+    send_held_frame(handle, c);
+    /* The next list to be fed fails, with the pending frame's already in. */
+    engine.fifo[RIX_DRV_FIFO_ISR / 4U] = RIX_DRV_FIFO_ISR_TPOE;
+    packet_begin();
+    ADD(MW_CLEAR, 3U, 0U, 0U, 0U, ONE_F, ONE_F);
+    add_texture_stage(2U);
+    add_draw();
+    packet_end();
+    send(handle);
+    assert(c->rix_target_quarantined);
+    assert(!mw_host_present_pending() && vram_untouched());
+    assert(fence() == consumed() && c->error == 0U && forced_only(-1));
+    engine_land();
+    engine.fifo[RIX_DRV_FIFO_ISR / 4U] = 0U;
+    g_on_wait = NULL;
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_replaced_target_drops_the_present\n");
 }
 
 /* Commands of a later packet that can't change the pending frame or where it
@@ -1403,6 +1511,8 @@ int main(void)
     test_engine_failure_ends_the_wait();
     test_streaming_does_not_trip_a_watchdog();
     test_next_frame_runs_while_this_one_is_drawn();
+    test_three_buffers_and_a_buffer_count_change();
+    test_replaced_target_drops_the_present();
     test_every_command_row();
     test_every_op_row();
     test_another_context_rows();
