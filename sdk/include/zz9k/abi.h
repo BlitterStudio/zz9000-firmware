@@ -98,6 +98,69 @@ typedef struct ZZ9KMediaClock {
 #define ZZ9K_REG_CONFIG_PRESENT     0x00eaU
 #define ZZ9K_CFG_KEY_INT2           5U
 
+/*
+ * Firmware build id: three 16-bit words of one 48-bit number, most
+ * significant first, printed as 12 hex digits. BUILD_DIRTY is 1 when the
+ * image was built from a tree with local changes. These keys do not come
+ * from the config file; firmware without them reports them absent.
+ */
+#define ZZ9K_CFG_KEY_BUILD_ID_HI    42U
+#define ZZ9K_CFG_KEY_BUILD_ID_MID   43U
+#define ZZ9K_CFG_KEY_BUILD_ID_LO    44U
+#define ZZ9K_CFG_KEY_BUILD_DIRTY    45U
+
+/*
+ * Scroll copy profile, query only: how the firmware moves overlapping plain
+ * blits. ZZ9K_SCROLL_COPY_PROFILE_BURST means 64-byte NEON bursts. Firmware
+ * without the key reports it absent.
+ */
+#define ZZ9K_CFG_KEY_SCROLL_COPY_PROFILE 46U
+#define ZZ9K_SCROLL_COPY_PROFILE_BURST   1U
+
+/* Live RasterIX clock state. Only when the query reports present, write
+ * AUTO or ON as a 16-bit word to the low board offset below. */
+#define ZZ9K_CFG_KEY_RASTERIX_CLOCK       47U
+#define ZZ9K_REG_RASTERIX_CLOCK           0x0138U
+#define ZZ9K_RASTERIX_CLOCK_AUTO          0U
+#define ZZ9K_RASTERIX_CLOCK_ON            1U
+#define ZZ9K_RASTERIX_CLOCK_ASLEEP        2U
+#define ZZ9K_RASTERIX_CLOCK_WAKES_SHIFT   2U
+
+/*
+ * Live ARM CPU clock state. Only when the query reports present, write
+ * AUTO, PERFORMANCE or POWERSAVE as a 16-bit word to the low board offset
+ * below. In the value, POLICY_MASK selects the policy. LOW is set while the
+ * ARM runs at 500 or 400 MHz (clear at 667 MHz) and DEEP is also set at
+ * 400 MHz; ignore the other bits. LOW and DEEP can settle after a write, so
+ * confirm a write by the policy bits.
+ */
+#define ZZ9K_CFG_KEY_CPU_CLOCK            48U
+#define ZZ9K_REG_CPU_CLOCK                0x013cU
+#define ZZ9K_CPU_CLOCK_AUTO               0U
+#define ZZ9K_CPU_CLOCK_PERFORMANCE        1U
+#define ZZ9K_CPU_CLOCK_POWERSAVE          2U
+#define ZZ9K_CPU_CLOCK_POLICY_MASK        3U
+#define ZZ9K_CPU_CLOCK_LOW                4U
+#define ZZ9K_CPU_CLOCK_DEEP               8U
+
+/*
+ * Zorro III bus level for card memory. Only when the query reports present,
+ * the value is the level in use: SAFE, FAST or FASTEST. SAFE answers a
+ * write to card memory after the card's memory port has taken it, which is
+ * what firmware without this key does. FAST answers when the write is handed
+ * to the port. FASTEST also answers before the data strobes and reads ahead;
+ * it includes FAST (bit 0). Write one of the three as a 16-bit word to the
+ * low board offset below. It applies from the next bus cycle and is not
+ * stored; the ZZ9000.CFG key zorro3_write sets the level at boot. A card
+ * that cannot do FASTEST does not report it after the write, so read the
+ * level back.
+ */
+#define ZZ9K_CFG_KEY_Z3_WRITE             50U
+#define ZZ9K_REG_Z3_WRITE                 0x0140U
+#define ZZ9K_Z3_WRITE_SAFE                0U
+#define ZZ9K_Z3_WRITE_FAST                1U
+#define ZZ9K_Z3_WRITE_FASTEST             3U
+
 #define ZZ9K_INTERRUPT_ETH          0x0001U
 #define ZZ9K_INTERRUPT_AUDIO        0x0002U
 #define ZZ9K_INTERRUPT_VBLANK       0x0004U
@@ -212,9 +275,8 @@ enum ZZ9KOpcode {
   ZZ9K_OP_AUDIO_STREAM_STOP = ZZ9K_SERVICE_AUDIO + 0x08,
   /* Firmware-authoritative audio control plane (scenes, trims, metering).
    * SHORT-task dispatch with 48-byte inline payloads; firmware without
-   * these handlers completes ZZ9K_STATUS_UNSUPPORTED. Nothing here is
-   * advertised by a capability word until the on-hardware verification
-   * session passes (see ZZ9K_CAP_AUDIO_CONTROL). */
+   * these handlers completes ZZ9K_STATUS_UNSUPPORTED. Firmware that has
+   * them advertises ZZ9K_CAP_AUDIO_CONTROL. */
   ZZ9K_OP_AUDIO_SCENE_SELECT = ZZ9K_SERVICE_AUDIO + 0x09,
   ZZ9K_OP_AUDIO_SCENE_WRITE = ZZ9K_SERVICE_AUDIO + 0x0a,
   ZZ9K_OP_AUDIO_TRIM_SUBMIT = ZZ9K_SERVICE_AUDIO + 0x0b,
@@ -224,9 +286,8 @@ enum ZZ9KOpcode {
   /* Audio fabric direct-ring producer plane (implemented in
    * firmware): producers acquire generation-bound host-visible PCM
    * rings and publish cursors through shared control lines, so the
-   * steady data path needs no synchronous mailbox work. Dispatch is
-   * live but still deliberately not advertised until the on-hardware
-   * verification session passes (see ZZ9K_CAP_AUDIO_FABRIC). Values
+   * steady data path needs no synchronous mailbox work. Firmware that
+   * has the plane advertises ZZ9K_CAP_AUDIO_FABRIC. Values
    * 0x050f..0x0511 belonged to the retired copy-submit lease
    * transport and are never reused. */
   ZZ9K_OP_AUDIO_FABRIC_STATE_GET = ZZ9K_SERVICE_AUDIO + 0x12,
@@ -240,8 +301,8 @@ enum ZZ9KOpcode {
   ZZ9K_OP_AUDIO_OUTPUT_CLOCK = ZZ9K_SERVICE_AUDIO + 0x17,
   /* Wavetable voice engine (zz9k/voice.h): a firmware-mixed slot of up to
    * 32 voices driven by timestamped records in a shared-memory ring. The
-   * opcodes dispatch from firmware on both buses. The firmware advertises
-   * them with ZZ9K_SERVICE_FLAG_AUDIO_VOICE on Zorro III only. */
+   * opcodes dispatch from firmware on both buses, which advertise them
+   * with ZZ9K_SERVICE_FLAG_AUDIO_VOICE. */
   ZZ9K_OP_AUDIO_VOICE_OPEN = ZZ9K_SERVICE_AUDIO + 0x18,
   ZZ9K_OP_AUDIO_VOICE_CLOSE = ZZ9K_SERVICE_AUDIO + 0x19,
   ZZ9K_OP_AUDIO_VOICE_RESET = ZZ9K_SERVICE_AUDIO + 0x1a,
@@ -289,6 +350,12 @@ enum ZZ9KOpcode {
   ZZ9K_OP_APP_LIST = ZZ9K_SERVICE_APP + 0x09,
   ZZ9K_OP_APP_RELEASE = ZZ9K_SERVICE_APP + 0x0a,
   ZZ9K_OP_APP_KICK = ZZ9K_SERVICE_APP + 0x0b,
+  /* AAR block-store administration (zz9k-blockstore): no claim handle. */
+  ZZ9K_OP_APP_BLOCK_LIST = ZZ9K_SERVICE_APP + 0x0c,
+  ZZ9K_OP_APP_BLOCK_CREATE = ZZ9K_SERVICE_APP + 0x0d,
+  ZZ9K_OP_APP_BLOCK_CREATE_STATUS = ZZ9K_SERVICE_APP + 0x0e,
+  ZZ9K_OP_APP_BLOCK_DELETE = ZZ9K_SERVICE_APP + 0x0f,
+  ZZ9K_OP_APP_BLOCK_PROTECT = ZZ9K_SERVICE_APP + 0x10,
   ZZ9K_OP_DIAG_READ = ZZ9K_SERVICE_DIAG + 0x00,
   ZZ9K_OP_DIAG_TIMING = ZZ9K_SERVICE_DIAG + 0x01,
   ZZ9K_OP_DIAG_SCHED = ZZ9K_SERVICE_DIAG + 0x02,
@@ -333,15 +400,11 @@ enum ZZ9KCapability {
   /* The firmware publishes an aperture-relative Zorro 2 memory layout; the
    * RTG driver acknowledges it before HOST_WINDOW becomes mappable. */
   ZZ9K_CAP_APERTURE_LAYOUT = 1U << 24,
-  /* Audio control plane / metering. Append-only but deliberately NOT
-   * advertised by any capability word until the on-hardware verification
-   * session qualifies them (R12). */
+  /* Audio control plane / metering (append-only). */
   ZZ9K_CAP_AUDIO_CONTROL = 1U << 25,
   ZZ9K_CAP_AUDIO_METERING = 1U << 26,
   /* Audio fabric compositor (direct-ring producer plane, opcodes
-   * 0x0512+). Append-only but deliberately NOT advertised by any
-   * capability word until the on-hardware verification session
-   * qualifies them, per the ZZ9K_CAP_AUDIO_CONTROL (R12) discipline. */
+   * 0x0512+; append-only). */
   ZZ9K_CAP_AUDIO_FABRIC = 1U << 27,
   /* Codec capability flags for the FLAC and Vorbis audio-stream backends. */
   ZZ9K_CAP_AUDIO_FLAC = 1U << 28,
@@ -457,18 +520,16 @@ enum ZZ9KServiceFlags {
   ZZ9K_SERVICE_FLAG_AUDIO_RESAMPLE = 1U << 18,
   ZZ9K_SERVICE_FLAG_AUDIO_PCM16_STEREO = 1U << 19,
   ZZ9K_SERVICE_FLAG_AUDIO_MP3_STREAM = 1U << 20,
-  /* Control-plane audio opcodes (0x0509+) are dispatchable. Follows the
-   * ZZ9K_CAP_AUDIO_CONTROL gated-advertising discipline. */
+  /* Control-plane audio opcodes (0x0509+) are dispatchable. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_CONTROL = 1U << 21,
-  /* Direct-ring fabric opcodes (0x0512+) are dispatchable (firmware
-   * U3). Follows the ZZ9K_CAP_AUDIO_FABRIC gated-advertising
-   * discipline: still not reported in the audio service flags until
-   * qualified. */
+  /* Direct-ring fabric opcodes (0x0512+) are dispatchable. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_FABRIC = 1U << 22,
   /* Rate-bearing direct-ring leases (AHI migration): acquire may
    * carry ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE and a source rate;
-   * firmware converts per-slot with the qualified kernel. Gated the
-   * same way as AUDIO_FABRIC itself. */
+   * firmware converts per-slot with the qualified kernel. Reported in
+   * the audio service flags. */
   ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE = 1U << 23,
   /* Per-session SDK stream attenuation through the fabric pump. */
   ZZ9K_SERVICE_FLAG_AUDIO_STREAM_GAIN = 1U << 24,
@@ -480,14 +541,14 @@ enum ZZ9KServiceFlags {
    * and output_channels (1 mixes stereo down, 2 duplicates mono). */
   ZZ9K_SERVICE_FLAG_AUDIO_STREAM_REDUCE = 1U << 27,
   /* The wavetable voice engine opcodes (ZZ9K_OP_AUDIO_VOICE_*) are
-   * advertised. The firmware sets it on Zorro III, where the engine passed
-   * on-hardware qualification, and leaves it clear on Zorro II until the
-   * engine is tested on a Zorro II machine. */
+   * advertised. The firmware sets it on Zorro III and on Zorro II, where
+   * the session's buffers must fit the host window, so an open can still
+   * answer ZZ9K_STATUS_NO_MEMORY. */
   ZZ9K_SERVICE_FLAG_AUDIO_VOICE = 1U << 28,
   /* The voice engine accepts the stereo sample formats
    * ZZ9K_VOICE_FORMAT_S8S and ZZ9K_VOICE_FORMAT_S16S in an UPLOAD DEFINE
-   * (interleaved left and right). Reported only with
-   * ZZ9K_SERVICE_FLAG_AUDIO_VOICE; no firmware sets it yet. */
+   * (interleaved left and right). Reported together with
+   * ZZ9K_SERVICE_FLAG_AUDIO_VOICE. */
   ZZ9K_SERVICE_FLAG_AUDIO_VOICE_STEREO = 1U << 29,
 
 
@@ -1072,9 +1133,8 @@ typedef struct ZZ9KAudioStreamResultPayload {
 /* --------------------------------------------------------------------
  * Firmware-authoritative audio control plane (opcodes 0x0509+).
  * All payload fields are big-endian, 48 bytes per the inline-payload
- * convention. The surface ships unadvertised: no capability word or
- * service flag reports it until the on-hardware verification session
- * passes (see ZZ9K_CAP_AUDIO_CONTROL / ZZ9K_CAP_AUDIO_METERING).
+ * convention. Advertised as ZZ9K_CAP_AUDIO_CONTROL,
+ * ZZ9K_CAP_AUDIO_METERING and ZZ9K_SERVICE_FLAG_AUDIO_CONTROL.
  * ------------------------------------------------------------------ */
 
 #define ZZ9K_AUDIO_SCENE_COUNT        8U
@@ -1289,7 +1349,8 @@ typedef struct ZZ9KAudioControlStateGetPayload {
  * balance words. ceiling is the enforced boundary in AX-equivalent
  * mixer units. ceiling_paula and ceiling_ax are the persisted per-card
  * clean ceilings; firmware derives Paula weight as ceiling_ax /
- * ceiling_paula and boundary as 3/4 of ceiling_ax. separation is the
+ * ceiling_paula and the boundary as ceiling_paula * weight + ceiling_ax,
+ * which is 2 * ceiling_ax. separation is the
  * stereo separation percent (0..100), valid when
  * ZZ9K_AUDIO_CONTROL_FLAG_SEPARATION is set. save_status stays the
  * append-only tail word and reports the save machine outcome. */
@@ -1308,11 +1369,8 @@ typedef struct ZZ9KAudioControlStateResultPayload {
 } ZZ9KAudioControlStateResultPayload;
 
 /* --------------------------------------------------------------------
- * Audio fabric direct-ring producer plane (opcodes 0x0512+). The
- * plane is implemented in firmware (U3): dispatch is live but still
- * deliberately not advertised in any capability word or service flag
- * until it passes the on-hardware verification session (see
- * ZZ9K_CAP_AUDIO_FABRIC). Mailbox payload fields are big-endian, 48
+ * Audio fabric direct-ring producer plane (opcodes 0x0512+), advertised
+ * as ZZ9K_CAP_AUDIO_FABRIC. Mailbox payload fields are big-endian, 48
  * bytes per the inline-payload convention. The control lines below
  * are NOT mailbox payloads: they live in board-visible shared memory
  * beside the granted PCM ring and are accessed through the seqlock
@@ -1362,9 +1420,8 @@ typedef struct ZZ9KAudioControlStateResultPayload {
 /* Acquire-request flags. SOURCE_RATE makes the carved
  * source_rate_hz word meaningful: the lease delivers stereo S16LE at
  * that rate and firmware converts to the 48-kHz output domain with
- * the qualified per-slot kernel. The rate vocabulary is exactly the
- * qualified conversion table (and the AHI mix-rate table):
- * 8000/12000/24000/32000/44100/48000 Hz. Firmware without
+ * the qualified per-slot kernel. Accepted rates:
+ * 8000/12000/16000/22050/24000/32000/44100/48000 Hz. Firmware without
  * ZZ9K_SERVICE_FLAG_AUDIO_FABRIC_RATE rejects any nonzero flags word
  * with BAD_REQUEST -- that refusal is the client's fallback signal. */
 #define ZZ9K_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE (1U << 0)

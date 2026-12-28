@@ -6,6 +6,7 @@
 #ifndef ZZAPP_KERNEL_H
 #define ZZAPP_KERNEL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef ZZAPP_PERF_COUNTERS
@@ -154,11 +155,15 @@ typedef struct {
 } zzapp_arm_frame_t;
 /* FRAME_BYTES in zzapp_kernel_asm.S copies this struct. */
 _Static_assert(sizeof(zzapp_arm_frame_t) == 328, "exception frame size");
+_Static_assert(offsetof(zzapp_arm_frame_t, vfp) == 12 &&
+               offsetof(zzapp_arm_frame_t, r) == 272 &&
+               offsetof(zzapp_arm_frame_t, exception_lr) == 324,
+               "SVC debug snapshot offsets");
 
-/* The exception handler uses this scratch stack below frame while saving
- * the current context. */
+/* The scheduler restores frame. The SVC vector records pre-call user state
+ * separately so a parked SYS continuation can be inspected without resuming. */
 typedef struct {
-	uint32_t exception_stack[sizeof(zzapp_arm_frame_t) / sizeof(uint32_t)];
+	zzapp_arm_frame_t debug_svc;
 	zzapp_arm_frame_t frame;
 } zzapp_thread_context_t;
 
@@ -255,6 +260,8 @@ typedef struct {
 	uint8_t yield_pending;
 	/* 1 while the pid is on the kernel's run list (not STOPPED). */
 	uint8_t in_run;
+	uint8_t debug_halt;
+	uint8_t debug_paused;
 	uint32_t quantum_left;
 	uint64_t user_ticks;
 	uint64_t svc_ticks;
@@ -277,8 +284,10 @@ typedef struct {
 	zzapp_thread_context_t context;
 } zzapp_thread_t;
 
+#define ZZAPP_KERNEL_SURFACE_BUFFERS 3U
+
 typedef struct {
-	uint32_t surface_base;
+	uint32_t surface_buffers[ZZAPP_KERNEL_SURFACE_BUFFERS];
 	uint32_t surface_bytes;
 	uint32_t surface_generation;
 	uint32_t gl_generation;
@@ -322,6 +331,10 @@ typedef struct {
 	 * charged to a context. */
 	uint64_t slice_started_us;
 	uint32_t slice_valid;
+	/* The app the system thread is doing work for (zzapp_kernel_work_begin),
+	 * or ZZAPP_PID_NONE, and the clock reading its charge has reached. */
+	uint32_t work_owner;
+	uint64_t work_from_us;
 	/* Monotonic lower bound of the virtual run time of the runnable
 	 * threads: the reference of a start or a wake when none is runnable. */
 	uint64_t vfloor;
@@ -410,6 +423,10 @@ zzapp_arm_frame_t *zzapp_kernel_switch_frame(zzapp_kernel_t *kernel,
 /* Runtime glue in zzapp_host.c, called by the SVC vector after an API
  * call: returns the selected return frame. */
 zzapp_arm_frame_t *zzapp_kernel_svc_return(zzapp_arm_frame_t *frame);
+/* Called on core 1 with IRQs masked. A debug hold does not change the
+ * thread's wait state or the context that the scheduler will restore. */
+int zzapp_kernel_debug_hold(zzapp_kernel_t *kernel, uint32_t pid);
+void zzapp_kernel_debug_resume(zzapp_kernel_t *kernel, uint32_t pid);
 int zzapp_kernel_block(zzapp_kernel_t *kernel, uint32_t pid);
 /* Atomically release API lock, snapshot now, and enter SLEEPING under IRQ
  * mask. The sleep lasts at least `sleep_us` microseconds of
@@ -505,8 +522,12 @@ int zzapp_kernel_system_unlock(zzapp_kernel_t *kernel);
 int zzapp_kernel_api_fault_release(zzapp_kernel_t *kernel, uint32_t pid);
 /* Core 0 calls this only while core 1 is held in reset. */
 void zzapp_kernel_reset_lock(zzapp_kernel_t *kernel);
+/* Lease the pages of front, back and spare separately. Front is required;
+ * zero in the other slots means no buffer. All buffers use the same byte size. */
 int zzapp_kernel_surface_bind(zzapp_kernel_t *kernel, uint32_t pid,
-			      uint32_t generation, uint32_t base, uint32_t bytes);
+			      uint32_t generation,
+			      const uint32_t buffers[ZZAPP_KERNEL_SURFACE_BUFFERS],
+			      uint32_t bytes);
 void zzapp_kernel_surface_unbind(zzapp_kernel_t *kernel, uint32_t pid);
 int zzapp_kernel_audio_open(zzapp_kernel_t *kernel, uint32_t pid,
 			    int direct_card_route);
@@ -533,6 +554,15 @@ int zzapp_kernel_current_thread(void);
 int zzapp_kernel_svc_can_return(void);
 void zzapp_kernel_charge_svc(zzapp_kernel_t *kernel, uint32_t pid,
 		uint32_t elapsed_ms);
+/* The system thread, without the kernel lock, does work for app `owner`
+ * while that app is parked (a block-store transfer, which polls the SD card
+ * on core 1). Until zzapp_kernel_work_end, the system thread's run time is
+ * charged to the owner's virtual run time as if the owner ran, and a due
+ * service pass gives way to a runnable app that lags the owner by more than
+ * the wake granularity, as the owner itself would. ZZAPP_PID_NONE, or an app
+ * that is not running, charges nobody and gives way to nobody. */
+void zzapp_kernel_work_begin(zzapp_kernel_t *kernel, uint32_t owner);
+void zzapp_kernel_work_end(zzapp_kernel_t *kernel);
 void zzapp_kernel_stack_paint(uint8_t *stack, uint32_t bytes);
 uint32_t zzapp_kernel_stack_used(const uint8_t *stack, uint32_t bytes);
 

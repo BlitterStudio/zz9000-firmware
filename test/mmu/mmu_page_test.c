@@ -214,6 +214,39 @@ static void test_repeat_and_second_page(void)
 				mmu_page_test_page_table()[0xdeU]);
 }
 
+/* Runs after the split tests: section 0x005 has its pages 0x5de and 0x5df
+ * non-cacheable. */
+static void test_range_is_write_back(void)
+{
+	set_section(0x080U, BSP_DDR_WB);
+	set_section(0x081U, BSP_NONCACHE);
+	set_section(0x082U, BSP_DDR_WB);
+	g_xil_cache_mock.count = 0U;
+
+	CHECK(mmu_range_is_write_back(0x08000000U, 0x00100000U));
+	CHECK(mmu_range_is_write_back(0x08001004U, 460800U));
+	/* one byte into the non-cacheable section, and out of it again */
+	CHECK(!mmu_range_is_write_back(0x080fff00U, 0x101U));
+	CHECK(!mmu_range_is_write_back(0x08110000U, 460800U));
+	CHECK(!mmu_range_is_write_back(0x081fffffU, 2U));
+	CHECK(mmu_range_is_write_back(0x08200000U, 1U));
+	CHECK(!mmu_range_is_write_back(0x08000000U, 0U));
+
+	/* the pages of a split section answer one by one */
+	CHECK(mmu_range_is_write_back(0x00500000U, 0x000de000U));
+	CHECK(!mmu_range_is_write_back(0x00500000U, 0x000de001U));
+	CHECK(mmu_range_is_write_back(0x005e0000U, 0x1000U));
+
+	set_section(0x081U, BSP_STRONG);
+	CHECK(!mmu_range_is_write_back(0x08100000U, 4U));
+	mmu_page_test_l1[0x081U] = 0U; /* unmapped */
+	CHECK(!mmu_range_is_write_back(0x08100000U, 4U));
+	/* outer non-cacheable: write-back bypasses the PL310 here too */
+	set_section(0x081U, BSP_DDR_WB);
+	CHECK(mmu_section_set_ddr_outer_noncacheable(0x08100000U));
+	CHECK(!mmu_range_is_write_back(0x08100000U, 4U));
+}
+
 /* The pool holds the one split the Z2 mailbox page needs. The app transport
  * lives in cacheable memory, so no other section is ever split: a second
  * section is refused and left as the BSP mapped it, and the split section
@@ -294,6 +327,41 @@ static void test_outer_nc_section(void)
 	CHECK(mmu_section_set_ddr_outer_noncacheable(0x0c100000U));
 	CHECK(mmu_page_test_l1[0x0c1U] == (0x0c100000U | 0x14de6U));
 	hook_calls = 0U;
+	mmu_page_set_change_hook(NULL);
+}
+
+static void test_nc_alias(void)
+{
+	const uint32_t va = 0x60000000U, pa = 0x00200000U;
+	const uint32_t want = pa | BSP_NONCACHE;
+
+	mmu_page_set_change_hook(record_hook);
+	hook_calls = 0U;
+	mmu_page_test_l1[va >> 20] = va | BSP_STRONG;
+	set_section(pa >> 20, BSP_DDR_WB);
+	CHECK(mmu_section_alias_ddr_noncacheable(va, pa));
+	CHECK(mmu_page_test_l1[va >> 20] == want);
+	CHECK(mmu_page_test_l1[pa >> 20] == (pa | BSP_DDR_WB)); /* identity kept */
+	CHECK(hook_calls == 1U && hook_section == (va >> 20) && hook_descriptor == want &&
+	      hook_pages == NULL);
+	/* again: already there, nothing to do */
+	hook_calls = 0U;
+	CHECK(mmu_section_alias_ddr_noncacheable(va, pa));
+	CHECK(hook_calls == 0U);
+
+	/* refused, nothing changes: a VA section in use, a PA section that is
+	 * not the BSP's write-back mapping, unaligned addresses */
+	mmu_page_test_l1[(va >> 20) + 1U] = (va + 0x100000U) | BSP_DDR_WB;
+	set_section((pa >> 20) + 1U, BSP_DDR_WB);
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x100000U, pa + 0x100000U));
+	CHECK(mmu_page_test_l1[(va >> 20) + 1U] == ((va + 0x100000U) | BSP_DDR_WB));
+	mmu_page_test_l1[(va >> 20) + 2U] = (va + 0x200000U) | BSP_STRONG;
+	set_section((pa >> 20) + 2U, BSP_NONCACHE);
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x200000U, pa + 0x200000U));
+	CHECK(mmu_page_test_l1[(va >> 20) + 2U] == ((va + 0x200000U) | BSP_STRONG));
+	CHECK(!mmu_section_alias_ddr_noncacheable(va + 0x1000U, pa));
+	CHECK(!mmu_section_alias_ddr_noncacheable(va, pa + 0x1000U));
+	CHECK(hook_calls == 0U);
 	mmu_page_set_change_hook(NULL);
 }
 
@@ -420,9 +488,11 @@ int main(void)
 	test_uncached_sections_are_accepted_as_is();
 	test_split_one_page();
 	test_repeat_and_second_page();
+	test_range_is_write_back();
 	test_pool_holds_one_split_only();
 	test_outer_nc_section();
 	test_outer_nc_section_refusals();
+	test_nc_alias();
 	test_normal_nc_section();
 	test_normal_nc_section_refusals();
 	printf("%d checks, %d failures\n", checks, failures);

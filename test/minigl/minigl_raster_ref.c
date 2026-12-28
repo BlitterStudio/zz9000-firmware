@@ -325,9 +325,8 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
     uint32_t count;
 
     if (!buffers || !buffers->color || !buffers->depth || !buffers->vertices ||
-        !buffers->texture_staging || !buffers->texture_pool || !buffers->width ||
-        !buffers->height || buffers->width > ZZ9K_MINIGL_MAX_WIDTH ||
-        buffers->height > ZZ9K_MINIGL_MAX_HEIGHT) {
+        !buffers->texture_staging || !buffers->texture_pool ||
+        !minigl_target_size_valid(buffers->width, buffers->height)) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
@@ -369,9 +368,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
 {
     MiniGLRasterBuffers buffers;
 
-    if (!width || !height || width > ZZ9K_MINIGL_MAX_WIDTH ||
-        height > ZZ9K_MINIGL_MAX_HEIGHT || width > UINT16_MAX || height > UINT16_MAX ||
-        !ready()) {
+    if (!minigl_target_size_valid(width, height) || !ready()) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
@@ -885,7 +882,8 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
             depth_value = g_depth_bits == 24U ? endpoint :
                 (uint32_t)((double)endpoint * 65535.0 / 16777215.0 + 0.5);
         } else {
-            ranged_depth = ((float)g_state.depth_near + z * ((float)g_state.depth_far - g_state.depth_near)) / 16777215.0f;
+            ranged_depth = (float)g_state.depth_near / 16777215.0f +
+                           z * (((float)g_state.depth_far - g_state.depth_near) / 16777215.0f);
             ranged_depth = clamp01(ranged_depth + g_state.depth_offset + polygon_offset);
             depth_value = (uint32_t)(ranged_depth * depth_max() + 0.5f);
             if (depth_value > depth_max()) depth_value = depth_max();
@@ -1393,9 +1391,9 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         edge_span(&c, &a, py, area, &left, &right);
         edge_span(&a, &b, py, area, &left, &right);
         for (x = left; x <= right; ++x) {
-            wa = edge(&b, &c, x + 0.5f, py) / area;
-            wb = edge(&c, &a, x + 0.5f, py) / area;
-            wc = edge(&a, &b, x + 0.5f, py) / area;
+            wa = edge(&b, &c, x + 0.5f, py) * (1.0f / area);
+            wb = edge(&c, &a, x + 0.5f, py) * (1.0f / area);
+            wc = edge(&a, &b, x + 0.5f, py) * (1.0f / area);
             float denominator;
             float z;
             float u0;

@@ -8,11 +8,12 @@
  * produced a result, or -1 if it could not run so the caller falls back to the
  * software reference. Verify calls set *valid (1 = valid signature).
  *
- * The context wraps the SDK board handle plus persistent shared scratch
- * buffers: zz9k_alloc_shared/zz9k_free_shared are a full mailbox round trip
- * each, so per-operation allocation would multiply the documented ~6 ms call
- * latency by the buffer count. Scratch uses exact aligned HOST_WINDOW growth
- * and is released by zz9k_offload_close.
+ * The context wraps the SDK board handle plus one persistent shared slab,
+ * sized for every key exchange and ECDSA P-256 verification:
+ * zz9k_alloc_shared/zz9k_free_shared are a mailbox round trip each. Larger
+ * operations grow that slab on Zorro III and use a slab of their own, freed
+ * when they return, on Zorro II, where every CPU-visible SDK client shares a
+ * small host-window heap. zz9k_offload_close releases the slab.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */

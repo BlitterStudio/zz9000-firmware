@@ -734,11 +734,13 @@ static void paint_reference_op(uint16_t *frame, const RixTriangle *triangle,
                 case REF_SOLID:
                     *pixel = color565;
                     break;
+                /* The masked components keep the destination's RGB565
+                 * bits: green is bits 10:5, blue bits 4:0. */
                 case REF_MASK_G:
-                    *pixel = (uint16_t)((*pixel & 0x00ffU) | (color565 & 0xff00U));
+                    *pixel = (uint16_t)((*pixel & ~0x07e0U) | (color565 & 0x07e0U));
                     break;
                 case REF_MASK_B:
-                    *pixel = (uint16_t)((*pixel & 0xff00U) | (color565 & 0x00ffU));
+                    *pixel = (uint16_t)((*pixel & ~0x001fU) | (color565 & 0x001fU));
                     break;
                 case REF_BLEND_LM:
                     *pixel = blend_lightmap_over(*pixel);
@@ -895,9 +897,10 @@ static int build_lm(RixTriangle *triangles, size_t *count)
     return add_triangle(triangles, count, &v0, &v1, &v2);
 }
 
-/* ef-mask: two disjoint byte-asymmetric triangles drawn with byte-granular
- * write masks.  The first keeps only the G color-mask bit (RGB565 high
- * byte, strobes 2'b10), the second only B (low byte, strobes 2'b01). */
+/* ef-mask: two disjoint byte-asymmetric triangles drawn with partial colour
+ * masks.  The first writes only green, the second only blue; red and the
+ * other component keep the destination's value, and the pixel is written
+ * whole (strobes 2'b11). */
 static int build_maskblend(RixTriangle *triangles, size_t *count)
 {
     RixVertex g0 = vertex(220.0f, 140.0f, 0.5f, 0x848284ffU, 0.0f, 0.0f);
@@ -975,6 +978,68 @@ static int build_probe(RixTriangle *triangles, size_t *count)
     return add_triangle(triangles, count, &t0, &t1, &t2) &&
            add_triangle(triangles, count, &b0, &b1, &b2) &&
            add_triangle(triangles, count, &l0, &l1, &l2);
+}
+
+/*
+ * ef-band: the ef-probe and ef-s4 geometry over two flat triangles that cover
+ * the target right of x = 16 (the testbench samples the clear colour at the
+ * left edge), drawn the way minigl_rix_backend.c draws a target above
+ * RasterIX's 20-bit pixel index: in bands of BAND_ROWS rows, each with its
+ * own resolution, colour and depth addresses and MEMSET, and every triangle
+ * moved into the bands its box reaches by rix_band_triangle.  The frame
+ * must equal the analytic reference of the whole-target descriptors: a
+ * wrong band address, offset, box clip or edge-function advance shifts,
+ * mirrors or cracks rows at the band edges (y = 160 and 320, top-down).
+ */
+#define BAND_SCENE 99U
+#define BAND_ROWS 160U
+
+static int build_band(RixTriangle *triangles, size_t *count)
+{
+    RixVertex a0 = vertex(16.0f, 0.0f, 0.5f, 0xffffffffU, 0.0f, 0.0f);
+    RixVertex a1 = vertex(640.0f, 0.0f, 0.5f, 0xffffffffU, 0.0f, 0.0f);
+    RixVertex a2 = vertex(16.0f, 480.0f, 0.5f, 0xffffffffU, 0.0f, 0.0f);
+    RixVertex b0 = vertex(640.0f, 0.0f, 0.5f, 0xff00ffffU, 0.0f, 0.0f);
+    RixVertex b1 = vertex(640.0f, 480.0f, 0.5f, 0xff00ffffU, 0.0f, 0.0f);
+    RixVertex b2 = vertex(16.0f, 480.0f, 0.5f, 0xff00ffffU, 0.0f, 0.0f);
+
+    return add_triangle(triangles, count, &a0, &a1, &a2) &&
+           add_triangle(triangles, count, &b0, &b1, &b2) &&
+           build_s4(triangles, count) && build_probe(triangles, count);
+}
+
+static int emit_banded_frame(RixCmdWriter *writer, const RixTriangle *triangles,
+                             size_t triangle_count, const EfFrameConfig *config)
+{
+    uint32_t top;
+
+    for (top = 0U; top < config->height; top += BAND_ROWS) {
+        uint16_t offset = (uint16_t)(config->height - top - BAND_ROWS);
+        uint32_t byte_offset = top * config->width * 2U;
+        RixTriangle band;
+        size_t index;
+
+        if (!rix_cmd_resolution(writer, config->width, BAND_ROWS) ||
+            !rix_cmd_clear_color(writer, config->clear_color) ||
+            !rix_cmd_clear_depth(writer, config->clear_depth) ||
+            !rix_cmd_buffer_address(writer, RIX_REG_COLOR_BUFFER_ADDR,
+                                    config->color_addr + byte_offset) ||
+            !rix_cmd_buffer_address(writer, RIX_REG_DEPTH_BUFFER_ADDR,
+                                    config->depth_addr + byte_offset) ||
+            !rix_cmd_framebuffer(writer, RIX_FRAMEBUFFER_MEMSET |
+                                  RIX_FRAMEBUFFER_COLOR |
+                                  RIX_FRAMEBUFFER_DEPTH,
+                                  (uint32_t)config->width * BAND_ROWS)) {
+            return 0;
+        }
+        for (index = 0U; index < triangle_count; ++index) {
+            if (rix_band_triangle(&band, &triangles[index], offset, BAND_ROWS) &&
+                !rix_cmd_triangle(writer, band.words, RIX_TRIANGLE_WORDS)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /*
@@ -1490,10 +1555,10 @@ static int emit_lightmap_pass(RixCmdWriter *writer, const RixTriangle *triangles
     return 1;
 }
 
-/* ef-mask: draw with a byte-granular color mask.  mask_g keeps only the G
- * bit (RGB565 high byte, per-lane strobes 2'b10), mask_b only B (low byte,
- * 2'b01).  Blending and logic ops stay off, so this isolates the masked
- * write path. */
+/* ef-mask: draw with a partial colour mask.  mask_g writes only green,
+ * mask_b only blue; the fragment pipeline reads the destination for the
+ * other components and the pixel is written whole.  Blending and logic ops
+ * stay off, so this isolates the masked write path. */
 static int emit_masked_triangles(RixCmdWriter *writer, const RixTriangle *triangles,
                                  size_t first, size_t triangle_count,
                                  uint8_t mask_g, uint8_t mask_b)
@@ -2131,6 +2196,8 @@ static int generate_scene(const char *directory, const char *name,
     } else if (scene == 12U) {
         valid_scene = build_lm(triangles, &triangle_count) &&
                       build_lm_xor(triangles, &triangle_count);
+    } else if (scene == BAND_SCENE) {
+        valid_scene = build_band(triangles, &triangle_count);
     } else if (scene >= TP_FIRST_SCENE && scene < TP_FIRST_SCENE + TP_SCENE_COUNT) {
         valid_scene = 1;
     } else {
@@ -2142,7 +2209,11 @@ static int generate_scene(const char *directory, const char *name,
     scene_triangle_count = triangle_count;
 
     rix_cmd_init(&writer, raw, sizeof(raw));
-    if (scene >= TP_FIRST_SCENE) {
+    if (scene == BAND_SCENE) {
+        valid_scene = setup_state(&writer, 0) &&
+                      emit_banded_frame(&writer, triangles, triangle_count, &config) &&
+                      write_reference(directory, name, CLEAR_RGBA, 0);
+    } else if (scene >= TP_FIRST_SCENE) {
         /* No reference frame: compared against the pre-change RTL frames. */
         valid_scene = emit_tp_scene(&writer, scene, &config);
     } else if (scene == 7U) {
@@ -2221,7 +2292,8 @@ int main(int argc, char **argv)
         !generate_scene(argv[1], "ef-texenv", 8U) ||
         !generate_scene(argv[1], "ef-mask", 10U) ||
         !generate_scene(argv[1], "ef-blendbe", 11U) ||
-        !generate_scene(argv[1], "ef-logicbe", 12U)) {
+        !generate_scene(argv[1], "ef-logicbe", 12U) ||
+        !generate_scene(argv[1], "ef-band", BAND_SCENE)) {
         return 1;
     }
     for (unsigned int index = 0U; index < TP_SCENE_COUNT; ++index) {

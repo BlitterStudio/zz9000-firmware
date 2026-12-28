@@ -30,6 +30,17 @@ typedef struct ZZ9KBoard {
   uint32_t firmware_version;
 } ZZ9KBoard;
 
+#define ZZ9K_BOARD_PROBED  0x01U /* the SDK magic register was read */
+#define ZZ9K_BOARD_HAS_SDK 0x02U /* SDK magic matched; version and AX are known */
+#define ZZ9K_BOARD_HAS_AX  0x04U /* AX hardware presence strap is set */
+
+typedef struct ZZ9KBoardInfo {
+  ZZ9KBoard board;
+  uint32_t flags;
+} ZZ9KBoardInfo;
+
+typedef void (*ZZ9KBoardVisitor)(void *user, const ZZ9KBoardInfo *info);
+
 typedef struct ZZ9KModuleStatus {
   uint32_t id;
   uint32_t version;
@@ -159,6 +170,10 @@ int zz9k_service_advertised_by_caps(uint32_t service_id,
                                     uint32_t capability_bits);
 
 int zz9k_find_board(ZZ9KBoard *board);
+/* AmigaOS only. Visit AutoConfig matches in Zorro III then Zorro II order,
+ * without opening a mailbox. The record is valid for the duration of the
+ * callback. An empty list succeeds; skipped probes have no flags. */
+int zz9k_visit_boards(ZZ9KBoardVisitor visit, void *user);
 int zz9k_open(ZZ9KContext **ctx);
 int zz9k_attach_mailbox(ZZ9KContext **ctx, const ZZ9KBoard *board,
                         volatile ZZ9KMailboxDescriptor *mailbox,

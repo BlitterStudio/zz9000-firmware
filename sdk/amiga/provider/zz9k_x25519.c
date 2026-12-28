@@ -3,9 +3,10 @@
  *
  * A minimal KEYMGMT holds a 32-byte X25519 key (private scalar and/or public
  * u-coordinate), and a KEYEXCH performs the ECDH derive. The derive routes
- * through zz9k_prov_x25519(), which offloads to the ZZ9000 when available and
- * otherwise uses the SDK's portable software reference (the same code the
- * firmware was validated against). Public keys are derived from the private
+ * through zz9k_prov_x25519(), which offloads to the ZZ9000 when available.
+ * On the Amiga a failed offload falls back to AmiSSL's default provider; on
+ * the host the SDK's portable software reference (the code the firmware was
+ * validated against) runs instead. Public keys are derived from the private
  * scalar on import so key objects are self-consistent.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -16,6 +17,7 @@
 #include <openssl/core_names.h>
 #include <openssl/params.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include "zz9k-crypto-soft.h"
@@ -28,23 +30,65 @@
 /* The Curve25519 base point u = 9. */
 static const unsigned char zz9k_x25519_basepoint[ZZ9K_X25519_KEYLEN] = { 9 };
 
+#if defined(ZZ9K_PROVIDER_OFFLOAD) || defined(ZZ9K_TEST_DEFAULT_FALLBACK)
+/* out = scalar * point through the default provider, as an X25519 derive.
+ * Key generation passes the base point, so the same call yields the public
+ * key. "provider=default" is forced so the fetch cannot come back into this
+ * provider. Like the P-256 fallback in zz9k_ecdsa.c, this uses AmiSSL's own
+ * X25519 rather than the SDK software reference, which is not trusted inside
+ * the base-relative amissl.library build. */
+static int zz9k_x25519_default(unsigned char out[ZZ9K_X25519_KEYLEN],
+                               const unsigned char scalar[ZZ9K_X25519_KEYLEN],
+                               const unsigned char point[ZZ9K_X25519_KEYLEN],
+                               ZZ9K_PROV_CTX *provctx)
+{
+  OSSL_LIB_CTX *libctx =
+      (OSSL_LIB_CTX *)(provctx != NULL ? provctx->libctx : NULL);
+  EVP_PKEY *mine;
+  EVP_PKEY *theirs;
+  EVP_PKEY_CTX *dctx = NULL;
+  size_t outlen = ZZ9K_X25519_KEYLEN;
+  int rc = 0;
+
+  mine = EVP_PKEY_new_raw_private_key_ex(libctx, "X25519", "provider=default",
+                                         scalar, ZZ9K_X25519_KEYLEN);
+  theirs = EVP_PKEY_new_raw_public_key_ex(libctx, "X25519", "provider=default",
+                                          point, ZZ9K_X25519_KEYLEN);
+  if (mine == NULL || theirs == NULL) {
+    goto done;
+  }
+  dctx = EVP_PKEY_CTX_new_from_pkey(libctx, mine, "provider=default");
+  if (dctx == NULL || EVP_PKEY_derive_init(dctx) <= 0 ||
+      EVP_PKEY_derive_set_peer(dctx, theirs) <= 0 ||
+      EVP_PKEY_derive(dctx, out, &outlen) <= 0 ||
+      outlen != ZZ9K_X25519_KEYLEN) {
+    goto done;
+  }
+  rc = 1;
+done:
+  EVP_PKEY_CTX_free(dctx);
+  EVP_PKEY_free(theirs);
+  EVP_PKEY_free(mine);
+  return rc;
+}
+#endif /* ZZ9K_PROVIDER_OFFLOAD || ZZ9K_TEST_DEFAULT_FALLBACK */
+
 int zz9k_prov_x25519(unsigned char out[32], const unsigned char scalar[32],
                      const unsigned char point[32], ZZ9K_PROV_CTX *provctx)
 {
 #ifdef ZZ9K_PROVIDER_OFFLOAD
-  /* On the Amiga the key exchange always runs on the hardware — X25519 is
-   * only advertised when the firmware has its capability flag (see
-   * zz9k_query_operation). A failed offload FAILS the operation instead of
-   * falling back to the portable software reference: that code is not
-   * trusted inside the base-relative amissl.library build (see the AEAD hook
-   * for the full story), and a failed handshake beats a silently wrong one.
-   * On the host ZZ9K_PROVIDER_OFFLOAD is undefined and the software
-   * reference below is what the parity tests cover. */
-  if (!ZZ9K_PROV_CAN_OFFLOAD(provctx, ZZ9K_SERVICE_FLAG_CRYPTO_X25519)) {
-    return 0;
+  /* X25519 is only advertised when the firmware has its capability flag (see
+   * zz9k_query_operation). When the card cannot finish the operation, for
+   * example after a mailbox timeout, the default provider computes it, so a
+   * card fault costs speed instead of the TLS connection. zz9k_offload.c
+   * writes the reason to the debug output. */
+  if (ZZ9K_PROV_CAN_OFFLOAD(provctx, ZZ9K_SERVICE_FLAG_CRYPTO_X25519) &&
+      zz9k_offload_x25519(provctx->sdk_ctx, out, scalar, point) > 0) {
+    return 1;
   }
-  return zz9k_offload_x25519(provctx->sdk_ctx, out, scalar, point) > 0 ? 1
-                                                                       : 0;
+  return zz9k_x25519_default(out, scalar, point, provctx);
+#elif defined(ZZ9K_TEST_DEFAULT_FALLBACK)
+  return zz9k_x25519_default(out, scalar, point, provctx);
 #else
   (void)provctx;
   return zz9k_soft_x25519(out, scalar, point);

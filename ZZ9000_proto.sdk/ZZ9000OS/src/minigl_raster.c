@@ -6,11 +6,15 @@
 #include "mw_types.h"
 #include "mw_state.h"
 #include "mw_draw.h"
+#include "mw_texture.h"
 #include "minigl_profile.h"
+#include "minigl_vec.h"
 #include "rix_cmd.h"
 
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -23,8 +27,6 @@
 #define MAX_TEXTURES ZZ9K_MINIGL_MAX_TEXTURES
 #define VERTEX_CACHE_SIZE 128U
 #define MATRIX_STACK_DEPTH 32U
-#define RASTER_MAX_WIDTH 1024U
-#define RASTER_MAX_HEIGHT 768U
 #define RAST_SUBPIX_SHIFT 8
 #define RAST_SUBPIX_ONE   (1 << RAST_SUBPIX_SHIFT)
 #define RAST_SUBPIX_HALF  (RAST_SUBPIX_ONE / 2)
@@ -110,16 +112,19 @@ typedef struct TextureLevel {
     uint32_t size;
     uint16_t width;
     uint16_t height;
+    uint16_t depth; /* slices of a 3D level, 1 otherwise */
     uint16_t format;
     uint16_t internal_format;
     uint8_t internal_rgb;
     uint8_t klass; /* ZZ9K_MGL_TEXCLASS_* */
+    uint8_t framebuffer;
     struct TextureLevel *next;
 } TextureLevel;
 
 /* One texture name, or one face of a cube-map name: a cube map is six
  * entries with the same id and faces 0..5 (+X -X +Y -Y +Z -Z).  Sampler state
- * is kept on every entry. */
+ * is kept on every entry.  A 3D texture is one entry whose levels hold their
+ * slices one after another; only the extended path samples it. */
 typedef struct Texture {
     uint32_t id;
     TextureLevel levels[ZZ9K_MINIGL_MAX_MIP_LEVELS];
@@ -133,18 +138,24 @@ typedef struct Texture {
     uint8_t last_level;
     uint8_t face;
     uint8_t cube;
+    uint8_t volume;
+    uint8_t border_nonzero;
     uint32_t base_level;
     uint32_t max_level;
     float min_lod;
     float max_lod;
     float max_aniso;
+    uint32_t border_color;
+    /* A rectangle of level 0 in texture_pool that is behind the RasterIX
+     * pages (minigl_raster_card_texels); card_w 0 when none. */
+    uint16_t card_x, card_y, card_w, card_h;
 } Texture;
 
 typedef struct Vertex {
-    float x;
-    float y;
-    float z;
-    float w;
+    union {
+        struct { float x, y, z, w; };
+        float clip[4];
+    };
     /* Pre-projection scratch.  project() writes inv_w/sx/sy/sz from the clip
      * coordinates; until then no stage reads them.  A wire-v9 draw with user
      * clip planes enabled (g_user_clip_mask != 0) parks the homogeneous eye
@@ -206,21 +217,58 @@ static int g_cube_rix;
 /* Set while a cube draw is only checked: nothing is recorded (cube_draw_dry). */
 static int g_cube_dry;
 
-static MiniGLRasterBuffers g_buffers;
+/* TextureLevel links and the bound sampler pointers point into this object.
+ * Switch the pointer, never copy or rebuild the tables. The backend owns the
+ * page map, ring, fences and the target's current hardware representation. */
+struct MiniGLRasterContext {
+    MiniGLRixBackend rix;
+    MiniGLRixPlatform platform;
+    int platform_set;
+    MiniGLRasterBuffers buffers;
+    Texture textures[MAX_TEXTURES];
+    Texture default_texture;
+    uint32_t card_stale; /* textures with a card rectangle */
+    TextureLevel *allocations;
+    uint32_t used;
+    uint16_t lookup[MAX_TEXTURES * 2U];
+    uint32_t bound[MAX_TMU];
+    Texture *bound_info[MAX_TMU];
+    uint32_t *surface;
+    int rgb565, z16, abandoned;
+    uint32_t error;
+    MiniGLRasterDirtyRegion dirty;
+    int dirty_valid;
+    uint32_t cpu_round_trips, cpu_reason;
+    int cpu_frame;
+    uint32_t draws_hardware, draws_software, fallback_reason;
+    uint32_t last_hardware, last_software, last_fallback;
+    MiniGLRasterRixDiagnostics diagnostics;
+};
+
+static MiniGLRasterContext g_standalone;
+static MiniGLRasterContext *g_raster = &g_standalone;
+#define g_buffers            (g_raster->buffers)
+#define g_rix                (g_raster->rix)
+#define g_textures           (g_raster->textures)
+#define g_card_stale         (g_raster->card_stale)
+#define g_default_texture    (g_raster->default_texture)
+#define g_texture_allocations (g_raster->allocations)
+#define g_texture_used       (g_raster->used)
+#define g_texture_lookup     (g_raster->lookup)
+#define g_bound_texture      (g_raster->bound)
+#define g_bound_texture_info (g_raster->bound_info)
+#define g_error              (g_raster->error)
+#define g_dirty              (g_raster->dirty)
+#define g_dirty_valid        (g_raster->dirty_valid)
+
+/* Transforms and assembly scratch are shared, rebuilt by the wire state sync. */
 static ZZ9KMiniGLPacketSetState g_state;
 static uint8_t g_state_valid;
-static Texture g_textures[MAX_TEXTURES];
-static Texture g_default_texture;
-static TextureLevel *g_texture_allocations;
-static uint32_t g_texture_used;
-static uint16_t g_texture_lookup[MAX_TEXTURES * 2U];
 static Vertex g_vertex_cache[VERTEX_CACHE_SIZE];
 static uint32_t g_vertex_cache_index[VERTEX_CACHE_SIZE];
 static uint32_t g_vertex_cache_epoch[VERTEX_CACHE_SIZE];
 static uint32_t g_draw_epoch;
 static uint16_t g_draw_attr_code;
-static uint32_t g_bound_texture[MAX_TMU];
-static Texture *g_bound_texture_info[MAX_TMU];
 static float g_matrix[4][16];
 static uint8_t g_matrix_valid[4];
 static float g_mvp[16];
@@ -237,7 +285,8 @@ static inline int matrix_is_identity(const float *m)
 }
 static uint8_t g_depth_bits;
 static float g_polygon_offset_units;
-static float g_polygon_depth_scale;
+static float g_polygon_depth_scale; /* the depth range as fractions: its length */
+static float g_depth_base;          /* and its near end */
 #if defined(__ARM_NEON)
 static int g_mvp_neon_ok;
 #endif
@@ -248,6 +297,7 @@ static unsigned g_user_clip_mask;
 typedef struct ExtUnit {
     uint8_t active;       /* enabled with a texture that can be sampled */
     uint8_t cube;
+    uint8_t volume;       /* a 3D texture, sampled at (s, t, r) */
     uint8_t mip;          /* the chain is complete and the min filter uses it */
     uint8_t lod_needed;   /* the footprint changes the result */
     uint8_t sampler_ext;  /* sampler state the legacy path does not implement */
@@ -258,7 +308,7 @@ typedef struct ExtUnit {
     uint8_t args_rgb;     /* RGB and alpha combine arguments that are read */
     uint8_t args_alpha;
     unsigned first, last; /* level range: base level .. max level */
-    uint16_t min_filter, mag_filter, wrap_s, wrap_t;
+    uint16_t min_filter, mag_filter, wrap_s, wrap_t, wrap_r;
     float lod_bias, min_lod, max_lod, max_aniso;
     const Texture *face[6];
 } ExtUnit;
@@ -274,6 +324,9 @@ static struct {
  * texture coordinates. */
 static const float *g_wire_extra;
 static const float *g_wire_base;
+static const mw_blend_state *g_wire_blend;
+static const uint8_t *g_wire_weights;
+static uint32_t g_wire_blend_stride;
 static uint32_t g_flat_spec_front, g_flat_spec_back;
 
 /* Charges the clip stage once per primitive_triangle start.  Points and
@@ -329,19 +382,13 @@ void minigl_raster_set_wire_v9_state(const struct mw_state *state)
     g_mw_state = state;
 }
 
-static uint32_t g_error;
-static MiniGLRasterDirtyRegion g_dirty;
-static int g_dirty_valid;
 static MiniGLRasterTraceHook g_trace_hook;
 static MiniGLRasterFailStopTargetFn g_rix_fail_stop_target_handler;
 static void *g_rix_fail_stop_target_context;
 static MiniGLRasterCpuFallbackTargetFn g_rix_cpu_fallback_target_handler;
 static void *g_rix_cpu_fallback_target_context;
-static MiniGLRixBackend g_rix;
-static MiniGLRixPlatform g_rix_platform;
-static int g_rix_platform_set;
-static uint8_t *g_private_texture_pool;
-static uint32_t g_private_texture_pool_bytes;
+#define g_rix_platform (g_raster->platform)
+#define g_rix_platform_set (g_raster->platform_set)
 static MiniGLRasterTexturePoolGrowFn g_texture_pool_grow;
 static void *g_texture_pool_grow_context;
 /* Positive while assemble emits setup triangles, negative on capacity failure. */
@@ -351,30 +398,34 @@ static int g_rix_collecting;
  * CPU path computes only for the extended draw (g_ext.active), and
  * flat shading takes both colours from the provoking vertex. */
 static int g_rix_secondary;
-static uint32_t g_frame_draws_hardware = 0U;
-static uint32_t g_frame_draws_software = 0U;
-static uint32_t g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
-static uint32_t g_last_frame_draws_hardware = 0U;
-static uint32_t g_last_frame_draws_software = 0U;
-static uint32_t g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
+#define g_frame_draws_hardware      (g_raster->draws_hardware)
+#define g_frame_draws_software      (g_raster->draws_software)
+#define g_frame_fallback_reason     (g_raster->fallback_reason)
+#define g_last_frame_draws_hardware (g_raster->last_hardware)
+#define g_last_frame_draws_software (g_raster->last_software)
+#define g_last_frame_fallback_reason (g_raster->last_fallback)
 static uint32_t g_logged_fallback_mask = 0U;
 static uint32_t g_rix_logged_rejects;
 static int g_context_backend_logged = 0;
 
 /* These track ownership independently of backend fail-stop, which clears its
  * own surface flag before the CPU can safely recover the target. */
-static uint32_t *g_rix_surface;
-static int g_rix_surface_rgb565;
-static int g_rix_depth_z16;
-static MiniGLRasterRixDiagnostics g_rix_diagnostics;
+#define g_rix_surface (g_raster->surface)
+#define g_rix_surface_rgb565 (g_raster->rgb565)
+#define g_rix_depth_z16 (g_raster->z16)
+#define g_rix_diagnostics (g_raster->diagnostics)
 
-/* A CPU fallback drains and converts the whole shared target.  Finish that
- * hand-off once, then keep the frame on CPU; bouncing after every primitive
- * would cost a full target READ/format conversion per draw. */
-#define MINIGL_RIX_CPU_FALLBACKS_PER_FRAME 1U
-static uint32_t g_rix_cpu_fallbacks;
-static uint32_t g_rix_cpu_reason;
-static int g_rix_cpu_frame;
+/* A CPU draw while RasterIX owns the target drains it and converts the
+ * whole target to the CPU's format, and the next RasterIX draw converts it
+ * back.  That round trip moves the target through memory twice, about
+ * 30 Mpix/s, while the CPU draws at 1 to 10 Mpix/s, so after a CPU draw the
+ * frame goes back to RasterIX.  A frame that keeps alternating stays on the
+ * CPU after this many round trips, which bounds what the conversions can
+ * cost it. */
+#define MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME 8U
+#define g_rix_cpu_round_trips (g_raster->cpu_round_trips)
+#define g_rix_cpu_reason (g_raster->cpu_reason)
+#define g_rix_cpu_frame (g_raster->cpu_frame)
 
 /* Bitwise equality of two 4-byte-aligned blocks whose size is a multiple of
  * four: the per-draw state sync compares ~120 and ~64 bytes several times
@@ -515,6 +566,9 @@ static void update_mvp(void)
 #if defined(__ARM_NEON)
     g_mvp_neon_ok = matrix_neon_ok(g_mvp);
 #endif
+    /* RasterIX fog needs to know whether the clip w stands for the eye
+     * distance (minigl_rix_backend_set_projection). */
+    minigl_rix_backend_set_projection(&g_rix, g_matrix[0], g_matrix[1]);
 }
 static int mode_ok(uint16_t mode) { return mode < 4U; }
 static uint32_t pixels(void) { return (uint32_t)g_buffers.width * g_buffers.height; }
@@ -525,19 +579,50 @@ static int target_is_rgb565_only(const MiniGLRasterBuffers *buffers)
 static uint32_t depth_bytes_per_pixel(void) { return g_depth_bits == 16U ? 2U : 3U; }
 static uint32_t depth_max(void) { return g_depth_bits == 16U ? 0xffffU : 0xffffffU; }
 static int ready(void);
-void minigl_raster_set_texture_pool(uint8_t *pool, uint32_t bytes,
-                                    MiniGLRasterTexturePoolGrowFn grow,
-                                    void *grow_context)
+void minigl_raster_set_texture_grow_handler(MiniGLRasterTexturePoolGrowFn grow,
+                                            void *grow_context)
 {
-    g_private_texture_pool = pool;
-    g_private_texture_pool_bytes = bytes;
     g_texture_pool_grow = grow;
     g_texture_pool_grow_context = grow_context;
 }
 
 /* Set when the engines were stopped from outside; applies to the backend
  * state of that moment only. */
-static int g_rix_abandoned;
+#define g_rix_abandoned (g_raster->abandoned)
+
+MiniGLRasterContext *minigl_raster_create_context(void)
+{
+    MiniGLRasterContext *context = calloc(1, sizeof(*context));
+
+    /* Standalone callers can supply a platform before creating a context.
+     * The card installs each owner's platform and storage during creation. */
+    if (context && g_standalone.platform_set) {
+        context->platform = g_standalone.platform;
+        context->platform_set = 1;
+    }
+    return context;
+}
+
+int minigl_raster_select_context(MiniGLRasterContext *context)
+{
+    if (context && context->rix.available && !context->rix.error) {
+        struct rix_drv *driver = &context->rix.driver;
+
+        /* Fences are retired, but the other owner changed the FIFO's free
+         * space and possibly the display byte order. The next command list
+         * starts with a fresh target and state header. */
+        driver->fifo_vacancy_estimate = 0U;
+        if (context->rix.platform.dma_ready)
+            (void)minigl_platform_dma_claim();
+        if (!rix_drv_set_color_byte_swap(driver, driver->color_byte_swap))
+            return 0;
+    }
+    g_raster = context ? context : &g_standalone;
+    g_mw_state = NULL;
+    g_state_valid = 0U;
+    memset(g_matrix_valid, 0, sizeof(g_matrix_valid));
+    return 1;
+}
 
 /* 8 contexts x (3 colour + 1 depth buffer) plus quarantined targets. Entries
  * leave through a RasterIX handoff, a replacing clear or the buffer's free
@@ -548,8 +633,14 @@ static struct { uintptr_t address; size_t bytes; } g_rix_cpu_dirty[RIX_CPU_DIRTY
  * can discard; replacing clears are disabled so every handoff cleans. */
 static int g_rix_cpu_dirty_overflow;
 
+static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
+                            const uint32_t **rgba, uint16_t *width, uint16_t *height);
+static void card_settle_all(void);
+
 void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
 {
+    /* The pages are read back while this backend still knows them. */
+    card_settle_all();
     if (platform == NULL) {
         /* Do not retain callbacks or card-pool addresses owned by a destroyed
          * context.  A surviving context must explicitly register its platform
@@ -565,11 +656,14 @@ void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
         return;
     }
     g_rix_platform = *platform;
+    g_rix_platform.level_source = rix_level_source;
     g_rix_platform_set = 1;
     /* A new platform is a new backend: an earlier abandon must not let its
      * teardown skip waiting for work submitted from now on. */
     g_rix_abandoned = 0;
     minigl_rix_backend_reinit(&g_rix, &g_rix_platform);
+    /* Reinitializing cleared what the backend knew of the matrices. */
+    minigl_rix_backend_set_projection(&g_rix, g_matrix[0], g_matrix[1]);
 }
 
 /* The Z16/565 -> CPU conversions rewrite the first two bytes of every pixel in
@@ -607,7 +701,7 @@ static void rix_cpu_dirty_note(const void *buffer, size_t bytes)
 
 static void rix_cpu_dirty_note_current(void)
 {
-    if (!minigl_rix_backend_available(&g_rix))
+    if (g_buffers.cpu_only || !minigl_rix_backend_available(&g_rix))
         return;
     if (g_buffers.stencil_address == 0U || !target_is_rgb565_only(&g_buffers))
         rix_cpu_dirty_note(g_buffers.color, pixels() * 2U);
@@ -648,29 +742,55 @@ static int rix_target_is_rgb565(void)
     return g_rix_surface_rgb565 && g_rix_surface == g_buffers.color;
 }
 
+/* Called for a CPU draw before it makes the target CPU-visible. */
+static void rix_cpu_round_trip_note(void)
+{
+    if (rix_target_is_rgb565() &&
+        ++g_rix_cpu_round_trips >= MINIGL_RIX_CPU_ROUND_TRIPS_PER_FRAME)
+        g_rix_cpu_frame = 1;
+}
+
+/* Swaps the two bytes of each of `count` 16-bit depth values in place: the
+ * CPU's big-endian Z16 and RasterIX's little-endian one.  Two values a word. */
+static void depth_swap16(uint8_t *depth, uint32_t count)
+{
+    uint32_t words = count / 2U, word;
+
+    for (; words != 0U; --words, depth += 4U) {
+        memcpy(&word, depth, sizeof(word));
+        word = ((word & 0x00ff00ffU) << 8U) | ((word >> 8U) & 0x00ff00ffU);
+        memcpy(depth, &word, sizeof(word));
+    }
+    if (count & 1U) {
+        uint8_t high = depth[0];
+
+        depth[0] = depth[1];
+        depth[1] = high;
+    }
+}
+
 static int rix_prepare_depth(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (g_rix_depth_z16)
         return 1;
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t high = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = high;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = 0U; index < pixels(); ++index) {
-            uint32_t value = ((uint32_t)depth[index * 3U] << 16U) |
-                             ((uint32_t)depth[index * 3U + 1U] << 8U) |
-                             depth[index * 3U + 2U];
-            uint16_t z16 = (uint16_t)(value >> 8U);
+        /* Big-endian Z24 to little-endian Z16, the top 16 bits, in place
+         * from the start: each pixel's two bytes are read before its
+         * output, which lies at or below them, is written. */
+        const uint8_t *in = depth;
+        uint8_t *out = depth;
+        uint32_t n;
 
-            depth[index * 2U] = (uint8_t)z16;
-            depth[index * 2U + 1U] = (uint8_t)(z16 >> 8U);
+        for (n = count; n != 0U; --n, in += 3, out += 2) {
+            uint8_t high = in[0], low = in[1];
+
+            out[0] = low;
+            out[1] = high;
         }
     }
     if (g_rix.platform.cache_clean != NULL)
@@ -683,8 +803,8 @@ static int rix_prepare_depth(void)
 
 static int rix_make_cpu_depth_visible(void)
 {
-    size_t index;
     uint8_t *depth = g_buffers.depth;
+    uint32_t count = pixels();
 
     if (!g_rix_depth_z16)
         return 1;
@@ -692,21 +812,24 @@ static int rix_make_cpu_depth_visible(void)
         g_rix.platform.cache_invalidate(g_rix.platform.context, (uintptr_t)depth,
                                         pixels() * 2U);
     if (g_depth_bits == 16U) {
-        for (index = 0U; index < pixels(); ++index) {
-            uint8_t low = depth[index * 2U];
-
-            depth[index * 2U] = depth[index * 2U + 1U];
-            depth[index * 2U + 1U] = low;
-        }
+        depth_swap16(depth, count);
     } else {
-        for (index = pixels(); index != 0U; --index) {
-            uint16_t z16 = (uint16_t)depth[(index - 1U) * 2U] |
-                           (uint16_t)((uint16_t)depth[(index - 1U) * 2U + 1U] << 8U);
-            uint32_t value = (uint32_t)z16 << 8U;
+        /* Little-endian Z16 to big-endian Z24 (the value shifted up 8), in
+         * place from the end so no output overwrites an unread input. */
+        const uint8_t *in = depth + (size_t)count * 2U;
+        uint8_t *out = depth + (size_t)count * 3U;
+        uint32_t n;
 
-            depth[(index - 1U) * 3U] = (uint8_t)(value >> 16U);
-            depth[(index - 1U) * 3U + 1U] = (uint8_t)(value >> 8U);
-            depth[(index - 1U) * 3U + 2U] = (uint8_t)value;
+        for (n = count; n != 0U; --n) {
+            uint8_t low, high;
+
+            in -= 2;
+            out -= 3;
+            low = in[0];
+            high = in[1];
+            out[0] = high;
+            out[1] = low;
+            out[2] = 0U;
         }
     }
     g_rix_depth_z16 = 0;
@@ -754,6 +877,14 @@ static int rix_make_cpu_visible_now(void)
     if (!rix_target_is_rgb565())
         return !g_rix_depth_z16 ||
             (minigl_rix_backend_drain(&g_rix) && rix_make_cpu_depth_visible());
+    /* The backend marks its surface RGB565 when it submits. A clear that
+     * replaces both targets adopts them (rix_adopt_cleared_targets) while
+     * it is only recorded, so a healthy engine can still say otherwise:
+     * submit the recorded work first. A failed drain leaves the mark clear
+     * and takes the fail-stop path below, as before. */
+    if (!minigl_rix_backend_surface_is_rgb565(&g_rix) &&
+        minigl_rix_backend_available(&g_rix))
+        (void)minigl_rix_backend_drain(&g_rix);
     if (!minigl_rix_backend_surface_is_rgb565(&g_rix)) {
         if (g_rix_fail_stop_target_handler == NULL ||
             !g_rix_fail_stop_target_handler(g_rix_fail_stop_target_context,
@@ -841,6 +972,11 @@ int minigl_raster_target_ready(uintptr_t color_address)
     return minigl_rix_backend_target_ready(&g_rix, color_address);
 }
 
+int minigl_raster_engine_failed(void)
+{
+    return g_rix.error != 0U;
+}
+
 int minigl_raster_wait_target(uintptr_t color_address)
 {
     if (!ready())
@@ -869,7 +1005,7 @@ int minigl_raster_present_is_rgb565(void)
 
 void minigl_raster_frame_boundary(void)
 {
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
 }
@@ -970,6 +1106,15 @@ void minigl_raster_target_rotate(void)
     g_buffers.color = NULL;
 }
 
+int minigl_raster_suspend_direct_target(void)
+{
+    if (!rix_make_cpu_depth_visible())
+        return 0;
+    rix_cpu_dirty_note(g_buffers.depth, pixels() * 2U);
+    minigl_raster_target_rotate();
+    return 1;
+}
+
 void minigl_raster_target_retire(void)
 {
     minigl_raster_target_rotate();
@@ -985,7 +1130,13 @@ int minigl_raster_buffer_to_rgba(uint32_t *rgba, size_t pixels)
 {
     if (!ready() || rgba == NULL)
         return 0;
-    if (!minigl_rix_backend_make_cpu_visible(&g_rix, rgba, pixels))
+    /* The caller tracks this inactive buffer's layout independently of the
+     * rasterizer's current surface. Convert it without changing that surface. */
+    int surface_rgb565 = minigl_rix_backend_surface_is_rgb565(&g_rix);
+    minigl_rix_backend_discard_target(&g_rix, 1);
+    int ok = minigl_rix_backend_make_cpu_visible(&g_rix, rgba, pixels);
+    minigl_rix_backend_discard_target(&g_rix, surface_rgb565);
+    if (!ok)
         return 0;
     rix_cpu_dirty_note(rgba, pixels * 2U);
     return 1;
@@ -1026,6 +1177,7 @@ int minigl_raster_quiesce(void)
     if (result)
         result = minigl_rix_backend_drain(&g_rix);
     if (result) {
+        card_settle_all();
         minigl_rix_backend_reset(&g_rix);
         minigl_raster_set_rix_platform(NULL);
     }
@@ -1051,8 +1203,11 @@ static int rix_cpu_visible(void)
     return minigl_raster_finish();
 }
 
+/* Every draw of the CPU rasterizer asks here first, so this is where the
+ * texels it samples are brought up to date. */
 static int rix_cpu_draw_permitted(void)
 {
+    card_settle_all();
     if (g_buffers.stencil_address == 0U)
         return 1;
     g_error |= RASTER_ERR_REQUIRED_HARDWARE;
@@ -1063,6 +1218,30 @@ static int rix_cpu_draw_permitted(void)
 void minigl_raster_set_trace_hook(MiniGLRasterTraceHook hook)
 {
     g_trace_hook = hook;
+}
+
+/* CPU pixels between two runs of the progress hook: at the CPU path's
+ * slowest, about 1 Mpix/s, some 60 runs a second. */
+#define RASTER_PROGRESS_PIXELS 16384U
+
+static MiniGLRasterProgressHook g_progress_hook;
+static uint32_t g_progress_pixels;
+
+void minigl_raster_set_progress_hook(MiniGLRasterProgressHook hook)
+{
+    g_progress_hook = hook;
+}
+
+/* Counts pixels the CPU is about to draw: a triangle's row, a line, a
+ * point. */
+static inline void raster_progress(uint32_t pixels)
+{
+    g_progress_pixels += pixels;
+    if (g_progress_pixels >= RASTER_PROGRESS_PIXELS) {
+        g_progress_pixels = 0U;
+        if (g_progress_hook != NULL)
+            g_progress_hook();
+    }
 }
 
 static void mark_dirty(int x0, int y0, int x1, int y1)
@@ -1098,7 +1277,7 @@ int minigl_raster_take_dirty_region(MiniGLRasterDirtyRegion *region)
 
 static int ready(void)
 {
-    return g_buffers.color && g_buffers.depth && g_buffers.vertices &&
+    return g_buffers.color && (g_buffers.depth || g_buffers.cpu_only) && g_buffers.vertices &&
            g_buffers.texture_staging && g_buffers.texture_pool &&
            g_buffers.width && g_buffers.height;
 }
@@ -1107,17 +1286,18 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
 {
     uint32_t count;
 
-    if (!buffers || !buffers->color || !buffers->depth || !buffers->vertices ||
-        !buffers->texture_staging || !buffers->texture_pool || !buffers->width ||
-        !buffers->height || buffers->width > RASTER_MAX_WIDTH ||
-        buffers->height > RASTER_MAX_HEIGHT) {
+    if (!buffers || !buffers->color || (!buffers->depth && !buffers->cpu_only) ||
+        !buffers->vertices || !buffers->texture_staging || !buffers->texture_pool ||
+        (buffers->cpu_only ?
+         (!buffers->width || !buffers->height || buffers->width > MW_MAX_DIMENSION ||
+          buffers->height > MW_MAX_DIMENSION) :
+         !minigl_target_size_valid(buffers->width, buffers->height))) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
     count = (uint32_t)buffers->width * buffers->height;
     if (buffers->stencil_address != 0U &&
         (!minigl_raster_stencil_supported() ||
-         !minigl_raster_stencil_geometry_valid(buffers->width, buffers->height) ||
          (buffers->stencil_address & (MINIGL_RIX_TEXTURE_PAGE_BYTES - 1U)) != 0U ||
          count > buffers->stencil_bytes ||
          count - 1U > UINT32_MAX - buffers->stencil_address))
@@ -1133,7 +1313,8 @@ int minigl_raster_configure_buffers(const MiniGLRasterBuffers *buffers)
          (count > buffers->color_bytes / 2U ||
           g_rix_cpu_fallback_target_handler == NULL) :
          count > buffers->color_bytes / sizeof(*buffers->color)) ||
-        count > buffers->depth_bytes / 3U || !buffers->vertices_bytes ||
+        (buffers->depth && count > buffers->depth_bytes / (buffers->cpu_only ? 2U : 3U)) ||
+        !buffers->vertices_bytes ||
         !buffers->texture_staging_bytes || !buffers->texture_pool_bytes) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
@@ -1164,6 +1345,7 @@ void minigl_raster_release_buffers(void)
     g_rix_surface_rgb565 = 0;
     g_rix_depth_z16 = 0;
     memset(g_textures, 0, sizeof(g_textures));
+    g_card_stale = 0U;
     memset(&g_default_texture, 0, sizeof(g_default_texture));
     g_texture_allocations = NULL;
     g_texture_used = 0U;
@@ -1192,13 +1374,6 @@ int minigl_raster_take_required_hardware_error(void)
     return rejected;
 }
 
-int minigl_raster_stencil_geometry_valid(uint32_t width, uint32_t height)
-{
-    return width != 0U && height != 0U &&
-           width <= RASTER_MAX_WIDTH && height <= RASTER_MAX_HEIGHT &&
-           width <= 0x7ffU && height <= 0x7ffU && width * height <= 0xfffffU;
-}
-
 int minigl_raster_stencil_supported(void)
 {
     return g_rix.available && !g_rix.error && g_rix.driver.stencil_bits == RIX_STENCIL_BITS;
@@ -1208,9 +1383,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
 {
     MiniGLRasterBuffers buffers;
 
-    if (!width || !height || width > ZZ9K_MINIGL_MAX_WIDTH ||
-        height > ZZ9K_MINIGL_MAX_HEIGHT || width > UINT16_MAX || height > UINT16_MAX ||
-        !ready()) {
+    if (!minigl_target_size_valid(width, height) || !ready()) {
         g_error |= RASTER_ERR_MEMORY;
         return 0;
     }
@@ -1226,7 +1399,7 @@ int minigl_raster_configure(uint32_t width, uint32_t height)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     buffers = g_buffers;
     buffers.width = (uint16_t)width;
@@ -1239,6 +1412,7 @@ void minigl_raster_reset(void)
     if (g_buffers.stencil_address != 0U && !minigl_raster_drain())
         return;
     (void)minigl_raster_finish();
+    card_settle_all();
     minigl_rix_backend_reset(&g_rix);
     g_error = 0U;
     g_frame_draws_hardware = 0U;
@@ -1250,7 +1424,7 @@ void minigl_raster_reset(void)
     g_logged_fallback_mask = 0U;
     g_rix_logged_rejects = 0U;
     g_context_backend_logged = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     minigl_raster_init();
 }
@@ -1284,6 +1458,143 @@ static Texture *texture(uint32_t id)
 {
     if (!id) return &g_default_texture;
     return texture_face(id, 0U);
+}
+
+static void card_forget(Texture *texture_info)
+{
+    if (texture_info->card_w != 0U) {
+        texture_info->card_w = 0U;
+        --g_card_stale;
+    }
+}
+
+/* Reads the pages back into the rectangle the copy is behind on. */
+static void card_settle(uint32_t id)
+{
+    Texture *texture_info = g_card_stale != 0U ? texture(id) : NULL;
+    const TextureLevel *image;
+
+    if (texture_info == NULL || texture_info->card_w == 0U)
+        return;
+    image = &texture_info->levels[0];
+    if (!minigl_rix_backend_read_565(&g_rix, id, texture_info->card_x, texture_info->card_y,
+            texture_info->card_w, texture_info->card_h,
+            (uint32_t *)(g_buffers.texture_pool + image->offset) +
+                (size_t)texture_info->card_y * image->width + texture_info->card_x,
+            image->width))
+        g_error |= RASTER_ERR_TEXTURE;
+    card_forget(texture_info);
+}
+
+static void card_settle_all(void)
+{
+    unsigned index;
+
+    /* Name 0 is not in the table: it is the default texture. */
+    card_settle(0U);
+    for (index = 0U; g_card_stale != 0U && index < MAX_TEXTURES; ++index)
+        if (g_textures[index].valid && g_textures[index].card_w != 0U)
+            card_settle(g_textures[index].id);
+}
+
+int minigl_raster_card_texels(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
+                              uint16_t height, const uint8_t *source, size_t pitch)
+{
+    Texture *texture_info = ready() ? texture(id) : NULL;
+    const TextureLevel *image;
+    unsigned level;
+
+    if (texture_info == NULL || texture_info->cube || texture_info->volume)
+        return 0;
+    for (level = 1U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS; ++level)
+        if (texture_info->levels[level].size != 0U)
+            return 0;
+    image = &texture_info->levels[0];
+    if (image->size == 0U || !image->internal_rgb || image->framebuffer ||
+        width > image->width || height > image->height ||
+        xoffset > image->width - width || yoffset > image->height - height)
+        return 0;
+    if (texture_info->card_w != 0U &&
+        (xoffset > texture_info->card_x || yoffset > texture_info->card_y ||
+         (uint32_t)xoffset + width < (uint32_t)texture_info->card_x + texture_info->card_w ||
+         (uint32_t)yoffset + height < (uint32_t)texture_info->card_y + texture_info->card_h))
+        card_settle(id);
+    g_rix.release_hook = card_settle;
+    uint64_t direct_began = mwts_begin();
+    if (!minigl_rix_backend_write_565(&g_rix, id, xoffset, yoffset, width, height, source,
+                                      pitch))
+        return 0;
+    mwts_end(MWTS_DIRECT, direct_began);
+    if (texture_info->card_w == 0U)
+        ++g_card_stale;
+    texture_info->card_x = xoffset;
+    texture_info->card_y = yoffset;
+    texture_info->card_w = width;
+    texture_info->card_h = height;
+    return 1;
+}
+
+static int card_copy(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
+                     uint16_t height, uint32_t *out, uint32_t stride)
+{
+    const Texture *texture_info;
+    const TextureLevel *image;
+    uint16_t row;
+
+    card_settle(id);
+    texture_info = texture(id);
+    if (texture_info == NULL)
+        return 0;
+    image = &texture_info->levels[0];
+    if (image->size == 0U || width > image->width || height > image->height ||
+        xoffset > image->width - width || yoffset > image->height - height)
+        return 0;
+    for (row = 0U; row < height; ++row)
+        memcpy(out + (size_t)row * stride,
+               (const uint32_t *)(g_buffers.texture_pool + image->offset) +
+                   (size_t)(yoffset + row) * image->width + xoffset,
+               (size_t)width * sizeof(uint32_t));
+    return 1;
+}
+
+int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t id, uint16_t xoffset,
+                            uint16_t yoffset, uint16_t width, uint16_t height, uint32_t *out,
+                            uint32_t stride)
+{
+    MiniGLRasterContext *current = g_raster;
+    int copied;
+
+    /* Only tables and memory are read, so the pointer is all that changes. */
+    g_raster = context != NULL ? context : &g_standalone;
+    copied = card_copy(id, xoffset, yoffset, width, height, out, stride);
+    g_raster = current;
+    return copied;
+}
+
+/* MiniGLRixLevelSourceFn: the backend builds tiles and reduced images from the
+ * levels kept here, which hold RGBA8 texels as uploaded. */
+static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
+                            const uint32_t **rgba, uint16_t *width, uint16_t *height)
+{
+    int cube = face != MINIGL_RIX_FACE_2D;
+    const Texture *info;
+    const TextureLevel *image;
+
+    (void)context;
+    if (!cube)
+        card_settle(id);
+    info = cube ? texture_face(id, face) : texture(id);
+    /* A cube map's first face is found under its name alone too. */
+    if (info == NULL || info->volume || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+        (!cube && info->cube))
+        return 0;
+    image = &info->levels[level];
+    if (image->size == 0U)
+        return 0;
+    *rgba = (const uint32_t *)(g_buffers.texture_pool + image->offset);
+    *width = image->width;
+    *height = image->height;
+    return 1;
 }
 
 static void texture_index(uint32_t id, uint32_t face, uint16_t entry)
@@ -1342,6 +1653,8 @@ static Texture *texture_create_face(uint32_t id, uint32_t face)
                 g_textures[index].wrap_s = first->wrap_s;
                 g_textures[index].wrap_t = first->wrap_t;
                 g_textures[index].wrap_r = first->wrap_r;
+                g_textures[index].border_color = first->border_color;
+                g_textures[index].border_nonzero = first->border_nonzero;
                 g_textures[index].base_level = first->base_level;
                 g_textures[index].max_level = first->max_level;
                 g_textures[index].min_lod = first->min_lod;
@@ -1377,8 +1690,6 @@ static int texture_pool_ensure(uint32_t minimum_bytes, uint32_t used_bytes)
                              used_bytes, &g_buffers.texture_pool,
                              &g_buffers.texture_pool_bytes))
         return 0;
-    g_private_texture_pool = g_buffers.texture_pool;
-    g_private_texture_pool_bytes = g_buffers.texture_pool_bytes;
     return minimum_bytes <= g_buffers.texture_pool_bytes;
 }
 
@@ -1486,37 +1797,47 @@ static uint32_t unpack_texel(uint16_t format, const uint8_t *data, uint32_t inde
     }
 }
 
-static int wrap_coord(int value, uint16_t length, uint16_t wrap)
+static inline float sample_coord(float value, uint16_t wrap)
 {
-    if (wrap == GL_REPEAT) {
-        if ((length & (length - 1U)) == 0U) return (int)((unsigned)value & (length - 1U));
-        value %= (int)length;
-        return value < 0 ? value + length : value;
-    }
-    return value < 0 ? 0 : value >= (int)length ? (int)length - 1 : value;
+    if (wrap != GL_REPEAT) return clamp01(value);
+    /* At 2^23 and above a float has no fractional bits. Keep the integer
+     * conversion in fast_floorf in range even for large projected UVs. */
+    return fabsf(value) < 8388608.0f ? value - fast_floorf(value) : 0.0f;
+}
+
+static inline uint32_t upper_tap(uint32_t i, uint16_t size, uint16_t wrap)
+{
+    return i == size ? (wrap == GL_REPEAT ? 0U : size - 1U) : i;
+}
+
+static inline uint32_t mix_texel_channel(uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                                         float x, float y, unsigned shift)
+{
+    float left = channel(a, shift), right = channel(b, shift);
+    float lower_left = channel(c, shift), lower_right = channel(d, shift);
+    float top = left + (right - left) * x;
+    float bot = lower_left + (lower_right - lower_left) * x;
+    return (uint32_t)(top + (bot - top) * y + 0.5f);
 }
 
 static inline uint32_t mix_texel(uint32_t a, uint32_t b, uint32_t c, uint32_t d, float x, float y)
 {
-    float ra = (float)(a >> 24), ga = (float)((a >> 16) & 0xffU), ba = (float)((a >> 8) & 0xffU), aa = (float)(a & 0xffU);
-    float rb = (float)(b >> 24), gb = (float)((b >> 16) & 0xffU), bb = (float)((b >> 8) & 0xffU), ab = (float)(b & 0xffU);
-    float rc = (float)(c >> 24), gc = (float)((c >> 16) & 0xffU), bc = (float)((c >> 8) & 0xffU), ac = (float)(c & 0xffU);
-    float rd = (float)(d >> 24), gd = (float)((d >> 16) & 0xffU), bd = (float)((d >> 8) & 0xffU), ad = (float)(d & 0xffU);
+    return (mix_texel_channel(a, b, c, d, x, y, 24U) << 24) |
+           (mix_texel_channel(a, b, c, d, x, y, 16U) << 16) |
+           (mix_texel_channel(a, b, c, d, x, y, 8U) << 8) |
+           mix_texel_channel(a, b, c, d, x, y, 0U);
+}
 
-    float r_top = ra + (rb - ra) * x, r_bot = rc + (rd - rc) * x;
-    float g_top = ga + (gb - ga) * x, g_bot = gc + (gd - gc) * x;
-    float b_top = ba + (bb - ba) * x, b_bot = bc + (bd - bc) * x;
-    float a_top = aa + (ab - aa) * x, a_bot = ac + (ad - ac) * x;
-
-    uint32_t r = (uint32_t)(r_top + (r_bot - r_top) * y + 0.5f);
-    uint32_t g = (uint32_t)(g_top + (g_bot - g_top) * y + 0.5f);
-    uint32_t bl = (uint32_t)(b_top + (b_bot - b_top) * y + 0.5f);
-    uint32_t al = (uint32_t)(a_top + (a_bot - a_top) * y + 0.5f);
-
-    return (r << 24) | (g << 16) | (bl << 8) | al;
+static inline uint32_t mix_lum_alpha(uint32_t a, uint32_t b, uint32_t c, uint32_t d, float x, float y)
+{
+    return mix_texel_channel(a, b, c, d, x, y, 24U) * 0x01010100U |
+           mix_texel_channel(a, b, c, d, x, y, 0U);
 }
 
 typedef struct TextureGradient { float dudx, dvdx, dudy, dvdy; } TextureGradient;
+
+static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t filter,
+                                 uint16_t wrap_s, uint16_t wrap_t, float s, float t);
 
 static uint32_t sample_level(const Texture *texture_info, unsigned level, uint16_t filter, float u, float v)
 {
@@ -1527,21 +1848,30 @@ static uint32_t sample_level(const Texture *texture_info, unsigned level, uint16
     int x;
     int y;
     uint32_t x0, x1, y0, y1;
-    if (texture_info->wrap_s == GL_REPEAT) u -= fast_floorf(u); else u = clamp01(u);
-    if (texture_info->wrap_t == GL_REPEAT) v -= fast_floorf(v); else v = clamp01(v);
+    if (texture_info->wrap_s == MW_GL_CLAMP_TO_BORDER || texture_info->wrap_t == MW_GL_CLAMP_TO_BORDER)
+        return ext_level_sample(texture_info, level, filter, texture_info->wrap_s,
+                                 texture_info->wrap_t, u, v);
+    /* Normalized coordinates include 1 even for repeat after rounding. */
     if (filter != GL_LINEAR)
-        return texels[(uint32_t)wrap_coord((int)(u * image->width), image->width, texture_info->wrap_s) +
-                      (uint32_t)wrap_coord((int)(v * image->height), image->height, texture_info->wrap_t) * image->width];
+        return texels[upper_tap((uint32_t)(u * image->width), image->width, texture_info->wrap_s) +
+                      upper_tap((uint32_t)(v * image->height), image->height, texture_info->wrap_t) * image->width];
     sample_x = u * image->width - 0.5f;
     sample_y = v * image->height - 0.5f;
-    x = (int)fast_floorf(sample_x);
-    y = (int)fast_floorf(sample_y);
-    x0 = (uint32_t)wrap_coord(x, image->width, texture_info->wrap_s);
-    x1 = (uint32_t)wrap_coord(x + 1, image->width, texture_info->wrap_s);
-    y0 = (uint32_t)wrap_coord(y, image->height, texture_info->wrap_t) * image->width;
-    y1 = (uint32_t)wrap_coord(y + 1, image->height, texture_info->wrap_t) * image->width;
+    x = sample_x < 0.0f ? -1 : (int)sample_x;
+    y = sample_y < 0.0f ? -1 : (int)sample_y;
+    x0 = x < 0 ? (texture_info->wrap_s == GL_REPEAT ? image->width - 1U : 0U) : (uint32_t)x;
+    x1 = upper_tap((uint32_t)(x + 1), image->width, texture_info->wrap_s);
+    y0 = y < 0 ? (texture_info->wrap_t == GL_REPEAT ? image->height - 1U : 0U) : (uint32_t)y;
+    y1 = upper_tap((uint32_t)(y + 1), image->height, texture_info->wrap_t);
+    y0 *= image->width;
+    y1 *= image->width;
+    sample_x -= (float)x;
+    sample_y -= (float)y;
+    if (image->klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA)
+        return mix_lum_alpha(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
+                             sample_x, sample_y);
     return mix_texel(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
-                     sample_x - (float)x, sample_y - (float)y);
+                     sample_x, sample_y);
 }
 static inline uint16_t base_min_filter(uint16_t filter)
 {
@@ -1558,6 +1888,10 @@ static uint32_t sample(const Texture *texture_info, float u, float v, const Text
     float threshold;
     unsigned level;
     uint16_t filter;
+    if (texture_info->wrap_s != MW_GL_CLAMP_TO_BORDER && texture_info->wrap_t != MW_GL_CLAMP_TO_BORDER) {
+        u = sample_coord(u, texture_info->wrap_s);
+        v = sample_coord(v, texture_info->wrap_t);
+    }
     if (!mip_filter(min_filter) && min_filter == mag_filter)
         return sample_level(texture_info, 0U, min_filter, u, v);
     if (!gradient) {
@@ -1594,6 +1928,9 @@ static uint32_t sample(const Texture *texture_info, float u, float v, const Text
         unsigned next = level < texture_info->last_level ? level + 1U : level;
         uint32_t a = sample_level(texture_info, level, filter, u, v);
         uint32_t b = sample_level(texture_info, next, filter, u, v);
+        if (texture_info->levels[level].klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA &&
+            texture_info->levels[next].klass == ZZ9K_MGL_TEXCLASS_LUM_ALPHA)
+            return mix_lum_alpha(a, b, a, b, lambda - level, 0.0f);
         return mix_texel(a, b, a, b, lambda - level, 0.0f);
     }
 }
@@ -1604,7 +1941,7 @@ static inline uint32_t modulate(uint32_t left, uint32_t right)
     uint8x8_t vl = vreinterpret_u8_u32(vdup_n_u32(left));
     uint8x8_t vr = vreinterpret_u8_u32(vdup_n_u32(right));
     uint16x8_t prod = vmull_u8(vl, vr);
-    uint8x8_t res = vrshrn_n_u16(prod, 8);
+    uint8x8_t res = vraddhn_u16(prod, vrshrq_n_u16(prod, 8));
     return vget_lane_u32(vreinterpret_u32_u8(res), 0);
 #else
     return rgba(mul8(channel(left, 24U), channel(right, 24U)),
@@ -1614,13 +1951,40 @@ static inline uint32_t modulate(uint32_t left, uint32_t right)
 #endif
 }
 
-static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, uint32_t env_color, int internal_rgb)
+#if defined(MINIGL_HOST_TEST)
+/* For test/minigl_neon, which runs the NEON branch. */
+uint32_t minigl_raster_test_modulate(uint32_t left, uint32_t right)
+{
+    return modulate(left, right);
+}
+#endif
+
+/* REPLACE takes the fragment alpha for textures whose stored alpha is the
+ * class's 1, not data: RGB and LUMINANCE. */
+static inline int replace_keeps_alpha(const TextureLevel *level)
+{
+    return level->internal_rgb || level->klass == ZZ9K_MGL_TEXCLASS_LUMINANCE;
+}
+
+/* The classic environments by the class of the base level (GL 1.x table
+ * 3.22).  An ALPHA texel is stored (1, 1, 1, A), so MODULATE already keeps the
+ * fragment colour; REPLACE, BLEND and ADD take it explicitly.  DECAL is
+ * undefined for ALPHA and keeps the stored texel.  REPLACE keeps the fragment
+ * alpha for RGB and LUMINANCE textures, whose stored alpha is 1. */
+static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, uint32_t env_color,
+                            const TextureLevel *level)
 {
     uint8_t alpha = channel(incoming, 0U);
     uint8_t texel_alpha = channel(texel, 0U);
+    if (level->klass == ZZ9K_MGL_TEXCLASS_ALPHA) {
+        if (mode == GL_REPLACE)
+            return (incoming & 0xffffff00U) | texel_alpha;
+        if (mode == GL_TEXTURE_ENV_BLEND || mode == GL_ADD)
+            return (incoming & 0xffffff00U) | mul8(alpha, texel_alpha);
+    }
     switch (mode) {
     case GL_MODULATE: return modulate(incoming, texel);
-    case GL_REPLACE: return internal_rgb ? (texel & 0xffffff00U) | channel(incoming, 0U) : texel;
+    case GL_REPLACE: return replace_keeps_alpha(level) ? (texel & 0xffffff00U) | alpha : texel;
     case GL_DECAL:
         return rgba((uint8_t)(mul8(channel(texel, 24U), texel_alpha) + mul8(channel(incoming, 24U), (uint8_t)(255U - texel_alpha))),
                     (uint8_t)(mul8(channel(texel, 16U), texel_alpha) + mul8(channel(incoming, 16U), (uint8_t)(255U - texel_alpha))),
@@ -1636,19 +2000,14 @@ static uint32_t texture_env(uint16_t mode, uint32_t incoming, uint32_t texel, ui
     }
 }
 
-static uint32_t apply_textures(float u0, float v0, float u1, float v1, uint32_t color,
-                               const TextureGradient *gradients)
+static inline uint32_t apply_texture(unsigned unit, float u, float v, uint32_t color,
+                                     const TextureGradient *gradient)
 {
-    Texture *texture_info;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-        texture_info = g_bound_texture_info[0];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[0], color, sample(texture_info, u0, v0, gradients ? &gradients[0] : NULL), g_state.tex_env_color[0], texture_info->levels[0].internal_rgb);
-    }
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
-        texture_info = g_bound_texture_info[1];
-        if (texture_info && texture_info->levels[0].size)
-            color = texture_env(g_state.tex_env_mode[1], color, sample(texture_info, u1, v1, gradients ? &gradients[1] : NULL), g_state.tex_env_color[1], texture_info->levels[0].internal_rgb);
+    if (g_state.enabled_flags & (unit ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0)) {
+        const Texture *tex = g_bound_texture_info[unit];
+        if (tex && tex->levels[0].size)
+            color = texture_env(g_state.tex_env_mode[unit], color, sample(tex, u, v, gradient),
+                                g_state.tex_env_color[unit], &tex->levels[0]);
     }
     return color;
 }
@@ -1688,89 +2047,105 @@ static int compare(uint32_t function, uint32_t left, uint32_t right)
     }
 }
 
-static uint8_t factor(uint16_t function, uint8_t source, uint8_t destination,
-                      uint8_t source_alpha, uint8_t destination_alpha)
+/* A blend factor for all four channels at once, one byte each in the
+ * colour's layout.  The alpha byte is what the same function gives the
+ * alpha channel, so a colour function and the separate alpha function
+ * each take their own bytes from it. */
+static inline uint32_t factor4(uint16_t function, uint32_t source, uint32_t destination)
 {
+    uint32_t source_alpha = (source & 0xffU) * 0x01010101U;
+    uint32_t destination_alpha = (destination & 0xffU) * 0x01010101U;
+
     switch (function) {
     case GL_ZERO: return 0U;
-    case GL_ONE: return 255U;
+    case GL_ONE: return 0xffffffffU;
     case GL_SRC_ALPHA: return source_alpha;
-    case GL_ONE_MINUS_SRC_ALPHA: return (uint8_t)(255U - source_alpha);
+    case GL_ONE_MINUS_SRC_ALPHA: return ~source_alpha;
     case GL_DST_ALPHA: return destination_alpha;
-    case GL_ONE_MINUS_DST_ALPHA: return (uint8_t)(255U - destination_alpha);
+    case GL_ONE_MINUS_DST_ALPHA: return ~destination_alpha;
     case GL_SRC_COLOR: return source;
-    case GL_ONE_MINUS_SRC_COLOR: return (uint8_t)(255U - source);
+    case GL_ONE_MINUS_SRC_COLOR: return ~source;
     case GL_DST_COLOR: return destination;
-    case GL_ONE_MINUS_DST_COLOR: return (uint8_t)(255U - destination);
+    case GL_ONE_MINUS_DST_COLOR: return ~destination;
     case GL_SRC_ALPHA_SATURATE: {
-        uint8_t inv_dst = (uint8_t)(255U - destination_alpha);
-        return source_alpha < inv_dst ? source_alpha : inv_dst;
+        uint32_t inverse = 255U - (destination & 0xffU);
+        uint32_t alpha = source & 0xffU;
+
+        return (alpha < inverse ? alpha : inverse) * 0x01010101U;
     }
     default: return 0U;
     }
 }
 
-static uint8_t blend_equation(uint16_t equation, uint8_t source, uint8_t destination,
-                              uint8_t source_factor, uint8_t destination_factor)
+/* Apply mul8 independently to bytes 0 and 2, using two 16-bit products. */
+static inline uint32_t mul8_pair(uint32_t color, uint32_t factor)
 {
-    switch (equation) {
-    case GL_FUNC_ADD:
-        return satadd(mul8(source, source_factor), mul8(destination, destination_factor));
-    case GL_MIN:
-        return source < destination ? source : destination;
-    case GL_MAX:
-        return source > destination ? source : destination;
-    case GL_FUNC_SUBTRACT: {
-        int value = (int)mul8(source, source_factor) - (int)mul8(destination, destination_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    case GL_FUNC_REVERSE_SUBTRACT: {
-        int value = (int)mul8(destination, destination_factor) - (int)mul8(source, source_factor);
-        return value > 0 ? (uint8_t)value : 0U;
-    }
-    default:
-        return 0U;
-    }
+    uint32_t p = (color & 0x00ff00ffU) * factor + 0x00800080U;
+    p += (p >> 8) & 0x00ff00ffU;
+    return (p >> 8) & 0x00ff00ffU;
 }
 
+/* Runs `expr` on each channel: s and d are the source and destination
+ * bytes, sf and df their factors. */
+#define BLEND_BYTES(expr) \
+    do { \
+        unsigned shift_; \
+        for (shift_ = 0U; shift_ < 32U; shift_ += 8U) { \
+            uint8_t s = (uint8_t)(source >> shift_), d = (uint8_t)(destination >> shift_); \
+            uint8_t sf = (uint8_t)(source_factor >> shift_); \
+            uint8_t df = (uint8_t)(destination_factor >> shift_); \
+            (void)sf; (void)df; \
+            out |= (uint32_t)(uint8_t)(expr) << shift_; \
+        } \
+    } while (0)
+
+/* GL blending of a source over a destination colour, 8 bits a channel.
+ * The factors are computed for all channels at once, the alpha byte with
+ * the separate alpha functions (GL_SRC_ALPHA_SATURATE is 1 for alpha). */
 static uint32_t blend(uint32_t source, uint32_t destination)
 {
-    const unsigned shifts[3] = {24U, 16U, 8U};
-    uint8_t out[4];
-    uint8_t source_alpha = channel(source, 0U);
-    uint8_t destination_alpha = channel(destination, 0U);
-    unsigned index;
-    if (g_state.blend_equation == GL_MIN || g_state.blend_equation == GL_MAX) {
-        for (index = 0U; index < 3U; ++index) {
-            uint8_t source_channel = channel(source, shifts[index]);
-            uint8_t destination_channel = channel(destination, shifts[index]);
-            out[index] = g_state.blend_equation == GL_MIN ?
-                (source_channel < destination_channel ? source_channel : destination_channel) :
-                (source_channel > destination_channel ? source_channel : destination_channel);
-        }
-        out[3] = g_state.blend_equation == GL_MIN ?
-            (source_alpha < destination_alpha ? source_alpha : destination_alpha) :
-            (source_alpha > destination_alpha ? source_alpha : destination_alpha);
-        return rgba(out[0], out[1], out[2], out[3]);
-    }
+    uint32_t source_factor = 0U, destination_factor = 0U, out = 0U;
+    uint16_t equation = g_state.blend_equation;
 
-    for (index = 0U; index < 3U; ++index) {
-        uint8_t source_channel = channel(source, shifts[index]);
-        uint8_t destination_channel = channel(destination, shifts[index]);
-        out[index] = blend_equation(g_state.blend_equation, source_channel, destination_channel,
-                                    factor(g_state.blend_src, source_channel, destination_channel,
-                                           source_alpha, destination_alpha),
-                                    factor(g_state.blend_dst, source_channel, destination_channel,
-                                           source_alpha, destination_alpha));
+    if (equation == GL_FUNC_ADD &&
+        g_state.blend_src == GL_SRC_ALPHA && g_state.blend_src_alpha == GL_SRC_ALPHA &&
+        g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA && g_state.blend_dst_alpha == GL_ONE_MINUS_SRC_ALPHA) {
+        uint32_t alpha = source & 0xffU, inverse = 255U - alpha;
+        /* Each rounded product is at most its factor, so the sums fit in bytes. */
+        uint32_t even = mul8_pair(source, alpha) + mul8_pair(destination, inverse);
+        uint32_t odd = mul8_pair(source >> 8, alpha) + mul8_pair(destination >> 8, inverse);
+        return even | (odd << 8);
     }
-    out[3] = blend_equation(g_state.blend_equation, source_alpha, destination_alpha,
-                            g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 255U :
-                                factor(g_state.blend_src_alpha, source_alpha, destination_alpha,
-                                       source_alpha, destination_alpha),
-                            factor(g_state.blend_dst_alpha, source_alpha, destination_alpha,
-                                   source_alpha, destination_alpha));
-    return rgba(out[0], out[1], out[2], out[3]);
+    if (equation != GL_MIN && equation != GL_MAX) {
+        source_factor = (factor4(g_state.blend_src, source, destination) & 0xffffff00U) |
+            (g_state.blend_src_alpha == GL_SRC_ALPHA_SATURATE ? 0xffU :
+             factor4(g_state.blend_src_alpha, source, destination) & 0xffU);
+        destination_factor = (factor4(g_state.blend_dst, source, destination) & 0xffffff00U) |
+            (factor4(g_state.blend_dst_alpha, source, destination) & 0xffU);
+    }
+    switch (equation) {
+    case GL_FUNC_ADD:
+        BLEND_BYTES(satadd(mul8(s, sf), mul8(d, df)));
+        break;
+    case GL_MIN:
+        BLEND_BYTES(s < d ? s : d);
+        break;
+    case GL_MAX:
+        BLEND_BYTES(s > d ? s : d);
+        break;
+    case GL_FUNC_SUBTRACT:
+        BLEND_BYTES(mul8(s, sf) > mul8(d, df) ? mul8(s, sf) - mul8(d, df) : 0);
+        break;
+    case GL_FUNC_REVERSE_SUBTRACT:
+        BLEND_BYTES(mul8(d, df) > mul8(s, sf) ? mul8(d, df) - mul8(s, sf) : 0);
+        break;
+    default:
+        break;
+    }
+    return out;
 }
+
+#undef BLEND_BYTES
 
 static uint32_t apply_fog(uint32_t color, float eye_distance)
 {
@@ -1795,9 +2170,7 @@ static uint32_t apply_fog(uint32_t color, float eye_distance)
     float r = (float)channel(fog_color, 24U) + ((float)channel(color, 24U) - (float)channel(fog_color, 24U)) * factor_value;
     float g = (float)channel(fog_color, 16U) + ((float)channel(color, 16U) - (float)channel(fog_color, 16U)) * factor_value;
     float b = (float)channel(fog_color, 8U) + ((float)channel(color, 8U) - (float)channel(fog_color, 8U)) * factor_value;
-    return rgba((uint8_t)(clamp01(r / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(g / 255.0f) * 255.0f + 0.5f),
-                (uint8_t)(clamp01(b / 255.0f) * 255.0f + 0.5f),
+    return rgba((uint8_t)(r + 0.5f), (uint8_t)(g + 0.5f), (uint8_t)(b + 0.5f),
                 channel(color, 0U));
 }
 
@@ -1811,8 +2184,129 @@ static uint32_t mask_color(uint32_t old, uint32_t value)
     return value;
 }
 
-/* Scissor, depth range and depth test of one fragment.  Returns 0 when it is
- * rejected; otherwise `index` is its pixel and `depth_value` its depth. */
+/* ---- Wire stencil, logic op and polygon stipple ---------------------------
+ * Only the CPU renders these (ZZ9K_MGL_FEATURE_*): the fast triangle loops
+ * and RasterIX are bypassed while any of them is on.  The stencil buffer is
+ * the context's 8-bit buffer, rows top-down like the colour target. */
+#define FRAGMENT_FEATURES (ZZ9K_MGL_FEATURE_STENCIL | ZZ9K_MGL_FEATURE_LOGIC_OP | \
+                           ZZ9K_MGL_FEATURE_STIPPLE)
+/* With the stencil test a fragment that fails the depth test still reaches
+ * the stencil update; its depth value carries this bit instead. */
+#define FRAGMENT_DEPTH_FAIL 0x80000000U
+
+/* Pattern of the filled polygon being rasterized, NULL when not stippled. */
+static const uint32_t *g_stipple;
+
+static const uint32_t *fill_stipple(void)
+{
+    return (g_state.feature_flags & ZZ9K_MGL_FEATURE_STIPPLE) && g_mw_state ?
+           g_mw_state->polygon_stipple : NULL;
+}
+
+/* Window row y counts from the bottom; the target's rows from the top. */
+static inline uint32_t stipple_row(int y)
+{
+    return g_stipple[((uint32_t)g_buffers.height - 1U - (uint32_t)y) & 31U];
+}
+
+static inline int stipple_keeps(int x, uint32_t row)
+{
+    return (int)((row >> (31U - ((uint32_t)x & 31U))) & 1U);
+}
+
+static uint8_t stencil_ref(void)
+{
+    int32_t ref = g_mw_state->stencil_ref;
+
+    return (uint8_t)(ref < 0 ? 0 : ref > 255 ? 255 : ref);
+}
+
+static uint8_t stencil_apply(uint32_t op, uint8_t value, uint8_t ref)
+{
+    switch (op) {
+    case MW_GL_ZERO: return 0U;
+    case MW_GL_REPLACE: return ref;
+    case MW_GL_INCR: return value == 255U ? 255U : (uint8_t)(value + 1U);
+    case MW_GL_DECR: return value == 0U ? 0U : (uint8_t)(value - 1U);
+    case MW_GL_INVERT: return (uint8_t)~value;
+    default: return value; /* GL_KEEP */
+    }
+}
+
+/* Stencil test and update of a fragment that passed the alpha test.  Returns
+ * 1 when it passes both the stencil and the depth test. */
+static int fragment_stencil(uint32_t index, uint32_t depth_value)
+{
+    const mw_state *s = g_mw_state;
+    uint8_t *at = g_buffers.stencil8 + index;
+    uint8_t ref = stencil_ref();
+    uint8_t mask = (uint8_t)s->stencil_value_mask;
+    uint8_t write = (uint8_t)s->stencil_writemask;
+    uint32_t op;
+    int pass = 0;
+
+    if (!compare(s->stencil_func, ref & mask, *at & mask))
+        op = s->stencil_fail;
+    else if (depth_value & FRAGMENT_DEPTH_FAIL)
+        op = s->stencil_zfail;
+    else {
+        op = s->stencil_zpass;
+        pass = 1;
+    }
+    *at = (uint8_t)((*at & ~write) | (stencil_apply(op, *at, ref) & write));
+    return pass;
+}
+
+/* GL_CLEAR (0x1500) .. GL_SET (0x150f) on whole stored words: the operation
+ * is bitwise, so it gives the same high bits as one on an RGB565 target. */
+static uint32_t logic_op(uint32_t op, uint32_t s, uint32_t d)
+{
+    switch (op & 0xfU) {
+    case 0x0U: return 0U;
+    case 0x1U: return s & d;
+    case 0x2U: return s & ~d;
+    case 0x3U: return s;
+    case 0x4U: return ~s & d;
+    case 0x5U: return d;
+    case 0x6U: return s ^ d;
+    case 0x7U: return s | d;
+    case 0x8U: return ~(s | d);
+    case 0x9U: return ~(s ^ d);
+    case 0xaU: return ~d;
+    case 0xbU: return s | ~d;
+    case 0xcU: return ~s;
+    case 0xdU: return ~s | d;
+    case 0xeU: return ~(s & d);
+    default: return 0xffffffffU;
+    }
+}
+
+static int fragment_in_scissor(int x, int y)
+{
+    int32_t left, top;
+
+    if (!(g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST))
+        return 1;
+    left = g_state.scissor_x;
+    top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
+    return x >= left && x < left + g_state.scissor_w && y >= top && y < top + g_state.scissor_h;
+}
+
+/* Depth test of a fragment with window depth `depth_value`.  Returns 0 when
+ * it is rejected; with the stencil test the result is kept in the value. */
+static int fragment_depth_test(uint32_t index, uint32_t *depth_value)
+{
+    if (compare(g_state.depth_func, *depth_value, depth_get(index)))
+        return 1;
+    if (!(g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL))
+        return 0;
+    *depth_value |= FRAGMENT_DEPTH_FAIL;
+    return 1;
+}
+
+/* Scissor, stipple, depth range and depth test of one fragment.  Returns 0
+ * when it is rejected; otherwise `index` is its pixel and `depth_value` its
+ * depth. */
 static int fragment_depth(int x, int y, float z, float polygon_offset,
                           uint32_t *out_index, uint32_t *out_depth)
 {
@@ -1821,15 +2315,9 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
     float ranged_depth;
 
     if (x < 0 || y < 0 || x >= g_buffers.width || y >= g_buffers.height ||
-        z < 0.0f || z > 1.0f)
+        z < 0.0f || z > 1.0f || !fragment_in_scissor(x, y) ||
+        (g_stipple && !stipple_keeps(x, stipple_row(y))))
         return 0;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
-        int32_t left = g_state.scissor_x;
-        int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
-        if (x < left || x >= left + g_state.scissor_w ||
-            y < top || y >= top + g_state.scissor_h)
-            return 0;
-    }
     index = (uint32_t)y * g_buffers.width + (uint32_t)x;
     if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) {
         if (g_state.depth_offset == 0.0f && polygon_offset == 0.0f && (z == 0.0f || z == 1.0f)) {
@@ -1838,12 +2326,12 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
             depth_value = g_depth_bits == 24U ? endpoint :
                 (uint32_t)((double)endpoint * 65535.0 / 16777215.0 + 0.5);
         } else {
-            ranged_depth = ((float)g_state.depth_near + z * ((float)g_state.depth_far - g_state.depth_near)) / 16777215.0f;
+            ranged_depth = g_depth_base + z * g_polygon_depth_scale;
             ranged_depth = clamp01(ranged_depth + g_state.depth_offset + polygon_offset);
             depth_value = (uint32_t)(ranged_depth * depth_max() + 0.5f);
             if (depth_value > depth_max()) depth_value = depth_max();
         }
-        if (!compare(g_state.depth_func, depth_value, depth_get(index)))
+        if (!fragment_depth_test(index, &depth_value))
             return 0;
     } else {
         depth_value = 0;
@@ -1853,26 +2341,98 @@ static int fragment_depth(int x, int y, float z, float polygon_offset,
     return 1;
 }
 
-/* Alpha test, fog, depth write, blend and colour write of a textured fragment. */
-static void fragment_output(uint32_t index, uint32_t depth_value, uint32_t color, float fog_coord)
+/* Alpha test and stencil test of a fragment.  Returns 0 when it is dropped. */
+static int fragment_tests(uint32_t index, uint32_t depth_value, uint32_t color)
 {
     if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
         !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
                  g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
-        return;
-    color = apply_fog(color, fog_coord);
+        return 0;
+    return !(g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL) ||
+           fragment_stencil(index, depth_value);
+}
+
+static inline uint32_t target_color(uint32_t color)
+{
+    return g_buffers.convert_color ? g_buffers.convert_color(g_buffers.color_format, color) : color;
+}
+
+static inline void store_color(uint32_t *dst, uint32_t color, uint32_t mask)
+{
+    color = target_color(color);
+    *dst = mask == 0xfU ? color : mask_color(*dst, color);
+}
+
+/* Put each attachment integer in its byte lane for the bitwise operation,
+ * then expand the result for storage. Expanded destination bytes already
+ * hold the attachment integer in their high bits. */
+static uint32_t target_logic_color(uint32_t op, uint32_t source, uint32_t dest)
+{
+    uint32_t format = g_buffers.color_format;
+    uint32_t widths = format & 0xffffU;
+    uint32_t result, bits;
+    unsigned shift;
+
+    for (bits = widths, shift = 0U; bits; bits >>= 4U, shift += 8U) {
+        uint32_t n = bits & 15U;
+
+        if (n < 8U) {
+            uint32_t lane = 0xffU << shift;
+            uint32_t max = (1U << n) - 1U;
+
+            source = (source & ~lane) | (mw_color_quantize(channel(source, shift), max) << shift);
+            dest = (dest & ~lane) | ((uint32_t)(channel(dest, shift) >> (8U - n)) << shift);
+        }
+    }
+    result = logic_op(op, source, dest);
+    for (bits = widths, shift = 0U; bits; bits >>= 4U, shift += 8U) {
+        uint32_t n = bits & 15U;
+
+        if (n < 8U) {
+            uint32_t max = (1U << n) - 1U;
+            uint32_t expanded = mw_color_expand((result >> shift) & max, max);
+
+            result = (result & ~(0xffU << shift)) | (expanded << shift);
+        }
+    }
+    return mw_texmgr_apply_class(result, (uint8_t)(format >> 16U));
+}
+
+static inline void store_shaded_color(uint32_t *dst, uint32_t color, uint32_t mask, int logic)
+{
+    if (logic) {
+        uint32_t op = g_mw_state->logic_op;
+
+        color = g_buffers.convert_color ? target_logic_color(op, color, *dst) : logic_op(op, color, *dst);
+        *dst = mask == 0xfU ? color : mask_color(*dst, color);
+    } else {
+        if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
+            color = blend(color, *dst);
+        store_color(dst, color, mask);
+    }
+}
+
+/* Depth write, then blend or logic op and colour write. */
+static void fragment_store(uint32_t index, uint32_t depth_value, uint32_t color)
+{
+    uint32_t mask = g_state.color_mask & 0xfU;
+    uint32_t *dst = g_buffers.color + index;
+
     if ((g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
         (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE))
         depth_put(index, depth_value);
     /* Masking color output must not bypass alpha rejection or depth writes. */
-    if ((g_state.color_mask & 0xfU) == 0U)
+    if (mask == 0U)
         return;
-    if (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND)
-        color = blend(color, g_buffers.color[index]);
-    if ((g_state.color_mask & 0xfU) == 0xfU)
-        g_buffers.color[index] = color;
-    else
-        g_buffers.color[index] = mask_color(g_buffers.color[index], color);
+    store_shaded_color(dst, color, mask, g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP);
+}
+
+/* Alpha test, stencil, fog, depth write, blend and colour write of a textured
+ * fragment.  Fog leaves alpha alone, so it can follow the alpha test. */
+static void fragment_output(uint32_t index, uint32_t depth_value, uint32_t color, float fog_coord)
+{
+    if (fragment_tests(index, depth_value, color))
+        fragment_store(index, depth_value, apply_fog(color, fog_coord));
 }
 
 static void fragment(int x, int y, float z, float u0, float v0, float u1, float v1,
@@ -1884,7 +2444,8 @@ static void fragment(int x, int y, float z, float u0, float v0, float u1, float 
 
     if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
         return;
-    color = apply_textures(u0, v0, u1, v1, color, gradients);
+    color = apply_texture(0U, u0, v0, color, gradients);
+    color = apply_texture(1U, u1, v1, color, gradients ? &gradients[1] : NULL);
     fragment_output(index, depth_value, color, fog_coord);
 }
 
@@ -1949,6 +2510,8 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
     const int test_depth = (flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U;
     const int write_depth = test_depth && (flags & ZZ9K_MGL_STATE_DEPTH_WRITE);
     const int color565 = rix_target_is_rgb565() || target_is_rgb565_only(&g_buffers);
+    /* The window's native image path retains its existing blend-only behaviour. */
+    const int logic = g_buffers.cpu_only && (g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP);
     const int write_color = !upload_depth && (color565 ? (mask & 7U) : mask);
     const int write_color_dma = write_color && color565;
     const int write_depth_dma = write_depth && g_rix_depth_z16;
@@ -2005,7 +2568,7 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
         uint32_t index = screen_y * g_buffers.width + (uint32_t)x0;
         const uint8_t *src = p->source + (size_t)source_y * p->stride;
         uint16_t *target565 = (uint16_t *)(void *)g_buffers.color + index;
-        uint8_t *target_depth = g_buffers.depth + index * 2U;
+        uint8_t *target_depth = g_rix_depth_z16 ? g_buffers.depth + index * 2U : NULL;
 
         uintptr_t color_cache = (uintptr_t)target565, depth_cache = (uintptr_t)target_depth;
         size_t color_cache_bytes = row_bytes, depth_cache_bytes = row_bytes;
@@ -2077,10 +2640,7 @@ int minigl_raster_draw_pixels(const MiniGLRasterPixels *p)
                             color = blend(color, pixel_color565_get(out));
                         pixel_color565_put(out, color);
                     } else {
-                        if (flags & ZZ9K_MGL_STATE_BLEND)
-                            color = blend(color, g_buffers.color[index]);
-                        g_buffers.color[index] = mask == 0xfU ? color :
-                            mask_color(g_buffers.color[index], color);
+                        store_shaded_color(g_buffers.color + index, color, mask, logic);
                     }
                 }
             }
@@ -2404,7 +2964,7 @@ static inline void transform_xyzw(const float *v, float *clip_out)
 
 static inline void transform_vertex(const float *v, Vertex *out)
 {
-    transform_xyzw(v, &out->x);
+    transform_xyzw(v, out->clip);
 }
 
 /* rgba((uint8_t)(clamp01(c[0]) * 255.0f + 0.5f), ...) for four floats.  The
@@ -2549,6 +3109,15 @@ static int fetch(uint16_t stride, uint32_t base, uint32_t index, Vertex *out)
     return 1;
 }
 
+static inline uint8_t round_byte(float value)
+{
+    if (!(value > 0.0f))
+        return 0U; /* Includes NaN. */
+    if (value >= 255.0f)
+        return 255U;
+    return (uint8_t)(value + 0.5f);
+}
+
 static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
                              float wa, float wb, float wc, float denominator)
 {
@@ -2562,7 +3131,7 @@ static uint32_t interp_color(const Vertex *a, const Vertex *b, const Vertex *c,
         float value = (channel(a->color, shifts[index]) * wa * a->inv_w +
                        channel(b->color, shifts[index]) * wb * b->inv_w +
                        channel(c->color, shifts[index]) * wc * c->inv_w) / denominator;
-        out[index] = (uint8_t)(clamp01(value / 255.0f) * 255.0f + 0.5f);
+        out[index] = round_byte(value);
     }
     return rgba(out[0], out[1], out[2], out[3]);
 }
@@ -2594,8 +3163,8 @@ static inline int rast_top_left(RastPoint a, RastPoint b)
 
 static inline int rast_edge_covers(RastPoint a, RastPoint b, int x, int y, int inclusive)
 {
-    int64_t px = ((int64_t)x << RAST_SUBPIX_SHIFT) + RAST_SUBPIX_HALF;
-    int64_t py = ((int64_t)y << RAST_SUBPIX_SHIFT) + RAST_SUBPIX_HALF;
+    int64_t px = (int64_t)x * RAST_SUBPIX_ONE + RAST_SUBPIX_HALF;
+    int64_t py = (int64_t)y * RAST_SUBPIX_ONE + RAST_SUBPIX_HALF;
     int64_t e = (int64_t)(b.x - a.x) * (py - (int64_t)a.y) - (int64_t)(b.y - a.y) * (px - (int64_t)a.x);
     return e > 0 || (e == 0 && inclusive);
 }
@@ -2732,78 +3301,6 @@ static float polygon_offset_polygon(const Vertex *vertices, unsigned count)
             return polygon_offset_bias(&vertices[0], &vertices[index - 1U], &vertices[index], mode);
     return g_polygon_offset_units;
 }
-static inline int clamp_coord(int value, int max_val)
-{
-    return value < 0 ? 0 : value > max_val ? max_val : value;
-}
-
-static inline uint32_t sample_pot_linear_repeat(const uint32_t *texels, float u, float v,
-                                                float fw, float fh, uint32_t mask_x, uint32_t mask_y, unsigned shift_y)
-{
-    u -= fast_floorf(u);
-    v -= fast_floorf(v);
-    float sx = u * fw - 0.5f;
-    float sy = v * fh - 0.5f;
-    int ix = (int)fast_floorf(sx);
-    int iy = (int)fast_floorf(sy);
-    uint32_t x0 = (uint32_t)ix & mask_x;
-    uint32_t x1 = (uint32_t)(ix + 1) & mask_x;
-    uint32_t y0 = ((uint32_t)iy & mask_y) << shift_y;
-    uint32_t y1 = ((uint32_t)(iy + 1) & mask_y) << shift_y;
-    return mix_texel(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
-                     sx - (float)ix, sy - (float)iy);
-}
-
-static inline uint32_t sample_pot_nearest_clamp(const uint32_t *texels, float u, float v,
-                                                float fw, float fh, int max_x, int max_y, unsigned shift_y)
-{
-    u = clamp01(u);
-    v = clamp01(v);
-    int ix = (int)(u * fw);
-    int iy = (int)(v * fh);
-    uint32_t x = (uint32_t)clamp_coord(ix, max_x);
-    uint32_t y = ((uint32_t)clamp_coord(iy, max_y)) << shift_y;
-    return texels[x + y];
-}
-
-static inline uint32_t sample_pot_linear_clamp(const uint32_t *texels, float u, float v,
-                                               float fw, float fh, int max_x, int max_y, unsigned shift_y)
-{
-    u = clamp01(u);
-    v = clamp01(v);
-    float sx = u * fw - 0.5f;
-    float sy = v * fh - 0.5f;
-    int ix = (int)fast_floorf(sx);
-    int iy = (int)fast_floorf(sy);
-    uint32_t x0 = (uint32_t)clamp_coord(ix, max_x);
-    uint32_t x1 = (uint32_t)clamp_coord(ix + 1, max_x);
-    uint32_t y0 = (uint32_t)clamp_coord(iy, max_y) << shift_y;
-    uint32_t y1 = (uint32_t)clamp_coord(iy + 1, max_y) << shift_y;
-    return mix_texel(texels[x0 + y0], texels[x1 + y0], texels[x0 + y1], texels[x1 + y1],
-                     sx - (float)ix, sy - (float)iy);
-}
-
-static inline uint32_t blend_alpha_fast(uint32_t src, uint32_t dst, uint8_t a)
-{
-#if defined(__ARM_NEON)
-    uint8x8_t vsrc = vreinterpret_u8_u32(vdup_n_u32(src));
-    uint8x8_t vdst = vreinterpret_u8_u32(vdup_n_u32(dst));
-    uint8x8_t va = vdup_n_u8(a);
-    uint8x8_t vinv_a = vdup_n_u8((uint8_t)(255U - a));
-    uint16x8_t p1 = vmull_u8(vsrc, va);
-    uint16x8_t p2 = vmlal_u8(p1, vdst, vinv_a);
-    uint8x8_t res = vrshrn_n_u16(p2, 8);
-    return vget_lane_u32(vreinterpret_u32_u8(res), 0);
-#else
-    uint8_t inv_a = (uint8_t)(255U - a);
-    uint32_t r = mul8((uint8_t)(src >> 24), a) + mul8((uint8_t)(dst >> 24), inv_a);
-    uint32_t g = mul8((uint8_t)(src >> 16), a) + mul8((uint8_t)(dst >> 16), inv_a);
-    uint32_t b = mul8((uint8_t)(src >> 8), a) + mul8((uint8_t)(dst >> 8), inv_a);
-    uint32_t out_a = mul8(a, a) + mul8((uint8_t)(dst & 0xffU), inv_a);
-    return (r << 24) | (g << 16) | (b << 8) | out_a;
-#endif
-}
-
 /* ---- GL 1.3 texturing: the extended CPU path --------------------------------
  *
  * A draw takes this path when it needs more than the v9 fast paths and
@@ -2859,13 +3356,14 @@ static int texture_sampler_extended(const Texture *t)
 }
 
 /* Level range base..q of GL 1.2 (q = min(p, max level)) and whether every
- * level in it exists at the size halving gives. */
+ * level in it exists at the size halving gives.  The depth of a 3D texture
+ * halves with the width and height. */
 static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int *complete)
 {
     unsigned base = t->base_level > ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U ?
                     ZZ9K_MINIGL_MAX_MIP_LEVELS - 1U : (unsigned)t->base_level;
     unsigned p = base, limit, level;
-    uint16_t w, h;
+    uint16_t w, h, d;
 
     *first = base;
     *last = base;
@@ -2874,9 +3372,11 @@ static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int
         return;
     w = t->levels[base].width;
     h = t->levels[base].height;
-    while ((w > 1U || h > 1U) && p + 1U < ZZ9K_MINIGL_MAX_MIP_LEVELS) {
+    d = t->volume ? t->levels[base].depth : 1U;
+    while ((w > 1U || h > 1U || d > 1U) && p + 1U < ZZ9K_MINIGL_MAX_MIP_LEVELS) {
         w = w > 1U ? (uint16_t)(w / 2U) : 1U;
         h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        d = d > 1U ? (uint16_t)(d / 2U) : 1U;
         ++p;
     }
     limit = t->max_level < p ? (unsigned)t->max_level : p;
@@ -2884,13 +3384,16 @@ static void ext_mip_range(const Texture *t, unsigned *first, unsigned *last, int
         limit = base;
     w = t->levels[base].width;
     h = t->levels[base].height;
+    d = t->volume ? t->levels[base].depth : 1U;
     *complete = 1;
     for (level = base + 1U; level <= limit; ++level) {
         const TextureLevel *image = &t->levels[level];
 
         w = w > 1U ? (uint16_t)(w / 2U) : 1U;
         h = h > 1U ? (uint16_t)(h / 2U) : 1U;
+        d = d > 1U ? (uint16_t)(d / 2U) : 1U;
         if (!image->size || image->width != w || image->height != h ||
+            (t->volume && image->depth != d) ||
             image->internal_format != t->levels[base].internal_format) {
             *complete = 0;
             return;
@@ -2912,7 +3415,8 @@ static int ext_unit_setup(unsigned u)
     if (!stage->enabled)
         return 0;
     tex = g_bound_texture_info[u];
-    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U))
+    if (tex == NULL || (stage->enabled == 2U) != (tex->cube != 0U) ||
+        (stage->enabled == 3U) != (tex->volume != 0U))
         return 0;
     if (tex->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || tex->base_level > tex->max_level)
         return 0;
@@ -2941,6 +3445,10 @@ static int ext_unit_setup(unsigned u)
             }
         }
         eu->cube = 1U;
+    }
+    if (tex->volume) {
+        eu->volume = 1U;
+        eu->wrap_r = tex->wrap_r;
     }
     eu->first = first;
     eu->last = complete ? last : first;
@@ -2982,8 +3490,8 @@ static int ext_unit_requested(unsigned u, int rix_wrap, int rix_lod)
 
     if (!g_mw_state->stages[u].enabled)
         return 0;
-    return g_mw_state->stages[u].enabled == 2U ||
-           (tex != NULL && (tex->cube != 0U ||
+    return g_mw_state->stages[u].enabled >= 2U ||
+           (tex != NULL && (tex->cube != 0U || tex->volume != 0U ||
                             (rix_lod ? tex->max_aniso > 1.0f : texture_lod_extended(tex)) ||
                             (!rix_wrap && texture_wrap_extended(tex))));
 }
@@ -2997,6 +3505,23 @@ static int ext_sampler_requested(int rix_wrap, int rix_lod)
     for (u = 0U; u < MAX_TMU; ++u)
         if (ext_unit_requested(u, rix_wrap, rix_lod))
             return 1;
+    return 0;
+}
+
+/* RasterIX's border tap is fixed at zero. Cube sampling already clamps
+ * within a face, so its wrap parameters do not produce border taps. */
+static int border_color_blocks_rix(void)
+{
+    unsigned u;
+
+    for (u = 0U; u < LEGACY_TMU; ++u) {
+        const Texture *t = g_bound_texture_info[u];
+        uint32_t enable = u ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0;
+
+        if ((g_state.enabled_flags & enable) && t != NULL && !t->cube && t->border_nonzero &&
+            (t->wrap_s == GL_CLAMP_TO_BORDER || t->wrap_t == GL_CLAMP_TO_BORDER))
+            return 1;
+    }
     return 0;
 }
 
@@ -3144,7 +3669,7 @@ static int ext_build(void)
             continue;
         }
         g_ext.units = u + 1U;
-        if (g_ext.unit[u].cube || g_ext.unit[u].sampler_ext)
+        if (g_ext.unit[u].cube || g_ext.unit[u].volume || g_ext.unit[u].sampler_ext)
             need = 1;
     }
     for (u = 0U; u < g_ext.units; ++u)
@@ -3214,7 +3739,7 @@ static inline int ext_texel_index(int i, int n, uint16_t wrap, int *border)
     return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
-/* One level at one filter.  The border colour is (0, 0, 0, 0). */
+/* One level at one filter, including its border taps. */
 static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t filter,
                                  uint16_t wrap_s, uint16_t wrap_t, float s, float t)
 {
@@ -3226,14 +3751,15 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     int bx0 = 0, bx1 = 0, by0 = 0, by1 = 0;
     int ix, iy, x0, x1, y0, y1;
     float sx, sy;
-    uint32_t t00, t10, t01, t11;
+    uint32_t border, t00, t10, t01, t11;
 
     if (filter != GL_LINEAR) {
         ix = ext_floor_to_int(us * (float)w);
         iy = ext_floor_to_int(vt * (float)h);
         x0 = ext_texel_index(ix, w, wrap_s, &bx0);
         y0 = ext_texel_index(iy, h, wrap_t, &by0);
-        return (bx0 || by0) ? 0U : texels[x0 + y0 * w];
+        return (bx0 || by0) ? mw_texmgr_apply_class(tex->border_color, image->klass) :
+                             texels[x0 + y0 * w];
     }
     sx = us * (float)w - 0.5f;
     sy = vt * (float)h - 0.5f;
@@ -3243,46 +3769,107 @@ static uint32_t ext_level_sample(const Texture *tex, unsigned level, uint16_t fi
     x1 = ext_texel_index(ix + 1, w, wrap_s, &bx1);
     y0 = ext_texel_index(iy, h, wrap_t, &by0);
     y1 = ext_texel_index(iy + 1, h, wrap_t, &by1);
-    t00 = (bx0 || by0) ? 0U : texels[x0 + y0 * w];
-    t10 = (bx1 || by0) ? 0U : texels[x1 + y0 * w];
-    t01 = (bx0 || by1) ? 0U : texels[x0 + y1 * w];
-    t11 = (bx1 || by1) ? 0U : texels[x1 + y1 * w];
+    border = (bx0 || bx1 || by0 || by1) ? mw_texmgr_apply_class(tex->border_color, image->klass) : 0U;
+    t00 = (bx0 || by0) ? border : texels[x0 + y0 * w];
+    t10 = (bx1 || by0) ? border : texels[x1 + y0 * w];
+    t01 = (bx0 || by1) ? border : texels[x0 + y1 * w];
+    t11 = (bx1 || by1) ? border : texels[x1 + y1 * w];
     return mix_texel(t00, t10, t01, t11, sx - (float)ix, sy - (float)iy);
 }
 
-/* Filtered colour (0..1 per channel) of a texture at (s, t).  `grad` holds the
- * change of (s, t) over one pixel to the right and down as {ds/dx, dt/dx,
- * ds/dy, dt/dy}, or is NULL for a footprint of one texel. */
+/* One level of a 3D texture at one filter: nearest, or the trilinear mix of
+ * the eight texels around (s, t, r). */
+static uint32_t ext_level_sample_volume(const ExtUnit *eu, const Texture *tex, unsigned level,
+                                        uint16_t filter, const float str[3])
+{
+    const TextureLevel *image = &tex->levels[level];
+    const uint32_t *texels = (const uint32_t *)(g_buffers.texture_pool + image->offset);
+    const int size[3] = { image->width, image->height, image->depth };
+    const uint16_t wrap[3] = { eu->wrap_s, eu->wrap_t, eu->wrap_r };
+    int index[3][2], border[3][2] = { { 0, 0 }, { 0, 0 }, { 0, 0 } };
+    const int linear = filter == GL_LINEAR;
+    int has_border = 0;
+    float frac[3];
+    uint32_t border_color, corner[8];
+    unsigned axis, k;
+
+    for (axis = 0U; axis < 3U; ++axis) {
+        float u = ext_wrap_coord(str[axis], wrap[axis]) * (float)size[axis];
+        int i;
+
+        if (linear)
+            u -= 0.5f;
+        i = ext_floor_to_int(u);
+        index[axis][0] = ext_texel_index(i, size[axis], wrap[axis], &border[axis][0]);
+        if (linear) {
+            frac[axis] = u - (float)i;
+            index[axis][1] = ext_texel_index(i + 1, size[axis], wrap[axis], &border[axis][1]);
+        }
+        has_border |= border[axis][0] | border[axis][1];
+    }
+    border_color = has_border ? mw_texmgr_apply_class(tex->border_color, image->klass) : 0U;
+    for (k = 0U; k < (linear ? 8U : 1U); ++k) {
+        unsigned x = k & 1U, y = (k >> 1) & 1U, z = k >> 2;
+
+        corner[k] = (border[0][x] || border[1][y] || border[2][z]) ? border_color :
+                    texels[((size_t)index[2][z] * size[1] + (size_t)index[1][y]) * size[0] +
+                           (size_t)index[0][x]];
+    }
+    if (!linear)
+        return corner[0];
+    {
+        uint32_t near_slice = mix_texel(corner[0], corner[1], corner[2], corner[3],
+                                        frac[0], frac[1]);
+        uint32_t far_slice = mix_texel(corner[4], corner[5], corner[6], corner[7],
+                                       frac[0], frac[1]);
+
+        return mix_texel(near_slice, far_slice, near_slice, far_slice, frac[2], 0.0f);
+    }
+}
+
+/* Filtered colour (0..1 per channel) of a texture at (s, t, r); r is read for
+ * a 3D texture only.  `grad` holds the change of (s, t, r) over one pixel to
+ * the right and down as {ds/dx, dt/dx, dr/dx, ds/dy, dt/dy, dr/dy}, or is
+ * NULL for a footprint of one texel. */
 static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, uint16_t wrap_t,
-                       float s, float t, const float *grad, float out[4])
+                       const float str[3], const float *grad, float out[4])
 {
     const TextureLevel *base = &tex->levels[eu->first];
     uint16_t min_f = eu->min_filter;
     uint16_t mag_f = eu->mag_filter;
     float lambda = 0.0f;
-    float major_s = 0.0f, major_t = 0.0f;
+    float major[3] = { 0.0f, 0.0f, 0.0f };
     float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     unsigned samples = 1U, l0 = eu->first, l1 = eu->first, i, k;
     uint16_t filter;
     float frac = 0.0f, threshold;
 
     if (grad && eu->lod_needed) {
+        float depth = eu->volume ? (float)base->depth : 0.0f;
         float ux = grad[0] * (float)base->width, vx = grad[1] * (float)base->height;
-        float uy = grad[2] * (float)base->width, vy = grad[3] * (float)base->height;
-        float rx2 = ux * ux + vx * vx, ry2 = uy * uy + vy * vy;
+        float wx = grad[2] * depth;
+        float uy = grad[3] * (float)base->width, vy = grad[4] * (float)base->height;
+        float wy = grad[5] * depth;
+        float rx2 = ux * ux + vx * vx + wx * wx, ry2 = uy * uy + vy * vy + wy * wy;
         float rmax2 = rx2 > ry2 ? rx2 : ry2, rmin2 = rx2 > ry2 ? ry2 : rx2;
         float rho2 = rmax2;
 
         if (eu->max_aniso > 1.0f && rmax2 > 1.0f) {
+            /* The axes of an even footprint come out of the planes a
+             * rounding error apart (a ratio of 1 + 2^-23): a ratio less than
+             * 1/4096 of itself above a whole number counts as that number,
+             * or such a square would take two samples and read a level
+             * finer. */
             float ratio = rmin2 > 0.0f ? sqrtf(rmax2 / rmin2) : 1.0e6f;
             unsigned limit = (unsigned)eu->max_aniso;
-            unsigned n = ratio > (float)limit ? limit : (unsigned)ceilf(ratio);
+            unsigned n = ratio > (float)limit ? limit :
+                         (unsigned)ceilf(ratio * (1.0f - 1.0f / 4096.0f));
 
             if (n > 1U) {
                 samples = n;
                 rho2 = rmax2 / (float)(n * n);
-                major_s = rx2 > ry2 ? grad[0] : grad[2];
-                major_t = rx2 > ry2 ? grad[1] : grad[3];
+                for (k = 0U; k < 3U; ++k)
+                    major[k] = rx2 > ry2 ? grad[k] : grad[3U + k];
             }
         }
         lambda = rho2 > 0.0f ? 0.5f * log2f(rho2) : -1000.0f;
@@ -3319,11 +3906,17 @@ static void ext_filter(const ExtUnit *eu, const Texture *tex, uint16_t wrap_s, u
     }
     for (i = 0U; i < samples; ++i) {
         float offset = samples > 1U ? ((float)i + 0.5f) / (float)samples - 0.5f : 0.0f;
-        float ss = s + offset * major_s, tt = t + offset * major_t;
-        uint32_t texel = ext_level_sample(tex, l0, filter, wrap_s, wrap_t, ss, tt);
+        float at[3];
+        uint32_t texel;
 
+        for (k = 0U; k < 3U; ++k)
+            at[k] = str[k] + offset * major[k];
+        texel = eu->volume ? ext_level_sample_volume(eu, tex, l0, filter, at) :
+                             ext_level_sample(tex, l0, filter, wrap_s, wrap_t, at[0], at[1]);
         if (l1 != l0 && frac > 0.0f) {
-            uint32_t deeper = ext_level_sample(tex, l1, filter, wrap_s, wrap_t, ss, tt);
+            uint32_t deeper = eu->volume ?
+                ext_level_sample_volume(eu, tex, l1, filter, at) :
+                ext_level_sample(tex, l1, filter, wrap_s, wrap_t, at[0], at[1]);
 
             texel = mix_texel(texel, deeper, texel, deeper, frac, 0.0f);
         }
@@ -3407,29 +4000,32 @@ static const float *ext_tex(unsigned u, ExtPixel *px)
         const float *c0 = px->a0[u];
         float dir[3] = { c0[0], c0[1], c0[2] };
         int face = ext_cube_face(dir);
-        float s = 0.5f, t = 0.5f, grad[4];
+        float str[3] = { 0.5f, 0.5f, 0.0f }, grad[6];
         int have = 0;
 
         if (!isfinite(dir[0]) || !isfinite(dir[1]) || !isfinite(dir[2])) {
             out[0] = out[1] = out[2] = out[3] = 0.0f;
             return out;
         }
-        (void)ext_cube_project(face, dir, &s, &t);
+        (void)ext_cube_project(face, dir, &str[0], &str[1]);
         if (px->grad && eu->lod_needed) {
             float sx, tx, sy, ty;
             float rx[3] = { px->ax[u][0], px->ax[u][1], px->ax[u][2] };
             float ry[3] = { px->ay[u][0], px->ay[u][1], px->ay[u][2] };
 
             if (ext_cube_project(face, rx, &sx, &tx) && ext_cube_project(face, ry, &sy, &ty)) {
-                grad[0] = sx - s; grad[1] = tx - t; grad[2] = sy - s; grad[3] = ty - t;
+                grad[0] = sx - str[0]; grad[1] = tx - str[1]; grad[2] = 0.0f;
+                grad[3] = sy - str[0]; grad[4] = ty - str[1]; grad[5] = 0.0f;
                 have = 1;
             }
         }
-        ext_filter(eu, eu->face[face], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, s, t,
+        ext_filter(eu, eu->face[face], GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, str,
                    have ? grad : NULL, out);
     } else {
+        /* 2D textures read s and t; 3D textures also read r. */
         const float *c0 = px->a0[u];
-        float s, t, grad[4];
+        float str[3], grad[6];
+        unsigned k;
         int have = 0;
 
         if (c0[3] == 0.0f || !isfinite(c0[3])) {
@@ -3437,20 +4033,19 @@ static const float *ext_tex(unsigned u, ExtPixel *px)
             out[0] = out[1] = out[2] = out[3] = 0.0f;
             return out;
         }
-        s = c0[0] / c0[3];
-        t = c0[1] / c0[3];
-        if (!(s > -1.0e6f && s < 1.0e6f))
-            s = 0.0f;
-        if (!(t > -1.0e6f && t < 1.0e6f))
-            t = 0.0f;
+        for (k = 0U; k < 3U; ++k) {
+            str[k] = c0[k] / c0[3];
+            if (!(str[k] > -1.0e6f && str[k] < 1.0e6f))
+                str[k] = 0.0f;
+        }
         if (px->grad && eu->lod_needed && px->ax[u][3] != 0.0f && px->ay[u][3] != 0.0f) {
-            grad[0] = px->ax[u][0] / px->ax[u][3] - s;
-            grad[1] = px->ax[u][1] / px->ax[u][3] - t;
-            grad[2] = px->ay[u][0] / px->ay[u][3] - s;
-            grad[3] = px->ay[u][1] / px->ay[u][3] - t;
+            for (k = 0U; k < 3U; ++k) {
+                grad[k] = px->ax[u][k] / px->ax[u][3] - str[k];
+                grad[3U + k] = px->ay[u][k] / px->ay[u][3] - str[k];
+            }
             have = 1;
         }
-        ext_filter(eu, eu->face[0], eu->wrap_s, eu->wrap_t, s, t, have ? grad : NULL, out);
+        ext_filter(eu, eu->face[0], eu->wrap_s, eu->wrap_t, str, have ? grad : NULL, out);
     }
     /* The stored texel; the class applies where a combiner reads it. */
     return out;
@@ -3475,8 +4070,9 @@ static inline uint8_t ext_byte(float v)
 }
 
 /* The v9 environments on the stored texel, as the two unit path computes
- * them: an ALPHA texture is (1, 1, 1, A) here and an RGB texture keeps the
- * incoming alpha under REPLACE. */
+ * them (texture_env): an ALPHA texture is stored (1, 1, 1, A) and keeps the
+ * incoming colour in REPLACE, BLEND and ADD; RGB and LUMINANCE textures keep
+ * the incoming alpha under REPLACE. */
 static void ext_classic(uint32_t mode, unsigned klass, const float prev[4], const float cs[4],
                         const float cc[4], float out[4])
 {
@@ -3484,11 +4080,16 @@ static void ext_classic(uint32_t mode, unsigned klass, const float prev[4], cons
 
     for (k = 0U; k < 4U; ++k)
         out[k] = prev[k];
+    if (klass == ZZ9K_MGL_TEXCLASS_ALPHA &&
+        (mode == GL_REPLACE || mode == GL_TEXTURE_ENV_BLEND || mode == GL_ADD)) {
+        out[3] = clamp01(mode == GL_REPLACE ? cs[3] : prev[3] * cs[3]);
+        return;
+    }
     switch (mode) {
     case GL_REPLACE:
         for (k = 0U; k < 4U; ++k)
             out[k] = cs[k];
-        if (klass == ZZ9K_MGL_TEXCLASS_RGB)
+        if (klass == ZZ9K_MGL_TEXCLASS_RGB || klass == ZZ9K_MGL_TEXCLASS_LUMINANCE)
             out[3] = prev[3];
         break;
     case GL_MODULATE:
@@ -3723,6 +4324,7 @@ static void triangle_fill_ext(const Vertex *a, const Vertex *b, const Vertex *c,
     float sx[MAX_TMU][4], sy[MAX_TMU][4];
     float wax = -(c->sy - b->sy) / area, wbx = -(a->sy - c->sy) / area, wcx = -(b->sy - a->sy) / area;
     float way = (c->sx - b->sx) / area, wby = (a->sx - c->sx) / area, wcy = (b->sx - a->sx) / area;
+    const float inverse_area = 1.0f / area;     /* as span_triangle weighs its pixels */
     int endpoint_depth = (a->sz == 0.0f || a->sz == 1.0f) && a->sz == b->sz && a->sz == c->sz;
     RastPoint pta = rast_to_fixed(a->sx, a->sy);
     RastPoint ptb = rast_to_fixed(b->sx, b->sy);
@@ -3752,13 +4354,14 @@ static void triangle_fill_ext(const Vertex *a, const Vertex *b, const Vertex *c,
         float py = y + 0.5f;
         int left = x0, right = x1;
 
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(ptb, ptc, y, &left, &right);
         edge_span(ptc, pta, y, &left, &right);
         edge_span(pta, ptb, y, &left, &right);
         for (x = left; x <= right; ++x) {
-            float wa = edge(b, c, x + 0.5f, py) / area;
-            float wb = edge(c, a, x + 0.5f, py) / area;
-            float wc = edge(a, b, x + 0.5f, py) / area;
+            float wa = edge(b, c, x + 0.5f, py) * inverse_area;
+            float wb = edge(c, a, x + 0.5f, py) * inverse_area;
+            float wc = edge(a, b, x + 0.5f, py) * inverse_area;
             float denominator, z, fog_coord = 0.0f;
             uint32_t color, spec;
 
@@ -3834,11 +4437,13 @@ static void line_screen_ext(const Vertex *a, const Vertex *b, float polygon_offs
         int x, y;
 
         ext_segment_pixel(a, NULL, 0.0f, &px);
-        for (y = 0; y < width; ++y)
+        for (y = 0; y < width; ++y) {
+            raster_progress((uint32_t)width);
             for (x = 0; x < width; ++x)
                 ext_emit(x_start + x, y_start + y, a->sz, &px,
                          flat ? a->flat_color : a->color,
                          flat ? a->flat_spec : a->spec, 0.0f, polygon_offset);
+        }
         return;
     }
     mark_dirty((int)floorf(fminf(a->sx, b->sx)) - width / 2, (int)floorf(fminf(a->sy, b->sy)) - width / 2,
@@ -3852,6 +4457,7 @@ static void line_screen_ext(const Vertex *a, const Vertex *b, float polygon_offs
         uint32_t color, spec;
         int span_first, span_last, w;
 
+        raster_progress((uint32_t)width);
         if (denominator == 0.0f)
             continue;
         z = a->sz + (b->sz - a->sz) * amount;
@@ -3879,9 +4485,11 @@ static void point_pixels_ext(const Vertex *vertex, uint32_t color, int x_first, 
     int x, y;
 
     ext_segment_pixel(vertex, NULL, 0.0f, &px);
-    for (y = y_first; y <= y_last; ++y)
+    for (y = y_first; y <= y_last; ++y) {
+        raster_progress((uint32_t)(x_last - x_first + 1));
         for (x = x_first; x <= x_last; ++x)
             ext_emit(x, y, vertex->sz, &px, color, vertex->spec, vertex->fog_coord, polygon_offset);
+    }
 }
 
 /* GL 1.3 table 3.21, the same rule as ext_cube_face.  Ties take the first
@@ -3979,15 +4587,15 @@ static int cube_emit(const CubeVert *a, const CubeVert *b, const CubeVert *c, in
     if (!cube_project(face, a->d, &s, &t, &q))
         return 0;
     va = (MiniGLRixVertex){ a->v.sx, a->v.sy, a->v.sz, a->v.inv_w, a->v.color,
-                            s, t, q, a->v.u1, a->v.v1, a->v.q1, 0U };
+                            s, t, q, a->v.u1, a->v.v1, a->v.q1, 0U, a->v.fog_coord };
     if (!cube_project(face, b->d, &s, &t, &q))
         return 0;
     vb = (MiniGLRixVertex){ b->v.sx, b->v.sy, b->v.sz, b->v.inv_w, b->v.color,
-                            s, t, q, b->v.u1, b->v.v1, b->v.q1, 0U };
+                            s, t, q, b->v.u1, b->v.v1, b->v.q1, 0U, b->v.fog_coord };
     if (!cube_project(face, c->d, &s, &t, &q))
         return 0;
     vc = (MiniGLRixVertex){ c->v.sx, c->v.sy, c->v.sz, c->v.inv_w, c->v.color,
-                            s, t, q, c->v.u1, c->v.v1, c->v.q1, 0U };
+                            s, t, q, c->v.u1, c->v.v1, c->v.q1, 0U, c->v.fog_coord };
     return minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc);
 }
 
@@ -4119,14 +4727,14 @@ static int cube_split_emit(const CubePoly *start)
 
                 va = (MiniGLRixVertex){ poly->v[0].v.sx, poly->v[0].v.sy, poly->v[0].v.sz,
                     poly->v[0].v.inv_w, poly->v[0].v.color, 0.5f, 0.5f, 1.0f,
-                    poly->v[0].v.u1, poly->v[0].v.v1, poly->v[0].v.q1, 0U };
+                    poly->v[0].v.u1, poly->v[0].v.v1, poly->v[0].v.q1, 0U, poly->v[0].v.fog_coord };
                 vb = (MiniGLRixVertex){ poly->v[v].v.sx, poly->v[v].v.sy, poly->v[v].v.sz,
                     poly->v[v].v.inv_w, poly->v[v].v.color, 0.5f, 0.5f, 1.0f,
-                    poly->v[v].v.u1, poly->v[v].v.v1, poly->v[v].v.q1, 0U };
+                    poly->v[v].v.u1, poly->v[v].v.v1, poly->v[v].v.q1, 0U, poly->v[v].v.fog_coord };
                 vc = (MiniGLRixVertex){ poly->v[v + 1U].v.sx, poly->v[v + 1U].v.sy,
                     poly->v[v + 1U].v.sz, poly->v[v + 1U].v.inv_w, poly->v[v + 1U].v.color,
                     0.5f, 0.5f, 1.0f, poly->v[v + 1U].v.u1, poly->v[v + 1U].v.v1,
-                    poly->v[v + 1U].v.q1, 0U };
+                    poly->v[v + 1U].v.q1, 0U, poly->v[v + 1U].v.fog_coord };
                 if (!minigl_rix_backend_add_triangle(&g_rix, &va, &vb, &vc))
                     return 0;
             }
@@ -4193,12 +4801,144 @@ static int cube_submit(const Vertex *a, const Vertex *b, const Vertex *c)
     }
 }
 
+/* The colour of every pixel of an untextured, unfogged triangle whose
+ * colour does not vary: the flat colour, or the colour all three vertices
+ * share.  interp_color's perspective blend of three equal channels lands
+ * within a few float ulps of the channel, far inside the 0.5 its rounding
+ * allows, so it returns the shared colour exactly. */
+static int solid_triangle_color(const Vertex *a, const Vertex *b, const Vertex *c,
+                                uint32_t *color)
+{
+    if (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1 |
+                                 ZZ9K_MGL_STATE_FOG))
+        return 0;
+    if (g_state.shade_model == GL_FLAT) {
+        *color = a->flat_color;
+        return 1;
+    }
+    *color = a->color;
+    return a->color == b->color && a->color == c->color;
+}
+
+/* fragment() for pixels left..right of row y, all inside the target, in
+ * one colour with no texture or fog and the depth test off, at a depth
+ * inside [0, 1] (solid_depth_free): the scissor and alpha test decide for
+ * the whole row, the stipple, stencil and colour write per pixel. */
+static void solid_span(int y, int left, int right, uint32_t color)
+{
+    const uint32_t mask = g_state.color_mask & 0xfU;
+    const int stencil = g_state.feature_flags & ZZ9K_MGL_FEATURE_STENCIL;
+    const int logic = g_state.feature_flags & ZZ9K_MGL_FEATURE_LOGIC_OP;
+    uint32_t index, row;
+    int x;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_SCISSOR_TEST) {
+        int32_t scissor_left = g_state.scissor_x;
+        int32_t top = (int32_t)g_buffers.height - g_state.scissor_y - g_state.scissor_h;
+
+        if (y < top || y >= top + g_state.scissor_h)
+            return;
+        if (left < scissor_left)
+            left = scissor_left;
+        if (right >= scissor_left + g_state.scissor_w)
+            right = scissor_left + g_state.scissor_w - 1;
+    }
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
+        !compare(g_state.alpha_func ? g_state.alpha_func : GL_ALWAYS, channel(color, 0U),
+                 g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref))
+        return;
+    if (left > right || (!mask && !stencil))
+        return;
+    row = g_stipple ? stipple_row(y) : UINT32_MAX;
+    if (!row)
+        return;
+
+    /* With a fixed source, each bit of a logic op is a function of one
+     * destination bit. Its outputs for 0 and 1 give (dst & change) ^ base.
+     * Converted attachments need the operation at their own bit widths. */
+    const int direct = !g_buffers.convert_color &&
+                       (logic || !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND));
+    uint32_t *target = g_buffers.color;
+    uint32_t base = color, change = 0U;
+    if (direct && mask) {
+        uint32_t ones = color;
+        if (logic) {
+            base = logic_op(g_mw_state->logic_op, color, 0U);
+            ones = logic_op(g_mw_state->logic_op, color, UINT32_MAX);
+        }
+        base = mask_color(0U, base);
+        change = mask_color(UINT32_MAX, ones) ^ base;
+    }
+
+    index = (uint32_t)y * g_buffers.width + (uint32_t)left;
+    for (x = left; x <= right; ++x, ++index) {
+        if (!stipple_keeps(x, row))
+            continue;
+        if (stencil && !fragment_stencil(index, 0U))
+            continue;
+        if (!mask)
+            continue;
+        if (direct)
+            target[index] = change ? (target[index] & change) ^ base : base;
+        else
+            store_shaded_color(target + index, color, mask, logic);
+    }
+}
+
+/* With the depth test off a solid triangle's pixels need its barycentric
+ * weights only to drop a pixel whose weights all vanish or whose
+ * interpolated depth leaves [0, 1].  Neither can happen when every inv_w is
+ * a positive normal number, every depth lies in [0, 0.998] (or all are the
+ * same endpoint), and the clamped weights sum to 1 within 2^-10.  Two
+ * things move that sum away from 1:
+ * - edge() rounds each of its products, all below 4 m^2, where m bounds
+ *   the coordinates: the three weights together are off by less than
+ *   72 m^2 2^-24 / area;
+ * - coverage comes from vertices snapped to 1/256 pixel, so a covered pixel
+ *   centre can lie up to 1/256 pixel outside an unsnapped edge.  Its weight
+ *   there, the edge's length times that distance over area, is clamped to
+ *   zero, which raises the sum by less than the perimeter / (256 area).
+ * Both together stay below 2^-10 when 72 m^2 + 65536 P < 16384 area, with
+ * the perimeter P bounded by the sum of |dx| + |dy| over the edges. */
+static int solid_depth_free(const Vertex *a, const Vertex *b, const Vertex *c, float area,
+                            int endpoint_depth)
+{
+    const Vertex *v[3] = { a, b, c };
+    float m = (float)(g_buffers.width > g_buffers.height ? g_buffers.width : g_buffers.height);
+    float perimeter = 0.0f;
+    unsigned i;
+
+    if (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST)
+        return 0;
+    for (i = 0U; i < 3U; ++i) {
+        const Vertex *next = v[(i + 1U) % 3U];
+
+        if (!(v[i]->inv_w >= 1e-20f && v[i]->inv_w <= 1e20f) ||
+            (!endpoint_depth && !(v[i]->sz >= 0.0f && v[i]->sz <= 0.998f)))
+            return 0;
+        m = fmaxf(m, fmaxf(fabsf(v[i]->sx), fabsf(v[i]->sy)));
+        perimeter += fabsf(next->sx - v[i]->sx) + fabsf(next->sy - v[i]->sy);
+    }
+    return 72.0f * m * m + 65536.0f * perimeter < area * 16384.0f;
+}
+
+#if defined(MINIGL_HOST_TEST)
+/* Set by a test that compares the batched renderer with the scalar loops. */
+static int g_span_test_off;
+void minigl_raster_test_scalar_only(int on)
+{
+    g_span_test_off = on;
+}
+#endif
+#include "minigl_raster_span.h"
+
 static void triangle_fill(const Vertex *first, const Vertex *second, const Vertex *third, float polygon_offset)
 {
     const Vertex *v0 = first;
     const Vertex *v1 = second;
     const Vertex *v2 = third;
     float area = edge(v0, v1, v2->sx, v2->sy);
+    uint32_t solid_color;
     int x0;
     int x1;
     int y0;
@@ -4235,11 +4975,14 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                     g_rix_collecting = -1;
             } else {
                 MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, v0->color,
-                                       v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
+                                       v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U,
+                                       v0->fog_coord };
                 MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, v1->color,
-                                       v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
+                                       v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U,
+                                       v1->fog_coord };
                 MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, v2->color,
-                                       v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+                                       v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U,
+                                       v2->fog_coord };
 
                 if (g_state.shade_model == GL_FLAT) {
                     /* The flat colour render_clipped_polygon and the point
@@ -4261,6 +5004,11 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         return;
     }
     clip_charge();
+    if ((g_ext.active || !solid_triangle_color(v0, v1, v2, &solid_color)) && span_ready()) {
+        mark_dirty(x0, y0, x1, y1);
+        span_triangle(v0, v1, v2, area, x0, y0, x1, y1, polygon_offset);
+        return;
+    }
     if (g_ext.active) {
         mark_dirty(x0, y0, x1, y1);
         triangle_fill_ext(v0, v1, v2, area, x0, y0, x1, y1, polygon_offset);
@@ -4285,265 +5033,12 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
                 -(c.sy - b.sy) / area, -(a.sy - c.sy) / area, -(b.sy - a.sy) / area,
                 (c.sx - b.sx) / area, (a.sx - c.sx) / area, (b.sx - a.sx) / area);
     mark_dirty(x0, y0, x1, y1);
-    int is_fast_world = 0;
-    int is_fast_lm_mt = 0;
-    int is_fast_lm_blend = 0;
-    int is_fast_alias = 0;
-
-    const Texture *t0 = (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) ? g_bound_texture_info[0] : NULL;
-    const Texture *t1 = (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) ? g_bound_texture_info[1] : NULL;
-    const uint32_t *texels0 = NULL;
-    const uint32_t *texels1 = NULL;
-    float fw0 = 0.0f, fh0 = 0.0f;
-    float fw1 = 0.0f, fh1 = 0.0f;
-    uint32_t mask_x0 = 0U, mask_y0 = 0U;
-    int max_x0 = 0, max_y0 = 0;
-    int max_x1 = 0, max_y1 = 0;
-    unsigned shift_y0 = 0U, shift_y1 = 0U;
-    int depth_func_is_less = (g_state.depth_func == GL_LESS);
-    int blend_is_mult = 0;
-    int t0_internal_rgb = 0;
-    int is_fast_hud = 0;
-    uint8_t alpha_ref_byte = (uint8_t)(g_state.alpha_ref > 255U ? g_state.alpha_ref >> 8 : g_state.alpha_ref);
-    int base_depth_ok = (g_depth_bits == 24U) &&
-        (g_state.depth_func == GL_LEQUAL || g_state.depth_func == GL_LESS) &&
-        (g_state.depth_near == 0U && g_state.depth_far == 0x00ffffffU) &&
-        (g_state.depth_offset == 0.0f && polygon_offset == 0.0f) &&
-        ((g_state.color_mask & 0xfU) == 0xfU) &&
-        !(g_state.enabled_flags & (ZZ9K_MGL_STATE_ALPHA_TEST | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST));
-
-    if (base_depth_ok &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
-            (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE) &&
-        !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND) &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
-        g_state.tex_env_mode[0] == GL_REPLACE &&
-        t0 && t0->levels[0].size &&
-        !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
-        t0->wrap_s == GL_REPEAT && t0->wrap_t == GL_REPEAT &&
-        (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
-        (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U)
-    {
-        is_fast_world = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
-        texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
-        fw0 = (float)t0->levels[0].width;
-        fh0 = (float)t0->levels[0].height;
-        mask_x0 = t0->levels[0].width - 1U;
-        mask_y0 = t0->levels[0].height - 1U;
-        shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
-    }
-    else if (base_depth_ok &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
-            (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE) &&
-        !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND) &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) ==
-            (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1) &&
-        g_state.tex_env_mode[0] == GL_REPLACE &&
-        g_state.tex_env_mode[1] == GL_MODULATE &&
-        t0 && t0->levels[0].size &&
-        !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
-        t0->wrap_s == GL_REPEAT && t0->wrap_t == GL_REPEAT &&
-        (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
-        (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U &&
-        t1 && t1->levels[0].size &&
-        !mip_filter(t1->min_filter) && t1->min_filter == GL_LINEAR && t1->mag_filter == GL_LINEAR &&
-        t1->wrap_s == GL_CLAMP && t1->wrap_t == GL_CLAMP &&
-        (t1->levels[0].width & (t1->levels[0].width - 1U)) == 0U &&
-        (t1->levels[0].height & (t1->levels[0].height - 1U)) == 0U)
-    {
-        is_fast_lm_mt = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
-        texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
-        fw0 = (float)t0->levels[0].width;
-        fh0 = (float)t0->levels[0].height;
-        mask_x0 = t0->levels[0].width - 1U;
-        mask_y0 = t0->levels[0].height - 1U;
-        shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
-
-        texels1 = (const uint32_t *)(g_buffers.texture_pool + t1->levels[0].offset);
-        fw1 = (float)t1->levels[0].width;
-        fh1 = (float)t1->levels[0].height;
-        max_x1 = (int)t1->levels[0].width - 1;
-        max_y1 = (int)t1->levels[0].height - 1;
-        shift_y1 = (unsigned)__builtin_ctz((unsigned)t1->levels[0].width);
-    }
-    else if (base_depth_ok &&
-        (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) &&
-        !(g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_WRITE) &&
-        (g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND) &&
-        (g_state.blend_equation == ZZ9K_MGL_WIRE_FUNC_ADD || g_state.blend_equation == GL_FUNC_ADD) &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
-        (g_state.tex_env_mode[0] == GL_REPLACE || g_state.tex_env_mode[0] == GL_MODULATE) &&
-        t0 && t0->levels[0].size &&
-        !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
-        t0->wrap_s == GL_CLAMP && t0->wrap_t == GL_CLAMP &&
-        (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
-        (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U &&
-        ((g_state.blend_src == GL_ZERO && g_state.blend_dst == GL_SRC_COLOR) ||
-         (g_state.blend_src == GL_SRC_ALPHA && g_state.blend_dst == GL_ONE_MINUS_SRC_ALPHA)))
-    {
-        is_fast_lm_blend = 1;
-        blend_is_mult = (g_state.blend_src == GL_ZERO && g_state.blend_dst == GL_SRC_COLOR);
-        texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
-        fw0 = (float)t0->levels[0].width;
-        fh0 = (float)t0->levels[0].height;
-        max_x0 = (int)t0->levels[0].width - 1;
-        max_y0 = (int)t0->levels[0].height - 1;
-        shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
-    }
-    else if (base_depth_ok &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE)) ==
-            (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE) &&
-        !(g_state.enabled_flags & ZZ9K_MGL_STATE_BLEND) &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
-        g_state.tex_env_mode[0] == GL_MODULATE &&
-        t0 && t0->levels[0].size &&
-        !mip_filter(t0->min_filter) && t0->min_filter == GL_LINEAR && t0->mag_filter == GL_LINEAR &&
-        t0->wrap_s == GL_REPEAT && t0->wrap_t == GL_REPEAT &&
-        (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
-        (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U)
-    {
-        is_fast_alias = 1;
-        t0_internal_rgb = t0->levels[0].internal_rgb;
-        texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
-        fw0 = (float)t0->levels[0].width;
-        fh0 = (float)t0->levels[0].height;
-        mask_x0 = t0->levels[0].width - 1U;
-        mask_y0 = t0->levels[0].height - 1U;
-        shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
-    }
-    else if (!(g_state.enabled_flags & (ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE | ZZ9K_MGL_STATE_BLEND | ZZ9K_MGL_STATE_FOG | ZZ9K_MGL_STATE_SCISSOR_TEST)) &&
-        (g_state.enabled_flags & (ZZ9K_MGL_STATE_TEXTURE_2D_0 | ZZ9K_MGL_STATE_TEXTURE_2D_1)) == ZZ9K_MGL_STATE_TEXTURE_2D_0 &&
-        (g_state.enabled_flags & ZZ9K_MGL_STATE_ALPHA_TEST) &&
-        (g_state.alpha_func == GL_GREATER) &&
-        (g_state.tex_env_mode[0] == GL_REPLACE) &&
-        ((g_state.color_mask & 0xfU) == 0xfU) &&
-        t0 && t0->levels[0].size &&
-        t0->min_filter == GL_NEAREST && t0->mag_filter == GL_NEAREST &&
-        (t0->levels[0].width & (t0->levels[0].width - 1U)) == 0U &&
-        (t0->levels[0].height & (t0->levels[0].height - 1U)) == 0U &&
-        t0->wrap_s == GL_CLAMP && t0->wrap_t == GL_CLAMP)
-    {
-        is_fast_hud = 1;
-        texels0 = (const uint32_t *)(g_buffers.texture_pool + t0->levels[0].offset);
-        fw0 = (float)t0->levels[0].width;
-        fh0 = (float)t0->levels[0].height;
-        max_x0 = (int)t0->levels[0].width - 1;
-        max_y0 = (int)t0->levels[0].height - 1;
-        shift_y0 = (unsigned)__builtin_ctz((unsigned)t0->levels[0].width);
-    }
-
-    if (is_fast_world || is_fast_lm_mt || is_fast_lm_blend || is_fast_alias || is_fast_hud) {
-        RastPoint pa = rast_to_fixed(a.sx, a.sy);
-        RastPoint pb = rast_to_fixed(b.sx, b.sy);
-        RastPoint pc = rast_to_fixed(c.sx, c.sy);
-        float C_bc_base = (c.sx - b.sx);
-        float C_ca_base = (a.sx - c.sx);
-        float C_ab_base = (b.sx - a.sx);
-        float dy_bc = c.sy - b.sy;
-        float dy_ca = a.sy - c.sy;
-        float dy_ab = b.sy - a.sy;
-        float B_bc = 0.5f - b.sx;
-        float B_ca = 0.5f - c.sx;
-        float B_ab = 0.5f - a.sx;
-
-        for (y = y0; y <= y1; ++y) {
-            float py = y + 0.5f;
-            int left = x0, right = x1;
-            edge_span(pb, pc, y, &left, &right);
-            edge_span(pc, pa, y, &left, &right);
-            edge_span(pa, pb, y, &left, &right);
-            if (left > right) continue;
-
-            float C_bc = C_bc_base * (py - b.sy);
-            float C_ca = C_ca_base * (py - c.sy);
-            float C_ab = C_ab_base * (py - a.sy);
-            uint32_t *color_row = &g_buffers.color[(uint32_t)y * g_buffers.width];
-            uint8_t *depth_row = g_buffers.depth + (size_t)y * g_buffers.width * 3U;
-
-            for (x = left; x <= right; ++x) {
-                float fx = (float)x;
-                float edge_bc = C_bc - dy_bc * (fx + B_bc);
-                float edge_ca = C_ca - dy_ca * (fx + B_ca);
-                float edge_ab = C_ab - dy_ab * (fx + B_ab);
-                float wa = edge_bc / area;
-                float wb = edge_ca / area;
-                float wc = edge_ab / area;
-
-                float z = endpoint_depth ? a.sz : (wa * a.sz + wb * b.sz + wc * c.sz);
-                if (z < 0.0f || z > 1.0f) continue;
-                uint32_t depth_val = (uint32_t)(z * 16777215.0f + 0.5f);
-
-                uint8_t *dp = depth_row + (size_t)x * 3U;
-                uint32_t curr_depth = ((uint32_t)dp[0] << 16) | ((uint32_t)dp[1] << 8) | dp[2];
-                if (depth_func_is_less ? (depth_val >= curr_depth) : (depth_val > curr_depth))
-                    continue;
-
-                float q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
-                if (q0 == 0.0f) continue;
-                float inv_q0 = 1.0f / q0;
-                float u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) * inv_q0;
-                float v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) * inv_q0;
-
-                if (is_fast_world) {
-                    dp[0] = (uint8_t)(depth_val >> 16);
-                    dp[1] = (uint8_t)(depth_val >> 8);
-                    dp[2] = (uint8_t)depth_val;
-                    uint32_t texel = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) texel = (texel & 0xffffff00U) | (a.color & 0xffU);
-                    color_row[x] = texel;
-                } else if (is_fast_lm_mt) {
-                    float q1 = wa * a.q1 * a.inv_w + wb * b.q1 * b.inv_w + wc * c.q1 * c.inv_w;
-                    if (q1 == 0.0f) continue;
-                    float inv_q1 = 1.0f / q1;
-                    float u1 = (wa * a.u1 * a.inv_w + wb * b.u1 * b.inv_w + wc * c.u1 * c.inv_w) * inv_q1;
-                    float v1 = (wa * a.v1 * a.inv_w + wb * b.v1 * b.inv_w + wc * c.v1 * c.inv_w) * inv_q1;
-
-                    dp[0] = (uint8_t)(depth_val >> 16);
-                    dp[1] = (uint8_t)(depth_val >> 8);
-                    dp[2] = (uint8_t)depth_val;
-
-                    uint32_t t0_col = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) t0_col = (t0_col & 0xffffff00U) | (a.color & 0xffU);
-                    uint32_t t1_col = sample_pot_linear_clamp(texels1, u1, v1, fw1, fh1, max_x1, max_y1, shift_y1);
-                    color_row[x] = modulate(t0_col, t1_col);
-                } else if (is_fast_lm_blend) {
-                    uint32_t lm_tex = sample_pot_linear_clamp(texels0, u0, v0, fw0, fh0, max_x0, max_y0, shift_y0);
-                    uint32_t dst = color_row[x];
-                    if (blend_is_mult) {
-                        color_row[x] = modulate(dst, lm_tex);
-                    } else {
-                        color_row[x] = blend_alpha_fast(lm_tex, dst, (uint8_t)(lm_tex & 0xffU));
-                    }
-                } else if (is_fast_hud) {
-                    float q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
-                    if (q0 == 0.0f) continue;
-                    float inv_q0 = 1.0f / q0;
-                    float u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) * inv_q0;
-                    float v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) * inv_q0;
-                    uint32_t texel = sample_pot_nearest_clamp(texels0, u0, v0, fw0, fh0, max_x0, max_y0, shift_y0);
-                    if ((uint8_t)texel <= alpha_ref_byte) continue;
-                    color_row[x] = texel;
-                } else if (is_fast_alias) {
-                    dp[0] = (uint8_t)(depth_val >> 16);
-                    dp[1] = (uint8_t)(depth_val >> 8);
-                    dp[2] = (uint8_t)depth_val;
-
-                    float denominator = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
-                    uint32_t prim_col = (g_state.shade_model == GL_FLAT) ? a.flat_color :
-                                        interp_color(&a, &b, &c, wa, wb, wc, denominator);
-                    uint32_t t0_col = sample_pot_linear_repeat(texels0, u0, v0, fw0, fh0, mask_x0, mask_y0, shift_y0);
-                    if (t0_internal_rgb) t0_col = (t0_col & 0xffffff00U) | (prim_col & 0xffU);
-                    color_row[x] = modulate(prim_col, t0_col);
-                }
-            }
-        }
-        return;
-    }
     RastPoint pa = rast_to_fixed(a.sx, a.sy);
     RastPoint pb = rast_to_fixed(b.sx, b.sy);
     RastPoint pc = rast_to_fixed(c.sx, c.sy);
+    const float inverse_area = 1.0f / area;     /* as span_triangle weighs its pixels */
+    int solid = solid_triangle_color(&a, &b, &c, &solid_color);
+    int weightless = solid && solid_depth_free(&a, &b, &c, area, endpoint_depth);
     for (y = y0; y <= y1; ++y) {
         float py = y + 0.5f;
         float wa;
@@ -4551,13 +5046,33 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
         float wc;
         int left = x0;
         int right = x1;
+        raster_progress((uint32_t)(x1 - x0 + 1));
         edge_span(pb, pc, y, &left, &right);
         edge_span(pc, pa, y, &left, &right);
         edge_span(pa, pb, y, &left, &right);
+        if (weightless) {
+            solid_span(y, left, right, solid_color);
+            continue;
+        }
+        if (solid) {
+            for (x = left; x <= right; ++x) {
+                wa = edge(&b, &c, x + 0.5f, py) * inverse_area;
+                wb = edge(&c, &a, x + 0.5f, py) * inverse_area;
+                wc = edge(&a, &b, x + 0.5f, py) * inverse_area;
+                if (wa < 0.0f) wa = 0.0f;
+                if (wb < 0.0f) wb = 0.0f;
+                if (wc < 0.0f) wc = 0.0f;
+                if (wa * a.inv_w + wb * b.inv_w + wc * c.inv_w == 0.0f)
+                    continue;
+                fragment(x, y, endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz,
+                         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, solid_color, NULL, polygon_offset);
+            }
+            continue;
+        }
         for (x = left; x <= right; ++x) {
-            wa = edge(&b, &c, x + 0.5f, py) / area;
-            wb = edge(&c, &a, x + 0.5f, py) / area;
-            wc = edge(&a, &b, x + 0.5f, py) / area;
+            wa = edge(&b, &c, x + 0.5f, py) * inverse_area;
+            wb = edge(&c, &a, x + 0.5f, py) * inverse_area;
+            wc = edge(&a, &b, x + 0.5f, py) * inverse_area;
             if (wa < 0.0f) wa = 0.0f;
             if (wb < 0.0f) wb = 0.0f;
             if (wc < 0.0f) wc = 0.0f;
@@ -4571,32 +5086,75 @@ static void triangle_fill(const Vertex *first, const Vertex *second, const Verte
             float q1;
             float fog_coord;
 
-            TextureGradient pixel_gradients[MAX_TMU];
+            uint32_t index, depth_value, color;
+            TextureGradient grad0, grad1;
+            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
+            if (!fragment_depth(x, y, z, polygon_offset, &index, &depth_value))
+                continue;
             denominator = wa * a.inv_w + wb * b.inv_w + wc * c.inv_w;
             if (denominator == 0.0f)
                 continue;
-            z = endpoint_depth ? a.sz : wa * a.sz + wb * b.sz + wc * c.sz;
-            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
-                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
-                if (q0 == 0.0f) continue;
-                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
-                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
-                if (units & 1U) pixel_gradients[0] = texture_gradient(&slopes[0], u0, v0, q0);
-            } else { u0 = 0.0f; v0 = 0.0f; }
             if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_1) {
                 q1 = wa * a.q1 * a.inv_w + wb * b.q1 * b.inv_w + wc * c.q1 * c.inv_w;
                 if (q1 == 0.0f) continue;
                 u1 = (wa * a.u1 * a.inv_w + wb * b.u1 * b.inv_w + wc * c.u1 * c.inv_w) / q1;
                 v1 = (wa * a.v1 * a.inv_w + wb * b.v1 * b.inv_w + wc * c.v1 * c.inv_w) / q1;
-                if (units & 2U) pixel_gradients[1] = texture_gradient(&slopes[1], u1, v1, q1);
+                if (units & 2U) grad1 = texture_gradient(&slopes[1], u1, v1, q1);
             } else { u1 = 0.0f; v1 = 0.0f; }
+            if (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) {
+                q0 = wa * a.q0 * a.inv_w + wb * b.q0 * b.inv_w + wc * c.q0 * c.inv_w;
+                if (q0 == 0.0f) continue;
+                u0 = (wa * a.u0 * a.inv_w + wb * b.u0 * b.inv_w + wc * c.u0 * c.inv_w) / q0;
+                v0 = (wa * a.v0 * a.inv_w + wb * b.v0 * b.inv_w + wc * c.v0 * c.inv_w) / q0;
+                if (units & 1U) grad0 = texture_gradient(&slopes[0], u0, v0, q0);
+            } else { u0 = 0.0f; v0 = 0.0f; }
 
             fog_coord = (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) ?
                 (wa * a.fog_coord * a.inv_w + wb * b.fog_coord * b.inv_w + wc * c.fog_coord * c.inv_w) / denominator : 0.0f;
-            fragment(x, y, z, u0, v0, u1, v1, fog_coord,
-                     interp_color(&a, &b, &c, wa, wb, wc, denominator), units ? pixel_gradients : NULL, polygon_offset);
+            color = interp_color(&a, &b, &c, wa, wb, wc, denominator);
+            color = apply_texture(0U, u0, v0, color, (units & 1U) ? &grad0 : NULL);
+            color = apply_texture(1U, u1, v1, color, (units & 2U) ? &grad1 : NULL);
+            fragment_output(index, depth_value, color, fog_coord);
         }
     }
+}
+
+/* A segment line_screen would draw, queued on RasterIX: width 1 only, and
+ * no cube map (its face is chosen per vertex).  A zero-length segment is
+ * line_screen's one-pixel square in the endpoint's colour. */
+static void rix_line(const Vertex *a, const Vertex *b, int width)
+{
+    MiniGLRixVertex va = { a->sx, a->sy, a->sz, a->inv_w, a->color,
+                           a->u0, a->v0, a->q0, a->u1, a->v1, a->q1, 0U, a->fog_coord };
+    MiniGLRixVertex vb = { b->sx, b->sy, b->sz, b->inv_w, b->color,
+                           b->u0, b->v0, b->q0, b->u1, b->v1, b->q1, 0U, b->fog_coord };
+    int ok;
+
+    clip_charge();
+    if (width != 1 || g_cube_rix) {
+        g_rix.reject_stage = MINIGL_RIX_REJECT_MODE;
+        g_rix_collecting = -1;
+        return;
+    }
+    if (g_rix_secondary) {
+        va.spec = a->spec;
+        vb.spec = b->spec;
+    }
+    if (a->sx == b->sx && a->sy == b->sy) {
+        int x = (int)floorf(a->sx + 0.5f);
+        int y = (int)floorf(a->sy + 0.5f);
+
+        ok = minigl_rix_backend_add_point_square(&g_rix, x, y, x, y, &va);
+    } else {
+        if (g_state.shade_model == GL_FLAT) {
+            va.rgba = vb.rgba = a->flat_color;
+            if (g_rix_secondary)
+                va.spec = vb.spec = a->flat_spec;
+        }
+        ok = minigl_rix_backend_add_line(&g_rix, &va, &vb);
+    }
+    if (!ok)
+        g_rix_collecting = -1;
 }
 
 static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
@@ -4608,6 +5166,11 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
     unsigned unit;
     TextureSlope slopes[MAX_TMU];
 
+    if (g_rix_collecting != 0) {
+        if (g_rix_collecting > 0)
+            rix_line(a, b, width);
+        return;
+    }
     if (g_ext.active) {
         line_screen_ext(a, b, polygon_offset);
         return;
@@ -4618,9 +5181,11 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int x_start = cx - width / 2;
         int y_start = cy - width / 2;
         int x, y;
-        for (y = 0; y < width; ++y)
+        for (y = 0; y < width; ++y) {
+            raster_progress((uint32_t)width);
             for (x = 0; x < width; ++x)
                 fragment(x_start + x, y_start + y, a->sz, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, a->color, NULL, polygon_offset);
+        }
         return;
     }
 
@@ -4643,6 +5208,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int end_x = (int)floorf(x_max - 0.5f);
 
         for (int x = start_x; x <= end_x; ++x) {
+            raster_progress((uint32_t)width);
             float px = (float)x + 0.5f;
             float amount = (px - a->sx) / dx;
             float py = a->sy + dy * amount;
@@ -4686,6 +5252,7 @@ static void line_screen(const Vertex *a, const Vertex *b, float polygon_offset)
         int end_y = (int)floorf(y_max - 0.5f);
 
         for (int y = start_y; y <= end_y; ++y) {
+            raster_progress((uint32_t)width);
             float py = (float)y + 0.5f;
             float amount = (py - a->sy) / dy;
             float px = a->sx + dx * amount;
@@ -4797,7 +5364,8 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
                 {
                     MiniGLRixVertex rix = { 0.0f, 0.0f, vertex->sz, vertex->inv_w, color,
                                             ps, pt, pq, vertex->u1, vertex->v1, vertex->q1,
-                                            g_rix_secondary ? vertex->spec : 0U };
+                                            g_rix_secondary ? vertex->spec : 0U,
+                                            vertex->fog_coord };
 
                     if (!minigl_rix_backend_add_point_square(&g_rix, x_first, y_first, x_last,
                                                              y_last, &rix))
@@ -4820,8 +5388,11 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         corner[1].sx = corner[2].sx = (float)x_last + 1.0f;
         corner[0].sy = corner[1].sy = (float)y_first;
         corner[2].sy = corner[3].sy = (float)y_last + 1.0f;
+        /* A point's square: no polygon offset on RasterIX. */
+        g_rix.primitive_triangles = 1U;
         triangle_fill(&corner[0], &corner[1], &corner[2], polygon_offset);
         triangle_fill(&corner[0], &corner[2], &corner[3], polygon_offset);
+        g_rix.primitive_triangles = 0U;
         return;
     }
     mark_dirty(x_first, y_first, x_last, y_last);
@@ -4829,7 +5400,8 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
         point_pixels_ext(vertex, color, x_first, x_last, y_first, y_last, polygon_offset);
         return;
     }
-    for (y = y_first; y <= y_last; ++y)
+    for (y = y_first; y <= y_last; ++y) {
+        raster_progress((uint32_t)(x_last - x_first + 1));
         for (x = x_first; x <= x_last; ++x)
             fragment(x, y, vertex->sz,
                      vertex->q0 != 0.0f ? vertex->u0 / vertex->q0 : 0.0f,
@@ -4837,6 +5409,7 @@ static void point_screen(const Vertex *vertex, uint32_t color, float polygon_off
                      vertex->q1 != 0.0f ? vertex->u1 / vertex->q1 : 0.0f,
                      vertex->q1 != 0.0f ? vertex->v1 / vertex->q1 : 0.0f,
                      vertex->fog_coord, color, NULL, polygon_offset);
+    }
 }
 
 /* Takes ownership of `verts` (callers pass their own clip output): the face
@@ -4887,11 +5460,13 @@ static void render_clipped_polygon(Vertex *verts, unsigned count, uint32_t flat_
             line_screen(&verts[i], &verts[i + 1U == count ? 0U : i + 1U], polygon_offset);
         break;
     default:
+        g_stipple = fill_stipple();
         for (i = 2U; i < count; ++i) {
             if (i > 2U)
                 g_clip_start_cycle = minigl_profile_cycles();
             triangle_fill(&verts[0], &verts[i - 1U], &verts[i], polygon_offset);
         }
+        g_stipple = NULL;
         break;
     }
 }
@@ -4970,6 +5545,7 @@ typedef struct TriVertex {
 
 static struct {
     int fast;           /* RasterIX collecting and a filled polygon mode */
+    int direct;         /* the same for a triangle the CPU fills */
     float viewport_w;
     float viewport_x;
     float viewport_h;
@@ -4997,6 +5573,8 @@ static void tri_prepare(void)
      * sharing the vertex may still need when clipping. */
     g_tri.fast = g_rix_collecting > 0 && !g_user_clip_mask &&
                  polygon_mode != GL_POINT && polygon_mode != GL_LINE;
+    g_tri.direct = !g_rix_collecting && !g_user_clip_mask &&
+                   polygon_mode != GL_POINT && polygon_mode != GL_LINE;
     g_tri.viewport_w = (float)g_state.viewport_w;
     g_tri.viewport_x = (float)g_state.viewport_x;
     g_tri.viewport_h = (float)g_state.viewport_h;
@@ -5133,11 +5711,11 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
         triangle_unclipped_cube(v0, v1, v2, c0, c1, c2, provoking->color);
     } else {
         MiniGLRixVertex va = { v0->sx, v0->sy, v0->sz, v0->inv_w, c0,
-                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U };
+                               v0->u0, v0->v0, v0->q0, v0->u1, v0->v1, v0->q1, 0U, v0->fog_coord };
         MiniGLRixVertex vb = { v1->sx, v1->sy, v1->sz, v1->inv_w, c1,
-                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U };
+                               v1->u0, v1->v0, v1->q0, v1->u1, v1->v1, v1->q1, 0U, v1->fog_coord };
         MiniGLRixVertex vc = { v2->sx, v2->sy, v2->sz, v2->inv_w, c2,
-                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U };
+                               v2->u0, v2->v0, v2->q0, v2->u1, v2->v1, v2->q1, 0U, v2->fog_coord };
 
         if (g_state.shade_model == GL_FLAT) {
             /* The CPU path's flat colour is the provoking vertex's colour,
@@ -5161,12 +5739,51 @@ static void triangle_unclipped(const Vertex *v0, const Vertex *v1, const Vertex 
 /* `provoking` is the vertex whose colour a GL_FLAT triangle takes: the third
  * vertex for a list, strip or fan, and the vertex GL names for the quads and
  * polygons lowered here. */
+/* render_clipped_polygon() for a triangle inside the view volume: a vertex is
+ * projected once for all its triangles, and one that is culled is not copied. */
+static __attribute__((noinline)) void triangle_direct(TriVertex *a, TriVertex *b, TriVertex *c,
+                                                      const TriVertex *provoking)
+{
+    Vertex v[3];
+    float area;
+    int front;
+    unsigned i;
+
+    if (!project_tv(a) || !project_tv(b) || !project_tv(c))
+        return;
+    area = edge(&a->v, &b->v, c->v.sx, c->v.sy);
+    if (g_tri.check_min_area && fabsf(area) < g_tri.min_area2)
+        return;
+    front = g_tri.front_is_negative ? area < 0.0f : area > 0.0f;
+    if (g_tri.cull_enabled && (front ? g_tri.cull_front : g_tri.cull_back))
+        return;
+    v[0] = a->v;
+    v[1] = b->v;
+    v[2] = c->v;
+    for (i = 0U; i < 3U; ++i) {
+        v[i].color = front ? v[i].front_color : v[i].back_color;
+        v[i].flat_color = provoking->v.color;
+        if (g_ext.active) {
+            v[i].spec = front ? v[i].front_spec : v[i].back_spec;
+            v[i].flat_spec = front ? provoking->v.front_spec : provoking->v.back_spec;
+        }
+    }
+    g_stipple = fill_stipple();
+    triangle_fill(&v[0], &v[1], &v[2], polygon_offset_polygon(v, 3U));
+    g_stipple = NULL;
+}
+
 static void primitive_triangle_tv(TriVertex *a, TriVertex *b, TriVertex *c,
                                   const TriVertex *provoking)
 {
     unsigned c0;
     unsigned c1;
     unsigned c2;
+
+    if (g_tri.direct && (a->outcode | b->outcode | c->outcode) == 0U) {
+        triangle_direct(a, b, c, provoking);
+        return;
+    }
 
     if (!g_tri.fast || g_rix_collecting <= 0) {
         primitive_triangle_provoking(&a->v, &b->v, &c->v, &provoking->v);
@@ -5245,7 +5862,7 @@ static void primitive_line(const Vertex *first, const Vertex *second)
     input[0] = *first;
     input[1] = *second;
     input[0].flat_color = input[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         input[0].flat_spec = input[1].flat_spec = second->spec;
     count = clip_polygon(input, 2U, clipped);
     if (count < 2U || !project(&clipped[0]) || !project(&clipped[count - 1U]))
@@ -5306,7 +5923,7 @@ static void primitive_line_user(const Vertex *first, const Vertex *second)
     clipped[0] = t0 > 0.0f ? lerp_vertex(first, second, t0) : *first;
     clipped[1] = t1 < 1.0f ? lerp_vertex(first, second, t1) : *second;
     clipped[0].flat_color = clipped[1].flat_color = second->color;
-    if (g_ext.active && g_ext.secondary)
+    if ((g_ext.active && g_ext.secondary) || g_rix_secondary)
         clipped[0].flat_spec = clipped[1].flat_spec = second->spec;
     if (!project(&clipped[0]) || !project(&clipped[1]))
         return;
@@ -5437,10 +6054,13 @@ static void polygon_stream_emit(PolygonStream *stream, unsigned planes,
         if (g_ext.active)
             vertex.spec = stream->front ? vertex.front_spec : vertex.back_spec;
         if (!stream->measure && !stream->rejected) {
-            if (stream->mode == GL_FILL)
+            if (stream->mode == GL_FILL) {
+                g_stipple = fill_stipple();
                 triangle_fill(&stream->anchor, &stream->previous, &vertex, stream->depth_bias);
-            else if (stream->previous_edge)
+                g_stipple = NULL;
+            } else if (stream->previous_edge) {
                 polygon_stream_boundary(stream, &stream->previous, &vertex);
+            }
         }
     }
     stream->previous = vertex;
@@ -5527,6 +6147,7 @@ static void assemble(uint16_t mode, uint16_t stride, uint32_t base, const uint8_
     Vertex b;
     Vertex c;
     Vertex d;
+    g_span.mode = SPAN_UNKNOWN;
     if (++g_draw_epoch == 0U) {
         memset(g_vertex_cache_epoch, 0, sizeof(g_vertex_cache_epoch));
         g_draw_epoch = 1U;
@@ -5638,7 +6259,7 @@ void minigl_raster_init(void)
     g_rix.stencil_target_address = g_buffers.stencil_address;
     memset(&g_rix_diagnostics, 0, sizeof(g_rix_diagnostics));
     g_rix_depth_z16 = 0;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_frame = 0;
     for (index = 0U; index < 4U; ++index) {
         identity(g_matrix[index]);
@@ -5650,6 +6271,7 @@ void minigl_raster_init(void)
     memset(&g_state, 0, sizeof(g_state));
     g_state_valid = 0U;
     memset(g_textures, 0, sizeof(g_textures));
+    g_card_stale = 0U;
     texture_initialize(&g_default_texture, 0U);
     g_texture_allocations = NULL;
     g_texture_used = 0U;
@@ -5668,6 +6290,7 @@ void minigl_raster_init(void)
     g_state.enabled_flags = ZZ9K_MGL_STATE_DEPTH_TEST | ZZ9K_MGL_STATE_DEPTH_WRITE;
     g_polygon_offset_units = g_state.polygon_offset_units / (float)depth_max();
     g_polygon_depth_scale = ((float)g_state.depth_far - (float)g_state.depth_near) / 16777215.0f;
+    g_depth_base = (float)g_state.depth_near / 16777215.0f;
     g_state.color_mask = 0xfU;
     g_state.viewport_w = g_buffers.width;
     g_state.viewport_h = g_buffers.height;
@@ -5678,23 +6301,6 @@ void minigl_raster_init(void)
     g_state.tex_env_mode[1] = GL_MODULATE;
     minigl_lighting_reset();
     minigl_lighting_modelview(g_matrix[0]);
-}
-
-void minigl_raster_reset_textures(void)
-{
-    unsigned index;
-
-    for (index = 0U; index < MAX_TEXTURES; ++index)
-        if (g_textures[index].valid)
-            minigl_rix_backend_delete_texture(&g_rix, g_textures[index].id);
-    memset(g_textures, 0, sizeof(g_textures));
-    texture_initialize(&g_default_texture, 0U);
-    g_texture_allocations = NULL;
-    g_texture_used = 0U;
-    memset(g_texture_lookup, 0, sizeof(g_texture_lookup));
-    memset(g_bound_texture, 0, sizeof(g_bound_texture));
-    for (index = 0U; index < MAX_TMU; ++index)
-        g_bound_texture_info[index] = &g_default_texture;
 }
 
 static void rix_clear_stencil_target(uint32_t mask, uint32_t color, uint32_t depth)
@@ -5759,13 +6365,15 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (minigl_rix_backend_available(&g_rix) && rix_clear_replaces_targets(clear_mask) &&
-        (g_state.color_mask & 0xfU) == 0xfU) {
-        /* RasterIX rewrites both targets in full: drop CPU-format copies. */
+    if (!g_buffers.cpu_only && minigl_rix_backend_available(&g_rix) &&
+        rix_clear_replaces_targets(clear_mask) &&
+        (g_state.color_mask & 7U) == 7U) {
+        /* RasterIX rewrites both targets in full (RGB565 keeps no alpha):
+         * drop CPU-format copies. */
         rix_cpu_dirty_release(g_buffers.color, 1);
         rix_cpu_dirty_release(g_buffers.depth, 1);
     }
-    if (minigl_rix_backend_available(&g_rix) &&
+    if (!g_buffers.cpu_only && minigl_rix_backend_available(&g_rix) &&
         (rix_clear_replaces_targets(clear_mask) || rix_prepare_target()) &&
         minigl_rix_backend_clear(&g_rix, g_buffers.width, g_buffers.height,
                                  (uintptr_t)g_buffers.color, (uintptr_t)g_buffers.depth,
@@ -5801,8 +6409,10 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         int write_depth = (((clear_mask & GL_DEPTH_BUFFER_BIT) != 0U) || ((clear_mask & 2U) != 0U));
         if (!write_color && !write_depth)
             return;
-        if (write_color)
+        if (write_color) {
+            color = target_color(color);
             mark_dirty(x0, y0, x1, y1);
+        }
         uint32_t total_pix = (uint32_t)g_buffers.width * g_buffers.height;
         if (x0 == 0 && y0 == 0 && x1 == (int)g_buffers.width - 1 && y1 == (int)g_buffers.height - 1) {
             if (write_color) {
@@ -5846,7 +6456,7 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         if (g_depth_bits == 16U) {
             for (y = y0; y <= y1; ++y) {
                 uint32_t *row = &g_buffers.color[(uint32_t)y * g_buffers.width];
-                uint8_t *drow = g_buffers.depth + (size_t)y * g_buffers.width * 2U;
+                uint8_t *drow = write_depth ? g_buffers.depth + (size_t)y * g_buffers.width * 2U : NULL;
                 for (x = x0; x <= x1; ++x) {
                     if (write_color)
                         row[x] = cmask == 0xfU ? color : mask_color(row[x], color);
@@ -5859,7 +6469,7 @@ void minigl_raster_clear(uint32_t mask, uint32_t color, uint32_t depth)
         } else {
             for (y = y0; y <= y1; ++y) {
                 uint32_t *row = &g_buffers.color[(uint32_t)y * g_buffers.width];
-                uint8_t *drow = g_buffers.depth + (size_t)y * g_buffers.width * 3U;
+                uint8_t *drow = write_depth ? g_buffers.depth + (size_t)y * g_buffers.width * 3U : NULL;
                 for (x = x0; x <= x1; ++x) {
                     if (write_color)
                         row[x] = cmask == 0xfU ? color : mask_color(row[x], color);
@@ -5901,7 +6511,8 @@ void minigl_raster_set_state(const ZZ9KMiniGLPacketSetState *state)
     }
     g_polygon_offset_units = g_state.polygon_offset_units / (float)depth_max();
     g_polygon_depth_scale = ((float)g_state.depth_far - (float)g_state.depth_near) / 16777215.0f;
-    if (pixels() > g_buffers.depth_bytes / depth_bytes_per_pixel())
+    g_depth_base = (float)g_state.depth_near / 16777215.0f;
+    if (g_buffers.depth && pixels() > g_buffers.depth_bytes / depth_bytes_per_pixel())
         g_error |= RASTER_ERR_MEMORY;
     /* State is sent before selecting the CPU representation: RasterIX accepts
      * 24/32 requests as Z16, while a forced CPU context remains unchanged. */
@@ -5971,16 +6582,42 @@ int minigl_raster_pop_matrix(uint16_t mode)
     return 1;
 }
 
+/* A GL_RGB5_A1 texel's alpha as RasterIX's RGBA5551 page holds it. */
+static inline uint32_t one_bit_alpha(uint32_t rgba)
+{
+    return (rgba & 0xffffff00U) | ((rgba & 0x80U) != 0U ? 0xffU : 0U);
+}
+
 static uint16_t texture_gpu_format(const TextureLevel *image)
 {
-    return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT);
+    return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT) |
+           (image->internal_format == MW_GL_RGB5_A1 ? MINIGL_RIX_TEXTURE_RGB5_A1 : 0U) |
+           (image->framebuffer ? MINIGL_RIX_TEXTURE_FRAMEBUFFER : 0U);
+}
+
+/* RasterIX holds every level in the format chosen for level 0, and RGBA5551
+ * keeps one bit of the alpha that RGBA4444 keeps four of.  Zero when a level a
+ * draw can sample (the base one, and with a mipmap filter the ones above it)
+ * is GL_RGB5_A1 and level 0 is not, or the reverse. */
+static int texture_rix_alpha_depth_uniform(const Texture *t, unsigned first)
+{
+    const int one_bit = t->levels[0].internal_format == MW_GL_RGB5_A1;
+    const unsigned last = mip_filter(t->min_filter) && t->last_level > first ?
+                          t->last_level : first;
+    unsigned level;
+
+    for (level = first; level <= last; ++level)
+        if (t->levels[level].size != 0U &&
+            (t->levels[level].internal_format == MW_GL_RGB5_A1) != one_bit)
+            return 0;
+    return 1;
 }
 
 /* The LOD controls of a texture as the backend takes them.  Zero when the
  * CPU renderer would not sample the texture by level at all (no base image, a
  * base level above the max level), or when the base image is not of the
  * class and format of level 0, which the RasterIX image keeps for every
- * level. */
+ * level, or a sampled level has another alpha depth. */
 static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
 {
     unsigned first, last;
@@ -5990,6 +6627,7 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
     lod->min_lod = t->min_lod;
     lod->max_lod = t->max_lod;
     lod->controlled = (uint8_t)texture_lod_controlled(t);
+    lod->chain = t->complete;
     if (t->base_level >= ZZ9K_MINIGL_MAX_MIP_LEVELS || t->base_level > t->max_level)
         return 0;
     ext_mip_range(t, &first, &last, &complete);
@@ -5998,9 +6636,10 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
     lod->base_level = (uint8_t)first;
     lod->last_level = (uint8_t)(complete ? last : first);
     lod->complete = (uint8_t)complete;
-    return first == 0U ||
-           (t->levels[first].klass == t->levels[0].klass &&
-            t->levels[first].internal_rgb == t->levels[0].internal_rgb);
+    return (first == 0U ||
+            (t->levels[first].klass == t->levels[0].klass &&
+             t->levels[first].internal_rgb == t->levels[0].internal_rgb)) &&
+           texture_rix_alpha_depth_uniform(t, first);
 }
 
 /* The Texture shadow keeps the sampler state a client set, with or without a
@@ -6068,8 +6707,9 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
     Texture *texture_info;
     unsigned level;
     int cube = target == (uint16_t)MW_GL_TEXTURE_CUBE_MAP;
+    int volume = target == (uint16_t)MW_GL_TEXTURE_3D;
 
-    if (unit >= MAX_TMU || (target != GL_TEXTURE_2D && !cube)) {
+    if (unit >= MAX_TMU || (target != GL_TEXTURE_2D && !cube && !volume)) {
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
@@ -6078,8 +6718,10 @@ void minigl_raster_bind_texture(uint16_t unit, uint16_t target, uint32_t id)
     if (cube && texture_info != NULL)
         texture_info->cube = 1U;
     g_bound_texture_info[unit] = texture_info;
-    /* Units above 1 stay on the CPU.  A cube map's faces are ordinary 2D
-     * images; the draw path binds one face per triangle. */
+    /* Units above 1 and 3D textures stay on the CPU.  A cube map's faces are
+     * ordinary 2D images; the draw path binds one face per triangle. */
+    if (volume)
+        return;
     if (cube) {
         cube_ensure_gpu(id);
         if (unit < LEGACY_TMU)
@@ -6126,6 +6768,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
+    card_settle(id);
     texels = (uint64_t)width * height;
     switch (storage_format) {
     case ZZ9K_MGL_TEXFMT_RGBA8888: raw_size = texels * 4U; break;
@@ -6161,6 +6804,8 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
     image->height = height;
     image->format = format & ZZ9K_MGL_TEX_INTERNAL_RGB;
     image->internal_rgb = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U;
+    image->klass = image->internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA;
+    image->framebuffer = 0U;
     texture_complete(texture_info);
     if (image->internal_rgb)
         for (index = 0U; index < (uint32_t)texels; ++index)
@@ -6181,6 +6826,7 @@ void minigl_raster_tex_subimage(uint32_t id, uint16_t level, uint16_t xoffset, u
                                 uint16_t width, uint16_t height, uint16_t format,
                                 uint16_t slot, uint32_t size_bytes)
 {
+    card_settle(id);
     Texture *texture_info = texture(id);
     TextureLevel *image = texture_info && level < ZZ9K_MINIGL_MAX_MIP_LEVELS ? &texture_info->levels[level] : NULL;
     const uint8_t *source;
@@ -6283,6 +6929,8 @@ void minigl_raster_tex_sampler(uint32_t id, const MiniGLRasterSampler *sampler)
         texture_info->wrap_s = sampler->wrap_s;
         texture_info->wrap_t = sampler->wrap_t;
         texture_info->wrap_r = sampler->wrap_r;
+        texture_info->border_color = sampler->border_color;
+        texture_info->border_nonzero = sampler->border_nonzero;
         texture_info->base_level = sampler->base_level;
         texture_info->max_level = sampler->max_level;
         texture_info->min_lod = sampler->min_lod;
@@ -6312,6 +6960,7 @@ void minigl_raster_delete_texture(uint32_t id)
             if (image->size) { texture_unlink(image); g_texture_used -= image->size; }
         }
         texture_index(id, face, 0U);
+        card_forget(texture_info);
         memset(texture_info, 0, sizeof(*texture_info));
     }
     if (any) {
@@ -6354,10 +7003,12 @@ void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t kee
     texture_complete(texture_info);
     /* The RasterIX copy still holds the dropped levels. Forget it; the next
      * bind uploads the remaining levels from this store. */
-    if (cube)
+    if (cube) {
         minigl_rix_backend_delete_face(&g_rix, id, (uint8_t)face);
-    else
+    } else {
+        card_settle(id);
         minigl_rix_backend_delete_texture(&g_rix, id);
+    }
 }
 
 #ifdef MINIGL_HOST_TEST
@@ -6417,11 +7068,12 @@ static int draw_arrays_valid(uint16_t attr_code, uint16_t stride, uint32_t first
            stride == MINIGL_RASTER_VERTEX_STRIDE &&
            last_byte <= g_buffers.vertices_bytes;
 }
-/* Points are queued as pixel squares (point_screen); lines still need the
- * CPU rasterizer. */
+/* Points are queued as pixel squares (point_screen), width-1 lines as two
+ * triangles each (line_screen); wider lines go to the CPU from there. */
 static int rix_mode_supported(uint16_t mode)
 {
-    return mode == GL_POINTS ||
+    return mode == GL_POINTS || mode == GL_LINES || mode == GL_LINE_LOOP ||
+           mode == GL_LINE_STRIP ||
            mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP ||
            mode == GL_TRIANGLE_FAN || mode == GL_QUADS ||
            mode == GL_QUAD_STRIP || mode == GL_POLYGON;
@@ -6429,6 +7081,9 @@ static int rix_mode_supported(uint16_t mode)
 static uint32_t rix_draw_triangles(uint16_t mode, uint32_t count)
 {
     switch (mode) {
+    case GL_LINES: return count & ~1U;
+    case GL_LINE_STRIP: return count >= 2U ? 2U * (count - 1U) : 0U;
+    case GL_LINE_LOOP: return count >= 2U ? 2U * count : 0U;
     case GL_TRIANGLES: return count / 3U;
     case GL_TRIANGLE_STRIP:
     case GL_TRIANGLE_FAN:
@@ -6442,21 +7097,23 @@ static uint32_t rix_draw_triangles(uint16_t mode, uint32_t count)
 /* The backend sees only its own pool: a texture it does not hold is
  * "residency exhausted", and a cube map with a missing face is a GL 1.3
  * reason.  The CPU store knows whether the application ever defined level 0
- * of the image unit 0 samples.  An image with no level 0 (never defined,
- * or only deeper levels) has nothing to upload, so nothing ran out; the draw
- * is named for that. */
+ * of the image TMU0 samples (unit 1's when it draws alone).  An image with no
+ * level 0 (never defined, or only deeper levels) has nothing to upload, so
+ * nothing ran out; the draw is named for that. */
 static uint32_t rix_texture_reason(uint32_t reason)
 {
     int cube = (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U;
+    unsigned unit = g_rix.unit1_alone ? 1U : 0U;
     unsigned face;
 
     if ((reason != ZZ9K_MGL_FALLBACK_RESIDENCY_EXHAUSTED &&
          !(cube && reason == ZZ9K_MGL_FALLBACK_GL13_TEXTURE)) ||
-        (g_state.enabled_flags & ZZ9K_MGL_STATE_TEXTURE_2D_0) == 0U)
+        (g_state.enabled_flags &
+         (unit ? ZZ9K_MGL_STATE_TEXTURE_2D_1 : ZZ9K_MGL_STATE_TEXTURE_2D_0)) == 0U)
         return reason;
     for (face = 0U; face < (cube ? 6U : 1U); ++face) {
-        const Texture *image = cube ? texture_face(g_bound_texture[0], face) :
-                                      g_bound_texture_info[0];
+        const Texture *image = cube ? texture_face(g_bound_texture[unit], face) :
+                                      g_bound_texture_info[unit];
 
         if (image == NULL ? cube : image->levels[0].size == 0U)
             return ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0;
@@ -6468,14 +7125,20 @@ static uint32_t rix_fallback_reason(uint32_t reason)
 {
     if ((g_state.reserved & ZZ9K_MGL_STATE_FLAG_FORCE_CPU) != 0U)
         return ZZ9K_MGL_FALLBACK_FORCED_CPU;
+    if (border_color_blocks_rix())
+        return ZZ9K_MGL_FALLBACK_BORDER_COLOR;
     if (reason == ZZ9K_MGL_FALLBACK_NONE && g_rix_cpu_frame &&
         g_rix_cpu_reason != ZZ9K_MGL_FALLBACK_NONE)
         return g_rix_cpu_reason;
-    return reason == ZZ9K_MGL_FALLBACK_NONE ?
-        ZZ9K_MGL_FALLBACK_DRAW_REJECTED : rix_texture_reason(reason);
+    if (reason == ZZ9K_MGL_FALLBACK_NONE)
+        return g_rix.reject_stage == MINIGL_RIX_REJECT_FOG ? ZZ9K_MGL_FALLBACK_FOG :
+                                                             ZZ9K_MGL_FALLBACK_DRAW_REJECTED;
+    return rix_texture_reason(reason);
 }
 static int rix_begin_draw(void)
 {
+    if (g_buffers.cpu_only || border_color_blocks_rix())
+        return 0;
     if (!minigl_rix_backend_begin_draw(&g_rix, g_buffers.width, g_buffers.height,
                                        (uintptr_t)g_buffers.color,
                                        (uintptr_t)g_buffers.depth))
@@ -6499,6 +7162,30 @@ static void rix_note_reject(uint16_t mode)
         g_rix_logged_rejects |= bit;
         minigl_rix_backend_log_reject(&g_rix, mode);
     }
+}
+
+/* With an object w other than 1 the near plane is at the eye distance n * w
+ * (the clip test is z_clip + w_clip >= 0 and both carry w), so the fog plane
+ * value is no longer bounded by 0.25: geometry the CPU fogs as near can read
+ * the unit's no-fog cutoff or leave its range.  As on the wire path
+ * (wire_fog_w_not_one), a fogged draw with any vertex whose w is not 1 stays on
+ * the CPU. */
+static int arrays_fog_w_not_one(uint32_t base, const uint8_t *indices, uint32_t first,
+                                uint32_t count)
+{
+    uint32_t index;
+
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U)
+        return 0;
+    for (index = 0U; index < count; ++index) {
+        const uint8_t *source;
+
+        if (vertex_address(base, index_at(indices, first, index), MINIGL_RASTER_VERTEX_STRIDE,
+                           &source) &&
+            bef(source + 44U) != 1.0f)
+            return 1;
+    }
+    return 0;
 }
 
 static int rix_draw(uint16_t mode, uint16_t stride, uint32_t base,
@@ -6543,11 +7230,14 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (rix_draw(mode, vertex_stride, vertex_base_offset, NULL, first, count)) {
+    int fog_w = arrays_fog_w_not_one(vertex_base_offset, NULL, first, count);
+
+    if (!fog_w && rix_draw(mode, vertex_stride, vertex_base_offset, NULL, first, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
     } else if (rix_cpu_draw_permitted()) {
-        uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
+        uint32_t reason = rix_fallback_reason(fog_w ? ZZ9K_MGL_FALLBACK_FOG :
+                              minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
         minigl_profile_fallback(reason, rix_draw_triangles(mode, count));
@@ -6558,8 +7248,7 @@ void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t verte
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, NULL, first, count);
     }
@@ -6592,11 +7281,14 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
         g_context_backend_logged = 1;
         minigl_rix_backend_log_context_backend(&g_rix);
     }
-    if (rix_draw(mode, vertex_stride, vertex_base_offset, indices, 0U, count)) {
+    int fog_w = arrays_fog_w_not_one(vertex_base_offset, indices, 0U, count);
+
+    if (!fog_w && rix_draw(mode, vertex_stride, vertex_base_offset, indices, 0U, count)) {
         minigl_profile_count(MGLP_N_DRAW_HW, 1U);
         ++g_frame_draws_hardware;
     } else if (rix_cpu_draw_permitted()) {
-        uint32_t reason = rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix));
+        uint32_t reason = rix_fallback_reason(fog_w ? ZZ9K_MGL_FALLBACK_FOG :
+                              minigl_rix_backend_eval_fallback(&g_rix));
         ++g_frame_draws_software;
         minigl_profile_count(MGLP_N_DRAW_SW, 1U);
         minigl_profile_fallback(reason, rix_draw_triangles(mode, count));
@@ -6607,8 +7299,7 @@ void minigl_raster_draw_elements(uint16_t mode, uint16_t attr_code, uint16_t ver
             minigl_rix_backend_log_fallback(reason);
         }
         g_rix_cpu_reason = reason;
-        if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-            g_rix_cpu_frame = 1;
+        rix_cpu_round_trip_note();
         if (!rix_cpu_visible()) return;
         assemble(mode, vertex_stride, vertex_base_offset, indices, 0U, count);
     }
@@ -6622,7 +7313,7 @@ void minigl_raster_present(const ZZ9KMiniGLPacketPresent *present)
     g_frame_draws_hardware = 0U;
     g_frame_draws_software = 0U;
     g_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
-    g_rix_cpu_fallbacks = 0U;
+    g_rix_cpu_round_trips = 0U;
     g_rix_cpu_reason = ZZ9K_MGL_FALLBACK_NONE;
     g_rix_cpu_frame = 0;
     if (!present || !ready() ||
@@ -6698,12 +7389,13 @@ void minigl_raster_reset_frame_counters(void)
     g_last_frame_fallback_reason = ZZ9K_MGL_FALLBACK_NONE;
 }
 
-/* Shared by the exported upload and by minigl_raster_upload_rgba8, which
- * passes the 2D face and folds the cube branches away. */
+/* Shared by the exported uploads and by minigl_raster_upload_rgba8, which
+ * passes the 2D face and folds the cube branches away.  A 3D level
+ * (MINIGL_RASTER_FACE_3D) stays in the CPU store only. */
 static inline __attribute__((always_inline)) int
 raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
-                    uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                    uint8_t klass, uint16_t internal_format)
+                    uint16_t height, uint16_t depth, const uint32_t *rgba_pixels,
+                    int internal_rgb, uint8_t klass, uint16_t internal_format, uint8_t framebuffer)
 {
     Texture *texture_info;
     TextureLevel *image;
@@ -6711,14 +7403,17 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     uint64_t texels;
     uint64_t output_size;
     uint32_t index;
-    int cube = face != MINIGL_RASTER_FACE_2D;
+    int volume = face == MINIGL_RASTER_FACE_3D;
+    int cube = face != MINIGL_RASTER_FACE_2D && !volume;
 
-    if (!ready() || !width || !height || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+    if (!ready() || !width || !height || !depth || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
         (cube && face > 5U)) {
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
-    texels = (uint64_t)width * height;
+    if (!cube && !volume)
+        card_settle(id);
+    texels = (uint64_t)width * height * depth;
     output_size = texels * sizeof(uint32_t);
     if (!texture_pool_ensure((uint32_t)output_size, g_texture_used)) {
         g_error |= RASTER_ERR_TEXTURE;
@@ -6736,6 +7431,8 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
     texture_info = texture_create_face(id, cube ? face : 0U);
     if (cube && texture_info)
         texture_info->cube = 1U;
+    if (volume && texture_info)
+        texture_info->volume = 1U;
     image = texture_info ? &texture_info->levels[level] : NULL;
     if (!image || !texture_alloc(image, (uint32_t)output_size, &pool_offset)) {
         g_error |= RASTER_ERR_TEXTURE;
@@ -6747,16 +7444,24 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
             uint32_t *dst = (uint32_t *)(g_buffers.texture_pool + pool_offset);
             for (index = 0U; index < (uint32_t)texels; ++index)
                 dst[index] |= 0xffU;
+        } else if (internal_format == MW_GL_RGB5_A1 && !volume) {
+            /* One bit of alpha for the CPU renderer too, so that its draws
+             * of this texture agree with RasterIX's. */
+            uint32_t *dst = (uint32_t *)(g_buffers.texture_pool + pool_offset);
+            for (index = 0U; index < (uint32_t)texels; ++index)
+                dst[index] = one_bit_alpha(dst[index]);
         }
     } else {
         memset(g_buffers.texture_pool + pool_offset, 0, (size_t)output_size);
     }
     image->width = width;
     image->height = height;
+    image->depth = depth;
     image->format = internal_rgb ? ZZ9K_MGL_TEX_INTERNAL_RGB : 0U;
     image->internal_rgb = (uint8_t)(internal_rgb ? 1U : 0U);
     image->klass = klass;
     image->internal_format = internal_format;
+    image->framebuffer = framebuffer;
     texture_complete(texture_info);
     if (!cube || face == 0U) {
         unsigned unit;
@@ -6765,6 +7470,8 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                 g_bound_texture_info[unit] = texture_info;
         }
     }
+    if (volume)
+        return 1;
     /* Any level definition can change what the LOD metadata describes (the
      * base image, whether the chain is complete, its last level), so every
      * successful upload refreshes it, not only level 0. */
@@ -6782,19 +7489,62 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
 
 int minigl_raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
                                uint16_t height, const uint32_t *rgba_pixels, int internal_rgb,
-                               uint8_t klass, uint16_t internal_format)
+                               uint8_t klass, uint16_t internal_format, uint8_t framebuffer)
 {
-    return raster_upload_level(id, face, level, width, height, rgba_pixels, internal_rgb,
-                               klass, internal_format);
+    return raster_upload_level(id, face, level, width, height, 1U, rgba_pixels, internal_rgb,
+                               klass, internal_format, framebuffer);
+}
+
+int minigl_raster_upload_volume(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
+                                uint16_t depth, const uint32_t *rgba_pixels, int internal_rgb,
+                                uint8_t klass, uint16_t internal_format)
+{
+    return raster_upload_level(id, MINIGL_RASTER_FACE_3D, level, width, height, depth,
+                               rgba_pixels, internal_rgb, klass, internal_format, 0U);
 }
 
 int minigl_raster_upload_rgba8(uint32_t id, uint16_t level, uint16_t width, uint16_t height,
                                const uint32_t *rgba_pixels, int internal_rgb)
 {
-    return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height,
+    return raster_upload_level(id, MINIGL_RASTER_FACE_2D, level, width, height, 1U,
                                rgba_pixels, internal_rgb,
                                internal_rgb ? ZZ9K_MGL_TEXCLASS_RGB : ZZ9K_MGL_TEXCLASS_RGBA,
-                               internal_rgb ? 0x1907U : 0x1908U);
+                               internal_rgb ? 0x1907U : 0x1908U, 0U);
+}
+
+int minigl_raster_subimage_volume(uint32_t id, uint16_t level, const uint32_t origin[3],
+                                  const uint32_t size[3], const uint32_t *level_pixels,
+                                  int internal_rgb)
+{
+    Texture *texture_info = texture_face(id, 0U);
+    TextureLevel *image = (texture_info && texture_info->volume &&
+                           level < ZZ9K_MINIGL_MAX_MIP_LEVELS) ?
+                          &texture_info->levels[level] : NULL;
+    uint32_t *dest;
+    uint32_t y, z, x;
+
+    if (!ready() || !image || !image->size || !level_pixels ||
+        origin[0] > image->width || size[0] > image->width - origin[0] ||
+        origin[1] > image->height || size[1] > image->height - origin[1] ||
+        origin[2] > image->depth || size[2] > image->depth - origin[2]) {
+        g_error |= RASTER_ERR_TEXTURE;
+        return 0;
+    }
+    dest = (uint32_t *)(g_buffers.texture_pool + image->offset);
+    for (z = 0U; z < size[2]; ++z) {
+        for (y = 0U; y < size[1]; ++y) {
+            size_t at = ((size_t)(origin[2] + z) * image->height + origin[1] + y) *
+                        image->width + origin[0];
+
+            if (internal_rgb) {
+                for (x = 0U; x < size[0]; ++x)
+                    dest[at + x] = level_pixels[at + x] | 0xffU;
+            } else {
+                memcpy(dest + at, level_pixels + at, (size_t)size[0] * sizeof(uint32_t));
+            }
+        }
+    }
+    return 1;
 }
 
 int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uint16_t xoffset,
@@ -6817,19 +7567,39 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
+    if (!cube)
+        card_settle(id);
     dest = (uint32_t *)(g_buffers.texture_pool + image->offset);
+    uint64_t pool_began = mwts_begin();
     for (y = 0; y < height; ++y) {
         uint32_t *dst_row = dest + (size_t)(yoffset + y) * image->width + xoffset;
         const uint32_t *src_row = rgba_pixels +
             (size_t)(yoffset + y) * image->width + xoffset;
         if (internal_rgb) {
-            uint32_t x;
-            for (x = 0; x < width; ++x)
+            uint32_t x = 0U;
+#if defined(__ARM_NEON)
+            /* Video frames: the module builds at -O2, which leaves this
+             * loop scalar. */
+            for (; x + 8U <= width; x += 8U) {
+                uint32x4_t opaque = vdupq_n_u32(0xffU);
+
+                vst1q_u32(dst_row + x, vorrq_u32(vld1q_u32(src_row + x), opaque));
+                vst1q_u32(dst_row + x + 4U, vorrq_u32(vld1q_u32(src_row + x + 4U), opaque));
+            }
+#endif
+            for (; x < width; ++x)
                 dst_row[x] = src_row[x] | 0xffU;
+        } else if (image->internal_format == MW_GL_RGB5_A1) {
+            uint32_t x;
+
+            for (x = 0U; x < width; ++x)
+                dst_row[x] = one_bit_alpha(src_row[x]);
         } else {
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }
     }
+    mwts_end(MWTS_POOL, pool_began);
+    uint64_t backend_began = mwts_begin();
     if (cube) {
         if (minigl_rix_backend_subimage_face(&g_rix, id, (uint8_t)face, level, xoffset,
                                              yoffset, width, height, dest, image->width,
@@ -6839,13 +7609,39 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                            texture_gpu_format(image)))
             texture_sync_gpu(id, face, texture_info);
     } else if (!minigl_rix_backend_subimage_texture(&g_rix, id, level, xoffset, yoffset,
-                                             width, height, rgba_pixels,
+                                             width, height, dest,
                                              image->width, image->height) &&
         minigl_rix_backend_upload_texture(&g_rix, id, level, dest,
                                           image->width, image->height,
                                           texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
+    mwts_end(MWTS_BACKEND, backend_began);
     return 1;
+}
+
+#if defined(MINIGL_HOST_TEST)
+void minigl_raster_test_refresh_textures(void)
+{
+    minigl_rix_backend_test_refresh(&g_rix);
+}
+
+const MiniGLRixBackend *minigl_raster_test_backend(void)
+{
+    return &g_rix;
+}
+#endif
+
+int minigl_raster_has_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
+                            uint16_t height)
+{
+    int cube = face != MINIGL_RASTER_FACE_2D;
+    const Texture *texture_info = (cube && face > 5U) ? NULL : texture_face(id, cube ? face : 0U);
+
+    if (!texture_info || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
+        !texture_info->levels[level].size || texture_info->levels[level].width != width ||
+        texture_info->levels[level].height != height)
+        return 0;
+    return minigl_rix_backend_holds_level(&g_rix, id, cube, (uint8_t)face, level);
 }
 
 int minigl_raster_subimage_rgba8(uint32_t id, uint16_t level, uint16_t xoffset, uint16_t yoffset,
@@ -6886,7 +7682,7 @@ static void conv_prepare(void)
 {
     g_need_eye = vert_needs_eye();
     g_need_normal = vert_needs_normal();
-    g_conv.plain = !g_user_clip_mask && !g_need_eye && !g_need_normal &&
+    g_conv.plain = !g_wire_blend && !g_user_clip_mask && !g_need_eye && !g_need_normal &&
                    !(g_mw_state != NULL &&
                      (g_mw_state->lighting_enabled ||
                       g_mw_state->texgen[0].s_enabled || g_mw_state->texgen[0].t_enabled ||
@@ -6973,6 +7769,47 @@ static const float *ext_gen_plane(const mw_texgen_state *gen, unsigned component
  * (S, T, R, Q) from the vertex or the current coordinate, texgen (including
  * R, Q, normal map and reflection map) and its texture matrix, and lighting
  * may split off the specular term. */
+/* Keep v in object space for object-linear texgen. Only the modelview
+ * position and normal feeding the rest of the pipeline are replaced. */
+static void v9_blend_transform(const float *v, float clip[4], float eye[4],
+                               float normal[3], int need_normal)
+{
+    const mw_blend_state *blend = g_wire_blend;
+    const uint8_t *weights = g_wire_weights +
+                            ((size_t)(v - g_wire_base) / MW_OBJECT_WORDS) * g_wire_blend_stride;
+    unsigned units = blend->units ? blend->units : 1U;
+
+    memset(eye, 0, 4U * sizeof(float));
+    memset(normal, 0, 3U * sizeof(float));
+    for (unsigned u = 0U; u < units; ++u) {
+        float w = mw_bef(weights + u * 4U);
+        const float *m = NULL, *nm = NULL;
+
+        if (w == 0.0f)
+            continue;
+        if (blend->use_palette || u != 0U) {
+            const mw_blend_matrix *unit = blend->use_palette ?
+                &blend->palette[weights[4U * MW_VERTEX_UNITS + u]] : &blend->modelview[u - 1U];
+
+            if (unit->defined) {
+                m = unit->eye;
+                nm = unit->normal;
+            }
+        } else {
+            m = g_matrix[0];
+            nm = g_mw_state->normal_matrix;
+        }
+        for (unsigned k = 0U; k < 4U; ++k)
+            eye[k] += w * (m ? v[0] * m[k] + v[1] * m[k + 4U] +
+                              v[2] * m[k + 8U] + v[3] * m[k + 12U] : v[k]);
+        if (need_normal)
+            for (unsigned k = 0U; k < 3U; ++k)
+                normal[k] += w * (nm ? v[16] * nm[k] + v[17] * nm[k + 3U] +
+                                       v[18] * nm[k + 6U] : v[16U + k]);
+    }
+    transform_mvp(g_matrix[1], eye[0], eye[1], eye[2], eye[3], clip);
+}
+
 static void v9_vert_convert_ext(const float *v, Vertex *out)
 {
     const mw_state *s = g_mw_state;
@@ -6984,25 +7821,27 @@ static void v9_vert_convert_ext(const float *v, Vertex *out)
     int need_direction = 0, need_sphere = 0;
     unsigned unit, component;
 
-    transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
-    out->x = clip[0];
-    out->y = clip[1];
-    out->z = clip[2];
-    out->w = clip[3];
-    eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
-    eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
-    eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
-    eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
-    out->fog_coord = eye[3] != 0.0f ? fabsf(eye[2] / eye[3]) : 0.0f;
-    if (g_user_clip_mask)
-        memcpy(out->eye, eye, sizeof(out->eye));
-    {
+    if (g_wire_blend) {
+        v9_blend_transform(v, clip, eye, normal_eye, 1);
+    } else {
         const float *nm = s->normal_matrix;
 
+        transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
+        eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
+        eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
+        eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
+        eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
         normal_eye[0] = nm[0] * v[16] + nm[3] * v[17] + nm[6] * v[18];
         normal_eye[1] = nm[1] * v[16] + nm[4] * v[17] + nm[7] * v[18];
         normal_eye[2] = nm[2] * v[16] + nm[5] * v[17] + nm[8] * v[18];
     }
+    out->x = clip[0];
+    out->y = clip[1];
+    out->z = clip[2];
+    out->w = clip[3];
+    out->fog_coord = eye[3] != 0.0f ? fabsf(eye[2] / eye[3]) : 0.0f;
+    if (g_user_clip_mask)
+        memcpy(out->eye, eye, sizeof(out->eye));
     if (s->lighting_enabled) {
         minigl_lighting_shade_wire_v9_separate(eye, normal_eye, &v[4], &out->front_color,
                                                &out->back_color, &front_spec, &back_spec);
@@ -7135,28 +7974,29 @@ static void v9_vert_convert(const float *v, Vertex *out)
         minigl_profile_geom_add_cycles(MGLP_GEOM_CONV, c_conv);
         return;
     }
-    transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
+    float eye[4] = {0};
+    float normal_eye[3] = {0};
+    if (g_wire_blend)
+        v9_blend_transform(v, clip, eye, normal_eye, g_need_normal);
+    else
+        transform_mvp(g_mvp, v[0], v[1], v[2], v[3], clip);
     out->x = clip[0];
     out->y = clip[1];
     out->z = clip[2];
     out->w = clip[3];
 
-    float eye[4] = {0};
-    if (g_need_eye || g_user_clip_mask) {
+    if (!g_wire_blend && (g_need_eye || g_user_clip_mask)) {
         const float *mv = g_matrix[0];
         eye[0] = v[0] * mv[0] + v[1] * mv[4] + v[2] * mv[8] + v[3] * mv[12];
         eye[1] = v[0] * mv[1] + v[1] * mv[5] + v[2] * mv[9] + v[3] * mv[13];
         eye[2] = v[0] * mv[2] + v[1] * mv[6] + v[2] * mv[10] + v[3] * mv[14];
         eye[3] = v[0] * mv[3] + v[1] * mv[7] + v[2] * mv[11] + v[3] * mv[15];
-        out->fog_coord = (g_need_eye && eye[3] != 0.0f) ? fabsf(eye[2] / eye[3]) : 0.0f;
-        if (g_user_clip_mask)
-            memcpy(out->eye, eye, sizeof(out->eye));
-    } else {
-        out->fog_coord = 0.0f;
     }
+    out->fog_coord = (g_need_eye && eye[3] != 0.0f) ? fabsf(eye[2] / eye[3]) : 0.0f;
+    if (g_user_clip_mask)
+        memcpy(out->eye, eye, sizeof(out->eye));
 
-    float normal_eye[3] = {0};
-    if (g_need_normal) {
+    if (!g_wire_blend && g_need_normal) {
         if (g_mw_state) {
             const float *nm = g_mw_state->normal_matrix;
             normal_eye[0] = nm[0] * v[16] + nm[3] * v[17] + nm[6] * v[18];
@@ -7277,7 +8117,7 @@ static inline void tri_vertex_convert(const float *source, TriVertex *t)
 {
     v9_vert_convert(source, &t->v);
     t->projected = 0;
-    if (g_tri.fast)
+    if (g_tri.fast || g_tri.direct)
         t->outcode = vertex_outcode(&t->v);
 }
 
@@ -7374,10 +8214,7 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
     Vertex a, b;
     TriVertex slot[4];
 
-    conv_prepare();
-    tri_prepare();
-
-    if (g_user_clip_mask && (flags & V9_POLYGON_STYLE_MASK) && mode >= GL_TRIANGLES) {
+    if ((g_user_clip_mask || g_wire_blend) && (flags & V9_POLYGON_STYLE_MASK) && mode >= GL_TRIANGLES) {
         v9_clipped_lowered(mode, object_vertices, count, flags, edge_mask);
         return;
     }
@@ -7644,20 +8481,145 @@ static void assemble_wire_v9_prims(uint16_t mode, const float *object_vertices,
     }
 }
 
+/* Per-assembly cache: the dry run and CPU replay can have different
+ * conversion state. Clear only the tags, never the transformed records. */
+#define WIRE_TRI_CACHE_SIZE 512U
+static TriVertex g_wire_tri_cache[WIRE_TRI_CACHE_SIZE];
+
+static __attribute__((noinline)) void assemble_wire_indexed(const mw_packed_indexed *draw)
+{
+    uint16_t keys[WIRE_TRI_CACHE_SIZE];
+    TriVertex spill[2];
+    float vertex[MW_OBJECT_WORDS];
+    float extra_coords[MW_OBJECT_VERTEX_UNITS_WORDS];
+    float *extra = g_ext.active && (draw->format >> MW_PACK_TEX2) ? extra_coords : NULL;
+    const float *saved_extra = g_wire_extra;
+    const float *saved_base = g_wire_base;
+
+    memset(keys, 0xff, sizeof(keys));
+    mw_packed_indexed_vertex_init(draw, vertex, extra,
+                                 extra ? (const float (*)[4])&g_mw_state->texcoord_current[2] : NULL);
+    g_wire_base = vertex;
+    g_wire_extra = extra;
+    for (uint32_t i = 0; i < draw->count; i += 3U) {
+        TriVertex *corner[3];
+
+        for (unsigned j = 0; j < 3U; ++j) {
+            uint16_t index = mw_be16(draw->indices + (i + j) * 2U);
+            unsigned slot = index & (WIRE_TRI_CACHE_SIZE - 1U);
+            TriVertex *t = &g_wire_tri_cache[slot];
+
+            if (keys[slot] != index) {
+                /* An earlier corner can still point here. Convert a
+                 * conflicting index into its own slot until emission. */
+                if ((j >= 1U && t == corner[0]) || (j == 2U && t == corner[1]))
+                    t = &spill[j - 1U];
+                else
+                    keys[slot] = index;
+                mw_packed_indexed_vertex_load(draw, index, vertex, extra);
+                tri_vertex_convert(vertex, t);
+            }
+            corner[j] = t;
+        }
+        primitive_triangle_tv(corner[0], corner[1], corner[2], corner[2]);
+    }
+    g_wire_extra = saved_extra;
+    g_wire_base = saved_base;
+}
+
+/* Lighting costs far more than the clip position, and culling drops about
+ * half of a closed object, so this assembly lights a vertex when the first
+ * triangle that survives needs it. Without lighting, reading the vertex twice
+ * costs more than that saves. */
+static __attribute__((noinline)) void assemble_wire_indexed_lit(const mw_packed_indexed *draw)
+{
+    uint16_t keys[WIRE_TRI_CACHE_SIZE];
+    uint8_t lit[WIRE_TRI_CACHE_SIZE + 2U];
+    TriVertex spill[2];
+    float vertex[MW_OBJECT_WORDS];
+
+    memset(keys, 0xff, sizeof(keys));
+    mw_packed_indexed_vertex_init(draw, vertex, NULL, NULL);
+    for (uint32_t i = 0; i < draw->count; i += 3U) {
+        TriVertex *corner[3];
+        uint8_t *corner_lit[3];
+        uint16_t index[3];
+        unsigned any, all;
+
+        for (unsigned j = 0; j < 3U; ++j) {
+            unsigned slot;
+            TriVertex *t;
+
+            index[j] = mw_be16(draw->indices + (i + j) * 2U);
+            slot = index[j] & (WIRE_TRI_CACHE_SIZE - 1U);
+            t = &g_wire_tri_cache[slot];
+            corner_lit[j] = &lit[slot];
+            if (keys[slot] != index[j]) {
+                /* As in assemble_wire_indexed. */
+                if ((j >= 1U && t == corner[0]) || (j == 2U && t == corner[1])) {
+                    t = &spill[j - 1U];
+                    corner_lit[j] = &lit[WIRE_TRI_CACHE_SIZE + j - 1U];
+                } else {
+                    keys[slot] = index[j];
+                }
+                mw_packed_indexed_vertex_load(draw, index[j], vertex, NULL);
+                transform_mvp(g_mvp, vertex[0], vertex[1], vertex[2], vertex[3], t->v.clip);
+                t->outcode = vertex_outcode(&t->v);
+                t->projected = 0;
+                *corner_lit[j] = 0U;
+            }
+            corner[j] = t;
+        }
+        any = corner[0]->outcode | corner[1]->outcode | corner[2]->outcode;
+        all = corner[0]->outcode & corner[1]->outcode & corner[2]->outcode;
+        if (all)
+            continue;
+        if (!any) {
+            float area;
+
+            if (!project_tv(corner[0]) || !project_tv(corner[1]) || !project_tv(corner[2]))
+                continue;
+            /* The culling test of triangle_unclipped. */
+            area = edge(&corner[0]->v, &corner[1]->v, corner[2]->v.sx, corner[2]->v.sy);
+            if ((g_tri.front_is_negative ? area < 0.0f : area > 0.0f) ? g_tri.cull_front :
+                                                                       g_tri.cull_back)
+                continue;
+        }
+        for (unsigned j = 0; j < 3U; ++j) {
+            if (*corner_lit[j])
+                continue;
+            mw_packed_indexed_vertex_load(draw, index[j], vertex, NULL);
+            v9_vert_convert(vertex, &corner[j]->v);
+            *corner_lit[j] = 1U;
+        }
+        primitive_triangle_tv(corner[0], corner[1], corner[2], corner[2]);
+    }
+}
+
 /* RasterIX collection and CPU fallback both go through this assembly. */
 static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
                              uint32_t count, uint32_t flags,
-                             const uint32_t *edge_mask)
+                             const uint32_t *edge_mask, const mw_packed_indexed *packed)
 {
     g_user_clip_mask = g_mw_state ?
         g_mw_state->user_clip_mask & ((1U << MW_USER_CLIP_PLANES) - 1U) : 0U;
     g_ext.active = !g_rix_collecting && ext_build();
+    g_span.mode = SPAN_UNKNOWN;
     g_rix_secondary = g_rix_collecting > 0 &&
                       (g_state.gl13_flags & ZZ9K_MGL_GL13_SECONDARY) != 0U;
     g_cube_rix = g_rix_collecting > 0 && (g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U &&
                  cube_rix_routable();
-    g_wire_base = object_vertices;
-    assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
+    conv_prepare();
+    tri_prepare();
+    if (packed && g_tri.fast && g_tri.cull_enabled && !g_wire_blend && !g_cube_rix &&
+        g_mw_state && g_mw_state->lighting_enabled) {
+        assemble_wire_indexed_lit(packed);
+    } else if (packed) {
+        assemble_wire_indexed(packed);
+    } else {
+        g_wire_base = object_vertices;
+        assemble_wire_v9_prims(mode, object_vertices, count, flags, edge_mask);
+    }
     g_ext.active = 0;
     g_rix_secondary = 0;
     g_cube_rix = 0;
@@ -7670,27 +8632,26 @@ static void assemble_wire_v9(uint16_t mode, const float *object_vertices,
  * checked, and a draw the face path would refuse goes to the CPU whole. */
 static __attribute__((noinline, cold)) int
 cube_draw_dry(uint16_t mode, const float *object_vertices, uint32_t count,
-              uint32_t flags, const uint32_t *edge_mask)
+              uint32_t flags, const uint32_t *edge_mask, const mw_packed_indexed *packed)
 {
     int ok;
 
     g_cube_dry = 1;
     g_rix_collecting = 1;
-    assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+    assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
     ok = g_rix_collecting > 0;
     g_rix_collecting = 0;
     g_cube_dry = 0;
     return ok;
 }
 
-static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
-                          uint32_t flags, const uint32_t *edge_mask, uint32_t reason)
+/* Counts a draw the CPU renders for `reason`.  Once the shared target was
+ * handed to the CPU, the rest of the frame stays there. */
+static void cpu_draw_note(uint32_t reason, uint32_t triangles)
 {
-    if (!rix_cpu_draw_permitted())
-        return;
     ++g_frame_draws_software;
     minigl_profile_count(MGLP_N_DRAW_SW, 1U);
-    minigl_profile_fallback(reason, rix_draw_triangles(mode, count));
+    minigl_profile_fallback(reason, triangles);
     if (g_frame_fallback_reason == ZZ9K_MGL_FALLBACK_NONE && reason != ZZ9K_MGL_FALLBACK_NONE)
         g_frame_fallback_reason = reason;
     if (reason != ZZ9K_MGL_FALLBACK_NONE && !(g_logged_fallback_mask & (1U << reason))) {
@@ -7698,24 +8659,150 @@ static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t 
         minigl_rix_backend_log_fallback(reason);
     }
     g_rix_cpu_reason = reason;
-    if (++g_rix_cpu_fallbacks >= MINIGL_RIX_CPU_FALLBACKS_PER_FRAME)
-        g_rix_cpu_frame = 1;
+    rix_cpu_round_trip_note();
+}
+
+static void draw_wire_cpu(uint16_t mode, const float *object_vertices, uint32_t count,
+                          uint32_t flags, const uint32_t *edge_mask,
+                          const mw_packed_indexed *packed, uint32_t reason)
+{
+    if (!rix_cpu_draw_permitted())
+        return;
+    cpu_draw_note(reason, rix_draw_triangles(mode, count));
     minigl_profile_push(MGLP_CPU);
     if (minigl_raster_finish()) {
         g_rix_collecting = 0;
-        assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+        assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
     }
     minigl_profile_pop();
 }
 
-void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
-                                uint32_t count, uint32_t flags,
-                                const uint32_t *edge_mask)
+/* Window pixels [*first, *last) whose centres lie in the span from `origin`
+ * over `count` zoomed pixels, limited to [0, limit). */
+static void image_span(float origin, float zoom, uint32_t count, int limit,
+                       int *first, int *last)
+{
+    float end = origin + zoom * (float)count;
+    float lo = fminf(origin, end), hi = fmaxf(origin, end);
+
+    *first = lo < 0.0f ? 0 : lo > (float)limit ? limit : (int)ceilf(lo - 0.5f);
+    *last = hi < 0.0f ? 0 : hi > (float)limit ? limit : (int)ceilf(hi - 0.5f);
+}
+
+/* Image pixel of a window pixel centre, or -1 outside the image. */
+static inline int image_index(float centre, float origin, float zoom, uint32_t count)
+{
+    float at = (centre - origin) / zoom;
+
+    at = zoom < 0.0f ? ceilf(at) - 1.0f : floorf(at);
+    return at >= 0.0f && at < (float)count ? (int)at : -1;
+}
+
+void minigl_raster_draw_image(const MiniGLRasterImage *image)
+{
+    const uint32_t bitmap_words = (image->width + 31U) / 32U;
+    const int depth_test = (g_state.enabled_flags & ZZ9K_MGL_STATE_DEPTH_TEST) != 0U;
+    int x0, x1, y0, y1, wx, wy;
+
+    if (!ready() || !rix_cpu_draw_permitted())
+        return;
+    image_span(image->x, image->zoom_x, image->width, (int)g_buffers.width, &x0, &x1);
+    image_span(image->y, image->zoom_y, image->height, (int)g_buffers.height, &y0, &y1);
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    cpu_draw_note(minigl_rix_backend_available(&g_rix) ? ZZ9K_MGL_FALLBACK_DRAW_IMAGE :
+                                                         minigl_rix_backend_eval_fallback(&g_rix),
+                  0U);
+    if (!minigl_raster_finish())
+        return;
+    for (wy = y0; wy < y1; ++wy) {
+        int j = image_index((float)wy + 0.5f, image->y, image->zoom_y, image->height);
+        int y = (int)g_buffers.height - 1 - wy;
+
+        if (j < 0)
+            continue;
+        for (wx = x0; wx < x1; ++wx) {
+            int i = image_index((float)wx + 0.5f, image->x, image->zoom_x, image->width);
+            uint32_t index = (uint32_t)y * g_buffers.width + (uint32_t)wx;
+            uint32_t color = image->color, depth_value = 0U;
+            float z = image->z;
+
+            if (i < 0 || !fragment_in_scissor(wx, y))
+                continue;
+            if (image->kind == MW_DRAW_IMAGE_RGBA8) {
+                color = be32(image->data + ((size_t)j * image->width + (size_t)i) * 4U);
+            } else if (image->kind == MW_DRAW_IMAGE_BITMAP) {
+                uint32_t word = be32(image->data +
+                                     ((size_t)j * bitmap_words + (size_t)i / 32U) * 4U);
+
+                if (!((word >> (31U - ((uint32_t)i & 31U))) & 1U))
+                    continue;
+            } else {
+                z = bef(image->data + ((size_t)j * image->width + (size_t)i) * 4U);
+            }
+            if (depth_test) {
+                uint32_t max_depth = depth_max();
+
+                depth_value = (uint32_t)(clamp01(z) * (float)max_depth + 0.5f);
+                if (depth_value > max_depth)
+                    depth_value = max_depth;
+                if (!fragment_depth_test(index, &depth_value))
+                    continue;
+            }
+            if (fragment_tests(index, depth_value, color))
+                fragment_store(index, depth_value, color);
+        }
+    }
+    mark_dirty(x0, (int)g_buffers.height - y1, x1 - 1, (int)g_buffers.height - 1 - y0);
+}
+
+void minigl_raster_accum_return(const float *accum, float value, uint32_t x0, uint32_t y0,
+                                uint32_t x1, uint32_t y1)
+{
+    uint32_t x, y;
+
+    if (!ready() || (g_state.color_mask & 0xfU) == 0U || x0 >= x1 || y0 >= y1 ||
+        !rix_cpu_draw_permitted() || !minigl_raster_finish())
+        return;
+    for (y = y0; y < y1; ++y) {
+        for (x = x0; x < x1; ++x) {
+            size_t index = (size_t)y * g_buffers.width + x;
+            const float *a = accum + index * 4U;
+            uint32_t color = rgba(ext_byte(a[0] * value), ext_byte(a[1] * value),
+                                  ext_byte(a[2] * value), ext_byte(a[3] * value));
+
+            g_buffers.color[index] = (g_state.color_mask & 0xfU) == 0xfU ? color :
+                                     mask_color(g_buffers.color[index], color);
+        }
+    }
+    mark_dirty((int)x0, (int)y0, (int)x1 - 1, (int)y1 - 1);
+}
+
+/* The CPU fog distance of a wire vertex is |eye z / eye w| (v9_vert_convert),
+ * and RasterIX fog is fed |eye z| (minigl_rix_backend_set_projection); with
+ * the affine modelview the backend requires, eye w is the object w.  A vertex
+ * whose w is not 1 would be fogged differently by the two, so a fogged draw
+ * with one stays on the CPU. */
+static int wire_fog_w_not_one(const float *object_vertices, uint32_t count)
+{
+    uint32_t index;
+
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) == 0U)
+        return 0;
+    for (index = 0U; index < count; ++index)
+        if (object_vertices[(size_t)index * MW_OBJECT_WORDS + 3U] != 1.0f)
+            return 1;
+    return 0;
+}
+
+static void draw_wire_v9(uint16_t mode, const float *object_vertices,
+                         uint32_t count, uint32_t flags, const uint32_t *edge_mask,
+                         const mw_packed_indexed *packed)
 {
     uint32_t c_geom_start = minigl_profile_cycles();
     unsigned style = 0;
 
-    if (!ready() || count == 0 || !object_vertices)
+    if (!ready() || count == 0 || (!object_vertices && !packed))
         return;
 
     if (!g_context_backend_logged) {
@@ -7723,12 +8810,12 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
         minigl_rix_backend_log_context_backend(&g_rix);
     }
 
-    if (g_mw_state && g_mw_state->user_clip_mask && (flags & V9_POLYGON_STYLE_MASK) &&
+    if ((g_wire_blend || (g_mw_state && g_mw_state->user_clip_mask)) && (flags & V9_POLYGON_STYLE_MASK) &&
         mode >= GL_TRIANGLES) {
         /* Select front/back mode after clipping. A mixed-mode draw may
          * contain outlines, which RasterIX cannot render as polygons. */
         style = 1U;
-    } else if (flags != 0 && count >= 3 && mode >= GL_TRIANGLES) {
+    } else if ((flags & V9_POLYGON_STYLE_MASK) && count >= 3 && mode >= GL_TRIANGLES) {
         float area = mw_clipped_area(g_mvp, (float)g_state.viewport_w, (float)g_state.viewport_h,
                                      object_vertices, object_vertices + MW_OBJECT_WORDS,
                                      object_vertices + 2 * MW_OBJECT_WORDS);
@@ -7737,9 +8824,15 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
         style = (flags >> (front ? MW_LOWERED_FRONT_SHIFT : MW_LOWERED_BACK_SHIFT)) & 3U;
     }
 
-    if (!g_rix_cpu_frame && style == 0U && minigl_rix_backend_available(&g_rix) &&
+    /* The indexed entry only accepts XYZ, whose object w is always 1. */
+    int fog_w = !packed && (g_wire_blend ?
+        (g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U :
+        wire_fog_w_not_one(object_vertices, count));
+
+    if (!g_buffers.cpu_only && !border_color_blocks_rix() &&
+        !g_rix_cpu_frame && style == 0U && !fog_w && minigl_rix_backend_available(&g_rix) &&
         (!ext_sampler_blocks_rix() || cube_rix_routable()) &&
-        (g_state.gl13_flags == 0U ||
+        ((g_state.gl13_flags == 0U && g_state.feature_flags == 0U) ||
          minigl_rix_backend_eval_fallback(&g_rix) == ZZ9K_MGL_FALLBACK_NONE)) {
         /* Same refusal reporting as rix_draw: GLQuake's immediate-mode
          * draws arrive here, and "draw rejected" alone named no cause. */
@@ -7747,14 +8840,14 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
             g_rix.reject_stage = MINIGL_RIX_REJECT_MODE;
             rix_note_reject(mode);
         } else if ((g_state.gl13_flags & ZZ9K_MGL_GL13_CUBE) != 0U && cube_rix_routable() &&
-                   !cube_draw_dry(mode, object_vertices, count, flags, edge_mask)) {
+                   !cube_draw_dry(mode, object_vertices, count, flags, edge_mask, packed)) {
             g_rix.reject_stage = MINIGL_RIX_REJECT_RECORD;
             rix_note_reject(mode);
         } else if (!rix_begin_draw()) {
             rix_note_reject(mode);
         } else {
             g_rix_collecting = 1;
-            assemble_wire_v9(mode, object_vertices, count, flags, edge_mask);
+            assemble_wire_v9(mode, object_vertices, count, flags, edge_mask, packed);
             if (g_rix_collecting > 0 &&
                 minigl_rix_backend_end_draw(&g_rix, (uintptr_t)g_buffers.color,
                                             (uintptr_t)g_buffers.depth)) {
@@ -7772,13 +8865,38 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
     }
 
     /* Fallback to software rasterizer */
-    uint32_t base_reason = (style != 0U) ? ZZ9K_MGL_FALLBACK_POLYGON_MODE
-                                         : minigl_rix_backend_eval_fallback(&g_rix);
+    uint32_t base_reason = (style != 0U) ? ZZ9K_MGL_FALLBACK_POLYGON_MODE :
+                           fog_w ? ZZ9K_MGL_FALLBACK_FOG :
+                                   minigl_rix_backend_eval_fallback(&g_rix);
     if (style == 0U && base_reason == ZZ9K_MGL_FALLBACK_NONE && ext_sampler_blocks_rix())
         base_reason = ZZ9K_MGL_FALLBACK_GL13_TEXTURE;
     uint32_t reason = rix_fallback_reason(base_reason);
-    draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, reason);
+    draw_wire_cpu(mode, object_vertices, count, flags, edge_mask, packed, reason);
     minigl_profile_geom_add_total_cycles(c_geom_start);
+}
+
+void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
+                                uint32_t count, uint32_t flags,
+                                const uint32_t *edge_mask)
+{
+    draw_wire_v9(mode, object_vertices, count, flags, edge_mask, NULL);
+}
+
+void minigl_raster_draw_wire_blended(uint16_t mode, const float *object_vertices,
+                                     uint32_t count, uint32_t flags, const uint32_t *edge_mask,
+                                     const mw_blend_state *blend,
+                                     const uint8_t *weights, uint32_t stride)
+{
+    g_wire_blend = blend;
+    g_wire_weights = weights;
+    g_wire_blend_stride = stride;
+    draw_wire_v9(mode, object_vertices, count, flags, edge_mask, NULL);
+    g_wire_blend = NULL;
+}
+
+void minigl_raster_draw_wire_v9_indexed(const mw_packed_indexed *draw)
+{
+    draw_wire_v9(GL_TRIANGLES, NULL, draw->count, 0, NULL, draw);
 }
 
 /* Packed draws whose state makes the general convert a plain transform
@@ -7789,7 +8907,10 @@ void minigl_raster_draw_wire_v9(uint16_t mode, const float *object_vertices,
  * clipping stays the general path. */
 #define FAST_MAX 2048U
 typedef struct FastVert {
-    float x, y, z, w;
+    union {
+        struct { float x, y, z, w; };
+        float clip[4];
+    };
     MiniGLRixVertex rix;
     unsigned outcode;
     int screen; /* -1: unprojectable; otherwise four screen edge bits. */
@@ -7804,15 +8925,16 @@ static int packed_fast_needs_ext(void)
 
     if (minigl_rix_backend_lod_capable(&g_rix))
         flags &= ~ZZ9K_MGL_GL13_LOD_BIAS;
-    return g_mw_state != NULL && (flags != 0U || ext_sampler_blocks_rix());
+    return border_color_blocks_rix() ||
+           (g_mw_state != NULL && (flags != 0U || ext_sampler_blocks_rix()));
 }
 
 static int packed_fast_eligible(void)
 {
     uint16_t polygon_mode = g_state.polygon_mode ? g_state.polygon_mode : GL_FILL;
 
-    if (!ready() || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) ||
-        packed_fast_needs_ext())
+    if (!ready() || g_buffers.cpu_only || g_rix_cpu_frame || !minigl_rix_backend_available(&g_rix) ||
+        g_state.feature_flags != 0U || packed_fast_needs_ext())
         return 0;
     if (polygon_mode == GL_POINT || polygon_mode == GL_LINE)
         return 0;
@@ -8012,7 +9134,7 @@ static const uint8_t *fast_load(const uint8_t *q, FastVert *fv,
     pos[3] = position == 4U ? bef(q) : 1.0f;
     if (position == 4U)
         q += 4;
-    transform_xyzw(pos, &fv->x);
+    transform_xyzw(pos, fv->clip);
     fv->outcode = fast_outcode(fv->x, fv->y, fv->z, fv->w);
     fast_project(fv, fv->x, fv->y, fv->z, fv->w);
     if (color_mode == 1U) {
@@ -8170,7 +9292,7 @@ fast_load_xyz_st_neon(const uint8_t *wire, unsigned count, unsigned color_mode,
         /* The fourth object coordinate is exactly +1, so the last
          * unfused multiply-accumulate reduces to this same add. */
         clip = vaddq_f32(clip, m3);
-        vst1q_f32(&f->x, clip);
+        vst1q_f32(f->clip, clip);
         f->outcode = neon_outcode(clip);
         if (!f->outcode) {
             float w = vgetq_lane_f32(clip, 3);
@@ -8254,6 +9376,13 @@ int minigl_raster_draw_packed_fast(const uint8_t *payload, uint32_t bytes,
     if ((format >> MW_PACK_TEX2) != 0U || !mw_packed_layout(format, &constants, &words))
         return 0;
     position = ((format >> 0) & 3U) + 2U;
+    /* The fog plane carries |eye z| and the CPU fogs |eye z / eye w|: a packed
+     * position with a w is left to the general path, which checks each w
+     * (wire_fog_w_not_one).  Orthographic fog needs each vertex's distance
+     * (MiniGLRixVertex.fog), which this path does not compute. */
+    if ((g_state.enabled_flags & ZZ9K_MGL_STATE_FOG) != 0U &&
+        (position == 4U || g_rix.fog_ortho))
+        return 0;
     color_mode = (format >> 2) & 3U;
     tex0 = (format >> 4) & 3U;
     tex1 = (format >> 6) & 3U;
@@ -8340,6 +9469,6 @@ int minigl_raster_draw_packed_fast(const uint8_t *payload, uint32_t bytes,
 
 void minigl_raster_cpu_redraw(uint16_t mode, const float *object_vertices, uint32_t count)
 {
-    draw_wire_cpu(mode, object_vertices, count, 0, NULL,
+    draw_wire_cpu(mode, object_vertices, count, 0, NULL, NULL,
                   rix_fallback_reason(minigl_rix_backend_eval_fallback(&g_rix)));
 }

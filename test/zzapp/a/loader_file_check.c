@@ -6,6 +6,7 @@
 
 #include "aar/app.h"
 #include "zzapp_runtime.h"
+#include "loader_feed.h"
 
 #ifndef ZZAPP_PROBE_ELF
 #error "ZZAPP_PROBE_ELF must name the app ELF"
@@ -37,7 +38,7 @@ int main(void)
         uint32_t chunk = (uint32_t)size - offset;
         if (chunk > 65536u)
             chunk = 65536u;
-        assert(zzapp_loader_chunk(offset, image + offset, chunk) == AAR_OK);
+        assert(test_loader_chunk(offset, image + offset, chunk) == AAR_OK);
         offset += chunk;
     }
     do {

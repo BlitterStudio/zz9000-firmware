@@ -378,10 +378,10 @@ void minigl_profile_report(void)
     uint32_t divisor;
     static const char *const names[MGLP_STAGES] = {
         " idle=", " parse=", " geom=", " cpu=", " emit=", " fifo=", " stall=",
-        " fence=", " tgt=", " tex=", " pres=", " sdr=", " scpy=", " sfli=", " op=",
-        " front="
+        " fence=", " tgt=", " tex=", " pres=", " sdr=", " scpy=", " sfli=", " srest=",
+        " op=", " front="
     };
-    static char line[1024];
+    static char line[1280];
     const uint32_t *n = g_minigl_profile_counts;
     uint64_t print_start;
     uint32_t window;
@@ -408,7 +408,8 @@ void minigl_profile_report(void)
     written = snprintf(line, sizeof(line),
                        "[MGLP] %lu.%lus fr=%lu pk=%lu op=%lu ap=%lu kB=%lu cmd=%lu tri=%lu "
                        "cull=%lu hw=%lu sw=%lu fb=%lu fw=%lu sub=%lu fp=%lu tx=%lu "
-                       "up=%lu ub=%lu pin=%lu ev=%lu fbk=",
+                       "up=%lu ub=%lu pin=%lu ev=%lu cow=%lu/%lu dp=%lu "
+                       "dfc=%lu/%lu/%lu/%lu dfw=%lu.%lu dlag=%lu.%lu fbk=",
                        (unsigned long)(window / 10U), (unsigned long)(window % 10U),
                        (unsigned long)n[MGLP_N_FRAMES],
                        (unsigned long)g_mglp.packets, (unsigned long)n[MGLP_N_OPS],
@@ -427,7 +428,20 @@ void minigl_profile_report(void)
                        (unsigned long)n[MGLP_N_RIX_UPLOADS],
                        (unsigned long)(n[MGLP_N_RIX_UPLOAD_BYTES] / 1024U),
                        (unsigned long)n[MGLP_N_PIN_DRAINS],
-                       (unsigned long)n[MGLP_N_EVICTIONS]);
+                       (unsigned long)n[MGLP_N_EVICTIONS],
+                       (unsigned long)n[MGLP_N_COW],
+                       (unsigned long)(n[MGLP_N_COW_BYTES] / 1024U),
+                       (unsigned long)n[MGLP_N_DEFERRED],
+                       (unsigned long)n[MGLP_N_FORCED_PRESENT],
+                       (unsigned long)n[MGLP_N_FORCED_SYNC],
+                       (unsigned long)n[MGLP_N_FORCED_COMMAND],
+                       (unsigned long)n[MGLP_N_FORCED_CONTEXT],
+                       (unsigned long)(mglp_tenth_ms(n[MGLP_N_FORCED_US], divisor) / 10U),
+                       (unsigned long)(mglp_tenth_ms(n[MGLP_N_FORCED_US], divisor) % 10U),
+                       (unsigned long)(mglp_tenth_ms(n[MGLP_N_DEFER_LAG_US],
+                                                     n[MGLP_N_DEFER_LAG_SAMPLES]) / 10U),
+                       (unsigned long)(mglp_tenth_ms(n[MGLP_N_DEFER_LAG_US],
+                                                     n[MGLP_N_DEFER_LAG_SAMPLES]) % 10U));
     used = written > 0 ? (size_t)written : 0U;
     for (reason = 1U; reason < ZZ9K_MGL_FALLBACK_MAX; ++reason)
         if (g_mglp.fallback_draws[reason] != 0U) {

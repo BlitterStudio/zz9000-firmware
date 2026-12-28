@@ -83,6 +83,7 @@ static void test_stop_wakes_each_cancellable_wait(void)
 		{ ZZAPP_WAIT_AUDIO_REQ, "audio request" },
 		{ ZZAPP_WAIT_FLIP, "display flip" },
 		{ ZZAPP_WAIT_EVENT, "message" },
+		{ ZZAPP_WAIT_BLOCK, "block store" },
 	};
 	size_t i;
 

@@ -11,6 +11,8 @@
 #define ZZUSB_DIAG_EVENT_COUNT       64U
 #define ZZUSB_DIAG_EVENT_SIZE        32U
 #define ZZUSB_DIAG_COUNTER_COUNT     16U
+/* Data cache line: the unit the page is written and flushed in. */
+#define ZZUSB_DIAG_LINE_SIZE         32U
 
 #define ZZUSB_DIAG_OFF_MAGIC         0U
 #define ZZUSB_DIAG_OFF_GENERATION    4U
@@ -71,9 +73,7 @@ enum zzusb_diag_event_type {
     ZZUSB_DIAG_EVENT_HIGH_WATER,
     ZZUSB_DIAG_EVENT_PERIODIC,
     ZZUSB_DIAG_EVENT_ISO,
-    ZZUSB_DIAG_EVENT_BOOT_PORTSC,
-    ZZUSB_DIAG_EVENT_BOOT_VBUS_OFF,
-    ZZUSB_DIAG_EVENT_BOOT_VBUS_ON
+    ZZUSB_DIAG_EVENT_BOOT_PORTSC
 };
 
 struct zzusb_diag_event {
@@ -102,6 +102,9 @@ void zzusb_diag_record(uint16_t type, uint16_t status,
                        uint8_t direction, uint16_t topology,
                        uint16_t schedule, uint32_t detail,
                        uint32_t timestamp);
+/* Something other than zzusb_diag_publish() may have written the page:
+ * the next publication writes all of it again. */
+void zzusb_diag_page_clobbered(void);
 void zzusb_diag_publish(volatile void *page, size_t page_size,
                         uint32_t capabilities, uint32_t epoch,
                         uint32_t last_request_id, uint32_t queue_state,

@@ -13,7 +13,7 @@
 /* The core-0 lease decoder can build a Tremor codebook with up to
  * 64 KiB of stack scratch. Keep room for the rest of its call chain. */
 _STACK_SIZE = DEFINED(_STACK_SIZE) ? _STACK_SIZE : 0x20000;
-/* Subtract the system stack and the 6 KiB of exception stacks from
+/* Subtract the system stack and the 13 KiB of exception stacks from
  * the 8 MiB runtime region. */
 _HEAP_SIZE = DEFINED(_HEAP_SIZE) ? _HEAP_SIZE :
 	(0x00800000 - _STACK_SIZE - _ABORT_STACK_SIZE - _SUPERVISOR_STACK_SIZE -
@@ -21,7 +21,13 @@ _HEAP_SIZE = DEFINED(_HEAP_SIZE) ? _HEAP_SIZE :
 
 _ABORT_STACK_SIZE = DEFINED(_ABORT_STACK_SIZE) ? _ABORT_STACK_SIZE : 1024;
 _SUPERVISOR_STACK_SIZE = DEFINED(_SUPERVISOR_STACK_SIZE) ? _SUPERVISOR_STACK_SIZE : 2048;
-_IRQ_STACK_SIZE = DEFINED(_IRQ_STACK_SIZE) ? _IRQ_STACK_SIZE : 1024;
+/* The IRQ stack grows down towards the top of the system stack, where
+ * main() keeps its loop state. The video interrupt's capture mode change
+ * (isr_video, video_mode_init_internal, init_vdma and a newlib printf)
+ * needs about 1.1 KiB of frames on top of the 240 bytes the BSP vector and
+ * the GIC handler push, plus the UART write path: 1 KiB overflowed into
+ * main()'s timer reads at every boot and Amiga reset. */
+_IRQ_STACK_SIZE = DEFINED(_IRQ_STACK_SIZE) ? _IRQ_STACK_SIZE : 8192;
 _FIQ_STACK_SIZE = DEFINED(_FIQ_STACK_SIZE) ? _FIQ_STACK_SIZE : 1024;
 _UNDEF_STACK_SIZE = DEFINED(_UNDEF_STACK_SIZE) ? _UNDEF_STACK_SIZE : 1024;
 

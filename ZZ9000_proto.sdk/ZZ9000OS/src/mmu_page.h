@@ -51,6 +51,27 @@ int mmu_section_set_ddr_outer_noncacheable(uintptr_t section_addr);
  * compiled when ZZ9000_MINIGL_RING_WINDOW_INNER_NC is set (and always in the host test).
  */
 int mmu_section_set_ddr_normal_noncacheable(uintptr_t section_addr);
+/*
+ * Map the 1 MB DDR section at pa a second time at va, as "Normal, inner and
+ * outer non-cacheable" (the BSP's NORM_NONCACHE). va must be a section of
+ * the PL window that still has the BSP's strongly ordered mapping (nothing
+ * uses it), and pa a section the BSP still maps itself, write-back; that
+ * identity mapping stays as it is. Stores through the alias go to DDR in
+ * program order and never enter a cache, so a caller that writes a range
+ * through it must first make sure no dirty line of that range is left in
+ * the caches through the identity mapping. Same calling rules as above:
+ * boot, core 0, before core 1 starts. The change hook is told. Returns 1
+ * when va has the alias on return (also when it already had), 0 and no
+ * change otherwise.
+ */
+int mmu_section_alias_ddr_noncacheable(uintptr_t va, uintptr_t pa);
+/*
+ * 1 when every byte of [addr, addr + length) is mapped Normal, inner and
+ * outer write-back: the BSP's DDR section, or such a page of a section
+ * mmu_page_set_noncacheable() split. 0 for every other mapping and for a
+ * length of 0. Reads the translation table and changes nothing.
+ */
+int mmu_range_is_write_back(uintptr_t addr, uint32_t length);
 /* Change whole 4 KiB pages of firmware code to privileged read-only,
  * executable mappings. start/end must be page aligned. */
 int mmu_page_set_readonly_executable(uintptr_t start, uintptr_t end);

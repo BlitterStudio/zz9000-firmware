@@ -35,6 +35,10 @@ uint32_t mw_validate_packet_report(const uint8_t *packet, uint32_t bytes,
 /* As above, also indicates whether context-owned residency needs preflight. */
 uint32_t mw_validate_wire_packet_report(const uint8_t *packet, uint32_t bytes,
                                         uint32_t *failed_opcode, int *has_resident_draw);
+/* Validation of one command payload, as the packet validators apply it.
+ * Trusted submissions are not validated as packets; handlers of variable
+ * records use this before reading them. */
+int mw_command_valid(uint32_t opcode, const uint8_t *payload, uint32_t bytes);
 
 /*
  * Visits an already structurally validated packet.  Callers MUST first use

@@ -197,6 +197,7 @@ static zzm_header_t valid_header(uint32_t image_size)
     header.header_size = ZZM_HEADER_SIZE;
     header.format_version = ZZM_FORMAT_VERSION;
     header.module_id = ZZM_MODULE_MPEG2;
+    header.module_version = 1U;
     header.module_abi_version = ZZM_MODULE_ABI_VERSION;
     header.slot_load_address = zzm_slots[0].address;
     header.image_size = image_size;
@@ -935,6 +936,17 @@ int main(int argc, char **argv)
     header = valid_header(sizeof(image));
     test_hash(image, sizeof(image), header.image_sha256);
     CHECK(zzm_verify_image(&header, image, ZZM_HEADER_SIZE + sizeof(image) - 1, test_hash) == ZZM_STATE_REJECTED_SLOT);
+    /* WebM modules before version 2 only work with one firmware build. */
+    header = valid_header(sizeof(image));
+    test_hash(image, sizeof(image), header.image_sha256);
+    header.module_id = ZZM_MODULE_WEBM;
+    strcpy(header.name, "WEBM");
+    header.slot_load_address = zzm_slots[1].address;
+    header.init_entry = header.slot_load_address;
+    header.module_version = 1U;
+    CHECK(zzm_verify_image(&header, image, ZZM_HEADER_SIZE + sizeof(image), test_hash) == ZZM_STATE_REJECTED_ABI);
+    header.module_version = 2U;
+    CHECK(zzm_verify_image(&header, image, ZZM_HEADER_SIZE + sizeof(image), test_hash) == ZZM_STATE_LOADED);
     test_legacy_module_load_is_sliced();
     test_legacy_module_load_lifecycle();
     test_legacy_module_failure_poisoning();

@@ -637,12 +637,15 @@ static void test_blocking_api_lock_and_slot_resources(void)
 	CHECK(irq_restore_calls == 1U);
 	CHECK(THREAD(kernel, 0).wake_reason == ZZAPP_WAKE_READY);
 
-	CHECK(zzapp_kernel_surface_bind(&kernel, 0, 11u, 0x200000u,
-					 0x2000u) == 0);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 1, 12u, 0x201000u,
-					 0x1000u) != 0);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 1, 12u, 0x202000u,
-					 0x1000u) == 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 0, 11u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0x200000u },
+			0x2000u) == 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 1, 12u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0x201000u },
+			0x1000u) != 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 1, 12u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0x202000u },
+			0x1000u) == 0);
 	CHECK(zzapp_kernel_audio_open(&kernel, 0, 1) == 0);
 	CHECK(zzapp_kernel_audio_open(&kernel, 1, 1) == 0);
 	CHECK(zzapp_kernel_audio_open(&kernel, 2, 1) != 0);
@@ -1321,7 +1324,9 @@ static void test_init_clears_threads_left_by_a_previous_run(void)
 
 	kinit_n(&kernel, 8u);
 	start_range(&kernel, 3u, 1u);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 3u, 1u, 0x200000u, 0x1000u) == 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 3u, 1u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0x200000u },
+			0x1000u) == 0);
 	CHECK(THREAD(kernel, 3).state == ZZAPP_THREAD_RUNNABLE);
 	kinit_n(&kernel, 8u);
 	CHECK(THREAD(kernel, 3).state == ZZAPP_THREAD_STOPPED);
@@ -1567,18 +1572,73 @@ static void test_api_lock_handoff_with_pids_above_31_and_255(void)
 	CHECK(kernel.api_handoff == 40u);
 }
 
+static void test_surface_page_leases(void)
+{
+	zzapp_kernel_t kernel;
+	const uint32_t lease[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x200f80u, 0x200fc0u };
+	const uint32_t sharing_before[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x200e00u };
+	const uint32_t sharing_after[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x201200u };
+	const uint32_t adjacent[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x202000u };
+
+	kinit(&kernel);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 0u, 1u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0u, 0x200fc0u },
+			0x100u) != 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 0u, 1u, lease, 0u) != 0);
+	/* These unaligned front and back ranges can overlap for one owner. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 0u, 1u, lease, 0x100u) == 0);
+	CHECK(WORDS(0).resources.surface_bytes == 0x100u);
+	CHECK(memcmp(WORDS(0).resources.surface_buffers, lease, sizeof(lease)) == 0);
+	/* Disjoint bytes on either rounded page conflict; the next page is free. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 1u, 2u, sharing_before, 0x100u) != 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 1u, 2u, sharing_after, 0x100u) != 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 2u, 3u, adjacent, 0x1000u) == 0);
+	zzapp_kernel_surface_unbind(&kernel, 0u);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 1u, 2u, sharing_after, 0x100u) == 0);
+}
+
 /* Surfaces, audio, GL and sessions are per record, for any pid. */
 static void test_per_record_resources_do_not_cross(void)
 {
 	zzapp_kernel_t kernel;
+	const uint32_t first[ZZAPP_KERNEL_SURFACE_BUFFERS] = {
+		0x200000u, 0x208000u, 0x20c000u
+	};
+	const uint32_t second[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x202000u, 0x206000u };
+	const uint32_t conflict[ZZAPP_KERNEL_SURFACE_BUFFERS] = { 0x202000u, 0u, 0x209000u };
 	unsigned i;
 
 	kinit_n(&kernel, 300u);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, 0x200000u, 0x2000u) == 0);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 200u, 2u, 0x201000u, 0x1000u) != 0);
-	CHECK(zzapp_kernel_surface_bind(&kernel, 200u, 2u, 0x202000u, 0x1000u) == 0);
-	CHECK(WORDS(100).resources.surface_base == 0x200000u);
-	CHECK(WORDS(200).resources.surface_base == 0x202000u);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, first, 0x2000u) == 0);
+	/* The requested spare overlaps the first lease's back, even with no
+	 * back in the request. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 200u, 2u, conflict, 0x2000u) != 0);
+	/* The requested front overlaps the first lease's spare. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 200u, 2u,
+			(const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0x20d000u },
+			0x1000u) != 0);
+	CHECK(WORDS(200).resources.surface_bytes == 0u);
+	CHECK(WORDS(200).resources.surface_generation == 0u);
+	CHECK(memcmp(WORDS(200).resources.surface_buffers,
+		     (const uint32_t[ZZAPP_KERNEL_SURFACE_BUFFERS]){ 0u },
+		     sizeof(second)) == 0);
+	/* Retry: the front/back spans overlap, but their buffers do not. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 200u, 2u, second, 0x2000u) == 0);
+
+	/* An exact rebind works; any change must preserve the original lease. */
+	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, first, 0x2000u) == 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 2u, first, 0x2000u) != 0);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, first, 0x1000u) != 0);
+	for (i = 0u; i < ZZAPP_KERNEL_SURFACE_BUFFERS; i++) {
+		uint32_t changed[ZZAPP_KERNEL_SURFACE_BUFFERS];
+
+		memcpy(changed, first, sizeof(changed));
+		changed[i] = 0x210000u;
+		CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, changed, 0x2000u) != 0);
+	}
+	CHECK(zzapp_kernel_surface_bind(&kernel, 100u, 1u, first, 0x2000u) == 0);
+	CHECK(memcmp(WORDS(100).resources.surface_buffers, first, sizeof(first)) == 0);
+	CHECK(memcmp(WORDS(200).resources.surface_buffers, second, sizeof(second)) == 0);
 	for (i = 0u; i < ZZAPP_KERNEL_SESSION_LIMIT; i++)
 		CHECK(zzapp_kernel_session_open(&kernel, 270u, 0) == 0);
 	CHECK(zzapp_kernel_session_open(&kernel, 270u, 0) != 0);
@@ -1591,7 +1651,8 @@ static void test_per_record_resources_do_not_cross(void)
 	CHECK(zzapp_kernel_audio_open(&kernel, 299u, 1) == 0);
 	zzapp_kernel_stop_app(&kernel, 100u);
 	CHECK(WORDS(100).resources.surface_bytes == 0u);
-	CHECK(WORDS(200).resources.surface_bytes == 0x1000u);
+	CHECK(WORDS(200).resources.surface_bytes == 0x2000u);
+	CHECK(zzapp_kernel_surface_bind(&kernel, 201u, 3u, first, 0x2000u) == 0);
 	CHECK(WORDS(270).resources.image_sessions == ZZAPP_KERNEL_SESSION_LIMIT);
 	zzapp_kernel_stop_app(&kernel, 270u);
 	CHECK(kernel.gl_owner == -1);
@@ -1890,6 +1951,7 @@ int main(void)
     test_64_sleepers_with_equal_deadlines_wake_in_sleep_order();
     test_wake_log_keeps_pids_above_255();
     test_api_lock_handoff_with_pids_above_31_and_255();
+    test_surface_page_leases();
     test_per_record_resources_do_not_cross();
     test_stack_top_and_high_water_come_from_the_record();
     test_svc_counter_block_follows_current_thread();

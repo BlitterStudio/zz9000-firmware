@@ -1598,14 +1598,15 @@ static void test_load_begin_reply_and_limits(void)
 		       status == SDK_STATUS_OK && plen == ZZAPP_LOAD_BEGIN_REPLY_BYTES,
 		       "load begin reply is 16 bytes");
 		zzapp_mailbox_harvest_ack();
-		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_SIZE) == ZZAPP_LOAD_BUFFER_BYTES,
-		       "load buffer size");
-		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_CHUNK_MAX) == ZZAPP_CHUNK_MAX,
-		       "chunk maximum");
-		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_ARGV_OFF) == ZZAPP_LOAD_ARGV_OFF,
-		       "argv offset");
+		/* Every known capability includes the large load buffer. */
+		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_SIZE) ==
+		       ZZAPP_LOAD_LARGE_BUFFER_BYTES, "load buffer size");
+		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_CHUNK_MAX) ==
+		       ZZAPP_CHUNK_MAX_LARGE, "chunk maximum");
+		EXPECT(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_ARGV_OFF) ==
+		       ZZAPP_LOAD_LARGE_STAGING_BYTES, "argv offset");
 		buf = mock_heap_map(zzapp_get_be32(payload + ZZAPP_LOAD_REPLY_TOKEN),
-				    ZZAPP_LOAD_BUFFER_BYTES);
+				    ZZAPP_LOAD_LARGE_BUFFER_BYTES);
 		EXPECT(buf != NULL, "load buffer token maps");
 	}
 	EXPECT(CBSTATE(0) == AAR_STATE_LOADING, "loading state in the control block");

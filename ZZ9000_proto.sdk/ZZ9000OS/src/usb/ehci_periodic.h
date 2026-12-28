@@ -17,16 +17,6 @@ struct ehci_periodic_plan {
 };
 
 /*
- * A timed-out transient QH can still reference its endpoint-owned buffer
- * until controller recovery removes every quarantined descriptor.
- */
-static inline int ehci_periodic_buffer_reclaimable(
-    int controller_recovery_pending)
-{
-    return !controller_recovery_pending;
-}
-
-/*
  * EHCI reports a missed periodic opportunity in the qTD status byte. It is
  * not a packet CRC failure: no transaction completed, so the interrupt
  * request must remain pending and be scheduled again.
@@ -76,31 +66,13 @@ static inline int ehci_periodic_frame_due(
 }
 
 /*
- * Persistent QHs have only been hardware-verified for sub-frame high-speed
- * cadence. Sparse high-speed endpoints use bounded one-shot transactions so
- * a hub's long status interval cannot destabilize the periodic frame list.
+ * The frame list has 1024 entries, so a longer interval is polled every
+ * 1024 frames. Bandwidth is reserved for the frames the list reaches.
  */
-static inline int ehci_periodic_use_software_poll(
-    unsigned speed, const struct ehci_periodic_plan *plan)
-{
-    return speed == EHCI_PERIODIC_SPEED_HIGH && plan &&
-           plan->interval_microframes > 8U;
-}
-
 static inline void ehci_periodic_prepare_bandwidth_plan(
-    unsigned speed, struct ehci_periodic_plan *plan)
+    struct ehci_periodic_plan *plan)
 {
-    if (!plan)
-        return;
-    if (ehci_periodic_use_software_poll(speed, plan)) {
-        /*
-         * A one-shot QH is placed relative to the live frame counter, not at
-         * the endpoint's descriptor phase. Reserve its microframes in every
-         * frame so ISO admission cannot overlap a dynamically chosen poll.
-         */
-        plan->frame_interval = 1U;
-        plan->frame_phase = 0;
-    } else if (plan->frame_interval > 1024U) {
+    if (plan && plan->frame_interval > 1024U) {
         plan->frame_interval = 1024U;
         plan->frame_phase %= 1024U;
     }

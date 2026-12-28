@@ -19,6 +19,7 @@
 #include "zzapp_xport.h"
 #include "zzapp_runtime.h"
 #include "zzapp_rec.h"
+#include "zzapp_debug.h"
 #include "zzapp_services.h"
 #include "zzapp_svc.h"
 #ifndef ZZAPP_HOST_TEST
@@ -35,6 +36,7 @@
 #include "xparameters_ps.h"
 #include "xparameters.h"
 #include "xscutimer_hw.h"
+#include "cpu_clock.h"
 #include "card_pool.h"
 #include "surface_allocator.h"
 #include "core2.h"
@@ -313,9 +315,17 @@ zzapp_arm_frame_t *zzapp_kernel_arch_dispatch(zzapp_arm_frame_t *frame,
 {
     if (frame && source == (uint32_t)ZZAPP_KERNEL_DISPATCH_TICK)
         app_tick_frame(frame, return_adjust);
-    return zzapp_kernel_switch_frame(&g_kernel, frame,
+    return zzapp_debug_switch_frame(&g_kernel, frame,
         (zzapp_kernel_dispatch_t)source, return_adjust);
 }
+
+#ifndef ZZAPP_HOST_TEST
+/* Entry from the core 1 prefetch vector, before ordinary fault handling. */
+zzapp_arm_frame_t *zzapp_kernel_arch_debug_prefetch(zzapp_arm_frame_t *frame)
+{
+    return zzapp_debug_prefetch(&g_kernel, frame);
+}
+#endif
 
 /* After an API call, service work takes precedence over returning to an app.
  * It runs only after the exception return path has selected the system thread. */
@@ -326,6 +336,7 @@ static int svc_current_runnable(void)
         zzapp_kernel_thread(&g_kernel, (uint32_t)pid) : NULL;
 
     return thread && thread->state == ZZAPP_THREAD_RUNNABLE &&
+           !thread->debug_halt &&
            !g_kernel.service_due && !thread->yield_pending;
 }
 
@@ -448,6 +459,202 @@ int zzapp_proc_heap_info(uint32_t *committed, uint32_t *limit,
 #else
     *pool_free = 0u;
 #endif
+    return AAR_OK;
+}
+
+/* ---- Code regions (spec 8.10) ------------------------------------------ */
+
+static uint32_t code_limit_of(const zzapp_proc_t *proc)
+{
+    uint32_t limit = proc->memory.limit & ~(ZZAPP_MEM_FRAME_BYTES - 1u);
+
+    return limit < ZZAPP_CODE_LIMIT_BYTES ? limit : ZZAPP_CODE_LIMIT_BYTES;
+}
+
+static uint32_t code_frames_of(const zzapp_proc_t *proc)
+{
+    uint32_t frames = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i])
+            frames += ZZAPP_CODE_FRAMES(proc->code[i]);
+    return frames;
+}
+
+uint32_t zzapp_proc_code_limit(void)
+{
+    return code_limit_of(proc_of(current_slot()));
+}
+
+uint32_t zzapp_proc_code_used(void)
+{
+    return code_frames_of(proc_of(current_slot())) * ZZAPP_MEM_FRAME_BYTES;
+}
+
+/* The lowest run of `frames` free code slots, or -1. */
+static int code_find_slots(const zzapp_proc_t *proc, uint32_t frames)
+{
+    uint64_t used = 0u;
+    uint32_t first;
+    uint32_t i;
+
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i]) {
+            uint32_t n = ZZAPP_CODE_FRAMES(proc->code[i]);
+
+            used |= (n == 64u ? ~0ull : ((1ull << n) - 1u))
+                    << ZZAPP_CODE_FIRST(proc->code[i]);
+        }
+    for (first = 0u; first + frames <= ZZAPP_CODE_SLOTS; first++) {
+        uint64_t want = (frames == 64u ? ~0ull : ((1ull << frames) - 1u))
+                        << first;
+
+        if ((used & want) == 0u)
+            return (int)first;
+    }
+    return -1;
+}
+
+/* The live region whose executable view starts at `rx`, or -1. */
+static int code_region_at(const zzapp_proc_t *proc, uintptr_t rx)
+{
+    uint32_t i;
+
+    if (!rx)
+        return -1;
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++)
+        if (proc->code[i] &&
+            zzapp_loader_code_view(ZZAPP_CODE_FIRST(proc->code[i]), 1) == rx)
+            return (int)i;
+    return -1;
+}
+
+int zzapp_proc_code_alloc(uint64_t bytes, uint32_t flags,
+                          aar_code_region *out)
+{
+    uint32_t slot = current_slot();
+    zzapp_proc_t *proc = proc_of(slot);
+    uint32_t frames;
+    uint32_t index;
+    int first;
+    int rwx;
+
+    if (!out || bytes == 0u ||
+        (flags != AAR_CODE_DUAL && flags != AAR_CODE_RWX))
+        return AAR_E_INVAL;
+    if (bytes > code_limit_of(proc))
+        return AAR_E_NOMEM;
+    frames = (uint32_t)((bytes + ZZAPP_MEM_FRAME_BYTES - 1u) /
+                        ZZAPP_MEM_FRAME_BYTES);
+    if ((code_frames_of(proc) + frames) * ZZAPP_MEM_FRAME_BYTES >
+            code_limit_of(proc) ||
+        frames * ZZAPP_MEM_FRAME_BYTES >
+            proc->memory.limit - proc->memory.committed)
+        return AAR_E_NOMEM;
+    for (index = 0u; index < ZZAPP_CODE_REGIONS; index++)
+        if (!proc->code[index])
+            break;
+    first = code_find_slots(proc, frames);
+    if (index == ZZAPP_CODE_REGIONS || first < 0)
+        return AAR_E_NOMEM;
+    /* The first region claims the code areas: the heap stops below them,
+     * and a heap that already reaches into them refuses the region. */
+    if (proc->heap_break > ZZAPP_CODE_RW_OFFSET)
+        return AAR_E_NOMEM;
+    rwx = flags == AAR_CODE_RWX;
+    if (zzapp_loader_code_map((uint32_t)first, frames, rwx) != AAR_OK)
+        return AAR_E_NOMEM;
+    if (proc->heap_limit > ZZAPP_CODE_RW_OFFSET)
+        proc->heap_limit = ZZAPP_CODE_RW_OFFSET;
+    proc->code[index] = ZZAPP_CODE_ENTRY((uint32_t)first, frames, rwx);
+    zzapp_xport_publish_private(rec_must(slot));
+    memset(out, 0, sizeof(*out));
+    out->bytes = (uint64_t)frames * ZZAPP_MEM_FRAME_BYTES;
+    out->flags = flags;
+    out->rx = (void *)zzapp_loader_code_view((uint32_t)first, 1);
+    out->rw = rwx ? out->rx :
+              (void *)zzapp_loader_code_view((uint32_t)first, 0);
+    return AAR_OK;
+}
+
+/* The range must lie inside the executable view of one live region. */
+int zzapp_proc_code_sync(const void *rx, uint64_t bytes)
+{
+    zzapp_proc_t *proc = proc_of(current_slot());
+    uintptr_t start = (uintptr_t)rx;
+    uint32_t i;
+
+    if (!rx || bytes == 0u)
+        return AAR_E_INVAL;
+    for (i = 0u; i < ZZAPP_CODE_REGIONS; i++) {
+        uintptr_t base;
+        uint64_t size;
+
+        if (!proc->code[i])
+            continue;
+        base = zzapp_loader_code_view(ZZAPP_CODE_FIRST(proc->code[i]), 1);
+        size = (uint64_t)ZZAPP_CODE_FRAMES(proc->code[i]) *
+               ZZAPP_MEM_FRAME_BYTES;
+        if (start >= base && start - base < size &&
+            bytes <= size - (start - base)) {
+            zzapp_loader_code_sync(start, (uint32_t)bytes);
+            return AAR_OK;
+        }
+    }
+    return AAR_E_INVAL;
+}
+
+int zzapp_proc_code_sync_all(const aar_code_region *region)
+{
+    zzapp_proc_t *proc = proc_of(current_slot());
+    int i;
+
+    if (!region)
+        return AAR_E_INVAL;
+    i = code_region_at(proc, (uintptr_t)region->rx);
+    if (i < 0)
+        return AAR_E_INVAL;
+    zzapp_loader_code_sync((uintptr_t)region->rx,
+                           ZZAPP_CODE_FRAMES(proc->code[i]) *
+                           ZZAPP_MEM_FRAME_BYTES);
+    return AAR_OK;
+}
+
+int zzapp_proc_code_free(aar_code_region *region)
+{
+    uint32_t slot = current_slot();
+    zzapp_proc_t *proc = proc_of(slot);
+    uint16_t entry;
+    int i;
+
+    if (!region)
+        return AAR_E_INVAL;
+    i = code_region_at(proc, (uintptr_t)region->rx);
+    if (i < 0)
+        return AAR_E_INVAL;
+    entry = proc->code[i];
+    /* *region is zeroed after the views are gone, so it may not lie in
+     * them. On the card the SVC layer refuses this before the call (the
+     * handler then sees a kernel copy); in the host harness the app's own
+     * pointer arrives here. */
+    {
+        uintptr_t at = (uintptr_t)region;
+        uintptr_t size = (uintptr_t)ZZAPP_CODE_FRAMES(entry) *
+                         ZZAPP_MEM_FRAME_BYTES;
+        uintptr_t rx = zzapp_loader_code_view(ZZAPP_CODE_FIRST(entry), 1);
+        uintptr_t rw = zzapp_loader_code_view(ZZAPP_CODE_FIRST(entry), 0);
+
+        if ((at + sizeof(*region) > rx && at < rx + size) ||
+            ((entry & ZZAPP_CODE_RWX_BIT) == 0u &&
+             at + sizeof(*region) > rw && at < rw + size))
+            return AAR_E_INVAL;
+    }
+    proc->code[i] = 0u;
+    zzapp_loader_code_unmap(ZZAPP_CODE_FIRST(entry), ZZAPP_CODE_FRAMES(entry),
+                            (entry & ZZAPP_CODE_RWX_BIT) != 0u);
+    zzapp_xport_publish_private(rec_must(slot));
+    memset(region, 0, sizeof(*region));
     return AAR_OK;
 }
 
@@ -989,8 +1196,8 @@ int zzapp_loader_set_image(uint32_t entry, uint32_t image_end,
     proc->stack_bytes = stack_bytes;
 #ifdef ZZAPP_HOST_TEST
     proc->heap_base = image_bytes;
-    proc->stack_base = ZZAPP_MEM_PRIVATE_WINDOW_BYTES - stack_commit;
-    proc->heap_limit = ZZAPP_AS_ALIAS_BASE - ZZAPP_AS_WINDOW_BASE;
+    proc->stack_base = zzapp_stack_top(stack_commit) - stack_commit;
+    proc->heap_limit = zzapp_heap_limit(stack_commit);
     proc->heap_frame_count = min_heap_bytes / ZZAPP_MEM_FRAME_BYTES;
 #endif
     proc->memory.committed = commit;
@@ -1003,7 +1210,11 @@ int zzapp_loader_set_image(uint32_t entry, uint32_t image_end,
 
 uint32_t zzapp_current_generation(void) { return zzapp_loader_generation(); }
 uint32_t zzapp_runtime_state(void) { return zzapp_loader_state(); }
-uint32_t zzapp_runtime_caps(void) { return ZZAPP_CAP_Z3 | ZZAPP_CAP_DISPLAY | ZZAPP_CAP_AUDIO | ZZAPP_CAP_GL | ZZAPP_CAP_CLUT8; }
+uint32_t zzapp_runtime_caps(void)
+{
+    return ZZAPP_CAPS_Z3_RUNTIME |
+           (zzapp_services_block_available() ? ZZAPP_CAP_BLOCK : 0u);
+}
 
 #ifdef ZZAPP_HOST_TEST
 static uint32_t g_test_groups;
@@ -1011,7 +1222,11 @@ static int g_test_groups_override;
 #endif
 
 /* Input has no table slots: the client's input events feed event_poll
- * whenever the runtime serves a client, which every ZZ9000 runtime does. */
+ * whenever the runtime serves a client, which every ZZ9000 runtime does.
+ * The network group is always declared: the runtime serves it as requests,
+ * and a client that does not serve it answers AAR_E_NOSYS (or AAR_E_ACCES
+ * when its policy refuses). Code regions and block stores are the
+ * runtime's alone; the QUERY caps carry them so the client's groups match. */
 uint32_t zzapp_runtime_groups(void)
 {
     uint32_t caps = zzapp_runtime_caps();
@@ -1027,6 +1242,12 @@ uint32_t zzapp_runtime_groups(void)
         groups |= AAR_GROUP_AUDIO;
     if (caps & ZZAPP_CAP_GL)
         groups |= AAR_GROUP_GL;
+    if (caps & ZZAPP_CAP_NET)
+        groups |= AAR_GROUP_NET;
+    if (caps & ZZAPP_CAP_CODEGEN)
+        groups |= AAR_GROUP_CODEGEN;
+    if (caps & ZZAPP_CAP_BLOCK)
+        groups |= AAR_GROUP_BLOCK;
     return groups;
 }
 int zzapp_host_faulted(void)
@@ -1450,8 +1671,8 @@ unsigned zzapp_test_retire_halt_stage;
  * and marks its number (zzapp_retire_stage_t) in the record, so a core-1
  * restart that interrupted it replays the rest:
  *   DETACHED   state RETIRING, the thread leaves the run list for good
- *   RESOURCES  host-visible blocks, API resources, loader staging and back
- *              buffer (zzapp_loader_retire_resources)
+ *   RESOURCES  host-visible blocks, API resources, loader head and side
+ *              buffers and back buffer (zzapp_loader_retire_resources)
  *   TABLES     alias extents, L2 list, L2 reserve, L1, ASID (zzapp_rec.c)
  *   COMMIT     frames returned to the ledger, host and process state cleared
  *   WIRE       services publishes IDLE, then frees the record or holds the
@@ -1476,6 +1697,9 @@ int zzapp_rec_retire(uint32_t pid)
      * moves forward. */
     (void)zzapp_rec_set_state(rec, ZZAPP_REC_RETIRING);
     zzapp_kernel_stop_app(&g_kernel, pid);
+    zzapp_debug_clear(rec, &g_kernel, 0U);
+    rec->thread.context.debug_svc.spsr = 0U;
+    rec->debug_reply = 0U;
     zzapp_rec_set_stage(rec, ZZAPP_RETIRE_DETACHED);
     RETIRE_HALT(ZZAPP_RETIRE_DETACHED);
     zzapp_loader_retire_resources();
@@ -1618,6 +1842,7 @@ static void service_watch_slot(uint64_t now)
     if (visible(slot)->commit_active)
         return;
     if (coh->running && stop_requested()) {
+        zzapp_debug_clear(rec_must(slot), &g_kernel, now);
         if (!host->stop_mark)
             host->stop_mark = now;
         wake_sleeper_for_stop(slot);
@@ -1634,6 +1859,16 @@ static void check_stack_canary(void);
 
 
 #ifndef ZZAPP_HOST_TEST
+/* The private timer is banked: only core 1 can update its reload. Avoid
+ * restarting the quantum when another app starts at the same frequency. */
+static void zzapp_private_timer_sync(void)
+{
+    uint32_t reload = cpu_clock_timer_hz() / ZZAPP_TICK_HZ;
+
+    if (Xil_In32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET) != reload)
+        Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET, reload);
+}
+
 static void zzapp_private_timer_irq(void *unused)
 {
     uint64_t now;
@@ -1641,6 +1876,7 @@ static void zzapp_private_timer_irq(void *unused)
     (void)unused;
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
+    zzapp_private_timer_sync();
     now = now_ticks();
     service_tick_irq(now);
 }
@@ -1659,6 +1895,7 @@ static void zzapp_private_timer_enable(void)
         return;
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
+    zzapp_private_timer_sync();
     XScuGic_Enable(interrupt_get_intc(), XPAR_PS7_SCUTIMER_0_INTR);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_CONTROL_OFFSET,
               XSCUTIMER_CONTROL_IRQ_ENABLE_MASK |
@@ -1672,7 +1909,7 @@ void zzapp_private_timer_init_core1(void)
 
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_CONTROL_OFFSET, 0u);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_LOAD_OFFSET,
-              (uint32_t)(COUNTS_PER_SECOND / (1000000u / ZZAPP_TICK_US)));
+              cpu_clock_timer_hz() / ZZAPP_TICK_HZ);
     Xil_Out32(XPAR_PS7_SCUTIMER_0_BASEADDR + XSCUTIMER_ISR_OFFSET,
               XSCUTIMER_ISR_EVENT_FLAG_MASK);
     if (XScuGic_Connect(intc, XPAR_PS7_SCUTIMER_0_INTR,
@@ -2110,7 +2347,7 @@ static int commit_argv_frames(uint32_t end_offset)
     have = proc->heap_frame_count;
     if (need <= have)
         return AAR_OK;
-    if (need > ZZAPP_MEM_MAX_FRAMES)
+    if (need > ZZAPP_RANGE_FRAMES)
         return AAR_E_NOMEM;
 #ifndef ZZAPP_HOST_TEST
     if (zzapp_loader_heap_grow((need - have) * ZZAPP_MEM_FRAME_BYTES) != AAR_OK)
@@ -2189,9 +2426,9 @@ static uint32_t lease_period_us(const zzapp_rec_t *rec)
            ZZAPP_LAUNCHER_LEASE_US : ZZAPP_LEASE_US;
 }
 
-/* Copies argc strings from the argv area of the load buffer (offsets from the
- * start of the buffer, ZZAPP_LOAD_ARGV_OFF) into the app's heap and builds its
- * argv table there. */
+/* Copies argc strings from the argv area of the load buffer (at
+ * ZZAPP_LOAD_ARGV_OFF_OF its size; offsets from the start of the buffer)
+ * into the app's heap and builds its argv table there. */
 static int copy_argv(uint32_t argc, char ***argv_out)
 {
     zzapp_rec_host_t *host = host_slot(current_slot());
@@ -2205,6 +2442,7 @@ static int copy_argv(uint32_t argc, char ***argv_out)
 #endif
     uint32_t total = (argc + 1u) * ptr_bytes;
     uint32_t argv_offset;
+    uint32_t argv_at = 0u;
     uint32_t string_at[ZZAPP_ARGV_MAX];
     uint32_t string_n[ZZAPP_ARGV_MAX];
 
@@ -2213,22 +2451,21 @@ static int copy_argv(uint32_t argc, char ***argv_out)
     if (argc) {
         if (!zzapp_xport_block_get(life_rec(), ZZAPP_XPORT_BLOCK_LOAD,
                                    &load) ||
-            load.bytes < ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES)
+            load.bytes < ZZAPP_LOAD_BUFFER_BYTES)
             return AAR_E_IO;
         area = (const uint8_t *)load.ptr;
+        argv_at = ZZAPP_LOAD_ARGV_OFF_OF(load.bytes);
     }
     for (i = 0; i < argc; i++) {
-        uint32_t off = zzapp_get_be32(area + ZZAPP_LOAD_ARGV_OFF +
+        uint32_t off = zzapp_get_be32(area + argv_at +
                                       ZZAPP_ARGV_OFFS_OFF + 4u * i);
         uint32_t n = 0;
 
-        if (off < ZZAPP_LOAD_ARGV_OFF ||
-            off >= ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES)
+        if (off < argv_at || off >= argv_at + ZZAPP_LOAD_ARGV_BYTES)
             return AAR_E_INVAL;
-        while (off + n < ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES &&
-               area[off + n])
+        while (off + n < argv_at + ZZAPP_LOAD_ARGV_BYTES && area[off + n])
             n++;
-        if (off + n >= ZZAPP_LOAD_ARGV_OFF + ZZAPP_LOAD_ARGV_BYTES ||
+        if (off + n >= argv_at + ZZAPP_LOAD_ARGV_BYTES ||
             n >= ZZAPP_ARGV_STR_MAX)
             return AAR_E_INVAL;
         string_at[i] = off;
@@ -2449,8 +2686,18 @@ static void run_app(uint32_t argc)
     }
     coh->running = 1;
     publish_state(ZZAPP_ST_RUNNING);
-    (void)zzapp_kernel_start_app(&g_kernel, slot);
+    {
+        uint32_t irq = smp_local_irq_save();
+
+        (void)zzapp_kernel_start_app(&g_kernel, slot);
+        /* Satisfy a loaded HALT from the prepared entry frame before an
+         * IRQ can pick this newly runnable app for the first time. */
+        zzapp_debug_poll(life_rec(), &g_kernel, now_ticks());
+        smp_local_irq_restore(irq);
+    }
 #ifdef ZZAPP_HOST_TEST
+    if (rec_must(slot)->thread.debug_paused)
+        return;
     zzapp_kernel_set_current_thread((int)slot);
     zzapp_private_timer_enable();
     if (g_test_entry)
@@ -2594,6 +2841,7 @@ void zzapp_worker_hook(void)
             abort_loading_stop();
             continue;
         }
+        zzapp_debug_poll(rec_must(slot), &g_kernel, now);
         argc = 0U;
         if (host->state == ZZAPP_ST_LOADING &&
             zzapp_services_take_start(&argc)) {
@@ -2677,7 +2925,7 @@ void zzapp_core0_poll(void)
     uint64_t core_tick_age = core1_stamp_age_us(g_core_heartbeat);
 
     /* Only allocated records are visited: an idle card has none, and this
-     * runs on every main-loop pass. A `continue` goes on to the next one. */
+     * runs every ZORRO_HK_US (50 us). A `continue` goes on to the next one. */
     for (slot = zzapp_rec_next_allocated(0U); slot < capacity;
          slot = zzapp_rec_next_allocated(slot + 1U)) {
         zzapp_rec_host_t *host;
@@ -3469,6 +3717,15 @@ int zzapp_host_info(struct aar_info *out)
     info.shared_used = visible(slot)->used +
                        zzapp_xport_shared_used(rec_must(slot));
     info.max_files = ZZAPP_FD_COUNT;
+    info.max_sockets = (info.groups & AAR_GROUP_NET) != 0u ?
+                       ZZAPP_SOCKET_COUNT : 0u;
+    if ((info.groups & AAR_GROUP_CODEGEN) != 0u) {
+        info.code_limit = zzapp_proc_code_limit();
+        info.code_used = zzapp_proc_code_used();
+    }
+    info.time_resolution_ns = ZZAPP_TIME_RESOLUTION_NS;
+    info.time_call_ns = ZZAPP_TIME_CALL_NS;
+    info.app_cores = ZZAPP_APP_CORES;
     memcpy(out, &info, size < sizeof(info) ? size : sizeof(info));
     return AAR_OK;
 }

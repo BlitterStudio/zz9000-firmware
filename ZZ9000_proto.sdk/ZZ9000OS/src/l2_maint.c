@@ -1,5 +1,5 @@
 #include "l2_maint.h"
-#include "minigl_ring_window.h"
+#include "scheduler.h"
 #include "sdk_smp_lock.h"
 
 #ifdef L2_MAINT_HOST_TEST
@@ -290,14 +290,13 @@ void l2_maint_dcache_clean_outer_nc_range(INTPTR address, u32 length)
 
 #if defined(L2_MAINT_HOST_TEST)
 extern void l2_maint_platform_dsb(void);
-#elif ZZ9000_MINIGL_RING_WINDOW_INNER_NC
+#else
 static void l2_maint_platform_dsb(void)
 {
     dsb();
 }
 #endif
 
-#if defined(L2_MAINT_HOST_TEST) || ZZ9000_MINIGL_RING_WINDOW_INNER_NC
 void l2_maint_dcache_publish_nc_range(INTPTR address, u32 length)
 {
     (void)address;
@@ -310,7 +309,37 @@ void l2_maint_dcache_publish_nc_range(INTPTR address, u32 length)
     l2_maint_platform_l2_sync();
     l2_maint_release();
 }
-#endif
+
+void l2_maint_dcache_prepare_nc_range(INTPTR address, u32 length)
+{
+    if (length == 0U)
+        return;
+
+    /* Set/way does not broadcast. Wait outside the PL310 lock for the
+     * worker's L1, then retire our own L1 and finally the shared L2. */
+    if (length >= L2_MAINT_WAY_CLEAN_MIN_BYTES && scheduler_core1_try_clean_dcache()) {
+        l2_maint_dcache_flush();
+        return;
+    }
+
+    /* A busy worker need not stop. Maintenance by address reaches both
+     * L1s. The BSP masks IRQs during a range flush, so limit it to 4 KiB. */
+    INTPTR line = address & ~(INTPTR)(L2_MAINT_LINE_BYTES - 1U);
+    INTPTR end = address + (INTPTR)length;
+    while (line < end) {
+        u32 chunk = (u32)(end - line);
+        if (chunk > L2_MAINT_CHUNK_BYTES)
+            chunk = L2_MAINT_CHUNK_BYTES;
+        l2_maint_platform_l1_flush_range(line, chunk);
+        line += chunk;
+    }
+
+    /* The shared PL310 can use the same way flush as core 0 at vblank. */
+    if (length >= L2_MAINT_WAY_CLEAN_MIN_BYTES)
+        l2_maint_l2_flush();
+    else
+        l2_maint_clean_inv_lines(address, length);
+}
 
 void l2_maint_dcache_flush_range(INTPTR address, u32 length)
 {

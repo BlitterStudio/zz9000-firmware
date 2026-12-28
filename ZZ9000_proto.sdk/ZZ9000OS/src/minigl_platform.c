@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "minigl_platform.h"
+#include <stddef.h>
+#include "memorymap.h"
 #include "rix_drv.h"
 
 
@@ -51,6 +53,50 @@ int minigl_platform_set_graphics(const zzm_graphics_hw_service_t *graphics,
     (void)owner;
 #endif
     return 1;
+}
+
+static const zzm_native_present_service_t *g_native_present;
+
+void minigl_platform_set_native_present(const zzm_native_present_service_t *service)
+{
+    g_native_present = service &&
+        service->size >= offsetof(zzm_native_present_service_t, wait_shown) ? service : 0;
+}
+
+uint32_t minigl_platform_flip_begin(uint32_t front, uint32_t pitch, uint32_t rows)
+{
+    return g_native_present ? g_native_present->begin(front, pitch, rows) : 0U;
+}
+
+int minigl_platform_flip_can_sync(void)
+{
+    return g_native_present && g_native_present->size >=
+        offsetof(zzm_native_present_service_t, wait_shown) +
+        sizeof(g_native_present->wait_shown);
+}
+
+void minigl_platform_flip_wait_shown(void)
+{
+    if (minigl_platform_flip_can_sync())
+        g_native_present->wait_shown();
+}
+
+void minigl_platform_flip_submit(uint32_t page)
+{
+    if (g_native_present)
+        g_native_present->submit(page);
+}
+
+void minigl_platform_flip_settle(uint32_t address, uint32_t bytes)
+{
+    if (g_native_present)
+        g_native_present->settle(address, bytes);
+}
+
+void minigl_platform_flip_end(void)
+{
+    if (g_native_present)
+        g_native_present->end();
 }
 
 int minigl_platform_dma_claim(void)
@@ -157,6 +203,35 @@ void minigl_platform_cache_clean(void *context, uintptr_t address, size_t bytes)
 #else
     (void)address;
     (void)bytes;
+#endif
+}
+
+#if defined(MINIGL_HOST_TEST)
+static int (*g_refresh_hook)(uintptr_t address, size_t bytes);
+
+void minigl_platform_test_set_refresh_hook(int (*hook)(uintptr_t address, size_t bytes))
+{
+    g_refresh_hook = hook;
+}
+#endif
+
+int minigl_platform_cache_refresh(uintptr_t address, size_t bytes)
+{
+#if defined(MINIGL_MODULE)
+    if (zzm_rt_dcache_flush((uint32_t)address, (uint32_t)bytes))
+        return 1;
+    /* A BOOT without that service.  Its dcache_clean also invalidates, except
+     * in P96 VRAM, which it only writes back, and its invalidate takes only
+     * ranges the module owns and bound app displays. */
+    if (address < Z3_P96_VRAM_END)
+        return 0;
+    zzm_rt_dcache_clean((uint32_t)address, (uint32_t)bytes);
+    return 1;
+#elif defined(MINIGL_HOST_TEST)
+    return g_refresh_hook ? g_refresh_hook(address, bytes) : 1;
+#else
+    minigl_platform_cache_clean(NULL, address, bytes);
+    return 1;
 #endif
 }
 
@@ -359,6 +434,13 @@ int minigl_platform_abort_graphics(void)
     return 0;
 #endif
 }
+
+#if defined(MINIGL_SPAN_TIMING)
+uint32_t g_mwts_us[MWTS_STAGES];
+uint32_t g_mwts_packets;
+int g_mwts_active;
+int g_mwts_one_range;
+#endif
 
 uint64_t minigl_platform_time_us(void)
 {

@@ -83,6 +83,10 @@ static struct {
 	uint64_t output_frames_retired;
 	uint32_t output_clock_last;
 	uint8_t output_clock_armed;
+	/* One per audio_fabric_isr call while active: the producers' period
+	 * clock (audio_fabric_isr_seq). */
+	uint32_t isr_seq;
+	uint8_t in_isr;
 	struct audio_fabric_slot slot[AUDIO_FABRIC_SLOT_COUNT];
 } g_audio_fabric;
 
@@ -1255,6 +1259,7 @@ static void audio_fabric_compositor_fill(void)
 	while (guard--) {
 		uint32_t index;
 		uint32_t committed = 0U;   /* slots that staged this period */
+		uint32_t starved = 0U;     /* owing slots silent in it */
 		uint32_t next_fill;
 
 		ahead = audio_playback_ring_distance(
@@ -1312,12 +1317,29 @@ static void audio_fabric_compositor_fill(void)
 					available > UINT32_MAX
 					? UINT32_MAX : (uint32_t)available;
 #endif
-				if (!s->priming)
+				if (!s->priming) {
 					s->underruns =
 						fabric_underrun_bump(s->underruns);
+					starved |= 1U << i;
+				}
 #if ZZAPP_PERF_COUNTERS
 				audio_fabric_starvation_event(i);
 #endif
+			}
+		}
+		/* Another slot committed this period, so the frontier moves
+		 * past it and it plays with each starved slot silent: a
+		 * played underrun for that slot. With nothing committed the
+		 * frontier stays, and the DMA reaching it is the rebase's
+		 * underrun above. */
+		if (committed != 0U) {
+			for (i = 0U; i < AUDIO_FABRIC_SLOT_COUNT; i++) {
+				const struct audio_fabric_slot *s =
+					&g_audio_fabric.slot[i];
+
+				if ((starved & (1U << i)) != 0U &&
+				    s->ops->underrun)
+					s->ops->underrun();
 			}
 		}
 #ifdef AUDIO_FABRIC_BENCH
@@ -1432,9 +1454,18 @@ void audio_fabric_isr(void)
 {
 	if (g_audio_fabric.ownership != AUDIO_FABRIC_ACTIVE)
 		return;
+	if (++g_audio_fabric.isr_seq == 0U)
+		++g_audio_fabric.isr_seq;
+	g_audio_fabric.in_isr = 1U;
 	fabric_fill_ahead_step();
 	fabric_lease_isr_tick();
 	audio_fabric_compositor_fill();
+	g_audio_fabric.in_isr = 0U;
+}
+
+uint32_t audio_fabric_isr_seq(void)
+{
+	return g_audio_fabric.in_isr ? g_audio_fabric.isr_seq : 0U;
 }
 
 int audio_fabric_producer_attach(uint32_t slot,

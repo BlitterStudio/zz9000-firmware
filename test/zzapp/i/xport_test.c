@@ -421,7 +421,10 @@ static void test_service_and_blocks(void)
     CHECK(((uint8_t *)b.ptr)[0] == 0U);                     /* zeroed again */
     CHECK(zzapp_xport_data_reserve(rec, ZZAPP_XPORT_DATA_MAX, &b) == AAR_OK &&
           b.bytes == ZZAPP_XPORT_DATA_MAX);
-    CHECK(zzapp_xport_data_reserve(rec, ZZAPP_XPORT_DATA_MAX + 1U, &b) == AAR_E_INVAL);
+    CHECK(zzapp_xport_data_reserve(rec, ZZAPP_XPORT_FILE_DATA_MAX + 1U, &b) == AAR_E_INVAL);
+    zzapp_xport_data_trim(rec);                              /* 256 KiB stays */
+    CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &b) == 1 &&
+          b.bytes == ZZAPP_XPORT_DATA_MAX);
     CHECK(zzapp_xport_data_reserve(rec, 0U, &b) == AAR_E_INVAL);
     CHECK(zzapp_xport_shared_used(rec) == 0x10000U + ZZAPP_XPORT_DATA_MAX);
     CHECK(word(&c, AAR_CB_SHARED_USED_LO) == 0x10000U + ZZAPP_XPORT_DATA_MAX);

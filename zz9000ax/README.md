@@ -27,8 +27,7 @@ to 1. The gains sum to one, so the matrix adds no peak and needs no headroom.
 The image ships with `own` at 0 dB and `cross` at the SigmaStudio knob floor of
 -30 dB; firmware writes the exact words (parameters 4 to 7) at every load,
 reload and edit. `ZZ9K_AUDIO_SCENE_PARAM_SEPARATION` and the `audio_separation`
-key in `ZZ9000.CFG` set it. Regenerating the image after this stage shifted
-every later parameter address by four.
+key in `ZZ9000.CFG` set it.
 
 The capture taps precede the mixer and master scene chain. Recording therefore
 receives the physical inputs without FPGA playback feeding back into capture.
@@ -40,8 +39,10 @@ both Paula and AX.
 1. Open `dsp/limiter-postvolume.dspproj` in SigmaStudio 4.7.
 2. Link, compile, save, and export the system files.
 3. Copy the exported `Program_Data_IC_1` and `Param_Data_IC_1` bodies into
-   `ZZ9000_proto.sdk/ZZ9000OS/src/adau_limiter_image.h`. `adau.h` aliases
-   them as `Program_Data_Limiter_IC_1` and `Param_Data_Limiter_IC_1`.
+   `ZZ9000_proto.sdk/ZZ9000OS/src/adau_limiter_image.h` as
+   `Program_Data_Limiter_IC_1` and `Param_Data_Limiter_IC_1`. `adau.h` maps
+   the loader's `Program_Data_Normal_ADC_IC_1` and `Param_Data_Normal_ADC_IC_1`
+   onto them.
 4. Copy the generated parameter map to
    `ZZ9000_proto.sdk/ZZ9000OS/src/adau_limiter_PARAM.h` if the graph changed.
 5. Update the image identity values in `test/audio/audio_profile_test.c`.
@@ -57,10 +58,11 @@ load succeeds.
 
 ## Recorded hardware result
 
-The a203 characterization image on a ZZ9000AX R1 card captured two distinct
-channels through TDM8 slots 0 and 1. The conventional I2S setup produced an
-exact-zero right channel. The production image excludes the characterization
-mode, pattern generator, raw-frame snapshots, and its control portal.
+On a ZZ9000AX R1 card, the a203 characterization image captured two distinct
+channels through TDM8 slots 0 and 1, while the conventional I2S setup gave an
+exact-zero right channel. The production image leaves out the
+characterization mode, pattern generator, raw-frame snapshots, and its control
+portal.
 
 The pre-limiter project
-`zz9000ax/zz9000ax-mix1-lowpass-eq.dspproj` remains for comparison.
+`zz9000ax/zz9000ax-mix1-lowpass-eq.dspproj` is kept for comparison.

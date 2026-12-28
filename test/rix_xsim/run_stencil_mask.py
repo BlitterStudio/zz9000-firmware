@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Directed XSim proof of the optional RasterIX EF four-bit stencil.
 
-usage: run_stencil_mask.py --root ROOT --out OUT [--cc GCC] [--only off|on]
+usage: run_stencil_mask.py --root ROOT --out OUT [--cc GCC] [--only off|on|clock]
 
 ROOT is the repository tree whose rtl/ and ZZ9000OS/src are tested; the
 testbench and scene generator come from the tree this script lives in.
@@ -17,6 +17,10 @@ then elaborates the wrapper twice:
        shared reads; stalled write channel, two stall lengths) and compares the literal stencil,
        colour and depth bytes, the neighbouring DDR bytes and the bounds of
        every stencil-port burst.
+
+--only clock (not part of the default run) builds the "on" wrapper and runs the
+automatic idle clock gating test (plusarg CLOCK_GATE=1, CSR 0x5C) over the same
+scene.
 
 Exit status is nonzero on any Fatal/ERROR line or a missing PASS line.
 """
@@ -44,6 +48,7 @@ RUNS = {
         # only then can a read overtake the write of the triangle before it.
         ("write-stall-long", "ef-stencil-mask", "53544e31", ["LATENCY=0", "WRITE_STALL_CYCLES=600"]),
     ],
+    "clock": [("gate", "ef-stencil-mask", "53544e31", ["LATENCY=0", "CLOCK_GATE=1"])],
 }
 
 
@@ -60,8 +65,9 @@ def main():
     parser.add_argument("--root", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--cc", default=VIVADO + r"\tps\mingw\6.2.0\win64.o\nt\bin\gcc.exe")
-    parser.add_argument("--only", choices=["off", "on"])
+    parser.add_argument("--only", choices=["off", "on", "clock"])
     opts = parser.parse_args()
+    variants = ["off", "on"] if opts.only is None else [opts.only]
 
     root = Path(opts.root).resolve()
     out = Path(opts.out).resolve()
@@ -89,8 +95,8 @@ def main():
     lines += ['call xvlog --relax "%XILINX_VIVADO%\\data\\verilog\\src\\glbl.v"',
               "if errorlevel 1 exit /b 1"]
     failures = []
-    for variant in (["off", "on"] if opts.only is None else [opts.only]):
-        define = " -d RIX_XSIM_ENABLE_STENCIL" if variant == "on" else ""
+    for variant in variants:
+        define = "" if variant == "off" else " -d RIX_XSIM_ENABLE_STENCIL"
         snapshot = f"stencil_{variant}"
         lines += [f'call xvlog --relax -sv -d UNITTEST -d RASTERIX_VARIANT_EF{define} {inc} '
                   f'"{root}\\rtl\\zz9k_rix\\zz9k_rasterix.v" "{here}\\tb_zz9k_rasterix.sv"',
@@ -105,21 +111,22 @@ def main():
                       f"echo XSIM_RC {variant}-{name} %errorlevel%"]
     run_bat(lines + ["exit /b 0"], out, "run.bat")
 
-    for variant in (["off", "on"] if opts.only is None else [opts.only]):
+    for variant in variants:
         for name, scene, capability, _ in RUNS[variant]:
             log = out / f"{variant}-{name}.txt"
             text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
             ok = (text and not re.search(r"^(Fatal|ERROR):", text, re.M)
                   and f"PASS scene=ef-stencil-csr capability={capability} read-only" in text
-                  and (scene != "ef-stencil-mask" or "PASS scene=ef-stencil-mask" in text))
+                  and (scene != "ef-stencil-mask" or "PASS scene=ef-stencil-mask" in text)
+                  and (variant != "clock" or "PASS clock gate" in text))
             for line in text.splitlines():
-                if re.match(r"^(RESULT|STENCIL_AXI|SHARED_READS|PASS|Fatal|ERROR)", line):
+                if re.match(r"^(RESULT|STENCIL_AXI|SHARED_READS|CLOCK_GATE|PASS|Fatal|ERROR)", line):
                     print(f"{variant}-{name}: {line}")
             if not ok:
                 failures.append(f"{variant}-{name}")
     if failures:
         sys.exit("FAILED " + ", ".join(failures) + f", see {out}")
-    print("PASS stencil mask proof")
+    print("PASS clock gate proof" if opts.only == "clock" else "PASS stencil mask proof")
 
 
 if __name__ == "__main__":

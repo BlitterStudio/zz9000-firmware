@@ -1,9 +1,9 @@
 /*
- * The lifecycle of an app on its process record (slice 5b): the staging block
- * is released at LOAD_END, a commit failure at LOAD_END returns everything it
- * took, the single retire path can be halted after each stage and replayed
- * to the same counters, a bad record index is a hard failure, and a reset
- * with many live records waits on one shared deadline.
+ * The lifecycle of an app on its process record (slice 5b): a load holds no
+ * card-pool block besides its frames, a commit failure at LOAD_END returns
+ * everything it took, the single retire path can be halted after each stage
+ * and replayed to the same counters, a bad record index is a hard failure,
+ * and a reset with many live records waits on one shared deadline.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -24,6 +24,7 @@
 #include "zzapp_as.h"
 #include "zzapp_rec.h"
 #include "zzapp_runtime.h"
+#include "loader_feed.h"
 
 #define MB(n) ((uint32_t)(n) << 20)
 
@@ -175,7 +176,7 @@ static int load(uint32_t heap_mib, uint32_t *pid_out)
     *pid_out = pid;
     make_image(image, heap_mib);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
     } while (rc == ZZAPP_LOADER_IN_PROGRESS);
@@ -231,9 +232,9 @@ static void boot(void)
     card_frees = 0U;
 }
 
-/* ---- (a) staging is released at LOAD_END -------------------------------- */
+/* ---- (a) a load holds only its frames ----------------------------------- */
 
-static void test_staging_released_at_load_end(void)
+static void test_load_holds_only_its_frames(void)
 {
     struct counters start;
     uint32_t pids[8];
@@ -260,38 +261,24 @@ static void test_staging_released_at_load_end(void)
 
             make_image(image, 1U);
             assert(zzapp_loader_begin() == AAR_OK);
-            /* The staging block is a 16 MiB class APP block owned by the
-             * record's serial, with no slot bits in the owner id. */
-            assert(card_pool.class_used[CARD_POOL_CLASS_APP] == ZZAPP_FILE_MAX);
-            {
-                uint32_t b;
-                int found = 0;
-
-                for (b = 0U; b < card_pool.block_count; b++) {
-                    if (CARD_POOL_OWNER_CLASS(card_pool.blocks[b].owner) ==
-                        CARD_POOL_CLASS_APP) {
-                        assert(card_pool.blocks[b].owner ==
-                               CARD_POOL_OWNER(CARD_POOL_CLASS_APP,
-                                               serials[k]));
-                        found = 1;
-                    }
-                }
-                assert(found);
-            }
-            assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+            /* The file streams into the image frames: LOAD_BEGIN takes no
+             * staging block, and the upload commits the image frame. */
+            assert(card_pool.class_used[CARD_POOL_CLASS_APP] == 0U);
+            assert(zzapp_proc_slot(pids[k])->memory.committed == 0U);
+            assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+            assert(card_pool.class_used[CARD_POOL_CLASS_APP] == 0U);
+            assert(zzapp_proc_slot(pids[k])->memory.committed == MB(1));
             do {
                 rc = zzapp_loader_end();
             } while (rc == ZZAPP_LOADER_IN_PROGRESS);
             assert(rc == AAR_OK);
         }
-        /* Loaded: the block is gone, the app keeps only its frames. */
+        /* Loaded: the app holds only its frames. */
         assert(card_pool.class_used[CARD_POOL_CLASS_APP] == 0U);
         assert(zzapp_loader_state() == ZZAPP_ST_LOADING);
         assert(zzapp_loader_have_image());
         assert(zzapp_proc_slot(pids[k])->memory.committed == MB(3));
     }
-    /* Eight live apps with 16 MiB of staging each would be 128 MiB against a
-     * 96 MiB class limit: they only fit because staging does not live on. */
     assert(zzapp_rec_by_pid(0U)->proc.memory.committed == MB(3));
     for (k = 0U; k < 8U; k++) {
         selected = pids[k];
@@ -316,10 +303,10 @@ static void test_commit_failure_at_load_end_releases_everything(void)
     uint32_t pid;
     int rc;
 
-    /* 128 MiB of system reserve, the 16 MiB staging block, and room for
-     * three of the four frames the image needs (image, two heap, stack):
-     * the stack frame is the one the ledger refuses. */
-    host_card_pool_reset(MB(128 + 16 + 3));
+    /* 128 MiB of system reserve and room for three of the four frames the
+     * image needs (image, two heap, stack): the stack frame is the one the
+     * ledger refuses. */
+    host_card_pool_reset(MB(128 + 3));
     zzapp_test_set_arena_apps(64U);
     zzapp_boot_init();
     take(&start);
@@ -327,8 +314,8 @@ static void test_commit_failure_at_load_end_releases_everything(void)
     rc = load(2U, &pid);
     assert(rc == AAR_E_NOMEM);
     assert(last_refusal == AAR_REASON_MEMORY);
-    /* The loader dropped what it held (staging, frames, the address space)
-     * and kept the claim: the record and its L2 reserve remain. */
+    /* The loader dropped what it held (frames, the address space) and kept
+     * the claim: the record and its L2 reserve remain. */
     take(&held);
     assert(held.class_app == 0U);
     assert(held.ledger_free == start.ledger_free);
@@ -369,7 +356,7 @@ static void test_load_can_be_retried_on_the_same_claim(void)
     make_image(image, 1U);
     image[1] = 'X';                       /* not an ELF */
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
     } while (rc == ZZAPP_LOADER_IN_PROGRESS);
@@ -378,7 +365,7 @@ static void test_load_can_be_retried_on_the_same_claim(void)
     assert(zzapp_rec_state(pid) == ZZAPP_REC_LIVE);
     make_image(image, 1U);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
     } while (rc == ZZAPP_LOADER_IN_PROGRESS);
@@ -653,7 +640,7 @@ static void test_reset_with_live_records(uint32_t count)
 
             make_image(image, 1U);
             assert(zzapp_loader_begin() == AAR_OK);
-            assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+            assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
             do {
                 rc = zzapp_loader_end();
             } while (rc == ZZAPP_LOADER_IN_PROGRESS);
@@ -742,7 +729,7 @@ static void test_boot_without_arena_leaves_a_usable_kernel(void)
 
 int main(void)
 {
-    test_staging_released_at_load_end();
+    test_load_holds_only_its_frames();
     test_commit_failure_at_load_end_releases_everything();
     test_load_can_be_retried_on_the_same_claim();
     test_retire_replay_after_every_stage();

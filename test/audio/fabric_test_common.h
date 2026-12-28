@@ -47,6 +47,8 @@ struct src_model {
 	uint32_t channels;
 	uint32_t sample_format;
 	int done;
+	/* Report done on the next snapshot only. */
+	int done_once;
 	int faulted;
 	int snapshot_ok;
 	/* The ring is written through shareable cacheable memory (the
@@ -56,6 +58,7 @@ struct src_model {
 	 * fail from this (1-based) call number on. 0 disables it. */
 	int snapshot_fail_from;
 	uint32_t snapshot_calls;
+	uint32_t snapshot_seq;
 	int big_endian_src;
 	int gone;
 	int is_stream;
@@ -84,6 +87,7 @@ void model_prefill_constant(struct src_model *m, int16_t value);
 #define DEFINE_FABRIC_OPS(fn, MP)                                    \
 static int fn##_snapshot(struct audio_fabric_source *s)              \
 {                                                                    \
+	(MP)->snapshot_seq = audio_fabric_isr_seq();                  \
 	return model_snapshot(MP, s);                                \
 }                                                                    \
 static int fn##_stage(uint32_t bytes)                               \

@@ -31,9 +31,7 @@ static int valid_rectangle(const ZZ9KMiniGLPacketPresent *p, uint32_t length)
 {
     uint32_t bytes;
     uint64_t row_end, last;
-    if (!p || p->target_width == 0 || p->target_height == 0 ||
-        p->target_width > ZZ9K_MINIGL_MAX_WIDTH ||
-        p->target_height > ZZ9K_MINIGL_MAX_HEIGHT ||
+    if (!p || !minigl_target_size_valid(p->target_width, p->target_height) ||
         p->source_x > p->target_width || p->source_y > p->target_height ||
         p->window_w > p->target_width - p->source_x ||
         p->window_h > p->target_height - p->source_y ||

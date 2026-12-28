@@ -94,7 +94,8 @@ int rix_cmd_register(RixCmdWriter *writer, uint8_t reg, uint32_t value)
 
 int rix_cmd_feature_enable(RixCmdWriter *writer, uint32_t flags)
 {
-    return rix_cmd_register(writer, RIX_REG_FEATURE_ENABLE, flags & 0x17fU);
+    return rix_cmd_register(writer, RIX_REG_FEATURE_ENABLE,
+                            flags & (0x17fU | RIX_FEATURE_BLEND_EQUATION_MASK));
 }
 
 int rix_cmd_clear_color(RixCmdWriter *writer, uint32_t rgba)

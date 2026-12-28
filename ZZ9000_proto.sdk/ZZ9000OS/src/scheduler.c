@@ -166,14 +166,17 @@ void scheduler_core1_service_clean_request_with(
     taskq_shared_t *shared, scheduler_core1_clean_cache_fn clean_cache,
     scheduler_core1_clean_publish_fn publish, void *context)
 {
+	uint32_t request;
+
 	if (!shared || !clean_cache || !publish ||
-	    shared->core1_current_slot >= 0 || shared->core1_restart_request ||
-	    !shared->core1_clean_request)
+	    shared->core1_current_slot >= 0 || shared->core1_restart_request)
 		return;
-	shared->core1_clean_request = 0U;
+	request = __atomic_load_n(&shared->core1_clean_request, __ATOMIC_RELAXED);
+	if (request == shared->core1_clean_done)
+		return;
+	taskq_acquire_barrier();
 	clean_cache(context);
-	publish(context);
-	shared->core1_clean_done = 1U;
+	taskq_store_release(&shared->core1_clean_done, request);
 	publish(context);
 }
 
@@ -181,26 +184,47 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_available_fn available,
 				      scheduler_core1_clean_publish_fn publish,
 				      scheduler_core1_clean_wait_fn wait,
-				      void *context, uint32_t spins)
+				      void *context, int scanout)
 {
-	uint32_t spin;
+	uint32_t request;
+	uint32_t spins = (scanout ? SCHED_SCANOUT_CLEAN_WAIT_US :
+			  SCHED_CORE1_CLEAN_WAIT_US) / SCHED_CORE1_CLEAN_POLL_US;
 
 	if (!shared || !available || !publish || !wait || !available(context) ||
-	    !shared->core1_alive)
-		return 0;
-	if (shared->core1_current_slot >= 0 || shared->core1_restart_request)
+	    !shared->core1_alive || shared->core1_current_slot >= 0 ||
+	    shared->core1_restart_request || shared->core1_park_request)
 		return -1;
-	shared->core1_clean_done = 0U;
-	shared->core1_clean_request = 1U;
-	publish(context);
-	for (spin = 0U; spin < spins && !shared->core1_clean_done; spin++)
+
+	/* Do not cancel a request the worker may already be servicing.
+	 * Drain a late reply within the same budget, then require a fresh
+	 * round trip. At most one outstanding request, even at wraparound. */
+	request = shared->core1_clean_request;
+	for (; spins; --spins) {
+		if (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) == request)
+			break;
 		wait(context, SCHED_CORE1_CLEAN_POLL_US);
-	if (shared->core1_clean_done)
-		return 0;
-	shared->core1_clean_request = 0U;
+	}
+	if (!spins)
+		return -1;
+
+	const uint32_t halfway = spins / 2U;
+	++request;
+	taskq_store_release(&shared->core1_clean_request, request);
 	publish(context);
-	return -1;
+	while (__atomic_load_n(&shared->core1_clean_done, __ATOMIC_ACQUIRE) != request) {
+		if (!spins)
+			return -1;
+		/* An SGI arriving after the worker's clean check can resume
+		 * that same pass, which then yields to the app. Wake it once
+		 * more for the same ticket, within the original deadline. */
+		if (scanout && spins == halfway)
+			publish(context);
+		--spins;
+		wait(context, SCHED_CORE1_CLEAN_POLL_US);
+	}
+	return 0;
 }
+
 int scheduler_core1_service_park_request_with(
     taskq_shared_t *shared, scheduler_core1_clean_cache_fn clean_cache,
     scheduler_core1_clean_publish_fn publish, void *context)
@@ -522,6 +546,23 @@ sched_worker_action_t sched_worker_decide(int reset_requested, int task_availabl
   return SCHED_WORKER_ACTION_WFE;
 }
 
+int sched_worker_minigl_ready(uint64_t *resume, uint64_t now, int apps_runnable)
+{
+  if (!apps_runnable)
+    *resume = 0;
+  return now >= *resume;
+}
+
+uint64_t sched_worker_minigl_resume(uint64_t start, uint64_t end,
+                                   uint64_t max_delay)
+{
+  uint64_t elapsed = end - start;
+
+  /* Match time spent in the last MiniGL turn. Bound the delay after an
+   * unusually long turn so the next host fence or command is not held up. */
+  return end + (elapsed < max_delay ? elapsed : max_delay);
+}
+
 int sched_worker_may_wfe(sched_worker_action_t action, int minigl_progress,
                          int task_active, int reset_requested, int doorbell,
                          int minigl_registered)
@@ -559,6 +600,15 @@ sched_worker_action_t scheduler_minigl_submission_action(
        action == SCHED_WORKER_ACTION_POLL_IDLE))
     return SCHED_WORKER_ACTION_WFE;
   return action;
+}
+
+int scheduler_minigl_running(const taskq_shared_t *shared, uint32_t *previous)
+{
+  uint32_t poll = shared->minigl_in_flight;
+  int running = poll != 0U && poll == *previous;
+
+  *previous = poll;
+  return running;
 }
 
 int scheduler_minigl_quiesce_done(taskq_shared_t *shared)

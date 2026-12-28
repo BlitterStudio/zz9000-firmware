@@ -10,6 +10,7 @@
  * lock replays the previous output, and retries succeed.
  */
 #include <assert.h>
+#include <math.h>
 #include <string.h>
 #include "xparameters.h"
 #include "xil_printf.h"
@@ -72,7 +73,8 @@ int surface_allocator_free(uint32_t address)
 	return 0;
 }
 void Xil_L1DCacheFlush(void) {}
-void Xil_L2CacheFlush(void) {}
+static unsigned l2_flushes;
+void Xil_L2CacheFlush(void) { ++l2_flushes; }
 uint32_t overlay_present_bufpos(struct ZZ_VIDEO_STATE *state)
 {
 	return (uint32_t)state->framebuffer + state->framebuffer_pan_offset;
@@ -81,6 +83,15 @@ int overlay_scanout_active(void) { return 0; }
 void overlay_scanout_released(void) {}
 void overlay_vblank_rearm(void) {}
 void overlay_vblank_cache_flushed(void) {}
+void native_present_reset(void) {}
+int native_present_blank_begin(uint32_t normal_scanout, uint32_t *scanout)
+{
+	(void)normal_scanout;
+	(void)scanout;
+	return 0;
+}
+void native_present_blank_end(int ours) { (void)ours; }
+void native_present_scanning(uint32_t address) { (void)address; }
 int zzapp_services_display_mailbox_begin(uint32_t normal_scanout,
 					 uint32_t *scanout)
 {
@@ -99,6 +110,8 @@ void zzapp_services_display_vblank(uint32_t scanout_address)
 	(void)scanout_address;
 }
 void amiga_interrupt_set(uint32_t bit) { (void)bit; }
+static XTime global_timer;
+void XTime_GetTime(XTime *time) { *time = global_timer; }
 
 void test_xil_out32(uintptr_t address, uint32_t value)
 {
@@ -580,6 +593,12 @@ static void test_rtg_handoff_and_sprite_requests(void)
 	       (UINTPTR)((uint32_t)(uintptr_t)vs.framebuffer + host_pan));
 	assert(dma_setup.HoriSizeInput == 800U && dma_setup.Stride == host_width &&
 	       dma_setup.VertSizeInput == 600U);
+	/* Window copies must see the panned RTG surface, including the
+	 * stride gaps but not padding after the last visible pixel. */
+	uint32_t address, bytes, other;
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == dma_buffer_address && bytes == 599U * host_width + 800U);
+	assert(other == 0U);
 
 	/* Enable and position can arrive before the same sprite service IRQ. */
 	vs.sprite_x_offset = 0;
@@ -612,6 +631,189 @@ static void test_rtg_handoff_and_sprite_requests(void)
 	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((36U << 16) | 63U));
 	for (uint32_t i = 0; i < page_size; ++i)
 		assert(page[i] == 0x6cU);
+}
+
+/* REG_ZZ_AAR_SCANOUT_BLANK times the next blank from the RTG vblank
+ * interrupt of the mode the driver set. That interrupt comes after the
+ * front porch and the visible part of the vsync line; the split-line
+ * interrupt, inside the picture, does not move the blank. */
+static void test_scanout_blank(void)
+{
+	const struct zz_video_mode *m = &preset_video_modes[ZZVMODE_800x600];
+	const double frame_us = (double)m->hmax * m->vmax * 1e6 / m->phz;
+	const double delay_us = ((double)(m->vstart - m->vres) * m->hmax +
+				 m->hres) * 1e6 / m->phz;
+	const XTime irq = 1000ULL * COUNTS_PER_SECOND;
+	const struct zz_video_mode *s = &preset_video_modes[ZZVMODE_640x480];
+	const double short_frame_us = (double)s->hmax * s->vmax * 1e6 / s->phz;
+	const double short_delay_us = ((double)(s->vstart - s->vres) * s->hmax +
+				       s->hres) * 1e6 / s->phz;
+
+	vs.split_request_pos = 0;
+	global_timer = irq;
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	assert(video_scanout_blank_in_us(1U << 21) == 0);
+
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+	global_timer = irq + COUNTS_PER_SECOND / 1000U;
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (frame_us - delay_us - 1000.0)) <= 1.0);
+	assert(video_scanout_blank_in_us(1U << 21) == 0);
+	assert(video_scanout_blank_in_us(1U << 23) ==
+	       ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+
+	/* The next vblank programs a split line; its interrupt comes 10 ms
+	 * into the following frame and takes the line out again. */
+	vs.split_request_pos = 300;
+	global_timer = irq + (XTime)(frame_us * COUNTS_PER_SECOND / 1e6);
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 300U);
+	vs.split_request_pos = 0;
+	videocap_zstate = 0;
+	global_timer += COUNTS_PER_SECOND / 100U;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0);
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (frame_us - delay_us - 10000.0)) <= 1.0);
+	videocap_zstate = 1U << 21;
+
+	/* A new mode has a new phase: unknown until its first blank. A split
+	 * line set in the taller mode is below the new picture: its interrupt
+	 * comes inside the blank and reads as vblank, so the value stays
+	 * unknown until the frame work takes the line out. */
+	vs.split_request_pos = 590;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(video_scanout_blank_in_us(0) == ZZ_AAR_SCANOUT_BLANK_UNKNOWN);
+	global_timer += COUNTS_PER_SECOND / 100U;
+	isr_video(NULL);
+	global_timer += COUNTS_PER_SECOND / 1000U;
+	assert(fabs(video_scanout_blank_in_us(0) -
+		    (short_frame_us - short_delay_us - 1000.0)) <= 1.0);
+	vs.split_request_pos = 0;
+}
+
+/* One output frame as the video interrupt sees it: the split-line
+ * interrupt arrives only when the programmed line is inside the picture. */
+static void split_test_frame(uint32_t picture_lines)
+{
+	uint32_t line = formatter_ops[MNTVF_OP_REPORT_LINE];
+
+	if (line != 0 && line < picture_lines) {
+		videocap_zstate = 0;
+		isr_video(NULL);
+	}
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+}
+
+/* A screen pulled down sets a split line. The per-frame work (cache flush,
+ * pointer, split position) moves to the split-line interrupt and has to
+ * keep running when a mode set leaves that line outside the picture. */
+static void test_split_line_frame_work(void)
+{
+	const uint32_t offscreen_xy = (2000U << 16) | 2000U;
+
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	vs.split_request_pos = 0;
+	split_test_frame(600);
+	assert(vs.split_pos == 0);
+
+	/* The split line takes the work, once per frame. */
+	vs.bgbuf_offset = 0x00400000U;
+	vs.split_request_pos = 590;
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+	l2_flushes = 0;
+	split_test_frame(600);
+	split_test_frame(600);
+	assert(l2_flushes == 2);
+
+	uint32_t address, bytes, other;
+	uint32_t front = dma_buffer_address;
+	uint32_t back = (uint32_t)(uintptr_t)vs.framebuffer + vs.bgbuf_offset;
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == front && other == back && front != back);
+	videocap_zstate = 0;
+	isr_video(NULL);
+	video_get_scanout_span(&address, &bytes, &other);
+	assert(address == back && other == front);
+	videocap_zstate = 1U << 21;
+	isr_video(NULL);
+
+	/* A lower mode has no line 590. The next vblank still flushes,
+	 * serves the pointer and takes the line out of the formatter. */
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	vs.sprite_x_offset = 0;
+	vs.sprite_y_offset = 0;
+	hw_sprite_show(1);
+	vs.sprite_x_base = 42;
+	vs.sprite_y_base = 24;
+	update_hw_sprite_pos();
+	l2_flushes = 0;
+	split_test_frame(480);
+	assert(l2_flushes == 1);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == ((25U << 16) | 45U));
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	split_test_frame(480);
+	assert(l2_flushes == 2);
+
+	/* The driver's request survives and applies again where it fits. */
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 590U);
+
+	/* The line follows the vertical scale of the mode. */
+	vs.split_request_pos = 100;
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 100U);
+	video_mode_init(ZZVMODE_800x600, 2, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 200U);
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 100U);
+
+	/* A request made while native video is shown must not be scaled by
+	 * the capture mode: 300 lines times two is the last line of this
+	 * mode, where the interrupt would read as vblank from then on. */
+	vs.split_request_pos = 0;
+	split_test_frame(600);
+	videocap_zstate = (1U << 21) | (1U << 23);
+	geometry_native_vblank();
+	assert(vs.videocap_enabled_old &&
+	       video_vertical_scale_factor((uint32_t)vs.scalemode) > 1U);
+	vs.split_request_pos = 300;
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0);
+	videocap_zstate = 1U << 21;
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	split_test_frame(600);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 300U);
+	l2_flushes = 0;
+	split_test_frame(600);
+	assert(l2_flushes == 1);
+
+	/* An Amiga reset drops the split and hides the pointer on the next
+	 * interrupt, whichever of the two it is. The Zorro FSM reports
+	 * capture enabled while it holds reset. */
+	vs.split_request_pos = 590;
+	split_test_frame(600);
+	video_mode_init(ZZVMODE_640x480, 0, MNTVA_COLOR_8BIT);
+	video_reset();
+	videocap_zstate = (1U << 21) | (1U << 23);
+	isr_video(NULL);
+	assert(formatter_ops[MNTVF_OP_SPRITE_XY] == offscreen_xy);
+	assert(formatter_ops[MNTVF_OP_REPORT_LINE] == 0 && vs.split_pos == 0);
+	videocap_zstate = 1U << 21;
 }
 
 int main(void)
@@ -1394,6 +1596,8 @@ int main(void)
 
 	test_scanout_format();
 	test_rtg_handoff_and_sprite_requests();
+	test_split_line_frame_work();
+	test_scanout_blank();
 	test_gamma_boot();
 
 	puts("video mode switch: PASS");

@@ -1210,11 +1210,13 @@ static void ts_section(TsBuild *b, uint32_t pid, uint8_t *sec, size_t body)
   ts_put(b, pid, 1, buf, body + 5U);
 }
 
-/* PAT naming PMT PID 0x100 for program 1, and that PMT. */
-static void ts_psi(TsBuild *b, const TsEs *es, size_t n)
+/* PAT naming PMT PID 0x100 for program 1, and that PMT, its program
+ * descriptors `info`. */
+static void ts_psi_info(TsBuild *b, const TsEs *es, size_t n,
+                        const uint8_t *info, size_t info_len)
 {
   uint8_t sec[128];
-  size_t at = 12U;
+  size_t at = 12U + info_len;
   size_t i;
 
   memset(sec, 0, sizeof(sec));
@@ -1224,7 +1226,11 @@ static void ts_psi(TsBuild *b, const TsEs *es, size_t n)
   memset(sec, 0, sizeof(sec));
   sec[0] = 0x02U;
   sec[3] = 0x00U; sec[4] = 0x01U; sec[5] = 0xc1U;
-  sec[8] = 0xe1U; sec[9] = 0x01U; sec[10] = 0xf0U; sec[11] = 0x00U;
+  sec[8] = 0xe1U; sec[9] = 0x01U; sec[10] = 0xf0U;
+  sec[11] = (uint8_t)info_len;
+  if (info_len != 0U) {
+    memcpy(sec + 12, info, info_len);
+  }
   for (i = 0U; i < n; i++) {
     sec[at++] = es[i].type;
     sec[at++] = (uint8_t)(0xe0U | (es[i].pid >> 8));
@@ -1233,6 +1239,11 @@ static void ts_psi(TsBuild *b, const TsEs *es, size_t n)
     sec[at++] = 0x00U;
   }
   ts_section(b, 0x100U, sec, at);
+}
+
+static void ts_psi(TsBuild *b, const TsEs *es, size_t n)
+{
+  ts_psi_info(b, es, n, NULL, 0U);
 }
 
 /* A PES over packets, the first carrying `first` bytes of it. */
@@ -1446,6 +1457,72 @@ static int check_transport_probe_edges(void)
   return ok;
 }
 
+/* FFmpeg's -mpegts_m2ts_mode 1 lists MPEG-1 and MP2 as private data
+ * (stream type 0x06) under an HDMV registration. Only that M2TS layout
+ * takes its codecs from the PES payload. */
+static int check_transport_probe_private(void)
+{
+  static const uint8_t hdmv[] = {0x05U, 0x04U, 'H', 'D', 'M', 'V'};
+  TsEs es[] = {{0x06U, 0x1011U}, {0x06U, 0x1100U}};
+  static const uint8_t video[] = {0x00U, 0x00U, 0x01U, 0xb3U,
+                                  0x16U, 0x01U, 0x20U, 0x13U,
+                                  0xffU, 0xffU, 0xe0U, 0x48U};
+  static const uint8_t mp2[] = {0xffU, 0xfdU, 0x80U, 0x04U};
+  static const uint8_t adts[] = {0xffU, 0xf1U, 0x50U, 0x80U};
+  static const struct {
+    const char *name;
+    uint32_t stride;
+    size_t info_len;
+    uint8_t video_type;
+    const uint8_t *audio;
+    int playable;
+    int has_audio;
+  } cases[] = {
+    {"HDMV MPEG-1 + MP2", 192U, sizeof(hdmv), 0x06U, mp2, 1, 1},
+    {"typed video + private MP2", 192U, sizeof(hdmv), 0x01U, mp2, 1, 1},
+    {"HDMV MPEG-1 + AAC", 192U, sizeof(hdmv), 0x06U, adts, 1, 0},
+    {"private without HDMV", 192U, 0U, 0x06U, mp2, 0, 0},
+    {"private in 188-byte TS", 188U, sizeof(hdmv), 0x06U, mp2, 0, 0}
+  };
+  TsBuild *b = (TsBuild *)calloc(1U, sizeof(*b));
+  ZZPlayProbeInfo probe;
+  size_t i;
+  int ok = 1;
+
+  if (!b) {
+    return 0;
+  }
+  for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    int result;
+    int pass;
+
+    memset(b, 0, sizeof(*b));
+    b->stride = cases[i].stride;
+    es[0].type = cases[i].video_type;
+    ts_psi_info(b, es, 2U, hdmv, cases[i].info_len);
+    ts_pes(b, 0x1011U, 0xe0U, video, sizeof(video), 184U);
+    ts_pes(b, 0x1100U, 0xc0U, cases[i].audio, sizeof(mp2), 184U);
+    result = ts_probe_media(b, &probe);
+    if (cases[i].playable) {
+      pass = result == 1 && probe.kind == ZZPLAY_MEDIA_KIND_MPEG_TS &&
+             probe.video.has_video_pes && !probe.video.is_mpeg2 &&
+             probe.video.width == 352U && probe.video.height == 288U &&
+             probe.video.frame_rate_milli == 25000U &&
+             probe.video.has_audio_pes == cases[i].has_audio &&
+             (!cases[i].has_audio ||
+              probe.video.audio_codec == ZZPLAY_MEDIA_AUDIO_MP2);
+    } else {
+      pass = result == 0 && probe.kind == ZZPLAY_MEDIA_KIND_UNSUPPORTED;
+    }
+    if (!pass) {
+      printf("transport probe: %s failed\n", cases[i].name);
+      ok = 0;
+    }
+  }
+  free(b);
+  return ok;
+}
+
 
 int main(void)
 {
@@ -1584,6 +1661,9 @@ int main(void)
   }
   if (!check_transport_probe_edges()) {
     return 39;
+  }
+  if (!check_transport_probe_private()) {
+    return 40;
   }
   return 0;
 }

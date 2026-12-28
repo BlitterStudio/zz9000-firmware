@@ -139,6 +139,78 @@ static void test_cache_clean_handshake(void)
 
 
 
+/* An app rendering the next page won't reach WFE. Even with a normal
+ * work notification pending, each new ticket needs its own interrupt. */
+static void test_scanout_wakes_rendering_app(void)
+{
+  taskq_shared_t sh;
+
+  taskq_shared_boot_init(&sh);
+  sh.core1_alive = 1U;
+  scheduler_core1_publish_host_test_bind(&sh);
+  scheduler_core1_clean_host_test_bind(&sh, 10U, 1);
+  sh.service_pending = 1U;
+  expect_int("scanout_during_render", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("scanout_interrupt", scheduler_core1_publish_host_test_doorbells(), 1U);
+  expect_u32("queued_work_preserved", sh.service_pending, 1U);
+  sh.service_pending = 0U;
+  expect_int("next_render", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("fresh_interrupt", scheduler_core1_publish_host_test_doorbells(), 2U);
+  expect_u32("no_spurious_work", sh.service_pending, 0U);
+
+  /* The first interrupt can land after the worker checked the ticket.
+   * Waking it again must not advance the ticket or extend the deadline. */
+  scheduler_core1_clean_host_test_bind(&sh, 150U, 1);
+  expect_int("late_worker", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("second_wake", scheduler_core1_publish_host_test_doorbells(), 4U);
+  expect_u32("same_ticket", sh.core1_clean_done, 3U);
+  expect_int("reset_clean", scheduler_core1_clean_dcache(), 0);
+  expect_u32("reset_no_interrupt", scheduler_core1_publish_host_test_doorbells(), 4U);
+}
+
+static void test_scanout_clean_handshake(void)
+{
+  taskq_shared_t sh;
+
+  taskq_shared_boot_init(&sh);
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 1);
+  expect_int("absent_worker_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  expect_int("absent_worker_needs_no_reset", scheduler_core1_clean_dcache(), 0);
+  sh.core1_alive = 1U;
+  sh.core1_current_slot = 0;
+  expect_int("task_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_current_slot = -1;
+  sh.core1_restart_request = 1U;
+  expect_int("restart_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_restart_request = 0U;
+  sh.core1_park_request = 1U;
+  expect_int("park_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  sh.core1_park_request = 0U;
+  expect_u32("busy_worker_no_wait", scheduler_core1_clean_host_test_elapsed(), 0U);
+
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 0);
+  expect_int("no_reply_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  expect_u32("scanout_wait_bounded", scheduler_core1_clean_host_test_elapsed(),
+             SCHED_SCANOUT_CLEAN_WAIT_US);
+  /* The first reply arrives on the last poll of the second frame. It
+   * cannot cover dirty data written between the two frames. */
+  scheduler_core1_clean_host_test_bind(&sh, SCHED_SCANOUT_CLEAN_WAIT_US, 1);
+  expect_int("late_reply_requires_range", scheduler_core1_try_clean_dcache(), 0);
+  scheduler_core1_clean_host_test_bind(&sh, SCHED_SCANOUT_CLEAN_WAIT_US, 1);
+  expect_int("fresh_reply_at_deadline", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("two_flushes", sh.core1_clean_done, 2U);
+
+  sh.core1_clean_request = sh.core1_clean_done = UINT32_MAX;
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 1);
+  expect_int("ticket_wrap", scheduler_core1_try_clean_dcache(), 1);
+  expect_u32("wrapped_reply", sh.core1_clean_done, 0U);
+  scheduler_core1_clean_host_test_bind(&sh, 0U, 0);
+  expect_int("late_before_reset", scheduler_core1_try_clean_dcache(), 0);
+  scheduler_core1_clean_host_test_bind(&sh, 20U, 1);
+  expect_int("reset_needs_fresh_flush", scheduler_core1_clean_dcache(), 0);
+  expect_u32("reset_acknowledged", sh.core1_clean_done, 2U);
+}
+
 static void test_enqueue_fills_and_queues(void)
 {
   taskq_t q;
@@ -548,6 +620,41 @@ static void test_sched_worker_decide_priorities(void)
   expect_int("decide_wfe_unbound", sched_worker_decide(0, 0, 0, 0), SCHED_WORKER_ACTION_WFE);
 }
 
+static void test_minigl_shares_core_with_runnable_app(void)
+{
+  uint64_t now = 0;
+  uint64_t resume = 0;
+  uint32_t app_us = 0;
+  uint32_t polls = 0;
+
+  /* Backlogged MiniGL takes 13 ms per poll, like a console redraw.
+   * On each return to the worker, the app has run for one 5 ms quantum. */
+  while (now < 280000U) {
+    if (sched_worker_minigl_ready(&resume, now, 1)) {
+      resume = sched_worker_minigl_resume(now, now + 13000U, 20000U);
+      now += 13000U;
+      polls++;
+    }
+    now += 5000U;
+    app_us += 5000U;
+  }
+  expect_u32("busy_app_gets_half_the_core", app_us, 150000U);
+  expect_u32("backlogged_host_still_gets_turns", polls, 10U);
+
+  /* A slow turn doesn't hold the next host operation for its full cost,
+   * and a parked app shouldn't throttle MiniGL at all. */
+  resume = sched_worker_minigl_resume(now, now + 120000U, 20000U);
+  now += 120000U;
+  expect_int("long_turn_yields_to_app",
+             sched_worker_minigl_ready(&resume, now + 19999U, 1), 0);
+  expect_int("next_turn_after_bounded_delay",
+             sched_worker_minigl_ready(&resume, now + 20000U, 1), 1);
+  expect_int("parked_app_does_not_delay_host",
+             sched_worker_minigl_ready(&resume, now, 0), 1);
+  expect_int("newly_runnable_app_inherits_no_debt",
+             sched_worker_minigl_ready(&resume, now, 1), 1);
+}
+
 static void test_reset_admission_blocks_selected_submission(void)
 {
   taskq_shared_t shared = { 0 };
@@ -663,6 +770,24 @@ static void test_minigl_reset_phase_keeps_inflight_buffers(void)
   expect_int("phase_idle", sched_minigl_reset_phase(1, 0, 0, 0, 50),
              SCHED_MINIGL_RESET_IDLE);
 }
+static void test_minigl_running_needs_the_same_poll_twice(void)
+{
+  taskq_shared_t shared = { 0 };
+  uint32_t previous = 0U;
+
+  expect_int("no_poll", scheduler_minigl_running(&shared, &previous), 0);
+  expect_int("still_no_poll", scheduler_minigl_running(&shared, &previous), 0);
+  /* Samples that hit two different empty polls do not keep the card awake. */
+  shared.minigl_in_flight = 7U;
+  expect_int("first_poll", scheduler_minigl_running(&shared, &previous), 0);
+  shared.minigl_in_flight = 8U;
+  expect_int("another_poll", scheduler_minigl_running(&shared, &previous), 0);
+  expect_int("long_packet", scheduler_minigl_running(&shared, &previous), 1);
+  expect_int("long_packet_goes_on", scheduler_minigl_running(&shared, &previous), 1);
+  shared.minigl_in_flight = 0U;
+  expect_int("packet_done", scheduler_minigl_running(&shared, &previous), 0);
+}
+
 static void test_minigl_reset_quiesce_allows_120ms_drain(void)
 {
   taskq_shared_t shared = { 0 };
@@ -802,6 +927,8 @@ int main(void)
   test_mixed_publications_coalesce_doorbells();
 #endif
   test_cache_clean_handshake();
+  test_scanout_clean_handshake();
+  test_scanout_wakes_rendering_app();
   test_enqueue_fills_and_queues();
   test_enqueue_full_returns_minus1();
   test_enqueue_copies_op_params();
@@ -830,11 +957,13 @@ int main(void)
   test_watchdog_trips_at_threshold();
   test_watchdog_success_resets_counter();
   test_sched_worker_decide_priorities();
+  test_minigl_shares_core_with_runnable_app();
   test_reset_admission_blocks_selected_submission();
   test_reset_admission_acks_after_reset_step();
   test_minigl_reset_handshake_flow();
   test_minigl_reset_phase_keeps_inflight_buffers();
   test_minigl_reset_quiesce_allows_120ms_drain();
+  test_minigl_running_needs_the_same_poll_twice();
   test_worker_idles_only_on_a_stalled_minigl_step();
   test_doorbell_coalesces_and_drains();
   test_doorbell_clears_after_exact_final_batch();

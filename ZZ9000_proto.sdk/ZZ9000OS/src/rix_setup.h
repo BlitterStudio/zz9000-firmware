@@ -95,4 +95,14 @@ unsigned rix_setup_square_pair(RixTriangle *first, RixTriangle *second,
 int rix_setup_square(RixTriangle *out, const RixConstAttrs *attrs, int left,
                      int right, int bottom, int top, const RixScissor *scissor);
 
+/* The descriptor `in`, set up for a whole target, moved into the band of
+ * `rows` rows starting at row `offset` (both bottom-up like the descriptor):
+ * its bounding box is clipped to the band and made band-relative, and when
+ * the box started below the band, the edge functions and attribute planes
+ * are advanced to the band's first row.  Returns 0, writing nothing, when
+ * the box has no row in the band.  `in` must have a box inside the target,
+ * as rix_setup_triangle writes with the target as scissor. */
+int rix_band_triangle(RixTriangle *out, const RixTriangle *in, uint16_t offset,
+                      uint16_t rows);
+
 #endif

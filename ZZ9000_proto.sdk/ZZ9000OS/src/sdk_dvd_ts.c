@@ -4,24 +4,20 @@
  * The input is the Program Stream demux's staging area, parsed one 188-byte
  * packet (192 for M2TS) at a time. PAT and PMT select the first program, its
  * first MPEG video PID (stream_type 0x01, 0x02) and first MPEG audio PID
- * (0x03, 0x04). The PES packets of those two PIDs are reassembled and handed
+ * (0x03, 0x04). In HDMV M2TS a private PES with an MPEG header can fill
+ * a missing track. The PES packets of those two PIDs are reassembled and handed
  * to sdk_dvd_ps_handle_pes(), which queues them exactly as a Program Stream
  * PES would be.
  */
 #include "sdk_dvd_ts.h"
+#include "../../../sdk/common/mpeg_ts.h"
 
 #include <string.h>
 
 #define TS_SYNC 0x47U
 #define TS_PID_PAT 0U
-#define TS_PID_NULL 0x1fffU
 #define TS_LOCK_CONFIRM 3U
 #define TS_PES_HEADER_BYTES 9U
-
-static uint16_t be16(const uint8_t *p)
-{
-	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
 
 /* CRC-32/MPEG-2 over a PSI section including its CRC field is 0. */
 static uint32_t crc32_mpeg(const uint8_t *p, uint32_t length)
@@ -110,7 +106,9 @@ static int header_check(struct SDKDVDPSDemux *d, struct SDKDVDTSDemux *ts,
 		return 0;
 	}
 	if (s->fill >= 6U) {
-		s->total = be16(s->data + 4U) != 0U ? 6U + be16(s->data + 4U) : 0U;
+		uint16_t length = mpeg_ts_u16(s->data + 4U);
+
+		s->total = length ? 6U + length : 0U;
 		s->known = 1U;
 	}
 	return 1;
@@ -223,10 +221,10 @@ static void section_done(struct SDKDVDTSDemux *ts, uint32_t total)
 	end = total - 4U;
 	if (sec[0] == 0x00U && ts->pmt_pid == SDK_DVD_TS_NO_PID) {
 		for (at = 8U; at + 4U <= end; at += 4U) {
-			uint16_t pid = be16(sec + at + 2U) & 0x1fffU;
+			uint16_t pid = mpeg_ts_u16(sec + at + 2U) & 0x1fffU;
 
-			if (be16(sec + at) != 0U) {
-				ts->program = be16(sec + at);
+			if (mpeg_ts_u16(sec + at) != 0U) {
+				ts->program = mpeg_ts_u16(sec + at);
 				ts->pmt_pid = pid;
 				/* The PAT is no longer watched. */
 				ts->section_open = 0U;
@@ -234,30 +232,17 @@ static void section_done(struct SDKDVDTSDemux *ts, uint32_t total)
 			}
 		}
 	} else if (sec[0] == 0x02U && ts->pmt_pid != SDK_DVD_TS_NO_PID &&
-	           be16(sec + 3U) == ts->program) {
-		uint32_t info = be16(sec + 10U) & 0x0fffU;
+	           mpeg_ts_u16(sec + 3U) == ts->program) {
+		struct MPEGTSProgram tracks = mpeg_ts_program(
+			ts->section, end, ts->pmt_pid,
+			ts->packet_bytes == SDK_DVD_TS_M2TS_PACKET_BYTES);
 
-		for (at = 12U + info; at + 5U <= end;) {
-			uint8_t type = sec[at];
-			uint16_t pid = be16(sec + at + 1U) & 0x1fffU;
-			uint32_t es_info = be16(sec + at + 3U) & 0x0fffU;
-
-			if (at + 5U + es_info > end)
-				break;
-			at += 5U + es_info;
-			if (pid == TS_PID_PAT || pid == TS_PID_NULL ||
-			    pid == ts->pmt_pid)
-				continue;
-			if (!ts->video.active && (type == 0x01U || type == 0x02U)) {
-				ts->video.pid = pid;
-				ts->video.active = 1U;
-			} else if (!ts->audio.active &&
-			           (type == 0x03U || type == 0x04U)) {
-				ts->audio.pid = pid;
-				ts->audio.active = 1U;
-			}
-		}
-		ts->have_pmt = ts->video.active || ts->audio.active;
+		ts->video.pid = tracks.video;
+		ts->video.active = tracks.video != 0U;
+		ts->audio.pid = tracks.audio;
+		ts->audio.active = tracks.audio != 0U;
+		ts->private_count = tracks.private_count;
+		ts->have_pmt = tracks.video || tracks.audio || tracks.private_count;
 	}
 }
 
@@ -266,7 +251,7 @@ static void section_done(struct SDKDVDTSDemux *ts, uint32_t total)
 static void section_feed(struct SDKDVDTSDemux *ts, const uint8_t *data,
                          uint32_t length)
 {
-	while (length != 0U) {
+	while (length != 0U && !ts->have_pmt) {
 		uint32_t total;
 		uint32_t take;
 
@@ -277,7 +262,7 @@ static void section_feed(struct SDKDVDTSDemux *ts, const uint8_t *data,
 			ts->section_fill = 0U;
 		}
 		total = ts->section_fill >= 3U
-			? 3U + (be16(ts->section + 1U) & 0x0fffU) : 3U;
+			? 3U + (mpeg_ts_u16(ts->section + 1U) & 0x0fffU) : 3U;
 		take = total - ts->section_fill;
 		if (take > length)
 			take = length;
@@ -291,7 +276,7 @@ static void section_feed(struct SDKDVDTSDemux *ts, const uint8_t *data,
 		length -= take;
 		if (ts->section_fill < 3U)
 			continue;
-		total = 3U + (be16(ts->section + 1U) & 0x0fffU);
+		total = 3U + (mpeg_ts_u16(ts->section + 1U) & 0x0fffU);
 		if (total > SDK_DVD_TS_SECTION_MAX) {
 			ts->section_open = 0U;
 			return;
@@ -299,8 +284,6 @@ static void section_feed(struct SDKDVDTSDemux *ts, const uint8_t *data,
 		if (ts->section_fill == total) {
 			ts->section_open = 0U;
 			section_done(ts, total);
-			if (ts->have_pmt)
-				return;
 		}
 	}
 }
@@ -438,7 +421,7 @@ static struct SDKDVDTSStream *stream_for_pid(struct SDKDVDTSDemux *ts,
 static int packet_one(struct SDKDVDPSDemux *d, struct SDKDVDTSDemux *ts)
 {
 	const uint8_t *t = d->staging + d->head + ts->sync_offset;
-	uint16_t pid = (uint16_t)(be16(t + 1U) & 0x1fffU);
+	uint16_t pid = (uint16_t)(mpeg_ts_u16(t + 1U) & 0x1fffU);
 	int pusi = (t[1] & 0x40U) != 0U;
 	uint32_t control = (t[3] >> 4) & 3U;
 	uint32_t at = 4U;
@@ -482,6 +465,22 @@ static int packet_one(struct SDKDVDPSDemux *d, struct SDKDVDTSDemux *ts)
 			psi_packet(ts, pusi, t + at, SDK_DVD_TS_PACKET_BYTES - at);
 		d->bytes_ignored += SDK_DVD_TS_PACKET_BYTES;
 		return 1;
+	}
+	if (!s && pusi && ts->private_count &&
+	    (!ts->video.active || !ts->audio.active) &&
+	    ts->packet_bytes == SDK_DVD_TS_M2TS_PACKET_BYTES) {
+		enum MPEGTSKind kind = mpeg_ts_private(
+			ts->section, ts->private_count, pid, t + at,
+			SDK_DVD_TS_PACKET_BYTES - at);
+
+		if (kind == MPEG_TS_VIDEO && !ts->video.active)
+			s = &ts->video;
+		else if (kind == MPEG_TS_AUDIO && !ts->audio.active)
+			s = &ts->audio;
+		if (s) {
+			s->pid = pid;
+			s->active = 1U;
+		}
 	}
 	if (!s) {
 		d->bytes_ignored += SDK_DVD_TS_PACKET_BYTES;

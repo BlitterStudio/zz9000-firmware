@@ -7,8 +7,8 @@ execution and a purpose-built ARM service. `zz9k-m68kbench` measures the
 native checksum and copy loops, then accepts supplied offload timings.
 
 These components do not send work to the ZZ9000, define a mailbox request, or
-run an AmigaOS process on the ARM. The runner is currently used by its contract
-test only.
+run an AmigaOS process on the ARM. Only the runner's contract test uses the
+runner.
 
 ## 68k runner
 
@@ -109,5 +109,5 @@ and are excluded from the choice.
 The runner has no support for AmigaOS traps, library calls, interrupts,
 supervisor or user emulation, self-modifying-code cache invalidation,
 custom-chip access, or direct access to the host address space. It also has no
-mailbox or transfer implementation. Treat it as a contract test and comparison
-prototype, not as a transparent offload facility.
+mailbox or transfer implementation. It is a contract test and comparison
+prototype and cannot offload unmodified 68k code.

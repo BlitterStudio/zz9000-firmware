@@ -34,7 +34,7 @@ SMP_LOCK_LDLIBS := -lpthread
 L2_MAINT_TARGET := $(BUILD_DIR)/l2_maint_test
 L2_MAINT_CPPFLAGS := -DL2_MAINT_HOST_TEST -DSMP_LOCK_HOST_TEST -I$(SRC_DIR)
 L2_MAINT_SOURCES := l2_maint_test.c $(SRC_DIR)/l2_maint.c $(SRC_DIR)/sdk_smp_lock.c
-L2_MAINT_DEPS := $(SRC_DIR)/l2_maint.h $(SRC_DIR)/sdk_smp_lock.h
+L2_MAINT_DEPS := $(SRC_DIR)/l2_maint.h $(SRC_DIR)/sdk_smp_lock.h $(SRC_DIR)/scheduler.h
 
 OFFLOAD_PARAMS_TARGET := $(BUILD_DIR)/offload_params_test
 OFFLOAD_PARAMS_CPPFLAGS := -DTASKQ_HOST_TEST -I$(SRC_DIR)
@@ -58,16 +58,25 @@ LZH_DECODE_CONTRACT_DEPS := $(SRC_DIR)/lzh/zz9k_lzh.h
 
 # The MAILBOX_POLL_DEADLINE_US decision, driven through a model of the poll site.
 POLL_DEADLINE_TARGET := $(BUILD_DIR)/mailbox_poll_deadline_test
+CPU_CLOCK_TARGET := $(BUILD_DIR)/cpu_clock_test
 
 .PHONY: test clean host smp_lock l2_maint offload_params decode_reclaim lzh_dtext_reclaim lzh_decode_contract fallback_recovery quiesce_post poll_deadline
 
-test: $(TARGET) $(HOST_TARGET) $(L2_MAINT_TARGET) $(FALLBACK_RECOVERY_TARGET) $(QUIESCE_POST_TARGET) $(POLL_DEADLINE_TARGET)
+test: $(TARGET) $(HOST_TARGET) $(L2_MAINT_TARGET) $(FALLBACK_RECOVERY_TARGET) $(QUIESCE_POST_TARGET) $(POLL_DEADLINE_TARGET) $(CPU_CLOCK_TARGET)
 	$(TARGET)
 	$(HOST_TARGET)
 	$(L2_MAINT_TARGET)
 	$(FALLBACK_RECOVERY_TARGET)
 	$(QUIESCE_POST_TARGET)
 	$(POLL_DEADLINE_TARGET)
+	$(CPU_CLOCK_TARGET)
+	$(CPU_CLOCK_TARGET) entry-lock-failure
+	$(CPU_CLOCK_TARGET) wake-lock-failure
+
+$(CPU_CLOCK_TARGET): cpu_clock_test.c cpu_clock_test_hw.h $(SRC_DIR)/cpu_clock.c \
+		$(SRC_DIR)/cpu_clock.h $(SRC_DIR)/cpu_clock_policy.h $(SRC_DIR)/zz_regs.h $(SRC_DIR)/watchdog.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -I. -I$(SRC_DIR) $(CFLAGS) -Werror -DCPU_CLOCK_HOST_TEST -o $@ cpu_clock_test.c $(SRC_DIR)/cpu_clock.c
 
 poll_deadline: $(POLL_DEADLINE_TARGET)
 	$(POLL_DEADLINE_TARGET)

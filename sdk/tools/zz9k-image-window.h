@@ -31,6 +31,7 @@ struct Window;
 #define ZZ9K_IMAGE_WINDOW_SCALE_SLICE_ROWS \
 	ZZ9K_IMAGE_SCALE_DEFAULT_SLICE_ROWS
 #define ZZ9K_IMAGE_WINDOW_MAX_VISIBLE_CLIPS 32U
+#define ZZ9K_IMAGE_WINDOW_TITLE_MAX 160U
 
 typedef struct ZZ9KImageWindowConfig {
 	const char *title;
@@ -51,6 +52,11 @@ typedef struct ZZ9KImageWindow {
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 	struct Screen *screen;
 	struct Window *window;
+	/* Intuition keeps the title pointer and redraws from it whenever the
+	 * window is activated or refreshed, so the window owns the text. A
+	 * new title goes into the slot Intuition is not showing. */
+	char title[2][ZZ9K_IMAGE_WINDOW_TITLE_MAX];
+	unsigned int title_slot;
 #endif
 } ZZ9KImageWindow;
 

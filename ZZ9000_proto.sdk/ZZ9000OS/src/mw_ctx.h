@@ -86,13 +86,35 @@ typedef struct mw_frame_diag {
     uint8_t bucket_count;
     mw_diag_bucket buckets[MW_DIAG_BUCKETS];
 } mw_frame_diag;
+typedef struct mw_renderbuffer {
+    struct mw_renderbuffer *next;
+    void *data;
+    uint32_t name, width, height, address;
+    uint8_t depth_bits; /* zero for colour renderbuffers */
+    uint8_t rgb_only;
+} mw_renderbuffer;
+
+typedef struct mw_framebuffer {
+    uint32_t *color;
+    const mw_renderbuffer *depth;
+    uint32_t kind, name, width, height;
+    uint32_t color_format;
+    uint8_t dirty;
+} mw_framebuffer;
+
 struct mw_ctx {
     uint32_t width;
     uint32_t height;
     mw_state state;
+    mw_blend_state blend;
+    mw_renderbuffer *renderbuffers;
+    mw_framebuffer framebuffer;
+    uint32_t *framebuffer_scratch;
+    uint32_t framebuffer_scratch_address, framebuffer_scratch_bytes;
     /* First asynchronous command error; packet transport remains healthy. */
     uint32_t error;
     mw_texture_manager texmgr;
+    struct MiniGLRasterContext *raster;
     uint8_t  palette[256][4];
     uint32_t palette_width;
     uint32_t *color_buffers[3];
@@ -115,6 +137,13 @@ struct mw_ctx {
     uint32_t present_submit_frame[3];
     uint8_t  *depth_buffer;
     mw_stencil_state *stencil;
+    /* Wire stencil (8 bits per pixel) and accumulation buffer (RGBA f32 per
+     * pixel), rows top-down like the colour buffers.  Allocated zeroed on
+     * first use, freed with the context or a resize. */
+    uint8_t  *cpu_stencil;
+    float    *accum;
+    uint32_t cpu_stencil_address;
+    uint32_t accum_address;
     uint8_t  *texture_pool;
     uint32_t texture_pool_bytes;
 

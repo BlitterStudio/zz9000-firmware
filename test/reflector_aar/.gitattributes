@@ -1,0 +1,7 @@
+# The probe's binaries and pictures: never EOL-convert (Showcase.ppm has no
+# NUL in its first 8 KB, so text=auto would take it for text).
+*.ppm                                binary
+*.rzzp                               binary
+*.rzzt                               binary
+*.library                            binary
+ReflectorAARProbe/ReflectorAARProbe  binary

@@ -53,6 +53,7 @@ expect_failure unresolved-allocator "allocator/runtime symbol is not resolved fr
 expect_failure undefined-symbol "undefined ELF symbol: fixture_undefined_symbol" "$fixture_dir/undefined_symbol.elf"
 expect_failure throw "unwinding/throw support is not allowed: __cxa_throw" "$fixture_dir/unwind_throw.elf"
 expect_failure outside-slot "allocated section outside module slot: .outside" "$fixture_dir/outside_slot.elf"
+expect_failure firmware-symbol "absolute symbol ties the module to one firmware build: fixture_undefined_symbol" "$fixture_dir/firmware_symbol.elf"
 expect_failure bad-header "cannot read ELF header" "$fixture_dir/bad_header.elf"
 
 # These are the release module ELFs produced by the build job, not fixtures.

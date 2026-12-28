@@ -232,6 +232,16 @@ static int run_cancel_attempt(uint32_t attempt)
   result = 10;
 
 out:
+  if (result != 0 && result != ZZ9K_STATUS_BUSY) {
+    /* Cancel under the library lock even if a completion is racing us.
+     * Both paths post to this port before returning ownership. */
+    for (i = 0; i < queued; i++) {
+      (void)ZZ9KCancelAsync(&asyncs[i]);
+    }
+    while (GetMsg(port)) {
+      /* The messages belong to the stack array above. */
+    }
+  }
   zz9k_event_timer_close(&timer);
   DeleteMsgPort(port);
   return result;

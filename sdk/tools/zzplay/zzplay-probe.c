@@ -3,6 +3,7 @@
 #include "zzplay-probe.h"
 
 #include "zz9k/image.h"
+#include "../../common/mpeg_ts.h"
 /* Shared with the sound DataType so both claim exactly the same files. */
 #include "../../amiga/datatypes/zz9k_sound_flac.h"
 #include "../../amiga/datatypes/zz9k_sound_vorbis.h"
@@ -628,8 +629,8 @@ static void zzplay_ps_demux(ZZPlayPSDemux *d, const uint8_t *data,
 
 /* MPEG Transport Stream. The probe follows the firmware demux's choices
  * (sdk_dvd_ts.c): the first non-zero program of the PAT, and in its PMT
- * the first video PID of stream type 0x01 or 0x02 and the first audio PID
- * of type 0x03 or 0x04. The video PES payload goes to the sequence-header
+ * the first MPEG video and audio PIDs, with the same private PES fallback
+ * for HDMV M2TS. The video PES payload goes to the sequence-header
  * scan, so a header split across packets is read whole. */
 #define ZZPLAY_TS_SYNC 0x47U
 #define ZZPLAY_TS_PACKET_BYTES 188U
@@ -644,8 +645,7 @@ typedef struct ZZPlayTSDemux {
   uint8_t packet[ZZPLAY_TS_M2TS_BYTES];
   uint16_t pmt_pid;
   uint16_t program;
-  uint16_t video_pid;
-  uint16_t audio_pid;
+  struct MPEGTSProgram tracks;
   uint8_t have_pmt;
   uint8_t pes_stage;   /* video PES: 0 idle, 1 header, 2 skip, 3 payload */
   uint8_t pes_len;
@@ -689,11 +689,6 @@ static uint32_t zzplay_ts_packet_size(const uint8_t *data, size_t length)
   return 0U;
 }
 
-static uint16_t zzplay_ts_u16(const uint8_t *p)
-{
-  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-
 /* CRC-32/MPEG-2 of a PSI section including its CRC is 0. */
 static uint32_t zzplay_ts_crc32(const uint8_t *p, uint32_t length)
 {
@@ -716,8 +711,6 @@ static void zzplay_ts_init(ZZPlayTSDemux *d, uint32_t size)
   d->size = size;
   d->offset = size == ZZPLAY_TS_M2TS_BYTES ? 4U : 0U;
   d->pmt_pid = ZZPLAY_TS_NO_PID;
-  d->video_pid = ZZPLAY_TS_NO_PID;
-  d->audio_pid = ZZPLAY_TS_NO_PID;
 }
 
 static void zzplay_ts_section_done(ZZPlayTSDemux *d, uint32_t total)
@@ -733,37 +726,18 @@ static void zzplay_ts_section_done(ZZPlayTSDemux *d, uint32_t total)
   end = total - 4U;
   if (s[0] == 0x00U && d->pmt_pid == ZZPLAY_TS_NO_PID) {
     for (at = 8U; at + 4U <= end; at += 4U) {
-      if (zzplay_ts_u16(s + at) != 0U) {
-        d->program = zzplay_ts_u16(s + at);
-        d->pmt_pid = (uint16_t)(zzplay_ts_u16(s + at + 2U) & 0x1fffU);
+      if (mpeg_ts_u16(s + at) != 0U) {
+        d->program = mpeg_ts_u16(s + at);
+        d->pmt_pid = (uint16_t)(mpeg_ts_u16(s + at + 2U) & 0x1fffU);
         d->section_open = 0U;
         return;
       }
     }
   } else if (s[0] == 0x02U && d->pmt_pid != ZZPLAY_TS_NO_PID &&
-             zzplay_ts_u16(s + 3U) == d->program) {
-    for (at = 12U + (zzplay_ts_u16(s + 10U) & 0x0fffU); at + 5U <= end;) {
-      uint8_t type = s[at];
-      uint16_t pid = (uint16_t)(zzplay_ts_u16(s + at + 1U) & 0x1fffU);
-      uint32_t es_info = zzplay_ts_u16(s + at + 3U) & 0x0fffU;
-
-      if (at + 5U + es_info > end) {
-        break;
-      }
-      at += 5U + es_info;
-      if (pid == 0U || pid == 0x1fffU || pid == d->pmt_pid) {
-        continue;
-      }
-      if (d->video_pid == ZZPLAY_TS_NO_PID &&
-          (type == 0x01U || type == 0x02U)) {
-        d->video_pid = pid;
-      } else if (d->audio_pid == ZZPLAY_TS_NO_PID &&
-                 (type == 0x03U || type == 0x04U)) {
-        d->audio_pid = pid;
-      }
-    }
-    d->have_pmt = d->video_pid != ZZPLAY_TS_NO_PID ||
-                  d->audio_pid != ZZPLAY_TS_NO_PID;
+             mpeg_ts_u16(s + 3U) == d->program) {
+    d->tracks = mpeg_ts_program(d->section, end, d->pmt_pid,
+                                d->size == ZZPLAY_TS_M2TS_BYTES);
+    d->have_pmt = d->tracks.video || d->tracks.audio || d->tracks.private_count;
   }
 }
 
@@ -772,7 +746,7 @@ static void zzplay_ts_section_done(ZZPlayTSDemux *d, uint32_t total)
 static void zzplay_ts_section_feed(ZZPlayTSDemux *d, const uint8_t *data,
                                    uint32_t length)
 {
-  while (length != 0U) {
+  while (length != 0U && !d->have_pmt) {
     uint32_t total;
     uint32_t take;
 
@@ -784,7 +758,7 @@ static void zzplay_ts_section_feed(ZZPlayTSDemux *d, const uint8_t *data,
       d->section_fill = 0U;
     }
     total = d->section_fill >= 3U
-                ? 3U + (zzplay_ts_u16(d->section + 1U) & 0x0fffU) : 3U;
+                ? 3U + (mpeg_ts_u16(d->section + 1U) & 0x0fffU) : 3U;
     take = total - d->section_fill;
     if (take > length) {
       take = length;
@@ -800,7 +774,7 @@ static void zzplay_ts_section_feed(ZZPlayTSDemux *d, const uint8_t *data,
     if (d->section_fill < 3U) {
       continue;
     }
-    total = 3U + (zzplay_ts_u16(d->section + 1U) & 0x0fffU);
+    total = 3U + (mpeg_ts_u16(d->section + 1U) & 0x0fffU);
     if (total > ZZPLAY_TS_SECTION_MAX) {
       d->section_open = 0U;
       return;
@@ -808,9 +782,6 @@ static void zzplay_ts_section_feed(ZZPlayTSDemux *d, const uint8_t *data,
     if (d->section_fill == total) {
       d->section_open = 0U;
       zzplay_ts_section_done(d, total);
-      if (d->have_pmt) {
-        return;
-      }
     }
   }
 }
@@ -886,7 +857,7 @@ static void zzplay_ts_packet(ZZPlayTSDemux *d, ZZPlaySeqScan *es,
                              ZZPlayVideoInfo *info)
 {
   const uint8_t *t = d->packet + d->offset;
-  uint16_t pid = (uint16_t)(zzplay_ts_u16(t + 1U) & 0x1fffU);
+  uint16_t pid = (uint16_t)(mpeg_ts_u16(t + 1U) & 0x1fffU);
   int pusi = (t[1] & 0x40U) != 0U;
   uint32_t control = (t[3] >> 4) & 3U;
   uint32_t at = 4U;
@@ -916,9 +887,23 @@ static void zzplay_ts_packet(ZZPlayTSDemux *d, ZZPlaySeqScan *es,
     }
     return;
   }
-  if (pid == d->video_pid) {
+  if (pid == 0U) {
+    return;
+  }
+  if (pusi && d->tracks.private_count && (!d->tracks.video || !d->tracks.audio) &&
+      pid != d->tracks.video && pid != d->tracks.audio) {
+    enum MPEGTSKind kind = mpeg_ts_private(d->section, d->tracks.private_count,
+                                            pid, payload, length);
+
+    if (kind == MPEG_TS_VIDEO && !d->tracks.video) {
+      d->tracks.video = pid;
+    } else if (kind == MPEG_TS_AUDIO && !d->tracks.audio) {
+      d->tracks.audio = pid;
+    }
+  }
+  if (pid == d->tracks.video) {
     zzplay_ts_video(d, es, info, pusi, payload, length);
-  } else if (pid == d->audio_pid && pusi && length >= 4U &&
+  } else if (pid == d->tracks.audio && pusi && length >= 4U &&
              payload[0] == 0U && payload[1] == 0U && payload[2] == 1U &&
              payload[3] >= 0xc0U && payload[3] <= 0xdfU) {
     /* MPEG audio is the only audio the firmware takes from a Transport

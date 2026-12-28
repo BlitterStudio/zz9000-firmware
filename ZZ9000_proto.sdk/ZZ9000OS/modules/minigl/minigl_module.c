@@ -7,6 +7,7 @@
 #include "minigl_raster.h"
 #include "minigl_profile.h"
 #include "mw_service.h"
+#include "mw_host.h"
 #include "zzapp_services.h"
 #include "zzm_minigl_host.h"
 #include "zzm_runtime.h"
@@ -30,6 +31,7 @@ int zzapp_gl_has_present_work(void);
 int zzapp_gl_poll_present(void);
 void zzapp_gl_unbind(void);
 void zzapp_gl_reclaim(void);
+mw_ctx *amiberry_transport_inproc_ctx(void);
 
 typedef struct minigl_module_context {
     const zzm_host_window_service_t *host_window;
@@ -231,6 +233,8 @@ static void minigl_fini(void *context)
 {
     minigl_module_context_t *module = context;
 
+    /* Unload writes no card memory, whatever the teardown below activates. */
+    mw_host_present_drop();
     if (minigl_raster_work_outstanding()) {
         uint32_t bound = 100000U;
         /* Unload waits for the buffers back: a PARKED step polls fences. */
@@ -320,8 +324,12 @@ static void minigl_app_unbind(void *context)
 
 static void minigl_app_reclaim(void *context, uint32_t generation)
 {
+    const mw_ctx *owner = mw_host_rix_platform_context();
+
     (void)generation;
-    if (mw_rix_abort_engines())
+    /* A parked app may have handed RasterIX to a wire client. In that case
+     * the app is already idle and aborting would discard the client's work. */
+    if ((owner && owner != amiberry_transport_inproc_ctx()) || mw_rix_abort_engines())
         minigl_release_app(context);
 }
 
@@ -413,6 +421,8 @@ int zzm_module_init(const zzm_services_t *services)
         transport->publish_capabilities(ZZM_MODULE_MINIGL,
                                         graphics_caps.has_rasterix_ef ?
                                         ZZM_MINIGL_CAP_RASTERIX : 0U);
+    minigl_platform_set_native_present(
+        zzm_rt_get_service(ZZM_SERVICE_NATIVE_PRESENT, ZZM_SERVICE_NATIVE_PRESENT_V3));
     mw_service_init();
     if (!services->register_ops ||
         !services->register_ops(ZZM_MODULE_MINIGL, &g_registration,

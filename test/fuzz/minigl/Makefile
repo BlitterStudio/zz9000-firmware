@@ -58,7 +58,7 @@ fuzz-%: % corpus
 replay: all corpus
 	@for target in $(TARGETS); do \
 		echo "=== Replaying corpus for $$target ==="; \
-		./$$target -runs=0 corpus/$$target; \
+		./$$target -runs=0 corpus/$$target || exit $$?; \
 	done
 
 fuzz-%: % corpus

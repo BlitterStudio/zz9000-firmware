@@ -207,6 +207,35 @@ core1_vector_svc:
 	cmp r2, #3
 	beq 4f
 	vstmia r1, {d0-d7}
+	/* A client can attach after a call has parked. Save that call's actual
+	 * user context before SYS reuses the register bank, separate from the
+	 * frame that resumes the privileged continuation. The two lockless
+	 * calls bypass both spills. */
+	ldr r1, =zzapp_kernel_debug_svc_frame
+	ldr r1, [r1]
+	stmia r1, {sp, lr}^
+	ldr r2, [sp]
+	str r2, [r1, #8]
+	tst r2, #0x20
+	ldr r2, [sp, #24]
+	subeq r2, r2, #4
+	subne r2, r2, #2
+	str r2, [r1, #324]
+	add r1, r1, #12
+	vstmia r1!, {d16-d31}
+	vstmia r1!, {d0-d15}
+	vmrs r2, fpscr
+	str r2, [r1], #4
+	add r2, r1, #16
+	stmia r2, {r4-r12}
+	ldr r2, [sp, #4]
+	str r2, [r1]
+	ldr r2, [sp, #8]
+	str r2, [r1, #4]
+	ldr r2, [sp, #12]
+	str r2, [r1, #8]
+	ldr r2, [sp, #16]
+	str r2, [r1, #12]
 4:
 	add r1, r0, #76
 	ldr r2, [sp, #4]
@@ -306,10 +335,18 @@ core1_vector_svc:
 	mov r12, r2
 	perf_switch_entry
 	save_frame
+	/* The two lockless integer calls did not spill d0-d7. Use the live
+	 * register bank save_frame captured for their return. */
+	ldr r5, [r12, #124]
+	cmp r5, #2
+	beq .Lsvc_full_no_vfp_args
+	cmp r5, #3
+	beq .Lsvc_full_no_vfp_args
 	add r5, r12, #12
 	vldmia r5, {d0-d7}
 	add r5, sp, #140
 	vstmia r5, {d0-d7}
+.Lsvc_full_no_vfp_args:
 	ldr r5, [r12]
 	str r5, [sp]
 	ldr r5, [r12, #4]
@@ -363,11 +400,18 @@ core1_vector_svc:
 core1_vector_pabort:
 	perf_switch_entry
 	save_frame
+	mov r0, sp
+	bl zzapp_kernel_arch_debug_prefetch
+	cmp r0, #0
+	movne sp, r0
+	bne 1f
 	ldr r0, =PrefetchAbortAddr
-	sub r1, lr, #4
+	ldr r1, [sp, #324]
+	sub r1, r1, #4
 	str r1, [r0]
 	bl arm_exception_handler_id_prefetch_abort
 	select_frame 1, 4
+1:
 	restore_switch_frame 4
 
 core1_vector_dabort:

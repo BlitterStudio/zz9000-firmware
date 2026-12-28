@@ -15,6 +15,9 @@
 #include <sleep.h>
 #include "xil_cache_l.h"
 #include "xil_io.h"
+#include "xtime_l.h"
+#include "scanout_blank.h"
+#include "native_present.h"
 #include "sdk_smp_lock.h"
 #include "surface_allocator.h"
 #include "zzapp_services.h"
@@ -60,6 +63,14 @@ static uint32_t output_viewport_size;
 static int output_viewport_explicit;
 static int videocap_rows_applied = -1;
 static int videocap_words_applied = -1;
+
+/* The RTG output's frame clock behind REG_ZZ_AAR_SCANOUT_BLANK. isr_video
+ * and the mode code write it, all on core 0, and bump the sequence after
+ * each change. The register read in core 0's main loop can be interrupted
+ * by isr_video, so it copies the clock until the sequence holds still. */
+static struct scanout_blank_clock scanout_blank;
+static volatile uint32_t scanout_blank_seq;
+
 void _update_hw_sprite_pos(int16_t x, int16_t y);
 void _clip_hw_sprite(int16_t offset_x, int16_t offset_y);
 static int video_mode_init_internal(int mode, int scalemode, int colormode,
@@ -177,6 +188,25 @@ static uint32_t videocap_scan_end;
 static uint32_t videocap_scan_pitch;
 static uint32_t videocap_tail_rows_seen[VIDEO_VIDEOCAP_TAIL_SAMPLES];
 static uint32_t videocap_tail_rows_next;
+
+void video_get_scanout_span(uint32_t *address, uint32_t *bytes, uint32_t *split_address)
+{
+	/* A vblank can program a different base and stride. */
+	uint32_t irq_state = smp_local_irq_save();
+
+	*address = vdma_scanout_address;
+	*bytes = vdma_scanout_bytes;
+	*split_address = 0U;
+	if (vs.split_pos != 0U) {
+		/* During screen dragging the same VDMA geometry alternates
+		 * between the normal pan at vblank and the background at split. */
+		uint32_t base = (uint32_t)(uintptr_t)vs.framebuffer;
+		uint32_t background = base + vs.bgbuf_offset;
+		*split_address = *address == background ?
+			base + vs.framebuffer_pan_offset : background;
+	}
+	smp_local_irq_restore(irq_state);
+}
 
 static void vdma_scanout_clear(void)
 {
@@ -338,6 +368,7 @@ void video_reset() {
 	vs.host_pan_width = 0;
 	vs.host_pan_offset = 0;
 	vs.split_request_pos = 0;
+	native_present_reset();
 
 	vs.sprite_colors[0] = 0x00ff00ff;
 	vs.sprite_colors[1] = 0x00000000;
@@ -532,6 +563,7 @@ int init_vdma(int hsize, int source_rows, int hdiv, u32 bufpos) {
 		return status;
 	}
 	vdma_scanout_address = bufpos;
+	native_present_scanning(bufpos);
 	vdma_scanout_bytes = source_rows > 0 ?
 		(u32)(source_rows - 1) * stride + line_bytes : 0U;
 	vdma_scanout_stride = stride;
@@ -921,6 +953,36 @@ static void restore_rtg_pan(void)
 	}
 }
 
+uint16_t video_scanout_blank_in_us(uint32_t zstate)
+{
+	struct scanout_blank_clock clock;
+	uint32_t seq;
+	XTime now;
+
+	do {
+		seq = scanout_blank_seq;
+		__asm__ volatile("" ::: "memory");
+		clock = scanout_blank;
+		__asm__ volatile("" ::: "memory");
+	} while (seq != scanout_blank_seq);
+	XTime_GetTime(&now);
+	return scanout_blank_in_us(&clock, !!(zstate & (1 << 23)),
+				   !!(zstate & (1 << 21)), now,
+				   COUNTS_PER_SECOND);
+}
+
+int video_native_front(uint32_t *address, uint32_t *pitch, uint32_t *rows)
+{
+	if (vs.videocap_enabled_old || vs.split_pos != 0U ||
+	    vs.vmode_hsize == 0U || vs.vmode_vdma_rows == 0U || vs.vmode_hdiv == 0U)
+		return 0;
+	*address = (uint32_t)(uintptr_t)vs.framebuffer + vs.framebuffer_pan_offset;
+	*pitch = video_vdma_stride_bytes(vs.vmode_hsize, vs.vmode_hdiv,
+					 vs.framebuffer_pan_width, stride_div);
+	*rows = vs.vmode_vdma_rows;
+	return 1;
+}
+
 // interrupt service routine for IRQ_F2P[0:0]
 // vblank + raster position interrupt
 void isr_video(void *dummy) {
@@ -931,6 +993,8 @@ void isr_video(void *dummy) {
 	uint32_t videocap_live_words = 0U;
 	uint32_t scanout_address;
 	int mailbox_scanout;
+	int native_scanout;
+	int latched;
 
 	if ((live_raw & MNTZORRO_REG2_LIVE_GEOMETRY_MASK) ==
 	    MNTZORRO_REG2_LIVE_GEOMETRY_MAGIC) {
@@ -990,6 +1054,19 @@ void isr_video(void *dummy) {
 			}
 		} else {
 			// if this is the vblank interrupt, set up the "normal" buffer in split mode
+			/* A split line left below the picture by a mode set
+			 * interrupts inside the blank and reads as vblank too, so
+			 * this time may not be the blank's. Unknown until the
+			 * frame work below takes the line out. */
+			if (vs.split_pos != 0 && vs.split_pos >= vs.vmode_vsize) {
+				scanout_blank.seen = 0;
+			} else {
+				XTime blank_irq;
+
+				XTime_GetTime(&blank_irq);
+				scanout_blank_seen(&scanout_blank, blank_irq);
+			}
+			scanout_blank_seq++;
 			if (vs.card_feature_enabled[CARD_FEATURE_SECONDARY_PALETTE]) {
 				video_formatter_write(0, MNTVF_OP_PALETTE_SEL);
 			}
@@ -1000,15 +1077,17 @@ void isr_video(void *dummy) {
 			mailbox_scanout =
 				zzapp_services_display_mailbox_begin(scanout_address,
 								     &scanout_address);
-			if (init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows, vs.vmode_hdiv,
-				      scanout_address) == XST_SUCCESS) {
-				if (mailbox_scanout)
-					zzapp_services_display_mailbox_end(1);
-				else
-					zzapp_services_display_vblank(scanout_address);
-			} else if (mailbox_scanout) {
-				zzapp_services_display_mailbox_end(0);
-			}
+			native_scanout = native_present_blank_begin(
+				mailbox_scanout ? 0U : scanout_address,
+				&scanout_address);
+			latched = init_vdma(vs.vmode_hsize, vs.vmode_vdma_rows,
+					    vs.vmode_hdiv, scanout_address) ==
+				  XST_SUCCESS;
+			native_present_blank_end(native_scanout);
+			if (mailbox_scanout)
+				zzapp_services_display_mailbox_end(latched);
+			else if (latched && !native_scanout)
+				zzapp_services_display_vblank(scanout_address);
 		}
 		vs.videocap_enabled_old = 0;
 		videocap_scan_end = 0U;
@@ -1278,8 +1357,19 @@ void isr_video(void *dummy) {
 	if (vblank)
 		overlay_vblank_rearm();
 
-	// on vblanks, handle arm cache flush, amiga interrupts and sprites
-	if (!vblank || (vs.split_pos == 0)) {
+	/* Once per frame: cache flush, sprite and split position. With a
+	 * split this runs on the split-line interrupt, after the buffer
+	 * switch. That interrupt reads as vblank or does not arrive at all
+	 * when the programmed line is outside the picture, which a mode set
+	 * under an existing split can cause. A vblank that follows no
+	 * split-line interrupt therefore does the work itself: otherwise
+	 * nothing would flush, move the pointer or reprogram the line again,
+	 * and an Amiga reset would not end that state either. */
+	static int split_irq_seen;
+	int frame_work = !vblank || vs.split_pos == 0 || !split_irq_seen;
+
+	split_irq_seen = !vblank;
+	if (frame_work) {
 		// flush the data caches synchronized to full frames. this is NOT
 		// only for ARM-written video data: the Zorro bridge enters the PS
 		// through the cache-coherent ACP port, so Amiga reads/writes of
@@ -1316,10 +1406,20 @@ void isr_video(void *dummy) {
 		}
 		sprite_request_update_pos = 0;
 
-		// handle screen dragging
-		if (vs.split_request_pos != vs.split_pos) {
-			int scale = (int)video_vertical_scale_factor(vs.scalemode);
-			vs.split_pos = vs.split_request_pos * scale;
+		/* Screen dragging. The driver gives the split row in screen
+		 * lines and the formatter compares output lines. Both the
+		 * scale and the picture height change with the mode, so the
+		 * line is derived again on every pass. Capture has no split,
+		 * and a line at or below the end of the picture would never
+		 * interrupt inside it. */
+		uint32_t split_line = videocap_enabled ? 0U :
+			vs.split_request_pos *
+			video_vertical_scale_factor((uint32_t)vs.scalemode);
+
+		if (split_line >= vs.vmode_vsize)
+			split_line = 0U;
+		if (split_line != vs.split_pos) {
+			vs.split_pos = (uint16_t)split_line;
 			video_formatter_write(vs.split_pos, MNTVF_OP_REPORT_LINE);
 		}
 	}
@@ -1458,6 +1558,10 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	int prev_viewport_explicit = output_viewport_explicit;
 	uint8_t prev_dpms = vs.card_feature_enabled[CARD_FEATURE_DPMS];
 	printf("video_mode_init: %d color: %d scale: %d\n", mode, colormode, scalemode);
+
+	/* The output's phase is unknown until the next vblank interrupt. */
+	scanout_blank.seen = 0;
+	scanout_blank_seq++;
 
 	// reset interlace tracking
 	vs.interlace_old = -1;
@@ -1651,6 +1755,11 @@ static int video_mode_init_internal(int mode, int scalemode, int colormode,
 	}
 	output_colormode = colormode;
 	output_mode_valid = 1;
+	scanout_blank_set_timing(&scanout_blank, (uint32_t)vmode->hres,
+		(uint32_t)vmode->vres, (uint32_t)vmode->hmax,
+		(uint32_t)vmode->vstart, (uint32_t)vmode->vmax,
+		(uint32_t)vmode->phz, COUNTS_PER_SECOND);
+	scanout_blank_seq++;
 
 	vs.vmode_hsize = content_hres;
 	vs.vmode_vsize = content_vres;

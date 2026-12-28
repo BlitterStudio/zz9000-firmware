@@ -1,6 +1,6 @@
 # ZZ9000 configuration and compatibility
 
-`ZZ9000.CFG` controls the firmware settings that are read from the FAT32
+`ZZ9000.CFG` holds the firmware settings that are read from the FAT32
 microSD card. Put it beside `BOOT.bin` in the card root, then power-cycle the
 Amiga after editing it. Release ZIPs include the commented
 [`ZZ9000.CFG`](../ZZ9000.CFG) sample.
@@ -13,14 +13,15 @@ is ignored.
 
 ZZTop can write this file through its Settings, Scandoubler, and Audio save
 commands. Settings and Scandoubler saves replace the settings they manage and
-keep the previous version as `ZZ9000.BAK`. Audio Save preserves every
-non-audio line, including hand-written comments and unknown keys, and replaces
-only the audio keys.
+keep the previous version as `ZZ9000.BAK`. Audio Save keeps every non-audio
+line, including hand-written comments and unknown keys, and replaces only the
+audio keys. When `ZZ9000.CFG` is missing at boot, the firmware reads
+`ZZ9000.BAK` instead.
 
 ## Native video capture
 
-Use `videocap_profile` in new files. The three legacy keys in the second row
-remain available for existing configurations.
+Use `videocap_profile` in new files. The three legacy keys after it in the
+table are still accepted for existing configurations.
 
 | Key | Accepted values | Effect |
 |---|---|---|
@@ -36,9 +37,9 @@ remain available for existing configurations.
 | `videocap_width` | `256`–`1280`, divisible by 16 | Manual capture width in stored words. Omit for automatic width. |
 | `videocap_height` | `100`–`1024` | Manual capture height in source lines. Omit for automatic height. |
 
-A present `videocap_width` or `videocap_height` value of `0` is invalid. The
-runtime geometry interface uses zero to mean automatic, but the persistent
-configuration file requires the valid ranges in the table.
+A `videocap_width` or `videocap_height` value of `0` is invalid. The runtime
+geometry interface uses zero to mean automatic, but the configuration file
+accepts only the ranges in the table.
 
 A minimal configuration is:
 
@@ -57,34 +58,33 @@ Fullscan uses integer vertical scaling on the classic power-of-two paths. PAL
 uses x4 for 256 progressive rows and x2 for 512 interlaced rows to fill the
 1024-line raster. A 15 kHz NTSC source uses the same factors for 200 or 400
 rows in an 800-line viewport, with 112-line black bars above and below.
-Short-line NTSC sources such as Euro72 and DblNTSC retain the captured row
-class rather than using that letterbox, so the viewport does not clip them.
+Short-line NTSC sources such as Euro72 and DblNTSC keep the captured row
+class instead of that letterbox, so the viewport does not clip them.
 
 On full-rate doubled sources such as DblPAL and Euro72, the 640-pixel line is
 repeated horizontally and the existing row class sets vertical scaling. A
 640x512 class-2 source fills the 1280x1024 capture raster. Filtered capture
-and short-line, non-doubled Super72 retain their existing horizontal
-sampling. `SCALEX` changes displayed pixels only; 32-bit VDMA rows retain
-their content pitch.
+and short-line, non-doubled Super72 keep their existing horizontal sampling.
+`SCALEX` changes displayed pixels only; 32-bit VDMA rows keep their content
+pitch.
 
 `centered_1080p_60` and `centered_1080p_50` place the full-rate native picture
 inside a 1920x1080 signal with 320-pixel side borders and 28-line top and
-bottom borders. Their nominal rates are approximately 60.03 Hz and 50.02 Hz.
-They use the closest legal 100 MHz integer-PLL setting to 148.5 MHz,
-52/5/7 = 148.5714286 MHz, with standard blanking unchanged. They are
-free-running rather than input-genlocked. Centered 60 Hz requires firmware
-capability bit 3; centered 50 Hz requires capability bits 3 and 4. Those
-capabilities are advertised only by matching viewport/full-rate bitstreams.
+bottom borders. Their nominal rates are about 60.03 Hz and 50.02 Hz. They use
+the closest legal 100 MHz integer-PLL setting to 148.5 MHz,
+52/5/7 = 148.5714286 MHz, with standard blanking unchanged. They run free and
+do not lock to the input. Centered 60 Hz requires firmware capability bit 3;
+centered 50 Hz requires capability bits 3 and 4. The firmware advertises
+those bits only on bitstreams with the viewport and full-rate capture paths.
 
 Use matching firmware, bitstream, `ZZ9000.card`, and ZZTop for centered
 profiles. Current ZZTop hides unsupported centered choices and substitutes
 `full_60` when it loads or saves an unsupported stored profile. Older firmware
-skips an unknown profile token, so hand-editing it into an older stack does not
-guarantee that fallback.
+skips an unknown profile token, so writing a centered profile by hand into an
+older stack does not guarantee that fallback.
 
 On a filtered profile, a manual capture window is centered in its active
-800x600, 720x576, or 720x480 canvas, rather than in the 1280x1024 fullscan
-canvas.
+800x600, 720x576, or 720x480 canvas, not in the 1280x1024 fullscan canvas.
 
 `centered_1080p_match` is experimental. With the matching bitstream, firmware,
 `ZZ9000.card`, and ZZTop, it adjusts vertical blanking to the captured source
@@ -94,42 +94,47 @@ reacquisition, pixels remain hidden until capture and read phases are safe.
 On a bitstream without source-sync support, firmware degrades this selection
 to `centered_1080p_60`.
 
-Native-pixel testing on an A4000 with a default-Z3 ZZ9000 reported correct
-display for all tested interlace modes and no visual anomalies. This result
+Native-pixel testing on an A4000 with a default-Z3 ZZ9000 showed correct
+display for all tested interlace modes and no visual anomalies. That result
 does not establish monitor compatibility or tear-free operation on other
 systems.
 
-RTG/native changes keep the HDMI signal active when the complete output timing
-is unchanged. A centered native 60 Hz mode and a 1920x1080 RTG mode using the
+RTG/native changes keep the HDMI signal active when the output timing is
+unchanged. A centered native 60 Hz mode and a 1920x1080 RTG mode using the
 same timing preset do not require transmitter or pixel-clock retraining.
 Different refresh rates or sync timings still require an output-mode change.
 
 When returning from native video, the card restores the last Picasso96 pan
 before starting RTG scanout. The hardware pointer follows the latest
-show/hide request and uses its latest position when shown; moving the mouse
-again is not required to restore it.
+show/hide request and uses its latest position when shown; the mouse does not
+have to move to bring it back.
 
-The runtime geometry request is distinct from the persistent file keys.
+A Picasso96 screen that was pulled down keeps its split row across a mode
+change. The card applies the row with the vertical scale of the current RTG
+mode and shows no split while the row is below the picture or while native
+video is shown. The pointer and screen updates continue in both cases.
+
+The runtime geometry request is separate from the configuration file keys.
 Firmware capability bit 8 accepts a runtime capture-window request, and bit 10
 adds its acknowledgement contract. `REG_ZZ_CONFIG_KEY` queries 28–34 report
 the requested and applied dimensions, serials, and `APPLIED_VALID`, `PENDING`,
-and `REJECTED` status bits. An accepted request remains pending until stable
+and `REJECTED` status bits. An accepted request stays pending until stable
 native-vblank VDMA programming succeeds. RTG vblanks and failed VDMA setup do
 not acknowledge it.
 
-Firmware after 2.9.0 takes the request on its own write-only registers: the
-width goes to `REG_ZZ_VCAP_GEOMETRY_WIDTH` (`0xa8`), then the height to
+Firmware that reports `REG_ZZ_CONFIG_KEY` query 36 as present (value 1) takes
+the request on its own write-only registers: the width goes to
+`REG_ZZ_VCAP_GEOMETRY_WIDTH` (`0xa8`), then the height to
 `REG_ZZ_VCAP_GEOMETRY_COMMIT` (`0xaa`), which applies the pair. Each staged
 width serves one commit; a commit with no staged width sets `REJECTED`.
-`REG_ZZ_CONFIG_KEY` query 36 is present (value 1) on firmware with these
-registers. Firmware 2.9.0 only has the `CARD_FEATURE_VIDEOCAP_GEOMETRY`
-sequence (width in `REG_ZZ_USER2`, feature id in `REG_ZZ_USER1`, height
-through `REG_ZZ_SET_FEATURE`), which newer firmware still accepts. That
-sequence overwrites `REG_ZZ_USER1` and `REG_ZZ_USER2`, which the RTG driver
-caches as blitter operands, so later blits can use the wrong values.
+Firmware 2.9.0 has only the `CARD_FEATURE_VIDEOCAP_GEOMETRY` sequence (width
+in `REG_ZZ_USER2`, feature id in `REG_ZZ_USER1`, height through
+`REG_ZZ_SET_FEATURE`), which current firmware still accepts. That sequence
+overwrites `REG_ZZ_USER1` and `REG_ZZ_USER2`, which the RTG driver caches as
+blitter operands, so later blits can use the wrong values.
 
-`VCAP_LIVE_EFFECTIVE_CROP` at host offset `0x140c` reports the resolved
-capture-domain automatic crop. After initial classification, the line class
+`VCAP_LIVE_EFFECTIVE_CROP` at host offset `0x140c` reports the automatic crop
+the capture domain resolved. After initial classification, the line class
 used for automatic crop changes only after two consecutive fields agree.
 `REG_ZZ_VIDEOCAP_STATS` (`0x4e`) reports the ten-bit frame line count in both
 word halves, including the upper half used by Zorro II reads.
@@ -144,10 +149,23 @@ word halves, including the upper half used by Zorro II reads.
 | `int2` | `on`, `off`, `1`, `0` | Selects INT2 instead of INT6. |
 | `offscreen_bitmaps` | `on`, `off`, `1`, `0` | Enables or disables Picasso96 off-screen bitmaps. |
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
+| `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
+| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
+| `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 
-Scanline mode and parity can change live. Save them to preserve the setting
+Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
 precedence over equivalent file settings; remove old overrides when migrating.
+
+The firmware applies `rasterix_clock` at boot. A client can also change the
+mode of the running card, which leaves the file as it is; see
+[Reading and changing the RasterIX clock](modules.md#reading-and-changing-the-rasterix-clock).
+
+The firmware applies `cpu_clock` at cold boot. If the file contains no
+valid setting, it uses `auto`. A client can change the policy of the running
+card and leave the file as it is; see
+[Reading and changing the ARM CPU clock](modules.md#reading-and-changing-the-arm-cpu-clock).
+The CPU and RasterIX clock settings are independent.
 
 The `gamma` value is the boot gamma. `REG_ZZ_GAMMA` (`0x64`) changes the output
 gamma live, in hundredths (`20`–`500`, `0` or `100` for identity), and the
@@ -170,6 +188,65 @@ Scandoubler save writes the displayed native settings.
 See the driver's [Output/Refresh profile table](https://github.com/BlitterStudio/zz9000-drivers#scandoubler-output-and-refresh)
 for supported selector combinations.
 
+## Zorro III write path
+
+On Zorro III there are three levels:
+
+- `safe` reads the bus one clock later than `fast` and answers a write after
+  the card's memory port has taken it. This is the timing of firmware without
+  the `zorro3_write` key.
+- `fast` answers a write when it is handed to the memory port.
+- `fastest` is `fast` with two additions for card memory: the card answers a
+  write before the data strobes, and it reads ahead, so that the reads that
+  follow are answered sooner.
+
+Register accesses and Zorro II are the same at every level. BusSpeedTest on an
+A4000 with a 68060 at 50 MHz measures, in millions of bytes per second:
+
+| Longword access | `safe` | `fast` | `fastest` |
+|---|---:|---:|---:|
+| Writes | 9.9 | 11.0 | 14.1 |
+| Reads | 6.3 | 6.3 | 8.3 |
+
+`fastest` needs a bitstream with the early write. With another one a request
+for it selects `fast`. With the early write the card has already answered when
+the strobes arrive, so each data strobe of such a write has to last at least
+30 ns; for the two strobe pairs of a longword `fastest` asks what `fast` asks,
+that they arrive within 9 ns of each other, because a write that finds the
+card's write port busy is a `fast` write. On every level read data is driven
+for at least 10 ns before DTACK.
+
+`fast` is the default. If the picture shows wrong pixels, or file transfers
+and firmware updates fail their checks, go back one level: from `fastest` to
+`fast`, or from `fast` to `safe`.
+
+- On ZZTop's System page, choose the level in `Zorro III writes` and save. The
+  choice applies as soon as it is made, so the save already runs at the new
+  level.
+- Or set `zorro3_write` in `ZZ9000.CFG` with the SD card in another computer,
+  and switch the Amiga off and on.
+
+The firmware applies the key at cold boot. The bitstream starts at `safe`, and
+the firmware leaves it there when a `zorro3_write` line holds anything but
+`safe`, `fast` or `fastest`, when the file is longer than the 8 KiB the
+firmware reads, or when it could not read the SD card or the file at boot. The
+serial console line `[CFG] Zorro III memory writes:` names the level in use,
+and says when the file asked for `fastest` and the bitstream lacks it. An
+Amiga reset keeps the level in use.
+
+A program can read and change the level of the running card. Write key 50
+(`ZZ9K_CFG_KEY_Z3_WRITE`) as a 16-bit word to board offset `0xE8` and read
+the 32-bit group back. The lower half is 1 when the bitstream has two write
+paths, and the upper half is then the level in use: 0 (`ZZ9K_Z3_WRITE_SAFE`),
+1 (`ZZ9K_Z3_WRITE_FAST`) or 3 (`ZZ9K_Z3_WRITE_FASTEST`). To change it, write
+one of the three values as a 16-bit word to board offset `0x140`
+(`ZZ9K_REG_Z3_WRITE`); other values are ignored. The change applies from the
+next bus cycle and leaves the file as it is. Read the level back to see
+whether the card took `fastest`. From a shell, `zz9k-busprobe mode` shows and
+sets the level, and `zz9k-busprobe verify` writes to the card and reads back
+at the level in use; see
+[Zorro III bus probe](zorro-bus-probe.md#use-it-from-the-amiga).
+
 ## Fast RAM, network, and SD boot
 
 | Key | Accepted values | Effect |
@@ -181,21 +258,32 @@ for supported selector combinations.
 `hdf` names cannot start with `.` or include a path separator, drive prefix,
 `#`, `;`, whitespace, or non-printable ASCII.
 
-Fast RAM is disabled unless a valid `fast_ram = on` decision is available.
-The fast-RAM loader runs before the advertised Zorro slot is exposed, and it
-runs again on a later warm reset. A missing, malformed, unreadable, truncated,
-or too-slow configuration leaves Fast RAM disabled for that pass. Firmware
-also requires the bitstream's `MNTZORRO_REG7` Fast-RAM-base capability; a
-new firmware therefore withholds Fast RAM from an older bitstream even when
-the configuration requests it. On an unstable 68040/68060 system, remove
+The same FAT partition can hold AAR block stores: image files in the folder
+`AAR/BLOCK` that ARM apps open as disks. `zzsd.device` serves only the HDF,
+and the HDF is never a block store. The firmware does the SD card work of
+both, and of firmware updates and `ZZ9000.CFG` saves, one after the other,
+so they never touch the card at once. Raw configuration reads and SD boot
+commands also stay pending while a core-1 job owns the card. The Amiga can
+keep reading their status while it waits. Make stores with
+[`zz9k-blockstore`](../sdk/docs/zz9k-blockstore.md); the firmware does not
+create the folder on its own.
+
+Fast RAM stays disabled unless a valid `fast_ram = on` decision is available.
+The Fast RAM loader runs before the Zorro slot is advertised, and runs again
+on a later warm reset. A missing, malformed, unreadable, truncated, or
+too-slow configuration leaves Fast RAM disabled for that pass. Firmware also
+requires the bitstream's `MNTZORRO_REG7` Fast-RAM-base capability, so current
+firmware withholds Fast RAM from an older bitstream even when the
+configuration requests it. On an unstable 68040/68060 system, remove
 `fast_ram` or set it to `off`, then reboot.
 
 Software reboot is unavailable once the card has advertised Fast RAM;
 see [Restarting the card after an update](modules.md#restarting-the-card-after-an-update).
 
-For firmware 2.9.0, install the matching 2.9.0 bitstream and RTG drivers
-before enabling `fast_ram`. The Fast-RAM location and its RTL guard changed
-together in this release.
+Fast RAM needs the bitstream and RTG driver that belong to the installed
+firmware. Firmware 2.9.0 and later use a different Fast RAM location and the
+RTL capability that guards it; install the matching set before enabling
+`fast_ram`.
 
 ## ZZ9000AX audio
 
@@ -217,24 +305,26 @@ per-card clean ceilings, and a boot limiter threshold. Values are decimal.
 | `audio_scene<N>_nm1` through `_nm8` | `N` = `0`–`7`; packed printable-ASCII pair | Scene name chunks, packed as `c1*256+c2`. `0` ends the name. |
 
 The firmware weights Paula by `audio_ceiling_ax/audio_ceiling_paula`, caps
-each leg at its configured ceiling, then limits the combined output. The
-fallback ceilings are Paula 48 and AX 80, measured on one R1 card. They are
-not a clean-limit guarantee for every board. With no saved baseline, the
-fallback mix is Paula 36 and AX 72, for weighted level 132/160. Saved ceiling
-and baseline values take precedence, including older 256/256 or 192/255
-values. Recalibrate instead of increasing a ceiling to conceal distortion.
+each leg at its configured ceiling, then limits the combined output. Both
+ceiling keys must be present for either to take effect. The fallback ceilings
+are Paula 48 and AX 80, measured on one R1 card. They do not guarantee a clean
+limit on every board. With no saved baseline, the fallback mix is Paula 36 and
+AX 72, for weighted level 132/160. Saved ceiling and baseline values take
+precedence, including older 256/256 or 192/255 values. Recalibrate instead of
+raising a ceiling to hide distortion.
 
 LPF, EQ, prefactor, and volume process the shared Paula/AX output. Absent
-scene keys retain the firmware defaults. The active saved scene is applied at
-cold boot and after each Amiga warm reset before an application can allocate
-the audio device.
+scene keys keep the firmware defaults, and a stored scene that fails
+validation is replaced by its default scene. The active saved scene is
+applied at cold boot and after each Amiga warm reset, before an application
+can allocate the audio device.
 
 ## AGA video-slot capture
 
 The `zorro3-aga` bitstream captures AGA pixels from the 28 MHz video-slot
-signal. Its capture MMCM operates at approximately 908–916 MHz with one
-capture clock per source pixel. E7M bitstreams remain the route for A3000,
-other machines, and an A4000 fallback. Configuration cannot change the clock
+signal. Its capture MMCM runs at about 908–916 MHz with one capture clock per
+source pixel. E7M bitstreams remain the route for the A3000 and other
+machines, and the fallback on an A4000. Configuration cannot change the clock
 source.
 
 Build the release AGA bitstream on a Vivado 2018.3 host:
@@ -262,20 +352,20 @@ retests the midpoint. On success it prints `videocap_c28_phase`; saving is
 explicit. Run `Stack 32768` in the Amiga Shell before calibration or applying
 a phase.
 
-`videocap_c28_phase` and `videocap_phase` use different phase units. Preserve
+`videocap_c28_phase` and `videocap_phase` use different phase units. Keep
 both when saving unrelated settings. Calibrate on affected PAL and NTSC
 machines after cold and warm boots, then check lores, hires, SuperHires,
 progressive, interlaced, filtered, and full-detail output. Calibration checks
-raw input pixels only. It does not qualify vertical geometry or the complete
-HDMI path. Keep a working `BOOT.bin` for recovery.
+raw input pixels only. It does not qualify vertical geometry or the HDMI path
+after capture. Keep a working `BOOT.bin` for recovery.
 
 ## Custom Picasso96 modelines
 
-Matched `ZZ9000.card` 2.11 and firmware advertising `ZZ_FW_CAP_CUSTOM_MODE`
-(capability bit 7) accept custom progressive RTG timings, including 960x720.
-The driver sends active dimensions, sync positions, totals, common sync
-polarity, and a legal pixel-clock PLL tuple through the custom-mode register
-window.
+`ZZ9000.card` 2.11 or later, with firmware that advertises
+`ZZ_FW_CAP_CUSTOM_MODE` (capability bit 7), accepts custom progressive RTG
+timings, including 960x720. The driver sends active dimensions, sync
+positions, totals, common sync polarity, and a legal pixel-clock PLL tuple
+through the custom-mode register window.
 
 | Property | Limit |
 |---|---|
@@ -288,20 +378,20 @@ window.
 Firmware stages a full modeline before applying it. Invalid or incomplete
 requests leave the live mode unchanged. A PLL lock failure restores the
 previous output. Video interrupts are deferred during the transaction; audio
-and other interrupts remain enabled. Packaged presets retain their output
-timings and historical P96 polarity flags.
+and other interrupts stay enabled. Packaged presets keep their output timings
+and their original P96 polarity flags.
 
 Use P96's temporary test display before saving a custom mode. Firmware
-acceptance does not establish monitor support. Back up `BOOT.bin`,
+acceptance does not mean the monitor supports the mode. Back up `BOOT.bin`,
 `ZZ9000.card`, and P96 settings first. See the
-[driver instructions](https://github.com/BlitterStudio/zz9000-drivers#custom-picasso96-modelines).
+[driver instructions](https://github.com/BlitterStudio/zz9000-drivers#picasso96-graphics).
 
 ## USB host stack
 
-Firmware 2.8.0 RC3 and `zzusbhw.device` 2.2 form one USB proxy release. The
-matched pair negotiates protocol v2 before advertising persistent interrupt,
-simple ISO, or realtime ISO support. A driver without the required capability
-set leaves those public capabilities disabled.
+Install the USB driver and firmware from the same release. The matched pair
+negotiates USB proxy protocol v2 before advertising persistent interrupt,
+simple ISO, or realtime ISO support. The driver leaves capabilities disabled
+when the firmware does not advertise the required support.
 
 The transport supports control, bulk, persistent interrupt, and high-speed or
 split full-speed ISO IN/OUT. Full-speed ISO needs a high-speed hub transaction

@@ -583,6 +583,21 @@ int zz9k_image_window_inner_rect(const ZZ9KSurface *framebuffer,
 #endif
 }
 
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+/* Copy a title into the slot Intuition is not showing and return it. */
+static const char *zz9k_image_window_store_title(ZZ9KImageWindow *ui,
+                                                 const char *title)
+{
+	char *slot;
+
+	ui->title_slot ^= 1U;
+	slot = ui->title[ui->title_slot];
+	strncpy(slot, title, ZZ9K_IMAGE_WINDOW_TITLE_MAX - 1U);
+	slot[ZZ9K_IMAGE_WINDOW_TITLE_MAX - 1U] = '\0';
+	return slot;
+}
+#endif
+
 #ifndef ZZ9K_IMAGE_WINDOW_NO_UI
 int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
                            const ZZ9KImageWindowConfig *config,
@@ -596,11 +611,14 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 	uint32_t left;
 	uint32_t top;
 	ULONG idcmp;
+	const char *title;
 
 	if (!framebuffer || !config || !ui)
 		return 0;
 	memset(ui, 0, sizeof(*ui));
 	ui->resizable = config->resizable;
+	title = zz9k_image_window_store_title(ui, config->title ?
+	                                      config->title : "ZZ9000 SDK Image");
 
 	IntuitionBase = (struct IntuitionBase *)OpenLibrary(
 		(CONST_STRPTR)"intuition.library", 39L);
@@ -652,8 +670,7 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 			WA_Top, (ULONG)top,
 			WA_Width, (ULONG)win_width,
 			WA_Height, (ULONG)win_height,
-			WA_Title, (ULONG)(config->title ? config->title :
-			                  "ZZ9000 SDK Image"),
+			WA_Title, (ULONG)title,
 			WA_DragBar, TRUE,
 			WA_DepthGadget, TRUE,
 			WA_CloseGadget, config->close_gadget ? TRUE : FALSE,
@@ -677,8 +694,7 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 			WA_Top, (ULONG)top,
 			WA_Width, (ULONG)win_width,
 			WA_Height, (ULONG)win_height,
-			WA_Title, (ULONG)(config->title ? config->title :
-			                  "ZZ9000 SDK Image"),
+			WA_Title, (ULONG)title,
 			WA_DragBar, TRUE,
 			WA_DepthGadget, TRUE,
 			WA_CloseGadget, config->close_gadget ? TRUE : FALSE,
@@ -773,7 +789,9 @@ void zz9k_image_window_set_title(ZZ9KImageWindow *ui, const char *title)
 {
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 	if (ui && ui->window && title) {
-		SetWindowTitles(ui->window, (CONST_STRPTR)title, (CONST_STRPTR)-1);
+		SetWindowTitles(ui->window,
+		                (CONST_STRPTR)zz9k_image_window_store_title(ui, title),
+		                (CONST_STRPTR)-1);
 	}
 #else
 	(void)ui;

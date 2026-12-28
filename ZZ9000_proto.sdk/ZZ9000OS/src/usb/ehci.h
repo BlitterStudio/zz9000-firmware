@@ -277,28 +277,16 @@ struct zynq_ehci_priv {
 };
 int ehci_zynq_probe(struct zynq_ehci_priv *priv);
 
-struct ehci_zynq_vbus_cycle {
-	uint32_t before_portsc;
-	uint32_t off_portsc;
-	uint32_t on_portsc;
-	int off_error;
-	int on_error;
-	int cycled;
-};
-
-/*
- * Reattach an initially disconnected root-port device after the controller
- * runs. Used only by the boot-time proxy-only initialization path.
- */
-int ehci_zynq_cycle_vbus_if_disconnected(
-		struct ehci_ctrl *ctrl, struct ehci_zynq_vbus_cycle *cycle);
-
 /*
  * Runtime ULPI XCVR-select switch for the Zynq PS USB ChipIdea
  * EHCI. Called from the reset handler to use FS4LS while resetting
  * FS/LS devices, and then to select the actual post-reset device
  * speed. See ehci-zynq.c for rationale.
+ *
+ * ehci_zynq_set_phy_idle() selects the state for an empty root port; it
+ * does nothing when the PHY is already there.
  */
+int ehci_zynq_set_phy_idle(void);
 int ehci_zynq_set_phy_mode(int for_low_speed);
 int ehci_zynq_set_phy_speed(enum usb_device_speed speed);
 
@@ -352,12 +340,9 @@ int ehci_submit_async_poll(int *result);
 /* Retire an in-flight transfer now; it finishes as timed out. */
 void ehci_submit_async_cancel(void);
 int ehci_controller_needs_recovery(void);
-int ehci_async_schedule_active(struct ehci_ctrl *ctrl);
 int ehci_controller_recover(void);
 int ehci_periodic_schedule_pause(struct ehci_ctrl *ctrl);
 int ehci_periodic_schedule_resume(struct ehci_ctrl *ctrl, int delta);
-int submit_int_msg_once(struct usb_device *dev, unsigned long pipe,
-			void *buffer, int transfer_len);
 struct int_queue *create_int_queue(struct usb_device *dev,
 		unsigned long pipe, int queuesize, int elementsize,
 		void *buffer, int interval);

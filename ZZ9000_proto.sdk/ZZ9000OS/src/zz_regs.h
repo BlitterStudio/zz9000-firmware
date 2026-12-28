@@ -222,7 +222,65 @@ enum zz_reg_offsets {
   REG_ZZ_SDK_DIAG_WRITE = 0x110,
   REG_ZZ_SDK_DIAG_DATA  = 0x114,
   REG_ZZ_SDK_DIAG_ZADDR = 0x118,
+
+  /* Private AAR window copy (Z3 firmware register page). */
+  REG_ZZ_AAR_WINDOW_COPY_SRC_HI    = 0x11C,
+  REG_ZZ_AAR_WINDOW_COPY_SRC_LO    = 0x11E,
+  REG_ZZ_AAR_WINDOW_COPY_DST_HI    = 0x120,
+  REG_ZZ_AAR_WINDOW_COPY_DST_LO    = 0x122,
+  REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH = 0x124,
+  REG_ZZ_AAR_WINDOW_COPY_DST_PITCH = 0x126,
+  REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES = 0x128,
+  REG_ZZ_AAR_WINDOW_COPY_ROWS      = 0x12A, /* commit */
+  REG_ZZ_AAR_WINDOW_COPY_STATUS    = 0x12C, /* 32-bit read */
+  /* Private AAR window display pacing: 32-bit read, Z3 only. */
+  REG_ZZ_AAR_SCANOUT_BLANK         = 0x130,
+  /* Private AAR scaled display: write 16-bit (the rectangle's rows; takes
+   * the other fields from the window copy registers), read 32-bit status.
+   * Z3 only. */
+  REG_ZZ_AAR_SCALE_TARGET          = 0x134,
+  /* RasterIX clock policy, write 16-bit: 0 = auto (the renderer clock stops
+   * while idle), 1 = always on; other values are ignored. Z3 only. Check
+   * ZZ_CONFIG_KEY_RASTERIX_CLOCK first; it also reads the state back. */
+  REG_ZZ_RASTERIX_CLOCK            = 0x138,
+  /* ARM CPU clock policy, write 16-bit: an enum cpu_clock_policy value
+   * (0 = auto, 1 = performance, 2 = power saving); other values are
+   * ignored. Check ZZ_CONFIG_KEY_CPU_CLOCK first; it also reads the state
+   * back. */
+  REG_ZZ_CPU_CLOCK                 = 0x13C,
+  /* Zorro III bus level for card memory, write 16-bit: an enum zz_z3_write
+   * value (0 = safe, 1 = fast, 3 = fastest; fastest selects fast on a
+   * fabric without it); other values are ignored, except the diagnostic
+   * form 0x8000 | bits (docs/zorro-bus-probe.md). It applies from the next
+   * bus cycle and is not stored. Check ZZ_CONFIG_KEY_Z3_WRITE first; it
+   * also reads the level back. */
+  REG_ZZ_Z3_WRITE                  = 0x140,
+  /* Drawing after the acknowledge (docs/async-blit.md). Write 16-bit:
+   * 1 = on, 0 = off, other values are ignored. While on, the fill, copy,
+   * invert and line ops of REG_ZZ_BLITTER_DMA_OP are queued and drawn after
+   * their write is acknowledged. Off after power-up and an Amiga reset.
+   * Read 32-bit: draws everything queued, then returns
+   * ZZ_BLITTER_ASYNC_MAGIC | 1 (on) or | 0 (off). */
+  REG_ZZ_BLITTER_ASYNC             = 0x144,
 };
+
+#define ZZ_BLITTER_ASYNC_MAGIC 0x42410000U
+
+#define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
+#define ZZ_AAR_WINDOW_COPY_OK      0U
+#define ZZ_AAR_WINDOW_COPY_INVALID 1U
+
+/* REG_ZZ_AAR_SCALE_TARGET read: the magic in the upper word, the result of
+ * the last scale target command in the lower word. */
+#define ZZ_AAR_SCALE_TARGET_MAGIC   0x53540000U
+#define ZZ_AAR_SCALE_TARGET_OK      0U
+#define ZZ_AAR_SCALE_TARGET_INVALID 1U
+
+/* REG_ZZ_AAR_SCANOUT_BLANK: the magic in the upper word; in the lower word
+ * 0 while the RTG output is in its vertical blank, else the microseconds
+ * until the next blank starts, or ZZ_AAR_SCANOUT_BLANK_UNKNOWN. */
+#define ZZ_AAR_SCANOUT_BLANK_MAGIC   0x56420000U
+#define ZZ_AAR_SCANOUT_BLANK_UNKNOWN 0xFFFFU
 
 /* Token written by the RTG driver to REG_ZZ_ALLOC_CLEAR_PROTOCOL at
  * init to activate the conditional ACC surface clear. */

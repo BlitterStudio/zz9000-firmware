@@ -44,6 +44,9 @@ struct line {
 
 static uint8_t ddr[BYTES];
 static struct line l1[LINES];
+/* The handoff tests give each line one owner. A flush by address reaches
+ * either core, while a set/way flush only reaches the named core. */
+static uint8_t l1_owner[LINES];
 static struct line l2[LINES];
 
 static int test_cpu;
@@ -67,6 +70,11 @@ static unsigned bytes_this_hold;
 static unsigned way_cleans_per_hold;
 static unsigned max_way_cleans_per_hold;
 static unsigned l1_clean_alls;
+static unsigned l1_flush_alls;
+static unsigned l1_flush_lines;
+static unsigned max_l1_flush_bytes;
+static unsigned core1_requests;
+static int core1_ack;
 
 int smp_cpu_id(void) { return test_cpu; }
 uint32_t smp_local_irq_save(void)
@@ -178,6 +186,8 @@ static struct line *cpu_line(u32 address)
 {
     unsigned i = index_of((INTPTR)(address & ~(LINE - 1U)));
 
+    if (!l1[i].valid)
+        l1_owner[i] = (uint8_t)test_cpu;
     if (!l1[i].valid && is_nc(i)) {
         memcpy(l1[i].data, &ddr[i * LINE], LINE);
         l1[i].valid = 1;
@@ -256,8 +266,12 @@ void l2_maint_platform_l1_flush_range(INTPTR address, u32 length)
     u32 a = (u32)address & ~(LINE - 1U);
     u32 end = (u32)address + length;
 
-    for (; a < end; a += LINE)
+    if (length > max_l1_flush_bytes)
+        max_l1_flush_bytes = length;
+    for (; a < end; a += LINE) {
         l1_clean_inv(index_of((INTPTR)a));
+        l1_flush_lines++;
+    }
     drain_stores();                         /* the BSP's flush by address ends in a DSB */
 }
 void l2_maint_platform_l1_clean_range(INTPTR address, u32 length)
@@ -280,13 +294,31 @@ void l2_maint_platform_l1_clean_all(void)
     l1_clean_alls++;
 }
 
+static void flush_local_l1(int cpu)
+{
+    for (unsigned i = 0U; i < LINES; i++)
+        if (l1_owner[i] == cpu)
+            l1_clean_inv(i);
+}
+
 void l2_maint_platform_l1_flush(void)
 {
-    unsigned i;
-
-    for (i = 0U; i < LINES; i++)
-        l1_clean_inv(i);
+    l1_flush_alls++;
+    flush_local_l1(test_cpu);
 }
+
+int scheduler_core1_try_clean_dcache(void)
+{
+    /* Core 0 must be interruptible and must not have taken the PL310 lock
+     * or flushed its own L1 before waiting for core 1. */
+    assert(test_cpu == 0 && irq_masked == 0U);
+    assert(lock_holds == 0U && l1_flush_alls == 0U);
+    core1_requests++;
+    if (core1_ack)
+        flush_local_l1(1);
+    return core1_ack;
+}
+
 void l2_maint_platform_l1_clean_inv_line(INTPTR address)
 {
     l1_clean_inv(index_of(address));
@@ -419,6 +451,11 @@ static void reset_model(void)
     way_cleans_per_hold = 0U;
     max_way_cleans_per_hold = 0U;
     l1_clean_alls = 0U;
+    l1_flush_alls = 0U;
+    l1_flush_lines = 0U;
+    max_l1_flush_bytes = 0U;
+    core1_requests = 0U;
+    core1_ack = 0;
 }
 
 /* Each 4 KiB serialized PL310 batch covers every line, then syncs once. */
@@ -634,11 +671,62 @@ static void test_flush_reaches_ddr(void)
     assert(irq_masked == 0U);
 }
 
+static void check_nc_handoff(u32 len, int ack)
+{
+    const u32 buf = BASE + 13U;
+    const u32 end = buf + len;
+    const unsigned lines = (end - BASE + LINE - 1U) / LINE;
+    const int large = len >= L2_MAINT_WAY_CLEAN_MIN_BYTES;
+
+    reset_model();
+    core1_ack = ack;
+    /* Core 0 owns the first partial line, core 1 the rest, including
+     * the dirty neighbour after the last pixel. */
+    for (u32 a = buf - 1U; a <= end; ++a) {
+        test_cpu = a >= BASE + LINE;
+        cpu_store(a, test_cpu ? 0x82U : 0x71U);
+    }
+    test_cpu = 0;
+    l2_maint_dcache_prepare_nc_range((INTPTR)buf, len);
+    assert(core1_requests == (large ? 1U : 0U));
+    assert(l1_flush_alls == (large && ack ? 1U : 0U));
+    assert(l1_flush_lines == (large && ack ? 0U : lines));
+    assert(max_l1_flush_bytes <= L2_MAINT_CHUNK_BYTES);
+    if (large)
+        assert(lock_holds == 1U && l2_write_count == 0U);
+    else
+        assert(l2_clean_inv_calls == lines);
+    assert(l2_ops_unlocked == 0U && irq_masked == 0U);
+    assert(ddr[buf - 1U - BASE] == 0x71U && ddr[end - BASE] == 0x82U);
+
+    /* After the NC write, neither owner may read cached old pixels. */
+    memset(ddr + (buf - BASE), 0x35, len);
+    for (u32 a = buf; a < end; ++a) {
+        test_cpu = a >= BASE + LINE;
+        assert(cpu_load(a) == 0x35U);
+    }
+}
+
+static void test_nc_handoff_preserves_neighbours(void)
+{
+    test_cpu = 0;
+    reset_model();
+    cpu_store(BASE + 13U, 0x71U);
+    l2_maint_dcache_prepare_nc_range((INTPTR)(BASE + 13U), 0U);
+    assert(core1_requests == 0U && lock_holds == 0U);
+    assert(l1_flush_alls == 0U && l1_flush_lines == 0U && l1[0].dirty);
+
+    check_nc_handoff(41U, 1);
+    check_nc_handoff(L2_MAINT_WAY_CLEAN_MIN_BYTES, 1);
+    check_nc_handoff(L2_MAINT_WAY_CLEAN_MIN_BYTES + 2U, 0);
+    test_cpu = 1;
+}
+
 static void test_whole_cache_flush(void)
 {
     reset_model();
-    cpu_store(0x7000U, 0x42U);
     test_cpu = 0;
+    cpu_store(0x7000U, 0x42U);
     l2_maint_dcache_flush();
     assert(ddr[0x7000U - BASE] == 0x42U);
     l2_maint_l2_flush();
@@ -975,6 +1063,7 @@ int main(void)
     test_written_range_cleans_by_way();
     test_written_range_small_uses_lines();
     test_flush_reaches_ddr();
+    test_nc_handoff_preserves_neighbours();
     test_whole_cache_flush();
     test_loader_code_visible();
     test_outer_nc_publish_partial_lines();

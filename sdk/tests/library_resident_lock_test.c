@@ -149,7 +149,7 @@ int main(int argc, char **argv)
     "zz9k_lib_query_caps",
     "zz9k_lib_query_service",
     "zz9k_lib_ping",
-    "zz9k_lib_call",
+    "zz9k_lib_run_sync_call",
     "zz9k_lib_call_async",
     "zz9k_lib_call_async_batch",
     "zz9k_lib_poll",
@@ -211,6 +211,13 @@ int main(int argc, char **argv)
   }
 
   if (!expect_vector_table_complete(source)) {
+    failures++;
+  }
+
+  /* The public sync vector must take the normal (non-release) path. */
+  if (!function_contains(source, "zz9k_lib_call(",
+                         "zz9k_lib_run_sync_call(base, request, reply, timeout_ticks, 0U)")) {
+    printf("zz9k_lib_call: missing serialized synchronous call path\n");
     failures++;
   }
 

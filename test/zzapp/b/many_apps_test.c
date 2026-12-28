@@ -133,7 +133,7 @@ static void quarantine(void)
 static void refusal(int tables)
 {
     struct rt_counts start;
-    rt_boot(tables ? MB(512) : MB(128 + 16 + 3), MAX_APPS);
+    rt_boot(tables ? MB(512) : MB(128 + 3), MAX_APPS);
     if (tables) {
         uint32_t bsp[4096];
         memcpy(bsp, zzapp_as_template(), sizeof(bsp));

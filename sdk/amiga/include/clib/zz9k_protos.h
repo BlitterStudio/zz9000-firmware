@@ -13,6 +13,8 @@
 #undef ZZ9K_LIBRARY_TYPES_ONLY
 #include <exec/ports.h>
 
+struct Library;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -69,6 +71,8 @@ int ZZ9KVoiceUpload(ZZ9KVoiceSession *session, const ZZ9KVoiceUploadDesc *desc);
 uint32_t ZZ9KVoiceWrite(ZZ9KVoiceSession *session, const ZZ9KVoiceRecord *records, uint32_t count);
 int ZZ9KVoiceGetStatus(ZZ9KVoiceSession *session, ZZ9KVoiceStatus *status);
 int ZZ9KCryptoModPow(const ZZ9KCryptoModPowDesc *desc, ZZ9KCryptoResult *result);
+int ZZ9KOpenBoard(uint32_t address, struct Library **card);
+int ZZ9KCloseBoard(struct Library *card);
 int ZZ9KCryptoHash(const ZZ9KCryptoHashDesc *desc, ZZ9KCryptoResult *result);
 int ZZ9KCryptoHashBatch(const ZZ9KCryptoHashDesc *descs, ZZ9KCryptoResult *results, uint32_t count, uint32_t max_in_flight, uint32_t timeout_ticks);
 int ZZ9KCryptoStream(const ZZ9KCryptoStreamDesc *desc, ZZ9KCryptoResult *result);

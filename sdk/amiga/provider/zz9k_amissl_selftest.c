@@ -22,8 +22,10 @@
  * OSSL_ALGORITHM) directly. Both the main (AmiSSLBase) and extension
  * (AmiSSLExtBase, which carries OSSL_PROVIDER_*) bases are fetched.
  *
- * Build it together with the provider objects and define ZZ9K_PROVIDER_OFFLOAD;
- * see docs/zz9k-amissl-provider.md for the full command line.
+ * Build it together with the provider objects listed in zz9k_amissl.c and
+ * define ZZ9K_PROVIDER_OFFLOAD. Compile this file and the provider sources
+ * that call OpenSSL with -include proto/amissl.h.
+ * docs/zz9k-amissl-provider.md describes the AmiSSL setup.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */

@@ -79,14 +79,16 @@ module zz9k_rasterix #(
     output wire m_axi_rready
 );
     localparam [31:0] IDENTITY = 32'h5249_5831; // RIX1
-    localparam [31:0] VERSION = 32'h0002_0004;
+    localparam [31:0] VERSION = 32'h0002_0005;
     // CSR 0x58 TEXTURE: bit 0 WRAP, the TMU texture-config mirror and border
     // bits; bit 1 LOD, the TMU level clamp and LOD bias registers; bit 2
     // COMBINE, DOT3 rounded once and the TEX_ENV_EXT registers (combine3
     // functions, ZERO sources). Bit 3 TRILINEAR, bit 30 of the TMU LOD
     // registers. Bit 4 TEXEL_LA, pixel format 3 (LA88): luminance in the high
-    // byte, alpha in the low byte, unpacked to {L, L, L, A}.
-    localparam [31:0] TEXTURE_CAPS = 32'h0000_001F;
+    // byte, alpha in the low byte, unpacked to {L, L, L, A}. Bit 5
+    // BLEND_EQUATION, bits 11:9 of the FEATURE_ENABLE render config. Bit 6
+    // COLOR_MASK, the colour mask keeps red, green and blue one by one.
+    localparam [31:0] TEXTURE_CAPS = 32'h0000_007F;
     localparam STENCIL_ENABLED = (ENABLE_STENCIL == 1);
     reg [C_S_AXI_ADDR_WIDTH-1:0] write_addr;
     reg [31:0] write_data;
@@ -111,8 +113,10 @@ module zz9k_rasterix #(
     reg [31:0] dbg_last_araddr;
     reg [5:0] dbg_last_arid;
 
-    wire control_write = write_addr_valid && write_data_valid && !write_response_valid &&
-                         write_strb[0] && (write_addr[5:2] == 4'h2);
+    wire write_low_byte = write_addr_valid && write_data_valid && !write_response_valid &&
+                          write_strb[0];
+    wire control_write = write_low_byte && (write_addr[7:2] == 6'h02);
+    wire clock_write = write_low_byte && (write_addr[7:2] == 6'h17);
     wire renderer_resetn = m_axi_aresetn && !soft_reset;
     wire renderer_busy;
     wire renderer_triangle_rendering;
@@ -131,6 +135,50 @@ module zz9k_rasterix #(
     wire idle = !renderer_busy &&
                 (writes_outstanding == 0) &&
                 (reads_outstanding == 0);
+
+    // Both AXI clocks are FCLK0. Keep the FIFO, CSRs and HP3 interconnect
+    // running. Only the renderer gets a glitch-free, stoppable clock.
+    wire renderer_clk;
+    wire renderer_idle;
+    reg renderer_running = 1'b1;
+    reg force_clock;
+    reg [15:0] quiet_cycles;
+    reg [13:0] wake_count;
+    BUFGCE renderer_clock_buffer (
+        .I(m_axi_aclk), .CE(renderer_running), .O(renderer_clk)
+    );
+
+    // The core's registered idle includes the parser, DMA and pixel pipeline.
+    // Also check the live interfaces: a pending address isn't counted until
+    // accepted, and a new command can arrive on the final quiet cycle.
+    wire drained = renderer_idle && idle && !s_cmd_axis_tvalid && !rix_response_valid &&
+                   !m_axi_awvalid && !m_axi_wvalid && !m_axi_bvalid &&
+                   !m_axi_arvalid && !m_axi_rvalid;
+    // Wake on the write itself so the next renderer edge sees soft_reset.
+    wire run_requested = force_clock || (clock_write && write_data[0]) ||
+                         soft_reset || (control_write && write_data[1]) || !drained;
+    always @(posedge m_axi_aclk) begin
+        if (!m_axi_aresetn) begin
+            renderer_running <= 1;
+            force_clock <= 0;
+            quiet_cycles <= 0;
+            wake_count <= 0;
+        end else begin
+            if (clock_write)
+                force_clock <= write_data[0];
+            if (run_requested) begin
+                quiet_cycles <= 0;
+                renderer_running <= 1;
+                if (!renderer_running)
+                    wake_count <= wake_count + 1'b1;
+            end else if (&quiet_cycles) begin
+                renderer_running <= 0;
+            end else begin
+                quiet_cycles <= quiet_cycles + 1'b1;
+            end
+        end
+    end
+
     assign s_axi_awready = !write_addr_valid && !write_response_valid;
     assign s_axi_wready = !write_data_valid && !write_response_valid;
     assign s_axi_bvalid = write_response_valid;
@@ -164,6 +212,7 @@ module zz9k_rasterix #(
             6'h14: read_value = {26'd0, dbg_last_arid};
             6'h15: read_value = STENCIL_ENABLED ? 32'h5354_4e31 : 32'd0; // STN1
             6'h16: read_value = TEXTURE_CAPS;
+            6'h17: read_value = {16'h5243, wake_count, !renderer_running, force_clock};
             default: read_value = 32'd0;
         endcase
     end
@@ -260,8 +309,11 @@ module zz9k_rasterix #(
 
     // The AXI FIFO MM-S presents full packets only after TLF; backpressure is
     // intentional while disabled/reset so a producer cannot start the engine.
-    assign s_cmd_axis_tready = enable_requested && !soft_reset && renderer_ready;
+    // The stopped core can hold READY high. Keep the FIFO's first word
+    // pending until both endpoints will see the same transfer edge.
     wire renderer_ready;
+    wire accept_commands = renderer_running && enable_requested && !soft_reset;
+    assign s_cmd_axis_tready = accept_commands && renderer_ready;
     RasterIX_EF #(
         .SUB_PIXEL_CALC_PRECISION(8),
         .ENABLE_STENCIL_BUFFER(STENCIL_ENABLED),
@@ -284,8 +336,8 @@ module zz9k_rasterix #(
         .RASTERIZER_FIXPOINT_PRECISION(18),
         .ENABLE_RASTERIZER_FLOAT_INTERPOLATION(0)
     ) renderer (
-        .aclk(m_axi_aclk), .resetn(renderer_resetn),
-        .s_cmd_axis_tvalid(s_cmd_axis_tvalid && enable_requested && !soft_reset),
+        .aclk(renderer_clk), .resetn(renderer_resetn),
+        .s_cmd_axis_tvalid(s_cmd_axis_tvalid && accept_commands),
         .s_cmd_axis_tready(renderer_ready), .s_cmd_axis_tlast(s_cmd_axis_tlast),
         .s_cmd_axis_tdata(s_cmd_axis_tdata),
         .m_cmd_resp_axis_tvalid(rix_response_valid), .m_cmd_resp_axis_tready(1'b1),
@@ -306,8 +358,6 @@ module zz9k_rasterix #(
         .m_axi_rresp(m_axi_rresp), .m_axi_rlast(m_axi_rlast), .m_axi_rvalid(m_axi_rvalid),
         .m_axi_rready(m_axi_rready), .perfBusy(renderer_busy),
         .perfTriangleRendering(renderer_triangle_rendering), .perfRasterizerStall(renderer_stall),
-        // RasterIX_EF idle (commands executed, no AXI transaction outstanding) is not used: the wrapper keeps its
-        // own STATUS.IDLE and the swap timing of the previous RasterIX revision. See rtl/zz9k_rix/PATCHES.md.
-        .idle()
+        .idle(renderer_idle)
     );
 endmodule

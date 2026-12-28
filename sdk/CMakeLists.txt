@@ -114,6 +114,10 @@ target_include_directories(host_mailbox_test
 target_link_libraries(host_mailbox_test PRIVATE zz9k_host)
 add_test(NAME host_mailbox_test COMMAND host_mailbox_test)
 
+add_executable(board_probe_test tests/board_probe_test.c)
+target_link_libraries(board_probe_test PRIVATE zz9k_host)
+add_test(NAME board_probe_test COMMAND board_probe_test)
+
 add_executable(aperture_layout_test
   tests/aperture_layout_test.c
 )
@@ -300,6 +304,41 @@ if(OpenSSL_FOUND)
     endif()
     add_test(NAME ${provtest} COMMAND ${provtest})
   endforeach()
+  # The same X25519 test with the provider built to take the default-provider
+  # path the Amiga uses when the card cannot finish a key exchange.
+  add_executable(provider_x25519_fallback_test
+    tests/provider_x25519_test.c
+    ${ZZ9K_PROVIDER_SOURCES}
+  )
+  target_include_directories(provider_x25519_fallback_test
+    PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/amiga/provider
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+  )
+  target_compile_definitions(provider_x25519_fallback_test
+    PRIVATE ZZ9K_TEST_DEFAULT_FALLBACK)
+  target_link_libraries(provider_x25519_fallback_test PRIVATE OpenSSL::Crypto)
+  add_test(NAME provider_x25519_fallback_test
+           COMMAND provider_x25519_fallback_test)
+  # Multi-part AEAD messages, as the host provider and with the offload path
+  # and a stand-in card.
+  foreach(streamtest provider_aead_stream_test provider_aead_stream_card_test)
+    add_executable(${streamtest}
+      tests/provider_aead_stream_test.c
+      ${ZZ9K_PROVIDER_SOURCES}
+    )
+    target_include_directories(${streamtest}
+      PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/amiga/provider
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(${streamtest} PRIVATE OpenSSL::Crypto)
+    add_test(NAME ${streamtest} COMMAND ${streamtest})
+  endforeach()
+  target_compile_definitions(provider_aead_stream_card_test
+    PRIVATE ZZ9K_PROVIDER_OFFLOAD)
   # The full TLS handshake test additionally needs libssl.
   if(TARGET OpenSSL::SSL)
     add_executable(provider_tls_handshake_test

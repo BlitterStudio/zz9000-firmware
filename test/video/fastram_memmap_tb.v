@@ -121,7 +121,11 @@ module fastram_memmap_tb;
        "REG7 advertises the relocated Fast-RAM DDR base to firmware");
     ck(read_value[30] === 1'b1,
        "REG7 advertises the output gamma LUT to firmware");
-    ck(read_value[29:0] === 30'h0,
+    ck(read_value[29] === 1'b1,
+       "REG7 advertises the scan-out format to firmware");
+    ck(read_value[28] === 1'b1,
+       "REG7 advertises the two Zorro III write paths to firmware");
+    ck(read_value[27:0] === 28'h0,
        "REG7 reports no Z2 aperture size on Zorro III");
     ck(dut.VCAP_DIAG_VARIANT_VALUE[8] === 1'b1,
        "host diagnostic variant bit records the relocated Fast-RAM base");

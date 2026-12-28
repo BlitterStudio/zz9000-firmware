@@ -3,7 +3,7 @@
 
 param(
   # Same pinned GCC 16 image as build-m68k-amigaos.sh.
-  [string]$Image = "amigadev/crosstools:m68k-amigaos@sha256:013e62a9bfa908a77c59211e88fbf543773d18515fa7f67e221a37faeeae99e9",
+  [string]$Image = "amigadev/crosstools:m68k-amigaos@sha256:99ae9b90163ed546feea162f4037b972be8db8617c3ef0c26ca277f35fc4be82",
   # The aar checkout aar.library is built from (client/src); default sdk/aar.
   [string]$AarDir = ""
 )
@@ -19,13 +19,13 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 # of the firmware tree. aar-run and libaarserve.a are built from the same
 # checkout (client/run, client/serve, MIT) and do not link the platform layer.
 # The pinned aar checkout comes from scripts/fetch-aar.sh
-# (run it from a POSIX shell, or pass -AarDir <your checkout>); the wire header
-# is staged under build/.
+# (run it from a POSIX shell, or pass -AarDir <your checkout>); the private
+# firmware headers are staged under build/.
 if (-not $AarDir) { $AarDir = Join-Path $RepoRoot "aar" }
 if (-not (Test-Path (Join-Path $AarDir "include/aar/transport.h"))) {
-  throw "aar checkout not found at $AarDir: run sh scripts/fetch-aar.sh or pass -AarDir"
+  throw "aar checkout not found at ${AarDir}: run sh scripts/fetch-aar.sh or pass -AarDir"
 }
-foreach ($f in "aar_core.c", "aar_shell.c", "aar_probe.c", "aar_plat.h") {
+foreach ($f in "aar_core.c", "aar_shell.c", "aar_probe.c", "aar_plat.h", "aar_diag_zz9000.h") {
   if (-not (Test-Path (Join-Path $AarDir "client/src/$f"))) {
     throw "$AarDir/client/src/$f is missing: sdk/AAR_REF must name an aar commit with the client library"
   }
@@ -41,9 +41,12 @@ foreach ($f in "run/aar_run.c", "run/aar_run_zz9000.c", "run/aar-run.info", "run
     throw "$AarDir/client/$f is missing: sdk/AAR_REF must name an aar commit with aar-run and the serving loop"
   }
 }
-$FirmwareProto = Join-Path $RepoRoot "..\ZZ9000_proto.sdk\ZZ9000OS\src\zzapp_proto.h"
-New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "build\stage") | Out-Null
-Copy-Item -LiteralPath $FirmwareProto -Destination (Join-Path $RepoRoot "build\stage\zzapp_proto.h") -Force
+$FirmwareSrc = Join-Path $RepoRoot "..\ZZ9000_proto.sdk\ZZ9000OS\src"
+$Stage = Join-Path $RepoRoot "build\stage"
+New-Item -ItemType Directory -Force -Path $Stage | Out-Null
+foreach ($f in "zzapp_proto.h", "zz_regs.h", "zz_custom_mode.h") {
+  Copy-Item -LiteralPath (Join-Path $FirmwareSrc $f) -Destination $Stage -Force
+}
 
 $BuildScript = @'
 set -e
@@ -195,6 +198,7 @@ m68k-amigaos-gcc -noixemul -nostartfiles -nostdlib -Os -s -fomit-frame-pointer \
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-smoke.c -o build/zz9k-smoke
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-surface-info.c -o build/zz9k-surface-info
 m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-palette.c -o build/zz9k-palette
+m68k-amigaos-gcc $CFLAGS build/m68k/zz9k_host.o tools/zz9k-blockstore.c -o build/zz9k-blockstore
 m68k-amigaos-gcc $CFLAGS -Itools build/m68k/zz9k_host.o build/m68k/zz9k-fb-common.o \
   tools/zz9k-fbtest.c -o build/zz9k-fbtest
 m68k-amigaos-gcc $CFLAGS -Itools build/m68k/zz9k_host.o build/m68k/zz9k-fb-common.o \

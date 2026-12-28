@@ -110,7 +110,8 @@ build/media_shared_output_test: media_shared_output_test.c \
 	$(FIRMWARE_SRC)/sdk_video_stream.h
 	mkdir -p build
 	$(CC) $(CFLAGS) -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
-		-DSDK_MEDIA_HOST_TEST=1 -I$(FIRMWARE_SRC) -o $@ \
+		-DSDK_MEDIA_HOST_TEST=1 -DSDK_MEDIA_PUBLISH_TEST=1 \
+		-I$(FIRMWARE_SRC) -o $@ \
 		media_shared_output_test.c $(FIRMWARE_SRC)/sdk_media_session.c \
 		$(FIRMWARE_SRC)/sdk_media_output.c \
 		$(FIRMWARE_SRC)/sdk_media_profile.c \

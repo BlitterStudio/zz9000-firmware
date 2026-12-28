@@ -6,7 +6,7 @@
  * and the control block and queue pair from the host-visible heap (HOSTHEAP),
  * and publishes nothing until all three are held. Each refusal reason is
  * driven here with the resource it names exhausted, and must leave every
- * counter and the handle table as it was. Load-time refusals (staging,
+ * counter and the handle table as it was. Load-time refusals (memory,
  * tables) end the claim; the shell holds the pair until the client releases
  * it, and then everything is back. There is no ceiling of launcher windows
  * any more: many apps are live at once and every stop, exit, reset and
@@ -79,6 +79,7 @@ static int chunk_ok(uint32_t off, const void *src, uint32_t len)
 	return AAR_OK;
 }
 static int end_ok(void) { return AAR_OK; }
+static int end_invalid(void) { return AAR_E_INVAL; }
 
 /* The loader refuses the image: its tables do not fit the reserve. It notes
  * the reason, as the real loader does, and fails the op. */
@@ -478,22 +479,46 @@ static void test_refusal_hostheap(void)
 	      mock_heap.last_align == ZZAPP_XPORT_PAIR_ALIGN);
 }
 
-/* LOAD_BEGIN cannot get its staging block: the claim ends with the reason in
- * the reply, the shell holds its pair, and a release gives everything back. */
+/* After a refused LOAD_BEGIN the claim is as it was before the request
+ * (spec 5.2): CLAIMED, holding no load buffer, and loadable again. */
+static void expect_still_claimed(zzapp_rec_t *rec)
+{
+	CHECK(rec != NULL);
+	if (!rec)
+		return;
+	CHECK(rec->claim.state == AAR_STATE_CLAIMED);
+	CHECK(zzapp_xport_cb_get(rec, AAR_CB_STATE) == AAR_STATE_CLAIMED);
+	CHECK(zzapp_xport_cb_get(rec, AAR_CB_END_REASON) == AAR_END_NONE);
+	CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_LIVE);
+	CHECK(zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_LOAD, NULL) == 0);
+}
+
+/* The same claim loads and runs after the refusal, and its end and release
+ * give everything back. */
+static void load_again_and_release(uint32_t handle, const struct before *b)
+{
+	struct resources res;
+
+	bring_up(handle);
+	finish_app(handle, ZZAPP_END_EXIT);
+	CHECK(simple_op(ZZAPP_OP_RELEASE, handle) == SDK_STATUS_OK);
+	take(&res);
+	CHECK(resources_equal(&b->res, &res));
+}
+
+/* The loader cannot get its memory at LOAD_BEGIN: the reply names the reason
+ * and the code, and the claim stays. */
 static void test_load_memory_refusal(void)
 {
 	struct before b;
 	struct claim_result r;
 	uint8_t payload[ZZAPP_MAILBOX_PAYLOAD_BYTES] = { 0 };
 	uint16_t plen = 0U;
-	zzapp_rec_t *rec;
 
 	setup(apps_for(8U), 0U);
 	snap_before(&b);
 	r = claim();
 	CHECK(r.status == SDK_STATUS_OK);
-	rec = zzapp_rec_by_handle(r.handle);
-	CHECK(rec != NULL);
 	service_test_loader_begin_rc = AAR_E_NOMEM;
 	CHECK(deferred_op_reply(ZZAPP_OP_LOAD_BEGIN, r.handle, payload, &plen) ==
 	      SDK_STATUS_NO_MEMORY);
@@ -501,24 +526,55 @@ static void test_load_memory_refusal(void)
 	CHECK(plen == ZZAPP_REFUSAL_CODE_REPLY_BYTES &&
 	      zzapp_get_be32(payload + ZZAPP_REFUSAL_REASON) == AAR_REASON_MEMORY &&
 	      zzapp_get_be32(payload + ZZAPP_REFUSAL_CODE) == (uint32_t)-AAR_E_NOMEM);
-	if (rec) {
-		CHECK(zzapp_xport_cb_get(rec, AAR_CB_STATE) == AAR_STATE_IDLE);
-		CHECK(zzapp_rec_state(rec->hdr.pid) == ZZAPP_REC_RECLAIMED);
-	}
-	/* Tables and commit are back at once; the record and the pair go with
-	 * the release. */
-	CHECK(simple_op(ZZAPP_OP_RELEASE, r.handle) == SDK_STATUS_OK);
-	{
-		struct resources res;
+	expect_still_claimed(zzapp_rec_by_handle(r.handle));
+	load_again_and_release(r.handle, &b);
+}
 
-		take(&res);
-		CHECK(resources_equal(&b.res, &res));
-	}
-	/* The next claim starts clean. */
+/* The host-visible heap cannot give the load buffer: the same as above. */
+static void test_load_buffer_refusal(void)
+{
+	struct before b;
+	struct claim_result r;
+	uint8_t payload[ZZAPP_MAILBOX_PAYLOAD_BYTES] = { 0 };
+	uint16_t plen = 0U;
+
+	setup(apps_for(8U), 0U);
+	snap_before(&b);
 	r = claim();
 	CHECK(r.status == SDK_STATUS_OK);
-	rec = zzapp_rec_by_handle(r.handle);
-	CHECK(rec && zzapp_xport_cb_get(rec, AAR_CB_STATE) == AAR_STATE_CLAIMED);
+	mock_heap.capacity = mock_heap.live_bytes;
+	CHECK(deferred_op_reply(ZZAPP_OP_LOAD_BEGIN, r.handle, payload, &plen) ==
+	      SDK_STATUS_NO_MEMORY);
+	mock_heap.capacity = HEAP_CAPACITY;
+	CHECK(plen == ZZAPP_REFUSAL_CODE_REPLY_BYTES &&
+	      zzapp_get_be32(payload + ZZAPP_REFUSAL_REASON) == AAR_REASON_MEMORY &&
+	      zzapp_get_be32(payload + ZZAPP_REFUSAL_CODE) == (uint32_t)-AAR_E_NOMEM);
+	expect_still_claimed(zzapp_rec_by_handle(r.handle));
+	load_again_and_release(r.handle, &b);
+}
+
+/* A reason from a refused LOAD_BEGIN does not answer a later refusal of the
+ * same claim that names none. */
+static void test_load_refusal_reason_is_fresh(void)
+{
+	struct claim_result r;
+	uint8_t payload[ZZAPP_MAILBOX_PAYLOAD_BYTES] = { 0 };
+	uint16_t plen = 0U;
+
+	setup(apps_for(8U), 0U);
+	r = claim();
+	CHECK(r.status == SDK_STATUS_OK);
+	service_test_loader_begin_rc = AAR_E_NOMEM;
+	CHECK(deferred_op(ZZAPP_OP_LOAD_BEGIN, r.handle) == SDK_STATUS_NO_MEMORY);
+	service_test_loader_begin_rc = AAR_OK;
+	CHECK(deferred_op(ZZAPP_OP_LOAD_BEGIN, r.handle) == SDK_STATUS_OK);
+	CHECK(deferred_op(ZZAPP_OP_LOAD_CHUNK, r.handle) == SDK_STATUS_OK);
+	service_test_loader_end_hook = end_invalid;
+	(void)deferred_op_reply(ZZAPP_OP_LOAD_END, r.handle, payload, &plen);
+	service_test_loader_end_hook = end_ok;
+	CHECK(plen == ZZAPP_REFUSAL_CODE_REPLY_BYTES &&
+	      zzapp_get_be32(payload + ZZAPP_REFUSAL_REASON) == AAR_REASON_NONE &&
+	      zzapp_get_be32(payload + ZZAPP_REFUSAL_CODE) == (uint32_t)-AAR_E_INVAL);
 }
 
 /* LOAD_END: the image needs more tables than the reserve holds. */
@@ -859,6 +915,8 @@ int main(void)
 	test_refusal_tables();
 	test_refusal_hostheap();
 	test_load_memory_refusal();
+	test_load_buffer_refusal();
+	test_load_refusal_reason_is_fresh();
 	test_load_tables_refusal();
 	test_app_is_not_pid();
 	test_handles_after_reuse();

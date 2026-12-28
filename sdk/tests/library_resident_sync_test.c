@@ -29,6 +29,7 @@ struct TestSemaphore {
 struct ReapOpener {
   struct ReapOpener *next;
   ZZ9KTaskStamp stamp;
+  uint32_t card_references;
   unsigned char dead;
   unsigned char busy_once;
   unsigned int release_attempts;
@@ -43,6 +44,8 @@ struct ReapWorld {
   unsigned char present[REAP_TASKS];
   uint32_t clock;
   uint32_t last_check;
+  uint16_t open_count;
+  unsigned char private_card;
   unsigned char scan_pending;
   unsigned int sequence;
   unsigned int stops;
@@ -342,11 +345,8 @@ static int mock_reap_lookup(void *base, const void *task, ZZ9KTaskStamp *out)
   return 0;
 }
 
-static int mock_reap_release_opener(void *base, struct ReapOpener *opener)
+static int mock_reap_release_opener(struct ReapOpener *opener)
 {
-  struct ReapWorld *world = reap_of(base);
-  struct ReapOpener **link;
-
   if (test_state->transport_lock.owner != TEST_OWNER_DISPATCHER) {
     printf("an opener was released without the transport lock\n");
     failures++;
@@ -356,6 +356,14 @@ static int mock_reap_release_opener(void *base, struct ReapOpener *opener)
     opener->busy_once--;
     return 0;
   }
+  return 1;
+}
+
+static void mock_reap_forget_opener(void *base, struct ReapOpener *opener)
+{
+  struct ReapWorld *world = reap_of(base);
+  struct ReapOpener **link;
+
   opener->released++;
   opener->released_at = ++world->sequence;
   for (link = &world->openers; *link; link = &(*link)->next) {
@@ -364,7 +372,6 @@ static int mock_reap_release_opener(void *base, struct ReapOpener *opener)
       break;
     }
   }
-  return 1;
 }
 
 static void mock_reap_stop_dispatcher(void *base)
@@ -406,9 +413,16 @@ struct FakeNode {
   (&((struct ReapOpener *)(opener))->stamp)
 #define ZZ9K_LIB_REAP_OPENER_CLOSING(opener) \
   (((struct ReapOpener *)(opener))->closing)
+#define ZZ9K_LIB_REAP_OPENER_CARD_REFS(opener) \
+  (((struct ReapOpener *)(opener))->card_references)
+#define ZZ9K_LIB_REAP_PRIVATE_TOTAL(base) \
+  (reap_of(base)->private_card ? &reap_of(base)->open_count : NULL)
+#define ZZ9K_LIB_REAP_RETIRE_CARD(base) (((struct TestState *)(base))->stop_requested = 1)
+#define ZZ9K_LIB_REAP_FORGET_OPENER(base, opener) \
+  mock_reap_forget_opener(base, (struct ReapOpener *)(opener))
 #define ZZ9K_LIB_REAP_NODE_SUCC(node) (((const struct FakeNode *)(node))->succ)
 #define ZZ9K_LIB_REAP_RELEASE_OPENER(base, opener) \
-  mock_reap_release_opener(base, (struct ReapOpener *)(opener))
+  mock_reap_release_opener((struct ReapOpener *)(opener))
 #define ZZ9K_LIB_REAP_LOCK(base) mock_obtain(&test_state->transport_lock)
 #define ZZ9K_LIB_REAP_UNLOCK(base) mock_release(&test_state->transport_lock)
 #define ZZ9K_LIB_REAP_BACKOFF(base) mock_reap_backoff(base)
@@ -975,6 +989,7 @@ static void test_opener_ownership_rules(void)
 {
   ZZ9KTaskStamp recorded;
   ZZ9KTaskStamp now;
+  uint32_t card_refs = 1U;
 
   memset(&recorded, 0, sizeof(recorded));
   recorded.task = (const void *)(uintptr_t)0x1000U;
@@ -992,6 +1007,16 @@ static void test_opener_ownership_rules(void)
   now.name = (const void *)(uintptr_t)0x3000U;
   expect(zz9k_lib_opener_stale(0, &recorded, &now),
          "Open shared a record made by another task at this address");
+
+  expect(!zz9k_lib_card_close_allowed(card_refs, 0, 0, &recorded, &now),
+         "replacement task could close the prior owner's card handle");
+  expect(!zz9k_lib_card_close_allowed(card_refs, 1, 0, &recorded, &recorded) &&
+             !zz9k_lib_card_close_allowed(card_refs, 0, 1, &recorded, &recorded),
+         "card close took a reference from another close or reaper");
+  expect(zz9k_lib_card_close_allowed(card_refs, 0, 0, &recorded, &recorded),
+         "the live owner could not close its own card handle");
+  expect(!zz9k_lib_card_close_allowed(0U, 0, 0, &recorded, &recorded),
+         "card close accepted an ordinary OpenLibrary reference");
 
   /* CloseLibrary: only the last reference releases, and a record the
    * service task already took is left to it. */
@@ -1062,6 +1087,75 @@ static void test_final_close_finishes_pending_opener_releases(void)
          "the service task released an opener twice");
 }
 
+static void test_last_card_close_is_retryable(void)
+{
+  uint32_t references = 2U;
+  uint16_t open_count = 2U;
+
+  expect(!zz9k_lib_card_drop_counts(&references, &open_count, 1U,
+                                    ZZ9K_STATUS_OK) &&
+             references == 1U && open_count == 1U,
+         "closing a duplicate handle retired the still-open board");
+  expect(!zz9k_lib_card_drop_counts(&references, &open_count, 1U,
+                                    ZZ9K_STATUS_NO_MEMORY) &&
+             references == 1U && open_count == 1U,
+         "a release that could not submit consumed the last card handle");
+  expect(!zz9k_lib_card_drop_counts(&references, &open_count, 1U,
+                                    ZZ9K_STATUS_TIMEOUT) &&
+             references == 1U && open_count == 1U,
+         "a release with an unknown outcome retired the board");
+  expect(zz9k_lib_card_drop_counts(&references, &open_count, 1U,
+                                   ZZ9K_STATUS_OK) &&
+             references == 0U && open_count == 0U,
+         "a successful retry did not retire the board");
+}
+
+static void test_reap_retires_only_an_unowned_private_card(void)
+{
+  struct TestState state;
+  struct ReapOpener gone;
+  struct ReapOpener live;
+  unsigned int misses = 0U;
+
+  init_state(&state);
+  state.reap.private_card = 1U;
+  state.reap.open_count = 3U;
+  reap_add_task(&state.reap, 0U, 1U);
+  reap_add_task(&state.reap, 1U, 2U);
+  reap_add_opener(&state.reap, &gone, 0U);
+  reap_add_opener(&state.reap, &live, 1U);
+  gone.card_references = 2U;
+  live.card_references = 1U;
+  gone.busy_once = 1U;
+  state.reap.present[0] = 0U;
+  state.reap.clock = ZZ9K_LIB_REAP_PERIOD_TICKS;
+
+  expect(!zz9k_lib_dispatcher_wake(&state, &state.transport_lock, &misses) &&
+             state.reap.open_count == 3U,
+         "a busy release reclaimed the card before firmware accepted it");
+  expect(!zz9k_lib_dispatcher_wake(&state, &state.transport_lock, &misses) &&
+             state.reap.open_count == 1U && gone.released == 1U,
+         "reaping duplicate opens retired another owner's active transport");
+
+  state.reap.present[1] = 0U;
+  state.reap.clock += ZZ9K_LIB_REAP_PERIOD_TICKS;
+  expect(zz9k_lib_dispatcher_wake(&state, &state.transport_lock, &misses) &&
+             state.reap.open_count == 0U && live.released == 1U,
+         "reaping the last private handle did not retire its dispatcher");
+
+  init_state(&state);
+  state.reap.open_count = 1U;
+  reap_add_task(&state.reap, 0U, 1U);
+  reap_add_opener(&state.reap, &gone, 0U);
+  gone.card_references = 2U;
+  state.reap.present[0] = 0U;
+  state.reap.clock = ZZ9K_LIB_REAP_PERIOD_TICKS;
+  expect(!zz9k_lib_dispatcher_wake(&state, &state.transport_lock, &misses) &&
+             gone.card_references == 0U && gone.released == 1U &&
+             state.reap.open_count == 1U,
+         "reaping explicit default handles dropped the genuine Exec pin");
+}
+
 static void test_reap_clock_survives_wraparound(void)
 {
   uint32_t last = 0xFFFFFFF0U;
@@ -1087,6 +1181,8 @@ int main(void)
   test_reap_leaves_a_live_owner_alone();
   test_task_lookup_walks_the_exec_lists();
   test_opener_ownership_rules();
+  test_last_card_close_is_retryable();
+  test_reap_retires_only_an_unowned_private_card();
   test_final_close_finishes_pending_opener_releases();
   test_reap_releases_a_gone_owner_within_the_period();
   test_reap_treats_address_reuse_as_gone();

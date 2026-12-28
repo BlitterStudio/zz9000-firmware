@@ -33,6 +33,7 @@ test: $(ALL_TESTS)
 # front-end objects, then supplies registry fakes from its test driver.
 MODULE_HARNESS := $(BUILD)/libzzapp_module_harness.a
 MODULE_HARNESS_OBJS := $(BUILD)/a/zzapp_loader.o $(BUILD)/a/zzapp_host.o $(BUILD)/a/zzapp_xport.o \
+	$(BUILD)/a/zzapp_debug.o \
 	$(BUILD)/a/zzapp_api.o $(BUILD)/a/host_decode_stubs.o
 
 module-harness: $(MODULE_HARNESS)

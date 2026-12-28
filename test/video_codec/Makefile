@@ -3,6 +3,7 @@ CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c99 -fno-pie -no-pie
 SANITIZE_CFLAGS ?= -O1 -g -Wall -Wextra -Werror -std=c99 \
 	-fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie
 FIRMWARE_SRC := ../../ZZ9000_proto.sdk/ZZ9000OS/src
+TS_TRACKS := ../../sdk/common/mpeg_ts.h
 WEBM_MODULE_SRC := $(FIRMWARE_SRC)/../modules/webm
 
 .PHONY: test clean
@@ -70,7 +71,7 @@ MPEG_LIBS := $(LIBMPEG2_HOST_LIB) $(LIBA52_HOST_LIB)
 # every test binary below.
 MPEG_HDRS := $(FIRMWARE_SRC)/sdk_video_backend.h \
 	$(FIRMWARE_SRC)/sdk_dvd_ps.h \
-	$(FIRMWARE_SRC)/sdk_dvd_ts.h \
+	$(FIRMWARE_SRC)/sdk_dvd_ts.h $(TS_TRACKS) \
 	$(FIRMWARE_SRC)/sdk_dvd_ac3.h \
 	$(FIRMWARE_SRC)/sdk_dvd_lpcm.h \
 	$(FIRMWARE_SRC)/sdk_media_timeline.h \
@@ -136,7 +137,7 @@ build/dvd_bench: dvd_bench.c $(DVD_FIXTURES) $(MPEG_DEPS)
 TS_DEMUX_SRCS := $(FIRMWARE_SRC)/sdk_dvd_ps.c $(FIRMWARE_SRC)/sdk_dvd_ts.c \
 	$(FIRMWARE_SRC)/sdk_dvd_lpcm.c
 TS_DEMUX_HDRS := $(FIRMWARE_SRC)/sdk_dvd_ps.h $(FIRMWARE_SRC)/sdk_dvd_ts.h \
-	$(FIRMWARE_SRC)/sdk_dvd_lpcm.h
+	$(FIRMWARE_SRC)/sdk_dvd_lpcm.h $(TS_TRACKS)
 TS_FIXTURES := ts_mpeg2_ps_fixture.inc ts_mpeg2_ts_fixture.inc \
 	ts_mpeg2_m2ts_fixture.inc ts_mpeg1_ps_fixture.inc \
 	ts_mpeg1_ts_fixture.inc ts_mpeg2_2a_ps_fixture.inc \

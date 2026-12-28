@@ -28,7 +28,21 @@ a bounded period for each live slot, accumulates samples in `int32_t`, clamps
 the mix once to S16, flushes the completed TX period, and tracks each slot's
 retirement and underrun state. A late, paused, absent, or malformed source
 contributes silence for that period. Its underrun counter changes without
-blocking the other slots.
+blocking the other slots. When another slot fills that period, it plays,
+and a source that was owed audio but held less than a period (neither done
+nor faulted) also gets its `underrun` callback for it: an AAR app ring
+counts it in its underrun word. When no slot fills the period, the frontier
+stays where it is and the callback comes from the frontier restart below.
+
+`audio_fabric_isr_seq()` returns a nonzero period ID during the interrupt
+and zero during main-loop priming. Catch-up snapshots within an interrupt
+see the same ID. The compositor pulls whole periods of
+`rate / 50` source frames. A source whose tail is shorter than a period
+reports itself `done` to have that tail pulled zero-padded. A `done` that
+lasts one snapshot pulls the tail once, and the underrun counter leaves the
+slot alone for that period only. An AAR app ring does this after a sound
+ended and a whole period passed without a write; the details are in the
+[app runtime guide](app-runtime.md#app-interface).
 
 The slot table has four entries.
 
@@ -42,6 +56,8 @@ The slot table has four entries.
 Zorro III provides two direct-ring grants. Zorro II provides one compact grant
 when the generation-2 aperture contract is valid and acknowledged. Older
 Zorro II bitstreams provide no grant map, so acquire returns `UNSUPPORTED`.
+No hardware run of the Zorro II grant is recorded; the fabric was qualified
+on a Zorro III A4000 (see [Hardware results](#hardware-results)).
 
 ## Voice engine slot
 
@@ -56,26 +72,25 @@ counter is the granted lead past the playing frame, and writes them into a
 staging ring of 40 periods that serves as the slot's source ring. A poll
 call renders one period at most. The main loop runs the poll in the branch
 where no Zorro request is pending, and every register access from the 68k
-waits while a render runs; 32 interpolated voices cost about 1.0 ms (mono) to
-1.4 ms (stereo) a period on the card, measured with the `AUDIO_VOICE_BENCH`
-build, and a period with no sounding voice about 2.5 us. Before the mixer ran
-in runs per voice the same load cost 3 to 3.5 ms a period, and a call that
-rendered all eight periods of the lead after an open or a START held the 68k
-for about 24 ms. The main loop calls the poll
-many times in a period, so a short lead is rebuilt within a few loop
-iterations, with Zorro requests served between the periods. The slot goes
-live once the whole lead is staged, because going live primes the TX ring
-from the staged periods up to the fill-ahead. A reset stages one silent
-period inside its critical section and leaves the rest of the lead to the
-poll. A reset before the slot goes live takes back the periods the earlier
-polls staged, and the engine timeline restarts at frame 0 (nothing has been
-played), so the pre-reset voices never sound. Zorro traffic that never
-pauses never reaches the poll's branch, so
-the request branch calls `audio_voice_session_poll_busy()`, which polls when
-2 ms have passed since the last poll. The
-fabric ISR only copies periods out of that ring, as it does for the other
-slots, and the slot's retirement gives the playing frame that clients read.
-The slot produces 48 kHz stereo S16, so it needs no conversion.
+waits while a render runs. On the card, 32 interpolated voices cost about
+1.0 ms (mono) to 1.4 ms (stereo) per period, measured with the
+`AUDIO_VOICE_BENCH` build, and a period with no sounding voice about 2.5 us.
+The main loop calls the poll many times in a period, so a short lead is
+rebuilt within a few loop iterations, with Zorro requests served between the
+periods.
+
+The slot goes live once the full lead is staged, because going live primes
+the TX ring from the staged periods up to the fill-ahead. A reset stages one
+silent period inside its critical section and leaves the rest of the lead to
+the poll. A reset before the slot goes live takes back the periods the
+earlier polls staged, and the engine timeline restarts at frame 0 (nothing
+has been played), so the pre-reset voices never sound. Zorro traffic that
+never pauses never reaches the poll's branch, so the request branch calls
+`audio_voice_session_poll_busy()`, which polls when 2 ms have passed since
+the last poll. The fabric ISR only copies periods out of the staging ring, as
+it does for the other slots, and the slot's retirement gives the playing
+frame that clients read. The slot produces 48 kHz stereo S16, so it needs no
+conversion.
 
 The engine's final stage sums the voices, scales the sums by the Q8.8 master
 gain and clamps them to 16 bits. A `CONFIG`
@@ -86,9 +101,9 @@ result does not depend on how the render splits its periods, and records
 with one stamp apply in ring order, so a `CONFIG` record ahead of the notes
 at the lead stamp takes effect before the first note. The firmware advertises
 the `LIMITER` feature bit after the card timing gate in
-[zz9k-voice.md](../sdk/docs/zz9k-voice.md#limiter-timing); the knee is off
-until a client switches it on, and firmware without the bit still accepts the
-record when a bench build is under test. The
+[zz9k-voice.md](../sdk/docs/zz9k-voice.md#limiter-timing). The knee is off
+until a client switches it on. Firmware that does not advertise the bit still
+accepts the record, so a bench build can be tested. The
 curve and the client contract are in
 [zz9k-voice.md](../sdk/docs/zz9k-voice.md#limiter), and the relation to the
 saturation ceilings is in
@@ -100,10 +115,9 @@ samples (left sample, then right sample) from the session's bank. A frame is
 lengths of START and LOOP are divided into frames, rounding down. A stereo
 voice multiplies its left sample by the left volume and its right sample by
 the right volume, and linear interpolation blends each side with its own
-neighbour. Mono output is the same as before the stereo formats existed. The
-upload DEFINE accepts format numbers 0 to 3 and refuses the rest without
-changing the bank or the sample table. The formats and the rate and pass
-helpers in `zz9k/voice.h` are described in
+neighbour. The upload DEFINE accepts format numbers 0 to 3 and refuses the
+rest without changing the bank or the sample table. The formats and the rate
+and pass helpers in `zz9k/voice.h` are described in
 [zz9k-voice.md](../sdk/docs/zz9k-voice.md).
 
 Each voice reads nearest, linearly or with a four-point cubic. A session
@@ -114,14 +128,13 @@ over. A cubic read overshoots the 16-bit range by up to a quarter, so the
 engine applies a cubic voice's volume in 64-bit arithmetic (or the vector
 equivalent) and, in a chunk that a cubic voice has added to, takes the
 32-bit master product for masters up to 511 instead of 1023; the limiter
-holds a sum beyond its last table node at that node. The nearest and linear
-arithmetic and its output are unchanged. The firmware accepts cubic, `MODE`
-and the default interpolation and advertises the `CUBIC` and `VOICE_INTERP`
-bits (features word 0x8F): 32 voices and a full fade pool rendered in at
-most 4566 us per 20 ms period across the load matrix in
+holds a sum beyond its last table node at that node. The firmware accepts
+cubic, `MODE` and the default interpolation and advertises the `CUBIC` and
+`VOICE_INTERP` bits (features word 0x8F). 32 voices and a full fade pool
+rendered in at most 4566 us per 20 ms period across the load matrix in
 [zz9k-voice.md](../sdk/docs/zz9k-voice.md#cubic-timing), with no late or
 rejected record, underrun or drop. That is a timing result; the cubic output
-has not been listened to. The contract is in
+has not had a listening test. The contract is in
 [zz9k-voice.md](../sdk/docs/zz9k-voice.md#interpolation).
 
 Closing a session detaches the slot, and a reset clears it. Both drop the
@@ -205,7 +218,7 @@ line. The data does not pass through mailbox payloads.
 The audio service advertises 28 opcodes, `0x0500` through `0x051B`. The
 retired copy-submit range `0x050f` through `0x0511` remains reserved, as do
 `0x0501` and `0x0502`. The voice engine opcodes `0x0518` through `0x051B` are
-inside the count, and the voice service flag is set on Zorro III only.
+inside the count, and the voice service flags are set on both buses.
 
 A successful acquire zeroes the ring and control block, publishes a fresh
 generation, and begins in `LEASED`. The slot becomes `ACTIVE` after the first
@@ -250,7 +263,7 @@ between its PCM stores and the index store.
 
 A zero-flags acquire is a 48 kHz stereo S16LE bypass lease. A client can set
 `SDK_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE` and supply a source rate. The
-mailbox currently accepts 8000, 12000, 24000, 32000, 44100, or 48000 Hz.
+mailbox accepts 8000, 12000, 24000, 32000, 44100, or 48000 Hz.
 `SDK_AUDIO_RING_ACQUIRE_FLAG_SOURCE_S16BE` is valid only with the source-rate
 flag.
 
@@ -286,8 +299,8 @@ never needs conversion.
 | `SDK_CAP_AUDIO_FABRIC` | bit 27 | Audio fabric is available |
 | `SDK_SERVICE_FLAG_AUDIO_FABRIC` | bit 22 | Direct-ring audio fabric is available in the audio service |
 | `SDK_SERVICE_FLAG_AUDIO_FABRIC_RATE` | bit 23 | Source-rate leases are available |
-| `SDK_SERVICE_FLAG_AUDIO_VOICE` | bit 28 | Voice engine opcodes are advertised. The firmware sets it on Zorro III; it is not set on Zorro II yet |
-| `SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO` | bit 29 | The voice engine's stereo sample formats are advertised. The firmware sets it on Zorro III with the voice flag; it is not set on Zorro II yet |
+| `SDK_SERVICE_FLAG_AUDIO_VOICE` | bit 28 | Voice engine opcodes are advertised. The firmware sets it on Zorro III and on Zorro II |
+| `SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO` | bit 29 | The voice engine's stereo sample formats are advertised. The firmware sets it on both buses, with the voice flag |
 
 Clients should check the capability and service flags before using the
 opcodes. Firmware that does not recognize the source-rate flag returns
@@ -448,9 +461,9 @@ ends every codec lease decoder and frees its pool memory, on the main loop,
 so no decoder pass is in flight; the ISR never touches the decoder
 backend. The leases and their staged PCM stay until `audio_fabric_reset()`
 runs from `sdk_mailbox_init()` later in the handler, which finds no decoder
-left. Until then a decoder pass does not start and a codec acquire answers
-`EBUSY`; `audio_fabric_reset()` lifts the hold. Core-1 decode backends are
-unchanged. `test/audio/audio_codec_reset_order_test.c` runs a FLAC and a
+left. Until then a decoder pass does not start and a codec acquire returns
+`BUSY`; `audio_fabric_reset()` lifts the hold. Core-1 decode backends are
+not affected. `test/audio/audio_codec_reset_order_test.c` runs a FLAC and a
 Vorbis lease in the lent range through the reset order and the wrong order
 over the real card pool.
 
@@ -465,8 +478,8 @@ make -C ZZ9000_proto.sdk/ZZ9000OS EXTRA_CFLAGS='-DAUDIO_FABRIC_BENCH'
 
 `audio_fabric_bench_poll()` runs from the main loop and prints one aggregate
 block per second. The ISR does not print. The report uses ARM global-timer
-ticks. `COUNTS_PER_SECOND` is half the 666.67 MHz core clock, so two ticks
-equal one CPU cycle.
+ticks. `COUNTS_PER_SECOND` stays at 333,333,343 logical ticks per second
+at every CPU speed. At 667 MHz one tick spans two CPU cycles.
 
 | Report row | Measured region |
 | --- | --- |
@@ -490,9 +503,10 @@ conversion slots.
 ## Hardware results
 
 One bench session on 2026-08-28 (PAL A4000, R1 card) qualified the fabric.
-It ran before #110 moved lease rate conversion out of the ISR. Every row ran
-with core-1 MP3 decode and a full-screen RTG window drag in progress. The
-per-stage timing blocks were not kept, so the results are pass/fail only.
+That firmware still converted lease rates in the ISR; current firmware
+converts them on the main loop. Every row ran with core-1 MP3 decode and a
+full-screen RTG window drag in progress. The per-stage timing blocks were not
+kept, so the results are pass/fail only.
 
 | Row | Producers | Result |
 | --- | --- | --- |
@@ -508,7 +522,7 @@ The same session passed these checks:
 - Rapid acquire, feed and release cycles left at most one residual period per
   release.
 - A warm reset with two producers active left no stale audio, and handles
-  from before the reset no longer validated.
+  from before the reset failed validation.
 - Framed state reads through `zz9k-fabriclease`, without ZZTop, were
   self-consistent.
 
@@ -524,14 +538,14 @@ RATE=96000 RAMP=256 GAIN=65535 CHURN GROUPS=32 LIMITER INTERP=linear LOWLAT`
 about 5 s into the movie. The pump, the media session and the voice slot
 shared the compositor, and the fill-ahead went from 6 periods to 2 and back.
 
-Before the owner check in `CLIENT_RELEASE`, the movie stopped at 19.44 s
-(933120 of 1440000 audio frames) when the voice tool exited and closed
-`zz9k.library`. The release stopped the media pump of a session the tool did
-not own. The movie then held its next picture until it was interrupted. With
-the check, the pump stays bound and the movie ran on after the voice tool
-exited.
+`CLIENT_RELEASE` releases only the sessions of the calling client, so the
+voice tool exiting and closing `zz9k.library` leaves ZZPlay's media pump
+bound. Without that check the release stopped the pump of a session the tool
+did not own: the movie stopped at 19.44 s (933120 of 1440000 audio frames)
+and held its next picture until it was interrupted. With the check the movie
+ran to the end:
 
-| Measure | Result with the check |
+| Measure | Result |
 | --- | --- |
 | ZZPlay wall time | 30306 ms, normal end of file |
 | Pictures | 750 decoded, 477 presented, 273 discarded |
@@ -541,19 +555,13 @@ exited.
 | Voice session | late counter 240 voice records, 0 rejected, 0 underruns, 0 dropped |
 | Voice host pacing | largest wait 67876 us against 5000 us asked, first late at 3.224 s |
 
-The release fix removes the freeze. It does not qualify the combination:
-the same movie plays 750 pictures with no discards when it runs alone, and
-with the 32-voice low-latency load running, 273 pictures were discarded and
-the voice late counter read 240 records. That counts late voice records, not
-late periods: with `CHURN GROUPS=32` and `RAMP=256` one 20 ms producer period
-carries 240 records, and the first late record was one such window. The cause
-of the late pictures and records is not established. The voice host waits of
-up to 67876 us fit the mailbox and main-loop stalls that are already open.
+This run does not qualify the combination. The same movie plays 750 pictures
+with no discards when it runs alone; with the 32-voice low-latency load
+running, 273 pictures were discarded and the voice late counter read 240
+records. That counts late voice records, not late periods: with
+`CHURN GROUPS=32` and `RAMP=256` one 20 ms producer period carries 240
+records, and the first late record was one such window. The cause of the
+late pictures and records is not established. The voice host waits of up to
+67876 us fit the known mailbox and main-loop stalls that are still open.
 Qualifying ZZPlay beside this voice load stays an open item until a run
 presents all pictures with a late counter of 0.
-
-## History
-
-| Earlier ABI state | Current rule | Reason retained in the ABI |
-| --- | --- | --- |
-| Copy-submit lease transport used `0x050f` through `0x0511`. | Those values remain reserved. Direct-ring operations start at `0x0512`. | Existing opcode values remain stable. |

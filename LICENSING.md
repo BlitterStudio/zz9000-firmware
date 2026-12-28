@@ -68,13 +68,13 @@ The fetched copy in `sdk/aar/` is not part of this repository.
 shell and the image probe in `client/src/`, plus `loader/aar_image.c`, of that
 repository (MIT, with the `client/include` headers and `client/fd/aar_lib.fd`
 that programs compile against), and the ZZ9000 platform layer,
-`sdk/amiga/src/aar_zz9000.[ch]`, which includes the private wire `zzapp_proto.h` and stays
-GPL-3.0-or-later. The linked `Libs/aar.library` binary is therefore
-GPL-3.0-or-later. A program that opens it with `OpenLibrary()` and calls its
-vectors through the MIT headers is covered by the same additional permission
-as `zz9k.library` (above): it can use any licence. The packaged SDK
-ships the aar headers and fd file under the MIT licence
-(`Developer/LICENSE-MIT.txt`).
+`sdk/amiga/src/aar_zz9000.[ch]`, which includes the private wire
+`zzapp_proto.h` and stays GPL-3.0-or-later. The linked `Libs/aar.library`
+binary is therefore GPL-3.0-or-later. A program that opens it with
+`OpenLibrary()` and calls its vectors through the MIT headers is covered by
+the same additional permission as `zz9k.library` (above): it can use any
+licence. The packaged SDK ships the aar headers and fd file under the MIT
+licence (`Developer/LICENSE-MIT.txt`).
 
 `aar-run`, the reference launcher, and `libaarserve.a`, the serving loop it is
 built on, are MIT. The SDK build compiles them from `client/run` and

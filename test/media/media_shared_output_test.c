@@ -157,6 +157,40 @@ void overlay_path_snapshot(uint32_t session, struct overlay_path_info *out)
 	(void)session;
 }
 
+/* The write-back of a finished slot: what the mapping answers, and the calls
+ * made. The query itself is covered by test/mmu. */
+struct range_calls {
+	uintptr_t address;
+	uint32_t length;
+	unsigned calls;
+};
+
+static int slot_write_back;
+static struct range_calls asked, cleaned, flushed;
+
+static void note(struct range_calls *r, uintptr_t address, uint32_t length)
+{
+	r->address = address;
+	r->length = length;
+	r->calls++;
+}
+
+int mmu_range_is_write_back(uintptr_t addr, uint32_t length)
+{
+	note(&asked, addr, length);
+	return slot_write_back;
+}
+
+void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length)
+{
+	note(&cleaned, (uintptr_t)address, length);
+}
+
+void l2_maint_dcache_flush_range(intptr_t address, uint32_t length)
+{
+	note(&flushed, (uintptr_t)address, length);
+}
+
 /* Platform seams of the card pool, which holds the layer's memory. */
 int smp_cpu_id(void) { return 0; }
 uint32_t smp_local_irq_save(void) { return 0U; }
@@ -624,6 +658,24 @@ static void test_run_output(void)
 	CHECK(picture[0] == 0xff && picture[1] == 0xff);
 	CHECK(picture[2 * 64 * 32 - 1] == 0xff);
 	CHECK(picture[2 * 64 * 32] == 0U); /* nothing written past the picture */
+	/* the whole slot is written back: cleaned where the mapping is
+	 * write-back, flushed where the PL310 may hold lines the store never
+	 * updated */
+	slot_write_back = 1;
+	memset(&asked, 0, sizeof(asked));
+	memset(&cleaned, 0, sizeof(cleaned));
+	memset(&flushed, 0, sizeof(flushed));
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	CHECK(asked.address == (uintptr_t)picture && asked.length == 128U * 32U);
+	CHECK(cleaned.calls == 1U && cleaned.address == (uintptr_t)picture &&
+	      cleaned.length == 128U * 32U);
+	CHECK(flushed.calls == 0U);
+	slot_write_back = 0;
+	memset(&cleaned, 0, sizeof(cleaned));
+	CHECK(sdk_media_session_run_output(&job, &elapsed) == SDK_STATUS_OK);
+	CHECK(flushed.calls == 1U && flushed.address == (uintptr_t)picture &&
+	      flushed.length == 128U * 32U);
+	CHECK(cleaned.calls == 0U);
 	/* no held decoder frame: BAD_HANDLE, and the elapsed time stays zero */
 	direct_frame_valid = 0;
 	CHECK(sdk_media_session_run_output(&job, &elapsed) ==

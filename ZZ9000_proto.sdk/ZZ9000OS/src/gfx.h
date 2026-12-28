@@ -40,6 +40,22 @@ typedef struct {
 
 void video_formatter_write(uint32_t data, uint16_t op);
 void handle_blitter_dma_op(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+int blitter_stats_control(uint16_t zdata);
+/* Operations queued for drawing after their acknowledge (blit_queue.h,
+ * REG_ZZ_BLITTER_ASYNC). submit takes a REG_ZZ_BLITTER_DMA_OP write: 1 when
+ * queued, 0 when the caller draws it now (the queue is empty by then).
+ * run_after_ack, drain and drain_status return 0 when nothing was drawn. */
+int blitter_queue_submit(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+int blitter_queue_pending(void);
+int blitter_queue_run_after_ack(struct ZZ_VIDEO_STATE* vs, int bitmap_work,
+		int (*request_pending)(void));
+int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs);
+int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
+		uint32_t (*sample)(void));
+void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
+uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs);
+/* Amiga reset: off again, queue emptied. */
+void blitter_async_reset(void);
 void handle_acc_op(uint16_t zdata);
 /* Allocation-clear protocol latch (dma_acc.c): 1 after the driver
  * wrote REG_ZZ_ALLOC_CLEAR_PROTOCOL with the token, which is the only
@@ -66,6 +82,14 @@ void fill_rect_solid(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 
 void copy_rect(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t mask);
 void copy_rect_nomask(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint8_t draw_mode);
+/* Source pixels equal to key are not copied (OP_COPYRECT_TRANSPARENT,
+ * docs/transparent-blit.md). */
+void copy_rect_transparent(uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h, uint16_t rect_sx, uint16_t rect_sy, uint32_t color_format, uint32_t* sp_src, uint32_t src_pitch, uint32_t key);
+
+/* Value of ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE: how copy_rect_nomask moves
+ * overlapping MINTERM_SRC copies. Change it when the speed of that path
+ * changes enough for an RTG driver to choose differently. */
+#define ZZ_SCROLL_COPY_PROFILE 1U
 
 void template_fill_rect(uint32_t color_format, uint16_t rect_x1, uint16_t rect_y1, uint16_t w, uint16_t h,
 	uint8_t draw_mode, uint8_t mask, uint32_t fg_color, uint32_t bg_color,
@@ -167,10 +191,6 @@ enum gfx_minterm_modes {
 	((uint16_t *)dp)[x + a] = (((uint16_t *)dp)[x + a] & (uint16_t)~color_mask) | (fg_color & color_mask);
 #define SET_FG_PIXEL32_MASK(a) \
 	dp[x + a] = (dp[x + a] & ~color_mask) | (fg_color & color_mask);
-#define SET_PIXEL16_MASKED(d, v) \
-	((uint16_t *)(d))[x] = (((uint16_t *)(d))[x] & (uint16_t)~color_mask) | ((uint16_t)(v) & (uint16_t)color_mask);
-#define SET_PIXEL32_MASKED(d, v) \
-	((uint32_t *)(d))[x] = (((uint32_t *)(d))[x] & ~color_mask) | ((uint32_t)(v) & color_mask);
 
 #define SET_FG_PIXEL \
 	switch (color_format) { \
@@ -494,119 +514,6 @@ enum gfx_minterm_modes {
 			d |= (s & mask); break; \
 	}
 
-#define HANDLE_MINTERM_PIXEL_16_32(s, d) \
-	switch (draw_mode) { \
-		case MINTERM_NOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= ~(((uint16_t *)d)[x]); \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= ~(((uint32_t *)d)[x]); \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_ONLYDST: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] = ((uint16_t *)d)[x] & ~(s); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] = ((uint32_t *)d)[x] & ~(s); break; \
-			} break; \
-		case MINTERM_ONLYSRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= (((uint16_t *)d)[x] ^ 0xFFFF); \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= (((uint32_t *)d)[x] ^ 0x00FFFFFF); \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_INVERT: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= 0xFFFF; break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= 0x00FFFFFF; break; \
-			} break; \
-		case MINTERM_EOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= s; break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= s; break; \
-			} break; \
-		case MINTERM_NAND: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s = ~(((uint16_t *)d)[x] | ~(s)) & color_mask; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s = ~(((uint32_t *)d)[x] | ~(s)) & color_mask; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_AND: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s &= ((uint16_t *)d)[x]; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s &= ((uint32_t *)d)[x]; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_NEOR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] ^= (~s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] ^= (~s & color_mask); break; \
-			} break; \
-		case MINTERM_DST: /* This one does nothing. */ \
-			return; break; \
-		case MINTERM_NOTONLYSRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] |= (s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] |= (s & color_mask); break; \
-			} break; \
-		case MINTERM_NOTSRC: \
-		case MINTERM_SRC: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_NOTONLYDST: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					s = ~(((uint16_t *)d)[x] & s) & color_mask; \
-					SET_PIXEL16_MASKED(d, s); break; \
-				case MNTVA_COLOR_32BIT: \
-					s = ~(((uint32_t *)d)[x] & s) & color_mask; \
-					SET_PIXEL32_MASKED(d, s); break; \
-			} break; \
-		case MINTERM_OR: \
-			switch (color_format) { \
-				case MNTVA_COLOR_16BIT565: \
-				case MNTVA_COLOR_15BIT: \
-					((uint16_t *)d)[x] |= (s & color_mask); break; \
-				case MNTVA_COLOR_32BIT: \
-					((uint32_t *)d)[x] |= (s & color_mask); break; \
-			} break; \
-	}
-
 /* pack scoped to this struct only: the old bare #pragma pack(4) leaked
  * into every header included after gfx.h - fatally so for the Xilinx
  * VDMA structs, which then disagreed with the BSP library layout.
@@ -654,11 +561,42 @@ enum gfx_dma_op {
    * Clients check ZZ_CONFIG_KEY_P2D_MASK first: older firmware ignores
    * the opcode and draws nothing. */
   OP_P2D_MASK,
+  /* OP_COPYRECT_NOMASK that skips source pixels of one colour
+   * (docs/transparent-blit.md). Clients check
+   * ZZ_CONFIG_KEY_TRANSPARENT_BLIT first. */
+  OP_COPYRECT_TRANSPARENT,
   OP_NUM,
 };
 
 /* Value of ZZ_CONFIG_KEY_P2D_MASK: the OP_P2D_MASK layout revision. */
 #define ZZ_P2D_MASK_ABI 1U
+/* Value of ZZ_CONFIG_KEY_TRANSPARENT_BLIT. */
+#define ZZ_TRANSPARENT_BLIT_ABI 1U
+
+/* Pixels in the rectangle of one operation, for the [blit] statistics; 0 for
+ * operations without one. data is in ARM byte order, as the drawing code
+ * leaves it. Planar and YUV writes carry the destination in x[1], y[1] and
+ * the size in x[2], y[2]; the others carry the size in x[1], y[1]. */
+static inline uint32_t blitter_op_area(uint16_t op, const struct GFXData *data)
+{
+  switch (op) {
+  case OP_FILLRECT:
+  case OP_INVERTRECT:
+  case OP_COPYRECT:
+  case OP_COPYRECT_NOMASK:
+  case OP_COPYRECT_TRANSPARENT:
+  case OP_RECT_TEMPLATE:
+  case OP_RECT_PATTERN:
+    return (uint32_t)data->x[1] * data->y[1];
+  case OP_P2C:
+  case OP_P2D:
+  case OP_P2D_MASK:
+  case OP_WRITE_YUV:
+    return (uint32_t)data->x[2] * data->y[2];
+  default:
+    return 0;
+  }
+}
 
 enum gfx_acc_op {
   ACC_OP_NONE,
@@ -708,5 +646,11 @@ enum yuv422_variant {
   YUV422_VARIANT_PAPC,  /* RGBFB_YUV422PAPC: V U Y1 Y0 */
   YUV422_VARIANT_NUM,
 };
+
+/* OP_VIDEO_OVERLAY source layout for RGBFB_YUV420P: three byte planes.
+ * offset[1] and pitch[1] describe the Y plane, u32_user[2] and u32_user[3]
+ * are the offsets of the U and V planes, whose pitch is half of pitch[1].
+ * Kept apart from yuv422_variant: the formatter never sees this value. */
+#define OVERLAY_SOURCE_YUV420P 8
 
 #endif /* ZZ_GFX_H */

@@ -17,15 +17,11 @@
 #include <string.h>
 
 #ifndef SDK_VIDEO_HOST_TEST
-#include "sdk_compression.h"
-#include "sdk_decode_reclaim.h"
+#include <stdlib.h>
 #include "sdk_vorbis_alloc.h"
-#ifdef SDK_VIDEO_WEBM_MODULE
 #include "webm_module_alloc.h"
-#endif
-#include "zzm_runtime.h"
-#define WEBM_ALLOC(n) sdk_decode_heap_alloc(n)
-#define WEBM_FREE(p) sdk_decode_heap_free(p)
+#define WEBM_ALLOC(n) malloc(n)
+#define WEBM_FREE(p) free(p)
 #else
 #include <stdlib.h>
 #define WEBM_ALLOC(n) malloc(n)
@@ -46,12 +42,6 @@
  * of the 1080p60 test clip and covers the 200 ms audio read-ahead at
  * 10 Mbit/s; a demux waiting inside a larger element takes what fits. */
 #define WEBM_INPUT_AHEAD (256U * 1024U)
-/* Blocks of 2 MB or more (1080p VP9 frames) get their own regions; the
- * rest of the decoder shares 4 MB ones. */
-#define WEBM_HEAP_REGION (4U * 1024U * 1024U)
-/* 1080p VP9 measured on host: 21 MB live for a typical libvpx stream
- * (5 of libvpx's 12 frame buffers); all 12 in use is about 46 MB. */
-#define WEBM_HEAP_LIMIT (64U * 1024U * 1024U)
 #define WEBM_PCM_ANCHORS 128U
 #define WEBM_SKIP_BUDGET 128U
 #define WEBM_HELD_AUDIO (8U * 1024U)
@@ -145,13 +135,9 @@ struct sdk_video_webm {
 #ifndef SDK_VIDEO_HOST_TEST
 static void heap_select(struct sdk_video_webm *d)
 {
+	webm_module_set_owner(d->pool_owner);
 	if (!d->heap_inited) {
-#ifdef SDK_VIDEO_WEBM_MODULE
 		webm_module_heap_init(&d->heap, d->pool_owner);
-#else
-		sdk_vorbis_heap_init(&d->heap, WEBM_HEAP_REGION, WEBM_HEAP_LIMIT,
-		                     d->pool_owner);
-#endif
 		d->heap_inited = 1U;
 	}
 	sdk_vorbis_heap_select(&d->heap, &d->alloc_fail);
@@ -776,9 +762,12 @@ static int fill_video(struct sdk_video_webm *d, const struct webm_block *blk,
 
 static void *webm_create(uint32_t codec, uint32_t pool_owner)
 {
-	struct sdk_video_webm *d =
-		(struct sdk_video_webm *)WEBM_ALLOC(sizeof(*d));
+	struct sdk_video_webm *d;
 
+#ifndef SDK_VIDEO_HOST_TEST
+	webm_module_set_owner(pool_owner);
+#endif
+	d = (struct sdk_video_webm *)WEBM_ALLOC(sizeof(*d));
 	if (!d)
 		return 0;
 	memset(d, 0, sizeof(*d));

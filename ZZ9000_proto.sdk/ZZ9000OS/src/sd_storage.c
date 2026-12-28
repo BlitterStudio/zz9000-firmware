@@ -16,6 +16,8 @@
 #include <ff.h>
 #include <diskio.h>
 #include "xil_cache.h"
+#include "block_store.h"
+#include "fat_extent.h"
 #include "sd_activity_led.h"
 #include "sd_storage.h"
 #include "zz_config.h"
@@ -63,13 +65,8 @@ static uint32_t hdf_capacity_blocks = 0;
  * mapped (FAT12, corrupt chain, or more extents than the table) we
  * fall back to the old FatFs path. */
 #define HDF_MAX_EXTENTS 1024
-struct hdf_extent {
-    uint32_t vblock;  /* first logical 512-byte block of this extent */
-    uint32_t lba;     /* physical sector on the SD card */
-    uint32_t count;   /* extent length in sectors */
-};
-static struct hdf_extent hdf_extents[HDF_MAX_EXTENTS];
-static uint32_t hdf_extent_count = 0;
+static struct fat_extent hdf_extents[HDF_MAX_EXTENTS];
+static struct fat_extent_map hdf_map = { hdf_extents, HDF_MAX_EXTENTS, 0, 0 };
 static uint8_t  hdf_pdrv = 0;
 static int      hdf_raw = 0;
 
@@ -78,104 +75,42 @@ static int      hdf_raw = 0;
 #define FAT_WIN_SECTORS 32
 static uint8_t fat_win[FAT_WIN_SECTORS * SD_BLOCK_SIZE] __attribute__((aligned(32)));
 
-static int fat_next(FATFS *fs, uint32_t fat_win_state[2], uint32_t clst, uint32_t *next) {
-    uint32_t entry_bytes = (fs->fs_type == FS_FAT32) ? 4 : 2;
-    uint32_t byte_off = clst * entry_bytes;
-    uint32_t sect = fs->fatbase + byte_off / SD_BLOCK_SIZE;
-    uint32_t win_sect = fat_win_state[0];
-    uint32_t win_count = fat_win_state[1];
-
-    if (win_count == 0 || sect < win_sect || sect >= win_sect + win_count) {
-        uint32_t fat_end = fs->fatbase + fs->fsize;
-        uint32_t n = FAT_WIN_SECTORS;
-        if (sect >= fat_end) return -1;
-        if (sect + n > fat_end) n = fat_end - sect;
-        if (disk_read(fs->pdrv, fat_win, sect, n) != RES_OK) return -1;
-        fat_win_state[0] = win_sect = sect;
-        fat_win_state[1] = win_count = n;
-    }
-
-    const uint8_t *p = fat_win + (sect - win_sect) * SD_BLOCK_SIZE
-                     + (byte_off % SD_BLOCK_SIZE);
-    if (fs->fs_type == FS_FAT32) {
-        *next = ((uint32_t)p[0] | (uint32_t)p[1] << 8 |
-                 (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24) & 0x0FFFFFFF;
-    } else {
-        *next = (uint32_t)p[0] | (uint32_t)p[1] << 8;
-    }
-    return 0;
-}
-
-static int hdf_push_extent(FATFS *fs, uint32_t run_first, uint32_t run_len,
-                           uint32_t *covered) {
-    if (hdf_extent_count >= HDF_MAX_EXTENTS) return -1;
-    struct hdf_extent *e = &hdf_extents[hdf_extent_count++];
-    e->vblock = *covered;
-    e->lba = fs->database + (run_first - 2) * fs->csize;
-    e->count = run_len * fs->csize;
-    *covered += e->count;
-    return 0;
+static int fat_read(void *ctx, uint8_t *buf, uint32_t lba, uint32_t count) {
+    return disk_read(*(const uint8_t *)ctx, buf, lba, count) == RES_OK ? 0 : -1;
 }
 
 static int hdf_build_extent_map(void) {
     FATFS *fs = hdf_file.obj.fs;
-    uint32_t fat_win_state[2] = {0, 0};
+    struct fat_geometry geo;
 
-    hdf_extent_count = 0;
-
-    if (fs->fs_type != FS_FAT16 && fs->fs_type != FS_FAT32) return -1;
-
-    uint32_t clst = hdf_file.obj.sclust;
-    if (clst < 2 || clst >= fs->n_fatent) return -1;
-
-    uint32_t covered = 0;      /* logical sectors mapped so far */
-    uint32_t run_first = clst; /* first cluster of the current run */
-    uint32_t run_len = 1;      /* clusters in the current run */
-
-    while (covered + run_len * fs->csize < hdf_capacity_blocks) {
-        uint32_t next;
-        if (fat_next(fs, fat_win_state, clst, &next)) return -1;
-        if (next == clst + 1 && next < fs->n_fatent) {
-            run_len++;
-            clst = next;
-            continue;
-        }
-        if (hdf_push_extent(fs, run_first, run_len, &covered)) return -1;
-        /* Chain must continue — the file size says more clusters follow. */
-        if (next < 2 || next >= fs->n_fatent) return -1;
-        run_first = next;
-        run_len = 1;
-        clst = next;
-    }
-    if (hdf_push_extent(fs, run_first, run_len, &covered)) return -1;
-
+    geo.fat_bits = fs->fs_type == FS_FAT32 ? 32 : fs->fs_type == FS_FAT16 ? 16 : 0;
+    geo.fatbase = fs->fatbase;
+    geo.fsize = fs->fsize;
+    geo.n_fatent = fs->n_fatent;
+    geo.database = fs->database;
+    geo.csize = fs->csize;
     hdf_pdrv = fs->pdrv;
-    return 0;
+    return fat_extent_build(&hdf_map, &geo, hdf_file.obj.sclust,
+                            hdf_capacity_blocks, fat_win, FAT_WIN_SECTORS,
+                            fat_read, &hdf_pdrv);
 }
 
 static uint32_t hdf_raw_io(uint32_t block, uint32_t num_blocks, uint8_t *buffer,
                            int is_write) {
     while (num_blocks) {
-        /* Binary search for the extent containing `block` (extents are
-         * sorted by vblock and cover the whole HDF). */
-        uint32_t lo = 0, hi = hdf_extent_count - 1;
-        while (lo < hi) {
-            uint32_t mid = (lo + hi + 1) / 2;
-            if (hdf_extents[mid].vblock <= block) lo = mid; else hi = mid - 1;
-        }
-        struct hdf_extent *e = &hdf_extents[lo];
-        uint32_t off = block - e->vblock;
-        uint32_t n = e->count - off;
-        if (n > num_blocks) n = num_blocks;
+        uint32_t lba;
+        uint32_t n = fat_extent_run(&hdf_map, block, num_blocks, &lba);
 
+        if (n == 0)
+            return 0xFC;
         DRESULT dr = is_write
-            ? disk_write(hdf_pdrv, buffer, e->lba + off, n)
-            : disk_read(hdf_pdrv, buffer, e->lba + off, n);
+            ? disk_write(hdf_pdrv, buffer, lba, n)
+            : disk_read(hdf_pdrv, buffer, lba, n);
         if (dr != RES_OK) {
             printf("[SD] raw %s(block=%lu count=%lu lba=%lu) failed: %d\n",
                    is_write ? "write" : "read",
                    (unsigned long)block, (unsigned long)n,
-                   (unsigned long)(e->lba + off), (int)dr);
+                   (unsigned long)lba, (int)dr);
             return 0xFD;
         }
         block += n;
@@ -195,6 +130,7 @@ int sd_storage_init(void) {
     hdf_read_only = 0;
     hdf_raw = 0;
     hdf_capacity_blocks = 0;
+    block_store_attach(NULL, 0);
 
     fr = f_mount(&fatfs, HDF_VOLUME "/", 1);
     if (fr != FR_OK) {
@@ -202,6 +138,9 @@ int sd_storage_init(void) {
                HDF_VOLUME, (int)fr);
         return -1;
     }
+    /* AAR block stores share the volume; the HDF's cluster, once known,
+     * keeps them from ever reaching it. */
+    block_store_attach(&fatfs, 0);
 
     const char *path = hdf_path();
     if (!path) {
@@ -233,6 +172,7 @@ int sd_storage_init(void) {
 
     hdf_capacity_blocks = (uint32_t)(size_bytes / SD_BLOCK_SIZE);
     hdf_open = 1;
+    block_store_attach(&fatfs, hdf_file.obj.sclust);
 
     printf("[SD] HDF %s mapped, %lu blocks (%lu MB)\n",
            path,
@@ -242,7 +182,7 @@ int sd_storage_init(void) {
     if (hdf_build_extent_map() == 0) {
         hdf_raw = 1;
         printf("[SD] HDF extent map: %lu extent(s), raw block I/O enabled\n",
-               (unsigned long)hdf_extent_count);
+               (unsigned long)hdf_map.count);
     } else {
         printf("[SD] HDF not extent-mappable (FAT12/fragmented/corrupt chain), "
                "using FatFs I/O — expect degraded speed. Re-copying the HDF "

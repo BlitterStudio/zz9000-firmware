@@ -20,8 +20,6 @@ static void test_high_speed_cadence(void)
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 4, 0,
                                     0, 0, &plan));
     assert(plan.interval_microframes == 4);
-    assert(!ehci_periodic_use_software_poll(
-        EHCI_PERIODIC_SPEED_HIGH, &plan));
     assert(plan.start_mask == 0x11);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 32768, 0,
@@ -33,10 +31,6 @@ static void test_high_speed_cadence(void)
     assert(ehci_periodic_frame_due(&plan, 0));
     assert(!ehci_periodic_frame_due(&plan, 1));
     assert(plan.start_mask == 0x01);
-    assert(ehci_periodic_use_software_poll(
-        EHCI_PERIODIC_SPEED_HIGH, &plan));
-    assert(!ehci_periodic_use_software_poll(
-        EHCI_PERIODIC_SPEED_FULL, &plan));
     assert(!ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 3, 0,
                                      0, 0, &plan));
 
@@ -46,30 +40,33 @@ static void test_high_speed_cadence(void)
     assert(!ehci_periodic_frame_due(&plan, 0));
 }
 
-static void test_software_poll_reserves_every_frame(void)
+static void test_bandwidth_plan_follows_the_frame_list(void)
 {
     struct ehci_periodic_plan plan;
 
-    assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 16, 0,
+    /* A sparse high-speed endpoint is reserved in the frames it is
+     * polled in, like any other persistent queue. */
+    assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 128, 0,
                                     0, 0, &plan));
-    assert(plan.frame_interval == 2);
-    ehci_periodic_prepare_bandwidth_plan(
-        EHCI_PERIODIC_SPEED_HIGH, &plan);
-    assert(plan.frame_interval == 1);
-    assert(plan.frame_phase == 0);
+    assert(plan.frame_interval == 16);
+    assert(plan.start_mask == 0x01);
+    ehci_periodic_prepare_bandwidth_plan(&plan);
+    assert(plan.frame_interval == 16);
     assert(ehci_periodic_frame_due(&plan, 0));
-    assert(ehci_periodic_frame_due(&plan, 1));
+    assert(!ehci_periodic_frame_due(&plan, 1));
+    assert(ehci_periodic_frame_due(&plan, 16));
 
-    assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 8192, 0,
+    /* Longer than the frame list: polled once per list. */
+    assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 32768, 0,
                                     0, 0, &plan));
-    ehci_periodic_prepare_bandwidth_plan(
-        EHCI_PERIODIC_SPEED_HIGH, &plan);
-    assert(plan.frame_interval == 1);
+    plan.frame_phase = 1030;
+    ehci_periodic_prepare_bandwidth_plan(&plan);
+    assert(plan.frame_interval == 1024);
+    assert(plan.frame_phase == 6);
 
     assert(ehci_periodic_build_plan(EHCI_PERIODIC_SPEED_HIGH, 8, 0,
                                     0, 0, &plan));
-    ehci_periodic_prepare_bandwidth_plan(
-        EHCI_PERIODIC_SPEED_HIGH, &plan);
+    ehci_periodic_prepare_bandwidth_plan(&plan);
     assert(plan.frame_interval == 1);
 }
 
@@ -109,12 +106,6 @@ static void test_split_masks(void)
                                     0, 1, &plan));
     assert(plan.start_mask == 0x01);
     assert(plan.complete_mask == 0x1c);
-}
-
-static void test_transient_buffer_retirement(void)
-{
-    assert(ehci_periodic_buffer_reclaimable(0));
-    assert(!ehci_periodic_buffer_reclaimable(1));
 }
 
 static void test_missed_microframe_is_retryable_not_crc(void)
@@ -213,10 +204,9 @@ static void test_hub_change_retires_only_matching_split_children(void)
 int main(void)
 {
     test_high_speed_cadence();
-    test_software_poll_reserves_every_frame();
+    test_bandwidth_plan_follows_the_frame_list();
     test_legacy_high_speed_interval_exponent();
     test_split_masks();
-    test_transient_buffer_retirement();
     test_missed_microframe_is_retryable_not_crc();
     test_idle_active_masks_split_state();
     test_ready_ring_wrap_and_no_overwrite();

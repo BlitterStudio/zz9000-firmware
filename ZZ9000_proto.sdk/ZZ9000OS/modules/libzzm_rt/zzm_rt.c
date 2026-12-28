@@ -206,6 +206,16 @@ void zzm_rt_dcache_invalidate(uint32_t address, uint32_t length)
         (void)cache->dcache_invalidate_owned(zzm_rt_card_owner(), address,
                                              length);
 }
+int zzm_rt_dcache_flush(uint32_t address, uint32_t length)
+{
+    if (cache && cache->size >=
+            offsetof(zzm_cache_service_t, dcache_flush) +
+            sizeof(cache->dcache_flush) &&
+        cache->dcache_flush)
+        return cache->dcache_flush(address, length);
+    return 0;
+}
+
 int zzm_rt_dcache_clean_owned(uint32_t owner, uint32_t address, uint32_t length)
 {
     if (cache && cache->size >=
@@ -292,6 +302,12 @@ void *memalign(size_t alignment, size_t bytes)
 {
     return zzm_rt_memalign_attr(alignment, bytes, ZZM_MEMORY_ATTR_NONE);
 }
+
+/* libc's setjmp carries unwind tables that name this routine. The module linker
+ * script discards the tables, so nothing calls it; without it libgcc's
+ * unwinder would be linked in. */
+void __aeabi_unwind_cpp_pr0(void);
+void __aeabi_unwind_cpp_pr0(void) { }
 
 void *malloc(size_t bytes) { return memalign(sizeof(void *), bytes); }
 

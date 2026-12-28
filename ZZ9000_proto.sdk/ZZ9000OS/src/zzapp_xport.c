@@ -7,6 +7,7 @@
  */
 
 #include <string.h>
+#include <aar/debug.h>
 
 #include "zzapp_xport.h"
 
@@ -426,7 +427,7 @@ int zzapp_xport_data_reserve(zzapp_rec_t *rec, uint32_t bytes,
 	zzapp_xport_buf_t cur;
 	int have;
 
-	if (!is_live(rec) || bytes == 0U || bytes > ZZAPP_XPORT_DATA_MAX)
+	if (!is_live(rec) || bytes == 0U || bytes > ZZAPP_XPORT_FILE_DATA_MAX)
 		return AAR_E_INVAL;
 	have = block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &cur);
 	/* An abandoned request may still be reading or writing the block: it
@@ -442,6 +443,29 @@ int zzapp_xport_data_reserve(zzapp_rec_t *rec, uint32_t bytes,
 	if (block_return(rec, ZZAPP_XPORT_BLOCK_DATA) != 0)
 		return AAR_E_IO;
 	return zzapp_xport_block_alloc(rec, ZZAPP_XPORT_BLOCK_DATA, bytes, out);
+}
+
+int zzapp_xport_data_reserve_upto(zzapp_rec_t *rec, uint32_t bytes,
+				  zzapp_xport_buf_t *out)
+{
+	int rc = zzapp_xport_data_reserve(rec, bytes, out);
+
+	while (rc == AAR_E_NOMEM && bytes > ZZAPP_XPORT_DATA_MAX) {
+		bytes = round_step(bytes / 2U);
+		if (bytes < ZZAPP_XPORT_DATA_MAX)
+			bytes = ZZAPP_XPORT_DATA_MAX;
+		rc = zzapp_xport_data_reserve(rec, bytes, out);
+	}
+	return rc;
+}
+
+void zzapp_xport_data_trim(zzapp_rec_t *rec)
+{
+	zzapp_xport_buf_t cur;
+
+	if (is_live(rec) && block_get(rec, ZZAPP_XPORT_BLOCK_DATA, &cur) &&
+	    cur.bytes > ZZAPP_XPORT_DATA_MAX)
+		(void)zzapp_xport_block_free(rec, ZZAPP_XPORT_BLOCK_DATA);
 }
 
 int zzapp_xport_service_area(zzapp_rec_t *rec, zzapp_xport_area_t area,
@@ -535,6 +559,7 @@ uint32_t zzapp_xport_admit(zzapp_rec_t *rec)
 	x->next_id = 1U;
 	aar_put_be32(cb + AAR_CB_STATE, AAR_STATE_CLAIMED);
 	aar_put_be32(cb + AAR_CB_SHARED_USED_LO, x->shared_used);
+	be32_publish(cb + AAR_CB_DBG_VERSION, AAR_DBG_VERSION_A32);
 	/* The block is complete before the record, and with it the token, is
 	 * published. */
 	run_release();

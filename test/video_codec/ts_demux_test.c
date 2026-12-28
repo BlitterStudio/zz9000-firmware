@@ -1569,6 +1569,158 @@ static int test_split_header_damage(void)
 	return 0;
 }
 
+/* FFmpeg's -mpegts_m2ts_mode 1 lists MPEG-1 video and MP2 as private data
+ * (0x06) in an HDMV program, so only the PES payload tells what they are. */
+#define BD_V_PID 0x1011U
+#define BD_A_PID 0x1100U
+
+static const uint8_t mpeg_sequence[] = {0x00U, 0x00U, 0x01U, 0xb3U,
+                                        0x16U, 0x01U, 0x20U, 0x13U,
+                                        0xffU, 0xffU, 0xe0U, 0x48U};
+static const uint8_t mpeg_picture[] = {0x00U, 0x00U, 0x01U, 0x00U};
+static const uint8_t mp2_frame[] = {0xffU, 0xfdU, 0x80U, 0x04U};
+static const uint8_t aac_adts[] = {0xffU, 0xf1U, 0x50U, 0x80U};
+static const uint8_t h264_sps[] = {0x00U, 0x00U, 0x00U, 0x01U, 0x67U};
+
+/* PAT, and a PMT whose program info is one registration descriptor, or is
+ * empty when format is null. */
+static void tsb_psi_registered(struct tsb *b, const char *format,
+                               const struct es *es, uint32_t n)
+{
+	uint8_t sec[SDK_DVD_TS_SECTION_MAX];
+	uint16_t program = 1U;
+	uint16_t pid = PMT_PID;
+	uint32_t length;
+
+	tsb_section(b, 0U, sec, make_pat(sec, &program, &pid, 1U));
+	length = make_pmt(sec, 1U, es, n, format ? 6U : 0U);
+	if (format) {
+		uint8_t first[13] = {0};
+		uint8_t next[184];
+		uint32_t tail = length - 12U;
+
+		sec[12] = 0x05U;
+		sec[13] = 4U;
+		memcpy(sec + 14, format, 4U);
+		/* FFmpeg includes an ISO 639 descriptor on tagged audio. */
+		if (es[n - 1U].info == 6U)
+			memcpy(sec + length - 10U, "\x0a\x04" "eng\0", 6U);
+		section_finish(sec, length - 4U);
+
+		/* Finish the PMT in the pointer bytes preceding another program's
+		 * section. That section must not overwrite the saved candidates. */
+		memcpy(first + 1U, sec, 12U);
+		tsb_packet(b, PMT_PID, 1, first, sizeof(first));
+		next[0] = (uint8_t)tail;
+		memcpy(next + 1U, sec + 12U, tail);
+		length = make_pmt(sec, 2U, es, 1U, 0U);
+		memcpy(next + 1U + tail, sec, length);
+		tsb_packet(b, PMT_PID, 1, next, 1U + tail + length);
+	} else {
+		tsb_section(b, PMT_PID, sec, length);
+	}
+}
+
+/* A private track is taken from its first PES that starts with an MPEG
+ * header, and is then followed whatever the later PES start with. */
+static int test_hdmv_private(void)
+{
+	static const struct es es[3] = {{0x06U, BD_V_PID, 0U},
+	                                {0x06U, 0x1101U, 0U},
+	                                {0x06U, BD_A_PID, 6U}};
+	struct tsb b;
+	uint8_t video[sizeof(mpeg_sequence) + sizeof(mpeg_picture)];
+	struct expect e = {video, sizeof(video), mp2_frame, sizeof(mp2_frame)};
+
+	memcpy(video, mpeg_sequence, sizeof(mpeg_sequence));
+	memcpy(video + sizeof(mpeg_sequence), mpeg_picture, sizeof(mpeg_picture));
+	tsb_init(&b, 192U);
+	tsb_psi_registered(&b, "HDMV", es, 3U);
+	/* A short first packet cannot establish a track. Try the next PES. */
+	tsb_pes_split(&b, BD_V_PID, 0xe0U, 0U, mpeg_sequence,
+	              sizeof(mpeg_sequence), 0, 15U);
+	tsb_pes(&b, BD_V_PID, 0xe0U, 1U, mpeg_picture, sizeof(mpeg_picture), 0);
+	tsb_pes(&b, 0x1101U, 0xc0U, 1U, aac_adts, sizeof(aac_adts), 1);
+	tsb_pes(&b, BD_V_PID, 0xe0U, 2U, mpeg_sequence, sizeof(mpeg_sequence), 0);
+	tsb_pes(&b, BD_A_PID, 0xc0U, 2U, mp2_frame, sizeof(mp2_frame), 1);
+	tsb_pes(&b, BD_V_PID, 0xe0U, 3U, mpeg_picture, sizeof(mpeg_picture), 0);
+	CHECK(each_config(b.data, b.len, check_es, &e) == 0);
+	tsb_free(&b);
+	return 0;
+}
+
+/* A track with an MPEG stream type wins over a private one listed and sent
+ * before it; a private one still fills the kind that has no typed track. */
+static int test_hdmv_typed_precedence(void)
+{
+	static const struct es es[4] = {{0x06U, BD_V_PID, 0U},
+	                                {0x06U, BD_A_PID, 0U},
+	                                {0x02U, V_PID, 0U},
+	                                {0x03U, A_PID, 0U}};
+	uint8_t v[900];
+	uint8_t a[600];
+	uint32_t n;
+	fill_es(v, sizeof(v), 3U);
+	fill_es(a, sizeof(a), 4U);
+	/* n 3: the typed audio PID is not listed. */
+	for (n = 3U; n <= 4U; n++) {
+		struct tsb b;
+		struct expect e;
+
+		tsb_init(&b, 192U);
+		tsb_psi_registered(&b, "HDMV", es, n);
+		tsb_pes(&b, BD_V_PID, 0xe0U, 1U, mpeg_sequence, sizeof(mpeg_sequence), 0);
+		tsb_pes(&b, BD_A_PID, 0xc0U, 1U, mp2_frame, sizeof(mp2_frame), 1);
+		tsb_pes(&b, V_PID, 0xe0U, 2U, v, sizeof(v), 0);
+		tsb_pes(&b, A_PID, 0xc0U, 2U, a, sizeof(a), 1);
+		e.video = v;
+		e.video_len = sizeof(v);
+		e.audio = n == 4U ? a : mp2_frame;
+		e.audio_len = n == 4U ? sizeof(a) : sizeof(mp2_frame);
+		CHECK(each_config(b.data, b.len, check_es, &e) == 0);
+		tsb_free(&b);
+	}
+	return 0;
+}
+
+static int test_hdmv_private_rejected(void)
+{
+	static const struct es es[3] = {{0x06U, BD_V_PID, 0U},
+	                                {0x06U, BD_A_PID, 0U},
+	                                {0x1bU, 0x1012U, 0U}};
+	/* Not M2TS, another registration, no registration. */
+	static const struct {
+		uint32_t stride;
+		const char *format;
+	} outside[] = {{188U, "HDMV"}, {192U, "CUEI"}, {192U, 0}};
+	struct expect none = {0, 0U, 0, 0U};
+	struct tsb b;
+	uint32_t i;
+	for (i = 0U; i < sizeof(outside) / sizeof(outside[0]); i++) {
+		tsb_init(&b, outside[i].stride);
+		tsb_psi_registered(&b, outside[i].format, es, 2U);
+		tsb_pes(&b, BD_V_PID, 0xe0U, 1U, mpeg_sequence, sizeof(mpeg_sequence), 0);
+		tsb_pes(&b, BD_A_PID, 0xc0U, 1U, mp2_frame, sizeof(mp2_frame), 1);
+		CHECK(each_config(b.data, b.len, check_es, &none) == 0);
+		tsb_free(&b);
+	}
+
+	/* Inside an HDMV M2TS: wrong payload or stream id on the private PIDs,
+	 * MPEG payload on a PID of another type or not in the PMT. */
+	tsb_init(&b, 192U);
+	tsb_psi_registered(&b, "HDMV", es, 3U);
+	tsb_pes(&b, BD_V_PID, 0xe0U, 1U, h264_sps, sizeof(h264_sps), 0);
+	tsb_pes(&b, BD_A_PID, 0xc0U, 1U, aac_adts, sizeof(aac_adts), 1);
+	tsb_pes(&b, BD_V_PID, 0xbdU, 2U, mpeg_sequence, sizeof(mpeg_sequence), 1);
+	tsb_pes(&b, BD_A_PID, 0xbdU, 2U, mp2_frame, sizeof(mp2_frame), 1);
+	tsb_pes(&b, 0x1012U, 0xe0U, 3U, mpeg_sequence, sizeof(mpeg_sequence), 0);
+	tsb_pes(&b, 0x1013U, 0xe0U, 3U, mpeg_sequence, sizeof(mpeg_sequence), 0);
+	tsb_pes(&b, 0x1101U, 0xc0U, 3U, mp2_frame, sizeof(mp2_frame), 1);
+	CHECK(each_config(b.data, b.len, check_es, &none) == 0);
+	tsb_free(&b);
+	return 0;
+}
+
 /* The PS demux is unchanged for Program Streams: the TS hook is off. */
 static int test_program_stream_untouched(void)
 {
@@ -1606,6 +1758,9 @@ int main(void)
 		{"foreign payloads", test_foreign_payloads},
 		{"PES header split over packets", test_split_header},
 		{"PES header damaged or cut", test_split_header_damage},
+		{"HDMV private MPEG tracks", test_hdmv_private},
+		{"HDMV typed tracks first", test_hdmv_typed_precedence},
+		{"HDMV private rejected", test_hdmv_private_rejected},
 		{"Program Stream path", test_program_stream_untouched},
 	};
 	unsigned i;

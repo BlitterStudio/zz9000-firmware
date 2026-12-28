@@ -10,11 +10,61 @@
 
 #include <stdint.h>
 
-#define ZZ9K_MINIGL_MAX_WIDTH 1024U
-#define ZZ9K_MINIGL_MAX_HEIGHT 768U
+/* Render target limits.  RasterIX's X and Y resolution registers have 11
+ * bits (RENDER_CONFIG_X_SIZE in
+ * rtl/rasterix/RasterIX/RegisterAndDescriptorDefines.vh), so a side is at
+ * most 2047.  Its framebuffer pixel index and OP_FRAMEBUFFER size field have
+ * 20 bits (OP_FRAMEBUFFER_SIZE_SIZE): a larger target is drawn in horizontal
+ * bands of at most ZZ9K_MINIGL_BAND_PIXELS pixels, each with its own
+ * resolution and buffer addresses (minigl_rix_backend.c).  A band starts on
+ * a ZZ9K_MINIGL_BAND_ALIGNMENT boundary of every buffer, the 1-byte stencil
+ * buffer included, as the whole-target addresses do.
+ *
+ * The edge functions of a triangle descriptor are 32-bit signed values in
+ * 1/1024 square pixels (rix_setup.c).  Within a box of WxH pixels they stay
+ * below W*H*1024, and the walker evaluates them up to two pixels past the
+ * clipped box, so (W+4)*(H+4) must not exceed ZZ9K_MINIGL_MAX_EDGE_AREA =
+ * 2^31 / 1024.  1920x1080 fits; 1920x1200 and 2047x2047 do not. */
+#define ZZ9K_MINIGL_MAX_SIDE 0x7ffU
+#define ZZ9K_MINIGL_BAND_PIXELS 0xfffffU
+#define ZZ9K_MINIGL_BAND_ALIGNMENT 2048U
+#define ZZ9K_MINIGL_MAX_EDGE_AREA 0x200000U
 #define MINIGL_RASTER_STAGING_SLOT_BYTES (2U * 1024U * 1024U)
 #define ZZ9K_MINIGL_MAX_TEXTURES 1024U
 #define ZZ9K_MINIGL_MAX_MIP_LEVELS 16U
+
+/* Rows per band of a WxH target: the height when one band holds the target,
+ * 0 when the target is refused.  The bands are the same height, rounded up
+ * to the rows that keep a band start aligned in a 1-byte-per-pixel buffer;
+ * the last band takes what is left. */
+static inline uint32_t minigl_target_band_rows(uint32_t width, uint32_t height)
+{
+    uint32_t row_step, max_rows, bands, rows;
+
+    if (width == 0U || height == 0U ||
+        width > ZZ9K_MINIGL_MAX_SIDE || height > ZZ9K_MINIGL_MAX_SIDE ||
+        (width + 4U) * (height + 4U) > ZZ9K_MINIGL_MAX_EDGE_AREA)
+        return 0U;
+    if (width * height <= ZZ9K_MINIGL_BAND_PIXELS)
+        return height;
+    /* ZZ9K_MINIGL_BAND_ALIGNMENT is a power of two: a band start row must
+     * be a multiple of it divided by the power of two in the width. */
+    row_step = ZZ9K_MINIGL_BAND_ALIGNMENT;
+    while (row_step > 1U && (width & (ZZ9K_MINIGL_BAND_ALIGNMENT / row_step)) == 0U)
+        row_step >>= 1U;
+    max_rows = ZZ9K_MINIGL_BAND_PIXELS / width;
+    max_rows -= max_rows % row_step;
+    if (max_rows == 0U)
+        return 0U;
+    bands = (height + max_rows - 1U) / max_rows;
+    rows = (height + bands - 1U) / bands;
+    return (rows + row_step - 1U) / row_step * row_step;
+}
+
+static inline int minigl_target_size_valid(uint32_t width, uint32_t height)
+{
+    return minigl_target_band_rows(width, height) != 0U;
+}
 
 
 /* Renderer-internal normalized vertex record, independent of any guest ABI. */
@@ -59,7 +109,16 @@ enum {
      * the numbers above are exported through the status block and the
      * profile line. */
     ZZ9K_MGL_FALLBACK_TEXTURE_NO_LEVEL0 = 13,
-    ZZ9K_MGL_FALLBACK_MAX = 14
+    /* Wire state only the CPU renders (ZZ9KMiniGLPacketSetState
+     * feature_flags), and raster images. */
+    ZZ9K_MGL_FALLBACK_STENCIL = 14,
+    ZZ9K_MGL_FALLBACK_LOGIC_OP = 15,
+    ZZ9K_MGL_FALLBACK_POLYGON_STIPPLE = 16,
+    ZZ9K_MGL_FALLBACK_TEXTURE_3D = 17,
+    ZZ9K_MGL_FALLBACK_DRAW_IMAGE = 18,
+    ZZ9K_MGL_FALLBACK_BORDER_COLOR = 19,
+    ZZ9K_MGL_FALLBACK_FRAMEBUFFER_TEXTURE = 20,
+    ZZ9K_MGL_FALLBACK_MAX = 21
 };
 
 #define ZZ9K_MGL_WIRE_TEXTURE_2D 0x0DE1U
@@ -146,7 +205,14 @@ typedef struct ZZ9KMiniGLPacketSetState {
     /* Unit 0 and 1 LOD bias as the CPU renderer applies it (limited to the
      * reported range), zero for a disabled unit. */
     float lod_bias[2];
+    /* ZZ9K_MGL_FEATURE_* bits: enabled wire state that only the CPU renders. */
+    uint32_t feature_flags;
 } ZZ9KMiniGLPacketSetState;
+
+#define ZZ9K_MGL_FEATURE_STENCIL (1U << 0)    /* wire stencil test, 8-bit CPU buffer */
+#define ZZ9K_MGL_FEATURE_LOGIC_OP (1U << 1)
+#define ZZ9K_MGL_FEATURE_STIPPLE (1U << 2)    /* polygon stipple */
+#define ZZ9K_MGL_FEATURE_TEXTURE_3D (1U << 3) /* an enabled unit samples a 3D texture */
 
 #define ZZ9K_MGL_TEXFMT_RGBA8888 0U
 #define ZZ9K_MGL_TEXFMT_RGB565 1U

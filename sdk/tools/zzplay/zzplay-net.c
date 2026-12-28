@@ -66,6 +66,9 @@ static struct Library *net_amissl_ext_base(void);
 #define NET_IDLE_POLLS 300 /* 30 s without progress */
 #define NET_TASKS 8U       /* processes with a network context */
 #define NET_USER_AGENT "ZZPlay (AmigaOS; ZZ9000)"
+/* amisslmaster.library of AmiSSL 6.1 and later; AmiSSL 5 ships version 5
+ * and cannot open the OpenSSL 4 library these calls are built for. */
+#define ZZPLAY_AMISSL_MASTER_VERSION 6
 
 typedef struct NetTask {
   struct Task *task;           /* owner, or NULL for a free slot */
@@ -365,10 +368,10 @@ static int tls_open(ZZPlayNet *net)
   me->pr_WindowPtr = (APTR)-1;
   if (t->master == NULL) {
     t->master = OpenLibrary((CONST_STRPTR)"amisslmaster.library",
-                            AMISSLMASTER_MIN_VERSION);
+                            ZZPLAY_AMISSL_MASTER_VERSION);
   }
   if (t->master == NULL) {
-    set_err(net, "https:// needs AmiSSL 5, which is not installed");
+    set_err(net, "https:// needs AmiSSL 6.1 or later, which is not installed");
   } else {
     tags[0].ti_Tag = AmiSSL_UsesOpenSSLStructs;
     tags[0].ti_Data = FALSE;
@@ -382,8 +385,10 @@ static int tls_open(ZZPlayNet *net)
     tags[4].ti_Data = (ULONG)&t->amissl_errno;
     tags[5].ti_Tag = TAG_DONE;
     tags[5].ti_Data = 0;
-    /* OpenSSL 3 API: any AmiSSL 5 release provides these calls. */
-    if (OpenAmiSSLTagList(AMISSL_V3xx, tags) != 0) {
+    /* OpenSSL 4 API: AmiSSL 6.1 and later (amissl_v41x.library). The
+     * AmiSSL 5 library has another jump table, so these calls must not
+     * reach it. */
+    if (OpenAmiSSLTagList(AMISSL_V4xx, tags) != 0) {
       t->amissl = NULL;
       t->amissl_ext = NULL;
       set_err(net, "AmiSSL could not be opened");
@@ -410,7 +415,7 @@ static int tls_connect(ZZPlayNet *net, const ZZPlayUrl *url)
     }
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     /* Many stream servers close the connection without a TLS
-     * close_notify. AmiSSL 5 reports that as an error; treat it as the end
+     * close_notify. OpenSSL reports that as an error; treat it as the end
      * of the data, as over plain HTTP, and let the HTTP framing decide
      * whether the body was complete. */
 #ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
@@ -425,11 +430,21 @@ static int tls_connect(ZZPlayNet *net, const ZZPlayUrl *url)
     net->task->ctx = ctx;
   }
   net->ssl = SSL_new(net->task->ctx);
-  if (net->ssl == NULL || SSL_set_fd(net->ssl, (int)net->fd) != 1 ||
-      SSL_set_tlsext_host_name(net->ssl, url->host) != 1 ||
-      SSL_set1_host(net->ssl, url->host) != 1 ||
-      (net->tls12_only &&
-       SSL_set_max_proto_version(net->ssl, TLS1_2_VERSION) != 1)) {
+  if (net->ssl == NULL || SSL_set_fd(net->ssl, (int)net->fd) != 1) {
+    ssl_err(net, "TLS setup failed");
+    return 0;
+  }
+  /* OpenSSL 4 checks a host name with SSL_set1_dnsname() and a dotted
+   * address, which gets no SNI, with SSL_set1_ipaddr(). connect_to()
+   * tells the two apart the same way. */
+  if (inet_addr((STRPTR)url->host) != (ULONG)INADDR_NONE) {
+    rc = SSL_set1_ipaddr(net->ssl, url->host) == 1;
+  } else {
+    rc = SSL_set_tlsext_host_name(net->ssl, url->host) == 1 &&
+         SSL_set1_dnsname(net->ssl, url->host) == 1;
+  }
+  if (!rc || (net->tls12_only &&
+              SSL_set_max_proto_version(net->ssl, TLS1_2_VERSION) != 1)) {
     ssl_err(net, "TLS setup failed");
     return 0;
   }

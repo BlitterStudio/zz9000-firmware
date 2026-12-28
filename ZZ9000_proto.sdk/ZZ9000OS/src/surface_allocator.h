@@ -63,6 +63,10 @@ uint32_t surface_allocator_block_size(uint32_t addr);
 /* Whether a live block starts at `addr` and covers `length` bytes. */
 int surface_allocator_owns(uint32_t addr, uint32_t length);
 
+/* Whether one live block holds all `length` bytes from `addr`, which may lie
+ * anywhere inside it. */
+int surface_allocator_contains(uint32_t addr, uint32_t length);
+
 /* Total bytes currently allocated (rounded sizes). */
 uint32_t surface_allocator_used_bytes(void);
 

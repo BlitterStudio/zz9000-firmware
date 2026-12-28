@@ -365,6 +365,11 @@ int main(int argc, char **argv)
      "int ZZ9KCryptoModPow(const ZZ9KCryptoModPowDesc *desc, "
      "ZZ9KCryptoResult *result);",
      "jsr -390(a6)"},
+    {"OpenBoard", "ZZ9KOpenBoard(address,card)(d0/a0)",
+     "int ZZ9KOpenBoard(uint32_t address, struct Library **card);",
+     "jsr -396(a6)"},
+    {"CloseBoard", "ZZ9KCloseBoard(card)(a0)",
+     "int ZZ9KCloseBoard(struct Library *card);", "jsr -402(a6)"},
   };
   char *fd;
   char *clib;
@@ -406,14 +411,13 @@ int main(int argc, char **argv)
     ok &= expect_contains("clib", clib, expected[i].proto_decl);
     ok &= expect_contains("proto", proto, expected[i].lvo_token);
   }
-  /* The table ends at ZZ9KVoiceGetStatus (-384): no app client calls and
-   * nothing above that vector in the metadata. */
+  /* The board contexts use the SDK vectors. The app client stays separate. */
   ok &= expect_absent("fd", fd, "ZZ9KApp");
   ok &= expect_absent("clib", clib, "ZZ9KApp");
   ok &= expect_absent("clib", clib, "app_client");
   ok &= expect_absent("proto", proto, "ZZ9KApp");
   ok &= expect_absent("proto", proto, "app_client");
-  ok &= expect_absent("proto", proto, "jsr -396(a6)");
+  ok &= expect_absent("proto", proto, "jsr -408(a6)");
 
   free(fd);
   free(clib);

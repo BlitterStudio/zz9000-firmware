@@ -86,8 +86,18 @@ typedef enum {
 #define ZZAPP_XPORT_PALETTE_ENTRIES  256u
 #define ZZAPP_XPORT_PALETTE_STAGE    0x0400u
 
-/* The data block of file reads and writes grows in steps to this size. */
+/* The data block grows in steps to this size for every request that stages
+ * a payload in it. */
 #define ZZAPP_XPORT_DATA_MAX       0x00040000u /* 256 KiB */
+/* File reads and writes may grow it further, one request per chunk of up to
+ * this size, so a large read needs fewer requests (each costs the client a
+ * pickup and a completion, a few milliseconds). When
+ * the heap or the shared limit cannot give a block that large, a smaller one
+ * is used (zzapp_xport_data_reserve_upto), and a block above
+ * ZZAPP_XPORT_DATA_MAX is returned when the call that grew it ends
+ * (zzapp_xport_data_trim), so it does not count against the shared limit
+ * between calls. */
+#define ZZAPP_XPORT_FILE_DATA_MAX  0x00400000u /* 4 MiB */
 
 /* Bytes of an audio ring of `frames` frames (S16LE stereo), rounded to the
  * block step. */
@@ -270,13 +280,21 @@ int zzapp_xport_block_free(zzapp_rec_t *rec, zzapp_xport_block_kind_t kind);
 int zzapp_xport_block_get(const zzapp_rec_t *rec,
 			  zzapp_xport_block_kind_t kind,
 			  zzapp_xport_buf_t *out);
-/* The data block, at least `bytes` (at most ZZAPP_XPORT_DATA_MAX): allocated
- * on first use at the request rounded to the step, grown by free and
- * allocate. A grown block loses its contents. While an active async file
+/* The data block, at least `bytes` (at most ZZAPP_XPORT_FILE_DATA_MAX):
+ * allocated on first use at the request rounded to the step, grown by free
+ * and allocate. A grown block loses its contents. While an active async file
  * request or an abandoned request still owns the block, it is neither reused
  * nor replaced (AAR_E_BUSY). */
 int zzapp_xport_data_reserve(zzapp_rec_t *rec, uint32_t bytes,
 			     zzapp_xport_buf_t *out);
+/* As zzapp_xport_data_reserve, but a request above ZZAPP_XPORT_DATA_MAX that
+ * finds no memory (AAR_E_NOMEM) tries half the size, down to
+ * ZZAPP_XPORT_DATA_MAX: out->bytes may then be less than `bytes`. */
+int zzapp_xport_data_reserve_upto(zzapp_rec_t *rec, uint32_t bytes,
+				  zzapp_xport_buf_t *out);
+/* Return a data block larger than ZZAPP_XPORT_DATA_MAX, unless a request
+ * still holds it (zzapp_xport_block_free). */
+void zzapp_xport_data_trim(zzapp_rec_t *rec);
 /* An area of the service block; the block is allocated, zeroed, on the first
  * call for any area. AAR_E_NOMEM as above; AAR_E_BUSY while an abandoned
  * request still names the area (its late completion has not arrived). */

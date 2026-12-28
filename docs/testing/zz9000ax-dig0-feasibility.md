@@ -1,16 +1,16 @@
 # ZZ9000AX DIG0 feasibility gate
 
-`DIG0` alone is excluded for lossless 48 kHz stereo capture. One 48 kHz
-serial slot contains at most 24 programmable bits, while two signed 16-bit
-samples need 32 bits before any framing. The packaged transport is 16-bit
-TDM8. The ADAU1701 puts `DIG0` and `DIG1` in slots 0 and 1, then the FPGA
-converts them to conventional stereo I2S for the existing capture path.
+`DIG0` alone cannot carry lossless 48 kHz stereo capture. One 48 kHz serial
+slot holds at most 24 programmable bits, while two signed 16-bit samples need
+32 bits before any framing. The packaged transport is 16-bit TDM8 instead.
+The ADAU1701 puts `DIG0` and `DIG1` in slots 0 and 1, and the FPGA converts
+them to conventional stereo I2S for the existing capture path.
 
 `ax.c` writes `ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01` (`0x0c22`) to serial-output
 register `0x081e`. `zz9000ax/README.md` identifies this configuration as
 48 kHz, 16-bit TDM8 master mode with a 256*Fs (12.288 MHz) BCLK. The decision
-records a local feasibility analysis. Hardware transport testing was outside
-its scope.
+below rests on a local feasibility analysis; it did not include hardware
+transport tests.
 
 ## Current transport
 
@@ -29,15 +29,16 @@ The capture interface remains 16-bit stereo I2S. `zz9000_project.tcl`
 configures `i2s_receiver_0` and `i2s_transmitter_0` as 16-bit slaves. Its
 `audio_clock_0/bclk_out` net clocks both IP cores, and
 `audio_clock_0/mclk_out` clocks both cores and `audio_formatter_0`.
-`I2SO_LRCLK` enters `audio_clock_0/lrclk_in`; its IOB input register drives
-the transmitter through `audio_clock_0/tx_lrclk_out`, rather than feeding the
-transmitter directly from the pad.
+`I2SO_LRCLK` enters `audio_clock_0/lrclk_in`. `audio_clock_0` regenerates the
+transmitter's LRCLK from it and drives the transmitter through
+`audio_clock_0/tx_lrclk_out`; the pad does not feed the transmitter directly.
+[I2S LRCLK timing](pixel-retiming.md#i2s-lrclk-timing) describes the
+regenerator.
 
-The current capture implementation converts completed 48 kHz S16LE stereo DMA
-periods with `audio_convert.c`. The shared integer-only conversion kernel is
-used by AHI playback, SDK preconversion, and capture. It supplies rate
-conversion. The source has no implementation of a 96 kHz alternating `DIG0`
-transport.
+The capture code converts completed 48 kHz S16LE stereo DMA periods with
+`audio_convert.c`. AHI playback, SDK preconversion and capture share this
+integer-only conversion kernel, which also does rate conversion. The source
+has no implementation of a 96 kHz alternating `DIG0` transport.
 
 ## Why one DIG0 slot was rejected
 
@@ -67,17 +68,16 @@ sample and an 8-bit channel tag per transport frame. Alternating tagged left
 and right samples could make channel identity recoverable after reset, or a
 dropped or duplicated frame.
 
-The proposal lacked a complete design. The ADAU1701 has 512 instruction cycles
-per sample at a 96 kHz core rate, rather than 1024 at 48 kHz (data sheet,
-Programming, p. 29 and DSP Core Control Register). The earlier production
-graph reached the 48 kHz resource boundary when extra capture processing was
-added. The proposal also changes the clocking seen by the existing I2S receiver
-and transmitter, which share `audio_clock_0/bclk_out`.
+The proposal had no complete design. At a 96 kHz core rate the ADAU1701 has
+512 instruction cycles per sample, against 1024 at 48 kHz (data sheet,
+Programming, p. 29 and DSP Core Control Register). The production graph of
+the time reached the 48 kHz resource limit when extra capture processing was
+added. The proposal also changes the clocking seen by the existing I2S
+receiver and transmitter, which share `audio_clock_0/bclk_out`.
 
-The checked-in ARM sources show a fixed 48 kHz capture path and an ARM
-conversion kernel. They do not show a separate 96 kHz `DIG0` receiver,
-clock-domain crossing, buffering contract, or capture-monitoring proof for
-this proposal.
+The ARM sources have a fixed 48 kHz capture path and an ARM conversion
+kernel. They have no separate 96 kHz `DIG0` receiver, clock-domain crossing,
+buffering contract, or capture-monitoring proof for this proposal.
 
 ## Open items
 
@@ -93,7 +93,7 @@ can be reconsidered only with a complete design that provides:
 
 ## Decision history
 
-| Date | Decision | Reason retained |
+| Date | Decision | Reason |
 | --- | --- | --- |
 | 2026-07-28 | `NOT_PACKAGED_FEASIBILITY_FAIL` | A 48 kHz one-slot design is eight bits short before framing. The 96 kHz alternate-frame proposal had no complete DSP and clocking design. |
 | Current | TDM8 slot 0/1 | The production firmware and codec configuration use `DIG0` and `DIG1` as the two stereo slots. |

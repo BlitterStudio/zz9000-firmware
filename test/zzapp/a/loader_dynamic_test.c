@@ -14,6 +14,7 @@
 #include "aar/app.h"
 #include "aar_note_image.h"
 #include "zzapp_runtime.h"
+#include "loader_feed.h"
 
 #define IMAGE_BYTES 0x300u
 #define PHOFF 52u
@@ -132,7 +133,7 @@ static int load(const uint8_t *image)
     zzapp_boot_init();
     assert(zzapp_test_admit() == 0U);
     assert(zzapp_loader_begin() == AAR_OK);
-    assert(zzapp_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
+    assert(test_loader_chunk(0, image, IMAGE_BYTES) == AAR_OK);
     do {
         rc = zzapp_loader_end();
     } while (rc == ZZAPP_LOADER_IN_PROGRESS);

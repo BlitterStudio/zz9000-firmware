@@ -32,8 +32,8 @@ AddDataTypes LIST
 
 Check that `AddDataTypes LIST` reports `ZZ9000-JPEG`, `ZZ9000-PNG`, and
 `ZZ9000-WebP` before opening matching files in MultiView or another
-DataTypes client. Leaving the descriptors in `Storage/DataTypes` prevents them
-from changing system-wide file recognition until they are deliberately enabled.
+DataTypes client. While the descriptors stay in `Storage/DataTypes`, they do
+not change system-wide file recognition.
 
 | Descriptor | DataTypes group and ID | Recognition | Priority |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ Each descriptor has the `zz9k-picture` base name and is generated from its
 
 ## Inspect a decode
 
-Use `C:zz9k-dtprobe` to identify whether recognition, object creation, layout,
+Use `C:zz9k-dtprobe` to find out whether recognition, object creation, layout,
 or drawing failed:
 
 ```text
@@ -93,8 +93,13 @@ PNG output depends on the source and the target picture DataType interface:
   the full-height layout required by their combine path.
 
 Memory-backed input is copied directly into the shared staging buffer.
-File-backed input retains a separate public read buffer. These paths leave the
-pixel, palette, alpha, and rendering contracts unchanged.
+File-backed input goes through a separate public read buffer. Both paths give
+the same pixels, palette, alpha and rendering.
+
+The old framebuffer diagnostic values of `ENV:ZZ9K_PICTURE_RENDER_MODE`
+(`fill`, `scale` and their variants) select the DataType pixel path, so
+`GM_RENDER` does not make mailbox calls for them while Intuition holds the
+window layer.
 
 ## Limits
 
@@ -129,23 +134,13 @@ header parsing and codec selection. Still images can use the existing image
 session and pixel-output paths. Animation needs its own frame, timing, and
 compositing contract.
 
-## Status and history
-
-| Revision | Current relevance |
-| --- | --- |
-| 42.147 | Added LUT8 colour-table initialization, firmware tile-height validation, PNG-layout overflow checking, and 16-pixel row rounding for `graphics.library`. |
-| 42.148 | Made `GM_RENDER` use the DataType pixel path when legacy `ENV:ZZ9K_PICTURE_RENDER_MODE` diagnostic values are present, avoiding mailbox calls while Intuition owns the window layer. |
-| 42.149 | Added screen-depth-based PNG alpha flattening. |
-| 42.150 | Added the indexed-PNG `LUT8` path. |
-| 42.151 | Added streaming tiles for non-interlaced PNGs. |
-| 42.152 | Added direct memory-source staging without the intermediate public read buffer. |
+## Testing
 
 Recorded qualification for 42.152: the m68k staging helper passed bounds,
 EOF, and failed-copy position checks under Vamos. Amiberry with ZZ9000 RTG
 passed file-backed indexed PNG, alpha PNG, and JPEG pixel checks and displayed
 the Workbench wallpaper. Physical Zorro 2 and Zorro 3 hardware were not tested
-for this revision. Earlier revisions were tested with transparent PNGs in
-MultiView and a browser client; those results do not qualify later revisions.
+for this revision.
 
 Run the host `datatype_descriptor_test` for descriptor generation and
 recognition coverage. Run the m68k staging harness from the SDK directory:

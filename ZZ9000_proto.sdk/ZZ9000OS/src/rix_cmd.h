@@ -44,6 +44,15 @@
 #define RIX_FEATURE_SCISSOR  (1U << 5)
 #define RIX_FEATURE_TMU0     (1U << 6)
 #define RIX_FEATURE_LOGIC    (1U << 8)
+/* Bits 11:9, the blend equation: only on an image whose CSR TEXTURE word has
+ * bit 5 (BLEND_EQUATION). An older image ignores the bits and adds. */
+#define RIX_FEATURE_BLEND_EQUATION_SHIFT 9U
+#define RIX_FEATURE_BLEND_EQUATION_MASK  (7U << RIX_FEATURE_BLEND_EQUATION_SHIFT)
+#define RIX_BLEND_EQUATION_ADD              0U
+#define RIX_BLEND_EQUATION_SUBTRACT         1U
+#define RIX_BLEND_EQUATION_REVERSE_SUBTRACT 2U
+#define RIX_BLEND_EQUATION_MIN              3U
+#define RIX_BLEND_EQUATION_MAX              4U
 
 #define RIX_FRAMEBUFFER_COMMIT  (1U << 0)
 #define RIX_FRAMEBUFFER_MEMSET  (1U << 1)

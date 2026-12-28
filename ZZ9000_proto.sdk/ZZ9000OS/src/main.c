@@ -29,6 +29,7 @@
 #include "xgpiops.h"
 #include "sleep.h"
 #include "xil_cache.h"
+#include "xil_cache_l.h"
 #include "xil_exception.h"
 #include "xclk_wiz.h"
 #include "xtime_l.h"
@@ -40,6 +41,7 @@ void Xil_AssertNonVoid() {}
 
 #include "memorymap.h"
 #include "cpu_tls.h"
+#include "cpu_clock.h"
 #include "mntzorro.h"
 #include "video.h"
 #include "gamma.h"
@@ -50,10 +52,12 @@ void Xil_AssertNonVoid() {}
 #include "ethernet_irq_throttle.h"
 #include "usb.h"
 #include "sd_activity_led.h"
+#include "block_store_job.h"
 #include "sd_storage.h"
 #include "sd_boot.h"
 #include "fw_update.h"
 #include "host_reboot.h"
+#include "build_id.h"
 #include "zzm_loader.h"
 #ifdef ZZM_LOAD_BENCH
 #include "zzm_load_bench.h"
@@ -64,6 +68,7 @@ void Xil_AssertNonVoid() {}
 #include "core2.h"
 #include "core1_console.h"
 #include "scheduler.h"
+#include "sdk_smp_lock.h"
 #include "zzapp_runtime.h"
 #include "adc.h"
 #include "ax.h"
@@ -78,10 +83,13 @@ void Xil_AssertNonVoid() {}
 #include "zz_video_modes.h"
 #include "zz_config.h"
 #include "usb_proxy.h"
+#include "zorro_reset_watch.h"
+#include "blitter_regs.h"
 #include "sdk_mailbox.h"
 #include "sdk_aperture_layout.h"
 #include "sdk_palette.h"
 #include "surface_allocator.h"
+#include "aar_window_copy.h"
 #include "mmu_page.h"
 #include "minigl_ring_window.h"
 #include "zzapp_as.h"
@@ -118,13 +126,13 @@ extern uint32_t MMUTable;
  * Startup operation 16 enters the shared acknowledged RTL control engine;
  * live calibration also requires the bitstream's exact capability. Other
  * SDK additions use service flags and status pages that self-gate. */
-#define REVISION_MAJOR 2
-#define REVISION_MINOR 9
+#define REVISION_MAJOR 3
+#define REVISION_MINOR 0
 /* Third release-tag component. REG_ZZ_FW_VERSION reads major.minor at
  * 0xC0 and this at 0xC2 (ZZ_FW_CAP_FW_VERSION_PATCH); ZZTop compares the
  * three against the latest GitHub release, and util/check_release_version.sh
  * makes tag builds fail when they disagree with the tag. */
-#define REVISION_PATCH 1
+#define REVISION_PATCH 0
 
 #ifndef ZZ9000_SKIP_INITIAL_MEDIA_INIT
 #define ZZ9000_SKIP_INITIAL_MEDIA_INIT 0
@@ -168,10 +176,6 @@ void disable_reset_out() {
 
 	print("[gpio] ADAU reset done.\r\n");
 }
-
-u32 blitter_colormode = MNTVA_COLOR_32BIT;
-static u32 blitter_dst_offset = 0;
-static u32 blitter_src_offset = 0;
 
 struct ZZ_VIDEO_STATE* video_state;
 
@@ -325,6 +329,9 @@ static void usb_proxy_poll_deferred_command(void)
 			       sizeof(usb_proxy_ext_snapshot));
 		Xil_DCacheFlushRange((u32)proxy_cmd, ZZUSB_V2_HEADER_SIZE);
 		__asm__ __volatile__("dsb" ::: "memory");
+		if (zzusb_wants_done_irq(&usb_proxy_cmd_snapshot,
+		                         usb_proxy_deferred_is_v2))
+			amiga_interrupt_set(AMIGA_INTERRUPT_USB_DONE);
 	} else {
 		usb_proxy_note_late_completion(&usb_proxy_cmd_snapshot,
 			&usb_proxy_ext_snapshot, usb_proxy_deferred_is_v2);
@@ -462,6 +469,12 @@ static volatile uint32_t sdk_mailbox_register_events = 0;
  * (-DMAILBOX_POLL_DEADLINE_US=0) to drop the deadline scan and keep only the
  * events and the every-256th-idle-pass scan.
  */
+/* How often the service loop's housekeeping runs (see hk_last_run). */
+#ifndef ZORRO_HK_US
+#define ZORRO_HK_US 50
+#endif
+#define ZORRO_HK_TICKS (((uint64_t)ZORRO_HK_US * COUNTS_PER_SECOND) / 1000000U)
+
 #ifndef MAILBOX_POLL_DEADLINE_US
 #define MAILBOX_POLL_DEADLINE_US 250
 #endif
@@ -495,6 +508,10 @@ static volatile int sd_read_pending = 0;
 static volatile int sd_write_pending = 0;
 
 uint16_t sd_boot_status = 0;
+static uint16_t sd_boot_pending;
+static int config_file_pending;
+static uint16_t config_file_status = ZZ_CONFIG_FILE_IDLE;
+static uint32_t config_file_len;
 
 /* Firmware-file push state (REG_ZZ_FWUP_*). Same BUSY-then-result
  * protocol as the SD block path: writing REG_ZZ_FWUP_CMD sets
@@ -515,6 +532,47 @@ static volatile int fwup_pending = 0;
 static int fwup_staged = 0;
 
 static struct host_reboot host_reboot_request;
+
+/* The Amiga polls these status registers after its command write. Keep
+ * answering the bus while core 1 owns the card. */
+static void sd_aux_poll(void)
+{
+	if (sd_card_core1_owned())
+		return;
+	if (config_file_pending) {
+		uint16_t status = zz_config_read_raw(
+			(void *)USB_BLOCK_STORAGE_ADDRESS,
+			ZZ_CONFIG_MAX_SIZE - 1, &config_file_len);
+
+		Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+				     ZZ_CONFIG_MAX_SIZE);
+		config_file_status = status;
+		config_file_pending = 0;
+	}
+	if (sd_boot_pending != 0U) {
+		uint32_t cmd = sd_boot_pending & 0xFU;
+		uint16_t status;
+
+		if (cmd == 1U) {
+			status = sd_boot_get_info((void *)USB_BLOCK_STORAGE_ADDRESS);
+			Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+					     24u * 1024u);
+		} else {
+			/* LOADFS streams a 16 KiB slice through the shared buffer. */
+			uint32_t chunk_offset = (sd_boot_pending >> 4) * (16u * 1024u);
+			uint32_t fs_size = 0U;
+
+			status = sd_boot_load_fs_chunk(cmd - 2U, chunk_offset,
+			                             16u * 1024u,
+			                             (void *)USB_BLOCK_STORAGE_ADDRESS,
+			                             &fs_size);
+			Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
+					     16u * 1024u);
+		}
+		sd_boot_status = status;
+		sd_boot_pending = 0U;
+	}
+}
 
 /* Reset the Zynq PS so the BootROM and FSBL reload the SD card image. */
 static void __attribute__((noreturn)) host_reboot_reset_ps(void)
@@ -538,7 +596,8 @@ static void host_reboot_step(int audio_scene_busy)
 	switch (host_reboot_poll(&host_reboot_request,
 			(uint32_t)(now / (COUNTS_PER_SECOND / 1000U)),
 			sd_read_pending || sd_write_pending || fwup_pending ||
-			fw_update_busy() || audio_scene_busy)) {
+			sd_boot_pending || config_file_pending ||
+			sd_card_core1_owned() || audio_scene_busy)) {
 	case HOST_REBOOT_START_DRAIN:
 		printf("[boot] reboot requested by host\r\n");
 		break;
@@ -561,35 +620,33 @@ static void fwup_publish(uint16_t result) {
 		(BOOT_ROM_ADDRESS + BOOT_ROM_FWUP_MIRROR_OFFSET), result);
 }
 
-/* A FWUP job on core 1 owns FatFs and the SD card until it retires; core 0
- * code that needs either and cannot simply skip a main-loop pass waits
- * here. One SD write has been measured at 0.72 s, so the bound is 3 s.
- * Returns 1 once no job is running, 0 if one still is: a live caller then
- * fails its own command (the task queue holds other clients' requests and
- * stays untouched); only the reset path may stop core 1. */
-#define FWUP_WAIT_SPINS 30000u /* x 100 us */
-static int fwup_wait_idle(void) {
+/* During an Amiga reset, drain SD jobs before touching FatFs or tearing
+ * down the task queue. One SD write measured 0.72 s; cap the reset wait
+ * at 3 s. Live register handlers leave their commands pending instead. */
+#define SD_CARD_WAIT_SPINS 30000u /* x 100 us */
+static int sd_card_wait_idle(void) {
 	uint32_t spins;
 
-	for (spins = 0; fw_update_busy() && spins < FWUP_WAIT_SPINS; spins++) {
+	for (spins = 0; sd_card_core1_owned() && spins < SD_CARD_WAIT_SPINS;
+	     spins++) {
 		/* Harvests the finished job, which retires it. */
 		scheduler_core0_poll(1, 1);
-		if (fw_update_busy())
+		zzapp_core0_poll();
+		if (sd_card_core1_owned())
 			usleep(100);
 	}
-	if (fw_update_busy()) {
-		printf("[FWUP] core-1 job still running after 3 s\n");
+	if (sd_card_core1_owned()) {
+		printf("[SD] core-1 job still running after 3 s\n");
 		return 0;
 	}
 	return 1;
 }
 
-/* Module reads share FatFs with the staged FWUP worker.  On-demand loads fail
- * promptly while that core-1 job owns the volume rather than touching FatFs
- * concurrently or waiting unboundedly in a mailbox path. */
+/* Core 1 serializes on-demand module loads with block-store jobs in its
+ * worker. Core-0 probes require FatFs to be idle. */
 static int zzm_storage_idle(void)
 {
-	return !fw_update_busy();
+	return smp_cpu_id() == 1 ? !fw_update_busy() : !sd_card_core1_owned();
 }
 
 static void zzm_configure_v3_capabilities(void)
@@ -644,6 +701,10 @@ static void reset_storage_request_state() {
 	sd_read_pending = 0;
 	sd_write_pending = 0;
 	sd_boot_status = 0;
+	sd_boot_pending = 0U;
+	config_file_pending = 0;
+	config_file_status = ZZ_CONFIG_FILE_IDLE;
+	config_file_len = 0;
 
 	fw_update_reset();
 	zz_config_save_reset();
@@ -675,6 +736,11 @@ static void init_storage_services() {
 		fw_update_cleanup_backups();
 		sd_boot_init();
 	}
+}
+
+static uint8_t *aar_window_copy_card_ptr(uint32_t address)
+{
+	return (uint8_t *)(uintptr_t)address;
 }
 
 typedef char z2_gfxdata_must_fit_template_scratch[
@@ -774,9 +840,92 @@ static int fastram_can_advertise(void)
 	        MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000) != 0U;
 }
 
+/* The card's status word and whether the Amiga is waiting for an answer, for
+ * the blit queue (blit_queue.h). */
+static uint32_t zorro_status_read(void)
+{
+	return mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
+}
+
+static int zorro_request_pending(void)
+{
+	return (zorro_status_read() & ((1U << 31) | (1U << 30))) != 0U;
+}
+
+/* An image animation PRESENT that core 1 has or had: posting its completion
+ * copies the frame into the P96 PIP source bitmap (sdk_mailbox.c). */
+static int pip_present_task_queued(void)
+{
+	const taskq_t *q = &scheduler_shared()->queue;
+
+	for (unsigned slot = 0; slot < TASKQ_CAPACITY; slot++) {
+		if (q->descs[slot].state != TASK_FREE &&
+		    q->descs[slot].opcode ==
+		    SDK_OP_IMAGE_ANIMATION_FRAME_PRESENT)
+			return 1;
+	}
+	return 0;
+}
+
+/* What the PS last wrote to REG6, which it cannot read back. */
+static uint32_t mntzorro_ctrl6;
+
+static void mntzorro_ctrl6_set(uint32_t bit, int on)
+{
+	if (on)
+		mntzorro_ctrl6 |= bit;
+	else
+		mntzorro_ctrl6 &= ~bit;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+}
+
+/* Zorro III bus level (enum zz_z3_write). The bitstream starts on the safe
+ * path; without both write paths the bits and the key stay off. */
+static uint16_t z3_write_level = ZZ_Z3_WRITE_SAFE;
+
+static int z3_write_supported(void)
+{
+	return (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+	        MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U;
+}
+
+/* A REG_ZZ_Z3_WRITE value: a level, or the diagnostic form that sets the
+ * fabric's three bits one by one (docs/zorro-bus-probe.md). */
+static void z3_write_set(uint16_t value)
+{
+	uint32_t reg7 = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7);
+	uint32_t bits = 0U;
+	uint8_t path;
+	uint16_t level;
+
+	if (!zz_z3_write_select(value,
+				(reg7 & MNTZORRO_CAP_Z3_WRITE_PATHS) != 0U,
+				(reg7 & MNTZORRO_CAP_Z3_EARLY) != 0U,
+				&path, &level))
+		return;
+	if ((path & ZZ_Z3_PATH_FAST) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_FAST;
+	if ((path & ZZ_Z3_PATH_EARLY) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_WRITE_EARLY;
+	if ((path & ZZ_Z3_PATH_READ_AHEAD) != 0U)
+		bits |= MNTZORRO_CTRL6_Z3_READ_AHEAD;
+	/* One write, so the fabric never sees a mix of two levels. */
+	mntzorro_ctrl6 = (mntzorro_ctrl6 &
+		~(MNTZORRO_CTRL6_Z3_WRITE_FAST | MNTZORRO_CTRL6_Z3_WRITE_EARLY |
+		  MNTZORRO_CTRL6_Z3_READ_AHEAD)) | bits;
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, mntzorro_ctrl6);
+	z3_write_level = level;
+}
+
+static uint16_t z3_write_query(uint16_t *present)
+{
+	*present = z3_write_supported() ? 1U : 0U;
+	return z3_write_level;
+}
+
 static void fastram_set_advertisement(int enabled)
 {
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6, enabled);
+	mntzorro_ctrl6_set(MNTZORRO_CTRL6_FASTRAM_READY, enabled);
 	/* REG6 reads the aperture ACK, not the gate. A Zorro III bitstream
 	 * without the current Fast RAM capability cannot prove that it
 	 * withheld the Fast RAM PIC. Do not enable software reboot on it. */
@@ -959,7 +1108,9 @@ static uint32_t adau_watch_interval_s = 1U;
 /* Once a second, check that the ADAU1701 still runs its program. A glitch
  * on its RESET line (e.g. hot-plugging an audio jack) leaves it at
  * power-on defaults with every output silent; reload it then instead of
- * waiting for an Amiga reset. Runs only while no scene commit, save or
+ * waiting for an Amiga reset. The reset before the reload silences a
+ * running chip too, so a check that fails is repeated once and only two
+ * failures in a row count. Runs only while no scene commit, save or
  * bench session is in flight, so the reapply starts from a settled state.
  * The reload reprograms the DSP only: the FPGA formatters and every
  * client-visible audio state keep running. */
@@ -979,6 +1130,11 @@ static void audio_dsp_watch(void)
 	if (!adau_recovery_pending) {
 		if (audio_adau_core_running())
 			return;
+		if (audio_adau_core_running()) {
+			printf("[audio] DSP check failed once; "
+			       "the program is running\n");
+			return;
+		}
 		printf("[audio] DSP lost its program: reloading\n");
 		adau_recovery_pending = 1;
 	}
@@ -1001,16 +1157,21 @@ static void audio_dsp_watch(void)
 void handle_amiga_reset(enum amiga_reset_mode mode) {
 	/* amiga_boot_reset_pass is consumed by the Fast-RAM step below. */
 	const int boot_pass = amiga_boot_reset_pass;
+	/* Drawing after the acknowledge is off until the next driver asks for
+	 * it. The service loop empties the queue before it looks for a reset,
+	 * so nothing is left that could be drawn into released memory. */
+	blitter_async_reset();
 	sdk_mailbox_begin_amiga_reset();
 
-	/* A FWUP job on core 1 may still own FatFs and the SD card; the
-	 * Fast-RAM re-read and the storage reset below use both, and the
-	 * mailbox quiesce would cut a long SD write short. A job stuck past
-	 * the wait means core 1 is wedged in the SD driver: stop it now, as
-	 * the reset's own quiesce would, before core 0 touches the card. */
-	if (!fwup_wait_idle()) {
+	/* A FWUP or block-store job on core 1 may still own FatFs and the SD
+	 * card; the Fast-RAM re-read and the storage reset below use both,
+	 * and the mailbox quiesce would cut a long SD write short. A job stuck
+	 * past the wait means core 1 is wedged in the SD driver: stop it now,
+	 * as the reset's own quiesce would, before core 0 touches the card. */
+	if (!sd_card_wait_idle()) {
 		scheduler_quiesce_for_reset();
 		fw_update_forget_queued();
+		block_store_jobs_forget();
 	}
 	/* Fast-Ram gate (fast-ram-cfg KTD4): close the gate the moment a
 	 * reset is detected -- the fail-safe presentation -- then rederive
@@ -1166,6 +1327,13 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 			printf("[scene] post-reset apply failed; DSP holds defaults\n");
 			audio_scene_apply_after_dsp_init();
 		}
+	} else {
+		/* The DSP is kept, but the formatters still have to follow the
+		 * buffer pointers this pass moved back to the standard rings. A
+		 * register-fed AHI session leaves their DMA on its own buffers,
+		 * and audio_set_rx_buffer() holds capture off until they
+		 * restart. */
+		audio_init_i2s();
 	}
 	/* This pass reloaded the DSP or verified it running. */
 	adau_recovery_pending = 0;
@@ -1199,8 +1367,54 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 }
 
 
+/* Core 0 samples these at most once per millisecond in Auto. Count actual
+ * work, not an installed MiniGL worker, empty scans or status reads. */
+int cpu_clock_services_busy(void)
+{
+	taskq_shared_t *sh = scheduler_shared();
+	static uint32_t previous_tasks, previous_gl, previous_requests;
+	static uint32_t previous_gl_poll;
+	static uint16_t previous_capture;
+	uint32_t tasks = sh->tasks_on_core1;
+	uint32_t gl = sh->minigl_packets_on_core1;
+	uint32_t requests = sdk_mailbox_request_count();
+	uint16_t capture = audio_get_rx_status();
+	/* A packet drawn on the ARM can outlast the quiet period, and the packet
+	 * count only moves when it ends. */
+	int gl_running = scheduler_minigl_running(sh, &previous_gl_poll);
+	int changed = tasks != previous_tasks || gl != previous_gl ||
+		requests != previous_requests || capture != previous_capture;
+
+	previous_tasks = tasks;
+	previous_gl = gl;
+	previous_requests = requests;
+	previous_capture = capture;
+	return changed || gl_running || taskq_has_active(&sh->queue) ||
+		zzapp_rec_next_allocated(0U) < zzapp_rec_capacity() ||
+		audio_fabric_ownership() != AUDIO_FABRIC_IDLE ||
+		sd_card_core1_owned() || usb_proxy_async_xfer_pending();
+}
+
+/* Fetch two lines per L2 miss (double linefill) and prefetch 7 lines ahead.
+ * Large screen-to-screen copies take about a quarter less time. The BSP turns
+ * L2 on before main() and the setting must change with it off, so do it
+ * before core 1, interrupts and DMA start. The second flush writes back lines
+ * that L1 evicted into L2 between the first flush and the disable. */
+#define PL310_PREFETCH_CTRL 0xF8F02F60U
+#define PL310_PREFETCH_DOUBLE_LINEFILL_7 0x70000007U
+
+static void l2_enable_double_linefill(void)
+{
+	Xil_L2CacheDisable();
+	Xil_L2CacheFlush();
+	*(volatile uint32_t *)PL310_PREFETCH_CTRL = PL310_PREFETCH_DOUBLE_LINEFILL_7;
+	dsb();
+	Xil_L2CacheEnable();
+}
+
 int main() {
 	init_platform();
+	l2_enable_double_linefill();
 	core1_console_init();
 	/* The BSP leaves TPIDRURO at 0, which would put thread-local
 	 * variables at physical address 0x8. */
@@ -1274,6 +1488,33 @@ int main() {
 #else
 	zzm_minigl_boot_caps_init(ZZM_MINIGL_IMAGE_STANDARD);
 #endif
+
+	if (zz_config_get()->rasterix_clock_present) {
+		// After the boot caps probe, which tells whether the bitstream
+		// has the clock control; without it nothing is written.
+		const struct zz_config *cfg = zz_config_get();
+
+		printf("[CFG] rasterix clock: %s%s\n",
+		       cfg->rasterix_clock ? "on" : "auto",
+		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
+		       "" : " unsupported by bitstream");
+	}
+
+	if (z3_write_supported()) {
+		const struct zz_config *cfg = zz_config_get();
+		uint16_t mode = zz_config_z3_write_boot();
+
+		z3_write_set(mode);
+		printf("[CFG] Zorro III memory writes: %s%s\n",
+		       z3_write_level == ZZ_Z3_WRITE_FASTEST ? "fastest" :
+		       z3_write_level == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
+		       mode != z3_write_level ?
+		       " (fastest asked for, this bitstream lacks it)" :
+		       mode == cfg->z3_write && cfg->z3_write_present &&
+		       !cfg->z3_write_invalid ? "" :
+		       mode == ZZ_Z3_WRITE_FAST ? " (default)" :
+		       " (no valid setting read)");
+	}
 
 	video_state = video_init();
 
@@ -1442,6 +1683,22 @@ int main() {
 		       (unsigned)ring_base);
 	}
 #endif
+	/* Map the window and scaled present alias before core 1 starts
+	 * and before the translation table template is copied. */
+	struct aar_window_scanout scanout = { .nc_alias = 1 };
+	for (uint32_t offset = 0U; offset < P96_VRAM_NC_ALIAS_BYTES; offset += 0x00100000U) {
+		if (!mmu_section_alias_ddr_noncacheable(
+			    (uintptr_t)(P96_VRAM_NC_ALIAS_ADDRESS + offset),
+			    (uintptr_t)(Z3_P96_VRAM_ADDRESS + offset))) {
+			scanout.nc_alias = 0;
+			break;
+		}
+	}
+	if (scanout.nc_alias)
+		zzapp_services_vram_nc_alias_ready();
+	else
+		printf("[video] no non-cacheable P96 VRAM alias: window and "
+		       "scaled presents write through the caches\r\n");
 #if ZZ9000_SKIP_INITIAL_MEDIA_INIT
 	handle_amiga_reset(AMIGA_RESET_FAST);
 #else
@@ -1515,23 +1772,12 @@ int main() {
 #endif
 	volatile struct ZZ9K_ENV* arm_run_env = arm_app_get_run_env();
 
-	// graphics temporary registers
-	uint32_t reg_pan_hi = 0;
-	uint16_t rect_x1 = 0;
-	uint16_t rect_x2 = 0;
-	uint16_t rect_x3 = 0;
-	uint16_t rect_y1 = 0;
-	uint16_t rect_y2 = 0;
-	uint16_t rect_y3 = 0;
-	uint16_t blitter_dst_pitch = 0;
-	uint32_t rect_rgb = 0;
-	uint32_t rect_rgb2 = 0;
-	uint32_t blitter_colormode = MNTVA_COLOR_32BIT;
-	uint32_t blitter_colormode_hibyte = 0;
-	uint16_t blitter_src_pitch = 0;
-	uint16_t blitter_user1 = 0;
-	uint16_t blitter_user2 = 0;
-	int16_t blitter_user3 = 0;	// line Bresenham work-variable seed
+	// graphics temporary registers, started over on an Amiga reset
+	struct blitter_regs blit_regs;
+	blitter_regs_init(&blit_regs);
+	struct aar_window_copy_args aar_copy = {0};
+	uint32_t aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+	uint32_t aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
 	// REG_ZZ_VCAP_GEOMETRY_WIDTH, consumed by the next COMMIT
 	struct vcap_geometry_reg vcap_geometry_reg = { 0, 0 };
 
@@ -1541,13 +1787,25 @@ int main() {
 	// key selected for REG_ZZ_CONFIG_KEY queries
 	uint16_t config_query_key = ZZ_CONFIG_KEY_LOADED;
 
-	// REG_ZZ_CONFIG_FILE raw-read state
-	uint16_t config_file_status = ZZ_CONFIG_FILE_IDLE;
-	uint32_t config_file_len = 0;
-
 	// zorro state
 	u32 zstate_raw = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
-	int amiga_reset_seen = ((zstate_raw & 0xff) == 0);
+	struct zorro_reset_watch reset_watch;
+	zorro_reset_watch_init(&reset_watch, zstate_raw);
+	/* Evidence for an Amiga session that never shows its RTG screen (seen
+	 * once after a card restart): when the session began (boot, or the
+	 * reset that started it), the longest stretch between two reset-watch
+	 * samples in it, the host's register writes in it and whether one of
+	 * them set a video mode (REG_ZZ_MODE, which the RTG driver writes when
+	 * it shows a screen). */
+	XTime session_start;
+	XTime_GetTime(&session_start);
+	cpu_clock_init(zz_config_get()->cpu_clock, session_start);
+	XTime watch_last = 0;
+	XTime watch_gap_max = 0;
+	XTime session_last_write = 0;
+	uint32_t session_writes = 0U;
+	int session_mode_set = 0;
+	int session_reported = 0;
 	int need_req_ack = 0;
 	int videocap_backing_arm_pending = 1;
 
@@ -1568,13 +1826,31 @@ int main() {
 #endif
 	uint8_t aperture_ack_poll_divider = 0;
 	uint32_t core1_fault_reported = CORE_FAULT_NONE;
+	/* The housekeeping at the top and bottom of a pass runs on a timer, not
+	 * on every pass. A Zorro register access waits for the pass it lands in,
+	 * and with the housekeeping in every pass that was 6.7 us for a plain
+	 * register read on an A4000/68060 (2.5 us on firmware 2.9.1). Passes in
+	 * between only read the Zorro state and serve the request. */
+	XTime hk_last_run = 0;
+	int hk_saw_request = 0;
+	/* Set by a timed pass and cleared by the idle pass that has run the
+	 * background work: a timed pass that serves a request leaves it to the
+	 * next idle pass, not to the next timed one. */
+	int bg_due = 0;
 
 	while (1) {
 		/* Timer read of this pass, taken once at the top; the module
 		 * loader and the mailbox poll deadline use it. */
 		XTime module_now;
 		int audio_scene_busy = 0;
+		int clock_work = 0;
+		int hk_due;
 
+		XTime_GetTime(&module_now);
+		hk_due = (module_now - hk_last_run) >= ZORRO_HK_TICKS;
+		if (hk_due) {
+		bg_due = 1;
+		hk_last_run = module_now;
 		watchdog_kick();
 		core1_console_drain();
 		sd_activity_led_poll();
@@ -1606,23 +1882,32 @@ int main() {
 		if (usb_read_pending) {
 			usb_status = zz_usb_read_blocks(0, usb_storage_read_block, usb_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			usb_read_pending = 0;
+			usb_proxy_aperture_written(usb_read_write_num_blocks * 512U);
 		}
 		if (usb_write_pending) {
 			usb_status = zz_usb_write_blocks(0, usb_storage_write_block, usb_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			usb_write_pending = 0;
+			usb_proxy_aperture_written(usb_read_write_num_blocks * 512U);
 		}
 #endif
 
-		/* While a FWUP job runs on core 1 it owns FatFs and the SD
-		 * card; SD-drive requests wait (the Amiga keeps reading BUSY). */
-		if (sd_read_pending && !fw_update_busy()) {
+		/* While a FWUP or block-store job runs on core 1 it owns FatFs
+		 * and the SD card; SD-drive requests wait (the Amiga keeps
+		 * reading BUSY). A block-store job is one bounded unit, and no
+		 * new one starts while a request waits here. Their blocks
+		 * share the USB aperture. */
+		if (sd_read_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_read_blocks(sd_storage_read_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_read_pending = 0;
+			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
-		if (sd_write_pending && !fw_update_busy()) {
+		if (sd_write_pending && !sd_card_core1_owned()) {
 			sd_status = sd_storage_write_blocks(sd_storage_write_block, sd_read_write_num_blocks, (void*)USB_BLOCK_STORAGE_ADDRESS);
 			sd_write_pending = 0;
+			usb_proxy_aperture_written(sd_read_write_num_blocks * 512U);
 		}
+		if (sd_boot_pending || config_file_pending)
+			sd_aux_poll();
 
 		{
 			uint16_t result;
@@ -1633,7 +1918,7 @@ int main() {
 			if (fw_update_take_result(&result) && !fwup_pending)
 				fwup_publish(result);
 		}
-		if (fwup_pending && !fw_update_busy()) {
+		if (fwup_pending && !sd_card_core1_owned()) {
 			/* Copy the command's bytes before the shared buffer is
 			 * reused, then let core 1 do the FatFs work: one SD write
 			 * has taken 0.72 s, and on this loop that holds every
@@ -1667,13 +1952,22 @@ int main() {
 		 * runs, so a scene/equalizer commit's ~170-transaction
 		 * sequence interleaves with the per-period AHI traffic and
 		 * never blocks the mailbox dispatch below. */
-		/* Its scene saves write ZZ9000.CFG, so it waits out a FWUP
+		/* Its scene saves write ZZ9000.CFG, so it waits out a core-1
 		 * job that owns the SD card. */
-		if (!fw_update_busy()) {
+		if (!sd_card_core1_owned()) {
 			audio_scene_busy = audio_scene_poll();
 			audio_dsp_watch();
 		}
 		host_reboot_step(audio_scene_busy);
+		/* AAR block stores: the next job for core 1 (an app's request,
+		 * an ended app's closes, a create step), queued last so that
+		 * zzsd, a firmware update and the scene saves above get the
+		 * card first whenever it comes free. Core 0 itself never
+		 * touches the card for a store; a pending reboot drains. */
+		if (!sd_read_pending && !sd_write_pending && !fwup_pending &&
+		    host_reboot_request.phase == HOST_REBOOT_IDLE)
+			block_store_jobs_poll();
+		} /* hk_due */
 		/* MiniGL packet polling is core-1-only. */
 		u32 zstate = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG3);
 		u32 aperture_flags = sdk_aperture_runtime_flags();
@@ -1691,6 +1985,21 @@ int main() {
 		zstate_raw = zstate;
 		u32 writereq = (zstate & (1 << 31));
 		u32 readreq = (zstate & (1 << 30));
+
+		/* Operations queued for drawing after their acknowledge
+		 * (REG_ZZ_BLITTER_ASYNC) are drawn before the ARM does anything
+		 * else the Amiga asks for: here for reads and for everything an
+		 * idle pass serves (mailbox, doorbells, the reset watch), and
+		 * in the write branch for every write that is not itself
+		 * queued. A read is answered with the status sampled after the
+		 * drawing. */
+		if (!writereq) {
+			uint32_t status = zstate_raw;
+
+			clock_work |= blitter_queue_drain_status(video_state,
+					&status, zorro_status_read);
+			zstate_raw = status;
+		}
 
 		if (writereq) {
 			u32 zaddr = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG0);
@@ -1713,19 +2022,25 @@ int main() {
 				if (zaddr >= MNT_FB_BASE) {
 					ptr = ptr + zaddr - MNT_FB_BASE;
 				} else if (zaddr < MNT_REG_BASE + 0x8000) {
-					// NOP (RX frame is here)
+					// 0x2000 - 0x7fff RX frames and boot ROM: read-only
+					ptr = NULL;
 				} else if (zaddr < MNT_REG_BASE + 0xa000) {
-					// 0x8000 - 0x9fff ETH TX frame (Z2)
+					// 0x8000 - 0x9fff ETH TX frame. The FPGA writes this
+					// window and the next one to DDR itself; only a
+					// bitstream without that path sends them here.
 					ptr = (u8*)TX_FRAME_ADDRESS + zaddr - MNT_REG_BASE - 0x8000;
 				} else if (zaddr < MNT_REG_BASE + 0x10000) {
-					// 0xa000 - 0xffff USB block storage (Z2)
+					// 0xa000 - 0xffff USB block storage
 					ptr = (u8*)USB_BLOCK_STORAGE_ADDRESS + zaddr - MNT_REG_BASE - 0xa000;
 				}
 
 				// FIXME cache this
 				u32 z3 = (zstate_raw & (1 << 25));
 
-				if (z3) {
+				clock_work |= blitter_queue_drain(video_state);
+				if (ptr == NULL) {
+					// read-only window: nothing to store
+				} else if (z3) {
 					if (ds3) ptr[0] = zdata >> 24;
 					if (ds2) ptr[1] = zdata >> 16;
 					if (ds1) ptr[2] = zdata >> 8;
@@ -1753,7 +2068,13 @@ int main() {
 					}
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
+				/* REG_ZZ_BLITTER_DMA_OP decides for itself below. */
+				if (zaddr != REG_ZZ_BLITTER_DMA_OP)
+					clock_work |= blitter_queue_drain(video_state);
+				clock_work |= cpu_clock_work_register(zaddr, module_now);
 				sdk_diag_last_reg_write_addr = zaddr;
+				session_writes++;
+				session_last_write = module_now;
 				sdk_diag_last_reg_write_raw_addr = raw_zaddr;
 				sdk_diag_last_reg_write_data = zdata & 0xffff;
 				sdk_diag_last_reg_write_ds =
@@ -1762,10 +2083,10 @@ int main() {
 				switch (zaddr) {
 				// Various blitter/video registers
 				case REG_ZZ_PAN_HI:
-					reg_pan_hi = zdata << 16;
+					blit_regs.pan_hi = zdata << 16;
 					break;
 				case REG_ZZ_PAN_LO: {
-					u32 raw_pan = reg_pan_hi | zdata;
+					u32 raw_pan = blit_regs.pan_hi | zdata;
 
 					/* The native-display switch names the old fixed
 					 * capture area; capture derives its own origin, and
@@ -1775,39 +2096,37 @@ int main() {
 						break;
 
 					// cursor offset support for p96 panning
-					video_state->sprite_x_offset = rect_x1;
-					video_state->sprite_y_offset = rect_y1;
+					video_state->sprite_x_offset = blit_regs.x1;
+					video_state->sprite_y_offset = blit_regs.y1;
 
-					// FIXME: document/comment this. rect_x1/x2/y1 are used for panning inside of a screen
-					// together with blitter_colormode
+					// FIXME: document/comment this. x1/x2/y1 are used for panning inside of a screen
+					// together with the colour mode
 					// TODO: rework to dedicated registers because this makes it hard to debug
 
-					video_state->framebuffer_pan_width = rect_x2;
-					u32 framebuffer_color_format = blitter_colormode;
-					video_state->framebuffer_pan_offset = raw_pan;
-					video_state->framebuffer_pan_offset += (rect_x1 << blitter_colormode);
-					video_state->framebuffer_pan_offset += (rect_y1 * (video_state->framebuffer_pan_width << framebuffer_color_format));
+					video_state->framebuffer_pan_width = blit_regs.x2;
+					video_state->framebuffer_pan_offset =
+							blitter_regs_pan_offset(&blit_regs, raw_pan);
 					video_state->host_pan_offset = video_state->framebuffer_pan_offset;
 					video_state->host_pan_width = video_state->framebuffer_pan_width;
 					break;
 				}
 
 				case REG_ZZ_BLIT_SRC_HI:
-					blitter_src_offset = zdata << 16;
+					blit_regs.src_offset = zdata << 16;
 					break;
 				case REG_ZZ_BLIT_SRC_LO:
-					blitter_src_offset |= zdata;
+					blit_regs.src_offset |= zdata;
 					break;
 				case REG_ZZ_BLIT_DST_HI:
-					blitter_dst_offset = zdata << 16;
+					blit_regs.dst_offset = zdata << 16;
 					break;
 				case REG_ZZ_BLIT_DST_LO:
-					blitter_dst_offset |= zdata;
+					blit_regs.dst_offset |= zdata;
 					break;
 
 				case REG_ZZ_COLORMODE:
-					blitter_colormode = zdata & 0x0f;
-					blitter_colormode_hibyte = zdata >> 8;
+					blit_regs.colormode = zdata & 0x0f;
+					blit_regs.colormode_hibyte = zdata >> 8;
 					break;
 			case REG_ZZ_CONFIG:
 				// enable/disable INT6 for ethernet, audio, and vblank
@@ -1825,9 +2144,8 @@ int main() {
 					if (zdata & 128) {
 						amiga_interrupt_clear(AMIGA_INTERRUPT_SDK);
 					}
-					if (zzusb_event_ack_mask(zdata)) {
-						amiga_interrupt_clear(AMIGA_INTERRUPT_USB);
-					}
+					if (zzusb_event_ack_mask(zdata))
+						amiga_interrupt_clear(zzusb_event_ack_mask(zdata));
 				} else {
 					if (zdata & 128) {
 						// bit 7 = vblank-only mode, only modify vblank enable
@@ -1850,6 +2168,7 @@ int main() {
 					int colormode = (zdata & 0xf00) >> 8;
 					int scalemode = (zdata & 0xf000) >> 12;
 
+					session_mode_set = 1;
 					video_mode_init(mode, scalemode, colormode);
 
 					// FIXME
@@ -1869,8 +2188,8 @@ int main() {
 					break;
 				//case REG_ZZ_SPRITE_X:
 				case REG_ZZ_SPRITE_Y:
-					video_state->sprite_x_base = (int16_t)rect_x1;
-					video_state->sprite_y_base = (int16_t)rect_y1;
+					video_state->sprite_x_base = (int16_t)blit_regs.x1;
+					video_state->sprite_y_base = (int16_t)blit_regs.y1;
 					update_hw_sprite_pos();
 
 					break;
@@ -1885,16 +2204,16 @@ int main() {
 					}
 
 					uint8_t* bmp_data = (uint8_t*) ((u32) video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					video_state->sprite_x_offset = rect_x1;
-					video_state->sprite_y_offset = rect_y1;
+					video_state->sprite_x_offset = blit_regs.x1;
+					video_state->sprite_y_offset = blit_regs.y1;
 
-					int double_sprite = (rect_x2 >> 8) & 1;
-					int hires_sprite = (rect_y2 >> 8) & 1;
+					int double_sprite = (blit_regs.x2 >> 8) & 1;
+					int hires_sprite = (blit_regs.y2 >> 8) & 1;
 
-					video_state->sprite_width  = rect_x2;
-					video_state->sprite_height = rect_y2;
+					video_state->sprite_width  = blit_regs.x2;
+					video_state->sprite_height = blit_regs.y2;
 
 					clear_hw_sprite();
 					update_hw_sprite(bmp_data, double_sprite, hires_sprite);
@@ -1902,65 +2221,65 @@ int main() {
 					break;
 				}
 				case REG_ZZ_SPRITE_COLORS: {
-					video_state->sprite_colors[zdata] = (blitter_user1 << 16) | blitter_user2;
+					video_state->sprite_colors[zdata] = (blit_regs.user1 << 16) | blit_regs.user2;
 					if (zdata != 0 && video_state->sprite_colors[zdata] == 0xff00ff)
 						video_state->sprite_colors[zdata] = 0xfe00fe;
 					break;
 				}
 				case REG_ZZ_SRC_PITCH:
-					blitter_src_pitch = zdata;
+					blit_regs.src_pitch = zdata;
 					break;
 
 				case REG_ZZ_X1:
-					rect_x1 = zdata;
+					blit_regs.x1 = zdata;
 					break;
 				case REG_ZZ_Y1:
-					rect_y1 = zdata;
+					blit_regs.y1 = zdata;
 					break;
 				case REG_ZZ_X2:
-					rect_x2 = zdata;
+					blit_regs.x2 = zdata;
 					break;
 				case REG_ZZ_Y2:
-					rect_y2 = zdata;
+					blit_regs.y2 = zdata;
 					break;
 				case REG_ZZ_ROW_PITCH:
-					blitter_dst_pitch = zdata;
+					blit_regs.dst_pitch = zdata;
 					break;
 				case REG_ZZ_X3:
-					rect_x3 = zdata;
+					blit_regs.x3 = zdata;
 					break;
 				case REG_ZZ_Y3:
-					rect_y3 = zdata;
+					blit_regs.y3 = zdata;
 					break;
 
 				case REG_ZZ_USER1:
-					blitter_user1 = zdata;
+					blit_regs.user1 = zdata;
 					break;
 				case REG_ZZ_USER2:
-					blitter_user2 = zdata;
+					blit_regs.user2 = zdata;
 					break;
 				case REG_ZZ_USER3:
-					blitter_user3 = (int16_t)zdata;
+					blit_regs.user3 = (int16_t)zdata;
 					break;
 				case REG_ZZ_USER4:
 					// FIXME unused
 					break;
 
 				case REG_ZZ_RGB_HI:
-					rect_rgb &= 0xffff0000;
-					rect_rgb |= (((zdata & 0xff) << 8) | zdata >> 8);
+					blit_regs.rgb &= 0xffff0000;
+					blit_regs.rgb |= (((zdata & 0xff) << 8) | zdata >> 8);
 					break;
 				case REG_ZZ_RGB_LO:
-					rect_rgb &= 0x0000ffff;
-					rect_rgb |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
+					blit_regs.rgb &= 0x0000ffff;
+					blit_regs.rgb |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
 					break;
 				case REG_ZZ_RGB2_HI:
-					rect_rgb2 &= 0xffff0000;
-					rect_rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8);
+					blit_regs.rgb2 &= 0xffff0000;
+					blit_regs.rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8);
 					break;
 				case REG_ZZ_RGB2_LO:
-					rect_rgb2 &= 0x0000ffff;
-					rect_rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
+					blit_regs.rgb2 &= 0x0000ffff;
+					blit_regs.rgb2 |= (((zdata & 0xff) << 8) | zdata >> 8) << 16;
 					break;
 
 				// Generic acceleration ops
@@ -1973,50 +2292,55 @@ int main() {
 				// DMA RTG rendering
 				case REG_ZZ_BLITTER_DMA_OP: {
 					activate_aperture_layout_if_acknowledged();
-					handle_blitter_dma_op(video_state, zdata);
+					if (!blitter_queue_submit(video_state, zdata))
+						handle_blitter_dma_op(video_state, zdata);
 					break;
 				}
 
+				case REG_ZZ_BLITTER_ASYNC:
+					blitter_async_write(video_state, (uint16_t)zdata);
+					break;
+
 				// RTG rendering
 				case REG_ZZ_FILLRECT:
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 					uint8_t mask = zdata;
 
 					if (mask == 0xFF)
-						fill_rect_solid(rect_x1, rect_y1, rect_x2, rect_y2,
-								rect_rgb, blitter_colormode);
+						fill_rect_solid(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.rgb, blit_regs.colormode);
 					else
-						fill_rect(rect_x1, rect_y1, rect_x2, rect_y2, rect_rgb,
-								blitter_colormode, mask);
+						fill_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.rgb,
+								blit_regs.colormode, mask);
 					break;
 
 				case REG_ZZ_COPYRECT: {
-					mask = blitter_colormode_hibyte;
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					mask = blit_regs.colormode_hibyte;
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
 					switch (zdata) {
 					case 1: // Regular BlitRect
-						if (mask == 0xFF || (mask != 0xFF && (blitter_colormode != MNTVA_COLOR_8BIT)))
-							copy_rect_nomask(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-											rect_y3, blitter_colormode,
+						if (mask == 0xFF || (mask != 0xFF && (blit_regs.colormode != MNTVA_COLOR_8BIT)))
+							copy_rect_nomask(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+											blit_regs.y3, blit_regs.colormode,
 											(uint32_t*) ((u32)video_state->framebuffer
-													+ blitter_dst_offset),
-											blitter_dst_pitch, MINTERM_SRC);
+													+ blit_regs.dst_offset),
+											blit_regs.dst_pitch, MINTERM_SRC);
 						else
-							copy_rect(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-									rect_y3, blitter_colormode,
+							copy_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+									blit_regs.y3, blit_regs.colormode,
 									(uint32_t*) ((u32)video_state->framebuffer
-											+ blitter_dst_offset),
-									blitter_dst_pitch, mask);
+											+ blit_regs.dst_offset),
+									blit_regs.dst_pitch, mask);
 						break;
 					case 2: // BlitRectNoMaskComplete
-						copy_rect_nomask(rect_x1, rect_y1, rect_x2, rect_y2, rect_x3,
-										rect_y3, blitter_colormode,
+						copy_rect_nomask(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+										blit_regs.y3, blit_regs.colormode,
 										(uint32_t*) ((u32)video_state->framebuffer
-												+ blitter_src_offset),
-										blitter_src_pitch, mask); // Mask in this case is minterm/opcode.
+												+ blit_regs.src_offset),
+										blit_regs.src_pitch, mask); // Mask in this case is minterm/opcode.
 						break;
 					}
 
@@ -2024,13 +2348,13 @@ int main() {
 				}
 
 				case REG_ZZ_FILLTEMPLATE: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t* tmpl_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
-					set_fb_bytes((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+							+ blit_regs.src_offset);
+					set_fb_bytes((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					uint8_t bpp = 2 * blitter_colormode;
+					uint8_t bpp = 2 * blit_regs.colormode;
 					if (bpp == 0)
 						bpp = 1;
 					uint16_t loop_rows = 0;
@@ -2039,18 +2363,18 @@ int main() {
 					if (zdata & 0x8000) {
 						// pattern mode
 						loop_rows = zdata & 0xff;
-						mask = blitter_user1;
-						blitter_src_pitch = 16;
-						pattern_fill_rect(blitter_colormode, rect_x1,
-								rect_y1, rect_x2, rect_y2, draw_mode, mask,
-								rect_rgb, rect_rgb2, rect_x3, rect_y3, tmpl_data,
-								blitter_src_pitch, loop_rows);
+						mask = blit_regs.user1;
+						blit_regs.src_pitch = 16;
+						pattern_fill_rect(blit_regs.colormode, blit_regs.x1,
+								blit_regs.y1, blit_regs.x2, blit_regs.y2, draw_mode, mask,
+								blit_regs.rgb, blit_regs.rgb2, blit_regs.x3, blit_regs.y3, tmpl_data,
+								blit_regs.src_pitch, loop_rows);
 					}
 					else {
-						template_fill_rect(blitter_colormode, rect_x1,
-								rect_y1, rect_x2, rect_y2, draw_mode, mask,
-								rect_rgb, rect_rgb2, rect_x3, rect_y3, tmpl_data,
-								blitter_src_pitch);
+						template_fill_rect(blit_regs.colormode, blit_regs.x1,
+								blit_regs.y1, blit_regs.x2, blit_regs.y2, draw_mode, mask,
+								blit_regs.rgb, blit_regs.rgb2, blit_regs.x3, blit_regs.y3, tmpl_data,
+								blit_regs.src_pitch);
 					}
 
 					break;
@@ -2058,10 +2382,10 @@ int main() {
 
 				case REG_ZZ_SCRATCH_COPY: { // Copy from scratch area
 					// FIXME for what?
-					for (int i = 0; i < rect_y1; i++) {
-						memcpy	((uint32_t*) ((u32)video_state->framebuffer + video_state->framebuffer_pan_offset + (i * rect_x1)),
-								 (uint32_t*) ((u32)Z3_SCRATCH_ADDR + (i * rect_x1)),
-								 rect_x1);
+					for (int i = 0; i < blit_regs.y1; i++) {
+						memcpy	((uint32_t*) ((u32)video_state->framebuffer + video_state->framebuffer_pan_offset + (i * blit_regs.x1)),
+								 (uint32_t*) ((u32)Z3_SCRATCH_ADDR + (i * blit_regs.x1)),
+								 blit_regs.x1);
 					}
 					break;
 				}
@@ -2120,7 +2444,7 @@ int main() {
 					break;
 
 				case REG_ZZ_SET_FEATURE:
-					switch (blitter_user1) {
+					switch (blit_regs.user1) {
 						case CARD_FEATURE_SECONDARY_PALETTE:
 							printf("[feature] SECONDARY_PALETTE: %lu\n",zdata);
 							// Enables/disables the secondary palette on screen split with P96 3.10+
@@ -2148,7 +2472,7 @@ int main() {
 							 * width, this write carries the height.
 							 * Kept for old clients; it leaves the RTG
 							 * driver's USER1/USER2 cache stale. */
-							set_videocap_geometry(blitter_user2,
+							set_videocap_geometry(blit_regs.user2,
 								(uint16_t)zdata);
 							break;
 						default:
@@ -2187,97 +2511,77 @@ int main() {
 					break;
 
 				case REG_ZZ_CONFIG_FILE:
-					// raw ZZ9000.CFG access for ZZTop: 0 resets the
-					// status handshake, 1 stages the file contents
-					// into the shared buffer (fresh from SD each time)
-					if (zdata == 0) {
+					/* RESET cancels a pending read; READ stages the
+					 * file when the card is available. */
+					if (zdata <= 1U) {
 						config_file_status = ZZ_CONFIG_FILE_IDLE;
-						config_file_len = 0;
-					} else if (zdata == 1) {
-						/* Reads ZZ9000.CFG from SD: not while a
-						 * FWUP job owns the card. */
-						if (fwup_wait_idle()) {
-							config_file_status = zz_config_read_raw(
-								(void*)USB_BLOCK_STORAGE_ADDRESS,
-								ZZ_CONFIG_MAX_SIZE - 1, &config_file_len);
-						} else {
-							config_file_status = ZZ_CONFIG_FILE_IO_ERROR;
-							config_file_len = 0;
-						}
-						// push ARM D-cache writes to DDR. The Zorro-bus read
-						// enters through the coherent ACP and would see cached
-						// bytes too; the flush keeps DDR current for any
-						// non-coherent DMA reader of this shared buffer
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS,
-						                     ZZ_CONFIG_MAX_SIZE);
-						printf("[CFG] raw read -> status %d len %lu\n",
-						       config_file_status,
-						       (unsigned long)config_file_len);
+						config_file_len = 0U;
+						config_file_pending = (zdata == 1U);
 					}
 					break;
 
 				case REG_ZZ_P2C: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t planes = (zdata & 0xFF00) >> 8;
 					uint8_t mask = (zdata & 0xFF);
-					uint8_t layer_mask = blitter_user2;
+					uint8_t layer_mask = blit_regs.user2;
 					uint8_t* bmp_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					p2c_rect(rect_x1, 0, rect_x2, rect_y2, rect_x3,
-							rect_y3, draw_mode, planes, mask,
-							layer_mask, blitter_src_pitch, bmp_data);
+					p2c_rect(blit_regs.x1, 0, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+							blit_regs.y3, draw_mode, planes, mask,
+							layer_mask, blit_regs.src_pitch, bmp_data);
 					break;
 				}
 
 				case REG_ZZ_P2D: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
 					uint8_t planes = (zdata & 0xFF00) >> 8;
 					uint8_t mask = (zdata & 0xFF);
-					uint8_t layer_mask = blitter_user2;
+					uint8_t layer_mask = blit_regs.user2;
 					uint8_t* bmp_data = (uint8_t*) ((u32)video_state->framebuffer
-							+ blitter_src_offset);
+							+ blit_regs.src_offset);
 
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
-					p2d_rect(rect_x1, 0, rect_x2, rect_y2, rect_x3,
-							rect_y3, draw_mode, planes, mask, layer_mask, rect_rgb,
-							blitter_src_pitch, bmp_data, blitter_colormode);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
+					p2d_rect(blit_regs.x1, 0, blit_regs.x2, blit_regs.y2, blit_regs.x3,
+							blit_regs.y3, draw_mode, planes, mask, layer_mask, blit_regs.rgb,
+							blit_regs.src_pitch, bmp_data, blit_regs.colormode);
 					break;
 				}
 
 				case REG_ZZ_DRAWLINE: {
-					uint8_t draw_mode = blitter_colormode_hibyte;
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
+					uint8_t draw_mode = blit_regs.colormode_hibyte;
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
 
-					// rect_x3 contains the pattern. if all bits are set for both the mask and the pattern,
+					// blit_regs.x3 contains the pattern. if all bits are set for both the mask and the pattern,
 					// there's no point in passing non-essential data to the pattern/mask aware function.
 
-					if (line_uses_solid_path(rect_x3, zdata, draw_mode))
-						draw_line_solid(rect_x1, rect_y1, rect_x2, rect_y2,
-								blitter_user1, blitter_user3, rect_rgb,
-								blitter_colormode);
+					if (line_uses_solid_path(blit_regs.x3, zdata, draw_mode))
+						draw_line_solid(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.user1, blit_regs.user3, blit_regs.rgb,
+								blit_regs.colormode);
 					else
-						draw_line(rect_x1, rect_y1, rect_x2, rect_y2,
-								blitter_user1, blitter_user3, rect_x3, rect_y3, rect_rgb,
-								rect_rgb2, blitter_colormode, zdata,
+						draw_line(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+								blit_regs.user1, blit_regs.user3, blit_regs.x3, blit_regs.y3, blit_regs.rgb,
+								blit_regs.rgb2, blit_regs.colormode, zdata,
 								draw_mode);
 					break;
 				}
 
 				case REG_ZZ_INVERTRECT:
-					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blitter_dst_offset),
-							blitter_dst_pitch);
-					invert_rect(rect_x1, rect_y1, rect_x2, rect_y2,
-							zdata & 0xFF, blitter_colormode);
+					set_fb_words((uint32_t*) ((u32)video_state->framebuffer + blit_regs.dst_offset),
+							blit_regs.dst_pitch);
+					invert_rect(blit_regs.x1, blit_regs.y1, blit_regs.x2, blit_regs.y2,
+							zdata & 0xFF, blit_regs.colormode);
 					break;
 
 				case REG_ZZ_SET_SPLIT_POS:
-					video_state->bgbuf_offset = blitter_src_offset;
+					video_state->bgbuf_offset = blit_regs.src_offset;
 					video_state->split_request_pos = zdata;
 					break;
 
@@ -2398,9 +2702,6 @@ int main() {
 					usb_proxy_pending_v2 =
 						(zdata & ZZUSB_DOORBELL_V2) ? 1 : 0;
 					usb_proxy_pending = 1;
-					if (usb_proxy_pending_v2)
-						usb_proxy_publish_diagnostics(
-							(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 1U);
 					break;
 				}
 				case REG_ZZ_SDBLK_TX_HI: {
@@ -2459,6 +2760,8 @@ int main() {
 					 * the Zorro request can be ack'd promptly; the
 					 * driver polls REG_ZZ_FWUP_STATUS for completion. */
 					fwup_pending_cmd = zdata & 0xFFFF;
+					/* Its chunk was staged in the USB aperture. */
+					usb_proxy_aperture_written(ZZUSB_APERTURE_SIZE);
 					/* The CRC armed for this command goes with it and is
 					 * disarmed, so a later command never inherits it. */
 					fwup_pending_has_crc = fw_update_crc_take(&fwup_pending_crc);
@@ -2471,41 +2774,11 @@ int main() {
 				case REG_ZZ_SD_BOOT_CMD: {
 					/* BOOT_CMD encoding: bits [3:0] = cmd, [15:4] = chunk.
 					 * Single 16-bit register write from the m68k driver. */
-					u32 cmd_word = zdata & 0xFFFF;
-					u32 cmd = cmd_word & 0xF;
-					u32 chunk_idx = (cmd_word >> 4) & 0xFFF;
-					/* Both commands read the SD card: not while a
-					 * FWUP job owns it (one that outlasts the wait
-					 * fails the command). */
-					if (cmd >= 1 && cmd < 10 && !fwup_wait_idle()) {
-						sd_boot_status = (uint16_t)-1;
-					} else if (cmd == 1) {
-						sd_boot_status = sd_boot_get_info((void*)USB_BLOCK_STORAGE_ADDRESS);
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS, 24u * 1024u);
-						printf("[SD] GETINFO -> %d\n", sd_boot_status);
-					} else if (cmd >= 2 && cmd < 10) {
-						/* LOADFS streams one 16 KB chunk at a time: the
-						 * shared buffer is only 24 KB visible on the bus,
-						 * so filesystems bigger than that must be read in
-						 * pieces. chunk_idx selects which 16 KB slice. */
-						uint32_t fs_size = 0;
-						int fs_idx = cmd - 2;
-						uint32_t chunk_offset = chunk_idx * (16u * 1024u);
-						sd_boot_status = sd_boot_load_fs_chunk(fs_idx, chunk_offset,
-						                                      16u * 1024u,
-						                                      (void*)USB_BLOCK_STORAGE_ADDRESS,
-						                                      &fs_size);
-						/* Push ARM D-cache writes to DDR. The Zorro-bus read
-						 * enters through the coherent ACP and would see cached
-						 * bytes too; the flush keeps DDR current for any
-						 * non-coherent DMA reader of this shared buffer. */
-						Xil_DCacheFlushRange((UINTPTR)USB_BLOCK_STORAGE_ADDRESS, 16u * 1024u);
-						if (sd_boot_status != 0 || chunk_idx == 0) {
-							printf("[SD] LOADFS idx=%d chunk=%lu off=%lu -> %d bytes=%lu\n",
-							       fs_idx, (unsigned long)chunk_idx,
-							       (unsigned long)chunk_offset,
-							       sd_boot_status, (unsigned long)fs_size);
-						}
+					uint16_t cmd_word = (uint16_t)zdata;
+					uint32_t cmd = cmd_word & 0xFU;
+					if (cmd >= 1U && cmd < 10U) {
+						sd_boot_status = SD_STATUS_BUSY;
+						sd_boot_pending = cmd_word;
 					} else {
 						printf("[SD] BOOT_CMD: cmd %lu out of range\n",
 						       (unsigned long)cmd);
@@ -2517,7 +2790,8 @@ int main() {
 					break;
 				}
 				case REG_ZZ_DEBUG_TIMER: {
-					audio_debug_timer(zdata);
+					if (!blitter_stats_control(zdata))
+						audio_debug_timer(zdata);
 					break;
 				}
 				case REG_ZZ_PRINT_CHR: {
@@ -2557,6 +2831,77 @@ int main() {
 					audio_set_interrupt_mask(mask);
 					break;
 				}
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_HI:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_LO:
+					if (z3)
+						aar_copy.src_offset = (aar_copy.src_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_HI:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffffU) |
+							((uint32_t)zdata << 16);
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_LO:
+					if (z3)
+						aar_copy.dst_offset = (aar_copy.dst_offset & 0xffff0000U) |
+							(uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_SRC_PITCH:
+					if (z3)
+						aar_copy.src_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_DST_PITCH:
+					if (z3)
+						aar_copy.dst_pitch = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROW_BYTES:
+					if (z3)
+						aar_copy.row_bytes = (uint16_t)zdata;
+					break;
+				case REG_ZZ_AAR_WINDOW_COPY_ROWS:
+					if (z3) {
+						aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+						video_get_scanout_span(&scanout.address, &scanout.bytes,
+								       &scanout.split_address);
+						if (aar_window_copy_rows(&aar_copy, (uint16_t)zdata,
+									 &scanout, aar_window_copy_card_ptr)) {
+							/* Order cached staging stores before the Zorro ACK too. */
+							__asm__ volatile("dsb st" ::: "memory");
+							aar_copy_status = ZZ_AAR_WINDOW_COPY_OK;
+						}
+					}
+					break;
+				case REG_ZZ_CPU_CLOCK:
+					cpu_clock_set(zdata, module_now);
+					break;
+				case REG_ZZ_Z3_WRITE:
+					/* Live bus level, read back through
+					 * ZZ_CONFIG_KEY_Z3_WRITE. */
+					z3_write_set((uint16_t)zdata);
+					break;
+				case REG_ZZ_RASTERIX_CLOCK:
+					/* Live clock policy, read back through
+					 * ZZ_CONFIG_KEY_RASTERIX_CLOCK. */
+					if (z3)
+						(void)zzm_minigl_rasterix_clock_set(zdata);
+					break;
+
+				case REG_ZZ_AAR_SCALE_TARGET:
+					if (z3) {
+						struct aar_scale_target target;
+
+						aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
+						if (aar_scale_target_from_args(&aar_copy, (uint16_t)zdata,
+									       &target) &&
+						    zzapp_services_scale_target(&target))
+							aar_scale_status = ZZ_AAR_SCALE_TARGET_OK;
+					}
+					break;
 				case REG_ZZ_SDK_DOORBELL:
 					sdk_mailbox_register_events |= SDK_MAILBOX_EVENT_DOORBELL;
 					sdk_diag_doorbell_count++;
@@ -2757,6 +3102,11 @@ int main() {
 					case REG_ZZ_VBLANK_STATUS:
 						data = (zstate_raw & (1 << 21));
 						break;
+					case REG_ZZ_BLITTER_ASYNC:
+						/* the driver's WaitBlitter: the queue
+						 * is empty by now */
+						data = blitter_async_read(video_state);
+						break;
 					case REG_ZZ_ARM_EV_SERIAL:
 						data = arm_app_output_event();
 						break;
@@ -2819,6 +3169,19 @@ int main() {
 					case REG_ZZ_SDK_DIAG_ZADDR:
 						data = sdk_diag_last_reg_write_raw_addr;
 						break;
+					case REG_ZZ_AAR_WINDOW_COPY_STATUS:
+						if (z3)
+							data = ZZ_AAR_WINDOW_COPY_MAGIC | aar_copy_status;
+						break;
+					case REG_ZZ_AAR_SCALE_TARGET:
+						if (z3)
+							data = ZZ_AAR_SCALE_TARGET_MAGIC | aar_scale_status;
+						break;
+					case REG_ZZ_AAR_SCANOUT_BLANK:
+						if (z3)
+							data = ZZ_AAR_SCANOUT_BLANK_MAGIC |
+								video_scanout_blank_in_us(zstate_raw);
+						break;
 					case REG_ZZ_USB_STATUS:
 						data = usb_status << 16;
 						break;
@@ -2866,10 +3229,30 @@ int main() {
 						/* The gamma an Amiga reset restores, same
 						 * 0 = no LUT stage convention as key 35. */
 						value = video_gamma_boot_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
+						value = cpu_clock_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
+						value = z3_write_query(&present);
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
+						/* live CSR state, Zorro III only */
+						value = 0;
+						if (z3)
+							value = zzm_minigl_rasterix_clock_query(
+								&present);
 					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_P2D_MASK) {
 						/* OP_P2D_MASK is in this image. */
 						value = ZZ_P2D_MASK_ABI;
+						present = 1;
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_TRANSPARENT_BLIT) {
+						value = ZZ_TRANSPARENT_BLIT_ABI;
+						present = 1;
+					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_SCROLL_COPY_PROFILE) {
+						/* gfx.c in this image has the burst scroll copy */
+						value = ZZ_SCROLL_COPY_PROFILE;
 						present = 1;
 					} else if (config_query_key >=
 					           ZZ_CONFIG_KEY_VCAP_GEOMETRY_REQUEST_WIDTH &&
@@ -2893,6 +3276,14 @@ int main() {
 					           ZZ_CONFIG_KEY_SCANOUT_FORMAT) {
 						/* runtime bitstream capability, not file content */
 						value = video_scanout_format_query(&present);
+					} else if (config_query_key >=
+					           ZZ_CONFIG_KEY_BUILD_ID_HI &&
+					           config_query_key <=
+					           ZZ_CONFIG_KEY_BUILD_DIRTY) {
+						/* which build this image is, not file content */
+						value = build_id_query(config_query_key,
+							ZZ9000_BUILD_GIT, ZZ9000_BUILD_DIRTY,
+							&present);
 					} else {
 						value = zz_config_query(
 							config_query_key, &present);
@@ -3003,10 +3394,11 @@ int main() {
 				usb_proxy_poll_deferred_command();
 			/* Sideband ISO/QUERY_CAPS commands also run while a control or
 			 * bulk transfer is in flight, as realtime audio needs them. */
-			if ((!usb_proxy_pending &&
-			     usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
-			    usb_proxy_deferred_command ==
-				USB_PROXY_DEFERRED_ASYNC_XFER)
+			if (bg_due &&
+			    ((!usb_proxy_pending &&
+			      usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) ||
+			     usb_proxy_deferred_command ==
+				USB_PROXY_DEFERRED_ASYNC_XFER))
 				usb_proxy_poll_maintenance();
 			if (usb_proxy_pending &&
 			    usb_proxy_deferred_command == USB_PROXY_DEFERRED_NONE) {
@@ -3017,7 +3409,6 @@ int main() {
 						(USB_BLOCK_STORAGE_ADDRESS + ZZUSB_CMD_SIZE);
 				uint8_t *proxy_data =
 					(uint8_t *)USB_BLOCK_STORAGE_ADDRESS + ZZUSB_DATA_OFFSET;
-				u32 proxy_buf_size = ZZUSB_APERTURE_SIZE;
 				uint32_t data_length;
 				uint32_t request_id;
 				uint32_t request_epoch;
@@ -3029,7 +3420,11 @@ int main() {
 
 				usb_proxy_pending = 0;
 				usb_proxy_pending_v2 = 0;
-				Xil_DCacheInvalidateRange((u32)proxy_cmd, proxy_buf_size);
+				/* The header now, the payload once its length is
+				 * checked: invalidating the whole 24 KiB aperture
+				 * through L1 and L2 cost about 70 us a request. */
+				Xil_DCacheInvalidateRange((u32)proxy_cmd,
+				                          ZZUSB_V2_HEADER_SIZE);
 				__asm__ __volatile__("dsb" ::: "memory");
 
 				memcpy(&usb_proxy_cmd_snapshot, (const void *)proxy_cmd,
@@ -3046,6 +3441,8 @@ int main() {
 					       sizeof(usb_proxy_ext_snapshot));
 					request_id = 0;
 					request_epoch = 0;
+					/* Version 1 payloads reach the diagnostic page. */
+					usb_proxy_aperture_written(ZZUSB_APERTURE_SIZE);
 				}
 
 				result = zzusb_validate_command(
@@ -3054,10 +3451,18 @@ int main() {
 				data_length = be32(&usb_proxy_cmd_snapshot.data_length);
 				direction = be16(&usb_proxy_cmd_snapshot.direction);
 				command = be16(&usb_proxy_cmd_snapshot.cmd);
+				clock_work |= result == ZZUSB_STATUS_OK &&
+					(command == ZZUSB_CMD_CONTROL_XFER ||
+					 command == ZZUSB_CMD_BULK_XFER ||
+					 command == ZZUSB_CMD_ISO_XFER ||
+					 command == ZZUSB_CMD_ISO_QUEUE);
 				if (result == ZZUSB_STATUS_OK &&
 				    usb_proxy_can_stage_payload() && data_length != 0 &&
 				    (direction == 0 ||
 				     command == ZZUSB_CMD_ISO_QUEUE)) {
+					Xil_DCacheInvalidateRange((u32)proxy_data,
+					                          data_length);
+					__asm__ __volatile__("dsb" ::: "memory");
 					memcpy(usb_proxy_data_snapshot, proxy_data, data_length);
 				}
 
@@ -3104,6 +3509,10 @@ int main() {
 					Xil_DCacheFlushRange((u32)proxy_cmd,
 					                     ZZUSB_V2_HEADER_SIZE);
 					__asm__ __volatile__("dsb" ::: "memory");
+					if (result != ZZUSB_STATUS_PENDING &&
+					    zzusb_wants_done_irq(&usb_proxy_cmd_snapshot,
+					                         is_v2))
+						amiga_interrupt_set(AMIGA_INTERRUPT_USB_DONE);
 				} else {
 					usb_proxy_note_late_completion(
 						&usb_proxy_cmd_snapshot, &usb_proxy_ext_snapshot,
@@ -3117,6 +3526,11 @@ int main() {
 						(volatile void *)USB_BLOCK_STORAGE_ADDRESS, 0U);
 			}
 
+			/* Background work of an idle pass, once per run of the
+			 * housekeeping timer: an idle pass that only looks for events
+			 * is over before the next Zorro request has to wait for it. */
+			if (bg_due) {
+			bg_due = 0;
 			{
 				// service the ethernet state machine every 10 ms; the old
 				// idle-iteration counter left it starved for seconds
@@ -3140,6 +3554,7 @@ int main() {
 			// render the wavetable voice engine into its fabric slot
 			// and drain its command ring; no-op without a session
 			audio_voice_session_poll();
+			} /* bg_due */
 
 			if (sdk_mailbox_register_events) {
 				uint32_t events = sdk_mailbox_register_events;
@@ -3166,6 +3581,7 @@ int main() {
 				sdk_diag_task_count++;
 			}
 			if (zstate & MNTZORRO_STATUS_SDK_DOORBELL) {
+				clock_work = 1;
 				sdk_mailbox_doorbell();
 				zzm_minigl_doorbell();
 				mntzorro_pulse_control(MNTZORRO_CTRL_SDK_DOORBELL_CLEAR);
@@ -3210,19 +3626,66 @@ int main() {
 			}
 
 			minigl_reset_poll();
-			if ((zstate & 0xff) == 0) {
-				if (!amiga_reset_seen) {
+			{
+				enum zorro_reset_event reset_event =
+					zorro_reset_watch_step(&reset_watch, zstate);
+
+				if (watch_last != 0U && module_now - watch_last > watch_gap_max)
+					watch_gap_max = module_now - watch_last;
+				watch_last = module_now;
+				if (reset_event == ZORRO_RESET_CONFIGURED_UNSEEN) {
+					/* The boot pass already reset the services; this
+					 * only records that a pulse went unseen. */
+					printf("[reset] Amiga configured the card %lu ms into "
+					       "this session, no reset sampled (longest watch "
+					       "gap %lu us)\r\n",
+					       (unsigned long)((module_now - session_start) /
+							       (COUNTS_PER_SECOND / 1000U)),
+					       (unsigned long)(watch_gap_max /
+							       (COUNTS_PER_SECOND / 1000000U)));
+					session_start = module_now;
+					session_writes = 0U;
+					session_mode_set = 0;
+					session_reported = 0;
+					watch_gap_max = 0;
+				} else if (reset_event != ZORRO_RESET_NONE) {
+					if (reset_event == ZORRO_RESET_INFERRED)
+						printf("[reset] pulse not sampled; card is unconfigured again\r\n");
+					session_start = module_now;
+					session_writes = 0U;
+					session_mode_set = 0;
+					session_reported = 0;
+					watch_gap_max = 0;
+					clock_work = 1;
 					minigl_begin_amiga_reset();
-					amiga_reset_seen = 1;
+					aar_copy = (struct aar_window_copy_args){0};
+					aar_copy_status = ZZ_AAR_WINDOW_COPY_INVALID;
+					aar_scale_status = ZZ_AAR_SCALE_TARGET_INVALID;
+					zzapp_services_scale_targets_drop();
+					blitter_regs_init(&blit_regs);
 					videocap_backing_arm_pending = 1;
 				}
-			} else {
-				if (videocap_backing_arm_pending) {
-					if (!video_videocap_backing_arm())
-						printf("[video] videocap backing unavailable after reset\n");
-					videocap_backing_arm_pending = 0;
+				/* Once per session: 90 s without a mode set. Says
+				 * whether the Amiga still talked to the card, and what
+				 * it wrote last. */
+				if (!session_mode_set && !session_reported &&
+				    module_now - session_start > (XTime)90U * COUNTS_PER_SECOND) {
+					printf("[reset] no RTG mode set 90 s into this Amiga "
+					       "session: %lu register writes, the last at "
+					       "0x%03lx %lu ms ago\r\n",
+					       (unsigned long)session_writes,
+					       (unsigned long)sdk_diag_last_reg_write_addr,
+					       session_writes == 0U ? 0UL :
+					       (unsigned long)((module_now - session_last_write) /
+							       (COUNTS_PER_SECOND / 1000U)));
+					session_reported = 1;
 				}
-				amiga_reset_seen = 0;
+			}
+			if ((zstate & 0xff) != ZORRO_STATE_RESET &&
+			    videocap_backing_arm_pending) {
+				if (!video_videocap_backing_arm())
+					printf("[video] videocap backing unavailable after reset\n");
+				videocap_backing_arm_pending = 0;
 			}
 
 			if (audio_request_init) {
@@ -3279,22 +3742,43 @@ int main() {
 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
 			need_req_ack = 0;
 		}
+		/* The Amiga has its acknowledge: draw what is queued, oldest
+		 * first, until it asks for something again. The rest of this
+		 * pass may touch a bitmap on its own account (the overlay poll
+		 * of a housekeeping pass hands the desktop to core 1, and
+		 * posting a PRESENT completion writes the PIP source); then
+		 * everything queued is drawn here first. */
+		if (blitter_queue_pending())
+			clock_work |= blitter_queue_run_after_ack(video_state,
+					hk_due || pip_present_task_queued(),
+					zorro_request_pending);
+		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post
-		 * their deferred completions EVERY iteration -- so results reach the
-		 * Amiga promptly even while display-load Zorro traffic keeps core 0 in
-		 * the write/read branches (exactly the contention case we offload for).
+		 * their deferred completions on every pass, whether or not the pass
+		 * served a request -- so results reach the Amiga promptly even while
+		 * display-load Zorro traffic keeps core 0 in the write/read branches
+		 * (exactly the contention case we offload for). Clients wait for
+		 * these: on the housekeeping timer the display flip of a full-screen
+		 * AAR app took 2.00 ms against 1.79 ms (FBNeo at 640x480 on an
+		 * A4000/68060).
 		 * The queue is opcode-agnostic; Phase 1 feeds it the crypto service,
 		 * later phases add image/compression and MP3. The opportunistic inline
 		 * SHORT-drain is gated on no Zorro request having been serviced this
 		 * iteration. Dormant (a cheap empty-queue scan) until core 1 is enabled.
 		 */
 		scheduler_core0_poll((writereq || readreq) ? 1 : 0, 0);
+		if (writereq || readreq)
+			hk_saw_request = 1;
+		if (hk_due) {
+		/* The app records' leases and watchdog: 3.3 us with no app on
+		 * the card, so on the timer. */
+		zzapp_core0_poll();
 		/* The voice poll only runs when no request was pending (see
 		 * above): under steady Zorro traffic it polls here, rate
 		 * limited to once per 2 ms. */
-		if (writereq || readreq) {
+		if (hk_saw_request) {
 			audio_fabric_lease_poll_busy();
 			audio_voice_session_poll_busy();
 		}
@@ -3303,6 +3787,8 @@ int main() {
 		 * (the ISR itself must not touch the single-producer queue)
 		 * and service deferred shadow frees. */
 		overlay_main_poll(video_state);
+		hk_saw_request = 0;
+		} /* hk_due */
 	}
 
 	cleanup_platform();

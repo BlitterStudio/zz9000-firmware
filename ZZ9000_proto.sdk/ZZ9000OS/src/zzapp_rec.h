@@ -76,7 +76,7 @@ typedef enum {
 	/* 1: state RETIRING, thread off the run list. */
 	ZZAPP_RETIRE_DETACHED,
 	/* 2-3: address space switched away, pointers detached, host-visible
-	 * blocks, display, audio, GL, sessions and staging returned. */
+	 * blocks, display, audio, GL, sessions and loader buffers returned. */
 	ZZAPP_RETIRE_RESOURCES,
 	/* 4: alias extents, L2 list, L2 reserve, L1, ASID returned
 	 * (zzapp_rec_retire_tables). */
@@ -143,8 +143,10 @@ typedef struct {
 	/* Replace the 1U << slot report masks. */
 	uint8_t perf_report_pending;
 	uint8_t perf_report_force;
-	uint32_t reserved[2];
 } zzapp_rec_kernel_t;
+
+/* Cortex-A9 has six BRPs. Leave BRP5 free for an instruction mismatch. */
+#define ZZAPP_DEBUG_BREAK_MAX 5U
 
 /* Client-facing claim state that follows the app (limits, load progress,
  * reasons, the client capability word). 64 bytes. */
@@ -162,7 +164,9 @@ typedef struct {
 	/* CPU share weight, 1..ZZAPP_WEIGHT_MAX: AAR_CB_WEIGHT as LOAD_BEGIN
 	 * read it, 0 selecting 1. 1 from the claim until then. */
 	uint32_t weight;
-	uint32_t reserved[6];
+	/* Core 1 debugger, valid only while this claim owns a monitor session. */
+	uint32_t debug_break_pc[ZZAPP_DEBUG_BREAK_MAX];
+	uint32_t debug_step_pc; /* Core 1: match is suppressed here, 0 when idle. */
 } zzapp_rec_claim_t;
 
 /* Host state of one app (was struct zzapp_host_slot in zzapp_host.c). */
@@ -252,8 +256,8 @@ typedef struct {
  *                     (zzapp_api.c)
  */
 /* Fits the service state within the fixed 16 KiB record on ARM and host. */
-#define ZZAPP_REC_SERVICES_BYTES 1184U
-#define ZZAPP_REC_LOADER_BYTES   384U
+#define ZZAPP_REC_SERVICES_BYTES 1232U
+#define ZZAPP_REC_LOADER_BYTES   368U
 #define ZZAPP_REC_SVC_BYTES      1440U /* includes counters for the GL 1.1 tail */
 #define ZZAPP_REC_DECODE_BYTES   64U
 
@@ -404,6 +408,12 @@ typedef struct zzapp_rec {
 	zzapp_rec_svc_part_t svc;
 	zzapp_rec_decode_part_t decode;
 	zzapp_rec_xport_t xport;
+	/* Core 1 debugger wire state. */
+	uint32_t debug_reply;
+	uint8_t debug_stop;
+	uint8_t debug_pending_stop;
+	uint8_t debug_monitor;
+	uint8_t debug_break_count;
 } zzapp_rec_t;
 
 _Static_assert(sizeof(zzapp_rec_hdr_t) == 64, "record header is one line");

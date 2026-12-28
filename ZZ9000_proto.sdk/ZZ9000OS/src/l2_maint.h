@@ -45,14 +45,18 @@ void l2_maint_dcache_clean_written_range(intptr_t address, uint32_t length);
  */
 void l2_maint_dcache_clean_outer_nc_range(intptr_t address, uint32_t length);
 /*
- * Publish CPU stores in a range mapped Normal inner AND outer non-cacheable (the MiniGL command ring
- * window when ZZ9000_MINIGL_RING_WINDOW_INNER_NC is set) to DDR for a device that only reads it:
+ * Publish CPU stores in a range mapped Normal inner AND outer non-cacheable
+ * (the P96 scanout alias or an inner-NC MiniGL ring) to DDR for a device that only reads it:
  * the stores sit in the core's store buffer and the PL310's write buffer, no cache holds them, so
  * a DSB (stores complete at the PL310) then one PL310 Cache Sync inside the shared lock (the PL310
  * acknowledges early) is the whole job. No cache maintenance by address. Not for any cacheable
  * range (dirty L1 lines would stay behind) and not for a range the device writes.
  */
 void l2_maint_dcache_publish_nc_range(intptr_t address, uint32_t length);
+/* Core 0 only, before writing P96 VRAM through its NC alias. Retire
+ * both cores' cached copies, preserving dirty bytes on partial lines.
+ * The caller owns the destination until publication. */
+void l2_maint_dcache_prepare_nc_range(intptr_t address, uint32_t length);
 void l2_maint_dcache_flush_range(intptr_t address, uint32_t length);
 void l2_maint_dcache_invalidate_range(intptr_t address, uint32_t length);
 void l2_maint_dcache_flush(void);

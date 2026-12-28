@@ -234,6 +234,11 @@ $1 ~ /^[0-9]+:$/ {
     if (ndx == "UND" && !(name in required) && !(name in cpp_required))
         report("undefined:" name, "undefined ELF symbol: " name)
 
+    # Only the two slot symbols from the link command may be global and
+    # absolute. Any other one is an address taken from a firmware ELF.
+    if (ndx == "ABS" && binding != "LOCAL" && type != "FILE" && name != "ZZM_SLOT" && name != "ZZM_SLOT_SIZE")
+        report("absolute", "absolute symbol ties the module to one firmware build: " name)
+
     if ((name == "__cxa_throw" || name == "__gxx_personality_v0" || name ~ /^_Unwind_/) &&
         section_index(ndx))
         report("exception:" name, "unwinding/throw support is not allowed: " name)

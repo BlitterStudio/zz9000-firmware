@@ -4,9 +4,59 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "zz9k/abi.h"
 #include "zz9k/caps.h"
 #include "zz9k/host.h"
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+static volatile uint16_t *reg16(uint32_t board_addr, uint32_t offset)
+{
+  return (volatile uint16_t *)((uint8_t *)(uintptr_t)board_addr + offset);
+}
+
+/* Config query: select a key, then read its value and its present flag. */
+static uint16_t config_query(uint32_t board_addr, uint16_t key,
+                             uint16_t *present)
+{
+  uint16_t value;
+
+  *reg16(board_addr, ZZ9K_REG_CONFIG_KEY) = key;
+  value = *reg16(board_addr, ZZ9K_REG_CONFIG_KEY);
+  *present = *reg16(board_addr, ZZ9K_REG_CONFIG_PRESENT);
+  return value;
+}
+
+/* Print the firmware build id when the card reports all three words of
+ * it. Firmware without the build id keys reports them absent, and then
+ * nothing is printed. */
+static void print_firmware_build(void)
+{
+  ZZ9KBoard board;
+  uint16_t words[3];
+  uint16_t dirty;
+  uint16_t present;
+  unsigned i;
+
+  if (zz9k_find_board(&board) != ZZ9K_STATUS_OK) {
+    return;
+  }
+
+  for (i = 0; i < 3U; i++) {
+    words[i] = config_query(board.board_addr,
+                            (uint16_t)(ZZ9K_CFG_KEY_BUILD_ID_HI + i),
+                            &present);
+    if (!present) {
+      return;
+    }
+  }
+
+  dirty = config_query(board.board_addr, ZZ9K_CFG_KEY_BUILD_DIRTY, &present);
+  printf("Firmware build:       %04x%04x%04x%s\n",
+         (unsigned)words[0], (unsigned)words[1], (unsigned)words[2],
+         (present && dirty) ? " (modified)" : "");
+}
 
 static void print_capability_name(int *first, const char *name)
 {
@@ -277,7 +327,43 @@ static void print_diag_memory(const ZZ9KDiagMemoryInfo *memory)
          (unsigned long)memory->allocator_invalid_slots);
 }
 
-int main(void)
+static void print_board(void *user, const ZZ9KBoardInfo *info)
+{
+  unsigned *count = (unsigned *)user;
+  const ZZ9KBoard *board = &info->board;
+
+  printf("Zorro %s 0x%08lx size=0x%08lx",
+         board->zorro_version == 3U ? "III" : "II",
+         (unsigned long)board->board_addr, (unsigned long)board->board_size);
+  if ((info->flags & ZZ9K_BOARD_HAS_SDK) != 0U) {
+    printf(" SDK register=0x%04x AX=%s\n",
+           (unsigned)(board->firmware_version >> 16),
+           (info->flags & ZZ9K_BOARD_HAS_AX) != 0U ? "present" : "absent");
+  } else {
+    puts((info->flags & ZZ9K_BOARD_PROBED) != 0U
+             ? " SDK magic not found; AX unknown"
+             : " aperture not probed; AX unknown");
+  }
+  ++*count;
+}
+
+static int print_boards(void)
+{
+  unsigned count = 0U;
+  int status = zz9k_visit_boards(print_board, &count);
+
+  if (status != ZZ9K_STATUS_OK) {
+    printf("zz9k-info: board scan failed: %s (%d)\n",
+           zz9k_status_name(status), status);
+    return 1;
+  }
+  if (count == 0U) {
+    puts("zz9k-info: no ZZ9000 boards found");
+  }
+  return 0;
+}
+
+int main(int argc, char **argv)
 {
   ZZ9KContext *ctx = 0;
   ZZ9KCaps caps;
@@ -287,6 +373,14 @@ int main(void)
   ZZ9KApertureLayout layout;
   ZZ9KDiagMemoryInfo memory;
   int status;
+
+  if (argc == 2 && strcmp(argv[1], "--boards") == 0) {
+    return print_boards();
+  }
+  if (argc > 1) {
+    fputs("Usage: zz9k-info [--boards]\n", stderr);
+    return 1;
+  }
 
   printf("zz9k-info: opening SDK mailbox\n");
   fflush(stdout);
@@ -311,6 +405,7 @@ int main(void)
     return 1;
   }
 
+  print_firmware_build();
   print_caps(&caps);
   if ((caps.capability_bits & ZZ9K_CAP_APERTURE_LAYOUT) != 0U) {
     status = zz9k_query_aperture_layout(ctx, &layout);

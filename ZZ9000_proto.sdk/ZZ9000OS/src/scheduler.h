@@ -94,6 +94,11 @@
 /* Internal on-demand module image load.  It is a LONG task so FatFs runs on
  * core 1 with FWUP and never in a core-0 mailbox handler. */
 #define TASKQ_OP_ZZM_LOAD            0x0c01u
+/* Internal opcode: one AAR block-store job (block_store_job.h), the SD and
+ * FatFs work of the block stores, on core 1 like FWUP. Its slot gives the
+ * card back when core 0 harvests it (block_store_job_done). TASK_LONG via
+ * the default case. */
+#define TASKQ_OP_BSTORE              0x0c02u
 
 typedef enum {
   TASK_FREE    = 0,
@@ -154,17 +159,16 @@ typedef struct {                /* coherent control block at the queue region */
    * sets reclaim_done. Only a faulted or stuck worker is cold-restarted. */
   volatile uint32_t core1_reclaim_request;
   volatile uint32_t core1_reclaim_done;
-  /* Cache clean without a CPU reset: core 0 sets clean_request on an idle,
-   * healthy core 1, which writes back and invalidates its L1 D-cache and
-   * sets clean_done. Set/way maintenance is per core, so core 0 cannot do
-   * this for it. */
+  /* Core 0 advances the request number. Core 1 echoes it only after
+   * cleaning and invalidating its private L1. A timed-out scanout
+   * request may finish late, even during the next request. */
   volatile uint32_t core1_clean_request;
   volatile uint32_t core1_clean_done;
   /* MiniGL dual-core coordination */
   volatile uint32_t minigl_doorbell;        /* core 0 sets 1 on doorbell; core 1 clears 0 */
   volatile uint32_t minigl_reset_request;   /* core 0 sets 1 on Amiga reset; core 1 clears 0 */
   volatile uint32_t minigl_reset_ack;       /* core 1 sets SCHED_MINIGL_RESET_ACK_* */
-  volatile uint32_t minigl_in_flight;       /* core 1 sets 1 while executing MiniGL packet */
+  volatile uint32_t minigl_in_flight;       /* nonzero while core 1 polls or runs MiniGL, new for each poll */
   /* Core 0 closes admission before reset reclamation. Core 1 acknowledges
    * only after its final submission check, so a selected-but-not-yet-running
    * packet cannot appear after the fence snapshot. */
@@ -230,6 +234,10 @@ uint32_t taskq_doorbell_drain(volatile uint32_t *pending,
 			      taskq_doorbell_drain_fn drain,
 			      taskq_doorbell_more_fn more, void *context,
 			      uint32_t batch);
+/* Core 0 samples this at least 1 ms apart. The same poll in two samples is a
+ * packet that runs for long, such as one drawn on the ARM. An empty poll is
+ * over by then, so a waiting worker does not count. */
+int  scheduler_minigl_running(const taskq_shared_t *shared, uint32_t *previous);
 int  taskq_has_active(taskq_t *q);         /* any slot still QUEUED or CLAIMED */
 
 /* ---- dispatch policy (portable) ---- */
@@ -245,6 +253,10 @@ typedef enum {
 
 sched_worker_action_t sched_worker_decide(int reset_requested, int task_available,
                                           int minigl_work_available, int minigl_bound);
+/* Pace whole MiniGL turns, not individual packets or reset steps. */
+int sched_worker_minigl_ready(uint64_t *resume, uint64_t now, int apps_runnable);
+uint64_t sched_worker_minigl_resume(uint64_t start, uint64_t end,
+                                   uint64_t max_delay);
 /* Whether the worker may WFE after running `action`.  A MiniGL step that
  * made no progress (a full FIFO or a DMA in flight, and no app parked in a
  * GL call) is not retried at once; the next tick or SEV resumes it.  The
@@ -354,6 +366,10 @@ void scheduler_core1_publish_work(taskq_shared_t *shared,
 				  scheduler_core1_wake_fn wake);
 #define SCHED_CORE1_CLEAN_WAIT_US 150000U
 #define SCHED_CORE1_CLEAN_POLL_US 10U
+#define SCHED_SCANOUT_CLEAN_WAIT_US 200U
+/* Core 0, before taking the PL310 lock. Only an acknowledged flush
+ * returns 1. Otherwise use broadcast maintenance by address. */
+int scheduler_core1_try_clean_dcache(void);
 
 typedef int (*scheduler_core1_available_fn)(void *context);
 typedef void (*scheduler_core1_clean_publish_fn)(void *context);
@@ -366,7 +382,7 @@ int scheduler_core1_clean_dcache_wait(taskq_shared_t *shared,
 				      scheduler_core1_available_fn available,
 				      scheduler_core1_clean_publish_fn publish,
 				      scheduler_core1_clean_wait_fn wait,
-				      void *context, uint32_t spins);
+				      void *context, int scanout);
 /* Core 1's last record/heap writes precede this handshake. clean_cache must
  * complete a local L1 writeback (including DSB) before returning. On success
  * the caller must park without touching record or heap state again. */

@@ -36,6 +36,26 @@ int mw_decode_draw_packed_indexed_validated(const uint8_t *payload, size_t bytes
                                             float *scratch, uint32_t *out_mode,
                                             uint32_t *out_count);
 
+/* View of a packed indexed payload. The read checks framing and layout;
+ * the packet validator checks the indices for wire draws. */
+typedef struct mw_packed_indexed {
+    const uint8_t *constants, *vertices, *indices;
+    uint32_t mode, count, vertex_count, format, stride;
+} mw_packed_indexed;
+
+int mw_read_packed_indexed(const uint8_t *payload, size_t bytes, mw_packed_indexed *draw);
+int mw_packed_indexed_indices_valid(const mw_packed_indexed *draw);
+int mw_expand_packed_indexed(const mw_packed_indexed *draw, float *scratch,
+                             float *scratch_extra, const float (*current)[4]);
+
+/* Initialise one reusable object record and, optionally, its extra texture
+ * coordinates. Each subsequent load replaces only the per-vertex words.
+ * The caller must pass an in-range index and the same record on each load. */
+void mw_packed_indexed_vertex_init(const mw_packed_indexed *draw, float *vertex,
+                                   float *extra, const float (*current)[4]);
+void mw_packed_indexed_vertex_load(const mw_packed_indexed *draw, uint16_t index,
+                                   float *vertex, float *extra);
+
 int mw_decode_draw_lowered(const uint8_t *payload, size_t bytes,
                            float *out_verts, uint32_t *out_mode, uint32_t *out_count,
                            uint32_t *out_flags, const uint8_t **out_edge_mask);

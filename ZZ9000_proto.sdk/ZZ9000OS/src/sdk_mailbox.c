@@ -58,6 +58,8 @@
 #include "video.h"
 #include "video_scale.h"
 #include "overlay.h"
+#include "block_store_admin.h"
+#include "block_store_job.h"
 #include "fw_update.h"
 #include "mp3/mp3.h"
 #include "mp3/minimp3.h"
@@ -1119,28 +1121,38 @@ static int zzm_module_loaded(uint32_t module_id)
 static void deferred_task_track(int slot, uint16_t client_id,
                                 const taskq_desc_t *task);
 
-/* Enqueue an internal core-1 task (request_id 0, no client completion).
- * Core-0 main-loop context ONLY: the task queue is single-producer.
- * The caller owns its own in-flight marker; retirement is dispatched by
- * opcode in sdk_mailbox_post_deferred. */
-int sdk_mailbox_enqueue_internal(uint32_t opcode, const void *params,
-                                 uint32_t params_len)
+/* Enqueue work that can only run on core 1. Core 0 is the sole producer.
+ * Returns the task slot, or -1. */
+static int enqueue_long_task(uint32_t opcode, const void *params,
+                             uint32_t params_len, uint32_t request_id,
+                             uint32_t user_cookie, uint16_t client_id)
 {
 	taskq_shared_t *sh = scheduler_shared();
 	int slot;
 
 	if (!scheduler_core1_available())
-		return 0;
-
-	slot = taskq_enqueue(&sh->queue, opcode, TASK_LONG,
-	                     0u, 0u, 0u, 0u, 0u, 0u, params, params_len);
+		return -1;
+	slot = taskq_enqueue(&sh->queue, opcode, TASK_LONG, 0u, 0u, 0u, 0u,
+	                     request_id, user_cookie, params, params_len);
 	if (slot < 0)
-		return 0;
-
-	deferred_task_track(slot, 0U, &sh->queue.descs[slot]);
+		return -1;
+	deferred_task_track(slot, client_id, &sh->queue.descs[slot]);
 	g_task_generation[slot] = sdk_mailbox_generation;
 	scheduler_core1_publish();
-	return 1;
+	return slot;
+}
+
+/* Internal tasks have no client completion. The caller owns the in-flight
+ * marker; sdk_mailbox_post_deferred retires it. */
+int sdk_mailbox_enqueue_internal(uint32_t opcode, const void *params,
+                                 uint32_t params_len)
+{
+	return enqueue_long_task(opcode, params, params_len, 0U, 0U, 0U) >= 0;
+}
+
+int block_store_job_submit(const struct block_store_job *job)
+{
+	return enqueue_long_task(TASKQ_OP_BSTORE, job, sizeof(*job), 0U, 0U, 0U);
 }
 
 int sdk_mailbox_load_module_core1(uint32_t module_id)
@@ -7052,7 +7064,7 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 	}
 	case TASKQ_OP_FWUP: {
 		/* Core 1 owns FatFs and the SD card until this retires
-		 * (fw_update_busy holds core 0's users off). */
+		 * (sd_card_core1_owned holds core 0's users off). */
 		uint16_t r = fw_update_run_staged();
 
 		result_payload[0] = (uint8_t)(r >> 8);
@@ -7060,6 +7072,19 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 		*result_len = 2U;
 		return SDK_STATUS_OK;
 	}
+	/* Block stores: core 1 owns FatFs and the SD card until the job is
+	 * harvested (block_store_job.h). */
+	case TASKQ_OP_BSTORE:
+		return block_store_job_run(d->op_params, result_payload,
+		                           result_len);
+	case SDK_OP_APP_BLOCK_LIST:
+	case SDK_OP_APP_BLOCK_CREATE:
+	case SDK_OP_APP_BLOCK_CREATE_STATUS:
+	case SDK_OP_APP_BLOCK_DELETE:
+	case SDK_OP_APP_BLOCK_PROTECT:
+		return block_store_job_admin_run(d->opcode - SDK_OP_APP_BLOCK_LIST,
+		                                 d->op_params, result_payload,
+		                                 result_len);
 
 	case TASKQ_OP_ZZM_LOAD: {
 		uint32_t module_id;
@@ -8980,6 +9005,11 @@ static int opcode_reserves_request_id_zero(uint16_t opcode)
 	case SDK_OP_APP_START:
 	case SDK_OP_MINIGL_MODULE_ACQUIRE:
 	case SDK_OP_MINIGL_MODULE_RELEASE:
+	case SDK_OP_APP_BLOCK_LIST:
+	case SDK_OP_APP_BLOCK_CREATE:
+	case SDK_OP_APP_BLOCK_CREATE_STATUS:
+	case SDK_OP_APP_BLOCK_DELETE:
+	case SDK_OP_APP_BLOCK_PROTECT:
 		return 1;
 	default:
 		return 0;
@@ -9101,6 +9131,56 @@ static uint16_t handle_app_op(volatile struct SDKMailboxEntry *req,
 		memset((void *)comp->payload, 0, sizeof(comp->payload));
 		memcpy((void *)comp->payload, reply, reply_len);
 	}
+	return status;
+}
+
+/* zz9k-blockstore's administration of the AAR block stores
+ * (block_store_admin.h). Every op that reaches the SD card is deferred to
+ * core 1 as a block-store job that owns the card while it runs, so core 0
+ * keeps answering the Amiga; the job's reply is posted when core 0 harvests
+ * it. CREATE returns once the file is open, and the zeros follow in steps
+ * (block_store_jobs_poll). CREATE_STATUS also runs on core 1 so it reads
+ * a consistent snapshot between jobs. An op that cannot be queued (core 1
+ * is down, the queue is full or the request is not a batch tail) is BUSY. */
+typedef char block_admin_opcode_drift[
+	(SDK_OP_APP_BLOCK_CREATE == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_CREATE &&
+	 SDK_OP_APP_BLOCK_CREATE_STATUS ==
+		 SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_CREATE_STATUS &&
+	 SDK_OP_APP_BLOCK_DELETE == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_DELETE &&
+	 SDK_OP_APP_BLOCK_PROTECT == SDK_OP_APP_BLOCK_LIST + BLOCK_ADMIN_PROTECT &&
+	 BLOCK_ADMIN_REPLY_BYTES == sizeof(((struct SDKMailboxEntry *)0)->payload) &&
+	 BLOCK_ADMIN_REPLY_BYTES <= TASKQ_RESULT_PAYLOAD &&
+	 sizeof(struct block_store_admin_job) <= TASKQ_OP_PARAM_BYTES)
+	? 1 : -1];
+
+static uint16_t handle_block_admin(volatile struct SDKMailboxEntry *req,
+				   volatile struct SDKMailboxEntry *comp,
+				   uint16_t payload_len, uint16_t opcode)
+{
+	struct block_store_admin_job job;
+	uint8_t reply[BLOCK_ADMIN_REPLY_BYTES];
+	uint16_t reply_len;
+	uint16_t status;
+	int slot = -1;
+
+	if (g_request_is_batch_tail) {
+		memset(&job, 0, sizeof(job));
+		job.len = payload_len < BLOCK_JOB_ADMIN_BYTES ?
+			  payload_len : BLOCK_JOB_ADMIN_BYTES;
+		copy_payload(job.payload, req->payload, (uint16_t)job.len);
+		slot = enqueue_long_task(opcode, &job, sizeof(job),
+					 get_be32(req->request_id),
+					 get_be32(req->user_cookie),
+					 request_client_id(req));
+	}
+	if (slot >= 0) {
+		block_store_job_queued(slot);
+		return SDK_STATUS_QUEUED;
+	}
+	status = block_store_admin_busy(reply, &reply_len);
+	write_completion(comp, req, status, reply_len);
+	memset((void *)comp->payload, 0, sizeof(comp->payload));
+	memcpy((void *)comp->payload, reply, reply_len);
 	return status;
 }
 
@@ -9390,6 +9470,12 @@ static uint16_t handle_request(volatile struct SDKMailboxEntry *req,
 	case SDK_OP_APP_RELEASE:
 	case SDK_OP_APP_KICK:
 		return handle_app_op(req, comp, payload_len, opcode);
+	case SDK_OP_APP_BLOCK_LIST:
+	case SDK_OP_APP_BLOCK_CREATE:
+	case SDK_OP_APP_BLOCK_CREATE_STATUS:
+	case SDK_OP_APP_BLOCK_DELETE:
+	case SDK_OP_APP_BLOCK_PROTECT:
+		return handle_block_admin(req, comp, payload_len, opcode);
 	default:
 		write_completion(comp, req, SDK_STATUS_UNSUPPORTED, 0);
 		return SDK_STATUS_UNSUPPORTED;
@@ -9515,10 +9601,12 @@ void sdk_mailbox_init(void)
 	 * generation tag stops the stale completion from posting, but only the
 	 * quiesce stops the write itself. No-op at cold boot (core 1 not yet up). */
 	scheduler_quiesce_for_reset();
-	/* internal tasks (video compose, FWUP) were drained/dropped with
-	 * the queue and will never post their deferred completion */
+	/* internal tasks (video compose, FWUP, block stores) were
+	 * drained/dropped with the queue and will never post their deferred
+	 * completion */
 	overlay_scheduler_reset();
 	fw_update_forget_queued();
+	block_store_jobs_forget();
 	zzm_load_pending_id = 0U;
 	zzm_load_deadline = 0U;
 	sdk_mailbox_finish_amiga_reset();
@@ -9883,6 +9971,13 @@ int sdk_mailbox_post_deferred(int slot, uint32_t request_id,
 	uint32_t comp_tail;
 	uint32_t next_comp_tail;
 
+	/* A finished block-store job gives the SD card back now, even when
+	 * its completion must wait for room in the ring. (A job dropped
+	 * with a stale generation gave it back in sdk_mailbox_init.) */
+	if (opcode == TASKQ_OP_BSTORE ||
+	    (opcode >= SDK_OP_APP_BLOCK_LIST &&
+	     opcode <= SDK_OP_APP_BLOCK_PROTECT))
+		block_store_job_done(slot, status == SDK_STATUS_OK);
 	if (request_id == 0U) {
 		/* Internal task: no client completion to post; retire the
 		 * producer's in-flight marker, dispatched by opcode. */
@@ -10008,6 +10103,11 @@ int sdk_mailbox_post_deferred(int slot, uint32_t request_id,
 
 	deferred_task_release(slot);
 	return 1;
+}
+
+uint32_t sdk_mailbox_request_count(void)
+{
+	return timing_requests_timed;
 }
 
 uint16_t sdk_mailbox_status(void)

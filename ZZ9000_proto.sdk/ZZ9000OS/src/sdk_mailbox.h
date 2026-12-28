@@ -67,9 +67,8 @@
 /* QUERY_APERTURE_LAYOUT is available. HOST_WINDOW_HEAP is advertised on
  * generation-2 Z2 only after the driver acknowledges the exact contract. */
 #define SDK_CAP_APERTURE_LAYOUT        (1U << 24)
-/* Audio control plane / metering. Append-only but deliberately NOT
- * advertised in any capability word until the on-hardware verification
- * session qualifies them (R12). */
+/* Audio control plane / metering (append-only). Advertised in the audio
+ * service word and the global capability set. */
 #define SDK_CAP_AUDIO_CONTROL          (1U << 25)
 #define SDK_CAP_AUDIO_METERING         (1U << 26)
 /* Audio fabric direct-ring producer plane (opcodes 0x0512-0x0514). The
@@ -161,13 +160,11 @@
 #define SDK_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT     (1U << 30)
 #define SDK_SERVICE_FLAG_AUDIO_MP3_DECODE       (1U << 16)
 #define SDK_SERVICE_FLAG_AUDIO_MP3_STREAM       (1U << 20)
-/* Control-plane audio opcodes (0x0509+) are dispatchable. Follows the
- * SDK_CAP_AUDIO_CONTROL gated-advertising discipline: not reported in
- * the audio service flags until qualified. */
+/* Control-plane audio opcodes (0x0509+) are dispatchable. Reported in
+ * the audio service flags. */
 #define SDK_SERVICE_FLAG_AUDIO_CONTROL (1U << 21)
-/* Fabric lease opcodes (0x050f+) are dispatchable (firmware U3).
- * The qualification gate passed 2026-08-28; now reported in the audio
- * service flags. */
+/* Fabric lease opcodes (0x0512+) are dispatchable. Reported in the
+ * audio service flags. */
 #define SDK_SERVICE_FLAG_AUDIO_FABRIC (1U << 22)
 #define SDK_SERVICE_FLAG_AUDIO_FABRIC_RATE (1U << 23)
 #define SDK_SERVICE_FLAG_AUDIO_STREAM_GAIN (1U << 24)
@@ -177,13 +174,13 @@
  * (audio_reduce.h). */
 #define SDK_SERVICE_FLAG_AUDIO_STREAM_REDUCE (1U << 27)
 /* Wavetable voice engine opcodes (0x0518..0x051b). Set at runtime by
- * sdk_service_bus_flags on Zorro III, where the engine passed hardware
- * qualification. Not set on Zorro II until it is tested on a Zorro II
- * machine; the opcodes dispatch on both buses. */
+ * sdk_service_bus_flags on both buses; the opcodes dispatch on both. On
+ * Zorro II a session needs room in the host window, so an open can still
+ * fail with SDK_STATUS_NO_MEMORY. */
 #define SDK_SERVICE_FLAG_AUDIO_VOICE (1U << 28)
 /* The voice engine plays the interleaved stereo sample formats S8S and
  * S16S (AUDIO_VOICE_FMT_S8S, AUDIO_VOICE_FMT_S16S). Set with
- * SDK_SERVICE_FLAG_AUDIO_VOICE by sdk_service_bus_flags on Zorro III. */
+ * SDK_SERVICE_FLAG_AUDIO_VOICE by sdk_service_bus_flags. */
 #define SDK_SERVICE_FLAG_AUDIO_VOICE_STEREO (1U << 29)
 #define SDK_SERVICE_FLAG_CODEC_DEFLATE_RAW      (1U << 16)
 #define SDK_SERVICE_FLAG_CODEC_ZLIB             (1U << 17)
@@ -270,9 +267,8 @@
 #define SDK_OP_AUDIO_STREAM_STOP       0x0508U
 /* Firmware-authoritative audio control plane (scenes, trims, metering).
  * SHORT-task dispatch with 48-byte inline payloads; the payloads mirror
- * the SDK ZZ9KAudio*Payload structs below byte-for-byte. Not advertised
- * in any capability word or service flag until the on-hardware
- * verification session passes. */
+ * the SDK ZZ9KAudio*Payload structs below byte-for-byte. Advertised
+ * as SDK_CAP_AUDIO_CONTROL (sdk_service_catalog.h). */
 #define SDK_OP_AUDIO_SCENE_SELECT      0x0509U
 #define SDK_OP_AUDIO_SCENE_WRITE       0x050aU
 #define SDK_OP_AUDIO_TRIM_SUBMIT       0x050bU
@@ -527,6 +523,14 @@ struct SDKModuleStatusPayload {
 #define SDK_OP_APP_LIST                0x0c09U
 #define SDK_OP_APP_RELEASE             0x0c0aU
 #define SDK_OP_APP_KICK                0x0c0bU
+/* AAR block-store administration for zz9k-blockstore. They follow the claim
+ * ops in the app range, name no claim, and defer to core 1. Payloads and
+ * replies are in block_store_admin.h. */
+#define SDK_OP_APP_BLOCK_LIST          0x0c0cU
+#define SDK_OP_APP_BLOCK_CREATE        0x0c0dU
+#define SDK_OP_APP_BLOCK_CREATE_STATUS 0x0c0eU
+#define SDK_OP_APP_BLOCK_DELETE        0x0c0fU
+#define SDK_OP_APP_BLOCK_PROTECT       0x0c10U
 
 struct SDKMediaSessionBeginPayload {
 	uint8_t video_codec[4];
@@ -657,8 +661,8 @@ typedef char SDKMediaSessionStatusResultPayload_must_be_48_bytes[
 /* Firmware-authoritative audio control plane vocabulary and payloads
  * (opcodes 0x0509+). All payload fields big-endian, 48 bytes to match
  * the inline mailbox entry size and the SDK ZZ9KAudio*Payload structs
- * byte-for-byte. Nothing here is advertised in any capability word or
- * service flag until the on-hardware verification session passes. */
+ * byte-for-byte. Advertised as SDK_CAP_AUDIO_CONTROL and
+ * SDK_SERVICE_FLAG_AUDIO_CONTROL. */
 
 #define SDK_AUDIO_SCENE_COUNT        8U
 
@@ -908,9 +912,7 @@ typedef char SDKAudioControlStateSaveStatus_must_be_at_offset_44[
  * below are NOT mailbox payloads: they live in board-visible shared
  * memory beside the granted PCM ring and mirror ZZ9KAudioRingProducer
  * Line / ZZ9KAudioRingFirmwareLine byte-for-byte. The plane is
- * implemented in firmware (U3) but nothing here is advertised in
- * any capability word or service flag until it passes the on-hardware
- * verification session (R12 discipline). */
+ * advertised as SDK_CAP_AUDIO_FABRIC and SDK_SERVICE_FLAG_AUDIO_FABRIC. */
 
 /* Control-block geometry (KTD1): two ownership-separated 64-byte
  * lines, each occupying one cache line at
@@ -946,8 +948,8 @@ typedef char SDKAudioControlStateSaveStatus_must_be_at_offset_44[
  * that rate and the compositor converts per-slot with the qualified
  * kernel (AHI migration). SOURCE_S16BE names m68k-native order; the
  * firmware swaps before the FIR. Without that bit the source is
- * S16LE. The rate vocabulary is the conversion
- * table: 8000/12000/24000/32000/44100/48000 Hz. Advertised through
+ * S16LE. Accepted rates (fabric_rate_known):
+ * 8000/12000/16000/22050/24000/32000/44100/48000 Hz. Advertised through
  * SDK_SERVICE_FLAG_AUDIO_FABRIC_RATE; firmware without it still
  * rejects any nonzero flags word with SDK_STATUS_BAD_REQUEST. */
 #define SDK_AUDIO_RING_ACQUIRE_FLAG_SOURCE_RATE (1U << 0)
@@ -1708,6 +1710,7 @@ void sdk_mailbox_irq_enable(void);
 void sdk_mailbox_irq_disable(void);
 void sdk_mailbox_task(void);
 uint16_t sdk_mailbox_status(void);
+uint32_t sdk_mailbox_request_count(void);
 /* ARM address of the live mailbox, 0 while none is published. */
 uint32_t sdk_mailbox_address(void);
 /* After a core-1 fault: mark core-1-affine audio streams faulted so their

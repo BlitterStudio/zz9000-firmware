@@ -16,6 +16,7 @@
 #include "xil_io.h"
 #include "xil_mmu.h"
 #include "l2_maint.h"
+#include "native_present.h"
 #endif
 
 #if defined(MINIGL_HOST_TEST)
@@ -31,6 +32,10 @@
 #define ZZM_RIX_AFI_WR_CTRL 0x14U
 #define ZZM_RIX_CSR_IDENTITY 0x00U
 #define ZZM_RIX_CSR_VERSION 0x04U
+/* Upper half reads the magic. Bit 0 keeps the renderer clock running and is
+ * the only writable bit. */
+#define ZZM_RIX_CSR_CLOCK 0x5cU
+#define ZZM_RIX_CLOCK_MAGIC 0x5243U
 
 /* UG585: the PL330 has a secure (0xf8003000) and a non-secure (0xf8004000)
  * APB view.  The DMAC ignores debug instructions from the view that does not
@@ -77,6 +82,7 @@
 #define ZZM_MINIGL_DESCRIPTOR_WIRE_BYTES 84U
 #define ZZM_RIX_IDENTITY 0x52495831U
 #define ZZM_RIX_CSR_ABI_V2 0x00020000U
+#define ZZM_RIX_CSR_ABI_CLOCK 0x00020005U
 #define ZZM_RIX_PL330_ABORT_OBSERVATION_LIMIT 32U
 
 static const zzm_minigl_ops_v1_t *g_ops;
@@ -891,8 +897,20 @@ static const zzm_transport_service_t transport_service = {
     transport_install_doorbell, transport_remove_doorbell,
     transport_publish_capabilities
 };
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+static const zzm_native_present_service_t native_present_service_table = {
+    ZZM_SERVICE_NATIVE_PRESENT_V3, sizeof(native_present_service_table),
+    native_present_begin, native_present_submit, native_present_settle,
+    native_present_end, native_present_wait_shown
+};
+#endif
 const void *zzm_minigl_host_get_service(uint32_t id, uint32_t min_version)
 {
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+    if (id == ZZM_SERVICE_NATIVE_PRESENT &&
+        min_version <= ZZM_SERVICE_NATIVE_PRESENT_V3)
+        return &native_present_service_table;
+#endif
     if (id == ZZM_SERVICE_GRAPHICS_HW &&
         min_version <= ZZM_SERVICE_GRAPHICS_HW_V3)
         return &graphics_hw_service;
@@ -993,8 +1011,13 @@ int zzm_minigl_has_work(void)
 
 void zzm_minigl_doorbell(void)
 {
-    if (g_doorbell_installed && g_ops && g_ops->doorbell)
+    if (g_doorbell_installed && g_ops && g_ops->doorbell) {
         g_ops->doorbell(g_context);
+#if defined(__arm__) && !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+        /* The MiniGL worker may be in WFE after a step that had to wait. */
+        __asm__ __volatile__("dsb\n\tsev" ::: "memory");
+#endif
+    }
 }
 
 int zzm_minigl_transport_acquire(uint32_t *generation)
@@ -1022,6 +1045,10 @@ int zzm_minigl_service_tick(int in_api)
 {
     int worked;
 
+#if !defined(TASKQ_HOST_TEST) && !defined(MINIGL_HOST_TEST)
+    if (!in_api && !g_poll_active)
+        native_present_service();
+#endif
     if (in_api || !g_worker || g_poll_active || !g_worker->has_work(g_context))
         return 0;
     g_poll_active = 1;
@@ -1206,4 +1233,41 @@ const zzm_minigl_boot_caps_t *zzm_minigl_boot_caps(void)
 const zzm_graphics_hw_t *zzm_minigl_graphics_hw(void)
 {
     return g_caps.has_rasterix_ef ? &g_graphics_hw : 0;
+}
+
+/* Older CSR ABIs do not map the clock offset, so the version is checked
+ * before the read. */
+static int rasterix_clock_read(uint32_t *csr)
+{
+#if !defined(TASKQ_HOST_TEST)
+    if (!g_caps.has_rasterix_ef ||
+        g_caps.rasterix_csr_abi < ZZM_RIX_CSR_ABI_CLOCK ||
+        (g_caps.rasterix_csr_abi >> 16U) != (ZZM_RIX_CSR_ABI_V2 >> 16U))
+        return 0;
+    *csr = graphics_csr_read(0, ZZM_RIX_CSR_CLOCK);
+    return (*csr >> 16U) == ZZM_RIX_CLOCK_MAGIC;
+#else
+    (void)csr;
+    return 0;
+#endif
+}
+
+int zzm_minigl_rasterix_clock_set(uint32_t always_on)
+{
+    uint32_t csr;
+
+    if (always_on > 1U || !rasterix_clock_read(&csr))
+        return 0;
+#if !defined(TASKQ_HOST_TEST)
+    graphics_csr_write(0, ZZM_RIX_CSR_CLOCK, always_on);
+#endif
+    return 1;
+}
+
+uint16_t zzm_minigl_rasterix_clock_query(uint16_t *present)
+{
+    uint32_t csr = 0U;
+
+    *present = (uint16_t)rasterix_clock_read(&csr);
+    return *present ? (uint16_t)csr : 0U;
 }

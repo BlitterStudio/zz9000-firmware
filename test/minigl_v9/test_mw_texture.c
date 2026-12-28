@@ -391,11 +391,6 @@ static int pixels_are_rgba(const uint32_t *pixels, const uint8_t *rgba, uint32_t
     return 1;
 }
 
-static int is_pow2(uint32_t v)
-{
-    return (v & (v - 1U)) == 0U;
-}
-
 static void assert_same_chain(const mw_texture *a, const mw_texture *b)
 {
     uint32_t lvl;
@@ -434,8 +429,7 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     uint32_t px = x, py = y, pw = w, ph = h;
-    uint32_t lvl, last = 0U, i, j;
-    int regular = 1;
+    uint32_t lvl, deepest = 0U, last = 0U, i, j;
 
     for (lvl = 0U; lvl < MW_MAX_MIP_LEVELS && t->pixels[lvl]; ++lvl)
         last = lvl;
@@ -450,32 +444,31 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
         uint32_t x0 = lw, y0 = lh, x1 = 0U, y1 = 0U;
         int any = 0;
 
-        if (regular) {
-            for (j = 0U; j < lh; ++j)
-                for (i = 0U; i < lw; ++i) {
-                    uint32_t cx0 = 2U * i, cx1 = cx0 + 1U < sw ? cx0 + 1U : cx0;
-                    uint32_t cy0 = 2U * j, cy1 = cy0 + 1U < sh ? cy0 + 1U : cy0;
-                    int hit = ((cx0 >= px && cx0 < px + pw) || (cx1 >= px && cx1 < px + pw)) &&
-                              ((cy0 >= py && cy0 < py + ph) || (cy1 >= py && cy1 < py + ph));
-                    if (hit) {
-                        any = 1;
-                        if (i < x0) x0 = i;
-                        if (j < y0) y0 = j;
-                        if (i + 1U > x1) x1 = i + 1U;
-                        if (j + 1U > y1) y1 = j + 1U;
-                    }
+        for (j = 0U; j < lh; ++j)
+            for (i = 0U; i < lw; ++i) {
+                uint32_t cx0 = 2U * i, cx1 = cx0 + 1U < sw ? cx0 + 1U : cx0;
+                uint32_t cy0 = 2U * j, cy1 = cy0 + 1U < sh ? cy0 + 1U : cy0;
+                int hit = ((cx0 >= px && cx0 < px + pw) || (cx1 >= px && cx1 < px + pw)) &&
+                          ((cy0 >= py && cy0 < py + ph) || (cy1 >= py && cy1 < py + ph));
+                if (hit) {
+                    any = 1;
+                    if (i < x0) x0 = i;
+                    if (j < y0) y0 = j;
+                    if (i + 1U > x1) x1 = i + 1U;
+                    if (j + 1U > y1) y1 = j + 1U;
                 }
-        }
+            }
         /* nothing outside the dependent rectangle may have changed */
         for (j = 0U; j < lh; ++j)
             for (i = 0U; i < lw; ++i)
                 if (!any || i < x0 || i >= x1 || j < y0 || j >= y1)
                     assert(g_before[lvl][j * lw + i] == t->pixels[lvl][j * lw + i]);
         if (!any) {
-            regular = 0;
-            assert(update->mode == MW_MIP_UPLOAD_ALL);
+            /* Only dropped columns or rows: nothing from here down. */
+            pw = ph = 0U;
             continue;
         }
+        deepest = lvl;
         if (update->mode == MW_MIP_UPLOAD_RECT) {
             assert(lvl <= update->levels);
             assert(update->rect[lvl].x == x0 && update->rect[lvl].y == y0 &&
@@ -484,7 +477,7 @@ static void check_update(const mw_texture *t, const mw_mip_update *update,
         px = x0; py = y0; pw = x1 - x0; ph = y1 - y0;
     }
     if (update->mode == MW_MIP_UPLOAD_RECT)
-        assert(regular && update->levels == last);
+        assert(update->levels == deepest);
 }
 
 static void make_pair(mw_texture_manager *tm, uint32_t w, uint32_t h, uint32_t internal,
@@ -555,8 +548,7 @@ static void test_incremental_sub_raw_matches_full(void)
             check_update(a, &ua, x, y, sw, sh);
             if (ua.mode == MW_MIP_UPLOAD_RECT)
                 ++rects;
-            if (is_pow2(w) && is_pow2(h))
-                assert(ua.mode == MW_MIP_UPLOAD_RECT);
+            assert(ua.mode == MW_MIP_UPLOAD_RECT);
         }
         assert(rects != 0U);
         mw_texmgr_destroy(&tm);
@@ -671,8 +663,7 @@ static void test_incremental_sub_raw_indexed(void)
             sub_both(&tm, a, b, x, y, sw, sh, 0x1900U, g_data, sw * sh, palette, 200U, &ua);
             check_update(a, &ua, x, y, sw, sh);
             assert(a->indices[0] != NULL && a->indices[1] == NULL);
-            if (is_pow2(w) && is_pow2(h))
-                assert(ua.mode == MW_MIP_UPLOAD_RECT);
+            assert(ua.mode == MW_MIP_UPLOAD_RECT);
         }
         /* A direct-colour sub-image drops the index copy of an indexed texture. */
         random_bytes(g_data, 4U);
@@ -1132,8 +1123,78 @@ static void test_internal_format_class_store(void)
     printf("PASS: test_internal_format_class_store\n");
 }
 
+/* Every generated level is the 2 x 2 average, rounded to nearest, of the level
+ * above, an edge row or column repeating.  Checked against arithmetic of its
+ * own, so a vectorised filter is held to the same values. */
+static void assert_box_chain(const mw_texture *t)
+{
+    uint32_t level;
+
+    for (level = 1U; level < MW_MAX_MIP_LEVELS && t->pixels[level]; ++level) {
+        uint32_t pw = t->widths[level - 1U], ph = t->heights[level - 1U];
+        uint32_t w = t->widths[level], h = t->heights[level];
+        uint32_t x, y, shift;
+
+        assert(w == (pw > 1U ? pw / 2U : 1U) && h == (ph > 1U ? ph / 2U : 1U));
+        for (y = 0U; y < h; ++y)
+            for (x = 0U; x < w; ++x) {
+                uint32_t x1 = 2U * x + 1U < pw ? 2U * x + 1U : 2U * x;
+                uint32_t y1 = 2U * y + 1U < ph ? 2U * y + 1U : 2U * y;
+                const uint32_t *src = t->pixels[level - 1U];
+                uint32_t want = 0U;
+
+                for (shift = 0U; shift < 32U; shift += 8U) {
+                    uint32_t sum = ((src[2U * y * pw + 2U * x] >> shift) & 255U) +
+                                   ((src[2U * y * pw + x1] >> shift) & 255U) +
+                                   ((src[y1 * pw + 2U * x] >> shift) & 255U) +
+                                   ((src[y1 * pw + x1] >> shift) & 255U);
+
+                    want |= ((sum + 2U) / 4U) << shift;
+                }
+                assert(t->pixels[level][y * w + x] == want);
+            }
+    }
+    assert(t->widths[level - 1U] == 1U && t->heights[level - 1U] == 1U);
+}
+
+static void test_mipmap_box_filter(void)
+{
+    static const uint32_t sizes[][2] = {
+        { 64, 32 }, { 40, 24 }, { 33, 9 }, { 17, 17 }, { 1, 64 },
+        { 64, 1 }, { 48, 2 }, { 2, 48 }, { 19, 1 },
+    };
+    mw_texture_manager tm;
+    unsigned i, round;
+
+    mw_texmgr_init(&tm);
+    for (i = 0U; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        uint32_t name = 100U + i, w = sizes[i][0], h = sizes[i][1];
+        mw_texture *t;
+
+        random_bytes(g_data, w * h * 4U);
+        assert(mw_texmgr_param(&tm, name, 0x8191U, 1U, 0.0f));
+        put_image(&tm, name, 0U, 0x1908U, w, h, 0x1908U, g_data, w * h * 4U, NULL, 0U);
+        t = mw_texmgr_find(&tm, name);
+        assert_box_chain(t);
+        /* A rectangle refreshes just the texels that depend on it. */
+        for (round = 0U; round < 20U; ++round) {
+            uint32_t x = rnd() % w, y = rnd() % h;
+            uint32_t sw = 1U + rnd() % (w - x), sh = 1U + rnd() % (h - y);
+            mw_mip_update update;
+
+            random_bytes(g_data, sw * sh * 4U);
+            assert(put_sub(&tm, name, 0U, x, y, sw, sh, 0x1908U, g_data, sw * sh * 4U,
+                           NULL, 0U, &update));
+            assert_box_chain(t);
+        }
+    }
+    mw_texmgr_destroy(&tm);
+    printf("PASS: test_mipmap_box_filter\n");
+}
+
 int main(void)
 {
+    test_mipmap_box_filter();
     test_texture_image_raw_rgba8();
     test_luminance_ubyte_decode();
     test_internal_format_class_store();

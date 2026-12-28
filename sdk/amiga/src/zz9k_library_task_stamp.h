@@ -57,6 +57,16 @@ static inline int zz9k_lib_opener_stale(int dead, const ZZ9KTaskStamp *recorded,
   return dead || !zz9k_task_stamp_equal(recorded, current);
 }
 
+/* Validate before release, leaving the reference intact until it commits. */
+static inline int zz9k_lib_card_close_allowed(uint32_t references,
+                                               int dead, int closing,
+                                               const ZZ9KTaskStamp *recorded,
+                                               const ZZ9KTaskStamp *current)
+{
+  return references != 0U && !closing &&
+         !zz9k_lib_opener_stale(dead, recorded, current);
+}
+
 enum {
   /* Another reference remains: only the count drops. */
   ZZ9K_OPENER_CLOSE_UNREFERENCE = 0,
