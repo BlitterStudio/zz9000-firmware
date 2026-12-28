@@ -831,6 +831,47 @@ static void test_geometries(void)
 	}
 }
 
+/* The converter keeps the taps of one geometry between pictures. Each step
+ * differs from the one before only in the source height or only in the output
+ * height, so a picture converted with the previous step's vertical taps does
+ * not match. */
+static void test_height_change_between_pictures(void)
+{
+	static const struct geom steps[] = {
+		{ 32, 24, 32, 24 },
+		{ 32, 24, 32, 31 }, /* output height */
+		{ 32, 24, 32, 18 }, /* output height */
+		{ 32, 31, 32, 18 }, /* source height */
+		{ 32, 20, 32, 18 }, /* source height */
+		{ 32, 20, 45, 18 },
+		{ 32, 20, 45, 27 }, /* output height, columns scaled */
+		{ 32, 26, 45, 27 }, /* source height, columns scaled */
+	};
+	static const uint32_t formats[] = {
+		SDK_SURFACE_FORMAT_RGB565, SDK_SURFACE_FORMAT_INDEX8,
+	};
+	unsigned s, f;
+
+	for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		for (s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+			struct frame_buf fb;
+			struct SDKMediaOutputJob job;
+			unsigned bytes;
+			uint8_t *dst = low_alloc(16 * 1024);
+			char what[96];
+
+			make_frame(&fb, steps[s].sw, steps[s].sh, 0);
+			make_job(&job, steps[s].dw, steps[s].dh, formats[f], 0, dst,
+			         &bytes);
+			snprintf(what, sizeof(what), "height step %u: %ux%u -> %ux%u", s,
+			         steps[s].sw, steps[s].sh, steps[s].dw, steps[s].dh);
+			CHECK(compare_picture(&job, &fb.f, 0, what));
+			free(dst);
+			free_frame(&fb);
+		}
+	}
+}
+
 static void test_all_depths_and_layouts(void)
 {
 	unsigned depth, layout;
@@ -1600,6 +1641,8 @@ int main(int argc, char **argv)
 	test_fixed_palettes();
 	arena_used = 0;
 	test_geometries();
+	arena_used = 0;
+	test_height_change_between_pictures();
 	arena_used = 0;
 	test_all_depths_and_layouts();
 	arena_used = 0;
