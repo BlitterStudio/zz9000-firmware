@@ -587,10 +587,14 @@ present. A library must not set it without the capability, since older
 firmware rejects the packet.
 
 For a flagged present the card copies the request out of the slot, finishes
-the rest of the packet, writes `slot_status` and `consumer_seq`, runs the
-present, and then writes `completion_fence`. The destination description no
-longer belongs to the slot. At most one present is pending, and the next
-packet is not started before it has run.
+the rest of the packet and writes `slot_status` and `consumer_seq`. It does
+not wait for RasterIX: it goes on to the next packets and runs the present
+once the frame is finished, looking about every 0.2 ms between commands,
+after each packet and in every idle poll. Then it writes `completion_fence`.
+While a present is pending, `completion_fence` stays before its packet,
+however many packets are released after it. At most one present is pending,
+and the destination description no longer belongs to the slot. The worker
+keeps polling and does not park while one is pending.
 
 The present runs inside its packet as if unflagged, with both counters moving
 together, when it sets `MW_PRESENT_SPAN_SYNC`, when the context has one
@@ -598,16 +602,22 @@ buffer, draws to the front buffer or has a framebuffer object bound, when the
 frame is not a RasterIX RGB565 buffer that `MW_PRESENT` has just swapped out,
 or when the request or its span is invalid.
 
-The later commands of the same packet run while the present is pending only
-if they can't change what it shows or where it goes: state other than a
-change of draw buffer, texture and colour table updates, and draws and clears,
-which go to the back buffer. Any other command runs the present first, as do
-a synchronous op, another context taking the rasterizer and the destruction
-of the context. A card reset, a transport reset or unbind, a ring
-resynchronization, a stopped engine and a module unload drop the pending
-present without writing card memory. An engine that fails or times out in the
-present's wait sets the GL error, writes nothing and still advances the
-fence.
+Later commands run while the present is pending only if they can't change
+what it shows or where it goes: state other than a change of draw buffer,
+texture and colour table updates, and draws and clears, which go to the back
+buffer. A texture change that a pending frame samples goes to a copy of the
+texture, or waits for the engine when there is no page for one. Any other
+command waits for the frame and runs the present first, as do a synchronous
+op, another context taking the rasterizer and the destruction of the context.
+A ring packet of another context stays queued until the present has run, and
+so does a wire `CREATE`. A rejected packet runs nothing and is released with
+its status while the present stays pending.
+
+A card reset, a transport reset or unbind, a ring resynchronization, a stopped
+engine and a module unload drop the pending present without writing card
+memory. A failed engine, and a frame still unfinished 3 s after the packet,
+end in a wait that fails: the context gets a GL error, nothing is written and
+the fence advances.
 
 `glFinish`, readback, capture and destruction wait on `completion_fence` or
 on a synchronous op, so they see the present done.
@@ -1356,7 +1366,7 @@ when packets or synchronous ops were processed in that window. The `[MGLP]`
 line has this layout (values omitted):
 
 ```
-[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= srest= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
+[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= cow=<n>/<kB> dp= dfc=<a>/<b>/<c>/<d> dfw= dlag= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= srest= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
 ```
 
 - Window counters: `MW_PRESENT` frames (`fr`), ring packets (`pk`),
@@ -1372,8 +1382,14 @@ line has this layout (values omitted):
   sub-rectangles written to RasterIX memory (`up`, including re-uploads
   after eviction), kilobytes written to those pages (`ub`), uploads that had
   to drain RasterIX because the texture was still queued for drawing
-  (`pin`), textures evicted from the RasterIX pool (`ev`), and the
-  per-reason CPU fallback histogram (`fbk=reason:draws/triangles,...`).
+  (`pin`), textures evicted from the RasterIX pool (`ev`), textures copied
+  because a queued draw still sampled them and their kilobytes (`cow`), and
+  the per-reason CPU fallback histogram (`fbk=reason:draws/triangles,...`).
+- [Deferred presents](#deferred-present): `dp` presents left pending, `dfc`
+  those that were then waited for, by cause (the next present; `glFinish` or a
+  synchronous op; another command; another context, create or destroy), `dfw`
+  the milliseconds per frame blocked in those waits, and `dlag` the average
+  milliseconds from leaving a present pending to the start of its copy.
 - Stage columns are milliseconds per frame. Without `MW_PRESENT` frames in
   the window they are per ring packet, and window totals when no packet
   arrived either. Each region charges only its own time: `parse` (validate,
@@ -1396,7 +1412,8 @@ line has this layout (values omitted):
   `sfli` is choosing a flip page or settling the bitmap, the wait of a
   synchronised present and the flip submit, which includes the cache clean of
   the page. `srest` is what is left, so those four (with any feeding) are the
-  present's whole time.
+  present's whole time. A deferred present has the same columns, and `sdr`
+  holds only what it still had to wait.
 - `max` is the longest single packet.
 - The `feed` group counts RasterIX feed chunks by source (`svc` service,
   `deadline` scheduler, `park` parked app call, `swap`), feeds that found the

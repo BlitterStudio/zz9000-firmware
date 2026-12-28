@@ -121,6 +121,8 @@ int minigl_raster_present_ready(void);
  * at this address, while later frames may still be rendering.  The wait
  * variant blocks for that target only. */
 int minigl_raster_target_ready(uintptr_t color_address);
+/* The current context's RasterIX backend has stopped on an error. */
+int minigl_raster_engine_failed(void);
 int minigl_raster_wait_target(uintptr_t color_address);
 /* Retires the RasterIX command stream for card-side presentation without
  * expanding its RGB565 surface to RGBA. */

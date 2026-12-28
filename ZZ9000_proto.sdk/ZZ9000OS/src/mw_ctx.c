@@ -423,10 +423,19 @@ static struct {
     mw_ctx *c; /* NULL: nothing pending */
     uint32_t source;
     uint32_t bytes;
+    uint64_t recorded_us;
+    uint64_t polled_us;
     uint8_t request[MW_PRESENT_SPAN_MAX_BYTES];
 } g_present;
 /* Set while mw_host_submit_ring() runs: only its caller completes. */
 static int g_present_may_defer;
+static void (*g_present_done_hook)(void);
+/* When the last wire present began its copy; kept while profiling. */
+static uint64_t g_present_copy_us;
+/* How often a pending present looks for its frame between commands, and how
+ * long it may stay pending before it waits for the frame itself. */
+#define MW_PRESENT_POLL_US 200U
+#define MW_PRESENT_TIMEOUT_US 3000000U
 static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
 static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
 static void mw_rix_quarantine(mw_ctx *c);
@@ -1406,7 +1415,7 @@ static int mw_ctx_activate(mw_ctx *c, int creating)
         return 1;
     /* A pending present is another context's: run it while that one still
      * holds the rasterizer. */
-    mw_host_present_complete();
+    mw_host_present_force(MW_PRESENT_FORCED_BY_CONTEXT);
     previous = g_raster_context;
     if (previous) {
         int ok = 1;
@@ -2166,7 +2175,7 @@ void mw_host_destroy(mw_ctx *c)
         return;
     /* A destroy shows the frame first; a reset has dropped it by now. */
     if (g_present.c == c)
-        mw_host_present_complete();
+        mw_host_present_force(MW_PRESENT_FORCED_BY_CONTEXT);
     minigl_platform_flip_end();
 #if MW_LAZY_TARGET
     c->target_deferred = 0U;
@@ -4382,8 +4391,16 @@ static int mw_execute_command(void *user, const mw_command *cmd, int wire_valida
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         return 1;
     }
-    if (g_present.c == c && !mw_cmd_may_run_before_present(c, cmd))
-        mw_host_present_complete();
+    if (g_present.c == c) {
+        if (!mw_cmd_may_run_before_present(c, cmd))
+            mw_host_present_force(
+                cmd->opcode == MW_PRESENT || cmd->opcode == MW_PRESENT_SPAN ?
+                    MW_PRESENT_FORCED_BY_PRESENT :
+                cmd->opcode == MW_SYNC ? MW_PRESENT_FORCED_BY_SYNC :
+                                         MW_PRESENT_FORCED_BY_COMMAND);
+        else if (minigl_platform_time_us() - g_present.polled_us >= MW_PRESENT_POLL_US)
+            (void)mw_host_present_poll();
+    }
 #if MW_LAZY_TARGET
     if (((mw_ctx *)user)->target_deferred) {
         /* While deferred, active_format would read the stale back index. */
@@ -5634,8 +5651,11 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         minigl_profile_pop();
     if (!ready)
         return MW_STATUS_FAILED;
-    if (present)
+    if (present) {
+        if (minigl_profile_enabled())
+            g_present_copy_us = minigl_platform_time_us();
         minigl_profile_push(MGLP_SWAP_COPY);
+    }
     /* RasterIX wrote this frame past the caches, and reading the end of the
      * buffer before it can have prefetched its first lines. Invalidate the
      * presented buffer, which MW_PRESENT has already unbound. */
@@ -5929,23 +5949,83 @@ static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t byte
     memcpy(g_present.request, payload, bytes);
     g_present.bytes = bytes;
     g_present.source = latest;
+    g_present.recorded_us = minigl_platform_time_us();
+    g_present.polled_us = g_present.recorded_us;
     g_present.c = c;
+    minigl_profile_count(MGLP_N_DEFERRED, 1U);
     return 1;
 }
 
-void mw_host_present_complete(void)
+/* Runs the pending present.  `cause` is a mw_present_cause when something
+ * needed it before its frame was known to be finished, else -1. */
+static void mw_present_run(int cause)
 {
     mw_ctx *c = g_present.c;
     uint32_t latest;
+    uint64_t began = 0U;
 
     if (c == NULL)
         return;
     /* Taken first, so nothing the present calls can run it again. */
     g_present.c = NULL;
+    if (minigl_profile_enabled())
+        began = minigl_platform_time_us();
+    g_present_copy_us = 0U;
     latest = c->state.target.latest;
     c->state.target.latest = g_present.source;
     mw_ctx_present_span(c, g_present.request, g_present.bytes);
     c->state.target.latest = latest;
+    if (minigl_profile_enabled()) {
+        if (cause >= 0) {
+            const uint64_t waited = (g_present_copy_us != 0U ? g_present_copy_us :
+                                     minigl_platform_time_us()) - began;
+
+            minigl_profile_count((MiniGLProfileCounter)(MGLP_N_FORCED_PRESENT + cause), 1U);
+            minigl_profile_count(MGLP_N_FORCED_US, (uint32_t)waited);
+        }
+        if (g_present_copy_us != 0U)
+            minigl_profile_count(MGLP_N_DEFER_LAG_US,
+                                 (uint32_t)(g_present_copy_us - g_present.recorded_us));
+    }
+    if (g_present_done_hook != NULL)
+        g_present_done_hook();
+}
+
+void mw_host_present_force(mw_present_cause cause)
+{
+    mw_present_run((int)cause);
+}
+
+int mw_host_present_poll(void)
+{
+    mw_ctx *c = g_present.c;
+    uint64_t now;
+
+    if (c == NULL)
+        return 0;
+    now = minigl_platform_time_us();
+    g_present.polled_us = now;
+    /* The pending context holds the rasterizer: any other one runs the present
+     * before it takes it.  A failed engine finishes nothing, and the present
+     * then fails in its wait.  The time limit is the present's own: the ring's
+     * watchdog restarts only when the ring is empty, which a streaming program
+     * may never leave it. */
+    if (!minigl_raster_target_ready((uintptr_t)c->color_buffers[g_present.source]) &&
+        !minigl_raster_engine_failed() &&
+        now - g_present.recorded_us < MW_PRESENT_TIMEOUT_US)
+        return 1;
+    mw_present_run(-1);
+    return 0;
+}
+
+const mw_ctx *mw_host_present_owner(void)
+{
+    return g_present.c;
+}
+
+void mw_host_set_present_done_hook(void (*hook)(void))
+{
+    g_present_done_hook = hook;
 }
 
 void mw_host_present_drop(void)

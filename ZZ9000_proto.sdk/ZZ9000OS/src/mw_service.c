@@ -394,6 +394,19 @@ static void mw_note_progress(void)
         mw_wire_st32(&g_ctrl->work_progress, ++g_work_progress);
 }
 
+/* completion_fence stands before the packet of a pending present until that
+ * present has run, and then at every packet released so far. */
+static void mw_service_publish_fence(void)
+{
+    uint32_t released;
+
+    if (!g_ctrl || mw_host_present_pending())
+        return;
+    released = mw_wire_ld32(&g_ctrl->consumer_seq);
+    if (mw_wire_ld32(&g_ctrl->completion_fence) != released)
+        mw_wire_st32(&g_ctrl->completion_fence, released);
+}
+
 void mw_service_init(void)
 {
     /* No transport window is bound: the service stays unavailable and every
@@ -426,6 +439,7 @@ void mw_service_init(void)
     mw_wire_st32(&g_ctrl->op_claim_check, 0);
     mw_wire_st32(&g_ctrl->slot_status[0], MW_STATUS_OK);
     mw_wire_st32(&g_ctrl->slot_status[1], MW_STATUS_OK);
+    mw_host_set_present_done_hook(mw_service_publish_fence);
     minigl_raster_set_progress_hook(mw_note_progress);
     mw_progress_set_hook(mw_note_progress);
     rix_drv_set_progress_hook(mw_note_progress);
@@ -875,11 +889,22 @@ int mw_service_poll(void)
             uint32_t opcode = 0U;
             uint32_t status;
             mw_ctx *c = mw_service_find_context(!mapped && !handle ? g_active_handle : handle);
+            const mw_ctx *owner = mw_host_present_owner();
 
+            /* Another context's packet stays published until the pending
+             * present has run.  A packet without a context runs nothing. */
+            if (owner != NULL && c != NULL && c != owner) {
+                if (mw_host_present_poll())
+                    return 1;
+                owner = NULL;
+            }
             /* A previous entry in this very batch may have started a frame.
              * Leave the new entry published, including its handle and result
-             * slot, until the prior owner's fence lands or its watchdog fires. */
-            if (c != mw_host_rix_platform_context() && minigl_raster_service_wait_blocks())
+             * slot, until the prior owner's fence lands or its watchdog fires.
+             * While a present is pending the ring is its context's, and the
+             * present keeps its own time. */
+            if (owner == NULL && c != mw_host_rix_platform_context() &&
+                minigl_raster_service_wait_blocks())
                 return 1;
             if (!c) {
                 status = MW_STATUS_CONTEXT_LOST;
@@ -910,12 +935,18 @@ int mw_service_poll(void)
             mw_wire_st32(&g_ctrl->consumer_seq, seq + 1U);
             /* A deferred present holds the fence back: the slot is the host's
              * again, but the packet is done only when the frame is out. */
-            mw_host_present_complete();
-            mw_wire_st32(&g_ctrl->completion_fence, seq + 1U);
+            (void)mw_host_present_poll();
+            mw_service_publish_fence();
             mw_note_progress();
             work_done++;
         }
     }
+
+    /* The idle poll's look at a pending present, after the ring so a
+     * resynchronization has dropped it first.  The publish also releases the
+     * fence of a present that a stopped engine dropped. */
+    (void)mw_host_present_poll();
+    mw_service_publish_fence();
 
     /* 2. Process synchronous bridge operations (op_code != 0) */
     if (op_seq != mw_wire_ld32(&g_ctrl->op_done_seq)) {
@@ -924,12 +955,17 @@ int mw_service_poll(void)
 
         /* CREATE installs a new platform. DESTROY retires only its own ring
          * and must remain available for recovery after a timed-out frame. */
-        if (op != 4U && (op == 1U || mw_service_find_context(handle) !=
-                                       mw_host_rix_platform_context()) &&
+        const mw_ctx *owner = mw_host_present_owner();
+        const mw_ctx *target = mw_service_find_context(handle);
+
+        if (op != 4U && (op == 1U || (target != mw_host_rix_platform_context() &&
+                                      (owner == NULL || target != owner))) &&
             minigl_raster_service_wait_blocks())
             return 1;
         /* Readbacks, blits, create and destroy all come after the present. */
-        mw_host_present_complete();
+        mw_host_present_force(op != 1U && op != 4U && target == owner ?
+                                  MW_PRESENT_FORCED_BY_SYNC :
+                                  MW_PRESENT_FORCED_BY_CONTEXT);
         minigl_profile_push(op == 6U ? MGLP_PRESENT : MGLP_OP);
         minigl_profile_count(MGLP_N_OPS, 1U);
         mw_note_progress();
@@ -1100,5 +1136,7 @@ int mw_service_poll(void)
     /* After every completion is published: the summary print blocks this
      * core on the UART, never the host. */
     minigl_profile_report();
-    return work_done;
+    /* The engine finishing a frame wakes nobody: a poll that leaves a present
+     * pending is progress, so the worker does not park. */
+    return work_done + mw_host_present_pending();
 }

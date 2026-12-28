@@ -972,6 +972,11 @@ int minigl_raster_target_ready(uintptr_t color_address)
     return minigl_rix_backend_target_ready(&g_rix, color_address);
 }
 
+int minigl_raster_engine_failed(void)
+{
+    return g_rix.error != 0U;
+}
+
 int minigl_raster_wait_target(uintptr_t color_address)
 {
     if (!ready())

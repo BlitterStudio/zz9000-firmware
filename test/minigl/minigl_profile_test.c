@@ -165,9 +165,32 @@ static void test_present_split_columns(void)
     assert(strstr(report, " pres=0.0 sdr=9.0 scpy=3.7 sfli=0.2 srest=0.8 op=0.0 "));
 }
 
+/* The deferred present's counters: how many were left pending, why some were
+ * waited for, the time blocked per frame, the time to the copy per present, and
+ * the textures copied. */
+static void test_deferred_present_fields(void)
+{
+    reset_profile(RIX_DRV_VERSION_BUSY_CYCLES, 0U);
+    minigl_profile_count(MGLP_N_FRAMES, 4U);
+    minigl_profile_count(MGLP_N_COW, 3U);
+    minigl_profile_count(MGLP_N_COW_BYTES, 8192U);
+    minigl_profile_count(MGLP_N_DEFERRED, 4U);
+    minigl_profile_count(MGLP_N_FORCED_PRESENT, 1U);
+    minigl_profile_count(MGLP_N_FORCED_SYNC, 2U);
+    minigl_profile_count(MGLP_N_FORCED_COMMAND, 3U);
+    minigl_profile_count(MGLP_N_FORCED_CONTEXT, 4U);
+    minigl_profile_count(MGLP_N_FORCED_US, 10000U);
+    minigl_profile_count(MGLP_N_DEFER_LAG_US, 38000U);
+    emit_packet();
+    now_us = 5000000U;
+    minigl_profile_report();
+    assert(strstr(report, " cow=3/8 dp=4 dfc=1/2/3/4 dfw=2.5 dlag=9.5 "));
+}
+
 int main(void)
 {
     test_present_split_columns();
+    test_deferred_present_fields();
     test_busy_csr_abi_gating();
     test_busy_percentage_and_counter_wrap();
     test_feed_full_empty_and_retry_counters();
