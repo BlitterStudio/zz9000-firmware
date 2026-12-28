@@ -8590,7 +8590,7 @@ struct card_seen {
     uint32_t master[64U * 64U];
     uint32_t copy[64U * 64U];
     uint32_t level1[32U * 32U];
-    uint8_t frame[WIDTH * HEIGHT * 4U];
+    uint8_t frame[64U * 64U * 4U]; /* the window or the attachment */
 };
 
 /* A solid polygon stipple: the same picture, drawn by the CPU rasterizer. */
@@ -8603,6 +8603,20 @@ static void span_stipple(mw_ctx *c)
     mw_put_be32(q + 8, 1U);
     memset(q + 12, 0xff, 32U * 4U);
     span_submit(c, MW_STATE, 8U + 33U * 4U);
+}
+
+/* glReadPixels of the bound framebuffer, attachment included. */
+static void span_read_pixels(mw_ctx *c, uint8_t *out, uint32_t width, uint32_t height)
+{
+    const uint32_t words[] = { MW_READ_PIXELS, 0x1908U, 0U, 0U, width, height };
+    uint8_t request[24];
+    uint32_t bytes = 0U;
+
+    for (unsigned i = 0; i < 6U; ++i)
+        mw_put_be32(request + 4U * i, words[i]);
+    assert(mw_host_request(c, request, sizeof(request), out, width * height * 4U, &bytes) ==
+           MW_STATUS_OK);
+    assert(bytes == width * height * 4U);
 }
 
 static void card_reader_run(enum card_reader reader, const struct span_case *k, int by_span,
@@ -8650,7 +8664,7 @@ static void card_reader_run(enum card_reader reader, const struct span_case *k, 
         for (unsigned i = 0; i < 7U; ++i)
             mw_put_be32(q + 4U * i, attach[i]);
         span_submit(c, MW_FRAMEBUFFER, 28U);
-        assert(mw_host_readback_rgba8(c, seen->frame, 64U * 64U * 4U) == MW_STATUS_OK);
+        span_read_pixels(c, seen->frame, 64U, 64U);
         memset(q, 0, 28U);
         span_submit(c, MW_FRAMEBUFFER, 28U);
         break;
