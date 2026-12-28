@@ -52,6 +52,9 @@ struct mock_platform {
     int complete_submissions;
 };
 static struct mock_platform s_mock;
+/* Cache cleans of RasterIX texture memory. */
+static unsigned s_tex_cleans;
+static size_t s_tex_clean_bytes;
 
 
 static uint32_t mock_csr_read(void *ctx, uint32_t offset)
@@ -384,7 +387,10 @@ static void mock_cache_noop(void *ctx, uintptr_t addr, size_t bytes)
 {
     struct mock_platform *p = (struct mock_platform *)ctx;
 
-    (void)addr;
+    if (addr >= (uintptr_t)p->tex_pool && addr < (uintptr_t)p->tex_pool + sizeof(p->tex_pool)) {
+        ++s_tex_cleans;
+        s_tex_clean_bytes += bytes;
+    }
     p->clean_bytes += (unsigned)bytes;
     ++p->cache_cleans;
 }
@@ -8479,6 +8485,29 @@ static void test_card_texture_span_rasterix_copy(void)
     printf("PASS: test_card_texture_span_rasterix_copy\n");
 }
 
+/* A level's pages follow each other, so a write of whole rows is cleaned in
+ * one call, whatever pages it crosses. */
+static void test_card_span_cleans_pages_in_one_range(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    span_define(c, whole.internal, whole.width, whole.height);
+    s_tex_cleans = 0U;
+    s_tex_clean_bytes = 0U;
+    span_apply(c, &whole, 1);
+    assert(s_tex_cleans == 1U);
+    assert(s_tex_clean_bytes == 64U * 64U * 2U);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_card_span_cleans_pages_in_one_range\n");
+}
+
 static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
 {
     uint8_t *q = s_span_packet + 24;
@@ -8554,11 +8583,12 @@ static void test_update_work_follows_rectangle(void)
         int chain; /* 1: mipmaps generated once, 2: generation still on */
         unsigned rix_cleans, rix_bytes;
     } cases[] = {
-        /* A whole level: its 64 pages. */
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 64, 131072 },
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 64, 131072 },
-        /* and the 21845 texels below it, when they are generated anew. */
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 90, 131072 + 43690 },
+        /* A whole level: its 64 pages in one call. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 1, 131072 },
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 1, 131072 },
+        /* and the 21845 texels of the 8 levels below it, when they are
+         * generated anew. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 9, 131072 + 43690 },
         /* 33 rows of 101 texels. */
         { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 0, 33, 6666 },
         { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 1, 33, 6666 },
@@ -9208,6 +9238,7 @@ int main(void)
     test_rasterix_cube_review_findings();
     test_texel_la88();
     test_rasterix_gl13_conformance_replay();
+    test_card_span_cleans_pages_in_one_range();
     test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;

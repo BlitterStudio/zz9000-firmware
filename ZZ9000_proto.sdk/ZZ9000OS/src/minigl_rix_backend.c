@@ -2073,35 +2073,49 @@ static int backend_convert_texels(uint8_t *destination, const uint32_t *rgba,
                                          count, texture->format);
 }
 
+/* The pages of a texture follow each other in memory, so texels [offset,
+ * offset + texels) of its mip chain are one range there. */
+static uint8_t *backend_texel_address(const MiniGLRixBackend *backend,
+                                      const MiniGLRixTexture *texture, uint32_t offset)
+{
+    return backend->platform.texture_memory +
+           (size_t)texture->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES + (size_t)offset * 2U;
+}
+
+/* Cache maintenance costs per line and per call: a write is cleaned once,
+ * whole, after its last page. */
+static void backend_clean_texels(MiniGLRixBackend *backend, const uint8_t *address,
+                                 uint32_t texels)
+{
+    if (texels != 0U && backend->platform.cache_clean != NULL)
+        backend->platform.cache_clean(backend->platform.context, (uintptr_t)address,
+                                      (size_t)texels * 2U);
+}
+
 static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
                                  uint32_t offset, const uint32_t *rgba, uint32_t texels)
 {
-    uint32_t byte_offset = offset * 2U;
+    uint8_t *first = backend_texel_address(backend, texture, offset);
     uint32_t written = 0U;
 
     while (written < texels) {
+        uint32_t byte_offset = (offset + written) * 2U;
         uint32_t page = byte_offset / MINIGL_RIX_TEXTURE_PAGE_BYTES;
         uint32_t page_offset = byte_offset % MINIGL_RIX_TEXTURE_PAGE_BYTES;
         uint32_t chunk = (MINIGL_RIX_TEXTURE_PAGE_BYTES - page_offset) / 2U;
-        uint8_t *destination;
 
         rix_drv_progress();
         if (page >= texture->page_count)
-            return 0;
+            break;
         if (chunk > texels - written)
             chunk = texels - written;
-        destination = backend->platform.texture_memory +
-            (size_t)(texture->first_page + page) * MINIGL_RIX_TEXTURE_PAGE_BYTES + page_offset;
-        if (!backend_convert_texels(destination, rgba + written, chunk, texture))
-            return 0;
+        if (!backend_convert_texels(first + (size_t)written * 2U, rgba + written, chunk, texture))
+            break;
         MINIGL_RIX_WORK(bytes_written, (size_t)chunk * 2U);
-        if (backend->platform.cache_clean != NULL)
-            backend->platform.cache_clean(backend->platform.context,
-                                          (uintptr_t)destination, (size_t)chunk * 2U);
         written += chunk;
-        byte_offset += chunk * 2U;
     }
-    return 1;
+    backend_clean_texels(backend, first, written);
+    return written == texels;
 }
 
 static void backend_fill_white_texture(MiniGLRixBackend *backend)
