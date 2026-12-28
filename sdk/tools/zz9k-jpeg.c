@@ -751,9 +751,9 @@ static int zz9k_jpeg_scale_framebuffer_sliced(
 	const ZZ9KFbRect *clip_rect,
 	uint32_t filter)
 {
+	const ZZ9KFbRect source = {0, 0, source_width, source_height};
 	return zz9k_image_window_scale_sliced(
-		ctx, source_handle, source_width, source_height,
-		draw_rect, clip_rect, filter);
+		ctx, source_handle, &source, draw_rect, clip_rect, filter);
 }
 
 static int zz9k_jpeg_choose_window_origin(
@@ -2157,6 +2157,7 @@ cleanup:
 int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
                                   const ZZ9KSurface *framebuffer,
                                   const char *path,
+                                  int actual,
                                   ZZ9KPictureViewerImage *image)
 {
 	ZZ9KJpegInput input;
@@ -2228,7 +2229,9 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	}
 	staging_allocated = 1;
 
-	if (!zz9k_jpeg_choose_decode_surface_size(
+	decode_width = input.width;
+	decode_height = input.height;
+	if (!actual && !zz9k_jpeg_choose_decode_surface_size(
 		    &input, framebuffer->width, framebuffer->height,
 		    &decode_width, &decode_height)) {
 		printf("zz9k-view: could not choose JPEG decode surface size\n");
@@ -2315,6 +2318,8 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	}
 	output_width = result.tile_width;
 	output_height = result.tile_height;
+	if (actual && (output_width != input.width || output_height != input.height))
+		goto cleanup;
 	if (!zz9k_surface_layout(output_width, output_height, output_format,
 	                         &expected_output_pitch,
 	                         &expected_output_bytes)) {
@@ -2344,8 +2349,12 @@ cleanup:
 	if (success) {
 		image->codec = ZZ9K_PICTURE_VIEWER_CODEC_JPEG;
 		image->path = path;
-		image->width = output_width;
-		image->height = output_height;
+		image->width = input.width;
+		image->height = input.height;
+		if (output_width != input.width || output_height != input.height) {
+			image->preview_width = output_width;
+			image->preview_height = output_height;
+		}
 		image->surface = decoded_surface;
 		image->surface_allocated = 1;
 		decoded_surface_allocated = 0;

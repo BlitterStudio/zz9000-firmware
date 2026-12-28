@@ -381,8 +381,7 @@ int zz9k_image_window_build_framebuffer_fill_desc(
 int zz9k_image_window_scale_sliced(
 	ZZ9KContext *ctx,
 	uint32_t source_handle,
-	uint32_t source_width,
-	uint32_t source_height,
+	const ZZ9KFbRect *source,
 	const ZZ9KFbRect *draw_rect,
 	const ZZ9KFbRect *clip_rect,
 	uint32_t filter)
@@ -392,7 +391,7 @@ int zz9k_image_window_scale_sliced(
 	uint32_t y;
 
 	if (!ctx || source_handle == ZZ9K_INVALID_HANDLE ||
-	    source_width == 0U || source_height == 0U ||
+	    !source || source->w == 0U || source->h == 0U ||
 	    !draw_rect || draw_rect->w == 0U || draw_rect->h == 0U ||
 	    !clip_rect || clip_rect->w == 0U || clip_rect->h == 0U ||
 	    clip_rect->y > (0xffffffffU - clip_rect->h)) {
@@ -413,10 +412,12 @@ int zz9k_image_window_scale_sliced(
 		slice.y = y;
 		slice.h = remaining > slice_rows ? slice_rows : remaining;
 		if (!zz9k_image_window_build_clipped_scale_desc(
-			    &clipped_scale, source_handle, source_width,
-			    source_height, draw_rect, &slice, filter)) {
+			    &clipped_scale, source_handle, source->w,
+			    source->h, draw_rect, &slice, filter)) {
 			return ZZ9K_STATUS_BAD_REQUEST;
 		}
+		clipped_scale.src_x = source->x;
+		clipped_scale.src_y = source->y;
 		status = zz9k_scale_image_clipped(ctx, &clipped_scale);
 		if (status != ZZ9K_STATUS_OK)
 			return status;
@@ -612,17 +613,22 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 	uint32_t top;
 	ULONG idcmp;
 	const char *title;
+	ZZ9KSurface screen_bounds;
 
-	if (!framebuffer || !config || !ui)
+	if (!config || !ui)
 		return 0;
 	memset(ui, 0, sizeof(*ui));
 	ui->resizable = config->resizable;
 	title = zz9k_image_window_store_title(ui, config->title ?
 	                                      config->title : "ZZ9000 SDK Image");
 
-	IntuitionBase = (struct IntuitionBase *)OpenLibrary(
-		(CONST_STRPTR)"intuition.library", 39L);
+	/* libnix also uses Intuition for its own requesters. */
 	if (!IntuitionBase) {
+		IntuitionBase = (struct IntuitionBase *)OpenLibrary(
+			(CONST_STRPTR)"intuition.library", 39L);
+		ui->owns_intuition = IntuitionBase != NULL;
+	}
+	if (!IntuitionBase || ((struct Library *)IntuitionBase)->lib_Version < 39) {
 		printf("zz9k-image-window: open intuition.library failed\n");
 		return 0;
 	}
@@ -632,6 +638,14 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 		printf("zz9k-image-window: lock public screen failed\n");
 		zz9k_image_window_close(ui);
 		return 0;
+	}
+
+	/* DataType-only viewers have no mapped card framebuffer. */
+	if (!framebuffer) {
+		memset(&screen_bounds, 0, sizeof(screen_bounds));
+		screen_bounds.width = ui->screen->Width;
+		screen_bounds.height = ui->screen->Height;
+		framebuffer = &screen_bounds;
 	}
 
 	if (!zz9k_image_window_choose_size(framebuffer, config,
@@ -681,9 +695,10 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 			WA_MinHeight, (ULONG)config->min_height,
 			WA_MaxWidth, (ULONG)max_width,
 			WA_MaxHeight, (ULONG)max_height,
-			WA_SmartRefresh, TRUE,
+			config->simple_refresh ? WA_SimpleRefresh : WA_SmartRefresh, TRUE,
 			WA_Activate, TRUE,
-			WA_RMBTrap, TRUE,
+			WA_RMBTrap, !config->menus,
+			WA_NewLookMenus, config->menus,
 			WA_IDCMP, idcmp,
 			TAG_DONE);
 	} else {
@@ -699,9 +714,10 @@ int zz9k_image_window_open(const ZZ9KSurface *framebuffer,
 			WA_DepthGadget, TRUE,
 			WA_CloseGadget, config->close_gadget ? TRUE : FALSE,
 			WA_SizeGadget, FALSE,
-			WA_SmartRefresh, TRUE,
+			config->simple_refresh ? WA_SimpleRefresh : WA_SmartRefresh, TRUE,
 			WA_Activate, TRUE,
-			WA_RMBTrap, TRUE,
+			WA_RMBTrap, !config->menus,
+			WA_NewLookMenus, config->menus,
 			WA_IDCMP, idcmp,
 			TAG_DONE);
 	}
@@ -814,9 +830,10 @@ void zz9k_image_window_close(ZZ9KImageWindow *ui)
 		UnlockPubScreen(NULL, ui->screen);
 		ui->screen = 0;
 	}
-	if (IntuitionBase) {
+	if (ui->owns_intuition) {
 		CloseLibrary((struct Library *)IntuitionBase);
 		IntuitionBase = 0;
+		ui->owns_intuition = 0;
 	}
 #endif
 	memset(&ui->inner, 0, sizeof(ui->inner));

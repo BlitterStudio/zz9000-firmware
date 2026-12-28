@@ -1,5 +1,5 @@
 /*
- * Standalone JPEG/PNG/WebP image viewer for the ZZ9000 SDK image service.
+ * ZZ9000 picture viewer with an AmigaOS picture DataType fallback.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -16,46 +16,46 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#if defined(__amigaos__) || defined(__amiga__) || defined(__AMIGA__) || \
-	defined(__VBCC__)
-#define ZZ9K_VIEW_AMIGA 1
-#include <exec/types.h>
-#include <proto/dos.h>
-#else
-#define ZZ9K_VIEW_AMIGA 0
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+#include "zz9k-view-controls.h"
+#include "zz9k-view-datatype.h"
+#include <graphics/gfxbase.h>
+#include <libraries/asl.h>
+#include <proto/asl.h>
+#include <workbench/startup.h>
+
+/* Explicit initializers keep libnix from auto-opening these viewer-owned
+ * bases under -fcommon. ASL and DataTypes are only needed on demand. */
+struct Library *AslBase = NULL;
+struct Library *GadToolsBase = NULL;
+struct Library *DataTypesBase = NULL;
+struct GfxBase *GfxBase = NULL;
+/* ASL and picture classes run on the caller's stack. */
+unsigned long __stack = 65536UL;
 #endif
 
-#define ZZ9K_VIEW_HEADER_BYTES ZZ9K_WEBP_HEADER_MIN_BYTES
-#define ZZ9K_VIEW_WINDOW_MIN_WIDTH 180U
-#define ZZ9K_VIEW_WINDOW_MIN_HEIGHT 120U
-#define ZZ9K_VIEW_WINDOW_MARGIN_X 32U
-#define ZZ9K_VIEW_WINDOW_MARGIN_Y 48U
+typedef struct ZZ9KViewFiles {
+	ZZ9KPictureViewerArgs args;
+	int owned; /* Shell paths borrow argv; ASL and Workbench paths are copied. */
+} ZZ9KViewFiles;
 
-typedef enum ZZ9KViewDirection {
-	ZZ9K_VIEW_DIRECTION_NEXT = 0,
-	ZZ9K_VIEW_DIRECTION_PREVIOUS
-} ZZ9KViewDirection;
-
-static void zz9k_view_usage(void)
-{
-	printf("usage: zz9k-view file.jpg|file.png|file.webp [more-images...]\n");
-	printf("       keys: Space/Right/Down next, Left/Up/Backspace previous, "
-	       "r redraw, q/Esc quit\n");
-}
-
-static void zz9k_view_delay_tick(void)
-{
-#if ZZ9K_VIEW_AMIGA
-	Delay(1L);
-#else
-	volatile uint32_t spin;
-
-	for (spin = 0U; spin < 1000000UL; spin++) {
-	}
+typedef struct ZZ9KViewer {
+	ZZ9KContext *ctx;
+	ZZ9KSurface framebuffer;
+	ZZ9KImageWindow ui;
+	ZZ9KViewFiles files;
+	uint32_t index;
+	ZZ9KPictureViewerImage image;
+	ZZ9KViewPort view;
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	ZZ9KViewControls controls;
+	struct Window *windowed;
+	struct FileRequester *requester;
 #endif
-}
+} ZZ9KViewer;
 
 static int zz9k_view_require_cap(uint32_t caps, uint32_t bit)
 {
@@ -104,6 +104,29 @@ static int zz9k_view_require_image_service(ZZ9KContext *ctx,
 	return 1;
 }
 
+static ZZ9KContext *zz9k_view_open_card(ZZ9KSurface *framebuffer)
+{
+	ZZ9KContext *ctx;
+	ZZ9KCaps caps;
+
+	int status = zz9k_open(&ctx);
+
+	if (status != ZZ9K_STATUS_OK) {
+		printf("zz9k-view: SDK open failed: %s (%d)\n",
+		       zz9k_status_name(status), status);
+		return NULL;
+	}
+	if (zz9k_query_caps(ctx, &caps) == ZZ9K_STATUS_OK &&
+	    zz9k_view_require_caps(caps.capability_bits) &&
+	    zz9k_map_framebuffer_surface(ctx, framebuffer) == ZZ9K_STATUS_OK &&
+	    zz9k_picture_viewer_framebuffer_format_supported(framebuffer->format) &&
+	    zz9k_view_require_image_service(ctx, framebuffer->format))
+		return ctx;
+
+	zz9k_close(ctx);
+	return NULL;
+}
+
 static int zz9k_view_read_header(const char *path,
                                  uint8_t *header,
                                  uint32_t header_capacity,
@@ -131,35 +154,27 @@ static int zz9k_view_read_header(const char *path,
 	return 1;
 }
 
-static int zz9k_view_decode_image(ZZ9KContext *ctx,
-                                  const ZZ9KSurface *framebuffer,
-                                  const char *path,
-                                  ZZ9KPictureViewerImage *image)
+static int zz9k_view_decode_card(ZZ9KViewer *app, const char *path, int actual,
+                                 ZZ9KPictureViewerImage *image)
 {
-	uint8_t header[ZZ9K_VIEW_HEADER_BYTES];
+	uint8_t header[ZZ9K_WEBP_HEADER_MIN_BYTES];
 	uint32_t bytes_read;
-	ZZ9KPictureViewerCodec codec;
 
-	if (!image)
+	if (!app->ctx || !zz9k_view_read_header(path, header, sizeof(header), &bytes_read))
 		return 0;
-	zz9k_picture_viewer_image_init(image);
-
-	if (!zz9k_view_read_header(path, header, ZZ9K_VIEW_HEADER_BYTES,
-	                           &bytes_read)) {
+	switch (zz9k_picture_viewer_detect_codec(header, bytes_read)) {
+	case ZZ9K_PICTURE_VIEWER_CODEC_JPEG:
+		return zz9k_jpeg_decode_viewer_image(
+			app->ctx, &app->framebuffer, path, actual, image);
+	case ZZ9K_PICTURE_VIEWER_CODEC_PNG:
+		return zz9k_png_decode_viewer_image(
+			app->ctx, &app->framebuffer, path, image);
+	case ZZ9K_PICTURE_VIEWER_CODEC_WEBP:
+		return zz9k_webp_decode_viewer_image(
+			app->ctx, &app->framebuffer, path, image);
+	default:
 		return 0;
 	}
-	codec = zz9k_picture_viewer_detect_codec(header, bytes_read);
-	if (codec == ZZ9K_PICTURE_VIEWER_CODEC_JPEG) {
-		return zz9k_jpeg_decode_viewer_image(ctx, framebuffer, path, image);
-	}
-	if (codec == ZZ9K_PICTURE_VIEWER_CODEC_PNG) {
-		return zz9k_png_decode_viewer_image(ctx, framebuffer, path, image);
-	}
-	if (codec == ZZ9K_PICTURE_VIEWER_CODEC_WEBP) {
-		return zz9k_webp_decode_viewer_image(ctx, framebuffer, path, image);
-	}
-	printf("zz9k-view: unsupported image type for '%s'\n", path);
-	return 0;
 }
 
 static int zz9k_view_format_window_title(
@@ -194,265 +209,444 @@ static int zz9k_view_format_window_title(
 	return needed > 0 && (size_t)needed < title_capacity;
 }
 
-static int zz9k_view_present_image(ZZ9KContext *ctx,
-                                   const ZZ9KSurface *framebuffer,
-                                   ZZ9KImageWindow *ui,
-                                   const ZZ9KPictureViewerImage *image,
-                                   uint32_t index,
-                                   uint32_t count)
+static void zz9k_view_free_image(ZZ9KViewer *app, ZZ9KPictureViewerImage *image)
 {
-	char title[160];
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (image->datatype)
+		zz9k_view_datatype_free(image);
+#endif
+	zz9k_picture_viewer_image_free(app->ctx, image);
+}
+
+static void zz9k_view_free_files(ZZ9KViewFiles *files)
+{
+	if (files->owned) {
+		uint32_t i;
+		for (i = 0; i < files->args.file_count; ++i)
+			free((void *)files->args.files[i]);
+		free(files->args.files);
+	}
+	memset(files, 0, sizeof(*files));
+}
+
+static void zz9k_view_title(ZZ9KViewer *app, uint32_t count)
+{
+	char title[ZZ9K_IMAGE_WINDOW_TITLE_MAX];
+	int zoom = app->view.zoom;
+
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	/* The borderless window has no title. Its return refreshes the old one. */
+	if (app->windowed)
+		return;
+#endif
+	if (!zz9k_view_format_window_title(title, sizeof(title) - (zoom ? 10U : 0U),
+	                                   app->index, count, &app->image))
+		return;
+	if (zoom) {
+		size_t used = strlen(title);
+		snprintf(title + used, sizeof(title) - used, "  [%d%%]", zoom);
+	}
+	zz9k_image_window_set_title(&app->ui, title);
+}
+
+static int zz9k_view_draw(ZZ9KViewer *app, const ZZ9KPictureViewerImage *image,
+                          int zoom, uint32_t x, uint32_t y,
+                          const ZZ9KViewAnchor *anchor)
+{
+	ZZ9KViewPort view;
 	int status;
 
-	if (!zz9k_view_format_window_title(
-		    title, sizeof(title), index, count, image)) {
-		printf("zz9k-view: could not format window title for '%s'\n",
-		       image && image->path ? image->path : "");
-		return 0;
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	/* Even a simultaneous scrollbar or drag update must repaint damage.
+	 * A failed attempt must not make the old screen pixels reusable. */
+	if (app->controls.redraw || image != &app->image) {
+		app->view.reusable = 0;
+		app->controls.redraw = 0;
 	}
-	zz9k_image_window_set_title(ui, title);
-	status = zz9k_picture_viewer_render_image(ctx, framebuffer, ui, image);
-	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: render failed for '%s': %s (%d)\n",
-		       image && image->path ? image->path : "",
-		       zz9k_status_name(status), status);
+#endif
+	/* The window may have moved during a decode or requester. */
+	if (!zz9k_image_window_inner_rect(&app->framebuffer, &app->ui, &app->ui.inner) ||
+	    !zz9k_picture_viewer_layout(&view, &app->ui.inner, image->width,
+	                                image->height, zoom, x, y))
 		return 0;
+	if (anchor && zoom)
+		zz9k_picture_viewer_anchor(&view, &app->view, image->width, image->height,
+		                           anchor);
+
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (image->datatype) {
+		if (!zz9k_view_datatype_draw(&app->ui, image, &view))
+			return 0;
+	} else
+#endif
+	{
+		const ZZ9KViewPort *previous = NULL;
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+		if (image == &app->image)
+			previous = &app->view;
+#endif
+		status = zz9k_picture_viewer_render_image(app->ctx, &app->framebuffer,
+		                                          &app->ui, image, previous, &view);
+		if (status != ZZ9K_STATUS_OK) {
+			app->view.reusable = 0;
+			printf("zz9k-view: render failed for '%s': %s (%d)\n",
+			       image->path, zz9k_status_name(status), status);
+			return 0;
+		}
+	}
+	app->view = view;
+	return 1;
+}
+
+/* Commit a replacement only after its first successful draw. */
+static int zz9k_view_show(ZZ9KViewer *app, const ZZ9KPictureViewerArgs *args,
+                          uint32_t index, int zoom, const ZZ9KViewAnchor *anchor)
+{
+	const char *path = args->files[index];
+	ZZ9KPictureViewerImage candidate;
+
+	zz9k_picture_viewer_image_init(&candidate);
+	if (!zz9k_view_decode_card(app, path, zoom != 0, &candidate) ||
+	    !zz9k_view_draw(app, &candidate, zoom, 0, 0, anchor)) {
+		zz9k_view_free_image(app, &candidate);
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+		if (!zz9k_view_datatype_load(&app->ui, path, &candidate))
+			return 0;
+		if (!zz9k_view_draw(app, &candidate, zoom, 0, 0, anchor)) {
+			zz9k_view_free_image(app, &candidate);
+			return 0;
+		}
+#else
+		return 0;
+#endif
+	}
+
+	zz9k_view_free_image(app, &app->image);
+	app->image = candidate;
+	app->index = index;
+	zz9k_view_title(app, args->file_count);
+	return 1;
+}
+
+static int zz9k_view_open_files(ZZ9KViewer *app, ZZ9KViewFiles *files)
+{
+	uint32_t i;
+
+	for (i = 0; i < files->args.file_count; ++i) {
+		if (zz9k_view_show(app, &files->args, i, app->view.zoom, NULL)) {
+			zz9k_view_free_files(&app->files);
+			app->files = *files;
+			memset(files, 0, sizeof(*files));
+			return 1;
+		}
+	}
+	return 0;
+}
+
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+static void zz9k_view_error(ZZ9KViewer *app, const char *message)
+{
+	struct EasyStruct request = {
+		sizeof(struct EasyStruct), 0, (STRPTR)"ZZ9000 View",
+		(STRPTR)message, (STRPTR)"OK"
+	};
+	EasyRequestArgs(app->ui.window, &request, NULL, NULL);
+}
+
+static int zz9k_view_collect_files(ZZ9KViewFiles *files, const struct WBArg *args,
+                                   uint32_t count, const char *drawer)
+{
+	char path[1024];
+	uint32_t i;
+
+	files->args.files = calloc(count, sizeof(*files->args.files));
+	if (!files->args.files)
+		return 0;
+	files->owned = 1;
+	for (i = 0; i < count; ++i) {
+		char *copy;
+		if (args[i].wa_Lock) {
+			if (!NameFromLock(args[i].wa_Lock, (STRPTR)path, sizeof(path)))
+				continue;
+		} else {
+			if (strlen(drawer) >= sizeof(path))
+				continue;
+			strcpy(path, drawer);
+		}
+		if (!args[i].wa_Name || !args[i].wa_Name[0] ||
+		    !AddPart((STRPTR)path, args[i].wa_Name, sizeof(path)))
+			continue;
+		copy = malloc(strlen(path) + 1U);
+		if (!copy) {
+			zz9k_view_free_files(files);
+			return 0;
+		}
+		files->args.files[files->args.file_count++] = strcpy(copy, path);
+	}
+	return files->args.file_count != 0;
+}
+
+/* 0 means cancelled, -1 means the request or load failed. */
+static int zz9k_view_request(ZZ9KViewer *app)
+{
+	ZZ9KViewFiles selection = {0};
+	struct FileRequester *fr;
+	struct WBArg single;
+	struct TagItem parent[] = {
+		{ASLFR_Window, (ULONG)app->ui.window}, {TAG_DONE, 0}
+	};
+	int opened;
+
+	if (!AslBase)
+		AslBase = OpenLibrary((CONST_STRPTR)"asl.library", 39);
+	if (AslBase && !app->requester) {
+		app->requester = AllocAslRequestTags(
+			ASL_FileRequest,
+			ASLFR_SleepWindow, TRUE, ASLFR_TitleText, (ULONG)"Open Picture",
+			ASLFR_DoMultiSelect, TRUE, ASLFR_DoPatterns, TRUE, TAG_DONE);
+	}
+	fr = app->requester;
+	if (!fr) {
+		zz9k_view_error(app, "Cannot open the ASL file requester.");
+		return -1;
+	}
+	if (!AslRequest(fr, parent))
+		return 0;
+
+	single.wa_Lock = 0;
+	single.wa_Name = fr->fr_File;
+	opened = zz9k_view_collect_files(&selection,
+		fr->fr_NumArgs ? fr->fr_ArgList : &single,
+		fr->fr_NumArgs ? fr->fr_NumArgs : 1, (const char *)fr->fr_Drawer) &&
+		zz9k_view_open_files(app, &selection);
+	zz9k_view_free_files(&selection);
+	if (!opened) {
+		zz9k_view_error(app, "No pictures in this selection could be displayed.");
+		return -1;
 	}
 	return 1;
 }
 
-static int zz9k_view_open_window(const ZZ9KSurface *framebuffer,
-                                 const ZZ9KPictureViewerImage *image,
-                                 ZZ9KImageWindow *ui);
-
-static int zz9k_view_startup_image(ZZ9KContext *ctx,
-                                   const ZZ9KSurface *framebuffer,
-                                   const ZZ9KPictureViewerArgs *args,
-                                   ZZ9KImageWindow *ui,
-                                   int *window_open,
-                                   ZZ9KPictureViewerImage *image,
-                                   uint32_t *index)
+static int zz9k_view_navigate(ZZ9KViewer *app, int previous)
 {
-	ZZ9KPictureViewerImage candidate;
-	uint32_t i;
+	const ZZ9KPictureViewerArgs *args = &app->files.args;
+	uint32_t index = app->index;
 
-	if (!args || !ui || !window_open || !image || !index)
-		return 0;
+	for (;;) {
+		index = previous ? zz9k_picture_viewer_previous_index(index, args->file_count)
+		                 : zz9k_picture_viewer_next_index(index, args->file_count);
+		if (index == app->index)
+			return 0;
+		if (zz9k_view_show(app, args, index, app->view.zoom, NULL))
+			return 1;
+	}
+}
 
-	for (i = 0U; i < args->file_count; i++) {
-		zz9k_picture_viewer_image_init(&candidate);
-		if (zz9k_view_decode_image(ctx, framebuffer, args->files[i],
-		                           &candidate)) {
-			if (!*window_open) {
-				if (!zz9k_view_open_window(framebuffer, &candidate,
-				                           ui)) {
-					printf("zz9k-view: failed to open image "
-					       "window for '%s'\n", args->files[i]);
-					zz9k_picture_viewer_image_free(ctx,
-					                               &candidate);
-					continue;
-				}
-				*window_open = 1;
-			}
-			if (zz9k_view_present_image(ctx, framebuffer, ui,
-			                            &candidate, i,
-			                            args->file_count)) {
-				*image = candidate;
-				*index = i;
-				return 1;
-			}
-			printf("zz9k-view: decoded '%s' but could not render it; "
-			       "trying next image\n", args->files[i]);
+/* Stay on the public screen: the SDK framebuffer and remapped DataType
+ * bitmaps still belong to it. Keep the original window and its gadgets. */
+static int zz9k_view_toggle_fullscreen(ZZ9KViewer *app)
+{
+	ZZ9KImageWindow *ui = &app->ui;
+	struct Window *full;
+
+	if (app->windowed) {
+		full = ui->window;
+		zz9k_view_controls_window(&app->controls, app->windowed, 0);
+		ui->window = app->windowed;
+		app->windowed = NULL;
+		CloseWindow(full);
+		WindowToFront(ui->window);
+		ActivateWindow(ui->window);
+	} else {
+		full = OpenWindowTags(NULL,
+			WA_PubScreen, (ULONG)ui->screen,
+			WA_Left, 0, WA_Top, 0,
+			WA_Width, ui->screen->Width, WA_Height, ui->screen->Height,
+			WA_Borderless, TRUE, WA_Activate, TRUE,
+			WA_SimpleRefresh, TRUE, WA_NewLookMenus, TRUE,
+			WA_IDCMP, IDCMP_REFRESHWINDOW | IDCMP_CHANGEWINDOW |
+			          IDCMP_RAWKEY | IDCMP_VANILLAKEY | IDCMP_MENUPICK |
+			          IDCMP_MOUSEBUTTONS | IDCMP_MOUSEMOVE | IDCMP_INACTIVEWINDOW |
+			          (ui->window->IDCMPFlags & IDCMP_EXTENDEDMOUSE),
+			TAG_DONE);
+		if (!full)
+			return 0;
+		if (!zz9k_view_controls_window(&app->controls, full, 1)) {
+			CloseWindow(full);
+			return 0;
 		}
-		zz9k_picture_viewer_image_free(ctx, &candidate);
+		app->windowed = ui->window;
+		ui->window = full;
 	}
-
-	printf("zz9k-view: no displayable images found\n");
-	return 0;
+	app->view.reusable = 0;
+	return 1;
 }
 
-static uint32_t zz9k_view_step_index(uint32_t index,
-                                     uint32_t count,
-                                     ZZ9KViewDirection direction)
+static void zz9k_view_run(ZZ9KViewer *app)
 {
-	if (direction == ZZ9K_VIEW_DIRECTION_PREVIOUS)
-		return zz9k_picture_viewer_previous_index(index, count);
-	return zz9k_picture_viewer_next_index(index, count);
-}
+	ZZ9KViewControls *controls = &app->controls;
+	int draw_failed = 0;
 
-static int zz9k_view_navigate(ZZ9KContext *ctx,
-                              const ZZ9KSurface *framebuffer,
-                              ZZ9KImageWindow *ui,
-                              const ZZ9KPictureViewerArgs *args,
-                              ZZ9KPictureViewerImage *current_image,
-                              uint32_t *current_index,
-                              ZZ9KViewDirection direction)
-{
-	ZZ9KPictureViewerImage candidate;
-	uint32_t candidate_index;
-	uint32_t attempts;
-	const char *direction_name;
+	for (;;) {
+		uint32_t x = app->view.source.x, y = app->view.source.y;
+		int zoom = app->view.zoom;
+		const ZZ9KViewAnchor center = {0};
+		const ZZ9KViewAnchor *anchor = NULL;
+		ZZ9KPictureViewerAction action;
 
-	if (!args || !current_image || !current_index || args->file_count <= 1U) {
-		printf("zz9k-view: no other displayable image; keeping '%s'\n",
-		       current_image && current_image->path ?
-		       current_image->path : "");
-		return 0;
-	}
-
-	direction_name = direction == ZZ9K_VIEW_DIRECTION_PREVIOUS ?
-	                 "previous" : "next";
-	candidate_index = zz9k_view_step_index(*current_index, args->file_count,
-	                                       direction);
-	for (attempts = 0U; attempts < args->file_count - 1U; attempts++) {
-		zz9k_picture_viewer_image_init(&candidate);
-		if (zz9k_view_decode_image(ctx, framebuffer,
-		                           args->files[candidate_index],
-		                           &candidate)) {
-			if (zz9k_view_present_image(ctx, framebuffer, ui, &candidate,
-			                            candidate_index,
-			                            args->file_count)) {
-				zz9k_picture_viewer_image_free(ctx, current_image);
-				*current_image = candidate;
-				*current_index = candidate_index;
-				return 1;
+		zz9k_view_controls_sync(controls, &app->view, app->image.width,
+		                        app->image.height, app->files.args.file_count);
+		action = zz9k_view_wait(controls, &x, &y);
+		if (action != ZZ9K_PICTURE_VIEWER_ACTION_REDRAW)
+			draw_failed = 0;
+		switch (action) {
+		case ZZ9K_PICTURE_VIEWER_ACTION_QUIT:
+			return;
+		case ZZ9K_PICTURE_VIEWER_ACTION_OPEN:
+			if (zz9k_view_request(app) < 0)
+				controls->redraw = 1;
+			continue;
+		case ZZ9K_PICTURE_VIEWER_ACTION_ADVANCE:
+		case ZZ9K_PICTURE_VIEWER_ACTION_PREVIOUS:
+		case ZZ9K_PICTURE_VIEWER_ACTION_NEXT:
+			if (app->files.args.file_count > 1 &&
+			    !zz9k_view_navigate(app, action == ZZ9K_PICTURE_VIEWER_ACTION_PREVIOUS)) {
+				controls->slideshow = 0;
+				controls->redraw = 1;
 			}
-			printf("zz9k-view: decoded '%s' but could not render it\n",
-			       args->files[candidate_index]);
+			continue;
+		case ZZ9K_PICTURE_VIEWER_ACTION_FULLSCREEN:
+			if (!zz9k_view_toggle_fullscreen(app)) {
+				zz9k_view_error(app, "Cannot open the fullscreen window.");
+				continue;
+			}
+			anchor = &center;
+			break;
+		case ZZ9K_PICTURE_VIEWER_ACTION_ZOOM_IN:
+		case ZZ9K_PICTURE_VIEWER_ACTION_ZOOM_OUT:
+			zoom = zz9k_picture_viewer_zoom_steps(&app->view, controls->zoom_steps);
+			if (zoom == app->view.zoom)
+				continue;
+			anchor = &controls->zoom_anchor;
+			break;
+		case ZZ9K_PICTURE_VIEWER_ACTION_ACTUAL:
+			zoom = 100;
+			if (app->view.zoom)
+				anchor = &center;
+			break;
+		case ZZ9K_PICTURE_VIEWER_ACTION_FIT:
+			zoom = 0;
+			break;
+		case ZZ9K_PICTURE_VIEWER_ACTION_REDRAW:
+			break;
+		default:
+			continue;
 		}
-		zz9k_picture_viewer_image_free(ctx, &candidate);
-		candidate_index = zz9k_view_step_index(
-			candidate_index, args->file_count, direction);
+		if (zoom && app->image.preview_width) {
+			if (!zz9k_view_show(app, &app->files.args, app->index, zoom, anchor)) {
+				controls->redraw = 1;
+				zz9k_view_error(app, "Cannot load this picture at full resolution.");
+			}
+			continue;
+		}
+		if (!zz9k_view_draw(app, &app->image, zoom, x, y, anchor)) {
+			if (action == ZZ9K_PICTURE_VIEWER_ACTION_FULLSCREEN && app->windowed) {
+				zz9k_view_toggle_fullscreen(app);
+				controls->redraw = 1;
+			}
+			/* Dismissing a requester exposes a SimpleRefresh window.
+			 * Don't open another requester if that repaint fails too. */
+			if (!draw_failed)
+				zz9k_view_error(app, "Cannot redraw this picture.");
+			draw_failed = 1;
+			if (action != ZZ9K_PICTURE_VIEWER_ACTION_REDRAW)
+				controls->redraw = 1;
+			continue;
+		}
+		draw_failed = 0;
+		if (action != ZZ9K_PICTURE_VIEWER_ACTION_REDRAW)
+			zz9k_view_title(app, app->files.args.file_count);
 	}
-
-	printf("zz9k-view: no other displayable image found going %s; "
-	       "keeping '%s'\n",
-	       direction_name,
-	       current_image->path ? current_image->path : "");
-	(void)zz9k_view_present_image(ctx, framebuffer, ui, current_image,
-	                              *current_index, args->file_count);
-	return 0;
 }
-
-static int zz9k_view_open_window(const ZZ9KSurface *framebuffer,
-                                 const ZZ9KPictureViewerImage *image,
-                                 ZZ9KImageWindow *ui)
-{
-	ZZ9KImageWindowConfig config;
-
-	if (!framebuffer || !image || !ui)
-		return 0;
-	zz9k_image_window_config_init(
-		&config, "ZZ9000 View", image->width, image->height, 1, 1,
-		ZZ9K_VIEW_WINDOW_MIN_WIDTH, ZZ9K_VIEW_WINDOW_MIN_HEIGHT,
-		ZZ9K_VIEW_WINDOW_MARGIN_X, ZZ9K_VIEW_WINDOW_MARGIN_Y);
-	return zz9k_image_window_open(framebuffer, &config, ui);
-}
+#endif
 
 int main(int argc, char **argv)
 {
-	ZZ9KPictureViewerArgs args;
-	ZZ9KContext *ctx = 0;
-	ZZ9KCaps caps;
-	ZZ9KSurface framebuffer;
-	ZZ9KPictureViewerImage image;
-	ZZ9KImageWindow ui;
-	uint32_t current_index = 0U;
-	int window_open = 0;
-	int status;
+	ZZ9KViewer app = {0};
+	ZZ9KViewFiles initial = {0};
+	ZZ9KImageWindowConfig config;
 	int rc = 1;
 
-	memset(&args, 0, sizeof(args));
-	memset(&caps, 0, sizeof(caps));
-	memset(&framebuffer, 0, sizeof(framebuffer));
-	zz9k_picture_viewer_image_init(&image);
-	memset(&ui, 0, sizeof(ui));
-
-	if (!zz9k_picture_viewer_parse_args(argc, argv, &args)) {
-		zz9k_view_usage();
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (!argc) {
+		struct WBStartup *wb = (struct WBStartup *)argv;
+		if (wb->sm_NumArgs > 1 &&
+		    !zz9k_view_collect_files(&initial, wb->sm_ArgList + 1,
+		                             wb->sm_NumArgs - 1, ""))
+			goto cleanup;
+	} else
+#endif
+	if (!zz9k_picture_viewer_parse_args(argc, argv, &initial.args)) {
+		printf("usage: zz9k-view [picture ...]\n");
 		return 2;
 	}
 
-	printf("zz9k-view: opening SDK mailbox\n");
-	status = zz9k_open(&ctx);
-	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: open failed: %s (%d)\n",
-		       zz9k_status_name(status), status);
-		return 10;
-	}
-
-	status = zz9k_query_caps(ctx, &caps);
-	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: query caps failed: %s (%d)\n",
-		       zz9k_status_name(status), status);
+	app.ctx = zz9k_view_open_card(&app.framebuffer);
+	if (!app.ctx)
+		printf("zz9k-view: using installed picture DataTypes only\n");
+	zz9k_image_window_config_init(&config, "ZZ9000 View", 180, 120, 1, 1,
+	                              180, 120, 32, 48);
+	config.menus = 1;
+	/* Card draws skip covered pixels. Ask for a redraw on exposure rather
+	 * than restoring the stale pixels saved before a pan or file change. */
+	config.simple_refresh = 1;
+	if (!zz9k_image_window_open(app.ctx ? &app.framebuffer : NULL, &config, &app.ui))
 		goto cleanup;
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (!app.ctx) {
+		app.framebuffer.width = app.ui.screen->Width;
+		app.framebuffer.height = app.ui.screen->Height;
 	}
-	if (!zz9k_view_require_caps(caps.capability_bits)) {
-		goto cleanup;
-	}
-
-	status = zz9k_map_framebuffer_surface(ctx, &framebuffer);
-	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: framebuffer map failed: %s (%d)\n",
-		       zz9k_status_name(status), status);
-		goto cleanup;
-	}
-	if (!zz9k_picture_viewer_framebuffer_format_supported(
-		    framebuffer.format)) {
-		printf("zz9k-view: unsupported framebuffer format "
-		       "(framebuffer %lu x %lu format=%lu %s)\n",
-		       (unsigned long)framebuffer.width,
-		       (unsigned long)framebuffer.height,
-		       (unsigned long)framebuffer.format,
-		       zz9k_surface_format_text(framebuffer.format));
-		goto cleanup;
-	}
-	if (!zz9k_view_require_image_service(ctx, framebuffer.format))
+	GfxBase = (struct GfxBase *)OpenLibrary((CONST_STRPTR)"graphics.library", 39);
+	if (!GfxBase || !zz9k_view_controls_open(&app.controls, &app.ui))
 		goto cleanup;
 
-	if (!zz9k_view_startup_image(ctx, &framebuffer, &args, &ui,
-	                             &window_open, &image, &current_index)) {
+	if (!initial.args.file_count) {
+		int result = zz9k_view_request(&app);
+		if (result <= 0) {
+			rc = result < 0;
+			goto cleanup;
+		}
+	} else
+#endif
+	if (!zz9k_view_open_files(&app, &initial)) {
+		printf("zz9k-view: no displayable images found\n");
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+		zz9k_view_error(&app, "No pictures in this selection could be displayed.");
+#endif
 		goto cleanup;
 	}
 
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	zz9k_view_run(&app);
+#endif
 	rc = 0;
-	for (;;) {
-		ZZ9KImageWindowEvent event;
-		ZZ9KPictureViewerAction action;
-
-		if (!zz9k_image_window_poll_event(&ui, &framebuffer, &event)) {
-			printf("zz9k-view: image window event poll failed\n");
-			rc = 1;
-			break;
-		}
-		action = zz9k_picture_viewer_action_from_keys(
-			event.vanilla_key, event.raw_key);
-		if (event.closed || action == ZZ9K_PICTURE_VIEWER_ACTION_QUIT)
-			break;
-		if (event.changed ||
-		    action == ZZ9K_PICTURE_VIEWER_ACTION_REDRAW) {
-			if (!zz9k_view_present_image(
-				    ctx, &framebuffer, &ui, &image, current_index,
-				    args.file_count)) {
-				rc = 1;
-				break;
-			}
-		} else if (action == ZZ9K_PICTURE_VIEWER_ACTION_NEXT) {
-			(void)zz9k_view_navigate(
-				ctx, &framebuffer, &ui, &args, &image,
-				&current_index, ZZ9K_VIEW_DIRECTION_NEXT);
-		} else if (action == ZZ9K_PICTURE_VIEWER_ACTION_PREVIOUS) {
-			(void)zz9k_view_navigate(
-				ctx, &framebuffer, &ui, &args, &image,
-				&current_index, ZZ9K_VIEW_DIRECTION_PREVIOUS);
-		}
-		zz9k_view_delay_tick();
-	}
-
 cleanup:
-	if (window_open)
-		zz9k_image_window_close(&ui);
-	zz9k_picture_viewer_image_free(ctx, &image);
-	zz9k_close(ctx);
+	zz9k_view_free_image(&app, &app.image);
+	zz9k_view_free_files(&app.files);
+	zz9k_view_free_files(&initial);
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (app.requester)
+		FreeAslRequest(app.requester);
+	if (AslBase)
+		CloseLibrary(AslBase);
+	if (app.windowed)
+		zz9k_view_toggle_fullscreen(&app);
+	zz9k_view_controls_close(&app.controls);
+	if (GfxBase)
+		CloseLibrary((struct Library *)GfxBase);
+#endif
+	zz9k_image_window_close(&app.ui);
+	zz9k_close(app.ctx);
 	return rc;
 }

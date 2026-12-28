@@ -12,6 +12,7 @@
 int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
                                   const ZZ9KSurface *framebuffer,
                                   const char *path,
+                                  int actual,
                                   ZZ9KPictureViewerImage *image);
 
 #endif /* ZZ9K_JPEG_VIEW_H */

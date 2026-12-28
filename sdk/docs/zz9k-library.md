@@ -1117,26 +1117,70 @@ copies, and the restore copies back only the visible clips. Static PNG,
 including interlaced input, is supported, and image sessions also support
 tile output. APNG playback is not supported.
 
-`zz9k-view` is the standalone ZZ9000 viewer for the SDK v2 image path. It
-accepts one or more JPEG, PNG or WebP files, opens one resizable Intuition
-window, decodes the current image into an ARM-local surface, and redraws the
-fitted image through the visible layer clips with sliced
-`ZZ9KScaleImageClipped()` jobs:
+Run `zz9k-view` without arguments to choose one or more pictures, or pass
+their names from the Shell:
 
 ```sh
 zz9k-view Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
 ```
 
-Space, Right or Down shows the next image; Left, Up or Backspace the previous
-one. `r` redraws and refits, and `q`, Esc or the close gadget quits.
-`zz9k-jpeg --view` and `zz9k-png --view` stay as codec smoke tests;
-`zz9k-view` is the viewer for users. With firmware that advertises
-`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`, it works on RGB555,
-RGB565 and native 32-bit BGRA RTG screens. An animated WebP shows its first
-composited canvas as a still; ZZPlay plays timed animation.
+Use Project > Open (`O`) to replace the list. Cancel or a selection with
+no displayable pictures leaves the current picture in place. You can also
+set `C:zz9k-view` as a Workbench project icon's Default Tool.
+
+View > Fit to Window (`F`) keeps the picture's proportions as you resize
+the window. This is the starting mode. View > Actual Size (`1`) shows one
+screen pixel per image pixel. Choose Zoom In (`+` or `=`) or Zoom Out (`-`)
+to change the scale around the center of the view. The window title shows
+the percentage. The scale carries over to the next picture.
+
+Point at a detail and roll the wheel up to zoom in or down to zoom out.
+The viewer keeps that detail under the pointer until it reaches an image
+edge. Over a black margin the wheel zooms around the center instead.
+Uncheck View > Wheel Zoom to scroll vertically at a fixed scale. The
+choice applies in fullscreen too.
+
+At a fixed scale, hold the left mouse button and drag the picture to
+pan, even in fullscreen. For smoother dragging on large pictures, try
+200% or 300%. At these settings the viewer can move the part already
+on screen and scale just the newly exposed strips when the window is
+unobstructed and the ZZ9000 decoded the picture.
+
+You can also drag a scrollbar. Each arrow key
+moves one eighth of the visible width or height. A picture smaller than
+the window stays centered. In Fit mode Right and Down advance to the
+next picture, and Left and Up go back. Space and Backspace work in all
+modes and skip files the viewer cannot display.
+
+Press Return to fill the screen without window borders. You can still
+use the menus, zoom and pan with the keyboard. Return or Esc restores the
+original window. `R` redraws. `Q` quits in either view. Esc or the close
+gadget quits in the normal window.
+
+For a slideshow, open two or more pictures and press `S`. The viewer
+loops through the list until you press `S` again. Choose 2, 5, 10 or 30
+seconds from the Slideshow menu. The default is 5 seconds. The interval
+starts when each picture appears. You can switch into or out of fullscreen
+while the slideshow runs.
+
+The ZZ9000 decodes JPEG, PNG and WebP into card memory. On native 32-bit
+BGRA screens, Actual Size copies the visible pixels with `ZZ9KCopySurface()`.
+When a picture fills a large, unobscured window, Picasso96 moves the pixels
+already on screen and the viewer draws only the newly exposed edges.
+Fit, zoom and color conversion use `ZZ9KScaleImageClipped()`. Leaving Fit
+reloads a JPEG at full resolution if Fit used a smaller preview. RGB555 and RGB565
+RTG screens require `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`.
+An animated WebP shows its first composited canvas as a still;
+ZZPlay plays timed animation.
+
+For other formats, or if the card cannot load or draw the picture, the
+viewer tries the installed AmigaOS picture DataTypes. The title shows
+`DataType` instead of the card codec. Scaling needs a second bitmap for the
+scaled picture and supports dimensions up to 16383 pixels on either axis.
+`zz9k-jpeg --view` and `zz9k-png --view` remain codec smoke tests.
 
 Viewer and datatype output should enumerate the visible layer or damage clip
-regions and submit clipped scale bands for those regions only, so refresh,
+regions and draw only inside those regions, so refresh,
 occlusion and window stacking behave as Intuition and Layers expect. The
 diagnostic tools' framebuffer rectangle model, with its hold and restore
 steps, is not suitable there. The shared image-window helper has

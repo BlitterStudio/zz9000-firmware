@@ -123,7 +123,41 @@ are Zorro III diagnostics.
 
    Expected result: the listed decoders complete without SDK status errors.
    `zz9k-view` opens one resizable window and its next/previous keys move
-   between the images. `zz9k-pngdecode` reports that the one-shot and session
+   between the images. Use a JPEG larger than the screen. Choose View >
+   Actual Size, scroll to the bottom right and resize the window. Check
+   that the last row and column remain reachable. Tap each arrow and
+   check that the picture moves in steps between the start and end points.
+   Drag the knob during a pan and check that the picture follows it while
+   the button is down and stays in place on release. Enlarge the window,
+   pan diagonally, then cover part of it with another window and scroll.
+   Uncover it and check for stale pixels at the edges. Zoom in and out
+   with `+` and `-`. Check the center and the percentage in the title.
+   Point at an off-center detail and roll the wheel up and down. Check
+   that the detail stays under the pointer and each notch moves one step.
+   At 200%, hold the left button and drag the picture diagonally. Check
+   that the picture follows the pointer, both scrollbars move, and the
+   picture stops when you release the button.
+   Compare the result with View > Redraw, including after covering and
+   uncovering part of the window. Repeat at 125% and 150% and check for
+   seams or shifted pixels.
+   Uncheck View > Wheel Zoom and scroll vertically at Actual Size.
+   Repeat in fullscreen, then return to the window and enable Wheel Zoom.
+   Press `F` and check the proportions. Set Slideshow to 2 seconds and
+   press `S`. Check that it loops through the list. Press Return and
+   check that the pictures keep changing without borders. Press Esc to
+   restore the original window, then `S` to stop. Wait another interval.
+   The picture should stay put.
+   Choose Project > Open and select one ILBM picture. The title should
+   say `DataType`. Check that the slideshow cannot start. Zoom in, pan,
+   then zoom out and check that the bitmap follows the new position.
+   Cancel another Open and confirm the same picture remains. Start
+   `zz9k-view` without arguments and check that the requester opens.
+   On an idle Workbench, note the open counts of `asl.library` and
+   `gadtools.library` before starting the viewer. Open a PNG and quit
+   without using Open. Repeat with Project > Open, then cancel and quit.
+   Also quit with `Q` during a fullscreen slideshow. Check that the library
+   and `timer.device` open counts return to their starting values after exit.
+   `zz9k-pngdecode` reports that the one-shot and session
    pixels match and ends with `one-shot PNG decode ok`. On firmware without
    `ZZ9K_SERVICE_FLAG_IMAGE_PNG_ONE_SHOT` it stops with `this firmware has no
    one-shot PNG decode`, which is not a failure of that firmware.
@@ -134,9 +168,9 @@ are Zorro III diagnostics.
 
    On Zorro II, skip the plain `zz9k-jpeg` command, because it writes its
    output tiles to the default heap. `zz9k-jpeg --fb`, both `zz9k-png` forms
-   and `zz9k-view` each ask for a 32 KiB host-window staging buffer, which the
-   16 KiB generation-2 window cannot supply; run them only on a generation-1
-   layout. Run the DataType clients on every layout, and `zz9k-pngdecode` when
+   and the direct decoders in `zz9k-view` each ask for a 32 KiB host-window
+   staging buffer. On a 16 KiB window check the viewer's DataType fallback
+   instead. Run the DataType clients on every layout, and `zz9k-pngdecode` when
    the file fits the free host window. While those clients run, `zz9k-info`
    must keep reporting an active acknowledged layout, and the host-window free
    space must return after close.
