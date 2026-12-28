@@ -576,14 +576,54 @@ The work of `glTexSubImage2D` follows its rectangle:
   that image reduces the marked cells of an 8 x 8 grid over each level again,
   once, however many sub-images came before.
 
-What the card stores may drop alpha or colour bits (RGB565, RGBA4444), and a
-draw that would show the loss goes to the CPU. A sub-image adds what its
+What the card stores may drop alpha or colour bits (RGB565, RGBA4444,
+RGBA5551), and a draw that would show the loss goes to the CPU. A sub-image adds what its
 texels lose to what the level had. It does not look at the rest of the level,
 so a loss that a later sub-image overwrites still counts until the whole level
 is written again. Such a draw then runs on the CPU although the card could
 draw it, and never the other way round.
 
 `glCopyTexSubImage2D` and render-to-texture still write the whole level.
+
+### What the card stores: `GL_RGB5_A1`
+
+RasterIX samples 16-bit texels. The card picks the format from the level 0
+definition, of each face for a cube map:
+
+| Texture | Stored as |
+|---|---|
+| RGB internal format | RGB565 |
+| `GL_RGB5_A1` | RGBA5551, opaque images too |
+| Luminance, luminance-alpha or intensity, on an image with `TEXEL_LA` | LA88 |
+| Anything else, level 0 fully opaque | RGB565 |
+| Anything else | RGBA4444 |
+
+So a program that wants five bits of red, green and blue for a sprite or tile
+with cut-out edges defines it with the internal format `GL_RGB5_A1`, in
+`glTexImage2D`, `glCopyTexImage2D` or `gluBuild2DMipmaps`. Only the internal
+format counts, not the type of the data: `GL_RGBA` with
+`GL_UNSIGNED_SHORT_5_5_5_1` data is still stored as RGBA4444. A paletted
+texture is not covered either, whatever the internal format of its colour
+table. Every 31.x `minigl.library` already sends the internal format, so only
+the module has to be new. The bitstream does not change.
+
+What differs from RGBA4444 (and RGB565), which the module used for these
+textures before:
+
+- There is one bit of alpha. A value of 128 or more becomes 255, a lower one
+  becomes 0, where RGBA4444 kept 16 steps. Soft edges turn hard, and a mipmap
+  level of a cut-out image, whose alpha is the average of the level above, is
+  cut at one half. A linear filter still gives values in between at the edge
+  when the texture is drawn. The CPU renderer's copy holds the same one bit,
+  so a draw that falls back to the CPU cuts at the same places.
+- An opaque `GL_RGB5_A1` image has five bits of green. It was stored as RGB565
+  before, with six.
+- The texture unit widens a five-bit value `v` to `(v << 3) | ((v >> 1) & 7)`,
+  which is up to 4 of 255 from repeating the top bits. The five bits reach the
+  RGB565 frame as stored.
+- A draw on the CPU still samples eight bits of red, green and blue, as it
+  does for the other formats. A `GL_COMBINE` draw goes there when the texture
+  holds values that RGBA5551 cannot keep.
 
 ### GL 1.3 texturing
 
@@ -746,9 +786,10 @@ unless the image also reports the LOD capability, described below.
 
 A tap outside the image on a border axis reads the stored texel as zero.
 That is opaque black from an RGB565 texture and transparent black from an
-RGBA4444 texture, while the CPU samples (0, 0, 0, 0) from every texture.
-Draws with a border wrap run on RasterIX only where the result is the same.
-An RGBA4444 texture is fine in every classic environment. An RGB565 texture
+RGBA4444 or RGBA5551 texture, while the CPU samples (0, 0, 0, 0) from every
+texture. Draws with a border wrap run on RasterIX only where the result is the
+same. An RGBA4444 or RGBA5551 texture is fine in every classic environment. An
+RGB565 texture
 is fine when the draw enables neither blending nor the alpha test and the
 environment is not `DECAL`. An RGB texture under `REPLACE` is exact in every
 case, because the fragment alpha is what both sides write for it (see RasterIX

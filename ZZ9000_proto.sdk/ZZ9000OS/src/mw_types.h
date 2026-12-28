@@ -389,6 +389,7 @@ typedef struct MWTextureSpanRequest {        /* 44 bytes, big-endian words */
 
 /* GL enumerants of the GL 1.3 texturing words. */
 #define MW_GL_TEXTURE_2D            0x0de1UL
+#define MW_GL_RGB5_A1               0x8057UL
 #define MW_GL_TEXTURE_CUBE_MAP      0x8513UL
 #define MW_GL_COMBINE               0x8570UL
 #define MW_GL_COMBINE_RGB           0x8571UL

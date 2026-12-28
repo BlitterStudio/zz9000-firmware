@@ -9544,6 +9544,247 @@ static void test_failed_finish_fails_the_packet(void)
     printf("PASS: test_failed_finish_fails_the_packet\n");
 }
 
+/* ---- GL_RGB5_A1 is stored as RGBA5551 ---- */
+
+#define A1_SIZE 16U
+
+/* The RasterIX entry of texture `id`: `valid` is 1 for the 2D image, 2 + face
+ * for a cube face and MINIGL_RIX_TEXTURE_TILE for a tile. */
+static const MiniGLRixTexture *a1_entry(uint32_t id, uint8_t valid)
+{
+    const MiniGLRixBackend *backend = minigl_raster_test_backend();
+    size_t i;
+
+    for (i = 0U; i < MINIGL_RIX_MAX_TEXTURES; ++i)
+        if (backend->textures[i].valid == valid && !backend->textures[i].deleted &&
+            backend->textures[i].id == id)
+            return &backend->textures[i];
+    return NULL;
+}
+
+static uint16_t a1_page_texel(const MiniGLRixTexture *entry, uint32_t index)
+{
+    const uint8_t *texel = minigl_raster_test_backend()->platform.texture_memory +
+        (size_t)entry->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES + (size_t)index * 2U;
+
+    return (uint16_t)(texel[0] | (texel[1] << 8));
+}
+
+/* R5 G5 B5 A1 of an RRGGBBAA word; alpha is one from 128 up. */
+static uint16_t a1_expect(uint32_t p)
+{
+    return (uint16_t)(((p >> 27) << 11) | (((p >> 19) & 31U) << 6) |
+                      (((p >> 11) & 31U) << 1) | ((p >> 7) & 1U));
+}
+
+/* Every level the texture manager holds, in the pages as RGBA5551 and in the
+ * CPU renderer's copy with the same 8-bit colour and one bit of alpha. */
+static void a1_check_chain(mw_ctx *c, uint32_t name, uint32_t levels)
+{
+    const mw_texture *t = mw_texmgr_find(&c->texmgr, name);
+    const MiniGLRixTexture *entry = a1_entry(name, 1U);
+    uint32_t level;
+
+    assert(t != NULL && entry != NULL && entry->format == RIX_TEXTURE_RGBA5551);
+    for (level = 0U; level < levels; ++level) {
+        uint32_t w = t->widths[level], h = t->heights[level], x, y;
+        uint32_t offset = rix_texture_mip_offset(entry->width_log2, entry->height_log2,
+                                                 (uint8_t)level);
+
+        assert(t->pixels[level] != NULL && w == A1_SIZE >> level);
+        for (y = 0U; y < h; ++y)
+            for (x = 0U; x < w; ++x) {
+                uint32_t master = t->pixels[level][y * w + x];
+                uint32_t copy = 0U;
+                uint16_t page = a1_page_texel(entry, offset + y * w + x);
+
+                assert(minigl_raster_test_level_pixel(name, (uint16_t)level, (uint16_t)x,
+                                                      (uint16_t)y, &copy));
+                if (page != a1_expect(master) ||
+                    copy != ((master & 0xffffff00U) | ((master & 0x80U) ? 0xffU : 0U))) {
+                    fprintf(stderr, "FAIL level %u (%u,%u): master %08x page %04x copy %08x\n",
+                            (unsigned)level, (unsigned)x, (unsigned)y, (unsigned)master,
+                            (unsigned)page, (unsigned)copy);
+                    assert(0);
+                }
+            }
+    }
+}
+
+/* A gradient with cut-out holes: most values are not multiples of 17, and two
+ * texels sit on either side of the alpha threshold. */
+static void a1_texels(uint8_t *texels, uint32_t size, uint8_t seed)
+{
+    uint32_t x, y;
+
+    for (y = 0U; y < size; ++y)
+        for (x = 0U; x < size; ++x) {
+            uint8_t *t = texels + (y * size + x) * 4U;
+
+            t[0] = (uint8_t)(x * 16U + 3U + seed);
+            t[1] = (uint8_t)(y * 16U + 9U + seed);
+            t[2] = (uint8_t)((x + y) * 8U + seed);
+            t[3] = ((x ^ y) & 4U) != 0U ? 0U : 255U;
+        }
+    texels[7] = 127U;
+    texels[11] = 128U;
+}
+
+static void test_rgb5_a1_stored_as_rgba5551(void)
+{
+    static uint8_t texels[A1_SIZE * A1_SIZE * 4U], patch[4U * 4U * 4U];
+    mw_ctx *c = wrap_open(0U);
+    const MiniGLRixTexture *entry;
+    struct wrap_result r;
+    uint32_t i;
+
+    /* One 2 KiB page: any second texture evicts the first. */
+    s_wrap_platform.texture_bytes = MINIGL_RIX_TEXTURE_PAGE_BYTES;
+    minigl_raster_set_rix_platform(&s_wrap_platform);
+    a1_texels(texels, A1_SIZE, 0U);
+    wire_param(c, 1, 0x8191, 1U); /* GL_GENERATE_MIPMAP */
+    wire_image(c, 1, 0, 0x8057, A1_SIZE, A1_SIZE, 0x1908, texels, sizeof(texels));
+    a1_check_chain(c, 1U, 5U);
+    assert((a1_page_texel(a1_entry(1U, 1U), 1U) & 1U) == 0U);
+    assert((a1_page_texel(a1_entry(1U, 1U), 2U) & 1U) == 1U);
+
+    /* A sub-image and the levels regenerated from it. */
+    for (i = 0U; i < 16U; ++i) {
+        patch[i * 4U] = (uint8_t)(200U + i);
+        patch[i * 4U + 1U] = (uint8_t)(100U + i * 5U);
+        patch[i * 4U + 2U] = (uint8_t)(i * 13U);
+        patch[i * 4U + 3U] = (uint8_t)(i * 17U);
+    }
+    wire_sub(c, 1, 0, 4, 4, 4, 4, 0x1908U, patch, sizeof(patch));
+    a1_check_chain(c, 1U, 5U);
+
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "RGB5_A1 draw");
+    assert(((r.word[0] >> 12) & 15U) == RIX_TEXTURE_RGBA5551);
+
+    /* Evicted by another texture, then uploaded again from the CPU copy when
+     * the name is bound. */
+    wire_image(c, 2, 0, 0x1908, A1_SIZE, A1_SIZE, 0x1908, texels, sizeof(texels));
+    assert(a1_entry(1U, 1U) == NULL && a1_entry(2U, 1U) != NULL);
+    wrap_stage(c, 0, 2, 1, MW_GL_REPLACE);
+    wrap_stage(c, 0, 1, 1, MW_GL_REPLACE);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "RGB5_A1 reloaded");
+    assert(((r.word[0] >> 12) & 15U) == RIX_TEXTURE_RGBA5551);
+    a1_check_chain(c, 1U, 5U);
+
+    /* Every other internal format keeps its storage: RGBA4444 with mixed
+     * alpha, RGB565 when opaque.  RGB5_A1 stays RGBA5551 when opaque. */
+    {
+        static const struct { uint32_t internal; uint8_t opaque, format; } k[] = {
+            { 0x1908U, 0U, RIX_TEXTURE_RGBA4444 }, { 4U, 0U, RIX_TEXTURE_RGBA4444 },
+            { 0x8058U, 0U, RIX_TEXTURE_RGBA4444 }, { 0x1908U, 1U, RIX_TEXTURE_RGB565 },
+            { 0x8057U, 1U, RIX_TEXTURE_RGBA5551 }, { 0x1907U, 0U, RIX_TEXTURE_RGB565 }
+        };
+        unsigned n;
+
+        for (n = 0U; n < sizeof(k) / sizeof(k[0]); ++n) {
+            a1_texels(texels, A1_SIZE, 0U);
+            if (k[n].opaque)
+                for (i = 0U; i < A1_SIZE * A1_SIZE; ++i)
+                    texels[i * 4U + 3U] = 255U;
+            wire_image(c, 3, 0, k[n].internal, A1_SIZE, A1_SIZE, 0x1908, texels,
+                       sizeof(texels));
+            entry = a1_entry(3U, 1U);
+            assert(entry != NULL);
+            if (entry->format != k[n].format) {
+                fprintf(stderr, "FAIL internal %04x opaque %u: format %u\n",
+                        (unsigned)k[n].internal, (unsigned)k[n].opaque,
+                        (unsigned)entry->format);
+                assert(0);
+            }
+        }
+    }
+    wrap_close(c);
+    printf("PASS: test_rgb5_a1_stored_as_rgba5551\n");
+}
+
+/* Cube faces, glCopyTexImage2D, a reduced image and the tiles of a large one. */
+static void test_rgb5_a1_other_uploads(void)
+{
+    static uint8_t texels[512U * 4U * 4U];
+    uint8_t clear[24] = { 0 };
+    mw_ctx *c = wrap_open(0U);
+    const MiniGLRixTexture *entry;
+    struct wrap_result r;
+    uint32_t i, bytes;
+    uint8_t face;
+
+    cube_upload_size(c, 1, 8U, 0x8057U);
+    for (face = 0U; face < 6U; ++face) {
+        entry = a1_entry(1U, (uint8_t)(2U + face));
+        assert(entry != NULL && entry->format == RIX_TEXTURE_RGBA5551);
+        /* cube_upload_size's first texel is (3, 10, 17, 255). */
+        assert(a1_page_texel(entry, 0U) == a1_expect(0x030a11ffU));
+    }
+
+    mw_put_be32(clear, 1U);
+    mw_put_bef(clear + 4, 1.0f);
+    mw_put_bef(clear + 16, 1.0f);
+    assert(submit_single_command(c, MW_CLEAR, clear, sizeof(clear)) == MW_STATUS_OK);
+    bytes = wire_begin(MW_TEXTURE_COPY, 40U);
+    mw_put_be32(s_wire + 24, 2U);
+    mw_put_be32(s_wire + 32, 0x8057U);
+    mw_put_be32(s_wire + 52, 8U);
+    mw_put_be32(s_wire + 56, 8U);
+    mw_put_be32(s_wire + 60, 1U);
+    assert(mw_host_submit(c, s_wire, bytes) == MW_STATUS_OK);
+    entry = a1_entry(2U, 1U);
+    assert(entry != NULL && entry->format == RIX_TEXTURE_RGBA5551);
+
+    /* A uniform colour, so that every resampled or tiled texel is the same. */
+    for (i = 0U; i < 512U * 4U; ++i) {
+        texels[i * 4U] = 19U;
+        texels[i * 4U + 1U] = 9U;
+        texels[i * 4U + 2U] = 200U;
+        texels[i * 4U + 3U] = 255U;
+    }
+    wire_image(c, 3, 0, 0x8057, 24U, 24U, 0x1908, texels, 24U * 24U * 4U);
+    entry = a1_entry(3U, 1U);
+    assert(entry != NULL && entry->width == 32U && entry->format == RIX_TEXTURE_RGBA5551 &&
+           a1_page_texel(entry, 0U) == a1_expect(0x1309c8ffU));
+
+    wire_image(c, 4, 0, 0x8057, 512U, 4U, 0x1908, texels, 512U * 4U * 4U);
+    wrap_params(c, 4, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 4, 1, MW_GL_REPLACE);
+    (void)wrap_run(c);
+    entry = a1_entry(4U, MINIGL_RIX_TEXTURE_TILE);
+    assert(entry != NULL && entry->format == RIX_TEXTURE_RGBA5551 &&
+           a1_page_texel(entry, 0U) == a1_expect(0x1309c8ffU));
+    wrap_close(c);
+
+    /* GL_COMBINE stays on RasterIX when the stored texels lose nothing: each
+     * channel is what the unpacker makes of five bits, and the alpha between
+     * 0 and 255 was dropped from the CPU copy too. */
+    c = wrap_open(0U);
+    for (i = 0U; i < 16U; ++i) {
+        uint32_t v = i * 2U + 1U;
+
+        texels[i * 4U] = texels[i * 4U + 1U] = texels[i * 4U + 2U] =
+            (uint8_t)((v << 3) | ((v >> 1) & 7U));
+        texels[i * 4U + 3U] = (uint8_t)(i * 17U);
+    }
+    wire_image(c, 1, 0, 0x8057, 4U, 4U, 0x1908, texels, 64U);
+    wrap_params(c, 1, 0x2600U, MW_GL_REPEAT, MW_GL_REPEAT);
+    wrap_stage(c, 0, 1, 1, MW_GL_COMBINE);
+    wrap_combine_texture(c);
+    r = wrap_run(c);
+    wrap_expect_hardware(&r, "combine, exact in RGBA5551");
+    texels[0] = 4U; /* five bits give 0 or 8 */
+    wire_image(c, 1, 0, 0x8057, 4U, 4U, 0x1908, texels, 64U);
+    r = wrap_run(c);
+    wrap_expect_cpu(&r, "combine, lossy in RGBA5551");
+    wrap_close(c);
+    printf("PASS: test_rgb5_a1_other_uploads\n");
+}
+
 int main(void)
 {
     g_rix_test_log = test_log_wrapper;
@@ -9651,6 +9892,8 @@ int main(void)
     test_card_span_keeps_higher_levels();
     test_card_span_rebuilds_against_its_context();
     test_rasterix_game_nearest_fog();
+    test_rgb5_a1_stored_as_rgba5551();
+    test_rgb5_a1_other_uploads();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
 }

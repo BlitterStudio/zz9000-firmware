@@ -1682,6 +1682,15 @@ static uint8_t texture_input_loss(const MiniGLRixTexture *tex, const uint32_t *r
                 loss |= RIX_COMBINE_RGB;
             if ((pixel & 0xffU) != 0xffU)
                 loss |= RIX_COMBINE_ALPHA;
+        } else if (tex->format == RIX_TEXTURE_RGBA5551) {
+            uint32_t alpha = pixel & 0xffU;
+
+            /* The unpacker widens a 5-bit field v to (v << 3) | ((v >> 1) & 7)
+             * (TexelColorUnpack.v), not by repeating its top bits. */
+            if (((pixel ^ (pixel >> 4U)) & 0x07070700U) != 0U)
+                loss |= RIX_COMBINE_RGB;
+            if (alpha != 0U && alpha != 0xffU)
+                loss |= RIX_COMBINE_ALPHA;
         } else {
             uint32_t low = (pixel ^ (pixel >> 4U)) & 0x0f0f0f0fU;
 
@@ -2368,8 +2377,12 @@ static int backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
         if (backend_texel_la_capable(backend) && texture_la_class(texture->gl13_class))
             texture->format = RIX_TEXTURE_LA88;
         else {
+            /* GL_RGB5_A1 is stored as asked, opaque or not: a later update
+             * may cut holes into it, and tiles of one set then match. */
             texture->format = (format & ZZ9K_MGL_TEX_INTERNAL_RGB) != 0U ?
-                              RIX_TEXTURE_RGB565 : RIX_TEXTURE_RGBA4444;
+                              RIX_TEXTURE_RGB565 :
+                              (format & MINIGL_RIX_TEXTURE_RGB5_A1) != 0U ?
+                              RIX_TEXTURE_RGBA5551 : RIX_TEXTURE_RGBA4444;
             if (texture->format == RIX_TEXTURE_RGBA4444) {
                 size_t texel;
 
