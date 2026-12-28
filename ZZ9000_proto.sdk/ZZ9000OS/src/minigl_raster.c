@@ -6574,17 +6574,42 @@ int minigl_raster_pop_matrix(uint16_t mode)
     return 1;
 }
 
+/* A GL_RGB5_A1 texel's alpha as RasterIX's RGBA5551 page holds it. */
+static inline uint32_t one_bit_alpha(uint32_t rgba)
+{
+    return (rgba & 0xffffff00U) | ((rgba & 0x80U) != 0U ? 0xffU : 0U);
+}
+
 static uint16_t texture_gpu_format(const TextureLevel *image)
 {
     return image->format | (uint16_t)(image->klass << MINIGL_RIX_TEXTURE_CLASS_SHIFT) |
+           (image->internal_format == MW_GL_RGB5_A1 ? MINIGL_RIX_TEXTURE_RGB5_A1 : 0U) |
            (image->framebuffer ? MINIGL_RIX_TEXTURE_FRAMEBUFFER : 0U);
+}
+
+/* RasterIX holds every level in the format chosen for level 0, and RGBA5551
+ * keeps one bit of the alpha that RGBA4444 keeps four of.  Zero when a level a
+ * draw can sample (the base one, and with a mipmap filter the ones above it)
+ * is GL_RGB5_A1 and level 0 is not, or the reverse. */
+static int texture_rix_alpha_depth_uniform(const Texture *t, unsigned first)
+{
+    const int one_bit = t->levels[0].internal_format == MW_GL_RGB5_A1;
+    const unsigned last = mip_filter(t->min_filter) && t->last_level > first ?
+                          t->last_level : first;
+    unsigned level;
+
+    for (level = first; level <= last; ++level)
+        if (t->levels[level].size != 0U &&
+            (t->levels[level].internal_format == MW_GL_RGB5_A1) != one_bit)
+            return 0;
+    return 1;
 }
 
 /* The LOD controls of a texture as the backend takes them.  Zero when the
  * CPU renderer would not sample the texture by level at all (no base image, a
  * base level above the max level), or when the base image is not of the
  * class and format of level 0, which the RasterIX image keeps for every
- * level. */
+ * level, or a sampled level has another alpha depth. */
 static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
 {
     unsigned first, last;
@@ -6603,9 +6628,10 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
     lod->base_level = (uint8_t)first;
     lod->last_level = (uint8_t)(complete ? last : first);
     lod->complete = (uint8_t)complete;
-    return first == 0U ||
-           (t->levels[first].klass == t->levels[0].klass &&
-            t->levels[first].internal_rgb == t->levels[0].internal_rgb);
+    return (first == 0U ||
+            (t->levels[first].klass == t->levels[0].klass &&
+             t->levels[first].internal_rgb == t->levels[0].internal_rgb)) &&
+           texture_rix_alpha_depth_uniform(t, first);
 }
 
 /* The Texture shadow keeps the sampler state a client set, with or without a
@@ -7410,6 +7436,12 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
             uint32_t *dst = (uint32_t *)(g_buffers.texture_pool + pool_offset);
             for (index = 0U; index < (uint32_t)texels; ++index)
                 dst[index] |= 0xffU;
+        } else if (internal_format == MW_GL_RGB5_A1 && !volume) {
+            /* One bit of alpha for the CPU renderer too, so that its draws
+             * of this texture agree with RasterIX's. */
+            uint32_t *dst = (uint32_t *)(g_buffers.texture_pool + pool_offset);
+            for (index = 0U; index < (uint32_t)texels; ++index)
+                dst[index] = one_bit_alpha(dst[index]);
         }
     } else {
         memset(g_buffers.texture_pool + pool_offset, 0, (size_t)output_size);
@@ -7549,6 +7581,11 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
 #endif
             for (; x < width; ++x)
                 dst_row[x] = src_row[x] | 0xffU;
+        } else if (image->internal_format == MW_GL_RGB5_A1) {
+            uint32_t x;
+
+            for (x = 0U; x < width; ++x)
+                dst_row[x] = one_bit_alpha(src_row[x]);
         } else {
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }

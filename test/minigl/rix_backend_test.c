@@ -860,6 +860,39 @@ static void test_texture_pool_growth(void)
     assert(has_texture(&backend, 1U) && has_texture(&backend, 2U));
 }
 
+/* A sub-image of an RGBA5551 texture that a queued draw samples goes to a
+ * copy of its pages: the copy is RGBA5551 too, and both texels in it are. */
+static void test_rgba5551_copy_on_pinned_update(void)
+{
+    MiniGLRixBackend backend;
+    static struct model model;
+    static uint32_t source[16U * 16U];
+    const MiniGLRixTexture *copy = NULL;
+    size_t index;
+
+    init_backend(&backend, &model, 64U);
+    source[0] = 0x1309c8ffU;
+    source[1] = 0x1309c87fU;
+    assert(minigl_rix_backend_upload_texture(&backend, 1U, 0U, source, 16U, 16U,
+                                              MINIGL_RIX_TEXTURE_RGB5_A1));
+    minigl_rix_backend_tex_params(&backend, 1U, GL_NEAREST, GL_NEAREST,
+                                  0x2901U, 0x2901U);
+    assert(submit_texture(&backend, 1U));
+    source[1] = 0xf80080ffU;
+    assert(minigl_rix_backend_subimage_texture(&backend, 1U, 0U, 1U, 0U, 1U, 1U,
+                                               source, 16U, 16U));
+    for (index = 0U; index < MINIGL_RIX_MAX_TEXTURES; ++index)
+        if (backend.textures[index].valid && !backend.textures[index].deleted &&
+            backend.textures[index].id == 1U)
+            copy = &backend.textures[index];
+    assert(copy != NULL && copy != &backend.textures[0] &&
+           copy->format == RIX_TEXTURE_RGBA5551);
+    /* R 2, G 1, B 25, A 1; then R 31, G 0, B 16, A 1. */
+    assert(stored_texel(&backend, copy, 0U) == ((2U << 11) | (1U << 6) | (25U << 1) | 1U));
+    assert(stored_texel(&backend, copy, 1U) == ((31U << 11) | (16U << 1) | 1U));
+    assert(minigl_rix_backend_drain(&backend));
+}
+
 static void test_lru_eviction_and_subimage_reupload(void)
 {
     MiniGLRixBackend backend;
@@ -8460,6 +8493,7 @@ int main(void)
     test_downscale_and_residency_lifetime();
     test_texture_resampling_keeps_detail();
     test_rounded_up_mip_chain_completes();
+    test_rgba5551_copy_on_pinned_update();
     test_lru_eviction_and_subimage_reupload();
     test_subimage_writes_only_rectangle_and_copy_on_writes();
     test_reupload_copy_on_writes();
