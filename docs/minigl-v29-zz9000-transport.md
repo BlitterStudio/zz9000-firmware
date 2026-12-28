@@ -611,7 +611,9 @@ command waits for the frame and runs the present first, as do a synchronous
 op, another context taking the rasterizer and the destruction of the context.
 A ring packet of another context stays queued until the present has run, and
 so does a wire `CREATE`. A rejected packet runs nothing and is released with
-its status while the present stays pending.
+its status while the present stays pending. When the other context is an ARM
+app, its wait can park, and a forced stop can end the app there: the present
+then stays pending and the worker runs it.
 
 A card reset, a transport reset or unbind, a ring resynchronization, a stopped
 engine and a module unload drop the pending present without writing card

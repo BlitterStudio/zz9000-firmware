@@ -12,6 +12,7 @@
  */
 
 #include <assert.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -439,10 +440,10 @@ static uint32_t g_source;  /* the buffer of the frame the present shows */
 static int g_rehold;       /* hold the engine again after a wait */
 static struct {
     unsigned waits;
-    int pending, untouched;
-    uint32_t consumed, fence;
+    int untouched;
+    uint32_t consumed, fence, op_done;
     unsigned copies;
-    uint32_t copy_consumed;
+    uint32_t copy_consumed, copy_front, copy_draw_buffer, copy_buffers;
     int copy_blend;
 } seen;
 
@@ -548,9 +549,9 @@ static void paint(mw_ctx *c, uint32_t index, uint16_t pixel)
 static void observe_and_finish(void)
 {
     if (seen.waits++ == 0U) {
-        seen.pending = mw_host_present_pending();
         seen.consumed = consumed();
         seen.fence = fence();
+        seen.op_done = mw_wire_ld32(&CTRL->op_done_seq);
         seen.untouched = vram_untouched();
         paint(g_context, g_source, FRAME_PIXEL);
     }
@@ -565,11 +566,16 @@ static void observe_and_stall(void)
     engine.cannot_park = 1;
 }
 
+/* What the first copy of card memory saw. */
 static void note_copy(void)
 {
-    ++seen.copies;
+    if (seen.copies++ != 0U)
+        return;
     seen.copy_consumed = consumed();
     seen.copy_blend = g_context->state.blend_enabled;
+    seen.copy_front = g_context->state.target.front;
+    seen.copy_draw_buffer = g_context->state.draw_buffer;
+    seen.copy_buffers = g_context->state.target.buffer_count;
 }
 
 /* The held engine finishes the frame whose present is pending, and the next
@@ -840,7 +846,7 @@ static void test_next_frame_runs_while_this_one_is_drawn(void)
     g_rehold = 1;
     frame(MW_PRESENT_SPAN_DEFER);
     send(handle);
-    assert(seen.waits != 0U && !seen.pending && seen.untouched);
+    assert(seen.waits != 0U && seen.untouched);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     assert(mw_host_present_pending() && forced_only(MW_PRESENT_FORCED_BY_PRESENT));
     /* N is done; the third packet's own present holds the fence before it. */
@@ -927,6 +933,7 @@ static void test_every_command_row(void)
         packet_begin();
         rows[i].add();
         packet_end();
+        g_on_copy = note_copy;
         send(handle);
         if (mw_wire_ld32(&CTRL->slot_status[1]) != MW_STATUS_OK) {
             printf("FAIL: %s was rejected\n", rows[i].name);
@@ -940,10 +947,12 @@ static void test_every_command_row(void)
             }
             finish_frame_and_poll();
         } else {
-            /* The first wait is the pending present's own: taken, not yet
-             * copied, and the packet's slot not yet released. */
-            if (seen.waits == 0U || seen.pending || !seen.untouched ||
-                seen.consumed != 1U || !forced_only(rows[i].cause)) {
+            /* Forced inside the packet, before the command changed anything
+             * the present reads and before the slot was released. */
+            if (seen.waits == 0U || !seen.untouched || seen.consumed != 1U ||
+                seen.copy_consumed != 1U || seen.copy_front != g_source ||
+                seen.copy_draw_buffer != GL_BACK_BUFFER || seen.copy_buffers != 2U ||
+                !forced_only(rows[i].cause)) {
                 printf("FAIL: %s did not wait for the present first\n", rows[i].name);
                 assert(0);
             }
@@ -1000,7 +1009,7 @@ static void test_every_op_row(void)
         (void)mw_service_poll();
         if (mw_wire_ld32(&CTRL->op_done_seq) != 1U ||
             mw_wire_ld32(&CTRL->op_status) != MW_STATUS_OK ||
-            seen.waits == 0U || seen.pending || !seen.untouched ||
+            seen.waits == 0U || seen.op_done != 0U || !seen.untouched ||
             !forced_only(rows[i].cause) || fence() != 1U ||
             !vram_holds(CARD_OFFSET, FRAME_PIXEL)) {
             printf("FAIL: %s did not wait for the present first\n", rows[i].name);
@@ -1042,7 +1051,7 @@ static void test_another_context_rows(void)
     c = open_context(0U, &handle);
     send_held_frame(handle, c);
     assert(mw_service_open(WIDTH, HEIGHT, 0U, &other_handle) == MW_STATUS_OK);
-    assert(seen.waits != 0U && !seen.pending && seen.untouched);
+    assert(seen.waits != 0U && seen.untouched);
     assert(forced_only(MW_PRESENT_FORCED_BY_CONTEXT) && fence() == 1U);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     assert(mw_service_close(handle) == MW_STATUS_OK);
@@ -1053,7 +1062,7 @@ static void test_another_context_rows(void)
     send_held_frame(handle, c);
     app = mw_host_create(8U, 8U);
     assert(app != NULL);
-    assert(seen.waits != 0U && !seen.pending && seen.untouched);
+    assert(seen.waits != 0U && seen.untouched);
     assert(forced_only(MW_PRESENT_FORCED_BY_CONTEXT) && fence() == 1U);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     mw_host_destroy(app);
@@ -1064,7 +1073,7 @@ static void test_another_context_rows(void)
     c = open_context(0U, &handle);
     send_held_frame(handle, c);
     assert(mw_service_close(handle) == MW_STATUS_OK);
-    assert(seen.waits != 0U && !seen.pending && seen.untouched);
+    assert(seen.waits != 0U && seen.untouched);
     assert(forced_only(MW_PRESENT_FORCED_BY_CONTEXT) && fence() == 1U);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     printf("PASS: test_another_context_rows\n");
@@ -1137,8 +1146,8 @@ static void test_cpu_draw_in_the_next_frame(void)
     packet_end();
     send(handle);
     assert(minigl_raster_draws_software() > software);
-    /* The drain is not a forced completion: the present stayed pending. */
-    assert(seen.waits != 0U && seen.pending && forced_only(-1));
+    /* The drain is not a forced completion. */
+    assert(seen.waits != 0U && forced_only(-1));
     assert(c->color_rgb565[g_source] == 1U && !c->color_direct[g_source]);
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     assert(c->error == 0U);
@@ -1203,11 +1212,50 @@ static void test_sub_image_of_a_pending_frames_texture(void)
     add_draw();
     packet_end();
     send(handle);
-    assert(seen.waits != 0U && seen.pending && seen.untouched && forced_only(-1));
+    assert(seen.waits != 0U && seen.untouched && forced_only(-1));
     (void)mw_service_poll();
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL) && c->error == 0U);
     assert(mw_service_close(handle) == MW_STATUS_OK);
     printf("PASS: test_sub_image_of_a_pending_frames_texture\n");
+}
+
+static jmp_buf g_stop;
+
+static void stop_in_copy(void)
+{
+    g_on_copy = NULL;
+    longjmp(g_stop, 1);
+}
+
+/* An app thread that forces the present can be stopped for good in the middle
+ * of the copy: the present is still pending afterwards, the context untouched,
+ * and the next poll shows the whole frame. */
+static void test_present_survives_a_stop_in_its_copy(void)
+{
+    uint32_t handle;
+    mw_ctx *c;
+
+    host_setup();
+    c = open_context(0U, &handle);
+    send_held_frame(handle, c);
+    packet_begin();
+    add_clear();
+    packet_end();
+    send(handle);
+    paint(c, g_source, FRAME_PIXEL);
+    engine_land();
+    g_on_copy = stop_in_copy;
+    if (setjmp(g_stop) == 0) {
+        mw_host_present_force(MW_PRESENT_FORCED_BY_CONTEXT);
+        assert(!"the copy was not stopped");
+    }
+    assert(mw_host_present_pending() && mw_service_has_work());
+    assert(c->state.target.latest == c->state.target.back && fence() == 0U);
+    (void)mw_service_poll();
+    assert(!mw_host_present_pending() && fence() == 2U);
+    assert(vram_holds(CARD_OFFSET, FRAME_PIXEL) && c->error == 0U);
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_present_survives_a_stop_in_its_copy\n");
 }
 
 static void test_ineligible_presents_run_at_once(void)
@@ -1361,6 +1409,7 @@ int main(void)
     test_rejected_packet_while_pending();
     test_cpu_draw_in_the_next_frame();
     test_sub_image_of_a_pending_frames_texture();
+    test_present_survives_a_stop_in_its_copy();
     test_ineligible_presents_run_at_once();
     test_a_plain_submit_never_defers();
     test_drops_never_write_card_memory();

@@ -437,7 +437,8 @@ static uint64_t g_present_copy_us;
 #define MW_PRESENT_POLL_US 200U
 #define MW_PRESENT_TIMEOUT_US 3000000U
 static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
-static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
+static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes,
+                                uint32_t source);
 static void mw_rix_quarantine(mw_ctx *c);
 static int mw_ctx_replace_rix_target(void *context, MiniGLRasterBuffers *replacement);
 static int mw_ctx_cpu_fallback_target(void *context, const MiniGLRasterBuffers *source,
@@ -4168,7 +4169,7 @@ target_allocation_failed:
 
     case MW_PRESENT_SPAN:
         if (!mw_ctx_defer_present(c, p, cmd->bytes))
-            mw_ctx_present_span(c, p, cmd->bytes);
+            mw_ctx_present_span(c, p, cmd->bytes, c->state.target.latest);
         break;
 
     case MW_SYNC: {
@@ -5626,10 +5627,10 @@ static int mw_blit_wait_source(mw_ctx *c, uint32_t latest)
     return minigl_raster_wait_target((uintptr_t)c->color_buffers[latest]);
 }
 
-/* `present` charges the wait and the copy to the swap stages; a synchronous
- * MW_BLIT stays in the op's own stage. */
+/* Copies colour buffer `latest` out. `present` charges the wait and the copy to
+ * the swap stages; a synchronous MW_BLIT stays in the op's own stage. */
 static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
-                       uint8_t *span, uint32_t span_bytes,
+                       uint8_t *span, uint32_t span_bytes, uint32_t latest,
                        size_t *written_offset, size_t *written_bytes, int present)
 {
     mw_span_request r;
@@ -5643,7 +5644,6 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
 
     /* Host requests bypass the per-command format sync. */
     mw_sync_active_format(c);
-    uint32_t latest = c->state.target.latest;
     if (present)
         minigl_profile_push(MGLP_SWAP_DRAIN);
     int ready = mw_blit_wait_source(c, latest);
@@ -5672,7 +5672,7 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
      * row flip here either; the flip the 68k span path historically applied
      * double-flipped RasterIX frames. */
     source_bottom_up = 0;
-    src_buf = c->color_buffers[c->state.target.latest];
+    src_buf = c->color_buffers[latest];
     if (!src_buf) {
         if (present)
             minigl_profile_pop();
@@ -5854,7 +5854,8 @@ static uint32_t mw_present_span_target(const uint8_t *payload, uint32_t bytes,
     return MW_STATUS_OK;
 }
 
-uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
+static uint32_t mw_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes,
+                                uint32_t source)
 {
     uint32_t page = 0U;
     uint32_t request_bytes;
@@ -5891,7 +5892,7 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
         minigl_profile_pop();
         if (page != 0U)
             span = (uint8_t *)(uintptr_t)page;
-        status = mw_blit(c, payload, request_bytes, span, span_bytes,
+        status = mw_blit(c, payload, request_bytes, span, span_bytes, source,
                          &written_offset, &written_bytes, 1);
         if (page != 0U) {
             if (status == MW_STATUS_OK) {
@@ -5912,13 +5913,21 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
     return status;
 }
 
+uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
+{
+    if (!c)
+        return MW_STATUS_INVALID;
+    return mw_present_span(c, payload, bytes, c->state.target.latest);
+}
+
 /* One wire present, now: counted, or reported as the context's GL error.  Its
  * wait, copy and flip are charged to sdr, scpy and sfli, so what stays in
  * srest is the rest of it. */
-static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
+static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes,
+                                uint32_t source)
 {
     minigl_profile_push(MGLP_SWAP_REST);
-    if (mw_host_present_span(c, payload, bytes) != MW_STATUS_OK)
+    if (mw_present_span(c, payload, bytes, source) != MW_STATUS_OK)
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
     else
         minigl_profile_count(MGLP_N_ASYNC_PRESENTS, 1U);
@@ -5957,24 +5966,35 @@ static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t byte
 }
 
 /* Runs the pending present.  `cause` is a mw_present_cause when something
- * needed it before its frame was known to be finished, else -1. */
+ * needed it before its frame was known to be finished, else -1.
+ *
+ * An ARM app that takes the rasterizer gets here on its own stack, where the
+ * wait can park and the app can be stopped for good, in the wait or in the
+ * copy.  So the frame is waited for with the record and the context untouched,
+ * and the record is cleared only once the present has run: whoever looks next
+ * finds it still pending and starts over. */
 static void mw_present_run(int cause)
 {
     mw_ctx *c = g_present.c;
-    uint32_t latest;
     uint64_t began = 0U;
+    int ready;
 
     if (c == NULL)
         return;
-    /* Taken first, so nothing the present calls can run it again. */
-    g_present.c = NULL;
     if (minigl_profile_enabled())
         began = minigl_platform_time_us();
     g_present_copy_us = 0U;
-    latest = c->state.target.latest;
-    c->state.target.latest = g_present.source;
-    mw_ctx_present_span(c, g_present.request, g_present.bytes);
-    c->state.target.latest = latest;
+    minigl_profile_push(MGLP_SWAP_DRAIN);
+    ready = minigl_raster_wait_target((uintptr_t)c->color_buffers[g_present.source]);
+    minigl_profile_pop();
+    /* A reset or another call may have ended it while this one was parked. */
+    if (g_present.c != c)
+        return;
+    if (ready)
+        mw_ctx_present_span(c, g_present.request, g_present.bytes, g_present.source);
+    else
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+    g_present.c = NULL;
     if (minigl_profile_enabled()) {
         if (cause >= 0) {
             const uint64_t waited = (g_present_copy_us != 0U ? g_present_copy_us :
@@ -6354,7 +6374,7 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
 
     if (id == MW_BLIT) {
         uint32_t status = mw_blit(c, request, bytes, reply, reply_capacity,
-                                  NULL, NULL, 0);
+                                  c->state.target.latest, NULL, NULL, 0);
         if (status == MW_STATUS_OK && reply_bytes)
             *reply_bytes = reply_capacity;
         return status;
