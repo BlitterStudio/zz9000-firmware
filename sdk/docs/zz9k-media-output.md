@@ -202,22 +202,29 @@ On the card, parts of the loop are NEON, bit-exact with the scalar code:
 
 | Step | NEON | Scalar |
 | --- | --- | --- |
-| RGB565 and RGB555 colour matrix and quantiser, with and without dither | 8 pixels at a time | the last `width % 8` pixels of a row |
-| Vertical blend of two source rows, any format | 8 pixels at a time | the last pixels of a row |
-| Horizontal two-tap pass, any format: every bilinear case (1:1 chroma, enlarging, shrinking by less than two) and point sampling that shrinks by less than about two | 8 pixels at a time | the last pixels of a row, source planes narrower than 16 pixels, stronger point-sampled shrinks |
+| RGB565 and RGB555 as wide as the stream, bilinear: chroma upsampling, colour matrix and quantiser in one pass | 16 pixels at a time | the last `width % 16` pixels of a row |
+| RGB565 and RGB555 otherwise: colour matrix and quantiser | 8 pixels at a time | the last `width % 8` pixels of a row |
+| Vertical blend of two source rows, any format | 16 pixels at a time | the last pixels of a row |
+| Horizontal two-tap pass, any format: every bilinear case (enlarging, shrinking by less than two) and point sampling that shrinks by less than about two | 8 pixels at a time | the last pixels of a row, source planes narrower than 16 pixels, stronger point-sampled shrinks |
 | Box average (an axis that shrinks by two or more) | no | all of it |
 | INDEX8 and bitplane quantiser, subpicture blend | no | all of it |
 
-I have not timed the NEON code on a card. `value[2]` of status page 6 and
-`zz9k-mediaout` give the real figure. The older estimates were for the scalar
-code: about 6 to 9 ms for 320x240 and 25 to 35 ms for 640x480 on core 1, and
-issue 548 reports about 28 ms for a 640x360 RGB565 picture. [INFERENCE] INDEX8
-and bitplane output spend most of their time in the scalar quantiser, so those
-estimates still apply to them: at 25 fps (40 ms a picture) 320x240 output leaves
-room for the decode and 640x480 does not.
+The one-pass row needs an output as wide as the stream and no
+`SCALE_NEAREST`; the height is free. Rows a subpicture covers take the separate
+passes. With or without dither, RGB565 and RGB555 use it.
+
+`value[2]` of status page 6 and `zz9k-mediaout` give the time on the card. It
+covers the whole job: conversion and writing the slot back from the caches.
+For a 640x360 RGB565 picture the reporter of issue 548 measured about 28 ms
+with scalar code and 9.1 ms with firmware 3.0.0-rc3. I have not timed the
+current code on a card. For scalar code on core 1 the estimates were about 6 to
+9 ms for 320x240 and 25 to 35 ms for 640x480. [INFERENCE] INDEX8 and bitplane
+output spend most of their time in the scalar quantiser, so those estimates
+still apply to them: at 25 fps (40 ms a picture) 320x240 output leaves room for
+the decode and 640x480 does not.
 
 The first picture with a 256-colour host palette also pays for building its
-colour table. The conversion tables are static data on core 1: about 107 KB of
+colour table. The conversion tables are static data on core 1: about 124 KB of
 BSS (`sdk_media_output.o`).
 
 A subpicture layer adds the time to blend it, and the time to copy the picture
