@@ -233,7 +233,8 @@ static void test_edge_sizes(void)
 	} sizes[] = {
 		{ 1, 1 }, { 2, 2 }, { 3, 3 }, { 5, 1 }, { 1, 5 }, { 7, 9 },
 		{ 8, 8 }, { 9, 7 }, { 15, 15 }, { 16, 16 }, { 17, 13 }, { 31, 3 },
-		{ 33, 25 }, { 63, 5 }, { 640, 360 }, { 720, 576 }, { 1920, 1088 },
+		{ 33, 25 }, { 63, 5 }, { 640, 360 }, { 641, 361 }, { 720, 576 },
+		{ 1920, 1088 },
 	};
 	static const struct {
 		unsigned sw, sh, dw, dh;
@@ -257,7 +258,12 @@ static void test_edge_sizes(void)
 		run_geometry(scaled[i].sw, scaled[i].sh, scaled[i].dw, scaled[i].dh);
 	/* every row length around the block sizes of the kernels */
 	for (w = 1; w <= 48; w++) {
+		/* as wide as the source, where the RGB rows upsample the chroma
+		 * themselves: the source's height, odd, enlarged and averaged */
 		run_geometry(w, 6, w, 6);
+		run_geometry(w, 7, w, 7);
+		run_geometry(w, 6, w, 11);
+		run_geometry(w, 12, w, 5);
 		run_geometry(40, 12, w, 9);
 		run_geometry(w, 6, 47, 11);
 	}
@@ -279,6 +285,8 @@ static void test_random_geometries(void)
 			dw = sw + rnd() % 9U;
 			dh = sh + rnd() % 9U;
 		}
+		if (i % 3U == 0U)
+			dw = sw;
 		picture_alloc(&pic, sw, sh);
 		for (k = 0; k < 4U; k++) {
 			make_job(&job, dw, dh, &variants[rnd() % VARIANTS], rnd() % 5U);
@@ -289,8 +297,11 @@ static void test_random_geometries(void)
 }
 
 /* Every (Y, Cb, Cr) through the colour matrix and the quantiser, both RGB
- * formats with and without dither: 64 pictures of 512x512 point sampled at
- * their own size, so each chroma sample covers a 2x2 block of luma. */
+ * formats with and without dither: 64 pictures of 512x512 at their own size,
+ * each chroma sample covering a 2x2 block of luma. Point sampling gives that
+ * by definition and takes the rows with separate passes. Bilinear gives the
+ * same values from these chroma ramps of step one and takes the rows that
+ * upsample as they convert. */
 static void test_all_colours(void)
 {
 	struct picture pic;
@@ -308,11 +319,12 @@ static void test_all_colours(void)
 			for (x = 0; x < 512U; x++)
 				pic.y.p[y * 512U + x] =
 					(uint8_t)(4U * frame + (x & 1U) + 2U * (y & 1U));
-		for (v = 0; v < 4U; v++) {
-			struct variant var = variants[v];
+		for (v = 0; v < 8U; v++) {
+			struct variant var = variants[v & 3U];
 			struct SDKMediaOutputJob job;
 
-			var.flags |= SDK_MEDIA_OUTPUT_SCALE_NEAREST;
+			if (v >= 4U)
+				var.flags |= SDK_MEDIA_OUTPUT_SCALE_NEAREST;
 			make_job(&job, 512, 512, &var, 0U);
 			if (!compare(&pic, &job)) {
 				picture_free(&pic);

@@ -36,7 +36,7 @@ $CC $CF -DSDK_MEDIA_OUTPUT_NO_NEON $rename \
     -c $F/sdk_media_output.c -o scalar.o
 # A NEON build that lost its kernels would compare scalar with scalar.
 arm-linux-gnueabihf-objdump -d neon.o > neon.s
-grep -q vqrshrun neon.s
+grep -q vsri neon.s
 $CC $CF -o media_neon_test /src/test/media_neon/media_neon_test.c \
     neon.o scalar.o subpicture.o -static
 qemu-arm ./media_neon_test

@@ -10,6 +10,13 @@
 #ifndef SDK_MEDIA_HOST_TEST
 #include <xil_cache.h>
 #endif
+/* The write-back of a finished slot; a host test that provides the cache and
+ * mapping functions builds it too. */
+#if !defined(SDK_MEDIA_HOST_TEST) || defined(SDK_MEDIA_PUBLISH_TEST)
+#define MEDIA_PUBLISH 1
+#include "l2_maint.h"
+#include "mmu_page.h"
+#endif
 #include "overlay.h"
 #include "overlay_path.h"
 #include "sdk_media_layer.h"
@@ -1496,6 +1503,25 @@ void sdk_media_session_output_retired(uint32_t session, int ok,
 	media.output.last_us = elapsed_us;
 }
 
+#ifdef MEDIA_PUBLISH
+/*
+ * Writes a finished slot back before core 0 publishes it. The host reads the
+ * slot over the Zorro bridge, through the ACP and so through the PL310, where
+ * its reads leave lines behind. A write-back through a write-back mapping
+ * updates those lines, and they may stay. The shared heap also reaches into
+ * the section mapped non-cacheable for the Zorro III mailbox: a slot placed
+ * there is written around the PL310, which still holds the earlier picture,
+ * and only an invalidate removes it.
+ */
+static void publish_slot(uintptr_t address, uint32_t bytes)
+{
+	if (mmu_range_is_write_back(address, bytes))
+		l2_maint_dcache_clean_written_range((intptr_t)address, bytes);
+	else
+		l2_maint_dcache_flush_range((intptr_t)address, bytes);
+}
+#endif
+
 uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	                                  uint32_t *elapsed_us)
 {
@@ -1559,10 +1585,8 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	                                  has_layer ? &out_layer : 0);
 	if (status != SDK_STATUS_OK)
 		return status;
-#ifndef SDK_MEDIA_HOST_TEST
-	/* L1 and L2: the host reads the slot through the Zorro bridge. */
-	Xil_DCacheFlushRange((INTPTR)job->dst_addr,
-	                     sdk_media_output_job_bytes(job));
+#ifdef MEDIA_PUBLISH
+	publish_slot((uintptr_t)job->dst_addr, sdk_media_output_job_bytes(job));
 #endif
 	if (has_layer) {
 		uint32_t shown = out_layer.drawn ? sdk_media_layer_drawn_flags(snap)
