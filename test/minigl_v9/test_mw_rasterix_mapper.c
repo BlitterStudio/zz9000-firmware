@@ -8277,7 +8277,9 @@ static void test_rasterix_game_nearest_fog(void)
 
 /* MW_TEXTURE_SPAN leaves RasterIX's texture memory as the same pixels sent
  * over the wire do. */
-#define SPAN_TEX 9U
+/* The name the span helpers work on; the default-texture test makes it 0. */
+static uint32_t s_span_tex = 9U;
+#define SPAN_TEX s_span_tex
 
 static uint8_t s_span_packet[640U * 1024U];
 static uint8_t s_span_source[300U * 1024U];
@@ -8591,6 +8593,18 @@ struct card_seen {
     uint8_t frame[WIDTH * HEIGHT * 4U];
 };
 
+/* A solid polygon stipple: the same picture, drawn by the CPU rasterizer. */
+static void span_stipple(mw_ctx *c)
+{
+    uint8_t *q = s_span_packet + 24;
+
+    mw_put_be32(q, MW_POLYGON_STIPPLE);
+    mw_put_be32(q + 4, 33U);
+    mw_put_be32(q + 8, 1U);
+    memset(q + 12, 0xff, 32U * 4U);
+    span_submit(c, MW_STATE, 8U + 33U * 4U);
+}
+
 static void card_reader_run(enum card_reader reader, const struct span_case *k, int by_span,
                             struct card_seen *seen)
 {
@@ -8623,12 +8637,7 @@ static void card_reader_run(enum card_reader reader, const struct span_case *k, 
         span_param(c, 0x8191U, 1U);
         break;
     case CARD_READ_CPU_DRAW:
-        q = s_span_packet + 24;
-        mw_put_be32(q, MW_POLYGON_STIPPLE);
-        mw_put_be32(q + 4, 33U);
-        mw_put_be32(q + 8, 1U);
-        memset(q + 12, 0xff, 32U * 4U);
-        span_submit(c, MW_STATE, 8U + 33U * 4U);
+        span_stipple(c);
         span_draw(c);
         assert(minigl_raster_draws_software() != 0U);
         span_submit(c, MW_PRESENT, 0U);
@@ -8734,6 +8743,43 @@ static void test_card_span_survives_losing_the_pages(void)
         span_context_end(c);
     }
     printf("PASS: test_card_span_survives_losing_the_pages\n");
+}
+
+/* Name 0 is a texture like any other to a span: the CPU samples what it
+ * wrote, with the pages there and after the RasterIX platform has gone. */
+static void test_card_span_default_texture(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    static uint8_t frames[2][WIDTH * HEIGHT * 4U];
+
+    s_span_tex = 0U;
+    for (int lost = 0; lost < 2; ++lost) {
+        for (int by_span = 0; by_span < 2; ++by_span) {
+            MiniGLRixPlatform platform;
+            mw_ctx *c = span_context(&platform, 0U);
+            const mw_texture *t;
+
+            span_define(c, 0x1907U, 64, 64);
+            span_draw(c);
+            span_submit(c, MW_PRESENT, 0U);
+            span_apply(c, &whole, by_span);
+            if (lost)
+                minigl_raster_set_rix_platform(NULL);
+            span_stipple(c);
+            minigl_raster_reset_frame_counters();
+            span_draw(c);
+            assert(minigl_raster_draws_software() != 0U);
+            span_submit(c, MW_PRESENT, 0U);
+            assert(mw_host_readback_rgba8(c, frames[by_span], sizeof(frames[0])) ==
+                   MW_STATUS_OK);
+            t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+            assert(t->pixels[0][63U * 64U + 63U] == span_texel(span_pixel(2U, 63U, 63U)));
+            span_context_end(c);
+        }
+        assert(memcmp(frames[0], frames[1], sizeof(frames[0])) == 0);
+    }
+    s_span_tex = 9U;
+    printf("PASS: test_card_span_default_texture\n");
 }
 
 static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
@@ -9470,6 +9516,7 @@ int main(void)
     test_card_span_writes_pages_first();
     test_card_span_copies_follow_the_pages();
     test_card_span_survives_losing_the_pages();
+    test_card_span_default_texture();
     test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;

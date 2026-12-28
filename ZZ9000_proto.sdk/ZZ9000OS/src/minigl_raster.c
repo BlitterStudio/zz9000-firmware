@@ -1485,6 +1485,8 @@ static void card_settle_all(void)
 {
     unsigned index;
 
+    /* Name 0 is not in the table: it is the default texture. */
+    card_settle(0U);
     for (index = 0U; g_card_stale != 0U && index < MAX_TEXTURES; ++index)
         if (g_textures[index].valid && g_textures[index].card_w != 0U)
             card_settle(g_textures[index].id);
