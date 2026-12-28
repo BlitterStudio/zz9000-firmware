@@ -2090,9 +2090,12 @@ static uint8_t *backend_texel_address(const MiniGLRixBackend *backend,
 static void backend_clean_texels(MiniGLRixBackend *backend, const uint8_t *address,
                                  uint32_t texels)
 {
+    uint64_t began = mwts_begin();
+
     if (texels != 0U && backend->platform.cache_clean != NULL)
         backend->platform.cache_clean(backend->platform.context, (uintptr_t)address,
                                       (size_t)texels * 2U);
+    mwts_end(MWTS_CLEAN, began);
 }
 
 static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture,

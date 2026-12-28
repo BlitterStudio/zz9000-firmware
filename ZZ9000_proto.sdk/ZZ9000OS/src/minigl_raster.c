@@ -1509,9 +1509,11 @@ int minigl_raster_card_texels(uint32_t id, uint16_t xoffset, uint16_t yoffset, u
          (uint32_t)yoffset + height < (uint32_t)texture_info->card_y + texture_info->card_h))
         card_settle(id);
     g_rix.release_hook = card_settle;
+    uint64_t direct_began = mwts_begin();
     if (!minigl_rix_backend_write_565(&g_rix, id, xoffset, yoffset, width, height, source,
                                       pitch))
         return 0;
+    mwts_end(MWTS_DIRECT, direct_began);
     if (texture_info->card_w == 0U)
         ++g_card_stale;
     texture_info->card_x = xoffset;
@@ -7503,6 +7505,7 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
     if (!cube)
         card_settle(id);
     dest = (uint32_t *)(g_buffers.texture_pool + image->offset);
+    uint64_t pool_began = mwts_begin();
     for (y = 0; y < height; ++y) {
         uint32_t *dst_row = dest + (size_t)(yoffset + y) * image->width + xoffset;
         const uint32_t *src_row = rgba_pixels +
@@ -7525,6 +7528,8 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }
     }
+    mwts_end(MWTS_POOL, pool_began);
+    uint64_t backend_began = mwts_begin();
     if (cube) {
         if (minigl_rix_backend_subimage_face(&g_rix, id, (uint8_t)face, level, xoffset,
                                              yoffset, width, height, dest, image->width,
@@ -7540,6 +7545,7 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                           image->width, image->height,
                                           texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
+    mwts_end(MWTS_BACKEND, backend_began);
     return 1;
 }
 

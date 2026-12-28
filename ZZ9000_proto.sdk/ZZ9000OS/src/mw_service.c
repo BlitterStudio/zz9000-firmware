@@ -324,6 +324,68 @@ int mw_service_is_bound(void)
  * while it moves and gives the card up when it stands still. */
 static uint32_t g_work_progress;
 
+#if defined(MINIGL_SPAN_TIMING)
+/* Spans of at least 4096 texels, reported every 60; every other report
+ * flushes the source as one range instead of row by row. */
+static uint64_t s_span_last_end;
+static uint32_t s_spans, s_span_texels;
+
+static uint32_t mw_span_texel_count(const uint8_t *request)
+{
+    uint64_t texels = (uint64_t)mw_be32(request + 36U) * mw_be32(request + 40U);
+
+    return texels > 0xffffU * 0xffffU ? 0U : (uint32_t)texels;
+}
+
+static void mw_span_timing_packet(uint64_t began)
+{
+    if (s_span_last_end != 0U) {
+        g_mwts_us[MWTS_PACKET] += (uint32_t)(minigl_platform_time_us() - began);
+        ++g_mwts_packets;
+    }
+}
+
+static uint64_t mw_span_timing_begin(const uint8_t *request)
+{
+    uint64_t now;
+
+    if (mw_span_texel_count(request) < 4096U)
+        return 0U;
+    now = minigl_platform_time_us();
+    if (s_span_last_end != 0U && now - s_span_last_end < 1000000U)
+        g_mwts_us[MWTS_GAP] += (uint32_t)(now - s_span_last_end);
+    g_mwts_active = 1;
+    return now;
+}
+
+static void mw_span_timing_end(const uint8_t *request, uint64_t began)
+{
+    mwts_end(MWTS_OP, began);
+    g_mwts_active = 0;
+    s_span_texels += mw_span_texel_count(request);
+    if (++s_spans == 60U) {
+#define MWTS_AVERAGE(stage) ((unsigned long)(g_mwts_us[stage] / s_spans))
+        minigl_platform_logf(
+            "[MGTS] spans=%lu texels=%lu flush=%s us/span: op=%lu bind=%lu flush=%lu "
+            "direct=%lu master=%lu pool=%lu backend=%lu clean=%lu gap=%lu packet=%lu "
+            "packets=%lu",
+            (unsigned long)s_spans, (unsigned long)(s_span_texels / s_spans),
+            g_mwts_one_range ? "range" : "rows", MWTS_AVERAGE(MWTS_OP),
+            MWTS_AVERAGE(MWTS_BIND), MWTS_AVERAGE(MWTS_FLUSH), MWTS_AVERAGE(MWTS_DIRECT),
+            MWTS_AVERAGE(MWTS_MASTER), MWTS_AVERAGE(MWTS_POOL), MWTS_AVERAGE(MWTS_BACKEND),
+            MWTS_AVERAGE(MWTS_CLEAN), MWTS_AVERAGE(MWTS_GAP), MWTS_AVERAGE(MWTS_PACKET),
+            (unsigned long)g_mwts_packets);
+#undef MWTS_AVERAGE
+        memset(g_mwts_us, 0, sizeof(g_mwts_us));
+        g_mwts_packets = 0U;
+        g_mwts_one_range = !g_mwts_one_range;
+        s_spans = 0U;
+        s_span_texels = 0U;
+    }
+    s_span_last_end = minigl_platform_time_us();
+}
+#endif
+
 static void mw_note_progress(void)
 {
     if (g_ctrl)
@@ -820,7 +882,16 @@ int mw_service_poll(void)
                 opcode = mw_packet_first_opcode(packet, bytes);
             } else {
                 minigl_profile_packet_begin();
+#if defined(MINIGL_SPAN_TIMING)
+                {
+                    uint64_t packet_began = minigl_platform_time_us();
+
+                    status = mw_host_submit_report(c, packet, bytes, &opcode);
+                    mw_span_timing_packet(packet_began);
+                }
+#else
                 status = mw_host_submit_report(c, packet, bytes, &opcode);
+#endif
                 minigl_profile_packet_end(bytes, mw_be32(packet + 12U));
             }
             if (status != MW_STATUS_OK)
@@ -967,10 +1038,18 @@ int mw_service_poll(void)
                                                            req_bytes, 0);
 #endif
                         uint32_t reply_written = 0;
+#if defined(MINIGL_SPAN_TIMING)
+                        uint64_t span_began = req_id == MW_TEXTURE_SPAN && req_bytes >= 44U ?
+                            mw_span_timing_begin(g_reply_ptr) : 0U;
+#endif
                         uint32_t status = req_id == MW_TEXTURE_SPAN ?
                             mw_host_texture_span(c, g_reply_ptr, req_bytes, span, span_total) :
                             mw_host_request(c, g_reply_ptr, req_bytes, span, span_total,
                                             &reply_written);
+#if defined(MINIGL_SPAN_TIMING)
+                        if (span_began != 0U)
+                            mw_span_timing_end(g_reply_ptr, span_began);
+#endif
                         mw_wire_st32(&g_ctrl->op_status, status);
                         mw_wire_st32(&g_ctrl->op_reply_bytes, reply_written);
 

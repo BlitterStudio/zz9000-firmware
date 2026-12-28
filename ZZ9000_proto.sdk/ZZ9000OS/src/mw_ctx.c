@@ -5920,8 +5920,11 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
      * from memory, not from lines a cache still holds.  Only the rows of the
      * rectangle, as one range when they touch.  Before any write, so a source
      * that cannot be read fresh changes nothing. */
-    if (pitch == width * 2U) {
-        if (!minigl_platform_cache_refresh((uintptr_t)source, (size_t)height * pitch))
+    uint64_t flush_began = mwts_begin();
+    if (pitch == width * 2U || g_mwts_one_range) {
+        /* The last row ends at its last pixel, not at the pitch. */
+        if (!minigl_platform_cache_refresh((uintptr_t)source,
+                                           (size_t)(height - 1U) * pitch + (size_t)width * 2U))
             return MW_STATUS_UNAVAILABLE;
     } else {
         for (uint32_t row = 0U; row < height; ++row)
@@ -5929,6 +5932,7 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
                                                (size_t)width * 2U))
                 return MW_STATUS_UNAVAILABLE;
     }
+    mwts_end(MWTS_FLUSH, flush_began);
 
     attached = mw_is_color_attachment(c, name);
     if (attached) {
@@ -5958,11 +5962,13 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         }
     }
     t = mw_texmgr_find(&c->texmgr, name);
+    uint64_t master_began = mwts_begin();
     if (!mw_texmgr_sub_rgb565(&c->texmgr, t, xoffset, yoffset, width, height, source, pitch,
                               &update)) {
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         return MW_STATUS_FAILED;
     }
+    mwts_end(MWTS_MASTER, master_began);
     if (attached)
         mw_load_framebuffer_texture(&c->framebuffer, t, xoffset, yoffset, width, height);
     if (!mw_publish_subimage(c, t, MINIGL_RASTER_FACE_2D, 0U, xoffset, yoffset, width, height,
@@ -5996,8 +6002,10 @@ uint32_t mw_host_texture_span(mw_ctx *c, const uint8_t *request, uint32_t bytes,
 {
     if (!c || !request || bytes < 4U || mw_be32(request) != MW_TEXTURE_SPAN)
         return MW_STATUS_INVALID;
+    uint64_t bind_began = mwts_begin();
     if (!mw_ctx_begin_request(c))
         return MW_STATUS_FAILED;
+    mwts_end(MWTS_BIND, bind_began);
     return mw_texture_span(c, request, bytes, span, span_bytes);
 }
 
