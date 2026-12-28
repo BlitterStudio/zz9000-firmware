@@ -53,10 +53,11 @@ releases the decoder frame at once. The reply carries `PRESENTED`,
 `ZZ9K_MEDIA_SESSION_RESULT_OUTPUT_SLOT1`. `bytes_written` is the size of one
 picture. The picture is complete when status page 6
 (`ZZ9K_MEDIA_STATUS_OUTPUT`) no longer has `ZZ9K_MEDIA_OUTPUT_STATUS_PENDING`.
-Core 0 publishes the slot at that point, after core 1 has flushed it from the
-L1 and L2 caches, so a client that reads a slot only after it is complete sees
-every byte of the picture. PRESENT answers `BUSY` while the previous picture is
-still being written, and CLOSE answers `BUSY` for the same reason.
+Core 0 publishes the slot at that point, after core 1 has written it back from
+the L1 and L2 caches to memory, so a client that reads a slot only after it is
+complete sees every byte of the picture. PRESENT answers `BUSY` while the
+previous picture is still being written, and CLOSE answers `BUSY` for the same
+reason.
 
 With `PENDING` on the status page a client does not have to count its own
 PRESENT calls. The page also carries counters and the conversion time:

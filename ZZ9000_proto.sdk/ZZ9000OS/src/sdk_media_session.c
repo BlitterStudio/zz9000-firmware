@@ -9,6 +9,7 @@
 #include "memorymap.h"
 #ifndef SDK_MEDIA_HOST_TEST
 #include <xil_cache.h>
+#include "l2_maint.h"
 #endif
 #include "overlay.h"
 #include "overlay_path.h"
@@ -1560,9 +1561,12 @@ uint16_t sdk_media_session_run_output(const struct SDKMediaOutputJob *job,
 	if (status != SDK_STATUS_OK)
 		return status;
 #ifndef SDK_MEDIA_HOST_TEST
-	/* L1 and L2: the host reads the slot through the Zorro bridge. */
-	Xil_DCacheFlushRange((INTPTR)job->dst_addr,
-	                     sdk_media_output_job_bytes(job));
+	/* The slot must be in DDR before core 0 publishes it: the host reads it
+	 * through the Zorro bridge. Only this core wrote it, so writing L1 and
+	 * L2 back is enough and the lines may stay: a card reader that does not
+	 * trust them (the MiniGL texture span) invalidates before it reads. */
+	l2_maint_dcache_clean_written_range((intptr_t)job->dst_addr,
+	                                    sdk_media_output_job_bytes(job));
 #endif
 	if (has_layer) {
 		uint32_t shown = out_layer.drawn ? sdk_media_layer_drawn_flags(snap)
