@@ -166,8 +166,9 @@ static void test_present_split_columns(void)
 }
 
 /* The deferred present's counters: how many were left pending, why some were
- * waited for, the time blocked per frame, the time to the copy per present, and
- * the textures copied. */
+ * waited for, the time blocked per frame, the time to the copy per copy that
+ * started in the window (a present recorded in one window may be copied in the
+ * next), and the textures copied. */
 static void test_deferred_present_fields(void)
 {
     reset_profile(RIX_DRV_VERSION_BUSY_CYCLES, 0U);
@@ -180,7 +181,8 @@ static void test_deferred_present_fields(void)
     minigl_profile_count(MGLP_N_FORCED_COMMAND, 3U);
     minigl_profile_count(MGLP_N_FORCED_CONTEXT, 4U);
     minigl_profile_count(MGLP_N_FORCED_US, 10000U);
-    minigl_profile_count(MGLP_N_DEFER_LAG_US, 38000U);
+    minigl_profile_count(MGLP_N_DEFER_LAG_US, 19000U);
+    minigl_profile_count(MGLP_N_DEFER_LAG_SAMPLES, 2U);
     emit_packet();
     now_us = 5000000U;
     minigl_profile_report();

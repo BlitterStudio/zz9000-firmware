@@ -439,9 +439,9 @@ void minigl_profile_report(void)
                        (unsigned long)(mglp_tenth_ms(n[MGLP_N_FORCED_US], divisor) / 10U),
                        (unsigned long)(mglp_tenth_ms(n[MGLP_N_FORCED_US], divisor) % 10U),
                        (unsigned long)(mglp_tenth_ms(n[MGLP_N_DEFER_LAG_US],
-                                                     n[MGLP_N_DEFERRED]) / 10U),
+                                                     n[MGLP_N_DEFER_LAG_SAMPLES]) / 10U),
                        (unsigned long)(mglp_tenth_ms(n[MGLP_N_DEFER_LAG_US],
-                                                     n[MGLP_N_DEFERRED]) % 10U));
+                                                     n[MGLP_N_DEFER_LAG_SAMPLES]) % 10U));
     used = written > 0 ? (size_t)written : 0U;
     for (reason = 1U; reason < ZZ9K_MGL_FALLBACK_MAX; ++reason)
         if (g_mglp.fallback_draws[reason] != 0U) {

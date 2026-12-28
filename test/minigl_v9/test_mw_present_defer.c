@@ -637,6 +637,7 @@ static void test_release_makes_the_next_poll_copy(void)
     assert(fence() == 1U && !mw_host_present_pending());
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL));
     assert(counted(MGLP_N_DEFER_LAG_US) == 5000U && forced_only(-1));
+    assert(counted(MGLP_N_DEFER_LAG_SAMPLES) == 1U);
     assert(seen.waits == 0U && c->error == 0U);
     assert(mw_service_close(handle) == MW_STATUS_OK);
     printf("PASS: test_release_makes_the_next_poll_copy\n");

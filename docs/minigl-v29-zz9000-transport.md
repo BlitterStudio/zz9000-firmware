@@ -1391,7 +1391,8 @@ line has this layout (values omitted):
   those that were then waited for, by cause (the next present; `glFinish` or a
   synchronous op; another command; another context, create or destroy), `dfw`
   the milliseconds per frame blocked in those waits, and `dlag` the average
-  milliseconds from leaving a present pending to the start of its copy.
+  milliseconds from leaving a present pending to the start of its copy, over
+  the copies that started in the window.
 - Stage columns are milliseconds per frame. Without `MW_PRESENT` frames in
   the window they are per ring packet, and window totals when no packet
   arrived either. Each region charges only its own time: `parse` (validate,

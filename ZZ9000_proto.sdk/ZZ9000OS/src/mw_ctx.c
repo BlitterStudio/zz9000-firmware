@@ -6003,9 +6003,11 @@ static void mw_present_run(int cause)
             minigl_profile_count((MiniGLProfileCounter)(MGLP_N_FORCED_PRESENT + cause), 1U);
             minigl_profile_count(MGLP_N_FORCED_US, (uint32_t)waited);
         }
-        if (g_present_copy_us != 0U)
+        if (g_present_copy_us != 0U) {
             minigl_profile_count(MGLP_N_DEFER_LAG_US,
                                  (uint32_t)(g_present_copy_us - g_present.recorded_us));
+            minigl_profile_count(MGLP_N_DEFER_LAG_SAMPLES, 1U);
+        }
     }
     if (g_present_done_hook != NULL)
         g_present_done_hook();

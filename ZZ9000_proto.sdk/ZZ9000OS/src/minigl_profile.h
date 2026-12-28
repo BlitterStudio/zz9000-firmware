@@ -81,6 +81,7 @@ typedef enum {
     MGLP_N_FORCED_CONTEXT,
     MGLP_N_FORCED_US,     /* microseconds blocked in those */
     MGLP_N_DEFER_LAG_US,  /* microseconds from record to the start of the copy */
+    MGLP_N_DEFER_LAG_SAMPLES, /* ... summed over this many copies */
     MGLP_N_COW,           /* textures copied because a queued draw samples them */
     MGLP_N_COW_BYTES,
     MGLP_COUNTERS
