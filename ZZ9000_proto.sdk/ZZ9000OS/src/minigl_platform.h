@@ -68,4 +68,44 @@ uint64_t minigl_platform_time_us(void);
 void minigl_platform_log(const char *message);
 void minigl_platform_logf(const char *format, ...);
 
+/* Where a MW_TEXTURE_SPAN spends its time, printed as [MGTS] lines.  Compiled
+ * in only with -DMINIGL_SPAN_TIMING (MODULE_EXTRA_CFLAGS of the module build);
+ * without it the calls below are empty. */
+typedef enum {
+    MWTS_OP,      /* the whole operation on this core */
+    MWTS_BIND,    /* activating the context */
+    MWTS_FLUSH,   /* cache maintenance on the source */
+    MWTS_DIRECT,  /* source into the RasterIX pages, clean included */
+    MWTS_MASTER,  /* or: RGB565 to the RGBA8 texture, */
+    MWTS_POOL,    /* to the rasterizer's copy, */
+    MWTS_BACKEND, /* and from there into the pages, clean included */
+    MWTS_CLEAN,   /* cache clean of the pages */
+    MWTS_GAP,     /* from the end of one span to the start of the next */
+    MWTS_PACKET,  /* of which running ring packets */
+    MWTS_STAGES
+} MwtsStage;
+#if defined(MINIGL_SPAN_TIMING)
+extern uint32_t g_mwts_us[MWTS_STAGES];
+extern uint32_t g_mwts_packets;
+extern int g_mwts_active;     /* a timed span is running */
+extern int g_mwts_one_range;  /* flush the source as one range, not by rows */
+static inline uint64_t mwts_begin(void)
+{
+    return g_mwts_active ? minigl_platform_time_us() : 0U;
+}
+static inline void mwts_end(MwtsStage stage, uint64_t began)
+{
+    if (g_mwts_active)
+        g_mwts_us[stage] += (uint32_t)(minigl_platform_time_us() - began);
+}
+#else
+#define g_mwts_one_range 0
+static inline uint64_t mwts_begin(void) { return 0U; }
+static inline void mwts_end(MwtsStage stage, uint64_t began)
+{
+    (void)stage;
+    (void)began;
+}
+#endif
+
 #endif /* MINIGL_PLATFORM_H */

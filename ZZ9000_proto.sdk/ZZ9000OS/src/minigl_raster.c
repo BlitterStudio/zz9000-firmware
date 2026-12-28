@@ -146,6 +146,9 @@ typedef struct Texture {
     float max_lod;
     float max_aniso;
     uint32_t border_color;
+    /* A rectangle of level 0 in texture_pool that is behind the RasterIX
+     * pages (minigl_raster_card_texels); card_w 0 when none. */
+    uint16_t card_x, card_y, card_w, card_h;
 } Texture;
 
 typedef struct Vertex {
@@ -224,6 +227,7 @@ struct MiniGLRasterContext {
     MiniGLRasterBuffers buffers;
     Texture textures[MAX_TEXTURES];
     Texture default_texture;
+    uint32_t card_stale; /* textures with a card rectangle */
     TextureLevel *allocations;
     uint32_t used;
     uint16_t lookup[MAX_TEXTURES * 2U];
@@ -246,6 +250,7 @@ static MiniGLRasterContext *g_raster = &g_standalone;
 #define g_buffers            (g_raster->buffers)
 #define g_rix                (g_raster->rix)
 #define g_textures           (g_raster->textures)
+#define g_card_stale         (g_raster->card_stale)
 #define g_default_texture    (g_raster->default_texture)
 #define g_texture_allocations (g_raster->allocations)
 #define g_texture_used       (g_raster->used)
@@ -630,9 +635,12 @@ static int g_rix_cpu_dirty_overflow;
 
 static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
                             const uint32_t **rgba, uint16_t *width, uint16_t *height);
+static void card_settle_all(void);
 
 void minigl_raster_set_rix_platform(const MiniGLRixPlatform *platform)
 {
+    /* The pages are read back while this backend still knows them. */
+    card_settle_all();
     if (platform == NULL) {
         /* Do not retain callbacks or card-pool addresses owned by a destroyed
          * context.  A surviving context must explicitly register its platform
@@ -1164,6 +1172,7 @@ int minigl_raster_quiesce(void)
     if (result)
         result = minigl_rix_backend_drain(&g_rix);
     if (result) {
+        card_settle_all();
         minigl_rix_backend_reset(&g_rix);
         minigl_raster_set_rix_platform(NULL);
     }
@@ -1189,8 +1198,11 @@ static int rix_cpu_visible(void)
     return minigl_raster_finish();
 }
 
+/* Every draw of the CPU rasterizer asks here first, so this is where the
+ * texels it samples are brought up to date. */
 static int rix_cpu_draw_permitted(void)
 {
+    card_settle_all();
     if (g_buffers.stencil_address == 0U)
         return 1;
     g_error |= RASTER_ERR_REQUIRED_HARDWARE;
@@ -1328,6 +1340,7 @@ void minigl_raster_release_buffers(void)
     g_rix_surface_rgb565 = 0;
     g_rix_depth_z16 = 0;
     memset(g_textures, 0, sizeof(g_textures));
+    g_card_stale = 0U;
     memset(&g_default_texture, 0, sizeof(g_default_texture));
     g_texture_allocations = NULL;
     g_texture_used = 0U;
@@ -1394,6 +1407,7 @@ void minigl_raster_reset(void)
     if (g_buffers.stencil_address != 0U && !minigl_raster_drain())
         return;
     (void)minigl_raster_finish();
+    card_settle_all();
     minigl_rix_backend_reset(&g_rix);
     g_error = 0U;
     g_frame_draws_hardware = 0U;
@@ -1441,16 +1455,130 @@ static Texture *texture(uint32_t id)
     return texture_face(id, 0U);
 }
 
+static void card_forget(Texture *texture_info)
+{
+    if (texture_info->card_w != 0U) {
+        texture_info->card_w = 0U;
+        --g_card_stale;
+    }
+}
+
+/* Reads the pages back into the rectangle the copy is behind on. */
+static void card_settle(uint32_t id)
+{
+    Texture *texture_info = g_card_stale != 0U ? texture(id) : NULL;
+    const TextureLevel *image;
+
+    if (texture_info == NULL || texture_info->card_w == 0U)
+        return;
+    image = &texture_info->levels[0];
+    if (!minigl_rix_backend_read_565(&g_rix, id, texture_info->card_x, texture_info->card_y,
+            texture_info->card_w, texture_info->card_h,
+            (uint32_t *)(g_buffers.texture_pool + image->offset) +
+                (size_t)texture_info->card_y * image->width + texture_info->card_x,
+            image->width))
+        g_error |= RASTER_ERR_TEXTURE;
+    card_forget(texture_info);
+}
+
+static void card_settle_all(void)
+{
+    unsigned index;
+
+    /* Name 0 is not in the table: it is the default texture. */
+    card_settle(0U);
+    for (index = 0U; g_card_stale != 0U && index < MAX_TEXTURES; ++index)
+        if (g_textures[index].valid && g_textures[index].card_w != 0U)
+            card_settle(g_textures[index].id);
+}
+
+int minigl_raster_card_texels(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
+                              uint16_t height, const uint8_t *source, size_t pitch)
+{
+    Texture *texture_info = ready() ? texture(id) : NULL;
+    const TextureLevel *image;
+    unsigned level;
+
+    if (texture_info == NULL || texture_info->cube || texture_info->volume)
+        return 0;
+    for (level = 1U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS; ++level)
+        if (texture_info->levels[level].size != 0U)
+            return 0;
+    image = &texture_info->levels[0];
+    if (image->size == 0U || !image->internal_rgb || image->framebuffer ||
+        width > image->width || height > image->height ||
+        xoffset > image->width - width || yoffset > image->height - height)
+        return 0;
+    if (texture_info->card_w != 0U &&
+        (xoffset > texture_info->card_x || yoffset > texture_info->card_y ||
+         (uint32_t)xoffset + width < (uint32_t)texture_info->card_x + texture_info->card_w ||
+         (uint32_t)yoffset + height < (uint32_t)texture_info->card_y + texture_info->card_h))
+        card_settle(id);
+    g_rix.release_hook = card_settle;
+    uint64_t direct_began = mwts_begin();
+    if (!minigl_rix_backend_write_565(&g_rix, id, xoffset, yoffset, width, height, source,
+                                      pitch))
+        return 0;
+    mwts_end(MWTS_DIRECT, direct_began);
+    if (texture_info->card_w == 0U)
+        ++g_card_stale;
+    texture_info->card_x = xoffset;
+    texture_info->card_y = yoffset;
+    texture_info->card_w = width;
+    texture_info->card_h = height;
+    return 1;
+}
+
+static int card_copy(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
+                     uint16_t height, uint32_t *out, uint32_t stride)
+{
+    const Texture *texture_info;
+    const TextureLevel *image;
+    uint16_t row;
+
+    card_settle(id);
+    texture_info = texture(id);
+    if (texture_info == NULL)
+        return 0;
+    image = &texture_info->levels[0];
+    if (image->size == 0U || width > image->width || height > image->height ||
+        xoffset > image->width - width || yoffset > image->height - height)
+        return 0;
+    for (row = 0U; row < height; ++row)
+        memcpy(out + (size_t)row * stride,
+               (const uint32_t *)(g_buffers.texture_pool + image->offset) +
+                   (size_t)(yoffset + row) * image->width + xoffset,
+               (size_t)width * sizeof(uint32_t));
+    return 1;
+}
+
+int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t id, uint16_t xoffset,
+                            uint16_t yoffset, uint16_t width, uint16_t height, uint32_t *out,
+                            uint32_t stride)
+{
+    MiniGLRasterContext *current = g_raster;
+    int copied;
+
+    /* Only tables and memory are read, so the pointer is all that changes. */
+    g_raster = context != NULL ? context : &g_standalone;
+    copied = card_copy(id, xoffset, yoffset, width, height, out, stride);
+    g_raster = current;
+    return copied;
+}
+
 /* MiniGLRixLevelSourceFn: the backend builds tiles and reduced images from the
  * levels kept here, which hold RGBA8 texels as uploaded. */
 static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
                             const uint32_t **rgba, uint16_t *width, uint16_t *height)
 {
     int cube = face != MINIGL_RIX_FACE_2D;
-    const Texture *info = cube ? texture_face(id, face) : texture(id);
+    const Texture *info;
     const TextureLevel *image;
 
     (void)context;
+    if (!cube)
+        card_settle(id);
+    info = cube ? texture_face(id, face) : texture(id);
     /* A cube map's first face is found under its name alone too. */
     if (info == NULL || info->volume || level >= ZZ9K_MINIGL_MAX_MIP_LEVELS ||
         (!cube && info->cube))
@@ -6130,6 +6258,7 @@ void minigl_raster_init(void)
     memset(&g_state, 0, sizeof(g_state));
     g_state_valid = 0U;
     memset(g_textures, 0, sizeof(g_textures));
+    g_card_stale = 0U;
     texture_initialize(&g_default_texture, 0U);
     g_texture_allocations = NULL;
     g_texture_used = 0U;
@@ -6600,6 +6729,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
+    card_settle(id);
     texels = (uint64_t)width * height;
     switch (storage_format) {
     case ZZ9K_MGL_TEXFMT_RGBA8888: raw_size = texels * 4U; break;
@@ -6657,6 +6787,7 @@ void minigl_raster_tex_subimage(uint32_t id, uint16_t level, uint16_t xoffset, u
                                 uint16_t width, uint16_t height, uint16_t format,
                                 uint16_t slot, uint32_t size_bytes)
 {
+    card_settle(id);
     Texture *texture_info = texture(id);
     TextureLevel *image = texture_info && level < ZZ9K_MINIGL_MAX_MIP_LEVELS ? &texture_info->levels[level] : NULL;
     const uint8_t *source;
@@ -6790,6 +6921,7 @@ void minigl_raster_delete_texture(uint32_t id)
             if (image->size) { texture_unlink(image); g_texture_used -= image->size; }
         }
         texture_index(id, face, 0U);
+        card_forget(texture_info);
         memset(texture_info, 0, sizeof(*texture_info));
     }
     if (any) {
@@ -6832,10 +6964,12 @@ void minigl_raster_drop_mip_levels_face(uint32_t id, uint32_t face, uint16_t kee
     texture_complete(texture_info);
     /* The RasterIX copy still holds the dropped levels. Forget it; the next
      * bind uploads the remaining levels from this store. */
-    if (cube)
+    if (cube) {
         minigl_rix_backend_delete_face(&g_rix, id, (uint8_t)face);
-    else
+    } else {
+        card_settle(id);
         minigl_rix_backend_delete_texture(&g_rix, id);
+    }
 }
 
 #ifdef MINIGL_HOST_TEST
@@ -7238,6 +7372,8 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
+    if (!cube && !volume)
+        card_settle(id);
     texels = (uint64_t)width * height * depth;
     output_size = texels * sizeof(uint32_t);
     if (!texture_pool_ensure((uint32_t)output_size, g_texture_used)) {
@@ -7386,7 +7522,10 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }
+    if (!cube)
+        card_settle(id);
     dest = (uint32_t *)(g_buffers.texture_pool + image->offset);
+    uint64_t pool_began = mwts_begin();
     for (y = 0; y < height; ++y) {
         uint32_t *dst_row = dest + (size_t)(yoffset + y) * image->width + xoffset;
         const uint32_t *src_row = rgba_pixels +
@@ -7409,6 +7548,8 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
             memcpy(dst_row, src_row, (size_t)width * sizeof(uint32_t));
         }
     }
+    mwts_end(MWTS_POOL, pool_began);
+    uint64_t backend_began = mwts_begin();
     if (cube) {
         if (minigl_rix_backend_subimage_face(&g_rix, id, (uint8_t)face, level, xoffset,
                                              yoffset, width, height, dest, image->width,
@@ -7424,6 +7565,7 @@ int minigl_raster_subimage_level(uint32_t id, uint32_t face, uint16_t level, uin
                                           image->width, image->height,
                                           texture_gpu_format(image)) && level == 0U)
         texture_sync_gpu(id, MINIGL_RASTER_FACE_2D, texture_info);
+    mwts_end(MWTS_BACKEND, backend_began);
     return 1;
 }
 

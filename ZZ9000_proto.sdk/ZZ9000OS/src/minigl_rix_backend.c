@@ -1892,7 +1892,10 @@ static void backend_touch_texture(MiniGLRixBackend *backend, MiniGLRixTexture *t
 
 static void backend_release_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture)
 {
-    (void)backend;
+    /* A 2D texture given up while it is the one its name stands for; a
+     * deleted entry has a newer copy, or nobody left to read it. */
+    if (backend->release_hook != NULL && texture->valid == 1U && !texture->deleted)
+        backend->release_hook(texture->id);
     memset(texture, 0, sizeof(*texture));
 }
 
@@ -2073,35 +2076,52 @@ static int backend_convert_texels(uint8_t *destination, const uint32_t *rgba,
                                          count, texture->format);
 }
 
+/* The pages of a texture follow each other in memory, so texels [offset,
+ * offset + texels) of its mip chain are one range there. */
+static uint8_t *backend_texel_address(const MiniGLRixBackend *backend,
+                                      const MiniGLRixTexture *texture, uint32_t offset)
+{
+    return backend->platform.texture_memory +
+           (size_t)texture->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES + (size_t)offset * 2U;
+}
+
+/* Cache maintenance costs per line and per call: a write is cleaned once,
+ * whole, after its last page. */
+static void backend_clean_texels(MiniGLRixBackend *backend, const uint8_t *address,
+                                 uint32_t texels)
+{
+    uint64_t began = mwts_begin();
+
+    if (texels != 0U && backend->platform.cache_clean != NULL)
+        backend->platform.cache_clean(backend->platform.context, (uintptr_t)address,
+                                      (size_t)texels * 2U);
+    mwts_end(MWTS_CLEAN, began);
+}
+
 static int backend_write_texture(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
                                  uint32_t offset, const uint32_t *rgba, uint32_t texels)
 {
-    uint32_t byte_offset = offset * 2U;
+    uint8_t *first = backend_texel_address(backend, texture, offset);
     uint32_t written = 0U;
 
     while (written < texels) {
+        uint32_t byte_offset = (offset + written) * 2U;
         uint32_t page = byte_offset / MINIGL_RIX_TEXTURE_PAGE_BYTES;
         uint32_t page_offset = byte_offset % MINIGL_RIX_TEXTURE_PAGE_BYTES;
         uint32_t chunk = (MINIGL_RIX_TEXTURE_PAGE_BYTES - page_offset) / 2U;
-        uint8_t *destination;
 
         rix_drv_progress();
         if (page >= texture->page_count)
-            return 0;
+            break;
         if (chunk > texels - written)
             chunk = texels - written;
-        destination = backend->platform.texture_memory +
-            (size_t)(texture->first_page + page) * MINIGL_RIX_TEXTURE_PAGE_BYTES + page_offset;
-        if (!backend_convert_texels(destination, rgba + written, chunk, texture))
-            return 0;
+        if (!backend_convert_texels(first + (size_t)written * 2U, rgba + written, chunk, texture))
+            break;
         MINIGL_RIX_WORK(bytes_written, (size_t)chunk * 2U);
-        if (backend->platform.cache_clean != NULL)
-            backend->platform.cache_clean(backend->platform.context,
-                                          (uintptr_t)destination, (size_t)chunk * 2U);
         written += chunk;
-        byte_offset += chunk * 2U;
     }
-    return 1;
+    backend_clean_texels(backend, first, written);
+    return written == texels;
 }
 
 static void backend_fill_white_texture(MiniGLRixBackend *backend)
@@ -2915,6 +2935,113 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
     minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
     backend_touch_texture(backend, texture);
+    return 1;
+}
+
+/* 1 when an R5G6B5 value widened to RGBA8 (field * 255 / max) is not what the
+ * RGB565 unpacker makes of it (the high bits repeated): texture_input_loss on
+ * the texel the CPU copy would hold. */
+static int backend_565_is_lossy(uint32_t v)
+{
+    uint32_t r = v >> 11, g = (v >> 5) & 63U, b = v & 31U;
+
+    return r * 255U / 31U != ((r << 3) | (r >> 2)) ||
+           g * 255U / 63U != ((g << 2) | (g >> 4)) ||
+           b * 255U / 31U != ((b << 3) | (b >> 2));
+}
+
+int minigl_rix_backend_write_565(MiniGLRixBackend *backend, uint32_t id, uint16_t xoffset,
+                                 uint16_t yoffset, uint16_t width, uint16_t height,
+                                 const uint8_t *source, size_t pitch)
+{
+    MiniGLRixTexture *texture;
+    uint8_t *first;
+    uint32_t x, y, level_width;
+    uint8_t loss;
+
+    if (backend == NULL || !backend->available || backend->error || source == NULL ||
+        width == 0U || height == 0U)
+        return 0;
+    texture = backend_texture(backend, id);
+    /* Level 0 alone, stored as defined: nothing else is made from the pages. */
+    if (texture == NULL || texture->format != RIX_TEXTURE_RGB565 || texture->tiled ||
+        texture->tileable || texture->levels != 1U || texture->framebuffer_levels != 0U ||
+        texture_level_resampled(texture, 0U) || width > texture->width ||
+        height > texture->height || xoffset > texture->width - width ||
+        yoffset > texture->height - height)
+        return 0;
+    /* A recorded draw keeps the old pages; the copy takes what this update
+     * leaves of them. */
+    if (!backend_writable_texture(backend, &texture))
+        return 0;
+    level_width = texture->width;
+    first = backend_texel_address(backend, texture, (uint32_t)yoffset * level_width + xoffset);
+    loss = width == texture->width && height == texture->height ?
+           0U : texture->level_input_loss[0];
+    for (y = 0U; y < height; ++y) {
+        const uint8_t *src = source + (size_t)y * pitch;
+        uint8_t *dst = first + (size_t)y * level_width * 2U;
+
+        if ((y & 63U) == 0U)
+            rix_drv_progress();
+        x = 0U;
+#if defined(__ARM_NEON)
+        for (; x + 8U <= width; x += 8U) {
+            __builtin_prefetch(src + (size_t)x * 2U + 192U);
+            vst1q_u8(dst + (size_t)x * 2U, vrev16q_u8(vld1q_u8(src + (size_t)x * 2U)));
+        }
+#endif
+        for (; x < width; ++x) {
+            dst[x * 2U] = src[x * 2U + 1U];
+            dst[x * 2U + 1U] = src[x * 2U];
+        }
+        for (x = 0U; (loss & RIX_COMBINE_RGB) == 0U && x < width; ++x)
+            if (backend_565_is_lossy(((uint32_t)src[x * 2U] << 8) | src[x * 2U + 1U]))
+                loss |= RIX_COMBINE_RGB;
+        /* Rows narrower than the level are ranges of their own. */
+        if (width != level_width)
+            backend_clean_texels(backend, dst, width);
+    }
+    if (width == level_width)
+        backend_clean_texels(backend, first, (uint32_t)width * height);
+    texture->level_input_loss[0] = loss;
+    MINIGL_RIX_WORK(bytes_written, (size_t)width * height * 2U);
+    minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
+    minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
+    backend_touch_texture(backend, texture);
+    return 1;
+}
+
+int minigl_rix_backend_read_565(MiniGLRixBackend *backend, uint32_t id, uint16_t xoffset,
+                                uint16_t yoffset, uint16_t width, uint16_t height,
+                                uint32_t *rgba, size_t stride)
+{
+    /* The pages stay readable when the engine has been given up. */
+    const MiniGLRixTexture *texture = backend != NULL ? backend_texture(backend, id) : NULL;
+    const uint8_t *first;
+    uint32_t x, y;
+
+    if (texture == NULL || rgba == NULL || width > texture->width || height > texture->height ||
+        xoffset > texture->width - width || yoffset > texture->height - height)
+        return 0;
+    first = backend_texel_address(backend, texture,
+                                  (uint32_t)yoffset * texture->width + xoffset);
+    for (y = 0U; y < height; ++y) {
+        const uint8_t *src = first + (size_t)y * texture->width * 2U;
+        uint32_t *dst = rgba + (size_t)y * stride;
+
+        if ((y & 63U) == 0U)
+            rix_drv_progress();
+        x = 0U;
+#if defined(__ARM_NEON)
+        for (; x + 8U <= width; x += 8U)
+            rix_texture_expand_565x8(dst + x,
+                                     vreinterpretq_u16_u8(vld1q_u8(src + (size_t)x * 2U)));
+#endif
+        for (; x < width; ++x)
+            dst[x] = rix_texture_expand_565((uint32_t)src[x * 2U] |
+                                            ((uint32_t)src[x * 2U + 1U] << 8));
+    }
     return 1;
 }
 

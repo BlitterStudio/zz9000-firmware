@@ -68,7 +68,8 @@ static void mw_ctx_diag_draw(mw_ctx *c, const float color[4])
                 ((uint32_t)mw_diag_component(color[2]) << 8U) |
                 mw_diag_component(color[3]);
     if (key.texture_enabled) {
-        texture = mw_texmgr_find(&c->texmgr, c->state.stages[0].name);
+        /* Sizes and format only: the texels may stay where they are. */
+        texture = mw_texmgr_peek(&c->texmgr, c->state.stages[0].name);
         key.texture = c->state.stages[0].name;
         key.tex_env = (uint16_t)c->state.stages[0].environment;
         if (texture && texture->pixels[0]) {
@@ -90,6 +91,19 @@ static void mw_ctx_diag_draw(mw_ctx *c, const float color[4])
         key.count = 1U;
         diag->buckets[diag->bucket_count++] = key;
     }
+}
+
+/* MW_TEXTURE_SPAN may leave pixels[0] behind the card's texture pages; the
+ * texture manager calls this before it hands the texture out.  Another context
+ * may have the rasterizer just then, so the owner's is named. */
+static void mw_ctx_card_settle(void *card_owner, mw_texture *t)
+{
+    const mw_ctx *c = (const mw_ctx *)card_owner;
+
+    if (minigl_raster_card_copy(c->raster, t->id, t->card_x, t->card_y, t->card_w, t->card_h,
+                                t->pixels[0] + (size_t)t->card_y * t->widths[0] + t->card_x,
+                                t->widths[0]))
+        t->card_w = 0U;
 }
 
 static void mw_ctx_diag_upload(mw_ctx *c, const uint8_t *payload, uint32_t bytes,
@@ -1945,6 +1959,8 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     c->height = height;
     mw_state_init(&c->state, width, height);
     mw_texmgr_init_owned(&c->texmgr, owner);
+    c->texmgr.card_settle = mw_ctx_card_settle;
+    c->texmgr.card_owner = c;
     if (!c->texmgr.textures) {
         mw_host_destroy(c);
         return NULL;
@@ -5842,6 +5858,24 @@ static uint32_t mw_capture(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     return MW_STATUS_OK;
 }
 
+/* The one texture whose update MW_TEXTURE_SPAN can leave in the card's pages
+ * alone: an RGB image of level 0 that the pages hold texel for texel, with
+ * nothing derived from it. */
+static int mw_card_texels_candidate(const mw_texture *t)
+{
+    uint32_t w = t->widths[0], h = t->heights[0], level;
+
+    /* A higher level defined on its own may have to be sent to the
+     * rasterizer again, which the path through mw_publish_subimage does. */
+    for (level = 1U; level < MW_MAX_MIP_LEVELS; ++level)
+        if (t->pixels[level])
+            return 0;
+    return t->target == MW_TEXTURE_TARGET_2D && !t->indexed &&
+           t->klass[0] == ZZ9K_MGL_TEXCLASS_RGB && t->internal_rgb[0] &&
+           w <= 256U && h <= 256U && (w & (w - 1U)) == 0U && (h & (h - 1U)) == 0U &&
+           !mw_texmgr_generates(t, 0U) && !t->upload_lost;
+}
+
 /* MW_TEXTURE_SPAN: glTexSubImage2D of level 0 with RGB565 pixels that are
  * already in card memory.  `span` is the source the service has checked
  * against readable card memory; nothing refers to it after the call.  The
@@ -5879,7 +5913,7 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
             return MW_STATUS_INVALID;
     }
 
-    t = mw_texmgr_find(&c->texmgr, name);
+    t = mw_texmgr_peek(&c->texmgr, name);
     if (!t || !t->pixels[0] || t->target == MW_TEXTURE_TARGET_CUBE ||
         t->target == MW_TEXTURE_TARGET_3D ||
         xoffset > t->widths[0] || width > t->widths[0] - xoffset ||
@@ -5895,8 +5929,11 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
      * from memory, not from lines a cache still holds.  Only the rows of the
      * rectangle, as one range when they touch.  Before any write, so a source
      * that cannot be read fresh changes nothing. */
-    if (pitch == width * 2U) {
-        if (!minigl_platform_cache_refresh((uintptr_t)source, (size_t)height * pitch))
+    uint64_t flush_began = mwts_begin();
+    if (pitch == width * 2U || g_mwts_one_range) {
+        /* The last row ends at its last pixel, not at the pitch. */
+        if (!minigl_platform_cache_refresh((uintptr_t)source,
+                                           (size_t)(height - 1U) * pitch + (size_t)width * 2U))
             return MW_STATUS_UNAVAILABLE;
     } else {
         for (uint32_t row = 0U; row < height; ++row)
@@ -5904,6 +5941,7 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
                                                (size_t)width * 2U))
                 return MW_STATUS_UNAVAILABLE;
     }
+    mwts_end(MWTS_FLUSH, flush_began);
 
     attached = mw_is_color_attachment(c, name);
     if (attached) {
@@ -5915,11 +5953,31 @@ static uint32_t mw_texture_span(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         }
     }
 
+    if (!attached && mw_card_texels_candidate(t)) {
+        /* One rectangle is kept behind: an earlier one the new pixels do not
+         * cover is brought up to date first. */
+        if (t->card_w &&
+            (xoffset > t->card_x || yoffset > t->card_y ||
+             xoffset + width < (uint32_t)t->card_x + t->card_w ||
+             yoffset + height < (uint32_t)t->card_y + t->card_h))
+            (void)mw_texmgr_find(&c->texmgr, name);
+        if (minigl_raster_card_texels(name, (uint16_t)xoffset, (uint16_t)yoffset,
+                                      (uint16_t)width, (uint16_t)height, source, pitch)) {
+            t->card_x = (uint16_t)xoffset;
+            t->card_y = (uint16_t)yoffset;
+            t->card_w = (uint16_t)width;
+            t->card_h = (uint16_t)height;
+            return MW_STATUS_OK;
+        }
+    }
+    t = mw_texmgr_find(&c->texmgr, name);
+    uint64_t master_began = mwts_begin();
     if (!mw_texmgr_sub_rgb565(&c->texmgr, t, xoffset, yoffset, width, height, source, pitch,
                               &update)) {
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         return MW_STATUS_FAILED;
     }
+    mwts_end(MWTS_MASTER, master_began);
     if (attached)
         mw_load_framebuffer_texture(&c->framebuffer, t, xoffset, yoffset, width, height);
     if (!mw_publish_subimage(c, t, MINIGL_RASTER_FACE_2D, 0U, xoffset, yoffset, width, height,
@@ -5953,8 +6011,10 @@ uint32_t mw_host_texture_span(mw_ctx *c, const uint8_t *request, uint32_t bytes,
 {
     if (!c || !request || bytes < 4U || mw_be32(request) != MW_TEXTURE_SPAN)
         return MW_STATUS_INVALID;
+    uint64_t bind_began = mwts_begin();
     if (!mw_ctx_begin_request(c))
         return MW_STATUS_FAILED;
+    mwts_end(MWTS_BIND, bind_began);
     return mw_texture_span(c, request, bytes, span, span_bytes);
 }
 

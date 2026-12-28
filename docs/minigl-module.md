@@ -547,11 +547,19 @@ four times. A grid of textures whose sides are powers of two up to 256, drawn
 - Give them the `GL_RGB` internal format. RasterIX then stores the source's
   RGB565 bits, and an update writes only the rectangle that changed. An
   `GL_RGBA` texture defined without data is stored as RGBA4444.
-- Set both filters to `GL_NEAREST` and the wraps to `GL_CLAMP_TO_EDGE`, and
-  leave `GL_GENERATE_MIPMAP` off.
+- Set both filters to `GL_NEAREST` and the wraps to `GL_CLAMP_TO_EDGE`, and set
+  `GL_GENERATE_MIPMAP` to `GL_FALSE`: MiniGL turns it on for a new texture.
 - A 640x360 picture fits three columns (256, 256 and 128 texels) by two rows
   (256 and 104 of them). Update each texture from its part of the picture with
   `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS` and `GL_UNPACK_SKIP_ROWS`.
+
+A texture set up that way (`GL_RGB`, power-of-two sides up to 256, level 0
+alone, no mipmap generation, not attached to a framebuffer) is the fast case: a
+`glTexSubImage2D` from card memory only swaps the bytes of the pixels into
+RasterIX's texture memory. The CPU copies of the texture are brought up to
+date from there when something needs them, such as a later
+`glTexSubImage2D` from Fast RAM, switching mipmap generation on or a draw on
+the CPU. The result is the same.
 
 ### Sub-images
 

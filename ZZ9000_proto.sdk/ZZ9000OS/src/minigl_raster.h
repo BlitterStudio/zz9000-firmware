@@ -208,6 +208,19 @@ void minigl_raster_tex_subimage(uint32_t texture_id, uint16_t level, uint16_t xo
                                 uint16_t width, uint16_t height, uint16_t format,
                                 uint16_t staging_slot, uint32_t size_bytes);
 void minigl_raster_delete_texture(uint32_t texture_id);
+/* Writes big-endian R5G6B5 pixels into level 0 of the RGB texture `id` in the
+ * RasterIX pages alone, leaving the CPU rasterizer's copy behind until
+ * something reads it.  0, with nothing written, when the pages cannot be the
+ * only copy of this texture. */
+int minigl_raster_card_texels(uint32_t texture_id, uint16_t xoffset, uint16_t yoffset,
+                              uint16_t width, uint16_t height, const uint8_t *source,
+                              size_t pitch);
+/* Brings the CPU rasterizer's copy of `context` up to date and copies the
+ * rectangle of level 0 to `out`, `stride` texels a row.  The context that is
+ * current stays current.  0 when the texture is gone. */
+int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t texture_id, uint16_t xoffset,
+                            uint16_t yoffset, uint16_t width, uint16_t height, uint32_t *out,
+                            uint32_t stride);
 /* Free the mip levels above `keep` while the texture stays bound. */
 void minigl_raster_drop_mip_levels(uint32_t texture_id, uint16_t keep);
 void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t vertex_stride,

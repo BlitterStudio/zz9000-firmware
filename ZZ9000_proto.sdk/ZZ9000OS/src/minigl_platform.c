@@ -435,6 +435,13 @@ int minigl_platform_abort_graphics(void)
 #endif
 }
 
+#if defined(MINIGL_SPAN_TIMING)
+uint32_t g_mwts_us[MWTS_STAGES];
+uint32_t g_mwts_packets;
+int g_mwts_active;
+int g_mwts_one_range;
+#endif
+
 uint64_t minigl_platform_time_us(void)
 {
 #if defined(MINIGL_MODULE)

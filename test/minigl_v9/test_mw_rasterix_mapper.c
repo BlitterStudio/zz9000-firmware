@@ -52,6 +52,9 @@ struct mock_platform {
     int complete_submissions;
 };
 static struct mock_platform s_mock;
+/* Cache cleans of RasterIX texture memory. */
+static unsigned s_tex_cleans;
+static size_t s_tex_clean_bytes;
 
 
 static uint32_t mock_csr_read(void *ctx, uint32_t offset)
@@ -384,7 +387,10 @@ static void mock_cache_noop(void *ctx, uintptr_t addr, size_t bytes)
 {
     struct mock_platform *p = (struct mock_platform *)ctx;
 
-    (void)addr;
+    if (addr >= (uintptr_t)p->tex_pool && addr < (uintptr_t)p->tex_pool + sizeof(p->tex_pool)) {
+        ++s_tex_cleans;
+        s_tex_clean_bytes += bytes;
+    }
     p->clean_bytes += (unsigned)bytes;
     ++p->cache_cleans;
 }
@@ -8271,7 +8277,9 @@ static void test_rasterix_game_nearest_fog(void)
 
 /* MW_TEXTURE_SPAN leaves RasterIX's texture memory as the same pixels sent
  * over the wire do. */
-#define SPAN_TEX 9U
+/* The name the span helpers work on; the default-texture test makes it 0. */
+static uint32_t s_span_tex = 9U;
+#define SPAN_TEX s_span_tex
 
 static uint8_t s_span_packet[640U * 1024U];
 static uint8_t s_span_source[300U * 1024U];
@@ -8479,6 +8487,432 @@ static void test_card_texture_span_rasterix_copy(void)
     printf("PASS: test_card_texture_span_rasterix_copy\n");
 }
 
+/* A level's pages follow each other, so a write of whole rows is cleaned in
+ * one call, whatever pages it crosses. */
+static void test_card_span_cleans_pages_in_one_range(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, &platform);
+    minigl_raster_set_rix_platform(&platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    span_define(c, whole.internal, whole.width, whole.height);
+    s_tex_cleans = 0U;
+    s_tex_clean_bytes = 0U;
+    span_apply(c, &whole, 1);
+    assert(s_tex_cleans == 1U);
+    assert(s_tex_clean_bytes == 64U * 64U * 2U);
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+    printf("PASS: test_card_span_cleans_pages_in_one_range\n");
+}
+
+static void span_param(mw_ctx *c, uint32_t pname, uint32_t value);
+
+/* What the card stores for a 565 pixel: field * 255 / max, rounded down. */
+static uint32_t span_texel(uint16_t v)
+{
+    return (((v >> 11) * 255U / 31U) << 24) | ((((v >> 5) & 63U) * 255U / 63U) << 16) |
+           (((v & 31U) * 255U / 31U) << 8) | 255U;
+}
+
+/* The CPU rasterizer's copy, read without bringing it up to date. */
+static uint32_t span_copy_texel(uint16_t x, uint16_t y)
+{
+    uint32_t texel = 0U;
+
+    assert(minigl_raster_test_level_pixel(SPAN_TEX, 0, x, y, &texel));
+    return texel;
+}
+
+static mw_ctx *span_context(MiniGLRixPlatform *platform, uint32_t texture_bytes)
+{
+    mw_ctx *c;
+
+    setup_mock_platform(&s_mock, platform);
+    if (texture_bytes != 0U)
+        platform->texture_bytes = texture_bytes;
+    minigl_raster_set_rix_platform(platform);
+    c = mw_host_create(WIDTH, HEIGHT);
+    assert(c != NULL);
+    minigl_raster_reset_frame_counters();
+    return c;
+}
+
+static void span_context_end(mw_ctx *c)
+{
+    mw_host_destroy(c);
+    minigl_raster_set_rix_platform(NULL);
+}
+
+/* A full-level span of a plain RGB texture writes the RasterIX pages alone.
+ * The RGBA8 copies follow when something reads them. */
+static void test_card_span_writes_pages_first(void)
+{
+    static const struct span_case whole = { 0x1907U, 256, 256, 0, 0, 256, 256, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c = span_context(&platform, 0U);
+    const mw_texture *t;
+
+    span_define(c, 0x1907U, 256, 256);
+    span_apply(c, &whole, 1);
+    for (uint32_t y = 0; y < 256U; ++y)
+        for (uint32_t x = 0; x < 256U; ++x) {
+            const uint8_t *stored = s_mock.tex_pool + (y * 256U + x) * 2U;
+
+            assert((uint16_t)(stored[0] | (stored[1] << 8)) == span_pixel(2U, x, y));
+            assert(span_copy_texel((uint16_t)x, (uint16_t)y) == span_texel(span_pixel(1U, x, y)));
+        }
+    t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+    for (uint32_t y = 0; y < 256U; ++y)
+        for (uint32_t x = 0; x < 256U; ++x) {
+            assert(t->pixels[0][y * 256U + x] == span_texel(span_pixel(2U, x, y)));
+            assert(span_copy_texel((uint16_t)x, (uint16_t)y) == span_texel(span_pixel(2U, x, y)));
+        }
+    span_context_end(c);
+    printf("PASS: test_card_span_writes_pages_first\n");
+}
+
+enum card_reader {
+    CARD_READ_WIRE_UPDATE,    /* glTexSubImage2D from the Amiga's memory */
+    CARD_READ_SECOND_SPAN,    /* a span that does not cover the first */
+    CARD_READ_GENERATE,       /* mipmap generation switched on */
+    CARD_READ_CPU_DRAW,       /* a draw the CPU rasterizer renders */
+    CARD_READ_FRAMEBUFFER,    /* attached as the colour buffer and read */
+    CARD_READ_REDEFINE,       /* deleted, and the name defined again */
+    CARD_READ_COPY_INTO,      /* glCopyTexSubImage2D from the window into it */
+    CARD_READ_COPY_FROM,      /* attached, and copied into another texture */
+    CARD_READERS
+};
+
+struct card_seen {
+    uint32_t master[64U * 64U];
+    uint32_t copy[64U * 64U];
+    uint32_t level1[32U * 32U];
+    uint8_t frame[64U * 64U * 4U]; /* the window or the attachment */
+};
+
+/* A solid polygon stipple: the same picture, drawn by the CPU rasterizer. */
+static void span_stipple(mw_ctx *c)
+{
+    uint8_t *q = s_span_packet + 24;
+
+    mw_put_be32(q, MW_POLYGON_STIPPLE);
+    mw_put_be32(q + 4, 33U);
+    mw_put_be32(q + 8, 1U);
+    memset(q + 12, 0xff, 32U * 4U);
+    span_submit(c, MW_STATE, 8U + 33U * 4U);
+}
+
+/* glReadPixels of the bound framebuffer, attachment included. */
+static void span_read_pixels(mw_ctx *c, uint8_t *out, uint32_t width, uint32_t height)
+{
+    const uint32_t words[] = { MW_READ_PIXELS, 0x1908U, 0U, 0U, width, height };
+    uint8_t request[24];
+    uint32_t bytes = 0U;
+
+    for (unsigned i = 0; i < 6U; ++i)
+        mw_put_be32(request + 4U * i, words[i]);
+    assert(mw_host_request(c, request, sizeof(request), out, width * height * 4U, &bytes) ==
+           MW_STATUS_OK);
+    assert(bytes == width * height * 4U);
+}
+
+static void card_reader_run(enum card_reader reader, const struct span_case *k, int by_span,
+                            struct card_seen *seen)
+{
+    MiniGLRixPlatform platform;
+    mw_ctx *c = span_context(&platform, 0U);
+    const mw_texture *t;
+    uint8_t *q;
+
+    memset(seen, 0, sizeof(*seen));
+    span_define(c, k->internal, k->width, k->height);
+    span_draw(c);
+    span_submit(c, MW_PRESENT, 0U);
+    if (k->drawn_first)
+        span_draw(c); /* recorded: the update takes a copy of the texture */
+    span_apply(c, k, by_span);
+    switch (reader) {
+    case CARD_READ_WIRE_UPDATE: {
+        static const struct span_case inside = { 0x1907U, 64, 64, 30, 20, 9, 9, 0 };
+
+        span_apply(c, &inside, 0);
+        break;
+    }
+    case CARD_READ_SECOND_SPAN: {
+        static const struct span_case corner = { 0x1907U, 64, 64, 50, 50, 8, 8, 0 };
+
+        span_apply(c, &corner, by_span);
+        break;
+    }
+    case CARD_READ_GENERATE:
+        span_param(c, 0x8191U, 1U);
+        break;
+    case CARD_READ_CPU_DRAW:
+        span_stipple(c);
+        span_draw(c);
+        assert(minigl_raster_draws_software() != 0U);
+        span_submit(c, MW_PRESENT, 0U);
+        assert(mw_host_readback_rgba8(c, seen->frame, sizeof(seen->frame)) == MW_STATUS_OK);
+        break;
+    case CARD_READ_COPY_INTO: {
+        /* A CPU draw gives the window known pixels to copy. */
+        const uint32_t copy[10] = { SPAN_TEX, 0U, 0x1907U, 30U, 20U, 3U, 5U, 9U, 7U, 0U };
+
+        span_stipple(c);
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        span_apply(c, k, by_span); /* the draw read the copy: behind again */
+        q = s_span_packet + 24;
+        for (unsigned i = 0; i < 10U; ++i)
+            mw_put_be32(q + 4U * i, copy[i]);
+        span_submit(c, MW_TEXTURE_COPY, 40U);
+        break;
+    }
+    case CARD_READ_COPY_FROM: {
+        const uint32_t attach[7] = { 1U, SPAN_TEX, 0U, 0U, 0U, 64U, 64U };
+        /* A 64 x 64 level 0 of texture 10, defined by the copy. */
+        const uint32_t copy[10] = { 10U, 0U, 0x1907U, 0U, 0U, 0U, 0U, 64U, 64U, 1U };
+        const mw_texture *into;
+
+        q = s_span_packet + 24;
+        for (unsigned i = 0; i < 7U; ++i)
+            mw_put_be32(q + 4U * i, attach[i]);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        for (unsigned i = 0; i < 10U; ++i)
+            mw_put_be32(q + 4U * i, copy[i]);
+        span_submit(c, MW_TEXTURE_COPY, 40U);
+        memset(q, 0, 28U);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        into = mw_texmgr_find(&c->texmgr, 10U);
+        assert(into != NULL && into->widths[0] == 64U);
+        memcpy(seen->frame, into->pixels[0], sizeof(seen->frame));
+        break;
+    }
+    case CARD_READ_FRAMEBUFFER: {
+        const uint32_t attach[7] = { 1U, SPAN_TEX, 0U, 0U, 0U, 64U, 64U };
+
+        q = s_span_packet + 24;
+        for (unsigned i = 0; i < 7U; ++i)
+            mw_put_be32(q + 4U * i, attach[i]);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        span_read_pixels(c, seen->frame, 64U, 64U);
+        memset(q, 0, 28U);
+        span_submit(c, MW_FRAMEBUFFER, 28U);
+        break;
+    }
+    case CARD_READ_REDEFINE:
+        mw_put_be32(s_span_packet + 24, SPAN_TEX);
+        span_submit(c, MW_TEXTURE_DELETE, 4U);
+        span_define(c, k->internal, k->width, k->height);
+        break;
+    default:
+        abort();
+    }
+    assert(c->error == 0U);
+    t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+    assert(t != NULL && t->pixels[0] != NULL);
+    memcpy(seen->master, t->pixels[0], sizeof(seen->master));
+    for (uint16_t y = 0; y < 64U; ++y)
+        for (uint16_t x = 0; x < 64U; ++x)
+            seen->copy[y * 64U + x] = span_copy_texel(x, y);
+    if (reader == CARD_READ_GENERATE)
+        for (uint16_t y = 0; y < 32U; ++y)
+            for (uint16_t x = 0; x < 32U; ++x)
+                assert(minigl_raster_test_level_pixel(SPAN_TEX, 1, x, y,
+                                                      &seen->level1[y * 32U + x]));
+    span_context_end(c);
+}
+
+/* Everything that reads a texture's RGBA8 copies sees what a span wrote, as
+ * after the same pixels sent over the wire. */
+static void test_card_span_copies_follow_the_pages(void)
+{
+    static const struct span_case updates[] = {
+        { 0x1907U, 64, 64, 0, 0, 64, 64, 0 },
+        { 0x1907U, 64, 64, 5, 3, 40, 33, 0 },
+        { 0x1907U, 64, 64, 5, 3, 40, 33, 1 }, /* while a draw holds it */
+    };
+    static struct card_seen wire, span;
+
+    for (unsigned u = 0; u < sizeof(updates) / sizeof(updates[0]); ++u)
+        for (int reader = 0; reader < CARD_READERS; ++reader) {
+            card_reader_run((enum card_reader)reader, &updates[u], 0, &wire);
+            card_reader_run((enum card_reader)reader, &updates[u], 1, &span);
+            if (memcmp(&wire, &span, sizeof(wire)) != 0) {
+                fprintf(stderr, "card span reader %d, update %u: texels differ\n", reader, u);
+                abort();
+            }
+        }
+    printf("PASS: test_card_span_copies_follow_the_pages\n");
+}
+
+/* The pages hold the only new texels, so they are read back before the card
+ * gives them up: for another texture, or when the RasterIX platform goes. */
+static void test_card_span_survives_losing_the_pages(void)
+{
+    static const struct span_case whole = { 0x1907U, 256, 256, 0, 0, 256, 256, 0 };
+
+    for (int lost = 0; lost < 2; ++lost) {
+        MiniGLRixPlatform platform;
+        mw_ctx *c = span_context(&platform, lost ? 0U : 200U * MINIGL_RIX_TEXTURE_PAGE_BYTES);
+        const mw_texture *t;
+
+        span_define(c, 0x1907U, 256, 256);
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        span_apply(c, &whole, 1);
+        if (lost) {
+            minigl_raster_set_rix_platform(NULL);
+        } else {
+            /* Two more 256 x 256 chains of 86 pages do not fit beside it. */
+            for (uint32_t name = 20U; name < 22U; ++name) {
+                uint8_t *q = span_record(56U, 256U, 256U, name);
+
+                mw_put_be32(q, name);
+                mw_put_be32(q + 8, 0x1907U);
+                mw_put_be32(q + 12, 256U);
+                mw_put_be32(q + 16, 256U);
+                mw_put_be32(q + 20, 0x1907U);
+                mw_put_be32(q + 24, 0x8363U);
+                mw_put_be32(q + 28, 1U);
+                mw_put_be32(q + 52, 256U * 256U * 2U);
+                span_submit(c, MW_TEXTURE_IMAGE_RAW, 56U + 256U * 256U * 2U);
+            }
+        }
+        for (uint32_t y = 0; y < 256U; ++y)
+            for (uint32_t x = 0; x < 256U; ++x)
+                assert(span_copy_texel((uint16_t)x, (uint16_t)y) ==
+                       span_texel(span_pixel(2U, x, y)));
+        t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+        assert(t->pixels[0][255U * 256U + 255U] == span_texel(span_pixel(2U, 255U, 255U)));
+        span_context_end(c);
+    }
+    printf("PASS: test_card_span_survives_losing_the_pages\n");
+}
+
+/* Name 0 is a texture like any other to a span: the CPU samples what it
+ * wrote, with the pages there and after the RasterIX platform has gone. */
+static void test_card_span_default_texture(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    static uint8_t frames[2][WIDTH * HEIGHT * 4U];
+
+    s_span_tex = 0U;
+    for (int lost = 0; lost < 2; ++lost) {
+        for (int by_span = 0; by_span < 2; ++by_span) {
+            MiniGLRixPlatform platform;
+            mw_ctx *c = span_context(&platform, 0U);
+            const mw_texture *t;
+
+            span_define(c, 0x1907U, 64, 64);
+            span_draw(c);
+            span_submit(c, MW_PRESENT, 0U);
+            span_apply(c, &whole, by_span);
+            if (lost)
+                minigl_raster_set_rix_platform(NULL);
+            span_stipple(c);
+            minigl_raster_reset_frame_counters();
+            span_draw(c);
+            assert(minigl_raster_draws_software() != 0U);
+            span_submit(c, MW_PRESENT, 0U);
+            assert(mw_host_readback_rgba8(c, frames[by_span], sizeof(frames[0])) ==
+                   MW_STATUS_OK);
+            t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+            assert(t->pixels[0][63U * 64U + 63U] == span_texel(span_pixel(2U, 63U, 63U)));
+            span_context_end(c);
+        }
+        assert(memcmp(frames[0], frames[1], sizeof(frames[0])) == 0);
+    }
+    s_span_tex = 9U;
+    printf("PASS: test_card_span_default_texture\n");
+}
+
+/* A level above the base that was defined alone, as the sampled one, is one
+ * the rasterizer may have to be given again after an update of level 0: the
+ * update must not leave the draw to the CPU. */
+static void test_card_span_keeps_higher_levels(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+
+    for (int by_span = 0; by_span < 2; ++by_span) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        uint8_t *q;
+
+        /* Nothing sends the texture's parameters after level 0, which would
+         * give the rasterizer level 2 again. */
+        span_param(c, 0x2800U, 0x2600U);
+        span_param(c, 0x2801U, 0x2600U);
+        span_param(c, 0x813cU, 2U); /* GL_TEXTURE_BASE_LEVEL */
+        for (uint32_t level = 2U;; level = 0U) {
+            const uint32_t side = level == 2U ? 16U : 64U;
+
+            q = span_record(56U, side, side, 3U);
+            mw_put_be32(q, SPAN_TEX);
+            mw_put_be32(q + 4, level);
+            mw_put_be32(q + 8, 0x1907U);
+            mw_put_be32(q + 12, side);
+            mw_put_be32(q + 16, side);
+            mw_put_be32(q + 20, 0x1907U);
+            mw_put_be32(q + 24, 0x8363U);
+            mw_put_be32(q + 28, 1U);
+            mw_put_be32(q + 52, side * side * 2U);
+            span_submit(c, MW_TEXTURE_IMAGE_RAW, 56U + side * side * 2U);
+            if (level == 0U)
+                break;
+        }
+        span_apply(c, &whole, by_span);
+        minigl_raster_reset_frame_counters();
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        assert(c->error == 0U);
+        assert(minigl_raster_draws_software() == 0U);
+        assert(minigl_raster_draws_hardware() == 1U);
+        wrap_close(c);
+    }
+    printf("PASS: test_card_span_keeps_higher_levels\n");
+}
+
+/* Two contexts use one texture name.  A lookup in the first brings its copy
+ * up to date from its own pages, whichever context the rasterizer has. */
+static void test_card_span_rebuilds_against_its_context(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *a = span_context(&platform, 0U);
+    mw_ctx *b = mw_host_create(WIDTH, HEIGHT);
+    const mw_texture *t;
+    uint8_t *q;
+
+    assert(b != NULL);
+    span_define(a, 0x1907U, 64, 64);
+    span_define(b, 0x1907U, 64, 64);
+    q = span_record(60U, 64U, 64U, 7U);
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 16, 64U);
+    mw_put_be32(q + 20, 64U);
+    mw_put_be32(q + 24, 0x1907U);
+    mw_put_be32(q + 28, 0x8363U);
+    mw_put_be32(q + 32, 1U);
+    mw_put_be32(q + 56, 64U * 64U * 2U);
+    span_submit(b, MW_TEXTURE_SUB_RAW, 60U + 64U * 64U * 2U);
+    span_apply(a, &whole, 1);
+    span_param(b, 0x2800U, 0x2600U); /* b is current again */
+    t = mw_texmgr_find(&a->texmgr, SPAN_TEX);
+    for (uint32_t y = 0; y < 64U; ++y)
+        for (uint32_t x = 0; x < 64U; ++x)
+            assert(t->pixels[0][y * 64U + x] == span_texel(span_pixel(2U, x, y)));
+    t = mw_texmgr_find(&b->texmgr, SPAN_TEX);
+    assert(t->pixels[0][0] == span_texel(span_pixel(7U, 0U, 0U)));
+    mw_host_destroy(b);
+    span_context_end(a);
+    printf("PASS: test_card_span_rebuilds_against_its_context\n");
+}
+
 static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
 {
     uint8_t *q = s_span_packet + 24;
@@ -8554,11 +8988,12 @@ static void test_update_work_follows_rectangle(void)
         int chain; /* 1: mipmaps generated once, 2: generation still on */
         unsigned rix_cleans, rix_bytes;
     } cases[] = {
-        /* A whole level: its 64 pages. */
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 64, 131072 },
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 64, 131072 },
-        /* and the 21845 texels below it, when they are generated anew. */
-        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 90, 131072 + 43690 },
+        /* A whole level: its 64 pages in one call. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 0, 1, 131072 },
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 1, 1, 131072 },
+        /* and the 21845 texels of the 8 levels below it, when they are
+         * generated anew. */
+        { { 0x1907U, 256, 256, 0, 0, 256, 256, 0 }, 2, 9, 131072 + 43690 },
         /* 33 rows of 101 texels. */
         { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 0, 33, 6666 },
         { { 0x1907U, 256, 256, 17, 9, 101, 33, 0 }, 1, 33, 6666 },
@@ -9208,6 +9643,13 @@ int main(void)
     test_rasterix_cube_review_findings();
     test_texel_la88();
     test_rasterix_gl13_conformance_replay();
+    test_card_span_cleans_pages_in_one_range();
+    test_card_span_writes_pages_first();
+    test_card_span_copies_follow_the_pages();
+    test_card_span_survives_losing_the_pages();
+    test_card_span_default_texture();
+    test_card_span_keeps_higher_levels();
+    test_card_span_rebuilds_against_its_context();
     test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
