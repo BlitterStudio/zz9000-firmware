@@ -1310,7 +1310,7 @@ when packets or synchronous ops were processed in that window. The `[MGLP]`
 line has this layout (values omitted):
 
 ```
-[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
+[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= srest= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
 ```
 
 - Window counters: `MW_PRESENT` frames (`fr`), ring packets (`pk`),
@@ -1340,9 +1340,17 @@ line has this layout (values omitted):
   (RGB565/Z16 to RGBA8/Z24 target conversions), `tex` (texture uploads),
   `pres` (synchronous BLIT/CAPTURE op), `sdr` (waiting for a queued RasterIX
   frame), `scpy` (colour target copy or conversion into a P96 bitmap),
-  `sfli` (waiting for or publishing a P96 flip), `op` (other ops), `front`
-  (inside an ARM app's GL call, outside the other stages) and `idle`
-  (worker outside MiniGL work).
+  `sfli` (waiting for or publishing a P96 flip), `srest` (the rest of a wire
+  `MW_PRESENT_SPAN`), `op` (other ops), `front` (inside an ARM app's GL call,
+  outside the other stages) and `idle` (worker outside MiniGL work).
+- A wire `MW_PRESENT_SPAN` is split over four columns. `sdr` is the wait for
+  RasterIX to finish the presented frame (FIFO feeding done meanwhile stays in
+  `fifo` and `stall`). `scpy` is the cache invalidate of the frame, the copy or
+  conversion into the flip page or bitmap, and the cache clean of a bitmap.
+  `sfli` is choosing a flip page or settling the bitmap, the wait of a
+  synchronised present and the flip submit, which includes the cache clean of
+  the page. `srest` is what is left, so those four (with any feeding) are the
+  present's whole time.
 - `max` is the longest single packet.
 - The `feed` group counts RasterIX feed chunks by source (`svc` service,
   `deadline` scheduler, `park` parked app call, `swap`), feeds that found the

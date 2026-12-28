@@ -4131,7 +4131,9 @@ target_allocation_failed:
     }
 
     case MW_PRESENT_SPAN:
-        minigl_profile_push(MGLP_PRESENT);
+        /* The wire present's own stage: its wait, copy and flip are charged
+         * to sdr, scpy and sfli, so what stays here is the rest of it. */
+        minigl_profile_push(MGLP_SWAP_REST);
         if (mw_host_present_span(c, p, cmd->bytes) != MW_STATUS_OK)
             mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         else
@@ -5526,9 +5528,21 @@ static mw_blit_row_fn mw_blit_row_for(int source_rgb565, uint32_t format)
     return (source_rgb565 ? rows565 : rows_rgba)[format];
 }
 
+/* Waits until the frame to be read out is in memory and readable. */
+static int mw_blit_wait_source(mw_ctx *c, uint32_t latest)
+{
+    if (!c->color_rgb565[latest])
+        return minigl_raster_prepare_present();
+    if (c->color_direct[latest])
+        return mw_buffer_cpu_visible(c, latest);
+    return minigl_raster_wait_target((uintptr_t)c->color_buffers[latest]);
+}
+
+/* `present` charges the wait and the copy to the swap stages; a synchronous
+ * MW_BLIT stays in the op's own stage. */
 static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
                        uint8_t *span, uint32_t span_bytes,
-                       size_t *written_offset, size_t *written_bytes)
+                       size_t *written_offset, size_t *written_bytes, int present)
 {
     mw_span_request r;
     uint32_t status = mw_parse_span(p, bytes, span, span_bytes, &r);
@@ -5542,23 +5556,21 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
     /* Host requests bypass the per-command format sync. */
     mw_sync_active_format(c);
     uint32_t latest = c->state.target.latest;
+    if (present)
+        minigl_profile_push(MGLP_SWAP_DRAIN);
+    int ready = mw_blit_wait_source(c, latest);
+    if (present)
+        minigl_profile_pop();
+    if (!ready)
+        return MW_STATUS_FAILED;
+    if (present)
+        minigl_profile_push(MGLP_SWAP_COPY);
     /* RasterIX wrote this frame past the caches, and reading the end of the
      * buffer before it can have prefetched its first lines. Invalidate the
      * presented buffer, which MW_PRESENT has already unbound. */
-    if (!c->color_rgb565[latest]) {
-        if (!minigl_raster_prepare_present())
-            return MW_STATUS_FAILED;
-    } else {
-        if (c->color_direct[latest]) {
-            if (!mw_buffer_cpu_visible(c, latest))
-                return MW_STATUS_FAILED;
-        } else {
-            uintptr_t address = (uintptr_t)c->color_buffers[latest];
-            if (!minigl_raster_wait_target(address))
-                return MW_STATUS_FAILED;
-            minigl_platform_cache_invalidate(NULL, address, (size_t)c->width * c->height * 2U);
-        }
-    }
+    if (c->color_rgb565[latest] && !c->color_direct[latest])
+        minigl_platform_cache_invalidate(NULL, (uintptr_t)c->color_buffers[latest],
+                                         (size_t)c->width * c->height * 2U);
     /* The latest buffer may keep the GPU layout while the active one was
      * already converted (or vice versa); follow the buffer, not the live
      * raster target. */
@@ -5570,8 +5582,11 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
      * double-flipped RasterIX frames. */
     source_bottom_up = 0;
     src_buf = c->color_buffers[c->state.target.latest];
-    if (!src_buf)
+    if (!src_buf) {
+        if (present)
+            minigl_profile_pop();
         return MW_STATUS_FAILED;
+    }
     if (r.format == 1U)
         mw_refresh_presented_clut(c);
 
@@ -5701,6 +5716,8 @@ static uint32_t mw_blit(mw_ctx *c, const uint8_t *p, uint32_t bytes,
         }
     }
 
+    if (present)
+        minigl_profile_pop();
     if (written_offset)
         *written_offset = clean_offset;
     if (written_bytes)
@@ -5761,26 +5778,32 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
     {
         size_t written_offset = 0U, written_bytes = 0U;
 
+        minigl_profile_push(MGLP_SWAP_FLIP);
         if (request_bytes >= 40U &&
             mw_present_covers_screen(c, payload, span_bytes))
             page = minigl_platform_flip_begin(arm, mw_be32(payload + 8),
                                               c->state.target.present_height);
         else
             minigl_platform_flip_settle(arm, span_bytes);
+        minigl_profile_pop();
         if (page != 0U)
             span = (uint8_t *)(uintptr_t)page;
         status = mw_blit(c, payload, request_bytes, span, span_bytes,
-                         &written_offset, &written_bytes);
+                         &written_offset, &written_bytes, 1);
         if (page != 0U) {
             if (status == MW_STATUS_OK) {
+                minigl_profile_push(MGLP_SWAP_FLIP);
                 if (mw_be32(payload) & MW_PRESENT_SPAN_SYNC)
                     minigl_platform_flip_wait_shown();
                 minigl_platform_flip_submit(page);
+                minigl_profile_pop();
             }
         } else if (status == MW_STATUS_OK && written_bytes != 0U) {
+            minigl_profile_push(MGLP_SWAP_COPY);
             minigl_platform_cache_clean(NULL, (uintptr_t)span + written_offset,
                                         written_bytes);
             minigl_platform_barrier(NULL);
+            minigl_profile_pop();
         }
     }
     return status;
@@ -6101,7 +6124,7 @@ uint32_t mw_host_request(mw_ctx *c, const uint8_t *request, uint32_t bytes,
 
     if (id == MW_BLIT) {
         uint32_t status = mw_blit(c, request, bytes, reply, reply_capacity,
-                                  NULL, NULL);
+                                  NULL, NULL, 0);
         if (status == MW_STATUS_OK && reply_bytes)
             *reply_bytes = reply_capacity;
         return status;

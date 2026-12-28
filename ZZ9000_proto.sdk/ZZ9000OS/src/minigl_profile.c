@@ -378,10 +378,10 @@ void minigl_profile_report(void)
     uint32_t divisor;
     static const char *const names[MGLP_STAGES] = {
         " idle=", " parse=", " geom=", " cpu=", " emit=", " fifo=", " stall=",
-        " fence=", " tgt=", " tex=", " pres=", " sdr=", " scpy=", " sfli=", " op=",
-        " front="
+        " fence=", " tgt=", " tex=", " pres=", " sdr=", " scpy=", " sfli=", " srest=",
+        " op=", " front="
     };
-    static char line[1024];
+    static char line[1152];
     const uint32_t *n = g_minigl_profile_counts;
     uint64_t print_start;
     uint32_t window;

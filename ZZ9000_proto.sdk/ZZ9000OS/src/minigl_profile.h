@@ -38,6 +38,7 @@ typedef enum {
     MGLP_SWAP_DRAIN,/* waiting for a queued RasterIX frame */
     MGLP_SWAP_COPY, /* colour target copy/conversion into a P96 bitmap */
     MGLP_SWAP_FLIP, /* waiting for a P96 flip slot (or publishing a flip) */
+    MGLP_SWAP_REST, /* a wire present outside the three swap stages above */
     MGLP_OP,        /* other synchronous ops (create, readback, request) */
     MGLP_FRONT,     /* inside an ARM app's GL call, outside every stage above */
     MGLP_STAGES

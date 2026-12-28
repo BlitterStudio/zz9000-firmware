@@ -140,8 +140,34 @@ static void test_feed_step_cost_per_frame(void)
     assert(strstr(report, "steps=6600 step-rd=32 step-inv=2") != NULL);
 }
 
+/* A wire present is split over four columns; each keeps its own time, and the
+ * remainder is not folded into the synchronous BLIT column. */
+static void test_present_split_columns(void)
+{
+    reset_profile(RIX_DRV_VERSION_BUSY_CYCLES, 0U);
+    minigl_profile_packet_begin();
+    minigl_profile_push(MGLP_SWAP_REST);
+    now_us += 500U;
+    minigl_profile_push(MGLP_SWAP_DRAIN);
+    now_us += 9000U;
+    minigl_profile_pop();
+    minigl_profile_push(MGLP_SWAP_COPY);
+    now_us += 3700U;
+    minigl_profile_pop();
+    minigl_profile_push(MGLP_SWAP_FLIP);
+    now_us += 200U;
+    minigl_profile_pop();
+    now_us += 300U;
+    minigl_profile_pop();
+    minigl_profile_packet_end(64U, 2U);
+    now_us += 5000000U;
+    minigl_profile_report();
+    assert(strstr(report, " pres=0.0 sdr=9.0 scpy=3.7 sfli=0.2 srest=0.8 op=0.0 "));
+}
+
 int main(void)
 {
+    test_present_split_columns();
     test_busy_csr_abi_gating();
     test_busy_percentage_and_counter_wrap();
     test_feed_full_empty_and_retry_counters();
