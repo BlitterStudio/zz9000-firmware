@@ -38,6 +38,7 @@ typedef enum {
     MGLP_SWAP_DRAIN,/* waiting for a queued RasterIX frame */
     MGLP_SWAP_COPY, /* colour target copy/conversion into a P96 bitmap */
     MGLP_SWAP_FLIP, /* waiting for a P96 flip slot (or publishing a flip) */
+    MGLP_SWAP_REST, /* a wire present outside the three swap stages above */
     MGLP_OP,        /* other synchronous ops (create, readback, request) */
     MGLP_FRONT,     /* inside an ARM app's GL call, outside every stage above */
     MGLP_STAGES
@@ -73,6 +74,16 @@ typedef enum {
     MGLP_N_DRAW_CACHE_STORES,
     MGLP_N_DRAW_CACHE_HITS,
     MGLP_N_DRAW_CACHE_REPLAY_BYTES,
+    MGLP_N_DEFERRED,      /* presents left pending (MW_PRESENT_SPAN_DEFER) */
+    MGLP_N_FORCED_PRESENT, /* ... then waited for, by mw_present_cause */
+    MGLP_N_FORCED_SYNC,
+    MGLP_N_FORCED_COMMAND,
+    MGLP_N_FORCED_CONTEXT,
+    MGLP_N_FORCED_US,     /* microseconds blocked in those */
+    MGLP_N_DEFER_LAG_US,  /* microseconds from record to the start of the copy */
+    MGLP_N_DEFER_LAG_SAMPLES, /* ... summed over this many copies */
+    MGLP_N_COW,           /* textures copied because a queued draw samples them */
+    MGLP_N_COW_BYTES,
     MGLP_COUNTERS
 } MiniGLProfileCounter;
 

@@ -140,8 +140,59 @@ static void test_feed_step_cost_per_frame(void)
     assert(strstr(report, "steps=6600 step-rd=32 step-inv=2") != NULL);
 }
 
+/* A wire present is split over four columns; each keeps its own time, and the
+ * remainder is not folded into the synchronous BLIT column. */
+static void test_present_split_columns(void)
+{
+    reset_profile(RIX_DRV_VERSION_BUSY_CYCLES, 0U);
+    minigl_profile_packet_begin();
+    minigl_profile_push(MGLP_SWAP_REST);
+    now_us += 500U;
+    minigl_profile_push(MGLP_SWAP_DRAIN);
+    now_us += 9000U;
+    minigl_profile_pop();
+    minigl_profile_push(MGLP_SWAP_COPY);
+    now_us += 3700U;
+    minigl_profile_pop();
+    minigl_profile_push(MGLP_SWAP_FLIP);
+    now_us += 200U;
+    minigl_profile_pop();
+    now_us += 300U;
+    minigl_profile_pop();
+    minigl_profile_packet_end(64U, 2U);
+    now_us += 5000000U;
+    minigl_profile_report();
+    assert(strstr(report, " pres=0.0 sdr=9.0 scpy=3.7 sfli=0.2 srest=0.8 op=0.0 "));
+}
+
+/* The deferred present's counters: how many were left pending, why some were
+ * waited for, the time blocked per frame, the time to the copy per copy that
+ * started in the window (a present recorded in one window may be copied in the
+ * next), and the textures copied. */
+static void test_deferred_present_fields(void)
+{
+    reset_profile(RIX_DRV_VERSION_BUSY_CYCLES, 0U);
+    minigl_profile_count(MGLP_N_FRAMES, 4U);
+    minigl_profile_count(MGLP_N_COW, 3U);
+    minigl_profile_count(MGLP_N_COW_BYTES, 8192U);
+    minigl_profile_count(MGLP_N_DEFERRED, 4U);
+    minigl_profile_count(MGLP_N_FORCED_PRESENT, 1U);
+    minigl_profile_count(MGLP_N_FORCED_SYNC, 2U);
+    minigl_profile_count(MGLP_N_FORCED_COMMAND, 3U);
+    minigl_profile_count(MGLP_N_FORCED_CONTEXT, 4U);
+    minigl_profile_count(MGLP_N_FORCED_US, 10000U);
+    minigl_profile_count(MGLP_N_DEFER_LAG_US, 19000U);
+    minigl_profile_count(MGLP_N_DEFER_LAG_SAMPLES, 2U);
+    emit_packet();
+    now_us = 5000000U;
+    minigl_profile_report();
+    assert(strstr(report, " cow=3/8 dp=4 dfc=1/2/3/4 dfw=2.5 dlag=9.5 "));
+}
+
 int main(void)
 {
+    test_present_split_columns();
+    test_deferred_present_fields();
     test_busy_csr_abi_gating();
     test_busy_percentage_and_counter_wrap();
     test_feed_full_empty_and_retry_counters();

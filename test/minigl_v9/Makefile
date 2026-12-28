@@ -15,7 +15,8 @@ POOL_OBJS := $(addprefix pool_,$(MW_OBJS)) pool_card_pool.o \
 
 TESTS := test_mw_validate test_mw_state test_mw_draw test_mw_texture test_mw_host_api \
          test_mw_card_pool test_mw_rasterix_mapper test_mw_transport_guard test_mw_gl13 \
-         test_mw_frames test_mw_features test_mw_card_texture
+         test_mw_frames test_mw_features test_mw_card_texture \
+         test_mw_present_defer
 
 .PHONY: all test asan clean
 
@@ -33,6 +34,7 @@ test: all
 	./test_mw_frames
 	./test_mw_features
 	./test_mw_card_texture
+	./test_mw_present_defer
 	./test_mw_rasterix_mapper
 
 test_mw_gl13: test_mw_gl13.c libmw_host.a
@@ -46,6 +48,16 @@ test_mw_features: test_mw_features.c libmw_host.a
 
 test_mw_card_texture: test_mw_card_texture.c libmw_host.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ -lm -o $@
+
+# The deferred present suite counts in mw_ctx.c, so it builds that file and the
+# profiler with the counters on.  It supplies its own clock, and the capability
+# follows the card having RasterIX, which the host build lacks.
+PRESENT_OBJS := present_mw_ctx.o present_minigl_profile.o
+$(PRESENT_OBJS): present_%.o: $(MINIGL_MODULE_BACKEND)/%.c
+	$(CC) $(CPPFLAGS) -DMINIGL_PROFILE_TEST $(CFLAGS) -c $< -o $@
+test_mw_present_defer: test_mw_present_defer.c $(PRESENT_OBJS) libmw_host.a
+	$(CC) $(CPPFLAGS) -DMINIGL_PROFILE_TEST $(CFLAGS) $^ -lm \
+		-Wl,--allow-multiple-definition -Wl,--wrap=minigl_platform_has_rasterix -o $@
 
 asan: CFLAGS += -fsanitize=address,undefined -g
 asan: clean test

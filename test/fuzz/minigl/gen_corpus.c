@@ -493,6 +493,13 @@ int main(void)
     size = pb_finish(&b);
     write_to_both("seed_present_span.bin", b.buf, size);
 
+    /* 18b. The same with the slot released before the present. */
+    pb_init(&b, 16, 16);
+    mw_put_be32(payload, MW_BLIT | MW_PRESENT_SPAN_DEFER);
+    pb_add_cmd(&b, MW_PRESENT_SPAN, payload, 48);
+    size = pb_finish(&b);
+    write_to_both("seed_present_span_defer.bin", b.buf, size);
+
     /* 19. Multi-command frame sequence: CLEAR + DRAW + PRESENT */
     pb_init(&b, 16, 16);
     memset(payload, 0, 24);

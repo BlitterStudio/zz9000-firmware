@@ -162,6 +162,9 @@ Probe the SDK registers before acquiring the module:
      as well.
    - Bit 30 (`MW_CAP_LIVENESS`): the card advances the liveness value and
      claims Op 6 as [section 8.4](#84-busy-or-stopped) says.
+   - Bit 31 (`MW_CAP_PRESENT_DEFER`) allows `MW_PRESENT_SPAN_DEFER` in
+     `MW_PRESENT_SPAN`, see [Deferred present](#deferred-present). The card
+     publishes it only with RasterIX.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -242,8 +245,8 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t magic;              /* 0x4D474C39 ('MGL9') */
     uint16_t transport_version;  /* Transport revision (1) */
     uint16_t wire_version;       /* Wire protocol version (9) */
-    uint32_t consumer_seq;       /* Retired packet sequence */
-    uint32_t completion_fence;   /* Completed frame/draw fence */
+    uint32_t consumer_seq;       /* Released packets: slot free, status valid */
+    uint32_t completion_fence;   /* Packets whose work is done */
     uint32_t slot_capacity;      /* Maximum packet size from descriptor */
     uint32_t slot_count;         /* Number of packet slots from descriptor */
     uint32_t firmware_heartbeat; /* Incremented by Core 1 service loop */
@@ -420,7 +423,8 @@ fill one while the ARM consumes the other:
      - Executes the commands (transform, RasterIX rendering, state updates).
      - Writes `slot_status[i]` before incrementing `consumer_seq`. The
        host collects the result for that handle before reusing the entry.
-     - Updates `g_ctrl->completion_fence`.
+     - Updates `g_ctrl->completion_fence`, at once unless the packet left a
+       [deferred present](#deferred-present) pending.
 
    The window is a raw host-visible heap allocation, so its control memory
    can hold stale data. Stale memory that reads as
@@ -435,7 +439,8 @@ fill one while the ARM consumes the other:
    - Absorbing re-init: `mw_service_init` (core-1 start or restart,
      transport reset) sets `consumer_seq = producer_seq` and completes a
      pending synchronous op with `CONTEXT_LOST`, so retired slots are never
-     replayed as a backlog.
+     replayed as a backlog. It forgets a pending deferred present without
+     writing card memory.
    - Bounded drain: one `mw_service_poll` call drains at most 64 ring
      packets. A gap larger than 1024 packets is treated as destroyed control
      memory and resynchronized (`consumer_seq = producer_seq`) in one step;
@@ -495,6 +500,10 @@ it does not wait for that packet's rendering fence.
    - After a card reset it returns `0xfffffffc` (`CONTEXT_LOST`).
 2. Retired (the fence advances later). Core 1 and RasterIX render
    asynchronously.
+   - `consumer_seq` says that a slot is free and its `slot_status` is valid;
+     `completion_fence` says that the packet's work is done. The two move
+     together, except for a [deferred present](#deferred-present), where the
+     fence follows the present.
    - With the `MW_PRESENT_SPAN` capability negotiated, the 68k returns after
      the packet is accepted, not after the RasterIX fence or the P96 write.
      One packet-owned presentation is in flight by default. The library
@@ -559,12 +568,61 @@ When capability bit 20 is negotiated, `MGLSwitchDisplay` places
 `MW_PRESENT_SPAN` immediately after `MW_PRESENT` in the submitted ring packet.
 Its payload is the complete `MW_BLIT` request (format, pitch, origin and
 clip rects), followed by the board-relative P96 destination offset and its
-validated span length. The worker executes it in packet order, so the
-destination description remains owned by the slot until `completion_fence`
-retires that packet. It writes directly to card VRAM; no reply buffer or Op 6
-handshake is involved. The worker flushes the completed span before publishing
-its fence. Unsupported, clipped, non-card, or unaligned targets retain the
-synchronous Op 6/readback fallbacks.
+validated span length. The worker executes it in packet order. Without
+[deferred present](#deferred-present) the slot, and the destination
+description in it, stay the card's until the packet is retired. The present
+writes directly to card VRAM; no reply buffer or Op 6 handshake is involved.
+The worker flushes the completed span before publishing its fence.
+Unsupported, clipped, non-card, or unaligned targets retain the synchronous
+Op 6/readback fallbacks. A present that fails sets the context's GL error;
+the packet's status does not report it.
+
+#### Deferred present
+
+With capability bit 31 (`MW_CAP_PRESENT_DEFER`) a library may set bit 30
+(`MW_PRESENT_SPAN_DEFER`) in the first payload word of `MW_PRESENT_SPAN`,
+beside `MW_PRESENT_SPAN_SYNC`. It means: the slot of this packet may be
+released before its fence, and the library waits on the fence for the
+present. A library must not set it without the capability, since older
+firmware rejects the packet.
+
+For a flagged present the card copies the request out of the slot, finishes
+the rest of the packet and writes `slot_status` and `consumer_seq`. It does
+not wait for RasterIX: it goes on to the next packets and runs the present
+once the frame is finished, looking about every 0.2 ms between commands,
+after each packet and in every idle poll. Then it writes `completion_fence`.
+While a present is pending, `completion_fence` stays before its packet,
+however many packets are released after it. At most one present is pending,
+and the destination description no longer belongs to the slot. The worker
+keeps polling and does not park while one is pending.
+
+The present runs inside its packet as if unflagged, with both counters moving
+together, when it sets `MW_PRESENT_SPAN_SYNC`, when the context has one
+buffer, draws to the front buffer or has a framebuffer object bound, when the
+frame is not a RasterIX RGB565 buffer that `MW_PRESENT` has just swapped out,
+or when the request or its span is invalid.
+
+Later commands run while the present is pending only if they can't change
+what it shows or where it goes: state other than a change of draw buffer,
+texture and colour table updates, and draws and clears, which go to the back
+buffer. A texture change that a pending frame samples goes to a copy of the
+texture, or waits for the engine when there is no page for one. Any other
+command waits for the frame and runs the present first, as do a synchronous
+op, another context taking the rasterizer and the destruction of the context.
+A ring packet of another context stays queued until the present has run, and
+so does a wire `CREATE`. A rejected packet runs nothing and is released with
+its status while the present stays pending. When the other context is an ARM
+app, its wait can park, and a forced stop can end the app there: the present
+then stays pending and the worker runs it.
+
+A card reset, a transport reset or unbind, a ring resynchronization, a stopped
+engine and a module unload drop the pending present without writing card
+memory. A failed engine, and a frame still unfinished 3 s after the packet,
+end in a wait that fails: the context gets a GL error, nothing is written and
+the fence advances.
+
+`glFinish`, readback, capture and destruction wait on `completion_fence` or
+on a synchronous op, so they see the present done.
 
 #### Page flipping on a Picasso96 screen
 
@@ -1310,7 +1368,7 @@ when packets or synchronous ops were processed in that window. The `[MGLP]`
 line has this layout (values omitted):
 
 ```
-[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
+[MGLP] <window>s fr= pk= op= ap= kB= cmd= tri= cull= hw= sw= fb= fw= sub= fp= tx= up= ub= pin= ev= cow=<n>/<kB> dp= dfc=<a>/<b>/<c>/<d> dfw= dlag= fbk=<reason>:<draws>/<triangles>,... | parse= geom= g_conv= g_clip= g_setup= g_rec= cpu= emit= fifo= stall= fence= tgt= tex= pres= sdr= scpy= sfli= srest= op= front= idle= | max= | feed svc= deadline= park= swap= empty= full= retry= tse= tpoe= dma= qhi= dwake= steps= step-rd= step-inv= wait-ring=<n>/<ms>ms wait-drain= wait-target= wait-tex= busy= | hw st= pgw= ar= aw= sbusy=<%> stall=<%> rd= vac= n=
 ```
 
 - Window counters: `MW_PRESENT` frames (`fr`), ring packets (`pk`),
@@ -1326,8 +1384,15 @@ line has this layout (values omitted):
   sub-rectangles written to RasterIX memory (`up`, including re-uploads
   after eviction), kilobytes written to those pages (`ub`), uploads that had
   to drain RasterIX because the texture was still queued for drawing
-  (`pin`), textures evicted from the RasterIX pool (`ev`), and the
-  per-reason CPU fallback histogram (`fbk=reason:draws/triangles,...`).
+  (`pin`), textures evicted from the RasterIX pool (`ev`), textures copied
+  because a queued draw still sampled them and their kilobytes (`cow`), and
+  the per-reason CPU fallback histogram (`fbk=reason:draws/triangles,...`).
+- [Deferred presents](#deferred-present): `dp` presents left pending, `dfc`
+  those that were then waited for, by cause (the next present; `glFinish` or a
+  synchronous op; another command; another context, create or destroy), `dfw`
+  the milliseconds per frame blocked in those waits, and `dlag` the average
+  milliseconds from leaving a present pending to the start of its copy, over
+  the copies that started in the window.
 - Stage columns are milliseconds per frame. Without `MW_PRESENT` frames in
   the window they are per ring packet, and window totals when no packet
   arrived either. Each region charges only its own time: `parse` (validate,
@@ -1340,9 +1405,18 @@ line has this layout (values omitted):
   (RGB565/Z16 to RGBA8/Z24 target conversions), `tex` (texture uploads),
   `pres` (synchronous BLIT/CAPTURE op), `sdr` (waiting for a queued RasterIX
   frame), `scpy` (colour target copy or conversion into a P96 bitmap),
-  `sfli` (waiting for or publishing a P96 flip), `op` (other ops), `front`
-  (inside an ARM app's GL call, outside the other stages) and `idle`
-  (worker outside MiniGL work).
+  `sfli` (waiting for or publishing a P96 flip), `srest` (the rest of a wire
+  `MW_PRESENT_SPAN`), `op` (other ops), `front` (inside an ARM app's GL call,
+  outside the other stages) and `idle` (worker outside MiniGL work).
+- A wire `MW_PRESENT_SPAN` is split over four columns. `sdr` is the wait for
+  RasterIX to finish the presented frame (FIFO feeding done meanwhile stays in
+  `fifo` and `stall`). `scpy` is the cache invalidate of the frame, the copy or
+  conversion into the flip page or bitmap, and the cache clean of a bitmap.
+  `sfli` is choosing a flip page or settling the bitmap, the wait of a
+  synchronised present and the flip submit, which includes the cache clean of
+  the page. `srest` is what is left, so those four (with any feeding) are the
+  present's whole time. A deferred present has the same columns, and `sdr`
+  holds only what it still had to wait.
 - `max` is the longest single packet.
 - The `feed` group counts RasterIX feed chunks by source (`svc` service,
   `deadline` scheduler, `park` parked app call, `swap`), feeds that found the

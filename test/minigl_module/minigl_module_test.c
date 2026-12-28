@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -786,8 +787,17 @@ static void test_mailbox_vblank(void)
     display_front = mailbox_pending;
     mailbox_pending = 0U;
 }
+/* Set for one parked wait: the app's stack is thrown away there, as a forced
+ * stop does. */
+static jmp_buf g_abandon;
+static int g_abandon_on_yield;
+
 void zzapp_host_yield_wait(void)
 {
+    if (g_abandon_on_yield) {
+        g_abandon_on_yield = 0;
+        longjmp(g_abandon, 1);
+    }
     ++wait_yields;
     flip_idle = 1;
     now_us += g_yield_advance_us;
@@ -3601,6 +3611,80 @@ static void test_wire_switch(const zzm_minigl_ops_v1_t *ops, void *context,
     assert(!test_card_pool_holds(page[survivor]));
 }
 
+/* A bound ARM app's glFinish takes the rasterizer while a 68k program's
+ * deferred present is pending: it waits for the frame on the app's stack,
+ * where a forced stop can throw it away. The present must survive that. */
+static void test_app_stopped_in_a_forced_present(const zzm_minigl_ops_v1_t *ops,
+                                                 void *context,
+                                                 const ZZ9KMiniGLTransportDescriptor *desc)
+{
+    const zzm_minigl_wire_open_t small = { 64U, 48U, 0U };
+    /* Red frame, swap, deferred present; then a green clear of the back
+     * buffer, which may run while the present is pending. */
+    static const uint32_t frame[] = {
+        MW_MAGIC, MW_VERSION, 0U, 4U,
+        MW_CLEAR, 24U, 1U, 0x3f800000U, 0U, 0U, 0x3f800000U, 0x3f800000U,
+        MW_PRESENT, 0U,
+        MW_PRESENT_SPAN, 48U, MW_BLIT | MW_PRESENT_SPAN_DEFER, 4U, 128U, 0U, 0U, 1U,
+        0U, 0U, 64U, 48U, 0x20000U, 6144U,
+        MW_CLEAR, 24U, 1U, 0U, 0x3f800000U, 0U, 0x3f800000U, 0x3f800000U
+    };
+    static uint8_t vram[0x30000];
+    volatile ZZ9KMiniGLControlBlockV9 *ctrl =
+        (volatile ZZ9KMiniGLControlBlockV9 *)(void *)(desc->window_address + desc->ctrl_offset);
+    uint8_t packet[sizeof(frame)];
+    uint8_t clear[48];
+    const void *gl = NULL;
+    uint32_t handle = 0U;
+    mw_ctx *wire;
+    unsigned i;
+
+    ops->app_unbind(context);
+    ops->app_reclaim(context, 1U);
+    assert(minigl_platform_set_graphics(&test_rix_service, &graphics_caps,
+                                        ZZM_MODULE_OWNER(ZZM_MODULE_MINIGL)));
+    assert(ops->app_bind(context, 1U, &gl) == 0 && gl != NULL);
+    assert(ops->open_68k(context, &small, &handle));
+    wire = mw_service_test_context(handle);
+    assert(wire != NULL);
+    write_clear_packet(clear);
+    wire_slot(desc, wire, clear, sizeof(clear));
+    mw_host_set_present_vram(vram, 0x01000000U);
+    memset(vram, 0xa5, sizeof(vram));
+    for (i = 0U; i < sizeof(frame) / sizeof(frame[0]); ++i)
+        mw_put_be32(packet + i * 4U, frame[i]);
+    mw_put_be32(packet + 8, sizeof(packet));
+    g_fetch_hold = 1;
+    g_fetch_wedged = 0;
+    g_fetch_release_us = ~(uint64_t)0;
+    wire_slot(desc, wire, packet, sizeof(packet));
+    assert(mw_host_present_pending() && vram[0x20000] == 0xa5U);
+
+    g_abandon_on_yield = 1;
+    if (setjmp(g_abandon) == 0) {
+        ((const aar_gl *)gl)->Finish();
+        assert(!"the app was not stopped while it waited");
+    }
+    g_in_gl_call = 0;
+    assert(mw_host_present_pending());
+    assert(wire->state.target.latest == wire->state.target.back);
+    ops->app_reclaim(context, 1U);
+    /* No further traffic: the worker alone has to find and run it. */
+    assert(mw_host_present_pending() && zzm_minigl_has_work());
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    (void)zzm_minigl_service_tick(0);
+    assert(!mw_host_present_pending() && !wire->error);
+    /* The mock engine writes the clear colour into the first pixel only; the
+     * rest of the frame shows that the whole span was copied over. */
+    assert(vram[0x20000] == 0x00U && vram[0x20001] == 0xf8U);
+    assert(vram[0x20000 + 6142] == 0x00U && vram[0x20000 + 6143] == 0x00U);
+    assert(mw_wire_ld32(&ctrl->completion_fence) == mw_wire_ld32(&ctrl->consumer_seq));
+    ops->close_68k(context, handle);
+    mw_host_set_present_vram(NULL, desc->vram_limit_arm);
+    assert(ops->app_bind(context, 1U, &gl) == 0 && gl != NULL);
+}
+
 /* A synchronous request with a span of card memory at `arm`. */
 static uint32_t wire_span_op(const ZZ9KMiniGLTransportDescriptor *desc, const mw_ctx *wire,
                              const uint32_t *words, unsigned count, uint32_t arm,
@@ -4601,6 +4685,7 @@ int main(int argc, char **argv)
         assert(ops->app_bind(context, 1U, &gl) == 0 && gl != NULL);
         test_wire_switch(ops, context, &desc, 1U);
         test_card_source_refresh(ops, context, &desc);
+        test_app_stopped_in_a_forced_present(ops, context, &desc);
     }
     {
         /* Worker context cannot park.  A wire present, span and sync still

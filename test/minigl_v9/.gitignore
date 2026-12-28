@@ -13,3 +13,4 @@ test_mw_gl13
 test_mw_frames
 test_mw_features
 test_mw_card_texture
+test_mw_present_defer

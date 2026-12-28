@@ -2687,6 +2687,8 @@ static MiniGLRixTexture *backend_clone_texture(MiniGLRixBackend *backend,
                 (size_t)copy->first_page * MINIGL_RIX_TEXTURE_PAGE_BYTES), bytes);
     source->deleted = 1U;
     backend_touch_texture(backend, copy);
+    minigl_profile_count(MGLP_N_COW, 1U);
+    minigl_profile_count(MGLP_N_COW_BYTES, (uint32_t)bytes);
     return copy;
 }
 
