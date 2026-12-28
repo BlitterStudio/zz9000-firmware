@@ -39,6 +39,8 @@ extern "C" {
  * long as it moves, and it claims every Op 6 before it touches the memory the
  * request names, unless the host has withdrawn the op. */
 #define MW_CAP_LIVENESS              (1U << 30)
+/* MW_PRESENT_SPAN honours MW_PRESENT_SPAN_DEFER. */
+#define MW_CAP_PRESENT_DEFER         (1U << 31)
 #define MW_ACTIVE_SLOT_MAPPED        (1U << 31)
 
 #define MW_DEFAULT_SLOT_CAPACITY_Z3 (256U * 1024U)

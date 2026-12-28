@@ -59,6 +59,21 @@ void mw_host_set_present_vram(uint8_t *base, uint32_t limit_arm);
 /* Executes a capability-gated direct-card presentation embedded in a packet. */
 uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
 
+/* The ring service's mw_host_submit_report(): an eligible MW_PRESENT_SPAN
+ * carrying MW_PRESENT_SPAN_DEFER is copied and left pending instead of run.
+ * Anything that could tell the difference runs it first: a later command of
+ * the context that is not on the short list in mw_ctx.c, another context
+ * taking the rasterizer, and destroy. */
+uint32_t mw_host_submit_ring(mw_ctx *c, const uint8_t *packet, uint32_t bytes,
+                             uint32_t *failed_opcode);
+/* Runs the pending present, if there is one; a failure is its context's GL
+ * error. */
+void mw_host_present_complete(void);
+/* Forgets it without writing card memory: reset, transport teardown and a
+ * stopped engine. */
+void mw_host_present_drop(void);
+int mw_host_present_pending(void);
+
 /* Reads back latest presented frame as top-row-first RGBA8. */
 uint32_t mw_host_readback_rgba8(mw_ctx *c, uint8_t *out, uint32_t capacity);
 /* Reads rows [first_row, first_row + row_count) of the latest frame as

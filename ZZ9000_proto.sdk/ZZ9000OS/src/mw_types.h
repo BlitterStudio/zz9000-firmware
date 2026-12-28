@@ -141,6 +141,13 @@
 /* In the first payload word, with MW_CAP_PRESENT_SYNC: show the frame for at
  * least one refresh. */
 #define MW_PRESENT_SPAN_SYNC        (1UL << 31)
+/* In the same word, with MW_CAP_PRESENT_DEFER: the host accepts that the
+ * packet's slot is released before its fence, and waits on the fence for the
+ * present. */
+#define MW_PRESENT_SPAN_DEFER       (1UL << 30)
+/* The longest MW_PRESENT_SPAN payload: the MW_BLIT request with all its clip
+ * rectangles, the card offset and the span length. */
+#define MW_PRESENT_SPAN_MAX_BYTES   (32U + 16U * MW_BLIT_MAX_RECTS)
 /* Context handle, slot, incarnation, then an indexed packed draw. A replay
  * carries only its current header and constants, a store also its geometry. */
 #define MW_DRAW_CACHE_INDEXED       52UL

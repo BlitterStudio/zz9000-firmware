@@ -7,6 +7,7 @@
 #include "minigl_raster.h"
 #include "minigl_profile.h"
 #include "mw_service.h"
+#include "mw_host.h"
 #include "zzapp_services.h"
 #include "zzm_minigl_host.h"
 #include "zzm_runtime.h"
@@ -232,6 +233,8 @@ static void minigl_fini(void *context)
 {
     minigl_module_context_t *module = context;
 
+    /* Unload writes no card memory, whatever the teardown below activates. */
+    mw_host_present_drop();
     if (minigl_raster_work_outstanding()) {
         uint32_t bound = 100000U;
         /* Unload waits for the buffers back: a PARKED step polls fences. */

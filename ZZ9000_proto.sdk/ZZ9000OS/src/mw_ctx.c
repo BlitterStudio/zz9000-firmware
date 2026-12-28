@@ -415,6 +415,20 @@ static void mw_context_free(mw_ctx *c, void *memory, uint32_t *address);
 /* Only this context may have recorded or submitted RasterIX work. */
 static mw_ctx *g_raster_context;
 static mw_ctx *g_active_contexts;
+/* The one present the ring service may release its slot for before running it
+ * (MW_PRESENT_SPAN_DEFER).  The request is a copy, because the slot is the
+ * host's again; `source` is the buffer it shows, because a later clear or
+ * draw moves `latest` to the back buffer. */
+static struct {
+    mw_ctx *c; /* NULL: nothing pending */
+    uint32_t source;
+    uint32_t bytes;
+    uint8_t request[MW_PRESENT_SPAN_MAX_BYTES];
+} g_present;
+/* Set while mw_host_submit_ring() runs: only its caller completes. */
+static int g_present_may_defer;
+static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
+static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes);
 static void mw_rix_quarantine(mw_ctx *c);
 static int mw_ctx_replace_rix_target(void *context, MiniGLRasterBuffers *replacement);
 static int mw_ctx_cpu_fallback_target(void *context, const MiniGLRasterBuffers *source,
@@ -1297,8 +1311,11 @@ uint32_t mw_rix_quarantine_count(void)
 
 int mw_rix_abort_engines(void)
 {
-    int finished = mw_rix_drain_committed();
+    int finished;
     int stopped = 1;
+
+    mw_host_present_drop();
+    finished = mw_rix_drain_committed();
 
 #if defined(MINIGL_RASTERIX) && defined(__arm__) && !defined(MINIGL_HOST_TEST) && !defined(MINIGL_MODULE)
 #if MINIGL_RIX_DMA
@@ -1383,10 +1400,14 @@ static void mw_ctx_release_deferred_raster(mw_ctx *previous)
  * first return an existing private target to CPU order in that case. */
 static int mw_ctx_activate(mw_ctx *c, int creating)
 {
-    mw_ctx *previous = g_raster_context;
+    mw_ctx *previous;
 
-    if (previous == c)
+    if (g_raster_context == c)
         return 1;
+    /* A pending present is another context's: run it while that one still
+     * holds the rasterizer. */
+    mw_host_present_complete();
+    previous = g_raster_context;
     if (previous) {
         int ok = 1;
 
@@ -1608,6 +1629,9 @@ static int mw_ctx_replace_rix_target(void *context,
 
     if (!c || !replacement || c->rix_target_quarantined || c->stencil != NULL)
         return 0;
+    /* The frame a pending present would copy goes with the failed engine. */
+    if (g_present.c == c)
+        mw_host_present_drop();
     /* A failed engine may still write external mailbox memory. Do not
      * replace it with a shadow that the presenter could mistake for a
      * completed frame; keep this context lost until teardown. */
@@ -2140,6 +2164,9 @@ void mw_host_destroy(mw_ctx *c)
 
     if (!c)
         return;
+    /* A destroy shows the frame first; a reset has dropped it by now. */
+    if (g_present.c == c)
+        mw_host_present_complete();
     minigl_platform_flip_end();
 #if MW_LAZY_TARGET
     c->target_deferred = 0U;
@@ -4131,14 +4158,8 @@ target_allocation_failed:
     }
 
     case MW_PRESENT_SPAN:
-        /* The wire present's own stage: its wait, copy and flip are charged
-         * to sdr, scpy and sfli, so what stays here is the rest of it. */
-        minigl_profile_push(MGLP_SWAP_REST);
-        if (mw_host_present_span(c, p, cmd->bytes) != MW_STATUS_OK)
-            mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
-        else
-            minigl_profile_count(MGLP_N_ASYNC_PRESENTS, 1U);
-        minigl_profile_pop();
+        if (!mw_ctx_defer_present(c, p, cmd->bytes))
+            mw_ctx_present_span(c, p, cmd->bytes);
         break;
 
     case MW_SYNC: {
@@ -4297,6 +4318,43 @@ command_complete:
     return 1;
 }
 
+/* While a present is pending, what may run without completing it first: state
+ * other than a change of draw buffer, texture and palette updates, and draws
+ * and clears, which go to the back buffer.  Every other command, including
+ * every opcode not listed, completes it first. */
+static int mw_cmd_may_run_before_present(const mw_ctx *c, const mw_command *cmd)
+{
+    switch (cmd->opcode) {
+    case MW_STATE:
+        return cmd->bytes >= 12U &&
+               (mw_be32(cmd->payload) != MW_DRAW_BUFFER ||
+                mw_be32(cmd->payload + 8) == c->state.draw_buffer);
+    case MW_CLEAR:
+    case MW_DRAW_OBJECT:
+    case MW_DRAW_PACKED:
+    case MW_DRAW_LOWERED:
+    case MW_DRAW_ARRAY_RAW:
+    case MW_DRAW_PACKED_INDEXED:
+    case MW_DRAW_CACHE_INDEXED:
+    case MW_DRAW_RESIDENT_INDEXED:
+    case MW_DRAW_RESIDENT_BOTH:
+    case MW_DRAW_BLENDED:
+    case MW_TEXTURE_IMAGE_RAW:
+    case MW_TEXTURE_SUB_RAW:
+    case MW_TEXTURE_CUBE_IMAGE_RAW:
+    case MW_TEXTURE_CUBE_SUB_RAW:
+    case MW_TEXTURE_3D_IMAGE_RAW:
+    case MW_TEXTURE_3D_SUB_RAW:
+    case MW_TEXTURE_PARAM:
+    case MW_TEXTURE_BORDER_COLOR:
+    case MW_TEXTURE_DELETE:
+    case MW_COLOR_TABLE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* Texture uploads are charged to TEX (conversion, mip generation, RasterIX
  * residency); everything else stays in the packet's PARSE stage, with the
  * draw path's own GEOM/CPU/RasterIX stages nested inside. */
@@ -4324,6 +4382,8 @@ static int mw_execute_command(void *user, const mw_command *cmd, int wire_valida
         mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
         return 1;
     }
+    if (g_present.c == c && !mw_cmd_may_run_before_present(c, cmd))
+        mw_host_present_complete();
 #if MW_LAZY_TARGET
     if (((mw_ctx *)user)->target_deferred) {
         /* While deferred, active_format would read the stale back index. */
@@ -4756,6 +4816,17 @@ uint32_t mw_host_submit_report(mw_ctx *c, const uint8_t *packet, uint32_t bytes,
                                uint32_t *failed_opcode)
 {
     return mw_host_submit_impl(c, packet, bytes, failed_opcode, 0);
+}
+
+uint32_t mw_host_submit_ring(mw_ctx *c, const uint8_t *packet, uint32_t bytes,
+                             uint32_t *failed_opcode)
+{
+    uint32_t status;
+
+    g_present_may_defer = 1;
+    status = mw_host_submit_impl(c, packet, bytes, failed_opcode, 0);
+    g_present_may_defer = 0;
+    return status;
 }
 
 static uint32_t mw_host_submit_profiled(mw_ctx *c, const uint8_t *packet,
@@ -5744,11 +5815,29 @@ static int mw_present_covers_screen(const mw_ctx *c, const uint8_t *p,
            (uint64_t)pitch * height == span_bytes;
 }
 
+/* The card memory a span request writes, when its offset and length lie in the
+ * aperture presents may use. */
+static uint32_t mw_present_span_target(const uint8_t *payload, uint32_t bytes,
+                                       uint8_t **span, uint32_t *arm,
+                                       uint32_t *span_bytes)
+{
+    uint32_t card_offset = mw_be32(payload + bytes - 8U);
+
+    *span_bytes = mw_be32(payload + bytes - 4U);
+    *arm = card_offset + ADDR_ADJ;
+    if (card_offset < MNT_FB_BASE || *span_bytes == 0U || *arm < card_offset ||
+        !g_present_vram_limit_arm ||
+        (uint64_t)*arm + *span_bytes > g_present_vram_limit_arm)
+        return MW_STATUS_UNAVAILABLE;
+    *span = g_present_vram_base ? g_present_vram_base + card_offset :
+                                  (uint8_t *)(uintptr_t)*arm;
+    return MW_STATUS_OK;
+}
+
 uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
 {
     uint32_t page = 0U;
     uint32_t request_bytes;
-    uint32_t card_offset;
     uint32_t span_bytes;
     uint32_t arm;
     uint8_t *span;
@@ -5766,15 +5855,9 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
         mw_ctx_sync_to_raster(c);
     }
     request_bytes = bytes - 8U;
-    card_offset = mw_be32(payload + request_bytes);
-    span_bytes = mw_be32(payload + request_bytes + 4U);
-    arm = card_offset + ADDR_ADJ;
-    if (card_offset < MNT_FB_BASE || span_bytes == 0U || arm < card_offset ||
-        !g_present_vram_limit_arm ||
-        (uint64_t)arm + span_bytes > g_present_vram_limit_arm)
-        return MW_STATUS_UNAVAILABLE;
-    span = g_present_vram_base ? g_present_vram_base + card_offset :
-                                 (uint8_t *)(uintptr_t)arm;
+    status = mw_present_span_target(payload, bytes, &span, &arm, &span_bytes);
+    if (status != MW_STATUS_OK)
+        return status;
     {
         size_t written_offset = 0U, written_bytes = 0U;
 
@@ -5807,6 +5890,73 @@ uint32_t mw_host_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
         }
     }
     return status;
+}
+
+/* One wire present, now: counted, or reported as the context's GL error.  Its
+ * wait, copy and flip are charged to sdr, scpy and sfli, so what stays in
+ * srest is the rest of it. */
+static void mw_ctx_present_span(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
+{
+    minigl_profile_push(MGLP_SWAP_REST);
+    if (mw_host_present_span(c, payload, bytes) != MW_STATUS_OK)
+        mw_ctx_set_error(c, MW_GL_INVALID_OPERATION);
+    else
+        minigl_profile_count(MGLP_N_ASYNC_PRESENTS, 1U);
+    minigl_profile_pop();
+}
+
+/* Leaves a flagged present pending when nothing that may run before it can
+ * change what it shows: the frame is in a RasterIX buffer no draw is bound to,
+ * and the request is already known to be good. */
+static int mw_ctx_defer_present(mw_ctx *c, const uint8_t *payload, uint32_t bytes)
+{
+    mw_span_request r;
+    uint8_t *span;
+    uint32_t arm, span_bytes;
+    uint32_t latest = c->state.target.latest;
+
+    if (!g_present_may_defer || bytes < 32U || bytes > MW_PRESENT_SPAN_MAX_BYTES ||
+        (mw_be32(payload) & (MW_PRESENT_SPAN_SYNC | MW_PRESENT_SPAN_DEFER)) !=
+            MW_PRESENT_SPAN_DEFER ||
+        c->present_select != NULL || c->framebuffer.color != NULL ||
+        c->state.target.buffer_count < 2U ||
+        c->state.draw_buffer == 0x404 || c->state.draw_buffer == 0x400 ||
+        latest == c->state.target.back ||
+        !c->color_rgb565[latest] || c->color_direct[latest] ||
+        mw_present_span_target(payload, bytes, &span, &arm, &span_bytes) != MW_STATUS_OK ||
+        mw_parse_span(payload, bytes - 8U, span, span_bytes, &r) != MW_STATUS_OK)
+        return 0;
+    memcpy(g_present.request, payload, bytes);
+    g_present.bytes = bytes;
+    g_present.source = latest;
+    g_present.c = c;
+    return 1;
+}
+
+void mw_host_present_complete(void)
+{
+    mw_ctx *c = g_present.c;
+    uint32_t latest;
+
+    if (c == NULL)
+        return;
+    /* Taken first, so nothing the present calls can run it again. */
+    g_present.c = NULL;
+    latest = c->state.target.latest;
+    c->state.target.latest = g_present.source;
+    mw_ctx_present_span(c, g_present.request, g_present.bytes);
+    c->state.target.latest = latest;
+}
+
+void mw_host_present_drop(void)
+{
+    g_present.c = NULL;
+    g_present_may_defer = 0;
+}
+
+int mw_host_present_pending(void)
+{
+    return g_present.c != NULL;
 }
 
 static uint32_t mw_capture(mw_ctx *c, const uint8_t *p, uint32_t bytes,

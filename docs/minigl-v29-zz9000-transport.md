@@ -162,6 +162,9 @@ Probe the SDK registers before acquiring the module:
      as well.
    - Bit 30 (`MW_CAP_LIVENESS`): the card advances the liveness value and
      claims Op 6 as [section 8.4](#84-busy-or-stopped) says.
+   - Bit 31 (`MW_CAP_PRESENT_DEFER`) allows `MW_PRESENT_SPAN_DEFER` in
+     `MW_PRESENT_SPAN`, see [Deferred present](#deferred-present). The card
+     publishes it only with RasterIX.
 7. Transport handshake (`BRIDGE_QUERY`): the library reads the MiniGL
    control block at the descriptor's address. `magic` must equal
    `0x4D474C39UL` (ASCII `'MGL9'`) and `wire_version` must equal 9
@@ -242,8 +245,8 @@ typedef struct ZZ9KMiniGLControlBlock {
     uint32_t magic;              /* 0x4D474C39 ('MGL9') */
     uint16_t transport_version;  /* Transport revision (1) */
     uint16_t wire_version;       /* Wire protocol version (9) */
-    uint32_t consumer_seq;       /* Retired packet sequence */
-    uint32_t completion_fence;   /* Completed frame/draw fence */
+    uint32_t consumer_seq;       /* Released packets: slot free, status valid */
+    uint32_t completion_fence;   /* Packets whose work is done */
     uint32_t slot_capacity;      /* Maximum packet size from descriptor */
     uint32_t slot_count;         /* Number of packet slots from descriptor */
     uint32_t firmware_heartbeat; /* Incremented by Core 1 service loop */
@@ -420,7 +423,8 @@ fill one while the ARM consumes the other:
      - Executes the commands (transform, RasterIX rendering, state updates).
      - Writes `slot_status[i]` before incrementing `consumer_seq`. The
        host collects the result for that handle before reusing the entry.
-     - Updates `g_ctrl->completion_fence`.
+     - Updates `g_ctrl->completion_fence`, at once unless the packet left a
+       [deferred present](#deferred-present) pending.
 
    The window is a raw host-visible heap allocation, so its control memory
    can hold stale data. Stale memory that reads as
@@ -435,7 +439,8 @@ fill one while the ARM consumes the other:
    - Absorbing re-init: `mw_service_init` (core-1 start or restart,
      transport reset) sets `consumer_seq = producer_seq` and completes a
      pending synchronous op with `CONTEXT_LOST`, so retired slots are never
-     replayed as a backlog.
+     replayed as a backlog. It forgets a pending deferred present without
+     writing card memory.
    - Bounded drain: one `mw_service_poll` call drains at most 64 ring
      packets. A gap larger than 1024 packets is treated as destroyed control
      memory and resynchronized (`consumer_seq = producer_seq`) in one step;
@@ -495,6 +500,10 @@ it does not wait for that packet's rendering fence.
    - After a card reset it returns `0xfffffffc` (`CONTEXT_LOST`).
 2. Retired (the fence advances later). Core 1 and RasterIX render
    asynchronously.
+   - `consumer_seq` says that a slot is free and its `slot_status` is valid;
+     `completion_fence` says that the packet's work is done. The two move
+     together, except for a [deferred present](#deferred-present), where the
+     fence follows the present.
    - With the `MW_PRESENT_SPAN` capability negotiated, the 68k returns after
      the packet is accepted, not after the RasterIX fence or the P96 write.
      One packet-owned presentation is in flight by default. The library
@@ -559,12 +568,49 @@ When capability bit 20 is negotiated, `MGLSwitchDisplay` places
 `MW_PRESENT_SPAN` immediately after `MW_PRESENT` in the submitted ring packet.
 Its payload is the complete `MW_BLIT` request (format, pitch, origin and
 clip rects), followed by the board-relative P96 destination offset and its
-validated span length. The worker executes it in packet order, so the
-destination description remains owned by the slot until `completion_fence`
-retires that packet. It writes directly to card VRAM; no reply buffer or Op 6
-handshake is involved. The worker flushes the completed span before publishing
-its fence. Unsupported, clipped, non-card, or unaligned targets retain the
-synchronous Op 6/readback fallbacks.
+validated span length. The worker executes it in packet order. Without
+[deferred present](#deferred-present) the slot, and the destination
+description in it, stay the card's until the packet is retired. The present
+writes directly to card VRAM; no reply buffer or Op 6 handshake is involved.
+The worker flushes the completed span before publishing its fence.
+Unsupported, clipped, non-card, or unaligned targets retain the synchronous
+Op 6/readback fallbacks. A present that fails sets the context's GL error;
+the packet's status does not report it.
+
+#### Deferred present
+
+With capability bit 31 (`MW_CAP_PRESENT_DEFER`) a library may set bit 30
+(`MW_PRESENT_SPAN_DEFER`) in the first payload word of `MW_PRESENT_SPAN`,
+beside `MW_PRESENT_SPAN_SYNC`. It means: the slot of this packet may be
+released before its fence, and the library waits on the fence for the
+present. A library must not set it without the capability, since older
+firmware rejects the packet.
+
+For a flagged present the card copies the request out of the slot, finishes
+the rest of the packet, writes `slot_status` and `consumer_seq`, runs the
+present, and then writes `completion_fence`. The destination description no
+longer belongs to the slot. At most one present is pending, and the next
+packet is not started before it has run.
+
+The present runs inside its packet as if unflagged, with both counters moving
+together, when it sets `MW_PRESENT_SPAN_SYNC`, when the context has one
+buffer, draws to the front buffer or has a framebuffer object bound, when the
+frame is not a RasterIX RGB565 buffer that `MW_PRESENT` has just swapped out,
+or when the request or its span is invalid.
+
+The later commands of the same packet run while the present is pending only
+if they can't change what it shows or where it goes: state other than a
+change of draw buffer, texture and colour table updates, and draws and clears,
+which go to the back buffer. Any other command runs the present first, as do
+a synchronous op, another context taking the rasterizer and the destruction
+of the context. A card reset, a transport reset or unbind, a ring
+resynchronization, a stopped engine and a module unload drop the pending
+present without writing card memory. An engine that fails or times out in the
+present's wait sets the GL error, writes nothing and still advances the
+fence.
+
+`glFinish`, readback, capture and destruction wait on `completion_fence` or
+on a synchronous op, so they see the present done.
 
 #### Page flipping on a Picasso96 screen
 

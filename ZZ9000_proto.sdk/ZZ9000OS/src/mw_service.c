@@ -249,6 +249,8 @@ static void mw_service_close_context_owner(uint32_t owner)
 
 int mw_service_bind_region(volatile void *region, uint32_t size)
 {
+    /* A pending present belongs to the transport that is going away. */
+    mw_host_present_drop();
     if (!region || size < (sizeof(ZZ9KMiniGLControlBlockV9) + sizeof(ZZ9KMiniGLStatusV9))) {
         g_ctrl = NULL;
         g_status = NULL;
@@ -401,6 +403,9 @@ void mw_service_init(void)
     if (!g_ctrl || !g_slot_ptrs[0] || !g_reply_ptr)
         return;
 
+    /* Before the fence below says every published packet is done. */
+    mw_host_present_drop();
+
     /* Initialize firmware ownership block (bytes 0..63) */
     mw_wire_st32(&g_ctrl->magic, MW_SERVICE_MAGIC);
     mw_wire_st16(&g_ctrl->transport_version, MW_SERVICE_TRANSPORT_VER);
@@ -452,7 +457,9 @@ void mw_service_init(void)
                      MW_CAP_DRAW_RESIDENT_BOTH | MW_CAP_DRAW_RESIDENT_NORMALS |
                      MW_CAP_DRAW_RESIDENT_COLORS | MW_CAP_SLOT_HANDLES |
                      MW_CAP_LIVENESS |
-                     (minigl_platform_flip_can_sync() ? MW_CAP_PRESENT_SYNC : 0U));
+                     (minigl_platform_flip_can_sync() ? MW_CAP_PRESENT_SYNC : 0U) |
+                     /* Wire contexts render through the asynchronous ring. */
+                     (minigl_platform_has_rasterix() ? MW_CAP_PRESENT_DEFER : 0U));
     }
     g_doorbell_pending = 0;
     MW_DIAG("[MGL9] publish magic=%08lx wire=%u transport=%u slot_bytes=%lu slots=%lu caps=%08lx\n",
@@ -592,7 +599,7 @@ int mw_service_has_work(void)
     if (!g_ctrl)
         return 0;
 
-    return g_doorbell_pending ||
+    return g_doorbell_pending || mw_host_present_pending() ||
            (mw_wire_ld32(&g_ctrl->producer_seq) != mw_wire_ld32(&g_ctrl->consumer_seq)) ||
            (mw_wire_ld32(&g_ctrl->op_seq) != mw_wire_ld32(&g_ctrl->op_done_seq));
 }
@@ -848,6 +855,7 @@ int mw_service_poll(void)
             if (g_contexts[i])
                 mw_ctx_retire_wire_draws(g_contexts[i]);
         mw_ring_reject(MW_STATUS_INVALID, 0U);
+        mw_host_present_drop();
         mw_wire_st32(&g_ctrl->consumer_seq, producer);
         mw_wire_st32(&g_ctrl->completion_fence, producer);
         work_done++;
@@ -886,11 +894,11 @@ int mw_service_poll(void)
                 {
                     uint64_t packet_began = minigl_platform_time_us();
 
-                    status = mw_host_submit_report(c, packet, bytes, &opcode);
+                    status = mw_host_submit_ring(c, packet, bytes, &opcode);
                     mw_span_timing_packet(packet_began);
                 }
 #else
-                status = mw_host_submit_report(c, packet, bytes, &opcode);
+                status = mw_host_submit_ring(c, packet, bytes, &opcode);
 #endif
                 minigl_profile_packet_end(bytes, mw_be32(packet + 12U));
             }
@@ -900,6 +908,9 @@ int mw_service_poll(void)
             mw_wire_st32(&g_ctrl->op_status, status);
             mw_wire_st32(&g_ctrl->slot_status[entry], status);
             mw_wire_st32(&g_ctrl->consumer_seq, seq + 1U);
+            /* A deferred present holds the fence back: the slot is the host's
+             * again, but the packet is done only when the frame is out. */
+            mw_host_present_complete();
             mw_wire_st32(&g_ctrl->completion_fence, seq + 1U);
             mw_note_progress();
             work_done++;
@@ -917,6 +928,8 @@ int mw_service_poll(void)
                                        mw_host_rix_platform_context()) &&
             minigl_raster_service_wait_blocks())
             return 1;
+        /* Readbacks, blits, create and destroy all come after the present. */
+        mw_host_present_complete();
         minigl_profile_push(op == 6U ? MGLP_PRESENT : MGLP_OP);
         minigl_profile_count(MGLP_N_OPS, 1U);
         mw_note_progress();

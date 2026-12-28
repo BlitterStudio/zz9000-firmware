@@ -1399,6 +1399,9 @@ Firmware requests the module reset on core 1 and checks its acknowledgement
 with a bounded deadline. The module reports the last wire activity, stops
 the rendering engines, releases its app and transport owners, and resets
 the wire service. It reports `FAILED` if the engines cannot be stopped.
+A [deferred present](minigl-v29-zz9000-transport.md#deferred-present) that is
+still pending at a reset or an unload is dropped without writing card memory,
+and the module refuses an ordinary unload while one is pending.
 
 A failed or late reset takes the cold-restart recovery path before module
 code or owners can be reclaimed beside a running worker. The firmware also
