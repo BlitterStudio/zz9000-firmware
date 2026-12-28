@@ -6582,11 +6582,29 @@ static uint16_t texture_gpu_format(const TextureLevel *image)
            (image->framebuffer ? MINIGL_RIX_TEXTURE_FRAMEBUFFER : 0U);
 }
 
+/* RasterIX holds every level in the format chosen for level 0, and RGBA5551
+ * keeps one bit of the alpha that RGBA4444 keeps four of.  Zero when a level a
+ * draw can sample (the base one, and with a mipmap filter the ones above it)
+ * is GL_RGB5_A1 and level 0 is not, or the reverse. */
+static int texture_rix_alpha_depth_uniform(const Texture *t, unsigned first)
+{
+    const int one_bit = t->levels[0].internal_format == MW_GL_RGB5_A1;
+    const unsigned last = mip_filter(t->min_filter) && t->last_level > first ?
+                          t->last_level : first;
+    unsigned level;
+
+    for (level = first; level <= last; ++level)
+        if (t->levels[level].size != 0U &&
+            (t->levels[level].internal_format == MW_GL_RGB5_A1) != one_bit)
+            return 0;
+    return 1;
+}
+
 /* The LOD controls of a texture as the backend takes them.  Zero when the
  * CPU renderer would not sample the texture by level at all (no base image, a
  * base level above the max level), or when the base image is not of the
  * class and format of level 0, which the RasterIX image keeps for every
- * level. */
+ * level, or a sampled level has another alpha depth. */
 static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
 {
     unsigned first, last;
@@ -6605,9 +6623,10 @@ static int texture_rix_lod(const Texture *t, MiniGLRixTextureLod *lod)
     lod->base_level = (uint8_t)first;
     lod->last_level = (uint8_t)(complete ? last : first);
     lod->complete = (uint8_t)complete;
-    return first == 0U ||
-           (t->levels[first].klass == t->levels[0].klass &&
-            t->levels[first].internal_rgb == t->levels[0].internal_rgb);
+    return (first == 0U ||
+            (t->levels[first].klass == t->levels[0].klass &&
+             t->levels[first].internal_rgb == t->levels[0].internal_rgb)) &&
+           texture_rix_alpha_depth_uniform(t, first);
 }
 
 /* The Texture shadow keeps the sampler state a client set, with or without a

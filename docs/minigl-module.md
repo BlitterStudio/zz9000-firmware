@@ -601,11 +601,21 @@ definition, of each face for a cube map:
 So a program that wants five bits of red, green and blue for a sprite or tile
 with cut-out edges defines it with the internal format `GL_RGB5_A1`, in
 `glTexImage2D`, `glCopyTexImage2D` or `gluBuild2DMipmaps`. Only the internal
-format counts, not the type of the data: `GL_RGBA` with
-`GL_UNSIGNED_SHORT_5_5_5_1` data is still stored as RGBA4444. A paletted
-texture is not covered either, whatever the internal format of its colour
-table. Every 31.x `minigl.library` already sends the internal format, so only
-the module has to be new. The bitstream does not change.
+format counts, not the format or type of the data: `GL_RGBA` with
+`GL_UNSIGNED_SHORT_5_5_5_1` data is still stored as RGBA4444, and
+`GL_COLOR_INDEX` data given to a `GL_RGB5_A1` definition is a `GL_RGB5_A1`
+texture, expanded through the palette and then stored as RGBA5551. A texture
+with an indexed internal format (`GL_COLOR_INDEX` or
+`GL_COLOR_INDEXn_EXT`) is not covered, whatever the internal format of its
+colour table. Every 31.x `minigl.library` already sends the internal format,
+so only the module has to be new. The bitstream does not change.
+
+3D textures are not covered either. They stay on the CPU, which samples their
+alpha unrounded, all eight bits of it.
+
+All levels of a texture are stored in the format chosen for level 0. A draw
+that can sample a level which is `GL_RGB5_A1` when level 0 is not, or the
+reverse, goes to the CPU.
 
 What differs from RGBA4444 (and RGB565), which the module used for these
 textures before:
