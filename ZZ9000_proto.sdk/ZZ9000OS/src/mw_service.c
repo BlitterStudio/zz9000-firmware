@@ -613,8 +613,12 @@ int mw_service_has_work(void)
     if (!g_ctrl)
         return 0;
 
+    /* A fence behind consumer_seq is work too: an app thread can be stopped
+     * after its forced present ran and before the fence was published. */
     return g_doorbell_pending || mw_host_present_pending() ||
            (mw_wire_ld32(&g_ctrl->producer_seq) != mw_wire_ld32(&g_ctrl->consumer_seq)) ||
+           (mw_wire_ld32(&g_ctrl->completion_fence) !=
+            mw_wire_ld32(&g_ctrl->consumer_seq)) ||
            (mw_wire_ld32(&g_ctrl->op_seq) != mw_wire_ld32(&g_ctrl->op_done_seq));
 }
 

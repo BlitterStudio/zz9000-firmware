@@ -11,12 +11,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+/* sigsetjmp and mprotect stand in for a forced stop in the middle of a copy. */
+#define _DEFAULT_SOURCE
+
 #include <assert.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "mw_types.h"
 #include "mw_service.h"
@@ -424,7 +429,9 @@ static void frame(uint32_t flags) { frame_to(flags, CARD_OFFSET); }
 /* --- Service, host side ----------------------------------------------- */
 
 static uint8_t window[MW_WINDOW_SIZE_Z3];
-static uint8_t vram[0x40000];
+/* Card memory, page aligned so part of a span can be made unwritable. */
+#define VRAM_PAGE 4096U
+static uint8_t vram[0x40000] __attribute__((aligned(VRAM_PAGE)));
 static uint32_t produced;
 
 #define CTRL ((volatile ZZ9KMiniGLControlBlockV9 *)(void *)window)
@@ -1328,19 +1335,21 @@ static void test_sub_image_of_a_pending_frames_texture(void)
     printf("PASS: test_sub_image_of_a_pending_frames_texture\n");
 }
 
-static jmp_buf g_stop;
+static sigjmp_buf g_stop;
 
-static void stop_in_copy(void)
+static void stop_at_fault(int signal_number)
 {
-    g_on_copy = NULL;
-    longjmp(g_stop, 1);
+    (void)signal_number;
+    siglongjmp(g_stop, 1);
 }
 
 /* An app thread that forces the present can be stopped for good in the middle
  * of the copy: the present is still pending afterwards, the context untouched,
- * and the next poll shows the whole frame. */
+ * and the next poll shows the whole frame.  The stop is a fault at the first
+ * write past the span's first page. */
 static void test_present_survives_a_stop_in_its_copy(void)
 {
+    struct sigaction action, previous;
     uint32_t handle;
     mw_ctx *c;
 
@@ -1353,11 +1362,19 @@ static void test_present_survives_a_stop_in_its_copy(void)
     send(handle);
     paint(c, g_source, FRAME_PIXEL);
     engine_land();
-    g_on_copy = stop_in_copy;
-    if (setjmp(g_stop) == 0) {
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = stop_at_fault;
+    assert(sigaction(SIGSEGV, &action, &previous) == 0);
+    assert(mprotect(vram + CARD_OFFSET + VRAM_PAGE, VRAM_PAGE, PROT_READ) == 0);
+    if (sigsetjmp(g_stop, 1) == 0) {
         mw_host_present_force(MW_PRESENT_FORCED_BY_CONTEXT);
         assert(!"the copy was not stopped");
     }
+    assert(mprotect(vram + CARD_OFFSET + VRAM_PAGE, VRAM_PAGE, PROT_READ | PROT_WRITE) == 0);
+    assert(sigaction(SIGSEGV, &previous, NULL) == 0);
+    /* Half a frame is out. */
+    assert(vram[CARD_OFFSET] == (uint8_t)FRAME_PIXEL);
+    assert(vram[CARD_OFFSET + SPAN_BYTES - 2U] == VRAM_FILL);
     assert(mw_host_present_pending() && mw_service_has_work());
     assert(c->state.target.latest == c->state.target.back && fence() == 0U);
     (void)mw_service_poll();
@@ -1365,6 +1382,38 @@ static void test_present_survives_a_stop_in_its_copy(void)
     assert(vram_holds(CARD_OFFSET, FRAME_PIXEL) && c->error == 0U);
     assert(mw_service_close(handle) == MW_STATUS_OK);
     printf("PASS: test_present_survives_a_stop_in_its_copy\n");
+}
+
+static void stop_before_publish(void)
+{
+    siglongjmp(g_stop, 1);
+}
+
+/* Stopped after the present ran and its record was cleared, before the fence
+ * was published: the lagging fence alone keeps the worker coming. */
+static void test_fence_survives_a_stop_before_its_publish(void)
+{
+    uint32_t handle;
+    mw_ctx *c;
+
+    host_setup();
+    c = open_context(0U, &handle);
+    send_held_frame(handle, c);
+    paint(c, g_source, FRAME_PIXEL);
+    engine_land();
+    mw_host_set_present_done_hook(stop_before_publish);
+    if (sigsetjmp(g_stop, 1) == 0) {
+        mw_host_present_force(MW_PRESENT_FORCED_BY_CONTEXT);
+        assert(!"not stopped before the publish");
+    }
+    assert(!mw_host_present_pending() && vram_holds(CARD_OFFSET, FRAME_PIXEL));
+    assert(consumed() == 1U && fence() == 0U);
+    /* No further traffic: the worker polls only while there is work. */
+    assert(mw_service_has_work());
+    (void)mw_service_poll();
+    assert(fence() == 1U && !mw_service_has_work());
+    assert(mw_service_close(handle) == MW_STATUS_OK);
+    printf("PASS: test_fence_survives_a_stop_before_its_publish\n");
 }
 
 static void test_ineligible_presents_run_at_once(void)
@@ -1521,6 +1570,7 @@ int main(void)
     test_cpu_draw_in_the_next_frame();
     test_sub_image_of_a_pending_frames_texture();
     test_present_survives_a_stop_in_its_copy();
+    test_fence_survives_a_stop_before_its_publish();
     test_ineligible_presents_run_at_once();
     test_a_plain_submit_never_defers();
     test_drops_never_write_card_memory();
