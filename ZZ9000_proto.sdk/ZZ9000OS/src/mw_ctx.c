@@ -5859,12 +5859,17 @@ static uint32_t mw_capture(mw_ctx *c, const uint8_t *p, uint32_t bytes,
  * nothing derived from it. */
 static int mw_card_texels_candidate(const mw_texture *t)
 {
-    uint32_t w = t->widths[0], h = t->heights[0];
+    uint32_t w = t->widths[0], h = t->heights[0], level;
 
+    /* A higher level defined on its own may have to be sent to the
+     * rasterizer again, which the path through mw_publish_subimage does. */
+    for (level = 1U; level < MW_MAX_MIP_LEVELS; ++level)
+        if (t->pixels[level])
+            return 0;
     return t->target == MW_TEXTURE_TARGET_2D && !t->indexed &&
            t->klass[0] == ZZ9K_MGL_TEXCLASS_RGB && t->internal_rgb[0] &&
            w <= 256U && h <= 256U && (w & (w - 1U)) == 0U && (h & (h - 1U)) == 0U &&
-           !t->pixels[1] && !mw_texmgr_generates(t, 0U) && !t->upload_lost;
+           !mw_texmgr_generates(t, 0U) && !t->upload_lost;
 }
 
 /* MW_TEXTURE_SPAN: glTexSubImage2D of level 0 with RGB565 pixels that are

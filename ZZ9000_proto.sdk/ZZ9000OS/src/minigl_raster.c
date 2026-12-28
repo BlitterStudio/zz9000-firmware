@@ -1497,12 +1497,16 @@ int minigl_raster_card_texels(uint32_t id, uint16_t xoffset, uint16_t yoffset, u
 {
     Texture *texture_info = ready() ? texture(id) : NULL;
     const TextureLevel *image;
+    unsigned level;
 
     if (texture_info == NULL || texture_info->cube || texture_info->volume)
         return 0;
+    for (level = 1U; level < ZZ9K_MINIGL_MAX_MIP_LEVELS; ++level)
+        if (texture_info->levels[level].size != 0U)
+            return 0;
     image = &texture_info->levels[0];
     if (image->size == 0U || !image->internal_rgb || image->framebuffer ||
-        texture_info->levels[1].size != 0U || width > image->width || height > image->height ||
+        width > image->width || height > image->height ||
         xoffset > image->width - width || yoffset > image->height - height)
         return 0;
     if (texture_info->card_w != 0U &&

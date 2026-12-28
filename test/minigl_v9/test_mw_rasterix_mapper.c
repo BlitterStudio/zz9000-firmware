@@ -8782,6 +8782,51 @@ static void test_card_span_default_texture(void)
     printf("PASS: test_card_span_default_texture\n");
 }
 
+/* A level above the base that was defined alone, as the sampled one, is one
+ * the rasterizer may have to be given again after an update of level 0: the
+ * update must not leave the draw to the CPU. */
+static void test_card_span_keeps_higher_levels(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+
+    for (int by_span = 0; by_span < 2; ++by_span) {
+        mw_ctx *c = wrap_open(RIX_DRV_TEXTURE_CAP_LOD);
+        uint8_t *q;
+
+        /* Nothing sends the texture's parameters after level 0, which would
+         * give the rasterizer level 2 again. */
+        span_param(c, 0x2800U, 0x2600U);
+        span_param(c, 0x2801U, 0x2600U);
+        span_param(c, 0x813cU, 2U); /* GL_TEXTURE_BASE_LEVEL */
+        for (uint32_t level = 2U;; level = 0U) {
+            const uint32_t side = level == 2U ? 16U : 64U;
+
+            q = span_record(56U, side, side, 3U);
+            mw_put_be32(q, SPAN_TEX);
+            mw_put_be32(q + 4, level);
+            mw_put_be32(q + 8, 0x1907U);
+            mw_put_be32(q + 12, side);
+            mw_put_be32(q + 16, side);
+            mw_put_be32(q + 20, 0x1907U);
+            mw_put_be32(q + 24, 0x8363U);
+            mw_put_be32(q + 28, 1U);
+            mw_put_be32(q + 52, side * side * 2U);
+            span_submit(c, MW_TEXTURE_IMAGE_RAW, 56U + side * side * 2U);
+            if (level == 0U)
+                break;
+        }
+        span_apply(c, &whole, by_span);
+        minigl_raster_reset_frame_counters();
+        span_draw(c);
+        span_submit(c, MW_PRESENT, 0U);
+        assert(c->error == 0U);
+        assert(minigl_raster_draws_software() == 0U);
+        assert(minigl_raster_draws_hardware() == 1U);
+        wrap_close(c);
+    }
+    printf("PASS: test_card_span_keeps_higher_levels\n");
+}
+
 static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
 {
     uint8_t *q = s_span_packet + 24;
@@ -9517,6 +9562,7 @@ int main(void)
     test_card_span_copies_follow_the_pages();
     test_card_span_survives_losing_the_pages();
     test_card_span_default_texture();
+    test_card_span_keeps_higher_levels();
     test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
