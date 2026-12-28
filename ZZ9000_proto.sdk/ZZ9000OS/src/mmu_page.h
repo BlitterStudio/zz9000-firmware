@@ -65,6 +65,13 @@ int mmu_section_set_ddr_normal_noncacheable(uintptr_t section_addr);
  * change otherwise.
  */
 int mmu_section_alias_ddr_noncacheable(uintptr_t va, uintptr_t pa);
+/*
+ * 1 when every byte of [addr, addr + length) is mapped Normal, inner and
+ * outer write-back: the BSP's DDR section, or such a page of a section
+ * mmu_page_set_noncacheable() split. 0 for every other mapping and for a
+ * length of 0. Reads the translation table and changes nothing.
+ */
+int mmu_range_is_write_back(uintptr_t addr, uint32_t length);
 /* Change whole 4 KiB pages of firmware code to privileged read-only,
  * executable mappings. start/end must be page aligned. */
 int mmu_page_set_readonly_executable(uintptr_t start, uintptr_t end);

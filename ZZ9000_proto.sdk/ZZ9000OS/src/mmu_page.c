@@ -240,6 +240,38 @@ int mmu_page_set_noncacheable(uintptr_t page_addr)
 	return 1;
 }
 
+int mmu_range_is_write_back(uintptr_t addr, uint32_t length)
+{
+	const uint32_t *l1 = l1_table();
+	uintptr_t page, last;
+
+	if (length == 0U)
+		return 0;
+	last = (addr + length - 1U) >> MMU_PAGE_SHIFT;
+	for (page = addr >> MMU_PAGE_SHIFT; page <= last; page++) {
+		uint32_t section = (uint32_t)(page /
+			MMU_PAGES_PER_SECTION);
+		uint32_t entry;
+
+		if (section >= MMU_SECTION_COUNT)
+			return 0;
+		entry = l1[section];
+		if ((entry & MMU_L1_TYPE_MASK) == MMU_L1_TYPE_PAGE_TABLE) {
+			int table = page_table_index(section, entry);
+
+			if (table < 0 ||
+			    (page_table((uint32_t)table)[page %
+			     MMU_PAGES_PER_SECTION] & (MMU_PAGE_SIZE - 1U)) !=
+			    MMU_PAGE_DDR_WB)
+				return 0;
+		} else if ((entry & MMU_L1_TYPE_MASK) != MMU_L1_TYPE_SECTION ||
+		           (entry & MMU_L1_ATTR_MASK) != MMU_SECTION_DDR_WB) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
 int mmu_section_set_ddr_outer_noncacheable(uintptr_t section_addr)
 {
 	uint32_t *l1 = l1_table();
