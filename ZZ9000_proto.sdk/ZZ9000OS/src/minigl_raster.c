@@ -1529,8 +1529,8 @@ int minigl_raster_card_texels(uint32_t id, uint16_t xoffset, uint16_t yoffset, u
     return 1;
 }
 
-int minigl_raster_card_copy(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
-                            uint16_t height, uint32_t *out, uint32_t stride)
+static int card_copy(uint32_t id, uint16_t xoffset, uint16_t yoffset, uint16_t width,
+                     uint16_t height, uint32_t *out, uint32_t stride)
 {
     const Texture *texture_info;
     const TextureLevel *image;
@@ -1550,6 +1550,20 @@ int minigl_raster_card_copy(uint32_t id, uint16_t xoffset, uint16_t yoffset, uin
                    (size_t)(yoffset + row) * image->width + xoffset,
                (size_t)width * sizeof(uint32_t));
     return 1;
+}
+
+int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t id, uint16_t xoffset,
+                            uint16_t yoffset, uint16_t width, uint16_t height, uint32_t *out,
+                            uint32_t stride)
+{
+    MiniGLRasterContext *current = g_raster;
+    int copied;
+
+    /* Only tables and memory are read, so the pointer is all that changes. */
+    g_raster = context != NULL ? context : &g_standalone;
+    copied = card_copy(id, xoffset, yoffset, width, height, out, stride);
+    g_raster = current;
+    return copied;
 }
 
 /* MiniGLRixLevelSourceFn: the backend builds tiles and reduced images from the

@@ -574,7 +574,7 @@ mw_texture *mw_texmgr_find_face(mw_texture_manager *tm, uint32_t id, uint32_t fa
     mw_texture *t = mw_texmgr_lookup(tm, id, face);
 
     if (t && t->card_w && tm->card_settle)
-        tm->card_settle(t);
+        tm->card_settle(tm->card_owner, t);
     return t;
 }
 

@@ -100,8 +100,9 @@ typedef struct mw_texture_manager {
     uint32_t arena_chunk_count;
     uint32_t arena_bytes;
     /* Brings a texture with a card rectangle up to date before it is handed
-     * out. */
-    void (*card_settle)(mw_texture *t);
+     * out.  card_owner is whose rasterizer holds the rectangle. */
+    void (*card_settle)(void *card_owner, mw_texture *t);
+    void *card_owner;
 } mw_texture_manager;
 
 /* What a base level sub-image left for the rasterizer to refresh.

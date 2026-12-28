@@ -215,10 +215,12 @@ void minigl_raster_delete_texture(uint32_t texture_id);
 int minigl_raster_card_texels(uint32_t texture_id, uint16_t xoffset, uint16_t yoffset,
                               uint16_t width, uint16_t height, const uint8_t *source,
                               size_t pitch);
-/* Brings the CPU rasterizer's copy up to date and copies the rectangle of
- * level 0 to `out`, `stride` texels a row.  0 when the texture is gone. */
-int minigl_raster_card_copy(uint32_t texture_id, uint16_t xoffset, uint16_t yoffset,
-                            uint16_t width, uint16_t height, uint32_t *out, uint32_t stride);
+/* Brings the CPU rasterizer's copy of `context` up to date and copies the
+ * rectangle of level 0 to `out`, `stride` texels a row.  The context that is
+ * current stays current.  0 when the texture is gone. */
+int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t texture_id, uint16_t xoffset,
+                            uint16_t yoffset, uint16_t width, uint16_t height, uint32_t *out,
+                            uint32_t stride);
 /* Free the mip levels above `keep` while the texture stays bound. */
 void minigl_raster_drop_mip_levels(uint32_t texture_id, uint16_t keep);
 void minigl_raster_draw_arrays(uint16_t mode, uint16_t attr_code, uint16_t vertex_stride,

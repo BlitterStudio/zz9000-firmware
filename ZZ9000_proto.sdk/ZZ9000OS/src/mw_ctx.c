@@ -94,10 +94,13 @@ static void mw_ctx_diag_draw(mw_ctx *c, const float color[4])
 }
 
 /* MW_TEXTURE_SPAN may leave pixels[0] behind the card's texture pages; the
- * texture manager calls this before it hands the texture out. */
-static void mw_ctx_card_settle(mw_texture *t)
+ * texture manager calls this before it hands the texture out.  Another context
+ * may have the rasterizer just then, so the owner's is named. */
+static void mw_ctx_card_settle(void *card_owner, mw_texture *t)
 {
-    if (minigl_raster_card_copy(t->id, t->card_x, t->card_y, t->card_w, t->card_h,
+    const mw_ctx *c = (const mw_ctx *)card_owner;
+
+    if (minigl_raster_card_copy(c->raster, t->id, t->card_x, t->card_y, t->card_w, t->card_h,
                                 t->pixels[0] + (size_t)t->card_y * t->widths[0] + t->card_x,
                                 t->widths[0]))
         t->card_w = 0U;
@@ -1957,6 +1960,7 @@ mw_ctx *mw_host_create_owned(uint32_t width, uint32_t height, uint32_t owner,
     mw_state_init(&c->state, width, height);
     mw_texmgr_init_owned(&c->texmgr, owner);
     c->texmgr.card_settle = mw_ctx_card_settle;
+    c->texmgr.card_owner = c;
     if (!c->texmgr.textures) {
         mw_host_destroy(c);
         return NULL;

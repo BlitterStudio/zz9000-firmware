@@ -8841,6 +8841,42 @@ static void test_card_span_keeps_higher_levels(void)
     printf("PASS: test_card_span_keeps_higher_levels\n");
 }
 
+/* Two contexts use one texture name.  A lookup in the first brings its copy
+ * up to date from its own pages, whichever context the rasterizer has. */
+static void test_card_span_rebuilds_against_its_context(void)
+{
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *a = span_context(&platform, 0U);
+    mw_ctx *b = mw_host_create(WIDTH, HEIGHT);
+    const mw_texture *t;
+    uint8_t *q;
+
+    assert(b != NULL);
+    span_define(a, 0x1907U, 64, 64);
+    span_define(b, 0x1907U, 64, 64);
+    q = span_record(60U, 64U, 64U, 7U);
+    mw_put_be32(q, SPAN_TEX);
+    mw_put_be32(q + 16, 64U);
+    mw_put_be32(q + 20, 64U);
+    mw_put_be32(q + 24, 0x1907U);
+    mw_put_be32(q + 28, 0x8363U);
+    mw_put_be32(q + 32, 1U);
+    mw_put_be32(q + 56, 64U * 64U * 2U);
+    span_submit(b, MW_TEXTURE_SUB_RAW, 60U + 64U * 64U * 2U);
+    span_apply(a, &whole, 1);
+    span_param(b, 0x2800U, 0x2600U); /* b is current again */
+    t = mw_texmgr_find(&a->texmgr, SPAN_TEX);
+    for (uint32_t y = 0; y < 64U; ++y)
+        for (uint32_t x = 0; x < 64U; ++x)
+            assert(t->pixels[0][y * 64U + x] == span_texel(span_pixel(2U, x, y)));
+    t = mw_texmgr_find(&b->texmgr, SPAN_TEX);
+    assert(t->pixels[0][0] == span_texel(span_pixel(7U, 0U, 0U)));
+    mw_host_destroy(b);
+    span_context_end(a);
+    printf("PASS: test_card_span_rebuilds_against_its_context\n");
+}
+
 static void span_param(mw_ctx *c, uint32_t pname, uint32_t value)
 {
     uint8_t *q = s_span_packet + 24;
@@ -9577,6 +9613,7 @@ int main(void)
     test_card_span_survives_losing_the_pages();
     test_card_span_default_texture();
     test_card_span_keeps_higher_levels();
+    test_card_span_rebuilds_against_its_context();
     test_rasterix_game_nearest_fog();
     printf("ALL Wire-v9 RasterIX Mapper Tests PASSED!\n");
     return 0;
