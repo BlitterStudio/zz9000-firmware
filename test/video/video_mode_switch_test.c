@@ -23,6 +23,9 @@ static uint32_t clock_locked = 1, clock_load;
 static uint32_t clock_mul_div, clock_div2;
 static unsigned clock_fail_locks;
 static uint8_t transmitter[256], i2c_register;
+/* Ordered writes of the transmitter's output, power and audio mute state. */
+static uint16_t output_events[16];
+static unsigned output_event_count;
 static uint32_t formatter_data, formatter_ops[32];
 static unsigned gamma_writes;
 static uint32_t gamma_words[GAMMA_LUT_ENTRIES];
@@ -259,10 +262,15 @@ s32 XIicPs_MasterSendPolled(XIicPs *instance, u8 *data, s32 count, u16 address)
 {
 	(void)instance; (void)address;
 	i2c_register = data[0];
+	for (s32 i = 1; i < count; ++i)
+		transmitter[(uint8_t)(i2c_register + i - 1)] = data[i];
 	if (count == 2) {
-		transmitter[i2c_register] = data[1];
 		if (i2c_register == 0x1a && (data[1] & 0x10))
 			++tmds_interruptions;
+		if ((i2c_register == 0x1a || i2c_register == 0x1e ||
+		     i2c_register == 0x26) && output_event_count < 16U)
+			output_events[output_event_count++] =
+				(uint16_t)(i2c_register << 8 | data[1]);
 	}
 	return XST_SUCCESS;
 }
@@ -816,8 +824,70 @@ static void test_split_line_frame_work(void)
 	videocap_zstate = 1U << 21;
 }
 
+#define ASSERT_OUTPUT_EVENTS(...) do { \
+	static const uint16_t expected[] = { __VA_ARGS__ }; \
+	assert(output_event_count == sizeof(expected) / sizeof(expected[0])); \
+	assert(memcmp(output_events, expected, sizeof(expected)) == 0); \
+	output_event_count = 0; \
+} while (0)
+
+/* A custom mode that fails before any mode was ever programmed has nothing
+ * to restore: TMDS stays down and nothing unmutes. Runs first, while the
+ * output has no previous mode. */
+static void test_hdmi_audio_without_previous_mode(void)
+{
+	hdmi_audio_configure(1);
+	hdmi_audio_codec_ready(1);
+	stage_custom_960(1024, UINT16_MAX);
+	clock_fail_locks = 1;
+	assert(commit_custom(MNTVA_COLOR_32BIT) ==
+	       ZZ_CUSTOM_STATUS_CLOCK_FAILED);
+	/* 0x1e00 is the one-time transmitter setup. */
+	ASSERT_OUTPUT_EVENTS(0x1e00, 0x1a11, 0x2691);
+	assert(transmitter[0x1a] & 0x10);
+
+	hdmi_audio_codec_ready(0);
+	hdmi_audio_codec_ready(1);
+	assert(output_event_count == 0);
+	hdmi_audio_codec_ready(0);
+	hdmi_audio_configure(0);
+	output_event_count = 0;
+	memset(&custom_txn, 0, sizeof(custom_txn));
+	clock_locked = 1;
+	clock_load = 0;
+}
+
+/* HDMI audio follows the video transaction: a retrain reloads it, an
+ * unchanged signal leaves it playing and a failed custom mode restores it
+ * with the previous output. */
+static void test_hdmi_audio_transaction(void)
+{
+	hdmi_audio_configure(1);
+	hdmi_audio_codec_ready(1);
+	video_mode_init(ZZVMODE_800x600, 0, MNTVA_COLOR_8BIT);
+	output_event_count = 0;
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_16BIT565);
+	ASSERT_OUTPUT_EVENTS(0x1a11, 0x2691, 0x1e00, 0x1a01, 0x2681);
+	video_mode_init(ZZVMODE_1280x720, 0, MNTVA_COLOR_32BIT);
+	assert(output_event_count == 0);
+
+	stage_custom_960(1024, UINT16_MAX);
+	clock_fail_locks = 1;
+	assert(commit_custom(MNTVA_COLOR_32BIT) ==
+	       ZZ_CUSTOM_STATUS_CLOCK_FAILED);
+	ASSERT_OUTPUT_EVENTS(0x1a11, 0x2691, 0x1a11, 0x2691,
+			     0x1e00, 0x1a01, 0x2681);
+	assert(transmitter[0x04] ==
+	       (uint8_t)preset_video_modes[ZZVMODE_1280x720].hmax);
+
+	hdmi_audio_codec_ready(0);
+	hdmi_audio_configure(0);
+}
+
 int main(void)
 {
+	test_hdmi_audio_without_previous_mode();
+
 	/* The persisted boot override follows the viewport bit: a legacy
 	 * bitstream keeps the automatic window. */
 	test_config.videocap_width = 640;
@@ -1599,6 +1669,7 @@ int main(void)
 	test_split_line_frame_work();
 	test_scanout_blank();
 	test_gamma_boot();
+	test_hdmi_audio_transaction();
 
 	puts("video mode switch: PASS");
 	return 0;

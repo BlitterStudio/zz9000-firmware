@@ -1446,6 +1446,56 @@ static void test_z3_write_key(void) {
     mock_set_file(NULL);
 }
 
+/* ---- hdmi_audio: opt-in HDMI stereo, absent differs from off ------- */
+
+static void test_hdmi_audio_key(void) {
+    static const struct {
+        const char *line;
+        uint16_t value;
+    } valid[] = {
+        { "hdmi_audio = on\n", 1 }, { "HDMI_Audio = ON\n", 1 },
+        { "hdmi_audio = 1\n", 1 },  { "hdmi_audio = off\n", 0 },
+        { "hdmi_audio = 0\n", 0 },
+    };
+    uint16_t present = 1;
+    char buf[128];
+
+    CHECK(ZZ_CONFIG_KEY_HDMI_AUDIO == 51);
+    zz_config_reset();
+    CHECK(parse_str("int2 = on\n") == 1);
+    CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) == 0 && !present);
+    CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+    CHECK(strstr(buf, "hdmi_audio") == NULL);
+
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        zz_config_reset();
+        CHECK(parse_str(valid[i].line) == 1);
+        present = 0;
+        CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) ==
+              valid[i].value && present);
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, valid[i].value ? "hdmi_audio = on\n" :
+                                           "hdmi_audio = off\n") == 0);
+        zz_config_reset();
+        CHECK(parse_str(buf) == 1);
+        present = 0;
+        CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) ==
+              valid[i].value && present);
+    }
+
+    /* malformed values neither set the key nor replace a valid one */
+    zz_config_reset();
+    CHECK(parse_str("hdmi_audio = yes\nhdmi_audio =\nhdmi_audio on\n") == 0);
+    CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) == 0 && !present);
+    CHECK(parse_str("hdmi_audio = on\nhdmi_audio = maybe\n") == 1);
+    CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) == 1 && present);
+
+    /* the last valid value wins */
+    zz_config_reset();
+    CHECK(parse_str("hdmi_audio = on\nhdmi_audio = off\n") == 2);
+    CHECK(zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO, &present) == 0 && present);
+}
+
 static void test_sample_file_under_budget(void) {
     /* the shipped sample must fit the 4 KiB parse budget and ships
      * fast_ram commented out (fail-closed default) */
@@ -1458,6 +1508,7 @@ static void test_sample_file_under_budget(void) {
     zz_config_reset();
     CHECK(zz_config_parse(buf, (unsigned)n) >= 0);
     CHECK(!zz_config_get()->fast_ram_present);
+    CHECK(!zz_config_get()->hdmi_audio_present);
 }
 
 int main(void) {
@@ -1501,6 +1552,7 @@ int main(void) {
     test_cpu_clock_key();
     test_z3_write_key();
     test_z3_write_select();
+    test_hdmi_audio_key();
     test_sample_file_under_budget();
 
     if (failures) {

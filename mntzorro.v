@@ -1188,6 +1188,8 @@ module MNTZorro_v0_1_S00_AXI
   // z3_write_fast). A bitstream without it has one path and ignores the bit.
   // Bit 27: slv_reg6[2] and slv_reg6[3] select the early write path and the
   // read-ahead line (see z3_write_early).
+  // Bit 26: audio_clock takes 64-clock stereo I2S from the ADAU1701. The
+  // firmware selects that serial format when set and TDM8 when clear.
 `ifdef ZORRO3
   localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h10000000;
   localparam [31:0] MNTZORRO_CAP_Z3_EARLY       = 32'h08000000;
@@ -1197,7 +1199,8 @@ module MNTZorro_v0_1_S00_AXI
 `endif
   localparam [31:0] MNTZORRO_CAPABILITY_VALUE =
       (VCAP_DIAG_VARIANT_FASTRAM_2FE_BASE ? 32'h80000000 : 32'h00000000) |
-      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS | MNTZORRO_CAP_Z3_EARLY;
+      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS | MNTZORRO_CAP_Z3_EARLY |
+      32'h04000000;
   // Raw sampler words immediately before the configured horizontal crop.
   // Host-visible direct-register offsets are 0x12e0 and 0x1300..0x13ff.
   localparam [15:0] VCAP_PRE_CROP_PROBE_META = 16'h02e0;

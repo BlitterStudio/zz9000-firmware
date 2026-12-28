@@ -1,12 +1,11 @@
 `timescale 1ns / 1ps
 
 /*
- * Integration test for the fixed TDM8 bridge and the exact encrypted Xilinx
+ * Integration test for stereo capture and the exact encrypted Xilinx
  * i2s_receiver_v1_0_2 used by the Vivado 2018.3 generated design.
  */
 module audio_clock_i2s_rx_tb;
-  localparam [15:0] TDM_LEFT = 16'h2468;
-  localparam [15:0] TDM_RIGHT = 16'hace1;
+  localparam [31:0] FIRST_PAIR = 32'h8000_7fff;
   localparam real ADAU_DATA_DELAY_NS = 40.0;
 
   reg fclk_in = 1'b0;
@@ -36,6 +35,7 @@ module audio_clock_i2s_rx_tb;
 
   wire divided_bclk;
   wire bridge_mclk;
+  wire bridge_mreset;
   wire receiver_lrclk;
   wire receiver_sdata;
   wire receiver_irq;
@@ -44,9 +44,11 @@ module audio_clock_i2s_rx_tb;
   wire axis_tvalid;
   reg axis_tready = 1'b1;
 
-  integer axis_words = 0;
-  integer checked_left = 0;
-  integer checked_right = 0;
+  integer checked_pairs = 0;
+  integer next_pair = 0;
+  reg [15:0] last_left;
+  reg have_left = 0;
+  reg checking = 0;
 
   audio_clock bridge (
     .bclk_in(raw_bclk),
@@ -56,6 +58,8 @@ module audio_clock_i2s_rx_tb;
     .sdata_in(raw_sdata),
     .bclk_out(divided_bclk),
     .mclk_out(bridge_mclk),
+    .mreset_out(bridge_mreset),
+    .tx_lrclk_out(),
     .rx_lrclk_out(receiver_lrclk),
     .rx_sdata_out(receiver_sdata)
   );
@@ -64,7 +68,7 @@ module audio_clock_i2s_rx_tb;
     .s_axi_ctrl_aclk(axi_clk),
     .s_axi_ctrl_aresetn(axi_resetn),
     .aud_mclk(bridge_mclk),
-    .aud_mrst(1'b0),
+    .aud_mrst(bridge_mreset),
     .m_axis_aud_aclk(axi_clk),
     .m_axis_aud_aresetn(axi_resetn),
     .s_axi_ctrl_awvalid(axi_awvalid),
@@ -95,25 +99,14 @@ module audio_clock_i2s_rx_tb;
 
   always #5 fclk_in = ~fclk_in;
   always #20 axi_clk = ~axi_clk;
-  always #40.690104 raw_bclk = ~raw_bclk;
 
-  function automatic [255:0] tdm_frame(
-    input reg [15:0] slot0,
-    input reg [15:0] slot1
-  );
-    reg [255:0] value;
-    begin
-      value = 256'b0;
-      value[255 -: 16] = slot0;
-      value[223 -: 16] = slot1;
-      value[191 -: 16] = 16'h1111;
-      value[159 -: 16] = 16'h2222;
-      value[127 -: 16] = 16'h3333;
-      value[95 -: 16] = 16'h4444;
-      value[63 -: 16] = 16'h5555;
-      value[31 -: 16] = 16'h6666;
-      tdm_frame = value;
-    end
+  function automatic [31:0] pattern(input integer n);
+    if (n == 0)
+      pattern = FIRST_PAIR;
+    else if (n == 17)
+      pattern = 32'h7fff_8000;
+    else
+      pattern = {16'h0001 << (n-1), 16'hfffe << (16-n)};
   endfunction
 
   task automatic axi_write(
@@ -154,77 +147,71 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
-  task automatic drive_frame_body(input reg [255:0] value);
-    integer bit_index;
+  task automatic send_bits(input integer bits, input reg [31:0] pair);
+    integer i;
+    reg [63:0] frame;
     begin
-      for (bit_index = 0; bit_index < 127;
-           bit_index = bit_index + 1) begin
-        @(negedge raw_bclk);
-        #(ADAU_DATA_DELAY_NS);
-        raw_sdata = value[255 - bit_index];
+      // I2S: the first bit following a WS edge is the old slot's last
+      // padding bit. Nonzero padding catches incorrect slot selection.
+      frame = {1'b1, pair[31:16], 15'h5555, 1'b1, pair[15:0], 15'h2aaa};
+      for (i = 0; i < bits; i = i+1) begin
+        #162.760 raw_bclk = 1'b1;
+        #162.760 raw_bclk = 1'b0;
+        raw_lrclk <= #(ADAU_DATA_DELAY_NS) i >= 32;
+        raw_sdata <= #(ADAU_DATA_DELAY_NS) frame[63-i];
       end
-
-      @(negedge raw_bclk);
-      raw_lrclk = 1'b1;
-      #(ADAU_DATA_DELAY_NS);
-      raw_sdata = value[128];
-
-      for (bit_index = 128; bit_index < 255;
-           bit_index = bit_index + 1) begin
-        @(negedge raw_bclk);
-        #(ADAU_DATA_DELAY_NS);
-        raw_sdata = value[255 - bit_index];
-      end
-
-      @(negedge raw_bclk);
-      raw_lrclk = 1'b0;
-      #(ADAU_DATA_DELAY_NS);
-      raw_sdata = value[0];
     end
   endtask
 
-  initial begin : codec_source
-    reg [255:0] frame;
-    wait (bridge_resetn);
-    repeat (12) @(negedge raw_bclk);
-    @(negedge raw_bclk);
-    raw_lrclk = 1'b0;
-    #(ADAU_DATA_DELAY_NS);
-    raw_sdata = 1'b0;
-
-    frame = tdm_frame(TDM_LEFT, TDM_RIGHT);
-    forever
-      drive_frame_body(frame);
-  end
-
   always @(posedge axi_clk) begin
     if (axis_tvalid && axis_tready) begin
-      axis_words = axis_words + 1;
-      if (axis_tid == 3'd0 && axis_tdata[27:12] == TDM_LEFT)
-        checked_left = checked_left + 1;
-      if (axis_tid == 3'd1 && axis_tdata[27:12] == TDM_RIGHT)
-        checked_right = checked_right + 1;
+      if (axis_tid === 0) begin
+        if (checking && have_left) $fatal(1, "two left words");
+        last_left = axis_tdata[27:12];
+        have_left = 1;
+      end else if (axis_tid === 1) begin
+        if (checking && !have_left) $fatal(1, "two right words");
+        if (!checking && have_left && {last_left, axis_tdata[27:12]} === FIRST_PAIR)
+          checking = 1;
+        if (checking) begin
+          if ({last_left, axis_tdata[27:12]} !== pattern(next_pair))
+            $fatal(1, "pair %d: got %h %h, expected %h",
+                   next_pair, last_left, axis_tdata[27:12], pattern(next_pair));
+          checked_pairs = checked_pairs + 1;
+          next_pair = (next_pair + 1) % 18;
+        end
+        have_left = 0;
+      end else
+        $fatal(1, "bad channel %d", axis_tid);
     end
   end
+
+  task automatic check_stream;
+    integer n;
+    begin
+      repeat (10) send_bits(64, 32'h2468_ace1);
+      for (n = 0; n < 44; n = n+1)
+        send_bits(64, pattern(n % 18));
+      if (checked_pairs < 36)
+        $fatal(1, "only %d complete stereo pairs", checked_pairs);
+      checking = 0;
+      next_pair = 0;
+      checked_pairs = 0;
+    end
+  endtask
 
   initial begin
     repeat (8) @(posedge fclk_in);
     bridge_resetn = 1'b1;
-
     repeat (8) @(posedge axi_clk);
     axi_resetn = 1'b1;
     repeat (8) @(posedge axi_clk);
     axi_write(8'h08, 32'h00000001);
-
-    while (checked_left < 6 || checked_right < 6)
-      @(posedge axi_clk);
-
-    if (axis_words < 12)
-      $fatal(1, "only %0d AXIS words received", axis_words);
-
-    $display(
-        "audio_clock + Xilinx I2S receiver fixed TDM PASS (L=%0d R=%0d)",
-        checked_left, checked_right);
+    check_stream();
+    send_bits(13, 32'h4321_9876);
+    #50003;
+    check_stream();
+    $display("STEREO RX PASS before and after codec restart");
     $finish;
   end
 

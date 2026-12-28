@@ -5,16 +5,26 @@
 #include <stdint.h>
 
 /*
- * Immutable identity for the production DSP image using the
- * hardware-selected TDM8 slot-0/1 transport. Increment whenever the
+ * Immutable identity for the production DSP image. Increment whenever the
  * compiled signal graph changes; this is a bench identity, not the
  * firmware or coordinated release version.
  */
-#define ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID 0xa206U
-#define ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01   0x0c22U
+#define ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID 0xa207U
+/* ADAU1701 serial output control (0x081E) values. Both are 16-bit, 48 kHz
+ * clock master with the MSB delayed by one BCLK. */
+#define ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01   0x0c22U /* TDM8, BCLK 256*Fs */
+#define ZZ_AUDIO_CODEC_SERIAL_I2S_STEREO    0x0802U /* stereo, BCLK 64*Fs */
 #define ZZ_AUDIO_CODEC_MP_CONTROL           0x444444U
 #define ZZ_AUDIO_CODEC_CORE_LOADING         0x0018U
 #define ZZ_AUDIO_CODEC_CORE_RUNNING         0x001cU
+
+/* The serial format has to match the FPGA audio bridge. ax_stereo is the
+ * MNTZORRO_CAP_AX_STEREO capability of the running bitstream. */
+static inline uint16_t audio_adau_serial_output_control(int ax_stereo)
+{
+	return ax_stereo ? ZZ_AUDIO_CODEC_SERIAL_I2S_STEREO :
+		ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01;
+}
 
 static inline int audio_adau_readback_matches(const uint8_t *expected,
 		const uint8_t *actual, size_t length)
@@ -30,6 +40,13 @@ static inline int audio_adau_readback_matches(const uint8_t *expected,
 		}
 	}
 	return 1;
+}
+
+static inline int audio_adau_verify16(int status, uint16_t value,
+		const uint8_t bytes[2])
+{
+	return status == 0 && bytes[0] == (uint8_t)(value >> 8) &&
+		bytes[1] == (uint8_t)value ? 0 : -1;
 }
 
 /* Incremental setters use 0 while more substeps remain, 1 when the
@@ -68,6 +85,9 @@ enum {
 	ZZ_NUM_AUDIO_PARAMS
 };
 
+/* Record the running bitstream's MNTZORRO_CAP_AX_STEREO capability. Call
+ * before audio_adau_init(); every later load and reload uses it. */
+void audio_set_ax_stereo(int enabled);
 int audio_adau_init(int program_dsp);
 /* Reprogram the ADAU1701 after an external reset, without restarting the
  * FPGA audio formatters: their TX DMA position is live fabric state.

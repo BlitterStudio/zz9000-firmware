@@ -1092,6 +1092,8 @@ static void minigl_begin_amiga_reset(void)
 /* Pulse the ADAU1701 RESET. */
 static void audio_dsp_pulse_reset(void)
 {
+	/* A mode change during the load must not expose the DSP defaults. */
+	hdmi_audio_codec_ready(0);
 	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 8 | 0);
 	// Hold RESET low long enough for the Audio card RC filter.
 	usleep(1000);
@@ -1099,9 +1101,8 @@ static void audio_dsp_pulse_reset(void)
 	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 0);
 }
 
-/* Set while a runtime DSP reload has not completed. The watch retries it,
- * backing off from 1 s to 32 s so a dead chip costs little core-0 time;
- * an Amiga reset reloads the DSP itself and clears it. */
+/* A failed DSP load or scene restore needs another attempt, even after
+ * an Amiga reset. Back off from 1 s to 32 s to limit core-0 time. */
 static int adau_recovery_pending;
 static uint32_t adau_watch_interval_s = 1U;
 
@@ -1143,6 +1144,7 @@ static void audio_dsp_watch(void)
 	adau_enabled = audio_adau_reload();
 	audio_set_codec_present(adau_enabled);
 	if (adau_enabled && audio_scene_reapply_after_dsp_reload() == 0) {
+		hdmi_audio_codec_ready(1);
 		adau_recovery_pending = 0;
 		adau_watch_interval_s = 1U;
 		printf("[audio] DSP reloaded\n");
@@ -1224,7 +1226,7 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	 * after power-on, before any host driver runs): a Zorro reset does not
 	 * touch the audio path in the RTL. Keep it instead of reloading the
 	 * program and scene a second time. */
-	int keep_dsp = !boot_pass && adau_enabled &&
+	int keep_dsp = !boot_pass && adau_enabled && !adau_recovery_pending &&
 	               audio_adau_write_count() ==
 	               adau_writes_after_reset_pass;
 	const char *audio_dsp_reset_message = "";
@@ -1323,9 +1325,17 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 		 * apply. A failed apply leaves the DSP at those defaults; one
 		 * retry covers a transient write failure before owners can be
 		 * serviced. */
-		if (adau_enabled && audio_scene_apply_after_dsp_init() == -1) {
-			printf("[scene] post-reset apply failed; DSP holds defaults\n");
-			audio_scene_apply_after_dsp_init();
+		adau_recovery_pending = 0;
+		if (adau_enabled) {
+			int result = audio_scene_apply_after_dsp_init();
+			if (result != 0) {
+				printf("[scene] post-reset apply failed; retrying\n");
+				result = audio_scene_apply_after_dsp_init();
+			}
+			if (result == 0)
+				hdmi_audio_codec_ready(1);
+			else
+				adau_recovery_pending = 1;
 		}
 	} else {
 		/* The DSP is kept, but the formatters still have to follow the
@@ -1335,8 +1345,7 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 		 * restart. */
 		audio_init_i2s();
 	}
-	/* This pass reloaded the DSP or verified it running. */
-	adau_recovery_pending = 0;
+	/* A failed scene restore is retried by the regular DSP watch. */
 	adau_watch_interval_s = 1U;
 	adau_writes_after_reset_pass = audio_adau_write_count();
 
@@ -1516,6 +1525,12 @@ int main() {
 		       " (no valid setting read)");
 	}
 
+	/* Both ELF families share the loader. Never switch an older FPGA
+	 * away from TDM8, regardless of the user's requested HDMI mode. */
+	const int ax_stereo = (mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7) &
+		MNTZORRO_CAP_AX_STEREO) != 0;
+	audio_set_ax_stereo(ax_stereo);
+	hdmi_audio_configure(ax_stereo && zz_config_get()->hdmi_audio);
 	video_state = video_init();
 
 	if (zz_config_get()->scanline_mode_present ||

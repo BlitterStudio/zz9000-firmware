@@ -6,12 +6,19 @@ SigmaStudio 4.7 project is `dsp/limiter-postvolume.dspproj`. The profile runs
 at 48 kHz and enables a post-volume, stereo-linked peak limiter at 0.47 FS on
 boot.
 
-Firmware uses the fixed TDM8 capture transport. It writes and verifies
-`0x0c22` at codec register `0x081e`; ADC left and right use slots 0 and 1.
-The FPGA converts those slots to the stereo I2S stream used by the existing
-receiver, formatter, DMA, firmware, and AHI path. Rate conversion to and from
+The codec is the clock master of the FPGA audio bridge, so its serial output
+format follows the bitstream. Firmware writes and verifies codec register
+`0x081e`: `0x0802` (stereo, 64 bit clocks per frame) when the bitstream
+advertises the AX stereo capability (`MNTZORRO_REG7` bit 26), and `0x0c22`
+(TDM8) otherwise. ADC left and right leave on `DIG0` and `DIG1` in both, which
+are slots 0 and 1 in TDM8. The FPGA hands capture to the same receiver,
+formatter, DMA, firmware, and AHI path either way. Rate conversion to and from
 this 48 kHz domain is described in
 [`docs/audio-conversion.md`](../docs/audio-conversion.md).
+
+Keep the firmware and bitstream together when installing or rolling back a
+BOOT image. An older firmware always programs TDM8, which the stereo bridge
+cannot capture.
 
 ## Signal path
 
@@ -20,6 +27,12 @@ and physical right RCA / ADC1 to `Output6` / `DIG1`. It combines ADC/Paula
 stereo and FPGA playback in `St Mixer1`, then applies the stereo separation
 crossfeed (`SepMixL` / `SepMixR`), low-pass filtering, prefactor, equalizer,
 volume/pan, the limiter, and `DAC0` / `DAC1`.
+
+The limiter outputs also feed `DIG2` / `DIG3` through the `HdmiTapL` and
+`HdmiTapR` T connections, so the digital pair carries the same signal as the
+line outputs. In the stereo format it leaves the codec on `SDATA_OUT1`. HDMI
+audio uses this pair and needs a wired card; see
+[HDMI audio](../docs/configuration.md#hdmi-audio).
 
 The crossfeed is a 2x2 matrix, `L' = own*L + cross*R` and `R' = own*R +
 cross*L` with `own = (1+s)/2` and `cross = (1-s)/2` for a separation `s` of 0
@@ -62,7 +75,8 @@ On a ZZ9000AX R1 card, the a203 characterization image captured two distinct
 channels through TDM8 slots 0 and 1, while the conventional I2S setup gave an
 exact-zero right channel. The production image leaves out the
 characterization mode, pattern generator, raw-frame snapshots, and its control
-portal.
+portal. The stereo format and the `DIG2` / `DIG3` pair have no recorded
+hardware result yet.
 
 The pre-limiter project
 `zz9000ax/zz9000ax-mix1-lowpass-eq.dspproj` is kept for comparison.

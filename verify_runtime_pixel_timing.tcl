@@ -132,7 +132,7 @@ if {$hold_uncertainty < $runtime_pixel_min_uncertainty_ns} {
 
 # Exhaustive per-clock-group check: any negative setup or hold slack in any
 # clock group (including input-delay port launches, whose from-clock is the
-# port clock such as i2s_mclk or zorro_fcs) fails the gate with the
+# port clock such as ax_bclk or zorro_fcs) fails the gate with the
 # offending group named.  A single global worst-path query historically
 # reported only one number and hid which domain was marginal; the trial
 # i2s_mclk path (fast-corner input setup, +0.143 ns only after post-route
@@ -170,6 +170,34 @@ if {[llength $i2s_setup_paths] == 0} {
     error "The i2s_mclk clock has no setup timing path"
 }
 set i2s_setup_slack [get_property SLACK [lindex $i2s_setup_paths 0]]
+
+# Do not count unrelated internal paths as evidence for the codec pins.
+# The pad-to-core crossings have a datapath-only setup bound, no hold arc.
+foreach {name start end} {
+    capture I2SI_D0 ax_bclk
+    frame I2SO_LRCLK ax_bclk
+    bridge ax_bclk i2s_mclk
+    playback i2s_mclk I2SO_D0
+} {
+    set from [get_clocks -quiet $start]
+    if {![llength $from]} {set from [get_ports $start]}
+    set to [get_clocks -quiet $end]
+    if {![llength $to]} {set to [get_ports $end]}
+    foreach delay {max min} {
+        if {$name eq "bridge" && $delay eq "min"} {continue}
+        set paths [get_timing_paths -quiet -from $from -to $to -delay_type $delay -max_paths 1]
+        if {![llength $paths]} {error "Missing AX $name $delay path ($start -> $end)"}
+        set path [lindex $paths 0]
+        if {$name eq "playback" && [get_property ENDPOINT_CLOCK $path] ne "ax_serial"} {
+            error "AX playback must be timed against the forwarded serial clock"
+        }
+        set slack [get_property SLACK $path]
+        if {![string is double -strict $slack]} {error "Untimed AX $name $delay path"}
+        puts "TIMING_GATE: ax_${name}_${delay}=${slack}ns"
+        if {$delay eq "max"} {set i2s_setup_slack [expr {min($i2s_setup_slack, $slack)}]}
+        if {$slack < 0} {error "AX $name $delay failed: ${slack}ns"}
+    }
+}
 
 set overall_setup_path [get_timing_paths -quiet -delay_type max -max_paths 1 -nworst 1]
 set overall_hold_path [get_timing_paths -quiet -delay_type min -max_paths 1 -nworst 1]

@@ -68,6 +68,7 @@ static volatile uint16_t audio_tx_status =
 	ZZ_AUDIO_TX_STATUS_CAPABLE |
 	((AUDIO_NUM_PERIODS - 1U) << ZZ_AUDIO_TX_STATUS_PERIOD_SHIFT);
 static volatile uint8_t audio_codec_is_present = 0;
+static uint8_t audio_ax_stereo;
 static volatile uint8_t audio_capture_ready = 0;
 static volatile uint8_t audio_rx_last_completed_period =
     AUDIO_NUM_PERIODS - 1U;
@@ -723,10 +724,7 @@ static int audio_adau_write16_verified(uint16_t address, uint16_t value,
 		status = adau_read16(0x34, address, bytes);
 	if (readback != NULL)
 		*readback = (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
-	if (status != 0 || bytes[0] != (uint8_t)(value >> 8) ||
-			bytes[1] != (uint8_t)value)
-		return -1;
-	return 0;
+	return audio_adau_verify16(status, value, bytes);
 }
 
 static int audio_adau_write24_verified(uint16_t address, uint32_t value,
@@ -788,6 +786,11 @@ static void audio_adau_lpf_coefficients(int f0, double coefficients[5])
 // needs the default ring must compare against this and re-init.
 uint8_t* audio_get_inited_tx_buffer() {
 	return audio_inited_tx_buffer;
+}
+
+void audio_set_ax_stereo(int enabled)
+{
+	audio_ax_stereo = enabled ? 1U : 0U;
 }
 
 // returns 1 if adau1701 found, otherwise 0
@@ -866,32 +869,23 @@ static int audio_adau_load(int program_dsp) {
 	printf("[adau] read from 2087: %02x%02x (status: %d)\n", rbuf[0], rbuf[1], status);
 
 	/*
-	 * Production capture uses TDM8 with ADC left/right in slots 0/1.
-	 * The master-mode divider remains at 256*Fs, so the existing playback
-	 * formatter continues to receive its codec-synchronous 12.288 MHz
-	 * master clock while the FPGA normalizes those two TDM slots to I2S.
+	 * The codec is the clock master for the FPGA audio bridge, so its
+	 * serial output format follows the bitstream. Capture takes ADC
+	 * left/right from DIG0/1 on SDATA_OUT0 in both formats: TDM8 slots
+	 * 0/1, or the stereo I2S pair, which also puts DIG2/3 on SDATA_OUT1.
 	 */
-	u16 serial_output_control =
-			ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01;
-	status = adau_write16(i, 0x081e, serial_output_control);
-	printf("[adau] write serial output control: %d\n", status);
-	if (status != 0) {
-		return 0;
-	}
-
-	rbuf[0] = 0;
-	rbuf[1] = 0;
-	status = adau_read16(i, 0x081e, rbuf);
-	if (status != 0 ||
-			rbuf[0] != (u8)(serial_output_control >> 8) ||
-			rbuf[1] != (u8)serial_output_control) {
+	uint16_t serial_output_control =
+			audio_adau_serial_output_control(audio_ax_stereo);
+	uint16_t serial_readback = 0U;
+	if (audio_adau_write16_verified(0x081e, serial_output_control,
+			&serial_readback) != 0) {
 		printf("[adau] serial output control verify failed: "
-				"%02x%02x != %04x (status: %d)\n",
-				rbuf[0], rbuf[1], serial_output_control, status);
+				"%04x != %04x\n",
+				serial_readback, serial_output_control);
 		return 0;
 	}
-	printf("[adau] verified serial output control: %02x%02x\n",
-			rbuf[0], rbuf[1]);
+	printf("[adau] verified serial output control: %04x\n",
+			serial_readback);
 
 	uint32_t mp_readback = 0U;
 	status = audio_adau_write24_verified(
@@ -955,8 +949,9 @@ static int audio_adau_load(int program_dsp) {
 		return 0;
 	}
 
-	printf("[adau] capture build %04x: TDM8 slots 0/1 active\n",
-			ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID);
+	printf("[adau] capture build %04x: %s active\n",
+			ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID,
+			audio_ax_stereo ? "stereo I2S" : "TDM8 slots 0/1");
 	return 1;
 }
 

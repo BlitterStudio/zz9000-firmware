@@ -21,11 +21,11 @@
 	} while (0)
 
 static const char normal_project_sha256[] =
-	"61f85f6c77638b0c8be2c9488a4212ad"
-	"8f63b5646e4f5bc592bdf9bd568a917b";
+	"a98e858c803ca5a48d912e1312abc151"
+	"1188ce50e172736bcbde245180da7197";
 static const char normal_program_sha256[] =
-	"f92a1dd782cae39edb826c4b16d2d56b"
-	"9e93782f8d1ad8b1134186d6723baaa3";
+	"bbd31e69f00ee61f886ec3a52e0f0542"
+	"0fb2c717b5a7c448cea98a0fbdae231f";
 static const char normal_parameter_sha256[] =
 	"b65b282b9fc09fadc4238db036f07536"
 	"3facc1d0c98fe4960d3f2b6d9e3bd59f";
@@ -109,12 +109,46 @@ static void test_normal_image_identity(void)
 
 static void test_production_transport_contract(void)
 {
-	CHECK(ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID == 0xa206U);
-	CHECK(ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01 == 0x0c22U);
+	CHECK(ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID == 0xa207U);
 	CHECK(ZZ_AUDIO_CODEC_MP_CONTROL == 0x444444U);
 	CHECK(ZZ_AUDIO_CODEC_CORE_LOADING == 0x0018U);
 	CHECK(ZZ_AUDIO_CODEC_CORE_RUNNING == 0x001cU);
 	CHECK(ZZ_NUM_AUDIO_PARAMS == 23U);
+}
+
+/* Field layout of serial output control register 0x081E, ADAU1701 data
+ * sheet Rev. C, table 47. */
+static void test_serial_output_formats(void)
+{
+	const uint16_t legacy = audio_adau_serial_output_control(0);
+	const uint16_t stereo = audio_adau_serial_output_control(1);
+	const uint16_t formats[2] = { legacy, stereo };
+	unsigned i;
+
+	for (i = 0; i < 2U; ++i) {
+		CHECK((formats[i] & 0xc000U) == 0U);
+		CHECK((formats[i] & 0x3000U) == 0U); /* default polarities */
+		CHECK((formats[i] & 0x0800U) != 0U); /* clock master */
+		CHECK(((formats[i] >> 7) & 3U) == 0U); /* LRCLK 48 kHz */
+		CHECK((formats[i] & 0x0040U) == 0U); /* 50% word clock */
+		CHECK(((formats[i] >> 2) & 7U) == 0U); /* I2S bit delay */
+		CHECK((formats[i] & 3U) == 2U); /* 16-bit words */
+	}
+	/* Older bitstreams: TDM8 at 49.152 MHz / 4 = 256*Fs. */
+	CHECK((legacy & 0x0020U) != 0U);
+	CHECK(((legacy >> 9) & 3U) == 2U);
+	/* Stereo pairs at 49.152 MHz / 16 = 64*Fs. TDM off keeps DIG2/3 on
+	 * SDATA_OUT1. */
+	CHECK((stereo & 0x0020U) == 0U);
+	CHECK(((stereo >> 9) & 3U) == 0U);
+
+	const uint8_t tdm8_readback[] = { 0x0c, 0x22 };
+	const uint8_t stereo_readback[] = { 0x08, 0x02 };
+	CHECK(audio_adau_verify16(0, stereo, stereo_readback) == 0);
+	CHECK(audio_adau_verify16(0, legacy, tdm8_readback) == 0);
+	CHECK(audio_adau_verify16(0, legacy, stereo_readback) == -1);
+	CHECK(audio_adau_verify16(0, stereo, tdm8_readback) == -1);
+	CHECK(audio_adau_verify16(-1, stereo, stereo_readback) == -1);
 }
 
 static void test_parameter_map(void)
@@ -317,6 +351,7 @@ int main(void)
 {
 	test_normal_image_identity();
 	test_production_transport_contract();
+	test_serial_output_formats();
 	test_parameter_map();
 	test_prefactor_gain_contract();
 	test_master_chain_parameter_order();

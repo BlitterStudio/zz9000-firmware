@@ -1041,6 +1041,14 @@ static void test_runtime_dsp_reload_keeps_trims(void)
 	audio_scene_select(0);
 	pump_scene();
 
+	/* A load alone is not enough to resume playback. If restoring a
+	 * band fails the caller must keep audio muted and retry the full
+	 * scene, including the live owner trim, at the next reload. */
+	fail_eq_band = 3;
+	check(audio_scene_reapply_after_dsp_reload() == -1 &&
+		audio_scene_quiescent(),
+		"failed reload reports scene failure and permits retry", NULL);
+
 	/* audio_adau_init(1) leaves the power-on mixer. Simulated here. */
 	clear_writes();
 	audio_adau_set_lpf_params(23900);

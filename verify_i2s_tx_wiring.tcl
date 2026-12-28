@@ -44,4 +44,20 @@ if {[lsearch -exact $tx_sclk_drivers $bridge_bclk] < 0} {
     error "i2s_transmitter_0/sclk_in drivers ($tx_sclk_drivers) omit $bridge_bclk"
 }
 
+foreach {output pin consumers} {
+    mclk_out aud_mclk {i2s_transmitter_0 i2s_receiver_0 audio_formatter_0}
+    mreset_out aud_mrst {i2s_transmitter_0 i2s_receiver_0}
+    mreset_out aud_mreset {audio_formatter_0}
+    bclk_out sclk_in {i2s_receiver_0}
+} {
+    set source [require_one "bridge $output" [get_pins -hier -regexp ".*/audio_clock_0/$output"]]
+    foreach consumer $consumers {
+        set sink [require_one "$consumer/$pin" [get_pins -hier -regexp ".*/$consumer/$pin"]]
+        set drivers [get_pins -of_objects [get_nets -of_objects $sink] -filter {DIRECTION == OUT}]
+        if {[lsearch -exact $drivers $source] < 0} {
+            error "$sink not driven by $source"
+        }
+    }
+}
+
 puts "I2S TX wiring: regenerated LRCLK and serial clock topology verified"

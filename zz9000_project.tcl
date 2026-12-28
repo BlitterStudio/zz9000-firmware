@@ -676,7 +676,7 @@ proc create_hier_cell_video { parentCell nameHier } {
   set I2SO_LRCLK [ create_bd_port -dir I I2SO_LRCLK ]
   set I2SO_MCLK [ create_bd_port -dir O -type clk I2SO_MCLK ]
   set_property -dict [ list \
-   CONFIG.FREQ_HZ {20000000} \
+   CONFIG.FREQ_HZ {1536000} \
  ] $I2SO_MCLK
   set I2SO_RESETn [ create_bd_port -dir O -from 0 -to 0 I2SO_RESETn ]
   set VCAP_B0 [ create_bd_port -dir I VCAP_B0 ]
@@ -1554,7 +1554,7 @@ proc create_hier_cell_video { parentCell nameHier } {
   connect_bd_net -net video_subsystem_VGA_HS [get_bd_ports VGA_HS] [get_bd_pins video/VGA_HS]
   connect_bd_net -net video_subsystem_VGA_VS [get_bd_ports VGA_VS] [get_bd_pins video/VGA_VS]
   connect_bd_net -net xlconcat_0_dout [get_bd_pins processing_system7_0/IRQ_F2P] [get_bd_pins xlconcat_0/dout]
-  connect_bd_net -net xlconstant_0_dout [get_bd_pins audio_formatter_0/aud_mreset] [get_bd_pins i2s_receiver_0/aud_mrst] [get_bd_pins i2s_transmitter_0/aud_mrst] [get_bd_pins proc_sys_reset_0/peripheral_reset]
+  connect_bd_net -net audio_clock_0_mreset_out [get_bd_pins audio_formatter_0/aud_mreset] [get_bd_pins i2s_receiver_0/aud_mrst] [get_bd_pins i2s_transmitter_0/aud_mrst] [get_bd_pins audio_clock_0/mreset_out]
   connect_bd_net -net xlslice_0_Dout [get_bd_ports VGA_R] [get_bd_pins xlslice_0/Dout]
   connect_bd_net -net xlslice_1_Dout [get_bd_ports VGA_G] [get_bd_pins xlslice_1/Dout]
   connect_bd_net -net xlslice_2_Dout [get_bd_ports VGA_B] [get_bd_pins xlslice_2/Dout]
@@ -1781,7 +1781,7 @@ preplace netloc ZORRO_NCFGIN_1 1 0 6 NJ 1860 NJ 1860 NJ 1860 NJ 1860 NJ 1860 NJ
 preplace netloc ZORRO_NCCS_1 1 0 6 NJ 1780 NJ 1780 NJ 1780 NJ 1780 NJ 1780 NJ
 preplace netloc VCAP_B7_0_1 1 0 6 NJ 2120 NJ 2120 NJ 2120 NJ 2120 NJ 2120 NJ
 preplace netloc ZORRO_NBGN_0_1 1 0 6 NJ 1660 NJ 1660 NJ 1660 NJ 1660 NJ 1660 NJ
-preplace netloc xlconstant_0_dout 1 2 4 850 310 1220 390 1650J 310 2110J
+preplace netloc audio_clock_0_mreset_out 1 2 4 850 310 1220 390 1650J 310 2110J
 preplace netloc ZORRO_E7M_1 1 0 6 NJ 1880 NJ 1880 NJ 1880 NJ 1880 NJ 1880 NJ
 preplace netloc MNTZorro_v0_1_S00_AXI_0_zz900ax_reset_out 1 6 2 2740 2310 NJ
 preplace netloc ZORRO_READ_1 1 0 6 NJ 1680 NJ 1680 NJ 1680 NJ 1680 NJ 1680 NJ

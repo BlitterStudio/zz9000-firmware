@@ -222,11 +222,10 @@ synthesis, `verify_i2s_tx_wiring.tcl` after synthesis, and
 `ZZ9000_proto/ZZ9000_proto.runs/impl_1/` before the builder copies it to its
 requested output.
 
-The I2S wiring gate requires the `I2SO_LRCLK` pad to drive `audio_clock_0`,
-the regenerated LRCLK to drive the transmitter, and `audio_clock_0/bclk_out`
-to drive its serial clock. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
-describes the regenerator, its setup margin, and why the margins of the
-registered-LRCLK trial are not timing evidence.
+The I2S wiring gate checks that capture and playback use the stereo bridge
+in `audio_clock_0`. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
+covers the codec clocks, the simulated sample checks and the paths that
+must pass after routing.
 
 ### Sweep placement directives for a timing-qualified variant
 

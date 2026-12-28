@@ -77,12 +77,18 @@
  * III variants set it. */
 #define MNTZORRO_CAP_Z3_EARLY 0x08000000UL
 
+/* REG7 bit 26: the FPGA audio bridge takes 64-clock stereo I2S from the
+ * ADAU1701, which frees SDATA_OUT1 for a second stereo pair. Every variant
+ * sets it. Older bitstreams read zero and expect TDM8; see
+ * audio_set_ax_stereo(). */
+#define MNTZORRO_CAP_AX_STEREO 0x04000000UL
+
 /* Every REG7 capability bit. Add new REG7 capabilities here so they never
  * leak into the aperture size. */
 #define MNTZORRO_REG7_CAPABILITY_MASK \
 	(MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT | \
 	 MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z3_WRITE_PATHS | \
-	 MNTZORRO_CAP_Z3_EARLY)
+	 MNTZORRO_CAP_Z3_EARLY | MNTZORRO_CAP_AX_STEREO)
 
 /* The Z2 aperture byte count carried in a REG7 read (zero on Z3 and on
  * pre-generation-2 Z2 bitstreams). */

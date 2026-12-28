@@ -1,5 +1,6 @@
 #include "xiicps.h"
 #include "hdmi.h"
+#include "interrupt.h"
 #include <stdio.h>
 #include <sleep.h>
 
@@ -8,6 +9,7 @@
 #define IIC_SCLK_RATE	400000
 #define I2C_PAUSE 10
 #define SII9022_SYS_CTRL 0x1a
+#define SII9022_SYS_CTRL_HDMI 0x01
 #define SII9022_SYS_CTRL_PWR_DWN 0x10
 
 // I2C controller instances
@@ -23,8 +25,12 @@ int i2c_write_byte(XIicPs* iic, u8 i2c_addr, u8 addr, u8 value) {
 	status = XIicPs_MasterSendPolled(iic, buffer, 2, i2c_addr);
 	while (XIicPs_BusIsBusy(iic)) {};
 	usleep(I2C_PAUSE);
+	if (status != XST_SUCCESS)
+		return status;
 
 	status = XIicPs_MasterSendPolled(iic, buffer, 1, i2c_addr);
+	if (status != XST_SUCCESS)
+		return status;
 	while (XIicPs_BusIsBusy(iic)) {};
 	usleep(I2C_PAUSE);
 	buffer[1] = 0xff;
@@ -101,13 +107,14 @@ static struct sii9022_reg sii9022_mode[SII_MODE_REG_COUNT] = {
  * selection explicit instead of hiding it in a packed register table. */
 static u8 sii9022_output_ctrl;
 
-static void hdmi_ctrl_write_regs(const struct sii9022_reg *regs, int count) {
-	int i;
+static int hdmi_ctrl_write_regs(const struct sii9022_reg *regs, int count) {
+	int i, status = XST_SUCCESS;
 
 	for (i = 0; i < count; i++) {
-		hdmi_ctrl_write_byte(regs[i].addr, regs[i].value);
+		status |= hdmi_ctrl_write_byte(regs[i].addr, regs[i].value);
 		usleep(1);
 	}
+	return status;
 }
 
 static void hdmi_set_video_mode(u16 htotal, u16 vtotal, u32 pixelclock_hz,
@@ -141,6 +148,101 @@ static void hdmi_set_video_mode(u16 htotal, u16 vtotal, u32 pixelclock_hz,
 
 static int hdmi_initialized = 0;
 
+/* Only a completed HDMI video transaction may be rearmed after a DSP
+ * reload. A failed PLL lock can leave a prepared mode with TMDS down. */
+static int audio_requested;
+static int audio_codec_is_ready;
+static int audio_output;
+static int video_prepared;
+static int audio_armed;
+
+/* TPI 0x26: I2S input, two-channel layout, PCM; bit 4 mutes. */
+static const u8 sii9022_audio_mute[] = { 0x26, 0x91 };
+static const u8 sii9022_audio_unmute[] = { 0x26, 0x81 };
+
+/* The muted audio setup as length-prefixed I2C writes, in the order of
+ * Linux sii902x_audio_hw_params(), for 48 kHz 16-bit stereo on SD0.
+ * 0x20: sample on SCK rising, standard I2S, left while WS is low (TPI
+ * Programmer's Reference; Linux sets the opposite WS bit). Only SCK, WS and
+ * SD0 are driven: the data sheet allows an internally generated audio master
+ * clock instead of MCLK but names no register for it, so the MCLK multiplier
+ * stays zero. The InfoFrame follows the Programmer's Reference, where 0xBF
+ * selects the buffer and repeat mode and the frame starts at 0xC0. */
+static const u8 sii9022_audio_setup[] = {
+	2, 0x26, 0x91,
+	2, 0x20, 0x80,
+	2, 0x1f, 0x80,			/* SD0 to FIFO 0 */
+	2, 0x27, 0x58,			/* 16 bit, 48 kHz */
+	6, 0x21, 0x04, 0x00, 0x00, 0x02, 0x02,	/* IEC 60958 status */
+	16, 0xbf, 0xc2, 0x84, 0x01, 0x0a, 0x70, 0x01,	/* two channels */
+		0, 0, 0, 0, 0, 0, 0, 0, 0,
+	2, 0xbc, 0x02,			/* page 2 register 0x24: */
+	2, 0xbd, 0x24,			/* 16-bit I2S input words */
+	2, 0xbe, 0x02,
+};
+
+/* AVI InfoFrame for HDMI mode: checksum, then RGB with no VIC or aspect. */
+static const u8 sii9022_avi_infoframe[] = {
+	0x0c, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+/* One write without read-back, for InfoFrame and indexed registers that
+ * must not be read back. Returns the status of the send itself. */
+static int sii9022_send(const u8 *data, int count)
+{
+	int status;
+
+	while (XIicPs_BusIsBusy(&Iic)) {};
+	status = XIicPs_MasterSendPolled(&Iic, (u8 *)data, count, HDMI_I2C_ADDR);
+	while (XIicPs_BusIsBusy(&Iic)) {};
+	usleep(I2C_PAUSE);
+	if (status != XST_SUCCESS)
+		printf("[hdmi] write to 0x%x failed\n", data[0]);
+	return status;
+}
+
+static int sii9022_audio_load(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(sii9022_audio_setup);
+			i += sii9022_audio_setup[i] + 1U) {
+		int status = sii9022_send(&sii9022_audio_setup[i + 1U],
+			sii9022_audio_setup[i]);
+
+		if (status != XST_SUCCESS)
+			return status;
+	}
+	return XST_SUCCESS;
+}
+
+void hdmi_audio_configure(int requested) {
+	audio_requested = requested != 0;
+}
+
+void hdmi_audio_codec_ready(int ready) {
+	uint32_t video_irq_enabled;
+
+	if (!audio_requested) {
+		audio_codec_is_ready = ready;
+		return;
+	}
+
+	/* A mode set from the video interrupt writes the same registers. */
+	video_irq_enabled = video_interrupt_pause();
+	audio_codec_is_ready = ready;
+	/* Before the first HDMI mode, prepare_mode() picks the state up. */
+	if (audio_output) {
+		if (!ready)
+			sii9022_send(sii9022_audio_mute,
+				sizeof(sii9022_audio_mute));
+		else if (sii9022_audio_load() == XST_SUCCESS)
+			sii9022_send(sii9022_audio_unmute,
+				sizeof(sii9022_audio_unmute));
+	}
+	video_interrupt_restore(video_irq_enabled);
+}
+
 static void hdmi_ctrl_initialize(void) {
 	XIicPs_Config *config;
 	config = XIicPs_LookupConfig(IIC_DEVICE_ID);
@@ -171,27 +273,63 @@ static void hdmi_ctrl_initialize(void) {
 }
 
 void hdmi_ctrl_prepare_mode(struct zz_video_mode *mode) {
+	int status = XST_SUCCESS;
+
 	if (!hdmi_initialized) {
 		hdmi_ctrl_initialize();
 		hdmi_ctrl_write_regs(sii9022_setup,
 			sizeof(sii9022_setup) / sizeof(sii9022_setup[0]));
 	}
+	audio_output = 0;
 
 	/* A real TMDS clock loss gives displays an unambiguous retraining
 	 * event. Merely changing the live input clock can leave some receivers
 	 * latched in "out of range" until their input is toggled. */
-	hdmi_ctrl_write_byte(SII9022_SYS_CTRL, SII9022_SYS_CTRL_PWR_DWN);
+	if (audio_requested) {
+		static const u8 hdmi_power_down[] = { SII9022_SYS_CTRL,
+			SII9022_SYS_CTRL_PWR_DWN | SII9022_SYS_CTRL_HDMI };
+
+		status = sii9022_send(hdmi_power_down, sizeof(hdmi_power_down));
+	} else {
+		hdmi_ctrl_write_byte(SII9022_SYS_CTRL, SII9022_SYS_CTRL_PWR_DWN);
+	}
 	hdmi_set_video_mode(mode->hmax, mode->vmax, mode->phz, mode->vhz,
 		mode->hdmi);
-	hdmi_ctrl_write_regs(sii9022_mode, SII_MODE_REG_COUNT);
+	status |= hdmi_ctrl_write_regs(sii9022_mode, SII_MODE_REG_COUNT);
+
+	if (!audio_requested)
+		return;
+	status |= sii9022_send(sii9022_avi_infoframe,
+		sizeof(sii9022_avi_infoframe));
+	video_prepared = status == XST_SUCCESS;
+	if (audio_codec_is_ready && video_prepared)
+		audio_armed = sii9022_audio_load() == XST_SUCCESS;
+	else {
+		audio_armed = 0;
+		sii9022_send(sii9022_audio_mute, sizeof(sii9022_audio_mute));
+	}
 }
 
 void hdmi_ctrl_enable_output(void) {
+	static const u8 power_d0[] = { 0x1e, 0x00 };
+	static const u8 hdmi_on[] = { SII9022_SYS_CTRL, SII9022_SYS_CTRL_HDMI };
+	int status;
+
 	if (!hdmi_initialized)
 		return;
 
 	/* hdmi_set_video_mode() prepared the DVI/HDMI selection while leaving
 	 * the power-down bit clear. */
-	hdmi_ctrl_write_byte(SII9022_SYS_CTRL, sii9022_output_ctrl);
+	if (!audio_requested) {
+		hdmi_ctrl_write_byte(SII9022_SYS_CTRL, sii9022_output_ctrl);
+		return;
+	}
+
+	/* The chip takes DVI or HDMI from 0x1a bit 0 only when D0 is written. */
+	status = sii9022_send(power_d0, sizeof(power_d0));
+	status |= sii9022_send(hdmi_on, sizeof(hdmi_on));
+	audio_output = video_prepared && status == XST_SUCCESS;
+	if (audio_output && audio_armed && audio_codec_is_ready)
+		sii9022_send(sii9022_audio_unmute, sizeof(sii9022_audio_unmute));
 }
 
