@@ -98,7 +98,7 @@ static long skip_string(long offset)
   return offset + 4L + (long)length;
 }
 
-static int check(const char *path, int expect_type, int expect_default_tool)
+static int check(const char *path, int expect_type, int player)
 {
   long offset;
   unsigned long render;
@@ -125,9 +125,11 @@ static int check(const char *path, int expect_type, int expect_default_tool)
   if (type != expect_type) return 7;
   default_tool = be32(50L);
   tooltypes = be32(54L);
-  if (expect_default_tool && default_tool == 0UL) return 8;
-  if (!expect_default_tool && default_tool != 0UL) return 9;
-  if (tooltypes == 0UL) return 10;
+  if ((default_tool != 0UL) != (type == WB_PROJECT)) return 8;
+  /* ZZView needs the selected image (GADGHIMAGE) and the ASL stack. */
+  if (!player && ((be16(16L) & 3U) != 2U || select == 0UL ||
+                  be32(74L) < 65536UL)) return 9;
+  if ((tooltypes != 0UL) != player) return 10;
 
   offset = 78L;
   offset = skip_image(offset);
@@ -142,7 +144,7 @@ static int check(const char *path, int expect_type, int expect_default_tool)
   }
 
   /* ToolTypes: a LONG of (count + 1) * 4, then each entry. */
-  {
+  if (tooltypes) {
     unsigned long header;
     unsigned long count;
     unsigned long i;
@@ -187,10 +189,8 @@ static int check(const char *path, int expect_type, int expect_default_tool)
       }
       offset = next;
     }
-    /* Nothing unaccounted for: a trailing surprise means the layout is
-     * wrong somewhere above. */
-    if (offset != icon_length) return 25;
   }
+  if (offset != icon_length) return 25;
   free(icon);
   icon = 0;
   return 0;
@@ -200,14 +200,16 @@ int main(int argc, char **argv)
 {
   int rc;
 
-  if (argc != 3) {
-    printf("usage: %s <zzplay.info> <zzplay-project.info>\n", argv[0]);
+  if (argc != 4) {
+    printf("usage: %s <zzplay.info> <zzplay-project.info> <ZZView.info>\n", argv[0]);
     return 2;
   }
-  rc = check(argv[1], WB_TOOL, 0);
+  rc = check(argv[1], WB_TOOL, 1);
   if (rc != 0) { printf("tool icon check %d\n", rc); return 30 + rc; }
   rc = check(argv[2], WB_PROJECT, 1);
   if (rc != 0) { printf("project icon check %d\n", rc); return 70 + rc; }
+  rc = check(argv[3], WB_TOOL, 0);
+  if (rc != 0) { printf("viewer icon check %d\n", rc); return 100 + rc; }
   printf("zzplay_icon_test: all checks passed\n");
   return 0;
 }

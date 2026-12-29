@@ -2185,14 +2185,14 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	int status;
 
 	if (!image) {
-		printf("zz9k-view: missing JPEG viewer image output\n");
+		printf("ZZView: missing JPEG viewer image output\n");
 		return 0;
 	}
 	zz9k_picture_viewer_image_init(image);
 
 	if (!ctx || !framebuffer || !path || path[0] == '\0' ||
 	    framebuffer->width == 0U || framebuffer->height == 0U) {
-		printf("zz9k-view: invalid JPEG viewer decode request\n");
+		printf("ZZView: invalid JPEG viewer decode request\n");
 		return 0;
 	}
 
@@ -2203,7 +2203,7 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	memset(&result, 0, sizeof(result));
 
 	if (!zz9k_jpeg_load_file(path, &input)) {
-		printf("zz9k-view: failed to load JPEG metadata for '%s'\n", path);
+		printf("ZZView: failed to load JPEG metadata for '%s'\n", path);
 		goto cleanup;
 	}
 	input.use_framebuffer = 1;
@@ -2214,7 +2214,7 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	input.prefer_surface_backup = 1;
 
 	if (!zz9k_jpeg_require_stream_service(ctx, 1, 1)) {
-		printf("zz9k-view: JPEG stream surface/scaling service is "
+		printf("ZZView: JPEG stream surface/scaling service is "
 		       "not available\n");
 		goto cleanup;
 	}
@@ -2222,7 +2222,7 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	status = zz9k_alloc_shared(ctx, ZZ9K_JPEG_STAGING_BYTES, 16U,
 	                          ZZ9K_ALLOC_HOST_WINDOW, &staging);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: JPEG staging alloc failed: %s (%d)\n",
+		printf("ZZView: JPEG staging alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -2233,14 +2233,14 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	if (!actual && !zz9k_jpeg_choose_decode_surface_size(
 		    &input, framebuffer->width, framebuffer->height,
 		    &decode_width, &decode_height)) {
-		printf("zz9k-view: could not choose JPEG decode surface size\n");
+		printf("ZZView: could not choose JPEG decode surface size\n");
 		goto cleanup;
 	}
 
 	output_format = zz9k_picture_viewer_decode_format();
 	if (!zz9k_surface_min_pitch(decode_width, output_format,
 	                            &decode_pitch)) {
-		printf("zz9k-view: invalid JPEG decode surface pitch\n");
+		printf("ZZView: invalid JPEG decode surface pitch\n");
 		goto cleanup;
 	}
 	status = zz9k_alloc_surface_ex(ctx, decode_width, decode_height,
@@ -2248,7 +2248,7 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	                               ZZ9K_SURFACE_FLAG_ARM_LOCAL,
 	                               decode_pitch, &decoded_surface);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: JPEG decode surface alloc failed: %s (%d)\n",
+		printf("ZZView: JPEG decode surface alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -2265,13 +2265,13 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	if (!zz9k_image_build_surface_session_begin_desc(
 		    &begin, ZZ9K_IMAGE_CODEC_JPEG, decoded_surface.handle,
 		    &output_rect, output_format, begin_flags)) {
-		printf("zz9k-view: could not build JPEG stream begin descriptor\n");
+		printf("ZZView: could not build JPEG stream begin descriptor\n");
 		goto cleanup;
 	}
 
 	status = zz9k_image_session_begin(ctx, &begin, &result);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: JPEG stream begin failed: %s (%d)\n",
+		printf("ZZView: JPEG stream begin failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -2279,25 +2279,25 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	session_open = 1;
 	if (session == 0U ||
 	    result.state != ZZ9K_IMAGE_SESSION_STATE_NEED_INPUT) {
-		printf("zz9k-view: unexpected JPEG stream begin result\n");
+		printf("ZZView: unexpected JPEG stream begin result\n");
 		goto cleanup;
 	}
 
 	file = fopen(path, "rb");
 	if (!file) {
-		printf("zz9k-view: failed to open '%s'\n", path);
+		printf("ZZView: failed to open '%s'\n", path);
 		goto cleanup;
 	}
 	if (!zz9k_jpeg_feed_stream(ctx, file, &input, &staging, session,
 	                           &tiles, &tile_output_bytes, &result)) {
-		printf("zz9k-view: JPEG stream feed failed for '%s'\n", path);
+		printf("ZZView: JPEG stream feed failed for '%s'\n", path);
 		goto cleanup;
 	}
 
 	if (result.image_width != input.width ||
 	    result.image_height != input.height ||
 	    result.output_format != output_format) {
-		printf("zz9k-view: unexpected JPEG stream result %lu x %lu "
+		printf("ZZView: unexpected JPEG stream result %lu x %lu "
 		       "format=%lu\n",
 		       (unsigned long)result.image_width,
 		       (unsigned long)result.image_height,
@@ -2307,7 +2307,7 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	if (result.tile_width == 0U || result.tile_height == 0U ||
 	    result.tile_width > decoded_surface.width ||
 	    result.tile_height > decoded_surface.height) {
-		printf("zz9k-view: unexpected JPEG surface output %lu x %lu "
+		printf("ZZView: unexpected JPEG surface output %lu x %lu "
 		       "for surface %lu x %lu\n",
 		       (unsigned long)result.tile_width,
 		       (unsigned long)result.tile_height,
@@ -2322,11 +2322,11 @@ int zz9k_jpeg_decode_viewer_image(ZZ9KContext *ctx,
 	if (!zz9k_surface_layout(output_width, output_height, output_format,
 	                         &expected_output_pitch,
 	                         &expected_output_bytes)) {
-		printf("zz9k-view: JPEG decoded output is too large\n");
+		printf("ZZView: JPEG decoded output is too large\n");
 		goto cleanup;
 	}
 	if (result.bytes_written != expected_output_bytes) {
-		printf("zz9k-view: unexpected JPEG output bytes=%lu expected=%lu\n",
+		printf("ZZView: unexpected JPEG output bytes=%lu expected=%lu\n",
 		       (unsigned long)result.bytes_written,
 		       (unsigned long)expected_output_bytes);
 		goto cleanup;
@@ -2340,7 +2340,7 @@ cleanup:
 	if (session_open) {
 		status = zz9k_image_session_close(ctx, session, 0U);
 		if (status != ZZ9K_STATUS_OK) {
-			printf("zz9k-view: JPEG stream close failed: %s (%d)\n",
+			printf("ZZView: JPEG stream close failed: %s (%d)\n",
 			       zz9k_status_name(status), status);
 			success = 0;
 		}

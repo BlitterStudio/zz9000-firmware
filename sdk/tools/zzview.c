@@ -20,8 +20,8 @@
 #include <string.h>
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
-#include "zz9k-view-controls.h"
-#include "zz9k-view-datatype.h"
+#include "zzview-controls.h"
+#include "zzview-datatype.h"
 #include <graphics/gfxbase.h>
 #include <graphics/clip.h>
 #include <graphics/layers.h>
@@ -74,7 +74,7 @@ static int zz9k_view_require_cap(uint32_t caps, uint32_t bit)
 	if (zz9k_has_capability(caps, bit))
 		return 1;
 	name = zz9k_capability_name(bit);
-	printf("zz9k-view: missing required capability: %s\n",
+	printf("ZZView: missing required capability: %s\n",
 	       name ? name : "unknown");
 	return 0;
 }
@@ -101,13 +101,13 @@ static int zz9k_view_require_image_service(ZZ9KContext *ctx,
 	memset(&service, 0, sizeof(service));
 	status = zz9k_query_service(ctx, ZZ9K_SERVICE_IMAGE, &service);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: image service query failed: %s (%d)\n",
+		printf("ZZView: image service query failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		return 0;
 	}
 	if (!zz9k_picture_viewer_image_service_supported(
 		    service.opcode_count, service.flags, framebuffer_format)) {
-		printf("zz9k-view: image service does not support clipped "
+		printf("ZZView: image service does not support clipped "
 		       "bilinear scaling for this framebuffer format\n");
 		return 0;
 	}
@@ -122,7 +122,7 @@ static ZZ9KContext *zz9k_view_open_card(ZZ9KSurface *framebuffer)
 	int status = zz9k_open(&ctx);
 
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: SDK open failed: %s (%d)\n",
+		printf("ZZView: SDK open failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		return NULL;
 	}
@@ -150,12 +150,12 @@ static int zz9k_view_read_header(const char *path,
 
 	file = fopen(path, "rb");
 	if (!file) {
-		printf("zz9k-view: failed to open '%s'\n", path);
+		printf("ZZView: failed to open '%s'\n", path);
 		return 0;
 	}
 	read_count = fread(header, 1U, (size_t)header_capacity, file);
 	if (ferror(file)) {
-		printf("zz9k-view: failed to read '%s'\n", path);
+		printf("ZZView: failed to read '%s'\n", path);
 		fclose(file);
 		return 0;
 	}
@@ -207,13 +207,13 @@ static int zz9k_view_format_window_title(
 
 	codec = zz9k_picture_viewer_codec_name(image->codec);
 	base = zz9k_picture_viewer_basename(image->path);
-	needed = snprintf(title, title_capacity, "ZZ9000 View %lu/%lu %s - %s",
+	needed = snprintf(title, title_capacity, "ZZView %lu/%lu %s - %s",
 	                  (unsigned long)(index + 1U),
 	                  (unsigned long)count, codec, base);
 	if (needed > 0 && (size_t)needed < title_capacity)
 		return 1;
 
-	needed = snprintf(title, title_capacity, "ZZ9000 View %lu/%lu %s",
+	needed = snprintf(title, title_capacity, "ZZView %lu/%lu %s",
 	                  (unsigned long)(index + 1U),
 	                  (unsigned long)count, codec);
 	return needed > 0 && (size_t)needed < title_capacity;
@@ -437,7 +437,7 @@ static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
 		                                          &app->ui, image, previous, &view);
 		if (status != ZZ9K_STATUS_OK) {
 			app->view.reusable = 0;
-			printf("zz9k-view: render failed for '%s': %s (%d)\n",
+			printf("ZZView: render failed for '%s': %s (%d)\n",
 			       image->path, zz9k_status_name(status), status);
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 			if (!image->datatype)
@@ -521,7 +521,7 @@ static int zz9k_view_open_files(ZZ9KViewer *app, ZZ9KViewFiles *files)
 static void zz9k_view_error(ZZ9KViewer *app, const char *message)
 {
 	struct EasyStruct request = {
-		sizeof(struct EasyStruct), 0, (STRPTR)"ZZ9000 View",
+		sizeof(struct EasyStruct), 0, (STRPTR)"ZZView",
 		(STRPTR)message, (STRPTR)"OK"
 	};
 	EasyRequestArgs(app->ui.window, &request, NULL, NULL);
@@ -761,14 +761,14 @@ int main(int argc, char **argv)
 	} else
 #endif
 	if (!zz9k_picture_viewer_parse_args(argc, argv, &initial.args)) {
-		printf("usage: zz9k-view [picture ...]\n");
+		printf("usage: ZZView [picture ...]\n");
 		return 2;
 	}
 
 	app.ctx = zz9k_view_open_card(&app.framebuffer);
 	if (!app.ctx)
-		printf("zz9k-view: using installed picture DataTypes only\n");
-	zz9k_image_window_config_init(&config, "ZZ9000 View", 180, 120, 1, 1,
+		printf("ZZView: using installed picture DataTypes only\n");
+	zz9k_image_window_config_init(&config, "ZZView", 180, 120, 1, 1,
 	                              180, 120, 32, 48);
 	config.menus = 1;
 	/* Card draws skip covered pixels. Ask for a redraw on exposure rather
@@ -798,7 +798,7 @@ int main(int argc, char **argv)
 	} else
 #endif
 	if (!zz9k_view_open_files(&app, &initial)) {
-		printf("zz9k-view: no displayable images found\n");
+		printf("ZZView: no displayable images found\n");
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 		zz9k_view_error(&app, "No pictures in this selection could be displayed.");
 #endif

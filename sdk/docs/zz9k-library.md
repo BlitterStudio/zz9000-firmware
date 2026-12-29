@@ -1025,7 +1025,7 @@ the ARM scaler to fit or enlarge a PNG. `zz9k-services` prints these flags as
 Codec ID `ZZ9K_IMAGE_CODEC_WEBP = 4` needs the image-service flag
 `ZZ9K_SERVICE_FLAG_IMAGE_WEBP = 1U << 28`. Firmware decodes with libwebp
 1.6.0, in the `WEBP.ZZM` module it loads on demand. The public image helpers,
-picture.datatype, zz9k-view and ZZPlay use WebP when the flag is advertised.
+picture.datatype, ZZView and ZZPlay use WebP when the flag is advertised.
 Do not infer support from the codec constant or the generic image-decode
 capability; a missing flag means the firmware has no WebP decoder.
 
@@ -1134,16 +1134,19 @@ copies, and the restore copies back only the visible clips. Static PNG,
 including interlaced input, is supported, and image sessions also support
 tile output. APNG playback is not supported.
 
-Run `zz9k-view` without arguments to choose one or more pictures, or pass
-their names from the Shell:
+Double-click `ZZView` on Workbench or run it without arguments to choose
+one or more pictures. You can also pass their names from the Shell:
 
 ```sh
-zz9k-view Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
+ZZView Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
 ```
 
 Use Project > Open (`O`) to replace the list. Cancel or a selection with
 no displayable pictures leaves the current picture in place. You can also
-set `C:zz9k-view` as a Workbench project icon's Default Tool.
+set a picture icon's Default Tool to the installed path of `ZZView`.
+The driver installer puts it beside `ZZPlay` in `SYS:Utilities/ZZ9000`
+by default. If you used `C:zz9k-view` as a Default Tool, change it to
+`SYS:Utilities/ZZ9000/ZZView` or the path you chose during installation.
 
 View > Fit to Window (`F`) keeps the picture's proportions as you resize
 the window. This is the starting mode. View > Actual Size (`1`) shows one

@@ -1,5 +1,5 @@
 /*
- * Logic checks for shared zz9k-view picture viewer helpers.
+ * Logic checks for shared ZZView picture viewer helpers.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -101,15 +101,15 @@ int main(int argc, char **argv)
 	};
 	uint8_t unknown_header[8] = {0};
 	char *viewer_argv[4] = {
-		"zz9k-view",
+		"ZZView",
 		"Work:Pictures/test.jpg",
 		"Work:Pictures/alpha test.png",
 		"RAM:bad.bin"
 	};
-	char *empty_argv[1] = {"zz9k-view"};
-	char *option_argv[2] = {"zz9k-view", "--resize"};
-	char *null_file_argv[2] = {"zz9k-view", 0};
-	char *empty_file_argv[2] = {"zz9k-view", ""};
+	char *empty_argv[1] = {"ZZView"};
+	char *option_argv[2] = {"ZZView", "--resize"};
+	char *null_file_argv[2] = {"ZZView", 0};
+	char *empty_file_argv[2] = {"ZZView", ""};
 	ZZ9KPictureViewerArgs args;
 	ZZ9KPictureViewerImage image;
 	char title[128];
@@ -117,7 +117,7 @@ int main(int argc, char **argv)
 	int ok;
 
 	if (argc != 2) {
-		printf("usage: %s <tools/zz9k-view.c>\n", argv[0]);
+		printf("usage: %s <tools/zzview.c>\n", argv[0]);
 		return 2;
 	}
 
@@ -278,7 +278,7 @@ int main(int argc, char **argv)
 	if (!zz9k_picture_viewer_format_title(title, sizeof(title), 2U, 3U,
 	                                      &image) ||
 	    strcmp(title,
-	           "ZZ9000 View 2/3 PNG 640 x 480 - alpha test.png") != 0) {
+	           "ZZView 2/3 PNG 640 x 480 - alpha test.png") != 0) {
 		printf("did not format viewer title: %s\n", title);
 		return 8;
 	}
@@ -291,7 +291,7 @@ int main(int argc, char **argv)
 	if (!zz9k_picture_viewer_format_title(title, sizeof(title), 2U, 3U,
 	                                      &image) ||
 	    strcmp(title,
-	           "ZZ9000 View 2/3 WebP 640 x 480 - test.webp") != 0) {
+	           "ZZView 2/3 WebP 640 x 480 - test.webp") != 0) {
 		printf("did not format WebP viewer title: %s\n", title);
 		return 54;
 	}
@@ -767,7 +767,6 @@ int main(int argc, char **argv)
 	ok &= expect_contains(source, "zz9k_picture_viewer_render_image");
 	ok &= expect_contains(source, "zz9k_image_window_set_title");
 	ok &= expect_contains(source, "zz9k_view_format_window_title");
-	ok &= expect_contains(source, "ZZ9000 View %lu/%lu %s");
 	ok &= expect_contains(
 		source, "zz9k_picture_viewer_framebuffer_format_supported");
 	ok &= expect_contains(

@@ -1,5 +1,5 @@
 /*
- * Amiga picture DataTypes back end for zz9k-view.
+ * Amiga picture DataTypes back end for ZZView.
  *
  * picture.datatype loads the file and remaps it to the window's screen; the
  * resulting bitmap is kept and blitted (1:1) or scaled with BitMapScale (fit
@@ -12,7 +12,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "zz9k-view-datatype.h"
+#include "zzview-datatype.h"
 
 #include <clib/alib_protos.h>
 #include <datatypes/datatypes.h>
@@ -242,14 +242,14 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 
 	library = OpenLibrary((CONST_STRPTR)"datatypes.library", 39L);
 	if (!library) {
-		printf("zz9k-view: open datatypes.library V39 failed\n");
+		printf("ZZView: open datatypes.library V39 failed\n");
 		return 0;
 	}
 	DataTypesBase = library;
 
 	datatype = (ZZ9KViewDatatype *)AllocMem(sizeof(*datatype), MEMF_CLEAR);
 	if (!datatype) {
-		printf("zz9k-view: out of memory loading '%s'\n", path);
+		printf("ZZView: out of memory loading '%s'\n", path);
 		CloseLibrary(DataTypesBase);
 		return 0;
 	}
@@ -275,7 +275,7 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 		PDTA_FreeSourceBitMap, card ? FALSE : TRUE,
 		TAG_END);
 	if (!datatype->object) {
-		printf("zz9k-view: no picture datatype could load '%s' "
+		printf("ZZView: no picture datatype could load '%s' "
 		       "(IoErr %ld)\n", path, (long)IoErr());
 		zz9k_view_datatype_destroy(datatype);
 		return 0;
@@ -293,7 +293,7 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 	bitmap = zz9k_view_datatype_bitmap(datatype);
 	if (!header || header->bmh_Width == 0U || header->bmh_Height == 0U ||
 	    !bitmap) {
-		printf("zz9k-view: picture datatype produced no bitmap for "
+		printf("ZZView: picture datatype produced no bitmap for "
 		       "'%s'\n", path);
 		zz9k_view_datatype_destroy(datatype);
 		return 0;
@@ -301,7 +301,7 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 	if (mask && !zz9k_view_datatype_flatten(datatype, bitmap, mask,
 	                                        header->bmh_Width,
 	                                        header->bmh_Height)) {
-		printf("zz9k-view: out of bitmap memory loading '%s'\n", path);
+		printf("ZZView: out of bitmap memory loading '%s'\n", path);
 		zz9k_view_datatype_destroy(datatype);
 		return 0;
 	}
@@ -345,7 +345,7 @@ int zz9k_view_datatype_use_surface(ZZ9KContext *ctx,
 	datatype->bitmap = NULL;
 	if (!zz9k_view_datatype_upload(ctx, datatype->object, image)) {
 		datatype->can_upload = 0;
-		printf("zz9k-view: cannot copy '%s' to the card, drawing it in "
+		printf("ZZView: cannot copy '%s' to the card, drawing it in "
 		       "software\n", image->path);
 		return 0;
 	}
@@ -369,7 +369,7 @@ static int zz9k_view_datatype_scale(ZZ9KViewDatatype *datatype,
 	    view->source.y + view->source.h > ZZ9K_VIEW_DT_SCALE_MAX ||
 	    view->draw.w > ZZ9K_VIEW_DT_SCALE_MAX ||
 	    view->draw.h > ZZ9K_VIEW_DT_SCALE_MAX) {
-		printf("zz9k-view: picture too large to scale\n");
+		printf("ZZView: picture too large to scale\n");
 		return 0;
 	}
 
@@ -384,7 +384,7 @@ static int zz9k_view_datatype_scale(ZZ9KViewDatatype *datatype,
 		                               GetBitMapAttr(bitmap, BMA_DEPTH),
 		                               0UL, bitmap);
 		if (!datatype->scaled) {
-			printf("zz9k-view: out of bitmap memory scaling picture\n");
+			printf("ZZView: out of bitmap memory scaling picture\n");
 			return 0;
 		}
 	}
