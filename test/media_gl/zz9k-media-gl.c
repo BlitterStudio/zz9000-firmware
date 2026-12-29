@@ -6,7 +6,8 @@
  * pointers into that buffer to glTexSubImage2D, so the pixels stay on the
  * card, and draws the picture from a grid of 256x256 textures on a 640x480
  * screen. With COPY it takes the slot over the bus instead, for comparison.
- * At the end the last picture is drawn both ways and read back.
+ * OVERLAY draws moving translucent sprites before the swap. At the end the
+ * last picture is drawn both ways and read back without the sprites first.
  *
  * README.md in this directory has the options and explains the output.
  *
@@ -26,6 +27,7 @@
 #include <proto/exec.h>
 #include <proto/minigl.h>
 #include <proto/timer.h>
+#include <stdlib.h>
 
 #ifndef GL_UNSIGNED_SHORT_5_6_5
 #define GL_UNSIGNED_SHORT_5_6_5 0x8363
@@ -42,6 +44,9 @@
 #define CHUNK_BYTES 32768U
 #define WAIT_US 2000000UL
 #define DEFAULT_COUNT 150
+#define FRAME_US 40000UL /* 25 pictures a second */
+#define OVERLAY_SPRITES 24
+#define SPRITE_TEX 32
 
 /* Return codes: 0 all well, 5 the pictures or GL are wrong, 10 this system
  * cannot run it, 20 a failure on the way. */
@@ -61,7 +66,9 @@ static uint8_t film_head[16384];
 static uint32_t chunk_offset, chunk_length;
 static int film_ended, eof_sent;
 
-static int in_sequence, use_copy, stopped;
+static int in_sequence, use_copy, use_overlay, stopped;
+static unsigned long slow_pictures, first_us, last_us;
+static GLuint sprite;
 static GLuint textures[MAX_TILES];
 static int tiles_x, tiles_y;
 static uint8_t *fast_picture;
@@ -304,6 +311,67 @@ static void draw_picture(void)
   }
 }
 
+/* One shared RGBA texture. Double the texels on screen with nearest sampling. */
+static void make_sprite(void)
+{
+  uint8_t pixels[SPRITE_TEX][SPRITE_TEX][4] = { 0 };
+  int x, y;
+
+  for (y = 0; y < SPRITE_TEX; y++) {
+    for (x = 0; x < SPRITE_TEX; x++) {
+      int dx = 2 * x + 1 - SPRITE_TEX, dy = 2 * y + 1 - SPRITE_TEX;
+      int r2 = dx * dx + dy * dy;
+      uint8_t *p = pixels[y][x];
+
+      if (r2 < 24 * 24) {
+        p[1] = p[2] = 255; /* translucent cyan */
+        p[3] = 128;
+      } else if (r2 < 30 * 30) {
+        memset(p, 255, 4); /* opaque white rim */
+      }
+    }
+  }
+  glGenTextures(1, &sprite);
+  glBindTexture(GL_TEXTURE_2D, sprite);
+  glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_FALSE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SPRITE_TEX, SPRITE_TEX, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, pixels);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+/* Stagger the motion within six columns and four rows. No sprites overlap. */
+static void sprite_position(int i, unsigned long frame, int *x, int *y)
+{
+  int phase = (frame + i * 7) & 63;
+
+  *x = 12 + (i % 6) * 104 + abs(phase - 32);
+  *y = 12 + (i / 6) * 120 + abs(((phase + 16) & 63) - 32);
+}
+
+static void draw_overlay(unsigned long frame)
+{
+  int i, x, y;
+
+  glEnable(GL_BLEND);
+  glBindTexture(GL_TEXTURE_2D, sprite);
+  glBegin(GL_QUADS);
+  for (i = 0; i < OVERLAY_SPRITES; i++) {
+    sprite_position(i, frame, &x, &y);
+    glTexCoord2f(0, 0);
+    glVertex3f(x, y, 0);
+    glTexCoord2f(1, 0);
+    glVertex3f(x + 64, y, 0);
+    glTexCoord2f(1, 1);
+    glVertex3f(x + 64, y + 64, 0);
+    glTexCoord2f(0, 1);
+    glVertex3f(x, y + 64, 0);
+  }
+  glEnd();
+  glDisable(GL_BLEND);
+}
+
 /* Measure from one swap to the next, including startup on the first picture
  * and the final wait for the renderer on the last. */
 static unsigned long show_picture(const uint8_t *picture, unsigned long since,
@@ -326,13 +394,21 @@ static unsigned long show_picture(const uint8_t *picture, unsigned long since,
   add_step(UPDATE, after - begun);
   begun = after;
   draw_picture();
+  if (use_overlay) {
+    draw_overlay(steps[WHOLE].count);
+  }
   mglSwitchDisplay();
   if (in_sequence || final) {
     glFinish();
   }
   after = now_us();
   add_step(DRAW, after - begun);
-  add_step(WHOLE, after - since);
+  last_us = after - since;
+  if (!steps[WHOLE].count) {
+    first_us = last_us;
+  }
+  slow_pictures += last_us > FRAME_US;
+  add_step(WHOLE, last_us);
   return after;
 }
 
@@ -361,10 +437,13 @@ static int make_textures(void)
   return 1;
 }
 
-static void read_screen(uint8_t *to)
+static void read_screen(uint8_t *to, int overlay)
 {
   glClear(GL_COLOR_BUFFER_BIT);
   draw_picture();
+  if (overlay) {
+    draw_overlay(steps[WHOLE].count - 1);
+  }
   glFinish();
   glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_RGB, GL_UNSIGNED_BYTE, to);
 }
@@ -379,6 +458,35 @@ static unsigned long different_bytes(const uint8_t *a, const uint8_t *b)
   return n;
 }
 
+/* Compare the last composite with the same film pixels, without relying on
+ * two identical draws to detect a missing blend. Readback starts at the bottom. */
+static int check_overlay(const uint8_t *plain, uint8_t *mixed)
+{
+  int i, x, y, c;
+
+  read_screen(mixed, 1);
+  for (i = 0; i < OVERLAY_SPRITES; i++) {
+    sprite_position(i, steps[WHOLE].count - 1, &x, &y);
+    for (c = 0; c < 3; c++) {
+      int corner = ((SCREEN_H - 1 - y) * SCREEN_W + x) * 3 + c;
+      int centre = corner + (32 - 32 * SCREEN_W) * 3;
+      int rim = centre + 26 * 3;
+      int expected = (plain[centre] + (c == 0 ? 0 : 255)) / 2;
+
+      /* Allow RGB565 quantisation and rounding of the texture alpha. */
+      if (abs(mixed[centre] - expected) > 16 || mixed[rim] < 247 ||
+          abs(mixed[corner] - plain[corner]) > 8) {
+        printf("check: sprite %d channel %d: centre %d (expected %d), "
+               "rim %d, corner %d (film %d)\n", i, c, mixed[centre],
+               expected, mixed[rim], mixed[corner], plain[corner]);
+        return 0;
+      }
+    }
+  }
+  printf("check: %d sprites, centres, rims and corners match\n", OVERLAY_SPRITES);
+  return 1;
+}
+
 /* Draws one slot from card memory and from fast RAM. Black textures in
  * between are the control: a comparison that cannot fail proves nothing.
  * 1 = right, 0 = wrong, -1 = not done. */
@@ -387,6 +495,7 @@ static int check_picture(const uint8_t *picture)
   uint8_t *card = AllocVec(SCREEN_BYTES * 3, MEMF_ANY | MEMF_CLEAR);
   uint8_t *black, *bus;
   unsigned long wrong, control;
+  int overlay_ok;
 
   if (!card) {
     printf("check: not done, no memory\n");
@@ -398,7 +507,7 @@ static int check_picture(const uint8_t *picture)
    * so a skipped upload cannot pass by reusing the previous picture. */
   memset(fast_picture, 0, plan.picture_bytes);
   update_textures(fast_picture);
-  read_screen(black);
+  read_screen(black, 0);
   /* The unused third readback is still zero from MEMF_CLEAR. */
   if (memcmp(black, bus, SCREEN_BYTES) != 0) {
     printf("check: could not set the black control before the card upload\n");
@@ -406,9 +515,9 @@ static int check_picture(const uint8_t *picture)
     return -1;
   }
   update_textures(picture);
-  read_screen(card);
+  read_screen(card, 0);
   update_textures(fast_picture);
-  read_screen(bus);
+  read_screen(bus, 0);
   if (memcmp(black, bus, SCREEN_BYTES) != 0) {
     printf("check: could not restore black before the Fast RAM upload\n");
     FreeVec(card);
@@ -416,17 +525,18 @@ static int check_picture(const uint8_t *picture)
   }
   CopyMem((APTR)picture, fast_picture, plan.picture_bytes);
   update_textures(fast_picture);
-  read_screen(bus);
+  read_screen(bus, 0);
   wrong = different_bytes(card, bus);
   control = different_bytes(card, black);
-  FreeVec(card);
   printf("check: from card memory and over the bus, %lu of %lu bytes differ "
          "(control, black textures: %lu)\n", wrong, SCREEN_BYTES, control);
+  overlay_ok = !use_overlay || check_overlay(bus, black);
+  FreeVec(card);
   if (control == 0) {
     printf("check: the card upload did not change the black control\n");
     return -1;
   }
-  return wrong == 0;
+  return wrong == 0 && overlay_ok;
 }
 
 static int open_session(const ZZ9KMediaOutMpegInfo *info)
@@ -488,12 +598,15 @@ static void print_steps(unsigned long shown, unsigned long run_us,
       run_us ? (unsigned long)((uint64_t)shown * 10000000ULL / run_us) : 0;
   int i;
 
-  printf("%s, %s, %lux%lu -> %lux%lu: %lu pictures, %lu.%lu a second\n",
+  printf("%s, %s%s, %lux%lu -> %lux%lu: %lu pictures, %lu.%lu a second\n",
          use_copy ? "over the bus" : "from card memory",
          in_sequence ? "one step after the other" : "overlapped",
+         use_overlay ? ", OVERLAY" : "",
          (unsigned long)info->width, (unsigned long)info->height,
          (unsigned long)plan.width, (unsigned long)plan.height, shown,
          tenths / 10, tenths % 10);
+  printf("25 fps: %lu of %lu intervals over %lu us (first %lu, last %lu us)\n",
+         slow_pictures, shown, FRAME_US, first_us, last_us);
   for (i = 0; i < STEPS; i++) {
     if (steps[i].count) {
       printf("  %-17s %5lu x, average %6lu us, most %6lu us\n", steps[i].name,
@@ -665,6 +778,10 @@ static int run(ZZ9KMediaOutOptions *options)
     goto done;
   }
 
+  if (use_overlay) {
+    make_sprite();
+  }
+  glFinish(); /* Keep texture setup out of both timings. */
   if (!play(options->count, &info, &last)) {
     goto done;
   }
@@ -677,6 +794,9 @@ static int run(ZZ9KMediaOutOptions *options)
 
 done:
   if (context_open) {
+    if (sprite) {
+      glDeleteTextures(1, &sprite);
+    }
     glDeleteTextures(tiles_x * tiles_y, textures);
     mglDeleteContext();
   }
@@ -694,13 +814,13 @@ done:
 int main(void)
 {
   static ZZ9KMediaOutOptions options;
-  LONG args[5] = { 0, 0, 0, 0, 0 };
+  LONG args[6] = { 0 };
   struct RDArgs *rdargs;
   struct EClockVal clock;
   int rc = 20;
 
-  rdargs = ReadArgs((CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K", args,
-                    NULL);
+  rdargs = ReadArgs(
+      (CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S", args, NULL);
   if (!rdargs) {
     PrintFault(IoErr(), (CONST_STRPTR)"zz9k-media-gl");
     return 20;
@@ -710,6 +830,7 @@ int main(void)
   options.count = DEFAULT_COUNT;
   use_copy = args[1] != 0;
   in_sequence = args[2] != 0;
+  use_overlay = args[5] != 0;
   if (args[3] && *(LONG *)args[3] > 0) {
     options.count = (uint32_t)*(LONG *)args[3];
   }

@@ -37,7 +37,7 @@ Copy the program and the film to `RAM:`, so that no disk is measured.
 
 ```
 Stack 100000
-zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K
+zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S
 ```
 
 - `SEQ` finishes every step before the next one starts, so each line is the
@@ -48,6 +48,21 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K
 - `COPY` copies the slot to fast RAM and uploads from there.
 - `COUNT` is the number of pictures, 150 if left out.
 - `SIZE` is the size the card scales the picture to, for example `512x288`.
+- `OVERLAY` draws 24 moving 64x64 sprites over the film before each swap.
+  They share one 32x32 RGBA texture, uploaded once before playback. MiniGL
+  blends the cyan centres at half opacity, with solid white rims and
+  transparent corners. The sprites stay the same size with `SIZE`.
+
+Compare the same film with and without the extra draw:
+```
+zz9k-media-gl test.mpg
+zz9k-media-gl test.mpg OVERLAY
+```
+
+The `25 fps` line counts intervals longer than 40 ms, including startup and
+the final wait. It prints the first and last times separately. With `COUNT 1`
+they refer to the same interval. These are timings from the Amiga with sync
+off, not a count of missed display refreshes.
 
 ## The output
 
@@ -59,15 +74,17 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K
 | card: colours | the conversion as the card measured it |
 | copy to fast RAM | `COPY` only |
 | texture updates | all `glTexSubImage2D` calls, and `glFinish` with `SEQ` |
-| draw + swap | the quads and `mglSwitchDisplay`, plus `glFinish` on the last picture or every picture with `SEQ` |
+| draw + swap | the film, optional sprites and `mglSwitchDisplay`, plus `glFinish` on the last picture or every picture with `SEQ` |
 | whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last |
 
 At the end it draws the last picture from card memory and from Fast RAM.
 It draws and reads back black textures before each upload. The two black
 controls must match. The two pictures must also match byte for byte and
-differ from the control.
+differ from the control. With `OVERLAY` the program then draws the last picture
+again with the sprites and checks a centre, rim and corner pixel on each
+against the film and expected colours. None of the checks count towards FPS.
 
-Return codes: 0 all well, 5 the pictures differ, the check was not possible or
-GL reported an error, 10 this system or file cannot run it, 20 a failure
-during playback or cleanup. If the session cannot close, the program leaves
-both buffers allocated because the card may still write to them.
+Return codes: 0 all well, 5 a picture or sprite check failed, the check was
+not possible or GL reported an error, 10 this system or file cannot run it,
+20 a failure during playback or cleanup. If the session cannot close, the
+program leaves both buffers allocated because the card may still write to them.
