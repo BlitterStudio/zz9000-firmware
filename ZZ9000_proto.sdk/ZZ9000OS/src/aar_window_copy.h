@@ -78,10 +78,12 @@ static inline void aar_window_copy_row(uint8_t *dst, const uint8_t *src, size_t 
 
 /* The caller keeps both buffers live and the destination bitmap locked
  * through the synchronous copy. Validate physical spans before translating
- * either one to a CPU address. */
-static inline int aar_window_copy_rows(const struct aar_window_copy_args *args,
-				       uint16_t rows, const struct aar_window_scanout *scanout,
-				       uint8_t *(*card_ptr)(uint32_t))
+ * either one to a CPU address. Keep the whole copy out of main so that
+ * the linker can place the burst loop without a call on every row. */
+static __attribute__((noinline))
+int aar_window_copy_rows(const struct aar_window_copy_args *args, uint16_t rows,
+			 const struct aar_window_scanout *scanout,
+			 uint8_t *(*card_ptr)(uint32_t))
 {
 	if (rows == 0 || rows > 4096 || args->row_bytes == 0 ||
 	    args->row_bytes > 16384 || args->src_pitch < args->row_bytes ||

@@ -262,9 +262,18 @@ enum zz_reg_offsets {
    * Read 32-bit: draws everything queued, then returns
    * ZZ_BLITTER_ASYNC_MAGIC | 1 (on) or | 0 (off). */
   REG_ZZ_BLITTER_ASYNC             = 0x144,
+  /* Batched blits (docs/async-blit.md), Zorro III only. Write 16-bit:
+   * ZZ_BLITTER_BATCH_ENABLE starts the ring over, ZZ_BLITTER_BATCH_KICK
+   * takes the ready slots, other values are ignored. Read 32-bit: draws
+   * everything queued, then returns ZZ_BLITTER_BATCH_MAGIC | 1 (active) or
+   * | 0 (inactive), or 0 when unsupported. */
+  REG_ZZ_BLITTER_BATCH             = 0x148,
 };
 
 #define ZZ_BLITTER_ASYNC_MAGIC 0x42410000U
+#define ZZ_BLITTER_BATCH_MAGIC 0x5A420100U
+#define ZZ_BLITTER_BATCH_ENABLE 0xB101U
+#define ZZ_BLITTER_BATCH_KICK   0U
 
 #define ZZ_AAR_WINDOW_COPY_MAGIC   0x41520000U
 #define ZZ_AAR_WINDOW_COPY_OK      0U

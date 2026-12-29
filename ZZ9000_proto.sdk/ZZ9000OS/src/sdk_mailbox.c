@@ -56,6 +56,7 @@
 #include "ax.h"
 #include "interrupt.h"
 #include "video.h"
+#include "gfx.h"
 #include "video_scale.h"
 #include "overlay.h"
 #include "block_store_admin.h"
@@ -9836,6 +9837,12 @@ void sdk_mailbox_task(void)
 	req_tail = get_be32(desc->request_tail);
 	comp_head = get_be32(desc->completion_head);
 	comp_tail = get_be32(desc->completion_tail);
+
+	/* The host can publish blits followed by a framebuffer request
+	 * during an idle pass. Order the blits against this tail snapshot,
+	 * not just the earlier Zorro status sample. */
+	if (req_head != req_tail)
+		blitter_batch_drain();
 
 	while (req_head != req_tail) {
 		uint32_t pending_requests;
