@@ -338,8 +338,12 @@ CloseLibrary(AARBase);
 built on, come from the same pinned checkout (`client/run` and `client/serve`,
 MIT). They link no code of this repository and call `aar.library` through its
 vectors. `aar-run` serves an app's files, console, display, audio and input.
-It ships as `C/aar-run`, with `Docs/aar-run.guide` as its manual, generated
-from [aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
+With `aar.library` revision 4 or later, `aar-run` uses
+[`AARLoadFileEx`](https://github.com/BlitterStudio/aar/blob/main/docs/aar-client-api.md#aarloadfileex)
+to show how much of the ELF it has read. With older libraries the bar shows
+activity only. See `Docs/aar-run.guide` for the `SPLASH` option. The SDK
+ships `C/aar-run` and builds its manual from
+[aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
 The loop installs the log sink with `AARSetLogSink`.
 `Developer/Lib/libaarserve.a` and `libraries/aar_serve.h` let a program embed
 the same loop.
@@ -387,7 +391,8 @@ What a caller has to know:
   sent (an `AARQuery`, or the first claim after it attached the card) when
   a load begins. On a card without it the library refuses a `LOAD_CHUNK`
   that ends past 16 MiB with `AAR_E_INVAL` before it reaches the card, so a
-  larger `AARLoadFile` or `AARLoadMemory` fails there. See
+  larger load fails there with `AARLoadFile`, `AARLoadFileEx` or
+  `AARLoadMemory`. See
   [Load, start and stop](../../docs/app-runtime.md#load-start-and-stop).
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
