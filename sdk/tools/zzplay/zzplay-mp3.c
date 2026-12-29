@@ -283,11 +283,18 @@ ZZPlayEngineResult zzplay_mp3_run(const ZZPlayEngineRun *run)
   zzplay_controller_set_capabilities(run->ctl, run->source_seekable, 0, 0);
   {
     char format[ZZPLAY_NOW_TEXT_MAX];
+    uint32_t kbps = zzplay_mp3_display_kbps(
+        engine.audio_end - engine.audio_start, engine.info);
+    int prefix = sprintf(format, "MP3 %lu Hz, %s, ",
+                         (unsigned long)engine.info->sample_rate,
+                         engine.info->channels == 1U ? "mono" : "stereo");
 
-    sprintf(format, "MP3 %lu Hz, %s, %lu kbps",
-            (unsigned long)engine.info->sample_rate,
-            engine.info->channels == 1U ? "mono" : "stereo",
-            (unsigned long)engine.info->bitrate_kbps);
+    if (kbps) {
+      sprintf(format + prefix, "%lu kbps%s", (unsigned long)kbps,
+              engine.info->vbr ? " VBR" : "");
+    } else {
+      strcpy(format + prefix, "VBR");
+    }
     zzplay_controller_set_format(run->ctl, format);
   }
 

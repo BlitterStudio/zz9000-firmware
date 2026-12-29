@@ -701,12 +701,12 @@ static int check_mp3_info_frame(void)
   }
   memcpy(stream + 4U + 32U, "Info", 4U);
   if (!zzplay_probe_mp3(stream, sizeof(stream), &info) ||
-      info.bitrate_kbps != 192U) {
+      info.bitrate_kbps != 192U || info.vbr != 0U) {
     return 0;
   }
   memcpy(stream + 4U + 32U, "Xing", 4U);
   return zzplay_probe_mp3(stream, sizeof(stream), &info) &&
-         info.bitrate_kbps == 192U;
+         info.bitrate_kbps == 192U && info.vbr == 1U;
 }
 
 static void put_be32(uint8_t *at, uint32_t value)
@@ -808,6 +808,87 @@ static int check_mp3_frame_count(void)
   put_vbri(stream + 36U, 1U, 2000U);
   return zzplay_probe_mp3(stream, sizeof(stream), &info) &&
          info.frame_bytes == 24U && info.frame_count == 0U;
+}
+
+/* VBR marking, and the stream byte count of Xing and VBRI headers. */
+static int check_mp3_vbr(void)
+{
+  static const uint8_t audio128[] = {0xffU, 0xfbU, 0x90U, 0x00U};
+  static const uint8_t audio192[] = {0xffU, 0xfbU, 0xb0U, 0x00U};
+  /* 192 kbps at 48 kHz: not the same stream as the 44.1 kHz frames. */
+  static const uint8_t other_rate[] = {0xffU, 0xfbU, 0xb4U, 0x00U};
+  static uint8_t stream[3U * 417U + 4U];
+  ZZPlayMP3Info info;
+
+  memset(stream, 0, sizeof(stream));
+  memcpy(stream, audio128, sizeof(audio128));
+  memcpy(stream + 417U, audio128, sizeof(audio128));
+  memcpy(stream + 834U, audio128, sizeof(audio128));
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 0U) {
+    return 0;
+  }
+  memcpy(stream + 834U, audio192, sizeof(audio192));
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 1U ||
+      info.bitrate_kbps != 128U) {
+    return 0;
+  }
+  memcpy(stream + 417U, other_rate, sizeof(other_rate));
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 0U) {
+    return 0;
+  }
+
+  /* From here the frame after the tag has another bitrate. */
+  memcpy(stream + 417U, audio192, sizeof(audio192));
+  put_xing(stream + 36U, "Info", 3U, 100U);
+  put_be32(stream + 48U, 0x01020304U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 0U ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  memcpy(stream + 36U, "Xing", 4U);
+  if (!zzplay_probe_mp3(stream, 52U, &info) || info.vbr != 1U ||
+      info.stream_bytes != 0x01020304U ||
+      !zzplay_probe_mp3(stream, 51U, &info) || info.vbr != 1U ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  put_be32(stream + 48U, UINT32_MAX);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  put_be32(stream + 48U, 5000U);
+  put_xing(stream + 36U, "Xing", 3U, 0U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  /* Flags without a frame count: the word after them is the byte count. */
+  put_xing(stream + 36U, "Xing", 2U, 5000U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 1U ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  put_xing(stream + 36U, "Xing", 1U, 100U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+
+  put_vbri(stream + 36U, 1U, 100U);
+  put_be32(stream + 46U, 0x01020304U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) || info.vbr != 1U ||
+      info.stream_bytes != 0x01020304U) {
+    return 0;
+  }
+  put_vbri(stream + 36U, 1U, 0U);
+  if (!zzplay_probe_mp3(stream, sizeof(stream), &info) ||
+      info.stream_bytes != 0U) {
+    return 0;
+  }
+  put_vbri(stream + 36U, 2U, 100U);
+  return zzplay_probe_mp3(stream, sizeof(stream), &info) && info.vbr == 0U &&
+         info.stream_bytes == 0U;
 }
 
 static int check_mp3_file_probe(void)
@@ -1744,6 +1825,9 @@ int main(void)
   }
   if (!check_mp3_frame_count()) {
     return 41;
+  }
+  if (!check_mp3_vbr()) {
+    return 42;
   }
   if (!check_mp3_file_probe()) {
     return 14;

@@ -50,6 +50,10 @@ struct ZZPlayMP3Info;
 uint32_t zzplay_mp3_duration_ms(uint64_t audio_bytes,
                                 const struct ZZPlayMP3Info *info);
 
+/* Zero means to show just "VBR", not the first frame's bitrate. */
+uint32_t zzplay_mp3_display_kbps(uint64_t audio_bytes,
+                                 const struct ZZPlayMP3Info *info);
+
 /* Presented PCM frames to a bounded millisecond position. */
 uint32_t zzplay_mp3_presented_ms(uint64_t frames, uint32_t sample_rate,
                                  uint32_t base_ms);

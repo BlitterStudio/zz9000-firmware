@@ -479,6 +479,10 @@ ZZPlay uses the frame count in an MP3's Xing, Info or VBRI header for the
 track length. Without a frame count, it estimates the length from the file
 size and bitrate, which can be inaccurate for variable bitrate files.
 
+For variable bitrate MP3s, the format line shows the average over the
+track, for example `104 kbps VBR`. If ZZPlay detects a variable bitrate
+but lacks the frame count or audio size, it shows just `VBR`.
+
 Drag the position slider to seek in MP3 files. Seeking is approximate for
 variable bitrate files. The slider is unavailable for
 MPEG video, WebM, FLAC, Ogg Vorbis, and WebP animations.

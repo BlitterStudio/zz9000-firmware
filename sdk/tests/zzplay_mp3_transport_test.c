@@ -57,6 +57,31 @@ static void test_duration(void)
   check_u32("MPEG-2.5 VBR", zzplay_mp3_duration_ms(0U, &info), 64000U);
 }
 
+static void test_display_bitrate(void)
+{
+  ZZPlayMP3Info info = {0};
+
+  info.mpeg_version = 1U;
+  info.sample_rate = 44100U;
+  info.bitrate_kbps = 32U;
+  info.frame_count = 1225U; /* 32 seconds */
+  check_u32("Info CBR", zzplay_mp3_display_kbps(130500U, &info), 32U);
+  info.vbr = 1U;
+  check_u32("VBR rounded average", zzplay_mp3_display_kbps(767000U, &info),
+            192U);
+  check_u32("VBR unknown size", zzplay_mp3_display_kbps(0U, &info), 0U);
+  info.stream_bytes = 768000U;
+  check_u32("VBR declared bytes", zzplay_mp3_display_kbps(0U, &info), 192U);
+  info.mpeg_version = 2U;
+  info.sample_rate = 22050U;
+  info.stream_bytes = 256000U;
+  check_u32("MPEG-2 average", zzplay_mp3_display_kbps(0U, &info), 64U);
+  info.frame_count = 1U;
+  check_u32("impossible average", zzplay_mp3_display_kbps(0U, &info), 0U);
+  info.frame_count = 0U;
+  check_u32("VBR missing count", zzplay_mp3_display_kbps(256000U, &info), 0U);
+}
+
 static void test_seek_offset(void)
 {
   /* A 10 s, 20000-byte audio range starting after a 2000-byte ID3v2 tag. */
@@ -135,6 +160,7 @@ static void test_presented_position(void)
 int main(void)
 {
   test_duration();
+  test_display_bitrate();
   test_seek_offset();
   test_partial_flush();
   test_presented_position();

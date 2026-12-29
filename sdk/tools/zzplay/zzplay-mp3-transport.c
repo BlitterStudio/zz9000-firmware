@@ -140,16 +140,50 @@ int zzplay_mp3_partial_flush_due(uint32_t unsent_bytes,
   return unsent_bytes >= capacity || capacity - unsent_bytes < unit_bytes;
 }
 
+static uint64_t zzplay_mp3_samples(const ZZPlayMP3Info *info)
+{
+  return (uint64_t)info->frame_count *
+         (info->mpeg_version == 1U ? 1152U : 576U);
+}
+
+uint32_t zzplay_mp3_display_kbps(uint64_t audio_bytes,
+                                 const ZZPlayMP3Info *info)
+{
+  uint64_t denominator;
+  uint64_t kbps;
+
+  if (!info->vbr) {
+    return info->bitrate_kbps;
+  }
+  if (!info->frame_count) {
+    return 0U;
+  }
+  /* The header can supply the size even on a non-seekable stream. */
+  if (info->stream_bytes) {
+    audio_bytes = info->stream_bytes;
+  }
+  if (!audio_bytes || audio_bytes > UINT32_MAX) {
+    return 0U;
+  }
+  /* Round once, without truncating the duration to milliseconds. */
+  denominator = zzplay_mp3_samples(info) * 1000U;
+  kbps = (audio_bytes * 8U * info->sample_rate + denominator / 2U) /
+         denominator;
+  if (info->mpeg_version == 1U ? (kbps < 32U || kbps > 320U)
+                               : (kbps < 8U || kbps > 160U)) {
+    return 0U;
+  }
+  return (uint32_t)kbps;
+}
+
 uint32_t zzplay_mp3_duration_ms(uint64_t audio_bytes,
                                 const ZZPlayMP3Info *info)
 {
   uint64_t milliseconds;
 
   if (info->frame_count != 0U) {
-    uint64_t samples = (uint64_t)info->frame_count *
-                       (info->mpeg_version == 1U ? 1152U : 576U);
-
-    return zzplay_mp3_presented_ms(samples, info->sample_rate, 0U);
+    return zzplay_mp3_presented_ms(zzplay_mp3_samples(info),
+                                   info->sample_rate, 0U);
   }
   if (info->bitrate_kbps == 0U) {
     return 0U;
