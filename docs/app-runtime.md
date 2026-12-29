@@ -1116,9 +1116,15 @@ format. Each flip then scales the app's back buffer into the rectangle on
 the app's core: nearest neighbour, the source pixel under each destination
 pixel's centre, the same pixels `aar-run` picks, so its pointer positions
 match the picture. When the widths match, the core copies each selected
-row directly. Otherwise it scales each source row once into a line buffer
-and copies it to the destination rows that repeat it. The core writes the
-rectangle through a second, non-cacheable mapping of P96 VRAM
+row directly. Otherwise it scales each selected source row once into a
+line buffer and copies it to the destination rows that repeat it.
+
+When enlarging a frame horizontally, the core can work out which pixels to
+pick once per flip and reuse those positions for every row. It does this
+when the source row has at least 16 bytes and both images have at least
+eight rows. Smaller images and reductions use the same pixel centres.
+
+The core writes the rectangle through a second, non-cacheable mapping of P96 VRAM
 (`P96_VRAM_NC_ALIAS` in `memorymap.h`), so the rows reach DDR in order as
 they are drawn; through the caches, rows the L2 kept until the clean after
 the frame were scanned out stale in the top and middle of the screen. The
