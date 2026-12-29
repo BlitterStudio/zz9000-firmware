@@ -2831,12 +2831,47 @@ static void backend_subimage_loss(MiniGLRixTexture *texture, uint16_t level,
                           loss);
 }
 
-/* Writes a rectangle of one level of `texture`.  A texture that a recorded
- * draw samples is cloned first (or the queue drained), so the draw keeps the
- * image it was recorded with.  A reduced image is only marked, to be brought
- * up to date when a draw next reads it (backend_refresh_reduced), and tiles
- * are rewritten where they hold the rectangle.  Cube faces are textures of
- * their own. */
+static int backend_refresh_dirty(MiniGLRixBackend *backend, MiniGLRixTexture **texture);
+
+static int backend_write_rect(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
+                              uint32_t offset, const uint32_t *rgba, uint16_t pitch,
+                              MiniGLRixRect r)
+{
+    uint32_t start = (uint32_t)r.y * pitch + r.x;
+    uint32_t count = (uint32_t)r.width * r.height;
+
+    if (r.width == pitch) {
+        if (!backend_write_texture(backend, texture, offset + start, rgba + start, count))
+            return 0;
+    } else {
+        for (unsigned y = 0; y < r.height; ++y, start += pitch)
+            if (!backend_write_texture(backend, texture, offset + start, rgba + start, r.width))
+                return 0;
+    }
+    minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
+    minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, count * 2U);
+    return 1;
+}
+
+/* Bound the cost of merging: two small edits at opposite corners must
+ * never turn into a full texture upload. */
+static int merge_rect(MiniGLRixRect *r, MiniGLRixRect next)
+{
+    uint32_t cost = (uint32_t)r->width * r->height + (uint32_t)next.width * next.height;
+    unsigned x = r->x < next.x ? r->x : next.x;
+    unsigned y = r->y < next.y ? r->y : next.y;
+    unsigned end_x = r->x + r->width, end_y = r->y + r->height;
+
+    if (end_x < next.x + next.width) end_x = next.x + next.width;
+    if (end_y < next.y + next.height) end_y = next.y + next.height;
+    if ((end_x - x) * (end_y - y) > cost)
+        return 0;
+    *r = (MiniGLRixRect){ x, y, end_x - x, end_y - y };
+    return 1;
+}
+
+/* Tiles are patched in place or copied. For an ordinary level the source
+ * is the renderer's image, never an application's borrowed pointer. */
 static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture,
                             uint16_t level, uint16_t xoffset, uint16_t yoffset,
                             uint16_t width, uint16_t height, const uint32_t *rgba,
@@ -2845,7 +2880,7 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
     uint16_t level_width;
     uint16_t level_height;
     uint32_t offset;
-    uint16_t row;
+    MiniGLRixRect rect = { xoffset, yoffset, width, height };
 
     if (backend == NULL || rgba == NULL || width == 0U || height == 0U ||
         backend->error)
@@ -2904,9 +2939,9 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
         top = top * 8U / level_height;
         bottom = (bottom - 1U) * 8U / level_height + 1U;
         if ((texture->dirty_levels & (1U << level)) == 0U)
-            texture->dirty_cells[level] = 0U;
+            texture->dirty[level].cells = 0U;
         for (cy = top; cy < bottom; ++cy)
-            texture->dirty_cells[level] |=
+            texture->dirty[level].cells |=
                 (uint64_t)(((1U << right) - 1U) & ~((1U << left) - 1U)) << (cy * 8U);
         texture->dirty_levels |= (uint16_t)(1U << level);
         backend_touch_texture(backend, texture);
@@ -2914,26 +2949,31 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
     }
     if (source_width != level_width || source_height != level_height)
         return 0;
+    if (level == 0U && texture->valid == 1U && !texture->tileable &&
+        backend->platform.level_source && !texture->framebuffer_levels &&
+        (texture->levels == 1U || (texture->dirty_levels & 1U))) {
+        if (!(texture->dirty_levels & 1U)) {
+            texture->dirty[0].rect = rect;
+        } else if (!merge_rect(&texture->dirty[0].rect, rect)) {
+            if (!backend_refresh_dirty(backend, &texture))
+                return 0;
+            texture->dirty[0].rect = rect;
+        }
+        texture->dirty_levels |= 1U;
+        /* Draw eligibility depends on the new texels even before the
+         * backend decides whether this draw will use the pages. */
+        backend_subimage_loss(texture, level, rgba, source_width, source_height,
+                              xoffset, yoffset, width, height, texture_level_check(texture, 1U));
+        backend_touch_texture(backend, texture);
+        return 1;
+    }
     if (!backend_writable_texture(backend, &texture))
         return 0;
     offset = rix_texture_mip_offset(texture->width_log2, texture->height_log2,
                                     (uint8_t)level);
-    if (offset == UINT32_MAX)
+    if (offset == UINT32_MAX ||
+        !backend_write_rect(backend, texture, offset, rgba, source_width, rect))
         return 0;
-    if (width == level_width) {
-        /* Whole rows follow each other in both images: one write, which
-         * cleans a page at a time. */
-        if (!backend_write_texture(backend, texture,
-                offset + (uint32_t)yoffset * level_width,
-                rgba + (size_t)yoffset * source_width, (uint32_t)width * height))
-            return 0;
-    } else {
-        for (row = 0U; row < height; ++row)
-            if (!backend_write_texture(backend, texture,
-                offset + (uint32_t)(yoffset + row) * level_width + xoffset,
-                rgba + (size_t)(yoffset + row) * source_width + xoffset, width))
-                return 0;
-    }
     /* Level 0 is judged like the others here: its RGB565 was chosen for the
      * opaque image it had, and this update may carry alpha. */
     backend_subimage_loss(texture, level, rgba, source_width, source_height, xoffset, yoffset,
@@ -2947,8 +2987,6 @@ static int backend_subimage(MiniGLRixBackend *backend, MiniGLRixTexture *texture
                             (uint32_t)yoffset + height);
         --texture->pin_count;
     }
-    minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
-    minigl_profile_count(MGLP_N_RIX_UPLOAD_BYTES, (uint32_t)width * height * 2U);
     backend_touch_texture(backend, texture);
     return 1;
 }
@@ -2985,6 +3023,11 @@ int minigl_rix_backend_write_565(MiniGLRixBackend *backend, uint32_t id, uint16_
         height > texture->height || xoffset > texture->width - width ||
         yoffset > texture->height - height)
         return 0;
+    /* Bring the pages up to date before they become the only copy of the
+     * new span. A full replacement discards the pending rectangle instead. */
+    if (texture->dirty_levels && (width != texture->width || height != texture->height) &&
+        !backend_refresh_dirty(backend, &texture))
+        return 0;
     /* A recorded draw keeps the old pages; the copy takes what this update
      * leaves of them. */
     if (!backend_writable_texture(backend, &texture))
@@ -3019,6 +3062,7 @@ int minigl_rix_backend_write_565(MiniGLRixBackend *backend, uint32_t id, uint16_
     }
     if (width == level_width)
         backend_clean_texels(backend, first, (uint32_t)width * height);
+    texture->dirty_levels = 0U;
     texture->level_input_loss[0] = loss;
     MINIGL_RIX_WORK(bytes_written, (size_t)width * height * 2U);
     minigl_profile_count(MGLP_N_RIX_UPLOADS, 1U);
@@ -5210,12 +5254,10 @@ static void backend_direct_op(MiniGLRixBackend *backend)
 
 static int backend_wait_submitted(MiniGLRixBackend *backend);
 
-/* Brings the reduced image of `*texture` up to date with the images it was
- * reduced from before a draw reads it, once for every update since the last
- * one, and only the cells they changed.  A texture a recorded draw samples is
+/* Bring dirty pages up to date before a draw reads them. A texture a recorded draw samples is
  * copied first, so that draw keeps the old image, or the queue is drained
  * when no pages hold a copy.  0 when it cannot. */
-static int backend_refresh_reduced(MiniGLRixBackend *backend, MiniGLRixTexture **texture)
+static int backend_refresh_dirty(MiniGLRixBackend *backend, MiniGLRixTexture **texture)
 {
     MiniGLRixTexture *t = *texture;
     unsigned level;
@@ -5273,8 +5315,15 @@ static int backend_refresh_reduced(MiniGLRixBackend *backend, MiniGLRixTexture *
                                             &source_height) ||
             rgba == NULL)
             return 0;
+        if (!texture_level_resampled(t, (uint8_t)level)) {
+            if (source_width != width || source_height != height ||
+                !backend_write_rect(backend, t, offset, rgba, source_width, t->dirty[level].rect))
+                return 0;
+            t->dirty_levels &= (uint16_t)~(1U << level);
+            continue;
+        }
         for (cy = 0U; cy < 8U; ++cy) {
-            unsigned cells = (unsigned)(t->dirty_cells[level] >> (cy * 8U)) & 0xffU;
+            unsigned cells = (unsigned)(t->dirty[level].cells >> (cy * 8U)) & 0xffU;
             unsigned cx = 0U;
 
             while (cells != 0U) {
@@ -5542,7 +5591,7 @@ static int backend_choose_side(MiniGLRixBackend *backend, const RixVertex *v)
     /* Evicted by tiles of this draw: the tiles stand. */
     if (texture == NULL)
         return 1;
-    if (texture->dirty_levels != 0U && !backend_refresh_reduced(backend, &texture))
+    if (texture->dirty_levels != 0U && !backend_refresh_dirty(backend, &texture))
         return 0;
     copy.tiled = 0U;
     copy.texture_slot = (uint16_t)(texture - backend->textures);
@@ -5647,7 +5696,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
                               &needed[1]))
             return 0;
     }
-    /* The reduced images this draw reads; each stays pinned while the other
+    /* The dirty images this draw reads; each stays pinned while the other
      * is refreshed, so that copying one cannot evict it. */
     if (texture0 != NULL && texture0->dirty_levels != 0U) {
         int shared = texture1 == texture0;
@@ -5655,7 +5704,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
 
         if (texture1 != NULL && !shared)
             ++texture1->pin_count;
-        ok = backend_refresh_reduced(backend, &texture0);
+        ok = backend_refresh_dirty(backend, &texture0);
         if (texture1 != NULL && !shared)
             --texture1->pin_count;
         if (!ok)
@@ -5668,7 +5717,7 @@ static int backend_record_draw(MiniGLRixBackend *backend)
 
         if (texture0 != NULL)
             ++texture0->pin_count;
-        ok = backend_refresh_reduced(backend, &texture1);
+        ok = backend_refresh_dirty(backend, &texture1);
         if (texture0 != NULL)
             --texture0->pin_count;
         if (!ok)
@@ -6146,7 +6195,7 @@ int minigl_rix_backend_cube_face(MiniGLRixBackend *backend, uint8_t face)
         !texture_lod_plan(backend, texture, backend->state.lod_bias[0], &lod, &needed))
         return 0;
     if (texture->dirty_levels != 0U) {
-        if (!backend_refresh_reduced(backend, &texture))
+        if (!backend_refresh_dirty(backend, &texture))
             return 0;
         /* It submitted what was recorded to get the pages back. */
         if (backend->op_count == 0U)
@@ -8912,7 +8961,7 @@ void minigl_rix_backend_test_refresh(MiniGLRixBackend *backend)
         MiniGLRixTexture *texture = &backend->textures[index];
 
         if (texture->valid && texture->valid != MINIGL_RIX_TEXTURE_TILE && !texture->deleted)
-            (void)backend_refresh_reduced(backend, &texture);
+            (void)backend_refresh_dirty(backend, &texture);
     }
 }
 
