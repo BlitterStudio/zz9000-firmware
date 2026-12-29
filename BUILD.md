@@ -222,6 +222,10 @@ synthesis, `verify_i2s_tx_wiring.tcl` after synthesis, and
 `ZZ9000_proto/ZZ9000_proto.runs/impl_1/` before the builder copies it to its
 requested output.
 
+The pixel timing gate checks setup and hold on all 27 SiI9022 video outputs
+at both 75 MHz (power-on) and 150 MHz (runtime). The sweep records the
+worst setup and hold slack across both clocks.
+
 The I2S wiring gate checks that capture and playback use the stereo bridge
 in `audio_clock_0`. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
 covers the codec clocks, the simulated sample checks and the paths that
