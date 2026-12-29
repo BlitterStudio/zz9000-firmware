@@ -5,7 +5,9 @@ prints what each step takes. It is the program behind the figures in #548. It
 follows "The picture as a MiniGL texture" in
 [zz9k-media-output.md](../../sdk/docs/zz9k-media-output.md): the session writes
 RGB565 pictures into a shared buffer with two slots, and `glTexSubImage2D` gets
-a pointer into a slot, with mipmap generation off.
+a pointer into a slot, with mipmap generation off. Both texture filters use
+`GL_NEAREST` so the picture edges never blend with unused black texels in
+the last row or column of tiles.
 
 It plays no sound and does not keep the film's speed: it runs as fast as it can.
 
