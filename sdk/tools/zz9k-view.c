@@ -24,7 +24,9 @@
 #include "zz9k-view-datatype.h"
 #include <graphics/gfxbase.h>
 #include <libraries/asl.h>
+#include <libraries/Picasso96.h>
 #include <proto/asl.h>
+#include <proto/Picasso96.h>
 #include <workbench/startup.h>
 
 /* Explicit initializers keep libnix from auto-opening these viewer-owned
@@ -32,6 +34,7 @@
 struct Library *AslBase = NULL;
 struct Library *GadToolsBase = NULL;
 struct Library *DataTypesBase = NULL;
+struct Library *P96Base = NULL;
 struct GfxBase *GfxBase = NULL;
 /* ASL and picture classes run on the caller's stack. */
 unsigned long __stack = 65536UL;
@@ -249,11 +252,30 @@ static void zz9k_view_title(ZZ9KViewer *app, uint32_t count)
 	zz9k_image_window_set_title(&app->ui, title);
 }
 
-static int zz9k_view_draw(ZZ9KViewer *app, const ZZ9KPictureViewerImage *image,
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+/* The framebuffer handle follows the current scanout, not our public
+ * screen. Another screen of the same size can be in front during a slide. */
+static int zz9k_view_owns_framebuffer(ZZ9KViewer *app)
+{
+	struct BitMap *bitmap = app->ui.screen->RastPort.BitMap;
+	ZZ9KSurface live;
+
+	return P96Base && p96GetBitMapAttr(bitmap, P96BMA_ISONBOARD) &&
+	       zz9k_map_framebuffer_surface(app->ctx, &live) == ZZ9K_STATUS_OK &&
+	       live.data && p96GetBitMapAttr(bitmap, P96BMA_MEMORY) == (ULONG)live.data &&
+	       p96GetBitMapAttr(bitmap, P96BMA_BYTESPERROW) == live.pitch &&
+	       live.width == app->framebuffer.width &&
+	       live.height == app->framebuffer.height &&
+	       live.format == app->framebuffer.format;
+}
+#endif
+
+static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
                           int zoom, uint32_t x, uint32_t y,
                           const ZZ9KViewAnchor *anchor)
 {
 	ZZ9KViewPort view;
+	int card = !image->datatype || image->surface_allocated;
 	int status;
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
@@ -274,12 +296,14 @@ static int zz9k_view_draw(ZZ9KViewer *app, const ZZ9KPictureViewerImage *image,
 		                           anchor);
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
-	if (image->datatype) {
-		if (!zz9k_view_datatype_draw(&app->ui, image, &view))
+	if (card && !zz9k_view_owns_framebuffer(app)) {
+		app->view.reusable = 0;
+		if (!image->datatype)
 			return 0;
-	} else
+		card = 0;
+	}
 #endif
-	{
+	if (card) {
 		const ZZ9KViewPort *previous = NULL;
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 		if (image == &app->image)
@@ -291,9 +315,21 @@ static int zz9k_view_draw(ZZ9KViewer *app, const ZZ9KPictureViewerImage *image,
 			app->view.reusable = 0;
 			printf("zz9k-view: render failed for '%s': %s (%d)\n",
 			       image->path, zz9k_status_name(status), status);
-			return 0;
+			if (!image->datatype)
+				return 0;
+			/* Draw this picture from its DataType bitmap from now on. */
+			zz9k_free_surface(app->ctx, image->surface.handle);
+			image->surface_allocated = 0;
+			card = 0;
 		}
 	}
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	if (!card) {
+		view.reusable = 0;
+		if (!zz9k_view_datatype_draw(&app->ui, image, &view))
+			return 0;
+	}
+#endif
 	app->view = view;
 	return 1;
 }
@@ -310,7 +346,8 @@ static int zz9k_view_show(ZZ9KViewer *app, const ZZ9KPictureViewerArgs *args,
 	    !zz9k_view_draw(app, &candidate, zoom, 0, 0, anchor)) {
 		zz9k_view_free_image(app, &candidate);
 #if ZZ9K_IMAGE_WINDOW_AMIGA
-		if (!zz9k_view_datatype_load(&app->ui, path, &candidate))
+		if (!zz9k_view_datatype_load(app->ctx, &app->framebuffer, &app->ui,
+		                             path, &candidate))
 			return 0;
 		if (!zz9k_view_draw(app, &candidate, zoom, 0, 0, anchor)) {
 			zz9k_view_free_image(app, &candidate);
@@ -610,6 +647,8 @@ int main(int argc, char **argv)
 	GfxBase = (struct GfxBase *)OpenLibrary((CONST_STRPTR)"graphics.library", 39);
 	if (!GfxBase || !zz9k_view_controls_open(&app.controls, &app.ui))
 		goto cleanup;
+	if (app.ctx)
+		P96Base = OpenLibrary((CONST_STRPTR)"Picasso96API.library", 2U);
 
 	if (!initial.args.file_count) {
 		int result = zz9k_view_request(&app);
@@ -643,6 +682,8 @@ cleanup:
 	if (app.windowed)
 		zz9k_view_toggle_fullscreen(&app);
 	zz9k_view_controls_close(&app.controls);
+	if (P96Base)
+		CloseLibrary(P96Base);
 	if (GfxBase)
 		CloseLibrary((struct Library *)GfxBase);
 #endif

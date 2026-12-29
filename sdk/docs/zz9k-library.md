@@ -1146,7 +1146,7 @@ At a fixed scale, hold the left mouse button and drag the picture to
 pan, even in fullscreen. For smoother dragging on large pictures, try
 200% or 300%. At these settings the viewer can move the part already
 on screen and scale just the newly exposed strips when the window is
-unobstructed and the ZZ9000 decoded the picture.
+unobstructed and the ZZ9000 draws the picture.
 
 You can also drag a scrollbar. Each arrow key
 moves one eighth of the visible width or height. A picture smaller than
@@ -1177,9 +1177,20 @@ ZZPlay plays timed animation.
 
 For other formats, or if the card cannot load or draw the picture, the
 viewer tries the installed AmigaOS picture DataTypes. The title shows
-`DataType` instead of the card codec. Scaling needs a second bitmap for the
-scaled picture and supports dimensions up to 16383 pixels on either axis.
-`zz9k-jpeg --view` and `zz9k-png --view` remain codec smoke tests.
+`DataType` instead of the card codec.
+
+On Zorro III, the viewer also copies an opaque DataType picture into card
+memory and draws it with the same copy and scale calls, zoom, pan and clipping
+as a JPEG. This needs a Picasso96 screen deeper than 8 bits that matches
+the card's current framebuffer, and `PDTM_READPIXELARRAY` (picture.datatype
+V43) to read the pixels as RGB. When another screen takes over the display,
+the viewer draws the DataType bitmap in software. It also does this on Zorro II,
+on other screens, for pictures with a mask, alpha channel or transparent
+colour, for HAM and Extra-Halfbrite pictures, and when the pixel read, a card
+allocation, the copy or a card draw fails. Software scaling needs a second
+bitmap for the scaled picture and supports dimensions up to 16383 pixels on
+either axis. `zz9k-jpeg --view` and `zz9k-png --view` remain codec smoke
+tests.
 
 Viewer and datatype output should enumerate the visible layer or damage clip
 regions and draw only inside those regions, so refresh,

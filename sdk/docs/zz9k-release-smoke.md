@@ -150,8 +150,15 @@ are Zorro III diagnostics.
    Choose Project > Open and select one ILBM picture. The title should
    say `DataType`. Check that the slideshow cannot start. Zoom in, pan,
    then zoom out and check that the bitmap follows the new position.
-   Cancel another Open and confirm the same picture remains. Start
-   `zz9k-view` without arguments and check that the requester opens.
+   On a Zorro III board with a deep RTG screen, try an opaque ILBM and
+   a masked one. Check the colours at Actual Size and the edges at 200%.
+   If the DataType supplies RGB pixels, the opaque picture should use a
+   card surface. Compare the masked picture with the DataType's software
+   output.
+   Cancel another Open and confirm the same picture remains. Close the
+   viewer and check that `zz9k-info` reports the same number of surfaces
+   in use as before. Start `zz9k-view` without arguments and check that
+   the requester opens.
    On an idle Workbench, note the open counts of `asl.library` and
    `gadtools.library` before starting the viewer. Open a PNG and quit
    without using Open. Repeat with Project > Open, then cancel and quit.
