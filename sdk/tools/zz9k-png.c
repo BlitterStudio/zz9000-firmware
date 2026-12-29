@@ -1051,9 +1051,9 @@ static int zz9k_png_scale_framebuffer_sliced(
 	const ZZ9KFbRect *draw_rect,
 	const ZZ9KFbRect *clip_rect)
 {
+	const ZZ9KFbRect source = {0, 0, source_width, source_height};
 	return zz9k_image_window_scale_sliced(
-		ctx, source_handle, source_width, source_height,
-		draw_rect, clip_rect, ZZ9K_SCALE_BILINEAR);
+		ctx, source_handle, &source, draw_rect, clip_rect, ZZ9K_SCALE_BILINEAR);
 }
 
 static int zz9k_png_render_source_to_area(
