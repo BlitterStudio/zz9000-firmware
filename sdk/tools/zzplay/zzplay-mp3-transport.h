@@ -43,12 +43,16 @@ int zzplay_mp3_partial_flush_due(uint32_t unsent_bytes,
                                  uint32_t capacity,
                                  uint32_t unit_bytes);
 
-/* CBR duration estimate for the audio payload only (file size minus ID3v2
- * header and ID3v1 trailer): bytes * 8 / kbps yields milliseconds
- * directly. Returns 0 when the bitrate is unknown, and saturates rather
- * than wraps for implausibly large inputs. */
+struct ZZPlayMP3Info;
+
+/* Prefer the declared frame count. Without it, estimate from the audio
+ * payload (excluding ID3 tags) and the probed bitrate. */
 uint32_t zzplay_mp3_duration_ms(uint64_t audio_bytes,
-                                uint32_t bitrate_kbps);
+                                const struct ZZPlayMP3Info *info);
+
+/* Zero means to show just "VBR", not the first frame's bitrate. */
+uint32_t zzplay_mp3_display_kbps(uint64_t audio_bytes,
+                                 const struct ZZPlayMP3Info *info);
 
 /* Presented PCM frames to a bounded millisecond position. */
 uint32_t zzplay_mp3_presented_ms(uint64_t frames, uint32_t sample_rate,

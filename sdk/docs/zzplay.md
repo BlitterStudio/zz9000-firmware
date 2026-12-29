@@ -470,9 +470,21 @@ card's own output), the playing time follows the frames the card has output,
 divided by its 48 kHz rate, not the file's bitrate. A VBR file and a
 file with a large ID3 tag therefore keep time with the audio. Over AHI the
 time follows the frames the AHI unit has played, so it also runs on Paula
-and other non-card units. Another MHI driver keeps a bitrate estimate.
+and other non-card units. With other MHI drivers, such as AmiGUS, ZZPlay
+counts time spent playing, excluding pauses. After a seek it counts from
+the requested position. The `~` marks this estimate. ZZPlay uses the same
+estimate with `mhizz9000.library` if the card has no output clock.
 
-Drag the position slider to seek in MP3 files. The slider is unavailable for
+ZZPlay uses the frame count in an MP3's Xing, Info or VBRI header for the
+track length. Without a frame count, it estimates the length from the file
+size and bitrate, which can be inaccurate for variable bitrate files.
+
+For variable bitrate MP3s, the format line shows the average over the
+track, for example `104 kbps VBR`. If ZZPlay detects a variable bitrate
+but lacks the frame count or audio size, it shows just `VBR`.
+
+Drag the position slider to seek in MP3 files. Seeking is approximate for
+variable bitrate files. The slider is unavailable for
 MPEG video, WebM, FLAC, Ogg Vorbis, and WebP animations.
 
 ### Playlist
