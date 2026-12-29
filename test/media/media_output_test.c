@@ -787,6 +787,9 @@ static const struct geom geoms[] = {
 	{ 1, 1, 4, 4 },       /* single pixel source */
 	{ 9, 9, 1, 1 },       /* single pixel result */
 	{ 24, 16, 31, 8 },    /* up horizontally, area vertically */
+	{ 66, 25, 33, 25 },   /* exactly 2x horizontally only: chroma columns as is */
+	{ 25, 66, 25, 33 },   /* exactly 2x vertically only: chroma rows as is */
+	{ 31, 23, 16, 12 },   /* one short of 2x, odd source */
 };
 
 static void test_geometries(void)
@@ -1451,6 +1454,7 @@ static void test_layer_matches_reference(void)
 		{ 40, 30, 33, 25 },    /* the raster is larger than the picture */
 		{ 160, 120, 20, 15 },  /* far below the raster */
 		{ 33, 25, 64, 47 },    /* odd source */
+		{ 66, 50, 33, 25 },    /* exactly 2x: the source chroma rows */
 	};
 	static const struct {
 		uint32_t format;
@@ -1503,11 +1507,12 @@ static void test_layer_matches_reference(void)
 	}
 }
 
-/* With an identity luma plan the converter reads the decoder's own luma
- * rows; the blend must work on a copy. The raster is larger than the picture
- * in the filtered cases, so the filtered kernel runs. */
+/* With an identity plan the converter reads the decoder's own rows: luma at
+ * the source size, chroma at exactly half of it. The blend must work on a
+ * copy. The raster is larger than the picture in the filtered cases, so the
+ * filtered kernel runs. */
 static void layer_leaves_decoder_planes(unsigned ow, unsigned oh,
-	                                    unsigned filt)
+	                                    unsigned filt, unsigned shrink)
 {
 	struct layer_fixture lf;
 	struct SDKSubpicBlend blend;
@@ -1517,15 +1522,15 @@ static void layer_leaves_decoder_planes(unsigned ow, unsigned oh,
 	unsigned bytes;
 	uint8_t *plain, *blended, *sampled, *y0, *cb0, *cr0;
 	size_t ysize, csize;
-	unsigned ch = (oh + 1) / 2;
+	unsigned ch = (oh * shrink + 1) / 2;
 
 	make_layer_fixture(&lf);
 	init_blend(&blend, &lf, ow, oh);
 	blend.filter = (uint8_t)filt;
 	memset(&layer, 0, sizeof(layer));
 	layer.blend = &blend;
-	make_frame(&fb, ow, oh, 0);
-	ysize = (size_t)fb.f.y_pitch * oh;
+	make_frame(&fb, ow * shrink, oh * shrink, 0);
+	ysize = (size_t)fb.f.y_pitch * oh * shrink;
 	csize = (size_t)fb.f.chroma_pitch * ch;
 	y0 = malloc(ysize);
 	cb0 = malloc(csize);
@@ -1562,9 +1567,10 @@ static void layer_leaves_decoder_planes(unsigned ow, unsigned oh,
 
 static void test_layer_leaves_decoder_planes(void)
 {
-	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 0);
-	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 1);
-	layer_leaves_decoder_planes(32, 24, 1);
+	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 0, 1);
+	layer_leaves_decoder_planes(LAYER_RASTER_W, LAYER_RASTER_H, 1, 1);
+	layer_leaves_decoder_planes(32, 24, 1, 1);
+	layer_leaves_decoder_planes(32, 24, 1, 2);
 }
 
 /* A job with no layer, a layer that has nothing to draw, and a blend whose

@@ -381,6 +381,8 @@ static int test_direct_scale_row_uses_bilinear_filter(void)
 		0x96, 0xa0, 0xaa, 0xff,
 		0xc8, 0xd2, 0xdc, 0xff
 	};
+	static const uint8_t thirds[] = {0, 33, 66, 100, 133, 166, 200};
+	uint8_t fractional[sizeof(thirds) * 4U];
 	uint8_t dst[sizeof(expected)];
 
 	memset(dst, 0, sizeof(dst));
@@ -388,6 +390,14 @@ static int test_direct_scale_row_uses_bilinear_filter(void)
 	if (memcmp(dst, expected, sizeof(expected)) != 0) {
 		printf("bilinear row scale output mismatch\n");
 		return 1;
+	}
+
+	sdk_image_stream_scale_row_bilinear_4byte(fractional, src, 3U, 7U);
+	for (unsigned i = 0; i < sizeof(thirds); i++) {
+		if (fractional[4U * i] != thirds[i]) {
+			printf("bilinear row drift at column %u\n", i);
+			return 2;
+		}
 	}
 
 	return 0;
