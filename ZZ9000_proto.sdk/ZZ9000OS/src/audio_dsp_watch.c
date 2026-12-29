@@ -15,6 +15,7 @@ static enum {
 } phase;
 static XTime since;
 static unsigned retry_s;
+extern void bench_event(int done);
 
 int audio_dsp_watch_cancel(void)
 {
@@ -40,6 +41,7 @@ void audio_dsp_watch_start(int retry)
 
 static void start_reset(void)
 {
+	bench_event(0);
 	hdmi_audio_codec_ready(0);
 	audio_dsp_reset_line(1);
 	XTime_GetTime(&since);
@@ -139,6 +141,7 @@ void audio_dsp_watch_poll(void)
 		if (hdmi_audio_rearm_step()) {
 			audio_scene_reload_release();
 			audio_dsp_watch_start(0);
+			bench_event(1);
 			printf("[audio] DSP reloaded\n");
 		}
 		return;

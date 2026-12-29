@@ -27,7 +27,6 @@
 #include "audio_fabric.h"
 #include "memorymap.h"
 #include "xtime_l.h"
-#include "cpu_clock.h"
 #include "math.h"
 
 #define IIC2_DEVICE_ID	XPAR_XIICPS_1_DEVICE_ID
@@ -68,6 +67,8 @@ static volatile uint8_t audio_rx_last_completed_period =
 static volatile uint32_t audio_tx_producer_seq = 0;
 static int8_t audio_tx_meter_last_period = -1;
 
+#include "audio_dsp_watch.h"
+static unsigned bench_fail, bench_serial, bench_banks;
 #include "audio_adau_load.inc"
 
 /* Every I2C write to the ADAU1701 goes through adau_send(); the count lets
@@ -178,64 +179,6 @@ int adau_read16(u8 i2c_addr, u16 addr, u8* buffer) {
 static int adau_read32(u8 i2c_addr, u16 addr, u8 *buffer) {
 	return adau_read_burst(i2c_addr, addr, buffer,
 			ADAU_PARAMETER_WORD_BYTES);
-}
-
-/* Diagnostic only: issue one addressed read per pass. No DSP reset,
- * program/parameter writes, bus speed changes or automatic recovery. */
-void bench_poll(void)
-{
-	static const u16 reg[] = {2076, 0, 1024, 0, 0};
-	static const u8 len[] = {2, 4, 5, 16, 20};
-	static u8 reference[5][20];
-	static XTime first, begin, peak;
-	static unsigned index, stage;
-	XTime now, end;
-	u8 data[20];
-	unsigned slot = index % 5;
-	if (stage >= 2 || !audio_codec_present() || !audio_scene_quiescent())
-		return;
-	XTime_GetTime(&now);
-	if (!first) first = now;
-	if (now - first < (XTime)75 * COUNTS_PER_SECOND)
-		return;
-	unsigned duplex = audio_interrupt_mask && audio_fabric_output_busy();
-	if (!stage && (audio_interrupt_mask || audio_fabric_output_busy())) return;
-	if (stage && !duplex) {
-		if (index) {
-			printf("[probe] stream ended early reads=%u\n", index);
-			stage = 2;
-		}
-		return;
-	}
-	if (!index) {
-		printf("[probe] begin duplex=%u timer_hz=%lu\n", stage, (unsigned long)cpu_clock_timer_hz());
-		peak = 0;
-		XTime_GetTime(&begin);
-	}
-	XTime_GetTime(&now);
-	int rc = adau_read_burst(0x34, reg[slot], data, len[slot]);
-	XTime_GetTime(&end);
-	if (index == 4 || rc)
-		printf("[probe] timer_hz=%lu len=%u usec=%lu\n", (unsigned long)cpu_clock_timer_hz(),
-			len[slot], (unsigned long)((end-now)*1000000/COUNTS_PER_SECOND));
-	if (end - now > peak) peak = end - now;
-	if (!rc && index < 5)
-		memcpy(reference[slot], data, len[slot]);
-	if (rc || memcmp(reference[slot], data, len[slot]) ||
-			(!slot && (data[0] || data[1] != 0x1c)) ||
-			(slot == 2 && memcmp(data, Program_Data_Normal_ADC_IC_1, 5))) {
-		printf("[probe] failure duplex=%u reads=%u reg=%u len=%u rc=%d\n",
-			stage,index,reg[slot],len[slot],rc);
-		stage = 2;
-		return;
-	}
-	if (++index == 1000) {
-		printf("[probe] pass duplex=%u reads=%u ms=%lu peak_us=%lu core=001c\n",
-			stage,index,(unsigned long)((end-begin)*1000/COUNTS_PER_SECOND),
-			(unsigned long)(peak*1000000/COUNTS_PER_SECOND));
-		index = 0;
-		stage++;
-	}
 }
 
 int audio_adau_core_running(void)
@@ -1604,4 +1547,127 @@ int audio_adau_limiter_threshold_get(uint32_t *value)
 		((uint32_t)actual[1] << 16) |
 		((uint32_t)actual[2] << 8) | (uint32_t)actual[3];
 	return 0;
+}
+
+unsigned bench_command, bench_acks;
+static enum { PRE, LOW, WAIT_PLL, CHECK, RECOVER, POST, DELAYED, LATER } bench_state;
+static XTime pulse, edge, peak;
+static unsigned sample, first_ack, polls;
+
+void bench_cancel(void)
+{
+	bench_command = bench_fail = sample = 0;
+	bench_state = PRE;
+}
+
+void bench_event(int done)
+{
+	XTime t;
+	if (bench_state != RECOVER) return;
+	XTime_GetTime(&t);
+	printf("[bench] %s ms=%lu\n", done ? "restored" : "attempt",
+		(unsigned long)((t-pulse)*1000/COUNTS_PER_SECOND));
+	if (done) {
+		edge = t;
+		bench_state = POST;
+	} else {
+		bench_acks = first_ack = 0;
+	}
+}
+
+static int snapshot(const char *point)
+{
+	static const u16 params[] = { MOD_STMIXER1_ALG0_STAGE0_VOLUME_ADDR,
+		MOD_STMIXER1_ALG0_STAGE1_VOLUME_ADDR, MOD_VOLUME_ALG0_GAIN1940ALGNS1_ADDR,
+		MOD_VOLUME_ALG1_GAIN1940ALGNS2_ADDR, MOD_EQUALIZER_ALG0_STAGE0_B0_ADDR+15,
+		MOD_GENFILTER1_ALG0_STAGE0_B0_ADDR, LIMITER_THRESHOLD_ADDR };
+	static u8 ctrl[2], word[5], p[7][4];
+	uint64_t retired;
+	unsigned i;
+	if (!sample) {
+		if (adau_read_burst(0x34,2076,ctrl,2)) goto bad;
+		++sample;
+		return 0;
+	}
+	if (sample == 1) {
+		if (adau_read_burst(0x34,1024,word,5)) goto bad;
+		audio_fabric_output_clock(&retired, NULL, NULL);
+		printf("[bench] %s mask=%u producer=%lu tx=%04x rx=%04x core=%02x%02x word0=%02x%02x%02x%02x%02x\n",
+			point, audio_interrupt_mask | (audio_fabric_output_busy()?ZZ_AUDIO_CONFIG_PLAY:0U),
+			(unsigned long)retired, audio_tx_status, audio_rx_status, ctrl[0],ctrl[1],
+			word[0],word[1],word[2],word[3],word[4]);
+		if (bench_state == CHECK) { sample=0; return 1; }
+		++sample;
+		return 0;
+	}
+	i = sample - 2;
+	if (adau_read32(0x34,params[i],p[i])) goto bad;
+	if (++sample < 9) return 0;
+	printf("[bench] %s params",point);
+	for (i=0;i<7;++i)
+		printf(" %u:%02x%02x%02x%02x",params[i],p[i][0],p[i][1],p[i][2],p[i][3]);
+	printf("\n");
+	sample=0;
+	return 1;
+bad:
+	printf("[bench] %s read failed\n",point);
+	bench_cancel();
+	return 0;
+}
+
+void bench_poll(void)
+{
+	XTime t, end;
+	if (!bench_command) { audio_dsp_watch_poll(); return; }
+	XTime_GetTime(&t);
+	switch (bench_state) {
+	case PRE:
+		if (!audio_codec_present() || !audio_scene_quiescent() ||
+		    (!audio_interrupt_mask && !audio_fabric_output_busy())) {
+			printf("[bench] rejected\n");
+			bench_cancel();
+			return;
+		}
+		if (!snapshot("before")) return;
+		bench_fail = bench_command==0xad52;
+		polls=peak=bench_banks=bench_serial=0;
+		printf("[bench] pulse %04x\n",bench_command);
+		audio_dsp_reset_line(1);
+		XTime_GetTime(&pulse);
+		bench_state=LOW;
+		return;
+	case LOW:
+		if (t-pulse < (COUNTS_PER_SECOND+999)/1000) return;
+		audio_dsp_reset_line(0);
+		XTime_GetTime(&edge);
+		bench_state=WAIT_PLL;
+		return;
+	case WAIT_PLL:
+		if (t-edge >= (COUNTS_PER_SECOND+39)/40) bench_state=CHECK;
+		return;
+	case CHECK:
+		if (snapshot("reset")) bench_state=RECOVER;
+		return;
+	case RECOVER:
+		audio_dsp_watch_poll();
+		XTime_GetTime(&end);
+		if (end-t>peak) peak=end-t;
+		++polls;
+		if (bench_state == POST) {
+			printf("[bench] polls=%u max_us=%lu acks=%u banks=%u serial=%04x\n",
+				polls,(unsigned long)(peak*1000000/COUNTS_PER_SECOND),
+				bench_acks-first_ack,bench_banks,bench_serial);
+		}
+		return;
+	case POST:
+		if (snapshot("after")) bench_state=DELAYED;
+		return;
+	case DELAYED:
+		if (t-edge >= COUNTS_PER_SECOND*3/4) bench_state=LATER;
+		else audio_dsp_watch_poll();
+		return;
+	case LATER:
+		if (snapshot("later")) bench_cancel();
+		return;
+	}
 }
