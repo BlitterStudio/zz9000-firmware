@@ -112,7 +112,7 @@ int zz9k_picture_viewer_format_title(
 		return 0;
 
 	needed = snprintf(title, title_capacity,
-	                  "ZZ9000 View %lu/%lu %s %lu x %lu - %s",
+	                  "ZZView %lu/%lu %s %lu x %lu - %s",
 	                  (unsigned long)index,
 	                  (unsigned long)count,
 	                  zz9k_picture_viewer_codec_name(image->codec),

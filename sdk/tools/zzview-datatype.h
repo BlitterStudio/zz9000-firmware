@@ -1,5 +1,5 @@
 /*
- * Amiga picture DataTypes back end for zz9k-view (AmigaOS only).
+ * Amiga picture DataTypes back end for ZZView (AmigaOS only).
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */

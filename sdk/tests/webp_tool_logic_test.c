@@ -1,5 +1,5 @@
 /*
- * Logic and behavioral checks for zz9k-view WebP decode bridge.
+ * Logic and behavioral checks for ZZView WebP decode bridge.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -866,6 +866,6 @@ int main(int argc, char **argv)
   err = test_animation_preview_decode();
   if (err) return err + 60;
 
-  printf("All zz9k-view WebP bridge behavior tests passed.\n");
+  printf("All ZZView WebP bridge behavior tests passed.\n");
   return 0;
 }

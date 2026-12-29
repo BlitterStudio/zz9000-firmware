@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include "zz9k-view-controls.h"
+#include "zzview-controls.h"
 
 #include <intuition/gadgetclass.h>
 #include <intuition/icclass.h>

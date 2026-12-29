@@ -152,12 +152,12 @@ static int check_script(const char *path, const char *name)
   ok &= expect_contains(script, name, "tools/zz9k-webp.c");
   ok &= expect_contains(script, name, "-DZZ9K_WEBP_NO_MAIN=1");
   ok &= expect_contains(script, name, "build/m68k/zz9k-webp-view.o");
-  ok &= expect_contains(script, name, "tools/zz9k-view.c");
+  ok &= expect_contains(script, name, "tools/zzview.c");
   ok &= expect_contains(script, name,
                         "build/m68k/zz9k-jpeg-view.o "
                         "build/m68k/zz9k-png-view.o "
                         "build/m68k/zz9k-webp-view.o "
-                        "tools/zz9k-view.c");
+                        "tools/zzview.c");
   ok &= expect_contains(script, name, "tools/zz9k-dtprobe.c");
   ok &= expect_contains(script, name,
                         "amiga/datatypes/zz9k_picture_datatype.c");
@@ -210,7 +210,7 @@ static int check_script(const char *path, const char *name)
   ok &= expect_not_contains(script, name, "build/mpega.library.zz9k");
   ok &= expect_contains(script, name, "build/zz9k-jpeg");
   ok &= expect_contains(script, name, "build/zz9k-png");
-  ok &= expect_contains(script, name, "build/zz9k-view");
+  ok &= expect_contains(script, name, "build/ZZView");
   ok &= expect_contains(script, name, "build/zz9k-dtprobe");
   ok &= expect_contains(script, name, "build/zz9k-picture.datatype");
   ok &= expect_contains(script, name, "build/zz9k-sound.datatype");

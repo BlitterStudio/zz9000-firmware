@@ -5,7 +5,7 @@
  */
 
 #include "zz9k-image-window.h"
-#include "zz9k-view-pan.h"
+#include "zzview-pan.h"
 
 #include <stdint.h>
 #include <stdio.h>

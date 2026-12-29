@@ -8,7 +8,7 @@
 #define ZZ9K_VIEW_CONTROLS_H
 
 #include "zz9k-picture-viewer.h"
-#include "zz9k-view-pan.h"
+#include "zzview-pan.h"
 
 #include <exec/types.h>
 #include <devices/timer.h>

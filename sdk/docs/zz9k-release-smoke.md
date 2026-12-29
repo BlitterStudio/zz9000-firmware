@@ -114,7 +114,7 @@ are Zorro III diagnostics.
    zz9k-png Work:Pictures/test.png
    zz9k-png --fb --hold 200 Work:Pictures/test.png
    zz9k-pngdecode Work:Pictures/test.png
-   zz9k-view Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
+   ZZView Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
    zz9k-dtprobe --client Work:Pictures/test.jpg
    zz9k-dtprobe --client Work:Pictures/test.png
    MultiView Work:Pictures/test.jpg
@@ -122,7 +122,7 @@ are Zorro III diagnostics.
    ```
 
    Expected result: the listed decoders complete without SDK status errors.
-   `zz9k-view` opens one resizable window and its next/previous keys move
+   `ZZView` opens one resizable window and its next/previous keys move
    between the images. Use a JPEG larger than the screen. Choose View >
    Actual Size, scroll to the bottom right and resize the window. Check
    that the last row and column remain reachable. Tap each arrow and
@@ -162,8 +162,9 @@ are Zorro III diagnostics.
    of the same size and check that Redraw shows the new picture.
    Cancel another Open and confirm the same picture remains. Close the
    viewer and check that `zz9k-info` reports the same number of surfaces
-   in use as before. Start `zz9k-view` without arguments and check that
-   the requester opens.
+   in use as before. Start `ZZView` without arguments and check that
+   the requester opens. Cancel, then double-click the ZZView icon on
+   Workbench and check that the same requester opens.
    On an idle Workbench, note the open counts of `asl.library` and
    `gadtools.library` before starting the viewer. Open a PNG and quit
    without using Open. Repeat with Project > Open, then cancel and quit.
@@ -180,7 +181,7 @@ are Zorro III diagnostics.
 
    On Zorro II, skip the plain `zz9k-jpeg` command, because it writes its
    output tiles to the default heap. `zz9k-jpeg --fb`, both `zz9k-png` forms
-   and the direct decoders in `zz9k-view` each ask for a 32 KiB host-window
+   and the direct decoders in `ZZView` each ask for a 32 KiB host-window
    staging buffer. On a 16 KiB window check the viewer's DataType fallback
    instead. Run the DataType clients on every layout, and `zz9k-pngdecode` when
    the file fits the free host window. While those clients run, `zz9k-info`
