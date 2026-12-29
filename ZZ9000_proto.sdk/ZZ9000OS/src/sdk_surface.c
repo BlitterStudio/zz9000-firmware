@@ -241,6 +241,43 @@ static uint32_t scale_coord_8(uint32_t out_pos, uint32_t in_size,
 	                  (out_size - 1U));
 }
 
+/*
+ * Nearest-neighbour source offset, floor(out_pos * in_size / out_size), for
+ * consecutive destination positions. Only the first position divides.
+ */
+struct nearest_step {
+	uint32_t pos;
+	uint32_t rem;
+	uint32_t step;
+	uint32_t frac;
+	uint32_t wrap; /* out_size - frac: rem at or above this carries */
+};
+
+static struct nearest_step nearest_step_at(uint32_t out_pos, uint32_t in_size,
+                                           uint32_t out_size)
+{
+	uint64_t scaled = (uint64_t)out_pos * in_size;
+	struct nearest_step s;
+
+	s.pos = (uint32_t)(scaled / out_size);
+	s.rem = (uint32_t)scaled - (s.pos * out_size);
+	s.step = in_size / out_size;
+	s.frac = in_size % out_size;
+	s.wrap = out_size - s.frac;
+	return s;
+}
+
+static inline void nearest_step_next(struct nearest_step *s)
+{
+	s->pos += s->step;
+	if (s->rem >= s->wrap) {
+		s->rem -= s->wrap;
+		s->pos++;
+	} else {
+		s->rem += s->frac;
+	}
+}
+
 static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
                                        const uint8_t *src,
                                        uint32_t src_pitch,
@@ -255,35 +292,47 @@ static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
                                        uint32_t clip_width,
                                        uint32_t clip_height)
 {
+	struct nearest_step row = nearest_step_at(
+		clip_y - dst_y, src_rect_height, dst_rect_height);
+	const struct nearest_step first_col = nearest_step_at(
+		clip_x - dst_x, src_rect_width, dst_rect_width);
 	uint32_t y;
 
 	for (y = 0; y < clip_height; y++) {
-		uint32_t dst_global_y = clip_y + y;
-		uint32_t dst_local_y = dst_global_y - dst_y;
-		uint32_t sample_y =
-			src_y + (uint32_t)(((uint64_t)dst_local_y *
-			                    src_rect_height) / dst_rect_height);
+		const uint8_t *src_row =
+			src + ((src_y + row.pos) * src_pitch) +
+			(src_x * bytes_per_pixel);
 		uint8_t *dst_row =
-			dst + (dst_global_y * dst_pitch) +
+			dst + ((clip_y + y) * dst_pitch) +
 			(clip_x * bytes_per_pixel);
+		struct nearest_step col = first_col;
 		uint32_t x;
 
-		for (x = 0; x < clip_width; x++) {
-			uint32_t dst_global_x = clip_x + x;
-			uint32_t dst_local_x = dst_global_x - dst_x;
-			uint32_t sample_x =
-				src_x + (uint32_t)(((uint64_t)dst_local_x *
-				                    src_rect_width) /
-				                   dst_rect_width);
-			const uint8_t *src_px =
-				src + (sample_y * src_pitch) +
-				(sample_x * bytes_per_pixel);
-			uint8_t *dst_px = dst_row + (x * bytes_per_pixel);
-			uint32_t b;
+		if (bytes_per_pixel == 4U &&
+		    (((uintptr_t)src_row | (uintptr_t)dst_row) & 3U) == 0U) {
+			/* Aligned pixels are either identical or disjoint, so a
+			 * word copy matches the byte loop even in place. */
+			for (x = 0; x < clip_width; x++) {
+				uint32_t pixel;
 
-			for (b = 0; b < bytes_per_pixel; b++)
-				dst_px[b] = src_px[b];
+				memcpy(&pixel, src_row + (col.pos * 4U), 4U);
+				memcpy(dst_row + (x * 4U), &pixel, 4U);
+				nearest_step_next(&col);
+			}
+		} else {
+			for (x = 0; x < clip_width; x++) {
+				const uint8_t *src_px =
+					src_row + (col.pos * bytes_per_pixel);
+				uint8_t *dst_px =
+					dst_row + (x * bytes_per_pixel);
+				uint32_t b;
+
+				for (b = 0; b < bytes_per_pixel; b++)
+					dst_px[b] = src_px[b];
+				nearest_step_next(&col);
+			}
 		}
+		nearest_step_next(&row);
 	}
 }
 
@@ -392,7 +441,16 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 	uint32_t green_mask = dst_format == SDK_SURFACE_FORMAT_RGB565 ?
 	                      0xfcU : 0xf8U;
 	uint32_t green_shift = dst_format == SDK_SURFACE_FORMAT_RGB565 ? 3U : 2U;
+	struct nearest_step row = {0U, 0U, 0U, 0U, 0U};
+	struct nearest_step first_col = {0U, 0U, 0U, 0U, 0U};
 	uint32_t y;
+
+	if (filter == SDK_SCALE_NEAREST) {
+		row = nearest_step_at(clip_y - dst_y, src_rect_height,
+		                      dst_rect_height);
+		first_col = nearest_step_at(clip_x - dst_x, src_rect_width,
+		                            dst_rect_width);
+	}
 
 	for (y = 0U; y < clip_height; y++) {
 		uint32_t dst_global_y = clip_y + y;
@@ -403,12 +461,12 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 		uint32_t wy = 0U;
 		uint8_t *dst_row = dst + (dst_global_y * dst_pitch) +
 		                   (clip_x * 2U);
+		struct nearest_step col = first_col;
 		uint32_t x;
 
 		if (filter == SDK_SCALE_NEAREST) {
-			sample_y = src_y + (uint32_t)(
-				((uint64_t)dst_local_y * src_rect_height) /
-				dst_rect_height);
+			sample_y = src_y + row.pos;
+			nearest_step_next(&row);
 		} else {
 			uint32_t sy_fp = scale_coord_8(
 				dst_local_y, src_rect_height, dst_rect_height);
@@ -430,12 +488,11 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 			uint16_t pixel;
 
 			if (filter == SDK_SCALE_NEAREST) {
-				uint32_t sample_x = src_x + (uint32_t)(
-					((uint64_t)dst_local_x * src_rect_width) /
-					dst_rect_width);
+				uint32_t sample_x = src_x + col.pos;
 				const uint8_t *sample = src + (sample_y * src_pitch) +
 				                        (sample_x * 4U);
 
+				nearest_step_next(&col);
 				b = sample[0];
 				g = sample[1];
 				r = sample[2];
