@@ -60,6 +60,27 @@ SECTIONS
    . = ALIGN(32);
    KEEP (*(.vectors))
    KEEP (*(.boot))
+   /* Place the pixel kernels before the .text.* catch-all. On Cortex-A9
+    * the solid fill slowed down when its inner loop started at 0 mod 16.
+    * These are function offsets, not loop offsets (GCC 15.3, ARM -O2).
+    * Check the actual branch targets with test/rtg/check_neon_loops.py. */
+   . = ALIGN(32) + 24;
+   *gfx.o(.text.fill_rect_solid)
+   . = ALIGN(32) + 8;
+   *gfx.o(.text.fill_rect)
+   . = ALIGN(32) + 8;
+   *gfx.o(.text.invert_rect)
+   /* Plain overlapping copies use move_pixels; disjoint rows use memcpy. */
+   . = ALIGN(32);
+   *gfx.o(.text.move_pixels)
+   . = ALIGN(32) + 12;
+   *gfx.o(.text.copy_rect)
+   . = ALIGN(32) + 20;
+   *gfx.o(.text.copy_rect_transparent)
+   . = ALIGN(32) + 20;
+   *aar_card_scale.o(.text.aar_card_scale_frame)
+   . = ALIGN(32) + 8;
+   *main.o(.text.aar_window_copy_rows .text.aar_window_copy_rows.*)
    *(EXCLUDE_FILE (*minigl_lighting.o *minigl_raster.o *minigl_present.o *mw_parse.o *mw_texture.o *mw_draw.o *mw_ctx.o *mw_service.o *LzmaDec.o *Lzma2Dec.o *sdk_compression.o *sdk_image_stream.o *sdk_webp_alloc.o *libwebpdecoder.a:* *libwebpdemux.a:* *libmpeg2.a:* *liba52.a:* *libflacdec.a:* *sdk_flac_alloc.o *sdk_audio_flac.o *libvorbisdec.a:* *sdk_vorbis_alloc.o *sdk_audio_vorbis.o *sdk_video_stream.o *sdk_video_yuy2.o *sdk_dvd_ps.o *sdk_dvd_lpcm.o *sdk_dvd_ac3.o *sdk_video_mpeg2.o *sdk_mpeg2_neon.o *sdk_video_webm.o *webm_parse.o *webm_window.o *libvpxdec.a:* *libopusdec.a:* *audio_convert_tables.o *audio_fabric_lease.o *usb_proxy.o *ehci-iso.o *sdk_audio_control.o *ax.o *usb_proxy_iso.o *video.o *hdmi.o *sdk_console_encode.o *rfb_encode.o *rfb_words.o *deflate.c.obj *trees.c.obj) .text)
    *(EXCLUDE_FILE (*minigl_lighting.o *minigl_raster.o *minigl_present.o *mw_parse.o *mw_texture.o *mw_draw.o *mw_ctx.o *mw_service.o *LzmaDec.o *Lzma2Dec.o *sdk_compression.o *sdk_image_stream.o *sdk_webp_alloc.o *libwebpdecoder.a:* *libwebpdemux.a:* *libmpeg2.a:* *liba52.a:* *libflacdec.a:* *sdk_flac_alloc.o *sdk_audio_flac.o *libvorbisdec.a:* *sdk_vorbis_alloc.o *sdk_audio_vorbis.o *sdk_video_stream.o *sdk_video_yuy2.o *sdk_dvd_ps.o *sdk_dvd_lpcm.o *sdk_dvd_ac3.o *sdk_video_mpeg2.o *sdk_mpeg2_neon.o *sdk_video_webm.o *webm_parse.o *webm_window.o *libvpxdec.a:* *libopusdec.a:* *audio_convert_tables.o *audio_fabric_lease.o *usb_proxy.o *ehci-iso.o *sdk_audio_control.o *ax.o *usb_proxy_iso.o *video.o *hdmi.o *sdk_console_encode.o *rfb_encode.o *rfb_words.o *deflate.c.obj *trees.c.obj) .text.*)
    *(.gnu.linkonce.t.*)

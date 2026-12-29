@@ -88,26 +88,34 @@ static inline int blit_queue_drain(struct blit_queue *q,
 	return drew;
 }
 
-/* An operation written to REG_ZZ_BLITTER_DMA_OP. Returns 1 when it is
- * queued; a full queue draws its oldest entry first to make room. Returns 0
- * when the caller has to draw it now, after everything queued, which has
- * been drawn by then. */
-static inline int blit_queue_submit(struct blit_queue *q, uint16_t op,
-				    const void *gfxdata,
-				    blit_queue_draw_fn draw, void *ctx)
+/* Add an entry for op and return its descriptor head for the caller to fill;
+ * a full queue draws its oldest entry first to make room. */
+static inline uint8_t *blit_queue_push(struct blit_queue *q, uint16_t op,
+				       blit_queue_draw_fn draw, void *ctx)
 {
 	struct blit_queue_entry *e;
 
-	if (!q->on || !blit_queue_op_qualifies(op)) {
-		(void)blit_queue_drain(q, draw, ctx);
-		return 0;
-	}
 	if (blit_queue_full(q))
 		(void)blit_queue_run_one(q, draw, ctx);
 	e = &q->entry[(q->first + q->count) % BLIT_QUEUE_DEPTH];
 	e->op = op;
-	memcpy(e->head, gfxdata, BLIT_QUEUE_HEAD_BYTES);
 	q->count++;
+	return e->head;
+}
+
+/* An operation written to REG_ZZ_BLITTER_DMA_OP. Returns 1 when it is
+ * queued. Returns 0 when the caller has to draw it now, after everything
+ * queued, which has been drawn by then. */
+static inline int blit_queue_submit(struct blit_queue *q, uint16_t op,
+				    const void *gfxdata,
+				    blit_queue_draw_fn draw, void *ctx)
+{
+	if (!q->on || !blit_queue_op_qualifies(op)) {
+		(void)blit_queue_drain(q, draw, ctx);
+		return 0;
+	}
+	memcpy(blit_queue_push(q, op, draw, ctx), gfxdata,
+	       BLIT_QUEUE_HEAD_BYTES);
 	return 1;
 }
 
@@ -132,14 +140,14 @@ static inline int blit_queue_run_after_ack(struct blit_queue *q,
 
 /* Draw everything queued ahead of a request that may be answered from the
  * card's status word. Drawing takes time and the word carries the vertical
- * blank bit, so *status is sampled again when anything was drawn. Returns 0
- * when there was nothing to draw. */
+ * blank bit, so *status is sampled again when anything was drawn, here or,
+ * as drawn says, since it was read. Returns 0 when nothing was. */
 static inline int blit_queue_drain_status(struct blit_queue *q,
 					  uint32_t *status,
-					  uint32_t (*sample)(void),
+					  uint32_t (*sample)(void), int drawn,
 					  blit_queue_draw_fn draw, void *ctx)
 {
-	if (!blit_queue_drain(q, draw, ctx))
+	if (!blit_queue_drain(q, draw, ctx) && !drawn)
 		return 0;
 	*status = sample();
 	return 1;
