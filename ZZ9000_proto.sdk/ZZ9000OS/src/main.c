@@ -74,6 +74,8 @@ void Xil_AssertNonVoid() {}
 #include "ax.h"
 #include "audio_capture.h"
 #include "audio_scene.h"
+#include "audio_dsp_watch.h"
+extern void bench_poll(void);
 #include "audio_fabric.h"
 #include "audio_voice_session.h"
 #include "watchdog.h"
@@ -675,7 +677,6 @@ uint32_t debug_lowlevel = 0;
 static int audio_buffer_collision = 0;
 static uint32_t audio_scale = 48000/50;
 static uint32_t audio_offset = 0;
-static int adau_enabled = 0;
 int interrupt_enabled_vblank = 0;
 
 enum amiga_reset_mode {
@@ -1089,71 +1090,11 @@ static void minigl_begin_amiga_reset(void)
 		minigl_reset_abort();
 }
 
-/* Pulse the ADAU1701 RESET. */
-static void audio_dsp_pulse_reset(void)
+void audio_dsp_reset_line(int asserted)
 {
-	/* A mode change during the load must not expose the DSP defaults. */
-	hdmi_audio_codec_ready(0);
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 8 | 0);
-	// Hold RESET low long enough for the Audio card RC filter.
-	usleep(1000);
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 8 | 4);
-	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 0);
-}
-
-/* A failed DSP load or scene restore needs another attempt, even after
- * an Amiga reset. Back off from 1 s to 32 s to limit core-0 time. */
-static int adau_recovery_pending;
-static uint32_t adau_watch_interval_s = 1U;
-
-/* Once a second, check that the ADAU1701 still runs its program. A glitch
- * on its RESET line (e.g. hot-plugging an audio jack) leaves it at
- * power-on defaults with every output silent; reload it then instead of
- * waiting for an Amiga reset. The reset before the reload silences a
- * running chip too, so a check that fails is repeated once and only two
- * failures in a row count. Runs only while no scene commit, save or
- * bench session is in flight, so the reapply starts from a settled state.
- * The reload reprograms the DSP only: the FPGA formatters and every
- * client-visible audio state keep running. */
-static void audio_dsp_watch(void)
-{
-	static XTime last_check;
-	XTime now;
-
-	if ((!adau_enabled && !adau_recovery_pending) ||
-			!audio_scene_quiescent())
-		return;
-	XTime_GetTime(&now);
-	if (now - last_check <
-			(XTime)adau_watch_interval_s * COUNTS_PER_SECOND)
-		return;
-	last_check = now;
-	if (!adau_recovery_pending) {
-		if (audio_adau_core_running())
-			return;
-		if (audio_adau_core_running()) {
-			printf("[audio] DSP check failed once; "
-			       "the program is running\n");
-			return;
-		}
-		printf("[audio] DSP lost its program: reloading\n");
-		adau_recovery_pending = 1;
-	}
-
-	audio_dsp_pulse_reset();
-	adau_enabled = audio_adau_reload();
-	audio_set_codec_present(adau_enabled);
-	if (adau_enabled && audio_scene_reapply_after_dsp_reload() == 0) {
-		hdmi_audio_codec_ready(1);
-		adau_recovery_pending = 0;
-		adau_watch_interval_s = 1U;
-		printf("[audio] DSP reloaded\n");
-		return;
-	}
-	if (adau_watch_interval_s < 32U)
-		adau_watch_interval_s *= 2U;
-	printf("[audio] DSP reload failed; retrying in %lu s\n",
-	       (unsigned long)adau_watch_interval_s);
+	mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, asserted ? 8 : 12);
+	if (!asserted)
+		mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG5, 0);
 }
 
 void handle_amiga_reset(enum amiga_reset_mode mode) {
@@ -1226,7 +1167,10 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	 * after power-on, before any host driver runs): a Zorro reset does not
 	 * touch the audio path in the RTL. Keep it instead of reloading the
 	 * program and scene a second time. */
-	int keep_dsp = !boot_pass && adau_enabled && !adau_recovery_pending &&
+	int interrupted = audio_dsp_watch_cancel();
+	int had_codec = audio_codec_present() || interrupted;
+	int retry_dsp = 0;
+	int keep_dsp = !boot_pass && had_codec && !interrupted &&
 	               audio_adau_write_count() ==
 	               adau_writes_after_reset_pass;
 	const char *audio_dsp_reset_message = "";
@@ -1314,19 +1258,16 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	}*/
 
 	if (!keep_dsp) {
-		audio_dsp_pulse_reset();
-		adau_enabled = audio_adau_init(1);
-		audio_set_codec_present(adau_enabled);
+		/* No host traffic during reset. Runtime recovery uses deadlines
+		 * instead and never restarts the FPGA formatters. */
+		hdmi_audio_codec_ready(0);
+		audio_dsp_reset_line(1);
+		usleep(1000);
+		audio_dsp_reset_line(0);
+		audio_set_codec_present(audio_adau_init());
 
-		/* The DSP now holds power-on defaults; the control plane
-		 * re-applies the active scene (R10) before the request loop
-		 * below can service any owner. Cold boot reaches this through
-		 * main() -> this handler, so boot and warm reset share the
-		 * apply. A failed apply leaves the DSP at those defaults; one
-		 * retry covers a transient write failure before owners can be
-		 * serviced. */
-		adau_recovery_pending = 0;
-		if (adau_enabled) {
+		/* Retry a transient scene failure before serving clients. */
+		if (audio_codec_present()) {
 			int result = audio_scene_apply_after_dsp_init();
 			if (result != 0) {
 				printf("[scene] post-reset apply failed; retrying\n");
@@ -1335,7 +1276,13 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 			if (result == 0)
 				hdmi_audio_codec_ready(1);
 			else
-				adau_recovery_pending = 1;
+				retry_dsp = 1;
+		} else if (had_codec) {
+			/* Retarget DMA to the reset rings now. The subsequent
+			 * runtime retry intentionally leaves the formatters alone. */
+			audio_init_i2s();
+			audio_scene_reset_for_dsp_init();
+			retry_dsp = 1;
 		}
 	} else {
 		/* The DSP is kept, but the formatters still have to follow the
@@ -1345,8 +1292,11 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 		 * restart. */
 		audio_init_i2s();
 	}
-	/* A failed scene restore is retried by the regular DSP watch. */
-	adau_watch_interval_s = 1U;
+	/* A failed scene commit can leave a partially restored mix audible
+	 * during the initial one-second backoff. */
+	if (retry_dsp)
+		audio_dsp_reset_line(1);
+	audio_dsp_watch_start(retry_dsp);
 	adau_writes_after_reset_pass = audio_adau_write_count();
 
 	// clear interrupt holding amiga
@@ -1969,10 +1919,8 @@ int main() {
 		 * never blocks the mailbox dispatch below. */
 		/* Its scene saves write ZZ9000.CFG, so it waits out a core-1
 		 * job that owns the SD card. */
-		if (!sd_card_core1_owned()) {
+		if (!sd_card_core1_owned())
 			audio_scene_busy = audio_scene_poll();
-			audio_dsp_watch();
-		}
 		host_reboot_step(audio_scene_busy);
 		/* AAR block stores: the next job for core 1 (an app's request,
 		 * an ended app's closes, a create step), queued last so that
@@ -3327,7 +3275,7 @@ int main() {
 						/* F4 and F6 share this 32-bit read group: codec
 						 * presence is the F4 word and RX status is F6. */
 						data = zz_audio_config_read_pack(
-						    (uint16_t)adau_enabled |
+						    (uint16_t)audio_codec_present() |
 						        ZZ_AUDIO_CONFIG_TX_STATUS_CAPABLE,
 						    audio_get_rx_status());
 						break;
@@ -3787,6 +3735,11 @@ int main() {
 		if (writereq || readreq)
 			hk_saw_request = 1;
 		if (hk_due) {
+		/* The request above is already acknowledged. Give the DSP at
+		 * most one step before checking Zorro again, even if core 1
+		 * owns the SD card. Recovery never touches FatFs. */
+		if (!audio_scene_busy)
+			bench_poll();
 		/* The app records' leases and watchdog: 3.3 us with no app on
 		 * the card, so on the timer. */
 		zzapp_core0_poll();

@@ -16,3 +16,7 @@ void hdmi_audio_configure(int requested);
  * foreground code after the interrupt controller is set up; it holds off the
  * video interrupt itself. */
 void hdmi_audio_codec_ready(int ready);
+
+/* Runtime counterpart of codec_ready(1) after codec_ready(0). One write
+ * per call. Returns nonzero when done, including a failed HDMI send. */
+int hdmi_audio_rearm_step(void);

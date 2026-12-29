@@ -155,6 +155,7 @@ static int audio_codec_is_ready;
 static int audio_output;
 static int video_prepared;
 static int audio_armed;
+static unsigned int rearm_offset;
 
 /* TPI 0x26: I2S input, two-channel layout, PCM; bit 4 mutes. */
 static const u8 sii9022_audio_mute[] = { 0x26, 0x91 };
@@ -186,29 +187,49 @@ static const u8 sii9022_avi_infoframe[] = {
 	0x0c, 0x6f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 };
 
+/* A stuck transmitter must not stop Zorro service during DSP recovery. */
+static int sii9022_idle(void)
+{
+	for (unsigned int i = 0; i < 1000; ++i) {
+		if (!XIicPs_BusIsBusy(&Iic))
+			return 1;
+		usleep(1);
+	}
+	return 0;
+}
+
 /* One write without read-back, for InfoFrame and indexed registers that
  * must not be read back. Returns the status of the send itself. */
 static int sii9022_send(const u8 *data, int count)
 {
 	int status;
 
-	while (XIicPs_BusIsBusy(&Iic)) {};
+	if (!sii9022_idle())
+		return XST_FAILURE;
 	status = XIicPs_MasterSendPolled(&Iic, (u8 *)data, count, HDMI_I2C_ADDR);
-	while (XIicPs_BusIsBusy(&Iic)) {};
+	if (!sii9022_idle())
+		return XST_FAILURE;
 	usleep(I2C_PAUSE);
 	if (status != XST_SUCCESS)
 		printf("[hdmi] write to 0x%x failed\n", data[0]);
 	return status;
 }
 
+static int sii9022_audio_write(unsigned int *offset)
+{
+	unsigned int i = *offset;
+	unsigned int len = sii9022_audio_setup[i];
+
+	*offset += len + 1U;
+	return sii9022_send(&sii9022_audio_setup[i + 1U], len);
+}
+
 static int sii9022_audio_load(void)
 {
-	unsigned int i;
+	unsigned int i = 0;
 
-	for (i = 0; i < sizeof(sii9022_audio_setup);
-			i += sii9022_audio_setup[i] + 1U) {
-		int status = sii9022_send(&sii9022_audio_setup[i + 1U],
-			sii9022_audio_setup[i]);
+	while (i < sizeof(sii9022_audio_setup)) {
+		int status = sii9022_audio_write(&i);
 
 		if (status != XST_SUCCESS)
 			return status;
@@ -230,6 +251,7 @@ void hdmi_audio_codec_ready(int ready) {
 
 	/* A mode set from the video interrupt writes the same registers. */
 	video_irq_enabled = video_interrupt_pause();
+	rearm_offset = 0;
 	audio_codec_is_ready = ready;
 	/* Before the first HDMI mode, prepare_mode() picks the state up. */
 	if (audio_output) {
@@ -241,6 +263,32 @@ void hdmi_audio_codec_ready(int ready) {
 				sizeof(sii9022_audio_unmute));
 	}
 	video_interrupt_restore(video_irq_enabled);
+}
+
+int hdmi_audio_rearm_step(void)
+{
+	uint32_t enabled;
+	int done = 1;
+
+	if (!audio_requested) {
+		audio_codec_is_ready = 1;
+		return 1;
+	}
+	enabled = video_interrupt_pause();
+	if (audio_output) {
+		if (rearm_offset < sizeof(sii9022_audio_setup))
+			done = sii9022_audio_write(&rearm_offset) != XST_SUCCESS;
+		else
+			sii9022_send(sii9022_audio_unmute, sizeof(sii9022_audio_unmute));
+	}
+	/* An HDMI failure does not invalidate the DSP. A later mode set
+	 * retries the setup; never unmute a partial setup here. */
+	if (done) {
+		rearm_offset = 0;
+		audio_codec_is_ready = 1;
+	}
+	video_interrupt_restore(enabled);
+	return done;
 }
 
 static void hdmi_ctrl_initialize(void) {
@@ -281,6 +329,9 @@ void hdmi_ctrl_prepare_mode(struct zz_video_mode *mode) {
 			sizeof(sii9022_setup) / sizeof(sii9022_setup[0]));
 	}
 	audio_output = 0;
+	/* A video IRQ may have interrupted a foreground rearm between
+	 * writes, including the indexed page, register and data writes. */
+	rearm_offset = 0;
 
 	/* A real TMDS clock loss gives displays an unambiguous retraining
 	 * event. Merely changing the live input clock can leave some receivers

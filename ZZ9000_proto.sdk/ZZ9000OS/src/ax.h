@@ -42,13 +42,6 @@ static inline int audio_adau_readback_matches(const uint8_t *expected,
 	return 1;
 }
 
-static inline int audio_adau_verify16(int status, uint16_t value,
-		const uint8_t bytes[2])
-{
-	return status == 0 && bytes[0] == (uint8_t)(value >> 8) &&
-		bytes[1] == (uint8_t)value ? 0 : -1;
-}
-
 /* Incremental setters use 0 while more substeps remain, 1 when the
  * latch write completed, and -1 on I2C failure. Keep the transport
  * status conversion shared with host stubs so tests cannot model the
@@ -88,11 +81,18 @@ enum {
 /* Record the running bitstream's MNTZORRO_CAP_AX_STEREO capability. Call
  * before audio_adau_init(); every later load and reload uses it. */
 void audio_set_ax_stereo(int enabled);
-int audio_adau_init(int program_dsp);
+int audio_adau_init(void);
 /* Reprogram the ADAU1701 after an external reset, without restarting the
  * FPGA audio formatters: their TX DMA position is live fabric state.
- * Returns 1 on success, 0 on failure. */
-int audio_adau_reload(void);
+ * Begin once, at least 25 ms after releasing RESET, then step until it
+ * returns nonzero; each step issues at most one I2C transfer. Returns 0
+ * while pending, 1 once the core is released and verified, -1 on failure
+ * with the I2C clock restored. The output volume is left muted and LPF,
+ * mixer and separation at image defaults: replay the scene after 1.
+ * Cancel abandons a load in flight ahead of another DSP reset. */
+void audio_adau_load_begin(void);
+int audio_adau_load_step(void);
+void audio_adau_load_cancel(void);
 /* Number of I2C writes issued to the ADAU1701 since boot. */
 uint32_t audio_adau_write_count(void);
 /* Nonzero only when the ADAU1701 core control register is running. */
@@ -121,8 +121,6 @@ void reset_resampling(void);
 void audio_silence(void);
 void audio_debug_timer(int zdata);
 
-int audio_program_adau(uint8_t *program, uint32_t program_len);
-int audio_program_adau_params(uint8_t *params, uint32_t param_len);
 int audio_adau_write_parameter(uint16_t address,
 		const uint8_t value[4]);
 int audio_adau_set_lpf_params(int f0);

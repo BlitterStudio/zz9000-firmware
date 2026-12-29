@@ -89,6 +89,15 @@ struct audio_scene_gain_event {
  * Zorro request loop starts. */
 void audio_scene_init(void);
 
+/* Drop everything that belonged to the DSP instance and owner sessions
+ * an Amiga reset tore down: any commit, queued commit and save in
+ * flight, staged edits, owner trims, telemetry, meters and a limiter
+ * bench session. No DSP writes. audio_scene_apply_after_dsp_init()
+ * does this itself; call it directly when a warm reset could not
+ * initialize the DSP, so a later reload replays no stale state. A
+ * reload claim is not touched. */
+void audio_scene_reset_for_dsp_init(void);
+
 /* Re-apply the active scene after audio_adau_init() has rewritten the
  * DSP with its defaults (cold boot via main -> handle_amiga_reset and
  * every Amiga warm reset). Resets telemetry counters (they describe a
@@ -104,11 +113,28 @@ int audio_scene_apply_after_dsp_init(void);
  * calibration, or limiter bench session is in flight. */
 int audio_scene_quiescent(void);
 
-/* After a runtime DSP reload (the ADAU1701 was reset externally),
- * replay the applied scene in full while keeping owner trims and staged
- * edits. Only valid while audio_scene_quiescent(); returns -1 otherwise
- * or when a verified DSP write fails. */
-int audio_scene_reapply_after_dsp_reload(void);
+/*
+ * Runtime DSP reload (the ADAU1701 lost its program without an Amiga
+ * reset). claim() takes exclusive hold of the chain: 0 on success, -1
+ * unless audio_scene_quiescent() and not already claimed. While claimed
+ * the SDK audio controls that change state answer SDK_STATUS_BUSY, and
+ * audio_scene_poll() does nothing and returns 0.
+ *
+ * After loading the DSP, begin() starts a full replay of the applied
+ * scene (keeping owner trims, staged edits, meters and gain-reduction
+ * telemetry) without touching the DSP; each step() issues at most one
+ * safeload substep and returns 0 while pending, 1 once complete, -1 on
+ * failure. On failure the caller must assert RESET to silence the DSP
+ * and discard any staged slots. Keep the claim until the retry. release() ends
+ * the claim, abandoning a replay still in flight (host reset); without
+ * a claim it does nothing. audio_scene_apply_after_dsp_init() releases
+ * a held claim itself.
+ */
+int audio_scene_reload_claim(void);
+int audio_scene_reload_claimed(void);
+void audio_scene_reload_begin(void);
+int audio_scene_reload_step(void);
+void audio_scene_reload_release(void);
 
 /*
  * Compatibility status from the synchronous-commit era (KTD7

@@ -8,6 +8,7 @@
 #include "limiter_parameter.h"
 #include "zz_config.h"
 #include "xiicps.h"
+#include "iicps_trace.h"
 #include "xi2stx.h"
 #include "xi2srx.h"
 #include "xaudioformatter.h"
@@ -27,7 +28,6 @@
 #include "memorymap.h"
 #include "xtime_l.h"
 #include "math.h"
-#include "ax.h"
 
 #define IIC2_DEVICE_ID	XPAR_XIICPS_1_DEVICE_ID
 #define IIC2_SCLK_RATE	100000
@@ -35,18 +35,6 @@
  * 388.5 kHz from the 111.11 MHz input (1.287 us SCL low, below 1.3 us).
  * 360000 selects 360.75 kHz with 1.386 us SCL low. */
 #define IIC2_BULK_SCLK_RATE	360000
-/* Words per burst. Reads stay below the PS I2C 255-byte transfer size. */
-#define ADAU_PROGRAM_BURST_WORDS	40
-#define ADAU_PARAMETER_BURST_WORDS	50
-#define ADAU_BURST_MAX_BYTES	200
-#define ADAU_I2C_ADDR	0x68
-#define ADAU_PROGRAM_RAM_BASE	1024
-#define ADAU_PROGRAM_WORD_BYTES	5
-#define ADAU_PROGRAM_WRITE_RETRIES	3
-#define ADAU_PARAMETER_RAM_BASE	0
-#define ADAU_PARAMETER_WORD_BYTES	4
-#define ADAU_PARAMETER_WRITE_RETRIES	3
-#define ADAU_CONTROL_WRITE_RETRIES	3
 
 void adau_to_5_23(double param_dec, uint8_t *param_hex);
 double flt_omega(double fs, double f0);
@@ -68,7 +56,6 @@ static volatile uint16_t audio_tx_status =
 	ZZ_AUDIO_TX_STATUS_CAPABLE |
 	((AUDIO_NUM_PERIODS - 1U) << ZZ_AUDIO_TX_STATUS_PERIOD_SHIFT);
 static volatile uint8_t audio_codec_is_present = 0;
-static uint8_t audio_ax_stereo;
 static volatile uint8_t audio_capture_ready = 0;
 static volatile uint8_t audio_rx_last_completed_period =
     AUDIO_NUM_PERIODS - 1U;
@@ -79,6 +66,8 @@ static volatile uint8_t audio_rx_last_completed_period =
  * init or after a buffer reassignment). */
 static volatile uint32_t audio_tx_producer_seq = 0;
 static int8_t audio_tx_meter_last_period = -1;
+
+#include "audio_adau_load.inc"
 
 /* Every I2C write to the ADAU1701 goes through adau_send(); the count lets
  * the reset path tell whether anything has changed the DSP since it was
@@ -96,295 +85,31 @@ uint32_t audio_adau_write_count(void)
 	return adau_writes;
 }
 
-int adau_write16(u8 i2c_addr, u16 addr, u16 value) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 buffer[4];
-	buffer[0] = addr>>8;
-	buffer[1] = addr&0xff;
-	buffer[2] = value>>8;
-	buffer[3] = value&0xff;
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C write16 timeout.\n");
-			return -1;
-		}
-	}
-	status = adau_send(iic, buffer, 4, i2c_addr);
-
-	return status;
-}
-
-int adau_write24(u8 i2c_addr, u16 addr, u32 value) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 buffer[5];
-	buffer[0] = addr>>8;
-	buffer[1] = addr&0xff;
-	buffer[2] = (value>>16)&0xff;
-	buffer[3] = (value>>8)&0xff;
-	buffer[4] = value&0xff;
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C write24 timeout.\n");
-			return -1;
-		}
-	}
-	status = adau_send(iic, buffer, 5, i2c_addr);
-
-	return status;
-}
-
-// for storing 40 bit program words
-int adau_write40(u8 i2c_addr, u16 addr, u8* data) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 buffer[7];
-	buffer[0] = addr>>8;
-	buffer[1] = addr&0xff;
-	buffer[2] = data[0];
-	buffer[3] = data[1];
-	buffer[4] = data[2];
-	buffer[5] = data[3];
-	buffer[6] = data[4];
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C write40 timeout.\n");
-			return -1;
-		}
-	}
-
-	status = adau_send(iic, buffer, 2+5, i2c_addr);
-	return status;
-}
-
-// for storing 32 bit parameter words
-int adau_write32(u8 i2c_addr, u16 addr, u8* data) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 buffer[6];
-	buffer[0] = addr>>8;
-	buffer[1] = addr&0xff;
-	buffer[2] = data[0];
-	buffer[3] = data[1];
-	buffer[4] = data[2];
-	buffer[5] = data[3];
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C write32 timeout.\n");
-			return -1;
-		}
-	}
-
-	status = adau_send(iic, buffer, 2+4, i2c_addr);
-	return status;
-}
-
-int adau_read16(u8 i2c_addr, u16 addr, u8* buffer) {
-	XIicPs* iic = &Iic2;
-	int status1;
-	u8 abuffer[2];
-	abuffer[0] = addr>>8;
-	abuffer[1] = addr&0xff;
-
-	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read16a timeout.\n");
-			return -1;
-		}
-	}
-	status1 = XIicPs_MasterSendPolled(iic, abuffer, 2, i2c_addr);
-	XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-	XIicPs_MasterRecvPolled(iic, buffer, 2, i2c_addr);
-	timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read16b timeout.\n");
-			return -1;
-		}
-	}
-
-	return status1;
-}
-
-/* adau_read16() reports only the address phase; the zeroed buffer keeps a
- * failed data phase from matching the running value. */
-int audio_adau_core_running(void)
+/* Wait for the previous STOP. A transfer leaves the bus idle within
+ * microseconds; the 1 ms limit bounds what a stuck bus can take from the
+ * main loop. */
+static int adau_wait_idle(XIicPs *iic, const char *phase, u16 addr, u32 len)
 {
-	u8 rbuf[2] = { 0U, 0U };
+	XTime start, now;
 
-	return adau_read16(0x34, 2076, rbuf) == 0 &&
-		rbuf[0] == (u8)(ZZ_AUDIO_CODEC_CORE_RUNNING >> 8) &&
-		rbuf[1] == (u8)ZZ_AUDIO_CODEC_CORE_RUNNING;
+	if (!XIicPs_BusIsBusy(iic))
+		return 0;
+	XTime_GetTime(&start);
+	do {
+		usleep(1);
+		if (!XIicPs_BusIsBusy(iic))
+			return 0;
+		XTime_GetTime(&now);
+	} while (now - start < COUNTS_PER_SECOND / 1000U);
+
+	iicps_report(iicps_snapshot(iic->Config.BaseAddress), phase, addr, len);
+	return -1;
 }
 
-int adau_read24(u8 i2c_addr, u16 addr, u8* buffer) {
-	XIicPs* iic = &Iic2;
-	int status1;
-	u8 abuffer[2];
-	abuffer[0] = addr>>8;
-	abuffer[1] = addr&0xff;
-
-	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read24a timeout.\n");
-			return -1;
-		}
-	}
-	status1 = XIicPs_MasterSendPolled(iic, abuffer, 2, i2c_addr);
-	XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-	XIicPs_MasterRecvPolled(iic, buffer, 3, i2c_addr);
-	timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read24 timeout.\n");
-			return -1;
-		}
-	}
-
-	return status1;
-}
-
-// for verifying 32 bit parameter words
-static int adau_read32(u8 i2c_addr, u16 addr, u8 *buffer) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 abuffer[2];
-	abuffer[0] = addr>>8;
-	abuffer[1] = addr&0xff;
-
-	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-			printf("ADAU I2C read32a timeout.\n");
-			return -1;
-		}
-	}
-
-	status = XIicPs_MasterSendPolled(iic, abuffer, 2, i2c_addr);
-	if (status != 0) {
-		XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-		return status;
-	}
-
-	XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-	status = XIicPs_MasterRecvPolled(iic, buffer,
-			ADAU_PARAMETER_WORD_BYTES, i2c_addr);
-	if (status != 0) {
-		return status;
-	}
-
-	timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read32b timeout.\n");
-			return -1;
-		}
-	}
-
-	return 0;
-}
-
-// for verifying 40 bit program words
-static int adau_read40(u8 i2c_addr, u16 addr, u8* buffer) {
-	XIicPs* iic = &Iic2;
-	int status;
-	u8 abuffer[2];
-	abuffer[0] = addr>>8;
-	abuffer[1] = addr&0xff;
-
-	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
-
-	int timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-			printf("ADAU I2C read40a timeout.\n");
-			return -1;
-		}
-	}
-
-	status = XIicPs_MasterSendPolled(iic, abuffer, 2, i2c_addr);
-	if (status != 0) {
-		XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-		return status;
-	}
-
-	XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
-	status = XIicPs_MasterRecvPolled(iic, buffer,
-			ADAU_PROGRAM_WORD_BYTES, i2c_addr);
-	if (status != 0) {
-		return status;
-	}
-
-	timeout = 0;
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		timeout++;
-		if (timeout>10000) {
-			printf("ADAU I2C read40b timeout.\n");
-			return -1;
-		}
-	}
-
-	return 0;
-}
-
-static int adau_wait_idle(XIicPs *iic)
-{
-	int timeout = 0;
-
-	while (XIicPs_BusIsBusy(iic)) {
-		usleep(1);
-		if (++timeout > 10000) {
-			printf("ADAU I2C burst timeout.\n");
-			return -1;
-		}
-	}
-	return 0;
-}
-
-/* Burst write: the ADAU1701 advances the subaddress after every complete
- * memory word, so one transfer fills consecutive program/parameter words. */
-static int adau_write_burst(u8 i2c_addr, u16 addr, const u8 *data, u32 len)
+/* One write transfer. The ADAU1701 advances the subaddress after every
+ * complete memory word, so it fills consecutive program/parameter words. */
+static int adau_write_burst(uint8_t i2c_addr, uint16_t addr,
+	const uint8_t *data, uint32_t len)
 {
 	XIicPs *iic = &Iic2;
 	u8 buffer[2 + ADAU_BURST_MAX_BYTES];
@@ -394,13 +119,15 @@ static int adau_write_burst(u8 i2c_addr, u16 addr, const u8 *data, u32 len)
 	buffer[0] = addr >> 8;
 	buffer[1] = addr & 0xff;
 	memcpy(&buffer[2], data, len);
-	if (adau_wait_idle(iic) != 0)
+	if (adau_wait_idle(iic, "busy/write", addr, len) != 0)
 		return -1;
 	return adau_send(iic, buffer, (s32)(2U + len), i2c_addr);
 }
 
-/* Burst read with the same auto-increment, for verification. */
-static int adau_read_burst(u8 i2c_addr, u16 addr, u8 *data, u32 len)
+/* One addressed read with a repeated start and the same auto-increment.
+ * Nonzero if the address or the data phase failed. */
+static int adau_read_burst(uint8_t i2c_addr, uint16_t addr, uint8_t *data,
+	uint32_t len)
 {
 	XIicPs *iic = &Iic2;
 	u8 abuffer[2];
@@ -410,11 +137,9 @@ static int adau_read_burst(u8 i2c_addr, u16 addr, u8 *data, u32 len)
 		return -1;
 	abuffer[0] = addr >> 8;
 	abuffer[1] = addr & 0xff;
-	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
-	if (adau_wait_idle(iic) != 0) {
-		XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
+	if (adau_wait_idle(iic, "busy/read", addr, len) != 0)
 		return -1;
-	}
+	XIicPs_SetOptions(iic, XIICPS_REP_START_OPTION);
 	status = XIicPs_MasterSendPolled(iic, abuffer, 2, i2c_addr);
 	XIicPs_ClearOptions(iic, XIICPS_REP_START_OPTION);
 	if (status != 0)
@@ -422,15 +147,109 @@ static int adau_read_burst(u8 i2c_addr, u16 addr, u8 *data, u32 len)
 	status = XIicPs_MasterRecvPolled(iic, data, (s32)len, i2c_addr);
 	if (status != 0)
 		return status;
-	return adau_wait_idle(iic);
+	return adau_wait_idle(iic, "busy/stop", addr, len);
 }
 
-static int audio_adau_restore_iic_clock(void)
+int adau_write16(u8 i2c_addr, u16 addr, u16 value) {
+	u8 data[2];
+	data[0] = value>>8;
+	data[1] = value&0xff;
+
+	return adau_write_burst(i2c_addr, addr, data, sizeof(data));
+}
+
+// for storing 40 bit program words
+int adau_write40(u8 i2c_addr, u16 addr, u8* data) {
+	return adau_write_burst(i2c_addr, addr, data, 5U);
+}
+
+// for storing 32 bit parameter words
+int adau_write32(u8 i2c_addr, u16 addr, u8* data) {
+	return adau_write_burst(i2c_addr, addr, data,
+			ADAU_PARAMETER_WORD_BYTES);
+}
+
+int adau_read16(u8 i2c_addr, u16 addr, u8* buffer) {
+	return adau_read_burst(i2c_addr, addr, buffer, 2U);
+}
+
+// for verifying 32 bit parameter words
+static int adau_read32(u8 i2c_addr, u16 addr, u8 *buffer) {
+	return adau_read_burst(i2c_addr, addr, buffer,
+			ADAU_PARAMETER_WORD_BYTES);
+}
+
+/* Diagnostic only: issue one addressed read per pass. No DSP reset,
+ * program/parameter writes, bus speed changes or automatic recovery. */
+void bench_poll(void)
+{
+	static const u16 reg[] = {2076, 0, 1024, 0, 0};
+	static const u8 len[] = {2, 4, 5, 16, 20};
+	static u8 reference[5][20];
+	static XTime first, begin, peak;
+	static unsigned index, stage;
+	XTime now, end;
+	u8 data[20];
+	unsigned slot = index % 5;
+	if (stage >= 2 || !audio_codec_present() || !audio_scene_quiescent())
+		return;
+	XTime_GetTime(&now);
+	if (!first) first = now;
+	if (now - first < (XTime)75 * COUNTS_PER_SECOND)
+		return;
+	unsigned duplex = audio_interrupt_mask && audio_fabric_output_busy();
+	if (!stage && (audio_interrupt_mask || audio_fabric_output_busy())) return;
+	if (stage && !duplex) {
+		if (index) {
+			printf("[probe] stream ended early reads=%u\n", index);
+			stage = 2;
+		}
+		return;
+	}
+	if (!index) {
+		printf("[probe] begin duplex=%u\n", stage);
+		peak = 0;
+		XTime_GetTime(&begin);
+	}
+	XTime_GetTime(&now);
+	int rc = adau_read_burst(0x34, reg[slot], data, len[slot]);
+	XTime_GetTime(&end);
+	if (end - now > peak) peak = end - now;
+	if (!rc && index < 5)
+		memcpy(reference[slot], data, len[slot]);
+	if (rc || memcmp(reference[slot], data, len[slot]) ||
+			(!slot && (data[0] || data[1] != 0x1c)) ||
+			(slot == 2 && memcmp(data, Program_Data_Normal_ADC_IC_1, 5))) {
+		printf("[probe] failure duplex=%u reads=%u reg=%u len=%u rc=%d\n",
+			stage,index,reg[slot],len[slot],rc);
+		stage = 2;
+		return;
+	}
+	if (++index == 1000) {
+		printf("[probe] pass duplex=%u reads=%u ms=%lu peak_us=%lu core=001c\n",
+			stage,index,(unsigned long)((end-begin)*1000/COUNTS_PER_SECOND),
+			(unsigned long)(peak*1000000/COUNTS_PER_SECOND));
+		index = 0;
+		stage++;
+	}
+}
+
+int audio_adau_core_running(void)
+{
+	u8 rbuf[2];
+
+	return adau_read16(0x34, 2076, rbuf) == 0 &&
+		rbuf[0] == (u8)(ZZ_AUDIO_CODEC_CORE_RUNNING >> 8) &&
+		rbuf[1] == (u8)ZZ_AUDIO_CODEC_CORE_RUNNING;
+}
+
+static int adau_load_bus_normal(void)
 {
 	int status = XIicPs_SetSClk(&Iic2, IIC2_SCLK_RATE);
 
 	if (status == 0)
 		return 0;
+	iicps_report(iicps_snapshot(Iic2.Config.BaseAddress), "clock", 0x34, 0);
 	printf("[adau] restoring I2C clock failed: %d; resetting controller\n",
 	       status);
 	XIicPs_Reset(&Iic2);
@@ -442,47 +261,24 @@ static int audio_adau_restore_iic_clock(void)
 	return status;
 }
 
-/* Write and read back one RAM image in bursts at the bulk clock. Parameter
- * words carry the same high-nibble mask as audio_adau_write_parameter().
- * Returns 0 only if every burst read back identically; the bus is back at
- * IIC2_SCLK_RATE on return either way. */
-static int audio_adau_burst_load(u16 base, const uint8_t *image, uint32_t len,
-                                 uint32_t word_bytes, uint32_t burst_words)
+static int adau_load_bus_bulk(void)
 {
-	u8 wire[ADAU_BURST_MAX_BYTES];
-	u8 readback[ADAU_BURST_MAX_BYTES];
-	uint32_t offset = 0U;
-	int ok = 1;
-
-	if (XIicPs_SetSClk(&Iic2, IIC2_BULK_SCLK_RATE) != 0)
-		return -1;
-	while (ok && offset < len) {
-		uint32_t chunk = burst_words * word_bytes;
-		uint32_t w;
-
-		if (chunk > len - offset)
-			chunk = len - offset;
-		memcpy(wire, &image[offset], chunk);
-		if (word_bytes == ADAU_PARAMETER_WORD_BYTES)
-			for (w = 0U; w < chunk; w += word_bytes)
-				wire[w] &= 0x0fU;
-		memset(readback, 0, chunk);
-		ok = adau_write_burst(0x34, base + offset / word_bytes, wire,
-		                      chunk) == 0 &&
-		     adau_read_burst(0x34, base + offset / word_bytes, readback,
-		                     chunk) == 0 &&
-		     memcmp(wire, readback, chunk) == 0;
-		offset += chunk;
-	}
-	if (audio_adau_restore_iic_clock() != 0)
-		ok = 0;
-	if (!ok)
-		printf("[adau] burst load at 0x%03x failed near word %lu; "
-		       "reloading word by word\n", base,
-		       (unsigned long)(offset / word_bytes));
-	return ok ? 0 : -1;
+	return XIicPs_SetSClk(&Iic2, IIC2_BULK_SCLK_RATE);
 }
 
+static int adau_load_bus_open(void)
+{
+	XIicPs_Config *config = XIicPs_LookupConfig(IIC2_DEVICE_ID);
+	int status = XIicPs_CfgInitialize(&Iic2, config, config->BaseAddress);
+
+	if (status == 0)
+		status = XIicPs_SelfTest(&Iic2);
+	if (status == 0)
+		status = adau_load_bus_normal();
+	if (status != 0)
+		printf("[adau] I2C instance 2 init failed: %d\n", status);
+	return status;
+}
 
 int audio_adau_write_parameter(uint16_t address,
 		const uint8_t value[ADAU_PARAMETER_WORD_BYTES])
@@ -503,7 +299,7 @@ int audio_adau_write_parameter(uint16_t address,
 	 */
 	wire_value[0] &= 0x0fU;
 	for (attempt = 0;
-			attempt < ADAU_PARAMETER_WRITE_RETRIES; ++attempt) {
+			attempt < ADAU_RAM_WRITE_RETRIES; ++attempt) {
 		res = adau_write32(0x34, address, wire_value);
 		if (res == 0) {
 			res = adau_read32(0x34, address, readback);
@@ -523,97 +319,6 @@ int audio_adau_write_parameter(uint16_t address,
 			wire_value[2], wire_value[3],
 			readback[0], readback[1], readback[2], readback[3]);
 	return -1;
-}
-
-int audio_program_adau_params(uint8_t *params, uint32_t param_len) {
-	if ((param_len % ADAU_PARAMETER_WORD_BYTES) != 0) {
-		printf("[adau] invalid parameter length: %lu\n",
-				(unsigned long)param_len);
-		return -1;
-	}
-
-	if (audio_adau_burst_load(ADAU_PARAMETER_RAM_BASE, params, param_len,
-			ADAU_PARAMETER_WORD_BYTES,
-			ADAU_PARAMETER_BURST_WORDS) == 0) {
-		printf("[adau] verified %lu parameter words (burst)\n",
-				(unsigned long)(param_len/ADAU_PARAMETER_WORD_BYTES));
-		return 0;
-	}
-	for (uint32_t i = 0; i < param_len;
-			i += ADAU_PARAMETER_WORD_BYTES) {
-		uint16_t addr = ADAU_PARAMETER_RAM_BASE +
-				i/ADAU_PARAMETER_WORD_BYTES;
-
-		if (audio_adau_write_parameter(addr, &params[i]) != 0) {
-			return -1;
-		}
-	}
-
-	printf("[adau] verified %lu parameter words\n",
-			(unsigned long)(param_len/ADAU_PARAMETER_WORD_BYTES));
-	return 0;
-}
-
-static int audio_program_adau_word(const uint8_t *program,
-		uint32_t offset)
-{
-	uint8_t readback[ADAU_PROGRAM_WORD_BYTES] = { 0 };
-	uint16_t addr = ADAU_PROGRAM_RAM_BASE +
-			offset / ADAU_PROGRAM_WORD_BYTES;
-	int attempt;
-	int res = -1;
-
-	for (attempt = 0; attempt < ADAU_PROGRAM_WRITE_RETRIES; ++attempt) {
-		res = adau_write40(0x34, addr, (uint8_t *)&program[offset]);
-		if (res == 0) {
-			res = adau_read40(0x34, addr, readback);
-		}
-		if (res == 0 &&
-				audio_adau_readback_matches(&program[offset],
-						readback,
-						ADAU_PROGRAM_WORD_BYTES)) {
-			return 0;
-		}
-		res = -1;
-	}
-
-	printf("[adau] program verify failed at 0x%03x: "
-			"%02x%02x%02x%02x%02x != "
-			"%02x%02x%02x%02x%02x\n",
-			addr,
-			program[offset], program[offset + 1U],
-			program[offset + 2U], program[offset + 3U],
-			program[offset + 4U],
-			readback[0], readback[1], readback[2],
-			readback[3], readback[4]);
-	return -1;
-}
-
-int audio_program_adau(uint8_t *program, uint32_t program_len) {
-	uint32_t offset;
-
-	if ((program_len % ADAU_PROGRAM_WORD_BYTES) != 0) {
-		printf("[adau] invalid program length: %lu\n",
-				(unsigned long)program_len);
-		return -1;
-	}
-
-	if (audio_adau_burst_load(ADAU_PROGRAM_RAM_BASE, program, program_len,
-			ADAU_PROGRAM_WORD_BYTES,
-			ADAU_PROGRAM_BURST_WORDS) == 0) {
-		printf("[adau] verified %lu program words (burst)\n",
-				(unsigned long)(program_len/ADAU_PROGRAM_WORD_BYTES));
-		return 0;
-	}
-	for (offset = 0U; offset < program_len;
-			offset += ADAU_PROGRAM_WORD_BYTES) {
-		if (audio_program_adau_word(program, offset) != 0) {
-			return -1;
-		}
-	}
-	printf("[adau] verified %lu program words\n",
-			(unsigned long)(program_len/ADAU_PROGRAM_WORD_BYTES));
-	return 0;
 }
 
 void audio_init_i2s() {
@@ -713,46 +418,6 @@ void audio_init_i2s() {
 	audio_capture_ready = 1;
 }
 
-static int audio_adau_write16_verified(uint16_t address, uint16_t value,
-		uint16_t *readback)
-{
-	uint8_t bytes[2] = { 0U, 0U };
-	int status;
-
-	status = adau_write16(0x34, address, value);
-	if (status == 0)
-		status = adau_read16(0x34, address, bytes);
-	if (readback != NULL)
-		*readback = (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
-	return audio_adau_verify16(status, value, bytes);
-}
-
-static int audio_adau_write24_verified(uint16_t address, uint32_t value,
-		uint32_t *readback)
-{
-	uint8_t bytes[3] = { 0U, 0U, 0U };
-	uint32_t actual = 0U;
-	int attempt;
-	int status = -1;
-
-	for (attempt = 0; attempt < ADAU_CONTROL_WRITE_RETRIES; ++attempt) {
-		status = adau_write24(0x34, address, value);
-		if (status == 0)
-			status = adau_read24(0x34, address, bytes);
-		actual = ((uint32_t)bytes[0] << 16) |
-				((uint32_t)bytes[1] << 8) | bytes[2];
-		if (status == 0 && actual == (value & 0x00ffffffU)) {
-			if (readback != NULL)
-				*readback = actual;
-			return 0;
-		}
-	}
-
-	if (readback != NULL)
-		*readback = actual;
-	return -1;
-}
-
 static void audio_adau_lpf_coefficients(int f0, double coefficients[5])
 {
 	const double fs = 48000.0;
@@ -788,22 +453,33 @@ uint8_t* audio_get_inited_tx_buffer() {
 	return audio_inited_tx_buffer;
 }
 
-void audio_set_ax_stereo(int enabled)
+static int adau_load_boot_defaults(void)
 {
-	audio_ax_stereo = enabled ? 1U : 0U;
+	if (audio_adau_set_lpf_params(23900) != 0 ||
+			audio_adau_set_mixer_vol(
+				AUDIO_SCENE_DEFAULT_BASELINE_PAULA,
+				AUDIO_SCENE_DEFAULT_BASELINE_AX) != 0)
+		return -1;
+	return audio_adau_set_separation((int)AUDIO_SCENE_DEFAULT_SEPARATION);
+}
+
+/* Power-on limiter engagement defaults to 0.47 FS so the operator-kept
+ * boost baseline stays protected without a bench session. A valid
+ * audio_limiter config key overrides it. Every load writes it while the
+ * DSP core is still held, where a direct write plus readback is the
+ * correct (non-safeload) path; runtime changes keep using safeload. */
+static uint32_t adau_load_limiter_threshold(void)
+{
+	const struct zz_config *cfg = zz_config_get();
+
+	return cfg->audio_limiter_present ?
+		LIMITER_THRESHOLD_Q23_FROM_HUNDREDTHS(cfg->audio_limiter) :
+		LIMITER_BOOT_THRESHOLD_Q23;
 }
 
 // returns 1 if adau1701 found, otherwise 0
 // set audio_tx_buffer and audio_rx_buffer before!
-/* Applies the operator-kept power-on limiter engagement after the
- * parameter-table load; defined beside the verify helper below. */
-int audio_adau_limiter_apply_boot_threshold(void);
-static int audio_adau_load(int program_dsp) {
-	XIicPs_Config* i2c_config;
-	i2c_config = XIicPs_LookupConfig(IIC2_DEVICE_ID);
-	int status = XIicPs_CfgInitialize(&Iic2, i2c_config, i2c_config->BaseAddress);
-	printf("[adau] XIicPs_CfgInitialize 2: %d\n", status);
-
+int audio_adau_init(void) {
 	/*
 	 * main() releases the ADAU1701 reset immediately before calling us.
 	 * At a 12.288 MHz MCLK the datasheet gives approximately 21 ms for
@@ -812,158 +488,10 @@ static int audio_adau_load(int program_dsp) {
 	 * first program-RAM words race the device's own initialization.
 	 */
 	usleep(25000);
-	printf("[adau] XIicPs 2 is ready: %lx\n", Iic2.IsReady);
-	status = XIicPs_SelfTest(&Iic2);
-	printf("[adau] XIicPs_SelfTest: %x\n", status);
-
-	if (status != 0) {
-		printf("[adau] I2C instance 2 self test failed.");
-		return 0;
-	}
-
-	status = XIicPs_SetSClk(&Iic2, IIC2_SCLK_RATE);
-	printf("[adau] XIicPs_SetSClk: %x\n", status);
-
-	u8 rbuf[5];
-	u8 i = 0x34;
-
-	//usleep(10000);
-	/*
-	 * Hold the DSP data path clear while its program and parameters are
-	 * replaced.  This matches SigmaStudio's generated download sequence:
-	 * ADM|DAM stay enabled, CR remains low until loading is complete.
-	 */
-	status = adau_write16(i, 2076,
-			ZZ_AUDIO_CODEC_CORE_LOADING);
-	if (status == 0) {
-		printf("[adau] hold DSP core for loading: %d\n", i);
-		printf("\n[adau] ~~~~ ZZ9000AX detected. ~~~~\n\n");
-	} else {
-		printf("[adau] ZZ9000AX not detected.\n");
-		return 0;
-	}
-
-	status = adau_read16(i, 2076, rbuf);
-	if (status != 0 ||
-			rbuf[0] !=
-				(uint8_t)(ZZ_AUDIO_CODEC_CORE_LOADING >> 8) ||
-			rbuf[1] !=
-				(uint8_t)ZZ_AUDIO_CODEC_CORE_LOADING) {
-		printf("[adau] DSP core loading-state verify failed: "
-				"%02x%02x != %04x (status: %d)\n",
-				rbuf[0], rbuf[1],
-				ZZ_AUDIO_CODEC_CORE_LOADING, status);
-		return 0;
-	}
-	printf("[adau] verified DSP core loading state: %02x%02x\n",
-			rbuf[0], rbuf[1]);
-
-	// DAC setup: DS = 01
-	status = adau_write16(i, 2087, 1);
-	printf("[adau] write DAC setup: %d\n", status);
-
-	rbuf[0] = 0;
-	rbuf[1] = 0;
-
-	status = adau_read16(i, 2087, rbuf);
-	printf("[adau] read from 2087: %02x%02x (status: %d)\n", rbuf[0], rbuf[1], status);
-
-	/*
-	 * The codec is the clock master for the FPGA audio bridge, so its
-	 * serial output format follows the bitstream. Capture takes ADC
-	 * left/right from DIG0/1 on SDATA_OUT0 in both formats: TDM8 slots
-	 * 0/1, or the stereo I2S pair, which also puts DIG2/3 on SDATA_OUT1.
-	 */
-	uint16_t serial_output_control =
-			audio_adau_serial_output_control(audio_ax_stereo);
-	uint16_t serial_readback = 0U;
-	if (audio_adau_write16_verified(0x081e, serial_output_control,
-			&serial_readback) != 0) {
-		printf("[adau] serial output control verify failed: "
-				"%04x != %04x\n",
-				serial_readback, serial_output_control);
-		return 0;
-	}
-	printf("[adau] verified serial output control: %04x\n",
-			serial_readback);
-
-	uint32_t mp_readback = 0U;
-	status = audio_adau_write24_verified(
-			0x0820, ZZ_AUDIO_CODEC_MP_CONTROL, &mp_readback);
-	if (status != 0) {
-		printf("[adau] MP control 0x820 verify failed: "
-				"%06lx != %06x\n",
-				(unsigned long)mp_readback,
-				ZZ_AUDIO_CODEC_MP_CONTROL);
-		return 0;
-	}
-	printf("[adau] verified MP control 0x820: %06lx\n",
-			(unsigned long)mp_readback);
-
-	mp_readback = 0U;
-	status = audio_adau_write24_verified(
-			0x0821, ZZ_AUDIO_CODEC_MP_CONTROL, &mp_readback);
-	if (status != 0) {
-		printf("[adau] MP control 0x821 verify failed: "
-				"%06lx != %06x\n",
-				(unsigned long)mp_readback,
-				ZZ_AUDIO_CODEC_MP_CONTROL);
-		return 0;
-	}
-	printf("[adau] verified MP control 0x821: %06lx\n",
-			(unsigned long)mp_readback);
-
-	if (program_dsp) {
-		status = audio_program_adau(
-				Program_Data_Normal_ADC_IC_1,
-				sizeof(Program_Data_Normal_ADC_IC_1));
-		if (status == 0) {
-			status = audio_program_adau_params(
-					Param_Data_Normal_ADC_IC_1,
-					sizeof(Param_Data_Normal_ADC_IC_1));
-		}
-		if (status == 0)
-			status = audio_adau_set_lpf_params(23900);
-		if (status == 0)
-			status = audio_adau_set_mixer_vol(
-				AUDIO_SCENE_DEFAULT_BASELINE_PAULA,
-				AUDIO_SCENE_DEFAULT_BASELINE_AX);
-		if (status == 0)
-			status = audio_adau_set_separation(
-				(int)AUDIO_SCENE_DEFAULT_SEPARATION);
-		if (status == 0)
-			status = audio_adau_limiter_apply_boot_threshold();
-		if (status != 0) {
-			printf("[adau] verified normal DSP load failed; "
-					"capture remains unavailable.\n");
-			return 0;
-		}
-	}
-
-	uint16_t core_readback = 0U;
-	status = audio_adau_write16_verified(2076,
-			ZZ_AUDIO_CODEC_CORE_RUNNING, &core_readback);
-	if (status != 0) {
-		printf("[adau] DSP core release failed: %04x != %04x\n",
-				core_readback, ZZ_AUDIO_CODEC_CORE_RUNNING);
-		return 0;
-	}
-
-	printf("[adau] capture build %04x: %s active\n",
-			ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID,
-			audio_ax_stereo ? "stereo I2S" : "TDM8 slots 0/1");
-	return 1;
-}
-
-int audio_adau_init(int program_dsp) {
-	if (!audio_adau_load(program_dsp))
+	if (!adau_load_run())
 		return 0;
 	audio_init_i2s();
 	return 1;
-}
-
-int audio_adau_reload(void) {
-	return audio_adau_load(1);
 }
 
 XTime debug_time_start = 0;
@@ -1551,12 +1079,32 @@ int audio_adau_set_mixer_vol(int vol1, int vol2) {
 
 double eq_omega(double fs, double f0);
 
+/* A reload must verify the gains just as a cold load does. Ordinary
+ * edits finish at the latch to keep their existing control latency. */
+static int adau_gain_latch(void)
+{
+	int result = audio_adau_safeload_latch_result(
+		adau_write16(0x34, 0x081C, 0x003C));
+
+	return result > 0 && audio_scene_reload_claimed() ? 0 : result;
+}
+
+static int adau_gain_verify(uint16_t address, const uint8_t *expected)
+{
+	uint8_t actual[ADAU_PARAMETER_WORD_BYTES];
+
+	return adau_read32(0x34, address, actual) == 0 &&
+		audio_adau_readback_matches(expected, actual, sizeof(actual)) ?
+		1 : -1;
+}
+
 /* Resumable single-parameter safeload (click-free runtime writes):
  * the ADAU1701 appnote requires safeload for parameter changes while
  * the core is streaming; a direct param-RAM write can collide with a
  * sample boundary and pop even when the parameter is outside the
  * audible path. Substeps: 0 = stage value, 1 = stage target address,
- * 2 = latch. Returns 0 to continue, 1 complete, -1 failure. */
+ * 2 = latch, 3 = verify on reload. Returns 0 to continue, 1 complete,
+ * -1 failure. */
 static struct {
 	uint8_t value[ADAU_PARAMETER_WORD_BYTES];
 	uint16_t address;
@@ -1568,7 +1116,7 @@ int audio_adau_safe_param_substep(uint16_t address,
 {
 	uint8_t buf[5];
 
-	if (substep < 0 || substep > 2)
+	if (substep < 0 || substep > 3)
 		return -1;
 	if (substep == 0) {
 		safe1_ctx.address = address;
@@ -1584,9 +1132,9 @@ int audio_adau_safe_param_substep(uint16_t address,
 	if (substep == 1)
 		return (adau_write16(0x34, 0x0815,
 				safe1_ctx.address) != 0) ? -1 : 0;
-	/* substep 2: latch */
-	return audio_adau_safeload_latch_result(
-		adau_write16(0x34, 0x081C, 0x003C));
+	if (substep == 2)
+		return adau_gain_latch();
+	return adau_gain_verify(safe1_ctx.address, safe1_ctx.value);
 }
 
 /* Safeload equivalents of the single-param setters used by the
@@ -1655,8 +1203,13 @@ int audio_adau_safe_prefactor(int pre, int substep)
 			MOD_PREFACTOR_ALG1_GAIN1940ALGNS4_ADDR) != 0)
 			? -1 : 0;
 	if (substep == 4)
-		return audio_adau_safeload_latch_result(
-			adau_write16(0x34, 0x081C, 0x003C));
+		return adau_gain_latch();
+	if (substep == 5)
+		return adau_gain_verify(MOD_PREFACTOR_ALG0_GAIN1940ALGNS3_ADDR,
+			ctx.buf) < 0 ? -1 : 0;
+	if (substep == 6)
+		return adau_gain_verify(MOD_PREFACTOR_ALG1_GAIN1940ALGNS4_ADDR,
+			ctx.buf);
 	return -1;
 }
 
@@ -2024,49 +1577,12 @@ int audio_adau_set_eq_gain(int band, int gain) {
 
 int audio_adau_limiter_verify(uint16_t address, uint32_t expected)
 {
-	uint8_t actual[4], bytes[4];
+	uint8_t bytes[4];
 	bytes[0] = (uint8_t)(expected >> 24) & 0x0fU;
 	bytes[1] = (uint8_t)(expected >> 16);
 	bytes[2] = (uint8_t)(expected >> 8);
 	bytes[3] = (uint8_t)expected;
-	return adau_read32(0x34, address, actual) == 0 &&
-		audio_adau_readback_matches(bytes, actual, sizeof(bytes)) ? 0 : -1;
-}
-
-/* Power-on limiter engagement defaults to 0.47 FS so the operator-kept
- * boost baseline stays protected without a bench session. A valid
- * audio_limiter config key overrides it. Runs while the DSP core is still
- * held after the parameter-table load, where a direct write plus readback
- * is the correct (non-safeload) path; runtime changes keep using safeload.
- * audio_adau_init(1) runs at cold boot and every warm reset, so the
- * engagement survives both. */
-int audio_adau_limiter_apply_boot_threshold(void)
-{
-	uint8_t bytes[ADAU_PARAMETER_WORD_BYTES];
-	const struct zz_config *cfg = zz_config_get();
-	uint32_t t = cfg->audio_limiter_present ?
-		LIMITER_THRESHOLD_Q23_FROM_HUNDREDTHS(cfg->audio_limiter) :
-		LIMITER_BOOT_THRESHOLD_Q23;
-
-	bytes[0] = (uint8_t)(t >> 24) & 0x0fU;
-	bytes[1] = (uint8_t)(t >> 16);
-	bytes[2] = (uint8_t)(t >> 8);
-	bytes[3] = (uint8_t)t;
-	if (audio_adau_write_parameter(LIMITER_THRESHOLD_ADDR, bytes) != 0) {
-		printf("[adau] limiter boot threshold write failed\n");
-		return -1;
-	}
-	if (audio_adau_limiter_verify(LIMITER_THRESHOLD_ADDR, t) != 0) {
-		printf("[adau] limiter boot threshold verify failed\n");
-		return -1;
-	}
-	if (cfg->audio_limiter_present)
-		printf("[adau] limiter boot threshold set: %u/100 FS (q23 %lu)\n",
-			(unsigned)cfg->audio_limiter, (unsigned long)t);
-	else
-		printf("[adau] limiter boot threshold set: 0.47 FS (q23 %lu)\n",
-			(unsigned long)t);
-	return 0;
+	return adau_gain_verify(address, bytes) < 0 ? -1 : 0;
 }
 
 /* Live threshold read for the bench BEGIN snapshot: one bounded I2C

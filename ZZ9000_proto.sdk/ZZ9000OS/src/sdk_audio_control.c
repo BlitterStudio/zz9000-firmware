@@ -286,6 +286,15 @@ uint16_t sdk_audio_control_run(uint16_t opcode, const uint8_t *params,
 		*result_len = 0;
 	if (params == NULL || result_payload == NULL || result_len == NULL)
 		return SDK_STATUS_BAD_REQUEST;
+	/* A runtime DSP reload owns the chain: everything that changes it
+	 * (the limiter bench rides SCENE_WRITE) waits; meter and state
+	 * reads carry on. */
+	if (audio_scene_reload_claimed() &&
+			(opcode == SDK_OP_AUDIO_SCENE_SELECT ||
+			 opcode == SDK_OP_AUDIO_SCENE_WRITE ||
+			 opcode == SDK_OP_AUDIO_SCENE_SAVE ||
+			 opcode == SDK_OP_AUDIO_TRIM_SUBMIT))
+		return SDK_STATUS_BUSY;
 	if (opcode == SDK_OP_AUDIO_SCENE_WRITE &&
 			payload_len >= sizeof(struct SDKAudioSceneWritePayload)) {
 		const struct SDKAudioSceneWritePayload *p =
