@@ -55,10 +55,6 @@ void zz9k_set_library_transport_for_test(
 #endif
 
 #if ZZ9K_HOST_AMIGA
-struct Library *ZZ9KBase;
-#endif
-
-#if ZZ9K_HOST_AMIGA
 #include <exec/types.h>
 #include <exec/execbase.h>
 #include <exec/memory.h>
@@ -84,23 +80,21 @@ struct Library *ZZ9KBase;
 #endif
 
 #if ZZ9K_HOST_AMIGA
-/* FindConfigDev() dispatches through this global library base. Standalone
- * tools normally receive a definition from libnix's auto-open stubs, but a
- * resident library linked with -nostdlib (e.g. amissl.library carrying the
- * provider) has none, so the definition lives here. zz9k_find_board() opens
- * expansion.library itself and save/restores this base around the call. */
-struct ExpansionBase *ExpansionBase;
+/* Supply storage for residents without startup code, but let the client or
+ * its runtime own these bases when present. A strong or weak DOSBase keeps
+ * the linker from pulling in the libnix auto-open stub, so GetProgramName()
+ * calls through a null base before main. GCC 2.95 uses common by default. */
+#if defined(__GNUC__) && __GNUC__ >= 4
+#define ZZ9K_COMMON_BASE __attribute__((__common__))
+#else
+#define ZZ9K_COMMON_BASE
+#endif
+struct Library *ZZ9KBase ZZ9K_COMMON_BASE;
+struct ExpansionBase *ExpansionBase ZZ9K_COMMON_BASE;
+struct DosLibrary *DOSBase ZZ9K_COMMON_BASE;
+#undef ZZ9K_COMMON_BASE
 #endif
 
-#if ZZ9K_HOST_AMIGA
-/* GetVar() dispatches through this global library base. Compiled -fcommon,
- * this tentative definition merges with (and yields to) whatever DOSBase a
- * given link target already provides -- libnix startup for normal tools,
- * clib2 for the amissl os3 build, or the resident library's own copy -- and
- * supplies the symbol for any consumer that provides none. GetVar uses the
- * local DOSBase in zz9k_env_u32, so another card's call cannot replace it. */
-struct DosLibrary *DOSBase;
-#endif
 void zz9k_audio_ring_cache_flush(const volatile void *address, uint32_t length)
 {
 #if ZZ9K_HOST_AMIGA
