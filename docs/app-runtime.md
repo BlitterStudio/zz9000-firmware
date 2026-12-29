@@ -1801,8 +1801,8 @@ one.
 file bytes at `file_off`; nothing is invalidated, because the buffer is
 cacheable memory. The chunks come in file order: `file_off` must be the
 number of bytes sent before, and any other offset is `AAR_E_INVAL`.
-`aar.library` sends them that way (`aar_core_load_memory` and the
-`AARLoadFile` path of the aar commit in `sdk/AAR_REF`). A file may be up to
+`aar.library` sends chunks in that order for `AARLoadMemory`, `AARLoadFile`
+and `AARLoadFileEx`. A file may be up to
 1 GiB (`ZZAPP_IMAGE_MAX_BYTES`); what is loaded is limited by the private
 window and the private limit. The loader streams the file into the app's
 memory (`zzapp_loader_chunk`):
