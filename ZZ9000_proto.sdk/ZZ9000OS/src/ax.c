@@ -1549,6 +1549,26 @@ int audio_adau_limiter_threshold_get(uint32_t *value)
 	return 0;
 }
 
+#include "../../../test/audio/ax_probe.h"
+#include "xuartps_hw.h"
+
+static unsigned trace_pending, trace_age;
+
+static void bench_trace_drain(void)
+{
+	int rc;
+
+	/* One row fits the empty 64-byte FIFO. No UART wait on the Zorro path. */
+	if (!trace_pending || audio_interrupt_mask || audio_fabric_output_busy() ||
+	    !(XUartPs_ReadReg(STDOUT_BASEADDRESS, XUARTPS_SR_OFFSET) & XUARTPS_SR_TXEMPTY))
+		return;
+	rc = ax_probe_print_next(&trace_age);
+	if (rc > 0) return;
+	ax_probe_arm();
+	xil_printf("[axprobe] end cmd=%x rows=%u status=%d\r\n", trace_pending, trace_age, rc);
+	trace_pending = 0;
+}
+
 unsigned bench_command, bench_acks;
 static enum { PRE, LOW, WAIT_PLL, CHECK, RECOVER, POST, DELAYED, LATER } bench_state;
 static XTime pulse, edge, peak;
@@ -1618,11 +1638,15 @@ bad:
 void bench_poll(void)
 {
 	XTime t, end;
-	if (!bench_command) { audio_dsp_watch_poll(); return; }
+	if (!bench_command) {
+		audio_dsp_watch_poll();
+		bench_trace_drain();
+		return;
+	}
 	XTime_GetTime(&t);
 	switch (bench_state) {
 	case PRE:
-		if (!audio_codec_present() || !audio_scene_quiescent() ||
+		if (trace_pending || !audio_codec_present() || !audio_scene_quiescent() ||
 		    (!audio_interrupt_mask && !audio_fabric_output_busy())) {
 			printf("[bench] rejected\n");
 			bench_cancel();
@@ -1663,7 +1687,14 @@ void bench_poll(void)
 		if (snapshot("after")) bench_state=DELAYED;
 		return;
 	case DELAYED:
-		if (t-edge >= COUNTS_PER_SECOND*3/4) bench_state=LATER;
+		if (t-edge >= COUNTS_PER_SECOND*3/4) {
+			ax_probe_freeze();
+			trace_pending = bench_command;
+			trace_age = 0;
+			bench_state=LATER;
+			printf("[axprobe] frozen cmd=%04x ms=%lu\n", bench_command,
+				(unsigned long)((t-pulse)*1000/COUNTS_PER_SECOND));
+		}
 		else audio_dsp_watch_poll();
 		return;
 	case LATER:

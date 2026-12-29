@@ -272,6 +272,11 @@ set files [list \
  [file normalize "${origin_dir}/ZZ9000_proto.srcs/sources_1/new/audio_clock.v" ]\
  [file normalize "${origin_dir}/ZZ9000_proto.srcs/sources_1/bd/zz9000_ps/hdl/zz9000_ps_wrapper.v" ]\
 ]
+set ax_probe [expr {[info exists ::env(ZZ9000_AX_PROBE)] && $::env(ZZ9000_AX_PROBE) eq "1"}]
+if {$ax_probe} {
+  lappend files [file normalize "${origin_dir}/audio_capture_probe.v"]
+  puts "INFO: ZZ9000_AX_PROBE set; capture trace, not a release image."
+}
 set imported_files [import_files -fileset sources_1 $files]
 
 # Set 'sources_1' fileset file properties for remote files
@@ -402,7 +407,7 @@ if { [get_files audio_clock.v] == "" } {
 
 # Proc to create BD zz9000_ps
 proc cr_bd_zz9000_ps { parentCell } {
-  global rasterix rasterix_tmu_count rasterix_stencil
+  global rasterix rasterix_tmu_count rasterix_stencil ax_probe
 # The design that will be created by this Tcl proc contains the following
 # module references:
 # MNTZorro_v0_1_S00_AXI, audio_clock, video_formatter, zz9k_rasterix (opt-in)
@@ -1374,6 +1379,19 @@ proc create_hier_cell_video { parentCell nameHier } {
     ] $ps7_0_axi_periph
   }
 
+  if {$ax_probe} {
+    set port [get_property CONFIG.NUM_MI $ps7_0_axi_periph]
+    set probe_mi [format "ps7_0_axi_periph/M%02d" $port]
+    set_property CONFIG.NUM_MI [expr {$port + 1}] $ps7_0_axi_periph
+    create_bd_cell -type module -reference audio_capture_probe ax_probe
+    set gpio [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 ax_probe_gpio]
+    set_property -dict [list CONFIG.C_IS_DUAL {1} CONFIG.C_ALL_INPUTS {1} \
+      CONFIG.C_GPIO_WIDTH {32} CONFIG.C_ALL_OUTPUTS_2 {1} CONFIG.C_GPIO2_WIDTH {13}] $gpio
+    connect_bd_intf_net [get_bd_intf_pins ${probe_mi}_AXI] [get_bd_intf_pins ax_probe_gpio/S_AXI]
+    connect_bd_net [get_bd_pins ax_probe_gpio/gpio2_io_o] [get_bd_pins ax_probe/control]
+    connect_bd_net [get_bd_pins ax_probe_gpio/gpio_io_i] [get_bd_pins ax_probe/readback]
+  }
+
   # Create instance: rst_ps7_0_25M, and set properties
   set rst_ps7_0_25M [ create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 rst_ps7_0_25M ]
   set_property -dict [ list \
@@ -1451,7 +1469,25 @@ proc create_hier_cell_video { parentCell nameHier } {
     connect_bd_intf_net -intf_net RasterIX_command_fifo [get_bd_intf_pins ps7_0_axi_periph/M08_AXI] [get_bd_intf_pins gpu_cmd_fifo/S_AXI]
     connect_bd_intf_net -intf_net RasterIX_command_data [get_bd_intf_pins ps7_0_axi_periph/M09_AXI] [get_bd_intf_pins gpu_cmd_fifo/S_AXI_FULL]
   }
-  connect_bd_intf_net -intf_net i2s_receiver_0_m_axis_aud [get_bd_intf_pins audio_formatter_1/s_axis_s2mm] [get_bd_intf_pins i2s_receiver_0/m_axis_aud]
+  if {$ax_probe} {
+    # In 2018.3 tapping one pin overrides that signal in a bundled AXIS
+    # connection. Wire both existing endpoints and the observer together.
+    foreach lane {data valid ready} {
+      connect_bd_net [get_bd_pins i2s_receiver_0/m_axis_aud_t$lane] \
+        [get_bd_pins audio_formatter_1/s_axis_s2mm_t$lane] [get_bd_pins ax_probe/rx_$lane]
+    }
+    # Match the bundle's zero extension from the 3-bit receiver ID to 8 bits.
+    set pad [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 ax_id_pad]
+    set_property -dict [list CONFIG.CONST_WIDTH {5} CONFIG.CONST_VAL {0}] $pad
+    set extend [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat:2.1 ax_id_extend]
+    set_property -dict [list CONFIG.NUM_PORTS {2} CONFIG.IN0_WIDTH {3} CONFIG.IN1_WIDTH {5}] $extend
+    connect_bd_net [get_bd_pins i2s_receiver_0/m_axis_aud_tid] \
+      [get_bd_pins ax_id_extend/In0] [get_bd_pins ax_probe/rx_id]
+    connect_bd_net [get_bd_pins ax_id_pad/dout] [get_bd_pins ax_id_extend/In1]
+    connect_bd_net [get_bd_pins ax_id_extend/dout] [get_bd_pins audio_formatter_1/s_axis_s2mm_tid]
+  } else {
+    connect_bd_intf_net -intf_net i2s_receiver_0_m_axis_aud [get_bd_intf_pins audio_formatter_1/s_axis_s2mm] [get_bd_intf_pins i2s_receiver_0/m_axis_aud]
+  }
   connect_bd_intf_net -intf_net processing_system7_0_DDR [get_bd_intf_ports DDR] [get_bd_intf_pins processing_system7_0/DDR]
   connect_bd_intf_net -intf_net processing_system7_0_FIXED_IO [get_bd_intf_ports FIXED_IO] [get_bd_intf_pins processing_system7_0/FIXED_IO]
   connect_bd_intf_net -intf_net ps7_0_axi_periph_M00_AXI [get_bd_intf_pins clk_wiz_0/s_axi_lite] [get_bd_intf_pins ps7_0_axi_periph/M00_AXI]
@@ -1601,6 +1637,24 @@ proc create_hier_cell_video { parentCell nameHier } {
   create_bd_addr_seg -range 0x00010000 -offset 0x83C30000 [get_bd_addr_spaces processing_system7_0/Data] [get_bd_addr_segs i2s_transmitter_0/s_axi_ctrl/Reg] SEG_i2s_transmitter_0_Reg
   create_bd_addr_seg -range 0x40000000 -offset 0x00000000 [get_bd_addr_spaces video/axi_vdma_0/Data_MM2S] [get_bd_addr_segs processing_system7_0/S_AXI_HP0/HP0_DDR_LOWOCM] SEG_processing_system7_0_HP0_DDR_LOWOCM
   create_bd_addr_seg -range 0x40000000 -offset 0x00000000 [get_bd_addr_spaces video/axi_vdma_1/Data_MM2S] [get_bd_addr_segs processing_system7_0/S_AXI_HP0/HP0_DDR_LOWOCM] SEG_processing_system7_0_HP0_DDR_LOWOCM_1
+
+  if {$ax_probe} {
+    connect_bd_net -net S00_ACLK_1 [get_bd_pins ${probe_mi}_ACLK] \
+      [get_bd_pins ax_probe_gpio/s_axi_aclk] [get_bd_pins ax_probe/clk]
+    connect_bd_net -net rst_ps7_0_25M_peripheral_aresetn [get_bd_pins ${probe_mi}_ARESETN] \
+      [get_bd_pins ax_probe_gpio/s_axi_aresetn] [get_bd_pins ax_probe/resetn]
+    connect_bd_net [get_bd_ports I2SO_BCLK] [get_bd_pins ax_probe/codec_bclk]
+    foreach {tap source} {
+      codec_reset_n MNTZorro_v0_1_S00_AXI_0/zz9000ax_reset_out
+      rx_irq        audio_formatter_1/irq_s2mm
+      tx_irq        audio_formatter_0/irq_mm2s
+    } {
+      connect_bd_net [get_bd_pins $source] [get_bd_pins ax_probe/$tap]
+    }
+    create_bd_addr_seg -range 0x00010000 -offset 0x83C10000 \
+      [get_bd_addr_spaces processing_system7_0/Data] \
+      [get_bd_addr_segs ax_probe_gpio/S_AXI/Reg] SEG_ax_probe_gpio
+  }
 
   # Perform GUI Layout
   regenerate_bd_layout -layout_string {

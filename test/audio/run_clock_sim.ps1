@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $rtl = Join-Path $repoRoot 'ZZ9000_proto.srcs\sources_1\new\audio_clock.v'
+$probe = Join-Path $repoRoot 'audio_capture_probe.v'
 $bdRoot = Join-Path $repoRoot 'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps'
 $receiverSources = @(
     (Join-Path $bdRoot 'ipshared\7590\hdl\i2s_receiver_v1_0_rfs.sv'),
@@ -64,7 +65,10 @@ try {
     Build-Bench 'audio_clock_tb' @()
     Invoke-Bench 'audio_clock_tb' 'STEREO BRIDGE PASS'
 
-    Build-Bench 'audio_clock_i2s_rx_tb' $receiverSources
+    Build-Bench 'audio_capture_probe_tb' @($probe)
+    Invoke-Bench 'audio_capture_probe_tb' 'AX CAPTURE PROBE PASS'
+
+    Build-Bench 'audio_clock_i2s_rx_tb' ($receiverSources + $probe)
     Invoke-Bench 'audio_clock_i2s_rx_tb' 'STEREO RX PASS'
 
     Build-Bench 'audio_clock_i2s_tx_tb' $transmitterSources

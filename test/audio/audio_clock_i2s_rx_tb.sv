@@ -97,6 +97,43 @@ module audio_clock_i2s_rx_tb;
     .m_axis_aud_tready(axis_tready)
   );
 
+  // Observe the actual Xilinx subframes across a mid-slot clock loss.
+  // Short bins let this bench cover complete bins within the 50 us gap.
+  reg [12:0] probe_control = 0;
+  wire [31:0] probe_data;
+  audio_capture_probe #(.BIN_TICKS(250)) probe (
+    .clk(axi_clk), .resetn(axi_resetn), .codec_bclk(raw_bclk),
+    .codec_reset_n(bridge_resetn), .rx_data(axis_tdata), .rx_id(axis_tid),
+    .rx_valid(axis_tvalid), .rx_ready(axis_tready), .rx_irq(1'b0),
+    .tx_irq(1'b0), .control(probe_control), .readback(probe_data)
+  );
+
+  task automatic check_trace;
+    integer age, bin_count, pairs_before, pairs_after, stopped;
+    begin
+      @(negedge axi_clk);
+      probe_control = 13'h1800;
+      @(negedge axi_clk);
+      if (probe_data[31:15] !== {16'h4158, 1'b1}) $fatal(1, "probe not frozen");
+      bin_count = probe_data[11:0];
+      pairs_before = 0;
+      pairs_after = 0;
+      stopped = 0;
+      for (age = 0; age < bin_count; age = age+1) begin
+        probe_control = 13'h1000 | age;
+        @(negedge axi_clk);
+        if (!probe_data[13:0] && pairs_after > 32) begin
+          if (probe_data[21:14] == 0) stopped = stopped + 1;
+        end else if (stopped)
+          pairs_before = pairs_before + probe_data[21:14];
+        else
+          pairs_after = pairs_after + probe_data[21:14];
+      end
+      if (pairs_before < 36 || pairs_after < 36 || stopped < 2)
+        $fatal(1, "probe: before=%d stopped=%d after=%d", pairs_before, stopped, pairs_after);
+    end
+  endtask
+
   always #5 fclk_in = ~fclk_in;
   always #20 axi_clk = ~axi_clk;
 
@@ -211,6 +248,7 @@ module audio_clock_i2s_rx_tb;
     send_bits(13, 32'h4321_9876);
     #50003;
     check_stream();
+    check_trace();
     $display("STEREO RX PASS before and after codec restart");
     $finish;
   end
