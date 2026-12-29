@@ -23,6 +23,10 @@
 #include "zz9k-view-controls.h"
 #include "zz9k-view-datatype.h"
 #include <graphics/gfxbase.h>
+#include <graphics/clip.h>
+#include <graphics/layers.h>
+#include <proto/graphics.h>
+#include <proto/layers.h>
 #include <libraries/asl.h>
 #include <libraries/Picasso96.h>
 #include <proto/asl.h>
@@ -35,6 +39,7 @@ struct Library *AslBase = NULL;
 struct Library *GadToolsBase = NULL;
 struct Library *DataTypesBase = NULL;
 struct Library *P96Base = NULL;
+struct Library *LayersBase = NULL;
 struct GfxBase *GfxBase = NULL;
 /* ASL and picture classes run on the caller's stack. */
 unsigned long __stack = 65536UL;
@@ -55,6 +60,8 @@ typedef struct ZZ9KViewer {
 	ZZ9KViewPort view;
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 	ZZ9KViewControls controls;
+	struct BitMap *cache;
+	ZZ9KFbRect cached_inner;
 	struct Window *windowed;
 	struct FileRequester *requester;
 #endif
@@ -268,14 +275,123 @@ static int zz9k_view_owns_framebuffer(ZZ9KViewer *app)
 	       live.height == app->framebuffer.height &&
 	       live.format == app->framebuffer.format;
 }
+
+static void zz9k_view_drop_cache(ZZ9KViewer *app)
+{
+	if (app->cache) {
+		WaitBlit();
+		p96FreeBitMap(app->cache);
+		app->cache = NULL;
+	}
+}
+
+static int zz9k_view_cache_fits(ZZ9KViewer *app)
+{
+	const ZZ9KFbRect *inner = &app->ui.inner;
+	struct Screen *screen = app->ui.screen;
+	ULONG bpp = p96GetBitMapAttr(screen->RastPort.BitMap, P96BMA_BYTESPERPIXEL);
+	ULONG bytes, board, largest = 0;
+	struct TagItem tags[] = {
+		{P96BD_LargestFreeMemory, (ULONG)&largest}, {TAG_DONE, 0}
+	};
+
+	/* Allow for P96's Fast RAM backing store as well as the board copy. */
+	if (!bpp)
+		return 0;
+	bytes = ((inner->w * bpp + 63U) & ~63U) * inner->h;
+	if (bytes > 8U * 1024U * 1024U ||
+	    AvailMem(MEMF_FAST) < bytes + 4U * 1024U * 1024U ||
+	    AvailMem(MEMF_FAST | MEMF_LARGEST) < bytes)
+		return 0;
+
+	board = p96GetModeIDAttr(GetVPModeID(&screen->ViewPort), P96IDA_BOARDNUMBER);
+	return p96GetBoardDataTagList(board, tags) == 1 && largest >= bytes;
+}
+
+static int zz9k_view_fully_visible(const ZZ9KImageWindow *ui)
+{
+	ZZ9KFbRect visible;
+	uint32_t count;
+
+	return zz9k_image_window_visible_clips(ui, &ui->inner, &visible, 1, &count) &&
+	       count == 1 && !memcmp(&visible, &ui->inner, sizeof(visible));
+}
+
+static void zz9k_view_cache_drawn(ZZ9KViewer *app)
+{
+	struct Window *w = app->ui.window;
+	struct BitMap *screen = w->RPort->BitMap;
+	const ZZ9KFbRect *inner = &app->ui.inner;
+	ZZ9KFbRect current;
+	int copied = 0;
+
+	if (!LayersBase || !zz9k_view_cache_fits(app))
+		return;
+
+	app->cache = p96AllocBitMap(inner->w, inner->h, GetBitMapAttr(screen, BMA_DEPTH),
+	                            BMF_LOADBITMAP, screen, p96GetBitMapAttr(screen, P96BMA_RGBFORMAT));
+	if (!app->cache)
+		return;
+
+	/* The render may have taken several ticks. Never save a window that
+	 * moved, was damaged or became covered while we were scaling. */
+	if (p96GetBitMapAttr(app->cache, P96BMA_ISONBOARD) &&
+	    zz9k_view_owns_framebuffer(app)) {
+		LockLayer(0, w->WLayer);
+		if (!(w->WLayer->Flags & LAYERREFRESH) &&
+		    zz9k_image_window_inner_rect(&app->framebuffer, &app->ui, &current) &&
+		    !memcmp(&current, inner, sizeof(current)) &&
+		    zz9k_view_fully_visible(&app->ui)) {
+			copied = BltBitMap(screen, inner->x, inner->y, app->cache,
+			                   0, 0, inner->w, inner->h, 0xc0, 0xff, NULL) > 0;
+			app->cached_inner = *inner;
+		}
+		UnlockLayer(w->WLayer);
+	}
+	if (!copied)
+		zz9k_view_drop_cache(app);
+}
+
+static int zz9k_view_restore_cache(ZZ9KViewer *app, const ZZ9KViewPort *view)
+{
+	struct Window *w = app->ui.window;
+	const ZZ9KFbRect *inner = &app->ui.inner;
+
+	if (!app->cache || app->view.zoom != view->zoom ||
+	    memcmp(&app->view.source, &view->source, sizeof(view->source)) ||
+	    memcmp(&app->view.draw, &view->draw, sizeof(view->draw)) ||
+	    memcmp(&app->cached_inner, inner, sizeof(*inner)) ||
+	    !p96GetBitMapAttr(app->cache, P96BMA_ISONBOARD))
+		return 0;
+
+	/* The RastPort clips to the window even on a partial exposure. */
+	BltBitMapRastPort(app->cache, 0, 0, w->RPort, w->BorderLeft, w->BorderTop,
+	                  inner->w, inner->h, 0xc0);
+	app->view.reusable = view->zoom > 100 && zz9k_view_fully_visible(&app->ui);
+	return 1;
+}
 #endif
+
+static int zz9k_view_layout(ZZ9KViewer *app, const ZZ9KPictureViewerImage *image,
+                            int zoom, uint32_t x, uint32_t y,
+                            const ZZ9KViewAnchor *anchor, ZZ9KViewPort *view)
+{
+	if (!zz9k_image_window_inner_rect(&app->framebuffer, &app->ui, &app->ui.inner) ||
+	    !zz9k_picture_viewer_layout(view, &app->ui.inner, image->width,
+	                                image->height, zoom, x, y))
+		return 0;
+	if (anchor && zoom)
+		zz9k_picture_viewer_anchor(view, &app->view, image->width, image->height,
+		                           anchor);
+	return 1;
+}
 
 static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
                           int zoom, uint32_t x, uint32_t y,
                           const ZZ9KViewAnchor *anchor)
 {
 	ZZ9KViewPort view;
-	int card = !image->datatype || image->surface_allocated;
+	int card = 1;
 	int status;
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
@@ -286,21 +402,29 @@ static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
 		app->controls.redraw = 0;
 	}
 #endif
-	/* The window may have moved during a decode or requester. */
-	if (!zz9k_image_window_inner_rect(&app->framebuffer, &app->ui, &app->ui.inner) ||
-	    !zz9k_picture_viewer_layout(&view, &app->ui.inner, image->width,
-	                                image->height, zoom, x, y))
+	if (!zz9k_view_layout(app, image, zoom, x, y, anchor, &view))
 		return 0;
-	if (anchor && zoom)
-		zz9k_picture_viewer_anchor(&view, &app->view, image->width, image->height,
-		                           anchor);
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
-	if (card && !zz9k_view_owns_framebuffer(app)) {
+	card = (!image->datatype || zz9k_view_datatype_can_upload(image)) &&
+	       zz9k_view_owns_framebuffer(app);
+	if (card && image == &app->image && zz9k_view_restore_cache(app, &view))
+		return 1;
+	zz9k_view_drop_cache(app);
+	if (card && image->datatype) {
+		int uploaded = image->surface_allocated;
+		card = zz9k_view_datatype_use_surface(app->ctx, image, &view);
+		/* Readback can take seconds. The window or front screen may
+		 * have changed since we chose the surface. */
+		if (!uploaded && (card || !zz9k_view_datatype_can_upload(image))) {
+			if (!zz9k_view_layout(app, image, zoom, x, y, anchor, &view))
+				return 0;
+			card = card && zz9k_view_owns_framebuffer(app);
+		}
+	}
+	if (!card && !image->datatype) {
 		app->view.reusable = 0;
-		if (!image->datatype)
-			return 0;
-		card = 0;
+		return 0;
 	}
 #endif
 	if (card) {
@@ -315,12 +439,17 @@ static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
 			app->view.reusable = 0;
 			printf("zz9k-view: render failed for '%s': %s (%d)\n",
 			       image->path, zz9k_status_name(status), status);
+#if ZZ9K_IMAGE_WINDOW_AMIGA
 			if (!image->datatype)
 				return 0;
 			/* Draw this picture from its DataType bitmap from now on. */
 			zz9k_free_surface(app->ctx, image->surface.handle);
 			image->surface_allocated = 0;
+			zz9k_view_datatype_disable_upload(image);
 			card = 0;
+#else
+			return 0;
+#endif
 		}
 	}
 #if ZZ9K_IMAGE_WINDOW_AMIGA
@@ -328,6 +457,11 @@ static int zz9k_view_draw(ZZ9KViewer *app, ZZ9KPictureViewerImage *image,
 		view.reusable = 0;
 		if (!zz9k_view_datatype_draw(&app->ui, image, &view))
 			return 0;
+	} else if (view.reusable && zoom != 100 &&
+	           (image != &app->image || zoom != app->view.zoom ||
+	            (view.source.x == app->view.source.x && view.source.y == app->view.source.y))) {
+		/* Don't allocate and copy a new bitmap on every step of a pan. */
+		zz9k_view_cache_drawn(app);
 	}
 #endif
 	app->view = view;
@@ -341,6 +475,9 @@ static int zz9k_view_show(ZZ9KViewer *app, const ZZ9KPictureViewerArgs *args,
 	const char *path = args->files[index];
 	ZZ9KPictureViewerImage candidate;
 
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	zz9k_view_drop_cache(app);
+#endif
 	zz9k_picture_viewer_image_init(&candidate);
 	if (!zz9k_view_decode_card(app, path, zoom != 0, &candidate) ||
 	    !zz9k_view_draw(app, &candidate, zoom, 0, 0, anchor)) {
@@ -649,6 +786,8 @@ int main(int argc, char **argv)
 		goto cleanup;
 	if (app.ctx)
 		P96Base = OpenLibrary((CONST_STRPTR)"Picasso96API.library", 2U);
+	if (P96Base)
+		LayersBase = OpenLibrary((CONST_STRPTR)"layers.library", 39);
 
 	if (!initial.args.file_count) {
 		int result = zz9k_view_request(&app);
@@ -671,6 +810,11 @@ int main(int argc, char **argv)
 #endif
 	rc = 0;
 cleanup:
+#if ZZ9K_IMAGE_WINDOW_AMIGA
+	zz9k_view_drop_cache(&app);
+	if (LayersBase)
+		CloseLibrary(LayersBase);
+#endif
 	zz9k_view_free_image(&app, &app.image);
 	zz9k_view_free_files(&app.files);
 	zz9k_view_free_files(&initial);

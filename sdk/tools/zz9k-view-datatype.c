@@ -3,9 +3,11 @@
  *
  * picture.datatype loads the file and remaps it to the window's screen; the
  * resulting bitmap is kept and blitted (1:1) or scaled with BitMapScale (fit
- * and zoom). When the card can draw the window, opaque pictures are also read
+ * and zoom). When the card can draw the window, an opaque picture is also read
  * back with PDTM_READPIXELARRAY into a card surface, which the caller draws
- * like a card-decoded picture. The bitmap stays as the fallback.
+ * like a card-decoded picture. That waits for the first draw that gains from
+ * it: a 1:1 blit of a bitmap already in card memory needs no copy. The bitmap
+ * stays as the fallback.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -38,8 +40,7 @@
 
 typedef struct ZZ9KViewDatatype {
 	Object *object;
-	/* The picture to draw: owned by the object, or composite. */
-	struct BitMap *bitmap;
+	struct BitMap *bitmap; /* Borrowed until the next readback. */
 	/* Transparent pictures flattened onto black. */
 	struct BitMap *composite;
 	struct BitMap *scaled;
@@ -49,11 +50,31 @@ typedef struct ZZ9KViewDatatype {
 	struct ColorMap *colormap;
 	LONG obtained_pen;
 	UBYTE black_pen;
+	int can_upload;
 } ZZ9KViewDatatype;
+
+static struct BitMap *zz9k_view_datatype_bitmap(ZZ9KViewDatatype *datatype)
+{
+	struct BitMap *bitmap = datatype->bitmap;
+
+	if (datatype->composite)
+		return datatype->composite;
+
+	if (!bitmap)
+		(void)GetDTAttrs(datatype->object,
+		                 PDTA_DestBitMap, (ULONG)&bitmap,
+		                 TAG_END);
+	if (!bitmap)
+		(void)GetDTAttrs(datatype->object,
+		                 PDTA_BitMap, (ULONG)&bitmap,
+		                 TAG_END);
+	datatype->bitmap = bitmap;
+	return bitmap;
+}
 
 static void zz9k_view_datatype_destroy(ZZ9KViewDatatype *datatype)
 {
-	if (datatype->bitmap)
+	if (datatype->object)
 		WaitBlit();
 	if (datatype->scaled)
 		FreeBitMap(datatype->scaled);
@@ -69,6 +90,7 @@ static void zz9k_view_datatype_destroy(ZZ9KViewDatatype *datatype)
 
 /* Flattening once at load keeps drawing free of mask scaling. */
 static int zz9k_view_datatype_flatten(ZZ9KViewDatatype *datatype,
+                                      struct BitMap *source,
                                       PLANEPTR mask,
                                       uint32_t width,
                                       uint32_t height)
@@ -76,9 +98,9 @@ static int zz9k_view_datatype_flatten(ZZ9KViewDatatype *datatype,
 	struct RastPort rast_port;
 	ULONG depth;
 
-	depth = GetBitMapAttr(datatype->bitmap, BMA_DEPTH);
+	depth = GetBitMapAttr(source, BMA_DEPTH);
 	datatype->composite = AllocBitMap(width, height, depth, BMF_CLEAR,
-	                                  datatype->bitmap);
+	                                  source);
 	if (!datatype->composite)
 		return 0;
 
@@ -89,11 +111,10 @@ static int zz9k_view_datatype_flatten(ZZ9KViewDatatype *datatype,
 		SetAPen(&rast_port, datatype->black_pen);
 		RectFill(&rast_port, 0, 0, (LONG)width - 1, (LONG)height - 1);
 	}
-	BltMaskBitMapRastPort(datatype->bitmap, 0, 0, &rast_port, 0, 0,
+	BltMaskBitMapRastPort(source, 0, 0, &rast_port, 0, 0,
 	                      (LONG)width, (LONG)height,
 	                      ZZ9K_VIEW_DT_COOKIE_CUT, mask);
 	WaitBlit();
-	datatype->bitmap = datatype->composite;
 	return 1;
 }
 
@@ -211,6 +232,7 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 	ZZ9KViewDatatype *datatype;
 	struct Library *library;
 	struct BitMapHeader *header = 0;
+	struct BitMap *bitmap;
 	PLANEPTR mask = 0;
 	struct gpLayout layout;
 	int card;
@@ -266,22 +288,17 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 
 	(void)GetDTAttrs(datatype->object,
 	                 PDTA_BitMapHeader, (ULONG)&header,
-	                 PDTA_DestBitMap, (ULONG)&datatype->bitmap,
 	                 PDTA_MaskPlane, (ULONG)&mask,
 	                 TAG_END);
-	if (!datatype->bitmap) {
-		(void)GetDTAttrs(datatype->object,
-		                 PDTA_BitMap, (ULONG)&datatype->bitmap,
-		                 TAG_END);
-	}
+	bitmap = zz9k_view_datatype_bitmap(datatype);
 	if (!header || header->bmh_Width == 0U || header->bmh_Height == 0U ||
-	    !datatype->bitmap) {
+	    !bitmap) {
 		printf("zz9k-view: picture datatype produced no bitmap for "
 		       "'%s'\n", path);
 		zz9k_view_datatype_destroy(datatype);
 		return 0;
 	}
-	if (mask && !zz9k_view_datatype_flatten(datatype, mask,
+	if (mask && !zz9k_view_datatype_flatten(datatype, bitmap, mask,
 	                                        header->bmh_Width,
 	                                        header->bmh_Height)) {
 		printf("zz9k-view: out of bitmap memory loading '%s'\n", path);
@@ -294,18 +311,52 @@ int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
 	image->width = header->bmh_Width;
 	image->height = header->bmh_Height;
 	image->datatype = datatype;
-	if (card && zz9k_view_datatype_opaque(datatype->object, header, mask) &&
-	    !zz9k_view_datatype_upload(ctx, datatype->object, image))
+	datatype->can_upload = card &&
+		zz9k_view_datatype_opaque(datatype->object, header, mask);
+	return 1;
+}
+
+int zz9k_view_datatype_can_upload(const ZZ9KPictureViewerImage *image)
+{
+	return ((const ZZ9KViewDatatype *)image->datatype)->can_upload;
+}
+
+void zz9k_view_datatype_disable_upload(ZZ9KPictureViewerImage *image)
+{
+	((ZZ9KViewDatatype *)image->datatype)->can_upload = 0;
+}
+
+int zz9k_view_datatype_use_surface(ZZ9KContext *ctx,
+                                   ZZ9KPictureViewerImage *image,
+                                   const ZZ9KViewPort *view)
+{
+	ZZ9KViewDatatype *datatype = image->datatype;
+
+	/* P96 can move a bitmap in or out of card memory, so ask every time. */
+	if (view->source.w == view->draw.w && view->source.h == view->draw.h) {
+		struct BitMap *bitmap = zz9k_view_datatype_bitmap(datatype);
+		if (bitmap && p96GetBitMapAttr(bitmap, P96BMA_ISONBOARD))
+			return 0;
+	}
+	if (image->surface_allocated)
+		return 1;
+
+	/* Ask the object again if we need its bitmap after readback. */
+	datatype->bitmap = NULL;
+	if (!zz9k_view_datatype_upload(ctx, datatype->object, image)) {
+		datatype->can_upload = 0;
 		printf("zz9k-view: cannot copy '%s' to the card, drawing it in "
-		       "software\n", path);
+		       "software\n", image->path);
+		return 0;
+	}
 	return 1;
 }
 
 static int zz9k_view_datatype_scale(ZZ9KViewDatatype *datatype,
+                                    struct BitMap *bitmap,
                                     const ZZ9KViewPort *view)
 {
 	struct BitScaleArgs scale;
-	struct BitMap *bitmap = datatype->bitmap;
 	int same_size = datatype->scaled &&
 	                datatype->scaled_width == view->draw.w &&
 	                datatype->scaled_height == view->draw.h;
@@ -361,7 +412,7 @@ int zz9k_view_datatype_draw(ZZ9KImageWindow *ui,
                             const ZZ9KViewPort *view)
 {
 	ZZ9KViewDatatype *datatype = image->datatype;
-	struct BitMap *bitmap = datatype->bitmap;
+	struct BitMap *bitmap = zz9k_view_datatype_bitmap(datatype);
 	struct RastPort *rp = ui->window->RPort;
 	ZZ9KFbRect margins[4];
 	unsigned i, count;
@@ -371,8 +422,10 @@ int zz9k_view_datatype_draw(ZZ9KImageWindow *ui,
 	LONG source_x = (LONG)view->source.x;
 	LONG source_y = (LONG)view->source.y;
 
+	if (!bitmap)
+		return 0;
 	if (view->source.w != view->draw.w || view->source.h != view->draw.h) {
-		if (!zz9k_view_datatype_scale(datatype, view))
+		if (!zz9k_view_datatype_scale(datatype, bitmap, view))
 			return 0;
 		bitmap = datatype->scaled;
 		source_x = source_y = 0;

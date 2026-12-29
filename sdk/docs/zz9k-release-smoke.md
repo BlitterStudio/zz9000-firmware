@@ -152,9 +152,14 @@ are Zorro III diagnostics.
    then zoom out and check that the bitmap follows the new position.
    On a Zorro III board with a deep RTG screen, try an opaque ILBM and
    a masked one. Check the colours at Actual Size and the edges at 200%.
-   If the DataType supplies RGB pixels, the opaque picture should use a
-   card surface. Compare the masked picture with the DataType's software
-   output.
+   Switch to Actual Size before opening the opaque picture. If its bitmap
+   is in graphics memory, `zz9k-info` should show no extra surface until
+   the first zoom that scales the picture. If the DataType supplies RGB
+   pixels, further zooms should reuse that surface. Compare the masked
+   picture with the DataType's software output.
+   In Fit, choose Redraw twice. With enough graphics memory the second
+   redraw should need no new scale requests. Switch to a different picture
+   of the same size and check that Redraw shows the new picture.
    Cancel another Open and confirm the same picture remains. Close the
    viewer and check that `zz9k-info` reports the same number of surfaces
    in use as before. Start `zz9k-view` without arguments and check that
