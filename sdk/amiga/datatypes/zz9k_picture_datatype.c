@@ -40,11 +40,11 @@
 
 #define ZZ9K_PICTURE_DATATYPE_NAME "zz9k-picture.datatype"
 #define ZZ9K_PICTURE_DATATYPE_VERSION 42
-#define ZZ9K_PICTURE_DATATYPE_REVISION 152
+#define ZZ9K_PICTURE_DATATYPE_REVISION 153
 #define ZZ9K_PICTURE_DATATYPE_ID_STRING \
-  "$VER: zz9k-picture.datatype 42.152 (8.10.2026) ZZ9000 SDK"
+  "$VER: zz9k-picture.datatype 42.153 (29.12.2026) ZZ9000 SDK"
 #define ZZ9K_PICTURE_BUILD_MARKER \
-  "metadata: build 2026-10-08 memory-direct-staging-v152"
+  "metadata: build 2026-12-29 scroll-bitmap-v153"
 #define ZZ9K_PICTURE_OBJECT_NAME_BYTES 128U
 #define ZZ9K_PICTURE_SMALL_PLACEHOLDER_SIZE 64U
 #define ZZ9K_PICTURE_RGB_BYTES_PER_PIXEL 3U
@@ -7416,6 +7416,35 @@ static int zz9k_picture_prepare_hardware(Object *object,
 #endif
 }
 
+/* picture.datatype 47.19 can upload the visible pixels on every scroll.
+ * Asking for the destination after layout populates it once and keeps the
+ * source available to PDTM_READPIXELARRAY. The superclass owns both. */
+static void zz9k_picture_prepare_scroll_bitmap(
+    Object *object, const struct gpLayout *layout)
+{
+  struct BitMapHeader *header = 0;
+  struct BitMap *bitmap;
+  LONG visible_width = 0;
+  LONG visible_height = 0;
+
+  if (zz9k_picture_superclass_version() != 47 ||
+      PictureBase->lib_Revision != 19 ||
+      !layout->gpl_GInfo || !layout->gpl_GInfo->gi_Window) {
+    return;
+  }
+
+  (void)GetDTAttrs(object,
+                   PDTA_BitMapHeader, (ULONG)&header,
+                   DTA_VisibleHoriz, (ULONG)&visible_width,
+                   DTA_VisibleVert, (ULONG)&visible_height,
+                   TAG_END);
+  if (header && header->bmh_Depth == 24 && header->bmh_Masking == mskNone &&
+      ((visible_width > 0 && visible_width < header->bmh_Width) ||
+       (visible_height > 0 && visible_height < header->bmh_Height))) {
+    (void)GetDTAttrs(object, PDTA_DestBitMap, (ULONG)&bitmap, TAG_END);
+  }
+}
+
 static void zz9k_picture_notify_datatype_sync(
     Object *object,
     ZZ9KPictureInstance *instance,
@@ -8244,6 +8273,9 @@ static ULONG zz9k_picture_datatype_dispatch(REG(a0, struct Hook *hook),
     result = DoSuperMethodA(cl, object, msg);
     if (render_mode == ZZ9K_PICTURE_RENDER_MODE_DATATYPE) {
       zz9k_picture_trace("layout: datatype superclass returned");
+      if (result) {
+        zz9k_picture_prepare_scroll_bitmap(object, (const struct gpLayout *)msg);
+      }
       zz9k_picture_notify_datatype_sync(
           object, instance, (const struct gpLayout *)msg);
     } else if (zz9k_picture_reference_mode(render_mode)) {
