@@ -66,7 +66,8 @@ static uint8_t film_head[16384];
 static uint32_t chunk_offset, chunk_length;
 static int film_ended, eof_sent;
 
-static int in_sequence, use_copy, use_overlay, stopped;
+static int in_sequence, use_copy, use_overlay, use_prefetch, stopped;
+static unsigned long prefetched, deferred;
 static unsigned long slow_pictures, first_us, last_us;
 static GLuint sprite;
 static GLuint textures[MAX_TILES];
@@ -126,8 +127,9 @@ static int failed(const char *what, int status)
   return 1;
 }
 
-/* Sends the next piece of the film, or its end. 0 = sent. */
-static int feed_film(void)
+/* On a speculative write, leave any unaccepted bytes for the next call.
+ * Waiting on a full input queue would keep DECODE from draining it. */
+static int feed_film(int ahead)
 {
   ZZ9KMediaSessionWriteDesc write;
   unsigned long begun = now_us(), since;
@@ -156,9 +158,17 @@ static int feed_film(void)
   since = now_us();
   do {
     status = zz9k_media_session_write(ctx, &write, &result);
-  } while (status == ZZ9K_STATUS_BUSY && now_us() - since < WAIT_US);
+  } while (status == ZZ9K_STATUS_BUSY && !ahead && now_us() - since < WAIT_US);
+  if (ahead && status == ZZ9K_STATUS_BUSY) {
+    deferred++;
+    add_step(FEED, now_us() - begun);
+    return 0;
+  }
   if (status != ZZ9K_STATUS_OK) {
     return failed("write", status);
+  }
+  if (ahead) {
+    prefetched++;
   }
   if (write.src_length == 0) {
     eof_sent = 1;
@@ -198,7 +208,7 @@ static int next_picture(int *slot)
       if (eof_sent) {
         return -1;
       }
-      if (feed_film() != 0) {
+      if (feed_film(0) != 0) {
         return 1;
       }
     }
@@ -607,6 +617,10 @@ static void print_steps(unsigned long shown, unsigned long run_us,
          tenths / 10, tenths % 10);
   printf("25 fps: %lu of %lu intervals over %lu us (first %lu, last %lu us)\n",
          slow_pictures, shown, FRAME_US, first_us, last_us);
+  if (use_prefetch) {
+    printf("PREFETCH: %lu ahead, %lu busy, %lu on demand\n",
+           prefetched, deferred, steps[FEED].count - prefetched - deferred);
+  }
   for (i = 0; i < STEPS; i++) {
     if (steps[i].count) {
       printf("  %-17s %5lu x, average %6lu us, most %6lu us\n", steps[i].name,
@@ -620,7 +634,7 @@ static void print_steps(unsigned long shown, unsigned long run_us,
 static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
 {
   unsigned long since = now_us();
-  unsigned long decoded = 0;
+  unsigned long decoded = 0, next_feed = 0;
   int slot = 0, status;
 
   *last = -1;
@@ -632,19 +646,31 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
     if (status < 0) {
       break;
     }
-    /* Overlapped: the picture before is shown while the card converts this
-     * one into the other slot. */
-    if (!in_sequence && *last >= 0) {
-      since = show_picture(slot_data(*last), since, 0);
-    }
-    if (finish_picture(slot) != 0) {
+    decoded++;
+    if (in_sequence && finish_picture(slot) != 0) {
       return 0;
+    }
+    /* Leave the second half of a 25 fps interval for input and drawing.
+     * Space out speculative writes so short pictures don't flood the FIFO. */
+    if (use_prefetch && !eof_sent && decoded < count && decoded >= next_feed &&
+        now_us() - since < FRAME_US / 2) {
+      if (feed_film(1) != 0) {
+        return 0;
+      }
+      next_feed = decoded + 2;
     }
     if (in_sequence) {
       since = show_picture(slot_data(slot), since, 0);
+    } else {
+      /* Show the previous picture while the card converts the new one. */
+      if (*last >= 0) {
+        since = show_picture(slot_data(*last), since, 0);
+      }
+      if (finish_picture(slot) != 0) {
+        return 0;
+      }
     }
     *last = slot;
-    decoded++;
   }
   if (!in_sequence && *last >= 0) {
     show_picture(slot_data(*last), since, 1);
@@ -814,13 +840,14 @@ done:
 int main(void)
 {
   static ZZ9KMediaOutOptions options;
-  LONG args[6] = { 0 };
+  LONG args[7] = { 0 };
   struct RDArgs *rdargs;
   struct EClockVal clock;
   int rc = 20;
 
   rdargs = ReadArgs(
-      (CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S", args, NULL);
+      (CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S",
+      args, NULL);
   if (!rdargs) {
     PrintFault(IoErr(), (CONST_STRPTR)"zz9k-media-gl");
     return 20;
@@ -831,6 +858,7 @@ int main(void)
   use_copy = args[1] != 0;
   in_sequence = args[2] != 0;
   use_overlay = args[5] != 0;
+  use_prefetch = args[6] != 0;
   if (args[3] && *(LONG *)args[3] > 0) {
     options.count = (uint32_t)*(LONG *)args[3];
   }

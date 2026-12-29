@@ -37,7 +37,7 @@ Copy the program and the film to `RAM:`, so that no disk is measured.
 
 ```
 Stack 100000
-zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S
+zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S
 ```
 
 - `SEQ` finishes every step before the next one starts, so each line is the
@@ -52,12 +52,25 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S
   They share one 32x32 RGBA texture, uploaded once before playback. MiniGL
   blends the cyan centres at half opacity, with solid white rims and
   transparent corners. The sprites stay the same size with `SIZE`.
+- `PREFETCH` tries to send up to 32 KiB of input before the decoder asks
+  for it. It tries at most once every two pictures, and only if less than
+  20 ms has passed since the last swap or the start of playback. The write
+  can overlap colour conversion unless you use `SEQ`. Without `PREFETCH`
+  the program sends input only when the decoder asks.
 
-Compare the same film with and without the extra draw:
+Compare the cost of the sprites, then try reading ahead with the same draw:
 ```
 zz9k-media-gl test.mpg
 zz9k-media-gl test.mpg OVERLAY
+zz9k-media-gl test.mpg OVERLAY PREFETCH
 ```
+
+The `PREFETCH` line counts writes accepted early (`ahead`), early writes
+that returned `BUSY` (`busy`) and writes the decoder asked for (`on demand`).
+The counts include the end-of-file marker. On `BUSY`, the program keeps
+the unsent data and lets the decoder run before trying again.
+`read + send film` includes all attempts. With `SEQ`, the decoder can ask
+for the end-of-file marker after the last timed interval.
 
 The `25 fps` line counts intervals longer than 40 ms, including startup and
 the final wait. It prints the first and last times separately. With `COUNT 1`
