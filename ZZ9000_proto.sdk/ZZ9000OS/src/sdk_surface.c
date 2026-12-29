@@ -7,6 +7,7 @@
  */
 
 #include "sdk_surface.h"
+#include "sdk_scale_step.h"
 #include <string.h>
 
 uint32_t sdk_surface_format_bytes(uint32_t format)
@@ -231,53 +232,6 @@ static uint8_t bilinear_channel(uint8_t p00, uint8_t p10,
 		ix * iy, wx * iy, ix * wy, wx * wy);
 }
 
-static uint32_t scale_coord_8(uint32_t out_pos, uint32_t in_size,
-                              uint32_t out_size)
-{
-	if (out_size <= 1U || in_size <= 1U)
-		return 0U;
-
-	return (uint32_t)(((uint64_t)out_pos * (in_size - 1U) * 256U) /
-	                  (out_size - 1U));
-}
-
-/*
- * Nearest-neighbour source offset, floor(out_pos * in_size / out_size), for
- * consecutive destination positions. Only the first position divides.
- */
-struct nearest_step {
-	uint32_t pos;
-	uint32_t rem;
-	uint32_t step;
-	uint32_t frac;
-	uint32_t wrap; /* out_size - frac: rem at or above this carries */
-};
-
-static struct nearest_step nearest_step_at(uint32_t out_pos, uint32_t in_size,
-                                           uint32_t out_size)
-{
-	uint64_t scaled = (uint64_t)out_pos * in_size;
-	struct nearest_step s;
-
-	s.pos = (uint32_t)(scaled / out_size);
-	s.rem = (uint32_t)scaled - (s.pos * out_size);
-	s.step = in_size / out_size;
-	s.frac = in_size % out_size;
-	s.wrap = out_size - s.frac;
-	return s;
-}
-
-static inline void nearest_step_next(struct nearest_step *s)
-{
-	s->pos += s->step;
-	if (s->rem >= s->wrap) {
-		s->rem -= s->wrap;
-		s->pos++;
-	} else {
-		s->rem += s->frac;
-	}
-}
-
 static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
                                        const uint8_t *src,
                                        uint32_t src_pitch,
@@ -292,9 +246,10 @@ static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
                                        uint32_t clip_width,
                                        uint32_t clip_height)
 {
-	struct nearest_step row = nearest_step_at(
+	/* Nearest offset: floor(local * src_size / dst_size). */
+	struct coord_step row = coord_step_at(
 		clip_y - dst_y, src_rect_height, dst_rect_height);
-	const struct nearest_step first_col = nearest_step_at(
+	const struct coord_step first_col = coord_step_at(
 		clip_x - dst_x, src_rect_width, dst_rect_width);
 	uint32_t y;
 
@@ -305,7 +260,7 @@ static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
 		uint8_t *dst_row =
 			dst + ((clip_y + y) * dst_pitch) +
 			(clip_x * bytes_per_pixel);
-		struct nearest_step col = first_col;
+		struct coord_step col = first_col;
 		uint32_t x;
 
 		if (bytes_per_pixel == 4U &&
@@ -317,7 +272,7 @@ static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
 
 				memcpy(&pixel, src_row + (col.pos * 4U), 4U);
 				memcpy(dst_row + (x * 4U), &pixel, 4U);
-				nearest_step_next(&col);
+				coord_step_next(&col);
 			}
 		} else {
 			for (x = 0; x < clip_width; x++) {
@@ -329,10 +284,10 @@ static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
 
 				for (b = 0; b < bytes_per_pixel; b++)
 					dst_px[b] = src_px[b];
-				nearest_step_next(&col);
+				coord_step_next(&col);
 			}
 		}
-		nearest_step_next(&row);
+		coord_step_next(&row);
 	}
 }
 
@@ -362,29 +317,27 @@ static void scale_bilinear_4byte_rect_clipped(
 	uint32_t dst_rect_height, uint32_t clip_x, uint32_t clip_y,
 	uint32_t clip_width, uint32_t clip_height)
 {
+	struct coord_step row = bilinear_step_at(
+		clip_y - dst_y, src_rect_height, dst_rect_height);
+	const struct coord_step first_col = bilinear_step_at(
+		clip_x - dst_x, src_rect_width, dst_rect_width);
 	uint32_t y;
 
 	for (y = 0; y < clip_height; y++) {
-		uint32_t dst_global_y = clip_y + y;
-		uint32_t dst_local_y = dst_global_y - dst_y;
-		uint32_t sy_fp = scale_coord_8(dst_local_y, src_rect_height,
-		                               dst_rect_height);
+		uint32_t sy_fp = row.pos;
 		uint32_t sy0 = src_y + (sy_fp >> 8);
 		uint32_t sy1 = sy0;
 		uint32_t wy = sy_fp & 0xffU;
-		uint8_t *dst_row = dst + (dst_global_y * dst_pitch) +
+		uint8_t *dst_row = dst + ((clip_y + y) * dst_pitch) +
 		                    (clip_x * 4U);
+		struct coord_step col = first_col;
 		uint32_t x;
 
 		if ((sy0 - src_y + 1U) < src_rect_height)
 			sy1 = sy0 + 1U;
 
 		for (x = 0; x < clip_width; x++) {
-			uint32_t dst_global_x = clip_x + x;
-			uint32_t dst_local_x = dst_global_x - dst_x;
-			uint32_t sx_fp = scale_coord_8(dst_local_x,
-			                               src_rect_width,
-			                               dst_rect_width);
+			uint32_t sx_fp = col.pos;
 			uint32_t sx0 = src_x + (sx_fp >> 8);
 			uint32_t sx1 = sx0;
 			uint32_t wx = sx_fp & 0xffU;
@@ -407,7 +360,9 @@ static void scale_bilinear_4byte_rect_clipped(
 				                             p01[b], p11[b],
 				                             wx, wy);
 			}
+			coord_step_next(&col);
 		}
+		coord_step_next(&row);
 	}
 }
 
@@ -441,35 +396,36 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 	uint32_t green_mask = dst_format == SDK_SURFACE_FORMAT_RGB565 ?
 	                      0xfcU : 0xf8U;
 	uint32_t green_shift = dst_format == SDK_SURFACE_FORMAT_RGB565 ? 3U : 2U;
-	struct nearest_step row = {0U, 0U, 0U, 0U, 0U};
-	struct nearest_step first_col = {0U, 0U, 0U, 0U, 0U};
+	struct coord_step row;
+	struct coord_step first_col;
 	uint32_t y;
 
 	if (filter == SDK_SCALE_NEAREST) {
-		row = nearest_step_at(clip_y - dst_y, src_rect_height,
-		                      dst_rect_height);
-		first_col = nearest_step_at(clip_x - dst_x, src_rect_width,
-		                            dst_rect_width);
+		row = coord_step_at(clip_y - dst_y, src_rect_height,
+		                    dst_rect_height);
+		first_col = coord_step_at(clip_x - dst_x, src_rect_width,
+		                          dst_rect_width);
+	} else {
+		row = bilinear_step_at(clip_y - dst_y, src_rect_height,
+		                       dst_rect_height);
+		first_col = bilinear_step_at(clip_x - dst_x, src_rect_width,
+		                             dst_rect_width);
 	}
 
 	for (y = 0U; y < clip_height; y++) {
-		uint32_t dst_global_y = clip_y + y;
-		uint32_t dst_local_y = dst_global_y - dst_y;
 		uint32_t sample_y = 0U;
 		uint32_t sy0 = 0U;
 		uint32_t sy1 = 0U;
 		uint32_t wy = 0U;
-		uint8_t *dst_row = dst + (dst_global_y * dst_pitch) +
+		uint8_t *dst_row = dst + ((clip_y + y) * dst_pitch) +
 		                   (clip_x * 2U);
-		struct nearest_step col = first_col;
+		struct coord_step col = first_col;
 		uint32_t x;
 
 		if (filter == SDK_SCALE_NEAREST) {
 			sample_y = src_y + row.pos;
-			nearest_step_next(&row);
 		} else {
-			uint32_t sy_fp = scale_coord_8(
-				dst_local_y, src_rect_height, dst_rect_height);
+			uint32_t sy_fp = row.pos;
 
 			sy0 = src_y + (sy_fp >> 8);
 			sy1 = sy0;
@@ -477,10 +433,9 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 			if ((sy0 - src_y + 1U) < src_rect_height)
 				sy1 = sy0 + 1U;
 		}
+		coord_step_next(&row);
 
 		for (x = 0U; x < clip_width; x++) {
-			uint32_t dst_global_x = clip_x + x;
-			uint32_t dst_local_x = dst_global_x - dst_x;
 			uint8_t *dst_pixel = dst_row + (x * 2U);
 			uint8_t b;
 			uint8_t g;
@@ -492,13 +447,12 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 				const uint8_t *sample = src + (sample_y * src_pitch) +
 				                        (sample_x * 4U);
 
-				nearest_step_next(&col);
+				coord_step_next(&col);
 				b = sample[0];
 				g = sample[1];
 				r = sample[2];
 			} else {
-				uint32_t sx_fp = scale_coord_8(
-					dst_local_x, src_rect_width, dst_rect_width);
+				uint32_t sx_fp = col.pos;
 				uint32_t sx0 = src_x + (sx_fp >> 8);
 				uint32_t sx1 = sx0;
 				uint32_t wx = sx_fp & 0xffU;
@@ -513,6 +467,7 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 				const uint8_t *p01;
 				const uint8_t *p11;
 
+				coord_step_next(&col);
 				if ((sx0 - src_x + 1U) < src_rect_width)
 					sx1 = sx0 + 1U;
 				p00 = src + (sy0 * src_pitch) + (sx0 * 4U);

@@ -1115,8 +1115,9 @@ is SCALED without WINDOW and the width is whole pixels of the surface
 format. Each flip then scales the app's back buffer into the rectangle on
 the app's core: nearest neighbour, the source pixel under each destination
 pixel's centre, the same pixels `aar-run` picks, so its pointer positions
-match the picture. Each source row is scaled once into a line buffer and
-copied to the destination rows that repeat it. The core writes the
+match the picture. When the widths match, the core copies each selected
+row directly. Otherwise it scales each source row once into a line buffer
+and copies it to the destination rows that repeat it. The core writes the
 rectangle through a second, non-cacheable mapping of P96 VRAM
 (`P96_VRAM_NC_ALIAS` in `memorymap.h`), so the rows reach DDR in order as
 they are drawn; through the caches, rows the L2 kept until the clean after

@@ -3,7 +3,9 @@
  *
  * picture.datatype loads the file and remaps it to the window's screen; the
  * resulting bitmap is kept and blitted (1:1) or scaled with BitMapScale (fit
- * and zoom).
+ * and zoom). When the card can draw the window, opaque pictures are also read
+ * back with PDTM_READPIXELARRAY into a card surface, which the caller draws
+ * like a card-decoded picture. The bitmap stays as the fallback.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -21,6 +23,7 @@
 #include <graphics/view.h>
 #include <intuition/classusr.h>
 #include <intuition/gadgetclass.h>
+#include <proto/Picasso96.h>
 #include <proto/datatypes.h>
 #include <proto/graphics.h>
 #include <stdio.h>
@@ -30,6 +33,8 @@
 #define ZZ9K_VIEW_DT_COOKIE_CUT 0xe0UL
 /* Largest size or scale factor BitMapScale() accepts. */
 #define ZZ9K_VIEW_DT_SCALE_MAX 16383U
+/* CPU-visible surface the pixels pass through on their way to card memory. */
+#define ZZ9K_VIEW_DT_BAND_BYTES (128U * 1024U)
 
 typedef struct ZZ9KViewDatatype {
 	Object *object;
@@ -92,7 +97,115 @@ static int zz9k_view_datatype_flatten(ZZ9KViewDatatype *datatype,
 	return 1;
 }
 
-int zz9k_view_datatype_load(ZZ9KImageWindow *ui, const char *path,
+/* The SDK draws into the card's framebuffer and the band must be writable by
+ * the CPU, which Zorro II cannot do for surfaces. A screen of another depth
+ * or size is not the one the framebuffer describes. */
+static int zz9k_view_datatype_card_draws(const ZZ9KContext *ctx,
+                                         const ZZ9KSurface *framebuffer,
+                                         struct Screen *screen)
+{
+	return ctx && P96Base && zz9k_shared_heap_board_visible(ctx) &&
+	       GetBitMapAttr(screen->RastPort.BitMap, BMA_DEPTH) > 8UL &&
+	       (uint32_t)screen->Width == framebuffer->width &&
+	       (uint32_t)screen->Height == framebuffer->height;
+}
+
+/* The card surface is drawn without blending, so anything that may be
+ * transparent stays in software. HAM and halfbrite sources hold pixel codes
+ * rather than colours. */
+static int zz9k_view_datatype_opaque(Object *object,
+                                     const struct BitMapHeader *header,
+                                     PLANEPTR mask)
+{
+	ULONG alpha = FALSE, mode = 0UL;
+
+	(void)GetDTAttrs(object,
+	                 PDTA_AlphaChannel, (ULONG)&alpha,
+	                 PDTA_ModeID, (ULONG)&mode,
+	                 TAG_END);
+	return !mask && header->bmh_Masking == mskNone && !alpha &&
+	       !(header->bmh_Depth <= 8U && (mode & (HAM | EXTRA_HALFBRITE)));
+}
+
+/* Fills image->surface, or leaves image untouched and returns 0. Only the band
+ * is in the CPU-visible heap: the card invalidates a copy or scale source of
+ * that kind in full on every request. */
+static int zz9k_view_datatype_upload(ZZ9KContext *ctx, Object *object,
+                                     ZZ9KPictureViewerImage *image)
+{
+	ZZ9KSurface surface, band;
+	uint32_t width = image->width, height = image->height;
+	uint32_t format = zz9k_picture_viewer_decode_format();
+	uint32_t row_bytes = width * 3U;
+	uint32_t rows = ZZ9K_VIEW_DT_BAND_BYTES / (width * 4U);
+	uint32_t x, y = 0U, r, n;
+	UBYTE *rgb;
+
+	if (rows == 0U)
+		rows = 1U;
+	if (rows > height)
+		rows = height;
+	rgb = (UBYTE *)AllocMem(rows * row_bytes, MEMF_ANY);
+	if (!rgb)
+		return 0;
+	if (zz9k_alloc_surface(ctx, width, height, format,
+	                       ZZ9K_SURFACE_FLAG_ARM_LOCAL,
+	                       &surface) != ZZ9K_STATUS_OK) {
+		FreeMem(rgb, rows * row_bytes);
+		return 0;
+	}
+	if (zz9k_alloc_surface(ctx, width, rows, format, 0U,
+	                       &band) == ZZ9K_STATUS_OK) {
+		for (; y < height; y += n) {
+			struct pdtBlitPixelArray pixels;
+			ZZ9KSurfaceCopyDesc copy;
+
+			n = height - y < rows ? height - y : rows;
+			memset(&pixels, 0, sizeof(pixels));
+			pixels.MethodID = PDTM_READPIXELARRAY;
+			pixels.pbpa_PixelData = rgb;
+			pixels.pbpa_PixelFormat = PBPAFMT_RGB;
+			pixels.pbpa_PixelArrayMod = row_bytes;
+			pixels.pbpa_Top = y;
+			pixels.pbpa_Width = width;
+			pixels.pbpa_Height = n;
+			if (!DoMethodA(object, (Msg)&pixels))
+				break;
+			for (r = 0; r < n; ++r) {
+				const UBYTE *from = rgb + r * row_bytes;
+				volatile uint32_t *to = (volatile uint32_t *)
+					((volatile UBYTE *)band.data + r * band.pitch);
+
+				/* BGRA in memory, stored as one big-endian word. */
+				for (x = 0; x < width; ++x, from += 3)
+					to[x] = ((uint32_t)from[2] << 24) |
+					        ((uint32_t)from[1] << 16) |
+					        ((uint32_t)from[0] << 8) | 0xffU;
+			}
+			copy = (ZZ9KSurfaceCopyDesc){
+				.src_surface = band.handle,
+				.dst_surface = surface.handle,
+				.dst_y = y,
+				.width = width,
+				.height = n,
+			};
+			if (zz9k_copy_surface(ctx, &copy) != ZZ9K_STATUS_OK)
+				break;
+		}
+		zz9k_free_surface(ctx, band.handle);
+	}
+	FreeMem(rgb, rows * row_bytes);
+	if (y < height) {
+		zz9k_free_surface(ctx, surface.handle);
+		return 0;
+	}
+	image->surface = surface;
+	image->surface_allocated = 1;
+	return 1;
+}
+
+int zz9k_view_datatype_load(ZZ9KContext *ctx, const ZZ9KSurface *framebuffer,
+                            ZZ9KImageWindow *ui, const char *path,
                             ZZ9KPictureViewerImage *image)
 {
 	ZZ9KViewDatatype *datatype;
@@ -100,8 +213,9 @@ int zz9k_view_datatype_load(ZZ9KImageWindow *ui, const char *path,
 	struct BitMapHeader *header = 0;
 	PLANEPTR mask = 0;
 	struct gpLayout layout;
+	int card;
 
-	if (!ui || !ui->screen || !path || !image)
+	if (!framebuffer || !ui || !ui->screen || !path || !image)
 		return 0;
 
 	library = OpenLibrary((CONST_STRPTR)"datatypes.library", 39L);
@@ -126,6 +240,7 @@ int zz9k_view_datatype_load(ZZ9KImageWindow *ui, const char *path,
 		datatype->obtained_pen :
 		FindColor(datatype->colormap, 0UL, 0UL, 0UL, -1L));
 
+	card = zz9k_view_datatype_card_draws(ctx, framebuffer, ui->screen);
 	datatype->object = NewDTObject(
 		(APTR)path,
 		DTA_SourceType, DTST_FILE,
@@ -134,7 +249,8 @@ int zz9k_view_datatype_load(ZZ9KImageWindow *ui, const char *path,
 		PDTA_Remap, TRUE,
 		PDTA_DestMode, PMODE_V43,
 		PDTA_UseFriendBitMap, TRUE,
-		PDTA_FreeSourceBitMap, TRUE,
+		/* PDTM_READPIXELARRAY may need the source of an indexed picture. */
+		PDTA_FreeSourceBitMap, card ? FALSE : TRUE,
 		TAG_END);
 	if (!datatype->object) {
 		printf("zz9k-view: no picture datatype could load '%s' "
@@ -178,6 +294,10 @@ int zz9k_view_datatype_load(ZZ9KImageWindow *ui, const char *path,
 	image->width = header->bmh_Width;
 	image->height = header->bmh_Height;
 	image->datatype = datatype;
+	if (card && zz9k_view_datatype_opaque(datatype->object, header, mask) &&
+	    !zz9k_view_datatype_upload(ctx, datatype->object, image))
+		printf("zz9k-view: cannot copy '%s' to the card, drawing it in "
+		       "software\n", path);
 	return 1;
 }
 
