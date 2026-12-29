@@ -10,6 +10,13 @@
 #include "sdk_scale_step.h"
 #include <string.h>
 
+/* SDK_SURFACE_NO_NEON builds the scalar reference on ARM, for comparison. */
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && \
+	!defined(SDK_SURFACE_NO_NEON)
+#include <arm_neon.h>
+#define SURFACE_NEON 1
+#endif
+
 uint32_t sdk_surface_format_bytes(uint32_t format)
 {
 	switch (format) {
@@ -232,6 +239,88 @@ static uint8_t bilinear_channel(uint8_t p00, uint8_t p10,
 		ix * iy, wx * iy, ix * wy, wx * wy);
 }
 
+#ifdef SURFACE_NEON
+/* Blend all four channels, rounding just once as in bilinear_channel(). */
+static inline uint16x4_t bilinear_pixel_neon(const uint8_t *top,
+                                             const uint8_t *bottom,
+                                             uint32_t pos, uint32_t wy)
+{
+	uint32_t offset = (pos >> 8) * 4U;
+	uint32_t wx = pos & 0xffU;
+	uint8x8_t upper = vld1_u8(top + offset);
+	uint8x8_t lower = vld1_u8(bottom + offset);
+	/* upper * 256 + (lower - upper) * wy: the difference wraps, but the
+	 * result is exact in 0..65280. */
+	uint16x8_t columns = vmlaq_n_u16(vshll_n_u8(upper, 8),
+	                                 vsubl_u8(lower, upper),
+	                                 (uint16_t)wy);
+	uint32x4_t sum = vmull_n_u16(vget_low_u16(columns),
+	                             (uint16_t)(256U - wx));
+
+	sum = vmlal_n_u16(sum, vget_high_u16(columns), (uint16_t)wx);
+	return vrshrn_n_u32(sum, 16);
+}
+
+/* Pack two BGRA pixels in framebuffer byte order without moving each
+ * channel back to the ARM core. */
+static inline void store_rgb_pair(uint8_t *dst, uint8x8_t bgra,
+                                  uint32_t format)
+{
+	uint32x2_t c = vreinterpret_u32_u8(bgra);
+	uint32x2_t red = vand_u32(c, vdup_n_u32(0xf80000U));
+	uint32x2_t green;
+	uint32x2_t rgb;
+	uint8x8_t bytes;
+
+	if (format == SDK_SURFACE_FORMAT_RGB565) {
+		green = vand_u32(c, vdup_n_u32(0xfc00U));
+		rgb = vorr_u32(vshr_n_u32(red, 8), vshr_n_u32(green, 5));
+	} else {
+		green = vand_u32(c, vdup_n_u32(0xf800U));
+		rgb = vorr_u32(vshr_n_u32(red, 9), vshr_n_u32(green, 6));
+	}
+	rgb = vorr_u32(rgb, vand_u32(vshr_n_u32(c, 3), vdup_n_u32(31U)));
+	bytes = vrev16_u8(vreinterpret_u8_u16(vmovn_u32(vcombine_u32(rgb, rgb))));
+	if (((uintptr_t)dst & 3U) == 0U)
+		vst1_lane_u32((uint32_t *)(void *)dst, vreinterpret_u32_u8(bytes), 0);
+	else
+		memcpy(dst, &bytes, 4U);
+}
+
+/* Return the number of pixels written. Leave a lone pixel or a sample
+ * lacking a right neighbour to the scalar loop with its original phase.
+ * A zero conversion format preserves all four channels in source order. */
+static inline uint32_t bilinear_pairs_neon(
+	uint8_t *dst, const uint8_t *top, const uint8_t *bottom,
+	uint32_t src_width, uint32_t count, struct coord_step *col,
+	uint32_t wy, uint32_t convert_to)
+{
+	uint32_t x;
+
+	for (x = 0; x + 1U < count; x += 2U) {
+		struct coord_step next = *col;
+		uint32_t a = next.pos;
+		uint32_t b;
+		uint8x8_t pixels;
+
+		coord_step_next(&next);
+		b = next.pos;
+		if ((a >> 8) + 1U >= src_width || (b >> 8) + 1U >= src_width)
+			break;
+		coord_step_next(&next);
+		*col = next;
+		pixels = vmovn_u16(vcombine_u16(
+			bilinear_pixel_neon(top, bottom, a, wy),
+			bilinear_pixel_neon(top, bottom, b, wy)));
+		if (convert_to)
+			store_rgb_pair(dst + x * 2U, pixels, convert_to);
+		else
+			vst1_u8(dst + x * 4U, pixels);
+	}
+	return x;
+}
+#endif
+
 static void scale_nearest_rect_clipped(uint8_t *dst, uint32_t dst_pitch,
                                        const uint8_t *src,
                                        uint32_t src_pitch,
@@ -336,7 +425,16 @@ static void scale_bilinear_4byte_rect_clipped(
 		if ((sy0 - src_y + 1U) < src_rect_height)
 			sy1 = sy0 + 1U;
 
-		for (x = 0; x < clip_width; x++) {
+		x = 0U;
+#ifdef SURFACE_NEON
+		/* Preserve single-pixel traversal for in-place draws. */
+		if (src != dst)
+			x = bilinear_pairs_neon(
+				dst_row, src + sy0 * src_pitch + src_x * 4U,
+				src + sy1 * src_pitch + src_x * 4U,
+				src_rect_width, clip_width, &col, wy, 0U);
+#endif
+		for (; x < clip_width; x++) {
 			uint32_t sx_fp = col.pos;
 			uint32_t sx0 = src_x + (sx_fp >> 8);
 			uint32_t sx1 = sx0;
@@ -435,7 +533,15 @@ static void scale_bgra_to_rgb555_rgb565_rect_clipped(
 		}
 		coord_step_next(&row);
 
-		for (x = 0U; x < clip_width; x++) {
+		x = 0U;
+#ifdef SURFACE_NEON
+		if (filter == SDK_SCALE_BILINEAR && src != dst)
+			x = bilinear_pairs_neon(
+				dst_row, src + sy0 * src_pitch + src_x * 4U,
+				src + sy1 * src_pitch + src_x * 4U,
+				src_rect_width, clip_width, &col, wy, dst_format);
+#endif
+		for (; x < clip_width; x++) {
 			uint8_t *dst_pixel = dst_row + (x * 2U);
 			uint8_t b;
 			uint8_t g;
