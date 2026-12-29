@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026, Dimitris Panokostas / BlitterStudio
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Generate the classic AmigaOS icons for ZZPlay and ZZView.
+"""Generate ZZPlay and ZZView GlowIcons and the classic ZZPlay project icon.
 
-The .info files are committed binaries, so this script exists to make them
-reproducible and reviewable: run it and the committed bytes must come back
-identical. It emits plain OS 1.x/3.x DiskObject icons (no NewIcon/GlowIcon
-chunk) because those render on every system these tools support.
-
-Layout reference: struct DiskObject (78 bytes) followed, in order, by the
-optional DrawerData, the render Image, the select Image, do_DefaultTool,
-do_ToolTypes and do_ToolWindow bodies.
+The application icons carry two planar fallback images before the IFF ICON
+extension, so older systems can still display them. Edit the colour images
+in amiga/icons/*.xpm. The project template stays a classic DiskObject.
 
 Usage: python3 scripts/make-workbench-icons.py [output-directory]
 """
@@ -18,6 +13,11 @@ Usage: python3 scripts/make-workbench-icons.py [output-directory]
 import os
 import struct
 import sys
+from pathlib import Path
+
+from glowicon import glowicon
+
+ARTWORK = Path(__file__).resolve().parents[1] / "amiga" / "icons"
 
 WIDTH = 46
 HEIGHT = 46
@@ -130,13 +130,13 @@ def image_struct(data_present=True):
     )
 
 
-def gadget(highlight):
+def gadget(application):
     return struct.pack(
         ">IhhhhHHHIIIIIhI",
         0,                    # ga_Next
         0, 0,                 # ga_LeftEdge, ga_TopEdge
         WIDTH, HEIGHT,        # ga_Width, ga_Height
-        GFLG_GADGIMAGE | highlight,
+        GFLG_GADGIMAGE | (GFLG_GADGHIMAGE if application else 0),
         GACT_RELVERIFY,
         GTYP_BOOLGADGET,
         1,                    # ga_GadgetRender: non-zero marker
@@ -145,7 +145,7 @@ def gadget(highlight):
         0,                    # ga_MutualExclude
         0,                    # ga_SpecialInfo
         0,                    # ga_GadgetID
-        0,                    # ga_UserData
+        int(application),     # ga_UserData: WB_DISKREVISION for colour icons
     )
 
 
@@ -162,9 +162,9 @@ def tooltypes_body(entries):
     return out
 
 
-def disk_object(icon_type, default_tool, tooltypes, stack, highlight):
+def disk_object(icon_type, default_tool, tooltypes, stack):
     body = struct.pack(">HH", 0xE310, 1)
-    body += gadget(highlight)
+    body += gadget(icon_type == WB_TOOL)
     body += struct.pack(">BB", icon_type, 0)
     body += struct.pack(">I", 1 if default_tool else 0)
     body += struct.pack(">I", 1 if tooltypes else 0)
@@ -180,9 +180,7 @@ def disk_object(icon_type, default_tool, tooltypes, stack, highlight):
 def build(motif, icon_type, default_tool, tooltypes, stack):
     normal = to_planes(draw(motif, selected=False))
     select = to_planes(draw(motif, selected=True))
-    # Keep ZZPlay's original complement highlighting.
-    highlight = GFLG_GADGHIMAGE if motif is picture_motif else 0
-    out = disk_object(icon_type, default_tool, tooltypes, stack, highlight)
+    out = disk_object(icon_type, default_tool, tooltypes, stack)
     out += image_struct() + normal
     out += image_struct() + select
     if default_tool:
@@ -221,14 +219,16 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     targets = [
         ("zzplay.info", play_motif, WB_TOOL, None,
-         ZZPLAY_TOOLTYPES, ZZPLAY_STACK_BYTES),
+         ZZPLAY_TOOLTYPES, ZZPLAY_STACK_BYTES, "ZZPlay.xpm"),
         ("zzplay-project.info", play_motif, WB_PROJECT, "ZZPlay",
-         ZZPLAY_TOOLTYPES, ZZPLAY_STACK_BYTES),
+         ZZPLAY_TOOLTYPES, ZZPLAY_STACK_BYTES, None),
         ("ZZView.info", picture_motif, WB_TOOL, None,
-         None, ZZVIEW_STACK_BYTES),
+         None, ZZVIEW_STACK_BYTES, "ZZView.xpm"),
     ]
-    for name, motif, icon_type, default_tool, tooltypes, stack in targets:
+    for name, motif, icon_type, default_tool, tooltypes, stack, artwork in targets:
         data = build(motif, icon_type, default_tool, tooltypes, stack)
+        if artwork:
+            data += glowicon(ARTWORK / artwork)
         path = os.path.join(out_dir, name)
         with open(path, "wb") as handle:
             handle.write(data)

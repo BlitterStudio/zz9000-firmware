@@ -98,6 +98,33 @@ static long skip_string(long offset)
   return offset + 4L + (long)length;
 }
 
+/* The IFF form starts immediately after the classic images and ToolTypes. */
+static int check_glowicon(long offset)
+{
+  int state;
+  if (offset + 26L > icon_length ||
+      memcmp(icon + offset, "FORM", 4) != 0 ||
+      be32(offset + 4) != (unsigned long)(icon_length - offset - 8) ||
+      memcmp(icon + offset + 8, "ICONFACE", 8) != 0 ||
+      be32(offset + 16) != 6 ||
+      icon[offset + 20] + 1 != ICON_WIDTH || icon[offset + 21] + 1 != ICON_HEIGHT)
+    return 0;
+  offset += 26;
+  for (state = 0; state < 2; state++) {
+    long size;
+    if (offset + 18 > icon_length || memcmp(icon + offset, "IMAG", 4) != 0)
+      return 0;
+    size = (long)be32(offset + 4);
+    if (size != 10L + ICON_WIDTH * ICON_HEIGHT + 3L * (icon[offset + 9] + 1) ||
+        (icon[offset + 10] & 3) != 3 ||
+        be16(offset + 14) + 1 != ICON_WIDTH * ICON_HEIGHT ||
+        be16(offset + 16) + 1 != 3U * (icon[offset + 9] + 1))
+      return 0;
+    offset += 8 + size + (size & 1);
+  }
+  return offset == icon_length;
+}
+
 static int check(const char *path, int expect_type, int player)
 {
   long offset;
@@ -190,7 +217,7 @@ static int check(const char *path, int expect_type, int player)
       offset = next;
     }
   }
-  if (offset != icon_length) return 25;
+  if (type == WB_TOOL ? !check_glowicon(offset) : offset != icon_length) return 25;
   free(icon);
   icon = 0;
   return 0;

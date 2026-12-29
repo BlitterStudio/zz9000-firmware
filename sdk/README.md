@@ -115,8 +115,8 @@ The generated `build/package/amigaos3` tree contains:
 - `Libs/zz9k.library`, `Libs/aar.library` and `Libs/mpega.library`
 - `C/` command-line tools, including `zz9k-services`, `zz9k-jpeg`,
   `zz9k-png`, `zz9k-app-echo-test`, `zz9k-app-ringtest`, and the diagnostics
-- `C/ZZView` and `C/ZZView.info`, the picture viewer and its Workbench icon
-- `C/ZZPlay`, the media player, with its service modules in
+- `C/ZZView` and `C/ZZView.info`, the picture viewer and its GlowIcon
+- `C/ZZPlay` and `C/ZZPlay.info`, the media player and its GlowIcon, with service modules in
   `C/Providers/` (`radio.zzprov` for internet radio, `plex.zzprov` for Plex
   Media Server)
 - `Classes/DataTypes/zz9k-picture.datatype` and
