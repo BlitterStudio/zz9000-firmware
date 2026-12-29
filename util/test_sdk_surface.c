@@ -586,6 +586,55 @@ static int test_scale_nearest_clipped_matches_floor_mapping(void)
 	return 0;
 }
 
+/* The firmware flushes exactly this area after a clipped scale. */
+static int test_intersect_rect_bounds_clipped_writes(void)
+{
+	static const struct {
+		const char *label;
+		uint32_t dst[4];
+		uint32_t clip[4];
+		int meets;
+		uint32_t written[4];
+	} cases[] = {
+		{ "partial", { 10U, 20U, 100U, 50U }, { 0U, 0U, 40U, 30U },
+		  1, { 10U, 20U, 30U, 10U } },
+		{ "band", { 0U, 0U, 828U, 526U }, { 0U, 96U, 828U, 96U },
+		  1, { 0U, 96U, 828U, 96U } },
+		{ "strip", { 0U, 0U, 828U, 526U }, { 796U, 0U, 64U, 600U },
+		  1, { 796U, 0U, 32U, 526U } },
+		{ "disjoint", { 0U, 0U, 4U, 4U }, { 6U, 6U, 2U, 2U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "touching", { 0U, 0U, 4U, 4U }, { 4U, 0U, 2U, 4U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "empty clip", { 0U, 0U, 4U, 4U }, { 1U, 1U, 0U, 2U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "32-bit overflow", { 0xfffffff0U, 0U, 0x20U, 4U },
+		  { 0xfffffff8U, 1U, 0xffffffffU, 0xffffffffU },
+		  1, { 0xfffffff8U, 1U, 0x18U, 3U } }
+	};
+	uint32_t i;
+
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint32_t out[4] = { 0U, 0U, 0U, 0U };
+		int meets = sdk_surface_intersect_rect(
+			cases[i].dst[0], cases[i].dst[1],
+			cases[i].dst[2], cases[i].dst[3],
+			cases[i].clip[0], cases[i].clip[1],
+			cases[i].clip[2], cases[i].clip[3],
+			&out[0], &out[1], &out[2], &out[3]);
+
+		if (meets != cases[i].meets ||
+		    memcmp(out, cases[i].written, sizeof(out)) != 0) {
+			printf("intersect: %s gave %d %u,%u %ux%u\n",
+			       cases[i].label, meets,
+			       out[0], out[1], out[2], out[3]);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 int main(void)
 {
 	int result;
@@ -613,6 +662,10 @@ int main(void)
 	result = test_scale_nearest_clipped_matches_floor_mapping();
 	if (result)
 		return 110 + result;
+
+	result = test_intersect_rect_bounds_clipped_writes();
+	if (result)
+		return 130 + result;
 
 	return 0;
 }
