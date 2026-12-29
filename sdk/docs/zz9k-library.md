@@ -763,6 +763,11 @@ of the same format; either side can be the framebuffer handle. Check
 `ZZ9K_CAP_SURFACE_OPS` or the surface service descriptor before using these
 operations.
 
+When you copy or scale from the live framebuffer to a separate surface,
+the ARM reads the pixels left by earlier RTG draws without changing the
+screen. This also applies to clipped scaling. You do not need to wait
+for vertical blank before taking a snapshot.
+
 Surface format names give the memory byte order at increasing addresses. The
 native 32-bit RTG framebuffer format is `ZZ9K_SURFACE_FORMAT_BGRA8888`, the
 BGRA mode the Picasso96 driver advertises. ARGB and RGBA are valid offscreen

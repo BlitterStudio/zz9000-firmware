@@ -1954,6 +1954,11 @@ static void prepare_surface_for_arm_read(const struct SDKSurface *surface)
 {
 	if (!surface || surface_is_arm_local(surface))
 		return;
+	/* The blitter and Zorro ACP share the live framebuffer with us.
+	 * Until vblank the only current pixels may be in dirty cache lines.
+	 * Invalidating them would undo draws even outside the source rect. */
+	if (surface->handle == SDK_SURFACE_HANDLE_FRAMEBUFFER)
+		return;
 	Xil_DCacheInvalidateRange((INTPTR)surface->address, surface->length);
 }
 
@@ -6841,10 +6846,8 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 		/* Rebuild just enough of the two surfaces for the shared cache
 		 * helpers; geometry was resolved and validated on core 0 at
 		 * enqueue time (scale_defer_eligible/scale_pack_params).
-		 * ARM-local surfaces never arrive here (excluded from deferral:
-		 * their no-invalidate contract is single-core), so the rebuilt
-		 * surfaces carry no ARM_LOCAL flag and the invalidate/flush
-		 * below always run for real. */
+		 * Framebuffer and ARM-local operations stay on core 0, so
+		 * neither the framebuffer handle nor ARM_LOCAL is needed here. */
 		memset(&src, 0, sizeof(src));
 		memset(&dst, 0, sizeof(dst));
 		src.address = p->src_addr;
