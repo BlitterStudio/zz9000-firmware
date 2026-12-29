@@ -56,7 +56,8 @@ LIBCFLAGS="$CFLAGS -Iamiga/include"
 STACKCFLAGS="$LIBCFLAGS -Wstack-usage=4000"
 AARFLAGS="-Iamiga/src -Ibuild/stage -I/aar/client/src -I/aar/client/include -I/aar/include"
 
-m68k-amigaos-gcc $CFLAGS -Iamiga/include -c host/src/zz9k_host.c -o build/m68k/zz9k_host.o
+# Exercise standalone client startup under vamos without relying on -fcommon.
+m68k-amigaos-gcc $CFLAGS -fno-common -Iamiga/include -c host/src/zz9k_host.c -o build/m68k/zz9k_host.o
 m68k-amigaos-gcc $CFLAGS -Iamiga/include -DZZ9K_HOST_LIBRARY_BUILD=1 \
   -c host/src/zz9k_host.c -o build/m68k/zz9k_host_library.o
 m68k-amigaos-gcc $STACKCFLAGS -c amiga/src/zz9k_library.c -o build/m68k/zz9k_library.o

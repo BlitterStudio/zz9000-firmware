@@ -31,6 +31,11 @@ m68k-amigaos-gcc -fcommon -noixemul -Os -s \
   -o build/zz9k-library-demo
 ```
 
+If you compile `host/src/zz9k_host.c` into your program, GCC's default
+`-fno-common` works. Recompile that file when updating an older SDK.
+An old object built without `-fcommon` can prevent libnix from opening
+`dos.library` and crash the program before `main()`.
+
 The repository build scripts, `scripts/build-m68k-amigaos.sh` and `scripts/build-m68k-amigaos.ps1`, also build the demo:
 
 ```powershell
