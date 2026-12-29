@@ -569,7 +569,15 @@ The work of `glTexSubImage2D` follows its rectangle:
   the texels generated from it). RasterIX's copy of each generated level gets
   only those texels too, at any size: an update that falls in the last column
   or row of an odd level, which the next level leaves out, stops there.
-- RasterIX's copy of a texture stored at its own size gets the rectangle.
+- For a 2D texture stored at its own size with only level 0 and no framebuffer
+  data, RasterIX can wait until the next draw to copy the rectangle from the
+  CPU renderer. It joins updates when the enclosing rectangle costs no more
+  texels than the two updates separately. Otherwise it copies the first
+  rectangle before keeping the second. Before writing part of the texture
+  directly from card memory, RasterIX copies any pending rectangle to the
+  pages. A full replacement skips that copy. Both card writes finish during
+  the call. Deleting other textures or growing the texture pool preserves
+  pending updates.
 - [Tiles](#textures-above-256-texels) get the rectangle.
 - A texture stored at another size than defined (a size above 256 or not a
   power of two, a cube face included) is only marked. The next draw that reads
@@ -1060,8 +1068,8 @@ copy-on-write: a sub-image of any level, and a full upload of any level above
 0 (level 0 already replaced the texture). This holds for a 2D texture and for
 a face alike. The texture is copied before it is written, or the queue is
 drained when no spare pages hold a copy, and that draw keeps the image it was
-recorded with. A reduced image is written, and so copied, when a draw catches
-it up.
+recorded with. For a deferred rectangle or a reduced image, that copy
+happens when a draw needs the updated image.
 
 A cube map follows the `GL_REPLACE` rule for RGB textures described under
 RasterIX flat shading and REPLACE alpha: the CPU keeps the fragment alpha for

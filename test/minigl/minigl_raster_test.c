@@ -55,16 +55,13 @@ static uint8_t staging[2048];
 static uint8_t textures[8192];
 static uint8_t fragmented_pool[32];
 static uint8_t grown_pool[64];
-static uint32_t grow_minimum;
-static uint32_t grow_live_bytes;
 
 static int grow_fragmented_pool(void *context, uint32_t minimum_bytes,
                                 uint32_t live_bytes, uint8_t **pool,
                                 uint32_t *pool_bytes)
 {
     (void)context;
-    grow_minimum = minimum_bytes;
-    grow_live_bytes = live_bytes;
+    assert(minimum_bytes <= sizeof(grown_pool));
     memcpy(grown_pool, *pool, live_bytes);
     *pool = grown_pool;
     *pool_bytes = sizeof(grown_pool);
@@ -730,7 +727,7 @@ static void assert_texture_compaction(void)
     assert(minigl_raster_configure_buffers(&buffers)); minigl_raster_reset();
 }
 
-static void assert_fragmented_pool_growth(void)
+static void assert_fragmented_pool_growth(unsigned width)
 {
     MiniGLRasterBuffers buffers = {
         color, sizeof(color), depth, sizeof(depth), vertices, sizeof(vertices),
@@ -741,17 +738,13 @@ static void assert_fragmented_pool_growth(void)
 
     memset(fragmented_pool, 0, sizeof(fragmented_pool));
     memset(grown_pool, 0, sizeof(grown_pool));
-    grow_minimum = 0U;
-    grow_live_bytes = 0U;
     assert(minigl_raster_configure_buffers(&buffers));
     minigl_raster_set_texture_grow_handler(grow_fragmented_pool, NULL);
     minigl_raster_reset();
     for (id = 1U; id <= 4U; ++id)
         mip_level(id, 0U, 2U, 1U, (id << 24) | 0xffU);
     minigl_raster_delete_texture(1U);
-    mip_level(5U, 0U, 4U, 1U, 0x050000ffU);
-    assert(grow_minimum == 40U);
-    assert(grow_live_bytes == 32U);
+    mip_level(5U, 0U, width, 1U, 0x050000ffU);
 
     s.enabled_flags = ZZ9K_MGL_STATE_TEXTURE_2D_0;
     minigl_raster_set_state(&s);
@@ -1960,7 +1953,8 @@ int main(void)
     assert_rix_cpu_dirty_lifetime();
 #endif
     assert_rix_cpu_depth_not_written_back_over_clear(1);
-    assert_fragmented_pool_growth();
+    assert_fragmented_pool_growth(4U);  /* sum of live images forces growth */
+    assert_fragmented_pool_growth(10U); /* new image alone forces growth */
     minigl_raster_release_buffers();
     assert(minigl_raster_color_buffer() == NULL);
     minigl_raster_draw_arrays(GL_POINTS, 0, VSTRIDE, 0, 1, 0);

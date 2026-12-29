@@ -8548,6 +8548,44 @@ static void span_context_end(mw_ctx *c)
     minigl_raster_set_rix_platform(NULL);
 }
 
+/* Reuse the wire buffer before the draw. The second band wins the overlap. */
+static void test_dirty_texture_bands(void)
+{
+    static const struct span_case top = { 0x1907U, 64, 64, 0, 0, 64, 12, 0 };
+    static const struct span_case next = { 0x1907U, 64, 64, 0, 8, 64, 8, 0 };
+    static const struct span_case corner = { 0x1907U, 64, 64, 63, 63, 1, 1, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c = span_context(&platform, 0U);
+
+    span_define(c, top.internal, top.width, top.height);
+    s_tex_cleans = s_tex_clean_bytes = 0;
+    span_apply(c, &top, 0);
+    span_apply(c, &next, 0);
+    assert(s_tex_cleans == 0U);
+    assert(span_copy_texel(0, 8) == span_texel(span_pixel(2U, 0, 0)));
+    span_draw(c);
+    assert(minigl_raster_draws_hardware() == 1U);
+    assert(s_tex_cleans == 1U && s_tex_clean_bytes == 64U * 16U * 2U);
+    for (unsigned y = 0; y < 64U; ++y) {
+        const uint8_t *at = s_mock.tex_pool + y * 128U;
+        unsigned row = y >= 8 && y < 16 ? y - 8 : y;
+        assert((at[0] | at[1] << 8) == span_pixel(y < 16 ? 2 : 1, 0, row));
+    }
+    span_submit(c, MW_PRESENT, 0U);
+    span_context_end(c);
+
+    c = span_context(&platform, 0U);
+    span_define(c, top.internal, top.width, top.height);
+    s_tex_clean_bytes = 0;
+    span_apply(c, &top, 0);
+    span_apply(c, &corner, 0);
+    assert(s_tex_clean_bytes == 64U * 12U * 2U);
+    span_draw(c);
+    assert(s_tex_clean_bytes == 64U * 12U * 2U + 2U);
+    span_context_end(c);
+    printf("PASS: test_dirty_texture_bands\n");
+}
+
 /* A full-level span of a plain RGB texture writes the RasterIX pages alone.
  * The RGBA8 copies follow when something reads them. */
 static void test_card_span_writes_pages_first(void)
@@ -9021,6 +9059,7 @@ static void test_update_work_follows_rectangle(void)
             s_refresh_bytes = 0U;
             minigl_platform_test_set_refresh_hook(count_refresh);
             span_apply(c, k, by_span);
+            minigl_raster_test_refresh_textures();
             minigl_platform_test_set_refresh_hook(NULL);
             cleans = s_mock.cache_cleans - cleans;
             bytes = s_mock.clean_bytes - bytes;
@@ -9124,9 +9163,11 @@ static void test_large_texture_update_work(void)
              * 256 x 256 chain) that the draw before still holds. */
             if (after_update.texels_examined != 32U * 32U || after_update.texels_resampled != 0U ||
                 after_update.tiles_dropped != 0U || after_update.tile_levels_filled != 0U ||
-                after_update.bytes_written > (w == 256U ? 87U * 2048U + 2048U : 65U * 2048U) ||
+                after_update.bytes_written + after_draw.bytes_written >
+                    (w == 256U ? 87U : 65U) * 2048U ||
                 after_draw.texels_examined != 0U || after_draw.texels_resampled != 0U ||
-                after_draw.bytes_written != 0U || after_draw.tile_levels_filled != 0U) {
+                (w == 256U ? after_update.bytes_written : after_draw.bytes_written) != 0U ||
+                after_draw.tile_levels_filled != 0U) {
                 fprintf(stderr, "%ux%u %s update: %llu examined %llu resampled %llu bytes "
                         "%u dropped %u filled | draw: %llu examined %llu resampled %llu bytes "
                         "%u filled\n", w, h, queued ? "queued" : "idle",
@@ -9570,6 +9611,86 @@ static uint16_t a1_page_texel(const MiniGLRixTexture *entry, uint32_t index)
     return (uint16_t)(texel[0] | (texel[1] << 8));
 }
 
+/* Free the first allocation, then grow the CPU pool while the second
+ * texture still has an update that its next draw must read from the pool. */
+static void test_dirty_band_survives_pool_growth(void)
+{
+    static const struct span_case band = { 0x1907U, 64, 64, 0, 8, 64, 8, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c = span_context(&platform, 0U);
+    uint32_t first = SPAN_TEX + 1U;
+
+    s_span_tex = first;
+    span_define(c, band.internal, band.width, band.height);
+    s_span_tex = first - 1U;
+    span_define(c, band.internal, band.width, band.height);
+    mw_put_be32(s_span_packet + 24, first);
+    span_submit(c, MW_TEXTURE_DELETE, 4U);
+    span_apply(c, &band, 0);
+    uint32_t capacity = c->texture_pool_bytes;
+    assert(minigl_raster_upload_rgba8(first + 1U, 0, 3072, 2048, NULL, 1));
+    assert(c->texture_pool_bytes > capacity);
+    span_draw(c);
+    assert(minigl_raster_draws_hardware() == 1U);
+    const MiniGLRixTexture *entry = a1_entry(SPAN_TEX, 1U);
+    assert(entry && a1_page_texel(entry, 8U * 64U) == span_pixel(2, 0, 0));
+    assert(span_copy_texel(0, 0) == span_texel(span_pixel(1, 0, 0)));
+    span_context_end(c);
+    printf("PASS: test_dirty_band_survives_pool_growth\n");
+}
+
+/* A partial card write after a wire update must still go directly to the
+ * pages, and the draw recorded before either update keeps its old image. */
+static void test_card_span_after_dirty_band(void)
+{
+    static const struct span_case band = { 0x1907U, 64, 64, 0, 8, 64, 8, 0 };
+    static const struct span_case patch = { 0x1907U, 64, 64, 4, 12, 8, 8, 0 };
+    static const struct span_case whole = { 0x1907U, 64, 64, 0, 0, 64, 64, 0 };
+    MiniGLRixPlatform platform;
+    mw_ctx *c = span_context(&platform, 0U);
+
+    span_define(c, band.internal, band.width, band.height);
+    span_draw(c);
+    const MiniGLRixTexture *old = a1_entry(SPAN_TEX, 1U);
+    assert(old && old->pin_count);
+    span_apply(c, &band, 0);
+    span_apply(c, &patch, 1);
+    const mw_texture *t = mw_texmgr_peek(&c->texmgr, SPAN_TEX);
+    assert(t && t->card_w == patch.w && t->card_h == patch.h);
+    memset(s_span_source, 0, sizeof(s_span_source));
+    span_draw(c);
+    assert(minigl_raster_draws_hardware() == 2U);
+    const MiniGLRixTexture *current = a1_entry(SPAN_TEX, 1U);
+    assert(current && current != old && old->pin_count);
+    t = mw_texmgr_find(&c->texmgr, SPAN_TEX);
+    for (unsigned y = 0; y < 64; ++y)
+        for (unsigned x = 0; x < 64; ++x) {
+            unsigned i = y * 64 + x;
+            uint16_t pixel = span_pixel(1, x, y);
+            assert(a1_page_texel(old, i) == pixel);
+            if (y >= 8 && y < 16)
+                pixel = span_pixel(2, x, y - 8);
+            if (x >= 4 && x < 12 && y >= 12 && y < 20)
+                pixel = span_pixel(2, x - 4, y - 12);
+            assert(a1_page_texel(current, i) == pixel);
+            assert(t->pixels[0][i] == span_texel(pixel));
+            assert(span_copy_texel(x, y) == span_texel(pixel));
+        }
+    span_context_end(c);
+
+    c = span_context(&platform, 0U);
+    span_define(c, band.internal, band.width, band.height);
+    s_tex_clean_bytes = 0;
+    span_apply(c, &band, 0);
+    span_apply(c, &whole, 1);
+    span_draw(c);
+    assert(s_tex_clean_bytes == 64U * 64U * 2U);
+    current = a1_entry(SPAN_TEX, 1U);
+    assert(current && a1_page_texel(current, 8U * 64U) == span_pixel(2, 0, 8));
+    span_context_end(c);
+    printf("PASS: test_card_span_after_dirty_band\n");
+}
+
 /* R5 G5 B5 A1 of an RRGGBBAA word; alpha is one from 128 up. */
 static uint16_t a1_expect(uint32_t p)
 {
@@ -9957,6 +10078,10 @@ static void test_rgb5_a1_card_span(void)
 
     span_define(c, 0x8057U, 64U, 64U);
     span_apply(c, &whole, 1);
+    /* The caller can already reuse the buffer, even before the draw. */
+    memset(s_span_source, 0, sizeof(s_span_source));
+    span_draw(c);
+    assert(minigl_raster_draws_hardware() == 1U);
     entry = a1_entry(SPAN_TEX, 1U);
     assert(entry != NULL && entry->format == RIX_TEXTURE_RGBA5551);
     for (y = 0U; y < 64U; ++y)
@@ -10171,6 +10296,9 @@ int main(void)
     test_texel_la88();
     test_rasterix_gl13_conformance_replay();
     test_card_span_cleans_pages_in_one_range();
+    test_dirty_texture_bands();
+    test_card_span_after_dirty_band();
+    test_dirty_band_survives_pool_growth();
     test_card_span_writes_pages_first();
     test_card_span_copies_follow_the_pages();
     test_card_span_survives_losing_the_pages();
