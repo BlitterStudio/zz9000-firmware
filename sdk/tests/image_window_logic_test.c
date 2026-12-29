@@ -94,6 +94,23 @@ int main(void)
 		return 1;
 	}
 
+	/* A pan exposes a narrow strip at the side of the window. Submit it
+	 * together when small, but keep long strips in bounded chunks. */
+	area = (ZZ9KFbRect){816, 42, 32, 526};
+	if (zz9k_image_window_count_scale_slices(&area) != 1U) {
+		printf("split a small pan across multiple requests\n");
+		return 80;
+	}
+	area.h = 1080;
+	if (zz9k_image_window_count_scale_slices(&area) != 2U) {
+		printf("did not bound the work for a tall pan\n");
+		return 81;
+	}
+	area.w = 0;
+	if (zz9k_image_window_count_scale_slices(&area) != 0U) {
+		printf("tried to scale a zero-width strip\n");
+		return 82;
+	}
 	area.x = 50U;
 	area.y = 40U;
 	area.w = 240U;

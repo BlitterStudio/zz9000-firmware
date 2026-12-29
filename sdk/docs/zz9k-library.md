@@ -841,7 +841,9 @@ opcode count and the filter-specific service flags.
 clipped-scale support. Use them for datatype and window redraws: they keep
 the full image-to-window mapping and can restrict writes to the current clip
 rectangle. The default slice size, `ZZ9K_IMAGE_SCALE_DEFAULT_SLICE_ROWS`, is
-96 destination rows.
+96 destination rows. The SDK picture tools group more rows in one request
+for narrow clips. For example, panning sideways by 32 screen pixels in a
+526-pixel-high view needs only one scale request for the exposed strip.
 
 `zz9k-scaletest` tests both paths on hardware:
 

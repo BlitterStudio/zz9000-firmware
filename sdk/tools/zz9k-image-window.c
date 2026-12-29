@@ -33,9 +33,13 @@ static void zz9k_image_window_from_rect(const ZZ9KRect *source,
 	target->h = source->h;
 }
 
-uint32_t zz9k_image_window_scale_slice_rows(void)
+static uint32_t zz9k_image_window_scale_slice_rows(uint32_t width)
 {
-	return ZZ9K_IMAGE_WINDOW_SCALE_SLICE_ROWS;
+	/* A tall strip exposed by a horizontal pan needn't pay for a mailbox
+	 * round trip every 96 rows. Keep its work per request no larger than
+	 * one 192-pixel-wide band. Wider redraws retain the usual row limit. */
+	const uint32_t rows = ZZ9K_IMAGE_WINDOW_SCALE_SLICE_ROWS;
+	return width && width < 192U ? (192U * rows) / width : rows;
 }
 
 uint32_t zz9k_image_window_count_scale_slices(
@@ -47,7 +51,7 @@ uint32_t zz9k_image_window_count_scale_slices(
 		return 0U;
 	zz9k_image_window_to_rect(clip_rect, &rect);
 	return zz9k_image_count_scale_slices(
-		&rect, zz9k_image_window_scale_slice_rows());
+		&rect, zz9k_image_window_scale_slice_rows(clip_rect->w));
 }
 
 static int zz9k_image_window_rect_extents(const ZZ9KFbRect *rect,
@@ -398,9 +402,7 @@ int zz9k_image_window_scale_sliced(
 		return ZZ9K_STATUS_BAD_REQUEST;
 	}
 
-	slice_rows = zz9k_image_window_scale_slice_rows();
-	if (slice_rows == 0U)
-		return ZZ9K_STATUS_BAD_REQUEST;
+	slice_rows = zz9k_image_window_scale_slice_rows(clip_rect->w);
 
 	end_y = clip_rect->y + clip_rect->h;
 	for (y = clip_rect->y; y < end_y;) {

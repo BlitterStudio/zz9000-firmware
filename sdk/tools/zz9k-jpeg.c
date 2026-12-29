@@ -660,11 +660,6 @@ static int zz9k_jpeg_scale_needs_clip(
 	return !zz9k_jpeg_rect_contains(clip_rect, draw_rect);
 }
 
-static uint32_t zz9k_jpeg_scale_slice_rows(void)
-{
-	return zz9k_image_window_scale_slice_rows();
-}
-
 static uint32_t zz9k_jpeg_count_scale_slices(const ZZ9KFbRect *clip_rect)
 {
 	return zz9k_image_window_count_scale_slices(clip_rect);
@@ -1234,7 +1229,8 @@ static int zz9k_jpeg_render_source_to_area(
 	const ZZ9KJpegWindow *ui,
 	const ZZ9KFbRect *area,
 	uint32_t filter,
-	ZZ9KJpegFramebufferBackup *backup)
+	ZZ9KJpegFramebufferBackup *backup,
+	uint32_t *slice_count)
 {
 	ZZ9KSurfaceFillDesc fill;
 	ZZ9KFbRect clips[ZZ9K_IMAGE_WINDOW_MAX_VISIBLE_CLIPS];
@@ -1293,6 +1289,8 @@ static int zz9k_jpeg_render_source_to_area(
 			&draw_rect, &clips[i], filter);
 		if (status != ZZ9K_STATUS_OK)
 			return status;
+		if (slice_count)
+			*slice_count += zz9k_jpeg_count_scale_slices(&clips[i]);
 	}
 
 	return ZZ9K_STATUS_OK;
@@ -1309,6 +1307,7 @@ static int zz9k_jpeg_show_decoded_surface(
 {
 	ZZ9KJpegWindow ui;
 	uint32_t filter;
+	uint32_t slice_count = 0;
 	uint32_t tick;
 	int status;
 	int rc = 1;
@@ -1325,7 +1324,7 @@ static int zz9k_jpeg_show_decoded_surface(
 	                                         source, source_width,
 	                                         source_height, &ui,
 	                                         &ui.inner,
-	                                         filter, backup);
+	                                         filter, backup, &slice_count);
 	if (status != ZZ9K_STATUS_OK) {
 		printf("zz9k-jpeg: framebuffer scale failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
@@ -1336,13 +1335,13 @@ static int zz9k_jpeg_show_decoded_surface(
 		printf("zz9k-jpeg: showing until close%s, %lu scale slices\n",
 		       filter == ZZ9K_SCALE_BILINEAR ? " using bilinear scale" :
 		                                       " using nearest scale",
-		       (unsigned long)zz9k_jpeg_count_scale_slices(&ui.inner));
+		       (unsigned long)slice_count);
 	} else {
 		printf("zz9k-jpeg: showing for %lu ticks%s, %lu scale slices\n",
 		       (unsigned long)jpeg_input->framebuffer_hold_ticks,
 		       filter == ZZ9K_SCALE_BILINEAR ? " using bilinear scale" :
 		                                       " using nearest scale",
-		       (unsigned long)zz9k_jpeg_count_scale_slices(&ui.inner));
+		       (unsigned long)slice_count);
 	}
 	tick = 0U;
 	while (!zz9k_image_window_loop_done(jpeg_input->view_framebuffer,
@@ -1365,7 +1364,7 @@ static int zz9k_jpeg_show_decoded_surface(
 			status = zz9k_jpeg_render_source_to_area(
 				ctx, framebuffer, jpeg_input, source,
 				source_width, source_height, &ui, &ui.inner,
-				filter, backup);
+				filter, backup, NULL);
 			if (status != ZZ9K_STATUS_OK) {
 				printf("zz9k-jpeg: framebuffer rescale failed: "
 				       "%s (%d)\n",
