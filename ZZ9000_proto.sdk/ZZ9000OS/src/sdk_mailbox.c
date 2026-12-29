@@ -2008,6 +2008,24 @@ static void flush_surface_rect(const struct SDKSurface *surface,
 	}
 }
 
+/* A clipped operation writes only where the destination and clip rects meet. */
+static void flush_surface_rect_clipped(const struct SDKSurface *surface,
+                                       uint32_t dst_x, uint32_t dst_y,
+                                       uint32_t dst_w, uint32_t dst_h,
+                                       uint32_t clip_x, uint32_t clip_y,
+                                       uint32_t clip_w, uint32_t clip_h)
+{
+	uint32_t x;
+	uint32_t y;
+	uint32_t width;
+	uint32_t height;
+
+	if (sdk_surface_intersect_rect(dst_x, dst_y, dst_w, dst_h,
+	                               clip_x, clip_y, clip_w, clip_h,
+	                               &x, &y, &width, &height))
+		flush_surface_rect(surface, x, y, width, height);
+}
+
 static int surface_live(const struct SDKSurface *surface)
 {
 	uint32_t min_row;
@@ -3035,7 +3053,8 @@ static uint16_t handle_scale_image_clipped(
 		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
 	}
 	scheduler_shared()->tasks_on_core0++;   /* offload-class op run inline */
-	flush_surface_rect(&dst, dst_x, dst_y, dst_w, dst_h);
+	flush_surface_rect_clipped(&dst, dst_x, dst_y, dst_w, dst_h,
+	                           clip_x, clip_y, clip_w, clip_h);
 
 	return complete_status(req, comp, SDK_STATUS_OK);
 }
@@ -6864,8 +6883,14 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 		*result_len = 0;
 		if (!ok)
 			return SDK_STATUS_BAD_REQUEST;
-		flush_surface_rect(&dst, p->dst_x, p->dst_y,
-		                   p->dst_rw, p->dst_rh);
+		if (d->opcode == SDK_OP_SCALE_IMAGE_CLIPPED) {
+			flush_surface_rect_clipped(
+			    &dst, p->dst_x, p->dst_y, p->dst_rw, p->dst_rh,
+			    p->clip_x, p->clip_y, p->clip_rw, p->clip_rh);
+		} else {
+			flush_surface_rect(&dst, p->dst_x, p->dst_y,
+			                   p->dst_rw, p->dst_rh);
+		}
 		return SDK_STATUS_OK;
 	}
 	case SDK_OP_DECODE_JPEG: {

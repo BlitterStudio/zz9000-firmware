@@ -58,11 +58,11 @@ static int surface_rect_valid(uint32_t width, uint32_t height,
 	return 1;
 }
 
-static int intersect_rect(uint32_t ax, uint32_t ay, uint32_t aw,
-                          uint32_t ah, uint32_t bx, uint32_t by,
-                          uint32_t bw, uint32_t bh, uint32_t *out_x,
-                          uint32_t *out_y, uint32_t *out_w,
-                          uint32_t *out_h)
+int sdk_surface_intersect_rect(uint32_t ax, uint32_t ay, uint32_t aw,
+                               uint32_t ah, uint32_t bx, uint32_t by,
+                               uint32_t bw, uint32_t bh, uint32_t *out_x,
+                               uint32_t *out_y, uint32_t *out_w,
+                               uint32_t *out_h)
 {
 	uint64_t ax2;
 	uint64_t ay2;
@@ -609,9 +609,10 @@ int sdk_surface_scale_rect_clipped(
 		return 0;
 	}
 
-	if (!intersect_rect(dst_x, dst_y, dst_rect_width, dst_rect_height,
-	                    clip_x, clip_y, clip_width, clip_height,
-	                    &visible_x, &visible_y, &visible_w, &visible_h)) {
+	if (!sdk_surface_intersect_rect(
+		    dst_x, dst_y, dst_rect_width, dst_rect_height,
+		    clip_x, clip_y, clip_width, clip_height,
+		    &visible_x, &visible_y, &visible_w, &visible_h)) {
 		return 1;
 	}
 	if (!surface_rect_valid(dst_width, dst_height, dst_pitch,
@@ -721,9 +722,10 @@ int sdk_surface_scale_rect_formats_clipped(
 	    clip_width == 0U || clip_height == 0U) {
 		return 0;
 	}
-	if (!intersect_rect(dst_x, dst_y, dst_rect_width, dst_rect_height,
-	                    clip_x, clip_y, clip_width, clip_height,
-	                    &visible_x, &visible_y, &visible_w, &visible_h)) {
+	if (!sdk_surface_intersect_rect(
+		    dst_x, dst_y, dst_rect_width, dst_rect_height,
+		    clip_x, clip_y, clip_width, clip_height,
+		    &visible_x, &visible_y, &visible_w, &visible_h)) {
 		return 1;
 	}
 	if (!surface_rect_valid(dst_width, dst_height, dst_pitch, dst_bytes,
