@@ -13,6 +13,15 @@
 
 #include <stdint.h>
 
+/* Only one playback engine owns timer.device (and TimerBase) at a time. */
+struct ZZPlayTimer {
+  struct MsgPort *port;
+  struct timerequest *request;
+};
+
+int zzplay_timer_open(struct ZZPlayTimer *timer);
+void zzplay_timer_close(struct ZZPlayTimer *timer);
+
 /* What an engine run ended with. The application loop consumes any
  * controller request itself (that is how STOP/QUIT/NEXT/... are routed),
  * so these only distinguish "ran to its own end" from "a request ended

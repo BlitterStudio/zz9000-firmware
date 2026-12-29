@@ -57,6 +57,17 @@ uint64_t zzplay_audio_clock_pts(const ZZPlayAudioClock *clock,
 uint64_t zzplay_audio_clock_presentation_pts(
     const ZZPlayAudioClock *clock, uint64_t origin_pts);
 
+/* Public MHI has no played-frame counter. Start each pass with a zeroed
+ * clock and sample the Amiga E-clock after the driver starts playing. */
+typedef struct ZZPlayMHIClock {
+  uint64_t last_ticks;
+  uint64_t playing_ticks;
+  int started;
+} ZZPlayMHIClock;
+
+uint32_t zzplay_mhi_elapsed_ms(ZZPlayMHIClock *clock, uint64_t ticks,
+                               uint32_t hz, int paused, uint32_t base_ms);
+
 /* Card output clock. The transmitter is 48 kHz stereo S16; one played
  * frame is one DMA sample, not a source frame and not a file byte.
  * `written_frames` is what has been committed to the transmitter,

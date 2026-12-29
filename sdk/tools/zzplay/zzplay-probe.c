@@ -2,6 +2,7 @@
 
 #include "zzplay-probe.h"
 
+#include "zz9k/abi.h"
 #include "zz9k/image.h"
 #include "../../common/mpeg_ts.h"
 /* Shared with the sound DataType so both claim exactly the same files. */
@@ -91,23 +92,38 @@ int zzplay_probe_mp3_frame(const uint8_t *data,
   return info->frame_bytes >= 4U;
 }
 
-/* True when the Layer III frame at `data` carries a Xing or Info header
- * after its side information instead of audio. */
-static int zzplay_mp3_is_info_frame(const uint8_t *data, size_t length,
-                                    const ZZPlayMP3Info *frame)
+/* Read only within the first frame and the probe. Return true for a
+ * Xing/Info frame so the caller can skip its non-audio bitrate. */
+static int zzplay_mp3_vbr_header(const uint8_t *data, size_t length,
+                                 ZZPlayMP3Info *frame)
 {
-  size_t side;
+  size_t tag;
+  uint32_t count = 0U;
+  int is_info = 0;
 
   if (frame->mpeg_version == 1U) {
-    side = frame->channels == 1U ? 17U : 32U;
+    tag = 4U + (frame->channels == 1U ? 17U : 32U);
   } else {
-    side = frame->channels == 1U ? 9U : 17U;
+    tag = 4U + (frame->channels == 1U ? 9U : 17U);
   }
-  if (length < 4U + side + 4U) {
-    return 0;
+  if (length >= tag + 4U &&
+      (memcmp(data + tag, "Xing", 4U) == 0 ||
+       memcmp(data + tag, "Info", 4U) == 0)) {
+    is_info = 1;
+    /* Four flag bytes; bit 0 says the frame count follows them. */
+    if (length >= tag + 12U && (data[tag + 7U] & 1U) != 0U) {
+      count = zz9k_get_be32(data + tag + 8U);
+    }
+  } else if (length >= 36U + 18U && memcmp(data + 36U, "VBRI", 4U) == 0 &&
+             data[40] == 0U && data[41] == 1U) {
+    /* Version 1: ID, version, delay, quality (two bytes each after the
+     * ID), byte count, frame count. */
+    count = zz9k_get_be32(data + 36U + 14U);
   }
-  data += 4U + side;
-  return memcmp(data, "Xing", 4U) == 0 || memcmp(data, "Info", 4U) == 0;
+  if (count != UINT32_MAX) {
+    frame->frame_count = count;
+  }
+  return is_info;
 }
 
 int zzplay_probe_mp3(const uint8_t *data,
@@ -135,6 +151,7 @@ int zzplay_probe_mp3(const uint8_t *data,
   for (; offset + 4U <= length; offset++) {
     ZZPlayMP3Info candidate;
     ZZPlayMP3Info next;
+    size_t in_frame;
     int have_next = 0;
 
     if (!zzplay_probe_mp3_frame(data + offset, length - offset,
@@ -151,11 +168,15 @@ int zzplay_probe_mp3(const uint8_t *data,
       }
       have_next = 1;
     }
+    in_frame = length - offset;
+    if (in_frame > candidate.frame_bytes) {
+      in_frame = candidate.frame_bytes;
+    }
     /* A Xing or Info frame (VBR encoders, and streams converted on the
      * fly) is coded at whatever bitrate fits the header, often 32 kbps;
      * the first audio frame says what the stream carries. */
-    if (have_next && zzplay_mp3_is_info_frame(data + offset, length - offset,
-                                              &candidate)) {
+    if (zzplay_mp3_vbr_header(data + offset, in_frame, &candidate) &&
+        have_next) {
       candidate.bitrate_kbps = next.bitrate_kbps;
     }
     *info = candidate;

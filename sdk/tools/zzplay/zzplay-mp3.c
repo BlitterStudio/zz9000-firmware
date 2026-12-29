@@ -14,6 +14,8 @@
 #include "zzplay-mpega.h"
 #include "zzplay-mp3-transport.h"
 
+#include <devices/timer.h>
+#include <proto/timer.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,7 +29,9 @@ typedef struct ZZPlayMHIBridge {
   /* offset/base_ms are the seek restart point. With mhizz9000 the
    * displayed time comes from the card output clock, anchored at
    * clock_origin when the pass starts, so a tag or a VBR header cannot
-   * move it. Other drivers play elsewhere and keep the byte estimate. */
+   * move it. Other drivers use time spent playing. */
+  struct ZZPlayTimer timer;
+  ZZPlayMHIClock fallback;
   uint64_t offset;
   uint32_t base_ms;
   uint64_t clock_origin;
@@ -48,23 +52,26 @@ static int zzplay_mp3_mhi_stop_thunk(void *user)
     return 0;
   }
   ctl = bridge->engine->ctl;
-  /* Runs once per driver poll: this is where the MHI path pumps the GUI,
-   * reports its position and applies live controls. */
+  /* Sample after any modal work, while sink->paused still describes
+   * the interval just spent in the pump. */
   zzplay_codec_pump(bridge->engine);
   {
-    uint32_t elapsed_ms = 0U;
+    uint32_t elapsed_ms;
 
-    if (zzplay_output_clock_elapsed(bridge->ctx, &bridge->clock_origin,
+    if (!bridge->fallback.started &&
+        zzplay_output_clock_elapsed(bridge->ctx, &bridge->clock_origin,
                                     &bridge->clock_armed, bridge->base_ms,
                                     &elapsed_ms)) {
       zzplay_controller_set_position(ctl, elapsed_ms, 1);
-    } else if (bridge->engine->info->bitrate_kbps != 0U) {
-      zzplay_controller_set_position(
-          ctl,
-          bridge->base_ms +
-              (uint32_t)((bridge->sink->input_bytes * 8ULL) /
-                         bridge->engine->info->bitrate_kbps),
-          0);
+    } else if (!bridge->clock_armed &&
+               (bridge->timer.request || zzplay_timer_open(&bridge->timer))) {
+      struct EClockVal now;
+      uint32_t hz = ReadEClock(&now);
+      uint64_t ticks = ((uint64_t)now.ev_hi << 32) | now.ev_lo;
+
+      elapsed_ms = zzplay_mhi_elapsed_ms(&bridge->fallback, ticks, hz,
+                                         bridge->sink->paused, bridge->base_ms);
+      zzplay_controller_set_position(ctl, elapsed_ms, 0);
     }
   }
   if (zzplay_controller_take_volume(ctl, &volume)) {
@@ -79,7 +86,6 @@ static int zzplay_mp3_mhi_stop_thunk(void *user)
         bridge->engine->audio_start, bridge->engine->audio_end,
         bridge->engine->total_ms, seek_ms);
     bridge->base_ms = seek_ms;
-    bridge->clock_armed = 0;
     bridge->seek_restart = 1;
     return 1;
   }
@@ -158,6 +164,8 @@ static ZZPlayEngineResult zzplay_mp3_mhi(ZZPlayCodecEngine *engine,
       goto done;
     }
     bridge.seek_restart = 0;
+    bridge.clock_armed = 0;
+    bridge.fallback = (ZZPlayMHIClock){0};
     status = zzplay_mhi_play_file(
         &sink, file, zzplay_mp3_mhi_stop_thunk,
         zzplay_mp3_mhi_paused_thunk, &bridge);
@@ -188,7 +196,6 @@ static ZZPlayEngineResult zzplay_mp3_mhi(ZZPlayCodecEngine *engine,
       }
       bridge.offset = engine->audio_start;
       bridge.base_ms = 0U;
-      bridge.clock_armed = 0;
       completed++;
       continue;
     }
@@ -200,6 +207,9 @@ static ZZPlayEngineResult zzplay_mp3_mhi(ZZPlayCodecEngine *engine,
 
 done:
   zzplay_mhi_release(&sink);
+  if (bridge.timer.request) {
+    zzplay_timer_close(&bridge.timer);
+  }
   if (bridge.ctx) {
     zz9k_close(bridge.ctx);
   }
@@ -268,8 +278,7 @@ ZZPlayEngineResult zzplay_mp3_run(const ZZPlayEngineRun *run)
                          ? run->file_size - run->trailer_bytes
                          : engine.audio_start;
   engine.total_ms = zzplay_mp3_duration_ms(
-      engine.audio_end - engine.audio_start,
-      engine.info->bitrate_kbps);
+      engine.audio_end - engine.audio_start, engine.info);
   zzplay_controller_set_duration(run->ctl, engine.total_ms);
   zzplay_controller_set_capabilities(run->ctl, run->source_seekable, 0, 0);
   {

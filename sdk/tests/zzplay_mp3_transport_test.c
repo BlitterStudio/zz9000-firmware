@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "zzplay-mp3-transport.h"
+#include "zzplay-probe.h"
 
 #include <stdio.h>
 
@@ -31,19 +32,29 @@ static void check_u64(const char *what, uint64_t got, uint64_t want)
 
 static void test_duration(void)
 {
-  /* Unknown bitrate means unknown duration, never a division by zero. */
-  check_u32("duration no bitrate", zzplay_mp3_duration_ms(5000000U, 0U),
+  ZZPlayMP3Info info = {0};
+
+  check_u32("duration no bitrate", zzplay_mp3_duration_ms(5000000U, &info),
             0U);
-  /* bytes * 8 / kbps is milliseconds directly: a 128 kbps CBR stream of
-   * 128000 audio bytes lasts exactly 8 s. */
-  check_u32("duration 128k", zzplay_mp3_duration_ms(128000U, 128U),
-            8000U);
-  check_u32("duration 1s", zzplay_mp3_duration_ms(32000U, 256U), 1000U);
-  /* An empty payload is a zero duration, not a stray tick. */
-  check_u32("duration empty", zzplay_mp3_duration_ms(0U, 128U), 0U);
-  /* Implausibly large inputs saturate instead of wrapping the cast. */
+  info.bitrate_kbps = 128U;
+  check_u32("duration 128k", zzplay_mp3_duration_ms(128000U, &info), 8000U);
+  check_u32("duration empty", zzplay_mp3_duration_ms(0U, &info), 0U);
+  info.bitrate_kbps = 1U;
   check_u32("duration saturates",
-            zzplay_mp3_duration_ms(0xffffffffULL, 1U), 0xffffffffU);
+            zzplay_mp3_duration_ms(0xffffffffULL, &info), 0xffffffffU);
+
+  /* The first audio frame can be much quieter than the rest of the file. */
+  info.bitrate_kbps = 32U;
+  info.frame_count = 1225U;
+  info.sample_rate = 44100U;
+  info.mpeg_version = 1U;
+  check_u32("MPEG-1 VBR", zzplay_mp3_duration_ms(768000U, &info), 32000U);
+  info.mpeg_version = 2U;
+  info.sample_rate = 22050U;
+  check_u32("MPEG-2 VBR", zzplay_mp3_duration_ms(256000U, &info), 32000U);
+  info.mpeg_version = 25U;
+  info.sample_rate = 11025U;
+  check_u32("MPEG-2.5 VBR", zzplay_mp3_duration_ms(0U, &info), 64000U);
 }
 
 static void test_seek_offset(void)

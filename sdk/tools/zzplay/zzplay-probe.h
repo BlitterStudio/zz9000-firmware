@@ -41,6 +41,9 @@ typedef struct ZZPlayMP3Info {
   uint32_t channels;
   uint32_t bitrate_kbps;
   uint32_t frame_bytes;
+  /* Frames the stream declares in a Xing, Info or VBRI header; 0 when
+   * unknown. Only zzplay_probe_mp3() reads it. */
+  uint32_t frame_count;
   uint8_t mpeg_version;
 } ZZPlayMP3Info;
 

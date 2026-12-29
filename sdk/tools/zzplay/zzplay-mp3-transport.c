@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "zzplay-mp3-transport.h"
+#include "zzplay-probe.h"
 
 uint32_t zzplay_mp3_pcm_ack_batch_bytes(uint32_t pcm_capacity)
 {
@@ -140,17 +141,20 @@ int zzplay_mp3_partial_flush_due(uint32_t unsent_bytes,
 }
 
 uint32_t zzplay_mp3_duration_ms(uint64_t audio_bytes,
-                                uint32_t bitrate_kbps)
+                                const ZZPlayMP3Info *info)
 {
   uint64_t milliseconds;
 
-  if (bitrate_kbps == 0U) {
+  if (info->frame_count != 0U) {
+    uint64_t samples = (uint64_t)info->frame_count *
+                       (info->mpeg_version == 1U ? 1152U : 576U);
+
+    return zzplay_mp3_presented_ms(samples, info->sample_rate, 0U);
+  }
+  if (info->bitrate_kbps == 0U) {
     return 0U;
   }
-  /* bytes * 8 / (kbit/s) gives milliseconds directly; a VBR file makes
-   * this an approximation, which is why a position derived from it is
-   * reported as inexact. */
-  milliseconds = (audio_bytes * 8ULL) / bitrate_kbps;
+  milliseconds = (audio_bytes * 8ULL) / info->bitrate_kbps;
   if (milliseconds > 0xffffffffULL) {
     return 0xffffffffU;
   }
