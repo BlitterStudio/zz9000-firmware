@@ -16,14 +16,21 @@ make -C test/media_gl MINIGL_SDK=/path/to/minigl-sdk
 make -C test/media_gl film      # test.mpg: 640x360, 150 pictures, needs ffmpeg
 ```
 
-`MINIGL_SDK` is a MiniGL client SDK with `minigl-shared-library/include/` and
-`lib/libminigl.a`. It is not part of this repository, so the CI does not build
-the program. Keep the compiler settings in the Makefile: with GCC 16.2 and
-`-O2 -m68060 -m68881` the program reset an A4000/060, and why is not known.
+Set `MINIGL_SDK` to the directory containing `minigl-shared-library/include/`
+and `lib/libminigl.a`, such as
+[RadeonGL's MiniGL 31 SDK](https://github.com/bubbob42/RadeonGL/tree/d09938ded9c5ee4501402117cad811c3a8b8d728/sdk/minigl-31).
+This repository's CI does not include that SDK or build the program.
+
+The Makefile keeps `-fcommon` for older SDKs. Without it, GCC 16 can build
+an older `zz9k_host.c` that prevents libnix from opening `dos.library` and
+crashes before `main()`. With the [SDK fix](https://github.com/BlitterStudio/zz9000-firmware/pull/571),
+`-O2 -m68060 -m68881` also works without `-fcommon`. Use `make -B` when
+changing compiler flags.
 
 ## Running
 
-It needs Zorro III, minigl.library, and firmware with shared-buffer output.
+It needs Zorro III, minigl.library, firmware with shared-buffer output and
+enough Fast RAM for one RGB565 picture.
 Copy the program and the film to `RAM:`, so that no disk is measured.
 
 ```
@@ -50,12 +57,15 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K
 | card: colours | the conversion as the card measured it |
 | copy to fast RAM | `COPY` only |
 | texture updates | all `glTexSubImage2D` calls, and `glFinish` with `SEQ` |
-| draw + swap | the quads and `mglSwitchDisplay`, and `glFinish` with `SEQ` |
-| whole picture | everything for one picture |
+| draw + swap | the quads and `mglSwitchDisplay`, plus `glFinish` on the last picture or every picture with `SEQ` |
+| whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last |
 
-At the end it draws the last picture from card memory and from fast RAM, reads
-both back and counts the bytes that differ. It should be 0. The control, a
-drawing with black textures, must differ, or the comparison says nothing.
+At the end it draws the last picture from card memory and from Fast RAM.
+It draws and reads back black textures before each upload. The two black
+controls must match. The two pictures must also match byte for byte and
+differ from the control.
 
 Return codes: 0 all well, 5 the pictures differ, the check was not possible or
-GL reported an error, 10 this system or file cannot run it, 20 a failure.
+GL reported an error, 10 this system or file cannot run it, 20 a failure
+during playback or cleanup. If the session cannot close, the program leaves
+both buffers allocated because the card may still write to them.

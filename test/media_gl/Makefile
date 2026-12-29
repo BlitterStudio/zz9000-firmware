@@ -7,9 +7,7 @@
 # proto/minigl.h, and lib/libminigl.a. It is not part of this repository, so
 # the CI does not build this program.
 
-# The settings of the SDK tools. Do not change them without a test: built with
-# GCC 16.2 and "-O2 -m68060 -m68881" instead, the program reset the test machine
-# (A4000, 68060). The cause is not known.
+# Keep -fcommon for older copies of zz9k_host.c. See README.md.
 CC         = m68k-amigaos-gcc
 CFLAGS     = -Os -fcommon -noixemul -std=gnu99 -Wall
 MINIGL_SDK =

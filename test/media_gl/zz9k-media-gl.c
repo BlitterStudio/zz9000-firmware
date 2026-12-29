@@ -212,7 +212,7 @@ static int next_picture(int *slot)
 }
 
 /* Waits until the picture is complete in its slot. 0 = it is. */
-static int finish_picture(void)
+static int finish_picture(int slot)
 {
   ZZ9KMediaSessionStatusResult page;
   unsigned long begun = now_us();
@@ -224,11 +224,20 @@ static int finish_picture(void)
     if (status != ZZ9K_STATUS_OK) {
       return failed("status", status);
     }
+    if (page.state == ZZ9K_MEDIA_SESSION_STATE_ERROR) {
+      printf("picture conversion failed\n");
+      return 1;
+    }
     if (now_us() - begun > WAIT_US) {
       printf("a picture was not complete after 2 s\n");
       return 1;
     }
   } while ((page.flags & ZZ9K_MEDIA_OUTPUT_STATUS_PENDING) != 0);
+  if (!(page.flags & ZZ9K_MEDIA_OUTPUT_STATUS_COMPLETE) ||
+      ((page.flags & ZZ9K_MEDIA_OUTPUT_STATUS_SLOT1) != 0) != slot) {
+    printf("no completed picture in slot %d after PRESENT\n", slot);
+    return 1;
+  }
   add_step(WAIT, now_us() - begun);
   add_step(COLOURS, page.value[2]);
   return 0;
@@ -295,7 +304,10 @@ static void draw_picture(void)
   }
 }
 
-static void show_picture(const uint8_t *picture)
+/* Measure from one swap to the next, including startup on the first picture
+ * and the final wait for the renderer on the last. */
+static unsigned long show_picture(const uint8_t *picture, unsigned long since,
+                                  int final)
 {
   unsigned long begun = now_us(), after;
 
@@ -315,10 +327,13 @@ static void show_picture(const uint8_t *picture)
   begun = after;
   draw_picture();
   mglSwitchDisplay();
-  if (in_sequence) {
+  if (in_sequence || final) {
     glFinish();
   }
-  add_step(DRAW, now_us() - begun);
+  after = now_us();
+  add_step(DRAW, after - begun);
+  add_step(WHOLE, after - since);
+  return after;
 }
 
 static int make_textures(void)
@@ -378,11 +393,26 @@ static int check_picture(const uint8_t *picture)
   }
   black = card + SCREEN_BYTES;
   bus = black + SCREEN_BYTES;
-  update_textures(picture);
-  read_screen(card);
+  /* The textures still hold the last frame. Start both uploads from black
+   * so a skipped upload cannot pass by reusing the previous picture. */
   memset(fast_picture, 0, plan.picture_bytes);
   update_textures(fast_picture);
   read_screen(black);
+  /* The unused third readback is still zero from MEMF_CLEAR. */
+  if (memcmp(black, bus, SCREEN_BYTES) != 0) {
+    printf("check: could not set the black control before the card upload\n");
+    FreeVec(card);
+    return -1;
+  }
+  update_textures(picture);
+  read_screen(card);
+  update_textures(fast_picture);
+  read_screen(bus);
+  if (memcmp(black, bus, SCREEN_BYTES) != 0) {
+    printf("check: could not restore black before the Fast RAM upload\n");
+    FreeVec(card);
+    return -1;
+  }
   CopyMem((APTR)picture, fast_picture, plan.picture_bytes);
   update_textures(fast_picture);
   read_screen(bus);
@@ -392,7 +422,7 @@ static int check_picture(const uint8_t *picture)
   printf("check: from card memory and over the bus, %lu of %lu bytes differ "
          "(control, black textures: %lu)\n", wrong, SCREEN_BYTES, control);
   if (control == 0) {
-    printf("check: the last picture is black, so this says nothing\n");
+    printf("check: the card upload did not change the black control\n");
     return -1;
   }
   return wrong == 0;
@@ -475,13 +505,12 @@ static void print_steps(unsigned long shown, unsigned long run_us,
  * 0 = an error. */
 static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
 {
-  unsigned long begun = now_us(), picture_begun;
-  unsigned long decoded = 0, shown = 0;
+  unsigned long since = now_us();
+  unsigned long decoded = 0;
   int slot = 0, status;
 
   *last = -1;
   while (decoded < count && !stop_wanted()) {
-    picture_begun = now_us();
     status = next_picture(&slot);
     if (status > 0) {
       return 0;
@@ -492,34 +521,60 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
     /* Overlapped: the picture before is shown while the card converts this
      * one into the other slot. */
     if (!in_sequence && *last >= 0) {
-      show_picture(slot_data(*last));
-      shown++;
+      since = show_picture(slot_data(*last), since, 0);
     }
-    if (finish_picture() != 0) {
+    if (finish_picture(slot) != 0) {
       return 0;
     }
     if (in_sequence) {
-      show_picture(slot_data(slot));
-      shown++;
+      since = show_picture(slot_data(slot), since, 0);
     }
     *last = slot;
     decoded++;
-    add_step(WHOLE, now_us() - picture_begun);
   }
   if (!in_sequence && *last >= 0) {
-    show_picture(slot_data(*last));
-    shown++;
+    show_picture(slot_data(*last), since, 1);
   }
-  glFinish();
   if (stopped) {
     printf("*** Break\n");
   }
-  if (shown == 0) {
+  if (steps[WHOLE].count == 0) {
     printf("no picture was shown\n");
     return stopped;
   }
-  print_steps(shown, now_us() - begun, info);
+  print_steps(steps[WHOLE].count, steps[WHOLE].sum, info);
   return 1;
+}
+
+static int close_session(void)
+{
+  int status, error = 0;
+
+  if (session) {
+    unsigned long begun = now_us();
+    do {
+      status = zz9k_media_session_close(ctx, session, 0, &result);
+    } while (status == ZZ9K_STATUS_BUSY && now_us() - begun < WAIT_US);
+    if (status != ZZ9K_STATUS_OK) {
+      /* The card may still write to these buffers. */
+      failed("closing the session", status);
+      printf("its buffers stay allocated on the card\n");
+      return 1;
+    }
+  }
+  if (pictures.length) {
+    status = zz9k_free_shared(ctx, pictures.handle);
+    if (status != ZZ9K_STATUS_OK) {
+      error = failed("freeing the picture buffer", status);
+    }
+  }
+  if (input.length) {
+    status = zz9k_free_shared(ctx, input.handle);
+    if (status != ZZ9K_STATUS_OK) {
+      error = failed("freeing the input buffer", status);
+    }
+  }
+  return error;
 }
 
 static int run(ZZ9KMediaOutOptions *options)
@@ -530,7 +585,6 @@ static int run(ZZ9KMediaOutOptions *options)
   uint32_t head_bytes;
   int gl_open = 0, context_open = 0;
   int status, last, picture_right, rc = 20;
-  unsigned long begun;
 
   head_bytes = (uint32_t)fread(film_head, 1, sizeof(film_head), film);
   if (!zz9k_mediaout_is_program_stream(film_head, head_bytes) ||
@@ -568,9 +622,10 @@ static int run(ZZ9KMediaOutOptions *options)
     rc = 10;
     goto done;
   }
-  fast_picture = AllocVec(plan.picture_bytes, MEMF_ANY | MEMF_CLEAR);
+  fast_picture = AllocVec(plan.picture_bytes, MEMF_FAST);
   if (!fast_picture) {
-    printf("no memory\n");
+    printf("not enough Fast RAM for a picture\n");
+    rc = 10;
     goto done;
   }
   if (!open_session(&info)) {
@@ -627,25 +682,8 @@ done:
   if (gl_open) {
     MiniGLClose();
   }
-  if (session) {
-    begun = now_us();
-    do {
-      status = zz9k_media_session_close(ctx, session, 0, &result);
-    } while (status == ZZ9K_STATUS_BUSY && now_us() - begun < WAIT_US);
-    if (status != ZZ9K_STATUS_OK) {
-      /* The card may still write into the buffers: rather lose the memory
-       * until the next reset than hand it to somebody else. */
-      failed("closing the session", status);
-      printf("its buffers stay allocated on the card\n");
-      pictures.handle = 0;
-      input.handle = 0;
-    }
-  }
-  if (pictures.handle) {
-    zz9k_free_shared(ctx, pictures.handle);
-  }
-  if (input.handle) {
-    zz9k_free_shared(ctx, input.handle);
+  if (close_session()) {
+    rc = 20;
   }
   zz9k_close(ctx);
   FreeVec(fast_picture);
