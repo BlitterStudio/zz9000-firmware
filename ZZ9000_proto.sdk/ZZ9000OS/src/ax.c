@@ -27,6 +27,7 @@
 #include "audio_fabric.h"
 #include "memorymap.h"
 #include "xtime_l.h"
+#include "cpu_clock.h"
 #include "math.h"
 
 #define IIC2_DEVICE_ID	XPAR_XIICPS_1_DEVICE_ID
@@ -207,13 +208,16 @@ void bench_poll(void)
 		return;
 	}
 	if (!index) {
-		printf("[probe] begin duplex=%u\n", stage);
+		printf("[probe] begin duplex=%u timer_hz=%lu\n", stage, (unsigned long)cpu_clock_timer_hz());
 		peak = 0;
 		XTime_GetTime(&begin);
 	}
 	XTime_GetTime(&now);
 	int rc = adau_read_burst(0x34, reg[slot], data, len[slot]);
 	XTime_GetTime(&end);
+	if (index == 4 || rc)
+		printf("[probe] timer_hz=%lu len=%u usec=%lu\n", (unsigned long)cpu_clock_timer_hz(),
+			len[slot], (unsigned long)((end-now)*1000000/COUNTS_PER_SECOND));
 	if (end - now > peak) peak = end - now;
 	if (!rc && index < 5)
 		memcpy(reference[slot], data, len[slot]);

@@ -73,20 +73,27 @@
 #include "sdk_smp_lock.h"
 #include "iicps_trace.h"
 
-/* ZZ9000: the polled loops below do not get a completion or NACK on a
- * wedged bus. Leave room for a 40-byte DSP burst at 360 kHz, and longer
- * transfers at boot. Sample the timer periodically, not on every FIFO
- * status read. The wrapped global timer also tracks CPU clock changes. */
+/* ZZ9000: the polled loops may never get completion or NACK on a wedged
+ * bus. Sample the timer periodically, not on every FIFO status read. */
 struct poll_limit {
 	XTime start, ticks;
 	unsigned polls;
 };
 
-static void poll_start(struct poll_limit *limit, s32 bytes)
+static void poll_start(struct poll_limit *limit, u32 base, s32 bytes)
 {
+	/* CPU_1x feeds I2C. At the slowest CPU policy (400 MHz) each
+	 * peripheral clock takes five logical XTime ticks. Allow nine
+	 * SCL cycles per byte including ACK, plus address and 1 ms slack.
+	 * The usual 40-byte bulk transfer still gets the 3 ms minimum. */
+	u32 cr = XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+	u32 a = 1U + ((cr & XIICPS_CR_DIV_A_MASK) >> XIICPS_CR_DIV_A_SHIFT);
+	u32 b = 1U + ((cr & XIICPS_CR_DIV_B_MASK) >> XIICPS_CR_DIV_B_SHIFT);
+	XTime ms = COUNTS_PER_SECOND / 1000U;
+	XTime wire = ((XTime)bytes + 1U) * 9U * 22U * a * b * 5U;
+
 	limit->polls = 0;
-	limit->ticks = (XTime)(COUNTS_PER_SECOND / 1000U) *
-		(3U + 2U * ((u32)bytes / 48U));
+	limit->ticks = wire + ms > 3U * ms ? wire + ms : 3U * ms;
 	XTime_GetTime(&limit->start);
 }
 
@@ -366,7 +373,7 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	BaseAddr = InstancePtr->Config.BaseAddress;
 	InstancePtr->SendBufferPtr = MsgPtr;
 	InstancePtr->SendByteCount = ByteCount;
-	poll_start(&limit, ByteCount);
+	poll_start(&limit, BaseAddr, ByteCount);
 
 	if (((InstancePtr->IsRepeatedStart) != 0) ||
 		((ByteCount > XIICPS_FIFO_DEPTH) != 0U)) {
@@ -495,7 +502,7 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	BaseAddr = InstancePtr->Config.BaseAddress;
 	InstancePtr->RecvBufferPtr = MsgPtr;
 	InstancePtr->RecvByteCount = ByteCountVar;
-	poll_start(&limit, ByteCount);
+	poll_start(&limit, BaseAddr, ByteCount);
 
 	Platform = XGetPlatform_Info();
 
