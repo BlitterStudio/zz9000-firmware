@@ -709,6 +709,8 @@ module MNTZorro_v0_1_S00_AXI
   reg z2_read;
   reg z2_write;
   reg z2_datastrobe_synced;
+  reg z2_write_fast = 0;
+  reg z2addr_ddr_write;
   reg z2addr_in_ram;
   reg z2addr_in_reg;
   reg z2addr_autoconfig;
@@ -1005,6 +1007,9 @@ module MNTZorro_v0_1_S00_AXI
     zdata_in_sync <= zdata_in_sync2;
 
     z2addr_in_ram <= (z2_mapped_addr>=ram_low && z2_mapped_addr<ram_high);
+    // Within the board, only offsets 0x8000 and up go straight to DDR.
+    // Autoconfig aligns the base to 64 KiB.
+    z2addr_ddr_write <= z2_mapped_addr[23:16] != ram_low[23:16] || z2_mapped_addr[15];
     z2addr_in_reg <= (z2_mapped_addr>=reg_low && z2_mapped_addr<reg_high);
 
     // FIXME was 1
@@ -1188,16 +1193,21 @@ module MNTZorro_v0_1_S00_AXI
   // z3_write_fast). A bitstream without it has one path and ignores the bit.
   // Bit 27: slv_reg6[2] and slv_reg6[3] select the early write path and the
   // read-ahead line (see z3_write_early).
+  // Bit 26: on Zorro II slv_reg6[2:1] selects safe (00), fast (01)
+  // or fastest (11) writes. Reads keep the same timing.
 `ifdef ZORRO3
   localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h10000000;
   localparam [31:0] MNTZORRO_CAP_Z3_EARLY       = 32'h08000000;
+  localparam [31:0] MNTZORRO_CAP_Z2_WRITE_PATHS = 32'h00000000;
 `else
   localparam [31:0] MNTZORRO_CAP_Z3_WRITE_PATHS = 32'h00000000;
   localparam [31:0] MNTZORRO_CAP_Z3_EARLY       = 32'h00000000;
+  localparam [31:0] MNTZORRO_CAP_Z2_WRITE_PATHS = 32'h04000000;
 `endif
   localparam [31:0] MNTZORRO_CAPABILITY_VALUE =
       (VCAP_DIAG_VARIANT_FASTRAM_2FE_BASE ? 32'h80000000 : 32'h00000000) |
-      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS | MNTZORRO_CAP_Z3_EARLY;
+      32'h40000000 | 32'h20000000 | MNTZORRO_CAP_Z3_WRITE_PATHS |
+      MNTZORRO_CAP_Z3_EARLY | MNTZORRO_CAP_Z2_WRITE_PATHS;
   // Raw sampler words immediately before the configured horizontal crop.
   // Host-visible direct-register offsets are 0x12e0 and 0x1300..0x13ff.
   localparam [15:0] VCAP_PRE_CROP_PROBE_META = 16'h02e0;
@@ -1469,16 +1479,12 @@ module MNTZorro_v0_1_S00_AXI
   // Do not publish a subsequent request to ARM or issue m00 AR until all
   // previous writes have completed. AW/W can still be pending across reset.
   reg [3:0]  m00_write_outstanding = 0;
-  // On the fast path a Zorro III memory write gets its DTACK when it is
-  // posted. If the fabric reset takes the posted write before its handshake,
+  // On either bus a fast write gets DTACK at or before the post.
+  // If the fabric reset takes the posted write before its handshake,
   // it is posted again when the reset ends; the Zorro cycle may be long over
   // by then. On the safe path the cycle is still waiting for the handshake
   // and posts the write again itself.
-`ifdef ZORRO3
   reg m00_write_lost = 0;
-`else
-  wire m00_write_lost = 1'b0;
-`endif
   wire m00_write_slot_idle = m00_axi_aresetn && !m00_write_lost &&
                              !m00_axi_awvalid_z3 && !m00_axi_wvalid_z3;
   wire m00_writes_drained = m00_write_slot_idle && !m00_write_outstanding;
@@ -2760,6 +2766,7 @@ module MNTZorro_v0_1_S00_AXI
           dataout_z3 <= 0;
           slaven <= 0;
           dtack <= 0;
+          dtack_counter <= 0;
           z_ovr <= 0;
           z_confout <= 0;
           z3_curpic <= 0;
@@ -3147,7 +3154,13 @@ module MNTZorro_v0_1_S00_AXI
               dataout_enable <= 0;
               slaven <= 1;
               z_ovr <= 1;
-              //count_writes <= count_writes + 1;
+              z2_write_fast <= slv_reg6[1];
+              // Only this FSM posts writes. A free slot stays reserved
+              // through the late /UDS and /LDS of this cycle. If busy,
+              // fall back to DTACK at the post, never at the strobe.
+              if (slv_reg6[2:1] == 2'b11 && z2addr_ddr_write &&
+                  m00_write_can_post && !z_reset)
+                dtack <= 1;
               zorro_state <= WAIT_WRITE;
 
             end else begin
@@ -3251,7 +3264,15 @@ module MNTZorro_v0_1_S00_AXI
         // =================
         
         WAIT_WRITE: begin
-          if (z2_datastrobe_synced) begin
+          // An early DTACK stays asserted until after data capture.
+          // Start its normal timeout only in Z2_ENDCYCLE. If /AS went
+          // away without data, do not take the next cycle's strobes.
+          if (!z2_addr_valid) begin
+            dtack <= 0;
+            slaven <= 0;
+            z_ovr <= 0;
+            zorro_state <= Z2_IDLE;
+          end else if (z2_datastrobe_synced) begin
             zorro_write_capture_bytes <= {~znUDS_sync[2],~znLDS_sync[2]}; // FIXME was 1
             zorro_write_capture_data <= zdata_in_sync;
 
@@ -3274,7 +3295,9 @@ module MNTZorro_v0_1_S00_AXI
           end
         end
         WAIT_WRITE_DMA_Z2: begin
-          if (m00_write_can_post && !z_reset) begin
+          // With DTACK already out the slot is ours. Even if the fabric
+          // resets between decode and capture, save the payload for replay.
+          if (dtack || (m00_write_can_post && !z_reset)) begin
             if (last_addr[1])
               m00_axi_wstrb_z3 <= {zorro_write_capture_bytes[0],zorro_write_capture_bytes[1],2'b0};
             else
@@ -3291,7 +3314,13 @@ module MNTZorro_v0_1_S00_AXI
             m00_axi_wdata_z3   <= {zorro_write_capture_data[7:0],zorro_write_capture_data[15:8],zorro_write_capture_data[7:0],zorro_write_capture_data[15:8]};
             m00_axi_awvalid_z3 <= 1;
             m00_axi_wvalid_z3 <= 1;
-            zorro_state <= WAIT_WRITE_DMA_Z2_FINALIZE;
+            if (z2_write_fast) begin
+              if (!m00_axi_aresetn)
+                m00_write_lost <= 1;
+              dtack <= 1;
+              zorro_state <= Z2_ENDCYCLE;
+            end else
+              zorro_state <= WAIT_WRITE_DMA_Z2_FINALIZE;
           end
         end
         WAIT_WRITE_DMA_Z2_FINALIZE: begin
@@ -4296,19 +4325,17 @@ module MNTZorro_v0_1_S00_AXI
       bp_gate_armed <= 0;
     end
 `endif
-`ifdef ZORRO3
     if (!m00_axi_aresetn) begin
-      // not the write of a cycle that still waits for its handshake: that
-      // cycle returns to WAIT_WRITE_DMA_Z3 and posts it again
+      // Safe cycles still wait in FINALIZE and retry the post themselves.
       if ((m00_axi_awvalid_z3 || m00_axi_wvalid_z3) &&
-          zorro_state != WAIT_WRITE_DMA_Z3_FINALIZE)
+          zorro_state != WAIT_WRITE_DMA_Z3_FINALIZE &&
+          zorro_state != WAIT_WRITE_DMA_Z2_FINALIZE)
         m00_write_lost <= 1;
     end else if (m00_write_lost) begin
       m00_axi_awvalid_z3 <= 1;
       m00_axi_wvalid_z3  <= 1;
       m00_write_lost <= 0;
     end
-`endif
     if (!m00_axi_aresetn) begin
       m00_axi_awvalid_z3 <= 0;
       m00_axi_wvalid_z3  <= 0;

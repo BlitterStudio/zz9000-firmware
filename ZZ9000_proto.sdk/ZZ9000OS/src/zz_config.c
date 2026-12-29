@@ -125,6 +125,20 @@ static int parse_onoff(const char *s) {
 	return -1;
 }
 
+/* The words of zorro2_write and zorro3_write, which share their numbers
+ * (enum zz_z2_write, enum zz_z3_write); -1 for anything else. */
+static int parse_write_level(const char *s) {
+	if (token_eq(s, "safe")) return ZZ_Z3_WRITE_SAFE;
+	if (token_eq(s, "fast")) return ZZ_Z3_WRITE_FAST;
+	if (token_eq(s, "fastest")) return ZZ_Z3_WRITE_FASTEST;
+	return -1;
+}
+
+const char *zz_config_write_level_name(uint16_t level) {
+	return level == ZZ_Z3_WRITE_FASTEST ? "fastest" :
+	       level == ZZ_Z3_WRITE_FAST ? "fast" : "safe";
+}
+
 /* Parse a gamma value like "1.8", "0.5" or "2" into hundredths.
  * At most two fraction digits; "1." and "1.805" are rejected.
  * Returns -1 on garbage. */
@@ -455,17 +469,25 @@ static int apply_key(const char *key, const char *value) {
 		cfg.cpu_clock_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "zorro2_write")) {
+		int level = parse_write_level(value);
+		if (level < 0) {
+			cfg.z2_write_invalid = 1;
+			return -1;
+		}
+		cfg.z2_write = (uint16_t)level;
+		cfg.z2_write_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "zorro3_write")) {
-		if (token_eq(value, "fast")) cfg.z3_write = ZZ_Z3_WRITE_FAST;
-		else if (token_eq(value, "safe")) cfg.z3_write = ZZ_Z3_WRITE_SAFE;
-		else if (token_eq(value, "fastest"))
-			cfg.z3_write = ZZ_Z3_WRITE_FASTEST;
-		else {
+		int level = parse_write_level(value);
+		if (level < 0) {
 			/* A line that asks for anything else must not leave
 			 * the card on the fast path. */
 			cfg.z3_write_invalid = 1;
 			return -1;
 		}
+		cfg.z3_write = (uint16_t)level;
 		cfg.z3_write_present = 1;
 		return 0;
 	}
@@ -746,9 +768,11 @@ int zz_config_line_is_audio_key(const char *line, unsigned len) {
 		line[value] != '\n';
 }
 
-/* A zorro3_write line the parser cannot use still asked for something:
- * it must not leave the card on the fast path. */
-static void z3_write_poison(const char *p) {
+/* A zorro2_write or zorro3_write line the parser cannot use still asked for
+ * something: it must not leave the card on an early DTACK. */
+static void zorro_write_poison(const char *p) {
+	if (first_token_is(p, "zorro2_write"))
+		cfg.z2_write_invalid = 1;
 	if (first_token_is(p, "zorro3_write"))
 		cfg.z3_write_invalid = 1;
 }
@@ -791,13 +815,13 @@ int zz_config_parse(const char *text, unsigned len) {
 		if (dropped && first_token_is(p, "fast_ram"))
 			cfg.fast_ram_invalid = 1;
 		if (dropped)
-			z3_write_poison(p);
+			zorro_write_poison(p);
 
 		char *eq = strchr(p, '=');
 		if (!eq) {
 			if (first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
-			z3_write_poison(p);
+			zorro_write_poison(p);
 			cfg_diag("[CFG] line %d: not `key = value`, skipped\n", lineno);
 			continue;
 		}
@@ -814,7 +838,7 @@ int zz_config_parse(const char *text, unsigned len) {
 			if (*p && first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
 			if (*p)
-				z3_write_poison(p);
+				zorro_write_poison(p);
 			cfg_diag("[CFG] line %d: empty key or value, skipped\n", lineno);
 			continue;
 		}
@@ -829,7 +853,7 @@ int zz_config_parse(const char *text, unsigned len) {
 			 * poison rather than skip as a plain unknown key. */
 			if (first_token_is(p, "fast_ram"))
 				cfg.fast_ram_invalid = 1;
-			z3_write_poison(p);
+			zorro_write_poison(p);
 			cfg_diag("[CFG] line %d: unknown key '%s', skipped\n", lineno, p);
 		} else {
 			cfg_diag("[CFG] line %d: bad value '%s' for '%s', skipped\n",
@@ -992,6 +1016,12 @@ int zz_config_load_fastram(uint32_t deadline_ms, int mount_volume) {
 			(sd_boot_deadline_fired != 0U || late))
 		cfg.load_unreadable = 1;
 	return st == ZZ_CFG_LOAD_OK ? 0 : -1;
+}
+
+uint16_t zz_config_z2_write_boot(void) {
+	if (cfg.z2_write_invalid || cfg.truncated)
+		return ZZ_Z2_WRITE_SAFE;
+	return cfg.z2_write;
 }
 
 uint16_t zz_config_z3_write_boot(void) {
@@ -1383,11 +1413,12 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			"performance");
 	/* A line that could not be used boots on the safe path; a
 	 * regenerated file must boot the same way. */
+	if (cfg.z2_write_present || cfg.z2_write_invalid)
+		EMIT("zorro2_write = %s\n",
+			zz_config_write_level_name(zz_config_z2_write_boot()));
 	if (cfg.z3_write_present || cfg.z3_write_invalid)
 		EMIT("zorro3_write = %s\n",
-			cfg.z3_write_invalid ? "safe" :
-			cfg.z3_write == ZZ_Z3_WRITE_FASTEST ? "fastest" :
-			cfg.z3_write == ZZ_Z3_WRITE_FAST ? "fast" : "safe");
+			cfg.z3_write_invalid ? "safe" : zz_config_write_level_name(cfg.z3_write));
 	if (cfg.fast_ram_present)
 		EMIT("fast_ram = %s\n", cfg.fast_ram ? "on" : "off");
 	if (cfg.mac_present)

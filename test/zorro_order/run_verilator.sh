@@ -11,6 +11,11 @@
 #                        consumes waits for earlier m00 write responses
 #   z2_window_write_tb   Zorro II writes to the Ethernet transmit and SD/USB
 #                        windows go to DDR through m00, ahead of the command
+#   z2_write_path_tb     the Zorro II memory write paths, safe, fast and
+#                        early, with 68000 strobe timing: each write once, in
+#                        order and on its byte lanes, when DTACK may come,
+#                        abandoned cycles, AW and W backpressure, Amiga and
+#                        fabric resets, ordering behind posted writes
 #   write_path_tb        the two Zorro III memory write paths of a release
 #                        build, safe and fast: each write once and in order,
 #                        when DTACK may come, fabric resets, and the path
@@ -32,6 +37,8 @@
 #                        selected
 # The Zorro III benches run on both write paths; +Z3_WRITE_FAST selects the
 # fast one.  write_path_tb and bus_speed_tb switch the paths themselves.
+# The Zorro II benches, the Zorro II publication test included, run on all
+# three Zorro II paths; +Z2_WRITE_FAST and +Z2_WRITE_EARLY select two.
 # ZORRO_RTL names another copy of mntzorro.v, to check a test against the
 # RTL it is meant to fail on.  VARIANTS limits the publication test to z3
 # or z2, one RTL copy at a time.  REFERENCE_RTL names a copy of mntzorro.v
@@ -72,8 +79,9 @@ run() {
     }
 }
 
-# the Zorro III memory write paths, as a log name and its plusarg
+# the Zorro III and Zorro II memory write paths, as a log name and its plusarg
 PATHS=(safe: fast:+Z3_WRITE_FAST)
+Z2_PATHS=(safe: fast:+Z2_WRITE_FAST early:+Z2_WRITE_EARLY)
 
 top=axi_order_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.v"
@@ -120,22 +128,37 @@ for variant in ${VARIANTS:-z3 z2}; do
         z2_rtl "$rtl"
     fi
     build "$top" "$dir" "$rtl" "$ROOT/test/zorro_order/$top.sv"
-    run "$dir" "$dir/$variant.log" "$top"
-    grep "^RESULT PASS Z$([ "$variant" = z3 ] && echo 3 || echo 2) command, read and doorbell follow DDR write responses$" \
-        "$dir/$variant.log"
     if [ "$variant" = z3 ]; then
-        run "$dir" "$dir/${variant}_fast.log" "$top" +Z3_WRITE_FAST
-        grep '^RESULT PASS Z3 command, read and doorbell follow DDR write responses$' \
-            "$dir/${variant}_fast.log"
+        paths=("${PATHS[@]}")
+    else
+        paths=("${Z2_PATHS[@]}")
     fi
+    for path in "${paths[@]}"; do
+        name="${path%%:*}"; arg="${path#*:}"
+        run "$dir" "$dir/${variant}_$name.log" "$top" $arg
+        grep "^RESULT PASS Z${variant#z} command, read and doorbell follow DDR write responses$" \
+            "$dir/${variant}_$name.log"
+    done
 done
 
 top=z2_window_write_tb
 z2_rtl "$BUILD/$top/mntzorro_z2.v"
 build "$top" "$BUILD/$top" "$BUILD/$top/mntzorro_z2.v" "$ROOT/test/zorro_order/$top.sv"
-run "$BUILD/$top" "$BUILD/$top/green.log" "$top"
-grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the command$' \
-    "$BUILD/$top/green.log"
+for path in "${Z2_PATHS[@]}"; do
+    name="${path%%:*}"; arg="${path#*:}"
+    run "$BUILD/$top" "$BUILD/$top/green_$name.log" "$top" $arg
+    grep '^RESULT PASS Z2 transmit and SD/USB window writes reach DDR before the command$' \
+        "$BUILD/$top/green_$name.log"
+done
+
+top=z2_write_path_tb
+z2_rtl "$BUILD/$top/mntzorro_z2.v"
+build "$top" "$BUILD/$top" "$BUILD/$top/mntzorro_z2.v" "$ROOT/test/zorro_order/$top.sv"
+for path in "${Z2_PATHS[@]}"; do
+    name="${path%%:*}"; arg="${path#*:}"
+    run "$BUILD/$top" "$BUILD/$top/green_$name.log" "$top" $arg
+    grep "^RESULT PASS z2 $name write path:" "$BUILD/$top/green_$name.log"
+done
 
 top=write_path_tb
 build "$top" "$BUILD/$top" "$RTL" "$ROOT/test/zorro_order/$top.sv"

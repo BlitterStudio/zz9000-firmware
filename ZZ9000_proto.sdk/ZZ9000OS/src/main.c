@@ -1500,14 +1500,32 @@ int main() {
 		       "" : " unsupported by bitstream");
 	}
 
+	{
+		uint32_t reg7 = mntzorro_read(MNTZ_BASE_ADDR, MNTZORRO_REG7);
+
+		if ((reg7 & MNTZORRO_CAP_Z2_WRITE_PATHS) != 0U) {
+			const struct zz_config *cfg = zz_config_get();
+			uint16_t mode = zz_config_z2_write_boot();
+
+			mntzorro_ctrl6 = mntzorro_ctrl6_with_z2_write(
+				mntzorro_ctrl6, reg7, mode);
+			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG6,
+				mntzorro_ctrl6);
+			printf("[CFG] Zorro II memory writes: %s%s\n",
+			       zz_config_write_level_name(mode),
+			       cfg->z2_write_invalid || cfg->truncated ||
+			       cfg->load_unreadable ? " (no valid setting read)" :
+			       cfg->z2_write_present ? "" : " (default)");
+		}
+	}
+
 	if (z3_write_supported()) {
 		const struct zz_config *cfg = zz_config_get();
 		uint16_t mode = zz_config_z3_write_boot();
 
 		z3_write_set(mode);
 		printf("[CFG] Zorro III memory writes: %s%s\n",
-		       z3_write_level == ZZ_Z3_WRITE_FASTEST ? "fastest" :
-		       z3_write_level == ZZ_Z3_WRITE_FAST ? "fast" : "safe",
+		       zz_config_write_level_name(z3_write_level),
 		       mode != z3_write_level ?
 		       " (fastest asked for, this bitstream lacks it)" :
 		       mode == cfg->z3_write && cfg->z3_write_present &&

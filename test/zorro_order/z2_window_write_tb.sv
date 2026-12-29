@@ -5,7 +5,8 @@
  * the 68k put on the bus, and the transmit command reaches the ARM only
  * after the frame's write responses.  Writes below 0x8000 still go to the
  * ARM.  The m00 slave accepts AW and W at once; a byte is in the modelled
- * DDR only once its B has been answered. */
+ * DDR only once its B has been answered.  +Z2_WRITE_FAST and
+ * +Z2_WRITE_EARLY select those write paths (REG6 bits 2:1).  */
 module z2_window_write_tb;
   localparam [31:0] BOARD = 32'h00200000;
   localparam [31:0] RX_WINDOW = 32'h2000, TX_WINDOW = 32'h8000,
@@ -116,7 +117,8 @@ module z2_window_write_tb;
     zd = value; nuds = !upper; nlds = !lower;
     for (t = 0; t < 2000 && !dtack; t = t + 1) clocks(1);
     if (!dtack) $fatal(1, "no DTACK for write %h", offset);
-    @(negedge clk);
+    // the early DTACK comes before the card has read the strobes
+    clocks(14);
     nuds = 1; nlds = 1; nccs = 1;
     drive_a = 0; drive_d = 0;
     clocks(12);
@@ -182,6 +184,8 @@ module z2_window_write_tb;
   initial begin
     clocks(6); resetn = 1;
     clocks(18); configure();
+    if ($test$plusargs("Z2_WRITE_FAST")) arm_write(5'h18, 32'h2);
+    if ($test$plusargs("Z2_WRITE_EARLY")) arm_write(5'h18, 32'h6);
 
     $display("transmit window: an odd-length frame, B withheld, then the send command");
     z_write(TX_WINDOW + 0, 16'h0011, 1, 1);

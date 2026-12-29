@@ -151,7 +151,8 @@ word halves, including the upper half used by Zorro II reads.
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
 | `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
-| `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
+| `zorro2_write` | `safe`, `fast`, `fastest` | [Zorro II write timing](#zorro-ii-write-timing). `safe` is the default. The other levels are experimental and require a bitstream that supports them. |
+| `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Zorro II and older single-path bitstreams ignore it. |
 
 Scanline mode and parity can change live. Save them to keep the setting
 across a reset. Existing `ENV:` variables and `ZZ9000.card` tooltypes take
@@ -187,6 +188,29 @@ Scandoubler save writes the displayed native settings.
 
 See the driver's [Output/Refresh profile table](https://github.com/BlitterStudio/zz9000-drivers#scandoubler-output-and-refresh)
 for supported selector combinations.
+
+## Zorro II write timing
+
+`zorro2_write` applies to the frame buffer and the Ethernet transmit and
+SD/USB windows. It leaves reads and register writes alone.
+
+- `safe` waits until the card's memory port accepts the address and data.
+- `fast` answers as soon as the card queues the write.
+- `fastest` can answer before the data strobes arrive. If the write queue
+  is busy when the card sees the address, it uses `fast` for that write.
+
+To try a level, edit `ZZ9000.CFG` on the SD card and switch the Amiga off
+and on. A warm reset keeps the current level. A missing or invalid setting
+selects `safe`. Older bitstreams ignore the setting. On a supporting
+bitstream the serial console shows the active level after
+`[CFG] Zorro II memory writes:`.
+
+ZZTop 3.3 removes `zorro2_write` when it saves the file. Add the line
+again after a save.
+
+Check the picture and verify copied files against their originals before
+using a faster level for normal work. If you see errors, put the SD card
+in another computer, set `zorro2_write = safe` and power-cycle the Amiga.
 
 ## Zorro III write path
 

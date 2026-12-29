@@ -1446,6 +1446,130 @@ static void test_z3_write_key(void) {
     mock_set_file(NULL);
 }
 
+static void test_z2_write_key(void) {
+    static const struct {
+        const char *line;
+        uint16_t mode;
+    } valid[] = {
+        { "zorro2_write = safe\n", ZZ_Z2_WRITE_SAFE },
+        { "zorro2_write = fast\n", ZZ_Z2_WRITE_FAST },
+        { "zorro2_write = fastest\n", ZZ_Z2_WRITE_FASTEST },
+    };
+    char buf[256];
+
+    /* the numbers are REG6 bits 2:1 */
+    CHECK(ZZ_Z2_WRITE_SAFE == 0 && ZZ_Z2_WRITE_FAST == 1 &&
+          ZZ_Z2_WRITE_FASTEST == 3);
+
+    /* no key: safe, and nothing is written back */
+    zz_config_reset();
+    CHECK(parse_str("int2 = on\n") == 1);
+    CHECK(!zz_config_get()->z2_write_present);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+    CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+    CHECK(strstr(buf, "zorro2_write") == NULL);
+
+    zz_config_reset();
+    CHECK(parse_str("Zorro2_Write = FASTEST # experimental\n") == 1);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FASTEST);
+
+    /* repeated: the last valid line wins */
+    zz_config_reset();
+    CHECK(parse_str("zorro2_write = fastest\nzorro2_write = fast\n") == 2);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FAST);
+
+    /* each bus has its own key */
+    zz_config_reset();
+    CHECK(parse_str("zorro2_write = fastest\nzorro3_write = safe\n") == 2);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FASTEST);
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_SAFE);
+    zz_config_reset();
+    CHECK(parse_str("zorro3_write = fastest\n") == 1);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+    zz_config_reset();
+    CHECK(parse_str("zorro2_write = slow\nzorro3_write = fastest\n") == 1);
+    CHECK(zz_config_z3_write_boot() == ZZ_Z3_WRITE_FASTEST);
+
+    /* a line that cannot be used selects safe, even next to a good one */
+    static const char *const unusable[] = {
+        "zorro2_write = slow\n",
+        "zorro2_write = faster\n",
+        "zorro2_write = fast now\n",
+        "zorro2_write =\n",
+        "zorro2_write\n",
+        "zorro2_write fastest\n",
+        "zorro2_write:fast = on\n",
+        "zorro2_write =                                                  "
+        "                                                                "
+        " fast\n",
+        "zorro2_write = slow\nzorro2_write = fastest\n",
+        "zorro2_write = fastest\nzorro2_write = fas",
+    };
+    for (unsigned i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
+        zz_config_reset();
+        parse_str(unusable[i]);
+        CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+        /* and a file regenerated from it boots the same way */
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, "zorro2_write = safe\n") == 0);
+    }
+
+    /* the audio save's regenerated file keeps the setting */
+    for (unsigned i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        zz_config_reset();
+        CHECK(parse_str(valid[i].line) == 1);
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, valid[i].line) == 0);
+        zz_config_reset();
+        CHECK(parse_str(buf) == 1);
+        CHECK(zz_config_get()->z2_write_present &&
+              zz_config_z2_write_boot() == valid[i].mode);
+    }
+
+    /* what the boot load decides */
+    mock_set_bak_file(NULL);
+    mock_set_mount_result(FR_OK);
+    mock_set_fire_on_mount(0);
+    mock_set_file("zorro2_write = fast\n");
+    CHECK(zz_config_load_fastram(1000, 1) == 0);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FAST);
+    /* the warm reload for Fast RAM keeps the cold boot's decision */
+    mock_set_file("zorro2_write = fastest\n");
+    CHECK(zz_config_fastram_reload_warm(1000) == 0);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FAST);
+    /* the file went missing mid-save: its backup decides */
+    mock_set_file(NULL);
+    mock_set_bak_file("zorro2_write = fastest\n");
+    CHECK(zz_config_load_fastram(1000, 1) == 0);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_FASTEST);
+    mock_set_bak_file(NULL);
+    /* no file, or no card: safe */
+    CHECK(zz_config_load_fastram(1000, 1) == -1);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+    mock_set_file("zorro2_write = fastest\n");
+    mock_set_mount_result(FR_NOT_READY);
+    CHECK(zz_config_load_fastram(1000, 1) == -1);
+    CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+    mock_set_mount_result(FR_OK);
+
+    /* A file at the read limit is only partly read: safe, even after a
+     * fastest line that was. */
+    {
+        static char big[ZZ_CONFIG_MAX_SIZE];
+
+        memset(big, '#', sizeof(big) - 1);
+        big[sizeof(big) - 1] = 0;
+        memcpy(big, "zorro2_write = fastest\n", 23);
+        mock_set_file(big);
+        CHECK(zz_config_load_fastram(1000, 1) == 0);
+        CHECK(zz_config_get()->truncated && zz_config_get()->z2_write_present);
+        CHECK(zz_config_z2_write_boot() == ZZ_Z2_WRITE_SAFE);
+        CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+        CHECK(strcmp(buf, "zorro2_write = safe\n") == 0);
+        mock_set_file(NULL);
+    }
+}
+
 static void test_sample_file_under_budget(void) {
     /* the shipped sample must fit the 4 KiB parse budget and ships
      * fast_ram commented out (fail-closed default) */
@@ -1501,6 +1625,7 @@ int main(void) {
     test_cpu_clock_key();
     test_z3_write_key();
     test_z3_write_select();
+    test_z2_write_key();
     test_sample_file_under_budget();
 
     if (failures) {

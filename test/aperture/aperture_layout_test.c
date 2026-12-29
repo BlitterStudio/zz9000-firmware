@@ -191,16 +191,16 @@ static void test_runtime_ack_gate(void)
 
 /* REG7 carries capability bits above the Z2 aperture size: bits 30 (gamma
  * LUT) and 29 (scan-out format) on every current image, bit 31 (Fast RAM
- * base) on Z3 Fast-RAM images and bit 28 (two memory write paths) on Z3
- * images. Firmware strips them before sizing the
- * aperture, so a Z2 image still gets its canonical layout and an image
- * with no size stays legacy. */
+ * base) on Z3 Fast-RAM images, bits 28 and 27 (memory write paths) on Z3
+ * images and bit 26 (Zorro II write levels) on Z2 images. Firmware strips
+ * them before sizing the aperture, so a Z2 image still gets its canonical
+ * layout and an image with no size stays legacy. */
 static void check_reg7_z2_layout(uint32_t aperture)
 {
 	struct sdk_aperture_layout expected;
 	const struct sdk_aperture_layout *layout;
 	uint32_t reg7 = aperture | MNTZORRO_CAP_GAMMA_LUT |
-	                MNTZORRO_CAP_SCANOUT_FORMAT;
+	                MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z2_WRITE_PATHS;
 
 	CHECK(sdk_aperture_layout_compute(aperture, &expected));
 	sdk_aperture_runtime_init(MNTZORRO_REG7_APERTURE_SIZE(reg7), 0);
@@ -226,7 +226,8 @@ static void check_reg7_z2_layout(uint32_t aperture)
 
 static void test_reg7_capability_bits(void)
 {
-	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xf8000000UL);
+	CHECK(MNTZORRO_REG7_CAPABILITY_MASK == 0xfc000000UL);
+	CHECK(MNTZORRO_CAP_Z2_WRITE_PATHS == 0x04000000UL);
 	CHECK((SDK_APERTURE_BYTES_8M & MNTZORRO_REG7_CAPABILITY_MASK) == 0U);
 
 	check_reg7_z2_layout(SDK_APERTURE_BYTES_2M);
@@ -237,7 +238,8 @@ static void test_reg7_capability_bits(void)
 	/* A Z2 image reporting no aperture size stays on the legacy path. */
 	sdk_aperture_runtime_init(
 		MNTZORRO_REG7_APERTURE_SIZE(MNTZORRO_CAP_GAMMA_LUT |
-		                            MNTZORRO_CAP_SCANOUT_FORMAT), 0);
+		                            MNTZORRO_CAP_SCANOUT_FORMAT |
+		                            MNTZORRO_CAP_Z2_WRITE_PATHS), 0);
 	CHECK(sdk_aperture_runtime_reported_size() == 0U);
 	CHECK(sdk_aperture_runtime_is_legacy());
 	CHECK(sdk_aperture_runtime_diag_state() ==
@@ -252,6 +254,26 @@ static void test_reg7_capability_bits(void)
 	CHECK(sdk_aperture_runtime_reported_size() == 0U);
 	CHECK(sdk_aperture_runtime_is_zorro3());
 	CHECK(!sdk_aperture_runtime_is_legacy());
+}
+
+/* The Zorro II write level (safe 0, fast 1, fastest 3) goes to REG6 bits 2:1.
+ * The other bits are the firmware's own and stay, and a bitstream without the
+ * capability gets the word back unchanged. */
+static void test_reg6_z2_write_bits(void)
+{
+	const uint32_t cap = MNTZORRO_CAP_Z2_WRITE_PATHS | SDK_APERTURE_BYTES_4M;
+	const uint32_t others = ~(uint32_t)0x6U;
+
+	CHECK(mntzorro_ctrl6_with_z2_write(0U, cap, 0U) == 0U);
+	CHECK(mntzorro_ctrl6_with_z2_write(0U, cap, 1U) == 0x2U);
+	CHECK(mntzorro_ctrl6_with_z2_write(0U, cap, 3U) == 0x6U);
+	CHECK(mntzorro_ctrl6_with_z2_write(0xffffffffU, cap, 0U) == others);
+	CHECK(mntzorro_ctrl6_with_z2_write(others, cap, 1U) == (others | 0x2U));
+	CHECK(mntzorro_ctrl6_with_z2_write(0x7U, cap, 1U) == 0x3U);
+	CHECK(mntzorro_ctrl6_with_z2_write(0x1U,
+		MNTZORRO_CAP_Z3_WRITE_PATHS | MNTZORRO_CAP_Z3_EARLY, 3U) == 0x1U);
+	CHECK(mntzorro_ctrl6_with_z2_write(0x1U, SDK_APERTURE_BYTES_2M, 3U) ==
+	      0x1U);
 }
 
 /* Direct-ring grant geometry (U2): capacities are whole 3840-byte
@@ -363,6 +385,7 @@ int main(void)
 	test_invalid_sizes_and_layouts();
 	test_runtime_ack_gate();
 	test_reg7_capability_bits();
+	test_reg6_z2_write_bits();
 	test_direct_ring_geometry();
 	test_z2_mailbox_placement();
 	printf("%d checks, %d failures\n", checks, failures);

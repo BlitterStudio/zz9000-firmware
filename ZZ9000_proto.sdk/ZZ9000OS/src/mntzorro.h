@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#ifndef MNTZORRO_H
+#define MNTZORRO_H
+
+#include <stdint.h>
 #include "platform.h"
 #include "memorymap.h"
 #include "xil_io.h"
@@ -40,11 +44,15 @@
  * Bit 0: the Zorro III Fast RAM DDR window is ready. Bit 1: Zorro III
  * memory writes take the fast path, DTACK with the AXI post; clear, they
  * wait for the AXI handshake. Bit 1 needs MNTZORRO_CAP_Z3_WRITE_PATHS,
- * bits 2 and 3 MNTZORRO_CAP_Z3_EARLY. */
+ * bits 2 and 3 MNTZORRO_CAP_Z3_EARLY. On a Zorro II bitstream with
+ * MNTZORRO_CAP_Z2_WRITE_PATHS, bits 2:1 select when a write to card memory
+ * gets DTACK: 00 safe, 01 fast, 11 fastest (enum zz_z2_write). */
 #define MNTZORRO_CTRL6_FASTRAM_READY (1UL << 0)
 #define MNTZORRO_CTRL6_Z3_WRITE_FAST (1UL << 1)
 #define MNTZORRO_CTRL6_Z3_WRITE_EARLY (1UL << 2)
 #define MNTZORRO_CTRL6_Z3_READ_AHEAD (1UL << 3)
+#define MNTZORRO_CTRL6_Z2_WRITE_SHIFT 1U
+#define MNTZORRO_CTRL6_Z2_WRITE_MASK (3UL << MNTZORRO_CTRL6_Z2_WRITE_SHIFT)
 
 /* Read direction of REG7: low bits retain the Z2 aperture byte count; the
  * high bits are capability flags. Bit 31 is set only by a Z3 Fast-RAM image
@@ -66,9 +74,8 @@
 
 /* REG7 bit 28: the bitstream has both Zorro III memory write paths and
  * REG6 bit 1 (MNTZORRO_CTRL6_Z3_WRITE_FAST) selects one. Zorro III variants
- * set it. Zorro II variants and older bitstreams read zero here, have one
- * write path and ignore the bit; firmware keeps ZZ_CONFIG_KEY_Z3_WRITE
- * absent. */
+ * set it. Zorro II variants and older bitstreams read zero here;
+ * firmware keeps ZZ_CONFIG_KEY_Z3_WRITE absent. */
 #define MNTZORRO_CAP_Z3_WRITE_PATHS 0x10000000UL
 
 /* REG7 bit 27: REG6 bit 2 (MNTZORRO_CTRL6_Z3_WRITE_EARLY) adds the early
@@ -77,17 +84,36 @@
  * III variants set it. */
 #define MNTZORRO_CAP_Z3_EARLY 0x08000000UL
 
+/* REG7 bit 26: REG6 bits 2:1 (MNTZORRO_CTRL6_Z2_WRITE_MASK) select the
+ * experimental early DTACK for Zorro II writes to card memory. Zorro II
+ * variants set it. Zorro III variants and older bitstreams read zero here. */
+#define MNTZORRO_CAP_Z2_WRITE_PATHS 0x04000000UL
+
 /* Every REG7 capability bit. Add new REG7 capabilities here so they never
  * leak into the aperture size. */
 #define MNTZORRO_REG7_CAPABILITY_MASK \
 	(MNTZORRO_CAP_Z3_FASTRAM_DDR_2FE00000 | MNTZORRO_CAP_GAMMA_LUT | \
 	 MNTZORRO_CAP_SCANOUT_FORMAT | MNTZORRO_CAP_Z3_WRITE_PATHS | \
-	 MNTZORRO_CAP_Z3_EARLY)
+	 MNTZORRO_CAP_Z3_EARLY | MNTZORRO_CAP_Z2_WRITE_PATHS)
 
 /* The Z2 aperture byte count carried in a REG7 read (zero on Z3 and on
  * pre-generation-2 Z2 bitstreams). */
 #define MNTZORRO_REG7_APERTURE_SIZE(reg7) \
 	((uint32_t)(reg7) & ~(uint32_t)MNTZORRO_REG7_CAPABILITY_MASK)
+
+/* The REG6 write word with the Zorro II write level (enum zz_z2_write, whose
+ * values are bits 2:1 as they stand) for the bitstream reg7 describes.
+ * Every other bit of ctrl6 is kept, and without MNTZORRO_CAP_Z2_WRITE_PATHS
+ * ctrl6 comes back unchanged. */
+static inline uint32_t mntzorro_ctrl6_with_z2_write(uint32_t ctrl6,
+		uint32_t reg7, uint16_t level)
+{
+	if ((reg7 & MNTZORRO_CAP_Z2_WRITE_PATHS) == 0U)
+		return ctrl6;
+	return (ctrl6 & ~(uint32_t)MNTZORRO_CTRL6_Z2_WRITE_MASK) |
+		(((uint32_t)level << MNTZORRO_CTRL6_Z2_WRITE_SHIFT) &
+		 (uint32_t)MNTZORRO_CTRL6_Z2_WRITE_MASK);
+}
 
 #define MNTZORRO_STATUS_SDK_IRQ_ACK     (1UL << 18)
 #define MNTZORRO_STATUS_SDK_DOORBELL    (1UL << 19)
@@ -151,3 +177,5 @@
 			"WR2C", "Z3DMA1", "Z3DMA2", "Z3_AUTOCONF_RD", "Z3_AUTOCONF_WR",
 			"Z3_AUTOCONF_RD_DLY", "Z3_AUTOCONF_RD_DLY2", "Z3_REGWRITE_PRE",
 			"Z3_REGREAD_PRE", "Z3_WRITE_PRE2", "UNDEF", };*/
+
+#endif /* MNTZORRO_H */

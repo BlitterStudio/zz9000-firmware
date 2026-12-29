@@ -183,6 +183,16 @@ enum zz_z3_write {
 	ZZ_Z3_WRITE_FASTEST = 3,
 };
 
+/* Values of the ZZ9000.CFG key zorro2_write: when the card answers a Zorro II
+ * write to its memory. They are REG6 bits 2:1 (MNTZORRO_CTRL6_Z2_WRITE_MASK)
+ * on a bitstream with MNTZORRO_CAP_Z2_WRITE_PATHS. Boot only. */
+enum zz_z2_write {
+	ZZ_Z2_WRITE_SAFE = 0,    /* the default */
+	ZZ_Z2_WRITE_FAST = 1,    /* DTACK when the write is posted to memory */
+	ZZ_Z2_WRITE_FASTEST = 3, /* DTACK at the address decode if a post slot
+	                          * is free, else as fast */
+};
+
 /* What the fabric switches, and the bits of the diagnostic form of
  * REG_ZZ_Z3_WRITE, ZZ_Z3_WRITE_DIAG | bits (docs/zorro-bus-probe.md). */
 #define ZZ_Z3_PATH_FAST       1U
@@ -314,6 +324,10 @@ struct zz_config {
 
 	uint8_t cpu_clock_present;
 	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
+
+	uint8_t z2_write_present;
+	uint8_t z2_write_invalid;       /* a zorro2_write line could not be used */
+	uint16_t z2_write;              /* enum zz_z2_write; zz_config_z2_write_boot() decides */
 
 	uint8_t z3_write_present;
 	uint8_t z3_write_invalid;       /* a zorro3_write line could not be used */
@@ -457,6 +471,13 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off);
  * the loader reads, and when the load could not read a file that may hold
  * the key (media error or boot deadline). */
 uint16_t zz_config_z3_write_boot(void);
+
+/* The Zorro II memory write level to start with (enum zz_z2_write): the
+ * file's zorro2_write, else safe. Also safe when a zorro2_write line could not
+ * be used, when the file is longer than the loader reads, and when the load
+ * could not read the file. */
+uint16_t zz_config_z2_write_boot(void);
+const char *zz_config_write_level_name(uint16_t level);
 
 
 /* ---- resumable reader steps (the audio-save live-file splice) ---- */
