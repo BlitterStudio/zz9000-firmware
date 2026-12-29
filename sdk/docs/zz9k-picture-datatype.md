@@ -2,7 +2,7 @@
 
 Copyright (C) 2024-2026, Dimitris Panokostas / BlitterStudio
 
-`zz9k-picture.datatype 42.152` is a `picture.datatype` subclass for JPEG,
+`zz9k-picture.datatype 42.153` is a `picture.datatype` subclass for JPEG,
 PNG, and WebP images. It sends compressed input to the ZZ9000 image service,
 then publishes the decoded pixels through the Amiga DataTypes picture-object
 interface. The class is separate from the system class. Install it as
@@ -92,6 +92,13 @@ PNG output depends on the source and the target picture DataType interface:
 - Non-interlaced PNGs use partial-height streaming tiles. Interlaced PNGs use
   the full-height layout required by their combine path.
 
+With system `picture.datatype` 47.19, the class requests `PDTA_DestBitMap`
+after window layout if an opaque 24-bit picture extends beyond the visible
+area. Opening the picture can take longer. When the bitmap is in graphics
+memory, scrolling can then use fast on-card copies. The class leaves
+`PDTA_FreeSourceBitMap` under the application's control so clients can still
+read the original pixels.
+
 Memory-backed input is copied directly into the shared staging buffer.
 File-backed input goes through a separate public read buffer. Both paths give
 the same pixels, palette, alpha and rendering.
@@ -136,11 +143,11 @@ compositing contract.
 
 ## Testing
 
-Recorded qualification for 42.152: the m68k staging helper passed bounds,
-EOF, and failed-copy position checks under Vamos. Amiberry with ZZ9000 RTG
-passed file-backed indexed PNG, alpha PNG, and JPEG pixel checks and displayed
-the Workbench wallpaper. Physical Zorro 2 and Zorro 3 hardware were not tested
-for this revision.
+To check scrolling on `picture.datatype` 47.19, open an opaque JPEG larger
+than the MultiView window. Scroll in both directions. In a test client,
+check `PDTM_READPIXELARRAY` after scrolling. Avoid requesting `PDTA_BitMap`,
+`PDTA_ClassBitMap` or `PDTA_DestBitMap` before timing the scrolls: the
+system class can populate the bitmap on the first query.
 
 Run the host `datatype_descriptor_test` for descriptor generation and
 recognition coverage. Run the m68k staging harness from the SDK directory:
