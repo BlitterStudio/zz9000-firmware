@@ -70,8 +70,6 @@ typedef struct ZZ9KImageWindowEvent {
 	uint32_t raw_key;
 } ZZ9KImageWindowEvent;
 
-uint32_t zz9k_image_window_scale_slice_rows(void);
-
 uint32_t zz9k_image_window_count_scale_slices(
 	const ZZ9KFbRect *clip_rect);
 

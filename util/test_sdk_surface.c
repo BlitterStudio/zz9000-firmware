@@ -400,6 +400,192 @@ static int test_scale_bgra8888_to_rgb15_rgb16(void)
 	return 0;
 }
 
+#define NN_SRC_W 13U
+#define NN_SRC_H 11U
+#define NN_DST_W 32U
+#define NN_DST_H 29U
+#define NN_PAD 5U
+#define NN_SENTINEL 0xa5U
+
+struct nn_rects {
+	uint32_t sx, sy, sw, sh;
+	uint32_t dx, dy, dw, dh;
+};
+
+/* Every destination pixel inside both the clip and the destination rect
+ * samples floor(local * src_size / dst_size); all other bytes are untouched.
+ */
+static void nearest_reference(uint8_t *out, uint32_t dst_pitch,
+                              uint32_t dst_format, const uint8_t *src,
+                              uint32_t src_pitch, uint32_t src_format,
+                              const struct nn_rects *r,
+                              uint32_t clip_x, uint32_t clip_y,
+                              uint32_t clip_w, uint32_t clip_h)
+{
+	uint32_t src_bytes = sdk_surface_format_bytes(src_format);
+	uint32_t dst_bytes = sdk_surface_format_bytes(dst_format);
+	uint32_t x;
+	uint32_t y;
+
+	for (y = clip_y; y < clip_y + clip_h; y++) {
+		for (x = clip_x; x < clip_x + clip_w; x++) {
+			const uint8_t *in;
+			uint8_t *px;
+			uint32_t sx;
+			uint32_t sy;
+
+			if (x < r->dx || x >= r->dx + r->dw ||
+			    y < r->dy || y >= r->dy + r->dh)
+				continue;
+			sx = r->sx + (uint32_t)(((uint64_t)(x - r->dx) * r->sw) /
+			                        r->dw);
+			sy = r->sy + (uint32_t)(((uint64_t)(y - r->dy) * r->sh) /
+			                        r->dh);
+			in = src + (sy * src_pitch) + (sx * src_bytes);
+			px = out + (y * dst_pitch) + (x * dst_bytes);
+			if (src_format == dst_format) {
+				memcpy(px, in, dst_bytes);
+			} else {
+				uint32_t pixel =
+					dst_format == SDK_SURFACE_FORMAT_RGB565 ?
+					(((in[2] & 0xf8U) << 8) |
+					 ((in[1] & 0xfcU) << 3) | (in[0] >> 3)) :
+					(((in[2] & 0xf8U) << 7) |
+					 ((in[1] & 0xf8U) << 2) | (in[0] >> 3));
+
+				px[0] = (uint8_t)(pixel >> 8);
+				px[1] = (uint8_t)pixel;
+			}
+		}
+	}
+}
+
+static int test_scale_nearest_clipped_matches_floor_mapping(void)
+{
+	static const uint32_t formats[][2] = {
+		{ SDK_SURFACE_FORMAT_INDEX8, SDK_SURFACE_FORMAT_INDEX8 },
+		{ SDK_SURFACE_FORMAT_RGB565, SDK_SURFACE_FORMAT_RGB565 },
+		{ SDK_SURFACE_FORMAT_RGB555, SDK_SURFACE_FORMAT_RGB555 },
+		{ SDK_SURFACE_FORMAT_RGB888, SDK_SURFACE_FORMAT_RGB888 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_BGRA8888 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_RGB565 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_RGB555 }
+	};
+	static const struct nn_rects cases[] = {
+		{ 1U, 2U, 5U, 3U, 3U, 2U, 17U, 11U },   /* fractional up */
+		{ 2U, 1U, 11U, 9U, 5U, 3U, 7U, 5U },    /* fractional down */
+		{ 3U, 1U, 7U, 9U, 1U, 4U, 23U, 5U },    /* x up, y down */
+		{ 1U, 3U, 11U, 5U, 2U, 1U, 5U, 19U },   /* x down, y up */
+		{ 0U, 0U, 13U, 11U, 4U, 5U, 3U, 2U },   /* more than 2:1 */
+		{ 12U, 10U, 1U, 1U, 1U, 1U, 27U, 25U }, /* one source pixel */
+		{ 2U, 3U, 9U, 7U, 4U, 2U, 9U, 7U }      /* 1:1 */
+	};
+	/* Clip sizes tiled over the whole surface: full, row and column
+	 * strips, and small blocks that straddle the destination rect.
+	 */
+	static const uint32_t tiles[][2] = {
+		{ NN_DST_W, NN_DST_H }, { NN_DST_W, 1U }, { NN_DST_W, 3U },
+		{ 1U, NN_DST_H }, { 5U, 3U }
+	};
+	static uint8_t src[NN_SRC_H * (NN_SRC_W * 4U + NN_PAD)];
+	static uint8_t actual[NN_DST_H * (NN_DST_W * 4U + NN_PAD)];
+	static uint8_t expected[sizeof(actual)];
+	uint32_t f;
+	uint32_t c;
+	uint32_t t;
+
+	for (f = 0U; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		uint32_t src_format = formats[f][0];
+		uint32_t dst_format = formats[f][1];
+		uint32_t src_bytes = sdk_surface_format_bytes(src_format);
+		uint32_t src_pitch = NN_SRC_W * src_bytes + NN_PAD;
+		uint32_t dst_pitch =
+			NN_DST_W * sdk_surface_format_bytes(dst_format) + NN_PAD;
+		uint32_t x;
+		uint32_t y;
+
+		/* Neighbouring pixels stay distinct after 15/16-bit conversion. */
+		memset(src, 0x5a, sizeof(src));
+		for (y = 0U; y < NN_SRC_H; y++) {
+			for (x = 0U; x < NN_SRC_W; x++) {
+				uint8_t *px = src + (y * src_pitch) +
+				              (x * src_bytes);
+				uint8_t value[4];
+
+				value[0] = src_bytes == 1U ?
+				           (uint8_t)(y * 16U + x) :
+				           (uint8_t)(x * 8U + 3U);
+				value[1] = (uint8_t)(y * 8U + 5U);
+				value[2] = (uint8_t)((x + y) * 8U + 7U);
+				value[3] = (uint8_t)(y * 16U + x);
+				memcpy(px, value, src_bytes);
+			}
+		}
+
+		for (c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+			const struct nn_rects *r = &cases[c];
+
+			memset(actual, NN_SENTINEL, sizeof(actual));
+			memset(expected, NN_SENTINEL, sizeof(expected));
+			nearest_reference(expected, dst_pitch, dst_format,
+			                  src, src_pitch, src_format, r,
+			                  0U, 0U, NN_DST_W, NN_DST_H);
+			if (!sdk_surface_scale_rect_formats(
+				    actual, NN_DST_W, NN_DST_H, dst_pitch,
+				    dst_format, src, NN_SRC_W, NN_SRC_H,
+				    src_pitch, src_format,
+				    r->sx, r->sy, r->sw, r->sh,
+				    r->dx, r->dy, r->dw, r->dh,
+				    SDK_SCALE_NEAREST) ||
+			    memcmp(actual, expected, sizeof(actual)) != 0) {
+				printf("nearest: unclipped mismatch, format %u case %u\n",
+				       f, c);
+				return 1;
+			}
+
+			for (t = 0U; t < sizeof(tiles) / sizeof(tiles[0]); t++) {
+				for (y = 0U; y < NN_DST_H; y += tiles[t][1]) {
+					for (x = 0U; x < NN_DST_W; x += tiles[t][0]) {
+						memset(actual, NN_SENTINEL,
+						       sizeof(actual));
+						memset(expected, NN_SENTINEL,
+						       sizeof(expected));
+						nearest_reference(
+							expected, dst_pitch,
+							dst_format, src, src_pitch,
+							src_format, r, x, y,
+							tiles[t][0], tiles[t][1]);
+						if (!sdk_surface_scale_rect_formats_clipped(
+							    actual, NN_DST_W,
+							    NN_DST_H, dst_pitch,
+							    dst_format, src,
+							    NN_SRC_W, NN_SRC_H,
+							    src_pitch, src_format,
+							    r->sx, r->sy,
+							    r->sw, r->sh,
+							    r->dx, r->dy,
+							    r->dw, r->dh, x, y,
+							    tiles[t][0], tiles[t][1],
+							    SDK_SCALE_NEAREST) ||
+						    memcmp(actual, expected,
+						           sizeof(actual)) != 0) {
+							printf("nearest: clipped mismatch, "
+							       "format %u case %u clip "
+							       "%u,%u %ux%u\n",
+							       f, c, x, y,
+							       tiles[t][0],
+							       tiles[t][1]);
+							return 2;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
 int main(void)
 {
 	int result;
@@ -423,6 +609,10 @@ int main(void)
 	result = test_scale_bgra8888_to_rgb15_rgb16();
 	if (result)
 		return 90 + result;
+
+	result = test_scale_nearest_clipped_matches_floor_mapping();
+	if (result)
+		return 110 + result;
 
 	return 0;
 }
