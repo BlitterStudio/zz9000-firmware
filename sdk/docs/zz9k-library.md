@@ -1177,11 +1177,21 @@ while the slideshow runs.
 
 The ZZ9000 decodes JPEG, PNG and WebP into card memory. On native 32-bit
 BGRA screens, Actual Size copies the visible pixels with `ZZ9KCopySurface()`.
-When a picture fills a large, unobscured window, Picasso96 moves the pixels
-already on screen and the viewer draws only the newly exposed edges.
-Fit, zoom and color conversion use `ZZ9KScaleImageClipped()`. Leaving Fit
-reloads a JPEG at full resolution if Fit used a smaller preview. RGB555 and RGB565
-RTG screens require `ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`.
+When panning at Actual Size, Picasso96 can move the pixels already on
+screen and the viewer draws only the newly exposed edges. The picture
+must fill an unobscured window with at least as many pixels as an 828 by
+526 view. Above 100%, smaller windows can also use this shortcut when
+the pan moves the picture by a whole number of screen pixels.
+
+Fit, zoom and color conversion use `ZZ9KScaleImageClipped()`. When memory
+permits, the viewer saves one fully visible scaled view of up to 8 MiB
+in graphics memory. It can then redraw the same view without scaling it
+again. Moving or resizing the window, changing pictures, zooming or
+scrolling discards that copy.
+
+Leaving Fit reloads a JPEG at full resolution if Fit used a smaller
+preview. RGB555 and RGB565 RTG screens require
+`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`.
 An animated WebP shows its first composited canvas as a still;
 ZZPlay plays timed animation.
 
@@ -1189,11 +1199,14 @@ For other formats, or if the card cannot load or draw the picture, the
 viewer tries the installed AmigaOS picture DataTypes. The title shows
 `DataType` instead of the card codec.
 
-On Zorro III, the viewer also copies an opaque DataType picture into card
-memory and draws it with the same copy and scale calls, zoom, pan and clipping
-as a JPEG. This needs a Picasso96 screen deeper than 8 bits that matches
-the card's current framebuffer, and `PDTM_READPIXELARRAY` (picture.datatype
-V43) to read the pixels as RGB. When another screen takes over the display,
+On Zorro III, the viewer blits an opaque DataType picture directly at 1:1
+if Picasso96 already holds the bitmap in graphics memory. The first time
+the picture needs scaling or the bitmap is in system memory, the viewer
+copies the pixels to a card surface. That first zoom can take longer than
+subsequent zooms. The copy needs a Picasso96 screen deeper than 8 bits that
+matches the card's current framebuffer, and `PDTM_READPIXELARRAY`
+(picture.datatype V43) to read the pixels as RGB.
+When another screen takes over the display,
 the viewer draws the DataType bitmap in software. It also does this on Zorro II,
 on other screens, for pictures with a mask, alpha channel or transparent
 colour, for HAM and Extra-Halfbrite pictures, and when the pixel read, a card

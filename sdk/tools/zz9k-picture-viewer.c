@@ -22,6 +22,7 @@
 #define ZZ9K_VIEW_RAWKEY_DOWN 0x4dU
 #define ZZ9K_VIEW_RAWKEY_RIGHT 0x4eU
 #define ZZ9K_VIEW_RAWKEY_LEFT 0x4fU
+#define ZZ9K_VIEW_SCROLL_MIN_PIXELS (828U * 526U)
 
 ZZ9KPictureViewerCodec zz9k_picture_viewer_detect_codec(
 	const uint8_t *bytes,
@@ -495,18 +496,16 @@ int zz9k_picture_viewer_render_image(ZZ9KContext *ctx,
 	}
 
 #if ZZ9K_IMAGE_WINDOW_AMIGA
-	/* Small 1:1 copies are cheap. Magnification needs the scaler even
-	 * in a small window. Both frames must be completely visible. */
-	if (clip_count == 1 && !memcmp(&clips[0], &ui->inner, sizeof(ui->inner)) &&
-	    !image->preview_width &&
-	    (view->zoom > 100 ||
-	     (view->draw.w * view->draw.h >= 1024U * 768U &&
-	      !memcmp(&ui->inner, &view->draw, sizeof(view->draw)) &&
-	      zz9k_picture_viewer_can_copy(framebuffer, image, view)))) {
+	/* A cached redraw or pan must start with a complete view. */
+	if (clip_count == 1 && !memcmp(&clips[0], &ui->inner, sizeof(ui->inner))) {
 		ZZ9KFbRect from, to;
 
-		view->reusable = 1;
-		if (zz9k_picture_viewer_scroll_rects(previous, view, &from, &to)) {
+		view->reusable = view->zoom != 100 ||
+		                 (view->draw.w * view->draw.h >= ZZ9K_VIEW_SCROLL_MIN_PIXELS &&
+		                  !memcmp(&ui->inner, &view->draw, sizeof(view->draw)) &&
+		                  zz9k_picture_viewer_can_copy(framebuffer, image, view));
+		if (view->reusable && !image->preview_width &&
+		    zz9k_picture_viewer_scroll_rects(previous, view, &from, &to)) {
 			struct Window *w = ui->window;
 
 			/* P96 moves the overlap. Finish it before the SDK overwrites
