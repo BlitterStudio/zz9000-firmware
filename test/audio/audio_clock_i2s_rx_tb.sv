@@ -227,13 +227,16 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
+  reg restart_window = 0;
+
   task automatic send_bits(input integer bits, input reg [31:0] pair);
     integer i;
     reg [63:0] frame;
     begin
       // I2S: the first bit following a WS edge is the old slot's last
       // padding bit. Nonzero padding catches incorrect slot selection.
-      frame = {1'b1, pair[31:16], 15'h5555, 1'b1, pair[15:0], 15'h2aaa};
+      frame = restart_window ? 64'd0 :
+              {1'b1, pair[31:16], 15'h5555, 1'b1, pair[15:0], 15'h2aaa};
       for (i = 0; i < bits; i = i+1) begin
         #162.760 raw_bclk = 1'b1;
         #162.760 raw_bclk = 1'b0;
@@ -243,9 +246,8 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
-  // Complete pairs accepted from the Xilinx receiver, which the formatter
-  // must see in order with [31:4] intact. A codec clock stop voids a left
-  // word which has no right word yet.
+  // A stop voids an unmatched left. The first two complete receiver pairs
+  // after restart must be drained; all later pairs must arrive in order.
   reg [55:0] raw_fifo [0:7];
   integer raw_wr = 0;
   integer raw_rd = 0;
@@ -253,11 +255,13 @@ module audio_clock_i2s_rx_tb;
   reg raw_have_left = 0;
   realtime last_fall = 0;
   reg recovering = 0;
+  integer drain_pairs = 0;
 
   always @(negedge raw_bclk) begin
-    if ($realtime - last_fall > 2000) begin
+    if (last_fall != 0 && $realtime - last_fall > 2000) begin
       raw_have_left = 0;
       recovering = 1;
+      drain_pairs = 2;
     end
     last_fall = $realtime;
   end
@@ -268,7 +272,9 @@ module audio_clock_i2s_rx_tb;
         raw_left = axis_tdata[31:4];
         raw_have_left = 1;
       end else if (axis_tid === 1) begin
-        if (raw_have_left) begin
+        if (raw_have_left && drain_pairs != 0)
+          drain_pairs = drain_pairs - 1;
+        else if (raw_have_left) begin
           if (raw_wr - raw_rd >= 4) $fatal(1, "real pairs not forwarded");
           raw_fifo[raw_wr % 8] = {raw_left, axis_tdata[31:4]};
           raw_wr = raw_wr + 1;
@@ -294,6 +300,7 @@ module audio_clock_i2s_rx_tb;
   reg waiting = 0;
   reg [39:0] waiting_word;
   reg [31:0] out_left;
+  reg [31:0] last_pcm;
 
   always @(posedge axi_clk) begin
     ticks = ticks + 1;
@@ -315,6 +322,7 @@ module audio_clock_i2s_rx_tb;
             $fatal(1, "left preamble %h in pair %d", fmt_tdata[3:0], pairs_out);
           out_left = fmt_tdata;
         end else begin
+          last_pcm = {out_left[27:12], fmt_tdata[27:12]};
           if (fmt_tdata[3:0] !== 4'd3)
             $fatal(1, "right preamble %h in pair %d", fmt_tdata[3:0], pairs_out);
 
@@ -377,6 +385,97 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
+  // The normal scoreboard trusts the receiver until FIRST_PAIR. Here the
+  // source is known silent from the very first returning edge, including
+  // padding. Look at individual beats, even an orphan before the first pair.
+  // Distinct channels make a word stitched across a stop recognizable.
+  localparam [31:0] RESTART_MARKER = 32'hf818_fe55;
+  integer serial_edges, raw_beats, fmt_beats, raw_bad, fmt_bad;
+  reg [31:0] first_raw;
+  reg [15:0] first_bad_pcm;
+  reg first_bad_channel, serial_leak;
+
+  always @(posedge divided_bclk) begin
+    if (restart_window) begin
+      // On the first returning edge the bridge can park SCLK high and
+      // clear SDATA in the same delta cycle. Inspect the settled value.
+      #1;
+      serial_edges = serial_edges + 1;
+      if (receiver_sdata !== 1'b0) serial_leak = 1;
+    end
+  end
+
+  always @(posedge axi_clk) begin
+    if (restart_window && axis_tvalid && axis_tready) begin
+      if (raw_beats < 2) first_raw = {first_raw[15:0], axis_tdata[27:12]};
+      if (axis_tdata[27:12] !== 16'd0) raw_bad = raw_bad + 1;
+      raw_beats = raw_beats + 1;
+    end
+    if (restart_window && fmt_tvalid && fmt_tready) begin
+      // Paced zeros can precede the first receiver pair.
+      if (fmt_tdata[27:12] !== 16'd0) begin
+        if (fmt_bad == 0) begin
+          first_bad_pcm = fmt_tdata[27:12];
+          first_bad_channel = fmt_tid[0];
+        end
+        fmt_bad = fmt_bad + 1;
+      end
+      fmt_beats = fmt_beats + 1;
+    end
+  end
+
+  task automatic sweep_restarts;
+    integer pos;
+    reg [63:0] serial_mask, raw_mask, fmt_mask;
+    begin
+      // Do not reset the bridge, receiver or DMA between interruptions.
+      for (pos = 0; pos < 64; pos = pos + 1) begin
+        repeat (12) send_bits(64, RESTART_MARKER);
+        send_bits(pos + 1, RESTART_MARKER);
+        #50003;
+        @(negedge axi_clk);
+        if (raw_wr == 0 || {raw_fifo[(raw_wr-1) % 8][51:36],
+                            raw_fifo[(raw_wr-1) % 8][23:8]} !== RESTART_MARKER)
+          $fatal(1, "receiver not primed before stop at bit %0d", pos);
+
+        raw_sdata = 0;
+        serial_edges = 0;
+        raw_beats = 0;
+        fmt_beats = 0;
+        first_raw = 0;
+        first_bad_pcm = 0;
+        first_bad_channel = 0;
+        serial_leak = 0;
+        raw_bad = 0;
+        fmt_bad = 0;
+        restart_window = 1;
+        repeat (12) send_bits(64, 32'd0);
+        @(negedge axi_clk);
+        restart_window = 0;
+        if (serial_edges < 128 || raw_beats < 8 || fmt_beats < 8)
+          $fatal(1, "no relock at bit %0d: edges=%0d raw=%0d fmt=%0d",
+                 pos, serial_edges, raw_beats, fmt_beats);
+        serial_mask[pos] = serial_leak;
+        raw_mask[pos] = raw_bad != 0;
+        fmt_mask[pos] = fmt_bad != 0;
+        $display("RX restart bit=%0d serial_leak=%b raw=%h raw_bad=%0d fmt_bad=%0d first_bad=%h id=%0d",
+                 pos, serial_leak, first_raw, raw_bad, fmt_bad, first_bad_pcm, first_bad_channel);
+
+        // Silence forever would also hide the transient. Require both
+        // channels of a different live marker after every interruption.
+        repeat (8) send_bits(64, 32'h369c_a5f0);
+        if (last_pcm !== 32'h369c_a5f0)
+          $fatal(1, "stereo did not resume at bit %0d: %h", pos, last_pcm);
+      end
+      // Report every bad position, not just the first one.
+      $display("RX restart masks serial=%h raw=%h fmt=%h", serial_mask, raw_mask, fmt_mask);
+      // Raw data is the stimulus to the guard, not the recorder output.
+      if (serial_mask || fmt_mask)
+        $fatal(1, "nonzero PCM escaped after silent restart");
+      $display("STEREO RX RESTART PASS");
+    end
+  endtask
+
   integer mark;
   initial begin
     repeat (8) @(posedge fclk_in);
@@ -385,6 +484,10 @@ module audio_clock_i2s_rx_tb;
     axi_resetn = 1'b1;
     repeat (8) @(posedge axi_clk);
     axi_write(8'h08, 32'h00000001);
+    if ($test$plusargs("RESTART_SWEEP")) begin
+      sweep_restarts();
+      $finish;
+    end
     // A left word without its right word must not start any output.
     send_bits(45, 32'h4321_9876);
     #100000;
@@ -429,7 +532,7 @@ module audio_clock_i2s_rx_tb;
   end
 
   initial begin
-    #30000000;
+    #60000000;
     $fatal(1, "timeout");
   end
 endmodule

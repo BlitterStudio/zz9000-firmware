@@ -27,11 +27,12 @@ module audio_capture_silence (
     reg prev_bclk;
     reg [5:0] idle;
     wire stopped = idle[5];
+    wire bclk_fall = prev_bclk && !bclk;
     always @(posedge clk) begin
         prev_bclk <= bclk;
         if (!resetn)
             idle <= 32;
-        else if (prev_bclk && !bclk)
+        else if (bclk_fall)
             idle <= 0;
         else if (!stopped)
             idle <= idle + 1'b1;
@@ -41,15 +42,32 @@ module audio_capture_silence (
     // word from before the interruption cannot pair with a returning right.
     reg [27:0] left_word, right_word;
     reg have_left, armed, filling;
-    assign rx_ready = resetn && !stopped && !out_valid;
+    // The receiver stays out of reset. Across a stopped serial clock it
+    // can finish a queued pair and a partial word (three stale samples in
+    // the 64-position sweep). Drain two whole pairs before going live.
+    // Count handshakes, not elapsed time: relock and READY can both lag.
+    reg [1:0] drain;
+    wire guarding = drain != 0;
+    assign rx_ready = resetn && !stopped && (guarding || !out_valid);
     wire take = rx_valid && rx_ready;
-    wire pair = take && have_left && rx_id == 1;
+    wire complete = take && have_left && rx_id == 1;
+    wire pair = complete && !guarding;
+    always @(posedge clk) begin
+        if (!resetn)
+            drain <= 0;
+        else if (idle == 31 && !bclk_fall)
+            drain <= 2;
+        else if (complete && guarding)
+            drain <= drain - 1'b1;
+    end
     always @(posedge clk) begin
         if (!resetn || stopped)
             have_left <= 0;
         else if (take)
             have_left <= rx_id == 0;
-        if (take && rx_id == 0)
+        // Draining may overlap an outstanding formatter beat. Never
+        // overwrite its payload while READY is low.
+        if (take && !guarding && rx_id == 0)
             left_word <= rx_data[31:4];
         if (pair)
             right_word <= rx_data[31:4];

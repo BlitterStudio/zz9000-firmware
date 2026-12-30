@@ -1,5 +1,6 @@
 param(
-    [string]$VivadoRoot = 'D:\Xilinx\Vivado\2018.3'
+    [string]$VivadoRoot = 'D:\Xilinx\Vivado\2018.3',
+    [switch]$RestartSweep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +64,12 @@ New-Item -ItemType Directory -Path $work | Out-Null
 
 try {
     Push-Location $work
+
+    if ($RestartSweep) {
+        Build-Bench 'audio_clock_i2s_rx_tb' ($receiverSources + $probe + $silence)
+        Invoke-Bench 'audio_clock_i2s_rx_tb' 'STEREO RX RESTART PASS' 'RESTART_SWEEP'
+        return
+    }
 
     Build-Bench 'audio_clock_tb' @()
     Invoke-Bench 'audio_clock_tb' 'STEREO BRIDGE PASS'

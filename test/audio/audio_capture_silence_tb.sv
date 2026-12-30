@@ -239,12 +239,29 @@ module audio_capture_silence_tb;
     end
   endtask
 
-  task automatic bclk_start;
+  task automatic start_clock;
     begin
       @(negedge clk);
       bclk_park_high = 0;
       bclk_run = 1;
       clocks(40);
+    end
+  endtask
+
+  // The receiver can offer a queued pair followed by a corrupt left.
+  // Distinct nonzero samples must never escape, even during a stall.
+  task automatic stale_pair;
+    begin
+      send_left(0);
+      send_right(0);
+    end
+  endtask
+
+  task automatic bclk_start;
+    begin
+      start_clock();
+      stale_pair();
+      stale_pair();
     end
   endtask
 
@@ -338,7 +355,7 @@ module audio_capture_silence_tb;
     // No silence before the first complete real pair.
     seq = 1000;
     no_output(4 * FRAME);
-    bclk_start();
+    start_clock();
     orphan_right();
     no_output(2 * FRAME);
     lose_left();
@@ -395,11 +412,33 @@ module audio_capture_silence_tb;
       $fatal(1, "%d silence pairs over 960 frames", fills - base);
     check_cadence(base, fills - 1);
 
-    // Clock returns but the receiver is still silent: fill carries on.
-    bclk_start();
+    // Time alone cannot establish freshness. An orphan right, a malformed
+    // pair and a single complete pair must not exhaust the guard.
+    start_clock();
+    orphan_right();
+    lose_left();
+    send_word(3'd2, 32'h1234567a, 0);
+    orphan_right();
+    stale_pair();
     n = fills;
     wait_fills(n + 4);
+    stale_pair();
+    wait_fills(n + 7);
     check_cadence(base, fills - 1);
+    recover();
+
+    // A second loss during the drain starts a new two-pair guard.
+    bclk_stop(1);
+    clocks(2 * FRAME);
+    start_clock();
+    stale_pair();
+    lose_left();
+    bclk_stop(0);
+    clocks(2 * FRAME);
+    start_clock();
+    orphan_right();
+    stale_pair();
+    stale_pair();
     recover();
 
     // Loss detected when the frame is already overdue: fill at detection only,
@@ -510,6 +549,16 @@ module audio_capture_silence_tb;
     clocks(3 * FRAME);
     if (buffered && fills != n + 1) $fatal(1, "%d silence pairs queued under stall", fills - n);
 
+    // Draining while a real left is stalled cannot overwrite either word.
+    out_ready = 0;
+    send_pair(20);
+    bclk_stop(1);
+    clocks(2 * FRAME);
+    bclk_start();
+    out_ready = 1;
+    drain();
+    recover();
+
     // Stall inside a real pair across a clock loss: finish it, then fill.
     forbid_fill = 1;
     out_ready = 0;
@@ -593,7 +642,7 @@ module audio_capture_silence_tb;
     reset_dut();
     no_output(4 * FRAME);
     // Reset drops a waiting left word and restarts the AES3 block.
-    bclk_start();
+    start_clock();
     lose_left();
     clocks(10);
     reset_dut();
@@ -606,6 +655,7 @@ module audio_capture_silence_tb;
     send_pair(200);
     clocks(20);
     reset_dut();
+    clocks(40);
     bclk_stop(0);
     no_output(4 * FRAME);
     bclk_start();
