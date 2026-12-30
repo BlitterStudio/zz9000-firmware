@@ -40,18 +40,37 @@ module audio_capture_silence (
 
     // Commit both words before offering either to the formatter. A left
     // word from before the interruption cannot pair with a returning right.
-    reg [27:0] left_word, right_word;
+    reg [27:0] left_word;
     reg have_left, armed, filling;
+    reg [55:0] pending_data;
+    reg pending;
+    wire [55:0] incoming = {left_word, rx_data[31:4]};
+
+    // 48 kHz / 25 MHz = 6 / 3125. The first clean pair takes the next
+    // silence slot. Save its arrival phase and give later pairs the same
+    // delay, so the codec still sets the rate (including clock drift).
+    localparam [11:0] DEADLINE = 3125 - 6;
+    reg [11:0] phase, live_phase;
+    wire due = phase >= DEADLINE;
+    wire [11:0] arrival = filling ? phase : live_phase;
+    wire send_pending = pending && due && !out_valid;
+
     // The receiver stays out of reset. Across a stopped serial clock it
     // can finish a queued pair and a partial word (three stale samples in
     // the 64-position sweep). Drain two whole pairs before going live.
     // Count handshakes, not elapsed time: relock and READY can both lag.
     reg [1:0] drain;
     wire guarding = drain != 0;
-    assign rx_ready = resetn && !stopped && (guarding || !out_valid);
+    // A delay can span nearly a frame. Accept the next left while the
+    // previous pair waits, and allow replacement on the dispatch clock.
+    assign rx_ready = resetn && !stopped &&
+                      (guarding || !pending || !have_left || send_pending);
     wire take = rx_valid && rx_ready;
     wire complete = take && have_left && rx_id == 1;
     wire pair = complete && !guarding;
+    wire direct = pair && !pending && !out_valid && arrival >= DEADLINE;
+    wire fill_tick = due && !pending && (filling || (armed && stopped));
+
     always @(posedge clk) begin
         if (!resetn)
             drain <= 0;
@@ -65,12 +84,15 @@ module audio_capture_silence (
             have_left <= 0;
         else if (take)
             have_left <= rx_id == 0;
-        // Draining may overlap an outstanding formatter beat. Never
-        // overwrite its payload while READY is low.
         if (take && !guarding && rx_id == 0)
             left_word <= rx_data[31:4];
-        if (pair)
-            right_word <= rx_data[31:4];
+        if (!resetn)
+            pending <= 0;
+        else if (pair) begin
+            pending <= !direct;
+            pending_data <= incoming;
+        end else if (send_pending)
+            pending <= 0;
 
         if (!resetn) begin
             armed <= 0;
@@ -82,18 +104,22 @@ module audio_capture_silence (
             filling <= 1;
     end
 
-    // 48 kHz / 25 MHz = 6 / 3125. Re-anchor on every live pair so the
-    // codec sets the normal rate. Wait at the first deadline if the clock
-    // is still running. In holdover, skip missed ticks rather than burst
-    // after downstream backpressure. Keep filling through receiver relock.
-    reg [11:0] phase;
-    wire due = phase >= 3125 - 6;
-    wire fill_tick = due && (filling || (armed && stopped));
+    // No added delay before the first loss. Saturate at the deadline
+    // while a live pair waits for READY. Skip missed silence slots.
     always @(posedge clk) begin
-        if (!resetn || pair)
+        if (!resetn)
+            live_phase <= DEADLINE;
+        else if (pair && filling)
+            live_phase <= phase;
+
+        if (!resetn || direct)
+            phase <= 0;
+        else if (pair)
+            phase <= arrival >= DEADLINE ? arrival : arrival + 6;
+        else if (send_pending)
             phase <= 0;
         else if (fill_tick)
-            phase <= phase - (3125 - 6);
+            phase <= phase - DEADLINE;
         else if (!due)
             phase <= phase + 6;
     end
@@ -103,7 +129,8 @@ module audio_capture_silence (
     reg silent, right;
     reg [7:0] block_frame;
     wire [3:0] preamble = right ? 4'd3 : (block_frame == 0 ? 4'd1 : 4'd2);
-    wire [27:0] payload = right ? right_word : left_word;
+    reg [55:0] out_pair;
+    wire [27:0] payload = right ? out_pair[27:0] : out_pair[55:28];
     assign out_data = {silent ? 28'd0 : payload, preamble};
     assign out_id = {7'b0, right};
     always @(posedge clk) begin
@@ -119,9 +146,10 @@ module audio_capture_silence (
                     block_frame <= block_frame == 191 ? 0 : block_frame + 1'b1;
                 end
             end
-        end else if (pair || fill_tick) begin
+        end else if (direct || send_pending || fill_tick) begin
             out_valid <= 1;
-            silent <= !pair;
+            silent <= !(direct || send_pending);
+            out_pair <= send_pending ? pending_data : incoming;
         end
     end
 endmodule

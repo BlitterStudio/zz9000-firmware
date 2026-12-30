@@ -249,6 +249,7 @@ module audio_clock_i2s_rx_tb;
   // A stop voids an unmatched left. The first two complete receiver pairs
   // after restart must be drained; all later pairs must arrive in order.
   reg [55:0] raw_fifo [0:7];
+  time raw_arrival [0:7];
   integer raw_wr = 0;
   integer raw_rd = 0;
   reg [27:0] raw_left;
@@ -277,6 +278,7 @@ module audio_clock_i2s_rx_tb;
         else if (raw_have_left) begin
           if (raw_wr - raw_rd >= 4) $fatal(1, "real pairs not forwarded");
           raw_fifo[raw_wr % 8] = {raw_left, axis_tdata[31:4]};
+          raw_arrival[raw_wr % 8] = $time;
           raw_wr = raw_wr + 1;
         end
         raw_have_left = 0;
@@ -295,6 +297,9 @@ module audio_clock_i2s_rx_tb;
   integer run_first = 0;
   integer run_last = 0;
   reg prev_fill = 0;
+  integer joins = 0;
+  integer first_live_step, next_live_step;
+  reg after_join = 0;
   reg is_fill;
   reg want_right = 0;
   reg waiting = 0;
@@ -309,8 +314,12 @@ module audio_clock_i2s_rx_tb;
         $fatal(1, "output valid unknown");
       if (waiting && (!fmt_tvalid || {fmt_tid, fmt_tdata} !== waiting_word))
         $fatal(1, "output changed under backpressure");
-      if (fmt_tvalid && !waiting && !want_right)
+      if (fmt_tvalid && !waiting && !want_right) begin
         pair_start = ticks;
+        // A live zero may arrive while a fill is in flight. Only a pair
+        // accepted before this left was offered can supply its payload.
+        is_fill = raw_rd == raw_wr || raw_arrival[raw_rd % 8] >= $time;
+      end
       waiting = fmt_tvalid && !fmt_tready;
       waiting_word = {fmt_tid, fmt_tdata};
 
@@ -326,8 +335,6 @@ module audio_clock_i2s_rx_tb;
           if (fmt_tdata[3:0] !== 4'd3)
             $fatal(1, "right preamble %h in pair %d", fmt_tdata[3:0], pairs_out);
 
-          is_fill = !(raw_rd != raw_wr &&
-                      {out_left[31:4], fmt_tdata[31:4]} === raw_fifo[raw_rd % 8]);
           if (is_fill) begin
             if ({out_left[31:4], fmt_tdata[31:4]} !== 56'd0)
               $fatal(1, "pair %d is neither received nor silent: %h %h",
@@ -340,17 +347,29 @@ module audio_clock_i2s_rx_tb;
             run_last = pair_start;
             run_pairs = run_pairs + 1;
           end else begin
+            if ({out_left[31:4], fmt_tdata[31:4]} !== raw_fifo[raw_rd % 8])
+              $fatal(1, "live pair %d mismatch: %h %h", raw_rd, out_left, fmt_tdata);
             raw_rd = raw_rd + 1;
             recovering = 0;
             run_pairs = 0;
           end
 
-          // A frame is 520.8 clocks; loss detection may delay the first fill.
-          if (prev_start >= 0 && (is_fill || prev_fill)) begin
-            if (pair_start - prev_start > 600 ||
-                (is_fill && pair_start - prev_start < 505))
-              $fatal(1, "silence pacing: %d clocks before pair %d",
-                     pair_start - prev_start, pairs_out);
+          // Loss detection can delay the first fill. Returning data must
+          // replace a scheduled fill, without compressing the NEXT step.
+          if (is_fill && (pair_start - prev_start > 600 || pair_start - prev_start < 505))
+            $fatal(1, "silence pacing: %d clocks before pair %d",
+                   pair_start - prev_start, pairs_out);
+          if (prev_fill && !is_fill) begin
+            first_live_step = pair_start - prev_start;
+            if (first_live_step < 520 || first_live_step > 521)
+              $fatal(1, "handoff after %d clocks at pair %d", first_live_step, pairs_out);
+            after_join = 1;
+          end else if (after_join) begin
+            next_live_step = pair_start - prev_start;
+            if (is_fill || next_live_step < 515 || next_live_step > 525)
+              $fatal(1, "second live pair after %d clocks", next_live_step);
+            joins = joins + 1;
+            after_join = 0;
           end
           prev_start = pair_start;
           prev_fill = is_fill;
@@ -424,12 +443,67 @@ module audio_clock_i2s_rx_tb;
     end
   end
 
+  task automatic silent_restart(input integer frames);
+    begin
+      raw_sdata = 0;
+      serial_edges = 0;
+      raw_beats = 0;
+      fmt_beats = 0;
+      first_raw = 0;
+      first_bad_pcm = 0;
+      first_bad_channel = 0;
+      serial_leak = 0;
+      raw_bad = 0;
+      fmt_bad = 0;
+      restart_window = 1;
+      repeat (frames) send_bits(64, 32'd0);
+      @(negedge axi_clk);
+      restart_window = 0;
+    end
+  endtask
+
+  // Reproduce the A4000 trace with one complete clockless bin. The 53-bit
+  // stop gives 12214 falls in bin 0. Return at tick 21822 gives 9606 in
+  // bin 2. Count formatter handshakes, independently of the probe RTL.
+  task automatic check_handoff(input integer return_tick);
+    integer bin_no, before_pairs, before_joins, count;
+    begin
+      repeat (14) send_bits(64, RESTART_MARKER);
+      @(negedge axi_clk);
+      before_pairs = pairs_out;
+      before_joins = joins;
+      fork
+        begin
+          for (bin_no = 1; bin_no <= 4; bin_no = bin_no + 1) begin
+            repeat (100000) @(negedge axi_clk);
+            count = pairs_out - before_pairs;
+            if (count != 192 * bin_no)
+              $fatal(1, "return at %d: %d pairs in %d bins", return_tick, count, bin_no);
+          end
+        end
+        begin
+          repeat (190) send_bits(64, RESTART_MARKER);
+          send_bits(53, RESTART_MARKER);
+        end
+        begin
+          repeat (200000 + return_tick) @(negedge axi_clk);
+          silent_restart(350);
+        end
+      join
+      if (joins != before_joins + 1 || serial_leak || fmt_bad || !raw_bad)
+        $fatal(1, "bad silent restart at tick %d", return_tick);
+      $display("RX handoff tick=%0d pairs=%0d steps=%0d,%0d", return_tick,
+               count, first_live_step, next_live_step);
+    end
+  endtask
+
   task automatic sweep_restarts;
-    integer pos;
+    integer pos, before_joins;
     reg [63:0] serial_mask, raw_mask, fmt_mask;
     begin
       // Do not reset the bridge, receiver or DMA between interruptions.
       for (pos = 0; pos < 64; pos = pos + 1) begin
+        before_joins = joins;
         repeat (12) send_bits(64, RESTART_MARKER);
         send_bits(pos + 1, RESTART_MARKER);
         #50003;
@@ -438,20 +512,7 @@ module audio_clock_i2s_rx_tb;
                             raw_fifo[(raw_wr-1) % 8][23:8]} !== RESTART_MARKER)
           $fatal(1, "receiver not primed before stop at bit %0d", pos);
 
-        raw_sdata = 0;
-        serial_edges = 0;
-        raw_beats = 0;
-        fmt_beats = 0;
-        first_raw = 0;
-        first_bad_pcm = 0;
-        first_bad_channel = 0;
-        serial_leak = 0;
-        raw_bad = 0;
-        fmt_bad = 0;
-        restart_window = 1;
-        repeat (12) send_bits(64, 32'd0);
-        @(negedge axi_clk);
-        restart_window = 0;
+        silent_restart(12);
         if (serial_edges < 128 || raw_beats < 8 || fmt_beats < 8)
           $fatal(1, "no relock at bit %0d: edges=%0d raw=%0d fmt=%0d",
                  pos, serial_edges, raw_beats, fmt_beats);
@@ -464,7 +525,7 @@ module audio_clock_i2s_rx_tb;
         // Silence forever would also hide the transient. Require both
         // channels of a different live marker after every interruption.
         repeat (8) send_bits(64, 32'h369c_a5f0);
-        if (last_pcm !== 32'h369c_a5f0)
+        if (joins != before_joins + 1 || last_pcm !== 32'h369c_a5f0)
           $fatal(1, "stereo did not resume at bit %0d: %h", pos, last_pcm);
       end
       // Report every bad position, not just the first one.
@@ -476,7 +537,7 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
-  integer mark;
+  integer mark, return_tick;
   initial begin
     repeat (8) @(posedge fclk_in);
     bridge_resetn = 1'b1;
@@ -484,6 +545,10 @@ module audio_clock_i2s_rx_tb;
     axi_resetn = 1'b1;
     repeat (8) @(posedge axi_clk);
     axi_write(8'h08, 32'h00000001);
+    if ($value$plusargs("HANDOFF_%d", return_tick)) begin
+      check_handoff(return_tick);
+      $finish;
+    end
     if ($test$plusargs("RESTART_SWEEP")) begin
       sweep_restarts();
       $finish;

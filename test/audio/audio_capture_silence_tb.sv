@@ -50,6 +50,7 @@ module audio_capture_silence_tb;
   integer wr = 0, rd = 0, accepted = 0;
   reg rx_wanted = 0;
   integer right_accept_time = 0;
+  integer live_start = 0;
   integer fill_time [0:2047];
   integer fills = 0, left_index = 0, words_out = 0;
   reg out_left_pending = 0, left_was_fill = 0, seen_real = 0;
@@ -90,7 +91,8 @@ module audio_capture_silence_tb;
         if (is_fill) begin
           fill_time[fills] = now();
           fills = fills + 1;
-        end
+        end else
+          live_start = now();
         left_was_fill = is_fill;
         left_index = (left_index + 1) % 192;
       end else if (!is_fill) begin
@@ -343,6 +345,39 @@ module audio_capture_silence_tb;
       end
       @(negedge clk);
       out_ready = 0;
+    end
+  endtask
+
+  // The next left can arrive while a clean pair still waits for its
+  // silence slot. Vary subsequent receiver periods: follow the input,
+  // rather than continuing to generate a fixed 48 kHz output clock.
+  task automatic check_live_delay;
+    integer anchor, delay_ticks, i, period, first;
+    begin
+      bclk_stop(0);
+      wait_fills(fills + 3);
+      first = fill_time[fills-1];
+      bclk_start();
+      send_pair(10);
+      anchor = right_accept_time;
+      forbid_after_real = 1;
+      for (i = 0; i < 12; i = i+1) begin
+        send_left(1);
+        while (rd != wr-1 && now() - anchor < FRAME) clocks(1);
+        if (rd != wr-1) $fatal(1, "pending pair did not drain");
+        if (i == 0) begin
+          if (live_start - first < 520 || live_start - first > 521)
+            $fatal(1, "first live step %d", live_start - first);
+          delay_ticks = live_start - anchor;
+        end else if (live_start - anchor != delay_ticks)
+          $fatal(1, "live delay changed from %d to %d", delay_ticks, live_start - anchor);
+        period = i[0] ? 518 : 524;
+        while (now() < anchor + period - 1) clocks(1);
+        send_right(1);
+        if (right_accept_time - anchor != period) $fatal(1, "receiver backpressured");
+        anchor = right_accept_time;
+      end
+      drain();
     end
   endtask
 
@@ -613,6 +648,19 @@ module audio_capture_silence_tb;
       drain();
       clocks(2 * FRAME);
     end
+
+    check_live_delay();
+
+    // A second stop must not erase a complete pair waiting for its slot.
+    bclk_stop(1);
+    wait_fills(fills + 2);
+    bclk_start();
+    send_pair(10);
+    bclk_stop(0);
+    drain();
+    wait_fills(fills + 2);
+    bclk_start();
+    recover();
 
     // Repeated losses of assorted length and phase.
     for (n = 0; n < 40; n = n + 1) begin

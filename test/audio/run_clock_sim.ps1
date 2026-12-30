@@ -68,6 +68,11 @@ try {
     if ($RestartSweep) {
         Build-Bench 'audio_clock_i2s_rx_tb' ($receiverSources + $probe + $silence)
         Invoke-Bench 'audio_clock_i2s_rx_tb' 'STEREO RX RESTART PASS' 'RESTART_SWEEP'
+        # Start each replay from the same phase. The last two returns
+        # straddle a silence deadline by one 25 MHz clock.
+        foreach ($tick in 21822, 21875, 21876) {
+            Invoke-Bench 'audio_clock_i2s_rx_tb' "RX handoff tick=$tick pairs=768" "HANDOFF_$tick"
+        }
         return
     }
 
