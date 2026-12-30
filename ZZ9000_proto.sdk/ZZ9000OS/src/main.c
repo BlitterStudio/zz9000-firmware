@@ -3316,6 +3316,17 @@ int main() {
 					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
 						value = z3_write_query(&present);
 					} else if (config_query_key ==
+					           ZZ_CONFIG_KEY_CPU_OVERCLOCK) {
+						/* 0 at the boot clock and once clock
+						 * control stopped: the card is then
+						 * at 667 or parked at 500 MHz. */
+						uint16_t control;
+
+						(void)cpu_clock_query(&control);
+						value = control ?
+							(uint16_t)cpu_clock_overclock_mhz() : 0;
+						present = 1;
+					} else if (config_query_key ==
 					           ZZ_CONFIG_KEY_RASTERIX_CLOCK) {
 						/* live CSR state, Zorro III only */
 						value = 0;

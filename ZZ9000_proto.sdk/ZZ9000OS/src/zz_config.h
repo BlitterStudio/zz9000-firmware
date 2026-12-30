@@ -168,6 +168,13 @@ enum zz_config_key {
 	 * write paths (MNTZORRO_CAP_Z3_WRITE_PATHS); REG_ZZ_Z3_WRITE changes
 	 * the level and the file key zorro3_write sets it at boot. */
 	ZZ_CONFIG_KEY_Z3_WRITE = 50,
+	/* Runtime ARM CPU overclock, query only: the working clock of the
+	 * cpu_overclock plan in MHz (683..1100), 0 while the card works at
+	 * the 667 MHz boot clock (no key, a plan skipped after a watchdog
+	 * reset, refused, or one that did not lock). Present on firmware
+	 * that reads the file key cpu_overclock, which sets it at cold boot;
+	 * there is no register to change it on the running card. */
+	ZZ_CONFIG_KEY_CPU_OVERCLOCK = 51,
 	ZZ_CONFIG_KEY_NUM
 };
 

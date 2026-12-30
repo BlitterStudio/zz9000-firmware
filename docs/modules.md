@@ -326,6 +326,13 @@ The key reports the running card, with or without a `cpu_clock` line in
 `ZZ9000.CFG`. Read it at every status refresh. Status polling does not count
 as activity, so it does not keep Auto at the higher speed.
 
+Key 51 (`ZZ9K_CFG_KEY_CPU_OVERCLOCK`) reads the same way. Its flag is set on
+firmware that knows the [`cpu_overclock`](configuration.md#arm-cpu-overclock)
+key. Its value is the working clock in MHz while the card runs that plan, and
+0 while it works at 667 MHz. With a non-zero value, a clear LOW bit in key 48
+means this clock instead of 667 MHz. Only the file changes the overclock, at
+the next cold boot.
+
 | Bits | Meaning |
 |---|---|
 | 1:0 | Policy: 0 Auto, 1 Performance, 2 Power saving |
