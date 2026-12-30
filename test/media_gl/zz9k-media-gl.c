@@ -41,10 +41,11 @@
 #define SCREEN_BYTES ((unsigned long)SCREEN_W * SCREEN_H * 3)
 #define TILE 256
 #define MAX_TILES 16
-#define CHUNK_BYTES 32768U
+#define INPUT_PER_PICTURE 16384U
 #define WAIT_US 2000000UL
 #define DEFAULT_COUNT 150
 #define FRAME_US 40000UL /* 25 pictures a second */
+#define PREFETCH_CUTOFF_US 12000UL /* Leave room for upload and drawing. */
 #define OVERLAY_SPRITES 24
 #define SPRITE_TEX 32
 
@@ -63,10 +64,17 @@ static uint32_t session;
 
 static FILE *film;
 static uint8_t film_head[16384];
-static uint32_t chunk_offset, chunk_length;
+static uint32_t chunk_bytes, chunk_offset, chunk_length;
+static unsigned long feed_interval;
 static int film_ended, eof_sent;
 
-static int in_sequence, use_copy, use_overlay, use_prefetch, stopped;
+static int in_sequence, use_copy, use_overlay, use_prefetch, paced, stopped;
+static int work_next, prefetch_after_swap;
+static unsigned long work_us, work_ticks;
+static struct {
+  unsigned long preroll, late, behind;
+  uint64_t elapsed, spare, worst;
+} pace;
 static unsigned long prefetched, deferred;
 static unsigned long slow_pictures, first_us, last_us;
 static GLuint sprite;
@@ -74,13 +82,15 @@ static GLuint textures[MAX_TILES];
 static int tiles_x, tiles_y;
 static uint8_t *fast_picture;
 
-enum { FEED, DECODE, WAIT, COLOURS, COPY, UPDATE, DRAW, WHOLE, STEPS };
+enum { FEED, DECODE, WAIT, COLOURS, WORK, COPY, UPDATE, DRAW, WHOLE, STEPS };
 static struct {
   const char *name;
-  unsigned long count, sum, most;
+  unsigned long count, most;
+  uint64_t sum;
 } steps[STEPS] = {
   { "read + send film", 0, 0, 0 },  { "decode call", 0, 0, 0 },
   { "wait for picture", 0, 0, 0 },  { "card: colours", 0, 0, 0 },
+  { "68k work", 0, 0, 0 },
   { "copy to fast RAM", 0, 0, 0 },  { "texture updates", 0, 0, 0 },
   { "draw + swap", 0, 0, 0 },       { "whole picture", 0, 0, 0 }
 };
@@ -116,6 +126,59 @@ static void add_step(int step, unsigned long us)
   }
 }
 
+/* Fixed work, not a spin to a timestamp: losing the CPU to another task
+ * must not make the simulated game do less work. */
+static struct {
+  int x, y, dx, dy;
+} objects[64];
+
+static void move_objects(unsigned long ticks)
+{
+  while (ticks--) {
+    int i;
+    for (i = 0; i < 64; i++) {
+      objects[i].x += objects[i].dx;
+      objects[i].y += objects[i].dy;
+      if ((unsigned)objects[i].x >= SCREEN_W) {
+        objects[i].dx = -objects[i].dx;
+      }
+      if ((unsigned)objects[i].y >= SCREEN_H) {
+        objects[i].dy = -objects[i].dy;
+      }
+    }
+  }
+}
+
+static void calibrate_work(void)
+{
+  unsigned long ticks = 1, elapsed, best;
+  int i;
+
+  for (i = 0; i < 64; i++) {
+    objects[i].x = i * 7;
+    objects[i].y = i * 5;
+    objects[i].dx = 1 + i % 7;
+    objects[i].dy = 1 + i % 5;
+  }
+  /* Use the fastest of three samples to limit scheduler interference. */
+  do {
+    ticks *= 2;
+    best = ~0UL;
+    for (i = 0; i < 3; i++) {
+      unsigned long start = now_us();
+      move_objects(ticks);
+      elapsed = now_us() - start;
+      if (elapsed < best) {
+        best = elapsed;
+      }
+    }
+  } while (best < 4000);
+  work_ticks = ((uint64_t)ticks * work_us + best / 2) / best;
+  if (!work_ticks) {
+    work_ticks = 1;
+  }
+}
+
 static int failed(const char *what, int status)
 {
   if (status == ZZ9K_STATUS_CANCELLED) { /* zz9k_host.c took the Ctrl-C */
@@ -137,7 +200,7 @@ static int feed_film(int ahead)
 
   if (chunk_offset >= chunk_length && !film_ended) {
     chunk_length =
-        (uint32_t)fread((void *)input.data, 1, CHUNK_BYTES, film);
+        (uint32_t)fread((void *)input.data, 1, chunk_bytes, film);
     chunk_offset = 0;
     if (chunk_length == 0) {
       film_ended = 1;
@@ -382,13 +445,56 @@ static void draw_overlay(unsigned long frame)
   glDisable(GL_BLEND);
 }
 
-/* Measure from one swap to the next, including startup on the first picture
- * and the final wait for the renderer on the last. */
-static unsigned long show_picture(const uint8_t *picture, unsigned long since,
-                                  int final)
+/* Count completion before sleeping. Carry both late frames and timer
+ * overshoot into the next slot, even across a 32-bit EClock time wrap. */
+static int finish_slot(unsigned long *since, unsigned long after)
 {
-  unsigned long begun = now_us(), after;
+  uint64_t deadline = (uint64_t)steps[WHOLE].count * FRAME_US;
 
+  pace.elapsed += after - *since;
+  *since = after;
+  if (pace.elapsed > deadline) {
+    uint64_t late = pace.elapsed - deadline;
+    pace.late++;
+    pace.behind += late >= FRAME_US;
+    if (late > pace.worst) {
+      pace.worst = late;
+    }
+  } else {
+    pace.spare += deadline - pace.elapsed;
+    while (pace.elapsed < deadline) {
+      timer_request.tr_node.io_Command = TR_ADDREQUEST;
+      timer_request.tr_time.tv_secs = 0;
+      timer_request.tr_time.tv_micro = (ULONG)(deadline - pace.elapsed);
+      if (DoIO((struct IORequest *)&timer_request) != 0) {
+        printf("timer wait failed\n");
+        return 0;
+      }
+      after = now_us();
+      pace.elapsed += after - *since;
+      *since = after;
+    }
+  }
+  return 1;
+}
+
+static unsigned long game_work(unsigned long start)
+{
+  unsigned long end;
+  move_objects(work_ticks);
+  end = now_us();
+  add_step(WORK, end - start);
+  return end;
+}
+
+static int show_picture(const uint8_t *picture, unsigned long *since, int final,
+                        int feed_after_swap)
+{
+  unsigned long begun = now_us(), after, concurrent = 0;
+
+  if (work_ticks && !work_next) {
+    begun = game_work(begun);
+  }
   if (use_copy) {
     CopyMem((APTR)picture, fast_picture, plan.picture_bytes);
     after = now_us();
@@ -408,18 +514,36 @@ static unsigned long show_picture(const uint8_t *picture, unsigned long since,
     draw_overlay(steps[WHOLE].count);
   }
   mglSwitchDisplay();
-  if (in_sequence || final) {
+  /* Charge the rendering window to input and game work, not twice to
+   * draw + swap. Both still count against this picture's deadline. */
+  if (feed_after_swap) {
+    unsigned long start = now_us();
+    if (feed_film(1) != 0) {
+      glFinish();
+      return 0;
+    }
+    concurrent = now_us() - start;
+  }
+  if (work_ticks && work_next) {
+    unsigned long start = now_us();
+    concurrent += game_work(start) - start;
+  }
+  if (paced || in_sequence || final) {
     glFinish();
   }
   after = now_us();
-  add_step(DRAW, after - begun);
-  last_us = after - since;
-  if (!steps[WHOLE].count) {
+  add_step(DRAW, after - begun - concurrent);
+  last_us = after - *since;
+  add_step(WHOLE, last_us);
+  if (paced) {
+    return finish_slot(since, after);
+  }
+  *since = after;
+  if (steps[WHOLE].count == 1) {
     first_us = last_us;
   }
   slow_pictures += last_us > FRAME_US;
-  add_step(WHOLE, last_us);
-  return after;
+  return 1;
 }
 
 static int make_textures(void)
@@ -601,11 +725,12 @@ static int alloc_buffer(ZZ9KSharedBuffer *buffer, uint32_t bytes,
   return 1;
 }
 
-static void print_steps(unsigned long shown, unsigned long run_us,
+static void print_steps(unsigned long shown, uint64_t run_us,
                         const ZZ9KMediaOutMpegInfo *info)
 {
-  unsigned long tenths =
-      run_us ? (unsigned long)((uint64_t)shown * 10000000ULL / run_us) : 0;
+  /* Round paced throughput so a small final timer overshoot reads 25.0. */
+  uint64_t numerator = (uint64_t)shown * 10000000ULL;
+  unsigned long tenths = run_us ? (numerator + (paced ? run_us / 2 : 0)) / run_us : 0;
   int i;
 
   printf("%s, %s%s, %lux%lu -> %lux%lu: %lu pictures, %lu.%lu a second\n",
@@ -615,16 +740,39 @@ static void print_steps(unsigned long shown, unsigned long run_us,
          (unsigned long)info->width, (unsigned long)info->height,
          (unsigned long)plan.width, (unsigned long)plan.height, shown,
          tenths / 10, tenths % 10);
-  printf("25 fps: %lu of %lu intervals over %lu us (first %lu, last %lu us)\n",
-         slow_pictures, shown, FRAME_US, first_us, last_us);
+  if (paced) {
+    printf("PACE: 25 fps, pre-roll %lu us, elapsed %lu.%06lu s\n",
+           pace.preroll, (unsigned long)(run_us / 1000000),
+           (unsigned long)(run_us % 1000000));
+    printf("deadlines: %lu of %lu late, %lu by a frame or more, "
+           "worst %lu.%06lu s, average spare %lu us\n",
+           pace.late, shown, pace.behind, (unsigned long)(pace.worst / 1000000),
+           (unsigned long)(pace.worst % 1000000),
+           (unsigned long)(pace.spare / shown));
+    if (work_ticks) {
+      unsigned long checksum = 0;
+      for (i = 0; i < 64; i++) {
+        checksum = checksum * 31 + objects[i].x + objects[i].y;
+      }
+      printf("WORK: target %lu us, %lu ticks per picture, %s, checksum %08lx\n",
+             work_us, work_ticks, work_next ? "after swap" : "before upload",
+             checksum);
+    }
+  } else {
+    printf("25 fps: %lu of %lu intervals over %lu us (first %lu, last %lu us)\n",
+           slow_pictures, shown, FRAME_US, first_us, last_us);
+  }
   if (use_prefetch) {
-    printf("PREFETCH: %lu ahead, %lu busy, %lu on demand\n",
-           prefetched, deferred, steps[FEED].count - prefetched - deferred);
+    printf("PREFETCH: %lu ahead, %lu busy, %lu on demand%s%s\n",
+           prefetched, deferred, steps[FEED].count - prefetched - deferred,
+           feed_interval == 1 ? " (16 KiB per picture)" : "",
+           prefetch_after_swap ? " (after swap)" : "");
   }
   for (i = 0; i < STEPS; i++) {
     if (steps[i].count) {
       printf("  %-17s %5lu x, average %6lu us, most %6lu us\n", steps[i].name,
-             steps[i].count, steps[i].sum / steps[i].count, steps[i].most);
+             steps[i].count, (unsigned long)(steps[i].sum / steps[i].count),
+             steps[i].most);
     }
   }
 }
@@ -638,7 +786,30 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
   int slot = 0, status;
 
   *last = -1;
+  if (paced) {
+    /* Warm up the draw with black textures, without presenting it. */
+    draw_picture();
+    if (use_overlay) {
+      draw_overlay(0);
+    }
+    glFinish();
+    status = next_picture(&slot);
+    if (status != 0 || finish_picture(slot) != 0) {
+      if (status < 0 && !stopped) {
+        printf("no picture was shown\n");
+      }
+      return 0;
+    }
+    *last = slot;
+    decoded++;
+    pace.preroll = now_us() - since;
+    since = now_us();
+    if (in_sequence && !show_picture(slot_data(slot), &since, 0, 0)) {
+      return 0;
+    }
+  }
   while (decoded < count && !stop_wanted()) {
+    int feed_after_swap = 0;
     status = next_picture(&slot);
     if (status > 0) {
       return 0;
@@ -650,30 +821,31 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
     if (in_sequence && finish_picture(slot) != 0) {
       return 0;
     }
-    /* Leave the second half of a 25 fps interval for input and drawing.
-     * Space out speculative writes so short pictures don't flood the FIFO. */
+    /* Decide at the same point for either schedule. The first unpaced,
+     * overlapped decode has no swap, so leave that opportunity unused. */
     if (use_prefetch && !eof_sent && decoded < count && decoded >= next_feed &&
-        now_us() - since < FRAME_US / 2) {
-      if (feed_film(1) != 0) {
+        (!prefetch_after_swap || in_sequence || *last >= 0) &&
+        now_us() - since < PREFETCH_CUTOFF_US) {
+      feed_after_swap = prefetch_after_swap;
+      if (!feed_after_swap && feed_film(1) != 0) {
         return 0;
       }
-      next_feed = decoded + 2;
+      next_feed = decoded + feed_interval;
     }
-    if (in_sequence) {
-      since = show_picture(slot_data(slot), since, 0);
-    } else {
-      /* Show the previous picture while the card converts the new one. */
-      if (*last >= 0) {
-        since = show_picture(slot_data(*last), since, 0);
-      }
-      if (finish_picture(slot) != 0) {
-        return 0;
-      }
+    /* Show the previous picture while the card converts the new one. */
+    if ((in_sequence || *last >= 0) &&
+        !show_picture(slot_data(in_sequence ? slot : *last), &since, 0,
+                      feed_after_swap)) {
+      return 0;
+    }
+    if (!in_sequence && finish_picture(slot) != 0) {
+      return 0;
     }
     *last = slot;
   }
-  if (!in_sequence && *last >= 0) {
-    show_picture(slot_data(*last), since, 1);
+  if (!in_sequence && *last >= 0 &&
+      !show_picture(slot_data(*last), &since, 1, 0)) {
+    return 0;
   }
   if (stopped) {
     printf("*** Break\n");
@@ -682,7 +854,7 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
     printf("no picture was shown\n");
     return stopped;
   }
-  print_steps(steps[WHOLE].count, steps[WHOLE].sum, info);
+  print_steps(steps[WHOLE].count, paced ? pace.elapsed : steps[WHOLE].sum, info);
   return 1;
 }
 
@@ -758,7 +930,7 @@ static int run(ZZ9KMediaOutOptions *options)
     goto done;
   }
   if (!alloc_buffer(&pictures, plan.buffer_bytes, "picture buffer") ||
-      !alloc_buffer(&input, CHUNK_BYTES, "input buffer")) {
+      !alloc_buffer(&input, chunk_bytes, "input buffer")) {
     rc = 10;
     goto done;
   }
@@ -808,6 +980,9 @@ static int run(ZZ9KMediaOutOptions *options)
     make_sprite();
   }
   glFinish(); /* Keep texture setup out of both timings. */
+  if (work_us) {
+    calibrate_work();
+  }
   if (!play(options->count, &info, &last)) {
     goto done;
   }
@@ -840,13 +1015,15 @@ done:
 int main(void)
 {
   static ZZ9KMediaOutOptions options;
-  LONG args[7] = { 0 };
+  LONG args[12] = { 0 };
   struct RDArgs *rdargs;
+  struct MsgPort *timer_port;
   struct EClockVal clock;
   int rc = 20;
 
   rdargs = ReadArgs(
-      (CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S",
+      (CONST_STRPTR)"FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S,"
+                    "PACE/S,WORK/K/N,NEXT/S,AFTERSWAP/S,SMALL/S",
       args, NULL);
   if (!rdargs) {
     PrintFault(IoErr(), (CONST_STRPTR)"zz9k-media-gl");
@@ -859,13 +1036,46 @@ int main(void)
   in_sequence = args[2] != 0;
   use_overlay = args[5] != 0;
   use_prefetch = args[6] != 0;
+  paced = args[7] != 0;
+  work_next = args[9] != 0;
+  prefetch_after_swap = args[10] != 0;
+  if (args[11] && !use_prefetch) {
+    printf("SMALL requires PREFETCH\n");
+    FreeArgs(rdargs);
+    return 10;
+  }
+  /* Both schedules can send the same number of bytes over two pictures. */
+  feed_interval = args[11] ? 1 : 2;
+  chunk_bytes = INPUT_PER_PICTURE * feed_interval;
+  if (prefetch_after_swap && !use_prefetch) {
+    printf("AFTERSWAP requires PREFETCH\n");
+    FreeArgs(rdargs);
+    return 10;
+  }
+  if (work_next && !args[8]) {
+    printf("NEXT requires WORK and PACE\n");
+    FreeArgs(rdargs);
+    return 10;
+  }
+  if (args[8]) {
+    work_us = *(LONG *)args[8];
+    if (!paced || work_us > FRAME_US) {
+      printf("WORK requires PACE and 0 to %lu microseconds\n", FRAME_US);
+      FreeArgs(rdargs);
+      return 10;
+    }
+  }
   if (args[3] && *(LONG *)args[3] > 0) {
     options.count = (uint32_t)*(LONG *)args[3];
   }
+  timer_port = paced ? CreateMsgPort() : NULL;
+  timer_request.tr_node.io_Message.mn_ReplyPort = timer_port;
+  timer_request.tr_node.io_Message.mn_Length = sizeof(timer_request);
   if (args[4] && !zz9k_mediaout_parse_size((const char *)args[4],
                                            &options.width, &options.height)) {
     printf("SIZE is WIDTHxHEIGHT, for example 512x288\n");
-  } else if (OpenDevice((CONST_STRPTR)TIMERNAME, UNIT_VBLANK,
+  } else if ((paced && !timer_port) ||
+             OpenDevice((CONST_STRPTR)TIMERNAME, paced ? UNIT_MICROHZ : UNIT_VBLANK,
                         (struct IORequest *)&timer_request, 0) != 0) {
     printf("timer.device does not open\n");
   } else {
@@ -879,6 +1089,9 @@ int main(void)
       printf("cannot open %s\n", options.path);
     }
     CloseDevice((struct IORequest *)&timer_request);
+  }
+  if (timer_port) {
+    DeleteMsgPort(timer_port);
   }
   FreeArgs(rdargs);
   return rc;

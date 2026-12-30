@@ -9,7 +9,8 @@ a pointer into a slot, with mipmap generation off. Both texture filters use
 `GL_NEAREST` so the picture edges never blend with unused black texels in
 the last row or column of tiles.
 
-It plays no sound and does not keep the film's speed: it runs as fast as it can.
+It plays no sound and ignores the film's picture rate. It runs as fast as it
+can, or at a fixed 25 pictures a second with `PACE`.
 
 ## Building
 
@@ -37,7 +38,7 @@ Copy the program and the film to `RAM:`, so that no disk is measured.
 
 ```
 Stack 100000
-zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S
+zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S,PACE/S,WORK/K/N,NEXT/S,AFTERSWAP/S,SMALL/S
 ```
 
 - `SEQ` finishes every step before the next one starts, so each line is the
@@ -52,11 +53,28 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S
   They share one 32x32 RGBA texture, uploaded once before playback. MiniGL
   blends the cyan centres at half opacity, with solid white rims and
   transparent corners. The sprites stay the same size with `SIZE`.
-- `PREFETCH` tries to send up to 32 KiB of input before the decoder asks
-  for it. It tries at most once every two pictures, and only if less than
-  20 ms has passed since the last swap or the start of playback. The write
-  can overlap colour conversion unless you use `SEQ`. Without `PREFETCH`
-  the program sends input only when the decoder asks.
+- `PREFETCH` tries to send input before the decoder asks for it. By default
+  it tries up to 32 KiB once every two pictures. It checks after decode and
+  any `SEQ` conversion wait. If 12 ms or more have passed since the interval
+  began (after any pacing wait), it tries again on the next picture instead.
+  The write normally comes before texture upload and can overlap colour
+  conversion unless you use `SEQ`. Without `PREFETCH` the program sends
+  input only on demand.
+- `SMALL` requires `PREFETCH`. It tries up to 16 KiB every picture instead.
+  Both schedules allow 32 KiB of speculative input over two pictures.
+  `SMALL` also uses 16 KiB chunks for on-demand input, including pre-roll.
+  The decoder can request more than one chunk per picture.
+- `AFTERSWAP` requires `PREFETCH`. It keeps the same decision point but
+  reads and sends the chunk after `mglSwitchDisplay`, before any `NEXT`
+  work or `glFinish`. This lets input overlap rendering, but leaves less
+  time for game logic. With unpaced, overlapped playback the first decode
+  has no swap, so reading ahead starts no earlier than the second decode.
+  Input the decoder asks for still goes through immediately.
+- `PACE` plays at 25 pictures a second. See [Paced runs](#paced-runs).
+- `WORK` adds CPU work to each picture of a paced run, from 0 to 40000
+  microseconds nominal. It needs `PACE`.
+- `NEXT` moves that work to just after `mglSwitchDisplay`. It needs `WORK`
+  and `PACE`.
 
 Compare the cost of the sprites, then try reading ahead with the same draw:
 ```
@@ -72,10 +90,68 @@ the unsent data and lets the decoder run before trying again.
 `read + send film` includes all attempts. With `SEQ`, the decoder can ask
 for the end-of-file marker after the last timed interval.
 
-The `25 fps` line counts intervals longer than 40 ms, including startup and
-the final wait. It prints the first and last times separately. With `COUNT 1`
+Without `PACE`, the `25 fps` line counts intervals longer than 40 ms, including
+startup and the final wait. It prints the first and last times. With `COUNT 1`
 they refer to the same interval. These are timings from the Amiga with sync
 off, not a count of missed display refreshes.
+
+## Paced runs
+
+`PACE` uses 25 pictures a second whatever the film's rate, with sync off.
+Before the clock starts, the program draws the initial black textures, with
+the sprites if `OVERLAY` is set, calls `glFinish` and gets the first decoded
+picture ready. This pre-roll is reported separately.
+
+Each picture has a 40000 microsecond slot. All deadlines count from the
+start of the clock: the first is 40000 microseconds after it, the second
+80000, and so on. The program calls `glFinish` after every swap. If a picture
+finishes early, it waits with timer.device until the next slot. If it finishes
+late, the next one starts at once. Late pictures are not skipped and do not
+move later deadlines, so the program catches up when it can.
+
+These times show when `glFinish` returned. They do not prove when the display
+scanned a picture out.
+
+A paced run reports:
+
+- the pre-roll time
+- the elapsed time, including the waits
+- the number of late pictures and the worst lateness
+- the number of pictures a full 40000 microseconds or more behind
+- the average spare time per picture in microseconds, with a late picture
+  counted as 0
+
+The step times for input, decode and conversion include the first picture.
+Calibration runs before pre-roll and neither counts towards playback time.
+
+`WORK` runs a fixed, calibrated number of integer movement updates for 64
+objects in each picture. By default it runs before the texture updates and can overlap
+a conversion that is still pending. The program reports the time the work
+really took, including any time it was preempted, which can differ from the
+number you asked for.
+
+With `NEXT`, the 68k works on the next game update while the card can still
+be rendering the current picture. The program does the same work even on the
+last picture. A deadline now requires both the work and `glFinish` to finish
+in time. This only helps if the game can do that work one picture ahead.
+
+Run a baseline, then try a few budgets with the same draw:
+```
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE SMALL
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE AFTERSWAP
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 5000
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 10000
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 10000 NEXT
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 10000 NEXT SMALL
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 10000 NEXT AFTERSWAP
+zz9k-media-gl test.mpg OVERLAY PREFETCH PACE WORK 20000
+```
+
+The spare time and the `WORK` runs show how much CPU headroom this program
+has. The movement updates stand in for application logic. A real program uses
+memory and the cache differently and may take uneven time from picture to
+picture, so measure it with its own code.
 
 ## The output
 
@@ -85,10 +161,11 @@ off, not a count of missed display refreshes.
 | decode call | the DECODE and PRESENT calls |
 | wait for picture | from the PRESENT reply until the picture is complete |
 | card: colours | the conversion as the card measured it |
+| 68k work | elapsed time for the simulated game logic with a nonzero `WORK` budget |
 | copy to fast RAM | `COPY` only |
 | texture updates | all `glTexSubImage2D` calls, and `glFinish` with `SEQ` |
-| draw + swap | the film, optional sprites and `mglSwitchDisplay`, plus `glFinish` on the last picture or every picture with `SEQ` |
-| whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last |
+| draw + swap | the film, optional sprites and `mglSwitchDisplay`, plus `glFinish` on the last picture or on every picture with `SEQ` or `PACE`. Excludes `AFTERSWAP` input and `NEXT` work. |
+| whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last. With `PACE`, the active time until the picture is presented, without the pacing wait |
 
 At the end it draws the last picture from card memory and from Fast RAM.
 It draws and reads back black textures before each upload. The two black
