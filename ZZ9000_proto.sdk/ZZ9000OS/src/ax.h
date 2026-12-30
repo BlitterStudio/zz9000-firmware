@@ -5,16 +5,26 @@
 #include <stdint.h>
 
 /*
- * Immutable identity for the production DSP image using the
- * hardware-selected TDM8 slot-0/1 transport. Increment whenever the
+ * Immutable identity for the production DSP image. Increment whenever the
  * compiled signal graph changes; this is a bench identity, not the
  * firmware or coordinated release version.
  */
-#define ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID 0xa206U
-#define ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01   0x0c22U
+#define ZZ_AUDIO_CAPTURE_CANDIDATE_BUILD_ID 0xa207U
+/* ADAU1701 serial output control (0x081E) values. Both are 16-bit, 48 kHz
+ * clock master with the MSB delayed by one BCLK. */
+#define ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01   0x0c22U /* TDM8, BCLK 256*Fs */
+#define ZZ_AUDIO_CODEC_SERIAL_I2S_STEREO    0x0802U /* stereo, BCLK 64*Fs */
 #define ZZ_AUDIO_CODEC_MP_CONTROL           0x444444U
 #define ZZ_AUDIO_CODEC_CORE_LOADING         0x0018U
 #define ZZ_AUDIO_CODEC_CORE_RUNNING         0x001cU
+
+/* The serial format has to match the FPGA audio bridge. ax_stereo is the
+ * MNTZORRO_CAP_AX_STEREO capability of the running bitstream. */
+static inline uint16_t audio_adau_serial_output_control(int ax_stereo)
+{
+	return ax_stereo ? ZZ_AUDIO_CODEC_SERIAL_I2S_STEREO :
+		ZZ_AUDIO_CODEC_SERIAL_TDM8_SLOT01;
+}
 
 static inline int audio_adau_readback_matches(const uint8_t *expected,
 		const uint8_t *actual, size_t length)
@@ -68,11 +78,21 @@ enum {
 	ZZ_NUM_AUDIO_PARAMS
 };
 
-int audio_adau_init(int program_dsp);
+/* Record the running bitstream's MNTZORRO_CAP_AX_STEREO capability. Call
+ * before audio_adau_init(); every later load and reload uses it. */
+void audio_set_ax_stereo(int enabled);
+int audio_adau_init(void);
 /* Reprogram the ADAU1701 after an external reset, without restarting the
  * FPGA audio formatters: their TX DMA position is live fabric state.
- * Returns 1 on success, 0 on failure. */
-int audio_adau_reload(void);
+ * Begin once, at least 25 ms after releasing RESET, then step until it
+ * returns nonzero; each step issues at most one I2C transfer. Returns 0
+ * while pending, 1 once the core is released and verified, -1 on failure
+ * with the I2C clock restored. The output volume is left muted and LPF,
+ * mixer and separation at image defaults: replay the scene after 1.
+ * Cancel abandons a load in flight ahead of another DSP reset. */
+void audio_adau_load_begin(void);
+int audio_adau_load_step(void);
+void audio_adau_load_cancel(void);
 /* Number of I2C writes issued to the ADAU1701 since boot. */
 uint32_t audio_adau_write_count(void);
 /* Nonzero only when the ADAU1701 core control register is running. */
@@ -101,8 +121,6 @@ void reset_resampling(void);
 void audio_silence(void);
 void audio_debug_timer(int zdata);
 
-int audio_program_adau(uint8_t *program, uint32_t program_len);
-int audio_program_adau_params(uint8_t *params, uint32_t param_len);
 int audio_adau_write_parameter(uint16_t address,
 		const uint8_t value[4]);
 int audio_adau_set_lpf_params(int f0);

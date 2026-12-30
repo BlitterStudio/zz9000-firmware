@@ -182,6 +182,10 @@ None of them bypasses the placement, CDC or timing checks.
 `ZZ9000_BUS_PROBE=1` adds the [Zorro III bus probe](docs/zorro-bus-probe.md)
 to a Zorro III bitstream. Such an image is for measurements, not for release.
 
+`ZZ9000_AX_PROBE=1` adds the [AX capture recorder](zz9000ax/README.md#capture-timing-probe)
+to a diagnostic bitstream. Select an output outside `bootimage_work/` and clear
+the variable before building release images.
+
 `build_bitstream.ps1 -AllowMarginalTiming` lowers the release slack floors to
 zero for a diagnostic bitstream; every path must still close. It requires
 `-OutputBitstream` outside `bootimage_work/`.
@@ -222,11 +226,14 @@ synthesis, `verify_i2s_tx_wiring.tcl` after synthesis, and
 `ZZ9000_proto/ZZ9000_proto.runs/impl_1/` before the builder copies it to its
 requested output.
 
-The I2S wiring gate requires the `I2SO_LRCLK` pad to drive `audio_clock_0`,
-the regenerated LRCLK to drive the transmitter, and `audio_clock_0/bclk_out`
-to drive its serial clock. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
-describes the regenerator, its setup margin, and why the margins of the
-registered-LRCLK trial are not timing evidence.
+The pixel timing gate checks setup and hold on all 27 SiI9022 video outputs
+at both 75 MHz (power-on) and 150 MHz (runtime). The sweep records the
+worst setup and hold slack across both clocks.
+
+The I2S wiring gate checks that capture and playback use the stereo bridge
+in `audio_clock_0`. [I2S LRCLK timing](docs/testing/pixel-retiming.md#i2s-lrclk-timing)
+covers the codec clocks, the simulated sample checks and the paths that
+must pass after routing.
 
 ### Sweep placement directives for a timing-qualified variant
 

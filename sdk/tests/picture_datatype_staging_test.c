@@ -275,6 +275,26 @@ static int test_webp_codec_mappings_and_names(void)
   return 0;
 }
 
+static int test_rgba_opacity_ignores_padding_but_checks_last_pixel(void)
+{
+  uint8_t pixels[] = {
+      0, 1, 2, 255, 3, 4, 5, 255, 0, 0, 0, 0,
+      6, 7, 8, 255, 9, 0, 1, 255, 0, 0, 0, 0};
+
+  if (!zz9k_picture_alpha_is_opaque(pixels, 2, 2, 12, 3)) {
+    return 1;
+  }
+  pixels[19] = 254;
+  if (zz9k_picture_alpha_is_opaque(pixels, 2, 2, 12, 3)) {
+    return 2;
+  }
+  pixels[19] = 255;
+  pixels[3] = 0;
+  if (zz9k_picture_alpha_is_opaque(pixels, 2, 2, 12, 3)) {
+    return 3;
+  }
+  return 0;
+}
 
 int main(void)
 {
@@ -303,6 +323,10 @@ int main(void)
   result = test_webp_codec_mappings_and_names();
   if (result != 0) {
     return 50 + result;
+  }
+  result = test_rgba_opacity_ignores_padding_but_checks_last_pixel();
+  if (result != 0) {
+    return 60 + result;
   }
 
   return 0;

@@ -69,6 +69,104 @@
 /***************************** Include Files *********************************/
 
 #include "xiicps.h"
+#include "xtime_l.h"
+#include "sdk_smp_lock.h"
+#include "iicps_trace.h"
+
+/* ZZ9000: the polled loops may never get completion or NACK on a wedged
+ * bus. Sample the timer periodically, not on every FIFO status read. */
+struct poll_limit {
+	XTime start, ticks;
+	unsigned polls;
+};
+
+static void poll_start(struct poll_limit *limit, u32 base, s32 bytes)
+{
+	/* CPU_1x feeds I2C. At the slowest CPU policy (400 MHz) each
+	 * peripheral clock takes five logical XTime ticks. Allow nine
+	 * SCL cycles per byte including ACK, plus address and 1 ms slack.
+	 * The usual 40-byte bulk transfer still gets the 3 ms minimum. */
+	u32 cr = XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+	u32 a = 1U + ((cr & XIICPS_CR_DIV_A_MASK) >> XIICPS_CR_DIV_A_SHIFT);
+	u32 b = 1U + ((cr & XIICPS_CR_DIV_B_MASK) >> XIICPS_CR_DIV_B_SHIFT);
+	XTime ms = COUNTS_PER_SECOND / 1000U;
+	XTime wire = ((XTime)bytes + 1U) * 9U * 22U * a * b * 5U;
+
+	limit->polls = 0;
+	limit->ticks = wire + ms > 3U * ms ? wire + ms : 3U * ms;
+	XTime_GetTime(&limit->start);
+}
+
+static int poll_expired(struct poll_limit *limit)
+{
+	XTime now;
+
+	if ((++limit->polls & 31U) != 0U)
+		return 0;
+	XTime_GetTime(&now);
+	return now - limit->start >= limit->ticks;
+}
+
+/* Release a repeated start or a held multi-FIFO transfer on failure.
+ * Keep the selected clock dividers for the caller's next attempt. */
+static void abort_transfer(u32 base, u32 cr)
+{
+	XIicPs_WriteReg(base, XIICPS_CR_OFFSET,
+			(cr & ~XIICPS_CR_HOLD_MASK) | XIICPS_CR_CLR_FIFO_MASK);
+	XIicPs_WriteReg(base, XIICPS_TRANS_SIZE_OFFSET, 0U);
+}
+
+static s32 poll_abort(u32 base, u16 slave, s32 bytes)
+{
+	struct iicps_snapshot s = iicps_snapshot(base);
+
+	abort_transfer(base, s.control);
+	iicps_report(s, (s.control & XIICPS_CR_RD_WR_MASK) ? "rx" : "tx",
+		slave, bytes);
+	return (s32)XST_FAILURE;
+}
+
+/* Zynq AR 61664: reaching zero with HOLD set can roll the receive
+ * counter to 0xff and clock in extra bytes. ClearOptions only clears
+ * IsRepeatedStart, so the preceding address write can still own HOLD.
+ * Preserve the repeated START, then release immediately after launch. */
+static void start_receive(XIicPs *bus, u16 slave)
+{
+	u32 base = bus->Config.BaseAddress;
+
+	if (!bus->IsRepeatedStart && bus->RecvByteCount <= XIICPS_FIFO_DEPTH) {
+		u32 cr = XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+		if (cr & XIICPS_CR_HOLD_MASK) {
+			u32 flags = smp_local_irq_save();
+			XIicPs_WriteReg(base, XIICPS_ADDR_OFFSET, slave);
+			XIicPs_WriteReg(base, XIICPS_CR_OFFSET,
+				cr & ~(XIICPS_CR_HOLD_MASK | XIICPS_CR_CLR_FIFO_MASK));
+			(void)XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+			smp_local_irq_restore(flags);
+			return;
+		}
+	}
+	XIicPs_WriteReg(base, XIICPS_ADDR_OFFSET, slave);
+}
+
+/* For longer reads the FIFO itself provides backpressure. Once the
+ * last FIFO fits, the next data read can let the final byte arrive.
+ * Protect that boundary only, never the wait for data. */
+static inline void receive_byte(XIicPs *bus)
+{
+	if (bus->RecvByteCount == XIICPS_FIFO_DEPTH + 1 && !bus->IsRepeatedStart) {
+		u32 base = bus->Config.BaseAddress;
+		u32 cr = XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+		u32 flags = smp_local_irq_save();
+		XIicPs_RecvByte(bus);
+		XIicPs_WriteReg(base, XIICPS_CR_OFFSET,
+			cr & ~(XIICPS_CR_HOLD_MASK | XIICPS_CR_CLR_FIFO_MASK));
+		(void)XIicPs_ReadReg(base, XIICPS_CR_OFFSET);
+		smp_local_irq_restore(flags);
+	} else {
+		XIicPs_RecvByte(bus);
+	}
+}
 
 /************************** Constant Definitions *****************************/
 
@@ -230,7 +328,7 @@ void XIicPs_MasterRecv(XIicPs *InstancePtr, u8 *MsgPtr, s32 ByteCount,
 	/*
 	 * Do the address transfer to signal the slave.
 	 */
-	XIicPs_WriteReg(BaseAddr, XIICPS_ADDR_OFFSET, (u32)SlaveAddr);
+	start_receive(InstancePtr, SlaveAddr);
 
 }
 
@@ -262,6 +360,7 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	u32 BaseAddr;
 	u32 Intrs;
 	_Bool Value;
+	struct poll_limit limit;
 
 	/*
 	 * Assert validates the input arguments.
@@ -274,6 +373,7 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	BaseAddr = InstancePtr->Config.BaseAddress;
 	InstancePtr->SendBufferPtr = MsgPtr;
 	InstancePtr->SendByteCount = ByteCount;
+	poll_start(&limit, BaseAddr, ByteCount);
 
 	if (((InstancePtr->IsRepeatedStart) != 0) ||
 		((ByteCount > XIICPS_FIFO_DEPTH) != 0U)) {
@@ -288,7 +388,7 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	 * Intrs keeps all the error-related interrupts.
 	 */
 	Intrs = (u32)XIICPS_IXR_ARB_LOST_MASK | (u32)XIICPS_IXR_TX_OVR_MASK |
-		(u32)XIICPS_IXR_NACK_MASK;
+		(u32)XIICPS_IXR_NACK_MASK | XIICPS_IXR_TO_MASK;
 
 	/*
 	 * Clear the interrupt status register before use it to monitor.
@@ -312,6 +412,8 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	Value = ((InstancePtr->SendByteCount > (s32)0) &&
 		((IntrStatusReg & Intrs) == (u32)0U));
 	while (Value != FALSE) {
+		if (poll_expired(&limit))
+			return poll_abort(BaseAddr, SlaveAddr, ByteCount);
 		StatusReg = XIicPs_ReadReg(BaseAddr, XIICPS_SR_OFFSET);
 
 		/*
@@ -342,10 +444,11 @@ s32 XIicPs_MasterSendPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 		/*
 		 * If there is an error, tell the caller.
 		 */
-		if ((IntrStatusReg & Intrs) != 0U) {
-			return (s32)XST_FAILURE;
-		}
+		if ((IntrStatusReg & Intrs) != 0U || poll_expired(&limit))
+			return poll_abort(BaseAddr, SlaveAddr, ByteCount);
 	}
+	if ((IntrStatusReg & Intrs) != 0U)
+		return poll_abort(BaseAddr, SlaveAddr, ByteCount);
 
 	if ((!(InstancePtr->IsRepeatedStart)) != 0) {
 		XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
@@ -383,11 +486,10 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	u32 Intrs;
 	u32 StatusReg;
 	u32 BaseAddr;
-	s32 Result;
-	s32 IsHold;
 	s32 UpdateTxSize = 0;
 	s32 ByteCountVar = ByteCount;
 	u32 Platform;
+	struct poll_limit limit;
 
 	/*
 	 * Assert validates the input arguments.
@@ -400,6 +502,7 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	BaseAddr = InstancePtr->Config.BaseAddress;
 	InstancePtr->RecvBufferPtr = MsgPtr;
 	InstancePtr->RecvByteCount = ByteCountVar;
+	poll_start(&limit, BaseAddr, ByteCount);
 
 	Platform = XGetPlatform_Info();
 
@@ -409,9 +512,6 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 		XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
 				XIicPs_ReadReg(BaseAddr, (u32)XIICPS_CR_OFFSET) |
 						(u32)XIICPS_CR_HOLD_MASK);
-		IsHold = 1;
-	} else {
-		IsHold = 0;
 	}
 
 	(void)XIicPs_SetupMaster(InstancePtr, RECVING_ROLE);
@@ -438,33 +538,28 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 	}
 
 
-	XIicPs_WriteReg(BaseAddr, XIICPS_ADDR_OFFSET, SlaveAddr);
+	start_receive(InstancePtr, SlaveAddr);
 
 	/*
 	 * Intrs keeps all the error-related interrupts.
 	 */
 	Intrs = (u32)XIICPS_IXR_ARB_LOST_MASK | (u32)XIICPS_IXR_RX_OVR_MASK |
-			(u32)XIICPS_IXR_RX_UNF_MASK | (u32)XIICPS_IXR_NACK_MASK;
+			(u32)XIICPS_IXR_RX_UNF_MASK | (u32)XIICPS_IXR_NACK_MASK |
+			XIICPS_IXR_TO_MASK;
 	/*
 	 * Poll the interrupt status register to find the errors.
 	 */
 	IntrStatusReg = XIicPs_ReadReg(BaseAddr, XIICPS_ISR_OFFSET);
 	while ((InstancePtr->RecvByteCount > 0) &&
 			((IntrStatusReg & Intrs) == 0U)) {
+		if (poll_expired(&limit))
+			return poll_abort(BaseAddr, SlaveAddr, ByteCount);
 		StatusReg = XIicPs_ReadReg(BaseAddr, XIICPS_SR_OFFSET);
 
 	    while ((StatusReg & XIICPS_SR_RXDV_MASK) != 0U) {
-		    if (((InstancePtr->RecvByteCount <
-			    XIICPS_DATA_INTR_DEPTH) != 0U) && (IsHold != 0) &&
-			    ((!InstancePtr->IsRepeatedStart) != 0) &&
-			    (UpdateTxSize == 0)) {
-				IsHold = 0;
-				XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
-						XIicPs_ReadReg(BaseAddr,
-						XIICPS_CR_OFFSET) &
-						(~XIICPS_CR_HOLD_MASK));
-			}
-			XIicPs_RecvByte(InstancePtr);
+		    if (InstancePtr->RecvByteCount <= 0)
+			    return poll_abort(BaseAddr, SlaveAddr, ByteCount);
+			receive_byte(InstancePtr);
 		    ByteCountVar --;
 
 			if (Platform == (u32)XPLAT_ZYNQ) {
@@ -482,7 +577,9 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 			    /*  wait while fifo is full */
 			    while (XIicPs_ReadReg(BaseAddr,
 				    XIICPS_TRANS_SIZE_OFFSET) !=
-				    (u32)(ByteCountVar - XIICPS_FIFO_DEPTH)) { ;
+				    (u32)(ByteCountVar - XIICPS_FIFO_DEPTH)) {
+					if (poll_expired(&limit))
+						return poll_abort(BaseAddr, SlaveAddr, ByteCount);
 				}
 
 				if ((InstancePtr->RecvByteCount - XIICPS_FIFO_DEPTH) >
@@ -533,19 +630,12 @@ s32 XIicPs_MasterRecvPolled(XIicPs *InstancePtr, u8 *MsgPtr,
 		IntrStatusReg = XIicPs_ReadReg(BaseAddr, XIICPS_ISR_OFFSET);
 	}
 
-	if ((!(InstancePtr->IsRepeatedStart)) != 0) {
-		XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
-				XIicPs_ReadReg(BaseAddr,XIICPS_CR_OFFSET) &
-						(~XIICPS_CR_HOLD_MASK));
-	}
-	if ((IntrStatusReg & Intrs) != 0x0U) {
-		Result = (s32)XST_FAILURE;
-	}
-	else {
-		Result =  (s32)XST_SUCCESS;
-	}
-
-	return Result;
+	/* A full buffer alone does not prove a valid transfer: the hardware
+	 * count can have rolled over before any excess data reaches RXDV. */
+	if ((IntrStatusReg & Intrs) != 0U ||
+	    XIicPs_ReadReg(BaseAddr, XIICPS_TRANS_SIZE_OFFSET) != 0U)
+		return poll_abort(BaseAddr, SlaveAddr, ByteCount);
+	return (s32)XST_SUCCESS;
 }
 
 /*****************************************************************************/
@@ -694,7 +784,6 @@ void XIicPs_MasterInterruptHandler(XIicPs *InstancePtr)
 	u32 BaseAddr;
 	u16 SlaveAddr;
 	s32 ByteCnt;
-	s32 IsHold;
 	u32 Platform;
 
 	/*
@@ -727,11 +816,6 @@ void XIicPs_MasterInterruptHandler(XIicPs *InstancePtr)
 
 	ByteCnt = InstancePtr->CurrByteCount;
 
-	IsHold = 0;
-	if ((XIicPs_ReadReg(BaseAddr, (u32)XIICPS_CR_OFFSET) & (u32)XIICPS_CR_HOLD_MASK) != 0U) {
-		IsHold = 1;
-	}
-
 	/*
 	 * Send
 	 */
@@ -754,17 +838,12 @@ void XIicPs_MasterInterruptHandler(XIicPs *InstancePtr)
 
 		while ((XIicPs_ReadReg(BaseAddr, (u32)XIICPS_SR_OFFSET) &
 				XIICPS_SR_RXDV_MASK) != 0U) {
-			if (((InstancePtr->RecvByteCount <
-				XIICPS_DATA_INTR_DEPTH)!= 0U)  && (IsHold != 0)  &&
-				((!InstancePtr->IsRepeatedStart)!= 0) &&
-				(InstancePtr->UpdateTxSize == 0)) {
-				IsHold = 0;
-				XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
-						XIicPs_ReadReg(BaseAddr,
-						XIICPS_CR_OFFSET) &
-						(~XIICPS_CR_HOLD_MASK));
+			if (InstancePtr->RecvByteCount <= 0) {
+				abort_transfer(BaseAddr, XIicPs_ReadReg(BaseAddr, XIICPS_CR_OFFSET));
+				InstancePtr->StatusHandler(InstancePtr->CallBackRef, XIICPS_EVENT_ERROR);
+				return;
 			}
-			XIicPs_RecvByte(InstancePtr);
+			receive_byte(InstancePtr);
 			ByteCnt--;
 
 			if (Platform == (u32)XPLAT_ZYNQ) {
@@ -841,14 +920,13 @@ void XIicPs_MasterInterruptHandler(XIicPs *InstancePtr)
 		/*
 		 * If all done, tell the application.
 		 */
-		if (InstancePtr->RecvByteCount == 0){
-			if ((!(InstancePtr->IsRepeatedStart)) != 0) {
-				XIicPs_WriteReg(BaseAddr, XIICPS_CR_OFFSET,
-						XIicPs_ReadReg(BaseAddr,
-						XIICPS_CR_OFFSET) &
-						(~XIICPS_CR_HOLD_MASK));
+		if (InstancePtr->RecvByteCount == 0) {
+			if (XIicPs_ReadReg(BaseAddr, XIICPS_TRANS_SIZE_OFFSET) != 0U) {
+				abort_transfer(BaseAddr, XIicPs_ReadReg(BaseAddr, XIICPS_CR_OFFSET));
+				StatusEvent |= XIICPS_EVENT_ERROR;
+			} else {
+				StatusEvent |= XIICPS_EVENT_COMPLETE_RECV;
 			}
-			StatusEvent |= XIICPS_EVENT_COMPLETE_RECV;
 		}
 	}
 

@@ -1322,6 +1322,69 @@ static void test_calibration_write_path(void)
 		"zero calibration ceiling rejected", NULL);
 }
 
+/* ---- runtime DSP reload: controls wait, reads carry on ---- */
+
+static void test_reload_claim_busy(void)
+{
+	struct SDKAudioSceneSelectPayload sel;
+	struct SDKAudioSceneWritePayload wr;
+	struct SDKAudioSceneWritePayload bench;
+	struct SDKAudioSceneSavePayload save;
+	struct SDKAudioTrimSubmitPayload trim;
+	struct SDKAudioMeterReadPayload mr;
+	struct SDKAudioControlStateGetPayload get;
+	struct audio_scene_lease_gain_result grant;
+
+	audio_scene_init();
+	memset(&sel, 0, sizeof(sel));
+	memset(&wr, 0, sizeof(wr));
+	memset(&bench, 0, sizeof(bench));
+	memset(&save, 0, sizeof(save));
+	memset(&trim, 0, sizeof(trim));
+	memset(&mr, 0, sizeof(mr));
+	memset(&get, 0, sizeof(get));
+	put32(sel.scene, 2);
+	put32(wr.param, SDK_AUDIO_SCENE_PARAM_VOLUME);
+	put32(wr.value, 40);
+	put32(bench.param, 0x4c494d31U);
+	put32(bench.value, 1);
+	put32(trim.balance, SDK_AUDIO_BALANCE_PACK(20, 20));
+	put32(mr.direction, SDK_AUDIO_METER_DIRECTION_OUTPUT);
+
+	check(audio_scene_reload_claim() == 0, "reload claimed", NULL);
+	audio_scene_reload_begin();
+	clear_writes();
+	check(run_op(SDK_OP_AUDIO_SCENE_SELECT, &sel, sizeof(sel)) ==
+		SDK_STATUS_BUSY, "select busy during reload", NULL);
+	check(run_op(SDK_OP_AUDIO_SCENE_WRITE, &wr, sizeof(wr)) ==
+		SDK_STATUS_BUSY, "staging busy during reload", NULL);
+	check(run_op(SDK_OP_AUDIO_SCENE_WRITE, &bench, sizeof(bench)) ==
+		SDK_STATUS_BUSY, "limiter bench busy during reload", NULL);
+	check(run_op(SDK_OP_AUDIO_SCENE_SAVE, &save, sizeof(save)) ==
+		SDK_STATUS_BUSY, "save busy during reload", NULL);
+	check(run_op(SDK_OP_AUDIO_TRIM_SUBMIT, &trim, sizeof(trim)) ==
+		SDK_STATUS_BUSY, "trim busy during reload", NULL);
+	put32(trim.balance, SDK_AUDIO_BALANCE_NEUTRAL);
+	check(run_op(SDK_OP_AUDIO_TRIM_SUBMIT, &trim, sizeof(trim)) ==
+		SDK_STATUS_BUSY, "trim release busy during reload", NULL);
+	check(write_count == 0 && audio_scene_active_index() == 0,
+		"refused controls change nothing",
+		fmt("writes=%d active=%u", write_count,
+			audio_scene_active_index()));
+	check(run_op(SDK_OP_AUDIO_CONTROL_STATE_GET, &get, sizeof(get)) ==
+		SDK_STATUS_OK, "state reads during reload", NULL);
+	check(run_op(SDK_OP_AUDIO_METER_READ, &mr, sizeof(mr)) ==
+		SDK_STATUS_OK, "meter reads during reload", NULL);
+	check(audio_scene_lease_gain_compose(128, &grant) == 0 &&
+		grant.applied == 128,
+		"lease gain composes during reload", NULL);
+
+	audio_scene_reload_release();
+	check(run_op(SDK_OP_AUDIO_SCENE_SELECT, &sel, sizeof(sel)) ==
+		SDK_STATUS_OK, "controls resume after release", NULL);
+	pump_scene();
+}
+
 /* ---- unknown opcodes and request validation ---- */
 
 static void test_unsupported_and_validation(void)
@@ -1449,6 +1512,7 @@ int main(void)
 	test_baseline_write_path();
 	test_separation_write_path();
 	test_calibration_write_path();
+	test_reload_claim_busy();
 	test_unsupported_and_validation();
 
 	if (failures == 0) {

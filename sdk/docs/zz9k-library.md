@@ -646,23 +646,21 @@ on firmware without it. `ZZ9KDecodeGif()` always returns
 
 When the completion ring is empty, a synchronous call polls its producer index
 for up to 250 microseconds. Firmware normally answers in about 6
-microseconds, so short calls finish inside that window. After it, the caller
-sleeps on its own completion signal. When no dispatcher is running, a 1 ms
-timer wakes it to drain the ring itself; a DOS tick (20 ms) would add up to a
-whole tick to every reply that missed the poll window. Another task can drain
-the ring while a caller waits: it routes that caller's reply to its pending
-record and signals the owner. The caller's timeout stays a wall-clock budget
-in DOS ticks. A slow call does not block another task's submission.
+microseconds, so short calls finish inside that window. The library clears
+the poll timer's signal before reusing the timer for a 1 ms wakeup. If
+another task drains the ring and signals the caller, the caller can return
+without waiting for that millisecond to expire. Otherwise the timer wakes
+the caller to drain the ring itself. The caller's timeout stays a wall-clock
+budget in DOS ticks. A slow call does not block another task's submission.
 
 A completion interrupt that reaches the dispatcher while another task holds
 the transport lock is not lost: the dispatcher signals itself again, up to 200
 times in a row, and after that the vertical-blank tick picks it up.
 
-The first synchronous call that outlasts the poll window starts the
-dispatcher if it is not running, with the transport lock released, so the
-card's completion interrupt drains the ring and signals the sleeping owner. A
-dispatcher that cannot start is not retried on every call; the 1 ms timer
-keeps working without it.
+If the ring is still empty on a later poll after the busy window, the
+caller releases the transport lock and asks for the dispatcher if it is
+not running. A dispatcher that cannot start is not retried on every call;
+the 1 ms timer keeps working without it.
 
 ```c
 ZZ9KCaps caps;
@@ -1683,6 +1681,10 @@ top of the audio range:
 | `ZZ9K_OP_AUDIO_METER_READ` | `0x050c` | Read one direction's framed snapshot (generation-checked, read-and-clear peak hold) |
 | `ZZ9K_OP_AUDIO_SCENE_SAVE` | `0x050d` | Start the non-blocking save to `ZZ9000.CFG` (write a temporary file, then replace); the result is `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (watch `save_status` in the state), `ZZ9K_AUDIO_SCENE_SAVE_BUSY` or `REJECTED`; the save never blocks mailbox dispatch |
 | `ZZ9K_OP_AUDIO_CONTROL_STATE_GET` | `0x050e` | Active scene, baseline and applied pairs, the derived AX-equivalent boundary, the per-card Paula and AX clean ceilings, flags, stereo separation, and the save status in the last word |
+
+While firmware restores a lost DSP program, scene select, write, save and
+trim submit (including a neutral release) return `ZZ9K_STATUS_BUSY`. Retry
+the request after recovery. Meter and control state reads remain available.
 
 All payloads use the shared 48-byte inline layout, big-endian, mirrored as
 `ZZ9KAudio*Payload` structs in `include/zz9k/abi.h`. Staged scene parameters

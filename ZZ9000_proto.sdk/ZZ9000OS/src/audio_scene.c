@@ -168,6 +168,11 @@ static int commit_in_progress;
  * phase transitions. */
 static int commit_stepping;
 
+/* A runtime DSP reload owns the chain from its claim to its release:
+ * the only machine running then is the replay, stepped by
+ * audio_scene_reload_step(), and a failed one leaves the output muted. */
+static int reload_claimed;
+
 
 /*
  * Coalesced request: a scene switch (or a table edit) that arrived
@@ -328,8 +333,8 @@ static void rollback_restore(struct staged_rollback *rb)
 
 /* Synchronously drain the machine to its terminal state (bounded by
  * the fixed per-machine step count; nothing can enqueue new work
- * while the caller holds the thread). Boot/reset apply and scene
- * save use this. */
+ * while the caller holds the thread). The boot/reset apply uses
+ * this. */
 static void commit_flush(void)
 {
 	int guard = 0;
@@ -686,7 +691,7 @@ static void fast_todo_build(void)
 			- n;
 		int step;
 
-		if (span > 1 && scene->pan == last_applied_pan &&
+		if (!all && span > 1 && scene->pan == last_applied_pan &&
 				room >= (span - 1) * 2) {
 			int dir = (to > from) ? 1 : -1;
 
@@ -748,13 +753,13 @@ static void commit_begin(uint8_t index, int fast)
 	 * events are emitted here, once per machine, exactly as the
 	 * synchronous path emitted them across its run. */
 	resolve_output_volume(&commit.scene, &commit.vol);
-	if (commit.vol.reduced)
+	if (commit.vol.reduced && !reload_claimed)
 		emit_gain_reduction(commit.vol.requested_level,
 			commit.vol.applied_level);
 	compute_mixer_stage(commit.vol.chain_linear * commit.vol.linear,
 		&commit.stage);
 	commit.separation = separation;
-	if (commit.stage.bounded)
+	if (commit.stage.bounded && !reload_claimed)
 		emit_gain_reduction(commit.stage.requested,
 			commit.stage.applied);
 	pending_valid = 0;
@@ -1005,10 +1010,10 @@ static void commit_step(void)
 	case COMMIT_ABORT_RESTORE:
 		rc = audio_adau_set_vol_pan(
 			(limiter_bench.active && commit.failed) ? 0 :
-			commit.vol.applied_volume, scene->pan);
+			commit.vol.applied_volume,
+			scene->pan);
 		if (rc != 0) {
-			printf("[scene] apply failed; restoring output "
-				"volume\n");
+			printf("[scene] apply failed\n");
 			commit.failed = 1;
 			if (commit.phase == COMMIT_RESTORE) {
 				/* The restore itself failed: retry it once,
@@ -1028,7 +1033,7 @@ static void commit_step(void)
 		break;
 	}
 	if (rc != 0 && commit.phase != COMMIT_DONE) {
-		printf("[scene] apply failed; restoring output volume\n");
+		printf("[scene] apply failed\n");
 		commit.failed = 1;
 		commit.phase = COMMIT_ABORT_RESTORE;
 		return;
@@ -1325,6 +1330,8 @@ static void save_step(void)
 
 int audio_scene_poll(void)
 {
+	if (reload_claimed)
+		return 0; /* only audio_scene_reload_step() drives a replay */
 	if (commit_stepping)
 		return 1; /* nested poll from inside a setter: defer */
 	commit_stepping = 1;
@@ -1630,6 +1637,7 @@ void audio_scene_init(void)
 	separation_staged = 0;
 	commit_in_progress = 0;
 	commit_stepping = 0;
+	reload_claimed = 0;
 	memset(&commit, 0, sizeof(commit));
 	memset(&save, 0, sizeof(save));
 	zz_config_save_end();
@@ -1660,10 +1668,8 @@ void audio_scene_init(void)
 	authority_claimed = 1;
 }
 
-int audio_scene_apply_after_dsp_init(void)
+void audio_scene_reset_for_dsp_init(void)
 {
-	if (!module_initialized)
-		return -1;
 	limiter_bench_reset();
 	/* The DSP instance the counters described was just replaced, and
 	 * the reset tore every owner session -- and every uncommitted
@@ -1692,6 +1698,16 @@ int audio_scene_apply_after_dsp_init(void)
 	calibration_staged = 0;
 	separation_staged = 0;
 	meter_reset_all();
+}
+
+int audio_scene_apply_after_dsp_init(void)
+{
+	if (!module_initialized)
+		return -1;
+	/* The reset supersedes a runtime reload, and commit_flush() below
+	 * cannot drain while one holds the chain. */
+	audio_scene_reload_release();
+	audio_scene_reset_for_dsp_init();
 	/* The reset path has no client waiting on the reply, so the
 	 * machine runs synchronously to its terminal state here. */
 	commit_begin(active_scene_index, 0);
@@ -1707,29 +1723,58 @@ int audio_scene_quiescent(void)
 		!calibration_staged && !separation_staged;
 }
 
-int audio_scene_reapply_after_dsp_reload(void)
+int audio_scene_reload_claim(void)
 {
-	if (!audio_scene_quiescent())
+	if (reload_claimed || !audio_scene_quiescent())
 		return -1;
+	reload_claimed = 1;
+	return 0;
+}
+
+int audio_scene_reload_claimed(void)
+{
+	return reload_claimed;
+}
+
+void audio_scene_reload_begin(void)
+{
 	/* Unlike an Amiga reset, the owners, their trims, any staged edits
 	 * and the bound playback sessions are still live: keep them and
 	 * their meters (the meters scan TX periods, not DSP state), and
-	 * replay the applied scene in full onto the reloaded DSP. */
-	{
-		/* The replay re-resolves an unchanged scene: it is not a new
-		 * gain reduction, so keep the telemetry as the client saw it. */
-		uint32_t count = gain_reduction_count;
-		struct audio_scene_gain_event last = last_gain_reduction;
-		int have_last = have_last_gain_reduction;
+	 * replay the applied scene in full onto the reloaded DSP. The loader
+	 * has already muted both channels. Invalidate the diff so every
+	 * parameter goes through the incremental safeload path, with the
+	 * volume words last. A full non-differential commit would still
+	 * block a pass for an entire biquad. */
+	last_applied_valid = 0;
+	commit_begin(active_scene_index, 1);
+}
 
-		last_applied_valid = 0;
-		commit_begin(active_scene_index, 0);
-		commit_flush();
-		gain_reduction_count = count;
-		last_gain_reduction = last;
-		have_last_gain_reduction = have_last;
+int audio_scene_reload_step(void)
+{
+	if (commit_in_progress)
+		commit_step();
+	/* Normal edits repair a partial safeload before returning control.
+	 * Recovery owns the chip until the next reset, which discards those
+	 * slots. Never spin in LPF/SEP recovery or restore a partial mix. */
+	if (commit.failed) {
+		commit_in_progress = 0;
+		return -1;
 	}
-	return commit.failed ? -1 : 0;
+	return commit_in_progress ? 0 : 1;
+}
+
+void audio_scene_reload_release(void)
+{
+	if (!reload_claimed)
+		return;
+	/* A replay still in flight is abandoned: the host reset that
+	 * cancels it applies the whole chain again. */
+	commit_in_progress = 0;
+	pending_valid = 0;
+	pending_dirty = 0;
+	pending_fast = 0;
+	reload_claimed = 0;
 }
 
 static int scene_def_valid(const struct audio_scene_def *def)

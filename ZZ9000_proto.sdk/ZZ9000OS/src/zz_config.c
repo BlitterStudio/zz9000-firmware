@@ -438,6 +438,13 @@ static int apply_key(const char *key, const char *value) {
 		cfg.video_overlay_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "hdmi_audio")) {
+		int v = parse_onoff(value);
+		if (v < 0) return -1;
+		cfg.hdmi_audio = (uint16_t)v;
+		cfg.hdmi_audio_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "rasterix_clock")) {
 		if (token_eq(value, "auto")) cfg.rasterix_clock = 0;
 		else if (token_eq(value, "on")) cfg.rasterix_clock = 1;
@@ -1252,6 +1259,10 @@ uint16_t zz_config_query(uint16_t key, uint16_t *present) {
 		p = cfg.video_overlay_present;
 		v = cfg.video_overlay;
 		break;
+	case ZZ_CONFIG_KEY_HDMI_AUDIO:
+		p = cfg.hdmi_audio_present;
+		v = cfg.hdmi_audio;
+		break;
 	case ZZ_CONFIG_KEY_FAST_RAM:
 		p = cfg.fast_ram_present;
 		v = cfg.fast_ram;
@@ -1382,6 +1393,8 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			cfg.offscreen_bitmaps ? "on" : "off");
 	if (cfg.video_overlay_present)
 		EMIT("video_overlay = %s\n", cfg.video_overlay ? "on" : "off");
+	if (cfg.hdmi_audio_present)
+		EMIT("hdmi_audio = %s\n", cfg.hdmi_audio ? "on" : "off");
 	if (cfg.rasterix_clock_present)
 		EMIT("rasterix_clock = %s\n",
 			cfg.rasterix_clock ? "on" : "auto");

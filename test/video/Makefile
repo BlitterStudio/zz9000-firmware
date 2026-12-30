@@ -17,6 +17,7 @@ TARGETS := \
 	$(BUILD_DIR)/videocap_control_test \
 	$(BUILD_DIR)/video_mode_pll_test \
 	$(BUILD_DIR)/video_mode_switch_test \
+	$(BUILD_DIR)/hdmi_audio_test \
 	$(BUILD_DIR)/overlay_color_test \
 	$(BUILD_DIR)/overlay_schedule_test \
 	$(BUILD_DIR)/overlay_hw_test
@@ -34,6 +35,7 @@ test: $(TARGETS)
 	$(BUILD_DIR)/videocap_control_test
 	$(BUILD_DIR)/video_mode_pll_test
 	$(BUILD_DIR)/video_mode_switch_test
+	$(BUILD_DIR)/hdmi_audio_test
 	$(BUILD_DIR)/overlay_color_test
 	$(BUILD_DIR)/overlay_schedule_test
 	$(BUILD_DIR)/overlay_hw_test
@@ -80,6 +82,14 @@ $(BUILD_DIR)/video_mode_switch_test: video_mode_switch_test.c \
 		-o $@ video_mode_switch_test.c $(SRC_DIR)/hdmi.c \
 		$(SRC_DIR)/zz_video_modes.c $(SRC_DIR)/gamma.c \
 		$(MODE_SWITCH_LDFLAGS) -lm
+
+$(BUILD_DIR)/hdmi_audio_test: hdmi_audio_test.c stubs/xil_io.h \
+		$(SRC_DIR)/hdmi.c $(SRC_DIR)/hdmi.h $(SRC_DIR)/interrupt.h \
+		$(SRC_DIR)/zz_video_modes.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Istubs -I$(BSP_INCLUDE) \
+		-DXIL_IO_H -include stubs/xil_io.h \
+		-o $@ hdmi_audio_test.c
 
 $(BUILD_DIR)/overlay_color_test: overlay_color_test.c $(SRC_DIR)/overlay_color.h
 	@mkdir -p $(BUILD_DIR)

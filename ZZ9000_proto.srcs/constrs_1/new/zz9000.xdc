@@ -269,20 +269,23 @@ set_property IOSTANDARD LVCMOS33 [get_ports I2SO_MCLK]
 set_property IOSTANDARD LVCMOS33 [get_ports I2SI_D0]
 set_property IOSTANDARD LVCMOS33 [get_ports {I2SO_RESETn[0]}]
 
-create_clock -period 80.000 -name i2s_mclk -add [get_ports I2SO_BCLK]
+# 3.072 MHz from the ADAU1701. Model the shortest burst interval (32
+# FCLK0 ticks) and tSODM of 0..40 ns with 0.4 ns of relative board skew.
+create_clock -period 320.000 -name ax_bclk [get_ports I2SO_BCLK]
+set_input_delay -clock ax_bclk -clock_fall -max 40.400 [get_ports {I2SI_D0 I2SO_LRCLK}]
+set_input_delay -clock ax_bclk -clock_fall -min -0.400 [get_ports {I2SI_D0 I2SO_LRCLK}]
 
-# ADAU1701 TDM8 serial output data and LRCLK change after OUTPUT_BCLK falls.
-# Register them on the following rising edge. The 40 ns maximum is the
-# datasheet tSODM limit (Table 7, "SDATA_OUTx delay. Time from OUTPUT_BCLK
-# falling in master mode"); zero is the conservative minimum because no
-# minimum clock-to-output delay is specified.  Because tSODM consumes the
-# entire half period, the setup margin here is structurally only
-# (BCLK insertion 1.6 ns) - (pin-to-register delay ~1.4 ns) - uncertainty;
-# the post-route phys_opt_design step in the build flow exists to close
-# exactly this margin (trial build: routed WNS -0.090 -> +0.143 after
-# post-route phys_opt, fast corner).
-set_input_delay -clock i2s_mclk -clock_fall -max 40.000 [get_ports {I2SI_D0 I2SO_LRCLK}]
-set_input_delay -clock i2s_mclk -clock_fall -min 0.000 [get_ports {I2SI_D0 I2SO_LRCLK}]
+# Only the BCLK edge detector crosses into FCLK0; all later stages are
+# synchronous. The reverse crossing is the asynchronous reset synchronizer.
+set_false_path -from [get_ports I2SO_BCLK] -to [get_clocks clk_fpga_0]
+set_false_path -from [get_clocks clk_fpga_0] -to [get_pins -hier -filter {NAME =~ */audio_clock_0/*reset_sync_reg*/CLR}]
+set_false_path -to [get_pins -hier -filter {NAME =~ */audio_clock_0/*master_reset_reg*/PRE}]
+
+# The master BUFG sees a rising edge 20..30 ns after each sampled BCLK
+# fall, then three more rises at 80 ns spacing. Use the earliest edge for
+# launch into the cores. Keep raw-clock to master-clock data paths bounded.
+create_clock -period 80.000 -waveform {20 60} -name i2s_mclk [get_pins -hier -filter {NAME =~ */audio_clock_0/*master_buf/I}]
+set_max_delay -datapath_only -from [get_clocks ax_bclk] -to [get_clocks i2s_mclk] 12.000
 
 set_property PACKAGE_PIN U18 [get_ports I2SO_BCLK]
 set_property PACKAGE_PIN W16 [get_ports I2SO_LRCLK]
@@ -401,19 +404,11 @@ set_false_path -quiet -from [get_ports -quiet {ZORRO_NDS0 ZORRO_NDS1 ZORRO_NLDS 
 # pins stays constrained by the zorro_fcs input delays above.
 set_false_path -quiet -to [get_ports -quiet {ZORRO_ADDR[*] ZORRO_DATA[*] ZORRO_ADDRDIR ZORRO_DATADIR ZORRO_INT6 ZORRO_NCFGOUT ZORRO_NCINH ZORRO_NDTACK ZORRO_NSLAVE}]
 
-# I2SO_D0 is launched by the I2S transmitter's BCLK rising-edge register
-# (rSDataOut, launch edge 0 ns on the routed netlist) and captured by the
-# ADAU1701 half a BCLK period later; the constraint therefore references
-# the BCLK falling edge.  [Inference: with rising-edge capture the
-# 1.7-5.7 ns clock-to-pin delay could not meet tSIH, yet audio works.]
-# tSIS = tSIH = 10 ns (datasheet Table 7).  Trial netlist: setup +18.6 ns,
-# hold +33.3 ns.
-set_output_delay -clock i2s_mclk -clock_fall -max 10.000 [get_ports I2SO_D0]
-set_output_delay -clock i2s_mclk -clock_fall -min -10.000 [get_ports I2SO_D0]
-
-# I2SO_MCLK is a forwarded audio master clock with no companion data at the
-# codec's MCLKI pin (the codec PLL only requires pulse widths, tMP), and
-# I2SO_RESETn is a quasi-static reset (tRLPW only).  No edge relationship to
-# constrain; false-path both.
-set_false_path -quiet -to [get_ports -quiet {I2SO_MCLK I2SO_RESETn[*]}]
+# Despite its name I2SO_MCLK forwards the divided serial clock. Time
+# playback data at the codec's rising edge. Add a full FCLK0 tick of
+# quantization to setup and include skew for both tSIS and tSIH (10 ns).
+create_generated_clock -name ax_serial -source [get_ports I2SO_BCLK] -edges {2 4 6} [get_ports I2SO_MCLK]
+set_output_delay -clock ax_serial -max 20.400 [get_ports I2SO_D0]
+set_output_delay -clock ax_serial -min -10.400 [get_ports I2SO_D0]
+set_false_path -quiet -to [get_ports -quiet {I2SO_RESETn[*]}]
 

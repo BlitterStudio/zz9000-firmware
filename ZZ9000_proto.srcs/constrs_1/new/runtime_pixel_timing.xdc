@@ -9,15 +9,12 @@
 # unchanged while making implementation close timing against that real maximum.
 
 set runtime_pixel_clock_pin [get_pins zz9000_ps_i/clk_wiz_0/inst/CLK_CORE_DRP_I/clk_inst/plle2_adv_inst/CLKOUT0]
-set default_pixel_clocks [get_clocks -of_objects $runtime_pixel_clock_pin]
+# Capture the single power-on master before adding the runtime clock.
+# Vivado 2018.3 accepts the clock object directly, but not lindex in XDC.
+set default_pixel_clock [get_clocks -of_objects $runtime_pixel_clock_pin]
 
 create_clock -period 6.667 -name dvi_pixel_runtime_150 -add $runtime_pixel_clock_pin
 set_clock_uncertainty 0.300 [get_clocks dvi_pixel_runtime_150]
-
-# The clocks describe mutually exclusive DRP configurations of one PLL output.
-set_clock_groups -physically_exclusive \
-  -group $default_pixel_clocks \
-  -group [get_clocks dvi_pixel_runtime_150]
 
 # Match the bounded asynchronous FCLK boundary used for the default pixel
 # clock in zz9000.xdc (blanket false paths there used to override the XPM
@@ -38,21 +35,20 @@ set_max_delay -datapath_only -from [get_clocks dvi_pixel_runtime_150] -to [get_c
 # max=tSU+0.20=0.20 ns and min=-(tHD+0.20)=-2.00 ns. The ODDR's rising edge
 # launches data, while the receiver's falling-edge sample is 3.333 ns later
 # at 150 MHz, deliberately centring the external data window.
-set vga_pclk_oddr_c [get_pins -quiet vga_output_stage_i/vga_pclk_oddr/C]
-if {[llength $vga_pclk_oddr_c] != 1} {
-  error "Expected one VGA_PCLK forwarding ODDR C pin, found [llength $vga_pclk_oddr_c]"
-}
-set default_pixel_clock [lindex $default_pixel_clocks 0]
-create_generated_clock -name sii9022_idck_default \
+set vga_pclk_oddr_c [get_pins vga_output_stage_i/vga_pclk_oddr/C]
+create_generated_clock -name sii9022_idck_default -add \
   -source $vga_pclk_oddr_c -master_clock $default_pixel_clock -divide_by 1 \
   [get_ports VGA_PCLK]
 create_generated_clock -name sii9022_idck -add \
   -source $vga_pclk_oddr_c -master_clock dvi_pixel_runtime_150 -divide_by 1 \
   [get_ports VGA_PCLK]
-set_clock_groups -physically_exclusive \
-  -group [get_clocks sii9022_idck_default] \
-  -group [get_clocks sii9022_idck]
 
+# Each DRP mode launches data and forwards VGA_PCLK from the same PLL.
+# Group the master and its forwarded clock together so timing never pairs
+# a launch in one mode with a falling-edge sample in the other.
+set_clock_groups -physically_exclusive \
+  -group [get_clocks -include_generated_clocks $default_pixel_clock] \
+  -group [get_clocks -include_generated_clocks dvi_pixel_runtime_150]
 
 set sii9022_video_ports [get_ports {VGA_R[*] VGA_G[*] VGA_B[*] VGA_HS VGA_VS VGA_DE}]
 set_output_delay -clock sii9022_idck_default -clock_fall -max 0.200 $sii9022_video_ports

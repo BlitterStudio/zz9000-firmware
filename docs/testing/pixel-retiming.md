@@ -75,45 +75,60 @@ so that register changed at the following BCLK rising edge and shifted the
 TDM frame by one serial bit. Hardware validation rejected it: MHI playback
 was loudly distorted.
 
-`audio_clock` regenerates transmitter LRCLK. Kept LUTs and a fabric
-falling-edge sampler keep the zero-minimum `tSODM` edge arriving after F0
-even with pad-to-pad skew; the sample at F1 therefore has about half a BCLK
-of setup margin and identifies the prior boundary. A free-running phase
-counter over the 256-BCLK frame predicts subsequent edges. The transmitter
-receives only the falling-edge registered output. Kept output LUTs buffer
-that output past a coincident `clkgen[2]` rising edge, so the transmitter
-resolves the previous value exactly as it does with the codec's
-`tSODM`-delayed LRCLK.
-Only a low transition preceded by a nominal half-frame of continuous LRCLK
-high (96..160 BCLK) steers the lock; wrong-format transitions, glitches and
-the first edge after a long idle are ignored, and a candidate timeout of 512
-BCLK drops the lock when the codec stops framing. Three consistent qualified
-frames acquire the lock; three consecutive phase mismatches or the timeout
-release it. Before lock, the output is held high so playback cannot begin
-with a malformed frame. The capture bridge keeps its own rising-edge
-LRCLK/SDATA samples.
+With the stereo bridge, the ADAU1701 clocks two 32-bit I2S slots per
+frame at 3.072 MHz. The FPGA samples WS and data on rising edges and
+accepts only frames with two 32-clock halves. After two complete frames
+it predicts the next WS edge and changes the regenerated WS on the falling
+edge of the divided 1.536 MHz serial clock. One bad frame silences that
+capture pair without moving the playback clock. Two misses drop lock.
+A stopped codec clock resets acquisition. The capture bridge drops slot
+padding and preserves the one-bit delay before each 16-bit word.
 
-The registered-LRCLK trial also left the `I2SO_LRCLK` pad disconnected, so its
-reported `+1.118 ns`, `+35 ns`, and `+29 ns` margins came from disconnected
-pins and are not timing evidence. The regenerator's connected transmitter
-path has about `+1.1 ns` setup margin in the qualified implementation.
+The 100 MHz PS clock generates four master cycles per falling codec clock
+edge. Each pulse stays high for 40 ns. The last low interval absorbs the
+difference between 320 ns and the codec period. This keeps the formatter's
+256 clocks per frame without letting the PS oscillator set the sample rate.
+The master clock stops low if the codec stops. At boot the FPGA holds the
+cores and playback formatter in reset for the first 16 master clock edges.
+Otherwise a codec that starts after PS reset can leave the receiver silent.
+A codec restart leaves that reset released so DMA can continue.
 
-`audio_clock_i2s_tx_tb.sv` drives the production Xilinx transmitter and a
-direct-wiring reference through the firmware's boot sequence: absent
-clocks across PS reset release, static-high LRCLK with BCLK running, a
-64-BCLK wrong serial format before the 0x081E write, TDM8 lock, a
-mid-frame glitch pulse, a phase-shifted mid-stream codec restart, and the
-full second init pass.  Every segment must end locked with the
-regenerated LRCLK frame-aligned to the codec and the transmitter
-consuming AXIS words; the first two segments also require bit-exact
-SDATA against the direct reference.  The sweep covers tSODM 0, 5, 20, 35
-and 40 ns crossed with +-0.4 ns BCLK/LRCLK insertion skew (15 runs, all
-passing, three relocks and 61 rejected transitions each).  A negative
-topology run holds `i2s_transmitter_0/sclk_in` low; it reproduces the
-locked regenerator with no AXIS consumption.  The post-synthesis wiring
-gate requires `I2SO_LRCLK -> audio_clock_0/lrclk_in`,
-`audio_clock_0/tx_lrclk_out -> i2s_transmitter_0/lrclk_in`, and
-`audio_clock_0/bclk_out -> i2s_transmitter_0/sclk_in`.
+The capture formatter still runs at 25 MHz when BCLK stops. After the first
+complete pair, expect 48,000 stereo pairs of silence per second during a
+clock outage. This does not restart the serial clock or advance playback.
+See the [capture timing probe](../../zz9000ax/README.md#capture-timing-probe).
+
+The recovery check covers DSP resets, which hold reset for at least 1 ms.
+It does not cover a single missing BCLK edge. The serial bridge loses lock
+after 64 idle ticks at 100 MHz, but the formatter starts its restart guard
+after 32 idle ticks at 25 MHz. A pause of about 1 microsecond can therefore
+force the bridge to relock without flushing stale receiver samples.
+
+`test/audio/run_clock_sim.ps1` exercises malformed frames, clock loss,
+restart, the generated Xilinx I2S cores and the capture formatter buffer.
+Check the decoded samples on both channels. Matching two silent transmitter
+streams proves nothing.
+
+Run `test/audio/run_clock_sim.ps1 -RestartSweep` to isolate capture glitches.
+The bench stops BCLK after each bit of a marked stereo frame, then restarts
+with zero data. It checks the serial bridge, raw receiver and formatter input
+from the first returning edge. `raw` shows the first two accepted receiver
+samples in order. `raw_bad` and `fmt_bad` count nonzero samples. `first_bad`
+and `id` identify the first such sample at the formatter. Bit 0 in each
+failure mask means a stop after the first codec bit, bit 63 after the last.
+The raw mask shows which stops produced stale data inside the receiver.
+Nonzero serial data or any leak to the formatter fails the sweep. After
+each stop the formatter must also deliver a new stereo test pattern.
+The first fresh pair must arrive 520 or 521 ticks after the last silence
+pair at 25 MHz. The sweep checks the following interval too. Three restart
+cases count accepted stereo pairs across four 4 ms bins, including one
+without any codec clock. Expect 192 pairs per bin, 768 in total.
+
+Run the routed timing checks as well: the setup and hold requirements for
+`I2SO_D0` apply at the rising edge of `I2SO_MCLK`, the serial clock
+forwarded to the codec. The timing gate requires paths for the data and
+WS inputs, the bridge to master clock crossing and the playback output.
+Hardware playback and recording are separate checks.
 
 The release does not expose LRCLK diagnostics through the block design or
 the Zorro register map.

@@ -354,6 +354,42 @@ validation is replaced by its default scene. The active saved scene is
 applied at cold boot and after each Amiga warm reset, before an application
 can allocate the audio device.
 
+### HDMI audio
+
+| Key | Accepted values | Effect |
+|---|---|---|
+| `hdmi_audio` | `on`, `off`, `1`, `0` | `on` asks for the line output mix on HDMI as well, as 48 kHz, 16-bit stereo PCM. Absent or `off` keeps the DVI output. |
+
+The bundled bitstreams use stereo I2S for AX recording even with HDMI audio
+off. Install or roll back the firmware and bitstream together: older
+firmware sends TDM8, which the new recording path cannot receive.
+The HDMI output still needs testing on a wired card.
+
+HDMI audio needs all of the following:
+
+- A ZZ9000AX.
+- A digital audio connection to the card's HDMI transmitter. The
+  [stock ZZ9000AX installation](https://mntre.com/documentation/zz9000ax-manual-r1.pdf)
+  does not make one. MNT's
+  [R-3 manual](https://mntmn.com/media/ZZ9000_info_md/zz9000-manual-r3.pdf)
+  lists J7 as the transmitter's digital audio input, introduced in R-2. The
+  key does not create the connection, and the firmware cannot detect it.
+- A bitstream that advertises the AX stereo capability (`MNTZORRO_REG7` bit
+  26). With any other bitstream the firmware leaves the output as DVI and
+  sends no audio.
+- A display that accepts audio over HDMI. Leave the key off for a DVI-only
+  display.
+
+The firmware reads the key at cold boot. `REG_ZZ_CONFIG_KEY` query 51
+(`ZZ_CONFIG_KEY_HDMI_AUDIO`) reports the file's setting, 1 or 0, and reports
+it as absent when the file does not set the key. It does not show whether the
+card is sending audio.
+
+Audio Save keeps the line. In ZZTop 3.5 or later, choose **Audio** >
+**HDMI audio** and click **Save**. **Default (off)** removes the line.
+Older versions of ZZTop drop `hdmi_audio` when you save Settings or
+Scandoubler changes. Add the line again after using them.
+
 ## AGA video-slot capture
 
 The `zorro3-aga` bitstream captures AGA pixels from the 28 MHz video-slot

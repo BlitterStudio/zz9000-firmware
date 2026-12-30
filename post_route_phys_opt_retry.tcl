@@ -2,11 +2,8 @@
 
 # impl_1 STEPS.POST_ROUTE_PHYS_OPT_DESIGN.TCL.POST hook.
 #
-# The ADAU1701 I2S input capture (I2SO_LRCLK -> i2s_transmitter_0 CE) has
-# structurally almost no fast-corner setup margin (see zz9000.xdc), so the
-# post-route phys_opt_design step is load-bearing for it.  A single pass can
-# stop a few picoseconds short of the result a second pass reaches from the
-# state the first one left behind.  Re-run the step only while the worst
+# A second pass can recover a few picoseconds from the first pass's
+# placement. Re-run phys_opt_design only while the worst
 # per-clock-group setup slack (the same query the release gate uses) is
 # below the 0.100 ns release floor, not merely negative: a design whose
 # worst group is in [0.000, 0.100) meets every constraint but still gets

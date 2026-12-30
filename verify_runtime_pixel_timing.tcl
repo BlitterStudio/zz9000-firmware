@@ -73,30 +73,47 @@ report_drc -file [file join $report_dir drc.rpt]
 # A release checkpoint must prove that the source-synchronous SiI9022 output
 # paths are analysed. The explicit escape hatch exists only for dry-running
 # this new gate against reference DCPs that predate the output stage.
-set sii9022_clock [get_clocks -quiet sii9022_idck]
-set sii9022_ports [get_ports {VGA_R[*] VGA_G[*] VGA_B[*] VGA_HS VGA_VS VGA_DE}]
-if {[llength $sii9022_clock] == 1} {
-    report_timing -to $sii9022_ports \
-        -delay_type max -max_paths 40 -nworst 1 \
-        -file [file join $report_dir sii9022_output_setup.rpt]
-    report_timing -to $sii9022_ports \
-        -delay_type min -max_paths 40 -nworst 1 \
-        -file [file join $report_dir sii9022_output_hold.rpt]
-    set sii9022_setup_paths [get_timing_paths -quiet -to $sii9022_ports \
-        -delay_type max -max_paths 1 -nworst 1]
-    set sii9022_hold_paths [get_timing_paths -quiet -to $sii9022_ports \
-        -delay_type min -max_paths 1 -nworst 1]
-    if {[llength $sii9022_setup_paths] == 0 || [llength $sii9022_hold_paths] == 0} {
-        error "SiI9022 output constraints have no analysed setup or hold paths"
-    }
-    set sii9022_setup_slack [get_property SLACK [lindex $sii9022_setup_paths 0]]
-    set sii9022_hold_slack [get_property SLACK [lindex $sii9022_hold_paths 0]]
-    puts "TIMING_GATE: sii9022_output_constraints=analysed clock=[get_property NAME $sii9022_clock]"
-    puts "TIMING_GATE: sii9022_output_setup_slack=${sii9022_setup_slack}ns sii9022_output_hold_slack=${sii9022_hold_slack}ns"
-} elseif {$allow_missing_sii9022_output_constraints} {
+if {$allow_missing_sii9022_output_constraints &&
+    ![llength [get_clocks -quiet {sii9022_idck sii9022_idck_default}]]} {
     puts "TIMING_GATE: sii9022_output_constraints=unavailable (allowed pre-output-stage checkpoint)"
 } else {
-    error "SiI9022 output constraints are missing: expected sii9022_idck"
+    if {[llength [get_pins -quiet vga_output_stage_i/vga_pclk_oddr/C]] != 1} {
+        error "Expected one VGA_PCLK forwarding ODDR C pin"
+    }
+    set sii9022_ports [get_ports {VGA_R[*] VGA_G[*] VGA_B[*] VGA_HS VGA_VS VGA_DE}]
+    if {[llength $sii9022_ports] != 27} {
+        error "Expected 24 SiI9022 data outputs and HS, VS, DE"
+    }
+    set expected_outputs [lsort [get_property NAME $sii9022_ports]]
+    array set worst {setup Inf hold Inf}
+    set report_options {}
+    foreach {clock_name period} {sii9022_idck 6.667 sii9022_idck_default 13.333} {
+        set clock [get_clocks -quiet $clock_name]
+        if {[llength $clock] != 1 || abs([get_property PERIOD $clock] - $period) > 0.001} {
+            error "Expected SiI9022 clock $clock_name with period $period ns"
+        }
+        set master [get_clocks [get_property MASTER_CLOCK $clock]]
+        foreach {delay check} {max setup min hold} {
+            set paths [get_timing_paths -quiet -from $master -to $clock \
+                -delay_type $delay -max_paths 27 -nworst 1]
+            if {![llength $paths] || [lsort -unique [get_property ENDPOINT_PIN $paths]] ne $expected_outputs} {
+                error "Incomplete SiI9022 $check coverage on $clock_name: expected all 27 video outputs"
+            }
+            set slack [get_property SLACK [lindex $paths 0]]
+            if {![string is double -strict $slack] || $slack < 0} {
+                error "SiI9022 $clock_name $check failed: ${slack}ns"
+            }
+            puts "TIMING_GATE: clock=$clock_name ${check}_slack=${slack}ns outputs=27"
+            set worst($check) [expr {min($worst($check), $slack)}]
+            # An unconstrained worst-path query can fill both slots per pin
+            # with the faster clock. Report the exact paths checked above.
+            report_timing -of_objects $paths {*}$report_options \
+                -file [file join $report_dir sii9022_output_${check}.rpt]
+        }
+        set report_options {-append}
+    }
+    puts "TIMING_GATE: sii9022_output_constraints=analysed clock=sii9022_idck,sii9022_idck_default"
+    puts "TIMING_GATE: sii9022_output_setup_slack=$worst(setup)ns sii9022_output_hold_slack=$worst(hold)ns"
 }
 
 # Surface dead or fully-overridden timing exceptions (report_exceptions
@@ -132,7 +149,7 @@ if {$hold_uncertainty < $runtime_pixel_min_uncertainty_ns} {
 
 # Exhaustive per-clock-group check: any negative setup or hold slack in any
 # clock group (including input-delay port launches, whose from-clock is the
-# port clock such as i2s_mclk or zorro_fcs) fails the gate with the
+# port clock such as ax_bclk or zorro_fcs) fails the gate with the
 # offending group named.  A single global worst-path query historically
 # reported only one number and hid which domain was marginal; the trial
 # i2s_mclk path (fast-corner input setup, +0.143 ns only after post-route
@@ -170,6 +187,34 @@ if {[llength $i2s_setup_paths] == 0} {
     error "The i2s_mclk clock has no setup timing path"
 }
 set i2s_setup_slack [get_property SLACK [lindex $i2s_setup_paths 0]]
+
+# Do not count unrelated internal paths as evidence for the codec pins.
+# The pad-to-core crossings have a datapath-only setup bound, no hold arc.
+foreach {name start end} {
+    capture I2SI_D0 ax_bclk
+    frame I2SO_LRCLK ax_bclk
+    bridge ax_bclk i2s_mclk
+    playback i2s_mclk I2SO_D0
+} {
+    set from [get_clocks -quiet $start]
+    if {![llength $from]} {set from [get_ports $start]}
+    set to [get_clocks -quiet $end]
+    if {![llength $to]} {set to [get_ports $end]}
+    foreach delay {max min} {
+        if {$name eq "bridge" && $delay eq "min"} {continue}
+        set paths [get_timing_paths -quiet -from $from -to $to -delay_type $delay -max_paths 1]
+        if {![llength $paths]} {error "Missing AX $name $delay path ($start -> $end)"}
+        set path [lindex $paths 0]
+        if {$name eq "playback" && [get_property ENDPOINT_CLOCK $path] ne "ax_serial"} {
+            error "AX playback must be timed against the forwarded serial clock"
+        }
+        set slack [get_property SLACK $path]
+        if {![string is double -strict $slack]} {error "Untimed AX $name $delay path"}
+        puts "TIMING_GATE: ax_${name}_${delay}=${slack}ns"
+        if {$delay eq "max"} {set i2s_setup_slack [expr {min($i2s_setup_slack, $slack)}]}
+        if {$slack < 0} {error "AX $name $delay failed: ${slack}ns"}
+    }
+}
 
 set overall_setup_path [get_timing_paths -quiet -delay_type max -max_paths 1 -nworst 1]
 set overall_hold_path [get_timing_paths -quiet -delay_type min -max_paths 1 -nworst 1]
