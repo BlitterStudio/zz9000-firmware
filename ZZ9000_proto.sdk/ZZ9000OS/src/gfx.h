@@ -51,11 +51,17 @@ int blitter_queue_run_after_ack(struct ZZ_VIDEO_STATE* vs, int bitmap_work,
 		int (*request_pending)(void));
 int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs);
 int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
-		uint32_t (*sample)(void));
+		uint32_t (*sample)(void), int drawn);
 void blitter_async_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata);
 uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs);
-/* Amiga reset: off again, queue emptied. */
+/* Amiga reset: off again, queue emptied, batching inactive. */
 void blitter_async_reset(void);
+/* Batched blits (blit_batch.h, REG_ZZ_BLITTER_BATCH). poll returns 1 when it
+ * took an operation from the ring. z3: the access came from Zorro III. */
+int blitter_batch_poll(struct ZZ_VIDEO_STATE* vs);
+void blitter_batch_drain(void);
+void blitter_batch_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, int z3);
+uint32_t blitter_batch_read(int z3);
 void handle_acc_op(uint16_t zdata);
 /* Allocation-clear protocol latch (dma_acc.c): 1 after the driver
  * wrote REG_ZZ_ALLOC_CLEAR_PROTOCOL with the token, which is the only

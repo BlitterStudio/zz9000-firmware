@@ -130,7 +130,8 @@ static int check_script(const char *path, const char *name)
   ok &= expect_not_contains(script, name, "mpega.library.zz9k");
   ok &= expect_contains(script, name, "build/zz9k-jpeg");
   ok &= expect_contains(script, name, "build/zz9k-png");
-  ok &= expect_contains(script, name, "build/zz9k-view");
+  ok &= expect_contains(script, name, "build/ZZView\" \"C/ZZView\"");
+  ok &= expect_contains(script, name, "amiga/icons/ZZView.info\" \"C/ZZView.info\"");
   ok &= expect_contains(script, name, "build/zz9k-dtprobe");
   ok &= expect_contains(script, name, "build/zz9k-picture.datatype");
   ok &= expect_contains(script, name, "build/zz9k-sound.datatype");

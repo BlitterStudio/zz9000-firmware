@@ -100,7 +100,7 @@ typedef void (*MiniGLRixQuarantineOwnerFn)(void *context, uint32_t owner);
 /* The image of one level of a 2D texture, or of a cube face (0..5), as the
  * CPU renderer keeps it: RGBA8 texels (0xRRGGBBAA), rows of `width`.  0 when
  * that level is not defined.  The backend builds tiles (see
- * MINIGL_RIX_TEXTURE_TILE) from it, and catches up reduced images. */
+ * MINIGL_RIX_TEXTURE_TILE) from it, and catches up dirty levels. */
 typedef int (*MiniGLRixLevelSourceFn)(void *context, uint32_t id, uint8_t face, uint8_t level,
                                       const uint32_t **rgba, uint16_t *width,
                                       uint16_t *height);
@@ -201,6 +201,10 @@ typedef struct MiniGLRixTextureLod {
     uint8_t chain;
 } MiniGLRixTextureLod;
 
+typedef struct MiniGLRixRect {
+    uint16_t x, y, width, height;
+} MiniGLRixRect;
+
 typedef struct MiniGLRixTexture {
     uint32_t id;
     uint32_t last_used_fence;
@@ -242,11 +246,13 @@ typedef struct MiniGLRixTexture {
      * image (width, height and the levels are that image's), and a draw of
      * unit 0 alone samples tiles of its own size instead. */
     uint8_t tileable;
-    /* Reduced levels behind the images they were reduced from, and per level
-     * the cells of an 8 x 8 grid over it that changed since: brought up to
-     * date when a draw next reads the pages. */
+    /* Behind level_source until a draw reads the pages. Reduced images use
+     * an 8 x 8 cell mask, an unscaled image uses exact texel bounds. */
     uint16_t dirty_levels;
-    uint64_t dirty_cells[MINIGL_RIX_MAX_LEVELS];
+    union {
+        uint64_t cells;
+        MiniGLRixRect rect;
+    } dirty[MINIGL_RIX_MAX_LEVELS];
     uint8_t deleted;
     uint8_t pin_count;
     /* Sampler state RasterIX cannot express exactly (anisotropy, a cube map, a
@@ -573,9 +579,9 @@ int minigl_rix_backend_upload_texture(MiniGLRixBackend *backend, uint32_t id,
                                       uint16_t level, const uint32_t *rgba,
                                       uint16_t width, uint16_t height,
                                       uint16_t format);
-/* Writes an unscaled sub-rectangle to a resident texture.  A pinned texture
- * is copy-on-written where spare pages permit, so earlier command buffers
- * retain their original version. */
+/* Updates a sub-rectangle. With level_source, the renderer's copy must
+ * already contain the new pixels: the pages may be updated at draw time.
+ * Earlier command buffers retain their original version. */
 int minigl_rix_backend_subimage_texture(MiniGLRixBackend *backend, uint32_t id,
                                         uint16_t level, uint16_t xoffset,
                                         uint16_t yoffset, uint16_t width,

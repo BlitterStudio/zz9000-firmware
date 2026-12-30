@@ -24,6 +24,7 @@
     !defined(ZZ9K_LIB_SYNC_WAIT_START_BUSY) || \
     !defined(ZZ9K_LIB_SYNC_WAIT_BUSY_EXPIRED) || \
     !defined(ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY) || \
+    !defined(ZZ9K_LIB_SYNC_WAIT_CLEAR) || \
     !defined(ZZ9K_LIB_SYNC_WAIT_TIMEOUT_ZERO) || \
     !defined(ZZ9K_LIB_SYNC_WAIT_TIMERS_AVAILABLE) || \
     !defined(ZZ9K_LIB_SYNC_WAIT_TICK_ARMED) || \
@@ -137,6 +138,9 @@ static inline int zz9k_lib_sync_call_wait_step(void *record)
         return ZZ9K_STATUS_OK;
       }
       ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY(record);
+      /* CheckIO saw the reply, so WaitIO can leave its signal pending.
+       * Clear only that port bit before the same timer becomes the tick. */
+      ZZ9K_LIB_SYNC_WAIT_CLEAR(ZZ9K_LIB_SYNC_WAIT_TICK_MASK(record));
       ZZ9K_LIB_SYNC_WAIT_MARK_BUSY_DONE(record);
     }
   }

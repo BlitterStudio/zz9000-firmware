@@ -861,6 +861,7 @@ add_test(
   COMMAND zzplay_icon_test
           ${CMAKE_CURRENT_SOURCE_DIR}/amiga/icons/zzplay.info
           ${CMAKE_CURRENT_SOURCE_DIR}/amiga/icons/zzplay-project.info
+          ${CMAKE_CURRENT_SOURCE_DIR}/amiga/icons/ZZView.info
 )
 
 add_executable(zzplay_ahi_source_test
@@ -1638,7 +1639,7 @@ target_link_libraries(picture_view_logic_test PRIVATE zz9k_picture_viewer)
 
 add_test(NAME picture_view_logic_test
   COMMAND picture_view_logic_test
-    ${CMAKE_CURRENT_SOURCE_DIR}/tools/zz9k-view.c)
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/zzview.c)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 add_test(
@@ -1983,11 +1984,11 @@ target_link_libraries(webp_tool_logic_test PRIVATE
 add_test(NAME webp_tool_logic_test
   COMMAND webp_tool_logic_test
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/zz9k-webp.c)
-add_executable(zz9k_view
-  tools/zz9k-view.c
+add_executable(ZZView
+  tools/zzview.c
 )
 
-target_link_libraries(zz9k_view PRIVATE
+target_link_libraries(ZZView PRIVATE
   zz9k_host
   zz9k_fb_common
   zz9k_image_window

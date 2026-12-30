@@ -7,6 +7,7 @@
  */
 
 #include "sdk_surface.h"
+#include "sdk_scale_step.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -400,6 +401,318 @@ static int test_scale_bgra8888_to_rgb15_rgb16(void)
 	return 0;
 }
 
+#define NN_SRC_W 13U
+#define NN_SRC_H 11U
+#define NN_DST_W 32U
+#define NN_DST_H 29U
+#define NN_PAD 5U
+#define NN_SENTINEL 0xa5U
+
+struct nn_rects {
+	uint32_t sx, sy, sw, sh;
+	uint32_t dx, dy, dw, dh;
+};
+
+/* Bilinear source position in 1/256 pixel: the first and last destination
+ * positions land on the first and last source pixels.
+ */
+static uint32_t bilinear_position(uint32_t local, uint32_t src_size,
+                                  uint32_t dst_size)
+{
+	if (dst_size == 1U)
+		return 0U;
+	return (uint32_t)(((uint64_t)local * (src_size - 1U) * 256U) /
+	                  (dst_size - 1U));
+}
+
+static void bilinear_sample(uint8_t out[4], const uint8_t *src,
+                            uint32_t src_pitch, const struct nn_rects *r,
+                            uint32_t local_x, uint32_t local_y)
+{
+	uint32_t fx = bilinear_position(local_x, r->sw, r->dw);
+	uint32_t fy = bilinear_position(local_y, r->sh, r->dh);
+	uint32_t x0 = fx >> 8;
+	uint32_t y0 = fy >> 8;
+	uint32_t x1 = x0 + 1U < r->sw ? x0 + 1U : x0;
+	uint32_t y1 = y0 + 1U < r->sh ? y0 + 1U : y0;
+	uint32_t wx = fx & 0xffU;
+	uint32_t wy = fy & 0xffU;
+	const uint8_t *top = src + (r->sy + y0) * src_pitch;
+	const uint8_t *bottom = src + (r->sy + y1) * src_pitch;
+	uint32_t c;
+
+	for (c = 0U; c < 4U; c++) {
+		uint32_t upper = top[(r->sx + x0) * 4U + c] * (256U - wx) +
+		                 top[(r->sx + x1) * 4U + c] * wx;
+		uint32_t lower = bottom[(r->sx + x0) * 4U + c] * (256U - wx) +
+		                 bottom[(r->sx + x1) * 4U + c] * wx;
+
+		out[c] = (uint8_t)((upper * (256U - wy) + lower * wy +
+		                    32768U) >> 16);
+	}
+}
+
+/* Every destination pixel inside both the clip and the destination rect
+ * samples the source at the position its filter defines; all other bytes are
+ * untouched.
+ */
+static void scale_reference(uint8_t *out, uint32_t dst_pitch,
+                            uint32_t dst_format, const uint8_t *src,
+                            uint32_t src_pitch, uint32_t src_format,
+                            const struct nn_rects *r,
+                            uint32_t clip_x, uint32_t clip_y,
+                            uint32_t clip_w, uint32_t clip_h,
+                            uint32_t filter)
+{
+	uint32_t src_bytes = sdk_surface_format_bytes(src_format);
+	uint32_t dst_bytes = sdk_surface_format_bytes(dst_format);
+	uint32_t x;
+	uint32_t y;
+
+	for (y = clip_y; y < clip_y + clip_h; y++) {
+		for (x = clip_x; x < clip_x + clip_w; x++) {
+			uint8_t filtered[4];
+			const uint8_t *in;
+			uint8_t *px;
+
+			if (x < r->dx || x >= r->dx + r->dw ||
+			    y < r->dy || y >= r->dy + r->dh)
+				continue;
+			if (filter == SDK_SCALE_NEAREST) {
+				uint32_t sx = r->sx + (uint32_t)(
+					((uint64_t)(x - r->dx) * r->sw) / r->dw);
+				uint32_t sy = r->sy + (uint32_t)(
+					((uint64_t)(y - r->dy) * r->sh) / r->dh);
+
+				in = src + (sy * src_pitch) + (sx * src_bytes);
+			} else {
+				bilinear_sample(filtered, src, src_pitch, r,
+				                x - r->dx, y - r->dy);
+				in = filtered;
+			}
+			px = out + (y * dst_pitch) + (x * dst_bytes);
+			if (src_format == dst_format) {
+				memcpy(px, in, dst_bytes);
+			} else {
+				uint32_t pixel =
+					dst_format == SDK_SURFACE_FORMAT_RGB565 ?
+					(((in[2] & 0xf8U) << 8) |
+					 ((in[1] & 0xfcU) << 3) | (in[0] >> 3)) :
+					(((in[2] & 0xf8U) << 7) |
+					 ((in[1] & 0xf8U) << 2) | (in[0] >> 3));
+
+				px[0] = (uint8_t)(pixel >> 8);
+				px[1] = (uint8_t)pixel;
+			}
+		}
+	}
+}
+
+static int test_scale_clipped_matches_reference_mapping(void)
+{
+	static const uint32_t filters[] = {
+		SDK_SCALE_NEAREST, SDK_SCALE_BILINEAR
+	};
+	static const uint32_t formats[][2] = {
+		{ SDK_SURFACE_FORMAT_INDEX8, SDK_SURFACE_FORMAT_INDEX8 },
+		{ SDK_SURFACE_FORMAT_RGB565, SDK_SURFACE_FORMAT_RGB565 },
+		{ SDK_SURFACE_FORMAT_RGB555, SDK_SURFACE_FORMAT_RGB555 },
+		{ SDK_SURFACE_FORMAT_RGB888, SDK_SURFACE_FORMAT_RGB888 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_BGRA8888 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_RGB565 },
+		{ SDK_SURFACE_FORMAT_BGRA8888, SDK_SURFACE_FORMAT_RGB555 }
+	};
+	static const struct nn_rects cases[] = {
+		{ 1U, 2U, 5U, 3U, 3U, 2U, 17U, 11U },   /* fractional up */
+		{ 2U, 1U, 11U, 9U, 5U, 3U, 7U, 5U },    /* fractional down */
+		{ 3U, 1U, 7U, 9U, 1U, 4U, 23U, 5U },    /* x up, y down */
+		{ 1U, 3U, 11U, 5U, 2U, 1U, 5U, 19U },   /* x down, y up */
+		{ 0U, 0U, 13U, 11U, 4U, 5U, 3U, 2U },   /* more than 2:1 */
+		{ 12U, 10U, 1U, 1U, 1U, 1U, 27U, 25U }, /* one source pixel */
+		{ 2U, 3U, 9U, 7U, 4U, 2U, 9U, 7U },     /* 1:1 */
+		{ 2U, 3U, 9U, 7U, 4U, 2U, 1U, 1U },     /* one output pixel */
+		{ 4U, 1U, 1U, 9U, 3U, 2U, 7U, 1U },     /* one column in, row out */
+		{ 1U, 5U, 9U, 1U, 6U, 1U, 1U, 13U }     /* one row in, column out */
+	};
+	/* Clip sizes tiled over the whole surface: full, row and column
+	 * strips, and small blocks that straddle the destination rect.
+	 */
+	static const uint32_t tiles[][2] = {
+		{ NN_DST_W, NN_DST_H }, { NN_DST_W, 1U }, { NN_DST_W, 3U },
+		{ 1U, NN_DST_H }, { 5U, 3U }
+	};
+	static uint8_t src[NN_SRC_H * (NN_SRC_W * 4U + NN_PAD)];
+	static uint8_t actual[NN_DST_H * (NN_DST_W * 4U + NN_PAD)];
+	static uint8_t expected[sizeof(actual)];
+	uint32_t f;
+	uint32_t c;
+	uint32_t t;
+	uint32_t m;
+
+	for (m = 0U; m < sizeof(filters) / sizeof(filters[0]); m++)
+	for (f = 0U; f < sizeof(formats) / sizeof(formats[0]); f++) {
+		uint32_t src_format = formats[f][0];
+		uint32_t dst_format = formats[f][1];
+		uint32_t src_bytes = sdk_surface_format_bytes(src_format);
+		uint32_t src_pitch = NN_SRC_W * src_bytes + NN_PAD;
+		uint32_t dst_pitch =
+			NN_DST_W * sdk_surface_format_bytes(dst_format) + NN_PAD;
+		uint32_t filter = filters[m];
+		uint32_t x;
+		uint32_t y;
+
+		if (!sdk_surface_scale_formats_supported(src_format, dst_format,
+		                                         filter))
+			continue;
+
+		/* Neighbouring pixels stay distinct after 15/16-bit conversion. */
+		memset(src, 0x5a, sizeof(src));
+		for (y = 0U; y < NN_SRC_H; y++) {
+			for (x = 0U; x < NN_SRC_W; x++) {
+				uint8_t *px = src + (y * src_pitch) +
+				              (x * src_bytes);
+				uint8_t value[4];
+
+				value[0] = src_bytes == 1U ?
+				           (uint8_t)(y * 16U + x) :
+				           (uint8_t)(x * 8U + 3U);
+				value[1] = (uint8_t)(y * 8U + 5U);
+				value[2] = (uint8_t)((x + y) * 8U + 7U);
+				value[3] = (uint8_t)(y * 16U + x);
+				/* Full-scale steps expose an off-by-one weight. */
+				if (filter == SDK_SCALE_BILINEAR) {
+					value[0] = (x & 1U) ? 0xffU : 0U;
+					value[1] = (y & 1U) ? 0xffU : 0U;
+					value[2] = ((x + y) & 1U) ? 0xffU : 0U;
+				}
+				memcpy(px, value, src_bytes);
+			}
+		}
+
+		for (c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+			const struct nn_rects *r = &cases[c];
+
+			memset(actual, NN_SENTINEL, sizeof(actual));
+			memset(expected, NN_SENTINEL, sizeof(expected));
+			scale_reference(expected, dst_pitch, dst_format,
+			                src, src_pitch, src_format, r,
+			                0U, 0U, NN_DST_W, NN_DST_H, filter);
+			if (!sdk_surface_scale_rect_formats(
+				    actual, NN_DST_W, NN_DST_H, dst_pitch,
+				    dst_format, src, NN_SRC_W, NN_SRC_H,
+				    src_pitch, src_format,
+				    r->sx, r->sy, r->sw, r->sh,
+				    r->dx, r->dy, r->dw, r->dh,
+				    filter) ||
+			    memcmp(actual, expected, sizeof(actual)) != 0) {
+				printf("scale: unclipped mismatch, filter %u "
+				       "format %u case %u\n", filter, f, c);
+				return 1;
+			}
+
+			for (t = 0U; t < sizeof(tiles) / sizeof(tiles[0]); t++) {
+				for (y = 0U; y < NN_DST_H; y += tiles[t][1]) {
+					for (x = 0U; x < NN_DST_W; x += tiles[t][0]) {
+						memset(actual, NN_SENTINEL,
+						       sizeof(actual));
+						memset(expected, NN_SENTINEL,
+						       sizeof(expected));
+						scale_reference(
+							expected, dst_pitch,
+							dst_format, src, src_pitch,
+							src_format, r, x, y,
+							tiles[t][0], tiles[t][1],
+							filter);
+						if (!sdk_surface_scale_rect_formats_clipped(
+							    actual, NN_DST_W,
+							    NN_DST_H, dst_pitch,
+							    dst_format, src,
+							    NN_SRC_W, NN_SRC_H,
+							    src_pitch, src_format,
+							    r->sx, r->sy,
+							    r->sw, r->sh,
+							    r->dx, r->dy,
+							    r->dw, r->dh, x, y,
+							    tiles[t][0], tiles[t][1],
+							    filter) ||
+						    memcmp(actual, expected,
+						           sizeof(actual)) != 0) {
+							printf("scale: clipped mismatch, "
+							       "filter %u format %u "
+							       "case %u clip %u,%u "
+							       "%ux%u\n",
+							       filter, f, c, x, y,
+							       tiles[t][0],
+							       tiles[t][1]);
+							return 2;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/* Exercise a numerator wider than 32 bits without a 64 MiB image. */
+static int test_scale_bilinear_source_wider_than_24_bits(void)
+{
+	struct coord_step col = bilinear_step_at(0U, 0x01000003U, 3U);
+
+	coord_step_next(&col);
+	return col.pos != 0x80000100U;
+}
+
+/* The firmware flushes exactly this area after a clipped scale. */
+static int test_intersect_rect_bounds_clipped_writes(void)
+{
+	static const struct {
+		const char *label;
+		uint32_t dst[4];
+		uint32_t clip[4];
+		int meets;
+		uint32_t written[4];
+	} cases[] = {
+		{ "partial", { 10U, 20U, 100U, 50U }, { 0U, 0U, 40U, 30U },
+		  1, { 10U, 20U, 30U, 10U } },
+		{ "band", { 0U, 0U, 828U, 526U }, { 0U, 96U, 828U, 96U },
+		  1, { 0U, 96U, 828U, 96U } },
+		{ "strip", { 0U, 0U, 828U, 526U }, { 796U, 0U, 64U, 600U },
+		  1, { 796U, 0U, 32U, 526U } },
+		{ "disjoint", { 0U, 0U, 4U, 4U }, { 6U, 6U, 2U, 2U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "touching", { 0U, 0U, 4U, 4U }, { 4U, 0U, 2U, 4U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "empty clip", { 0U, 0U, 4U, 4U }, { 1U, 1U, 0U, 2U },
+		  0, { 0U, 0U, 0U, 0U } },
+		{ "32-bit overflow", { 0xfffffff0U, 0U, 0x20U, 4U },
+		  { 0xfffffff8U, 1U, 0xffffffffU, 0xffffffffU },
+		  1, { 0xfffffff8U, 1U, 0x18U, 3U } }
+	};
+	uint32_t i;
+
+	for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		uint32_t out[4] = { 0U, 0U, 0U, 0U };
+		int meets = sdk_surface_intersect_rect(
+			cases[i].dst[0], cases[i].dst[1],
+			cases[i].dst[2], cases[i].dst[3],
+			cases[i].clip[0], cases[i].clip[1],
+			cases[i].clip[2], cases[i].clip[3],
+			&out[0], &out[1], &out[2], &out[3]);
+
+		if (meets != cases[i].meets ||
+		    memcmp(out, cases[i].written, sizeof(out)) != 0) {
+			printf("intersect: %s gave %d %u,%u %ux%u\n",
+			       cases[i].label, meets,
+			       out[0], out[1], out[2], out[3]);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 int main(void)
 {
 	int result;
@@ -423,6 +736,18 @@ int main(void)
 	result = test_scale_bgra8888_to_rgb15_rgb16();
 	if (result)
 		return 90 + result;
+
+	result = test_scale_clipped_matches_reference_mapping();
+	if (result)
+		return 110 + result;
+
+	result = test_scale_bilinear_source_wider_than_24_bits();
+	if (result)
+		return 120 + result;
+
+	result = test_intersect_rect_bounds_clipped_writes();
+	if (result)
+		return 130 + result;
 
 	return 0;
 }

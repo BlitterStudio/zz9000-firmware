@@ -259,6 +259,7 @@ static int zz9k_lib_run_sync_call(struct ZZ9KBase *base,
   WaitIO((struct IORequest *)wait_call->busy_timer.request); \
   wait_call->busy_armed = 0U; \
 } while (0)
+#define ZZ9K_LIB_SYNC_WAIT_CLEAR(mask) ((void)SetSignal(0, (mask)))
 #define ZZ9K_LIB_SYNC_WAIT_TIMEOUT_ZERO(record) \
   (((struct ZZ9KSyncCall *)(record))->timeout_ticks == 0U)
 #define ZZ9K_LIB_SYNC_WAIT_TIMERS_AVAILABLE(record) \
@@ -315,6 +316,7 @@ static int zz9k_lib_run_sync_call(struct ZZ9KBase *base,
 #undef ZZ9K_LIB_SYNC_WAIT_START_BUSY
 #undef ZZ9K_LIB_SYNC_WAIT_BUSY_EXPIRED
 #undef ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY
+#undef ZZ9K_LIB_SYNC_WAIT_CLEAR
 #undef ZZ9K_LIB_SYNC_WAIT_TIMEOUT_ZERO
 #undef ZZ9K_LIB_SYNC_WAIT_TIMERS_AVAILABLE
 #undef ZZ9K_LIB_SYNC_WAIT_TICK_ARMED

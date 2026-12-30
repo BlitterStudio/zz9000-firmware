@@ -1571,8 +1571,8 @@ int minigl_raster_card_copy(MiniGLRasterContext *context, uint32_t id, uint16_t 
     return copied;
 }
 
-/* MiniGLRixLevelSourceFn: the backend builds tiles and reduced images from the
- * levels kept here, which hold RGBA8 texels as uploaded. */
+/* MiniGLRixLevelSourceFn: the backend builds tiles and refreshes dirty
+ * pages from these renderer-owned RGBA8 levels. */
 static int rix_level_source(void *context, uint32_t id, uint8_t face, uint8_t level,
                             const uint32_t **rgba, uint16_t *width, uint16_t *height)
 {
@@ -1681,29 +1681,26 @@ static void texture_unlink(TextureLevel *level)
     level->next = NULL;
 }
 
-static int texture_pool_ensure(uint32_t minimum_bytes, uint32_t used_bytes)
-{
-    if (minimum_bytes <= g_buffers.texture_pool_bytes)
-        return 1;
-    if (!g_texture_pool_grow ||
-        !g_texture_pool_grow(g_texture_pool_grow_context, minimum_bytes,
-                             used_bytes, &g_buffers.texture_pool,
-                             &g_buffers.texture_pool_bytes))
-        return 0;
-    return minimum_bytes <= g_buffers.texture_pool_bytes;
-}
-
-static uint32_t texture_pool_live_bytes(void)
+static int texture_pool_ensure(uint32_t minimum_bytes)
 {
     TextureLevel *current;
     uint32_t live_bytes = 0U;
 
+    if (minimum_bytes <= g_buffers.texture_pool_bytes)
+        return 1;
+    if (!g_texture_pool_grow)
+        return 0;
+    /* Growth preserves offsets. Holes count towards the prefix to copy,
+     * even though they do not count towards g_texture_used. */
     for (current = g_texture_allocations; current; current = current->next) {
         uint32_t end = current->offset + current->size;
         if (end > live_bytes)
             live_bytes = end;
     }
-    return live_bytes;
+    return g_texture_pool_grow(g_texture_pool_grow_context, minimum_bytes,
+                               live_bytes, &g_buffers.texture_pool,
+                               &g_buffers.texture_pool_bytes) &&
+           minimum_bytes <= g_buffers.texture_pool_bytes;
 }
 
 static int texture_alloc(TextureLevel *level, uint32_t size, uint32_t *out)
@@ -1714,7 +1711,7 @@ static int texture_alloc(TextureLevel *level, uint32_t size, uint32_t *out)
     uint32_t old_size = level->size;
     uint32_t minimum = g_texture_used - old_size + size;
 
-    if (!texture_pool_ensure(minimum, texture_pool_live_bytes()) ||
+    if (!texture_pool_ensure(minimum) ||
         size > g_buffers.texture_pool_bytes) return 0;
     for (current = g_texture_allocations; current; current = current->next) {
         if (current == level) continue;
@@ -6787,7 +6784,7 @@ void minigl_raster_upload_texture(uint32_t id, uint16_t level, uint16_t width, u
     if (raw_size != size_bytes || raw_size > UINT32_MAX || output_size > UINT32_MAX ||
         staging_offset > g_buffers.texture_staging_bytes ||
         raw_size > (uint64_t)g_buffers.texture_staging_bytes - staging_offset ||
-        !texture_pool_ensure((uint32_t)output_size, g_texture_used)) {
+        !texture_pool_ensure((uint32_t)output_size)) {
         g_error |= RASTER_ERR_TEXTURE;
         return;
     }
@@ -7415,7 +7412,7 @@ raster_upload_level(uint32_t id, uint32_t face, uint16_t level, uint16_t width,
         card_settle(id);
     texels = (uint64_t)width * height * depth;
     output_size = texels * sizeof(uint32_t);
-    if (!texture_pool_ensure((uint32_t)output_size, g_texture_used)) {
+    if (!texture_pool_ensure((uint32_t)output_size)) {
         g_error |= RASTER_ERR_TEXTURE;
         return 0;
     }

@@ -258,6 +258,20 @@ uint64_t zzplay_audio_clock_presentation_pts(
       clock->presentation_frames, clock->sample_rate, origin_pts);
 }
 
+uint32_t zzplay_mhi_elapsed_ms(ZZPlayMHIClock *clock, uint64_t ticks,
+                               uint32_t hz, int paused, uint32_t base_ms)
+{
+  uint64_t ms;
+
+  if (clock->started && !paused) {
+    clock->playing_ticks += ticks - clock->last_ticks;
+  }
+  clock->last_ticks = ticks;
+  clock->started = 1;
+  ms = clock->playing_ticks * 1000ULL / hz;
+  return ms > UINT32_MAX - base_ms ? UINT32_MAX : base_ms + (uint32_t)ms;
+}
+
 uint32_t zzplay_output_elapsed_ms(uint64_t written_frames,
                                   uint64_t lead_frames,
                                   uint64_t origin_frames,

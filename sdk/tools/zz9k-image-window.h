@@ -44,6 +44,8 @@ typedef struct ZZ9KImageWindowConfig {
 	int fit_framebuffer;
 	int resizable;
 	int close_gadget;
+	int menus;
+	int simple_refresh;
 } ZZ9KImageWindowConfig;
 
 typedef struct ZZ9KImageWindow {
@@ -52,6 +54,7 @@ typedef struct ZZ9KImageWindow {
 #if ZZ9K_IMAGE_WINDOW_AMIGA
 	struct Screen *screen;
 	struct Window *window;
+	int owns_intuition;
 	/* Intuition keeps the title pointer and redraws from it whenever the
 	 * window is activated or refreshed, so the window owns the text. A
 	 * new title goes into the slot Intuition is not showing. */
@@ -66,8 +69,6 @@ typedef struct ZZ9KImageWindowEvent {
 	uint32_t vanilla_key;
 	uint32_t raw_key;
 } ZZ9KImageWindowEvent;
-
-uint32_t zz9k_image_window_scale_slice_rows(void);
 
 uint32_t zz9k_image_window_count_scale_slices(
 	const ZZ9KFbRect *clip_rect);
@@ -138,8 +139,7 @@ int zz9k_image_window_loop_done(int wait_for_close,
 int zz9k_image_window_scale_sliced(
 	ZZ9KContext *ctx,
 	uint32_t source_handle,
-	uint32_t source_width,
-	uint32_t source_height,
+	const ZZ9KFbRect *source,
 	const ZZ9KFbRect *draw_rect,
 	const ZZ9KFbRect *clip_rect,
 	uint32_t filter);

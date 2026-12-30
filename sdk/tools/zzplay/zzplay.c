@@ -119,11 +119,6 @@ static const char zzplay_version[] = "$VER: ZZPlay 0.6 (07.10.2026)";
  * default (often 4 KiB), which those calls overrun. */
 unsigned long __stack = 65536UL;
 
-struct ZZPlayTimer {
-  struct MsgPort *port;
-  struct timerequest *request;
-};
-
 struct ZZPlayStats {
   TimeVal_Type last_sample;
   TimeVal_Type report_started;
@@ -627,7 +622,7 @@ static void zzplay_stats_finish(const struct ZZPlayStats *stats)
          (unsigned long)(other_us / 1000U));
 }
 
-static int zzplay_timer_open(struct ZZPlayTimer *timer)
+int zzplay_timer_open(struct ZZPlayTimer *timer)
 {
   memset(timer, 0, sizeof(*timer));
   timer->port = CreateMsgPort();
@@ -652,7 +647,7 @@ static int zzplay_timer_open(struct ZZPlayTimer *timer)
   return 1;
 }
 
-static void zzplay_timer_close(struct ZZPlayTimer *timer)
+void zzplay_timer_close(struct ZZPlayTimer *timer)
 {
   if (!timer) {
     return;

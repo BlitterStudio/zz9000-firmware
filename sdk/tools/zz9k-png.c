@@ -230,11 +230,6 @@ static int zz9k_png_choose_draw_rect_in_area(
 		area, src_width, src_height, rect);
 }
 
-static uint32_t zz9k_png_scale_slice_rows(void)
-{
-	return zz9k_image_window_scale_slice_rows();
-}
-
 static uint32_t zz9k_png_count_scale_slices(const ZZ9KFbRect *clip_rect)
 {
 	return zz9k_image_window_count_scale_slices(clip_rect);
@@ -1051,9 +1046,9 @@ static int zz9k_png_scale_framebuffer_sliced(
 	const ZZ9KFbRect *draw_rect,
 	const ZZ9KFbRect *clip_rect)
 {
+	const ZZ9KFbRect source = {0, 0, source_width, source_height};
 	return zz9k_image_window_scale_sliced(
-		ctx, source_handle, source_width, source_height,
-		draw_rect, clip_rect, ZZ9K_SCALE_BILINEAR);
+		ctx, source_handle, &source, draw_rect, clip_rect, ZZ9K_SCALE_BILINEAR);
 }
 
 static int zz9k_png_render_source_to_area(
@@ -1065,7 +1060,8 @@ static int zz9k_png_render_source_to_area(
 	uint32_t source_height,
 	const ZZ9KPngWindow *ui,
 	const ZZ9KFbRect *area,
-	ZZ9KPngFramebufferBackup *backup)
+	ZZ9KPngFramebufferBackup *backup,
+	uint32_t *slice_count)
 {
 	ZZ9KSurfaceFillDesc fill;
 	ZZ9KFbRect clips[ZZ9K_IMAGE_WINDOW_MAX_VISIBLE_CLIPS];
@@ -1119,6 +1115,8 @@ static int zz9k_png_render_source_to_area(
 			&draw_rect, &clips[i]);
 		if (status != ZZ9K_STATUS_OK)
 			return status;
+		if (slice_count)
+			*slice_count += zz9k_png_count_scale_slices(&clips[i]);
 	}
 
 	return ZZ9K_STATUS_OK;
@@ -1134,6 +1132,7 @@ static int zz9k_png_show_decoded_surface(
 	ZZ9KPngFramebufferBackup *backup)
 {
 	ZZ9KPngWindow ui;
+	uint32_t slice_count = 0;
 	uint32_t tick;
 	int status;
 	int rc = 1;
@@ -1149,7 +1148,7 @@ static int zz9k_png_show_decoded_surface(
 	                                        source, source_width,
 	                                        source_height, &ui,
 	                                        &ui.inner,
-	                                        backup);
+	                                        backup, &slice_count);
 	if (status != ZZ9K_STATUS_OK) {
 		printf("zz9k-png: framebuffer scale failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
@@ -1159,12 +1158,12 @@ static int zz9k_png_show_decoded_surface(
 	if (png_input->view_framebuffer) {
 		printf("zz9k-png: showing until close using bilinear scale, "
 		       "%lu scale slices\n",
-		       (unsigned long)zz9k_png_count_scale_slices(&ui.inner));
+		       (unsigned long)slice_count);
 	} else {
 		printf("zz9k-png: showing for %lu ticks using bilinear scale, "
 		       "%lu scale slices\n",
 		       (unsigned long)png_input->hold_ticks,
-		       (unsigned long)zz9k_png_count_scale_slices(&ui.inner));
+		       (unsigned long)slice_count);
 	}
 	tick = 0U;
 	while (!zz9k_image_window_loop_done(png_input->view_framebuffer,
@@ -1185,7 +1184,7 @@ static int zz9k_png_show_decoded_surface(
 			status = zz9k_png_render_source_to_area(
 				ctx, framebuffer, png_input, source,
 				source_width, source_height, &ui, &ui.inner,
-				backup);
+				backup, NULL);
 			if (status != ZZ9K_STATUS_OK) {
 				printf("zz9k-png: framebuffer rescale failed: "
 				       "%s (%d)\n",
@@ -1651,14 +1650,14 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	int status;
 
 	if (!image) {
-		printf("zz9k-view: missing PNG viewer image output\n");
+		printf("ZZView: missing PNG viewer image output\n");
 		return 0;
 	}
 	zz9k_picture_viewer_image_init(image);
 
 	if (!ctx || !framebuffer || !path || path[0] == '\0' ||
 	    framebuffer->width == 0U || framebuffer->height == 0U) {
-		printf("zz9k-view: invalid PNG viewer decode request\n");
+		printf("ZZView: invalid PNG viewer decode request\n");
 		return 0;
 	}
 
@@ -1671,7 +1670,7 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	memset(&result, 0, sizeof(result));
 
 	if (!zz9k_png_load_file(path, &input)) {
-		printf("zz9k-view: failed to load PNG metadata for '%s'\n", path);
+		printf("ZZView: failed to load PNG metadata for '%s'\n", path);
 		goto cleanup;
 	}
 	input.hold_ticks = ZZ9K_PNG_DEFAULT_FRAMEBUFFER_HOLD_TICKS;
@@ -1679,14 +1678,14 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	input.restore_framebuffer = 0;
 
 	if (!zz9k_png_require_stream_service(ctx, 0)) {
-		printf("zz9k-view: PNG stream surface service is not available\n");
+		printf("ZZView: PNG stream surface service is not available\n");
 		goto cleanup;
 	}
 
 	status = zz9k_alloc_shared(ctx, ZZ9K_PNG_STAGING_BYTES, 16U,
 	                           ZZ9K_ALLOC_HOST_WINDOW, &staging);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: PNG staging alloc failed: %s (%d)\n",
+		printf("ZZView: PNG staging alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -1694,7 +1693,7 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 
 	if (!zz9k_surface_layout(input.width, input.height, output_format,
 	                         &output_pitch, &expected_output_bytes)) {
-		printf("zz9k-view: PNG output is too large\n");
+		printf("ZZView: PNG output is too large\n");
 		goto cleanup;
 	}
 	status = zz9k_alloc_surface_ex(ctx, input.width, input.height,
@@ -1702,7 +1701,7 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	                               ZZ9K_SURFACE_FLAG_ARM_LOCAL,
 	                               output_pitch, &surface);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: PNG decode surface alloc failed: %s (%d)\n",
+		printf("ZZView: PNG decode surface alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -1715,13 +1714,13 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	if (!zz9k_image_build_surface_session_begin_desc(
 		    &begin, ZZ9K_IMAGE_CODEC_PNG, surface.handle,
 		    &output_rect, output_format, 0U)) {
-		printf("zz9k-view: could not build PNG stream begin descriptor\n");
+		printf("ZZView: could not build PNG stream begin descriptor\n");
 		goto cleanup;
 	}
 
 	status = zz9k_image_session_begin(ctx, &begin, &result);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: PNG stream begin failed: %s (%d)\n",
+		printf("ZZView: PNG stream begin failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -1729,22 +1728,22 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	session_open = 1;
 	if (session == 0U ||
 	    result.state != ZZ9K_IMAGE_SESSION_STATE_NEED_INPUT) {
-		printf("zz9k-view: unexpected PNG stream begin result\n");
+		printf("ZZView: unexpected PNG stream begin result\n");
 		goto cleanup;
 	}
 
 	file = fopen(path, "rb");
 	if (!file) {
-		printf("zz9k-view: failed to open '%s'\n", path);
+		printf("ZZView: failed to open '%s'\n", path);
 		goto cleanup;
 	}
 	if (!zz9k_png_feed_stream(ctx, file, &input, &staging, session,
 	                          &result, &stopped)) {
-		printf("zz9k-view: PNG stream feed failed for '%s'\n", path);
+		printf("ZZView: PNG stream feed failed for '%s'\n", path);
 		goto cleanup;
 	}
 	if (stopped) {
-		printf("zz9k-view: PNG stream stopped before completion\n");
+		printf("ZZView: PNG stream stopped before completion\n");
 		goto cleanup;
 	}
 
@@ -1754,7 +1753,7 @@ int zz9k_png_decode_viewer_image(ZZ9KContext *ctx,
 	    result.tile_width != input.width ||
 	    result.tile_height != input.height ||
 	    result.bytes_written != expected_output_bytes) {
-		printf("zz9k-view: unexpected PNG stream result %lu x %lu -> "
+		printf("ZZView: unexpected PNG stream result %lu x %lu -> "
 		       "%lu x %lu format=%lu bytes=%lu expected=%lu\n",
 		       (unsigned long)result.image_width,
 		       (unsigned long)result.image_height,
@@ -1774,7 +1773,7 @@ cleanup:
 	if (session_open) {
 		status = zz9k_image_session_close(ctx, session, 0U);
 		if (status != ZZ9K_STATUS_OK) {
-			printf("zz9k-view: PNG stream close failed: %s (%d)\n",
+			printf("ZZView: PNG stream close failed: %s (%d)\n",
 			       zz9k_status_name(status), status);
 			success = 0;
 		}

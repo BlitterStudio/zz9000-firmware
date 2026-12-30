@@ -1948,6 +1948,13 @@ int main() {
 		u32 writereq = (zstate & (1 << 31));
 		u32 readreq = (zstate & (1 << 30));
 
+		/* Batched blits (REG_ZZ_BLITTER_BATCH) are taken on every pass.
+		 * This comes after the state sample: everything the Amiga wrote
+		 * before a request the sample shows is in card memory, so it is
+		 * taken before that request is served. */
+		int batched = blitter_batch_poll(video_state);
+		clock_work |= batched;
+
 		/* Operations queued for drawing after their acknowledge
 		 * (REG_ZZ_BLITTER_ASYNC) are drawn before the ARM does anything
 		 * else the Amiga asks for: here for reads and for everything an
@@ -1959,7 +1966,7 @@ int main() {
 			uint32_t status = zstate_raw;
 
 			clock_work |= blitter_queue_drain_status(video_state,
-					&status, zorro_status_read);
+					&status, zorro_status_read, batched);
 			zstate_raw = status;
 		}
 
@@ -2030,8 +2037,10 @@ int main() {
 					}
 				}
 				//printf("CONV: %08lx <- %08lx\n",zaddr,zdata);
-				/* REG_ZZ_BLITTER_DMA_OP decides for itself below. */
-				if (zaddr != REG_ZZ_BLITTER_DMA_OP)
+				/* REG_ZZ_BLITTER_DMA_OP and REG_ZZ_BLITTER_BATCH decide
+				 * for themselves below. */
+				if (zaddr != REG_ZZ_BLITTER_DMA_OP &&
+				    zaddr != REG_ZZ_BLITTER_BATCH)
 					clock_work |= blitter_queue_drain(video_state);
 				clock_work |= cpu_clock_work_register(zaddr, module_now);
 				sdk_diag_last_reg_write_addr = zaddr;
@@ -2261,6 +2270,10 @@ int main() {
 
 				case REG_ZZ_BLITTER_ASYNC:
 					blitter_async_write(video_state, (uint16_t)zdata);
+					break;
+
+				case REG_ZZ_BLITTER_BATCH:
+					blitter_batch_write(video_state, (uint16_t)zdata, z3 != 0);
 					break;
 
 				// RTG rendering
@@ -3068,6 +3081,10 @@ int main() {
 						/* the driver's WaitBlitter: the queue
 						 * is empty by now */
 						data = blitter_async_read(video_state);
+						break;
+					case REG_ZZ_BLITTER_BATCH:
+						/* everything queued is drawn by now */
+						data = blitter_batch_read(z3 != 0);
 						break;
 					case REG_ZZ_ARM_EV_SERIAL:
 						data = arm_app_output_event();

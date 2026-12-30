@@ -5,6 +5,7 @@
  */
 
 #include "zz9k-image-window.h"
+#include "zzview-pan.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,54 @@ int main(void)
 	ZZ9KImageWindow window;
 	ZZ9KSurface framebuffer;
 
+	{
+		if (zz9k_view_drag_position(40, -55, 1200, 800, 800) != 95 ||
+		    zz9k_view_drag_position(40, 30, 1200, 800, 800) != 10 ||
+		    zz9k_view_drag_position(40, -30, 1200, 400, 800) != 55 ||
+		    zz9k_view_drag_position(40, 10, 1200, 800, 400) != 20 ||
+		    zz9k_view_drag_position(40, 64, 1200, 800, 800) != 0 ||
+		    zz9k_view_drag_position(395, -24, 1200, 800, 800) != 400 ||
+		    zz9k_view_drag_position(0, -50, 320, 320, 640) != 0) {
+			printf("drag did not follow the pointer or stop at the edge\n");
+			return 74;
+		}
+	}
+
+	{
+		ZZ9KViewPan pan = {0};
+		uint32_t start = UINT32_MAX - 10000U;
+		uint32_t mid, next;
+
+		zz9k_view_pan_key(&pan, 0, 2160, 828, 1, start);
+		mid = zz9k_view_pan_position(&pan, 0, start + 40000U);
+		next = zz9k_view_pan_position(&pan, mid, start + 90000U);
+		if (!mid || mid >= next || next >= 103 ||
+		    zz9k_view_pan_position(&pan, next, start + 200000U) != 103 ||
+		    zz9k_view_panning(&pan)) {
+			printf("pan jumped or missed the target across clock rollover\n");
+			return 70;
+		}
+		zz9k_view_pan_key(&pan, 103, 2160, 828, 1, 0);
+		zz9k_view_pan_key(&pan, 103, 2160, 828, 1, 1000);
+		if (zz9k_view_pan_position(&pan, 103, 300000) != 309) {
+			printf("repeated arrows lost a scroll step\n");
+			return 71;
+		}
+		zz9k_view_pan_key(&pan, 30, 860, 828, 1, 0);
+		zz9k_view_pan_key(&pan, 30, 860, 828, 1, 100000);
+		if (zz9k_view_pan_position(&pan, 30, 150000) != 32) {
+			printf("repeating at the right edge delayed the last pixels\n");
+			return 72;
+		}
+		zz9k_view_pan_key(&pan, 32, 2160, 828, 1, 0);
+		zz9k_view_pan_key(&pan, 62, 2160, 828, 0, 40000);
+		if (zz9k_view_pan_position(&pan, 62, 60000) >= 62 ||
+		    zz9k_view_pan_position(&pan, 62, 200000) != 0) {
+			printf("reversing a pan did not brake and return to the left edge\n");
+			return 73;
+		}
+	}
+
 	if (!zz9k_image_window_fit_size_to_area(720U, 960U, 1280U, 720U,
 	                                        &width, &height) ||
 	    width != 540U || height != 720U) {
@@ -45,6 +94,23 @@ int main(void)
 		return 1;
 	}
 
+	/* A pan exposes a narrow strip at the side of the window. Submit it
+	 * together when small, but keep long strips in bounded chunks. */
+	area = (ZZ9KFbRect){816, 42, 32, 526};
+	if (zz9k_image_window_count_scale_slices(&area) != 1U) {
+		printf("split a small pan across multiple requests\n");
+		return 80;
+	}
+	area.h = 1080;
+	if (zz9k_image_window_count_scale_slices(&area) != 2U) {
+		printf("did not bound the work for a tall pan\n");
+		return 81;
+	}
+	area.w = 0;
+	if (zz9k_image_window_count_scale_slices(&area) != 0U) {
+		printf("tried to scale a zero-width strip\n");
+		return 82;
+	}
 	area.x = 50U;
 	area.y = 40U;
 	area.w = 240U;

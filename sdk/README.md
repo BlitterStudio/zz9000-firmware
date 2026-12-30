@@ -26,7 +26,7 @@ here.
 | `common/` | Internal headers shared by Amiga programs and card firmware |
 | `host/` | Mailbox host implementation and request/reply headers |
 | `amiga/` | `zz9k.library`, `mpega.library`, DataTypes, AmiSSL provider code, Amiga headers and icons |
-| `tools/` | AmigaOS command-line tools, including the ARM app tests, and ZZPlay sources |
+| `tools/` | AmigaOS command-line tools, including the ARM app tests, and the ZZPlay and ZZView sources |
 | `examples/` | AmigaOS library, JPEG streaming, typed decode and crypto examples |
 | `integration/amissl/` | Build of the AmiSSL core libraries with the ZZ9000 provider compiled in |
 | `docs/` | SDK reference |
@@ -114,9 +114,9 @@ The generated `build/package/amigaos3` tree contains:
 
 - `Libs/zz9k.library`, `Libs/aar.library` and `Libs/mpega.library`
 - `C/` command-line tools, including `zz9k-services`, `zz9k-jpeg`,
-  `zz9k-png`, `zz9k-view`, `zz9k-app-echo-test`, `zz9k-app-ringtest`, and the
-  diagnostics
-- `C/ZZPlay`, the media player, with its service modules in
+  `zz9k-png`, `zz9k-app-echo-test`, `zz9k-app-ringtest`, and the diagnostics
+- `C/ZZView` and `C/ZZView.info`, the picture viewer and its GlowIcon
+- `C/ZZPlay` and `C/ZZPlay.info`, the media player and its GlowIcon, with service modules in
   `C/Providers/` (`radio.zzprov` for internet radio, `plex.zzprov` for Plex
   Media Server)
 - `Classes/DataTypes/zz9k-picture.datatype` and

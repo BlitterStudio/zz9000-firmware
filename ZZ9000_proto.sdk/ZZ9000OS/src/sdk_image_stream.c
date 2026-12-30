@@ -8,6 +8,7 @@
 
 #include "sdk_image_stream.h"
 #include "sdk_surface.h"
+#include "sdk_scale_step.h"
 #include "sdk_compression.h"
 #include "sdk_smp_lock.h"
 #include "card_pool.h"
@@ -870,16 +871,6 @@ static uint8_t lerp_channel_8(uint8_t p0, uint8_t p1, uint32_t weight)
 	return (uint8_t)((value + 128U) >> 8);
 }
 
-static uint32_t scale_coord_8(uint32_t out_pos, uint32_t in_size,
-                              uint32_t out_size)
-{
-	if (out_size <= 1U || in_size <= 1U)
-		return 0U;
-
-	return (uint32_t)(((uint64_t)out_pos * (in_size - 1U) * 256U) /
-	                  (out_size - 1U));
-}
-
 void sdk_image_stream_scale_rows_bilinear_4byte(uint8_t *dst,
                                                 const uint8_t *row0,
                                                 const uint8_t *row1,
@@ -903,12 +894,14 @@ void sdk_image_stream_scale_rows_bilinear_4byte(uint8_t *dst,
                                                 uint32_t dst_width,
                                                 uint32_t y_weight)
 {
+	struct coord_step col;
 	uint32_t x;
 
 	if (!dst || !row0 || !row1 || src_width == 0U || dst_width == 0U)
 		return;
-	for (x = 0U; x < dst_width; x++) {
-		uint32_t sx_fp = scale_coord_8(x, src_width, dst_width);
+	col = bilinear_step_at(0U, src_width, dst_width);
+	for (x = 0U; x < dst_width; x++, coord_step_next(&col)) {
+		uint32_t sx_fp = col.pos;
 		uint32_t sx0 = sx_fp >> 8;
 		uint32_t sx1 = sx0;
 		uint32_t x_weight = sx_fp & 0xffU;
@@ -1004,8 +997,8 @@ static int direct_scale_rows_for_output(
 	if (!session || !row0 || !row1 || !y_weight)
 		return -1;
 
-	sy_fp = scale_coord_8(output_y, session->decode_height,
-	                      session->output_height);
+	sy_fp = bilinear_step_at(output_y, session->decode_height,
+	                         session->output_height).pos;
 	sy0 = sy_fp >> 8;
 	sy1 = sy0;
 	*y_weight = sy_fp & 0xffU;

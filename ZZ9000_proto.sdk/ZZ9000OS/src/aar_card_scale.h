@@ -27,9 +27,10 @@ struct aar_scale_target {
  * so the pointer mapping it reports matches what is shown.
  *
  * Each source row is scaled once into line (dw * bpp bytes, cached memory)
- * and copied from there to every destination row that takes it. The
- * destination is only written, never read, so it may be mapped
- * non-cacheable.
+ * and copied from there to every destination row that takes it. When the
+ * widths are equal, a source row already is the destination row: it is
+ * copied straight from src and line is not used. The destination is only
+ * written, never read, so it may be mapped non-cacheable.
  */
 static inline void aar_card_scale(const uint8_t *src, uint32_t src_pitch,
 				  uint32_t sw, uint32_t sh, uint8_t *dst,
@@ -43,6 +44,17 @@ static inline void aar_card_scale(const uint8_t *src, uint32_t src_pitch,
 
 	if (!sw || !sh || !dw || !dh)
 		return;
+	if (sw == dw) {
+		for (y = 0U; y < dh; y++, dst += dst_pitch) {
+			while (ay >= 2U * dh) {
+				ay -= 2U * dh;
+				sy++;
+			}
+			ay += 2U * sh;
+			memcpy(dst, src + sy * src_pitch, row_bytes);
+		}
+		return;
+	}
 	for (y = 0U; y < dh; y++, dst += dst_pitch) {
 		while (ay >= 2U * dh) {
 			ay -= 2U * dh;

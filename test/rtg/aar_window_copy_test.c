@@ -322,15 +322,22 @@ static uint32_t ref_pixel(const uint8_t *src, uint32_t pitch, uint32_t sw, uint3
 static void test_scale_case(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, uint32_t bpp)
 {
 	const uint32_t src_pitch = sw * bpp + 12u, dst_pitch = dw * bpp + 20u;
-	uint8_t *src = malloc((size_t)src_pitch * sh);
-	uint8_t *dst = malloc((size_t)dst_pitch * dh);
+	/* The source ends at its last pixel, so a sanitizer sees an overread. */
+	const size_t src_bytes = (size_t)src_pitch * (sh - 1u) + (size_t)sw * bpp;
+	const size_t dst_bytes = (size_t)dst_pitch * dh;
+	uint8_t *src = malloc(src_bytes);
+	uint8_t *raw = malloc(LINE + dst_bytes + LINE);
 	uint8_t *line = malloc((size_t)dw * bpp);
+	uint8_t *dst;
 
-	CHECK(src && dst && line);
-	for (size_t i = 0; i < (size_t)src_pitch * sh; ++i)
+	CHECK(src && raw && line);
+	dst = raw + LINE;
+	for (size_t i = 0; i < src_bytes; ++i)
 		src[i] = (uint8_t)(i * 2654435761u >> 13);
-	memset(dst, GUARD, (size_t)dst_pitch * dh);
+	memset(raw, GUARD, LINE + dst_bytes + LINE);
 	aar_card_scale(src, src_pitch, sw, sh, dst, dst_pitch, dw, dh, bpp, line);
+	for (size_t i = 0; i < LINE; ++i)
+		CHECK(raw[i] == GUARD && dst[dst_bytes + i] == GUARD);
 	for (uint32_t y = 0; y < dh; ++y) {
 		for (uint32_t x = 0; x < dw; ++x) {
 			uint32_t v = 0;
@@ -342,7 +349,7 @@ static void test_scale_case(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, 
 			CHECK(dst[y * dst_pitch + x] == GUARD);	/* padding untouched */
 	}
 	free(src);
-	free(dst);
+	free(raw);
 	free(line);
 }
 
@@ -354,7 +361,33 @@ static void test_scale(void)
 	test_scale_case(320, 200, 640, 400, 1);
 	test_scale_case(640, 480, 300, 200, 2);	/* down */
 	test_scale_case(1, 1, 7, 5, 4);
-	test_scale_case(17, 9, 17, 9, 2);		/* same size: a copy */
+	/* Every small width ratio, up and down: a wrong step or carry shows. */
+	for (uint32_t bpp = 1; bpp <= 4; bpp <<= 1)
+		for (uint32_t sw = 1; sw <= 24; ++sw)
+			for (uint32_t dw = 1; dw <= 24; ++dw)
+				test_scale_case(sw, 2, dw, 3, bpp);
+	/* Equal widths: whole rows, the same size, repeated or skipped. */
+	for (uint32_t bpp = 1; bpp <= 4; bpp <<= 1) {
+		test_scale_case(17, 9, 17, 9, bpp);
+		test_scale_case(333, 200, 333, 451, bpp);
+		test_scale_case(333, 451, 333, 200, bpp);
+		test_scale_case(1, 3, 1, 8, bpp);
+	}
+
+	/* An empty source or rectangle draws nothing. */
+	static const uint32_t empty[][4] = {
+		{ 0, 4, 0, 4 }, { 0, 4, 4, 4 }, { 4, 0, 4, 4 },
+		{ 4, 4, 0, 4 }, { 4, 4, 4, 0 },
+	};
+	uint8_t src[64] = { 0 }, dst[64], line[16], untouched[64];
+
+	memset(untouched, GUARD, sizeof(untouched));
+	for (size_t i = 0; i < sizeof(empty) / sizeof(empty[0]); ++i) {
+		memset(dst, GUARD, sizeof(dst));
+		aar_card_scale(src, 16, empty[i][0], empty[i][1], dst, 16,
+			       empty[i][2], empty[i][3], 4, line);
+		CHECK(!memcmp(dst, untouched, sizeof(dst)));
+	}
 }
 
 static void test_scale_target(uint32_t src, uint32_t freed)

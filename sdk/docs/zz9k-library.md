@@ -31,6 +31,11 @@ m68k-amigaos-gcc -fcommon -noixemul -Os -s \
   -o build/zz9k-library-demo
 ```
 
+If you compile `host/src/zz9k_host.c` into your program, GCC's default
+`-fno-common` works. Recompile that file when updating an older SDK.
+An old object built without `-fcommon` can prevent libnix from opening
+`dos.library` and crash the program before `main()`.
+
 The repository build scripts, `scripts/build-m68k-amigaos.sh` and `scripts/build-m68k-amigaos.ps1`, also build the demo:
 
 ```powershell
@@ -333,8 +338,12 @@ CloseLibrary(AARBase);
 built on, come from the same pinned checkout (`client/run` and `client/serve`,
 MIT). They link no code of this repository and call `aar.library` through its
 vectors. `aar-run` serves an app's files, console, display, audio and input.
-It ships as `C/aar-run`, with `Docs/aar-run.guide` as its manual, generated
-from [aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
+With `aar.library` revision 4 or later, `aar-run` uses
+[`AARLoadFileEx`](https://github.com/BlitterStudio/aar/blob/main/docs/aar-client-api.md#aarloadfileex)
+to show how much of the ELF it has read. With older libraries the bar shows
+activity only. See `Docs/aar-run.guide` for the `SPLASH` option. The SDK
+ships `C/aar-run` and builds its manual from
+[aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
 The loop installs the log sink with `AARSetLogSink`.
 `Developer/Lib/libaarserve.a` and `libraries/aar_serve.h` let a program embed
 the same loop.
@@ -382,7 +391,8 @@ What a caller has to know:
   sent (an `AARQuery`, or the first claim after it attached the card) when
   a load begins. On a card without it the library refuses a `LOAD_CHUNK`
   that ends past 16 MiB with `AAR_E_INVAL` before it reaches the card, so a
-  larger `AARLoadFile` or `AARLoadMemory` fails there. See
+  larger load fails there with `AARLoadFile`, `AARLoadFileEx` or
+  `AARLoadMemory`. See
   [Load, start and stop](../../docs/app-runtime.md#load-start-and-stop).
 - `AARInfo.shared_max_mib` is 62 on the ZZ9000, the largest limit the card
   grants (`ZZAPP_SHARED_MAX_MIB`, the app's shared alias window).
@@ -636,23 +646,21 @@ on firmware without it. `ZZ9KDecodeGif()` always returns
 
 When the completion ring is empty, a synchronous call polls its producer index
 for up to 250 microseconds. Firmware normally answers in about 6
-microseconds, so short calls finish inside that window. After it, the caller
-sleeps on its own completion signal. When no dispatcher is running, a 1 ms
-timer wakes it to drain the ring itself; a DOS tick (20 ms) would add up to a
-whole tick to every reply that missed the poll window. Another task can drain
-the ring while a caller waits: it routes that caller's reply to its pending
-record and signals the owner. The caller's timeout stays a wall-clock budget
-in DOS ticks. A slow call does not block another task's submission.
+microseconds, so short calls finish inside that window. The library clears
+the poll timer's signal before reusing the timer for a 1 ms wakeup. If
+another task drains the ring and signals the caller, the caller can return
+without waiting for that millisecond to expire. Otherwise the timer wakes
+the caller to drain the ring itself. The caller's timeout stays a wall-clock
+budget in DOS ticks. A slow call does not block another task's submission.
 
 A completion interrupt that reaches the dispatcher while another task holds
 the transport lock is not lost: the dispatcher signals itself again, up to 200
 times in a row, and after that the vertical-blank tick picks it up.
 
-The first synchronous call that outlasts the poll window starts the
-dispatcher if it is not running, with the transport lock released, so the
-card's completion interrupt drains the ring and signals the sleeping owner. A
-dispatcher that cannot start is not retried on every call; the 1 ms timer
-keeps working without it.
+If the ring is still empty on a later poll after the busy window, the
+caller releases the transport lock and asks for the dispatcher if it is
+not running. A dispatcher that cannot start is not retried on every call;
+the 1 ms timer keeps working without it.
 
 ```c
 ZZ9KCaps caps;
@@ -753,6 +761,11 @@ of the same format; either side can be the framebuffer handle. Check
 `ZZ9K_CAP_SURFACE_OPS` or the surface service descriptor before using these
 operations.
 
+When you copy or scale from the live framebuffer to a separate surface,
+the ARM reads the pixels left by earlier RTG draws without changing the
+screen. This also applies to clipped scaling. You do not need to wait
+for vertical blank before taking a snapshot.
+
 Surface format names give the memory byte order at increasing addresses. The
 native 32-bit RTG framebuffer format is `ZZ9K_SURFACE_FORMAT_BGRA8888`, the
 BGRA mode the Picasso96 driver advertises. ARGB and RGBA are valid offscreen
@@ -841,7 +854,9 @@ opcode count and the filter-specific service flags.
 clipped-scale support. Use them for datatype and window redraws: they keep
 the full image-to-window mapping and can restrict writes to the current clip
 rectangle. The default slice size, `ZZ9K_IMAGE_SCALE_DEFAULT_SLICE_ROWS`, is
-96 destination rows.
+96 destination rows. The SDK picture tools group more rows in one request
+for narrow clips. For example, panning sideways by 32 screen pixels in a
+526-pixel-high view needs only one scale request for the exposed strip.
 
 `zz9k-scaletest` tests both paths on hardware:
 
@@ -1008,7 +1023,7 @@ the ARM scaler to fit or enlarge a PNG. `zz9k-services` prints these flags as
 Codec ID `ZZ9K_IMAGE_CODEC_WEBP = 4` needs the image-service flag
 `ZZ9K_SERVICE_FLAG_IMAGE_WEBP = 1U << 28`. Firmware decodes with libwebp
 1.6.0, in the `WEBP.ZZM` module it loads on demand. The public image helpers,
-picture.datatype, zz9k-view and ZZPlay use WebP when the flag is advertised.
+picture.datatype, ZZView and ZZPlay use WebP when the flag is advertised.
 Do not infer support from the codec constant or the generic image-decode
 capability; a missing flag means the firmware has no WebP decoder.
 
@@ -1117,26 +1132,97 @@ copies, and the restore copies back only the visible clips. Static PNG,
 including interlaced input, is supported, and image sessions also support
 tile output. APNG playback is not supported.
 
-`zz9k-view` is the standalone ZZ9000 viewer for the SDK v2 image path. It
-accepts one or more JPEG, PNG or WebP files, opens one resizable Intuition
-window, decodes the current image into an ARM-local surface, and redraws the
-fitted image through the visible layer clips with sliced
-`ZZ9KScaleImageClipped()` jobs:
+Double-click `ZZView` on Workbench or run it without arguments to choose
+one or more pictures. You can also pass their names from the Shell:
 
 ```sh
-zz9k-view Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
+ZZView Work:Pictures/test.jpg Work:Pictures/test.png Work:Pictures/test.webp
 ```
 
-Space, Right or Down shows the next image; Left, Up or Backspace the previous
-one. `r` redraws and refits, and `q`, Esc or the close gadget quits.
-`zz9k-jpeg --view` and `zz9k-png --view` stay as codec smoke tests;
-`zz9k-view` is the viewer for users. With firmware that advertises
-`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`, it works on RGB555,
-RGB565 and native 32-bit BGRA RTG screens. An animated WebP shows its first
-composited canvas as a still; ZZPlay plays timed animation.
+Use Project > Open (`O`) to replace the list. Cancel or a selection with
+no displayable pictures leaves the current picture in place. You can also
+set a picture icon's Default Tool to the installed path of `ZZView`.
+The driver installer puts it beside `ZZPlay` in `SYS:Utilities/ZZ9000`
+by default. If you used `C:zz9k-view` as a Default Tool, change it to
+`SYS:Utilities/ZZ9000/ZZView` or the path you chose during installation.
+
+View > Fit to Window (`F`) keeps the picture's proportions as you resize
+the window. This is the starting mode. View > Actual Size (`1`) shows one
+screen pixel per image pixel. Choose Zoom In (`+` or `=`) or Zoom Out (`-`)
+to change the scale around the center of the view. The window title shows
+the percentage. The scale carries over to the next picture.
+
+Point at a detail and roll the wheel up to zoom in or down to zoom out.
+The viewer keeps that detail under the pointer until it reaches an image
+edge. Over a black margin the wheel zooms around the center instead.
+Uncheck View > Wheel Zoom to scroll vertically at a fixed scale. The
+choice applies in fullscreen too.
+
+At a fixed scale, hold the left mouse button and drag the picture to
+pan, even in fullscreen. For smoother dragging on large pictures, try
+200% or 300%. At these settings the viewer can move the part already
+on screen and scale just the newly exposed strips when the window is
+unobstructed and the ZZ9000 draws the picture.
+
+You can also drag a scrollbar. Each arrow key
+moves one eighth of the visible width or height. A picture smaller than
+the window stays centered. In Fit mode Right and Down advance to the
+next picture, and Left and Up go back. Space and Backspace work in all
+modes and skip files the viewer cannot display.
+
+Press Return to fill the screen without window borders. You can still
+use the menus, zoom and pan with the keyboard. Return or Esc restores the
+original window. `R` redraws. `Q` quits in either view. Esc or the close
+gadget quits in the normal window.
+
+For a slideshow, open two or more pictures and press `S`. The viewer
+loops through the list until you press `S` again. Choose 2, 5, 10 or 30
+seconds from the Slideshow menu. The default is 5 seconds. The interval
+starts when each picture appears. You can switch into or out of fullscreen
+while the slideshow runs.
+
+The ZZ9000 decodes JPEG, PNG and WebP into card memory. On native 32-bit
+BGRA screens, Actual Size copies the visible pixels with `ZZ9KCopySurface()`.
+When panning at Actual Size, Picasso96 can move the pixels already on
+screen and the viewer draws only the newly exposed edges. The picture
+must fill an unobscured window with at least as many pixels as an 828 by
+526 view. Above 100%, smaller windows can also use this shortcut when
+the pan moves the picture by a whole number of screen pixels.
+
+Fit, zoom and color conversion use `ZZ9KScaleImageClipped()`. When memory
+permits, the viewer saves one fully visible scaled view of up to 8 MiB
+in graphics memory. It can then redraw the same view without scaling it
+again. Moving or resizing the window, changing pictures, zooming or
+scrolling discards that copy.
+
+Leaving Fit reloads a JPEG at full resolution if Fit used a smaller
+preview. RGB555 and RGB565 RTG screens require
+`ZZ9K_SERVICE_FLAG_IMAGE_SCALE_BGRA_TO_RGB555_RGB565`.
+An animated WebP shows its first composited canvas as a still;
+ZZPlay plays timed animation.
+
+For other formats, or if the card cannot load or draw the picture, the
+viewer tries the installed AmigaOS picture DataTypes. The title shows
+`DataType` instead of the card codec.
+
+On Zorro III, the viewer blits an opaque DataType picture directly at 1:1
+if Picasso96 already holds the bitmap in graphics memory. The first time
+the picture needs scaling or the bitmap is in system memory, the viewer
+copies the pixels to a card surface. That first zoom can take longer than
+subsequent zooms. The copy needs a Picasso96 screen deeper than 8 bits that
+matches the card's current framebuffer, and `PDTM_READPIXELARRAY`
+(picture.datatype V43) to read the pixels as RGB.
+When another screen takes over the display,
+the viewer draws the DataType bitmap in software. It also does this on Zorro II,
+on other screens, for pictures with a mask, alpha channel or transparent
+colour, for HAM and Extra-Halfbrite pictures, and when the pixel read, a card
+allocation, the copy or a card draw fails. Software scaling needs a second
+bitmap for the scaled picture and supports dimensions up to 16383 pixels on
+either axis. `zz9k-jpeg --view` and `zz9k-png --view` remain codec smoke
+tests.
 
 Viewer and datatype output should enumerate the visible layer or damage clip
-regions and submit clipped scale bands for those regions only, so refresh,
+regions and draw only inside those regions, so refresh,
 occlusion and window stacking behave as Intuition and Layers expect. The
 diagnostic tools' framebuffer rectangle model, with its hold and restore
 steps, is not suitable there. The shared image-window helper has

@@ -2,6 +2,7 @@
 
 #include "zzplay-probe.h"
 
+#include "zz9k/abi.h"
 #include "zz9k/image.h"
 #include "../../common/mpeg_ts.h"
 /* Shared with the sound DataType so both claim exactly the same files. */
@@ -91,23 +92,58 @@ int zzplay_probe_mp3_frame(const uint8_t *data,
   return info->frame_bytes >= 4U;
 }
 
-/* True when the Layer III frame at `data` carries a Xing or Info header
- * after its side information instead of audio. */
-static int zzplay_mp3_is_info_frame(const uint8_t *data, size_t length,
-                                    const ZZPlayMP3Info *frame)
+/* What the first frame of a stream carries instead of, or besides, audio. */
+typedef enum ZZPlayMP3Tag {
+  ZZPLAY_MP3_UNTAGGED = 0,
+  ZZPLAY_MP3_XING, /* Xing or Info: its bitrate says nothing of the audio */
+  ZZPLAY_MP3_VBRI
+} ZZPlayMP3Tag;
+
+/* Read only within the first frame and the probe. */
+static ZZPlayMP3Tag zzplay_mp3_vbr_header(const uint8_t *data, size_t length,
+                                          ZZPlayMP3Info *frame)
 {
-  size_t side;
+  size_t tag;
+  uint32_t count = 0U;
+  uint32_t bytes = 0U;
+  ZZPlayMP3Tag kind = ZZPLAY_MP3_UNTAGGED;
 
   if (frame->mpeg_version == 1U) {
-    side = frame->channels == 1U ? 17U : 32U;
+    tag = 4U + (frame->channels == 1U ? 17U : 32U);
   } else {
-    side = frame->channels == 1U ? 9U : 17U;
+    tag = 4U + (frame->channels == 1U ? 9U : 17U);
   }
-  if (length < 4U + side + 4U) {
-    return 0;
+  if (length >= tag + 4U &&
+      (memcmp(data + tag, "Xing", 4U) == 0 ||
+       memcmp(data + tag, "Info", 4U) == 0)) {
+    kind = ZZPLAY_MP3_XING;
+    /* Info is the same header on a constant bitrate stream. */
+    frame->vbr = data[tag] == 'X';
+    /* Four flag bytes; bit 0 says the frame count follows them, bit 1
+     * that the byte count follows that. */
+    if (length >= tag + 12U && (data[tag + 7U] & 1U) != 0U) {
+      count = zz9k_get_be32(data + tag + 8U);
+      if (frame->vbr && length >= tag + 16U && (data[tag + 7U] & 2U) != 0U) {
+        bytes = zz9k_get_be32(data + tag + 12U);
+      }
+    }
+  } else if (length >= 36U + 18U && memcmp(data + 36U, "VBRI", 4U) == 0) {
+    kind = ZZPLAY_MP3_VBRI;
+    /* Version 1: ID, version, delay, quality (two bytes each after the
+     * ID), byte count, frame count. */
+    if (data[40] == 0U && data[41] == 1U) {
+      frame->vbr = 1U;
+      bytes = zz9k_get_be32(data + 36U + 10U);
+      count = zz9k_get_be32(data + 36U + 14U);
+    }
   }
-  data += 4U + side;
-  return memcmp(data, "Xing", 4U) == 0 || memcmp(data, "Info", 4U) == 0;
+  if (count != UINT32_MAX) {
+    frame->frame_count = count;
+  }
+  if (frame->frame_count != 0U && bytes != UINT32_MAX) {
+    frame->stream_bytes = bytes;
+  }
+  return kind;
 }
 
 int zzplay_probe_mp3(const uint8_t *data,
@@ -135,6 +171,8 @@ int zzplay_probe_mp3(const uint8_t *data,
   for (; offset + 4U <= length; offset++) {
     ZZPlayMP3Info candidate;
     ZZPlayMP3Info next;
+    size_t in_frame;
+    ZZPlayMP3Tag tag;
     int have_next = 0;
 
     if (!zzplay_probe_mp3_frame(data + offset, length - offset,
@@ -151,12 +189,35 @@ int zzplay_probe_mp3(const uint8_t *data,
       }
       have_next = 1;
     }
+    in_frame = length - offset;
+    if (in_frame > candidate.frame_bytes) {
+      in_frame = candidate.frame_bytes;
+    }
     /* A Xing or Info frame (VBR encoders, and streams converted on the
      * fly) is coded at whatever bitrate fits the header, often 32 kbps;
      * the first audio frame says what the stream carries. */
-    if (have_next && zzplay_mp3_is_info_frame(data + offset, length - offset,
-                                              &candidate)) {
+    tag = zzplay_mp3_vbr_header(data + offset, in_frame, &candidate);
+    if (tag == ZZPLAY_MP3_XING && have_next) {
       candidate.bitrate_kbps = next.bitrate_kbps;
+    } else if (tag == ZZPLAY_MP3_UNTAGGED && have_next) {
+      /* Check the audio headers already in the probe, starting with the
+       * one validated above. A quiet intro can span several frames. */
+      size_t at = offset + candidate.frame_bytes;
+
+      do {
+        if (next.sample_rate != candidate.sample_rate ||
+            next.channels != candidate.channels) {
+          break;
+        }
+        if (next.bitrate_kbps != candidate.bitrate_kbps) {
+          candidate.vbr = 1U;
+          break;
+        }
+        if (next.frame_bytes >= length - at) {
+          break;
+        }
+        at += next.frame_bytes;
+      } while (zzplay_probe_mp3_frame(data + at, length - at, &next));
     }
     *info = candidate;
     return 1;

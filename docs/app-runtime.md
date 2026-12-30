@@ -1115,9 +1115,16 @@ is SCALED without WINDOW and the width is whole pixels of the surface
 format. Each flip then scales the app's back buffer into the rectangle on
 the app's core: nearest neighbour, the source pixel under each destination
 pixel's centre, the same pixels `aar-run` picks, so its pointer positions
-match the picture. Each source row is scaled once into a line buffer and
-copied to the destination rows that repeat it. The core writes the
-rectangle through a second, non-cacheable mapping of P96 VRAM
+match the picture. When the widths match, the core copies each selected
+row directly. Otherwise it scales each selected source row once into a
+line buffer and copies it to the destination rows that repeat it.
+
+When enlarging a frame horizontally, the core can work out which pixels to
+pick once per flip and reuse those positions for every row. It does this
+when the source row has at least 16 bytes and both images have at least
+eight rows. Smaller images and reductions use the same pixel centres.
+
+The core writes the rectangle through a second, non-cacheable mapping of P96 VRAM
 (`P96_VRAM_NC_ALIAS` in `memorymap.h`), so the rows reach DDR in order as
 they are drawn; through the caches, rows the L2 kept until the clean after
 the frame were scanned out stale in the top and middle of the screen. The
@@ -1800,8 +1807,8 @@ one.
 file bytes at `file_off`; nothing is invalidated, because the buffer is
 cacheable memory. The chunks come in file order: `file_off` must be the
 number of bytes sent before, and any other offset is `AAR_E_INVAL`.
-`aar.library` sends them that way (`aar_core_load_memory` and the
-`AARLoadFile` path of the aar commit in `sdk/AAR_REF`). A file may be up to
+`aar.library` sends chunks in that order for `AARLoadMemory`, `AARLoadFile`
+and `AARLoadFileEx`. A file may be up to
 1 GiB (`ZZAPP_IMAGE_MAX_BYTES`); what is loaded is limited by the private
 window and the private limit. The loader streams the file into the app's
 memory (`zzapp_loader_chunk`):

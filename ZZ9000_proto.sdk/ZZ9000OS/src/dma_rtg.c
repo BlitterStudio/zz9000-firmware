@@ -5,7 +5,7 @@
 #include "memorymap.h"
 #include "zz_video_modes.h"
 #include "gfx.h"
-#include "blit_queue.h"
+#include "blit_batch.h"
 #include "video.h"
 #include "overlay.h"
 #include "sdk_palette.h"
@@ -30,6 +30,9 @@ static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struc
 /* Operations drawn after their register write is acknowledged, see
  * blit_queue.h. main.c decides when they are drawn. */
 static struct blit_queue blit_queue;
+/* Operations the driver leaves in card memory, taken into the queue above
+ * (blit_batch.h). */
+static struct blit_batch blit_batch;
 
 int blitter_stats_control(uint16_t zdata)
 {
@@ -128,9 +131,9 @@ int blitter_queue_drain(struct ZZ_VIDEO_STATE* vs)
 }
 
 int blitter_queue_drain_status(struct ZZ_VIDEO_STATE* vs, uint32_t *status,
-                               uint32_t (*sample)(void))
+                               uint32_t (*sample)(void), int drawn)
 {
-    return blit_queue_drain_status(&blit_queue, status, sample,
+    return blit_queue_drain_status(&blit_queue, status, sample, drawn,
                                    blit_queue_draw, vs);
 }
 
@@ -146,7 +149,40 @@ uint32_t blitter_async_read(struct ZZ_VIDEO_STATE* vs)
 
 void blitter_async_reset(void)
 {
+    blit_batch_reset(&blit_batch);
     blit_queue_reset(&blit_queue);
+}
+
+/* The batch ring is in the Zorro III scratch area: a Zorro II aperture has
+ * only struct GFXData's template scratch to offer. */
+static uint8_t *blit_batch_ring(int z3)
+{
+    if (!z3 || !sdk_aperture_runtime_is_zorro3() ||
+        sdk_aperture_gfxdata_address(Z3_SCRATCH_ADDR) != Z3_SCRATCH_ADDR)
+        return NULL;
+    return (uint8_t *)(uintptr_t)(Z3_SCRATCH_ADDR + BLIT_BATCH_RING_OFFSET);
+}
+
+int blitter_batch_poll(struct ZZ_VIDEO_STATE* vs)
+{
+    return blit_batch_poll(&blit_batch, &blit_queue, blit_queue_draw, vs) != 0U;
+}
+
+void blitter_batch_drain(void)
+{
+    if (blit_batch.ring)
+        blit_batch_drain(&blit_batch, &blit_queue, blit_queue_draw, video_get_state());
+}
+
+void blitter_batch_write(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, int z3)
+{
+    uint8_t *ring = zdata == ZZ_BLITTER_BATCH_ENABLE ? blit_batch_ring(z3) : NULL;
+    blit_batch_write(&blit_batch, &blit_queue, zdata, ring, blit_queue_draw, vs);
+}
+
+uint32_t blitter_batch_read(int z3)
+{
+    return blit_batch_status(&blit_batch, blit_batch_ring(z3) != NULL);
 }
 
 static void blitter_dma_op_exec(struct ZZ_VIDEO_STATE* vs, uint16_t zdata, struct GFXData *data)

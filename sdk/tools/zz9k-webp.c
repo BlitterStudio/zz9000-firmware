@@ -44,7 +44,7 @@ static int zz9k_webp_load_file(const char *path, ZZ9KWebPInput *input)
 
 	file = fopen(path, "rb");
 	if (!file) {
-		printf("zz9k-view: failed to open '%s'\n", path);
+		printf("ZZView: failed to open '%s'\n", path);
 		return 0;
 	}
 	if (fseek(file, 0, SEEK_END) != 0) {
@@ -54,7 +54,7 @@ static int zz9k_webp_load_file(const char *path, ZZ9KWebPInput *input)
 	file_size = ftell(file);
 	if (file_size < (long)ZZ9K_WEBP_HEADER_MIN_BYTES) {
 		fclose(file);
-		printf("zz9k-view: WebP file '%s' is too small (%ld bytes)\n",
+		printf("ZZView: WebP file '%s' is too small (%ld bytes)\n",
 		       path, file_size);
 		return 0;
 	}
@@ -65,13 +65,13 @@ static int zz9k_webp_load_file(const char *path, ZZ9KWebPInput *input)
 	read_bytes = fread(header, 1U, sizeof(header), file);
 	fclose(file);
 	if (read_bytes != sizeof(header)) {
-		printf("zz9k-view: failed to read WebP header from '%s'\n", path);
+		printf("ZZView: failed to read WebP header from '%s'\n", path);
 		return 0;
 	}
 
 	status = zz9k_webp_parse_header(header, (uint32_t)read_bytes, &parsed);
 	if (status != ZZ9K_WEBP_PARSE_READY) {
-		printf("zz9k-view: invalid WebP header in '%s'\n", path);
+		printf("ZZView: invalid WebP header in '%s'\n", path);
 		return 0;
 	}
 
@@ -96,7 +96,7 @@ static int zz9k_webp_require_stream_service(ZZ9KContext *ctx)
 	memset(&service, 0, sizeof(service));
 	status = zz9k_query_service(ctx, ZZ9K_SERVICE_IMAGE, &service);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: image service query failed: %s (%d)\n",
+		printf("ZZView: image service query failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		return 0;
 	}
@@ -105,11 +105,11 @@ static int zz9k_webp_require_stream_service(ZZ9KContext *ctx)
 		    ZZ9K_IMAGE_CODEC_WEBP,
 		    ZZ9K_IMAGE_OUTPUT_SURFACE,
 		    &required_flags)) {
-		printf("zz9k-view: could not determine required WebP service flags\n");
+		printf("ZZView: could not determine required WebP service flags\n");
 		return 0;
 	}
 	if (!zz9k_has_service_flags(service.flags, required_flags)) {
-		printf("zz9k-view: firmware does not advertise WebP streaming support\n");
+		printf("ZZView: firmware does not advertise WebP streaming support\n");
 		return 0;
 	}
 	return 1;
@@ -138,7 +138,7 @@ static int zz9k_webp_feed_stream(ZZ9KContext *ctx, FILE *file,
 				to_read = webp_input->file_length - file_offset;
 			bytes_read = fread((uint8_t *)staging->data + buffered, 1U, (size_t)to_read, file);
 			if (bytes_read == 0U && ferror(file)) {
-				printf("zz9k-view: failed reading WebP stream for '%s'\n",
+				printf("ZZView: failed reading WebP stream for '%s'\n",
 				       webp_input->path);
 				return 0;
 			}
@@ -149,7 +149,7 @@ static int zz9k_webp_feed_stream(ZZ9KContext *ctx, FILE *file,
 		eof = file_offset == webp_input->file_length;
 		if (buffered == 0U && eof) {
 			if (empty_eof_feeds > webp_input->height + 8U) {
-				printf("zz9k-view: WebP stream exceeded EOF drain limit\n");
+				printf("ZZView: WebP stream exceeded EOF drain limit\n");
 				return 0;
 			}
 			empty_eof_feeds++;
@@ -164,20 +164,20 @@ static int zz9k_webp_feed_stream(ZZ9KContext *ctx, FILE *file,
 				    &feed, session, staging->handle, 0U,
 				    buffered,
 				    eof ? ZZ9K_IMAGE_SESSION_FEED_EOF : 0U)) {
-				printf("zz9k-view: could not build WebP stream feed descriptor\n");
+				printf("ZZView: could not build WebP stream feed descriptor\n");
 				return 0;
 			}
 
 			memset(&result, 0, sizeof(result));
 			status = zz9k_image_session_feed(ctx, &feed, &result);
 			if (status != ZZ9K_STATUS_OK) {
-				printf("zz9k-view: WebP stream feed failed: %s (%d)\n",
+				printf("ZZView: WebP stream feed failed: %s (%d)\n",
 				       zz9k_status_name(status), status);
 				return 0;
 			}
 
 			if (result.bytes_consumed > buffered) {
-				printf("zz9k-view: WebP stream consumed beyond input chunk\n");
+				printf("ZZView: WebP stream consumed beyond input chunk\n");
 				return 0;
 			}
 			consumed = result.bytes_consumed;
@@ -185,7 +185,7 @@ static int zz9k_webp_feed_stream(ZZ9KContext *ctx, FILE *file,
 				buffered -= consumed;
 				if (buffered != 0U) {
 					if (!zz9k_shared_move(staging, 0U, consumed, buffered)) {
-						printf("zz9k-view: WebP stream compaction failed\n");
+						printf("ZZView: WebP stream compaction failed\n");
 						return 0;
 					}
 				}
@@ -197,14 +197,14 @@ static int zz9k_webp_feed_stream(ZZ9KContext *ctx, FILE *file,
 			}
 			if (result.state != ZZ9K_IMAGE_SESSION_STATE_NEED_INPUT &&
 			    result.state != ZZ9K_IMAGE_SESSION_STATE_HEADER_READY) {
-				printf("zz9k-view: WebP stream returned unexpected state %lu\n",
+				printf("ZZView: WebP stream returned unexpected state %lu\n",
 				       (unsigned long)result.state);
 				return 0;
 			}
 
 			if (consumed == 0U && result.bytes_written == 0U) {
 				if (buffered == staging->length || eof) {
-					printf("zz9k-view: WebP stream made no progress (eof=%d buffered=%lu)\n",
+					printf("ZZView: WebP stream made no progress (eof=%d buffered=%lu)\n",
 					       eof, (unsigned long)buffered);
 					return 0;
 				}
@@ -242,14 +242,14 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	int status;
 
 	if (!image) {
-		printf("zz9k-view: missing WebP viewer image output\n");
+		printf("ZZView: missing WebP viewer image output\n");
 		return 0;
 	}
 	zz9k_picture_viewer_image_init(image);
 
 	if (!ctx || !framebuffer || !path || path[0] == '\0' ||
 	    framebuffer->width == 0U || framebuffer->height == 0U) {
-		printf("zz9k-view: invalid WebP viewer decode request\n");
+		printf("ZZView: invalid WebP viewer decode request\n");
 		return 0;
 	}
 
@@ -266,14 +266,14 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	}
 
 	if (!zz9k_webp_require_stream_service(ctx)) {
-		printf("zz9k-view: WebP stream surface service is not available\n");
+		printf("ZZView: WebP stream surface service is not available\n");
 		goto cleanup;
 	}
 
 	status = zz9k_alloc_shared(ctx, ZZ9K_WEBP_STAGING_BYTES, 16U,
 	                           ZZ9K_ALLOC_HOST_WINDOW, &staging);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: WebP staging alloc failed: %s (%d)\n",
+		printf("ZZView: WebP staging alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -285,7 +285,7 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	 */
 	if (!zz9k_surface_layout(input.width, input.height, output_format,
 	                         &output_pitch, &expected_output_bytes)) {
-		printf("zz9k-view: WebP output is too large\n");
+		printf("ZZView: WebP output is too large\n");
 		goto cleanup;
 	}
 	status = zz9k_alloc_surface_ex(ctx, input.width, input.height,
@@ -293,7 +293,7 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	                               ZZ9K_SURFACE_FLAG_ARM_LOCAL,
 	                               output_pitch, &surface);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: WebP decode surface alloc failed: %s (%d)\n",
+		printf("ZZView: WebP decode surface alloc failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -306,13 +306,13 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	if (!zz9k_image_build_surface_session_begin_desc(
 		    &begin, ZZ9K_IMAGE_CODEC_WEBP, surface.handle,
 		    &output_rect, output_format, 0U)) {
-		printf("zz9k-view: could not build WebP stream begin descriptor\n");
+		printf("ZZView: could not build WebP stream begin descriptor\n");
 		goto cleanup;
 	}
 
 	status = zz9k_image_session_begin(ctx, &begin, &result);
 	if (status != ZZ9K_STATUS_OK) {
-		printf("zz9k-view: WebP stream begin failed: %s (%d)\n",
+		printf("ZZView: WebP stream begin failed: %s (%d)\n",
 		       zz9k_status_name(status), status);
 		goto cleanup;
 	}
@@ -320,18 +320,18 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	session_open = 1;
 	if (session == 0U ||
 	    result.state != ZZ9K_IMAGE_SESSION_STATE_NEED_INPUT) {
-		printf("zz9k-view: unexpected WebP stream begin result\n");
+		printf("ZZView: unexpected WebP stream begin result\n");
 		goto cleanup;
 	}
 
 	file = fopen(path, "rb");
 	if (!file) {
-		printf("zz9k-view: failed to open '%s'\n", path);
+		printf("ZZView: failed to open '%s'\n", path);
 		goto cleanup;
 	}
 	if (!zz9k_webp_feed_stream(ctx, file, &input, &staging, session,
 	                           &result)) {
-		printf("zz9k-view: WebP stream feed failed for '%s'\n", path);
+		printf("ZZView: WebP stream feed failed for '%s'\n", path);
 		goto cleanup;
 	}
 
@@ -341,7 +341,7 @@ int zz9k_webp_decode_viewer_image(ZZ9KContext *ctx,
 	    result.tile_width != input.width ||
 	    result.tile_height != input.height ||
 	    result.bytes_written != expected_output_bytes) {
-		printf("zz9k-view: unexpected WebP stream result %lu x %lu -> "
+		printf("ZZView: unexpected WebP stream result %lu x %lu -> "
 		       "%lu x %lu format=%lu bytes=%lu expected=%lu\n",
 		       (unsigned long)result.image_width,
 		       (unsigned long)result.image_height,
@@ -361,7 +361,7 @@ cleanup:
 	if (session_open) {
 		status = zz9k_image_session_close(ctx, session, 0U);
 		if (status != ZZ9K_STATUS_OK) {
-			printf("zz9k-view: WebP stream close failed: %s (%d)\n",
+			printf("ZZView: WebP stream close failed: %s (%d)\n",
 			       zz9k_status_name(status), status);
 			success = 0;
 		}
@@ -387,7 +387,7 @@ int main(int argc, char **argv)
 {
 	(void)argc;
 	(void)argv;
-	printf("zz9k-webp: standalone tool not supported; use zz9k-view\n");
+	printf("zz9k-webp: standalone tool not supported; use ZZView\n");
 	return 1;
 }
 #endif

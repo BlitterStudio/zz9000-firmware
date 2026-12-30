@@ -328,7 +328,10 @@ static void build_hplan(struct hplan *p, uint32_t sl, uint32_t d, int chroma,
 	uint32_t size = plane_size(sl, chroma);
 	uint32_t x;
 
-	p->area = (uint8_t)use_area(sl, d, nearest);
+	/* At exactly twice the output size a chroma plane already has it. Every
+	 * average would be of one sample, and the two-tap positions are the
+	 * samples themselves, so the pass is skipped. */
+	p->area = (uint8_t)(use_area(sl, d, nearest) && size != d);
 	p->identity = 0U;
 	if (p->area) {
 		uint32_t total = 0U;
@@ -356,13 +359,11 @@ static void build_hplan(struct hplan *p, uint32_t sl, uint32_t d, int chroma,
 	}
 	for (x = 0U; x < d; x++)
 		tap_at(&p->u.tap[x], x, sl, d, chroma, nearest);
-	if (!chroma) {
-		p->identity = 1U;
-		for (x = 0U; x < d; x++) {
-			if (p->u.tap[x].i0 != x || p->u.tap[x].w != 0U) {
-				p->identity = 0U;
-				break;
-			}
+	p->identity = 1U;
+	for (x = 0U; x < d; x++) {
+		if (p->u.tap[x].i0 != x || p->u.tap[x].w != 0U) {
+			p->identity = 0U;
+			break;
 		}
 	}
 }
@@ -464,7 +465,8 @@ static const uint8_t *vertical_row(const uint8_t *src, uint32_t pitch,
 	uint32_t ph = plane_size(sl_height, chroma);
 	uint32_t x;
 
-	if (use_area(sl_height, dh, nearest)) {
+	/* A plane of the output height is not averaged: see build_hplan(). */
+	if (use_area(sl_height, dh, nearest) && ph != dh) {
 		uint32_t s0 = y * ph;
 		uint32_t s1 = s0 + ph;
 		uint32_t j0 = s0 / dh;
@@ -1044,6 +1046,8 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 		const uint8_t *vcr = vertical_row(frame->cr, frame->chroma_pitch,
 			cw, sh, dh, y, 1, nearest, row.vcr + 1);
 		const uint8_t *yl = vy;
+		const uint8_t *cbl = vcb;
+		const uint8_t *crl = vcr;
 		uint8_t *out;
 
 #ifdef OUTPUT_NEON
@@ -1060,16 +1064,26 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 			horizontal_row(&plan.luma, vy, sw, row.hy, dw);
 			yl = row.hy;
 		}
-		horizontal_row(&plan.chroma, vcb, cw, row.hcb, dw);
-		horizontal_row(&plan.chroma, vcr, cw, row.hcr, dw);
+		if (!plan.chroma.identity) {
+			horizontal_row(&plan.chroma, vcb, cw, row.hcb, dw);
+			horizontal_row(&plan.chroma, vcr, cw, row.hcr, dw);
+			cbl = row.hcb;
+			crl = row.hcr;
+		}
 		if (y >= blend_first && y < blend_end) {
 			uint32_t t0 = layer->now_us ? layer->now_us() : 0U;
 
-			/* An identity luma plan hands back the decoder's own row (or
-			 * the vertical pass scratch); the blend writes a copy. */
+			/* An identity plan hands back the decoder's own row (or the
+			 * vertical pass scratch); the blend writes a copy. */
 			if (yl != row.hy) {
 				memcpy(row.hy, yl, dw);
 				yl = row.hy;
+			}
+			if (cbl != row.hcb) {
+				memcpy(row.hcb, cbl, dw);
+				memcpy(row.hcr, crl, dw);
+				cbl = row.hcb;
+				crl = row.hcr;
 			}
 			if (sdk_subpic_blend_ycc_row(layer->blend, y, row.hy,
 			                             row.hcb, row.hcr))
@@ -1081,8 +1095,7 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 			uint8_t *plane[8];
 			uint32_t p;
 
-			convert_row(kind, dither, y, dw, yl, row.hcb, row.hcr,
-			            row.index);
+			convert_row(kind, dither, y, dw, yl, cbl, crl, row.index);
 			for (p = 0U; p < depth; p++)
 				plane[p] = dst + ((size_t)(interleaved
 					? (size_t)y * depth + p
@@ -1090,7 +1103,7 @@ uint16_t sdk_media_output_convert(const struct SDKMediaOutputJob *job,
 			pack_planes(row.index, dw, depth, plane);
 		} else {
 			out = dst + (size_t)y * job->pitch;
-			convert_row(kind, dither, y, dw, yl, row.hcb, row.hcr, out);
+			convert_row(kind, dither, y, dw, yl, cbl, crl, out);
 		}
 	}
 	return SDK_STATUS_OK;

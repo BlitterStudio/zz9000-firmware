@@ -12,7 +12,7 @@ TARGETS := build/service_discovery_test build/mailbox_memory_test \
 	build/client_release_test build/internal_completion_test \
 	build/voice_handlers_test build/media_pump_release_test \
 	build/palette_query_test build/retired_video_session_test \
-	build/subpicture_handler_test
+	build/subpicture_handler_test build/framebuffer_read_test
 build/service_discovery_test: service_discovery_test.c $(SRC)/sdk_service_catalog.h
 	mkdir -p build
 	$(CC) $(CFLAGS) $< -o $@
@@ -110,6 +110,20 @@ build/subpicture_handler_test: subpicture_handler_test.c \
 		$(SRC)/sdk_media_subpicture.c $(SRC)/card_pool.c \
 		$(SRC)/sdk_smp_lock.c
 
+# The surface ops that read a surface, through the same dispatcher with the
+# real pixel routines. cache_model/ replaces the no-op cache maintenance.
+build/framebuffer_read_test: framebuffer_read_test.c $(SRC)/sdk_mailbox.c \
+	$(SRC)/scheduler.c $(SRC)/sdk_surface.c $(SRC)/sdk_surface.h \
+	$(SRC)/sdk_mailbox.h $(MOCKS)/mailbox_test_decls.h \
+	cache_model/xil_cache.h
+	mkdir -p build
+	$(CC) -O2 -g -Wall -Wextra -static -ffunction-sections \
+		-fdata-sections -DTASKQ_HOST_TEST -DSDK_MAILBOX_HOST_TEST \
+		-include $(MOCKS)/mailbox_test_decls.h \
+		-Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all \
+		-Icache_model -I$(MOCKS) -I$(SRC) -o $@ framebuffer_read_test.c \
+		$(SRC)/sdk_mailbox.c $(SRC)/scheduler.c $(SRC)/sdk_surface.c
+
 test: $(TARGETS)
 	./build/service_discovery_test
 	./build/mailbox_memory_test $(SRC)/sdk_mailbox.c
@@ -120,6 +134,7 @@ test: $(TARGETS)
 	./build/palette_query_test
 	./build/retired_video_session_test
 	./build/subpicture_handler_test
+	./build/framebuffer_read_test
 
 clean:
 	rm -f $(TARGETS)

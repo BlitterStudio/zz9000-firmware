@@ -56,6 +56,7 @@
 #include "ax.h"
 #include "interrupt.h"
 #include "video.h"
+#include "gfx.h"
 #include "video_scale.h"
 #include "overlay.h"
 #include "block_store_admin.h"
@@ -1953,6 +1954,11 @@ static void prepare_surface_for_arm_read(const struct SDKSurface *surface)
 {
 	if (!surface || surface_is_arm_local(surface))
 		return;
+	/* The blitter and Zorro ACP share the live framebuffer with us.
+	 * Until vblank the only current pixels may be in dirty cache lines.
+	 * Invalidating them would undo draws even outside the source rect. */
+	if (surface->handle == SDK_SURFACE_HANDLE_FRAMEBUFFER)
+		return;
 	Xil_DCacheInvalidateRange((INTPTR)surface->address, surface->length);
 }
 
@@ -2006,6 +2012,24 @@ static void flush_surface_rect(const struct SDKSurface *surface,
 		Xil_DCacheFlushRange((INTPTR)(surface->address + (uint32_t)offset),
 		                     row_bytes);
 	}
+}
+
+/* A clipped operation writes only where the destination and clip rects meet. */
+static void flush_surface_rect_clipped(const struct SDKSurface *surface,
+                                       uint32_t dst_x, uint32_t dst_y,
+                                       uint32_t dst_w, uint32_t dst_h,
+                                       uint32_t clip_x, uint32_t clip_y,
+                                       uint32_t clip_w, uint32_t clip_h)
+{
+	uint32_t x;
+	uint32_t y;
+	uint32_t width;
+	uint32_t height;
+
+	if (sdk_surface_intersect_rect(dst_x, dst_y, dst_w, dst_h,
+	                               clip_x, clip_y, clip_w, clip_h,
+	                               &x, &y, &width, &height))
+		flush_surface_rect(surface, x, y, width, height);
 }
 
 static int surface_live(const struct SDKSurface *surface)
@@ -3035,7 +3059,8 @@ static uint16_t handle_scale_image_clipped(
 		return complete_status(req, comp, SDK_STATUS_BAD_REQUEST);
 	}
 	scheduler_shared()->tasks_on_core0++;   /* offload-class op run inline */
-	flush_surface_rect(&dst, dst_x, dst_y, dst_w, dst_h);
+	flush_surface_rect_clipped(&dst, dst_x, dst_y, dst_w, dst_h,
+	                           clip_x, clip_y, clip_w, clip_h);
 
 	return complete_status(req, comp, SDK_STATUS_OK);
 }
@@ -6821,10 +6846,8 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 		/* Rebuild just enough of the two surfaces for the shared cache
 		 * helpers; geometry was resolved and validated on core 0 at
 		 * enqueue time (scale_defer_eligible/scale_pack_params).
-		 * ARM-local surfaces never arrive here (excluded from deferral:
-		 * their no-invalidate contract is single-core), so the rebuilt
-		 * surfaces carry no ARM_LOCAL flag and the invalidate/flush
-		 * below always run for real. */
+		 * Framebuffer and ARM-local operations stay on core 0, so
+		 * neither the framebuffer handle nor ARM_LOCAL is needed here. */
 		memset(&src, 0, sizeof(src));
 		memset(&dst, 0, sizeof(dst));
 		src.address = p->src_addr;
@@ -6864,8 +6887,14 @@ uint16_t sdk_mailbox_run_offload_task(const taskq_desc_t *d,
 		*result_len = 0;
 		if (!ok)
 			return SDK_STATUS_BAD_REQUEST;
-		flush_surface_rect(&dst, p->dst_x, p->dst_y,
-		                   p->dst_rw, p->dst_rh);
+		if (d->opcode == SDK_OP_SCALE_IMAGE_CLIPPED) {
+			flush_surface_rect_clipped(
+			    &dst, p->dst_x, p->dst_y, p->dst_rw, p->dst_rh,
+			    p->clip_x, p->clip_y, p->clip_rw, p->clip_rh);
+		} else {
+			flush_surface_rect(&dst, p->dst_x, p->dst_y,
+			                   p->dst_rw, p->dst_rh);
+		}
 		return SDK_STATUS_OK;
 	}
 	case SDK_OP_DECODE_JPEG: {
@@ -9811,6 +9840,12 @@ void sdk_mailbox_task(void)
 	req_tail = get_be32(desc->request_tail);
 	comp_head = get_be32(desc->completion_head);
 	comp_tail = get_be32(desc->completion_tail);
+
+	/* The host can publish blits followed by a framebuffer request
+	 * during an idle pass. Order the blits against this tail snapshot,
+	 * not just the earlier Zorro status sample. */
+	if (req_head != req_tail)
+		blitter_batch_drain();
 
 	while (req_head != req_tail) {
 		uint32_t pending_requests;
