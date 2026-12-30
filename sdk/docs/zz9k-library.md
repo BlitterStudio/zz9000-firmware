@@ -289,8 +289,8 @@ Programs reach the ARM app runtime through `aar.library`, the resident client
 library of the [AAR standard](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md),
 shipped as `Libs/aar.library`. Its portable API is in the
 [aar client reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-client-api.md).
-It claims an app, maps its control block and its pair of queues with
-`mmu.library`, loads and starts the image, serves the requests the app posts,
+It claims an app, maps its control block and its pair of queues
+cache-inhibited, loads and starts the image, serves the requests the app posts,
 exchanges messages and input events, keeps the lease and closes the claim.
 Underneath, it uses `zz9k.library` (revision 36 or later) for the mailbox
 calls only: `aar.library` opens it once, from its dispatcher process, and
@@ -304,7 +304,8 @@ The SDK build links two parts into one `build/aar.library`:
   `sdk/AAR_REF` (`sh scripts/fetch-aar.sh`);
 - the ZZ9000 platform layer, `sdk/amiga/src/aar_zz9000.[ch]` (GPL), which
   implements the platform interface `client/src/aar_plat.h` with the private
-  mailbox operations of `zzapp_proto.h`, the board and `mmu.library`.
+  mailbox operations of `zzapp_proto.h`, the board and `mmu.library` or, on a
+  68EC030, an access control register.
 
 [LICENSING.md](../../LICENSING.md) gives the licence of the linked library and
 the permission for programs that call its vectors through the MIT headers.
@@ -352,15 +353,24 @@ What a caller has to know:
 
 - Every buffer the card names (control block, queues, console, file data,
   audio ring, load buffer) is a board offset (a token) in memory that the card
-  allocated 8 KiB aligned and sized. The platform layer makes it
-  cache-inhibited with `mmu.library` once per block (`CacheClearE`,
+  allocated 8 KiB aligned and sized. On a CPU with an MMU, the platform layer
+  makes it cache-inhibited with `mmu.library` once per block (`CacheClearE`,
   `SetProperties`, `RebuildTree`), and the core keeps the mapping for the
   claim. `mmu.library` 41 or later is opened at the first claim or map, so
-  `AARQuery` works without it and `AAROpen` answers `AAR_E_NOSYS` when it is
-  missing. `AARSharedMap` maps any other token, for example the counter block
-  an app publishes, and `AARSharedToken` is its inverse. `AARSharedUnmap` only
-  does bookkeeping: the pages stay cache-inhibited, because restoring them
-  costs about 0.7 s per range.
+  `AARQuery` works without it. `AARSharedMap` maps any other token, for
+  example the counter block an app publishes, and `AARSharedToken` is its
+  inverse. `AARSharedUnmap` only does bookkeeping: the memory stays
+  cache-inhibited, because restoring pages through `mmu.library` costs about
+  0.7 s per range.
+- On a 68EC030, or a 68030 where `mmu.library` is missing or reports no
+  working MMU, one access control register of the CPU (AC1, or AC0 when AC1 is
+  in use; TT1 and TT0 on the full 68030) makes the whole card window
+  cache-inhibited instead. The card's Zorro III Fast RAM is a separate board
+  and stays cached. The register keeps its value after the library closes. A
+  68020 has no data cache and needs neither. `AAROpen` answers `AAR_E_NOSYS`
+  when both registers are in use, when one of them lets part of the window be
+  cached, and on a 68040 or 68060 without `mmu.library` or without an MMU
+  (68EC040, 68EC060): there Kickstart uses both data registers itself.
 - The ZZ9000 extension table, `AARExt(AAR_PLATFORM_ZZ9000,
   AAR_EXT_ZZ9000_CLIENT)`, has `surface_alloc(bytes, &handle, &ptr)` and
   `surface_free(handle)`. They return a stable, host-visible, cache-inhibited

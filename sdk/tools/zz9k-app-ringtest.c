@@ -370,7 +370,7 @@ int main(int argc, char **argv)
     goto stop;
   }
   session.counter = (volatile uint32_t *)counter_map.base;
-  mapping = "cache-inhibited (mmu.library)";
+  mapping = "cache-inhibited";
   printf("zz9k-app-ringtest: counter block at board offset %08lx, %s\n",
          (unsigned long)t->block_offset, mapping);
   fflush(stdout);
