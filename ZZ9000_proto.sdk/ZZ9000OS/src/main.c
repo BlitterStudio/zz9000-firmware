@@ -75,9 +75,6 @@ void Xil_AssertNonVoid() {}
 #include "audio_capture.h"
 #include "audio_scene.h"
 #include "audio_dsp_watch.h"
-extern unsigned bench_command, bench_acks;
-extern void bench_poll(void);
-extern void bench_cancel(void);
 #include "audio_fabric.h"
 #include "audio_voice_session.h"
 #include "watchdog.h"
@@ -1170,7 +1167,6 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 	 * touch the audio path in the RTL. Keep it instead of reloading the
 	 * program and scene a second time. */
 	int interrupted = audio_dsp_watch_cancel();
-	bench_cancel();
 	int had_codec = audio_codec_present() || interrupted;
 	int retry_dsp = 0;
 	int keep_dsp = !boot_pass && had_codec && !interrupted &&
@@ -2752,8 +2748,7 @@ int main() {
 					break;
 				}
 				case REG_ZZ_DEBUG: {
-					if (!bench_command && (zdata == 0xad51 || zdata == 0xad52))
-						bench_command = zdata;
+					//debug_lowlevel = zdata;
 					break;
 				}
 				case REG_ZZ_DEBUG_TIMER: {
@@ -3706,11 +3701,10 @@ int main() {
 					break;
 				}
 			}
- 			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
- 			need_req_ack = 0;
-			if (bench_command) ++bench_acks;
- 		}
- 		/* The Amiga has its acknowledge: draw what is queued, oldest
+			mntzorro_write(MNTZ_BASE_ADDR, MNTZORRO_REG0, 0);
+			need_req_ack = 0;
+		}
+		/* The Amiga has its acknowledge: draw what is queued, oldest
 		 * first, until it asks for something again. The rest of this
 		 * pass may touch a bitmap on its own account (the overlay poll
 		 * of a housekeeping pass hands the desktop to core 1, and
@@ -3744,7 +3738,7 @@ int main() {
 		 * most one step before checking Zorro again, even if core 1
 		 * owns the SD card. Recovery never touches FatFs. */
 		if (!audio_scene_busy)
-			bench_poll();
+			audio_dsp_watch_poll();
 		/* The app records' leases and watchdog: 3.3 us with no app on
 		 * the card, so on the timer. */
 		zzapp_core0_poll();

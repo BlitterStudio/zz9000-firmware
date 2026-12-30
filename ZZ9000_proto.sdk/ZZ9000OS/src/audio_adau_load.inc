@@ -170,8 +170,6 @@ static int adau_load_image(const uint8_t *image, uint32_t size,
 		if (!adau_load.runtime)
 			printf("[adau] verified %lu words at 0x%03x\n",
 				(unsigned long)(size / word_bytes), base);
-		else if (size / word_bytes == 1024U)
-			bench_banks |= base == ADAU_PROGRAM_RAM_BASE ? 1U : 2U;
 		adau_load.offset = 0U;
 		adau_load.word_mode = 0U;
 		return 1;
@@ -222,8 +220,6 @@ static int adau_load_transfer(void)
 		if (result > 0 && !adau_load.runtime)
 			printf("[adau] verified serial output control: %04x\n",
 				audio_adau_serial_output_control(audio_ax_stereo));
-		if (result > 0 && adau_load.runtime)
-			bench_serial = audio_adau_serial_output_control(audio_ax_stereo);
 		return result;
 	case ADAU_LOAD_MP0:
 		return adau_load_value(0x0820U, ZZ_AUDIO_CODEC_MP_CONTROL, 3U,
@@ -232,17 +228,6 @@ static int adau_load_transfer(void)
 		return adau_load_value(0x0821U, ZZ_AUDIO_CODEC_MP_CONTROL, 3U,
 			ADAU_CONTROL_WRITE_RETRIES);
 	case ADAU_LOAD_PROGRAM:
-		if (adau_load.runtime && bench_fail) {
-			u8 z[5] = {0};
-			if (bench_fail == 1) {
-				bench_fail = 2;
-				return adau_write_burst(0x34,1024,z,5) ? -1 : 0;
-			}
-			bench_fail = 0;
-			if (!adau_read_burst(0x34,1024,z,5) && !memcmp(z,"\0\0\0\0",5))
-				printf("[bench] word0 cleared and verified; withholding upload once\n");
-			return -1;
-		}
 		return adau_load_image(Program_Data_Normal_ADC_IC_1,
 			sizeof(Program_Data_Normal_ADC_IC_1),
 			ADAU_PROGRAM_RAM_BASE, ADAU_PROGRAM_WORD_BYTES);
