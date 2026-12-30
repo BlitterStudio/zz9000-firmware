@@ -55,10 +55,11 @@ zz9k-media-gl FILE/A,COPY/S,SEQ/S,COUNT/K/N,SIZE/K,OVERLAY/S,PREFETCH/S,PACE/S,W
   transparent corners. The sprites stay the same size with `SIZE`.
 - `PREFETCH` tries to send input before the decoder asks for it. By default
   it tries up to 32 KiB once every two pictures. It checks after decode and
-  any `SEQ` conversion wait, and skips the attempt if 20 ms have passed
-  since the interval began (after any pacing wait). The write normally
-  comes before texture upload and can overlap colour conversion unless you
-  use `SEQ`. Without `PREFETCH` the program sends input only on demand.
+  any `SEQ` conversion wait. If 12 ms or more have passed since the interval
+  began (after any pacing wait), it tries again on the next picture instead.
+  The write normally comes before texture upload and can overlap colour
+  conversion unless you use `SEQ`. Without `PREFETCH` the program sends
+  input only on demand.
 - `SMALL` requires `PREFETCH`. It tries up to 16 KiB every picture instead.
   Both schedules allow 32 KiB of speculative input over two pictures.
   `SMALL` also uses 16 KiB chunks for on-demand input, including pre-roll.

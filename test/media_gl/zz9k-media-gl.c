@@ -45,6 +45,7 @@
 #define WAIT_US 2000000UL
 #define DEFAULT_COUNT 150
 #define FRAME_US 40000UL /* 25 pictures a second */
+#define PREFETCH_CUTOFF_US 12000UL /* Leave room for upload and drawing. */
 #define OVERLAY_SPRITES 24
 #define SPRITE_TEX 32
 
@@ -824,7 +825,7 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
      * overlapped decode has no swap, so leave that opportunity unused. */
     if (use_prefetch && !eof_sent && decoded < count && decoded >= next_feed &&
         (!prefetch_after_swap || in_sequence || *last >= 0) &&
-        now_us() - since < FRAME_US / 2) {
+        now_us() - since < PREFETCH_CUTOFF_US) {
       feed_after_swap = prefetch_after_swap;
       if (!feed_after_swap && feed_film(1) != 0) {
         return 0;
