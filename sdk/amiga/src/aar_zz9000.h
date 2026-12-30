@@ -13,7 +13,8 @@
  * The library opens zz9k.library once, from its dispatcher, and carries every
  * mailbox call through the explicit-base calls of it. It does not drive the
  * board registers. mmu.library is opened lazily, at the first claim or map,
- * so a query works without it.
+ * so a query works without it. On a 68030 without it or without an MMU, one
+ * access control register of the CPU covers the whole board (aar_acr.h).
  *
  * Threading. The operations run in the context of the calling task. zz9k.library
  * serialises the mailbox; nothing here holds a lock across a mailbox call. Each
@@ -90,8 +91,9 @@ typedef struct aar_zz_board {
 	int (*bell_done)(void *user, aar_zz_bell *bell);
 	/* Withdraws a request that is still in flight. */
 	void (*bell_cancel)(void *user, aar_zz_bell *bell);
-	/* Makes the board ready to map (mmu.library on the 68k). AAR_OK, or
-	 * AAR_E_NOSYS when it cannot. May be NULL. */
+	/* Makes the board ready to map (mmu.library or an access control
+	 * register on the 68k). AAR_OK, or AAR_E_NOSYS when it cannot. May be
+	 * NULL. */
 	int (*prepare)(void *user);
 	/*
 	 * The CPU pointer of [token, token + bytes), made cache-inhibited.

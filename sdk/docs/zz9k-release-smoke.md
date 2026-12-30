@@ -305,8 +305,8 @@ are Zorro III diagnostics.
     still plays.
 
 12. Check the ARM app runtime on Zorro III. Install `Libs/aar.library` and
-    `C/aar-run` from this package, with `zz9k.library` and `mmu.library`
-    beside them, and build `hello.elf`, `echo.elf` and
+    `C/aar-run` from this package, with `zz9k.library` and `mmu.library` (not
+    needed on a 68EC030) beside them, and build `hello.elf`, `echo.elf` and
     `ringflood.elf` from `templates/` in
     [BlitterStudio/aar](https://github.com/BlitterStudio/aar).
 
@@ -329,8 +329,8 @@ are Zorro III diagnostics.
     `zz9k-app-ringtest: PASS`. Its report lists sequence gaps, wrong-byte
     messages, counter-word reads that ran backwards or lagged a delivered
     message, mode-change acknowledgements, and ping round trips per phase. The
-    tool reads the counter word through a cache-inhibited mapping that
-    `mmu.library` provides; without that mapping the run fails with
+    tool reads the counter word through a cache-inhibited mapping from
+    `aar.library`; without that mapping the run fails with
     `the app has no usable counter block`.
 
     Ping round trips are two figures. The idle figure times the ring and the
@@ -378,5 +378,5 @@ are Zorro III diagnostics.
   `aar_zz9000`). Keep the `[app]` lines from the UART log. When the echo test
   passes and `zz9k-app-ringtest` fails, route lost or wrong messages and a
   backwards or lagging counter to the queue pair and the memory mapping of the
-  host-visible blocks (the `mmu.library` mapping the platform layer makes),
+  host-visible blocks (the cache-inhibited mapping the platform layer makes),
   not to the transport library.

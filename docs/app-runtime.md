@@ -15,7 +15,8 @@ app's requests through it. The SDK ships `C/aar-run` and its manual,
 `Docs/aar-run.guide`, generated from
 [aar client/run/README.md](https://github.com/BlitterStudio/aar/blob/main/client/run/README.md).
 The [SDK library guide](../sdk/docs/zz9k-library.md#arm-app-client) describes
-the ZZ9000 platform layer, including mailbox access and `mmu.library` mapping.
+the ZZ9000 platform layer, including mailbox access and how it keeps shared
+buffers out of the 68k data cache.
 
 ## Kernel architecture
 

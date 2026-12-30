@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aar_acr.h"
 #include "aar_core.h"
 #include "aar_diag_zz9000.h"
 #include "aar_plat.h"
@@ -322,7 +323,7 @@ static struct {
     uint32_t abi_minor;
     uint32_t query_minor;           /* the minor the last QUERY named */
     uint32_t caps;                  /* what QUERY reports */
-    int no_mmu;                     /* the board cannot map (mmu.library missing) */
+    int no_mmu;                     /* the board cannot map */
     int events;                     /* QUERY names the firmware's event block */
     unsigned calls, long_calls, claims;
     uint16_t last_op;
@@ -961,7 +962,7 @@ static void test_abi_and_capability_checks(void)
     CHECK(CLOSE(h) == AAR_OK);
     card.abi_minor = ZZAPP_ABI_MINOR;
 
-    /* mmu.library missing: the query works, the claim is refused before it
+    /* The board cannot map: the query works, the claim is refused before it
      * reaches the card. */
     claims = card.claims;
     card.no_mmu = 1;
@@ -3604,8 +3605,72 @@ static void test_events_with_real_claims(void)
     CHECK(CLOSE(a) == AAR_OK);
 }
 
+/* The access control register of a 68EC030. Literal values follow the TTx
+ * format in the M68000 Family Programmer's Reference Manual. */
+static void test_access_control_register(void)
+{
+    const uint32_t want = 0x40078514U;
+    uint32_t r[2];
+
+    CHECK(zz_acr_value(0x40000000U, 128U << 20) == want);
+    CHECK(zz_acr_value(0x50000000U, 256U << 20) == 0x500f8514U);
+    CHECK(zz_acr_value(0x41000000U, 16U << 20) == 0x41008514U);
+    /* Unaligned, not a power of two, below a block, unknown size. */
+    CHECK(zz_acr_value(0x44000000U, 128U << 20) == 0U);
+    CHECK(zz_acr_value(0x40000000U, 96U << 20) == 0U);
+    CHECK(zz_acr_value(0x40000000U, 8U << 20) == 0U);
+    CHECK(zz_acr_value(0x40000000U, 0U) == 0U);
+    r[0] = r[1] = 0U;
+    CHECK(zz_acr_place(0U, r) == ZZ_ACR_REFUSED);
+
+    /* Both free: the first. A second run finds the window covered. */
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_WRITE);
+    CHECK(r[0] == want && r[1] == 0U);
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_COVERED);
+    r[0] = 0U;
+    r[1] = want;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_COVERED);
+    CHECK(r[0] == 0U);
+
+    /* What 68030.library of MMULib leaves on a 68EC030: the low 16 MiB in AC0,
+     * AC1 disabled with other bits set. The live register keeps its value. */
+    r[0] = 0x00ff0125U;
+    r[1] = 0x00008514U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_WRITE);
+    CHECK(r[0] == want && r[1] == 0x00008514U);
+    r[0] = 0x00008514U;
+    r[1] = 0U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_WRITE);
+    CHECK(r[0] == 0x00008514U && r[1] == want);
+
+    /* Both in use elsewhere: refused, unchanged. */
+    r[1] = 0x01008514U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_REFUSED);
+    CHECK(r[0] == 0x00008514U && r[1] == 0x01008514U);
+
+    /* A larger block that inhibits covers the window, a part of it does not. */
+    r[0] = 0x007f8507U;
+    r[1] = 0U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_COVERED);
+    r[0] = 0x41008514U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_WRITE);
+    CHECK(r[0] == 0x41008514U && r[1] == want);
+
+    /* Overlap that leaves some data access cached: caching on, reads only,
+     * supervisor only. */
+    r[1] = 0U;
+    r[0] = 0x40078114U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_REFUSED);
+    r[0] = 0x40078614U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_REFUSED);
+    r[0] = 0x40078550U;
+    CHECK(zz_acr_place(want, r) == ZZ_ACR_REFUSED);
+    CHECK(r[1] == 0U);
+}
+
 int main(void)
 {
+    test_access_control_register();
     test_open_and_refusal();
     test_abi_and_capability_checks();
     test_query_and_extension();

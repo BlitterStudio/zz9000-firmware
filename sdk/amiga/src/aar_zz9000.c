@@ -976,12 +976,14 @@ struct aar_plat *aar_plat_get(void)
 #if AAR_ZZ9000_AMIGA
 
 #include <devices/timer.h>
+#include <exec/execbase.h>
 #include <exec/memory.h>
 #include <exec/ports.h>
 #include <exec/semaphores.h>
 #include <libraries/configvars.h>
 #include <proto/exec.h>
 #include <proto/zz9k.h>
+#include "aar_acr.h"
 #include "zz9k/library_vectors.h"
 #include "zz9k/request.h"
 #include "zz_regs.h"
@@ -1004,6 +1006,7 @@ typedef struct zz_amiga {
 	struct Library *volatile mmu; /* opened at the first claim or map; set last */
 	struct mmu_context *context;
 	uint32_t page;
+	volatile uint8_t window_inhibited; /* no MMU: the whole board is */
 	struct SignalSemaphore mmu_lock_sem;
 	struct MsgPort *timer_port;
 	struct timerequest *timer;    /* template; GetSysTime needs its device */
@@ -1029,6 +1032,18 @@ static struct mmu_context *mmu_default_context(struct Library *mmu)
 	__asm volatile("jsr -150(a6)" : "=r"(d0) : "r"(a6) :
 		       "cc", "memory", "d1", "a0", "a1");
 	return d0;
+}
+
+/* GetMMUType: 0 when the CPU has no working MMU. The library opens there too,
+ * and then every SetProperties fails. */
+static int mmu_present(struct Library *mmu)
+{
+	register uint32_t d0 __asm("d0");
+	register struct Library *a6 __asm("a6") = mmu;
+
+	__asm volatile("jsr -54(a6)" : "=r"(d0) : "r"(a6) :
+		       "cc", "memory", "d1", "a0", "a1");
+	return (d0 & 0xffu) != 0u;
 }
 
 static uint32_t mmu_page_size(struct Library *mmu, struct mmu_context *ctx)
@@ -1124,22 +1139,91 @@ static int amiga_inhibit(zz_amiga *a, uint32_t address, uint32_t bytes)
 	return 1;
 }
 
-/* mmu.library is opened by the first task that needs a mapping and kept
- * until the library detaches. */
+/* Supervisor routines that copy the two registers to and from a0[2], the
+ * higher numbered one first: Motorola gives AC1 and TT1 one encoding, and
+ * 68030.library of MMULib uses TT0 on the 68EC030. Opcodes are spelled out
+ * because the library is built for the 68000. */
+__asm(
+"	.text\n"
+"	.even\n"
+"_zz_acr030_get:\n"
+"	.short 0xf010,0x0e00\n"         /* pmove tt1,(a0) */
+"	.short 0xf028,0x0a00,0x0004\n"  /* pmove tt0,4(a0) */
+"	rte\n"
+"_zz_acr030_set:\n"
+"	.short 0xf010,0x0c00\n"         /* pmove (a0),tt1 */
+"	.short 0xf028,0x0800,0x0004\n"  /* pmove 4(a0),tt0 */
+"	nop\n"
+"	rte\n"
+);
+extern void zz_acr030_get(void);
+extern void zz_acr030_set(void);
+
+/* exec Supervisor, LVO -30, takes the routine in a5, which may be the frame
+ * pointer: swap it in and out. */
+static void acr_supervisor(void (*routine)(void), uint32_t regs[2])
+{
+	register uint32_t *a0 __asm("a0") = regs;
+	register struct ExecBase *a6 __asm("a6") = SysBase;
+	register void (*a1)(void) __asm("a1") = routine;
+
+	__asm volatile("exg a1,a5\n\tmove.l a1,-(sp)\n\tjsr -30(a6)\n\t"
+		       "move.l (sp)+,a5" : "+r"(a0), "+r"(a1) : "r"(a6) :
+		       "cc", "memory", "d0", "d1");
+}
+
+/* A 68030 without an MMU: cache-inhibits the whole board with one access
+ * control register. The Fast RAM of the card is another board and stays
+ * cached. The registers are global and survive this library, so a later opener
+ * finds its window covered. On the 68040 and 68060 Kickstart uses both data
+ * registers itself (DTT0 for the low 16 MiB, DTT1 to cache the rest), so
+ * those need mmu.library. A 68020 has no data cache. */
+static int amiga_inhibit_board(const zz_amiga *a)
+{
+	enum zz_acr_plan plan;
+	uint32_t regs[2];
+
+	if (SysBase->AttnFlags & (AFF_68040 | AFF_68060))
+		return 0;
+	if (!(SysBase->AttnFlags & AFF_68030))
+		return 1;
+	Disable();
+	acr_supervisor(zz_acr030_get, regs);
+	plan = zz_acr_place(zz_acr_value(a->base, a->size), regs);
+	if (plan == ZZ_ACR_WRITE) {
+		/* Drop what the cache holds of the board before the register
+		 * hides it. */
+		CacheClearE(NULL, 0xffffffffUL, CACRF_ClearD);
+		acr_supervisor(zz_acr030_set, regs);
+	}
+	Enable();
+	return plan != ZZ_ACR_REFUSED;
+}
+
+/* mmu.library is opened by the first task that needs a mapping and kept until
+ * the library detaches. Without it, or without an MMU, a 68030 gets a register
+ * over the whole board. */
 static int amiga_prepare(void *user)
 {
 	zz_amiga *a = (zz_amiga *)user;
 	struct Library *mmu;
 
-	if (a->mmu)
+	if (a->mmu || a->window_inhibited)
 		return AAR_OK;
 	ObtainSemaphore(&a->mmu_lock_sem);
-	if (!a->mmu) {
+	if (!a->mmu && !a->window_inhibited) {
+		int present = 0;
+
 		mmu = OpenLibrary((CONST_STRPTR)"mmu.library", 41);
 		if (mmu) {
-			struct mmu_context *ctx = mmu_default_context(mmu);
-			uint32_t page = ctx ? mmu_page_size(mmu, ctx) : 0u;
+			struct mmu_context *ctx = NULL;
+			uint32_t page = 0u;
 
+			present = mmu_present(mmu);
+			if (present)
+				ctx = mmu_default_context(mmu);
+			if (ctx)
+				page = mmu_page_size(mmu, ctx);
 			if (page == 0u || (page & (page - 1u)) != 0u) {
 				CloseLibrary(mmu);
 			} else {
@@ -1148,9 +1232,12 @@ static int amiga_prepare(void *user)
 				a->mmu = mmu;
 			}
 		}
+		/* With an MMU at work the registers are mmu.library's. */
+		if (!present)
+			a->window_inhibited = (uint8_t)amiga_inhibit_board(a);
 	}
 	ReleaseSemaphore(&a->mmu_lock_sem);
-	return a->mmu ? AAR_OK : AAR_E_NOSYS;
+	return a->mmu || a->window_inhibited ? AAR_OK : AAR_E_NOSYS;
 }
 
 static int amiga_map(void *user, uint32_t token, uint32_t bytes,
@@ -1168,7 +1255,7 @@ static int amiga_map(void *user, uint32_t token, uint32_t bytes,
 	if (bytes == 0u || token > UINT32_MAX - a->base - bytes)
 		return AAR_E_INVAL;
 	address = a->base + token;
-	if (!amiga_inhibit(a, address, bytes))
+	if (!a->window_inhibited && !amiga_inhibit(a, address, bytes))
 		return AAR_E_NOMEM;
 	*ptr = (volatile uint8_t *)(uintptr_t)address;
 	return AAR_OK;
