@@ -72,6 +72,13 @@ test: $(TARGET) $(HOST_TARGET) $(L2_MAINT_TARGET) $(FALLBACK_RECOVERY_TARGET) $(
 	$(CPU_CLOCK_TARGET)
 	$(CPU_CLOCK_TARGET) entry-lock-failure
 	$(CPU_CLOCK_TARGET) wake-lock-failure
+	$(CPU_CLOCK_TARGET) overclock 700
+	$(CPU_CLOCK_TARGET) overclock 767
+	$(CPU_CLOCK_TARGET) overclock 800
+	$(CPU_CLOCK_TARGET) overclock 1000
+	$(CPU_CLOCK_TARGET) overclock 1100
+	$(CPU_CLOCK_TARGET) overclock 1100 lock-failure
+	$(CPU_CLOCK_TARGET) overclock 1100 shared-pll
 
 $(CPU_CLOCK_TARGET): cpu_clock_test.c cpu_clock_test_hw.h $(SRC_DIR)/cpu_clock.c \
 		$(SRC_DIR)/cpu_clock.h $(SRC_DIR)/cpu_clock_policy.h $(SRC_DIR)/zz_regs.h $(SRC_DIR)/watchdog.h

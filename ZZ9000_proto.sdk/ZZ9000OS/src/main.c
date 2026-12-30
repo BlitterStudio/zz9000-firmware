@@ -1369,6 +1369,44 @@ void handle_amiga_reset(enum amiga_reset_mode mode) {
 
 /* Core 0 samples these at most once per millisecond in Auto. Count actual
  * work, not an installed MiniGL worker, empty scans or status reads. */
+/* SLCR REBOOT_STATUS bit 17: the BootROM sets it after a reset by the
+ * CPU 0 private watchdog, the one watchdog.c arms. The bits survive every
+ * reset but power-on until software clears them, so take the bit away
+ * once read: it then stands for the reset before this boot only. */
+static int last_reset_was_watchdog(void)
+{
+	uint32_t status = Xil_In32(0xF8000258U);
+
+	if (!(status & (1U << 17)))
+		return 0;
+	Xil_Out32(0xF8000008U, 0x0000DF0DU);
+	Xil_Out32(0xF8000258U, status & ~(1U << 17));
+	Xil_Out32(0xF8000004U, 0x0000767BU);
+	return 1;
+}
+
+/* The overclock is selected from cpu_clock_poll, some passes after boot.
+ * Say once on the console whether it was. */
+static uint8_t overclock_report_pending;
+
+static void overclock_report(void)
+{
+	uint16_t present;
+
+	(void)cpu_clock_query(&present);
+	if (cpu_clock_timer_hz() > COUNTS_PER_SECOND) {
+		printf("[clock] ARM CPU overclocked to %lu MHz\n",
+		       (unsigned long)cpu_clock_overclock_mhz());
+	} else if (!present) {
+		printf("[clock] overclock not applied: CPU clock control stopped\n");
+	} else if (!cpu_clock_overclock_mhz()) {
+		printf("[clock] overclock not applied: this clock plan keeps 667 MHz\n");
+	} else {
+		return; /* still at 667 or 500 MHz on the way, or powersave */
+	}
+	overclock_report_pending = 0;
+}
+
 int cpu_clock_services_busy(void)
 {
 	taskq_shared_t *sh = scheduler_shared();
@@ -1498,6 +1536,33 @@ int main() {
 		       cfg->rasterix_clock ? "on" : "auto",
 		       zzm_minigl_rasterix_clock_set(cfg->rasterix_clock) ?
 		       "" : " unsupported by bitstream");
+	}
+
+	// Read and clear on every boot, with or without the overclock key.
+	int watchdog_reset = last_reset_was_watchdog();
+
+	if (watchdog_reset)
+		printf("[boot] the last run ended in a watchdog reset\n");
+	if (zz_config_get()->cpu_overclock_present && watchdog_reset) {
+		// A CPU that hangs at the overclock ends in this reset. Boot
+		// once at 667 MHz, so that the card stays usable and the file
+		// can be changed; the next power cycle or card reboot tries
+		// the overclock again.
+		printf("[CFG] cpu overclock: skipped for this boot after the watchdog reset\n");
+	} else if (zz_config_get()->cpu_overclock_present) {
+		// Before video_init and the audio set-up: the I2C dividers are
+		// computed for the fastest APB clock. The clock itself changes
+		// later, from cpu_clock_poll.
+		uint32_t mhz = cpu_clock_set_overclock(zz_config_get()->cpu_overclock);
+
+		overclock_report_pending = mhz != 0U;
+		if (mhz)
+			printf("[CFG] cpu overclock: %lu MHz asked, ARM PLL plan %lu MHz\n",
+			       (unsigned long)zz_config_get()->cpu_overclock,
+			       (unsigned long)mhz);
+		else
+			printf("[CFG] cpu overclock: %lu MHz is the boot clock, no change\n",
+			       (unsigned long)zz_config_get()->cpu_overclock);
 	}
 
 	if (z3_write_supported()) {
@@ -3770,6 +3835,8 @@ int main() {
 					hk_due || pip_present_task_queued(),
 					zorro_request_pending);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
+		if (overclock_report_pending)
+			overclock_report();
 
 		/*
 		 * Dual-core scheduler service. Harvest tasks core 1 finished and post

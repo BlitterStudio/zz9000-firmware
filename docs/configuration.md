@@ -151,6 +151,7 @@ word halves, including the upper half used by Zorro II reads.
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
 | `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
+| `cpu_overclock` | `667`–`1100` | Working clock of the card's ARM CPU in MHz; see [ARM CPU overclock](#arm-cpu-overclock). `667` (default) is no overclock. |
 | `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 
 Scanline mode and parity can change live. Save them to keep the setting
@@ -166,6 +167,40 @@ valid setting, it uses `auto`. A client can change the policy of the running
 card and leave the file as it is; see
 [Reading and changing the ARM CPU clock](modules.md#reading-and-changing-the-arm-cpu-clock).
 The CPU and RasterIX clock settings are independent.
+
+### ARM CPU overclock
+
+`cpu_overclock` raises the clock the ARM CPU works at. The firmware reads it
+at cold boot only and rounds the value to the nearest step of the ARM PLL,
+16.67 MHz: 683, 700, 717, 733, 750, 767, 783, 800 and so on up to 1100 MHz.
+A value outside 667 to 1100 is ignored.
+
+With the key set, `cpu_clock = auto` and `performance` work at this clock
+instead of 667 MHz. The idle steps of `auto` and `powersave` keep 500 and
+400 MHz. The card boots at 667 MHz, moves to the I/O PLL for about 200 µs
+while the ARM PLL locks to the new plan, and then selects it. If the PLL
+does not lock, the CPU stays at 500 MHz until the next power cycle. A clock
+plan the firmware does not own (see `cpu_clock`) keeps 667 MHz.
+
+The firmware keeps its time base, the private timers and the I2C bus rates
+correct at the new clock. The watchdog timeout shortens from 12.9 s to
+7.8 s at 1100 MHz. The CPU_1x clock of the peripherals rises with the CPU
+clock, from 111 MHz to 183 MHz at 1100 MHz.
+
+The Zynq-7020 is rated for 667 MHz (speed grade -1) or 766 MHz (-2).
+Anything above the rating is outside the data sheet: it may work, fail at
+once or fail when warm, and it raises the chip temperature. Raise the value
+in small steps and watch the temperature in ZZTop. If the card no longer
+starts, remove the line from `ZZ9000.CFG` on another computer.
+
+A CPU that hangs at the overclock ends in a reset by the card's watchdog.
+The firmware reads the reset reason at boot: after a watchdog reset it
+skips the overclock for that boot and runs at 667 MHz, so the card stays
+usable and the file can be changed. The next power cycle or card reboot
+tries the overclock again.
+
+The console reports the result once: `[clock] ARM CPU overclocked to
+<n> MHz`, or why the overclock was not applied.
 
 The `gamma` value is the boot gamma. `REG_ZZ_GAMMA` (`0x64`) changes the output
 gamma live, in hundredths (`20`–`500`, `0` or `100` for identity), and the

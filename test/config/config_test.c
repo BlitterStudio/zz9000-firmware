@@ -1239,6 +1239,52 @@ static void test_cpu_clock_key(void) {
     }
 }
 
+static void test_cpu_overclock_key(void) {
+    char buf[256];
+
+    zz_config_reset();
+    CHECK(!zz_config_get()->cpu_overclock_present &&
+          zz_config_get()->cpu_overclock == 0);
+    CHECK(parse_str("cpu_overclock = 800\n") == 1);
+    CHECK(zz_config_get()->cpu_overclock_present &&
+          zz_config_get()->cpu_overclock == 800);
+    /* reset drops it: a boot without the key runs the boot clock */
+    zz_config_reset();
+    CHECK(!zz_config_get()->cpu_overclock_present &&
+          zz_config_get()->cpu_overclock == 0);
+
+    /* the whole range, case-insensitive key */
+    CHECK(parse_str("CPU_Overclock = 667\n") == 1);
+    CHECK(zz_config_get()->cpu_overclock == 667);
+    CHECK(parse_str("cpu_overclock = 1100\n") == 1);
+    CHECK(zz_config_get()->cpu_overclock == 1100);
+
+    /* invalid values leave the default */
+    zz_config_reset();
+    CHECK(parse_str("cpu_overclock = 666\ncpu_overclock = 1101\n"
+                    "cpu_overclock = fast\ncpu_overclock = -800\n"
+                    "cpu_overclock = 800MHz\ncpu_overclock =\n") == 0);
+    CHECK(!zz_config_get()->cpu_overclock_present);
+
+    /* repeated: the last valid line wins */
+    zz_config_reset();
+    CHECK(parse_str("cpu_overclock = 900\ncpu_overclock = 767\n"
+                    "cpu_overclock = 2000\n") == 2);
+    CHECK(zz_config_get()->cpu_overclock == 767);
+
+    /* independent of the clock policy; a regenerated file keeps both */
+    zz_config_reset();
+    CHECK(parse_str("cpu_clock = performance\ncpu_overclock = 1000\n") == 2);
+    CHECK(zz_config_emit_present_keys(buf, sizeof(buf), 0) > 0);
+    CHECK(strcmp(buf, "cpu_clock = performance\ncpu_overclock = 1000\n") == 0);
+    zz_config_reset();
+    CHECK(parse_str(buf) == 2);
+    CHECK(zz_config_get()->cpu_clock == CPU_CLOCK_PERFORMANCE &&
+          zz_config_get()->cpu_overclock_present &&
+          zz_config_get()->cpu_overclock == 1000);
+    zz_config_reset();
+}
+
 /* What REG_ZZ_Z3_WRITE values select, per fabric. */
 static void test_z3_write_select(void) {
     static const struct {
@@ -1499,6 +1545,7 @@ int main(void) {
     test_fastram_emit_round_trip();
     test_rasterix_clock_key();
     test_cpu_clock_key();
+    test_cpu_overclock_key();
     test_z3_write_key();
     test_z3_write_select();
     test_sample_file_under_budget();

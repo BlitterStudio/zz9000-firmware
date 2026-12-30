@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "cpu_clock.h"
 #include "cpu_clock_test_hw.h"
 #include "zz_regs.h"
@@ -9,6 +10,7 @@ static uint32_t clk = 0x1f000200U, locks = 0x3fU, ratio = 1U;
 static uint32_t io_pll = 0x1e008U, i2c_status;
 static uint32_t arm = 0x28008U, cfg = 0xfa220U, fclk, wdt_hz = COUNTS_PER_SECOND;
 static int irq_masked, unlocked, busy, refuse, switches;
+static uint32_t oc_arm, oc_cfg; /* overclock run: the PLL plan it may program */
 static XTime raw, interrupt_at;
 
 uint32_t Xil_In32(uint32_t addr)
@@ -50,7 +52,8 @@ void Xil_Out32(uint32_t addr, uint32_t value)
 			locks &= ~1U;
 		} else if (arm & 1U) {
 			assert((value == 0x18018U && cfg == 0x1902c0U) ||
-			       (value == 0x28018U && cfg == 0xfa220U));
+			       (value == 0x28018U && cfg == 0xfa220U) ||
+			       (oc_arm && value == (oc_arm | 0x10U) && cfg == oc_cfg));
 			locks |= 1U;
 		}
 		arm = value;
@@ -213,8 +216,153 @@ static void deep_cycles(void)
 	check(CPU_CLOCK_PERFORMANCE);
 }
 
+/* The working clock is the overclocked ARM PLL. */
+static void check_turbo(uint16_t expected, uint32_t hz)
+{
+	uint16_t present;
+	assert(cpu_clock_query(&present) == expected && present);
+	assert(clk == 0x1f000200U && arm == oc_arm && cfg == oc_cfg);
+	assert(wdt_hz == hz && cpu_clock_timer_hz() == hz && !irq_masked && !unlocked);
+}
+
+/* overclock <MHz> [lock-failure | shared-pll] */
+static int overclock(int argc, char **argv)
+{
+	uint32_t mhz = (uint32_t)atoi(argv[2]);
+	uint32_t fdiv = (mhz * 3U + 25U) / 50U;
+	uint32_t hz = (uint32_t)((uint64_t)COUNTS_PER_SECOND * fdiv / 40U);
+	uint16_t present;
+	XTime t;
+
+	raw = 0xfffffff0ULL;
+	/* Out of range, or the boot clock itself: no overclock. */
+	assert(cpu_clock_set_overclock(0) == 0 && cpu_clock_set_overclock(667) == 0);
+	assert(cpu_clock_set_overclock(674) == 0 && cpu_clock_set_overclock(1109) == 0);
+	assert(cpu_clock_set_overclock(5000000U) == 0);
+	assert(cpu_clock_apb_hz(111111115U) == 111111115U);
+	assert(cpu_clock_set_overclock(mhz) == (fdiv * 50U + 1U) / 3U);
+	assert(cpu_clock_overclock_mhz() == (fdiv * 50U + 1U) / 3U);
+	assert(cpu_clock_apb_hz(111111115U) ==
+	       (uint32_t)(111111115ULL * fdiv / 40U));
+	oc_arm = (fdiv << 12) | 8U;
+	oc_cfg = fdiv <= 47U ? 0xfa3c0U : 0xfa240U;
+
+	/* Boot: 667 MHz until the first poll moves to I/O and relocks. */
+	cpu_clock_init(CPU_CLOCK_PERFORMANCE, now());
+	assert(now() == raw && cpu_clock_timer_hz() == COUNTS_PER_SECOND);
+	if (argc > 3 && argv[3][0] == 's') {
+		/* A PL clock on the ARM PLL: the plan is refused, 667 MHz stays. */
+		fclk = 0x20U;
+		step(1000U, 0);
+		check(CPU_CLOCK_PERFORMANCE);
+		assert(cpu_clock_overclock_mhz() == 0);
+		set(CPU_CLOCK_AUTO);
+		enter_idle();
+		step(COUNTS_PER_SECOND, 1);
+		check(CPU_CLOCK_AUTO);
+		puts("Overclock: refused on a shared ARM PLL, 667 MHz kept");
+		return 0;
+	}
+	step(1000U, 0);
+	assert(clk == 0x1f000230U && arm == (oc_arm | 0x10U) && cfg == oc_cfg);
+	assert(cpu_clock_timer_hz() == 250000000U);
+	/* The clock cannot change again once it has moved. */
+	assert(cpu_clock_set_overclock(700) == cpu_clock_overclock_mhz());
+	if (argc > 3 && argv[3][0] == 'l') {
+		locks &= ~1U;
+		step(60000U, 0);
+		step(COUNTS_PER_SECOND, 1);
+		assert(cpu_clock_query(&present) == 0 && !present);
+		assert(clk == 0x1f000230U && cpu_clock_timer_hz() == 250000000U);
+		puts("Overclock: PLL lock failure, parked on I/O");
+		return 0;
+	}
+	step(30000U, 0); /* 160 us: still waiting for lock */
+	assert(clk == 0x1f000230U);
+	step(30000U, 0);
+	check_turbo(CPU_CLOCK_PERFORMANCE, hz);
+
+	/* Logical time: 40 ticks per <multiplier> raw ticks, one second per second. */
+	t = now();
+	raw += fdiv;
+	assert(now() == t + 40U);
+	raw += 1000U * fdiv - fdiv;
+	assert(now() == t + 40000U);
+	raw += hz;
+	assert(now() - t - 40000U >= COUNTS_PER_SECOND - 2U &&
+	       now() - t - 40000U <= COUNTS_PER_SECOND + 2U);
+	t = now();
+	for (unsigned n = 0; n < 100000U; n++) {
+		XTime before = now();
+		raw += 1U + n % 7U;
+		assert(now() >= before && now() - before <= 1U + n % 7U);
+	}
+	/* A week at 1100 MHz stays within a millisecond. */
+	t = now();
+	raw += 604800ULL * hz;
+	assert(now() - t > 604800ULL * COUNTS_PER_SECOND - 333333U &&
+	       now() - t < 604800ULL * COUNTS_PER_SECOND + 333333U);
+
+	/* Auto: work keeps the overclock, idle steps down as without it. */
+	set(CPU_CLOCK_AUTO);
+	for (int n = 0; n < 200; n++) {
+		step(hz / 4U, 1);
+		check_turbo(CPU_CLOCK_AUTO, hz);
+		step(hz, 0); /* a second without work */
+		assert(cpu_clock_query(&present) == (CPU_CLOCK_AUTO | CPU_CLOCK_LOW));
+		assert(clk == 0x1f000230U && arm == oc_arm && wdt_hz == 250000000U);
+		step(999500000U, 0);
+		assert(arm == oc_arm);
+		step(500100U, 0); /* five seconds: relock for 400 MHz */
+		assert(arm == 0x18018U && clk == 0x1f000230U);
+		step(60000U, 0);
+		check(CPU_CLOCK_LOW | CPU_CLOCK_DEEP);
+		t = now();
+		step(600000003U, 0);
+		assert(now() - t == 1000000005U);
+		step(200001U, 1); /* wake: I/O, then back to the overclock plan */
+		assert(clk == 0x1f000230U && arm == (oc_arm | 0x10U) && cfg == oc_cfg);
+		step(60000U, 0);
+		check_turbo(CPU_CLOCK_AUTO, hz);
+	}
+
+	/* Powersave from deep idle: 500 MHz, with the overclock plan restored. */
+	step(hz, 0);
+	step(999500000U, 0);
+	step(500100U, 0);
+	step(60000U, 0);
+	check(CPU_CLOCK_LOW | CPU_CLOCK_DEEP);
+	set(CPU_CLOCK_POWERSAVE);
+	step(60000U, 0);
+	step(10ULL * COUNTS_PER_SECOND, 0);
+	assert(cpu_clock_query(&present) == (CPU_CLOCK_POWERSAVE | CPU_CLOCK_LOW));
+	assert(clk == 0x1f000230U && arm == oc_arm && cfg == oc_cfg && wdt_hz == 250000000U);
+	set(CPU_CLOCK_PERFORMANCE);
+	check_turbo(CPU_CLOCK_PERFORMANCE, hz);
+	t = now();
+	for (unsigned n = 0; n < 300; n++) {
+		set(CPU_CLOCK_POWERSAVE);
+		raw += 3U;
+		set(CPU_CLOCK_PERFORMANCE);
+		raw += fdiv;
+	}
+	assert(now() - t >= 300U * 44U - 300U && now() - t <= 300U * 44U);
+	/* A switch in the middle of a read must retry with a fresh sample. */
+	set(CPU_CLOCK_POWERSAVE);
+	interrupt_at = now();
+	t = now();
+	check_turbo(CPU_CLOCK_PERFORMANCE, hz);
+	raw += fdiv;
+	assert(now() == t + 40U);
+	printf("Overclock %u MHz: plan, time base, idle steps and wake passed\n",
+	       (unsigned)cpu_clock_overclock_mhz());
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 2 && argv[1][0] == 'o')
+		return overclock(argc, argv);
 	raw = 0xfffffff0ULL;
 	assert(now() == raw);
 	locks = 1U; unsupported(); locks = 0x3fU;

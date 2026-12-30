@@ -7,6 +7,7 @@
 #include "adau_PARAM.h"
 #include "limiter_parameter.h"
 #include "zz_config.h"
+#include "cpu_clock.h"
 #include "xiicps.h"
 #include "xi2stx.h"
 #include "xi2srx.h"
@@ -799,6 +800,8 @@ static int audio_adau_load(int program_dsp) {
 	XIicPs_Config* i2c_config;
 	i2c_config = XIicPs_LookupConfig(IIC2_DEVICE_ID);
 	int status = XIicPs_CfgInitialize(&Iic2, i2c_config, i2c_config->BaseAddress);
+	/* SCL follows CPU_1x: keep it within the rate at an overclocked CPU. */
+	Iic2.Config.InputClockHz = cpu_clock_apb_hz(i2c_config->InputClockHz);
 	printf("[adau] XIicPs_CfgInitialize 2: %d\n", status);
 
 	/*

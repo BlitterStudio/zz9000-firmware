@@ -315,6 +315,9 @@ struct zz_config {
 	uint8_t cpu_clock_present;
 	uint16_t cpu_clock;             /* enum cpu_clock_policy; absent = auto */
 
+	uint8_t cpu_overclock_present;
+	uint16_t cpu_overclock;         /* MHz, 667..1100; absent = 667 MHz */
+
 	uint8_t z3_write_present;
 	uint8_t z3_write_invalid;       /* a zorro3_write line could not be used */
 	uint16_t z3_write;              /* enum zz_z3_write; zz_config_z3_write_boot() decides */
