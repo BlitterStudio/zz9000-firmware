@@ -1,29 +1,23 @@
 param(
-    [string]$VivadoRoot = 'D:\Xilinx\Vivado\2018.3'
+    [string]$VivadoRoot = 'D:\Xilinx\Vivado\2018.3',
+    [switch]$RestartSweep
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $rtl = Join-Path $repoRoot 'ZZ9000_proto.srcs\sources_1\new\audio_clock.v'
-$testbench = Join-Path $PSScriptRoot 'audio_clock_tb.sv'
-$receiverTestbench = Join-Path $PSScriptRoot 'audio_clock_i2s_rx_tb.sv'
-$receiverWrapper = Join-Path $repoRoot (
-    'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps\ip\' +
-    'zz9000_ps_i2s_receiver_0_0\synth\zz9000_ps_i2s_receiver_0_0.sv'
+$probe = Join-Path $repoRoot 'audio_capture_probe.v'
+$silence = Join-Path $repoRoot 'audio_capture_silence.v'
+$bdRoot = Join-Path $repoRoot 'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps'
+$receiverSources = @(
+    (Join-Path $repoRoot 'ip_repo\audio_formatter_v1_0\hdl\audio_formatter_v1_0_rfs.v'),
+    (Join-Path $bdRoot 'ipshared\7590\hdl\i2s_receiver_v1_0_rfs.sv'),
+    (Join-Path $bdRoot 'ip\zz9000_ps_i2s_receiver_0_0\synth\zz9000_ps_i2s_receiver_0_0.sv')
 )
-$receiverImplementation = Join-Path $repoRoot (
-    'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps\ipshared\' +
-    '7590\hdl\i2s_receiver_v1_0_rfs.sv'
-)
-$transmitterTestbench = Join-Path $PSScriptRoot 'audio_clock_i2s_tx_tb.sv'
-$transmitterWrapper = Join-Path $repoRoot (
-    'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps\ip\' +
-    'zz9000_ps_i2s_transmitter_0_0\synth\zz9000_ps_i2s_transmitter_0_0.sv'
-)
-$transmitterImplementation = Join-Path $repoRoot (
-    'ZZ9000_proto\ZZ9000_proto.srcs\sources_1\bd\zz9000_ps\ipshared\' +
-    '7b03\hdl\i2s_transmitter_v1_0_rfs.sv'
+$transmitterSources = @(
+    (Join-Path $bdRoot 'ipshared\7b03\hdl\i2s_transmitter_v1_0_rfs.sv'),
+    (Join-Path $bdRoot 'ip\zz9000_ps_i2s_transmitter_0_0\synth\zz9000_ps_i2s_transmitter_0_0.sv')
 )
 $vivadoGlobal = Join-Path $VivadoRoot 'data\verilog\src\glbl.v'
 $xvlog = Join-Path $VivadoRoot 'bin\xvlog.bat'
@@ -39,89 +33,67 @@ foreach ($tool in @($xvlog, $xelab, $xsim)) {
     }
 }
 
+function Build-Bench([string]$Top, [string[]]$Sources) {
+    $testbench = Join-Path $PSScriptRoot "$Top.sv"
+    & $xvlog -sv $rtl @Sources $testbench $vivadoGlobal
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Top xvlog failed with exit code $LASTEXITCODE"
+    }
+    & $xelab -L xpm -L unisims_ver $Top glbl -s "${Top}_sim"
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Top xelab failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Invoke-Bench([string]$Top, [string]$PassText, [string]$PlusArg) {
+    $arguments = @("${Top}_sim", '-runall')
+    if ($PlusArg) {
+        $arguments += @('--testplusarg', $PlusArg)
+    }
+    $output = & $xsim @arguments 2>&1
+    $output | ForEach-Object { Write-Output $_ }
+    $text = $output -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0 -or
+        $text -match '(?m)^(Fatal|Error):' -or
+        $text -notmatch [regex]::Escape($PassText)) {
+        throw "$Top $PlusArg xsim failed with exit code $LASTEXITCODE"
+    }
+}
+
 New-Item -ItemType Directory -Path $work | Out-Null
 
 try {
     Push-Location $work
 
-    & $xvlog -sv $rtl $testbench
-    if ($LASTEXITCODE -ne 0) {
-        throw "xvlog failed with exit code $LASTEXITCODE"
-    }
-
-    & $xelab -L unisims_ver audio_clock_tb -s audio_clock_tb_sim
-    if ($LASTEXITCODE -ne 0) {
-        throw "xelab failed with exit code $LASTEXITCODE"
-    }
-
-    $simOutput = & $xsim audio_clock_tb_sim -runall 2>&1
-    $simOutput | ForEach-Object { Write-Output $_ }
-    $simText = $simOutput -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or
-        $simText -match '(?m)^(Fatal|Error):' -or
-        $simText -notmatch 'audio_clock fixed TDM8 slot-0/1 bridge PASS') {
-        throw "xsim failed with exit code $LASTEXITCODE"
-    }
-
-    & $xvlog -sv $rtl $receiverImplementation $receiverWrapper `
-        $receiverTestbench $vivadoGlobal
-    if ($LASTEXITCODE -ne 0) {
-        throw "receiver integration xvlog failed with exit code $LASTEXITCODE"
-    }
-
-    & $xelab -L xpm -L unisims_ver audio_clock_i2s_rx_tb glbl `
-        -s audio_clock_i2s_rx_tb_sim
-    if ($LASTEXITCODE -ne 0) {
-        throw "receiver integration xelab failed with exit code $LASTEXITCODE"
-    }
-
-    $receiverOutput = & $xsim audio_clock_i2s_rx_tb_sim -runall 2>&1
-    $receiverOutput | ForEach-Object { Write-Output $_ }
-    $receiverText = $receiverOutput -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or
-        $receiverText -match '(?m)^(Fatal|Error):' -or
-        $receiverText -notmatch (
-            'audio_clock \+ Xilinx I2S receiver fixed TDM PASS')) {
-        throw "receiver integration xsim failed with exit code $LASTEXITCODE"
-    }
-    & $xvlog -sv $rtl $transmitterImplementation `
-        $transmitterWrapper $transmitterTestbench $vivadoGlobal
-    if ($LASTEXITCODE -ne 0) {
-        throw "LRCLK regeneration transmitter integration xvlog failed with exit code $LASTEXITCODE"
-    }
-
-    & $xelab -L xpm -L unisims_ver audio_clock_i2s_tx_tb glbl `
-        -s audio_clock_i2s_tx_regen_sim
-    if ($LASTEXITCODE -ne 0) {
-        throw "LRCLK regeneration transmitter integration xelab failed with exit code $LASTEXITCODE"
-    }
-
-    $disconnectedOutput = & cmd.exe /d /c (
-        "`"$xsim`" audio_clock_i2s_tx_regen_sim -runall --testplusarg `"DISCONNECT_TX_SCLK`""
-    ) 2>&1
-    $disconnectedOutput | ForEach-Object { Write-Output $_ }
-    $disconnectedText = $disconnectedOutput -join [Environment]::NewLine
-    if ($LASTEXITCODE -ne 0 -or
-        $disconnectedText -match '(?m)^(Fatal|Error):' -or
-        $disconnectedText -notmatch 'TX serial-clock disconnect reproduction PASS') {
-        throw "TX serial-clock disconnect reproduction failed with exit code $LASTEXITCODE"
-    }
-
-    foreach ($delay in @(0, 5, 20, 35, 40)) {
-        foreach ($skew in @(-0.4, 0.0, 0.4)) {
-            $transmitterOutput = & cmd.exe /d /c (
-                "`"$xsim`" audio_clock_i2s_tx_regen_sim -runall --testplusarg \`"LRCLK_DELAY_NS=$delay\`" --testplusarg \`"BCLK_SKEW_NS=$skew\`""
-            ) 2>&1
-            $transmitterOutput | ForEach-Object { Write-Output $_ }
-            $transmitterText = $transmitterOutput -join [Environment]::NewLine
-            if ($LASTEXITCODE -ne 0 -or
-                $transmitterText -match '(?m)^(Fatal|Error):' -or
-                $transmitterText -notmatch (
-                    'LRCLK regeneration boot-sequence PASS')) {
-                throw "LRCLK regeneration xsim failed at ${delay} ns / ${skew} ns skew with exit code $LASTEXITCODE"
-            }
+    if ($RestartSweep) {
+        Build-Bench 'audio_clock_i2s_rx_tb' ($receiverSources + $probe + $silence)
+        Invoke-Bench 'audio_clock_i2s_rx_tb' 'STEREO RX RESTART PASS' 'RESTART_SWEEP'
+        # Start each replay from the same phase. The last two returns
+        # straddle a silence deadline by one 25 MHz clock.
+        foreach ($tick in 21822, 21875, 21876) {
+            Invoke-Bench 'audio_clock_i2s_rx_tb' "RX handoff tick=$tick pairs=768" "HANDOFF_$tick"
         }
+        return
     }
+
+    Build-Bench 'audio_clock_tb' @()
+    Invoke-Bench 'audio_clock_tb' 'STEREO BRIDGE PASS'
+
+    Build-Bench 'audio_capture_probe_tb' @($probe)
+    Invoke-Bench 'audio_capture_probe_tb' 'AX CAPTURE PROBE PASS'
+
+    Build-Bench 'audio_capture_silence_tb' @($silence)
+    Invoke-Bench 'audio_capture_silence_tb' 'AX CAPTURE SILENCE PASS'
+
+    Build-Bench 'audio_clock_i2s_rx_tb' ($receiverSources + $probe + $silence)
+    Invoke-Bench 'audio_clock_i2s_rx_tb' 'STEREO RX PASS'
+
+    Build-Bench 'audio_clock_i2s_tx_tb' $transmitterSources
+    Invoke-Bench 'audio_clock_i2s_tx_tb' 'STEREO TX PASS'
+    Invoke-Bench 'audio_clock_i2s_tx_tb' `
+        'STEREO TX late-setup negative control PASS' 'LATE_SETUP'
+    Invoke-Bench 'audio_clock_i2s_tx_tb' `
+        'STEREO TX missing-clock negative control PASS' 'DISCONNECT_TX_SCLK'
 }
 finally {
     Pop-Location

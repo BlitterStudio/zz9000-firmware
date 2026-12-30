@@ -41,6 +41,30 @@ static void pump_scene(void)
 		;
 }
 
+/* The firmware's recovery loop after it has reloaded the DSP: one
+ * replay step per main-loop pass until the terminal outcome. */
+static int replay_scene(void)
+{
+	int guard = 0;
+	int rc;
+
+	audio_scene_reload_begin();
+	while ((rc = audio_scene_reload_step()) == 0 && ++guard < 1000)
+		;
+	return rc;
+}
+
+static int reload_scene(void)
+{
+	int rc;
+
+	if (audio_scene_reload_claim() != 0)
+		return -2;
+	rc = replay_scene();
+	audio_scene_reload_release();
+	return rc;
+}
+
 
 
 int audio_adau_set_lpf_params(int f0)
@@ -596,7 +620,7 @@ static void test_scene_alone_clamps(void)
 		"stored scene definition unchanged by the clamp", NULL);
 	/* #195: a runtime DSP reload replays this clamping scene; the
 	 * replay is not a new reduction the client should see. */
-	check(audio_scene_reapply_after_dsp_reload() == 0 &&
+	check(reload_scene() == 1 &&
 		audio_scene_gain_reduction_events() == 1,
 		"runtime reload replays the clamp without a new event",
 		fmt("events=%lu",
@@ -1006,14 +1030,15 @@ static void test_trim_lifecycle(void)
 /*
  * #195: the ADAU1701 is reset at runtime (no Amiga reset) and the
  * firmware reloads it. Owners are still live, so unlike the warm-reset
- * apply the reapply keeps their trims and replays the whole scene onto
- * the fresh DSP. It refuses while a commit is in flight.
+ * apply the replay keeps their trims and staged edits and replays the
+ * whole scene onto the fresh DSP, one setter call per step. The reload
+ * cannot be claimed while a commit is in flight.
  */
 static void test_runtime_dsp_reload_keeps_trims(void)
 {
 	struct audio_scene_trim_result result;
 	int kind = 0, a = 0, b = 0;
-	int i, ok, base;
+	int i, ok, rc;
 
 	audio_scene_init();
 	check(audio_scene_set_calibration(128, 128) == 0,
@@ -1033,41 +1058,135 @@ static void test_runtime_dsp_reload_keeps_trims(void)
 	audio_scene_select(1);
 	clear_writes();
 	check(!audio_scene_quiescent() &&
-		audio_scene_reapply_after_dsp_reload() == -1 &&
+		audio_scene_reload_claim() == -1 &&
 		write_count == 0,
 		"reload refused while a commit is in flight",
 		fmt("writes=%d", write_count));
 	pump_scene();
 	audio_scene_select(0);
 	pump_scene();
+	check(audio_scene_stage_param(0, SDK_AUDIO_SCENE_PARAM_PAN, 60) == 0,
+		"reload: uncommitted edit staged", NULL);
 
-	/* audio_adau_init(1) leaves the power-on mixer. Simulated here. */
+	/* A load alone is not enough to resume playback. If restoring a
+	 * band fails the output stays muted and the claim is kept, so the
+	 * next load replays the full scene again. */
 	clear_writes();
-	audio_adau_set_lpf_params(23900);
-	audio_adau_set_mixer_vol(AUDIO_SCENE_DEFAULT_BASELINE_PAULA,
-		AUDIO_SCENE_DEFAULT_BASELINE_AX);
-	check(audio_scene_quiescent() &&
-		audio_scene_reapply_after_dsp_reload() == 0,
-		"reapply after runtime DSP reload succeeds", NULL);
-	base = 2;
-	ok = write_count == base + 16 &&
-		log_at(base, &kind, &a, &b) && kind == WRITE_VOLPAN && a == 0;
-	ok = ok && log_at(base + 1, &kind, &a, &b) && kind == WRITE_LPF;
-	for (i = 0; ok && i < AUDIO_SCENE_EQ_BANDS; i++)
-		ok = log_at(base + 2 + i, &kind, &a, &b) && kind == WRITE_EQ &&
-			a == i;
-	ok = ok && log_at(base + 12, &kind, &a, &b) && kind == WRITE_PREF;
-	ok = ok && log_at(base + 13, &kind, &a, &b) &&
-		kind == WRITE_MIXER && a == 108 && b == 108;
-	ok = ok && log_at(base + 14, &kind, &a, &b) && kind == WRITE_SEP &&
-		a == AUDIO_SCENE_DEFAULT_SEPARATION;
-	ok = ok && log_at(base + 15, &kind, &a, &b) && kind == WRITE_VOLPAN;
+	check(audio_scene_reload_claim() == 0, "reload claimed", NULL);
+	fail_eq_band = 3;
+	check(replay_scene() == -1 &&
+		!last_write(WRITE_VOLPAN_SIDE0, &a, &b) &&
+		!last_write(WRITE_VOLPAN_SIDE1, &a, &b),
+		"failed replay reports failure without unmuting", NULL);
+	check(audio_scene_reload_claim() == -1 &&
+		audio_scene_reload_claimed(),
+		"the claim is exclusive and survives a failed replay", NULL);
+	fail_lpf_substep = 3;
+	check(replay_scene() == -1,
+		"failed LPF group returns for reset instead of relatching", NULL);
+	fail_sep_substep = 2;
+	check(replay_scene() == -1,
+		"failed separation returns for reset instead of relatching", NULL);
+	fail_volpan_restore = 1;
+	check(replay_scene() == -1, "failed volume restore reported", NULL);
+	fail_volpan_restore = 0;
+
+	clear_writes();
+	audio_scene_reload_begin();
+	check(!audio_scene_poll() && write_count == 0,
+		"begin and the service-loop poll cannot write during a claim",
+		fmt("writes=%d", write_count));
+	do {
+		int before = write_count;
+		rc = audio_scene_reload_step();
+		check(write_count == before + 1,
+			"each replay step issues one safeload substep",
+			fmt("rc=%d writes=%d", rc, write_count - before));
+	} while (rc == 0 && write_count < WRITE_LOG_MAX);
+	audio_scene_reload_release();
+	ok = rc == 1 && log_at(0, &kind, &a, &b) && kind == WRITE_LPF_SUB;
+	for (i = 0; ok && i < AUDIO_SCENE_EQ_BANDS; i++) {
+		for (int sub = 0; ok && sub <= 10; sub++)
+			ok = log_at(11 + 11 * i + sub, &kind, &a, &b) &&
+				kind == WRITE_EQ_SUB && a == i && b == sub;
+	}
+	ok = ok && last_write(WRITE_PREF, &a, &b) &&
+		last_write(WRITE_MIXER_P, &a, &b) && a == 108 &&
+		last_write(WRITE_MIXER_A, &a, &b) && a == 108 &&
+		last_write(WRITE_SEP_SUB, &a, &b) &&
+		a == AUDIO_SCENE_DEFAULT_SEPARATION && b == 8 &&
+		last_write(WRITE_VOLPAN_SIDE0, &a, &b) && a != 0 && b == 50 &&
+		log_at(write_count - 1, &kind, &a, &b) &&
+		kind == WRITE_VOLPAN_SIDE1 && a != 0 && b == 50;
 	check(ok, "reload replays the full scene with the owner trim kept",
 		fmt("writes=%d", write_count));
 	audio_scene_trim_release(AUDIO_SCENE_OWNER_SDK);
 	check(last_write(WRITE_MIXER, &a, &b) && a == 128 && b == 128,
 		"owner trim still releasable after reload",
 		fmt("v1=%d v2=%d", a, b));
+	check(audio_scene_commit_staged(0) == 0,
+		"edit staged before the reload still commits", NULL);
+	pump_scene();
+	check(last_write(WRITE_VOLPAN_SIDE1, &a, &b) && b == 60,
+		"staged pan lands after the reload", fmt("pan=%d", b));
+
+	/* A host reset cancels a replay part way: nothing keeps stepping
+	 * it, and the reset apply takes over. */
+	check(audio_scene_reload_claim() == 0, "claim before reset", NULL);
+	audio_scene_reload_begin();
+	check(audio_scene_reload_step() == 0, "replay in flight", NULL);
+	audio_scene_reload_release();
+	clear_writes();
+	check(!audio_scene_poll() && write_count == 0 &&
+		audio_scene_quiescent() && !audio_scene_reload_claimed(),
+		"release cancels the replay and drops the claim",
+		fmt("writes=%d", write_count));
+	check(audio_scene_apply_after_dsp_init() == 0 && write_count == 16,
+		"reset apply runs after a cancelled reload",
+		fmt("writes=%d", write_count));
+
+	check(audio_scene_reload_claim() == 0, "claim held into reset", NULL);
+	audio_scene_reload_begin();
+	check(audio_scene_reload_step() == 0, "replay in flight again", NULL);
+	clear_writes();
+	check(audio_scene_apply_after_dsp_init() == 0 && write_count == 16 &&
+		!audio_scene_reload_claimed(),
+		"reset apply supersedes a held reload claim",
+		fmt("writes=%d", write_count));
+}
+
+/*
+ * An Amiga reset whose DSP init fails: the dead sessions' trim, commit,
+ * queued save and staged edits are dropped without DSP traffic, and the
+ * later reload replays only what survives a reset.
+ */
+static void test_failed_warm_init_drops_session_state(void)
+{
+	struct audio_scene_trim_result result;
+	int a = -1, b = -1;
+
+	audio_scene_init();
+	install_legacy_mixer();
+	check(audio_scene_trim_submit(AUDIO_SCENE_OWNER_SDK, -20, -20,
+			&result) == 0, "warm init: owner trim held", NULL);
+	check(audio_scene_select(1) == 0 &&
+		audio_scene_save_start(1) == AUDIO_SCENE_SAVE_QUEUED &&
+		audio_scene_stage_param(0, SDK_AUDIO_SCENE_PARAM_BASELINE,
+			SDK_AUDIO_BALANCE_PACK(10, 10)) == 0,
+		"warm init: commit, save and staged baseline pending", NULL);
+
+	clear_writes();
+	audio_scene_reset_for_dsp_init();
+	check(write_count == 0 && !audio_scene_poll() && write_count == 0 &&
+		audio_scene_quiescent() &&
+		audio_scene_save_status() == AUDIO_SCENE_SAVE_IO_ERROR,
+		"reset cleanup drops pending work without DSP writes",
+		fmt("writes=%d save=%d", write_count,
+			audio_scene_save_status()));
+	check(reload_scene() == 1 &&
+		last_write(WRITE_MIXER_P, &a, &b) && a == 128 &&
+		last_write(WRITE_MIXER_A, &a, &b) && a == 64,
+		"later reload replays without the dead owner's trim", NULL);
 }
 
 /*
@@ -1789,8 +1908,8 @@ static void test_fast_commit_failure_keeps_diff(void)
  * Stereo separation (issue #255): an operator setting like the
  * baseline. A staged commit runs the differential machine and writes
  * only the four-word crossfeed group (nine safeload substeps); a
- * full commit (boot, reload) writes the live value directly after the
- * mixer; a failed machine restores the live value and keeps the
+ * boot commit writes it directly, while a runtime reload uses the
+ * same safeload group as a live edit. A failed edit keeps the
  * staged one for the retry.
  */
 static void test_separation(void)
@@ -1849,13 +1968,11 @@ static void test_separation(void)
 		fmt("writes=%d sep=%u", write_count, audio_scene_separation()));
 
 	clear_writes();
-	check(audio_scene_quiescent() &&
-		audio_scene_reapply_after_dsp_reload() == 0,
-		"reapply after DSP reload", NULL);
-	ok = last_write(WRITE_SEP, &a, &b) && a == 0 &&
-		count_writes(WRITE_SEP) == 1 && count_writes(WRITE_SEP_SUB) == 0;
-	check(ok, "reload writes the configured separation directly",
-		fmt("sep writes=%d", count_writes(WRITE_SEP)));
+	check(reload_scene() == 1, "replay after DSP reload", NULL);
+	ok = last_write(WRITE_SEP_SUB, &a, &b) && a == 0 && b == 8 &&
+		count_writes(WRITE_SEP_SUB) == 9 && count_writes(WRITE_SEP) == 0;
+	check(ok, "reload safeloads the configured separation",
+		fmt("sep substeps=%d", count_writes(WRITE_SEP_SUB)));
 
 	check(audio_scene_stage_param(0, SDK_AUDIO_SCENE_PARAM_SEPARATION,
 		30) == 0, "stage 30 before a failing commit", NULL);
@@ -2040,6 +2157,7 @@ int main(void)
 	test_boot_apply_order();
 	test_trim_lifecycle();
 	test_runtime_dsp_reload_keeps_trims();
+	test_failed_warm_init_drops_session_state();
 	test_trim_write_failure_is_transactional();
 	test_commit_failure_keeps_staging();
 	test_apply_failure_restores_volume();

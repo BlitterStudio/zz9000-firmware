@@ -705,6 +705,50 @@ static void test_save_no_file_uses_legacy_fallback(void)
 		"no-file output keeps the previous serializer form", NULL);
 }
 
+/* A scene save keeps the owner's hdmi_audio choice, and does not add the
+ * key to a file that never had it: both when it splices into the live file
+ * and when it has to regenerate a missing one from the parsed state. */
+static void test_save_keeps_hdmi_audio_choice(void)
+{
+	static const struct {
+		const char *boot;
+		uint16_t present;
+		uint16_t value;
+	} cases[] = {
+		{ "int2 = on\n", 0, 0 },
+		{ "int2 = on\nhdmi_audio = off\n", 1, 0 },
+		{ "int2 = on\nhdmi_audio = on\n", 1, 1 },
+	};
+
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		for (int live = 0; live < 2; live++) {
+			const char *saved;
+			uint16_t present = 2, value;
+
+			mock_fs_reset();
+			if (live)
+				mock_fs_set_file("0:/ZZ9000.CFG", cases[i].boot);
+			parse_str(cases[i].boot);
+			audio_scene_init();
+			check(save_scene_sync(0) == AUDIO_SCENE_SAVE_OK,
+				"hdmi_audio save succeeds",
+				fmt("case=%u live=%d", i, live));
+			saved = mock_fs_file("0:/ZZ9000.CFG");
+			if (!saved)
+				continue;
+			parse_str(saved);
+			value = zz_config_query(ZZ_CONFIG_KEY_HDMI_AUDIO,
+				&present);
+			check(present == cases[i].present &&
+				value == cases[i].value &&
+				zz_config_get()->int2 == 1,
+				"saved file keeps the hdmi_audio choice",
+				fmt("case=%u live=%d present=%u value=%u", i,
+					live, present, value));
+		}
+	}
+}
+
 /* Every videocap_profile name must regenerate canonically. */
 static void test_save_regenerates_every_profile_name(void)
 {
@@ -1214,6 +1258,7 @@ int main(void)
 	test_repeated_saves_keep_one_separation_key();
 	test_save_live_file_limit();
 	test_save_no_file_uses_legacy_fallback();
+	test_save_keeps_hdmi_audio_choice();
 	test_save_regenerates_every_profile_name();
 	test_save_budget();
 	test_save_midwrite_failure();

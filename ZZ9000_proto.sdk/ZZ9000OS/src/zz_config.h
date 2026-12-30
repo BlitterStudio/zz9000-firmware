@@ -168,6 +168,10 @@ enum zz_config_key {
 	 * write paths (MNTZORRO_CAP_Z3_WRITE_PATHS); REG_ZZ_Z3_WRITE changes
 	 * the level and the file key zorro3_write sets it at boot. */
 	ZZ_CONFIG_KEY_Z3_WRITE = 50,
+	/* The file's hdmi_audio: 0=off 1=on, absent when the file does not
+	 * set it. This is the requested setting, not whether the card is
+	 * sending HDMI audio. */
+	ZZ_CONFIG_KEY_HDMI_AUDIO = 51,
 	ZZ_CONFIG_KEY_NUM
 };
 
@@ -308,6 +312,9 @@ struct zz_config {
 
 	uint8_t video_overlay_present;
 	uint16_t video_overlay;         /* 0-1, informational (drivers query it) */
+
+	uint8_t hdmi_audio_present;
+	uint16_t hdmi_audio;            /* 0-1; absent = off */
 
 	uint8_t rasterix_clock_present;
 	uint16_t rasterix_clock;        /* 0=auto 1=always on */
