@@ -61,6 +61,7 @@ struct TestCall {
   unsigned char completed;
   unsigned char cancelled;
   unsigned char signaled;
+  unsigned char busy_armed;
   unsigned char tick_armed;
   uint32_t tick_micros;
   unsigned int writes;
@@ -85,6 +86,7 @@ struct TestState {
   int completion_pending;
   struct ReapWorld reap;
   uint32_t last_wait_mask;
+  uint32_t pending_signals;
   int stop_requested;
   int irq_completion_waiting;
   int dispatcher_signal_pending;
@@ -285,6 +287,11 @@ static uint32_t mock_wait_block(void *opaque, uint32_t signal_mask)
   int status;
 
   test_state->last_wait_mask = signal_mask;
+  if (test_state->pending_signals & signal_mask) {
+    uint32_t ready = test_state->pending_signals & signal_mask;
+    test_state->pending_signals &= ~ready;
+    return ready;
+  }
   if (test_state->clocked) {
     test_state->now_micros += call->tick_micros;
     return 4U;
@@ -445,12 +452,18 @@ struct FakeNode {
 #define ZZ9K_LIB_SYNC_CALL_WAIT(record) zz9k_lib_sync_call_wait_step(record)
 #define ZZ9K_LIB_SYNC_CALL_SIGNAL(task, signal_mask) \
   mock_signal(task, signal_mask)
-#define ZZ9K_LIB_SYNC_WAIT_BUSY_AVAILABLE(record) 0
-#define ZZ9K_LIB_SYNC_WAIT_BUSY_DONE(record) 1
+#define ZZ9K_LIB_SYNC_WAIT_BUSY_AVAILABLE(record) 1
+#define ZZ9K_LIB_SYNC_WAIT_BUSY_DONE(record) \
+  (!((struct TestCall *)(record))->busy_armed)
 #define ZZ9K_LIB_SYNC_WAIT_MARK_BUSY_DONE(record) do { } while (0)
 #define ZZ9K_LIB_SYNC_WAIT_START_BUSY(record, micros) do { } while (0)
 #define ZZ9K_LIB_SYNC_WAIT_BUSY_EXPIRED(record) 1
-#define ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY(record) do { } while (0)
+/* WaitIO removes a completed reply but can leave the port bit set. */
+#define ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY(record) do { \
+  ((struct TestCall *)(record))->busy_armed = 0U; \
+  test_state->pending_signals |= ZZ9K_LIB_SYNC_WAIT_TICK_MASK(record); \
+} while (0)
+#define ZZ9K_LIB_SYNC_WAIT_CLEAR(mask) (test_state->pending_signals &= ~(mask))
 #define ZZ9K_LIB_SYNC_WAIT_TIMEOUT_ZERO(record) 0
 #define ZZ9K_LIB_SYNC_WAIT_TIMERS_AVAILABLE(record) 1
 #define ZZ9K_LIB_SYNC_WAIT_TICK_ARMED(record) \
@@ -495,6 +508,7 @@ struct FakeNode {
 #undef ZZ9K_LIB_SYNC_WAIT_START_BUSY
 #undef ZZ9K_LIB_SYNC_WAIT_BUSY_EXPIRED
 #undef ZZ9K_LIB_SYNC_WAIT_FINISH_BUSY
+#undef ZZ9K_LIB_SYNC_WAIT_CLEAR
 #undef ZZ9K_LIB_SYNC_WAIT_TIMEOUT_ZERO
 #undef ZZ9K_LIB_SYNC_WAIT_TIMERS_AVAILABLE
 #undef ZZ9K_LIB_SYNC_WAIT_TICK_ARMED
@@ -546,6 +560,21 @@ static void test_concurrent_waiters_route_and_wake_owners(void)
          "slow caller held the transport lock across the second submit");
   expect(state.transport_lock.owner == TEST_OWNER_NONE,
          "synchronous callers retained the transport lock");
+}
+
+static void test_busy_expiry_preserves_owner_wake_without_reaping_new_tick(void)
+{
+  struct TestState state;
+
+  init_state(&state);
+  state.first.busy_armed = 1U;
+  state.pending_signals = 1U | 8U; /* owner completion and Ctrl-C */
+  expect(zz9k_lib_sync_call_wait_step(&state.first) == ZZ9K_STATUS_OK,
+         "busy timer cleanup lost the owner wake");
+  expect(state.first.tick_armed,
+         "stale busy timer signal made the owner wait for an unfinished tick");
+  expect(state.pending_signals == 8U,
+         "busy timer cleanup consumed the caller's break signal");
 }
 
 static void test_late_completion_self_drains_on_tick(void)
@@ -1171,6 +1200,7 @@ int main(void)
   test_concurrent_waiters_route_and_wake_owners();
   test_timeout_abandons_pending_record();
   test_break_signal_remains_pending();
+  test_busy_expiry_preserves_owner_wake_without_reaping_new_tick();
   test_late_completion_self_drains_on_tick();
   test_late_reply_is_found_within_a_short_tick();
   test_slow_sync_call_asks_for_the_dispatcher_once_per_wait();
