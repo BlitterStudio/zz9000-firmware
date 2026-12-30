@@ -135,6 +135,11 @@ typedef struct ZZ9KMediaClock {
  * confirm a write by the policy bits.
  */
 #define ZZ9K_CFG_KEY_CPU_CLOCK            48U
+/* Query only: the working clock in MHz while the card runs the
+ * cpu_overclock plan of ZZ9000.CFG (683..1100), 0 at the 667 MHz boot
+ * clock. Present on firmware that reads the cpu_overclock key. Only the
+ * file changes it, at the next cold boot. */
+#define ZZ9K_CFG_KEY_CPU_OVERCLOCK        52U
 #define ZZ9K_REG_CPU_CLOCK                0x013cU
 #define ZZ9K_CPU_CLOCK_AUTO               0U
 #define ZZ9K_CPU_CLOCK_PERFORMANCE        1U

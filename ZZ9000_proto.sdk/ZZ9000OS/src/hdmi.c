@@ -1,5 +1,6 @@
 #include "xiicps.h"
 #include "hdmi.h"
+#include "cpu_clock.h"
 #include "interrupt.h"
 #include <stdio.h>
 #include <sleep.h>
@@ -296,6 +297,8 @@ static void hdmi_ctrl_initialize(void) {
 	config = XIicPs_LookupConfig(IIC_DEVICE_ID);
 	int status = XIicPs_CfgInitialize(&Iic, config, config->BaseAddress);
 	//printf("XIicPs_CfgInitialize: %d\n", status);
+	/* SCL follows CPU_1x: keep it within the rate at an overclocked CPU. */
+	Iic.Config.InputClockHz = cpu_clock_apb_hz(config->InputClockHz);
 	usleep(10000);
 	//printf("XIicPs is ready: %lx\n", Iic.IsReady);
 

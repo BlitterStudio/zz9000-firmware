@@ -326,18 +326,24 @@ The key reports the running card, with or without a `cpu_clock` line in
 `ZZ9000.CFG`. Read it at every status refresh. Status polling does not count
 as activity, so it does not keep Auto at the higher speed.
 
+Read key 52 (`ZZ9K_CFG_KEY_CPU_OVERCLOCK`) the same way. Its flag is set on
+firmware that reads [`cpu_overclock`](configuration.md#arm-cpu-overclock)
+at cold boot. A non-zero value gives the working clock in MHz, even while
+the CPU runs at a lower speed. If the key is absent or zero, the working
+clock defaults to 667 MHz. Use key 48 to check the current speed and policy:
+
 | Bits | Meaning |
 |---|---|
 | 1:0 | Policy: 0 Auto, 1 Performance, 2 Power saving |
-| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at 667 MHz |
+| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at the working clock |
 | 3 | 1 while the CPU runs at 400 MHz |
 | 15:4 | Reserved; ignore them |
 
-Auto runs at 667 MHz while the card is working. It drops to 500 MHz after a
+Auto uses the working clock while busy. It drops to 500 MHz after a
 500 ms quiet period, and to 400 MHz once the card has been quiet for 5
-seconds in total. Work brings the CPU back to 667 MHz; from 400 MHz it goes
-by way of 500 MHz. Performance stays at 667 MHz and Power saving at
-500 MHz.
+seconds in total. Work restores the working clock, passing through 500 MHz
+when waking from 400 MHz. Performance keeps the working clock. Power
+saving keeps the CPU at 500 MHz even under load.
 
 The 400 MHz step needs a compatible clock setup on the board. Without one,
 Auto uses 667 and 500 MHz only. If the PLL fails to lock while the firmware

@@ -7,6 +7,7 @@
 #include "adau_PARAM.h"
 #include "limiter_parameter.h"
 #include "zz_config.h"
+#include "cpu_clock.h"
 #include "xiicps.h"
 #include "iicps_trace.h"
 #include "xi2stx.h"
@@ -216,8 +217,11 @@ static int adau_load_bus_open(void)
 	XIicPs_Config *config = XIicPs_LookupConfig(IIC2_DEVICE_ID);
 	int status = XIicPs_CfgInitialize(&Iic2, config, config->BaseAddress);
 
-	if (status == 0)
+	if (status == 0) {
+		/* Size both SCL dividers for the fastest CPU_1x clock. */
+		Iic2.Config.InputClockHz = cpu_clock_apb_hz(config->InputClockHz);
 		status = XIicPs_SelfTest(&Iic2);
+	}
 	if (status == 0)
 		status = adau_load_bus_normal();
 	if (status != 0)

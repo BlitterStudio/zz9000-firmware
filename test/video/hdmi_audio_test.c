@@ -56,6 +56,7 @@ s32 XIicPs_CfgInitialize(XIicPs *instance, XIicPs_Config *config, u32 address)
 	(void)instance; (void)config; (void)address;
 	return XST_SUCCESS;
 }
+uint32_t cpu_clock_apb_hz(uint32_t boot_hz) { return boot_hz; }
 s32 XIicPs_BusIsBusy(XIicPs *instance) { (void)instance; return bus_busy; }
 s32 XIicPs_SelfTest(XIicPs *instance) { (void)instance; return XST_SUCCESS; }
 s32 XIicPs_SetSClk(XIicPs *instance, u32 rate)

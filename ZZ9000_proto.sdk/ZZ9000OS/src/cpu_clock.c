@@ -35,19 +35,37 @@
 
 _Static_assert(COUNTS_PER_SECOND == 333333343U, "check the PS clock plan");
 
-/* Extra logical thirds per raw timer tick: 1, 4/3 and 5/3 BSP ticks.
- * Only the middle rate uses the I/O PLL. */
-enum rate { FULL = 0, IDLE = 1, DEEP = 2 };
-static enum rate arm_rate;
+/* ARM PLL multipliers of the 33.33 MHz reference; the CPU runs at half the
+ * PLL. 40 is the FSBL plan (667 MHz), 24 deep idle (400 MHz). The overclock
+ * key asks for 41..66 (683..1100 MHz); UG585 table 25-6 ends at 66. */
+#define BOOT_FDIV     40U
+#define DEEP_FDIV     24U
+#define MAX_FDIV      66U
+
+/* FULL, IDLE and DEEP: extra logical thirds per raw timer tick (1, 4/3 and
+ * 5/3 BSP ticks). Only IDLE uses the I/O PLL. TURBO is the overclocked ARM
+ * PLL: its timer runs faster than the BSP rate, so logical time is the raw
+ * time since the epoch start scaled by 40/multiplier. */
+enum rate { FULL = 0, IDLE = 1, DEEP = 2, TURBO = 3 };
+static uint32_t pll_fdiv = BOOT_FDIV; /* what the ARM PLL is programmed to */
+static uint32_t turbo_fdiv;           /* 0: no overclock */
+static uint32_t turbo_hz;             /* private timer rate at TURBO */
 static int deep_allowed, relocking;
 static uint64_t lock_start;
 static struct {
 	uint32_t sequence;
 	uint32_t rate;
 	uint32_t carry;
-	uint64_t offset;
+	uint32_t mul;    /* TURBO: ceil(2^32 * 40 / multiplier), set before use */
+	uint64_t offset; /* TURBO: logical time at start; else added to raw */
 	uint64_t start;
 } epoch __attribute__((aligned(32)));
+
+/* floor(ticks * mul / 2^32) without a 64-bit division. */
+static inline uint64_t scale_ticks(uint64_t ticks, uint32_t mul)
+{
+	return (ticks >> 32) * mul + (((ticks & 0xffffffffU) * mul) >> 32);
+}
 
 /* The bootloader starts at full speed. Applying Auto starts the idle timer. */
 static uint32_t policy = CPU_CLOCK_PERFORMANCE;
@@ -72,9 +90,13 @@ void __wrap_XTime_GetTime(XTime *ticks)
 		uint32_t rate = seq ? __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED) : FULL;
 		uint64_t start = rate ? __atomic_load_n(&epoch.start, __ATOMIC_RELAXED) : 0;
 		uint32_t carry = rate ? __atomic_load_n(&epoch.carry, __ATOMIC_RELAXED) : 0;
+		uint32_t mul = rate == TURBO ? __atomic_load_n(&epoch.mul, __ATOMIC_RELAXED) : 0;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&epoch.sequence, __ATOMIC_RELAXED) == seq) {
-			*ticks = raw + offset + (rate ? ((raw - start) * rate + carry) / 3U : 0);
+			if (rate == TURBO)
+				*ticks = offset + scale_ticks(raw - start, mul);
+			else
+				*ticks = raw + offset + (rate ? ((raw - start) * rate + carry) / 3U : 0);
 			return;
 		}
 	}
@@ -83,20 +105,60 @@ void __wrap_XTime_GetTime(XTime *ticks)
 uint32_t cpu_clock_timer_hz(void)
 {
 	uint32_t rate = __atomic_load_n(&epoch.rate, __ATOMIC_ACQUIRE);
-	return rate == DEEP ? 200000000U : rate == IDLE ? 250000000U : COUNTS_PER_SECOND;
+	return rate == TURBO ? turbo_hz : rate == DEEP ? 200000000U :
+	       rate == IDLE ? 250000000U : COUNTS_PER_SECOND;
 }
 
-/* UG585 table 25-6: FDIV 40 (FSBL, 1333 MHz) and 24 (800 MHz).
+static enum rate top_rate(void)
+{
+	return turbo_fdiv ? TURBO : FULL;
+}
+
+static uint32_t top_fdiv(void)
+{
+	return turbo_fdiv ? turbo_fdiv : BOOT_FDIV;
+}
+
+uint32_t cpu_clock_set_overclock(uint32_t mhz)
+{
+	/* 50/3 MHz per multiplier step, rounded to the nearest step. */
+	uint32_t fdiv = mhz <= 2000U ? (mhz * 3U + 25U) / 50U : 0U;
+
+	if (fdiv <= BOOT_FDIV || fdiv > MAX_FDIV || pll_fdiv != BOOT_FDIV ||
+	    __atomic_load_n(&epoch.sequence, __ATOMIC_RELAXED)) {
+		/* Not once the clock has moved: readers take mul without a lock. */
+		return cpu_clock_overclock_mhz();
+	}
+	turbo_fdiv = fdiv;
+	turbo_hz = (uint32_t)((uint64_t)COUNTS_PER_SECOND * fdiv / BOOT_FDIV);
+	/* Rounded up: whole multiples of the multiplier scale exactly. */
+	epoch.mul = (uint32_t)((((uint64_t)BOOT_FDIV << 32) + fdiv - 1U) / fdiv);
+	return cpu_clock_overclock_mhz();
+}
+
+uint32_t cpu_clock_overclock_mhz(void)
+{
+	return turbo_fdiv ? (turbo_fdiv * 50U + 1U) / 3U : 0U;
+}
+
+uint32_t cpu_clock_apb_hz(uint32_t boot_hz)
+{
+	return (uint32_t)((uint64_t)boot_hz * top_fdiv() / BOOT_FDIV);
+}
+
+/* UG585 table 25-6: FDIV 40 (FSBL, 1333 MHz), 24 (800 MHz), and the two
+ * rows above 40: 41..47 and 48..66 (up to 2200 MHz).
  * CFG fields are LOCK_CNT, PLL_CP and PLL_RES. CPU divider stays at 2,
  * so even in deep idle CPU_1x is 66.7 MHz, above the 60 MHz ULPI clock. */
-static uint32_t arm_cfg(enum rate rate)
+static uint32_t arm_cfg(uint32_t fdiv)
 {
-	return rate == DEEP ? 0x001902c0U : 0x000fa220U;
+	return fdiv == DEEP_FDIV ? 0x001902c0U : fdiv <= BOOT_FDIV ? 0x000fa220U :
+	       fdiv <= 47U ? 0x000fa3c0U : 0x000fa240U;
 }
 
-static uint32_t arm_div(enum rate rate)
+static uint32_t arm_div(uint32_t fdiv)
 {
-	return (rate == DEEP ? 24U : 40U) << 12;
+	return fdiv << 12;
 }
 
 static int clock_plan_valid(uint32_t clk)
@@ -104,7 +166,7 @@ static int clock_plan_valid(uint32_t clk)
 	return (clk & 0x3f00U) == CLOCK_DIV2 &&
 	       (Xil_In32(CLK_621_TRUE) & 1U) &&
 	       (Xil_In32(PLL_STATUS) & 5U) == 5U &&
-	       (Xil_In32(ARM_PLL_CTRL) & PLL_CONFIG) == arm_div(arm_rate) &&
+	       (Xil_In32(ARM_PLL_CTRL) & PLL_CONFIG) == arm_div(pll_fdiv) &&
 	       (Xil_In32(IO_PLL_CTRL) & PLL_CONFIG) == (30U << 12);
 }
 
@@ -126,17 +188,18 @@ static int arm_pll_private(void)
 
 /* Called only on I/O PLL / 2. Follow the FSBL programming sequence and
  * leave the unused PLL bypassed while the main loop services requests. */
-static void start_relock(enum rate target)
+static void start_relock(uint32_t target)
 {
 	uint32_t irq = smp_local_irq_save();
 	uint32_t clk = Xil_In32(ARM_CLK_CTRL);
 	uint32_t cfg = Xil_In32(ARM_PLL_CFG);
 	if ((clk & CLK_SOURCE) != SOURCE_IO || !clock_plan_valid(clk)) {
 		supported = 0;
-	} else if ((cfg & PLL_CFG_MASK) != arm_cfg(arm_rate) || !arm_pll_private()) {
+	} else if ((cfg & PLL_CFG_MASK) != arm_cfg(pll_fdiv) || !arm_pll_private()) {
 		/* Keep the original two speeds on other clock plans. */
 		deep_allowed = 0;
-		if (arm_rate != FULL)
+		turbo_fdiv = 0;
+		if (pll_fdiv != BOOT_FDIV)
 			supported = 0;
 	} else {
 		uint32_t ctrl = (Xil_In32(ARM_PLL_CTRL) & ~0x7f000U) | arm_div(target);
@@ -149,7 +212,7 @@ static void start_relock(enum rate target)
 		Xil_Out32(ARM_PLL_CTRL, ctrl | PLL_BYPASS);
 		dsb();
 		Xil_Out32(SLCR_LOCK, 0x767bU);
-		arm_rate = target;
+		pll_fdiv = target;
 		__wrap_XTime_GetTime(&lock_start);
 		relocking = 1;
 	}
@@ -163,8 +226,8 @@ static void finish_relock(void)
 	uint32_t clk = Xil_In32(ARM_CLK_CTRL);
 	/* Never switch to a failed PLL. Leave the CPU on I/O until reboot. */
 	if ((clk & CLK_SOURCE) != SOURCE_IO || !(Xil_In32(PLL_STATUS) & 1U) ||
-	    (ctrl & PLL_CONFIG) != (arm_div(arm_rate) | PLL_BYPASS) ||
-	    (Xil_In32(ARM_PLL_CFG) & PLL_CFG_MASK) != arm_cfg(arm_rate)) {
+	    (ctrl & PLL_CONFIG) != (arm_div(pll_fdiv) | PLL_BYPASS) ||
+	    (Xil_In32(ARM_PLL_CFG) & PLL_CFG_MASK) != arm_cfg(pll_fdiv)) {
 		supported = 0;
 	} else {
 		Xil_Out32(SLCR_UNLOCK, 0xdf0dU);
@@ -210,10 +273,19 @@ static void select_source(enum rate target)
 		supported = 0;
 	} else {
 		uint64_t elapsed = raw - __atomic_load_n(&epoch.start, __ATOMIC_RELAXED);
-		uint64_t thirds = elapsed * old + __atomic_load_n(&epoch.carry, __ATOMIC_RELAXED);
 		uint64_t offset = __atomic_load_n(&epoch.offset, __ATOMIC_RELAXED);
-		__atomic_store_n(&epoch.offset, offset + thirds / 3U, __ATOMIC_RELAXED);
-		__atomic_store_n(&epoch.carry, thirds % 3U, __ATOMIC_RELAXED);
+		if (old == TURBO) {
+			/* Back to the form that adds to raw. The thirds carry
+			 * of the last slow epoch is still in place. */
+			offset += scale_ticks(elapsed, epoch.mul) - raw;
+		} else {
+			uint64_t thirds = elapsed * old + __atomic_load_n(&epoch.carry, __ATOMIC_RELAXED);
+			offset += thirds / 3U;
+			__atomic_store_n(&epoch.carry, thirds % 3U, __ATOMIC_RELAXED);
+		}
+		if (target == TURBO)
+			offset += raw; /* logical time at the start of the epoch */
+		__atomic_store_n(&epoch.offset, offset, __ATOMIC_RELAXED);
 		__atomic_store_n(&epoch.start, raw, __ATOMIC_RELAXED);
 		__atomic_store_n(&epoch.rate, target, __ATOMIC_RELEASE);
 		watchdog_set_clock(cpu_clock_timer_hz());
@@ -246,7 +318,8 @@ uint16_t cpu_clock_query(uint16_t *present)
 {
 	*present = supported;
 	uint32_t rate = __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED);
-	return supported ? (uint16_t)(policy | (rate != FULL ? CPU_CLOCK_LOW : 0U) |
+	return supported ? (uint16_t)(policy |
+		(rate == IDLE || rate == DEEP ? CPU_CLOCK_LOW : 0U) |
 		(rate == DEEP ? CPU_CLOCK_DEEP : 0U)) : 0U;
 }
 
@@ -317,7 +390,7 @@ void cpu_clock_poll(uint64_t now, int work)
 		return;
 	}
 
-	enum rate target = policy == CPU_CLOCK_POWERSAVE ? IDLE : FULL;
+	enum rate target = policy == CPU_CLOCK_POWERSAVE ? IDLE : top_rate();
 	if (policy == CPU_CLOCK_AUTO) {
 		if (!work && cpu_clock_services_busy())
 			last_work = now;
@@ -329,18 +402,23 @@ void cpu_clock_poll(uint64_t now, int work)
 			target = IDLE;
 	}
 
+	/* The PLL plan the target runs on or, at 500 MHz, wakes up to. */
+	uint32_t needed = target == DEEP ? DEEP_FDIV : top_fdiv();
 	enum rate current = __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED);
-	if (current == target && (current != IDLE || arm_rate == FULL))
+	if (current == target && (current != IDLE || pll_fdiv == needed))
 		return;
 	if (current != IDLE) {
 		select_source(IDLE);
 		if (!supported || __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED) != IDLE)
 			return;
 	}
-	/* Restore the boot PLL even if a fixed 500 MHz policy cancels sleep. */
-	enum rate needed = target == DEEP ? DEEP : FULL;
-	if (arm_rate != needed)
+	/* Restore the working PLL even if a fixed 500 MHz policy cancels sleep. */
+	if (pll_fdiv != needed) {
 		start_relock(needed);
-	else if (target != IDLE)
+		/* A clock plan that refuses the overclock keeps 667 MHz. */
+		if (supported && !relocking && target == TURBO && !turbo_fdiv)
+			select_source(FULL);
+	} else if (target != IDLE) {
 		select_source(target);
+	}
 }

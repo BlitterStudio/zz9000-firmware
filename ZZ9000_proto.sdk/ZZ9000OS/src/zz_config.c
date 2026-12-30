@@ -462,6 +462,15 @@ static int apply_key(const char *key, const char *value) {
 		cfg.cpu_clock_present = 1;
 		return 0;
 	}
+	if (token_eq(key, "cpu_overclock")) {
+		/* The working CPU clock in MHz; cpu_clock.c rounds it to an
+		 * ARM PLL step. 667 is the boot clock: no overclock. */
+		long v = parse_uint(value);
+		if (v < 667 || v > 1100) return -1;
+		cfg.cpu_overclock = (uint16_t)v;
+		cfg.cpu_overclock_present = 1;
+		return 0;
+	}
 	if (token_eq(key, "zorro3_write")) {
 		if (token_eq(value, "fast")) cfg.z3_write = ZZ_Z3_WRITE_FAST;
 		else if (token_eq(value, "safe")) cfg.z3_write = ZZ_Z3_WRITE_SAFE;
@@ -1394,6 +1403,8 @@ int zz_config_emit_present_keys(char *buf, unsigned size, int off) {
 			cfg.cpu_clock == CPU_CLOCK_AUTO ? "auto" :
 			cfg.cpu_clock == CPU_CLOCK_POWERSAVE ? "powersave" :
 			"performance");
+	if (cfg.cpu_overclock_present)
+		EMIT("cpu_overclock = %u\n", (unsigned)cfg.cpu_overclock);
 	/* A line that could not be used boots on the safe path; a
 	 * regenerated file must boot the same way. */
 	if (cfg.z3_write_present || cfg.z3_write_invalid)
