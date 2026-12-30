@@ -1,5 +1,6 @@
 #include "xiicps.h"
 #include "hdmi.h"
+#include "cpu_clock.h"
 #include "interrupt.h"
 #include <stdio.h>
 #include <sleep.h>

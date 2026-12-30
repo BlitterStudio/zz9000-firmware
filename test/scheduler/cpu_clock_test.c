@@ -297,9 +297,10 @@ static int overclock(int argc, char **argv)
 		raw += 1U + n % 7U;
 		assert(now() >= before && now() - before <= 1U + n % 7U);
 	}
-	/* A week at 1100 MHz stays within a millisecond. */
+	/* A week stays within a millisecond. Divide last: hz is truncated, and
+	 * a week of its lost fraction can exceed the tolerance. */
 	t = now();
-	raw += 604800ULL * hz;
+	raw += 604800ULL * COUNTS_PER_SECOND * fdiv / 40U;
 	assert(now() - t > 604800ULL * COUNTS_PER_SECOND - 333333U &&
 	       now() - t < 604800ULL * COUNTS_PER_SECOND + 333333U);
 

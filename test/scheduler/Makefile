@@ -72,11 +72,10 @@ test: $(TARGET) $(HOST_TARGET) $(L2_MAINT_TARGET) $(FALLBACK_RECOVERY_TARGET) $(
 	$(CPU_CLOCK_TARGET)
 	$(CPU_CLOCK_TARGET) entry-lock-failure
 	$(CPU_CLOCK_TARGET) wake-lock-failure
-	$(CPU_CLOCK_TARGET) overclock 700
-	$(CPU_CLOCK_TARGET) overclock 767
-	$(CPU_CLOCK_TARGET) overclock 800
-	$(CPU_CLOCK_TARGET) overclock 1000
-	$(CPU_CLOCK_TARGET) overclock 1100
+	fdiv=41; while [ $$fdiv -le 66 ]; do \
+		$(CPU_CLOCK_TARGET) overclock $$(( (fdiv * 50 + 1) / 3 )) || exit 1; \
+		fdiv=$$((fdiv + 1)); \
+	done
 	$(CPU_CLOCK_TARGET) overclock 1100 lock-failure
 	$(CPU_CLOCK_TARGET) overclock 1100 shared-pll
 

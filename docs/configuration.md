@@ -150,7 +150,7 @@ word halves, including the upper half used by Zorro II reads.
 | `offscreen_bitmaps` | `on`, `off`, `1`, `0` | Enables or disables Picasso96 off-screen bitmaps. |
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
-| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at 667 MHz while working, drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps it at 667 MHz, `powersave` at 500 MHz. |
+| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at the working clock (667 MHz by default), drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps the working clock, `powersave` keeps 500 MHz. |
 | `cpu_overclock` | `667`–`1100` | Working clock of the card's ARM CPU in MHz; see [ARM CPU overclock](#arm-cpu-overclock). `667` (default) is no overclock. |
 | `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 

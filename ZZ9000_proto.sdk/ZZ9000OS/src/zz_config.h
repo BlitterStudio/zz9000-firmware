@@ -172,6 +172,11 @@ enum zz_config_key {
 	 * set it. This is the requested setting, not whether the card is
 	 * sending HDMI audio. */
 	ZZ_CONFIG_KEY_HDMI_AUDIO = 51,
+	/* Runtime ARM CPU overclock, query only. Present on firmware that
+	 * reads cpu_overclock at cold boot. Reports the working clock in
+	 * MHz (683..1100), or 0 without an active overclock plan. Use
+	 * ZZ_CONFIG_KEY_CPU_CLOCK for the current policy and idle steps. */
+	ZZ_CONFIG_KEY_CPU_OVERCLOCK = 52,
 	ZZ_CONFIG_KEY_NUM
 };
 

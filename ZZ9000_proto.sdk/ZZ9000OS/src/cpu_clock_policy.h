@@ -10,8 +10,8 @@
 /* Values of the ZZ9000.CFG key cpu_clock, of REG_ZZ_CPU_CLOCK writes and of
  * the low two bits of ZZ_CONFIG_KEY_CPU_CLOCK. */
 enum cpu_clock_policy {
-	CPU_CLOCK_AUTO = 0,        /* default: 667 MHz, then 500 and 400 MHz */
-	CPU_CLOCK_PERFORMANCE = 1, /* 667 MHz */
+	CPU_CLOCK_AUTO = 0,        /* default: working clock, then 500 and 400 MHz */
+	CPU_CLOCK_PERFORMANCE = 1, /* working clock */
 	CPU_CLOCK_POWERSAVE = 2,   /* 500 MHz */
 };
 

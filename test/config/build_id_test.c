@@ -39,7 +39,7 @@ _Static_assert(ZZ9K_CPU_CLOCK_AUTO == CPU_CLOCK_AUTO &&
 _Static_assert(ZZ9K_CPU_CLOCK_LOW == CPU_CLOCK_LOW &&
                ZZ9K_CPU_CLOCK_DEEP == CPU_CLOCK_DEEP,
                "SDK and firmware CPU clock state bits differ");
-_Static_assert(ZZ_CONFIG_KEY_CPU_OVERCLOCK == 51, "CPU overclock key");
+_Static_assert(ZZ_CONFIG_KEY_CPU_OVERCLOCK == 52, "CPU overclock key");
 _Static_assert(ZZ9K_CFG_KEY_CPU_OVERCLOCK == ZZ_CONFIG_KEY_CPU_OVERCLOCK,
                "SDK and firmware CPU overclock keys differ");
 _Static_assert(ZZ_CONFIG_KEY_Z3_WRITE == 50, "Zorro III write path key");
