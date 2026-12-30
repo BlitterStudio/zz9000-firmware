@@ -350,9 +350,10 @@ The firmware reads the key at cold boot. `REG_ZZ_CONFIG_KEY` query 51
 it as absent when the file does not set the key. It does not show whether the
 card is sending audio.
 
-Audio Save keeps the line. ZZTop does not know `hdmi_audio`, so its Settings
-and Scandoubler saves write the file without it; add the line again after
-using them.
+Audio Save keeps the line. In ZZTop 3.5 or later, choose **Audio** >
+**HDMI audio** and click **Save**. **Default (off)** removes the line.
+Older versions of ZZTop drop `hdmi_audio` when you save Settings or
+Scandoubler changes. Add the line again after using them.
 
 ## AGA video-slot capture
 
