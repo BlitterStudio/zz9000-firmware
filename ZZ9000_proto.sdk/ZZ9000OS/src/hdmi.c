@@ -353,12 +353,12 @@ void hdmi_ctrl_prepare_mode(struct zz_video_mode *mode) {
 	status |= sii9022_send(sii9022_avi_infoframe,
 		sizeof(sii9022_avi_infoframe));
 	video_prepared = status == XST_SUCCESS;
-	if (audio_codec_is_ready && video_prepared)
-		audio_armed = sii9022_audio_load() == XST_SUCCESS;
-	else {
-		audio_armed = 0;
+	audio_armed = audio_codec_is_ready && video_prepared &&
+		sii9022_audio_load() == XST_SUCCESS;
+	/* If the first setup write failed, the previous mode's unmute
+	 * can still be latched when TMDS comes back up. */
+	if (!audio_armed)
 		sii9022_send(sii9022_audio_mute, sizeof(sii9022_audio_mute));
-	}
 }
 
 void hdmi_ctrl_enable_output(void) {

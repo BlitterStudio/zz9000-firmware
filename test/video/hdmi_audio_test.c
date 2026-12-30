@@ -285,14 +285,17 @@ static void test_failed_sends(void)
 		hdmi_audio_configure(1);
 		hdmi_audio_codec_ready(1);
 		set_mode();
+		assert(registers[0x26] == 0x81);
 		clear_log();
 		fail_write = i;
 		set_mode();
 		assert(logged(0x1a, 0x01));
 		assert(!logged(0x26, 0x81));
+		assert(registers[0x26] == 0x91);
 		clear_log();
 		set_mode();
 		ASSERT_LOG(ready_change);
+		assert(registers[0x26] == 0x81);
 	}
 }
 
