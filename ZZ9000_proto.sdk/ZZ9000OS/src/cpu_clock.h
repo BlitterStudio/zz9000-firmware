@@ -10,6 +10,8 @@
 void cpu_clock_init(uint32_t policy, uint64_t now);
 void cpu_clock_set(uint32_t policy, uint64_t now);
 uint16_t cpu_clock_query(uint16_t *present);
+uint16_t cpu_clock_thermal_query(uint16_t *present);
+int cpu_clock_relocking(void);
 int cpu_clock_work_register(uint32_t reg, uint64_t now);
 void cpu_clock_poll(uint64_t now, int work);
 
@@ -18,7 +20,8 @@ void cpu_clock_poll(uint64_t now, int work);
  * 683..1100 MHz); anything else leaves the boot plan. Call once, before
  * cpu_clock_init, before core 1 starts and before the I2C buses are set up.
  * Returns the overclock in MHz, 0 for none. Auto and Performance then work
- * at this clock; Powersave and the idle steps stay at 500 and 400 MHz. */
+ * at up to this clock, subject to the thermal ceiling. The plan stays
+ * unchanged so I2C divisors remain safe when the card cools down. */
 uint32_t cpu_clock_set_overclock(uint32_t mhz);
 uint32_t cpu_clock_overclock_mhz(void);
 

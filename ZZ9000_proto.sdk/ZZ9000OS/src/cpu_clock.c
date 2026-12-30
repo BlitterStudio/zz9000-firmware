@@ -2,6 +2,7 @@
  * Zynq-7000: both Cortex-A9s follow one clock. Only core 0 writes SLCR.
  */
 #include "cpu_clock.h"
+#include "adc.h"
 #include "sdk_smp_lock.h"
 #include "watchdog.h"
 #include "zz_regs.h"
@@ -32,6 +33,7 @@
 #define LOCK_TICKS    (COUNTS_PER_SECOND / 5000U) /* 200 us */
 #define QUIET_TICKS   ((COUNTS_PER_SECOND + 1U) / 2U)
 #define SAMPLE_TICKS  (COUNTS_PER_SECOND / 1000U)
+#define THERMAL_TICKS (COUNTS_PER_SECOND / 4U)
 
 _Static_assert(COUNTS_PER_SECOND == 333333343U, "check the PS clock plan");
 
@@ -41,12 +43,13 @@ _Static_assert(COUNTS_PER_SECOND == 333333343U, "check the PS clock plan");
 #define BOOT_FDIV     40U
 #define DEEP_FDIV     24U
 #define MAX_FDIV      66U
+#define LIMIT_900_FDIV 54U
 
 /* FULL, IDLE and DEEP: extra logical thirds per raw timer tick (1, 4/3 and
- * 5/3 BSP ticks). Only IDLE uses the I/O PLL. TURBO is the overclocked ARM
- * PLL: its timer runs faster than the BSP rate, so logical time is the raw
- * time since the epoch start scaled by 40/multiplier. */
-enum rate { FULL = 0, IDLE = 1, DEEP = 2, TURBO = 3 };
+ * 5/3 BSP ticks). Only IDLE uses the I/O PLL. TURBO and LIMITED both
+ * scale raw time by 40/multiplier. Their distinct epoch tags keep both
+ * cores on the right scale across a thermal transition. */
+enum rate { FULL = 0, IDLE = 1, DEEP = 2, TURBO = 3, LIMITED = 4 };
 static uint32_t pll_fdiv = BOOT_FDIV; /* what the ARM PLL is programmed to */
 static uint32_t turbo_fdiv;           /* 0: no overclock */
 static uint32_t turbo_hz;             /* private timer rate at TURBO */
@@ -57,7 +60,7 @@ static struct {
 	uint32_t rate;
 	uint32_t carry;
 	uint32_t mul;    /* TURBO: ceil(2^32 * 40 / multiplier), set before use */
-	uint64_t offset; /* TURBO: logical time at start; else added to raw */
+	uint64_t offset; /* TURBO/LIMITED: logical time at start; else added to raw */
 	uint64_t start;
 } epoch __attribute__((aligned(32)));
 
@@ -72,6 +75,18 @@ static uint32_t policy = CPU_CLOCK_PERFORMANCE;
 static int supported;
 static uint64_t last_work;
 static uint64_t last_sample;
+static uint64_t last_thermal;
+static unsigned thermal_stage;
+
+static inline uint32_t tick_multiplier(uint32_t fdiv)
+{
+	return (uint32_t)((((uint64_t)BOOT_FDIV << 32) + fdiv - 1U) / fdiv);
+}
+
+static inline uint32_t epoch_multiplier(uint32_t rate)
+{
+	return rate == LIMITED ? tick_multiplier(LIMIT_900_FDIV) : epoch.mul;
+}
 
 void __real_XTime_GetTime(XTime *ticks);
 
@@ -90,10 +105,10 @@ void __wrap_XTime_GetTime(XTime *ticks)
 		uint32_t rate = seq ? __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED) : FULL;
 		uint64_t start = rate ? __atomic_load_n(&epoch.start, __ATOMIC_RELAXED) : 0;
 		uint32_t carry = rate ? __atomic_load_n(&epoch.carry, __ATOMIC_RELAXED) : 0;
-		uint32_t mul = rate == TURBO ? __atomic_load_n(&epoch.mul, __ATOMIC_RELAXED) : 0;
+		uint32_t mul = rate >= TURBO ? epoch_multiplier(rate) : 0;
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&epoch.sequence, __ATOMIC_RELAXED) == seq) {
-			if (rate == TURBO)
+			if (rate >= TURBO)
 				*ticks = offset + scale_ticks(raw - start, mul);
 			else
 				*ticks = raw + offset + (rate ? ((raw - start) * rate + carry) / 3U : 0);
@@ -105,13 +120,10 @@ void __wrap_XTime_GetTime(XTime *ticks)
 uint32_t cpu_clock_timer_hz(void)
 {
 	uint32_t rate = __atomic_load_n(&epoch.rate, __ATOMIC_ACQUIRE);
+	if (rate == LIMITED)
+		return (uint32_t)((uint64_t)COUNTS_PER_SECOND * LIMIT_900_FDIV / BOOT_FDIV);
 	return rate == TURBO ? turbo_hz : rate == DEEP ? 200000000U :
 	       rate == IDLE ? 250000000U : COUNTS_PER_SECOND;
-}
-
-static enum rate top_rate(void)
-{
-	return turbo_fdiv ? TURBO : FULL;
 }
 
 static uint32_t top_fdiv(void)
@@ -132,7 +144,7 @@ uint32_t cpu_clock_set_overclock(uint32_t mhz)
 	turbo_fdiv = fdiv;
 	turbo_hz = (uint32_t)((uint64_t)COUNTS_PER_SECOND * fdiv / BOOT_FDIV);
 	/* Rounded up: whole multiples of the multiplier scale exactly. */
-	epoch.mul = (uint32_t)((((uint64_t)BOOT_FDIV << 32) + fdiv - 1U) / fdiv);
+	epoch.mul = tick_multiplier(fdiv);
 	return cpu_clock_overclock_mhz();
 }
 
@@ -274,16 +286,16 @@ static void select_source(enum rate target)
 	} else {
 		uint64_t elapsed = raw - __atomic_load_n(&epoch.start, __ATOMIC_RELAXED);
 		uint64_t offset = __atomic_load_n(&epoch.offset, __ATOMIC_RELAXED);
-		if (old == TURBO) {
+		if (old >= TURBO) {
 			/* Back to the form that adds to raw. The thirds carry
 			 * of the last slow epoch is still in place. */
-			offset += scale_ticks(elapsed, epoch.mul) - raw;
+			offset += scale_ticks(elapsed, epoch_multiplier(old)) - raw;
 		} else {
 			uint64_t thirds = elapsed * old + __atomic_load_n(&epoch.carry, __ATOMIC_RELAXED);
 			offset += thirds / 3U;
 			__atomic_store_n(&epoch.carry, thirds % 3U, __ATOMIC_RELAXED);
 		}
-		if (target == TURBO)
+		if (target >= TURBO)
 			offset += raw; /* logical time at the start of the epoch */
 		__atomic_store_n(&epoch.offset, offset, __ATOMIC_RELAXED);
 		__atomic_store_n(&epoch.start, raw, __ATOMIC_RELAXED);
@@ -302,6 +314,7 @@ void cpu_clock_init(uint32_t mode, uint64_t now)
 	uint32_t clk = Xil_In32(ARM_CLK_CTRL);
 	supported = (clk & CLK_SOURCE) == 0U && clock_plan_valid(clk);
 	deep_allowed = supported;
+	last_thermal = now - THERMAL_TICKS; /* sample before the first boost */
 	cpu_clock_set(mode, now);
 }
 
@@ -321,6 +334,49 @@ uint16_t cpu_clock_query(uint16_t *present)
 	return supported ? (uint16_t)(policy |
 		(rate == IDLE || rate == DEEP ? CPU_CLOCK_LOW : 0U) |
 		(rate == DEEP ? CPU_CLOCK_DEEP : 0U)) : 0U;
+}
+
+static void sample_temperature(void)
+{
+	static const float trips[] = {70.0f, 75.0f, 80.0f};
+	float t = xadc_get_temperature();
+	__wrap_XTime_GetTime(&last_thermal);
+	if (!(t >= -40.0f)) {
+		thermal_stage = CPU_THERMAL_500;
+		return;
+	}
+	while (thermal_stage < CPU_THERMAL_500 && t >= trips[thermal_stage])
+		++thermal_stage;
+	while (thermal_stage && t < trips[thermal_stage - 1U] - 5.0f)
+		--thermal_stage;
+}
+
+static unsigned thermal_limit(void)
+{
+	if (thermal_stage == CPU_THERMAL_500)
+		return CPU_THERMAL_500;
+	if (thermal_stage == CPU_THERMAL_667 && turbo_fdiv)
+		return CPU_THERMAL_667;
+	if (thermal_stage == CPU_THERMAL_900 && turbo_fdiv > LIMIT_900_FDIV)
+		return CPU_THERMAL_900;
+	return 0;
+}
+
+int cpu_clock_relocking(void)
+{
+	return relocking;
+}
+
+uint16_t cpu_clock_thermal_query(uint16_t *present)
+{
+	*present = supported;
+	if (!supported)
+		return 0;
+	uint32_t rate = __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED);
+	uint32_t mhz = rate == DEEP ? 400U : rate == IDLE ? 500U :
+		rate == LIMITED ? 900U : rate == TURBO ? cpu_clock_overclock_mhz() : 667U;
+	unsigned limit = policy == CPU_CLOCK_POWERSAVE ? 0 : thermal_limit();
+	return (uint16_t)(mhz | (limit << CPU_THERMAL_SHIFT));
 }
 
 /* Count commits, not parameter setup, status selectors, vblank/IRQ
@@ -374,23 +430,38 @@ void cpu_clock_poll(uint64_t now, int work)
 		return;
 	/* Latch work even during a relock. A wake can cancel deep idle before
 	 * we ever select 400 MHz. Never wait for PLL lock in the Zorro loop. */
-	if (work && policy == CPU_CLOCK_AUTO) {
-		/* The pass started before the transfer. A synchronous SD request
-		 * can outlast the entire 500 ms hold, so time it from the ACK. */
+	if (work) {
+		/* A synchronous SD request can outlast both the temperature
+		 * interval and the Auto hold. Time both from the ACK. */
 		__wrap_XTime_GetTime(&now);
-		last_work = now;
+		if (policy == CPU_CLOCK_AUTO)
+			last_work = now;
 	}
+	int sample_due = now - last_thermal >= THERMAL_TICKS;
+	if (sample_due)
+		sample_temperature();
 	if (relocking) {
 		if (now - lock_start < LOCK_TICKS)
 			return;
 		finish_relock();
 		if (!supported)
 			return;
-	} else if (policy == CPU_CLOCK_AUTO && !work && now - last_sample < SAMPLE_TICKS) {
+	} else if (policy == CPU_CLOCK_AUTO && !work && !sample_due &&
+	           now - last_sample < SAMPLE_TICKS) {
 		return;
 	}
 
-	enum rate target = policy == CPU_CLOCK_POWERSAVE ? IDLE : top_rate();
+	/* Under the 500 MHz ceiling leave the unused ARM PLL at the boot rate. */
+	unsigned limit = thermal_limit();
+	uint32_t needed = limit == CPU_THERMAL_900 ? LIMIT_900_FDIV :
+	                  limit ? BOOT_FDIV : top_fdiv();
+	enum rate target = turbo_fdiv ? TURBO : FULL;
+	if (policy == CPU_CLOCK_POWERSAVE || limit == CPU_THERMAL_500)
+		target = IDLE;
+	else if (limit == CPU_THERMAL_667)
+		target = FULL;
+	else if (limit == CPU_THERMAL_900)
+		target = LIMITED;
 	if (policy == CPU_CLOCK_AUTO) {
 		if (!work && cpu_clock_services_busy())
 			last_work = now;
@@ -402,8 +473,8 @@ void cpu_clock_poll(uint64_t now, int work)
 			target = IDLE;
 	}
 
-	/* The PLL plan the target runs on or, at 500 MHz, wakes up to. */
-	uint32_t needed = target == DEEP ? DEEP_FDIV : top_fdiv();
+	if (target == DEEP)
+		needed = DEEP_FDIV;
 	enum rate current = __atomic_load_n(&epoch.rate, __ATOMIC_RELAXED);
 	if (current == target && (current != IDLE || pll_fdiv == needed))
 		return;
@@ -416,7 +487,7 @@ void cpu_clock_poll(uint64_t now, int work)
 	if (pll_fdiv != needed) {
 		start_relock(needed);
 		/* A clock plan that refuses the overclock keeps 667 MHz. */
-		if (supported && !relocking && target == TURBO && !turbo_fdiv)
+		if (supported && !relocking && target >= TURBO && !turbo_fdiv)
 			select_source(FULL);
 	} else if (target != IDLE) {
 		select_source(target);

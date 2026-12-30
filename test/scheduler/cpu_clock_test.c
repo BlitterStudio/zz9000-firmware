@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "adc.h"
 #include "cpu_clock.h"
 #include "cpu_clock_test_hw.h"
 #include "zz_regs.h"
@@ -12,6 +13,14 @@ static uint32_t arm = 0x28008U, cfg = 0xfa220U, fclk, wdt_hz = COUNTS_PER_SECOND
 static int irq_masked, unlocked, busy, refuse, switches;
 static uint32_t oc_arm, oc_cfg; /* overclock run: the PLL plan it may program */
 static XTime raw, interrupt_at;
+static float temperature = 45.0f;
+
+float xadc_get_temperature(void) { return temperature; }
+
+static uint32_t pll_cfg(uint32_t fdiv)
+{
+	return fdiv == 40U ? 0xfa220U : fdiv <= 47U ? 0xfa3c0U : 0xfa240U;
+}
 
 uint32_t Xil_In32(uint32_t addr)
 {
@@ -53,6 +62,8 @@ void Xil_Out32(uint32_t addr, uint32_t value)
 		} else if (arm & 1U) {
 			assert((value == 0x18018U && cfg == 0x1902c0U) ||
 			       (value == 0x28018U && cfg == 0xfa220U) ||
+			       /* 900 MHz thermal ceiling, never above the user's plan */
+			       (oc_arm > 0x36008U && value == 0x36018U && cfg == 0xfa240U) ||
 			       (oc_arm && value == (oc_arm | 0x10U) && cfg == oc_cfg));
 			locks |= 1U;
 		}
@@ -126,6 +137,8 @@ static void unsupported(void)
 	cpu_clock_init(CPU_CLOCK_POWERSAVE, now());
 	cpu_clock_poll(now(), 1);
 	assert(cpu_clock_query(&present) == 0 && !present && switches == 0);
+	(void)cpu_clock_thermal_query(&present);
+	assert(!present);
 }
 
 static void set(uint32_t mode)
@@ -245,7 +258,7 @@ static int overclock(int argc, char **argv)
 	assert(cpu_clock_apb_hz(111111115U) ==
 	       (uint32_t)(111111115ULL * fdiv / 40U));
 	oc_arm = (fdiv << 12) | 8U;
-	oc_cfg = fdiv <= 47U ? 0xfa3c0U : 0xfa240U;
+	oc_cfg = pll_cfg(fdiv);
 
 	/* Boot: 667 MHz until the first poll moves to I/O and relocks. */
 	cpu_clock_init(CPU_CLOCK_PERFORMANCE, now());
@@ -360,8 +373,163 @@ static int overclock(int argc, char **argv)
 	return 0;
 }
 
+static void check_thermal(unsigned code, uint32_t mhz)
+{
+	uint16_t present;
+	assert(cpu_clock_thermal_query(&present) == (code << 14 | mhz) && present);
+}
+
+/* The user's working clock under a thermal stage, and the hardware behind it. */
+static void check_stage(unsigned stage, uint32_t user, uint32_t policy)
+{
+	static const uint32_t ceiling[] = { 2000, 900, 667, 500 };
+	uint32_t mhz = user < ceiling[stage] ? user : ceiling[stage];
+	uint16_t present;
+
+	check_thermal(ceiling[stage] < user ? stage : 0U, mhz);
+	assert(cpu_clock_query(&present) ==
+	       (policy | (mhz == 500U ? CPU_CLOCK_LOW : 0U)) && present);
+	if (mhz == 500U) {
+		assert(clk == 0x1f000230U && wdt_hz == 250000000U);
+	} else {
+		uint32_t fdiv = (mhz * 3U + 25U) / 50U;
+		assert(clk == 0x1f000200U && arm == ((fdiv << 12) | 8U));
+		assert(cfg == pll_cfg(fdiv));
+		assert(wdt_hz == (uint64_t)COUNTS_PER_SECOND * fdiv / 40U);
+	}
+	assert(cpu_clock_timer_hz() == wdt_hz && !irq_masked && !unlocked);
+}
+
+/* The next sensor sample, then any PLL lock it started. */
+static void heat(float celsius, int work)
+{
+	temperature = celsius;
+	step(COUNTS_PER_SECOND / 2U, work);
+	step(60000U, 0);
+}
+
+/* thermal <MHz>: throttling below the user's working clock; 667 is stock. */
+static int thermal(uint32_t mhz)
+{
+	static const struct { float celsius; unsigned stage; } edges[] = {
+		{69.9f, 0}, {70, 1}, {74.9f, 1}, {75, 2}, {79.9f, 2}, {80, 3},
+		{75, 3}, {74.9f, 2}, {70, 2}, {69.9f, 1}, {65, 1}, {64.9f, 0},
+		/* Several stages at once, both ways. */
+		{85, 3}, {69.9f, 1}, {85, 3}, {74.9f, 2}, {64.9f, 0}, {75, 2},
+		{45, 0}, {80, 3}, {45, 0},
+		/* A failed conversion (raw zero) fails safe, then recovers. */
+		{-273.15f, 3}, {45, 0},
+	};
+	uint32_t overclock, user;
+	uint16_t present;
+
+	raw = 0xfffffff0ULL;
+	overclock = cpu_clock_set_overclock(mhz);
+	user = overclock ? overclock : 667U;
+	if (overclock) {
+		uint32_t fdiv = (user * 3U + 25U) / 50U;
+		oc_arm = (fdiv << 12) | 8U;
+		oc_cfg = pll_cfg(fdiv);
+	}
+
+	/* Hot at boot. At 500 MHz the timer advances 62,500,000 raw ticks
+	 * per quarter second; the sample deadline is in logical time. */
+	temperature = 85;
+	cpu_clock_init(CPU_CLOCK_PERFORMANCE, now());
+	step(1000U, 0);
+	check_stage(3, user, CPU_CLOCK_PERFORMANCE);
+	temperature = 45;
+	step(62499000U, 0);
+	check_thermal(3, 500);
+	/* A synchronous transfer crosses the deadline before the ACK. */
+	XTime start = now();
+	raw += 2000U;
+	cpu_clock_poll(start, 1);
+	assert(cpu_clock_relocking() == (overclock != 0));
+	step(60000U, 0);
+	assert(!cpu_clock_relocking());
+	check_stage(0, user, CPU_CLOCK_PERFORMANCE);
+
+	for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+		heat(edges[i].celsius, 0);
+		check_stage(edges[i].stage, user, CPU_CLOCK_PERFORMANCE);
+		/* One second stays one second at every ceiling. */
+		XTime t = now();
+		raw += wdt_hz;
+		assert(now() - t >= COUNTS_PER_SECOND - 16U &&
+		       now() - t <= COUNTS_PER_SECOND + 16U);
+	}
+
+	/* No new sample, and so no change, before 250 ms have passed. */
+	heat(45, 0);
+	temperature = 85;
+	step(COUNTS_PER_SECOND / 8U, 0);
+	check_stage(0, user, CPU_CLOCK_PERFORMANCE);
+	/* A busy I2C bus delays the switch; a later pass makes it. */
+	i2c_status = 0x100;
+	heat(85, 0);
+	assert((cpu_clock_thermal_query(&present) & 0x7ffU) == user);
+	i2c_status = 0;
+	step(1000U, 0);
+	step(60000U, 0);
+	check_stage(3, user, CPU_CLOCK_PERFORMANCE);
+
+	heat(45, 0);
+	temperature = 70;
+	step(COUNTS_PER_SECOND / 2U, 0);
+	if (user > 900U)
+		check_thermal(1, 500); /* relocking on the I/O PLL */
+	step(60000U, 0);
+	check_stage(1, user, CPU_CLOCK_PERFORMANCE);
+
+	/* Auto idles below the ceiling and wakes straight back to it. */
+	set(CPU_CLOCK_AUTO);
+	step(COUNTS_PER_SECOND, 0);
+	check_thermal(user > 900U, 500);
+	step(6ULL * COUNTS_PER_SECOND, 0);
+	step(60000U, 0);
+	check_thermal(user > 900U, 400);
+	step(200001U, 1);
+	step(60000U, 0);
+	check_stage(1, user, CPU_CLOCK_AUTO);
+
+	/* Heating while idle: wake no higher than the new ceiling. */
+	step(COUNTS_PER_SECOND, 0);
+	temperature = 85;
+	step(6ULL * COUNTS_PER_SECOND, 0);
+	step(60000U, 0);
+	check_thermal(3, 400);
+	step(200001U, 1);
+	step(60000U, 0);
+	check_stage(3, user, CPU_CLOCK_AUTO);
+	heat(45, 1);
+	check_stage(0, user, CPU_CLOCK_AUTO);
+
+	/* Powersave stays at 500 MHz and reports no reduction. The sensor is
+	 * still followed, so leaving it while hot does not boost. */
+	set(CPU_CLOCK_POWERSAVE);
+	heat(85, 0);
+	check_thermal(0, 500);
+	set(CPU_CLOCK_PERFORMANCE);
+	step(60000U, 0);
+	check_stage(3, user, CPU_CLOCK_PERFORMANCE);
+	set(CPU_CLOCK_POWERSAVE);
+	heat(45, 0);
+	check_thermal(0, 500);
+	set(CPU_CLOCK_PERFORMANCE);
+	step(60000U, 0);
+	check_stage(0, user, CPU_CLOCK_PERFORMANCE);
+	assert(cpu_clock_overclock_mhz() == overclock);
+
+	printf("Thermal %u MHz: ceilings, hysteresis, idle and wake passed\n",
+	       (unsigned)user);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 2 && argv[1][0] == 't')
+		return thermal((uint32_t)atoi(argv[2]));
 	if (argc > 2 && argv[1][0] == 'o')
 		return overclock(argc, argv);
 	raw = 0xfffffff0ULL;

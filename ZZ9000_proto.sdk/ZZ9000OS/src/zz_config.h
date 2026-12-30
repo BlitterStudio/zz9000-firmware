@@ -177,6 +177,8 @@ enum zz_config_key {
 	 * MHz (683..1100), or 0 without an active overclock plan. Use
 	 * ZZ_CONFIG_KEY_CPU_CLOCK for the current policy and idle steps. */
 	ZZ_CONFIG_KEY_CPU_OVERCLOCK = 52,
+	/* Live CPU MHz and thermal limit. See cpu_clock_policy.h. */
+	ZZ_CONFIG_KEY_CPU_THERMAL = 53,
 	ZZ_CONFIG_KEY_NUM
 };
 
