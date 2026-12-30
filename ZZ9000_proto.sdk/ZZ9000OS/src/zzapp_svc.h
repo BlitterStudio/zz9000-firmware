@@ -76,7 +76,7 @@ typedef struct {
     uint8_t copy;
     uint8_t optional;
     uint8_t format_argument;
-    uint8_t type_argument;
+    uint16_t type_argument; /* COUNT_LIMIT keeps its limit here */
 } zzapp_svc_pointer_t;
 
 enum {

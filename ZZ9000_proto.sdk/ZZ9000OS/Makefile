@@ -160,7 +160,7 @@ ZZ9000_BUILD_DATE ?= unknown
 # Control-path objects (configuration, loaders, firmware update, app and
 # module bookkeeping, diagnostics, boot): Thumb-2 at -Os.
 SIZE_OBJS = adc.o bootrom.o build_id.o fw_update.o gamma.o host_reboot.o newlib_compat.o platform.o \
-	sd_activity_led.o sd_boot.o sd_boot_deadline.o sdk_aperture_layout.o \
+	random_source.o sd_activity_led.o sd_boot.o sd_boot_deadline.o sdk_aperture_layout.o \
 	sdk_decode_reclaim.o sdk_media_session.o sdk_video_mpeg2_glue.o \
 	sdk_video_webm_module.o usb.o usb/ulpi-viewport.o usb/usb_hub.o \
 	usb_proxy_diag.o watchdog.o zz_config.o zzapp_api.o zzapp_loader.o \
@@ -312,6 +312,7 @@ C_SRCS = \
 	$(SRC_DIR)/lzh/zz9k_lzh_support.c \
 	$(SRC_DIR)/lzh/zz9k_lzh_reclaim_arm.c \
 	$(SRC_DIR)/lzh/sdk_decompress_lzh.c \
+	$(SRC_DIR)/random_source.c \
 	$(SRC_DIR)/sdk_crypto.c \
 	$(SRC_DIR)/bearssl/ec_c25519_m31.c \
 	$(SRC_DIR)/bearssl/ec_p256_m31.c \

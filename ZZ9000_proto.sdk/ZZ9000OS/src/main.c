@@ -1657,7 +1657,10 @@ int main() {
 	if (!reserve_host_control_ranges() || !video_videocap_backing_reserve())
 		printf("[video] host-control or videocap backing unavailable at boot\n");
 
-	xadc_init();
+	if (xadc_init() == XST_SUCCESS)
+		xadc_seed_random_source();
+	else
+		printf("[random] unavailable: no XADC\n");
 
 	interrupt_configure();
 

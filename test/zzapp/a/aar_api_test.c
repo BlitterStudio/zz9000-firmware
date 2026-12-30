@@ -671,6 +671,45 @@ static void expect_group_slots(const aar_api *t, uint32_t groups)
            t->requester);
 }
 
+static int random_ready_now;
+
+int random_source_ready(void) { return random_ready_now; }
+
+int random_source_bytes(void *out, uint32_t length)
+{
+    if (!random_ready_now)
+        return -1;
+    memset(out, 0x5a, length);
+    return 0;
+}
+
+static void test_random_bytes(void)
+{
+    uint8_t buf[AAR_RANDOM_MAX + 2u];
+
+    reset();
+    /* Without a seed the app sees no slot. A mask change rebuilds the table. */
+    random_ready_now = 0;
+    zzapp_test_set_groups(0u, 1);
+    assert(zzapp_api_table()->random_bytes == NULL);
+    random_ready_now = 1;
+    zzapp_test_set_groups(AAR_GROUP_SERVICES, 1);
+    api = zzapp_api_table();
+    assert(api->random_bytes);
+    memset(buf, 0, sizeof(buf));
+    assert(api->random_bytes(NULL, 16u) == AAR_E_INVAL);
+    assert(api->random_bytes(buf, 0u) == AAR_E_INVAL);
+    assert(api->random_bytes(buf, AAR_RANDOM_MAX + 1u) == AAR_E_INVAL);
+    assert(buf[0] == 0);
+    assert(api->random_bytes(buf + 1, AAR_RANDOM_MAX) == AAR_OK);
+    assert(buf[0] == 0 && buf[1] == 0x5a && buf[AAR_RANDOM_MAX] == 0x5a &&
+           buf[AAR_RANDOM_MAX + 1u] == 0);
+    random_ready_now = 0;
+    assert(api->random_bytes(buf, 16u) == AAR_E_IO);
+    zzapp_test_set_groups(0u, 0);
+    api = zzapp_api_table();
+}
+
 static void test_undeclared_group_slots(void)
 {
     uint32_t mask;
@@ -702,6 +741,7 @@ int main(void)
 {
     test_header();
     test_undeclared_group_slots();
+    test_random_bytes();
     test_info_values();
     test_info_fill_rule();
     test_heap_info();
