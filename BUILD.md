@@ -182,6 +182,10 @@ None of them bypasses the placement, CDC or timing checks.
 `ZZ9000_BUS_PROBE=1` adds the [Zorro III bus probe](docs/zorro-bus-probe.md)
 to a Zorro III bitstream. Such an image is for measurements, not for release.
 
+`ZZ9000_AX_PROBE=1` adds the [AX capture recorder](zz9000ax/README.md#capture-timing-probe)
+to a diagnostic bitstream. Select an output outside `bootimage_work/` and clear
+the variable before building release images.
+
 `build_bitstream.ps1 -AllowMarginalTiming` lowers the release slack floors to
 zero for a diagnostic bitstream; every path must still close. It requires
 `-OutputBitstream` outside `bootimage_work/`.

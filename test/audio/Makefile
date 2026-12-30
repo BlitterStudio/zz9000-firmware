@@ -8,6 +8,11 @@ CONVERT_TARGET := $(BUILD_DIR)/audio_convert_test
 CONVERT_EXACT_TARGET := $(BUILD_DIR)/audio_convert_exact_test
 CAPTURE_TARGET := $(BUILD_DIR)/audio_capture_test
 PROFILE_TARGET := $(BUILD_DIR)/audio_profile_test
+ADAU_LOAD_TARGET := $(BUILD_DIR)/audio_adau_load_test
+DSP_WATCH_TARGET := $(BUILD_DIR)/audio_dsp_watch_test
+IICPS_TARGET := $(BUILD_DIR)/iicps_poll_test
+BSP_DIR := ../../ZZ9000_proto.sdk/zz9000_bsp_new/ps7_cortexa9_0
+IICPS_DIR := $(BSP_DIR)/libsrc/iicps_v3_8/src
 PLAYBACK_TARGET := $(BUILD_DIR)/audio_playback_frontier_test
 RATE_TARGET := $(BUILD_DIR)/audio_playback_rate_test
 DRAIN_TARGET := $(BUILD_DIR)/audio_stream_drain_test
@@ -69,6 +74,7 @@ TARGETS := $(CONVERT_TARGET) $(CONVERT_EXACT_TARGET) $(CAPTURE_TARGET) $(PROFILE
 TARGETS += $(CODEC_RING_TARGET)
 TARGETS += $(DECODE_ALLOC_TARGET)
 TARGETS += $(RESET_ORDER_TARGET)
+TARGETS += $(ADAU_LOAD_TARGET) $(DSP_WATCH_TARGET) $(IICPS_TARGET)
 
 # mock/ shadows ff.h and xil_cache.h for the TUs (zz_config.c) whose
 # real firmware dependencies are FatFs and the Zynq cache API. The
@@ -86,6 +92,9 @@ test: $(TARGETS)
 	$(RATE_TARGET)
 	$(PRECONVERT_TARGET)
 	$(PROFILE_TARGET)
+	$(ADAU_LOAD_TARGET)
+	$(DSP_WATCH_TARGET)
+	$(IICPS_TARGET)
 	$(PLAYBACK_TARGET)
 	$(DRAIN_TARGET)
 	$(CLOSE_TARGET)
@@ -303,6 +312,33 @@ $(RECLAIM_TARGET): core1_reclaim_test.c \
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTASKQ_HOST_TEST -o $@ \
 		core1_reclaim_test.c $(SRC_DIR)/sdk_core1_reclaim.c $(SRC_DIR)/scheduler.c
+
+ADAU_LOAD_DEPS := audio_adau_load_test.c $(SRC_DIR)/audio_adau_load.inc \
+	$(SRC_DIR)/adau.h $(SRC_DIR)/adau_limiter_image.h $(SRC_DIR)/adau_PARAM.h \
+	$(SRC_DIR)/adau_limiter_PARAM.h $(SRC_DIR)/limiter_parameter.h $(SRC_DIR)/ax.h
+
+$(ADAU_LOAD_TARGET): $(ADAU_LOAD_DEPS)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ audio_adau_load_test.c
+
+$(DSP_WATCH_TARGET): audio_dsp_watch_test.c $(ADAU_LOAD_DEPS) \
+	audio_scene_test.c dsp_write_mock.h $(SRC_DIR)/audio_dsp_watch.c \
+	$(SRC_DIR)/audio_dsp_watch.h $(SRC_DIR)/audio_scene.c \
+	$(SRC_DIR)/audio_scene.h $(SRC_DIR)/zz_config.c fatfs_mock.c host_stubs/xtime_l.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ audio_dsp_watch_test.c \
+		$(SRC_DIR)/audio_dsp_watch.c $(SRC_DIR)/audio_scene.c \
+		$(SRC_DIR)/zz_config.c fatfs_mock.c -lm
+
+$(IICPS_TARGET): iicps_poll_test.c $(IICPS_DIR)/xiicps_master.c \
+	$(IICPS_DIR)/xiicps.c $(IICPS_DIR)/xiicps_options.c ../video/stubs/xil_io.h \
+	$(IICPS_DIR)/xiicps.h $(IICPS_DIR)/xiicps_hw.h \
+	$(BSP_DIR)/include/xiicps.h $(BSP_DIR)/include/xiicps_hw.h \
+	$(SRC_DIR)/sdk_smp_lock.h $(SRC_DIR)/iicps_trace.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(BSP_DIR)/include -I$(SRC_DIR) \
+		-DXIL_IO_H -include ../video/stubs/xil_io.h \
+		-o $@ $(filter %.c,$^)
 
 $(SCENE_TARGET): audio_scene_test.c $(SRC_DIR)/audio_scene.c \
 	$(SRC_DIR)/audio_scene.h $(SRC_DIR)/ax.h \

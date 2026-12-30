@@ -1596,6 +1596,10 @@ top of the audio range:
 | `ZZ9K_OP_AUDIO_SCENE_SAVE` | `0x050d` | Start the non-blocking save to `ZZ9000.CFG` (write a temporary file, then replace); the result is `ZZ9K_AUDIO_SCENE_SAVE_QUEUED` (watch `save_status` in the state), `ZZ9K_AUDIO_SCENE_SAVE_BUSY` or `REJECTED`; the save never blocks mailbox dispatch |
 | `ZZ9K_OP_AUDIO_CONTROL_STATE_GET` | `0x050e` | Active scene, baseline and applied pairs, the derived AX-equivalent boundary, the per-card Paula and AX clean ceilings, flags, stereo separation, and the save status in the last word |
 
+While firmware restores a lost DSP program, scene select, write, save and
+trim submit (including a neutral release) return `ZZ9K_STATUS_BUSY`. Retry
+the request after recovery. Meter and control state reads remain available.
+
 All payloads use the shared 48-byte inline layout, big-endian, mirrored as
 `ZZ9KAudio*Payload` structs in `include/zz9k/abi.h`. Staged scene parameters
 use the `ZZ9K_AUDIO_SCENE_PARAM_*` ids. The value ranges differ per parameter:

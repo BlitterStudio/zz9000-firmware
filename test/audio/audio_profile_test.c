@@ -141,14 +141,6 @@ static void test_serial_output_formats(void)
 	 * SDATA_OUT1. */
 	CHECK((stereo & 0x0020U) == 0U);
 	CHECK(((stereo >> 9) & 3U) == 0U);
-
-	const uint8_t tdm8_readback[] = { 0x0c, 0x22 };
-	const uint8_t stereo_readback[] = { 0x08, 0x02 };
-	CHECK(audio_adau_verify16(0, stereo, stereo_readback) == 0);
-	CHECK(audio_adau_verify16(0, legacy, tdm8_readback) == 0);
-	CHECK(audio_adau_verify16(0, legacy, stereo_readback) == -1);
-	CHECK(audio_adau_verify16(0, stereo, tdm8_readback) == -1);
-	CHECK(audio_adau_verify16(-1, stereo, stereo_readback) == -1);
 }
 
 static void test_parameter_map(void)

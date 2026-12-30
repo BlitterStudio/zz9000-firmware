@@ -710,12 +710,24 @@ static void test_runtime_reload_keeps_meters(void)
 	out_fill(0x4000, 0x4000);
 	audio_scene_meter_output_period(out_period, TEST_FRAMES);
 	audio_scene_meter_output_underrun();
-	check(audio_scene_reapply_after_dsp_reload() == 0,
-		"runtime reload reapply succeeds", NULL);
+	check(audio_scene_reload_claim() == 0, "runtime reload claimed", NULL);
+	audio_scene_reload_begin();
+	check(audio_scene_reload_step() == 0, "replay in flight", NULL);
+	/* The formatter ISR keeps feeding the meters between steps. */
+	audio_scene_meter_output_underrun();
+	{
+		int rc;
+		int guard = 0;
+
+		while ((rc = audio_scene_reload_step()) == 0 && ++guard < 1000)
+			;
+		check(rc == 1, "runtime reload replay succeeds", NULL);
+	}
+	audio_scene_reload_release();
 	check(audio_scene_meter_read(SDK_AUDIO_METER_DIRECTION_OUTPUT,
 	                             0, &snap) == 0 &&
 	      snap.identity == SDK_AUDIO_METER_IDENTITY_MEDIA &&
-	      snap.underrun_count == 1 && snap.peak_hold_ch1 != 0,
+	      snap.underrun_count == 2 && snap.peak_hold_ch1 != 0,
 		"runtime reload keeps identity and counters",
 		fmt("identity=%lu underruns=%lu peak=%08lx",
 		    (unsigned long)snap.identity,

@@ -81,6 +81,7 @@ int main(void)
     assert(audio_scene_lease_gain_compose(128, &grant) == 0);
     assert(grant.applied == 128 && !grant.bounded);
     assert(audio_scene_save_start(0) == AUDIO_SCENE_SAVE_REJECTED);
+    assert(audio_scene_reload_claim() == -1);
     assert(sdk_audio_control_run(SDK_OP_AUDIO_SCENE_SELECT,payload,48,reply,&len) == SDK_STATUS_BUSY);
     assert(call_bench(6) == SDK_STATUS_OK);
     settle();

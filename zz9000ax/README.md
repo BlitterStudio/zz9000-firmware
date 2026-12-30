@@ -47,6 +47,70 @@ receives the physical inputs without FPGA playback feeding back into capture.
 All line-output sources join before the scene controls, so volume zero mutes
 both Paula and AX.
 
+## Recovery while the Amiga is running
+
+When the audio controls are idle, firmware checks the DSP once a second.
+Two failed checks in a row trigger a reset and reload. Audio drops out
+during recovery. The firmware keeps the playback and capture rings in place
+and services Zorro requests between short I2C transfers. It verifies the
+program and parameters, restores the active scene and owner trims, then
+rearms HDMI audio if enabled.
+
+With the updated FPGA image, a recording that has received a stereo pair
+continues at 48 kHz when the codec bit clock stops. The FPGA supplies zeros
+while the clock is absent and discards the first two stereo pairs on restart.
+Those pairs can contain samples from before the interruption. The first
+fresh pair replaces the next scheduled silence pair. This adds less than
+one frame of delay at 48 kHz. The sound during the gap is lost.
+Playback still depends on the codec clock.
+
+During recovery, scene changes, saves and trim requests return
+`SDK_STATUS_BUSY`. Meter and state reads remain available. If a reload
+fails, the firmware holds the DSP in reset and retries after 2 seconds,
+doubling the delay up to 32 seconds. An Amiga reset takes precedence and
+starts the normal reset sequence.
+
+If recovery stalls, check the card's serial log for `[i2c]`. `busy/read`
+and `busy/write` mean the bus was still active before a transfer.
+`busy/stop` means the bus stayed active after a read. For these messages,
+`addr` is the DSP register. For `tx`, `rx` and `clock` it is the device
+address. `cr`, `sr`, `isr` and `size` show the controller's control,
+status, interrupt status and transfer size registers in hexadecimal.
+
+## Capture timing probe
+
+Set `ZZ9000_AX_PROBE=1` for the diagnostic FPGA build only. The probe observes
+the capture formatter input after silence insertion. It records the last
+8.192 seconds in 2048 complete 4 ms bins on the independent 25 MHz clock.
+A normal bin has about 12288 codec BCLK falling edges and 192 accepted stereo
+pairs. During clock loss, look for zero edges, 192 pairs and no nonzero PCM.
+Expect one RX interrupt about every five bins in both cases.
+
+For an ARM bench build include [`test/audio/ax_probe.h`](../test/audio/ax_probe.h).
+Call `ax_probe_freeze()` shortly after recovery, before stopping the stream.
+After stopping, start `unsigned age = 0` and call `ax_probe_print_next(&age)`
+once per idle pass until it returns 0 (done) or -1 (invalid status). Log rows
+run newest first. Call `ax_probe_arm()` to discard the old history and resume.
+Do not use the reader on a normal bitstream: the address is unmapped.
+
+`flags` is hexadecimal. Each set bit means the condition occurred in that bin:
+
+| Mask | Observation |
+|---|---|
+| `001` / `002` | RX formatter IRQ rose / was high |
+| `004` | Capture offered a beat while the formatter was not ready |
+| `008` | Accepted channel ID out of left/right order |
+| `010` | AX reset asserted |
+| `020` | Nonzero 16-bit sample accepted |
+| `040` / `080` | Capture VALID / formatter READY |
+| `100` | At least one counter wrapped. Discard the counts for this bin. |
+| `200` | TX formatter IRQ rose |
+
+An interrupt held high across bins is one edge. The probe measures the
+formatter IRQ line, not ARM service or AHI callback times. Compare it with the
+published period sequence. To check clock loss and restart in XSim, run
+`test/audio/run_clock_sim.ps1` after generating the Vivado I2S IP.
+
 ## Regenerate the image
 
 1. Open `dsp/limiter-postvolume.dspproj` in SigmaStudio 4.7.
@@ -75,8 +139,13 @@ On a ZZ9000AX R1 card, the a203 characterization image captured two distinct
 channels through TDM8 slots 0 and 1, while the conventional I2S setup gave an
 exact-zero right channel. The production image leaves out the
 characterization mode, pattern generator, raw-frame snapshots, and its control
-portal. The stereo format and the `DIG2` / `DIG3` pair have no recorded
-hardware result yet.
+portal.
+
+On an A4000 with the C28 bitstream and AX driver 4.35, stereo I2S capture
+returned 192,000 frames per run at 48 kHz. The left input measured 840 Hz
+and the right 999 Hz. Right-only capture and reopening duplex also passed.
+HDMI audio was off. The test did not cover `DIG2` / `DIG3` on a wired HDMI
+receiver.
 
 The pre-limiter project
 `zz9000ax/zz9000ax-mix1-lowpass-eq.dspproj` is kept for comparison.

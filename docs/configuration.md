@@ -325,8 +325,10 @@ can allocate the audio device.
 |---|---|---|
 | `hdmi_audio` | `on`, `off`, `1`, `0` | `on` asks for the line output mix on HDMI as well, as 48 kHz, 16-bit stereo PCM. Absent or `off` keeps the DVI output. |
 
-The bundled bitstreams do not yet support HDMI audio. The stereo bridge and
-the HDMI connection still need testing on a wired card.
+The bundled bitstreams use stereo I2S for AX recording even with HDMI audio
+off. Install or roll back the firmware and bitstream together: older
+firmware sends TDM8, which the new recording path cannot receive.
+The HDMI output still needs testing on a wired card.
 
 HDMI audio needs all of the following:
 

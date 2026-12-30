@@ -93,9 +93,37 @@ cores and playback formatter in reset for the first 16 master clock edges.
 Otherwise a codec that starts after PS reset can leave the receiver silent.
 A codec restart leaves that reset released so DMA can continue.
 
+The capture formatter still runs at 25 MHz when BCLK stops. After the first
+complete pair, expect 48,000 stereo pairs of silence per second during a
+clock outage. This does not restart the serial clock or advance playback.
+See the [capture timing probe](../../zz9000ax/README.md#capture-timing-probe).
+
+The recovery check covers DSP resets, which hold reset for at least 1 ms.
+It does not cover a single missing BCLK edge. The serial bridge loses lock
+after 64 idle ticks at 100 MHz, but the formatter starts its restart guard
+after 32 idle ticks at 25 MHz. A pause of about 1 microsecond can therefore
+force the bridge to relock without flushing stale receiver samples.
+
 `test/audio/run_clock_sim.ps1` exercises malformed frames, clock loss,
-restart and the generated Xilinx I2S cores. Check the decoded samples on
-both channels. Matching two silent transmitter streams proves nothing.
+restart, the generated Xilinx I2S cores and the capture formatter buffer.
+Check the decoded samples on both channels. Matching two silent transmitter
+streams proves nothing.
+
+Run `test/audio/run_clock_sim.ps1 -RestartSweep` to isolate capture glitches.
+The bench stops BCLK after each bit of a marked stereo frame, then restarts
+with zero data. It checks the serial bridge, raw receiver and formatter input
+from the first returning edge. `raw` shows the first two accepted receiver
+samples in order. `raw_bad` and `fmt_bad` count nonzero samples. `first_bad`
+and `id` identify the first such sample at the formatter. Bit 0 in each
+failure mask means a stop after the first codec bit, bit 63 after the last.
+The raw mask shows which stops produced stale data inside the receiver.
+Nonzero serial data or any leak to the formatter fails the sweep. After
+each stop the formatter must also deliver a new stereo test pattern.
+The first fresh pair must arrive 520 or 521 ticks after the last silence
+pair at 25 MHz. The sweep checks the following interval too. Three restart
+cases count accepted stereo pairs across four 4 ms bins, including one
+without any codec clock. Expect 192 pairs per bin, 768 in total.
+
 Run the routed timing checks as well: the setup and hold requirements for
 `I2SO_D0` apply at the rising edge of `I2SO_MCLK`, the serial clock
 forwarded to the codec. The timing gate requires paths for the data and

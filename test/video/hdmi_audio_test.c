@@ -16,6 +16,7 @@
 static u8 log_bytes[1024];
 static unsigned log_len, writes, sends;
 static int fail_write = -1;
+static int bus_busy;
 static u8 registers[256], pointer;
 /* The video interrupt, and a mode set it wants to run during a send. */
 static uint32_t video_irq_enabled = 1;
@@ -55,7 +56,7 @@ s32 XIicPs_CfgInitialize(XIicPs *instance, XIicPs_Config *config, u32 address)
 	(void)instance; (void)config; (void)address;
 	return XST_SUCCESS;
 }
-s32 XIicPs_BusIsBusy(XIicPs *instance) { (void)instance; return 0; }
+s32 XIicPs_BusIsBusy(XIicPs *instance) { (void)instance; return bus_busy; }
 s32 XIicPs_SelfTest(XIicPs *instance) { (void)instance; return XST_SUCCESS; }
 s32 XIicPs_SetSClk(XIicPs *instance, u32 rate)
 {
@@ -295,6 +296,44 @@ static void test_failed_sends(void)
 	}
 }
 
+static void test_incremental_rearm(void)
+{
+	power_on();
+	assert(hdmi_audio_rearm_step() && sends == 0);
+	hdmi_audio_configure(1);
+	set_mode();
+	clear_log();
+	hdmi_audio_codec_ready(0);
+	ASSERT_LOG(mute_only);
+	/* A video IRQ lands partway through the indexed writes. The next
+	 * pass must start from mute, not send a stale register or data. */
+	for (unsigned i = 0; i < 7; ++i)
+		assert(!hdmi_audio_rearm_step() && writes == i + 1);
+	clear_log();
+	irq_attempt_armed = 1;
+	assert(!hdmi_audio_rearm_step());
+	assert(!irq_deferred && video_irq_enabled && !logged(0x26, 0x81));
+	clear_log();
+	for (unsigned i = 0; i < 10; ++i) {
+		assert(hdmi_audio_rearm_step() == (i == 9));
+		assert(writes == i + 1);
+	}
+	ASSERT_LOG(rearm);
+
+	hdmi_audio_codec_ready(0);
+	clear_log();
+	fail_write = 1;
+	assert(!hdmi_audio_rearm_step());
+	assert(hdmi_audio_rearm_step() && !logged(0x26, 0x81));
+	clear_log();
+	bus_busy = 1;
+	hdmi_audio_codec_ready(0);
+	assert(hdmi_audio_rearm_step() && !sends && video_irq_enabled);
+	bus_busy = 0;
+	set_mode();
+	ASSERT_LOG(ready_change);
+}
+
 int main(void)
 {
 	test_default_output_unchanged();
@@ -302,6 +341,7 @@ int main(void)
 	test_irq_held_off();
 	test_codec_first();
 	test_failed_sends();
+	test_incremental_rearm();
 	puts("hdmi audio: PASS");
 	return 0;
 }
