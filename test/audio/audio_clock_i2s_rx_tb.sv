@@ -2,7 +2,8 @@
 
 /*
  * Integration test for stereo capture and the exact encrypted Xilinx
- * i2s_receiver_v1_0_2 used by the Vivado 2018.3 generated design.
+ * i2s_receiver_v1_0_2 used by the Vivado 2018.3 generated design, followed
+ * by audio_capture_silence feeding a simulated capture formatter.
  */
 module audio_clock_i2s_rx_tb;
   localparam [31:0] FIRST_PAIR = 32'h8000_7fff;
@@ -42,12 +43,15 @@ module audio_clock_i2s_rx_tb;
   wire [31:0] axis_tdata;
   wire [2:0] axis_tid;
   wire axis_tvalid;
-  reg axis_tready = 1'b1;
+  wire axis_tready;
+
+  wire [31:0] fmt_tdata;
+  wire [7:0] fmt_tid;
+  wire fmt_tvalid;
+  wire fmt_tready;
 
   integer checked_pairs = 0;
   integer next_pair = 0;
-  reg [15:0] last_left;
-  reg have_left = 0;
   reg checking = 0;
 
   audio_clock bridge (
@@ -97,13 +101,52 @@ module audio_clock_i2s_rx_tb;
     .m_axis_aud_tready(axis_tready)
   );
 
+  audio_capture_silence silence (
+    .clk(axi_clk), .resetn(axi_resetn), .codec_bclk(raw_bclk),
+    .rx_data(axis_tdata), .rx_id(axis_tid), .rx_valid(axis_tvalid),
+    .rx_ready(axis_tready), .out_data(fmt_tdata), .out_id(fmt_tid),
+    .out_valid(fmt_tvalid), .out_ready(fmt_tready)
+  );
+
+  // The actual S2MM buffer waits for VALID before raising READY. It
+  // releases eight stereo pairs per transaction to the data mover.
+  wire dma_valid, dma_last;
+  wire [31:0] dma_data;
+  wire [3:0] dma_id;
+  audio_formatter_v1_0_0_s2mm_buffer formatter (
+    .axis_clk(axi_clk), .axis_resetn(axi_resetn), .start_dma(1'b1),
+    .no_of_valid_channels(4'd2), .pcm_data_width(3'd1),
+    .s_axis_tvalid(fmt_tvalid), .s_axis_tid(fmt_tid),
+    .s_axis_wdata(fmt_tdata), .s_axis_tready(fmt_tready),
+    .m_axis_tvalid(dma_valid), .m_axis_tdata(dma_data),
+    .m_axis_tid(dma_id), .m_axis_tlast(dma_last), .m_axis_tready(1'b1),
+    .start_command_generation()
+  );
+
+  reg [31:0] expected [0:31];
+  integer accepted = 0, drained = 0;
+  always @(posedge axi_clk) begin
+    if (fmt_tvalid && fmt_tready) begin
+      if (accepted - drained >= 32) $fatal(1, "formatter stopped draining");
+      expected[accepted % 32] = fmt_tdata;
+      accepted = accepted + 1;
+    end
+    if (axi_resetn && dma_valid) begin
+      if (drained >= accepted || dma_data !== expected[drained % 32] ||
+          dma_id !== drained % 2 || dma_last !== (drained % 16 == 15))
+        $fatal(1, "bad formatter output at beat %d: %h id=%h last=%b",
+               drained, dma_data, dma_id, dma_last);
+      drained = drained + 1;
+    end
+  end
+
   // Observe the actual Xilinx subframes across a mid-slot clock loss.
   // Short bins let this bench cover complete bins within the 50 us gap.
   reg [12:0] probe_control = 0;
   wire [31:0] probe_data;
   audio_capture_probe #(.BIN_TICKS(250)) probe (
     .clk(axi_clk), .resetn(axi_resetn), .codec_bclk(raw_bclk),
-    .codec_reset_n(bridge_resetn), .rx_data(axis_tdata), .rx_id(axis_tid),
+    .codec_reset_n(bridge_resetn), .rx_data(axis_tdata), .rx_id({5'b0, axis_tid}),
     .rx_valid(axis_tvalid), .rx_ready(axis_tready), .rx_irq(1'b0),
     .tx_irq(1'b0), .control(probe_control), .readback(probe_data)
   );
@@ -200,26 +243,123 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
+  // Complete pairs accepted from the Xilinx receiver, which the formatter
+  // must see in order with [31:4] intact. A codec clock stop voids a left
+  // word which has no right word yet.
+  reg [55:0] raw_fifo [0:7];
+  integer raw_wr = 0;
+  integer raw_rd = 0;
+  reg [27:0] raw_left;
+  reg raw_have_left = 0;
+  realtime last_fall = 0;
+  reg recovering = 0;
+
+  always @(negedge raw_bclk) begin
+    if ($realtime - last_fall > 2000) begin
+      raw_have_left = 0;
+      recovering = 1;
+    end
+    last_fall = $realtime;
+  end
+
   always @(posedge axi_clk) begin
-    if (axis_tvalid && axis_tready) begin
+    if (axi_resetn && axis_tvalid && axis_tready) begin
       if (axis_tid === 0) begin
-        if (checking && have_left) $fatal(1, "two left words");
-        last_left = axis_tdata[27:12];
-        have_left = 1;
+        raw_left = axis_tdata[31:4];
+        raw_have_left = 1;
       end else if (axis_tid === 1) begin
-        if (checking && !have_left) $fatal(1, "two right words");
-        if (!checking && have_left && {last_left, axis_tdata[27:12]} === FIRST_PAIR)
-          checking = 1;
-        if (checking) begin
-          if ({last_left, axis_tdata[27:12]} !== pattern(next_pair))
-            $fatal(1, "pair %d: got %h %h, expected %h",
-                   next_pair, last_left, axis_tdata[27:12], pattern(next_pair));
-          checked_pairs = checked_pairs + 1;
-          next_pair = (next_pair + 1) % 18;
+        if (raw_have_left) begin
+          if (raw_wr - raw_rd >= 4) $fatal(1, "real pairs not forwarded");
+          raw_fifo[raw_wr % 8] = {raw_left, axis_tdata[31:4]};
+          raw_wr = raw_wr + 1;
         end
-        have_left = 0;
+        raw_have_left = 0;
       end else
         $fatal(1, "bad channel %d", axis_tid);
+    end
+  end
+
+  integer ticks = 0;
+  integer pairs_out = 0;
+  integer fill_out = 0;
+  integer pair_start = 0;
+  integer prev_start = -1;
+  // Current run of consecutive silent pairs.
+  integer run_pairs = 0;
+  integer run_first = 0;
+  integer run_last = 0;
+  reg prev_fill = 0;
+  reg is_fill;
+  reg want_right = 0;
+  reg waiting = 0;
+  reg [39:0] waiting_word;
+  reg [31:0] out_left;
+
+  always @(posedge axi_clk) begin
+    ticks = ticks + 1;
+    if (axi_resetn) begin
+      if (fmt_tvalid !== 1'b0 && fmt_tvalid !== 1'b1)
+        $fatal(1, "output valid unknown");
+      if (waiting && (!fmt_tvalid || {fmt_tid, fmt_tdata} !== waiting_word))
+        $fatal(1, "output changed under backpressure");
+      if (fmt_tvalid && !waiting && !want_right)
+        pair_start = ticks;
+      waiting = fmt_tvalid && !fmt_tready;
+      waiting_word = {fmt_tid, fmt_tdata};
+
+      if (fmt_tvalid && fmt_tready) begin
+        if (fmt_tid !== {7'd0, want_right})
+          $fatal(1, "output channel %h, expected %d", fmt_tid, want_right);
+        if (!want_right) begin
+          if (fmt_tdata[3:0] !== (pairs_out % 192 == 0 ? 4'd1 : 4'd2))
+            $fatal(1, "left preamble %h in pair %d", fmt_tdata[3:0], pairs_out);
+          out_left = fmt_tdata;
+        end else begin
+          if (fmt_tdata[3:0] !== 4'd3)
+            $fatal(1, "right preamble %h in pair %d", fmt_tdata[3:0], pairs_out);
+
+          is_fill = !(raw_rd != raw_wr &&
+                      {out_left[31:4], fmt_tdata[31:4]} === raw_fifo[raw_rd % 8]);
+          if (is_fill) begin
+            if ({out_left[31:4], fmt_tdata[31:4]} !== 56'd0)
+              $fatal(1, "pair %d is neither received nor silent: %h %h",
+                     pairs_out, out_left, fmt_tdata);
+            if (pairs_out == fill_out) $fatal(1, "silence before first real pair");
+            if (!recovering && $realtime - last_fall < 1280)
+              $fatal(1, "silence inserted while the codec clock runs");
+            fill_out = fill_out + 1;
+            if (run_pairs == 0) run_first = pair_start;
+            run_last = pair_start;
+            run_pairs = run_pairs + 1;
+          end else begin
+            raw_rd = raw_rd + 1;
+            recovering = 0;
+            run_pairs = 0;
+          end
+
+          // A frame is 520.8 clocks; loss detection may delay the first fill.
+          if (prev_start >= 0 && (is_fill || prev_fill)) begin
+            if (pair_start - prev_start > 600 ||
+                (is_fill && pair_start - prev_start < 505))
+              $fatal(1, "silence pacing: %d clocks before pair %d",
+                     pair_start - prev_start, pairs_out);
+          end
+          prev_start = pair_start;
+          prev_fill = is_fill;
+          pairs_out = pairs_out + 1;
+
+          if (!checking && {out_left[27:12], fmt_tdata[27:12]} === FIRST_PAIR)
+            checking = 1;
+          if (checking) begin
+            if ({out_left[27:12], fmt_tdata[27:12]} !== pattern(next_pair))
+              $fatal(1, "pair %d: got %h %h, expected %h", next_pair,
+                     out_left[27:12], fmt_tdata[27:12], pattern(next_pair));
+            checked_pairs = checked_pairs + 1;
+            next_pair = (next_pair + 1) % 18;
+          end
+        end
+        want_right = !want_right;
+      end
     end
   end
 
@@ -237,6 +377,7 @@ module audio_clock_i2s_rx_tb;
     end
   endtask
 
+  integer mark;
   initial begin
     repeat (8) @(posedge fclk_in);
     bridge_resetn = 1'b1;
@@ -244,12 +385,46 @@ module audio_clock_i2s_rx_tb;
     axi_resetn = 1'b1;
     repeat (8) @(posedge axi_clk);
     axi_write(8'h08, 32'h00000001);
+    // A left word without its right word must not start any output.
+    send_bits(45, 32'h4321_9876);
+    #100000;
+    if (pairs_out != 0 || want_right)
+      $fatal(1, "output before the first real pair");
+
     check_stream();
+    mark = fill_out;
     send_bits(13, 32'h4321_9876);
     #50003;
     check_stream();
+    if (fill_out - mark < 2)
+      $fatal(1, "no silence across the short clock loss");
+
+    // Stop for 2 ms inside a right slot, leaving an unmatched left word.
+    repeat (4) send_bits(64, 32'h1357_9bdf);
+    send_bits(45, 32'h4321_9876);
+    #2000000;
+    if (run_pairs < 94 || run_pairs > 98)
+      $fatal(1, "%d silent pairs in 2 ms", run_pairs);
+    // 48 kHz from 25 MHz is 3125 clocks per 6 pairs.
+    mark = (run_last - run_first)*6 - (run_pairs - 1)*3125;
+    if (mark < -60 || mark > 60)
+      $fatal(1, "silence rate: %d pairs over %d clocks",
+             run_pairs, run_last - run_first);
+    check_stream();
+
+    mark = fill_out;
+    #200000;
+    if (fill_out - mark < 8)
+      $fatal(1, "silence did not continue after the last stream");
+
+    if (raw_rd != raw_wr)
+      $fatal(1, "%d real pairs never reached the formatter", raw_wr - raw_rd);
+    if (pairs_out <= 192)
+      $fatal(1, "AES3 block wrap not exercised");
+    if (accepted - drained >= 16)
+      $fatal(1, "formatter has an undelivered transaction");
     check_trace();
-    $display("STEREO RX PASS before and after codec restart");
+    $display("STEREO RX PASS before and after codec restart: %d formatter beats", drained);
     $finish;
   end
 

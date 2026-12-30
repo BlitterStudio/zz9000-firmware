@@ -270,6 +270,7 @@ set files [list \
  [file normalize "${origin_dir}/video_overlay_linebuffer.v" ]\
  [file normalize "${origin_dir}/video_overlay_filter.v" ]\
  [file normalize "${origin_dir}/ZZ9000_proto.srcs/sources_1/new/audio_clock.v" ]\
+ [file normalize "${origin_dir}/audio_capture_silence.v" ]\
  [file normalize "${origin_dir}/ZZ9000_proto.srcs/sources_1/bd/zz9000_ps/hdl/zz9000_ps_wrapper.v" ]\
 ]
 set ax_probe [expr {[info exists ::env(ZZ9000_AX_PROBE)] && $::env(ZZ9000_AX_PROBE) eq "1"}]
@@ -470,6 +471,7 @@ proc cr_bd_zz9000_ps { parentCell } {
      set list_check_mods "\
   MNTZorro_v0_1_S00_AXI\
   audio_clock\
+  audio_capture_silence\
   video_formatter\
   "
 
@@ -804,6 +806,8 @@ proc create_hier_cell_video { parentCell nameHier } {
    CONFIG.C_S2MM_ADDR_WIDTH {64} \
    CONFIG.C_S2MM_ASYNC_CLOCK {1} \
  ] $audio_formatter_0
+
+  create_bd_cell -type module -reference audio_capture_silence capture_silence
 
   # Create instance: audio_formatter_1, and set properties
   set audio_formatter_1 [ create_bd_cell -type ip -vlnv xilinx.com:ip:audio_formatter:1.0 audio_formatter_1 ]
@@ -1469,24 +1473,17 @@ proc create_hier_cell_video { parentCell nameHier } {
     connect_bd_intf_net -intf_net RasterIX_command_fifo [get_bd_intf_pins ps7_0_axi_periph/M08_AXI] [get_bd_intf_pins gpu_cmd_fifo/S_AXI]
     connect_bd_intf_net -intf_net RasterIX_command_data [get_bd_intf_pins ps7_0_axi_periph/M09_AXI] [get_bd_intf_pins gpu_cmd_fifo/S_AXI_FULL]
   }
-  if {$ax_probe} {
-    # In 2018.3 tapping one pin overrides that signal in a bundled AXIS
-    # connection. Wire both existing endpoints and the observer together.
-    foreach lane {data valid ready} {
-      connect_bd_net [get_bd_pins i2s_receiver_0/m_axis_aud_t$lane] \
-        [get_bd_pins audio_formatter_1/s_axis_s2mm_t$lane] [get_bd_pins ax_probe/rx_$lane]
+  # In Vivado 2018.3 a scalar tap overrides that lane in a bundled AXIS
+  # connection. Use explicit nets so the probe sees the same four signals
+  # as the formatter, including the zero frames during clock loss.
+  foreach lane {data id valid ready} {
+    connect_bd_net [get_bd_pins i2s_receiver_0/m_axis_aud_t$lane] \
+      [get_bd_pins capture_silence/rx_$lane]
+    connect_bd_net -net capture_$lane [get_bd_pins capture_silence/out_$lane] \
+      [get_bd_pins audio_formatter_1/s_axis_s2mm_t$lane]
+    if {$ax_probe} {
+      connect_bd_net -net capture_$lane [get_bd_pins ax_probe/rx_$lane]
     }
-    # Match the bundle's zero extension from the 3-bit receiver ID to 8 bits.
-    set pad [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant:1.1 ax_id_pad]
-    set_property -dict [list CONFIG.CONST_WIDTH {5} CONFIG.CONST_VAL {0}] $pad
-    set extend [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconcat:2.1 ax_id_extend]
-    set_property -dict [list CONFIG.NUM_PORTS {2} CONFIG.IN0_WIDTH {3} CONFIG.IN1_WIDTH {5}] $extend
-    connect_bd_net [get_bd_pins i2s_receiver_0/m_axis_aud_tid] \
-      [get_bd_pins ax_id_extend/In0] [get_bd_pins ax_probe/rx_id]
-    connect_bd_net [get_bd_pins ax_id_pad/dout] [get_bd_pins ax_id_extend/In1]
-    connect_bd_net [get_bd_pins ax_id_extend/dout] [get_bd_pins audio_formatter_1/s_axis_s2mm_tid]
-  } else {
-    connect_bd_intf_net -intf_net i2s_receiver_0_m_axis_aud [get_bd_intf_pins audio_formatter_1/s_axis_s2mm] [get_bd_intf_pins i2s_receiver_0/m_axis_aud]
   }
   connect_bd_intf_net -intf_net processing_system7_0_DDR [get_bd_intf_ports DDR] [get_bd_intf_pins processing_system7_0/DDR]
   connect_bd_intf_net -intf_net processing_system7_0_FIXED_IO [get_bd_intf_ports FIXED_IO] [get_bd_intf_pins processing_system7_0/FIXED_IO]
@@ -1637,6 +1634,10 @@ proc create_hier_cell_video { parentCell nameHier } {
   create_bd_addr_seg -range 0x00010000 -offset 0x83C30000 [get_bd_addr_spaces processing_system7_0/Data] [get_bd_addr_segs i2s_transmitter_0/s_axi_ctrl/Reg] SEG_i2s_transmitter_0_Reg
   create_bd_addr_seg -range 0x40000000 -offset 0x00000000 [get_bd_addr_spaces video/axi_vdma_0/Data_MM2S] [get_bd_addr_segs processing_system7_0/S_AXI_HP0/HP0_DDR_LOWOCM] SEG_processing_system7_0_HP0_DDR_LOWOCM
   create_bd_addr_seg -range 0x40000000 -offset 0x00000000 [get_bd_addr_spaces video/axi_vdma_1/Data_MM2S] [get_bd_addr_segs processing_system7_0/S_AXI_HP0/HP0_DDR_LOWOCM] SEG_processing_system7_0_HP0_DDR_LOWOCM_1
+
+  connect_bd_net -net S00_ACLK_1 [get_bd_pins capture_silence/clk]
+  connect_bd_net -net rst_ps7_0_25M_peripheral_aresetn [get_bd_pins capture_silence/resetn]
+  connect_bd_net [get_bd_ports I2SO_BCLK] [get_bd_pins capture_silence/codec_bclk]
 
   if {$ax_probe} {
     connect_bd_net -net S00_ACLK_1 [get_bd_pins ${probe_mi}_ACLK] \
@@ -1808,7 +1809,6 @@ preplace netloc MNTZorro_v0_1_S00_AXI_0_ZORRO_ADDRDIR2 1 6 2 NJ 2090 2970J
 preplace netloc MNTZorro_v0_1_S00_AXI_0_ZORRO_NSLAVE 1 6 2 NJ 2150 2970J
 preplace netloc axi_interconnect_3_M00_AXI 1 5 1 2100
 preplace netloc ZORRO_DOE_1 1 0 6 NJ 1820 NJ 1820 NJ 1820 NJ 1820 NJ 1820 NJ
-preplace netloc i2s_receiver_0_m_axis_aud 1 3 1 1230
 preplace netloc audio_clock_0_bclk_out 1 2 6 820 -20 NJ -20 NJ -20 2140 -20 2750 20 NJ
 preplace netloc i2s_transmitter_0_sdata_0_out 1 6 2 NJ 490 NJ
 preplace netloc MNTZorro_v0_1_S00_AXI_0_ZORRO_DATADIR 1 6 2 NJ 2050 2970J

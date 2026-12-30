@@ -1,6 +1,6 @@
 `timescale 1ns / 1ps
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Diagnostic only. Observe the receiver/formatter link without driving it.
+// Diagnostic only. Observe the capture formatter input without driving it.
 module audio_capture_probe #(
     parameter integer BIN_TICKS = 100000
 ) (
@@ -13,7 +13,7 @@ module audio_capture_probe #(
     input wire codec_bclk,
     input wire codec_reset_n,
     input wire [31:0] rx_data,
-    input wire [2:0] rx_id,
+    input wire [7:0] rx_id,
     input wire rx_valid,
     input wire rx_ready,
     input wire rx_irq,
@@ -32,7 +32,7 @@ module audio_capture_probe #(
     wire fall = prev_bclk && !bclk;
     wire accepted = rx_valid && rx_ready;
     wire pair = accepted && have_left && rx_id == 1;
-    wire bad_id = accepted && rx_id != {2'b00, have_left};
+    wire bad_id = accepted && rx_id != {7'b0, have_left};
     always @(posedge clk) begin
         prev_bclk <= bclk;
         prev_rx_irq <= rx_irq;

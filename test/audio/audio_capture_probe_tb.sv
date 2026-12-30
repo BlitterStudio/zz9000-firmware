@@ -3,7 +3,7 @@
 module audio_capture_probe_tb;
   reg clk = 0, resetn = 0, bclk = 0, codec_up = 1;
   reg valid = 0, ready = 1, irq = 0, tx_irq = 0;
-  reg [2:0] id = 0;
+  reg [7:0] id = 0;
   reg [31:0] data = 0;
   reg [12:0] control = 0;
   wire [31:0] result;
