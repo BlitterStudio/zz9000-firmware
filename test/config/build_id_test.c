@@ -42,6 +42,14 @@ _Static_assert(ZZ9K_CPU_CLOCK_LOW == CPU_CLOCK_LOW &&
 _Static_assert(ZZ_CONFIG_KEY_CPU_OVERCLOCK == 52, "CPU overclock key");
 _Static_assert(ZZ9K_CFG_KEY_CPU_OVERCLOCK == ZZ_CONFIG_KEY_CPU_OVERCLOCK,
                "SDK and firmware CPU overclock keys differ");
+_Static_assert(ZZ_CONFIG_KEY_CPU_THERMAL == 53 &&
+               ZZ9K_CFG_KEY_CPU_THERMAL == ZZ_CONFIG_KEY_CPU_THERMAL &&
+               ZZ9K_CPU_THERMAL_MHZ_MASK == CPU_THERMAL_MHZ_MASK &&
+               ZZ9K_CPU_THERMAL_SHIFT == CPU_THERMAL_SHIFT &&
+               ZZ9K_CPU_THERMAL_900 == CPU_THERMAL_900 &&
+               ZZ9K_CPU_THERMAL_667 == CPU_THERMAL_667 &&
+               ZZ9K_CPU_THERMAL_500 == CPU_THERMAL_500,
+               "SDK and firmware thermal status differ");
 _Static_assert(ZZ_CONFIG_KEY_Z3_WRITE == 50, "Zorro III write path key");
 _Static_assert(ZZ9K_CFG_KEY_Z3_WRITE == ZZ_CONFIG_KEY_Z3_WRITE,
                "SDK and firmware Zorro III write path keys differ");

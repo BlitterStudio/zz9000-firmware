@@ -150,7 +150,7 @@ word halves, including the upper half used by Zorro II reads.
 | `offscreen_bitmaps` | `on`, `off`, `1`, `0` | Enables or disables Picasso96 off-screen bitmaps. |
 | `video_overlay` | `on`, `off`, `1`, `0` | Enables or disables the Picasso96 video window. |
 | `rasterix_clock` | `auto`, `on` | Zorro III RasterIX clock. `auto` (default) stops the 3D renderer's clock while it is idle, `on` keeps it running. Ignored by bitstreams without idle clock control. |
-| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) runs the card's ARM CPU at the working clock (667 MHz by default), drops to 500 MHz after 500 ms without work and, where the board's clock setup allows it, to 400 MHz after 5 seconds without work. `performance` keeps the working clock, `powersave` keeps 500 MHz. |
+| `cpu_clock` | `auto`, `performance`, `powersave` | `auto` (default) drops from the working clock to 500 MHz after 500 ms without work and, where supported, to 400 MHz after 5 seconds. `performance` skips these idle steps. Both follow the [temperature limit](#arm-cpu-temperature-limit). `powersave` keeps 500 MHz. |
 | `cpu_overclock` | `667`–`1100` | Working clock of the card's ARM CPU in MHz; see [ARM CPU overclock](#arm-cpu-overclock). `667` (default) is no overclock. |
 | `zorro3_write` | `safe`, `fast`, `fastest` | How early the card answers a Zorro III access to its memory; see [Zorro III write path](#zorro-iii-write-path). `fast` is the default. A line with any other value, or with none, selects `safe`. Ignored by bitstreams with one write path. |
 
@@ -175,9 +175,9 @@ at cold boot only and rounds the value to the nearest step of the ARM PLL,
 16.67 MHz: 683, 700, 717, 733, 750, 767, 783, 800 and so on up to 1100 MHz.
 A value outside 667 to 1100 is ignored.
 
-With the key set, `cpu_clock = auto` and `performance` work at this clock
-instead of 667 MHz. The idle steps of `auto` and `powersave` keep 500 and
-400 MHz. The card boots at 667 MHz, moves to the I/O PLL for about 200 µs
+With the key set, `auto` and `performance` can reach this clock instead of
+667 MHz. The idle speeds and `powersave` do not change.
+The card boots at 667 MHz, moves to the I/O PLL for about 200 µs
 while the ARM PLL locks to the new plan, and then selects it. If the PLL
 does not lock, the CPU stays at 500 MHz until the next power cycle. A clock
 plan the firmware does not own (see `cpu_clock`) keeps 667 MHz.
@@ -200,7 +200,34 @@ usable and the file can be changed. The next power cycle or card reboot
 tries the overclock again.
 
 The console reports the result once: `[clock] ARM CPU overclocked to
-<n> MHz`, or why the overclock was not applied.
+<n> MHz`, a temperature limit, or why the overclock was not applied.
+
+### ARM CPU temperature limit
+
+On cards with CPU clock control, the firmware checks the chip temperature
+before the first boost and every 250 ms in the main loop. It limits the
+working clock even in `performance` mode and with ZZTop closed.
+
+| When the chip reaches | Maximum CPU clock | Release this limit below |
+|---|---|---|
+| 70 °C | 900 MHz | 65 °C |
+| 75 °C | 667 MHz | 70 °C |
+| 80 °C | 500 MHz | 75 °C |
+
+The most restrictive limit applies. For example, a card set to 1100 MHz
+that reaches 80 °C stays at 500 MHz until it cools below 75 °C. It can
+then reach 667 MHz, 900 MHz below 70 °C and 1100 MHz below 65 °C.
+A limit never raises the clock. `auto` can still idle at 400 MHz.
+The firmware leaves the policy and `ZZ9000.CFG` unchanged.
+
+In ZZTop, **Clocks** shows the actual speed and any thermal limit.
+A failed temperature sensor self-test also limits the CPU to 500 MHz.
+Clock changes wait for any I²C transfer to finish. This limit cannot
+shut down the card or guarantee stability above the chip's rated speed.
+Keep the heatsink fitted and maintain airflow. If the temperature keeps
+rising at 500 MHz, switch off and check the cooling.
+
+### Gamma
 
 The `gamma` value is the boot gamma. `REG_ZZ_GAMMA` (`0x64`) changes the output
 gamma live, in hundredths (`20`–`500`, `0` or `100` for identity), and the

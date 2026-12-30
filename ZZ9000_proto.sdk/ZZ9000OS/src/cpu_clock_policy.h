@@ -19,4 +19,11 @@ enum cpu_clock_policy {
 #define CPU_CLOCK_LOW  4U  /* 500 or 400 MHz */
 #define CPU_CLOCK_DEEP 8U  /* 400 MHz */
 
+/* Key 53: live MHz and the active working-clock ceiling, if any. */
+#define CPU_THERMAL_MHZ_MASK 0x07ffU
+#define CPU_THERMAL_SHIFT    14U
+#define CPU_THERMAL_900      1U
+#define CPU_THERMAL_667      2U
+#define CPU_THERMAL_500      3U
+
 #endif

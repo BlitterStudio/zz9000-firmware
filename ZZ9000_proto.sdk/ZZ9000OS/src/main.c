@@ -1351,10 +1351,13 @@ static void overclock_report(void)
 {
 	uint16_t present;
 
-	(void)cpu_clock_query(&present);
-	if (cpu_clock_timer_hz() > COUNTS_PER_SECOND) {
-		printf("[clock] ARM CPU overclocked to %lu MHz\n",
+	uint16_t state = cpu_clock_thermal_query(&present);
+	if (state >> CPU_THERMAL_SHIFT) {
+		printf("[clock] thermal limit active on %lu MHz ARM plan\n",
 		       (unsigned long)cpu_clock_overclock_mhz());
+	} else if ((state & CPU_THERMAL_MHZ_MASK) > 667U) {
+		printf("[clock] ARM CPU overclocked to %lu MHz\n",
+		       (unsigned long)(state & CPU_THERMAL_MHZ_MASK));
 	} else if (!present) {
 		printf("[clock] overclock not applied: CPU clock control stopped\n");
 	} else if (!cpu_clock_overclock_mhz()) {
@@ -3244,7 +3247,8 @@ int main() {
 					}
 					case REG_ZZ_TEMPERATURE: {
 						// includes REG_ZZ_VOLTAGE_AUX in lower 16 bits
-						data = (((uint32_t)(xadc_get_temperature()*10.0)) << 16) | ((uint32_t)(xadc_get_aux_voltage()*100.0));
+						data = ((uint32_t)(int32_t)(xadc_get_temperature() * 10.0f) << 16) |
+						       (uint32_t)(xadc_get_aux_voltage() * 100.0);
 						break;
 					}
 					case REG_ZZ_VOLTAGE_INT: {
@@ -3275,6 +3279,8 @@ int main() {
 						value = video_gamma_boot_query(&present);
 					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_CLOCK) {
 						value = cpu_clock_query(&present);
+					} else if (config_query_key == ZZ_CONFIG_KEY_CPU_THERMAL) {
+						value = cpu_clock_thermal_query(&present);
 					} else if (config_query_key == ZZ_CONFIG_KEY_Z3_WRITE) {
 						value = z3_write_query(&present);
 					} else if (config_query_key ==
@@ -3808,7 +3814,7 @@ int main() {
 					hk_due || pip_present_task_queued(),
 					zorro_request_pending);
 		cpu_clock_poll(module_now, clock_work || audio_scene_busy);
-		if (overclock_report_pending)
+		if (overclock_report_pending && !cpu_clock_relocking())
 			overclock_report();
 
 		/*

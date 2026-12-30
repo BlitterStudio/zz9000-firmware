@@ -140,6 +140,15 @@ typedef struct ZZ9KMediaClock {
  * clock. Present on firmware that reads the cpu_overclock key. Only the
  * file changes it, at the next cold boot. */
 #define ZZ9K_CFG_KEY_CPU_OVERCLOCK        52U
+/* Query only, when present: bits 10:0 give actual MHz, including idle.
+ * Bits 15:14 report a ceiling that reduces the working clock, even during
+ * Auto idle. Zero means no reduction. Ignore bits 13:11. */
+#define ZZ9K_CFG_KEY_CPU_THERMAL          53U
+#define ZZ9K_CPU_THERMAL_MHZ_MASK         0x07ffU
+#define ZZ9K_CPU_THERMAL_SHIFT            14U
+#define ZZ9K_CPU_THERMAL_900              1U
+#define ZZ9K_CPU_THERMAL_667              2U
+#define ZZ9K_CPU_THERMAL_500              3U
 #define ZZ9K_REG_CPU_CLOCK                0x013cU
 #define ZZ9K_CPU_CLOCK_AUTO               0U
 #define ZZ9K_CPU_CLOCK_PERFORMANCE        1U

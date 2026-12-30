@@ -330,20 +330,29 @@ Read key 52 (`ZZ9K_CFG_KEY_CPU_OVERCLOCK`) the same way. Its flag is set on
 firmware that reads [`cpu_overclock`](configuration.md#arm-cpu-overclock)
 at cold boot. A non-zero value gives the working clock in MHz, even while
 the CPU runs at a lower speed. If the key is absent or zero, the working
-clock defaults to 667 MHz. Use key 48 to check the current speed and policy:
+clock defaults to 667 MHz. Key 52 does not change with temperature.
+Use key 48 to check the policy and low-speed states:
 
 | Bits | Meaning |
 |---|---|
 | 1:0 | Policy: 0 Auto, 1 Performance, 2 Power saving |
-| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at the working clock |
+| 2 | 1 while the CPU runs at 500 or 400 MHz, 0 at 667 MHz or above |
 | 3 | 1 while the CPU runs at 400 MHz |
 | 15:4 | Reserved; ignore them |
 
-Auto uses the working clock while busy. It drops to 500 MHz after a
-500 ms quiet period, and to 400 MHz once the card has been quiet for 5
-seconds in total. Work restores the working clock, passing through 500 MHz
-when waking from 400 MHz. Performance keeps the working clock. Power
-saving keeps the CPU at 500 MHz even under load.
+Read key 53 (`ZZ9K_CFG_KEY_CPU_THERMAL`) for the actual CPU speed and
+[temperature limit](configuration.md#arm-cpu-temperature-limit) in one
+sample. Bits 10:0 give MHz, including idle and the 500 MHz interval during
+a PLL change. Ignore bits 13:11. Bits 15:14 give the ceiling if it reduces
+the working clock: 0 none, 1 900 MHz, 2 667 MHz, 3 500 MHz. Auto keeps
+this code while idle. Power saving reports zero. If key 53 is absent but
+key 48 is present, use the low-speed bits and the working clock as before.
+
+Auto uses the working clock up to the thermal ceiling while busy. It drops
+to 500 MHz after 500 ms without work and to 400 MHz after 5 seconds in
+total. It passes through 500 MHz when waking from 400 MHz. Performance
+honours the same ceiling without the idle steps. Power saving keeps the
+CPU at 500 MHz even under load.
 
 The 400 MHz step needs a compatible clock setup on the board. Without one,
 Auto uses 667 and 500 MHz only. If the PLL fails to lock while the firmware

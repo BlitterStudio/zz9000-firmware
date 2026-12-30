@@ -78,9 +78,13 @@ test: $(TARGET) $(HOST_TARGET) $(L2_MAINT_TARGET) $(FALLBACK_RECOVERY_TARGET) $(
 	done
 	$(CPU_CLOCK_TARGET) overclock 1100 lock-failure
 	$(CPU_CLOCK_TARGET) overclock 1100 shared-pll
+	for mhz in 667 683 900 1100; do \
+		$(CPU_CLOCK_TARGET) thermal $$mhz || exit 1; \
+	done
 
 $(CPU_CLOCK_TARGET): cpu_clock_test.c cpu_clock_test_hw.h $(SRC_DIR)/cpu_clock.c \
-		$(SRC_DIR)/cpu_clock.h $(SRC_DIR)/cpu_clock_policy.h $(SRC_DIR)/zz_regs.h $(SRC_DIR)/watchdog.h
+		$(SRC_DIR)/cpu_clock.h $(SRC_DIR)/cpu_clock_policy.h $(SRC_DIR)/zz_regs.h $(SRC_DIR)/watchdog.h \
+		$(SRC_DIR)/adc.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -I. -I$(SRC_DIR) $(CFLAGS) -Werror -DCPU_CLOCK_HOST_TEST -o $@ cpu_clock_test.c $(SRC_DIR)/cpu_clock.c
 
