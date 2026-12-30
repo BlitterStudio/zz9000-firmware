@@ -447,7 +447,7 @@ static void draw_overlay(unsigned long frame)
 
 /* Count completion before sleeping. Carry both late frames and timer
  * overshoot into the next slot, even across a 32-bit EClock time wrap. */
-static int finish_slot(unsigned long *since, unsigned long after)
+static int finish_slot(unsigned long *since, unsigned long after, int pending_slot)
 {
   uint64_t deadline = (uint64_t)steps[WHOLE].count * FRAME_US;
 
@@ -462,18 +462,29 @@ static int finish_slot(unsigned long *since, unsigned long after)
     }
   } else {
     pace.spare += deadline - pace.elapsed;
-    while (pace.elapsed < deadline) {
-      timer_request.tr_node.io_Command = TR_ADDREQUEST;
-      timer_request.tr_time.tv_secs = 0;
-      timer_request.tr_time.tv_micro = (ULONG)(deadline - pace.elapsed);
-      if (DoIO((struct IORequest *)&timer_request) != 0) {
-        printf("timer wait failed\n");
-        return 0;
-      }
-      after = now_us();
-      pace.elapsed += after - *since;
-      *since = after;
+  }
+
+  /* The draw is complete. Use any spare time to check the other slot
+   * before sleeping, carrying an overrun into the next interval. */
+  if (pending_slot >= 0) {
+    if (finish_picture(pending_slot) != 0) {
+      return 0;
     }
+    after = now_us();
+    pace.elapsed += after - *since;
+    *since = after;
+  }
+  while (pace.elapsed < deadline) {
+    timer_request.tr_node.io_Command = TR_ADDREQUEST;
+    timer_request.tr_time.tv_secs = 0;
+    timer_request.tr_time.tv_micro = (ULONG)(deadline - pace.elapsed);
+    if (DoIO((struct IORequest *)&timer_request) != 0) {
+      printf("timer wait failed\n");
+      return 0;
+    }
+    after = now_us();
+    pace.elapsed += after - *since;
+    *since = after;
   }
   return 1;
 }
@@ -487,8 +498,9 @@ static unsigned long game_work(unsigned long start)
   return end;
 }
 
-static int show_picture(const uint8_t *picture, unsigned long *since, int final,
-                        int feed_after_swap)
+/* Only overlapped playback has a pending conversion, and not on the last draw. */
+static int show_picture(const uint8_t *picture, unsigned long *since,
+                        int pending_slot, int feed_after_swap)
 {
   unsigned long begun = now_us(), after, concurrent = 0;
 
@@ -528,7 +540,7 @@ static int show_picture(const uint8_t *picture, unsigned long *since, int final,
     unsigned long start = now_us();
     concurrent += game_work(start) - start;
   }
-  if (paced || in_sequence || final) {
+  if (paced || pending_slot < 0) {
     glFinish();
   }
   after = now_us();
@@ -536,14 +548,14 @@ static int show_picture(const uint8_t *picture, unsigned long *since, int final,
   last_us = after - *since;
   add_step(WHOLE, last_us);
   if (paced) {
-    return finish_slot(since, after);
+    return finish_slot(since, after, pending_slot);
   }
   *since = after;
   if (steps[WHOLE].count == 1) {
     first_us = last_us;
   }
   slow_pictures += last_us > FRAME_US;
-  return 1;
+  return pending_slot < 0 || finish_picture(pending_slot) == 0;
 }
 
 static int make_textures(void)
@@ -804,7 +816,7 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
     decoded++;
     pace.preroll = now_us() - since;
     since = now_us();
-    if (in_sequence && !show_picture(slot_data(slot), &since, 0, 0)) {
+    if (in_sequence && !show_picture(slot_data(slot), &since, -1, 0)) {
       return 0;
     }
   }
@@ -833,18 +845,18 @@ static int play(uint32_t count, const ZZ9KMediaOutMpegInfo *info, int *last)
       next_feed = decoded + feed_interval;
     }
     /* Show the previous picture while the card converts the new one. */
-    if ((in_sequence || *last >= 0) &&
-        !show_picture(slot_data(in_sequence ? slot : *last), &since, 0,
-                      feed_after_swap)) {
-      return 0;
-    }
-    if (!in_sequence && finish_picture(slot) != 0) {
+    if (in_sequence || *last >= 0) {
+      if (!show_picture(slot_data(in_sequence ? slot : *last), &since,
+                        in_sequence ? -1 : slot, feed_after_swap)) {
+        return 0;
+      }
+    } else if (finish_picture(slot) != 0) {
       return 0;
     }
     *last = slot;
   }
   if (!in_sequence && *last >= 0 &&
-      !show_picture(slot_data(*last), &since, 1, 0)) {
+      !show_picture(slot_data(*last), &since, -1, 0)) {
     return 0;
   }
   if (stopped) {

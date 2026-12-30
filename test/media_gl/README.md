@@ -104,10 +104,12 @@ picture ready. This pre-roll is reported separately.
 
 Each picture has a 40000 microsecond slot. All deadlines count from the
 start of the clock: the first is 40000 microseconds after it, the second
-80000, and so on. The program calls `glFinish` after every swap. If a picture
-finishes early, it waits with timer.device until the next slot. If it finishes
-late, the next one starts at once. Late pictures are not skipped and do not
-move later deadlines, so the program catches up when it can.
+80000, and so on. The program calls `glFinish` after every swap. In overlapped
+playback it then checks that the next picture has finished converting, using
+part of the spare time reported for the current picture. It waits with
+timer.device only for the time left. If drawing or the check runs late, the
+next slot starts without a wait. The program never skips a picture or moves
+later deadlines.
 
 These times show when `glFinish` returned. They do not prove when the display
 scanned a picture out.
@@ -165,7 +167,7 @@ picture, so measure it with its own code.
 | copy to fast RAM | `COPY` only |
 | texture updates | all `glTexSubImage2D` calls, and `glFinish` with `SEQ` |
 | draw + swap | the film, optional sprites and `mglSwitchDisplay`, plus `glFinish` on the last picture or on every picture with `SEQ` or `PACE`. Excludes `AFTERSWAP` input and `NEXT` work. |
-| whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last. With `PACE`, the active time until the picture is presented, without the pacing wait |
+| whole picture | time between swaps, from the start of playback for the first picture through the final `glFinish` for the last. With `PACE`, the active time through `glFinish`, excluding the subsequent conversion check and pacing wait |
 
 At the end it draws the last picture from card memory and from Fast RAM.
 It draws and reads back black textures before each upload. The two black
