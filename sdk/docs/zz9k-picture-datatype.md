@@ -2,7 +2,7 @@
 
 Copyright (C) 2024-2026, Dimitris Panokostas / BlitterStudio
 
-`zz9k-picture.datatype 42.153` is a `picture.datatype` subclass for JPEG,
+`zz9k-picture.datatype 42.154` is a `picture.datatype` subclass for JPEG,
 PNG, and WebP images. It sends compressed input to the ZZ9000 image service,
 then publishes the decoded pixels through the Amiga DataTypes picture-object
 interface. The class is separate from the system class. Install it as
@@ -92,7 +92,12 @@ PNG output depends on the source and the target picture DataType interface:
 - Non-interlaced PNGs use partial-height streaming tiles. Interlaced PNGs use
   the full-height layout required by their combine path.
 
-With system `picture.datatype` 47.19, the class requests `PDTA_DestBitMap`
+With system `picture.datatype` 47.19, the class checks the alpha values in
+decoded RGBA PNGs. If every pixel is opaque, it reports a 24-bit picture
+without a mask so the system can scroll it without blending. Even one
+partially transparent pixel keeps the picture on the alpha path.
+
+On that version the class requests `PDTA_DestBitMap`
 after window layout if an opaque 24-bit picture extends beyond the visible
 area. Opening the picture can take longer. When the bitmap is in graphics
 memory, scrolling can then use fast on-card copies. The class leaves
@@ -100,8 +105,10 @@ memory, scrolling can then use fast on-card copies. The class leaves
 read the original pixels.
 
 Memory-backed input is copied directly into the shared staging buffer.
-File-backed input goes through a separate public read buffer. Both paths give
-the same pixels, palette, alpha and rendering.
+File-backed input goes through a separate public read buffer. Between reads,
+the class reuses that buffer for RGBA tiles that fit, so checking opacity
+doesn't require a second transfer from the card. Both paths give the same
+pixels, palette, alpha and rendering.
 
 The old framebuffer diagnostic values of `ENV:ZZ9K_PICTURE_RENDER_MODE`
 (`fill`, `scale` and their variants) select the DataType pixel path, so
@@ -143,8 +150,9 @@ compositing contract.
 
 ## Testing
 
-To check scrolling on `picture.datatype` 47.19, open an opaque JPEG larger
-than the MultiView window. Scroll in both directions. In a test client,
+To check scrolling on `picture.datatype` 47.19, open an opaque JPEG and
+an RGBA PNG with every alpha value set to 255. Use pictures larger than
+the MultiView window. Scroll in both directions. In a test client,
 check `PDTM_READPIXELARRAY` after scrolling. Avoid requesting `PDTA_BitMap`,
 `PDTA_ClassBitMap` or `PDTA_DestBitMap` before timing the scrolls: the
 system class can populate the bitmap on the first query.

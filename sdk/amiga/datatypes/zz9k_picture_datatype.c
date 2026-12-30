@@ -40,11 +40,11 @@
 
 #define ZZ9K_PICTURE_DATATYPE_NAME "zz9k-picture.datatype"
 #define ZZ9K_PICTURE_DATATYPE_VERSION 42
-#define ZZ9K_PICTURE_DATATYPE_REVISION 153
+#define ZZ9K_PICTURE_DATATYPE_REVISION 154
 #define ZZ9K_PICTURE_DATATYPE_ID_STRING \
-  "$VER: zz9k-picture.datatype 42.153 (29.12.2026) ZZ9000 SDK"
+  "$VER: zz9k-picture.datatype 42.154 (30.12.2026) ZZ9000 SDK"
 #define ZZ9K_PICTURE_BUILD_MARKER \
-  "metadata: build 2026-12-29 scroll-bitmap-v153"
+  "metadata: build 2026-12-30 opaque-png-v154"
 #define ZZ9K_PICTURE_OBJECT_NAME_BYTES 128U
 #define ZZ9K_PICTURE_SMALL_PLACEHOLDER_SIZE 64U
 #define ZZ9K_PICTURE_RGB_BYTES_PER_PIXEL 3U
@@ -223,6 +223,7 @@ typedef struct ZZ9KPictureDatatypeTarget {
   uint8_t direct;
   uint8_t legacy_has_alpha;
   uint8_t png_lut8;
+  uint8_t opaque_rgba;
 } ZZ9KPictureDatatypeTarget;
 
 typedef struct ZZ9KPictureStreamInput {
@@ -1410,6 +1411,12 @@ static int zz9k_picture_accumulate_surface_bytes(uint32_t height,
 static UWORD zz9k_picture_superclass_version(void)
 {
   return PictureBase ? PictureBase->lib_Version : 0;
+}
+
+static int zz9k_picture_needs_scroll_bitmap(void)
+{
+  return zz9k_picture_superclass_version() == 47 &&
+         PictureBase->lib_Revision == 19;
 }
 
 static uint32_t zz9k_picture_pbpa_bytes_per_pixel(ULONG pixel_format)
@@ -5119,6 +5126,23 @@ static int zz9k_picture_write_palette_lut8_tile_to_object(
   return 1;
 }
 
+static int zz9k_picture_alpha_is_opaque(const volatile uint8_t *pixels,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t stride, uint32_t alpha_offset)
+{
+  uint32_t row;
+  for (row = 0U; row < height; row++) {
+    const volatile uint8_t *alpha = pixels + row * stride + alpha_offset;
+    uint32_t col;
+    for (col = 0U; col < width; col++) {
+      if (alpha[col * ZZ9K_PICTURE_RGBA_BYTES_PER_PIXEL] != 255U) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 static int zz9k_picture_write_png_alpha_tile_to_object(
     const ZZ9KSharedBuffer *tile,
     const ZZ9KImageSessionResult *result,
@@ -5126,6 +5150,7 @@ static int zz9k_picture_write_png_alpha_tile_to_object(
     uint32_t tile_stride)
 {
   uint32_t min_row_bytes;
+  uint8_t *pixels;
 
   if (!tile || !tile->data || !result || !target || !target->object ||
       !target->cl ||
@@ -5143,8 +5168,21 @@ static int zz9k_picture_write_png_alpha_tile_to_object(
     return 0;
   }
 
+  pixels = (uint8_t *)tile->data;
+  if (target->opaque_rgba) {
+    if (target->scratch_pixels) {
+      if (!zz9k_shared_copy_from(target->scratch_pixels, tile, 0U,
+                                 result->tile_height * tile_stride)) {
+        return 0;
+      }
+      pixels = target->scratch_pixels;
+    }
+    target->opaque_rgba = zz9k_picture_alpha_is_opaque(
+        pixels, result->tile_width, result->tile_height, tile_stride, 3U);
+  }
+
   if (!zz9k_picture_write_v43_rgba_buffer(
-      target->cl, target->object, (uint8_t *)tile->data,
+      target->cl, target->object, pixels,
       result->tile_x, result->tile_y,
       result->tile_width, result->tile_height, tile_stride)) {
     zz9k_picture_trace("decode: datatype writepixelarray failed");
@@ -5458,9 +5496,6 @@ static int zz9k_picture_alpha_surface_all_opaque(
   uint32_t min_row_bytes;
   uint32_t surface_bytes;
   uint32_t alpha_offset;
-  uint32_t row;
-  uint32_t col;
-  volatile uint8_t *row_ptr;
 
   if (!surface || !surface->data || width == 0U || height == 0U ||
       surface->width < width || surface->height < height ||
@@ -5484,20 +5519,8 @@ static int zz9k_picture_alpha_surface_all_opaque(
     return 0;
   }
 
-  row_ptr = (volatile uint8_t *)surface->data;
-  for (row = 0U; row < height; row++) {
-    volatile uint8_t *alpha;
-
-    alpha = row_ptr + alpha_offset;
-    for (col = 0U; col < width; col++) {
-      if (*alpha != 255U) {
-        return 0;
-      }
-      alpha += ZZ9K_PICTURE_BGRA_BYTES_PER_PIXEL;
-    }
-    row_ptr += surface->pitch;
-  }
-  return 1;
+  return zz9k_picture_alpha_is_opaque(
+      surface->data, width, height, surface->pitch, alpha_offset);
 }
 
 static int zz9k_picture_write_alpha_surface_as_rgb(
@@ -6952,6 +6975,12 @@ static int zz9k_picture_decode_to_datatype_pixels(
   }
   target.output_format = tile_format;
   target.output_bpp = tile_bpp;
+  /* 47.19 composites every redraw even with a populated destination bitmap
+   * if the picture advertises alpha. Only discard redundant PNG alpha after
+   * every tile has been checked, without changing the source pixel array. */
+  target.opaque_rgba = instance->codec == ZZ9K_PICTURE_CODEC_PNG &&
+                       tile_format == ZZ9K_SURFACE_FORMAT_RGBA8888 &&
+                       zz9k_picture_needs_scroll_bitmap();
   zz9k_picture_trace("decode: datatype before tile layout");
   if (instance->codec == ZZ9K_PICTURE_CODEC_PNG) {
     if (!instance->png_interlaced) {
@@ -7005,6 +7034,12 @@ static int zz9k_picture_decode_to_datatype_pixels(
   if (!zz9k_picture_alloc_stream_input(
           ctx, source, &stream_input, &failure)) {
     goto cleanup;
+  }
+
+  /* Between file reads the compressed bytes live in staging. Reuse the
+   * idle read buffer so the alpha scan and superclass share one Zorro read. */
+  if (target.opaque_rgba && tile_bytes <= stream_input.read_scratch_bytes) {
+    target.scratch_pixels = stream_input.read_scratch;
   }
 
   zz9k_picture_trace("decode: datatype before tile alloc");
@@ -7141,6 +7176,9 @@ cleanup:
       } else {
         target.legacy_bitmap = 0;
       }
+    } else if (target.opaque_rgba && !zz9k_picture_clear_alpha_header(object)) {
+      failure = "metadata: opaque PNG header update failed";
+      ok = 0;
     } else if (!zz9k_picture_finalize_datatype_v43_attrs(
                    object, instance)) {
       failure = "metadata: datatype final attrs failed";
@@ -7427,8 +7465,7 @@ static void zz9k_picture_prepare_scroll_bitmap(
   LONG visible_width = 0;
   LONG visible_height = 0;
 
-  if (zz9k_picture_superclass_version() != 47 ||
-      PictureBase->lib_Revision != 19 ||
+  if (!zz9k_picture_needs_scroll_bitmap() ||
       !layout->gpl_GInfo || !layout->gpl_GInfo->gi_Window) {
     return;
   }
