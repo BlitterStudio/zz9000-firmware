@@ -801,10 +801,15 @@ ring header (`AAR_AUDIO_RING_UNDERRUNS`, a little-endian word beside
 client counts them there. `audio_stats` returns that word (`AAR_E_INVAL`
 without an open stream).
 
-**Audio routes.** `aar_audio_open` grants the requested stereo S16LE rate
-at 22,050, 44,100 or 48,000 Hz on either route. Other rates or channel
-counts return `AAR_E_INVAL`. Each app can have one stream open. The card
-route allows up to two AAR streams across all apps. The ZZ9000AX fabric
+**Audio routes.** The default card route (`PLATFORM`) needs a ZZ9000AX.
+If the firmware detects no AX codec, `aar_audio_open` returns `AAR_E_NOSYS`
+on that route. To play without a ZZ9000AX, pass `AUDIO=AHI` to `aar-run`
+or set `AAR_TAG_AUDIO_ROUTE` to `AAR_AUDIO_ROUTE_AHI` before loading the app.
+
+Both routes support stereo S16LE at 22,050, 44,100 or 48,000 Hz. A successful
+open grants the requested rate. Other rates or channel counts return
+`AAR_E_INVAL`. Each app can have one stream open. The card route allows
+up to two AAR streams across all apps. The ZZ9000AX fabric
 plays at 48,000 Hz. A 22,050 or 44,100 Hz stream needs one of the fabric's
 two converter slots, shared with other fabric producers, and gets
 `AAR_E_BUSY` when both are in use. A 48,000 Hz stream bypasses conversion

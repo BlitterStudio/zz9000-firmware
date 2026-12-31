@@ -72,6 +72,8 @@ struct zzapp_present_flush_record {
 struct zzapp_present_flush_record zzapp_test_present_flushes[32];
 unsigned zzapp_test_present_flush_count;
 int zzapp_test_display_dma_busy;
+static int zzapp_test_codec_present = 1;
+static int audio_codec_present(void) { return zzapp_test_codec_present; }
 unsigned zzapp_test_display_invalidate_count;
 /* Host recorder for card-drawn scaled presents: the target and the buffer
  * drawn from, without touching memory. */
@@ -100,6 +102,7 @@ __attribute__((weak)) int zzapp_minigl_swap_tracked(uint32_t id, uint64_t frame_
 #include <stdio.h>
 #include "audio_fabric.h"
 #include "audio_fabric_internal.h"
+#include "ax.h"
 #include "memorymap.h"
 #include "l2_maint.h"
 #include "scheduler.h"
@@ -7877,6 +7880,9 @@ static int audio_attach(void)
 						       NULL))
 		return AAR_E_BUSY;
 	if (!state->audio_ahi_route) {
+		/* The AX supplies the formatter clock that advances read_frame. */
+		if (!audio_codec_present())
+			return AAR_E_NOSYS;
 		slot = AUDIO_FABRIC_SLOT_RESERVED;
 		if (slot_is_busy(slot))
 			slot = AUDIO_FABRIC_SLOT_MAILBOX;
@@ -9640,6 +9646,7 @@ void zzapp_services_test_reset(void)
 	service_test_lookup_hook = NULL;
 	service_test_loader_abort_count = 0U;
 #endif
+	zzapp_test_codec_present = 1;
 	memset(slot_busy_test, 0, sizeof(slot_busy_test));
 	memset(bstore_channels, 0, sizeof(bstore_channels));
 	bstore_poll_cursor = 0U;

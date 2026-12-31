@@ -5622,8 +5622,16 @@ static void test_audio_card(void)
 	reset_all();
 	rec = claim(&c, &handle);
 	give_space(rec);
+	zzapp_test_codec_present = 0;
 	CHECK(zzapp_svc_audio_open(11025U, 2U, &a) == AAR_E_INVAL);
 	CHECK(zzapp_svc_audio_open(22050U, 1U, &a) == AAR_E_INVAL);
+	for (i = 0U; i < sizeof(audio_grants) / sizeof(audio_grants[0]); i++) {
+		CHECK(zzapp_svc_audio_open(audio_grants[i].rate, 2U, &a) == AAR_E_NOSYS);
+		CHECK(!zzapp_xport_block_get(rec, ZZAPP_XPORT_BLOCK_AUDIO, NULL));
+		CHECK(rec->kernel.resources.direct_audio == 0U);
+		CHECK(!(word(&c, AAR_CB_FLAGS) & AAR_CBF_AUDIO));
+	}
+	zzapp_test_codec_present = 1;
 	CHECK(zzapp_svc_audio_open(22050U, 2U, &a) == AAR_OK);
 	ring = check_audio_grant(rec, &a, AAR_AUDIO_RATE_22050, 8192U);
 	hdr = (const uint32_t *)ring.ptr;
@@ -5701,6 +5709,7 @@ static void test_audio_ahi(void)
 	rec = claim(&c, &handle);
 	give_space(rec);
 	rec->claim.client_caps = ZZAPP_CLIENT_AUDIO_AHI;
+	zzapp_test_codec_present = 0;
 	CHECK(zzapp_svc_audio_open(11025U, 2U, &a) == AAR_E_INVAL);
 	for (i = 0U; i < sizeof(audio_grants) / sizeof(audio_grants[0]); i++) {
 		const aar_request *req = &cl.last[AAR_OP_AUDIO_OPEN];
