@@ -52,6 +52,7 @@ _Static_assert(API_SLOT(code_alloc) == 99U && API_SLOT(code_free) == 102U,
                "codegen ABI slots");
 _Static_assert(API_SLOT(block_list) == 103U && API_SLOT(block_collect) == 111U,
                "block store ABI slots");
+_Static_assert(API_SLOT(random_bytes) == 112U, "random bytes ABI slot");
 _Static_assert(GL_COUNT == AAR_GL_SLOT_COUNT, "aar_gl slot count");
 _Static_assert(ZZAPP_SVC_EXT_GL_BIND_FLAGS == API_COUNT, "ext veneer number");
 _Static_assert(API_VENEERS <= ZZAPP_SVC_GL_FIRST, "api veneers below gl");
@@ -1019,6 +1020,9 @@ static const zzapp_svc_descriptor_t api_descriptors[API_VENEERS] = {
         IN_COUNT_LIMIT_OPT(5, 4, BLOCK_STORE_SECTOR_BYTES, BLOCK_STORE_MAX_SECTORS),
         OUT_U32(6), N),
     [API_SLOT(block_collect)] = D(2, ZZAPP_SVC_RETURN_INT, OUT_U32(1), N, N),
+    /* The handler refuses a length above the limit. */
+    [API_SLOT(random_bytes)] = D(2, ZZAPP_SVC_RETURN_INT,
+        OUT_COUNT_LIMIT_OPT(0, 1, 1U, AAR_RANDOM_MAX), N, N),
     /* aar_ext_zz9000.gl_bind_flags: not a table slot, the next veneer */
     [ZZAPP_SVC_EXT_GL_BIND_FLAGS] = D(2, ZZAPP_SVC_RETURN_POINTER, N, N, N)
 };

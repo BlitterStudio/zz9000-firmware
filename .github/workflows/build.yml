@@ -217,6 +217,8 @@ jobs:
         run: make -C test/scheduler test
       - name: Crypto modpow suite
         run: make -C test/crypto_modpow test
+      - name: Random source suite
+        run: make -C test/random_source test
       - name: ZZ9000.CFG parser suite
         run: make -C test/config test
       - name: Surface allocator suite

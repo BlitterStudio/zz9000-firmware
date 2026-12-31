@@ -30,7 +30,7 @@
  * ZZAPP_ABI_MINOR_UNNAMED. A library of minor 8 or later names its minor
  * in the request (ZZAPP_QUERY_REQ_MINOR) and gets the lower of the two. */
 #define ZZAPP_ABI_MAJOR            0u
-#define ZZAPP_ABI_MINOR            9u
+#define ZZAPP_ABI_MINOR            10u
 #define ZZAPP_ABI_MINOR_UNNAMED    7u
 
 /* ---- Operations --------------------------------------------------------- */

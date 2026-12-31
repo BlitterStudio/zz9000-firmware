@@ -22,6 +22,7 @@
 #define MINIMP3_IMPLEMENTATION 1
 #endif
 #include "mp3/minimp3.h"
+#include "random_source.h"
 #include "sdk_audio_codec_io.h"
 #include "sdk_audio_flac.h"
 #include "sdk_audio_vorbis.h"
@@ -220,6 +221,9 @@ WEAK void zzapp_svc_gl_release(uint32_t pid, uint32_t generation)
 { (void)pid; (void)generation; }
 
 #ifdef ZZAPP_HOST_TEST
+WEAK int random_source_ready(void) { return 0; }
+WEAK int random_source_bytes(void *out, uint32_t length)
+{ (void)out; (void)length; return -1; }
 WEAK void sdk_sha256(const uint8_t *data, uint32_t length,
                      uint8_t digest[SDK_SHA256_DIGEST_SIZE])
 {
@@ -1651,6 +1655,18 @@ static int api_block_collect(uint32_t ticket, int32_t *status)
     return rc;
 }
 
+static int api_random_bytes(void *buf, uint32_t len)
+{
+    int rc;
+
+    if (!buf || len == 0U || len > AAR_RANDOM_MAX)
+        return AAR_E_INVAL;
+    zzapp_api_enter();
+    rc = random_source_bytes(buf, len) == 0 ? AAR_OK : AAR_E_IO;
+    zzapp_api_leave();
+    return rc;
+}
+
 static int api_display_info(uint32_t id, aar_display_info *out)
 {
     int rc;
@@ -1869,6 +1885,7 @@ static const aar_api g_api_full = {
     .block_read_async = api_block_read_async,
     .block_write_async = api_block_write_async,
     .block_collect = api_block_collect,
+    .random_bytes = api_random_bytes,
 };
 
 /* The table the apps see: `groups` follows the runtime's group mask, and
@@ -1904,6 +1921,9 @@ static void api_build_table(uint32_t groups)
         CLEAR_SLOTS(code_alloc, code_free);
     if ((groups & AAR_GROUP_BLOCK) == 0u)
         CLEAR_SLOTS(block_list, block_collect);
+    /* Settled at boot, before the first app. */
+    if (!random_source_ready())
+        g_api_out.random_bytes = NULL;
     g_api_out_valid = 1;
 }
 

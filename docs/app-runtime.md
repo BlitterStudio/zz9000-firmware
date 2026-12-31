@@ -1,6 +1,6 @@
 # ZZ9000 app runtime
 
-The ZZ9000 app kernel implements AAR API 0.9. The normative standard is
+The ZZ9000 app kernel implements AAR API 0.10. The normative standard is
 [aar spec/aar.md](https://github.com/BlitterStudio/aar/blob/main/spec/aar.md).
 The [app call reference](https://github.com/BlitterStudio/aar/blob/main/docs/aar-api.md)
 and [developer guide](https://github.com/BlitterStudio/aar/blob/main/docs/aar-developer-guide.md)
@@ -778,7 +778,8 @@ and the card reports the lower of the two; a request without it, from a
 library of minor 7, gets minor 7 (`ZZAPP_ABI_MINOR_UNNAMED`), so that library
 still claims this firmware. Minor 8 adds `RELR` support to the image rules.
 Minor 9 adds the optional `AAR_DISPCAP_RENDER_AHEAD` window capability.
-Neither changes the app table layout. `AARInfo.api_minor` is
+Neither changes the app table layout. Minor 10 appends the optional
+`random_bytes` slot (see Random bytes below). `AARInfo.api_minor` is
 the lower of the card's minor and the library's, so an app on a minor-6 card
 sees 6. A library of the 0.6 SDK accepts only minor 6, so it does not claim
 this firmware.
@@ -830,6 +831,25 @@ On the `AUDIO=AHI` route, the runtime names the ring and its rate in
 `AUDIO_OPEN`. The launcher echoes that rate and sends it to `ahi.device`
 as the source frequency. AHI resamples to the selected unit's output rate
 as needed.
+
+**Random bytes.** `aar_random_bytes` (`random_source.c`) is an HMAC-DRBG with
+SHA-256 (NIST SP 800-90A). The firmware seeds it once per card start, before
+core 1 runs, from the noise of the XADC's temperature channel. It turns the
+converter's averaging off, reads 4096 conversions 10 us apart and writes the
+default mode back, which takes about 42 ms. SHA-256 condenses each half of the
+samples to 256 bits. The timer value goes into the seed too and counts for no
+entropy.
+
+The samples pass the repetition count and adaptive proportion tests of
+SP 800-90B, set for 1 bit of entropy per sample and a false alarm rate of
+2^-30. If a test fails, or the XADC does not start, the slot is `NULL` until
+the next card start and apps get `AAR_E_NOSYS`. The UART shows
+`[random] seeded from XADC noise` or `[random] unavailable` with the reason.
+The generator's state is in firmware memory, which apps cannot read, and it
+changes after every call.
+
+On the one card measured so far, warm, the NIST estimator gave 1.87 bits per
+sample for this channel over one million samples.
 
 **Amiga services.** File mutations, volume queries, file comments, wall
 time, locale, environment and clipboard calls use the same parked request
@@ -1236,7 +1256,7 @@ returns `AAR_E_PROFILE`.
 
 Once the image is structurally valid, a different `api_major` or an
 `api_minor` outside the inclusive range `AAR_API_MINOR_OLDEST` through
-`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 to 0.9.
+`AAR_API_MINOR` returns `AAR_E_VERSION`. This firmware accepts API 0.6 to 0.10.
 Each `groups_required` bit must be present in the runtime mask
 (`AAR_E_NOGROUP`), and `min_heap_mib` must fit within the 512 MiB private
 window (`AAR_E_NOMEM`).
