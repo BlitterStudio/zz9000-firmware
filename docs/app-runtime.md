@@ -848,8 +848,9 @@ the next card start and apps get `AAR_E_NOSYS`. The UART shows
 The generator's state is in firmware memory, which apps cannot read, and it
 changes after every call.
 
-On the one card measured so far, warm, the NIST estimator gave 1.87 bits per
-sample for this channel over one million samples.
+Two cards have been measured, one million samples per recording. The NIST
+estimator gave 1.87 bits per sample for this channel on the first card, warm,
+and at least 1.73 on the second, at about 42 and 57 degrees C.
 
 **Amiga services.** File mutations, volume queries, file comments, wall
 time, locale, environment and clipboard calls use the same parked request
