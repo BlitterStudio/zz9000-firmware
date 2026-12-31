@@ -390,7 +390,6 @@ can allocate the audio device.
 The bundled bitstreams use stereo I2S for AX recording even with HDMI audio
 off. Install or roll back the firmware and bitstream together: older
 firmware sends TDM8, which the new recording path cannot receive.
-The HDMI output still needs testing on a wired card.
 
 HDMI audio needs all of the following:
 
@@ -406,6 +405,13 @@ HDMI audio needs all of the following:
   sends no audio.
 - A display that accepts audio over HDMI. Leave the key off for a DVI-only
   display.
+
+If you hear interference over HDMI, switch off the Amiga and check the
+wiring between the ZZ9000 and the ZZ9000AX. Keep the digital audio leads
+close together with a ground wire alongside them. In
+[one wired setup](https://github.com/BlitterStudio/zz9000-firmware/issues/65#issuecomment-8260779624),
+twisting the existing bundle of Dupont leads to the AX a few turns
+eliminated the noise without adding another ground wire.
 
 The firmware reads the key at cold boot. `REG_ZZ_CONFIG_KEY` query 51
 (`ZZ_CONFIG_KEY_HDMI_AUDIO`) reports the file's setting, 1 or 0, and reports
