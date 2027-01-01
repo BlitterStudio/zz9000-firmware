@@ -886,6 +886,8 @@ without blending adjacent texels. For axis-aligned affine quads, the two
 triangles use the same pixel-centre grid, including for mirrored images.
 This avoids selecting the preceding texel along whole rows or columns at
 texel boundaries, even when stretching a few columns across a wide display.
+With `GL_REPEAT`, a mirrored stretch of the last column stays in that
+column instead of wrapping to column zero at the first pixel.
 The adjustment requires texture coordinates in `[0, 1]` and a texture no
 larger than 256 texels on either axis.
 

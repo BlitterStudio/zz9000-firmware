@@ -2321,7 +2321,7 @@ static int64_t affine_reciprocal(int64_t d)
 /* The texel unit 0 reads at descriptor sample (x, y) on a 256-texel axis.
  * Step the rounded S3.28 planes, then truncate the normalized operands as
  * AttributePerspectiveCorrectionX does before the final multiply. */
-static int affine_texel(const RixTriangle *t, unsigned axis, int x, int y)
+static int affine_texel(const RixTriangle *t, unsigned axis, int x, int y, int repeat)
 {
     uint32_t start = t->words[RIX_WORD_BB_START];
     int64_t value[2], q;
@@ -2345,6 +2345,8 @@ static int affine_texel(const RixTriangle *t, unsigned axis, int x, int y)
         ++k;
     reciprocal = affine_reciprocal((q << k) >> 14);
     texel = (((value[0] << k) >> 19) * reciprocal) >> 19;
+    if (repeat)
+        return (int)(texel & 255);
     return texel > 255 ? 255 : (int)texel;
 }
 
@@ -2368,15 +2370,21 @@ static void test_scaled_nearest_quad_samples_pixel_centres(void)
         /* At x=1316 the centre is 1/3072 texel short of the sixth boundary.
          * Accumulated gradient error must not advance the sample. */
         { 1536, 180, 0, 0, 0, 0.0f, 1536, 0, 7 },
-        { 1536, 180, 0, 0, 1, 0.0f, 1536, 249, 7 }
+        { 1536, 180, 0, 0, 1, 0.0f, 1536, 249, 7 },
+        /* Rounding the mirrored origin up to 4.0 wraps the first pixel. */
+        { 2016, 180, 0, 0, 1, 0.0f, 2016, 255, 1 },
+        { 2016, 180, 0, 0, 0, 0.0f, 2016, 255, 1 }
     };
-    static const struct tile_case test = { 8U, 8U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU,
-                                           0.0f, 0U, 0U, 0U };
     static struct model model;
     MiniGLRixBackend backend;
     size_t n;
+    int repeat;
 
+    for (repeat = 0; repeat <= 1; ++repeat)
     for (n = 0U; n < sizeof(targets) / sizeof(targets[0]); ++n) {
+        const unsigned wrap = repeat ? 0x2901U : 0x812fU;
+        const struct tile_case test = { 8U, 8U, GL_NEAREST, GL_NEAREST, wrap, wrap,
+                                        0.0f, 0U, 0U, 0U };
         int width = targets[n].width, height = targets[n].height;
         int left = targets[n].left, bottom = targets[n].bottom;
         int pixels = targets[n].pixels, first = targets[n].first, texels = targets[n].texels;
@@ -2428,8 +2436,8 @@ static void test_scaled_nearest_quad_samples_pixel_centres(void)
                     ++covered;
                     if (!inside)
                         continue;
-                    s = affine_texel(piece, 0U, x, y);
-                    t = affine_texel(piece, 1U, x, y);
+                    s = affine_texel(piece, 0U, x, y, repeat);
+                    t = affine_texel(piece, 1U, x, y, repeat);
                     want_s = first + (2 * lx + 1) * texels / (2 * pixels);
                     want_t = (2 * ly + 1) * 192 / (2 * 180);
                     if ((s != want_s || t != want_t) && wrong++ == 0U)

@@ -7788,10 +7788,11 @@ static int backend_blit_axis(float x0, float x1, float x2, float s0, float s1, f
      * leaves two more fractional bits for long spans without taking a
      * unit coordinate or its step near the signed accumulator limit. */
     slope = (s1 - s0) * 0x1p30f / (x1 - x0);
-    /* At extreme magnification half a fixed unit per pixel can add up to
-     * half a pixel's step. Round toward zero then, so the last centre of
-     * a stretched texel cannot step past its far edge. */
-    delta = fabsf(slope) <= fabsf(x1 - x0) ? truncf(slope) : roundf(slope);
+    /* The rounded gradient can add half a fixed unit per pixel. Rounding
+     * the origin upward can add another 64 units (one float ULP below
+     * 2^30). If their sum can consume the half-step to a texel edge,
+     * truncate the gradient so the high end stays anchored there. */
+    delta = fabsf(slope) <= fabsf(x1 - x0) + 2.0f * 64.0f ? truncf(slope) : roundf(slope);
     from0 = s0 * 0x1p30 + ((double)start - x0) * delta;
     from1 = s1 * 0x1p30 + ((double)start - x1) * delta;
     fixed = ceil(from0 > from1 ? from0 : from1);
