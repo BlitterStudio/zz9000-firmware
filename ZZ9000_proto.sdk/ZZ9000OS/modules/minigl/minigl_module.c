@@ -73,6 +73,7 @@ static int minigl_has_work(void *context)
 extern void zzm_module_set_worker_context(int active);
 extern int zzm_module_api_active(void);
 static int g_wire_dispatch_deferred;
+static int g_wire_turn;
 
 int zzm_minigl_take_deferred_dispatch(void)
 {
@@ -85,6 +86,7 @@ int zzm_minigl_take_deferred_dispatch(void)
 void zzm_minigl_clear_deferred_dispatch(void)
 {
     g_wire_dispatch_deferred = 0;
+    g_wire_turn = 0;
 }
 
 
@@ -100,8 +102,10 @@ static int minigl_poll(void *context, uint32_t budget)
         /* An ARM GL call is parked on this ring. Feed and retire so it
          * can resume, but do not dispatch wire commands: they share this
          * backend and would change it before the call returns. */
-        if (mw_service_has_work())
+        if (mw_service_has_work()) {
             g_wire_dispatch_deferred = 1;
+            g_wire_turn = 1;
+        }
         if (minigl_raster_work_outstanding() || minigl_raster_feed_pending()) {
             int feed = minigl_raster_try_feed(RIX_DRV_FEED_SOURCE_PARKED);
 
@@ -110,8 +114,14 @@ static int minigl_poll(void *context, uint32_t budget)
                      minigl_raster_feed_pending();
         }
     } else {
-        worked = zzapp_gl_poll_present();
-        if (!worked && mw_service_has_work())
+        /* One dispatch per tick. A stream of ready frames must not take
+         * every turn, especially the yield promised to a parked wire call. */
+        int wire = mw_service_has_work();
+
+        if (!wire || !g_wire_turn)
+            worked = zzapp_gl_poll_present();
+        g_wire_turn = wire && worked;
+        if (wire && !worked)
             worked = mw_service_poll();
     }
     if (!worked && minigl_raster_feed_pending()) {

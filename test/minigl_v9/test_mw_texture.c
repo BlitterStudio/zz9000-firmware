@@ -98,6 +98,76 @@ static void test_texture_image_raw_rgb565(void)
     printf("PASS: test_texture_image_raw_rgb565\n");
 }
 
+static uint32_t expected_rgb565(uint32_t word)
+{
+    uint32_t r = (word >> 11) * 255 / 31;
+    uint32_t g = ((word >> 5) & 63) * 255 / 63;
+    uint32_t b = (word & 31) * 255 / 31;
+    return (r << 24) | (g << 16) | (b << 8) | 255U;
+}
+
+/* Wire swap = 1 is the native A32 layout. Check the full RGBA8 copy:
+ * packing back into RGB565 would hide errors in the low bits. */
+static void test_rgb565_byte_orders(void)
+{
+    static uint8_t image[56 + 65536 * 2];
+    uint8_t sub[60 + 3 * 40] = {0};
+    mw_texture_manager tm;
+    mw_mip_update update;
+
+    mw_texmgr_init(&tm);
+    mw_put_be32(image, 1);
+    mw_put_be32(image + 8, 3);
+    mw_put_be32(image + 12, 256);
+    mw_put_be32(image + 16, 256);
+    mw_put_be32(image + 20, 0x1907);
+    mw_put_be32(image + 24, 0x8363);
+    mw_put_be32(image + 28, 2);
+    mw_put_be32(image + 52, sizeof(image) - 56);
+
+    /* Patch (3,1) from (1,1). 17 source words at alignment 8 give a
+     * 40-byte pitch. Each row has one vector and seven scalar texels. */
+    mw_put_be32(sub, 1);
+    mw_put_be32(sub + 8, 3);
+    mw_put_be32(sub + 12, 1);
+    mw_put_be32(sub + 16, 15);
+    mw_put_be32(sub + 20, 2);
+    mw_put_be32(sub + 24, 0x1907);
+    mw_put_be32(sub + 28, 0x8363);
+    mw_put_be32(sub + 32, 8);
+    mw_put_be32(sub + 36, 17);
+    mw_put_be32(sub + 40, 1);
+    mw_put_be32(sub + 44, 1);
+    mw_put_be32(sub + 56, sizeof(sub) - 60);
+
+    for (unsigned swap = 0; swap < 2; ++swap) {
+        mw_put_be32(image + 44, swap);
+        for (unsigned i = 0; i < 65536; ++i) {
+            image[56 + 2 * i + swap] = (uint8_t)(i >> 8);
+            image[57 + 2 * i - swap] = (uint8_t)i;
+        }
+        assert(mw_texmgr_image_raw(&tm, image, sizeof(image), NULL, 0));
+        const mw_texture *t = mw_texmgr_find(&tm, 1);
+        assert(t);
+        for (unsigned i = 0; i < 65536; ++i)
+            assert(t->pixels[0][i] == expected_rgb565(i));
+
+        mw_put_be32(sub + 48, swap);
+        for (unsigned y = 1; y <= 2; ++y)
+            memcpy(sub + 60 + y * 40 + 2, image + 56 + (16 + y) * 512, 30);
+        assert(mw_texmgr_sub_raw(&tm, sub, sizeof(sub), NULL, 0, &update));
+        for (unsigned y = 0; y < 4; ++y) {
+            for (unsigned x = 0; x < 256; ++x) {
+                unsigned patched = y >= 1 && y <= 2 && x >= 3 && x < 18;
+                unsigned word = patched ? (16 + y) * 256 + x - 3 : y * 256 + x;
+                assert(t->pixels[0][y * 256 + x] == expected_rgb565(word));
+            }
+        }
+    }
+    mw_texmgr_destroy(&tm);
+    printf("PASS: test_rgb565_byte_orders\n");
+}
+
 static void test_texture_generate_mipmap(void)
 {
     mw_texture_manager tm;
@@ -1200,6 +1270,7 @@ int main(void)
     test_internal_format_class_store();
     test_luminance_ubyte_incremental();
     test_texture_image_raw_rgb565();
+    test_rgb565_byte_orders();
     test_texture_generate_mipmap();
     test_texture_sub_raw();
     test_texture_indexed_palette();

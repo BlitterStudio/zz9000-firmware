@@ -357,6 +357,7 @@ static int test_rix_csr_write(uint32_t offset, uint32_t value)
 }
 
 static unsigned g_test_rix_full_reads;
+static uint32_t g_test_fifo_error;
 /* Every TDFV read reports a full FIFO until cleared: the app's own swap and
  * GL-call feed steps then leave the frame queued. */
 #define TEST_FIFO_FULL_READS 1000000U
@@ -366,12 +367,14 @@ static int test_rix_fifo_read(uint32_t offset, uint32_t *value)
         return 0;
     if (g_in_gl_call)
         ++g_gl_call_device_ops;
-    if (offset == RIX_DRV_FIFO_TDFV) {
+    if (offset == RIX_DRV_FIFO_ISR) {
+        *value = g_test_fifo_error;
+    } else if (offset == RIX_DRV_FIFO_TDFV) {
         /* A temporarily full FIFO models back-pressure: try_feed must block
          * until the engine drains, which is the worker-context wait path. */
         if (g_test_rix_full_reads != 0U) {
             --g_test_rix_full_reads;
-            *value = 2U;
+            *value = 0U; /* Even a two-word memfetch envelope must wait. */
         } else {
             *value = 508U;
         }
@@ -746,6 +749,7 @@ int zzapp_display_mailbox_present(uint32_t address, uint32_t flags, uint64_t fra
         mailbox_present_error = 0;
         return error;
     }
+    assert(zzapp_services_current_pid() == TEST_GL_PID);
     assert(mailbox_leased && address && address != display_front &&
            address != mailbox_pending);
     assert(address == display_back || address == mailbox_spare);
@@ -2562,6 +2566,178 @@ static uint32_t lazy_defer(const zzm_minigl_ops_v1_t *ops, void *context,
     return page;
 }
 
+/* The first swap of a bind finds the spare: it returns on a fresh draw target
+ * with nothing deferred, while the GPU still holds the outgoing frame, which
+ * stays queued and unshown.  Returns that frame's page. */
+static uint32_t lazy_hold_with_spare(const zzm_minigl_ops_v1_t *ops, void *context,
+                                     const aar_gl *draw, mw_ctx *mw)
+{
+    const uint32_t index = mw->state.target.back;
+    const uint32_t page = (uint32_t)(uintptr_t)mw->direct_color_buffers[index];
+    const unsigned yields = wait_yields;
+
+    g_fetch_hold = 1;
+    g_fetch_release_us = UINT64_MAX;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK);
+    assert(g_fetch_count != 0U && wait_yields == yields && !mw->target_deferred);
+    assert(!mailbox_presents && display_front == mailbox_pages[0]);
+    assert(mw->present_queued[index] && mw->state.target.back != index);
+    assert((uintptr_t)minigl_raster_color_buffer() == mailbox_pages[2]);
+    assert(zzm_minigl_has_work());
+    return page;
+}
+
+/* A frame queued behind a spare needs no further swap: the worker or the app's
+ * next GL return presents it once its fence is ready. */
+static void test_direct_mailbox_spare_ready(const zzm_minigl_ops_v1_t *ops, void *context)
+{
+    const aar_gl *draw;
+    mw_ctx *mw;
+    uint32_t page, back;
+    unsigned yields, epilogue;
+
+    /* Worker only.  A queued frame with a spare has no deadline, and a busy
+     * mailbox is retried. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    page = lazy_hold_with_spare(ops, context, draw, mw);
+    back = mw->state.target.back;
+    yields = wait_yields;
+    selected_pid = TEST_OTHER_PID;
+    (void)zzm_minigl_service_tick(0);
+    now_us += 4000000U;
+    (void)zzm_minigl_service_tick(0);
+    assert(!mailbox_presents && !mw->present_lost && zzm_minigl_has_work());
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    mailbox_present_error = AAR_E_BUSY;
+    (void)zzm_minigl_service_tick(0);
+    assert(!mailbox_present_error && !mailbox_presents);
+    assert(!mw->present_lost && zzm_minigl_has_work());
+    assert(zzm_minigl_service_tick(0));
+    assert(mailbox_presents == 1U && mailbox_presented[0] == page);
+    assert(mailbox_presented_pixel[0] == lazy_colour_pixel(1U));
+    assert(mailbox_pending == page && display_back == mailbox_pages[2] && !mailbox_spare);
+    assert(mw->state.target.back == back && !mw->target_deferred && !mw->present_lost);
+    assert((uintptr_t)minigl_raster_color_buffer() == mailbox_pages[2]);
+    assert(selected_pid == TEST_OTHER_PID && wait_yields == yields);
+    (void)zzm_minigl_service_tick(0);
+    (void)zzm_minigl_service_tick(0);
+    assert(mailbox_presents == 1U && !zzm_minigl_has_work());
+    selected_pid = TEST_GL_PID;
+    /* The next frame follows it, once. */
+    lazy_clear(draw, 2U);
+    assert(ops->app_swap(context) == AAR_OK);
+    draw->Finish();
+    now_us += 1000U;
+    draw->Enable(0x0b71U); /* GL_DEPTH_TEST */
+    assert(mailbox_presents == 2U && mailbox_presented[1] == mailbox_pages[2]);
+    assert(mailbox_presented_pixel[1] == lazy_colour_pixel(2U));
+    assert(draw->GetError() == 0U);
+    lazy_unbind(ops, context);
+
+    /* No worker pass: a GL call's return presents it. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    page = lazy_hold_with_spare(ops, context, draw, mw);
+    back = mw->state.target.back;
+    yields = wait_yields;
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(!mailbox_presents);
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(mailbox_presents == 1U && mailbox_presented[0] == page);
+    assert(mailbox_presented_pixel[0] == lazy_colour_pixel(1U));
+    assert(mw->state.target.back == back && !mw->target_deferred && wait_yields == yields);
+    now_us += 1000U;
+    draw->Enable(0x0b71U);
+    assert(mailbox_presents == 1U && !zzm_minigl_has_work());
+    assert(draw->GetError() == 0U);
+    lazy_unbind(ops, context);
+
+    /* Context transfer drains the app's submission. Closing the wire context
+     * leaves no active raster, but the retired app page is still ready. */
+    {
+        const zzm_minigl_wire_open_t small = { 2U, 2U, 0U };
+        uint32_t handle;
+
+        draw = lazy_bind(ops, context, &mw, 0);
+        page = lazy_hold_with_spare(ops, context, draw, mw);
+        g_fetch_hold = 0;
+        test_rix_run_fetches();
+        assert(ops->open_68k(context, &small, &handle));
+        ops->close_68k(context, handle);
+        assert(!g_fetch_count && !mailbox_presents);
+        assert(zzm_minigl_service_tick(0));
+        assert(mailbox_presents == 1U && mailbox_presented[0] == page);
+        assert(mailbox_presented_pixel[0] == lazy_colour_pixel(1U));
+        assert(!mw->present_lost && !zzm_minigl_has_work());
+        lazy_unbind(ops, context);
+    }
+
+    /* A feed error after swap is terminal, not an unsignalled fence. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    g_test_rix_full_reads = TEST_FIFO_FULL_READS;
+    lazy_clear(draw, 1U);
+    assert(ops->app_swap(context) == AAR_OK && !mw->target_deferred);
+    assert(minigl_raster_feed_pending() && !mailbox_presents);
+    g_test_rix_full_reads = 0U;
+    g_test_fifo_error = RIX_DRV_FIFO_ISR_TSE;
+    assert(zzm_minigl_service_tick(0));
+    g_test_fifo_error = 0U;
+    assert(mw->present_lost && mw->present_queued[1] && !mailbox_presents);
+    assert(!zzm_minigl_service_tick(0) && !mailbox_presents);
+    lazy_unbind(ops, context);
+
+    /* A wire request pending alongside a ready frame gets a turn by the
+     * second tick, even if a second frame becomes ready in between. */
+    draw = lazy_bind(ops, context, &mw, 0);
+    page = lazy_hold_with_spare(ops, context, draw, mw);
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    zzm_minigl_doorbell();
+    assert(mw_service_has_work() && zzm_minigl_service_tick(0));
+    assert(mailbox_presents == 1U && mailbox_presented[0] == page);
+    mailbox_vblank_on_yield = 1;
+    g_fetch_hold = 1;
+    lazy_clear(draw, 2U);
+    assert(ops->app_swap(context) == AAR_OK);
+    g_fetch_hold = 0;
+    test_rix_run_fetches();
+    assert(zzm_minigl_service_tick(0) && !mw_service_has_work());
+    (void)zzm_minigl_service_tick(0);
+    assert(mailbox_presents == 2U && mailbox_presented_pixel[1] == lazy_colour_pixel(2U));
+    lazy_unbind(ops, context);
+
+    /* A hard mailbox error loses the surface, from either path, and the frame
+     * is not retried. */
+    for (epilogue = 0U; epilogue < 2U; ++epilogue) {
+        draw = lazy_bind(ops, context, &mw, 0);
+        (void)lazy_hold_with_spare(ops, context, draw, mw);
+        g_fetch_hold = 0;
+        test_rix_run_fetches();
+        mailbox_present_error = AAR_E_IO;
+        if (epilogue) {
+            now_us += 1000U;
+            draw->Enable(0x0b71U);
+        } else {
+            selected_pid = TEST_OTHER_PID;
+            assert(zzm_minigl_service_tick(0));
+            assert(selected_pid == TEST_OTHER_PID);
+        }
+        assert(mw->present_lost && !mw->target_deferred && !mailbox_present_error);
+        assert(!mailbox_presents && !zzm_minigl_has_work());
+        (void)zzm_minigl_service_tick(0);
+        assert(!mailbox_presents && !zzm_minigl_has_work());
+        selected_pid = TEST_GL_PID;
+        lazy_clear(draw, 2U);
+        assert(!lazy_try_flush() && !mailbox_presents);
+        lazy_unbind(ops, context);
+    }
+}
+
 static void test_direct_mailbox_lazy(const zzm_minigl_ops_v1_t *ops, void *context)
 {
     const aar_gl *draw;
@@ -3052,6 +3228,8 @@ static void test_direct_mailbox_lazy(const zzm_minigl_ops_v1_t *ops, void *conte
     lazy_flush();
     assert(!mw->target_deferred && !mw->present_lost);
     lazy_unbind(ops, context);
+
+    test_direct_mailbox_spare_ready(ops, context);
 
     /* 10. The same script with and without deferral: the same frames reach
      * the mailbox, in the same order, with the same pixels, and the GPU sees

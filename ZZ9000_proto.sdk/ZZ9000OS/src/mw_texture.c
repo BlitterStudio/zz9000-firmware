@@ -231,34 +231,39 @@ static uint32_t mw_tex_raw_pixel(const uint8_t *p, uint32_t format, uint32_t typ
     }
 }
 
-/* GL_RGB / GL_UNSIGNED_SHORT_5_6_5 words stored big-endian (video frames): the
- * values mw_tex_packed_pixel gives. */
-static void mw_tex_rgb565_row(uint32_t *dst, const uint8_t *src, uint32_t width)
+/* Wire words are big-endian unless swap is set. Native A32 pixels therefore
+ * need no byte reversal. Load bytes so neither path requires aligned rows. */
+static void mw_tex_rgb565_row(uint32_t *dst, const uint8_t *src, uint32_t width, int swap)
 {
     uint32_t x = 0U;
 
 #if defined(__ARM_NEON)
-    for (; x + 8U <= width; x += 8U)
-        rix_texture_expand_565x8(dst + x, vreinterpretq_u16_u8(
-                                     vrev16q_u8(vld1q_u8(src + (size_t)x * 2U))));
+    if (swap) {
+        for (; x + 8U <= width; x += 8U)
+            rix_texture_expand_565x8(dst + x, vreinterpretq_u16_u8(
+                                         vld1q_u8(src + (size_t)x * 2U)));
+    } else {
+        for (; x + 8U <= width; x += 8U)
+            rix_texture_expand_565x8(dst + x, vreinterpretq_u16_u8(
+                                         vrev16q_u8(vld1q_u8(src + (size_t)x * 2U))));
+    }
 #endif
     for (; x < width; ++x)
-        dst[x] = rix_texture_expand_565(((uint32_t)src[(size_t)x * 2U] << 8) |
-                                        src[(size_t)x * 2U + 1U]);
+        dst[x] = rix_texture_expand_565(mw_tex_raw_word(src + (size_t)x * 2U, 2U, swap));
 }
 
 /* Decode one row of `width` texels.  GL_LUMINANCE of GL_UNSIGNED_BYTE (Quake's
  * dynamic lightmaps) is one byte per texel, (L, L, L, 255); a byte has no byte
- * order, so `swap` does not matter.  RGB565 without byte swapping (video) has
- * its own loop.  Every other layout takes the generic per-texel path, `pixel`
- * bytes apart. */
+ * order, so `swap` does not matter. RGB565 has a row converter for both byte
+ * orders. Every other layout takes the generic per-texel path, `pixel` bytes
+ * apart. */
 static void mw_tex_raw_row(uint32_t *dst, const uint8_t *src, uint32_t width,
                            uint32_t pixel, uint32_t format, uint32_t type, int swap)
 {
     uint32_t x;
 
-    if (format == 0x1907 && type == 0x8363 && !swap) {
-        mw_tex_rgb565_row(dst, src, width);
+    if (format == 0x1907 && type == 0x8363) {
+        mw_tex_rgb565_row(dst, src, width, swap);
         return;
     }
     if (format == 0x1909 && type == 0x1401) {
