@@ -885,8 +885,9 @@ Set both filters to `GL_NEAREST` when scaling a subrectangle of a texture
 without blending adjacent texels. For axis-aligned affine quads, the two
 triangles use the same pixel-centre grid, including for mirrored images.
 This avoids selecting the preceding texel along whole rows or columns at
-texel boundaries. The adjustment requires texture coordinates in `[0, 1]`
-and a texture that fits a single hardware texture.
+texel boundaries, even when stretching a few columns across a wide display.
+The adjustment requires texture coordinates in `[0, 1]` and a texture no
+larger than 256 texels on either axis.
 
 ### Textures above 256 texels
 

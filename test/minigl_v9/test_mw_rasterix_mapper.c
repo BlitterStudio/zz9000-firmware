@@ -7089,8 +7089,8 @@ static void test_rasterix_cube_scale_range(void)
     }
 }
 
-/* Only tiny projective coordinates need lifting. Ordinary projective and
- * affine nearest draws keep the same sample without a lift. */
+/* Tiny projective coordinates need lifting. Ordinary projective draws
+ * keep Q; affine nearest draws scale all three planes for precision. */
 static void test_rasterix_small_projective_2d_is_lifted(void)
 {
     static const uint32_t texels[4] = { 0x204060ffU, 0x204060ffU, 0x204060ffU, 0x204060ffU };
@@ -7098,7 +7098,7 @@ static void test_rasterix_small_projective_2d_is_lifted(void)
         { 1e-9f, 0.0f },   /* lifted into [2, 4) */
         { 0.0625f, 0.0f }, /* lifted */
         { 0.5f, 0.5f },    /* ordinary projective: unchanged */
-        { 1.0f, 1.0f }
+        { 1.0f, 0.0f }     /* affine nearest: scaled into [2, 4) */
     };
     unsigned k, i;
 

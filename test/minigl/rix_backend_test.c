@@ -2364,7 +2364,11 @@ static void test_scaled_nearest_quad_samples_pixel_centres(void)
         { 640, 480, 320, 180, 0, 0.0f, 320, 0, 248 },         /* exact ties */
         { 320, 180, 0, 0, 1, 0.0f, 320, 0, 248 },
         { 320, 180, -17, -11, 1, 0.0f, 320, 0, 248 },         /* clipped */
-        { 1536, 180, 0, 0, 0, 0.0f, 1536, 254, 1 }            /* one column */
+        { 1536, 180, 0, 0, 0, 0.0f, 1536, 254, 1 },           /* one column */
+        /* At x=1316 the centre is 1/3072 texel short of the sixth boundary.
+         * Accumulated gradient error must not advance the sample. */
+        { 1536, 180, 0, 0, 0, 0.0f, 1536, 0, 7 },
+        { 1536, 180, 0, 0, 1, 0.0f, 1536, 249, 7 }
     };
     static const struct tile_case test = { 8U, 8U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU,
                                            0.0f, 0U, 0U, 0U };
