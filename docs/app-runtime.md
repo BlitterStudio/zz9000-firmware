@@ -1193,7 +1193,9 @@ a V4.1 BOOT, still presents by copy on LATEST. Queued presentation does
 not use this lease.
 
 RasterIX renders into a page owned by the app. Swap submits completed frames
-in order and picks an owned page that holds no unfinished frame. If no page
+in order and picks an owned page that holds no unfinished frame. A frame
+that is still unfinished when its swap returns can be submitted later,
+[without another swap](minigl-module.md#contexts-and-aar-apps). If no page
 is free, either a finished frame replacing the pending flip or a vertical
 blank can free one. Scanout never takes a page RasterIX still writes. The
 direct handoff does no pixel copy or cache maintenance. CPU reads invalidate

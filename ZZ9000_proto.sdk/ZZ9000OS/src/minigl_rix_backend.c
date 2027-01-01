@@ -7763,6 +7763,66 @@ int minigl_rix_backend_add_triangle(MiniGLRixBackend *backend,
                                 backend_unit_vertex(backend, c, &copies[2]), NULL);
 }
 
+/* One axis of an axis-aligned blit. The two vertices on the same edge must
+ * agree on the texture coordinate. */
+static int backend_blit_axis(float x0, float x1, float x2, float s0, float s1, float s2,
+                             float start, float *origin, float *step)
+{
+    float slope, delta;
+    double from0, from1, fixed;
+
+    if (x0 == x1 && s0 == s1) {
+        x1 = x2;
+        s1 = s2;
+    } else if (!(x0 == x2 && s0 == s2) && !(x1 == x2 && s1 == s2)) {
+        return 0;
+    }
+    if (!(fabsf(x1 - x0) >= 1.0f && s0 >= 0.0f && s0 <= 1.0f &&
+          s1 >= 0.0f && s1 <= 1.0f))
+        return 0;
+    /* Round the gradient to the walker's S3.28 first. At a texel boundary
+     * GL_NEAREST takes the higher index. Anchor the rounded line at the end
+     * where it would otherwise undershoot, for either direction of travel.
+     * Round up the origin through both the integer and float conversions. */
+    slope = (s1 - s0) * 0x1p28f / (x1 - x0);
+    /* At extreme magnification half a fixed unit per pixel can add up to
+     * half a pixel's step. Round toward zero then, so the last centre of
+     * a stretched texel cannot step past its far edge. */
+    delta = fabsf(slope) <= fabsf(x1 - x0) ? truncf(slope) : roundf(slope);
+    from0 = s0 * 0x1p28 + ((double)start - x0) * delta;
+    from1 = s1 * 0x1p28 + ((double)start - x1) * delta;
+    fixed = ceil(from0 > from1 ? from0 : from1);
+    *origin = (float)fixed;
+    if (*origin < fixed)
+        *origin = nextafterf(*origin, INFINITY);
+    *origin *= 0x1p-28f;
+    *step = delta * 0x1p-28f;
+    return 1;
+}
+
+/* The 18-bit RasterIX perspective unit truncates S and T before multiplying
+ * by the reciprocal of Q. With the usual normalized W (1/sqrt(3)), texel
+ * boundaries fall between representable values. For affine nearest blits
+ * keep S and T in unit coordinates. Q just below one (mantissa 131070)
+ * gives exactly 32768 from ComputeRecip, unlike 1.0. The resulting S16.15
+ * is (S3.28 >> 16) << 3: every power-of-two texel boundary survives.
+ *
+ * Use the original half-pixel shift, not the coverage grid (which rounds
+ * -0.5 to -15/32), and evaluate at the clipped box start. */
+static void backend_nearest_blit(RixTriangle *triangle, const RixVertex *v)
+{
+    uint32_t start = triangle->words[RIX_WORD_BB_START];
+    float stq[9] = { 0.0f, 0.0f, 1.0f - 0x1p-16f };
+
+    if (v[0].w > 0.0f && v[0].w == v[1].w && v[0].w == v[2].w &&
+        v[0].q == 1.0f && v[1].q == 1.0f && v[2].q == 1.0f &&
+        backend_blit_axis(v[0].x, v[1].x, v[2].x, v[0].s, v[1].s, v[2].s,
+                          (float)(start & 0xffffU), &stq[0], &stq[3]) &&
+        backend_blit_axis(v[0].y, v[1].y, v[2].y, v[0].t, v[1].t, v[2].t,
+                          (float)(start >> 16), &stq[1], &stq[7]))
+        memcpy(&triangle->words[RIX_WORD_TEXTURE], stq, sizeof(stq));
+}
+
 static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex *a,
                                 const MiniGLRixVertex *b, const MiniGLRixVertex *c,
                                 const BackendRegion *region)
@@ -7993,6 +8053,9 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
     }
     if (backend->edge_rules != 0U)
         backend_apply_edge_rules(triangle, backend->edge_rules);
+    if (op->min_filter == GL_NEAREST && op->mag_filter == GL_NEAREST &&
+        !op->cube && !op->tiled && !backend->primitive_triangles && region == NULL)
+        backend_nearest_blit(triangle, vertices);
     if (passes == 2U) {
         RixTriangle *texture1 = in_place ?
             &backend->texture1_triangles[backend->triangle_count] :
@@ -8009,6 +8072,10 @@ static int backend_add_triangle(MiniGLRixBackend *backend, const MiniGLRixVertex
                                                     MINIGL_RIX_REJECT_TEXTURE1;
             return 0;
         }
+        if (texture1_pass && op->texture1_min_filter == GL_NEAREST &&
+            op->texture1_mag_filter == GL_NEAREST && !op->cube && !op->tiled &&
+            !backend->primitive_triangles && region == NULL)
+            backend_nearest_blit(texture1, texture1_vertices);
     }
     uint32_t c_rec = minigl_profile_geom_split(MGLP_GEOM_SETUP, c_setup);
     if (!in_place) {

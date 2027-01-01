@@ -133,12 +133,18 @@ the 4.2 feedback and worker callbacks before accepting a tracked swap.
 The original swap and wire operations still work with a 4.0 app-host table.
 This module also requires 4.2 for direct mailbox presentation.
 
-For an untracked direct-mailbox swap without stencil or synchronous
-presentation, the module can queue the completed frame and return before it
-finds a writable back buffer. The worker hands off the frame when its fence
-signals, even if the app makes no more GL calls. The next operation that
-needs the target waits for ownership within the original swap deadline.
-Tracked, stencil and synchronous swaps keep their existing waits.
+Without stencil or synchronous presentation, an untracked direct-mailbox
+swap on a `LATEST` binding can return with a frame still queued behind its
+GPU fence, even when a spare back buffer was available. The worker
+hands off the frame after the fence signals, even if the app makes no more
+swaps or GL calls. GL calls also try the handoff as they return, at most once
+every 100 us. Neither waits for the GPU. A busy mailbox is retried, and a
+failed handoff loses the surface.
+
+Such a swap can also return before it finds a writable back
+buffer. The next operation that needs the target waits for ownership within
+the original swap deadline. Tracked, stencil and synchronous swaps keep their
+existing waits.
 
 ARM app GL profiling is off by default. Use
 `MODULE_EXTRA_CFLAGS=-DZZAPP_GL_PROFILE_DEFAULT=1` when building a diagnostic
@@ -158,11 +164,11 @@ the frame latches or is replaced.
 
 The core-1 system worker can hand off a queued copy-mode or direct mailbox
 frame without waiting for another swap. It selects the GL owner's record
-for one nonblocking step in FIFO order. A tracked frame can advance an
-untracked predecessor through the same path. A queue of only untracked
-frames keeps its existing swap-driven pacing.
-After 30 seconds without a handoff, the module reports a timeout and leaves
-the colour target queued.
+for one nonblocking step in FIFO order. In direct mailbox mode this includes
+the untracked swaps described above. In copy mode a tracked frame can
+advance an untracked predecessor through the same path, while a queue of
+only untracked frames stays swap-driven. If a tracked frame waits 30 seconds
+for handoff, the module reports a timeout and leaves the colour target queued.
 
 `glGetString` returns an app-readable string that stays valid until GL unbind,
 even after queries for other names. `GL_EXTENSIONS` returns an empty string:
@@ -512,6 +518,14 @@ read the unit's no-fog cutoff. A fogged draw with any vertex whose w is not 1
 therefore stays on the CPU with the fog reason, on the wire path, for packed
 draws (one whose position carries w takes the general path so that every w
 is checked) and for the array draws of the older vertex layout.
+
+### RGB565 uploads from AAR apps
+
+Pass native RGB565 words to `glTexImage2D` or `glTexSubImage2D` as `GL_RGB`
+and `GL_UNSIGNED_SHORT_5_6_5` with `GL_UNPACK_SWAP_BYTES` off. The module
+uses NEON for both byte orders, so there is no need to swap the pixels or
+expand them to RGBA8 first. For a source already in big-endian order, turn
+`GL_UNPACK_SWAP_BYTES` on. These calls still copy the pixels.
 
 ### Textures from card memory
 
@@ -864,6 +878,15 @@ is recorded, and the CPU cannot redraw only the rest of it. When such a
 triangle comes after the first part has gone to RasterIX, it is drawn there
 with the whole-tile adjustment of setup (a `GL_COMBINE` draw: with S, T and Q
 scaled by a power of two), and its texture can jump where the planes wrap.
+
+### Nearest filtering on scaled images
+
+Set both filters to `GL_NEAREST` when scaling a subrectangle of a texture
+without blending adjacent texels. For axis-aligned affine quads, the two
+triangles use the same pixel-centre grid, including for mirrored images.
+This avoids selecting the preceding texel along whole rows or columns at
+texel boundaries. The adjustment requires texture coordinates in `[0, 1]`
+and a texture that fits a single hardware texture.
 
 ### Textures above 256 texels
 

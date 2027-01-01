@@ -7089,9 +7089,8 @@ static void test_rasterix_cube_scale_range(void)
     }
 }
 
-/* The same lift for a projective 2D triangle (a texture matrix or texgen Q)
- * whose S, T and Q are all tiny; an ordinary projective one and a unit-Q one
- * keep the values they were given. */
+/* Only tiny projective coordinates need lifting. Ordinary projective and
+ * affine nearest draws keep the same sample without a lift. */
 static void test_rasterix_small_projective_2d_is_lifted(void)
 {
     static const uint32_t texels[4] = { 0x204060ffU, 0x204060ffU, 0x204060ffU, 0x204060ffU };
@@ -7143,8 +7142,10 @@ static void test_rasterix_small_projective_2d_is_lifted(void)
         s_capture_texture_words = 0;
         assert(s_descriptor_count >= 1U);
         {
-            /* Three equal w normalise to 1 / sqrt(3); undo it to read Q. */
-            float q = s_descriptor_plane_q[0] / 0.57735027f;
+            /* Only projective setup normalizes the three equal w's. */
+            float q = s_descriptor_plane_q[0];
+            if (cases[k].q != 1.0f)
+                q /= 0.57735027f;
             int ok = cases[k].expect_q == 0.0f ? (q >= 1.999f && q < 4.001f)
                                                : cube_near(q, cases[k].expect_q);
 

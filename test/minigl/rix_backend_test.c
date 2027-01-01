@@ -2306,6 +2306,147 @@ static void check_tile_quad(MiniGLRixBackend *backend, const struct tile_case *t
     *tiles = t0n > t1n ? t0n : t1n;
 }
 
+/* ComputeRecip.v, MS=18: quadratic seed and two truncated Newton steps.
+ * An ideal division misses the one-bit error at powers of two. */
+static int64_t affine_reciprocal(int64_t d)
+{
+    int64_t r = ((((43507 * d >> 18) - 48561) * d >> 18) + 17546) * 16;
+    unsigned i;
+
+    for (i = 0U; i < 2U; ++i)
+        r = (r * (262144 + ((-r * d) >> 16))) >> 17;
+    return r >> 1;
+}
+
+/* The texel unit 0 reads at descriptor sample (x, y) on a 256-texel axis.
+ * Step the rounded S3.28 planes, then truncate the normalized operands as
+ * AttributePerspectiveCorrectionX does before the final multiply. */
+static int affine_texel(const RixTriangle *t, unsigned axis, int x, int y)
+{
+    uint32_t start = t->words[RIX_WORD_BB_START];
+    int64_t value[2], q;
+    int64_t reciprocal, texel;
+    unsigned i, k = 0U;
+
+    for (i = 0U; i < 2U; ++i) {
+        unsigned component = i == 0U ? axis : 2U;
+        float a, dx, dy;
+
+        memcpy(&a, &t->words[RIX_WORD_TEXTURE + component], sizeof(a));
+        memcpy(&dx, &t->words[RIX_WORD_TEXTURE_X + component], sizeof(dx));
+        memcpy(&dy, &t->words[RIX_WORD_TEXTURE_Y + component], sizeof(dy));
+        value[i] = llround((double)a * 0x1p28) +
+                   (x - (int)(start & 0xffffU)) * llround((double)dx * 0x1p28) +
+                   (y - (int)(start >> 16)) * llround((double)dy * 0x1p28);
+    }
+    q = value[1];
+    assert(value[0] >= 0 && q > 0 && q < (INT64_C(1) << 31));
+    while ((q << k) < (INT64_C(1) << 30))
+        ++k;
+    reciprocal = affine_reciprocal((q << k) >> 14);
+    texel = (((value[0] << k) >> 19) * reciprocal) >> 19;
+    return texel > 255 ? 255 : (int)texel;
+}
+
+/* A 248 x 192 area of a 256 x 256 texture drawn nearest on a 320 x 180 affine
+ * quad, as a scaled video frame is: every pixel, those on the seam of the two
+ * triangles included, reads the texel under its centre.  A centre comes within
+ * 1/80 texel of a texel edge, closer than the 1/32-pixel snap of the
+ * half-pixel vertex shift would leave the texture planes. */
+static void test_scaled_nearest_quad_samples_pixel_centres(void)
+{
+    static const struct {
+        int width, height, left, bottom, mirrored;
+        float t_offset;
+        int pixels, first, texels;
+    } targets[] = {
+        { 320, 180, 0, 0, 0, 1.0f / 8192.0f, 320, 0, 248 },  /* stream probe */
+        { 640, 480, 320, 180, 0, 0.0f, 320, 0, 248 },         /* exact ties */
+        { 320, 180, 0, 0, 1, 0.0f, 320, 0, 248 },
+        { 320, 180, -17, -11, 1, 0.0f, 320, 0, 248 },         /* clipped */
+        { 1536, 180, 0, 0, 0, 0.0f, 1536, 254, 1 }            /* one column */
+    };
+    static const struct tile_case test = { 8U, 8U, GL_NEAREST, GL_NEAREST, 0x812fU, 0x812fU,
+                                           0.0f, 0U, 0U, 0U };
+    static struct model model;
+    MiniGLRixBackend backend;
+    size_t n;
+
+    for (n = 0U; n < sizeof(targets) / sizeof(targets[0]); ++n) {
+        int width = targets[n].width, height = targets[n].height;
+        int left = targets[n].left, bottom = targets[n].bottom;
+        int pixels = targets[n].pixels, first = targets[n].first, texels = targets[n].texels;
+        /* Vertices are in screen rows, y down. */
+        float x0 = (float)left, x1 = (float)(left + pixels);
+        float y0 = (float)(height - bottom), y1 = (float)(height - bottom - 180);
+        float s0 = first / 256.0f, s1 = (first + texels) / 256.0f;
+        float t0 = targets[n].t_offset, t1 = t0 + 192.0f / 256.0f;
+        MiniGLRixVertex a = tile_vertex(x0, y0, s0, t0, 1.0f);
+        MiniGLRixVertex b = tile_vertex(x1, y0, s1, t0, 1.0f);
+        MiniGLRixVertex c = tile_vertex(x1, y1, s1, t1, 1.0f);
+        MiniGLRixVertex d = tile_vertex(x0, y1, s0, t1, 1.0f);
+        unsigned wrong = 0U;
+        int x, y;
+
+        tile_backend(&backend, &model, 0U);
+        tile_upload(&backend, &test);
+        tile_state(&backend, &test);
+        assert(minigl_rix_backend_eval_fallback(&backend) == ZZ9K_MGL_FALLBACK_NONE);
+        assert(minigl_rix_backend_begin_draw(&backend, (uint16_t)width, (uint16_t)height,
+                                             0x03000000U, 0x03100000U));
+        if (targets[n].mirrored) {
+            a.s = d.s = s1;
+            b.s = c.s = s0;
+            a.t = b.t = t1;
+            c.t = d.t = t0;
+        }
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &b, &c));
+        assert(minigl_rix_backend_add_triangle(&backend, &a, &c, &d));
+        assert(!backend.draw_submitted);
+        /* Descriptor rows count up from the bottom, as GL's do. */
+        for (y = 0; y < height; ++y)
+            for (x = 0; x < width; ++x) {
+                int lx = x - left, ly = y - bottom;
+                int inside = lx >= 0 && lx < pixels && ly >= 0 && ly < 180;
+                int covered = 0;
+                size_t index;
+
+                if (targets[n].mirrored) {
+                    lx = pixels - 1 - lx;
+                    ly = 179 - ly;
+                }
+                for (index = 0U; index < backend.triangle_count; ++index) {
+                    const RixTriangle *piece = &backend.triangles[index];
+                    int s, t, want_s, want_t;
+
+                    if (!descriptor_covers(piece, x, y))
+                        continue;
+                    ++covered;
+                    if (!inside)
+                        continue;
+                    s = affine_texel(piece, 0U, x, y);
+                    t = affine_texel(piece, 1U, x, y);
+                    want_s = first + (2 * lx + 1) * texels / (2 * pixels);
+                    want_t = (2 * ly + 1) * 192 / (2 * 180);
+                    if ((s != want_s || t != want_t) && wrong++ == 0U)
+                        fprintf(stderr, "scaled nearest %dx%d: pixel %d,%d reads %d,%d, "
+                                "centre is over %d,%d\n", width, height, x, y, s, t,
+                                want_s, want_t);
+                }
+                if (covered != inside) {
+                    fprintf(stderr, "scaled nearest %dx%d: pixel %d,%d covered %d times\n",
+                            width, height, x, y, covered);
+                    assert(0);
+                }
+            }
+        if (wrong != 0U) {
+            fprintf(stderr, "scaled nearest %dx%d: %u wrong pixels\n", width, height, wrong);
+            assert(0);
+        }
+        minigl_rix_backend_abort_draw(&backend);
+    }
+}
+
 /* GLBench 1.0's tex.wide: a band of single texels of a 1024 to 4096 x 256
  * texture drawn 1:1 is read texel for texel, from tiles, not from the image
  * averaged down to 256. */
@@ -8300,6 +8441,7 @@ int main(void)
     test_lines_cover_line_screen_pixels();
     test_wide_repeat_triangles_split();
     test_wide_repeat_second_pass_split();
+    test_scaled_nearest_quad_samples_pixel_centres();
     test_wide_texture_drawn_one_to_one();
     test_wide_texture_wraps();
     test_large_texture_perspective_mipmaps();
