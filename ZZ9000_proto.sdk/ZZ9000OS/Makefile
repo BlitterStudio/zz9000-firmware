@@ -30,6 +30,8 @@ SRC_DIR = src
 BSP_DIR = ../zz9000_bsp_new/ps7_cortexa9_0
 BSP_INC = $(BSP_DIR)/include
 BSP_LIB = $(BSP_DIR)/lib
+BSP_MMU_SRC = $(BSP_DIR)/libsrc/standalone_v6_8/src/translation_table.S
+BSP_MMU_OBJ = $(BUILD_DIR)/bsp/translation_table.o
 BSP_IICPS_DIR = $(BSP_DIR)/libsrc/iicps_v3_8/src
 BSP_IICPS_OBJ = $(BUILD_DIR)/bsp/xiicps_master.o
 BSP_SDPS_DIR = $(BSP_DIR)/libsrc/sdps_v3_6/src
@@ -396,6 +398,7 @@ BOOTROM_TOOL = $(BUILD_DIR)/make_bootrom_image
 BOOTROM_IMAGE_BIN = $(BUILD_DIR)/bootrom_image.bin
 BOOTROM_IMAGE_OBJ = $(BUILD_DIR)/bootrom_image.o
 COMMON_OBJS += $(BOOTROM_IMAGE_OBJ)
+COMMON_OBJS += $(BSP_MMU_OBJ)
 COMMON_OBJS += $(BSP_IICPS_OBJ)
 COMMON_OBJS += $(BSP_SDPS_OBJ)
 COMMON_OBJS += $(BSP_SDPSOPT_OBJ)
@@ -445,7 +448,7 @@ $(BUILD_SVC_PROBES_STAMP): FORCE
 
 $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(C_SRCS)) \
 $(patsubst $(SRC_DIR)/%.S,$(BUILD_DIR)/%.o,$(ASM_SRCS)) \
-$(BSP_IICPS_OBJ) \
+$(BSP_MMU_OBJ) $(BSP_IICPS_OBJ) \
 $(BSP_SDPS_OBJ) $(BSP_SDPSOPT_OBJ) $(BSP_DISKIO_OBJ) \
 $(OVERLAY_HW_OBJ) $(OVERLAY_HW_FALLBACK_OBJ): $(BUILD_CONFIG_STAMP) $(BUILD_TRANSPORT_STAMP) $(BUILD_PERF_COUNTERS_STAMP) $(BUILD_SVC_PROBES_STAMP)
 
@@ -553,6 +556,11 @@ $(OVERLAY_HW_FALLBACK_OBJ): $(SRC_DIR)/overlay_hw.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -UZZ_OVERLAY_HW_PRESENT -DZZ_OVERLAY_HW_PRESENT=0 \
 		-MMD -MP -o $@ $<
+
+# Override the generic MMUTable in libxil.a before either core enables the MMU.
+$(BSP_MMU_OBJ): $(BSP_MMU_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPU_FLAGS) $(INCLUDES) $(WERROR) $(EXTRA_CFLAGS) -MMD -MP -c -o $@ $<
 
 # Use the deadline-bounded PS I2C master instead of the libxil.a member.
 $(BSP_IICPS_OBJ): $(BSP_IICPS_DIR)/xiicps_master.c

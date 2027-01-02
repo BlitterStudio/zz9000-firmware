@@ -1,6 +1,7 @@
 #!/bin/bash
 # Verify that _vector_table is allocated, executable, inside a PT_LOAD segment,
 # and placed at the expected high-image VBAR base (0x08200000).
+# Also check the boot MMU table that the reset path installs.
 set -euo pipefail
 
 ELF="${1:-ZZ9000_proto.sdk/ZZ9000OS/build/ZZ9000OS.elf}"
@@ -88,6 +89,24 @@ fi
 DISASM=$("$OBJDUMP" -d --start-address="$VEC_ADDR" --stop-address=$((VEC_ADDR + 4)) "$ELF" || true)
 if [[ "$DISASM" != *"_boot"* && "$DISASM" != *"b"* ]]; then
     echo "ERROR: reset vector does not branch to _boot: $DISASM" >&2
+    exit 1
+fi
+
+# 5. Check the linked table: libxil.a also contains a generic MMUTable
+# that maps the absent SMC SRAM as cacheable. readelf prints four words
+# per line in memory order. In a little-endian short descriptor the low
+# two bits of the first byte must be 00 for a translation fault.
+if ! "$READELF" -x .mmu_tbl "$ELF" | awk -v first=$((0xe40)) -v limit=$((0xe60)) '
+    $1 ~ /^0x/ {
+        for (i = 2; i <= 5; i++) {
+            if (section >= first && section < limit && $i !~ /^[[:xdigit:]][048cC]/)
+                mapped = 1
+            section++
+        }
+    }
+    END { exit (section != 4096 || mapped) }
+'; then
+    echo "ERROR: expected 4096 MMU entries with SMC SRAM (0xe4000000-0xe5ffffff) unmapped in $ELF" >&2
     exit 1
 fi
 

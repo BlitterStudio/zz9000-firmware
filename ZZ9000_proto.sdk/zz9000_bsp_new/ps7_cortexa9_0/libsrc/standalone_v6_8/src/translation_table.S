@@ -48,7 +48,7 @@
 *| Memory mapped devices | 0xE0000000 - 0xE02FFFFF | Device Memory                     |
 *| Reserved              | 0xE0300000 - 0xE0FFFFFF | Unassigned                        |
 *| NAND, NOR             | 0xE1000000 - 0xE3FFFFFF | Device memory                     |
-*| SRAM                  | 0xE4000000 - 0xE5FFFFFF | Normal write-back Cacheable       |
+*| Unused SMC SRAM       | 0xE4000000 - 0xE5FFFFFF | Unassigned                        |
 *| Reserved              | 0xE6000000 - 0xF7FFFFFF | Unassigned                        |
 *| AMBA APB Peripherals  | 0xF8000000 - 0xF8FFFFFF | Device Memory                     |
 *| Reserved              | 0xF9000000 - 0xFBFFFFFF | Unassigned                        |
@@ -173,13 +173,9 @@ MMUTable:
 .set	SECT, SECT+0x100000
 .endr
 
-.rept	0x0020			/* 0xe4000000 - 0xe5ffffff (SRAM) */
-.word	SECT + 0xc0e		/* S=b0 TEX=b000 AP=b11, Domain=b0, C=b1, B=b1 */
-.set	SECT, SECT+0x100000
-.endr
-
-.rept	0x0120			/* 0xe6000000 - 0xf7ffffff (unassigned/reserved).
-				 * Generates a translation fault if accessed */
+/* ZZ9000 has no SRAM on SMC chip select 1. Leave its 32 MiB window
+ * unmapped too, so speculative reads cannot reach the controller. */
+.rept	0x0140			/* 0xe4000000 - 0xf7ffffff (unassigned/reserved) */
 .word	SECT + 0x0		/* S=b0 TEX=b000 AP=b00, Domain=b0, C=b0, B=b0 */
 .set	SECT, SECT+0x100000
 .endr
