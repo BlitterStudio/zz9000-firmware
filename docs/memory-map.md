@@ -31,6 +31,14 @@ hands out comes from the host-visible heap above it.
 | `0x2FE00000`–`0x3FE00000` | 256 MiB | Fast-RAM landing window when advertised; otherwise contiguous revocable card-pool tail. |
 | `0x3FE00000`–`0x40000000` | 2 MiB | RTL-pinned audio, Ethernet, boot ROM, and USB/SD belt. |
 
+### Unused SRAM window
+
+The ZZ9000 has no SRAM on the Zynq static memory controller's second chip
+select. The ARM boot table leaves `0xE4000000`–`0xE6000000` unmapped.
+The generic Zynq table marks this range as cacheable memory, which allows
+speculative reads. On the A4000 that mapping caused periodic stalls during
+video playback, even though the player never accesses SRAM.
+
 ### App kernel mappings
 
 App-private frames have physical addresses in the permanent card-pool prefix;
